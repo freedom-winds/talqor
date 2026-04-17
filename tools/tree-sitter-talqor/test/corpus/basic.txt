@@ -1,0 +1,75 @@
+==================
+imports and decls
+==================
+from math strict import sin, cos as trig;
+export sin, trig;
+let answer: Number.int32 = 42;
+------------------
+(source_file
+  (import_declaration
+    module: (module_path
+      (identifier))
+    items: (identifier)
+    items: (identifier)
+    alias: (identifier))
+  (export_declaration
+    items: (identifier)
+    items: (identifier))
+  (variable_declaration
+    name: (identifier)
+    type: (type_reference
+      name: (qualified_name
+        (identifier)
+        (identifier)))
+    value: (integer_literal)))
+
+==================
+functions and control
+==================
+@static
+def func add(a: Number.int32, b: Number.int32) -> Number.int32 {
+  return a + b;
+}
+
+if (true) {
+  add(1, 2);
+}
+------------------
+(source_file
+  (function_declaration
+    (annotation
+      name: (identifier))
+    name: (identifier)
+    parameters: (parameter_list
+      (parameter
+        name: (identifier)
+        type: (type_reference
+          name: (qualified_name
+            (identifier)
+            (identifier))))
+      (parameter
+        name: (identifier)
+        type: (type_reference
+          name: (qualified_name
+            (identifier)
+            (identifier)))))
+    return_type: (type_reference
+      name: (qualified_name
+        (identifier)
+        (identifier)))
+    body: (block
+      (return_statement
+        value: (binary_expression
+          left: (identifier)
+          right: (identifier)))))
+  (if_statement
+    condition: (true_literal)
+    body: (block
+      (expression_statement
+        (call_expression
+          function: (identifier)
+          arguments: (argument_list
+            (argument
+              value: (integer_literal))
+            (argument
+              value: (integer_literal))))))))

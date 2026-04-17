@@ -1,3 +1,11 @@
+mod doc_tool;
+mod format_tool;
+mod lsp;
+mod pretty;
+mod symbols;
+mod test_tool;
+mod tooling;
+
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, Write};
@@ -42,6 +50,10 @@ fn main() {
         "run" => cmd_run(&args[2..]),
         "build" => cmd_build(&args[2..]),
         "repl" => cmd_repl(),
+        "test" => test_tool::cmd_test(&args[2..]),
+        "fmt" => format_tool::cmd_fmt(&args[2..]),
+        "doc" => doc_tool::cmd_doc(&args[2..]),
+        "lsp" => lsp::cmd_lsp(),
         "version" | "--version" | "-v" => {
             println!("talqor {}", env!("CARGO_PKG_VERSION"));
         }
@@ -66,10 +78,14 @@ Talqor — a native compiled high-level language
 Usage:
   talqor run <file.tq>     JIT-compile and run a Talqor source file
   talqor build <file.tq>   Compile to native binary (AOT)
-  talqor repl               Start interactive REPL (JIT)
+  talqor repl              Start interactive REPL (JIT)
+  talqor test [paths...]   Run Talqor test files
+  talqor fmt [paths...]    Format Talqor source files
+  talqor doc [paths...]    Generate Markdown API docs
+  talqor lsp               Run the Talqor LSP server over stdio
   talqor <file.tq>          Shorthand for 'talqor run <file>'
-  talqor version             Print version
-  talqor help                Print this help
+  talqor version           Print version
+  talqor help              Print this help
 
 Options for build:
   -o <output>               Set output file name (default: input stem)
@@ -77,12 +93,15 @@ Options for build:
                             Choose code generator. Default: cranelift.
                             llvm requires talqor built with --features llvm.
 
+Options for fmt:
+  --check                   Exit non-zero if formatting changes are needed
+
+Options for doc:
+  -o, --output <dir>        Set output directory (default: target/talqor-docs)
+
 Future commands:
-  talqor test               Run project tests
-  talqor fmt                Format source files
-  talqor doc                Generate documentation
-  talqor init               Initialize a new project
-  talqor add                Add a dependency"
+  talqor init              Initialize a new project
+  talqor add               Add a dependency"
     );
 }
 

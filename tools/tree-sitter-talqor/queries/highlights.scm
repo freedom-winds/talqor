@@ -1,0 +1,34 @@
+(comment) @comment
+
+[
+  (integer_literal)
+  (float_literal)
+  (high_precision_literal)
+] @number
+
+(char_literal) @string
+(string_literal) @string
+
+(annotation name: (identifier) @attribute)
+(true_literal) @constant.builtin
+(false_literal) @constant.builtin
+(none_literal) @constant.builtin
+(self_expression) @variable.builtin
+
+(function_declaration name: (identifier) @function)
+(method_declaration name: (identifier) @function)
+(iterator_declaration name: (identifier) @function)
+(anonymous_function) @function
+(arrow_function) @function
+
+(variable_declaration name: (identifier) @variable)
+(parameter name: (identifier) @variable.parameter)
+(arrow_parameter name: (identifier) @variable.parameter)
+(for_statement variable: (identifier) @variable)
+(field_declaration name: (identifier) @property)
+(struct_field name: (identifier) @property)
+(member_expression property: (identifier) @property)
+(argument name: (identifier) @label)
+
+(type_reference name: (qualified_name) @type)
+(extern_declaration abi: (string_literal) @string.special)
