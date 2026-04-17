@@ -1,0 +1,3 @@
+// Negative test: ADR 0001 restricts extern types to int/float/bool/string.
+
+extern "C" def func bad_list(xs: Dataset.list) -> Number.int64;

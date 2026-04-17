@@ -1,0 +1,7 @@
+let math = py_import("math");
+let root = py_call(math, "sqrt", [81.0]);
+let value = py_to_float(root);
+print("python sqrt:", value);
+
+let flag = py_from_bool(true);
+print("python bool -> talqor:", py_to_bool(flag));

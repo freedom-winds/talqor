@@ -1,0 +1,20 @@
+// Async chain — pipeline of multiple awaits verifying spill/reload across
+// multiple suspend points and typed result propagation.
+
+async def func triple(x: Number.int32) -> Number.int32 {
+    return x * 3;
+}
+
+async def func square(x: Number.int32) -> Number.int32 {
+    return x * x;
+}
+
+async def func pipeline(x: Number.int32) -> Number.int32 {
+    let a = await triple(x);
+    let b = await square(a);
+    return b + 1;
+}
+
+// pipeline(4): triple(4)=12, square(12)=144, 144+1=145
+let out = run_task(pipeline(4));
+print("pipeline(4) =", out);

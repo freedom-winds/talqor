@@ -1,0 +1,7 @@
+// Talqor stdlib: io
+//
+// All functions below are implemented as HIR intrinsics, lowered directly to
+// native runtime calls. This module acts as an explicit declaration of the
+// public surface so that `from io import read_file;` is discoverable.
+
+export read_line, read_file, write_file, file_exists;

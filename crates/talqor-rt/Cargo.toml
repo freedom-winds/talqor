@@ -1,0 +1,14 @@
+[package]
+name = "talqor-rt"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = []
+python = ["talqor/python"]
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+talqor = { path = "../talqor" }

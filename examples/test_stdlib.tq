@@ -1,0 +1,39 @@
+// Stdlib intrinsic tests: math / string / io
+//
+// Importing from embedded stdlib modules is optional (intrinsics are always
+// available), but doing so documents intent and enables discoverability.
+
+from math import sqrt, floor, ceil, round, abs, min, max, exp, log;
+from string import upper, lower, trim, contains, starts_with, ends_with, replace;
+from io import file_exists;
+
+// --- math ---
+print(sqrt(16.0));          // 4.0
+print(sqrt(2.0));           // 1.4142135623730951
+print(floor(3.7));          // 3.0
+print(ceil(3.2));           // 4.0
+print(round(3.5));          // 4.0
+print(abs(-5));             // 5
+print(abs(-3.14));          // 3.14
+print(min(10, 20));         // 10
+print(max(10, 20));         // 20
+print(min(1.5, 2.5));       // 1.5
+print(exp(0.0));            // 1.0
+print(log(1.0));            // 0.0
+
+// sqrt works on int via auto-promotion
+print(sqrt(9));             // 3.0
+
+// --- string ---
+let s: Character.string = "  Hello, World!  ";
+print(upper("hello"));                    // HELLO
+print(lower("HELLO"));                    // hello
+print(trim(s));                           // Hello, World!
+print(contains("hello world", "world"));  // true
+print(starts_with("talqor", "tal"));      // true
+print(ends_with("talqor", "qor"));        // true
+print(replace("foo bar", "bar", "baz"));  // foo baz
+
+// --- io (file existence) ---
+print(file_exists("examples/test_stdlib.tq")); // true
+print(file_exists("does/not/exist.tq"));        // false

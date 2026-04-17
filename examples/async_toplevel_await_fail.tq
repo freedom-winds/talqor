@@ -1,0 +1,9 @@
+// Negative test: top-level await (forbidden in v1).
+// Expected: diagnostic error about await outside async function.
+
+async def func get_value() -> Number.int32 {
+    return 42;
+}
+
+let x = await get_value();
+print(x);

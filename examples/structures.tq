@@ -1,0 +1,30 @@
+// Structures — value types with default values
+
+def structure Vec2 {
+    let x: Number.float64 = 0.0;
+    let y: Number.float64 = 0.0;
+
+    def func length2() -> Number.float64 {
+        return self.x * self.x + self.y * self.y;
+    }
+
+    def func to_string() -> Character.string {
+        return "Vec2(" + str(self.x) + ", " + str(self.y) + ")";
+    }
+}
+
+// Positional construction via new
+let a = new Vec2(1.0, 2.0);
+print(a.to_string());
+print("length^2 =", a.length2());
+
+// Named-field literal construction
+let b = Vec2 {
+    x: 3.0,
+    y: 4.0,
+};
+print(b.to_string());
+
+// Default values
+let c = new Vec2(5.0, 0.0);
+print(c.to_string());

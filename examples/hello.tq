@@ -1,0 +1,4 @@
+// Hello World — the simplest Talqor program
+
+print("Hello, Talqor!");
+print("The answer is:", 42);

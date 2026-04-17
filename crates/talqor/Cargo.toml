@@ -1,0 +1,33 @@
+[package]
+name = "talqor"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = []
+# LLVM backend (ADR 0002). Requires a system LLVM 18 install
+# (e.g. `choco install llvm --version=18.1.8` on Windows,
+#       `apt install llvm-18-dev` on Debian/Ubuntu,
+#       `brew install llvm@18` on macOS),
+# with LLVM_SYS_180_PREFIX pointing at it. On Windows, the official LLVM
+# package omits `llvm-config`, so we link to LLVM-C manually via build.rs.
+llvm = ["dep:inkwell", "dep:llvm-sys"]
+# Python embedding (ADR 0004). Requires Python 3.8+ with dev headers.
+# pyo3 auto-detects the Python install via `python3` in PATH or the
+# PYO3_PYTHON env var.
+python = ["dep:pyo3"]
+
+[dependencies]
+cranelift-codegen = "0.130.0"
+cranelift-frontend = "0.130.0"
+cranelift-jit = "0.130.0"
+cranelift-module = "0.130.0"
+cranelift-native = "0.130.0"
+cranelift-object = "0.130.0"
+target-lexicon = "0.13.5"
+inkwell = { version = "0.5.0", features = ["llvm18-0"], optional = true }
+llvm-sys = { version = "180.0.0", features = ["disable-alltargets-init", "no-llvm-linking"], optional = true }
+pyo3 = { version = "0.23", features = ["auto-initialize"], optional = true }
+
+[build-dependencies]
+cc = "1.2"

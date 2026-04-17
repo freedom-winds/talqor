@@ -1,0 +1,48 @@
+// Iterators and generators — def iter with yield
+
+def iter countdown(n: Number.int32) -> Extended.Iterator {
+    let i = n;
+    while (i > 0) {
+        yield i;
+        i = i - 1;
+    }
+}
+
+print("Countdown from 5:");
+let items = countdown(5);
+for val in items run {
+    print("  ", val);
+}
+
+// Fibonacci iterator
+def iter fib_gen(limit: Number.int32) -> Extended.Iterator {
+    let a = 0;
+    let b = 1;
+    let count = 0;
+    while (count < limit) {
+        yield a;
+        let temp = a + b;
+        a = b;
+        b = temp;
+        count = count + 1;
+    }
+}
+
+print("First 10 Fibonacci numbers:");
+for n in fib_gen(10) run {
+    print("  ", n);
+}
+
+// Range-like iterator
+def iter step_range(start: Number.int32, stop: Number.int32, step: Number.int32) -> Extended.Iterator {
+    let i = start;
+    while (i < stop) {
+        yield i;
+        i = i + step;
+    }
+}
+
+print("Even numbers 0..10:");
+for n in step_range(0, 10, 2) run {
+    print("  ", n);
+}

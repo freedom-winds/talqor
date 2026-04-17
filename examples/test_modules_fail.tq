@@ -1,0 +1,4 @@
+// Should fail: _internal_helper is not exported
+from math_utils import _internal_helper;
+
+print(_internal_helper(5));

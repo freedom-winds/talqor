@@ -1,0 +1,3 @@
+// Negative test: importing a non-exported name from the embedded math module.
+from math import not_a_real_function;
+print("should not reach here");

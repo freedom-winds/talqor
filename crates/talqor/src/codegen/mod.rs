@@ -1,0 +1,1356 @@
+//! Codegen — MIR to native code via Cranelift
+//!
+//! Per tech route S4.6 and S5.1:
+//! - Semantics are fixed at MIR; backend is only optimization + code generation
+//! - JIT mode (default for `talqor run` / `talqor repl`)
+//! - AOT mode (for `talqor build`) — Phase 2+
+//!
+//! Cranelift is the default backend. An alternative LLVM backend
+//! (ADR 0002) lives in the `llvm` submodule, gated behind the `llvm`
+//! cargo feature and reachable only from `talqor build --backend=llvm`.
+
+#[cfg(feature = "llvm")]
+pub mod llvm;
+
+#[cfg(feature = "llvm")]
+pub use llvm::LlvmCompiler;
+
+use crate::ast::{BinaryOp, UnaryOp};
+use crate::hir::TyKind;
+use crate::mir::*;
+use crate::runtime;
+
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
+use cranelift_codegen::ir::types;
+use cranelift_codegen::ir::{
+    AbiParam, Block, FuncRef, InstBuilder, MemFlags, StackSlotData, StackSlotKind, Type, Value,
+};
+use cranelift_codegen::settings::{self, Configurable};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
+use cranelift_jit::{JITBuilder, JITModule};
+use cranelift_module::{FuncId, Linkage, Module};
+use cranelift_object::{ObjectBuilder, ObjectModule};
+
+use std::collections::HashMap;
+use std::path::Path;
+
+/// The Cranelift type used for all i64/bool/string-pointer values.
+const I64: Type = types::I64;
+/// The Cranelift type used for f64 values.
+const F64: Type = types::F64;
+
+// ---------------------------------------------------------------------------
+// Generic Cranelift Compiler (shared between JIT and AOT)
+// ---------------------------------------------------------------------------
+
+struct CraneliftCompiler<M: Module> {
+    module: M,
+    /// Maps Talqor function name -> compiled FuncId
+    compiled_funcs: HashMap<String, FuncId>,
+    /// Maps runtime function name -> FuncId
+    runtime_funcs: HashMap<String, FuncId>,
+}
+
+impl<M: Module> CraneliftCompiler<M> {
+    fn new(module: M) -> Self {
+        Self {
+            module,
+            compiled_funcs: HashMap::new(),
+            runtime_funcs: HashMap::new(),
+        }
+    }
+
+    /// Compile all functions in the MIR module.
+    fn compile_module(&mut self, mir: &MirModule) -> Result<(), String> {
+        self.declare_runtime_functions()?;
+        self.declare_extern_functions(&mir.externs)?;
+        for func in &mir.functions {
+            self.declare_user_function(func)?;
+        }
+        for func in &mir.functions {
+            self.define_function(func)?;
+        }
+        Ok(())
+    }
+
+    /// Declare user-written `extern "C"` functions (ADR 0001).
+    /// Stored in `runtime_funcs` so they share the existing Linkage::Import
+    /// + RuntimeCall lookup path.
+    fn declare_extern_functions(
+        &mut self,
+        externs: &[crate::hir::HirExternFunction],
+    ) -> Result<(), String> {
+        for ext in externs {
+            let mut sig = self.module.make_signature();
+            for p in &ext.params {
+                sig.params.push(AbiParam::new(ty_to_cl(*p)));
+            }
+            if ext.return_ty != TyKind::Void {
+                sig.returns.push(AbiParam::new(ty_to_cl(ext.return_ty)));
+            }
+            let id = self
+                .module
+                .declare_function(&ext.name, Linkage::Import, &sig)
+                .map_err(|e| format!("declare extern {}: {}", ext.name, e))?;
+            self.runtime_funcs.insert(ext.name.clone(), id);
+        }
+        Ok(())
+    }
+
+    // -- Function declaration --
+
+    fn declare_runtime_functions(&mut self) -> Result<(), String> {
+        // Signature patterns:
+        //   (params...) -> return
+        // None = void return, Some(ty) = typed return
+
+        let rt_sigs: &[(&str, &[Type], Option<Type>)] = &[
+            // --- Object operations ---
+            ("talqor_obj_new",        &[I64, I64],      Some(I64)),
+            ("talqor_struct_new",     &[I64, I64],      Some(I64)),
+            ("talqor_obj_get",        &[I64, I64],      Some(I64)),
+            ("talqor_obj_get_f64",    &[I64, I64],      Some(F64)),
+            ("talqor_obj_set",        &[I64, I64, I64], None),
+            ("talqor_obj_set_f64",    &[I64, I64, F64], None),
+            ("talqor_obj_set_tag",    &[I64, I64, I64], None),
+            ("talqor_obj_clone",      &[I64],           Some(I64)),
+
+            // --- List operations ---
+            ("talqor_list_new",          &[],               Some(I64)),
+            ("talqor_list_push",         &[I64, I64, I64],  None),
+            ("talqor_list_push_f64",     &[I64, F64],       None),
+            ("talqor_list_len",          &[I64],            Some(I64)),
+            ("talqor_list_get_tag",      &[I64, I64],       Some(I64)),
+            ("talqor_list_get_data",     &[I64, I64],       Some(I64)),
+            ("talqor_list_get_data_f64", &[I64, I64],       Some(F64)),
+            ("talqor_list_set",          &[I64, I64, I64, I64], None),
+            ("talqor_list_slice",        &[I64, I64, I64],  Some(I64)),
+
+            // --- Tuple operations ---
+            ("talqor_tuple_new",          &[I64],              Some(I64)),
+            ("talqor_tuple_set",          &[I64, I64, I64, I64], None),
+            ("talqor_tuple_set_f64",      &[I64, I64, F64],   None),
+            ("talqor_tuple_get_tag",      &[I64, I64],        Some(I64)),
+            ("talqor_tuple_get_data",     &[I64, I64],        Some(I64)),
+            ("talqor_tuple_get_data_f64", &[I64, I64],        Some(F64)),
+            ("talqor_tuple_len",          &[I64],             Some(I64)),
+
+            // --- Dict operations ---
+            ("talqor_dict_new",          &[],                   Some(I64)),
+            ("talqor_dict_set",          &[I64, I64, I64, I64], None),
+            ("talqor_dict_set_f64",      &[I64, I64, F64],     None),
+            ("talqor_dict_get_tag",      &[I64, I64],          Some(I64)),
+            ("talqor_dict_get_data",     &[I64, I64],          Some(I64)),
+            ("talqor_dict_get_data_f64", &[I64, I64],          Some(F64)),
+            ("talqor_dict_len",          &[I64],               Some(I64)),
+
+            // --- Vector operations ---
+            ("talqor_vec_new",   &[],              Some(I64)),
+            ("talqor_vec_push",  &[I64, F64],      None),
+            ("talqor_vec_get",   &[I64, I64],      Some(F64)),
+            ("talqor_vec_set",   &[I64, I64, F64], None),
+            ("talqor_vec_len",   &[I64],           Some(I64)),
+
+            // --- Closure operations ---
+            ("talqor_closure_new",      &[I64, I64], Some(I64)),
+            ("talqor_closure_get_func", &[I64],      Some(I64)),
+            ("talqor_closure_get_env",  &[I64, I64], Some(I64)),
+            ("talqor_closure_set_env",  &[I64, I64, I64], None),
+            ("talqor_closure_set_env_tag", &[I64, I64, I64], None),
+
+            // --- Iterator operations ---
+            ("talqor_iter_begin",      &[],               None),
+            ("talqor_iter_yield",      &[I64, I64],       None),
+            ("talqor_iter_yield_f64",  &[F64],            None),
+            ("talqor_iter_end",        &[],               Some(I64)),
+            ("talqor_iter_from_list",  &[I64],            Some(I64)),
+            ("talqor_iter_from_range", &[I64, I64, I64],  Some(I64)),
+            ("talqor_iter_has_next",   &[I64],            Some(I64)),
+            ("talqor_iter_next_tag",   &[I64],            Some(I64)),
+            ("talqor_iter_next_data",  &[I64],            Some(I64)),
+
+            // --- Exception operations ---
+            ("talqor_raise",           &[I64], None),
+            ("talqor_has_exception",   &[],    Some(I64)),
+            ("talqor_get_exception",   &[],    Some(I64)),
+            ("talqor_clear_exception", &[],    None),
+            ("talqor_giveup",          &[I64], None),
+
+            // --- Print operations (Phase 1 legacy — single-arg print + newline) ---
+            ("talqor_print_int",   &[I64], None),
+            ("talqor_print_float", &[F64], None),
+            ("talqor_print_bool",  &[I64], None),
+            ("talqor_print_str",   &[I64], None),
+
+            // --- Write operations (Phase 2 multi-arg print) ---
+            ("talqor_write_int",     &[I64], None),
+            ("talqor_write_float",   &[F64], None),
+            ("talqor_write_bool",    &[I64], None),
+            ("talqor_write_str",     &[I64], None),
+            ("talqor_write_obj",     &[I64], None),
+            ("talqor_write_tagged",  &[I64, I64], None),
+            ("talqor_write_list",    &[I64], None),
+            ("talqor_write_tuple",   &[I64], None),
+            ("talqor_write_dict",    &[I64], None),
+            ("talqor_write_vec",     &[I64], None),
+            ("talqor_write_space",   &[],    None),
+            ("talqor_write_newline", &[],    None),
+
+            // --- String operations ---
+            ("talqor_str_from_int",   &[I64],      Some(I64)),
+            ("talqor_str_from_float", &[F64],      Some(I64)),
+            ("talqor_str_from_bool",  &[I64],      Some(I64)),
+            ("talqor_str_concat",     &[I64, I64], Some(I64)),
+            ("talqor_str_lit",        &[I64, I64], Some(I64)),
+            ("talqor_str_eq",         &[I64, I64], Some(I64)),
+            ("talqor_str_len",        &[I64],      Some(I64)),
+
+            // --- Math / builtins ---
+            ("talqor_pow_int",   &[I64, I64], Some(I64)),
+            ("talqor_pow_float", &[F64, F64], Some(F64)),
+            ("talqor_range",     &[I64, I64, I64], Some(I64)),
+            ("talqor_len",       &[I64, I64], Some(I64)),
+            ("talqor_type_of",   &[I64],      Some(I64)),
+            ("talqor_int_cast",  &[I64, I64], Some(I64)),
+            ("talqor_float_cast",&[I64, I64], Some(F64)),
+            ("talqor_append",    &[I64, I64, I64], None),
+            ("talqor_arc_retain",  &[I64, I64], None),
+            ("talqor_arc_release", &[I64, I64], None),
+            ("talqor_flush",     &[],         None),
+
+            // --- Stdlib: math ---
+            ("talqor_math_sqrt",    &[F64], Some(F64)),
+            ("talqor_math_sin",     &[F64], Some(F64)),
+            ("talqor_math_cos",     &[F64], Some(F64)),
+            ("talqor_math_tan",     &[F64], Some(F64)),
+            ("talqor_math_asin",    &[F64], Some(F64)),
+            ("talqor_math_acos",    &[F64], Some(F64)),
+            ("talqor_math_atan",    &[F64], Some(F64)),
+            ("talqor_math_atan2",   &[F64, F64], Some(F64)),
+            ("talqor_math_log",     &[F64], Some(F64)),
+            ("talqor_math_log10",   &[F64], Some(F64)),
+            ("talqor_math_log2",    &[F64], Some(F64)),
+            ("talqor_math_exp",     &[F64], Some(F64)),
+            ("talqor_math_floor",   &[F64], Some(F64)),
+            ("talqor_math_ceil",    &[F64], Some(F64)),
+            ("talqor_math_round",   &[F64], Some(F64)),
+            ("talqor_math_abs_f64", &[F64], Some(F64)),
+            ("talqor_math_abs_i64", &[I64], Some(I64)),
+            ("talqor_math_min_i64", &[I64, I64], Some(I64)),
+            ("talqor_math_max_i64", &[I64, I64], Some(I64)),
+            ("talqor_math_min_f64", &[F64, F64], Some(F64)),
+            ("talqor_math_max_f64", &[F64, F64], Some(F64)),
+
+            // --- Stdlib: string ---
+            ("talqor_str_upper",       &[I64],      Some(I64)),
+            ("talqor_str_lower",       &[I64],      Some(I64)),
+            ("talqor_str_trim",        &[I64],      Some(I64)),
+            ("talqor_str_contains",    &[I64, I64], Some(I64)),
+            ("talqor_str_starts_with", &[I64, I64], Some(I64)),
+            ("talqor_str_ends_with",   &[I64, I64], Some(I64)),
+            ("talqor_str_replace",     &[I64, I64, I64], Some(I64)),
+            ("talqor_str_split",       &[I64, I64], Some(I64)),
+
+            // --- Stdlib: io ---
+            ("talqor_io_read_line",    &[],    Some(I64)),
+            ("talqor_io_read_file",    &[I64], Some(I64)),
+            ("talqor_io_write_file",   &[I64, I64], Some(I64)),
+            ("talqor_io_file_exists",  &[I64], Some(I64)),
+
+            // --- Phase 4: async task runtime (ADR 0003) ---
+            ("talqor_task_new",           &[I64, I64, I64], Some(I64)),
+            ("talqor_timer_new",          &[I64],           Some(I64)),
+            ("talqor_io_read_line_async", &[],              Some(I64)),
+            ("talqor_task_get_state",     &[I64],           Some(I64)),
+            ("talqor_task_set_state",     &[I64, I64],      None),
+            ("talqor_task_set_local_i64", &[I64, I64, I64], None),
+            ("talqor_task_get_local_i64", &[I64, I64],      Some(I64)),
+            ("talqor_task_set_local_f64", &[I64, I64, F64], None),
+            ("talqor_task_get_local_f64", &[I64, I64],      Some(F64)),
+            ("talqor_task_set_awaiting",  &[I64, I64],      None),
+            ("talqor_task_get_awaiting",  &[I64],           Some(I64)),
+            ("talqor_task_propagate_error",&[I64],          None),
+            ("talqor_task_await_result",  &[I64, I64],      Some(I64)),
+            ("talqor_task_set_result_i64",&[I64, I64, I64], None),
+            ("talqor_task_set_result_f64",&[I64, F64],      None),
+            ("talqor_task_get_result_i64",&[I64],           Some(I64)),
+            ("talqor_task_get_result_f64",&[I64],           Some(F64)),
+            ("talqor_task_get_status",    &[I64],           Some(I64)),
+            ("talqor_task_poll",          &[I64],           Some(I64)),
+            ("talqor_task_run",           &[I64],           Some(I64)),
+        ];
+
+        for (name, params, ret) in rt_sigs {
+            let mut sig = self.module.make_signature();
+            for &p in *params {
+                sig.params.push(AbiParam::new(p));
+            }
+            if let Some(r) = ret {
+                sig.returns.push(AbiParam::new(*r));
+            }
+
+            let id = self
+                .module
+                .declare_function(name, Linkage::Import, &sig)
+                .map_err(|e| format!("declare {}: {}", name, e))?;
+            self.runtime_funcs.insert(name.to_string(), id);
+        }
+
+        #[cfg(feature = "python")]
+        {
+            let py_rt_sigs: &[(&str, &[Type], Option<Type>)] = &[
+                ("talqor_py_import",     &[I64],           Some(I64)),
+                ("talqor_py_call",       &[I64, I64, I64], Some(I64)),
+                ("talqor_py_call_func",  &[I64, I64],      Some(I64)),
+                ("talqor_py_getattr",    &[I64, I64],      Some(I64)),
+                ("talqor_py_setattr",    &[I64, I64, I64], Some(I64)),
+                ("talqor_py_to_int",     &[I64],           Some(I64)),
+                ("talqor_py_to_float",   &[I64],           Some(F64)),
+                ("talqor_py_to_str",     &[I64],           Some(I64)),
+                ("talqor_py_to_bool",    &[I64],           Some(I64)),
+                ("talqor_py_to_list",    &[I64],           Some(I64)),
+                ("talqor_py_to_dict",    &[I64],           Some(I64)),
+                ("talqor_py_from_int",   &[I64],           Some(I64)),
+                ("talqor_py_from_float", &[F64],           Some(I64)),
+                ("talqor_py_from_str",   &[I64],           Some(I64)),
+                ("talqor_py_from_bool",  &[I64],           Some(I64)),
+                ("talqor_py_from_list",  &[I64],           Some(I64)),
+                ("talqor_py_from_dict",  &[I64],           Some(I64)),
+            ];
+
+            for (name, params, ret) in py_rt_sigs {
+                let mut sig = self.module.make_signature();
+                for &p in *params {
+                    sig.params.push(AbiParam::new(p));
+                }
+                if let Some(r) = ret {
+                    sig.returns.push(AbiParam::new(*r));
+                }
+
+                let id = self
+                    .module
+                    .declare_function(name, Linkage::Import, &sig)
+                    .map_err(|e| format!("declare {}: {}", name, e))?;
+                self.runtime_funcs.insert(name.to_string(), id);
+            }
+        }
+
+        Ok(())
+    }
+
+    fn declare_user_function(&mut self, func: &MirFunction) -> Result<(), String> {
+        let mut sig = self.module.make_signature();
+        for p in &func.sig.params {
+            sig.params.push(AbiParam::new(ty_to_cl(*p)));
+        }
+        if func.sig.return_ty != TyKind::Void {
+            sig.returns.push(AbiParam::new(ty_to_cl(func.sig.return_ty)));
+        }
+
+        // __talqor_main needs Export linkage for AOT linking
+        let linkage = if func.name == "__talqor_main" {
+            Linkage::Export
+        } else {
+            Linkage::Local
+        };
+        let id = self
+            .module
+            .declare_function(&func.name, linkage, &sig)
+            .map_err(|e| format!("declare {}: {}", func.name, e))?;
+        self.compiled_funcs.insert(func.name.clone(), id);
+        Ok(())
+    }
+
+    // -- Function compilation --
+
+    fn define_function(&mut self, func: &MirFunction) -> Result<(), String> {
+        let func_id = *self
+            .compiled_funcs
+            .get(&func.name)
+            .ok_or_else(|| format!("undeclared function: {}", func.name))?;
+
+        let mut ctx = self.module.make_context();
+
+        // Build signature
+        for p in &func.sig.params {
+            ctx.func.signature.params.push(AbiParam::new(ty_to_cl(*p)));
+        }
+        if func.sig.return_ty != TyKind::Void {
+            ctx.func
+                .signature
+                .returns
+                .push(AbiParam::new(ty_to_cl(func.sig.return_ty)));
+        }
+
+        let mut fb_ctx = FunctionBuilderContext::new();
+        let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+
+        // Declare all Cranelift variables for MIR locals
+        let mut variables: Vec<Variable> = Vec::new();
+        for local in &func.locals {
+            let cl_ty = ty_to_cl(local.ty);
+            let var = builder.declare_var(cl_ty);
+            variables.push(var);
+        }
+
+        // Create all Cranelift blocks
+        let mut cl_blocks: Vec<Block> = Vec::new();
+        for _ in &func.blocks {
+            cl_blocks.push(builder.create_block());
+        }
+
+        // Entry block: append params
+        let entry = cl_blocks[0];
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+
+        // Bind function params to variables
+        let params_vals: Vec<Value> = builder.block_params(entry).to_vec();
+        for (i, val) in params_vals.iter().enumerate() {
+            if i < variables.len() {
+                builder.def_var(variables[i], *val);
+            }
+        }
+
+        // Initialize all non-param locals to zero
+        for local in &func.locals {
+            let idx = local.id as usize;
+            if idx >= func.sig.params.len() {
+                let zero = match local.ty {
+                    TyKind::Float64 => builder.ins().f64const(0.0),
+                    _ => builder.ins().iconst(I64, 0),
+                };
+                builder.def_var(variables[idx], zero);
+            }
+        }
+
+        // Import function references (both user and runtime)
+        let mut func_refs: HashMap<String, FuncRef> = HashMap::new();
+        for (name, &fid) in &self.compiled_funcs {
+            let func_ref = self.module.declare_func_in_func(fid, builder.func);
+            func_refs.insert(name.clone(), func_ref);
+        }
+        for (name, &fid) in &self.runtime_funcs {
+            let func_ref = self.module.declare_func_in_func(fid, builder.func);
+            func_refs.insert(name.clone(), func_ref);
+        }
+
+        // Compile each block
+        for (mir_block_idx, mir_block) in func.blocks.iter().enumerate() {
+            let cl_block = cl_blocks[mir_block_idx];
+
+            if mir_block_idx > 0 {
+                builder.switch_to_block(cl_block);
+            }
+
+            // Emit statements
+            for stmt in &mir_block.stmts {
+                match stmt {
+                    MirStmt::Assign(dst, rvalue) => {
+                        let val = emit_rvalue(
+                            &mut builder,
+                            rvalue,
+                            &variables,
+                            &func_refs,
+                            &func.locals,
+                            &self.module,
+                        );
+                        builder.def_var(variables[*dst as usize], val);
+                    }
+                }
+            }
+
+            // Emit terminator
+            if let Some(ref term) = mir_block.terminator {
+                match term {
+                    MirTerminator::Return(op) => {
+                        let val = load_operand(&mut builder, op, &variables, &func.locals);
+                        // ARC: release pointer-type locals before return (skip main, params, return value)
+                        if func.name != "__talqor_main" {
+                            let ret_local = if let MirOperand::Local(id) = op { Some(*id) } else { None };
+                            emit_arc_cleanup(&mut builder, &variables, &func.locals, &func_refs, func.sig.params.len(), ret_local, &func.moved_locals);
+                        }
+                        builder.ins().return_(&[val]);
+                    }
+                    MirTerminator::ReturnVoid => {
+                        // ARC: release pointer-type locals before return (skip main, params)
+                        if func.name != "__talqor_main" {
+                            emit_arc_cleanup(&mut builder, &variables, &func.locals, &func_refs, func.sig.params.len(), None, &func.moved_locals);
+                        }
+                        builder.ins().return_(&[]);
+                    }
+                    MirTerminator::Goto(target) => {
+                        builder.ins().jump(cl_blocks[*target as usize], &[]);
+                    }
+                    MirTerminator::Branch {
+                        cond,
+                        then_block,
+                        else_block,
+                    } => {
+                        let cond_val =
+                            load_operand(&mut builder, cond, &variables, &func.locals);
+                        builder.ins().brif(
+                            cond_val,
+                            cl_blocks[*then_block as usize],
+                            &[],
+                            cl_blocks[*else_block as usize],
+                            &[],
+                        );
+                    }
+                }
+            }
+        }
+
+        // Seal all blocks at once (after all branches are placed — critical for while loops)
+        builder.seal_all_blocks();
+        builder.finalize();
+
+        self.module
+            .define_function(func_id, &mut ctx)
+            .map_err(|e| format!("define {}: {}", func.name, e))?;
+        self.module.clear_context(&mut ctx);
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JIT Compiler — wraps CraneliftCompiler<JITModule>
+// ---------------------------------------------------------------------------
+
+pub struct JitCompiler {
+    inner: CraneliftCompiler<JITModule>,
+}
+
+impl JitCompiler {
+    pub fn new() -> Result<Self, String> {
+        let mut flag_builder = settings::builder();
+        flag_builder
+            .set("opt_level", "speed")
+            .map_err(|e| format!("cranelift settings: {}", e))?;
+        flag_builder
+            .set("is_pic", "false")
+            .map_err(|e| format!("cranelift settings: {}", e))?;
+
+        let isa_builder = cranelift_native::builder()
+            .map_err(|e| format!("cranelift native ISA: {}", e))?;
+        let isa = isa_builder
+            .finish(settings::Flags::new(flag_builder))
+            .map_err(|e| format!("cranelift ISA: {}", e))?;
+
+        let mut jit_builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
+
+        // Register ALL runtime symbols for JIT resolution
+        register_jit_symbols(&mut jit_builder);
+
+        // Fallback for user-declared `extern "C"` symbols (ADR 0001).
+        // Resolves unknown names via the host process's symbol table —
+        // dlsym(RTLD_DEFAULT, name) on Unix, GetProcAddress on Windows.
+        jit_builder.symbol_lookup_fn(Box::new(|name: &str| {
+            host_symbol_lookup(name)
+        }));
+
+        let module = JITModule::new(jit_builder);
+        Ok(Self {
+            inner: CraneliftCompiler::new(module),
+        })
+    }
+
+    pub fn compile_and_run(&mut self, mir: &MirModule) -> Result<(), String> {
+        self.inner.compile_module(mir)?;
+
+        self.inner.module
+            .finalize_definitions()
+            .map_err(|e| format!("finalize: {}", e))?;
+
+        if let Some(&main_id) = self.inner.compiled_funcs.get("__talqor_main") {
+            let main_ptr = self.inner.module.get_finalized_function(main_id);
+            let main_fn: extern "C" fn() = unsafe { std::mem::transmute(main_ptr) };
+            main_fn();
+        }
+
+        Ok(())
+    }
+}
+
+/// Register all runtime function pointers for JIT symbol resolution.
+fn register_jit_symbols(jit_builder: &mut JITBuilder) {
+    // Object operations
+    jit_builder.symbol("talqor_obj_new", runtime::talqor_obj_new as *const u8);
+    jit_builder.symbol("talqor_struct_new", runtime::talqor_struct_new as *const u8);
+    jit_builder.symbol("talqor_obj_get", runtime::talqor_obj_get as *const u8);
+    jit_builder.symbol("talqor_obj_get_f64", runtime::talqor_obj_get_f64 as *const u8);
+    jit_builder.symbol("talqor_obj_set", runtime::talqor_obj_set as *const u8);
+    jit_builder.symbol("talqor_obj_set_f64", runtime::talqor_obj_set_f64 as *const u8);
+    jit_builder.symbol("talqor_obj_set_tag", runtime::talqor_obj_set_tag as *const u8);
+    jit_builder.symbol("talqor_obj_clone", runtime::talqor_obj_clone as *const u8);
+
+    // List operations
+    jit_builder.symbol("talqor_list_new", runtime::talqor_list_new as *const u8);
+    jit_builder.symbol("talqor_list_push", runtime::talqor_list_push as *const u8);
+    jit_builder.symbol("talqor_list_push_f64", runtime::talqor_list_push_f64 as *const u8);
+    jit_builder.symbol("talqor_list_len", runtime::talqor_list_len as *const u8);
+    jit_builder.symbol("talqor_list_get_tag", runtime::talqor_list_get_tag as *const u8);
+    jit_builder.symbol("talqor_list_get_data", runtime::talqor_list_get_data as *const u8);
+    jit_builder.symbol("talqor_list_get_data_f64", runtime::talqor_list_get_data_f64 as *const u8);
+    jit_builder.symbol("talqor_list_set", runtime::talqor_list_set as *const u8);
+    jit_builder.symbol("talqor_list_slice", runtime::talqor_list_slice as *const u8);
+
+    // Tuple operations
+    jit_builder.symbol("talqor_tuple_new", runtime::talqor_tuple_new as *const u8);
+    jit_builder.symbol("talqor_tuple_set", runtime::talqor_tuple_set as *const u8);
+    jit_builder.symbol("talqor_tuple_set_f64", runtime::talqor_tuple_set_f64 as *const u8);
+    jit_builder.symbol("talqor_tuple_get_tag", runtime::talqor_tuple_get_tag as *const u8);
+    jit_builder.symbol("talqor_tuple_get_data", runtime::talqor_tuple_get_data as *const u8);
+    jit_builder.symbol("talqor_tuple_get_data_f64", runtime::talqor_tuple_get_data_f64 as *const u8);
+    jit_builder.symbol("talqor_tuple_len", runtime::talqor_tuple_len as *const u8);
+
+    // Dict operations
+    jit_builder.symbol("talqor_dict_new", runtime::talqor_dict_new as *const u8);
+    jit_builder.symbol("talqor_dict_set", runtime::talqor_dict_set as *const u8);
+    jit_builder.symbol("talqor_dict_set_f64", runtime::talqor_dict_set_f64 as *const u8);
+    jit_builder.symbol("talqor_dict_get_tag", runtime::talqor_dict_get_tag as *const u8);
+    jit_builder.symbol("talqor_dict_get_data", runtime::talqor_dict_get_data as *const u8);
+    jit_builder.symbol("talqor_dict_get_data_f64", runtime::talqor_dict_get_data_f64 as *const u8);
+    jit_builder.symbol("talqor_dict_len", runtime::talqor_dict_len as *const u8);
+
+    // Vector operations
+    jit_builder.symbol("talqor_vec_new", runtime::talqor_vec_new as *const u8);
+    jit_builder.symbol("talqor_vec_push", runtime::talqor_vec_push as *const u8);
+    jit_builder.symbol("talqor_vec_get", runtime::talqor_vec_get as *const u8);
+    jit_builder.symbol("talqor_vec_set", runtime::talqor_vec_set as *const u8);
+    jit_builder.symbol("talqor_vec_len", runtime::talqor_vec_len as *const u8);
+
+    // Closure operations
+    jit_builder.symbol("talqor_closure_new", runtime::talqor_closure_new as *const u8);
+    jit_builder.symbol("talqor_closure_get_func", runtime::talqor_closure_get_func as *const u8);
+    jit_builder.symbol("talqor_closure_get_env", runtime::talqor_closure_get_env as *const u8);
+    jit_builder.symbol("talqor_closure_set_env", runtime::talqor_closure_set_env as *const u8);
+    jit_builder.symbol("talqor_closure_set_env_tag", runtime::talqor_closure_set_env_tag as *const u8);
+
+    // Iterator operations
+    jit_builder.symbol("talqor_iter_begin", runtime::talqor_iter_begin as *const u8);
+    jit_builder.symbol("talqor_iter_yield", runtime::talqor_iter_yield as *const u8);
+    jit_builder.symbol("talqor_iter_yield_f64", runtime::talqor_iter_yield_f64 as *const u8);
+    jit_builder.symbol("talqor_iter_end", runtime::talqor_iter_end as *const u8);
+    jit_builder.symbol("talqor_iter_from_list", runtime::talqor_iter_from_list as *const u8);
+    jit_builder.symbol("talqor_iter_from_range", runtime::talqor_iter_from_range as *const u8);
+    jit_builder.symbol("talqor_iter_has_next", runtime::talqor_iter_has_next as *const u8);
+    jit_builder.symbol("talqor_iter_next_tag", runtime::talqor_iter_next_tag as *const u8);
+    jit_builder.symbol("talqor_iter_next_data", runtime::talqor_iter_next_data as *const u8);
+
+    // Exception operations
+    jit_builder.symbol("talqor_raise", runtime::talqor_raise as *const u8);
+    jit_builder.symbol("talqor_has_exception", runtime::talqor_has_exception as *const u8);
+    jit_builder.symbol("talqor_get_exception", runtime::talqor_get_exception as *const u8);
+    jit_builder.symbol("talqor_clear_exception", runtime::talqor_clear_exception as *const u8);
+    jit_builder.symbol("talqor_giveup", runtime::talqor_giveup as *const u8);
+
+    // Print operations
+    jit_builder.symbol("talqor_print_int", runtime::talqor_print_int as *const u8);
+    jit_builder.symbol("talqor_print_float", runtime::talqor_print_float as *const u8);
+    jit_builder.symbol("talqor_print_bool", runtime::talqor_print_bool as *const u8);
+    jit_builder.symbol("talqor_print_str", runtime::talqor_print_str as *const u8);
+
+    // Write operations
+    jit_builder.symbol("talqor_write_int", runtime::talqor_write_int as *const u8);
+    jit_builder.symbol("talqor_write_float", runtime::talqor_write_float as *const u8);
+    jit_builder.symbol("talqor_write_bool", runtime::talqor_write_bool as *const u8);
+    jit_builder.symbol("talqor_write_str", runtime::talqor_write_str as *const u8);
+    jit_builder.symbol("talqor_write_obj", runtime::talqor_write_obj as *const u8);
+    jit_builder.symbol("talqor_write_tagged", runtime::talqor_write_tagged as *const u8);
+    jit_builder.symbol("talqor_write_list", runtime::talqor_write_list as *const u8);
+    jit_builder.symbol("talqor_write_tuple", runtime::talqor_write_tuple as *const u8);
+    jit_builder.symbol("talqor_write_dict", runtime::talqor_write_dict as *const u8);
+    jit_builder.symbol("talqor_write_vec", runtime::talqor_write_vec as *const u8);
+    jit_builder.symbol("talqor_write_space", runtime::talqor_write_space as *const u8);
+    jit_builder.symbol("talqor_write_newline", runtime::talqor_write_newline as *const u8);
+
+    // String operations
+    jit_builder.symbol("talqor_str_from_int", runtime::talqor_str_from_int as *const u8);
+    jit_builder.symbol("talqor_str_from_float", runtime::talqor_str_from_float as *const u8);
+    jit_builder.symbol("talqor_str_from_bool", runtime::talqor_str_from_bool as *const u8);
+    jit_builder.symbol("talqor_str_concat", runtime::talqor_str_concat as *const u8);
+    jit_builder.symbol("talqor_str_lit", runtime::talqor_str_lit as *const u8);
+    jit_builder.symbol("talqor_str_eq", runtime::talqor_str_eq as *const u8);
+    jit_builder.symbol("talqor_str_len", runtime::talqor_str_len as *const u8);
+
+    // Math / builtins
+    jit_builder.symbol("talqor_pow_int", runtime::talqor_pow_int as *const u8);
+    jit_builder.symbol("talqor_pow_float", runtime::talqor_pow_float as *const u8);
+    jit_builder.symbol("talqor_range", runtime::talqor_range as *const u8);
+    jit_builder.symbol("talqor_len", runtime::talqor_len as *const u8);
+    jit_builder.symbol("talqor_type_of", runtime::talqor_type_of as *const u8);
+    jit_builder.symbol("talqor_int_cast", runtime::talqor_int_cast as *const u8);
+    jit_builder.symbol("talqor_float_cast", runtime::talqor_float_cast as *const u8);
+    jit_builder.symbol("talqor_append", runtime::talqor_append as *const u8);
+    jit_builder.symbol("talqor_arc_retain", runtime::talqor_arc_retain as *const u8);
+    jit_builder.symbol("talqor_arc_release", runtime::talqor_arc_release as *const u8);
+    jit_builder.symbol("talqor_flush", runtime::talqor_flush as *const u8);
+
+    // Stdlib: math
+    jit_builder.symbol("talqor_math_sqrt", runtime::talqor_math_sqrt as *const u8);
+    jit_builder.symbol("talqor_math_sin", runtime::talqor_math_sin as *const u8);
+    jit_builder.symbol("talqor_math_cos", runtime::talqor_math_cos as *const u8);
+    jit_builder.symbol("talqor_math_tan", runtime::talqor_math_tan as *const u8);
+    jit_builder.symbol("talqor_math_asin", runtime::talqor_math_asin as *const u8);
+    jit_builder.symbol("talqor_math_acos", runtime::talqor_math_acos as *const u8);
+    jit_builder.symbol("talqor_math_atan", runtime::talqor_math_atan as *const u8);
+    jit_builder.symbol("talqor_math_atan2", runtime::talqor_math_atan2 as *const u8);
+    jit_builder.symbol("talqor_math_log", runtime::talqor_math_log as *const u8);
+    jit_builder.symbol("talqor_math_log10", runtime::talqor_math_log10 as *const u8);
+    jit_builder.symbol("talqor_math_log2", runtime::talqor_math_log2 as *const u8);
+    jit_builder.symbol("talqor_math_exp", runtime::talqor_math_exp as *const u8);
+    jit_builder.symbol("talqor_math_floor", runtime::talqor_math_floor as *const u8);
+    jit_builder.symbol("talqor_math_ceil", runtime::talqor_math_ceil as *const u8);
+    jit_builder.symbol("talqor_math_round", runtime::talqor_math_round as *const u8);
+    jit_builder.symbol("talqor_math_abs_f64", runtime::talqor_math_abs_f64 as *const u8);
+    jit_builder.symbol("talqor_math_abs_i64", runtime::talqor_math_abs_i64 as *const u8);
+    jit_builder.symbol("talqor_math_min_i64", runtime::talqor_math_min_i64 as *const u8);
+    jit_builder.symbol("talqor_math_max_i64", runtime::talqor_math_max_i64 as *const u8);
+    jit_builder.symbol("talqor_math_min_f64", runtime::talqor_math_min_f64 as *const u8);
+    jit_builder.symbol("talqor_math_max_f64", runtime::talqor_math_max_f64 as *const u8);
+
+    // Stdlib: string
+    jit_builder.symbol("talqor_str_upper", runtime::talqor_str_upper as *const u8);
+    jit_builder.symbol("talqor_str_lower", runtime::talqor_str_lower as *const u8);
+    jit_builder.symbol("talqor_str_trim", runtime::talqor_str_trim as *const u8);
+    jit_builder.symbol("talqor_str_contains", runtime::talqor_str_contains as *const u8);
+    jit_builder.symbol("talqor_str_starts_with", runtime::talqor_str_starts_with as *const u8);
+    jit_builder.symbol("talqor_str_ends_with", runtime::talqor_str_ends_with as *const u8);
+    jit_builder.symbol("talqor_str_replace", runtime::talqor_str_replace as *const u8);
+    jit_builder.symbol("talqor_str_split", runtime::talqor_str_split as *const u8);
+
+    // Stdlib: io
+    jit_builder.symbol("talqor_io_read_line", runtime::talqor_io_read_line as *const u8);
+    jit_builder.symbol("talqor_io_read_file", runtime::talqor_io_read_file as *const u8);
+    jit_builder.symbol("talqor_io_write_file", runtime::talqor_io_write_file as *const u8);
+    jit_builder.symbol("talqor_io_file_exists", runtime::talqor_io_file_exists as *const u8);
+
+    // Phase 4: async task runtime (ADR 0003)
+    jit_builder.symbol("talqor_task_new", runtime::talqor_task_new as *const u8);
+    jit_builder.symbol("talqor_timer_new", runtime::talqor_timer_new as *const u8);
+    jit_builder.symbol("talqor_io_read_line_async", runtime::talqor_io_read_line_async as *const u8);
+    jit_builder.symbol("talqor_task_get_state", runtime::talqor_task_get_state as *const u8);
+    jit_builder.symbol("talqor_task_set_state", runtime::talqor_task_set_state as *const u8);
+    jit_builder.symbol("talqor_task_set_local_i64", runtime::talqor_task_set_local_i64 as *const u8);
+    jit_builder.symbol("talqor_task_get_local_i64", runtime::talqor_task_get_local_i64 as *const u8);
+    jit_builder.symbol("talqor_task_set_local_f64", runtime::talqor_task_set_local_f64 as *const u8);
+    jit_builder.symbol("talqor_task_get_local_f64", runtime::talqor_task_get_local_f64 as *const u8);
+    jit_builder.symbol("talqor_task_set_awaiting", runtime::talqor_task_set_awaiting as *const u8);
+    jit_builder.symbol("talqor_task_get_awaiting", runtime::talqor_task_get_awaiting as *const u8);
+    jit_builder.symbol("talqor_task_propagate_error", runtime::talqor_task_propagate_error as *const u8);
+    jit_builder.symbol("talqor_task_await_result", runtime::talqor_task_await_result as *const u8);
+    jit_builder.symbol("talqor_task_set_result_i64", runtime::talqor_task_set_result_i64 as *const u8);
+    jit_builder.symbol("talqor_task_set_result_f64", runtime::talqor_task_set_result_f64 as *const u8);
+    jit_builder.symbol("talqor_task_get_result_i64", runtime::talqor_task_get_result_i64 as *const u8);
+    jit_builder.symbol("talqor_task_get_result_f64", runtime::talqor_task_get_result_f64 as *const u8);
+    jit_builder.symbol("talqor_task_get_status", runtime::talqor_task_get_status as *const u8);
+    jit_builder.symbol("talqor_task_poll", runtime::talqor_task_poll as *const u8);
+    jit_builder.symbol("talqor_task_run", runtime::talqor_task_run as *const u8);
+
+    #[cfg(feature = "python")]
+    {
+        jit_builder.symbol("talqor_py_import", runtime::talqor_py_import as *const u8);
+        jit_builder.symbol("talqor_py_call", runtime::talqor_py_call as *const u8);
+        jit_builder.symbol("talqor_py_call_func", runtime::talqor_py_call_func as *const u8);
+        jit_builder.symbol("talqor_py_getattr", runtime::talqor_py_getattr as *const u8);
+        jit_builder.symbol("talqor_py_setattr", runtime::talqor_py_setattr as *const u8);
+        jit_builder.symbol("talqor_py_to_int", runtime::talqor_py_to_int as *const u8);
+        jit_builder.symbol("talqor_py_to_float", runtime::talqor_py_to_float as *const u8);
+        jit_builder.symbol("talqor_py_to_str", runtime::talqor_py_to_str as *const u8);
+        jit_builder.symbol("talqor_py_to_bool", runtime::talqor_py_to_bool as *const u8);
+        jit_builder.symbol("talqor_py_to_list", runtime::talqor_py_to_list as *const u8);
+        jit_builder.symbol("talqor_py_to_dict", runtime::talqor_py_to_dict as *const u8);
+        jit_builder.symbol("talqor_py_from_int", runtime::talqor_py_from_int as *const u8);
+        jit_builder.symbol("talqor_py_from_float", runtime::talqor_py_from_float as *const u8);
+        jit_builder.symbol("talqor_py_from_str", runtime::talqor_py_from_str as *const u8);
+        jit_builder.symbol("talqor_py_from_bool", runtime::talqor_py_from_bool as *const u8);
+        jit_builder.symbol("talqor_py_from_list", runtime::talqor_py_from_list as *const u8);
+        jit_builder.symbol("talqor_py_from_dict", runtime::talqor_py_from_dict as *const u8);
+    }
+}
+
+/// Look up a symbol in the host process (ADR 0001).
+/// On Unix: dlsym(RTLD_DEFAULT, name).
+/// On Windows: walks loaded modules via GetProcAddress.
+fn host_symbol_lookup(name: &str) -> Option<*const u8> {
+    #[cfg(unix)]
+    unsafe {
+        use std::ffi::CString;
+        extern "C" {
+            fn dlsym(handle: *mut std::ffi::c_void, symbol: *const i8) -> *mut std::ffi::c_void;
+        }
+        const RTLD_DEFAULT: *mut std::ffi::c_void = std::ptr::null_mut();
+        let cname = CString::new(name).ok()?;
+        let ptr = dlsym(RTLD_DEFAULT, cname.as_ptr());
+        if ptr.is_null() { None } else { Some(ptr as *const u8) }
+    }
+    #[cfg(windows)]
+    unsafe {
+        use std::ffi::CString;
+        type HMODULE = *mut std::ffi::c_void;
+        type FARPROC = *mut std::ffi::c_void;
+        extern "system" {
+            fn GetModuleHandleA(lpModuleName: *const i8) -> HMODULE;
+            fn GetProcAddress(hModule: HMODULE, lpProcName: *const i8) -> FARPROC;
+            fn LoadLibraryA(lpLibFileName: *const i8) -> HMODULE;
+        }
+        let cname = CString::new(name).ok()?;
+
+        // 1. Main process module.
+        let exe_mod = GetModuleHandleA(std::ptr::null());
+        if !exe_mod.is_null() {
+            let ptr = GetProcAddress(exe_mod, cname.as_ptr());
+            if !ptr.is_null() {
+                return Some(ptr as *const u8);
+            }
+        }
+
+        // 2. C runtime — msvcrt covers libc names like abs, strlen, printf.
+        for lib in &[b"msvcrt.dll\0".as_ptr() as *const i8,
+                     b"ucrtbase.dll\0".as_ptr() as *const i8,
+                     b"kernel32.dll\0".as_ptr() as *const i8] {
+            let h = LoadLibraryA(*lib);
+            if !h.is_null() {
+                let ptr = GetProcAddress(h, cname.as_ptr());
+                if !ptr.is_null() {
+                    return Some(ptr as *const u8);
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = name;
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AOT Compiler — wraps CraneliftCompiler<ObjectModule>
+// ---------------------------------------------------------------------------
+
+pub struct AotCompiler {
+    inner: CraneliftCompiler<ObjectModule>,
+}
+
+impl AotCompiler {
+    pub fn new() -> Result<Self, String> {
+        let mut flag_builder = settings::builder();
+        flag_builder
+            .set("opt_level", "speed")
+            .map_err(|e| format!("cranelift settings: {}", e))?;
+        flag_builder
+            .set("is_pic", "false")
+            .map_err(|e| format!("cranelift settings: {}", e))?;
+
+        let isa_builder = cranelift_native::builder()
+            .map_err(|e| format!("cranelift native ISA: {}", e))?;
+        let isa = isa_builder
+            .finish(settings::Flags::new(flag_builder))
+            .map_err(|e| format!("cranelift ISA: {}", e))?;
+
+        let obj_builder = ObjectBuilder::new(
+            isa,
+            "talqor_module",
+            cranelift_module::default_libcall_names(),
+        ).map_err(|e| format!("object builder: {}", e))?;
+
+        let module = ObjectModule::new(obj_builder);
+        Ok(Self {
+            inner: CraneliftCompiler::new(module),
+        })
+    }
+
+    pub fn compile_to_object(mut self, mir: &MirModule, output_path: &Path) -> Result<(), String> {
+        // Compile all MIR functions
+        self.inner.compile_module(mir)?;
+
+        // Produce the object file
+        // __talqor_main is exported with Export linkage so the linker wrapper can call it
+        let product = self.inner.module.finish();
+        let bytes = product.emit()
+            .map_err(|e| format!("emit object: {}", e))?;
+
+        std::fs::write(output_path, bytes)
+            .map_err(|e| format!("write object file '{}': {}", output_path.display(), e))?;
+
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers: MIR types → Cranelift types
+// ---------------------------------------------------------------------------
+
+fn ty_to_cl(ty: TyKind) -> Type {
+    match ty {
+        TyKind::Float64 => F64,
+        // All pointer-sized / integer-sized types → I64
+        TyKind::Int64
+        | TyKind::Bool
+        | TyKind::String
+        | TyKind::None
+        | TyKind::Void
+        | TyKind::Object
+        | TyKind::List
+        | TyKind::Tuple
+        | TyKind::Dict
+        | TyKind::Vector
+        | TyKind::Closure
+        | TyKind::Iterator
+        | TyKind::Exception
+        | TyKind::Task
+        | TyKind::PyObject => I64,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Load a MIR operand to a Cranelift Value
+// ---------------------------------------------------------------------------
+
+fn load_operand(
+    builder: &mut FunctionBuilder,
+    op: &MirOperand,
+    vars: &[Variable],
+    _locals: &[MirLocal],
+) -> Value {
+    match op {
+        MirOperand::ConstInt(v) => builder.ins().iconst(I64, *v),
+        MirOperand::ConstFloat(v) => builder.ins().f64const(*v),
+        MirOperand::ConstBool(v) => builder.ins().iconst(I64, if *v { 1 } else { 0 }),
+        MirOperand::Local(id) => builder.use_var(vars[*id as usize]),
+    }
+}
+
+/// Load an operand, but coerce to a specific Cranelift type if needed.
+/// For RuntimeCall emission where arg_types dictate the expected type.
+fn load_operand_as(
+    builder: &mut FunctionBuilder,
+    op: &MirOperand,
+    vars: &[Variable],
+    locals: &[MirLocal],
+    expected: Type,
+) -> Value {
+    let val = load_operand(builder, op, vars, locals);
+    let actual = builder.func.dfg.value_type(val);
+    if actual == expected {
+        val
+    } else if actual == I64 && expected == F64 {
+        builder.ins().bitcast(F64, MemFlags::new(), val)
+    } else if actual == F64 && expected == I64 {
+        builder.ins().bitcast(I64, MemFlags::new(), val)
+    } else {
+        val
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Emit a MIR RValue as Cranelift instructions, return the result Value
+// ---------------------------------------------------------------------------
+
+fn emit_rvalue<M: Module>(
+    builder: &mut FunctionBuilder,
+    rvalue: &MirRValue,
+    vars: &[Variable],
+    func_refs: &HashMap<String, FuncRef>,
+    locals: &[MirLocal],
+    module: &M,
+) -> Value {
+    match rvalue {
+        MirRValue::Use(op) => load_operand(builder, op, vars, locals),
+
+        MirRValue::BinaryOp(op, left, right, ty) => {
+            let l = load_operand(builder, left, vars, locals);
+            let r = load_operand(builder, right, vars, locals);
+            emit_binary(builder, *op, l, r, *ty)
+        }
+
+        MirRValue::UnaryOp(op, operand, ty) => {
+            let v = load_operand(builder, operand, vars, locals);
+            emit_unary(builder, *op, v, *ty)
+        }
+
+        MirRValue::Call { func, args, ret_ty } => {
+            let func_ref = func_refs
+                .get(func)
+                .unwrap_or_else(|| panic!("undefined function in codegen: {}", func));
+            let arg_vals: Vec<Value> = args
+                .iter()
+                .map(|a| load_operand(builder, a, vars, locals))
+                .collect();
+            let inst = builder.ins().call(*func_ref, &arg_vals);
+            if *ret_ty == TyKind::Void {
+                builder.ins().iconst(I64, 0)
+            } else {
+                builder.inst_results(inst)[0]
+            }
+        }
+
+        // ---- Phase 2: RuntimeCall ----
+        MirRValue::RuntimeCall {
+            func,
+            args,
+            arg_types,
+            ret_ty,
+        } => {
+            let func_ref = func_refs
+                .get(func.as_str())
+                .unwrap_or_else(|| panic!("undefined runtime function in codegen: {}", func));
+
+            // Load args with correct types based on arg_types
+            let arg_vals: Vec<Value> = args
+                .iter()
+                .zip(arg_types.iter())
+                .map(|(a, ty)| {
+                    let expected_cl = ty_to_cl(*ty);
+                    load_operand_as(builder, a, vars, locals, expected_cl)
+                })
+                .collect();
+
+            let inst = builder.ins().call(*func_ref, &arg_vals);
+
+            match ret_ty {
+                TyKind::Void => builder.ins().iconst(I64, 0),
+                _ => builder.inst_results(inst)[0],
+            }
+        }
+
+        // ---- Phase 2: FuncAddr ----
+        MirRValue::FuncAddr(name) => {
+            // All functions are already imported into func_refs during define_function
+            let func_ref = func_refs
+                .get(name.as_str())
+                .unwrap_or_else(|| panic!("FuncAddr: undefined function '{}'", name));
+            builder.ins().func_addr(I64, *func_ref)
+        }
+
+        // ---- Phase 2: ClosureCall ----
+        MirRValue::ClosureCall {
+            closure,
+            args,
+            arg_types,
+            ret_ty,
+        } => {
+            // 1. Get the closure pointer
+            let closure_ptr = load_operand(builder, closure, vars, locals);
+
+            // 2. Get the function pointer from the closure
+            let get_func_ref = func_refs["talqor_closure_get_func"];
+            let inst = builder.ins().call(get_func_ref, &[closure_ptr]);
+            let func_ptr = builder.inst_results(inst)[0];
+
+            // 3. Build the call_indirect signature: (env_ptr: I64, params...) -> ret_ty
+            let mut sig = module.make_signature();
+            // First param is always the environment pointer (the closure itself)
+            sig.params.push(AbiParam::new(I64));
+            // Then the user's parameters
+            for aty in arg_types {
+                sig.params.push(AbiParam::new(ty_to_cl(*aty)));
+            }
+            if *ret_ty != TyKind::Void {
+                sig.returns.push(AbiParam::new(ty_to_cl(*ret_ty)));
+            }
+
+            let sig_ref = builder.import_signature(sig);
+
+            // 4. Build argument list: [closure_ptr, args...]
+            let mut call_args: Vec<Value> = Vec::with_capacity(1 + args.len());
+            call_args.push(closure_ptr);
+            for (a, aty) in args.iter().zip(arg_types.iter()) {
+                call_args.push(load_operand_as(builder, a, vars, locals, ty_to_cl(*aty)));
+            }
+
+            // 5. call_indirect
+            let inst = builder
+                .ins()
+                .call_indirect(sig_ref, func_ptr, &call_args);
+
+            if *ret_ty == TyKind::Void {
+                builder.ins().iconst(I64, 0)
+            } else {
+                builder.inst_results(inst)[0]
+            }
+        }
+
+        // ---- Phase 2: PowInt / PowFloat ----
+        MirRValue::PowInt(left, right) => {
+            let l = load_operand(builder, left, vars, locals);
+            let r = load_operand(builder, right, vars, locals);
+            let fref = func_refs["talqor_pow_int"];
+            let inst = builder.ins().call(fref, &[l, r]);
+            builder.inst_results(inst)[0]
+        }
+
+        MirRValue::PowFloat(left, right) => {
+            let l = load_operand_as(builder, left, vars, locals, F64);
+            let r = load_operand_as(builder, right, vars, locals, F64);
+            let fref = func_refs["talqor_pow_float"];
+            let inst = builder.ins().call(fref, &[l, r]);
+            builder.inst_results(inst)[0]
+        }
+
+        // ---- Phase 1 legacy: Print operations ----
+        MirRValue::PrintInt(op) => {
+            let val = load_operand(builder, op, vars, locals);
+            let fref = func_refs["talqor_print_int"];
+            builder.ins().call(fref, &[val]);
+            builder.ins().iconst(I64, 0)
+        }
+
+        MirRValue::PrintFloat(op) => {
+            let val = load_operand_as(builder, op, vars, locals, F64);
+            let fref = func_refs["talqor_print_float"];
+            builder.ins().call(fref, &[val]);
+            builder.ins().iconst(I64, 0)
+        }
+
+        MirRValue::PrintBool(op) => {
+            let val = load_operand(builder, op, vars, locals);
+            let fref = func_refs["talqor_print_bool"];
+            builder.ins().call(fref, &[val]);
+            builder.ins().iconst(I64, 0)
+        }
+
+        MirRValue::PrintStr(op) => {
+            let val = load_operand(builder, op, vars, locals);
+            let fref = func_refs["talqor_print_str"];
+            builder.ins().call(fref, &[val]);
+            builder.ins().iconst(I64, 0)
+        }
+
+        // ---- String operations ----
+        MirRValue::StrFromInt(op) => {
+            let val = load_operand(builder, op, vars, locals);
+            let fref = func_refs["talqor_str_from_int"];
+            let inst = builder.ins().call(fref, &[val]);
+            builder.inst_results(inst)[0]
+        }
+
+        MirRValue::StrFromFloat(op) => {
+            let val = load_operand_as(builder, op, vars, locals, F64);
+            let fref = func_refs["talqor_str_from_float"];
+            let inst = builder.ins().call(fref, &[val]);
+            builder.inst_results(inst)[0]
+        }
+
+        MirRValue::StrConcat(a, b) => {
+            let a_val = load_operand(builder, a, vars, locals);
+            let b_val = load_operand(builder, b, vars, locals);
+            let fref = func_refs["talqor_str_concat"];
+            let inst = builder.ins().call(fref, &[a_val, b_val]);
+            builder.inst_results(inst)[0]
+        }
+
+        MirRValue::StringLit(s) => {
+            // Embed the string bytes as constants, call talqor_str_lit(ptr, len)
+            let bytes = s.as_bytes();
+            let len = bytes.len();
+
+            // Use a stack slot to store the literal bytes
+            let slot = builder.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                len as u32,
+                0,
+            ));
+            let slot_addr = builder.ins().stack_addr(I64, slot, 0);
+
+            // Store bytes into the stack slot
+            for (i, &byte) in bytes.iter().enumerate() {
+                let byte_val = builder.ins().iconst(types::I8, byte as i64);
+                builder
+                    .ins()
+                    .store(MemFlags::new(), byte_val, slot_addr, i as i32);
+            }
+
+            let len_val = builder.ins().iconst(I64, len as i64);
+            let fref = func_refs["talqor_str_lit"];
+            let inst = builder.ins().call(fref, &[slot_addr, len_val]);
+            builder.inst_results(inst)[0]
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Binary operations
+// ---------------------------------------------------------------------------
+
+fn emit_binary(
+    builder: &mut FunctionBuilder,
+    op: BinaryOp,
+    l: Value,
+    r: Value,
+    _ty: TyKind,
+) -> Value {
+    use BinaryOp::*;
+
+    let l_type = builder.func.dfg.value_type(l);
+    let r_type = builder.func.dfg.value_type(r);
+
+    let is_float_op = l_type == F64 || r_type == F64;
+
+    if is_float_op {
+        // StrictEq across different types always returns false
+        if op == StrictEq && l_type != r_type {
+            return builder.ins().iconst(I64, 0);
+        }
+
+        // Coerce both operands to F64 if needed (int-to-float promotion)
+        let lf = if l_type == I64 { builder.ins().fcvt_from_sint(F64, l) } else { l };
+        let rf = if r_type == I64 { builder.ins().fcvt_from_sint(F64, r) } else { r };
+
+        match op {
+            Add => builder.ins().fadd(lf, rf),
+            Sub => builder.ins().fsub(lf, rf),
+            Mul => builder.ins().fmul(lf, rf),
+            Div => builder.ins().fdiv(lf, rf),
+            Mod => {
+                // fmod: a - trunc(a/b) * b
+                let div = builder.ins().fdiv(lf, rf);
+                let trunc = builder.ins().trunc(div);
+                let prod = builder.ins().fmul(trunc, rf);
+                builder.ins().fsub(lf, prod)
+            }
+            Pow => {
+                // Should not reach here — MIR lowering converts Pow to PowFloat
+                builder.ins().fmul(lf, rf)
+            }
+            Lt => {
+                let cmp = builder.ins().fcmp(FloatCC::LessThan, lf, rf);
+                builder.ins().uextend(I64, cmp)
+            }
+            Gt => {
+                let cmp = builder.ins().fcmp(FloatCC::GreaterThan, lf, rf);
+                builder.ins().uextend(I64, cmp)
+            }
+            Le => {
+                let cmp = builder.ins().fcmp(FloatCC::LessThanOrEqual, lf, rf);
+                builder.ins().uextend(I64, cmp)
+            }
+            Ge => {
+                let cmp = builder.ins().fcmp(FloatCC::GreaterThanOrEqual, lf, rf);
+                builder.ins().uextend(I64, cmp)
+            }
+            Eq => {
+                let cmp = builder.ins().fcmp(FloatCC::Equal, lf, rf);
+                builder.ins().uextend(I64, cmp)
+            }
+            StrictEq => {
+                // Both are F64 at this point (same type)
+                let cmp = builder.ins().fcmp(FloatCC::Equal, lf, rf);
+                builder.ins().uextend(I64, cmp)
+            }
+            Ne => {
+                let cmp = builder.ins().fcmp(FloatCC::NotEqual, lf, rf);
+                builder.ins().uextend(I64, cmp)
+            }
+            And => builder.ins().band(lf, rf),
+            Or => builder.ins().bor(lf, rf),
+            _ => builder.ins().fadd(lf, rf),
+        }
+    } else {
+        // Integer operations
+        match op {
+            Add => builder.ins().iadd(l, r),
+            Sub => builder.ins().isub(l, r),
+            Mul => builder.ins().imul(l, r),
+            Div => builder.ins().sdiv(l, r),
+            Mod => builder.ins().srem(l, r),
+            Pow => {
+                // Should not reach here — MIR lowering converts Pow to PowInt
+                builder.ins().imul(l, r)
+            }
+            BitAnd => builder.ins().band(l, r),
+            BitOr => builder.ins().bor(l, r),
+            BitXor => builder.ins().bxor(l, r),
+            Shl => builder.ins().ishl(l, r),
+            Shr => builder.ins().sshr(l, r),
+            Lt => {
+                let cmp = builder.ins().icmp(IntCC::SignedLessThan, l, r);
+                builder.ins().uextend(I64, cmp)
+            }
+            Gt => {
+                let cmp = builder.ins().icmp(IntCC::SignedGreaterThan, l, r);
+                builder.ins().uextend(I64, cmp)
+            }
+            Le => {
+                let cmp = builder.ins().icmp(IntCC::SignedLessThanOrEqual, l, r);
+                builder.ins().uextend(I64, cmp)
+            }
+            Ge => {
+                let cmp = builder.ins().icmp(IntCC::SignedGreaterThanOrEqual, l, r);
+                builder.ins().uextend(I64, cmp)
+            }
+            Eq | StrictEq => {
+                let cmp = builder.ins().icmp(IntCC::Equal, l, r);
+                builder.ins().uextend(I64, cmp)
+            }
+            Ne => {
+                let cmp = builder.ins().icmp(IntCC::NotEqual, l, r);
+                builder.ins().uextend(I64, cmp)
+            }
+            And => builder.ins().band(l, r),
+            Or => builder.ins().bor(l, r),
+        }
+    }
+}
+
+fn emit_unary(builder: &mut FunctionBuilder, op: UnaryOp, v: Value, _ty: TyKind) -> Value {
+    let v_type = builder.func.dfg.value_type(v);
+    match op {
+        UnaryOp::Neg => {
+            if v_type == F64 {
+                builder.ins().fneg(v)
+            } else {
+                let zero = builder.ins().iconst(I64, 0);
+                builder.ins().isub(zero, v)
+            }
+        }
+        UnaryOp::Not => {
+            // Logical not: !x => x == 0
+            let zero = builder.ins().iconst(I64, 0);
+            let cmp = builder.ins().icmp(IntCC::Equal, v, zero);
+            builder.ins().uextend(I64, cmp)
+        }
+        UnaryOp::BitNot => builder.ins().bnot(v),
+    }
+}
+
+/// Emit ARC release calls for locally-created pointer-type variables before function return.
+/// Skips function parameters (first `num_params` locals) — the caller manages those.
+fn emit_arc_cleanup(
+    builder: &mut FunctionBuilder,
+    variables: &[Variable],
+    locals: &[MirLocal],
+    func_refs: &std::collections::HashMap<String, cranelift_codegen::ir::FuncRef>,
+    num_params: usize,
+    skip_local: Option<LocalId>,
+    moved_locals: &std::collections::HashSet<LocalId>,
+) {
+    let Some(release_ref) = func_refs.get("talqor_arc_release") else { return; };
+    for (i, local) in locals.iter().enumerate() {
+        // Skip function parameters — caller is responsible for their lifetime
+        if i < num_params { continue; }
+        // Skip the local being returned — caller takes ownership
+        if skip_local == Some(i as LocalId) { continue; }
+        // Skip temps whose pointer has been moved into a named local (ADR 0003 §5)
+        if moved_locals.contains(&(i as LocalId)) { continue; }
+        if i >= variables.len() { break; }
+        let tag = match local.ty {
+            TyKind::Object => crate::runtime::TAG_OBJECT,
+            TyKind::List => crate::runtime::TAG_LIST,
+            TyKind::Tuple => crate::runtime::TAG_TUPLE,
+            TyKind::Dict => crate::runtime::TAG_DICT,
+            TyKind::Vector => crate::runtime::TAG_VECTOR,
+            TyKind::Closure => crate::runtime::TAG_CLOSURE,
+            TyKind::Iterator => crate::runtime::TAG_ITERATOR,
+            TyKind::Task => crate::runtime::TAG_TASK,
+            TyKind::PyObject => crate::runtime::TAG_PYOBJECT,
+            _ => continue,
+        };
+        let tag_val = builder.ins().iconst(I64, tag);
+        let ptr_val = builder.use_var(variables[i]);
+        builder.ins().call(*release_ref, &[tag_val, ptr_val]);
+    }
+}

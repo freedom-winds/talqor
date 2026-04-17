@@ -1,0 +1,7 @@
+// test_modules.tq — test the module system
+
+from math_utils import square, cube, add;
+
+print(square(5));
+print(cube(3));
+print(add(10, 20));

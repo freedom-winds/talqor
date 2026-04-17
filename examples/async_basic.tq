@@ -1,0 +1,17 @@
+// Async functions — basic async/await with state-machine lowering (ADR 0003).
+// Phase 4: each `await` becomes a suspend/resume point in the compiled
+// __resume function. `run_task` is the blocking driver for sync code.
+
+async def func fetch_value(x: Number.int32) -> Number.int32 {
+    return x * 2;
+}
+
+async def func compute() -> Number.int32 {
+    let a = await fetch_value(10);
+    let b = await fetch_value(20);
+    return a + b;
+}
+
+// Drive the async chain to completion from the sync top level.
+let result = run_task(compute());
+print("async result:", result);

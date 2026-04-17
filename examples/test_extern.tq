@@ -1,0 +1,13 @@
+// C ABI extern test (ADR 0001)
+// Calls libc functions resolved via the JIT host symbol lookup.
+
+extern "C" def func abs(x: Number.int32) -> Number.int32;
+extern "C" def func sqrt(x: Number.float64) -> Number.float64;
+
+let a = abs(-42);
+print("abs(-42) =", a);
+
+let s = sqrt(16.0);
+print("sqrt(16.0) =", s);
+
+print("extern OK");

@@ -1,0 +1,49 @@
+// Containers — list, tuple, dict, vector
+
+// List (mutable)
+let fruits = ["apple", "banana", "cherry"];
+print("fruits:", fruits);
+print("fruits[0]:", fruits[0]);
+print("fruits[-1]:", fruits[-1]);
+print("length:", len(fruits));
+
+// List slicing
+let slice = fruits[0:2];
+print("slice [0:2]:", slice);
+
+// Tuple (fixed-length)
+let point = (10, 20, 30);
+print("point:", point);
+print("point[1]:", point[1]);
+
+// Single-element tuple
+let single = (42,);
+print("single:", single);
+
+// Dict (key-value mapping)
+let config = {
+    "host": "localhost",
+    "port": 8080,
+    "debug": true,
+};
+print("config:", config);
+
+// Vector (homogeneous numeric)
+let v = vector[1.0, 2.0, 3.0, 4.0, 5.0];
+print("vector:", v);
+print("v[2]:", v[2]);
+
+// Nested containers
+let matrix = [[1, 2, 3], [4, 5, 6], [7, 8, 9]];
+print("matrix:", matrix);
+print("matrix[1][2]:", matrix[1][2]);
+
+// Iteration
+for item in fruits run {
+    print("  fruit:", item);
+}
+
+// Range-based loop
+for i in range(5) run {
+    print("  i =", i);
+}

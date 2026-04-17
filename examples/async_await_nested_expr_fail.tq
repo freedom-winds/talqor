@@ -1,0 +1,11 @@
+// Negative test: await in nested expression position (not at statement level).
+// Expected: diagnostic error about await only at let/assign/return positions.
+
+async def func get_value() -> Number.int32 {
+    return 42;
+}
+
+async def func bad() -> Number.int32 {
+    let x = 1 + await get_value();
+    return x;
+}

@@ -1,0 +1,1274 @@
+//! LLVM backend — alternative object-file emitter for Talqor MIR.
+//!
+//! Gated behind the `llvm` cargo feature (ADR 0002). Semantics are fixed at
+//! MIR; this module is only responsible for translating MIR into LLVM IR and
+//! printing LLVM IR and asking the host `clang` to assemble it into a native
+//! object file. It shares the same runtime ABI as the Cranelift AOT backend,
+//! so the downstream linker step (driven by `talqor-cli`) is unchanged.
+//!
+//! Structural correspondence to `codegen::mod.rs` is intentional — every
+//! MIR rvalue / terminator / runtime function has a 1:1 mapping so the two
+//! backends stay in lockstep as MIR evolves.
+
+#![cfg(feature = "llvm")]
+
+use std::collections::HashMap;
+use std::env;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use inkwell::basic_block::BasicBlock;
+use inkwell::builder::Builder;
+use inkwell::context::Context;
+use inkwell::module::{Linkage, Module};
+use inkwell::types::{BasicMetadataTypeEnum, BasicTypeEnum, FunctionType};
+use inkwell::values::{
+    BasicMetadataValueEnum, BasicValue, BasicValueEnum, FunctionValue, PointerValue,
+};
+use inkwell::{AddressSpace, FloatPredicate, IntPredicate};
+
+use crate::ast::{BinaryOp, UnaryOp};
+use crate::hir::{HirExternFunction, TyKind};
+use crate::mir::*;
+
+// ---------------------------------------------------------------------------
+// Public entry point
+// ---------------------------------------------------------------------------
+
+pub struct LlvmCompiler;
+
+impl LlvmCompiler {
+    /// Compile `mir` to an object file at `output`.
+    ///
+    /// The object file exports `__talqor_main` with `external` linkage and
+    /// imports all `talqor_*` runtime symbols + any user-declared
+    /// `extern "C"` functions — identical to the Cranelift AOT contract so
+    /// the same linker wrapper handles both.
+    pub fn compile_to_object(mir: &MirModule, output: &Path) -> Result<(), String> {
+        let context = Context::create();
+        compile_in_context(&context, mir, output)
+    }
+}
+
+fn compile_in_context<'ctx>(
+    context: &'ctx Context,
+    mir: &MirModule,
+    output: &Path,
+) -> Result<(), String> {
+    let module = context.create_module("talqor_module");
+    let builder = context.create_builder();
+
+    let mut lowering = Lowering::new(context, &module, &builder);
+    lowering.declare_runtime_functions();
+    lowering.declare_extern_functions(&mir.externs);
+    lowering.declare_user_functions(&mir.functions);
+
+    for func in &mir.functions {
+        lowering.define_function(func)?;
+    }
+
+    // Structural sanity check before handing the IR to clang.
+    module
+        .verify()
+        .map_err(|e| format!("llvm verify: {}", e.to_string()))?;
+
+    emit_object(&module, output)
+}
+
+// ---------------------------------------------------------------------------
+// Lowering state
+// ---------------------------------------------------------------------------
+
+struct Lowering<'ctx, 'a> {
+    ctx: &'ctx Context,
+    module: &'a Module<'ctx>,
+    builder: &'a Builder<'ctx>,
+    runtime_funcs: HashMap<String, FunctionValue<'ctx>>,
+    user_funcs: HashMap<String, FunctionValue<'ctx>>,
+}
+
+impl<'ctx, 'a> Lowering<'ctx, 'a> {
+    fn new(
+        ctx: &'ctx Context,
+        module: &'a Module<'ctx>,
+        builder: &'a Builder<'ctx>,
+    ) -> Self {
+        Self {
+            ctx,
+            module,
+            builder,
+            runtime_funcs: HashMap::new(),
+            user_funcs: HashMap::new(),
+        }
+    }
+
+    // --- Function declaration ---
+
+    fn declare_runtime_functions(&mut self) {
+        // (name, param tys, optional return ty). Keep this list in sync with
+        // the Cranelift rt_sigs table in `codegen::mod`; both backends
+        // declare the same runtime surface.
+        #[derive(Copy, Clone)]
+        enum RtTy {
+            I64,
+            F64,
+        }
+
+        let i64t = self.ctx.i64_type();
+        let f64t = self.ctx.f64_type();
+        let to_param = |t: RtTy| -> BasicMetadataTypeEnum<'ctx> {
+            match t {
+                RtTy::I64 => BasicMetadataTypeEnum::IntType(i64t),
+                RtTy::F64 => BasicMetadataTypeEnum::FloatType(f64t),
+            }
+        };
+
+        let full: &[(&str, &[RtTy], Option<RtTy>)] = &[
+            // Object operations
+            ("talqor_obj_new",        &[RtTy::I64, RtTy::I64],            Some(RtTy::I64)),
+            ("talqor_struct_new",     &[RtTy::I64, RtTy::I64],            Some(RtTy::I64)),
+            ("talqor_obj_get",        &[RtTy::I64, RtTy::I64],            Some(RtTy::I64)),
+            ("talqor_obj_get_f64",    &[RtTy::I64, RtTy::I64],            Some(RtTy::F64)),
+            ("talqor_obj_set",        &[RtTy::I64, RtTy::I64, RtTy::I64], None),
+            ("talqor_obj_set_f64",    &[RtTy::I64, RtTy::I64, RtTy::F64], None),
+            ("talqor_obj_set_tag",    &[RtTy::I64, RtTy::I64, RtTy::I64], None),
+            ("talqor_obj_clone",      &[RtTy::I64],                       Some(RtTy::I64)),
+
+            // List operations
+            ("talqor_list_new",          &[],                                           Some(RtTy::I64)),
+            ("talqor_list_push",         &[RtTy::I64, RtTy::I64, RtTy::I64],            None),
+            ("talqor_list_push_f64",     &[RtTy::I64, RtTy::F64],                       None),
+            ("talqor_list_len",          &[RtTy::I64],                                  Some(RtTy::I64)),
+            ("talqor_list_get_tag",      &[RtTy::I64, RtTy::I64],                       Some(RtTy::I64)),
+            ("talqor_list_get_data",     &[RtTy::I64, RtTy::I64],                       Some(RtTy::I64)),
+            ("talqor_list_get_data_f64", &[RtTy::I64, RtTy::I64],                       Some(RtTy::F64)),
+            ("talqor_list_set",          &[RtTy::I64, RtTy::I64, RtTy::I64, RtTy::I64], None),
+            ("talqor_list_slice",        &[RtTy::I64, RtTy::I64, RtTy::I64],            Some(RtTy::I64)),
+
+            // Tuple operations
+            ("talqor_tuple_new",          &[RtTy::I64],                                  Some(RtTy::I64)),
+            ("talqor_tuple_set",          &[RtTy::I64, RtTy::I64, RtTy::I64, RtTy::I64], None),
+            ("talqor_tuple_set_f64",      &[RtTy::I64, RtTy::I64, RtTy::F64],            None),
+            ("talqor_tuple_get_tag",      &[RtTy::I64, RtTy::I64],                       Some(RtTy::I64)),
+            ("talqor_tuple_get_data",     &[RtTy::I64, RtTy::I64],                       Some(RtTy::I64)),
+            ("talqor_tuple_get_data_f64", &[RtTy::I64, RtTy::I64],                       Some(RtTy::F64)),
+            ("talqor_tuple_len",          &[RtTy::I64],                                  Some(RtTy::I64)),
+
+            // Dict operations
+            ("talqor_dict_new",          &[],                                           Some(RtTy::I64)),
+            ("talqor_dict_set",          &[RtTy::I64, RtTy::I64, RtTy::I64, RtTy::I64], None),
+            ("talqor_dict_set_f64",      &[RtTy::I64, RtTy::I64, RtTy::F64],            None),
+            ("talqor_dict_get_tag",      &[RtTy::I64, RtTy::I64],                       Some(RtTy::I64)),
+            ("talqor_dict_get_data",     &[RtTy::I64, RtTy::I64],                       Some(RtTy::I64)),
+            ("talqor_dict_get_data_f64", &[RtTy::I64, RtTy::I64],                       Some(RtTy::F64)),
+            ("talqor_dict_len",          &[RtTy::I64],                                  Some(RtTy::I64)),
+
+            // Vector operations
+            ("talqor_vec_new",   &[],                                Some(RtTy::I64)),
+            ("talqor_vec_push",  &[RtTy::I64, RtTy::F64],            None),
+            ("talqor_vec_get",   &[RtTy::I64, RtTy::I64],            Some(RtTy::F64)),
+            ("talqor_vec_set",   &[RtTy::I64, RtTy::I64, RtTy::F64], None),
+            ("talqor_vec_len",   &[RtTy::I64],                       Some(RtTy::I64)),
+
+            // Closure operations
+            ("talqor_closure_new",         &[RtTy::I64, RtTy::I64],            Some(RtTy::I64)),
+            ("talqor_closure_get_func",    &[RtTy::I64],                       Some(RtTy::I64)),
+            ("talqor_closure_get_env",     &[RtTy::I64, RtTy::I64],            Some(RtTy::I64)),
+            ("talqor_closure_set_env",     &[RtTy::I64, RtTy::I64, RtTy::I64], None),
+            ("talqor_closure_set_env_tag", &[RtTy::I64, RtTy::I64, RtTy::I64], None),
+
+            // Iterator operations
+            ("talqor_iter_begin",      &[],                                 None),
+            ("talqor_iter_yield",      &[RtTy::I64, RtTy::I64],             None),
+            ("talqor_iter_yield_f64",  &[RtTy::F64],                        None),
+            ("talqor_iter_end",        &[],                                 Some(RtTy::I64)),
+            ("talqor_iter_from_list",  &[RtTy::I64],                        Some(RtTy::I64)),
+            ("talqor_iter_from_range", &[RtTy::I64, RtTy::I64, RtTy::I64],  Some(RtTy::I64)),
+            ("talqor_iter_has_next",   &[RtTy::I64],                        Some(RtTy::I64)),
+            ("talqor_iter_next_tag",   &[RtTy::I64],                        Some(RtTy::I64)),
+            ("talqor_iter_next_data",  &[RtTy::I64],                        Some(RtTy::I64)),
+
+            // Exception operations
+            ("talqor_raise",           &[RtTy::I64], None),
+            ("talqor_has_exception",   &[],          Some(RtTy::I64)),
+            ("talqor_get_exception",   &[],          Some(RtTy::I64)),
+            ("talqor_clear_exception", &[],          None),
+            ("talqor_giveup",          &[RtTy::I64], None),
+
+            // Print operations (Phase 1 legacy)
+            ("talqor_print_int",   &[RtTy::I64], None),
+            ("talqor_print_float", &[RtTy::F64], None),
+            ("talqor_print_bool",  &[RtTy::I64], None),
+            ("talqor_print_str",   &[RtTy::I64], None),
+
+            // Write operations (Phase 2 multi-arg print)
+            ("talqor_write_int",     &[RtTy::I64],            None),
+            ("talqor_write_float",   &[RtTy::F64],            None),
+            ("talqor_write_bool",    &[RtTy::I64],            None),
+            ("talqor_write_str",     &[RtTy::I64],            None),
+            ("talqor_write_obj",     &[RtTy::I64],            None),
+            ("talqor_write_tagged",  &[RtTy::I64, RtTy::I64], None),
+            ("talqor_write_list",    &[RtTy::I64],            None),
+            ("talqor_write_tuple",   &[RtTy::I64],            None),
+            ("talqor_write_dict",    &[RtTy::I64],            None),
+            ("talqor_write_vec",     &[RtTy::I64],            None),
+            ("talqor_write_space",   &[],                     None),
+            ("talqor_write_newline", &[],                     None),
+
+            // String operations
+            ("talqor_str_from_int",   &[RtTy::I64],            Some(RtTy::I64)),
+            ("talqor_str_from_float", &[RtTy::F64],            Some(RtTy::I64)),
+            ("talqor_str_from_bool",  &[RtTy::I64],            Some(RtTy::I64)),
+            ("talqor_str_concat",     &[RtTy::I64, RtTy::I64], Some(RtTy::I64)),
+            ("talqor_str_lit",        &[RtTy::I64, RtTy::I64], Some(RtTy::I64)),
+            ("talqor_str_eq",         &[RtTy::I64, RtTy::I64], Some(RtTy::I64)),
+            ("talqor_str_len",        &[RtTy::I64],            Some(RtTy::I64)),
+
+            // Math / builtins
+            ("talqor_pow_int",    &[RtTy::I64, RtTy::I64],            Some(RtTy::I64)),
+            ("talqor_pow_float",  &[RtTy::F64, RtTy::F64],            Some(RtTy::F64)),
+            ("talqor_range",      &[RtTy::I64, RtTy::I64, RtTy::I64], Some(RtTy::I64)),
+            ("talqor_len",        &[RtTy::I64, RtTy::I64],            Some(RtTy::I64)),
+            ("talqor_type_of",    &[RtTy::I64],                       Some(RtTy::I64)),
+            ("talqor_int_cast",   &[RtTy::I64, RtTy::I64],            Some(RtTy::I64)),
+            ("talqor_float_cast", &[RtTy::I64, RtTy::I64],            Some(RtTy::F64)),
+            ("talqor_append",     &[RtTy::I64, RtTy::I64, RtTy::I64], None),
+            ("talqor_arc_retain",  &[RtTy::I64, RtTy::I64], None),
+            ("talqor_arc_release", &[RtTy::I64, RtTy::I64], None),
+            ("talqor_flush",       &[],                     None),
+
+            // Stdlib: math
+            ("talqor_math_sqrt",    &[RtTy::F64],            Some(RtTy::F64)),
+            ("talqor_math_sin",     &[RtTy::F64],            Some(RtTy::F64)),
+            ("talqor_math_cos",     &[RtTy::F64],            Some(RtTy::F64)),
+            ("talqor_math_tan",     &[RtTy::F64],            Some(RtTy::F64)),
+            ("talqor_math_asin",    &[RtTy::F64],            Some(RtTy::F64)),
+            ("talqor_math_acos",    &[RtTy::F64],            Some(RtTy::F64)),
+            ("talqor_math_atan",    &[RtTy::F64],            Some(RtTy::F64)),
+            ("talqor_math_atan2",   &[RtTy::F64, RtTy::F64], Some(RtTy::F64)),
+            ("talqor_math_log",     &[RtTy::F64],            Some(RtTy::F64)),
+            ("talqor_math_log10",   &[RtTy::F64],            Some(RtTy::F64)),
+            ("talqor_math_log2",    &[RtTy::F64],            Some(RtTy::F64)),
+            ("talqor_math_exp",     &[RtTy::F64],            Some(RtTy::F64)),
+            ("talqor_math_floor",   &[RtTy::F64],            Some(RtTy::F64)),
+            ("talqor_math_ceil",    &[RtTy::F64],            Some(RtTy::F64)),
+            ("talqor_math_round",   &[RtTy::F64],            Some(RtTy::F64)),
+            ("talqor_math_abs_f64", &[RtTy::F64],            Some(RtTy::F64)),
+            ("talqor_math_abs_i64", &[RtTy::I64],            Some(RtTy::I64)),
+            ("talqor_math_min_i64", &[RtTy::I64, RtTy::I64], Some(RtTy::I64)),
+            ("talqor_math_max_i64", &[RtTy::I64, RtTy::I64], Some(RtTy::I64)),
+            ("talqor_math_min_f64", &[RtTy::F64, RtTy::F64], Some(RtTy::F64)),
+            ("talqor_math_max_f64", &[RtTy::F64, RtTy::F64], Some(RtTy::F64)),
+
+            // Stdlib: string
+            ("talqor_str_upper",       &[RtTy::I64],                       Some(RtTy::I64)),
+            ("talqor_str_lower",       &[RtTy::I64],                       Some(RtTy::I64)),
+            ("talqor_str_trim",        &[RtTy::I64],                       Some(RtTy::I64)),
+            ("talqor_str_contains",    &[RtTy::I64, RtTy::I64],            Some(RtTy::I64)),
+            ("talqor_str_starts_with", &[RtTy::I64, RtTy::I64],            Some(RtTy::I64)),
+            ("talqor_str_ends_with",   &[RtTy::I64, RtTy::I64],            Some(RtTy::I64)),
+            ("talqor_str_replace",     &[RtTy::I64, RtTy::I64, RtTy::I64], Some(RtTy::I64)),
+            ("talqor_str_split",       &[RtTy::I64, RtTy::I64],            Some(RtTy::I64)),
+
+            // Stdlib: io
+            ("talqor_io_read_line",   &[],                     Some(RtTy::I64)),
+            ("talqor_io_read_file",   &[RtTy::I64],            Some(RtTy::I64)),
+            ("talqor_io_write_file",  &[RtTy::I64, RtTy::I64], Some(RtTy::I64)),
+            ("talqor_io_file_exists", &[RtTy::I64],            Some(RtTy::I64)),
+        ];
+
+        for (name, params, ret) in full {
+            let param_tys: Vec<BasicMetadataTypeEnum<'ctx>> =
+                params.iter().copied().map(to_param).collect();
+            let fn_ty: FunctionType<'ctx> = match ret {
+                Some(RtTy::I64) => i64t.fn_type(&param_tys, false),
+                Some(RtTy::F64) => f64t.fn_type(&param_tys, false),
+                None => self.ctx.void_type().fn_type(&param_tys, false),
+            };
+            let fn_val = self.module.add_function(name, fn_ty, Some(Linkage::External));
+            self.runtime_funcs.insert((*name).to_string(), fn_val);
+        }
+
+        #[cfg(feature = "python")]
+        {
+            let py_full: &[(&str, &[RtTy], Option<RtTy>)] = &[
+                ("talqor_py_import",     &[RtTy::I64],                      Some(RtTy::I64)),
+                ("talqor_py_call",       &[RtTy::I64, RtTy::I64, RtTy::I64], Some(RtTy::I64)),
+                ("talqor_py_call_func",  &[RtTy::I64, RtTy::I64],            Some(RtTy::I64)),
+                ("talqor_py_getattr",    &[RtTy::I64, RtTy::I64],            Some(RtTy::I64)),
+                ("talqor_py_setattr",    &[RtTy::I64, RtTy::I64, RtTy::I64], Some(RtTy::I64)),
+                ("talqor_py_to_int",     &[RtTy::I64],                       Some(RtTy::I64)),
+                ("talqor_py_to_float",   &[RtTy::I64],                       Some(RtTy::F64)),
+                ("talqor_py_to_str",     &[RtTy::I64],                       Some(RtTy::I64)),
+                ("talqor_py_to_bool",    &[RtTy::I64],                       Some(RtTy::I64)),
+                ("talqor_py_to_list",    &[RtTy::I64],                       Some(RtTy::I64)),
+                ("talqor_py_to_dict",    &[RtTy::I64],                       Some(RtTy::I64)),
+                ("talqor_py_from_int",   &[RtTy::I64],                       Some(RtTy::I64)),
+                ("talqor_py_from_float", &[RtTy::F64],                       Some(RtTy::I64)),
+                ("talqor_py_from_str",   &[RtTy::I64],                       Some(RtTy::I64)),
+                ("talqor_py_from_bool",  &[RtTy::I64],                       Some(RtTy::I64)),
+                ("talqor_py_from_list",  &[RtTy::I64],                       Some(RtTy::I64)),
+                ("talqor_py_from_dict",  &[RtTy::I64],                       Some(RtTy::I64)),
+            ];
+
+            for (name, params, ret) in py_full {
+                let param_tys: Vec<BasicMetadataTypeEnum<'ctx>> =
+                    params.iter().copied().map(to_param).collect();
+                let fn_ty: FunctionType<'ctx> = match ret {
+                    Some(RtTy::I64) => i64t.fn_type(&param_tys, false),
+                    Some(RtTy::F64) => f64t.fn_type(&param_tys, false),
+                    None => self.ctx.void_type().fn_type(&param_tys, false),
+                };
+                let fn_val = self.module.add_function(name, fn_ty, Some(Linkage::External));
+                self.runtime_funcs.insert((*name).to_string(), fn_val);
+            }
+        }
+    }
+
+    /// Declare user-written `extern "C"` functions (ADR 0001).
+    /// Treated identically to runtime functions from codegen's perspective —
+    /// stored in `runtime_funcs` so the existing RuntimeCall path finds them.
+    fn declare_extern_functions(&mut self, externs: &[HirExternFunction]) {
+        for ext in externs {
+            let param_tys: Vec<BasicMetadataTypeEnum<'ctx>> = ext
+                .params
+                .iter()
+                .map(|t| ty_to_llvm_meta(self.ctx, *t))
+                .collect();
+            let fn_ty = fn_type_for(self.ctx, &param_tys, ext.return_ty);
+            let fn_val = self
+                .module
+                .add_function(&ext.name, fn_ty, Some(Linkage::External));
+            self.runtime_funcs.insert(ext.name.clone(), fn_val);
+        }
+    }
+
+    fn declare_user_functions(&mut self, funcs: &[MirFunction]) {
+        for func in funcs {
+            let param_tys: Vec<BasicMetadataTypeEnum<'ctx>> = func
+                .sig
+                .params
+                .iter()
+                .map(|t| ty_to_llvm_meta(self.ctx, *t))
+                .collect();
+            let fn_ty = fn_type_for(self.ctx, &param_tys, func.sig.return_ty);
+
+            // __talqor_main is visible to the linker wrapper; everything else
+            // is internal to the object file.
+            let linkage = if func.name == "__talqor_main" {
+                Linkage::External
+            } else {
+                Linkage::Internal
+            };
+            let fn_val = self
+                .module
+                .add_function(&func.name, fn_ty, Some(linkage));
+            self.user_funcs.insert(func.name.clone(), fn_val);
+        }
+    }
+
+    // --- Function definition ---
+
+    fn define_function(&mut self, func: &MirFunction) -> Result<(), String> {
+        let fn_val = *self
+            .user_funcs
+            .get(&func.name)
+            .ok_or_else(|| format!("undeclared function: {}", func.name))?;
+
+        // Entry block: allocas for each MIR local.
+        let entry = self.ctx.append_basic_block(fn_val, "entry");
+        self.builder.position_at_end(entry);
+
+        let mut allocas: Vec<PointerValue<'ctx>> = Vec::with_capacity(func.locals.len());
+        for local in &func.locals {
+            let ty = ty_to_llvm_basic(self.ctx, local.ty);
+            let slot = self
+                .builder
+                .build_alloca(ty, &format!("local_{}", local.id))
+                .map_err(|e| format!("alloca: {}", e))?;
+            allocas.push(slot);
+        }
+
+        // Store params into their allocas.
+        for (i, param) in fn_val.get_params().iter().enumerate() {
+            if i < allocas.len() {
+                self.builder
+                    .build_store(allocas[i], *param)
+                    .map_err(|e| format!("store param: {}", e))?;
+            }
+        }
+
+        // Initialize non-param locals to zero so that reads before explicit
+        // stores observe a deterministic value (matches the Cranelift path).
+        for (i, local) in func.locals.iter().enumerate() {
+            if i >= func.sig.params.len() {
+                let zero = zero_value(self.ctx, local.ty);
+                self.builder
+                    .build_store(allocas[i], zero)
+                    .map_err(|e| format!("store zero: {}", e))?;
+            }
+        }
+
+        // Create a LLVM basic block for every MIR block.
+        let mut mir_bbs: Vec<BasicBlock<'ctx>> = Vec::with_capacity(func.blocks.len());
+        for i in 0..func.blocks.len() {
+            mir_bbs.push(self.ctx.append_basic_block(fn_val, &format!("b{}", i)));
+        }
+
+        // Entry jumps into the first MIR block.
+        if !mir_bbs.is_empty() {
+            self.builder
+                .build_unconditional_branch(mir_bbs[0])
+                .map_err(|e| format!("entry br: {}", e))?;
+        }
+
+        for (idx, mir_block) in func.blocks.iter().enumerate() {
+            self.builder.position_at_end(mir_bbs[idx]);
+
+            for stmt in &mir_block.stmts {
+                match stmt {
+                    MirStmt::Assign(dst, rvalue) => {
+                        let val = self.emit_rvalue(rvalue, &allocas, &func.locals);
+                        // Coerce if the rvalue came back with a type that
+                        // differs from the slot (can happen for int<->float
+                        // reinterpretations used as a poor-man's cast).
+                        let slot_ty = ty_to_llvm_basic(self.ctx, func.locals[*dst as usize].ty);
+                        let coerced = coerce_basic(self.builder, val, slot_ty);
+                        self.builder
+                            .build_store(allocas[*dst as usize], coerced)
+                            .map_err(|e| format!("store assign: {}", e))?;
+                    }
+                }
+            }
+
+            if let Some(term) = &mir_block.terminator {
+                match term {
+                    MirTerminator::Return(op) => {
+                        let val = self.load_operand(op, &allocas, &func.locals);
+                        if func.name != "__talqor_main" {
+                            let ret_local = if let MirOperand::Local(id) = op {
+                                Some(*id)
+                            } else {
+                                None
+                            };
+                            self.emit_arc_cleanup(
+                                &allocas,
+                                &func.locals,
+                                func.sig.params.len(),
+                                ret_local,
+                                &func.moved_locals,
+                            );
+                        }
+                        if func.sig.return_ty == TyKind::Void {
+                            self.builder
+                                .build_return(None)
+                                .map_err(|e| format!("ret void: {}", e))?;
+                        } else {
+                            let ret_ty = ty_to_llvm_basic(self.ctx, func.sig.return_ty);
+                            let coerced = coerce_basic(self.builder, val, ret_ty);
+                            self.builder
+                                .build_return(Some(&coerced))
+                                .map_err(|e| format!("ret: {}", e))?;
+                        }
+                    }
+                    MirTerminator::ReturnVoid => {
+                        if func.name != "__talqor_main" {
+                            self.emit_arc_cleanup(
+                                &allocas,
+                                &func.locals,
+                                func.sig.params.len(),
+                                None,
+                                &func.moved_locals,
+                            );
+                        }
+                        self.builder
+                            .build_return(None)
+                            .map_err(|e| format!("ret void: {}", e))?;
+                    }
+                    MirTerminator::Goto(target) => {
+                        self.builder
+                            .build_unconditional_branch(mir_bbs[*target as usize])
+                            .map_err(|e| format!("goto: {}", e))?;
+                    }
+                    MirTerminator::Branch {
+                        cond,
+                        then_block,
+                        else_block,
+                    } => {
+                        let cond_val = self.load_operand(cond, &allocas, &func.locals);
+                        // MIR conditions are i64 (nonzero => true).
+                        let cond_i64 = cond_val.into_int_value();
+                        let zero = self.ctx.i64_type().const_int(0, false);
+                        let cond_i1 = self
+                            .builder
+                            .build_int_compare(IntPredicate::NE, cond_i64, zero, "tobool")
+                            .map_err(|e| format!("tobool: {}", e))?;
+                        self.builder
+                            .build_conditional_branch(
+                                cond_i1,
+                                mir_bbs[*then_block as usize],
+                                mir_bbs[*else_block as usize],
+                            )
+                            .map_err(|e| format!("cbr: {}", e))?;
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    // --- Rvalue / operand lowering ---
+
+    fn load_operand(
+        &self,
+        op: &MirOperand,
+        allocas: &[PointerValue<'ctx>],
+        locals: &[MirLocal],
+    ) -> BasicValueEnum<'ctx> {
+        match op {
+            MirOperand::ConstInt(v) => self
+                .ctx
+                .i64_type()
+                .const_int(*v as u64, true)
+                .as_basic_value_enum(),
+            MirOperand::ConstFloat(v) => self
+                .ctx
+                .f64_type()
+                .const_float(*v)
+                .as_basic_value_enum(),
+            MirOperand::ConstBool(v) => self
+                .ctx
+                .i64_type()
+                .const_int(if *v { 1 } else { 0 }, false)
+                .as_basic_value_enum(),
+            MirOperand::Local(id) => {
+                let local = &locals[*id as usize];
+                let ty = ty_to_llvm_basic(self.ctx, local.ty);
+                self.builder
+                    .build_load(ty, allocas[*id as usize], &format!("l{}", id))
+                    .expect("load local")
+            }
+        }
+    }
+
+    fn load_operand_as(
+        &self,
+        op: &MirOperand,
+        allocas: &[PointerValue<'ctx>],
+        locals: &[MirLocal],
+        expected: BasicTypeEnum<'ctx>,
+    ) -> BasicValueEnum<'ctx> {
+        let val = self.load_operand(op, allocas, locals);
+        coerce_basic(self.builder, val, expected)
+    }
+
+    fn emit_rvalue(
+        &mut self,
+        rvalue: &MirRValue,
+        allocas: &[PointerValue<'ctx>],
+        locals: &[MirLocal],
+    ) -> BasicValueEnum<'ctx> {
+        match rvalue {
+            MirRValue::Use(op) => self.load_operand(op, allocas, locals),
+
+            MirRValue::BinaryOp(op, left, right, ty) => {
+                let l = self.load_operand(left, allocas, locals);
+                let r = self.load_operand(right, allocas, locals);
+                self.emit_binary(*op, l, r, *ty)
+            }
+
+            MirRValue::UnaryOp(op, operand, ty) => {
+                let v = self.load_operand(operand, allocas, locals);
+                self.emit_unary(*op, v, *ty)
+            }
+
+            MirRValue::Call { func, args, ret_ty } => {
+                let fn_val = *self
+                    .user_funcs
+                    .get(func)
+                    .or_else(|| self.runtime_funcs.get(func))
+                    .unwrap_or_else(|| panic!("undefined function in llvm codegen: {}", func));
+
+                let arg_tys: Vec<BasicTypeEnum<'ctx>> = fn_val
+                    .get_type()
+                    .get_param_types()
+                    .into_iter()
+                    .collect();
+                let arg_vals: Vec<BasicMetadataValueEnum<'ctx>> = args
+                    .iter()
+                    .zip(arg_tys.iter())
+                    .map(|(a, expected)| {
+                        let v = self.load_operand_as(a, allocas, locals, *expected);
+                        basic_to_meta(v)
+                    })
+                    .collect();
+
+                let site = self
+                    .builder
+                    .build_call(fn_val, &arg_vals, "call")
+                    .expect("build_call");
+                if *ret_ty == TyKind::Void {
+                    self.ctx.i64_type().const_zero().as_basic_value_enum()
+                } else {
+                    site.try_as_basic_value().left().unwrap_or_else(|| {
+                        self.ctx.i64_type().const_zero().as_basic_value_enum()
+                    })
+                }
+            }
+
+            MirRValue::RuntimeCall {
+                func,
+                args,
+                arg_types,
+                ret_ty,
+            } => {
+                let fn_val = *self
+                    .runtime_funcs
+                    .get(func)
+                    .unwrap_or_else(|| panic!("undefined runtime function in llvm codegen: {}", func));
+
+                let arg_vals: Vec<BasicMetadataValueEnum<'ctx>> = args
+                    .iter()
+                    .zip(arg_types.iter())
+                    .map(|(a, ty)| {
+                        let expected = ty_to_llvm_basic(self.ctx, *ty);
+                        let v = self.load_operand_as(a, allocas, locals, expected);
+                        basic_to_meta(v)
+                    })
+                    .collect();
+
+                let site = self
+                    .builder
+                    .build_call(fn_val, &arg_vals, "rtcall")
+                    .expect("build_call");
+                match ret_ty {
+                    TyKind::Void => self.ctx.i64_type().const_zero().as_basic_value_enum(),
+                    _ => site.try_as_basic_value().left().unwrap_or_else(|| {
+                        self.ctx.i64_type().const_zero().as_basic_value_enum()
+                    }),
+                }
+            }
+
+            MirRValue::FuncAddr(name) => {
+                let fn_val = *self
+                    .user_funcs
+                    .get(name)
+                    .unwrap_or_else(|| panic!("FuncAddr: undefined function '{}'", name));
+                let ptr = fn_val.as_global_value().as_pointer_value();
+                self.builder
+                    .build_ptr_to_int(ptr, self.ctx.i64_type(), "func_addr")
+                    .expect("ptr_to_int")
+                    .as_basic_value_enum()
+            }
+
+            MirRValue::ClosureCall {
+                closure,
+                args,
+                arg_types,
+                ret_ty,
+            } => {
+                // 1. Get the closure pointer.
+                let closure_ptr = self.load_operand(closure, allocas, locals);
+
+                // 2. Fetch the packed function pointer via the runtime helper.
+                let get_fn = self.runtime_funcs["talqor_closure_get_func"];
+                let site = self
+                    .builder
+                    .build_call(get_fn, &[basic_to_meta(closure_ptr)], "cl_fn")
+                    .expect("get func");
+                let func_int = site
+                    .try_as_basic_value()
+                    .left()
+                    .expect("closure get_func returns i64")
+                    .into_int_value();
+
+                // 3. Cast the i64 back to an opaque pointer.
+                let fn_ptr_ty = self.ctx.ptr_type(AddressSpace::default());
+                let fn_ptr = self
+                    .builder
+                    .build_int_to_ptr(func_int, fn_ptr_ty, "cl_ptr")
+                    .expect("int_to_ptr");
+
+                // 4. Build the indirect-call signature: (env_ptr, params...) -> ret.
+                let mut sig_params: Vec<BasicMetadataTypeEnum<'ctx>> =
+                    Vec::with_capacity(1 + arg_types.len());
+                sig_params.push(BasicMetadataTypeEnum::IntType(self.ctx.i64_type()));
+                for ty in arg_types {
+                    sig_params.push(ty_to_llvm_meta(self.ctx, *ty));
+                }
+                let fn_ty = fn_type_for(self.ctx, &sig_params, *ret_ty);
+
+                // 5. Collect args ([closure_ptr, user_args...]).
+                let mut call_args: Vec<BasicMetadataValueEnum<'ctx>> =
+                    Vec::with_capacity(1 + args.len());
+                call_args.push(basic_to_meta(closure_ptr));
+                for (a, aty) in args.iter().zip(arg_types.iter()) {
+                    let expected = ty_to_llvm_basic(self.ctx, *aty);
+                    let v = self.load_operand_as(a, allocas, locals, expected);
+                    call_args.push(basic_to_meta(v));
+                }
+
+                let site = self
+                    .builder
+                    .build_indirect_call(fn_ty, fn_ptr, &call_args, "cl_call")
+                    .expect("indirect call");
+                if *ret_ty == TyKind::Void {
+                    self.ctx.i64_type().const_zero().as_basic_value_enum()
+                } else {
+                    site.try_as_basic_value().left().unwrap_or_else(|| {
+                        self.ctx.i64_type().const_zero().as_basic_value_enum()
+                    })
+                }
+            }
+
+            MirRValue::PowInt(left, right) => {
+                let l = self.load_operand_as(left, allocas, locals, self.ctx.i64_type().into());
+                let r = self.load_operand_as(right, allocas, locals, self.ctx.i64_type().into());
+                self.call_rt("talqor_pow_int", &[basic_to_meta(l), basic_to_meta(r)], false)
+            }
+
+            MirRValue::PowFloat(left, right) => {
+                let l = self.load_operand_as(left, allocas, locals, self.ctx.f64_type().into());
+                let r = self.load_operand_as(right, allocas, locals, self.ctx.f64_type().into());
+                self.call_rt("talqor_pow_float", &[basic_to_meta(l), basic_to_meta(r)], false)
+            }
+
+            MirRValue::PrintInt(op) => {
+                let v = self.load_operand_as(op, allocas, locals, self.ctx.i64_type().into());
+                self.call_rt("talqor_print_int", &[basic_to_meta(v)], true);
+                self.ctx.i64_type().const_zero().as_basic_value_enum()
+            }
+            MirRValue::PrintFloat(op) => {
+                let v = self.load_operand_as(op, allocas, locals, self.ctx.f64_type().into());
+                self.call_rt("talqor_print_float", &[basic_to_meta(v)], true);
+                self.ctx.i64_type().const_zero().as_basic_value_enum()
+            }
+            MirRValue::PrintBool(op) => {
+                let v = self.load_operand_as(op, allocas, locals, self.ctx.i64_type().into());
+                self.call_rt("talqor_print_bool", &[basic_to_meta(v)], true);
+                self.ctx.i64_type().const_zero().as_basic_value_enum()
+            }
+            MirRValue::PrintStr(op) => {
+                let v = self.load_operand_as(op, allocas, locals, self.ctx.i64_type().into());
+                self.call_rt("talqor_print_str", &[basic_to_meta(v)], true);
+                self.ctx.i64_type().const_zero().as_basic_value_enum()
+            }
+
+            MirRValue::StrFromInt(op) => {
+                let v = self.load_operand_as(op, allocas, locals, self.ctx.i64_type().into());
+                self.call_rt("talqor_str_from_int", &[basic_to_meta(v)], false)
+            }
+            MirRValue::StrFromFloat(op) => {
+                let v = self.load_operand_as(op, allocas, locals, self.ctx.f64_type().into());
+                self.call_rt("talqor_str_from_float", &[basic_to_meta(v)], false)
+            }
+            MirRValue::StrConcat(a, b) => {
+                let av = self.load_operand_as(a, allocas, locals, self.ctx.i64_type().into());
+                let bv = self.load_operand_as(b, allocas, locals, self.ctx.i64_type().into());
+                self.call_rt(
+                    "talqor_str_concat",
+                    &[basic_to_meta(av), basic_to_meta(bv)],
+                    false,
+                )
+            }
+
+            MirRValue::StringLit(s) => {
+                // A private global array of bytes; pass its address + length
+                // into the runtime. `build_global_string_ptr` already
+                // null-terminates, but we pass the non-nul length explicitly
+                // so the runtime honours it.
+                let gs = self
+                    .builder
+                    .build_global_string_ptr(s, "str_lit")
+                    .expect("global_string_ptr");
+                let ptr = gs.as_pointer_value();
+                let ptr_i64 = self
+                    .builder
+                    .build_ptr_to_int(ptr, self.ctx.i64_type(), "str_ptr")
+                    .expect("ptr_to_int");
+                let len = self
+                    .ctx
+                    .i64_type()
+                    .const_int(s.len() as u64, false);
+                self.call_rt(
+                    "talqor_str_lit",
+                    &[
+                        basic_to_meta(ptr_i64.as_basic_value_enum()),
+                        basic_to_meta(len.as_basic_value_enum()),
+                    ],
+                    false,
+                )
+            }
+        }
+    }
+
+    /// Helper: fetch a runtime function by name, call it with the given
+    /// pre-typed args, return its result (or i64 zero for void).
+    fn call_rt(
+        &self,
+        name: &str,
+        args: &[BasicMetadataValueEnum<'ctx>],
+        void: bool,
+    ) -> BasicValueEnum<'ctx> {
+        let fn_val = *self
+            .runtime_funcs
+            .get(name)
+            .unwrap_or_else(|| panic!("missing runtime function: {}", name));
+        let site = self
+            .builder
+            .build_call(fn_val, args, name)
+            .expect("call runtime");
+        if void {
+            self.ctx.i64_type().const_zero().as_basic_value_enum()
+        } else {
+            site.try_as_basic_value().left().unwrap_or_else(|| {
+                self.ctx.i64_type().const_zero().as_basic_value_enum()
+            })
+        }
+    }
+
+    // --- Binary / unary ops ---
+
+    fn emit_binary(
+        &self,
+        op: BinaryOp,
+        l: BasicValueEnum<'ctx>,
+        r: BasicValueEnum<'ctx>,
+        _ty: TyKind,
+    ) -> BasicValueEnum<'ctx> {
+        use BinaryOp::*;
+
+        let l_is_f = l.is_float_value();
+        let r_is_f = r.is_float_value();
+        let is_float_op = l_is_f || r_is_f;
+
+        if is_float_op {
+            if op == StrictEq && l_is_f != r_is_f {
+                return self.ctx.i64_type().const_zero().as_basic_value_enum();
+            }
+            let lf = if l_is_f {
+                l.into_float_value()
+            } else {
+                self.builder
+                    .build_signed_int_to_float(
+                        l.into_int_value(),
+                        self.ctx.f64_type(),
+                        "itof",
+                    )
+                    .expect("itof")
+            };
+            let rf = if r_is_f {
+                r.into_float_value()
+            } else {
+                self.builder
+                    .build_signed_int_to_float(
+                        r.into_int_value(),
+                        self.ctx.f64_type(),
+                        "itof",
+                    )
+                    .expect("itof")
+            };
+
+            match op {
+                Add => self
+                    .builder
+                    .build_float_add(lf, rf, "fadd")
+                    .expect("fadd")
+                    .as_basic_value_enum(),
+                Sub => self
+                    .builder
+                    .build_float_sub(lf, rf, "fsub")
+                    .expect("fsub")
+                    .as_basic_value_enum(),
+                Mul => self
+                    .builder
+                    .build_float_mul(lf, rf, "fmul")
+                    .expect("fmul")
+                    .as_basic_value_enum(),
+                Div => self
+                    .builder
+                    .build_float_div(lf, rf, "fdiv")
+                    .expect("fdiv")
+                    .as_basic_value_enum(),
+                Mod => self
+                    .builder
+                    .build_float_rem(lf, rf, "frem")
+                    .expect("frem")
+                    .as_basic_value_enum(),
+                Pow => {
+                    // Should not reach here — MIR lowers Pow to PowFloat.
+                    self.builder
+                        .build_float_mul(lf, rf, "fmul_pow")
+                        .expect("fmul")
+                        .as_basic_value_enum()
+                }
+                Lt => self.fcmp_to_i64(FloatPredicate::OLT, lf, rf),
+                Gt => self.fcmp_to_i64(FloatPredicate::OGT, lf, rf),
+                Le => self.fcmp_to_i64(FloatPredicate::OLE, lf, rf),
+                Ge => self.fcmp_to_i64(FloatPredicate::OGE, lf, rf),
+                Eq | StrictEq => self.fcmp_to_i64(FloatPredicate::OEQ, lf, rf),
+                Ne => self.fcmp_to_i64(FloatPredicate::ONE, lf, rf),
+                And | Or | BitAnd | BitOr | BitXor | Shl | Shr => {
+                    // Bitwise ops are not meaningful on f64; fall back to
+                    // fadd so we still produce a valid value. MIR lowering
+                    // never emits these for float operands.
+                    self.builder
+                        .build_float_add(lf, rf, "fallback")
+                        .expect("fadd")
+                        .as_basic_value_enum()
+                }
+            }
+        } else {
+            let li = l.into_int_value();
+            let ri = r.into_int_value();
+            match op {
+                Add => self
+                    .builder
+                    .build_int_add(li, ri, "iadd")
+                    .expect("iadd")
+                    .as_basic_value_enum(),
+                Sub => self
+                    .builder
+                    .build_int_sub(li, ri, "isub")
+                    .expect("isub")
+                    .as_basic_value_enum(),
+                Mul => self
+                    .builder
+                    .build_int_mul(li, ri, "imul")
+                    .expect("imul")
+                    .as_basic_value_enum(),
+                Div => self
+                    .builder
+                    .build_int_signed_div(li, ri, "sdiv")
+                    .expect("sdiv")
+                    .as_basic_value_enum(),
+                Mod => self
+                    .builder
+                    .build_int_signed_rem(li, ri, "srem")
+                    .expect("srem")
+                    .as_basic_value_enum(),
+                Pow => {
+                    // Should not reach here — MIR lowers Pow to PowInt.
+                    self.builder
+                        .build_int_mul(li, ri, "imul_pow")
+                        .expect("imul")
+                        .as_basic_value_enum()
+                }
+                BitAnd => self
+                    .builder
+                    .build_and(li, ri, "band")
+                    .expect("band")
+                    .as_basic_value_enum(),
+                BitOr => self
+                    .builder
+                    .build_or(li, ri, "bor")
+                    .expect("bor")
+                    .as_basic_value_enum(),
+                BitXor => self
+                    .builder
+                    .build_xor(li, ri, "bxor")
+                    .expect("bxor")
+                    .as_basic_value_enum(),
+                Shl => self
+                    .builder
+                    .build_left_shift(li, ri, "shl")
+                    .expect("shl")
+                    .as_basic_value_enum(),
+                Shr => self
+                    .builder
+                    .build_right_shift(li, ri, true, "ashr")
+                    .expect("ashr")
+                    .as_basic_value_enum(),
+                Lt => self.icmp_to_i64(IntPredicate::SLT, li, ri),
+                Gt => self.icmp_to_i64(IntPredicate::SGT, li, ri),
+                Le => self.icmp_to_i64(IntPredicate::SLE, li, ri),
+                Ge => self.icmp_to_i64(IntPredicate::SGE, li, ri),
+                Eq | StrictEq => self.icmp_to_i64(IntPredicate::EQ, li, ri),
+                Ne => self.icmp_to_i64(IntPredicate::NE, li, ri),
+                And => self
+                    .builder
+                    .build_and(li, ri, "land")
+                    .expect("and")
+                    .as_basic_value_enum(),
+                Or => self
+                    .builder
+                    .build_or(li, ri, "lor")
+                    .expect("or")
+                    .as_basic_value_enum(),
+            }
+        }
+    }
+
+    fn emit_unary(
+        &self,
+        op: UnaryOp,
+        v: BasicValueEnum<'ctx>,
+        _ty: TyKind,
+    ) -> BasicValueEnum<'ctx> {
+        match op {
+            UnaryOp::Neg => {
+                if v.is_float_value() {
+                    self.builder
+                        .build_float_neg(v.into_float_value(), "fneg")
+                        .expect("fneg")
+                        .as_basic_value_enum()
+                } else {
+                    let zero = self.ctx.i64_type().const_zero();
+                    self.builder
+                        .build_int_sub(zero, v.into_int_value(), "ineg")
+                        .expect("ineg")
+                        .as_basic_value_enum()
+                }
+            }
+            UnaryOp::Not => {
+                let zero = self.ctx.i64_type().const_zero();
+                let cmp = self
+                    .builder
+                    .build_int_compare(IntPredicate::EQ, v.into_int_value(), zero, "iszero")
+                    .expect("iszero");
+                self.builder
+                    .build_int_z_extend(cmp, self.ctx.i64_type(), "zext")
+                    .expect("zext")
+                    .as_basic_value_enum()
+            }
+            UnaryOp::BitNot => self
+                .builder
+                .build_not(v.into_int_value(), "bnot")
+                .expect("bnot")
+                .as_basic_value_enum(),
+        }
+    }
+
+    fn icmp_to_i64(
+        &self,
+        pred: IntPredicate,
+        l: inkwell::values::IntValue<'ctx>,
+        r: inkwell::values::IntValue<'ctx>,
+    ) -> BasicValueEnum<'ctx> {
+        let cmp = self
+            .builder
+            .build_int_compare(pred, l, r, "icmp")
+            .expect("icmp");
+        self.builder
+            .build_int_z_extend(cmp, self.ctx.i64_type(), "zext")
+            .expect("zext")
+            .as_basic_value_enum()
+    }
+
+    fn fcmp_to_i64(
+        &self,
+        pred: FloatPredicate,
+        l: inkwell::values::FloatValue<'ctx>,
+        r: inkwell::values::FloatValue<'ctx>,
+    ) -> BasicValueEnum<'ctx> {
+        let cmp = self
+            .builder
+            .build_float_compare(pred, l, r, "fcmp")
+            .expect("fcmp");
+        self.builder
+            .build_int_z_extend(cmp, self.ctx.i64_type(), "zext")
+            .expect("zext")
+            .as_basic_value_enum()
+    }
+
+    // --- ARC cleanup ---
+
+    fn emit_arc_cleanup(
+        &self,
+        allocas: &[PointerValue<'ctx>],
+        locals: &[MirLocal],
+        num_params: usize,
+        skip_local: Option<LocalId>,
+        moved_locals: &std::collections::HashSet<LocalId>,
+    ) {
+        let Some(release) = self.runtime_funcs.get("talqor_arc_release").copied() else {
+            return;
+        };
+        for (i, local) in locals.iter().enumerate() {
+            if i < num_params {
+                continue;
+            }
+            if skip_local == Some(i as LocalId) {
+                continue;
+            }
+            if moved_locals.contains(&(i as LocalId)) {
+                continue;
+            }
+            if i >= allocas.len() {
+                break;
+            }
+            let tag = match local.ty {
+                TyKind::Object => crate::runtime::TAG_OBJECT,
+                TyKind::List => crate::runtime::TAG_LIST,
+                TyKind::Tuple => crate::runtime::TAG_TUPLE,
+                TyKind::Dict => crate::runtime::TAG_DICT,
+                TyKind::Vector => crate::runtime::TAG_VECTOR,
+                TyKind::Closure => crate::runtime::TAG_CLOSURE,
+                TyKind::Iterator => crate::runtime::TAG_ITERATOR,
+                TyKind::Task => crate::runtime::TAG_TASK,
+                TyKind::PyObject => crate::runtime::TAG_PYOBJECT,
+                _ => continue,
+            };
+            let tag_val = self
+                .ctx
+                .i64_type()
+                .const_int(tag as u64, true)
+                .as_basic_value_enum();
+            let ptr_val = self
+                .builder
+                .build_load(self.ctx.i64_type(), allocas[i], "arc_load")
+                .expect("arc load");
+            self.builder
+                .build_call(
+                    release,
+                    &[basic_to_meta(tag_val), basic_to_meta(ptr_val)],
+                    "arc_rel",
+                )
+                .expect("arc call");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers: types + coercions
+// ---------------------------------------------------------------------------
+
+fn ty_to_llvm_basic<'ctx>(ctx: &'ctx Context, ty: TyKind) -> BasicTypeEnum<'ctx> {
+    match ty {
+        TyKind::Float64 => ctx.f64_type().into(),
+        TyKind::Int64
+        | TyKind::Bool
+        | TyKind::String
+        | TyKind::None
+        | TyKind::Void
+        | TyKind::Object
+        | TyKind::List
+        | TyKind::Tuple
+        | TyKind::Dict
+        | TyKind::Vector
+        | TyKind::Closure
+        | TyKind::Iterator
+        | TyKind::Exception
+        | TyKind::Task
+        | TyKind::PyObject => ctx.i64_type().into(),
+    }
+}
+
+fn ty_to_llvm_meta<'ctx>(ctx: &'ctx Context, ty: TyKind) -> BasicMetadataTypeEnum<'ctx> {
+    match ty_to_llvm_basic(ctx, ty) {
+        BasicTypeEnum::IntType(t) => BasicMetadataTypeEnum::IntType(t),
+        BasicTypeEnum::FloatType(t) => BasicMetadataTypeEnum::FloatType(t),
+        other => panic!("unexpected basic type in ty_to_llvm_meta: {:?}", other),
+    }
+}
+
+fn fn_type_for<'ctx>(
+    ctx: &'ctx Context,
+    params: &[BasicMetadataTypeEnum<'ctx>],
+    return_ty: TyKind,
+) -> FunctionType<'ctx> {
+    match return_ty {
+        TyKind::Void => ctx.void_type().fn_type(params, false),
+        _ => match ty_to_llvm_basic(ctx, return_ty) {
+            BasicTypeEnum::IntType(t) => t.fn_type(params, false),
+            BasicTypeEnum::FloatType(t) => t.fn_type(params, false),
+            other => panic!("unexpected return basic type: {:?}", other),
+        },
+    }
+}
+
+fn zero_value<'ctx>(ctx: &'ctx Context, ty: TyKind) -> BasicValueEnum<'ctx> {
+    match ty {
+        TyKind::Float64 => ctx.f64_type().const_zero().as_basic_value_enum(),
+        _ => ctx.i64_type().const_zero().as_basic_value_enum(),
+    }
+}
+
+/// Reinterpret-cast a basic value to `expected`, matching Cranelift's
+/// i64<->f64 bitcast behaviour (same 64-bit width).
+fn coerce_basic<'ctx>(
+    builder: &Builder<'ctx>,
+    val: BasicValueEnum<'ctx>,
+    expected: BasicTypeEnum<'ctx>,
+) -> BasicValueEnum<'ctx> {
+    let actual = val.get_type();
+    if actual == expected {
+        return val;
+    }
+    match (actual, expected) {
+        (BasicTypeEnum::IntType(_), BasicTypeEnum::FloatType(ft)) => builder
+            .build_bit_cast(val, ft, "i2f")
+            .expect("bitcast i2f"),
+        (BasicTypeEnum::FloatType(_), BasicTypeEnum::IntType(it)) => builder
+            .build_bit_cast(val, it, "f2i")
+            .expect("bitcast f2i"),
+        _ => val,
+    }
+}
+
+fn basic_to_meta<'ctx>(v: BasicValueEnum<'ctx>) -> BasicMetadataValueEnum<'ctx> {
+    v.into()
+}
+
+// ---------------------------------------------------------------------------
+// Object file emission via clang
+// ---------------------------------------------------------------------------
+
+fn emit_object(module: &Module<'_>, output: &Path) -> Result<(), String> {
+    let ir_path = output.with_extension("ll");
+    module
+        .print_to_file(&ir_path)
+        .map_err(|e| format!("write llvm ir: {}", e.to_string()))?;
+
+    let clang = find_clang().ok_or_else(|| {
+        "cannot find clang for LLVM backend; set LLVM_SYS_180_PREFIX or put clang in PATH".to_string()
+    })?;
+
+    let result = Command::new(&clang)
+        .arg("-c")
+        .arg("-x")
+        .arg("ir")
+        .arg(&ir_path)
+        .arg("-o")
+        .arg(output)
+        .output()
+        .map_err(|e| format!("invoke clang '{}': {}", clang.display(), e))?;
+
+    if result.status.success() {
+        let _ = std::fs::remove_file(&ir_path);
+        return Ok(());
+    }
+
+    Err(format!(
+        "clang object emission failed:\n{}{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    ))
+}
+
+fn find_clang() -> Option<PathBuf> {
+    let prefix = PathBuf::from(env!("TALQOR_LLVM_PREFIX"));
+    let candidate = if cfg!(windows) {
+        prefix.join("bin").join("clang.exe")
+    } else {
+        prefix.join("bin").join("clang")
+    };
+    if candidate.exists() {
+        return Some(candidate);
+    }
+
+    let path_var = env::var_os("PATH")?;
+    for dir in env::split_paths(&path_var) {
+        let candidate = if cfg!(windows) {
+            dir.join("clang.exe")
+        } else {
+            dir.join("clang")
+        };
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
+
+    None
+}

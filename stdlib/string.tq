@@ -1,0 +1,9 @@
+// Talqor stdlib: string
+//
+// All functions below are implemented as HIR intrinsics, lowered directly to
+// native runtime calls. This module acts as an explicit declaration of the
+// public surface so that `from string import upper;` is discoverable.
+
+export upper, lower, trim;
+export contains, starts_with, ends_with;
+export replace, split;

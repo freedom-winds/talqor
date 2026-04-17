@@ -1,0 +1,4 @@
+def func add(a: Number.int32, b: Number.int32) -> Number.int32 {
+    return a + b;
+}
+print(add(1, 2));

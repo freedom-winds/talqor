@@ -1,0 +1,51 @@
+// Operators — arithmetic, comparison, boolean, bitwise
+
+// Arithmetic
+print("2 + 3 =", 2 + 3);
+print("10 - 4 =", 10 - 4);
+print("3 * 7 =", 3 * 7);
+print("15 / 4 =", 15 / 4);
+print("15 % 4 =", 15 % 4);
+print("2 ^ 10 =", 2 ^ 10);
+
+// Comparison
+print("3 == 3:", 3 == 3);
+print("3 != 4:", 3 != 4);
+print("3 < 4:", 3 < 4);
+print("5 >= 5:", 5 >= 5);
+
+// Strict equality
+print("3 === 3:", 3 === 3);
+print("3 === 3.0:", 3 === 3.0);
+print("3 == 3.0:", 3 == 3.0);
+
+// Boolean operators (symbol form)
+print("true && false:", true && false);
+print("true || false:", true || false);
+print("!true:", !true);
+
+// Boolean operators (keyword form — grammar-level aliases)
+print("true and false:", true and false);
+print("true or false:", true or false);
+print("not true:", not true);
+
+// Short-circuit evaluation
+def func side_effect() -> Const.bool {
+    print("  side_effect called!");
+    return true;
+}
+print("false && side_effect():");
+let x = false && side_effect();
+print("  result:", x);
+
+// Bitwise operators
+print("0xFF & 0x0F:", 0xFF & 0x0F);
+print("0xF0 | 0x0F:", 0xF0 | 0x0F);
+print("0xFF ^^ 0x0F:", 0xFF ^^ 0x0F);
+print("~0:", ~0);
+print("1 << 4:", 1 << 4);
+print("256 >> 4:", 256 >> 4);
+
+// Operator precedence
+print("2 + 3 * 4 =", 2 + 3 * 4);       // 14, not 20
+print("2 ^ 3 ^ 2 =", 2 ^ 3 ^ 2);       // 512 (right-assoc: 2^(3^2) = 2^9)

@@ -1,0 +1,11 @@
+// Negative test: await used outside an async function body.
+// Expected: diagnostic error about await only being allowed in async functions.
+
+async def func get_value() -> Number.int32 {
+    return 42;
+}
+
+def func bad() -> Number.int32 {
+    let x = await get_value();
+    return x;
+}

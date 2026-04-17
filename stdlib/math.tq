@@ -1,0 +1,11 @@
+// Talqor stdlib: math
+//
+// All functions below are implemented as HIR intrinsics, lowered directly to
+// native runtime calls. This module acts as an explicit declaration of the
+// public surface so that `from math import sqrt;` is discoverable.
+//
+// Float functions auto-promote integer arguments (e.g. sqrt(4) -> 2.0).
+
+export sqrt, sin, cos, tan, asin, acos, atan, atan2;
+export log, log10, log2, exp;
+export floor, ceil, round, abs, min, max;

@@ -1,0 +1,14 @@
+// Async float — verifies f64 spill/reload across await points.
+
+async def func get_pi() -> Number.float64 {
+    return 3.14159;
+}
+
+async def func double_pi() -> Number.float64 {
+    let pi = await get_pi();
+    let doubled = pi * 2.0;
+    return doubled;
+}
+
+let result = run_task(double_pi());
+print("2*pi =", result);

@@ -1,0 +1,20 @@
+// math_utils.tq — a simple math utility module
+
+export square, cube, add;
+
+def func square(x: Number.int64) -> Number.int64 {
+    return x * x;
+}
+
+def func cube(x: Number.int64) -> Number.int64 {
+    return x * x * x;
+}
+
+def func add(a: Number.int64, b: Number.int64) -> Number.int64 {
+    return a + b;
+}
+
+// This function is NOT exported
+def func _internal_helper(x: Number.int64) -> Number.int64 {
+    return x + 1;
+}

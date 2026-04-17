@@ -1,0 +1,40 @@
+// Classes — reference types with methods, constructors, and static methods
+
+def class Point {
+    let x: Number.float64;
+    let y: Number.float64;
+
+    def func _init(x: Number.float64, y: Number.float64) {
+        self.x = x;
+        self.y = y;
+    }
+
+    def func norm2() -> Number.float64 {
+        return self.x * self.x + self.y * self.y;
+    }
+
+    def func to_string() -> Character.string {
+        return "Point(" + str(self.x) + ", " + str(self.y) + ")";
+    }
+
+    @static
+    def func origin() -> Point {
+        return new Point(0.0, 0.0);
+    }
+
+    @private
+    def func _reset() {
+        self.x = 0.0;
+        self.y = 0.0;
+    }
+}
+
+let p = new Point(3.0, 4.0);
+print(p.to_string());
+print("norm2 =", p.norm2());
+
+p.x = 5.0;
+print("after mutation:", p.to_string());
+
+let origin = Point.origin();
+print("origin:", origin.to_string());

@@ -1,0 +1,51 @@
+// Error handling — try/except/finally, raise, giveup
+
+// Basic try/except
+def func safe_divide(a: Number.int32, b: Number.int32) -> Number.int32 {
+    if (b == 0) {
+        raise "division by zero";
+    }
+    return a / b;
+}
+
+try {
+    let result = safe_divide(10, 0);
+    print("result:", result);
+} except (Exception.Exception e) {
+    print("caught exception:", e);
+} finally {
+    print("finally block always runs");
+}
+
+// Normal case
+try {
+    let result = safe_divide(10, 2);
+    print("10 / 2 =", result);
+} except (Exception.Exception e) {
+    print("error:", e);
+}
+
+// Nested try/except
+def func risky_operation(n: Number.int32) -> Number.int32 {
+    if (n < 0) {
+        raise "negative input";
+    }
+    if (n == 0) {
+        raise "zero input";
+    }
+    return 100 / n;
+}
+
+let values = [-1, 0, 5, 10];
+for val in values run {
+    try {
+        let result = risky_operation(val);
+        print("risky_operation(" + str(val) + ") =", result);
+    } except (Exception.Exception e) {
+        print("risky_operation(" + str(val) + ") failed:", e);
+    }
+}
+
+// giveup — unrecoverable error (will terminate)
+// Uncomment to test:
+// giveup "fatal: system failure";

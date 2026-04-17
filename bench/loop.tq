@@ -1,0 +1,8 @@
+// Tight loop benchmark — sum 1 to 10 million
+let sum = 0;
+let i = 0;
+while (i < 10000000) {
+    sum = sum + i;
+    i = i + 1;
+}
+print(sum);
