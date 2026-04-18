@@ -452,6 +452,104 @@ struct FuncSig {
 }
 
 // ---------------------------------------------------------------------------
+// Module resolution context
+// ---------------------------------------------------------------------------
+
+/// Compiler-side module resolution inputs.
+///
+/// This keeps the current source-file behavior intact while allowing callers
+/// to add extra directory roots or provide an already-resolved package
+/// environment for third-party modules.
+#[derive(Debug, Clone, Default)]
+pub struct ModuleResolutionContext {
+    pub base_dir: Option<PathBuf>,
+    pub extra_search_roots: Vec<PathBuf>,
+    pub package_env: Option<ResolvedPackageEnvironment>,
+}
+
+impl ModuleResolutionContext {
+    pub fn new(base_dir: Option<&Path>) -> Self {
+        Self {
+            base_dir: base_dir.map(|p| p.to_path_buf()),
+            extra_search_roots: Vec::new(),
+            package_env: None,
+        }
+    }
+
+    pub fn with_extra_search_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.extra_search_roots.push(root.into());
+        self
+    }
+
+    pub fn with_extra_search_roots<I>(mut self, roots: I) -> Self
+    where
+        I: IntoIterator<Item = PathBuf>,
+    {
+        self.extra_search_roots.extend(roots);
+        self
+    }
+
+    pub fn with_package_env(mut self, package_env: ResolvedPackageEnvironment) -> Self {
+        self.package_env = Some(package_env);
+        self
+    }
+}
+
+/// Resolved package metadata supplied by a higher-level package manager.
+///
+/// The resolver treats the module path string as the lookup key. A package
+/// manager can encode whatever naming/versioning scheme it wants into the key.
+#[derive(Debug, Clone, Default)]
+pub struct ResolvedPackageEnvironment {
+    modules: HashMap<String, ResolvedPackageModule>,
+}
+
+impl ResolvedPackageEnvironment {
+    pub fn new() -> Self {
+        Self {
+            modules: HashMap::new(),
+        }
+    }
+
+    pub fn insert_module(&mut self, module_path: impl Into<String>, module: ResolvedPackageModule) {
+        self.modules.insert(module_path.into(), module);
+    }
+
+    pub fn get_module(&self, module_path: &str) -> Option<&ResolvedPackageModule> {
+        self.modules.get(module_path)
+    }
+}
+
+/// A resolved module supplied by the package environment.
+#[derive(Debug, Clone)]
+pub struct ResolvedPackageModule {
+    pub source: String,
+    pub display_path: String,
+    pub canonical_id: String,
+    pub base_dir: Option<PathBuf>,
+}
+
+impl ResolvedPackageModule {
+    pub fn new(
+        source: impl Into<String>,
+        display_path: impl Into<String>,
+        canonical_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            source: source.into(),
+            display_path: display_path.into(),
+            canonical_id: canonical_id.into(),
+            base_dir: None,
+        }
+    }
+
+    pub fn with_base_dir(mut self, base_dir: impl Into<PathBuf>) -> Self {
+        self.base_dir = Some(base_dir.into());
+        self
+    }
+}
+
+// ---------------------------------------------------------------------------
 // AST -> HIR lowering
 // ---------------------------------------------------------------------------
 
@@ -469,8 +567,8 @@ pub struct HirLowering {
     /// Gates `HirExpr::Await` emission and pointer-across-await checks.
     current_async: bool,
     // Module system support
-    base_dir: Option<PathBuf>,
-    loaded_modules: HashSet<PathBuf>,
+    module_context: ModuleResolutionContext,
+    loaded_modules: HashSet<String>,
     exported_symbols: Vec<String>,
     /// Functions imported from other modules (appended to output)
     imported_functions: Vec<HirFunction>,
@@ -478,6 +576,7 @@ pub struct HirLowering {
     imported_classes: Vec<HirClass>,
     /// Main body statements from imported modules (init code)
     imported_init: Vec<HirStmt>,
+    imported_init_modules: HashSet<String>,
     /// C ABI extern function declarations (ADR 0001)
     externs: Vec<HirExternFunction>,
     /// Names of extern functions — calls to these are lowered as RuntimeIntrinsic
@@ -490,6 +589,10 @@ impl HirLowering {
     }
 
     pub fn new_with_module_context(base_dir: Option<&Path>) -> Self {
+        Self::new_with_module_resolution_context(ModuleResolutionContext::new(base_dir))
+    }
+
+    pub fn new_with_module_resolution_context(module_context: ModuleResolutionContext) -> Self {
         Self {
             functions: HashMap::new(),
             classes: HashMap::new(),
@@ -500,12 +603,13 @@ impl HirLowering {
             closure_counter: 0,
             current_class: None,
             current_async: false,
-            base_dir: base_dir.map(|p| p.to_path_buf()),
+            module_context,
             loaded_modules: HashSet::new(),
             exported_symbols: Vec::new(),
             imported_functions: Vec::new(),
             imported_classes: Vec::new(),
             imported_init: Vec::new(),
+            imported_init_modules: HashSet::new(),
             externs: Vec::new(),
             extern_names: HashSet::new(),
         }
@@ -706,27 +810,50 @@ impl HirLowering {
         }
 
         // 2. User modules resolved relative to the importing file
-        let base = self.base_dir.as_ref()?;
+        if let Some(base) = self.module_context.base_dir.as_ref() {
+            if let Some(file_path) = resolve_module_file(base, module_path) {
+                return Some(ModuleSource::File(file_path));
+            }
 
-        // base_dir/<segments>.tq
-        let mut path = base.to_path_buf();
-        for segment in module_path {
-            path.push(&segment.node);
-        }
-        path.set_extension("tq");
-        if path.exists() {
-            return Some(ModuleSource::File(path));
+            // base_dir/stdlib/<segments>.tq (local project stdlib override)
+            let mut stdlib_path = base.to_path_buf();
+            stdlib_path.push("stdlib");
+            for segment in module_path {
+                stdlib_path.push(&segment.node);
+            }
+            stdlib_path.set_extension("tq");
+            if stdlib_path.exists() {
+                return Some(ModuleSource::File(stdlib_path));
+            }
         }
 
-        // base_dir/stdlib/<segments>.tq (local project stdlib override)
-        let mut stdlib_path = base.to_path_buf();
-        stdlib_path.push("stdlib");
-        for segment in module_path {
-            stdlib_path.push(&segment.node);
+        // 3. Package environment supplied by the caller.
+        let module_key = module_path_key(module_path);
+        if let Some(package_env) = self.module_context.package_env.as_ref() {
+            if let Some(module) = package_env.get_module(&module_key) {
+                return Some(ModuleSource::Package {
+                    source: module.source.clone(),
+                    display_path: module.display_path.clone(),
+                    canonical_id: module.canonical_id.clone(),
+                    base_dir: module.base_dir.clone(),
+                });
+            }
         }
-        stdlib_path.set_extension("tq");
-        if stdlib_path.exists() {
-            return Some(ModuleSource::File(stdlib_path));
+
+        // 4. Additional search roots supplied by the caller.
+        for root in &self.module_context.extra_search_roots {
+            if let Some(file_path) = resolve_module_file(root, module_path) {
+                return Some(ModuleSource::File(file_path));
+            }
+            let mut stdlib_path = root.to_path_buf();
+            stdlib_path.push("stdlib");
+            for segment in module_path {
+                stdlib_path.push(&segment.node);
+            }
+            stdlib_path.set_extension("tq");
+            if stdlib_path.exists() {
+                return Some(ModuleSource::File(stdlib_path));
+            }
         }
 
         None
@@ -750,7 +877,7 @@ impl HirLowering {
         let (module_source, display_path, canonical_id, module_base): (
             String,
             String,
-            PathBuf,
+            String,
             Option<PathBuf>,
         ) = match module_source_kind {
             ModuleSource::File(file_path) => {
@@ -767,12 +894,19 @@ impl HirLowering {
                 };
                 let display = file_path.display().to_string();
                 let base = file_path.parent().map(|p| p.to_path_buf());
-                (src, display, canonical, base)
+                (src, display, canonical.display().to_string(), base)
             }
             ModuleSource::Embedded { virtual_name, source } => {
                 // Use the virtual name as the canonical id. No filesystem base.
-                let canonical = PathBuf::from(&virtual_name);
-                (source.to_string(), virtual_name, canonical, None)
+                (source.to_string(), virtual_name.clone(), virtual_name, None)
+            }
+            ModuleSource::Package {
+                source,
+                display_path,
+                canonical_id,
+                base_dir,
+            } => {
+                (source, display_path, canonical_id, base_dir)
             }
         };
 
@@ -793,7 +927,13 @@ impl HirLowering {
         }
 
         // Lower the imported module with its own context
-        let mut sub_lowering = HirLowering::new_with_module_context(module_base.as_deref());
+        let mut sub_lowering = HirLowering::new_with_module_resolution_context(
+            ModuleResolutionContext {
+                base_dir: module_base,
+                extra_search_roots: self.module_context.extra_search_roots.clone(),
+                package_env: self.module_context.package_env.clone(),
+            },
+        );
         // Share loaded_modules set to prevent circular loading
         sub_lowering.loaded_modules = self.loaded_modules.clone();
         // Continue class ID numbering to avoid conflicts
@@ -868,77 +1008,89 @@ impl HirLowering {
 
         // Import matching functions (register their signatures)
         for func in &module_hir.functions {
-            // Extract base name (strip class prefix for methods)
             let base_name = &func.name;
             if filter(base_name) || base_name.contains('_') {
-                // Register function signature so calls resolve
                 let params: Vec<TyKind> = func.params.iter().map(|p| p.ty).collect();
                 self.functions.insert(func.name.clone(), FuncSig {
                     params,
                     return_ty: func.return_ty,
                     is_async: func.is_async,
                 });
-                self.imported_functions.push(func.clone());
+                if !self.imported_functions.iter().any(|existing| existing.name == func.name) {
+                    self.imported_functions.push(func.clone());
+                }
             }
         }
 
         // Import matching classes
         for class in &module_hir.classes {
-            if filter(&class.name) {
-                // Re-register class info from the imported module's HIR class
-                let fields = Vec::new();
-                let mut methods = HashMap::new();
-                let mut static_methods = HashMap::new();
+            if !filter(&class.name) {
+                continue;
+            }
+            let fields = class
+                .fields
+                .iter()
+                .map(|field| (field.name.clone(), field.ty, field.index))
+                .collect::<Vec<_>>();
+            let mut methods = HashMap::new();
+            let mut static_methods = HashMap::new();
+            let private_fields = class
+                .fields
+                .iter()
+                .filter(|field| field.is_private)
+                .map(|field| field.name.clone())
+                .collect::<Vec<_>>();
 
-                // Reconstruct ClassInfo from HirClass
-                if let Some(ref init) = class.init_method {
-                    self.functions.insert(init.name.clone(), FuncSig {
-                        params: init.params.iter().map(|p| p.ty).collect(),
-                        return_ty: init.return_ty,
-                        is_async: false,
-                    });
-                }
-                for m in &class.methods {
-                    let ret_ty = m.return_ty;
-                    let method_base = m.name.strip_prefix(&format!("{}_", class.name))
-                        .unwrap_or(&m.name);
-                    methods.insert(method_base.to_string(), ret_ty);
-                    self.functions.insert(m.name.clone(), FuncSig {
-                        params: m.params.iter().map(|p| p.ty).collect(),
-                        return_ty: ret_ty,
-                        is_async: m.is_async,
-                    });
-                }
-                for m in &class.static_methods {
-                    let ret_ty = m.return_ty;
-                    let method_base = m.name.strip_prefix(&format!("{}_", class.name))
-                        .unwrap_or(&m.name);
-                    static_methods.insert(method_base.to_string(), ret_ty);
-                    self.functions.insert(m.name.clone(), FuncSig {
-                        params: m.params.iter().map(|p| p.ty).collect(),
-                        return_ty: ret_ty,
-                        is_async: m.is_async,
-                    });
-                }
-
-                // We need field info — extract from init params or just use Object type
-                self.classes.insert(class.name.clone(), ClassInfo {
-                    class_id: class.class_id,
-                    is_structure: class.is_structure,
-                    fields,
-                    methods,
-                    static_methods,
-                    has_init: class.init_method.is_some(),
-                    private_fields: Vec::new(),
-                    private_methods: Vec::new(),
+            if let Some(ref init) = class.init_method {
+                self.functions.insert(init.name.clone(), FuncSig {
+                    params: init.params.iter().map(|p| p.ty).collect(),
+                    return_ty: init.return_ty,
+                    is_async: false,
                 });
+            }
+            for m in &class.methods {
+                let ret_ty = m.return_ty;
+                let method_base = m.name.strip_prefix(&format!("{}_", class.name))
+                    .unwrap_or(&m.name);
+                methods.insert(method_base.to_string(), ret_ty);
+                self.functions.insert(m.name.clone(), FuncSig {
+                    params: m.params.iter().map(|p| p.ty).collect(),
+                    return_ty: ret_ty,
+                    is_async: m.is_async,
+                });
+            }
+            for m in &class.static_methods {
+                let ret_ty = m.return_ty;
+                let method_base = m.name.strip_prefix(&format!("{}_", class.name))
+                    .unwrap_or(&m.name);
+                static_methods.insert(method_base.to_string(), ret_ty);
+                self.functions.insert(m.name.clone(), FuncSig {
+                    params: m.params.iter().map(|p| p.ty).collect(),
+                    return_ty: ret_ty,
+                    is_async: m.is_async,
+                });
+            }
 
+            self.classes.insert(class.name.clone(), ClassInfo {
+                class_id: class.class_id,
+                is_structure: class.is_structure,
+                fields,
+                methods,
+                static_methods,
+                has_init: class.init_method.is_some(),
+                private_fields,
+                private_methods: Vec::new(),
+            });
+
+            if !self.imported_classes.iter().any(|existing| existing.name == class.name) {
                 self.imported_classes.push(class.clone());
             }
         }
 
         // Import module initialization code (top-level statements)
-        self.imported_init.extend(module_hir.main_body);
+        if self.imported_init_modules.insert(canonical_id) {
+            self.imported_init.extend(module_hir.main_body);
+        }
 
         // Propagate extern declarations from imported modules so codegen
         // sees them and the importing scope can also call them.
@@ -2435,25 +2587,70 @@ impl HirLowering {
 // Embedded stdlib source
 // ---------------------------------------------------------------------------
 
-/// How an imported module was located — either a real file on disk or an
-/// embedded stdlib source string baked into the compiler binary.
+/// How an imported module was located — either a real file on disk, a package
+/// environment module, or an embedded stdlib source string baked into the
+/// compiler binary.
+#[derive(Debug)]
 enum ModuleSource {
     File(PathBuf),
     Embedded {
         virtual_name: String,
         source: &'static str,
     },
+    Package {
+        source: String,
+        display_path: String,
+        canonical_id: String,
+        base_dir: Option<PathBuf>,
+    },
 }
 
 const EMBEDDED_MATH: &str = include_str!("../../../../stdlib/math.tq");
 const EMBEDDED_STRING: &str = include_str!("../../../../stdlib/string.tq");
 const EMBEDDED_IO: &str = include_str!("../../../../stdlib/io.tq");
+const EMBEDDED_JSON: &str = include_str!("../../../../stdlib/json.tq");
+const EMBEDDED_SYS: &str = include_str!("../../../../stdlib/sys.tq");
+const EMBEDDED_PATH: &str = include_str!("../../../../stdlib/path.tq");
+const EMBEDDED_FS: &str = include_str!("../../../../stdlib/fs.tq");
+const EMBEDDED_TIME: &str = include_str!("../../../../stdlib/time.tq");
+const EMBEDDED_HASHLIB: &str = include_str!("../../../../stdlib/hashlib.tq");
+const EMBEDDED_ARGPARSE: &str = include_str!("../../../../stdlib/argparse.tq");
+const EMBEDDED_BROOK: &str = include_str!("../../../../stdlib/brook.tq");
+
+fn module_path_key(module_path: &[ast::Spanned<String>]) -> String {
+    module_path
+        .iter()
+        .map(|segment| segment.node.as_str())
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+fn resolve_module_file(base: &Path, module_path: &[ast::Spanned<String>]) -> Option<PathBuf> {
+    let mut path = base.to_path_buf();
+    for segment in module_path {
+        path.push(&segment.node);
+    }
+    path.set_extension("tq");
+    if path.exists() {
+        Some(path)
+    } else {
+        None
+    }
+}
 
 fn lookup_embedded_stdlib(name: &str) -> Option<&'static str> {
     match name {
         "math" => Some(EMBEDDED_MATH),
         "string" => Some(EMBEDDED_STRING),
         "io" => Some(EMBEDDED_IO),
+        "json" => Some(EMBEDDED_JSON),
+        "sys" => Some(EMBEDDED_SYS),
+        "path" => Some(EMBEDDED_PATH),
+        "fs" => Some(EMBEDDED_FS),
+        "time" => Some(EMBEDDED_TIME),
+        "hashlib" => Some(EMBEDDED_HASHLIB),
+        "argparse" => Some(EMBEDDED_ARGPARSE),
+        "brook" => Some(EMBEDDED_BROOK),
         _ => None,
     }
 }
@@ -2464,7 +2661,7 @@ fn is_builtin(name: &str) -> bool {
         || is_stdlib_intrinsic(name)
 }
 
-/// Stdlib names that lower to direct runtime calls (math / string / io).
+/// Stdlib names that lower to direct runtime calls.
 fn is_stdlib_intrinsic(name: &str) -> bool {
     matches!(
         name,
@@ -2477,6 +2674,23 @@ fn is_stdlib_intrinsic(name: &str) -> bool {
         | "replace" | "split"
         // io
         | "read_line" | "read_file" | "write_file" | "file_exists"
+        // json
+        | "loads_object" | "loads_array"
+        | "dumps_dict" | "dumps_list" | "pretty_dict" | "pretty_list"
+        // sys
+        | "arg_count" | "arg_at" | "cwd" | "env"
+        // path
+        | "join" | "basename" | "dirname" | "stem" | "extension" | "normalize"
+        // time
+        | "now_ms" | "now_unix" | "sleep_ms"
+        // hashlib
+        | "sha1" | "sha256"
+        // scientific vector kernels
+        | "vector_from_list" | "vector_sum" | "vector_mean" | "vector_dot"
+        | "vector_add" | "vector_sub" | "vector_scale" | "vector_std"
+        // brook
+        | "brook_new" | "brook_text" | "brook_json_object" | "brook_json_array" | "brook_run"
+        | "brook_text_method" | "brook_html_method" | "brook_json_object_method" | "brook_json_array_method"
     ) || (cfg!(feature = "python") && matches!(
         name,
         "py_import" | "py_call" | "py_call_func" | "py_getattr" | "py_setattr"
@@ -2632,6 +2846,232 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
             Some(make("talqor_io_file_exists", vec![p],
                       vec![TyKind::String], TyKind::Bool))
         }
+        // --- json ---
+        "loads_object" => {
+            if args.len() != 1 { return Option::None; }
+            let src = args[0].clone();
+            Some(make("talqor_json_loads_object", vec![src], vec![TyKind::String], TyKind::Dict))
+        }
+        "loads_array" => {
+            if args.len() != 1 { return Option::None; }
+            let src = args[0].clone();
+            Some(make("talqor_json_loads_array", vec![src], vec![TyKind::String], TyKind::List))
+        }
+        "dumps_dict" | "pretty_dict" => {
+            if args.len() != 1 { return Option::None; }
+            let value = args[0].clone();
+            let func = if name == "dumps_dict" {
+                "talqor_json_dumps_dict"
+            } else {
+                "talqor_json_pretty_dict"
+            };
+            Some(make(func, vec![value], vec![TyKind::Dict], TyKind::String))
+        }
+        "dumps_list" | "pretty_list" => {
+            if args.len() != 1 { return Option::None; }
+            let value = args[0].clone();
+            let func = if name == "dumps_list" {
+                "talqor_json_dumps_list"
+            } else {
+                "talqor_json_pretty_list"
+            };
+            Some(make(func, vec![value], vec![TyKind::List], TyKind::String))
+        }
+        // --- sys ---
+        "arg_count" => {
+            if !args.is_empty() { return Option::None; }
+            Some(make("talqor_sys_arg_count", vec![], vec![], TyKind::Int64))
+        }
+        "arg_at" => {
+            if args.len() != 1 { return Option::None; }
+            let idx = args[0].clone();
+            Some(make("talqor_sys_arg_at", vec![idx], vec![TyKind::Int64], TyKind::String))
+        }
+        "cwd" => {
+            if !args.is_empty() { return Option::None; }
+            Some(make("talqor_sys_cwd", vec![], vec![], TyKind::String))
+        }
+        "env" => {
+            if args.len() != 1 { return Option::None; }
+            let name = args[0].clone();
+            Some(make("talqor_sys_env", vec![name], vec![TyKind::String], TyKind::String))
+        }
+        // --- path ---
+        "join" => {
+            if args.len() != 2 { return Option::None; }
+            let lhs = args[0].clone();
+            let rhs = args[1].clone();
+            Some(make("talqor_path_join", vec![lhs, rhs], vec![TyKind::String, TyKind::String], TyKind::String))
+        }
+        "basename" | "dirname" | "stem" | "extension" | "normalize" => {
+            if args.len() != 1 { return Option::None; }
+            let path = args[0].clone();
+            let func = match name {
+                "basename" => "talqor_path_basename",
+                "dirname" => "talqor_path_dirname",
+                "stem" => "talqor_path_stem",
+                "extension" => "talqor_path_extension",
+                "normalize" => "talqor_path_normalize",
+                _ => unreachable!(),
+            };
+            Some(make(func, vec![path], vec![TyKind::String], TyKind::String))
+        }
+        // --- time ---
+        "now_ms" => {
+            if !args.is_empty() { return Option::None; }
+            Some(make("talqor_time_now_ms", vec![], vec![], TyKind::Int64))
+        }
+        "now_unix" => {
+            if !args.is_empty() { return Option::None; }
+            Some(make("talqor_time_now_unix", vec![], vec![], TyKind::Float64))
+        }
+        "sleep_ms" => {
+            if args.len() != 1 { return Option::None; }
+            let value = args[0].clone();
+            Some(make("talqor_time_sleep_ms", vec![value], vec![TyKind::Int64], TyKind::Void))
+        }
+        // --- hashlib ---
+        "sha1" | "sha256" => {
+            if args.len() != 1 { return Option::None; }
+            let value = args[0].clone();
+            let func = if name == "sha1" {
+                "talqor_hash_sha1"
+            } else {
+                "talqor_hash_sha256"
+            };
+            Some(make(func, vec![value], vec![TyKind::String], TyKind::String))
+        }
+        // --- scientific vector kernels ---
+        "vector_from_list" => {
+            if args.len() != 1 { return Option::None; }
+            let value = args[0].clone();
+            Some(make("talqor_vec_from_list", vec![value], vec![TyKind::List], TyKind::Vector))
+        }
+        "vector_sum" | "vector_mean" | "vector_std" => {
+            if args.len() != 1 { return Option::None; }
+            let value = args[0].clone();
+            let func = match name {
+                "vector_sum" => "talqor_vec_sum",
+                "vector_mean" => "talqor_vec_mean",
+                "vector_std" => "talqor_vec_std",
+                _ => unreachable!(),
+            };
+            Some(make(func, vec![value], vec![TyKind::Vector], TyKind::Float64))
+        }
+        "vector_dot" => {
+            if args.len() != 2 { return Option::None; }
+            let lhs = args[0].clone();
+            let rhs = args[1].clone();
+            Some(make("talqor_vec_dot", vec![lhs, rhs], vec![TyKind::Vector, TyKind::Vector], TyKind::Float64))
+        }
+        "vector_add" | "vector_sub" => {
+            if args.len() != 2 { return Option::None; }
+            let lhs = args[0].clone();
+            let rhs = args[1].clone();
+            let func = if name == "vector_add" {
+                "talqor_vec_add"
+            } else {
+                "talqor_vec_sub"
+            };
+            Some(make(func, vec![lhs, rhs], vec![TyKind::Vector, TyKind::Vector], TyKind::Vector))
+        }
+        "vector_scale" => {
+            if args.len() != 2 { return Option::None; }
+            let value = args[0].clone();
+            let factor = as_f64(args[1].clone());
+            Some(make("talqor_vec_scale", vec![value, factor], vec![TyKind::Vector, TyKind::Float64], TyKind::Vector))
+        }
+        // --- brook web ---
+        "brook_new" => {
+            if args.len() != 1 { return Option::None; }
+            let addr = args[0].clone();
+            Some(make("talqor_brook_new", vec![addr], vec![TyKind::String], TyKind::Int64))
+        }
+        "brook_text" => {
+            if args.len() != 3 { return Option::None; }
+            let handle = args[0].clone();
+            let path = args[1].clone();
+            let body = args[2].clone();
+            Some(make(
+                "talqor_brook_text",
+                vec![handle, path, body],
+                vec![TyKind::Int64, TyKind::String, TyKind::String],
+                TyKind::Void,
+            ))
+        }
+        "brook_text_method" | "brook_html_method" => {
+            if args.len() != 4 { return Option::None; }
+            let handle = args[0].clone();
+            let method = args[1].clone();
+            let path = args[2].clone();
+            let body = args[3].clone();
+            let func = if name == "brook_text_method" {
+                "talqor_brook_text_method"
+            } else {
+                "talqor_brook_html_method"
+            };
+            Some(make(
+                func,
+                vec![handle, method, path, body],
+                vec![TyKind::Int64, TyKind::String, TyKind::String, TyKind::String],
+                TyKind::Void,
+            ))
+        }
+        "brook_json_object" => {
+            if args.len() != 3 { return Option::None; }
+            let handle = args[0].clone();
+            let path = args[1].clone();
+            let body = args[2].clone();
+            Some(make(
+                "talqor_brook_json_object",
+                vec![handle, path, body],
+                vec![TyKind::Int64, TyKind::String, TyKind::Dict],
+                TyKind::Void,
+            ))
+        }
+        "brook_json_object_method" => {
+            if args.len() != 4 { return Option::None; }
+            let handle = args[0].clone();
+            let method = args[1].clone();
+            let path = args[2].clone();
+            let body = args[3].clone();
+            Some(make(
+                "talqor_brook_json_object_method",
+                vec![handle, method, path, body],
+                vec![TyKind::Int64, TyKind::String, TyKind::String, TyKind::Dict],
+                TyKind::Void,
+            ))
+        }
+        "brook_json_array" => {
+            if args.len() != 3 { return Option::None; }
+            let handle = args[0].clone();
+            let path = args[1].clone();
+            let body = args[2].clone();
+            Some(make(
+                "talqor_brook_json_array",
+                vec![handle, path, body],
+                vec![TyKind::Int64, TyKind::String, TyKind::List],
+                TyKind::Void,
+            ))
+        }
+        "brook_json_array_method" => {
+            if args.len() != 4 { return Option::None; }
+            let handle = args[0].clone();
+            let method = args[1].clone();
+            let path = args[2].clone();
+            let body = args[3].clone();
+            Some(make(
+                "talqor_brook_json_array_method",
+                vec![handle, method, path, body],
+                vec![TyKind::Int64, TyKind::String, TyKind::String, TyKind::List],
+                TyKind::Void,
+            ))
+        }
+        "brook_run" => {
+            if args.len() != 1 { return Option::None; }
+            let handle = args[0].clone();
+            Some(make("talqor_brook_run", vec![handle], vec![TyKind::Int64], TyKind::Void))
+        }
         // --- Phase 4: async task primitives (ADR 0003 §8) ---
         "timer_sleep" => {
             if args.len() != 1 { return Option::None; }
@@ -2760,6 +3200,100 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
         // FuncSig (ADR 0003 §8). It does not go through the single-call
         // intrinsic table.
         _ => Option::None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::Span;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time before unix epoch")
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "talqor-resolver-{}-{}-{}",
+            std::process::id(),
+            label,
+            stamp
+        ))
+    }
+
+    #[test]
+    fn package_environment_is_consulted_before_extra_roots() {
+        let root = unique_temp_dir("package-env");
+        let extra_root = root.join("extra");
+        let package_root = root.join("package");
+        fs::create_dir_all(&extra_root).unwrap();
+        fs::create_dir_all(&package_root).unwrap();
+
+        let extra_source = "export who;\ndef func who() -> Number.int64 { return 1; }\n";
+        let package_source = "export who;\ndef func who() -> Number.int64 { return 2; }\n";
+        fs::write(extra_root.join("tool.tq"), extra_source).unwrap();
+
+        let mut package_env = ResolvedPackageEnvironment::new();
+        package_env.insert_module(
+            "tool",
+            ResolvedPackageModule::new(package_source, "<package>/tool.tq", "package:tool")
+                .with_base_dir(&package_root),
+        );
+
+        let lowering = HirLowering::new_with_module_resolution_context(
+            ModuleResolutionContext::new(None)
+                .with_extra_search_root(&extra_root)
+                .with_package_env(package_env),
+        );
+
+        let module_path = vec![ast::Spanned::new("tool".to_string(), Span::new(0, 4))];
+        let module_source = lowering
+            .resolve_module_source(&module_path)
+            .expect("module should resolve");
+
+        match module_source {
+            ModuleSource::Package {
+                source,
+                display_path,
+                canonical_id,
+                base_dir,
+            } => {
+                assert_eq!(source, package_source);
+                assert_eq!(display_path, "<package>/tool.tq");
+                assert_eq!(canonical_id, "package:tool");
+                assert_eq!(base_dir, Some(package_root.clone()));
+            }
+            other => panic!("expected package module, got {:?}", other),
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn embedded_stdlib_still_wins_over_extra_roots() {
+        let root = unique_temp_dir("stdlib-priority");
+        let extra_root = root.join("extra");
+        fs::create_dir_all(&extra_root).unwrap();
+        fs::write(extra_root.join("math.tq"), "export custom;\n").unwrap();
+
+        let lowering = HirLowering::new_with_module_resolution_context(
+            ModuleResolutionContext::new(None).with_extra_search_root(&extra_root),
+        );
+        let module_path = vec![ast::Spanned::new("math".to_string(), Span::new(0, 4))];
+        let module_source = lowering
+            .resolve_module_source(&module_path)
+            .expect("stdlib module should resolve");
+
+        match module_source {
+            ModuleSource::Embedded { virtual_name, .. } => {
+                assert_eq!(virtual_name, "<stdlib>/math.tq");
+            }
+            other => panic!("expected embedded stdlib module, got {:?}", other),
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
 

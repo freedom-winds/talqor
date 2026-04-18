@@ -1,0 +1,51 @@
+// Talqor stdlib: brook
+//
+// A small Flask-like development web helper. v1.1 serves static text/HTML/JSON
+// routes; callback handlers are deferred until Talqor gets a stable native
+// callback ABI for host event loops.
+
+export BrookApp;
+
+def class BrookApp {
+    let handle: Number.int64;
+
+    def func _init(addr: Character.string) {
+        self.handle = brook_new(addr);
+    }
+
+    def func get(path: Character.string, body: Character.string) {
+        brook_text_method(self.handle, "GET", path, body);
+    }
+
+    def func post(path: Character.string, body: Character.string) {
+        brook_text_method(self.handle, "POST", path, body);
+    }
+
+    def func put(path: Character.string, body: Character.string) {
+        brook_text_method(self.handle, "PUT", path, body);
+    }
+
+    def func delete(path: Character.string, body: Character.string) {
+        brook_text_method(self.handle, "DELETE", path, body);
+    }
+
+    def func html(path: Character.string, body: Character.string) {
+        brook_html_method(self.handle, "GET", path, body);
+    }
+
+    def func json(path: Character.string, body: Dataset.dict) {
+        brook_json_object_method(self.handle, "GET", path, body);
+    }
+
+    def func post_json(path: Character.string, body: Dataset.dict) {
+        brook_json_object_method(self.handle, "POST", path, body);
+    }
+
+    def func json_array(path: Character.string, body: Dataset.list) {
+        brook_json_array_method(self.handle, "GET", path, body);
+    }
+
+    def func run() {
+        brook_run(self.handle);
+    }
+}

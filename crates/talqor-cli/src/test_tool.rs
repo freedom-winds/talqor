@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use std::process;
 
+use crate::package_tool;
 use crate::tooling;
 
 pub fn cmd_test(args: &[String]) {
@@ -45,7 +46,7 @@ pub fn cmd_test(args: &[String]) {
             .map(|stem| stem.ends_with("_fail"))
             .unwrap_or(false);
 
-        let result = talqor::run_file(&path);
+        let result = package_tool::run_file_with_project_context(&path);
         match (expect_failure, result) {
             (false, Ok(())) => {
                 println!("PASS {}", display);

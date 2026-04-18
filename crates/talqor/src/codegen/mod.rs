@@ -257,6 +257,46 @@ impl<M: Module> CraneliftCompiler<M> {
             ("talqor_io_write_file",   &[I64, I64], Some(I64)),
             ("talqor_io_file_exists",  &[I64], Some(I64)),
 
+            // --- Stdlib: json / sys / path / scientific kernels / brook ---
+            ("talqor_json_loads_object", &[I64], Some(I64)),
+            ("talqor_json_loads_array",  &[I64], Some(I64)),
+            ("talqor_json_dumps_dict",   &[I64], Some(I64)),
+            ("talqor_json_dumps_list",   &[I64], Some(I64)),
+            ("talqor_json_pretty_dict",  &[I64], Some(I64)),
+            ("talqor_json_pretty_list",  &[I64], Some(I64)),
+            ("talqor_sys_arg_count",     &[],    Some(I64)),
+            ("talqor_sys_arg_at",        &[I64], Some(I64)),
+            ("talqor_sys_cwd",           &[],    Some(I64)),
+            ("talqor_sys_env",           &[I64], Some(I64)),
+            ("talqor_path_join",         &[I64, I64], Some(I64)),
+            ("talqor_path_basename",     &[I64], Some(I64)),
+            ("talqor_path_dirname",      &[I64], Some(I64)),
+            ("talqor_path_stem",         &[I64], Some(I64)),
+            ("talqor_path_extension",    &[I64], Some(I64)),
+            ("talqor_path_normalize",    &[I64], Some(I64)),
+            ("talqor_time_now_ms",       &[],         Some(I64)),
+            ("talqor_time_now_unix",     &[],         Some(F64)),
+            ("talqor_time_sleep_ms",     &[I64],      None),
+            ("talqor_hash_sha1",         &[I64],      Some(I64)),
+            ("talqor_hash_sha256",       &[I64],      Some(I64)),
+            ("talqor_vec_from_list",     &[I64],      Some(I64)),
+            ("talqor_vec_sum",           &[I64],      Some(F64)),
+            ("talqor_vec_mean",          &[I64],      Some(F64)),
+            ("talqor_vec_dot",           &[I64, I64], Some(F64)),
+            ("talqor_vec_add",           &[I64, I64], Some(I64)),
+            ("talqor_vec_sub",           &[I64, I64], Some(I64)),
+            ("talqor_vec_scale",         &[I64, F64], Some(I64)),
+            ("talqor_vec_std",           &[I64],      Some(F64)),
+            ("talqor_brook_new",         &[I64],           Some(I64)),
+            ("talqor_brook_text",        &[I64, I64, I64], None),
+            ("talqor_brook_text_method", &[I64, I64, I64, I64], None),
+            ("talqor_brook_html_method", &[I64, I64, I64, I64], None),
+            ("talqor_brook_json_object", &[I64, I64, I64], None),
+            ("talqor_brook_json_object_method", &[I64, I64, I64, I64], None),
+            ("talqor_brook_json_array",  &[I64, I64, I64], None),
+            ("talqor_brook_json_array_method", &[I64, I64, I64, I64], None),
+            ("talqor_brook_run",         &[I64],           None),
+
             // --- Phase 4: async task runtime (ADR 0003) ---
             ("talqor_task_new",           &[I64, I64, I64], Some(I64)),
             ("talqor_timer_new",          &[I64],           Some(I64)),
@@ -725,6 +765,46 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
     jit_builder.symbol("talqor_io_read_file", runtime::talqor_io_read_file as *const u8);
     jit_builder.symbol("talqor_io_write_file", runtime::talqor_io_write_file as *const u8);
     jit_builder.symbol("talqor_io_file_exists", runtime::talqor_io_file_exists as *const u8);
+
+    // Stdlib: json / sys / path / scientific kernels / brook
+    jit_builder.symbol("talqor_json_loads_object", runtime::talqor_json_loads_object as *const u8);
+    jit_builder.symbol("talqor_json_loads_array", runtime::talqor_json_loads_array as *const u8);
+    jit_builder.symbol("talqor_json_dumps_dict", runtime::talqor_json_dumps_dict as *const u8);
+    jit_builder.symbol("talqor_json_dumps_list", runtime::talqor_json_dumps_list as *const u8);
+    jit_builder.symbol("talqor_json_pretty_dict", runtime::talqor_json_pretty_dict as *const u8);
+    jit_builder.symbol("talqor_json_pretty_list", runtime::talqor_json_pretty_list as *const u8);
+    jit_builder.symbol("talqor_sys_arg_count", runtime::talqor_sys_arg_count as *const u8);
+    jit_builder.symbol("talqor_sys_arg_at", runtime::talqor_sys_arg_at as *const u8);
+    jit_builder.symbol("talqor_sys_cwd", runtime::talqor_sys_cwd as *const u8);
+    jit_builder.symbol("talqor_sys_env", runtime::talqor_sys_env as *const u8);
+    jit_builder.symbol("talqor_path_join", runtime::talqor_path_join as *const u8);
+    jit_builder.symbol("talqor_path_basename", runtime::talqor_path_basename as *const u8);
+    jit_builder.symbol("talqor_path_dirname", runtime::talqor_path_dirname as *const u8);
+    jit_builder.symbol("talqor_path_stem", runtime::talqor_path_stem as *const u8);
+    jit_builder.symbol("talqor_path_extension", runtime::talqor_path_extension as *const u8);
+    jit_builder.symbol("talqor_path_normalize", runtime::talqor_path_normalize as *const u8);
+    jit_builder.symbol("talqor_time_now_ms", runtime::talqor_time_now_ms as *const u8);
+    jit_builder.symbol("talqor_time_now_unix", runtime::talqor_time_now_unix as *const u8);
+    jit_builder.symbol("talqor_time_sleep_ms", runtime::talqor_time_sleep_ms as *const u8);
+    jit_builder.symbol("talqor_hash_sha1", runtime::talqor_hash_sha1 as *const u8);
+    jit_builder.symbol("talqor_hash_sha256", runtime::talqor_hash_sha256 as *const u8);
+    jit_builder.symbol("talqor_vec_from_list", runtime::talqor_vec_from_list as *const u8);
+    jit_builder.symbol("talqor_vec_sum", runtime::talqor_vec_sum as *const u8);
+    jit_builder.symbol("talqor_vec_mean", runtime::talqor_vec_mean as *const u8);
+    jit_builder.symbol("talqor_vec_dot", runtime::talqor_vec_dot as *const u8);
+    jit_builder.symbol("talqor_vec_add", runtime::talqor_vec_add as *const u8);
+    jit_builder.symbol("talqor_vec_sub", runtime::talqor_vec_sub as *const u8);
+    jit_builder.symbol("talqor_vec_scale", runtime::talqor_vec_scale as *const u8);
+    jit_builder.symbol("talqor_vec_std", runtime::talqor_vec_std as *const u8);
+    jit_builder.symbol("talqor_brook_new", runtime::talqor_brook_new as *const u8);
+    jit_builder.symbol("talqor_brook_text", runtime::talqor_brook_text as *const u8);
+    jit_builder.symbol("talqor_brook_text_method", runtime::talqor_brook_text_method as *const u8);
+    jit_builder.symbol("talqor_brook_html_method", runtime::talqor_brook_html_method as *const u8);
+    jit_builder.symbol("talqor_brook_json_object", runtime::talqor_brook_json_object as *const u8);
+    jit_builder.symbol("talqor_brook_json_object_method", runtime::talqor_brook_json_object_method as *const u8);
+    jit_builder.symbol("talqor_brook_json_array", runtime::talqor_brook_json_array as *const u8);
+    jit_builder.symbol("talqor_brook_json_array_method", runtime::talqor_brook_json_array_method as *const u8);
+    jit_builder.symbol("talqor_brook_run", runtime::talqor_brook_run as *const u8);
 
     // Phase 4: async task runtime (ADR 0003)
     jit_builder.symbol("talqor_task_new", runtime::talqor_task_new as *const u8);

@@ -1,0 +1,47 @@
+// Talqor stdlib: fs
+//
+// Convenience wrappers around the lower-level `io`, `json`, and `path`
+// modules so small applications do not need to wire common file tasks by hand.
+
+from io import read_file, write_file, file_exists;
+from json import loads_object, loads_array, dumps_dict, dumps_list, pretty_dict, pretty_list;
+
+export read_text, write_text, exists;
+export read_json_object, read_json_array;
+export write_json_dict, write_json_list, write_pretty_json_dict, write_pretty_json_list;
+
+def func read_text(path: Character.string) -> Character.string {
+    return read_file(path);
+}
+
+def func write_text(path: Character.string, contents: Character.string) -> Const.bool {
+    return write_file(path, contents);
+}
+
+def func exists(path: Character.string) -> Const.bool {
+    return file_exists(path);
+}
+
+def func read_json_object(path: Character.string) -> Dataset.dict {
+    return loads_object(read_file(path));
+}
+
+def func read_json_array(path: Character.string) -> Dataset.list {
+    return loads_array(read_file(path));
+}
+
+def func write_json_dict(path: Character.string, data: Dataset.dict) -> Const.bool {
+    return write_file(path, dumps_dict(data));
+}
+
+def func write_json_list(path: Character.string, data: Dataset.list) -> Const.bool {
+    return write_file(path, dumps_list(data));
+}
+
+def func write_pretty_json_dict(path: Character.string, data: Dataset.dict) -> Const.bool {
+    return write_file(path, pretty_dict(data));
+}
+
+def func write_pretty_json_list(path: Character.string, data: Dataset.list) -> Const.bool {
+    return write_file(path, pretty_list(data));
+}

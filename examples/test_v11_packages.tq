@@ -1,0 +1,19 @@
+// Talqor v1.1 package sample.
+//
+// This file is intended to live inside a package-aware Talqor project after:
+//   talqor install numpy pandas scipy
+
+from json import dumps_dict;
+from numpy import array;
+from numpy.linalg import norm;
+from numpy.stats import variance;
+from scipy.spatial import cosine_similarity;
+from pandas.stats import describe;
+
+let a = array([1.0, 2.0, 3.0]);
+let b = array([3.0, 2.0, 1.0]);
+
+print(norm(a));
+print(variance(a));
+print(cosine_similarity(a, b));
+print(dumps_dict(describe([1.0, 2.0, 3.0, 4.0])));

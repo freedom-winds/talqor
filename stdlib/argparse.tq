@@ -1,0 +1,47 @@
+// Talqor stdlib: argparse
+//
+// A lightweight argument reader for v1.1. It favors typed accessors over a
+// dynamic namespace object because Talqor collections are still shallowly
+// typed at HIR level.
+
+from sys import arg_count, arg_at;
+
+export ArgumentParser;
+
+def class ArgumentParser {
+    let _marker: Number.int64;
+
+    def func _init() {
+        self._marker = 0;
+    }
+
+    def func has_flag(name: Character.string) -> Const.bool {
+        let i = 0;
+        while (i < arg_count()) {
+            if (arg_at(i) == name) {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    def func value_or(name: Character.string, fallback: Character.string) -> Character.string {
+        let i = 0;
+        while (i < arg_count() - 1) {
+            if (arg_at(i) == name) {
+                return arg_at(i + 1);
+            }
+            i = i + 1;
+        }
+        return fallback;
+    }
+
+    def func int_value(name: Character.string, fallback: Number.int64) -> Number.int64 {
+        return int(self.value_or(name, str(fallback)));
+    }
+
+    def func float_value(name: Character.string, fallback: Number.float64) -> Number.float64 {
+        return float(self.value_or(name, str(fallback)));
+    }
+}

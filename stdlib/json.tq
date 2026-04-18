@@ -1,0 +1,26 @@
+// Talqor stdlib: json
+//
+// v1.1 JSON support is native-backed. Parsing currently exposes explicit
+// object/array entry points so the return type stays statically known.
+
+from io import read_file, write_file;
+
+export loads_object, loads_array;
+export dumps_dict, dumps_list, pretty_dict, pretty_list;
+export load_object_file, load_array_file, dump_dict_file, dump_list_file;
+
+def func load_object_file(path: Character.string) -> Dataset.dict {
+    return loads_object(read_file(path));
+}
+
+def func load_array_file(path: Character.string) -> Dataset.list {
+    return loads_array(read_file(path));
+}
+
+def func dump_dict_file(path: Character.string, value: Dataset.dict) -> Const.bool {
+    return write_file(path, dumps_dict(value));
+}
+
+def func dump_list_file(path: Character.string, value: Dataset.list) -> Const.bool {
+    return write_file(path, dumps_list(value));
+}

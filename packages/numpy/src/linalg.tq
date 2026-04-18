@@ -1,0 +1,14 @@
+// Talqor-native numpy.linalg subset.
+
+from math import sqrt;
+
+export norm, distance;
+
+def func norm(values: Dataset.vector) -> Number.float64 {
+    return sqrt(vector_dot(values, values));
+}
+
+def func distance(lhs: Dataset.vector, rhs: Dataset.vector) -> Number.float64 {
+    let delta = vector_sub(lhs, rhs);
+    return sqrt(vector_dot(delta, delta));
+}

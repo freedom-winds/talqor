@@ -1,0 +1,22 @@
+// Talqor-native scipy.spatial subset.
+
+from math import sqrt;
+
+export cosine_similarity, euclidean_distance;
+
+def func cosine_similarity(lhs: Dataset.vector, rhs: Dataset.vector) -> Number.float64 {
+    let lhs_norm = sqrt(vector_dot(lhs, lhs));
+    let rhs_norm = sqrt(vector_dot(rhs, rhs));
+    if (lhs_norm == 0.0) {
+        return 0.0;
+    }
+    if (rhs_norm == 0.0) {
+        return 0.0;
+    }
+    return vector_dot(lhs, rhs) / (lhs_norm * rhs_norm);
+}
+
+def func euclidean_distance(lhs: Dataset.vector, rhs: Dataset.vector) -> Number.float64 {
+    let delta = vector_sub(lhs, rhs);
+    return sqrt(vector_dot(delta, delta));
+}

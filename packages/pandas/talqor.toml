@@ -1,0 +1,7 @@
+[package]
+name = "pandas"
+version = "0.1.4"
+entry = "src/lib.tq"
+
+[dependencies]
+numpy = "^0.1"

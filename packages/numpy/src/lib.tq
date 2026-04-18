@@ -1,0 +1,60 @@
+// Talqor-native numpy subset.
+
+export array, zeros, ones, sum, mean, dot, add, sub, scale, std, variance;
+
+def func array(values: Dataset.list) -> Dataset.vector {
+    return vector_from_list(values);
+}
+
+def func zeros(n: Number.int64) -> Dataset.vector {
+    let values = [];
+    let i = 0;
+    while (i < n) {
+        append(values, 0.0);
+        i = i + 1;
+    }
+    return vector_from_list(values);
+}
+
+def func ones(n: Number.int64) -> Dataset.vector {
+    let values = [];
+    let i = 0;
+    while (i < n) {
+        append(values, 1.0);
+        i = i + 1;
+    }
+    return vector_from_list(values);
+}
+
+def func sum(values: Dataset.vector) -> Number.float64 {
+    return vector_sum(values);
+}
+
+def func mean(values: Dataset.vector) -> Number.float64 {
+    return vector_mean(values);
+}
+
+def func dot(lhs: Dataset.vector, rhs: Dataset.vector) -> Number.float64 {
+    return vector_dot(lhs, rhs);
+}
+
+def func add(lhs: Dataset.vector, rhs: Dataset.vector) -> Dataset.vector {
+    return vector_add(lhs, rhs);
+}
+
+def func sub(lhs: Dataset.vector, rhs: Dataset.vector) -> Dataset.vector {
+    return vector_sub(lhs, rhs);
+}
+
+def func scale(values: Dataset.vector, factor: Number.float64) -> Dataset.vector {
+    return vector_scale(values, factor);
+}
+
+def func std(values: Dataset.vector) -> Number.float64 {
+    return vector_std(values);
+}
+
+def func variance(values: Dataset.vector) -> Number.float64 {
+    let sigma = vector_std(values);
+    return sigma * sigma;
+}

@@ -799,6 +799,14 @@ impl MirBuilder {
                 let val = self.lower_expr(value);
                 let idx = MirOperand::ConstInt(*field_idx as i64);
                 let tmp = self.new_temp(TyKind::Int64);
+                if field_ty.is_pointer() {
+                    self.emit(MirStmt::Assign(tmp, MirRValue::RuntimeCall {
+                        func: "talqor_arc_retain".to_string(),
+                        args: vec![MirOperand::ConstInt(field_ty.tag()), val.clone()],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Void,
+                    }));
+                }
                 if *field_ty == TyKind::Float64 {
                     self.emit(MirStmt::Assign(tmp, MirRValue::RuntimeCall {
                         func: "talqor_obj_set_f64".to_string(),
@@ -2216,6 +2224,14 @@ impl MirBuilder {
                         ret_ty: TyKind::Void,
                     }));
                 } else {
+                    if arg_ty.is_pointer() {
+                        self.emit(MirStmt::Assign(dummy, MirRValue::RuntimeCall {
+                            func: "talqor_arc_retain".to_string(),
+                            args: vec![MirOperand::ConstInt(arg_ty.tag()), val.clone()],
+                            arg_types: vec![TyKind::Int64, TyKind::Int64],
+                            ret_ty: TyKind::Void,
+                        }));
+                    }
                     self.emit(MirStmt::Assign(dummy, MirRValue::RuntimeCall {
                         func: "talqor_obj_set".to_string(),
                         args: vec![MirOperand::Local(tmp), MirOperand::ConstInt(i as i64), val],

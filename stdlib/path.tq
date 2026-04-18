@@ -1,0 +1,5 @@
+// Talqor stdlib: path
+//
+// Native path helpers backed by the host runtime.
+
+export join, basename, dirname, stem, extension, normalize;

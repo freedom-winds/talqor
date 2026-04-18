@@ -1,0 +1,26 @@
+// Talqor v1.1 stdlib smoke: json / path / sys / argparse
+
+from argparse import ArgumentParser;
+from fs import exists, read_json_object, write_pretty_json_dict;
+from hashlib import sha1, sha256;
+from json import loads_object, dumps_dict;
+from path import basename, join;
+from sys import cwd, arg_count;
+from time import now_ms;
+
+let cli = new ArgumentParser();
+let config = loads_object("{\"project\":\"talqor\",\"version\":1}");
+let temp_path = join("target", "v11-stdlib-smoke.json");
+
+print(dumps_dict(config));
+print(join("examples", "hello.tq"));
+print(basename("examples/hello.tq"));
+print(cwd());
+print(write_pretty_json_dict(temp_path, config));
+print(dumps_dict(read_json_object(temp_path)));
+print(exists(temp_path));
+print(sha1("talqor"));
+print(sha256("talqor"));
+print(now_ms());
+print("argc =", arg_count());
+print("has --verbose =", cli.has_flag("--verbose"));

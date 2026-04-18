@@ -1,0 +1,13 @@
+// Talqor-native pandas.io subset.
+
+from fs import read_json_array, write_json_list;
+
+export read_series_json, write_series_json;
+
+def func read_series_json(path: Character.string) -> Dataset.vector {
+    return vector_from_list(read_json_array(path));
+}
+
+def func write_series_json(path: Character.string, items: Dataset.list) -> Const.bool {
+    return write_json_list(path, items);
+}

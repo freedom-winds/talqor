@@ -7,6 +7,11 @@
 //! Phase 2: objects, collections, closures, iterators, exceptions.
 
 use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use sha1::Sha1;
+use sha2::{Digest, Sha256};
 
 // ---------------------------------------------------------------------------
 // Type tags for heterogeneous storage (collections, closures)
@@ -32,6 +37,129 @@ pub const TAG_PYOBJECT: i64 = 13;
 pub const TASK_PENDING: i64 = 0;
 pub const TASK_READY: i64 = 1;
 pub const TASK_ERROR: i64 = 2;
+
+fn string_ptr(text: impl Into<String>) -> i64 {
+    Box::into_raw(Box::new(text.into())) as i64
+}
+
+fn clone_string(ptr: i64) -> String {
+    if ptr == 0 {
+        String::new()
+    } else {
+        unsafe { &*(ptr as *const String) }.clone()
+    }
+}
+
+fn raise_runtime_error(message: impl Into<String>) {
+    let msg_ptr = string_ptr(message.into());
+    talqor_raise(msg_ptr);
+}
+
+fn digest_hex(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let high = byte >> 4;
+        let low = byte & 0x0f;
+        text.push(match high {
+            0..=9 => (b'0' + high) as char,
+            _ => (b'a' + (high - 10)) as char,
+        });
+        text.push(match low {
+            0..=9 => (b'0' + low) as char,
+            _ => (b'a' + (low - 10)) as char,
+        });
+    }
+    text
+}
+
+fn json_to_tagged(value: &serde_json::Value) -> (i64, i64) {
+    match value {
+        serde_json::Value::Null => (TAG_NONE, 0),
+        serde_json::Value::Bool(v) => (TAG_BOOL, if *v { 1 } else { 0 }),
+        serde_json::Value::Number(v) => {
+            if let Some(int_value) = v.as_i64() {
+                (TAG_INT, int_value)
+            } else if let Some(float_value) = v.as_f64() {
+                (TAG_FLOAT, float_value.to_bits() as i64)
+            } else {
+                (TAG_NONE, 0)
+            }
+        }
+        serde_json::Value::String(v) => (TAG_STRING, string_ptr(v.clone())),
+        serde_json::Value::Array(items) => {
+            let list_ptr = talqor_list_new();
+            for item in items {
+                let (tag, data) = json_to_tagged(item);
+                talqor_list_push(list_ptr, tag, data);
+            }
+            (TAG_LIST, list_ptr)
+        }
+        serde_json::Value::Object(entries) => {
+            let dict_ptr = talqor_dict_new();
+            for (key, item) in entries {
+                let key_ptr = string_ptr(key.clone());
+                let (tag, data) = json_to_tagged(item);
+                talqor_dict_set(dict_ptr, key_ptr, tag, data);
+            }
+            (TAG_DICT, dict_ptr)
+        }
+    }
+}
+
+fn tagged_to_json(tag: i64, data: i64) -> serde_json::Value {
+    match tag {
+        TAG_NONE => serde_json::Value::Null,
+        TAG_BOOL => serde_json::Value::Bool(data != 0),
+        TAG_INT => serde_json::Value::Number(serde_json::Number::from(data)),
+        TAG_FLOAT => {
+            serde_json::Number::from_f64(f64::from_bits(data as u64))
+                .map(serde_json::Value::Number)
+                .unwrap_or(serde_json::Value::Null)
+        }
+        TAG_STRING => serde_json::Value::String(clone_string(data)),
+        TAG_LIST => {
+            if data == 0 {
+                return serde_json::Value::Array(Vec::new());
+            }
+            let list = unsafe { &*(data as *const TalqorList) };
+            let mut values = Vec::with_capacity(list.data.len());
+            for index in 0..list.data.len() {
+                values.push(tagged_to_json(list.tags[index], list.data[index]));
+            }
+            serde_json::Value::Array(values)
+        }
+        TAG_DICT => {
+            let mut map = serde_json::Map::new();
+            if data == 0 {
+                return serde_json::Value::Object(map);
+            }
+            let dict = unsafe { &*(data as *const TalqorDict) };
+            for index in 0..dict.keys.len() {
+                map.insert(
+                    dict.keys[index].clone(),
+                    tagged_to_json(dict.value_tags[index], dict.value_data[index]),
+                );
+            }
+            serde_json::Value::Object(map)
+        }
+        _ => serde_json::Value::Null,
+    }
+}
+
+fn list_number_to_f64(list: &TalqorList, index: usize) -> f64 {
+    match list.tags.get(index).copied().unwrap_or(TAG_NONE) {
+        TAG_INT => list.data.get(index).copied().unwrap_or(0) as f64,
+        TAG_FLOAT => f64::from_bits(list.data.get(index).copied().unwrap_or(0) as u64),
+        TAG_BOOL => {
+            if list.data.get(index).copied().unwrap_or(0) != 0 {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        _ => 0.0,
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Object model — classes and structures
@@ -1371,6 +1499,535 @@ pub extern "C" fn talqor_io_file_exists(path_ptr: i64) -> i64 {
     if path_ptr == 0 { return 0; }
     let path = unsafe { &*(path_ptr as *const String) };
     if std::path::Path::new(path.as_str()).exists() { 1 } else { 0 }
+}
+
+// ---------------------------------------------------------------------------
+// Stdlib: json / sys / path / scientific kernels / brook web (v1.1)
+// ---------------------------------------------------------------------------
+
+#[no_mangle]
+pub extern "C" fn talqor_json_loads_object(src_ptr: i64) -> i64 {
+    let source = clone_string(src_ptr);
+    match serde_json::from_str::<serde_json::Value>(&source) {
+        Ok(serde_json::Value::Object(map)) => {
+            let (tag, data) = json_to_tagged(&serde_json::Value::Object(map));
+            debug_assert_eq!(tag, TAG_DICT);
+            data
+        }
+        Ok(_) => {
+            raise_runtime_error("json.loads_object expected a JSON object root");
+            talqor_dict_new()
+        }
+        Err(error) => {
+            raise_runtime_error(format!("json parse error: {}", error));
+            talqor_dict_new()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_json_loads_array(src_ptr: i64) -> i64 {
+    let source = clone_string(src_ptr);
+    match serde_json::from_str::<serde_json::Value>(&source) {
+        Ok(serde_json::Value::Array(items)) => {
+            let (tag, data) = json_to_tagged(&serde_json::Value::Array(items));
+            debug_assert_eq!(tag, TAG_LIST);
+            data
+        }
+        Ok(_) => {
+            raise_runtime_error("json.loads_array expected a JSON array root");
+            talqor_list_new()
+        }
+        Err(error) => {
+            raise_runtime_error(format!("json parse error: {}", error));
+            talqor_list_new()
+        }
+    }
+}
+
+fn talqor_json_write(value: serde_json::Value, pretty: bool, empty: &str) -> i64 {
+    let encoded = if pretty {
+        serde_json::to_string_pretty(&value)
+    } else {
+        serde_json::to_string(&value)
+    };
+    match encoded {
+        Ok(text) => string_ptr(text),
+        Err(error) => {
+            raise_runtime_error(format!("json encode error: {}", error));
+            string_ptr(empty)
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_json_dumps_dict(dict_ptr: i64) -> i64 {
+    talqor_json_write(tagged_to_json(TAG_DICT, dict_ptr), false, "{}")
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_json_dumps_list(list_ptr: i64) -> i64 {
+    talqor_json_write(tagged_to_json(TAG_LIST, list_ptr), false, "[]")
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_json_pretty_dict(dict_ptr: i64) -> i64 {
+    talqor_json_write(tagged_to_json(TAG_DICT, dict_ptr), true, "{}")
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_json_pretty_list(list_ptr: i64) -> i64 {
+    talqor_json_write(tagged_to_json(TAG_LIST, list_ptr), true, "[]")
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_sys_arg_count() -> i64 {
+    std::env::args().count() as i64
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_sys_arg_at(index: i64) -> i64 {
+    if index < 0 {
+        return string_ptr("");
+    }
+    let args: Vec<String> = std::env::args().collect();
+    args.get(index as usize)
+        .cloned()
+        .map(string_ptr)
+        .unwrap_or_else(|| string_ptr(""))
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_sys_cwd() -> i64 {
+    match std::env::current_dir() {
+        Ok(path) => string_ptr(path.to_string_lossy().to_string()),
+        Err(_) => string_ptr(""),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_sys_env(name_ptr: i64) -> i64 {
+    match std::env::var(clone_string(name_ptr)) {
+        Ok(value) => string_ptr(value),
+        Err(_) => string_ptr(""),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_path_join(base_ptr: i64, child_ptr: i64) -> i64 {
+    let mut path = PathBuf::from(clone_string(base_ptr));
+    path.push(clone_string(child_ptr));
+    string_ptr(path.to_string_lossy().to_string())
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_path_basename(path_ptr: i64) -> i64 {
+    let path_string = clone_string(path_ptr);
+    let path = Path::new(&path_string);
+    let value = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default();
+    string_ptr(value)
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_path_dirname(path_ptr: i64) -> i64 {
+    let path_string = clone_string(path_ptr);
+    let path = Path::new(&path_string);
+    let value = path
+        .parent()
+        .map(|parent| parent.to_string_lossy().to_string())
+        .unwrap_or_else(|| ".".to_string());
+    string_ptr(value)
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_path_stem(path_ptr: i64) -> i64 {
+    let path_string = clone_string(path_ptr);
+    let path = Path::new(&path_string);
+    let value = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_string())
+        .unwrap_or_default();
+    string_ptr(value)
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_path_extension(path_ptr: i64) -> i64 {
+    let path_string = clone_string(path_ptr);
+    let path = Path::new(&path_string);
+    let value = path
+        .extension()
+        .map(|ext| ext.to_string_lossy().to_string())
+        .unwrap_or_default();
+    string_ptr(value)
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_path_normalize(path_ptr: i64) -> i64 {
+    let path = PathBuf::from(clone_string(path_ptr));
+    let value = path
+        .components()
+        .collect::<PathBuf>()
+        .to_string_lossy()
+        .to_string();
+    string_ptr(value)
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_time_now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_time_now_unix() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_time_sleep_ms(ms: i64) {
+    if ms <= 0 {
+        return;
+    }
+    std::thread::sleep(std::time::Duration::from_millis(ms as u64));
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_hash_sha1(value_ptr: i64) -> i64 {
+    let value = clone_string(value_ptr);
+    let mut hasher = Sha1::new();
+    hasher.update(value.as_bytes());
+    let digest = hasher.finalize();
+    string_ptr(digest_hex(&digest))
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_hash_sha256(value_ptr: i64) -> i64 {
+    let value = clone_string(value_ptr);
+    let mut hasher = Sha256::new();
+    hasher.update(value.as_bytes());
+    let digest = hasher.finalize();
+    string_ptr(digest_hex(&digest))
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_vec_from_list(list_ptr: i64) -> i64 {
+    if list_ptr == 0 {
+        return talqor_vec_new();
+    }
+    let list = unsafe { &*(list_ptr as *const TalqorList) };
+    let vec_ptr = talqor_vec_new();
+    for index in 0..list.data.len() {
+        talqor_vec_push(vec_ptr, list_number_to_f64(list, index));
+    }
+    vec_ptr
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_vec_sum(ptr: i64) -> f64 {
+    if ptr == 0 {
+        return 0.0;
+    }
+    let vec = unsafe { &*(ptr as *const TalqorVector) };
+    vec.elements.iter().copied().sum()
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_vec_mean(ptr: i64) -> f64 {
+    if ptr == 0 {
+        return 0.0;
+    }
+    let vec = unsafe { &*(ptr as *const TalqorVector) };
+    if vec.elements.is_empty() {
+        0.0
+    } else {
+        vec.elements.iter().copied().sum::<f64>() / vec.elements.len() as f64
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_vec_dot(lhs_ptr: i64, rhs_ptr: i64) -> f64 {
+    if lhs_ptr == 0 || rhs_ptr == 0 {
+        return 0.0;
+    }
+    let lhs = unsafe { &*(lhs_ptr as *const TalqorVector) };
+    let rhs = unsafe { &*(rhs_ptr as *const TalqorVector) };
+    lhs.elements
+        .iter()
+        .zip(rhs.elements.iter())
+        .map(|(left, right)| left * right)
+        .sum()
+}
+
+fn talqor_vec_binary(lhs_ptr: i64, rhs_ptr: i64, op: impl Fn(f64, f64) -> f64) -> i64 {
+    let out_ptr = talqor_vec_new();
+    if lhs_ptr == 0 || rhs_ptr == 0 {
+        return out_ptr;
+    }
+    let lhs = unsafe { &*(lhs_ptr as *const TalqorVector) };
+    let rhs = unsafe { &*(rhs_ptr as *const TalqorVector) };
+    for (left, right) in lhs.elements.iter().zip(rhs.elements.iter()) {
+        talqor_vec_push(out_ptr, op(*left, *right));
+    }
+    out_ptr
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_vec_add(lhs_ptr: i64, rhs_ptr: i64) -> i64 {
+    talqor_vec_binary(lhs_ptr, rhs_ptr, |left, right| left + right)
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_vec_sub(lhs_ptr: i64, rhs_ptr: i64) -> i64 {
+    talqor_vec_binary(lhs_ptr, rhs_ptr, |left, right| left - right)
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_vec_scale(ptr: i64, factor: f64) -> i64 {
+    let out_ptr = talqor_vec_new();
+    if ptr == 0 {
+        return out_ptr;
+    }
+    let vec = unsafe { &*(ptr as *const TalqorVector) };
+    for value in &vec.elements {
+        talqor_vec_push(out_ptr, value * factor);
+    }
+    out_ptr
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_vec_std(ptr: i64) -> f64 {
+    if ptr == 0 {
+        return 0.0;
+    }
+    let vec = unsafe { &*(ptr as *const TalqorVector) };
+    if vec.elements.is_empty() {
+        return 0.0;
+    }
+    let mean = vec.elements.iter().copied().sum::<f64>() / vec.elements.len() as f64;
+    let variance = vec
+        .elements
+        .iter()
+        .map(|value| {
+            let delta = *value - mean;
+            delta * delta
+        })
+        .sum::<f64>()
+        / vec.elements.len() as f64;
+    variance.sqrt()
+}
+
+struct TalqorBrookRoute {
+    method: String,
+    path: String,
+    body: String,
+    content_type: String,
+}
+
+struct TalqorBrookApp {
+    addr: String,
+    routes: Vec<TalqorBrookRoute>,
+}
+
+fn talqor_brook_upsert_route(
+    app: &mut TalqorBrookApp,
+    method: String,
+    path: String,
+    body: String,
+    content_type: &str,
+) {
+    if let Some(route) = app
+        .routes
+        .iter_mut()
+        .find(|route| route.method == method && route.path == path)
+    {
+        route.body = body;
+        route.content_type = content_type.to_string();
+        return;
+    }
+    app.routes.push(TalqorBrookRoute {
+        method,
+        path,
+        body,
+        content_type: content_type.to_string(),
+    });
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_brook_new(addr_ptr: i64) -> i64 {
+    let addr = clone_string(addr_ptr);
+    let addr = if addr.is_empty() {
+        "127.0.0.1:8080".to_string()
+    } else {
+        addr
+    };
+    Box::into_raw(Box::new(TalqorBrookApp { addr, routes: Vec::new() })) as i64
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_brook_text(app_ptr: i64, path_ptr: i64, body_ptr: i64) {
+    if app_ptr == 0 {
+        return;
+    }
+    let app = unsafe { &mut *(app_ptr as *mut TalqorBrookApp) };
+    talqor_brook_upsert_route(
+        app,
+        "GET".to_string(),
+        clone_string(path_ptr),
+        clone_string(body_ptr),
+        "text/plain; charset=utf-8",
+    );
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_brook_json_object(app_ptr: i64, path_ptr: i64, dict_ptr: i64) {
+    if app_ptr == 0 {
+        return;
+    }
+    let app = unsafe { &mut *(app_ptr as *mut TalqorBrookApp) };
+    let body_ptr = talqor_json_dumps_dict(dict_ptr);
+    talqor_brook_upsert_route(
+        app,
+        "GET".to_string(),
+        clone_string(path_ptr),
+        clone_string(body_ptr),
+        "application/json",
+    );
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_brook_json_array(app_ptr: i64, path_ptr: i64, list_ptr: i64) {
+    if app_ptr == 0 {
+        return;
+    }
+    let app = unsafe { &mut *(app_ptr as *mut TalqorBrookApp) };
+    let body_ptr = talqor_json_dumps_list(list_ptr);
+    talqor_brook_upsert_route(
+        app,
+        "GET".to_string(),
+        clone_string(path_ptr),
+        clone_string(body_ptr),
+        "application/json",
+    );
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_brook_text_method(app_ptr: i64, method_ptr: i64, path_ptr: i64, body_ptr: i64) {
+    if app_ptr == 0 {
+        return;
+    }
+    let app = unsafe { &mut *(app_ptr as *mut TalqorBrookApp) };
+    talqor_brook_upsert_route(
+        app,
+        clone_string(method_ptr).to_uppercase(),
+        clone_string(path_ptr),
+        clone_string(body_ptr),
+        "text/plain; charset=utf-8",
+    );
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_brook_html_method(app_ptr: i64, method_ptr: i64, path_ptr: i64, body_ptr: i64) {
+    if app_ptr == 0 {
+        return;
+    }
+    let app = unsafe { &mut *(app_ptr as *mut TalqorBrookApp) };
+    talqor_brook_upsert_route(
+        app,
+        clone_string(method_ptr).to_uppercase(),
+        clone_string(path_ptr),
+        clone_string(body_ptr),
+        "text/html; charset=utf-8",
+    );
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_brook_json_object_method(
+    app_ptr: i64,
+    method_ptr: i64,
+    path_ptr: i64,
+    dict_ptr: i64,
+) {
+    if app_ptr == 0 {
+        return;
+    }
+    let app = unsafe { &mut *(app_ptr as *mut TalqorBrookApp) };
+    let body_ptr = talqor_json_dumps_dict(dict_ptr);
+    talqor_brook_upsert_route(
+        app,
+        clone_string(method_ptr).to_uppercase(),
+        clone_string(path_ptr),
+        clone_string(body_ptr),
+        "application/json",
+    );
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_brook_json_array_method(
+    app_ptr: i64,
+    method_ptr: i64,
+    path_ptr: i64,
+    list_ptr: i64,
+) {
+    if app_ptr == 0 {
+        return;
+    }
+    let app = unsafe { &mut *(app_ptr as *mut TalqorBrookApp) };
+    let body_ptr = talqor_json_dumps_list(list_ptr);
+    talqor_brook_upsert_route(
+        app,
+        clone_string(method_ptr).to_uppercase(),
+        clone_string(path_ptr),
+        clone_string(body_ptr),
+        "application/json",
+    );
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_brook_run(app_ptr: i64) {
+    if app_ptr == 0 {
+        return;
+    }
+    let app = unsafe { &*(app_ptr as *const TalqorBrookApp) };
+    let server = match tiny_http::Server::http(&app.addr) {
+        Ok(server) => server,
+        Err(error) => {
+            raise_runtime_error(format!("brook bind error on {}: {}", app.addr, error));
+            return;
+        }
+    };
+
+    println!("brook listening on http://{}", app.addr);
+    for request in server.incoming_requests() {
+        let method = request.method().as_str().to_uppercase();
+        let route = app
+            .routes
+            .iter()
+            .find(|route| route.method == method && route.path == request.url());
+        let response = if let Some(route) = route {
+            let header = tiny_http::Header::from_bytes(
+                b"Content-Type".as_slice(),
+                route.content_type.as_bytes(),
+            );
+            let mut response = tiny_http::Response::from_string(route.body.clone())
+                .with_status_code(tiny_http::StatusCode(200));
+            if let Ok(header) = header {
+                response = response.with_header(header);
+            }
+            response
+        } else {
+            tiny_http::Response::from_string("not found")
+                .with_status_code(tiny_http::StatusCode(404))
+        };
+        let _ = request.respond(response);
+    }
 }
 
 // ---------------------------------------------------------------------------

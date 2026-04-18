@@ -1,0 +1,5 @@
+// Talqor stdlib: sys
+//
+// Thin declarations over host/runtime information.
+
+export arg_count, arg_at, cwd, env;

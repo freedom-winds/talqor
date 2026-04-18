@@ -1,6 +1,7 @@
 mod doc_tool;
 mod format_tool;
 mod lsp;
+mod package_tool;
 mod pretty;
 mod symbols;
 mod test_tool;
@@ -21,18 +22,20 @@ enum Backend {
 /// Dispatch to the LLVM backend when compiled with `--features llvm`,
 /// otherwise error out with a build-flag hint.
 #[cfg(feature = "llvm")]
-fn compile_to_object_llvm_dispatch(
+fn compile_to_object_llvm_dispatch_with_context(
     source: &str,
     file_path: Option<&Path>,
+    module_context: talqor::hir::ModuleResolutionContext,
     obj_path: &Path,
 ) -> Result<(), String> {
-    talqor::compile_to_object_llvm(source, file_path, obj_path)
+    talqor::compile_to_object_llvm_with_module_context(source, file_path, module_context, obj_path)
 }
 
 #[cfg(not(feature = "llvm"))]
-fn compile_to_object_llvm_dispatch(
+fn compile_to_object_llvm_dispatch_with_context(
     _source: &str,
     _file_path: Option<&Path>,
+    _module_context: talqor::hir::ModuleResolutionContext,
     _obj_path: &Path,
 ) -> Result<(), String> {
     Err("--backend=llvm requires talqor-cli built with --features llvm (ADR 0002)\n".to_string())
@@ -54,6 +57,13 @@ fn main() {
         "fmt" => format_tool::cmd_fmt(&args[2..]),
         "doc" => doc_tool::cmd_doc(&args[2..]),
         "lsp" => lsp::cmd_lsp(),
+        "init" => package_tool::cmd_init(&args[2..]),
+        "add" => package_tool::cmd_add(&args[2..]),
+        "install" => package_tool::cmd_install(&args[2..]),
+        "uninstall" => package_tool::cmd_uninstall(&args[2..]),
+        "search" => package_tool::cmd_search(&args[2..]),
+        "publish" => package_tool::cmd_publish(&args[2..]),
+        "registry" => package_tool::cmd_registry(&args[2..]),
         "version" | "--version" | "-v" => {
             println!("talqor {}", env!("CARGO_PKG_VERSION"));
         }
@@ -83,6 +93,15 @@ Usage:
   talqor fmt [paths...]    Format Talqor source files
   talqor doc [paths...]    Generate Markdown API docs
   talqor lsp               Run the Talqor LSP server over stdio
+  talqor init [dir]        Initialize a new Talqor project
+  talqor add <pkg>         Add a dependency and install it
+  talqor install           Install project dependencies
+  talqor install <pkg>     Install a dependency directly, pip-style
+  talqor uninstall <pkg>   Remove a dependency and resync the lockfile
+  talqor search [query]    Search packages in a registry index
+  talqor publish [dir]     Publish the current package to a registry
+  talqor registry serve    Run a simple Talqor package registry
+  talqor registry index    Print the current registry index
   talqor <file.tq>          Shorthand for 'talqor run <file>'
   talqor version           Print version
   talqor help              Print this help
@@ -98,10 +117,7 @@ Options for fmt:
 
 Options for doc:
   -o, --output <dir>        Set output directory (default: target/talqor-docs)
-
-Future commands:
-  talqor init              Initialize a new project
-  talqor add               Add a dependency"
+"
     );
 }
 
@@ -117,7 +133,7 @@ fn cmd_run(args: &[String]) {
     }
 
     let path = Path::new(&args[0]);
-    if let Err(e) = talqor::run_file(path) {
+    if let Err(e) = package_tool::run_file_with_project_context(path) {
         eprint!("{}", e);
         process::exit(1);
     }
@@ -187,13 +203,30 @@ fn cmd_build(args: &[String]) {
     };
 
     let obj_path = PathBuf::from(format!("{}.o", output_name));
+    let module_context = match package_tool::module_context_for_path(input_path) {
+        Ok(context) => context,
+        Err(error) => {
+            eprintln!("build error: {}", error);
+            process::exit(1);
+        }
+    };
 
     // Step 1: Compile to object file (backend-selected)
     let compile_result = match backend {
         Backend::Cranelift => {
-            talqor::compile_to_object(&source, Some(input_path), &obj_path)
+            talqor::compile_to_object_with_module_context(
+                &source,
+                Some(input_path),
+                module_context.clone(),
+                &obj_path,
+            )
         }
-        Backend::Llvm => compile_to_object_llvm_dispatch(&source, Some(input_path), &obj_path),
+        Backend::Llvm => compile_to_object_llvm_dispatch_with_context(
+            &source,
+            Some(input_path),
+            module_context,
+            &obj_path,
+        ),
     };
     if let Err(e) = compile_result {
         eprint!("{}", e);

@@ -1,0 +1,6 @@
+// Talqor stdlib: hashlib
+//
+// Hash helpers mirroring the high-level shape of Python's `hashlib` while
+// staying explicitly string-oriented in v1.1.
+
+export sha1, sha256;

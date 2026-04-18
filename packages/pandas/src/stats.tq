@@ -1,0 +1,13 @@
+// Talqor-native pandas.stats subset.
+
+export describe;
+
+def func describe(items: Dataset.list) -> Dataset.dict {
+    let values = vector_from_list(items);
+    return {
+        "count": len(items),
+        "sum": vector_sum(values),
+        "mean": vector_mean(values),
+        "std": vector_std(values),
+    };
+}

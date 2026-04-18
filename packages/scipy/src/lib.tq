@@ -1,0 +1,14 @@
+// Talqor-native scipy subset focused on basic vector math.
+
+from math import sqrt;
+
+export l2_norm, euclidean_distance;
+
+def func l2_norm(values: Dataset.vector) -> Number.float64 {
+    return sqrt(vector_dot(values, values));
+}
+
+def func euclidean_distance(lhs: Dataset.vector, rhs: Dataset.vector) -> Number.float64 {
+    let delta = vector_sub(lhs, rhs);
+    return sqrt(vector_dot(delta, delta));
+}

@@ -1,0 +1,16 @@
+// Talqor-native numpy.stats subset.
+
+export mean, stddev, variance;
+
+def func mean(values: Dataset.vector) -> Number.float64 {
+    return vector_mean(values);
+}
+
+def func stddev(values: Dataset.vector) -> Number.float64 {
+    return vector_std(values);
+}
+
+def func variance(values: Dataset.vector) -> Number.float64 {
+    let sigma = vector_std(values);
+    return sigma * sigma;
+}

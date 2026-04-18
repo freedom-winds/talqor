@@ -512,10 +512,10 @@ impl<'d> Parser<'d> {
     fn parse_type_ref(&mut self) -> TypeRef {
         let start = self.current_pos();
         let mut segments = Vec::new();
-        let tok = self.expect(TokenKind::Identifier);
+        let tok = self.expect_type_segment();
         segments.push(Spanned::new(tok.text, tok.span));
         while self.eat(TokenKind::Dot).is_some() {
-            let tok = self.expect(TokenKind::Identifier);
+            let tok = self.expect_type_segment();
             segments.push(Spanned::new(tok.text, tok.span));
         }
         let nullable = self.eat(TokenKind::Question).is_some();
@@ -524,6 +524,14 @@ impl<'d> Parser<'d> {
             segments,
             nullable,
             span,
+        }
+    }
+
+    fn expect_type_segment(&mut self) -> Token {
+        if self.at(TokenKind::Identifier) || self.at(TokenKind::KwVector) || self.at(TokenKind::KwNone) {
+            self.advance()
+        } else {
+            self.expect(TokenKind::Identifier)
         }
     }
 

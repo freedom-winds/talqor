@@ -1,0 +1,22 @@
+// Talqor-native pandas subset.
+//
+// v1.1 exposes a Series-like numeric surface as plain functions while the
+// cross-module class layout path is still being hardened.
+
+export series, sum, mean, std;
+
+def func series(items: Dataset.list) -> Dataset.vector {
+    return vector_from_list(items);
+}
+
+def func sum(items: Dataset.list) -> Number.float64 {
+    return vector_sum(vector_from_list(items));
+}
+
+def func mean(items: Dataset.list) -> Number.float64 {
+    return vector_mean(vector_from_list(items));
+}
+
+def func std(items: Dataset.list) -> Number.float64 {
+    return vector_std(vector_from_list(items));
+}
