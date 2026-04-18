@@ -1,0 +1,13 @@
+[package]
+name = "phase4-project"
+version = "0.1.0"
+entry = "phase4_mlp_train.tq"
+
+[dependencies]
+tensor = { version = "^0.1", path = "../../packages/tensor" }
+nn = { version = "^0.1", path = "../../packages/nn" }
+optim = { version = "^0.1", path = "../../packages/optim" }
+losses = { version = "^0.1", path = "../../packages/losses" }
+data = { version = "^0.1", path = "../../packages/data" }
+random = { version = "^0.1", path = "../../packages/random" }
+metrics = { version = "^0.1", path = "../../packages/metrics" }

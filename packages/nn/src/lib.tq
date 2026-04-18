@@ -1,0 +1,247 @@
+// Talqor 2.0 neural-network package.
+
+export Linear, Embedding, LayerNorm, RMSNorm, Dropout, Sequential;
+export relu, gelu, silu, softmax;
+
+def func relu(value: Dataset.tensor) -> Dataset.tensor {
+    return tensor_relu(value);
+}
+
+def func gelu(value: Dataset.tensor) -> Dataset.tensor {
+    return tensor_gelu(value);
+}
+
+def func silu(value: Dataset.tensor) -> Dataset.tensor {
+    return tensor_mul(value, tensor_sigmoid(value));
+}
+
+def func softmax(value: Dataset.tensor) -> Dataset.tensor {
+    return tensor_softmax(value);
+}
+
+def class Linear {
+    let in_features: Number.int64;
+    let out_features: Number.int64;
+    let weight: Dataset.tensor;
+    let bias: Dataset.tensor;
+
+    def func _init(in_features: Number.int64, out_features: Number.int64, seed: Number.int64, scale: Number.float64) {
+        self.in_features = in_features;
+        self.out_features = out_features;
+        self.weight = tensor_parameter(tensor_randn([in_features, out_features], seed, scale));
+        self.bias = tensor_parameter(tensor_zeros([1, out_features]));
+    }
+
+    def func forward(x: Dataset.tensor) -> Dataset.tensor {
+        let weight = self.weight;
+        let bias = self.bias;
+        let y = tensor_matmul(x, weight);
+        let batch = tensor_shape(x)[0];
+        let b = tensor_broadcast_to(bias, [batch, self.out_features]);
+        self.weight = weight;
+        self.bias = bias;
+        return tensor_add(y, b);
+    }
+
+    def func parameters() -> Dataset.list {
+        let weight = self.weight;
+        let bias = self.bias;
+        self.weight = weight;
+        self.bias = bias;
+        return [weight, bias];
+    }
+}
+
+def class Embedding {
+    let vocab_size: Number.int64;
+    let embedding_dim: Number.int64;
+    let weight: Dataset.tensor;
+
+    def func _init(vocab_size: Number.int64, embedding_dim: Number.int64, seed: Number.int64, scale: Number.float64) {
+        self.vocab_size = vocab_size;
+        self.embedding_dim = embedding_dim;
+        self.weight = tensor_parameter(tensor_randn([vocab_size, embedding_dim], seed, scale));
+    }
+
+    def func forward(indices: Dataset.tensor) -> Dataset.tensor {
+        let weight = self.weight;
+        let out = tensor_embedding(weight, indices);
+        self.weight = weight;
+        return out;
+    }
+
+    def func parameters() -> Dataset.list {
+        let weight = self.weight;
+        self.weight = weight;
+        return [weight];
+    }
+}
+
+def class LayerNorm {
+    let features: Number.int64;
+    let eps: Number.float64;
+    let gamma: Dataset.tensor;
+    let beta: Dataset.tensor;
+
+    def func _init(features: Number.int64, eps: Number.float64) {
+        self.features = features;
+        self.eps = eps;
+        self.gamma = tensor_parameter(tensor_ones([1, features]));
+        self.beta = tensor_parameter(tensor_zeros([1, features]));
+    }
+
+    def func forward(x: Dataset.tensor) -> Dataset.tensor {
+        let gamma = self.gamma;
+        let beta = self.beta;
+        let out = tensor_layernorm(x, gamma, beta, self.eps);
+        self.gamma = gamma;
+        self.beta = beta;
+        return out;
+    }
+
+    def func parameters() -> Dataset.list {
+        let gamma = self.gamma;
+        let beta = self.beta;
+        self.gamma = gamma;
+        self.beta = beta;
+        return [gamma, beta];
+    }
+}
+
+def class RMSNorm {
+    let features: Number.int64;
+    let eps: Number.float64;
+    let weight: Dataset.tensor;
+
+    def func _init(features: Number.int64, eps: Number.float64) {
+        self.features = features;
+        self.eps = eps;
+        self.weight = tensor_parameter(tensor_ones([1, features]));
+    }
+
+    def func forward(x: Dataset.tensor) -> Dataset.tensor {
+        let weight = self.weight;
+        let out = tensor_rmsnorm(x, weight, self.eps);
+        self.weight = weight;
+        return out;
+    }
+
+    def func parameters() -> Dataset.list {
+        let weight = self.weight;
+        self.weight = weight;
+        return [weight];
+    }
+}
+
+def class Dropout {
+    let p: Number.float64;
+    let seed: Number.int64;
+    let _step: Number.int64;
+
+    def func _init(p: Number.float64, seed: Number.int64) {
+        self.p = p;
+        self.seed = seed;
+        self._step = 0;
+    }
+
+    def func forward(x: Dataset.tensor) -> Dataset.tensor {
+        let p = self.p;
+        let seed = self.seed;
+        let step = self._step + 1;
+        self._step = step;
+        return tensor_dropout(x, p, seed, step);
+    }
+
+    def func forward_eval(x: Dataset.tensor) -> Dataset.tensor {
+        return x;
+    }
+
+    def func parameters() -> Dataset.list {
+        return [];
+    }
+}
+
+// A pragmatic sequential stack for linear layers plus optional activation.
+// Activation names: "none", "relu", "gelu", "silu", "softmax".
+def class Sequential {
+    let _weights: Dataset.list;
+    let _biases: Dataset.list;
+    let _activations: Dataset.list;
+
+    def func _init() {
+        self._weights = [];
+        self._biases = [];
+        self._activations = [];
+    }
+
+    def func add_linear(
+        in_features: Number.int64,
+        out_features: Number.int64,
+        seed: Number.int64,
+        scale: Number.float64,
+        activation: Character.string
+    ) {
+        let weights = self._weights;
+        let biases = self._biases;
+        let activations = self._activations;
+        append(weights, tensor_parameter(tensor_randn([in_features, out_features], seed, scale)));
+        append(biases, tensor_parameter(tensor_zeros([1, out_features])));
+        append(activations, activation);
+        self._weights = weights;
+        self._biases = biases;
+        self._activations = activations;
+    }
+
+    def func forward(x: Dataset.tensor) -> Dataset.tensor {
+        let weights = self._weights;
+        let biases = self._biases;
+        let activations = self._activations;
+        let out = x;
+        let i = 0;
+        while (i < len(weights)) {
+            let w = weights[i];
+            let b = biases[i];
+            let out_shape = tensor_shape(w)[1];
+            let batch = tensor_shape(out)[0];
+            let y = tensor_add(tensor_matmul(out, w), tensor_broadcast_to(b, [batch, out_shape]));
+            let act = activations[i];
+            if (act == "relu") {
+                out = tensor_relu(y);
+            } else {
+                if (act == "gelu") {
+                    out = tensor_gelu(y);
+                } else {
+                    if (act == "silu") {
+                        out = tensor_mul(y, tensor_sigmoid(y));
+                    } else {
+                        if (act == "softmax") {
+                            out = tensor_softmax(y);
+                        } else {
+                            out = y;
+                        }
+                    }
+                }
+            }
+            i = i + 1;
+        }
+        self._weights = weights;
+        self._biases = biases;
+        self._activations = activations;
+        return out;
+    }
+
+    def func parameters() -> Dataset.list {
+        let weights = self._weights;
+        let biases = self._biases;
+        let params = [];
+        let i = 0;
+        while (i < len(weights)) {
+            append(params, weights[i]);
+            append(params, biases[i]);
+            i = i + 1;
+        }
+        self._weights = weights;
+        self._biases = biases;
+        return params;
+    }
+}

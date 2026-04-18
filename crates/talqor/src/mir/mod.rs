@@ -183,6 +183,7 @@ fn is_arc_pointer_ty(ty: TyKind) -> bool {
             | TyKind::Tuple
             | TyKind::Dict
             | TyKind::Vector
+            | TyKind::Tensor
             | TyKind::Closure
             | TyKind::Iterator
             | TyKind::Task
@@ -1176,6 +1177,7 @@ impl MirBuilder {
                 TyKind::Tuple => "talqor_write_tuple",
                 TyKind::Dict => "talqor_write_dict",
                 TyKind::Vector => "talqor_write_vec",
+                TyKind::Tensor => "talqor_write_tensor",
                 TyKind::Object => "talqor_write_obj",
                 _ => "talqor_write_int",
             };

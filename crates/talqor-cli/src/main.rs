@@ -1,5 +1,6 @@
 mod doc_tool;
 mod format_tool;
+mod import_tool;
 mod lsp;
 mod package_tool;
 mod pretty;
@@ -56,6 +57,7 @@ fn main() {
         "test" => test_tool::cmd_test(&args[2..]),
         "fmt" => format_tool::cmd_fmt(&args[2..]),
         "doc" => doc_tool::cmd_doc(&args[2..]),
+        "import" => import_tool::cmd_import(&args[2..]),
         "lsp" => lsp::cmd_lsp(),
         "init" => package_tool::cmd_init(&args[2..]),
         "add" => package_tool::cmd_add(&args[2..]),
@@ -92,6 +94,7 @@ Usage:
   talqor test [paths...]   Run Talqor test files
   talqor fmt [paths...]    Format Talqor source files
   talqor doc [paths...]    Generate Markdown API docs
+  talqor import ...        Import external ML/data assets into Talqor JSON assets
   talqor lsp               Run the Talqor LSP server over stdio
   talqor init [dir]        Initialize a new Talqor project
   talqor add <pkg>         Add a dependency and install it

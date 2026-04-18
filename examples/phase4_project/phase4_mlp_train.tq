@@ -1,0 +1,61 @@
+// Phase 4 package-level MLP training sample (XOR).
+
+from tensor import from_list, sigmoid, backward, item;
+from nn import Linear;
+from optim import Adam;
+from losses import mse_loss;
+from metrics import mse_value;
+
+let x = from_list(
+    [
+        0.0, 0.0, 1.0,
+        0.0, 1.0, 1.0,
+        1.0, 0.0, 1.0,
+        1.0, 1.0, 1.0
+    ],
+    [4, 3]
+);
+let y = from_list(
+    [
+        0.0,
+        1.0,
+        1.0,
+        0.0
+    ],
+    [4, 1]
+);
+
+let l1 = new Linear(3, 4, 2026, 0.8);
+let l2 = new Linear(4, 1, 2027, 0.8);
+
+let params = [];
+append(params, l1.weight);
+append(params, l1.bias);
+append(params, l2.weight);
+append(params, l2.bias);
+
+let opt = new Adam(params, 0.8, 0.9, 0.999, 0.00000001);
+
+let epoch = 0;
+let loss_value = 0.0;
+while (epoch < 1600) {
+    let h = sigmoid(l1.forward(x));
+    let pred = sigmoid(l2.forward(h));
+    let loss = mse_loss(pred, y);
+    opt.zero_grad();
+    backward(loss);
+    opt.step();
+    loss_value = item(loss);
+    if ((epoch % 200) == 0) {
+        print("phase4 mlp epoch", epoch, "loss", loss_value);
+    }
+    epoch = epoch + 1;
+}
+
+let h_final = sigmoid(l1.forward(x));
+let pred_final = sigmoid(l2.forward(h_final));
+let final_loss = mse_value(pred_final, y);
+
+print("phase4 mlp final loss", final_loss);
+print("phase4 mlp pred", pred_final);
+print("phase4 mlp success", final_loss < 0.08);

@@ -1,0 +1,237 @@
+// Talqor 2.0 tensor package: high-level wrappers over tensor runtime intrinsics.
+
+export from_list, from_list_grad, parameter;
+export zeros, ones, randn;
+export data, shape, rank, numel, item;
+export reshape, view, transpose, slice, broadcast_to, contiguous;
+export add, sub, mul, div, scale, matmul, mean;
+export conv2d_valid;
+export relu, sigmoid, softmax, gelu, silu;
+export embedding, layernorm, rmsnorm, dropout;
+export requires_grad, set_requires_grad, backward, zero_grad, grad;
+export sgd_step, momentum_step, adam_step, adamw_step;
+export mse, bce, cross_entropy;
+export set_backend, get_backend, backend_of, to_device, device_of;
+
+def func from_list(values: Dataset.list, dims: Dataset.list) -> Dataset.tensor {
+    return tensor_from_list(values, dims);
+}
+
+def func from_list_grad(values: Dataset.list, dims: Dataset.list, req_grad: Const.bool) -> Dataset.tensor {
+    return tensor_from_list_grad(values, dims, req_grad);
+}
+
+def func parameter(value: Dataset.tensor) -> Dataset.tensor {
+    return tensor_parameter(value);
+}
+
+def func zeros(dims: Dataset.list) -> Dataset.tensor {
+    return tensor_zeros(dims);
+}
+
+def func ones(dims: Dataset.list) -> Dataset.tensor {
+    return tensor_ones(dims);
+}
+
+def func randn(dims: Dataset.list, seed: Number.int64, scale_factor: Number.float64) -> Dataset.tensor {
+    return tensor_randn(dims, seed, scale_factor);
+}
+
+def func data(value: Dataset.tensor) -> Dataset.list {
+    return tensor_data(value);
+}
+
+def func shape(value: Dataset.tensor) -> Dataset.list {
+    return tensor_shape(value);
+}
+
+def func rank(value: Dataset.tensor) -> Number.int64 {
+    return tensor_rank(value);
+}
+
+def func numel(value: Dataset.tensor) -> Number.int64 {
+    return tensor_numel(value);
+}
+
+def func item(value: Dataset.tensor) -> Number.float64 {
+    return tensor_item(value);
+}
+
+def func reshape(value: Dataset.tensor, dims: Dataset.list) -> Dataset.tensor {
+    return tensor_reshape(value, dims);
+}
+
+def func view(value: Dataset.tensor, dims: Dataset.list) -> Dataset.tensor {
+    return tensor_view(value, dims);
+}
+
+def func transpose(value: Dataset.tensor, dim0: Number.int64, dim1: Number.int64) -> Dataset.tensor {
+    return tensor_transpose(value, dim0, dim1);
+}
+
+def func slice(value: Dataset.tensor, start: Number.int64, end: Number.int64) -> Dataset.tensor {
+    return tensor_slice(value, start, end);
+}
+
+def func broadcast_to(value: Dataset.tensor, dims: Dataset.list) -> Dataset.tensor {
+    return tensor_broadcast_to(value, dims);
+}
+
+def func contiguous(value: Dataset.tensor) -> Dataset.tensor {
+    return tensor_contiguous(value);
+}
+
+def func add(lhs: Dataset.tensor, rhs: Dataset.tensor) -> Dataset.tensor {
+    return tensor_add(lhs, rhs);
+}
+
+def func sub(lhs: Dataset.tensor, rhs: Dataset.tensor) -> Dataset.tensor {
+    return tensor_sub(lhs, rhs);
+}
+
+def func mul(lhs: Dataset.tensor, rhs: Dataset.tensor) -> Dataset.tensor {
+    return tensor_mul(lhs, rhs);
+}
+
+def func div(lhs: Dataset.tensor, rhs: Dataset.tensor) -> Dataset.tensor {
+    return tensor_div(lhs, rhs);
+}
+
+def func scale(value: Dataset.tensor, factor: Number.float64) -> Dataset.tensor {
+    return tensor_scale(value, factor);
+}
+
+def func matmul(lhs: Dataset.tensor, rhs: Dataset.tensor) -> Dataset.tensor {
+    return tensor_matmul(lhs, rhs);
+}
+
+def func mean(value: Dataset.tensor) -> Dataset.tensor {
+    return tensor_mean(value);
+}
+
+def func conv2d_valid(input: Dataset.tensor, kernel: Dataset.tensor) -> Dataset.tensor {
+    return tensor_conv2d_valid(input, kernel);
+}
+
+def func relu(value: Dataset.tensor) -> Dataset.tensor {
+    return tensor_relu(value);
+}
+
+def func sigmoid(value: Dataset.tensor) -> Dataset.tensor {
+    return tensor_sigmoid(value);
+}
+
+def func softmax(value: Dataset.tensor) -> Dataset.tensor {
+    return tensor_softmax(value);
+}
+
+def func gelu(value: Dataset.tensor) -> Dataset.tensor {
+    return tensor_gelu(value);
+}
+
+def func silu(value: Dataset.tensor) -> Dataset.tensor {
+    return tensor_mul(value, tensor_sigmoid(value));
+}
+
+def func embedding(weight: Dataset.tensor, indices: Dataset.tensor) -> Dataset.tensor {
+    return tensor_embedding(weight, indices);
+}
+
+def func layernorm(input: Dataset.tensor, gamma: Dataset.tensor, beta: Dataset.tensor, eps: Number.float64) -> Dataset.tensor {
+    return tensor_layernorm(input, gamma, beta, eps);
+}
+
+def func rmsnorm(input: Dataset.tensor, weight: Dataset.tensor, eps: Number.float64) -> Dataset.tensor {
+    return tensor_rmsnorm(input, weight, eps);
+}
+
+def func dropout(input: Dataset.tensor, p: Number.float64, seed: Number.int64, step: Number.int64) -> Dataset.tensor {
+    return tensor_dropout(input, p, seed, step);
+}
+
+def func requires_grad(value: Dataset.tensor) -> Const.bool {
+    return tensor_requires_grad(value);
+}
+
+def func set_requires_grad(value: Dataset.tensor, flag: Const.bool) {
+    tensor_set_requires_grad(value, flag);
+}
+
+def func backward(value: Dataset.tensor) {
+    tensor_backward(value);
+}
+
+def func zero_grad(value: Dataset.tensor) {
+    tensor_zero_grad(value);
+}
+
+def func grad(value: Dataset.tensor) -> Dataset.tensor {
+    return tensor_grad(value);
+}
+
+def func sgd_step(param: Dataset.tensor, lr: Number.float64) {
+    tensor_sgd_step(param, lr);
+}
+
+def func momentum_step(param: Dataset.tensor, velocity: Dataset.tensor, lr: Number.float64, momentum: Number.float64) {
+    tensor_momentum_step(param, velocity, lr, momentum);
+}
+
+def func adam_step(
+    param: Dataset.tensor,
+    m: Dataset.tensor,
+    v: Dataset.tensor,
+    lr: Number.float64,
+    beta1: Number.float64,
+    beta2: Number.float64,
+    eps: Number.float64,
+    step: Number.int64
+) {
+    tensor_adam_step(param, m, v, lr, beta1, beta2, eps, step);
+}
+
+def func adamw_step(
+    param: Dataset.tensor,
+    m: Dataset.tensor,
+    v: Dataset.tensor,
+    lr: Number.float64,
+    beta1: Number.float64,
+    beta2: Number.float64,
+    eps: Number.float64,
+    weight_decay: Number.float64,
+    step: Number.int64
+) {
+    tensor_adamw_step(param, m, v, lr, beta1, beta2, eps, weight_decay, step);
+}
+
+def func mse(pred: Dataset.tensor, target: Dataset.tensor) -> Dataset.tensor {
+    return tensor_mse(pred, target);
+}
+
+def func bce(pred: Dataset.tensor, target: Dataset.tensor) -> Dataset.tensor {
+    return tensor_bce(pred, target);
+}
+
+def func cross_entropy(logits: Dataset.tensor, target: Dataset.tensor) -> Dataset.tensor {
+    return tensor_cross_entropy(logits, target);
+}
+
+def func set_backend(name: Character.string) -> Const.bool {
+    return tensor_set_backend(name);
+}
+
+def func get_backend() -> Character.string {
+    return tensor_get_backend();
+}
+
+def func backend_of(value: Dataset.tensor) -> Character.string {
+    return tensor_backend_of(value);
+}
+
+def func to_device(value: Dataset.tensor, device: Character.string) -> Dataset.tensor {
+    return tensor_to_device(value, device);
+}
+
+def func device_of(value: Dataset.tensor) -> Character.string {
+    return tensor_device_of(value);
+}

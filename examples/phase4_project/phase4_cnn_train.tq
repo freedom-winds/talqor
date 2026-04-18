@@ -1,0 +1,49 @@
+// Phase 4 package-level CNN-kernel training sample.
+
+from tensor import from_list, parameter, randn, conv2d_valid, backward, item, data;
+from optim import SGD;
+from losses import mse_loss;
+
+let input = from_list(
+    [
+        1.0, 2.0, 3.0, 4.0,
+        5.0, 6.0, 7.0, 8.0,
+        2.0, 1.0, 0.0, 1.0,
+        3.0, 5.0, 2.0, 4.0
+    ],
+    [4, 4]
+);
+
+let target = from_list(
+    [
+        8.0, 10.0, 12.0,
+        5.0, 5.0, 9.0,
+        9.0, 0.0, 6.0
+    ],
+    [3, 3]
+);
+
+let kernel = parameter(randn([2, 2], 3030, 0.5));
+let opt = new SGD([kernel], 0.005);
+
+let epoch = 0;
+let loss_value = 0.0;
+while (epoch < 2000) {
+    let pred = conv2d_valid(input, kernel);
+    let loss = mse_loss(pred, target);
+    opt.zero_grad();
+    backward(loss);
+    opt.step();
+    loss_value = item(loss);
+    if ((epoch % 400) == 0) {
+        print("phase4 cnn epoch", epoch, "loss", loss_value);
+    }
+    epoch = epoch + 1;
+}
+
+let final_pred = conv2d_valid(input, kernel);
+let final_loss = item(mse_loss(final_pred, target));
+
+print("phase4 cnn final loss", final_loss);
+print("phase4 cnn kernel", data(kernel));
+print("phase4 cnn success", final_loss < 0.0005);

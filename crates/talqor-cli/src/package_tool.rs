@@ -532,6 +532,21 @@ fn install_dependency(
         return Ok(version.clone());
     }
 
+    // Allow root manifest path dependencies to override transitive version-only
+    // dependencies. This enables monorepo/local workflows without a registry.
+    if let Some(DependencySpec::Detailed(detail)) = root_manifest.dependencies.get(name) {
+        if let Some(path) = &detail.path {
+            return install_path_dependency(
+                project_root,
+                root_manifest,
+                name,
+                path,
+                lock,
+                resolved,
+            );
+        }
+    }
+
     match spec {
         DependencySpec::Version(requirement) => install_registry_dependency(
             project_root,
@@ -544,7 +559,14 @@ fn install_dependency(
         ),
         DependencySpec::Detailed(detail) => {
             if let Some(path) = &detail.path {
-                install_path_dependency(project_root, name, path, lock, resolved)
+                install_path_dependency(
+                    project_root,
+                    root_manifest,
+                    name,
+                    path,
+                    lock,
+                    resolved,
+                )
             } else {
                 install_registry_dependency(
                     project_root,
@@ -597,6 +619,7 @@ fn install_registry_dependency(
 
 fn install_path_dependency(
     project_root: &Path,
+    root_manifest: &PackageManifest,
     name: &str,
     dependency_path: &str,
     lock: &mut PackageLock,
@@ -614,7 +637,7 @@ fn install_path_dependency(
     let manifest = load_project_manifest(&path)?;
     let mut dep_versions = Vec::new();
     for (dep_name, dep_spec) in &manifest.dependencies {
-        let version = install_dependency(project_root, &manifest, dep_name, dep_spec, lock, resolved)?;
+        let version = install_dependency(project_root, root_manifest, dep_name, dep_spec, lock, resolved)?;
         dep_versions.push(LockedDependency {
             name: dep_name.clone(),
             version,

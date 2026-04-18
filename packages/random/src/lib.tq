@@ -1,0 +1,11 @@
+// Talqor 2.0 random package.
+
+export randn_tensor, dropout_tensor;
+
+def func randn_tensor(shape: Dataset.list, seed: Number.int64, scale: Number.float64) -> Dataset.tensor {
+    return tensor_randn(shape, seed, scale);
+}
+
+def func dropout_tensor(x: Dataset.tensor, p: Number.float64, seed: Number.int64, step: Number.int64) -> Dataset.tensor {
+    return tensor_dropout(x, p, seed, step);
+}

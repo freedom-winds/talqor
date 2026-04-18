@@ -1,0 +1,30 @@
+// Talqor 2.0 metrics package.
+
+export mse_value, binary_accuracy;
+
+def func mse_value(pred: Dataset.tensor, target: Dataset.tensor) -> Number.float64 {
+    return tensor_item(tensor_mse(pred, target));
+}
+
+def func binary_accuracy(pred: Dataset.tensor, target: Dataset.tensor, threshold: Number.float64) -> Number.float64 {
+    let p = tensor_data(pred);
+    let t = tensor_data(target);
+    if (len(p) == 0) {
+        return 0.0;
+    }
+    let correct = 0.0;
+    let i = 0;
+    while (i < len(p)) {
+        let pv = p[i];
+        let tv = t[i];
+        let label = 0.0;
+        if (pv >= threshold) {
+            label = 1.0;
+        }
+        if (label == tv) {
+            correct = correct + 1.0;
+        }
+        i = i + 1;
+    }
+    return correct / float(len(p));
+}

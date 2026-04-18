@@ -1,0 +1,22 @@
+from tensor import from_list, shape;
+from data import TensorDataset, DataLoader;
+
+let x = from_list(
+    [
+        0.0, 0.0, 1.0,
+        0.0, 1.0, 1.0,
+        1.0, 0.0, 1.0,
+        1.0, 1.0, 1.0
+    ],
+    [4, 3]
+);
+let y = from_list([0.0, 1.0, 1.0, 0.0], [4, 1]);
+
+let dataset = new TensorDataset(x, y);
+let loader = new DataLoader(x, y, 2);
+loader.reset();
+print("phase4 data has_next init", loader.has_next());
+while (loader.has_next()) {
+    let b = loader.next();
+    print("phase4 data batch", shape(b[0]));
+}

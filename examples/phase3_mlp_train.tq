@@ -1,0 +1,73 @@
+// Phase 3 target: train a tiny MLP on XOR directly in Talqor.
+
+def func mlp_forward(x: Dataset.tensor, w1: Dataset.tensor, w2: Dataset.tensor) -> Dataset.tensor {
+    let h = tensor_sigmoid(tensor_matmul(x, w1));
+    let pred = tensor_sigmoid(tensor_matmul(h, w2));
+    return pred;
+}
+
+def func mlp_step(
+    x: Dataset.tensor,
+    y: Dataset.tensor,
+    w1: Dataset.tensor,
+    w2: Dataset.tensor,
+    lr: Number.float64
+) -> Number.float64 {
+    let pred = mlp_forward(x, w1, w2);
+    let loss = tensor_mse(pred, y);
+
+    tensor_zero_grad(w1);
+    tensor_zero_grad(w2);
+    tensor_backward(loss);
+    tensor_sgd_step(w1, lr);
+    tensor_sgd_step(w2, lr);
+
+    return tensor_item(loss);
+}
+
+let x = tensor_from_list(
+    [
+        0.0, 0.0, 1.0,
+        0.0, 1.0, 1.0,
+        1.0, 0.0, 1.0,
+        1.0, 1.0, 1.0
+    ],
+    [4, 3]
+);
+
+let y = tensor_from_list(
+    [
+        0.0,
+        1.0,
+        1.0,
+        0.0
+    ],
+    [4, 1]
+);
+
+let w1 = tensor_parameter(tensor_randn([3, 4], 2026, 0.8));
+let w2 = tensor_parameter(tensor_randn([4, 1], 2027, 0.8));
+let module = tensor_module_new();
+tensor_module_add_parameter(module, w1);
+tensor_module_add_parameter(module, w2);
+
+print("mlp parameter count", len(tensor_module_parameters(module)));
+
+let epochs = 1600;
+let lr = 0.8;
+let i = 0;
+let loss = 0.0;
+while (i < epochs) {
+    loss = mlp_step(x, y, w1, w2, lr);
+    if ((i % 200) == 0) {
+        print("mlp epoch", i, "loss", loss);
+    }
+    i = i + 1;
+}
+
+let pred = mlp_forward(x, w1, w2);
+let final_loss = tensor_item(tensor_mse(pred, y));
+
+print("mlp final loss", final_loss);
+print("mlp pred", tensor_data(pred));
+print("mlp success", final_loss < 0.08);

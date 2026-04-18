@@ -1,0 +1,23 @@
+let x = tensor_parameter(tensor_randn([2, 4], 1101, 0.2));
+let gamma = tensor_parameter(tensor_ones([1, 4]));
+let beta = tensor_parameter(tensor_zeros([1, 4]));
+
+let y1 = tensor_layernorm(x, gamma, beta, 0.00001);
+let y2 = tensor_rmsnorm(y1, gamma, 0.00001);
+let y3 = tensor_softmax(y2);
+let y4 = tensor_gelu(y3);
+let y5 = tensor_dropout(y4, 0.1, 2202, 1);
+
+let target = tensor_zeros([2, 4]);
+let loss = tensor_mse(y5, target);
+tensor_backward(loss);
+
+let table = tensor_parameter(tensor_randn([5, 3], 3303, 0.3));
+let idx = tensor_from_list([0.0, 2.0, 3.0, 1.0], [4]);
+let emb = tensor_embedding(table, idx);
+
+print("phase4 tensor ops y5 shape", tensor_shape(y5));
+print("phase4 tensor ops emb shape", tensor_shape(emb));
+print("phase4 tensor ops loss", tensor_item(loss));
+print("phase4 tensor ops grad shape", tensor_shape(tensor_grad(x)));
+print("phase4 tensor ops success", tensor_item(loss) >= 0.0);

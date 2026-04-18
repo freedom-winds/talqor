@@ -36,6 +36,7 @@ pub enum TyKind {
     Exception,
     Task,
     PyObject,
+    Tensor,
 }
 
 impl TyKind {
@@ -48,7 +49,7 @@ impl TyKind {
         matches!(self, TyKind::String | TyKind::Object | TyKind::List |
                  TyKind::Tuple | TyKind::Dict | TyKind::Vector |
                  TyKind::Closure | TyKind::Iterator | TyKind::Exception |
-                 TyKind::Task | TyKind::PyObject)
+                 TyKind::Task | TyKind::PyObject | TyKind::Tensor)
     }
     pub fn tag(self) -> i64 {
         match self {
@@ -67,6 +68,7 @@ impl TyKind {
             TyKind::Exception => runtime::TAG_STRING, // exceptions are strings in v1
             TyKind::Task => runtime::TAG_TASK,
             TyKind::PyObject => runtime::TAG_PYOBJECT,
+            TyKind::Tensor => runtime::TAG_TENSOR,
         }
     }
 }
@@ -404,6 +406,7 @@ impl HirExpr {
             HirExpr::IndexGet { obj_ty, .. } => {
                 match obj_ty {
                     TyKind::Vector => TyKind::Float64,
+                    TyKind::Tensor => TyKind::Float64,
                     TyKind::String => TyKind::String,
                     // For list/tuple/dict, element type unknown at HIR — use Int64 as fallback
                     _ => TyKind::Int64,
@@ -1419,11 +1422,16 @@ impl HirLowering {
             ["Dataset", "tuple"] => TyKind::Tuple,
             ["Dataset", "dict"] => TyKind::Dict,
             ["Dataset", "vector"] => TyKind::Vector,
+            ["Dataset", "tensor"] => TyKind::Tensor,
             ["Extended", "Function"] => TyKind::Closure,
             ["Extended", "Iterator"] => TyKind::Iterator,
             ["Extended", "Class"] => TyKind::Object,
             ["Extended", "Structure"] => TyKind::Object,
             ["Extended", "AsyncTask"] => TyKind::Task,
+            ["Extended", "Tensor"] => TyKind::Tensor,
+            // Phase 3 aliases: Parameter is tensor-like; Module uses list handles for now.
+            ["Extended", "Parameter"] => TyKind::Tensor,
+            ["Extended", "Module"] => TyKind::List,
             ["Exception", "Exception"] => TyKind::Exception,
             ["Exception", "Error"] => TyKind::Exception,
             [name] => {
@@ -2688,6 +2696,19 @@ fn is_stdlib_intrinsic(name: &str) -> bool {
         // scientific vector kernels
         | "vector_from_list" | "vector_sum" | "vector_mean" | "vector_dot"
         | "vector_add" | "vector_sub" | "vector_scale" | "vector_std"
+        // tensor runtime / autograd / backend
+        | "tensor_from_list" | "tensor_from_list_grad" | "tensor_zeros" | "tensor_ones" | "tensor_randn"
+        | "tensor_data" | "tensor_shape" | "tensor_rank" | "tensor_numel" | "tensor_item"
+        | "tensor_reshape" | "tensor_view" | "tensor_transpose" | "tensor_slice" | "tensor_broadcast_to" | "tensor_contiguous"
+        | "tensor_add" | "tensor_sub" | "tensor_mul" | "tensor_div" | "tensor_scale" | "tensor_matmul" | "tensor_mean"
+        | "tensor_relu" | "tensor_sigmoid" | "tensor_softmax" | "tensor_gelu" | "tensor_conv2d_valid"
+        | "tensor_embedding" | "tensor_layernorm" | "tensor_rmsnorm" | "tensor_dropout"
+        | "tensor_requires_grad" | "tensor_set_requires_grad" | "tensor_backward" | "tensor_zero_grad" | "tensor_grad"
+        | "tensor_parameter" | "tensor_module_new" | "tensor_module_add_parameter" | "tensor_module_parameters"
+        | "tensor_sgd_step" | "tensor_momentum_step" | "tensor_adam_step" | "tensor_adamw_step"
+        | "tensor_mse" | "tensor_bce" | "tensor_cross_entropy"
+        | "tensor_set_backend" | "tensor_get_backend" | "tensor_backend_of"
+        | "tensor_to_device" | "tensor_device_of"
         // brook
         | "brook_new" | "brook_text" | "brook_json_object" | "brook_json_array" | "brook_run"
         | "brook_text_method" | "brook_html_method" | "brook_json_object_method" | "brook_json_array_method"
@@ -2980,6 +3001,413 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
             let value = args[0].clone();
             let factor = as_f64(args[1].clone());
             Some(make("talqor_vec_scale", vec![value, factor], vec![TyKind::Vector, TyKind::Float64], TyKind::Vector))
+        }
+        // --- tensor runtime / autograd / backend ---
+        "tensor_from_list" => {
+            if args.len() != 2 { return Option::None; }
+            let data = args[0].clone();
+            let shape = args[1].clone();
+            Some(make(
+                "talqor_tensor_from_list",
+                vec![data, shape],
+                vec![TyKind::List, TyKind::List],
+                TyKind::Tensor,
+            ))
+        }
+        "tensor_from_list_grad" => {
+            if args.len() != 3 { return Option::None; }
+            let data = args[0].clone();
+            let shape = args[1].clone();
+            let req_grad = args[2].clone();
+            Some(make(
+                "talqor_tensor_from_list_grad",
+                vec![data, shape, req_grad],
+                vec![TyKind::List, TyKind::List, TyKind::Bool],
+                TyKind::Tensor,
+            ))
+        }
+        "tensor_zeros" | "tensor_ones" => {
+            if args.len() != 1 { return Option::None; }
+            let shape = args[0].clone();
+            let func = if name == "tensor_zeros" {
+                "talqor_tensor_zeros"
+            } else {
+                "talqor_tensor_ones"
+            };
+            Some(make(func, vec![shape], vec![TyKind::List], TyKind::Tensor))
+        }
+        "tensor_randn" => {
+            if args.len() != 3 { return Option::None; }
+            let shape = args[0].clone();
+            let seed = args[1].clone();
+            let scale = as_f64(args[2].clone());
+            Some(make(
+                "talqor_tensor_randn",
+                vec![shape, seed, scale],
+                vec![TyKind::List, TyKind::Int64, TyKind::Float64],
+                TyKind::Tensor,
+            ))
+        }
+        "tensor_data" => {
+            if args.len() != 1 { return Option::None; }
+            let t = args[0].clone();
+            Some(make("talqor_tensor_data", vec![t], vec![TyKind::Tensor], TyKind::List))
+        }
+        "tensor_shape" => {
+            if args.len() != 1 { return Option::None; }
+            let t = args[0].clone();
+            Some(make("talqor_tensor_shape", vec![t], vec![TyKind::Tensor], TyKind::List))
+        }
+        "tensor_rank" => {
+            if args.len() != 1 { return Option::None; }
+            let t = args[0].clone();
+            Some(make("talqor_tensor_rank", vec![t], vec![TyKind::Tensor], TyKind::Int64))
+        }
+        "tensor_numel" => {
+            if args.len() != 1 { return Option::None; }
+            let t = args[0].clone();
+            Some(make("talqor_tensor_numel", vec![t], vec![TyKind::Tensor], TyKind::Int64))
+        }
+        "tensor_item" => {
+            if args.len() != 1 { return Option::None; }
+            let t = args[0].clone();
+            Some(make("talqor_tensor_item", vec![t], vec![TyKind::Tensor], TyKind::Float64))
+        }
+        "tensor_reshape" | "tensor_view" | "tensor_broadcast_to" => {
+            if args.len() != 2 { return Option::None; }
+            let t = args[0].clone();
+            let shape = args[1].clone();
+            let func = match name {
+                "tensor_reshape" => "talqor_tensor_reshape",
+                "tensor_view" => "talqor_tensor_view",
+                "tensor_broadcast_to" => "talqor_tensor_broadcast_to",
+                _ => unreachable!(),
+            };
+            Some(make(
+                func,
+                vec![t, shape],
+                vec![TyKind::Tensor, TyKind::List],
+                TyKind::Tensor,
+            ))
+        }
+        "tensor_transpose" => {
+            if args.len() != 3 { return Option::None; }
+            let t = args[0].clone();
+            let dim0 = args[1].clone();
+            let dim1 = args[2].clone();
+            Some(make(
+                "talqor_tensor_transpose",
+                vec![t, dim0, dim1],
+                vec![TyKind::Tensor, TyKind::Int64, TyKind::Int64],
+                TyKind::Tensor,
+            ))
+        }
+        "tensor_slice" => {
+            if args.len() != 3 { return Option::None; }
+            let t = args[0].clone();
+            let start = args[1].clone();
+            let end = args[2].clone();
+            Some(make(
+                "talqor_tensor_slice",
+                vec![t, start, end],
+                vec![TyKind::Tensor, TyKind::Int64, TyKind::Int64],
+                TyKind::Tensor,
+            ))
+        }
+        "tensor_contiguous" => {
+            if args.len() != 1 { return Option::None; }
+            let t = args[0].clone();
+            Some(make(
+                "talqor_tensor_contiguous",
+                vec![t],
+                vec![TyKind::Tensor],
+                TyKind::Tensor,
+            ))
+        }
+        "tensor_add" | "tensor_sub" | "tensor_mul" | "tensor_div" | "tensor_matmul" | "tensor_conv2d_valid" | "tensor_embedding" => {
+            if args.len() != 2 { return Option::None; }
+            let lhs = args[0].clone();
+            let rhs = args[1].clone();
+            let func = match name {
+                "tensor_add" => "talqor_tensor_add",
+                "tensor_sub" => "talqor_tensor_sub",
+                "tensor_mul" => "talqor_tensor_mul",
+                "tensor_div" => "talqor_tensor_div",
+                "tensor_matmul" => "talqor_tensor_matmul",
+                "tensor_conv2d_valid" => "talqor_tensor_conv2d_valid",
+                "tensor_embedding" => "talqor_tensor_embedding",
+                _ => unreachable!(),
+            };
+            Some(make(func, vec![lhs, rhs], vec![TyKind::Tensor, TyKind::Tensor], TyKind::Tensor))
+        }
+        "tensor_scale" => {
+            if args.len() != 2 { return Option::None; }
+            let t = args[0].clone();
+            let scale = as_f64(args[1].clone());
+            Some(make(
+                "talqor_tensor_scale",
+                vec![t, scale],
+                vec![TyKind::Tensor, TyKind::Float64],
+                TyKind::Tensor,
+            ))
+        }
+        "tensor_mean" | "tensor_relu" | "tensor_sigmoid" | "tensor_softmax" | "tensor_gelu" | "tensor_grad" => {
+            if args.len() != 1 { return Option::None; }
+            let t = args[0].clone();
+            let func = match name {
+                "tensor_mean" => "talqor_tensor_mean",
+                "tensor_relu" => "talqor_tensor_relu",
+                "tensor_sigmoid" => "talqor_tensor_sigmoid",
+                "tensor_softmax" => "talqor_tensor_softmax",
+                "tensor_gelu" => "talqor_tensor_gelu",
+                "tensor_grad" => "talqor_tensor_grad",
+                _ => unreachable!(),
+            };
+            Some(make(func, vec![t], vec![TyKind::Tensor], TyKind::Tensor))
+        }
+        "tensor_layernorm" => {
+            if args.len() != 4 { return Option::None; }
+            let input = args[0].clone();
+            let gamma = args[1].clone();
+            let beta = args[2].clone();
+            let eps = as_f64(args[3].clone());
+            Some(make(
+                "talqor_tensor_layernorm",
+                vec![input, gamma, beta, eps],
+                vec![TyKind::Tensor, TyKind::Tensor, TyKind::Tensor, TyKind::Float64],
+                TyKind::Tensor,
+            ))
+        }
+        "tensor_rmsnorm" => {
+            if args.len() != 3 { return Option::None; }
+            let input = args[0].clone();
+            let weight = args[1].clone();
+            let eps = as_f64(args[2].clone());
+            Some(make(
+                "talqor_tensor_rmsnorm",
+                vec![input, weight, eps],
+                vec![TyKind::Tensor, TyKind::Tensor, TyKind::Float64],
+                TyKind::Tensor,
+            ))
+        }
+        "tensor_dropout" => {
+            if args.len() != 4 { return Option::None; }
+            let input = args[0].clone();
+            let p = as_f64(args[1].clone());
+            let seed = args[2].clone();
+            let step = args[3].clone();
+            Some(make(
+                "talqor_tensor_dropout",
+                vec![input, p, seed, step],
+                vec![TyKind::Tensor, TyKind::Float64, TyKind::Int64, TyKind::Int64],
+                TyKind::Tensor,
+            ))
+        }
+        "tensor_requires_grad" => {
+            if args.len() != 1 { return Option::None; }
+            let t = args[0].clone();
+            Some(make(
+                "talqor_tensor_requires_grad",
+                vec![t],
+                vec![TyKind::Tensor],
+                TyKind::Bool,
+            ))
+        }
+        "tensor_set_requires_grad" => {
+            if args.len() != 2 { return Option::None; }
+            let t = args[0].clone();
+            let flag = args[1].clone();
+            Some(make(
+                "talqor_tensor_set_requires_grad",
+                vec![t, flag],
+                vec![TyKind::Tensor, TyKind::Bool],
+                TyKind::Void,
+            ))
+        }
+        "tensor_parameter" => {
+            if args.len() != 1 { return Option::None; }
+            let t = args[0].clone();
+            Some(make(
+                "talqor_tensor_parameter",
+                vec![t],
+                vec![TyKind::Tensor],
+                TyKind::Tensor,
+            ))
+        }
+        "tensor_module_new" => {
+            if !args.is_empty() { return Option::None; }
+            Some(make("talqor_tensor_module_new", vec![], vec![], TyKind::List))
+        }
+        "tensor_module_add_parameter" => {
+            if args.len() != 2 { return Option::None; }
+            let module = args[0].clone();
+            let param = args[1].clone();
+            Some(make(
+                "talqor_tensor_module_add_parameter",
+                vec![module, param],
+                vec![TyKind::List, TyKind::Tensor],
+                TyKind::Void,
+            ))
+        }
+        "tensor_module_parameters" => {
+            if args.len() != 1 { return Option::None; }
+            let module = args[0].clone();
+            Some(make(
+                "talqor_tensor_module_parameters",
+                vec![module],
+                vec![TyKind::List],
+                TyKind::List,
+            ))
+        }
+        "tensor_backward" | "tensor_zero_grad" => {
+            if args.len() != 1 { return Option::None; }
+            let t = args[0].clone();
+            let func = if name == "tensor_backward" {
+                "talqor_tensor_backward"
+            } else {
+                "talqor_tensor_zero_grad"
+            };
+            Some(make(func, vec![t], vec![TyKind::Tensor], TyKind::Void))
+        }
+        "tensor_sgd_step" => {
+            if args.len() != 2 { return Option::None; }
+            let param = args[0].clone();
+            let lr = as_f64(args[1].clone());
+            Some(make(
+                "talqor_tensor_sgd_step",
+                vec![param, lr],
+                vec![TyKind::Tensor, TyKind::Float64],
+                TyKind::Void,
+            ))
+        }
+        "tensor_momentum_step" => {
+            if args.len() != 4 { return Option::None; }
+            let param = args[0].clone();
+            let velocity = args[1].clone();
+            let lr = as_f64(args[2].clone());
+            let momentum = as_f64(args[3].clone());
+            Some(make(
+                "talqor_tensor_momentum_step",
+                vec![param, velocity, lr, momentum],
+                vec![TyKind::Tensor, TyKind::Tensor, TyKind::Float64, TyKind::Float64],
+                TyKind::Void,
+            ))
+        }
+        "tensor_adam_step" => {
+            if args.len() != 8 { return Option::None; }
+            let param = args[0].clone();
+            let m = args[1].clone();
+            let v = args[2].clone();
+            let lr = as_f64(args[3].clone());
+            let beta1 = as_f64(args[4].clone());
+            let beta2 = as_f64(args[5].clone());
+            let eps = as_f64(args[6].clone());
+            let step = args[7].clone();
+            Some(make(
+                "talqor_tensor_adam_step",
+                vec![param, m, v, lr, beta1, beta2, eps, step],
+                vec![
+                    TyKind::Tensor,
+                    TyKind::Tensor,
+                    TyKind::Tensor,
+                    TyKind::Float64,
+                    TyKind::Float64,
+                    TyKind::Float64,
+                    TyKind::Float64,
+                    TyKind::Int64,
+                ],
+                TyKind::Void,
+            ))
+        }
+        "tensor_adamw_step" => {
+            if args.len() != 9 { return Option::None; }
+            let param = args[0].clone();
+            let m = args[1].clone();
+            let v = args[2].clone();
+            let lr = as_f64(args[3].clone());
+            let beta1 = as_f64(args[4].clone());
+            let beta2 = as_f64(args[5].clone());
+            let eps = as_f64(args[6].clone());
+            let weight_decay = as_f64(args[7].clone());
+            let step = args[8].clone();
+            Some(make(
+                "talqor_tensor_adamw_step",
+                vec![param, m, v, lr, beta1, beta2, eps, weight_decay, step],
+                vec![
+                    TyKind::Tensor,
+                    TyKind::Tensor,
+                    TyKind::Tensor,
+                    TyKind::Float64,
+                    TyKind::Float64,
+                    TyKind::Float64,
+                    TyKind::Float64,
+                    TyKind::Float64,
+                    TyKind::Int64,
+                ],
+                TyKind::Void,
+            ))
+        }
+        "tensor_mse" | "tensor_bce" | "tensor_cross_entropy" => {
+            if args.len() != 2 { return Option::None; }
+            let pred = args[0].clone();
+            let target = args[1].clone();
+            let func = match name {
+                "tensor_mse" => "talqor_tensor_mse",
+                "tensor_bce" => "talqor_tensor_bce",
+                "tensor_cross_entropy" => "talqor_tensor_cross_entropy",
+                _ => unreachable!(),
+            };
+            Some(make(
+                func,
+                vec![pred, target],
+                vec![TyKind::Tensor, TyKind::Tensor],
+                TyKind::Tensor,
+            ))
+        }
+        "tensor_set_backend" => {
+            if args.len() != 1 { return Option::None; }
+            let name = args[0].clone();
+            Some(make(
+                "talqor_tensor_set_backend",
+                vec![name],
+                vec![TyKind::String],
+                TyKind::Bool,
+            ))
+        }
+        "tensor_get_backend" => {
+            if !args.is_empty() { return Option::None; }
+            Some(make("talqor_tensor_get_backend", vec![], vec![], TyKind::String))
+        }
+        "tensor_backend_of" => {
+            if args.len() != 1 { return Option::None; }
+            let t = args[0].clone();
+            Some(make(
+                "talqor_tensor_backend_of",
+                vec![t],
+                vec![TyKind::Tensor],
+                TyKind::String,
+            ))
+        }
+        "tensor_to_device" => {
+            if args.len() != 2 { return Option::None; }
+            let t = args[0].clone();
+            let device = args[1].clone();
+            Some(make(
+                "talqor_tensor_to_device",
+                vec![t, device],
+                vec![TyKind::Tensor, TyKind::String],
+                TyKind::Tensor,
+            ))
+        }
+        "tensor_device_of" => {
+            if args.len() != 1 { return Option::None; }
+            let t = args[0].clone();
+            Some(make(
+                "talqor_tensor_device_of",
+                vec![t],
+                vec![TyKind::Tensor],
+                TyKind::String,
+            ))
         }
         // --- brook web ---
         "brook_new" => {

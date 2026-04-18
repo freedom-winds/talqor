@@ -1,0 +1,15 @@
+// Talqor 2.0 losses.
+
+export mse_loss, bce_loss, cross_entropy_loss;
+
+def func mse_loss(pred: Dataset.tensor, target: Dataset.tensor) -> Dataset.tensor {
+    return tensor_mse(pred, target);
+}
+
+def func bce_loss(pred: Dataset.tensor, target: Dataset.tensor) -> Dataset.tensor {
+    return tensor_bce(pred, target);
+}
+
+def func cross_entropy_loss(logits: Dataset.tensor, target: Dataset.tensor) -> Dataset.tensor {
+    return tensor_cross_entropy(logits, target);
+}

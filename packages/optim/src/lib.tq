@@ -1,0 +1,222 @@
+// Talqor 2.0 optimizers.
+
+export SGD, Momentum, Adam, AdamW;
+
+def class SGD {
+    let params: Dataset.list;
+    let lr: Number.float64;
+
+    def func _init(params: Dataset.list, lr: Number.float64) {
+        self.params = params;
+        self.lr = lr;
+    }
+
+    def func zero_grad() {
+        let params = self.params;
+        let i = 0;
+        while (i < len(params)) {
+            tensor_zero_grad(params[i]);
+            i = i + 1;
+        }
+        self.params = params;
+    }
+
+    def func step() {
+        let params = self.params;
+        let i = 0;
+        while (i < len(params)) {
+            tensor_sgd_step(params[i], self.lr);
+            i = i + 1;
+        }
+        self.params = params;
+    }
+}
+
+def class Momentum {
+    let params: Dataset.list;
+    let velocity: Dataset.list;
+    let lr: Number.float64;
+    let momentum: Number.float64;
+
+    def func _init(params: Dataset.list, lr: Number.float64, momentum: Number.float64) {
+        let params_local = params;
+        let velocity_local = [];
+        let i = 0;
+        while (i < len(params_local)) {
+            append(velocity_local, tensor_zeros(tensor_shape(params_local[i])));
+            i = i + 1;
+        }
+        self.params = params_local;
+        self.lr = lr;
+        self.momentum = momentum;
+        self.velocity = velocity_local;
+    }
+
+    def func zero_grad() {
+        let params = self.params;
+        let i = 0;
+        while (i < len(params)) {
+            tensor_zero_grad(params[i]);
+            i = i + 1;
+        }
+        self.params = params;
+    }
+
+    def func step() {
+        let params = self.params;
+        let velocity = self.velocity;
+        let i = 0;
+        while (i < len(params)) {
+            tensor_momentum_step(params[i], velocity[i], self.lr, self.momentum);
+            i = i + 1;
+        }
+        self.params = params;
+        self.velocity = velocity;
+    }
+}
+
+def class Adam {
+    let params: Dataset.list;
+    let m: Dataset.list;
+    let v: Dataset.list;
+    let lr: Number.float64;
+    let beta1: Number.float64;
+    let beta2: Number.float64;
+    let eps: Number.float64;
+    let _step: Number.int64;
+
+    def func _init(
+        params: Dataset.list,
+        lr: Number.float64,
+        beta1: Number.float64,
+        beta2: Number.float64,
+        eps: Number.float64
+    ) {
+        let params_local = params;
+        let m_local = [];
+        let v_local = [];
+        let i = 0;
+        while (i < len(params_local)) {
+            append(m_local, tensor_zeros(tensor_shape(params_local[i])));
+            append(v_local, tensor_zeros(tensor_shape(params_local[i])));
+            i = i + 1;
+        }
+        self.params = params_local;
+        self.lr = lr;
+        self.beta1 = beta1;
+        self.beta2 = beta2;
+        self.eps = eps;
+        self._step = 0;
+        self.m = m_local;
+        self.v = v_local;
+    }
+
+    def func zero_grad() {
+        let params = self.params;
+        let i = 0;
+        while (i < len(params)) {
+            tensor_zero_grad(params[i]);
+            i = i + 1;
+        }
+        self.params = params;
+    }
+
+    def func step() {
+        let params = self.params;
+        let m = self.m;
+        let v = self.v;
+        self._step = self._step + 1;
+        let i = 0;
+        while (i < len(params)) {
+            tensor_adam_step(
+                params[i],
+                m[i],
+                v[i],
+                self.lr,
+                self.beta1,
+                self.beta2,
+                self.eps,
+                self._step
+            );
+            i = i + 1;
+        }
+        self.params = params;
+        self.m = m;
+        self.v = v;
+    }
+}
+
+def class AdamW {
+    let params: Dataset.list;
+    let m: Dataset.list;
+    let v: Dataset.list;
+    let lr: Number.float64;
+    let beta1: Number.float64;
+    let beta2: Number.float64;
+    let eps: Number.float64;
+    let weight_decay: Number.float64;
+    let _step: Number.int64;
+
+    def func _init(
+        params: Dataset.list,
+        lr: Number.float64,
+        beta1: Number.float64,
+        beta2: Number.float64,
+        eps: Number.float64,
+        weight_decay: Number.float64
+    ) {
+        let params_local = params;
+        let m_local = [];
+        let v_local = [];
+        let i = 0;
+        while (i < len(params_local)) {
+            append(m_local, tensor_zeros(tensor_shape(params_local[i])));
+            append(v_local, tensor_zeros(tensor_shape(params_local[i])));
+            i = i + 1;
+        }
+        self.params = params_local;
+        self.lr = lr;
+        self.beta1 = beta1;
+        self.beta2 = beta2;
+        self.eps = eps;
+        self.weight_decay = weight_decay;
+        self._step = 0;
+        self.m = m_local;
+        self.v = v_local;
+    }
+
+    def func zero_grad() {
+        let params = self.params;
+        let i = 0;
+        while (i < len(params)) {
+            tensor_zero_grad(params[i]);
+            i = i + 1;
+        }
+        self.params = params;
+    }
+
+    def func step() {
+        let params = self.params;
+        let m = self.m;
+        let v = self.v;
+        self._step = self._step + 1;
+        let i = 0;
+        while (i < len(params)) {
+            tensor_adamw_step(
+                params[i],
+                m[i],
+                v[i],
+                self.lr,
+                self.beta1,
+                self.beta2,
+                self.eps,
+                self.weight_decay,
+                self._step
+            );
+            i = i + 1;
+        }
+        self.params = params;
+        self.m = m;
+        self.v = v;
+    }
+}

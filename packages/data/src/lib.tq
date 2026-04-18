@@ -1,0 +1,93 @@
+// Talqor 2.0 data package.
+
+export Batch, TensorDataset, DataLoader;
+
+def class Batch {
+    let inputs: Dataset.tensor;
+    let targets: Dataset.tensor;
+
+    def func _init(inputs: Dataset.tensor, targets: Dataset.tensor) {
+        self.inputs = inputs;
+        self.targets = targets;
+    }
+
+    def func get_inputs() -> Dataset.tensor {
+        let inputs = self.inputs;
+        self.inputs = inputs;
+        return inputs;
+    }
+
+    def func get_targets() -> Dataset.tensor {
+        let targets = self.targets;
+        self.targets = targets;
+        return targets;
+    }
+}
+
+def class TensorDataset {
+    let inputs: Dataset.tensor;
+    let targets: Dataset.tensor;
+
+    def func _init(inputs: Dataset.tensor, targets: Dataset.tensor) {
+        self.inputs = inputs;
+        self.targets = targets;
+    }
+
+    def func len() -> Number.int64 {
+        let inputs = self.inputs;
+        let n = tensor_shape(inputs)[0];
+        self.inputs = inputs;
+        return n;
+    }
+
+    def func get_range(start: Number.int64, end: Number.int64) -> Batch {
+        let inputs = self.inputs;
+        let targets = self.targets;
+        let x = tensor_slice(inputs, start, end);
+        let y = tensor_slice(targets, start, end);
+        self.inputs = inputs;
+        self.targets = targets;
+        return new Batch(x, y);
+    }
+}
+
+def class DataLoader {
+    let inputs: Dataset.tensor;
+    let targets: Dataset.tensor;
+    let batch_size: Number.int64;
+    let _cursor: Number.int64;
+
+    def func _init(inputs: Dataset.tensor, targets: Dataset.tensor, batch_size: Number.int64) {
+        self.inputs = inputs;
+        self.targets = targets;
+        self.batch_size = batch_size;
+        self._cursor = 0;
+    }
+
+    def func reset() {
+        self._cursor = 0;
+    }
+
+    def func has_next() -> Const.bool {
+        let inputs = self.inputs;
+        let total = tensor_shape(inputs)[0];
+        self.inputs = inputs;
+        return self._cursor < total;
+    }
+
+    def func next() -> Dataset.list {
+        let inputs = self.inputs;
+        let targets = self.targets;
+        let total = tensor_shape(inputs)[0];
+        let end = self._cursor + self.batch_size;
+        if (end > total) {
+            end = total;
+        }
+        let x = tensor_slice(inputs, self._cursor, end);
+        let y = tensor_slice(targets, self._cursor, end);
+        self._cursor = end;
+        self.inputs = inputs;
+        self.targets = targets;
+        return [x, y];
+    }
+}

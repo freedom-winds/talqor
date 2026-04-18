@@ -1,0 +1,41 @@
+{
+  "format": 1,
+  "generated_by": "talqor-cli/0.1.0",
+  "packages": [
+    {
+      "name": "data",
+      "version": "0.1.0",
+      "source": "path+F:\\projects\\talqor\\examples\\phase4_project\\../../packages/data"
+    },
+    {
+      "name": "losses",
+      "version": "0.1.0",
+      "source": "path+F:\\projects\\talqor\\examples\\phase4_project\\../../packages/losses"
+    },
+    {
+      "name": "metrics",
+      "version": "0.1.0",
+      "source": "path+F:\\projects\\talqor\\examples\\phase4_project\\../../packages/metrics"
+    },
+    {
+      "name": "nn",
+      "version": "0.1.0",
+      "source": "path+F:\\projects\\talqor\\examples\\phase4_project\\../../packages/nn"
+    },
+    {
+      "name": "optim",
+      "version": "0.1.0",
+      "source": "path+F:\\projects\\talqor\\examples\\phase4_project\\../../packages/optim"
+    },
+    {
+      "name": "random",
+      "version": "0.1.0",
+      "source": "path+F:\\projects\\talqor\\examples\\phase4_project\\../../packages/random"
+    },
+    {
+      "name": "tensor",
+      "version": "0.1.0",
+      "source": "path+F:\\projects\\talqor\\examples\\phase4_project\\../../packages/tensor"
+    }
+  ]
+}

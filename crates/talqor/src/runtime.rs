@@ -13,6 +13,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 
+#[path = "runtime_tensor.rs"]
+mod runtime_tensor;
+pub use runtime_tensor::*;
+
 // ---------------------------------------------------------------------------
 // Type tags for heterogeneous storage (collections, closures)
 // ---------------------------------------------------------------------------
@@ -31,6 +35,7 @@ pub const TAG_CLOSURE: i64 = 10;
 pub const TAG_ITERATOR: i64 = 11;
 pub const TAG_TASK: i64 = 12;
 pub const TAG_PYOBJECT: i64 = 13;
+pub const TAG_TENSOR: i64 = 14;
 
 // Task status codes — match ADR 0003 and codegen expectations.
 // Exposed to generated code as i64 for a uniform Cranelift signature.
@@ -900,6 +905,7 @@ pub extern "C" fn talqor_write_tagged(tag: i64, data: i64) {
         TAG_TUPLE => talqor_write_tuple(data),
         TAG_DICT => talqor_write_dict(data),
         TAG_VECTOR => talqor_write_vec(data),
+        TAG_TENSOR => talqor_write_tensor(data),
         _ => print!("<unknown>"),
     }
 }
@@ -1083,6 +1089,7 @@ pub extern "C" fn talqor_len(tag: i64, ptr: i64) -> i64 {
         TAG_TUPLE => talqor_tuple_len(ptr),
         TAG_DICT => talqor_dict_len(ptr),
         TAG_VECTOR => talqor_vec_len(ptr),
+        TAG_TENSOR => talqor_tensor_numel(ptr),
         TAG_STRING => talqor_str_len(ptr),
         _ => 0,
     }
@@ -1104,6 +1111,9 @@ pub extern "C" fn talqor_type_of(tag: i64) -> i64 {
         TAG_VECTOR => "Dataset.vector",
         TAG_CLOSURE => "Extended.Function",
         TAG_ITERATOR => "Extended.Iterator",
+        TAG_TASK => "Extended.AsyncTask",
+        TAG_PYOBJECT => "Extended.PyObject",
+        TAG_TENSOR => "Dataset.tensor",
         _ => "unknown",
     };
     let s = Box::new(name.to_string());
@@ -1207,6 +1217,9 @@ pub extern "C" fn talqor_arc_retain(tag: i64, ptr: i64) {
                 obj.ref_count += 1;
             }
         }
+        TAG_TENSOR => {
+            talqor_tensor_retain_internal(ptr);
+        }
         _ => {}
     }
 }
@@ -1299,6 +1312,9 @@ pub extern "C" fn talqor_arc_release(tag: i64, ptr: i64) {
                     unsafe { drop(Box::from_raw(ptr as *mut TalqorPyObject)); }
                 }
             }
+        }
+        TAG_TENSOR => {
+            talqor_tensor_release_internal(ptr);
         }
         // TAG_STRING: strings don't have ref_count; managed separately (leak for v1)
         _ => {}

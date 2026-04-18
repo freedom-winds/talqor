@@ -193,6 +193,7 @@ impl<M: Module> CraneliftCompiler<M> {
             ("talqor_write_tuple",   &[I64], None),
             ("talqor_write_dict",    &[I64], None),
             ("talqor_write_vec",     &[I64], None),
+            ("talqor_write_tensor",  &[I64], None),
             ("talqor_write_space",   &[],    None),
             ("talqor_write_newline", &[],    None),
 
@@ -287,6 +288,60 @@ impl<M: Module> CraneliftCompiler<M> {
             ("talqor_vec_sub",           &[I64, I64], Some(I64)),
             ("talqor_vec_scale",         &[I64, F64], Some(I64)),
             ("talqor_vec_std",           &[I64],      Some(F64)),
+            // Tensor runtime / autograd / backend
+            ("talqor_tensor_from_list",          &[I64, I64], Some(I64)),
+            ("talqor_tensor_from_list_grad",     &[I64, I64, I64], Some(I64)),
+            ("talqor_tensor_zeros",              &[I64], Some(I64)),
+            ("talqor_tensor_ones",               &[I64], Some(I64)),
+            ("talqor_tensor_randn",              &[I64, I64, F64], Some(I64)),
+            ("talqor_tensor_data",               &[I64], Some(I64)),
+            ("talqor_tensor_shape",              &[I64], Some(I64)),
+            ("talqor_tensor_rank",               &[I64], Some(I64)),
+            ("talqor_tensor_numel",              &[I64], Some(I64)),
+            ("talqor_tensor_item",               &[I64], Some(F64)),
+            ("talqor_tensor_reshape",            &[I64, I64], Some(I64)),
+            ("talqor_tensor_view",               &[I64, I64], Some(I64)),
+            ("talqor_tensor_transpose",          &[I64, I64, I64], Some(I64)),
+            ("talqor_tensor_slice",              &[I64, I64, I64], Some(I64)),
+            ("talqor_tensor_broadcast_to",       &[I64, I64], Some(I64)),
+            ("talqor_tensor_contiguous",         &[I64], Some(I64)),
+            ("talqor_tensor_add",                &[I64, I64], Some(I64)),
+            ("talqor_tensor_sub",                &[I64, I64], Some(I64)),
+            ("talqor_tensor_mul",                &[I64, I64], Some(I64)),
+            ("talqor_tensor_div",                &[I64, I64], Some(I64)),
+            ("talqor_tensor_scale",              &[I64, F64], Some(I64)),
+            ("talqor_tensor_matmul",             &[I64, I64], Some(I64)),
+            ("talqor_tensor_mean",               &[I64], Some(I64)),
+            ("talqor_tensor_relu",               &[I64], Some(I64)),
+            ("talqor_tensor_sigmoid",            &[I64], Some(I64)),
+            ("talqor_tensor_softmax",            &[I64], Some(I64)),
+            ("talqor_tensor_gelu",               &[I64], Some(I64)),
+            ("talqor_tensor_conv2d_valid",       &[I64, I64], Some(I64)),
+            ("talqor_tensor_embedding",          &[I64, I64], Some(I64)),
+            ("talqor_tensor_layernorm",          &[I64, I64, I64, F64], Some(I64)),
+            ("talqor_tensor_rmsnorm",            &[I64, I64, F64], Some(I64)),
+            ("talqor_tensor_dropout",            &[I64, F64, I64, I64], Some(I64)),
+            ("talqor_tensor_requires_grad",      &[I64], Some(I64)),
+            ("talqor_tensor_set_requires_grad",  &[I64, I64], None),
+            ("talqor_tensor_parameter",          &[I64], Some(I64)),
+            ("talqor_tensor_module_new",         &[], Some(I64)),
+            ("talqor_tensor_module_add_parameter",&[I64, I64], None),
+            ("talqor_tensor_module_parameters",  &[I64], Some(I64)),
+            ("talqor_tensor_backward",           &[I64], None),
+            ("talqor_tensor_zero_grad",          &[I64], None),
+            ("talqor_tensor_grad",               &[I64], Some(I64)),
+            ("talqor_tensor_sgd_step",           &[I64, F64], None),
+            ("talqor_tensor_momentum_step",      &[I64, I64, F64, F64], None),
+            ("talqor_tensor_adam_step",          &[I64, I64, I64, F64, F64, F64, F64, I64], None),
+            ("talqor_tensor_adamw_step",         &[I64, I64, I64, F64, F64, F64, F64, F64, I64], None),
+            ("talqor_tensor_mse",                &[I64, I64], Some(I64)),
+            ("talqor_tensor_bce",                &[I64, I64], Some(I64)),
+            ("talqor_tensor_cross_entropy",      &[I64, I64], Some(I64)),
+            ("talqor_tensor_set_backend",        &[I64], Some(I64)),
+            ("talqor_tensor_get_backend",        &[], Some(I64)),
+            ("talqor_tensor_backend_of",         &[I64], Some(I64)),
+            ("talqor_tensor_to_device",          &[I64, I64], Some(I64)),
+            ("talqor_tensor_device_of",          &[I64], Some(I64)),
             ("talqor_brook_new",         &[I64],           Some(I64)),
             ("talqor_brook_text",        &[I64, I64, I64], None),
             ("talqor_brook_text_method", &[I64, I64, I64, I64], None),
@@ -702,6 +757,7 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
     jit_builder.symbol("talqor_write_tuple", runtime::talqor_write_tuple as *const u8);
     jit_builder.symbol("talqor_write_dict", runtime::talqor_write_dict as *const u8);
     jit_builder.symbol("talqor_write_vec", runtime::talqor_write_vec as *const u8);
+    jit_builder.symbol("talqor_write_tensor", runtime::talqor_write_tensor as *const u8);
     jit_builder.symbol("talqor_write_space", runtime::talqor_write_space as *const u8);
     jit_builder.symbol("talqor_write_newline", runtime::talqor_write_newline as *const u8);
 
@@ -796,6 +852,59 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
     jit_builder.symbol("talqor_vec_sub", runtime::talqor_vec_sub as *const u8);
     jit_builder.symbol("talqor_vec_scale", runtime::talqor_vec_scale as *const u8);
     jit_builder.symbol("talqor_vec_std", runtime::talqor_vec_std as *const u8);
+    jit_builder.symbol("talqor_tensor_from_list", runtime::talqor_tensor_from_list as *const u8);
+    jit_builder.symbol("talqor_tensor_from_list_grad", runtime::talqor_tensor_from_list_grad as *const u8);
+    jit_builder.symbol("talqor_tensor_zeros", runtime::talqor_tensor_zeros as *const u8);
+    jit_builder.symbol("talqor_tensor_ones", runtime::talqor_tensor_ones as *const u8);
+    jit_builder.symbol("talqor_tensor_randn", runtime::talqor_tensor_randn as *const u8);
+    jit_builder.symbol("talqor_tensor_data", runtime::talqor_tensor_data as *const u8);
+    jit_builder.symbol("talqor_tensor_shape", runtime::talqor_tensor_shape as *const u8);
+    jit_builder.symbol("talqor_tensor_rank", runtime::talqor_tensor_rank as *const u8);
+    jit_builder.symbol("talqor_tensor_numel", runtime::talqor_tensor_numel as *const u8);
+    jit_builder.symbol("talqor_tensor_item", runtime::talqor_tensor_item as *const u8);
+    jit_builder.symbol("talqor_tensor_reshape", runtime::talqor_tensor_reshape as *const u8);
+    jit_builder.symbol("talqor_tensor_view", runtime::talqor_tensor_view as *const u8);
+    jit_builder.symbol("talqor_tensor_transpose", runtime::talqor_tensor_transpose as *const u8);
+    jit_builder.symbol("talqor_tensor_slice", runtime::talqor_tensor_slice as *const u8);
+    jit_builder.symbol("talqor_tensor_broadcast_to", runtime::talqor_tensor_broadcast_to as *const u8);
+    jit_builder.symbol("talqor_tensor_contiguous", runtime::talqor_tensor_contiguous as *const u8);
+    jit_builder.symbol("talqor_tensor_add", runtime::talqor_tensor_add as *const u8);
+    jit_builder.symbol("talqor_tensor_sub", runtime::talqor_tensor_sub as *const u8);
+    jit_builder.symbol("talqor_tensor_mul", runtime::talqor_tensor_mul as *const u8);
+    jit_builder.symbol("talqor_tensor_div", runtime::talqor_tensor_div as *const u8);
+    jit_builder.symbol("talqor_tensor_scale", runtime::talqor_tensor_scale as *const u8);
+    jit_builder.symbol("talqor_tensor_matmul", runtime::talqor_tensor_matmul as *const u8);
+    jit_builder.symbol("talqor_tensor_mean", runtime::talqor_tensor_mean as *const u8);
+    jit_builder.symbol("talqor_tensor_relu", runtime::talqor_tensor_relu as *const u8);
+    jit_builder.symbol("talqor_tensor_sigmoid", runtime::talqor_tensor_sigmoid as *const u8);
+    jit_builder.symbol("talqor_tensor_softmax", runtime::talqor_tensor_softmax as *const u8);
+    jit_builder.symbol("talqor_tensor_gelu", runtime::talqor_tensor_gelu as *const u8);
+    jit_builder.symbol("talqor_tensor_conv2d_valid", runtime::talqor_tensor_conv2d_valid as *const u8);
+    jit_builder.symbol("talqor_tensor_embedding", runtime::talqor_tensor_embedding as *const u8);
+    jit_builder.symbol("talqor_tensor_layernorm", runtime::talqor_tensor_layernorm as *const u8);
+    jit_builder.symbol("talqor_tensor_rmsnorm", runtime::talqor_tensor_rmsnorm as *const u8);
+    jit_builder.symbol("talqor_tensor_dropout", runtime::talqor_tensor_dropout as *const u8);
+    jit_builder.symbol("talqor_tensor_requires_grad", runtime::talqor_tensor_requires_grad as *const u8);
+    jit_builder.symbol("talqor_tensor_set_requires_grad", runtime::talqor_tensor_set_requires_grad as *const u8);
+    jit_builder.symbol("talqor_tensor_parameter", runtime::talqor_tensor_parameter as *const u8);
+    jit_builder.symbol("talqor_tensor_module_new", runtime::talqor_tensor_module_new as *const u8);
+    jit_builder.symbol("talqor_tensor_module_add_parameter", runtime::talqor_tensor_module_add_parameter as *const u8);
+    jit_builder.symbol("talqor_tensor_module_parameters", runtime::talqor_tensor_module_parameters as *const u8);
+    jit_builder.symbol("talqor_tensor_backward", runtime::talqor_tensor_backward as *const u8);
+    jit_builder.symbol("talqor_tensor_zero_grad", runtime::talqor_tensor_zero_grad as *const u8);
+    jit_builder.symbol("talqor_tensor_grad", runtime::talqor_tensor_grad as *const u8);
+    jit_builder.symbol("talqor_tensor_sgd_step", runtime::talqor_tensor_sgd_step as *const u8);
+    jit_builder.symbol("talqor_tensor_momentum_step", runtime::talqor_tensor_momentum_step as *const u8);
+    jit_builder.symbol("talqor_tensor_adam_step", runtime::talqor_tensor_adam_step as *const u8);
+    jit_builder.symbol("talqor_tensor_adamw_step", runtime::talqor_tensor_adamw_step as *const u8);
+    jit_builder.symbol("talqor_tensor_mse", runtime::talqor_tensor_mse as *const u8);
+    jit_builder.symbol("talqor_tensor_bce", runtime::talqor_tensor_bce as *const u8);
+    jit_builder.symbol("talqor_tensor_cross_entropy", runtime::talqor_tensor_cross_entropy as *const u8);
+    jit_builder.symbol("talqor_tensor_set_backend", runtime::talqor_tensor_set_backend as *const u8);
+    jit_builder.symbol("talqor_tensor_get_backend", runtime::talqor_tensor_get_backend as *const u8);
+    jit_builder.symbol("talqor_tensor_backend_of", runtime::talqor_tensor_backend_of as *const u8);
+    jit_builder.symbol("talqor_tensor_to_device", runtime::talqor_tensor_to_device as *const u8);
+    jit_builder.symbol("talqor_tensor_device_of", runtime::talqor_tensor_device_of as *const u8);
     jit_builder.symbol("talqor_brook_new", runtime::talqor_brook_new as *const u8);
     jit_builder.symbol("talqor_brook_text", runtime::talqor_brook_text as *const u8);
     jit_builder.symbol("talqor_brook_text_method", runtime::talqor_brook_text_method as *const u8);
@@ -982,7 +1091,8 @@ fn ty_to_cl(ty: TyKind) -> Type {
         | TyKind::Iterator
         | TyKind::Exception
         | TyKind::Task
-        | TyKind::PyObject => I64,
+        | TyKind::PyObject
+        | TyKind::Tensor => I64,
     }
 }
 
@@ -1423,6 +1533,7 @@ fn emit_arc_cleanup(
             TyKind::Tuple => crate::runtime::TAG_TUPLE,
             TyKind::Dict => crate::runtime::TAG_DICT,
             TyKind::Vector => crate::runtime::TAG_VECTOR,
+            TyKind::Tensor => crate::runtime::TAG_TENSOR,
             TyKind::Closure => crate::runtime::TAG_CLOSURE,
             TyKind::Iterator => crate::runtime::TAG_ITERATOR,
             TyKind::Task => crate::runtime::TAG_TASK,
