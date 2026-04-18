@@ -7,3 +7,5 @@ target/
 *.a
 *.lib
 
+.DS_Store
+compaction.md
