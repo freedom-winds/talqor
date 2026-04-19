@@ -1,0 +1,406 @@
+use std::collections::{HashMap, HashSet};
+
+use crate::ast::{BinaryOp, UnaryOp};
+use crate::mir::{LocalId, MirFunction, MirModule, MirOperand, MirRValue, MirStmt, MirTerminator};
+
+use super::pass::{MirPass, PassContext, PassResult};
+
+#[derive(Debug, Default)]
+pub struct LocalConstCopyPropPass;
+
+impl MirPass for LocalConstCopyPropPass {
+    fn name(&self) -> &'static str {
+        "local_const_copy_prop"
+    }
+
+    fn run(&self, module: &mut MirModule, _ctx: &mut PassContext) -> PassResult {
+        let mut changed = false;
+        for func in &mut module.functions {
+            changed |= propagate_function(func);
+        }
+        if changed {
+            PassResult::changed()
+        } else {
+            PassResult::unchanged()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum KnownValue {
+    ConstInt(i64),
+    ConstFloat(f64),
+    ConstBool(bool),
+    Copy(LocalId),
+}
+
+type ValueEnv = HashMap<LocalId, KnownValue>;
+
+fn propagate_function(func: &mut MirFunction) -> bool {
+    let mut changed = false;
+
+    for block in &mut func.blocks {
+        let mut env = ValueEnv::new();
+
+        for stmt in &mut block.stmts {
+            match stmt {
+                MirStmt::Assign(dst, rvalue) => {
+                    let rewritten = rewrite_rvalue(rvalue, &env);
+                    if &rewritten != rvalue {
+                        *rvalue = rewritten.clone();
+                        changed = true;
+                    }
+
+                    kill_local_and_dependents(&mut env, *dst);
+                    record_known_value(&mut env, *dst, &rewritten);
+                }
+            }
+        }
+
+        if let Some(term) = block.terminator.as_mut() {
+            let rewritten = rewrite_terminator(term, &env);
+            if &rewritten != term {
+                *term = rewritten;
+                changed = true;
+            }
+        }
+    }
+
+    changed
+}
+
+fn rewrite_rvalue(rvalue: &MirRValue, env: &ValueEnv) -> MirRValue {
+    match rvalue {
+        MirRValue::Use(op) => MirRValue::Use(rewrite_operand(op, env)),
+        MirRValue::BinaryOp(op, left, right, ty) => {
+            let left = rewrite_operand(left, env);
+            let right = rewrite_operand(right, env);
+            fold_binary(*op, &left, &right).unwrap_or(MirRValue::BinaryOp(*op, left, right, *ty))
+        }
+        MirRValue::UnaryOp(op, operand, ty) => {
+            let operand = rewrite_operand(operand, env);
+            fold_unary(*op, &operand).unwrap_or(MirRValue::UnaryOp(*op, operand, *ty))
+        }
+        MirRValue::Call { func, args, ret_ty } => MirRValue::Call {
+            func: func.clone(),
+            args: rewrite_operands(args, env),
+            ret_ty: *ret_ty,
+        },
+        MirRValue::RuntimeCall {
+            func,
+            args,
+            arg_types,
+            ret_ty,
+        } => MirRValue::RuntimeCall {
+            func: func.clone(),
+            args: rewrite_operands(args, env),
+            arg_types: arg_types.clone(),
+            ret_ty: *ret_ty,
+        },
+        MirRValue::FuncAddr(name) => MirRValue::FuncAddr(name.clone()),
+        MirRValue::ClosureCall {
+            closure,
+            args,
+            arg_types,
+            ret_ty,
+        } => MirRValue::ClosureCall {
+            closure: rewrite_operand(closure, env),
+            args: rewrite_operands(args, env),
+            arg_types: arg_types.clone(),
+            ret_ty: *ret_ty,
+        },
+        MirRValue::PrintInt(op) => MirRValue::PrintInt(rewrite_operand(op, env)),
+        MirRValue::PrintFloat(op) => MirRValue::PrintFloat(rewrite_operand(op, env)),
+        MirRValue::PrintBool(op) => MirRValue::PrintBool(rewrite_operand(op, env)),
+        MirRValue::PrintStr(op) => MirRValue::PrintStr(rewrite_operand(op, env)),
+        MirRValue::StrFromInt(op) => MirRValue::StrFromInt(rewrite_operand(op, env)),
+        MirRValue::StrFromFloat(op) => MirRValue::StrFromFloat(rewrite_operand(op, env)),
+        MirRValue::StrConcat(left, right) => {
+            MirRValue::StrConcat(rewrite_operand(left, env), rewrite_operand(right, env))
+        }
+        MirRValue::StringLit(text) => MirRValue::StringLit(text.clone()),
+        MirRValue::PowInt(left, right) => {
+            MirRValue::PowInt(rewrite_operand(left, env), rewrite_operand(right, env))
+        }
+        MirRValue::PowFloat(left, right) => {
+            MirRValue::PowFloat(rewrite_operand(left, env), rewrite_operand(right, env))
+        }
+    }
+}
+
+fn rewrite_terminator(term: &MirTerminator, env: &ValueEnv) -> MirTerminator {
+    match term {
+        MirTerminator::Return(op) => MirTerminator::Return(rewrite_operand(op, env)),
+        MirTerminator::ReturnVoid => MirTerminator::ReturnVoid,
+        MirTerminator::Goto(target) => MirTerminator::Goto(*target),
+        MirTerminator::Branch {
+            cond,
+            then_block,
+            else_block,
+        } => MirTerminator::Branch {
+            cond: rewrite_operand(cond, env),
+            then_block: *then_block,
+            else_block: *else_block,
+        },
+    }
+}
+
+fn rewrite_operands(operands: &[MirOperand], env: &ValueEnv) -> Vec<MirOperand> {
+    operands
+        .iter()
+        .map(|operand| rewrite_operand(operand, env))
+        .collect()
+}
+
+fn rewrite_operand(operand: &MirOperand, env: &ValueEnv) -> MirOperand {
+    match operand {
+        MirOperand::Local(local) => resolve_local(*local, env).unwrap_or(MirOperand::Local(*local)),
+        MirOperand::ConstInt(value) => MirOperand::ConstInt(*value),
+        MirOperand::ConstFloat(value) => MirOperand::ConstFloat(*value),
+        MirOperand::ConstBool(value) => MirOperand::ConstBool(*value),
+    }
+}
+
+fn resolve_local(local: LocalId, env: &ValueEnv) -> Option<MirOperand> {
+    let mut current = local;
+    let mut seen = HashSet::new();
+
+    while seen.insert(current) {
+        match env.get(&current).copied() {
+            Some(KnownValue::ConstInt(value)) => return Some(MirOperand::ConstInt(value)),
+            Some(KnownValue::ConstFloat(value)) => return Some(MirOperand::ConstFloat(value)),
+            Some(KnownValue::ConstBool(value)) => return Some(MirOperand::ConstBool(value)),
+            Some(KnownValue::Copy(next)) => current = next,
+            None => {
+                if current == local {
+                    return None;
+                }
+                return Some(MirOperand::Local(current));
+            }
+        }
+    }
+
+    None
+}
+
+fn kill_local_and_dependents(env: &mut ValueEnv, local: LocalId) {
+    let doomed = env
+        .keys()
+        .copied()
+        .filter(|candidate| *candidate == local || depends_on(*candidate, local, env))
+        .collect::<Vec<_>>();
+
+    for doomed_local in doomed {
+        env.remove(&doomed_local);
+    }
+}
+
+fn depends_on(candidate: LocalId, changed: LocalId, env: &ValueEnv) -> bool {
+    let mut current = candidate;
+    let mut seen = HashSet::new();
+
+    while seen.insert(current) {
+        match env.get(&current).copied() {
+            Some(KnownValue::Copy(next)) => {
+                if next == changed {
+                    return true;
+                }
+                current = next;
+            }
+            Some(KnownValue::ConstInt(_))
+            | Some(KnownValue::ConstFloat(_))
+            | Some(KnownValue::ConstBool(_))
+            | None => return false,
+        }
+    }
+
+    false
+}
+
+fn record_known_value(env: &mut ValueEnv, dst: LocalId, rvalue: &MirRValue) {
+    let value = match rvalue {
+        MirRValue::Use(MirOperand::ConstInt(value)) => Some(KnownValue::ConstInt(*value)),
+        MirRValue::Use(MirOperand::ConstFloat(value)) => Some(KnownValue::ConstFloat(*value)),
+        MirRValue::Use(MirOperand::ConstBool(value)) => Some(KnownValue::ConstBool(*value)),
+        MirRValue::Use(MirOperand::Local(src)) if *src != dst => Some(KnownValue::Copy(*src)),
+        _ => None,
+    };
+
+    if let Some(value) = value {
+        env.insert(dst, value);
+    }
+}
+
+fn fold_binary(op: BinaryOp, left: &MirOperand, right: &MirOperand) -> Option<MirRValue> {
+    if let (MirOperand::ConstInt(left), MirOperand::ConstInt(right)) = (left, right) {
+        let folded = match op {
+            BinaryOp::Add => MirOperand::ConstInt(*left + *right),
+            BinaryOp::Sub => MirOperand::ConstInt(*left - *right),
+            BinaryOp::Mul => MirOperand::ConstInt(*left * *right),
+            BinaryOp::Eq | BinaryOp::StrictEq => MirOperand::ConstBool(*left == *right),
+            BinaryOp::Ne => MirOperand::ConstBool(*left != *right),
+            BinaryOp::Lt => MirOperand::ConstBool(*left < *right),
+            BinaryOp::Gt => MirOperand::ConstBool(*left > *right),
+            BinaryOp::Le => MirOperand::ConstBool(*left <= *right),
+            BinaryOp::Ge => MirOperand::ConstBool(*left >= *right),
+            BinaryOp::Div
+            | BinaryOp::Mod
+            | BinaryOp::Pow
+            | BinaryOp::BitAnd
+            | BinaryOp::BitOr
+            | BinaryOp::BitXor
+            | BinaryOp::Shl
+            | BinaryOp::Shr
+            | BinaryOp::And
+            | BinaryOp::Or => return None,
+        };
+        return Some(MirRValue::Use(folded));
+    }
+
+    if let (MirOperand::ConstBool(left), MirOperand::ConstBool(right)) = (left, right) {
+        let folded = match op {
+            BinaryOp::Eq | BinaryOp::StrictEq => MirOperand::ConstBool(*left == *right),
+            BinaryOp::Ne => MirOperand::ConstBool(*left != *right),
+            BinaryOp::Lt => MirOperand::ConstBool((*left as u8) < (*right as u8)),
+            BinaryOp::Gt => MirOperand::ConstBool((*left as u8) > (*right as u8)),
+            BinaryOp::Le => MirOperand::ConstBool((*left as u8) <= (*right as u8)),
+            BinaryOp::Ge => MirOperand::ConstBool((*left as u8) >= (*right as u8)),
+            BinaryOp::Add
+            | BinaryOp::Sub
+            | BinaryOp::Mul
+            | BinaryOp::Div
+            | BinaryOp::Mod
+            | BinaryOp::Pow
+            | BinaryOp::BitAnd
+            | BinaryOp::BitOr
+            | BinaryOp::BitXor
+            | BinaryOp::Shl
+            | BinaryOp::Shr
+            | BinaryOp::And
+            | BinaryOp::Or => return None,
+        };
+        return Some(MirRValue::Use(folded));
+    }
+
+    None
+}
+
+fn fold_unary(op: UnaryOp, operand: &MirOperand) -> Option<MirRValue> {
+    let folded = match (op, operand) {
+        (UnaryOp::Neg, MirOperand::ConstInt(value)) => MirOperand::ConstInt(-value),
+        (UnaryOp::Not, MirOperand::ConstBool(value)) => MirOperand::ConstBool(!value),
+        (UnaryOp::Not, MirOperand::ConstInt(value)) => MirOperand::ConstBool(*value == 0),
+        (UnaryOp::BitNot, MirOperand::ConstInt(value)) => MirOperand::ConstInt(!value),
+        _ => return None,
+    };
+
+    Some(MirRValue::Use(folded))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::hir::ModuleResolutionContext;
+    use crate::mir::MirBuilder;
+
+    use super::*;
+    use crate::mir::opt::{optimize_module, verify_module, OptLevel, OptimizeOptions};
+
+    fn source_to_mir(src: &str) -> MirModule {
+        let (program, diag) = crate::parser::parse(src);
+        assert!(
+            !diag.has_errors(),
+            "parse errors: {}",
+            diag.format(src, "<test>")
+        );
+        let hir = crate::hir::HirLowering::new_with_module_resolution_context(
+            ModuleResolutionContext::new(None),
+        )
+        .lower(&program)
+        .unwrap_or_else(|d| panic!("HIR errors: {}", d.format(src, "<test>")));
+        MirBuilder::lower_module(&hir)
+    }
+
+    fn optimize_source(src: &str) -> MirModule {
+        let mut mir = source_to_mir(src);
+        optimize_module(&mut mir, OptimizeOptions::new(OptLevel::O1))
+            .expect("optimization pipeline failed");
+        verify_module(&mir).expect("optimized MIR is invalid");
+        mir
+    }
+
+    fn main_function(module: &MirModule) -> &MirFunction {
+        module
+            .functions
+            .iter()
+            .find(|func| func.name == "__talqor_main")
+            .expect("missing __talqor_main")
+    }
+
+    #[test]
+    fn const_prop_folds_arithmetic_into_print_operand() {
+        let src = r#"
+            let x = 1 + 2;
+            let y = x * 3;
+            print(y);
+        "#;
+        let mir = optimize_source(src);
+        let has_print_nine = main_function(&mir).blocks.iter().any(|block| {
+            block.stmts.iter().any(|stmt| {
+                matches!(
+                    stmt,
+                    MirStmt::Assign(_, MirRValue::PrintInt(MirOperand::ConstInt(9)))
+                )
+            })
+        });
+        assert!(has_print_nine, "optimized MIR did not fold arithmetic to 9");
+    }
+
+    #[test]
+    fn const_prop_eliminates_nested_copy_chains() {
+        let src = r#"
+            let a = 41;
+            let b = a;
+            let c = b;
+            print(c);
+        "#;
+        let mir = optimize_source(src);
+        let has_print_const = main_function(&mir).blocks.iter().any(|block| {
+            block.stmts.iter().any(|stmt| {
+                matches!(
+                    stmt,
+                    MirStmt::Assign(_, MirRValue::PrintInt(MirOperand::ConstInt(41)))
+                )
+            })
+        });
+        assert!(has_print_const, "optimized MIR did not collapse copy chain");
+    }
+
+    #[test]
+    fn const_prop_turns_compile_time_condition_into_cfg_cleanup() {
+        let src = r#"
+            let flag = true;
+            if (flag) {
+                print(1);
+            } else {
+                print(2);
+            }
+        "#;
+        let before = source_to_mir(src);
+        let before_blocks = main_function(&before).blocks.len();
+        let mir = optimize_source(src);
+        let after_main = main_function(&mir);
+        let has_dead_else_print = after_main.blocks.iter().any(|block| {
+            block.stmts.iter().any(|stmt| {
+                matches!(
+                    stmt,
+                    MirStmt::Assign(_, MirRValue::PrintInt(MirOperand::ConstInt(2)))
+                )
+            })
+        });
+        assert!(
+            !has_dead_else_print,
+            "dead else branch survived optimization"
+        );
+        assert!(after_main.blocks.len() < before_blocks);
+    }
+}

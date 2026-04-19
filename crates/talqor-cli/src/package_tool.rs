@@ -355,6 +355,13 @@ pub fn run_file_with_project_context(path: &Path) -> Result<(), String> {
     talqor::run_file_with_module_context(path, module_context_for_path(path)?)
 }
 
+pub fn run_file_with_project_context_and_options(
+    path: &Path,
+    options: talqor::CompilationOptions,
+) -> Result<(), String> {
+    talqor::run_file_with_module_context_and_options(path, module_context_for_path(path)?, options)
+}
+
 fn current_project_root() -> PathBuf {
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     find_project_root(&cwd).unwrap_or(cwd)

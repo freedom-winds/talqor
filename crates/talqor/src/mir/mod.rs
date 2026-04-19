@@ -3,6 +3,8 @@
 //! Per tech route S4.5, MIR is Talqor's **formal semantic boundary**.
 //! Phase 2: RuntimeCall for objects, collections, closures, iterators, exceptions.
 
+pub mod opt;
+
 use crate::ast::{BinaryOp, UnaryOp};
 use crate::hir::{self, HirExpr, HirExternFunction, HirFunction, HirModule, HirStmt, TyKind};
 use std::collections::HashMap;
@@ -14,7 +16,7 @@ pub type BlockId = u32;
 // MIR nodes
 // ---------------------------------------------------------------------------
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct MirModule {
     pub functions: Vec<MirFunction>,
     /// C ABI extern function declarations (ADR 0001).
@@ -23,7 +25,7 @@ pub struct MirModule {
     pub externs: Vec<HirExternFunction>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MirFunction {
     pub name: String,
     pub sig: MirFuncSig,
@@ -40,32 +42,32 @@ pub struct MirFunction {
     pub moved_locals: std::collections::HashSet<LocalId>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MirFuncSig {
     pub params: Vec<TyKind>,
     pub return_ty: TyKind,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MirLocal {
     pub id: LocalId,
     pub name: String,
     pub ty: TyKind,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MirBlock {
     pub id: BlockId,
     pub stmts: Vec<MirStmt>,
     pub terminator: Option<MirTerminator>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum MirStmt {
     Assign(LocalId, MirRValue),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum MirRValue {
     Use(MirOperand),
     BinaryOp(BinaryOp, MirOperand, MirOperand, TyKind),
@@ -105,7 +107,7 @@ pub enum MirRValue {
     PowFloat(MirOperand, MirOperand),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum MirOperand {
     Local(LocalId),
     ConstInt(i64),
@@ -113,7 +115,7 @@ pub enum MirOperand {
     ConstBool(bool),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum MirTerminator {
     Return(MirOperand),
     ReturnVoid,

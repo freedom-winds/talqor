@@ -27,9 +27,16 @@ fn compile_to_object_llvm_dispatch_with_context(
     source: &str,
     file_path: Option<&Path>,
     module_context: talqor::hir::ModuleResolutionContext,
+    options: talqor::CompilationOptions,
     obj_path: &Path,
 ) -> Result<(), String> {
-    talqor::compile_to_object_llvm_with_module_context(source, file_path, module_context, obj_path)
+    talqor::compile_to_object_llvm_with_module_context_and_options(
+        source,
+        file_path,
+        module_context,
+        options,
+        obj_path,
+    )
 }
 
 #[cfg(not(feature = "llvm"))]
@@ -37,6 +44,7 @@ fn compile_to_object_llvm_dispatch_with_context(
     _source: &str,
     _file_path: Option<&Path>,
     _module_context: talqor::hir::ModuleResolutionContext,
+    _options: talqor::CompilationOptions,
     _obj_path: &Path,
 ) -> Result<(), String> {
     Err("--backend=llvm requires talqor-cli built with --features llvm (ADR 0002)\n".to_string())
@@ -114,6 +122,11 @@ Options for build:
   --backend=<cranelift|llvm>
                             Choose code generator. Default: cranelift.
                             llvm requires talqor built with --features llvm.
+  -O0 | -O1 | -O2           MIR optimization level (run default: O1, build default: O2)
+  --dump-mir                Dump MIR before and after optimization
+  --dump-mir-after-each-pass
+                            Dump MIR before optimization and after every pass
+  --timings                 Print MIR build/optimization timing counters
 
 Options for fmt:
   --check                   Exit non-zero if formatting changes are needed
@@ -129,14 +142,32 @@ Options for doc:
 // ---------------------------------------------------------------------------
 
 fn cmd_run(args: &[String]) {
-    if args.is_empty() {
-        eprintln!("error: no input file specified");
-        eprintln!("usage: talqor run <file.tq>");
-        process::exit(1);
+    let mut options = talqor::CompilationOptions::run_defaults();
+    let mut input_path = None::<PathBuf>;
+
+    for arg in args {
+        if apply_compile_flag(arg, &mut options) {
+            continue;
+        }
+        if arg.starts_with('-') {
+            eprintln!("error: unknown run option '{}'", arg);
+            eprintln!("usage: talqor run <file.tq> [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings]");
+            process::exit(1);
+        }
+        if input_path.is_some() {
+            eprintln!("error: only one input file can be passed to 'talqor run'");
+            process::exit(1);
+        }
+        input_path = Some(PathBuf::from(arg));
     }
 
-    let path = Path::new(&args[0]);
-    if let Err(e) = package_tool::run_file_with_project_context(path) {
+    let Some(input_path) = input_path else {
+        eprintln!("error: no input file specified");
+        eprintln!("usage: talqor run <file.tq> [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings]");
+        process::exit(1);
+    };
+
+    if let Err(e) = package_tool::run_file_with_project_context_and_options(&input_path, options) {
         eprint!("{}", e);
         process::exit(1);
     }
@@ -147,18 +178,20 @@ fn cmd_run(args: &[String]) {
 // ---------------------------------------------------------------------------
 
 fn cmd_build(args: &[String]) {
-    if args.is_empty() {
-        eprintln!("error: no input file specified");
-        eprintln!("usage: talqor build <file.tq> [-o output] [--backend=cranelift|llvm]");
-        process::exit(1);
-    }
-
-    // Pre-pass: extract --backend=<name> (consumed from args) so the
-    // downstream -o parsing only sees positional flags.
-    let mut filtered: Vec<String> = Vec::with_capacity(args.len());
+    let mut options = talqor::CompilationOptions::build_defaults();
     let mut backend = Backend::Cranelift;
-    for a in args {
-        if let Some(value) = a.strip_prefix("--backend=") {
+    let mut input_path = None::<PathBuf>;
+    let mut output_name = None::<String>;
+
+    let mut index = 0usize;
+    while index < args.len() {
+        let arg = &args[index];
+        if apply_compile_flag(arg, &mut options) {
+            index += 1;
+            continue;
+        }
+
+        if let Some(value) = arg.strip_prefix("--backend=") {
             backend = match value {
                 "cranelift" => Backend::Cranelift,
                 "llvm" => Backend::Llvm,
@@ -167,19 +200,42 @@ fn cmd_build(args: &[String]) {
                     process::exit(1);
                 }
             };
-        } else {
-            filtered.push(a.clone());
+            index += 1;
+            continue;
+        }
+
+        match arg.as_str() {
+            "-o" => {
+                let Some(value) = args.get(index + 1) else {
+                    eprintln!("error: -o requires an output path");
+                    process::exit(1);
+                };
+                output_name = Some(value.clone());
+                index += 2;
+            }
+            value if value.starts_with('-') => {
+                eprintln!("error: unknown build option '{}'", value);
+                eprintln!("usage: talqor build <file.tq> [-o output] [--backend=cranelift|llvm] [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings]");
+                process::exit(1);
+            }
+            value => {
+                if input_path.is_some() {
+                    eprintln!("error: only one input file can be passed to 'talqor build'");
+                    process::exit(1);
+                }
+                input_path = Some(PathBuf::from(value));
+                index += 1;
+            }
         }
     }
-    let args = &filtered[..];
 
-    if args.is_empty() {
+    let Some(input_path) = input_path else {
         eprintln!("error: no input file specified");
-        eprintln!("usage: talqor build <file.tq> [-o output] [--backend=cranelift|llvm]");
+        eprintln!("usage: talqor build <file.tq> [-o output] [--backend=cranelift|llvm] [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings]");
         process::exit(1);
-    }
+    };
 
-    let input_path = Path::new(&args[0]);
+    let input_path = input_path.as_path();
     let source = match fs::read_to_string(input_path) {
         Ok(s) => s,
         Err(e) => {
@@ -189,14 +245,12 @@ fn cmd_build(args: &[String]) {
     };
 
     // Parse -o flag
-    let output_name = if args.len() >= 3 && args[1] == "-o" {
-        args[2].clone()
-    } else {
+    let output_name = output_name.unwrap_or_else(|| {
         input_path
             .file_stem()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "a.out".to_string())
-    };
+    });
 
     // Determine platform-specific executable extension
     let exe_path = if cfg!(target_os = "windows") {
@@ -217,10 +271,11 @@ fn cmd_build(args: &[String]) {
     // Step 1: Compile to object file (backend-selected)
     let compile_result = match backend {
         Backend::Cranelift => {
-            talqor::compile_to_object_with_module_context(
+            talqor::compile_to_object_with_module_context_and_options(
                 &source,
                 Some(input_path),
                 module_context.clone(),
+                options,
                 &obj_path,
             )
         }
@@ -228,6 +283,7 @@ fn cmd_build(args: &[String]) {
             &source,
             Some(input_path),
             module_context,
+            options,
             &obj_path,
         ),
     };
@@ -248,6 +304,41 @@ fn cmd_build(args: &[String]) {
     let _ = fs::remove_file(&obj_path);
 
     println!("compiled: {}", exe_path.display());
+}
+
+fn apply_compile_flag(arg: &str, options: &mut talqor::CompilationOptions) -> bool {
+    match arg {
+        "-O0" => {
+            options.optimize.opt_level = talqor::OptLevel::O0;
+            true
+        }
+        "-O1" => {
+            options.optimize.opt_level = talqor::OptLevel::O1;
+            true
+        }
+        "-O2" => {
+            options.optimize.opt_level = talqor::OptLevel::O2;
+            true
+        }
+        "--dump-mir" => {
+            if !options.optimize.dump.after_each_pass {
+                options.optimize.dump = talqor::MirDumpConfig::before_and_after();
+            } else {
+                options.optimize.dump.before_optimization = true;
+                options.optimize.dump.after_optimization = true;
+            }
+            true
+        }
+        "--dump-mir-after-each-pass" => {
+            options.optimize.dump = talqor::MirDumpConfig::with_pass_dumps();
+            true
+        }
+        "--timings" => {
+            options.print_timings = true;
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Find the talqor-rt static library path.
