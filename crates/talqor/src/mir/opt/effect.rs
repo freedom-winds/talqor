@@ -1,0 +1,193 @@
+use crate::runtime;
+
+use crate::mir::{MirOperand, MirRValue};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeEffect {
+    Pure,
+    AllocOnly,
+    RetainRelease,
+    MayRaise,
+    Impure,
+}
+
+pub fn classify_runtime_call(func: &str) -> RuntimeEffect {
+    match func {
+        "talqor_math_sqrt"
+        | "talqor_math_sin"
+        | "talqor_math_cos"
+        | "talqor_math_tan"
+        | "talqor_math_asin"
+        | "talqor_math_acos"
+        | "talqor_math_atan"
+        | "talqor_math_atan2"
+        | "talqor_math_log"
+        | "talqor_math_log10"
+        | "talqor_math_log2"
+        | "talqor_math_exp"
+        | "talqor_math_floor"
+        | "talqor_math_ceil"
+        | "talqor_math_round"
+        | "talqor_math_abs_f64"
+        | "talqor_math_abs_i64"
+        | "talqor_math_min_i64"
+        | "talqor_math_max_i64"
+        | "talqor_math_min_f64"
+        | "talqor_math_max_f64"
+        | "talqor_int_cast"
+        | "talqor_float_cast"
+        | "talqor_str_eq" => RuntimeEffect::Pure,
+
+        "talqor_type_of"
+        | "talqor_str_from_bool"
+        | "talqor_str_upper"
+        | "talqor_str_lower"
+        | "talqor_str_trim"
+        | "talqor_str_replace"
+        | "talqor_str_split"
+        | "talqor_str_lit"
+        | "talqor_obj_new"
+        | "talqor_struct_new"
+        | "talqor_list_new"
+        | "talqor_tuple_new"
+        | "talqor_dict_new"
+        | "talqor_vec_new"
+        | "talqor_closure_new"
+        | "talqor_range"
+        | "talqor_tensor_zeros"
+        | "talqor_tensor_ones"
+        | "talqor_tensor_randn"
+        | "talqor_tensor_from_list"
+        | "talqor_tensor_from_list_grad" => RuntimeEffect::AllocOnly,
+
+        "talqor_arc_retain" | "talqor_arc_release" => RuntimeEffect::RetainRelease,
+
+        "talqor_raise"
+        | "talqor_giveup"
+        | "talqor_json_loads_object"
+        | "talqor_json_loads_array"
+        | "talqor_tensor_rank"
+        | "talqor_tensor_numel"
+        | "talqor_tensor_item"
+        | "talqor_tensor_shape"
+        | "talqor_py_to_int"
+        | "talqor_py_to_float"
+        | "talqor_py_to_str"
+        | "talqor_py_to_bool"
+        | "talqor_py_to_list"
+        | "talqor_py_to_dict" => RuntimeEffect::MayRaise,
+
+        _ if func.starts_with("talqor_io_")
+            || func.starts_with("talqor_json_")
+            || func.starts_with("talqor_py_")
+            || func.starts_with("talqor_task_")
+            || func.starts_with("talqor_timer_")
+            || func.starts_with("talqor_brook_")
+            || func.starts_with("talqor_write_")
+            || func.starts_with("talqor_print_") =>
+        {
+            RuntimeEffect::Impure
+        }
+
+        _ => RuntimeEffect::Impure,
+    }
+}
+
+pub fn try_fold_pure_runtime_call(func: &str, args: &[MirOperand]) -> Option<MirRValue> {
+    if classify_runtime_call(func) != RuntimeEffect::Pure {
+        return None;
+    }
+
+    let folded = match func {
+        "talqor_math_sqrt" => unary_f64(args, f64::sqrt)?,
+        "talqor_math_sin" => unary_f64(args, f64::sin)?,
+        "talqor_math_cos" => unary_f64(args, f64::cos)?,
+        "talqor_math_tan" => unary_f64(args, f64::tan)?,
+        "talqor_math_asin" => unary_f64(args, f64::asin)?,
+        "talqor_math_acos" => unary_f64(args, f64::acos)?,
+        "talqor_math_atan" => unary_f64(args, f64::atan)?,
+        "talqor_math_log" => unary_f64(args, f64::ln)?,
+        "talqor_math_log10" => unary_f64(args, f64::log10)?,
+        "talqor_math_log2" => unary_f64(args, f64::log2)?,
+        "talqor_math_exp" => unary_f64(args, f64::exp)?,
+        "talqor_math_floor" => unary_f64(args, f64::floor)?,
+        "talqor_math_ceil" => unary_f64(args, f64::ceil)?,
+        "talqor_math_round" => unary_f64(args, f64::round)?,
+        "talqor_math_abs_f64" => unary_f64(args, f64::abs)?,
+        "talqor_math_abs_i64" => unary_i64(args, i64::wrapping_abs)?,
+        "talqor_math_min_i64" => binary_i64(args, i64::min)?,
+        "talqor_math_max_i64" => binary_i64(args, i64::max)?,
+        "talqor_math_min_f64" => binary_f64(args, f64::min)?,
+        "talqor_math_max_f64" => binary_f64(args, f64::max)?,
+        "talqor_math_atan2" => binary_f64(args, f64::atan2)?,
+        "talqor_int_cast" => fold_int_cast(args)?,
+        "talqor_float_cast" => fold_float_cast(args)?,
+        _ => return None,
+    };
+
+    Some(MirRValue::Use(folded))
+}
+
+fn unary_i64(args: &[MirOperand], op: fn(i64) -> i64) -> Option<MirOperand> {
+    match args {
+        [MirOperand::ConstInt(value)] => Some(MirOperand::ConstInt(op(*value))),
+        _ => None,
+    }
+}
+
+fn unary_f64(args: &[MirOperand], op: fn(f64) -> f64) -> Option<MirOperand> {
+    match args {
+        [MirOperand::ConstFloat(value)] => Some(MirOperand::ConstFloat(op(*value))),
+        _ => None,
+    }
+}
+
+fn binary_i64(args: &[MirOperand], op: fn(i64, i64) -> i64) -> Option<MirOperand> {
+    match args {
+        [MirOperand::ConstInt(left), MirOperand::ConstInt(right)] => {
+            Some(MirOperand::ConstInt(op(*left, *right)))
+        }
+        _ => None,
+    }
+}
+
+fn binary_f64(args: &[MirOperand], op: fn(f64, f64) -> f64) -> Option<MirOperand> {
+    match args {
+        [MirOperand::ConstFloat(left), MirOperand::ConstFloat(right)] => {
+            Some(MirOperand::ConstFloat(op(*left, *right)))
+        }
+        _ => None,
+    }
+}
+
+fn fold_int_cast(args: &[MirOperand]) -> Option<MirOperand> {
+    match args {
+        [MirOperand::ConstInt(tag), MirOperand::ConstInt(data)] => match *tag {
+            runtime::TAG_INT | runtime::TAG_BOOL => Some(MirOperand::ConstInt(*data)),
+            _ => None,
+        },
+        [MirOperand::ConstInt(tag), MirOperand::ConstFloat(data)] if *tag == runtime::TAG_FLOAT => {
+            Some(MirOperand::ConstInt(*data as i64))
+        }
+        [MirOperand::ConstInt(tag), MirOperand::ConstBool(data)] if *tag == runtime::TAG_BOOL => {
+            Some(MirOperand::ConstInt(if *data { 1 } else { 0 }))
+        }
+        _ => None,
+    }
+}
+
+fn fold_float_cast(args: &[MirOperand]) -> Option<MirOperand> {
+    match args {
+        [MirOperand::ConstInt(tag), MirOperand::ConstInt(data)] => match *tag {
+            runtime::TAG_INT | runtime::TAG_BOOL => Some(MirOperand::ConstFloat(*data as f64)),
+            _ => None,
+        },
+        [MirOperand::ConstInt(tag), MirOperand::ConstFloat(data)] if *tag == runtime::TAG_FLOAT => {
+            Some(MirOperand::ConstFloat(*data))
+        }
+        [MirOperand::ConstInt(tag), MirOperand::ConstBool(data)] if *tag == runtime::TAG_BOOL => {
+            Some(MirOperand::ConstFloat(if *data { 1.0 } else { 0.0 }))
+        }
+        _ => None,
+    }
+}

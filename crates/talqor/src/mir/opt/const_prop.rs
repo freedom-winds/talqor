@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use crate::ast::{BinaryOp, UnaryOp};
 use crate::mir::{LocalId, MirFunction, MirModule, MirOperand, MirRValue, MirStmt, MirTerminator};
 
+use super::effect::try_fold_pure_runtime_call;
 use super::pass::{MirPass, PassContext, PassResult};
 
 #[derive(Debug, Default)]
@@ -91,12 +92,15 @@ fn rewrite_rvalue(rvalue: &MirRValue, env: &ValueEnv) -> MirRValue {
             args,
             arg_types,
             ret_ty,
-        } => MirRValue::RuntimeCall {
-            func: func.clone(),
-            args: rewrite_operands(args, env),
-            arg_types: arg_types.clone(),
-            ret_ty: *ret_ty,
-        },
+        } => {
+            let args = rewrite_operands(args, env);
+            try_fold_pure_runtime_call(func, &args).unwrap_or(MirRValue::RuntimeCall {
+                func: func.clone(),
+                args,
+                arg_types: arg_types.clone(),
+                ret_ty: *ret_ty,
+            })
+        }
         MirRValue::FuncAddr(name) => MirRValue::FuncAddr(name.clone()),
         MirRValue::ClosureCall {
             closure,
@@ -120,10 +124,14 @@ fn rewrite_rvalue(rvalue: &MirRValue, env: &ValueEnv) -> MirRValue {
         }
         MirRValue::StringLit(text) => MirRValue::StringLit(text.clone()),
         MirRValue::PowInt(left, right) => {
-            MirRValue::PowInt(rewrite_operand(left, env), rewrite_operand(right, env))
+            let left = rewrite_operand(left, env);
+            let right = rewrite_operand(right, env);
+            fold_pow_int(&left, &right).unwrap_or(MirRValue::PowInt(left, right))
         }
         MirRValue::PowFloat(left, right) => {
-            MirRValue::PowFloat(rewrite_operand(left, env), rewrite_operand(right, env))
+            let left = rewrite_operand(left, env);
+            let right = rewrite_operand(right, env);
+            fold_pow_float(&left, &right).unwrap_or(MirRValue::PowFloat(left, right))
         }
     }
 }
@@ -288,6 +296,7 @@ fn fold_binary(op: BinaryOp, left: &MirOperand, right: &MirOperand) -> Option<Mi
 fn fold_unary(op: UnaryOp, operand: &MirOperand) -> Option<MirRValue> {
     let folded = match (op, operand) {
         (UnaryOp::Neg, MirOperand::ConstInt(value)) => MirOperand::ConstInt(-value),
+        (UnaryOp::Neg, MirOperand::ConstFloat(value)) => MirOperand::ConstFloat(-value),
         (UnaryOp::Not, MirOperand::ConstBool(value)) => MirOperand::ConstBool(!value),
         (UnaryOp::Not, MirOperand::ConstInt(value)) => MirOperand::ConstBool(*value == 0),
         (UnaryOp::BitNot, MirOperand::ConstInt(value)) => MirOperand::ConstInt(!value),
@@ -295,6 +304,34 @@ fn fold_unary(op: UnaryOp, operand: &MirOperand) -> Option<MirRValue> {
     };
 
     Some(MirRValue::Use(folded))
+}
+
+fn fold_pow_int(left: &MirOperand, right: &MirOperand) -> Option<MirRValue> {
+    match (left, right) {
+        (MirOperand::ConstInt(base), MirOperand::ConstInt(exp)) if *exp >= 0 => {
+            let mut result = 1i64;
+            let mut b = *base;
+            let mut e = *exp;
+            while e > 0 {
+                if e & 1 == 1 {
+                    result = result.wrapping_mul(b);
+                }
+                b = b.wrapping_mul(b);
+                e >>= 1;
+            }
+            Some(MirRValue::Use(MirOperand::ConstInt(result)))
+        }
+        _ => None,
+    }
+}
+
+fn fold_pow_float(left: &MirOperand, right: &MirOperand) -> Option<MirRValue> {
+    match (left, right) {
+        (MirOperand::ConstFloat(base), MirOperand::ConstFloat(exp)) => {
+            Some(MirRValue::Use(MirOperand::ConstFloat(base.powf(*exp))))
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -320,9 +357,9 @@ mod tests {
         MirBuilder::lower_module(&hir)
     }
 
-    fn optimize_source(src: &str) -> MirModule {
+    fn optimize_source(src: &str, level: OptLevel) -> MirModule {
         let mut mir = source_to_mir(src);
-        optimize_module(&mut mir, OptimizeOptions::new(OptLevel::O1))
+        optimize_module(&mut mir, OptimizeOptions::new(level))
             .expect("optimization pipeline failed");
         verify_module(&mir).expect("optimized MIR is invalid");
         mir
@@ -343,7 +380,7 @@ mod tests {
             let y = x * 3;
             print(y);
         "#;
-        let mir = optimize_source(src);
+        let mir = optimize_source(src, OptLevel::O1);
         let has_print_nine = main_function(&mir).blocks.iter().any(|block| {
             block.stmts.iter().any(|stmt| {
                 matches!(
@@ -363,7 +400,7 @@ mod tests {
             let c = b;
             print(c);
         "#;
-        let mir = optimize_source(src);
+        let mir = optimize_source(src, OptLevel::O1);
         let has_print_const = main_function(&mir).blocks.iter().any(|block| {
             block.stmts.iter().any(|stmt| {
                 matches!(
@@ -387,7 +424,7 @@ mod tests {
         "#;
         let before = source_to_mir(src);
         let before_blocks = main_function(&before).blocks.len();
-        let mir = optimize_source(src);
+        let mir = optimize_source(src, OptLevel::O1);
         let after_main = main_function(&mir);
         let has_dead_else_print = after_main.blocks.iter().any(|block| {
             block.stmts.iter().any(|stmt| {
@@ -402,5 +439,51 @@ mod tests {
             "dead else branch survived optimization"
         );
         assert!(after_main.blocks.len() < before_blocks);
+    }
+
+    #[test]
+    fn const_prop_folds_pure_runtime_intrinsics() {
+        let locals = vec![crate::mir::MirLocal {
+            id: 0,
+            name: "_t0".to_string(),
+            ty: crate::hir::TyKind::Int64,
+        }];
+        let mut module = crate::mir::MirModule {
+            functions: vec![crate::mir::MirFunction {
+                name: "__talqor_main".to_string(),
+                sig: crate::mir::MirFuncSig {
+                    params: vec![],
+                    return_ty: crate::hir::TyKind::Int64,
+                },
+                locals,
+                blocks: vec![crate::mir::MirBlock {
+                    id: 0,
+                    stmts: vec![crate::mir::MirStmt::Assign(
+                        0,
+                        crate::mir::MirRValue::RuntimeCall {
+                            func: "talqor_math_abs_i64".to_string(),
+                            args: vec![crate::mir::MirOperand::ConstInt(-5)],
+                            arg_types: vec![crate::hir::TyKind::Int64],
+                            ret_ty: crate::hir::TyKind::Int64,
+                        },
+                    )],
+                    terminator: Some(crate::mir::MirTerminator::Return(
+                        crate::mir::MirOperand::Local(0),
+                    )),
+                }],
+                is_closure_body: false,
+                is_async_resume: false,
+                moved_locals: std::collections::HashSet::new(),
+            }],
+            externs: vec![],
+        };
+
+        optimize_module(&mut module, OptimizeOptions::new(OptLevel::O1))
+            .expect("optimization should succeed");
+        let term = module.functions[0].blocks[0].terminator.clone();
+        assert!(matches!(
+            term,
+            Some(crate::mir::MirTerminator::Return(crate::mir::MirOperand::ConstInt(5)))
+        ));
     }
 }

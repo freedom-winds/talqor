@@ -1,11 +1,25 @@
+mod arc_cleanup;
+mod async_spill;
 mod cfg;
+mod compact_locals;
 mod const_prop;
+mod dce;
+mod effect;
+mod inline;
+mod liveness;
 mod pass;
 mod pipeline;
 mod verify;
 
+pub use arc_cleanup::ArcCleanupPass;
+pub use async_spill::AsyncSpillNarrowingPass;
 pub use cfg::CfgSimplifyPass;
+pub use compact_locals::CompactLocalsPass;
 pub use const_prop::LocalConstCopyPropPass;
+pub use dce::DeadAssignElimPass;
+pub use effect::{classify_runtime_call, RuntimeEffect};
+pub use inline::InlineSmallLeafPass;
+pub use liveness::{analyze_function_liveness, LivenessInfo};
 pub use pass::{MirDumpConfig, MirPass, OptLevel, OptimizeOptions, PassContext, PassResult};
 pub use pipeline::{optimize_module, ModuleStats, OptimizationReport, PassReport};
 pub use verify::{verify_function, verify_module};

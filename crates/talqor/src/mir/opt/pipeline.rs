@@ -3,8 +3,13 @@ use std::time::{Duration, Instant};
 
 use crate::mir::{MirModule, MirOperand, MirRValue, MirStmt, MirTerminator};
 
+use super::arc_cleanup::ArcCleanupPass;
+use super::async_spill::AsyncSpillNarrowingPass;
 use super::cfg::CfgSimplifyPass;
+use super::compact_locals::CompactLocalsPass;
 use super::const_prop::LocalConstCopyPropPass;
+use super::dce::DeadAssignElimPass;
+use super::inline::InlineSmallLeafPass;
 use super::pass::{MirPass, OptLevel, OptimizeOptions, PassContext};
 use super::verify::verify_module;
 
@@ -103,10 +108,27 @@ pub fn optimize_module(
 fn build_pipeline(level: OptLevel) -> Vec<Box<dyn MirPass>> {
     match level {
         OptLevel::O0 => Vec::new(),
-        OptLevel::O1 | OptLevel::O2 => vec![
+        OptLevel::O1 => vec![
             Box::<CfgSimplifyPass>::default(),
             Box::<LocalConstCopyPropPass>::default(),
+            Box::<DeadAssignElimPass>::default(),
             Box::<CfgSimplifyPass>::default(),
+            Box::<ArcCleanupPass>::default(),
+            Box::<AsyncSpillNarrowingPass>::default(),
+            Box::<CompactLocalsPass>::default(),
+        ],
+        OptLevel::O2 => vec![
+            Box::<CfgSimplifyPass>::default(),
+            Box::<LocalConstCopyPropPass>::default(),
+            Box::<DeadAssignElimPass>::default(),
+            Box::<CfgSimplifyPass>::default(),
+            Box::<InlineSmallLeafPass>::default(),
+            Box::<LocalConstCopyPropPass>::default(),
+            Box::<DeadAssignElimPass>::default(),
+            Box::<CfgSimplifyPass>::default(),
+            Box::<ArcCleanupPass>::default(),
+            Box::<AsyncSpillNarrowingPass>::default(),
+            Box::<CompactLocalsPass>::default(),
         ],
     }
 }
@@ -196,7 +218,10 @@ fn render_rvalue(rvalue: &MirRValue) -> String {
             ret_ty
         ),
         MirRValue::RuntimeCall {
-            func, args, ret_ty, ..
+            func,
+            args,
+            ret_ty,
+            ..
         } => format!(
             "rtcall {}({}) -> {:?}",
             func,
@@ -222,26 +247,14 @@ fn render_rvalue(rvalue: &MirRValue) -> String {
         MirRValue::StrFromInt(op) => format!("str_from_int {}", render_operand(op)),
         MirRValue::StrFromFloat(op) => format!("str_from_float {}", render_operand(op)),
         MirRValue::StrConcat(left, right) => {
-            format!(
-                "str_concat {}, {}",
-                render_operand(left),
-                render_operand(right)
-            )
+            format!("str_concat {}, {}", render_operand(left), render_operand(right))
         }
         MirRValue::StringLit(text) => format!("string_lit {:?}", text),
         MirRValue::PowInt(left, right) => {
-            format!(
-                "pow_int {}, {}",
-                render_operand(left),
-                render_operand(right)
-            )
+            format!("pow_int {}, {}", render_operand(left), render_operand(right))
         }
         MirRValue::PowFloat(left, right) => {
-            format!(
-                "pow_float {}, {}",
-                render_operand(left),
-                render_operand(right)
-            )
+            format!("pow_float {}, {}", render_operand(left), render_operand(right))
         }
     }
 }
