@@ -483,7 +483,9 @@ mod tests {
         let term = module.functions[0].blocks[0].terminator.clone();
         assert!(matches!(
             term,
-            Some(crate::mir::MirTerminator::Return(crate::mir::MirOperand::ConstInt(5)))
+            Some(crate::mir::MirTerminator::Return(
+                crate::mir::MirOperand::ConstInt(5)
+            ))
         ));
     }
 }

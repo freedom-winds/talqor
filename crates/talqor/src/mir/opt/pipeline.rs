@@ -1,6 +1,9 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::time::{Duration, Instant};
 
+use crate::ast::BinaryOp;
+use crate::hir::TyKind;
 use crate::mir::{MirModule, MirOperand, MirRValue, MirStmt, MirTerminator};
 
 use super::arc_cleanup::ArcCleanupPass;
@@ -19,6 +22,33 @@ pub struct ModuleStats {
     pub locals: usize,
     pub blocks: usize,
     pub statements: usize,
+    pub loop_headers: usize,
+    pub back_edges: usize,
+    pub runtime_calls: usize,
+    pub iterator_runtime_calls: usize,
+    pub range_runtime_calls: usize,
+    pub induction_var_candidates: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FunctionStats {
+    pub name: String,
+    pub locals: usize,
+    pub blocks: usize,
+    pub statements: usize,
+    pub loop_headers: usize,
+    pub back_edges: usize,
+    pub runtime_calls: usize,
+    pub iterator_runtime_calls: usize,
+    pub range_runtime_calls: usize,
+    pub induction_var_candidates: usize,
+    pub runtime_calls_by_callee: BTreeMap<String, usize>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ModuleDiagnostics {
+    pub totals: ModuleStats,
+    pub functions: Vec<FunctionStats>,
 }
 
 #[derive(Debug, Clone)]
@@ -35,6 +65,8 @@ pub struct OptimizationReport {
     pub opt_level: OptLevel,
     pub before: ModuleStats,
     pub after: ModuleStats,
+    pub before_diagnostics: ModuleDiagnostics,
+    pub after_diagnostics: ModuleDiagnostics,
     pub total_time: Duration,
     pub passes: Vec<PassReport>,
 }
@@ -54,7 +86,8 @@ pub fn optimize_module(
         );
     }
 
-    let before = collect_stats(module);
+    let before_diagnostics = collect_diagnostics(module);
+    let before = before_diagnostics.totals;
     let mut pass_reports = Vec::new();
     let mut ctx = PassContext::new(options.opt_level);
     let pipeline = build_pipeline(options.opt_level);
@@ -96,10 +129,14 @@ pub fn optimize_module(
         );
     }
 
+    let after_diagnostics = collect_diagnostics(module);
+
     Ok(OptimizationReport {
         opt_level: options.opt_level,
         before,
-        after: collect_stats(module),
+        after: after_diagnostics.totals,
+        before_diagnostics,
+        after_diagnostics,
         total_time,
         passes: pass_reports,
     })
@@ -134,22 +171,132 @@ fn build_pipeline(level: OptLevel) -> Vec<Box<dyn MirPass>> {
 }
 
 pub fn collect_stats(module: &MirModule) -> ModuleStats {
-    let functions = module.functions.len();
-    let locals = module.functions.iter().map(|func| func.locals.len()).sum();
-    let blocks = module.functions.iter().map(|func| func.blocks.len()).sum();
-    let statements = module
-        .functions
-        .iter()
-        .flat_map(|func| &func.blocks)
-        .map(|block| block.stmts.len())
-        .sum();
+    collect_diagnostics(module).totals
+}
 
-    ModuleStats {
-        functions,
-        locals,
-        blocks,
-        statements,
+pub fn collect_diagnostics(module: &MirModule) -> ModuleDiagnostics {
+    let mut totals = ModuleStats {
+        functions: module.functions.len(),
+        ..ModuleStats::default()
+    };
+    let mut functions = Vec::with_capacity(module.functions.len());
+
+    for func in &module.functions {
+        let stats = analyze_function(func);
+        totals.locals += stats.locals;
+        totals.blocks += stats.blocks;
+        totals.statements += stats.statements;
+        totals.loop_headers += stats.loop_headers;
+        totals.back_edges += stats.back_edges;
+        totals.runtime_calls += stats.runtime_calls;
+        totals.iterator_runtime_calls += stats.iterator_runtime_calls;
+        totals.range_runtime_calls += stats.range_runtime_calls;
+        totals.induction_var_candidates += stats.induction_var_candidates;
+        functions.push(stats);
     }
+
+    ModuleDiagnostics { totals, functions }
+}
+
+fn analyze_function(func: &crate::mir::MirFunction) -> FunctionStats {
+    let mut runtime_calls_by_callee = BTreeMap::new();
+    let mut back_edge_targets = BTreeSet::new();
+    let mut induction_candidates = BTreeSet::new();
+    let mut statements = 0usize;
+    let mut runtime_calls = 0usize;
+    let mut iterator_runtime_calls = 0usize;
+    let mut range_runtime_calls = 0usize;
+    let mut back_edges = 0usize;
+
+    for block in &func.blocks {
+        statements += block.stmts.len();
+
+        for stmt in &block.stmts {
+            match stmt {
+                MirStmt::Assign(_, MirRValue::RuntimeCall { func, .. }) => {
+                    runtime_calls += 1;
+                    *runtime_calls_by_callee.entry(func.clone()).or_insert(0) += 1;
+                    if is_iterator_runtime_call(func) {
+                        iterator_runtime_calls += 1;
+                    }
+                    if func == "talqor_range" {
+                        range_runtime_calls += 1;
+                    }
+                }
+                MirStmt::Assign(dst, MirRValue::BinaryOp(op, left, right, ty)) => {
+                    if matches!(op, BinaryOp::Add | BinaryOp::Sub)
+                        && matches!(ty, TyKind::Int64 | TyKind::Float64)
+                        && (operand_mentions_local(left, *dst)
+                            || operand_mentions_local(right, *dst))
+                    {
+                        induction_candidates.insert(*dst);
+                    }
+                }
+                MirStmt::Assign(_, _) => {}
+            }
+        }
+
+        if let Some(term) = &block.terminator {
+            match term {
+                MirTerminator::Goto(target) => {
+                    note_back_edge(block.id, *target, &mut back_edges, &mut back_edge_targets);
+                }
+                MirTerminator::Branch {
+                    then_block,
+                    else_block,
+                    ..
+                } => {
+                    note_back_edge(
+                        block.id,
+                        *then_block,
+                        &mut back_edges,
+                        &mut back_edge_targets,
+                    );
+                    note_back_edge(
+                        block.id,
+                        *else_block,
+                        &mut back_edges,
+                        &mut back_edge_targets,
+                    );
+                }
+                MirTerminator::Return(_) | MirTerminator::ReturnVoid => {}
+            }
+        }
+    }
+
+    FunctionStats {
+        name: func.name.clone(),
+        locals: func.locals.len(),
+        blocks: func.blocks.len(),
+        statements,
+        loop_headers: back_edge_targets.len(),
+        back_edges,
+        runtime_calls,
+        iterator_runtime_calls,
+        range_runtime_calls,
+        induction_var_candidates: induction_candidates.len(),
+        runtime_calls_by_callee,
+    }
+}
+
+fn note_back_edge(
+    source: u32,
+    target: u32,
+    back_edges: &mut usize,
+    back_edge_targets: &mut BTreeSet<u32>,
+) {
+    if target <= source {
+        *back_edges += 1;
+        back_edge_targets.insert(target);
+    }
+}
+
+fn operand_mentions_local(operand: &MirOperand, local: u32) -> bool {
+    matches!(operand, MirOperand::Local(id) if *id == local)
+}
+
+fn is_iterator_runtime_call(func: &str) -> bool {
+    func.starts_with("talqor_iter_")
 }
 
 fn dump_module(title: &str, module: &MirModule) {
@@ -218,10 +365,7 @@ fn render_rvalue(rvalue: &MirRValue) -> String {
             ret_ty
         ),
         MirRValue::RuntimeCall {
-            func,
-            args,
-            ret_ty,
-            ..
+            func, args, ret_ty, ..
         } => format!(
             "rtcall {}({}) -> {:?}",
             func,
@@ -247,14 +391,26 @@ fn render_rvalue(rvalue: &MirRValue) -> String {
         MirRValue::StrFromInt(op) => format!("str_from_int {}", render_operand(op)),
         MirRValue::StrFromFloat(op) => format!("str_from_float {}", render_operand(op)),
         MirRValue::StrConcat(left, right) => {
-            format!("str_concat {}, {}", render_operand(left), render_operand(right))
+            format!(
+                "str_concat {}, {}",
+                render_operand(left),
+                render_operand(right)
+            )
         }
         MirRValue::StringLit(text) => format!("string_lit {:?}", text),
         MirRValue::PowInt(left, right) => {
-            format!("pow_int {}, {}", render_operand(left), render_operand(right))
+            format!(
+                "pow_int {}, {}",
+                render_operand(left),
+                render_operand(right)
+            )
         }
         MirRValue::PowFloat(left, right) => {
-            format!("pow_float {}, {}", render_operand(left), render_operand(right))
+            format!(
+                "pow_float {}, {}",
+                render_operand(left),
+                render_operand(right)
+            )
         }
     }
 }

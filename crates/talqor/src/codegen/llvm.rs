@@ -88,11 +88,7 @@ struct Lowering<'ctx, 'a> {
 }
 
 impl<'ctx, 'a> Lowering<'ctx, 'a> {
-    fn new(
-        ctx: &'ctx Context,
-        module: &'a Module<'ctx>,
-        builder: &'a Builder<'ctx>,
-    ) -> Self {
+    fn new(ctx: &'ctx Context, module: &'a Module<'ctx>, builder: &'a Builder<'ctx>) -> Self {
         Self {
             ctx,
             module,
@@ -125,250 +121,546 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
 
         let full: &[(&str, &[RtTy], Option<RtTy>)] = &[
             // Object operations
-            ("talqor_obj_new",        &[RtTy::I64, RtTy::I64],            Some(RtTy::I64)),
-            ("talqor_struct_new",     &[RtTy::I64, RtTy::I64],            Some(RtTy::I64)),
-            ("talqor_obj_get",        &[RtTy::I64, RtTy::I64],            Some(RtTy::I64)),
-            ("talqor_obj_get_f64",    &[RtTy::I64, RtTy::I64],            Some(RtTy::F64)),
-            ("talqor_obj_set",        &[RtTy::I64, RtTy::I64, RtTy::I64], None),
-            ("talqor_obj_set_f64",    &[RtTy::I64, RtTy::I64, RtTy::F64], None),
-            ("talqor_obj_set_tag",    &[RtTy::I64, RtTy::I64, RtTy::I64], None),
-            ("talqor_obj_clone",      &[RtTy::I64],                       Some(RtTy::I64)),
-
+            ("talqor_obj_new", &[RtTy::I64, RtTy::I64], Some(RtTy::I64)),
+            (
+                "talqor_struct_new",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            ("talqor_obj_get", &[RtTy::I64, RtTy::I64], Some(RtTy::I64)),
+            (
+                "talqor_obj_get_f64",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::F64),
+            ),
+            ("talqor_obj_set", &[RtTy::I64, RtTy::I64, RtTy::I64], None),
+            (
+                "talqor_obj_set_f64",
+                &[RtTy::I64, RtTy::I64, RtTy::F64],
+                None,
+            ),
+            (
+                "talqor_obj_set_tag",
+                &[RtTy::I64, RtTy::I64, RtTy::I64],
+                None,
+            ),
+            ("talqor_obj_clone", &[RtTy::I64], Some(RtTy::I64)),
             // List operations
-            ("talqor_list_new",          &[],                                           Some(RtTy::I64)),
-            ("talqor_list_push",         &[RtTy::I64, RtTy::I64, RtTy::I64],            None),
-            ("talqor_list_push_f64",     &[RtTy::I64, RtTy::F64],                       None),
-            ("talqor_list_len",          &[RtTy::I64],                                  Some(RtTy::I64)),
-            ("talqor_list_get_tag",      &[RtTy::I64, RtTy::I64],                       Some(RtTy::I64)),
-            ("talqor_list_get_data",     &[RtTy::I64, RtTy::I64],                       Some(RtTy::I64)),
-            ("talqor_list_get_data_f64", &[RtTy::I64, RtTy::I64],                       Some(RtTy::F64)),
-            ("talqor_list_set",          &[RtTy::I64, RtTy::I64, RtTy::I64, RtTy::I64], None),
-            ("talqor_list_slice",        &[RtTy::I64, RtTy::I64, RtTy::I64],            Some(RtTy::I64)),
-
+            ("talqor_list_new", &[], Some(RtTy::I64)),
+            ("talqor_list_push", &[RtTy::I64, RtTy::I64, RtTy::I64], None),
+            ("talqor_list_push_f64", &[RtTy::I64, RtTy::F64], None),
+            ("talqor_list_len", &[RtTy::I64], Some(RtTy::I64)),
+            (
+                "talqor_list_get_tag",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_list_get_data",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_list_get_data_f64",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::F64),
+            ),
+            (
+                "talqor_list_set",
+                &[RtTy::I64, RtTy::I64, RtTy::I64, RtTy::I64],
+                None,
+            ),
+            (
+                "talqor_list_slice",
+                &[RtTy::I64, RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
             // Tuple operations
-            ("talqor_tuple_new",          &[RtTy::I64],                                  Some(RtTy::I64)),
-            ("talqor_tuple_set",          &[RtTy::I64, RtTy::I64, RtTy::I64, RtTy::I64], None),
-            ("talqor_tuple_set_f64",      &[RtTy::I64, RtTy::I64, RtTy::F64],            None),
-            ("talqor_tuple_get_tag",      &[RtTy::I64, RtTy::I64],                       Some(RtTy::I64)),
-            ("talqor_tuple_get_data",     &[RtTy::I64, RtTy::I64],                       Some(RtTy::I64)),
-            ("talqor_tuple_get_data_f64", &[RtTy::I64, RtTy::I64],                       Some(RtTy::F64)),
-            ("talqor_tuple_len",          &[RtTy::I64],                                  Some(RtTy::I64)),
-
+            ("talqor_tuple_new", &[RtTy::I64], Some(RtTy::I64)),
+            (
+                "talqor_tuple_set",
+                &[RtTy::I64, RtTy::I64, RtTy::I64, RtTy::I64],
+                None,
+            ),
+            (
+                "talqor_tuple_set_f64",
+                &[RtTy::I64, RtTy::I64, RtTy::F64],
+                None,
+            ),
+            (
+                "talqor_tuple_get_tag",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_tuple_get_data",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_tuple_get_data_f64",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::F64),
+            ),
+            ("talqor_tuple_len", &[RtTy::I64], Some(RtTy::I64)),
             // Dict operations
-            ("talqor_dict_new",          &[],                                           Some(RtTy::I64)),
-            ("talqor_dict_set",          &[RtTy::I64, RtTy::I64, RtTy::I64, RtTy::I64], None),
-            ("talqor_dict_set_f64",      &[RtTy::I64, RtTy::I64, RtTy::F64],            None),
-            ("talqor_dict_get_tag",      &[RtTy::I64, RtTy::I64],                       Some(RtTy::I64)),
-            ("talqor_dict_get_data",     &[RtTy::I64, RtTy::I64],                       Some(RtTy::I64)),
-            ("talqor_dict_get_data_f64", &[RtTy::I64, RtTy::I64],                       Some(RtTy::F64)),
-            ("talqor_dict_len",          &[RtTy::I64],                                  Some(RtTy::I64)),
-
+            ("talqor_dict_new", &[], Some(RtTy::I64)),
+            (
+                "talqor_dict_set",
+                &[RtTy::I64, RtTy::I64, RtTy::I64, RtTy::I64],
+                None,
+            ),
+            (
+                "talqor_dict_set_f64",
+                &[RtTy::I64, RtTy::I64, RtTy::F64],
+                None,
+            ),
+            (
+                "talqor_dict_get_tag",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_dict_get_data",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_dict_get_data_f64",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::F64),
+            ),
+            ("talqor_dict_len", &[RtTy::I64], Some(RtTy::I64)),
             // Vector operations
-            ("talqor_vec_new",   &[],                                Some(RtTy::I64)),
-            ("talqor_vec_push",  &[RtTy::I64, RtTy::F64],            None),
-            ("talqor_vec_get",   &[RtTy::I64, RtTy::I64],            Some(RtTy::F64)),
-            ("talqor_vec_set",   &[RtTy::I64, RtTy::I64, RtTy::F64], None),
-            ("talqor_vec_len",   &[RtTy::I64],                       Some(RtTy::I64)),
-
+            ("talqor_vec_new", &[], Some(RtTy::I64)),
+            ("talqor_vec_push", &[RtTy::I64, RtTy::F64], None),
+            ("talqor_vec_get", &[RtTy::I64, RtTy::I64], Some(RtTy::F64)),
+            ("talqor_vec_set", &[RtTy::I64, RtTy::I64, RtTy::F64], None),
+            ("talqor_vec_len", &[RtTy::I64], Some(RtTy::I64)),
             // Closure operations
-            ("talqor_closure_new",         &[RtTy::I64, RtTy::I64],            Some(RtTy::I64)),
-            ("talqor_closure_get_func",    &[RtTy::I64],                       Some(RtTy::I64)),
-            ("talqor_closure_get_env",     &[RtTy::I64, RtTy::I64],            Some(RtTy::I64)),
-            ("talqor_closure_set_env",     &[RtTy::I64, RtTy::I64, RtTy::I64], None),
-            ("talqor_closure_set_env_tag", &[RtTy::I64, RtTy::I64, RtTy::I64], None),
-
+            (
+                "talqor_closure_new",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            ("talqor_closure_get_func", &[RtTy::I64], Some(RtTy::I64)),
+            (
+                "talqor_closure_get_env",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_closure_set_env",
+                &[RtTy::I64, RtTy::I64, RtTy::I64],
+                None,
+            ),
+            (
+                "talqor_closure_set_env_tag",
+                &[RtTy::I64, RtTy::I64, RtTy::I64],
+                None,
+            ),
             // Iterator operations
-            ("talqor_iter_begin",      &[],                                 None),
-            ("talqor_iter_yield",      &[RtTy::I64, RtTy::I64],             None),
-            ("talqor_iter_yield_f64",  &[RtTy::F64],                        None),
-            ("talqor_iter_end",        &[],                                 Some(RtTy::I64)),
-            ("talqor_iter_from_list",  &[RtTy::I64],                        Some(RtTy::I64)),
-            ("talqor_iter_from_range", &[RtTy::I64, RtTy::I64, RtTy::I64],  Some(RtTy::I64)),
-            ("talqor_iter_has_next",   &[RtTy::I64],                        Some(RtTy::I64)),
-            ("talqor_iter_next_tag",   &[RtTy::I64],                        Some(RtTy::I64)),
-            ("talqor_iter_next_data",  &[RtTy::I64],                        Some(RtTy::I64)),
-
+            ("talqor_iter_begin", &[], None),
+            ("talqor_iter_yield", &[RtTy::I64, RtTy::I64], None),
+            ("talqor_iter_yield_f64", &[RtTy::F64], None),
+            ("talqor_iter_end", &[], Some(RtTy::I64)),
+            ("talqor_iter_from_list", &[RtTy::I64], Some(RtTy::I64)),
+            (
+                "talqor_iter_from_range",
+                &[RtTy::I64, RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            ("talqor_iter_has_next", &[RtTy::I64], Some(RtTy::I64)),
+            ("talqor_iter_next_tag", &[RtTy::I64], Some(RtTy::I64)),
+            ("talqor_iter_next_data", &[RtTy::I64], Some(RtTy::I64)),
             // Exception operations
-            ("talqor_raise",           &[RtTy::I64], None),
-            ("talqor_has_exception",   &[],          Some(RtTy::I64)),
-            ("talqor_get_exception",   &[],          Some(RtTy::I64)),
-            ("talqor_clear_exception", &[],          None),
-            ("talqor_giveup",          &[RtTy::I64], None),
-
+            ("talqor_raise", &[RtTy::I64], None),
+            ("talqor_has_exception", &[], Some(RtTy::I64)),
+            ("talqor_get_exception", &[], Some(RtTy::I64)),
+            ("talqor_clear_exception", &[], None),
+            ("talqor_giveup", &[RtTy::I64], None),
             // Print operations (Phase 1 legacy)
-            ("talqor_print_int",   &[RtTy::I64], None),
+            ("talqor_print_int", &[RtTy::I64], None),
             ("talqor_print_float", &[RtTy::F64], None),
-            ("talqor_print_bool",  &[RtTy::I64], None),
-            ("talqor_print_str",   &[RtTy::I64], None),
-
+            ("talqor_print_bool", &[RtTy::I64], None),
+            ("talqor_print_str", &[RtTy::I64], None),
             // Write operations (Phase 2 multi-arg print)
-            ("talqor_write_int",     &[RtTy::I64],            None),
-            ("talqor_write_float",   &[RtTy::F64],            None),
-            ("talqor_write_bool",    &[RtTy::I64],            None),
-            ("talqor_write_str",     &[RtTy::I64],            None),
-            ("talqor_write_obj",     &[RtTy::I64],            None),
-            ("talqor_write_tagged",  &[RtTy::I64, RtTy::I64], None),
-            ("talqor_write_list",    &[RtTy::I64],            None),
-            ("talqor_write_tuple",   &[RtTy::I64],            None),
-            ("talqor_write_dict",    &[RtTy::I64],            None),
-            ("talqor_write_vec",     &[RtTy::I64],            None),
-            ("talqor_write_tensor",  &[RtTy::I64],            None),
-            ("talqor_write_space",   &[],                     None),
-            ("talqor_write_newline", &[],                     None),
-
+            ("talqor_write_int", &[RtTy::I64], None),
+            ("talqor_write_float", &[RtTy::F64], None),
+            ("talqor_write_bool", &[RtTy::I64], None),
+            ("talqor_write_str", &[RtTy::I64], None),
+            ("talqor_write_obj", &[RtTy::I64], None),
+            ("talqor_write_tagged", &[RtTy::I64, RtTy::I64], None),
+            ("talqor_write_list", &[RtTy::I64], None),
+            ("talqor_write_tuple", &[RtTy::I64], None),
+            ("talqor_write_dict", &[RtTy::I64], None),
+            ("talqor_write_vec", &[RtTy::I64], None),
+            ("talqor_write_tensor", &[RtTy::I64], None),
+            ("talqor_write_space", &[], None),
+            ("talqor_write_newline", &[], None),
             // String operations
-            ("talqor_str_from_int",   &[RtTy::I64],            Some(RtTy::I64)),
-            ("talqor_str_from_float", &[RtTy::F64],            Some(RtTy::I64)),
-            ("talqor_str_from_bool",  &[RtTy::I64],            Some(RtTy::I64)),
-            ("talqor_str_concat",     &[RtTy::I64, RtTy::I64], Some(RtTy::I64)),
-            ("talqor_str_lit",        &[RtTy::I64, RtTy::I64], Some(RtTy::I64)),
-            ("talqor_str_eq",         &[RtTy::I64, RtTy::I64], Some(RtTy::I64)),
-            ("talqor_str_len",        &[RtTy::I64],            Some(RtTy::I64)),
-
+            ("talqor_str_from_int", &[RtTy::I64], Some(RtTy::I64)),
+            ("talqor_str_from_float", &[RtTy::F64], Some(RtTy::I64)),
+            ("talqor_str_from_bool", &[RtTy::I64], Some(RtTy::I64)),
+            (
+                "talqor_str_concat",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            ("talqor_str_lit", &[RtTy::I64, RtTy::I64], Some(RtTy::I64)),
+            ("talqor_str_eq", &[RtTy::I64, RtTy::I64], Some(RtTy::I64)),
+            ("talqor_str_len", &[RtTy::I64], Some(RtTy::I64)),
             // Math / builtins
-            ("talqor_pow_int",    &[RtTy::I64, RtTy::I64],            Some(RtTy::I64)),
-            ("talqor_pow_float",  &[RtTy::F64, RtTy::F64],            Some(RtTy::F64)),
-            ("talqor_range",      &[RtTy::I64, RtTy::I64, RtTy::I64], Some(RtTy::I64)),
-            ("talqor_len",        &[RtTy::I64, RtTy::I64],            Some(RtTy::I64)),
-            ("talqor_type_of",    &[RtTy::I64],                       Some(RtTy::I64)),
-            ("talqor_int_cast",   &[RtTy::I64, RtTy::I64],            Some(RtTy::I64)),
-            ("talqor_float_cast", &[RtTy::I64, RtTy::I64],            Some(RtTy::F64)),
-            ("talqor_append",     &[RtTy::I64, RtTy::I64, RtTy::I64], None),
-            ("talqor_arc_retain",  &[RtTy::I64, RtTy::I64], None),
+            ("talqor_pow_int", &[RtTy::I64, RtTy::I64], Some(RtTy::I64)),
+            ("talqor_pow_float", &[RtTy::F64, RtTy::F64], Some(RtTy::F64)),
+            (
+                "talqor_range",
+                &[RtTy::I64, RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            ("talqor_len", &[RtTy::I64, RtTy::I64], Some(RtTy::I64)),
+            ("talqor_type_of", &[RtTy::I64], Some(RtTy::I64)),
+            ("talqor_int_cast", &[RtTy::I64, RtTy::I64], Some(RtTy::I64)),
+            (
+                "talqor_float_cast",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::F64),
+            ),
+            ("talqor_append", &[RtTy::I64, RtTy::I64, RtTy::I64], None),
+            ("talqor_arc_retain", &[RtTy::I64, RtTy::I64], None),
             ("talqor_arc_release", &[RtTy::I64, RtTy::I64], None),
-            ("talqor_flush",       &[],                     None),
-
+            ("talqor_flush", &[], None),
             // Stdlib: math
-            ("talqor_math_sqrt",    &[RtTy::F64],            Some(RtTy::F64)),
-            ("talqor_math_sin",     &[RtTy::F64],            Some(RtTy::F64)),
-            ("talqor_math_cos",     &[RtTy::F64],            Some(RtTy::F64)),
-            ("talqor_math_tan",     &[RtTy::F64],            Some(RtTy::F64)),
-            ("talqor_math_asin",    &[RtTy::F64],            Some(RtTy::F64)),
-            ("talqor_math_acos",    &[RtTy::F64],            Some(RtTy::F64)),
-            ("talqor_math_atan",    &[RtTy::F64],            Some(RtTy::F64)),
-            ("talqor_math_atan2",   &[RtTy::F64, RtTy::F64], Some(RtTy::F64)),
-            ("talqor_math_log",     &[RtTy::F64],            Some(RtTy::F64)),
-            ("talqor_math_log10",   &[RtTy::F64],            Some(RtTy::F64)),
-            ("talqor_math_log2",    &[RtTy::F64],            Some(RtTy::F64)),
-            ("talqor_math_exp",     &[RtTy::F64],            Some(RtTy::F64)),
-            ("talqor_math_floor",   &[RtTy::F64],            Some(RtTy::F64)),
-            ("talqor_math_ceil",    &[RtTy::F64],            Some(RtTy::F64)),
-            ("talqor_math_round",   &[RtTy::F64],            Some(RtTy::F64)),
-            ("talqor_math_abs_f64", &[RtTy::F64],            Some(RtTy::F64)),
-            ("talqor_math_abs_i64", &[RtTy::I64],            Some(RtTy::I64)),
-            ("talqor_math_min_i64", &[RtTy::I64, RtTy::I64], Some(RtTy::I64)),
-            ("talqor_math_max_i64", &[RtTy::I64, RtTy::I64], Some(RtTy::I64)),
-            ("talqor_math_min_f64", &[RtTy::F64, RtTy::F64], Some(RtTy::F64)),
-            ("talqor_math_max_f64", &[RtTy::F64, RtTy::F64], Some(RtTy::F64)),
-
+            ("talqor_math_sqrt", &[RtTy::F64], Some(RtTy::F64)),
+            ("talqor_math_sin", &[RtTy::F64], Some(RtTy::F64)),
+            ("talqor_math_cos", &[RtTy::F64], Some(RtTy::F64)),
+            ("talqor_math_tan", &[RtTy::F64], Some(RtTy::F64)),
+            ("talqor_math_asin", &[RtTy::F64], Some(RtTy::F64)),
+            ("talqor_math_acos", &[RtTy::F64], Some(RtTy::F64)),
+            ("talqor_math_atan", &[RtTy::F64], Some(RtTy::F64)),
+            (
+                "talqor_math_atan2",
+                &[RtTy::F64, RtTy::F64],
+                Some(RtTy::F64),
+            ),
+            ("talqor_math_log", &[RtTy::F64], Some(RtTy::F64)),
+            ("talqor_math_log10", &[RtTy::F64], Some(RtTy::F64)),
+            ("talqor_math_log2", &[RtTy::F64], Some(RtTy::F64)),
+            ("talqor_math_exp", &[RtTy::F64], Some(RtTy::F64)),
+            ("talqor_math_floor", &[RtTy::F64], Some(RtTy::F64)),
+            ("talqor_math_ceil", &[RtTy::F64], Some(RtTy::F64)),
+            ("talqor_math_round", &[RtTy::F64], Some(RtTy::F64)),
+            ("talqor_math_abs_f64", &[RtTy::F64], Some(RtTy::F64)),
+            ("talqor_math_abs_i64", &[RtTy::I64], Some(RtTy::I64)),
+            (
+                "talqor_math_min_i64",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_math_max_i64",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_math_min_f64",
+                &[RtTy::F64, RtTy::F64],
+                Some(RtTy::F64),
+            ),
+            (
+                "talqor_math_max_f64",
+                &[RtTy::F64, RtTy::F64],
+                Some(RtTy::F64),
+            ),
             // Stdlib: string
-            ("talqor_str_upper",       &[RtTy::I64],                       Some(RtTy::I64)),
-            ("talqor_str_lower",       &[RtTy::I64],                       Some(RtTy::I64)),
-            ("talqor_str_trim",        &[RtTy::I64],                       Some(RtTy::I64)),
-            ("talqor_str_contains",    &[RtTy::I64, RtTy::I64],            Some(RtTy::I64)),
-            ("talqor_str_starts_with", &[RtTy::I64, RtTy::I64],            Some(RtTy::I64)),
-            ("talqor_str_ends_with",   &[RtTy::I64, RtTy::I64],            Some(RtTy::I64)),
-            ("talqor_str_replace",     &[RtTy::I64, RtTy::I64, RtTy::I64], Some(RtTy::I64)),
-            ("talqor_str_split",       &[RtTy::I64, RtTy::I64],            Some(RtTy::I64)),
-
+            ("talqor_str_upper", &[RtTy::I64], Some(RtTy::I64)),
+            ("talqor_str_lower", &[RtTy::I64], Some(RtTy::I64)),
+            ("talqor_str_trim", &[RtTy::I64], Some(RtTy::I64)),
+            (
+                "talqor_str_contains",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_str_starts_with",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_str_ends_with",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_str_replace",
+                &[RtTy::I64, RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            ("talqor_str_split", &[RtTy::I64, RtTy::I64], Some(RtTy::I64)),
             // Stdlib: io
-            ("talqor_io_read_line",   &[],                     Some(RtTy::I64)),
-            ("talqor_io_read_file",   &[RtTy::I64],            Some(RtTy::I64)),
-            ("talqor_io_write_file",  &[RtTy::I64, RtTy::I64], Some(RtTy::I64)),
-            ("talqor_io_file_exists", &[RtTy::I64],            Some(RtTy::I64)),
-
+            ("talqor_io_read_line", &[], Some(RtTy::I64)),
+            ("talqor_io_read_file", &[RtTy::I64], Some(RtTy::I64)),
+            (
+                "talqor_io_write_file",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            ("talqor_io_file_exists", &[RtTy::I64], Some(RtTy::I64)),
             // Stdlib: json / sys / path / scientific kernels / brook
-            ("talqor_json_loads_object", &[RtTy::I64],            Some(RtTy::I64)),
-            ("talqor_json_loads_array",  &[RtTy::I64],            Some(RtTy::I64)),
-            ("talqor_json_dumps_dict",   &[RtTy::I64],            Some(RtTy::I64)),
-            ("talqor_json_dumps_list",   &[RtTy::I64],            Some(RtTy::I64)),
-            ("talqor_json_pretty_dict",  &[RtTy::I64],            Some(RtTy::I64)),
-            ("talqor_json_pretty_list",  &[RtTy::I64],            Some(RtTy::I64)),
-            ("talqor_sys_arg_count",     &[],                     Some(RtTy::I64)),
-            ("talqor_sys_arg_at",        &[RtTy::I64],            Some(RtTy::I64)),
-            ("talqor_sys_cwd",           &[],                     Some(RtTy::I64)),
-            ("talqor_sys_env",           &[RtTy::I64],            Some(RtTy::I64)),
-            ("talqor_path_join",         &[RtTy::I64, RtTy::I64], Some(RtTy::I64)),
-            ("talqor_path_basename",     &[RtTy::I64],            Some(RtTy::I64)),
-            ("talqor_path_dirname",      &[RtTy::I64],            Some(RtTy::I64)),
-            ("talqor_path_stem",         &[RtTy::I64],            Some(RtTy::I64)),
-            ("talqor_path_extension",    &[RtTy::I64],            Some(RtTy::I64)),
-            ("talqor_path_normalize",    &[RtTy::I64],            Some(RtTy::I64)),
-            ("talqor_time_now_ms",       &[],                     Some(RtTy::I64)),
-            ("talqor_time_now_unix",     &[],                     Some(RtTy::F64)),
-            ("talqor_time_sleep_ms",     &[RtTy::I64],            None),
-            ("talqor_hash_sha1",         &[RtTy::I64],            Some(RtTy::I64)),
-            ("talqor_hash_sha256",       &[RtTy::I64],            Some(RtTy::I64)),
-            ("talqor_vec_from_list",     &[RtTy::I64],            Some(RtTy::I64)),
-            ("talqor_vec_sum",           &[RtTy::I64],            Some(RtTy::F64)),
-            ("talqor_vec_mean",          &[RtTy::I64],            Some(RtTy::F64)),
-            ("talqor_vec_dot",           &[RtTy::I64, RtTy::I64], Some(RtTy::F64)),
-            ("talqor_vec_add",           &[RtTy::I64, RtTy::I64], Some(RtTy::I64)),
-            ("talqor_vec_sub",           &[RtTy::I64, RtTy::I64], Some(RtTy::I64)),
-            ("talqor_vec_scale",         &[RtTy::I64, RtTy::F64], Some(RtTy::I64)),
-            ("talqor_vec_std",           &[RtTy::I64],            Some(RtTy::F64)),
-            ("talqor_tensor_from_list",          &[RtTy::I64, RtTy::I64], Some(RtTy::I64)),
-            ("talqor_tensor_from_list_grad",     &[RtTy::I64, RtTy::I64, RtTy::I64], Some(RtTy::I64)),
-            ("talqor_tensor_zeros",              &[RtTy::I64], Some(RtTy::I64)),
-            ("talqor_tensor_ones",               &[RtTy::I64], Some(RtTy::I64)),
-            ("talqor_tensor_randn",              &[RtTy::I64, RtTy::I64, RtTy::F64], Some(RtTy::I64)),
-            ("talqor_tensor_data",               &[RtTy::I64], Some(RtTy::I64)),
-            ("talqor_tensor_shape",              &[RtTy::I64], Some(RtTy::I64)),
-            ("talqor_tensor_rank",               &[RtTy::I64], Some(RtTy::I64)),
-            ("talqor_tensor_numel",              &[RtTy::I64], Some(RtTy::I64)),
-            ("talqor_tensor_item",               &[RtTy::I64], Some(RtTy::F64)),
-            ("talqor_tensor_reshape",            &[RtTy::I64, RtTy::I64], Some(RtTy::I64)),
-            ("talqor_tensor_view",               &[RtTy::I64, RtTy::I64], Some(RtTy::I64)),
-            ("talqor_tensor_transpose",          &[RtTy::I64, RtTy::I64, RtTy::I64], Some(RtTy::I64)),
-            ("talqor_tensor_slice",              &[RtTy::I64, RtTy::I64, RtTy::I64], Some(RtTy::I64)),
-            ("talqor_tensor_broadcast_to",       &[RtTy::I64, RtTy::I64], Some(RtTy::I64)),
-            ("talqor_tensor_contiguous",         &[RtTy::I64], Some(RtTy::I64)),
-            ("talqor_tensor_add",                &[RtTy::I64, RtTy::I64], Some(RtTy::I64)),
-            ("talqor_tensor_sub",                &[RtTy::I64, RtTy::I64], Some(RtTy::I64)),
-            ("talqor_tensor_mul",                &[RtTy::I64, RtTy::I64], Some(RtTy::I64)),
-            ("talqor_tensor_div",                &[RtTy::I64, RtTy::I64], Some(RtTy::I64)),
-            ("talqor_tensor_scale",              &[RtTy::I64, RtTy::F64], Some(RtTy::I64)),
-            ("talqor_tensor_matmul",             &[RtTy::I64, RtTy::I64], Some(RtTy::I64)),
-            ("talqor_tensor_mean",               &[RtTy::I64], Some(RtTy::I64)),
-            ("talqor_tensor_relu",               &[RtTy::I64], Some(RtTy::I64)),
-            ("talqor_tensor_sigmoid",            &[RtTy::I64], Some(RtTy::I64)),
-            ("talqor_tensor_softmax",            &[RtTy::I64], Some(RtTy::I64)),
-            ("talqor_tensor_gelu",               &[RtTy::I64], Some(RtTy::I64)),
-            ("talqor_tensor_conv2d_valid",       &[RtTy::I64, RtTy::I64], Some(RtTy::I64)),
-            ("talqor_tensor_embedding",          &[RtTy::I64, RtTy::I64], Some(RtTy::I64)),
-            ("talqor_tensor_layernorm",          &[RtTy::I64, RtTy::I64, RtTy::I64, RtTy::F64], Some(RtTy::I64)),
-            ("talqor_tensor_rmsnorm",            &[RtTy::I64, RtTy::I64, RtTy::F64], Some(RtTy::I64)),
-            ("talqor_tensor_dropout",            &[RtTy::I64, RtTy::F64, RtTy::I64, RtTy::I64], Some(RtTy::I64)),
-            ("talqor_tensor_requires_grad",      &[RtTy::I64], Some(RtTy::I64)),
-            ("talqor_tensor_set_requires_grad",  &[RtTy::I64, RtTy::I64], None),
-            ("talqor_tensor_parameter",          &[RtTy::I64], Some(RtTy::I64)),
-            ("talqor_tensor_module_new",         &[], Some(RtTy::I64)),
-            ("talqor_tensor_module_add_parameter",&[RtTy::I64, RtTy::I64], None),
-            ("talqor_tensor_module_parameters",  &[RtTy::I64], Some(RtTy::I64)),
-            ("talqor_tensor_backward",           &[RtTy::I64], None),
-            ("talqor_tensor_zero_grad",          &[RtTy::I64], None),
-            ("talqor_tensor_grad",               &[RtTy::I64], Some(RtTy::I64)),
-            ("talqor_tensor_sgd_step",           &[RtTy::I64, RtTy::F64], None),
-            ("talqor_tensor_momentum_step",      &[RtTy::I64, RtTy::I64, RtTy::F64, RtTy::F64], None),
-            ("talqor_tensor_adam_step",          &[RtTy::I64, RtTy::I64, RtTy::I64, RtTy::F64, RtTy::F64, RtTy::F64, RtTy::F64, RtTy::I64], None),
-            ("talqor_tensor_adamw_step",         &[RtTy::I64, RtTy::I64, RtTy::I64, RtTy::F64, RtTy::F64, RtTy::F64, RtTy::F64, RtTy::F64, RtTy::I64], None),
-            ("talqor_tensor_mse",                &[RtTy::I64, RtTy::I64], Some(RtTy::I64)),
-            ("talqor_tensor_bce",                &[RtTy::I64, RtTy::I64], Some(RtTy::I64)),
-            ("talqor_tensor_cross_entropy",      &[RtTy::I64, RtTy::I64], Some(RtTy::I64)),
-            ("talqor_tensor_set_backend",        &[RtTy::I64], Some(RtTy::I64)),
-            ("talqor_tensor_get_backend",        &[], Some(RtTy::I64)),
-            ("talqor_tensor_backend_of",         &[RtTy::I64], Some(RtTy::I64)),
-            ("talqor_tensor_to_device",          &[RtTy::I64, RtTy::I64], Some(RtTy::I64)),
-            ("talqor_tensor_device_of",          &[RtTy::I64], Some(RtTy::I64)),
-            ("talqor_brook_new",         &[RtTy::I64],                      Some(RtTy::I64)),
-            ("talqor_brook_text",        &[RtTy::I64, RtTy::I64, RtTy::I64], None),
-            ("talqor_brook_text_method", &[RtTy::I64, RtTy::I64, RtTy::I64, RtTy::I64], None),
-            ("talqor_brook_html_method", &[RtTy::I64, RtTy::I64, RtTy::I64, RtTy::I64], None),
-            ("talqor_brook_json_object", &[RtTy::I64, RtTy::I64, RtTy::I64], None),
-            ("talqor_brook_json_object_method", &[RtTy::I64, RtTy::I64, RtTy::I64, RtTy::I64], None),
-            ("talqor_brook_json_array",  &[RtTy::I64, RtTy::I64, RtTy::I64], None),
-            ("talqor_brook_json_array_method", &[RtTy::I64, RtTy::I64, RtTy::I64, RtTy::I64], None),
-            ("talqor_brook_run",         &[RtTy::I64],                      None),
+            ("talqor_json_loads_object", &[RtTy::I64], Some(RtTy::I64)),
+            ("talqor_json_loads_array", &[RtTy::I64], Some(RtTy::I64)),
+            ("talqor_json_dumps_dict", &[RtTy::I64], Some(RtTy::I64)),
+            ("talqor_json_dumps_list", &[RtTy::I64], Some(RtTy::I64)),
+            ("talqor_json_pretty_dict", &[RtTy::I64], Some(RtTy::I64)),
+            ("talqor_json_pretty_list", &[RtTy::I64], Some(RtTy::I64)),
+            ("talqor_sys_arg_count", &[], Some(RtTy::I64)),
+            ("talqor_sys_arg_at", &[RtTy::I64], Some(RtTy::I64)),
+            ("talqor_sys_cwd", &[], Some(RtTy::I64)),
+            ("talqor_sys_env", &[RtTy::I64], Some(RtTy::I64)),
+            ("talqor_path_join", &[RtTy::I64, RtTy::I64], Some(RtTy::I64)),
+            ("talqor_path_basename", &[RtTy::I64], Some(RtTy::I64)),
+            ("talqor_path_dirname", &[RtTy::I64], Some(RtTy::I64)),
+            ("talqor_path_stem", &[RtTy::I64], Some(RtTy::I64)),
+            ("talqor_path_extension", &[RtTy::I64], Some(RtTy::I64)),
+            ("talqor_path_normalize", &[RtTy::I64], Some(RtTy::I64)),
+            ("talqor_time_now_ms", &[], Some(RtTy::I64)),
+            ("talqor_time_now_unix", &[], Some(RtTy::F64)),
+            ("talqor_time_sleep_ms", &[RtTy::I64], None),
+            ("talqor_hash_sha1", &[RtTy::I64], Some(RtTy::I64)),
+            ("talqor_hash_sha256", &[RtTy::I64], Some(RtTy::I64)),
+            ("talqor_vec_from_list", &[RtTy::I64], Some(RtTy::I64)),
+            ("talqor_vec_sum", &[RtTy::I64], Some(RtTy::F64)),
+            ("talqor_vec_mean", &[RtTy::I64], Some(RtTy::F64)),
+            ("talqor_vec_dot", &[RtTy::I64, RtTy::I64], Some(RtTy::F64)),
+            ("talqor_vec_add", &[RtTy::I64, RtTy::I64], Some(RtTy::I64)),
+            ("talqor_vec_sub", &[RtTy::I64, RtTy::I64], Some(RtTy::I64)),
+            ("talqor_vec_scale", &[RtTy::I64, RtTy::F64], Some(RtTy::I64)),
+            ("talqor_vec_std", &[RtTy::I64], Some(RtTy::F64)),
+            (
+                "talqor_tensor_from_list",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_tensor_from_list_grad",
+                &[RtTy::I64, RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            ("talqor_tensor_zeros", &[RtTy::I64], Some(RtTy::I64)),
+            ("talqor_tensor_ones", &[RtTy::I64], Some(RtTy::I64)),
+            (
+                "talqor_tensor_randn",
+                &[RtTy::I64, RtTy::I64, RtTy::F64],
+                Some(RtTy::I64),
+            ),
+            ("talqor_tensor_data", &[RtTy::I64], Some(RtTy::I64)),
+            ("talqor_tensor_shape", &[RtTy::I64], Some(RtTy::I64)),
+            ("talqor_tensor_rank", &[RtTy::I64], Some(RtTy::I64)),
+            ("talqor_tensor_numel", &[RtTy::I64], Some(RtTy::I64)),
+            ("talqor_tensor_item", &[RtTy::I64], Some(RtTy::F64)),
+            (
+                "talqor_tensor_reshape",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_tensor_view",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_tensor_transpose",
+                &[RtTy::I64, RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_tensor_slice",
+                &[RtTy::I64, RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_tensor_broadcast_to",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            ("talqor_tensor_contiguous", &[RtTy::I64], Some(RtTy::I64)),
+            (
+                "talqor_tensor_add",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_tensor_sub",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_tensor_mul",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_tensor_div",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_tensor_scale",
+                &[RtTy::I64, RtTy::F64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_tensor_matmul",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            ("talqor_tensor_mean", &[RtTy::I64], Some(RtTy::I64)),
+            ("talqor_tensor_relu", &[RtTy::I64], Some(RtTy::I64)),
+            ("talqor_tensor_sigmoid", &[RtTy::I64], Some(RtTy::I64)),
+            ("talqor_tensor_softmax", &[RtTy::I64], Some(RtTy::I64)),
+            ("talqor_tensor_gelu", &[RtTy::I64], Some(RtTy::I64)),
+            (
+                "talqor_tensor_conv2d_valid",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_tensor_embedding",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_tensor_layernorm",
+                &[RtTy::I64, RtTy::I64, RtTy::I64, RtTy::F64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_tensor_rmsnorm",
+                &[RtTy::I64, RtTy::I64, RtTy::F64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_tensor_dropout",
+                &[RtTy::I64, RtTy::F64, RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            ("talqor_tensor_requires_grad", &[RtTy::I64], Some(RtTy::I64)),
+            (
+                "talqor_tensor_set_requires_grad",
+                &[RtTy::I64, RtTy::I64],
+                None,
+            ),
+            ("talqor_tensor_parameter", &[RtTy::I64], Some(RtTy::I64)),
+            ("talqor_tensor_module_new", &[], Some(RtTy::I64)),
+            (
+                "talqor_tensor_module_add_parameter",
+                &[RtTy::I64, RtTy::I64],
+                None,
+            ),
+            (
+                "talqor_tensor_module_parameters",
+                &[RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            ("talqor_tensor_backward", &[RtTy::I64], None),
+            ("talqor_tensor_zero_grad", &[RtTy::I64], None),
+            ("talqor_tensor_grad", &[RtTy::I64], Some(RtTy::I64)),
+            ("talqor_tensor_sgd_step", &[RtTy::I64, RtTy::F64], None),
+            (
+                "talqor_tensor_momentum_step",
+                &[RtTy::I64, RtTy::I64, RtTy::F64, RtTy::F64],
+                None,
+            ),
+            (
+                "talqor_tensor_adam_step",
+                &[
+                    RtTy::I64,
+                    RtTy::I64,
+                    RtTy::I64,
+                    RtTy::F64,
+                    RtTy::F64,
+                    RtTy::F64,
+                    RtTy::F64,
+                    RtTy::I64,
+                ],
+                None,
+            ),
+            (
+                "talqor_tensor_adamw_step",
+                &[
+                    RtTy::I64,
+                    RtTy::I64,
+                    RtTy::I64,
+                    RtTy::F64,
+                    RtTy::F64,
+                    RtTy::F64,
+                    RtTy::F64,
+                    RtTy::F64,
+                    RtTy::I64,
+                ],
+                None,
+            ),
+            (
+                "talqor_tensor_mse",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_tensor_bce",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_tensor_cross_entropy",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            ("talqor_tensor_set_backend", &[RtTy::I64], Some(RtTy::I64)),
+            ("talqor_tensor_get_backend", &[], Some(RtTy::I64)),
+            ("talqor_tensor_backend_of", &[RtTy::I64], Some(RtTy::I64)),
+            (
+                "talqor_tensor_to_device",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            ("talqor_tensor_device_of", &[RtTy::I64], Some(RtTy::I64)),
+            ("talqor_brook_new", &[RtTy::I64], Some(RtTy::I64)),
+            (
+                "talqor_brook_text",
+                &[RtTy::I64, RtTy::I64, RtTy::I64],
+                None,
+            ),
+            (
+                "talqor_brook_text_method",
+                &[RtTy::I64, RtTy::I64, RtTy::I64, RtTy::I64],
+                None,
+            ),
+            (
+                "talqor_brook_html_method",
+                &[RtTy::I64, RtTy::I64, RtTy::I64, RtTy::I64],
+                None,
+            ),
+            (
+                "talqor_brook_json_object",
+                &[RtTy::I64, RtTy::I64, RtTy::I64],
+                None,
+            ),
+            (
+                "talqor_brook_json_object_method",
+                &[RtTy::I64, RtTy::I64, RtTy::I64, RtTy::I64],
+                None,
+            ),
+            (
+                "talqor_brook_json_array",
+                &[RtTy::I64, RtTy::I64, RtTy::I64],
+                None,
+            ),
+            (
+                "talqor_brook_json_array_method",
+                &[RtTy::I64, RtTy::I64, RtTy::I64, RtTy::I64],
+                None,
+            ),
+            ("talqor_brook_run", &[RtTy::I64], None),
         ];
 
         for (name, params, ret) in full {
@@ -379,30 +671,48 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                 Some(RtTy::F64) => f64t.fn_type(&param_tys, false),
                 None => self.ctx.void_type().fn_type(&param_tys, false),
             };
-            let fn_val = self.module.add_function(name, fn_ty, Some(Linkage::External));
+            let fn_val = self
+                .module
+                .add_function(name, fn_ty, Some(Linkage::External));
             self.runtime_funcs.insert((*name).to_string(), fn_val);
         }
 
         #[cfg(feature = "python")]
         {
             let py_full: &[(&str, &[RtTy], Option<RtTy>)] = &[
-                ("talqor_py_import",     &[RtTy::I64],                      Some(RtTy::I64)),
-                ("talqor_py_call",       &[RtTy::I64, RtTy::I64, RtTy::I64], Some(RtTy::I64)),
-                ("talqor_py_call_func",  &[RtTy::I64, RtTy::I64],            Some(RtTy::I64)),
-                ("talqor_py_getattr",    &[RtTy::I64, RtTy::I64],            Some(RtTy::I64)),
-                ("talqor_py_setattr",    &[RtTy::I64, RtTy::I64, RtTy::I64], Some(RtTy::I64)),
-                ("talqor_py_to_int",     &[RtTy::I64],                       Some(RtTy::I64)),
-                ("talqor_py_to_float",   &[RtTy::I64],                       Some(RtTy::F64)),
-                ("talqor_py_to_str",     &[RtTy::I64],                       Some(RtTy::I64)),
-                ("talqor_py_to_bool",    &[RtTy::I64],                       Some(RtTy::I64)),
-                ("talqor_py_to_list",    &[RtTy::I64],                       Some(RtTy::I64)),
-                ("talqor_py_to_dict",    &[RtTy::I64],                       Some(RtTy::I64)),
-                ("talqor_py_from_int",   &[RtTy::I64],                       Some(RtTy::I64)),
-                ("talqor_py_from_float", &[RtTy::F64],                       Some(RtTy::I64)),
-                ("talqor_py_from_str",   &[RtTy::I64],                       Some(RtTy::I64)),
-                ("talqor_py_from_bool",  &[RtTy::I64],                       Some(RtTy::I64)),
-                ("talqor_py_from_list",  &[RtTy::I64],                       Some(RtTy::I64)),
-                ("talqor_py_from_dict",  &[RtTy::I64],                       Some(RtTy::I64)),
+                ("talqor_py_import", &[RtTy::I64], Some(RtTy::I64)),
+                (
+                    "talqor_py_call",
+                    &[RtTy::I64, RtTy::I64, RtTy::I64],
+                    Some(RtTy::I64),
+                ),
+                (
+                    "talqor_py_call_func",
+                    &[RtTy::I64, RtTy::I64],
+                    Some(RtTy::I64),
+                ),
+                (
+                    "talqor_py_getattr",
+                    &[RtTy::I64, RtTy::I64],
+                    Some(RtTy::I64),
+                ),
+                (
+                    "talqor_py_setattr",
+                    &[RtTy::I64, RtTy::I64, RtTy::I64],
+                    Some(RtTy::I64),
+                ),
+                ("talqor_py_to_int", &[RtTy::I64], Some(RtTy::I64)),
+                ("talqor_py_to_float", &[RtTy::I64], Some(RtTy::F64)),
+                ("talqor_py_to_str", &[RtTy::I64], Some(RtTy::I64)),
+                ("talqor_py_to_bool", &[RtTy::I64], Some(RtTy::I64)),
+                ("talqor_py_to_list", &[RtTy::I64], Some(RtTy::I64)),
+                ("talqor_py_to_dict", &[RtTy::I64], Some(RtTy::I64)),
+                ("talqor_py_from_int", &[RtTy::I64], Some(RtTy::I64)),
+                ("talqor_py_from_float", &[RtTy::F64], Some(RtTy::I64)),
+                ("talqor_py_from_str", &[RtTy::I64], Some(RtTy::I64)),
+                ("talqor_py_from_bool", &[RtTy::I64], Some(RtTy::I64)),
+                ("talqor_py_from_list", &[RtTy::I64], Some(RtTy::I64)),
+                ("talqor_py_from_dict", &[RtTy::I64], Some(RtTy::I64)),
             ];
 
             for (name, params, ret) in py_full {
@@ -413,7 +723,9 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                     Some(RtTy::F64) => f64t.fn_type(&param_tys, false),
                     None => self.ctx.void_type().fn_type(&param_tys, false),
                 };
-                let fn_val = self.module.add_function(name, fn_ty, Some(Linkage::External));
+                let fn_val = self
+                    .module
+                    .add_function(name, fn_ty, Some(Linkage::External));
                 self.runtime_funcs.insert((*name).to_string(), fn_val);
             }
         }
@@ -454,9 +766,7 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
             } else {
                 Linkage::Internal
             };
-            let fn_val = self
-                .module
-                .add_function(&func.name, fn_ty, Some(linkage));
+            let fn_val = self.module.add_function(&func.name, fn_ty, Some(linkage));
             self.user_funcs.insert(func.name.clone(), fn_val);
         }
     }
@@ -626,11 +936,7 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                 .i64_type()
                 .const_int(*v as u64, true)
                 .as_basic_value_enum(),
-            MirOperand::ConstFloat(v) => self
-                .ctx
-                .f64_type()
-                .const_float(*v)
-                .as_basic_value_enum(),
+            MirOperand::ConstFloat(v) => self.ctx.f64_type().const_float(*v).as_basic_value_enum(),
             MirOperand::ConstBool(v) => self
                 .ctx
                 .i64_type()
@@ -684,11 +990,8 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                     .or_else(|| self.runtime_funcs.get(func))
                     .unwrap_or_else(|| panic!("undefined function in llvm codegen: {}", func));
 
-                let arg_tys: Vec<BasicTypeEnum<'ctx>> = fn_val
-                    .get_type()
-                    .get_param_types()
-                    .into_iter()
-                    .collect();
+                let arg_tys: Vec<BasicTypeEnum<'ctx>> =
+                    fn_val.get_type().get_param_types().into_iter().collect();
                 let arg_vals: Vec<BasicMetadataValueEnum<'ctx>> = args
                     .iter()
                     .zip(arg_tys.iter())
@@ -705,9 +1008,9 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                 if *ret_ty == TyKind::Void {
                     self.ctx.i64_type().const_zero().as_basic_value_enum()
                 } else {
-                    site.try_as_basic_value().left().unwrap_or_else(|| {
-                        self.ctx.i64_type().const_zero().as_basic_value_enum()
-                    })
+                    site.try_as_basic_value()
+                        .left()
+                        .unwrap_or_else(|| self.ctx.i64_type().const_zero().as_basic_value_enum())
                 }
             }
 
@@ -717,10 +1020,9 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                 arg_types,
                 ret_ty,
             } => {
-                let fn_val = *self
-                    .runtime_funcs
-                    .get(func)
-                    .unwrap_or_else(|| panic!("undefined runtime function in llvm codegen: {}", func));
+                let fn_val = *self.runtime_funcs.get(func).unwrap_or_else(|| {
+                    panic!("undefined runtime function in llvm codegen: {}", func)
+                });
 
                 let arg_vals: Vec<BasicMetadataValueEnum<'ctx>> = args
                     .iter()
@@ -738,9 +1040,10 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                     .expect("build_call");
                 match ret_ty {
                     TyKind::Void => self.ctx.i64_type().const_zero().as_basic_value_enum(),
-                    _ => site.try_as_basic_value().left().unwrap_or_else(|| {
-                        self.ctx.i64_type().const_zero().as_basic_value_enum()
-                    }),
+                    _ => site
+                        .try_as_basic_value()
+                        .left()
+                        .unwrap_or_else(|| self.ctx.i64_type().const_zero().as_basic_value_enum()),
                 }
             }
 
@@ -810,22 +1113,30 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                 if *ret_ty == TyKind::Void {
                     self.ctx.i64_type().const_zero().as_basic_value_enum()
                 } else {
-                    site.try_as_basic_value().left().unwrap_or_else(|| {
-                        self.ctx.i64_type().const_zero().as_basic_value_enum()
-                    })
+                    site.try_as_basic_value()
+                        .left()
+                        .unwrap_or_else(|| self.ctx.i64_type().const_zero().as_basic_value_enum())
                 }
             }
 
             MirRValue::PowInt(left, right) => {
                 let l = self.load_operand_as(left, allocas, locals, self.ctx.i64_type().into());
                 let r = self.load_operand_as(right, allocas, locals, self.ctx.i64_type().into());
-                self.call_rt("talqor_pow_int", &[basic_to_meta(l), basic_to_meta(r)], false)
+                self.call_rt(
+                    "talqor_pow_int",
+                    &[basic_to_meta(l), basic_to_meta(r)],
+                    false,
+                )
             }
 
             MirRValue::PowFloat(left, right) => {
                 let l = self.load_operand_as(left, allocas, locals, self.ctx.f64_type().into());
                 let r = self.load_operand_as(right, allocas, locals, self.ctx.f64_type().into());
-                self.call_rt("talqor_pow_float", &[basic_to_meta(l), basic_to_meta(r)], false)
+                self.call_rt(
+                    "talqor_pow_float",
+                    &[basic_to_meta(l), basic_to_meta(r)],
+                    false,
+                )
             }
 
             MirRValue::PrintInt(op) => {
@@ -881,10 +1192,7 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                     .builder
                     .build_ptr_to_int(ptr, self.ctx.i64_type(), "str_ptr")
                     .expect("ptr_to_int");
-                let len = self
-                    .ctx
-                    .i64_type()
-                    .const_int(s.len() as u64, false);
+                let len = self.ctx.i64_type().const_int(s.len() as u64, false);
                 self.call_rt(
                     "talqor_str_lit",
                     &[
@@ -916,9 +1224,9 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
         if void {
             self.ctx.i64_type().const_zero().as_basic_value_enum()
         } else {
-            site.try_as_basic_value().left().unwrap_or_else(|| {
-                self.ctx.i64_type().const_zero().as_basic_value_enum()
-            })
+            site.try_as_basic_value()
+                .left()
+                .unwrap_or_else(|| self.ctx.i64_type().const_zero().as_basic_value_enum())
         }
     }
 
@@ -945,22 +1253,14 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                 l.into_float_value()
             } else {
                 self.builder
-                    .build_signed_int_to_float(
-                        l.into_int_value(),
-                        self.ctx.f64_type(),
-                        "itof",
-                    )
+                    .build_signed_int_to_float(l.into_int_value(), self.ctx.f64_type(), "itof")
                     .expect("itof")
             };
             let rf = if r_is_f {
                 r.into_float_value()
             } else {
                 self.builder
-                    .build_signed_int_to_float(
-                        r.into_int_value(),
-                        self.ctx.f64_type(),
-                        "itof",
-                    )
+                    .build_signed_int_to_float(r.into_int_value(), self.ctx.f64_type(), "itof")
                     .expect("itof")
             };
 
@@ -1293,12 +1593,12 @@ fn coerce_basic<'ctx>(
         return val;
     }
     match (actual, expected) {
-        (BasicTypeEnum::IntType(_), BasicTypeEnum::FloatType(ft)) => builder
-            .build_bit_cast(val, ft, "i2f")
-            .expect("bitcast i2f"),
-        (BasicTypeEnum::FloatType(_), BasicTypeEnum::IntType(it)) => builder
-            .build_bit_cast(val, it, "f2i")
-            .expect("bitcast f2i"),
+        (BasicTypeEnum::IntType(_), BasicTypeEnum::FloatType(ft)) => {
+            builder.build_bit_cast(val, ft, "i2f").expect("bitcast i2f")
+        }
+        (BasicTypeEnum::FloatType(_), BasicTypeEnum::IntType(it)) => {
+            builder.build_bit_cast(val, it, "f2i").expect("bitcast f2i")
+        }
         _ => val,
     }
 }
@@ -1318,7 +1618,8 @@ fn emit_object(module: &Module<'_>, output: &Path) -> Result<(), String> {
         .map_err(|e| format!("write llvm ir: {}", e.to_string()))?;
 
     let clang = find_clang().ok_or_else(|| {
-        "cannot find clang for LLVM backend; set LLVM_SYS_180_PREFIX or put clang in PATH".to_string()
+        "cannot find clang for LLVM backend; set LLVM_SYS_180_PREFIX or put clang in PATH"
+            .to_string()
     })?;
 
     let result = Command::new(&clang)

@@ -21,5 +21,8 @@ pub use effect::{classify_runtime_call, RuntimeEffect};
 pub use inline::InlineSmallLeafPass;
 pub use liveness::{analyze_function_liveness, LivenessInfo};
 pub use pass::{MirDumpConfig, MirPass, OptLevel, OptimizeOptions, PassContext, PassResult};
-pub use pipeline::{optimize_module, ModuleStats, OptimizationReport, PassReport};
+pub use pipeline::{
+    collect_diagnostics, optimize_module, FunctionStats, ModuleDiagnostics, ModuleStats,
+    OptimizationReport, PassReport,
+};
 pub use verify::{verify_function, verify_module};

@@ -7,11 +7,11 @@ use crate::common::{DiagnosticBag, Pos, Span};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TokenKind {
     // -- Literals --
-    IntLiteral,       // 42, 0xFF, 0b1010, 42i8, 255u8 …
-    FloatLiteral,     // 3.14, 2.0f32, 1.0f64, 1.234d128 …
-    HighPrecLiteral,  // 1.234h1024, 3.14h4096
-    CharLiteral,      // 'a', '\n'
-    StringLiteral,    // "hello"
+    IntLiteral,      // 42, 0xFF, 0b1010, 42i8, 255u8 …
+    FloatLiteral,    // 3.14, 2.0f32, 1.0f64, 1.234d128 …
+    HighPrecLiteral, // 1.234h1024, 3.14h4096
+    CharLiteral,     // 'a', '\n'
+    StringLiteral,   // "hello"
 
     // -- Identifiers --
     Identifier,
@@ -62,45 +62,45 @@ pub enum TokenKind {
     KwSelf,
 
     // -- Punctuation / operators --
-    Plus,         // +
-    Minus,        // -
-    Star,         // *
-    Slash,        // /
-    Percent,      // %
-    Caret,        // ^  (power)
-    Amp,          // &
-    Pipe,         // |
-    DoubleCaret,  // ^^
-    Tilde,        // ~
-    LtLt,         // <<
-    GtGt,         // >>
-    AmpAmp,       // &&
-    PipePipe,     // ||
-    Bang,         // !
-    Lt,           // <
-    Gt,           // >
+    Plus,        // +
+    Minus,       // -
+    Star,        // *
+    Slash,       // /
+    Percent,     // %
+    Caret,       // ^  (power)
+    Amp,         // &
+    Pipe,        // |
+    DoubleCaret, // ^^
+    Tilde,       // ~
+    LtLt,        // <<
+    GtGt,        // >>
+    AmpAmp,      // &&
+    PipePipe,    // ||
+    Bang,        // !
+    Lt,          // <
+    Gt,          // >
     LtEq,        // <=
     GtEq,        // >=
     EqEq,        // ==
-    BangEq,       // !=
+    BangEq,      // !=
     EqEqEq,      // ===
-    Eq,           // =
-    Arrow,        // ->
-    FatArrow,     // =>
-    Dot,          // .
-    DotDotDot,    // ...
-    Colon,        // :
-    Semicolon,    // ;
-    Comma,        // ,
-    At,           // @
-    Question,     // ?
+    Eq,          // =
+    Arrow,       // ->
+    FatArrow,    // =>
+    Dot,         // .
+    DotDotDot,   // ...
+    Colon,       // :
+    Semicolon,   // ;
+    Comma,       // ,
+    At,          // @
+    Question,    // ?
 
-    LParen,       // (
-    RParen,       // )
-    LBracket,     // [
-    RBracket,     // ]
-    LBrace,       // {
-    RBrace,       // }
+    LParen,   // (
+    RParen,   // )
+    LBracket, // [
+    RBracket, // ]
+    LBrace,   // {
+    RBrace,   // }
 
     // -- Special --
     Eof,
@@ -344,9 +344,7 @@ impl<'src> Lexer<'src> {
     // -- identifier / keyword --
 
     fn lex_identifier_or_keyword(&mut self, start: usize) -> Token {
-        while !self.at_end()
-            && (self.peek().is_ascii_alphanumeric() || self.peek() == b'_')
-        {
+        while !self.at_end() && (self.peek().is_ascii_alphanumeric() || self.peek() == b'_') {
             self.advance();
         }
         let text = self.text_from(start);
@@ -382,9 +380,7 @@ impl<'src> Lexer<'src> {
             if next == b'x' || next == b'X' {
                 self.advance(); // 0
                 self.advance(); // x
-                while !self.at_end()
-                    && (self.peek().is_ascii_hexdigit() || self.peek() == b'_')
-                {
+                while !self.at_end() && (self.peek().is_ascii_hexdigit() || self.peek() == b'_') {
                     self.advance();
                 }
                 self.eat_number_suffix(start);
@@ -500,10 +496,8 @@ impl<'src> Lexer<'src> {
         if self.peek() == b'\'' {
             self.advance();
         } else {
-            self.diagnostics.error(
-                self.span_from(start),
-                "unterminated character literal",
-            );
+            self.diagnostics
+                .error(self.span_from(start), "unterminated character literal");
         }
         Token {
             kind: TokenKind::CharLiteral,
@@ -532,10 +526,8 @@ impl<'src> Lexer<'src> {
         if self.peek() == b'"' {
             self.advance();
         } else {
-            self.diagnostics.error(
-                self.span_from(start),
-                "unterminated string literal",
-            );
+            self.diagnostics
+                .error(self.span_from(start), "unterminated string literal");
         }
         Token {
             kind: TokenKind::StringLiteral,

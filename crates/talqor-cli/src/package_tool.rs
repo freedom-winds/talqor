@@ -50,7 +50,11 @@ pub fn cmd_init(args: &[String]) {
 
     let source_dir = project_root.join("src");
     if let Err(error) = fs::create_dir_all(&source_dir) {
-        eprintln!("init error: cannot create '{}': {}", source_dir.display(), error);
+        eprintln!(
+            "init error: cannot create '{}': {}",
+            source_dir.display(),
+            error
+        );
         process::exit(1);
     }
 
@@ -58,7 +62,11 @@ pub fn cmd_init(args: &[String]) {
     if !main_file.exists() {
         let starter = "print(\"Hello from Talqor 1.1!\");\n";
         if let Err(error) = fs::write(&main_file, starter) {
-            eprintln!("init error: cannot write '{}': {}", main_file.display(), error);
+            eprintln!(
+                "init error: cannot write '{}': {}",
+                main_file.display(),
+                error
+            );
             process::exit(1);
         }
     }
@@ -100,7 +108,10 @@ pub fn cmd_uninstall(args: &[String]) {
         Err(error) => exit_with_error("uninstall", error),
     };
     if !removed {
-        eprintln!("uninstall error: dependency '{}' is not present", package_name);
+        eprintln!(
+            "uninstall error: dependency '{}' is not present",
+            package_name
+        );
         process::exit(1);
     }
 
@@ -139,10 +150,11 @@ pub fn cmd_search(args: &[String]) {
     let project_root = env::current_dir()
         .ok()
         .and_then(|cwd| find_project_root(&cwd));
-    let registry_url = match resolve_search_registry_url(project_root.as_deref(), registry_override.as_deref()) {
-        Ok(url) => url,
-        Err(error) => exit_with_error("search", error),
-    };
+    let registry_url =
+        match resolve_search_registry_url(project_root.as_deref(), registry_override.as_deref()) {
+            Ok(url) => url,
+            Err(error) => exit_with_error("search", error),
+        };
     let client = match RegistryClient::new(&registry_url) {
         Ok(client) => client,
         Err(error) => exit_with_error("search", error),
@@ -161,7 +173,10 @@ pub fn cmd_search(args: &[String]) {
                 return true;
             }
             entry.name.to_ascii_lowercase().contains(&query_lower)
-                || entry.description.to_ascii_lowercase().contains(&query_lower)
+                || entry
+                    .description
+                    .to_ascii_lowercase()
+                    .contains(&query_lower)
         })
         .collect::<Vec<_>>();
     matches.sort_by(|left, right| left.name.cmp(&right.name));
@@ -175,7 +190,10 @@ pub fn cmd_search(args: &[String]) {
         if entry.description.trim().is_empty() {
             println!("{} {}", entry.name, entry.latest_version);
         } else {
-            println!("{} {} - {}", entry.name, entry.latest_version, entry.description);
+            println!(
+                "{} {} - {}",
+                entry.name, entry.latest_version, entry.description
+            );
         }
     }
 }
@@ -203,7 +221,10 @@ pub fn cmd_publish(args: &[String]) {
         Err(error) => exit_with_error("publish", error),
     };
     if !manifest.package.publish {
-        eprintln!("publish error: package '{}' is marked publish = false", manifest.package.name);
+        eprintln!(
+            "publish error: package '{}' is marked publish = false",
+            manifest.package.name
+        );
         process::exit(1);
     }
 
@@ -218,7 +239,11 @@ pub fn cmd_publish(args: &[String]) {
         manifest.package.name, manifest.package.version
     ));
     if let Err(error) = fs::write(&temp_archive, &bundle) {
-        eprintln!("publish error: cannot write '{}': {}", temp_archive.display(), error);
+        eprintln!(
+            "publish error: cannot write '{}': {}",
+            temp_archive.display(),
+            error
+        );
         process::exit(1);
     }
 
@@ -324,7 +349,10 @@ pub fn cmd_registry(args: &[String]) {
                 if entry.description.trim().is_empty() {
                     println!("{} {}", entry.name, entry.latest_version);
                 } else {
-                    println!("{} {} - {}", entry.name, entry.latest_version, entry.description);
+                    println!(
+                        "{} {} - {}",
+                        entry.name, entry.latest_version, entry.description
+                    );
                 }
             }
         }
@@ -431,10 +459,7 @@ fn install_named_dependency(args: &[String], command: &str, success_label: &str)
     println!("{}: {} {}", success_label, package_name, version_req);
 }
 
-fn parse_named_dependency_args(
-    args: &[String],
-    command: &str,
-) -> (String, String, Option<String>) {
+fn parse_named_dependency_args(args: &[String], command: &str) -> (String, String, Option<String>) {
     let mut package_name = String::new();
     let mut version_req = "^0.1".to_string();
     let mut registry_override = None::<String>;
@@ -473,7 +498,14 @@ fn install_project_dependencies(project_root: &Path) -> Result<(), PackageError>
     let mut resolved = HashMap::<String, String>::new();
 
     for (name, spec) in &manifest.dependencies {
-        install_dependency(project_root, &manifest, name, spec, &mut lock, &mut resolved)?;
+        install_dependency(
+            project_root,
+            &manifest,
+            name,
+            spec,
+            &mut lock,
+            &mut resolved,
+        )?;
     }
 
     lock.write_to(&lockfile_path(project_root))?;
@@ -566,14 +598,7 @@ fn install_dependency(
         ),
         DependencySpec::Detailed(detail) => {
             if let Some(path) = &detail.path {
-                install_path_dependency(
-                    project_root,
-                    root_manifest,
-                    name,
-                    path,
-                    lock,
-                    resolved,
-                )
+                install_path_dependency(project_root, root_manifest, name, path, lock, resolved)
             } else {
                 install_registry_dependency(
                     project_root,
@@ -605,7 +630,14 @@ fn install_registry_dependency(
 
     let mut dep_versions = Vec::new();
     for (dep_name, dep_spec) in &dep_manifest.dependencies {
-        let version = install_dependency(project_root, root_manifest, dep_name, dep_spec, lock, resolved)?;
+        let version = install_dependency(
+            project_root,
+            root_manifest,
+            dep_name,
+            dep_spec,
+            lock,
+            resolved,
+        )?;
         dep_versions.push(LockedDependency {
             name: dep_name.clone(),
             version,
@@ -616,7 +648,8 @@ fn install_registry_dependency(
     let bundle = decode_bundle(&archive)?;
     install_bundle_into(project_root, name, &release.version, &bundle)?;
 
-    let mut locked = LockedPackage::new(name, &release.version, format!("registry+{}", registry_url))?;
+    let mut locked =
+        LockedPackage::new(name, &release.version, format!("registry+{}", registry_url))?;
     locked.checksum = Some(release.checksum.clone());
     locked.dependencies = dep_versions;
     lock.add_or_replace(locked)?;
@@ -644,7 +677,14 @@ fn install_path_dependency(
     let manifest = load_project_manifest(&path)?;
     let mut dep_versions = Vec::new();
     for (dep_name, dep_spec) in &manifest.dependencies {
-        let version = install_dependency(project_root, root_manifest, dep_name, dep_spec, lock, resolved)?;
+        let version = install_dependency(
+            project_root,
+            root_manifest,
+            dep_name,
+            dep_spec,
+            lock,
+            resolved,
+        )?;
         dep_versions.push(LockedDependency {
             name: dep_name.clone(),
             version,
@@ -740,20 +780,26 @@ fn register_installed_package_modules(
     let entry_path = install_root.join(&manifest.package.entry);
     let source_root = entry_path
         .parent()
-        .ok_or_else(|| PackageError::InvalidManifest(format!(
-            "'{}' has no source parent directory",
-            entry_path.display()
-        )))?
+        .ok_or_else(|| {
+            PackageError::InvalidManifest(format!(
+                "'{}' has no source parent directory",
+                entry_path.display()
+            ))
+        })?
         .to_path_buf();
 
-    let entry_source = fs::read_to_string(&entry_path)
-        .map_err(|error| PackageError::Io(format!("cannot read '{}': {}", entry_path.display(), error)))?;
+    let entry_source = fs::read_to_string(&entry_path).map_err(|error| {
+        PackageError::Io(format!("cannot read '{}': {}", entry_path.display(), error))
+    })?;
     env.insert_module(
         package.name.clone(),
         ResolvedPackageModule::new(
             entry_source,
             entry_path.display().to_string(),
-            format!("package:{}@{}:{}", package.name, package.version, package.name),
+            format!(
+                "package:{}@{}:{}",
+                package.name, package.version, package.name
+            ),
         )
         .with_base_dir(&source_root),
     );
@@ -810,8 +856,9 @@ fn register_submodules(
             module_key.push_str(component);
         }
 
-        let source = fs::read_to_string(&path)
-            .map_err(|error| PackageError::Io(format!("cannot read '{}': {}", path.display(), error)))?;
+        let source = fs::read_to_string(&path).map_err(|error| {
+            PackageError::Io(format!("cannot read '{}': {}", path.display(), error))
+        })?;
         let base_dir = path.parent().unwrap_or(source_root);
         env.insert_module(
             module_key.clone(),

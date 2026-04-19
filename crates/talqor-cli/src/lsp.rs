@@ -323,9 +323,7 @@ impl ServerState {
 
     fn rename_result(&self, params: &Value) -> Result<Value, String> {
         let (uri, source) = self.document_source(params)?;
-        let position = params
-            .get("position")
-            .ok_or("rename missing position")?;
+        let position = params.get("position").ok_or("rename missing position")?;
         let offset = position_to_offset(source, position)?;
         let Some((name, _span)) = tooling::find_identifier_at(source, offset) else {
             return Ok(Value::Null);
@@ -572,7 +570,7 @@ fn send_message<W: Write>(writer: &mut W, value: Value) -> Result<(), String> {
         payload.as_bytes().len(),
         payload
     )
-        .map_err(|e| format!("cannot write LSP payload: {}", e))?;
+    .map_err(|e| format!("cannot write LSP payload: {}", e))?;
     writer
         .flush()
         .map_err(|e| format!("cannot flush LSP payload: {}", e))

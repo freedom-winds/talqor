@@ -140,7 +140,13 @@ pub fn cmd_import(args: &[String]) {
     }
 
     let data = read_file_or_exit(&input);
-    let metadata = match build_metadata(format, &input, &data, tokenizer_vocab.as_deref(), tokenizer_merges.as_deref()) {
+    let metadata = match build_metadata(
+        format,
+        &input,
+        &data,
+        tokenizer_vocab.as_deref(),
+        tokenizer_merges.as_deref(),
+    ) {
         Ok(meta) => meta,
         Err(error) => {
             eprintln!("import error: {}", error);
@@ -289,13 +295,14 @@ fn build_metadata(
             }))
         }
         ImportFormat::ModelConfig => parse_json_asset(data, "model_config"),
-        ImportFormat::Onnx | ImportFormat::Parquet | ImportFormat::Arrow | ImportFormat::PytorchWeights => {
-            Ok(json!({
-                "mode": "opaque_binary",
-                "note": "binary imported as opaque artifact metadata",
-                "source_file": input.display().to_string()
-            }))
-        }
+        ImportFormat::Onnx
+        | ImportFormat::Parquet
+        | ImportFormat::Arrow
+        | ImportFormat::PytorchWeights => Ok(json!({
+            "mode": "opaque_binary",
+            "note": "binary imported as opaque artifact metadata",
+            "source_file": input.display().to_string()
+        })),
     }
 }
 
@@ -320,10 +327,15 @@ fn json_type_name(value: &Value) -> &'static str {
 }
 
 fn parse_csv_bytes(data: &[u8]) -> Result<Value, String> {
-    let text = std::str::from_utf8(data).map_err(|error| format!("csv is not valid utf-8: {}", error))?;
+    let text =
+        std::str::from_utf8(data).map_err(|error| format!("csv is not valid utf-8: {}", error))?;
     let rows = text
         .lines()
-        .map(|line| line.split(',').map(|cell| cell.trim().to_string()).collect::<Vec<_>>())
+        .map(|line| {
+            line.split(',')
+                .map(|cell| cell.trim().to_string())
+                .collect::<Vec<_>>()
+        })
         .collect::<Vec<_>>();
     let row_count = rows.len();
     let column_count = rows.iter().map(|row| row.len()).max().unwrap_or(0);
@@ -336,7 +348,8 @@ fn parse_csv_bytes(data: &[u8]) -> Result<Value, String> {
 }
 
 fn parse_jsonl_bytes(data: &[u8]) -> Result<Value, String> {
-    let text = std::str::from_utf8(data).map_err(|error| format!("jsonl is not valid utf-8: {}", error))?;
+    let text = std::str::from_utf8(data)
+        .map_err(|error| format!("jsonl is not valid utf-8: {}", error))?;
     let mut parsed = Vec::<Value>::new();
     for (line_index, line) in text.lines().enumerate() {
         if line.trim().is_empty() {
@@ -407,7 +420,12 @@ fn parse_safetensors_bytes(data: &[u8]) -> Result<Value, String> {
         .map_err(|error| format!("safetensors header parse error: {}", error))?;
     let tensor_count = header
         .as_object()
-        .map(|object| object.keys().filter(|key| key.as_str() != "__metadata__").count())
+        .map(|object| {
+            object
+                .keys()
+                .filter(|key| key.as_str() != "__metadata__")
+                .count()
+        })
         .unwrap_or(0);
     Ok(json!({
         "header_len": header_len,
@@ -455,8 +473,8 @@ fn parse_npy_bytes(data: &[u8]) -> Result<NpyParsed, String> {
         .ok_or_else(|| "npy header missing 'descr'".to_string())?;
     let fortran_order = npy_extract_bool_field(header, "fortran_order")
         .ok_or_else(|| "npy header missing 'fortran_order'".to_string())?;
-    let shape = npy_extract_shape_field(header)
-        .ok_or_else(|| "npy header missing 'shape'".to_string())?;
+    let shape =
+        npy_extract_shape_field(header).ok_or_else(|| "npy header missing 'shape'".to_string())?;
     let numel = if shape.is_empty() {
         1usize
     } else {

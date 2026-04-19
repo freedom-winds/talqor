@@ -1,7 +1,9 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::ast::BinaryOp;
-use crate::mir::{BlockId, LocalId, MirFunction, MirModule, MirOperand, MirRValue, MirStmt, MirTerminator};
+use crate::mir::{
+    BlockId, LocalId, MirFunction, MirModule, MirOperand, MirRValue, MirStmt, MirTerminator,
+};
 
 use super::liveness::live_after_each_statement_with_extra_successors;
 use super::pass::{MirPass, PassContext, PassResult};
@@ -385,7 +387,11 @@ fn rewrite_function_slots(func: &mut MirFunction, slot_plan: &SlotPlan) -> bool 
     changed
 }
 
-fn rewrite_stmt_slots(stmt: MirStmt, slot_plan: &SlotPlan, rewrite_task_new: bool) -> (MirStmt, bool) {
+fn rewrite_stmt_slots(
+    stmt: MirStmt,
+    slot_plan: &SlotPlan,
+    rewrite_task_new: bool,
+) -> (MirStmt, bool) {
     match stmt {
         MirStmt::Assign(dst, rvalue) => match rvalue {
             MirRValue::RuntimeCall {
@@ -565,19 +571,16 @@ mod tests {
             .iter()
             .flat_map(|block| &block.stmts)
             .find_map(|stmt| match stmt {
-                MirStmt::Assign(
-                    _,
-                    MirRValue::RuntimeCall {
-                        func,
-                        args,
-                        ..
-                    },
-                ) if func == "talqor_task_new" => match args.as_slice() {
-                    [_, MirOperand::ConstInt(i64_slots), MirOperand::ConstInt(f64_slots)] => {
-                        Some((*i64_slots, *f64_slots))
+                MirStmt::Assign(_, MirRValue::RuntimeCall { func, args, .. })
+                    if func == "talqor_task_new" =>
+                {
+                    match args.as_slice() {
+                        [_, MirOperand::ConstInt(i64_slots), MirOperand::ConstInt(f64_slots)] => {
+                            Some((*i64_slots, *f64_slots))
+                        }
+                        _ => None,
                     }
-                    _ => None,
-                },
+                }
                 _ => None,
             })
     }

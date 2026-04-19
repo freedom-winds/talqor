@@ -83,6 +83,7 @@ fn prefix_from_clang_in_path() -> Option<PathBuf> {
 fn looks_like_llvm_prefix(prefix: &Path) -> bool {
     prefix.join("bin").is_dir()
         && prefix.join("lib").is_dir()
-        && (prefix.join("bin").join("clang.exe").exists() || prefix.join("bin").join("clang").exists())
+        && (prefix.join("bin").join("clang.exe").exists()
+            || prefix.join("bin").join("clang").exists())
         && prefix.join("lib").join("LLVM-C.lib").exists()
 }

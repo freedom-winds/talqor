@@ -175,14 +175,14 @@ impl RegistryStorage {
             manifest.package.description.clone()
         };
 
-        let mut record = self
-            .load_package_record(&name)?
-            .unwrap_or_else(|| RegistryPackageRecord {
-                name: name.clone(),
-                latest_version: String::new(),
-                description: description.clone(),
-                releases: Vec::new(),
-            });
+        let mut record =
+            self.load_package_record(&name)?
+                .unwrap_or_else(|| RegistryPackageRecord {
+                    name: name.clone(),
+                    latest_version: String::new(),
+                    description: description.clone(),
+                    releases: Vec::new(),
+                });
 
         if record.releases.iter().any(|item| item.version == version) {
             return Err(PackageError::Protocol(format!(
@@ -223,7 +223,9 @@ impl RegistryStorage {
                 description,
             }),
         }
-        index.packages.sort_by(|left, right| left.name.cmp(&right.name));
+        index
+            .packages
+            .sort_by(|left, right| left.name.cmp(&right.name));
         self.save_index(&index)?;
 
         Ok(PublishResponse {
@@ -236,8 +238,9 @@ impl RegistryStorage {
 
     pub fn read_artifact(&self, name: &str, version: &str) -> Result<Vec<u8>, PackageError> {
         let path = self.blob_path(name, version);
-        fs::read(&path)
-            .map_err(|error| PackageError::Io(format!("cannot read '{}': {}", path.display(), error)))
+        fs::read(&path).map_err(|error| {
+            PackageError::Io(format!("cannot read '{}': {}", path.display(), error))
+        })
     }
 
     fn index_path(&self) -> PathBuf {
@@ -253,7 +256,8 @@ impl RegistryStorage {
     }
 
     fn package_record_path(&self, name: &str) -> PathBuf {
-        self.packages_dir().join(format!("{}.json", safe_path_segment(name)))
+        self.packages_dir()
+            .join(format!("{}.json", safe_path_segment(name)))
     }
 
     fn blob_path(&self, name: &str, version: &str) -> PathBuf {
@@ -307,9 +311,7 @@ impl RegistryServer {
         let packages_prefix = format!("{}/", PACKAGES_ROUTE);
         let download_prefix = format!("{}/", DOWNLOAD_ROUTE);
         let result = match (request.method.as_str(), request.path.as_str()) {
-            ("GET", HEALTH_ROUTE) => {
-                Ok(json_response(&serde_json::json!({ "status": "ok" })))
-            }
+            ("GET", HEALTH_ROUTE) => Ok(json_response(&serde_json::json!({ "status": "ok" }))),
             ("GET", INDEX_ROUTE) => self.storage.load_index().map(|index| json_response(&index)),
             ("POST", PUBLISH_ROUTE) => {
                 let publish = decode_json::<PublishRequest>(&request.body);
@@ -334,17 +336,23 @@ impl RegistryServer {
                 let name = match parts.next() {
                     Some(name) if !name.is_empty() => name,
                     _ => {
-                        return error_response(400, PackageError::Protocol(
-                            "download path is missing a package name".to_string(),
-                        ))
+                        return error_response(
+                            400,
+                            PackageError::Protocol(
+                                "download path is missing a package name".to_string(),
+                            ),
+                        )
                     }
                 };
                 let version = match parts.next() {
                     Some(version) if !version.is_empty() => version,
                     _ => {
-                        return error_response(400, PackageError::Protocol(
-                            "download path is missing a package version".to_string(),
-                        ))
+                        return error_response(
+                            400,
+                            PackageError::Protocol(
+                                "download path is missing a package version".to_string(),
+                            ),
+                        )
                     }
                 };
                 self.storage
@@ -426,7 +434,9 @@ impl RegistryClient {
                 .find(|release| release.version == record.latest_version)
                 .cloned()
                 .or_else(|| record.releases.last().cloned())
-                .ok_or_else(|| PackageError::Protocol(format!("package '{}' has no releases", name)));
+                .ok_or_else(|| {
+                    PackageError::Protocol(format!("package '{}' has no releases", name))
+                });
         }
 
         record
@@ -474,7 +484,11 @@ impl RegistryClient {
         description: Option<&str>,
     ) -> Result<PublishResponse, PackageError> {
         let archive = fs::read(archive_path).map_err(|error| {
-            PackageError::Io(format!("cannot read '{}': {}", archive_path.display(), error))
+            PackageError::Io(format!(
+                "cannot read '{}': {}",
+                archive_path.display(),
+                error
+            ))
         })?;
         let request = PublishRequest {
             manifest_toml: manifest.to_toml_string()?,
@@ -495,8 +509,8 @@ impl RegistryClient {
         route: &str,
         payload: &S,
     ) -> Result<T, PackageError> {
-        let body = serde_json::to_vec(payload)
-            .map_err(|error| PackageError::Json(error.to_string()))?;
+        let body =
+            serde_json::to_vec(payload).map_err(|error| PackageError::Json(error.to_string()))?;
         let response = self.send("POST", route, Some("application/json"), &body)?;
         decode_json_response(response)
     }
@@ -545,11 +559,11 @@ impl RegistryClient {
 
 impl HttpEndpoint {
     fn parse(base_url: &str) -> Result<Self, PackageError> {
-        let rest = base_url
-            .strip_prefix("http://")
-            .ok_or_else(|| PackageError::InvalidRegistry(
+        let rest = base_url.strip_prefix("http://").ok_or_else(|| {
+            PackageError::InvalidRegistry(
                 "only http:// registries are supported by the initial client".to_string(),
-            ))?;
+            )
+        })?;
 
         let (authority, base_path) = match rest.find('/') {
             Some(index) => (&rest[..index], &rest[index..]),
@@ -753,8 +767,9 @@ fn read_http_frame(stream: &mut TcpStream) -> Result<(String, Vec<u8>), PackageE
         }
     }
 
-    let index = header_end
-        .ok_or_else(|| PackageError::Protocol("http frame is missing a header terminator".to_string()))?;
+    let index = header_end.ok_or_else(|| {
+        PackageError::Protocol("http frame is missing a header terminator".to_string())
+    })?;
     if bytes.len() < index + 4 + content_length {
         return Err(PackageError::Protocol(
             "http frame ended before the declared body length".to_string(),
@@ -902,7 +917,12 @@ mod tests {
 
         let client = RegistryClient::new(format!("http://{}", addr)).unwrap();
         let response = client
-            .publish(&manifest, &archive_path, "sha256:demo", Some("Demo package"))
+            .publish(
+                &manifest,
+                &archive_path,
+                "sha256:demo",
+                Some("Demo package"),
+            )
             .unwrap();
         assert!(response.accepted);
         assert_eq!(response.package, "demo");
@@ -945,7 +965,10 @@ mod tests {
 
         assert_eq!(
             cached_path,
-            root.join("cache").join("archives").join("science").join("0.1.0.tqpkg")
+            root.join("cache")
+                .join("archives")
+                .join("science")
+                .join("0.1.0.tqpkg")
         );
         assert_eq!(fs::read(&cached_path).unwrap(), b"science-bytes");
 

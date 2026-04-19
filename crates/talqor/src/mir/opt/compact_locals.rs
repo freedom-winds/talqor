@@ -108,7 +108,10 @@ fn remap_rvalue(rvalue: &MirRValue, local_map: &HashMap<LocalId, LocalId>) -> Mi
         }
         MirRValue::Call { func, args, ret_ty } => MirRValue::Call {
             func: func.clone(),
-            args: args.iter().map(|arg| remap_operand(arg, local_map)).collect(),
+            args: args
+                .iter()
+                .map(|arg| remap_operand(arg, local_map))
+                .collect(),
             ret_ty: *ret_ty,
         },
         MirRValue::RuntimeCall {
@@ -118,7 +121,10 @@ fn remap_rvalue(rvalue: &MirRValue, local_map: &HashMap<LocalId, LocalId>) -> Mi
             ret_ty,
         } => MirRValue::RuntimeCall {
             func: func.clone(),
-            args: args.iter().map(|arg| remap_operand(arg, local_map)).collect(),
+            args: args
+                .iter()
+                .map(|arg| remap_operand(arg, local_map))
+                .collect(),
             arg_types: arg_types.clone(),
             ret_ty: *ret_ty,
         },
@@ -130,7 +136,10 @@ fn remap_rvalue(rvalue: &MirRValue, local_map: &HashMap<LocalId, LocalId>) -> Mi
             ret_ty,
         } => MirRValue::ClosureCall {
             closure: remap_operand(closure, local_map),
-            args: args.iter().map(|arg| remap_operand(arg, local_map)).collect(),
+            args: args
+                .iter()
+                .map(|arg| remap_operand(arg, local_map))
+                .collect(),
             arg_types: arg_types.clone(),
             ret_ty: *ret_ty,
         },
@@ -140,23 +149,23 @@ fn remap_rvalue(rvalue: &MirRValue, local_map: &HashMap<LocalId, LocalId>) -> Mi
         MirRValue::PrintStr(op) => MirRValue::PrintStr(remap_operand(op, local_map)),
         MirRValue::StrFromInt(op) => MirRValue::StrFromInt(remap_operand(op, local_map)),
         MirRValue::StrFromFloat(op) => MirRValue::StrFromFloat(remap_operand(op, local_map)),
-        MirRValue::StrConcat(left, right) => {
-            MirRValue::StrConcat(remap_operand(left, local_map), remap_operand(right, local_map))
-        }
+        MirRValue::StrConcat(left, right) => MirRValue::StrConcat(
+            remap_operand(left, local_map),
+            remap_operand(right, local_map),
+        ),
         MirRValue::StringLit(text) => MirRValue::StringLit(text.clone()),
-        MirRValue::PowInt(left, right) => {
-            MirRValue::PowInt(remap_operand(left, local_map), remap_operand(right, local_map))
-        }
-        MirRValue::PowFloat(left, right) => {
-            MirRValue::PowFloat(remap_operand(left, local_map), remap_operand(right, local_map))
-        }
+        MirRValue::PowInt(left, right) => MirRValue::PowInt(
+            remap_operand(left, local_map),
+            remap_operand(right, local_map),
+        ),
+        MirRValue::PowFloat(left, right) => MirRValue::PowFloat(
+            remap_operand(left, local_map),
+            remap_operand(right, local_map),
+        ),
     }
 }
 
-fn remap_terminator(
-    term: &MirTerminator,
-    local_map: &HashMap<LocalId, LocalId>,
-) -> MirTerminator {
+fn remap_terminator(term: &MirTerminator, local_map: &HashMap<LocalId, LocalId>) -> MirTerminator {
     match term {
         MirTerminator::Return(op) => MirTerminator::Return(remap_operand(op, local_map)),
         MirTerminator::ReturnVoid => MirTerminator::ReturnVoid,

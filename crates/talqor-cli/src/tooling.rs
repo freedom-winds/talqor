@@ -12,8 +12,7 @@ pub struct ParsedSource {
 }
 
 pub fn read_source(path: &Path) -> Result<String, String> {
-    fs::read_to_string(path)
-        .map_err(|e| format!("cannot read '{}': {}", path.display(), e))
+    fs::read_to_string(path).map_err(|e| format!("cannot read '{}': {}", path.display(), e))
 }
 
 pub fn parse_file(path: &Path) -> Result<ParsedSource, String> {
@@ -223,10 +222,7 @@ pub fn find_identifier_at(source: &str, offset: u32) -> Option<(String, Span)> {
     }
 
     let text = &source[start..end];
-    Some((
-        text.to_string(),
-        Span::new(start as u32, end as u32),
-    ))
+    Some((text.to_string(), Span::new(start as u32, end as u32)))
 }
 
 fn is_ident_byte(byte: u8) -> bool {

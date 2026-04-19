@@ -37,7 +37,9 @@ impl<'d> Parser<'d> {
     // -- cursor helpers --
 
     fn peek(&self) -> &Token {
-        self.tokens.get(self.pos).unwrap_or_else(|| self.tokens.last().unwrap())
+        self.tokens
+            .get(self.pos)
+            .unwrap_or_else(|| self.tokens.last().unwrap())
     }
 
     fn peek_kind(&self) -> TokenKind {
@@ -113,7 +115,8 @@ impl<'d> Parser<'d> {
                 None => {
                     // Skip the offending token for recovery.
                     let tok = self.advance();
-                    self.diag.error(tok.span, format!("unexpected token: {:?}", tok.kind));
+                    self.diag
+                        .error(tok.span, format!("unexpected token: {:?}", tok.kind));
                 }
             }
         }
@@ -129,18 +132,12 @@ impl<'d> Parser<'d> {
             TokenKind::KwImport | TokenKind::KwFrom => {
                 Some(TopLevelDecl::Import(self.parse_import()))
             }
-            TokenKind::KwExport => {
-                Some(TopLevelDecl::Export(self.parse_export()))
-            }
+            TokenKind::KwExport => Some(TopLevelDecl::Export(self.parse_export())),
             TokenKind::KwLet | TokenKind::KwConst | TokenKind::KwGlobal | TokenKind::KwLocal => {
                 Some(TopLevelDecl::VarDecl(self.parse_var_decl()))
             }
-            TokenKind::KwDef => {
-                self.parse_def_decl(annotations)
-            }
-            TokenKind::KwAsync => {
-                self.parse_async_decl(annotations)
-            }
+            TokenKind::KwDef => self.parse_def_decl(annotations),
+            TokenKind::KwAsync => self.parse_async_decl(annotations),
             TokenKind::KwExtern => {
                 if !annotations.is_empty() {
                     self.diag.error(
@@ -206,7 +203,13 @@ impl<'d> Parser<'d> {
             };
             self.expect(TokenKind::Semicolon);
             let span = self.span_from(start);
-            ImportDecl { module_path, mode, items, alias, span }
+            ImportDecl {
+                module_path,
+                mode,
+                items,
+                alias,
+                span,
+            }
         } else {
             // import <path> [as <alias>] ;
             self.advance(); // import
@@ -296,20 +299,25 @@ impl<'d> Parser<'d> {
         self.advance(); // def
 
         match self.peek_kind() {
-            TokenKind::KwFunc => {
-                Some(TopLevelDecl::Function(self.parse_function_decl(annotations, false, start)))
-            }
-            TokenKind::KwClass => {
-                Some(TopLevelDecl::Class(self.parse_class_decl(annotations, start)))
-            }
-            TokenKind::KwStructure => {
-                Some(TopLevelDecl::Structure(self.parse_structure_decl(annotations, start)))
-            }
-            TokenKind::KwIter => {
-                Some(TopLevelDecl::Iterator(self.parse_iterator_decl(annotations, start)))
-            }
+            TokenKind::KwFunc => Some(TopLevelDecl::Function(self.parse_function_decl(
+                annotations,
+                false,
+                start,
+            ))),
+            TokenKind::KwClass => Some(TopLevelDecl::Class(
+                self.parse_class_decl(annotations, start),
+            )),
+            TokenKind::KwStructure => Some(TopLevelDecl::Structure(
+                self.parse_structure_decl(annotations, start),
+            )),
+            TokenKind::KwIter => Some(TopLevelDecl::Iterator(
+                self.parse_iterator_decl(annotations, start),
+            )),
             _ => {
-                self.diag.error(self.peek().span, "expected 'func', 'class', 'structure', or 'iter' after 'def'");
+                self.diag.error(
+                    self.peek().span,
+                    "expected 'func', 'class', 'structure', or 'iter' after 'def'",
+                );
                 None
             }
         }
@@ -321,9 +329,14 @@ impl<'d> Parser<'d> {
         self.expect(TokenKind::KwDef);
 
         if self.at(TokenKind::KwFunc) {
-            Some(TopLevelDecl::Function(self.parse_function_decl(annotations, true, start)))
+            Some(TopLevelDecl::Function(self.parse_function_decl(
+                annotations,
+                true,
+                start,
+            )))
         } else {
-            self.diag.error(self.peek().span, "expected 'func' after 'async def'");
+            self.diag
+                .error(self.peek().span, "expected 'func' after 'async def'");
             None
         }
     }
@@ -388,7 +401,10 @@ impl<'d> Parser<'d> {
         if abi_tok.node != "C" {
             self.diag.error(
                 abi_tok.span,
-                format!("unsupported extern ABI \"{}\"; only \"C\" is supported in v1", abi_tok.node),
+                format!(
+                    "unsupported extern ABI \"{}\"; only \"C\" is supported in v1",
+                    abi_tok.node
+                ),
             );
         }
 
@@ -436,11 +452,7 @@ impl<'d> Parser<'d> {
         }
     }
 
-    fn parse_iterator_decl(
-        &mut self,
-        annotations: Vec<Annotation>,
-        start: Pos,
-    ) -> IteratorDecl {
+    fn parse_iterator_decl(&mut self, annotations: Vec<Annotation>, start: Pos) -> IteratorDecl {
         self.advance(); // iter
         let name_tok = self.expect(TokenKind::Identifier);
         let name = Spanned::new(name_tok.text, name_tok.span);
@@ -528,7 +540,10 @@ impl<'d> Parser<'d> {
     }
 
     fn expect_type_segment(&mut self) -> Token {
-        if self.at(TokenKind::Identifier) || self.at(TokenKind::KwVector) || self.at(TokenKind::KwNone) {
+        if self.at(TokenKind::Identifier)
+            || self.at(TokenKind::KwVector)
+            || self.at(TokenKind::KwNone)
+        {
             self.advance()
         } else {
             self.expect(TokenKind::Identifier)
@@ -539,11 +554,7 @@ impl<'d> Parser<'d> {
     // Class declarations
     // -----------------------------------------------------------------------
 
-    fn parse_class_decl(
-        &mut self,
-        annotations: Vec<Annotation>,
-        start: Pos,
-    ) -> ClassDecl {
+    fn parse_class_decl(&mut self, annotations: Vec<Annotation>, start: Pos) -> ClassDecl {
         self.advance(); // class
         let name_tok = self.expect(TokenKind::Identifier);
         let name = Spanned::new(name_tok.text, name_tok.span);
@@ -557,11 +568,14 @@ impl<'d> Parser<'d> {
                 let m_start = self.current_pos();
                 self.advance(); // def
                 if self.at(TokenKind::KwFunc) {
-                    members.push(ClassMember::Method(
-                        self.parse_function_decl(member_anns, false, m_start),
-                    ));
+                    members.push(ClassMember::Method(self.parse_function_decl(
+                        member_anns,
+                        false,
+                        m_start,
+                    )));
                 } else {
-                    self.diag.error(self.peek().span, "expected 'func' in class body");
+                    self.diag
+                        .error(self.peek().span, "expected 'func' in class body");
                     self.advance();
                 }
             } else if self.at(TokenKind::KwAsync) {
@@ -569,11 +583,16 @@ impl<'d> Parser<'d> {
                 self.advance(); // async
                 self.expect(TokenKind::KwDef);
                 if self.at(TokenKind::KwFunc) {
-                    members.push(ClassMember::Method(
-                        self.parse_function_decl(member_anns, true, m_start),
-                    ));
+                    members.push(ClassMember::Method(self.parse_function_decl(
+                        member_anns,
+                        true,
+                        m_start,
+                    )));
                 } else {
-                    self.diag.error(self.peek().span, "expected 'func' after 'async def' in class body");
+                    self.diag.error(
+                        self.peek().span,
+                        "expected 'func' after 'async def' in class body",
+                    );
                     self.advance();
                 }
             } else {
@@ -595,11 +614,7 @@ impl<'d> Parser<'d> {
     // Structure declarations
     // -----------------------------------------------------------------------
 
-    fn parse_structure_decl(
-        &mut self,
-        annotations: Vec<Annotation>,
-        start: Pos,
-    ) -> StructureDecl {
+    fn parse_structure_decl(&mut self, annotations: Vec<Annotation>, start: Pos) -> StructureDecl {
         self.advance(); // structure
         let name_tok = self.expect(TokenKind::Identifier);
         let name = Spanned::new(name_tok.text, name_tok.span);
@@ -613,16 +628,20 @@ impl<'d> Parser<'d> {
                 let m_start = self.current_pos();
                 self.advance(); // def
                 if self.at(TokenKind::KwFunc) {
-                    members.push(StructureMember::Method(
-                        self.parse_function_decl(member_anns, false, m_start),
-                    ));
+                    members.push(StructureMember::Method(self.parse_function_decl(
+                        member_anns,
+                        false,
+                        m_start,
+                    )));
                 } else {
-                    self.diag.error(self.peek().span, "expected 'func' in structure body");
+                    self.diag
+                        .error(self.peek().span, "expected 'func' in structure body");
                     self.advance();
                 }
             } else {
                 let tok = self.advance();
-                self.diag.error(tok.span, "unexpected token in structure body");
+                self.diag
+                    .error(tok.span, "unexpected token in structure body");
             }
         }
         self.expect(TokenKind::RBrace);
@@ -675,12 +694,25 @@ impl<'d> Parser<'d> {
     fn parse_var_decl(&mut self) -> VarDeclStmt {
         let start = self.current_pos();
         let prefix = match self.peek_kind() {
-            TokenKind::KwLet => { self.advance(); VarPrefix::Let }
-            TokenKind::KwConst => { self.advance(); VarPrefix::Const }
-            TokenKind::KwGlobal => { self.advance(); VarPrefix::Global }
-            TokenKind::KwLocal => { self.advance(); VarPrefix::Local }
+            TokenKind::KwLet => {
+                self.advance();
+                VarPrefix::Let
+            }
+            TokenKind::KwConst => {
+                self.advance();
+                VarPrefix::Const
+            }
+            TokenKind::KwGlobal => {
+                self.advance();
+                VarPrefix::Global
+            }
+            TokenKind::KwLocal => {
+                self.advance();
+                VarPrefix::Local
+            }
             _ => {
-                self.diag.error(self.peek().span, "expected variable keyword");
+                self.diag
+                    .error(self.peek().span, "expected variable keyword");
                 self.advance();
                 VarPrefix::Let
             }
@@ -721,7 +753,10 @@ impl<'d> Parser<'d> {
                 Some(s) => stmts.push(s),
                 None => {
                     let tok = self.advance();
-                    self.diag.error(tok.span, format!("unexpected token in block: {:?}", tok.kind));
+                    self.diag.error(
+                        tok.span,
+                        format!("unexpected token in block: {:?}", tok.kind),
+                    );
                 }
             }
         }
@@ -982,7 +1017,10 @@ impl<'d> Parser<'d> {
                 let operand = self.parse_pratt(14); // unary bp
                 let span = self.span_from(start);
                 Box::new(Spanned::new(
-                    ExprKind::UnaryOp { op: UnaryOp::Neg, operand },
+                    ExprKind::UnaryOp {
+                        op: UnaryOp::Neg,
+                        operand,
+                    },
                     span,
                 ))
             }
@@ -991,7 +1029,10 @@ impl<'d> Parser<'d> {
                 let operand = self.parse_pratt(14);
                 let span = self.span_from(start);
                 Box::new(Spanned::new(
-                    ExprKind::UnaryOp { op: UnaryOp::Not, operand },
+                    ExprKind::UnaryOp {
+                        op: UnaryOp::Not,
+                        operand,
+                    },
                     span,
                 ))
             }
@@ -1000,7 +1041,10 @@ impl<'d> Parser<'d> {
                 let operand = self.parse_pratt(14);
                 let span = self.span_from(start);
                 Box::new(Spanned::new(
-                    ExprKind::UnaryOp { op: UnaryOp::BitNot, operand },
+                    ExprKind::UnaryOp {
+                        op: UnaryOp::BitNot,
+                        operand,
+                    },
                     span,
                 ))
             }
@@ -1021,10 +1065,7 @@ impl<'d> Parser<'d> {
                 let args = self.parse_argument_list();
                 self.expect(TokenKind::RParen);
                 let span = self.span_from(start);
-                Box::new(Spanned::new(
-                    ExprKind::New { type_ref, args },
-                    span,
-                ))
+                Box::new(Spanned::new(ExprKind::New { type_ref, args }, span))
             }
 
             // Literals
@@ -1093,9 +1134,7 @@ impl<'d> Parser<'d> {
             }
 
             // Parenthesized expression, tuple literal, or arrow function params
-            TokenKind::LParen => {
-                self.parse_paren_expr(start)
-            }
+            TokenKind::LParen => self.parse_paren_expr(start),
 
             // List literal: [a, b, c]
             TokenKind::LBracket => {
@@ -1154,22 +1193,26 @@ impl<'d> Parser<'d> {
 
             // Anonymous function: def func (...) -> T { ... }
             // or: async def func (...) -> T { ... }
-            TokenKind::KwDef => {
-                self.parse_anon_function(start, false)
-            }
+            TokenKind::KwDef => self.parse_anon_function(start, false),
             TokenKind::KwAsync => {
                 self.advance(); // async
                 if self.at(TokenKind::KwDef) {
                     self.parse_anon_function(start, true)
                 } else {
-                    self.diag.error(self.peek().span, "expected 'def' after 'async' in expression");
+                    self.diag.error(
+                        self.peek().span,
+                        "expected 'def' after 'async' in expression",
+                    );
                     Box::new(Spanned::new(ExprKind::NoneLiteral, self.span_from(start)))
                 }
             }
 
             _ => {
                 let tok = self.advance();
-                self.diag.error(tok.span, format!("unexpected token in expression: {:?}", tok.kind));
+                self.diag.error(
+                    tok.span,
+                    format!("unexpected token in expression: {:?}", tok.kind),
+                );
                 Box::new(Spanned::new(ExprKind::NoneLiteral, tok.span))
             }
         }
@@ -1258,10 +1301,7 @@ impl<'d> Parser<'d> {
             self.expect(TokenKind::FatArrow);
             let body = self.parse_expr();
             let span = self.span_from(start);
-            return Box::new(Spanned::new(
-                ExprKind::ArrowFunction { params, body },
-                span,
-            ));
+            return Box::new(Spanned::new(ExprKind::ArrowFunction { params, body }, span));
         }
 
         let first = self.parse_expr();
@@ -1308,7 +1348,11 @@ impl<'d> Parser<'d> {
                     span,
                 ));
             }
-            if let ExprKind::MemberAccess { object: _, field: _ } = first.node {
+            if let ExprKind::MemberAccess {
+                object: _,
+                field: _,
+            } = first.node
+            {
                 // e.g. (Number.float64)(a) — reconstruct type path
                 if let Some(segments) = self.expr_to_type_segments(&first) {
                     let type_ref = TypeRef {
@@ -1338,9 +1382,7 @@ impl<'d> Parser<'d> {
     /// Try to extract type path segments from a member-access chain expression.
     fn expr_to_type_segments(&self, expr: &Spanned<ExprKind>) -> Option<Vec<Spanned<String>>> {
         match &expr.node {
-            ExprKind::Ident(name) => {
-                Some(vec![Spanned::new(name.clone(), expr.span)])
-            }
+            ExprKind::Ident(name) => Some(vec![Spanned::new(name.clone(), expr.span)]),
             ExprKind::MemberAccess { object, field } => {
                 let mut segs = self.expr_to_type_segments(object)?;
                 segs.push(field.clone());
@@ -1450,20 +1492,14 @@ impl<'d> Parser<'d> {
                 let args = self.parse_argument_list();
                 self.expect(TokenKind::RParen);
                 let span = self.span_from(start_pos);
-                Box::new(Spanned::new(
-                    ExprKind::Call { callee: lhs, args },
-                    span,
-                ))
+                Box::new(Spanned::new(ExprKind::Call { callee: lhs, args }, span))
             }
             TokenKind::LBracket => {
                 self.advance(); // [
                 let index = self.parse_index_or_slice();
                 self.expect(TokenKind::RBracket);
                 let span = self.span_from(start_pos);
-                Box::new(Spanned::new(
-                    ExprKind::Index { object: lhs, index },
-                    span,
-                ))
+                Box::new(Spanned::new(ExprKind::Index { object: lhs, index }, span))
             }
             _ => unreachable!(),
         }

@@ -169,8 +169,8 @@ impl PackageManifest {
     }
 
     pub fn from_toml_str(input: &str) -> Result<Self, PackageError> {
-        let manifest = toml::from_str::<Self>(input)
-            .map_err(|error| PackageError::Toml(error.to_string()))?;
+        let manifest =
+            toml::from_str::<Self>(input).map_err(|error| PackageError::Toml(error.to_string()))?;
         manifest.validate()?;
         Ok(manifest)
     }
@@ -181,8 +181,9 @@ impl PackageManifest {
     }
 
     pub fn read_from(path: &Path) -> Result<Self, PackageError> {
-        let text = fs::read_to_string(path)
-            .map_err(|error| PackageError::Io(format!("cannot read '{}': {}", path.display(), error)))?;
+        let text = fs::read_to_string(path).map_err(|error| {
+            PackageError::Io(format!("cannot read '{}': {}", path.display(), error))
+        })?;
         Self::from_toml_str(&text)
     }
 
@@ -335,8 +336,9 @@ impl PackageLock {
     }
 
     pub fn read_from(path: &Path) -> Result<Self, PackageError> {
-        let text = fs::read_to_string(path)
-            .map_err(|error| PackageError::Io(format!("cannot read '{}': {}", path.display(), error)))?;
+        let text = fs::read_to_string(path).map_err(|error| {
+            PackageError::Io(format!("cannot read '{}': {}", path.display(), error))
+        })?;
         Self::from_json_str(&text)
     }
 
@@ -533,7 +535,10 @@ pub fn find_project_root(start: &Path) -> Option<PathBuf> {
     }
 }
 
-pub fn init_project_files(project_root: &Path, package_name: &str) -> Result<PackageManifest, PackageError> {
+pub fn init_project_files(
+    project_root: &Path,
+    package_name: &str,
+) -> Result<PackageManifest, PackageError> {
     fs::create_dir_all(project_root)?;
 
     let manifest_file = manifest_path(project_root);
@@ -597,8 +602,11 @@ pub fn encode_bundle_from_project(project_root: &Path) -> Result<Vec<u8>, Packag
     collect_bundle_files(project_root, project_root, &mut files)?;
     files.sort_by(|left, right| left.path.cmp(&right.path));
 
-    serde_json::to_vec_pretty(&PackageBundle { manifest_toml, files })
-        .map_err(|error| PackageError::Json(error.to_string()))
+    serde_json::to_vec_pretty(&PackageBundle {
+        manifest_toml,
+        files,
+    })
+    .map_err(|error| PackageError::Json(error.to_string()))
 }
 
 pub fn decode_bundle(bytes: &[u8]) -> Result<PackageBundle, PackageError> {
@@ -893,7 +901,8 @@ mod tests {
     fn lockfile_json_round_trip_is_sorted_and_stable() {
         let mut lock = PackageLock::new();
 
-        let mut scipy = LockedPackage::new("scipy", "0.1.0", "registry+http://localhost:9000").unwrap();
+        let mut scipy =
+            LockedPackage::new("scipy", "0.1.0", "registry+http://localhost:9000").unwrap();
         scipy.dependencies.push(LockedDependency {
             name: "numpy".to_string(),
             version: "0.1.0".to_string(),

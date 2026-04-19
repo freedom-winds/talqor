@@ -78,41 +78,37 @@ fn cleanup_function(func: &mut MirFunction) -> bool {
 
 fn ownership_transfer_source(stmt: &MirStmt, locals: &[crate::mir::MirLocal]) -> Option<LocalId> {
     match stmt {
-        MirStmt::Assign(
-            _,
-            MirRValue::RuntimeCall {
-                func,
-                args,
-                ..
-            },
-        ) if func == "talqor_iter_from_list" => match args.as_slice() {
-            [MirOperand::Local(local)] if locals[*local as usize].ty == TyKind::List => Some(*local),
-            _ => None,
-        },
-        MirStmt::Assign(
-            _,
-            MirRValue::RuntimeCall {
-                func,
-                args,
-                ..
-            },
-        ) if func == "talqor_task_set_awaiting" => match args.as_slice() {
-            [_, MirOperand::Local(local)] if locals[*local as usize].ty == TyKind::Task => Some(*local),
-            _ => None,
-        },
+        MirStmt::Assign(_, MirRValue::RuntimeCall { func, args, .. })
+            if func == "talqor_iter_from_list" =>
+        {
+            match args.as_slice() {
+                [MirOperand::Local(local)] if locals[*local as usize].ty == TyKind::List => {
+                    Some(*local)
+                }
+                _ => None,
+            }
+        }
+        MirStmt::Assign(_, MirRValue::RuntimeCall { func, args, .. })
+            if func == "talqor_task_set_awaiting" =>
+        {
+            match args.as_slice() {
+                [_, MirOperand::Local(local)] if locals[*local as usize].ty == TyKind::Task => {
+                    Some(*local)
+                }
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
 
 fn borrowed_runtime_result(stmt: &MirStmt) -> Option<LocalId> {
     match stmt {
-        MirStmt::Assign(
-            dst,
-            MirRValue::RuntimeCall {
-                func,
-                ..
-            },
-        ) if func == "talqor_task_get_awaiting" => Some(*dst),
+        MirStmt::Assign(dst, MirRValue::RuntimeCall { func, .. })
+            if func == "talqor_task_get_awaiting" =>
+        {
+            Some(*dst)
+        }
         _ => None,
     }
 }
@@ -124,14 +120,9 @@ fn redundant_retain_before_transfer(
     live_after: &HashSet<LocalId>,
 ) -> bool {
     match stmt {
-        MirStmt::Assign(
-            dst,
-            MirRValue::RuntimeCall {
-                func,
-                args,
-                ..
-            },
-        ) if func == "talqor_arc_retain" && !live_after.contains(dst) => {
+        MirStmt::Assign(dst, MirRValue::RuntimeCall { func, args, .. })
+            if func == "talqor_arc_retain" && !live_after.contains(dst) =>
+        {
             matches!(
                 args.as_slice(),
                 [MirOperand::ConstInt(tag), MirOperand::Local(local)]

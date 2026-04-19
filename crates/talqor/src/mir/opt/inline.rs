@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::mir::{LocalId, MirFunction, MirLocal, MirModule, MirOperand, MirRValue, MirStmt, MirTerminator};
+use crate::mir::{
+    LocalId, MirFunction, MirLocal, MirModule, MirOperand, MirRValue, MirStmt, MirTerminator,
+};
 
 use super::effect::{classify_runtime_call, RuntimeEffect};
 use super::pass::{MirPass, PassContext, PassResult};
@@ -17,7 +19,8 @@ impl MirPass for InlineSmallLeafPass {
     }
 
     fn run(&self, module: &mut MirModule, _ctx: &mut PassContext) -> PassResult {
-        let changed = inline_small_leaf_functions(module, DEFAULT_INLINE_STMT_LIMIT, DEFAULT_INLINE_BUDGET);
+        let changed =
+            inline_small_leaf_functions(module, DEFAULT_INLINE_STMT_LIMIT, DEFAULT_INLINE_BUDGET);
         if changed {
             PassResult::changed()
         } else {
@@ -26,7 +29,11 @@ impl MirPass for InlineSmallLeafPass {
     }
 }
 
-fn inline_small_leaf_functions(module: &mut MirModule, stmt_limit: usize, mut budget: usize) -> bool {
+fn inline_small_leaf_functions(
+    module: &mut MirModule,
+    stmt_limit: usize,
+    mut budget: usize,
+) -> bool {
     let mut changed = false;
 
     while budget > 0 {
@@ -283,7 +290,9 @@ fn inline_cost(callee: &MirFunction, arg_count: usize) -> usize {
 
 fn remap_stmt(stmt: &MirStmt, local_map: &HashMap<LocalId, LocalId>) -> MirStmt {
     match stmt {
-        MirStmt::Assign(dst, rvalue) => MirStmt::Assign(local_map[dst], remap_rvalue(rvalue, local_map)),
+        MirStmt::Assign(dst, rvalue) => {
+            MirStmt::Assign(local_map[dst], remap_rvalue(rvalue, local_map))
+        }
     }
 }
 
@@ -301,7 +310,10 @@ fn remap_rvalue(rvalue: &MirRValue, local_map: &HashMap<LocalId, LocalId>) -> Mi
         }
         MirRValue::Call { func, args, ret_ty } => MirRValue::Call {
             func: func.clone(),
-            args: args.iter().map(|arg| remap_operand(arg, local_map)).collect(),
+            args: args
+                .iter()
+                .map(|arg| remap_operand(arg, local_map))
+                .collect(),
             ret_ty: *ret_ty,
         },
         MirRValue::RuntimeCall {
@@ -311,7 +323,10 @@ fn remap_rvalue(rvalue: &MirRValue, local_map: &HashMap<LocalId, LocalId>) -> Mi
             ret_ty,
         } => MirRValue::RuntimeCall {
             func: func.clone(),
-            args: args.iter().map(|arg| remap_operand(arg, local_map)).collect(),
+            args: args
+                .iter()
+                .map(|arg| remap_operand(arg, local_map))
+                .collect(),
             arg_types: arg_types.clone(),
             ret_ty: *ret_ty,
         },
@@ -323,7 +338,10 @@ fn remap_rvalue(rvalue: &MirRValue, local_map: &HashMap<LocalId, LocalId>) -> Mi
             ret_ty,
         } => MirRValue::ClosureCall {
             closure: remap_operand(closure, local_map),
-            args: args.iter().map(|arg| remap_operand(arg, local_map)).collect(),
+            args: args
+                .iter()
+                .map(|arg| remap_operand(arg, local_map))
+                .collect(),
             arg_types: arg_types.clone(),
             ret_ty: *ret_ty,
         },
@@ -333,16 +351,19 @@ fn remap_rvalue(rvalue: &MirRValue, local_map: &HashMap<LocalId, LocalId>) -> Mi
         MirRValue::PrintStr(op) => MirRValue::PrintStr(remap_operand(op, local_map)),
         MirRValue::StrFromInt(op) => MirRValue::StrFromInt(remap_operand(op, local_map)),
         MirRValue::StrFromFloat(op) => MirRValue::StrFromFloat(remap_operand(op, local_map)),
-        MirRValue::StrConcat(left, right) => {
-            MirRValue::StrConcat(remap_operand(left, local_map), remap_operand(right, local_map))
-        }
+        MirRValue::StrConcat(left, right) => MirRValue::StrConcat(
+            remap_operand(left, local_map),
+            remap_operand(right, local_map),
+        ),
         MirRValue::StringLit(text) => MirRValue::StringLit(text.clone()),
-        MirRValue::PowInt(left, right) => {
-            MirRValue::PowInt(remap_operand(left, local_map), remap_operand(right, local_map))
-        }
-        MirRValue::PowFloat(left, right) => {
-            MirRValue::PowFloat(remap_operand(left, local_map), remap_operand(right, local_map))
-        }
+        MirRValue::PowInt(left, right) => MirRValue::PowInt(
+            remap_operand(left, local_map),
+            remap_operand(right, local_map),
+        ),
+        MirRValue::PowFloat(left, right) => MirRValue::PowFloat(
+            remap_operand(left, local_map),
+            remap_operand(right, local_map),
+        ),
     }
 }
 
@@ -425,7 +446,10 @@ mod tests {
                 )
             })
         });
-        assert!(has_print_five, "expected call to inline and fold to print(5)");
+        assert!(
+            has_print_five,
+            "expected call to inline and fold to print(5)"
+        );
     }
 
     #[test]
@@ -456,7 +480,10 @@ mod tests {
                 )
             })
         });
-        assert!(has_print_three, "expected nested helper chain to inline down to 3");
+        assert!(
+            has_print_three,
+            "expected nested helper chain to inline down to 3"
+        );
     }
 
     #[test]

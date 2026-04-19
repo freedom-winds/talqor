@@ -43,13 +43,28 @@ impl TyKind {
     pub fn is_numeric(self) -> bool {
         matches!(self, TyKind::Int64 | TyKind::Float64)
     }
-    pub fn is_int(self) -> bool { self == TyKind::Int64 }
-    pub fn is_float(self) -> bool { self == TyKind::Float64 }
+    pub fn is_int(self) -> bool {
+        self == TyKind::Int64
+    }
+    pub fn is_float(self) -> bool {
+        self == TyKind::Float64
+    }
     pub fn is_pointer(self) -> bool {
-        matches!(self, TyKind::String | TyKind::Object | TyKind::List |
-                 TyKind::Tuple | TyKind::Dict | TyKind::Vector |
-                 TyKind::Closure | TyKind::Iterator | TyKind::Exception |
-                 TyKind::Task | TyKind::PyObject | TyKind::Tensor)
+        matches!(
+            self,
+            TyKind::String
+                | TyKind::Object
+                | TyKind::List
+                | TyKind::Tuple
+                | TyKind::Dict
+                | TyKind::Vector
+                | TyKind::Closure
+                | TyKind::Iterator
+                | TyKind::Exception
+                | TyKind::Task
+                | TyKind::PyObject
+                | TyKind::Tensor
+        )
     }
     pub fn tag(self) -> i64 {
         match self {
@@ -100,7 +115,7 @@ pub struct HirClass {
     pub class_id: i64,
     pub is_structure: bool,
     pub fields: Vec<HirField>,
-    pub methods: Vec<HirFunction>,        // mangled: ClassName__method
+    pub methods: Vec<HirFunction>, // mangled: ClassName__method
     pub static_methods: Vec<HirFunction>,
     pub init_method: Option<HirFunction>,
 }
@@ -174,6 +189,14 @@ pub enum HirStmt {
         var_ty: TyKind,
         iterable: HirExpr,
         iter_ty: TyKind,
+        body: Vec<HirStmt>,
+    },
+    ForRange {
+        var: String,
+        var_ty: TyKind,
+        start: HirExpr,
+        stop: HirExpr,
+        step: HirExpr,
         body: Vec<HirStmt>,
     },
     Return(Option<HirExpr>),
@@ -439,8 +462,8 @@ impl HirExpr {
 struct ClassInfo {
     class_id: i64,
     is_structure: bool,
-    fields: Vec<(String, TyKind, usize)>,  // (name, ty, index)
-    methods: HashMap<String, TyKind>,       // method_name -> return_ty
+    fields: Vec<(String, TyKind, usize)>, // (name, ty, index)
+    methods: HashMap<String, TyKind>,     // method_name -> return_ty
     static_methods: HashMap<String, TyKind>,
     has_init: bool,
     private_fields: Vec<String>,
@@ -638,25 +661,39 @@ impl HirLowering {
         for decl in &program.decls {
             match decl {
                 ast::TopLevelDecl::Function(f) => {
-                    let params: Vec<TyKind> =
-                        f.params.iter().map(|p| self.resolve_type(&p.type_ann)).collect();
-                    let return_ty = f.return_type.as_ref()
+                    let params: Vec<TyKind> = f
+                        .params
+                        .iter()
+                        .map(|p| self.resolve_type(&p.type_ann))
+                        .collect();
+                    let return_ty = f
+                        .return_type
+                        .as_ref()
                         .map(|t| self.resolve_type(t))
                         .unwrap_or(TyKind::Void);
-                    self.functions.insert(f.name.node.clone(), FuncSig {
-                        params,
-                        return_ty,
-                        is_async: f.is_async,
-                    });
+                    self.functions.insert(
+                        f.name.node.clone(),
+                        FuncSig {
+                            params,
+                            return_ty,
+                            is_async: f.is_async,
+                        },
+                    );
                 }
                 ast::TopLevelDecl::Iterator(it) => {
-                    let params: Vec<TyKind> =
-                        it.params.iter().map(|p| self.resolve_type(&p.type_ann)).collect();
-                    self.functions.insert(it.name.node.clone(), FuncSig {
-                        params,
-                        return_ty: TyKind::Iterator,
-                        is_async: false,
-                    });
+                    let params: Vec<TyKind> = it
+                        .params
+                        .iter()
+                        .map(|p| self.resolve_type(&p.type_ann))
+                        .collect();
+                    self.functions.insert(
+                        it.name.node.clone(),
+                        FuncSig {
+                            params,
+                            return_ty: TyKind::Iterator,
+                            is_async: false,
+                        },
+                    );
                 }
                 ast::TopLevelDecl::Class(c) => {
                     self.register_class(c, false);
@@ -749,7 +786,10 @@ impl HirLowering {
         if e.abi.node != "C" {
             self.diagnostics.error(
                 e.abi.span,
-                format!("extern ABI '{}' is not supported in v1 — only \"C\" is allowed", e.abi.node),
+                format!(
+                    "extern ABI '{}' is not supported in v1 — only \"C\" is allowed",
+                    e.abi.node
+                ),
             );
             return;
         }
@@ -761,29 +801,40 @@ impl HirLowering {
             if !Self::is_extern_legal_ty(ty) {
                 self.diagnostics.error(
                     p.span,
-                    format!("type not supported across extern boundary in v1 (param '{}')", p.name.node),
+                    format!(
+                        "type not supported across extern boundary in v1 (param '{}')",
+                        p.name.node
+                    ),
                 );
             }
             param_tys.push(ty);
         }
 
         // Return type (Void is explicit absence).
-        let return_ty = e.return_type.as_ref()
+        let return_ty = e
+            .return_type
+            .as_ref()
             .map(|t| self.resolve_type(t))
             .unwrap_or(TyKind::Void);
         if return_ty != TyKind::Void && !Self::is_extern_legal_ty(return_ty) {
             self.diagnostics.error(
                 e.span,
-                format!("return type not supported across extern boundary in v1 (function '{}')", e.name.node),
+                format!(
+                    "return type not supported across extern boundary in v1 (function '{}')",
+                    e.name.node
+                ),
             );
         }
 
         // Register as callable. The call site will emit RuntimeIntrinsic via extern_names.
-        self.functions.insert(e.name.node.clone(), FuncSig {
-            params: param_tys.clone(),
-            return_ty,
-            is_async: false,
-        });
+        self.functions.insert(
+            e.name.node.clone(),
+            FuncSig {
+                params: param_tys.clone(),
+                return_ty,
+                is_async: false,
+            },
+        );
         self.extern_names.insert(e.name.node.clone());
         self.externs.push(HirExternFunction {
             name: e.name.node.clone(),
@@ -884,7 +935,9 @@ impl HirLowering {
             Option<PathBuf>,
         ) = match module_source_kind {
             ModuleSource::File(file_path) => {
-                let canonical = file_path.canonicalize().unwrap_or_else(|_| file_path.clone());
+                let canonical = file_path
+                    .canonicalize()
+                    .unwrap_or_else(|_| file_path.clone());
                 let src = match std::fs::read_to_string(&file_path) {
                     Ok(s) => s,
                     Err(e) => {
@@ -899,7 +952,10 @@ impl HirLowering {
                 let base = file_path.parent().map(|p| p.to_path_buf());
                 (src, display, canonical.display().to_string(), base)
             }
-            ModuleSource::Embedded { virtual_name, source } => {
+            ModuleSource::Embedded {
+                virtual_name,
+                source,
+            } => {
                 // Use the virtual name as the canonical id. No filesystem base.
                 (source.to_string(), virtual_name.clone(), virtual_name, None)
             }
@@ -908,9 +964,7 @@ impl HirLowering {
                 display_path,
                 canonical_id,
                 base_dir,
-            } => {
-                (source, display_path, canonical_id, base_dir)
-            }
+            } => (source, display_path, canonical_id, base_dir),
         };
 
         if self.loaded_modules.contains(&canonical_id) {
@@ -922,21 +976,22 @@ impl HirLowering {
         if parse_diag.has_errors() {
             self.diagnostics.error(
                 imp.span,
-                format!("parse error in module '{}': {}",
+                format!(
+                    "parse error in module '{}': {}",
                     display_path,
-                    parse_diag.format(&module_source, &display_path)),
+                    parse_diag.format(&module_source, &display_path)
+                ),
             );
             return;
         }
 
         // Lower the imported module with its own context
-        let mut sub_lowering = HirLowering::new_with_module_resolution_context(
-            ModuleResolutionContext {
+        let mut sub_lowering =
+            HirLowering::new_with_module_resolution_context(ModuleResolutionContext {
                 base_dir: module_base,
                 extra_search_roots: self.module_context.extra_search_roots.clone(),
                 package_env: self.module_context.package_env.clone(),
-            },
-        );
+            });
         // Share loaded_modules set to prevent circular loading
         sub_lowering.loaded_modules = self.loaded_modules.clone();
         // Continue class ID numbering to avoid conflicts
@@ -947,8 +1002,11 @@ impl HirLowering {
             Err(diag) => {
                 self.diagnostics.error(
                     imp.span,
-                    format!("error in module '{}': {}", display_path,
-                        diag.format(&module_source, &display_path)),
+                    format!(
+                        "error in module '{}': {}",
+                        display_path,
+                        diag.format(&module_source, &display_path)
+                    ),
                 );
                 return;
             }
@@ -960,7 +1018,10 @@ impl HirLowering {
 
         // Collect the module's exported symbols
         // By default, all top-level symbols are accessible (if no export decl, everything is public)
-        let has_exports = module_ast.decls.iter().any(|d| matches!(d, ast::TopLevelDecl::Export(_)));
+        let has_exports = module_ast
+            .decls
+            .iter()
+            .any(|d| matches!(d, ast::TopLevelDecl::Export(_)));
         let mut exported_names: HashSet<String> = HashSet::new();
         if has_exports {
             for decl in &module_ast.decls {
@@ -994,7 +1055,9 @@ impl HirLowering {
                             );
                         }
                     }
-                    Box::new(move |name: &str| name_set.contains(name) && exported_names.contains(name))
+                    Box::new(move |name: &str| {
+                        name_set.contains(name) && exported_names.contains(name)
+                    })
                 } else {
                     Box::new(move |name: &str| name_set.contains(name))
                 }
@@ -1014,12 +1077,19 @@ impl HirLowering {
             let base_name = &func.name;
             if filter(base_name) || base_name.contains('_') {
                 let params: Vec<TyKind> = func.params.iter().map(|p| p.ty).collect();
-                self.functions.insert(func.name.clone(), FuncSig {
-                    params,
-                    return_ty: func.return_ty,
-                    is_async: func.is_async,
-                });
-                if !self.imported_functions.iter().any(|existing| existing.name == func.name) {
+                self.functions.insert(
+                    func.name.clone(),
+                    FuncSig {
+                        params,
+                        return_ty: func.return_ty,
+                        is_async: func.is_async,
+                    },
+                );
+                if !self
+                    .imported_functions
+                    .iter()
+                    .any(|existing| existing.name == func.name)
+                {
                     self.imported_functions.push(func.clone());
                 }
             }
@@ -1045,47 +1115,67 @@ impl HirLowering {
                 .collect::<Vec<_>>();
 
             if let Some(ref init) = class.init_method {
-                self.functions.insert(init.name.clone(), FuncSig {
-                    params: init.params.iter().map(|p| p.ty).collect(),
-                    return_ty: init.return_ty,
-                    is_async: false,
-                });
+                self.functions.insert(
+                    init.name.clone(),
+                    FuncSig {
+                        params: init.params.iter().map(|p| p.ty).collect(),
+                        return_ty: init.return_ty,
+                        is_async: false,
+                    },
+                );
             }
             for m in &class.methods {
                 let ret_ty = m.return_ty;
-                let method_base = m.name.strip_prefix(&format!("{}_", class.name))
+                let method_base = m
+                    .name
+                    .strip_prefix(&format!("{}_", class.name))
                     .unwrap_or(&m.name);
                 methods.insert(method_base.to_string(), ret_ty);
-                self.functions.insert(m.name.clone(), FuncSig {
-                    params: m.params.iter().map(|p| p.ty).collect(),
-                    return_ty: ret_ty,
-                    is_async: m.is_async,
-                });
+                self.functions.insert(
+                    m.name.clone(),
+                    FuncSig {
+                        params: m.params.iter().map(|p| p.ty).collect(),
+                        return_ty: ret_ty,
+                        is_async: m.is_async,
+                    },
+                );
             }
             for m in &class.static_methods {
                 let ret_ty = m.return_ty;
-                let method_base = m.name.strip_prefix(&format!("{}_", class.name))
+                let method_base = m
+                    .name
+                    .strip_prefix(&format!("{}_", class.name))
                     .unwrap_or(&m.name);
                 static_methods.insert(method_base.to_string(), ret_ty);
-                self.functions.insert(m.name.clone(), FuncSig {
-                    params: m.params.iter().map(|p| p.ty).collect(),
-                    return_ty: ret_ty,
-                    is_async: m.is_async,
-                });
+                self.functions.insert(
+                    m.name.clone(),
+                    FuncSig {
+                        params: m.params.iter().map(|p| p.ty).collect(),
+                        return_ty: ret_ty,
+                        is_async: m.is_async,
+                    },
+                );
             }
 
-            self.classes.insert(class.name.clone(), ClassInfo {
-                class_id: class.class_id,
-                is_structure: class.is_structure,
-                fields,
-                methods,
-                static_methods,
-                has_init: class.init_method.is_some(),
-                private_fields,
-                private_methods: Vec::new(),
-            });
+            self.classes.insert(
+                class.name.clone(),
+                ClassInfo {
+                    class_id: class.class_id,
+                    is_structure: class.is_structure,
+                    fields,
+                    methods,
+                    static_methods,
+                    has_init: class.init_method.is_some(),
+                    private_fields,
+                    private_methods: Vec::new(),
+                },
+            );
 
-            if !self.imported_classes.iter().any(|existing| existing.name == class.name) {
+            if !self
+                .imported_classes
+                .iter()
+                .any(|existing| existing.name == class.name)
+            {
                 self.imported_classes.push(class.clone());
             }
         }
@@ -1099,11 +1189,14 @@ impl HirLowering {
         // sees them and the importing scope can also call them.
         for ext in module_hir.externs {
             if !self.extern_names.contains(&ext.name) {
-                self.functions.insert(ext.name.clone(), FuncSig {
-                    params: ext.params.clone(),
-                    return_ty: ext.return_ty,
-                    is_async: false,
-                });
+                self.functions.insert(
+                    ext.name.clone(),
+                    FuncSig {
+                        params: ext.params.clone(),
+                        return_ty: ext.return_ty,
+                        is_async: false,
+                    },
+                );
                 self.extern_names.insert(ext.name.clone());
                 self.externs.push(ext);
             }
@@ -1120,16 +1213,19 @@ impl HirLowering {
         self.next_class_id += 1;
 
         // Pre-register class name so self-referencing return types resolve
-        self.classes.insert(c.name.node.clone(), ClassInfo {
-            class_id,
-            is_structure,
-            fields: Vec::new(),
-            methods: HashMap::new(),
-            static_methods: HashMap::new(),
-            has_init: false,
-            private_fields: Vec::new(),
-            private_methods: Vec::new(),
-        });
+        self.classes.insert(
+            c.name.node.clone(),
+            ClassInfo {
+                class_id,
+                is_structure,
+                fields: Vec::new(),
+                methods: HashMap::new(),
+                static_methods: HashMap::new(),
+                has_init: false,
+                private_fields: Vec::new(),
+                private_methods: Vec::new(),
+            },
+        );
 
         let mut fields = Vec::new();
         let mut methods = HashMap::new();
@@ -1153,7 +1249,9 @@ impl HirLowering {
                 ast::ClassMember::Method(m) => {
                     let is_static = m.annotations.iter().any(|a| a.name.node == "static");
                     let is_private = m.annotations.iter().any(|a| a.name.node == "private");
-                    let ret_ty = m.return_type.as_ref()
+                    let ret_ty = m
+                        .return_type
+                        .as_ref()
                         .map(|t| self.resolve_type(t))
                         .unwrap_or(TyKind::Void);
                     let mangled = format!("{}_{}", c.name.node, m.name.node);
@@ -1170,28 +1268,41 @@ impl HirLowering {
                     }
                     // Register mangled function
                     let params: Vec<TyKind> = if is_static {
-                        m.params.iter().map(|p| self.resolve_type(&p.type_ann)).collect()
+                        m.params
+                            .iter()
+                            .map(|p| self.resolve_type(&p.type_ann))
+                            .collect()
                     } else {
                         let mut ps = vec![TyKind::Object]; // self
                         ps.extend(m.params.iter().map(|p| self.resolve_type(&p.type_ann)));
                         ps
                     };
-                    self.functions.insert(mangled, FuncSig { params, return_ty: ret_ty, is_async: m.is_async });
+                    self.functions.insert(
+                        mangled,
+                        FuncSig {
+                            params,
+                            return_ty: ret_ty,
+                            is_async: m.is_async,
+                        },
+                    );
                 }
             }
         }
 
         // Update with complete info
-        self.classes.insert(c.name.node.clone(), ClassInfo {
-            class_id,
-            is_structure,
-            fields,
-            methods,
-            static_methods,
-            has_init,
-            private_fields,
-            private_methods,
-        });
+        self.classes.insert(
+            c.name.node.clone(),
+            ClassInfo {
+                class_id,
+                is_structure,
+                fields,
+                methods,
+                static_methods,
+                has_init,
+                private_fields,
+                private_methods,
+            },
+        );
     }
 
     fn register_structure(&mut self, s: &ast::StructureDecl) {
@@ -1210,28 +1321,40 @@ impl HirLowering {
                     field_idx += 1;
                 }
                 ast::StructureMember::Method(m) => {
-                    let ret_ty = m.return_type.as_ref()
+                    let ret_ty = m
+                        .return_type
+                        .as_ref()
                         .map(|t| self.resolve_type(t))
                         .unwrap_or(TyKind::Void);
                     methods.insert(m.name.node.clone(), ret_ty);
                     let mangled = format!("{}_{}", s.name.node, m.name.node);
                     let mut params = vec![TyKind::Object];
                     params.extend(m.params.iter().map(|p| self.resolve_type(&p.type_ann)));
-                    self.functions.insert(mangled, FuncSig { params, return_ty: ret_ty, is_async: m.is_async });
+                    self.functions.insert(
+                        mangled,
+                        FuncSig {
+                            params,
+                            return_ty: ret_ty,
+                            is_async: m.is_async,
+                        },
+                    );
                 }
             }
         }
 
-        self.classes.insert(s.name.node.clone(), ClassInfo {
-            class_id,
-            is_structure: true,
-            fields,
-            methods,
-            static_methods,
-            has_init: false,
-            private_fields: Vec::new(),
-            private_methods: Vec::new(),
-        });
+        self.classes.insert(
+            s.name.node.clone(),
+            ClassInfo {
+                class_id,
+                is_structure: true,
+                fields,
+                methods,
+                static_methods,
+                has_init: false,
+                private_fields: Vec::new(),
+                private_methods: Vec::new(),
+            },
+        );
     }
 
     // -- Class/Structure lowering (Pass 2) --
@@ -1252,7 +1375,13 @@ impl HirLowering {
                     let is_private = f.annotations.iter().any(|a| a.name.node == "private");
                     let default = f.default.as_ref().map(|e| self.lower_expr(e));
                     let idx = fields.len();
-                    fields.push(HirField { name: f.name.node.clone(), ty, index: idx, default, is_private });
+                    fields.push(HirField {
+                        name: f.name.node.clone(),
+                        ty,
+                        index: idx,
+                        default,
+                        is_private,
+                    });
                 }
                 ast::ClassMember::Method(m) => {
                     let is_static = m.annotations.iter().any(|a| a.name.node == "static");
@@ -1260,13 +1389,22 @@ impl HirLowering {
 
                     if m.name.node == "_init" {
                         let func = self.lower_method(m, &c.name.node, false);
-                        init_method = Some(HirFunction { name: mangled, ..func });
+                        init_method = Some(HirFunction {
+                            name: mangled,
+                            ..func
+                        });
                     } else if is_static {
                         let func = self.lower_method(m, &c.name.node, true);
-                        static_methods.push(HirFunction { name: mangled, ..func });
+                        static_methods.push(HirFunction {
+                            name: mangled,
+                            ..func
+                        });
                     } else {
                         let func = self.lower_method(m, &c.name.node, false);
-                        methods.push(HirFunction { name: mangled, ..func });
+                        methods.push(HirFunction {
+                            name: mangled,
+                            ..func
+                        });
                     }
                 }
             }
@@ -1298,12 +1436,21 @@ impl HirLowering {
                     let ty = self.resolve_type(&f.type_ann);
                     let default = f.default.as_ref().map(|e| self.lower_expr(e));
                     let idx = fields.len();
-                    fields.push(HirField { name: f.name.node.clone(), ty, index: idx, default, is_private: false });
+                    fields.push(HirField {
+                        name: f.name.node.clone(),
+                        ty,
+                        index: idx,
+                        default,
+                        is_private: false,
+                    });
                 }
                 ast::StructureMember::Method(m) => {
                     let mangled = format!("{}_{}", s.name.node, m.name.node);
                     let func = self.lower_method(m, &s.name.node, false);
-                    methods.push(HirFunction { name: mangled, ..func });
+                    methods.push(HirFunction {
+                        name: mangled,
+                        ..func
+                    });
                 }
             }
         }
@@ -1321,24 +1468,37 @@ impl HirLowering {
         }
     }
 
-    fn lower_method(&mut self, m: &ast::FunctionDecl, class_name: &str, is_static: bool) -> HirFunction {
+    fn lower_method(
+        &mut self,
+        m: &ast::FunctionDecl,
+        class_name: &str,
+        is_static: bool,
+    ) -> HirFunction {
         self.push_scope();
 
         let mut params = Vec::new();
         if !is_static {
             self.define_var("self", TyKind::Object);
-            params.push(HirParam { name: "self".to_string(), ty: TyKind::Object });
+            params.push(HirParam {
+                name: "self".to_string(),
+                ty: TyKind::Object,
+            });
         }
         for p in &m.params {
             let ty = self.resolve_type(&p.type_ann);
             self.define_var(&p.name.node, ty);
-            params.push(HirParam { name: p.name.node.clone(), ty });
+            params.push(HirParam {
+                name: p.name.node.clone(),
+                ty,
+            });
         }
 
         // Make class fields accessible via self
         let _class_info = self.classes.get(class_name).cloned();
 
-        let return_ty = m.return_type.as_ref()
+        let return_ty = m
+            .return_type
+            .as_ref()
             .map(|t| self.resolve_type(t))
             .unwrap_or(TyKind::Void);
 
@@ -1372,7 +1532,10 @@ impl HirLowering {
         for p in &it.params {
             let ty = self.resolve_type(&p.type_ann);
             self.define_var(&p.name.node, ty);
-            params.push(HirParam { name: p.name.node.clone(), ty });
+            params.push(HirParam {
+                name: p.name.node.clone(),
+                ty,
+            });
         }
 
         // Lower body — yield statements will be preserved
@@ -1454,9 +1617,14 @@ impl HirLowering {
         for p in &f.params {
             let ty = self.resolve_type(&p.type_ann);
             self.define_var(&p.name.node, ty);
-            params.push(HirParam { name: p.name.node.clone(), ty });
+            params.push(HirParam {
+                name: p.name.node.clone(),
+                ty,
+            });
         }
-        let return_ty = f.return_type.as_ref()
+        let return_ty = f
+            .return_type
+            .as_ref()
             .map(|t| self.resolve_type(t))
             .unwrap_or(TyKind::Void);
         let prev_async = self.current_async;
@@ -1495,14 +1663,20 @@ impl HirLowering {
             ast::Stmt::While(w) => vec![self.lower_while(w)],
             ast::Stmt::For(f) => vec![self.lower_for(f)],
             ast::Stmt::Return(r) => {
-                vec![HirStmt::Return(r.value.as_ref().map(|e| self.lower_expr_allow_await(e)))]
+                vec![HirStmt::Return(
+                    r.value.as_ref().map(|e| self.lower_expr_allow_await(e)),
+                )]
             }
             ast::Stmt::Break(_) => vec![HirStmt::Break],
             ast::Stmt::Continue(_) => vec![HirStmt::Continue],
             ast::Stmt::Block(b) => self.lower_block(b),
             ast::Stmt::Try(t) => vec![self.lower_try(t)],
-            ast::Stmt::Raise(r) => vec![HirStmt::Raise { expr: self.lower_expr(&r.expr) }],
-            ast::Stmt::Giveup(g) => vec![HirStmt::Giveup { expr: self.lower_expr(&g.expr) }],
+            ast::Stmt::Raise(r) => vec![HirStmt::Raise {
+                expr: self.lower_expr(&r.expr),
+            }],
+            ast::Stmt::Giveup(g) => vec![HirStmt::Giveup {
+                expr: self.lower_expr(&g.expr),
+            }],
             ast::Stmt::Yield(y) => {
                 let expr = self.lower_expr(&y.expr);
                 let expr_ty = expr.ty();
@@ -1532,19 +1706,26 @@ impl HirLowering {
         match &init {
             HirExpr::NewObject { class_name, .. } => {
                 VAR_CLASS_MAP.with(|m| {
-                    m.borrow_mut().insert(v.name.node.clone(), class_name.clone());
+                    m.borrow_mut()
+                        .insert(v.name.node.clone(), class_name.clone());
                 });
             }
             HirExpr::Call { ref func, .. } => {
                 // Regular call like Point_origin — extract class name
                 self.track_var_class(&v.name.node, func);
             }
-            HirExpr::StaticCall { ref method_name, .. } => {
+            HirExpr::StaticCall {
+                ref method_name, ..
+            } => {
                 self.track_var_class(&v.name.node, method_name);
             }
             _ => {}
         }
-        HirStmt::Let { name: v.name.node.clone(), ty, init }
+        HirStmt::Let {
+            name: v.name.node.clone(),
+            ty,
+            init,
+        }
     }
 
     fn lower_assign(&mut self, a: &ast::AssignStmt) -> Vec<HirStmt> {
@@ -1556,7 +1737,11 @@ impl HirLowering {
                 if let Some(ref captures) = self.current_captures {
                     if let Some(pos) = captures.iter().position(|(n, _)| n == name) {
                         let ty = captures[pos].1;
-                        return vec![HirStmt::CaptureSet { idx: pos, value, ty }];
+                        return vec![HirStmt::CaptureSet {
+                            idx: pos,
+                            value,
+                            ty,
+                        }];
                     }
                 }
                 if let Some(ty) = self.lookup_var(name) {
@@ -1564,13 +1749,21 @@ impl HirLowering {
                         self.define_var(name, value.ty());
                     }
                 }
-                vec![HirStmt::Assign { name: name.clone(), value }]
+                vec![HirStmt::Assign {
+                    name: name.clone(),
+                    value,
+                }]
             }
             ast::ExprKind::MemberAccess { object, field } => {
                 let obj = self.lower_expr(object);
                 // Look up field index
                 if let Some((field_idx, field_ty)) = self.resolve_field(&obj, &field.node) {
-                    vec![HirStmt::FieldAssign { object: obj, field_idx, field_ty, value }]
+                    vec![HirStmt::FieldAssign {
+                        object: obj,
+                        field_idx,
+                        field_ty,
+                        value,
+                    }]
                 } else {
                     vec![HirStmt::Expr(value)]
                 }
@@ -1580,7 +1773,12 @@ impl HirLowering {
                 let obj_ty = obj.ty();
                 if let ast::IndexKind::Single(idx_expr) = index {
                     let idx = self.lower_expr(idx_expr);
-                    vec![HirStmt::IndexAssign { object: obj, index: idx, value, obj_ty }]
+                    vec![HirStmt::IndexAssign {
+                        object: obj,
+                        index: idx,
+                        value,
+                        obj_ty,
+                    }]
                 } else {
                     vec![HirStmt::Expr(value)]
                 }
@@ -1613,7 +1811,12 @@ impl HirLowering {
             vec![]
         };
 
-        HirStmt::If { cond, then_body, elif_branches, else_body }
+        HirStmt::If {
+            cond,
+            then_body,
+            elif_branches,
+            else_body,
+        }
     }
 
     fn lower_while(&mut self, w: &ast::WhileStmt) -> HirStmt {
@@ -1626,19 +1829,28 @@ impl HirLowering {
 
     fn lower_for(&mut self, f: &ast::ForStmt) -> HirStmt {
         let iterable = self.lower_expr(&f.iterable);
-        let iter_ty = iterable.ty();
         self.push_scope();
         // For variable type depends on what we're iterating
         let var_ty = TyKind::Int64; // default
         self.define_var(&f.var.node, var_ty);
         let body = self.lower_block(&f.body);
         self.pop_scope();
-        HirStmt::For {
-            var: f.var.node.clone(),
-            var_ty,
-            iterable,
-            iter_ty,
-            body,
+        match iterable {
+            HirExpr::RangeCall { start, stop, step } => HirStmt::ForRange {
+                var: f.var.node.clone(),
+                var_ty,
+                start: *start,
+                stop: *stop,
+                step: *step,
+                body,
+            },
+            iterable => HirStmt::For {
+                var: f.var.node.clone(),
+                var_ty,
+                iter_ty: iterable.ty(),
+                iterable,
+                body,
+            },
         }
     }
 
@@ -1670,7 +1882,12 @@ impl HirLowering {
             vec![]
         };
 
-        HirStmt::Try { body, except_var, except_body, finally_body }
+        HirStmt::Try {
+            body,
+            except_var,
+            except_body,
+            finally_body,
+        }
     }
 
     // -- Expression lowering --
@@ -1695,7 +1912,10 @@ impl HirLowering {
                     }
                 }
                 let ty = self.lookup_var(name).unwrap_or(TyKind::None);
-                HirExpr::Var { name: name.clone(), ty }
+                HirExpr::Var {
+                    name: name.clone(),
+                    ty,
+                }
             }
             ast::ExprKind::SelfExpr => HirExpr::SelfExpr,
             ast::ExprKind::BinaryOp { op, left, right } => {
@@ -1716,22 +1936,22 @@ impl HirLowering {
                     ast::UnaryOp::Not => TyKind::Bool,
                     ast::UnaryOp::BitNot => operand.ty(),
                 };
-                HirExpr::Unary { op: *op, operand: Box::new(operand), ty }
+                HirExpr::Unary {
+                    op: *op,
+                    operand: Box::new(operand),
+                    ty,
+                }
             }
             ast::ExprKind::Call { callee, args } => self.lower_call(callee, args),
             ast::ExprKind::Grouped(inner) => self.lower_expr(inner),
             ast::ExprKind::MemberAccess { object, field } => {
                 self.lower_member_access(object, &field.node)
             }
-            ast::ExprKind::New { type_ref, args } => {
-                self.lower_new(type_ref, args)
-            }
+            ast::ExprKind::New { type_ref, args } => self.lower_new(type_ref, args),
             ast::ExprKind::StructLiteral { type_name, fields } => {
                 self.lower_struct_literal(type_name, fields)
             }
-            ast::ExprKind::Index { object, index } => {
-                self.lower_index(object, index)
-            }
+            ast::ExprKind::Index { object, index } => self.lower_index(object, index),
             ast::ExprKind::ListLiteral(elements) => {
                 let elems: Vec<HirExpr> = elements.iter().map(|e| self.lower_expr(e)).collect();
                 HirExpr::ListLit { elements: elems }
@@ -1742,16 +1962,20 @@ impl HirLowering {
             }
             ast::ExprKind::DictLiteral(entries) => {
                 let keys: Vec<HirExpr> = entries.iter().map(|e| self.lower_expr(&e.key)).collect();
-                let values: Vec<HirExpr> = entries.iter().map(|e| self.lower_expr(&e.value)).collect();
+                let values: Vec<HirExpr> =
+                    entries.iter().map(|e| self.lower_expr(&e.value)).collect();
                 HirExpr::DictLit { keys, values }
             }
             ast::ExprKind::VectorLiteral(elements) => {
                 let elems: Vec<HirExpr> = elements.iter().map(|e| self.lower_expr(e)).collect();
                 HirExpr::VectorLit { elements: elems }
             }
-            ast::ExprKind::AnonFunction { is_async: _, params, return_type, body } => {
-                self.lower_anon_function(params, return_type.as_ref(), body)
-            }
+            ast::ExprKind::AnonFunction {
+                is_async: _,
+                params,
+                return_type,
+                body,
+            } => self.lower_anon_function(params, return_type.as_ref(), body),
             ast::ExprKind::ArrowFunction { params, body } => {
                 self.lower_arrow_function(params, body)
             }
@@ -1842,7 +2066,10 @@ impl HirLowering {
                     if lowered_args.len() == 1 {
                         let arg = lowered_args.into_iter().next().unwrap();
                         let arg_ty = arg.ty();
-                        return HirExpr::PrintCall { arg: Box::new(arg), arg_ty };
+                        return HirExpr::PrintCall {
+                            arg: Box::new(arg),
+                            arg_ty,
+                        };
                     } else {
                         // Multi-arg print becomes a statement-level Print
                         // But we're in expression context, so we return Void
@@ -1855,19 +2082,26 @@ impl HirLowering {
                     }
                 }
                 "str" => {
-                    let arg = lowered_args.into_iter().next()
+                    let arg = lowered_args
+                        .into_iter()
+                        .next()
                         .unwrap_or(HirExpr::StringLit(String::new()));
                     let arg_ty = arg.ty();
                     if arg_ty == TyKind::Bool {
                         return HirExpr::StrFromBoolCall { arg: Box::new(arg) };
                     }
-                    return HirExpr::StrCall { arg: Box::new(arg), arg_ty };
+                    return HirExpr::StrCall {
+                        arg: Box::new(arg),
+                        arg_ty,
+                    };
                 }
                 "len" => {
-                    let arg = lowered_args.into_iter().next()
-                        .unwrap_or(HirExpr::NoneLit);
+                    let arg = lowered_args.into_iter().next().unwrap_or(HirExpr::NoneLit);
                     let arg_ty = arg.ty();
-                    return HirExpr::LenCall { arg: Box::new(arg), arg_ty };
+                    return HirExpr::LenCall {
+                        arg: Box::new(arg),
+                        arg_ty,
+                    };
                 }
                 "range" => {
                     let mut iter = lowered_args.into_iter();
@@ -1887,22 +2121,28 @@ impl HirLowering {
                     };
                 }
                 "type" => {
-                    let arg = lowered_args.into_iter().next()
-                        .unwrap_or(HirExpr::NoneLit);
+                    let arg = lowered_args.into_iter().next().unwrap_or(HirExpr::NoneLit);
                     let arg_ty = arg.ty();
-                    return HirExpr::TypeOfCall { arg: Box::new(arg), arg_ty };
+                    return HirExpr::TypeOfCall {
+                        arg: Box::new(arg),
+                        arg_ty,
+                    };
                 }
                 "int" => {
-                    let arg = lowered_args.into_iter().next()
-                        .unwrap_or(HirExpr::NoneLit);
+                    let arg = lowered_args.into_iter().next().unwrap_or(HirExpr::NoneLit);
                     let arg_ty = arg.ty();
-                    return HirExpr::IntCastCall { arg: Box::new(arg), arg_ty };
+                    return HirExpr::IntCastCall {
+                        arg: Box::new(arg),
+                        arg_ty,
+                    };
                 }
                 "float" => {
-                    let arg = lowered_args.into_iter().next()
-                        .unwrap_or(HirExpr::NoneLit);
+                    let arg = lowered_args.into_iter().next().unwrap_or(HirExpr::NoneLit);
                     let arg_ty = arg.ty();
-                    return HirExpr::FloatCastCall { arg: Box::new(arg), arg_ty };
+                    return HirExpr::FloatCastCall {
+                        arg: Box::new(arg),
+                        arg_ty,
+                    };
                 }
                 "append" => {
                     let mut iter = lowered_args.into_iter();
@@ -1963,7 +2203,11 @@ impl HirLowering {
                 // Calling an async function produces a Task (grammar §15).
                 // The underlying body return type is preserved in FuncSig
                 // and surfaced by await.
-                let call_ty = if sig.is_async { TyKind::Task } else { sig.return_ty };
+                let call_ty = if sig.is_async {
+                    TyKind::Task
+                } else {
+                    sig.return_ty
+                };
                 return HirExpr::Call {
                     func: name.clone(),
                     args: lowered_args,
@@ -1974,7 +2218,10 @@ impl HirLowering {
             // Check if it's a closure variable
             if let Some(ty) = self.lookup_var(name) {
                 if ty == TyKind::Closure {
-                    let closure_var = HirExpr::Var { name: name.clone(), ty: TyKind::Closure };
+                    let closure_var = HirExpr::Var {
+                        name: name.clone(),
+                        ty: TyKind::Closure,
+                    };
                     return HirExpr::ClosureCall {
                         closure: Box::new(closure_var),
                         args: lowered_args,
@@ -2016,9 +2263,13 @@ impl HirLowering {
         }
     }
 
-    fn lower_method_call(&mut self, object: &ast::Expr, method: &str, args: &[ast::Argument]) -> HirExpr {
-        let lowered_args: Vec<HirExpr> =
-            args.iter().map(|a| self.lower_expr(&a.value)).collect();
+    fn lower_method_call(
+        &mut self,
+        object: &ast::Expr,
+        method: &str,
+        args: &[ast::Argument],
+    ) -> HirExpr {
+        let lowered_args: Vec<HirExpr> = args.iter().map(|a| self.lower_expr(&a.value)).collect();
 
         // Check for static method call: ClassName.method(args)
         if let ast::ExprKind::Ident(name) = &object.node {
@@ -2047,7 +2298,10 @@ impl HirLowering {
                     if !inside_class {
                         self.diagnostics.error(
                             crate::common::Span { start: 0, end: 0 },
-                            &format!("cannot call private method '{}' of class '{}'", method, class_name),
+                            &format!(
+                                "cannot call private method '{}' of class '{}'",
+                                method, class_name
+                            ),
                         );
                     }
                 }
@@ -2102,11 +2356,12 @@ impl HirLowering {
     }
 
     fn lower_new(&mut self, type_ref: &ast::TypeRef, args: &[ast::Argument]) -> HirExpr {
-        let name = type_ref.segments.first()
+        let name = type_ref
+            .segments
+            .first()
             .map(|s| s.node.as_str())
             .unwrap_or("");
-        let lowered_args: Vec<HirExpr> =
-            args.iter().map(|a| self.lower_expr(&a.value)).collect();
+        let lowered_args: Vec<HirExpr> = args.iter().map(|a| self.lower_expr(&a.value)).collect();
 
         if let Some(info) = self.classes.get(name).cloned() {
             HirExpr::NewObject {
@@ -2122,10 +2377,12 @@ impl HirLowering {
         }
     }
 
-    fn lower_struct_literal(&mut self, type_name: &[ast::Spanned<String>], fields: &[ast::StructLiteralField]) -> HirExpr {
-        let name = type_name.first()
-            .map(|s| s.node.as_str())
-            .unwrap_or("");
+    fn lower_struct_literal(
+        &mut self,
+        type_name: &[ast::Spanned<String>],
+        fields: &[ast::StructLiteralField],
+    ) -> HirExpr {
+        let name = type_name.first().map(|s| s.node.as_str()).unwrap_or("");
 
         if let Some(info) = self.classes.get(name).cloned() {
             // Build args in field order
@@ -2161,9 +2418,19 @@ impl HirLowering {
                     obj_ty,
                 }
             }
-            ast::IndexKind::Slice { start, end, step: _ } => {
-                let s = start.as_ref().map(|e| self.lower_expr(e)).unwrap_or(HirExpr::IntLit(0));
-                let e = end.as_ref().map(|e| self.lower_expr(e)).unwrap_or(HirExpr::IntLit(i64::MAX));
+            ast::IndexKind::Slice {
+                start,
+                end,
+                step: _,
+            } => {
+                let s = start
+                    .as_ref()
+                    .map(|e| self.lower_expr(e))
+                    .unwrap_or(HirExpr::IntLit(0));
+                let e = end
+                    .as_ref()
+                    .map(|e| self.lower_expr(e))
+                    .unwrap_or(HirExpr::IntLit(i64::MAX));
                 HirExpr::SliceGet {
                     object: Box::new(obj),
                     start: Box::new(s),
@@ -2199,10 +2466,16 @@ impl HirLowering {
         // Lower params
         let mut hir_params = Vec::new();
         // First param is __env (closure environment pointer)
-        hir_params.push(HirParam { name: "__env".to_string(), ty: TyKind::Int64 });
+        hir_params.push(HirParam {
+            name: "__env".to_string(),
+            ty: TyKind::Int64,
+        });
         for p in params {
             let ty = self.resolve_type(&p.type_ann);
-            hir_params.push(HirParam { name: p.name.node.clone(), ty });
+            hir_params.push(HirParam {
+                name: p.name.node.clone(),
+                ty,
+            });
         }
 
         let return_ty = return_type
@@ -2223,11 +2496,14 @@ impl HirLowering {
 
         // Register the closure function
         let sig_params: Vec<TyKind> = hir_params.iter().map(|p| p.ty).collect();
-        self.functions.insert(closure_name.clone(), FuncSig {
-            params: sig_params,
-            return_ty,
-            is_async: false,
-        });
+        self.functions.insert(
+            closure_name.clone(),
+            FuncSig {
+                params: sig_params,
+                return_ty,
+                is_async: false,
+            },
+        );
 
         // Create the HirFunction and add to module
         let func = HirFunction {
@@ -2250,11 +2526,7 @@ impl HirLowering {
         }
     }
 
-    fn lower_arrow_function(
-        &mut self,
-        params: &[ast::ArrowParam],
-        body: &ast::Expr,
-    ) -> HirExpr {
+    fn lower_arrow_function(&mut self, params: &[ast::ArrowParam], body: &ast::Expr) -> HirExpr {
         let closure_name = format!("__closure_{}", self.closure_counter);
         self.closure_counter += 1;
 
@@ -2269,18 +2541,28 @@ impl HirLowering {
         }
 
         let mut hir_params = Vec::new();
-        hir_params.push(HirParam { name: "__env".to_string(), ty: TyKind::Int64 });
+        hir_params.push(HirParam {
+            name: "__env".to_string(),
+            ty: TyKind::Int64,
+        });
         for p in params {
-            let ty = p.type_ann.as_ref()
+            let ty = p
+                .type_ann
+                .as_ref()
                 .map(|t| self.resolve_type(t))
                 .unwrap_or(TyKind::Int64);
-            hir_params.push(HirParam { name: p.name.node.clone(), ty });
+            hir_params.push(HirParam {
+                name: p.name.node.clone(),
+                ty,
+            });
         }
 
         // Lower body expression
         self.push_scope();
         for p in params {
-            let ty = p.type_ann.as_ref()
+            let ty = p
+                .type_ann
+                .as_ref()
                 .map(|t| self.resolve_type(t))
                 .unwrap_or(TyKind::Int64);
             self.define_var(&p.name.node, ty);
@@ -2295,11 +2577,14 @@ impl HirLowering {
         let hir_body = vec![HirStmt::Return(Some(body_expr))];
 
         let sig_params: Vec<TyKind> = hir_params.iter().map(|p| p.ty).collect();
-        self.functions.insert(closure_name.clone(), FuncSig {
-            params: sig_params,
-            return_ty,
-            is_async: false,
-        });
+        self.functions.insert(
+            closure_name.clone(),
+            FuncSig {
+                params: sig_params,
+                return_ty,
+                is_async: false,
+            },
+        );
 
         let func = HirFunction {
             name: closure_name.clone(),
@@ -2374,7 +2659,12 @@ impl HirLowering {
         }
     }
 
-    fn find_free_vars_block_inner(&self, block: &ast::Block, locals: &[String], free: &mut Vec<String>) {
+    fn find_free_vars_block_inner(
+        &self,
+        block: &ast::Block,
+        locals: &[String],
+        free: &mut Vec<String>,
+    ) {
         let mut inner_locals: Vec<String> = locals.to_vec();
         for stmt in &block.stmts {
             self.find_free_vars_stmt(stmt, &inner_locals, free);
@@ -2430,7 +2720,8 @@ impl HirLowering {
         for class_name in self.classes.keys() {
             if func_name.starts_with(&format!("{}_", class_name)) {
                 VAR_CLASS_MAP.with(|m| {
-                    m.borrow_mut().insert(var_name.to_string(), class_name.clone());
+                    m.borrow_mut()
+                        .insert(var_name.to_string(), class_name.clone());
                 });
                 break;
             }
@@ -2448,7 +2739,10 @@ impl HirLowering {
                             if !inside_class {
                                 self.diagnostics.error(
                                     crate::common::Span { start: 0, end: 0 },
-                                    &format!("cannot access private field '{}' of class '{}'", field, class_name),
+                                    &format!(
+                                        "cannot access private field '{}' of class '{}'",
+                                        field, class_name
+                                    ),
                                 );
                                 return None;
                             }
@@ -2506,10 +2800,16 @@ impl HirLowering {
     fn parse_int(&self, s: &str) -> i64 {
         let clean: String = s.chars().filter(|c| *c != '_').collect();
         if clean.starts_with("0b") || clean.starts_with("0B") {
-            let digits: String = clean[2..].chars().take_while(|c| *c == '0' || *c == '1').collect();
+            let digits: String = clean[2..]
+                .chars()
+                .take_while(|c| *c == '0' || *c == '1')
+                .collect();
             i64::from_str_radix(&digits, 2).unwrap_or(0)
         } else if clean.starts_with("0x") || clean.starts_with("0X") {
-            let digits: String = clean[2..].chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+            let digits: String = clean[2..]
+                .chars()
+                .take_while(|c| c.is_ascii_hexdigit())
+                .collect();
             i64::from_str_radix(&digits, 16).unwrap_or(0)
         } else {
             let digits: String = clean.chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -2519,14 +2819,19 @@ impl HirLowering {
 
     fn parse_float(&self, s: &str) -> f64 {
         let clean: String = s.chars().filter(|c| *c != '_').collect();
-        let num_part: String = clean.chars()
-            .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == 'e' || *c == 'E' || *c == '+' || *c == '-')
+        let num_part: String = clean
+            .chars()
+            .take_while(|c| {
+                c.is_ascii_digit() || *c == '.' || *c == 'e' || *c == 'E' || *c == '+' || *c == '-'
+            })
             .collect();
         num_part.parse().unwrap_or(0.0)
     }
 
     fn unescape_string(&self, s: &str) -> String {
-        if s.len() < 2 { return String::new(); }
+        if s.len() < 2 {
+            return String::new();
+        }
         let inner = &s[1..s.len() - 1];
         let mut result = String::new();
         let mut chars = inner.chars();
@@ -2540,7 +2845,10 @@ impl HirLowering {
                     Some('"') => result.push('"'),
                     Some('\'') => result.push('\''),
                     Some('0') => result.push('\0'),
-                    Some(other) => { result.push('\\'); result.push(other); }
+                    Some(other) => {
+                        result.push('\\');
+                        result.push(other);
+                    }
                     None => result.push('\\'),
                 }
             } else {
@@ -2551,7 +2859,9 @@ impl HirLowering {
     }
 
     fn unescape_char(&self, s: &str) -> char {
-        if s.len() < 2 { return '\0'; }
+        if s.len() < 2 {
+            return '\0';
+        }
         let inner = &s[1..s.len() - 1];
         let mut chars = inner.chars();
         match chars.next() {
@@ -2572,8 +2882,12 @@ impl HirLowering {
 
     // -- Scope management --
 
-    fn push_scope(&mut self) { self.scopes.push(HashMap::new()); }
-    fn pop_scope(&mut self) { self.scopes.pop(); }
+    fn push_scope(&mut self) {
+        self.scopes.push(HashMap::new());
+    }
+    fn pop_scope(&mut self) {
+        self.scopes.pop();
+    }
 
     fn define_var(&mut self, name: &str, ty: TyKind) {
         if let Some(scope) = self.scopes.last_mut() {
@@ -2664,9 +2978,20 @@ fn lookup_embedded_stdlib(name: &str) -> Option<&'static str> {
 }
 
 fn is_builtin(name: &str) -> bool {
-    matches!(name, "print" | "str" | "len" | "range" | "type" | "int" | "float" | "append"
-        | "true" | "false" | "none")
-        || is_stdlib_intrinsic(name)
+    matches!(
+        name,
+        "print"
+            | "str"
+            | "len"
+            | "range"
+            | "type"
+            | "int"
+            | "float"
+            | "append"
+            | "true"
+            | "false"
+            | "none"
+    ) || is_stdlib_intrinsic(name)
 }
 
 /// Stdlib names that lower to direct runtime calls.
@@ -2712,12 +3037,27 @@ fn is_stdlib_intrinsic(name: &str) -> bool {
         // brook
         | "brook_new" | "brook_text" | "brook_json_object" | "brook_json_array" | "brook_run"
         | "brook_text_method" | "brook_html_method" | "brook_json_object_method" | "brook_json_array_method"
-    ) || (cfg!(feature = "python") && matches!(
-        name,
-        "py_import" | "py_call" | "py_call_func" | "py_getattr" | "py_setattr"
-        | "py_to_int" | "py_to_float" | "py_to_str" | "py_to_bool" | "py_to_list" | "py_to_dict"
-        | "py_from_int" | "py_from_float" | "py_from_str" | "py_from_bool" | "py_from_list" | "py_from_dict"
-    ))
+    ) || (cfg!(feature = "python")
+        && matches!(
+            name,
+            "py_import"
+                | "py_call"
+                | "py_call_func"
+                | "py_getattr"
+                | "py_setattr"
+                | "py_to_int"
+                | "py_to_float"
+                | "py_to_str"
+                | "py_to_bool"
+                | "py_to_list"
+                | "py_to_dict"
+                | "py_from_int"
+                | "py_from_float"
+                | "py_from_str"
+                | "py_from_bool"
+                | "py_from_list"
+                | "py_from_dict"
+        ))
 }
 
 /// Lower a stdlib intrinsic call to `HirExpr::RuntimeIntrinsic`.
@@ -2742,44 +3082,64 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
     fn as_f64(e: HirExpr) -> HirExpr {
         match e.ty() {
             TyKind::Float64 => e,
-            other => HirExpr::FloatCastCall { arg: Box::new(e), arg_ty: other },
+            other => HirExpr::FloatCastCall {
+                arg: Box::new(e),
+                arg_ty: other,
+            },
         }
     }
 
     match name {
         // --- unary float -> float ---
-        "sqrt" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan"
-        | "log" | "log10" | "log2" | "exp"
-        | "floor" | "ceil" | "round" => {
-            if args.len() != 1 { return Option::None; }
+        "sqrt" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "log" | "log10" | "log2"
+        | "exp" | "floor" | "ceil" | "round" => {
+            if args.len() != 1 {
+                return Option::None;
+            }
             let a = as_f64(args[0].clone());
             let rt = format!("talqor_math_{}", name);
             Some(make(&rt, vec![a], vec![TyKind::Float64], TyKind::Float64))
         }
         // --- binary float -> float ---
         "atan2" => {
-            if args.len() != 2 { return Option::None; }
+            if args.len() != 2 {
+                return Option::None;
+            }
             let y = as_f64(args[0].clone());
             let x = as_f64(args[1].clone());
-            Some(make("talqor_math_atan2", vec![y, x],
-                      vec![TyKind::Float64, TyKind::Float64], TyKind::Float64))
+            Some(make(
+                "talqor_math_atan2",
+                vec![y, x],
+                vec![TyKind::Float64, TyKind::Float64],
+                TyKind::Float64,
+            ))
         }
         // --- abs: polymorphic on int vs float ---
         "abs" => {
-            if args.len() != 1 { return Option::None; }
+            if args.len() != 1 {
+                return Option::None;
+            }
             let a = args[0].clone();
             match a.ty() {
-                TyKind::Float64 =>
-                    Some(make("talqor_math_abs_f64", vec![a],
-                              vec![TyKind::Float64], TyKind::Float64)),
-                _ =>
-                    Some(make("talqor_math_abs_i64", vec![a],
-                              vec![TyKind::Int64], TyKind::Int64)),
+                TyKind::Float64 => Some(make(
+                    "talqor_math_abs_f64",
+                    vec![a],
+                    vec![TyKind::Float64],
+                    TyKind::Float64,
+                )),
+                _ => Some(make(
+                    "talqor_math_abs_i64",
+                    vec![a],
+                    vec![TyKind::Int64],
+                    TyKind::Int64,
+                )),
             }
         }
         // --- min / max: polymorphic on int vs float ---
         "min" | "max" => {
-            if args.len() != 2 { return Option::None; }
+            if args.len() != 2 {
+                return Option::None;
+            }
             let lhs = args[0].clone();
             let rhs = args[1].clone();
             let both_float = lhs.ty() == TyKind::Float64 || rhs.ty() == TyKind::Float64;
@@ -2787,33 +3147,51 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
                 let a = as_f64(lhs);
                 let b = as_f64(rhs);
                 let rt = format!("talqor_math_{}_f64", name);
-                Some(make(&rt, vec![a, b],
-                          vec![TyKind::Float64, TyKind::Float64], TyKind::Float64))
+                Some(make(
+                    &rt,
+                    vec![a, b],
+                    vec![TyKind::Float64, TyKind::Float64],
+                    TyKind::Float64,
+                ))
             } else {
                 let rt = format!("talqor_math_{}_i64", name);
-                Some(make(&rt, vec![lhs, rhs],
-                          vec![TyKind::Int64, TyKind::Int64], TyKind::Int64))
+                Some(make(
+                    &rt,
+                    vec![lhs, rhs],
+                    vec![TyKind::Int64, TyKind::Int64],
+                    TyKind::Int64,
+                ))
             }
         }
         // --- string: unary string -> string ---
         "upper" | "lower" | "trim" => {
-            if args.len() != 1 { return Option::None; }
+            if args.len() != 1 {
+                return Option::None;
+            }
             let s = args[0].clone();
             let rt = format!("talqor_str_{}", name);
             Some(make(&rt, vec![s], vec![TyKind::String], TyKind::String))
         }
         // --- string: (s, needle) -> bool ---
         "contains" | "starts_with" | "ends_with" => {
-            if args.len() != 2 { return Option::None; }
+            if args.len() != 2 {
+                return Option::None;
+            }
             let s = args[0].clone();
             let n = args[1].clone();
             let rt = format!("talqor_str_{}", name);
-            Some(make(&rt, vec![s, n],
-                      vec![TyKind::String, TyKind::String], TyKind::Bool))
+            Some(make(
+                &rt,
+                vec![s, n],
+                vec![TyKind::String, TyKind::String],
+                TyKind::Bool,
+            ))
         }
         // --- string: (s, from, to) -> string ---
         "replace" => {
-            if args.len() != 3 { return Option::None; }
+            if args.len() != 3 {
+                return Option::None;
+            }
             let s = args[0].clone();
             let from = args[1].clone();
             let to = args[2].clone();
@@ -2826,7 +3204,9 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
         }
         // --- string: (s, sep) -> list ---
         "split" => {
-            if args.len() != 2 { return Option::None; }
+            if args.len() != 2 {
+                return Option::None;
+            }
             let s = args[0].clone();
             let sep = args[1].clone();
             Some(make(
@@ -2838,19 +3218,29 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
         }
         // --- io: () -> string ---
         "read_line" => {
-            if !args.is_empty() { return Option::None; }
+            if !args.is_empty() {
+                return Option::None;
+            }
             Some(make("talqor_io_read_line", vec![], vec![], TyKind::String))
         }
         // --- io: (path) -> string ---
         "read_file" => {
-            if args.len() != 1 { return Option::None; }
+            if args.len() != 1 {
+                return Option::None;
+            }
             let p = args[0].clone();
-            Some(make("talqor_io_read_file", vec![p],
-                      vec![TyKind::String], TyKind::String))
+            Some(make(
+                "talqor_io_read_file",
+                vec![p],
+                vec![TyKind::String],
+                TyKind::String,
+            ))
         }
         // --- io: (path, content) -> bool ---
         "write_file" => {
-            if args.len() != 2 { return Option::None; }
+            if args.len() != 2 {
+                return Option::None;
+            }
             let p = args[0].clone();
             let c = args[1].clone();
             Some(make(
@@ -2862,24 +3252,46 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
         }
         // --- io: (path) -> bool ---
         "file_exists" => {
-            if args.len() != 1 { return Option::None; }
+            if args.len() != 1 {
+                return Option::None;
+            }
             let p = args[0].clone();
-            Some(make("talqor_io_file_exists", vec![p],
-                      vec![TyKind::String], TyKind::Bool))
+            Some(make(
+                "talqor_io_file_exists",
+                vec![p],
+                vec![TyKind::String],
+                TyKind::Bool,
+            ))
         }
         // --- json ---
         "loads_object" => {
-            if args.len() != 1 { return Option::None; }
+            if args.len() != 1 {
+                return Option::None;
+            }
             let src = args[0].clone();
-            Some(make("talqor_json_loads_object", vec![src], vec![TyKind::String], TyKind::Dict))
+            Some(make(
+                "talqor_json_loads_object",
+                vec![src],
+                vec![TyKind::String],
+                TyKind::Dict,
+            ))
         }
         "loads_array" => {
-            if args.len() != 1 { return Option::None; }
+            if args.len() != 1 {
+                return Option::None;
+            }
             let src = args[0].clone();
-            Some(make("talqor_json_loads_array", vec![src], vec![TyKind::String], TyKind::List))
+            Some(make(
+                "talqor_json_loads_array",
+                vec![src],
+                vec![TyKind::String],
+                TyKind::List,
+            ))
         }
         "dumps_dict" | "pretty_dict" => {
-            if args.len() != 1 { return Option::None; }
+            if args.len() != 1 {
+                return Option::None;
+            }
             let value = args[0].clone();
             let func = if name == "dumps_dict" {
                 "talqor_json_dumps_dict"
@@ -2889,7 +3301,9 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
             Some(make(func, vec![value], vec![TyKind::Dict], TyKind::String))
         }
         "dumps_list" | "pretty_list" => {
-            if args.len() != 1 { return Option::None; }
+            if args.len() != 1 {
+                return Option::None;
+            }
             let value = args[0].clone();
             let func = if name == "dumps_list" {
                 "talqor_json_dumps_list"
@@ -2900,32 +3314,59 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
         }
         // --- sys ---
         "arg_count" => {
-            if !args.is_empty() { return Option::None; }
+            if !args.is_empty() {
+                return Option::None;
+            }
             Some(make("talqor_sys_arg_count", vec![], vec![], TyKind::Int64))
         }
         "arg_at" => {
-            if args.len() != 1 { return Option::None; }
+            if args.len() != 1 {
+                return Option::None;
+            }
             let idx = args[0].clone();
-            Some(make("talqor_sys_arg_at", vec![idx], vec![TyKind::Int64], TyKind::String))
+            Some(make(
+                "talqor_sys_arg_at",
+                vec![idx],
+                vec![TyKind::Int64],
+                TyKind::String,
+            ))
         }
         "cwd" => {
-            if !args.is_empty() { return Option::None; }
+            if !args.is_empty() {
+                return Option::None;
+            }
             Some(make("talqor_sys_cwd", vec![], vec![], TyKind::String))
         }
         "env" => {
-            if args.len() != 1 { return Option::None; }
+            if args.len() != 1 {
+                return Option::None;
+            }
             let name = args[0].clone();
-            Some(make("talqor_sys_env", vec![name], vec![TyKind::String], TyKind::String))
+            Some(make(
+                "talqor_sys_env",
+                vec![name],
+                vec![TyKind::String],
+                TyKind::String,
+            ))
         }
         // --- path ---
         "join" => {
-            if args.len() != 2 { return Option::None; }
+            if args.len() != 2 {
+                return Option::None;
+            }
             let lhs = args[0].clone();
             let rhs = args[1].clone();
-            Some(make("talqor_path_join", vec![lhs, rhs], vec![TyKind::String, TyKind::String], TyKind::String))
+            Some(make(
+                "talqor_path_join",
+                vec![lhs, rhs],
+                vec![TyKind::String, TyKind::String],
+                TyKind::String,
+            ))
         }
         "basename" | "dirname" | "stem" | "extension" | "normalize" => {
-            if args.len() != 1 { return Option::None; }
+            if args.len() != 1 {
+                return Option::None;
+            }
             let path = args[0].clone();
             let func = match name {
                 "basename" => "talqor_path_basename",
@@ -2939,37 +3380,69 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
         }
         // --- time ---
         "now_ms" => {
-            if !args.is_empty() { return Option::None; }
+            if !args.is_empty() {
+                return Option::None;
+            }
             Some(make("talqor_time_now_ms", vec![], vec![], TyKind::Int64))
         }
         "now_unix" => {
-            if !args.is_empty() { return Option::None; }
-            Some(make("talqor_time_now_unix", vec![], vec![], TyKind::Float64))
+            if !args.is_empty() {
+                return Option::None;
+            }
+            Some(make(
+                "talqor_time_now_unix",
+                vec![],
+                vec![],
+                TyKind::Float64,
+            ))
         }
         "sleep_ms" => {
-            if args.len() != 1 { return Option::None; }
+            if args.len() != 1 {
+                return Option::None;
+            }
             let value = args[0].clone();
-            Some(make("talqor_time_sleep_ms", vec![value], vec![TyKind::Int64], TyKind::Void))
+            Some(make(
+                "talqor_time_sleep_ms",
+                vec![value],
+                vec![TyKind::Int64],
+                TyKind::Void,
+            ))
         }
         // --- hashlib ---
         "sha1" | "sha256" => {
-            if args.len() != 1 { return Option::None; }
+            if args.len() != 1 {
+                return Option::None;
+            }
             let value = args[0].clone();
             let func = if name == "sha1" {
                 "talqor_hash_sha1"
             } else {
                 "talqor_hash_sha256"
             };
-            Some(make(func, vec![value], vec![TyKind::String], TyKind::String))
+            Some(make(
+                func,
+                vec![value],
+                vec![TyKind::String],
+                TyKind::String,
+            ))
         }
         // --- scientific vector kernels ---
         "vector_from_list" => {
-            if args.len() != 1 { return Option::None; }
+            if args.len() != 1 {
+                return Option::None;
+            }
             let value = args[0].clone();
-            Some(make("talqor_vec_from_list", vec![value], vec![TyKind::List], TyKind::Vector))
+            Some(make(
+                "talqor_vec_from_list",
+                vec![value],
+                vec![TyKind::List],
+                TyKind::Vector,
+            ))
         }
         "vector_sum" | "vector_mean" | "vector_std" => {
-            if args.len() != 1 { return Option::None; }
+            if args.len() != 1 {
+                return Option::None;
+            }
             let value = args[0].clone();
             let func = match name {
                 "vector_sum" => "talqor_vec_sum",
@@ -2977,16 +3450,30 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
                 "vector_std" => "talqor_vec_std",
                 _ => unreachable!(),
             };
-            Some(make(func, vec![value], vec![TyKind::Vector], TyKind::Float64))
+            Some(make(
+                func,
+                vec![value],
+                vec![TyKind::Vector],
+                TyKind::Float64,
+            ))
         }
         "vector_dot" => {
-            if args.len() != 2 { return Option::None; }
+            if args.len() != 2 {
+                return Option::None;
+            }
             let lhs = args[0].clone();
             let rhs = args[1].clone();
-            Some(make("talqor_vec_dot", vec![lhs, rhs], vec![TyKind::Vector, TyKind::Vector], TyKind::Float64))
+            Some(make(
+                "talqor_vec_dot",
+                vec![lhs, rhs],
+                vec![TyKind::Vector, TyKind::Vector],
+                TyKind::Float64,
+            ))
         }
         "vector_add" | "vector_sub" => {
-            if args.len() != 2 { return Option::None; }
+            if args.len() != 2 {
+                return Option::None;
+            }
             let lhs = args[0].clone();
             let rhs = args[1].clone();
             let func = if name == "vector_add" {
@@ -2994,17 +3481,31 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
             } else {
                 "talqor_vec_sub"
             };
-            Some(make(func, vec![lhs, rhs], vec![TyKind::Vector, TyKind::Vector], TyKind::Vector))
+            Some(make(
+                func,
+                vec![lhs, rhs],
+                vec![TyKind::Vector, TyKind::Vector],
+                TyKind::Vector,
+            ))
         }
         "vector_scale" => {
-            if args.len() != 2 { return Option::None; }
+            if args.len() != 2 {
+                return Option::None;
+            }
             let value = args[0].clone();
             let factor = as_f64(args[1].clone());
-            Some(make("talqor_vec_scale", vec![value, factor], vec![TyKind::Vector, TyKind::Float64], TyKind::Vector))
+            Some(make(
+                "talqor_vec_scale",
+                vec![value, factor],
+                vec![TyKind::Vector, TyKind::Float64],
+                TyKind::Vector,
+            ))
         }
         // --- tensor runtime / autograd / backend ---
         "tensor_from_list" => {
-            if args.len() != 2 { return Option::None; }
+            if args.len() != 2 {
+                return Option::None;
+            }
             let data = args[0].clone();
             let shape = args[1].clone();
             Some(make(
@@ -3015,7 +3516,9 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
             ))
         }
         "tensor_from_list_grad" => {
-            if args.len() != 3 { return Option::None; }
+            if args.len() != 3 {
+                return Option::None;
+            }
             let data = args[0].clone();
             let shape = args[1].clone();
             let req_grad = args[2].clone();
@@ -3027,7 +3530,9 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
             ))
         }
         "tensor_zeros" | "tensor_ones" => {
-            if args.len() != 1 { return Option::None; }
+            if args.len() != 1 {
+                return Option::None;
+            }
             let shape = args[0].clone();
             let func = if name == "tensor_zeros" {
                 "talqor_tensor_zeros"
@@ -3037,7 +3542,9 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
             Some(make(func, vec![shape], vec![TyKind::List], TyKind::Tensor))
         }
         "tensor_randn" => {
-            if args.len() != 3 { return Option::None; }
+            if args.len() != 3 {
+                return Option::None;
+            }
             let shape = args[0].clone();
             let seed = args[1].clone();
             let scale = as_f64(args[2].clone());
@@ -3049,32 +3556,69 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
             ))
         }
         "tensor_data" => {
-            if args.len() != 1 { return Option::None; }
+            if args.len() != 1 {
+                return Option::None;
+            }
             let t = args[0].clone();
-            Some(make("talqor_tensor_data", vec![t], vec![TyKind::Tensor], TyKind::List))
+            Some(make(
+                "talqor_tensor_data",
+                vec![t],
+                vec![TyKind::Tensor],
+                TyKind::List,
+            ))
         }
         "tensor_shape" => {
-            if args.len() != 1 { return Option::None; }
+            if args.len() != 1 {
+                return Option::None;
+            }
             let t = args[0].clone();
-            Some(make("talqor_tensor_shape", vec![t], vec![TyKind::Tensor], TyKind::List))
+            Some(make(
+                "talqor_tensor_shape",
+                vec![t],
+                vec![TyKind::Tensor],
+                TyKind::List,
+            ))
         }
         "tensor_rank" => {
-            if args.len() != 1 { return Option::None; }
+            if args.len() != 1 {
+                return Option::None;
+            }
             let t = args[0].clone();
-            Some(make("talqor_tensor_rank", vec![t], vec![TyKind::Tensor], TyKind::Int64))
+            Some(make(
+                "talqor_tensor_rank",
+                vec![t],
+                vec![TyKind::Tensor],
+                TyKind::Int64,
+            ))
         }
         "tensor_numel" => {
-            if args.len() != 1 { return Option::None; }
+            if args.len() != 1 {
+                return Option::None;
+            }
             let t = args[0].clone();
-            Some(make("talqor_tensor_numel", vec![t], vec![TyKind::Tensor], TyKind::Int64))
+            Some(make(
+                "talqor_tensor_numel",
+                vec![t],
+                vec![TyKind::Tensor],
+                TyKind::Int64,
+            ))
         }
         "tensor_item" => {
-            if args.len() != 1 { return Option::None; }
+            if args.len() != 1 {
+                return Option::None;
+            }
             let t = args[0].clone();
-            Some(make("talqor_tensor_item", vec![t], vec![TyKind::Tensor], TyKind::Float64))
+            Some(make(
+                "talqor_tensor_item",
+                vec![t],
+                vec![TyKind::Tensor],
+                TyKind::Float64,
+            ))
         }
         "tensor_reshape" | "tensor_view" | "tensor_broadcast_to" => {
-            if args.len() != 2 { return Option::None; }
+            if args.len() != 2 {
+                return Option::None;
+            }
             let t = args[0].clone();
             let shape = args[1].clone();
             let func = match name {
@@ -3091,7 +3635,9 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
             ))
         }
         "tensor_transpose" => {
-            if args.len() != 3 { return Option::None; }
+            if args.len() != 3 {
+                return Option::None;
+            }
             let t = args[0].clone();
             let dim0 = args[1].clone();
             let dim1 = args[2].clone();
@@ -3103,7 +3649,9 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
             ))
         }
         "tensor_slice" => {
-            if args.len() != 3 { return Option::None; }
+            if args.len() != 3 {
+                return Option::None;
+            }
             let t = args[0].clone();
             let start = args[1].clone();
             let end = args[2].clone();
@@ -3115,7 +3663,9 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
             ))
         }
         "tensor_contiguous" => {
-            if args.len() != 1 { return Option::None; }
+            if args.len() != 1 {
+                return Option::None;
+            }
             let t = args[0].clone();
             Some(make(
                 "talqor_tensor_contiguous",
@@ -3124,8 +3674,16 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
                 TyKind::Tensor,
             ))
         }
-        "tensor_add" | "tensor_sub" | "tensor_mul" | "tensor_div" | "tensor_matmul" | "tensor_conv2d_valid" | "tensor_embedding" => {
-            if args.len() != 2 { return Option::None; }
+        "tensor_add"
+        | "tensor_sub"
+        | "tensor_mul"
+        | "tensor_div"
+        | "tensor_matmul"
+        | "tensor_conv2d_valid"
+        | "tensor_embedding" => {
+            if args.len() != 2 {
+                return Option::None;
+            }
             let lhs = args[0].clone();
             let rhs = args[1].clone();
             let func = match name {
@@ -3138,10 +3696,17 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
                 "tensor_embedding" => "talqor_tensor_embedding",
                 _ => unreachable!(),
             };
-            Some(make(func, vec![lhs, rhs], vec![TyKind::Tensor, TyKind::Tensor], TyKind::Tensor))
+            Some(make(
+                func,
+                vec![lhs, rhs],
+                vec![TyKind::Tensor, TyKind::Tensor],
+                TyKind::Tensor,
+            ))
         }
         "tensor_scale" => {
-            if args.len() != 2 { return Option::None; }
+            if args.len() != 2 {
+                return Option::None;
+            }
             let t = args[0].clone();
             let scale = as_f64(args[1].clone());
             Some(make(
@@ -3151,8 +3716,11 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
                 TyKind::Tensor,
             ))
         }
-        "tensor_mean" | "tensor_relu" | "tensor_sigmoid" | "tensor_softmax" | "tensor_gelu" | "tensor_grad" => {
-            if args.len() != 1 { return Option::None; }
+        "tensor_mean" | "tensor_relu" | "tensor_sigmoid" | "tensor_softmax" | "tensor_gelu"
+        | "tensor_grad" => {
+            if args.len() != 1 {
+                return Option::None;
+            }
             let t = args[0].clone();
             let func = match name {
                 "tensor_mean" => "talqor_tensor_mean",
@@ -3166,7 +3734,9 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
             Some(make(func, vec![t], vec![TyKind::Tensor], TyKind::Tensor))
         }
         "tensor_layernorm" => {
-            if args.len() != 4 { return Option::None; }
+            if args.len() != 4 {
+                return Option::None;
+            }
             let input = args[0].clone();
             let gamma = args[1].clone();
             let beta = args[2].clone();
@@ -3174,12 +3744,19 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
             Some(make(
                 "talqor_tensor_layernorm",
                 vec![input, gamma, beta, eps],
-                vec![TyKind::Tensor, TyKind::Tensor, TyKind::Tensor, TyKind::Float64],
+                vec![
+                    TyKind::Tensor,
+                    TyKind::Tensor,
+                    TyKind::Tensor,
+                    TyKind::Float64,
+                ],
                 TyKind::Tensor,
             ))
         }
         "tensor_rmsnorm" => {
-            if args.len() != 3 { return Option::None; }
+            if args.len() != 3 {
+                return Option::None;
+            }
             let input = args[0].clone();
             let weight = args[1].clone();
             let eps = as_f64(args[2].clone());
@@ -3191,7 +3768,9 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
             ))
         }
         "tensor_dropout" => {
-            if args.len() != 4 { return Option::None; }
+            if args.len() != 4 {
+                return Option::None;
+            }
             let input = args[0].clone();
             let p = as_f64(args[1].clone());
             let seed = args[2].clone();
@@ -3199,12 +3778,19 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
             Some(make(
                 "talqor_tensor_dropout",
                 vec![input, p, seed, step],
-                vec![TyKind::Tensor, TyKind::Float64, TyKind::Int64, TyKind::Int64],
+                vec![
+                    TyKind::Tensor,
+                    TyKind::Float64,
+                    TyKind::Int64,
+                    TyKind::Int64,
+                ],
                 TyKind::Tensor,
             ))
         }
         "tensor_requires_grad" => {
-            if args.len() != 1 { return Option::None; }
+            if args.len() != 1 {
+                return Option::None;
+            }
             let t = args[0].clone();
             Some(make(
                 "talqor_tensor_requires_grad",
@@ -3214,7 +3800,9 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
             ))
         }
         "tensor_set_requires_grad" => {
-            if args.len() != 2 { return Option::None; }
+            if args.len() != 2 {
+                return Option::None;
+            }
             let t = args[0].clone();
             let flag = args[1].clone();
             Some(make(
@@ -3225,7 +3813,9 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
             ))
         }
         "tensor_parameter" => {
-            if args.len() != 1 { return Option::None; }
+            if args.len() != 1 {
+                return Option::None;
+            }
             let t = args[0].clone();
             Some(make(
                 "talqor_tensor_parameter",
@@ -3235,11 +3825,20 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
             ))
         }
         "tensor_module_new" => {
-            if !args.is_empty() { return Option::None; }
-            Some(make("talqor_tensor_module_new", vec![], vec![], TyKind::List))
+            if !args.is_empty() {
+                return Option::None;
+            }
+            Some(make(
+                "talqor_tensor_module_new",
+                vec![],
+                vec![],
+                TyKind::List,
+            ))
         }
         "tensor_module_add_parameter" => {
-            if args.len() != 2 { return Option::None; }
+            if args.len() != 2 {
+                return Option::None;
+            }
             let module = args[0].clone();
             let param = args[1].clone();
             Some(make(
@@ -3250,7 +3849,9 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
             ))
         }
         "tensor_module_parameters" => {
-            if args.len() != 1 { return Option::None; }
+            if args.len() != 1 {
+                return Option::None;
+            }
             let module = args[0].clone();
             Some(make(
                 "talqor_tensor_module_parameters",
@@ -3260,7 +3861,9 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
             ))
         }
         "tensor_backward" | "tensor_zero_grad" => {
-            if args.len() != 1 { return Option::None; }
+            if args.len() != 1 {
+                return Option::None;
+            }
             let t = args[0].clone();
             let func = if name == "tensor_backward" {
                 "talqor_tensor_backward"
@@ -3270,7 +3873,9 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
             Some(make(func, vec![t], vec![TyKind::Tensor], TyKind::Void))
         }
         "tensor_sgd_step" => {
-            if args.len() != 2 { return Option::None; }
+            if args.len() != 2 {
+                return Option::None;
+            }
             let param = args[0].clone();
             let lr = as_f64(args[1].clone());
             Some(make(
@@ -3281,7 +3886,9 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
             ))
         }
         "tensor_momentum_step" => {
-            if args.len() != 4 { return Option::None; }
+            if args.len() != 4 {
+                return Option::None;
+            }
             let param = args[0].clone();
             let velocity = args[1].clone();
             let lr = as_f64(args[2].clone());
@@ -3289,12 +3896,19 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
             Some(make(
                 "talqor_tensor_momentum_step",
                 vec![param, velocity, lr, momentum],
-                vec![TyKind::Tensor, TyKind::Tensor, TyKind::Float64, TyKind::Float64],
+                vec![
+                    TyKind::Tensor,
+                    TyKind::Tensor,
+                    TyKind::Float64,
+                    TyKind::Float64,
+                ],
                 TyKind::Void,
             ))
         }
         "tensor_adam_step" => {
-            if args.len() != 8 { return Option::None; }
+            if args.len() != 8 {
+                return Option::None;
+            }
             let param = args[0].clone();
             let m = args[1].clone();
             let v = args[2].clone();
@@ -3320,7 +3934,9 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
             ))
         }
         "tensor_adamw_step" => {
-            if args.len() != 9 { return Option::None; }
+            if args.len() != 9 {
+                return Option::None;
+            }
             let param = args[0].clone();
             let m = args[1].clone();
             let v = args[2].clone();
@@ -3348,7 +3964,9 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
             ))
         }
         "tensor_mse" | "tensor_bce" | "tensor_cross_entropy" => {
-            if args.len() != 2 { return Option::None; }
+            if args.len() != 2 {
+                return Option::None;
+            }
             let pred = args[0].clone();
             let target = args[1].clone();
             let func = match name {
@@ -3365,7 +3983,9 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
             ))
         }
         "tensor_set_backend" => {
-            if args.len() != 1 { return Option::None; }
+            if args.len() != 1 {
+                return Option::None;
+            }
             let name = args[0].clone();
             Some(make(
                 "talqor_tensor_set_backend",
@@ -3375,11 +3995,20 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
             ))
         }
         "tensor_get_backend" => {
-            if !args.is_empty() { return Option::None; }
-            Some(make("talqor_tensor_get_backend", vec![], vec![], TyKind::String))
+            if !args.is_empty() {
+                return Option::None;
+            }
+            Some(make(
+                "talqor_tensor_get_backend",
+                vec![],
+                vec![],
+                TyKind::String,
+            ))
         }
         "tensor_backend_of" => {
-            if args.len() != 1 { return Option::None; }
+            if args.len() != 1 {
+                return Option::None;
+            }
             let t = args[0].clone();
             Some(make(
                 "talqor_tensor_backend_of",
@@ -3389,7 +4018,9 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
             ))
         }
         "tensor_to_device" => {
-            if args.len() != 2 { return Option::None; }
+            if args.len() != 2 {
+                return Option::None;
+            }
             let t = args[0].clone();
             let device = args[1].clone();
             Some(make(
@@ -3400,7 +4031,9 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
             ))
         }
         "tensor_device_of" => {
-            if args.len() != 1 { return Option::None; }
+            if args.len() != 1 {
+                return Option::None;
+            }
             let t = args[0].clone();
             Some(make(
                 "talqor_tensor_device_of",
@@ -3411,12 +4044,21 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
         }
         // --- brook web ---
         "brook_new" => {
-            if args.len() != 1 { return Option::None; }
+            if args.len() != 1 {
+                return Option::None;
+            }
             let addr = args[0].clone();
-            Some(make("talqor_brook_new", vec![addr], vec![TyKind::String], TyKind::Int64))
+            Some(make(
+                "talqor_brook_new",
+                vec![addr],
+                vec![TyKind::String],
+                TyKind::Int64,
+            ))
         }
         "brook_text" => {
-            if args.len() != 3 { return Option::None; }
+            if args.len() != 3 {
+                return Option::None;
+            }
             let handle = args[0].clone();
             let path = args[1].clone();
             let body = args[2].clone();
@@ -3428,7 +4070,9 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
             ))
         }
         "brook_text_method" | "brook_html_method" => {
-            if args.len() != 4 { return Option::None; }
+            if args.len() != 4 {
+                return Option::None;
+            }
             let handle = args[0].clone();
             let method = args[1].clone();
             let path = args[2].clone();
@@ -3441,12 +4085,19 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
             Some(make(
                 func,
                 vec![handle, method, path, body],
-                vec![TyKind::Int64, TyKind::String, TyKind::String, TyKind::String],
+                vec![
+                    TyKind::Int64,
+                    TyKind::String,
+                    TyKind::String,
+                    TyKind::String,
+                ],
                 TyKind::Void,
             ))
         }
         "brook_json_object" => {
-            if args.len() != 3 { return Option::None; }
+            if args.len() != 3 {
+                return Option::None;
+            }
             let handle = args[0].clone();
             let path = args[1].clone();
             let body = args[2].clone();
@@ -3458,7 +4109,9 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
             ))
         }
         "brook_json_object_method" => {
-            if args.len() != 4 { return Option::None; }
+            if args.len() != 4 {
+                return Option::None;
+            }
             let handle = args[0].clone();
             let method = args[1].clone();
             let path = args[2].clone();
@@ -3471,7 +4124,9 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
             ))
         }
         "brook_json_array" => {
-            if args.len() != 3 { return Option::None; }
+            if args.len() != 3 {
+                return Option::None;
+            }
             let handle = args[0].clone();
             let path = args[1].clone();
             let body = args[2].clone();
@@ -3483,7 +4138,9 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
             ))
         }
         "brook_json_array_method" => {
-            if args.len() != 4 { return Option::None; }
+            if args.len() != 4 {
+                return Option::None;
+            }
             let handle = args[0].clone();
             let method = args[1].clone();
             let path = args[2].clone();
@@ -3496,29 +4153,58 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
             ))
         }
         "brook_run" => {
-            if args.len() != 1 { return Option::None; }
+            if args.len() != 1 {
+                return Option::None;
+            }
             let handle = args[0].clone();
-            Some(make("talqor_brook_run", vec![handle], vec![TyKind::Int64], TyKind::Void))
+            Some(make(
+                "talqor_brook_run",
+                vec![handle],
+                vec![TyKind::Int64],
+                TyKind::Void,
+            ))
         }
         // --- Phase 4: async task primitives (ADR 0003 §8) ---
         "timer_sleep" => {
-            if args.len() != 1 { return Option::None; }
+            if args.len() != 1 {
+                return Option::None;
+            }
             let ms = args[0].clone();
-            Some(make("talqor_timer_new", vec![ms],
-                      vec![TyKind::Int64], TyKind::Task))
+            Some(make(
+                "talqor_timer_new",
+                vec![ms],
+                vec![TyKind::Int64],
+                TyKind::Task,
+            ))
         }
         "io_read_line_async" => {
-            if !args.is_empty() { return Option::None; }
-            Some(make("talqor_io_read_line_async", vec![], vec![], TyKind::Task))
+            if !args.is_empty() {
+                return Option::None;
+            }
+            Some(make(
+                "talqor_io_read_line_async",
+                vec![],
+                vec![],
+                TyKind::Task,
+            ))
         }
         // --- python bridge (ADR 0004) ---
         "py_import" => {
-            if args.len() != 1 { return Option::None; }
+            if args.len() != 1 {
+                return Option::None;
+            }
             let name = args[0].clone();
-            Some(make("talqor_py_import", vec![name], vec![TyKind::String], TyKind::PyObject))
+            Some(make(
+                "talqor_py_import",
+                vec![name],
+                vec![TyKind::String],
+                TyKind::PyObject,
+            ))
         }
         "py_call" => {
-            if args.len() != 3 { return Option::None; }
+            if args.len() != 3 {
+                return Option::None;
+            }
             let obj = args[0].clone();
             let method = args[1].clone();
             let py_args = args[2].clone();
@@ -3530,7 +4216,9 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
             ))
         }
         "py_call_func" => {
-            if args.len() != 2 { return Option::None; }
+            if args.len() != 2 {
+                return Option::None;
+            }
             let func = args[0].clone();
             let py_args = args[1].clone();
             Some(make(
@@ -3541,7 +4229,9 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
             ))
         }
         "py_getattr" => {
-            if args.len() != 2 { return Option::None; }
+            if args.len() != 2 {
+                return Option::None;
+            }
             let obj = args[0].clone();
             let name = args[1].clone();
             Some(make(
@@ -3552,7 +4242,9 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
             ))
         }
         "py_setattr" => {
-            if args.len() != 3 { return Option::None; }
+            if args.len() != 3 {
+                return Option::None;
+            }
             let obj = args[0].clone();
             let name = args[1].clone();
             let val = args[2].clone();
@@ -3564,64 +4256,148 @@ fn lower_stdlib_intrinsic(name: &str, args: &[HirExpr]) -> Option<HirExpr> {
             ))
         }
         "py_to_int" => {
-            if args.len() != 1 { return Option::None; }
+            if args.len() != 1 {
+                return Option::None;
+            }
             let obj = args[0].clone();
-            Some(make("talqor_py_to_int", vec![obj], vec![TyKind::PyObject], TyKind::Int64))
+            Some(make(
+                "talqor_py_to_int",
+                vec![obj],
+                vec![TyKind::PyObject],
+                TyKind::Int64,
+            ))
         }
         "py_to_float" => {
-            if args.len() != 1 { return Option::None; }
+            if args.len() != 1 {
+                return Option::None;
+            }
             let obj = args[0].clone();
-            Some(make("talqor_py_to_float", vec![obj], vec![TyKind::PyObject], TyKind::Float64))
+            Some(make(
+                "talqor_py_to_float",
+                vec![obj],
+                vec![TyKind::PyObject],
+                TyKind::Float64,
+            ))
         }
         "py_to_str" => {
-            if args.len() != 1 { return Option::None; }
+            if args.len() != 1 {
+                return Option::None;
+            }
             let obj = args[0].clone();
-            Some(make("talqor_py_to_str", vec![obj], vec![TyKind::PyObject], TyKind::String))
+            Some(make(
+                "talqor_py_to_str",
+                vec![obj],
+                vec![TyKind::PyObject],
+                TyKind::String,
+            ))
         }
         "py_to_bool" => {
-            if args.len() != 1 { return Option::None; }
+            if args.len() != 1 {
+                return Option::None;
+            }
             let obj = args[0].clone();
-            Some(make("talqor_py_to_bool", vec![obj], vec![TyKind::PyObject], TyKind::Bool))
+            Some(make(
+                "talqor_py_to_bool",
+                vec![obj],
+                vec![TyKind::PyObject],
+                TyKind::Bool,
+            ))
         }
         "py_to_list" => {
-            if args.len() != 1 { return Option::None; }
+            if args.len() != 1 {
+                return Option::None;
+            }
             let obj = args[0].clone();
-            Some(make("talqor_py_to_list", vec![obj], vec![TyKind::PyObject], TyKind::List))
+            Some(make(
+                "talqor_py_to_list",
+                vec![obj],
+                vec![TyKind::PyObject],
+                TyKind::List,
+            ))
         }
         "py_to_dict" => {
-            if args.len() != 1 { return Option::None; }
+            if args.len() != 1 {
+                return Option::None;
+            }
             let obj = args[0].clone();
-            Some(make("talqor_py_to_dict", vec![obj], vec![TyKind::PyObject], TyKind::Dict))
+            Some(make(
+                "talqor_py_to_dict",
+                vec![obj],
+                vec![TyKind::PyObject],
+                TyKind::Dict,
+            ))
         }
         "py_from_int" => {
-            if args.len() != 1 { return Option::None; }
+            if args.len() != 1 {
+                return Option::None;
+            }
             let val = args[0].clone();
-            Some(make("talqor_py_from_int", vec![val], vec![TyKind::Int64], TyKind::PyObject))
+            Some(make(
+                "talqor_py_from_int",
+                vec![val],
+                vec![TyKind::Int64],
+                TyKind::PyObject,
+            ))
         }
         "py_from_float" => {
-            if args.len() != 1 { return Option::None; }
+            if args.len() != 1 {
+                return Option::None;
+            }
             let val = args[0].clone();
-            Some(make("talqor_py_from_float", vec![val], vec![TyKind::Float64], TyKind::PyObject))
+            Some(make(
+                "talqor_py_from_float",
+                vec![val],
+                vec![TyKind::Float64],
+                TyKind::PyObject,
+            ))
         }
         "py_from_str" => {
-            if args.len() != 1 { return Option::None; }
+            if args.len() != 1 {
+                return Option::None;
+            }
             let val = args[0].clone();
-            Some(make("talqor_py_from_str", vec![val], vec![TyKind::String], TyKind::PyObject))
+            Some(make(
+                "talqor_py_from_str",
+                vec![val],
+                vec![TyKind::String],
+                TyKind::PyObject,
+            ))
         }
         "py_from_bool" => {
-            if args.len() != 1 { return Option::None; }
+            if args.len() != 1 {
+                return Option::None;
+            }
             let val = args[0].clone();
-            Some(make("talqor_py_from_bool", vec![val], vec![TyKind::Bool], TyKind::PyObject))
+            Some(make(
+                "talqor_py_from_bool",
+                vec![val],
+                vec![TyKind::Bool],
+                TyKind::PyObject,
+            ))
         }
         "py_from_list" => {
-            if args.len() != 1 { return Option::None; }
+            if args.len() != 1 {
+                return Option::None;
+            }
             let val = args[0].clone();
-            Some(make("talqor_py_from_list", vec![val], vec![TyKind::List], TyKind::PyObject))
+            Some(make(
+                "talqor_py_from_list",
+                vec![val],
+                vec![TyKind::List],
+                TyKind::PyObject,
+            ))
         }
         "py_from_dict" => {
-            if args.len() != 1 { return Option::None; }
+            if args.len() != 1 {
+                return Option::None;
+            }
             let val = args[0].clone();
-            Some(make("talqor_py_from_dict", vec![val], vec![TyKind::Dict], TyKind::PyObject))
+            Some(make(
+                "talqor_py_from_dict",
+                vec![val],
+                vec![TyKind::Dict],
+                TyKind::PyObject,
+            ))
         }
         // `run_task` is handled specially in lower_call so that it can
         // recover the inner result type from the async function's
@@ -3649,6 +4425,18 @@ mod tests {
             label,
             stamp
         ))
+    }
+
+    fn source_to_hir(src: &str) -> HirModule {
+        let (program, diag) = crate::parser::parse(src);
+        assert!(
+            !diag.has_errors(),
+            "parse errors: {}",
+            diag.format(src, "<test>")
+        );
+        HirLowering::new_with_module_context(None)
+            .lower(&program)
+            .unwrap_or_else(|d| panic!("HIR errors: {}", d.format(src, "<test>")))
     }
 
     #[test]
@@ -3722,6 +4510,55 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn range_for_lowers_to_dedicated_hir_node() {
+        let hir = source_to_hir(
+            r#"
+            let limit = 10;
+            let step = 2;
+            for i in range(2, limit, step) run {
+                print(i);
+            }
+            "#,
+        );
+
+        match hir.main_body.as_slice() {
+            [HirStmt::Let { .. }, HirStmt::Let { .. }, HirStmt::ForRange {
+                var,
+                start,
+                stop,
+                step,
+                ..
+            }] => {
+                assert_eq!(var, "i");
+                assert!(matches!(start, HirExpr::IntLit(2)));
+                assert!(matches!(stop, HirExpr::Var { name, .. } if name == "limit"));
+                assert!(matches!(step, HirExpr::Var { name, .. } if name == "step"));
+            }
+            other => panic!("expected dedicated ForRange, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn non_range_for_remains_generic_iterable_loop() {
+        let hir = source_to_hir(
+            r#"
+            let items = [1, 2, 3];
+            for item in items run {
+                print(item);
+            }
+            "#,
+        );
+
+        match hir.main_body.as_slice() {
+            [HirStmt::Let { .. }, HirStmt::For { var, iterable, .. }] => {
+                assert_eq!(var, "item");
+                assert!(matches!(iterable, HirExpr::Var { name, .. } if name == "items"));
+            }
+            other => panic!("expected generic For, got {:?}", other),
+        }
     }
 }
 

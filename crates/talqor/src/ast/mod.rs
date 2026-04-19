@@ -425,26 +425,26 @@ pub enum ExprKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinaryOp {
-    Add,     // +
-    Sub,     // -
-    Mul,     // *
-    Div,     // /
-    Mod,     // %
-    Pow,     // ^
-    BitAnd,  // &
-    BitOr,   // |
-    BitXor,  // ^^
-    Shl,     // <<
-    Shr,     // >>
-    And,     // && / and
-    Or,      // || / or
-    Eq,      // ==
-    Ne,      // !=
+    Add,      // +
+    Sub,      // -
+    Mul,      // *
+    Div,      // /
+    Mod,      // %
+    Pow,      // ^
+    BitAnd,   // &
+    BitOr,    // |
+    BitXor,   // ^^
+    Shl,      // <<
+    Shr,      // >>
+    And,      // && / and
+    Or,       // || / or
+    Eq,       // ==
+    Ne,       // !=
     StrictEq, // ===
-    Lt,      // <
-    Gt,      // >
-    Le,      // <=
-    Ge,      // >=
+    Lt,       // <
+    Gt,       // >
+    Le,       // <=
+    Ge,       // >=
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

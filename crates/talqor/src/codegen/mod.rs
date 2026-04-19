@@ -106,273 +106,273 @@ impl<M: Module> CraneliftCompiler<M> {
 
         let rt_sigs: &[(&str, &[Type], Option<Type>)] = &[
             // --- Object operations ---
-            ("talqor_obj_new",        &[I64, I64],      Some(I64)),
-            ("talqor_struct_new",     &[I64, I64],      Some(I64)),
-            ("talqor_obj_get",        &[I64, I64],      Some(I64)),
-            ("talqor_obj_get_f64",    &[I64, I64],      Some(F64)),
-            ("talqor_obj_set",        &[I64, I64, I64], None),
-            ("talqor_obj_set_f64",    &[I64, I64, F64], None),
-            ("talqor_obj_set_tag",    &[I64, I64, I64], None),
-            ("talqor_obj_clone",      &[I64],           Some(I64)),
-
+            ("talqor_obj_new", &[I64, I64], Some(I64)),
+            ("talqor_struct_new", &[I64, I64], Some(I64)),
+            ("talqor_obj_get", &[I64, I64], Some(I64)),
+            ("talqor_obj_get_f64", &[I64, I64], Some(F64)),
+            ("talqor_obj_set", &[I64, I64, I64], None),
+            ("talqor_obj_set_f64", &[I64, I64, F64], None),
+            ("talqor_obj_set_tag", &[I64, I64, I64], None),
+            ("talqor_obj_clone", &[I64], Some(I64)),
             // --- List operations ---
-            ("talqor_list_new",          &[],               Some(I64)),
-            ("talqor_list_push",         &[I64, I64, I64],  None),
-            ("talqor_list_push_f64",     &[I64, F64],       None),
-            ("talqor_list_len",          &[I64],            Some(I64)),
-            ("talqor_list_get_tag",      &[I64, I64],       Some(I64)),
-            ("talqor_list_get_data",     &[I64, I64],       Some(I64)),
-            ("talqor_list_get_data_f64", &[I64, I64],       Some(F64)),
-            ("talqor_list_set",          &[I64, I64, I64, I64], None),
-            ("talqor_list_slice",        &[I64, I64, I64],  Some(I64)),
-
+            ("talqor_list_new", &[], Some(I64)),
+            ("talqor_list_push", &[I64, I64, I64], None),
+            ("talqor_list_push_f64", &[I64, F64], None),
+            ("talqor_list_len", &[I64], Some(I64)),
+            ("talqor_list_get_tag", &[I64, I64], Some(I64)),
+            ("talqor_list_get_data", &[I64, I64], Some(I64)),
+            ("talqor_list_get_data_f64", &[I64, I64], Some(F64)),
+            ("talqor_list_set", &[I64, I64, I64, I64], None),
+            ("talqor_list_slice", &[I64, I64, I64], Some(I64)),
             // --- Tuple operations ---
-            ("talqor_tuple_new",          &[I64],              Some(I64)),
-            ("talqor_tuple_set",          &[I64, I64, I64, I64], None),
-            ("talqor_tuple_set_f64",      &[I64, I64, F64],   None),
-            ("talqor_tuple_get_tag",      &[I64, I64],        Some(I64)),
-            ("talqor_tuple_get_data",     &[I64, I64],        Some(I64)),
-            ("talqor_tuple_get_data_f64", &[I64, I64],        Some(F64)),
-            ("talqor_tuple_len",          &[I64],             Some(I64)),
-
+            ("talqor_tuple_new", &[I64], Some(I64)),
+            ("talqor_tuple_set", &[I64, I64, I64, I64], None),
+            ("talqor_tuple_set_f64", &[I64, I64, F64], None),
+            ("talqor_tuple_get_tag", &[I64, I64], Some(I64)),
+            ("talqor_tuple_get_data", &[I64, I64], Some(I64)),
+            ("talqor_tuple_get_data_f64", &[I64, I64], Some(F64)),
+            ("talqor_tuple_len", &[I64], Some(I64)),
             // --- Dict operations ---
-            ("talqor_dict_new",          &[],                   Some(I64)),
-            ("talqor_dict_set",          &[I64, I64, I64, I64], None),
-            ("talqor_dict_set_f64",      &[I64, I64, F64],     None),
-            ("talqor_dict_get_tag",      &[I64, I64],          Some(I64)),
-            ("talqor_dict_get_data",     &[I64, I64],          Some(I64)),
-            ("talqor_dict_get_data_f64", &[I64, I64],          Some(F64)),
-            ("talqor_dict_len",          &[I64],               Some(I64)),
-
+            ("talqor_dict_new", &[], Some(I64)),
+            ("talqor_dict_set", &[I64, I64, I64, I64], None),
+            ("talqor_dict_set_f64", &[I64, I64, F64], None),
+            ("talqor_dict_get_tag", &[I64, I64], Some(I64)),
+            ("talqor_dict_get_data", &[I64, I64], Some(I64)),
+            ("talqor_dict_get_data_f64", &[I64, I64], Some(F64)),
+            ("talqor_dict_len", &[I64], Some(I64)),
             // --- Vector operations ---
-            ("talqor_vec_new",   &[],              Some(I64)),
-            ("talqor_vec_push",  &[I64, F64],      None),
-            ("talqor_vec_get",   &[I64, I64],      Some(F64)),
-            ("talqor_vec_set",   &[I64, I64, F64], None),
-            ("talqor_vec_len",   &[I64],           Some(I64)),
-
+            ("talqor_vec_new", &[], Some(I64)),
+            ("talqor_vec_push", &[I64, F64], None),
+            ("talqor_vec_get", &[I64, I64], Some(F64)),
+            ("talqor_vec_set", &[I64, I64, F64], None),
+            ("talqor_vec_len", &[I64], Some(I64)),
             // --- Closure operations ---
-            ("talqor_closure_new",      &[I64, I64], Some(I64)),
-            ("talqor_closure_get_func", &[I64],      Some(I64)),
-            ("talqor_closure_get_env",  &[I64, I64], Some(I64)),
-            ("talqor_closure_set_env",  &[I64, I64, I64], None),
+            ("talqor_closure_new", &[I64, I64], Some(I64)),
+            ("talqor_closure_get_func", &[I64], Some(I64)),
+            ("talqor_closure_get_env", &[I64, I64], Some(I64)),
+            ("talqor_closure_set_env", &[I64, I64, I64], None),
             ("talqor_closure_set_env_tag", &[I64, I64, I64], None),
-
             // --- Iterator operations ---
-            ("talqor_iter_begin",      &[],               None),
-            ("talqor_iter_yield",      &[I64, I64],       None),
-            ("talqor_iter_yield_f64",  &[F64],            None),
-            ("talqor_iter_end",        &[],               Some(I64)),
-            ("talqor_iter_from_list",  &[I64],            Some(I64)),
-            ("talqor_iter_from_range", &[I64, I64, I64],  Some(I64)),
-            ("talqor_iter_has_next",   &[I64],            Some(I64)),
-            ("talqor_iter_next_tag",   &[I64],            Some(I64)),
-            ("talqor_iter_next_data",  &[I64],            Some(I64)),
-
+            ("talqor_iter_begin", &[], None),
+            ("talqor_iter_yield", &[I64, I64], None),
+            ("talqor_iter_yield_f64", &[F64], None),
+            ("talqor_iter_end", &[], Some(I64)),
+            ("talqor_iter_from_list", &[I64], Some(I64)),
+            ("talqor_iter_from_range", &[I64, I64, I64], Some(I64)),
+            ("talqor_iter_has_next", &[I64], Some(I64)),
+            ("talqor_iter_next_tag", &[I64], Some(I64)),
+            ("talqor_iter_next_data", &[I64], Some(I64)),
             // --- Exception operations ---
-            ("talqor_raise",           &[I64], None),
-            ("talqor_has_exception",   &[],    Some(I64)),
-            ("talqor_get_exception",   &[],    Some(I64)),
-            ("talqor_clear_exception", &[],    None),
-            ("talqor_giveup",          &[I64], None),
-
+            ("talqor_raise", &[I64], None),
+            ("talqor_has_exception", &[], Some(I64)),
+            ("talqor_get_exception", &[], Some(I64)),
+            ("talqor_clear_exception", &[], None),
+            ("talqor_giveup", &[I64], None),
             // --- Print operations (Phase 1 legacy — single-arg print + newline) ---
-            ("talqor_print_int",   &[I64], None),
+            ("talqor_print_int", &[I64], None),
             ("talqor_print_float", &[F64], None),
-            ("talqor_print_bool",  &[I64], None),
-            ("talqor_print_str",   &[I64], None),
-
+            ("talqor_print_bool", &[I64], None),
+            ("talqor_print_str", &[I64], None),
             // --- Write operations (Phase 2 multi-arg print) ---
-            ("talqor_write_int",     &[I64], None),
-            ("talqor_write_float",   &[F64], None),
-            ("talqor_write_bool",    &[I64], None),
-            ("talqor_write_str",     &[I64], None),
-            ("talqor_write_obj",     &[I64], None),
-            ("talqor_write_tagged",  &[I64, I64], None),
-            ("talqor_write_list",    &[I64], None),
-            ("talqor_write_tuple",   &[I64], None),
-            ("talqor_write_dict",    &[I64], None),
-            ("talqor_write_vec",     &[I64], None),
-            ("talqor_write_tensor",  &[I64], None),
-            ("talqor_write_space",   &[],    None),
-            ("talqor_write_newline", &[],    None),
-
+            ("talqor_write_int", &[I64], None),
+            ("talqor_write_float", &[F64], None),
+            ("talqor_write_bool", &[I64], None),
+            ("talqor_write_str", &[I64], None),
+            ("talqor_write_obj", &[I64], None),
+            ("talqor_write_tagged", &[I64, I64], None),
+            ("talqor_write_list", &[I64], None),
+            ("talqor_write_tuple", &[I64], None),
+            ("talqor_write_dict", &[I64], None),
+            ("talqor_write_vec", &[I64], None),
+            ("talqor_write_tensor", &[I64], None),
+            ("talqor_write_space", &[], None),
+            ("talqor_write_newline", &[], None),
             // --- String operations ---
-            ("talqor_str_from_int",   &[I64],      Some(I64)),
-            ("talqor_str_from_float", &[F64],      Some(I64)),
-            ("talqor_str_from_bool",  &[I64],      Some(I64)),
-            ("talqor_str_concat",     &[I64, I64], Some(I64)),
-            ("talqor_str_lit",        &[I64, I64], Some(I64)),
-            ("talqor_str_eq",         &[I64, I64], Some(I64)),
-            ("talqor_str_len",        &[I64],      Some(I64)),
-
+            ("talqor_str_from_int", &[I64], Some(I64)),
+            ("talqor_str_from_float", &[F64], Some(I64)),
+            ("talqor_str_from_bool", &[I64], Some(I64)),
+            ("talqor_str_concat", &[I64, I64], Some(I64)),
+            ("talqor_str_lit", &[I64, I64], Some(I64)),
+            ("talqor_str_eq", &[I64, I64], Some(I64)),
+            ("talqor_str_len", &[I64], Some(I64)),
             // --- Math / builtins ---
-            ("talqor_pow_int",   &[I64, I64], Some(I64)),
+            ("talqor_pow_int", &[I64, I64], Some(I64)),
             ("talqor_pow_float", &[F64, F64], Some(F64)),
-            ("talqor_range",     &[I64, I64, I64], Some(I64)),
-            ("talqor_len",       &[I64, I64], Some(I64)),
-            ("talqor_type_of",   &[I64],      Some(I64)),
-            ("talqor_int_cast",  &[I64, I64], Some(I64)),
-            ("talqor_float_cast",&[I64, I64], Some(F64)),
-            ("talqor_append",    &[I64, I64, I64], None),
-            ("talqor_arc_retain",  &[I64, I64], None),
+            ("talqor_range", &[I64, I64, I64], Some(I64)),
+            ("talqor_len", &[I64, I64], Some(I64)),
+            ("talqor_type_of", &[I64], Some(I64)),
+            ("talqor_int_cast", &[I64, I64], Some(I64)),
+            ("talqor_float_cast", &[I64, I64], Some(F64)),
+            ("talqor_append", &[I64, I64, I64], None),
+            ("talqor_arc_retain", &[I64, I64], None),
             ("talqor_arc_release", &[I64, I64], None),
-            ("talqor_flush",     &[],         None),
-
+            ("talqor_flush", &[], None),
             // --- Stdlib: math ---
-            ("talqor_math_sqrt",    &[F64], Some(F64)),
-            ("talqor_math_sin",     &[F64], Some(F64)),
-            ("talqor_math_cos",     &[F64], Some(F64)),
-            ("talqor_math_tan",     &[F64], Some(F64)),
-            ("talqor_math_asin",    &[F64], Some(F64)),
-            ("talqor_math_acos",    &[F64], Some(F64)),
-            ("talqor_math_atan",    &[F64], Some(F64)),
-            ("talqor_math_atan2",   &[F64, F64], Some(F64)),
-            ("talqor_math_log",     &[F64], Some(F64)),
-            ("talqor_math_log10",   &[F64], Some(F64)),
-            ("talqor_math_log2",    &[F64], Some(F64)),
-            ("talqor_math_exp",     &[F64], Some(F64)),
-            ("talqor_math_floor",   &[F64], Some(F64)),
-            ("talqor_math_ceil",    &[F64], Some(F64)),
-            ("talqor_math_round",   &[F64], Some(F64)),
+            ("talqor_math_sqrt", &[F64], Some(F64)),
+            ("talqor_math_sin", &[F64], Some(F64)),
+            ("talqor_math_cos", &[F64], Some(F64)),
+            ("talqor_math_tan", &[F64], Some(F64)),
+            ("talqor_math_asin", &[F64], Some(F64)),
+            ("talqor_math_acos", &[F64], Some(F64)),
+            ("talqor_math_atan", &[F64], Some(F64)),
+            ("talqor_math_atan2", &[F64, F64], Some(F64)),
+            ("talqor_math_log", &[F64], Some(F64)),
+            ("talqor_math_log10", &[F64], Some(F64)),
+            ("talqor_math_log2", &[F64], Some(F64)),
+            ("talqor_math_exp", &[F64], Some(F64)),
+            ("talqor_math_floor", &[F64], Some(F64)),
+            ("talqor_math_ceil", &[F64], Some(F64)),
+            ("talqor_math_round", &[F64], Some(F64)),
             ("talqor_math_abs_f64", &[F64], Some(F64)),
             ("talqor_math_abs_i64", &[I64], Some(I64)),
             ("talqor_math_min_i64", &[I64, I64], Some(I64)),
             ("talqor_math_max_i64", &[I64, I64], Some(I64)),
             ("talqor_math_min_f64", &[F64, F64], Some(F64)),
             ("talqor_math_max_f64", &[F64, F64], Some(F64)),
-
             // --- Stdlib: string ---
-            ("talqor_str_upper",       &[I64],      Some(I64)),
-            ("talqor_str_lower",       &[I64],      Some(I64)),
-            ("talqor_str_trim",        &[I64],      Some(I64)),
-            ("talqor_str_contains",    &[I64, I64], Some(I64)),
+            ("talqor_str_upper", &[I64], Some(I64)),
+            ("talqor_str_lower", &[I64], Some(I64)),
+            ("talqor_str_trim", &[I64], Some(I64)),
+            ("talqor_str_contains", &[I64, I64], Some(I64)),
             ("talqor_str_starts_with", &[I64, I64], Some(I64)),
-            ("talqor_str_ends_with",   &[I64, I64], Some(I64)),
-            ("talqor_str_replace",     &[I64, I64, I64], Some(I64)),
-            ("talqor_str_split",       &[I64, I64], Some(I64)),
-
+            ("talqor_str_ends_with", &[I64, I64], Some(I64)),
+            ("talqor_str_replace", &[I64, I64, I64], Some(I64)),
+            ("talqor_str_split", &[I64, I64], Some(I64)),
             // --- Stdlib: io ---
-            ("talqor_io_read_line",    &[],    Some(I64)),
-            ("talqor_io_read_file",    &[I64], Some(I64)),
-            ("talqor_io_write_file",   &[I64, I64], Some(I64)),
-            ("talqor_io_file_exists",  &[I64], Some(I64)),
-
+            ("talqor_io_read_line", &[], Some(I64)),
+            ("talqor_io_read_file", &[I64], Some(I64)),
+            ("talqor_io_write_file", &[I64, I64], Some(I64)),
+            ("talqor_io_file_exists", &[I64], Some(I64)),
             // --- Stdlib: json / sys / path / scientific kernels / brook ---
             ("talqor_json_loads_object", &[I64], Some(I64)),
-            ("talqor_json_loads_array",  &[I64], Some(I64)),
-            ("talqor_json_dumps_dict",   &[I64], Some(I64)),
-            ("talqor_json_dumps_list",   &[I64], Some(I64)),
-            ("talqor_json_pretty_dict",  &[I64], Some(I64)),
-            ("talqor_json_pretty_list",  &[I64], Some(I64)),
-            ("talqor_sys_arg_count",     &[],    Some(I64)),
-            ("talqor_sys_arg_at",        &[I64], Some(I64)),
-            ("talqor_sys_cwd",           &[],    Some(I64)),
-            ("talqor_sys_env",           &[I64], Some(I64)),
-            ("talqor_path_join",         &[I64, I64], Some(I64)),
-            ("talqor_path_basename",     &[I64], Some(I64)),
-            ("talqor_path_dirname",      &[I64], Some(I64)),
-            ("talqor_path_stem",         &[I64], Some(I64)),
-            ("talqor_path_extension",    &[I64], Some(I64)),
-            ("talqor_path_normalize",    &[I64], Some(I64)),
-            ("talqor_time_now_ms",       &[],         Some(I64)),
-            ("talqor_time_now_unix",     &[],         Some(F64)),
-            ("talqor_time_sleep_ms",     &[I64],      None),
-            ("talqor_hash_sha1",         &[I64],      Some(I64)),
-            ("talqor_hash_sha256",       &[I64],      Some(I64)),
-            ("talqor_vec_from_list",     &[I64],      Some(I64)),
-            ("talqor_vec_sum",           &[I64],      Some(F64)),
-            ("talqor_vec_mean",          &[I64],      Some(F64)),
-            ("talqor_vec_dot",           &[I64, I64], Some(F64)),
-            ("talqor_vec_add",           &[I64, I64], Some(I64)),
-            ("talqor_vec_sub",           &[I64, I64], Some(I64)),
-            ("talqor_vec_scale",         &[I64, F64], Some(I64)),
-            ("talqor_vec_std",           &[I64],      Some(F64)),
+            ("talqor_json_loads_array", &[I64], Some(I64)),
+            ("talqor_json_dumps_dict", &[I64], Some(I64)),
+            ("talqor_json_dumps_list", &[I64], Some(I64)),
+            ("talqor_json_pretty_dict", &[I64], Some(I64)),
+            ("talqor_json_pretty_list", &[I64], Some(I64)),
+            ("talqor_sys_arg_count", &[], Some(I64)),
+            ("talqor_sys_arg_at", &[I64], Some(I64)),
+            ("talqor_sys_cwd", &[], Some(I64)),
+            ("talqor_sys_env", &[I64], Some(I64)),
+            ("talqor_path_join", &[I64, I64], Some(I64)),
+            ("talqor_path_basename", &[I64], Some(I64)),
+            ("talqor_path_dirname", &[I64], Some(I64)),
+            ("talqor_path_stem", &[I64], Some(I64)),
+            ("talqor_path_extension", &[I64], Some(I64)),
+            ("talqor_path_normalize", &[I64], Some(I64)),
+            ("talqor_time_now_ms", &[], Some(I64)),
+            ("talqor_time_now_unix", &[], Some(F64)),
+            ("talqor_time_sleep_ms", &[I64], None),
+            ("talqor_hash_sha1", &[I64], Some(I64)),
+            ("talqor_hash_sha256", &[I64], Some(I64)),
+            ("talqor_vec_from_list", &[I64], Some(I64)),
+            ("talqor_vec_sum", &[I64], Some(F64)),
+            ("talqor_vec_mean", &[I64], Some(F64)),
+            ("talqor_vec_dot", &[I64, I64], Some(F64)),
+            ("talqor_vec_add", &[I64, I64], Some(I64)),
+            ("talqor_vec_sub", &[I64, I64], Some(I64)),
+            ("talqor_vec_scale", &[I64, F64], Some(I64)),
+            ("talqor_vec_std", &[I64], Some(F64)),
             // Tensor runtime / autograd / backend
-            ("talqor_tensor_from_list",          &[I64, I64], Some(I64)),
-            ("talqor_tensor_from_list_grad",     &[I64, I64, I64], Some(I64)),
-            ("talqor_tensor_zeros",              &[I64], Some(I64)),
-            ("talqor_tensor_ones",               &[I64], Some(I64)),
-            ("talqor_tensor_randn",              &[I64, I64, F64], Some(I64)),
-            ("talqor_tensor_data",               &[I64], Some(I64)),
-            ("talqor_tensor_shape",              &[I64], Some(I64)),
-            ("talqor_tensor_rank",               &[I64], Some(I64)),
-            ("talqor_tensor_numel",              &[I64], Some(I64)),
-            ("talqor_tensor_item",               &[I64], Some(F64)),
-            ("talqor_tensor_reshape",            &[I64, I64], Some(I64)),
-            ("talqor_tensor_view",               &[I64, I64], Some(I64)),
-            ("talqor_tensor_transpose",          &[I64, I64, I64], Some(I64)),
-            ("talqor_tensor_slice",              &[I64, I64, I64], Some(I64)),
-            ("talqor_tensor_broadcast_to",       &[I64, I64], Some(I64)),
-            ("talqor_tensor_contiguous",         &[I64], Some(I64)),
-            ("talqor_tensor_add",                &[I64, I64], Some(I64)),
-            ("talqor_tensor_sub",                &[I64, I64], Some(I64)),
-            ("talqor_tensor_mul",                &[I64, I64], Some(I64)),
-            ("talqor_tensor_div",                &[I64, I64], Some(I64)),
-            ("talqor_tensor_scale",              &[I64, F64], Some(I64)),
-            ("talqor_tensor_matmul",             &[I64, I64], Some(I64)),
-            ("talqor_tensor_mean",               &[I64], Some(I64)),
-            ("talqor_tensor_relu",               &[I64], Some(I64)),
-            ("talqor_tensor_sigmoid",            &[I64], Some(I64)),
-            ("talqor_tensor_softmax",            &[I64], Some(I64)),
-            ("talqor_tensor_gelu",               &[I64], Some(I64)),
-            ("talqor_tensor_conv2d_valid",       &[I64, I64], Some(I64)),
-            ("talqor_tensor_embedding",          &[I64, I64], Some(I64)),
-            ("talqor_tensor_layernorm",          &[I64, I64, I64, F64], Some(I64)),
-            ("talqor_tensor_rmsnorm",            &[I64, I64, F64], Some(I64)),
-            ("talqor_tensor_dropout",            &[I64, F64, I64, I64], Some(I64)),
-            ("talqor_tensor_requires_grad",      &[I64], Some(I64)),
-            ("talqor_tensor_set_requires_grad",  &[I64, I64], None),
-            ("talqor_tensor_parameter",          &[I64], Some(I64)),
-            ("talqor_tensor_module_new",         &[], Some(I64)),
-            ("talqor_tensor_module_add_parameter",&[I64, I64], None),
-            ("talqor_tensor_module_parameters",  &[I64], Some(I64)),
-            ("talqor_tensor_backward",           &[I64], None),
-            ("talqor_tensor_zero_grad",          &[I64], None),
-            ("talqor_tensor_grad",               &[I64], Some(I64)),
-            ("talqor_tensor_sgd_step",           &[I64, F64], None),
-            ("talqor_tensor_momentum_step",      &[I64, I64, F64, F64], None),
-            ("talqor_tensor_adam_step",          &[I64, I64, I64, F64, F64, F64, F64, I64], None),
-            ("talqor_tensor_adamw_step",         &[I64, I64, I64, F64, F64, F64, F64, F64, I64], None),
-            ("talqor_tensor_mse",                &[I64, I64], Some(I64)),
-            ("talqor_tensor_bce",                &[I64, I64], Some(I64)),
-            ("talqor_tensor_cross_entropy",      &[I64, I64], Some(I64)),
-            ("talqor_tensor_set_backend",        &[I64], Some(I64)),
-            ("talqor_tensor_get_backend",        &[], Some(I64)),
-            ("talqor_tensor_backend_of",         &[I64], Some(I64)),
-            ("talqor_tensor_to_device",          &[I64, I64], Some(I64)),
-            ("talqor_tensor_device_of",          &[I64], Some(I64)),
-            ("talqor_brook_new",         &[I64],           Some(I64)),
-            ("talqor_brook_text",        &[I64, I64, I64], None),
+            ("talqor_tensor_from_list", &[I64, I64], Some(I64)),
+            ("talqor_tensor_from_list_grad", &[I64, I64, I64], Some(I64)),
+            ("talqor_tensor_zeros", &[I64], Some(I64)),
+            ("talqor_tensor_ones", &[I64], Some(I64)),
+            ("talqor_tensor_randn", &[I64, I64, F64], Some(I64)),
+            ("talqor_tensor_data", &[I64], Some(I64)),
+            ("talqor_tensor_shape", &[I64], Some(I64)),
+            ("talqor_tensor_rank", &[I64], Some(I64)),
+            ("talqor_tensor_numel", &[I64], Some(I64)),
+            ("talqor_tensor_item", &[I64], Some(F64)),
+            ("talqor_tensor_reshape", &[I64, I64], Some(I64)),
+            ("talqor_tensor_view", &[I64, I64], Some(I64)),
+            ("talqor_tensor_transpose", &[I64, I64, I64], Some(I64)),
+            ("talqor_tensor_slice", &[I64, I64, I64], Some(I64)),
+            ("talqor_tensor_broadcast_to", &[I64, I64], Some(I64)),
+            ("talqor_tensor_contiguous", &[I64], Some(I64)),
+            ("talqor_tensor_add", &[I64, I64], Some(I64)),
+            ("talqor_tensor_sub", &[I64, I64], Some(I64)),
+            ("talqor_tensor_mul", &[I64, I64], Some(I64)),
+            ("talqor_tensor_div", &[I64, I64], Some(I64)),
+            ("talqor_tensor_scale", &[I64, F64], Some(I64)),
+            ("talqor_tensor_matmul", &[I64, I64], Some(I64)),
+            ("talqor_tensor_mean", &[I64], Some(I64)),
+            ("talqor_tensor_relu", &[I64], Some(I64)),
+            ("talqor_tensor_sigmoid", &[I64], Some(I64)),
+            ("talqor_tensor_softmax", &[I64], Some(I64)),
+            ("talqor_tensor_gelu", &[I64], Some(I64)),
+            ("talqor_tensor_conv2d_valid", &[I64, I64], Some(I64)),
+            ("talqor_tensor_embedding", &[I64, I64], Some(I64)),
+            ("talqor_tensor_layernorm", &[I64, I64, I64, F64], Some(I64)),
+            ("talqor_tensor_rmsnorm", &[I64, I64, F64], Some(I64)),
+            ("talqor_tensor_dropout", &[I64, F64, I64, I64], Some(I64)),
+            ("talqor_tensor_requires_grad", &[I64], Some(I64)),
+            ("talqor_tensor_set_requires_grad", &[I64, I64], None),
+            ("talqor_tensor_parameter", &[I64], Some(I64)),
+            ("talqor_tensor_module_new", &[], Some(I64)),
+            ("talqor_tensor_module_add_parameter", &[I64, I64], None),
+            ("talqor_tensor_module_parameters", &[I64], Some(I64)),
+            ("talqor_tensor_backward", &[I64], None),
+            ("talqor_tensor_zero_grad", &[I64], None),
+            ("talqor_tensor_grad", &[I64], Some(I64)),
+            ("talqor_tensor_sgd_step", &[I64, F64], None),
+            ("talqor_tensor_momentum_step", &[I64, I64, F64, F64], None),
+            (
+                "talqor_tensor_adam_step",
+                &[I64, I64, I64, F64, F64, F64, F64, I64],
+                None,
+            ),
+            (
+                "talqor_tensor_adamw_step",
+                &[I64, I64, I64, F64, F64, F64, F64, F64, I64],
+                None,
+            ),
+            ("talqor_tensor_mse", &[I64, I64], Some(I64)),
+            ("talqor_tensor_bce", &[I64, I64], Some(I64)),
+            ("talqor_tensor_cross_entropy", &[I64, I64], Some(I64)),
+            ("talqor_tensor_set_backend", &[I64], Some(I64)),
+            ("talqor_tensor_get_backend", &[], Some(I64)),
+            ("talqor_tensor_backend_of", &[I64], Some(I64)),
+            ("talqor_tensor_to_device", &[I64, I64], Some(I64)),
+            ("talqor_tensor_device_of", &[I64], Some(I64)),
+            ("talqor_brook_new", &[I64], Some(I64)),
+            ("talqor_brook_text", &[I64, I64, I64], None),
             ("talqor_brook_text_method", &[I64, I64, I64, I64], None),
             ("talqor_brook_html_method", &[I64, I64, I64, I64], None),
             ("talqor_brook_json_object", &[I64, I64, I64], None),
-            ("talqor_brook_json_object_method", &[I64, I64, I64, I64], None),
-            ("talqor_brook_json_array",  &[I64, I64, I64], None),
-            ("talqor_brook_json_array_method", &[I64, I64, I64, I64], None),
-            ("talqor_brook_run",         &[I64],           None),
-
+            (
+                "talqor_brook_json_object_method",
+                &[I64, I64, I64, I64],
+                None,
+            ),
+            ("talqor_brook_json_array", &[I64, I64, I64], None),
+            (
+                "talqor_brook_json_array_method",
+                &[I64, I64, I64, I64],
+                None,
+            ),
+            ("talqor_brook_run", &[I64], None),
             // --- Phase 4: async task runtime (ADR 0003) ---
-            ("talqor_task_new",           &[I64, I64, I64], Some(I64)),
-            ("talqor_timer_new",          &[I64],           Some(I64)),
-            ("talqor_io_read_line_async", &[],              Some(I64)),
-            ("talqor_task_get_state",     &[I64],           Some(I64)),
-            ("talqor_task_set_state",     &[I64, I64],      None),
+            ("talqor_task_new", &[I64, I64, I64], Some(I64)),
+            ("talqor_timer_new", &[I64], Some(I64)),
+            ("talqor_io_read_line_async", &[], Some(I64)),
+            ("talqor_task_get_state", &[I64], Some(I64)),
+            ("talqor_task_set_state", &[I64, I64], None),
             ("talqor_task_set_local_i64", &[I64, I64, I64], None),
-            ("talqor_task_get_local_i64", &[I64, I64],      Some(I64)),
+            ("talqor_task_get_local_i64", &[I64, I64], Some(I64)),
             ("talqor_task_set_local_f64", &[I64, I64, F64], None),
-            ("talqor_task_get_local_f64", &[I64, I64],      Some(F64)),
-            ("talqor_task_set_awaiting",  &[I64, I64],      None),
-            ("talqor_task_get_awaiting",  &[I64],           Some(I64)),
-            ("talqor_task_propagate_error",&[I64],          None),
-            ("talqor_task_await_result",  &[I64, I64],      Some(I64)),
-            ("talqor_task_set_result_i64",&[I64, I64, I64], None),
-            ("talqor_task_set_result_f64",&[I64, F64],      None),
-            ("talqor_task_get_result_i64",&[I64],           Some(I64)),
-            ("talqor_task_get_result_f64",&[I64],           Some(F64)),
-            ("talqor_task_get_status",    &[I64],           Some(I64)),
-            ("talqor_task_poll",          &[I64],           Some(I64)),
-            ("talqor_task_run",           &[I64],           Some(I64)),
+            ("talqor_task_get_local_f64", &[I64, I64], Some(F64)),
+            ("talqor_task_set_awaiting", &[I64, I64], None),
+            ("talqor_task_get_awaiting", &[I64], Some(I64)),
+            ("talqor_task_propagate_error", &[I64], None),
+            ("talqor_task_await_result", &[I64, I64], Some(I64)),
+            ("talqor_task_set_result_i64", &[I64, I64, I64], None),
+            ("talqor_task_set_result_f64", &[I64, F64], None),
+            ("talqor_task_get_result_i64", &[I64], Some(I64)),
+            ("talqor_task_get_result_f64", &[I64], Some(F64)),
+            ("talqor_task_get_status", &[I64], Some(I64)),
+            ("talqor_task_poll", &[I64], Some(I64)),
+            ("talqor_task_run", &[I64], Some(I64)),
         ];
 
         for (name, params, ret) in rt_sigs {
@@ -394,23 +394,23 @@ impl<M: Module> CraneliftCompiler<M> {
         #[cfg(feature = "python")]
         {
             let py_rt_sigs: &[(&str, &[Type], Option<Type>)] = &[
-                ("talqor_py_import",     &[I64],           Some(I64)),
-                ("talqor_py_call",       &[I64, I64, I64], Some(I64)),
-                ("talqor_py_call_func",  &[I64, I64],      Some(I64)),
-                ("talqor_py_getattr",    &[I64, I64],      Some(I64)),
-                ("talqor_py_setattr",    &[I64, I64, I64], Some(I64)),
-                ("talqor_py_to_int",     &[I64],           Some(I64)),
-                ("talqor_py_to_float",   &[I64],           Some(F64)),
-                ("talqor_py_to_str",     &[I64],           Some(I64)),
-                ("talqor_py_to_bool",    &[I64],           Some(I64)),
-                ("talqor_py_to_list",    &[I64],           Some(I64)),
-                ("talqor_py_to_dict",    &[I64],           Some(I64)),
-                ("talqor_py_from_int",   &[I64],           Some(I64)),
-                ("talqor_py_from_float", &[F64],           Some(I64)),
-                ("talqor_py_from_str",   &[I64],           Some(I64)),
-                ("talqor_py_from_bool",  &[I64],           Some(I64)),
-                ("talqor_py_from_list",  &[I64],           Some(I64)),
-                ("talqor_py_from_dict",  &[I64],           Some(I64)),
+                ("talqor_py_import", &[I64], Some(I64)),
+                ("talqor_py_call", &[I64, I64, I64], Some(I64)),
+                ("talqor_py_call_func", &[I64, I64], Some(I64)),
+                ("talqor_py_getattr", &[I64, I64], Some(I64)),
+                ("talqor_py_setattr", &[I64, I64, I64], Some(I64)),
+                ("talqor_py_to_int", &[I64], Some(I64)),
+                ("talqor_py_to_float", &[I64], Some(F64)),
+                ("talqor_py_to_str", &[I64], Some(I64)),
+                ("talqor_py_to_bool", &[I64], Some(I64)),
+                ("talqor_py_to_list", &[I64], Some(I64)),
+                ("talqor_py_to_dict", &[I64], Some(I64)),
+                ("talqor_py_from_int", &[I64], Some(I64)),
+                ("talqor_py_from_float", &[F64], Some(I64)),
+                ("talqor_py_from_str", &[I64], Some(I64)),
+                ("talqor_py_from_bool", &[I64], Some(I64)),
+                ("talqor_py_from_list", &[I64], Some(I64)),
+                ("talqor_py_from_dict", &[I64], Some(I64)),
             ];
 
             for (name, params, ret) in py_rt_sigs {
@@ -439,7 +439,8 @@ impl<M: Module> CraneliftCompiler<M> {
             sig.params.push(AbiParam::new(ty_to_cl(*p)));
         }
         if func.sig.return_ty != TyKind::Void {
-            sig.returns.push(AbiParam::new(ty_to_cl(func.sig.return_ty)));
+            sig.returns
+                .push(AbiParam::new(ty_to_cl(func.sig.return_ty)));
         }
 
         // __talqor_main needs Export linkage for AOT linking
@@ -562,15 +563,35 @@ impl<M: Module> CraneliftCompiler<M> {
                         let val = load_operand(&mut builder, op, &variables, &func.locals);
                         // ARC: release pointer-type locals before return (skip main, params, return value)
                         if func.name != "__talqor_main" {
-                            let ret_local = if let MirOperand::Local(id) = op { Some(*id) } else { None };
-                            emit_arc_cleanup(&mut builder, &variables, &func.locals, &func_refs, func.sig.params.len(), ret_local, &func.moved_locals);
+                            let ret_local = if let MirOperand::Local(id) = op {
+                                Some(*id)
+                            } else {
+                                None
+                            };
+                            emit_arc_cleanup(
+                                &mut builder,
+                                &variables,
+                                &func.locals,
+                                &func_refs,
+                                func.sig.params.len(),
+                                ret_local,
+                                &func.moved_locals,
+                            );
                         }
                         builder.ins().return_(&[val]);
                     }
                     MirTerminator::ReturnVoid => {
                         // ARC: release pointer-type locals before return (skip main, params)
                         if func.name != "__talqor_main" {
-                            emit_arc_cleanup(&mut builder, &variables, &func.locals, &func_refs, func.sig.params.len(), None, &func.moved_locals);
+                            emit_arc_cleanup(
+                                &mut builder,
+                                &variables,
+                                &func.locals,
+                                &func_refs,
+                                func.sig.params.len(),
+                                None,
+                                &func.moved_locals,
+                            );
                         }
                         builder.ins().return_(&[]);
                     }
@@ -582,8 +603,7 @@ impl<M: Module> CraneliftCompiler<M> {
                         then_block,
                         else_block,
                     } => {
-                        let cond_val =
-                            load_operand(&mut builder, cond, &variables, &func.locals);
+                        let cond_val = load_operand(&mut builder, cond, &variables, &func.locals);
                         builder.ins().brif(
                             cond_val,
                             cl_blocks[*then_block as usize],
@@ -626,8 +646,8 @@ impl JitCompiler {
             .set("is_pic", "false")
             .map_err(|e| format!("cranelift settings: {}", e))?;
 
-        let isa_builder = cranelift_native::builder()
-            .map_err(|e| format!("cranelift native ISA: {}", e))?;
+        let isa_builder =
+            cranelift_native::builder().map_err(|e| format!("cranelift native ISA: {}", e))?;
         let isa = isa_builder
             .finish(settings::Flags::new(flag_builder))
             .map_err(|e| format!("cranelift ISA: {}", e))?;
@@ -640,9 +660,7 @@ impl JitCompiler {
         // Fallback for user-declared `extern "C"` symbols (ADR 0001).
         // Resolves unknown names via the host process's symbol table —
         // dlsym(RTLD_DEFAULT, name) on Unix, GetProcAddress on Windows.
-        jit_builder.symbol_lookup_fn(Box::new(|name: &str| {
-            host_symbol_lookup(name)
-        }));
+        jit_builder.symbol_lookup_fn(Box::new(|name: &str| host_symbol_lookup(name)));
 
         let module = JITModule::new(jit_builder);
         Ok(Self {
@@ -653,7 +671,8 @@ impl JitCompiler {
     pub fn compile_and_run(&mut self, mir: &MirModule) -> Result<(), String> {
         self.inner.compile_module(mir)?;
 
-        self.inner.module
+        self.inner
+            .module
             .finalize_definitions()
             .map_err(|e| format!("finalize: {}", e))?;
 
@@ -673,39 +692,84 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
     jit_builder.symbol("talqor_obj_new", runtime::talqor_obj_new as *const u8);
     jit_builder.symbol("talqor_struct_new", runtime::talqor_struct_new as *const u8);
     jit_builder.symbol("talqor_obj_get", runtime::talqor_obj_get as *const u8);
-    jit_builder.symbol("talqor_obj_get_f64", runtime::talqor_obj_get_f64 as *const u8);
+    jit_builder.symbol(
+        "talqor_obj_get_f64",
+        runtime::talqor_obj_get_f64 as *const u8,
+    );
     jit_builder.symbol("talqor_obj_set", runtime::talqor_obj_set as *const u8);
-    jit_builder.symbol("talqor_obj_set_f64", runtime::talqor_obj_set_f64 as *const u8);
-    jit_builder.symbol("talqor_obj_set_tag", runtime::talqor_obj_set_tag as *const u8);
+    jit_builder.symbol(
+        "talqor_obj_set_f64",
+        runtime::talqor_obj_set_f64 as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_obj_set_tag",
+        runtime::talqor_obj_set_tag as *const u8,
+    );
     jit_builder.symbol("talqor_obj_clone", runtime::talqor_obj_clone as *const u8);
 
     // List operations
     jit_builder.symbol("talqor_list_new", runtime::talqor_list_new as *const u8);
     jit_builder.symbol("talqor_list_push", runtime::talqor_list_push as *const u8);
-    jit_builder.symbol("talqor_list_push_f64", runtime::talqor_list_push_f64 as *const u8);
+    jit_builder.symbol(
+        "talqor_list_push_f64",
+        runtime::talqor_list_push_f64 as *const u8,
+    );
     jit_builder.symbol("talqor_list_len", runtime::talqor_list_len as *const u8);
-    jit_builder.symbol("talqor_list_get_tag", runtime::talqor_list_get_tag as *const u8);
-    jit_builder.symbol("talqor_list_get_data", runtime::talqor_list_get_data as *const u8);
-    jit_builder.symbol("talqor_list_get_data_f64", runtime::talqor_list_get_data_f64 as *const u8);
+    jit_builder.symbol(
+        "talqor_list_get_tag",
+        runtime::talqor_list_get_tag as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_list_get_data",
+        runtime::talqor_list_get_data as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_list_get_data_f64",
+        runtime::talqor_list_get_data_f64 as *const u8,
+    );
     jit_builder.symbol("talqor_list_set", runtime::talqor_list_set as *const u8);
     jit_builder.symbol("talqor_list_slice", runtime::talqor_list_slice as *const u8);
 
     // Tuple operations
     jit_builder.symbol("talqor_tuple_new", runtime::talqor_tuple_new as *const u8);
     jit_builder.symbol("talqor_tuple_set", runtime::talqor_tuple_set as *const u8);
-    jit_builder.symbol("talqor_tuple_set_f64", runtime::talqor_tuple_set_f64 as *const u8);
-    jit_builder.symbol("talqor_tuple_get_tag", runtime::talqor_tuple_get_tag as *const u8);
-    jit_builder.symbol("talqor_tuple_get_data", runtime::talqor_tuple_get_data as *const u8);
-    jit_builder.symbol("talqor_tuple_get_data_f64", runtime::talqor_tuple_get_data_f64 as *const u8);
+    jit_builder.symbol(
+        "talqor_tuple_set_f64",
+        runtime::talqor_tuple_set_f64 as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_tuple_get_tag",
+        runtime::talqor_tuple_get_tag as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_tuple_get_data",
+        runtime::talqor_tuple_get_data as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_tuple_get_data_f64",
+        runtime::talqor_tuple_get_data_f64 as *const u8,
+    );
     jit_builder.symbol("talqor_tuple_len", runtime::talqor_tuple_len as *const u8);
 
     // Dict operations
     jit_builder.symbol("talqor_dict_new", runtime::talqor_dict_new as *const u8);
     jit_builder.symbol("talqor_dict_set", runtime::talqor_dict_set as *const u8);
-    jit_builder.symbol("talqor_dict_set_f64", runtime::talqor_dict_set_f64 as *const u8);
-    jit_builder.symbol("talqor_dict_get_tag", runtime::talqor_dict_get_tag as *const u8);
-    jit_builder.symbol("talqor_dict_get_data", runtime::talqor_dict_get_data as *const u8);
-    jit_builder.symbol("talqor_dict_get_data_f64", runtime::talqor_dict_get_data_f64 as *const u8);
+    jit_builder.symbol(
+        "talqor_dict_set_f64",
+        runtime::talqor_dict_set_f64 as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_dict_get_tag",
+        runtime::talqor_dict_get_tag as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_dict_get_data",
+        runtime::talqor_dict_get_data as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_dict_get_data_f64",
+        runtime::talqor_dict_get_data_f64 as *const u8,
+    );
     jit_builder.symbol("talqor_dict_len", runtime::talqor_dict_len as *const u8);
 
     // Vector operations
@@ -716,55 +780,127 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
     jit_builder.symbol("talqor_vec_len", runtime::talqor_vec_len as *const u8);
 
     // Closure operations
-    jit_builder.symbol("talqor_closure_new", runtime::talqor_closure_new as *const u8);
-    jit_builder.symbol("talqor_closure_get_func", runtime::talqor_closure_get_func as *const u8);
-    jit_builder.symbol("talqor_closure_get_env", runtime::talqor_closure_get_env as *const u8);
-    jit_builder.symbol("talqor_closure_set_env", runtime::talqor_closure_set_env as *const u8);
-    jit_builder.symbol("talqor_closure_set_env_tag", runtime::talqor_closure_set_env_tag as *const u8);
+    jit_builder.symbol(
+        "talqor_closure_new",
+        runtime::talqor_closure_new as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_closure_get_func",
+        runtime::talqor_closure_get_func as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_closure_get_env",
+        runtime::talqor_closure_get_env as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_closure_set_env",
+        runtime::talqor_closure_set_env as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_closure_set_env_tag",
+        runtime::talqor_closure_set_env_tag as *const u8,
+    );
 
     // Iterator operations
     jit_builder.symbol("talqor_iter_begin", runtime::talqor_iter_begin as *const u8);
     jit_builder.symbol("talqor_iter_yield", runtime::talqor_iter_yield as *const u8);
-    jit_builder.symbol("talqor_iter_yield_f64", runtime::talqor_iter_yield_f64 as *const u8);
+    jit_builder.symbol(
+        "talqor_iter_yield_f64",
+        runtime::talqor_iter_yield_f64 as *const u8,
+    );
     jit_builder.symbol("talqor_iter_end", runtime::talqor_iter_end as *const u8);
-    jit_builder.symbol("talqor_iter_from_list", runtime::talqor_iter_from_list as *const u8);
-    jit_builder.symbol("talqor_iter_from_range", runtime::talqor_iter_from_range as *const u8);
-    jit_builder.symbol("talqor_iter_has_next", runtime::talqor_iter_has_next as *const u8);
-    jit_builder.symbol("talqor_iter_next_tag", runtime::talqor_iter_next_tag as *const u8);
-    jit_builder.symbol("talqor_iter_next_data", runtime::talqor_iter_next_data as *const u8);
+    jit_builder.symbol(
+        "talqor_iter_from_list",
+        runtime::talqor_iter_from_list as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_iter_from_range",
+        runtime::talqor_iter_from_range as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_iter_has_next",
+        runtime::talqor_iter_has_next as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_iter_next_tag",
+        runtime::talqor_iter_next_tag as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_iter_next_data",
+        runtime::talqor_iter_next_data as *const u8,
+    );
 
     // Exception operations
     jit_builder.symbol("talqor_raise", runtime::talqor_raise as *const u8);
-    jit_builder.symbol("talqor_has_exception", runtime::talqor_has_exception as *const u8);
-    jit_builder.symbol("talqor_get_exception", runtime::talqor_get_exception as *const u8);
-    jit_builder.symbol("talqor_clear_exception", runtime::talqor_clear_exception as *const u8);
+    jit_builder.symbol(
+        "talqor_has_exception",
+        runtime::talqor_has_exception as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_get_exception",
+        runtime::talqor_get_exception as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_clear_exception",
+        runtime::talqor_clear_exception as *const u8,
+    );
     jit_builder.symbol("talqor_giveup", runtime::talqor_giveup as *const u8);
 
     // Print operations
     jit_builder.symbol("talqor_print_int", runtime::talqor_print_int as *const u8);
-    jit_builder.symbol("talqor_print_float", runtime::talqor_print_float as *const u8);
+    jit_builder.symbol(
+        "talqor_print_float",
+        runtime::talqor_print_float as *const u8,
+    );
     jit_builder.symbol("talqor_print_bool", runtime::talqor_print_bool as *const u8);
     jit_builder.symbol("talqor_print_str", runtime::talqor_print_str as *const u8);
 
     // Write operations
     jit_builder.symbol("talqor_write_int", runtime::talqor_write_int as *const u8);
-    jit_builder.symbol("talqor_write_float", runtime::talqor_write_float as *const u8);
+    jit_builder.symbol(
+        "talqor_write_float",
+        runtime::talqor_write_float as *const u8,
+    );
     jit_builder.symbol("talqor_write_bool", runtime::talqor_write_bool as *const u8);
     jit_builder.symbol("talqor_write_str", runtime::talqor_write_str as *const u8);
     jit_builder.symbol("talqor_write_obj", runtime::talqor_write_obj as *const u8);
-    jit_builder.symbol("talqor_write_tagged", runtime::talqor_write_tagged as *const u8);
+    jit_builder.symbol(
+        "talqor_write_tagged",
+        runtime::talqor_write_tagged as *const u8,
+    );
     jit_builder.symbol("talqor_write_list", runtime::talqor_write_list as *const u8);
-    jit_builder.symbol("talqor_write_tuple", runtime::talqor_write_tuple as *const u8);
+    jit_builder.symbol(
+        "talqor_write_tuple",
+        runtime::talqor_write_tuple as *const u8,
+    );
     jit_builder.symbol("talqor_write_dict", runtime::talqor_write_dict as *const u8);
     jit_builder.symbol("talqor_write_vec", runtime::talqor_write_vec as *const u8);
-    jit_builder.symbol("talqor_write_tensor", runtime::talqor_write_tensor as *const u8);
-    jit_builder.symbol("talqor_write_space", runtime::talqor_write_space as *const u8);
-    jit_builder.symbol("talqor_write_newline", runtime::talqor_write_newline as *const u8);
+    jit_builder.symbol(
+        "talqor_write_tensor",
+        runtime::talqor_write_tensor as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_write_space",
+        runtime::talqor_write_space as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_write_newline",
+        runtime::talqor_write_newline as *const u8,
+    );
 
     // String operations
-    jit_builder.symbol("talqor_str_from_int", runtime::talqor_str_from_int as *const u8);
-    jit_builder.symbol("talqor_str_from_float", runtime::talqor_str_from_float as *const u8);
-    jit_builder.symbol("talqor_str_from_bool", runtime::talqor_str_from_bool as *const u8);
+    jit_builder.symbol(
+        "talqor_str_from_int",
+        runtime::talqor_str_from_int as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_str_from_float",
+        runtime::talqor_str_from_float as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_str_from_bool",
+        runtime::talqor_str_from_bool as *const u8,
+    );
     jit_builder.symbol("talqor_str_concat", runtime::talqor_str_concat as *const u8);
     jit_builder.symbol("talqor_str_lit", runtime::talqor_str_lit as *const u8);
     jit_builder.symbol("talqor_str_eq", runtime::talqor_str_eq as *const u8);
@@ -780,7 +916,10 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
     jit_builder.symbol("talqor_float_cast", runtime::talqor_float_cast as *const u8);
     jit_builder.symbol("talqor_append", runtime::talqor_append as *const u8);
     jit_builder.symbol("talqor_arc_retain", runtime::talqor_arc_retain as *const u8);
-    jit_builder.symbol("talqor_arc_release", runtime::talqor_arc_release as *const u8);
+    jit_builder.symbol(
+        "talqor_arc_release",
+        runtime::talqor_arc_release as *const u8,
+    );
     jit_builder.symbol("talqor_flush", runtime::talqor_flush as *const u8);
 
     // Stdlib: math
@@ -799,52 +938,142 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
     jit_builder.symbol("talqor_math_floor", runtime::talqor_math_floor as *const u8);
     jit_builder.symbol("talqor_math_ceil", runtime::talqor_math_ceil as *const u8);
     jit_builder.symbol("talqor_math_round", runtime::talqor_math_round as *const u8);
-    jit_builder.symbol("talqor_math_abs_f64", runtime::talqor_math_abs_f64 as *const u8);
-    jit_builder.symbol("talqor_math_abs_i64", runtime::talqor_math_abs_i64 as *const u8);
-    jit_builder.symbol("talqor_math_min_i64", runtime::talqor_math_min_i64 as *const u8);
-    jit_builder.symbol("talqor_math_max_i64", runtime::talqor_math_max_i64 as *const u8);
-    jit_builder.symbol("talqor_math_min_f64", runtime::talqor_math_min_f64 as *const u8);
-    jit_builder.symbol("talqor_math_max_f64", runtime::talqor_math_max_f64 as *const u8);
+    jit_builder.symbol(
+        "talqor_math_abs_f64",
+        runtime::talqor_math_abs_f64 as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_math_abs_i64",
+        runtime::talqor_math_abs_i64 as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_math_min_i64",
+        runtime::talqor_math_min_i64 as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_math_max_i64",
+        runtime::talqor_math_max_i64 as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_math_min_f64",
+        runtime::talqor_math_min_f64 as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_math_max_f64",
+        runtime::talqor_math_max_f64 as *const u8,
+    );
 
     // Stdlib: string
     jit_builder.symbol("talqor_str_upper", runtime::talqor_str_upper as *const u8);
     jit_builder.symbol("talqor_str_lower", runtime::talqor_str_lower as *const u8);
     jit_builder.symbol("talqor_str_trim", runtime::talqor_str_trim as *const u8);
-    jit_builder.symbol("talqor_str_contains", runtime::talqor_str_contains as *const u8);
-    jit_builder.symbol("talqor_str_starts_with", runtime::talqor_str_starts_with as *const u8);
-    jit_builder.symbol("talqor_str_ends_with", runtime::talqor_str_ends_with as *const u8);
-    jit_builder.symbol("talqor_str_replace", runtime::talqor_str_replace as *const u8);
+    jit_builder.symbol(
+        "talqor_str_contains",
+        runtime::talqor_str_contains as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_str_starts_with",
+        runtime::talqor_str_starts_with as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_str_ends_with",
+        runtime::talqor_str_ends_with as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_str_replace",
+        runtime::talqor_str_replace as *const u8,
+    );
     jit_builder.symbol("talqor_str_split", runtime::talqor_str_split as *const u8);
 
     // Stdlib: io
-    jit_builder.symbol("talqor_io_read_line", runtime::talqor_io_read_line as *const u8);
-    jit_builder.symbol("talqor_io_read_file", runtime::talqor_io_read_file as *const u8);
-    jit_builder.symbol("talqor_io_write_file", runtime::talqor_io_write_file as *const u8);
-    jit_builder.symbol("talqor_io_file_exists", runtime::talqor_io_file_exists as *const u8);
+    jit_builder.symbol(
+        "talqor_io_read_line",
+        runtime::talqor_io_read_line as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_io_read_file",
+        runtime::talqor_io_read_file as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_io_write_file",
+        runtime::talqor_io_write_file as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_io_file_exists",
+        runtime::talqor_io_file_exists as *const u8,
+    );
 
     // Stdlib: json / sys / path / scientific kernels / brook
-    jit_builder.symbol("talqor_json_loads_object", runtime::talqor_json_loads_object as *const u8);
-    jit_builder.symbol("talqor_json_loads_array", runtime::talqor_json_loads_array as *const u8);
-    jit_builder.symbol("talqor_json_dumps_dict", runtime::talqor_json_dumps_dict as *const u8);
-    jit_builder.symbol("talqor_json_dumps_list", runtime::talqor_json_dumps_list as *const u8);
-    jit_builder.symbol("talqor_json_pretty_dict", runtime::talqor_json_pretty_dict as *const u8);
-    jit_builder.symbol("talqor_json_pretty_list", runtime::talqor_json_pretty_list as *const u8);
-    jit_builder.symbol("talqor_sys_arg_count", runtime::talqor_sys_arg_count as *const u8);
+    jit_builder.symbol(
+        "talqor_json_loads_object",
+        runtime::talqor_json_loads_object as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_json_loads_array",
+        runtime::talqor_json_loads_array as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_json_dumps_dict",
+        runtime::talqor_json_dumps_dict as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_json_dumps_list",
+        runtime::talqor_json_dumps_list as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_json_pretty_dict",
+        runtime::talqor_json_pretty_dict as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_json_pretty_list",
+        runtime::talqor_json_pretty_list as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_sys_arg_count",
+        runtime::talqor_sys_arg_count as *const u8,
+    );
     jit_builder.symbol("talqor_sys_arg_at", runtime::talqor_sys_arg_at as *const u8);
     jit_builder.symbol("talqor_sys_cwd", runtime::talqor_sys_cwd as *const u8);
     jit_builder.symbol("talqor_sys_env", runtime::talqor_sys_env as *const u8);
     jit_builder.symbol("talqor_path_join", runtime::talqor_path_join as *const u8);
-    jit_builder.symbol("talqor_path_basename", runtime::talqor_path_basename as *const u8);
-    jit_builder.symbol("talqor_path_dirname", runtime::talqor_path_dirname as *const u8);
+    jit_builder.symbol(
+        "talqor_path_basename",
+        runtime::talqor_path_basename as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_path_dirname",
+        runtime::talqor_path_dirname as *const u8,
+    );
     jit_builder.symbol("talqor_path_stem", runtime::talqor_path_stem as *const u8);
-    jit_builder.symbol("talqor_path_extension", runtime::talqor_path_extension as *const u8);
-    jit_builder.symbol("talqor_path_normalize", runtime::talqor_path_normalize as *const u8);
-    jit_builder.symbol("talqor_time_now_ms", runtime::talqor_time_now_ms as *const u8);
-    jit_builder.symbol("talqor_time_now_unix", runtime::talqor_time_now_unix as *const u8);
-    jit_builder.symbol("talqor_time_sleep_ms", runtime::talqor_time_sleep_ms as *const u8);
+    jit_builder.symbol(
+        "talqor_path_extension",
+        runtime::talqor_path_extension as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_path_normalize",
+        runtime::talqor_path_normalize as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_time_now_ms",
+        runtime::talqor_time_now_ms as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_time_now_unix",
+        runtime::talqor_time_now_unix as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_time_sleep_ms",
+        runtime::talqor_time_sleep_ms as *const u8,
+    );
     jit_builder.symbol("talqor_hash_sha1", runtime::talqor_hash_sha1 as *const u8);
-    jit_builder.symbol("talqor_hash_sha256", runtime::talqor_hash_sha256 as *const u8);
-    jit_builder.symbol("talqor_vec_from_list", runtime::talqor_vec_from_list as *const u8);
+    jit_builder.symbol(
+        "talqor_hash_sha256",
+        runtime::talqor_hash_sha256 as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_vec_from_list",
+        runtime::talqor_vec_from_list as *const u8,
+    );
     jit_builder.symbol("talqor_vec_sum", runtime::talqor_vec_sum as *const u8);
     jit_builder.symbol("talqor_vec_mean", runtime::talqor_vec_mean as *const u8);
     jit_builder.symbol("talqor_vec_dot", runtime::talqor_vec_dot as *const u8);
@@ -852,88 +1081,295 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
     jit_builder.symbol("talqor_vec_sub", runtime::talqor_vec_sub as *const u8);
     jit_builder.symbol("talqor_vec_scale", runtime::talqor_vec_scale as *const u8);
     jit_builder.symbol("talqor_vec_std", runtime::talqor_vec_std as *const u8);
-    jit_builder.symbol("talqor_tensor_from_list", runtime::talqor_tensor_from_list as *const u8);
-    jit_builder.symbol("talqor_tensor_from_list_grad", runtime::talqor_tensor_from_list_grad as *const u8);
-    jit_builder.symbol("talqor_tensor_zeros", runtime::talqor_tensor_zeros as *const u8);
-    jit_builder.symbol("talqor_tensor_ones", runtime::talqor_tensor_ones as *const u8);
-    jit_builder.symbol("talqor_tensor_randn", runtime::talqor_tensor_randn as *const u8);
-    jit_builder.symbol("talqor_tensor_data", runtime::talqor_tensor_data as *const u8);
-    jit_builder.symbol("talqor_tensor_shape", runtime::talqor_tensor_shape as *const u8);
-    jit_builder.symbol("talqor_tensor_rank", runtime::talqor_tensor_rank as *const u8);
-    jit_builder.symbol("talqor_tensor_numel", runtime::talqor_tensor_numel as *const u8);
-    jit_builder.symbol("talqor_tensor_item", runtime::talqor_tensor_item as *const u8);
-    jit_builder.symbol("talqor_tensor_reshape", runtime::talqor_tensor_reshape as *const u8);
-    jit_builder.symbol("talqor_tensor_view", runtime::talqor_tensor_view as *const u8);
-    jit_builder.symbol("talqor_tensor_transpose", runtime::talqor_tensor_transpose as *const u8);
-    jit_builder.symbol("talqor_tensor_slice", runtime::talqor_tensor_slice as *const u8);
-    jit_builder.symbol("talqor_tensor_broadcast_to", runtime::talqor_tensor_broadcast_to as *const u8);
-    jit_builder.symbol("talqor_tensor_contiguous", runtime::talqor_tensor_contiguous as *const u8);
+    jit_builder.symbol(
+        "talqor_tensor_from_list",
+        runtime::talqor_tensor_from_list as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_tensor_from_list_grad",
+        runtime::talqor_tensor_from_list_grad as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_tensor_zeros",
+        runtime::talqor_tensor_zeros as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_tensor_ones",
+        runtime::talqor_tensor_ones as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_tensor_randn",
+        runtime::talqor_tensor_randn as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_tensor_data",
+        runtime::talqor_tensor_data as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_tensor_shape",
+        runtime::talqor_tensor_shape as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_tensor_rank",
+        runtime::talqor_tensor_rank as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_tensor_numel",
+        runtime::talqor_tensor_numel as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_tensor_item",
+        runtime::talqor_tensor_item as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_tensor_reshape",
+        runtime::talqor_tensor_reshape as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_tensor_view",
+        runtime::talqor_tensor_view as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_tensor_transpose",
+        runtime::talqor_tensor_transpose as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_tensor_slice",
+        runtime::talqor_tensor_slice as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_tensor_broadcast_to",
+        runtime::talqor_tensor_broadcast_to as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_tensor_contiguous",
+        runtime::talqor_tensor_contiguous as *const u8,
+    );
     jit_builder.symbol("talqor_tensor_add", runtime::talqor_tensor_add as *const u8);
     jit_builder.symbol("talqor_tensor_sub", runtime::talqor_tensor_sub as *const u8);
     jit_builder.symbol("talqor_tensor_mul", runtime::talqor_tensor_mul as *const u8);
     jit_builder.symbol("talqor_tensor_div", runtime::talqor_tensor_div as *const u8);
-    jit_builder.symbol("talqor_tensor_scale", runtime::talqor_tensor_scale as *const u8);
-    jit_builder.symbol("talqor_tensor_matmul", runtime::talqor_tensor_matmul as *const u8);
-    jit_builder.symbol("talqor_tensor_mean", runtime::talqor_tensor_mean as *const u8);
-    jit_builder.symbol("talqor_tensor_relu", runtime::talqor_tensor_relu as *const u8);
-    jit_builder.symbol("talqor_tensor_sigmoid", runtime::talqor_tensor_sigmoid as *const u8);
-    jit_builder.symbol("talqor_tensor_softmax", runtime::talqor_tensor_softmax as *const u8);
-    jit_builder.symbol("talqor_tensor_gelu", runtime::talqor_tensor_gelu as *const u8);
-    jit_builder.symbol("talqor_tensor_conv2d_valid", runtime::talqor_tensor_conv2d_valid as *const u8);
-    jit_builder.symbol("talqor_tensor_embedding", runtime::talqor_tensor_embedding as *const u8);
-    jit_builder.symbol("talqor_tensor_layernorm", runtime::talqor_tensor_layernorm as *const u8);
-    jit_builder.symbol("talqor_tensor_rmsnorm", runtime::talqor_tensor_rmsnorm as *const u8);
-    jit_builder.symbol("talqor_tensor_dropout", runtime::talqor_tensor_dropout as *const u8);
-    jit_builder.symbol("talqor_tensor_requires_grad", runtime::talqor_tensor_requires_grad as *const u8);
-    jit_builder.symbol("talqor_tensor_set_requires_grad", runtime::talqor_tensor_set_requires_grad as *const u8);
-    jit_builder.symbol("talqor_tensor_parameter", runtime::talqor_tensor_parameter as *const u8);
-    jit_builder.symbol("talqor_tensor_module_new", runtime::talqor_tensor_module_new as *const u8);
-    jit_builder.symbol("talqor_tensor_module_add_parameter", runtime::talqor_tensor_module_add_parameter as *const u8);
-    jit_builder.symbol("talqor_tensor_module_parameters", runtime::talqor_tensor_module_parameters as *const u8);
-    jit_builder.symbol("talqor_tensor_backward", runtime::talqor_tensor_backward as *const u8);
-    jit_builder.symbol("talqor_tensor_zero_grad", runtime::talqor_tensor_zero_grad as *const u8);
-    jit_builder.symbol("talqor_tensor_grad", runtime::talqor_tensor_grad as *const u8);
-    jit_builder.symbol("talqor_tensor_sgd_step", runtime::talqor_tensor_sgd_step as *const u8);
-    jit_builder.symbol("talqor_tensor_momentum_step", runtime::talqor_tensor_momentum_step as *const u8);
-    jit_builder.symbol("talqor_tensor_adam_step", runtime::talqor_tensor_adam_step as *const u8);
-    jit_builder.symbol("talqor_tensor_adamw_step", runtime::talqor_tensor_adamw_step as *const u8);
+    jit_builder.symbol(
+        "talqor_tensor_scale",
+        runtime::talqor_tensor_scale as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_tensor_matmul",
+        runtime::talqor_tensor_matmul as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_tensor_mean",
+        runtime::talqor_tensor_mean as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_tensor_relu",
+        runtime::talqor_tensor_relu as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_tensor_sigmoid",
+        runtime::talqor_tensor_sigmoid as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_tensor_softmax",
+        runtime::talqor_tensor_softmax as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_tensor_gelu",
+        runtime::talqor_tensor_gelu as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_tensor_conv2d_valid",
+        runtime::talqor_tensor_conv2d_valid as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_tensor_embedding",
+        runtime::talqor_tensor_embedding as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_tensor_layernorm",
+        runtime::talqor_tensor_layernorm as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_tensor_rmsnorm",
+        runtime::talqor_tensor_rmsnorm as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_tensor_dropout",
+        runtime::talqor_tensor_dropout as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_tensor_requires_grad",
+        runtime::talqor_tensor_requires_grad as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_tensor_set_requires_grad",
+        runtime::talqor_tensor_set_requires_grad as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_tensor_parameter",
+        runtime::talqor_tensor_parameter as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_tensor_module_new",
+        runtime::talqor_tensor_module_new as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_tensor_module_add_parameter",
+        runtime::talqor_tensor_module_add_parameter as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_tensor_module_parameters",
+        runtime::talqor_tensor_module_parameters as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_tensor_backward",
+        runtime::talqor_tensor_backward as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_tensor_zero_grad",
+        runtime::talqor_tensor_zero_grad as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_tensor_grad",
+        runtime::talqor_tensor_grad as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_tensor_sgd_step",
+        runtime::talqor_tensor_sgd_step as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_tensor_momentum_step",
+        runtime::talqor_tensor_momentum_step as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_tensor_adam_step",
+        runtime::talqor_tensor_adam_step as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_tensor_adamw_step",
+        runtime::talqor_tensor_adamw_step as *const u8,
+    );
     jit_builder.symbol("talqor_tensor_mse", runtime::talqor_tensor_mse as *const u8);
     jit_builder.symbol("talqor_tensor_bce", runtime::talqor_tensor_bce as *const u8);
-    jit_builder.symbol("talqor_tensor_cross_entropy", runtime::talqor_tensor_cross_entropy as *const u8);
-    jit_builder.symbol("talqor_tensor_set_backend", runtime::talqor_tensor_set_backend as *const u8);
-    jit_builder.symbol("talqor_tensor_get_backend", runtime::talqor_tensor_get_backend as *const u8);
-    jit_builder.symbol("talqor_tensor_backend_of", runtime::talqor_tensor_backend_of as *const u8);
-    jit_builder.symbol("talqor_tensor_to_device", runtime::talqor_tensor_to_device as *const u8);
-    jit_builder.symbol("talqor_tensor_device_of", runtime::talqor_tensor_device_of as *const u8);
+    jit_builder.symbol(
+        "talqor_tensor_cross_entropy",
+        runtime::talqor_tensor_cross_entropy as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_tensor_set_backend",
+        runtime::talqor_tensor_set_backend as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_tensor_get_backend",
+        runtime::talqor_tensor_get_backend as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_tensor_backend_of",
+        runtime::talqor_tensor_backend_of as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_tensor_to_device",
+        runtime::talqor_tensor_to_device as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_tensor_device_of",
+        runtime::talqor_tensor_device_of as *const u8,
+    );
     jit_builder.symbol("talqor_brook_new", runtime::talqor_brook_new as *const u8);
     jit_builder.symbol("talqor_brook_text", runtime::talqor_brook_text as *const u8);
-    jit_builder.symbol("talqor_brook_text_method", runtime::talqor_brook_text_method as *const u8);
-    jit_builder.symbol("talqor_brook_html_method", runtime::talqor_brook_html_method as *const u8);
-    jit_builder.symbol("talqor_brook_json_object", runtime::talqor_brook_json_object as *const u8);
-    jit_builder.symbol("talqor_brook_json_object_method", runtime::talqor_brook_json_object_method as *const u8);
-    jit_builder.symbol("talqor_brook_json_array", runtime::talqor_brook_json_array as *const u8);
-    jit_builder.symbol("talqor_brook_json_array_method", runtime::talqor_brook_json_array_method as *const u8);
+    jit_builder.symbol(
+        "talqor_brook_text_method",
+        runtime::talqor_brook_text_method as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_brook_html_method",
+        runtime::talqor_brook_html_method as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_brook_json_object",
+        runtime::talqor_brook_json_object as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_brook_json_object_method",
+        runtime::talqor_brook_json_object_method as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_brook_json_array",
+        runtime::talqor_brook_json_array as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_brook_json_array_method",
+        runtime::talqor_brook_json_array_method as *const u8,
+    );
     jit_builder.symbol("talqor_brook_run", runtime::talqor_brook_run as *const u8);
 
     // Phase 4: async task runtime (ADR 0003)
     jit_builder.symbol("talqor_task_new", runtime::talqor_task_new as *const u8);
     jit_builder.symbol("talqor_timer_new", runtime::talqor_timer_new as *const u8);
-    jit_builder.symbol("talqor_io_read_line_async", runtime::talqor_io_read_line_async as *const u8);
-    jit_builder.symbol("talqor_task_get_state", runtime::talqor_task_get_state as *const u8);
-    jit_builder.symbol("talqor_task_set_state", runtime::talqor_task_set_state as *const u8);
-    jit_builder.symbol("talqor_task_set_local_i64", runtime::talqor_task_set_local_i64 as *const u8);
-    jit_builder.symbol("talqor_task_get_local_i64", runtime::talqor_task_get_local_i64 as *const u8);
-    jit_builder.symbol("talqor_task_set_local_f64", runtime::talqor_task_set_local_f64 as *const u8);
-    jit_builder.symbol("talqor_task_get_local_f64", runtime::talqor_task_get_local_f64 as *const u8);
-    jit_builder.symbol("talqor_task_set_awaiting", runtime::talqor_task_set_awaiting as *const u8);
-    jit_builder.symbol("talqor_task_get_awaiting", runtime::talqor_task_get_awaiting as *const u8);
-    jit_builder.symbol("talqor_task_propagate_error", runtime::talqor_task_propagate_error as *const u8);
-    jit_builder.symbol("talqor_task_await_result", runtime::talqor_task_await_result as *const u8);
-    jit_builder.symbol("talqor_task_set_result_i64", runtime::talqor_task_set_result_i64 as *const u8);
-    jit_builder.symbol("talqor_task_set_result_f64", runtime::talqor_task_set_result_f64 as *const u8);
-    jit_builder.symbol("talqor_task_get_result_i64", runtime::talqor_task_get_result_i64 as *const u8);
-    jit_builder.symbol("talqor_task_get_result_f64", runtime::talqor_task_get_result_f64 as *const u8);
-    jit_builder.symbol("talqor_task_get_status", runtime::talqor_task_get_status as *const u8);
+    jit_builder.symbol(
+        "talqor_io_read_line_async",
+        runtime::talqor_io_read_line_async as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_task_get_state",
+        runtime::talqor_task_get_state as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_task_set_state",
+        runtime::talqor_task_set_state as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_task_set_local_i64",
+        runtime::talqor_task_set_local_i64 as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_task_get_local_i64",
+        runtime::talqor_task_get_local_i64 as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_task_set_local_f64",
+        runtime::talqor_task_set_local_f64 as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_task_get_local_f64",
+        runtime::talqor_task_get_local_f64 as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_task_set_awaiting",
+        runtime::talqor_task_set_awaiting as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_task_get_awaiting",
+        runtime::talqor_task_get_awaiting as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_task_propagate_error",
+        runtime::talqor_task_propagate_error as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_task_await_result",
+        runtime::talqor_task_await_result as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_task_set_result_i64",
+        runtime::talqor_task_set_result_i64 as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_task_set_result_f64",
+        runtime::talqor_task_set_result_f64 as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_task_get_result_i64",
+        runtime::talqor_task_get_result_i64 as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_task_get_result_f64",
+        runtime::talqor_task_get_result_f64 as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_task_get_status",
+        runtime::talqor_task_get_status as *const u8,
+    );
     jit_builder.symbol("talqor_task_poll", runtime::talqor_task_poll as *const u8);
     jit_builder.symbol("talqor_task_run", runtime::talqor_task_run as *const u8);
 
@@ -941,21 +1377,45 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
     {
         jit_builder.symbol("talqor_py_import", runtime::talqor_py_import as *const u8);
         jit_builder.symbol("talqor_py_call", runtime::talqor_py_call as *const u8);
-        jit_builder.symbol("talqor_py_call_func", runtime::talqor_py_call_func as *const u8);
+        jit_builder.symbol(
+            "talqor_py_call_func",
+            runtime::talqor_py_call_func as *const u8,
+        );
         jit_builder.symbol("talqor_py_getattr", runtime::talqor_py_getattr as *const u8);
         jit_builder.symbol("talqor_py_setattr", runtime::talqor_py_setattr as *const u8);
         jit_builder.symbol("talqor_py_to_int", runtime::talqor_py_to_int as *const u8);
-        jit_builder.symbol("talqor_py_to_float", runtime::talqor_py_to_float as *const u8);
+        jit_builder.symbol(
+            "talqor_py_to_float",
+            runtime::talqor_py_to_float as *const u8,
+        );
         jit_builder.symbol("talqor_py_to_str", runtime::talqor_py_to_str as *const u8);
         jit_builder.symbol("talqor_py_to_bool", runtime::talqor_py_to_bool as *const u8);
         jit_builder.symbol("talqor_py_to_list", runtime::talqor_py_to_list as *const u8);
         jit_builder.symbol("talqor_py_to_dict", runtime::talqor_py_to_dict as *const u8);
-        jit_builder.symbol("talqor_py_from_int", runtime::talqor_py_from_int as *const u8);
-        jit_builder.symbol("talqor_py_from_float", runtime::talqor_py_from_float as *const u8);
-        jit_builder.symbol("talqor_py_from_str", runtime::talqor_py_from_str as *const u8);
-        jit_builder.symbol("talqor_py_from_bool", runtime::talqor_py_from_bool as *const u8);
-        jit_builder.symbol("talqor_py_from_list", runtime::talqor_py_from_list as *const u8);
-        jit_builder.symbol("talqor_py_from_dict", runtime::talqor_py_from_dict as *const u8);
+        jit_builder.symbol(
+            "talqor_py_from_int",
+            runtime::talqor_py_from_int as *const u8,
+        );
+        jit_builder.symbol(
+            "talqor_py_from_float",
+            runtime::talqor_py_from_float as *const u8,
+        );
+        jit_builder.symbol(
+            "talqor_py_from_str",
+            runtime::talqor_py_from_str as *const u8,
+        );
+        jit_builder.symbol(
+            "talqor_py_from_bool",
+            runtime::talqor_py_from_bool as *const u8,
+        );
+        jit_builder.symbol(
+            "talqor_py_from_list",
+            runtime::talqor_py_from_list as *const u8,
+        );
+        jit_builder.symbol(
+            "talqor_py_from_dict",
+            runtime::talqor_py_from_dict as *const u8,
+        );
     }
 }
 
@@ -972,7 +1432,11 @@ fn host_symbol_lookup(name: &str) -> Option<*const u8> {
         const RTLD_DEFAULT: *mut std::ffi::c_void = std::ptr::null_mut();
         let cname = CString::new(name).ok()?;
         let ptr = dlsym(RTLD_DEFAULT, cname.as_ptr());
-        if ptr.is_null() { None } else { Some(ptr as *const u8) }
+        if ptr.is_null() {
+            None
+        } else {
+            Some(ptr as *const u8)
+        }
     }
     #[cfg(windows)]
     unsafe {
@@ -996,9 +1460,11 @@ fn host_symbol_lookup(name: &str) -> Option<*const u8> {
         }
 
         // 2. C runtime — msvcrt covers libc names like abs, strlen, printf.
-        for lib in &[b"msvcrt.dll\0".as_ptr() as *const i8,
-                     b"ucrtbase.dll\0".as_ptr() as *const i8,
-                     b"kernel32.dll\0".as_ptr() as *const i8] {
+        for lib in &[
+            b"msvcrt.dll\0".as_ptr() as *const i8,
+            b"ucrtbase.dll\0".as_ptr() as *const i8,
+            b"kernel32.dll\0".as_ptr() as *const i8,
+        ] {
             let h = LoadLibraryA(*lib);
             if !h.is_null() {
                 let ptr = GetProcAddress(h, cname.as_ptr());
@@ -1034,8 +1500,8 @@ impl AotCompiler {
             .set("is_pic", "false")
             .map_err(|e| format!("cranelift settings: {}", e))?;
 
-        let isa_builder = cranelift_native::builder()
-            .map_err(|e| format!("cranelift native ISA: {}", e))?;
+        let isa_builder =
+            cranelift_native::builder().map_err(|e| format!("cranelift native ISA: {}", e))?;
         let isa = isa_builder
             .finish(settings::Flags::new(flag_builder))
             .map_err(|e| format!("cranelift ISA: {}", e))?;
@@ -1044,7 +1510,8 @@ impl AotCompiler {
             isa,
             "talqor_module",
             cranelift_module::default_libcall_names(),
-        ).map_err(|e| format!("object builder: {}", e))?;
+        )
+        .map_err(|e| format!("object builder: {}", e))?;
 
         let module = ObjectModule::new(obj_builder);
         Ok(Self {
@@ -1059,8 +1526,7 @@ impl AotCompiler {
         // Produce the object file
         // __talqor_main is exported with Export linkage so the linker wrapper can call it
         let product = self.inner.module.finish();
-        let bytes = product.emit()
-            .map_err(|e| format!("emit object: {}", e))?;
+        let bytes = product.emit().map_err(|e| format!("emit object: {}", e))?;
 
         std::fs::write(output_path, bytes)
             .map_err(|e| format!("write object file '{}': {}", output_path.display(), e))?;
@@ -1253,9 +1719,7 @@ fn emit_rvalue<M: Module>(
             }
 
             // 5. call_indirect
-            let inst = builder
-                .ins()
-                .call_indirect(sig_ref, func_ptr, &call_args);
+            let inst = builder.ins().call_indirect(sig_ref, func_ptr, &call_args);
 
             if *ret_ty == TyKind::Void {
                 builder.ins().iconst(I64, 0)
@@ -1387,8 +1851,16 @@ fn emit_binary(
         }
 
         // Coerce both operands to F64 if needed (int-to-float promotion)
-        let lf = if l_type == I64 { builder.ins().fcvt_from_sint(F64, l) } else { l };
-        let rf = if r_type == I64 { builder.ins().fcvt_from_sint(F64, r) } else { r };
+        let lf = if l_type == I64 {
+            builder.ins().fcvt_from_sint(F64, l)
+        } else {
+            l
+        };
+        let rf = if r_type == I64 {
+            builder.ins().fcvt_from_sint(F64, r)
+        } else {
+            r
+        };
 
         match op {
             Add => builder.ins().fadd(lf, rf),
@@ -1518,15 +1990,25 @@ fn emit_arc_cleanup(
     skip_local: Option<LocalId>,
     moved_locals: &std::collections::HashSet<LocalId>,
 ) {
-    let Some(release_ref) = func_refs.get("talqor_arc_release") else { return; };
+    let Some(release_ref) = func_refs.get("talqor_arc_release") else {
+        return;
+    };
     for (i, local) in locals.iter().enumerate() {
         // Skip function parameters — caller is responsible for their lifetime
-        if i < num_params { continue; }
+        if i < num_params {
+            continue;
+        }
         // Skip the local being returned — caller takes ownership
-        if skip_local == Some(i as LocalId) { continue; }
+        if skip_local == Some(i as LocalId) {
+            continue;
+        }
         // Skip temps whose pointer has been moved into a named local (ADR 0003 §5)
-        if moved_locals.contains(&(i as LocalId)) { continue; }
-        if i >= variables.len() { break; }
+        if moved_locals.contains(&(i as LocalId)) {
+            continue;
+        }
+        if i >= variables.len() {
+            break;
+        }
         let tag = match local.ty {
             TyKind::Object => crate::runtime::TAG_OBJECT,
             TyKind::List => crate::runtime::TAG_LIST,

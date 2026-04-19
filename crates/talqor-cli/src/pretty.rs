@@ -50,7 +50,10 @@ pub fn iterator_signature(iterator: &ast::IteratorDecl) -> String {
 }
 
 pub fn extern_signature(extern_decl: &ast::ExternDecl) -> String {
-    let mut out = format!("extern \"{}\" def func {}", extern_decl.abi.node, extern_decl.name.node);
+    let mut out = format!(
+        "extern \"{}\" def func {}",
+        extern_decl.abi.node, extern_decl.name.node
+    );
     out.push('(');
     out.push_str(&format_params(&extern_decl.params));
     out.push(')');
@@ -252,7 +255,8 @@ impl PrettyPrinter {
 
     fn write_function(&mut self, function: &ast::FunctionDecl) {
         if !function.annotations.is_empty() {
-            self.out.push_str(&format_annotations(&function.annotations));
+            self.out
+                .push_str(&format_annotations(&function.annotations));
             self.out.push('\n');
         }
         self.out.push_str(&function_signature(function));
@@ -262,7 +266,8 @@ impl PrettyPrinter {
 
     fn write_iterator(&mut self, iterator: &ast::IteratorDecl) {
         if !iterator.annotations.is_empty() {
-            self.out.push_str(&format_annotations(&iterator.annotations));
+            self.out
+                .push_str(&format_annotations(&iterator.annotations));
             self.out.push('\n');
         }
         self.out.push_str(&iterator_signature(iterator));
@@ -272,7 +277,8 @@ impl PrettyPrinter {
 
     fn write_class(&mut self, class_decl: &ast::ClassDecl) {
         if !class_decl.annotations.is_empty() {
-            self.out.push_str(&format_annotations(&class_decl.annotations));
+            self.out
+                .push_str(&format_annotations(&class_decl.annotations));
             self.out.push('\n');
         }
         self.out.push_str("def class ");
@@ -283,7 +289,8 @@ impl PrettyPrinter {
 
     fn write_structure(&mut self, structure_decl: &ast::StructureDecl) {
         if !structure_decl.annotations.is_empty() {
-            self.out.push_str(&format_annotations(&structure_decl.annotations));
+            self.out
+                .push_str(&format_annotations(&structure_decl.annotations));
             self.out.push('\n');
         }
         self.out.push_str("def structure ");
@@ -438,7 +445,8 @@ impl PrettyPrinter {
         self.write_block(&try_stmt.body);
         for except_clause in &try_stmt.except_clauses {
             self.out.push_str(" except (");
-            self.out.push_str(&format_type_ref(&except_clause.exception_type));
+            self.out
+                .push_str(&format_type_ref(&except_clause.exception_type));
             if let Some(name) = &except_clause.name {
                 self.out.push(' ');
                 self.out.push_str(&name.node);
@@ -466,7 +474,9 @@ fn format_expr_prec(expr: &ast::Expr, min_prec: u8) -> String {
         | ast::ExprKind::HighPrecLiteral(text)
         | ast::ExprKind::CharLiteral(text)
         | ast::ExprKind::StringLiteral(text) => (text.clone(), 100),
-        ast::ExprKind::BoolLiteral(value) => ((if *value { "true" } else { "false" }).to_string(), 100),
+        ast::ExprKind::BoolLiteral(value) => {
+            ((if *value { "true" } else { "false" }).to_string(), 100)
+        }
         ast::ExprKind::NoneLiteral => ("none".to_string(), 100),
         ast::ExprKind::Ident(name) => (name.clone(), 100),
         ast::ExprKind::SelfExpr => ("self".to_string(), 100),
@@ -496,9 +506,10 @@ fn format_expr_prec(expr: &ast::Expr, min_prec: u8) -> String {
             };
             (format!("{} {} {}", left_text, op_text, right_text), prec)
         }
-        ast::ExprKind::MemberAccess { object, field } => {
-            (format!("{}.{}", format_expr_prec(object, 90), field.node), 90)
-        }
+        ast::ExprKind::MemberAccess { object, field } => (
+            format!("{}.{}", format_expr_prec(object, 90), field.node),
+            90,
+        ),
         ast::ExprKind::Call { callee, args } => {
             let args = args
                 .iter()
@@ -507,9 +518,10 @@ fn format_expr_prec(expr: &ast::Expr, min_prec: u8) -> String {
                 .join(", ");
             (format!("{}({})", format_expr_prec(callee, 90), args), 90)
         }
-        ast::ExprKind::Index { object, index } => {
-            (format!("{}[{}]", format_expr_prec(object, 90), format_index(index)), 90)
-        }
+        ast::ExprKind::Index { object, index } => (
+            format!("{}[{}]", format_expr_prec(object, 90), format_index(index)),
+            90,
+        ),
         ast::ExprKind::New { type_ref, args } => {
             let args = args
                 .iter()
@@ -532,7 +544,11 @@ fn format_expr_prec(expr: &ast::Expr, min_prec: u8) -> String {
             (format!("{} {{ {} }}", name, fields), 85)
         }
         ast::ExprKind::ListLiteral(elements) => {
-            let elements = elements.iter().map(format_expr).collect::<Vec<_>>().join(", ");
+            let elements = elements
+                .iter()
+                .map(format_expr)
+                .collect::<Vec<_>>()
+                .join(", ");
             (format!("[{}]", elements), 100)
         }
         ast::ExprKind::TupleLiteral(elements) => {
@@ -554,7 +570,11 @@ fn format_expr_prec(expr: &ast::Expr, min_prec: u8) -> String {
             (format!("{{ {} }}", entries), 100)
         }
         ast::ExprKind::VectorLiteral(elements) => {
-            let elements = elements.iter().map(format_expr).collect::<Vec<_>>().join(", ");
+            let elements = elements
+                .iter()
+                .map(format_expr)
+                .collect::<Vec<_>>()
+                .join(", ");
             (format!("vector[{}]", elements), 100)
         }
         ast::ExprKind::AnonFunction {
@@ -593,9 +613,10 @@ fn format_expr_prec(expr: &ast::Expr, min_prec: u8) -> String {
             (format!("({}) => {}", params, format_expr(body)), 5)
         }
         ast::ExprKind::Await(inner) => (format!("await {}", format_expr_prec(inner, 80)), 80),
-        ast::ExprKind::Cast { target_type, expr } => {
-            (format!("({})({})", format_type_ref(target_type), format_expr(expr)), 85)
-        }
+        ast::ExprKind::Cast { target_type, expr } => (
+            format!("({})({})", format_type_ref(target_type), format_expr(expr)),
+            85,
+        ),
         ast::ExprKind::Grouped(inner) => (format!("({})", format_expr(inner)), 100),
     };
 
@@ -678,7 +699,11 @@ return result;
 }
 "#;
         let (program, diag) = parser::parse(source);
-        assert!(!diag.has_errors(), "parse errors: {}", diag.format(source, "<test>"));
+        assert!(
+            !diag.has_errors(),
+            "parse errors: {}",
+            diag.format(source, "<test>")
+        );
         let formatted = format_program(&program);
         let (_program, formatted_diag) = parser::parse(&formatted);
         assert!(

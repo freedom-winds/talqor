@@ -30,15 +30,45 @@ pub struct TalqorTensorStorage {
 #[derive(Clone, Debug)]
 enum TensorGradFn {
     None,
-    Add { a: i64, b: i64 },
-    Sub { a: i64, b: i64 },
-    Mul { a: i64, b: i64 },
-    Div { a: i64, b: i64 },
-    Scale { input: i64, scale: f64 },
-    MatMul { a: i64, b: i64, m: usize, k: usize, n: usize },
-    Mean { input: i64, n: usize },
-    Relu { input: i64, mask: Vec<u8> },
-    Sigmoid { input: i64, output: Vec<f64> },
+    Add {
+        a: i64,
+        b: i64,
+    },
+    Sub {
+        a: i64,
+        b: i64,
+    },
+    Mul {
+        a: i64,
+        b: i64,
+    },
+    Div {
+        a: i64,
+        b: i64,
+    },
+    Scale {
+        input: i64,
+        scale: f64,
+    },
+    MatMul {
+        a: i64,
+        b: i64,
+        m: usize,
+        k: usize,
+        n: usize,
+    },
+    Mean {
+        input: i64,
+        n: usize,
+    },
+    Relu {
+        input: i64,
+        mask: Vec<u8>,
+    },
+    Sigmoid {
+        input: i64,
+        output: Vec<f64>,
+    },
     Softmax {
         input: i64,
         output: Vec<f64>,
@@ -108,8 +138,15 @@ enum TensorGradFn {
         batch: usize,
         classes: usize,
     },
-    Reshape { input: i64, input_shape: Vec<i64> },
-    Transpose2D { input: i64, rows: usize, cols: usize },
+    Reshape {
+        input: i64,
+        input_shape: Vec<i64>,
+    },
+    Transpose2D {
+        input: i64,
+        rows: usize,
+        cols: usize,
+    },
 }
 
 pub struct TalqorTensor {
@@ -369,7 +406,6 @@ impl TensorBackendAdapter for CpuReferenceBackend {
             device: input.device,
         })
     }
-
 }
 
 impl TensorBackendAdapter for AtenBackend {
@@ -419,7 +455,6 @@ impl TensorBackendAdapter for AtenBackend {
     fn conv2d_valid(&self, input: &TensorCore, kernel: &TensorCore) -> Result<TensorCore, String> {
         CPU_BACKEND.conv2d_valid(input, kernel)
     }
-
 }
 
 impl TensorBackendAdapter for OnnxRuntimeBackend {
@@ -469,7 +504,6 @@ impl TensorBackendAdapter for OnnxRuntimeBackend {
     fn conv2d_valid(&self, input: &TensorCore, kernel: &TensorCore) -> Result<TensorCore, String> {
         CPU_BACKEND.conv2d_valid(input, kernel)
     }
-
 }
 
 fn get_backend_adapter(kind: i64) -> Result<&'static dyn TensorBackendAdapter, String> {
@@ -571,9 +605,7 @@ fn contiguous_stride(shape: &[i64]) -> Vec<i64> {
 }
 
 fn lcg_next_unit(state: &mut u64) -> f64 {
-    *state = state
-        .wrapping_mul(6364136223846793005)
-        .wrapping_add(1);
+    *state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
     ((*state >> 11) as f64) / ((1_u64 << 53) as f64)
 }
 
@@ -592,7 +624,9 @@ fn tensor_storage_release(ptr: i64) {
     let storage = unsafe { &mut *(ptr as *mut TalqorTensorStorage) };
     storage.ref_count -= 1;
     if storage.ref_count <= 0 {
-        unsafe { drop(Box::from_raw(ptr as *mut TalqorTensorStorage)); }
+        unsafe {
+            drop(Box::from_raw(ptr as *mut TalqorTensorStorage));
+        }
     }
 }
 
@@ -615,16 +649,17 @@ fn grad_parents(grad_fn: &TensorGradFn) -> Vec<i64> {
         | TensorGradFn::Transpose2D { input, .. } => vec![*input],
         TensorGradFn::Embedding { weights, .. } => vec![*weights],
         TensorGradFn::LayerNorm {
-            input,
-            gamma,
-            beta,
-            ..
+            input, gamma, beta, ..
         } => vec![*input, *gamma, *beta],
         TensorGradFn::RmsNorm { input, weight, .. } => vec![*input, *weight],
         TensorGradFn::Conv2dValid { input, kernel, .. } => vec![*input, *kernel],
         TensorGradFn::Mse { pred, target, .. }
         | TensorGradFn::Bce { pred, target, .. }
-        | TensorGradFn::CrossEntropy { logits: pred, target, .. } => vec![*pred, *target],
+        | TensorGradFn::CrossEntropy {
+            logits: pred,
+            target,
+            ..
+        } => vec![*pred, *target],
     }
 }
 
@@ -660,7 +695,9 @@ pub(super) fn talqor_tensor_release_internal(ptr: i64) {
             tensor_storage_release(tensor.storage_ptr);
             tensor.storage_ptr = 0;
         }
-        unsafe { drop(Box::from_raw(ptr as *mut TalqorTensor)); }
+        unsafe {
+            drop(Box::from_raw(ptr as *mut TalqorTensor));
+        }
     }
 }
 
@@ -849,7 +886,12 @@ fn new_tensor_with_storage(
     Box::into_raw(tensor) as i64
 }
 
-fn new_tensor_from_core(core: TensorCore, backend: i64, requires_grad: bool, grad_fn: TensorGradFn) -> i64 {
+fn new_tensor_from_core(
+    core: TensorCore,
+    backend: i64,
+    requires_grad: bool,
+    grad_fn: TensorGradFn,
+) -> i64 {
     let stride = contiguous_stride(&core.shape);
     let storage_ptr = allocate_storage(backend, core.device, core.data);
     new_tensor_with_storage(
@@ -894,7 +936,9 @@ fn require_list_mut_ptr(ptr: i64) -> Result<&'static mut TalqorList, String> {
 }
 
 fn tensor_output_requires_grad(a: i64, b: Option<i64>) -> bool {
-    let a_req = require_tensor_ptr(a).map(|t| t.requires_grad != 0).unwrap_or(false);
+    let a_req = require_tensor_ptr(a)
+        .map(|t| t.requires_grad != 0)
+        .unwrap_or(false);
     let b_req = b
         .and_then(|ptr| require_tensor_ptr(ptr).ok())
         .map(|t| t.requires_grad != 0)
@@ -981,8 +1025,12 @@ fn autograd_step(node_ptr: i64, grad: &[f64]) {
             tensor_accumulate_grad(b, &neg);
         }
         TensorGradFn::Mul { a, b } => {
-            let Ok(a_data) = tensor_to_core(a).map(|c| c.data) else { return; };
-            let Ok(b_data) = tensor_to_core(b).map(|c| c.data) else { return; };
+            let Ok(a_data) = tensor_to_core(a).map(|c| c.data) else {
+                return;
+            };
+            let Ok(b_data) = tensor_to_core(b).map(|c| c.data) else {
+                return;
+            };
             if a_data.len() != grad.len() || b_data.len() != grad.len() {
                 return;
             }
@@ -996,8 +1044,12 @@ fn autograd_step(node_ptr: i64, grad: &[f64]) {
             tensor_accumulate_grad(b, &grad_b);
         }
         TensorGradFn::Div { a, b } => {
-            let Ok(a_data) = tensor_to_core(a).map(|c| c.data) else { return; };
-            let Ok(b_data) = tensor_to_core(b).map(|c| c.data) else { return; };
+            let Ok(a_data) = tensor_to_core(a).map(|c| c.data) else {
+                return;
+            };
+            let Ok(b_data) = tensor_to_core(b).map(|c| c.data) else {
+                return;
+            };
             if a_data.len() != grad.len() || b_data.len() != grad.len() {
                 return;
             }
@@ -1019,8 +1071,12 @@ fn autograd_step(node_ptr: i64, grad: &[f64]) {
             tensor_accumulate_grad(input, &grad_input);
         }
         TensorGradFn::MatMul { a, b, m, k, n } => {
-            let Ok(a_data) = tensor_to_core(a).map(|c| c.data) else { return; };
-            let Ok(b_data) = tensor_to_core(b).map(|c| c.data) else { return; };
+            let Ok(a_data) = tensor_to_core(a).map(|c| c.data) else {
+                return;
+            };
+            let Ok(b_data) = tensor_to_core(b).map(|c| c.data) else {
+                return;
+            };
             if grad.len() != m * n || a_data.len() != m * k || b_data.len() != k * n {
                 return;
             }
@@ -1161,11 +1217,15 @@ fn autograd_step(node_ptr: i64, grad: &[f64]) {
             {
                 return;
             }
-            let Ok(gamma_data) = tensor_to_core(gamma).map(|c| c.data) else { return; };
+            let Ok(gamma_data) = tensor_to_core(gamma).map(|c| c.data) else {
+                return;
+            };
             if gamma_data.len() < features {
                 return;
             }
-            let Ok(beta_data) = tensor_to_core(beta).map(|c| c.data) else { return; };
+            let Ok(beta_data) = tensor_to_core(beta).map(|c| c.data) else {
+                return;
+            };
             if beta_data.len() < features {
                 return;
             }
@@ -1212,11 +1272,15 @@ fn autograd_step(node_ptr: i64, grad: &[f64]) {
             {
                 return;
             }
-            let Ok(weight_data) = tensor_to_core(weight).map(|c| c.data) else { return; };
+            let Ok(weight_data) = tensor_to_core(weight).map(|c| c.data) else {
+                return;
+            };
             if weight_data.len() < features {
                 return;
             }
-            let Ok(input_data) = tensor_to_core(input).map(|c| c.data) else { return; };
+            let Ok(input_data) = tensor_to_core(input).map(|c| c.data) else {
+                return;
+            };
             if input_data.len() != batch * features {
                 return;
             }
@@ -1258,8 +1322,12 @@ fn autograd_step(node_ptr: i64, grad: &[f64]) {
             if grad.len() != out_h * out_w {
                 return;
             }
-            let Ok(input_data) = tensor_to_core(input).map(|c| c.data) else { return; };
-            let Ok(kernel_data) = tensor_to_core(kernel).map(|c| c.data) else { return; };
+            let Ok(input_data) = tensor_to_core(input).map(|c| c.data) else {
+                return;
+            };
+            let Ok(kernel_data) = tensor_to_core(kernel).map(|c| c.data) else {
+                return;
+            };
             if input_data.len() != in_h * in_w || kernel_data.len() != k_h * k_w {
                 return;
             }
@@ -1281,7 +1349,12 @@ fn autograd_step(node_ptr: i64, grad: &[f64]) {
             tensor_accumulate_grad(input, &grad_input);
             tensor_accumulate_grad(kernel, &grad_kernel);
         }
-        TensorGradFn::Mse { pred, target, diff, n } => {
+        TensorGradFn::Mse {
+            pred,
+            target,
+            diff,
+            n,
+        } => {
             if grad.is_empty() || n == 0 || diff.len() != n {
                 return;
             }
@@ -1338,7 +1411,9 @@ fn autograd_step(node_ptr: i64, grad: &[f64]) {
             tensor_accumulate_grad(logits, &grad_logits);
         }
         TensorGradFn::Reshape { input, input_shape } => {
-            let Ok(expected) = checked_numel(&input_shape) else { return; };
+            let Ok(expected) = checked_numel(&input_shape) else {
+                return;
+            };
             if expected != grad.len() {
                 return;
             }
@@ -1364,7 +1439,12 @@ fn make_tensor_or_raise(result: Result<i64, String>) -> i64 {
     }
 }
 
-fn run_binary_op(lhs_ptr: i64, rhs_ptr: i64, op: TensorBinaryOp, grad_fn_ctor: fn(i64, i64) -> TensorGradFn) -> Result<i64, String> {
+fn run_binary_op(
+    lhs_ptr: i64,
+    rhs_ptr: i64,
+    op: TensorBinaryOp,
+    grad_fn_ctor: fn(i64, i64) -> TensorGradFn,
+) -> Result<i64, String> {
     let lhs = require_tensor_ptr(lhs_ptr)?;
     let rhs = require_tensor_ptr(rhs_ptr)?;
     if lhs.device != rhs.device {
@@ -1385,7 +1465,12 @@ fn run_binary_op(lhs_ptr: i64, rhs_ptr: i64, op: TensorBinaryOp, grad_fn_ctor: f
     } else {
         TensorGradFn::None
     };
-    Ok(new_tensor_from_core(out_core, backend.kind(), requires_grad, grad_fn))
+    Ok(new_tensor_from_core(
+        out_core,
+        backend.kind(),
+        requires_grad,
+        grad_fn,
+    ))
 }
 
 #[no_mangle]
@@ -1408,7 +1493,11 @@ pub extern "C" fn talqor_write_tensor(ptr: i64) {
         TENSOR_DTYPE_BOOL => print!("bool"),
         _ => print!("unknown"),
     }
-    print!(", device={}, backend={}, data=[", device_name(tensor.device), backend_name(tensor.backend));
+    print!(
+        ", device={}, backend={}, data=[",
+        device_name(tensor.device),
+        backend_name(tensor.backend)
+    );
     let display = data.len().min(8);
     for (i, value) in data.iter().take(display).enumerate() {
         if i > 0 {
@@ -1434,12 +1523,21 @@ pub extern "C" fn talqor_tensor_from_list(data_ptr: i64, shape_ptr: i64) -> i64 
         let backend_kind = get_default_backend();
         let backend = get_backend_adapter(backend_kind)?;
         let core = backend.create_from_data(&shape, data, TENSOR_DTYPE_F64, TENSOR_DEVICE_CPU)?;
-        Ok(new_tensor_from_core(core, backend.kind(), false, TensorGradFn::None))
+        Ok(new_tensor_from_core(
+            core,
+            backend.kind(),
+            false,
+            TensorGradFn::None,
+        ))
     })())
 }
 
 #[no_mangle]
-pub extern "C" fn talqor_tensor_from_list_grad(data_ptr: i64, shape_ptr: i64, requires_grad: i64) -> i64 {
+pub extern "C" fn talqor_tensor_from_list_grad(
+    data_ptr: i64,
+    shape_ptr: i64,
+    requires_grad: i64,
+) -> i64 {
     make_tensor_or_raise((|| {
         let shape = list_to_i64_vec(shape_ptr);
         let data = list_to_f64_vec(data_ptr);
@@ -1464,7 +1562,12 @@ pub extern "C" fn talqor_tensor_zeros(shape_ptr: i64) -> i64 {
         let backend_kind = get_default_backend();
         let backend = get_backend_adapter(backend_kind)?;
         let core = backend.create_from_data(&shape, data, TENSOR_DTYPE_F64, TENSOR_DEVICE_CPU)?;
-        Ok(new_tensor_from_core(core, backend.kind(), false, TensorGradFn::None))
+        Ok(new_tensor_from_core(
+            core,
+            backend.kind(),
+            false,
+            TensorGradFn::None,
+        ))
     })())
 }
 
@@ -1477,7 +1580,12 @@ pub extern "C" fn talqor_tensor_ones(shape_ptr: i64) -> i64 {
         let backend_kind = get_default_backend();
         let backend = get_backend_adapter(backend_kind)?;
         let core = backend.create_from_data(&shape, data, TENSOR_DTYPE_F64, TENSOR_DEVICE_CPU)?;
-        Ok(new_tensor_from_core(core, backend.kind(), false, TensorGradFn::None))
+        Ok(new_tensor_from_core(
+            core,
+            backend.kind(),
+            false,
+            TensorGradFn::None,
+        ))
     })())
 }
 
@@ -1508,7 +1616,12 @@ pub extern "C" fn talqor_tensor_randn(shape_ptr: i64, seed: i64, scale: f64) -> 
         let backend_kind = get_default_backend();
         let backend = get_backend_adapter(backend_kind)?;
         let core = backend.create_from_data(&shape, data, TENSOR_DTYPE_F64, TENSOR_DEVICE_CPU)?;
-        Ok(new_tensor_from_core(core, backend.kind(), false, TensorGradFn::None))
+        Ok(new_tensor_from_core(
+            core,
+            backend.kind(),
+            false,
+            TensorGradFn::None,
+        ))
     })())
 }
 
@@ -1614,7 +1727,12 @@ pub extern "C" fn talqor_tensor_reshape(tensor_ptr: i64, shape_ptr: i64) -> i64 
             } else {
                 TensorGradFn::None
             };
-            Ok(new_tensor_from_core(core, tensor.backend, requires_grad, grad_fn))
+            Ok(new_tensor_from_core(
+                core,
+                tensor.backend,
+                requires_grad,
+                grad_fn,
+            ))
         }
     })())
 }
@@ -1671,8 +1789,16 @@ pub extern "C" fn talqor_tensor_slice(tensor_ptr: i64, start: i64, end: i64) -> 
             return Err("tensor_slice does not support scalar tensors".to_string());
         }
         let len = tensor.shape[0];
-        let s = if start < 0 { (len + start).max(0) } else { start.min(len) };
-        let e = if end < 0 { (len + end).max(0) } else { end.min(len) };
+        let s = if start < 0 {
+            (len + start).max(0)
+        } else {
+            start.min(len)
+        };
+        let e = if end < 0 {
+            (len + end).max(0)
+        } else {
+            end.min(len)
+        };
         if e < s {
             return Err("tensor_slice end < start".to_string());
         }
@@ -1752,30 +1878,42 @@ pub extern "C" fn talqor_tensor_contiguous(tensor_ptr: i64) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn talqor_tensor_add(lhs_ptr: i64, rhs_ptr: i64) -> i64 {
-    make_tensor_or_raise(run_binary_op(lhs_ptr, rhs_ptr, TensorBinaryOp::Add, |a, b| {
-        TensorGradFn::Add { a, b }
-    }))
+    make_tensor_or_raise(run_binary_op(
+        lhs_ptr,
+        rhs_ptr,
+        TensorBinaryOp::Add,
+        |a, b| TensorGradFn::Add { a, b },
+    ))
 }
 
 #[no_mangle]
 pub extern "C" fn talqor_tensor_sub(lhs_ptr: i64, rhs_ptr: i64) -> i64 {
-    make_tensor_or_raise(run_binary_op(lhs_ptr, rhs_ptr, TensorBinaryOp::Sub, |a, b| {
-        TensorGradFn::Sub { a, b }
-    }))
+    make_tensor_or_raise(run_binary_op(
+        lhs_ptr,
+        rhs_ptr,
+        TensorBinaryOp::Sub,
+        |a, b| TensorGradFn::Sub { a, b },
+    ))
 }
 
 #[no_mangle]
 pub extern "C" fn talqor_tensor_mul(lhs_ptr: i64, rhs_ptr: i64) -> i64 {
-    make_tensor_or_raise(run_binary_op(lhs_ptr, rhs_ptr, TensorBinaryOp::Mul, |a, b| {
-        TensorGradFn::Mul { a, b }
-    }))
+    make_tensor_or_raise(run_binary_op(
+        lhs_ptr,
+        rhs_ptr,
+        TensorBinaryOp::Mul,
+        |a, b| TensorGradFn::Mul { a, b },
+    ))
 }
 
 #[no_mangle]
 pub extern "C" fn talqor_tensor_div(lhs_ptr: i64, rhs_ptr: i64) -> i64 {
-    make_tensor_or_raise(run_binary_op(lhs_ptr, rhs_ptr, TensorBinaryOp::Div, |a, b| {
-        TensorGradFn::Div { a, b }
-    }))
+    make_tensor_or_raise(run_binary_op(
+        lhs_ptr,
+        rhs_ptr,
+        TensorBinaryOp::Div,
+        |a, b| TensorGradFn::Div { a, b },
+    ))
 }
 
 #[no_mangle]
@@ -1794,7 +1932,12 @@ pub extern "C" fn talqor_tensor_scale(tensor_ptr: i64, scale: f64) -> i64 {
         } else {
             TensorGradFn::None
         };
-        Ok(new_tensor_from_core(out, backend.kind(), requires_grad, grad_fn))
+        Ok(new_tensor_from_core(
+            out,
+            backend.kind(),
+            requires_grad,
+            grad_fn,
+        ))
     })())
 }
 
@@ -1830,7 +1973,12 @@ pub extern "C" fn talqor_tensor_matmul(lhs_ptr: i64, rhs_ptr: i64) -> i64 {
         } else {
             TensorGradFn::None
         };
-        Ok(new_tensor_from_core(out, backend.kind(), requires_grad, grad_fn))
+        Ok(new_tensor_from_core(
+            out,
+            backend.kind(),
+            requires_grad,
+            grad_fn,
+        ))
     })())
 }
 
@@ -1844,11 +1992,19 @@ pub extern "C" fn talqor_tensor_mean(tensor_ptr: i64) -> i64 {
         let out = backend.mean(&src)?;
         let requires_grad = tensor.requires_grad != 0;
         let grad_fn = if requires_grad {
-            TensorGradFn::Mean { input: tensor_ptr, n }
+            TensorGradFn::Mean {
+                input: tensor_ptr,
+                n,
+            }
         } else {
             TensorGradFn::None
         };
-        Ok(new_tensor_from_core(out, backend.kind(), requires_grad, grad_fn))
+        Ok(new_tensor_from_core(
+            out,
+            backend.kind(),
+            requires_grad,
+            grad_fn,
+        ))
     })())
 }
 
@@ -1868,7 +2024,12 @@ pub extern "C" fn talqor_tensor_relu(tensor_ptr: i64) -> i64 {
         } else {
             TensorGradFn::None
         };
-        Ok(new_tensor_from_core(out, backend.kind(), requires_grad, grad_fn))
+        Ok(new_tensor_from_core(
+            out,
+            backend.kind(),
+            requires_grad,
+            grad_fn,
+        ))
     })())
 }
 
@@ -1888,7 +2049,12 @@ pub extern "C" fn talqor_tensor_sigmoid(tensor_ptr: i64) -> i64 {
         } else {
             TensorGradFn::None
         };
-        Ok(new_tensor_from_core(out, backend.kind(), requires_grad, grad_fn))
+        Ok(new_tensor_from_core(
+            out,
+            backend.kind(),
+            requires_grad,
+            grad_fn,
+        ))
     })())
 }
 
@@ -2122,7 +2288,9 @@ pub extern "C" fn talqor_tensor_layernorm(
         let batch = x.shape[0] as usize;
         let features = x.shape[1] as usize;
         if g.data.len() < features || b.data.len() < features {
-            return Err("tensor_layernorm expects gamma/beta with at least `features` values".to_string());
+            return Err(
+                "tensor_layernorm expects gamma/beta with at least `features` values".to_string(),
+            );
         }
         if x.data.len() != batch * features {
             return Err("tensor_layernorm input data shape mismatch".to_string());
@@ -2184,11 +2352,7 @@ pub extern "C" fn talqor_tensor_layernorm(
 }
 
 #[no_mangle]
-pub extern "C" fn talqor_tensor_rmsnorm(
-    input_ptr: i64,
-    weight_ptr: i64,
-    eps: f64,
-) -> i64 {
+pub extern "C" fn talqor_tensor_rmsnorm(input_ptr: i64, weight_ptr: i64, eps: f64) -> i64 {
     make_tensor_or_raise((|| {
         let input = require_tensor_ptr(input_ptr)?;
         let weight = require_tensor_ptr(weight_ptr)?;
@@ -2200,7 +2364,9 @@ pub extern "C" fn talqor_tensor_rmsnorm(
         let batch = x.shape[0] as usize;
         let features = x.shape[1] as usize;
         if w.data.len() < features {
-            return Err("tensor_rmsnorm expects weight with at least `features` values".to_string());
+            return Err(
+                "tensor_rmsnorm expects weight with at least `features` values".to_string(),
+            );
         }
         if x.data.len() != batch * features {
             return Err("tensor_rmsnorm input data shape mismatch".to_string());
@@ -2291,7 +2457,12 @@ pub extern "C" fn talqor_tensor_conv2d_valid(input_ptr: i64, kernel_ptr: i64) ->
         } else {
             TensorGradFn::None
         };
-        Ok(new_tensor_from_core(out, backend.kind(), requires_grad, grad_fn))
+        Ok(new_tensor_from_core(
+            out,
+            backend.kind(),
+            requires_grad,
+            grad_fn,
+        ))
     })())
 }
 
@@ -2423,7 +2594,12 @@ pub extern "C" fn talqor_tensor_grad(tensor_ptr: i64) -> i64 {
             dtype: tensor.dtype,
             device: tensor.device,
         };
-        Ok(new_tensor_from_core(core, tensor.backend, false, TensorGradFn::None))
+        Ok(new_tensor_from_core(
+            core,
+            tensor.backend,
+            false,
+            TensorGradFn::None,
+        ))
     })())
 }
 
@@ -2451,7 +2627,12 @@ pub extern "C" fn talqor_tensor_sgd_step(tensor_ptr: i64, lr: f64) {
 }
 
 #[no_mangle]
-pub extern "C" fn talqor_tensor_momentum_step(param_ptr: i64, velocity_ptr: i64, lr: f64, momentum: f64) {
+pub extern "C" fn talqor_tensor_momentum_step(
+    param_ptr: i64,
+    velocity_ptr: i64,
+    lr: f64,
+    momentum: f64,
+) {
     let Ok(param) = require_tensor_mut_ptr(param_ptr) else {
         return;
     };
@@ -2777,10 +2958,7 @@ pub extern "C" fn talqor_tensor_to_device(tensor_ptr: i64, device_ptr: i64) -> i
         }
         let core = tensor_to_core(tensor_ptr)?;
         Ok(new_tensor_from_core(
-            TensorCore {
-                device,
-                ..core
-            },
+            TensorCore { device, ..core },
             tensor.backend,
             tensor.requires_grad != 0,
             TensorGradFn::None,
@@ -2838,18 +3016,12 @@ mod tests {
     fn tensor_conv2d_valid_shape() {
         let input = talqor_tensor_from_list(
             vec_f64_to_list(&[
-                1.0, 1.0, 1.0, 1.0,
-                1.0, 1.0, 1.0, 1.0,
-                1.0, 1.0, 1.0, 1.0,
-                1.0, 1.0, 1.0, 1.0,
+                1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
             ]),
             vec_i64_to_list(&[4, 4]),
         );
         let kernel = talqor_tensor_from_list(
-            vec_f64_to_list(&[
-                1.0, 0.0,
-                0.0, 1.0,
-            ]),
+            vec_f64_to_list(&[1.0, 0.0, 0.0, 1.0]),
             vec_i64_to_list(&[2, 2]),
         );
         let out = talqor_tensor_conv2d_valid(input, kernel);

@@ -117,19 +117,32 @@ fn render_module_doc(path: &Path, program: &ast::Program) -> String {
             ast::TopLevelDecl::Export(export_decl) => {
                 exports.extend(export_decl.names.iter().map(|name| name.node.clone()));
             }
-            ast::TopLevelDecl::VarDecl(var_decl) => globals.push(pretty::var_decl_signature(var_decl)),
-            ast::TopLevelDecl::Function(function) => functions.push(pretty::function_signature(function)),
-            ast::TopLevelDecl::Iterator(iterator) => iterators.push(pretty::iterator_signature(iterator)),
-            ast::TopLevelDecl::Extern(extern_decl) => externs.push(pretty::extern_signature(extern_decl)),
+            ast::TopLevelDecl::VarDecl(var_decl) => {
+                globals.push(pretty::var_decl_signature(var_decl))
+            }
+            ast::TopLevelDecl::Function(function) => {
+                functions.push(pretty::function_signature(function))
+            }
+            ast::TopLevelDecl::Iterator(iterator) => {
+                iterators.push(pretty::iterator_signature(iterator))
+            }
+            ast::TopLevelDecl::Extern(extern_decl) => {
+                externs.push(pretty::extern_signature(extern_decl))
+            }
             ast::TopLevelDecl::Class(class_decl) => classes.push(render_class_doc(class_decl)),
-            ast::TopLevelDecl::Structure(structure_decl) => structures.push(render_structure_doc(structure_decl)),
+            ast::TopLevelDecl::Structure(structure_decl) => {
+                structures.push(render_structure_doc(structure_decl))
+            }
             ast::TopLevelDecl::Stmt(_) => {}
         }
     }
 
     let mut out = String::new();
     out.push_str(&format!("# Module `{}`\n\n", module_name));
-    out.push_str(&format!("Source: `{}`\n", tooling::relative_display_path(path)));
+    out.push_str(&format!(
+        "Source: `{}`\n",
+        tooling::relative_display_path(path)
+    ));
 
     if !exports.is_empty() {
         out.push_str("\n## Exports\n\n");
@@ -295,7 +308,9 @@ fn render_structure_doc(structure_decl: &ast::StructureDecl) -> String {
     for member in &structure_decl.members {
         match member {
             ast::StructureMember::Field(field) => fields.push(pretty::field_signature(field)),
-            ast::StructureMember::Method(method) => methods.push(pretty::function_signature(method)),
+            ast::StructureMember::Method(method) => {
+                methods.push(pretty::function_signature(method))
+            }
         }
     }
 

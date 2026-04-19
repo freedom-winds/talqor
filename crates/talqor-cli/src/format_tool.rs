@@ -118,7 +118,9 @@ fn contains_comments(source: &str) -> bool {
         match byte {
             b'"' => in_string = true,
             b'\'' => in_char = true,
-            b'/' if index + 1 < bytes.len() && (bytes[index + 1] == b'/' || bytes[index + 1] == b'*') => {
+            b'/' if index + 1 < bytes.len()
+                && (bytes[index + 1] == b'/' || bytes[index + 1] == b'*') =>
+            {
                 return true;
             }
             _ => {}

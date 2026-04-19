@@ -127,6 +127,8 @@ Options for build:
   --dump-mir-after-each-pass
                             Dump MIR before optimization and after every pass
   --timings                 Print MIR build/optimization timing counters
+  --mir-stats               Print loop/runtime-call MIR statistics before and after optimization
+  --mir-stats-json          Emit the same MIR statistics as one JSON line on stderr
 
 Options for fmt:
   --check                   Exit non-zero if formatting changes are needed
@@ -151,7 +153,7 @@ fn cmd_run(args: &[String]) {
         }
         if arg.starts_with('-') {
             eprintln!("error: unknown run option '{}'", arg);
-            eprintln!("usage: talqor run <file.tq> [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings]");
+            eprintln!("usage: talqor run <file.tq> [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings] [--mir-stats|--mir-stats-json]");
             process::exit(1);
         }
         if input_path.is_some() {
@@ -163,7 +165,7 @@ fn cmd_run(args: &[String]) {
 
     let Some(input_path) = input_path else {
         eprintln!("error: no input file specified");
-        eprintln!("usage: talqor run <file.tq> [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings]");
+        eprintln!("usage: talqor run <file.tq> [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings] [--mir-stats|--mir-stats-json]");
         process::exit(1);
     };
 
@@ -196,7 +198,10 @@ fn cmd_build(args: &[String]) {
                 "cranelift" => Backend::Cranelift,
                 "llvm" => Backend::Llvm,
                 other => {
-                    eprintln!("error: unknown --backend '{}' (expected cranelift|llvm)", other);
+                    eprintln!(
+                        "error: unknown --backend '{}' (expected cranelift|llvm)",
+                        other
+                    );
                     process::exit(1);
                 }
             };
@@ -215,7 +220,7 @@ fn cmd_build(args: &[String]) {
             }
             value if value.starts_with('-') => {
                 eprintln!("error: unknown build option '{}'", value);
-                eprintln!("usage: talqor build <file.tq> [-o output] [--backend=cranelift|llvm] [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings]");
+                eprintln!("usage: talqor build <file.tq> [-o output] [--backend=cranelift|llvm] [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings] [--mir-stats|--mir-stats-json]");
                 process::exit(1);
             }
             value => {
@@ -231,7 +236,7 @@ fn cmd_build(args: &[String]) {
 
     let Some(input_path) = input_path else {
         eprintln!("error: no input file specified");
-        eprintln!("usage: talqor build <file.tq> [-o output] [--backend=cranelift|llvm] [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings]");
+        eprintln!("usage: talqor build <file.tq> [-o output] [--backend=cranelift|llvm] [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings] [--mir-stats|--mir-stats-json]");
         process::exit(1);
     };
 
@@ -270,15 +275,13 @@ fn cmd_build(args: &[String]) {
 
     // Step 1: Compile to object file (backend-selected)
     let compile_result = match backend {
-        Backend::Cranelift => {
-            talqor::compile_to_object_with_module_context_and_options(
-                &source,
-                Some(input_path),
-                module_context.clone(),
-                options,
-                &obj_path,
-            )
-        }
+        Backend::Cranelift => talqor::compile_to_object_with_module_context_and_options(
+            &source,
+            Some(input_path),
+            module_context.clone(),
+            options,
+            &obj_path,
+        ),
         Backend::Llvm => compile_to_object_llvm_dispatch_with_context(
             &source,
             Some(input_path),
@@ -337,6 +340,14 @@ fn apply_compile_flag(arg: &str, options: &mut talqor::CompilationOptions) -> bo
             options.print_timings = true;
             true
         }
+        "--mir-stats" => {
+            options.mir_stats = talqor::MirStatsOutput::Text;
+            true
+        }
+        "--mir-stats-json" => {
+            options.mir_stats = talqor::MirStatsOutput::Json;
+            true
+        }
         _ => false,
     }
 }
@@ -353,8 +364,8 @@ fn find_runtime_lib() -> Result<PathBuf, String> {
 
     // Check for the library in common locations
     let candidates = [
-        exe_dir.join("talqor_rt.lib"),        // Windows MSVC
-        exe_dir.join("libtalqor_rt.a"),        // Unix / MinGW
+        exe_dir.join("talqor_rt.lib"),  // Windows MSVC
+        exe_dir.join("libtalqor_rt.a"), // Unix / MinGW
         exe_dir.join("../lib/talqor_rt.lib"),
         exe_dir.join("../lib/libtalqor_rt.a"),
     ];
@@ -372,7 +383,9 @@ fn find_runtime_lib() -> Result<PathBuf, String> {
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 let name_str = name.to_string_lossy();
-                if name_str.starts_with("talqor_rt") && (name_str.ends_with(".lib") || name_str.ends_with(".a")) {
+                if name_str.starts_with("talqor_rt")
+                    && (name_str.ends_with(".lib") || name_str.ends_with(".a"))
+                {
                     return Ok(entry.path());
                 }
             }
@@ -405,8 +418,14 @@ fn find_python_import_lib() -> Result<PathBuf, String> {
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut lines = stdout.lines().map(str::trim).filter(|s| !s.is_empty());
-    let lib_dir = PathBuf::from(lines.next().ok_or("python probe did not return a libs dir")?);
-    let lib_name = lines.next().ok_or("python probe did not return an import-lib name")?;
+    let lib_dir = PathBuf::from(
+        lines
+            .next()
+            .ok_or("python probe did not return a libs dir")?,
+    );
+    let lib_name = lines
+        .next()
+        .ok_or("python probe did not return an import-lib name")?;
 
     let exact = lib_dir.join(lib_name);
     if exact.exists() {
@@ -438,10 +457,12 @@ fn link_executable(obj_path: &Path, exe_path: &Path) -> Result<(), String> {
     // The object file exports `main` (generated by AotCompiler::emit_c_main).
     // We use a Rust shim that calls it via extern.
     let wrapper_path = obj_path.with_extension("rs");
-    std::fs::write(&wrapper_path,
+    std::fs::write(
+        &wrapper_path,
         "extern \"C\" { fn __talqor_main(); }\n\
-         fn main() { unsafe { __talqor_main(); } }\n"
-    ).map_err(|e| format!("write wrapper: {}", e))?;
+         fn main() { unsafe { __talqor_main(); } }\n",
+    )
+    .map_err(|e| format!("write wrapper: {}", e))?;
 
     // Use rustc as the linker driver — it knows how to find MSVC/gcc
     let mut cmd = process::Command::new("rustc");
@@ -456,8 +477,7 @@ fn link_executable(obj_path: &Path, exe_path: &Path) -> Result<(), String> {
         .arg(format!("link-arg={}", rt_lib.display()));
 
     if let Some(py_lib) = python_lib {
-        cmd.arg("-C")
-            .arg(format!("link-arg={}", py_lib.display()));
+        cmd.arg("-C").arg(format!("link-arg={}", py_lib.display()));
     }
 
     let result = cmd.output();

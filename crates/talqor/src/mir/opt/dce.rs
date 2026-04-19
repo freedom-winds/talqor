@@ -3,7 +3,9 @@ use std::collections::HashSet;
 use crate::mir::{LocalId, MirFunction, MirModule, MirRValue, MirStmt};
 
 use super::effect::{classify_runtime_call, RuntimeEffect};
-use super::liveness::{analyze_function_liveness, locals_used_in_rvalue, locals_used_in_terminator};
+use super::liveness::{
+    analyze_function_liveness, locals_used_in_rvalue, locals_used_in_terminator,
+};
 use super::pass::{MirPass, PassContext, PassResult};
 
 #[derive(Debug, Default)]
@@ -224,6 +226,9 @@ mod tests {
             .expect("optimization should succeed");
         verify_module(&module).expect("optimized module should verify");
         let stmts = &module.functions[0].blocks[0].stmts;
-        assert!(stmts.is_empty(), "folded pure runtime call should become dead and disappear");
+        assert!(
+            stmts.is_empty(),
+            "folded pure runtime call should become dead and disappear"
+        );
     }
 }
