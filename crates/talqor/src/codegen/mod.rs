@@ -142,6 +142,7 @@ impl<M: Module> CraneliftCompiler<M> {
             ("talqor_dict_len", &[I64], Some(I64)),
             // --- Vector operations ---
             ("talqor_vec_new", &[], Some(I64)),
+            ("talqor_vec_with_capacity", &[I64], Some(I64)),
             ("talqor_vec_push", &[I64, F64], None),
             ("talqor_vec_get", &[I64, I64], Some(F64)),
             ("talqor_vec_set", &[I64, I64, F64], None),
@@ -774,6 +775,10 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
 
     // Vector operations
     jit_builder.symbol("talqor_vec_new", runtime::talqor_vec_new as *const u8);
+    jit_builder.symbol(
+        "talqor_vec_with_capacity",
+        runtime::talqor_vec_with_capacity as *const u8,
+    );
     jit_builder.symbol("talqor_vec_push", runtime::talqor_vec_push as *const u8);
     jit_builder.symbol("talqor_vec_get", runtime::talqor_vec_get as *const u8);
     jit_builder.symbol("talqor_vec_set", runtime::talqor_vec_set as *const u8);

@@ -56,6 +56,7 @@ pub struct OptimizeOptions {
     pub dump: MirDumpConfig,
     pub verify_module: bool,
     pub verify_after_each_pass: bool,
+    pub enable_scalar_ssa: bool,
 }
 
 impl OptimizeOptions {
@@ -65,6 +66,7 @@ impl OptimizeOptions {
             dump: MirDumpConfig::none(),
             verify_module: true,
             verify_after_each_pass: true,
+            enable_scalar_ssa: true,
         }
     }
 }
@@ -93,11 +95,20 @@ impl PassResult {
 #[derive(Debug, Clone, Copy)]
 pub struct PassContext {
     pub opt_level: OptLevel,
+    pub enable_scalar_ssa: bool,
 }
 
 impl PassContext {
     pub const fn new(opt_level: OptLevel) -> Self {
-        Self { opt_level }
+        Self {
+            opt_level,
+            enable_scalar_ssa: true,
+        }
+    }
+
+    pub const fn with_scalar_ssa(mut self, enable_scalar_ssa: bool) -> Self {
+        self.enable_scalar_ssa = enable_scalar_ssa;
+        self
     }
 }
 

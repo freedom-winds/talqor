@@ -5,6 +5,7 @@ use crate::mir::{MirOperand, MirRValue};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuntimeEffect {
     Pure,
+    ReadOnly,
     AllocOnly,
     RetainRelease,
     MayRaise,
@@ -38,6 +39,9 @@ pub fn classify_runtime_call(func: &str) -> RuntimeEffect {
         | "talqor_float_cast"
         | "talqor_str_eq" => RuntimeEffect::Pure,
 
+        "talqor_vec_get" | "talqor_vec_len" | "talqor_vec_sum" | "talqor_vec_mean"
+        | "talqor_vec_dot" | "talqor_vec_std" => RuntimeEffect::ReadOnly,
+
         "talqor_type_of"
         | "talqor_str_from_bool"
         | "talqor_str_upper"
@@ -52,8 +56,13 @@ pub fn classify_runtime_call(func: &str) -> RuntimeEffect {
         | "talqor_tuple_new"
         | "talqor_dict_new"
         | "talqor_vec_new"
+        | "talqor_vec_with_capacity"
         | "talqor_closure_new"
         | "talqor_range"
+        | "talqor_vec_from_list"
+        | "talqor_vec_add"
+        | "talqor_vec_sub"
+        | "talqor_vec_scale"
         | "talqor_tensor_zeros"
         | "talqor_tensor_ones"
         | "talqor_tensor_randn"

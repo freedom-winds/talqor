@@ -129,6 +129,10 @@ Options for build:
   --timings                 Print MIR build/optimization timing counters
   --mir-stats               Print loop/runtime-call MIR statistics before and after optimization
   --mir-stats-json          Emit the same MIR statistics as one JSON line on stderr
+  --no-scalar-ssa           Disable the O2 scalar SSA-style loop optimization track
+  --llvm-opt=O2|O3          LLVM AOT optimization level (build + --backend=llvm only)
+  --cpu=generic|native|...  LLVM AOT CPU target (build + --backend=llvm only)
+  --fast-math               Enable LLVM/clang fast-math (build + --backend=llvm only)
 
 Options for fmt:
   --check                   Exit non-zero if formatting changes are needed
@@ -279,7 +283,7 @@ fn cmd_build(args: &[String]) {
             &source,
             Some(input_path),
             module_context.clone(),
-            options,
+            options.clone(),
             &obj_path,
         ),
         Backend::Llvm => compile_to_object_llvm_dispatch_with_context(
@@ -310,6 +314,27 @@ fn cmd_build(args: &[String]) {
 }
 
 fn apply_compile_flag(arg: &str, options: &mut talqor::CompilationOptions) -> bool {
+    if let Some(value) = arg.strip_prefix("--llvm-opt=") {
+        options.llvm.opt_level = match value {
+            "O2" => talqor::LlvmOptLevel::O2,
+            "O3" => talqor::LlvmOptLevel::O3,
+            _ => {
+                eprintln!("error: unknown --llvm-opt '{}' (expected O2|O3)", value);
+                process::exit(1);
+            }
+        };
+        return true;
+    }
+
+    if let Some(value) = arg.strip_prefix("--cpu=") {
+        options.llvm.cpu = match value {
+            "generic" => talqor::LlvmCpuTarget::Generic,
+            "native" => talqor::LlvmCpuTarget::Native,
+            other => talqor::LlvmCpuTarget::Named(other.to_string()),
+        };
+        return true;
+    }
+
     match arg {
         "-O0" => {
             options.optimize.opt_level = talqor::OptLevel::O0;
@@ -346,6 +371,14 @@ fn apply_compile_flag(arg: &str, options: &mut talqor::CompilationOptions) -> bo
         }
         "--mir-stats-json" => {
             options.mir_stats = talqor::MirStatsOutput::Json;
+            true
+        }
+        "--no-scalar-ssa" => {
+            options.optimize.enable_scalar_ssa = false;
+            true
+        }
+        "--fast-math" => {
+            options.llvm.fast_math = true;
             true
         }
         _ => false,

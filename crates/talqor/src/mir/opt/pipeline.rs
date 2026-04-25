@@ -2,10 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::time::{Duration, Instant};
 
-use crate::ast::BinaryOp;
-use crate::hir::TyKind;
 use crate::mir::{MirModule, MirOperand, MirRValue, MirStmt, MirTerminator};
 
+use super::analysis::{
+    analyze_control_flow, analyze_induction_variables, analyze_loops, DominatorTree,
+};
 use super::arc_cleanup::ArcCleanupPass;
 use super::async_spill::AsyncSpillNarrowingPass;
 use super::cfg::CfgSimplifyPass;
@@ -14,6 +15,7 @@ use super::const_prop::LocalConstCopyPropPass;
 use super::dce::DeadAssignElimPass;
 use super::inline::InlineSmallLeafPass;
 use super::pass::{MirPass, OptLevel, OptimizeOptions, PassContext};
+use super::scalar_loop::ScalarSsaOptimizationPass;
 use super::verify::verify_module;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -89,7 +91,7 @@ pub fn optimize_module(
     let before_diagnostics = collect_diagnostics(module);
     let before = before_diagnostics.totals;
     let mut pass_reports = Vec::new();
-    let mut ctx = PassContext::new(options.opt_level);
+    let mut ctx = PassContext::new(options.opt_level).with_scalar_ssa(options.enable_scalar_ssa);
     let pipeline = build_pipeline(options.opt_level);
 
     let total_start = Instant::now();
@@ -160,6 +162,7 @@ fn build_pipeline(level: OptLevel) -> Vec<Box<dyn MirPass>> {
             Box::<DeadAssignElimPass>::default(),
             Box::<CfgSimplifyPass>::default(),
             Box::<InlineSmallLeafPass>::default(),
+            Box::<ScalarSsaOptimizationPass>::default(),
             Box::<LocalConstCopyPropPass>::default(),
             Box::<DeadAssignElimPass>::default(),
             Box::<CfgSimplifyPass>::default(),
@@ -201,7 +204,6 @@ pub fn collect_diagnostics(module: &MirModule) -> ModuleDiagnostics {
 fn analyze_function(func: &crate::mir::MirFunction) -> FunctionStats {
     let mut runtime_calls_by_callee = BTreeMap::new();
     let mut back_edge_targets = BTreeSet::new();
-    let mut induction_candidates = BTreeSet::new();
     let mut statements = 0usize;
     let mut runtime_calls = 0usize;
     let mut iterator_runtime_calls = 0usize;
@@ -221,15 +223,6 @@ fn analyze_function(func: &crate::mir::MirFunction) -> FunctionStats {
                     }
                     if func == "talqor_range" {
                         range_runtime_calls += 1;
-                    }
-                }
-                MirStmt::Assign(dst, MirRValue::BinaryOp(op, left, right, ty)) => {
-                    if matches!(op, BinaryOp::Add | BinaryOp::Sub)
-                        && matches!(ty, TyKind::Int64 | TyKind::Float64)
-                        && (operand_mentions_local(left, *dst)
-                            || operand_mentions_local(right, *dst))
-                    {
-                        induction_candidates.insert(*dst);
                     }
                 }
                 MirStmt::Assign(_, _) => {}
@@ -264,6 +257,14 @@ fn analyze_function(func: &crate::mir::MirFunction) -> FunctionStats {
         }
     }
 
+    let cfg = analyze_control_flow(func);
+    let dom = DominatorTree::compute(func, &cfg);
+    let loops = analyze_loops(func, &cfg, &dom);
+    let induction_candidates = analyze_induction_variables(func, &loops)
+        .into_iter()
+        .map(|info| info.local)
+        .collect::<BTreeSet<_>>();
+
     FunctionStats {
         name: func.name.clone(),
         locals: func.locals.len(),
@@ -289,10 +290,6 @@ fn note_back_edge(
         *back_edges += 1;
         back_edge_targets.insert(target);
     }
-}
-
-fn operand_mentions_local(operand: &MirOperand, local: u32) -> bool {
-    matches!(operand, MirOperand::Local(id) if *id == local)
 }
 
 fn is_iterator_runtime_call(func: &str) -> bool {

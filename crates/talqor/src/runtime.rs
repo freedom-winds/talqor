@@ -635,13 +635,28 @@ pub struct TalqorVector {
     pub elements: Vec<f64>,
 }
 
+fn talqor_vec_box_with_capacity(capacity: usize) -> Box<TalqorVector> {
+    Box::new(TalqorVector {
+        ref_count: 1,
+        elements: Vec::with_capacity(capacity),
+    })
+}
+
+fn talqor_vec_from_elements(elements: Vec<f64>) -> i64 {
+    Box::into_raw(Box::new(TalqorVector {
+        ref_count: 1,
+        elements,
+    })) as i64
+}
+
 #[no_mangle]
 pub extern "C" fn talqor_vec_new() -> i64 {
-    let v = Box::new(TalqorVector {
-        ref_count: 1,
-        elements: Vec::new(),
-    });
-    Box::into_raw(v) as i64
+    Box::into_raw(talqor_vec_box_with_capacity(0)) as i64
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_vec_with_capacity(capacity: i64) -> i64 {
+    Box::into_raw(talqor_vec_box_with_capacity(capacity.max(0) as usize)) as i64
 }
 
 #[no_mangle]
@@ -2060,11 +2075,11 @@ pub extern "C" fn talqor_vec_from_list(list_ptr: i64) -> i64 {
         return talqor_vec_new();
     }
     let list = unsafe { &*(list_ptr as *const TalqorList) };
-    let vec_ptr = talqor_vec_new();
+    let mut elements = Vec::with_capacity(list.data.len());
     for index in 0..list.data.len() {
-        talqor_vec_push(vec_ptr, list_number_to_f64(list, index));
+        elements.push(list_number_to_f64(list, index));
     }
-    vec_ptr
+    talqor_vec_from_elements(elements)
 }
 
 #[no_mangle]
@@ -2082,10 +2097,11 @@ pub extern "C" fn talqor_vec_mean(ptr: i64) -> f64 {
         return 0.0;
     }
     let vec = unsafe { &*(ptr as *const TalqorVector) };
-    if vec.elements.is_empty() {
+    let values = vec.elements.as_slice();
+    if values.is_empty() {
         0.0
     } else {
-        vec.elements.iter().copied().sum::<f64>() / vec.elements.len() as f64
+        values.iter().copied().sum::<f64>() / values.len() as f64
     }
 }
 
@@ -2096,24 +2112,30 @@ pub extern "C" fn talqor_vec_dot(lhs_ptr: i64, rhs_ptr: i64) -> f64 {
     }
     let lhs = unsafe { &*(lhs_ptr as *const TalqorVector) };
     let rhs = unsafe { &*(rhs_ptr as *const TalqorVector) };
-    lhs.elements
-        .iter()
-        .zip(rhs.elements.iter())
-        .map(|(left, right)| left * right)
-        .sum()
+    let lhs_values = lhs.elements.as_slice();
+    let rhs_values = rhs.elements.as_slice();
+    let len = lhs_values.len().min(rhs_values.len());
+    let mut sum = 0.0;
+    for index in 0..len {
+        sum += lhs_values[index] * rhs_values[index];
+    }
+    sum
 }
 
 fn talqor_vec_binary(lhs_ptr: i64, rhs_ptr: i64, op: impl Fn(f64, f64) -> f64) -> i64 {
-    let out_ptr = talqor_vec_new();
     if lhs_ptr == 0 || rhs_ptr == 0 {
-        return out_ptr;
+        return talqor_vec_new();
     }
     let lhs = unsafe { &*(lhs_ptr as *const TalqorVector) };
     let rhs = unsafe { &*(rhs_ptr as *const TalqorVector) };
-    for (left, right) in lhs.elements.iter().zip(rhs.elements.iter()) {
-        talqor_vec_push(out_ptr, op(*left, *right));
+    let lhs_values = lhs.elements.as_slice();
+    let rhs_values = rhs.elements.as_slice();
+    let len = lhs_values.len().min(rhs_values.len());
+    let mut out = vec![0.0; len];
+    for index in 0..len {
+        out[index] = op(lhs_values[index], rhs_values[index]);
     }
-    out_ptr
+    talqor_vec_from_elements(out)
 }
 
 #[no_mangle]
@@ -2128,15 +2150,16 @@ pub extern "C" fn talqor_vec_sub(lhs_ptr: i64, rhs_ptr: i64) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn talqor_vec_scale(ptr: i64, factor: f64) -> i64 {
-    let out_ptr = talqor_vec_new();
     if ptr == 0 {
-        return out_ptr;
+        return talqor_vec_new();
     }
     let vec = unsafe { &*(ptr as *const TalqorVector) };
-    for value in &vec.elements {
-        talqor_vec_push(out_ptr, value * factor);
+    let values = vec.elements.as_slice();
+    let mut out = vec![0.0; values.len()];
+    for index in 0..values.len() {
+        out[index] = values[index] * factor;
     }
-    out_ptr
+    talqor_vec_from_elements(out)
 }
 
 #[no_mangle]
@@ -2145,19 +2168,17 @@ pub extern "C" fn talqor_vec_std(ptr: i64) -> f64 {
         return 0.0;
     }
     let vec = unsafe { &*(ptr as *const TalqorVector) };
-    if vec.elements.is_empty() {
+    let values = vec.elements.as_slice();
+    if values.is_empty() {
         return 0.0;
     }
-    let mean = vec.elements.iter().copied().sum::<f64>() / vec.elements.len() as f64;
-    let variance = vec
-        .elements
-        .iter()
-        .map(|value| {
-            let delta = *value - mean;
-            delta * delta
-        })
-        .sum::<f64>()
-        / vec.elements.len() as f64;
+    let mean = values.iter().copied().sum::<f64>() / values.len() as f64;
+    let mut squared_delta_sum = 0.0;
+    for value in values {
+        let delta = *value - mean;
+        squared_delta_sum += delta * delta;
+    }
+    let variance = squared_delta_sum / values.len() as f64;
     variance.sqrt()
 }
 
@@ -3365,6 +3386,51 @@ mod tests {
         // Cleanup: release child1 manually, parent release chain frees child2.
         talqor_arc_release(TAG_TASK, child1);
         talqor_arc_release(TAG_TASK, parent);
+    }
+
+    #[test]
+    fn test_vec_with_capacity_and_bulk_kernels_preserve_semantics() {
+        let vec = talqor_vec_with_capacity(4);
+        talqor_vec_push(vec, 1.0);
+        talqor_vec_push(vec, 2.0);
+        talqor_vec_push(vec, 3.0);
+        talqor_vec_push(vec, 4.0);
+
+        assert_eq!(talqor_vec_len(vec), 4);
+        assert!((talqor_vec_sum(vec) - 10.0).abs() < 1e-10);
+        assert!((talqor_vec_mean(vec) - 2.5).abs() < 1e-10);
+        assert!((talqor_vec_std(vec) - 1.118033988749895).abs() < 1e-10);
+
+        let scaled = talqor_vec_scale(vec, 2.0);
+        assert_eq!(talqor_vec_len(scaled), 4);
+        assert!((talqor_vec_get(scaled, 0) - 2.0).abs() < 1e-10);
+        assert!((talqor_vec_get(scaled, 3) - 8.0).abs() < 1e-10);
+
+        let added = talqor_vec_add(vec, scaled);
+        assert_eq!(talqor_vec_len(added), 4);
+        assert!((talqor_vec_get(added, 2) - 9.0).abs() < 1e-10);
+        assert!((talqor_vec_dot(vec, scaled) - 60.0).abs() < 1e-10);
+
+        talqor_arc_release(TAG_VECTOR, added);
+        talqor_arc_release(TAG_VECTOR, scaled);
+        talqor_arc_release(TAG_VECTOR, vec);
+    }
+
+    #[test]
+    fn test_vec_from_list_converts_numeric_tags() {
+        let list = talqor_list_new();
+        talqor_list_push(list, TAG_INT, 3);
+        talqor_list_push(list, TAG_FLOAT, 2.5f64.to_bits() as i64);
+        talqor_list_push(list, TAG_BOOL, 1);
+
+        let vec = talqor_vec_from_list(list);
+        assert_eq!(talqor_vec_len(vec), 3);
+        assert!((talqor_vec_get(vec, 0) - 3.0).abs() < 1e-10);
+        assert!((talqor_vec_get(vec, 1) - 2.5).abs() < 1e-10);
+        assert!((talqor_vec_get(vec, 2) - 1.0).abs() < 1e-10);
+
+        talqor_arc_release(TAG_VECTOR, vec);
+        talqor_arc_release(TAG_LIST, list);
     }
 
     #[cfg(feature = "python")]

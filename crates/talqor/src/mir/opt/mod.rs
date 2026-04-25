@@ -1,3 +1,4 @@
+mod analysis;
 mod arc_cleanup;
 mod async_spill;
 mod cfg;
@@ -9,8 +10,15 @@ mod inline;
 mod liveness;
 mod pass;
 mod pipeline;
+mod scalar_loop;
+mod ssa;
 mod verify;
 
+pub use analysis::{
+    analyze_control_flow, analyze_induction_variables, analyze_loops, analyze_scalar_eligibility,
+    compute_dominance_frontiers, ControlFlowInfo, DominatorTree, InductionUpdateOp,
+    InductionVariableInfo, LoopInfo, ScalarEligibility,
+};
 pub use arc_cleanup::ArcCleanupPass;
 pub use async_spill::AsyncSpillNarrowingPass;
 pub use cfg::CfgSimplifyPass;
@@ -24,5 +32,10 @@ pub use pass::{MirDumpConfig, MirPass, OptLevel, OptimizeOptions, PassContext, P
 pub use pipeline::{
     collect_diagnostics, optimize_module, FunctionStats, ModuleDiagnostics, ModuleStats,
     OptimizationReport, PassReport,
+};
+pub use scalar_loop::ScalarSsaOptimizationPass;
+pub use ssa::{
+    ScalarSsaBlock, ScalarSsaFunction, ScalarSsaOperand, ScalarSsaRValue, ScalarSsaTerminator,
+    ScalarSsaValue, ScalarSsaValueId, ScalarSsaValueKind,
 };
 pub use verify::{verify_function, verify_module};

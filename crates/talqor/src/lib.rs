@@ -16,33 +16,85 @@ pub use mir::opt::{
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LlvmOptLevel {
+    O2,
+    O3,
+}
+
+impl LlvmOptLevel {
+    pub const fn as_flag(self) -> &'static str {
+        match self {
+            Self::O2 => "-O2",
+            Self::O3 => "-O3",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LlvmCpuTarget {
+    Generic,
+    Native,
+    Named(String),
+}
+
+impl LlvmCpuTarget {
+    pub fn as_cli_value(&self) -> &str {
+        match self {
+            Self::Generic => "generic",
+            Self::Native => "native",
+            Self::Named(name) => name.as_str(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LlvmCodegenOptions {
+    pub opt_level: LlvmOptLevel,
+    pub cpu: LlvmCpuTarget,
+    pub fast_math: bool,
+}
+
+impl Default for LlvmCodegenOptions {
+    fn default() -> Self {
+        Self {
+            opt_level: LlvmOptLevel::O2,
+            cpu: LlvmCpuTarget::Generic,
+            fast_math: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MirStatsOutput {
     None,
     Text,
     Json,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct CompilationOptions {
     pub optimize: OptimizeOptions,
     pub print_timings: bool,
     pub mir_stats: MirStatsOutput,
+    pub llvm: LlvmCodegenOptions,
 }
 
 impl CompilationOptions {
-    pub const fn run_defaults() -> Self {
+    pub fn run_defaults() -> Self {
         Self {
             optimize: OptimizeOptions::new(OptLevel::O1),
             print_timings: false,
             mir_stats: MirStatsOutput::None,
+            llvm: LlvmCodegenOptions::default(),
         }
     }
 
-    pub const fn build_defaults() -> Self {
+    pub fn build_defaults() -> Self {
         Self {
             optimize: OptimizeOptions::new(OptLevel::O2),
             print_timings: false,
             mir_stats: MirStatsOutput::None,
+            llvm: LlvmCodegenOptions::default(),
         }
     }
 }
@@ -226,11 +278,13 @@ fn run_source_with_path_and_context(
     module_context: hir::ModuleResolutionContext,
     options: CompilationOptions,
 ) -> Result<(), String> {
+    let print_timings = options.print_timings;
+    let mir_stats = options.mir_stats;
     let (mir_module, report) = lower_source_to_mir(source, file_path, module_context, options)?;
-    if options.print_timings {
+    if print_timings {
         report.print_timings();
     }
-    report.print_mir_stats(options.mir_stats);
+    report.print_mir_stats(mir_stats);
 
     let mut jit = codegen::JitCompiler::new()?;
     jit.compile_and_run(&mir_module)?;
@@ -293,11 +347,13 @@ pub fn compile_to_object_with_module_context_and_options(
     options: CompilationOptions,
     output: &Path,
 ) -> Result<(), String> {
+    let print_timings = options.print_timings;
+    let mir_stats = options.mir_stats;
     let (mir_module, report) = lower_source_to_mir(source, file_path, module_context, options)?;
-    if options.print_timings {
+    if print_timings {
         report.print_timings();
     }
-    report.print_mir_stats(options.mir_stats);
+    report.print_mir_stats(mir_stats);
 
     let aot = codegen::AotCompiler::new()?;
     aot.compile_to_object(&mir_module, output)?;
@@ -365,13 +421,16 @@ pub fn compile_to_object_llvm_with_module_context_and_options(
     options: CompilationOptions,
     output: &Path,
 ) -> Result<(), String> {
+    let print_timings = options.print_timings;
+    let mir_stats = options.mir_stats;
+    let llvm_options = options.llvm.clone();
     let (mir_module, report) = lower_source_to_mir(source, file_path, module_context, options)?;
-    if options.print_timings {
+    if print_timings {
         report.print_timings();
     }
-    report.print_mir_stats(options.mir_stats);
+    report.print_mir_stats(mir_stats);
 
-    codegen::LlvmCompiler::compile_to_object(&mir_module, output)
+    codegen::LlvmCompiler::compile_to_object(&mir_module, output, &llvm_options)
 }
 
 fn lower_source_to_mir(

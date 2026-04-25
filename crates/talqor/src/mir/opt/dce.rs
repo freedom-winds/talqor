@@ -72,7 +72,10 @@ fn is_safe_to_delete_when_dead(rvalue: &MirRValue) -> bool {
         | MirRValue::BinaryOp(_, _, _, _)
         | MirRValue::UnaryOp(_, _, _)
         | MirRValue::FuncAddr(_) => true,
-        MirRValue::RuntimeCall { func, .. } => classify_runtime_call(func) == RuntimeEffect::Pure,
+        MirRValue::RuntimeCall { func, .. } => matches!(
+            classify_runtime_call(func),
+            RuntimeEffect::Pure | RuntimeEffect::ReadOnly | RuntimeEffect::AllocOnly
+        ),
         MirRValue::Call { .. }
         | MirRValue::ClosureCall { .. }
         | MirRValue::PrintInt(_)
@@ -230,5 +233,36 @@ mod tests {
             stmts.is_empty(),
             "folded pure runtime call should become dead and disappear"
         );
+    }
+
+    #[test]
+    fn dce_removes_dead_read_only_vector_reductions() {
+        let locals = vec![
+            MirLocal {
+                id: 0,
+                name: "vec".to_string(),
+                ty: TyKind::Vector,
+            },
+            MirLocal {
+                id: 1,
+                name: "_t0".to_string(),
+                ty: TyKind::Float64,
+            },
+        ];
+        let mut module = single_block_module(
+            vec![MirStmt::Assign(
+                1,
+                MirRValue::RuntimeCall {
+                    func: "talqor_vec_sum".to_string(),
+                    args: vec![MirOperand::Local(0)],
+                    arg_types: vec![TyKind::Vector],
+                    ret_ty: TyKind::Float64,
+                },
+            )],
+            locals,
+        );
+
+        DeadAssignElimPass.run(&mut module, &mut PassContext::new(OptLevel::O1));
+        assert!(module.functions[0].blocks[0].stmts.is_empty());
     }
 }

@@ -1,0 +1,1732 @@
+use std::collections::{HashMap, HashSet};
+
+use crate::ast::{BinaryOp, UnaryOp};
+use crate::hir::TyKind;
+use crate::mir::{BlockId, LocalId, MirFunction, MirModule, MirOperand, MirRValue, MirStmt};
+
+use super::analysis::{
+    analyze_control_flow, analyze_induction_variables, analyze_loops, analyze_scalar_eligibility,
+    DominatorTree, InductionUpdateOp, InductionVariableInfo, LoopInfo, ScalarEligibility,
+};
+use super::effect::{classify_runtime_call, RuntimeEffect};
+use super::pass::{MirPass, OptLevel, PassContext, PassResult};
+use super::ssa::ScalarSsaFunction;
+use super::verify::verify_function;
+
+#[derive(Debug, Default)]
+pub struct ScalarSsaOptimizationPass;
+
+impl MirPass for ScalarSsaOptimizationPass {
+    fn name(&self) -> &'static str {
+        "scalar_ssa_opt"
+    }
+
+    fn run(&self, module: &mut MirModule, ctx: &mut PassContext) -> PassResult {
+        if ctx.opt_level != OptLevel::O2 || !ctx.enable_scalar_ssa {
+            return PassResult::unchanged();
+        }
+
+        let mut changed = false;
+        for func in &mut module.functions {
+            changed |= optimize_function(func);
+        }
+
+        if changed {
+            PassResult::changed()
+        } else {
+            PassResult::unchanged()
+        }
+    }
+}
+
+fn optimize_function(func: &mut MirFunction) -> bool {
+    let eligibility = analyze_scalar_eligibility(func);
+    if !eligibility.function_eligible {
+        return false;
+    }
+
+    let mut changed = false;
+    let mut ssa = match ScalarSsaFunction::build(func) {
+        Ok(ssa) => ssa,
+        Err(_) => return false,
+    };
+    if ssa.verify().is_err() {
+        return false;
+    }
+    let ssa_changed = ssa.run_sccp() | ssa.run_gvn_cse();
+    if ssa.verify().is_err() {
+        return false;
+    }
+    if ssa_changed {
+        match ssa.to_mir() {
+            Ok(lowered) if verify_function(&lowered).is_ok() => {
+                *func = lowered;
+                changed = true;
+            }
+            _ => return false,
+        }
+    } else if !matches!(ssa.to_mir(), Ok(round_tripped) if verify_function(&round_tripped).is_ok())
+    {
+        return false;
+    }
+
+    let cfg = analyze_control_flow(func);
+    let dom = DominatorTree::compute(func, &cfg);
+    let loops = analyze_loops(func, &cfg, &dom);
+
+    if !loops.is_empty() {
+        changed |= hoist_loop_invariants(func, &dom, &loops, &eligibility);
+        let induction_vars = analyze_induction_variables(func, &loops);
+        changed |= strength_reduce_induction_expressions(func, &loops, &induction_vars);
+    } else {
+        changed |= eliminate_redundant_scalar_exprs(func, &dom, &eligibility);
+    }
+    changed
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum CanonicalOperand {
+    Local(LocalId, u32),
+    ConstInt(i64),
+    ConstFloat(u64),
+    ConstBool(bool),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ScalarExprKey {
+    Use(CanonicalOperand),
+    Binary {
+        op: BinaryOp,
+        left: CanonicalOperand,
+        right: CanonicalOperand,
+        ty: TyKind,
+    },
+    Unary {
+        op: UnaryOp,
+        operand: CanonicalOperand,
+        ty: TyKind,
+    },
+    RuntimeCall {
+        func: String,
+        args: Vec<CanonicalOperand>,
+        ret_ty: TyKind,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AvailableValue {
+    local: LocalId,
+    generation: u32,
+}
+
+#[derive(Debug, Clone)]
+struct ValueNumberingState {
+    next_generation: u32,
+    local_generations: HashMap<LocalId, u32>,
+    available: HashMap<ScalarExprKey, AvailableValue>,
+}
+
+impl ValueNumberingState {
+    fn new() -> Self {
+        Self {
+            next_generation: 1,
+            local_generations: HashMap::new(),
+            available: HashMap::new(),
+        }
+    }
+
+    fn canonical_operand(&self, operand: &MirOperand) -> Option<CanonicalOperand> {
+        match operand {
+            MirOperand::Local(local) => Some(CanonicalOperand::Local(
+                *local,
+                *self.local_generations.get(local).unwrap_or(&0),
+            )),
+            MirOperand::ConstInt(value) => Some(CanonicalOperand::ConstInt(*value)),
+            MirOperand::ConstFloat(value) => Some(CanonicalOperand::ConstFloat(value.to_bits())),
+            MirOperand::ConstBool(value) => Some(CanonicalOperand::ConstBool(*value)),
+        }
+    }
+
+    fn assign_generation(&mut self, local: LocalId) -> u32 {
+        let generation = self.next_generation;
+        self.next_generation += 1;
+        self.local_generations.insert(local, generation);
+        generation
+    }
+}
+
+fn eliminate_redundant_scalar_exprs(
+    func: &mut MirFunction,
+    dom: &DominatorTree,
+    eligibility: &ScalarEligibility,
+) -> bool {
+    let mut changed = false;
+    let mut initial = ValueNumberingState::new();
+    for param_idx in 0..func.sig.params.len() {
+        initial.assign_generation(param_idx as LocalId);
+    }
+
+    walk_dom_tree_for_gvn(0, func, dom, eligibility, &initial, &mut changed);
+    changed
+}
+
+fn walk_dom_tree_for_gvn(
+    block_id: BlockId,
+    func: &mut MirFunction,
+    dom: &DominatorTree,
+    eligibility: &ScalarEligibility,
+    incoming: &ValueNumberingState,
+    changed: &mut bool,
+) {
+    let mut state = incoming.clone();
+    let block = &mut func.blocks[block_id as usize];
+
+    for stmt in &mut block.stmts {
+        let MirStmt::Assign(dst, rvalue) = stmt;
+        let eligible_dst = eligibility.eligible_locals.contains(dst);
+        let original_key = if eligible_dst {
+            scalar_expr_key(rvalue, &state, eligibility)
+        } else {
+            None
+        };
+
+        if let Some(key) = original_key.as_ref() {
+            if let Some(existing) = state.available.get(key).copied() {
+                let current_generation = state
+                    .local_generations
+                    .get(&existing.local)
+                    .copied()
+                    .unwrap_or(0);
+                if current_generation == existing.generation && existing.local != *dst {
+                    *rvalue = MirRValue::Use(MirOperand::Local(existing.local));
+                    *changed = true;
+                }
+            }
+        }
+
+        let updated_key = if eligible_dst {
+            scalar_expr_key(rvalue, &state, eligibility)
+        } else {
+            None
+        };
+        let generation = state.assign_generation(*dst);
+        if let Some(key) = updated_key {
+            state.available.insert(
+                key,
+                AvailableValue {
+                    local: *dst,
+                    generation,
+                },
+            );
+        }
+    }
+
+    for child in &dom.children[block_id as usize] {
+        walk_dom_tree_for_gvn(*child, func, dom, eligibility, &state, changed);
+    }
+}
+
+fn scalar_expr_key(
+    rvalue: &MirRValue,
+    state: &ValueNumberingState,
+    eligibility: &ScalarEligibility,
+) -> Option<ScalarExprKey> {
+    match rvalue {
+        MirRValue::Use(operand) => Some(ScalarExprKey::Use(state.canonical_operand(operand)?)),
+        MirRValue::BinaryOp(op, left, right, ty)
+            if eligibility_scalar_ty(*ty) && is_scalar_safe_binary(*op) =>
+        {
+            Some(ScalarExprKey::Binary {
+                op: *op,
+                left: state.canonical_operand(left)?,
+                right: state.canonical_operand(right)?,
+                ty: *ty,
+            })
+        }
+        MirRValue::UnaryOp(op, operand, ty)
+            if eligibility_scalar_ty(*ty) && is_scalar_safe_unary(*op) =>
+        {
+            Some(ScalarExprKey::Unary {
+                op: *op,
+                operand: state.canonical_operand(operand)?,
+                ty: *ty,
+            })
+        }
+        MirRValue::RuntimeCall {
+            func, args, ret_ty, ..
+        } if eligibility_scalar_ty(*ret_ty)
+            && classify_runtime_call(func) == RuntimeEffect::Pure
+            && args
+                .iter()
+                .all(|operand| operand_is_scalar_eligible(operand, eligibility)) =>
+        {
+            Some(ScalarExprKey::RuntimeCall {
+                func: func.clone(),
+                args: args
+                    .iter()
+                    .map(|operand| state.canonical_operand(operand))
+                    .collect::<Option<Vec<_>>>()?,
+                ret_ty: *ret_ty,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn hoist_loop_invariants(
+    func: &mut MirFunction,
+    dom: &DominatorTree,
+    loops: &[LoopInfo],
+    eligibility: &ScalarEligibility,
+) -> bool {
+    let use_sites = collect_use_sites(func);
+    let mut changed = false;
+    let mut sorted_loops = loops.to_vec();
+    sorted_loops.sort_by_key(|loop_info| loop_info.body.len());
+
+    for loop_info in &sorted_loops {
+        let Some(preheader) = loop_info.preheader else {
+            continue;
+        };
+
+        let def_counts = count_loop_defs(func, loop_info);
+        let mut invariant_locals =
+            eligible_locals_defined_outside_loop(func, loop_info, &def_counts);
+        let mut selections = Vec::<(BlockId, usize, MirStmt)>::new();
+
+        loop {
+            let mut progress = false;
+            for block_id in &loop_info.body {
+                if *block_id == preheader {
+                    continue;
+                }
+                let block = &func.blocks[*block_id as usize];
+                for (stmt_idx, stmt) in block.stmts.iter().enumerate() {
+                    if selections.iter().any(|(selected_block, selected_idx, _)| {
+                        *selected_block == *block_id && *selected_idx == stmt_idx
+                    }) {
+                        continue;
+                    }
+
+                    let MirStmt::Assign(dst, rvalue) = stmt;
+                    if !eligibility.eligible_locals.contains(dst)
+                        || def_counts.get(dst).copied().unwrap_or(0) != 1
+                        || local_used_outside_loop(*dst, loop_info, &use_sites)
+                        || !loop_invariant_rvalue(rvalue, &invariant_locals, eligibility)
+                        || !statement_dominates_all_loop_uses(
+                            *dst, *block_id, stmt_idx, loop_info, dom, &use_sites,
+                        )
+                    {
+                        continue;
+                    }
+
+                    selections.push((*block_id, stmt_idx, stmt.clone()));
+                    invariant_locals.insert(*dst);
+                    progress = true;
+                }
+            }
+
+            if !progress {
+                break;
+            }
+        }
+
+        if selections.is_empty() {
+            continue;
+        }
+
+        selections.sort_by_key(|(block_id, stmt_idx, _)| (*block_id, *stmt_idx));
+        for (block_id, stmt_idx, _) in selections.iter().rev() {
+            func.blocks[*block_id as usize].stmts.remove(*stmt_idx);
+        }
+        func.blocks[preheader as usize]
+            .stmts
+            .extend(selections.into_iter().map(|(_, _, stmt)| stmt));
+        changed = true;
+    }
+
+    changed
+}
+
+fn collect_use_sites(func: &MirFunction) -> HashMap<LocalId, Vec<(BlockId, usize)>> {
+    let mut uses = HashMap::<LocalId, Vec<(BlockId, usize)>>::new();
+
+    for block in &func.blocks {
+        for (stmt_idx, stmt) in block.stmts.iter().enumerate() {
+            let MirStmt::Assign(_, rvalue) = stmt;
+            for local in locals_in_rvalue(rvalue) {
+                uses.entry(local).or_default().push((block.id, stmt_idx));
+            }
+        }
+
+        if let Some(term) = block.terminator.as_ref() {
+            let term_index = block.stmts.len();
+            for local in locals_in_terminator(term) {
+                uses.entry(local).or_default().push((block.id, term_index));
+            }
+        }
+    }
+
+    uses
+}
+
+fn count_loop_defs(func: &MirFunction, loop_info: &LoopInfo) -> HashMap<LocalId, usize> {
+    let mut counts = HashMap::<LocalId, usize>::new();
+    for block_id in &loop_info.body {
+        for stmt in &func.blocks[*block_id as usize].stmts {
+            let MirStmt::Assign(dst, _) = stmt;
+            *counts.entry(*dst).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
+fn eligible_locals_defined_outside_loop(
+    func: &MirFunction,
+    _loop_info: &LoopInfo,
+    def_counts: &HashMap<LocalId, usize>,
+) -> HashSet<LocalId> {
+    func.locals
+        .iter()
+        .filter(|local| eligibility_scalar_ty(local.ty))
+        .filter(|local| def_counts.get(&local.id).copied().unwrap_or(0) == 0)
+        .map(|local| local.id)
+        .collect()
+}
+
+fn loop_invariant_rvalue(
+    rvalue: &MirRValue,
+    invariant_locals: &HashSet<LocalId>,
+    eligibility: &ScalarEligibility,
+) -> bool {
+    match rvalue {
+        MirRValue::Use(operand) => operand_is_invariant(operand, invariant_locals, eligibility),
+        MirRValue::BinaryOp(op, left, right, ty) => {
+            eligibility_scalar_ty(*ty)
+                && is_scalar_safe_binary(*op)
+                && operand_is_invariant(left, invariant_locals, eligibility)
+                && operand_is_invariant(right, invariant_locals, eligibility)
+        }
+        MirRValue::UnaryOp(op, operand, ty) => {
+            eligibility_scalar_ty(*ty)
+                && is_scalar_safe_unary(*op)
+                && operand_is_invariant(operand, invariant_locals, eligibility)
+        }
+        MirRValue::RuntimeCall {
+            func, args, ret_ty, ..
+        } => {
+            classify_runtime_call(func) == RuntimeEffect::Pure
+                && eligibility_scalar_ty(*ret_ty)
+                && args
+                    .iter()
+                    .all(|operand| operand_is_invariant(operand, invariant_locals, eligibility))
+        }
+        _ => false,
+    }
+}
+
+fn statement_dominates_all_loop_uses(
+    local: LocalId,
+    block_id: BlockId,
+    stmt_idx: usize,
+    loop_info: &LoopInfo,
+    dom: &DominatorTree,
+    use_sites: &HashMap<LocalId, Vec<(BlockId, usize)>>,
+) -> bool {
+    use_sites.get(&local).map_or(true, |sites| {
+        sites.iter().all(|(use_block, use_idx)| {
+            if !loop_info.body.contains(use_block) {
+                return false;
+            }
+            if *use_block == block_id {
+                *use_idx > stmt_idx
+            } else {
+                dom.dominates(block_id, *use_block)
+            }
+        })
+    })
+}
+
+fn local_used_outside_loop(
+    local: LocalId,
+    loop_info: &LoopInfo,
+    use_sites: &HashMap<LocalId, Vec<(BlockId, usize)>>,
+) -> bool {
+    use_sites.get(&local).is_some_and(|sites| {
+        sites
+            .iter()
+            .any(|(block_id, _)| !loop_info.body.contains(block_id))
+    })
+}
+
+fn locals_in_rvalue(rvalue: &MirRValue) -> Vec<LocalId> {
+    let mut locals = Vec::new();
+    match rvalue {
+        MirRValue::Use(operand)
+        | MirRValue::PrintInt(operand)
+        | MirRValue::PrintFloat(operand)
+        | MirRValue::PrintBool(operand)
+        | MirRValue::PrintStr(operand)
+        | MirRValue::StrFromInt(operand)
+        | MirRValue::StrFromFloat(operand)
+        | MirRValue::UnaryOp(_, operand, _) => collect_local(operand, &mut locals),
+        MirRValue::BinaryOp(_, left, right, _)
+        | MirRValue::StrConcat(left, right)
+        | MirRValue::PowInt(left, right)
+        | MirRValue::PowFloat(left, right) => {
+            collect_local(left, &mut locals);
+            collect_local(right, &mut locals);
+        }
+        MirRValue::Call { args, .. } | MirRValue::RuntimeCall { args, .. } => {
+            for operand in args {
+                collect_local(operand, &mut locals);
+            }
+        }
+        MirRValue::ClosureCall { closure, args, .. } => {
+            collect_local(closure, &mut locals);
+            for operand in args {
+                collect_local(operand, &mut locals);
+            }
+        }
+        MirRValue::FuncAddr(_) | MirRValue::StringLit(_) => {}
+    }
+    locals
+}
+
+fn locals_in_terminator(term: &crate::mir::MirTerminator) -> Vec<LocalId> {
+    let mut locals = Vec::new();
+    match term {
+        crate::mir::MirTerminator::Return(operand)
+        | crate::mir::MirTerminator::Branch { cond: operand, .. } => {
+            collect_local(operand, &mut locals);
+        }
+        crate::mir::MirTerminator::ReturnVoid | crate::mir::MirTerminator::Goto(_) => {}
+    }
+    locals
+}
+
+fn collect_local(operand: &MirOperand, locals: &mut Vec<LocalId>) {
+    if let MirOperand::Local(local) = operand {
+        locals.push(*local);
+    }
+}
+
+fn operand_is_invariant(
+    operand: &MirOperand,
+    invariant_locals: &HashSet<LocalId>,
+    eligibility: &ScalarEligibility,
+) -> bool {
+    match operand {
+        MirOperand::Local(local) => {
+            eligibility.eligible_locals.contains(local) && invariant_locals.contains(local)
+        }
+        MirOperand::ConstInt(_) | MirOperand::ConstFloat(_) | MirOperand::ConstBool(_) => true,
+    }
+}
+
+fn operand_is_scalar_eligible(operand: &MirOperand, eligibility: &ScalarEligibility) -> bool {
+    match operand {
+        MirOperand::Local(local) => eligibility.eligible_locals.contains(local),
+        MirOperand::ConstInt(_) | MirOperand::ConstFloat(_) | MirOperand::ConstBool(_) => true,
+    }
+}
+
+fn eligibility_scalar_ty(ty: TyKind) -> bool {
+    matches!(ty, TyKind::Int64 | TyKind::Float64 | TyKind::Bool)
+}
+
+fn is_scalar_safe_binary(op: BinaryOp) -> bool {
+    matches!(
+        op,
+        BinaryOp::Add
+            | BinaryOp::Sub
+            | BinaryOp::Mul
+            | BinaryOp::BitAnd
+            | BinaryOp::BitOr
+            | BinaryOp::BitXor
+            | BinaryOp::Shl
+            | BinaryOp::Shr
+            | BinaryOp::And
+            | BinaryOp::Or
+            | BinaryOp::Eq
+            | BinaryOp::Ne
+            | BinaryOp::StrictEq
+            | BinaryOp::Lt
+            | BinaryOp::Gt
+            | BinaryOp::Le
+            | BinaryOp::Ge
+    )
+}
+
+fn is_scalar_safe_unary(op: UnaryOp) -> bool {
+    matches!(op, UnaryOp::Neg | UnaryOp::Not | UnaryOp::BitNot)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum AffineConst {
+    Int(i64),
+    Float(u64),
+}
+
+impl AffineConst {
+    fn zero(ty: TyKind) -> Option<Self> {
+        match ty {
+            TyKind::Int64 => Some(Self::Int(0)),
+            TyKind::Float64 => Some(Self::Float(0.0f64.to_bits())),
+            _ => None,
+        }
+    }
+
+    fn one(ty: TyKind) -> Option<Self> {
+        match ty {
+            TyKind::Int64 => Some(Self::Int(1)),
+            TyKind::Float64 => Some(Self::Float(1.0f64.to_bits())),
+            _ => None,
+        }
+    }
+
+    fn from_operand(operand: &MirOperand) -> Option<Self> {
+        match operand {
+            MirOperand::ConstInt(value) => Some(Self::Int(*value)),
+            MirOperand::ConstFloat(value) => Some(Self::Float(value.to_bits())),
+            MirOperand::Local(_) | MirOperand::ConstBool(_) => None,
+        }
+    }
+
+    fn to_operand(self) -> MirOperand {
+        match self {
+            Self::Int(value) => MirOperand::ConstInt(value),
+            Self::Float(bits) => MirOperand::ConstFloat(f64::from_bits(bits)),
+        }
+    }
+
+    fn add(self, other: Self) -> Option<Self> {
+        match (self, other) {
+            (Self::Int(left), Self::Int(right)) => Some(Self::Int(left.wrapping_add(right))),
+            (Self::Float(left), Self::Float(right)) => Some(Self::Float(
+                (f64::from_bits(left) + f64::from_bits(right)).to_bits(),
+            )),
+            _ => None,
+        }
+    }
+
+    fn mul(self, other: Self) -> Option<Self> {
+        match (self, other) {
+            (Self::Int(left), Self::Int(right)) => Some(Self::Int(left.wrapping_mul(right))),
+            (Self::Float(left), Self::Float(right)) => Some(Self::Float(
+                (f64::from_bits(left) * f64::from_bits(right)).to_bits(),
+            )),
+            _ => None,
+        }
+    }
+
+    fn neg(self) -> Self {
+        match self {
+            Self::Int(value) => Self::Int(value.wrapping_neg()),
+            Self::Float(bits) => Self::Float((-f64::from_bits(bits)).to_bits()),
+        }
+    }
+
+    fn is_zero(self, ty: TyKind) -> bool {
+        Self::zero(ty) == Some(self)
+    }
+
+    fn is_one(self, ty: TyKind) -> bool {
+        Self::one(ty) == Some(self)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct AffineExpr {
+    induction_local: LocalId,
+    scale: AffineConst,
+    offset: AffineConst,
+    ty: TyKind,
+}
+
+fn strength_reduce_induction_expressions(
+    func: &mut MirFunction,
+    loops: &[LoopInfo],
+    induction_vars: &[InductionVariableInfo],
+) -> bool {
+    let loop_uses = collect_use_sites(func);
+    let mut changed = false;
+    let mut sorted_loops = loops.to_vec();
+    sorted_loops.sort_by_key(|loop_info| loop_info.body.len());
+
+    for loop_info in &sorted_loops {
+        let Some(preheader) = loop_info.preheader else {
+            continue;
+        };
+        let [latch] = loop_info.latches.as_slice() else {
+            continue;
+        };
+
+        let induction_map = induction_vars
+            .iter()
+            .filter(|info| info.loop_header == loop_info.header && info.update_block == *latch)
+            .map(|info| (info.local, info.clone()))
+            .collect::<HashMap<_, _>>();
+        if induction_map.is_empty() {
+            continue;
+        }
+
+        let defs_in_loop = collect_loop_def_sites(func, loop_info);
+        let excluded_locals = induction_map
+            .values()
+            .flat_map(|info| {
+                std::iter::once(info.local).chain(info.update_value_locals.iter().copied())
+            })
+            .collect::<HashSet<_>>();
+
+        let mut candidate_sites = Vec::<(BlockId, usize, LocalId, AffineExpr)>::new();
+        for block_id in &loop_info.body {
+            let block = &func.blocks[*block_id as usize];
+            for (stmt_idx, stmt) in block.stmts.iter().enumerate() {
+                let MirStmt::Assign(dst, rvalue) = stmt;
+                if excluded_locals.contains(dst) {
+                    continue;
+                }
+
+                let mut visiting = HashSet::new();
+                let Some(affine) = resolve_affine_from_rvalue(
+                    rvalue,
+                    func,
+                    loop_info,
+                    &defs_in_loop,
+                    &induction_map,
+                    &mut visiting,
+                ) else {
+                    continue;
+                };
+
+                if affine.scale.is_zero(affine.ty)
+                    || (affine.scale.is_one(affine.ty) && affine.offset.is_zero(affine.ty))
+                {
+                    continue;
+                }
+
+                candidate_sites.push((*block_id, stmt_idx, *dst, affine));
+            }
+        }
+
+        if candidate_sites.is_empty() {
+            continue;
+        }
+
+        let candidate_blocks = candidate_sites
+            .iter()
+            .map(|(block_id, stmt_idx, _, _)| (*block_id, *stmt_idx))
+            .collect::<HashSet<_>>();
+        let mut grouped = HashMap::<AffineExpr, Vec<(BlockId, usize)>>::new();
+
+        for (block_id, stmt_idx, dst, affine) in candidate_sites {
+            let uses = loop_uses.get(&dst).cloned().unwrap_or_default();
+            if uses.len() == 1 && candidate_blocks.contains(&uses[0]) {
+                continue;
+            }
+            grouped
+                .entry(affine)
+                .or_default()
+                .push((block_id, stmt_idx));
+        }
+
+        if grouped.is_empty() {
+            continue;
+        }
+
+        for (expr, replacements) in grouped {
+            let Some(induction) = induction_map.get(&expr.induction_local) else {
+                continue;
+            };
+            if induction.update_stmt_idx + 1 != func.blocks[*latch as usize].stmts.len() {
+                continue;
+            }
+
+            let derived_local = append_strength_reduction_init(func, preheader, induction, expr);
+            append_strength_reduction_update(
+                func,
+                preheader,
+                *latch,
+                induction,
+                expr,
+                derived_local,
+            );
+
+            for (block_id, stmt_idx) in replacements {
+                let MirStmt::Assign(_, rvalue) =
+                    &mut func.blocks[block_id as usize].stmts[stmt_idx];
+                *rvalue = MirRValue::Use(MirOperand::Local(derived_local));
+            }
+            changed = true;
+        }
+    }
+
+    changed
+}
+
+fn append_strength_reduction_init(
+    func: &mut MirFunction,
+    preheader: BlockId,
+    induction: &InductionVariableInfo,
+    expr: AffineExpr,
+) -> LocalId {
+    let derived_local = push_local(
+        func,
+        format!(
+            "{}_sr{}_{}",
+            func.locals[induction.local as usize].name,
+            expr.induction_local,
+            func.locals.len()
+        ),
+        expr.ty,
+    );
+    let block = &mut func.blocks[preheader as usize];
+
+    if expr.scale.is_one(expr.ty) {
+        block.stmts.push(MirStmt::Assign(
+            derived_local,
+            MirRValue::Use(MirOperand::Local(induction.local)),
+        ));
+    } else {
+        block.stmts.push(MirStmt::Assign(
+            derived_local,
+            MirRValue::BinaryOp(
+                BinaryOp::Mul,
+                MirOperand::Local(induction.local),
+                expr.scale.to_operand(),
+                expr.ty,
+            ),
+        ));
+    }
+
+    if !expr.offset.is_zero(expr.ty) {
+        block.stmts.push(MirStmt::Assign(
+            derived_local,
+            MirRValue::BinaryOp(
+                BinaryOp::Add,
+                MirOperand::Local(derived_local),
+                expr.offset.to_operand(),
+                expr.ty,
+            ),
+        ));
+    }
+
+    derived_local
+}
+
+fn append_strength_reduction_update(
+    func: &mut MirFunction,
+    preheader: BlockId,
+    latch: BlockId,
+    induction: &InductionVariableInfo,
+    expr: AffineExpr,
+    derived_local: LocalId,
+) {
+    let update_scale = match induction.update_op {
+        InductionUpdateOp::Add => expr.scale,
+        InductionUpdateOp::Sub => expr.scale.neg(),
+    };
+    let delta_operand =
+        materialize_delta_operand(func, preheader, induction, update_scale, expr.ty);
+    func.blocks[latch as usize].stmts.push(MirStmt::Assign(
+        derived_local,
+        MirRValue::BinaryOp(
+            BinaryOp::Add,
+            MirOperand::Local(derived_local),
+            delta_operand,
+            expr.ty,
+        ),
+    ));
+}
+
+fn materialize_delta_operand(
+    func: &mut MirFunction,
+    preheader: BlockId,
+    induction: &InductionVariableInfo,
+    update_scale: AffineConst,
+    ty: TyKind,
+) -> MirOperand {
+    match &induction.step {
+        MirOperand::ConstInt(_) | MirOperand::ConstFloat(_) => {
+            let step = AffineConst::from_operand(&induction.step)
+                .expect("const induction step should lower to affine const");
+            step.mul(update_scale)
+                .expect("matching scalar types for induction delta")
+                .to_operand()
+        }
+        MirOperand::Local(step_local) => {
+            if update_scale.is_one(ty) {
+                MirOperand::Local(*step_local)
+            } else {
+                let delta_local = push_local(
+                    func,
+                    format!(
+                        "{}_delta{}_{}",
+                        func.locals[induction.local as usize].name,
+                        induction.local,
+                        func.locals.len()
+                    ),
+                    ty,
+                );
+                func.blocks[preheader as usize].stmts.push(MirStmt::Assign(
+                    delta_local,
+                    MirRValue::BinaryOp(
+                        BinaryOp::Mul,
+                        MirOperand::Local(*step_local),
+                        update_scale.to_operand(),
+                        ty,
+                    ),
+                ));
+                MirOperand::Local(delta_local)
+            }
+        }
+        MirOperand::ConstBool(_) => unreachable!("bool steps are excluded from induction analysis"),
+    }
+}
+
+fn push_local(func: &mut MirFunction, name: String, ty: TyKind) -> LocalId {
+    let local_id = func.locals.len() as LocalId;
+    func.locals.push(crate::mir::MirLocal {
+        id: local_id,
+        name,
+        ty,
+    });
+    local_id
+}
+
+fn collect_loop_def_sites(
+    func: &MirFunction,
+    loop_info: &LoopInfo,
+) -> HashMap<LocalId, Vec<(BlockId, usize)>> {
+    let mut defs = HashMap::<LocalId, Vec<(BlockId, usize)>>::new();
+    for block_id in &loop_info.body {
+        for (stmt_idx, stmt) in func.blocks[*block_id as usize].stmts.iter().enumerate() {
+            let MirStmt::Assign(dst, _) = stmt;
+            defs.entry(*dst).or_default().push((*block_id, stmt_idx));
+        }
+    }
+    defs
+}
+
+fn resolve_affine_from_rvalue(
+    rvalue: &MirRValue,
+    func: &MirFunction,
+    loop_info: &LoopInfo,
+    defs_in_loop: &HashMap<LocalId, Vec<(BlockId, usize)>>,
+    induction_map: &HashMap<LocalId, InductionVariableInfo>,
+    visiting: &mut HashSet<LocalId>,
+) -> Option<AffineExpr> {
+    match rvalue {
+        MirRValue::Use(MirOperand::Local(local)) => resolve_affine_for_local(
+            *local,
+            func,
+            loop_info,
+            defs_in_loop,
+            induction_map,
+            visiting,
+        ),
+        MirRValue::BinaryOp(BinaryOp::Mul, left, right, ty) if eligibility_scalar_ty(*ty) => {
+            let scale =
+                AffineConst::from_operand(left).or_else(|| AffineConst::from_operand(right))?;
+            let source = match (left, right) {
+                (MirOperand::Local(local), _) if AffineConst::from_operand(right).is_some() => {
+                    *local
+                }
+                (_, MirOperand::Local(local)) if AffineConst::from_operand(left).is_some() => {
+                    *local
+                }
+                _ => return None,
+            };
+            let mut expr = resolve_affine_for_local(
+                source,
+                func,
+                loop_info,
+                defs_in_loop,
+                induction_map,
+                visiting,
+            )?;
+            expr.scale = expr.scale.mul(scale)?;
+            expr.offset = expr.offset.mul(scale)?;
+            Some(expr)
+        }
+        MirRValue::BinaryOp(BinaryOp::Add, left, right, ty) if eligibility_scalar_ty(*ty) => {
+            let offset =
+                AffineConst::from_operand(left).or_else(|| AffineConst::from_operand(right))?;
+            let source = match (left, right) {
+                (MirOperand::Local(local), _) if AffineConst::from_operand(right).is_some() => {
+                    *local
+                }
+                (_, MirOperand::Local(local)) if AffineConst::from_operand(left).is_some() => {
+                    *local
+                }
+                _ => return None,
+            };
+            let mut expr = resolve_affine_for_local(
+                source,
+                func,
+                loop_info,
+                defs_in_loop,
+                induction_map,
+                visiting,
+            )?;
+            expr.offset = expr.offset.add(offset)?;
+            Some(expr)
+        }
+        MirRValue::BinaryOp(BinaryOp::Sub, left, right, ty) if eligibility_scalar_ty(*ty) => {
+            let MirOperand::Local(source) = left else {
+                return None;
+            };
+            let offset = AffineConst::from_operand(right)?;
+            let mut expr = resolve_affine_for_local(
+                *source,
+                func,
+                loop_info,
+                defs_in_loop,
+                induction_map,
+                visiting,
+            )?;
+            expr.offset = expr.offset.add(offset.neg())?;
+            Some(expr)
+        }
+        _ => None,
+    }
+}
+
+fn resolve_affine_for_local(
+    local: LocalId,
+    func: &MirFunction,
+    loop_info: &LoopInfo,
+    defs_in_loop: &HashMap<LocalId, Vec<(BlockId, usize)>>,
+    induction_map: &HashMap<LocalId, InductionVariableInfo>,
+    visiting: &mut HashSet<LocalId>,
+) -> Option<AffineExpr> {
+    if let Some(induction) = induction_map.get(&local) {
+        return Some(AffineExpr {
+            induction_local: induction.local,
+            scale: AffineConst::one(induction.ty)?,
+            offset: AffineConst::zero(induction.ty)?,
+            ty: induction.ty,
+        });
+    }
+
+    if !visiting.insert(local) {
+        return None;
+    }
+
+    let resolved = defs_in_loop.get(&local).and_then(|defs| {
+        let [site] = defs.as_slice() else {
+            return None;
+        };
+        if !loop_info.body.contains(&site.0) {
+            return None;
+        }
+        let MirStmt::Assign(_, rvalue) = &func.blocks[site.0 as usize].stmts[site.1];
+        resolve_affine_from_rvalue(
+            rvalue,
+            func,
+            loop_info,
+            defs_in_loop,
+            induction_map,
+            visiting,
+        )
+    });
+
+    visiting.remove(&local);
+    resolved
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use crate::ast::BinaryOp;
+    use crate::hir::{ModuleResolutionContext, TyKind};
+    use crate::mir::opt::{optimize_module, verify_module, OptLevel, OptimizeOptions, PassContext};
+    use crate::mir::{MirBlock, MirBuilder, MirFuncSig, MirLocal, MirOperand, MirTerminator};
+
+    use super::*;
+
+    fn source_to_mir(src: &str) -> MirModule {
+        let (program, diag) = crate::parser::parse(src);
+        assert!(
+            !diag.has_errors(),
+            "parse errors: {}",
+            diag.format(src, "<test>")
+        );
+        let hir = crate::hir::HirLowering::new_with_module_resolution_context(
+            ModuleResolutionContext::new(None),
+        )
+        .lower(&program)
+        .unwrap_or_else(|d| panic!("HIR errors: {}", d.format(src, "<test>")));
+        MirBuilder::lower_module(&hir)
+    }
+
+    fn optimize_source(
+        src: &str,
+        level: OptLevel,
+    ) -> (MirModule, crate::mir::opt::OptimizationReport) {
+        let mut mir = source_to_mir(src);
+        let report = optimize_module(&mut mir, OptimizeOptions::new(level))
+            .expect("optimization should succeed");
+        verify_module(&mir).expect("optimized MIR should verify");
+        (mir, report)
+    }
+
+    fn main_function(module: &MirModule) -> &MirFunction {
+        module
+            .functions
+            .iter()
+            .find(|func| func.name == "__talqor_main")
+            .expect("missing __talqor_main")
+    }
+
+    #[test]
+    fn scalar_gvn_reuses_dominated_expression_results() {
+        let mut module = MirModule {
+            functions: vec![MirFunction {
+                name: "gvn".to_string(),
+                sig: MirFuncSig {
+                    params: vec![TyKind::Int64, TyKind::Int64],
+                    return_ty: TyKind::Int64,
+                },
+                locals: vec![
+                    MirLocal {
+                        id: 0,
+                        name: "a".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 1,
+                        name: "b".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 2,
+                        name: "x".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 3,
+                        name: "y".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                ],
+                blocks: vec![
+                    MirBlock {
+                        id: 0,
+                        stmts: vec![MirStmt::Assign(
+                            2,
+                            MirRValue::BinaryOp(
+                                BinaryOp::Add,
+                                MirOperand::Local(0),
+                                MirOperand::Local(1),
+                                TyKind::Int64,
+                            ),
+                        )],
+                        terminator: Some(MirTerminator::Goto(1)),
+                    },
+                    MirBlock {
+                        id: 1,
+                        stmts: vec![MirStmt::Assign(
+                            3,
+                            MirRValue::BinaryOp(
+                                BinaryOp::Add,
+                                MirOperand::Local(0),
+                                MirOperand::Local(1),
+                                TyKind::Int64,
+                            ),
+                        )],
+                        terminator: Some(MirTerminator::Return(MirOperand::Local(3))),
+                    },
+                ],
+                is_closure_body: false,
+                is_async_resume: false,
+                moved_locals: HashSet::new(),
+            }],
+            externs: vec![],
+        };
+
+        let result =
+            ScalarSsaOptimizationPass.run(&mut module, &mut PassContext::new(OptLevel::O2));
+        assert!(result.changed, "scalar pass should rewrite dominated add");
+        verify_module(&module).expect("optimized MIR should verify");
+
+        let has_reused_value = module.functions[0].blocks.iter().any(|block| {
+            block.stmts.iter().any(|stmt| {
+                matches!(
+                    stmt,
+                    MirStmt::Assign(3, MirRValue::Use(MirOperand::Local(2)))
+                )
+            })
+        });
+        assert!(
+            has_reused_value,
+            "dominated scalar expression was not reused"
+        );
+    }
+
+    #[test]
+    fn scalar_licm_hoists_invariant_body_math_to_preheader() {
+        let mut module = MirModule {
+            functions: vec![MirFunction {
+                name: "licm".to_string(),
+                sig: MirFuncSig {
+                    params: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                    return_ty: TyKind::Int64,
+                },
+                locals: vec![
+                    MirLocal {
+                        id: 0,
+                        name: "n".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 1,
+                        name: "a".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 2,
+                        name: "b".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 3,
+                        name: "i".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 4,
+                        name: "acc".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 5,
+                        name: "cond".to_string(),
+                        ty: TyKind::Bool,
+                    },
+                    MirLocal {
+                        id: 6,
+                        name: "t".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 7,
+                        name: "tmp".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                ],
+                blocks: vec![
+                    MirBlock {
+                        id: 0,
+                        stmts: vec![
+                            MirStmt::Assign(3, MirRValue::Use(MirOperand::ConstInt(0))),
+                            MirStmt::Assign(4, MirRValue::Use(MirOperand::ConstInt(0))),
+                        ],
+                        terminator: Some(MirTerminator::Goto(1)),
+                    },
+                    MirBlock {
+                        id: 1,
+                        stmts: vec![MirStmt::Assign(
+                            5,
+                            MirRValue::BinaryOp(
+                                BinaryOp::Lt,
+                                MirOperand::Local(3),
+                                MirOperand::Local(0),
+                                TyKind::Bool,
+                            ),
+                        )],
+                        terminator: Some(MirTerminator::Branch {
+                            cond: MirOperand::Local(5),
+                            then_block: 2,
+                            else_block: 3,
+                        }),
+                    },
+                    MirBlock {
+                        id: 2,
+                        stmts: vec![
+                            MirStmt::Assign(
+                                6,
+                                MirRValue::BinaryOp(
+                                    BinaryOp::Add,
+                                    MirOperand::Local(1),
+                                    MirOperand::Local(2),
+                                    TyKind::Int64,
+                                ),
+                            ),
+                            MirStmt::Assign(
+                                7,
+                                MirRValue::BinaryOp(
+                                    BinaryOp::Add,
+                                    MirOperand::Local(4),
+                                    MirOperand::Local(6),
+                                    TyKind::Int64,
+                                ),
+                            ),
+                            MirStmt::Assign(4, MirRValue::Use(MirOperand::Local(7))),
+                            MirStmt::Assign(
+                                3,
+                                MirRValue::BinaryOp(
+                                    BinaryOp::Add,
+                                    MirOperand::Local(3),
+                                    MirOperand::ConstInt(1),
+                                    TyKind::Int64,
+                                ),
+                            ),
+                        ],
+                        terminator: Some(MirTerminator::Goto(1)),
+                    },
+                    MirBlock {
+                        id: 3,
+                        stmts: vec![],
+                        terminator: Some(MirTerminator::Return(MirOperand::Local(4))),
+                    },
+                ],
+                is_closure_body: false,
+                is_async_resume: false,
+                moved_locals: HashSet::new(),
+            }],
+            externs: vec![],
+        };
+
+        let func = &mut module.functions[0];
+        let cfg = analyze_control_flow(func);
+        let dom = DominatorTree::compute(func, &cfg);
+        let loops = analyze_loops(func, &cfg, &dom);
+        let eligibility = analyze_scalar_eligibility(func);
+
+        assert!(hoist_loop_invariants(func, &dom, &loops, &eligibility));
+        verify_function(func).expect("licm MIR should verify");
+
+        let is_ab_add = |stmt: &MirStmt| match stmt {
+            MirStmt::Assign(
+                _,
+                MirRValue::BinaryOp(
+                    BinaryOp::Add,
+                    MirOperand::Local(left),
+                    MirOperand::Local(right),
+                    TyKind::Int64,
+                ),
+            ) => {
+                let left_name = &func.locals[*left as usize].name;
+                let right_name = &func.locals[*right as usize].name;
+                left_name.starts_with("a") && right_name.starts_with("b")
+            }
+            _ => false,
+        };
+
+        assert!(func.blocks[0].stmts.iter().any(|stmt| { is_ab_add(stmt) }));
+        assert!(!func.blocks[2].stmts.iter().any(|stmt| { is_ab_add(stmt) }));
+    }
+
+    #[test]
+    fn scalar_track_can_be_disabled_for_rollout_debugging() {
+        let mut options = OptimizeOptions::new(OptLevel::O2);
+        options.enable_scalar_ssa = false;
+
+        let mut module = MirModule {
+            functions: vec![MirFunction {
+                name: "no_ssa".to_string(),
+                sig: MirFuncSig {
+                    params: vec![TyKind::Int64, TyKind::Int64],
+                    return_ty: TyKind::Int64,
+                },
+                locals: vec![
+                    MirLocal {
+                        id: 0,
+                        name: "a".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 1,
+                        name: "b".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 2,
+                        name: "x".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 3,
+                        name: "y".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                ],
+                blocks: vec![
+                    MirBlock {
+                        id: 0,
+                        stmts: vec![MirStmt::Assign(
+                            2,
+                            MirRValue::BinaryOp(
+                                BinaryOp::Add,
+                                MirOperand::Local(0),
+                                MirOperand::Local(1),
+                                TyKind::Int64,
+                            ),
+                        )],
+                        terminator: Some(MirTerminator::Goto(1)),
+                    },
+                    MirBlock {
+                        id: 1,
+                        stmts: vec![MirStmt::Assign(
+                            3,
+                            MirRValue::BinaryOp(
+                                BinaryOp::Add,
+                                MirOperand::Local(0),
+                                MirOperand::Local(1),
+                                TyKind::Int64,
+                            ),
+                        )],
+                        terminator: Some(MirTerminator::Return(MirOperand::Local(3))),
+                    },
+                ],
+                is_closure_body: false,
+                is_async_resume: false,
+                moved_locals: HashSet::new(),
+            }],
+            externs: vec![],
+        };
+
+        let result = ScalarSsaOptimizationPass.run(
+            &mut module,
+            &mut PassContext::new(OptLevel::O2).with_scalar_ssa(options.enable_scalar_ssa),
+        );
+        assert!(
+            !result.changed,
+            "debug-disabled scalar track should report unchanged"
+        );
+        let still_has_add = module.functions[0].blocks.iter().any(|block| {
+            block.stmts.iter().any(|stmt| {
+                matches!(
+                    stmt,
+                    MirStmt::Assign(3, MirRValue::BinaryOp(BinaryOp::Add, _, _, TyKind::Int64))
+                )
+            })
+        });
+        assert!(
+            still_has_add,
+            "debug-disabled scalar track should leave repeated add intact"
+        );
+    }
+
+    #[test]
+    fn scalar_ssa_pipeline_folds_cross_block_constants() {
+        let mut module = MirModule {
+            functions: vec![MirFunction {
+                name: "sccp_cross_block".to_string(),
+                sig: MirFuncSig {
+                    params: vec![],
+                    return_ty: TyKind::Int64,
+                },
+                locals: vec![
+                    MirLocal {
+                        id: 0,
+                        name: "flag".to_string(),
+                        ty: TyKind::Bool,
+                    },
+                    MirLocal {
+                        id: 1,
+                        name: "x".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                ],
+                blocks: vec![
+                    MirBlock {
+                        id: 0,
+                        stmts: vec![MirStmt::Assign(
+                            0,
+                            MirRValue::Use(MirOperand::ConstBool(true)),
+                        )],
+                        terminator: Some(MirTerminator::Goto(1)),
+                    },
+                    MirBlock {
+                        id: 1,
+                        stmts: vec![],
+                        terminator: Some(MirTerminator::Branch {
+                            cond: MirOperand::Local(0),
+                            then_block: 2,
+                            else_block: 3,
+                        }),
+                    },
+                    MirBlock {
+                        id: 2,
+                        stmts: vec![MirStmt::Assign(1, MirRValue::Use(MirOperand::ConstInt(1)))],
+                        terminator: Some(MirTerminator::Goto(4)),
+                    },
+                    MirBlock {
+                        id: 3,
+                        stmts: vec![MirStmt::Assign(1, MirRValue::Use(MirOperand::ConstInt(2)))],
+                        terminator: Some(MirTerminator::Goto(4)),
+                    },
+                    MirBlock {
+                        id: 4,
+                        stmts: vec![],
+                        terminator: Some(MirTerminator::Return(MirOperand::Local(1))),
+                    },
+                ],
+                is_closure_body: false,
+                is_async_resume: false,
+                moved_locals: HashSet::new(),
+            }],
+            externs: vec![],
+        };
+
+        optimize_module(&mut module, OptimizeOptions::new(OptLevel::O2))
+            .expect("optimization should succeed");
+        verify_module(&module).expect("optimized MIR should verify");
+
+        let func = &module.functions[0];
+        assert!(func.blocks.len() < 5, "dead branch should be removed");
+        assert!(func.blocks.iter().any(|block| matches!(
+            block.terminator,
+            Some(MirTerminator::Return(MirOperand::ConstInt(1)))
+        )));
+        assert!(!func.blocks.iter().any(|block| {
+            block.stmts.iter().any(|stmt| {
+                matches!(
+                    stmt,
+                    MirStmt::Assign(_, MirRValue::Use(MirOperand::ConstInt(2)))
+                )
+            })
+        }));
+    }
+
+    #[test]
+    fn scalar_strength_reduction_rewrites_float_pi_style_affine_recurrence() {
+        let src = r#"
+            let sum = 0.0;
+            let sign = 1.0;
+            let i = 0;
+
+            while (i < 64) {
+                let denom = i * 2 + 1;
+                sum = sum + sign / denom;
+                sign = 0.0 - sign;
+                i = i + 1;
+            }
+
+            print(sum * 4.0);
+        "#;
+
+        let (mir, report) = optimize_source(src, OptLevel::O2);
+        let main = main_function(&mir);
+        assert!(report
+            .passes
+            .iter()
+            .any(|pass| pass.name == "scalar_ssa_opt" && pass.changed));
+        assert!(!main.blocks.iter().any(|block| {
+            block.stmts.iter().any(|stmt| {
+                matches!(
+                    stmt,
+                    MirStmt::Assign(
+                        _,
+                        MirRValue::BinaryOp(
+                            BinaryOp::Mul,
+                            MirOperand::Local(_),
+                            MirOperand::ConstInt(2),
+                            TyKind::Int64
+                        )
+                    )
+                )
+            })
+        }));
+        assert!(main.blocks.iter().any(|block| {
+            block.stmts.iter().any(|stmt| {
+                matches!(
+                    stmt,
+                    MirStmt::Assign(
+                        _,
+                        MirRValue::BinaryOp(
+                            BinaryOp::Add,
+                            MirOperand::Local(_),
+                            MirOperand::ConstInt(2),
+                            TyKind::Int64
+                        )
+                    )
+                )
+            })
+        }));
+    }
+
+    #[test]
+    fn scalar_strength_reduction_handles_nested_numeric_loop_benchmark_shape() {
+        let src = r#"
+            let acc = 0;
+
+            for outer in range(64) run {
+                for inner in range(32) run {
+                    acc = (acc + outer * 3 + inner * 5) % 2147483647;
+                }
+            }
+
+            print(acc);
+        "#;
+
+        let (mir, report) = optimize_source(src, OptLevel::O2);
+        let main = main_function(&mir);
+
+        assert!(report
+            .passes
+            .iter()
+            .any(|pass| pass.name == "scalar_ssa_opt" && pass.changed));
+        assert!(main.blocks.iter().any(|block| {
+            block.stmts.iter().any(|stmt| {
+                matches!(
+                    stmt,
+                    MirStmt::Assign(
+                        _,
+                        MirRValue::BinaryOp(
+                            BinaryOp::Add,
+                            MirOperand::Local(_),
+                            MirOperand::ConstInt(3),
+                            TyKind::Int64
+                        )
+                    )
+                )
+            })
+        }));
+        assert!(main.blocks.iter().any(|block| {
+            block.stmts.iter().any(|stmt| {
+                matches!(
+                    stmt,
+                    MirStmt::Assign(
+                        _,
+                        MirRValue::BinaryOp(
+                            BinaryOp::Add,
+                            MirOperand::Local(_),
+                            MirOperand::ConstInt(5),
+                            TyKind::Int64
+                        )
+                    )
+                )
+            })
+        }));
+        assert!(main.blocks.iter().any(|block| {
+            block.stmts.iter().any(|stmt| {
+                matches!(
+                    stmt,
+                    MirStmt::Assign(_, MirRValue::BinaryOp(BinaryOp::Mod, _, _, TyKind::Int64))
+                )
+            }) && !block.stmts.iter().any(|stmt| {
+                matches!(
+                    stmt,
+                    MirStmt::Assign(
+                        _,
+                        MirRValue::BinaryOp(
+                            BinaryOp::Mul,
+                            _,
+                            MirOperand::ConstInt(3),
+                            TyKind::Int64
+                        )
+                    ) | MirStmt::Assign(
+                        _,
+                        MirRValue::BinaryOp(
+                            BinaryOp::Mul,
+                            _,
+                            MirOperand::ConstInt(5),
+                            TyKind::Int64
+                        )
+                    )
+                )
+            })
+        }));
+    }
+
+    #[test]
+    fn scalar_track_folds_redundant_loop_bound_recomputation() {
+        let src = r#"
+            let limit = 100;
+            let i = 0;
+
+            while (i < limit + 4) {
+                i = i + 1;
+            }
+
+            print(i);
+        "#;
+
+        let (mir, report) = optimize_source(src, OptLevel::O2);
+        let main = main_function(&mir);
+        assert!(report.after.statements < report.before.statements);
+        assert!(main.blocks.iter().any(|block| {
+            block.stmts.iter().any(|stmt| {
+                matches!(
+                    stmt,
+                    MirStmt::Assign(
+                        _,
+                        MirRValue::BinaryOp(
+                            BinaryOp::Lt,
+                            MirOperand::Local(_),
+                            MirOperand::ConstInt(104),
+                            TyKind::Bool
+                        )
+                    )
+                )
+            })
+        }));
+        assert!(!main.blocks.iter().any(|block| {
+            block.stmts.iter().any(|stmt| {
+                matches!(
+                    stmt,
+                    MirStmt::Assign(
+                        _,
+                        MirRValue::BinaryOp(
+                            BinaryOp::Add,
+                            MirOperand::ConstInt(100),
+                            MirOperand::ConstInt(4),
+                            TyKind::Int64
+                        )
+                    ) | MirStmt::Assign(
+                        _,
+                        MirRValue::BinaryOp(
+                            BinaryOp::Add,
+                            MirOperand::Local(_),
+                            MirOperand::ConstInt(4),
+                            TyKind::Int64
+                        )
+                    )
+                )
+            })
+        }));
+    }
+
+    #[test]
+    fn branchy_numeric_counting_loop_stays_optimized_and_debuggable() {
+        let src = r#"
+            let acc = 0;
+
+            for i in range(1024) run {
+                if ((i % 2) == 0) {
+                    acc = acc + (i % 17);
+                } elif ((i % 3) == 0) {
+                    acc = acc + (2147483647 - (i % 11));
+                } else {
+                    acc = acc + 3;
+                }
+                acc = acc % 2147483647;
+            }
+
+            print(acc);
+        "#;
+
+        let before = source_to_mir(src);
+        let before_main = main_function(&before);
+        let (mir, report) = optimize_source(src, OptLevel::O2);
+        let main = main_function(&mir);
+
+        assert!(report
+            .passes
+            .iter()
+            .any(|pass| pass.name == "scalar_ssa_opt" && pass.changed));
+        assert!(main.blocks.len() < before_main.blocks.len());
+        assert!(
+            main.blocks
+                .iter()
+                .filter(|block| matches!(block.terminator, Some(MirTerminator::Branch { .. })))
+                .count()
+                >= 2
+        );
+    }
+}

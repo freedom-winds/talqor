@@ -30,6 +30,7 @@ use inkwell::{AddressSpace, FloatPredicate, IntPredicate};
 use crate::ast::{BinaryOp, UnaryOp};
 use crate::hir::{HirExternFunction, TyKind};
 use crate::mir::*;
+use crate::{LlvmCodegenOptions, LlvmCpuTarget};
 
 // ---------------------------------------------------------------------------
 // Public entry point
@@ -44,9 +45,13 @@ impl LlvmCompiler {
     /// imports all `talqor_*` runtime symbols + any user-declared
     /// `extern "C"` functions — identical to the Cranelift AOT contract so
     /// the same linker wrapper handles both.
-    pub fn compile_to_object(mir: &MirModule, output: &Path) -> Result<(), String> {
+    pub fn compile_to_object(
+        mir: &MirModule,
+        output: &Path,
+        options: &LlvmCodegenOptions,
+    ) -> Result<(), String> {
         let context = Context::create();
-        compile_in_context(&context, mir, output)
+        compile_in_context(&context, mir, output, options)
     }
 }
 
@@ -54,6 +59,7 @@ fn compile_in_context<'ctx>(
     context: &'ctx Context,
     mir: &MirModule,
     output: &Path,
+    options: &LlvmCodegenOptions,
 ) -> Result<(), String> {
     let module = context.create_module("talqor_module");
     let builder = context.create_builder();
@@ -72,7 +78,7 @@ fn compile_in_context<'ctx>(
         .verify()
         .map_err(|e| format!("llvm verify: {}", e.to_string()))?;
 
-    emit_object(&module, output)
+    emit_object(&module, output, options)
 }
 
 // ---------------------------------------------------------------------------
@@ -233,6 +239,7 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
             ("talqor_dict_len", &[RtTy::I64], Some(RtTy::I64)),
             // Vector operations
             ("talqor_vec_new", &[], Some(RtTy::I64)),
+            ("talqor_vec_with_capacity", &[RtTy::I64], Some(RtTy::I64)),
             ("talqor_vec_push", &[RtTy::I64, RtTy::F64], None),
             ("talqor_vec_get", &[RtTy::I64, RtTy::I64], Some(RtTy::F64)),
             ("talqor_vec_set", &[RtTy::I64, RtTy::I64, RtTy::F64], None),
@@ -1611,7 +1618,11 @@ fn basic_to_meta<'ctx>(v: BasicValueEnum<'ctx>) -> BasicMetadataValueEnum<'ctx> 
 // Object file emission via clang
 // ---------------------------------------------------------------------------
 
-fn emit_object(module: &Module<'_>, output: &Path) -> Result<(), String> {
+fn emit_object(
+    module: &Module<'_>,
+    output: &Path,
+    options: &LlvmCodegenOptions,
+) -> Result<(), String> {
     let ir_path = output.with_extension("ll");
     module
         .print_to_file(&ir_path)
@@ -1622,13 +1633,9 @@ fn emit_object(module: &Module<'_>, output: &Path) -> Result<(), String> {
             .to_string()
     })?;
 
-    let result = Command::new(&clang)
-        .arg("-c")
-        .arg("-x")
-        .arg("ir")
-        .arg(&ir_path)
-        .arg("-o")
-        .arg(output)
+    let mut command = Command::new(&clang);
+    command.args(clang_args_for_object_emission(&ir_path, output, options));
+    let result = command
         .output()
         .map_err(|e| format!("invoke clang '{}': {}", clang.display(), e))?;
 
@@ -1668,4 +1675,89 @@ fn find_clang() -> Option<PathBuf> {
     }
 
     None
+}
+
+fn clang_args_for_object_emission(
+    ir_path: &Path,
+    output: &Path,
+    options: &LlvmCodegenOptions,
+) -> Vec<String> {
+    let mut args = vec![
+        options.opt_level.as_flag().to_string(),
+        "-c".to_string(),
+        "-x".to_string(),
+        "ir".to_string(),
+        ir_path.display().to_string(),
+    ];
+
+    match &options.cpu {
+        LlvmCpuTarget::Generic => {}
+        LlvmCpuTarget::Native => {
+            args.push("-march=native".to_string());
+            args.push("-mtune=native".to_string());
+        }
+        LlvmCpuTarget::Named(name) => {
+            args.push(format!("-mcpu={}", name));
+        }
+    }
+
+    if options.fast_math {
+        args.push("-ffast-math".to_string());
+    }
+
+    args.push("-o".to_string());
+    args.push(output.display().to_string());
+    args
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use crate::{LlvmCodegenOptions, LlvmCpuTarget, LlvmOptLevel};
+
+    use super::clang_args_for_object_emission;
+
+    #[test]
+    fn llvm_clang_args_stay_conservative_by_default() {
+        let args = clang_args_for_object_emission(
+            Path::new("input.ll"),
+            Path::new("out.o"),
+            &LlvmCodegenOptions::default(),
+        );
+        assert!(args.contains(&"-O2".to_string()));
+        assert!(!args.iter().any(|arg| arg.contains("native")));
+        assert!(!args.iter().any(|arg| arg == "-ffast-math"));
+    }
+
+    #[test]
+    fn llvm_clang_args_support_native_and_fast_math() {
+        let args = clang_args_for_object_emission(
+            Path::new("input.ll"),
+            Path::new("out.o"),
+            &LlvmCodegenOptions {
+                opt_level: LlvmOptLevel::O3,
+                cpu: LlvmCpuTarget::Native,
+                fast_math: true,
+            },
+        );
+        assert!(args.contains(&"-O3".to_string()));
+        assert!(args.contains(&"-march=native".to_string()));
+        assert!(args.contains(&"-mtune=native".to_string()));
+        assert!(args.contains(&"-ffast-math".to_string()));
+    }
+
+    #[test]
+    fn llvm_clang_args_support_named_cpu_targets() {
+        let args = clang_args_for_object_emission(
+            Path::new("input.ll"),
+            Path::new("out.o"),
+            &LlvmCodegenOptions {
+                opt_level: LlvmOptLevel::O3,
+                cpu: LlvmCpuTarget::Named("x86-64-v3".to_string()),
+                fast_math: false,
+            },
+        );
+        assert!(args.contains(&"-mcpu=x86-64-v3".to_string()));
+    }
 }
