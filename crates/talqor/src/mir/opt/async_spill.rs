@@ -32,6 +32,10 @@ impl MirPass for AsyncSpillNarrowingPass {
 
         let mut changed = false;
         for resume_idx in resume_indices {
+            if !has_await_state_writes(&module.functions[resume_idx]) {
+                changed |= simplify_no_await_dispatch(&mut module.functions[resume_idx]);
+            }
+
             let await_sites = collect_await_sites(&module.functions[resume_idx]);
             let mut extra_successors = HashMap::new();
             for site in &await_sites {
@@ -68,6 +72,53 @@ impl MirPass for AsyncSpillNarrowingPass {
             PassResult::unchanged()
         }
     }
+}
+
+fn has_await_state_writes(func: &MirFunction) -> bool {
+    func.blocks.iter().any(|block| {
+        block.stmts.iter().any(|stmt| {
+            matches!(
+                stmt,
+                MirStmt::Assign(
+                    _,
+                    MirRValue::RuntimeCall {
+                        func,
+                        args,
+                        ..
+                    }
+                ) if func == "talqor_task_set_state"
+                    && matches!(args.as_slice(), [_, MirOperand::ConstInt(state)] if *state > 0)
+            )
+        })
+    })
+}
+
+fn simplify_no_await_dispatch(func: &mut MirFunction) -> bool {
+    let Some(dispatch) = func.blocks.first_mut() else {
+        return false;
+    };
+    if !dispatch.stmts.iter().any(|stmt| {
+        matches!(
+            stmt,
+            MirStmt::Assign(
+                _,
+                MirRValue::RuntimeCall {
+                    func,
+                    ..
+                }
+            ) if func == "talqor_task_get_state"
+        )
+    }) {
+        return false;
+    }
+
+    let Some(MirTerminator::Branch { then_block, .. }) = dispatch.terminator.as_ref() else {
+        return false;
+    };
+    let body_entry = *then_block;
+    dispatch.stmts.clear();
+    dispatch.terminator = Some(MirTerminator::Goto(body_entry));
+    true
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -566,6 +617,25 @@ mod tests {
             .count()
     }
 
+    fn count_runtime_calls(func: &MirFunction, callee: &str) -> usize {
+        func.blocks
+            .iter()
+            .flat_map(|block| &block.stmts)
+            .filter(|stmt| {
+                matches!(
+                    stmt,
+                    MirStmt::Assign(
+                        _,
+                        MirRValue::RuntimeCall {
+                            func,
+                            ..
+                        }
+                    ) if func == callee
+                )
+            })
+            .count()
+    }
+
     fn task_new_slot_counts(func: &MirFunction) -> Option<(i64, i64)> {
         func.blocks
             .iter()
@@ -683,5 +753,27 @@ mod tests {
             .expect("missing optimized resume");
 
         assert!(count_slot_ops(after_resume) <= count_slot_ops(before_resume));
+    }
+
+    #[test]
+    fn async_spill_simplifies_no_await_resume_dispatch() {
+        let src = r#"
+            async def func immediate(x: Number.int32) -> Number.int32 {
+                return x + 1;
+            }
+        "#;
+
+        let after = run_async_spill_only(src);
+        let resume = after
+            .functions
+            .iter()
+            .find(|func| func.name == "immediate__resume")
+            .expect("missing optimized resume");
+
+        assert_eq!(count_runtime_calls(resume, "talqor_task_get_state"), 0);
+        assert!(matches!(
+            resume.blocks[0].terminator,
+            Some(MirTerminator::Goto(_))
+        ));
     }
 }

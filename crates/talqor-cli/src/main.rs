@@ -13,11 +13,21 @@ use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process;
+use std::time::Instant;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Backend {
     Cranelift,
     Llvm,
+}
+
+impl Backend {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cranelift => "cranelift",
+            Self::Llvm => "llvm",
+        }
+    }
 }
 
 /// Dispatch to the LLVM backend when compiled with `--features llvm`,
@@ -130,9 +140,16 @@ Options for build:
   --mir-stats               Print loop/runtime-call MIR statistics before and after optimization
   --mir-stats-json          Emit the same MIR statistics as one JSON line on stderr
   --no-scalar-ssa           Disable the O2 scalar SSA-style loop optimization track
+  --no-inlining             Disable O2 helper inlining
+  --no-ip-specialization    Disable O2 constant-argument specialization
   --llvm-opt=O2|O3          LLVM AOT optimization level (build + --backend=llvm only)
   --cpu=generic|native|...  LLVM AOT CPU target (build + --backend=llvm only)
   --fast-math               Enable LLVM/clang fast-math (build + --backend=llvm only)
+  --lto                     Enable LLVM fat LTO mode (build + --backend=llvm only)
+  --thinlto                 Enable LLVM ThinLTO mode (build + --backend=llvm only)
+  --pgo-generate[=path]     Build LLVM profile-instrumented code
+  --pgo-use=<profdata>      Build LLVM code using merged profile data
+  --build-report-json       Emit one machine-readable build report line on stderr
 
 Options for fmt:
   --check                   Exit non-zero if formatting changes are needed
@@ -157,7 +174,7 @@ fn cmd_run(args: &[String]) {
         }
         if arg.starts_with('-') {
             eprintln!("error: unknown run option '{}'", arg);
-            eprintln!("usage: talqor run <file.tq> [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings] [--mir-stats|--mir-stats-json]");
+            eprintln!("usage: talqor run <file.tq> [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings] [--mir-stats|--mir-stats-json] [--no-scalar-ssa] [--no-inlining] [--no-ip-specialization]");
             process::exit(1);
         }
         if input_path.is_some() {
@@ -169,7 +186,7 @@ fn cmd_run(args: &[String]) {
 
     let Some(input_path) = input_path else {
         eprintln!("error: no input file specified");
-        eprintln!("usage: talqor run <file.tq> [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings] [--mir-stats|--mir-stats-json]");
+        eprintln!("usage: talqor run <file.tq> [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings] [--mir-stats|--mir-stats-json] [--no-scalar-ssa] [--no-inlining] [--no-ip-specialization]");
         process::exit(1);
     };
 
@@ -188,6 +205,7 @@ fn cmd_build(args: &[String]) {
     let mut backend = Backend::Cranelift;
     let mut input_path = None::<PathBuf>;
     let mut output_name = None::<String>;
+    let mut build_report_json = false;
 
     let mut index = 0usize;
     while index < args.len() {
@@ -214,6 +232,10 @@ fn cmd_build(args: &[String]) {
         }
 
         match arg.as_str() {
+            "--build-report-json" => {
+                build_report_json = true;
+                index += 1;
+            }
             "-o" => {
                 let Some(value) = args.get(index + 1) else {
                     eprintln!("error: -o requires an output path");
@@ -224,7 +246,7 @@ fn cmd_build(args: &[String]) {
             }
             value if value.starts_with('-') => {
                 eprintln!("error: unknown build option '{}'", value);
-                eprintln!("usage: talqor build <file.tq> [-o output] [--backend=cranelift|llvm] [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings] [--mir-stats|--mir-stats-json]");
+                eprintln!("{}", build_usage());
                 process::exit(1);
             }
             value => {
@@ -240,9 +262,27 @@ fn cmd_build(args: &[String]) {
 
     let Some(input_path) = input_path else {
         eprintln!("error: no input file specified");
-        eprintln!("usage: talqor build <file.tq> [-o output] [--backend=cranelift|llvm] [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings] [--mir-stats|--mir-stats-json]");
+        eprintln!("{}", build_usage());
         process::exit(1);
     };
+
+    if backend != Backend::Llvm && options.llvm.uses_llvm_only_build_flags() {
+        eprintln!(
+            "error: LLVM release-mode flags require --backend=llvm (selected backend: {})",
+            backend.as_str()
+        );
+        process::exit(1);
+    }
+    if options.llvm.pgo_generate.is_some() && options.llvm.pgo_use.is_some() {
+        eprintln!("error: --pgo-generate and --pgo-use cannot be used together");
+        process::exit(1);
+    }
+    if let Some(profile) = &options.llvm.pgo_use {
+        if !Path::new(profile).exists() {
+            eprintln!("error: --pgo-use profile does not exist: {}", profile);
+            process::exit(1);
+        }
+    }
 
     let input_path = input_path.as_path();
     let source = match fs::read_to_string(input_path) {
@@ -261,14 +301,23 @@ fn cmd_build(args: &[String]) {
             .unwrap_or_else(|| "a.out".to_string())
     });
 
-    // Determine platform-specific executable extension
-    let exe_path = if cfg!(target_os = "windows") {
-        PathBuf::from(format!("{}.exe", output_name))
-    } else {
-        PathBuf::from(&output_name)
-    };
-
-    let obj_path = PathBuf::from(format!("{}.o", output_name));
+    let mut exe_path = PathBuf::from(&output_name);
+    if cfg!(target_os = "windows")
+        && exe_path.extension().map_or(true, |ext| {
+            ext.to_string_lossy().to_ascii_lowercase() != "exe"
+        })
+    {
+        exe_path.set_extension("exe");
+    }
+    let obj_path = exe_path.with_extension("o");
+    if let Some(parent) = obj_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Err(error) = fs::create_dir_all(parent) {
+                eprintln!("build error: cannot create output directory: {}", error);
+                process::exit(1);
+            }
+        }
+    }
     let module_context = match package_tool::module_context_for_path(input_path) {
         Ok(context) => context,
         Err(error) => {
@@ -278,6 +327,7 @@ fn cmd_build(args: &[String]) {
     };
 
     // Step 1: Compile to object file (backend-selected)
+    let object_start = Instant::now();
     let compile_result = match backend {
         Backend::Cranelift => talqor::compile_to_object_with_module_context_and_options(
             &source,
@@ -290,7 +340,7 @@ fn cmd_build(args: &[String]) {
             &source,
             Some(input_path),
             module_context,
-            options,
+            options.clone(),
             &obj_path,
         ),
     };
@@ -298,19 +348,76 @@ fn cmd_build(args: &[String]) {
         eprint!("{}", e);
         process::exit(1);
     }
+    let object_time = object_start.elapsed();
+    let object_bytes = fs::metadata(&obj_path).map(|meta| meta.len()).unwrap_or(0);
 
     // Step 2: Link with system linker to produce executable
-    if let Err(e) = link_executable(&obj_path, &exe_path) {
+    let link_start = Instant::now();
+    if let Err(e) = link_executable(&obj_path, &exe_path, backend, &options) {
         eprintln!("link error: {}", e);
         // Clean up object file on link failure
         let _ = fs::remove_file(&obj_path);
         process::exit(1);
+    }
+    let link_time = link_start.elapsed();
+    let executable_bytes = fs::metadata(&exe_path).map(|meta| meta.len()).unwrap_or(0);
+
+    if options.print_timings {
+        eprintln!(
+            "timing: AOT object {:.3} ms | link {:.3} ms | object {} bytes | executable {} bytes | backend {}{}",
+            object_time.as_secs_f64() * 1000.0,
+            link_time.as_secs_f64() * 1000.0,
+            object_bytes,
+            executable_bytes,
+            backend.as_str(),
+            llvm_build_label(backend, &options),
+        );
+    }
+    if build_report_json {
+        eprintln!(
+            "BUILD_REPORT_JSON {}",
+            serde_json::json!({
+                "backend": backend.as_str(),
+                "output": exe_path.display().to_string(),
+                "object_bytes": object_bytes,
+                "executable_bytes": executable_bytes,
+                "object_ms": object_time.as_secs_f64() * 1000.0,
+                "link_ms": link_time.as_secs_f64() * 1000.0,
+                "llvm": {
+                    "opt_level": options.llvm.opt_level.as_flag().trim_start_matches('-'),
+                    "cpu": options.llvm.cpu.as_cli_value(),
+                    "fast_math": options.llvm.fast_math,
+                    "lto": options.llvm.lto.as_cli_value(),
+                    "pgo_generate": options.llvm.pgo_generate.clone(),
+                    "pgo_use": options.llvm.pgo_use.clone(),
+                },
+            })
+        );
     }
 
     // Clean up object file
     let _ = fs::remove_file(&obj_path);
 
     println!("compiled: {}", exe_path.display());
+}
+
+fn build_usage() -> &'static str {
+    "usage: talqor build <file.tq> [-o output] [--backend=cranelift|llvm] [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings] [--mir-stats|--mir-stats-json] [--no-scalar-ssa] [--no-inlining] [--no-ip-specialization] [--llvm-opt=O2|O3] [--cpu=generic|native|...] [--fast-math] [--lto|--thinlto] [--pgo-generate[=path]] [--pgo-use=<profdata>] [--build-report-json]"
+}
+
+fn llvm_build_label(backend: Backend, options: &talqor::CompilationOptions) -> String {
+    if backend != Backend::Llvm {
+        return String::new();
+    }
+    format!(
+        " | llvm opt={} cpu={} fast_math={} lto={} pgo_generate={} pgo_use={}",
+        options.llvm.opt_level.as_flag().trim_start_matches('-'),
+        options.llvm.cpu.as_cli_value(),
+        options.llvm.fast_math,
+        options.llvm.lto.as_cli_value(),
+        options.llvm.pgo_generate.as_deref().unwrap_or("off"),
+        options.llvm.pgo_use.as_deref().unwrap_or("off"),
+    )
 }
 
 fn apply_compile_flag(arg: &str, options: &mut talqor::CompilationOptions) -> bool {
@@ -332,6 +439,16 @@ fn apply_compile_flag(arg: &str, options: &mut talqor::CompilationOptions) -> bo
             "native" => talqor::LlvmCpuTarget::Native,
             other => talqor::LlvmCpuTarget::Named(other.to_string()),
         };
+        return true;
+    }
+
+    if let Some(value) = arg.strip_prefix("--pgo-generate=") {
+        options.llvm.pgo_generate = Some(value.to_string());
+        return true;
+    }
+
+    if let Some(value) = arg.strip_prefix("--pgo-use=") {
+        options.llvm.pgo_use = Some(value.to_string());
         return true;
     }
 
@@ -377,8 +494,32 @@ fn apply_compile_flag(arg: &str, options: &mut talqor::CompilationOptions) -> bo
             options.optimize.enable_scalar_ssa = false;
             true
         }
+        "--no-inlining" => {
+            options.optimize.enable_inlining = false;
+            true
+        }
+        "--no-ip-specialization" => {
+            options.optimize.enable_ip_specialization = false;
+            true
+        }
         "--fast-math" => {
             options.llvm.fast_math = true;
+            true
+        }
+        "--lto" => {
+            options.llvm.lto = talqor::LlvmLtoMode::Fat;
+            true
+        }
+        "--thinlto" => {
+            options.llvm.lto = talqor::LlvmLtoMode::Thin;
+            true
+        }
+        "--no-lto" => {
+            options.llvm.lto = talqor::LlvmLtoMode::Off;
+            true
+        }
+        "--pgo-generate" => {
+            options.llvm.pgo_generate = Some(String::new());
             true
         }
         _ => false,
@@ -478,8 +619,63 @@ fn find_python_import_lib() -> Result<PathBuf, String> {
     ))
 }
 
+fn find_llvm_profile_runtime() -> Result<PathBuf, String> {
+    let mut roots = Vec::<PathBuf>::new();
+    if let Some(prefix) = option_env!("TALQOR_LLVM_PREFIX") {
+        roots.push(PathBuf::from(prefix));
+    }
+    if let Ok(prefix) = env::var("TALQOR_LLVM_PREFIX") {
+        roots.push(PathBuf::from(prefix));
+    }
+    if let Some(path_var) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_var) {
+            let clang = if cfg!(windows) {
+                dir.join("clang.exe")
+            } else {
+                dir.join("clang")
+            };
+            if clang.exists() {
+                if let Some(root) = dir.parent() {
+                    roots.push(root.to_path_buf());
+                }
+            }
+        }
+    }
+
+    let lib_name = if cfg!(windows) {
+        "clang_rt.profile-x86_64.lib"
+    } else {
+        "libclang_rt.profile-x86_64.a"
+    };
+    for root in roots {
+        let clang_lib = root.join("lib").join("clang");
+        if !clang_lib.exists() {
+            continue;
+        }
+        if let Ok(versions) = fs::read_dir(&clang_lib) {
+            for version in versions.flatten() {
+                let candidate = if cfg!(windows) {
+                    version.path().join("lib").join("windows").join(lib_name)
+                } else {
+                    version.path().join("lib").join("linux").join(lib_name)
+                };
+                if candidate.exists() {
+                    return Ok(candidate);
+                }
+            }
+        }
+    }
+
+    Err("cannot find LLVM profile runtime library for --pgo-generate".to_string())
+}
+
 /// Link an object file into a native executable using the system linker.
-fn link_executable(obj_path: &Path, exe_path: &Path) -> Result<(), String> {
+fn link_executable(
+    obj_path: &Path,
+    exe_path: &Path,
+    backend: Backend,
+    options: &talqor::CompilationOptions,
+) -> Result<(), String> {
     let rt_lib = find_runtime_lib()?;
     #[cfg(feature = "python")]
     let python_lib = Some(find_python_import_lib()?);
@@ -509,8 +705,35 @@ fn link_executable(obj_path: &Path, exe_path: &Path) -> Result<(), String> {
         .arg("-C")
         .arg(format!("link-arg={}", rt_lib.display()));
 
+    if backend == Backend::Llvm {
+        match options.llvm.lto {
+            talqor::LlvmLtoMode::Off => {}
+            talqor::LlvmLtoMode::Fat => {
+                if cfg!(windows) {
+                    cmd.arg("-C").arg("linker=lld-link");
+                } else {
+                    cmd.arg("-C").arg("linker=clang");
+                    cmd.arg("-C").arg("link-arg=-fuse-ld=lld");
+                }
+            }
+            talqor::LlvmLtoMode::Thin => {
+                if cfg!(windows) {
+                    cmd.arg("-C").arg("linker=lld-link");
+                } else {
+                    cmd.arg("-C").arg("linker=clang");
+                    cmd.arg("-C").arg("link-arg=-fuse-ld=lld");
+                }
+            }
+        }
+    }
+
     if let Some(py_lib) = python_lib {
         cmd.arg("-C").arg(format!("link-arg={}", py_lib.display()));
+    }
+    if backend == Backend::Llvm && options.llvm.pgo_generate.is_some() {
+        let profile_runtime = find_llvm_profile_runtime()?;
+        cmd.arg("-C")
+            .arg(format!("link-arg={}", profile_runtime.display()));
     }
 
     let result = cmd.output();

@@ -57,6 +57,8 @@ pub struct OptimizeOptions {
     pub verify_module: bool,
     pub verify_after_each_pass: bool,
     pub enable_scalar_ssa: bool,
+    pub enable_inlining: bool,
+    pub enable_ip_specialization: bool,
 }
 
 impl OptimizeOptions {
@@ -67,6 +69,8 @@ impl OptimizeOptions {
             verify_module: true,
             verify_after_each_pass: true,
             enable_scalar_ssa: true,
+            enable_inlining: true,
+            enable_ip_specialization: true,
         }
     }
 }
@@ -96,6 +100,8 @@ impl PassResult {
 pub struct PassContext {
     pub opt_level: OptLevel,
     pub enable_scalar_ssa: bool,
+    pub enable_inlining: bool,
+    pub enable_ip_specialization: bool,
 }
 
 impl PassContext {
@@ -103,11 +109,23 @@ impl PassContext {
         Self {
             opt_level,
             enable_scalar_ssa: true,
+            enable_inlining: true,
+            enable_ip_specialization: true,
         }
     }
 
     pub const fn with_scalar_ssa(mut self, enable_scalar_ssa: bool) -> Self {
         self.enable_scalar_ssa = enable_scalar_ssa;
+        self
+    }
+
+    pub const fn with_inlining(mut self, enable_inlining: bool) -> Self {
+        self.enable_inlining = enable_inlining;
+        self
+    }
+
+    pub const fn with_ip_specialization(mut self, enable_ip_specialization: bool) -> Self {
+        self.enable_ip_specialization = enable_ip_specialization;
         self
     }
 }

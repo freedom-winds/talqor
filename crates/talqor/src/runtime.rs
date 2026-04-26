@@ -301,6 +301,17 @@ pub extern "C" fn talqor_list_new() -> i64 {
 }
 
 #[no_mangle]
+pub extern "C" fn talqor_list_with_capacity(capacity: i64) -> i64 {
+    let cap = capacity.max(0) as usize;
+    let list = Box::new(TalqorList {
+        ref_count: 1,
+        tags: Vec::with_capacity(cap),
+        data: Vec::with_capacity(cap),
+    });
+    Box::into_raw(list) as i64
+}
+
+#[no_mangle]
 pub extern "C" fn talqor_list_push(ptr: i64, tag: i64, data: i64) {
     if ptr == 0 {
         return;
@@ -1222,7 +1233,10 @@ pub extern "C" fn talqor_str_concat(a: i64, b: i64) -> i64 {
     } else {
         unsafe { &*(b as *const String) }.as_str()
     };
-    let result = Box::new(format!("{}{}", a_str, b_str));
+    let mut result = String::with_capacity(a_str.len() + b_str.len());
+    result.push_str(a_str);
+    result.push_str(b_str);
+    let result = Box::new(result);
     Box::into_raw(result) as i64
 }
 
@@ -2475,6 +2489,26 @@ pub extern "C" fn talqor_task_new(resume_fn: i64, num_i64_slots: i64, num_f64_sl
 /// Construct a timer task that becomes READY after `ms` milliseconds.
 #[no_mangle]
 pub extern "C" fn talqor_timer_new(ms: i64) -> i64 {
+    if ms <= 0 {
+        let task = Box::new(TalqorTask {
+            ref_count: 1,
+            kind: TASK_KIND_READY,
+            state: 0,
+            status: TASK_READY,
+            result_tag: TAG_NONE,
+            result_val: 0,
+            error_tag: TAG_NONE,
+            error_val: 0,
+            awaiting: 0,
+            resume_fn: 0,
+            locals_i64: Vec::new(),
+            locals_f64: Vec::new(),
+            timer_deadline_ms: 0,
+            io_state: 0,
+        });
+        return Box::into_raw(task) as i64;
+    }
+
     let deadline = now_ms().saturating_add(ms.max(0));
     let task = Box::new(TalqorTask {
         ref_count: 1,
@@ -2874,7 +2908,7 @@ pub extern "C" fn talqor_task_run(root_task: i64) -> i64 {
             // No timer in the wait chain and still pending → nothing to wait
             // on. v1 has no external wakers, so treat this as progress-less
             // and yield the CPU briefly to avoid a hot spin.
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            std::thread::yield_now();
         }
     }
 }
@@ -3347,6 +3381,17 @@ mod tests {
     }
 
     #[test]
+    fn test_zero_timer_is_ready_without_poll_delay() {
+        let ptr = talqor_timer_new(0);
+        assert_ne!(ptr, 0);
+        let task = unsafe { &*(ptr as *const TalqorTask) };
+        assert_eq!(task.kind, TASK_KIND_READY);
+        assert_eq!(task.status, TASK_READY);
+        assert_eq!(talqor_task_poll(ptr), TASK_READY);
+        talqor_arc_release(TAG_TASK, ptr);
+    }
+
+    #[test]
     fn test_task_set_get_locals() {
         let ptr = talqor_task_new(dummy_resume as *const () as i64, 4, 2);
 
@@ -3414,6 +3459,26 @@ mod tests {
         talqor_arc_release(TAG_VECTOR, added);
         talqor_arc_release(TAG_VECTOR, scaled);
         talqor_arc_release(TAG_VECTOR, vec);
+    }
+
+    #[test]
+    fn test_list_with_capacity_preserves_push_semantics() {
+        let list = talqor_list_with_capacity(4);
+        {
+            let raw = unsafe { &*(list as *const TalqorList) };
+            assert!(raw.data.capacity() >= 4);
+            assert!(raw.tags.capacity() >= 4);
+        }
+
+        talqor_list_push(list, TAG_INT, 7);
+        talqor_list_push_f64(list, 2.5);
+        assert_eq!(talqor_list_len(list), 2);
+        assert_eq!(talqor_list_get_tag(list, 0), TAG_INT);
+        assert_eq!(talqor_list_get_data(list, 0), 7);
+        assert_eq!(talqor_list_get_tag(list, 1), TAG_FLOAT);
+        assert!((talqor_list_get_data_f64(list, 1) - 2.5).abs() < 1e-10);
+
+        talqor_arc_release(TAG_LIST, list);
     }
 
     #[test]

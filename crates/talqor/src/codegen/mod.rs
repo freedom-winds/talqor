@@ -116,6 +116,7 @@ impl<M: Module> CraneliftCompiler<M> {
             ("talqor_obj_clone", &[I64], Some(I64)),
             // --- List operations ---
             ("talqor_list_new", &[], Some(I64)),
+            ("talqor_list_with_capacity", &[I64], Some(I64)),
             ("talqor_list_push", &[I64, I64, I64], None),
             ("talqor_list_push_f64", &[I64, F64], None),
             ("talqor_list_len", &[I64], Some(I64)),
@@ -710,6 +711,10 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
 
     // List operations
     jit_builder.symbol("talqor_list_new", runtime::talqor_list_new as *const u8);
+    jit_builder.symbol(
+        "talqor_list_with_capacity",
+        runtime::talqor_list_with_capacity as *const u8,
+    );
     jit_builder.symbol("talqor_list_push", runtime::talqor_list_push as *const u8);
     jit_builder.symbol(
         "talqor_list_push_f64",

@@ -47,11 +47,39 @@ impl LlvmCpuTarget {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LlvmLtoMode {
+    Off,
+    Fat,
+    Thin,
+}
+
+impl LlvmLtoMode {
+    pub const fn as_cli_value(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Fat => "fat",
+            Self::Thin => "thin",
+        }
+    }
+
+    pub const fn clang_flag(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::Fat => Some("-flto"),
+            Self::Thin => Some("-flto=thin"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LlvmCodegenOptions {
     pub opt_level: LlvmOptLevel,
     pub cpu: LlvmCpuTarget,
     pub fast_math: bool,
+    pub lto: LlvmLtoMode,
+    pub pgo_generate: Option<String>,
+    pub pgo_use: Option<String>,
 }
 
 impl Default for LlvmCodegenOptions {
@@ -60,7 +88,21 @@ impl Default for LlvmCodegenOptions {
             opt_level: LlvmOptLevel::O2,
             cpu: LlvmCpuTarget::Generic,
             fast_math: false,
+            lto: LlvmLtoMode::Off,
+            pgo_generate: None,
+            pgo_use: None,
         }
+    }
+}
+
+impl LlvmCodegenOptions {
+    pub fn uses_llvm_only_build_flags(&self) -> bool {
+        self.opt_level != LlvmCodegenOptions::default().opt_level
+            || self.cpu != LlvmCodegenOptions::default().cpu
+            || self.fast_math
+            || self.lto != LlvmLtoMode::Off
+            || self.pgo_generate.is_some()
+            || self.pgo_use.is_some()
     }
 }
 
@@ -116,7 +158,7 @@ impl CompilationReport {
         for pass in &self.optimization.passes {
             let change_label = if pass.changed { "changed" } else { "unchanged" };
             eprintln!(
-                "timing: pass {:<24} {} | {} | blocks {} -> {} | stmts {} -> {} | loops {} -> {} | rtcalls {} -> {} | iter {} -> {} | range {} -> {}",
+                "timing: pass {:<24} {} | {} | blocks {} -> {} | stmts {} -> {} | calls {} -> {} | inline-sites {} -> {} | rtcalls {} -> {} | arc {} -> {} | alloc {} -> {} | task-slots g/s {}:{} -> {}:{}",
                 pass.name,
                 format_duration(pass.elapsed),
                 change_label,
@@ -124,14 +166,20 @@ impl CompilationReport {
                 pass.after.blocks,
                 pass.before.statements,
                 pass.after.statements,
-                pass.before.loop_headers,
-                pass.after.loop_headers,
+                pass.before.direct_calls,
+                pass.after.direct_calls,
+                pass.before.inlineable_callsites,
+                pass.after.inlineable_callsites,
                 pass.before.runtime_calls,
                 pass.after.runtime_calls,
-                pass.before.iterator_runtime_calls,
-                pass.after.iterator_runtime_calls,
-                pass.before.range_runtime_calls,
-                pass.after.range_runtime_calls,
+                pass.before.arc_runtime_calls,
+                pass.after.arc_runtime_calls,
+                pass.before.allocation_runtime_calls,
+                pass.after.allocation_runtime_calls,
+                pass.before.task_slot_gets,
+                pass.before.task_slot_sets,
+                pass.after.task_slot_gets,
+                pass.after.task_slot_sets,
             );
         }
     }
@@ -479,14 +527,30 @@ fn render_module_diagnostics(diag: &ModuleDiagnostics) -> String {
     let totals = diag.totals;
     let mut out = String::new();
     out.push_str(&format!(
-        "module: functions {} | locals {} | blocks {} | stmts {} | loops {} | back-edges {} | rtcalls {} | iter-rtcalls {} | range-rtcalls {} | induction-candidates {}\n",
+        "module: functions {} | locals {} | blocks {} | stmts {} | calls {} | inline-sites {} | closure-calls {} | loops {} | back-edges {} | rtcalls {} | arc-rtcalls {} | alloc-rtcalls {} | task-rtcalls {} | task-slot-get/set {}/{} | async-resume-blocks {} | await-sites {} | state-tests {} | ownership non/consumed/borrowed/escape {}/{}/{}/{} | handoffs {} | iter-rtcalls {} | range-rtcalls {} | induction-candidates {}\n",
         totals.functions,
         totals.locals,
         totals.blocks,
         totals.statements,
+        totals.direct_calls,
+        totals.inlineable_callsites,
+        totals.closure_calls,
         totals.loop_headers,
         totals.back_edges,
         totals.runtime_calls,
+        totals.arc_runtime_calls,
+        totals.allocation_runtime_calls,
+        totals.task_runtime_calls,
+        totals.task_slot_gets,
+        totals.task_slot_sets,
+        totals.async_resume_blocks,
+        totals.await_sites,
+        totals.state_tests,
+        totals.ownership_non_escaping,
+        totals.ownership_consumed,
+        totals.ownership_borrowed,
+        totals.ownership_maybe_escaping,
+        totals.ownership_handoff_candidates,
         totals.iterator_runtime_calls,
         totals.range_runtime_calls,
         totals.induction_var_candidates,
@@ -500,14 +564,36 @@ fn render_module_diagnostics(diag: &ModuleDiagnostics) -> String {
             survivors.join(", ")
         };
         out.push_str(&format!(
-            "  fn {}: locals {} | blocks {} | stmts {} | loops {} | back-edges {} | rtcalls {} | iter-rtcalls {} | range-rtcalls {} | induction-candidates {} | survivors {}\n",
+            "  fn {}: locals {} | blocks {} | stmts {} | calls {} | inline-sites {} | call-density/1k {} | helper {} | eligible {}{} | loops {} | back-edges {} | rtcalls {} | arc {} | alloc {} | task {} | task-slot-get/set {}/{} | async-blocks {} | await-sites {} | state-tests {} | ownership {}/{}/{}/{} | handoffs {} | iter {} | range {} | induction {} | survivors {}\n",
             func.name,
             func.locals,
             func.blocks,
             func.statements,
+            func.direct_calls,
+            func.inlineable_callsites,
+            func.call_density_per_1000_stmts,
+            func.helper_shape,
+            func.call_eligible,
+            func.call_excluded_reason
+                .as_ref()
+                .map(|reason| format!(" ({})", reason))
+                .unwrap_or_default(),
             func.loop_headers,
             func.back_edges,
             func.runtime_calls,
+            func.arc_runtime_calls,
+            func.allocation_runtime_calls,
+            func.task_runtime_calls,
+            func.task_slot_gets,
+            func.task_slot_sets,
+            func.async_resume_blocks,
+            func.await_sites,
+            func.state_tests,
+            func.ownership_non_escaping,
+            func.ownership_consumed,
+            func.ownership_borrowed,
+            func.ownership_maybe_escaping,
+            func.ownership_handoff_candidates,
             func.iterator_runtime_calls,
             func.range_runtime_calls,
             func.induction_var_candidates,
@@ -544,9 +630,25 @@ fn module_stats_json(stats: mir::opt::ModuleStats) -> serde_json::Value {
         "locals": stats.locals,
         "blocks": stats.blocks,
         "statements": stats.statements,
+        "direct_calls": stats.direct_calls,
+        "inlineable_callsites": stats.inlineable_callsites,
+        "closure_calls": stats.closure_calls,
         "loop_headers": stats.loop_headers,
         "back_edges": stats.back_edges,
         "runtime_calls": stats.runtime_calls,
+        "arc_runtime_calls": stats.arc_runtime_calls,
+        "allocation_runtime_calls": stats.allocation_runtime_calls,
+        "task_runtime_calls": stats.task_runtime_calls,
+        "task_slot_gets": stats.task_slot_gets,
+        "task_slot_sets": stats.task_slot_sets,
+        "async_resume_blocks": stats.async_resume_blocks,
+        "await_sites": stats.await_sites,
+        "state_tests": stats.state_tests,
+        "ownership_non_escaping": stats.ownership_non_escaping,
+        "ownership_consumed": stats.ownership_consumed,
+        "ownership_borrowed": stats.ownership_borrowed,
+        "ownership_maybe_escaping": stats.ownership_maybe_escaping,
+        "ownership_handoff_candidates": stats.ownership_handoff_candidates,
         "iterator_runtime_calls": stats.iterator_runtime_calls,
         "range_runtime_calls": stats.range_runtime_calls,
         "induction_var_candidates": stats.induction_var_candidates,
@@ -559,12 +661,33 @@ fn function_stats_json(stats: &FunctionStats) -> serde_json::Value {
         "locals": stats.locals,
         "blocks": stats.blocks,
         "statements": stats.statements,
+        "direct_calls": stats.direct_calls,
+        "inlineable_callsites": stats.inlineable_callsites,
+        "closure_calls": stats.closure_calls,
+        "call_density_per_1000_stmts": stats.call_density_per_1000_stmts,
+        "helper_shape": stats.helper_shape,
+        "call_eligible": stats.call_eligible,
+        "call_excluded_reason": stats.call_excluded_reason,
         "loop_headers": stats.loop_headers,
         "back_edges": stats.back_edges,
         "runtime_calls": stats.runtime_calls,
+        "arc_runtime_calls": stats.arc_runtime_calls,
+        "allocation_runtime_calls": stats.allocation_runtime_calls,
+        "task_runtime_calls": stats.task_runtime_calls,
+        "task_slot_gets": stats.task_slot_gets,
+        "task_slot_sets": stats.task_slot_sets,
+        "async_resume_blocks": stats.async_resume_blocks,
+        "await_sites": stats.await_sites,
+        "state_tests": stats.state_tests,
+        "ownership_non_escaping": stats.ownership_non_escaping,
+        "ownership_consumed": stats.ownership_consumed,
+        "ownership_borrowed": stats.ownership_borrowed,
+        "ownership_maybe_escaping": stats.ownership_maybe_escaping,
+        "ownership_handoff_candidates": stats.ownership_handoff_candidates,
         "iterator_runtime_calls": stats.iterator_runtime_calls,
         "range_runtime_calls": stats.range_runtime_calls,
         "induction_var_candidates": stats.induction_var_candidates,
         "runtime_calls_by_callee": stats.runtime_calls_by_callee,
+        "runtime_calls_by_effect": stats.runtime_calls_by_effect,
     })
 }

@@ -265,4 +265,61 @@ mod tests {
         DeadAssignElimPass.run(&mut module, &mut PassContext::new(OptLevel::O1));
         assert!(module.functions[0].blocks[0].stmts.is_empty());
     }
+
+    #[test]
+    fn dce_removes_dead_read_only_container_and_string_calls() {
+        let locals = vec![
+            MirLocal {
+                id: 0,
+                name: "list".to_string(),
+                ty: TyKind::List,
+            },
+            MirLocal {
+                id: 1,
+                name: "text".to_string(),
+                ty: TyKind::String,
+            },
+            MirLocal {
+                id: 2,
+                name: "needle".to_string(),
+                ty: TyKind::String,
+            },
+            MirLocal {
+                id: 3,
+                name: "_len".to_string(),
+                ty: TyKind::Int64,
+            },
+            MirLocal {
+                id: 4,
+                name: "_contains".to_string(),
+                ty: TyKind::Int64,
+            },
+        ];
+        let mut module = single_block_module(
+            vec![
+                MirStmt::Assign(
+                    3,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_list_len".to_string(),
+                        args: vec![MirOperand::Local(0)],
+                        arg_types: vec![TyKind::List],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+                MirStmt::Assign(
+                    4,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_str_contains".to_string(),
+                        args: vec![MirOperand::Local(1), MirOperand::Local(2)],
+                        arg_types: vec![TyKind::String, TyKind::String],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+            ],
+            locals,
+        );
+
+        DeadAssignElimPass.run(&mut module, &mut PassContext::new(OptLevel::O1));
+        assert!(module.functions[0].blocks[0].stmts.is_empty());
+    }
 }

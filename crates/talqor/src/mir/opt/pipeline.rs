@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::time::{Duration, Instant};
 
+use crate::ast::BinaryOp;
 use crate::mir::{MirModule, MirOperand, MirRValue, MirStmt, MirTerminator};
 
 use super::analysis::{
@@ -9,13 +10,17 @@ use super::analysis::{
 };
 use super::arc_cleanup::ArcCleanupPass;
 use super::async_spill::AsyncSpillNarrowingPass;
+use super::call_graph::{analyze_call_graph, CallGraph};
 use super::cfg::CfgSimplifyPass;
 use super::compact_locals::CompactLocalsPass;
 use super::const_prop::LocalConstCopyPropPass;
 use super::dce::DeadAssignElimPass;
+use super::effect::{classify_runtime_call, RuntimeEffect};
 use super::inline::InlineSmallLeafPass;
+use super::ownership::analyze_ownership;
 use super::pass::{MirPass, OptLevel, OptimizeOptions, PassContext};
 use super::scalar_loop::ScalarSsaOptimizationPass;
+use super::specialize::ArgSpecializationPass;
 use super::verify::verify_module;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -24,9 +29,25 @@ pub struct ModuleStats {
     pub locals: usize,
     pub blocks: usize,
     pub statements: usize,
+    pub direct_calls: usize,
+    pub inlineable_callsites: usize,
+    pub closure_calls: usize,
     pub loop_headers: usize,
     pub back_edges: usize,
     pub runtime_calls: usize,
+    pub arc_runtime_calls: usize,
+    pub allocation_runtime_calls: usize,
+    pub task_runtime_calls: usize,
+    pub task_slot_gets: usize,
+    pub task_slot_sets: usize,
+    pub async_resume_blocks: usize,
+    pub await_sites: usize,
+    pub state_tests: usize,
+    pub ownership_non_escaping: usize,
+    pub ownership_consumed: usize,
+    pub ownership_borrowed: usize,
+    pub ownership_maybe_escaping: usize,
+    pub ownership_handoff_candidates: usize,
     pub iterator_runtime_calls: usize,
     pub range_runtime_calls: usize,
     pub induction_var_candidates: usize,
@@ -38,13 +59,34 @@ pub struct FunctionStats {
     pub locals: usize,
     pub blocks: usize,
     pub statements: usize,
+    pub direct_calls: usize,
+    pub inlineable_callsites: usize,
+    pub closure_calls: usize,
+    pub call_density_per_1000_stmts: usize,
+    pub helper_shape: String,
+    pub call_eligible: bool,
+    pub call_excluded_reason: Option<String>,
     pub loop_headers: usize,
     pub back_edges: usize,
     pub runtime_calls: usize,
+    pub arc_runtime_calls: usize,
+    pub allocation_runtime_calls: usize,
+    pub task_runtime_calls: usize,
+    pub task_slot_gets: usize,
+    pub task_slot_sets: usize,
+    pub async_resume_blocks: usize,
+    pub await_sites: usize,
+    pub state_tests: usize,
+    pub ownership_non_escaping: usize,
+    pub ownership_consumed: usize,
+    pub ownership_borrowed: usize,
+    pub ownership_maybe_escaping: usize,
+    pub ownership_handoff_candidates: usize,
     pub iterator_runtime_calls: usize,
     pub range_runtime_calls: usize,
     pub induction_var_candidates: usize,
     pub runtime_calls_by_callee: BTreeMap<String, usize>,
+    pub runtime_calls_by_effect: BTreeMap<String, usize>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -91,7 +133,10 @@ pub fn optimize_module(
     let before_diagnostics = collect_diagnostics(module);
     let before = before_diagnostics.totals;
     let mut pass_reports = Vec::new();
-    let mut ctx = PassContext::new(options.opt_level).with_scalar_ssa(options.enable_scalar_ssa);
+    let mut ctx = PassContext::new(options.opt_level)
+        .with_scalar_ssa(options.enable_scalar_ssa)
+        .with_inlining(options.enable_inlining)
+        .with_ip_specialization(options.enable_ip_specialization);
     let pipeline = build_pipeline(options.opt_level);
 
     let total_start = Instant::now();
@@ -161,6 +206,10 @@ fn build_pipeline(level: OptLevel) -> Vec<Box<dyn MirPass>> {
             Box::<LocalConstCopyPropPass>::default(),
             Box::<DeadAssignElimPass>::default(),
             Box::<CfgSimplifyPass>::default(),
+            Box::<ArgSpecializationPass>::default(),
+            Box::<LocalConstCopyPropPass>::default(),
+            Box::<DeadAssignElimPass>::default(),
+            Box::<CfgSimplifyPass>::default(),
             Box::<InlineSmallLeafPass>::default(),
             Box::<ScalarSsaOptimizationPass>::default(),
             Box::<LocalConstCopyPropPass>::default(),
@@ -178,6 +227,7 @@ pub fn collect_stats(module: &MirModule) -> ModuleStats {
 }
 
 pub fn collect_diagnostics(module: &MirModule) -> ModuleDiagnostics {
+    let call_graph = analyze_call_graph(module);
     let mut totals = ModuleStats {
         functions: module.functions.len(),
         ..ModuleStats::default()
@@ -185,13 +235,29 @@ pub fn collect_diagnostics(module: &MirModule) -> ModuleDiagnostics {
     let mut functions = Vec::with_capacity(module.functions.len());
 
     for func in &module.functions {
-        let stats = analyze_function(func);
+        let stats = analyze_function(func, &call_graph);
         totals.locals += stats.locals;
         totals.blocks += stats.blocks;
         totals.statements += stats.statements;
+        totals.direct_calls += stats.direct_calls;
+        totals.inlineable_callsites += stats.inlineable_callsites;
+        totals.closure_calls += stats.closure_calls;
         totals.loop_headers += stats.loop_headers;
         totals.back_edges += stats.back_edges;
         totals.runtime_calls += stats.runtime_calls;
+        totals.arc_runtime_calls += stats.arc_runtime_calls;
+        totals.allocation_runtime_calls += stats.allocation_runtime_calls;
+        totals.task_runtime_calls += stats.task_runtime_calls;
+        totals.task_slot_gets += stats.task_slot_gets;
+        totals.task_slot_sets += stats.task_slot_sets;
+        totals.async_resume_blocks += stats.async_resume_blocks;
+        totals.await_sites += stats.await_sites;
+        totals.state_tests += stats.state_tests;
+        totals.ownership_non_escaping += stats.ownership_non_escaping;
+        totals.ownership_consumed += stats.ownership_consumed;
+        totals.ownership_borrowed += stats.ownership_borrowed;
+        totals.ownership_maybe_escaping += stats.ownership_maybe_escaping;
+        totals.ownership_handoff_candidates += stats.ownership_handoff_candidates;
         totals.iterator_runtime_calls += stats.iterator_runtime_calls;
         totals.range_runtime_calls += stats.range_runtime_calls;
         totals.induction_var_candidates += stats.induction_var_candidates;
@@ -201,29 +267,84 @@ pub fn collect_diagnostics(module: &MirModule) -> ModuleDiagnostics {
     ModuleDiagnostics { totals, functions }
 }
 
-fn analyze_function(func: &crate::mir::MirFunction) -> FunctionStats {
+fn analyze_function(func: &crate::mir::MirFunction, call_graph: &CallGraph) -> FunctionStats {
     let mut runtime_calls_by_callee = BTreeMap::new();
+    let mut runtime_calls_by_effect = BTreeMap::new();
     let mut back_edge_targets = BTreeSet::new();
     let mut statements = 0usize;
+    let mut direct_calls = 0usize;
+    let mut closure_calls = 0usize;
     let mut runtime_calls = 0usize;
+    let mut arc_runtime_calls = 0usize;
+    let mut allocation_runtime_calls = 0usize;
+    let mut task_runtime_calls = 0usize;
+    let mut task_slot_gets = 0usize;
+    let mut task_slot_sets = 0usize;
+    let mut await_sites = 0usize;
+    let mut state_tests = 0usize;
     let mut iterator_runtime_calls = 0usize;
     let mut range_runtime_calls = 0usize;
     let mut back_edges = 0usize;
+    let mut task_state_locals = BTreeSet::new();
 
     for block in &func.blocks {
         statements += block.stmts.len();
 
         for stmt in &block.stmts {
             match stmt {
-                MirStmt::Assign(_, MirRValue::RuntimeCall { func, .. }) => {
+                MirStmt::Assign(_, MirRValue::Call { .. }) => {
+                    direct_calls += 1;
+                }
+                MirStmt::Assign(_, MirRValue::ClosureCall { .. }) => {
+                    closure_calls += 1;
+                }
+                MirStmt::Assign(
+                    dst,
+                    MirRValue::RuntimeCall {
+                        func: callee, args, ..
+                    },
+                ) => {
                     runtime_calls += 1;
-                    *runtime_calls_by_callee.entry(func.clone()).or_insert(0) += 1;
-                    if is_iterator_runtime_call(func) {
+                    *runtime_calls_by_callee.entry(callee.clone()).or_insert(0) += 1;
+                    let effect = classify_runtime_call(callee);
+                    *runtime_calls_by_effect
+                        .entry(runtime_effect_label(effect).to_string())
+                        .or_insert(0) += 1;
+                    if effect == RuntimeEffect::RetainRelease {
+                        arc_runtime_calls += 1;
+                    }
+                    if effect == RuntimeEffect::AllocOnly
+                        || is_allocation_heavy_runtime_call(callee)
+                    {
+                        allocation_runtime_calls += 1;
+                    }
+                    if callee.starts_with("talqor_task_") || callee.starts_with("talqor_timer_") {
+                        task_runtime_calls += 1;
+                    }
+                    if is_task_slot_get(callee) {
+                        task_slot_gets += 1;
+                    }
+                    if is_task_slot_set(callee) {
+                        task_slot_sets += 1;
+                    }
+                    if callee == "talqor_task_get_state" {
+                        task_state_locals.insert(*dst);
+                    }
+                    if func.is_async_resume && is_await_state_set(callee, args) {
+                        await_sites += 1;
+                    }
+                    if is_iterator_runtime_call(callee) {
                         iterator_runtime_calls += 1;
                     }
-                    if func == "talqor_range" {
+                    if callee == "talqor_range" {
                         range_runtime_calls += 1;
                     }
+                }
+                MirStmt::Assign(_, MirRValue::BinaryOp(BinaryOp::Eq, left, right, _))
+                    if func.is_async_resume
+                        && is_async_state_test(left, right, &task_state_locals) =>
+                {
+                    state_tests += 1;
                 }
                 MirStmt::Assign(_, _) => {}
             }
@@ -264,19 +385,65 @@ fn analyze_function(func: &crate::mir::MirFunction) -> FunctionStats {
         .into_iter()
         .map(|info| info.local)
         .collect::<BTreeSet<_>>();
+    let ownership = analyze_ownership(func);
 
     FunctionStats {
         name: func.name.clone(),
         locals: func.locals.len(),
         blocks: func.blocks.len(),
         statements,
+        direct_calls,
+        inlineable_callsites: call_graph
+            .inlineable_callsites_by_caller
+            .get(&func.name)
+            .copied()
+            .unwrap_or(0),
+        closure_calls,
+        call_density_per_1000_stmts: call_graph
+            .functions
+            .get(&func.name)
+            .map(|info| info.call_density_per_1000_stmts)
+            .unwrap_or(0),
+        helper_shape: call_graph
+            .functions
+            .get(&func.name)
+            .map(|info| info.helper_shape.to_string())
+            .unwrap_or_else(|| "unknown".to_string()),
+        call_eligible: call_graph
+            .functions
+            .get(&func.name)
+            .map(|info| info.eligibility.eligible)
+            .unwrap_or(false),
+        call_excluded_reason: call_graph
+            .functions
+            .get(&func.name)
+            .and_then(|info| info.eligibility.excluded_reason)
+            .map(str::to_string),
         loop_headers: back_edge_targets.len(),
         back_edges,
         runtime_calls,
+        arc_runtime_calls,
+        allocation_runtime_calls,
+        task_runtime_calls,
+        task_slot_gets,
+        task_slot_sets,
+        async_resume_blocks: if func.is_async_resume {
+            func.blocks.len()
+        } else {
+            0
+        },
+        await_sites,
+        state_tests,
+        ownership_non_escaping: ownership.non_escaping,
+        ownership_consumed: ownership.consumed,
+        ownership_borrowed: ownership.borrowed,
+        ownership_maybe_escaping: ownership.maybe_escaping,
+        ownership_handoff_candidates: ownership.handoff_candidates,
         iterator_runtime_calls,
         range_runtime_calls,
         induction_var_candidates: induction_candidates.len(),
         runtime_calls_by_callee,
+        runtime_calls_by_effect,
     }
 }
 
@@ -294,6 +461,66 @@ fn note_back_edge(
 
 fn is_iterator_runtime_call(func: &str) -> bool {
     func.starts_with("talqor_iter_")
+}
+
+fn is_allocation_heavy_runtime_call(func: &str) -> bool {
+    matches!(
+        func,
+        "talqor_str_lit"
+            | "talqor_str_from_bool"
+            | "talqor_str_upper"
+            | "talqor_str_lower"
+            | "talqor_str_trim"
+            | "talqor_str_replace"
+            | "talqor_str_split"
+            | "talqor_json_loads_object"
+            | "talqor_json_loads_array"
+            | "talqor_json_dumps_dict"
+            | "talqor_json_dumps_list"
+    )
+}
+
+fn is_task_slot_get(func: &str) -> bool {
+    matches!(
+        func,
+        "talqor_task_get_local_i64" | "talqor_task_get_local_f64"
+    )
+}
+
+fn is_task_slot_set(func: &str) -> bool {
+    matches!(
+        func,
+        "talqor_task_set_local_i64" | "talqor_task_set_local_f64"
+    )
+}
+
+fn is_await_state_set(func: &str, args: &[MirOperand]) -> bool {
+    func == "talqor_task_set_state"
+        && matches!(args, [_, MirOperand::ConstInt(state)] if *state > 0)
+}
+
+fn is_async_state_test(
+    left: &MirOperand,
+    right: &MirOperand,
+    state_locals: &BTreeSet<u32>,
+) -> bool {
+    matches!(
+        (left, right),
+        (MirOperand::Local(local), MirOperand::ConstInt(_))
+            | (MirOperand::ConstInt(_), MirOperand::Local(local))
+            if state_locals.contains(local)
+    )
+}
+
+fn runtime_effect_label(effect: RuntimeEffect) -> &'static str {
+    match effect {
+        RuntimeEffect::Pure => "pure",
+        RuntimeEffect::ReadOnly => "read_only",
+        RuntimeEffect::AllocOnly => "alloc_only",
+        RuntimeEffect::RetainRelease => "retain_release",
+        RuntimeEffect::MayRaise => "may_raise",
+        RuntimeEffect::Impure => "impure",
+    }
 }
 
 fn dump_module(title: &str, module: &MirModule) {

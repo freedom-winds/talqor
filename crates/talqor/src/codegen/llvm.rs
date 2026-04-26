@@ -153,6 +153,7 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
             ("talqor_obj_clone", &[RtTy::I64], Some(RtTy::I64)),
             // List operations
             ("talqor_list_new", &[], Some(RtTy::I64)),
+            ("talqor_list_with_capacity", &[RtTy::I64], Some(RtTy::I64)),
             ("talqor_list_push", &[RtTy::I64, RtTy::I64, RtTy::I64], None),
             ("talqor_list_push_f64", &[RtTy::I64, RtTy::F64], None),
             ("talqor_list_len", &[RtTy::I64], Some(RtTy::I64)),
@@ -631,6 +632,53 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                 Some(RtTy::I64),
             ),
             ("talqor_tensor_device_of", &[RtTy::I64], Some(RtTy::I64)),
+            // Async task runtime
+            (
+                "talqor_task_new",
+                &[RtTy::I64, RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            ("talqor_task_get_state", &[RtTy::I64], Some(RtTy::I64)),
+            ("talqor_task_set_state", &[RtTy::I64, RtTy::I64], None),
+            (
+                "talqor_task_set_local_i64",
+                &[RtTy::I64, RtTy::I64, RtTy::I64],
+                None,
+            ),
+            (
+                "talqor_task_get_local_i64",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_task_set_local_f64",
+                &[RtTy::I64, RtTy::I64, RtTy::F64],
+                None,
+            ),
+            (
+                "talqor_task_get_local_f64",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::F64),
+            ),
+            ("talqor_task_set_awaiting", &[RtTy::I64, RtTy::I64], None),
+            ("talqor_task_get_awaiting", &[RtTy::I64], Some(RtTy::I64)),
+            ("talqor_task_propagate_error", &[RtTy::I64], None),
+            (
+                "talqor_task_await_result",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_task_set_result_i64",
+                &[RtTy::I64, RtTy::I64, RtTy::I64],
+                None,
+            ),
+            ("talqor_task_set_result_f64", &[RtTy::I64, RtTy::F64], None),
+            ("talqor_task_get_result_i64", &[RtTy::I64], Some(RtTy::I64)),
+            ("talqor_task_get_result_f64", &[RtTy::I64], Some(RtTy::F64)),
+            ("talqor_task_get_status", &[RtTy::I64], Some(RtTy::I64)),
+            ("talqor_task_poll", &[RtTy::I64], Some(RtTy::I64)),
+            ("talqor_task_run", &[RtTy::I64], Some(RtTy::I64)),
             ("talqor_brook_new", &[RtTy::I64], Some(RtTy::I64)),
             (
                 "talqor_brook_text",
@@ -1705,6 +1753,22 @@ fn clang_args_for_object_emission(
         args.push("-ffast-math".to_string());
     }
 
+    if let Some(flag) = options.lto.clang_flag() {
+        args.push(flag.to_string());
+    }
+
+    if let Some(path) = &options.pgo_generate {
+        if path.is_empty() {
+            args.push("-fprofile-generate".to_string());
+        } else {
+            args.push(format!("-fprofile-generate={}", path));
+        }
+    }
+
+    if let Some(path) = &options.pgo_use {
+        args.push(format!("-fprofile-use={}", path));
+    }
+
     args.push("-o".to_string());
     args.push(output.display().to_string());
     args
@@ -1714,7 +1778,7 @@ fn clang_args_for_object_emission(
 mod tests {
     use std::path::Path;
 
-    use crate::{LlvmCodegenOptions, LlvmCpuTarget, LlvmOptLevel};
+    use crate::{LlvmCodegenOptions, LlvmCpuTarget, LlvmLtoMode, LlvmOptLevel};
 
     use super::clang_args_for_object_emission;
 
@@ -1739,6 +1803,7 @@ mod tests {
                 opt_level: LlvmOptLevel::O3,
                 cpu: LlvmCpuTarget::Native,
                 fast_math: true,
+                ..LlvmCodegenOptions::default()
             },
         );
         assert!(args.contains(&"-O3".to_string()));
@@ -1756,8 +1821,41 @@ mod tests {
                 opt_level: LlvmOptLevel::O3,
                 cpu: LlvmCpuTarget::Named("x86-64-v3".to_string()),
                 fast_math: false,
+                ..LlvmCodegenOptions::default()
             },
         );
         assert!(args.contains(&"-mcpu=x86-64-v3".to_string()));
+    }
+
+    #[test]
+    fn llvm_clang_args_support_lto_and_pgo_controls() {
+        let args = clang_args_for_object_emission(
+            Path::new("input.ll"),
+            Path::new("out.o"),
+            &LlvmCodegenOptions {
+                opt_level: LlvmOptLevel::O3,
+                cpu: LlvmCpuTarget::Native,
+                lto: LlvmLtoMode::Thin,
+                pgo_generate: Some("target/profiles/%m.profraw".to_string()),
+                pgo_use: Some("target/profiles/merged.profdata".to_string()),
+                ..LlvmCodegenOptions::default()
+            },
+        );
+        assert!(args.contains(&"-flto=thin".to_string()));
+        assert!(args.contains(&"-fprofile-generate=target/profiles/%m.profraw".to_string()));
+        assert!(args.contains(&"-fprofile-use=target/profiles/merged.profdata".to_string()));
+    }
+
+    #[test]
+    fn llvm_clang_args_support_fat_lto() {
+        let args = clang_args_for_object_emission(
+            Path::new("input.ll"),
+            Path::new("out.o"),
+            &LlvmCodegenOptions {
+                lto: LlvmLtoMode::Fat,
+                ..LlvmCodegenOptions::default()
+            },
+        );
+        assert!(args.contains(&"-flto".to_string()));
     }
 }

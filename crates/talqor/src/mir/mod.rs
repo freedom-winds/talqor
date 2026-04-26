@@ -2032,9 +2032,9 @@ impl MirBuilder {
                 self.emit(MirStmt::Assign(
                     tmp,
                     MirRValue::RuntimeCall {
-                        func: "talqor_list_new".to_string(),
-                        args: vec![],
-                        arg_types: vec![],
+                        func: "talqor_list_with_capacity".to_string(),
+                        args: vec![MirOperand::ConstInt(elements.len() as i64)],
+                        arg_types: vec![TyKind::Int64],
                         ret_ty: TyKind::Int64,
                     },
                 ));
@@ -3185,6 +3185,35 @@ mod tests {
         assert!(
             has_prealloc,
             "vector literal did not lower to vec_with_capacity"
+        );
+    }
+
+    #[test]
+    fn list_literal_preallocates_capacity_in_mir() {
+        let mir = source_to_mir("let xs = [1, 2, 3];");
+        let main = main_function(&mir);
+        let has_prealloc = main.blocks.iter().any(|block| {
+            block.stmts.iter().any(|stmt| {
+                matches!(
+                    stmt,
+                    MirStmt::Assign(
+                        _,
+                        MirRValue::RuntimeCall {
+                            func,
+                            args,
+                            arg_types,
+                            ..
+                        }
+                    ) if func == "talqor_list_with_capacity"
+                        && args.as_slice() == [MirOperand::ConstInt(3)]
+                        && arg_types.as_slice() == [TyKind::Int64]
+                )
+            })
+        });
+
+        assert!(
+            has_prealloc,
+            "list literal did not lower to list_with_capacity"
         );
     }
 }
