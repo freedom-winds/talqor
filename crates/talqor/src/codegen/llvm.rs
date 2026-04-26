@@ -245,6 +245,62 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
             ("talqor_vec_get", &[RtTy::I64, RtTy::I64], Some(RtTy::F64)),
             ("talqor_vec_set", &[RtTy::I64, RtTy::I64, RtTy::F64], None),
             ("talqor_vec_len", &[RtTy::I64], Some(RtTy::I64)),
+            // v1.4 runtime intrinsic fallbacks
+            (
+                "talqor_intrinsic_list_len_known",
+                &[RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_intrinsic_list_push_reserved",
+                &[RtTy::I64, RtTy::I64, RtTy::I64],
+                None,
+            ),
+            (
+                "talqor_intrinsic_list_iter_next_fast",
+                &[RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_intrinsic_vector_len_known",
+                &[RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_intrinsic_vector_get_unchecked_guarded",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::F64),
+            ),
+            (
+                "talqor_intrinsic_string_builder_new",
+                &[RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_intrinsic_string_builder_append_literal",
+                &[RtTy::I64, RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_intrinsic_string_builder_append_value",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_intrinsic_string_builder_finish",
+                &[RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_intrinsic_task_ready_value",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_intrinsic_task_await_ready_fast",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
             // Closure operations
             (
                 "talqor_closure_new",

@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 pub mod ast;
 pub mod codegen;
 pub mod common;
@@ -113,11 +115,18 @@ pub enum MirStatsOutput {
     Json,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeCountersOutput {
+    None,
+    Json,
+}
+
 #[derive(Debug, Clone)]
 pub struct CompilationOptions {
     pub optimize: OptimizeOptions,
     pub print_timings: bool,
     pub mir_stats: MirStatsOutput,
+    pub runtime_counters: RuntimeCountersOutput,
     pub llvm: LlvmCodegenOptions,
 }
 
@@ -127,6 +136,7 @@ impl CompilationOptions {
             optimize: OptimizeOptions::new(OptLevel::O1),
             print_timings: false,
             mir_stats: MirStatsOutput::None,
+            runtime_counters: RuntimeCountersOutput::None,
             llvm: LlvmCodegenOptions::default(),
         }
     }
@@ -136,6 +146,7 @@ impl CompilationOptions {
             optimize: OptimizeOptions::new(OptLevel::O2),
             print_timings: false,
             mir_stats: MirStatsOutput::None,
+            runtime_counters: RuntimeCountersOutput::None,
             llvm: LlvmCodegenOptions::default(),
         }
     }
@@ -328,6 +339,7 @@ fn run_source_with_path_and_context(
 ) -> Result<(), String> {
     let print_timings = options.print_timings;
     let mir_stats = options.mir_stats;
+    let runtime_counters = options.runtime_counters;
     let (mir_module, report) = lower_source_to_mir(source, file_path, module_context, options)?;
     if print_timings {
         report.print_timings();
@@ -335,7 +347,17 @@ fn run_source_with_path_and_context(
     report.print_mir_stats(mir_stats);
 
     let mut jit = codegen::JitCompiler::new()?;
-    jit.compile_and_run(&mir_module)?;
+    let collect_runtime_counters = matches!(runtime_counters, RuntimeCountersOutput::Json);
+    if collect_runtime_counters {
+        runtime::runtime_counters_reset();
+        runtime::runtime_counters_set_enabled(true);
+    }
+    let run_result = jit.compile_and_run(&mir_module);
+    if collect_runtime_counters {
+        runtime::runtime_counters_set_enabled(false);
+        eprintln!("RUNTIME_COUNTERS_JSON {}", runtime::runtime_counters_json());
+    }
+    run_result?;
 
     Ok(())
 }
@@ -527,7 +549,7 @@ fn render_module_diagnostics(diag: &ModuleDiagnostics) -> String {
     let totals = diag.totals;
     let mut out = String::new();
     out.push_str(&format!(
-        "module: functions {} | locals {} | blocks {} | stmts {} | calls {} | inline-sites {} | closure-calls {} | loops {} | back-edges {} | rtcalls {} | arc-rtcalls {} | alloc-rtcalls {} | task-rtcalls {} | task-slot-get/set {}/{} | async-resume-blocks {} | await-sites {} | state-tests {} | ownership non/consumed/borrowed/escape {}/{}/{}/{} | handoffs {} | iter-rtcalls {} | range-rtcalls {} | induction-candidates {}\n",
+        "module: functions {} | locals {} | blocks {} | stmts {} | calls {} | inline-sites {} | closure-calls {} | loops {} | back-edges {} | rtcalls {} | intrinsics {} | arc-rtcalls {} | alloc-rtcalls {} | task-rtcalls {} | task-slot-get/set {}/{} | async-resume-blocks {} | await-sites {} | state-tests {} | ownership non/consumed/borrowed/escape {}/{}/{}/{} | handoffs {} | iter-rtcalls {} | range-rtcalls {} | induction-candidates {} | shapes list/vector/string/builder/object/task/unknown {}/{}/{}/{}/{}/{}/{} invalidations {}\n",
         totals.functions,
         totals.locals,
         totals.blocks,
@@ -538,6 +560,7 @@ fn render_module_diagnostics(diag: &ModuleDiagnostics) -> String {
         totals.loop_headers,
         totals.back_edges,
         totals.runtime_calls,
+        totals.runtime_intrinsic_calls,
         totals.arc_runtime_calls,
         totals.allocation_runtime_calls,
         totals.task_runtime_calls,
@@ -554,6 +577,14 @@ fn render_module_diagnostics(diag: &ModuleDiagnostics) -> String {
         totals.iterator_runtime_calls,
         totals.range_runtime_calls,
         totals.induction_var_candidates,
+        totals.shape_known_lists,
+        totals.shape_fixed_vectors,
+        totals.shape_strings,
+        totals.shape_string_builder_candidates,
+        totals.shape_short_lived_objects,
+        totals.shape_tasks,
+        totals.shape_unknown,
+        totals.shape_invalidations,
     ));
 
     for func in &diag.functions {
@@ -564,7 +595,7 @@ fn render_module_diagnostics(diag: &ModuleDiagnostics) -> String {
             survivors.join(", ")
         };
         out.push_str(&format!(
-            "  fn {}: locals {} | blocks {} | stmts {} | calls {} | inline-sites {} | call-density/1k {} | helper {} | eligible {}{} | loops {} | back-edges {} | rtcalls {} | arc {} | alloc {} | task {} | task-slot-get/set {}/{} | async-blocks {} | await-sites {} | state-tests {} | ownership {}/{}/{}/{} | handoffs {} | iter {} | range {} | induction {} | survivors {}\n",
+            "  fn {}: locals {} | blocks {} | stmts {} | calls {} | inline-sites {} | call-density/1k {} | helper {} | eligible {}{} | loops {} | back-edges {} | rtcalls {} | intrinsics {} | arc {} | alloc {} | task {} | task-slot-get/set {}/{} | async-blocks {} | await-sites {} | state-tests {} | ownership {}/{}/{}/{} | handoffs {} | iter {} | range {} | induction {} | shapes {}/{}/{}/{}/{}/{}/{} invalid {} | survivors {}\n",
             func.name,
             func.locals,
             func.blocks,
@@ -581,6 +612,7 @@ fn render_module_diagnostics(diag: &ModuleDiagnostics) -> String {
             func.loop_headers,
             func.back_edges,
             func.runtime_calls,
+            func.runtime_intrinsic_calls,
             func.arc_runtime_calls,
             func.allocation_runtime_calls,
             func.task_runtime_calls,
@@ -597,6 +629,14 @@ fn render_module_diagnostics(diag: &ModuleDiagnostics) -> String {
             func.iterator_runtime_calls,
             func.range_runtime_calls,
             func.induction_var_candidates,
+            func.shape_known_lists,
+            func.shape_fixed_vectors,
+            func.shape_strings,
+            func.shape_string_builder_candidates,
+            func.shape_short_lived_objects,
+            func.shape_tasks,
+            func.shape_unknown,
+            func.shape_invalidations,
             survivor_label,
         ));
     }
@@ -636,6 +676,7 @@ fn module_stats_json(stats: mir::opt::ModuleStats) -> serde_json::Value {
         "loop_headers": stats.loop_headers,
         "back_edges": stats.back_edges,
         "runtime_calls": stats.runtime_calls,
+        "runtime_intrinsic_calls": stats.runtime_intrinsic_calls,
         "arc_runtime_calls": stats.arc_runtime_calls,
         "allocation_runtime_calls": stats.allocation_runtime_calls,
         "task_runtime_calls": stats.task_runtime_calls,
@@ -652,6 +693,14 @@ fn module_stats_json(stats: mir::opt::ModuleStats) -> serde_json::Value {
         "iterator_runtime_calls": stats.iterator_runtime_calls,
         "range_runtime_calls": stats.range_runtime_calls,
         "induction_var_candidates": stats.induction_var_candidates,
+        "shape_known_lists": stats.shape_known_lists,
+        "shape_fixed_vectors": stats.shape_fixed_vectors,
+        "shape_strings": stats.shape_strings,
+        "shape_string_builder_candidates": stats.shape_string_builder_candidates,
+        "shape_short_lived_objects": stats.shape_short_lived_objects,
+        "shape_tasks": stats.shape_tasks,
+        "shape_unknown": stats.shape_unknown,
+        "shape_invalidations": stats.shape_invalidations,
     })
 }
 
@@ -671,6 +720,7 @@ fn function_stats_json(stats: &FunctionStats) -> serde_json::Value {
         "loop_headers": stats.loop_headers,
         "back_edges": stats.back_edges,
         "runtime_calls": stats.runtime_calls,
+        "runtime_intrinsic_calls": stats.runtime_intrinsic_calls,
         "arc_runtime_calls": stats.arc_runtime_calls,
         "allocation_runtime_calls": stats.allocation_runtime_calls,
         "task_runtime_calls": stats.task_runtime_calls,
@@ -687,6 +737,15 @@ fn function_stats_json(stats: &FunctionStats) -> serde_json::Value {
         "iterator_runtime_calls": stats.iterator_runtime_calls,
         "range_runtime_calls": stats.range_runtime_calls,
         "induction_var_candidates": stats.induction_var_candidates,
+        "shape_known_lists": stats.shape_known_lists,
+        "shape_fixed_vectors": stats.shape_fixed_vectors,
+        "shape_strings": stats.shape_strings,
+        "shape_string_builder_candidates": stats.shape_string_builder_candidates,
+        "shape_short_lived_objects": stats.shape_short_lived_objects,
+        "shape_tasks": stats.shape_tasks,
+        "shape_unknown": stats.shape_unknown,
+        "shape_invalidations": stats.shape_invalidations,
+        "shape_diagnostics": stats.shape_diagnostics,
         "runtime_calls_by_callee": stats.runtime_calls_by_callee,
         "runtime_calls_by_effect": stats.runtime_calls_by_effect,
     })

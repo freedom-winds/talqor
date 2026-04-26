@@ -1,0 +1,413 @@
+use std::collections::BTreeMap;
+
+use crate::hir::TyKind;
+use crate::mir::{LocalId, MirFunction, MirOperand, MirRValue, MirStmt};
+
+use super::effect::{classify_runtime_call, RuntimeEffect};
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RuntimeShape {
+    KnownList { element_tag: Option<i64> },
+    FixedVector,
+    String,
+    StringBuilderCandidate,
+    ShortLivedObject,
+    Iterator,
+    Task,
+    Unknown,
+}
+
+impl RuntimeShape {
+    pub const fn label(&self) -> &'static str {
+        match self {
+            Self::KnownList { .. } => "known_list",
+            Self::FixedVector => "fixed_vector",
+            Self::String => "string",
+            Self::StringBuilderCandidate => "string_builder_candidate",
+            Self::ShortLivedObject => "short_lived_object",
+            Self::Iterator => "iterator",
+            Self::Task => "task",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub const fn is_known(&self) -> bool {
+        !matches!(self, Self::Unknown)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShapeCounts {
+    pub known_lists: usize,
+    pub fixed_vectors: usize,
+    pub strings: usize,
+    pub string_builder_candidates: usize,
+    pub short_lived_objects: usize,
+    pub iterators: usize,
+    pub tasks: usize,
+    pub unknown: usize,
+    pub invalidations: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShapeDiagnostic {
+    pub local: LocalId,
+    pub shape: RuntimeShape,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShapeAnalysis {
+    pub local_shapes: BTreeMap<LocalId, RuntimeShape>,
+    pub diagnostics: Vec<ShapeDiagnostic>,
+    pub counts: ShapeCounts,
+}
+
+pub fn analyze_shapes(func: &MirFunction) -> ShapeAnalysis {
+    let mut analysis = ShapeAnalysis::default();
+
+    for local in &func.locals {
+        if let Some(shape) = shape_from_ty(local.ty) {
+            record_shape(
+                &mut analysis,
+                local.id,
+                shape,
+                format!("local type {:?}", local.ty),
+            );
+        }
+    }
+
+    for block in &func.blocks {
+        for stmt in &block.stmts {
+            let MirStmt::Assign(dst, rvalue) = stmt;
+            if let Some(shape) = infer_rvalue_shape(rvalue, &analysis) {
+                record_shape(
+                    &mut analysis,
+                    *dst,
+                    shape,
+                    shape_reason_for_rvalue(rvalue).to_string(),
+                );
+            }
+
+            if let MirRValue::RuntimeCall { func, .. } = rvalue {
+                if is_shape_barrier_runtime_call(func) {
+                    invalidate_known_shapes(
+                        &mut analysis,
+                        format!("invalidated by shape barrier runtime call {}", func),
+                    );
+                }
+            }
+        }
+    }
+
+    analysis.counts = count_shapes(&analysis.local_shapes, analysis.counts.invalidations);
+    analysis
+}
+
+pub fn operand_shape<'a>(
+    analysis: &'a ShapeAnalysis,
+    operand: &MirOperand,
+) -> Option<&'a RuntimeShape> {
+    match operand {
+        MirOperand::Local(local) => analysis.local_shapes.get(local),
+        MirOperand::ConstInt(_) | MirOperand::ConstFloat(_) | MirOperand::ConstBool(_) => None,
+    }
+}
+
+pub fn operand_has_shape(analysis: &ShapeAnalysis, operand: &MirOperand, expected: TyKind) -> bool {
+    match expected {
+        TyKind::List => matches!(
+            operand_shape(analysis, operand),
+            Some(RuntimeShape::KnownList { .. })
+        ),
+        TyKind::Vector => matches!(
+            operand_shape(analysis, operand),
+            Some(RuntimeShape::FixedVector)
+        ),
+        TyKind::String => matches!(
+            operand_shape(analysis, operand),
+            Some(RuntimeShape::String | RuntimeShape::StringBuilderCandidate)
+        ),
+        TyKind::Object => matches!(
+            operand_shape(analysis, operand),
+            Some(RuntimeShape::ShortLivedObject)
+        ),
+        TyKind::Iterator => matches!(
+            operand_shape(analysis, operand),
+            Some(RuntimeShape::Iterator)
+        ),
+        TyKind::Task => matches!(operand_shape(analysis, operand), Some(RuntimeShape::Task)),
+        _ => true,
+    }
+}
+
+fn shape_from_ty(ty: TyKind) -> Option<RuntimeShape> {
+    match ty {
+        TyKind::List => Some(RuntimeShape::KnownList { element_tag: None }),
+        TyKind::Vector => Some(RuntimeShape::FixedVector),
+        TyKind::String => Some(RuntimeShape::String),
+        TyKind::Iterator => Some(RuntimeShape::Iterator),
+        TyKind::Task => Some(RuntimeShape::Task),
+        _ => None,
+    }
+}
+
+fn infer_rvalue_shape(rvalue: &MirRValue, analysis: &ShapeAnalysis) -> Option<RuntimeShape> {
+    match rvalue {
+        MirRValue::Use(MirOperand::Local(local)) => analysis.local_shapes.get(local).cloned(),
+        MirRValue::Use(_) => None,
+        MirRValue::StringLit(_)
+        | MirRValue::StrFromInt(_)
+        | MirRValue::StrFromFloat(_)
+        | MirRValue::StrConcat(_, _) => Some(RuntimeShape::String),
+        MirRValue::RuntimeCall { func, args, .. } => runtime_call_shape(func, args),
+        MirRValue::Call { .. }
+        | MirRValue::ClosureCall { .. }
+        | MirRValue::FuncAddr(_)
+        | MirRValue::BinaryOp(_, _, _, _)
+        | MirRValue::UnaryOp(_, _, _)
+        | MirRValue::PrintInt(_)
+        | MirRValue::PrintFloat(_)
+        | MirRValue::PrintBool(_)
+        | MirRValue::PrintStr(_)
+        | MirRValue::PowInt(_, _)
+        | MirRValue::PowFloat(_, _) => None,
+    }
+}
+
+fn runtime_call_shape(func: &str, _args: &[MirOperand]) -> Option<RuntimeShape> {
+    match func {
+        "talqor_list_new" | "talqor_list_with_capacity" | "talqor_list_slice" => {
+            Some(RuntimeShape::KnownList { element_tag: None })
+        }
+        "talqor_vec_new"
+        | "talqor_vec_with_capacity"
+        | "talqor_vec_from_list"
+        | "talqor_vec_add"
+        | "talqor_vec_sub"
+        | "talqor_vec_scale" => Some(RuntimeShape::FixedVector),
+        "talqor_str_from_int"
+        | "talqor_str_from_float"
+        | "talqor_str_from_bool"
+        | "talqor_str_concat"
+        | "talqor_str_lit"
+        | "talqor_str_upper"
+        | "talqor_str_lower"
+        | "talqor_str_trim"
+        | "talqor_str_replace" => Some(RuntimeShape::String),
+        "talqor_intrinsic_string_builder_new"
+        | "talqor_intrinsic_string_builder_append_literal"
+        | "talqor_intrinsic_string_builder_append_value"
+        | "talqor_intrinsic_string_builder_finish" => Some(RuntimeShape::StringBuilderCandidate),
+        "talqor_obj_new" | "talqor_struct_new" => Some(RuntimeShape::ShortLivedObject),
+        "talqor_iter_from_list" | "talqor_iter_from_range" | "talqor_iter_end" => {
+            Some(RuntimeShape::Iterator)
+        }
+        "talqor_task_new"
+        | "talqor_timer_new"
+        | "talqor_io_read_line_async"
+        | "talqor_intrinsic_task_ready_value" => Some(RuntimeShape::Task),
+        _ => None,
+    }
+}
+
+fn shape_reason_for_rvalue(rvalue: &MirRValue) -> &'static str {
+    match rvalue {
+        MirRValue::Use(_) => "propagated through assignment",
+        MirRValue::StringLit(_) => "string literal",
+        MirRValue::StrFromInt(_) | MirRValue::StrFromFloat(_) | MirRValue::StrConcat(_, _) => {
+            "string operation"
+        }
+        MirRValue::RuntimeCall { .. } => "runtime shape summary",
+        _ => "no shape summary",
+    }
+}
+
+fn record_shape(analysis: &mut ShapeAnalysis, local: LocalId, shape: RuntimeShape, reason: String) {
+    match analysis.local_shapes.get(&local).cloned() {
+        Some(existing) if existing != shape && existing.is_known() && shape.is_known() => {
+            analysis.local_shapes.insert(local, RuntimeShape::Unknown);
+            analysis.counts.invalidations += 1;
+            analysis.diagnostics.push(ShapeDiagnostic {
+                local,
+                shape: RuntimeShape::Unknown,
+                reason: format!(
+                    "invalidated conflicting shapes {} vs {} ({})",
+                    existing.label(),
+                    shape.label(),
+                    reason
+                ),
+            });
+        }
+        Some(existing) if existing == shape => {}
+        _ => {
+            analysis.local_shapes.insert(local, shape.clone());
+            analysis.diagnostics.push(ShapeDiagnostic {
+                local,
+                shape,
+                reason,
+            });
+        }
+    }
+}
+
+fn invalidate_known_shapes(analysis: &mut ShapeAnalysis, reason: String) {
+    let locals = analysis
+        .local_shapes
+        .iter()
+        .filter_map(|(local, shape)| shape.is_known().then_some(*local))
+        .collect::<Vec<_>>();
+
+    for local in locals {
+        analysis.local_shapes.insert(local, RuntimeShape::Unknown);
+        analysis.counts.invalidations += 1;
+        analysis.diagnostics.push(ShapeDiagnostic {
+            local,
+            shape: RuntimeShape::Unknown,
+            reason: reason.clone(),
+        });
+    }
+}
+
+fn is_shape_barrier_runtime_call(func: &str) -> bool {
+    if func.starts_with("talqor_py_") || func.starts_with("talqor_io_") {
+        return true;
+    }
+    if func.starts_with("talqor_list_")
+        || func.starts_with("talqor_vec_")
+        || func.starts_with("talqor_str_")
+        || func.starts_with("talqor_iter_")
+        || func == "talqor_append"
+        || func == "talqor_len"
+    {
+        return false;
+    }
+    classify_runtime_call(func) == RuntimeEffect::Impure
+        && !func.starts_with("talqor_print_")
+        && !func.starts_with("talqor_write_")
+        && !func.starts_with("talqor_task_")
+        && !func.starts_with("talqor_timer_")
+        && !func.starts_with("talqor_intrinsic_")
+}
+
+fn count_shapes(
+    local_shapes: &BTreeMap<LocalId, RuntimeShape>,
+    invalidations: usize,
+) -> ShapeCounts {
+    let mut counts = ShapeCounts {
+        invalidations,
+        ..ShapeCounts::default()
+    };
+    for shape in local_shapes.values() {
+        match shape {
+            RuntimeShape::KnownList { .. } => counts.known_lists += 1,
+            RuntimeShape::FixedVector => counts.fixed_vectors += 1,
+            RuntimeShape::String => counts.strings += 1,
+            RuntimeShape::StringBuilderCandidate => counts.string_builder_candidates += 1,
+            RuntimeShape::ShortLivedObject => counts.short_lived_objects += 1,
+            RuntimeShape::Iterator => counts.iterators += 1,
+            RuntimeShape::Task => counts.tasks += 1,
+            RuntimeShape::Unknown => counts.unknown += 1,
+        }
+    }
+    counts
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use crate::hir::TyKind;
+    use crate::mir::{MirBlock, MirFuncSig, MirFunction, MirLocal, MirTerminator};
+
+    use super::*;
+
+    fn shape_test_function(stmts: Vec<MirStmt>) -> MirFunction {
+        MirFunction {
+            name: "shape_test".to_string(),
+            sig: MirFuncSig {
+                params: vec![],
+                return_ty: TyKind::Void,
+            },
+            locals: vec![
+                MirLocal {
+                    id: 0,
+                    name: "xs".to_string(),
+                    ty: TyKind::List,
+                },
+                MirLocal {
+                    id: 1,
+                    name: "ys".to_string(),
+                    ty: TyKind::Vector,
+                },
+                MirLocal {
+                    id: 2,
+                    name: "s".to_string(),
+                    ty: TyKind::String,
+                },
+            ],
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts,
+                terminator: Some(MirTerminator::ReturnVoid),
+            }],
+            is_closure_body: false,
+            is_async_resume: false,
+            moved_locals: HashSet::new(),
+        }
+    }
+
+    #[test]
+    fn classifies_runtime_container_shapes() {
+        let func = shape_test_function(vec![
+            MirStmt::Assign(
+                0,
+                MirRValue::RuntimeCall {
+                    func: "talqor_list_with_capacity".to_string(),
+                    args: vec![MirOperand::ConstInt(4)],
+                    arg_types: vec![TyKind::Int64],
+                    ret_ty: TyKind::List,
+                },
+            ),
+            MirStmt::Assign(
+                1,
+                MirRValue::RuntimeCall {
+                    func: "talqor_vec_with_capacity".to_string(),
+                    args: vec![MirOperand::ConstInt(4)],
+                    arg_types: vec![TyKind::Int64],
+                    ret_ty: TyKind::Vector,
+                },
+            ),
+            MirStmt::Assign(2, MirRValue::StringLit("talqor".to_string())),
+        ]);
+        let shapes = analyze_shapes(&func);
+        assert!(matches!(
+            shapes.local_shapes.get(&0),
+            Some(RuntimeShape::KnownList { .. })
+        ));
+        assert_eq!(
+            shapes.local_shapes.get(&1),
+            Some(&RuntimeShape::FixedVector)
+        );
+        assert_eq!(shapes.local_shapes.get(&2), Some(&RuntimeShape::String));
+    }
+
+    #[test]
+    fn invalidates_conflicting_assignments() {
+        let func = shape_test_function(vec![
+            MirStmt::Assign(2, MirRValue::StringLit("x".to_string())),
+            MirStmt::Assign(
+                2,
+                MirRValue::RuntimeCall {
+                    func: "talqor_vec_new".to_string(),
+                    args: vec![],
+                    arg_types: vec![],
+                    ret_ty: TyKind::Vector,
+                },
+            ),
+        ]);
+        let shapes = analyze_shapes(&func);
+        assert_eq!(shapes.local_shapes.get(&2), Some(&RuntimeShape::Unknown));
+        assert_eq!(shapes.counts.invalidations, 1);
+    }
+}

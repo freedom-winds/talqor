@@ -148,6 +148,38 @@ impl<M: Module> CraneliftCompiler<M> {
             ("talqor_vec_get", &[I64, I64], Some(F64)),
             ("talqor_vec_set", &[I64, I64, F64], None),
             ("talqor_vec_len", &[I64], Some(I64)),
+            // --- v1.4 runtime intrinsic fallbacks ---
+            ("talqor_intrinsic_list_len_known", &[I64], Some(I64)),
+            (
+                "talqor_intrinsic_list_push_reserved",
+                &[I64, I64, I64],
+                None,
+            ),
+            ("talqor_intrinsic_list_iter_next_fast", &[I64], Some(I64)),
+            ("talqor_intrinsic_vector_len_known", &[I64], Some(I64)),
+            (
+                "talqor_intrinsic_vector_get_unchecked_guarded",
+                &[I64, I64],
+                Some(F64),
+            ),
+            ("talqor_intrinsic_string_builder_new", &[I64], Some(I64)),
+            (
+                "talqor_intrinsic_string_builder_append_literal",
+                &[I64, I64, I64],
+                Some(I64),
+            ),
+            (
+                "talqor_intrinsic_string_builder_append_value",
+                &[I64, I64],
+                Some(I64),
+            ),
+            ("talqor_intrinsic_string_builder_finish", &[I64], Some(I64)),
+            ("talqor_intrinsic_task_ready_value", &[I64, I64], Some(I64)),
+            (
+                "talqor_intrinsic_task_await_ready_fast",
+                &[I64, I64],
+                Some(I64),
+            ),
             // --- Closure operations ---
             ("talqor_closure_new", &[I64, I64], Some(I64)),
             ("talqor_closure_get_func", &[I64], Some(I64)),
@@ -788,6 +820,52 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
     jit_builder.symbol("talqor_vec_get", runtime::talqor_vec_get as *const u8);
     jit_builder.symbol("talqor_vec_set", runtime::talqor_vec_set as *const u8);
     jit_builder.symbol("talqor_vec_len", runtime::talqor_vec_len as *const u8);
+
+    // v1.4 runtime intrinsic fallbacks
+    jit_builder.symbol(
+        "talqor_intrinsic_list_len_known",
+        runtime::talqor_intrinsic_list_len_known as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_intrinsic_list_push_reserved",
+        runtime::talqor_intrinsic_list_push_reserved as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_intrinsic_list_iter_next_fast",
+        runtime::talqor_intrinsic_list_iter_next_fast as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_intrinsic_vector_len_known",
+        runtime::talqor_intrinsic_vector_len_known as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_intrinsic_vector_get_unchecked_guarded",
+        runtime::talqor_intrinsic_vector_get_unchecked_guarded as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_intrinsic_string_builder_new",
+        runtime::talqor_intrinsic_string_builder_new as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_intrinsic_string_builder_append_literal",
+        runtime::talqor_intrinsic_string_builder_append_literal as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_intrinsic_string_builder_append_value",
+        runtime::talqor_intrinsic_string_builder_append_value as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_intrinsic_string_builder_finish",
+        runtime::talqor_intrinsic_string_builder_finish as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_intrinsic_task_ready_value",
+        runtime::talqor_intrinsic_task_ready_value as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_intrinsic_task_await_ready_fast",
+        runtime::talqor_intrinsic_task_await_ready_fast as *const u8,
+    );
 
     // Closure operations
     jit_builder.symbol(

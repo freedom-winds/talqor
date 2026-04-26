@@ -1,5 +1,8 @@
 use crate::mir::{MirBlock, MirFunction, MirModule, MirOperand, MirRValue, MirStmt, MirTerminator};
 
+use super::intrinsic::MirRuntimeIntrinsic;
+use super::shape::{analyze_shapes, operand_has_shape, ShapeAnalysis};
+
 pub fn verify_module(module: &MirModule) -> Result<(), String> {
     for func in &module.functions {
         verify_function(func)?;
@@ -24,6 +27,7 @@ pub fn verify_function(func: &MirFunction) -> Result<(), String> {
         }
     }
 
+    let shapes = analyze_shapes(func);
     for (block_idx, block) in func.blocks.iter().enumerate() {
         if block.id as usize != block_idx {
             return Err(format!(
@@ -38,13 +42,17 @@ pub fn verify_function(func: &MirFunction) -> Result<(), String> {
             ));
         }
 
-        verify_block(func, block)?;
+        verify_block(func, block, &shapes)?;
     }
 
     Ok(())
 }
 
-fn verify_block(func: &MirFunction, block: &MirBlock) -> Result<(), String> {
+fn verify_block(
+    func: &MirFunction,
+    block: &MirBlock,
+    shapes: &ShapeAnalysis,
+) -> Result<(), String> {
     for stmt in &block.stmts {
         match stmt {
             MirStmt::Assign(dst, rvalue) => {
@@ -54,7 +62,7 @@ fn verify_block(func: &MirFunction, block: &MirBlock) -> Result<(), String> {
                         func.name, block.id, dst
                     ));
                 }
-                verify_rvalue(func, block.id, rvalue)?;
+                verify_rvalue(func, block.id, rvalue, shapes)?;
             }
         }
     }
@@ -63,7 +71,12 @@ fn verify_block(func: &MirFunction, block: &MirBlock) -> Result<(), String> {
     verify_terminator(func, block.id, term)
 }
 
-fn verify_rvalue(func: &MirFunction, block_id: u32, rvalue: &MirRValue) -> Result<(), String> {
+fn verify_rvalue(
+    func: &MirFunction,
+    block_id: u32,
+    rvalue: &MirRValue,
+    shapes: &ShapeAnalysis,
+) -> Result<(), String> {
     match rvalue {
         MirRValue::Use(op)
         | MirRValue::PrintInt(op)
@@ -82,7 +95,10 @@ fn verify_rvalue(func: &MirFunction, block_id: u32, rvalue: &MirRValue) -> Resul
         MirRValue::UnaryOp(_, operand, _) => verify_operand(func, block_id, operand),
         MirRValue::Call { args, .. } => verify_operands(func, block_id, args),
         MirRValue::RuntimeCall {
-            args, arg_types, ..
+            func: callee,
+            args,
+            arg_types,
+            ret_ty,
         } => {
             if args.len() != arg_types.len() {
                 return Err(format!(
@@ -92,6 +108,39 @@ fn verify_rvalue(func: &MirFunction, block_id: u32, rvalue: &MirRValue) -> Resul
                     args.len(),
                     arg_types.len()
                 ));
+            }
+            if let Some(intrinsic) = MirRuntimeIntrinsic::from_runtime_name(callee) {
+                if arg_types.as_slice() != intrinsic.arg_types() {
+                    return Err(format!(
+                        "MIR verify '{}': block b{} intrinsic {} has arg types {:?}, expected {:?}",
+                        func.name,
+                        block_id,
+                        intrinsic.name(),
+                        arg_types,
+                        intrinsic.arg_types()
+                    ));
+                }
+                if *ret_ty != intrinsic.ret_ty() {
+                    return Err(format!(
+                        "MIR verify '{}': block b{} intrinsic {} returns {:?}, expected {:?}",
+                        func.name,
+                        block_id,
+                        intrinsic.name(),
+                        ret_ty,
+                        intrinsic.ret_ty()
+                    ));
+                }
+                for (arg, expected) in args.iter().zip(intrinsic.arg_types().iter()) {
+                    if !operand_has_shape(shapes, arg, *expected) {
+                        return Err(format!(
+                            "MIR verify '{}': block b{} intrinsic {} has invalid argument shape for {:?}",
+                            func.name,
+                            block_id,
+                            intrinsic.name(),
+                            expected
+                        ));
+                    }
+                }
             }
             verify_operands(func, block_id, args)
         }

@@ -139,9 +139,11 @@ Options for build:
   --timings                 Print MIR build/optimization timing counters
   --mir-stats               Print loop/runtime-call MIR statistics before and after optimization
   --mir-stats-json          Emit the same MIR statistics as one JSON line on stderr
+  --runtime-counters-json   Enable runtime counters for talqor run and emit one JSON line on stderr
   --no-scalar-ssa           Disable the O2 scalar SSA-style loop optimization track
   --no-inlining             Disable O2 helper inlining
   --no-ip-specialization    Disable O2 constant-argument specialization
+  --no-runtime-intrinsics   Disable v1.4 MIR runtime intrinsic recognition
   --llvm-opt=O2|O3          LLVM AOT optimization level (build + --backend=llvm only)
   --cpu=generic|native|...  LLVM AOT CPU target (build + --backend=llvm only)
   --fast-math               Enable LLVM/clang fast-math (build + --backend=llvm only)
@@ -174,7 +176,7 @@ fn cmd_run(args: &[String]) {
         }
         if arg.starts_with('-') {
             eprintln!("error: unknown run option '{}'", arg);
-            eprintln!("usage: talqor run <file.tq> [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings] [--mir-stats|--mir-stats-json] [--no-scalar-ssa] [--no-inlining] [--no-ip-specialization]");
+            eprintln!("usage: talqor run <file.tq> [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings] [--mir-stats|--mir-stats-json] [--runtime-counters-json] [--no-scalar-ssa] [--no-inlining] [--no-ip-specialization] [--no-runtime-intrinsics]");
             process::exit(1);
         }
         if input_path.is_some() {
@@ -186,7 +188,7 @@ fn cmd_run(args: &[String]) {
 
     let Some(input_path) = input_path else {
         eprintln!("error: no input file specified");
-        eprintln!("usage: talqor run <file.tq> [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings] [--mir-stats|--mir-stats-json] [--no-scalar-ssa] [--no-inlining] [--no-ip-specialization]");
+        eprintln!("usage: talqor run <file.tq> [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings] [--mir-stats|--mir-stats-json] [--runtime-counters-json] [--no-scalar-ssa] [--no-inlining] [--no-ip-specialization] [--no-runtime-intrinsics]");
         process::exit(1);
     };
 
@@ -402,7 +404,7 @@ fn cmd_build(args: &[String]) {
 }
 
 fn build_usage() -> &'static str {
-    "usage: talqor build <file.tq> [-o output] [--backend=cranelift|llvm] [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings] [--mir-stats|--mir-stats-json] [--no-scalar-ssa] [--no-inlining] [--no-ip-specialization] [--llvm-opt=O2|O3] [--cpu=generic|native|...] [--fast-math] [--lto|--thinlto] [--pgo-generate[=path]] [--pgo-use=<profdata>] [--build-report-json]"
+    "usage: talqor build <file.tq> [-o output] [--backend=cranelift|llvm] [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings] [--mir-stats|--mir-stats-json] [--no-scalar-ssa] [--no-inlining] [--no-ip-specialization] [--no-runtime-intrinsics] [--llvm-opt=O2|O3] [--cpu=generic|native|...] [--fast-math] [--lto|--thinlto] [--pgo-generate[=path]] [--pgo-use=<profdata>] [--build-report-json]"
 }
 
 fn llvm_build_label(backend: Backend, options: &talqor::CompilationOptions) -> String {
@@ -490,6 +492,10 @@ fn apply_compile_flag(arg: &str, options: &mut talqor::CompilationOptions) -> bo
             options.mir_stats = talqor::MirStatsOutput::Json;
             true
         }
+        "--runtime-counters-json" => {
+            options.runtime_counters = talqor::RuntimeCountersOutput::Json;
+            true
+        }
         "--no-scalar-ssa" => {
             options.optimize.enable_scalar_ssa = false;
             true
@@ -500,6 +506,10 @@ fn apply_compile_flag(arg: &str, options: &mut talqor::CompilationOptions) -> bo
         }
         "--no-ip-specialization" => {
             options.optimize.enable_ip_specialization = false;
+            true
+        }
+        "--no-runtime-intrinsics" => {
+            options.optimize.enable_runtime_intrinsics = false;
             true
         }
         "--fast-math" => {

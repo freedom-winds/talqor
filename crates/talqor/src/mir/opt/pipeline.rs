@@ -17,9 +17,13 @@ use super::const_prop::LocalConstCopyPropPass;
 use super::dce::DeadAssignElimPass;
 use super::effect::{classify_runtime_call, RuntimeEffect};
 use super::inline::InlineSmallLeafPass;
+use super::intrinsic::{
+    is_intrinsic_runtime_call, MirRuntimeIntrinsic, RuntimeIntrinsicRecognitionPass,
+};
 use super::ownership::analyze_ownership;
 use super::pass::{MirPass, OptLevel, OptimizeOptions, PassContext};
 use super::scalar_loop::ScalarSsaOptimizationPass;
+use super::shape::analyze_shapes;
 use super::specialize::ArgSpecializationPass;
 use super::verify::verify_module;
 
@@ -35,6 +39,7 @@ pub struct ModuleStats {
     pub loop_headers: usize,
     pub back_edges: usize,
     pub runtime_calls: usize,
+    pub runtime_intrinsic_calls: usize,
     pub arc_runtime_calls: usize,
     pub allocation_runtime_calls: usize,
     pub task_runtime_calls: usize,
@@ -51,6 +56,14 @@ pub struct ModuleStats {
     pub iterator_runtime_calls: usize,
     pub range_runtime_calls: usize,
     pub induction_var_candidates: usize,
+    pub shape_known_lists: usize,
+    pub shape_fixed_vectors: usize,
+    pub shape_strings: usize,
+    pub shape_string_builder_candidates: usize,
+    pub shape_short_lived_objects: usize,
+    pub shape_tasks: usize,
+    pub shape_unknown: usize,
+    pub shape_invalidations: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -69,6 +82,7 @@ pub struct FunctionStats {
     pub loop_headers: usize,
     pub back_edges: usize,
     pub runtime_calls: usize,
+    pub runtime_intrinsic_calls: usize,
     pub arc_runtime_calls: usize,
     pub allocation_runtime_calls: usize,
     pub task_runtime_calls: usize,
@@ -85,6 +99,15 @@ pub struct FunctionStats {
     pub iterator_runtime_calls: usize,
     pub range_runtime_calls: usize,
     pub induction_var_candidates: usize,
+    pub shape_known_lists: usize,
+    pub shape_fixed_vectors: usize,
+    pub shape_strings: usize,
+    pub shape_string_builder_candidates: usize,
+    pub shape_short_lived_objects: usize,
+    pub shape_tasks: usize,
+    pub shape_unknown: usize,
+    pub shape_invalidations: usize,
+    pub shape_diagnostics: Vec<String>,
     pub runtime_calls_by_callee: BTreeMap<String, usize>,
     pub runtime_calls_by_effect: BTreeMap<String, usize>,
 }
@@ -136,7 +159,8 @@ pub fn optimize_module(
     let mut ctx = PassContext::new(options.opt_level)
         .with_scalar_ssa(options.enable_scalar_ssa)
         .with_inlining(options.enable_inlining)
-        .with_ip_specialization(options.enable_ip_specialization);
+        .with_ip_specialization(options.enable_ip_specialization)
+        .with_runtime_intrinsics(options.enable_runtime_intrinsics);
     let pipeline = build_pipeline(options.opt_level);
 
     let total_start = Instant::now();
@@ -197,6 +221,7 @@ fn build_pipeline(level: OptLevel) -> Vec<Box<dyn MirPass>> {
             Box::<LocalConstCopyPropPass>::default(),
             Box::<DeadAssignElimPass>::default(),
             Box::<CfgSimplifyPass>::default(),
+            Box::<RuntimeIntrinsicRecognitionPass>::default(),
             Box::<ArcCleanupPass>::default(),
             Box::<AsyncSpillNarrowingPass>::default(),
             Box::<CompactLocalsPass>::default(),
@@ -206,6 +231,7 @@ fn build_pipeline(level: OptLevel) -> Vec<Box<dyn MirPass>> {
             Box::<LocalConstCopyPropPass>::default(),
             Box::<DeadAssignElimPass>::default(),
             Box::<CfgSimplifyPass>::default(),
+            Box::<RuntimeIntrinsicRecognitionPass>::default(),
             Box::<ArgSpecializationPass>::default(),
             Box::<LocalConstCopyPropPass>::default(),
             Box::<DeadAssignElimPass>::default(),
@@ -261,6 +287,15 @@ pub fn collect_diagnostics(module: &MirModule) -> ModuleDiagnostics {
         totals.iterator_runtime_calls += stats.iterator_runtime_calls;
         totals.range_runtime_calls += stats.range_runtime_calls;
         totals.induction_var_candidates += stats.induction_var_candidates;
+        totals.runtime_intrinsic_calls += stats.runtime_intrinsic_calls;
+        totals.shape_known_lists += stats.shape_known_lists;
+        totals.shape_fixed_vectors += stats.shape_fixed_vectors;
+        totals.shape_strings += stats.shape_strings;
+        totals.shape_string_builder_candidates += stats.shape_string_builder_candidates;
+        totals.shape_short_lived_objects += stats.shape_short_lived_objects;
+        totals.shape_tasks += stats.shape_tasks;
+        totals.shape_unknown += stats.shape_unknown;
+        totals.shape_invalidations += stats.shape_invalidations;
         functions.push(stats);
     }
 
@@ -275,6 +310,7 @@ fn analyze_function(func: &crate::mir::MirFunction, call_graph: &CallGraph) -> F
     let mut direct_calls = 0usize;
     let mut closure_calls = 0usize;
     let mut runtime_calls = 0usize;
+    let mut runtime_intrinsic_calls = 0usize;
     let mut arc_runtime_calls = 0usize;
     let mut allocation_runtime_calls = 0usize;
     let mut task_runtime_calls = 0usize;
@@ -305,6 +341,9 @@ fn analyze_function(func: &crate::mir::MirFunction, call_graph: &CallGraph) -> F
                     },
                 ) => {
                     runtime_calls += 1;
+                    if is_intrinsic_runtime_call(callee) {
+                        runtime_intrinsic_calls += 1;
+                    }
                     *runtime_calls_by_callee.entry(callee.clone()).or_insert(0) += 1;
                     let effect = classify_runtime_call(callee);
                     *runtime_calls_by_effect
@@ -386,6 +425,12 @@ fn analyze_function(func: &crate::mir::MirFunction, call_graph: &CallGraph) -> F
         .map(|info| info.local)
         .collect::<BTreeSet<_>>();
     let ownership = analyze_ownership(func);
+    let shapes = analyze_shapes(func);
+    let shape_diagnostics = shapes
+        .diagnostics
+        .iter()
+        .map(|diag| format!("%{} {}: {}", diag.local, diag.shape.label(), diag.reason))
+        .collect::<Vec<_>>();
 
     FunctionStats {
         name: func.name.clone(),
@@ -422,6 +467,7 @@ fn analyze_function(func: &crate::mir::MirFunction, call_graph: &CallGraph) -> F
         loop_headers: back_edge_targets.len(),
         back_edges,
         runtime_calls,
+        runtime_intrinsic_calls,
         arc_runtime_calls,
         allocation_runtime_calls,
         task_runtime_calls,
@@ -442,6 +488,15 @@ fn analyze_function(func: &crate::mir::MirFunction, call_graph: &CallGraph) -> F
         iterator_runtime_calls,
         range_runtime_calls,
         induction_var_candidates: induction_candidates.len(),
+        shape_known_lists: shapes.counts.known_lists,
+        shape_fixed_vectors: shapes.counts.fixed_vectors,
+        shape_strings: shapes.counts.strings,
+        shape_string_builder_candidates: shapes.counts.string_builder_candidates,
+        shape_short_lived_objects: shapes.counts.short_lived_objects,
+        shape_tasks: shapes.counts.tasks,
+        shape_unknown: shapes.counts.unknown,
+        shape_invalidations: shapes.counts.invalidations,
+        shape_diagnostics,
         runtime_calls_by_callee,
         runtime_calls_by_effect,
     }
@@ -590,12 +645,23 @@ fn render_rvalue(rvalue: &MirRValue) -> String {
         ),
         MirRValue::RuntimeCall {
             func, args, ret_ty, ..
-        } => format!(
-            "rtcall {}({}) -> {:?}",
-            func,
-            render_operand_list(args),
-            ret_ty
-        ),
+        } => {
+            if let Some(intrinsic) = MirRuntimeIntrinsic::from_runtime_name(func) {
+                format!(
+                    "intrinsic {}({}) -> {:?}",
+                    intrinsic.name(),
+                    render_operand_list(args),
+                    ret_ty
+                )
+            } else {
+                format!(
+                    "rtcall {}({}) -> {:?}",
+                    func,
+                    render_operand_list(args),
+                    ret_ty
+                )
+            }
+        }
         MirRValue::FuncAddr(name) => format!("func_addr {}", name),
         MirRValue::ClosureCall {
             closure,

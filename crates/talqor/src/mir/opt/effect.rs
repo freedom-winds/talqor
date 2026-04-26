@@ -2,6 +2,8 @@ use crate::runtime;
 
 use crate::mir::{MirOperand, MirRValue};
 
+use super::intrinsic::MirRuntimeIntrinsic;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuntimeEffect {
     Pure,
@@ -13,6 +15,10 @@ pub enum RuntimeEffect {
 }
 
 pub fn classify_runtime_call(func: &str) -> RuntimeEffect {
+    if let Some(intrinsic) = MirRuntimeIntrinsic::from_runtime_name(func) {
+        return intrinsic.effect();
+    }
+
     match func {
         "talqor_math_sqrt"
         | "talqor_math_sin"
@@ -63,7 +69,10 @@ pub fn classify_runtime_call(func: &str) -> RuntimeEffect {
         | "talqor_vec_std" => RuntimeEffect::ReadOnly,
 
         "talqor_type_of"
+        | "talqor_str_from_int"
+        | "talqor_str_from_float"
         | "talqor_str_from_bool"
+        | "talqor_str_concat"
         | "talqor_str_upper"
         | "talqor_str_lower"
         | "talqor_str_trim"

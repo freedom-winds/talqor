@@ -59,6 +59,7 @@ pub struct OptimizeOptions {
     pub enable_scalar_ssa: bool,
     pub enable_inlining: bool,
     pub enable_ip_specialization: bool,
+    pub enable_runtime_intrinsics: bool,
 }
 
 impl OptimizeOptions {
@@ -71,6 +72,7 @@ impl OptimizeOptions {
             enable_scalar_ssa: true,
             enable_inlining: true,
             enable_ip_specialization: true,
+            enable_runtime_intrinsics: true,
         }
     }
 }
@@ -102,6 +104,7 @@ pub struct PassContext {
     pub enable_scalar_ssa: bool,
     pub enable_inlining: bool,
     pub enable_ip_specialization: bool,
+    pub enable_runtime_intrinsics: bool,
 }
 
 impl PassContext {
@@ -111,6 +114,7 @@ impl PassContext {
             enable_scalar_ssa: true,
             enable_inlining: true,
             enable_ip_specialization: true,
+            enable_runtime_intrinsics: true,
         }
     }
 
@@ -126,6 +130,11 @@ impl PassContext {
 
     pub const fn with_ip_specialization(mut self, enable_ip_specialization: bool) -> Self {
         self.enable_ip_specialization = enable_ip_specialization;
+        self
+    }
+
+    pub const fn with_runtime_intrinsics(mut self, enable_runtime_intrinsics: bool) -> Self {
+        self.enable_runtime_intrinsics = enable_runtime_intrinsics;
         self
     }
 }
