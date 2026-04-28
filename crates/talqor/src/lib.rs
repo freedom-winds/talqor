@@ -10,7 +10,7 @@ pub mod parser;
 pub mod runtime;
 
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub use mir::opt::{
     FunctionStats, MirDumpConfig, ModuleDiagnostics, OptLevel, OptimizationReport, OptimizeOptions,
@@ -128,6 +128,8 @@ pub struct CompilationOptions {
     pub mir_stats: MirStatsOutput,
     pub runtime_counters: RuntimeCountersOutput,
     pub llvm: LlvmCodegenOptions,
+    pub talqor_profile_generate: Option<String>,
+    pub talqor_profile_use: Option<String>,
 }
 
 impl CompilationOptions {
@@ -138,6 +140,8 @@ impl CompilationOptions {
             mir_stats: MirStatsOutput::None,
             runtime_counters: RuntimeCountersOutput::None,
             llvm: LlvmCodegenOptions::default(),
+            talqor_profile_generate: None,
+            talqor_profile_use: None,
         }
     }
 
@@ -148,8 +152,17 @@ impl CompilationOptions {
             mir_stats: MirStatsOutput::None,
             runtime_counters: RuntimeCountersOutput::None,
             llvm: LlvmCodegenOptions::default(),
+            talqor_profile_generate: None,
+            talqor_profile_use: None,
         }
     }
+}
+
+#[derive(Debug, Clone)]
+struct TalqorProfileUseSummary {
+    path: String,
+    schema_version: String,
+    function_count: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -247,6 +260,92 @@ impl CompilationReport {
             "passes": passes,
         })
         .to_string()
+    }
+
+    fn to_talqor_profile_json(
+        &self,
+        source_path: Option<&Path>,
+        profile_use: Option<&TalqorProfileUseSummary>,
+    ) -> String {
+        let after = &self.optimization.after_diagnostics;
+        let functions = after
+            .functions
+            .iter()
+            .map(|func| {
+                serde_json::json!({
+                    "name": func.name,
+                    "statements": func.statements,
+                    "runtime_calls": func.runtime_calls,
+                    "runtime_intrinsic_calls": func.runtime_intrinsic_calls,
+                    "allocation_runtime_calls": func.allocation_runtime_calls,
+                    "task_runtime_calls": func.task_runtime_calls,
+                    "await_sites": func.await_sites,
+                    "async_classification": func.async_classification,
+                    "async_classification_reason": func.async_classification_reason,
+                    "shape_known_lists": func.shape_known_lists,
+                    "shape_fixed_vectors": func.shape_fixed_vectors,
+                    "shape_strings": func.shape_strings,
+                    "shape_string_builder_candidates": func.shape_string_builder_candidates,
+                    "shape_short_lived_objects": func.shape_short_lived_objects,
+                    "escape_non_escaping": func.escape_non_escaping,
+                    "escape_returned": func.escape_returned,
+                    "runtime_calls_by_callee": func.runtime_calls_by_callee,
+                    "runtime_calls_by_effect": func.runtime_calls_by_effect,
+                })
+            })
+            .collect::<Vec<_>>();
+        let profile_use = profile_use.map(|summary| {
+            serde_json::json!({
+                "path": summary.path,
+                "schema_version": summary.schema_version,
+                "function_count": summary.function_count,
+            })
+        });
+
+        serde_json::json!({
+            "schema_version": "talqor-profile-v1",
+            "generated_unix_seconds": SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_secs())
+                .unwrap_or(0),
+            "source_path": source_path.map(|path| path.display().to_string()),
+            "opt_level": self.optimization.opt_level.as_str(),
+            "mir_build_ms": duration_ms(self.mir_build_time),
+            "mir_optimize_ms": duration_ms(self.optimization.total_time),
+            "profile_use": profile_use,
+            "totals": module_stats_json(after.totals),
+            "functions": functions,
+            "passes": self.optimization.passes.iter().map(|pass| {
+                serde_json::json!({
+                    "name": pass.name,
+                    "changed": pass.changed,
+                    "elapsed_ms": duration_ms(pass.elapsed),
+                })
+            }).collect::<Vec<_>>(),
+        })
+        .to_string()
+    }
+
+    fn write_talqor_profile(
+        &self,
+        path: &str,
+        source_path: Option<&Path>,
+        profile_use: Option<&TalqorProfileUseSummary>,
+    ) -> Result<(), String> {
+        let out = Path::new(path);
+        if let Some(parent) = out.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|error| {
+                    format!(
+                        "cannot create Talqor profile directory '{}': {}",
+                        parent.display(),
+                        error
+                    )
+                })?;
+            }
+        }
+        std::fs::write(out, self.to_talqor_profile_json(source_path, profile_use))
+            .map_err(|error| format!("cannot write Talqor profile '{}': {}", out.display(), error))
     }
 }
 
@@ -526,15 +625,59 @@ fn lower_source_to_mir(
     let mut mir_module = mir::MirBuilder::lower_module(&hir_module);
     let mir_build_time = mir_build_start.elapsed();
 
+    let profile_use = load_talqor_profile_use(options.talqor_profile_use.as_deref())?;
     let optimization = mir::opt::optimize_module(&mut mir_module, options.optimize)?;
+    let report = CompilationReport {
+        mir_build_time,
+        optimization,
+    };
+    if let Some(path) = options.talqor_profile_generate.as_deref() {
+        report.write_talqor_profile(path, file_path, profile_use.as_ref())?;
+    }
 
-    Ok((
-        mir_module,
-        CompilationReport {
-            mir_build_time,
-            optimization,
-        },
-    ))
+    Ok((mir_module, report))
+}
+
+fn load_talqor_profile_use(path: Option<&str>) -> Result<Option<TalqorProfileUseSummary>, String> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let profile_path = Path::new(path);
+    let text = std::fs::read_to_string(profile_path).map_err(|error| {
+        format!(
+            "cannot read Talqor profile '{}': {}",
+            profile_path.display(),
+            error
+        )
+    })?;
+    let value = serde_json::from_str::<serde_json::Value>(&text).map_err(|error| {
+        format!(
+            "cannot parse Talqor profile '{}': {}",
+            profile_path.display(),
+            error
+        )
+    })?;
+    let schema_version = value
+        .get("schema_version")
+        .and_then(|value| value.as_str())
+        .unwrap_or("")
+        .to_string();
+    if schema_version != "talqor-profile-v1" {
+        return Err(format!(
+            "unsupported Talqor profile schema '{}' in '{}'",
+            schema_version,
+            profile_path.display()
+        ));
+    }
+    let function_count = value
+        .get("functions")
+        .and_then(|value| value.as_array())
+        .map_or(0, |functions| functions.len());
+    Ok(Some(TalqorProfileUseSummary {
+        path: profile_path.display().to_string(),
+        schema_version,
+        function_count,
+    }))
 }
 
 fn format_duration(duration: Duration) -> String {
@@ -549,7 +692,7 @@ fn render_module_diagnostics(diag: &ModuleDiagnostics) -> String {
     let totals = diag.totals;
     let mut out = String::new();
     out.push_str(&format!(
-        "module: functions {} | locals {} | blocks {} | stmts {} | calls {} | inline-sites {} | closure-calls {} | loops {} | back-edges {} | rtcalls {} | intrinsics {} | arc-rtcalls {} | alloc-rtcalls {} | task-rtcalls {} | task-slot-get/set {}/{} | async-resume-blocks {} | await-sites {} | state-tests {} | ownership non/consumed/borrowed/escape {}/{}/{}/{} | handoffs {} | iter-rtcalls {} | range-rtcalls {} | induction-candidates {} | shapes list/vector/string/builder/object/task/unknown {}/{}/{}/{}/{}/{}/{} invalidations {}\n",
+        "module: functions {} | locals {} | blocks {} | stmts {} | calls {} | inline-sites {} | closure-calls {} | loops {} | back-edges {} | rtcalls {} | intrinsics {} | arc-rtcalls {} | alloc-rtcalls {} | task-rtcalls {} | task-slot-get/set {}/{} | async-resume-blocks {} | await-sites {} | state-tests {} | async classes ready-pure/ready-side/single/multi/branchy/maybe/timer {}/{}/{}/{}/{}/{}/{} | ownership non/consumed/borrowed/escape {}/{}/{}/{} | handoffs {} | iter-rtcalls {} | range-rtcalls {} | induction-candidates {} | shapes list/vector/string/builder/object/task/unknown {}/{}/{}/{}/{}/{}/{} invalidations {} | escape non/ret/container/field/closure/task/runtime/unknown {}/{}/{}/{}/{}/{}/{}/{}\n",
         totals.functions,
         totals.locals,
         totals.blocks,
@@ -569,6 +712,13 @@ fn render_module_diagnostics(diag: &ModuleDiagnostics) -> String {
         totals.async_resume_blocks,
         totals.await_sites,
         totals.state_tests,
+        totals.async_ready_immediate_pure,
+        totals.async_ready_immediate_side_effectful,
+        totals.async_single_await_linear,
+        totals.async_multi_await_linear,
+        totals.async_branchy_await,
+        totals.async_maybe_pending,
+        totals.async_timer_or_host_dependent,
         totals.ownership_non_escaping,
         totals.ownership_consumed,
         totals.ownership_borrowed,
@@ -585,6 +735,14 @@ fn render_module_diagnostics(diag: &ModuleDiagnostics) -> String {
         totals.shape_tasks,
         totals.shape_unknown,
         totals.shape_invalidations,
+        totals.escape_non_escaping,
+        totals.escape_returned,
+        totals.escape_stored_to_container,
+        totals.escape_stored_to_object_field,
+        totals.escape_captured_closure,
+        totals.escape_task_spilled,
+        totals.escape_runtime_callback_args,
+        totals.escape_unknown_call_args,
     ));
 
     for func in &diag.functions {
@@ -595,7 +753,7 @@ fn render_module_diagnostics(diag: &ModuleDiagnostics) -> String {
             survivors.join(", ")
         };
         out.push_str(&format!(
-            "  fn {}: locals {} | blocks {} | stmts {} | calls {} | inline-sites {} | call-density/1k {} | helper {} | eligible {}{} | loops {} | back-edges {} | rtcalls {} | intrinsics {} | arc {} | alloc {} | task {} | task-slot-get/set {}/{} | async-blocks {} | await-sites {} | state-tests {} | ownership {}/{}/{}/{} | handoffs {} | iter {} | range {} | induction {} | shapes {}/{}/{}/{}/{}/{}/{} invalid {} | survivors {}\n",
+            "  fn {}: locals {} | blocks {} | stmts {} | calls {} | inline-sites {} | call-density/1k {} | helper {} | eligible {}{} | loops {} | back-edges {} | rtcalls {} | intrinsics {} | arc {} | alloc {} | task {} | task-slot-get/set {}/{} | async-blocks {} | await-sites {} | state-tests {} | async {} ({}) | ownership {}/{}/{}/{} | handoffs {} | iter {} | range {} | induction {} | shapes {}/{}/{}/{}/{}/{}/{} invalid {} | escape {}/{}/{}/{}/{}/{}/{}/{} | survivors {}\n",
             func.name,
             func.locals,
             func.blocks,
@@ -621,6 +779,8 @@ fn render_module_diagnostics(diag: &ModuleDiagnostics) -> String {
             func.async_resume_blocks,
             func.await_sites,
             func.state_tests,
+            func.async_classification,
+            func.async_classification_reason,
             func.ownership_non_escaping,
             func.ownership_consumed,
             func.ownership_borrowed,
@@ -637,6 +797,14 @@ fn render_module_diagnostics(diag: &ModuleDiagnostics) -> String {
             func.shape_tasks,
             func.shape_unknown,
             func.shape_invalidations,
+            func.escape_non_escaping,
+            func.escape_returned,
+            func.escape_stored_to_container,
+            func.escape_stored_to_object_field,
+            func.escape_captured_closure,
+            func.escape_task_spilled,
+            func.escape_runtime_callback_args,
+            func.escape_unknown_call_args,
             survivor_label,
         ));
     }
@@ -685,6 +853,13 @@ fn module_stats_json(stats: mir::opt::ModuleStats) -> serde_json::Value {
         "async_resume_blocks": stats.async_resume_blocks,
         "await_sites": stats.await_sites,
         "state_tests": stats.state_tests,
+        "async_ready_immediate_pure": stats.async_ready_immediate_pure,
+        "async_ready_immediate_side_effectful": stats.async_ready_immediate_side_effectful,
+        "async_single_await_linear": stats.async_single_await_linear,
+        "async_multi_await_linear": stats.async_multi_await_linear,
+        "async_branchy_await": stats.async_branchy_await,
+        "async_maybe_pending": stats.async_maybe_pending,
+        "async_timer_or_host_dependent": stats.async_timer_or_host_dependent,
         "ownership_non_escaping": stats.ownership_non_escaping,
         "ownership_consumed": stats.ownership_consumed,
         "ownership_borrowed": stats.ownership_borrowed,
@@ -701,6 +876,14 @@ fn module_stats_json(stats: mir::opt::ModuleStats) -> serde_json::Value {
         "shape_tasks": stats.shape_tasks,
         "shape_unknown": stats.shape_unknown,
         "shape_invalidations": stats.shape_invalidations,
+        "escape_non_escaping": stats.escape_non_escaping,
+        "escape_returned": stats.escape_returned,
+        "escape_stored_to_container": stats.escape_stored_to_container,
+        "escape_stored_to_object_field": stats.escape_stored_to_object_field,
+        "escape_captured_closure": stats.escape_captured_closure,
+        "escape_task_spilled": stats.escape_task_spilled,
+        "escape_runtime_callback_args": stats.escape_runtime_callback_args,
+        "escape_unknown_call_args": stats.escape_unknown_call_args,
     })
 }
 
@@ -729,6 +912,15 @@ fn function_stats_json(stats: &FunctionStats) -> serde_json::Value {
         "async_resume_blocks": stats.async_resume_blocks,
         "await_sites": stats.await_sites,
         "state_tests": stats.state_tests,
+        "async_classification": stats.async_classification,
+        "async_classification_reason": stats.async_classification_reason,
+        "async_ready_immediate_pure": stats.async_ready_immediate_pure,
+        "async_ready_immediate_side_effectful": stats.async_ready_immediate_side_effectful,
+        "async_single_await_linear": stats.async_single_await_linear,
+        "async_multi_await_linear": stats.async_multi_await_linear,
+        "async_branchy_await": stats.async_branchy_await,
+        "async_maybe_pending": stats.async_maybe_pending,
+        "async_timer_or_host_dependent": stats.async_timer_or_host_dependent,
         "ownership_non_escaping": stats.ownership_non_escaping,
         "ownership_consumed": stats.ownership_consumed,
         "ownership_borrowed": stats.ownership_borrowed,
@@ -746,6 +938,15 @@ fn function_stats_json(stats: &FunctionStats) -> serde_json::Value {
         "shape_unknown": stats.shape_unknown,
         "shape_invalidations": stats.shape_invalidations,
         "shape_diagnostics": stats.shape_diagnostics,
+        "escape_non_escaping": stats.escape_non_escaping,
+        "escape_returned": stats.escape_returned,
+        "escape_stored_to_container": stats.escape_stored_to_container,
+        "escape_stored_to_object_field": stats.escape_stored_to_object_field,
+        "escape_captured_closure": stats.escape_captured_closure,
+        "escape_task_spilled": stats.escape_task_spilled,
+        "escape_runtime_callback_args": stats.escape_runtime_callback_args,
+        "escape_unknown_call_args": stats.escape_unknown_call_args,
+        "escape_diagnostics": stats.escape_diagnostics,
         "runtime_calls_by_callee": stats.runtime_calls_by_callee,
         "runtime_calls_by_effect": stats.runtime_calls_by_effect,
     })

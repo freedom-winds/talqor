@@ -1,12 +1,16 @@
 mod analysis;
 mod arc_cleanup;
+mod async_ready;
 mod async_spill;
+mod bounds;
 mod call_graph;
 mod cfg;
 mod compact_locals;
 mod const_prop;
 mod dce;
 mod effect;
+mod escape_v2;
+mod fusion;
 mod inline;
 mod intrinsic;
 mod liveness;
@@ -16,7 +20,9 @@ mod pipeline;
 mod scalar_loop;
 mod shape;
 mod specialize;
+mod sroa;
 mod ssa;
+mod string_builder;
 mod verify;
 
 pub use analysis::{
@@ -25,7 +31,9 @@ pub use analysis::{
     InductionVariableInfo, LoopInfo, ScalarEligibility,
 };
 pub use arc_cleanup::ArcCleanupPass;
+pub use async_ready::{analyze_async_readiness, AsyncReadiness, AsyncReadinessClass};
 pub use async_spill::AsyncSpillNarrowingPass;
+pub use bounds::BoundsCheckHoistingPass;
 pub use call_graph::{
     analyze_call_graph, CallGraph, CallsiteInfo, FunctionCallGraphInfo, FunctionEligibility,
     FunctionOptHints,
@@ -35,6 +43,10 @@ pub use compact_locals::CompactLocalsPass;
 pub use const_prop::LocalConstCopyPropPass;
 pub use dce::DeadAssignElimPass;
 pub use effect::{classify_runtime_call, RuntimeEffect};
+pub use escape_v2::{
+    analyze_escape_v2, EscapeAnalysis, EscapeClass, EscapeCounts, EscapeDiagnostic, EscapeReason,
+};
+pub use fusion::ListDirectIterationPass;
 pub use inline::InlineSmallLeafPass;
 pub use intrinsic::{
     is_intrinsic_runtime_call, MirRuntimeIntrinsic, RuntimeIntrinsicRecognitionPass,
@@ -52,8 +64,10 @@ pub use shape::{
     ShapeDiagnostic,
 };
 pub use specialize::ArgSpecializationPass;
+pub use sroa::ScalarReplacementPass;
 pub use ssa::{
     ScalarSsaBlock, ScalarSsaFunction, ScalarSsaOperand, ScalarSsaRValue, ScalarSsaTerminator,
     ScalarSsaValue, ScalarSsaValueId, ScalarSsaValueKind,
 };
+pub use string_builder::StringBuilderLoweringPass;
 pub use verify::{verify_function, verify_module};

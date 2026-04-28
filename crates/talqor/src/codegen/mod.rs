@@ -180,6 +180,9 @@ impl<M: Module> CraneliftCompiler<M> {
                 &[I64, I64],
                 Some(I64),
             ),
+            ("talqor_task_note_await_ready", &[], None),
+            ("talqor_task_note_await_pending", &[], None),
+            ("talqor_task_note_await_error", &[], None),
             // --- Closure operations ---
             ("talqor_closure_new", &[I64, I64], Some(I64)),
             ("talqor_closure_get_func", &[I64], Some(I64)),
@@ -865,6 +868,18 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
     jit_builder.symbol(
         "talqor_intrinsic_task_await_ready_fast",
         runtime::talqor_intrinsic_task_await_ready_fast as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_task_note_await_ready",
+        runtime::talqor_task_note_await_ready as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_task_note_await_pending",
+        runtime::talqor_task_note_await_pending as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_task_note_await_error",
+        runtime::talqor_task_note_await_error as *const u8,
     );
 
     // Closure operations

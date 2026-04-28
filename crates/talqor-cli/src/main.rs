@@ -144,6 +144,10 @@ Options for build:
   --no-inlining             Disable O2 helper inlining
   --no-ip-specialization    Disable O2 constant-argument specialization
   --no-runtime-intrinsics   Disable v1.4 MIR runtime intrinsic recognition
+  --no-sroa                 Disable v1.4 escape/SROA allocation elimination
+  --no-bounds               Disable v1.4 bounds/length hoisting
+  --no-container-fusion     Disable v1.4 list direct-iteration/fusion passes
+  --no-string-builder       Disable v1.4 string builder lowering
   --llvm-opt=O2|O3          LLVM AOT optimization level (build + --backend=llvm only)
   --cpu=generic|native|...  LLVM AOT CPU target (build + --backend=llvm only)
   --fast-math               Enable LLVM/clang fast-math (build + --backend=llvm only)
@@ -151,6 +155,10 @@ Options for build:
   --thinlto                 Enable LLVM ThinLTO mode (build + --backend=llvm only)
   --pgo-generate[=path]     Build LLVM profile-instrumented code
   --pgo-use=<profdata>      Build LLVM code using merged profile data
+  --talqor-profile-generate[=path]
+                            Write Talqor MIR profile JSON (default: target/talqor-profile.json)
+  --talqor-profile-use=<path>
+                            Validate and attach a Talqor MIR profile for profile-guided diagnostics
   --build-report-json       Emit one machine-readable build report line on stderr
 
 Options for fmt:
@@ -176,7 +184,7 @@ fn cmd_run(args: &[String]) {
         }
         if arg.starts_with('-') {
             eprintln!("error: unknown run option '{}'", arg);
-            eprintln!("usage: talqor run <file.tq> [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings] [--mir-stats|--mir-stats-json] [--runtime-counters-json] [--no-scalar-ssa] [--no-inlining] [--no-ip-specialization] [--no-runtime-intrinsics]");
+            eprintln!("usage: talqor run <file.tq> [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings] [--mir-stats|--mir-stats-json] [--runtime-counters-json] [--talqor-profile-generate[=path]] [--talqor-profile-use=<path>] [--no-scalar-ssa] [--no-inlining] [--no-ip-specialization] [--no-runtime-intrinsics] [--no-sroa] [--no-bounds] [--no-container-fusion] [--no-string-builder]");
             process::exit(1);
         }
         if input_path.is_some() {
@@ -188,7 +196,7 @@ fn cmd_run(args: &[String]) {
 
     let Some(input_path) = input_path else {
         eprintln!("error: no input file specified");
-        eprintln!("usage: talqor run <file.tq> [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings] [--mir-stats|--mir-stats-json] [--runtime-counters-json] [--no-scalar-ssa] [--no-inlining] [--no-ip-specialization] [--no-runtime-intrinsics]");
+        eprintln!("usage: talqor run <file.tq> [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings] [--mir-stats|--mir-stats-json] [--runtime-counters-json] [--talqor-profile-generate[=path]] [--talqor-profile-use=<path>] [--no-scalar-ssa] [--no-inlining] [--no-ip-specialization] [--no-runtime-intrinsics] [--no-sroa] [--no-bounds] [--no-container-fusion] [--no-string-builder]");
         process::exit(1);
     };
 
@@ -393,6 +401,10 @@ fn cmd_build(args: &[String]) {
                     "pgo_generate": options.llvm.pgo_generate.clone(),
                     "pgo_use": options.llvm.pgo_use.clone(),
                 },
+                "talqor_profile": {
+                    "generate": options.talqor_profile_generate.clone(),
+                    "use": options.talqor_profile_use.clone(),
+                },
             })
         );
     }
@@ -404,7 +416,7 @@ fn cmd_build(args: &[String]) {
 }
 
 fn build_usage() -> &'static str {
-    "usage: talqor build <file.tq> [-o output] [--backend=cranelift|llvm] [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings] [--mir-stats|--mir-stats-json] [--no-scalar-ssa] [--no-inlining] [--no-ip-specialization] [--no-runtime-intrinsics] [--llvm-opt=O2|O3] [--cpu=generic|native|...] [--fast-math] [--lto|--thinlto] [--pgo-generate[=path]] [--pgo-use=<profdata>] [--build-report-json]"
+    "usage: talqor build <file.tq> [-o output] [--backend=cranelift|llvm] [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings] [--mir-stats|--mir-stats-json] [--talqor-profile-generate[=path]] [--talqor-profile-use=<path>] [--no-scalar-ssa] [--no-inlining] [--no-ip-specialization] [--no-runtime-intrinsics] [--no-sroa] [--no-bounds] [--no-container-fusion] [--no-string-builder] [--llvm-opt=O2|O3] [--cpu=generic|native|...] [--fast-math] [--lto|--thinlto] [--pgo-generate[=path]] [--pgo-use=<profdata>] [--build-report-json]"
 }
 
 fn llvm_build_label(backend: Backend, options: &talqor::CompilationOptions) -> String {
@@ -451,6 +463,16 @@ fn apply_compile_flag(arg: &str, options: &mut talqor::CompilationOptions) -> bo
 
     if let Some(value) = arg.strip_prefix("--pgo-use=") {
         options.llvm.pgo_use = Some(value.to_string());
+        return true;
+    }
+
+    if let Some(value) = arg.strip_prefix("--talqor-profile-generate=") {
+        options.talqor_profile_generate = Some(value.to_string());
+        return true;
+    }
+
+    if let Some(value) = arg.strip_prefix("--talqor-profile-use=") {
+        options.talqor_profile_use = Some(value.to_string());
         return true;
     }
 
@@ -512,6 +534,22 @@ fn apply_compile_flag(arg: &str, options: &mut talqor::CompilationOptions) -> bo
             options.optimize.enable_runtime_intrinsics = false;
             true
         }
+        "--no-sroa" => {
+            options.optimize.enable_sroa = false;
+            true
+        }
+        "--no-bounds" => {
+            options.optimize.enable_bounds = false;
+            true
+        }
+        "--no-container-fusion" => {
+            options.optimize.enable_container_fusion = false;
+            true
+        }
+        "--no-string-builder" => {
+            options.optimize.enable_string_builder = false;
+            true
+        }
         "--fast-math" => {
             options.llvm.fast_math = true;
             true
@@ -530,6 +568,10 @@ fn apply_compile_flag(arg: &str, options: &mut talqor::CompilationOptions) -> bo
         }
         "--pgo-generate" => {
             options.llvm.pgo_generate = Some(String::new());
+            true
+        }
+        "--talqor-profile-generate" => {
+            options.talqor_profile_generate = Some("target/talqor-profile.json".to_string());
             true
         }
         _ => false,

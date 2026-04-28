@@ -1,7 +1,9 @@
 use crate::mir::{MirBlock, MirFunction, MirModule, MirOperand, MirRValue, MirStmt, MirTerminator};
 
 use super::intrinsic::MirRuntimeIntrinsic;
-use super::shape::{analyze_shapes, operand_has_shape, ShapeAnalysis};
+use super::shape::{
+    apply_shape_statement, initial_shape_analysis, operand_has_shape, ShapeAnalysis,
+};
 
 pub fn verify_module(module: &MirModule) -> Result<(), String> {
     for func in &module.functions {
@@ -27,7 +29,6 @@ pub fn verify_function(func: &MirFunction) -> Result<(), String> {
         }
     }
 
-    let shapes = analyze_shapes(func);
     for (block_idx, block) in func.blocks.iter().enumerate() {
         if block.id as usize != block_idx {
             return Err(format!(
@@ -42,17 +43,14 @@ pub fn verify_function(func: &MirFunction) -> Result<(), String> {
             ));
         }
 
-        verify_block(func, block, &shapes)?;
+        verify_block(func, block)?;
     }
 
     Ok(())
 }
 
-fn verify_block(
-    func: &MirFunction,
-    block: &MirBlock,
-    shapes: &ShapeAnalysis,
-) -> Result<(), String> {
+fn verify_block(func: &MirFunction, block: &MirBlock) -> Result<(), String> {
+    let mut shapes = initial_shape_analysis(func);
     for stmt in &block.stmts {
         match stmt {
             MirStmt::Assign(dst, rvalue) => {
@@ -62,7 +60,8 @@ fn verify_block(
                         func.name, block.id, dst
                     ));
                 }
-                verify_rvalue(func, block.id, rvalue, shapes)?;
+                verify_rvalue(func, block.id, rvalue, &shapes)?;
+                apply_shape_statement(&mut shapes, stmt);
             }
         }
     }

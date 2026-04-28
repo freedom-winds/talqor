@@ -2673,6 +2673,15 @@ impl MirBuilder {
 
         // pending_block: return TASK_PENDING (state stays at S, re-enter next poll)
         self.current_block = pending_block;
+        self.emit(MirStmt::Assign(
+            dummy,
+            MirRValue::RuntimeCall {
+                func: "talqor_task_note_await_pending".to_string(),
+                args: vec![],
+                arg_types: vec![],
+                ret_ty: TyKind::Void,
+            },
+        ));
         self.set_terminator(
             pending_block,
             MirTerminator::Return(MirOperand::ConstInt(crate::runtime::TASK_PENDING)),
@@ -2706,6 +2715,15 @@ impl MirBuilder {
         self.emit(MirStmt::Assign(
             dummy,
             MirRValue::RuntimeCall {
+                func: "talqor_task_note_await_error".to_string(),
+                args: vec![],
+                arg_types: vec![],
+                ret_ty: TyKind::Void,
+            },
+        ));
+        self.emit(MirStmt::Assign(
+            dummy,
+            MirRValue::RuntimeCall {
                 func: "talqor_task_propagate_error".to_string(),
                 args: vec![MirOperand::Local(self_task)],
                 arg_types: vec![TyKind::Int64],
@@ -2719,6 +2737,15 @@ impl MirBuilder {
 
         // ready_block: fetch result, clear awaiting, reload locals, fall through.
         self.current_block = ready_block;
+        self.emit(MirStmt::Assign(
+            dummy,
+            MirRValue::RuntimeCall {
+                func: "talqor_task_note_await_ready".to_string(),
+                args: vec![],
+                arg_types: vec![],
+                ret_ty: TyKind::Void,
+            },
+        ));
         let result_local = match ret_ty {
             TyKind::Float64 => {
                 let tmp = self.new_temp(TyKind::Float64);

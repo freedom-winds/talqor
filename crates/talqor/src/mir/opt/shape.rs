@@ -64,6 +64,19 @@ pub struct ShapeAnalysis {
 }
 
 pub fn analyze_shapes(func: &MirFunction) -> ShapeAnalysis {
+    let mut analysis = initial_shape_analysis(func);
+
+    for block in &func.blocks {
+        for stmt in &block.stmts {
+            apply_shape_statement(&mut analysis, stmt);
+        }
+    }
+
+    analysis.counts = count_shapes(&analysis.local_shapes, analysis.counts.invalidations);
+    analysis
+}
+
+pub fn initial_shape_analysis(func: &MirFunction) -> ShapeAnalysis {
     let mut analysis = ShapeAnalysis::default();
 
     for local in &func.locals {
@@ -77,31 +90,36 @@ pub fn analyze_shapes(func: &MirFunction) -> ShapeAnalysis {
         }
     }
 
-    for block in &func.blocks {
-        for stmt in &block.stmts {
-            let MirStmt::Assign(dst, rvalue) = stmt;
-            if let Some(shape) = infer_rvalue_shape(rvalue, &analysis) {
-                record_shape(
-                    &mut analysis,
-                    *dst,
-                    shape,
-                    shape_reason_for_rvalue(rvalue).to_string(),
-                );
-            }
+    analysis
+}
 
-            if let MirRValue::RuntimeCall { func, .. } = rvalue {
-                if is_shape_barrier_runtime_call(func) {
-                    invalidate_known_shapes(
-                        &mut analysis,
-                        format!("invalidated by shape barrier runtime call {}", func),
-                    );
-                }
-            }
-        }
+pub fn apply_shape_statement(analysis: &mut ShapeAnalysis, stmt: &MirStmt) {
+    let MirStmt::Assign(dst, rvalue) = stmt;
+    if let Some(shape) = infer_rvalue_shape(rvalue, analysis) {
+        record_shape(
+            analysis,
+            *dst,
+            shape,
+            shape_reason_for_rvalue(rvalue).to_string(),
+        );
     }
 
-    analysis.counts = count_shapes(&analysis.local_shapes, analysis.counts.invalidations);
-    analysis
+    if let MirRValue::RuntimeCall { func, .. } = rvalue {
+        if is_shape_barrier_runtime_call(func) {
+            invalidate_known_shapes(
+                analysis,
+                format!("invalidated by shape barrier runtime call {}", func),
+            );
+        }
+    } else if matches!(
+        rvalue,
+        MirRValue::Call { .. } | MirRValue::ClosureCall { .. }
+    ) {
+        invalidate_known_shapes(
+            analysis,
+            "invalidated by unknown direct/closure call".to_string(),
+        );
+    }
 }
 
 pub fn operand_shape<'a>(
@@ -197,8 +215,10 @@ fn runtime_call_shape(func: &str, _args: &[MirOperand]) -> Option<RuntimeShape> 
         | "talqor_str_replace" => Some(RuntimeShape::String),
         "talqor_intrinsic_string_builder_new"
         | "talqor_intrinsic_string_builder_append_literal"
-        | "talqor_intrinsic_string_builder_append_value"
-        | "talqor_intrinsic_string_builder_finish" => Some(RuntimeShape::StringBuilderCandidate),
+        | "talqor_intrinsic_string_builder_append_value" => {
+            Some(RuntimeShape::StringBuilderCandidate)
+        }
+        "talqor_intrinsic_string_builder_finish" => Some(RuntimeShape::String),
         "talqor_obj_new" | "talqor_struct_new" => Some(RuntimeShape::ShortLivedObject),
         "talqor_iter_from_list" | "talqor_iter_from_range" | "talqor_iter_end" => {
             Some(RuntimeShape::Iterator)
@@ -225,6 +245,22 @@ fn shape_reason_for_rvalue(rvalue: &MirRValue) -> &'static str {
 
 fn record_shape(analysis: &mut ShapeAnalysis, local: LocalId, shape: RuntimeShape, reason: String) {
     match analysis.local_shapes.get(&local).cloned() {
+        Some(RuntimeShape::String) if shape == RuntimeShape::StringBuilderCandidate => {
+            analysis.local_shapes.insert(local, shape.clone());
+            analysis.diagnostics.push(ShapeDiagnostic {
+                local,
+                shape,
+                reason,
+            });
+        }
+        Some(RuntimeShape::StringBuilderCandidate) if shape == RuntimeShape::String => {
+            analysis.local_shapes.insert(local, shape.clone());
+            analysis.diagnostics.push(ShapeDiagnostic {
+                local,
+                shape,
+                reason,
+            });
+        }
         Some(existing) if existing != shape && existing.is_known() && shape.is_known() => {
             analysis.local_shapes.insert(local, RuntimeShape::Unknown);
             analysis.counts.invalidations += 1;

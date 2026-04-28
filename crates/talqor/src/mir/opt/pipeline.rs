@@ -9,13 +9,17 @@ use super::analysis::{
     analyze_control_flow, analyze_induction_variables, analyze_loops, DominatorTree,
 };
 use super::arc_cleanup::ArcCleanupPass;
+use super::async_ready::{analyze_async_readiness, AsyncReadinessClass};
 use super::async_spill::AsyncSpillNarrowingPass;
+use super::bounds::BoundsCheckHoistingPass;
 use super::call_graph::{analyze_call_graph, CallGraph};
 use super::cfg::CfgSimplifyPass;
 use super::compact_locals::CompactLocalsPass;
 use super::const_prop::LocalConstCopyPropPass;
 use super::dce::DeadAssignElimPass;
 use super::effect::{classify_runtime_call, RuntimeEffect};
+use super::escape_v2::analyze_escape_v2;
+use super::fusion::ListDirectIterationPass;
 use super::inline::InlineSmallLeafPass;
 use super::intrinsic::{
     is_intrinsic_runtime_call, MirRuntimeIntrinsic, RuntimeIntrinsicRecognitionPass,
@@ -25,6 +29,8 @@ use super::pass::{MirPass, OptLevel, OptimizeOptions, PassContext};
 use super::scalar_loop::ScalarSsaOptimizationPass;
 use super::shape::analyze_shapes;
 use super::specialize::ArgSpecializationPass;
+use super::sroa::ScalarReplacementPass;
+use super::string_builder::StringBuilderLoweringPass;
 use super::verify::verify_module;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -48,6 +54,13 @@ pub struct ModuleStats {
     pub async_resume_blocks: usize,
     pub await_sites: usize,
     pub state_tests: usize,
+    pub async_ready_immediate_pure: usize,
+    pub async_ready_immediate_side_effectful: usize,
+    pub async_single_await_linear: usize,
+    pub async_multi_await_linear: usize,
+    pub async_branchy_await: usize,
+    pub async_maybe_pending: usize,
+    pub async_timer_or_host_dependent: usize,
     pub ownership_non_escaping: usize,
     pub ownership_consumed: usize,
     pub ownership_borrowed: usize,
@@ -64,6 +77,14 @@ pub struct ModuleStats {
     pub shape_tasks: usize,
     pub shape_unknown: usize,
     pub shape_invalidations: usize,
+    pub escape_non_escaping: usize,
+    pub escape_returned: usize,
+    pub escape_stored_to_container: usize,
+    pub escape_stored_to_object_field: usize,
+    pub escape_captured_closure: usize,
+    pub escape_task_spilled: usize,
+    pub escape_runtime_callback_args: usize,
+    pub escape_unknown_call_args: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -91,6 +112,15 @@ pub struct FunctionStats {
     pub async_resume_blocks: usize,
     pub await_sites: usize,
     pub state_tests: usize,
+    pub async_classification: String,
+    pub async_classification_reason: String,
+    pub async_ready_immediate_pure: usize,
+    pub async_ready_immediate_side_effectful: usize,
+    pub async_single_await_linear: usize,
+    pub async_multi_await_linear: usize,
+    pub async_branchy_await: usize,
+    pub async_maybe_pending: usize,
+    pub async_timer_or_host_dependent: usize,
     pub ownership_non_escaping: usize,
     pub ownership_consumed: usize,
     pub ownership_borrowed: usize,
@@ -107,7 +137,16 @@ pub struct FunctionStats {
     pub shape_tasks: usize,
     pub shape_unknown: usize,
     pub shape_invalidations: usize,
+    pub escape_non_escaping: usize,
+    pub escape_returned: usize,
+    pub escape_stored_to_container: usize,
+    pub escape_stored_to_object_field: usize,
+    pub escape_captured_closure: usize,
+    pub escape_task_spilled: usize,
+    pub escape_runtime_callback_args: usize,
+    pub escape_unknown_call_args: usize,
     pub shape_diagnostics: Vec<String>,
+    pub escape_diagnostics: Vec<String>,
     pub runtime_calls_by_callee: BTreeMap<String, usize>,
     pub runtime_calls_by_effect: BTreeMap<String, usize>,
 }
@@ -160,7 +199,11 @@ pub fn optimize_module(
         .with_scalar_ssa(options.enable_scalar_ssa)
         .with_inlining(options.enable_inlining)
         .with_ip_specialization(options.enable_ip_specialization)
-        .with_runtime_intrinsics(options.enable_runtime_intrinsics);
+        .with_runtime_intrinsics(options.enable_runtime_intrinsics)
+        .with_sroa(options.enable_sroa)
+        .with_bounds(options.enable_bounds)
+        .with_container_fusion(options.enable_container_fusion)
+        .with_string_builder(options.enable_string_builder);
     let pipeline = build_pipeline(options.opt_level);
 
     let total_start = Instant::now();
@@ -222,6 +265,7 @@ fn build_pipeline(level: OptLevel) -> Vec<Box<dyn MirPass>> {
             Box::<DeadAssignElimPass>::default(),
             Box::<CfgSimplifyPass>::default(),
             Box::<RuntimeIntrinsicRecognitionPass>::default(),
+            Box::<BoundsCheckHoistingPass>::default(),
             Box::<ArcCleanupPass>::default(),
             Box::<AsyncSpillNarrowingPass>::default(),
             Box::<CompactLocalsPass>::default(),
@@ -232,12 +276,17 @@ fn build_pipeline(level: OptLevel) -> Vec<Box<dyn MirPass>> {
             Box::<DeadAssignElimPass>::default(),
             Box::<CfgSimplifyPass>::default(),
             Box::<RuntimeIntrinsicRecognitionPass>::default(),
+            Box::<ListDirectIterationPass>::default(),
+            Box::<BoundsCheckHoistingPass>::default(),
             Box::<ArgSpecializationPass>::default(),
             Box::<LocalConstCopyPropPass>::default(),
             Box::<DeadAssignElimPass>::default(),
             Box::<CfgSimplifyPass>::default(),
             Box::<InlineSmallLeafPass>::default(),
+            Box::<StringBuilderLoweringPass>::default(),
             Box::<ScalarSsaOptimizationPass>::default(),
+            Box::<ScalarReplacementPass>::default(),
+            Box::<BoundsCheckHoistingPass>::default(),
             Box::<LocalConstCopyPropPass>::default(),
             Box::<DeadAssignElimPass>::default(),
             Box::<CfgSimplifyPass>::default(),
@@ -279,6 +328,13 @@ pub fn collect_diagnostics(module: &MirModule) -> ModuleDiagnostics {
         totals.async_resume_blocks += stats.async_resume_blocks;
         totals.await_sites += stats.await_sites;
         totals.state_tests += stats.state_tests;
+        totals.async_ready_immediate_pure += stats.async_ready_immediate_pure;
+        totals.async_ready_immediate_side_effectful += stats.async_ready_immediate_side_effectful;
+        totals.async_single_await_linear += stats.async_single_await_linear;
+        totals.async_multi_await_linear += stats.async_multi_await_linear;
+        totals.async_branchy_await += stats.async_branchy_await;
+        totals.async_maybe_pending += stats.async_maybe_pending;
+        totals.async_timer_or_host_dependent += stats.async_timer_or_host_dependent;
         totals.ownership_non_escaping += stats.ownership_non_escaping;
         totals.ownership_consumed += stats.ownership_consumed;
         totals.ownership_borrowed += stats.ownership_borrowed;
@@ -296,6 +352,14 @@ pub fn collect_diagnostics(module: &MirModule) -> ModuleDiagnostics {
         totals.shape_tasks += stats.shape_tasks;
         totals.shape_unknown += stats.shape_unknown;
         totals.shape_invalidations += stats.shape_invalidations;
+        totals.escape_non_escaping += stats.escape_non_escaping;
+        totals.escape_returned += stats.escape_returned;
+        totals.escape_stored_to_container += stats.escape_stored_to_container;
+        totals.escape_stored_to_object_field += stats.escape_stored_to_object_field;
+        totals.escape_captured_closure += stats.escape_captured_closure;
+        totals.escape_task_spilled += stats.escape_task_spilled;
+        totals.escape_runtime_callback_args += stats.escape_runtime_callback_args;
+        totals.escape_unknown_call_args += stats.escape_unknown_call_args;
         functions.push(stats);
     }
 
@@ -431,6 +495,22 @@ fn analyze_function(func: &crate::mir::MirFunction, call_graph: &CallGraph) -> F
         .iter()
         .map(|diag| format!("%{} {}: {}", diag.local, diag.shape.label(), diag.reason))
         .collect::<Vec<_>>();
+    let escape = analyze_escape_v2(func);
+    let escape_diagnostics = escape
+        .diagnostics
+        .iter()
+        .map(|diag| format!("%{} {}: {}", diag.local, diag.class.label(), diag.reason))
+        .collect::<Vec<_>>();
+    let async_readiness = analyze_async_readiness(func);
+    let (
+        async_ready_immediate_pure,
+        async_ready_immediate_side_effectful,
+        async_single_await_linear,
+        async_multi_await_linear,
+        async_branchy_await,
+        async_maybe_pending,
+        async_timer_or_host_dependent,
+    ) = async_class_counts(async_readiness.class);
 
     FunctionStats {
         name: func.name.clone(),
@@ -480,6 +560,15 @@ fn analyze_function(func: &crate::mir::MirFunction, call_graph: &CallGraph) -> F
         },
         await_sites,
         state_tests,
+        async_classification: async_readiness.class.label().to_string(),
+        async_classification_reason: async_readiness.reason,
+        async_ready_immediate_pure,
+        async_ready_immediate_side_effectful,
+        async_single_await_linear,
+        async_multi_await_linear,
+        async_branchy_await,
+        async_maybe_pending,
+        async_timer_or_host_dependent,
         ownership_non_escaping: ownership.non_escaping,
         ownership_consumed: ownership.consumed,
         ownership_borrowed: ownership.borrowed,
@@ -496,9 +585,33 @@ fn analyze_function(func: &crate::mir::MirFunction, call_graph: &CallGraph) -> F
         shape_tasks: shapes.counts.tasks,
         shape_unknown: shapes.counts.unknown,
         shape_invalidations: shapes.counts.invalidations,
+        escape_non_escaping: escape.counts.non_escaping,
+        escape_returned: escape.counts.returned,
+        escape_stored_to_container: escape.counts.stored_to_container,
+        escape_stored_to_object_field: escape.counts.stored_to_object_field,
+        escape_captured_closure: escape.counts.captured_closure,
+        escape_task_spilled: escape.counts.task_spilled,
+        escape_runtime_callback_args: escape.counts.runtime_callback_args,
+        escape_unknown_call_args: escape.counts.unknown_call_args,
         shape_diagnostics,
+        escape_diagnostics,
         runtime_calls_by_callee,
         runtime_calls_by_effect,
+    }
+}
+
+fn async_class_counts(
+    class: AsyncReadinessClass,
+) -> (usize, usize, usize, usize, usize, usize, usize) {
+    match class {
+        AsyncReadinessClass::ReadyImmediatePure => (1, 0, 0, 0, 0, 0, 0),
+        AsyncReadinessClass::ReadyImmediateSideEffectful => (0, 1, 0, 0, 0, 0, 0),
+        AsyncReadinessClass::SingleAwaitLinear => (0, 0, 1, 0, 0, 0, 0),
+        AsyncReadinessClass::MultiAwaitLinear => (0, 0, 0, 1, 0, 0, 0),
+        AsyncReadinessClass::BranchyAwait => (0, 0, 0, 0, 1, 0, 0),
+        AsyncReadinessClass::MaybePending => (0, 0, 0, 0, 0, 1, 0),
+        AsyncReadinessClass::TimerOrHostDependent => (0, 0, 0, 0, 0, 0, 1),
+        AsyncReadinessClass::NonAsync => (0, 0, 0, 0, 0, 0, 0),
     }
 }
 

@@ -118,14 +118,14 @@ impl MirRuntimeIntrinsic {
     pub const fn effect(self) -> RuntimeEffect {
         match self {
             Self::ListLenKnown
-            | Self::ListIterNextFast
             | Self::VectorLenKnown
             | Self::VectorGetUncheckedGuarded
-            | Self::StringBuilderFinish
-            | Self::TaskAwaitReadyFast => RuntimeEffect::ReadOnly,
+            | Self::StringBuilderFinish => RuntimeEffect::ReadOnly,
             Self::ListPushReserved
+            | Self::ListIterNextFast
             | Self::StringBuilderAppendLiteral
-            | Self::StringBuilderAppendValue => RuntimeEffect::Impure,
+            | Self::StringBuilderAppendValue
+            | Self::TaskAwaitReadyFast => RuntimeEffect::Impure,
             Self::StringBuilderNew | Self::TaskReadyValue => RuntimeEffect::AllocOnly,
         }
     }
@@ -140,10 +140,8 @@ impl MirRuntimeIntrinsic {
     pub fn from_generic_runtime_name(name: &str) -> Option<Self> {
         match name {
             "talqor_list_len" => Some(Self::ListLenKnown),
-            "talqor_list_push" => Some(Self::ListPushReserved),
             "talqor_iter_next_data" => Some(Self::ListIterNextFast),
             "talqor_vec_len" => Some(Self::VectorLenKnown),
-            "talqor_vec_get" => Some(Self::VectorGetUncheckedGuarded),
             _ => None,
         }
     }
@@ -181,6 +179,10 @@ impl MirPass for RuntimeIntrinsicRecognitionPass {
                     else {
                         continue;
                     };
+                    if canonicalize_tagged_len(func, args, arg_types, ret_ty, &shapes) {
+                        changed = true;
+                        continue;
+                    }
                     let Some(intrinsic) = MirRuntimeIntrinsic::from_generic_runtime_name(func)
                     else {
                         continue;
@@ -201,6 +203,35 @@ impl MirPass for RuntimeIntrinsicRecognitionPass {
             PassResult::unchanged()
         }
     }
+}
+
+fn canonicalize_tagged_len(
+    func: &mut String,
+    args: &mut Vec<crate::mir::MirOperand>,
+    arg_types: &mut Vec<TyKind>,
+    ret_ty: &mut TyKind,
+    shapes: &super::shape::ShapeAnalysis,
+) -> bool {
+    if func != "talqor_len" {
+        return false;
+    }
+    let [crate::mir::MirOperand::ConstInt(tag), value] = args.as_slice() else {
+        return false;
+    };
+    let intrinsic = match *tag {
+        crate::runtime::TAG_LIST => MirRuntimeIntrinsic::ListLenKnown,
+        crate::runtime::TAG_VECTOR => MirRuntimeIntrinsic::VectorLenKnown,
+        _ => return false,
+    };
+    let expected_ty = intrinsic.arg_types()[0];
+    if !operand_has_shape(shapes, value, expected_ty) {
+        return false;
+    }
+    *func = intrinsic.runtime_name().to_string();
+    *args = vec![value.clone()];
+    *arg_types = intrinsic.arg_types().to_vec();
+    *ret_ty = intrinsic.ret_ty();
+    true
 }
 
 fn intrinsic_args_are_valid(
@@ -244,7 +275,7 @@ mod tests {
     }
 
     #[test]
-    fn recognition_rewrites_known_vector_get() {
+    fn recognition_rewrites_known_vector_len() {
         let mut module = MirModule {
             externs: vec![],
             functions: vec![MirFunction {
@@ -262,7 +293,7 @@ mod tests {
                     MirLocal {
                         id: 1,
                         name: "value".to_string(),
-                        ty: TyKind::Float64,
+                        ty: TyKind::Int64,
                     },
                 ],
                 blocks: vec![MirBlock {
@@ -270,10 +301,10 @@ mod tests {
                     stmts: vec![MirStmt::Assign(
                         1,
                         MirRValue::RuntimeCall {
-                            func: "talqor_vec_get".to_string(),
-                            args: vec![MirOperand::Local(0), MirOperand::ConstInt(0)],
-                            arg_types: vec![TyKind::Int64, TyKind::Int64],
-                            ret_ty: TyKind::Float64,
+                            func: "talqor_vec_len".to_string(),
+                            args: vec![MirOperand::Local(0)],
+                            arg_types: vec![TyKind::Int64],
+                            ret_ty: TyKind::Int64,
                         },
                     )],
                     terminator: Some(MirTerminator::ReturnVoid),
@@ -295,10 +326,7 @@ mod tests {
         else {
             panic!("expected runtime intrinsic call");
         };
-        assert_eq!(
-            func,
-            MirRuntimeIntrinsic::VectorGetUncheckedGuarded.runtime_name()
-        );
-        assert_eq!(arg_types, &[TyKind::Vector, TyKind::Int64]);
+        assert_eq!(func, MirRuntimeIntrinsic::VectorLenKnown.runtime_name());
+        assert_eq!(arg_types, &[TyKind::Vector]);
     }
 }

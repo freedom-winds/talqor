@@ -301,6 +301,9 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                 &[RtTy::I64, RtTy::I64],
                 Some(RtTy::I64),
             ),
+            ("talqor_task_note_await_ready", &[], None),
+            ("talqor_task_note_await_pending", &[], None),
+            ("talqor_task_note_await_error", &[], None),
             // Closure operations
             (
                 "talqor_closure_new",

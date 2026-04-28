@@ -71,7 +71,11 @@ fn is_safe_to_delete_when_dead(rvalue: &MirRValue) -> bool {
         MirRValue::Use(_)
         | MirRValue::BinaryOp(_, _, _, _)
         | MirRValue::UnaryOp(_, _, _)
-        | MirRValue::FuncAddr(_) => true,
+        | MirRValue::FuncAddr(_)
+        | MirRValue::StrFromInt(_)
+        | MirRValue::StrFromFloat(_)
+        | MirRValue::StrConcat(_, _)
+        | MirRValue::StringLit(_) => true,
         MirRValue::RuntimeCall { func, .. } => matches!(
             classify_runtime_call(func),
             RuntimeEffect::Pure | RuntimeEffect::ReadOnly | RuntimeEffect::AllocOnly
@@ -82,10 +86,6 @@ fn is_safe_to_delete_when_dead(rvalue: &MirRValue) -> bool {
         | MirRValue::PrintFloat(_)
         | MirRValue::PrintBool(_)
         | MirRValue::PrintStr(_)
-        | MirRValue::StrFromInt(_)
-        | MirRValue::StrFromFloat(_)
-        | MirRValue::StrConcat(_, _)
-        | MirRValue::StringLit(_)
         | MirRValue::PowInt(_, _)
         | MirRValue::PowFloat(_, _) => false,
     }
