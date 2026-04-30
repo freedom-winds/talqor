@@ -23,7 +23,7 @@ use inkwell::context::Context;
 use inkwell::module::{Linkage, Module};
 use inkwell::types::{BasicMetadataTypeEnum, BasicTypeEnum, FunctionType};
 use inkwell::values::{
-    BasicMetadataValueEnum, BasicValue, BasicValueEnum, FunctionValue, PointerValue,
+    BasicMetadataValueEnum, BasicValue, BasicValueEnum, FunctionValue, IntValue, PointerValue,
 };
 use inkwell::{AddressSpace, FloatPredicate, IntPredicate};
 
@@ -31,6 +31,11 @@ use crate::ast::{BinaryOp, UnaryOp};
 use crate::hir::{HirExternFunction, TyKind};
 use crate::mir::*;
 use crate::{LlvmCodegenOptions, LlvmCpuTarget};
+
+use super::{
+    backend_runtime_fast_path, runtime_signature_is, BackendRuntimeFastPath,
+    TALQOR_CONTAINER_LEN_OFFSET, TALQOR_VECTOR_DATA_PTR_OFFSET, TALQOR_VECTOR_ELEMENT_BYTES,
+};
 
 // ---------------------------------------------------------------------------
 // Public entry point
@@ -1077,6 +1082,241 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
         coerce_basic(self.builder, val, expected)
     }
 
+    fn try_emit_runtime_intrinsic_fast_path(
+        &self,
+        func: &str,
+        args: &[MirOperand],
+        arg_types: &[TyKind],
+        ret_ty: TyKind,
+        allocas: &[PointerValue<'ctx>],
+        locals: &[MirLocal],
+    ) -> Option<BasicValueEnum<'ctx>> {
+        match backend_runtime_fast_path(func)? {
+            BackendRuntimeFastPath::ContainerLenLoad => {
+                let expected_arg = match func {
+                    "talqor_intrinsic_list_len_known" => TyKind::List,
+                    "talqor_intrinsic_vector_len_known" => TyKind::Vector,
+                    _ => return None,
+                };
+                if !runtime_signature_is(args, arg_types, ret_ty, &[expected_arg], TyKind::Int64) {
+                    return None;
+                }
+                let ptr = self
+                    .load_operand_as(args.first()?, allocas, locals, self.ctx.i64_type().into())
+                    .into_int_value();
+                Some(
+                    self.emit_nullable_i64_header_load(
+                        ptr,
+                        TALQOR_CONTAINER_LEN_OFFSET as u64,
+                        "rtfast_len",
+                    )
+                    .as_basic_value_enum(),
+                )
+            }
+            BackendRuntimeFastPath::GuardedVectorLoad => {
+                if !runtime_signature_is(
+                    args,
+                    arg_types,
+                    ret_ty,
+                    &[TyKind::Vector, TyKind::Int64],
+                    TyKind::Float64,
+                ) {
+                    return None;
+                }
+                let ptr = self
+                    .load_operand_as(args.first()?, allocas, locals, self.ctx.i64_type().into())
+                    .into_int_value();
+                let idx = self
+                    .load_operand_as(args.get(1)?, allocas, locals, self.ctx.i64_type().into())
+                    .into_int_value();
+                Some(
+                    self.emit_guarded_vector_load(ptr, idx)
+                        .as_basic_value_enum(),
+                )
+            }
+            BackendRuntimeFastPath::Identity => {
+                if !runtime_signature_is(args, arg_types, ret_ty, &[TyKind::String], TyKind::String)
+                {
+                    return None;
+                }
+                Some(self.load_operand_as(
+                    args.first()?,
+                    allocas,
+                    locals,
+                    self.ctx.i64_type().into(),
+                ))
+            }
+        }
+    }
+
+    fn current_function(&self) -> FunctionValue<'ctx> {
+        self.builder
+            .get_insert_block()
+            .and_then(|block| block.get_parent())
+            .expect("runtime fast path must be emitted inside a function")
+    }
+
+    fn ptr_from_i64(&self, addr: IntValue<'ctx>, name: &str) -> PointerValue<'ctx> {
+        self.builder
+            .build_int_to_ptr(addr, self.ctx.ptr_type(AddressSpace::default()), name)
+            .expect("int_to_ptr")
+    }
+
+    fn load_i64_at_offset(&self, base: IntValue<'ctx>, offset: u64, name: &str) -> IntValue<'ctx> {
+        let addr = if offset == 0 {
+            base
+        } else {
+            self.builder
+                .build_int_add(base, self.ctx.i64_type().const_int(offset, false), name)
+                .expect("addr add")
+        };
+        let ptr = self.ptr_from_i64(addr, name);
+        self.builder
+            .build_load(self.ctx.i64_type(), ptr, name)
+            .expect("load i64")
+            .into_int_value()
+    }
+
+    fn emit_nullable_i64_header_load(
+        &self,
+        ptr: IntValue<'ctx>,
+        offset: u64,
+        name: &str,
+    ) -> IntValue<'ctx> {
+        let function = self.current_function();
+        let zero = self.ctx.i64_type().const_zero();
+        let is_null = self
+            .builder
+            .build_int_compare(IntPredicate::EQ, ptr, zero, "rtfast_is_null")
+            .expect("null compare");
+
+        let null_bb = self.ctx.append_basic_block(function, "rtfast_null");
+        let load_bb = self.ctx.append_basic_block(function, "rtfast_load");
+        let done_bb = self.ctx.append_basic_block(function, "rtfast_done");
+
+        self.builder
+            .build_conditional_branch(is_null, null_bb, load_bb)
+            .expect("rtfast null branch");
+
+        self.builder.position_at_end(null_bb);
+        self.builder
+            .build_unconditional_branch(done_bb)
+            .expect("rtfast null done");
+        let null_end = self.builder.get_insert_block().expect("null end");
+
+        self.builder.position_at_end(load_bb);
+        let loaded = self.load_i64_at_offset(ptr, offset, name);
+        self.builder
+            .build_unconditional_branch(done_bb)
+            .expect("rtfast load done");
+        let load_end = self.builder.get_insert_block().expect("load end");
+
+        self.builder.position_at_end(done_bb);
+        let phi = self
+            .builder
+            .build_phi(self.ctx.i64_type(), name)
+            .expect("rtfast len phi");
+        phi.add_incoming(&[(&zero, null_end), (&loaded, load_end)]);
+        phi.as_basic_value().into_int_value()
+    }
+
+    fn emit_guarded_vector_load(
+        &self,
+        ptr: IntValue<'ctx>,
+        idx: IntValue<'ctx>,
+    ) -> inkwell::values::FloatValue<'ctx> {
+        let function = self.current_function();
+        let zero_i64 = self.ctx.i64_type().const_zero();
+        let zero_f64 = self.ctx.f64_type().const_float(0.0);
+        let is_null = self
+            .builder
+            .build_int_compare(IntPredicate::EQ, ptr, zero_i64, "rtfast_vec_null")
+            .expect("vec null compare");
+
+        let zero_bb = self.ctx.append_basic_block(function, "rtfast_vec_zero");
+        let nonnull_bb = self.ctx.append_basic_block(function, "rtfast_vec_nonnull");
+        let load_bb = self.ctx.append_basic_block(function, "rtfast_vec_load");
+        let done_bb = self.ctx.append_basic_block(function, "rtfast_vec_done");
+
+        self.builder
+            .build_conditional_branch(is_null, zero_bb, nonnull_bb)
+            .expect("vec null branch");
+
+        self.builder.position_at_end(zero_bb);
+        self.builder
+            .build_unconditional_branch(done_bb)
+            .expect("vec zero done");
+        let zero_end = self.builder.get_insert_block().expect("vec zero end");
+
+        self.builder.position_at_end(nonnull_bb);
+        let len =
+            self.load_i64_at_offset(ptr, TALQOR_CONTAINER_LEN_OFFSET as u64, "rtfast_vec_len");
+        let is_neg = self
+            .builder
+            .build_int_compare(IntPredicate::SLT, idx, zero_i64, "rtfast_idx_neg")
+            .expect("idx neg compare");
+        let idx_plus_len = self
+            .builder
+            .build_int_add(idx, len, "rtfast_idx_plus_len")
+            .expect("idx plus len");
+        let normalized = self
+            .builder
+            .build_select(is_neg, idx_plus_len, idx, "rtfast_idx_norm")
+            .expect("idx select")
+            .into_int_value();
+        let low_bad = self
+            .builder
+            .build_int_compare(IntPredicate::SLT, normalized, zero_i64, "rtfast_low_bad")
+            .expect("low compare");
+        let high_bad = self
+            .builder
+            .build_int_compare(IntPredicate::SGE, normalized, len, "rtfast_high_bad")
+            .expect("high compare");
+        let out_of_range = self
+            .builder
+            .build_or(low_bad, high_bad, "rtfast_oob")
+            .expect("oob or");
+        self.builder
+            .build_conditional_branch(out_of_range, zero_bb, load_bb)
+            .expect("vec bounds branch");
+
+        self.builder.position_at_end(load_bb);
+        let data_ptr =
+            self.load_i64_at_offset(ptr, TALQOR_VECTOR_DATA_PTR_OFFSET as u64, "rtfast_vec_data");
+        let elem_offset = self
+            .builder
+            .build_int_mul(
+                normalized,
+                self.ctx
+                    .i64_type()
+                    .const_int(TALQOR_VECTOR_ELEMENT_BYTES as u64, false),
+                "rtfast_elem_offset",
+            )
+            .expect("elem offset");
+        let elem_addr = self
+            .builder
+            .build_int_add(data_ptr, elem_offset, "rtfast_elem_addr")
+            .expect("elem addr");
+        let elem_ptr = self.ptr_from_i64(elem_addr, "rtfast_elem_ptr");
+        let loaded = self
+            .builder
+            .build_load(self.ctx.f64_type(), elem_ptr, "rtfast_vec_value")
+            .expect("load vec value")
+            .into_float_value();
+        self.builder
+            .build_unconditional_branch(done_bb)
+            .expect("vec load done");
+        let load_end = self.builder.get_insert_block().expect("vec load end");
+
+        self.builder.position_at_end(done_bb);
+        let phi = self
+            .builder
+            .build_phi(self.ctx.f64_type(), "rtfast_vec_phi")
+            .expect("vec phi");
+        phi.add_incoming(&[(&zero_f64, zero_end), (&loaded, load_end)]);
+        phi.as_basic_value().into_float_value()
+    }
+
     fn emit_rvalue(
         &mut self,
         rvalue: &MirRValue,
@@ -1134,6 +1374,12 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                 arg_types,
                 ret_ty,
             } => {
+                if let Some(value) = self.try_emit_runtime_intrinsic_fast_path(
+                    func, args, arg_types, *ret_ty, allocas, locals,
+                ) {
+                    return value;
+                }
+
                 let fn_val = *self.runtime_funcs.get(func).unwrap_or_else(|| {
                     panic!("undefined runtime function in llvm codegen: {}", func)
                 });

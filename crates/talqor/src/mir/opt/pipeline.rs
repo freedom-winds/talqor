@@ -46,6 +46,10 @@ pub struct ModuleStats {
     pub back_edges: usize,
     pub runtime_calls: usize,
     pub runtime_intrinsic_calls: usize,
+    pub backend_fast_path_len_loads: usize,
+    pub backend_fast_path_guarded_loads: usize,
+    pub backend_fast_path_identities: usize,
+    pub backend_runtime_intrinsic_fallbacks: usize,
     pub arc_runtime_calls: usize,
     pub allocation_runtime_calls: usize,
     pub task_runtime_calls: usize,
@@ -104,6 +108,10 @@ pub struct FunctionStats {
     pub back_edges: usize,
     pub runtime_calls: usize,
     pub runtime_intrinsic_calls: usize,
+    pub backend_fast_path_len_loads: usize,
+    pub backend_fast_path_guarded_loads: usize,
+    pub backend_fast_path_identities: usize,
+    pub backend_runtime_intrinsic_fallbacks: usize,
     pub arc_runtime_calls: usize,
     pub allocation_runtime_calls: usize,
     pub task_runtime_calls: usize,
@@ -344,6 +352,10 @@ pub fn collect_diagnostics(module: &MirModule) -> ModuleDiagnostics {
         totals.range_runtime_calls += stats.range_runtime_calls;
         totals.induction_var_candidates += stats.induction_var_candidates;
         totals.runtime_intrinsic_calls += stats.runtime_intrinsic_calls;
+        totals.backend_fast_path_len_loads += stats.backend_fast_path_len_loads;
+        totals.backend_fast_path_guarded_loads += stats.backend_fast_path_guarded_loads;
+        totals.backend_fast_path_identities += stats.backend_fast_path_identities;
+        totals.backend_runtime_intrinsic_fallbacks += stats.backend_runtime_intrinsic_fallbacks;
         totals.shape_known_lists += stats.shape_known_lists;
         totals.shape_fixed_vectors += stats.shape_fixed_vectors;
         totals.shape_strings += stats.shape_strings;
@@ -375,6 +387,10 @@ fn analyze_function(func: &crate::mir::MirFunction, call_graph: &CallGraph) -> F
     let mut closure_calls = 0usize;
     let mut runtime_calls = 0usize;
     let mut runtime_intrinsic_calls = 0usize;
+    let mut backend_fast_path_len_loads = 0usize;
+    let mut backend_fast_path_guarded_loads = 0usize;
+    let mut backend_fast_path_identities = 0usize;
+    let mut backend_runtime_intrinsic_fallbacks = 0usize;
     let mut arc_runtime_calls = 0usize;
     let mut allocation_runtime_calls = 0usize;
     let mut task_runtime_calls = 0usize;
@@ -407,6 +423,20 @@ fn analyze_function(func: &crate::mir::MirFunction, call_graph: &CallGraph) -> F
                     runtime_calls += 1;
                     if is_intrinsic_runtime_call(callee) {
                         runtime_intrinsic_calls += 1;
+                        match backend_fast_path_shape(callee) {
+                            Some(BackendFastPathShape::LenLoad) => {
+                                backend_fast_path_len_loads += 1;
+                            }
+                            Some(BackendFastPathShape::GuardedLoad) => {
+                                backend_fast_path_guarded_loads += 1;
+                            }
+                            Some(BackendFastPathShape::Identity) => {
+                                backend_fast_path_identities += 1;
+                            }
+                            None => {
+                                backend_runtime_intrinsic_fallbacks += 1;
+                            }
+                        }
                     }
                     *runtime_calls_by_callee.entry(callee.clone()).or_insert(0) += 1;
                     let effect = classify_runtime_call(callee);
@@ -548,6 +578,10 @@ fn analyze_function(func: &crate::mir::MirFunction, call_graph: &CallGraph) -> F
         back_edges,
         runtime_calls,
         runtime_intrinsic_calls,
+        backend_fast_path_len_loads,
+        backend_fast_path_guarded_loads,
+        backend_fast_path_identities,
+        backend_runtime_intrinsic_fallbacks,
         arc_runtime_calls,
         allocation_runtime_calls,
         task_runtime_calls,
@@ -646,6 +680,24 @@ fn is_allocation_heavy_runtime_call(func: &str) -> bool {
             | "talqor_json_dumps_dict"
             | "talqor_json_dumps_list"
     )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackendFastPathShape {
+    LenLoad,
+    GuardedLoad,
+    Identity,
+}
+
+fn backend_fast_path_shape(func: &str) -> Option<BackendFastPathShape> {
+    match func {
+        "talqor_intrinsic_list_len_known" | "talqor_intrinsic_vector_len_known" => {
+            Some(BackendFastPathShape::LenLoad)
+        }
+        "talqor_intrinsic_vector_get_unchecked_guarded" => Some(BackendFastPathShape::GuardedLoad),
+        "talqor_intrinsic_string_builder_finish" => Some(BackendFastPathShape::Identity),
+        _ => None,
+    }
 }
 
 fn is_task_slot_get(func: &str) -> bool {

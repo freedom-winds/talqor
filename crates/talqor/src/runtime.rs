@@ -441,10 +441,16 @@ pub extern "C" fn talqor_obj_clone(ptr: i64) -> i64 {
 // List
 // ---------------------------------------------------------------------------
 
+#[repr(C)]
 pub struct TalqorList {
     pub ref_count: i64,
+    pub len: i64,
     pub tags: Vec<i64>,
     pub data: Vec<i64>,
+}
+
+fn talqor_list_sync_header(list: &mut TalqorList) {
+    list.len = list.data.len() as i64;
 }
 
 #[no_mangle]
@@ -452,6 +458,7 @@ pub extern "C" fn talqor_list_new() -> i64 {
     note_allocation(size_of::<TalqorList>());
     let list = Box::new(TalqorList {
         ref_count: 1,
+        len: 0,
         tags: Vec::new(),
         data: Vec::new(),
     });
@@ -464,6 +471,7 @@ pub extern "C" fn talqor_list_with_capacity(capacity: i64) -> i64 {
     note_allocation(size_of::<TalqorList>() + cap * size_of::<i64>() * 2);
     let list = Box::new(TalqorList {
         ref_count: 1,
+        len: 0,
         tags: Vec::with_capacity(cap),
         data: Vec::with_capacity(cap),
     });
@@ -479,6 +487,7 @@ pub extern "C" fn talqor_list_push(ptr: i64, tag: i64, data: i64) {
     let before = list.data.capacity();
     list.tags.push(tag);
     list.data.push(data);
+    talqor_list_sync_header(list);
     if list.data.capacity() > before {
         counter_inc(&LIST_CAPACITY_GROWS);
     }
@@ -493,6 +502,7 @@ pub extern "C" fn talqor_list_push_f64(ptr: i64, val: f64) {
     let before = list.data.capacity();
     list.tags.push(TAG_FLOAT);
     list.data.push(val.to_bits() as i64);
+    talqor_list_sync_header(list);
     if list.data.capacity() > before {
         counter_inc(&LIST_CAPACITY_GROWS);
     }
@@ -504,7 +514,7 @@ pub extern "C" fn talqor_list_len(ptr: i64) -> i64 {
         return 0;
     }
     let list = unsafe { &*(ptr as *const TalqorList) };
-    list.data.len() as i64
+    list.len
 }
 
 #[no_mangle]
@@ -605,6 +615,7 @@ pub extern "C" fn talqor_list_slice(ptr: i64, start: i64, end: i64) -> i64 {
     };
     let result = Box::new(TalqorList {
         ref_count: 1,
+        len: (e - s) as i64,
         tags: list.tags[s..e].to_vec(),
         data: list.data[s..e].to_vec(),
     });
@@ -816,23 +827,38 @@ pub extern "C" fn talqor_dict_len(ptr: i64) -> i64 {
 // Vector (homogeneous f64)
 // ---------------------------------------------------------------------------
 
+#[repr(C)]
 pub struct TalqorVector {
     pub ref_count: i64,
+    pub len: i64,
+    pub data_ptr: *const f64,
     pub elements: Vec<f64>,
+}
+
+fn talqor_vec_sync_header(vec: &mut TalqorVector) {
+    vec.len = vec.elements.len() as i64;
+    vec.data_ptr = vec.elements.as_ptr();
 }
 
 fn talqor_vec_box_with_capacity(capacity: usize) -> Box<TalqorVector> {
     note_allocation(size_of::<TalqorVector>() + capacity * size_of::<f64>());
+    let elements = Vec::with_capacity(capacity);
     Box::new(TalqorVector {
         ref_count: 1,
-        elements: Vec::with_capacity(capacity),
+        len: 0,
+        data_ptr: elements.as_ptr(),
+        elements,
     })
 }
 
 fn talqor_vec_from_elements(elements: Vec<f64>) -> i64 {
     note_allocation(size_of::<TalqorVector>() + elements.capacity() * size_of::<f64>());
+    let len = elements.len() as i64;
+    let data_ptr = elements.as_ptr();
     Box::into_raw(Box::new(TalqorVector {
         ref_count: 1,
+        len,
+        data_ptr,
         elements,
     })) as i64
 }
@@ -854,6 +880,7 @@ pub extern "C" fn talqor_vec_push(ptr: i64, val: f64) {
     }
     let v = unsafe { &mut *(ptr as *mut TalqorVector) };
     v.elements.push(val);
+    talqor_vec_sync_header(v);
 }
 
 #[no_mangle]
@@ -895,7 +922,7 @@ pub extern "C" fn talqor_vec_len(ptr: i64) -> i64 {
         return 0;
     }
     let v = unsafe { &*(ptr as *const TalqorVector) };
-    v.elements.len() as i64
+    v.len
 }
 
 // ---------------------------------------------------------------------------
@@ -1014,6 +1041,7 @@ pub extern "C" fn talqor_iter_end() -> i64 {
             );
             let list = Box::new(TalqorList {
                 ref_count: 1,
+                len: data.len() as i64,
                 tags,
                 data,
             });
@@ -1047,6 +1075,7 @@ pub extern "C" fn talqor_iter_from_range(start: i64, stop: i64, step: i64) -> i6
     note_allocation(size_of::<TalqorList>());
     let list = Box::new(TalqorList {
         ref_count: 1,
+        len: 0,
         tags: Vec::new(),
         data: Vec::new(),
     });
@@ -1066,6 +1095,7 @@ pub extern "C" fn talqor_iter_from_range(start: i64, stop: i64, step: i64) -> i6
             i += step;
         }
     }
+    talqor_list_sync_header(list_ref);
     note_allocation(size_of::<TalqorIterator>());
     let iter = Box::new(TalqorIterator {
         ref_count: 1,
@@ -1736,6 +1766,7 @@ pub extern "C" fn talqor_append(list_ptr: i64, tag: i64, data: i64) {
     let before = list.data.capacity();
     list.tags.push(tag);
     list.data.push(data);
+    talqor_list_sync_header(list);
     if list.data.capacity() > before {
         counter_inc(&LIST_CAPACITY_GROWS);
     }
@@ -3683,6 +3714,13 @@ mod tests {
     }
 
     #[test]
+    fn container_headers_have_backend_stable_offsets() {
+        assert_eq!(std::mem::offset_of!(TalqorList, len), 8);
+        assert_eq!(std::mem::offset_of!(TalqorVector, len), 8);
+        assert_eq!(std::mem::offset_of!(TalqorVector, data_ptr), 16);
+    }
+
+    #[test]
     fn test_io_read_line_task_pending_to_ready() {
         use std::sync::{Arc, Mutex};
 
@@ -3805,6 +3843,11 @@ mod tests {
         talqor_vec_push(vec, 4.0);
 
         assert_eq!(talqor_vec_len(vec), 4);
+        {
+            let raw = unsafe { &*(vec as *const TalqorVector) };
+            assert_eq!(raw.len, 4);
+            assert_eq!(raw.data_ptr, raw.elements.as_ptr());
+        }
         assert!((talqor_vec_sum(vec) - 10.0).abs() < 1e-10);
         assert!((talqor_vec_mean(vec) - 2.5).abs() < 1e-10);
         assert!((talqor_vec_std(vec) - 1.118033988749895).abs() < 1e-10);
@@ -3836,6 +3879,10 @@ mod tests {
         talqor_list_push(list, TAG_INT, 7);
         talqor_list_push_f64(list, 2.5);
         assert_eq!(talqor_list_len(list), 2);
+        {
+            let raw = unsafe { &*(list as *const TalqorList) };
+            assert_eq!(raw.len, 2);
+        }
         assert_eq!(talqor_list_get_tag(list, 0), TAG_INT);
         assert_eq!(talqor_list_get_data(list, 0), 7);
         assert_eq!(talqor_list_get_tag(list, 1), TAG_FLOAT);

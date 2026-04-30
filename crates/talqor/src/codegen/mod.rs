@@ -23,7 +23,8 @@ use crate::runtime;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::types;
 use cranelift_codegen::ir::{
-    AbiParam, Block, FuncRef, InstBuilder, MemFlags, StackSlotData, StackSlotKind, Type, Value,
+    AbiParam, Block, BlockArg, FuncRef, InstBuilder, MemFlags, StackSlotData, StackSlotKind, Type,
+    Value,
 };
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
@@ -38,6 +39,9 @@ use std::path::Path;
 const I64: Type = types::I64;
 /// The Cranelift type used for f64 values.
 const F64: Type = types::F64;
+const TALQOR_CONTAINER_LEN_OFFSET: i32 = 8;
+const TALQOR_VECTOR_DATA_PTR_OFFSET: i32 = 16;
+const TALQOR_VECTOR_ELEMENT_BYTES: i64 = 8;
 
 // ---------------------------------------------------------------------------
 // Generic Cranelift Compiler (shared between JIT and AOT)
@@ -1705,6 +1709,186 @@ fn load_operand_as(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackendRuntimeFastPath {
+    ContainerLenLoad,
+    GuardedVectorLoad,
+    Identity,
+}
+
+fn backend_runtime_fast_path(func: &str) -> Option<BackendRuntimeFastPath> {
+    match func {
+        "talqor_intrinsic_list_len_known" | "talqor_intrinsic_vector_len_known" => {
+            Some(BackendRuntimeFastPath::ContainerLenLoad)
+        }
+        "talqor_intrinsic_vector_get_unchecked_guarded" => {
+            Some(BackendRuntimeFastPath::GuardedVectorLoad)
+        }
+        "talqor_intrinsic_string_builder_finish" => Some(BackendRuntimeFastPath::Identity),
+        _ => None,
+    }
+}
+
+fn runtime_signature_is(
+    args: &[MirOperand],
+    arg_types: &[TyKind],
+    ret_ty: TyKind,
+    expected_args: &[TyKind],
+    expected_ret: TyKind,
+) -> bool {
+    args.len() == expected_args.len() && arg_types == expected_args && ret_ty == expected_ret
+}
+
+fn try_emit_runtime_intrinsic_fast_path(
+    builder: &mut FunctionBuilder,
+    func: &str,
+    args: &[MirOperand],
+    arg_types: &[TyKind],
+    ret_ty: TyKind,
+    vars: &[Variable],
+    locals: &[MirLocal],
+) -> Option<Value> {
+    match backend_runtime_fast_path(func)? {
+        BackendRuntimeFastPath::ContainerLenLoad => {
+            let expected_arg = match func {
+                "talqor_intrinsic_list_len_known" => TyKind::List,
+                "talqor_intrinsic_vector_len_known" => TyKind::Vector,
+                _ => return None,
+            };
+            if !runtime_signature_is(args, arg_types, ret_ty, &[expected_arg], TyKind::Int64) {
+                return None;
+            }
+            let ptr = load_operand_as(builder, &args[0], vars, locals, I64);
+            Some(emit_nullable_i64_header_load(
+                builder,
+                ptr,
+                TALQOR_CONTAINER_LEN_OFFSET,
+            ))
+        }
+        BackendRuntimeFastPath::GuardedVectorLoad => {
+            if !runtime_signature_is(
+                args,
+                arg_types,
+                ret_ty,
+                &[TyKind::Vector, TyKind::Int64],
+                TyKind::Float64,
+            ) {
+                return None;
+            }
+            let ptr = load_operand_as(builder, &args[0], vars, locals, I64);
+            let idx = load_operand_as(builder, &args[1], vars, locals, I64);
+            Some(emit_guarded_vector_load(builder, ptr, idx))
+        }
+        BackendRuntimeFastPath::Identity => {
+            if !runtime_signature_is(args, arg_types, ret_ty, &[TyKind::String], TyKind::String) {
+                return None;
+            }
+            Some(load_operand_as(builder, &args[0], vars, locals, I64))
+        }
+    }
+}
+
+fn emit_nullable_i64_header_load(builder: &mut FunctionBuilder, ptr: Value, offset: i32) -> Value {
+    let zero = builder.ins().iconst(I64, 0);
+    let null_block = builder.create_block();
+    let load_block = builder.create_block();
+    let done_block = builder.create_block();
+    builder.append_block_param(done_block, I64);
+
+    let is_null = builder.ins().icmp(IntCC::Equal, ptr, zero);
+    builder
+        .ins()
+        .brif(is_null, null_block, &[], load_block, &[]);
+
+    builder.switch_to_block(null_block);
+    jump_with_value(builder, done_block, zero);
+
+    builder.switch_to_block(load_block);
+    let loaded = builder.ins().load(I64, MemFlags::new(), ptr, offset);
+    jump_with_value(builder, done_block, loaded);
+
+    builder.switch_to_block(done_block);
+    builder.block_params(done_block)[0]
+}
+
+fn emit_guarded_vector_load(builder: &mut FunctionBuilder, ptr: Value, idx: Value) -> Value {
+    let zero_i64 = builder.ins().iconst(I64, 0);
+    let zero_f64 = builder.ins().f64const(0.0);
+
+    let zero_block = builder.create_block();
+    let nonnull_block = builder.create_block();
+    let done_block = builder.create_block();
+    builder.append_block_param(done_block, F64);
+
+    let is_null = builder.ins().icmp(IntCC::Equal, ptr, zero_i64);
+    builder
+        .ins()
+        .brif(is_null, zero_block, &[], nonnull_block, &[]);
+
+    builder.switch_to_block(zero_block);
+    jump_with_value(builder, done_block, zero_f64);
+
+    builder.switch_to_block(nonnull_block);
+    let len = builder
+        .ins()
+        .load(I64, MemFlags::new(), ptr, TALQOR_CONTAINER_LEN_OFFSET);
+
+    let neg_idx_block = builder.create_block();
+    let nonneg_idx_block = builder.create_block();
+    let normalized_block = builder.create_block();
+    builder.append_block_param(normalized_block, I64);
+
+    let is_negative_idx = builder.ins().icmp(IntCC::SignedLessThan, idx, zero_i64);
+    builder
+        .ins()
+        .brif(is_negative_idx, neg_idx_block, &[], nonneg_idx_block, &[]);
+
+    builder.switch_to_block(neg_idx_block);
+    let idx_plus_len = builder.ins().iadd(idx, len);
+    jump_with_value(builder, normalized_block, idx_plus_len);
+
+    builder.switch_to_block(nonneg_idx_block);
+    jump_with_value(builder, normalized_block, idx);
+
+    builder.switch_to_block(normalized_block);
+    let normalized = builder.block_params(normalized_block)[0];
+
+    let low_ok_block = builder.create_block();
+    let load_block = builder.create_block();
+    let low_bad = builder
+        .ins()
+        .icmp(IntCC::SignedLessThan, normalized, zero_i64);
+    builder
+        .ins()
+        .brif(low_bad, zero_block, &[], low_ok_block, &[]);
+
+    builder.switch_to_block(low_ok_block);
+    let high_bad = builder
+        .ins()
+        .icmp(IntCC::SignedGreaterThanOrEqual, normalized, len);
+    builder
+        .ins()
+        .brif(high_bad, zero_block, &[], load_block, &[]);
+
+    builder.switch_to_block(load_block);
+    let data_ptr = builder
+        .ins()
+        .load(I64, MemFlags::new(), ptr, TALQOR_VECTOR_DATA_PTR_OFFSET);
+    let elem_size = builder.ins().iconst(I64, TALQOR_VECTOR_ELEMENT_BYTES);
+    let byte_offset = builder.ins().imul(normalized, elem_size);
+    let elem_ptr = builder.ins().iadd(data_ptr, byte_offset);
+    let loaded = builder.ins().load(F64, MemFlags::new(), elem_ptr, 0);
+    jump_with_value(builder, done_block, loaded);
+
+    builder.switch_to_block(done_block);
+    builder.block_params(done_block)[0]
+}
+
+fn jump_with_value(builder: &mut FunctionBuilder, block: Block, value: Value) {
+    let args = [BlockArg::Value(value)];
+    builder.ins().jump(block, &args);
+}
+
 // ---------------------------------------------------------------------------
 // Emit a MIR RValue as Cranelift instructions, return the result Value
 // ---------------------------------------------------------------------------
@@ -1754,6 +1938,12 @@ fn emit_rvalue<M: Module>(
             arg_types,
             ret_ty,
         } => {
+            if let Some(value) = try_emit_runtime_intrinsic_fast_path(
+                builder, func, args, arg_types, *ret_ty, vars, locals,
+            ) {
+                return value;
+            }
+
             let func_ref = func_refs
                 .get(func.as_str())
                 .unwrap_or_else(|| panic!("undefined runtime function in codegen: {}", func));
@@ -2128,5 +2318,31 @@ fn emit_arc_cleanup(
         let tag_val = builder.ins().iconst(I64, tag);
         let ptr_val = builder.use_var(variables[i]);
         builder.ins().call(*release_ref, &[tag_val, ptr_val]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backend_runtime_fast_path_recognizes_v14_intrinsics() {
+        assert_eq!(
+            backend_runtime_fast_path("talqor_intrinsic_list_len_known"),
+            Some(BackendRuntimeFastPath::ContainerLenLoad)
+        );
+        assert_eq!(
+            backend_runtime_fast_path("talqor_intrinsic_vector_len_known"),
+            Some(BackendRuntimeFastPath::ContainerLenLoad)
+        );
+        assert_eq!(
+            backend_runtime_fast_path("talqor_intrinsic_vector_get_unchecked_guarded"),
+            Some(BackendRuntimeFastPath::GuardedVectorLoad)
+        );
+        assert_eq!(
+            backend_runtime_fast_path("talqor_intrinsic_string_builder_finish"),
+            Some(BackendRuntimeFastPath::Identity)
+        );
+        assert_eq!(backend_runtime_fast_path("talqor_vec_get"), None);
     }
 }
