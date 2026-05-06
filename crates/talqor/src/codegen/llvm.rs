@@ -267,7 +267,27 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                 Some(RtTy::I64),
             ),
             (
+                "talqor_intrinsic_list_borrowed_slice_hit",
+                &[RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_intrinsic_list_get_data_fused_i64",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_intrinsic_list_pipeline_fusion_hit",
+                &[RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
                 "talqor_intrinsic_vector_len_known",
+                &[RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_intrinsic_vector_borrowed_slice_hit",
                 &[RtTy::I64],
                 Some(RtTy::I64),
             ),
@@ -292,6 +312,21 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                 Some(RtTy::I64),
             ),
             (
+                "talqor_intrinsic_string_builder_append_int",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_intrinsic_string_builder_append_float",
+                &[RtTy::I64, RtTy::F64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_intrinsic_string_builder_append_bool",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
                 "talqor_intrinsic_string_builder_finish",
                 &[RtTy::I64],
                 Some(RtTy::I64),
@@ -304,6 +339,16 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
             (
                 "talqor_intrinsic_task_await_ready_fast",
                 &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_intrinsic_task_elision_hit",
+                &[RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_intrinsic_json_literal_specialization_hit",
+                &[RtTy::I64],
                 Some(RtTy::I64),
             ),
             ("talqor_task_note_await_ready", &[], None),
@@ -384,6 +429,7 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
             ("talqor_str_len", &[RtTy::I64], Some(RtTy::I64)),
             // Math / builtins
             ("talqor_pow_int", &[RtTy::I64, RtTy::I64], Some(RtTy::I64)),
+            ("talqor_int_decimal_len", &[RtTy::I64], Some(RtTy::I64)),
             ("talqor_pow_float", &[RtTy::F64, RtTy::F64], Some(RtTy::F64)),
             (
                 "talqor_range",
@@ -1556,6 +1602,36 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                 self.call_rt(
                     "talqor_str_lit",
                     &[
+                        basic_to_meta(ptr_i64.as_basic_value_enum()),
+                        basic_to_meta(len.as_basic_value_enum()),
+                    ],
+                    false,
+                )
+            }
+
+            MirRValue::StringBuilderAppendLiteral {
+                builder: builder_op,
+                text,
+            } => {
+                let builder_value =
+                    self.load_operand_as(builder_op, allocas, locals, self.ctx.i64_type().into());
+                let ptr_i64 = if text.is_empty() {
+                    self.ctx.i64_type().const_zero()
+                } else {
+                    let gs = self
+                        .builder
+                        .build_global_string_ptr(text, "sb_lit")
+                        .expect("global_string_ptr");
+                    let ptr = gs.as_pointer_value();
+                    self.builder
+                        .build_ptr_to_int(ptr, self.ctx.i64_type(), "sb_lit_ptr")
+                        .expect("ptr_to_int")
+                };
+                let len = self.ctx.i64_type().const_int(text.len() as u64, false);
+                self.call_rt(
+                    "talqor_intrinsic_string_builder_append_literal",
+                    &[
+                        basic_to_meta(builder_value),
                         basic_to_meta(ptr_i64.as_basic_value_enum()),
                         basic_to_meta(len.as_basic_value_enum()),
                     ],

@@ -102,6 +102,10 @@ pub enum MirRValue {
     StrFromFloat(MirOperand),
     StrConcat(MirOperand, MirOperand),
     StringLit(String),
+    StringBuilderAppendLiteral {
+        builder: MirOperand,
+        text: String,
+    },
     // Power operations (replace placeholder)
     PowInt(MirOperand, MirOperand),
     PowFloat(MirOperand, MirOperand),

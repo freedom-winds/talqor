@@ -321,7 +321,8 @@ fn is_pure_helper_body(func: &MirFunction) -> bool {
                 | MirRValue::StrFromInt(_)
                 | MirRValue::StrFromFloat(_)
                 | MirRValue::StrConcat(_, _)
-                | MirRValue::StringLit(_) => false,
+                | MirRValue::StringLit(_)
+                | MirRValue::StringBuilderAppendLiteral { .. } => false,
             },
         })
     })

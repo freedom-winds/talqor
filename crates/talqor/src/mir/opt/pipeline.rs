@@ -10,12 +10,16 @@ use super::analysis::{
 };
 use super::arc_cleanup::ArcCleanupPass;
 use super::async_ready::{analyze_async_readiness, AsyncReadinessClass};
+use super::async_shadow::AsyncShadowRewritePass;
 use super::async_spill::AsyncSpillNarrowingPass;
 use super::bounds::BoundsCheckHoistingPass;
 use super::call_graph::{analyze_call_graph, CallGraph};
 use super::cfg::CfgSimplifyPass;
 use super::compact_locals::CompactLocalsPass;
 use super::const_prop::LocalConstCopyPropPass;
+use super::container_v15::{
+    BorrowedSliceLoopPass, ListFusedElementLoadPass, ListPipelineFusionPass, ListReservedPushPass,
+};
 use super::dce::DeadAssignElimPass;
 use super::effect::{classify_runtime_call, RuntimeEffect};
 use super::escape_v2::analyze_escape_v2;
@@ -24,6 +28,8 @@ use super::inline::InlineSmallLeafPass;
 use super::intrinsic::{
     is_intrinsic_runtime_call, MirRuntimeIntrinsic, RuntimeIntrinsicRecognitionPass,
 };
+use super::json_v15::JsonLiteralSpecializationPass;
+use super::miss::{analyze_optimization_records, OptimizationOutcome};
 use super::ownership::analyze_ownership;
 use super::pass::{MirPass, OptLevel, OptimizeOptions, PassContext};
 use super::scalar_loop::ScalarSsaOptimizationPass;
@@ -31,6 +37,7 @@ use super::shape::analyze_shapes;
 use super::specialize::ArgSpecializationPass;
 use super::sroa::ScalarReplacementPass;
 use super::string_builder::StringBuilderLoweringPass;
+use super::text_len::TextLenSpecializationPass;
 use super::verify::verify_module;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -89,6 +96,9 @@ pub struct ModuleStats {
     pub escape_task_spilled: usize,
     pub escape_runtime_callback_args: usize,
     pub escape_unknown_call_args: usize,
+    pub optimization_candidates: usize,
+    pub optimization_hits: usize,
+    pub optimization_misses: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -153,8 +163,14 @@ pub struct FunctionStats {
     pub escape_task_spilled: usize,
     pub escape_runtime_callback_args: usize,
     pub escape_unknown_call_args: usize,
+    pub optimization_candidates: usize,
+    pub optimization_hits: usize,
+    pub optimization_misses: usize,
     pub shape_diagnostics: Vec<String>,
     pub escape_diagnostics: Vec<String>,
+    pub optimization_records: Vec<String>,
+    pub optimization_records_by_candidate: BTreeMap<String, usize>,
+    pub optimization_misses_by_reason: BTreeMap<String, usize>,
     pub runtime_calls_by_callee: BTreeMap<String, usize>,
     pub runtime_calls_by_effect: BTreeMap<String, usize>,
 }
@@ -274,6 +290,7 @@ fn build_pipeline(level: OptLevel) -> Vec<Box<dyn MirPass>> {
             Box::<CfgSimplifyPass>::default(),
             Box::<RuntimeIntrinsicRecognitionPass>::default(),
             Box::<BoundsCheckHoistingPass>::default(),
+            Box::<AsyncShadowRewritePass>::default(),
             Box::<ArcCleanupPass>::default(),
             Box::<AsyncSpillNarrowingPass>::default(),
             Box::<CompactLocalsPass>::default(),
@@ -284,20 +301,31 @@ fn build_pipeline(level: OptLevel) -> Vec<Box<dyn MirPass>> {
             Box::<DeadAssignElimPass>::default(),
             Box::<CfgSimplifyPass>::default(),
             Box::<RuntimeIntrinsicRecognitionPass>::default(),
+            Box::<ListReservedPushPass>::default(),
             Box::<ListDirectIterationPass>::default(),
             Box::<BoundsCheckHoistingPass>::default(),
+            Box::<ListFusedElementLoadPass>::default(),
+            Box::<BorrowedSliceLoopPass>::default(),
+            Box::<ListPipelineFusionPass>::default(),
             Box::<ArgSpecializationPass>::default(),
             Box::<LocalConstCopyPropPass>::default(),
             Box::<DeadAssignElimPass>::default(),
             Box::<CfgSimplifyPass>::default(),
             Box::<InlineSmallLeafPass>::default(),
             Box::<StringBuilderLoweringPass>::default(),
+            Box::<DeadAssignElimPass>::default(),
+            Box::<TextLenSpecializationPass>::default(),
+            Box::<JsonLiteralSpecializationPass>::default(),
             Box::<ScalarSsaOptimizationPass>::default(),
             Box::<ScalarReplacementPass>::default(),
             Box::<BoundsCheckHoistingPass>::default(),
+            Box::<ListFusedElementLoadPass>::default(),
+            Box::<BorrowedSliceLoopPass>::default(),
+            Box::<ListPipelineFusionPass>::default(),
             Box::<LocalConstCopyPropPass>::default(),
             Box::<DeadAssignElimPass>::default(),
             Box::<CfgSimplifyPass>::default(),
+            Box::<AsyncShadowRewritePass>::default(),
             Box::<ArcCleanupPass>::default(),
             Box::<AsyncSpillNarrowingPass>::default(),
             Box::<CompactLocalsPass>::default(),
@@ -372,6 +400,9 @@ pub fn collect_diagnostics(module: &MirModule) -> ModuleDiagnostics {
         totals.escape_task_spilled += stats.escape_task_spilled;
         totals.escape_runtime_callback_args += stats.escape_runtime_callback_args;
         totals.escape_unknown_call_args += stats.escape_unknown_call_args;
+        totals.optimization_candidates += stats.optimization_candidates;
+        totals.optimization_hits += stats.optimization_hits;
+        totals.optimization_misses += stats.optimization_misses;
         functions.push(stats);
     }
 
@@ -473,6 +504,18 @@ fn analyze_function(func: &crate::mir::MirFunction, call_graph: &CallGraph) -> F
                         range_runtime_calls += 1;
                     }
                 }
+                MirStmt::Assign(_, MirRValue::StringBuilderAppendLiteral { .. }) => {
+                    let callee = MirRuntimeIntrinsic::StringBuilderAppendLiteral.runtime_name();
+                    runtime_calls += 1;
+                    runtime_intrinsic_calls += 1;
+                    backend_runtime_intrinsic_fallbacks += 1;
+                    *runtime_calls_by_callee
+                        .entry(callee.to_string())
+                        .or_insert(0) += 1;
+                    *runtime_calls_by_effect
+                        .entry(runtime_effect_label(RuntimeEffect::Impure).to_string())
+                        .or_insert(0) += 1;
+                }
                 MirStmt::Assign(_, MirRValue::BinaryOp(BinaryOp::Eq, left, right, _))
                     if func.is_async_resume
                         && is_async_state_test(left, right, &task_state_locals) =>
@@ -530,6 +573,31 @@ fn analyze_function(func: &crate::mir::MirFunction, call_graph: &CallGraph) -> F
         .diagnostics
         .iter()
         .map(|diag| format!("%{} {}: {}", diag.local, diag.class.label(), diag.reason))
+        .collect::<Vec<_>>();
+    let optimization_records = analyze_optimization_records(func);
+    let optimization_hits = optimization_records
+        .iter()
+        .filter(|record| record.outcome == OptimizationOutcome::Hit)
+        .count();
+    let optimization_misses = optimization_records
+        .iter()
+        .filter(|record| record.outcome == OptimizationOutcome::Miss)
+        .count();
+    let mut optimization_records_by_candidate = BTreeMap::new();
+    let mut optimization_misses_by_reason = BTreeMap::new();
+    for record in &optimization_records {
+        *optimization_records_by_candidate
+            .entry(record.candidate.label().to_string())
+            .or_insert(0) += 1;
+        if record.outcome == OptimizationOutcome::Miss {
+            *optimization_misses_by_reason
+                .entry(record.reason.label().to_string())
+                .or_insert(0) += 1;
+        }
+    }
+    let optimization_record_diagnostics = optimization_records
+        .iter()
+        .map(|record| record.diagnostic())
         .collect::<Vec<_>>();
     let async_readiness = analyze_async_readiness(func);
     let (
@@ -629,6 +697,12 @@ fn analyze_function(func: &crate::mir::MirFunction, call_graph: &CallGraph) -> F
         escape_unknown_call_args: escape.counts.unknown_call_args,
         shape_diagnostics,
         escape_diagnostics,
+        optimization_candidates: optimization_records.len(),
+        optimization_hits,
+        optimization_misses,
+        optimization_records: optimization_record_diagnostics,
+        optimization_records_by_candidate,
+        optimization_misses_by_reason,
         runtime_calls_by_callee,
         runtime_calls_by_effect,
     }
@@ -853,6 +927,11 @@ fn render_rvalue(rvalue: &MirRValue) -> String {
             )
         }
         MirRValue::StringLit(text) => format!("string_lit {:?}", text),
+        MirRValue::StringBuilderAppendLiteral { builder, text } => format!(
+            "intrinsic string_builder_append_literal({}, {:?}) -> String",
+            render_operand(builder),
+            text
+        ),
         MirRValue::PowInt(left, right) => {
             format!(
                 "pow_int {}, {}",

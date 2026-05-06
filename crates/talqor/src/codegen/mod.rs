@@ -160,7 +160,27 @@ impl<M: Module> CraneliftCompiler<M> {
                 None,
             ),
             ("talqor_intrinsic_list_iter_next_fast", &[I64], Some(I64)),
+            (
+                "talqor_intrinsic_list_borrowed_slice_hit",
+                &[I64],
+                Some(I64),
+            ),
+            (
+                "talqor_intrinsic_list_get_data_fused_i64",
+                &[I64, I64],
+                Some(I64),
+            ),
+            (
+                "talqor_intrinsic_list_pipeline_fusion_hit",
+                &[I64],
+                Some(I64),
+            ),
             ("talqor_intrinsic_vector_len_known", &[I64], Some(I64)),
+            (
+                "talqor_intrinsic_vector_borrowed_slice_hit",
+                &[I64],
+                Some(I64),
+            ),
             (
                 "talqor_intrinsic_vector_get_unchecked_guarded",
                 &[I64, I64],
@@ -177,11 +197,32 @@ impl<M: Module> CraneliftCompiler<M> {
                 &[I64, I64],
                 Some(I64),
             ),
+            (
+                "talqor_intrinsic_string_builder_append_int",
+                &[I64, I64],
+                Some(I64),
+            ),
+            (
+                "talqor_intrinsic_string_builder_append_float",
+                &[I64, F64],
+                Some(I64),
+            ),
+            (
+                "talqor_intrinsic_string_builder_append_bool",
+                &[I64, I64],
+                Some(I64),
+            ),
             ("talqor_intrinsic_string_builder_finish", &[I64], Some(I64)),
             ("talqor_intrinsic_task_ready_value", &[I64, I64], Some(I64)),
             (
                 "talqor_intrinsic_task_await_ready_fast",
                 &[I64, I64],
+                Some(I64),
+            ),
+            ("talqor_intrinsic_task_elision_hit", &[I64], Some(I64)),
+            (
+                "talqor_intrinsic_json_literal_specialization_hit",
+                &[I64],
                 Some(I64),
             ),
             ("talqor_task_note_await_ready", &[], None),
@@ -238,6 +279,7 @@ impl<M: Module> CraneliftCompiler<M> {
             ("talqor_str_len", &[I64], Some(I64)),
             // --- Math / builtins ---
             ("talqor_pow_int", &[I64, I64], Some(I64)),
+            ("talqor_int_decimal_len", &[I64], Some(I64)),
             ("talqor_pow_float", &[F64, F64], Some(F64)),
             ("talqor_range", &[I64, I64, I64], Some(I64)),
             ("talqor_len", &[I64, I64], Some(I64)),
@@ -842,8 +884,24 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
         runtime::talqor_intrinsic_list_iter_next_fast as *const u8,
     );
     jit_builder.symbol(
+        "talqor_intrinsic_list_borrowed_slice_hit",
+        runtime::talqor_intrinsic_list_borrowed_slice_hit as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_intrinsic_list_get_data_fused_i64",
+        runtime::talqor_intrinsic_list_get_data_fused_i64 as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_intrinsic_list_pipeline_fusion_hit",
+        runtime::talqor_intrinsic_list_pipeline_fusion_hit as *const u8,
+    );
+    jit_builder.symbol(
         "talqor_intrinsic_vector_len_known",
         runtime::talqor_intrinsic_vector_len_known as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_intrinsic_vector_borrowed_slice_hit",
+        runtime::talqor_intrinsic_vector_borrowed_slice_hit as *const u8,
     );
     jit_builder.symbol(
         "talqor_intrinsic_vector_get_unchecked_guarded",
@@ -862,6 +920,18 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
         runtime::talqor_intrinsic_string_builder_append_value as *const u8,
     );
     jit_builder.symbol(
+        "talqor_intrinsic_string_builder_append_int",
+        runtime::talqor_intrinsic_string_builder_append_int as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_intrinsic_string_builder_append_float",
+        runtime::talqor_intrinsic_string_builder_append_float as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_intrinsic_string_builder_append_bool",
+        runtime::talqor_intrinsic_string_builder_append_bool as *const u8,
+    );
+    jit_builder.symbol(
         "talqor_intrinsic_string_builder_finish",
         runtime::talqor_intrinsic_string_builder_finish as *const u8,
     );
@@ -872,6 +942,14 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
     jit_builder.symbol(
         "talqor_intrinsic_task_await_ready_fast",
         runtime::talqor_intrinsic_task_await_ready_fast as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_intrinsic_task_elision_hit",
+        runtime::talqor_intrinsic_task_elision_hit as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_intrinsic_json_literal_specialization_hit",
+        runtime::talqor_intrinsic_json_literal_specialization_hit as *const u8,
     );
     jit_builder.symbol(
         "talqor_task_note_await_ready",
@@ -1015,6 +1093,10 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
 
     // Math / builtins
     jit_builder.symbol("talqor_pow_int", runtime::talqor_pow_int as *const u8);
+    jit_builder.symbol(
+        "talqor_int_decimal_len",
+        runtime::talqor_int_decimal_len as *const u8,
+    );
     jit_builder.symbol("talqor_pow_float", runtime::talqor_pow_float as *const u8);
     jit_builder.symbol("talqor_range", runtime::talqor_range as *const u8);
     jit_builder.symbol("talqor_len", runtime::talqor_len as *const u8);
@@ -2114,6 +2196,35 @@ fn emit_rvalue<M: Module>(
             let len_val = builder.ins().iconst(I64, len as i64);
             let fref = func_refs["talqor_str_lit"];
             let inst = builder.ins().call(fref, &[slot_addr, len_val]);
+            builder.inst_results(inst)[0]
+        }
+
+        MirRValue::StringBuilderAppendLiteral {
+            builder: builder_op,
+            text,
+        } => {
+            let builder_val = load_operand(builder, builder_op, vars, locals);
+            let len = text.len();
+            let ptr_val = if len == 0 {
+                builder.ins().iconst(I64, 0)
+            } else {
+                let slot = builder.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    len as u32,
+                    0,
+                ));
+                let slot_addr = builder.ins().stack_addr(I64, slot, 0);
+                for (i, &byte) in text.as_bytes().iter().enumerate() {
+                    let byte_val = builder.ins().iconst(types::I8, byte as i64);
+                    builder
+                        .ins()
+                        .store(MemFlags::new(), byte_val, slot_addr, i as i32);
+                }
+                slot_addr
+            };
+            let len_val = builder.ins().iconst(I64, len as i64);
+            let fref = func_refs["talqor_intrinsic_string_builder_append_literal"];
+            let inst = builder.ins().call(fref, &[builder_val, ptr_val, len_val]);
             builder.inst_results(inst)[0]
         }
     }

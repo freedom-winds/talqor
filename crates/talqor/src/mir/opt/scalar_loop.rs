@@ -470,6 +470,9 @@ fn locals_in_rvalue(rvalue: &MirRValue) -> Vec<LocalId> {
         | MirRValue::StrFromInt(operand)
         | MirRValue::StrFromFloat(operand)
         | MirRValue::UnaryOp(_, operand, _) => collect_local(operand, &mut locals),
+        MirRValue::StringBuilderAppendLiteral { builder, .. } => {
+            collect_local(builder, &mut locals);
+        }
         MirRValue::BinaryOp(_, left, right, _)
         | MirRValue::StrConcat(left, right)
         | MirRValue::PowInt(left, right)

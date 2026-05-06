@@ -10,14 +10,23 @@ pub enum MirRuntimeIntrinsic {
     ListLenKnown,
     ListPushReserved,
     ListIterNextFast,
+    ListBorrowedSliceHit,
+    ListGetDataFusedI64,
+    ListPipelineFusionHit,
     VectorLenKnown,
+    VectorBorrowedSliceHit,
     VectorGetUncheckedGuarded,
     StringBuilderNew,
     StringBuilderAppendLiteral,
     StringBuilderAppendValue,
+    StringBuilderAppendInt,
+    StringBuilderAppendFloat,
+    StringBuilderAppendBool,
     StringBuilderFinish,
     TaskReadyValue,
     TaskAwaitReadyFast,
+    TaskElisionHit,
+    JsonLiteralSpecializationHit,
 }
 
 impl MirRuntimeIntrinsic {
@@ -25,14 +34,23 @@ impl MirRuntimeIntrinsic {
         Self::ListLenKnown,
         Self::ListPushReserved,
         Self::ListIterNextFast,
+        Self::ListBorrowedSliceHit,
+        Self::ListGetDataFusedI64,
+        Self::ListPipelineFusionHit,
         Self::VectorLenKnown,
+        Self::VectorBorrowedSliceHit,
         Self::VectorGetUncheckedGuarded,
         Self::StringBuilderNew,
         Self::StringBuilderAppendLiteral,
         Self::StringBuilderAppendValue,
+        Self::StringBuilderAppendInt,
+        Self::StringBuilderAppendFloat,
+        Self::StringBuilderAppendBool,
         Self::StringBuilderFinish,
         Self::TaskReadyValue,
         Self::TaskAwaitReadyFast,
+        Self::TaskElisionHit,
+        Self::JsonLiteralSpecializationHit,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -40,14 +58,23 @@ impl MirRuntimeIntrinsic {
             Self::ListLenKnown => "list_len_known",
             Self::ListPushReserved => "list_push_reserved",
             Self::ListIterNextFast => "list_iter_next_fast",
+            Self::ListBorrowedSliceHit => "list_borrowed_slice_hit",
+            Self::ListGetDataFusedI64 => "list_get_data_fused_i64",
+            Self::ListPipelineFusionHit => "list_pipeline_fusion_hit",
             Self::VectorLenKnown => "vector_len_known",
+            Self::VectorBorrowedSliceHit => "vector_borrowed_slice_hit",
             Self::VectorGetUncheckedGuarded => "vector_get_unchecked_guarded",
             Self::StringBuilderNew => "string_builder_new",
             Self::StringBuilderAppendLiteral => "string_builder_append_literal",
             Self::StringBuilderAppendValue => "string_builder_append_value",
+            Self::StringBuilderAppendInt => "string_builder_append_int",
+            Self::StringBuilderAppendFloat => "string_builder_append_float",
+            Self::StringBuilderAppendBool => "string_builder_append_bool",
             Self::StringBuilderFinish => "string_builder_finish",
             Self::TaskReadyValue => "task_ready_value",
             Self::TaskAwaitReadyFast => "task_await_ready_fast",
+            Self::TaskElisionHit => "task_elision_hit",
+            Self::JsonLiteralSpecializationHit => "json_literal_specialization_hit",
         }
     }
 
@@ -56,14 +83,25 @@ impl MirRuntimeIntrinsic {
             Self::ListLenKnown => "talqor_intrinsic_list_len_known",
             Self::ListPushReserved => "talqor_intrinsic_list_push_reserved",
             Self::ListIterNextFast => "talqor_intrinsic_list_iter_next_fast",
+            Self::ListBorrowedSliceHit => "talqor_intrinsic_list_borrowed_slice_hit",
+            Self::ListGetDataFusedI64 => "talqor_intrinsic_list_get_data_fused_i64",
+            Self::ListPipelineFusionHit => "talqor_intrinsic_list_pipeline_fusion_hit",
             Self::VectorLenKnown => "talqor_intrinsic_vector_len_known",
+            Self::VectorBorrowedSliceHit => "talqor_intrinsic_vector_borrowed_slice_hit",
             Self::VectorGetUncheckedGuarded => "talqor_intrinsic_vector_get_unchecked_guarded",
             Self::StringBuilderNew => "talqor_intrinsic_string_builder_new",
             Self::StringBuilderAppendLiteral => "talqor_intrinsic_string_builder_append_literal",
             Self::StringBuilderAppendValue => "talqor_intrinsic_string_builder_append_value",
+            Self::StringBuilderAppendInt => "talqor_intrinsic_string_builder_append_int",
+            Self::StringBuilderAppendFloat => "talqor_intrinsic_string_builder_append_float",
+            Self::StringBuilderAppendBool => "talqor_intrinsic_string_builder_append_bool",
             Self::StringBuilderFinish => "talqor_intrinsic_string_builder_finish",
             Self::TaskReadyValue => "talqor_intrinsic_task_ready_value",
             Self::TaskAwaitReadyFast => "talqor_intrinsic_task_await_ready_fast",
+            Self::TaskElisionHit => "talqor_intrinsic_task_elision_hit",
+            Self::JsonLiteralSpecializationHit => {
+                "talqor_intrinsic_json_literal_specialization_hit"
+            }
         }
     }
 
@@ -72,14 +110,23 @@ impl MirRuntimeIntrinsic {
             Self::ListLenKnown => "talqor_list_len",
             Self::ListPushReserved => "talqor_list_push",
             Self::ListIterNextFast => "talqor_iter_next_data",
+            Self::ListBorrowedSliceHit => "talqor_list_len",
+            Self::ListGetDataFusedI64 => "talqor_list_get_data",
+            Self::ListPipelineFusionHit => "talqor_list_len",
             Self::VectorLenKnown => "talqor_vec_len",
+            Self::VectorBorrowedSliceHit => "talqor_vec_len",
             Self::VectorGetUncheckedGuarded => "talqor_vec_get",
             Self::StringBuilderNew => "talqor_str_lit",
             Self::StringBuilderAppendLiteral => "talqor_str_concat",
             Self::StringBuilderAppendValue => "talqor_str_concat",
+            Self::StringBuilderAppendInt => "talqor_str_from_int",
+            Self::StringBuilderAppendFloat => "talqor_str_from_float",
+            Self::StringBuilderAppendBool => "talqor_str_from_bool",
             Self::StringBuilderFinish => "talqor_str_lit",
             Self::TaskReadyValue => "talqor_task_new",
             Self::TaskAwaitReadyFast => "talqor_task_await_result",
+            Self::TaskElisionHit => "talqor_task_run",
+            Self::JsonLiteralSpecializationHit => "talqor_json_dumps_dict",
         }
     }
 
@@ -88,14 +135,23 @@ impl MirRuntimeIntrinsic {
             Self::ListLenKnown => &[TyKind::List],
             Self::ListPushReserved => &[TyKind::List, TyKind::Int64, TyKind::Int64],
             Self::ListIterNextFast => &[TyKind::Iterator],
+            Self::ListBorrowedSliceHit => &[TyKind::List],
+            Self::ListGetDataFusedI64 => &[TyKind::List, TyKind::Int64],
+            Self::ListPipelineFusionHit => &[TyKind::Int64],
             Self::VectorLenKnown => &[TyKind::Vector],
+            Self::VectorBorrowedSliceHit => &[TyKind::Vector],
             Self::VectorGetUncheckedGuarded => &[TyKind::Vector, TyKind::Int64],
             Self::StringBuilderNew => &[TyKind::Int64],
             Self::StringBuilderAppendLiteral => &[TyKind::String, TyKind::Int64, TyKind::Int64],
             Self::StringBuilderAppendValue => &[TyKind::String, TyKind::String],
+            Self::StringBuilderAppendInt => &[TyKind::String, TyKind::Int64],
+            Self::StringBuilderAppendFloat => &[TyKind::String, TyKind::Float64],
+            Self::StringBuilderAppendBool => &[TyKind::String, TyKind::Bool],
             Self::StringBuilderFinish => &[TyKind::String],
             Self::TaskReadyValue => &[TyKind::Int64, TyKind::Int64],
             Self::TaskAwaitReadyFast => &[TyKind::Task, TyKind::Task],
+            Self::TaskElisionHit => &[TyKind::Int64],
+            Self::JsonLiteralSpecializationHit => &[TyKind::Int64],
         }
     }
 
@@ -104,14 +160,23 @@ impl MirRuntimeIntrinsic {
             Self::ListLenKnown => TyKind::Int64,
             Self::ListPushReserved => TyKind::Void,
             Self::ListIterNextFast => TyKind::Int64,
+            Self::ListBorrowedSliceHit => TyKind::Int64,
+            Self::ListGetDataFusedI64 => TyKind::Int64,
+            Self::ListPipelineFusionHit => TyKind::Int64,
             Self::VectorLenKnown => TyKind::Int64,
+            Self::VectorBorrowedSliceHit => TyKind::Int64,
             Self::VectorGetUncheckedGuarded => TyKind::Float64,
             Self::StringBuilderNew => TyKind::String,
             Self::StringBuilderAppendLiteral => TyKind::String,
             Self::StringBuilderAppendValue => TyKind::String,
+            Self::StringBuilderAppendInt => TyKind::String,
+            Self::StringBuilderAppendFloat => TyKind::String,
+            Self::StringBuilderAppendBool => TyKind::String,
             Self::StringBuilderFinish => TyKind::String,
             Self::TaskReadyValue => TyKind::Task,
             Self::TaskAwaitReadyFast => TyKind::Int64,
+            Self::TaskElisionHit => TyKind::Int64,
+            Self::JsonLiteralSpecializationHit => TyKind::Int64,
         }
     }
 
@@ -119,13 +184,22 @@ impl MirRuntimeIntrinsic {
         match self {
             Self::ListLenKnown
             | Self::VectorLenKnown
+            | Self::ListGetDataFusedI64
             | Self::VectorGetUncheckedGuarded
             | Self::StringBuilderFinish => RuntimeEffect::ReadOnly,
             Self::ListPushReserved
             | Self::ListIterNextFast
+            | Self::ListBorrowedSliceHit
+            | Self::ListPipelineFusionHit
+            | Self::VectorBorrowedSliceHit
             | Self::StringBuilderAppendLiteral
             | Self::StringBuilderAppendValue
-            | Self::TaskAwaitReadyFast => RuntimeEffect::Impure,
+            | Self::StringBuilderAppendInt
+            | Self::StringBuilderAppendFloat
+            | Self::StringBuilderAppendBool
+            | Self::TaskAwaitReadyFast
+            | Self::TaskElisionHit
+            | Self::JsonLiteralSpecializationHit => RuntimeEffect::Impure,
             Self::StringBuilderNew | Self::TaskReadyValue => RuntimeEffect::AllocOnly,
         }
     }

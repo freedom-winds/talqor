@@ -69,9 +69,6 @@ fn match_list_iter_pattern(
     func: &MirFunction,
     loop_info: &super::analysis::LoopInfo,
 ) -> Option<ListIterPattern> {
-    if loop_info.body.len() != 2 {
-        return None;
-    }
     let preheader = loop_info.preheader?;
     let header = loop_info.header;
     let header_block = &func.blocks[header as usize];
@@ -95,13 +92,6 @@ fn match_list_iter_pattern(
     } else {
         *then_block
     };
-    if !matches!(
-        func.blocks[body as usize].terminator,
-        Some(MirTerminator::Goto(target)) if target == header
-    ) {
-        return None;
-    }
-
     let has_next_local = local_operand(cond)?;
     let iter_local = match_iter_has_next(header_block, has_next_local)?;
     let list_local = match_iter_from_list(&func.blocks[preheader as usize], iter_local)?;

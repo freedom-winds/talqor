@@ -76,6 +76,7 @@ fn is_safe_to_delete_when_dead(rvalue: &MirRValue) -> bool {
         | MirRValue::StrFromFloat(_)
         | MirRValue::StrConcat(_, _)
         | MirRValue::StringLit(_) => true,
+        MirRValue::StringBuilderAppendLiteral { .. } => false,
         MirRValue::RuntimeCall { func, .. } => matches!(
             classify_runtime_call(func),
             RuntimeEffect::Pure | RuntimeEffect::ReadOnly | RuntimeEffect::AllocOnly

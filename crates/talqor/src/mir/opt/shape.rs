@@ -178,6 +178,7 @@ fn infer_rvalue_shape(rvalue: &MirRValue, analysis: &ShapeAnalysis) -> Option<Ru
         | MirRValue::StrFromInt(_)
         | MirRValue::StrFromFloat(_)
         | MirRValue::StrConcat(_, _) => Some(RuntimeShape::String),
+        MirRValue::StringBuilderAppendLiteral { .. } => Some(RuntimeShape::StringBuilderCandidate),
         MirRValue::RuntimeCall { func, args, .. } => runtime_call_shape(func, args),
         MirRValue::Call { .. }
         | MirRValue::ClosureCall { .. }
@@ -215,7 +216,10 @@ fn runtime_call_shape(func: &str, _args: &[MirOperand]) -> Option<RuntimeShape> 
         | "talqor_str_replace" => Some(RuntimeShape::String),
         "talqor_intrinsic_string_builder_new"
         | "talqor_intrinsic_string_builder_append_literal"
-        | "talqor_intrinsic_string_builder_append_value" => {
+        | "talqor_intrinsic_string_builder_append_value"
+        | "talqor_intrinsic_string_builder_append_int"
+        | "talqor_intrinsic_string_builder_append_float"
+        | "talqor_intrinsic_string_builder_append_bool" => {
             Some(RuntimeShape::StringBuilderCandidate)
         }
         "talqor_intrinsic_string_builder_finish" => Some(RuntimeShape::String),
@@ -238,6 +242,7 @@ fn shape_reason_for_rvalue(rvalue: &MirRValue) -> &'static str {
         MirRValue::StrFromInt(_) | MirRValue::StrFromFloat(_) | MirRValue::StrConcat(_, _) => {
             "string operation"
         }
+        MirRValue::StringBuilderAppendLiteral { .. } => "string builder literal append",
         MirRValue::RuntimeCall { .. } => "runtime shape summary",
         _ => "no shape summary",
     }

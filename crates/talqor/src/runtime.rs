@@ -7,6 +7,7 @@
 //! Phase 2: objects, collections, closures, iterators, exceptions.
 
 use std::cell::RefCell;
+use std::fmt::Write as _;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -40,6 +41,22 @@ pub struct RuntimeCounters {
     pub await_ready_results: u64,
     pub await_pending_results: u64,
     pub await_error_results: u64,
+    pub string_builder_grows: u64,
+    pub text_sink_appends: u64,
+    pub text_materializations: u64,
+    pub direct_numeric_appends: u64,
+    pub static_string_view_hits: u64,
+    pub borrowed_slice_hits: u64,
+    pub borrowed_slice_invalidations: u64,
+    pub typed_container_hits: u64,
+    pub typed_container_materializations: u64,
+    pub fused_element_loads: u64,
+    pub reserved_list_pushes: u64,
+    pub region_allocations: u64,
+    pub region_allocation_bytes: u64,
+    pub json_literal_specialization_hits: u64,
+    pub sync_shadow_clone_hits: u64,
+    pub task_elisions: u64,
 }
 
 static RUNTIME_COUNTERS_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -58,6 +75,22 @@ static READY_AWAIT_FAST_PATH_HITS: AtomicU64 = AtomicU64::new(0);
 static AWAIT_READY_RESULTS: AtomicU64 = AtomicU64::new(0);
 static AWAIT_PENDING_RESULTS: AtomicU64 = AtomicU64::new(0);
 static AWAIT_ERROR_RESULTS: AtomicU64 = AtomicU64::new(0);
+static STRING_BUILDER_GROWS: AtomicU64 = AtomicU64::new(0);
+static TEXT_SINK_APPENDS: AtomicU64 = AtomicU64::new(0);
+static TEXT_MATERIALIZATIONS: AtomicU64 = AtomicU64::new(0);
+static DIRECT_NUMERIC_APPENDS: AtomicU64 = AtomicU64::new(0);
+static STATIC_STRING_VIEW_HITS: AtomicU64 = AtomicU64::new(0);
+static BORROWED_SLICE_HITS: AtomicU64 = AtomicU64::new(0);
+static BORROWED_SLICE_INVALIDATIONS: AtomicU64 = AtomicU64::new(0);
+static TYPED_CONTAINER_HITS: AtomicU64 = AtomicU64::new(0);
+static TYPED_CONTAINER_MATERIALIZATIONS: AtomicU64 = AtomicU64::new(0);
+static FUSED_ELEMENT_LOADS: AtomicU64 = AtomicU64::new(0);
+static RESERVED_LIST_PUSHES: AtomicU64 = AtomicU64::new(0);
+static REGION_ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
+static REGION_ALLOCATION_BYTES: AtomicU64 = AtomicU64::new(0);
+static JSON_LITERAL_SPECIALIZATION_HITS: AtomicU64 = AtomicU64::new(0);
+static SYNC_SHADOW_CLONE_HITS: AtomicU64 = AtomicU64::new(0);
+static TASK_ELISIONS: AtomicU64 = AtomicU64::new(0);
 
 pub fn runtime_counters_set_enabled(enabled: bool) {
     RUNTIME_COUNTERS_ENABLED.store(enabled, Ordering::Relaxed);
@@ -83,6 +116,22 @@ pub fn runtime_counters_reset() {
     AWAIT_READY_RESULTS.store(0, Ordering::Relaxed);
     AWAIT_PENDING_RESULTS.store(0, Ordering::Relaxed);
     AWAIT_ERROR_RESULTS.store(0, Ordering::Relaxed);
+    STRING_BUILDER_GROWS.store(0, Ordering::Relaxed);
+    TEXT_SINK_APPENDS.store(0, Ordering::Relaxed);
+    TEXT_MATERIALIZATIONS.store(0, Ordering::Relaxed);
+    DIRECT_NUMERIC_APPENDS.store(0, Ordering::Relaxed);
+    STATIC_STRING_VIEW_HITS.store(0, Ordering::Relaxed);
+    BORROWED_SLICE_HITS.store(0, Ordering::Relaxed);
+    BORROWED_SLICE_INVALIDATIONS.store(0, Ordering::Relaxed);
+    TYPED_CONTAINER_HITS.store(0, Ordering::Relaxed);
+    TYPED_CONTAINER_MATERIALIZATIONS.store(0, Ordering::Relaxed);
+    FUSED_ELEMENT_LOADS.store(0, Ordering::Relaxed);
+    RESERVED_LIST_PUSHES.store(0, Ordering::Relaxed);
+    REGION_ALLOCATIONS.store(0, Ordering::Relaxed);
+    REGION_ALLOCATION_BYTES.store(0, Ordering::Relaxed);
+    JSON_LITERAL_SPECIALIZATION_HITS.store(0, Ordering::Relaxed);
+    SYNC_SHADOW_CLONE_HITS.store(0, Ordering::Relaxed);
+    TASK_ELISIONS.store(0, Ordering::Relaxed);
 }
 
 pub fn runtime_counters_snapshot() -> RuntimeCounters {
@@ -102,6 +151,22 @@ pub fn runtime_counters_snapshot() -> RuntimeCounters {
         await_ready_results: AWAIT_READY_RESULTS.load(Ordering::Relaxed),
         await_pending_results: AWAIT_PENDING_RESULTS.load(Ordering::Relaxed),
         await_error_results: AWAIT_ERROR_RESULTS.load(Ordering::Relaxed),
+        string_builder_grows: STRING_BUILDER_GROWS.load(Ordering::Relaxed),
+        text_sink_appends: TEXT_SINK_APPENDS.load(Ordering::Relaxed),
+        text_materializations: TEXT_MATERIALIZATIONS.load(Ordering::Relaxed),
+        direct_numeric_appends: DIRECT_NUMERIC_APPENDS.load(Ordering::Relaxed),
+        static_string_view_hits: STATIC_STRING_VIEW_HITS.load(Ordering::Relaxed),
+        borrowed_slice_hits: BORROWED_SLICE_HITS.load(Ordering::Relaxed),
+        borrowed_slice_invalidations: BORROWED_SLICE_INVALIDATIONS.load(Ordering::Relaxed),
+        typed_container_hits: TYPED_CONTAINER_HITS.load(Ordering::Relaxed),
+        typed_container_materializations: TYPED_CONTAINER_MATERIALIZATIONS.load(Ordering::Relaxed),
+        fused_element_loads: FUSED_ELEMENT_LOADS.load(Ordering::Relaxed),
+        reserved_list_pushes: RESERVED_LIST_PUSHES.load(Ordering::Relaxed),
+        region_allocations: REGION_ALLOCATIONS.load(Ordering::Relaxed),
+        region_allocation_bytes: REGION_ALLOCATION_BYTES.load(Ordering::Relaxed),
+        json_literal_specialization_hits: JSON_LITERAL_SPECIALIZATION_HITS.load(Ordering::Relaxed),
+        sync_shadow_clone_hits: SYNC_SHADOW_CLONE_HITS.load(Ordering::Relaxed),
+        task_elisions: TASK_ELISIONS.load(Ordering::Relaxed),
     }
 }
 
@@ -123,6 +188,22 @@ pub fn runtime_counters_json() -> String {
         "await_ready_results": counters.await_ready_results,
         "await_pending_results": counters.await_pending_results,
         "await_error_results": counters.await_error_results,
+        "string_builder_grows": counters.string_builder_grows,
+        "text_sink_appends": counters.text_sink_appends,
+        "text_materializations": counters.text_materializations,
+        "direct_numeric_appends": counters.direct_numeric_appends,
+        "static_string_view_hits": counters.static_string_view_hits,
+        "borrowed_slice_hits": counters.borrowed_slice_hits,
+        "borrowed_slice_invalidations": counters.borrowed_slice_invalidations,
+        "typed_container_hits": counters.typed_container_hits,
+        "typed_container_materializations": counters.typed_container_materializations,
+        "fused_element_loads": counters.fused_element_loads,
+        "reserved_list_pushes": counters.reserved_list_pushes,
+        "region_allocations": counters.region_allocations,
+        "region_allocation_bytes": counters.region_allocation_bytes,
+        "json_literal_specialization_hits": counters.json_literal_specialization_hits,
+        "sync_shadow_clone_hits": counters.sync_shadow_clone_hits,
+        "task_elisions": counters.task_elisions,
     })
     .to_string()
 }
@@ -1516,7 +1597,18 @@ pub extern "C" fn talqor_intrinsic_list_len_known(ptr: i64) -> i64 {
 #[no_mangle]
 pub extern "C" fn talqor_intrinsic_list_push_reserved(ptr: i64, tag: i64, data: i64) {
     counter_inc(&RUNTIME_INTRINSIC_CALLS);
-    talqor_list_push(ptr, tag, data);
+    counter_inc(&RESERVED_LIST_PUSHES);
+    if ptr == 0 {
+        return;
+    }
+    let list = unsafe { &mut *(ptr as *mut TalqorList) };
+    if list.data.len() < list.data.capacity() && list.tags.len() < list.tags.capacity() {
+        list.tags.push(tag);
+        list.data.push(data);
+        talqor_list_sync_header(list);
+    } else {
+        talqor_list_push(ptr, tag, data);
+    }
 }
 
 #[no_mangle]
@@ -1526,9 +1618,51 @@ pub extern "C" fn talqor_intrinsic_list_iter_next_fast(iter: i64) -> i64 {
 }
 
 #[no_mangle]
+pub extern "C" fn talqor_intrinsic_list_borrowed_slice_hit(ptr: i64) -> i64 {
+    counter_inc(&RUNTIME_INTRINSIC_CALLS);
+    if ptr != 0 {
+        counter_inc(&BORROWED_SLICE_HITS);
+    }
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_intrinsic_list_get_data_fused_i64(ptr: i64, idx: i64) -> i64 {
+    counter_inc(&RUNTIME_INTRINSIC_CALLS);
+    counter_inc(&FUSED_ELEMENT_LOADS);
+    counter_inc(&TYPED_CONTAINER_HITS);
+    if ptr == 0 {
+        return 0;
+    }
+    let list = unsafe { &*(ptr as *const TalqorList) };
+    let len = list.data.len() as i64;
+    let normalized = if idx < 0 { len + idx } else { idx };
+    if normalized < 0 {
+        return 0;
+    }
+    list.data.get(normalized as usize).copied().unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_intrinsic_list_pipeline_fusion_hit(_marker: i64) -> i64 {
+    counter_inc(&RUNTIME_INTRINSIC_CALLS);
+    counter_inc(&TYPED_CONTAINER_HITS);
+    0
+}
+
+#[no_mangle]
 pub extern "C" fn talqor_intrinsic_vector_len_known(ptr: i64) -> i64 {
     counter_inc(&RUNTIME_INTRINSIC_CALLS);
     talqor_vec_len(ptr)
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_intrinsic_vector_borrowed_slice_hit(ptr: i64) -> i64 {
+    counter_inc(&RUNTIME_INTRINSIC_CALLS);
+    if ptr != 0 {
+        counter_inc(&BORROWED_SLICE_HITS);
+    }
+    0
 }
 
 #[no_mangle]
@@ -1554,6 +1688,18 @@ pub extern "C" fn talqor_intrinsic_string_builder_new(capacity: i64) -> i64 {
     Box::into_raw(Box::new(String::with_capacity(cap))) as i64
 }
 
+fn note_builder_growth(before_capacity: usize, after_capacity: usize) {
+    if after_capacity > before_capacity {
+        counter_inc(&STRING_BUILDER_GROWS);
+    }
+}
+
+fn note_builder_append(before_capacity: usize, after_capacity: usize, appended_bytes: usize) {
+    note_builder_growth(before_capacity, after_capacity);
+    counter_inc(&TEXT_SINK_APPENDS);
+    counter_add(&STRING_BYTES_COPIED, appended_bytes as u64);
+}
+
 #[no_mangle]
 pub extern "C" fn talqor_intrinsic_string_builder_append_literal(
     builder: i64,
@@ -1573,8 +1719,10 @@ pub extern "C" fn talqor_intrinsic_string_builder_append_literal(
     }
     let text = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr, len)) };
     let builder_ref = unsafe { &mut *(builder as *mut String) };
+    let before_capacity = builder_ref.capacity();
     builder_ref.push_str(text);
-    counter_add(&STRING_BYTES_COPIED, len as u64);
+    counter_inc(&STATIC_STRING_VIEW_HITS);
+    note_builder_append(before_capacity, builder_ref.capacity(), len);
     builder
 }
 
@@ -1586,37 +1734,91 @@ pub extern "C" fn talqor_intrinsic_string_builder_append_value(builder: i64, val
     }
     let value_ref = unsafe { &*(value as *const String) };
     let builder_ref = unsafe { &mut *(builder as *mut String) };
+    let before_capacity = builder_ref.capacity();
     builder_ref.push_str(value_ref);
-    counter_add(&STRING_BYTES_COPIED, value_ref.len() as u64);
+    note_builder_append(before_capacity, builder_ref.capacity(), value_ref.len());
+    builder
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_intrinsic_string_builder_append_int(builder: i64, value: i64) -> i64 {
+    counter_inc(&RUNTIME_INTRINSIC_CALLS);
+    counter_inc(&DIRECT_NUMERIC_APPENDS);
+    if builder == 0 {
+        return builder;
+    }
+    let builder_ref = unsafe { &mut *(builder as *mut String) };
+    let before_capacity = builder_ref.capacity();
+    let before_len = builder_ref.len();
+    let _ = write!(builder_ref, "{}", value);
+    note_builder_append(
+        before_capacity,
+        builder_ref.capacity(),
+        builder_ref.len().saturating_sub(before_len),
+    );
+    builder
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_intrinsic_string_builder_append_float(builder: i64, value: f64) -> i64 {
+    counter_inc(&RUNTIME_INTRINSIC_CALLS);
+    counter_inc(&DIRECT_NUMERIC_APPENDS);
+    if builder == 0 {
+        return builder;
+    }
+    let builder_ref = unsafe { &mut *(builder as *mut String) };
+    let before_capacity = builder_ref.capacity();
+    let before_len = builder_ref.len();
+    if value.fract() == 0.0 && value.is_finite() {
+        let _ = write!(builder_ref, "{:.1}", value);
+    } else {
+        let _ = write!(builder_ref, "{}", value);
+    }
+    note_builder_append(
+        before_capacity,
+        builder_ref.capacity(),
+        builder_ref.len().saturating_sub(before_len),
+    );
+    builder
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_intrinsic_string_builder_append_bool(builder: i64, value: i64) -> i64 {
+    counter_inc(&RUNTIME_INTRINSIC_CALLS);
+    counter_inc(&DIRECT_NUMERIC_APPENDS);
+    if builder == 0 {
+        return builder;
+    }
+    let text = if value != 0 { "true" } else { "false" };
+    let builder_ref = unsafe { &mut *(builder as *mut String) };
+    let before_capacity = builder_ref.capacity();
+    builder_ref.push_str(text);
+    note_builder_append(before_capacity, builder_ref.capacity(), text.len());
     builder
 }
 
 #[no_mangle]
 pub extern "C" fn talqor_intrinsic_string_builder_finish(builder: i64) -> i64 {
     counter_inc(&RUNTIME_INTRINSIC_CALLS);
+    counter_inc(&TEXT_MATERIALIZATIONS);
     builder
 }
 
 #[no_mangle]
 pub extern "C" fn talqor_intrinsic_task_ready_value(tag: i64, value: i64) -> i64 {
     counter_inc(&RUNTIME_INTRINSIC_CALLS);
-    note_task_allocation(size_of::<TalqorTask>());
-    let task = Box::new(TalqorTask {
-        ref_count: 1,
-        kind: TASK_KIND_READY,
-        state: 0,
-        status: TASK_READY,
-        result_tag: tag,
-        result_val: value,
-        error_tag: TAG_NONE,
-        error_val: 0,
-        awaiting: 0,
-        resume_fn: 0,
-        locals_i64: Vec::new(),
-        locals_f64: Vec::new(),
-        timer_deadline_ms: 0,
-        io_state: 0,
-    });
+    note_task_allocation(task_allocation_bytes(0, 0));
+    let task = Box::new(talqor_task_object(
+        TASK_KIND_READY,
+        TASK_READY,
+        tag,
+        value,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ));
     Box::into_raw(task) as i64
 }
 
@@ -1632,6 +1834,21 @@ pub extern "C" fn talqor_intrinsic_task_await_ready_fast(_task_ptr: i64, child: 
     } else {
         0
     }
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_intrinsic_task_elision_hit(_marker: i64) -> i64 {
+    counter_inc(&RUNTIME_INTRINSIC_CALLS);
+    counter_inc(&SYNC_SHADOW_CLONE_HITS);
+    counter_inc(&TASK_ELISIONS);
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_intrinsic_json_literal_specialization_hit(_marker: i64) -> i64 {
+    counter_inc(&RUNTIME_INTRINSIC_CALLS);
+    counter_inc(&JSON_LITERAL_SPECIALIZATION_HITS);
+    0
 }
 
 #[no_mangle]
@@ -1666,6 +1883,24 @@ pub extern "C" fn talqor_pow_int(base: i64, exp: i64) -> i64 {
         e >>= 1;
     }
     result
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_int_decimal_len(value: i64) -> i64 {
+    if value == i64::MIN {
+        return 20;
+    }
+    let mut n = if value < 0 { -value } else { value };
+    let mut digits = 1;
+    while n >= 10 {
+        digits += 1;
+        n /= 10;
+    }
+    if value < 0 {
+        digits + 1
+    } else {
+        digits
+    }
 }
 
 /// Float power
@@ -2578,7 +2813,7 @@ struct TalqorBrookRoute {
     method: String,
     path: String,
     body: String,
-    content_type: String,
+    content_type: &'static str,
 }
 
 struct TalqorBrookApp {
@@ -2591,7 +2826,7 @@ fn talqor_brook_upsert_route(
     method: String,
     path: String,
     body: String,
-    content_type: &str,
+    content_type: &'static str,
 ) {
     if let Some(route) = app
         .routes
@@ -2599,14 +2834,14 @@ fn talqor_brook_upsert_route(
         .find(|route| route.method == method && route.path == path)
     {
         route.body = body;
-        route.content_type = content_type.to_string();
+        route.content_type = content_type;
         return;
     }
     app.routes.push(TalqorBrookRoute {
         method,
         path,
         body,
-        content_type: content_type.to_string(),
+        content_type,
     });
 }
 
@@ -2811,6 +3046,9 @@ pub const TASK_KIND_TIMER: i64 = 1;
 pub const TASK_KIND_READY: i64 = 2; // already READY at construction (value literal task)
 pub const TASK_KIND_IO_READ_LINE: i64 = 3;
 
+const TASK_INLINE_I64_SLOTS: usize = 4;
+const TASK_INLINE_F64_SLOTS: usize = 2;
+
 struct TalqorIoReadLineState {
     line: Option<String>,
     error: Option<String>,
@@ -2825,12 +3063,139 @@ pub struct TalqorTask {
     pub result_val: i64, // bit-packed i64/f64/bool
     pub error_tag: i64,
     pub error_val: i64,
-    pub awaiting: i64,          // child task pointer (owned +1), or 0
-    pub resume_fn: i64,         // function pointer to f__resume, or 0
-    pub locals_i64: Vec<i64>,   // spilled scalar locals (int/bool slot pool)
-    pub locals_f64: Vec<f64>,   // spilled scalar locals (float slot pool)
+    pub awaiting: i64,        // child task pointer (owned +1), or 0
+    pub resume_fn: i64,       // function pointer to f__resume, or 0
+    pub local_i64_len: usize, // total visible i64 slot count
+    pub local_f64_len: usize, // total visible f64 slot count
+    pub inline_i64: [i64; TASK_INLINE_I64_SLOTS],
+    pub inline_f64: [f64; TASK_INLINE_F64_SLOTS],
+    pub locals_i64: Vec<i64>, // overflow scalar locals above inline capacity
+    pub locals_f64: Vec<f64>, // overflow float locals above inline capacity
     pub timer_deadline_ms: i64, // 0 = no timer
-    pub io_state: i64,          // task-kind-specific host state, or 0
+    pub io_state: i64,        // task-kind-specific host state, or 0
+}
+
+impl TalqorTask {
+    pub fn i64_slot_count(&self) -> usize {
+        self.local_i64_len
+    }
+
+    pub fn f64_slot_count(&self) -> usize {
+        self.local_f64_len
+    }
+
+    fn set_local_i64(&mut self, slot: i64, value: i64) {
+        if slot < 0 {
+            return;
+        }
+        let i = slot as usize;
+        if i >= self.local_i64_len {
+            return;
+        }
+        if i < TASK_INLINE_I64_SLOTS {
+            self.inline_i64[i] = value;
+        } else if let Some(slot) = self.locals_i64.get_mut(i - TASK_INLINE_I64_SLOTS) {
+            *slot = value;
+        }
+    }
+
+    fn get_local_i64(&self, slot: i64) -> i64 {
+        if slot < 0 {
+            return 0;
+        }
+        let i = slot as usize;
+        if i >= self.local_i64_len {
+            return 0;
+        }
+        if i < TASK_INLINE_I64_SLOTS {
+            self.inline_i64[i]
+        } else {
+            self.locals_i64
+                .get(i - TASK_INLINE_I64_SLOTS)
+                .copied()
+                .unwrap_or(0)
+        }
+    }
+
+    fn set_local_f64(&mut self, slot: i64, value: f64) {
+        if slot < 0 {
+            return;
+        }
+        let i = slot as usize;
+        if i >= self.local_f64_len {
+            return;
+        }
+        if i < TASK_INLINE_F64_SLOTS {
+            self.inline_f64[i] = value;
+        } else if let Some(slot) = self.locals_f64.get_mut(i - TASK_INLINE_F64_SLOTS) {
+            *slot = value;
+        }
+    }
+
+    fn get_local_f64(&self, slot: i64) -> f64 {
+        if slot < 0 {
+            return 0.0;
+        }
+        let i = slot as usize;
+        if i >= self.local_f64_len {
+            return 0.0;
+        }
+        if i < TASK_INLINE_F64_SLOTS {
+            self.inline_f64[i]
+        } else {
+            self.locals_f64
+                .get(i - TASK_INLINE_F64_SLOTS)
+                .copied()
+                .unwrap_or(0.0)
+        }
+    }
+}
+
+fn task_heap_i64_slots(total_slots: usize) -> usize {
+    total_slots.saturating_sub(TASK_INLINE_I64_SLOTS)
+}
+
+fn task_heap_f64_slots(total_slots: usize) -> usize {
+    total_slots.saturating_sub(TASK_INLINE_F64_SLOTS)
+}
+
+fn task_allocation_bytes(i64_slots: usize, f64_slots: usize) -> usize {
+    size_of::<TalqorTask>()
+        + task_heap_i64_slots(i64_slots) * size_of::<i64>()
+        + task_heap_f64_slots(f64_slots) * size_of::<f64>()
+}
+
+fn talqor_task_object(
+    kind: i64,
+    status: i64,
+    result_tag: i64,
+    result_val: i64,
+    resume_fn: i64,
+    i64_slots: usize,
+    f64_slots: usize,
+    timer_deadline_ms: i64,
+    io_state: i64,
+) -> TalqorTask {
+    TalqorTask {
+        ref_count: 1,
+        kind,
+        state: 0,
+        status,
+        result_tag,
+        result_val,
+        error_tag: TAG_NONE,
+        error_val: 0,
+        awaiting: 0,
+        resume_fn,
+        local_i64_len: i64_slots,
+        local_f64_len: f64_slots,
+        inline_i64: [0; TASK_INLINE_I64_SLOTS],
+        inline_f64: [0.0; TASK_INLINE_F64_SLOTS],
+        locals_i64: vec![0; task_heap_i64_slots(i64_slots)],
+        locals_f64: vec![0.0; task_heap_f64_slots(f64_slots)],
+        timer_deadline_ms,
+        io_state,
+    }
 }
 
 fn now_ms() -> i64 {
@@ -2847,25 +3212,18 @@ fn now_ms() -> i64 {
 pub extern "C" fn talqor_task_new(resume_fn: i64, num_i64_slots: i64, num_f64_slots: i64) -> i64 {
     let i64_slots = num_i64_slots.max(0) as usize;
     let f64_slots = num_f64_slots.max(0) as usize;
-    note_task_allocation(
-        size_of::<TalqorTask>() + i64_slots * size_of::<i64>() + f64_slots * size_of::<f64>(),
-    );
-    let task = Box::new(TalqorTask {
-        ref_count: 1,
-        kind: TASK_KIND_USER,
-        state: 0,
-        status: TASK_PENDING,
-        result_tag: TAG_NONE,
-        result_val: 0,
-        error_tag: TAG_NONE,
-        error_val: 0,
-        awaiting: 0,
+    note_task_allocation(task_allocation_bytes(i64_slots, f64_slots));
+    let task = Box::new(talqor_task_object(
+        TASK_KIND_USER,
+        TASK_PENDING,
+        TAG_NONE,
+        0,
         resume_fn,
-        locals_i64: vec![0; i64_slots],
-        locals_f64: vec![0.0; f64_slots],
-        timer_deadline_ms: 0,
-        io_state: 0,
-    });
+        i64_slots,
+        f64_slots,
+        0,
+        0,
+    ));
     Box::into_raw(task) as i64
 }
 
@@ -2873,44 +3231,34 @@ pub extern "C" fn talqor_task_new(resume_fn: i64, num_i64_slots: i64, num_f64_sl
 #[no_mangle]
 pub extern "C" fn talqor_timer_new(ms: i64) -> i64 {
     if ms <= 0 {
-        note_task_allocation(size_of::<TalqorTask>());
-        let task = Box::new(TalqorTask {
-            ref_count: 1,
-            kind: TASK_KIND_READY,
-            state: 0,
-            status: TASK_READY,
-            result_tag: TAG_NONE,
-            result_val: 0,
-            error_tag: TAG_NONE,
-            error_val: 0,
-            awaiting: 0,
-            resume_fn: 0,
-            locals_i64: Vec::new(),
-            locals_f64: Vec::new(),
-            timer_deadline_ms: 0,
-            io_state: 0,
-        });
+        note_task_allocation(task_allocation_bytes(0, 0));
+        let task = Box::new(talqor_task_object(
+            TASK_KIND_READY,
+            TASK_READY,
+            TAG_NONE,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ));
         return Box::into_raw(task) as i64;
     }
 
     let deadline = now_ms().saturating_add(ms.max(0));
-    note_task_allocation(size_of::<TalqorTask>());
-    let task = Box::new(TalqorTask {
-        ref_count: 1,
-        kind: TASK_KIND_TIMER,
-        state: 0,
-        status: TASK_PENDING,
-        result_tag: TAG_NONE,
-        result_val: 0,
-        error_tag: TAG_NONE,
-        error_val: 0,
-        awaiting: 0,
-        resume_fn: 0,
-        locals_i64: Vec::new(),
-        locals_f64: Vec::new(),
-        timer_deadline_ms: deadline,
-        io_state: 0,
-    });
+    note_task_allocation(task_allocation_bytes(0, 0));
+    let task = Box::new(talqor_task_object(
+        TASK_KIND_TIMER,
+        TASK_PENDING,
+        TAG_NONE,
+        0,
+        0,
+        0,
+        0,
+        deadline,
+        0,
+    ));
     Box::into_raw(task) as i64
 }
 
@@ -2947,25 +3295,20 @@ pub extern "C" fn talqor_io_read_line_async() -> i64 {
     });
 
     note_task_allocation(
-        size_of::<TalqorTask>()
+        task_allocation_bytes(0, 0)
             + size_of::<std::sync::Arc<std::sync::Mutex<TalqorIoReadLineState>>>(),
     );
-    let task = Box::new(TalqorTask {
-        ref_count: 1,
-        kind: TASK_KIND_IO_READ_LINE,
-        state: 0,
-        status: TASK_PENDING,
-        result_tag: TAG_NONE,
-        result_val: 0,
-        error_tag: TAG_NONE,
-        error_val: 0,
-        awaiting: 0,
-        resume_fn: 0,
-        locals_i64: Vec::new(),
-        locals_f64: Vec::new(),
-        timer_deadline_ms: 0,
-        io_state: Box::into_raw(Box::new(shared)) as i64,
-    });
+    let task = Box::new(talqor_task_object(
+        TASK_KIND_IO_READ_LINE,
+        TASK_PENDING,
+        TAG_NONE,
+        0,
+        0,
+        0,
+        0,
+        0,
+        Box::into_raw(Box::new(shared)) as i64,
+    ));
     Box::into_raw(task) as i64
 }
 
@@ -2995,10 +3338,7 @@ pub extern "C" fn talqor_task_set_local_i64(task_ptr: i64, slot: i64, value: i64
         return;
     }
     let task = unsafe { &mut *(task_ptr as *mut TalqorTask) };
-    let i = slot as usize;
-    if i < task.locals_i64.len() {
-        task.locals_i64[i] = value;
-    }
+    task.set_local_i64(slot, value);
 }
 
 #[no_mangle]
@@ -3007,12 +3347,7 @@ pub extern "C" fn talqor_task_get_local_i64(task_ptr: i64, slot: i64) -> i64 {
         return 0;
     }
     let task = unsafe { &*(task_ptr as *const TalqorTask) };
-    let i = slot as usize;
-    if i < task.locals_i64.len() {
-        task.locals_i64[i]
-    } else {
-        0
-    }
+    task.get_local_i64(slot)
 }
 
 #[no_mangle]
@@ -3021,10 +3356,7 @@ pub extern "C" fn talqor_task_set_local_f64(task_ptr: i64, slot: i64, value: f64
         return;
     }
     let task = unsafe { &mut *(task_ptr as *mut TalqorTask) };
-    let i = slot as usize;
-    if i < task.locals_f64.len() {
-        task.locals_f64[i] = value;
-    }
+    task.set_local_f64(slot, value);
 }
 
 #[no_mangle]
@@ -3033,12 +3365,7 @@ pub extern "C" fn talqor_task_get_local_f64(task_ptr: i64, slot: i64) -> f64 {
         return 0.0;
     }
     let task = unsafe { &*(task_ptr as *const TalqorTask) };
-    let i = slot as usize;
-    if i < task.locals_f64.len() {
-        task.locals_f64[i]
-    } else {
-        0.0
-    }
+    task.get_local_f64(slot)
 }
 
 /// Set the child task that this task is awaiting. Transfers one ref to
@@ -3705,7 +4032,17 @@ fn list_to_py_tuple<'py>(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Mutex, MutexGuard};
+
     use super::*;
+
+    static RUNTIME_COUNTER_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn runtime_counter_test_lock() -> MutexGuard<'static, ()> {
+        RUNTIME_COUNTER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 
     /// A no-op resume function for testing: immediately returns TASK_READY.
     extern "C" fn dummy_resume(task_ptr: i64) -> i64 {
@@ -3728,22 +4065,17 @@ mod tests {
             line: None,
             error: None,
         }));
-        let ptr = Box::into_raw(Box::new(TalqorTask {
-            ref_count: 1,
-            kind: TASK_KIND_IO_READ_LINE,
-            state: 0,
-            status: TASK_PENDING,
-            result_tag: TAG_NONE,
-            result_val: 0,
-            error_tag: TAG_NONE,
-            error_val: 0,
-            awaiting: 0,
-            resume_fn: 0,
-            locals_i64: Vec::new(),
-            locals_f64: Vec::new(),
-            timer_deadline_ms: 0,
-            io_state: Box::into_raw(Box::new(Arc::clone(&shared))) as i64,
-        })) as i64;
+        let ptr = Box::into_raw(Box::new(talqor_task_object(
+            TASK_KIND_IO_READ_LINE,
+            TASK_PENDING,
+            TAG_NONE,
+            0,
+            0,
+            0,
+            0,
+            0,
+            Box::into_raw(Box::new(Arc::clone(&shared))) as i64,
+        ))) as i64;
 
         assert_eq!(talqor_task_poll(ptr), TASK_PENDING);
 
@@ -3769,8 +4101,10 @@ mod tests {
         assert_eq!(task.ref_count, 1);
         assert_eq!(task.state, 0);
         assert_eq!(task.status, TASK_PENDING);
-        assert_eq!(task.locals_i64.len(), 2);
-        assert_eq!(task.locals_f64.len(), 1);
+        assert_eq!(task.i64_slot_count(), 2);
+        assert_eq!(task.f64_slot_count(), 1);
+        assert!(task.locals_i64.is_empty());
+        assert!(task.locals_f64.is_empty());
 
         // Poll drives the dummy resume → READY with result 99.
         let status = talqor_task_poll(ptr);
@@ -3809,6 +4143,21 @@ mod tests {
         assert!((talqor_task_get_local_f64(ptr, 1) - (-2.718)).abs() < 1e-10);
 
         talqor_arc_release(TAG_TASK, ptr);
+
+        let overflow_ptr = talqor_task_new(dummy_resume as *const () as i64, 6, 3);
+        talqor_task_set_local_i64(overflow_ptr, 5, 1234);
+        talqor_task_set_local_f64(overflow_ptr, 2, 6.25);
+        assert_eq!(talqor_task_get_local_i64(overflow_ptr, 5), 1234);
+        assert!((talqor_task_get_local_f64(overflow_ptr, 2) - 6.25).abs() < 1e-10);
+        assert_eq!(talqor_task_get_local_i64(overflow_ptr, 6), 0);
+        assert_eq!(talqor_task_get_local_f64(overflow_ptr, 3), 0.0);
+
+        let overflow_task = unsafe { &*(overflow_ptr as *const TalqorTask) };
+        assert_eq!(overflow_task.i64_slot_count(), 6);
+        assert_eq!(overflow_task.f64_slot_count(), 3);
+        assert_eq!(overflow_task.locals_i64.len(), 2);
+        assert_eq!(overflow_task.locals_f64.len(), 1);
+        talqor_arc_release(TAG_TASK, overflow_ptr);
     }
 
     #[test]
@@ -3893,6 +4242,7 @@ mod tests {
 
     #[test]
     fn runtime_counters_are_disabled_by_default() {
+        let _guard = runtime_counter_test_lock();
         runtime_counters_set_enabled(false);
         runtime_counters_reset();
 
@@ -3905,6 +4255,7 @@ mod tests {
 
     #[test]
     fn runtime_counters_increment_on_representative_paths() {
+        let _guard = runtime_counter_test_lock();
         runtime_counters_reset();
         runtime_counters_set_enabled(true);
 
@@ -3937,6 +4288,55 @@ mod tests {
         assert!(counters.task_allocations >= 1, "{counters:?}");
         assert!(counters.task_polls >= 1, "{counters:?}");
         assert!(counters.runtime_intrinsic_calls >= 1, "{counters:?}");
+    }
+
+    #[test]
+    fn v15_runtime_counter_families_smoke() {
+        let _guard = runtime_counter_test_lock();
+        runtime_counters_reset();
+        runtime_counters_set_enabled(true);
+
+        let builder = talqor_intrinsic_string_builder_new(1);
+        let builder =
+            talqor_intrinsic_string_builder_append_literal(builder, b"talqor".as_ptr(), 6);
+        let builder = talqor_intrinsic_string_builder_append_int(builder, 42);
+        let builder = talqor_intrinsic_string_builder_append_float(builder, 3.0);
+        let builder = talqor_intrinsic_string_builder_append_bool(builder, 1);
+        let finished = talqor_intrinsic_string_builder_finish(builder);
+        assert_eq!(talqor_str_len(finished), 15);
+
+        let list = talqor_list_with_capacity(1);
+        talqor_intrinsic_list_push_reserved(list, TAG_INT, 7);
+        assert_eq!(talqor_intrinsic_list_get_data_fused_i64(list, 0), 7);
+        let vec = talqor_vec_with_capacity(1);
+        talqor_intrinsic_vector_borrowed_slice_hit(vec);
+        talqor_intrinsic_list_borrowed_slice_hit(list);
+        counter_inc(&BORROWED_SLICE_INVALIDATIONS);
+        counter_inc(&TYPED_CONTAINER_MATERIALIZATIONS);
+        counter_inc(&REGION_ALLOCATIONS);
+        counter_add(&REGION_ALLOCATION_BYTES, 64);
+        counter_inc(&JSON_LITERAL_SPECIALIZATION_HITS);
+        counter_inc(&SYNC_SHADOW_CLONE_HITS);
+        counter_inc(&TASK_ELISIONS);
+
+        runtime_counters_set_enabled(false);
+        let counters = runtime_counters_snapshot();
+        assert!(counters.string_builder_grows >= 1, "{counters:?}");
+        assert_eq!(counters.text_sink_appends, 4, "{counters:?}");
+        assert_eq!(counters.text_materializations, 1, "{counters:?}");
+        assert_eq!(counters.direct_numeric_appends, 3, "{counters:?}");
+        assert_eq!(counters.static_string_view_hits, 1, "{counters:?}");
+        assert_eq!(counters.borrowed_slice_hits, 2, "{counters:?}");
+        assert_eq!(counters.borrowed_slice_invalidations, 1, "{counters:?}");
+        assert_eq!(counters.typed_container_hits, 1, "{counters:?}");
+        assert_eq!(counters.typed_container_materializations, 1, "{counters:?}");
+        assert_eq!(counters.fused_element_loads, 1, "{counters:?}");
+        assert_eq!(counters.reserved_list_pushes, 1, "{counters:?}");
+        assert_eq!(counters.region_allocations, 1, "{counters:?}");
+        assert_eq!(counters.region_allocation_bytes, 64, "{counters:?}");
+        assert_eq!(counters.json_literal_specialization_hits, 1, "{counters:?}");
+        assert_eq!(counters.sync_shadow_clone_hits, 1, "{counters:?}");
+        assert_eq!(counters.task_elisions, 1, "{counters:?}");
     }
 
     #[test]

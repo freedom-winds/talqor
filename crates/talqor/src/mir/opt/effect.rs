@@ -43,6 +43,7 @@ pub fn classify_runtime_call(func: &str) -> RuntimeEffect {
         | "talqor_math_max_f64"
         | "talqor_int_cast"
         | "talqor_float_cast"
+        | "talqor_int_decimal_len"
         | "talqor_str_eq" => RuntimeEffect::Pure,
 
         "talqor_list_len"

@@ -154,6 +154,12 @@ fn remap_rvalue(rvalue: &MirRValue, local_map: &HashMap<LocalId, LocalId>) -> Mi
             remap_operand(right, local_map),
         ),
         MirRValue::StringLit(text) => MirRValue::StringLit(text.clone()),
+        MirRValue::StringBuilderAppendLiteral { builder, text } => {
+            MirRValue::StringBuilderAppendLiteral {
+                builder: remap_operand(builder, local_map),
+                text: text.clone(),
+            }
+        }
         MirRValue::PowInt(left, right) => MirRValue::PowInt(
             remap_operand(left, local_map),
             remap_operand(right, local_map),

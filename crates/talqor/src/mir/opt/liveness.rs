@@ -138,6 +138,9 @@ pub(crate) fn locals_used_in_rvalue(rvalue: &MirRValue) -> HashSet<LocalId> {
         MirRValue::UnaryOp(_, operand, _) => {
             collect_operand_local(operand, &mut locals);
         }
+        MirRValue::StringBuilderAppendLiteral { builder, .. } => {
+            collect_operand_local(builder, &mut locals);
+        }
         MirRValue::Call { args, .. } | MirRValue::RuntimeCall { args, .. } => {
             for arg in args {
                 collect_operand_local(arg, &mut locals);

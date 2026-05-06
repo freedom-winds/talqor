@@ -1,6 +1,7 @@
 use crate::mir::{MirBlock, MirFunction, MirModule, MirOperand, MirRValue, MirStmt, MirTerminator};
 
 use super::intrinsic::MirRuntimeIntrinsic;
+use super::runtime_abi::{display_signature, signature_for_types, signature_matches_intrinsic};
 use super::shape::{
     apply_shape_statement, initial_shape_analysis, operand_has_shape, ShapeAnalysis,
 };
@@ -84,6 +85,9 @@ fn verify_rvalue(
         | MirRValue::PrintStr(op)
         | MirRValue::StrFromInt(op)
         | MirRValue::StrFromFloat(op) => verify_operand(func, block_id, op),
+        MirRValue::StringBuilderAppendLiteral { builder, .. } => {
+            verify_operand(func, block_id, builder)
+        }
         MirRValue::BinaryOp(_, left, right, _)
         | MirRValue::StrConcat(left, right)
         | MirRValue::PowInt(left, right)
@@ -110,13 +114,18 @@ fn verify_rvalue(
             }
             if let Some(intrinsic) = MirRuntimeIntrinsic::from_runtime_name(callee) {
                 if arg_types.as_slice() != intrinsic.arg_types() {
+                    let actual = display_signature(&signature_for_types(arg_types, *ret_ty));
+                    let expected =
+                        display_signature(&super::runtime_abi::intrinsic_signature(intrinsic));
                     return Err(format!(
-                        "MIR verify '{}': block b{} intrinsic {} has arg types {:?}, expected {:?}",
+                        "MIR verify '{}': block b{} intrinsic {} has arg types {:?}, expected {:?} (runtime ABI {} vs {})",
                         func.name,
                         block_id,
                         intrinsic.name(),
                         arg_types,
-                        intrinsic.arg_types()
+                        intrinsic.arg_types(),
+                        actual,
+                        expected
                     ));
                 }
                 if *ret_ty != intrinsic.ret_ty() {
@@ -127,6 +136,14 @@ fn verify_rvalue(
                         intrinsic.name(),
                         ret_ty,
                         intrinsic.ret_ty()
+                    ));
+                }
+                if !signature_matches_intrinsic(intrinsic, arg_types, *ret_ty) {
+                    return Err(format!(
+                        "MIR verify '{}': block b{} intrinsic {} has unstable runtime ABI metadata",
+                        func.name,
+                        block_id,
+                        intrinsic.name()
                     ));
                 }
                 for (arg, expected) in args.iter().zip(intrinsic.arg_types().iter()) {

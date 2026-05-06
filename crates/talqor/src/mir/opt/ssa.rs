@@ -92,6 +92,10 @@ pub enum ScalarSsaRValue {
     StrFromFloat(ScalarSsaOperand),
     StrConcat(ScalarSsaOperand, ScalarSsaOperand),
     StringLit(String),
+    StringBuilderAppendLiteral {
+        builder: ScalarSsaOperand,
+        text: String,
+    },
     PowInt(ScalarSsaOperand, ScalarSsaOperand),
     PowFloat(ScalarSsaOperand, ScalarSsaOperand),
 }
@@ -691,6 +695,12 @@ impl ScalarSsaFunction {
                 ssa_operand_to_mir(right, value_locals),
             ),
             ScalarSsaRValue::StringLit(text) => MirRValue::StringLit(text.clone()),
+            ScalarSsaRValue::StringBuilderAppendLiteral { builder, text } => {
+                MirRValue::StringBuilderAppendLiteral {
+                    builder: ssa_operand_to_mir(builder, value_locals),
+                    text: text.clone(),
+                }
+            }
             ScalarSsaRValue::PowInt(left, right) => MirRValue::PowInt(
                 ssa_operand_to_mir(left, value_locals),
                 ssa_operand_to_mir(right, value_locals),
@@ -1231,6 +1241,12 @@ impl<'a> ScalarSsaBuilder<'a> {
                 self.rewrite_operand(right)?,
             )),
             MirRValue::StringLit(text) => Ok(ScalarSsaRValue::StringLit(text.clone())),
+            MirRValue::StringBuilderAppendLiteral { builder, text } => {
+                Ok(ScalarSsaRValue::StringBuilderAppendLiteral {
+                    builder: self.rewrite_operand(builder)?,
+                    text: text.clone(),
+                })
+            }
             MirRValue::PowInt(left, right) => Ok(ScalarSsaRValue::PowInt(
                 self.rewrite_operand(left)?,
                 self.rewrite_operand(right)?,
@@ -1494,6 +1510,12 @@ fn rewrite_rvalue_with_constants(
             rewrite_operand_with_constants(right, lattice),
         ),
         ScalarSsaRValue::StringLit(text) => ScalarSsaRValue::StringLit(text.clone()),
+        ScalarSsaRValue::StringBuilderAppendLiteral { builder, text } => {
+            ScalarSsaRValue::StringBuilderAppendLiteral {
+                builder: rewrite_operand_with_constants(builder, lattice),
+                text: text.clone(),
+            }
+        }
         ScalarSsaRValue::PowInt(left, right) => ScalarSsaRValue::PowInt(
             rewrite_operand_with_constants(left, lattice),
             rewrite_operand_with_constants(right, lattice),
@@ -1617,6 +1639,12 @@ fn rewrite_rvalue_with_gvn_leaders(
             rewrite_operand_with_gvn_leaders(right, state),
         ),
         ScalarSsaRValue::StringLit(text) => ScalarSsaRValue::StringLit(text.clone()),
+        ScalarSsaRValue::StringBuilderAppendLiteral { builder, text } => {
+            ScalarSsaRValue::StringBuilderAppendLiteral {
+                builder: rewrite_operand_with_gvn_leaders(builder, state),
+                text: text.clone(),
+            }
+        }
         ScalarSsaRValue::PowInt(left, right) => ScalarSsaRValue::PowInt(
             rewrite_operand_with_gvn_leaders(left, state),
             rewrite_operand_with_gvn_leaders(right, state),
@@ -1700,7 +1728,8 @@ fn scalar_ssa_expr_key(
         | ScalarSsaRValue::StrFromInt(_)
         | ScalarSsaRValue::StrFromFloat(_)
         | ScalarSsaRValue::StrConcat(_, _)
-        | ScalarSsaRValue::StringLit(_) => None,
+        | ScalarSsaRValue::StringLit(_)
+        | ScalarSsaRValue::StringBuilderAppendLiteral { .. } => None,
     }
 }
 
@@ -1736,7 +1765,8 @@ fn evaluate_rvalue_lattice(rvalue: &ScalarSsaRValue, lattice: &[SccpLattice]) ->
         | ScalarSsaRValue::StrFromInt(_)
         | ScalarSsaRValue::StrFromFloat(_)
         | ScalarSsaRValue::StrConcat(_, _)
-        | ScalarSsaRValue::StringLit(_) => SccpLattice::Overdefined,
+        | ScalarSsaRValue::StringLit(_)
+        | ScalarSsaRValue::StringBuilderAppendLiteral { .. } => SccpLattice::Overdefined,
     }
 }
 
@@ -1997,6 +2027,7 @@ fn rvalue_operands(rvalue: &ScalarSsaRValue) -> Vec<&ScalarSsaOperand> {
         | ScalarSsaRValue::PrintStr(operand)
         | ScalarSsaRValue::StrFromInt(operand)
         | ScalarSsaRValue::StrFromFloat(operand) => vec![operand],
+        ScalarSsaRValue::StringBuilderAppendLiteral { builder, .. } => vec![builder],
         ScalarSsaRValue::BinaryOp(_, left, right, _)
         | ScalarSsaRValue::StrConcat(left, right)
         | ScalarSsaRValue::PowInt(left, right)

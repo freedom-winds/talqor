@@ -1,28 +1,34 @@
 mod analysis;
 mod arc_cleanup;
 mod async_ready;
+mod async_shadow;
 mod async_spill;
 mod bounds;
 mod call_graph;
 mod cfg;
 mod compact_locals;
 mod const_prop;
+mod container_v15;
 mod dce;
 mod effect;
 mod escape_v2;
 mod fusion;
 mod inline;
 mod intrinsic;
+mod json_v15;
 mod liveness;
+mod miss;
 mod ownership;
 mod pass;
 mod pipeline;
+mod runtime_abi;
 mod scalar_loop;
 mod shape;
 mod specialize;
 mod sroa;
 mod ssa;
 mod string_builder;
+mod text_len;
 mod verify;
 
 pub use analysis::{
@@ -32,6 +38,7 @@ pub use analysis::{
 };
 pub use arc_cleanup::ArcCleanupPass;
 pub use async_ready::{analyze_async_readiness, AsyncReadiness, AsyncReadinessClass};
+pub use async_shadow::AsyncShadowRewritePass;
 pub use async_spill::AsyncSpillNarrowingPass;
 pub use bounds::BoundsCheckHoistingPass;
 pub use call_graph::{
@@ -41,6 +48,9 @@ pub use call_graph::{
 pub use cfg::CfgSimplifyPass;
 pub use compact_locals::CompactLocalsPass;
 pub use const_prop::LocalConstCopyPropPass;
+pub use container_v15::{
+    BorrowedSliceLoopPass, ListFusedElementLoadPass, ListPipelineFusionPass, ListReservedPushPass,
+};
 pub use dce::DeadAssignElimPass;
 pub use effect::{classify_runtime_call, RuntimeEffect};
 pub use escape_v2::{
@@ -51,12 +61,21 @@ pub use inline::InlineSmallLeafPass;
 pub use intrinsic::{
     is_intrinsic_runtime_call, MirRuntimeIntrinsic, RuntimeIntrinsicRecognitionPass,
 };
+pub use json_v15::JsonLiteralSpecializationPass;
 pub use liveness::{analyze_function_liveness, LivenessInfo};
+pub use miss::{
+    analyze_optimization_records, OptimizationCandidateKind, OptimizationMissReason,
+    OptimizationOutcome, OptimizationRecord,
+};
 pub use ownership::{analyze_ownership, OwnershipSummary};
 pub use pass::{MirDumpConfig, MirPass, OptLevel, OptimizeOptions, PassContext, PassResult};
 pub use pipeline::{
     collect_diagnostics, optimize_module, FunctionStats, ModuleDiagnostics, ModuleStats,
     OptimizationReport, PassReport,
+};
+pub use runtime_abi::{
+    display_signature, intrinsic_signature, kind_for_ty, signature_for_types,
+    signature_matches_intrinsic, RuntimeAbiSignature, RuntimeArgKind,
 };
 pub use scalar_loop::ScalarSsaOptimizationPass;
 pub use shape::{
@@ -70,4 +89,5 @@ pub use ssa::{
     ScalarSsaValue, ScalarSsaValueId, ScalarSsaValueKind,
 };
 pub use string_builder::StringBuilderLoweringPass;
+pub use text_len::TextLenSpecializationPass;
 pub use verify::{verify_function, verify_module};

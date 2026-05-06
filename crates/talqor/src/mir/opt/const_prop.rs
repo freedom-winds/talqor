@@ -123,6 +123,12 @@ fn rewrite_rvalue(rvalue: &MirRValue, env: &ValueEnv) -> MirRValue {
             MirRValue::StrConcat(rewrite_operand(left, env), rewrite_operand(right, env))
         }
         MirRValue::StringLit(text) => MirRValue::StringLit(text.clone()),
+        MirRValue::StringBuilderAppendLiteral { builder, text } => {
+            MirRValue::StringBuilderAppendLiteral {
+                builder: rewrite_operand(builder, env),
+                text: text.clone(),
+            }
+        }
         MirRValue::PowInt(left, right) => {
             let left = rewrite_operand(left, env);
             let right = rewrite_operand(right, env);

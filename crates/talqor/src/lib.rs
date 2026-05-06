@@ -293,6 +293,10 @@ impl CompilationReport {
                     "shape_short_lived_objects": func.shape_short_lived_objects,
                     "escape_non_escaping": func.escape_non_escaping,
                     "escape_returned": func.escape_returned,
+                    "optimization_candidates": func.optimization_candidates,
+                    "optimization_hits": func.optimization_hits,
+                    "optimization_misses": func.optimization_misses,
+                    "optimization_misses_by_reason": func.optimization_misses_by_reason,
                     "runtime_calls_by_callee": func.runtime_calls_by_callee,
                     "runtime_calls_by_effect": func.runtime_calls_by_effect,
                 })
@@ -900,6 +904,9 @@ fn module_stats_json(stats: mir::opt::ModuleStats) -> serde_json::Value {
         "escape_task_spilled": stats.escape_task_spilled,
         "escape_runtime_callback_args": stats.escape_runtime_callback_args,
         "escape_unknown_call_args": stats.escape_unknown_call_args,
+        "optimization_candidates": stats.optimization_candidates,
+        "optimization_hits": stats.optimization_hits,
+        "optimization_misses": stats.optimization_misses,
     })
 }
 
@@ -967,6 +974,12 @@ fn function_stats_json(stats: &FunctionStats) -> serde_json::Value {
         "escape_runtime_callback_args": stats.escape_runtime_callback_args,
         "escape_unknown_call_args": stats.escape_unknown_call_args,
         "escape_diagnostics": stats.escape_diagnostics,
+        "optimization_candidates": stats.optimization_candidates,
+        "optimization_hits": stats.optimization_hits,
+        "optimization_misses": stats.optimization_misses,
+        "optimization_records": stats.optimization_records,
+        "optimization_records_by_candidate": stats.optimization_records_by_candidate,
+        "optimization_misses_by_reason": stats.optimization_misses_by_reason,
         "runtime_calls_by_callee": stats.runtime_calls_by_callee,
         "runtime_calls_by_effect": stats.runtime_calls_by_effect,
     })
