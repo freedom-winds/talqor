@@ -34,7 +34,8 @@ use crate::{LlvmCodegenOptions, LlvmCpuTarget};
 
 use super::{
     backend_runtime_fast_path, runtime_signature_is, BackendRuntimeFastPath,
-    TALQOR_CONTAINER_LEN_OFFSET, TALQOR_VECTOR_DATA_PTR_OFFSET, TALQOR_VECTOR_ELEMENT_BYTES,
+    TALQOR_CONTAINER_LEN_OFFSET, TALQOR_LIST_DATA_PTR_OFFSET, TALQOR_LIST_I64_ELEMENT_BYTES,
+    TALQOR_VECTOR_DATA_PTR_OFFSET, TALQOR_VECTOR_ELEMENT_BYTES,
 };
 
 // ---------------------------------------------------------------------------
@@ -1159,6 +1160,27 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                     .as_basic_value_enum(),
                 )
             }
+            BackendRuntimeFastPath::GuardedListI64Load => {
+                if !runtime_signature_is(
+                    args,
+                    arg_types,
+                    ret_ty,
+                    &[TyKind::List, TyKind::Int64],
+                    TyKind::Int64,
+                ) {
+                    return None;
+                }
+                let ptr = self
+                    .load_operand_as(args.first()?, allocas, locals, self.ctx.i64_type().into())
+                    .into_int_value();
+                let idx = self
+                    .load_operand_as(args.get(1)?, allocas, locals, self.ctx.i64_type().into())
+                    .into_int_value();
+                Some(
+                    self.emit_guarded_list_i64_load(ptr, idx)
+                        .as_basic_value_enum(),
+                )
+            }
             BackendRuntimeFastPath::GuardedVectorLoad => {
                 if !runtime_signature_is(
                     args,
@@ -1263,6 +1285,97 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
             .build_phi(self.ctx.i64_type(), name)
             .expect("rtfast len phi");
         phi.add_incoming(&[(&zero, null_end), (&loaded, load_end)]);
+        phi.as_basic_value().into_int_value()
+    }
+
+    fn emit_guarded_list_i64_load(
+        &self,
+        ptr: IntValue<'ctx>,
+        idx: IntValue<'ctx>,
+    ) -> IntValue<'ctx> {
+        let function = self.current_function();
+        let zero = self.ctx.i64_type().const_zero();
+        let is_null = self
+            .builder
+            .build_int_compare(IntPredicate::EQ, ptr, zero, "rtfast_list_null")
+            .expect("list null compare");
+
+        let zero_bb = self.ctx.append_basic_block(function, "rtfast_list_zero");
+        let nonnull_bb = self.ctx.append_basic_block(function, "rtfast_list_nonnull");
+        let load_bb = self.ctx.append_basic_block(function, "rtfast_list_load");
+        let done_bb = self.ctx.append_basic_block(function, "rtfast_list_done");
+
+        self.builder
+            .build_conditional_branch(is_null, zero_bb, nonnull_bb)
+            .expect("list null branch");
+
+        self.builder.position_at_end(zero_bb);
+        self.builder
+            .build_unconditional_branch(done_bb)
+            .expect("list zero done");
+        let zero_end = self.builder.get_insert_block().expect("list zero end");
+
+        self.builder.position_at_end(nonnull_bb);
+        let len =
+            self.load_i64_at_offset(ptr, TALQOR_CONTAINER_LEN_OFFSET as u64, "rtfast_list_len");
+        let is_neg = self
+            .builder
+            .build_int_compare(IntPredicate::SLT, idx, zero, "rtfast_list_idx_neg")
+            .expect("list idx neg compare");
+        let idx_plus_len = self
+            .builder
+            .build_int_add(idx, len, "rtfast_list_idx_plus_len")
+            .expect("list idx plus len");
+        let normalized = self
+            .builder
+            .build_select(is_neg, idx_plus_len, idx, "rtfast_list_idx_norm")
+            .expect("list idx norm")
+            .into_int_value();
+        let low_bad = self
+            .builder
+            .build_int_compare(IntPredicate::SLT, normalized, zero, "rtfast_list_low_bad")
+            .expect("list low compare");
+        let high_bad = self
+            .builder
+            .build_int_compare(IntPredicate::SGE, normalized, len, "rtfast_list_high_bad")
+            .expect("list high compare");
+        let bad = self
+            .builder
+            .build_or(low_bad, high_bad, "rtfast_list_bad")
+            .expect("list bad or");
+        self.builder
+            .build_conditional_branch(bad, zero_bb, load_bb)
+            .expect("list bounds branch");
+
+        self.builder.position_at_end(load_bb);
+        let data_ptr =
+            self.load_i64_at_offset(ptr, TALQOR_LIST_DATA_PTR_OFFSET as u64, "rtfast_list_data");
+        let byte_offset = self
+            .builder
+            .build_int_mul(
+                normalized,
+                self.ctx
+                    .i64_type()
+                    .const_int(TALQOR_LIST_I64_ELEMENT_BYTES as u64, false),
+                "rtfast_list_elem_offset",
+            )
+            .expect("list elem offset");
+        let elem_addr = self
+            .builder
+            .build_int_add(data_ptr, byte_offset, "rtfast_list_elem_addr")
+            .expect("list elem addr");
+        let loaded = self.load_i64_at_offset(elem_addr, 0, "rtfast_list_elem");
+        self.builder
+            .build_unconditional_branch(done_bb)
+            .expect("list load done");
+        let load_end = self.builder.get_insert_block().expect("list load end");
+
+        self.builder.position_at_end(done_bb);
+        let phi = self
+            .builder
+            .build_phi(self.ctx.i64_type(), "rtfast_list_phi")
+            .expect("list phi");
+        phi.add_incoming(&[(&zero, zero_end), (&loaded, load_end)]);
         phi.as_basic_value().into_int_value()
     }
 

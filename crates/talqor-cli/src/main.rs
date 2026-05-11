@@ -4,9 +4,11 @@ mod import_tool;
 mod lsp;
 mod package_tool;
 mod pretty;
+mod py_translate;
 mod symbols;
 mod test_tool;
 mod tooling;
+mod translate_tool;
 
 use std::env;
 use std::fs;
@@ -76,6 +78,7 @@ fn main() {
         "fmt" => format_tool::cmd_fmt(&args[2..]),
         "doc" => doc_tool::cmd_doc(&args[2..]),
         "import" => import_tool::cmd_import(&args[2..]),
+        "translate" => translate_tool::cmd_translate(&args[2..]),
         "lsp" => lsp::cmd_lsp(),
         "init" => package_tool::cmd_init(&args[2..]),
         "add" => package_tool::cmd_add(&args[2..]),
@@ -113,6 +116,8 @@ Usage:
   talqor fmt [paths...]    Format Talqor source files
   talqor doc [paths...]    Generate Markdown API docs
   talqor import ...        Import external ML/data assets into Talqor JSON assets
+  talqor translate <pkg|path>
+                            Translate a restricted pure-Python package subset into a local Talqor package
   talqor lsp               Run the Talqor LSP server over stdio
   talqor init [dir]        Initialize a new Talqor project
   talqor add <pkg>         Add a dependency and install it
@@ -166,6 +171,14 @@ Options for fmt:
 
 Options for doc:
   -o, --output <dir>        Set output directory (default: target/talqor-docs)
+
+Options for translate:
+  --version <version>       Select a PyPI release version
+  --name <name>             Set the output package name for local paths
+  --add                     Add the generated package as a path dependency
+  --dry-run                 Report translation without writing files
+  --deps=none|stub|translate
+                            Dependency handling policy (default: stub)
 "
     );
 }

@@ -57,6 +57,7 @@ pub struct RuntimeCounters {
     pub json_literal_specialization_hits: u64,
     pub sync_shadow_clone_hits: u64,
     pub task_elisions: u64,
+    pub numeric_format_temp_strings: u64,
 }
 
 static RUNTIME_COUNTERS_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -91,6 +92,7 @@ static REGION_ALLOCATION_BYTES: AtomicU64 = AtomicU64::new(0);
 static JSON_LITERAL_SPECIALIZATION_HITS: AtomicU64 = AtomicU64::new(0);
 static SYNC_SHADOW_CLONE_HITS: AtomicU64 = AtomicU64::new(0);
 static TASK_ELISIONS: AtomicU64 = AtomicU64::new(0);
+static NUMERIC_FORMAT_TEMP_STRINGS: AtomicU64 = AtomicU64::new(0);
 
 pub fn runtime_counters_set_enabled(enabled: bool) {
     RUNTIME_COUNTERS_ENABLED.store(enabled, Ordering::Relaxed);
@@ -132,6 +134,7 @@ pub fn runtime_counters_reset() {
     JSON_LITERAL_SPECIALIZATION_HITS.store(0, Ordering::Relaxed);
     SYNC_SHADOW_CLONE_HITS.store(0, Ordering::Relaxed);
     TASK_ELISIONS.store(0, Ordering::Relaxed);
+    NUMERIC_FORMAT_TEMP_STRINGS.store(0, Ordering::Relaxed);
 }
 
 pub fn runtime_counters_snapshot() -> RuntimeCounters {
@@ -167,6 +170,7 @@ pub fn runtime_counters_snapshot() -> RuntimeCounters {
         json_literal_specialization_hits: JSON_LITERAL_SPECIALIZATION_HITS.load(Ordering::Relaxed),
         sync_shadow_clone_hits: SYNC_SHADOW_CLONE_HITS.load(Ordering::Relaxed),
         task_elisions: TASK_ELISIONS.load(Ordering::Relaxed),
+        numeric_format_temp_strings: NUMERIC_FORMAT_TEMP_STRINGS.load(Ordering::Relaxed),
     }
 }
 
@@ -204,6 +208,22 @@ pub fn runtime_counters_json() -> String {
         "json_literal_specialization_hits": counters.json_literal_specialization_hits,
         "sync_shadow_clone_hits": counters.sync_shadow_clone_hits,
         "task_elisions": counters.task_elisions,
+        "numeric_format_temp_strings": counters.numeric_format_temp_strings,
+        "text_sink_direct_byte_appends": counters.string_bytes_copied,
+        "text_sink_heap_materializations": counters.text_materializations,
+        "text_sink_capacity_growths": counters.string_builder_grows,
+        "text_sink_terminal_users": counters.text_materializations,
+        "typed_buffer_allocations": counters.typed_container_hits,
+        "typed_buffer_stores": counters.reserved_list_pushes,
+        "generic_list_materializations": counters.typed_container_materializations,
+        "typed_buffer_escape_fallbacks": counters.borrowed_slice_invalidations,
+        "raw_slice_loads": counters.borrowed_slice_hits,
+        "typed_buffer_loads": counters.typed_container_hits,
+        "fused_unchecked_loads": counters.fused_element_loads,
+        "runtime_element_load_fallbacks": counters.runtime_intrinsic_calls.saturating_sub(counters.borrowed_slice_hits + counters.fused_element_loads),
+        "sync_shadow_inlined_calls": counters.sync_shadow_clone_hits,
+        "ready_chain_direct_exprs": counters.task_elisions,
+        "pending_runtime_preserved": counters.await_pending_results,
     })
     .to_string()
 }
@@ -526,12 +546,14 @@ pub extern "C" fn talqor_obj_clone(ptr: i64) -> i64 {
 pub struct TalqorList {
     pub ref_count: i64,
     pub len: i64,
+    pub data_ptr: *const i64,
     pub tags: Vec<i64>,
     pub data: Vec<i64>,
 }
 
 fn talqor_list_sync_header(list: &mut TalqorList) {
     list.len = list.data.len() as i64;
+    list.data_ptr = list.data.as_ptr();
 }
 
 #[no_mangle]
@@ -540,6 +562,7 @@ pub extern "C" fn talqor_list_new() -> i64 {
     let list = Box::new(TalqorList {
         ref_count: 1,
         len: 0,
+        data_ptr: std::ptr::null(),
         tags: Vec::new(),
         data: Vec::new(),
     });
@@ -550,11 +573,13 @@ pub extern "C" fn talqor_list_new() -> i64 {
 pub extern "C" fn talqor_list_with_capacity(capacity: i64) -> i64 {
     let cap = capacity.max(0) as usize;
     note_allocation(size_of::<TalqorList>() + cap * size_of::<i64>() * 2);
+    let data = Vec::with_capacity(cap);
     let list = Box::new(TalqorList {
         ref_count: 1,
         len: 0,
+        data_ptr: data.as_ptr(),
         tags: Vec::with_capacity(cap),
-        data: Vec::with_capacity(cap),
+        data,
     });
     Box::into_raw(list) as i64
 }
@@ -694,11 +719,13 @@ pub extern "C" fn talqor_list_slice(ptr: i64, start: i64, end: i64) -> i64 {
     } else {
         (end as usize).min(len as usize)
     };
+    let data = list.data[s..e].to_vec();
     let result = Box::new(TalqorList {
         ref_count: 1,
         len: (e - s) as i64,
+        data_ptr: data.as_ptr(),
         tags: list.tags[s..e].to_vec(),
-        data: list.data[s..e].to_vec(),
+        data,
     });
     note_allocation(size_of::<TalqorList>() + (e - s) * size_of::<i64>() * 2);
     Box::into_raw(result) as i64
@@ -1123,6 +1150,7 @@ pub extern "C" fn talqor_iter_end() -> i64 {
             let list = Box::new(TalqorList {
                 ref_count: 1,
                 len: data.len() as i64,
+                data_ptr: data.as_ptr(),
                 tags,
                 data,
             });
@@ -1157,6 +1185,7 @@ pub extern "C" fn talqor_iter_from_range(start: i64, stop: i64, step: i64) -> i6
     let list = Box::new(TalqorList {
         ref_count: 1,
         len: 0,
+        data_ptr: std::ptr::null(),
         tags: Vec::new(),
         data: Vec::new(),
     });
@@ -1494,6 +1523,7 @@ pub extern "C" fn talqor_write_newline() {
 /// Convert i64 to a heap-allocated String, return pointer as i64.
 #[no_mangle]
 pub extern "C" fn talqor_str_from_int(val: i64) -> i64 {
+    counter_inc(&NUMERIC_FORMAT_TEMP_STRINGS);
     let s = val.to_string();
     counter_add(&STRING_BYTES_COPIED, s.len() as u64);
     string_ptr(s)
@@ -1502,6 +1532,7 @@ pub extern "C" fn talqor_str_from_int(val: i64) -> i64 {
 /// Convert f64 to a heap-allocated String, return pointer as i64.
 #[no_mangle]
 pub extern "C" fn talqor_str_from_float(val: f64) -> i64 {
+    counter_inc(&NUMERIC_FORMAT_TEMP_STRINGS);
     let s = if val.fract() == 0.0 && val.is_finite() {
         format!("{:.1}", val)
     } else {
@@ -1513,6 +1544,7 @@ pub extern "C" fn talqor_str_from_float(val: f64) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn talqor_str_from_bool(val: i64) -> i64 {
+    counter_inc(&NUMERIC_FORMAT_TEMP_STRINGS);
     let s = if val != 0 {
         "true".to_string()
     } else {
@@ -4053,6 +4085,7 @@ mod tests {
     #[test]
     fn container_headers_have_backend_stable_offsets() {
         assert_eq!(std::mem::offset_of!(TalqorList, len), 8);
+        assert_eq!(std::mem::offset_of!(TalqorList, data_ptr), 16);
         assert_eq!(std::mem::offset_of!(TalqorVector, len), 8);
         assert_eq!(std::mem::offset_of!(TalqorVector, data_ptr), 16);
     }

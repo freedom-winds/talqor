@@ -326,6 +326,9 @@ fn build_pipeline(level: OptLevel) -> Vec<Box<dyn MirPass>> {
             Box::<DeadAssignElimPass>::default(),
             Box::<CfgSimplifyPass>::default(),
             Box::<AsyncShadowRewritePass>::default(),
+            Box::<InlineSmallLeafPass>::default(),
+            Box::<DeadAssignElimPass>::default(),
+            Box::<CfgSimplifyPass>::default(),
             Box::<ArcCleanupPass>::default(),
             Box::<AsyncSpillNarrowingPass>::default(),
             Box::<CompactLocalsPass>::default(),
@@ -768,7 +771,8 @@ fn backend_fast_path_shape(func: &str) -> Option<BackendFastPathShape> {
         "talqor_intrinsic_list_len_known" | "talqor_intrinsic_vector_len_known" => {
             Some(BackendFastPathShape::LenLoad)
         }
-        "talqor_intrinsic_vector_get_unchecked_guarded" => Some(BackendFastPathShape::GuardedLoad),
+        "talqor_intrinsic_vector_get_unchecked_guarded"
+        | "talqor_intrinsic_list_get_data_fused_i64" => Some(BackendFastPathShape::GuardedLoad),
         "talqor_intrinsic_string_builder_finish" => Some(BackendFastPathShape::Identity),
         _ => None,
     }

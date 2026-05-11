@@ -463,7 +463,8 @@ struct ClassInfo {
     class_id: i64,
     is_structure: bool,
     fields: Vec<(String, TyKind, usize)>, // (name, ty, index)
-    methods: HashMap<String, TyKind>,     // method_name -> return_ty
+    #[allow(dead_code)]
+    methods: HashMap<String, TyKind>, // method_name -> return_ty
     static_methods: HashMap<String, TyKind>,
     has_init: bool,
     private_fields: Vec<String>,

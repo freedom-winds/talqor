@@ -40,8 +40,10 @@ const I64: Type = types::I64;
 /// The Cranelift type used for f64 values.
 const F64: Type = types::F64;
 const TALQOR_CONTAINER_LEN_OFFSET: i32 = 8;
+const TALQOR_LIST_DATA_PTR_OFFSET: i32 = 16;
 const TALQOR_VECTOR_DATA_PTR_OFFSET: i32 = 16;
 const TALQOR_VECTOR_ELEMENT_BYTES: i64 = 8;
+const TALQOR_LIST_I64_ELEMENT_BYTES: i64 = 8;
 
 // ---------------------------------------------------------------------------
 // Generic Cranelift Compiler (shared between JIT and AOT)
@@ -1794,6 +1796,7 @@ fn load_operand_as(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BackendRuntimeFastPath {
     ContainerLenLoad,
+    GuardedListI64Load,
     GuardedVectorLoad,
     Identity,
 }
@@ -1802,6 +1805,9 @@ fn backend_runtime_fast_path(func: &str) -> Option<BackendRuntimeFastPath> {
     match func {
         "talqor_intrinsic_list_len_known" | "talqor_intrinsic_vector_len_known" => {
             Some(BackendRuntimeFastPath::ContainerLenLoad)
+        }
+        "talqor_intrinsic_list_get_data_fused_i64" => {
+            Some(BackendRuntimeFastPath::GuardedListI64Load)
         }
         "talqor_intrinsic_vector_get_unchecked_guarded" => {
             Some(BackendRuntimeFastPath::GuardedVectorLoad)
@@ -1847,6 +1853,20 @@ fn try_emit_runtime_intrinsic_fast_path(
                 TALQOR_CONTAINER_LEN_OFFSET,
             ))
         }
+        BackendRuntimeFastPath::GuardedListI64Load => {
+            if !runtime_signature_is(
+                args,
+                arg_types,
+                ret_ty,
+                &[TyKind::List, TyKind::Int64],
+                TyKind::Int64,
+            ) {
+                return None;
+            }
+            let ptr = load_operand_as(builder, &args[0], vars, locals, I64);
+            let idx = load_operand_as(builder, &args[1], vars, locals, I64);
+            Some(emit_guarded_list_i64_load(builder, ptr, idx))
+        }
         BackendRuntimeFastPath::GuardedVectorLoad => {
             if !runtime_signature_is(
                 args,
@@ -1887,6 +1907,76 @@ fn emit_nullable_i64_header_load(builder: &mut FunctionBuilder, ptr: Value, offs
 
     builder.switch_to_block(load_block);
     let loaded = builder.ins().load(I64, MemFlags::new(), ptr, offset);
+    jump_with_value(builder, done_block, loaded);
+
+    builder.switch_to_block(done_block);
+    builder.block_params(done_block)[0]
+}
+
+fn emit_guarded_list_i64_load(builder: &mut FunctionBuilder, ptr: Value, idx: Value) -> Value {
+    let zero = builder.ins().iconst(I64, 0);
+
+    let zero_block = builder.create_block();
+    let nonnull_block = builder.create_block();
+    let done_block = builder.create_block();
+    builder.append_block_param(done_block, I64);
+
+    let is_null = builder.ins().icmp(IntCC::Equal, ptr, zero);
+    builder
+        .ins()
+        .brif(is_null, zero_block, &[], nonnull_block, &[]);
+
+    builder.switch_to_block(zero_block);
+    jump_with_value(builder, done_block, zero);
+
+    builder.switch_to_block(nonnull_block);
+    let len = builder
+        .ins()
+        .load(I64, MemFlags::new(), ptr, TALQOR_CONTAINER_LEN_OFFSET);
+
+    let neg_idx_block = builder.create_block();
+    let nonneg_idx_block = builder.create_block();
+    let normalized_block = builder.create_block();
+    builder.append_block_param(normalized_block, I64);
+
+    let is_negative_idx = builder.ins().icmp(IntCC::SignedLessThan, idx, zero);
+    builder
+        .ins()
+        .brif(is_negative_idx, neg_idx_block, &[], nonneg_idx_block, &[]);
+
+    builder.switch_to_block(neg_idx_block);
+    let idx_plus_len = builder.ins().iadd(idx, len);
+    jump_with_value(builder, normalized_block, idx_plus_len);
+
+    builder.switch_to_block(nonneg_idx_block);
+    jump_with_value(builder, normalized_block, idx);
+
+    builder.switch_to_block(normalized_block);
+    let normalized = builder.block_params(normalized_block)[0];
+
+    let low_ok_block = builder.create_block();
+    let load_block = builder.create_block();
+    let low_bad = builder.ins().icmp(IntCC::SignedLessThan, normalized, zero);
+    builder
+        .ins()
+        .brif(low_bad, zero_block, &[], low_ok_block, &[]);
+
+    builder.switch_to_block(low_ok_block);
+    let high_bad = builder
+        .ins()
+        .icmp(IntCC::SignedGreaterThanOrEqual, normalized, len);
+    builder
+        .ins()
+        .brif(high_bad, zero_block, &[], load_block, &[]);
+
+    builder.switch_to_block(load_block);
+    let data_ptr = builder
+        .ins()
+        .load(I64, MemFlags::new(), ptr, TALQOR_LIST_DATA_PTR_OFFSET);
+    let elem_size = builder.ins().iconst(I64, TALQOR_LIST_I64_ELEMENT_BYTES);
+    let byte_offset = builder.ins().imul(normalized, elem_size);
+    let elem_ptr = builder.ins().iadd(data_ptr, byte_offset);
+    let loaded = builder.ins().load(I64, MemFlags::new(), elem_ptr, 0);
     jump_with_value(builder, done_block, loaded);
 
     builder.switch_to_block(done_block);
@@ -2445,6 +2535,10 @@ mod tests {
         assert_eq!(
             backend_runtime_fast_path("talqor_intrinsic_vector_len_known"),
             Some(BackendRuntimeFastPath::ContainerLenLoad)
+        );
+        assert_eq!(
+            backend_runtime_fast_path("talqor_intrinsic_list_get_data_fused_i64"),
+            Some(BackendRuntimeFastPath::GuardedListI64Load)
         );
         assert_eq!(
             backend_runtime_fast_path("talqor_intrinsic_vector_get_unchecked_guarded"),

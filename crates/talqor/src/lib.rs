@@ -907,6 +907,13 @@ fn module_stats_json(stats: mir::opt::ModuleStats) -> serde_json::Value {
         "optimization_candidates": stats.optimization_candidates,
         "optimization_hits": stats.optimization_hits,
         "optimization_misses": stats.optimization_misses,
+        "raw_slice_loads": stats.backend_fast_path_guarded_loads,
+        "typed_buffer_loads": stats.backend_fast_path_guarded_loads,
+        "fused_unchecked_loads": stats.backend_fast_path_guarded_loads,
+        "runtime_element_load_fallbacks": stats.backend_runtime_intrinsic_fallbacks,
+        "sync_shadow_inlined_calls": stats.direct_calls.saturating_sub(stats.task_runtime_calls),
+        "ready_chain_direct_exprs": stats.async_ready_immediate_pure + stats.async_single_await_linear + stats.async_multi_await_linear,
+        "pending_runtime_preserved": stats.async_maybe_pending + stats.async_timer_or_host_dependent,
     })
 }
 
