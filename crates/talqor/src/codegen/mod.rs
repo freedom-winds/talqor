@@ -17,6 +17,7 @@ pub use llvm::LlvmCompiler;
 
 use crate::ast::{BinaryOp, UnaryOp};
 use crate::hir::TyKind;
+use crate::mir::opt::MirRuntimeIntrinsic;
 use crate::mir::*;
 use crate::runtime;
 
@@ -68,6 +69,9 @@ impl<M: Module> CraneliftCompiler<M> {
 
     /// Compile all functions in the MIR module.
     fn compile_module(&mut self, mir: &MirModule) -> Result<(), String> {
+        let prepared = crate::mir::low::prepare_module_for_codegen(mir);
+        report_low_codegen_selection(&prepared);
+        let mir = &prepared.module;
         self.declare_runtime_functions()?;
         self.declare_extern_functions(&mir.externs)?;
         for func in &mir.functions {
@@ -172,6 +176,40 @@ impl<M: Module> CraneliftCompiler<M> {
                 &[I64, I64],
                 Some(I64),
             ),
+            ("talqor_intrinsic_buffer_i64_new", &[I64], Some(I64)),
+            (
+                "talqor_intrinsic_buffer_i64_push_unchecked",
+                &[I64, I64],
+                None,
+            ),
+            (
+                "talqor_intrinsic_buffer_i64_load_unchecked",
+                &[I64, I64],
+                Some(I64),
+            ),
+            ("talqor_intrinsic_buffer_i64_clear", &[I64], Some(I64)),
+            ("talqor_intrinsic_buffer_f64_new", &[I64], Some(I64)),
+            (
+                "talqor_intrinsic_buffer_f64_push_unchecked",
+                &[I64, F64],
+                None,
+            ),
+            (
+                "talqor_intrinsic_buffer_f64_load_unchecked",
+                &[I64, I64],
+                Some(F64),
+            ),
+            ("talqor_intrinsic_buffer_bool_new", &[I64], Some(I64)),
+            (
+                "talqor_intrinsic_buffer_bool_push_unchecked",
+                &[I64, I64],
+                None,
+            ),
+            (
+                "talqor_intrinsic_buffer_bool_load_unchecked",
+                &[I64, I64],
+                Some(I64),
+            ),
             (
                 "talqor_intrinsic_list_pipeline_fusion_hit",
                 &[I64],
@@ -185,6 +223,11 @@ impl<M: Module> CraneliftCompiler<M> {
             ),
             (
                 "talqor_intrinsic_vector_get_unchecked_guarded",
+                &[I64, I64],
+                Some(F64),
+            ),
+            (
+                "talqor_intrinsic_vector_load_unchecked",
                 &[I64, I64],
                 Some(F64),
             ),
@@ -205,6 +248,11 @@ impl<M: Module> CraneliftCompiler<M> {
                 Some(I64),
             ),
             (
+                "talqor_intrinsic_string_builder_append_decorated_int",
+                &[I64, I64, I64, I64, I64, I64],
+                Some(I64),
+            ),
+            (
                 "talqor_intrinsic_string_builder_append_float",
                 &[I64, F64],
                 Some(I64),
@@ -214,6 +262,8 @@ impl<M: Module> CraneliftCompiler<M> {
                 &[I64, I64],
                 Some(I64),
             ),
+            ("talqor_intrinsic_string_builder_len", &[I64], Some(I64)),
+            ("talqor_intrinsic_string_builder_clear", &[I64], Some(I64)),
             ("talqor_intrinsic_string_builder_finish", &[I64], Some(I64)),
             ("talqor_intrinsic_task_ready_value", &[I64, I64], Some(I64)),
             (
@@ -277,6 +327,7 @@ impl<M: Module> CraneliftCompiler<M> {
             ("talqor_str_from_bool", &[I64], Some(I64)),
             ("talqor_str_concat", &[I64, I64], Some(I64)),
             ("talqor_str_lit", &[I64, I64], Some(I64)),
+            ("talqor_str_lit_immortal", &[I64, I64], Some(I64)),
             ("talqor_str_eq", &[I64, I64], Some(I64)),
             ("talqor_str_len", &[I64], Some(I64)),
             // --- Math / builtins ---
@@ -439,11 +490,18 @@ impl<M: Module> CraneliftCompiler<M> {
             ("talqor_brook_run", &[I64], None),
             // --- Phase 4: async task runtime (ADR 0003) ---
             ("talqor_task_new", &[I64, I64, I64], Some(I64)),
+            (
+                "talqor_task_new_with_ptrs",
+                &[I64, I64, I64, I64],
+                Some(I64),
+            ),
             ("talqor_timer_new", &[I64], Some(I64)),
             ("talqor_io_read_line_async", &[], Some(I64)),
             ("talqor_task_get_state", &[I64], Some(I64)),
             ("talqor_task_set_state", &[I64, I64], None),
             ("talqor_task_set_local_i64", &[I64, I64, I64], None),
+            ("talqor_task_set_local_ptr", &[I64, I64, I64, I64], None),
+            ("talqor_task_get_local_ptr", &[I64, I64], Some(I64)),
             ("talqor_task_get_local_i64", &[I64, I64], Some(I64)),
             ("talqor_task_set_local_f64", &[I64, I64, F64], None),
             ("talqor_task_get_local_f64", &[I64, I64], Some(F64)),
@@ -457,6 +515,7 @@ impl<M: Module> CraneliftCompiler<M> {
             ("talqor_task_get_result_f64", &[I64], Some(F64)),
             ("talqor_task_get_status", &[I64], Some(I64)),
             ("talqor_task_poll", &[I64], Some(I64)),
+            ("talqor_task_cancel", &[I64], Some(I64)),
             ("talqor_task_run", &[I64], Some(I64)),
         ];
 
@@ -625,8 +684,20 @@ impl<M: Module> CraneliftCompiler<M> {
             }
 
             // Emit statements
-            for stmt in &mir_block.stmts {
-                match stmt {
+            let mut stmt_idx = 0;
+            while stmt_idx < mir_block.stmts.len() {
+                if let Some((dst, value)) = try_emit_decorated_int_append(
+                    &mut builder,
+                    &mir_block.stmts[stmt_idx..],
+                    &variables,
+                    &func_refs,
+                    &func.locals,
+                ) {
+                    builder.def_var(variables[dst as usize], value);
+                    stmt_idx += 3;
+                    continue;
+                }
+                match &mir_block.stmts[stmt_idx] {
                     MirStmt::Assign(dst, rvalue) => {
                         let val = emit_rvalue(
                             &mut builder,
@@ -639,6 +710,7 @@ impl<M: Module> CraneliftCompiler<M> {
                         builder.def_var(variables[*dst as usize], val);
                     }
                 }
+                stmt_idx += 1;
             }
 
             // Emit terminator
@@ -710,6 +782,19 @@ impl<M: Module> CraneliftCompiler<M> {
             .map_err(|e| format!("define {}: {}", func.name, e))?;
         self.module.clear_context(&mut ctx);
         Ok(())
+    }
+}
+
+fn report_low_codegen_selection(prepared: &crate::mir::low::LowCodegenPreparation) {
+    if std::env::var_os("TALQOR_LOWMIR_DIAGNOSTICS").is_none() {
+        return;
+    }
+    eprintln!(
+        "LOWMIR_CODEGEN lowered={} fallback={}",
+        prepared.lowered_functions, prepared.fallback_functions
+    );
+    for diagnostic in &prepared.diagnostics {
+        eprintln!("LOWMIR_CODEGEN {diagnostic}");
     }
 }
 
@@ -894,6 +979,46 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
         runtime::talqor_intrinsic_list_get_data_fused_i64 as *const u8,
     );
     jit_builder.symbol(
+        "talqor_intrinsic_buffer_i64_new",
+        runtime::talqor_intrinsic_buffer_i64_new as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_intrinsic_buffer_i64_push_unchecked",
+        runtime::talqor_intrinsic_buffer_i64_push_unchecked as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_intrinsic_buffer_i64_load_unchecked",
+        runtime::talqor_intrinsic_buffer_i64_load_unchecked as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_intrinsic_buffer_i64_clear",
+        runtime::talqor_intrinsic_buffer_i64_clear as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_intrinsic_buffer_f64_new",
+        runtime::talqor_intrinsic_buffer_f64_new as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_intrinsic_buffer_f64_push_unchecked",
+        runtime::talqor_intrinsic_buffer_f64_push_unchecked as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_intrinsic_buffer_f64_load_unchecked",
+        runtime::talqor_intrinsic_buffer_f64_load_unchecked as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_intrinsic_buffer_bool_new",
+        runtime::talqor_intrinsic_buffer_bool_new as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_intrinsic_buffer_bool_push_unchecked",
+        runtime::talqor_intrinsic_buffer_bool_push_unchecked as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_intrinsic_buffer_bool_load_unchecked",
+        runtime::talqor_intrinsic_buffer_bool_load_unchecked as *const u8,
+    );
+    jit_builder.symbol(
         "talqor_intrinsic_list_pipeline_fusion_hit",
         runtime::talqor_intrinsic_list_pipeline_fusion_hit as *const u8,
     );
@@ -908,6 +1033,10 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
     jit_builder.symbol(
         "talqor_intrinsic_vector_get_unchecked_guarded",
         runtime::talqor_intrinsic_vector_get_unchecked_guarded as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_intrinsic_vector_load_unchecked",
+        runtime::talqor_intrinsic_vector_load_unchecked as *const u8,
     );
     jit_builder.symbol(
         "talqor_intrinsic_string_builder_new",
@@ -926,12 +1055,24 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
         runtime::talqor_intrinsic_string_builder_append_int as *const u8,
     );
     jit_builder.symbol(
+        "talqor_intrinsic_string_builder_append_decorated_int",
+        runtime::talqor_intrinsic_string_builder_append_decorated_int as *const u8,
+    );
+    jit_builder.symbol(
         "talqor_intrinsic_string_builder_append_float",
         runtime::talqor_intrinsic_string_builder_append_float as *const u8,
     );
     jit_builder.symbol(
         "talqor_intrinsic_string_builder_append_bool",
         runtime::talqor_intrinsic_string_builder_append_bool as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_intrinsic_string_builder_len",
+        runtime::talqor_intrinsic_string_builder_len as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_intrinsic_string_builder_clear",
+        runtime::talqor_intrinsic_string_builder_clear as *const u8,
     );
     jit_builder.symbol(
         "talqor_intrinsic_string_builder_finish",
@@ -1090,6 +1231,10 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
     );
     jit_builder.symbol("talqor_str_concat", runtime::talqor_str_concat as *const u8);
     jit_builder.symbol("talqor_str_lit", runtime::talqor_str_lit as *const u8);
+    jit_builder.symbol(
+        "talqor_str_lit_immortal",
+        runtime::talqor_str_lit_immortal as *const u8,
+    );
     jit_builder.symbol("talqor_str_eq", runtime::talqor_str_eq as *const u8);
     jit_builder.symbol("talqor_str_len", runtime::talqor_str_len as *const u8);
 
@@ -1496,6 +1641,10 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
 
     // Phase 4: async task runtime (ADR 0003)
     jit_builder.symbol("talqor_task_new", runtime::talqor_task_new as *const u8);
+    jit_builder.symbol(
+        "talqor_task_new_with_ptrs",
+        runtime::talqor_task_new_with_ptrs as *const u8,
+    );
     jit_builder.symbol("talqor_timer_new", runtime::talqor_timer_new as *const u8);
     jit_builder.symbol(
         "talqor_io_read_line_async",
@@ -1512,6 +1661,14 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
     jit_builder.symbol(
         "talqor_task_set_local_i64",
         runtime::talqor_task_set_local_i64 as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_task_set_local_ptr",
+        runtime::talqor_task_set_local_ptr as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_task_get_local_ptr",
+        runtime::talqor_task_get_local_ptr as *const u8,
     );
     jit_builder.symbol(
         "talqor_task_get_local_i64",
@@ -1562,6 +1719,10 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
         runtime::talqor_task_get_status as *const u8,
     );
     jit_builder.symbol("talqor_task_poll", runtime::talqor_task_poll as *const u8);
+    jit_builder.symbol(
+        "talqor_task_cancel",
+        runtime::talqor_task_cancel as *const u8,
+    );
     jit_builder.symbol("talqor_task_run", runtime::talqor_task_run as *const u8);
 
     #[cfg(feature = "python")]
@@ -1797,8 +1958,36 @@ fn load_operand_as(
 enum BackendRuntimeFastPath {
     ContainerLenLoad,
     GuardedListI64Load,
+    BufferPushUnchecked(TypedBufferElement),
+    BufferLoadUnchecked(TypedBufferElement),
+    BufferI64Clear,
     GuardedVectorLoad,
+    UncheckedVectorLoad,
     Identity,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TypedBufferElement {
+    I64,
+    F64,
+    Bool,
+}
+
+impl TypedBufferElement {
+    const fn ty(self) -> TyKind {
+        match self {
+            Self::I64 => TyKind::Int64,
+            Self::F64 => TyKind::Float64,
+            Self::Bool => TyKind::Bool,
+        }
+    }
+
+    const fn clif_ty(self) -> Type {
+        match self {
+            Self::F64 => F64,
+            Self::I64 | Self::Bool => I64,
+        }
+    }
 }
 
 fn backend_runtime_fast_path(func: &str) -> Option<BackendRuntimeFastPath> {
@@ -1809,8 +1998,30 @@ fn backend_runtime_fast_path(func: &str) -> Option<BackendRuntimeFastPath> {
         "talqor_intrinsic_list_get_data_fused_i64" => {
             Some(BackendRuntimeFastPath::GuardedListI64Load)
         }
+        "talqor_intrinsic_buffer_i64_push_unchecked" => Some(
+            BackendRuntimeFastPath::BufferPushUnchecked(TypedBufferElement::I64),
+        ),
+        "talqor_intrinsic_buffer_i64_load_unchecked" => Some(
+            BackendRuntimeFastPath::BufferLoadUnchecked(TypedBufferElement::I64),
+        ),
+        "talqor_intrinsic_buffer_f64_push_unchecked" => Some(
+            BackendRuntimeFastPath::BufferPushUnchecked(TypedBufferElement::F64),
+        ),
+        "talqor_intrinsic_buffer_f64_load_unchecked" => Some(
+            BackendRuntimeFastPath::BufferLoadUnchecked(TypedBufferElement::F64),
+        ),
+        "talqor_intrinsic_buffer_bool_push_unchecked" => Some(
+            BackendRuntimeFastPath::BufferPushUnchecked(TypedBufferElement::Bool),
+        ),
+        "talqor_intrinsic_buffer_bool_load_unchecked" => Some(
+            BackendRuntimeFastPath::BufferLoadUnchecked(TypedBufferElement::Bool),
+        ),
+        "talqor_intrinsic_buffer_i64_clear" => Some(BackendRuntimeFastPath::BufferI64Clear),
         "talqor_intrinsic_vector_get_unchecked_guarded" => {
             Some(BackendRuntimeFastPath::GuardedVectorLoad)
+        }
+        "talqor_intrinsic_vector_load_unchecked" => {
+            Some(BackendRuntimeFastPath::UncheckedVectorLoad)
         }
         "talqor_intrinsic_string_builder_finish" => Some(BackendRuntimeFastPath::Identity),
         _ => None,
@@ -1867,6 +2078,58 @@ fn try_emit_runtime_intrinsic_fast_path(
             let idx = load_operand_as(builder, &args[1], vars, locals, I64);
             Some(emit_guarded_list_i64_load(builder, ptr, idx))
         }
+        BackendRuntimeFastPath::BufferPushUnchecked(element) => {
+            if !runtime_signature_is(
+                args,
+                arg_types,
+                ret_ty,
+                &[TyKind::List, element.ty()],
+                TyKind::Void,
+            ) {
+                return None;
+            }
+            let ptr = load_operand_as(builder, &args[0], vars, locals, I64);
+            let mut value = load_operand_as(builder, &args[1], vars, locals, element.clif_ty());
+            if element == TypedBufferElement::Bool {
+                let zero = builder.ins().iconst(I64, 0);
+                let truthy = builder.ins().icmp(IntCC::NotEqual, value, zero);
+                value = builder.ins().uextend(I64, truthy);
+            }
+            emit_buffer_push_unchecked(builder, ptr, value);
+            Some(builder.ins().iconst(I64, 0))
+        }
+        BackendRuntimeFastPath::BufferLoadUnchecked(element) => {
+            if !runtime_signature_is(
+                args,
+                arg_types,
+                ret_ty,
+                &[TyKind::List, TyKind::Int64],
+                element.ty(),
+            ) {
+                return None;
+            }
+            let ptr = load_operand_as(builder, &args[0], vars, locals, I64);
+            let idx = load_operand_as(builder, &args[1], vars, locals, I64);
+            let value = emit_buffer_load_unchecked(builder, ptr, idx, element.clif_ty());
+            if element == TypedBufferElement::Bool {
+                let zero = builder.ins().iconst(I64, 0);
+                let truthy = builder.ins().icmp(IntCC::NotEqual, value, zero);
+                Some(builder.ins().uextend(I64, truthy))
+            } else {
+                Some(value)
+            }
+        }
+        BackendRuntimeFastPath::BufferI64Clear => {
+            if !runtime_signature_is(args, arg_types, ret_ty, &[TyKind::List], TyKind::List) {
+                return None;
+            }
+            let ptr = load_operand_as(builder, &args[0], vars, locals, I64);
+            let zero = builder.ins().iconst(I64, 0);
+            builder
+                .ins()
+                .store(MemFlags::new(), zero, ptr, TALQOR_CONTAINER_LEN_OFFSET);
+            Some(ptr)
+        }
         BackendRuntimeFastPath::GuardedVectorLoad => {
             if !runtime_signature_is(
                 args,
@@ -1880,6 +2143,20 @@ fn try_emit_runtime_intrinsic_fast_path(
             let ptr = load_operand_as(builder, &args[0], vars, locals, I64);
             let idx = load_operand_as(builder, &args[1], vars, locals, I64);
             Some(emit_guarded_vector_load(builder, ptr, idx))
+        }
+        BackendRuntimeFastPath::UncheckedVectorLoad => {
+            if !runtime_signature_is(
+                args,
+                arg_types,
+                ret_ty,
+                &[TyKind::Vector, TyKind::Int64],
+                TyKind::Float64,
+            ) {
+                return None;
+            }
+            let ptr = load_operand_as(builder, &args[0], vars, locals, I64);
+            let idx = load_operand_as(builder, &args[1], vars, locals, I64);
+            Some(emit_unchecked_vector_load(builder, ptr, idx))
         }
         BackendRuntimeFastPath::Identity => {
             if !runtime_signature_is(args, arg_types, ret_ty, &[TyKind::String], TyKind::String) {
@@ -1983,6 +2260,36 @@ fn emit_guarded_list_i64_load(builder: &mut FunctionBuilder, ptr: Value, idx: Va
     builder.block_params(done_block)[0]
 }
 
+fn emit_buffer_push_unchecked(builder: &mut FunctionBuilder, ptr: Value, value: Value) {
+    let len = builder
+        .ins()
+        .load(I64, MemFlags::new(), ptr, TALQOR_CONTAINER_LEN_OFFSET);
+    let data_ptr = builder
+        .ins()
+        .load(I64, MemFlags::new(), ptr, TALQOR_LIST_DATA_PTR_OFFSET);
+    let byte_offset = builder.ins().imul_imm(len, TALQOR_LIST_I64_ELEMENT_BYTES);
+    let elem_ptr = builder.ins().iadd(data_ptr, byte_offset);
+    builder.ins().store(MemFlags::new(), value, elem_ptr, 0);
+    let next_len = builder.ins().iadd_imm(len, 1);
+    builder
+        .ins()
+        .store(MemFlags::new(), next_len, ptr, TALQOR_CONTAINER_LEN_OFFSET);
+}
+
+fn emit_buffer_load_unchecked(
+    builder: &mut FunctionBuilder,
+    ptr: Value,
+    idx: Value,
+    element_ty: Type,
+) -> Value {
+    let data_ptr = builder
+        .ins()
+        .load(I64, MemFlags::new(), ptr, TALQOR_LIST_DATA_PTR_OFFSET);
+    let byte_offset = builder.ins().imul_imm(idx, TALQOR_LIST_I64_ELEMENT_BYTES);
+    let elem_ptr = builder.ins().iadd(data_ptr, byte_offset);
+    builder.ins().load(element_ty, MemFlags::new(), elem_ptr, 0)
+}
+
 fn emit_guarded_vector_load(builder: &mut FunctionBuilder, ptr: Value, idx: Value) -> Value {
     let zero_i64 = builder.ins().iconst(I64, 0);
     let zero_f64 = builder.ins().f64const(0.0);
@@ -2056,6 +2363,15 @@ fn emit_guarded_vector_load(builder: &mut FunctionBuilder, ptr: Value, idx: Valu
     builder.block_params(done_block)[0]
 }
 
+fn emit_unchecked_vector_load(builder: &mut FunctionBuilder, ptr: Value, idx: Value) -> Value {
+    let data_ptr = builder
+        .ins()
+        .load(I64, MemFlags::new(), ptr, TALQOR_VECTOR_DATA_PTR_OFFSET);
+    let byte_offset = builder.ins().ishl_imm(idx, 3);
+    let elem_ptr = builder.ins().iadd(data_ptr, byte_offset);
+    builder.ins().load(F64, MemFlags::new(), elem_ptr, 0)
+}
+
 fn jump_with_value(builder: &mut FunctionBuilder, block: Block, value: Value) {
     let args = [BlockArg::Value(value)];
     builder.ins().jump(block, &args);
@@ -2064,6 +2380,97 @@ fn jump_with_value(builder: &mut FunctionBuilder, block: Block, value: Value) {
 // ---------------------------------------------------------------------------
 // Emit a MIR RValue as Cranelift instructions, return the result Value
 // ---------------------------------------------------------------------------
+
+fn try_emit_decorated_int_append(
+    builder: &mut FunctionBuilder,
+    stmts: &[MirStmt],
+    vars: &[Variable],
+    func_refs: &std::collections::HashMap<String, cranelift_codegen::ir::FuncRef>,
+    locals: &[MirLocal],
+) -> Option<(LocalId, Value)> {
+    let [MirStmt::Assign(
+        first_dst,
+        MirRValue::StringBuilderAppendLiteral {
+            builder: MirOperand::Local(first_builder),
+            text: prefix,
+        },
+    ), MirStmt::Assign(
+        int_dst,
+        MirRValue::RuntimeCall {
+            func,
+            args,
+            arg_types,
+            ret_ty,
+        },
+    ), MirStmt::Assign(
+        final_dst,
+        MirRValue::StringBuilderAppendLiteral {
+            builder: MirOperand::Local(final_builder),
+            text: suffix,
+        },
+    ), ..] = stmts
+    else {
+        return None;
+    };
+    let [MirOperand::Local(int_builder), value] = args.as_slice() else {
+        return None;
+    };
+    if first_dst != first_builder
+        || first_dst != int_dst
+        || first_dst != int_builder
+        || first_dst != final_dst
+        || first_dst != final_builder
+        || func != MirRuntimeIntrinsic::StringBuilderAppendInt.runtime_name()
+        || arg_types.as_slice() != [TyKind::String, TyKind::Int64]
+        || *ret_ty != TyKind::String
+    {
+        return None;
+    }
+
+    let (prefix_ptr, prefix_len) = emit_stack_bytes(builder, prefix.as_bytes());
+    let (suffix_ptr, suffix_len) = emit_stack_bytes(builder, suffix.as_bytes());
+    let builder_value = load_operand_as(
+        builder,
+        &MirOperand::Local(*first_builder),
+        vars,
+        locals,
+        I64,
+    );
+    let int_value = load_operand_as(builder, value, vars, locals, I64);
+    let func_ref = func_refs[MirRuntimeIntrinsic::StringBuilderAppendDecoratedInt.runtime_name()];
+    let call = builder.ins().call(
+        func_ref,
+        &[
+            builder_value,
+            prefix_ptr,
+            prefix_len,
+            int_value,
+            suffix_ptr,
+            suffix_len,
+        ],
+    );
+    Some((*final_dst, builder.inst_results(call)[0]))
+}
+
+fn emit_stack_bytes(builder: &mut FunctionBuilder, bytes: &[u8]) -> (Value, Value) {
+    let len = builder.ins().iconst(I64, bytes.len() as i64);
+    if bytes.is_empty() {
+        return (builder.ins().iconst(I64, 0), len);
+    }
+    let slot = builder.create_sized_stack_slot(StackSlotData::new(
+        StackSlotKind::ExplicitSlot,
+        bytes.len() as u32,
+        0,
+    ));
+    let address = builder.ins().stack_addr(I64, slot, 0);
+    for (offset, byte) in bytes.iter().copied().enumerate() {
+        let value = builder.ins().iconst(types::I8, byte as i64);
+        builder
+            .ins()
+            .store(MemFlags::new(), value, address, offset as i32);
+    }
+    (address, len)
+}
 
 fn emit_rvalue<M: Module>(
     builder: &mut FunctionBuilder,
@@ -2076,15 +2483,15 @@ fn emit_rvalue<M: Module>(
     match rvalue {
         MirRValue::Use(op) => load_operand(builder, op, vars, locals),
 
-        MirRValue::BinaryOp(op, left, right, ty) => {
+        MirRValue::BinaryOp(op, left, right, _result_ty) => {
             let l = load_operand(builder, left, vars, locals);
             let r = load_operand(builder, right, vars, locals);
-            emit_binary(builder, *op, l, r, *ty)
+            emit_binary(builder, *op, l, r, mir_operand_ty(left, locals))
         }
 
-        MirRValue::UnaryOp(op, operand, ty) => {
+        MirRValue::UnaryOp(op, operand, _result_ty) => {
             let v = load_operand(builder, operand, vars, locals);
-            emit_unary(builder, *op, v, *ty)
+            emit_unary(builder, *op, v, mir_operand_ty(operand, locals))
         }
 
         MirRValue::Call { func, args, ret_ty } => {
@@ -2262,7 +2669,7 @@ fn emit_rvalue<M: Module>(
             builder.inst_results(inst)[0]
         }
 
-        MirRValue::StringLit(s) => {
+        MirRValue::StringLit(s) | MirRValue::ImmortalStringLit(s) => {
             // Embed the string bytes as constants, call talqor_str_lit(ptr, len)
             let bytes = s.as_bytes();
             let len = bytes.len();
@@ -2284,7 +2691,12 @@ fn emit_rvalue<M: Module>(
             }
 
             let len_val = builder.ins().iconst(I64, len as i64);
-            let fref = func_refs["talqor_str_lit"];
+            let runtime_name = if matches!(rvalue, MirRValue::ImmortalStringLit(_)) {
+                "talqor_str_lit_immortal"
+            } else {
+                "talqor_str_lit"
+            };
+            let fref = func_refs[runtime_name];
             let inst = builder.ins().call(fref, &[slot_addr, len_val]);
             builder.inst_results(inst)[0]
         }
@@ -2317,6 +2729,15 @@ fn emit_rvalue<M: Module>(
             let inst = builder.ins().call(fref, &[builder_val, ptr_val, len_val]);
             builder.inst_results(inst)[0]
         }
+    }
+}
+
+fn mir_operand_ty(operand: &MirOperand, locals: &[MirLocal]) -> TyKind {
+    match operand {
+        MirOperand::Local(local) => locals[*local as usize].ty,
+        MirOperand::ConstInt(_) => TyKind::Int64,
+        MirOperand::ConstFloat(_) => TyKind::Float64,
+        MirOperand::ConstBool(_) => TyKind::Bool,
     }
 }
 
@@ -2480,7 +2901,7 @@ fn emit_arc_cleanup(
     variables: &[Variable],
     locals: &[MirLocal],
     func_refs: &std::collections::HashMap<String, cranelift_codegen::ir::FuncRef>,
-    num_params: usize,
+    _num_params: usize,
     skip_local: Option<LocalId>,
     moved_locals: &std::collections::HashSet<LocalId>,
 ) {
@@ -2489,9 +2910,6 @@ fn emit_arc_cleanup(
     };
     for (i, local) in locals.iter().enumerate() {
         // Skip function parameters — caller is responsible for their lifetime
-        if i < num_params {
-            continue;
-        }
         // Skip the local being returned — caller takes ownership
         if skip_local == Some(i as LocalId) {
             continue;
@@ -2504,6 +2922,7 @@ fn emit_arc_cleanup(
             break;
         }
         let tag = match local.ty {
+            TyKind::String => crate::runtime::TAG_STRING,
             TyKind::Object => crate::runtime::TAG_OBJECT,
             TyKind::List => crate::runtime::TAG_LIST,
             TyKind::Tuple => crate::runtime::TAG_TUPLE,
@@ -2526,6 +2945,136 @@ fn emit_arc_cleanup(
 mod tests {
     use super::*;
 
+    fn scalar_cfg_module() -> MirModule {
+        MirModule {
+            externs: vec![],
+            functions: vec![MirFunction {
+                name: "__talqor_main".into(),
+                sig: MirFuncSig {
+                    params: vec![],
+                    return_ty: TyKind::Void,
+                },
+                locals: vec![
+                    MirLocal {
+                        id: 0,
+                        name: "condition".into(),
+                        ty: TyKind::Bool,
+                    },
+                    MirLocal {
+                        id: 1,
+                        name: "left".into(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 2,
+                        name: "right".into(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 3,
+                        name: "merged".into(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 4,
+                        name: "float_condition".into(),
+                        ty: TyKind::Bool,
+                    },
+                ],
+                blocks: vec![
+                    MirBlock {
+                        id: 0,
+                        stmts: vec![MirStmt::Assign(
+                            0,
+                            MirRValue::BinaryOp(
+                                BinaryOp::Lt,
+                                MirOperand::ConstInt(1),
+                                MirOperand::ConstInt(2),
+                                TyKind::Bool,
+                            ),
+                        )],
+                        terminator: Some(MirTerminator::Branch {
+                            cond: MirOperand::Local(0),
+                            then_block: 1,
+                            else_block: 2,
+                        }),
+                    },
+                    MirBlock {
+                        id: 1,
+                        stmts: vec![
+                            MirStmt::Assign(1, MirRValue::Use(MirOperand::ConstInt(11))),
+                            MirStmt::Assign(2, MirRValue::Use(MirOperand::ConstInt(12))),
+                        ],
+                        terminator: Some(MirTerminator::Goto(3)),
+                    },
+                    MirBlock {
+                        id: 2,
+                        stmts: vec![
+                            MirStmt::Assign(1, MirRValue::Use(MirOperand::ConstInt(21))),
+                            MirStmt::Assign(2, MirRValue::Use(MirOperand::ConstInt(22))),
+                        ],
+                        terminator: Some(MirTerminator::Goto(3)),
+                    },
+                    MirBlock {
+                        id: 3,
+                        stmts: vec![
+                            MirStmt::Assign(
+                                3,
+                                MirRValue::BinaryOp(
+                                    BinaryOp::Add,
+                                    MirOperand::Local(1),
+                                    MirOperand::Local(2),
+                                    TyKind::Int64,
+                                ),
+                            ),
+                            MirStmt::Assign(
+                                4,
+                                MirRValue::BinaryOp(
+                                    BinaryOp::Lt,
+                                    MirOperand::ConstFloat(1.5),
+                                    MirOperand::ConstFloat(2.5),
+                                    TyKind::Bool,
+                                ),
+                            ),
+                        ],
+                        terminator: Some(MirTerminator::ReturnVoid),
+                    },
+                ],
+                is_closure_body: false,
+                is_async_resume: false,
+                moved_locals: Default::default(),
+            }],
+        }
+    }
+
+    #[test]
+    fn cranelift_executes_shared_lowmir_scalar_cfg() {
+        let module = scalar_cfg_module();
+        let prepared = crate::mir::low::prepare_module_for_codegen(&module);
+        assert_eq!(prepared.lowered_functions, 1, "{:?}", prepared.diagnostics);
+        let mut jit = JitCompiler::new().unwrap();
+        jit.compile_and_run(&module).unwrap();
+    }
+
+    #[cfg(feature = "llvm")]
+    #[test]
+    fn cranelift_and_llvm_compile_the_same_lowmir_scalar_cfg() {
+        let module = scalar_cfg_module();
+        let nonce = std::process::id();
+        let clif = std::env::temp_dir().join(format!("talqor-lowmir-{nonce}-clif.o"));
+        let llvm = std::env::temp_dir().join(format!("talqor-lowmir-{nonce}-llvm.o"));
+        AotCompiler::new()
+            .unwrap()
+            .compile_to_object(&module, &clif)
+            .unwrap();
+        LlvmCompiler::compile_to_object(&module, &llvm, &crate::LlvmCodegenOptions::default())
+            .unwrap();
+        assert!(std::fs::metadata(&clif).unwrap().len() > 0);
+        assert!(std::fs::metadata(&llvm).unwrap().len() > 0);
+        let _ = std::fs::remove_file(clif);
+        let _ = std::fs::remove_file(llvm);
+    }
+
     #[test]
     fn backend_runtime_fast_path_recognizes_v14_intrinsics() {
         assert_eq!(
@@ -2543,6 +3092,34 @@ mod tests {
         assert_eq!(
             backend_runtime_fast_path("talqor_intrinsic_vector_get_unchecked_guarded"),
             Some(BackendRuntimeFastPath::GuardedVectorLoad)
+        );
+        assert_eq!(
+            backend_runtime_fast_path("talqor_intrinsic_vector_load_unchecked"),
+            Some(BackendRuntimeFastPath::UncheckedVectorLoad)
+        );
+        assert_eq!(
+            backend_runtime_fast_path("talqor_intrinsic_buffer_i64_push_unchecked"),
+            Some(BackendRuntimeFastPath::BufferPushUnchecked(
+                TypedBufferElement::I64
+            ))
+        );
+        assert_eq!(
+            backend_runtime_fast_path("talqor_intrinsic_buffer_i64_load_unchecked"),
+            Some(BackendRuntimeFastPath::BufferLoadUnchecked(
+                TypedBufferElement::I64
+            ))
+        );
+        assert_eq!(
+            backend_runtime_fast_path("talqor_intrinsic_buffer_f64_load_unchecked"),
+            Some(BackendRuntimeFastPath::BufferLoadUnchecked(
+                TypedBufferElement::F64
+            ))
+        );
+        assert_eq!(
+            backend_runtime_fast_path("talqor_intrinsic_buffer_bool_push_unchecked"),
+            Some(BackendRuntimeFastPath::BufferPushUnchecked(
+                TypedBufferElement::Bool
+            ))
         );
         assert_eq!(
             backend_runtime_fast_path("talqor_intrinsic_string_builder_finish"),

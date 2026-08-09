@@ -36,10 +36,11 @@ impl MirPass for BoundsCheckHoistingPass {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct VectorGuard {
+#[derive(Debug, Clone, PartialEq)]
+struct VectorProof {
     vector: LocalId,
     index: LocalId,
+    upper_bound: MirOperand,
 }
 
 fn optimize_function_bounds(func: &mut MirFunction) -> bool {
@@ -53,148 +54,87 @@ fn optimize_function_bounds(func: &mut MirFunction) -> bool {
     let induction = analyze_induction_variables(func, &loops);
     let mut changed = false;
     for loop_info in &loops {
-        let guards = vector_guards_for_loop(func, loop_info, &induction);
-        if !guards.is_empty() {
-            changed |= rewrite_guarded_vector_gets(func, loop_info, &guards);
+        let proofs = vector_proofs_for_loop(func, loop_info, &induction, &dom);
+        if !proofs.is_empty() {
+            changed |= rewrite_proven_vector_gets(func, loop_info, &proofs);
         }
         changed |= hoist_loop_invariant_lengths(func, loop_info);
     }
     changed
 }
 
-fn vector_guards_for_loop(
+fn vector_proofs_for_loop(
     func: &MirFunction,
     loop_info: &LoopInfo,
     induction: &[super::analysis::InductionVariableInfo],
-) -> BTreeSet<VectorGuard> {
-    let mut guards = BTreeSet::new();
+    dom: &DominatorTree,
+) -> Vec<VectorProof> {
+    let mut proofs = Vec::new();
     let header = &func.blocks[loop_info.header as usize];
     let Some(term) = &header.terminator else {
-        return guards;
+        return proofs;
     };
-    let crate::mir::MirTerminator::Branch { cond, .. } = term else {
-        return guards;
+    let crate::mir::MirTerminator::Branch {
+        cond,
+        then_block,
+        else_block,
+    } = term
+    else {
+        return proofs;
     };
+    // The upper-bound comparison must dominate every loop iteration. An
+    // arbitrary branch inside the body is not a bounds proof for sibling
+    // blocks, so only the canonical loop header is accepted.
+    if !loop_info.body.contains(then_block) || loop_info.body.contains(else_block) {
+        return proofs;
+    }
     let MirOperand::Local(cond_local) = cond else {
-        return guards;
+        return proofs;
     };
     let Some(MirRValue::BinaryOp(BinaryOp::Lt, left, right, TyKind::Bool)) =
         defining_rvalue_in_block(header, *cond_local)
     else {
-        return vector_guards_from_loop_conditions(func, loop_info, induction);
+        return proofs;
     };
     let Some(index) = local_operand(left) else {
-        return guards;
+        return proofs;
     };
-    let Some(len_local) = local_operand(right) else {
-        return guards_for_known_vector_length(func, loop_info, index, right);
-    };
-    if !induction.iter().any(|info| {
+    let Some(induction) = induction.iter().find(|info| {
         info.loop_header == loop_info.header
             && info.local == index
             && info.update_op == super::analysis::InductionUpdateOp::Add
             && info.step == MirOperand::ConstInt(1)
-    }) {
-        let known = guards_for_known_vector_length(func, loop_info, index, right);
-        return if known.is_empty() {
-            vector_guards_from_loop_conditions(func, loop_info, induction)
-        } else {
-            known
-        };
-    }
-    let Some(vector) = length_local_source(func, len_local, loop_info) else {
-        return guards_for_known_vector_length(func, loop_info, index, right);
+    }) else {
+        return proofs;
     };
-    if vector_mutated_in_loop(func, loop_info, vector) {
-        return guards;
+    if !induction_starts_nonnegative(func, loop_info, induction.local) {
+        return proofs;
     }
-    guards.insert(VectorGuard { vector, index });
-    guards
-}
 
-fn vector_guards_from_loop_conditions(
-    func: &MirFunction,
-    loop_info: &LoopInfo,
-    induction: &[super::analysis::InductionVariableInfo],
-) -> BTreeSet<VectorGuard> {
-    let mut guards = BTreeSet::new();
-    for block_id in &loop_info.body {
-        let block = &func.blocks[*block_id as usize];
-        let Some(crate::mir::MirTerminator::Branch { cond, .. }) = block.terminator.as_ref() else {
-            continue;
-        };
-        let Some(cond_local) = local_operand(cond) else {
-            continue;
-        };
-        let Some(MirRValue::BinaryOp(BinaryOp::Lt, left, right, TyKind::Bool)) =
-            defining_rvalue_in_block(block, cond_local)
-        else {
-            continue;
-        };
-        let Some(index) = local_operand(left) else {
-            continue;
-        };
-        if !induction.iter().any(|info| {
-            info.loop_header == loop_info.header
-                && info.local == index
-                && info.update_op == super::analysis::InductionUpdateOp::Add
-                && info.step == MirOperand::ConstInt(1)
-        }) && !func
-            .locals
-            .get(index as usize)
-            .is_some_and(|local| local.name.ends_with("_index"))
-        {
+    let length_vector = stable_vector_length_source(func, loop_info, right);
+    let constant_upper = constant_int_in_preheader(func, loop_info, right);
+    for (vector, get_index) in vector_gets_in_loop(func, loop_info) {
+        if get_index != index || !vector_stable_in_loop(func, loop_info, vector) {
             continue;
         }
-        guards.extend(guards_for_known_vector_length(
-            func, loop_info, index, right,
-        ));
-    }
-    guards
-}
-
-fn guards_for_known_vector_length(
-    func: &MirFunction,
-    loop_info: &LoopInfo,
-    index: LocalId,
-    upper_bound: &MirOperand,
-) -> BTreeSet<VectorGuard> {
-    let Some(stop) = const_or_assigned_int(func, loop_info.preheader, upper_bound) else {
-        return BTreeSet::new();
-    };
-    let mut guards = BTreeSet::new();
-    for block_id in &loop_info.body {
-        for stmt in &func.blocks[*block_id as usize].stmts {
-            let MirStmt::Assign(
-                _,
-                MirRValue::RuntimeCall {
-                    func: callee, args, ..
-                },
-            ) = stmt
-            else {
-                continue;
+        let upper_is_safe = length_vector
+            .is_some_and(|len_vector| vector_aliases(func, len_vector).contains(&vector))
+            || constant_upper.is_some_and(|upper| {
+                known_vector_literal_length(func, loop_info, vector, dom)
+                    .is_some_and(|length| upper <= length)
+            });
+        if upper_is_safe {
+            let proof = VectorProof {
+                vector,
+                index,
+                upper_bound: right.clone(),
             };
-            if callee != "talqor_vec_get" {
-                continue;
-            }
-            let Some(vector) = args.first().and_then(local_operand) else {
-                continue;
-            };
-            if args.get(1).and_then(local_operand) != Some(index) {
-                continue;
-            }
-            if vector_mutated_in_loop(func, loop_info, vector) {
-                continue;
-            }
-            let Some(length) = known_vector_literal_length(func, loop_info, vector) else {
-                continue;
-            };
-            if stop <= length {
-                guards.insert(VectorGuard { vector, index });
+            if !proofs.contains(&proof) {
+                proofs.push(proof);
             }
         }
     }
-    guards
+    proofs
 }
 
 fn defining_rvalue_in_block<'a>(
@@ -207,134 +147,263 @@ fn defining_rvalue_in_block<'a>(
     })
 }
 
-fn length_local_source(
+fn stable_vector_length_source(
     func: &MirFunction,
-    len_local: LocalId,
     loop_info: &LoopInfo,
+    upper_bound: &MirOperand,
 ) -> Option<LocalId> {
-    for block_id in std::iter::once(loop_info.preheader?)
-        .chain(std::iter::once(loop_info.header))
-        .chain(loop_info.body.iter().copied())
-    {
-        for stmt in &func.blocks[block_id as usize].stmts {
-            let MirStmt::Assign(dst, rvalue) = stmt;
-            if *dst != len_local {
-                continue;
-            }
-            let MirRValue::RuntimeCall { func, args, .. } = rvalue else {
-                continue;
-            };
-            if !matches!(
-                func.as_str(),
-                "talqor_vec_len" | "talqor_intrinsic_vector_len_known"
-            ) {
-                continue;
-            }
-            return args.first().and_then(local_operand);
-        }
+    let len_local = local_operand(upper_bound)?;
+    let definitions = assignments_to(func, len_local);
+    let [(block_id, rvalue)] = definitions.as_slice() else {
+        return None;
+    };
+    if *block_id != loop_info.header && Some(*block_id) != loop_info.preheader {
+        return None;
     }
-    None
+    let MirRValue::RuntimeCall {
+        func: callee, args, ..
+    } = rvalue
+    else {
+        return None;
+    };
+    if !matches!(
+        callee.as_str(),
+        "talqor_vec_len" | "talqor_intrinsic_vector_len_known"
+    ) {
+        return None;
+    }
+    args.first().and_then(local_operand)
 }
 
 fn known_vector_literal_length(
     func: &MirFunction,
     loop_info: &LoopInfo,
     vector: LocalId,
+    dom: &DominatorTree,
 ) -> Option<i64> {
-    let source = vector_source_local(func, vector)?;
-    let push_count = func
-        .blocks
-        .iter()
-        .filter(|block| !loop_info.body.contains(&block.id))
-        .flat_map(|block| &block.stmts)
-        .filter(|stmt| {
-            matches!(
-                stmt,
-                MirStmt::Assign(_, MirRValue::RuntimeCall { func, args, .. })
-                    if func == "talqor_vec_push"
-                        && matches!(args.first(), Some(MirOperand::Local(local)) if *local == source)
-            )
-        })
-        .count() as i64;
-    (push_count > 0).then_some(push_count)
-}
+    let aliases = vector_aliases(func, vector);
+    let mut constructors = 0usize;
+    let mut pushes = 0i64;
 
-fn vector_source_local(func: &MirFunction, vector: LocalId) -> Option<LocalId> {
-    let mut current = vector;
-    let mut seen = BTreeSet::new();
-    loop {
-        if !seen.insert(current) {
-            return None;
-        }
-        let mut next = None;
-        for block in &func.blocks {
-            for stmt in &block.stmts {
-                let MirStmt::Assign(dst, rvalue) = stmt;
-                if *dst != current {
-                    continue;
-                }
+    for block in &func.blocks {
+        for stmt in &block.stmts {
+            let MirStmt::Assign(dst, rvalue) = stmt;
+            if aliases.contains(dst) {
                 match rvalue {
-                    MirRValue::Use(MirOperand::Local(local)) => next = Some(*local),
-                    MirRValue::RuntimeCall { func, .. } if func == "talqor_vec_with_capacity" => {
-                        return Some(current);
+                    MirRValue::Use(MirOperand::Local(source)) if aliases.contains(source) => {}
+                    MirRValue::RuntimeCall { func, .. }
+                        if func == "talqor_vec_with_capacity"
+                            && dom.dominates(block.id, loop_info.header) =>
+                    {
+                        constructors += 1;
                     }
-                    _ => {}
+                    _ => return None,
                 }
             }
+
+            match rvalue {
+                MirRValue::RuntimeCall {
+                    func: callee, args, ..
+                } if operands_reference_any(args, &aliases) => match callee.as_str() {
+                    "talqor_vec_push"
+                        if !loop_info.body.contains(&block.id)
+                            && dom.dominates(block.id, loop_info.header) =>
+                    {
+                        pushes += 1;
+                    }
+                    "talqor_vec_len"
+                    | "talqor_vec_get"
+                    | "talqor_intrinsic_vector_len_known"
+                    | "talqor_intrinsic_vector_get_unchecked_guarded"
+                    | "talqor_intrinsic_vector_load_unchecked" => {}
+                    _ => return None,
+                },
+                MirRValue::Call { args, .. } if operands_reference_any(args, &aliases) => {
+                    return None;
+                }
+                MirRValue::ClosureCall { closure, args, .. }
+                    if operand_references_any(closure, &aliases)
+                        || operands_reference_any(args, &aliases) =>
+                {
+                    return None;
+                }
+                _ => {}
+            }
         }
-        current = next?;
     }
+
+    (constructors == 1).then_some(pushes)
 }
 
-fn const_or_assigned_int(
+fn constant_int_in_preheader(
     func: &MirFunction,
-    preheader: Option<BlockId>,
+    loop_info: &LoopInfo,
     operand: &MirOperand,
 ) -> Option<i64> {
     match operand {
         MirOperand::ConstInt(value) => Some(*value),
-        MirOperand::Local(local) => assigned_const_int(func, preheader, *local),
+        MirOperand::Local(local) => {
+            assigned_const_int_in_block(func, loop_info.preheader?, *local, &mut BTreeSet::new())
+        }
         MirOperand::ConstFloat(_) | MirOperand::ConstBool(_) => None,
     }
 }
 
-fn assigned_const_int(
+fn assigned_const_int_in_block(
     func: &MirFunction,
-    preheader: Option<BlockId>,
+    block: BlockId,
     local: LocalId,
+    seen: &mut BTreeSet<LocalId>,
 ) -> Option<i64> {
-    preheader
-        .and_then(|block| {
-            func.blocks[block as usize]
-                .stmts
-                .iter()
-                .find_map(|stmt| match stmt {
-                    MirStmt::Assign(dst, MirRValue::Use(MirOperand::ConstInt(value)))
-                        if *dst == local =>
-                    {
-                        Some(*value)
-                    }
-                    _ => None,
-                })
+    if !seen.insert(local) {
+        return None;
+    }
+    let definitions = func.blocks[block as usize]
+        .stmts
+        .iter()
+        .filter_map(|stmt| match stmt {
+            MirStmt::Assign(dst, rvalue) if *dst == local => Some(rvalue),
+            _ => None,
         })
-        .or_else(|| {
-            func.blocks.iter().find_map(|block| {
-                block.stmts.iter().find_map(|stmt| match stmt {
-                    MirStmt::Assign(dst, MirRValue::Use(MirOperand::ConstInt(value)))
-                        if *dst == local =>
-                    {
-                        Some(*value)
-                    }
-                    _ => None,
-                })
-            })
-        })
+        .collect::<Vec<_>>();
+    let [definition] = definitions.as_slice() else {
+        return None;
+    };
+    match definition {
+        MirRValue::Use(MirOperand::ConstInt(value)) => Some(*value),
+        MirRValue::Use(MirOperand::Local(source)) => {
+            assigned_const_int_in_block(func, block, *source, seen)
+        }
+        _ => None,
+    }
 }
 
-fn rewrite_guarded_vector_gets(
+fn induction_starts_nonnegative(
+    func: &MirFunction,
+    loop_info: &LoopInfo,
+    induction: LocalId,
+) -> bool {
+    let Some(preheader) = loop_info.preheader else {
+        return false;
+    };
+    assigned_const_int_in_block(func, preheader, induction, &mut BTreeSet::new())
+        .is_some_and(|start| start >= 0)
+}
+
+fn assignments_to(func: &MirFunction, local: LocalId) -> Vec<(BlockId, &MirRValue)> {
+    func.blocks
+        .iter()
+        .flat_map(|block| {
+            block.stmts.iter().filter_map(move |stmt| match stmt {
+                MirStmt::Assign(dst, rvalue) if *dst == local => Some((block.id, rvalue)),
+                _ => None,
+            })
+        })
+        .collect()
+}
+
+fn vector_gets_in_loop(func: &MirFunction, loop_info: &LoopInfo) -> Vec<(LocalId, LocalId)> {
+    loop_info
+        .body
+        .iter()
+        .flat_map(|block_id| &func.blocks[*block_id as usize].stmts)
+        .filter_map(|stmt| match stmt {
+            MirStmt::Assign(
+                _,
+                MirRValue::RuntimeCall {
+                    func: callee, args, ..
+                },
+            ) if callee == "talqor_vec_get" => {
+                Some((local_operand(args.first()?)?, local_operand(args.get(1)?)?))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn vector_aliases(func: &MirFunction, vector: LocalId) -> BTreeSet<LocalId> {
+    let mut aliases = BTreeSet::from([vector]);
+    loop {
+        let mut changed = false;
+        for block in &func.blocks {
+            for stmt in &block.stmts {
+                let MirStmt::Assign(dst, MirRValue::Use(MirOperand::Local(source))) = stmt else {
+                    continue;
+                };
+                if !matches!(
+                    func.locals.get(*dst as usize).map(|local| local.ty),
+                    Some(TyKind::Vector)
+                ) || !matches!(
+                    func.locals.get(*source as usize).map(|local| local.ty),
+                    Some(TyKind::Vector)
+                ) {
+                    continue;
+                }
+                if aliases.contains(dst) || aliases.contains(source) {
+                    changed |= aliases.insert(*dst);
+                    changed |= aliases.insert(*source);
+                }
+            }
+        }
+        if !changed {
+            return aliases;
+        }
+    }
+}
+
+fn vector_stable_in_loop(func: &MirFunction, loop_info: &LoopInfo, vector: LocalId) -> bool {
+    let aliases = vector_aliases(func, vector);
+    for block_id in &loop_info.body {
+        for stmt in &func.blocks[*block_id as usize].stmts {
+            let MirStmt::Assign(dst, rvalue) = stmt;
+            if aliases.contains(dst) {
+                return false;
+            }
+            match rvalue {
+                MirRValue::RuntimeCall {
+                    func: callee, args, ..
+                } if operands_reference_any(args, &aliases) => {
+                    if !matches!(
+                        callee.as_str(),
+                        "talqor_vec_len"
+                            | "talqor_vec_get"
+                            | "talqor_intrinsic_vector_len_known"
+                            | "talqor_intrinsic_vector_get_unchecked_guarded"
+                            | "talqor_intrinsic_vector_load_unchecked"
+                    ) {
+                        return false;
+                    }
+                }
+                MirRValue::Call { args, .. } if operands_reference_any(args, &aliases) => {
+                    return false;
+                }
+                MirRValue::ClosureCall { closure, args, .. }
+                    if operand_references_any(closure, &aliases)
+                        || operands_reference_any(args, &aliases) =>
+                {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+    }
+    true
+}
+
+fn operand_references_any(operand: &MirOperand, locals: &BTreeSet<LocalId>) -> bool {
+    matches!(operand, MirOperand::Local(local) if locals.contains(local))
+}
+
+fn operands_reference_any(operands: &[MirOperand], locals: &BTreeSet<LocalId>) -> bool {
+    operands
+        .iter()
+        .any(|operand| operand_references_any(operand, locals))
+}
+
+fn rewrite_proven_vector_gets(
     func: &mut MirFunction,
     loop_info: &LoopInfo,
-    guards: &BTreeSet<VectorGuard>,
+    proofs: &[VectorProof],
 ) -> bool {
     let mut changed = false;
     for block_id in &loop_info.body {
@@ -360,10 +429,13 @@ fn rewrite_guarded_vector_gets(
             let Some(index) = args.get(1).and_then(local_operand) else {
                 continue;
             };
-            if !guards.contains(&VectorGuard { vector, index }) {
+            if !proofs
+                .iter()
+                .any(|proof| proof.vector == vector && proof.index == index)
+            {
                 continue;
             }
-            let intrinsic = MirRuntimeIntrinsic::VectorGetUncheckedGuarded;
+            let intrinsic = MirRuntimeIntrinsic::VectorLoadUnchecked;
             *callee = intrinsic.runtime_name().to_string();
             *arg_types = intrinsic.arg_types().to_vec();
             *ret_ty = intrinsic.ret_ty();
@@ -441,15 +513,6 @@ fn loop_defs(func: &MirFunction, loop_info: &LoopInfo) -> BTreeMap<LocalId, usiz
         }
     }
     defs
-}
-
-fn vector_mutated_in_loop(func: &MirFunction, loop_info: &LoopInfo, vector: LocalId) -> bool {
-    container_mutated_by(
-        func,
-        loop_info,
-        vector,
-        &["talqor_vec_push", "talqor_vec_set"],
-    )
 }
 
 fn container_mutated_in_loop(func: &MirFunction, loop_info: &LoopInfo, container: LocalId) -> bool {
@@ -607,7 +670,7 @@ mod tests {
     }
 
     #[test]
-    fn rewrites_guarded_vector_get_and_hoists_len() {
+    fn rewrites_proven_vector_get_to_raw_load_and_hoists_len() {
         let mut module = guarded_vector_loop();
         let pass = BoundsCheckHoistingPass;
         assert!(
@@ -626,7 +689,7 @@ mod tests {
             matches!(
                 stmt,
                 MirStmt::Assign(4, MirRValue::RuntimeCall { func, .. })
-                    if func == "talqor_intrinsic_vector_get_unchecked_guarded"
+                    if func == MirRuntimeIntrinsic::VectorLoadUnchecked.runtime_name()
             )
         }));
     }
@@ -654,6 +717,119 @@ mod tests {
                 MirStmt::Assign(4, MirRValue::RuntimeCall { func, .. })
                     if func == "talqor_vec_get"
             )
+        }));
+    }
+
+    #[test]
+    fn rejects_negative_induction_start() {
+        let mut module = guarded_vector_loop();
+        module.functions[0].blocks[0].stmts[0] =
+            MirStmt::Assign(1, MirRValue::Use(MirOperand::ConstInt(-1)));
+
+        BoundsCheckHoistingPass.run(&mut module, &mut PassContext::new(OptLevel::O2));
+
+        assert!(module.functions[0].blocks[2].stmts.iter().any(|stmt| {
+            matches!(stmt, MirStmt::Assign(4, MirRValue::RuntimeCall { func, .. }) if func == "talqor_vec_get")
+        }));
+    }
+
+    #[test]
+    fn rejects_non_unit_stride() {
+        let mut module = guarded_vector_loop();
+        module.functions[0].blocks[2].stmts[1] = MirStmt::Assign(
+            1,
+            MirRValue::BinaryOp(
+                BinaryOp::Add,
+                MirOperand::Local(1),
+                MirOperand::ConstInt(2),
+                TyKind::Int64,
+            ),
+        );
+
+        BoundsCheckHoistingPass.run(&mut module, &mut PassContext::new(OptLevel::O2));
+
+        assert!(module.functions[0].blocks[2].stmts.iter().any(|stmt| {
+            matches!(stmt, MirStmt::Assign(4, MirRValue::RuntimeCall { func, .. }) if func == "talqor_vec_get")
+        }));
+    }
+
+    #[test]
+    fn rejects_unknown_alias_invalidating_call() {
+        let mut module = guarded_vector_loop();
+        module.functions[0].blocks[2].stmts.insert(
+            0,
+            MirStmt::Assign(
+                4,
+                MirRValue::RuntimeCall {
+                    func: "foreign_may_reallocate_vector".to_string(),
+                    args: vec![MirOperand::Local(0)],
+                    arg_types: vec![TyKind::Vector],
+                    ret_ty: TyKind::Void,
+                },
+            ),
+        );
+
+        BoundsCheckHoistingPass.run(&mut module, &mut PassContext::new(OptLevel::O2));
+
+        assert!(module.functions[0].blocks[2].stmts.iter().any(|stmt| {
+            matches!(stmt, MirStmt::Assign(4, MirRValue::RuntimeCall { func, .. }) if func == "talqor_vec_get")
+        }));
+    }
+
+    #[test]
+    fn proves_constant_upper_against_vector_literal_length() {
+        let mut module = guarded_vector_loop();
+        let func = &mut module.functions[0];
+        func.blocks[0].stmts.splice(
+            0..0,
+            [
+                MirStmt::Assign(
+                    0,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_vec_with_capacity".to_string(),
+                        args: vec![MirOperand::ConstInt(2)],
+                        arg_types: vec![TyKind::Int64],
+                        ret_ty: TyKind::Vector,
+                    },
+                ),
+                MirStmt::Assign(
+                    4,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_vec_push".to_string(),
+                        args: vec![MirOperand::Local(0), MirOperand::ConstFloat(1.0)],
+                        arg_types: vec![TyKind::Vector, TyKind::Float64],
+                        ret_ty: TyKind::Void,
+                    },
+                ),
+                MirStmt::Assign(
+                    4,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_vec_push".to_string(),
+                        args: vec![MirOperand::Local(0), MirOperand::ConstFloat(2.0)],
+                        arg_types: vec![TyKind::Vector, TyKind::Float64],
+                        ret_ty: TyKind::Void,
+                    },
+                ),
+            ],
+        );
+        func.blocks[1].stmts.remove(0);
+        func.blocks[1].stmts[0] = MirStmt::Assign(
+            3,
+            MirRValue::BinaryOp(
+                BinaryOp::Lt,
+                MirOperand::Local(1),
+                MirOperand::ConstInt(2),
+                TyKind::Bool,
+            ),
+        );
+
+        assert!(
+            BoundsCheckHoistingPass
+                .run(&mut module, &mut PassContext::new(OptLevel::O2))
+                .changed
+        );
+        assert!(module.functions[0].blocks[2].stmts.iter().any(|stmt| {
+            matches!(stmt, MirStmt::Assign(4, MirRValue::RuntimeCall { func, .. }) if func == MirRuntimeIntrinsic::VectorLoadUnchecked.runtime_name())
         }));
     }
 }

@@ -2,7 +2,7 @@ use crate::hir::TyKind;
 use crate::mir::{MirModule, MirRValue, MirStmt};
 
 use super::effect::RuntimeEffect;
-use super::pass::{MirPass, PassContext, PassResult};
+use super::pass::{CompileTimeDiagnostic, MirPass, PassContext, PassResult};
 use super::shape::{analyze_shapes, operand_has_shape};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -12,16 +12,30 @@ pub enum MirRuntimeIntrinsic {
     ListIterNextFast,
     ListBorrowedSliceHit,
     ListGetDataFusedI64,
+    BufferI64New,
+    BufferI64PushUnchecked,
+    BufferI64LoadUnchecked,
+    BufferI64Clear,
+    BufferF64New,
+    BufferF64PushUnchecked,
+    BufferF64LoadUnchecked,
+    BufferBoolNew,
+    BufferBoolPushUnchecked,
+    BufferBoolLoadUnchecked,
     ListPipelineFusionHit,
     VectorLenKnown,
     VectorBorrowedSliceHit,
     VectorGetUncheckedGuarded,
+    VectorLoadUnchecked,
     StringBuilderNew,
     StringBuilderAppendLiteral,
     StringBuilderAppendValue,
     StringBuilderAppendInt,
+    StringBuilderAppendDecoratedInt,
     StringBuilderAppendFloat,
     StringBuilderAppendBool,
+    StringBuilderLen,
+    StringBuilderClear,
     StringBuilderFinish,
     TaskReadyValue,
     TaskAwaitReadyFast,
@@ -36,16 +50,30 @@ impl MirRuntimeIntrinsic {
         Self::ListIterNextFast,
         Self::ListBorrowedSliceHit,
         Self::ListGetDataFusedI64,
+        Self::BufferI64New,
+        Self::BufferI64PushUnchecked,
+        Self::BufferI64LoadUnchecked,
+        Self::BufferI64Clear,
+        Self::BufferF64New,
+        Self::BufferF64PushUnchecked,
+        Self::BufferF64LoadUnchecked,
+        Self::BufferBoolNew,
+        Self::BufferBoolPushUnchecked,
+        Self::BufferBoolLoadUnchecked,
         Self::ListPipelineFusionHit,
         Self::VectorLenKnown,
         Self::VectorBorrowedSliceHit,
         Self::VectorGetUncheckedGuarded,
+        Self::VectorLoadUnchecked,
         Self::StringBuilderNew,
         Self::StringBuilderAppendLiteral,
         Self::StringBuilderAppendValue,
         Self::StringBuilderAppendInt,
+        Self::StringBuilderAppendDecoratedInt,
         Self::StringBuilderAppendFloat,
         Self::StringBuilderAppendBool,
+        Self::StringBuilderLen,
+        Self::StringBuilderClear,
         Self::StringBuilderFinish,
         Self::TaskReadyValue,
         Self::TaskAwaitReadyFast,
@@ -60,16 +88,30 @@ impl MirRuntimeIntrinsic {
             Self::ListIterNextFast => "list_iter_next_fast",
             Self::ListBorrowedSliceHit => "list_borrowed_slice_hit",
             Self::ListGetDataFusedI64 => "list_get_data_fused_i64",
+            Self::BufferI64New => "buffer_i64_new",
+            Self::BufferI64PushUnchecked => "buffer_i64_push_unchecked",
+            Self::BufferI64LoadUnchecked => "buffer_i64_load_unchecked",
+            Self::BufferI64Clear => "buffer_i64_clear",
+            Self::BufferF64New => "buffer_f64_new",
+            Self::BufferF64PushUnchecked => "buffer_f64_push_unchecked",
+            Self::BufferF64LoadUnchecked => "buffer_f64_load_unchecked",
+            Self::BufferBoolNew => "buffer_bool_new",
+            Self::BufferBoolPushUnchecked => "buffer_bool_push_unchecked",
+            Self::BufferBoolLoadUnchecked => "buffer_bool_load_unchecked",
             Self::ListPipelineFusionHit => "list_pipeline_fusion_hit",
             Self::VectorLenKnown => "vector_len_known",
             Self::VectorBorrowedSliceHit => "vector_borrowed_slice_hit",
             Self::VectorGetUncheckedGuarded => "vector_get_unchecked_guarded",
+            Self::VectorLoadUnchecked => "vector_load_unchecked",
             Self::StringBuilderNew => "string_builder_new",
             Self::StringBuilderAppendLiteral => "string_builder_append_literal",
             Self::StringBuilderAppendValue => "string_builder_append_value",
             Self::StringBuilderAppendInt => "string_builder_append_int",
+            Self::StringBuilderAppendDecoratedInt => "string_builder_append_decorated_int",
             Self::StringBuilderAppendFloat => "string_builder_append_float",
             Self::StringBuilderAppendBool => "string_builder_append_bool",
+            Self::StringBuilderLen => "string_builder_len",
+            Self::StringBuilderClear => "string_builder_clear",
             Self::StringBuilderFinish => "string_builder_finish",
             Self::TaskReadyValue => "task_ready_value",
             Self::TaskAwaitReadyFast => "task_await_ready_fast",
@@ -85,16 +127,32 @@ impl MirRuntimeIntrinsic {
             Self::ListIterNextFast => "talqor_intrinsic_list_iter_next_fast",
             Self::ListBorrowedSliceHit => "talqor_intrinsic_list_borrowed_slice_hit",
             Self::ListGetDataFusedI64 => "talqor_intrinsic_list_get_data_fused_i64",
+            Self::BufferI64New => "talqor_intrinsic_buffer_i64_new",
+            Self::BufferI64PushUnchecked => "talqor_intrinsic_buffer_i64_push_unchecked",
+            Self::BufferI64LoadUnchecked => "talqor_intrinsic_buffer_i64_load_unchecked",
+            Self::BufferI64Clear => "talqor_intrinsic_buffer_i64_clear",
+            Self::BufferF64New => "talqor_intrinsic_buffer_f64_new",
+            Self::BufferF64PushUnchecked => "talqor_intrinsic_buffer_f64_push_unchecked",
+            Self::BufferF64LoadUnchecked => "talqor_intrinsic_buffer_f64_load_unchecked",
+            Self::BufferBoolNew => "talqor_intrinsic_buffer_bool_new",
+            Self::BufferBoolPushUnchecked => "talqor_intrinsic_buffer_bool_push_unchecked",
+            Self::BufferBoolLoadUnchecked => "talqor_intrinsic_buffer_bool_load_unchecked",
             Self::ListPipelineFusionHit => "talqor_intrinsic_list_pipeline_fusion_hit",
             Self::VectorLenKnown => "talqor_intrinsic_vector_len_known",
             Self::VectorBorrowedSliceHit => "talqor_intrinsic_vector_borrowed_slice_hit",
             Self::VectorGetUncheckedGuarded => "talqor_intrinsic_vector_get_unchecked_guarded",
+            Self::VectorLoadUnchecked => "talqor_intrinsic_vector_load_unchecked",
             Self::StringBuilderNew => "talqor_intrinsic_string_builder_new",
             Self::StringBuilderAppendLiteral => "talqor_intrinsic_string_builder_append_literal",
             Self::StringBuilderAppendValue => "talqor_intrinsic_string_builder_append_value",
             Self::StringBuilderAppendInt => "talqor_intrinsic_string_builder_append_int",
+            Self::StringBuilderAppendDecoratedInt => {
+                "talqor_intrinsic_string_builder_append_decorated_int"
+            }
             Self::StringBuilderAppendFloat => "talqor_intrinsic_string_builder_append_float",
             Self::StringBuilderAppendBool => "talqor_intrinsic_string_builder_append_bool",
+            Self::StringBuilderLen => "talqor_intrinsic_string_builder_len",
+            Self::StringBuilderClear => "talqor_intrinsic_string_builder_clear",
             Self::StringBuilderFinish => "talqor_intrinsic_string_builder_finish",
             Self::TaskReadyValue => "talqor_intrinsic_task_ready_value",
             Self::TaskAwaitReadyFast => "talqor_intrinsic_task_await_ready_fast",
@@ -112,16 +170,30 @@ impl MirRuntimeIntrinsic {
             Self::ListIterNextFast => "talqor_iter_next_data",
             Self::ListBorrowedSliceHit => "talqor_list_len",
             Self::ListGetDataFusedI64 => "talqor_list_get_data",
+            Self::BufferI64New => "talqor_list_with_capacity",
+            Self::BufferI64PushUnchecked => "talqor_list_push",
+            Self::BufferI64LoadUnchecked => "talqor_list_get_data",
+            Self::BufferI64Clear => "talqor_intrinsic_buffer_i64_clear",
+            Self::BufferF64New => "talqor_list_with_capacity",
+            Self::BufferF64PushUnchecked => "talqor_list_push_f64",
+            Self::BufferF64LoadUnchecked => "talqor_list_get_data_f64",
+            Self::BufferBoolNew => "talqor_list_with_capacity",
+            Self::BufferBoolPushUnchecked => "talqor_list_push",
+            Self::BufferBoolLoadUnchecked => "talqor_list_get_data",
             Self::ListPipelineFusionHit => "talqor_list_len",
             Self::VectorLenKnown => "talqor_vec_len",
             Self::VectorBorrowedSliceHit => "talqor_vec_len",
             Self::VectorGetUncheckedGuarded => "talqor_vec_get",
+            Self::VectorLoadUnchecked => "talqor_vec_get",
             Self::StringBuilderNew => "talqor_str_lit",
             Self::StringBuilderAppendLiteral => "talqor_str_concat",
             Self::StringBuilderAppendValue => "talqor_str_concat",
             Self::StringBuilderAppendInt => "talqor_str_from_int",
+            Self::StringBuilderAppendDecoratedInt => "talqor_str_from_int",
             Self::StringBuilderAppendFloat => "talqor_str_from_float",
             Self::StringBuilderAppendBool => "talqor_str_from_bool",
+            Self::StringBuilderLen => "talqor_str_len",
+            Self::StringBuilderClear => "talqor_intrinsic_string_builder_clear",
             Self::StringBuilderFinish => "talqor_str_lit",
             Self::TaskReadyValue => "talqor_task_new",
             Self::TaskAwaitReadyFast => "talqor_task_await_result",
@@ -137,16 +209,37 @@ impl MirRuntimeIntrinsic {
             Self::ListIterNextFast => &[TyKind::Iterator],
             Self::ListBorrowedSliceHit => &[TyKind::List],
             Self::ListGetDataFusedI64 => &[TyKind::List, TyKind::Int64],
+            Self::BufferI64New => &[TyKind::Int64],
+            Self::BufferI64PushUnchecked => &[TyKind::List, TyKind::Int64],
+            Self::BufferI64LoadUnchecked => &[TyKind::List, TyKind::Int64],
+            Self::BufferI64Clear => &[TyKind::List],
+            Self::BufferF64New => &[TyKind::Int64],
+            Self::BufferF64PushUnchecked => &[TyKind::List, TyKind::Float64],
+            Self::BufferF64LoadUnchecked => &[TyKind::List, TyKind::Int64],
+            Self::BufferBoolNew => &[TyKind::Int64],
+            Self::BufferBoolPushUnchecked => &[TyKind::List, TyKind::Bool],
+            Self::BufferBoolLoadUnchecked => &[TyKind::List, TyKind::Int64],
             Self::ListPipelineFusionHit => &[TyKind::Int64],
             Self::VectorLenKnown => &[TyKind::Vector],
             Self::VectorBorrowedSliceHit => &[TyKind::Vector],
             Self::VectorGetUncheckedGuarded => &[TyKind::Vector, TyKind::Int64],
+            Self::VectorLoadUnchecked => &[TyKind::Vector, TyKind::Int64],
             Self::StringBuilderNew => &[TyKind::Int64],
             Self::StringBuilderAppendLiteral => &[TyKind::String, TyKind::Int64, TyKind::Int64],
             Self::StringBuilderAppendValue => &[TyKind::String, TyKind::String],
             Self::StringBuilderAppendInt => &[TyKind::String, TyKind::Int64],
+            Self::StringBuilderAppendDecoratedInt => &[
+                TyKind::String,
+                TyKind::Int64,
+                TyKind::Int64,
+                TyKind::Int64,
+                TyKind::Int64,
+                TyKind::Int64,
+            ],
             Self::StringBuilderAppendFloat => &[TyKind::String, TyKind::Float64],
             Self::StringBuilderAppendBool => &[TyKind::String, TyKind::Bool],
+            Self::StringBuilderLen => &[TyKind::String],
+            Self::StringBuilderClear => &[TyKind::String],
             Self::StringBuilderFinish => &[TyKind::String],
             Self::TaskReadyValue => &[TyKind::Int64, TyKind::Int64],
             Self::TaskAwaitReadyFast => &[TyKind::Task, TyKind::Task],
@@ -162,16 +255,30 @@ impl MirRuntimeIntrinsic {
             Self::ListIterNextFast => TyKind::Int64,
             Self::ListBorrowedSliceHit => TyKind::Int64,
             Self::ListGetDataFusedI64 => TyKind::Int64,
+            Self::BufferI64New => TyKind::List,
+            Self::BufferI64PushUnchecked => TyKind::Void,
+            Self::BufferI64LoadUnchecked => TyKind::Int64,
+            Self::BufferI64Clear => TyKind::List,
+            Self::BufferF64New => TyKind::List,
+            Self::BufferF64PushUnchecked => TyKind::Void,
+            Self::BufferF64LoadUnchecked => TyKind::Float64,
+            Self::BufferBoolNew => TyKind::List,
+            Self::BufferBoolPushUnchecked => TyKind::Void,
+            Self::BufferBoolLoadUnchecked => TyKind::Bool,
             Self::ListPipelineFusionHit => TyKind::Int64,
             Self::VectorLenKnown => TyKind::Int64,
             Self::VectorBorrowedSliceHit => TyKind::Int64,
             Self::VectorGetUncheckedGuarded => TyKind::Float64,
+            Self::VectorLoadUnchecked => TyKind::Float64,
             Self::StringBuilderNew => TyKind::String,
             Self::StringBuilderAppendLiteral => TyKind::String,
             Self::StringBuilderAppendValue => TyKind::String,
             Self::StringBuilderAppendInt => TyKind::String,
+            Self::StringBuilderAppendDecoratedInt => TyKind::String,
             Self::StringBuilderAppendFloat => TyKind::String,
             Self::StringBuilderAppendBool => TyKind::String,
+            Self::StringBuilderLen => TyKind::Int64,
+            Self::StringBuilderClear => TyKind::String,
             Self::StringBuilderFinish => TyKind::String,
             Self::TaskReadyValue => TyKind::Task,
             Self::TaskAwaitReadyFast => TyKind::Int64,
@@ -185,9 +292,18 @@ impl MirRuntimeIntrinsic {
             Self::ListLenKnown
             | Self::VectorLenKnown
             | Self::ListGetDataFusedI64
+            | Self::BufferI64LoadUnchecked
+            | Self::BufferF64LoadUnchecked
+            | Self::BufferBoolLoadUnchecked
             | Self::VectorGetUncheckedGuarded
+            | Self::VectorLoadUnchecked
+            | Self::StringBuilderLen
             | Self::StringBuilderFinish => RuntimeEffect::ReadOnly,
             Self::ListPushReserved
+            | Self::BufferI64PushUnchecked
+            | Self::BufferF64PushUnchecked
+            | Self::BufferBoolPushUnchecked
+            | Self::BufferI64Clear
             | Self::ListIterNextFast
             | Self::ListBorrowedSliceHit
             | Self::ListPipelineFusionHit
@@ -195,13 +311,33 @@ impl MirRuntimeIntrinsic {
             | Self::StringBuilderAppendLiteral
             | Self::StringBuilderAppendValue
             | Self::StringBuilderAppendInt
+            | Self::StringBuilderAppendDecoratedInt
             | Self::StringBuilderAppendFloat
             | Self::StringBuilderAppendBool
+            | Self::StringBuilderClear
             | Self::TaskAwaitReadyFast
             | Self::TaskElisionHit
             | Self::JsonLiteralSpecializationHit => RuntimeEffect::Impure,
-            Self::StringBuilderNew | Self::TaskReadyValue => RuntimeEffect::AllocOnly,
+            Self::StringBuilderNew
+            | Self::BufferI64New
+            | Self::BufferF64New
+            | Self::BufferBoolNew
+            | Self::TaskReadyValue => RuntimeEffect::AllocOnly,
         }
+    }
+
+    /// True when this intrinsic exists only to report an optimizer decision.
+    /// Diagnostic markers must be consumed by `DiagnosticMarkerLoweringPass`
+    /// before MIR reaches a backend.
+    pub const fn is_diagnostic_marker(self) -> bool {
+        matches!(
+            self,
+            Self::ListBorrowedSliceHit
+                | Self::ListPipelineFusionHit
+                | Self::VectorBorrowedSliceHit
+                | Self::TaskElisionHit
+                | Self::JsonLiteralSpecializationHit
+        )
     }
 
     pub fn from_runtime_name(name: &str) -> Option<Self> {
@@ -223,6 +359,71 @@ impl MirRuntimeIntrinsic {
 
 pub fn is_intrinsic_runtime_call(name: &str) -> bool {
     MirRuntimeIntrinsic::from_runtime_name(name).is_some()
+}
+
+#[derive(Debug, Default)]
+pub struct DiagnosticMarkerLoweringPass;
+
+impl MirPass for DiagnosticMarkerLoweringPass {
+    fn name(&self) -> &'static str {
+        "diagnostic-marker-lowering"
+    }
+
+    fn run(&self, module: &mut MirModule, ctx: &mut PassContext) -> PassResult {
+        let mut changed = false;
+        for function in &mut module.functions {
+            for block in &mut function.blocks {
+                let mut executable = Vec::with_capacity(block.stmts.len());
+                for stmt in std::mem::take(&mut block.stmts) {
+                    let MirStmt::Assign(dst, rvalue) = &stmt;
+                    let MirRValue::RuntimeCall { func, args, .. } = rvalue else {
+                        executable.push(stmt);
+                        continue;
+                    };
+                    let Some(intrinsic) = MirRuntimeIntrinsic::from_runtime_name(func) else {
+                        executable.push(stmt);
+                        continue;
+                    };
+                    if !intrinsic.is_diagnostic_marker() {
+                        executable.push(stmt);
+                        continue;
+                    }
+
+                    // Borrowed-slice markers identify a semantic container. Use
+                    // that local as the stable site key so a repeated container
+                    // pass cannot double-count after the first marker is gone.
+                    let local = if matches!(
+                        intrinsic,
+                        MirRuntimeIntrinsic::ListBorrowedSliceHit
+                            | MirRuntimeIntrinsic::VectorBorrowedSliceHit
+                    ) {
+                        args.first()
+                            .and_then(|arg| match arg {
+                                crate::mir::MirOperand::Local(local) => Some(*local),
+                                _ => None,
+                            })
+                            .or(Some(*dst))
+                    } else {
+                        Some(*dst)
+                    };
+                    ctx.record_compile_time_diagnostic(CompileTimeDiagnostic {
+                        function: function.name.clone(),
+                        marker: func.clone(),
+                        block: block.id,
+                        local,
+                    });
+                    changed = true;
+                }
+                block.stmts = executable;
+            }
+        }
+
+        if changed {
+            PassResult::changed()
+        } else {
+            PassResult::unchanged()
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -341,11 +542,70 @@ mod tests {
     }
 
     #[test]
-    fn vector_get_signature_is_backend_neutral() {
-        let intrinsic = MirRuntimeIntrinsic::VectorGetUncheckedGuarded;
-        assert_eq!(intrinsic.arg_types(), &[TyKind::Vector, TyKind::Int64]);
-        assert_eq!(intrinsic.ret_ty(), TyKind::Float64);
-        assert_eq!(intrinsic.effect(), RuntimeEffect::ReadOnly);
+    fn vector_load_signatures_are_backend_neutral() {
+        for intrinsic in [
+            MirRuntimeIntrinsic::VectorGetUncheckedGuarded,
+            MirRuntimeIntrinsic::VectorLoadUnchecked,
+        ] {
+            assert_eq!(intrinsic.arg_types(), &[TyKind::Vector, TyKind::Int64]);
+            assert_eq!(intrinsic.ret_ty(), TyKind::Float64);
+            assert_eq!(intrinsic.effect(), RuntimeEffect::ReadOnly);
+        }
+    }
+
+    #[test]
+    fn diagnostic_markers_are_compile_time_only() {
+        let marker = MirRuntimeIntrinsic::TaskElisionHit;
+        let mut module = MirModule {
+            externs: vec![],
+            functions: vec![MirFunction {
+                name: "main".to_string(),
+                sig: MirFuncSig {
+                    params: vec![],
+                    return_ty: TyKind::Void,
+                },
+                locals: vec![MirLocal {
+                    id: 0,
+                    name: "hit".to_string(),
+                    ty: TyKind::Int64,
+                }],
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![MirStmt::Assign(
+                        0,
+                        MirRValue::RuntimeCall {
+                            func: marker.runtime_name().to_string(),
+                            args: vec![MirOperand::ConstInt(0)],
+                            arg_types: marker.arg_types().to_vec(),
+                            ret_ty: marker.ret_ty(),
+                        },
+                    )],
+                    terminator: Some(MirTerminator::ReturnVoid),
+                }],
+                is_closure_body: false,
+                is_async_resume: false,
+                moved_locals: HashSet::new(),
+            }],
+        };
+        let mut ctx = PassContext::new(super::super::OptLevel::O2);
+
+        assert!(
+            DiagnosticMarkerLoweringPass
+                .run(&mut module, &mut ctx)
+                .changed
+        );
+        assert!(module.functions[0].blocks[0].stmts.is_empty());
+        assert_eq!(ctx.compile_time_diagnostics().len(), 1);
+        assert_eq!(
+            ctx.compile_time_diagnostics()[0].marker,
+            marker.runtime_name()
+        );
+        assert!(
+            !DiagnosticMarkerLoweringPass
+                .run(&mut module, &mut ctx)
+                .changed
+        );
+        assert_eq!(ctx.compile_time_diagnostics().len(), 1);
     }
 
     #[test]

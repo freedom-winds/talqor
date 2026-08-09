@@ -17,6 +17,8 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::time::Instant;
 
+use sha2::{Digest, Sha256};
+
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Backend {
     Cranelift,
@@ -376,12 +378,16 @@ fn cmd_build(args: &[String]) {
 
     // Step 2: Link with system linker to produce executable
     let link_start = Instant::now();
-    if let Err(e) = link_executable(&obj_path, &exe_path, backend, &options) {
-        eprintln!("link error: {}", e);
-        // Clean up object file on link failure
-        let _ = fs::remove_file(&obj_path);
-        process::exit(1);
-    }
+    let link_evidence =
+        match link_executable(&obj_path, &exe_path, backend, &options, build_report_json) {
+            Ok(evidence) => evidence,
+            Err(e) => {
+                eprintln!("link error: {}", e);
+                // Clean up object file on link failure
+                let _ = fs::remove_file(&obj_path);
+                process::exit(1);
+            }
+        };
     let link_time = link_start.elapsed();
     let executable_bytes = fs::metadata(&exe_path).map(|meta| meta.len()).unwrap_or(0);
 
@@ -413,6 +419,13 @@ fn cmd_build(args: &[String]) {
                     "lto": options.llvm.lto.as_cli_value(),
                     "pgo_generate": options.llvm.pgo_generate.clone(),
                     "pgo_use": options.llvm.pgo_use.clone(),
+                },
+                "link": {
+                    "driver": link_evidence.driver,
+                    "args": link_evidence.args,
+                    "runtime_artifact": link_evidence.runtime_artifact.display().to_string(),
+                    "runtime_artifact_sha256": link_evidence.runtime_artifact_sha256,
+                    "runtime_manifest": link_evidence.runtime_manifest.map(|path| path.display().to_string()),
                 },
                 "talqor_profile": {
                     "generate": options.talqor_profile_generate.clone(),
@@ -591,8 +604,142 @@ fn apply_compile_flag(arg: &str, options: &mut talqor::CompilationOptions) -> bo
     }
 }
 
-/// Find the talqor-rt static library path.
-fn find_runtime_lib() -> Result<PathBuf, String> {
+#[derive(Debug, serde::Deserialize)]
+struct RuntimeLtoManifest {
+    format_version: u32,
+    artifact_kind: String,
+    artifact_sha256: String,
+    target: String,
+    rustc_version: String,
+    rustc_llvm_version: String,
+    rustflags: Vec<String>,
+    cargo_lock_sha256: String,
+}
+
+#[derive(Debug)]
+struct RuntimeArtifact {
+    path: PathBuf,
+    sha256: String,
+    manifest_path: Option<PathBuf>,
+}
+
+#[derive(Debug)]
+struct LinkEvidence {
+    driver: String,
+    args: Vec<String>,
+    runtime_artifact: PathBuf,
+    runtime_artifact_sha256: String,
+    runtime_manifest: Option<PathBuf>,
+}
+
+fn sha256_file(path: &Path) -> Result<String, String> {
+    let bytes = fs::read(path)
+        .map_err(|error| format!("cannot read '{}' for hashing: {}", path.display(), error))?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
+fn thinlto_manifest_path(archive: &Path) -> Result<PathBuf, String> {
+    let stem = archive
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .ok_or_else(|| {
+            format!(
+                "runtime archive has no UTF-8 file stem: {}",
+                archive.display()
+            )
+        })?;
+    Ok(archive.with_file_name(format!("{}.manifest.json", stem)))
+}
+
+fn validate_thinlto_runtime(archive: PathBuf) -> Result<RuntimeArtifact, String> {
+    if !archive.is_file() {
+        return Err(format!(
+            "ThinLTO runtime artifact does not exist: {}",
+            archive.display()
+        ));
+    }
+    let manifest_path = thinlto_manifest_path(&archive)?;
+    let manifest_bytes = fs::read(&manifest_path).map_err(|error| {
+        format!(
+            "ThinLTO runtime manifest is required beside the artifact: {} ({})\n\
+             build it with crates/talqor-rt/build-thinlto.ps1",
+            manifest_path.display(),
+            error
+        )
+    })?;
+    let manifest_json = manifest_bytes
+        .strip_prefix(&[0xef, 0xbb, 0xbf])
+        .unwrap_or(&manifest_bytes);
+    let manifest: RuntimeLtoManifest = serde_json::from_slice(manifest_json)
+        .map_err(|error| format!("invalid ThinLTO runtime manifest: {}", error))?;
+    if manifest.format_version != 1 || manifest.artifact_kind != "rust-linker-plugin-thinlto" {
+        return Err(format!(
+            "unsupported ThinLTO runtime manifest in '{}': format_version={}, artifact_kind='{}'",
+            manifest_path.display(),
+            manifest.format_version,
+            manifest.artifact_kind
+        ));
+    }
+    if !manifest
+        .rustflags
+        .iter()
+        .any(|flag| flag == "-Clinker-plugin-lto")
+    {
+        return Err(format!(
+            "ThinLTO runtime manifest '{}' lacks target/compiler/linker-plugin provenance",
+            manifest_path.display()
+        ));
+    }
+    let (active_target, active_rustc, active_llvm) = active_rustc_identity()?;
+    if manifest.target != active_target
+        || manifest.rustc_version != active_rustc
+        || manifest.rustc_llvm_version != active_llvm
+    {
+        return Err(format!(
+            "ThinLTO runtime toolchain mismatch in '{}': artifact target/rustc/LLVM is '{}/{}/{}', active toolchain is '{}/{}/{}'",
+            manifest_path.display(),
+            manifest.target,
+            manifest.rustc_version,
+            manifest.rustc_llvm_version,
+            active_target,
+            active_rustc,
+            active_llvm
+        ));
+    }
+    let compiler_lock_sha256 = format!(
+        "{:x}",
+        Sha256::digest(include_bytes!("../../../Cargo.lock"))
+    );
+    if !manifest
+        .cargo_lock_sha256
+        .eq_ignore_ascii_case(&compiler_lock_sha256)
+    {
+        return Err(format!(
+            "ThinLTO runtime Cargo.lock mismatch in '{}': artifact {}, compiler {}",
+            manifest_path.display(),
+            manifest.cargo_lock_sha256,
+            compiler_lock_sha256
+        ));
+    }
+    let sha256 = sha256_file(&archive)?;
+    if !sha256.eq_ignore_ascii_case(manifest.artifact_sha256.trim()) {
+        return Err(format!(
+            "ThinLTO runtime hash mismatch for '{}': manifest {}, actual {}",
+            archive.display(),
+            manifest.artifact_sha256,
+            sha256
+        ));
+    }
+    Ok(RuntimeArtifact {
+        path: archive,
+        sha256,
+        manifest_path: Some(manifest_path),
+    })
+}
+
+/// Find the ordinary talqor-rt static library. This path deliberately never
+/// accepts the ThinLTO artifact, preserving the Cranelift/default build ABI.
+fn find_runtime_lib(record_hash: bool) -> Result<RuntimeArtifact, String> {
     // The runtime library is built alongside the compiler.
     // Look in the same directory as the current executable.
     let exe_dir = env::current_exe()
@@ -611,7 +758,15 @@ fn find_runtime_lib() -> Result<PathBuf, String> {
 
     for path in &candidates {
         if path.exists() {
-            return Ok(path.clone());
+            return Ok(RuntimeArtifact {
+                path: path.clone(),
+                sha256: if record_hash {
+                    sha256_file(path)?
+                } else {
+                    String::new()
+                },
+                manifest_path: None,
+            });
         }
     }
 
@@ -623,9 +778,19 @@ fn find_runtime_lib() -> Result<PathBuf, String> {
                 let name = entry.file_name();
                 let name_str = name.to_string_lossy();
                 if name_str.starts_with("talqor_rt")
+                    && !name_str.contains("thinlto")
                     && (name_str.ends_with(".lib") || name_str.ends_with(".a"))
                 {
-                    return Ok(entry.path());
+                    let path = entry.path();
+                    return Ok(RuntimeArtifact {
+                        sha256: if record_hash {
+                            sha256_file(&path)?
+                        } else {
+                            String::new()
+                        },
+                        path,
+                        manifest_path: None,
+                    });
                 }
             }
         }
@@ -634,6 +799,37 @@ fn find_runtime_lib() -> Result<PathBuf, String> {
     Err(format!(
         "cannot find talqor runtime library (talqor_rt.lib or libtalqor_rt.a)\n\
          looked in: {}",
+        exe_dir.display()
+    ))
+}
+
+/// Find a manifest-verified runtime archive containing Rust linker-plugin
+/// bitcode. `--thinlto` must not silently fall back to the ordinary staticlib.
+fn find_thinlto_runtime_lib() -> Result<RuntimeArtifact, String> {
+    if let Some(explicit) = env::var_os("TALQOR_RT_THINLTO") {
+        return validate_thinlto_runtime(PathBuf::from(explicit));
+    }
+
+    let exe_dir = env::current_exe()
+        .map_err(|error| format!("cannot find current exe: {}", error))?
+        .parent()
+        .ok_or("cannot find exe directory")?
+        .to_path_buf();
+    let candidates = [
+        exe_dir.join("talqor_rt_thinlto.lib"),
+        exe_dir.join("libtalqor_rt_thinlto.a"),
+        exe_dir.join("../lib/talqor_rt_thinlto.lib"),
+        exe_dir.join("../lib/libtalqor_rt_thinlto.a"),
+    ];
+    for candidate in candidates {
+        if candidate.is_file() {
+            return validate_thinlto_runtime(candidate);
+        }
+    }
+
+    Err(format!(
+        "--thinlto requires a bitcode runtime artifact; no talqor_rt_thinlto archive was found beside '{}'\n\
+         build one with crates/talqor-rt/build-thinlto.ps1, then set TALQOR_RT_THINLTO to its exact path",
         exe_dir.display()
     ))
 }
@@ -734,14 +930,83 @@ fn find_llvm_profile_runtime() -> Result<PathBuf, String> {
     Err("cannot find LLVM profile runtime library for --pgo-generate".to_string())
 }
 
+fn active_rustc_identity() -> Result<(String, String, String), String> {
+    let output = process::Command::new("rustc")
+        .arg("-vV")
+        .output()
+        .map_err(|error| format!("cannot run rustc -vV: {}", error))?;
+    if !output.status.success() {
+        return Err(format!(
+            "rustc -vV failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let version = stdout
+        .lines()
+        .next()
+        .map(str::to_owned)
+        .ok_or_else(|| "rustc -vV did not report a version".to_string())?;
+    let host = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("host: ").map(str::to_owned))
+        .ok_or_else(|| "rustc -vV did not report a host triple".to_string())?;
+    let llvm = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("LLVM version: ").map(str::to_owned))
+        .ok_or_else(|| "rustc -vV did not report an LLVM version".to_string())?;
+    Ok((host, version, llvm))
+}
+
+/// Use the LLD shipped with the active Rust toolchain so linker-plugin bitcode
+/// is consumed by an LLVM version compatible with the Rust runtime artifact.
+fn find_rust_lld_linker() -> Result<PathBuf, String> {
+    let output = process::Command::new("rustc")
+        .args(["--print", "sysroot"])
+        .output()
+        .map_err(|error| format!("cannot run rustc --print sysroot: {}", error))?;
+    if !output.status.success() {
+        return Err(format!(
+            "rustc --print sysroot failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let sysroot = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    let (host, _, _) = active_rustc_identity()?;
+    let driver = if cfg!(windows) {
+        "rust-lld.exe"
+    } else {
+        "rust-lld"
+    };
+    let candidate = sysroot
+        .join("lib")
+        .join("rustlib")
+        .join(host)
+        .join("bin")
+        .join(driver);
+    if candidate.is_file() {
+        Ok(candidate)
+    } else {
+        Err(format!(
+            "the active Rust toolchain has no compatible LLD driver at '{}'; refusing to link ThinLTO bitcode with an unknown LLVM version",
+            candidate.display()
+        ))
+    }
+}
+
 /// Link an object file into a native executable using the system linker.
 fn link_executable(
     obj_path: &Path,
     exe_path: &Path,
     backend: Backend,
     options: &talqor::CompilationOptions,
-) -> Result<(), String> {
-    let rt_lib = find_runtime_lib()?;
+    record_evidence: bool,
+) -> Result<LinkEvidence, String> {
+    let rt_lib = if backend == Backend::Llvm && options.llvm.lto == talqor::LlvmLtoMode::Thin {
+        find_thinlto_runtime_lib()?
+    } else {
+        find_runtime_lib(record_evidence)?
+    };
     #[cfg(feature = "python")]
     let python_lib = Some(find_python_import_lib()?);
     #[cfg(not(feature = "python"))]
@@ -762,13 +1027,15 @@ fn link_executable(
     let mut cmd = process::Command::new("rustc");
     cmd.arg("--edition=2021")
         .arg("--crate-type=bin")
+        .arg("-C")
+        .arg("opt-level=2")
         .arg(&wrapper_path)
         .arg("-o")
         .arg(exe_path)
         .arg("-C")
         .arg(format!("link-arg={}", obj_path.display()))
         .arg("-C")
-        .arg(format!("link-arg={}", rt_lib.display()));
+        .arg(format!("link-arg={}", rt_lib.path.display()));
 
     if backend == Backend::Llvm {
         match options.llvm.lto {
@@ -783,10 +1050,15 @@ fn link_executable(
             }
             talqor::LlvmLtoMode::Thin => {
                 if cfg!(windows) {
-                    cmd.arg("-C").arg("linker=lld-link");
+                    cmd.arg("-C")
+                        .arg(format!("linker={}", find_rust_lld_linker()?.display()))
+                        .arg("-C")
+                        .arg("link-arg=/opt:lldlto=2");
                 } else {
-                    cmd.arg("-C").arg("linker=clang");
-                    cmd.arg("-C").arg("link-arg=-fuse-ld=lld");
+                    cmd.arg("-C")
+                        .arg(format!("linker={}", find_rust_lld_linker()?.display()))
+                        .arg("-C")
+                        .arg("link-arg=--lto-O2");
                 }
             }
         }
@@ -801,12 +1073,23 @@ fn link_executable(
             .arg(format!("link-arg={}", profile_runtime.display()));
     }
 
+    let driver = cmd.get_program().to_string_lossy().into_owned();
+    let args = cmd
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
     let result = cmd.output();
 
     let _ = std::fs::remove_file(&wrapper_path);
 
     match result {
-        Ok(output) if output.status.success() => Ok(()),
+        Ok(output) if output.status.success() => Ok(LinkEvidence {
+            driver,
+            args,
+            runtime_artifact: rt_lib.path,
+            runtime_artifact_sha256: rt_lib.sha256,
+            runtime_manifest: rt_lib.manifest_path,
+        }),
         Ok(output) => Err(format!(
             "rustc link failed:\n{}{}",
             String::from_utf8_lossy(&output.stdout),
@@ -859,5 +1142,105 @@ fn cmd_repl() {
         if let Err(e) = talqor::run_source(line) {
             eprint!("{}", e);
         }
+    }
+}
+
+#[cfg(test)]
+mod runtime_lto_tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = env::temp_dir().join(format!("talqor-{label}-{}-{nonce}", process::id()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn write_manifest(archive: &Path, hash: &str) {
+        let path = thinlto_manifest_path(archive).expect("manifest path");
+        let (target, rustc, llvm) = active_rustc_identity().expect("rustc identity");
+        let lock_hash = format!(
+            "{:x}",
+            Sha256::digest(include_bytes!("../../../Cargo.lock"))
+        );
+        let manifest = serde_json::json!({
+            "format_version": 1,
+            "artifact_kind": "rust-linker-plugin-thinlto",
+            "artifact_sha256": hash,
+            "target": target,
+            "rustc_version": rustc,
+            "rustc_llvm_version": llvm,
+            "rustflags": ["-Clinker-plugin-lto", "-Cembed-bitcode=yes"],
+            "cargo_lock_sha256": lock_hash
+        });
+        fs::write(path, serde_json::to_vec(&manifest).expect("json")).expect("write manifest");
+    }
+
+    #[test]
+    fn thinlto_runtime_requires_manifest() {
+        let dir = temp_dir("thinlto-no-manifest");
+        let archive = dir.join("talqor_rt_thinlto.lib");
+        fs::write(&archive, b"bitcode-probe").expect("write archive");
+        let error = validate_thinlto_runtime(archive).expect_err("manifest must be required");
+        assert!(error.contains("manifest is required"), "{error}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn thinlto_runtime_rejects_hash_mismatch() {
+        let dir = temp_dir("thinlto-bad-hash");
+        let archive = dir.join("talqor_rt_thinlto.lib");
+        fs::write(&archive, b"bitcode-probe").expect("write archive");
+        write_manifest(&archive, &"0".repeat(64));
+        let error = validate_thinlto_runtime(archive).expect_err("hash must be checked");
+        assert!(error.contains("hash mismatch"), "{error}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn thinlto_runtime_accepts_matching_manifest() {
+        let dir = temp_dir("thinlto-valid");
+        let archive = dir.join("talqor_rt_thinlto.lib");
+        fs::write(&archive, b"bitcode-probe").expect("write archive");
+        let hash = sha256_file(&archive).expect("hash");
+        write_manifest(&archive, &hash);
+        let artifact = validate_thinlto_runtime(archive.clone()).expect("valid artifact");
+        assert_eq!(artifact.path, archive);
+        assert_eq!(artifact.sha256, hash);
+        assert!(artifact.manifest_path.is_some());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn thinlto_runtime_rejects_toolchain_mismatch() {
+        let dir = temp_dir("thinlto-wrong-toolchain");
+        let archive = dir.join("talqor_rt_thinlto.lib");
+        fs::write(&archive, b"bitcode-probe").expect("write archive");
+        let hash = sha256_file(&archive).expect("hash");
+        write_manifest(&archive, &hash);
+        let manifest_path = thinlto_manifest_path(&archive).expect("manifest path");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest_path).expect("read manifest"))
+                .expect("parse manifest");
+        manifest["rustc_llvm_version"] = serde_json::Value::String("0.0-test".to_string());
+        fs::write(
+            &manifest_path,
+            serde_json::to_vec(&manifest).expect("serialize manifest"),
+        )
+        .expect("rewrite manifest");
+        let error = validate_thinlto_runtime(archive).expect_err("toolchain must match");
+        assert!(error.contains("toolchain mismatch"), "{error}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn active_rust_toolchain_provides_lld_for_thinlto() {
+        let linker = find_rust_lld_linker().expect("rust LLD must be discoverable");
+        assert!(linker.is_file());
+        assert!(linker.to_string_lossy().contains("rustlib"));
     }
 }

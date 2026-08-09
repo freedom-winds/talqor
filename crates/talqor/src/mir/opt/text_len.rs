@@ -333,7 +333,7 @@ fn collect_rvalue_uses(
                 collect_operand_use(arg, key, kind, uses);
             }
         }
-        MirRValue::FuncAddr(_) | MirRValue::StringLit(_) => {}
+        MirRValue::FuncAddr(_) | MirRValue::StringLit(_) | MirRValue::ImmortalStringLit(_) => {}
     }
 }
 

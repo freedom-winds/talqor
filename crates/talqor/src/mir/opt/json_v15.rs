@@ -38,6 +38,7 @@ impl MirPass for JsonLiteralSpecializationPass {
 #[derive(Debug, Clone)]
 struct JsonObjectDef {
     canonical: String,
+    source_string: LocalId,
 }
 
 #[derive(Debug, Clone)]
@@ -88,9 +89,28 @@ fn specialize_function_json_literals(func: &mut MirFunction) -> bool {
     let mut rewrites = BTreeMap::<StmtKey, RewriteKind>::new();
 
     for (text_local, text_def) in &json_texts {
-        let Some(text_def_key) = definition_key(func, *text_local) else {
+        let Some(text_def_key) = unique_definition_key(func, *text_local) else {
             continue;
         };
+        let Some(object_def) = json_objects.get(&text_def.source_object) else {
+            continue;
+        };
+        let Some(object_key) = unique_definition_key(func, text_def.source_object) else {
+            continue;
+        };
+        let Some(literal_key) = unique_definition_key(func, object_def.source_string) else {
+            continue;
+        };
+        // This pass intentionally accepts only a strict, path-independent
+        // literal chain. A mutable local selected by branches must stay on the
+        // runtime JSON path even if every incoming value is itself a literal.
+        if literal_key.block_idx != object_key.block_idx
+            || object_key.block_idx != text_def_key.block_idx
+            || !(literal_key.stmt_idx < object_key.stmt_idx
+                && object_key.stmt_idx < text_def_key.stmt_idx)
+        {
+            continue;
+        }
 
         if let Some(len_key) = sole_string_len_use(func, &uses, *text_local) {
             rewrites.insert(text_def_key, RewriteKind::JsonTextPlaceholder);
@@ -114,9 +134,7 @@ fn specialize_function_json_literals(func: &mut MirFunction) -> bool {
         if sole_runtime_arg_use(&uses, text_def.source_object, "talqor_json_dumps_dict", 0)
             .is_some()
         {
-            if let Some(object_key) = definition_key(func, text_def.source_object) {
-                rewrites.insert(object_key, RewriteKind::JsonObjectPlaceholder);
-            }
+            rewrites.insert(object_key, RewriteKind::JsonObjectPlaceholder);
         }
     }
 
@@ -134,11 +152,6 @@ fn collect_string_literals(func: &MirFunction) -> BTreeMap<LocalId, String> {
             match rvalue {
                 MirRValue::StringLit(text) => {
                     string_literals.insert(*dst, text.clone());
-                }
-                MirRValue::Use(MirOperand::Local(src)) => {
-                    if let Some(text) = string_literals.get(src).cloned() {
-                        string_literals.insert(*dst, text);
-                    }
                 }
                 _ => {}
             }
@@ -163,12 +176,13 @@ fn collect_json_objects(
                         continue;
                     };
                     if let Some(canonical) = canonical_json_object_literal(literal) {
-                        json_objects.insert(*dst, JsonObjectDef { canonical });
-                    }
-                }
-                MirRValue::Use(MirOperand::Local(src)) => {
-                    if let Some(object) = json_objects.get(src).cloned() {
-                        json_objects.insert(*dst, object);
+                        json_objects.insert(
+                            *dst,
+                            JsonObjectDef {
+                                canonical,
+                                source_string: *src,
+                            },
+                        );
                     }
                 }
                 _ => {}
@@ -200,11 +214,6 @@ fn collect_json_texts(
                             source_object: *src,
                         },
                     );
-                }
-                MirRValue::Use(MirOperand::Local(src)) => {
-                    if let Some(text) = json_texts.get(src).cloned() {
-                        json_texts.insert(*dst, text);
-                    }
                 }
                 _ => {}
             }
@@ -275,7 +284,7 @@ fn collect_rvalue_uses(
                 );
             }
         }
-        MirRValue::FuncAddr(_) | MirRValue::StringLit(_) => {}
+        MirRValue::FuncAddr(_) | MirRValue::StringLit(_) | MirRValue::ImmortalStringLit(_) => {}
     }
 }
 
@@ -299,18 +308,22 @@ fn collect_operand_use(
     }
 }
 
-fn definition_key(func: &MirFunction, local: LocalId) -> Option<StmtKey> {
+fn unique_definition_key(func: &MirFunction, local: LocalId) -> Option<StmtKey> {
+    let mut found = None;
     for (block_idx, block) in func.blocks.iter().enumerate() {
         for (stmt_idx, MirStmt::Assign(dst, _)) in block.stmts.iter().enumerate() {
             if *dst == local {
-                return Some(StmtKey {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(StmtKey {
                     block_idx,
                     stmt_idx,
                 });
             }
         }
     }
-    None
+    found
 }
 
 fn sole_string_len_use(
@@ -592,6 +605,34 @@ mod tests {
         let mut ctx = PassContext::new(OptLevel::O2);
         let result = JsonLiteralSpecializationPass.run(&mut module, &mut ctx);
         assert!(!result.changed);
+    }
+
+    #[test]
+    fn json_literal_specialization_rejects_copy_fed_or_reassigned_literals() {
+        let mut module = module_with_json_len_chain();
+        let func = &mut module.functions[0];
+        func.locals.push(MirLocal {
+            id: 4,
+            name: "incoming".to_string(),
+            ty: TyKind::String,
+        });
+        func.blocks[0].stmts.insert(
+            0,
+            MirStmt::Assign(4, MirRValue::StringLit("{\"a\":9}".to_string())),
+        );
+        func.blocks[0].stmts[1] = MirStmt::Assign(0, MirRValue::Use(MirOperand::Local(4)));
+        let _ = func;
+        let mut ctx = PassContext::new(OptLevel::O2);
+        let result = JsonLiteralSpecializationPass.run(&mut module, &mut ctx);
+        assert!(!result.changed);
+        assert!(module.functions[0].blocks[0]
+            .stmts
+            .iter()
+            .any(|stmt| matches!(
+                stmt,
+                MirStmt::Assign(_, MirRValue::RuntimeCall { func, .. })
+                    if func == "talqor_json_loads_object"
+            )));
     }
 
     #[test]

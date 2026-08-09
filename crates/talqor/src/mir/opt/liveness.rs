@@ -152,7 +152,7 @@ pub(crate) fn locals_used_in_rvalue(rvalue: &MirRValue) -> HashSet<LocalId> {
                 collect_operand_local(arg, &mut locals);
             }
         }
-        MirRValue::FuncAddr(_) | MirRValue::StringLit(_) => {}
+        MirRValue::FuncAddr(_) | MirRValue::StringLit(_) | MirRValue::ImmortalStringLit(_) => {}
     }
     locals
 }

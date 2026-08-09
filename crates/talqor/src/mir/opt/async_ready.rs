@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use crate::ast::{BinaryOp, UnaryOp};
 use crate::hir::TyKind;
 use crate::mir::{LocalId, MirFunction, MirOperand, MirRValue, MirStmt};
 
@@ -54,13 +55,16 @@ pub fn analyze_async_readiness(func: &MirFunction) -> AsyncReadiness {
     let mut has_side_effect = false;
     let mut has_unknown_child = false;
     let mut task_value_defs = BTreeMap::<LocalId, &'static str>::new();
+    let int_ranges = infer_int_ranges(func);
 
     for block in &func.blocks {
         for stmt in &block.stmts {
             let MirStmt::Assign(dst, rvalue) = stmt;
             match rvalue {
                 MirRValue::RuntimeCall { func, args, .. } => {
-                    if is_host_or_timer_runtime(func) {
+                    if is_host_or_timer_runtime(func)
+                        && !timer_call_is_proven_ready(func, args, &int_ranges)
+                    {
                         has_host_or_timer = true;
                     }
                     if is_side_effect_runtime(func) {
@@ -119,6 +123,111 @@ pub fn analyze_async_readiness(func: &MirFunction) -> AsyncReadiness {
         class,
         await_sites,
         reason: readiness_reason(class, await_sites, state_tests, has_side_effect),
+    }
+}
+
+/// The timer runtime contract guarantees immediate readiness exactly when
+/// `ms <= 0`.  This proof is intentionally structural: it follows MIR values
+/// and integer arithmetic, and never consults source/debug local names.
+pub(crate) fn timer_call_is_proven_ready_in_function(
+    function: &MirFunction,
+    runtime: &str,
+    args: &[MirOperand],
+) -> bool {
+    let ranges = infer_int_ranges(function);
+    timer_call_is_proven_ready(runtime, args, &ranges)
+}
+
+fn timer_call_is_proven_ready(
+    runtime: &str,
+    args: &[MirOperand],
+    ranges: &BTreeMap<LocalId, IntRange>,
+) -> bool {
+    runtime == "talqor_timer_new"
+        && matches!(args, [delay] if operand_range(delay, ranges).is_some_and(|range| range.max <= 0))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct IntRange {
+    min: i64,
+    max: i64,
+}
+
+fn infer_int_ranges(func: &MirFunction) -> BTreeMap<LocalId, IntRange> {
+    let mut ranges = BTreeMap::new();
+    // MIR is normally definition-before-use, but a small fixed point also
+    // handles values split across straight-line blocks without depending on
+    // block numbering.
+    for _ in 0..func.locals.len().saturating_add(1) {
+        let mut changed = false;
+        for block in &func.blocks {
+            for stmt in &block.stmts {
+                let MirStmt::Assign(dst, rvalue) = stmt;
+                let Some(range) = rvalue_range(rvalue, &ranges) else {
+                    continue;
+                };
+                if ranges.get(dst) != Some(&range) {
+                    ranges.insert(*dst, range);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    ranges
+}
+
+fn operand_range(operand: &MirOperand, ranges: &BTreeMap<LocalId, IntRange>) -> Option<IntRange> {
+    match operand {
+        MirOperand::ConstInt(value) => Some(IntRange {
+            min: *value,
+            max: *value,
+        }),
+        MirOperand::Local(local) => ranges.get(local).copied(),
+        MirOperand::ConstFloat(_) | MirOperand::ConstBool(_) => None,
+    }
+}
+
+fn rvalue_range(rvalue: &MirRValue, ranges: &BTreeMap<LocalId, IntRange>) -> Option<IntRange> {
+    match rvalue {
+        MirRValue::Use(operand) => operand_range(operand, ranges),
+        MirRValue::UnaryOp(UnaryOp::Neg, operand, TyKind::Int64) => {
+            let range = operand_range(operand, ranges)?;
+            Some(IntRange {
+                min: range.max.saturating_neg(),
+                max: range.min.saturating_neg(),
+            })
+        }
+        MirRValue::BinaryOp(op, left, right, TyKind::Int64) => {
+            let left = operand_range(left, ranges)?;
+            let right = operand_range(right, ranges)?;
+            match op {
+                BinaryOp::Add => Some(IntRange {
+                    min: left.min.saturating_add(right.min),
+                    max: left.max.saturating_add(right.max),
+                }),
+                BinaryOp::Sub => Some(IntRange {
+                    min: left.min.saturating_sub(right.max),
+                    max: left.max.saturating_sub(right.min),
+                }),
+                BinaryOp::Mul => {
+                    let candidates = [
+                        left.min.saturating_mul(right.min),
+                        left.min.saturating_mul(right.max),
+                        left.max.saturating_mul(right.min),
+                        left.max.saturating_mul(right.max),
+                    ];
+                    Some(IntRange {
+                        min: *candidates.iter().min()?,
+                        max: *candidates.iter().max()?,
+                    })
+                }
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 

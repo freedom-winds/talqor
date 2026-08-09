@@ -222,6 +222,11 @@ fn note_runtime_call_escapes(
                 mark_pointer_operand(value, func, analysis, EscapeReason::StoredToObjectField);
             }
         }
+        "talqor_closure_set_env" => {
+            if let Some(value) = args.get(2) {
+                mark_pointer_operand(value, func, analysis, EscapeReason::CapturedClosure);
+            }
+        }
         "talqor_task_set_awaiting"
         | "talqor_task_set_result_i64"
         | "talqor_task_set_result_f64"
@@ -256,6 +261,10 @@ fn runtime_call_borrows_args(callee: &str) -> bool {
             | "talqor_tuple_get_data_f64"
             | "talqor_tuple_set_f64"
             | "talqor_tuple_len"
+            | "talqor_closure_get_func"
+            | "talqor_closure_get_env"
+            | "talqor_closure_set_env"
+            | "talqor_closure_set_env_tag"
             | "talqor_list_len"
             | "talqor_list_get_tag"
             | "talqor_list_get_data"
@@ -270,6 +279,7 @@ fn runtime_call_borrows_args(callee: &str) -> bool {
             | "talqor_intrinsic_list_iter_next_fast"
             | "talqor_intrinsic_vector_len_known"
             | "talqor_intrinsic_vector_get_unchecked_guarded"
+            | "talqor_intrinsic_vector_load_unchecked"
     )
 }
 

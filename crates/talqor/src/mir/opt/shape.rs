@@ -175,6 +175,7 @@ fn infer_rvalue_shape(rvalue: &MirRValue, analysis: &ShapeAnalysis) -> Option<Ru
         MirRValue::Use(MirOperand::Local(local)) => analysis.local_shapes.get(local).cloned(),
         MirRValue::Use(_) => None,
         MirRValue::StringLit(_)
+        | MirRValue::ImmortalStringLit(_)
         | MirRValue::StrFromInt(_)
         | MirRValue::StrFromFloat(_)
         | MirRValue::StrConcat(_, _) => Some(RuntimeShape::String),
@@ -238,7 +239,7 @@ fn runtime_call_shape(func: &str, _args: &[MirOperand]) -> Option<RuntimeShape> 
 fn shape_reason_for_rvalue(rvalue: &MirRValue) -> &'static str {
     match rvalue {
         MirRValue::Use(_) => "propagated through assignment",
-        MirRValue::StringLit(_) => "string literal",
+        MirRValue::StringLit(_) | MirRValue::ImmortalStringLit(_) => "string literal",
         MirRValue::StrFromInt(_) | MirRValue::StrFromFloat(_) | MirRValue::StrConcat(_, _) => {
             "string operation"
         }

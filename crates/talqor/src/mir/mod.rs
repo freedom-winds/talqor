@@ -3,6 +3,8 @@
 //! Per tech route S4.5, MIR is Talqor's **formal semantic boundary**.
 //! Phase 2: RuntimeCall for objects, collections, closures, iterators, exceptions.
 
+pub mod low;
+pub mod mid;
 pub mod opt;
 
 use crate::ast::{BinaryOp, UnaryOp};
@@ -102,6 +104,8 @@ pub enum MirRValue {
     StrFromFloat(MirOperand),
     StrConcat(MirOperand, MirOperand),
     StringLit(String),
+    /// Function-entry pooled literal with an explicit immortal runtime header.
+    ImmortalStringLit(String),
     StringBuilderAppendLiteral {
         builder: MirOperand,
         text: String,
@@ -168,6 +172,8 @@ pub struct MirBuilder {
     i64_slot_of: HashMap<String, usize>,
     /// Map from named local → slot index in `task.locals_f64`.
     f64_slot_of: HashMap<String, usize>,
+    /// Ownership-aware task-frame slots for named pointer locals.
+    ptr_slot_of: HashMap<String, usize>,
     /// Running list of (state_id, resume_block) pairs. The state-dispatch
     /// prelude is built from this after the body has been lowered.
     resume_points: Vec<(i64, BlockId)>,
@@ -184,7 +190,8 @@ pub struct MirBuilder {
 fn is_arc_pointer_ty(ty: TyKind) -> bool {
     matches!(
         ty,
-        TyKind::Object
+        TyKind::String
+            | TyKind::Object
             | TyKind::List
             | TyKind::Tuple
             | TyKind::Dict
@@ -195,6 +202,20 @@ fn is_arc_pointer_ty(ty: TyKind) -> bool {
             | TyKind::Task
             | TyKind::PyObject
     )
+}
+
+/// Return the value of the side-effect-free integer literal forms that are
+/// useful when selecting a range-loop direction during MIR construction.
+fn hir_const_int(expr: &HirExpr) -> Option<i64> {
+    match expr {
+        HirExpr::IntLit(value) => Some(*value),
+        HirExpr::Unary {
+            op: UnaryOp::Neg,
+            operand,
+            ty: TyKind::Int64,
+        } => hir_const_int(operand)?.checked_neg(),
+        _ => None,
+    }
 }
 
 impl MirBuilder {
@@ -217,6 +238,7 @@ impl MirBuilder {
             next_await_state: 1,
             i64_slot_of: HashMap::new(),
             f64_slot_of: HashMap::new(),
+            ptr_slot_of: HashMap::new(),
             resume_points: Vec::new(),
             body_entry_block: 0,
             moved_locals: std::collections::HashSet::new(),
@@ -283,6 +305,7 @@ impl MirBuilder {
             let id = b.new_local(p.name.clone(), p.ty);
             b.named_locals.insert(p.name.clone(), id);
         }
+        b.retain_pointer_params((0..f.params.len() as LocalId).collect());
 
         // Lower body
         b.lower_stmts(&f.body);
@@ -320,22 +343,35 @@ impl MirBuilder {
     /// Walk the HIR body and pre-assign spill slots for every named local
     /// (params + `let` bindings). Keeps slot indices deterministic and
     /// shared between the constructor and `__resume` halves.
-    fn plan_async_slots(f: &HirFunction) -> (HashMap<String, usize>, HashMap<String, usize>) {
+    fn plan_async_slots(
+        f: &HirFunction,
+    ) -> (
+        HashMap<String, usize>,
+        HashMap<String, usize>,
+        HashMap<String, usize>,
+    ) {
         fn visit(
             stmts: &[HirStmt],
             i64s: &mut HashMap<String, usize>,
             f64s: &mut HashMap<String, usize>,
+            ptrs: &mut HashMap<String, usize>,
         ) {
             for s in stmts {
                 match s {
                     HirStmt::Let { name, ty, .. } => {
-                        if i64s.contains_key(name) || f64s.contains_key(name) {
+                        if i64s.contains_key(name)
+                            || f64s.contains_key(name)
+                            || ptrs.contains_key(name)
+                        {
                             continue;
                         }
                         if *ty == TyKind::Float64 {
                             let idx = f64s.len();
                             f64s.insert(name.clone(), idx);
-                        } else if !ty.is_pointer() {
+                        } else if ty.is_pointer() {
+                            let idx = ptrs.len();
+                            ptrs.insert(name.clone(), idx);
+                        } else {
                             let idx = i64s.len();
                             i64s.insert(name.clone(), idx);
                         }
@@ -346,15 +382,15 @@ impl MirBuilder {
                         else_body,
                         ..
                     } => {
-                        visit(then_body, i64s, f64s);
+                        visit(then_body, i64s, f64s, ptrs);
                         for (_, body) in elif_branches {
-                            visit(body, i64s, f64s);
+                            visit(body, i64s, f64s, ptrs);
                         }
-                        visit(else_body, i64s, f64s);
+                        visit(else_body, i64s, f64s, ptrs);
                     }
-                    HirStmt::While { body, .. } => visit(body, i64s, f64s),
+                    HirStmt::While { body, .. } => visit(body, i64s, f64s, ptrs),
                     HirStmt::For { body, .. } | HirStmt::ForRange { body, .. } => {
-                        visit(body, i64s, f64s)
+                        visit(body, i64s, f64s, ptrs)
                     }
                     HirStmt::Try {
                         body,
@@ -362,9 +398,9 @@ impl MirBuilder {
                         finally_body,
                         ..
                     } => {
-                        visit(body, i64s, f64s);
-                        visit(except_body, i64s, f64s);
-                        visit(finally_body, i64s, f64s);
+                        visit(body, i64s, f64s, ptrs);
+                        visit(except_body, i64s, f64s, ptrs);
+                        visit(finally_body, i64s, f64s, ptrs);
                     }
                     _ => {}
                 }
@@ -372,25 +408,30 @@ impl MirBuilder {
         }
         let mut i64s: HashMap<String, usize> = HashMap::new();
         let mut f64s: HashMap<String, usize> = HashMap::new();
+        let mut ptrs: HashMap<String, usize> = HashMap::new();
         for p in &f.params {
             if p.ty == TyKind::Float64 {
                 let idx = f64s.len();
                 f64s.insert(p.name.clone(), idx);
-            } else if !p.ty.is_pointer() {
+            } else if p.ty.is_pointer() {
+                let idx = ptrs.len();
+                ptrs.insert(p.name.clone(), idx);
+            } else {
                 let idx = i64s.len();
                 i64s.insert(p.name.clone(), idx);
             }
         }
-        visit(&f.body, &mut i64s, &mut f64s);
-        (i64s, f64s)
+        visit(&f.body, &mut i64s, &mut f64s, &mut ptrs);
+        (i64s, f64s, ptrs)
     }
 
     /// Lower an `async def f(...) -> T { body }` into a constructor +
     /// `f__resume` state machine (ADR 0003 §1).
     fn lower_async_function(f: &HirFunction) -> (MirFunction, MirFunction) {
-        let (i64_slots, f64_slots) = Self::plan_async_slots(f);
+        let (i64_slots, f64_slots, ptr_slots) = Self::plan_async_slots(f);
         let num_i64 = i64_slots.len() as i64;
         let num_f64 = f64_slots.len() as i64;
+        let num_ptr = ptr_slots.len() as i64;
         let resume_name = format!("{}__resume", f.name);
 
         let constructor = Self::build_async_constructor(
@@ -398,10 +439,12 @@ impl MirBuilder {
             &resume_name,
             num_i64,
             num_f64,
+            num_ptr,
             &i64_slots,
             &f64_slots,
+            &ptr_slots,
         );
-        let resume = Self::build_async_resume(f, &resume_name, i64_slots, f64_slots);
+        let resume = Self::build_async_resume(f, &resume_name, i64_slots, f64_slots, ptr_slots);
         (constructor, resume)
     }
 
@@ -415,8 +458,10 @@ impl MirBuilder {
         resume_name: &str,
         num_i64: i64,
         num_f64: i64,
+        num_ptr: i64,
         i64_slots: &HashMap<String, usize>,
         f64_slots: &HashMap<String, usize>,
+        ptr_slots: &HashMap<String, usize>,
     ) -> MirFunction {
         let mut b = MirBuilder::new();
         b.current_return_ty = TyKind::Task;
@@ -429,8 +474,9 @@ impl MirBuilder {
             b.named_locals.insert(p.name.clone(), id);
             param_locals.push((p.name.clone(), id, p.ty));
         }
+        b.retain_pointer_params(param_locals.iter().map(|(_, id, _)| *id).collect());
 
-        // t = talqor_task_new(func_addr, num_i64, num_f64)
+        // The pointer-slot constructor extends the legacy scalar-only ABI.
         let func_addr_tmp = b.new_temp(TyKind::Int64);
         b.emit(MirStmt::Assign(
             func_addr_tmp,
@@ -440,13 +486,14 @@ impl MirBuilder {
         b.emit(MirStmt::Assign(
             task_local,
             MirRValue::RuntimeCall {
-                func: "talqor_task_new".to_string(),
+                func: "talqor_task_new_with_ptrs".to_string(),
                 args: vec![
                     MirOperand::Local(func_addr_tmp),
                     MirOperand::ConstInt(num_i64),
                     MirOperand::ConstInt(num_f64),
+                    MirOperand::ConstInt(num_ptr),
                 ],
-                arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64, TyKind::Int64],
                 ret_ty: TyKind::Task,
             },
         ));
@@ -470,7 +517,29 @@ impl MirBuilder {
                         },
                     ));
                 }
-            } else if !ty.is_pointer() {
+            } else if ty.is_pointer() {
+                if let Some(&slot) = ptr_slots.get(name) {
+                    b.emit(MirStmt::Assign(
+                        dummy,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_task_set_local_ptr".to_string(),
+                            args: vec![
+                                MirOperand::Local(task_local),
+                                MirOperand::ConstInt(slot as i64),
+                                MirOperand::ConstInt(ty.tag()),
+                                MirOperand::Local(*param_local),
+                            ],
+                            arg_types: vec![
+                                TyKind::Int64,
+                                TyKind::Int64,
+                                TyKind::Int64,
+                                TyKind::Int64,
+                            ],
+                            ret_ty: TyKind::Void,
+                        },
+                    ));
+                }
+            } else {
                 if let Some(&slot) = i64_slots.get(name) {
                     b.emit(MirStmt::Assign(
                         dummy,
@@ -524,6 +593,7 @@ impl MirBuilder {
         resume_name: &str,
         i64_slots: HashMap<String, usize>,
         f64_slots: HashMap<String, usize>,
+        ptr_slots: HashMap<String, usize>,
     ) -> MirFunction {
         let mut b = MirBuilder::new();
         b.current_return_ty = TyKind::Int64; // resume returns status code
@@ -531,6 +601,7 @@ impl MirBuilder {
         b.async_return_ty = f.return_ty;
         b.i64_slot_of = i64_slots;
         b.f64_slot_of = f64_slots;
+        b.ptr_slot_of = ptr_slots;
 
         // Dispatch block is block 0 and holds only the state-dispatch prelude.
         let dispatch_block = b.new_block();
@@ -539,6 +610,7 @@ impl MirBuilder {
         // local 0 = self-task (the sole parameter)
         let self_task = b.new_local("__self_task".to_string(), TyKind::Task);
         b.self_task_local = Some(self_task);
+        b.retain_pointer_params(vec![self_task]);
 
         // Create body_entry block — we'll fill it after emitting dispatch.
         let body_entry = b.new_block();
@@ -603,7 +675,35 @@ impl MirBuilder {
                     },
                 ));
             }
-        } else if !ty.is_pointer() {
+        } else if ty.is_pointer() {
+            if let Some(&slot) = self.ptr_slot_of.get(&name) {
+                self.emit(MirStmt::Assign(
+                    local,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_task_get_local_ptr".to_string(),
+                        args: vec![
+                            MirOperand::Local(self_task),
+                            MirOperand::ConstInt(slot as i64),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64],
+                        ret_ty: ty,
+                    },
+                ));
+                // Frame loads borrow the owning slot. Promote the borrow to a
+                // local ownership unit so ordinary ARC cleanup remains valid
+                // on READY, PENDING, ERROR, and exceptional exits.
+                let retain = self.new_temp(TyKind::Int64);
+                self.emit(MirStmt::Assign(
+                    retain,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_arc_retain".to_string(),
+                        args: vec![MirOperand::ConstInt(ty.tag()), MirOperand::Local(local)],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Void,
+                    },
+                ));
+            }
+        } else {
             if let Some(&slot) = self.i64_slot_of.get(&name) {
                 self.emit(MirStmt::Assign(
                     local,
@@ -651,7 +751,29 @@ impl MirBuilder {
                         },
                     ));
                 }
-            } else if !ty.is_pointer() {
+            } else if ty.is_pointer() {
+                if let Some(&slot) = self.ptr_slot_of.get(&name) {
+                    self.emit(MirStmt::Assign(
+                        dummy,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_task_set_local_ptr".to_string(),
+                            args: vec![
+                                MirOperand::Local(self_task),
+                                MirOperand::ConstInt(slot as i64),
+                                MirOperand::ConstInt(ty.tag()),
+                                MirOperand::Local(local),
+                            ],
+                            arg_types: vec![
+                                TyKind::Int64,
+                                TyKind::Int64,
+                                TyKind::Int64,
+                                TyKind::Int64,
+                            ],
+                            ret_ty: TyKind::Void,
+                        },
+                    ));
+                }
+            } else {
                 if let Some(&slot) = self.i64_slot_of.get(&name) {
                     self.emit(MirStmt::Assign(
                         dummy,
@@ -837,14 +959,29 @@ impl MirBuilder {
                 let local = self.new_local(name.clone(), *ty);
                 self.named_locals.insert(name.clone(), local);
                 let val = self.lower_expr(init);
-                self.mark_moved_if_pointer_temp(&val, *ty);
+                self.prepare_owned_value(&val, *ty);
                 self.emit(MirStmt::Assign(local, MirRValue::Use(val)));
             }
             HirStmt::Assign { name, value } => {
                 let val = self.lower_expr(value);
                 if let Some(&local) = self.named_locals.get(name) {
                     let dest_ty = self.locals[local as usize].ty;
-                    self.mark_moved_if_pointer_temp(&val, dest_ty);
+                    self.prepare_owned_value(&val, dest_ty);
+                    if is_arc_pointer_ty(dest_ty) {
+                        let dummy = self.new_temp(TyKind::Int64);
+                        self.emit(MirStmt::Assign(
+                            dummy,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_arc_release".to_string(),
+                                args: vec![
+                                    MirOperand::ConstInt(dest_ty.tag()),
+                                    MirOperand::Local(local),
+                                ],
+                                arg_types: vec![TyKind::Int64, TyKind::Int64],
+                                ret_ty: TyKind::Void,
+                            },
+                        ));
+                    }
                     self.emit(MirStmt::Assign(local, MirRValue::Use(val)));
                 }
             }
@@ -858,17 +995,6 @@ impl MirBuilder {
                 let val = self.lower_expr(value);
                 let idx = MirOperand::ConstInt(*field_idx as i64);
                 let tmp = self.new_temp(TyKind::Int64);
-                if field_ty.is_pointer() {
-                    self.emit(MirStmt::Assign(
-                        tmp,
-                        MirRValue::RuntimeCall {
-                            func: "talqor_arc_retain".to_string(),
-                            args: vec![MirOperand::ConstInt(field_ty.tag()), val.clone()],
-                            arg_types: vec![TyKind::Int64, TyKind::Int64],
-                            ret_ty: TyKind::Void,
-                        },
-                    ));
-                }
                 if *field_ty == TyKind::Float64 {
                     self.emit(MirStmt::Assign(
                         tmp,
@@ -1287,16 +1413,29 @@ impl MirBuilder {
 
         let start_val = self.lower_expr(start);
         let stop_val = self.lower_expr(stop);
-        let step_val = self.lower_expr(step);
+        // Integer literals (including a negated literal) have no evaluation
+        // side effects, so their direction can be selected while building the
+        // CFG.  Keeping the step as a constant operand also makes the counted
+        // loop directly visible to structural induction analysis at O0.
+        let constant_step = hir_const_int(step).filter(|step| *step != 0);
+        let step_val = constant_step
+            .map(MirOperand::ConstInt)
+            .unwrap_or_else(|| self.lower_expr(step));
 
         let index_local = self.new_local(format!("{}_index", var), TyKind::Int64);
         let stop_local = self.new_local(format!("{}_stop", var), TyKind::Int64);
-        let step_local = self.new_local(format!("{}_step", var), TyKind::Int64);
         let var_local = self.new_local(var.to_string(), TyKind::Int64);
         self.named_locals.insert(var.to_string(), var_local);
 
         self.emit(MirStmt::Assign(index_local, MirRValue::Use(start_val)));
         self.emit(MirStmt::Assign(stop_local, MirRValue::Use(stop_val)));
+
+        if let Some(step) = constant_step {
+            self.lower_constant_step_range(index_local, stop_local, var_local, step, body);
+            return;
+        }
+
+        let step_local = self.new_local(format!("{}_step", var), TyKind::Int64);
         self.emit(MirStmt::Assign(step_local, MirRValue::Use(step_val)));
 
         let direction_block = self.new_block();
@@ -1417,6 +1556,78 @@ impl MirBuilder {
             MirRValue::Use(MirOperand::Local(next_index)),
         ));
         self.set_terminator(self.current_block, MirTerminator::Goto(direction_block));
+
+        self.current_block = exit_block;
+    }
+
+    /// Lower a range whose non-zero step direction is known without routing
+    /// each iteration through the generic positive/negative direction split.
+    fn lower_constant_step_range(
+        &mut self,
+        index_local: LocalId,
+        stop_local: LocalId,
+        var_local: LocalId,
+        step: i64,
+        body: &[HirStmt],
+    ) {
+        debug_assert_ne!(step, 0);
+
+        let cond_block = self.new_block();
+        let body_block = self.new_block();
+        let latch_block = self.new_block();
+        let exit_block = self.new_block();
+
+        self.set_terminator(self.current_block, MirTerminator::Goto(cond_block));
+
+        self.current_block = cond_block;
+        let cond = self.new_temp(TyKind::Bool);
+        let compare = if step > 0 { BinaryOp::Lt } else { BinaryOp::Gt };
+        self.emit(MirStmt::Assign(
+            cond,
+            MirRValue::BinaryOp(
+                compare,
+                MirOperand::Local(index_local),
+                MirOperand::Local(stop_local),
+                TyKind::Bool,
+            ),
+        ));
+        self.set_terminator(
+            self.current_block,
+            MirTerminator::Branch {
+                cond: MirOperand::Local(cond),
+                then_block: body_block,
+                else_block: exit_block,
+            },
+        );
+
+        self.current_block = body_block;
+        self.emit(MirStmt::Assign(
+            var_local,
+            MirRValue::Use(MirOperand::Local(index_local)),
+        ));
+        self.loop_stack.push((latch_block, exit_block));
+        self.lower_stmts(body);
+        self.loop_stack.pop();
+        if !self.block_terminated(self.current_block) {
+            self.set_terminator(self.current_block, MirTerminator::Goto(latch_block));
+        }
+
+        self.current_block = latch_block;
+        let next_index = self.new_temp(TyKind::Int64);
+        self.emit(MirStmt::Assign(
+            next_index,
+            MirRValue::BinaryOp(
+                BinaryOp::Add,
+                MirOperand::Local(index_local),
+                MirOperand::ConstInt(step),
+                TyKind::Int64,
+            ),
+        ));
+        self.emit(MirStmt::Assign(
+            index_local,
+            MirRValue::Use(MirOperand::Local(next_index)),
+        ));
+        self.set_terminator(self.current_block, MirTerminator::Goto(cond_block));
 
         self.current_block = exit_block;
     }
@@ -1914,6 +2125,21 @@ impl MirBuilder {
             HirExpr::StrCall { arg, arg_ty } => {
                 let val = self.lower_expr(arg);
                 let tmp = self.new_temp(TyKind::String);
+                if *arg_ty == TyKind::String {
+                    let dummy = self.new_temp(TyKind::Int64);
+                    self.emit(MirStmt::Assign(
+                        dummy,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_arc_retain".to_string(),
+                            args: vec![
+                                MirOperand::ConstInt(crate::runtime::TAG_STRING),
+                                val.clone(),
+                            ],
+                            arg_types: vec![TyKind::Int64, TyKind::Int64],
+                            ret_ty: TyKind::Void,
+                        },
+                    ));
+                }
                 let rvalue = match arg_ty {
                     TyKind::Int64 => MirRValue::StrFromInt(val),
                     TyKind::Float64 => MirRValue::StrFromFloat(val),
@@ -2866,17 +3092,6 @@ impl MirBuilder {
                         },
                     ));
                 } else {
-                    if arg_ty.is_pointer() {
-                        self.emit(MirStmt::Assign(
-                            dummy,
-                            MirRValue::RuntimeCall {
-                                func: "talqor_arc_retain".to_string(),
-                                args: vec![MirOperand::ConstInt(arg_ty.tag()), val.clone()],
-                                arg_types: vec![TyKind::Int64, TyKind::Int64],
-                                ret_ty: TyKind::Void,
-                            },
-                        ));
-                    }
                     self.emit(MirStmt::Assign(
                         dummy,
                         MirRValue::RuntimeCall {
@@ -2969,6 +3184,55 @@ impl MirBuilder {
         }
     }
 
+    /// Produce one owned reference for a local assignment. Fresh temporaries
+    /// are moved; aliases of named locals are copied and therefore retained.
+    fn prepare_owned_value(&mut self, op: &MirOperand, dest_ty: TyKind) {
+        if !is_arc_pointer_ty(dest_ty) {
+            return;
+        }
+        let MirOperand::Local(id) = op else {
+            return;
+        };
+        let is_fresh_temp = self
+            .locals
+            .get(*id as usize)
+            .is_some_and(|local| local.name.starts_with("_t"));
+        if is_fresh_temp {
+            self.mark_moved_if_pointer_temp(op, dest_ty);
+            return;
+        }
+
+        let dummy = self.new_temp(TyKind::Int64);
+        self.emit(MirStmt::Assign(
+            dummy,
+            MirRValue::RuntimeCall {
+                func: "talqor_arc_retain".to_string(),
+                args: vec![MirOperand::ConstInt(dest_ty.tag()), op.clone()],
+                arg_types: vec![TyKind::Int64, TyKind::Int64],
+                ret_ty: TyKind::Void,
+            },
+        ));
+    }
+
+    fn retain_pointer_params(&mut self, params: Vec<LocalId>) {
+        for local in params {
+            let ty = self.locals[local as usize].ty;
+            if !is_arc_pointer_ty(ty) {
+                continue;
+            }
+            let dummy = self.new_temp(TyKind::Int64);
+            self.emit(MirStmt::Assign(
+                dummy,
+                MirRValue::RuntimeCall {
+                    func: "talqor_arc_retain".to_string(),
+                    args: vec![MirOperand::ConstInt(ty.tag()), MirOperand::Local(local)],
+                    arg_types: vec![TyKind::Int64, TyKind::Int64],
+                    ret_ty: TyKind::Void,
+                },
+            ));
+        }
+    }
+
     fn new_local(&mut self, name: String, ty: TyKind) -> LocalId {
         let id = self.next_local;
         self.next_local += 1;
@@ -3019,7 +3283,10 @@ impl MirBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mir::opt::{optimize_module, OptLevel, OptimizeOptions};
+    use crate::mir::opt::{
+        analyze_control_flow, analyze_induction_variables, analyze_loops, optimize_module,
+        DominatorTree, InductionUpdateOp, OptLevel, OptimizeOptions,
+    };
 
     /// Helper: parse Talqor source, lower to HIR, then to MIR.
     fn source_to_mir(src: &str) -> MirModule {
@@ -3139,6 +3406,112 @@ mod tests {
             "counting loop should not lower through range/iterator runtime calls: {:?}",
             calls
         );
+    }
+
+    #[test]
+    fn positive_literal_range_is_a_canonical_counted_loop() {
+        let mir = source_to_mir(
+            r#"
+            for unrelated_name in range(0, 10) run {
+                print(unrelated_name);
+            }
+            "#,
+        );
+        let mut main = main_function(&mir).clone();
+
+        // Structural loop analysis must remain valid even if local display
+        // names are discarded by a later MIR stage.
+        for local in &mut main.locals {
+            local.name = format!("opaque_{}", local.id);
+        }
+        let cfg = analyze_control_flow(&main);
+        let dom = DominatorTree::compute(&main, &cfg);
+        let loops = analyze_loops(&main, &cfg, &dom);
+        let induction = analyze_induction_variables(&main, &loops);
+
+        assert_eq!(loops.len(), 1, "expected one canonical natural loop");
+        assert_eq!(induction.len(), 1, "expected one induction variable");
+        assert_eq!(induction[0].loop_header, loops[0].header);
+        assert_eq!(induction[0].step, MirOperand::ConstInt(1));
+        assert_eq!(induction[0].update_op, InductionUpdateOp::Add);
+        assert!(main.blocks[loops[0].header as usize]
+            .stmts
+            .iter()
+            .any(|stmt| matches!(
+                stmt,
+                MirStmt::Assign(_, MirRValue::BinaryOp(BinaryOp::Lt, _, _, TyKind::Bool))
+            )));
+    }
+
+    #[test]
+    fn negative_literal_range_is_a_canonical_reverse_counted_loop() {
+        let mir = source_to_mir(
+            r#"
+            for cursor in range(9, -1, -2) run {
+                print(cursor);
+            }
+            "#,
+        );
+        let main = main_function(&mir);
+        let cfg = analyze_control_flow(main);
+        let dom = DominatorTree::compute(main, &cfg);
+        let loops = analyze_loops(main, &cfg, &dom);
+        let induction = analyze_induction_variables(main, &loops);
+
+        assert_eq!(loops.len(), 1, "expected one canonical natural loop");
+        assert_eq!(induction.len(), 1, "expected one induction variable");
+        assert_eq!(induction[0].step, MirOperand::ConstInt(-2));
+        assert_eq!(induction[0].update_op, InductionUpdateOp::Add);
+        assert!(main.blocks[loops[0].header as usize]
+            .stmts
+            .iter()
+            .any(|stmt| matches!(
+                stmt,
+                MirStmt::Assign(_, MirRValue::BinaryOp(BinaryOp::Gt, _, _, TyKind::Bool))
+            )));
+    }
+
+    #[test]
+    fn dynamic_range_step_keeps_direction_dispatch() {
+        let mir = source_to_mir(
+            r#"
+            let stride = 2;
+            for cursor in range(0, 10, stride) run {
+                print(cursor);
+            }
+            "#,
+        );
+        let main = main_function(&mir);
+        let cfg = analyze_control_flow(main);
+        let dom = DominatorTree::compute(main, &cfg);
+        let loops = analyze_loops(main, &cfg, &dom);
+        let induction = analyze_induction_variables(main, &loops);
+
+        assert_eq!(loops.len(), 1);
+        assert!(induction
+            .iter()
+            .any(|info| matches!(info.step, MirOperand::Local(_))));
+
+        let direction_checks = main
+            .blocks
+            .iter()
+            .flat_map(|block| &block.stmts)
+            .filter(|stmt| {
+                matches!(
+                    stmt,
+                    MirStmt::Assign(
+                        _,
+                        MirRValue::BinaryOp(
+                            BinaryOp::Gt | BinaryOp::Lt,
+                            MirOperand::Local(_),
+                            MirOperand::ConstInt(0),
+                            TyKind::Bool,
+                        )
+                    )
+                )
+            })
+            .count();
+        assert_eq!(direction_checks, 2, "dynamic step lost generic dispatch");
     }
 
     #[test]

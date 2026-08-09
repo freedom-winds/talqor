@@ -29,11 +29,12 @@ use inkwell::{AddressSpace, FloatPredicate, IntPredicate};
 
 use crate::ast::{BinaryOp, UnaryOp};
 use crate::hir::{HirExternFunction, TyKind};
+use crate::mir::opt::MirRuntimeIntrinsic;
 use crate::mir::*;
 use crate::{LlvmCodegenOptions, LlvmCpuTarget};
 
 use super::{
-    backend_runtime_fast_path, runtime_signature_is, BackendRuntimeFastPath,
+    backend_runtime_fast_path, runtime_signature_is, BackendRuntimeFastPath, TypedBufferElement,
     TALQOR_CONTAINER_LEN_OFFSET, TALQOR_LIST_DATA_PTR_OFFSET, TALQOR_LIST_I64_ELEMENT_BYTES,
     TALQOR_VECTOR_DATA_PTR_OFFSET, TALQOR_VECTOR_ELEMENT_BYTES,
 };
@@ -67,6 +68,9 @@ fn compile_in_context<'ctx>(
     output: &Path,
     options: &LlvmCodegenOptions,
 ) -> Result<(), String> {
+    let prepared = crate::mir::low::prepare_module_for_codegen(mir);
+    super::report_low_codegen_selection(&prepared);
+    let mir = &prepared.module;
     let module = context.create_module("talqor_module");
     let builder = context.create_builder();
 
@@ -278,6 +282,56 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                 Some(RtTy::I64),
             ),
             (
+                "talqor_intrinsic_buffer_i64_new",
+                &[RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_intrinsic_buffer_i64_push_unchecked",
+                &[RtTy::I64, RtTy::I64],
+                None,
+            ),
+            (
+                "talqor_intrinsic_buffer_i64_load_unchecked",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_intrinsic_buffer_i64_clear",
+                &[RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_intrinsic_buffer_f64_new",
+                &[RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_intrinsic_buffer_f64_push_unchecked",
+                &[RtTy::I64, RtTy::F64],
+                None,
+            ),
+            (
+                "talqor_intrinsic_buffer_f64_load_unchecked",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::F64),
+            ),
+            (
+                "talqor_intrinsic_buffer_bool_new",
+                &[RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_intrinsic_buffer_bool_push_unchecked",
+                &[RtTy::I64, RtTy::I64],
+                None,
+            ),
+            (
+                "talqor_intrinsic_buffer_bool_load_unchecked",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
                 "talqor_intrinsic_list_pipeline_fusion_hit",
                 &[RtTy::I64],
                 Some(RtTy::I64),
@@ -294,6 +348,11 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
             ),
             (
                 "talqor_intrinsic_vector_get_unchecked_guarded",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::F64),
+            ),
+            (
+                "talqor_intrinsic_vector_load_unchecked",
                 &[RtTy::I64, RtTy::I64],
                 Some(RtTy::F64),
             ),
@@ -318,6 +377,18 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                 Some(RtTy::I64),
             ),
             (
+                "talqor_intrinsic_string_builder_append_decorated_int",
+                &[
+                    RtTy::I64,
+                    RtTy::I64,
+                    RtTy::I64,
+                    RtTy::I64,
+                    RtTy::I64,
+                    RtTy::I64,
+                ],
+                Some(RtTy::I64),
+            ),
+            (
                 "talqor_intrinsic_string_builder_append_float",
                 &[RtTy::I64, RtTy::F64],
                 Some(RtTy::I64),
@@ -325,6 +396,16 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
             (
                 "talqor_intrinsic_string_builder_append_bool",
                 &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_intrinsic_string_builder_len",
+                &[RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_intrinsic_string_builder_clear",
+                &[RtTy::I64],
                 Some(RtTy::I64),
             ),
             (
@@ -426,6 +507,11 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                 Some(RtTy::I64),
             ),
             ("talqor_str_lit", &[RtTy::I64, RtTy::I64], Some(RtTy::I64)),
+            (
+                "talqor_str_lit_immortal",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
             ("talqor_str_eq", &[RtTy::I64, RtTy::I64], Some(RtTy::I64)),
             ("talqor_str_len", &[RtTy::I64], Some(RtTy::I64)),
             // Math / builtins
@@ -749,12 +835,27 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                 &[RtTy::I64, RtTy::I64, RtTy::I64],
                 Some(RtTy::I64),
             ),
+            (
+                "talqor_task_new_with_ptrs",
+                &[RtTy::I64, RtTy::I64, RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
             ("talqor_task_get_state", &[RtTy::I64], Some(RtTy::I64)),
             ("talqor_task_set_state", &[RtTy::I64, RtTy::I64], None),
             (
                 "talqor_task_set_local_i64",
                 &[RtTy::I64, RtTy::I64, RtTy::I64],
                 None,
+            ),
+            (
+                "talqor_task_set_local_ptr",
+                &[RtTy::I64, RtTy::I64, RtTy::I64, RtTy::I64],
+                None,
+            ),
+            (
+                "talqor_task_get_local_ptr",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
             ),
             (
                 "talqor_task_get_local_i64",
@@ -789,7 +890,9 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
             ("talqor_task_get_result_f64", &[RtTy::I64], Some(RtTy::F64)),
             ("talqor_task_get_status", &[RtTy::I64], Some(RtTy::I64)),
             ("talqor_task_poll", &[RtTy::I64], Some(RtTy::I64)),
+            ("talqor_task_cancel", &[RtTy::I64], Some(RtTy::I64)),
             ("talqor_task_run", &[RtTy::I64], Some(RtTy::I64)),
+            ("talqor_timer_new", &[RtTy::I64], Some(RtTy::I64)),
             ("talqor_brook_new", &[RtTy::I64], Some(RtTy::I64)),
             (
                 "talqor_brook_text",
@@ -995,8 +1098,20 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
         for (idx, mir_block) in func.blocks.iter().enumerate() {
             self.builder.position_at_end(mir_bbs[idx]);
 
-            for stmt in &mir_block.stmts {
-                match stmt {
+            let mut stmt_idx = 0;
+            while stmt_idx < mir_block.stmts.len() {
+                if let Some((dst, value)) = self.try_emit_decorated_int_append(
+                    &mir_block.stmts[stmt_idx..],
+                    &allocas,
+                    &func.locals,
+                ) {
+                    self.builder
+                        .build_store(allocas[dst as usize], value)
+                        .map_err(|e| format!("store decorated int append: {e}"))?;
+                    stmt_idx += 3;
+                    continue;
+                }
+                match &mir_block.stmts[stmt_idx] {
                     MirStmt::Assign(dst, rvalue) => {
                         let val = self.emit_rvalue(rvalue, &allocas, &func.locals);
                         // Coerce if the rvalue came back with a type that
@@ -1009,6 +1124,7 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                             .map_err(|e| format!("store assign: {}", e))?;
                     }
                 }
+                stmt_idx += 1;
             }
 
             if let Some(term) = &mir_block.terminator {
@@ -1181,6 +1297,106 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                         .as_basic_value_enum(),
                 )
             }
+            BackendRuntimeFastPath::BufferPushUnchecked(element) => {
+                if !runtime_signature_is(
+                    args,
+                    arg_types,
+                    ret_ty,
+                    &[TyKind::List, element.ty()],
+                    TyKind::Void,
+                ) {
+                    return None;
+                }
+                let ptr = self
+                    .load_operand_as(args.first()?, allocas, locals, self.ctx.i64_type().into())
+                    .into_int_value();
+                let loaded = self.load_operand_as(
+                    args.get(1)?,
+                    allocas,
+                    locals,
+                    ty_to_llvm_basic(self.ctx, element.ty()),
+                );
+                let value = match element {
+                    TypedBufferElement::I64 => loaded.into_int_value(),
+                    TypedBufferElement::Bool => {
+                        let raw = loaded.into_int_value();
+                        let truthy = self
+                            .builder
+                            .build_int_compare(
+                                IntPredicate::NE,
+                                raw,
+                                self.ctx.i64_type().const_zero(),
+                                "typed_bool_canonical",
+                            )
+                            .expect("bool canonical compare");
+                        self.builder
+                            .build_int_z_extend(truthy, self.ctx.i64_type(), "typed_bool_i64")
+                            .expect("bool canonical extend")
+                    }
+                    TypedBufferElement::F64 => self
+                        .builder
+                        .build_bit_cast(loaded, self.ctx.i64_type(), "typed_f64_bits")
+                        .expect("f64 bits")
+                        .into_int_value(),
+                };
+                self.emit_buffer_i64_push_unchecked(ptr, value);
+                Some(self.ctx.i64_type().const_zero().as_basic_value_enum())
+            }
+            BackendRuntimeFastPath::BufferLoadUnchecked(element) => {
+                if !runtime_signature_is(
+                    args,
+                    arg_types,
+                    ret_ty,
+                    &[TyKind::List, TyKind::Int64],
+                    element.ty(),
+                ) {
+                    return None;
+                }
+                let ptr = self
+                    .load_operand_as(args.first()?, allocas, locals, self.ctx.i64_type().into())
+                    .into_int_value();
+                let idx = self
+                    .load_operand_as(args.get(1)?, allocas, locals, self.ctx.i64_type().into())
+                    .into_int_value();
+                let raw = self.emit_buffer_i64_load_unchecked(ptr, idx);
+                Some(match element {
+                    TypedBufferElement::I64 => raw.as_basic_value_enum(),
+                    TypedBufferElement::Bool => {
+                        let truthy = self
+                            .builder
+                            .build_int_compare(
+                                IntPredicate::NE,
+                                raw,
+                                self.ctx.i64_type().const_zero(),
+                                "typed_bool_load",
+                            )
+                            .expect("bool load canonical");
+                        self.builder
+                            .build_int_z_extend(truthy, self.ctx.i64_type(), "typed_bool_load_i64")
+                            .expect("bool load extend")
+                            .as_basic_value_enum()
+                    }
+                    TypedBufferElement::F64 => self
+                        .builder
+                        .build_bit_cast(raw, self.ctx.f64_type(), "typed_f64_value")
+                        .expect("f64 value")
+                        .as_basic_value_enum(),
+                })
+            }
+            BackendRuntimeFastPath::BufferI64Clear => {
+                if !runtime_signature_is(args, arg_types, ret_ty, &[TyKind::List], TyKind::List) {
+                    return None;
+                }
+                let ptr = self
+                    .load_operand_as(args.first()?, allocas, locals, self.ctx.i64_type().into())
+                    .into_int_value();
+                self.store_i64_at_offset(
+                    ptr,
+                    TALQOR_CONTAINER_LEN_OFFSET as u64,
+                    self.ctx.i64_type().const_zero(),
+                );
+                Some(ptr.as_basic_value_enum())
+            }
             BackendRuntimeFastPath::GuardedVectorLoad => {
                 if !runtime_signature_is(
                     args,
@@ -1199,6 +1415,27 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                     .into_int_value();
                 Some(
                     self.emit_guarded_vector_load(ptr, idx)
+                        .as_basic_value_enum(),
+                )
+            }
+            BackendRuntimeFastPath::UncheckedVectorLoad => {
+                if !runtime_signature_is(
+                    args,
+                    arg_types,
+                    ret_ty,
+                    &[TyKind::Vector, TyKind::Int64],
+                    TyKind::Float64,
+                ) {
+                    return None;
+                }
+                let ptr = self
+                    .load_operand_as(args.first()?, allocas, locals, self.ctx.i64_type().into())
+                    .into_int_value();
+                let idx = self
+                    .load_operand_as(args.get(1)?, allocas, locals, self.ctx.i64_type().into())
+                    .into_int_value();
+                Some(
+                    self.emit_unchecked_vector_load(ptr, idx)
                         .as_basic_value_enum(),
                 )
             }
@@ -1243,6 +1480,22 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
             .build_load(self.ctx.i64_type(), ptr, name)
             .expect("load i64")
             .into_int_value()
+    }
+
+    fn store_i64_at_offset(&self, base: IntValue<'ctx>, offset: u64, value: IntValue<'ctx>) {
+        let addr = if offset == 0 {
+            base
+        } else {
+            self.builder
+                .build_int_add(
+                    base,
+                    self.ctx.i64_type().const_int(offset, false),
+                    "store_addr",
+                )
+                .expect("store addr add")
+        };
+        let ptr = self.ptr_from_i64(addr, "store_ptr");
+        self.builder.build_store(ptr, value).expect("store i64");
     }
 
     fn emit_nullable_i64_header_load(
@@ -1379,6 +1632,64 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
         phi.as_basic_value().into_int_value()
     }
 
+    fn emit_buffer_i64_push_unchecked(&self, ptr: IntValue<'ctx>, value: IntValue<'ctx>) {
+        let len =
+            self.load_i64_at_offset(ptr, TALQOR_CONTAINER_LEN_OFFSET as u64, "typed_buffer_len");
+        let data_ptr =
+            self.load_i64_at_offset(ptr, TALQOR_LIST_DATA_PTR_OFFSET as u64, "typed_buffer_data");
+        let byte_offset = self
+            .builder
+            .build_int_mul(
+                len,
+                self.ctx
+                    .i64_type()
+                    .const_int(TALQOR_LIST_I64_ELEMENT_BYTES as u64, false),
+                "typed_buffer_store_offset",
+            )
+            .expect("typed buffer store offset");
+        let elem_addr = self
+            .builder
+            .build_int_add(data_ptr, byte_offset, "typed_buffer_store_addr")
+            .expect("typed buffer store addr");
+        self.store_i64_at_offset(elem_addr, 0, value);
+        let next_len = self
+            .builder
+            .build_int_add(
+                len,
+                self.ctx.i64_type().const_int(1, false),
+                "typed_buffer_next_len",
+            )
+            .expect("typed buffer next len");
+        self.store_i64_at_offset(ptr, TALQOR_CONTAINER_LEN_OFFSET as u64, next_len);
+    }
+
+    fn emit_buffer_i64_load_unchecked(
+        &self,
+        ptr: IntValue<'ctx>,
+        idx: IntValue<'ctx>,
+    ) -> IntValue<'ctx> {
+        let data_ptr = self.load_i64_at_offset(
+            ptr,
+            TALQOR_LIST_DATA_PTR_OFFSET as u64,
+            "typed_buffer_slice",
+        );
+        let byte_offset = self
+            .builder
+            .build_int_mul(
+                idx,
+                self.ctx
+                    .i64_type()
+                    .const_int(TALQOR_LIST_I64_ELEMENT_BYTES as u64, false),
+                "typed_buffer_load_offset",
+            )
+            .expect("typed buffer load offset");
+        let elem_addr = self
+            .builder
+            .build_int_add(data_ptr, byte_offset, "typed_buffer_load_addr")
+            .expect("typed buffer load addr");
+        self.load_i64_at_offset(elem_addr, 0, "typed_buffer_element")
+    }
+
     fn emit_guarded_vector_load(
         &self,
         ptr: IntValue<'ctx>,
@@ -1476,6 +1787,130 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
         phi.as_basic_value().into_float_value()
     }
 
+    fn emit_unchecked_vector_load(
+        &self,
+        ptr: IntValue<'ctx>,
+        idx: IntValue<'ctx>,
+    ) -> inkwell::values::FloatValue<'ctx> {
+        let data_ptr =
+            self.load_i64_at_offset(ptr, TALQOR_VECTOR_DATA_PTR_OFFSET as u64, "rtfast_vec_data");
+        let elem_offset = self
+            .builder
+            .build_left_shift(
+                idx,
+                self.ctx.i64_type().const_int(3, false),
+                "rtfast_elem_offset",
+            )
+            .expect("elem offset");
+        let elem_addr = self
+            .builder
+            .build_int_add(data_ptr, elem_offset, "rtfast_elem_addr")
+            .expect("elem addr");
+        let elem_ptr = self.ptr_from_i64(elem_addr, "rtfast_elem_ptr");
+        self.builder
+            .build_load(self.ctx.f64_type(), elem_ptr, "rtfast_vec_value")
+            .expect("load vec value")
+            .into_float_value()
+    }
+
+    fn try_emit_decorated_int_append(
+        &self,
+        stmts: &[MirStmt],
+        allocas: &[PointerValue<'ctx>],
+        locals: &[MirLocal],
+    ) -> Option<(LocalId, BasicValueEnum<'ctx>)> {
+        let [MirStmt::Assign(
+            first_dst,
+            MirRValue::StringBuilderAppendLiteral {
+                builder: MirOperand::Local(first_builder),
+                text: prefix,
+            },
+        ), MirStmt::Assign(
+            int_dst,
+            MirRValue::RuntimeCall {
+                func,
+                args,
+                arg_types,
+                ret_ty,
+            },
+        ), MirStmt::Assign(
+            final_dst,
+            MirRValue::StringBuilderAppendLiteral {
+                builder: MirOperand::Local(final_builder),
+                text: suffix,
+            },
+        ), ..] = stmts
+        else {
+            return None;
+        };
+        let [MirOperand::Local(int_builder), value] = args.as_slice() else {
+            return None;
+        };
+        if first_dst != first_builder
+            || first_dst != int_dst
+            || first_dst != int_builder
+            || first_dst != final_dst
+            || first_dst != final_builder
+            || func != MirRuntimeIntrinsic::StringBuilderAppendInt.runtime_name()
+            || arg_types.as_slice() != [TyKind::String, TyKind::Int64]
+            || *ret_ty != TyKind::String
+        {
+            return None;
+        }
+
+        let builder_value = self.load_operand_as(
+            &MirOperand::Local(*first_builder),
+            allocas,
+            locals,
+            self.ctx.i64_type().into(),
+        );
+        let int_value = self.load_operand_as(value, allocas, locals, self.ctx.i64_type().into());
+        let (prefix_ptr, prefix_len) = self.global_bytes(prefix, "decorated_prefix");
+        let (suffix_ptr, suffix_len) = self.global_bytes(suffix, "decorated_suffix");
+        Some((
+            *final_dst,
+            self.call_rt(
+                MirRuntimeIntrinsic::StringBuilderAppendDecoratedInt.runtime_name(),
+                &[
+                    basic_to_meta(builder_value),
+                    basic_to_meta(prefix_ptr.as_basic_value_enum()),
+                    basic_to_meta(prefix_len.as_basic_value_enum()),
+                    basic_to_meta(int_value),
+                    basic_to_meta(suffix_ptr.as_basic_value_enum()),
+                    basic_to_meta(suffix_len.as_basic_value_enum()),
+                ],
+                false,
+            ),
+        ))
+    }
+
+    fn global_bytes(
+        &self,
+        text: &str,
+        name: &str,
+    ) -> (
+        inkwell::values::IntValue<'ctx>,
+        inkwell::values::IntValue<'ctx>,
+    ) {
+        let len = self.ctx.i64_type().const_int(text.len() as u64, false);
+        if text.is_empty() {
+            return (self.ctx.i64_type().const_zero(), len);
+        }
+        let global = self
+            .builder
+            .build_global_string_ptr(text, name)
+            .expect("global decorated string");
+        let ptr = self
+            .builder
+            .build_ptr_to_int(
+                global.as_pointer_value(),
+                self.ctx.i64_type(),
+                "decorated_ptr",
+            )
+            .expect("decorated ptr to int");
+        (ptr, len)
+    }
+
     fn emit_rvalue(
         &mut self,
         rvalue: &MirRValue,
@@ -1485,15 +1920,15 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
         match rvalue {
             MirRValue::Use(op) => self.load_operand(op, allocas, locals),
 
-            MirRValue::BinaryOp(op, left, right, ty) => {
+            MirRValue::BinaryOp(op, left, right, _result_ty) => {
                 let l = self.load_operand(left, allocas, locals);
                 let r = self.load_operand(right, allocas, locals);
-                self.emit_binary(*op, l, r, *ty)
+                self.emit_binary(*op, l, r, super::mir_operand_ty(left, locals))
             }
 
-            MirRValue::UnaryOp(op, operand, ty) => {
+            MirRValue::UnaryOp(op, operand, _result_ty) => {
                 let v = self.load_operand(operand, allocas, locals);
-                self.emit_unary(*op, v, *ty)
+                self.emit_unary(*op, v, super::mir_operand_ty(operand, locals))
             }
 
             MirRValue::Call { func, args, ret_ty } => {
@@ -1697,7 +2132,7 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                 )
             }
 
-            MirRValue::StringLit(s) => {
+            MirRValue::StringLit(s) | MirRValue::ImmortalStringLit(s) => {
                 // A private global array of bytes; pass its address + length
                 // into the runtime. `build_global_string_ptr` already
                 // null-terminates, but we pass the non-nul length explicitly
@@ -1712,8 +2147,13 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                     .build_ptr_to_int(ptr, self.ctx.i64_type(), "str_ptr")
                     .expect("ptr_to_int");
                 let len = self.ctx.i64_type().const_int(s.len() as u64, false);
+                let runtime_name = if matches!(rvalue, MirRValue::ImmortalStringLit(_)) {
+                    "talqor_str_lit_immortal"
+                } else {
+                    "talqor_str_lit"
+                };
                 self.call_rt(
-                    "talqor_str_lit",
+                    runtime_name,
                     &[
                         basic_to_meta(ptr_i64.as_basic_value_enum()),
                         basic_to_meta(len.as_basic_value_enum()),
@@ -2021,7 +2461,7 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
         &self,
         allocas: &[PointerValue<'ctx>],
         locals: &[MirLocal],
-        num_params: usize,
+        _num_params: usize,
         skip_local: Option<LocalId>,
         moved_locals: &std::collections::HashSet<LocalId>,
     ) {
@@ -2029,9 +2469,6 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
             return;
         };
         for (i, local) in locals.iter().enumerate() {
-            if i < num_params {
-                continue;
-            }
             if skip_local == Some(i as LocalId) {
                 continue;
             }
@@ -2042,6 +2479,7 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                 break;
             }
             let tag = match local.ty {
+                TyKind::String => crate::runtime::TAG_STRING,
                 TyKind::Object => crate::runtime::TAG_OBJECT,
                 TyKind::List => crate::runtime::TAG_LIST,
                 TyKind::Tuple => crate::runtime::TAG_TUPLE,
@@ -2182,7 +2620,9 @@ fn emit_object(
         .map_err(|e| format!("invoke clang '{}': {}", clang.display(), e))?;
 
     if result.status.success() {
-        let _ = std::fs::remove_file(&ir_path);
+        if std::env::var_os("TALQOR_KEEP_LLVM_IR").is_none() {
+            let _ = std::fs::remove_file(&ir_path);
+        }
         return Ok(());
     }
 

@@ -5,6 +5,7 @@ use crate::mir::{LocalId, MirFunction, MirModule, MirOperand, MirRValue, MirStmt
 
 use super::liveness::live_after_each_statement;
 use super::pass::{MirPass, PassContext, PassResult};
+use super::{classify_runtime_call, RuntimeEffect};
 
 #[derive(Debug, Default)]
 pub struct ArcCleanupPass;
@@ -33,8 +34,53 @@ fn cleanup_function(func: &mut MirFunction) -> bool {
     let mut changed = false;
     let mut removed_by_block: Vec<HashSet<usize>> = vec![HashSet::new(); func.blocks.len()];
 
+    // Borrow-only pointer parameters do not need the conservative entry
+    // retain/backend-exit release pair. Marking the local moved also suppresses
+    // backend cleanup, so removing the retain cannot create an unmatched drop.
+    if !func.is_async_resume {
+        for parameter in 0..func.sig.params.len() as LocalId {
+            let ty = func.locals[parameter as usize].ty;
+            if !ty.is_pointer() || !parameter_is_borrow_only(func, parameter) {
+                continue;
+            }
+            if let Some(stmt_idx) = func.blocks[0]
+                .stmts
+                .iter()
+                .position(|stmt| is_retain_of(stmt, parameter, ty))
+            {
+                removed_by_block[0].insert(stmt_idx);
+                changed = true;
+                func.moved_locals.insert(parameter);
+            }
+        }
+    }
+
     for block_idx in 0..func.blocks.len() {
         let stmts = func.blocks[block_idx].stmts.clone();
+
+        // Eliminate an exact balanced pair only inside one straight-line
+        // ownership-SSA segment. No call, branch, aliasing use, or exception
+        // edge is crossed.
+        for stmt_idx in 0..stmts.len().saturating_sub(1) {
+            let Some((retain_dst, tag, local)) = arc_call(&stmts[stmt_idx], "talqor_arc_retain")
+            else {
+                continue;
+            };
+            let Some((release_dst, release_tag, release_local)) =
+                arc_call(&stmts[stmt_idx + 1], "talqor_arc_release")
+            else {
+                continue;
+            };
+            if tag == release_tag
+                && local == release_local
+                && !live_after[block_idx][stmt_idx].contains(&retain_dst)
+                && !live_after[block_idx][stmt_idx + 1].contains(&release_dst)
+            {
+                removed_by_block[block_idx].insert(stmt_idx);
+                removed_by_block[block_idx].insert(stmt_idx + 1);
+                changed = true;
+            }
+        }
 
         for (stmt_idx, stmt) in stmts.iter().enumerate() {
             if let Some(borrowed_local) = borrowed_runtime_result(stmt) {
@@ -85,6 +131,84 @@ fn cleanup_function(func: &mut MirFunction) -> bool {
     }
 
     changed
+}
+
+fn arc_call(stmt: &MirStmt, expected: &str) -> Option<(LocalId, i64, LocalId)> {
+    match stmt {
+        MirStmt::Assign(dst, MirRValue::RuntimeCall { func, args, .. }) if func == expected => {
+            match args.as_slice() {
+                [MirOperand::ConstInt(tag), MirOperand::Local(local)] => Some((*dst, *tag, *local)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn is_retain_of(stmt: &MirStmt, local: LocalId, ty: TyKind) -> bool {
+    matches!(arc_call(stmt, "talqor_arc_retain"), Some((_, tag, source)) if tag == ty.tag() && source == local)
+}
+
+fn parameter_is_borrow_only(func: &MirFunction, parameter: LocalId) -> bool {
+    for block in &func.blocks {
+        for stmt in &block.stmts {
+            let MirStmt::Assign(dst, rvalue) = stmt;
+            if *dst == parameter {
+                return false;
+            }
+            if !rvalue_parameter_use_is_borrowed(rvalue, parameter) {
+                return false;
+            }
+        }
+        match block.terminator.as_ref() {
+            Some(crate::mir::MirTerminator::Return(MirOperand::Local(local)))
+                if *local == parameter =>
+            {
+                return false;
+            }
+            Some(crate::mir::MirTerminator::Branch {
+                cond: MirOperand::Local(local),
+                ..
+            }) if *local == parameter => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+fn rvalue_parameter_use_is_borrowed(rvalue: &MirRValue, parameter: LocalId) -> bool {
+    let uses =
+        |operand: &MirOperand| matches!(operand, MirOperand::Local(local) if *local == parameter);
+    match rvalue {
+        MirRValue::RuntimeCall { func, args, .. } => {
+            if func == "talqor_arc_retain" {
+                return true;
+            }
+            if !args.iter().any(uses) {
+                return true;
+            }
+            matches!(
+                classify_runtime_call(func),
+                RuntimeEffect::Pure | RuntimeEffect::ReadOnly
+            )
+        }
+        MirRValue::PrintStr(_) => true,
+        MirRValue::PrintInt(operand)
+        | MirRValue::PrintFloat(operand)
+        | MirRValue::PrintBool(operand)
+        | MirRValue::StrFromInt(operand)
+        | MirRValue::StrFromFloat(operand)
+        | MirRValue::UnaryOp(_, operand, _)
+        | MirRValue::Use(operand) => !uses(operand),
+        MirRValue::BinaryOp(_, left, right, _)
+        | MirRValue::StrConcat(left, right)
+        | MirRValue::PowInt(left, right)
+        | MirRValue::PowFloat(left, right) => !uses(left) && !uses(right),
+        MirRValue::Call { args, .. } => !args.iter().any(uses),
+        MirRValue::ClosureCall { closure, args, .. } => !uses(closure) && !args.iter().any(uses),
+        MirRValue::StringBuilderAppendLiteral { builder, .. } => !uses(builder),
+        MirRValue::FuncAddr(_) | MirRValue::StringLit(_) | MirRValue::ImmortalStringLit(_) => true,
+    }
 }
 
 fn predecessor_indices(func: &MirFunction) -> HashMap<u32, Vec<usize>> {
@@ -522,5 +646,146 @@ mod tests {
         let result = ArcCleanupPass.run(&mut module, &mut ctx);
         assert!(!result.changed);
         assert!(module.functions[0].moved_locals.is_empty());
+    }
+
+    #[test]
+    fn arc_cleanup_elides_borrow_only_parameter_pair() {
+        let locals = vec![
+            MirLocal {
+                id: 0,
+                name: "text".to_string(),
+                ty: TyKind::String,
+            },
+            MirLocal {
+                id: 1,
+                name: "dummy".to_string(),
+                ty: TyKind::Int64,
+            },
+        ];
+        let mut module = single_block_module(
+            vec![
+                MirStmt::Assign(
+                    1,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_arc_retain".to_string(),
+                        args: vec![
+                            MirOperand::ConstInt(runtime::TAG_STRING),
+                            MirOperand::Local(0),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Void,
+                    },
+                ),
+                MirStmt::Assign(
+                    1,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_str_len".to_string(),
+                        args: vec![MirOperand::Local(0)],
+                        arg_types: vec![TyKind::Int64],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+            ],
+            locals,
+        );
+        module.functions[0].sig.params = vec![TyKind::String];
+
+        let mut ctx = PassContext::new(OptLevel::O2);
+        assert!(ArcCleanupPass.run(&mut module, &mut ctx).changed);
+        assert_eq!(module.functions[0].blocks[0].stmts.len(), 1);
+        assert!(module.functions[0].moved_locals.contains(&0));
+    }
+
+    #[test]
+    fn arc_cleanup_keeps_parameter_pair_when_value_escapes() {
+        let locals = vec![
+            MirLocal {
+                id: 0,
+                name: "text".to_string(),
+                ty: TyKind::String,
+            },
+            MirLocal {
+                id: 1,
+                name: "dummy".to_string(),
+                ty: TyKind::Int64,
+            },
+        ];
+        let mut module = single_block_module(
+            vec![MirStmt::Assign(
+                1,
+                MirRValue::RuntimeCall {
+                    func: "talqor_arc_retain".to_string(),
+                    args: vec![
+                        MirOperand::ConstInt(runtime::TAG_STRING),
+                        MirOperand::Local(0),
+                    ],
+                    arg_types: vec![TyKind::Int64, TyKind::Int64],
+                    ret_ty: TyKind::Void,
+                },
+            )],
+            locals,
+        );
+        module.functions[0].sig.params = vec![TyKind::String];
+        module.functions[0].sig.return_ty = TyKind::String;
+        module.functions[0].blocks[0].terminator =
+            Some(MirTerminator::Return(MirOperand::Local(0)));
+
+        let mut ctx = PassContext::new(OptLevel::O2);
+        ArcCleanupPass.run(&mut module, &mut ctx);
+        assert_eq!(module.functions[0].blocks[0].stmts.len(), 1);
+        assert!(!module.functions[0].moved_locals.contains(&0));
+    }
+
+    #[test]
+    fn arc_cleanup_removes_adjacent_balanced_pair() {
+        let locals = vec![
+            MirLocal {
+                id: 0,
+                name: "text".to_string(),
+                ty: TyKind::String,
+            },
+            MirLocal {
+                id: 1,
+                name: "retain".to_string(),
+                ty: TyKind::Int64,
+            },
+            MirLocal {
+                id: 2,
+                name: "release".to_string(),
+                ty: TyKind::Int64,
+            },
+        ];
+        let mut module = single_block_module(
+            vec![
+                MirStmt::Assign(
+                    1,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_arc_retain".to_string(),
+                        args: vec![
+                            MirOperand::ConstInt(runtime::TAG_STRING),
+                            MirOperand::Local(0),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Void,
+                    },
+                ),
+                MirStmt::Assign(
+                    2,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_arc_release".to_string(),
+                        args: vec![
+                            MirOperand::ConstInt(runtime::TAG_STRING),
+                            MirOperand::Local(0),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Void,
+                    },
+                ),
+            ],
+            locals,
+        );
+        let mut ctx = PassContext::new(OptLevel::O2);
+        assert!(ArcCleanupPass.run(&mut module, &mut ctx).changed);
+        assert!(module.functions[0].blocks[0].stmts.is_empty());
     }
 }

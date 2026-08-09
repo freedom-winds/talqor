@@ -16,9 +16,11 @@ mod fusion;
 mod inline;
 mod intrinsic;
 mod json_v15;
+mod literal_pool;
 mod liveness;
 mod miss;
 mod ownership;
+mod ownership_ssa;
 mod pass;
 mod pipeline;
 mod runtime_abi;
@@ -39,7 +41,10 @@ pub use analysis::{
 pub use arc_cleanup::ArcCleanupPass;
 pub use async_ready::{analyze_async_readiness, AsyncReadiness, AsyncReadinessClass};
 pub use async_shadow::AsyncShadowRewritePass;
-pub use async_spill::AsyncSpillNarrowingPass;
+pub use async_spill::{
+    analyze_async_frame_layout, verify_async_frame_layout, AsyncFrameLayout, AsyncFrameSlot,
+    AsyncFrameSlotKind, AsyncSpillNarrowingPass, AsyncSuspensionFrame,
+};
 pub use bounds::BoundsCheckHoistingPass;
 pub use call_graph::{
     analyze_call_graph, CallGraph, CallsiteInfo, FunctionCallGraphInfo, FunctionEligibility,
@@ -50,6 +55,7 @@ pub use compact_locals::CompactLocalsPass;
 pub use const_prop::LocalConstCopyPropPass;
 pub use container_v15::{
     BorrowedSliceLoopPass, ListFusedElementLoadPass, ListPipelineFusionPass, ListReservedPushPass,
+    TypedI64BufferPass,
 };
 pub use dce::DeadAssignElimPass;
 pub use effect::{classify_runtime_call, RuntimeEffect};
@@ -59,16 +65,22 @@ pub use escape_v2::{
 pub use fusion::ListDirectIterationPass;
 pub use inline::InlineSmallLeafPass;
 pub use intrinsic::{
-    is_intrinsic_runtime_call, MirRuntimeIntrinsic, RuntimeIntrinsicRecognitionPass,
+    is_intrinsic_runtime_call, DiagnosticMarkerLoweringPass, MirRuntimeIntrinsic,
+    RuntimeIntrinsicRecognitionPass,
 };
 pub use json_v15::JsonLiteralSpecializationPass;
+pub use literal_pool::LiteralPoolPass;
 pub use liveness::{analyze_function_liveness, LivenessInfo};
 pub use miss::{
     analyze_optimization_records, OptimizationCandidateKind, OptimizationMissReason,
     OptimizationOutcome, OptimizationRecord,
 };
 pub use ownership::{analyze_ownership, OwnershipSummary};
-pub use pass::{MirDumpConfig, MirPass, OptLevel, OptimizeOptions, PassContext, PassResult};
+pub use ownership_ssa::{OwnershipSsa, OwnershipState, OwnershipValueFact};
+pub use pass::{
+    CompileTimeDiagnostic, MirDumpConfig, MirPass, OptLevel, OptimizeOptions, PassContext,
+    PassResult,
+};
 pub use pipeline::{
     collect_diagnostics, optimize_module, FunctionStats, ModuleDiagnostics, ModuleStats,
     OptimizationReport, PassReport,

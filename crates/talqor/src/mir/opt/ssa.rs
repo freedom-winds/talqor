@@ -92,6 +92,7 @@ pub enum ScalarSsaRValue {
     StrFromFloat(ScalarSsaOperand),
     StrConcat(ScalarSsaOperand, ScalarSsaOperand),
     StringLit(String),
+    ImmortalStringLit(String),
     StringBuilderAppendLiteral {
         builder: ScalarSsaOperand,
         text: String,
@@ -695,6 +696,7 @@ impl ScalarSsaFunction {
                 ssa_operand_to_mir(right, value_locals),
             ),
             ScalarSsaRValue::StringLit(text) => MirRValue::StringLit(text.clone()),
+            ScalarSsaRValue::ImmortalStringLit(text) => MirRValue::ImmortalStringLit(text.clone()),
             ScalarSsaRValue::StringBuilderAppendLiteral { builder, text } => {
                 MirRValue::StringBuilderAppendLiteral {
                     builder: ssa_operand_to_mir(builder, value_locals),
@@ -1241,6 +1243,9 @@ impl<'a> ScalarSsaBuilder<'a> {
                 self.rewrite_operand(right)?,
             )),
             MirRValue::StringLit(text) => Ok(ScalarSsaRValue::StringLit(text.clone())),
+            MirRValue::ImmortalStringLit(text) => {
+                Ok(ScalarSsaRValue::ImmortalStringLit(text.clone()))
+            }
             MirRValue::StringBuilderAppendLiteral { builder, text } => {
                 Ok(ScalarSsaRValue::StringBuilderAppendLiteral {
                     builder: self.rewrite_operand(builder)?,
@@ -1510,6 +1515,9 @@ fn rewrite_rvalue_with_constants(
             rewrite_operand_with_constants(right, lattice),
         ),
         ScalarSsaRValue::StringLit(text) => ScalarSsaRValue::StringLit(text.clone()),
+        ScalarSsaRValue::ImmortalStringLit(text) => {
+            ScalarSsaRValue::ImmortalStringLit(text.clone())
+        }
         ScalarSsaRValue::StringBuilderAppendLiteral { builder, text } => {
             ScalarSsaRValue::StringBuilderAppendLiteral {
                 builder: rewrite_operand_with_constants(builder, lattice),
@@ -1639,6 +1647,9 @@ fn rewrite_rvalue_with_gvn_leaders(
             rewrite_operand_with_gvn_leaders(right, state),
         ),
         ScalarSsaRValue::StringLit(text) => ScalarSsaRValue::StringLit(text.clone()),
+        ScalarSsaRValue::ImmortalStringLit(text) => {
+            ScalarSsaRValue::ImmortalStringLit(text.clone())
+        }
         ScalarSsaRValue::StringBuilderAppendLiteral { builder, text } => {
             ScalarSsaRValue::StringBuilderAppendLiteral {
                 builder: rewrite_operand_with_gvn_leaders(builder, state),
@@ -1729,6 +1740,7 @@ fn scalar_ssa_expr_key(
         | ScalarSsaRValue::StrFromFloat(_)
         | ScalarSsaRValue::StrConcat(_, _)
         | ScalarSsaRValue::StringLit(_)
+        | ScalarSsaRValue::ImmortalStringLit(_)
         | ScalarSsaRValue::StringBuilderAppendLiteral { .. } => None,
     }
 }
@@ -1766,6 +1778,7 @@ fn evaluate_rvalue_lattice(rvalue: &ScalarSsaRValue, lattice: &[SccpLattice]) ->
         | ScalarSsaRValue::StrFromFloat(_)
         | ScalarSsaRValue::StrConcat(_, _)
         | ScalarSsaRValue::StringLit(_)
+        | ScalarSsaRValue::ImmortalStringLit(_)
         | ScalarSsaRValue::StringBuilderAppendLiteral { .. } => SccpLattice::Overdefined,
     }
 }
@@ -2041,7 +2054,9 @@ fn rvalue_operands(rvalue: &ScalarSsaRValue) -> Vec<&ScalarSsaOperand> {
             operands.extend(args.iter());
             operands
         }
-        ScalarSsaRValue::FuncAddr(_) | ScalarSsaRValue::StringLit(_) => Vec::new(),
+        ScalarSsaRValue::FuncAddr(_)
+        | ScalarSsaRValue::StringLit(_)
+        | ScalarSsaRValue::ImmortalStringLit(_) => Vec::new(),
     }
 }
 

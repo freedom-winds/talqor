@@ -95,6 +95,7 @@ fn find_inline_site(
     remaining_budget: usize,
 ) -> Option<InlineSite> {
     let candidates = build_inline_candidates(module, limits);
+    let mut best = None::<InlineSite>;
 
     for (caller_idx, caller) in module.functions.iter().enumerate() {
         for (block_idx, block) in caller.blocks.iter().enumerate() {
@@ -111,7 +112,7 @@ fn find_inline_site(
                 if args.len() != candidate.function.sig.params.len() {
                     continue;
                 }
-                return Some(InlineSite {
+                let site = InlineSite {
                     caller_idx,
                     block_idx,
                     stmt_idx,
@@ -119,12 +120,19 @@ fn find_inline_site(
                     callee: candidate.function.clone(),
                     args: args.clone(),
                     cost: candidate.cost,
-                });
+                };
+                // Spend the finite module budget on the cheapest leaves
+                // first.  This exposes their callers as new leaf candidates
+                // on the next iteration and naturally collapses generated
+                // direct-entry chains without relying on function names.
+                if best.as_ref().is_none_or(|current| site.cost < current.cost) {
+                    best = Some(site);
+                }
             }
         }
     }
 
-    None
+    best
 }
 
 fn build_inline_candidates(
@@ -220,6 +228,7 @@ fn is_inline_rvalue(rvalue: &MirRValue) -> bool {
         | MirRValue::StrFromFloat(_)
         | MirRValue::StrConcat(_, _)
         | MirRValue::StringLit(_)
+        | MirRValue::ImmortalStringLit(_)
         | MirRValue::StringBuilderAppendLiteral { .. } => false,
     }
 }
@@ -450,6 +459,7 @@ fn remap_rvalue(rvalue: &MirRValue, local_map: &HashMap<LocalId, LocalId>) -> Mi
             remap_operand(right, local_map),
         ),
         MirRValue::StringLit(text) => MirRValue::StringLit(text.clone()),
+        MirRValue::ImmortalStringLit(text) => MirRValue::ImmortalStringLit(text.clone()),
         MirRValue::StringBuilderAppendLiteral { builder, text } => {
             MirRValue::StringBuilderAppendLiteral {
                 builder: remap_operand(builder, local_map),

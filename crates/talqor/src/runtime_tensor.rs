@@ -928,13 +928,6 @@ fn require_list_ptr(ptr: i64) -> Result<&'static TalqorList, String> {
     Ok(unsafe { &*(ptr as *const TalqorList) })
 }
 
-fn require_list_mut_ptr(ptr: i64) -> Result<&'static mut TalqorList, String> {
-    if ptr == 0 {
-        return Err("list pointer is null".to_string());
-    }
-    Ok(unsafe { &mut *(ptr as *mut TalqorList) })
-}
-
 fn tensor_output_requires_grad(a: i64, b: Option<i64>) -> bool {
     let a_req = require_tensor_ptr(a)
         .map(|t| t.requires_grad != 0)
@@ -2512,7 +2505,7 @@ pub extern "C" fn talqor_tensor_module_new() -> i64 {
 
 #[no_mangle]
 pub extern "C" fn talqor_tensor_module_add_parameter(module_ptr: i64, param_ptr: i64) {
-    let Ok(module) = require_list_mut_ptr(module_ptr) else {
+    let Ok(module) = require_list_ptr(module_ptr) else {
         return;
     };
     if require_tensor_mut_ptr(param_ptr).is_err() {
@@ -2524,10 +2517,7 @@ pub extern "C" fn talqor_tensor_module_add_parameter(module_ptr: i64, param_ptr:
         .zip(module.data.iter())
         .any(|(tag, data)| *tag == TAG_TENSOR && *data == param_ptr);
     if !already_exists {
-        // List storage in v1 runtime is non-owning; this is a lightweight
-        // registry for parameter traversal in Phase 3.
-        module.tags.push(TAG_TENSOR);
-        module.data.push(param_ptr);
+        talqor_list_push(module_ptr, TAG_TENSOR, param_ptr);
     }
 }
 

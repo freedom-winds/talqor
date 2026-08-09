@@ -11,6 +11,156 @@ use super::pass::{MirPass, PassContext, PassResult};
 #[derive(Debug, Default)]
 pub struct AsyncSpillNarrowingPass;
 
+/// Structural description of the task frame required at reachable suspension
+/// points. This deliberately records MIR identities and runtime slot indices;
+/// local debug names are never part of the proof.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AsyncFrameLayout {
+    pub suspension_points: Vec<AsyncSuspensionFrame>,
+    pub i64_slots: usize,
+    pub f64_slots: usize,
+    pub ptr_slots: usize,
+    /// Pointer locals that would have to survive a return to the scheduler.
+    /// The current task ABI has no owned pointer slots, so these make direct
+    /// coroutine-to-function promotion unsafe.
+    pub unsupported_pointer_locals: BTreeSet<LocalId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AsyncSuspensionFrame {
+    pub state: i64,
+    pub suspend_block: BlockId,
+    pub resume_block: BlockId,
+    pub ready_block: BlockId,
+    pub slots: Vec<AsyncFrameSlot>,
+    pub unsupported_pointer_locals: BTreeSet<LocalId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AsyncFrameSlot {
+    pub kind: AsyncFrameSlotKind,
+    pub index: i64,
+    pub spilled_local: LocalId,
+    pub reloaded_local: LocalId,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AsyncFrameSlotKind {
+    I64,
+    F64,
+    Ptr,
+}
+
+impl AsyncFrameLayout {
+    pub fn is_direct_promotion_safe(&self) -> bool {
+        self.unsupported_pointer_locals.is_empty()
+    }
+
+    pub fn live_scalar_values(&self) -> usize {
+        self.suspension_points
+            .iter()
+            .map(|point| point.slots.len())
+            .sum()
+    }
+}
+
+/// Verify and summarize the exact scalar frame traffic of an async resume
+/// function. A reload must have a same-kind/same-index spill at its suspension
+/// point. Pointer values live across suspension are reported explicitly rather
+/// than being silently treated as scalar task slots.
+pub fn analyze_async_frame_layout(func: &MirFunction) -> Result<AsyncFrameLayout, String> {
+    if !func.is_async_resume {
+        return Err("frame layout analysis requires an async resume function".to_string());
+    }
+
+    let sites = collect_await_sites(func);
+    let mut extra_successors = HashMap::<BlockId, Vec<BlockId>>::new();
+    for site in &sites {
+        extra_successors
+            .entry(site.suspend_block)
+            .or_default()
+            .push(site.ready_block);
+    }
+    let live_after = live_after_each_statement_with_extra_successors(func, &extra_successors);
+    let mut suspension_points = Vec::with_capacity(sites.len());
+    let mut all_pointer_locals = BTreeSet::new();
+    let mut used_i64 = BTreeSet::new();
+    let mut used_f64 = BTreeSet::new();
+    let mut used_ptr = BTreeSet::new();
+
+    for site in sites {
+        let spills = collect_suspend_spills(func, site.suspend_block)?;
+        let reloads = collect_live_ready_reloads(func, site.ready_block, &live_after)?;
+        let mut slots = Vec::with_capacity(reloads.len());
+        for (slot, reloaded_local) in reloads {
+            let Some(&spilled_local) = spills.get(&slot) else {
+                return Err(format!(
+                    "async state {} reloads {:?} slot {} in block {} without a matching spill in block {}",
+                    site.state, slot.kind, slot.index, site.ready_block, site.suspend_block
+                ));
+            };
+            match slot.kind {
+                SlotKind::I64 => {
+                    used_i64.insert(slot.index);
+                }
+                SlotKind::F64 => {
+                    used_f64.insert(slot.index);
+                }
+                SlotKind::Ptr => {
+                    used_ptr.insert(slot.index);
+                }
+            }
+            slots.push(AsyncFrameSlot {
+                kind: match slot.kind {
+                    SlotKind::I64 => AsyncFrameSlotKind::I64,
+                    SlotKind::F64 => AsyncFrameSlotKind::F64,
+                    SlotKind::Ptr => AsyncFrameSlotKind::Ptr,
+                },
+                index: slot.index,
+                spilled_local,
+                reloaded_local,
+            });
+        }
+        slots.sort_by_key(|slot| (slot.kind, slot.index));
+
+        let mut pointer_locals = pointer_locals_live_across_site(func, &site, &extra_successors);
+        for slot in &slots {
+            if slot.kind == AsyncFrameSlotKind::Ptr {
+                pointer_locals.remove(&slot.spilled_local);
+                pointer_locals.remove(&slot.reloaded_local);
+            }
+        }
+        all_pointer_locals.extend(pointer_locals.iter().copied());
+        suspension_points.push(AsyncSuspensionFrame {
+            state: site.state,
+            suspend_block: site.suspend_block,
+            resume_block: site.resume_block,
+            ready_block: site.ready_block,
+            slots,
+            unsupported_pointer_locals: pointer_locals,
+        });
+    }
+
+    Ok(AsyncFrameLayout {
+        suspension_points,
+        i64_slots: used_i64.len(),
+        f64_slots: used_f64.len(),
+        ptr_slots: used_ptr.len(),
+        unsupported_pointer_locals: all_pointer_locals,
+    })
+}
+
+pub fn verify_async_frame_layout(func: &MirFunction) -> Result<AsyncFrameLayout, String> {
+    let layout = analyze_async_frame_layout(func)?;
+    if !layout.unsupported_pointer_locals.is_empty() {
+        return Err(format!(
+            "async frame requires ownership-aware pointer slots for locals {:?}",
+            layout.unsupported_pointer_locals
+        ));
+    }
+    Ok(layout)
+}
+
 impl MirPass for AsyncSpillNarrowingPass {
     fn name(&self) -> &'static str {
         "async_spill_narrowing"
@@ -123,7 +273,9 @@ fn simplify_no_await_dispatch(func: &mut MirFunction) -> bool {
 
 #[derive(Debug, Clone, Copy)]
 struct AwaitSite {
+    state: i64,
     suspend_block: BlockId,
+    resume_block: BlockId,
     ready_block: BlockId,
 }
 
@@ -131,6 +283,7 @@ struct AwaitSite {
 enum SlotKind {
     I64,
     F64,
+    Ptr,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -143,8 +296,10 @@ struct SlotKey {
 struct SlotPlan {
     used_i64: BTreeSet<i64>,
     used_f64: BTreeSet<i64>,
+    used_ptr: BTreeSet<i64>,
     remap_i64: HashMap<i64, i64>,
     remap_f64: HashMap<i64, i64>,
+    remap_ptr: HashMap<i64, i64>,
 }
 
 impl SlotPlan {
@@ -152,6 +307,7 @@ impl SlotPlan {
         match slot.kind {
             SlotKind::I64 => self.remap_i64.get(&slot.index).copied(),
             SlotKind::F64 => self.remap_f64.get(&slot.index).copied(),
+            SlotKind::Ptr => self.remap_ptr.get(&slot.index).copied(),
         }
     }
 
@@ -159,6 +315,7 @@ impl SlotPlan {
         match slot.kind {
             SlotKind::I64 => self.used_i64.contains(&slot.index),
             SlotKind::F64 => self.used_f64.contains(&slot.index),
+            SlotKind::Ptr => self.used_ptr.contains(&slot.index),
         }
     }
 }
@@ -254,11 +411,178 @@ fn collect_await_sites(func: &MirFunction) -> Vec<AwaitSite> {
             let suspend_block = find_suspend_block(func, state_id)?;
             let ready_block = derive_ready_block(func, resume_block)?;
             Some(AwaitSite {
+                state: state_id,
                 suspend_block,
+                resume_block,
                 ready_block,
             })
         })
         .collect()
+}
+
+fn collect_suspend_spills(
+    func: &MirFunction,
+    block_id: BlockId,
+) -> Result<HashMap<SlotKey, LocalId>, String> {
+    let block = func
+        .blocks
+        .get(block_id as usize)
+        .ok_or_else(|| format!("invalid async suspend block {block_id}"))?;
+    let mut spills = HashMap::new();
+    let mut seen_slots = HashSet::new();
+    for stmt in &block.stmts {
+        let MirStmt::Assign(_, MirRValue::RuntimeCall { func, args, .. }) = stmt else {
+            continue;
+        };
+        let Some(slot) = slot_for_runtime_call(func, args) else {
+            continue;
+        };
+        if !matches!(
+            func.as_str(),
+            "talqor_task_set_local_i64" | "talqor_task_set_local_f64" | "talqor_task_set_local_ptr"
+        ) {
+            continue;
+        }
+        if !seen_slots.insert(slot) {
+            return Err(format!(
+                "async suspend block {block_id} stores {:?} slot {} more than once",
+                slot.kind, slot.index
+            ));
+        }
+        // Constant spills need no source-local ownership/liveness proof.  Keep
+        // them out of the structural local map; a live reload will still be
+        // rejected below as lacking a matching local spill, while a dead
+        // constant spill cannot block an otherwise safe direct promotion.
+        let value_index = if slot.kind == SlotKind::Ptr { 3 } else { 2 };
+        if let Some(MirOperand::Local(value)) = args.get(value_index) {
+            spills.insert(slot, *value);
+        }
+    }
+    Ok(spills)
+}
+
+fn collect_live_ready_reloads(
+    func: &MirFunction,
+    block_id: BlockId,
+    live_after: &[Vec<HashSet<LocalId>>],
+) -> Result<Vec<(SlotKey, LocalId)>, String> {
+    let block = func
+        .blocks
+        .get(block_id as usize)
+        .ok_or_else(|| format!("invalid async ready block {block_id}"))?;
+    let mut reloads = Vec::new();
+    let mut seen = HashSet::new();
+    for (stmt_idx, stmt) in block.stmts.iter().enumerate() {
+        let Some(dst) = get_local_reload_destination(stmt) else {
+            continue;
+        };
+        if !live_after
+            .get(block_id as usize)
+            .and_then(|block_live| block_live.get(stmt_idx))
+            .is_some_and(|live| live.contains(&dst))
+        {
+            continue;
+        }
+        let Some(slot) = slot_for_task_local_call(stmt) else {
+            return Err(format!(
+                "async ready block {block_id} contains an untyped task-slot reload"
+            ));
+        };
+        if !seen.insert(slot) {
+            return Err(format!(
+                "async ready block {block_id} reloads {:?} slot {} more than once",
+                slot.kind, slot.index
+            ));
+        }
+        reloads.push((slot, dst));
+    }
+    Ok(reloads)
+}
+
+fn pointer_locals_live_across_site(
+    func: &MirFunction,
+    site: &AwaitSite,
+    extra_successors: &HashMap<BlockId, Vec<BlockId>>,
+) -> BTreeSet<LocalId> {
+    let liveness =
+        super::liveness::analyze_function_liveness_with_extra_successors(func, extra_successors);
+    let mut live = liveness
+        .live_out
+        .get(site.suspend_block as usize)
+        .cloned()
+        .unwrap_or_default();
+
+    // Locals recreated while polling the child belong to the current resume
+    // invocation; they are not values carried by the task frame.
+    for block_id in reentry_path_blocks(func, site) {
+        if let Some(block) = func.blocks.get(block_id as usize) {
+            for stmt in &block.stmts {
+                let MirStmt::Assign(dst, _) = stmt;
+                live.remove(dst);
+            }
+        }
+    }
+    // The sole resume parameter is the task itself and is supplied by the
+    // scheduler on every call.
+    for local in func.locals.iter().take(func.sig.params.len()) {
+        live.remove(&local.id);
+    }
+    // The child task at this await site is transferred into `self.awaiting`;
+    // that dedicated owning edge, not a generic pointer frame slot, carries
+    // it across the scheduler return.
+    if let Some(block) = func.blocks.get(site.suspend_block as usize) {
+        for stmt in &block.stmts {
+            if let MirStmt::Assign(
+                _,
+                MirRValue::RuntimeCall {
+                    func: callee, args, ..
+                },
+            ) = stmt
+            {
+                if callee == "talqor_task_set_awaiting" {
+                    if let [_, MirOperand::Local(child)] = args.as_slice() {
+                        live.remove(child);
+                    }
+                }
+            }
+        }
+    }
+    // Polling aliases loaded from the dedicated `awaiting` field are also
+    // scheduler/frame-owned borrows, regardless of which await site's CFG
+    // re-entry path makes them appear live in the conservative union.
+    for block in &func.blocks {
+        for stmt in &block.stmts {
+            if let MirStmt::Assign(dst, MirRValue::RuntimeCall { func: callee, .. }) = stmt {
+                if callee == "talqor_task_get_awaiting" {
+                    live.remove(dst);
+                }
+            }
+        }
+    }
+
+    live.into_iter()
+        .filter(|local| {
+            func.locals
+                .get(*local as usize)
+                .is_some_and(|info| info.ty.is_pointer())
+        })
+        .collect()
+}
+
+fn reentry_path_blocks(func: &MirFunction, site: &AwaitSite) -> Vec<BlockId> {
+    let mut blocks = vec![site.resume_block];
+    let Some(resume) = func.blocks.get(site.resume_block as usize) else {
+        return blocks;
+    };
+    let Some(MirTerminator::Branch {
+        else_block: not_pending,
+        ..
+    }) = resume.terminator.as_ref()
+    else {
+        return blocks;
+    };
+    blocks.push(*not_pending);
+    blocks
 }
 
 fn dispatch_state_resume_blocks(func: &MirFunction) -> Vec<(i64, BlockId)> {
@@ -358,8 +682,6 @@ fn collect_ready_block_reload_slots(func: &MirFunction, block_id: BlockId) -> Ha
     };
 
     let mut after_clear_awaiting = false;
-    let mut collecting = false;
-
     for stmt in &block.stmts {
         if is_clear_awaiting_stmt(stmt) {
             after_clear_awaiting = true;
@@ -372,13 +694,7 @@ fn collect_ready_block_reload_slots(func: &MirFunction, block_id: BlockId) -> Ha
         if let Some(slot) = slot_for_task_local_call(stmt) {
             if is_task_get_local_stmt(stmt) {
                 slots.insert(slot);
-                collecting = true;
-                continue;
             }
-        }
-
-        if collecting {
-            break;
         }
     }
 
@@ -388,6 +704,7 @@ fn collect_ready_block_reload_slots(func: &MirFunction, block_id: BlockId) -> Ha
 fn build_slot_plan(func: &MirFunction) -> SlotPlan {
     let mut used_i64 = BTreeSet::new();
     let mut used_f64 = BTreeSet::new();
+    let mut used_ptr = BTreeSet::new();
 
     for block in &func.blocks {
         for stmt in &block.stmts {
@@ -400,6 +717,9 @@ fn build_slot_plan(func: &MirFunction) -> SlotPlan {
                 }
                 SlotKind::F64 => {
                     used_f64.insert(slot.index);
+                }
+                SlotKind::Ptr => {
+                    used_ptr.insert(slot.index);
                 }
             }
         }
@@ -415,12 +735,19 @@ fn build_slot_plan(func: &MirFunction) -> SlotPlan {
         .enumerate()
         .map(|(new_idx, old_idx)| (*old_idx, new_idx as i64))
         .collect();
+    let remap_ptr = used_ptr
+        .iter()
+        .enumerate()
+        .map(|(new_idx, old_idx)| (*old_idx, new_idx as i64))
+        .collect();
 
     SlotPlan {
         used_i64,
         used_f64,
+        used_ptr,
         remap_i64,
         remap_f64,
+        remap_ptr,
     }
 }
 
@@ -453,13 +780,26 @@ fn rewrite_stmt_slots(
             } => {
                 let mut changed = false;
 
-                if rewrite_task_new && func == "talqor_task_new" && args.len() == 3 {
+                if rewrite_task_new
+                    && matches!(
+                        func.as_str(),
+                        "talqor_task_new" | "talqor_task_new_with_ptrs"
+                    )
+                    && args.len() >= 3
+                {
                     if args[1] != MirOperand::ConstInt(slot_plan.used_i64.len() as i64) {
                         args[1] = MirOperand::ConstInt(slot_plan.used_i64.len() as i64);
                         changed = true;
                     }
                     if args[2] != MirOperand::ConstInt(slot_plan.used_f64.len() as i64) {
                         args[2] = MirOperand::ConstInt(slot_plan.used_f64.len() as i64);
+                        changed = true;
+                    }
+                    if func == "talqor_task_new_with_ptrs"
+                        && args.get(3)
+                            != Some(&MirOperand::ConstInt(slot_plan.used_ptr.len() as i64))
+                    {
+                        args[3] = MirOperand::ConstInt(slot_plan.used_ptr.len() as i64);
                         changed = true;
                     }
                 } else if let Some(slot) = slot_for_runtime_call(&func, &args) {
@@ -528,7 +868,8 @@ fn is_task_set_local_stmt(stmt: &MirStmt) -> bool {
                 func,
                 ..
             }
-        ) if func == "talqor_task_set_local_i64" || func == "talqor_task_set_local_f64"
+        ) if matches!(func.as_str(),
+            "talqor_task_set_local_i64" | "talqor_task_set_local_f64" | "talqor_task_set_local_ptr")
     )
 }
 
@@ -541,14 +882,20 @@ fn is_task_get_local_stmt(stmt: &MirStmt) -> bool {
                 func,
                 ..
             }
-        ) if func == "talqor_task_get_local_i64" || func == "talqor_task_get_local_f64"
+        ) if matches!(func.as_str(),
+            "talqor_task_get_local_i64" | "talqor_task_get_local_f64" | "talqor_task_get_local_ptr")
     )
 }
 
 fn get_local_reload_destination(stmt: &MirStmt) -> Option<LocalId> {
     match stmt {
         MirStmt::Assign(dst, MirRValue::RuntimeCall { func, .. })
-            if func == "talqor_task_get_local_i64" || func == "talqor_task_get_local_f64" =>
+            if matches!(
+                func.as_str(),
+                "talqor_task_get_local_i64"
+                    | "talqor_task_get_local_f64"
+                    | "talqor_task_get_local_ptr"
+            ) =>
         {
             Some(*dst)
         }
@@ -569,6 +916,7 @@ fn slot_for_runtime_call(func: &str, args: &[MirOperand]) -> Option<SlotKey> {
     let kind = match func {
         "talqor_task_set_local_i64" | "talqor_task_get_local_i64" => SlotKind::I64,
         "talqor_task_set_local_f64" | "talqor_task_get_local_f64" => SlotKind::F64,
+        "talqor_task_set_local_ptr" | "talqor_task_get_local_ptr" => SlotKind::Ptr,
         _ => return None,
     };
     match args.get(1) {
@@ -636,18 +984,21 @@ mod tests {
             .count()
     }
 
-    fn task_new_slot_counts(func: &MirFunction) -> Option<(i64, i64)> {
+    fn task_new_slot_counts(func: &MirFunction) -> Option<(i64, i64, i64)> {
         func.blocks
             .iter()
             .flat_map(|block| &block.stmts)
             .find_map(|stmt| match stmt {
                 MirStmt::Assign(_, MirRValue::RuntimeCall { func, args, .. })
-                    if func == "talqor_task_new" =>
+                    if func == "talqor_task_new_with_ptrs" =>
                 {
                     match args.as_slice() {
-                        [_, MirOperand::ConstInt(i64_slots), MirOperand::ConstInt(f64_slots)] => {
-                            Some((*i64_slots, *f64_slots))
-                        }
+                        [
+                            _,
+                            MirOperand::ConstInt(i64_slots),
+                            MirOperand::ConstInt(f64_slots),
+                            MirOperand::ConstInt(ptr_slots),
+                        ] => Some((*i64_slots, *f64_slots, *ptr_slots)),
                         _ => None,
                     }
                 }
@@ -689,7 +1040,7 @@ mod tests {
 
         assert!(count_slot_ops(after_resume) < count_slot_ops(before_resume));
         assert_eq!(count_slot_ops(after_resume), 0);
-        assert_eq!(task_new_slot_counts(constructor), Some((0, 0)));
+        assert_eq!(task_new_slot_counts(constructor), Some((0, 0, 0)));
     }
 
     #[test]
@@ -719,7 +1070,7 @@ mod tests {
             .expect("missing constructor");
 
         assert!(count_slot_ops(resume) >= 2);
-        assert_eq!(task_new_slot_counts(constructor), Some((2, 0)));
+        assert_eq!(task_new_slot_counts(constructor), Some((2, 0, 0)));
     }
 
     #[test]
@@ -775,5 +1126,60 @@ mod tests {
             resume.blocks[0].terminator,
             Some(MirTerminator::Goto(_))
         ));
+    }
+
+    #[test]
+    fn frame_layout_reports_only_live_scalar_slots() {
+        let src = r#"
+            async def func leaf(x: Number.int32) -> Number.int32 {
+                return x + 1;
+            }
+
+            async def func pipeline(a: Number.int32) -> Number.int32 {
+                let dead = a + 10;
+                let live = a + 1;
+                let value = await leaf(4);
+                return value + live;
+            }
+        "#;
+        let mir = run_async_spill_only(src);
+        let resume = mir
+            .functions
+            .iter()
+            .find(|func| func.name == "pipeline__resume")
+            .expect("missing optimized resume");
+        let layout = verify_async_frame_layout(resume).expect("valid scalar frame layout");
+
+        assert_eq!(layout.suspension_points.len(), 1);
+        assert_eq!(layout.i64_slots, 1);
+        assert_eq!(layout.f64_slots, 0);
+        assert_eq!(layout.live_scalar_values(), 1);
+        assert!(layout.unsupported_pointer_locals.is_empty());
+    }
+
+    #[test]
+    fn frame_verifier_accepts_owned_pointer_slot_live_across_await() {
+        let src = r#"
+            async def func leaf(x: Number.int32) -> Number.int32 {
+                return x + 1;
+            }
+
+            async def func keep_text(text: Character.string) -> Number.int32 {
+                let value = await leaf(4);
+                return value + len(text);
+            }
+        "#;
+        let mir = source_to_mir(src);
+        let resume = mir
+            .functions
+            .iter()
+            .find(|func| func.name == "keep_text__resume")
+            .expect("missing resume");
+        let layout = analyze_async_frame_layout(resume).expect("layout analysis failed");
+
+        assert!(layout.is_direct_promotion_safe(), "{layout:?}");
+        assert_eq!(layout.ptr_slots, 1);
+        assert!(layout.unsupported_pointer_locals.is_empty());
+        verify_async_frame_layout(resume).expect("ownership-aware pointer frame must verify");
     }
 }

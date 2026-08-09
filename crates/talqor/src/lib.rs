@@ -169,6 +169,7 @@ struct TalqorProfileUseSummary {
 pub struct CompilationReport {
     pub mir_build_time: Duration,
     pub optimization: OptimizationReport,
+    pub low_codegen: Option<mir::low::LowCodegenSummary>,
 }
 
 impl CompilationReport {
@@ -228,6 +229,15 @@ impl CompilationReport {
                     "{}",
                     render_module_diagnostics(&self.optimization.after_diagnostics)
                 );
+                if let Some(low) = &self.low_codegen {
+                    eprintln!(
+                        "=== LowMIR backend selection ===\nlowered functions: {}\nfallback functions: {}",
+                        low.lowered_functions, low.fallback_functions
+                    );
+                    for diagnostic in &low.diagnostics {
+                        eprintln!("{diagnostic}");
+                    }
+                }
             }
             MirStatsOutput::Json => {
                 eprintln!("MIR_STATS_JSON {}", self.to_mir_stats_json());
@@ -258,6 +268,11 @@ impl CompilationReport {
             "before": module_diagnostics_json(&self.optimization.before_diagnostics),
             "after": module_diagnostics_json(&self.optimization.after_diagnostics),
             "passes": passes,
+            "low_codegen": self.low_codegen.as_ref().map(|low| serde_json::json!({
+                "lowered_functions": low.lowered_functions,
+                "fallback_functions": low.fallback_functions,
+                "diagnostics": low.diagnostics,
+            })),
         })
         .to_string()
     }
@@ -635,9 +650,15 @@ fn lower_source_to_mir(
 
     let profile_use = load_talqor_profile_use(options.talqor_profile_use.as_deref())?;
     let optimization = mir::opt::optimize_module(&mut mir_module, options.optimize)?;
+    let low_codegen = if options.mir_stats == MirStatsOutput::None {
+        None
+    } else {
+        Some(mir::low::summarize_module_for_codegen(&mir_module))
+    };
     let report = CompilationReport {
         mir_build_time,
         optimization,
+        low_codegen,
     };
     if let Some(path) = options.talqor_profile_generate.as_deref() {
         report.write_talqor_profile(path, file_path, profile_use.as_ref())?;

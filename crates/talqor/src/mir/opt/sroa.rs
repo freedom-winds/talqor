@@ -43,13 +43,15 @@ struct FieldValue {
 enum AggregateKind {
     Object,
     Tuple,
+    Closure,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct AggregateCandidate {
     root: LocalId,
     kind: AggregateKind,
     size: Option<i64>,
+    function: Option<MirOperand>,
 }
 
 fn scalar_replace_function(func: &mut MirFunction) -> bool {
@@ -80,42 +82,48 @@ fn block_candidates(
 
     for stmt in &block.stmts {
         let MirStmt::Assign(dst, rvalue) = stmt;
-        let Some((kind, size)) = aggregate_allocation(rvalue) else {
+        let Some((kind, size, function)) = aggregate_allocation(rvalue) else {
             continue;
         };
         if !escape.is_non_escaping(*dst) {
             continue;
         }
+        let candidate = AggregateCandidate {
+            root: *dst,
+            kind,
+            size,
+            function,
+        };
         if all_uses_are_block_local_and_supported(func, block_id, *dst, kind)
-            && candidate_has_replayable_fields(func, block_id, *dst, kind)
+            && candidate_has_replayable_fields(func, block_id, &candidate)
         {
-            candidates.insert(
-                *dst,
-                AggregateCandidate {
-                    root: *dst,
-                    kind,
-                    size,
-                },
-            );
+            candidates.insert(*dst, candidate);
         }
     }
 
     candidates
 }
 
-fn aggregate_allocation(rvalue: &MirRValue) -> Option<(AggregateKind, Option<i64>)> {
+fn aggregate_allocation(
+    rvalue: &MirRValue,
+) -> Option<(AggregateKind, Option<i64>, Option<MirOperand>)> {
     let MirRValue::RuntimeCall { func, args, .. } = rvalue else {
         return None;
     };
     match func.as_str() {
         "talqor_obj_new" | "talqor_struct_new" => {
             let size = args.get(1).and_then(const_int_operand);
-            Some((AggregateKind::Object, size))
+            Some((AggregateKind::Object, size, None))
         }
         "talqor_tuple_new" => {
             let size = args.first().and_then(const_int_operand);
-            Some((AggregateKind::Tuple, size))
+            Some((AggregateKind::Tuple, size, None))
         }
+        "talqor_closure_new" => Some((
+            AggregateKind::Closure,
+            args.get(1).and_then(const_int_operand),
+            args.first().cloned(),
+        )),
         _ => None,
     }
 }
@@ -179,25 +187,31 @@ fn supported_aggregate_use(rvalue: &MirRValue, candidate: LocalId, kind: Aggrega
                 | "talqor_tuple_get_data_f64"
                 | "talqor_tuple_len"
         ),
+        AggregateKind::Closure => matches!(
+            func.as_str(),
+            "talqor_closure_set_env"
+                | "talqor_closure_set_env_tag"
+                | "talqor_closure_get_env"
+                | "talqor_closure_get_func"
+        ),
     }
 }
 
 fn candidate_has_replayable_fields(
     func: &MirFunction,
     block_id: u32,
-    candidate: LocalId,
-    kind: AggregateKind,
+    candidate: &AggregateCandidate,
 ) -> bool {
     let mut fields = BTreeMap::<i64, FieldValue>::new();
     for stmt in &func.blocks[block_id as usize].stmts {
         let MirStmt::Assign(dst, rvalue) = stmt;
-        if *dst == candidate && aggregate_allocation(rvalue).is_some() {
+        if *dst == candidate.root && aggregate_allocation(rvalue).is_some() {
             continue;
         }
-        if !rvalue_uses_local(rvalue, candidate) {
+        if !rvalue_uses_local(rvalue, candidate.root) {
             continue;
         }
-        if !replay_aggregate_call(func, rvalue, candidate, kind, &mut fields).unwrap_or(false) {
+        if !replay_aggregate_call(func, rvalue, candidate, &mut fields).unwrap_or(false) {
             return false;
         }
     }
@@ -382,6 +396,38 @@ fn rewrite_or_record_aggregate_call(
             candidate.root,
             Some(MirRValue::Use(MirOperand::ConstInt(candidate.size?))),
         )),
+        (AggregateKind::Closure, "talqor_closure_set_env") => {
+            let idx = idx?;
+            let data = args.get(2)?.clone();
+            if !operand_is_scalar(func, &data) {
+                return None;
+            }
+            fields.insert(
+                (candidate.root, idx),
+                FieldValue {
+                    data,
+                    ty: TyKind::Int64,
+                    tag: None,
+                },
+            );
+            Some((candidate.root, None))
+        }
+        (AggregateKind::Closure, "talqor_closure_set_env_tag") => {
+            let idx = idx?;
+            let tag = args.get(2).and_then(const_int_operand)?;
+            let field = fields.get_mut(&(candidate.root, idx))?;
+            field.tag = Some(tag);
+            Some((candidate.root, None))
+        }
+        (AggregateKind::Closure, "talqor_closure_get_env") => {
+            let idx = idx?;
+            let field = fields.get(&(candidate.root, idx))?;
+            Some((candidate.root, Some(MirRValue::Use(field.data.clone()))))
+        }
+        (AggregateKind::Closure, "talqor_closure_get_func") => Some((
+            candidate.root,
+            Some(MirRValue::Use(candidate.function.clone()?)),
+        )),
         _ => None,
     }
 }
@@ -389,28 +435,20 @@ fn rewrite_or_record_aggregate_call(
 fn replay_aggregate_call(
     func: &MirFunction,
     rvalue: &MirRValue,
-    candidate: LocalId,
-    kind: AggregateKind,
+    candidate: &AggregateCandidate,
     fields: &mut BTreeMap<i64, FieldValue>,
 ) -> Option<bool> {
     let mut keyed = fields
         .iter()
-        .map(|(idx, value)| ((candidate, *idx), value.clone()))
+        .map(|(idx, value)| ((candidate.root, *idx), value.clone()))
         .collect::<BTreeMap<_, _>>();
-    let map = BTreeMap::from([(
-        candidate,
-        AggregateCandidate {
-            root: candidate,
-            kind,
-            size: None,
-        },
-    )]);
+    let map = BTreeMap::from([(candidate.root, candidate.clone())]);
     let result = rewrite_or_record_aggregate_call(func, rvalue, &map, &mut keyed)?;
     *fields = keyed
         .into_iter()
-        .filter_map(|((root, idx), value)| (root == candidate).then_some((idx, value)))
+        .filter_map(|((root, idx), value)| (root == candidate.root).then_some((idx, value)))
         .collect();
-    Some(result.0 == candidate)
+    Some(result.0 == candidate.root)
 }
 
 fn rvalue_uses_local(rvalue: &MirRValue, needle: LocalId) -> bool {
@@ -629,6 +667,96 @@ mod tests {
             !pass
                 .run(&mut module, &mut PassContext::new(OptLevel::O2))
                 .changed
+        );
+    }
+
+    #[test]
+    fn scalar_replaces_non_escaping_closed_closure_capture() {
+        let locals = vec![
+            MirLocal {
+                id: 0,
+                name: "closure".to_string(),
+                ty: TyKind::Closure,
+            },
+            MirLocal {
+                id: 1,
+                name: "func".to_string(),
+                ty: TyKind::Int64,
+            },
+            MirLocal {
+                id: 2,
+                name: "source".to_string(),
+                ty: TyKind::Int64,
+            },
+            MirLocal {
+                id: 3,
+                name: "out".to_string(),
+                ty: TyKind::Int64,
+            },
+            MirLocal {
+                id: 4,
+                name: "dummy".to_string(),
+                ty: TyKind::Int64,
+            },
+        ];
+        let mut module = module(
+            vec![
+                MirStmt::Assign(
+                    0,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_closure_new".to_string(),
+                        args: vec![MirOperand::Local(1), MirOperand::ConstInt(1)],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Closure,
+                    },
+                ),
+                MirStmt::Assign(
+                    4,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_closure_set_env".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(0),
+                            MirOperand::Local(2),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Void,
+                    },
+                ),
+                MirStmt::Assign(
+                    4,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_closure_set_env_tag".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(0),
+                            MirOperand::ConstInt(crate::runtime::TAG_INT),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Void,
+                    },
+                ),
+                MirStmt::Assign(
+                    3,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_closure_get_env".to_string(),
+                        args: vec![MirOperand::Local(0), MirOperand::ConstInt(0)],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+            ],
+            locals,
+        );
+
+        let pass = ScalarReplacementPass;
+        assert!(
+            pass.run(&mut module, &mut PassContext::new(OptLevel::O2))
+                .changed
+        );
+        assert_eq!(
+            module.functions[0].blocks[0].stmts,
+            vec![MirStmt::Assign(3, MirRValue::Use(MirOperand::Local(2)))]
         );
     }
 }

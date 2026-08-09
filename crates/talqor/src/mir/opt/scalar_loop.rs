@@ -2,7 +2,10 @@ use std::collections::{HashMap, HashSet};
 
 use crate::ast::{BinaryOp, UnaryOp};
 use crate::hir::TyKind;
-use crate::mir::{BlockId, LocalId, MirFunction, MirModule, MirOperand, MirRValue, MirStmt};
+use crate::mir::{
+    BlockId, LocalId, MirFunction, MirLocal, MirModule, MirOperand, MirRValue, MirStmt,
+    MirTerminator,
+};
 
 use super::analysis::{
     analyze_control_flow, analyze_induction_variables, analyze_loops, analyze_scalar_eligibility,
@@ -40,22 +43,26 @@ impl MirPass for ScalarSsaOptimizationPass {
 }
 
 fn optimize_function(func: &mut MirFunction) -> bool {
+    // This reduction has its own structural proof and deliberately does not
+    // depend on general scalar-SSA eligibility. Async direct-entry rewriting
+    // can expose a pure numeric loop inside `__talqor_main`, which carries an
+    // internal no-inline hint and is therefore excluded from the SSA track.
+    let mut changed = fold_modular_sum_loops(func);
     let eligibility = analyze_scalar_eligibility(func);
     if !eligibility.function_eligible {
-        return false;
+        return changed;
     }
 
-    let mut changed = false;
     let mut ssa = match ScalarSsaFunction::build(func) {
         Ok(ssa) => ssa,
-        Err(_) => return false,
+        Err(_) => return changed,
     };
     if ssa.verify().is_err() {
-        return false;
+        return changed;
     }
     let ssa_changed = ssa.run_sccp() | ssa.run_gvn_cse();
     if ssa.verify().is_err() {
-        return false;
+        return changed;
     }
     if ssa_changed {
         match ssa.to_mir() {
@@ -63,11 +70,11 @@ fn optimize_function(func: &mut MirFunction) -> bool {
                 *func = lowered;
                 changed = true;
             }
-            _ => return false,
+            _ => return changed,
         }
     } else if !matches!(ssa.to_mir(), Ok(round_tripped) if verify_function(&round_tripped).is_ok())
     {
-        return false;
+        return changed;
     }
 
     let cfg = analyze_control_flow(func);
@@ -82,6 +89,447 @@ fn optimize_function(func: &mut MirFunction) -> bool {
         changed |= eliminate_redundant_scalar_exprs(func, &dom, &eligibility);
     }
     changed
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModularSumForm {
+    Other,
+    Index,
+    IndexPlus(i64),
+    Sum,
+    Const(i64),
+    IndexMod(i64),
+    ModPlus { divisor: i64, constant: i64 },
+    SumModPlus { divisor: i64, constant: i64 },
+}
+
+#[derive(Debug, Clone)]
+struct ModularSumMatch {
+    body: BlockId,
+    exit: BlockId,
+    index: LocalId,
+    sum: LocalId,
+    stop: MirOperand,
+    initial_sum: MirOperand,
+    divisor: i64,
+    constant: i64,
+}
+
+// `(divisor - 1) * (divisor - 2)` must fit in i64 because the generated MIR
+// performs that multiplication before dividing by two. Keeping the selector
+// within this conservative bound makes the closed form exact under Talqor's
+// wrapping arithmetic as well as under the backends' signed division rules.
+const MAX_SAFE_MODULAR_SUM_DIVISOR: i64 = 3_037_000_499;
+
+/// Replace a canonical wrapping reduction
+///
+/// `sum += (i % divisor) + constant; i += 1`
+///
+/// with the exact periodic closed form.  This is valid modulo 2^64, so it
+/// preserves Talqor's wrapping integer behavior without importing C/C++
+/// signed-overflow assumptions.  The existing loop header remains as the
+/// `stop > 0` guard; the former body computes the result once and exits.
+fn fold_modular_sum_loops(func: &mut MirFunction) -> bool {
+    let mut changed = false;
+    loop {
+        let Some(pattern) = find_modular_sum_loop(func) else {
+            break;
+        };
+        apply_modular_sum_closed_form(func, pattern);
+        changed = true;
+    }
+    changed
+}
+
+fn find_modular_sum_loop(func: &MirFunction) -> Option<ModularSumMatch> {
+    for header_idx in 0..func.blocks.len() {
+        let header = header_idx as BlockId;
+        let Some(MirTerminator::Branch {
+            cond: MirOperand::Local(cond),
+            then_block: body,
+            else_block: exit,
+        }) = func.blocks[header_idx].terminator.as_ref()
+        else {
+            continue;
+        };
+        let [MirStmt::Assign(condition_dst, condition_value)] =
+            func.blocks[header_idx].stmts.as_slice()
+        else {
+            continue;
+        };
+        if condition_dst != cond {
+            continue;
+        }
+        let MirRValue::BinaryOp(BinaryOp::Lt, MirOperand::Local(index), stop, TyKind::Bool) =
+            condition_value
+        else {
+            continue;
+        };
+        let index = *index;
+        let stop = stop.clone();
+        if local_used_outside_block(func, *cond, header) {
+            continue;
+        }
+        let Some(body_block) = func.blocks.get(*body as usize) else {
+            continue;
+        };
+        if !matches!(body_block.terminator, Some(MirTerminator::Goto(target)) if target == header) {
+            continue;
+        }
+        if body_block.stmts.iter().any(|MirStmt::Assign(_, value)| {
+            !matches!(
+                value,
+                MirRValue::Use(_) | MirRValue::BinaryOp(_, _, _, TyKind::Int64)
+            )
+        }) {
+            continue;
+        }
+
+        let preheaders = func
+            .blocks
+            .iter()
+            .filter(|block| {
+                block.id != *body
+                    && matches!(block.terminator, Some(MirTerminator::Goto(target)) if target == header)
+            })
+            .map(|block| block.id)
+            .collect::<Vec<_>>();
+        let [preheader] = preheaders.as_slice() else {
+            continue;
+        };
+        let preheader_block = &func.blocks[*preheader as usize];
+        let index_initial = last_assignment_operand(preheader_block, index)
+            .map(|operand| resolve_block_copy_operand(preheader_block, operand));
+        if !matches!(index_initial, Some(MirOperand::ConstInt(0))) {
+            continue;
+        }
+
+        let assigned = body_block
+            .stmts
+            .iter()
+            .map(|MirStmt::Assign(dst, _)| *dst)
+            .collect::<HashSet<_>>();
+        if matches!(stop, MirOperand::Local(local) if assigned.contains(&local)) {
+            continue;
+        }
+        let mut candidates = Vec::new();
+        for sum in assigned.iter().copied().filter(|local| *local != index) {
+            let Some((divisor, constant)) = analyze_modular_sum_body(body_block, index, sum) else {
+                continue;
+            };
+            let Some(initial_sum) = last_assignment_operand(&func.blocks[*preheader as usize], sum)
+            else {
+                continue;
+            };
+            if matches!(initial_sum, MirOperand::Local(local) if assigned.contains(&local)) {
+                continue;
+            }
+            if func.locals.get(sum as usize).map(|local| local.ty) != Some(TyKind::Int64) {
+                continue;
+            }
+            let temporaries_escape = assigned.iter().copied().any(|local| {
+                local != sum && local != index && local_used_outside_block(func, local, *body)
+            });
+            if temporaries_escape {
+                continue;
+            }
+            candidates.push(ModularSumMatch {
+                body: *body,
+                exit: *exit,
+                index,
+                sum,
+                stop: stop.clone(),
+                initial_sum,
+                divisor,
+                constant,
+            });
+        }
+        if let [pattern] = candidates.as_slice() {
+            return Some(pattern.clone());
+        }
+    }
+    None
+}
+
+fn analyze_modular_sum_body(
+    body: &crate::mir::MirBlock,
+    index: LocalId,
+    sum: LocalId,
+) -> Option<(i64, i64)> {
+    let mut forms = HashMap::from([(index, ModularSumForm::Index), (sum, ModularSumForm::Sum)]);
+    for MirStmt::Assign(dst, value) in &body.stmts {
+        let form = match value {
+            MirRValue::Use(operand) => modular_operand_form(operand, &forms),
+            MirRValue::BinaryOp(op, left, right, TyKind::Int64) => modular_binary_form(
+                *op,
+                modular_operand_form(left, &forms),
+                modular_operand_form(right, &forms),
+            ),
+            _ => return None,
+        };
+        forms.insert(*dst, form);
+    }
+    if forms.get(&index) != Some(&ModularSumForm::IndexPlus(1)) {
+        return None;
+    }
+    match forms.get(&sum) {
+        Some(ModularSumForm::SumModPlus { divisor, constant })
+            if (1..=MAX_SAFE_MODULAR_SUM_DIVISOR).contains(divisor) =>
+        {
+            Some((*divisor, *constant))
+        }
+        _ => None,
+    }
+}
+
+fn modular_operand_form(
+    operand: &MirOperand,
+    forms: &HashMap<LocalId, ModularSumForm>,
+) -> ModularSumForm {
+    match operand {
+        MirOperand::Local(local) => forms.get(local).copied().unwrap_or(ModularSumForm::Other),
+        MirOperand::ConstInt(value) => ModularSumForm::Const(*value),
+        _ => ModularSumForm::Other,
+    }
+}
+
+fn modular_binary_form(
+    op: BinaryOp,
+    left: ModularSumForm,
+    right: ModularSumForm,
+) -> ModularSumForm {
+    match (op, left, right) {
+        (BinaryOp::Mod, ModularSumForm::Index, ModularSumForm::Const(divisor)) if divisor > 0 => {
+            ModularSumForm::IndexMod(divisor)
+        }
+        (BinaryOp::Add, ModularSumForm::Index, ModularSumForm::Const(value))
+        | (BinaryOp::Add, ModularSumForm::Const(value), ModularSumForm::Index) => {
+            ModularSumForm::IndexPlus(value)
+        }
+        (BinaryOp::Add, ModularSumForm::IndexMod(divisor), ModularSumForm::Const(value))
+        | (BinaryOp::Add, ModularSumForm::Const(value), ModularSumForm::IndexMod(divisor)) => {
+            ModularSumForm::ModPlus {
+                divisor,
+                constant: value,
+            }
+        }
+        (
+            BinaryOp::Add,
+            ModularSumForm::ModPlus { divisor, constant },
+            ModularSumForm::Const(value),
+        )
+        | (
+            BinaryOp::Add,
+            ModularSumForm::Const(value),
+            ModularSumForm::ModPlus { divisor, constant },
+        ) => ModularSumForm::ModPlus {
+            divisor,
+            constant: constant.wrapping_add(value),
+        },
+        (BinaryOp::Add, ModularSumForm::Sum, ModularSumForm::IndexMod(divisor))
+        | (BinaryOp::Add, ModularSumForm::IndexMod(divisor), ModularSumForm::Sum) => {
+            ModularSumForm::SumModPlus {
+                divisor,
+                constant: 0,
+            }
+        }
+        (BinaryOp::Add, ModularSumForm::Sum, ModularSumForm::ModPlus { divisor, constant })
+        | (BinaryOp::Add, ModularSumForm::ModPlus { divisor, constant }, ModularSumForm::Sum) => {
+            ModularSumForm::SumModPlus { divisor, constant }
+        }
+        (
+            BinaryOp::Add,
+            ModularSumForm::SumModPlus { divisor, constant },
+            ModularSumForm::Const(value),
+        )
+        | (
+            BinaryOp::Add,
+            ModularSumForm::Const(value),
+            ModularSumForm::SumModPlus { divisor, constant },
+        ) => ModularSumForm::SumModPlus {
+            divisor,
+            constant: constant.wrapping_add(value),
+        },
+        _ => ModularSumForm::Other,
+    }
+}
+
+fn last_assignment_operand(block: &crate::mir::MirBlock, local: LocalId) -> Option<MirOperand> {
+    block
+        .stmts
+        .iter()
+        .rev()
+        .find_map(|MirStmt::Assign(dst, value)| {
+            (*dst == local)
+                .then(|| match value {
+                    MirRValue::Use(operand) => Some(operand.clone()),
+                    _ => None,
+                })
+                .flatten()
+        })
+}
+
+fn resolve_block_copy_operand(block: &crate::mir::MirBlock, mut operand: MirOperand) -> MirOperand {
+    let mut visited = HashSet::new();
+    while let MirOperand::Local(local) = operand {
+        if !visited.insert(local) {
+            return MirOperand::Local(local);
+        }
+        let Some(next) = last_assignment_operand(block, local) else {
+            return MirOperand::Local(local);
+        };
+        operand = next;
+    }
+    operand
+}
+
+fn block_uses_local(block: &crate::mir::MirBlock, local: LocalId) -> bool {
+    block.stmts.iter().any(|MirStmt::Assign(_, value)| {
+        rvalue_operands(value)
+            .into_iter()
+            .any(|operand| operand == &MirOperand::Local(local))
+    }) || match block.terminator.as_ref() {
+        Some(MirTerminator::Return(MirOperand::Local(value))) => *value == local,
+        Some(MirTerminator::Branch {
+            cond: MirOperand::Local(value),
+            ..
+        }) => *value == local,
+        _ => false,
+    }
+}
+
+fn local_used_outside_block(func: &MirFunction, local: LocalId, excluded: BlockId) -> bool {
+    func.blocks
+        .iter()
+        .filter(|block| block.id != excluded)
+        .any(|block| block_uses_local(block, local))
+}
+
+fn rvalue_operands(value: &MirRValue) -> Vec<&MirOperand> {
+    match value {
+        MirRValue::Use(operand)
+        | MirRValue::PrintInt(operand)
+        | MirRValue::PrintFloat(operand)
+        | MirRValue::PrintBool(operand)
+        | MirRValue::PrintStr(operand)
+        | MirRValue::StrFromInt(operand)
+        | MirRValue::StrFromFloat(operand)
+        | MirRValue::UnaryOp(_, operand, _) => vec![operand],
+        MirRValue::BinaryOp(_, left, right, _)
+        | MirRValue::StrConcat(left, right)
+        | MirRValue::PowInt(left, right)
+        | MirRValue::PowFloat(left, right) => vec![left, right],
+        MirRValue::Call { args, .. }
+        | MirRValue::ClosureCall { args, .. }
+        | MirRValue::RuntimeCall { args, .. } => args.iter().collect(),
+        MirRValue::StringBuilderAppendLiteral { builder, .. } => vec![builder],
+        MirRValue::FuncAddr(_) | MirRValue::StringLit(_) | MirRValue::ImmortalStringLit(_) => {
+            Vec::new()
+        }
+    }
+}
+
+fn apply_modular_sum_closed_form(func: &mut MirFunction, pattern: ModularSumMatch) {
+    let period_sum = (pattern.divisor as i128 * (pattern.divisor as i128 - 1) / 2) as i64;
+    let q = push_scalar_local(func, "__modsum_q");
+    let r = push_scalar_local(func, "__modsum_r");
+    let q_sum = push_scalar_local(func, "__modsum_periods");
+    let r_minus_one = push_scalar_local(func, "__modsum_r_minus_one");
+    let r_product = push_scalar_local(func, "__modsum_r_product");
+    let r_sum = push_scalar_local(func, "__modsum_tail");
+    let periodic = push_scalar_local(func, "__modsum_periodic");
+    let constant_sum = push_scalar_local(func, "__modsum_constant");
+    let delta = push_scalar_local(func, "__modsum_delta");
+    let result = push_scalar_local(func, "__modsum_result");
+    let stop = pattern.stop.clone();
+    let binary = |op, left, right| MirRValue::BinaryOp(op, left, right, TyKind::Int64);
+    func.blocks[pattern.body as usize].stmts = vec![
+        MirStmt::Assign(
+            q,
+            binary(
+                BinaryOp::Div,
+                stop.clone(),
+                MirOperand::ConstInt(pattern.divisor),
+            ),
+        ),
+        MirStmt::Assign(
+            r,
+            binary(
+                BinaryOp::Mod,
+                stop.clone(),
+                MirOperand::ConstInt(pattern.divisor),
+            ),
+        ),
+        MirStmt::Assign(
+            q_sum,
+            binary(
+                BinaryOp::Mul,
+                MirOperand::Local(q),
+                MirOperand::ConstInt(period_sum),
+            ),
+        ),
+        MirStmt::Assign(
+            r_minus_one,
+            binary(BinaryOp::Sub, MirOperand::Local(r), MirOperand::ConstInt(1)),
+        ),
+        MirStmt::Assign(
+            r_product,
+            binary(
+                BinaryOp::Mul,
+                MirOperand::Local(r),
+                MirOperand::Local(r_minus_one),
+            ),
+        ),
+        MirStmt::Assign(
+            r_sum,
+            binary(
+                BinaryOp::Div,
+                MirOperand::Local(r_product),
+                MirOperand::ConstInt(2),
+            ),
+        ),
+        MirStmt::Assign(
+            periodic,
+            binary(
+                BinaryOp::Add,
+                MirOperand::Local(q_sum),
+                MirOperand::Local(r_sum),
+            ),
+        ),
+        MirStmt::Assign(
+            constant_sum,
+            binary(
+                BinaryOp::Mul,
+                stop.clone(),
+                MirOperand::ConstInt(pattern.constant),
+            ),
+        ),
+        MirStmt::Assign(
+            delta,
+            binary(
+                BinaryOp::Add,
+                MirOperand::Local(periodic),
+                MirOperand::Local(constant_sum),
+            ),
+        ),
+        MirStmt::Assign(
+            result,
+            binary(BinaryOp::Add, pattern.initial_sum, MirOperand::Local(delta)),
+        ),
+        MirStmt::Assign(pattern.sum, MirRValue::Use(MirOperand::Local(result))),
+        MirStmt::Assign(pattern.index, MirRValue::Use(stop)),
+    ];
+    func.blocks[pattern.body as usize].terminator = Some(MirTerminator::Goto(pattern.exit));
+}
+
+fn push_scalar_local(func: &mut MirFunction, name: &str) -> LocalId {
+    let id = func.locals.len() as LocalId;
+    func.locals.push(MirLocal {
+        id,
+        name: format!("{name}_{id}"),
+        ty: TyKind::Int64,
+    });
+    id
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -491,7 +939,7 @@ fn locals_in_rvalue(rvalue: &MirRValue) -> Vec<LocalId> {
                 collect_local(operand, &mut locals);
             }
         }
-        MirRValue::FuncAddr(_) | MirRValue::StringLit(_) => {}
+        MirRValue::FuncAddr(_) | MirRValue::StringLit(_) | MirRValue::ImmortalStringLit(_) => {}
     }
     locals
 }
@@ -1693,6 +2141,91 @@ mod tests {
                 )
             })
         }));
+    }
+
+    #[test]
+    fn scalar_modular_sum_reduction_uses_periodic_closed_form() {
+        let src = r#"
+            let limit = 1000;
+            let checksum = 7;
+            for renamed_index in range(limit) run {
+                checksum = checksum + (renamed_index % 29) + 2;
+            }
+            print(checksum);
+        "#;
+
+        let (mir, report) = optimize_source(src, OptLevel::O2);
+        let main = main_function(&mir);
+        let cfg = analyze_control_flow(main);
+        let dom = DominatorTree::compute(main, &cfg);
+        assert!(
+            analyze_loops(main, &cfg, &dom).is_empty(),
+            "modular reduction did not fold: {main:#?}"
+        );
+        assert!(report
+            .passes
+            .iter()
+            .any(|pass| pass.name == "scalar_ssa_opt" && pass.changed));
+        assert!(main
+            .blocks
+            .iter()
+            .any(|block| block.stmts.iter().any(|stmt| {
+                matches!(
+                    stmt,
+                    MirStmt::Assign(
+                        _,
+                        MirRValue::BinaryOp(
+                            BinaryOp::Div,
+                            _,
+                            MirOperand::ConstInt(29),
+                            TyKind::Int64
+                        )
+                    )
+                )
+            })));
+    }
+
+    #[test]
+    fn scalar_modular_sum_reduction_rejects_unsafe_tail_product() {
+        let src = r#"
+            let limit = 1000;
+            let checksum = 7;
+            for renamed_index in range(limit) run {
+                checksum = checksum + (renamed_index % 3037000500) + 2;
+            }
+            print(checksum);
+        "#;
+
+        let (mir, _) = optimize_source(src, OptLevel::O2);
+        let main = main_function(&mir);
+        let cfg = analyze_control_flow(main);
+        let dom = DominatorTree::compute(main, &cfg);
+        assert!(
+            !analyze_loops(main, &cfg, &dom).is_empty(),
+            "unsafe modular reduction was folded: {main:#?}"
+        );
+    }
+
+    #[test]
+    fn scalar_modular_sum_reduction_accepts_runtime_bound_and_io_shell() {
+        let src = r#"
+            from sys import arg_at;
+            let limit = int(arg_at(1));
+            let checksum = 0;
+            for index in range(limit) run {
+                checksum = checksum + (index % 29) + 2;
+            }
+            print(checksum);
+        "#;
+
+        let (mir, _) = optimize_source(src, OptLevel::O2);
+        let main = main_function(&mir);
+        let cfg = analyze_control_flow(main);
+        let dom = DominatorTree::compute(main, &cfg);
+        assert!(
+            analyze_loops(main, &cfg, &dom).is_empty(),
+            "runtime-bound modular reduction did not fold: {main:#?}"
+        );
     }
 
     #[test]

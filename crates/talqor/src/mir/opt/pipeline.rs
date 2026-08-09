@@ -19,6 +19,7 @@ use super::compact_locals::CompactLocalsPass;
 use super::const_prop::LocalConstCopyPropPass;
 use super::container_v15::{
     BorrowedSliceLoopPass, ListFusedElementLoadPass, ListPipelineFusionPass, ListReservedPushPass,
+    TypedI64BufferPass,
 };
 use super::dce::DeadAssignElimPass;
 use super::effect::{classify_runtime_call, RuntimeEffect};
@@ -26,12 +27,16 @@ use super::escape_v2::analyze_escape_v2;
 use super::fusion::ListDirectIterationPass;
 use super::inline::InlineSmallLeafPass;
 use super::intrinsic::{
-    is_intrinsic_runtime_call, MirRuntimeIntrinsic, RuntimeIntrinsicRecognitionPass,
+    is_intrinsic_runtime_call, DiagnosticMarkerLoweringPass, MirRuntimeIntrinsic,
+    RuntimeIntrinsicRecognitionPass,
 };
 use super::json_v15::JsonLiteralSpecializationPass;
-use super::miss::{analyze_optimization_records, OptimizationOutcome};
+use super::literal_pool::LiteralPoolPass;
+use super::miss::{
+    analyze_optimization_records, records_for_diagnostic_marker, OptimizationOutcome,
+};
 use super::ownership::analyze_ownership;
-use super::pass::{MirPass, OptLevel, OptimizeOptions, PassContext};
+use super::pass::{CompileTimeDiagnostic, MirPass, OptLevel, OptimizeOptions, PassContext};
 use super::scalar_loop::ScalarSsaOptimizationPass;
 use super::shape::analyze_shapes;
 use super::specialize::ArgSpecializationPass;
@@ -258,6 +263,9 @@ pub fn optimize_module(
 
     if options.verify_module {
         verify_module(module)?;
+        if options.opt_level == OptLevel::O2 {
+            verify_persistent_ir(module)?;
+        }
     }
 
     if options.dump.after_optimization {
@@ -267,7 +275,8 @@ pub fn optimize_module(
         );
     }
 
-    let after_diagnostics = collect_diagnostics(module);
+    let mut after_diagnostics = collect_diagnostics(module);
+    merge_compile_time_diagnostics(&mut after_diagnostics, ctx.compile_time_diagnostics());
 
     Ok(OptimizationReport {
         opt_level: options.opt_level,
@@ -291,8 +300,10 @@ fn build_pipeline(level: OptLevel) -> Vec<Box<dyn MirPass>> {
             Box::<RuntimeIntrinsicRecognitionPass>::default(),
             Box::<BoundsCheckHoistingPass>::default(),
             Box::<AsyncShadowRewritePass>::default(),
+            Box::<DiagnosticMarkerLoweringPass>::default(),
             Box::<ArcCleanupPass>::default(),
             Box::<AsyncSpillNarrowingPass>::default(),
+            Box::<CfgSimplifyPass>::default(),
             Box::<CompactLocalsPass>::default(),
         ],
         OptLevel::O2 => vec![
@@ -305,8 +316,10 @@ fn build_pipeline(level: OptLevel) -> Vec<Box<dyn MirPass>> {
             Box::<ListDirectIterationPass>::default(),
             Box::<BoundsCheckHoistingPass>::default(),
             Box::<ListFusedElementLoadPass>::default(),
+            Box::<TypedI64BufferPass>::default(),
             Box::<BorrowedSliceLoopPass>::default(),
             Box::<ListPipelineFusionPass>::default(),
+            Box::<DiagnosticMarkerLoweringPass>::default(),
             Box::<ArgSpecializationPass>::default(),
             Box::<LocalConstCopyPropPass>::default(),
             Box::<DeadAssignElimPass>::default(),
@@ -316,23 +329,78 @@ fn build_pipeline(level: OptLevel) -> Vec<Box<dyn MirPass>> {
             Box::<DeadAssignElimPass>::default(),
             Box::<TextLenSpecializationPass>::default(),
             Box::<JsonLiteralSpecializationPass>::default(),
+            Box::<DiagnosticMarkerLoweringPass>::default(),
             Box::<ScalarSsaOptimizationPass>::default(),
             Box::<ScalarReplacementPass>::default(),
             Box::<BoundsCheckHoistingPass>::default(),
             Box::<ListFusedElementLoadPass>::default(),
+            Box::<TypedI64BufferPass>::default(),
             Box::<BorrowedSliceLoopPass>::default(),
             Box::<ListPipelineFusionPass>::default(),
+            Box::<DiagnosticMarkerLoweringPass>::default(),
             Box::<LocalConstCopyPropPass>::default(),
             Box::<DeadAssignElimPass>::default(),
             Box::<CfgSimplifyPass>::default(),
             Box::<AsyncShadowRewritePass>::default(),
+            Box::<DiagnosticMarkerLoweringPass>::default(),
             Box::<InlineSmallLeafPass>::default(),
             Box::<DeadAssignElimPass>::default(),
             Box::<CfgSimplifyPass>::default(),
+            // Async direct-entry unfolding exposes ordinary scalar loops only
+            // after the first SSA phase has already run.  Re-enter the scalar
+            // optimizer here so those newly synchronous hot paths receive the
+            // same loop reductions and value-numbering treatment.
+            Box::<ScalarSsaOptimizationPass>::default(),
+            Box::<LiteralPoolPass>::default(),
             Box::<ArcCleanupPass>::default(),
             Box::<AsyncSpillNarrowingPass>::default(),
+            Box::<CfgSimplifyPass>::default(),
             Box::<CompactLocalsPass>::default(),
         ],
+    }
+}
+
+/// Keep the persistent typed IRs on the production O2 path even while native
+/// code generation is migrated operation-by-operation.  This turns their
+/// structural and proof verifiers into a hard compiler gate instead of
+/// allowing the new representations to drift as test-only scaffolding.
+fn verify_persistent_ir(module: &MirModule) -> Result<(), String> {
+    for function in &module.functions {
+        let mid = crate::mir::mid::MidFunction::from_mir(function)
+            .map_err(|error| format!("MidMIR lowering '{}': {}", function.name, error))?;
+        mid.verify()
+            .map_err(|error| format!("MidMIR verification '{}': {}", function.name, error))?;
+        let low = crate::mir::low::LowFunction::from_mid(&mid)
+            .map_err(|error| format!("LowMIR lowering '{}': {}", function.name, error))?;
+        low.verify()
+            .map_err(|error| format!("LowMIR verification '{}': {}", function.name, error))?;
+    }
+    Ok(())
+}
+
+fn merge_compile_time_diagnostics(
+    diagnostics: &mut ModuleDiagnostics,
+    events: &[CompileTimeDiagnostic],
+) {
+    for event in events {
+        let Some(function) = diagnostics
+            .functions
+            .iter_mut()
+            .find(|stats| stats.name == event.function)
+        else {
+            continue;
+        };
+        for record in records_for_diagnostic_marker(&event.marker, event.block, event.local) {
+            function.optimization_candidates += 1;
+            function.optimization_hits += 1;
+            function.optimization_records.push(record.diagnostic());
+            *function
+                .optimization_records_by_candidate
+                .entry(record.candidate.label().to_string())
+                .or_insert(0) += 1;
+            diagnostics.totals.optimization_candidates += 1;
+            diagnostics.totals.optimization_hits += 1;
+        }
     }
 }
 
@@ -772,6 +840,7 @@ fn backend_fast_path_shape(func: &str) -> Option<BackendFastPathShape> {
             Some(BackendFastPathShape::LenLoad)
         }
         "talqor_intrinsic_vector_get_unchecked_guarded"
+        | "talqor_intrinsic_vector_load_unchecked"
         | "talqor_intrinsic_list_get_data_fused_i64" => Some(BackendFastPathShape::GuardedLoad),
         "talqor_intrinsic_string_builder_finish" => Some(BackendFastPathShape::Identity),
         _ => None,
@@ -931,6 +1000,7 @@ fn render_rvalue(rvalue: &MirRValue) -> String {
             )
         }
         MirRValue::StringLit(text) => format!("string_lit {:?}", text),
+        MirRValue::ImmortalStringLit(text) => format!("immortal_string_lit {:?}", text),
         MirRValue::StringBuilderAppendLiteral { builder, text } => format!(
             "intrinsic string_builder_append_literal({}, {:?}) -> String",
             render_operand(builder),
@@ -985,5 +1055,74 @@ fn render_operand(operand: &MirOperand) -> String {
         MirOperand::ConstInt(value) => value.to_string(),
         MirOperand::ConstFloat(value) => value.to_string(),
         MirOperand::ConstBool(value) => value.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use crate::hir::TyKind;
+    use crate::mir::{MirBlock, MirFuncSig, MirFunction, MirLocal};
+
+    use super::*;
+
+    #[test]
+    fn optimized_module_reports_marker_hits_without_executable_calls() {
+        let marker = MirRuntimeIntrinsic::TaskElisionHit;
+        let mut module = MirModule {
+            externs: vec![],
+            functions: vec![MirFunction {
+                name: "main".to_string(),
+                sig: MirFuncSig {
+                    params: vec![],
+                    return_ty: TyKind::Void,
+                },
+                locals: vec![MirLocal {
+                    id: 0,
+                    name: "hit".to_string(),
+                    ty: TyKind::Int64,
+                }],
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![MirStmt::Assign(
+                        0,
+                        MirRValue::RuntimeCall {
+                            func: marker.runtime_name().to_string(),
+                            args: vec![MirOperand::ConstInt(0)],
+                            arg_types: marker.arg_types().to_vec(),
+                            ret_ty: marker.ret_ty(),
+                        },
+                    )],
+                    terminator: Some(MirTerminator::ReturnVoid),
+                }],
+                is_closure_body: false,
+                is_async_resume: false,
+                moved_locals: HashSet::new(),
+            }],
+        };
+
+        let report = optimize_module(&mut module, OptimizeOptions::new(OptLevel::O1)).unwrap();
+
+        assert!(module.functions.iter().all(|function| function
+            .blocks
+            .iter()
+            .flat_map(|block| &block.stmts)
+            .all(|stmt| !matches!(
+                stmt,
+                MirStmt::Assign(_, MirRValue::RuntimeCall { func, .. })
+                    if MirRuntimeIntrinsic::from_runtime_name(func)
+                        .is_some_and(MirRuntimeIntrinsic::is_diagnostic_marker)
+            ))));
+        let stats = &report.after_diagnostics.functions[0];
+        assert_eq!(stats.runtime_calls, 0);
+        assert_eq!(stats.optimization_hits, 1);
+        assert_eq!(
+            stats
+                .optimization_records_by_candidate
+                .get("async_ready_rewrite"),
+            Some(&1)
+        );
+        assert_eq!(report.after.optimization_hits, 1);
     }
 }

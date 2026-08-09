@@ -7,8 +7,8 @@ Talqor is a native compiled high-level language implemented in Rust.
 This repository contains the Talqor compiler, runtime, CLI, language tooling,
 embedded standard library, package workflow, self-hostable registry, and the
 first Talqor-native scientific package layer. The current line is Talqor
-v1.2: v1 core language + 1.1 ecosystem foundation + a focused CPU
-optimization pass for numeric workloads.
+v1.7, focused on persistent typed MIR/LowMIR optimization, ownership-aware
+runtime values, async fast paths, and LLVM ThinLTO performance.
 
 ## Project Status
 
@@ -25,9 +25,10 @@ Talqor is still early-stage software. Surface syntax, runtime details, package
 APIs, and tooling ergonomics will continue to evolve, but the repository is
 organized around explicit specs, ADRs, and a real compiler/runtime boundary.
 
-## What v1.2 Adds
+## What v1.7 Adds
 
-Talqor v1.2 is a performance release focused on CPU-heavy numeric code.
+Talqor v1.7 is a performance release focused on GCC -O2-class native code
+across scalar, vector, string, container, service, and async workloads.
 
 Main optimization tracks:
 

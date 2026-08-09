@@ -6,7 +6,10 @@ use crate::mir::{
     MirRValue, MirStmt, MirTerminator,
 };
 
-use super::async_ready::{analyze_async_readiness, AsyncReadinessClass};
+use super::async_ready::{
+    analyze_async_readiness, timer_call_is_proven_ready_in_function, AsyncReadinessClass,
+};
+use super::async_spill::verify_async_frame_layout;
 use super::intrinsic::MirRuntimeIntrinsic;
 use super::pass::{MirPass, PassContext, PassResult};
 use super::text_len::{length_statements, LenPiece};
@@ -18,6 +21,7 @@ pub struct AsyncShadowRewritePass;
 struct ShadowInfo {
     name: String,
     ret_ty: TyKind,
+    function: MirFunction,
 }
 
 #[derive(Debug, Clone)]
@@ -29,6 +33,7 @@ struct LenShadowInfo {
 enum SlotKind {
     I64,
     F64,
+    Ptr,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -90,6 +95,7 @@ impl MirPass for AsyncShadowRewritePass {
                     ShadowInfo {
                         name: shadow.name.clone(),
                         ret_ty: shadow.sig.return_ty,
+                        function: shadow.clone(),
                     },
                 );
                 known_shadow_names.insert(shadow.name.clone());
@@ -137,15 +143,17 @@ fn build_sync_shadow(
         return None;
     }
     let readiness = analyze_async_readiness(resume);
-    match readiness.class {
-        AsyncReadinessClass::ReadyImmediatePure => {
+    let result = match readiness.class {
+        AsyncReadinessClass::ReadyImmediatePure
+        | AsyncReadinessClass::ReadyImmediateSideEffectful => {
             build_ready_immediate_shadow(constructor, resume, shadow_name)
         }
         AsyncReadinessClass::SingleAwaitLinear | AsyncReadinessClass::MultiAwaitLinear => {
             build_linear_await_shadow(constructor, resume, shadow_name, shadow_map)
         }
         _ => None,
-    }
+    };
+    result
 }
 
 fn build_string_len_shadow_templates(
@@ -339,6 +347,10 @@ fn build_linear_await_shadow(
     shadow_name: &str,
     shadow_map: &HashMap<String, ShadowInfo>,
 ) -> Option<MirFunction> {
+    // The scalar task-frame ABI cannot preserve owned pointer values across a
+    // scheduler return. Refuse direct promotion until such values have an
+    // ownership-aware frame representation.
+    verify_async_frame_layout(resume).ok()?;
     let mut slot_values = constructor_slot_values(constructor)?;
     let await_sites = linear_await_sites(resume)?;
     let (mut locals, local_map) = shadow_locals(constructor, resume);
@@ -358,6 +370,13 @@ fn build_linear_await_shadow(
             let MirStmt::Assign(dst, rvalue) = stmt;
             match rvalue {
                 MirRValue::RuntimeCall { func, args, .. } => {
+                    if timer_call_is_proven_ready_in_function(resume, func, args) {
+                        // `timer_sleep(ms <= 0)` is semantically an already
+                        // ready task.  Represent its no-value result directly;
+                        // the surrounding await bookkeeping is consumed below.
+                        task_results.insert(*dst, MirOperand::ConstInt(0));
+                        continue;
+                    }
                     if let Some(slot) = task_get_local_slot(func, args) {
                         let value = slot_values.get(&slot)?.clone();
                         env.insert(*dst, value);
@@ -930,6 +949,7 @@ fn remap_rvalue(
             remap_operand(right, local_map, replacements)?,
         )),
         MirRValue::StringLit(text) => Some(MirRValue::StringLit(text.clone())),
+        MirRValue::ImmortalStringLit(text) => Some(MirRValue::ImmortalStringLit(text.clone())),
         MirRValue::StringBuilderAppendLiteral { builder, text } => {
             Some(MirRValue::StringBuilderAppendLiteral {
                 builder: remap_operand(builder, local_map, replacements)?,
@@ -1043,6 +1063,7 @@ fn remap_linear_rvalue(
             remap_linear_operand(right, local_map, env)?,
         )),
         MirRValue::StringLit(text) => Some(MirRValue::StringLit(text.clone())),
+        MirRValue::ImmortalStringLit(text) => Some(MirRValue::ImmortalStringLit(text.clone())),
         MirRValue::StringBuilderAppendLiteral { builder, text } => {
             Some(MirRValue::StringBuilderAppendLiteral {
                 builder: remap_linear_operand(builder, local_map, env)?,
@@ -1428,19 +1449,113 @@ fn match_ready_run_task(
             ret_ty: MirRuntimeIntrinsic::TaskElisionHit.ret_ty(),
         },
     );
-    let call = MirStmt::Assign(
-        *result_dst,
-        MirRValue::Call {
-            func: shadow.name.clone(),
-            args: args.clone(),
-            ret_ty: shadow.ret_ty,
-        },
-    );
+    let mut rewritten = vec![marker];
+    if let Some((mut direct, value)) = instantiate_direct_shadow(func, shadow, args, shadow_map, 0)
+    {
+        rewritten.append(&mut direct);
+        rewritten.push(MirStmt::Assign(*result_dst, MirRValue::Use(value)));
+    } else {
+        rewritten.push(MirStmt::Assign(
+            *result_dst,
+            MirRValue::Call {
+                func: shadow.name.clone(),
+                args: args.clone(),
+                ret_ty: shadow.ret_ty,
+            },
+        ));
+    }
 
     Some(RunTaskRewrite {
-        stmts: vec![marker, call],
+        stmts: rewritten,
         next_idx: get_idx + 1,
     })
+}
+
+/// Instantiate a proven-ready scalar shadow directly into its caller.  The
+/// provenance is the shadow map produced by readiness analysis, not a naming
+/// convention. Restricting this path to pointer-free single-entry functions
+/// keeps ownership and exceptional control flow on the ordinary call path.
+fn instantiate_direct_shadow(
+    caller: &mut MirFunction,
+    shadow: &ShadowInfo,
+    args: &[MirOperand],
+    shadow_map: &HashMap<String, ShadowInfo>,
+    depth: usize,
+) -> Option<(Vec<MirStmt>, MirOperand)> {
+    if depth > 16
+        || shadow.function.blocks.len() != 1
+        || args.len() != shadow.function.sig.params.len()
+        || shadow.function.sig.return_ty.is_pointer()
+        || shadow.function.sig.params.iter().any(|ty| ty.is_pointer())
+        || block_assigns_pointer(&shadow.function)
+    {
+        return None;
+    }
+    let block = shadow.function.blocks.first()?;
+    let MirTerminator::Return(return_value) = block.terminator.as_ref()? else {
+        return None;
+    };
+
+    let mut env = HashMap::<LocalId, MirOperand>::new();
+    for (index, arg) in args.iter().enumerate() {
+        env.insert(index as LocalId, arg.clone());
+    }
+    let mut local_map = HashMap::<LocalId, LocalId>::new();
+    for local in shadow
+        .function
+        .locals
+        .iter()
+        .skip(shadow.function.sig.params.len())
+    {
+        local_map.insert(local.id, add_local(caller, "__async_direct", local.ty));
+    }
+
+    let mut output = Vec::new();
+    for stmt in &block.stmts {
+        let MirStmt::Assign(dst, rvalue) = stmt;
+        if matches!(
+            rvalue,
+            MirRValue::RuntimeCall { func, .. }
+                if func == MirRuntimeIntrinsic::TaskElisionHit.runtime_name()
+        ) {
+            continue;
+        }
+        if let MirRValue::Call {
+            func: callee,
+            args: nested_args,
+            ..
+        } = rvalue
+        {
+            let nested = shadow_map.values().find(|info| info.name == *callee)?;
+            let nested_args = remap_linear_operands(nested_args, &local_map, &env)?;
+            let (mut nested_stmts, value) =
+                instantiate_direct_shadow(caller, nested, &nested_args, shadow_map, depth + 1)?;
+            output.append(&mut nested_stmts);
+            env.insert(*dst, value);
+            continue;
+        }
+
+        let target = *local_map.get(dst)?;
+        let remapped = remap_linear_rvalue(rvalue, &local_map, &env)?;
+        output.push(MirStmt::Assign(target, remapped));
+        env.insert(*dst, MirOperand::Local(target));
+    }
+    let value = remap_linear_operand(return_value, &local_map, &env)?;
+    Some((output, value))
+}
+
+fn block_assigns_pointer(function: &MirFunction) -> bool {
+    function
+        .blocks
+        .iter()
+        .flat_map(|block| &block.stmts)
+        .any(|stmt| {
+            let MirStmt::Assign(dst, _) = stmt;
+            function
+                .locals
+                .get(*dst as usize)
+                .is_some_and(|local| local.ty.is_pointer())
+        })
 }
 
 fn add_local(func: &mut MirFunction, prefix: &str, ty: TyKind) -> LocalId {
@@ -1498,7 +1613,7 @@ fn collect_rvalue_uses(rvalue: &MirRValue, counts: &mut HashMap<LocalId, usize>)
         MirRValue::StringBuilderAppendLiteral { builder, .. } => {
             collect_operand_use(builder, counts);
         }
-        MirRValue::FuncAddr(_) | MirRValue::StringLit(_) => {}
+        MirRValue::FuncAddr(_) | MirRValue::StringLit(_) | MirRValue::ImmortalStringLit(_) => {}
     }
 }
 
@@ -1521,6 +1636,7 @@ fn task_get_local_slot(func: &str, args: &[MirOperand]) -> Option<SlotKey> {
     let kind = match func {
         "talqor_task_get_local_i64" => SlotKind::I64,
         "talqor_task_get_local_f64" => SlotKind::F64,
+        "talqor_task_get_local_ptr" => SlotKind::Ptr,
         _ => return None,
     };
     let [_, MirOperand::ConstInt(index)] = args else {
@@ -1539,6 +1655,12 @@ fn task_set_local_value<'a>(
     let kind = match func {
         "talqor_task_set_local_i64" => SlotKind::I64,
         "talqor_task_set_local_f64" => SlotKind::F64,
+        "talqor_task_set_local_ptr" => {
+            let [_, MirOperand::ConstInt(index), MirOperand::ConstInt(_tag), value] = args else {
+                return None;
+            };
+            return Some((SlotKind::Ptr, *index, value));
+        }
         _ => return None,
     };
     let [_, MirOperand::ConstInt(index), value] = args else {
@@ -1553,10 +1675,10 @@ fn task_set_result_value<'a>(
 ) -> Option<(TyKind, &'a MirOperand)> {
     match func {
         "talqor_task_set_result_i64" => {
-            let [_, _, value] = args else {
+            let [_, MirOperand::ConstInt(tag), value] = args else {
                 return None;
             };
-            Some((TyKind::Int64, value))
+            Some((task_result_type_from_tag(*tag)?, value))
         }
         "talqor_task_set_result_f64" => {
             let [_, value] = args else {
@@ -1667,5 +1789,337 @@ mod tests {
         assert!(!runtime_calls.contains(&"talqor_task_run"));
         assert!(!runtime_calls.contains(&"talqor_task_get_result_i64"));
         assert!(!runtime_calls.contains(&"talqor_len"));
+    }
+
+    #[test]
+    fn rewrites_side_effectful_immediate_task_without_debug_name_assumptions() {
+        let src = r#"
+            async def func announce(x: Number.int32) -> Number.int32 {
+                print(x);
+                return x + 1;
+            }
+
+            let total = run_task(announce(41));
+            print(total);
+        "#;
+        let mut mir = source_to_mir(src);
+        for func in &mut mir.functions {
+            for local in &mut func.locals {
+                local.name = format!("renamed_{}", local.id);
+            }
+        }
+
+        optimize_module(&mut mir, OptimizeOptions::new(OptLevel::O2)).expect("optimization failed");
+        verify_module(&mir).expect("invalid optimized MIR");
+
+        assert!(mir
+            .functions
+            .iter()
+            .any(|func| func.name == "announce__sync_shadow"));
+        let main = mir
+            .functions
+            .iter()
+            .find(|func| func.name == "__talqor_main")
+            .expect("missing main");
+        assert!(!main
+            .blocks
+            .iter()
+            .flat_map(|block| &block.stmts)
+            .any(|stmt| matches!(
+                stmt,
+                MirStmt::Assign(_, MirRValue::RuntimeCall { func, .. })
+                    if func == "talqor_task_run"
+            )));
+    }
+
+    #[test]
+    fn promotes_shadow_when_owned_pointer_is_live_across_await() {
+        let src = r#"
+            async def func leaf(x: Number.int32) -> Number.int32 {
+                return x + 1;
+            }
+
+            async def func keep_text(text: Character.string) -> Number.int32 {
+                let value = await leaf(4);
+                return value + len(text);
+            }
+
+            let total = run_task(keep_text("abc"));
+            print(total);
+        "#;
+        let mut mir = source_to_mir(src);
+        optimize_module(&mut mir, OptimizeOptions::new(OptLevel::O2)).expect("optimization failed");
+        verify_module(&mir).expect("invalid optimized MIR");
+
+        assert!(mir
+            .functions
+            .iter()
+            .any(|func| func.name == "keep_text__sync_shadow"));
+        let main = mir
+            .functions
+            .iter()
+            .find(|func| func.name == "__talqor_main")
+            .expect("missing main");
+        assert!(!main
+            .blocks
+            .iter()
+            .flat_map(|block| &block.stmts)
+            .any(|stmt| matches!(
+                stmt,
+                MirStmt::Assign(_, MirRValue::RuntimeCall { func, .. })
+                    if func == "talqor_task_run"
+            )));
+    }
+
+    #[test]
+    fn promotes_list_pointer_across_nested_ready_awaits() {
+        let src = r#"
+            async def func leaf(x: Number.int32) -> Number.int32 {
+                return x + 1;
+            }
+
+            async def func keep_list(items: Dataset.list) -> Number.int32 {
+                let first = await leaf(1);
+                let second = await leaf(first);
+                return second + len(items);
+            }
+
+            let total = run_task(keep_list([1, 2, 3]));
+            print(total);
+        "#;
+        let mut mir = source_to_mir(src);
+        let frame = verify_async_frame_layout(
+            mir.functions
+                .iter()
+                .find(|func| func.name == "keep_list__resume")
+                .expect("missing keep_list resume"),
+        );
+        assert!(
+            frame.is_ok(),
+            "{frame:?}; locals={:?}",
+            mir.functions
+                .iter()
+                .find(|func| func.name == "keep_list__resume")
+                .map(|func| &func.locals)
+        );
+        optimize_module(&mut mir, OptimizeOptions::new(OptLevel::O2)).expect("optimization failed");
+        verify_module(&mir).expect("invalid optimized MIR");
+
+        assert!(mir
+            .functions
+            .iter()
+            .any(|func| func.name == "keep_list__sync_shadow"));
+        let main = mir
+            .functions
+            .iter()
+            .find(|func| func.name == "__talqor_main")
+            .expect("missing main");
+        assert!(!main
+            .blocks
+            .iter()
+            .flat_map(|block| &block.stmts)
+            .any(|stmt| matches!(
+                stmt,
+                MirStmt::Assign(_, MirRValue::RuntimeCall { func, .. })
+                    if func == "talqor_task_run"
+            )));
+    }
+
+    #[test]
+    fn preserves_host_dependent_pending_task_runtime() {
+        let src = r#"
+            async def func delayed() -> Number.int32 {
+                let ignored = await timer_sleep(1);
+                return 7;
+            }
+
+            let total = run_task(delayed());
+            print(total);
+        "#;
+        let mut mir = source_to_mir(src);
+        optimize_module(&mut mir, OptimizeOptions::new(OptLevel::O2)).expect("optimization failed");
+        verify_module(&mir).expect("invalid optimized MIR");
+
+        assert!(!mir
+            .functions
+            .iter()
+            .any(|func| func.name == "delayed__sync_shadow"));
+        let main = mir
+            .functions
+            .iter()
+            .find(|func| func.name == "__talqor_main")
+            .expect("missing main");
+        assert!(main
+            .blocks
+            .iter()
+            .flat_map(|block| &block.stmts)
+            .any(|stmt| matches!(
+                stmt,
+                MirStmt::Assign(_, MirRValue::RuntimeCall { func, .. })
+                    if func == "talqor_task_run"
+            )));
+    }
+
+    #[test]
+    fn eliminates_non_positive_timer_tasks_but_preserves_positive_and_dynamic_timers() {
+        let src = r#"
+            async def func negative() -> Number.int32 {
+                let ignored = await timer_sleep(-1);
+                return 7;
+            }
+
+            async def func zero() -> Number.int32 {
+                let delay = 1 - 1;
+                let ignored = await timer_sleep(delay);
+                return 8;
+            }
+
+            async def func positive() -> Number.int32 {
+                let ignored = await timer_sleep(1);
+                return 9;
+            }
+
+            async def func dynamic(delay: Number.int32) -> Number.int32 {
+                let ignored = await timer_sleep(delay);
+                return 10;
+            }
+
+            print(run_task(negative()));
+            print(run_task(zero()));
+            print(run_task(positive()));
+            print(run_task(dynamic(0)));
+        "#;
+        let mut mir = source_to_mir(src);
+        for func in &mut mir.functions {
+            for local in &mut func.locals {
+                local.name = format!("opaque_{}", local.id);
+            }
+        }
+        let zero_readiness = analyze_async_readiness(
+            mir.functions
+                .iter()
+                .find(|func| func.name == "zero__resume")
+                .expect("missing zero resume"),
+        );
+        assert_eq!(
+            zero_readiness.class,
+            AsyncReadinessClass::SingleAwaitLinear,
+            "{}",
+            zero_readiness.reason
+        );
+        optimize_module(&mut mir, OptimizeOptions::new(OptLevel::O2)).expect("optimization failed");
+        verify_module(&mir).expect("invalid optimized MIR");
+
+        assert!(mir
+            .functions
+            .iter()
+            .any(|func| func.name == "negative__sync_shadow"));
+        assert!(mir
+            .functions
+            .iter()
+            .any(|func| func.name == "zero__sync_shadow"));
+        assert!(!mir
+            .functions
+            .iter()
+            .any(|func| func.name == "positive__sync_shadow"));
+        assert!(!mir
+            .functions
+            .iter()
+            .any(|func| func.name == "dynamic__sync_shadow"));
+
+        let main = mir
+            .functions
+            .iter()
+            .find(|func| func.name == "__talqor_main")
+            .expect("missing main");
+        let run_calls = main
+            .blocks
+            .iter()
+            .flat_map(|block| &block.stmts)
+            .filter(|stmt| {
+                matches!(
+                    stmt,
+                    MirStmt::Assign(_, MirRValue::RuntimeCall { func, .. })
+                        if func == "talqor_task_run"
+                )
+            })
+            .count();
+        assert_eq!(run_calls, 2);
+    }
+
+    #[test]
+    fn eliminates_nested_immediate_timer_awaits() {
+        let src = r#"
+            async def func nested() -> Number.int32 {
+                let a = await timer_sleep(0);
+                let b = await timer_sleep(-2);
+                return 42;
+            }
+
+            print(run_task(nested()));
+        "#;
+        let mut mir = source_to_mir(src);
+        optimize_module(&mut mir, OptimizeOptions::new(OptLevel::O2)).expect("optimization failed");
+        verify_module(&mir).expect("invalid optimized MIR");
+
+        assert!(mir
+            .functions
+            .iter()
+            .any(|func| func.name == "nested__sync_shadow"));
+        let main = mir
+            .functions
+            .iter()
+            .find(|func| func.name == "__talqor_main")
+            .expect("missing main");
+        assert!(!main
+            .blocks
+            .iter()
+            .flat_map(|block| &block.stmts)
+            .any(|stmt| matches!(
+                stmt,
+                MirStmt::Assign(_, MirRValue::RuntimeCall { func, .. })
+                    if func.starts_with("talqor_task_") || func.starts_with("talqor_timer_")
+            )));
+        let calls = main
+            .blocks
+            .iter()
+            .flat_map(|block| &block.stmts)
+            .filter_map(|stmt| match stmt {
+                MirStmt::Assign(_, MirRValue::Call { func, .. }) => Some(func.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            calls.is_empty(),
+            "direct calls survived: {calls:?}; shadow={:#?}",
+            mir.functions
+                .iter()
+                .find(|func| func.name == "nested__sync_shadow")
+        );
+    }
+}
+
+/// The task result ABI stores every non-f64 value in an i64-sized slot, but
+/// the adjacent runtime tag preserves its semantic type.  Sync shadows must
+/// recover that type instead of treating pointer handles and booleans as
+/// source-level integers.
+fn task_result_type_from_tag(tag: i64) -> Option<TyKind> {
+    match tag {
+        crate::runtime::TAG_INT => Some(TyKind::Int64),
+        crate::runtime::TAG_FLOAT => Some(TyKind::Float64),
+        crate::runtime::TAG_BOOL => Some(TyKind::Bool),
+        crate::runtime::TAG_STRING => Some(TyKind::String),
+        crate::runtime::TAG_NONE => Some(TyKind::None),
+        crate::runtime::TAG_OBJECT => Some(TyKind::Object),
+        crate::runtime::TAG_LIST => Some(TyKind::List),
+        crate::runtime::TAG_TUPLE => Some(TyKind::Tuple),
+        crate::runtime::TAG_DICT => Some(TyKind::Dict),
+        crate::runtime::TAG_VECTOR => Some(TyKind::Vector),
+        crate::runtime::TAG_CLOSURE => Some(TyKind::Closure),
+        crate::runtime::TAG_ITERATOR => Some(TyKind::Iterator),
+        crate::runtime::TAG_TASK => Some(TyKind::Task),
+        crate::runtime::TAG_PYOBJECT => Some(TyKind::PyObject),
+        crate::runtime::TAG_TENSOR => Some(TyKind::Tensor),
+        _ => None,
     }
 }

@@ -1,4 +1,16 @@
-use crate::mir::MirModule;
+use crate::mir::{BlockId, LocalId, MirModule};
+
+/// A diagnostic-only intrinsic that was consumed during MIR optimization.
+///
+/// These records deliberately live in the pass context rather than the MIR so
+/// code generation can never turn optimization telemetry into hot-path work.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompileTimeDiagnostic {
+    pub function: String,
+    pub marker: String,
+    pub block: BlockId,
+    pub local: Option<LocalId>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OptLevel {
@@ -106,7 +118,7 @@ impl PassResult {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct PassContext {
     pub opt_level: OptLevel,
     pub enable_scalar_ssa: bool,
@@ -117,6 +129,7 @@ pub struct PassContext {
     pub enable_bounds: bool,
     pub enable_container_fusion: bool,
     pub enable_string_builder: bool,
+    compile_time_diagnostics: Vec<CompileTimeDiagnostic>,
 }
 
 impl PassContext {
@@ -131,6 +144,7 @@ impl PassContext {
             enable_bounds: true,
             enable_container_fusion: true,
             enable_string_builder: true,
+            compile_time_diagnostics: Vec::new(),
         }
     }
 
@@ -172,6 +186,16 @@ impl PassContext {
     pub const fn with_string_builder(mut self, enable_string_builder: bool) -> Self {
         self.enable_string_builder = enable_string_builder;
         self
+    }
+
+    pub fn record_compile_time_diagnostic(&mut self, diagnostic: CompileTimeDiagnostic) {
+        if !self.compile_time_diagnostics.contains(&diagnostic) {
+            self.compile_time_diagnostics.push(diagnostic);
+        }
+    }
+
+    pub fn compile_time_diagnostics(&self) -> &[CompileTimeDiagnostic] {
+        &self.compile_time_diagnostics
     }
 }
 

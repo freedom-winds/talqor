@@ -186,13 +186,17 @@ pub fn analyze_optimization_records(func: &MirFunction) -> Vec<OptimizationRecor
                     ));
                 }
                 MirRValue::RuntimeCall { func, .. }
-                    if func == "talqor_intrinsic_vector_get_unchecked_guarded" =>
+                    if matches!(
+                        func.as_str(),
+                        "talqor_intrinsic_vector_get_unchecked_guarded"
+                            | "talqor_intrinsic_vector_load_unchecked"
+                    ) =>
                 {
                     records.push(hit(
                         OptimizationCandidateKind::VectorBoundsFastPath,
                         block.id,
                         Some(*dst),
-                        "vector get lowered to guarded fast-path intrinsic",
+                        "vector get lowered to backend fast-path intrinsic",
                     ));
                 }
                 MirRValue::RuntimeCall { func, .. }
@@ -342,6 +346,49 @@ pub fn analyze_optimization_records(func: &MirFunction) -> Vec<OptimizationRecor
         }
     }
     records
+}
+
+pub fn records_for_diagnostic_marker(
+    marker: &str,
+    block: BlockId,
+    local: Option<LocalId>,
+) -> Vec<OptimizationRecord> {
+    match marker {
+        "talqor_intrinsic_vector_borrowed_slice_hit"
+        | "talqor_intrinsic_list_borrowed_slice_hit" => vec![hit(
+            OptimizationCandidateKind::BorrowedSliceLoop,
+            block,
+            local,
+            "read-only loop recorded a borrowed slice region",
+        )],
+        "talqor_intrinsic_list_pipeline_fusion_hit" => vec![
+            hit(
+                OptimizationCandidateKind::ListPipelineFusion,
+                block,
+                local,
+                "local list pipeline fused into producer loop",
+            ),
+            hit(
+                OptimizationCandidateKind::TypedLocalContainer,
+                block,
+                local,
+                "homogeneous i64 pipeline consumed before materialization",
+            ),
+        ],
+        "talqor_intrinsic_task_elision_hit" => vec![hit(
+            OptimizationCandidateKind::AsyncReadyRewrite,
+            block,
+            local,
+            "ready async task executed through sync shadow clone",
+        )],
+        "talqor_intrinsic_json_literal_specialization_hit" => vec![hit(
+            OptimizationCandidateKind::JsonLiteralSpecialization,
+            block,
+            local,
+            "constant JSON object literal specialized without runtime parse/dump",
+        )],
+        _ => Vec::new(),
+    }
 }
 
 fn hit(

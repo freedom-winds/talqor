@@ -94,7 +94,7 @@ mod tests {
 
     #[test]
     fn normalizes_pointer_kinds_without_changing_c_abi_width() {
-        let sig = intrinsic_signature(MirRuntimeIntrinsic::VectorGetUncheckedGuarded);
+        let sig = intrinsic_signature(MirRuntimeIntrinsic::VectorLoadUnchecked);
         assert_eq!(
             sig.args,
             vec![RuntimeArgKind::VectorPtr, RuntimeArgKind::RawI64]

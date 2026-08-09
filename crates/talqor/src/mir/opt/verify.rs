@@ -178,7 +178,9 @@ fn verify_rvalue(
             verify_operand(func, block_id, closure)?;
             verify_operands(func, block_id, args)
         }
-        MirRValue::FuncAddr(_) | MirRValue::StringLit(_) => Ok(()),
+        MirRValue::FuncAddr(_) | MirRValue::StringLit(_) | MirRValue::ImmortalStringLit(_) => {
+            Ok(())
+        }
     }
 }
 
@@ -284,5 +286,31 @@ mod tests {
         }]);
         let error = verify_function(&func).unwrap_err();
         assert!(error.contains("invalid local 9"));
+    }
+
+    #[test]
+    fn verifier_accepts_unchecked_vector_load_runtime_abi() {
+        let intrinsic = MirRuntimeIntrinsic::VectorLoadUnchecked;
+        let mut func = test_function(vec![MirBlock {
+            id: 0,
+            stmts: vec![MirStmt::Assign(
+                0,
+                MirRValue::RuntimeCall {
+                    func: intrinsic.runtime_name().to_string(),
+                    args: vec![MirOperand::Local(1), MirOperand::ConstInt(0)],
+                    arg_types: intrinsic.arg_types().to_vec(),
+                    ret_ty: intrinsic.ret_ty(),
+                },
+            )],
+            terminator: Some(MirTerminator::ReturnVoid),
+        }]);
+        func.locals.push(MirLocal {
+            id: 1,
+            name: "vector".to_string(),
+            ty: TyKind::Vector,
+        });
+        func.locals[0].ty = TyKind::Float64;
+
+        assert_eq!(verify_function(&func), Ok(()));
     }
 }
