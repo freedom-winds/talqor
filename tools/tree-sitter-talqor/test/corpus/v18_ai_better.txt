@@ -1,0 +1,445 @@
+==================
+short declarations and fields
+==================
+extern "C" fn sqrt(x: float) -> float
+
+struct Pair { a: int, b: float = 1.0 }
+
+class Node {
+  value: float
+  next: Node? = none
+  const tag = "v18"
+
+  fn _init(v: float) {
+    self.value = v
+  }
+
+  async fn scale(k: float) -> float {
+    return self.value * k
+  }
+}
+------------------
+(source_file
+  (extern_declaration
+    abi: (string_literal)
+    name: (identifier)
+    parameters: (parameter_list
+      (parameter
+        name: (identifier)
+        type: (type_reference
+          name: (qualified_name
+            (identifier)))))
+    return_type: (type_reference
+      name: (qualified_name
+        (identifier))))
+  (structure_declaration
+    name: (identifier)
+    body: (structure_body
+      (field_declaration
+        name: (identifier)
+        type: (type_reference
+          name: (qualified_name
+            (identifier))))
+      (field_declaration
+        name: (identifier)
+        type: (type_reference
+          name: (qualified_name
+            (identifier)))
+        value: (float_literal))))
+  (class_declaration
+    name: (identifier)
+    body: (class_body
+      (field_declaration
+        name: (identifier)
+        type: (type_reference
+          name: (qualified_name
+            (identifier))))
+      (field_declaration
+        name: (identifier)
+        type: (type_reference
+          name: (qualified_name
+            (identifier)))
+        value: (none_literal))
+      (field_declaration
+        name: (identifier)
+        value: (string_literal))
+      (method_declaration
+        name: (identifier)
+        parameters: (parameter_list
+          (parameter
+            name: (identifier)
+            type: (type_reference
+              name: (qualified_name
+                (identifier)))))
+        body: (block
+          (assignment_statement
+            target: (member_expression
+              object: (self_expression)
+              property: (identifier))
+            value: (identifier))))
+      (method_declaration
+        name: (identifier)
+        parameters: (parameter_list
+          (parameter
+            name: (identifier)
+            type: (type_reference
+              name: (qualified_name
+                (identifier)))))
+        return_type: (type_reference
+          name: (qualified_name
+            (identifier)))
+        body: (block
+          (return_statement
+            value: (binary_expression
+              left: (member_expression
+                object: (self_expression)
+                property: (identifier))
+              right: (identifier))))))))
+
+==================
+enums with discriminants and payloads
+==================
+enum DType {
+  Float32 = 0,
+  Float64 = 1,
+  Custom(list[float], Node?)
+}
+------------------
+(source_file
+  (enum_declaration
+    name: (identifier)
+    body: (enum_body
+      (enum_variant
+        name: (identifier)
+        value: (integer_literal))
+      (enum_variant
+        name: (identifier)
+        value: (integer_literal))
+      (enum_variant
+        name: (identifier)
+        payload: (type_reference
+          name: (qualified_name
+            (identifier))
+          type_argument: (type_reference
+            name: (qualified_name
+              (identifier))))
+        payload: (type_reference
+          name: (qualified_name
+            (identifier)))))))
+
+==================
+ranges list fill compound assign and control flow
+==================
+fn accumulate(n: int) -> list[float] {
+  let xs: list[float] = [0.0; n]
+  let total = 0.0
+  for i in 0..n {
+    xs[i] += (float)(i)
+    total += xs[i]
+  }
+  if total > 10.0 {
+    return xs
+  } else if total == 0.0 {
+    return []
+  } else {
+    while total < 1.0 {
+      total += 0.5
+    }
+  }
+  return xs
+}
+------------------
+(source_file
+  (function_declaration
+    name: (identifier)
+    parameters: (parameter_list
+      (parameter
+        name: (identifier)
+        type: (type_reference
+          name: (qualified_name
+            (identifier)))))
+    return_type: (type_reference
+      name: (qualified_name
+        (identifier))
+      type_argument: (type_reference
+        name: (qualified_name
+          (identifier))))
+    body: (block
+      (variable_declaration
+        name: (identifier)
+        type: (type_reference
+          name: (qualified_name
+            (identifier))
+          type_argument: (type_reference
+            name: (qualified_name
+              (identifier))))
+        value: (list_fill_expression
+          value: (float_literal)
+          count: (identifier)))
+      (variable_declaration
+        name: (identifier)
+        value: (float_literal))
+      (for_statement
+        variable: (identifier)
+        iterable: (range_expression
+          start: (integer_literal)
+          end: (identifier))
+        body: (block
+          (assignment_statement
+            target: (subscript_expression
+              object: (identifier)
+              index: (slice_or_index
+                (identifier)))
+            value: (cast_expression
+              type: (type_reference
+                name: (qualified_name
+                  (identifier)))
+              value: (identifier)))
+          (assignment_statement
+            target: (identifier)
+            value: (subscript_expression
+              object: (identifier)
+              index: (slice_or_index
+                (identifier))))))
+      (if_statement
+        condition: (binary_expression
+          left: (identifier)
+          right: (float_literal))
+        body: (block
+          (return_statement
+            value: (identifier)))
+        (elif_clause
+          condition: (binary_expression
+            left: (identifier)
+            right: (float_literal))
+          body: (block
+            (return_statement
+              value: (list_literal))))
+        (else_clause
+          body: (block
+            (while_statement
+              condition: (binary_expression
+                left: (identifier)
+                right: (float_literal))
+              body: (block
+                (assignment_statement
+                  target: (identifier)
+                  value: (float_literal)))))))
+      (return_statement
+        value: (identifier)))))
+
+==================
+vector and none qualified type names
+==================
+let v: vector = vector[1.0]
+let dv: Dataset.vector = (vector)(v)
+let z: Number.none = none
+------------------
+(source_file
+  (variable_declaration
+    name: (identifier)
+    type: (type_reference
+      name: (qualified_name
+        (identifier)))
+    value: (vector_literal
+      (float_literal)))
+  (variable_declaration
+    name: (identifier)
+    type: (type_reference
+      name: (qualified_name
+        (identifier)
+        (identifier)))
+    value: (cast_expression
+      type: (type_reference
+        name: (qualified_name
+          (identifier)))
+      value: (identifier)))
+  (variable_declaration
+    name: (identifier)
+    type: (type_reference
+      name: (qualified_name
+        (identifier)
+        (identifier)))
+    value: (none_literal)))
+
+==================
+short iterators anonymous fn and parameterized casts
+==================
+iter counter(n: int) {
+  for i in 0..n {
+    yield i
+  }
+}
+
+let mapper = fn (xs: list[int]) -> list[int]? {
+  return (list[int]?)(xs)
+}
+------------------
+(source_file
+  (iterator_declaration
+    name: (identifier)
+    parameters: (parameter_list
+      (parameter
+        name: (identifier)
+        type: (type_reference
+          name: (qualified_name
+            (identifier)))))
+    body: (block
+      (for_statement
+        variable: (identifier)
+        iterable: (range_expression
+          start: (integer_literal)
+          end: (identifier))
+        body: (block
+          (yield_statement
+            value: (identifier))))))
+  (variable_declaration
+    name: (identifier)
+    value: (anonymous_function
+      parameters: (parameter_list
+        (parameter
+          name: (identifier)
+          type: (type_reference
+            name: (qualified_name
+              (identifier))
+            type_argument: (type_reference
+              name: (qualified_name
+                (identifier))))))
+      return_type: (type_reference
+        name: (qualified_name
+          (identifier))
+        type_argument: (type_reference
+          name: (qualified_name
+            (identifier))))
+      body: (block
+        (return_statement
+          value: (cast_expression
+            type: (type_reference
+              name: (qualified_name
+                (identifier))
+              type_argument: (type_reference
+                name: (qualified_name
+                  (identifier))))
+            value: (identifier)))))))
+
+==================
+optional semicolons struct literals and nested types
+==================
+import math
+from math strict import sin, cos
+export run_step
+
+fn run_step(grid: list[list[float]]?, nodes: list[Node?], flag: bool) {
+  let p = Pair { a: 1, b: 2.0 }
+  let bits = 8
+  bits -= 2
+  bits *= 3
+  bits /= 2
+  bits %= 5
+  bits <<= 1
+  bits >>= 1
+  if (flag) {
+    return
+  } elif p.a > 0 {
+    for item in nodes run {
+      if item == none {
+        continue
+      }
+      break
+    }
+  }
+}
+------------------
+(source_file
+  (import_declaration
+    module: (module_path
+      (identifier)))
+  (import_declaration
+    module: (module_path
+      (identifier))
+    items: (identifier)
+    items: (identifier))
+  (export_declaration
+    items: (identifier))
+  (function_declaration
+    name: (identifier)
+    parameters: (parameter_list
+      (parameter
+        name: (identifier)
+        type: (type_reference
+          name: (qualified_name
+            (identifier))
+          type_argument: (type_reference
+            name: (qualified_name
+              (identifier))
+            type_argument: (type_reference
+              name: (qualified_name
+                (identifier))))))
+      (parameter
+        name: (identifier)
+        type: (type_reference
+          name: (qualified_name
+            (identifier))
+          type_argument: (type_reference
+            name: (qualified_name
+              (identifier)))))
+      (parameter
+        name: (identifier)
+        type: (type_reference
+          name: (qualified_name
+            (identifier)))))
+    body: (block
+      (variable_declaration
+        name: (identifier)
+        value: (struct_literal
+          type: (identifier)
+          body: (struct_body
+            (struct_field
+              name: (identifier)
+              value: (integer_literal))
+            (struct_field
+              name: (identifier)
+              value: (float_literal)))))
+      (variable_declaration
+        name: (identifier)
+        value: (integer_literal))
+      (assignment_statement
+        target: (identifier)
+        value: (integer_literal))
+      (assignment_statement
+        target: (identifier)
+        value: (integer_literal))
+      (assignment_statement
+        target: (identifier)
+        value: (integer_literal))
+      (assignment_statement
+        target: (identifier)
+        value: (integer_literal))
+      (assignment_statement
+        target: (identifier)
+        value: (integer_literal))
+      (assignment_statement
+        target: (identifier)
+        value: (integer_literal))
+      (if_statement
+        condition: (identifier)
+        body: (block
+          (return_statement))
+        (elif_clause
+          condition: (binary_expression
+            left: (member_expression
+              object: (identifier)
+              property: (identifier))
+            right: (integer_literal))
+          body: (block
+            (for_statement
+              variable: (identifier)
+              iterable: (identifier)
+              body: (block
+                (if_statement
+                  condition: (binary_expression
+                    left: (identifier)
+                    right: (none_literal))
+                  body: (block
+                    (continue_statement)))
+                (break_statement)))))))))

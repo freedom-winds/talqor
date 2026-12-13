@@ -35,7 +35,7 @@ pub fn function_signature(function: &ast::FunctionDecl) -> String {
     if function.is_async {
         out.push_str("async ");
     }
-    out.push_str("def func ");
+    out.push_str("fn ");
     out.push_str(&function.name.node);
     out.push('(');
     out.push_str(&format_params(&function.params));
@@ -48,7 +48,7 @@ pub fn function_signature(function: &ast::FunctionDecl) -> String {
 }
 
 pub fn iterator_signature(iterator: &ast::IteratorDecl) -> String {
-    let mut out = String::from("def iter ");
+    let mut out = String::from("iter ");
     out.push_str(&iterator.name.node);
     out.push('(');
     out.push_str(&format_params(&iterator.params));
@@ -62,7 +62,7 @@ pub fn iterator_signature(iterator: &ast::IteratorDecl) -> String {
 
 pub fn extern_signature(extern_decl: &ast::ExternDecl) -> String {
     let mut out = format!(
-        "extern \"{}\" def func {}",
+        "extern \"{}\" fn {}",
         extern_decl.abi.node, extern_decl.name.node
     );
     out.push('(');
@@ -192,6 +192,15 @@ impl PrettyPrinter {
                 self.out.push_str("\n\n");
             }
             self.write_top_level_decl(decl);
+            if program
+                .decls
+                .get(index + 1)
+                .map(is_empty_block_top_decl)
+                .unwrap_or(false)
+                && is_simple_top_decl(decl)
+            {
+                self.out.push(';');
+            }
         }
     }
 
@@ -201,12 +210,10 @@ impl PrettyPrinter {
             ast::TopLevelDecl::Export(export_decl) => self.write_export(export_decl),
             ast::TopLevelDecl::VarDecl(var_decl) => {
                 self.out.push_str(&var_decl_signature(var_decl));
-                self.out.push(';');
             }
             ast::TopLevelDecl::Function(function) => self.write_function(function),
             ast::TopLevelDecl::Extern(extern_decl) => {
                 self.out.push_str(&extern_signature(extern_decl));
-                self.out.push(';');
             }
             ast::TopLevelDecl::Class(class_decl) => self.write_class(class_decl),
             ast::TopLevelDecl::Structure(structure_decl) => self.write_structure(structure_decl),
@@ -272,7 +279,6 @@ impl PrettyPrinter {
                 }
             }
         }
-        self.out.push(';');
     }
 
     fn write_export(&mut self, export_decl: &ast::ExportDecl) {
@@ -285,7 +291,6 @@ impl PrettyPrinter {
                 .collect::<Vec<_>>()
                 .join(", "),
         );
-        self.out.push(';');
     }
 
     fn write_function(&mut self, function: &ast::FunctionDecl) {
@@ -316,7 +321,7 @@ impl PrettyPrinter {
                 .push_str(&format_annotations(&class_decl.annotations));
             self.out.push('\n');
         }
-        self.out.push_str("def class ");
+        self.out.push_str("class ");
         self.out.push_str(&class_decl.name.node);
         self.out.push(' ');
         self.write_class_body(&class_decl.members);
@@ -328,7 +333,7 @@ impl PrettyPrinter {
                 .push_str(&format_annotations(&structure_decl.annotations));
             self.out.push('\n');
         }
-        self.out.push_str("def structure ");
+        self.out.push_str("struct ");
         self.out.push_str(&structure_decl.name.node);
         self.out.push(' ');
         self.write_structure_body(&structure_decl.members);
@@ -401,15 +406,23 @@ impl PrettyPrinter {
             self.write_indent();
         }
         self.out.push_str(&field_signature(field));
-        self.out.push(';');
     }
 
     fn write_block(&mut self, block: &ast::Block) {
         self.out.push_str("{\n");
         self.indent += 1;
-        for stmt in &block.stmts {
+        for (index, stmt) in block.stmts.iter().enumerate() {
             self.write_indent();
             self.write_stmt(stmt);
+            if block
+                .stmts
+                .get(index + 1)
+                .map(is_empty_block_stmt)
+                .unwrap_or(false)
+                && is_simple_stmt(stmt)
+            {
+                self.out.push(';');
+            }
             self.out.push('\n');
         }
         self.indent -= 1;
@@ -421,7 +434,6 @@ impl PrettyPrinter {
         match stmt {
             ast::Stmt::VarDecl(var_decl) => {
                 self.out.push_str(&var_decl_signature(var_decl));
-                self.out.push(';');
             }
             ast::Stmt::Assign(assign) => {
                 self.out.push_str(&format_expr(&assign.target));
@@ -435,66 +447,60 @@ impl PrettyPrinter {
                     }
                 }
                 self.out.push_str(&format_expr(&assign.value));
-                self.out.push(';');
             }
             ast::Stmt::Expr(expr_stmt) => {
                 self.out.push_str(&format_expr(&expr_stmt.expr));
-                self.out.push(';');
             }
             ast::Stmt::If(if_stmt) => self.write_if_stmt(if_stmt),
             ast::Stmt::While(while_stmt) => {
-                self.out.push_str("while (");
-                self.out.push_str(&format_expr(&while_stmt.condition));
-                self.out.push_str(") ");
+                self.out.push_str("while ");
+                self.out.push_str(&format_header_expr(&while_stmt.condition));
+                self.out.push(' ');
                 self.write_block(&while_stmt.body);
             }
             ast::Stmt::For(for_stmt) => {
                 self.out.push_str("for ");
                 self.out.push_str(&for_stmt.var.node);
                 self.out.push_str(" in ");
-                self.out.push_str(&format_expr(&for_stmt.iterable));
-                self.out.push_str(" run ");
+                self.out.push_str(&format_header_expr(&for_stmt.iterable));
+                self.out.push(' ');
                 self.write_block(&for_stmt.body);
             }
-            ast::Stmt::Break(_) => self.out.push_str("break;"),
-            ast::Stmt::Continue(_) => self.out.push_str("continue;"),
+            ast::Stmt::Break(_) => self.out.push_str("break"),
+            ast::Stmt::Continue(_) => self.out.push_str("continue"),
             ast::Stmt::Return(return_stmt) => {
                 self.out.push_str("return");
                 if let Some(value) = &return_stmt.value {
                     self.out.push(' ');
                     self.out.push_str(&format_expr(value));
                 }
-                self.out.push(';');
             }
             ast::Stmt::Try(try_stmt) => self.write_try_stmt(try_stmt),
             ast::Stmt::Raise(raise_stmt) => {
                 self.out.push_str("raise ");
                 self.out.push_str(&format_expr(&raise_stmt.expr));
-                self.out.push(';');
             }
             ast::Stmt::Giveup(giveup_stmt) => {
                 self.out.push_str("giveup ");
                 self.out.push_str(&format_expr(&giveup_stmt.expr));
-                self.out.push(';');
             }
             ast::Stmt::Yield(yield_stmt) => {
                 self.out.push_str("yield ");
                 self.out.push_str(&format_expr(&yield_stmt.expr));
-                self.out.push(';');
             }
             ast::Stmt::Block(block) => self.write_block(block),
         }
     }
 
     fn write_if_stmt(&mut self, if_stmt: &ast::IfStmt) {
-        self.out.push_str("if (");
-        self.out.push_str(&format_expr(&if_stmt.condition));
-        self.out.push_str(") ");
+        self.out.push_str("if ");
+        self.out.push_str(&format_header_expr(&if_stmt.condition));
+        self.out.push(' ');
         self.write_block(&if_stmt.body);
         for elif_clause in &if_stmt.elif_clauses {
-            self.out.push_str(" elif (");
-            self.out.push_str(&format_expr(&elif_clause.condition));
-            self.out.push_str(") ");
+            self.out.push_str(" elif ");
+            self.out.push_str(&format_header_expr(&elif_clause.condition));
+            self.out.push(' ');
             self.write_block(&elif_clause.body);
         }
         if let Some(else_body) = &if_stmt.else_body {
@@ -599,12 +605,17 @@ fn format_expr_prec(expr: &ast::Expr, min_prec: u8) -> String {
                 .map(|segment| segment.node.as_str())
                 .collect::<Vec<_>>()
                 .join(".");
-            let fields = fields
-                .iter()
-                .map(|field| format!("{}: {}", field.name.node, format_expr(&field.value)))
-                .collect::<Vec<_>>()
-                .join(", ");
-            (format!("{} {{ {} }}", name, fields), 85)
+            let text = if fields.is_empty() {
+                format!("{} {{}}", name)
+            } else {
+                let fields = fields
+                    .iter()
+                    .map(|field| format!("{}: {}", field.name.node, format_expr(&field.value)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{} {{ {} }}", name, fields)
+            };
+            (text, 95)
         }
         ast::ExprKind::ListLiteral(elements) => {
             let elements = elements
@@ -637,12 +648,19 @@ fn format_expr_prec(expr: &ast::Expr, min_prec: u8) -> String {
             (text, 100)
         }
         ast::ExprKind::DictLiteral(entries) => {
-            let entries = entries
-                .iter()
-                .map(|entry| format!("{}: {}", format_expr(&entry.key), format_expr(&entry.value)))
-                .collect::<Vec<_>>()
-                .join(", ");
-            (format!("{{ {} }}", entries), 100)
+            let text = if entries.is_empty() {
+                "{}".to_string()
+            } else {
+                let entries = entries
+                    .iter()
+                    .map(|entry| {
+                        format!("{}: {}", format_expr(&entry.key), format_expr(&entry.value))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{{ {} }}", entries)
+            };
+            (text, 100)
         }
         ast::ExprKind::VectorLiteral(elements) => {
             let elements = elements
@@ -662,7 +680,7 @@ fn format_expr_prec(expr: &ast::Expr, min_prec: u8) -> String {
             if *is_async {
                 printer.out.push_str("async ");
             }
-            printer.out.push_str("def func (");
+            printer.out.push_str("fn (");
             printer.out.push_str(&format_params(params));
             printer.out.push(')');
             if let Some(return_type) = return_type {
@@ -699,6 +717,119 @@ fn format_expr_prec(expr: &ast::Expr, min_prec: u8) -> String {
         format!("({})", text)
     } else {
         text
+    }
+}
+
+fn is_empty_block_stmt(stmt: &ast::Stmt) -> bool {
+    matches!(stmt, ast::Stmt::Block(block) if block.stmts.is_empty())
+}
+
+fn is_empty_block_top_decl(decl: &ast::TopLevelDecl) -> bool {
+    matches!(decl, ast::TopLevelDecl::Stmt(stmt) if is_empty_block_stmt(stmt))
+}
+
+fn is_simple_stmt(stmt: &ast::Stmt) -> bool {
+    matches!(
+        stmt,
+        ast::Stmt::VarDecl(_)
+            | ast::Stmt::Assign(_)
+            | ast::Stmt::Expr(_)
+            | ast::Stmt::Return(_)
+            | ast::Stmt::Raise(_)
+            | ast::Stmt::Giveup(_)
+            | ast::Stmt::Yield(_)
+    )
+}
+
+fn is_simple_top_decl(decl: &ast::TopLevelDecl) -> bool {
+    matches!(decl, ast::TopLevelDecl::VarDecl(_))
+        || matches!(decl, ast::TopLevelDecl::Stmt(stmt) if is_simple_stmt(stmt))
+}
+
+fn format_header_expr(expr: &ast::Expr) -> String {
+    let mut inner = expr;
+    while let ast::ExprKind::Grouped(grouped) = &inner.node {
+        inner = grouped;
+    }
+    let formatted = format_expr(inner);
+    if will_expose_struct_literal(inner, 0) {
+        format!("({})", formatted)
+    } else {
+        formatted
+    }
+}
+
+fn expr_prec(expr: &ast::Expr) -> u8 {
+    match &expr.node {
+        ast::ExprKind::IntLiteral(_)
+        | ast::ExprKind::FloatLiteral(_)
+        | ast::ExprKind::HighPrecLiteral(_)
+        | ast::ExprKind::CharLiteral(_)
+        | ast::ExprKind::StringLiteral(_)
+        | ast::ExprKind::BoolLiteral(_)
+        | ast::ExprKind::NoneLiteral
+        | ast::ExprKind::Ident(_)
+        | ast::ExprKind::SelfExpr
+        | ast::ExprKind::ListLiteral(_)
+        | ast::ExprKind::ListFill { .. }
+        | ast::ExprKind::TupleLiteral(_)
+        | ast::ExprKind::DictLiteral(_)
+        | ast::ExprKind::VectorLiteral(_)
+        | ast::ExprKind::Grouped(_) => 100,
+        ast::ExprKind::StructLiteral { .. } => 95,
+        ast::ExprKind::MemberAccess { .. }
+        | ast::ExprKind::Call { .. }
+        | ast::ExprKind::Index { .. } => 90,
+        ast::ExprKind::New { .. } | ast::ExprKind::Cast { .. } => 85,
+        ast::ExprKind::UnaryOp { .. } | ast::ExprKind::Await(_) => 80,
+        ast::ExprKind::BinaryOp { op, .. } => binary_op_info(*op).0,
+        ast::ExprKind::Range { .. } => 38,
+        ast::ExprKind::AnonFunction { .. } | ast::ExprKind::ArrowFunction { .. } => 5,
+    }
+}
+
+fn will_expose_struct_literal(expr: &ast::Expr, min_prec: u8) -> bool {
+    if expr_prec(expr) < min_prec {
+        return false;
+    }
+    match &expr.node {
+        ast::ExprKind::StructLiteral { .. } => true,
+        ast::ExprKind::UnaryOp { operand, .. } | ast::ExprKind::Await(operand) => {
+            will_expose_struct_literal(operand, 80)
+        }
+        ast::ExprKind::BinaryOp { op, left, right } => {
+            let (prec, right_assoc, _) = binary_op_info(*op);
+            let left_min = if right_assoc { prec + 1 } else { prec };
+            let right_min = if right_assoc { prec } else { prec + 1 };
+            will_expose_struct_literal(left, left_min)
+                || will_expose_struct_literal(right, right_min)
+        }
+        ast::ExprKind::Range { start, end } => {
+            will_expose_struct_literal(start, 40) || will_expose_struct_literal(end, 40)
+        }
+        ast::ExprKind::MemberAccess { object, .. } | ast::ExprKind::Index { object, .. } => {
+            will_expose_struct_literal(object, 90)
+        }
+        ast::ExprKind::Call { callee, .. } => will_expose_struct_literal(callee, 90),
+        ast::ExprKind::ArrowFunction { body, .. } => will_expose_struct_literal(body, 0),
+        ast::ExprKind::IntLiteral(_)
+        | ast::ExprKind::FloatLiteral(_)
+        | ast::ExprKind::HighPrecLiteral(_)
+        | ast::ExprKind::CharLiteral(_)
+        | ast::ExprKind::StringLiteral(_)
+        | ast::ExprKind::BoolLiteral(_)
+        | ast::ExprKind::NoneLiteral
+        | ast::ExprKind::Ident(_)
+        | ast::ExprKind::SelfExpr
+        | ast::ExprKind::New { .. }
+        | ast::ExprKind::ListLiteral(_)
+        | ast::ExprKind::ListFill { .. }
+        | ast::ExprKind::TupleLiteral(_)
+        | ast::ExprKind::DictLiteral(_)
+        | ast::ExprKind::VectorLiteral(_)
+        | ast::ExprKind::AnonFunction { .. }
+        | ast::ExprKind::Cast { .. }
+        | ast::ExprKind::Grouped(_) => false,
     }
 }
 
@@ -787,6 +918,394 @@ mod tests {
         }
     }
 
+    fn zero_spanned<T>(s: &ast::Spanned<T>, f: impl FnOnce(&T) -> T) -> ast::Spanned<T> {
+        spanned(f(&s.node))
+    }
+
+    fn zero_ident(s: &ast::Spanned<String>) -> ast::Spanned<String> {
+        zero_spanned(s, Clone::clone)
+    }
+
+    fn zero_annotations(anns: &[ast::Annotation]) -> Vec<ast::Annotation> {
+        anns.iter()
+            .map(|ann| ast::Annotation {
+                name: zero_ident(&ann.name),
+                span: dummy_span(),
+            })
+            .collect()
+    }
+
+    fn zero_type_ref(ty: &ast::TypeRef) -> ast::TypeRef {
+        ast::TypeRef {
+            segments: ty.segments.iter().map(zero_ident).collect(),
+            type_args: ty.type_args.iter().map(zero_type_ref).collect(),
+            nullable: ty.nullable,
+            span: dummy_span(),
+        }
+    }
+
+    fn zero_param(param: &ast::Param) -> ast::Param {
+        ast::Param {
+            is_variadic: param.is_variadic,
+            name: zero_ident(&param.name),
+            type_ann: zero_type_ref(&param.type_ann),
+            default: param.default.as_ref().map(zero_expr),
+            span: dummy_span(),
+        }
+    }
+
+    fn zero_field(field: &ast::FieldDecl) -> ast::FieldDecl {
+        ast::FieldDecl {
+            annotations: zero_annotations(&field.annotations),
+            mutable: field.mutable,
+            name: zero_ident(&field.name),
+            type_ann: field.type_ann.as_ref().map(zero_type_ref),
+            default: field.default.as_ref().map(zero_expr),
+            span: dummy_span(),
+        }
+    }
+
+    fn zero_function(func: &ast::FunctionDecl) -> ast::FunctionDecl {
+        ast::FunctionDecl {
+            annotations: zero_annotations(&func.annotations),
+            is_async: func.is_async,
+            name: zero_ident(&func.name),
+            params: func.params.iter().map(zero_param).collect(),
+            return_type: func.return_type.as_ref().map(zero_type_ref),
+            body: zero_block(&func.body),
+            span: dummy_span(),
+        }
+    }
+
+    fn zero_var_decl(v: &ast::VarDeclStmt) -> ast::VarDeclStmt {
+        ast::VarDeclStmt {
+            prefix: v.prefix,
+            name: zero_ident(&v.name),
+            type_ann: v.type_ann.as_ref().map(zero_type_ref),
+            init: v.init.as_ref().map(zero_expr),
+            span: dummy_span(),
+        }
+    }
+
+    fn zero_argument(arg: &ast::Argument) -> ast::Argument {
+        ast::Argument {
+            name: arg.name.as_ref().map(zero_ident),
+            is_spread: arg.is_spread,
+            value: zero_expr(&arg.value),
+            span: dummy_span(),
+        }
+    }
+
+    fn zero_expr(e: &ast::Expr) -> ast::Expr {
+        let kind = match &e.node {
+            ast::ExprKind::IntLiteral(v) => ast::ExprKind::IntLiteral(v.clone()),
+            ast::ExprKind::FloatLiteral(v) => ast::ExprKind::FloatLiteral(v.clone()),
+            ast::ExprKind::HighPrecLiteral(v) => ast::ExprKind::HighPrecLiteral(v.clone()),
+            ast::ExprKind::CharLiteral(v) => ast::ExprKind::CharLiteral(v.clone()),
+            ast::ExprKind::StringLiteral(v) => ast::ExprKind::StringLiteral(v.clone()),
+            ast::ExprKind::BoolLiteral(v) => ast::ExprKind::BoolLiteral(*v),
+            ast::ExprKind::NoneLiteral => ast::ExprKind::NoneLiteral,
+            ast::ExprKind::Ident(v) => ast::ExprKind::Ident(v.clone()),
+            ast::ExprKind::SelfExpr => ast::ExprKind::SelfExpr,
+            ast::ExprKind::BinaryOp { op, left, right } => ast::ExprKind::BinaryOp {
+                op: *op,
+                left: zero_expr(left),
+                right: zero_expr(right),
+            },
+            ast::ExprKind::UnaryOp { op, operand } => ast::ExprKind::UnaryOp {
+                op: *op,
+                operand: zero_expr(operand),
+            },
+            ast::ExprKind::MemberAccess { object, field } => ast::ExprKind::MemberAccess {
+                object: zero_expr(object),
+                field: zero_ident(field),
+            },
+            ast::ExprKind::Call { callee, args } => ast::ExprKind::Call {
+                callee: zero_expr(callee),
+                args: args.iter().map(zero_argument).collect(),
+            },
+            ast::ExprKind::Index { object, index } => ast::ExprKind::Index {
+                object: zero_expr(object),
+                index: match index {
+                    ast::IndexKind::Single(idx) => ast::IndexKind::Single(zero_expr(idx)),
+                    ast::IndexKind::Slice { start, end, step } => ast::IndexKind::Slice {
+                        start: start.as_ref().map(zero_expr),
+                        end: end.as_ref().map(zero_expr),
+                        step: step.as_ref().map(zero_expr),
+                    },
+                },
+            },
+            ast::ExprKind::New { type_ref, args } => ast::ExprKind::New {
+                type_ref: zero_type_ref(type_ref),
+                args: args.iter().map(zero_argument).collect(),
+            },
+            ast::ExprKind::StructLiteral { type_name, fields } => ast::ExprKind::StructLiteral {
+                type_name: type_name.iter().map(zero_ident).collect(),
+                fields: fields
+                    .iter()
+                    .map(|f| ast::StructLiteralField {
+                        name: zero_ident(&f.name),
+                        value: zero_expr(&f.value),
+                        span: dummy_span(),
+                    })
+                    .collect(),
+            },
+            ast::ExprKind::ListLiteral(items) => {
+                ast::ExprKind::ListLiteral(items.iter().map(zero_expr).collect())
+            }
+            ast::ExprKind::ListFill { value, count } => ast::ExprKind::ListFill {
+                value: zero_expr(value),
+                count: zero_expr(count),
+            },
+            ast::ExprKind::Range { start, end } => ast::ExprKind::Range {
+                start: zero_expr(start),
+                end: zero_expr(end),
+            },
+            ast::ExprKind::TupleLiteral(items) => {
+                ast::ExprKind::TupleLiteral(items.iter().map(zero_expr).collect())
+            }
+            ast::ExprKind::DictLiteral(entries) => ast::ExprKind::DictLiteral(
+                entries
+                    .iter()
+                    .map(|entry| ast::DictEntry {
+                        key: zero_expr(&entry.key),
+                        value: zero_expr(&entry.value),
+                        span: dummy_span(),
+                    })
+                    .collect(),
+            ),
+            ast::ExprKind::VectorLiteral(items) => {
+                ast::ExprKind::VectorLiteral(items.iter().map(zero_expr).collect())
+            }
+            ast::ExprKind::AnonFunction {
+                is_async,
+                params,
+                return_type,
+                body,
+            } => ast::ExprKind::AnonFunction {
+                is_async: *is_async,
+                params: params.iter().map(zero_param).collect(),
+                return_type: return_type.as_ref().map(zero_type_ref),
+                body: zero_block(body),
+            },
+            ast::ExprKind::ArrowFunction { params, body } => ast::ExprKind::ArrowFunction {
+                params: params
+                    .iter()
+                    .map(|p| ast::ArrowParam {
+                        name: zero_ident(&p.name),
+                        type_ann: p.type_ann.as_ref().map(zero_type_ref),
+                        span: dummy_span(),
+                    })
+                    .collect(),
+                body: zero_expr(body),
+            },
+            ast::ExprKind::Await(inner) => ast::ExprKind::Await(zero_expr(inner)),
+            ast::ExprKind::Cast { target_type, expr } => ast::ExprKind::Cast {
+                target_type: zero_type_ref(target_type),
+                expr: zero_expr(expr),
+            },
+            ast::ExprKind::Grouped(inner) => ast::ExprKind::Grouped(zero_expr(inner)),
+        };
+        expr(kind)
+    }
+
+    fn zero_block(block: &ast::Block) -> ast::Block {
+        ast::Block {
+            stmts: block.stmts.iter().map(zero_stmt).collect(),
+            span: dummy_span(),
+        }
+    }
+
+    fn zero_stmt(stmt: &ast::Stmt) -> ast::Stmt {
+        match stmt {
+            ast::Stmt::VarDecl(v) => ast::Stmt::VarDecl(zero_var_decl(v)),
+            ast::Stmt::Assign(a) => ast::Stmt::Assign(ast::AssignStmt {
+                op: a.op,
+                target: zero_expr(&a.target),
+                value: zero_expr(&a.value),
+                span: dummy_span(),
+            }),
+            ast::Stmt::Expr(e) => ast::Stmt::Expr(ast::ExprStmt {
+                expr: zero_expr(&e.expr),
+                span: dummy_span(),
+            }),
+            ast::Stmt::If(if_stmt) => ast::Stmt::If(ast::IfStmt {
+                condition: zero_expr(&if_stmt.condition),
+                body: zero_block(&if_stmt.body),
+                elif_clauses: if_stmt
+                    .elif_clauses
+                    .iter()
+                    .map(|clause| ast::ElifClause {
+                        condition: zero_expr(&clause.condition),
+                        body: zero_block(&clause.body),
+                        span: dummy_span(),
+                    })
+                    .collect(),
+                else_body: if_stmt.else_body.as_ref().map(zero_block),
+                span: dummy_span(),
+            }),
+            ast::Stmt::While(w) => ast::Stmt::While(ast::WhileStmt {
+                condition: zero_expr(&w.condition),
+                body: zero_block(&w.body),
+                span: dummy_span(),
+            }),
+            ast::Stmt::For(f) => ast::Stmt::For(ast::ForStmt {
+                var: zero_ident(&f.var),
+                iterable: zero_expr(&f.iterable),
+                body: zero_block(&f.body),
+                span: dummy_span(),
+            }),
+            ast::Stmt::Break(_) => ast::Stmt::Break(dummy_span()),
+            ast::Stmt::Continue(_) => ast::Stmt::Continue(dummy_span()),
+            ast::Stmt::Return(r) => ast::Stmt::Return(ast::ReturnStmt {
+                value: r.value.as_ref().map(zero_expr),
+                span: dummy_span(),
+            }),
+            ast::Stmt::Try(t) => ast::Stmt::Try(ast::TryStmt {
+                body: zero_block(&t.body),
+                except_clauses: t
+                    .except_clauses
+                    .iter()
+                    .map(|clause| ast::ExceptClause {
+                        exception_type: zero_type_ref(&clause.exception_type),
+                        name: clause.name.as_ref().map(zero_ident),
+                        body: zero_block(&clause.body),
+                        span: dummy_span(),
+                    })
+                    .collect(),
+                finally: t.finally.as_ref().map(zero_block),
+                span: dummy_span(),
+            }),
+            ast::Stmt::Raise(r) => ast::Stmt::Raise(ast::RaiseStmt {
+                expr: zero_expr(&r.expr),
+                span: dummy_span(),
+            }),
+            ast::Stmt::Giveup(g) => ast::Stmt::Giveup(ast::GiveupStmt {
+                expr: zero_expr(&g.expr),
+                span: dummy_span(),
+            }),
+            ast::Stmt::Yield(y) => ast::Stmt::Yield(ast::YieldStmt {
+                expr: zero_expr(&y.expr),
+                span: dummy_span(),
+            }),
+            ast::Stmt::Block(b) => ast::Stmt::Block(zero_block(b)),
+        }
+    }
+
+    fn zero_program(program: &ast::Program) -> ast::Program {
+        let decls = program
+            .decls
+            .iter()
+            .map(|decl| match decl {
+                ast::TopLevelDecl::Import(imp) => ast::TopLevelDecl::Import(ast::ImportDecl {
+                    module_path: imp.module_path.iter().map(zero_ident).collect(),
+                    mode: imp.mode,
+                    items: match &imp.items {
+                        ast::ImportItems::Module => ast::ImportItems::Module,
+                        ast::ImportItems::Names(names) => {
+                            ast::ImportItems::Names(names.iter().map(zero_ident).collect())
+                        }
+                        ast::ImportItems::Wildcard => ast::ImportItems::Wildcard,
+                    },
+                    alias: imp.alias.as_ref().map(zero_ident),
+                    span: dummy_span(),
+                }),
+                ast::TopLevelDecl::Export(exp) => ast::TopLevelDecl::Export(ast::ExportDecl {
+                    names: exp.names.iter().map(zero_ident).collect(),
+                    span: dummy_span(),
+                }),
+                ast::TopLevelDecl::VarDecl(v) => ast::TopLevelDecl::VarDecl(zero_var_decl(v)),
+                ast::TopLevelDecl::Function(f) => ast::TopLevelDecl::Function(zero_function(f)),
+                ast::TopLevelDecl::Extern(ext) => ast::TopLevelDecl::Extern(ast::ExternDecl {
+                    abi: zero_ident(&ext.abi),
+                    name: zero_ident(&ext.name),
+                    params: ext.params.iter().map(zero_param).collect(),
+                    return_type: ext.return_type.as_ref().map(zero_type_ref),
+                    span: dummy_span(),
+                }),
+                ast::TopLevelDecl::Class(c) => ast::TopLevelDecl::Class(ast::ClassDecl {
+                    annotations: zero_annotations(&c.annotations),
+                    name: zero_ident(&c.name),
+                    members: c
+                        .members
+                        .iter()
+                        .map(|m| match m {
+                            ast::ClassMember::Field(f) => ast::ClassMember::Field(zero_field(f)),
+                            ast::ClassMember::Method(m) => {
+                                ast::ClassMember::Method(zero_function(m))
+                            }
+                        })
+                        .collect(),
+                    span: dummy_span(),
+                }),
+                ast::TopLevelDecl::Structure(s) => {
+                    ast::TopLevelDecl::Structure(ast::StructureDecl {
+                        annotations: zero_annotations(&s.annotations),
+                        name: zero_ident(&s.name),
+                        members: s
+                            .members
+                            .iter()
+                            .map(|m| match m {
+                                ast::StructureMember::Field(f) => {
+                                    ast::StructureMember::Field(zero_field(f))
+                                }
+                                ast::StructureMember::Method(m) => {
+                                    ast::StructureMember::Method(zero_function(m))
+                                }
+                            })
+                            .collect(),
+                        span: dummy_span(),
+                    })
+                }
+                ast::TopLevelDecl::Enum(e) => ast::TopLevelDecl::Enum(ast::EnumDecl {
+                    annotations: zero_annotations(&e.annotations),
+                    name: zero_ident(&e.name),
+                    variants: e
+                        .variants
+                        .iter()
+                        .map(|v| ast::EnumVariant {
+                            name: zero_ident(&v.name),
+                            fields: v.fields.iter().map(zero_type_ref).collect(),
+                            discriminant: v.discriminant.as_ref().map(zero_expr),
+                            span: dummy_span(),
+                        })
+                        .collect(),
+                    span: dummy_span(),
+                }),
+                ast::TopLevelDecl::Iterator(it) => ast::TopLevelDecl::Iterator(ast::IteratorDecl {
+                    annotations: zero_annotations(&it.annotations),
+                    name: zero_ident(&it.name),
+                    params: it.params.iter().map(zero_param).collect(),
+                    return_type: it.return_type.as_ref().map(zero_type_ref),
+                    body: zero_block(&it.body),
+                    span: dummy_span(),
+                }),
+                ast::TopLevelDecl::Stmt(s) => ast::TopLevelDecl::Stmt(zero_stmt(s)),
+            })
+            .collect();
+        ast::Program {
+            decls,
+            span: dummy_span(),
+        }
+    }
+
+    fn assert_programs_ast_eq(expected: &ast::Program, actual: &ast::Program) {
+        let lhs = format!("{:#?}", zero_program(expected));
+        let rhs = format!("{:#?}", zero_program(actual));
+        assert_eq!(lhs, rhs, "AST mismatch after formatting round-trip");
+    }
+
+    fn parse_clean(source: &str, label: &str) -> ast::Program {
+        let (program, diag) = parser::parse(source);
+        assert!(
+            !diag.has_errors(),
+            "parse errors in {}: {}",
+            label,
+            diag.format(source, label)
+        );
+        program
+    }
+
     #[test]
     fn format_round_trip_for_simple_function() {
         let source = r#"
@@ -795,19 +1314,19 @@ let result=a+b;
 return result;
 }
 "#;
-        let (program, diag) = parser::parse(source);
-        assert!(
-            !diag.has_errors(),
-            "parse errors: {}",
-            diag.format(source, "<test>")
-        );
+        let program = parse_clean(source, "<legacy-simple>");
         let formatted = format_program(&program);
-        let (_program, formatted_diag) = parser::parse(&formatted);
-        assert!(
-            !formatted_diag.has_errors(),
-            "formatted output failed to parse: {}",
-            formatted_diag.format(&formatted, "<formatted>")
-        );
+        let expected = "\
+fn add(a: Number.int32, b: Number.int32) -> Number.int32 {
+    let result = a + b
+    return result
+}
+";
+        assert_eq!(formatted, expected);
+
+        let reparsed = parse_clean(&formatted, "<formatted>");
+        assert_eq!(format_program(&reparsed), formatted);
+        assert_programs_ast_eq(&program, &reparsed);
     }
 
     #[test]
@@ -982,37 +1501,314 @@ enum Token {
     Span(int, int),
 }
 
-def structure Holder {
-    let count = 0;
+struct Holder {
+    let count = 0
 
-    const items: list[int]?;
+    const items: list[int]?
 }
 
-let buf: list[int] = [0; n];
+let buf: list[int] = [0; n]
 
-let casted = (list[int]?)(xs);
+let casted = (list[int]?)(xs)
 
-let same_range = 0..n == r;
+let same_range = 0..n == r
 
-for i in 0..n run {
-    total += 1;
-    total -= 1;
-    total *= 1;
-    total /= 1;
-    total %= 1;
-    total <<= 1;
-    total >>= 1;
+for i in 0..n {
+    total += 1
+    total -= 1
+    total *= 1
+    total /= 1
+    total %= 1
+    total <<= 1
+    total >>= 1
 }
 ";
         let formatted = format_program(&program);
         assert_eq!(formatted, expected);
 
-        let (reparsed, reparse_diag) = parser::parse(&formatted);
-        assert!(
-            !reparse_diag.has_errors(),
-            "formatted Milestone 1A output failed to reparse: {}",
-            reparse_diag.format(&formatted, "<formatted>")
-        );
+        let reparsed = parse_clean(&formatted, "<formatted>");
         assert_eq!(format_program(&reparsed), formatted);
+        assert_programs_ast_eq(&program, &reparsed);
+    }
+
+    #[test]
+    fn formats_legacy_v17_into_canonical_v18_and_round_trips_idempotently() {
+        let legacy_source = r#"
+import std.math as math;
+from std.io strict import println, read_line;
+export Counter, Pair, step_sum;
+
+extern "C" def func puts(s: Character.string) -> Number.int32;
+
+def class Counter {
+    let value: Number.int64 = 0;
+
+    def func _init(start: Number.int64) {
+        self.value = start;
+    }
+
+    def func bump(delta: Number.int64) -> Number.int64 {
+        self.value = self.value + delta;
+        return self.value;
+    }
+}
+
+def structure Pair {
+    let left: Number.int64;
+    const right: Number.int64 = 1;
+}
+
+def iter count_to(limit: Number.int64) -> Extended.Iterator {
+    let i: Number.int64 = 0;
+    while (i < limit) {
+        yield i;
+        i = i + 1;
+    }
+}
+
+async def func fetch_label(ok: Const.bool) -> Character.string {
+    if (ok) {
+        return "ready";
+    } else {
+        return "idle";
+    }
+}
+
+def func step_sum(n: Number.int64) -> Number.int64 {
+    let acc: Number.int64 = 0;
+    for i in range(10) run {
+        if (i > n) {
+            break;
+        } elif (i == 0) {
+            continue;
+        } else {
+            acc = acc + i;
+        }
+    }
+    let mapper = def func (x: Number.int64) -> Number.int64 {
+        return x + 1;
+    };
+    return mapper(acc);
+}
+"#;
+
+        let legacy_program = parse_clean(legacy_source, "<legacy-v17>");
+        let formatted_once = format_program(&legacy_program);
+
+        assert!(!formatted_once.contains("def func"));
+        assert!(!formatted_once.contains("def class"));
+        assert!(!formatted_once.contains("def structure"));
+        assert!(!formatted_once.contains("def iter"));
+        assert!(!formatted_once.contains(" run {"));
+        assert!(!formatted_once.contains(';'));
+        assert!(formatted_once.contains("extern \"C\" fn puts(s: Character.string) -> Number.int32"));
+        assert!(formatted_once.contains("class Counter {"));
+        assert!(formatted_once.contains("struct Pair {"));
+        assert!(formatted_once.contains("iter count_to(limit: Number.int64) -> Extended.Iterator {"));
+        assert!(formatted_once.contains("async fn fetch_label(ok: Const.bool) -> Character.string {"));
+        assert!(formatted_once.contains("for i in range(10) {"));
+        assert!(formatted_once.contains("if i > n {"));
+        assert!(formatted_once.contains("} elif i == 0 {"));
+        assert!(formatted_once.contains("while i < limit {"));
+        assert!(formatted_once.contains("let mapper = fn (x: Number.int64) -> Number.int64 {"));
+
+        let reparsed_once = parse_clean(&formatted_once, "<formatted-once>");
+        let formatted_twice = format_program(&reparsed_once);
+        assert_eq!(formatted_twice, formatted_once);
+
+        let reparsed_twice = parse_clean(&formatted_twice, "<formatted-twice>");
+        assert_programs_ast_eq(&reparsed_once, &reparsed_twice);
+    }
+
+    #[test]
+    fn round_trips_modern_v18_ai_better_with_ast_equivalence() {
+        let modern_source = r#"
+enum Mode {
+    Fast = 0,
+    Accurate = 1,
+    Fallback,
+}
+
+struct Vec2 {
+    let x: float = 0.0
+    let y = 0.0
+    const tag = "v18"
+
+    fn norm2() {
+        return self.x * self.x + self.y * self.y
+    }
+}
+
+class Accumulator {
+    let weights: list[float]
+    let parent: Accumulator?
+
+    fn _init(n: int) {
+        self.weights = [0.0; n]
+        self.parent = none
+    }
+
+    fn update(n: int, mask: int) -> float? {
+        if n <= 0 {
+            return none
+        }
+        let bits = mask
+        bits <<= 2
+        bits >>= 1
+        bits %= 7
+        let total = 0.0
+        for i in 0..n {
+            self.weights[i] += 1.5
+            self.weights[i] -= 0.25
+            self.weights[i] *= 2.0
+            self.weights[i] /= 5.0
+            total += self.weights[i]
+        }
+        return (float?)(total + (float)(bits))
+    }
+}
+
+async fn run_pipeline(items: list[Vec2?], count: int) -> list[float] {
+    let out: list[float] = [0.0; count]
+    let idx = 0
+    while idx < count {
+        let maybe_vec = items[idx]
+        if maybe_vec != none {
+            out[idx] = 1.0
+        }
+        idx += 1
+    }
+    return out
+}
+
+fn finish_early(flag: bool) {
+    if flag {
+        return
+    }
+    let scale = (x: int) => x * 2
+    scale(Mode.Accurate)
+}
+"#;
+
+        let program = parse_clean(modern_source, "<modern-v18>");
+        let formatted = format_program(&program);
+        let reparsed = parse_clean(&formatted, "<formatted-modern-v18>");
+
+        assert_eq!(format_program(&reparsed), formatted);
+        assert_programs_ast_eq(&program, &reparsed);
+    }
+
+    #[test]
+    fn preserves_header_struct_literal_parens_and_strips_redundant_condition_parens() {
+        let redundant_parens_src = r#"
+fn check_parens(x: int) -> int {
+    let acc = 0
+    while (x > 0) {
+        if (x > 10) {
+            acc += 2
+        } else if (x == 5) {
+            acc += 1
+        } else {
+            break
+        }
+    }
+    return acc
+}
+"#;
+        let canonical_src = r#"
+fn check_parens(x: int) -> int {
+    let acc = 0
+    while x > 0 {
+        if x > 10 {
+            acc += 2
+        } elif x == 5 {
+            acc += 1
+        } else {
+            break
+        }
+    }
+    return acc
+}
+"#;
+        let formatted_from_parens =
+            format_program(&parse_clean(redundant_parens_src, "<redundant-parens>"));
+        let canonical_program = parse_clean(canonical_src, "<canonical-conds>");
+        let formatted_from_canonical = format_program(&canonical_program);
+        assert_eq!(formatted_from_parens, formatted_from_canonical);
+        assert!(formatted_from_canonical.contains("while x > 0 {"));
+        assert!(formatted_from_canonical.contains("if x > 10 {"));
+        assert!(formatted_from_canonical.contains("} elif x == 5 {"));
+
+        let struct_lit_headers_src = r#"
+struct Config {
+    let ok: bool
+    let items: list[int]
+}
+
+fn run_with_config(cfg: Config, xs: list[int]) -> int {
+    if (Config { ok: true, items: xs }.ok) {
+        let sum = 0
+        for item in (Config { ok: true, items: xs }.items) {
+            sum += item
+        }
+        return sum
+    } elif (cfg == Config { ok: false, items: xs }) {
+        return 0
+    }
+    while (Config { ok: false, items: xs }.ok) {
+        break
+    }
+    return -1
+}
+"#;
+        let struct_program = parse_clean(struct_lit_headers_src, "<struct-lit-headers>");
+        let formatted_struct = format_program(&struct_program);
+        assert!(formatted_struct.contains("if (Config { ok: true, items: xs }.ok) {"));
+        assert!(formatted_struct.contains("for item in (Config { ok: true, items: xs }.items) {"));
+        assert!(formatted_struct.contains("} elif (cfg == Config { ok: false, items: xs }) {"));
+        assert!(formatted_struct.contains("while (Config { ok: false, items: xs }.ok) {"));
+
+        let reparsed_struct = parse_clean(&formatted_struct, "<formatted-struct-lit-headers>");
+        assert_eq!(format_program(&reparsed_struct), formatted_struct);
+        assert_programs_ast_eq(&struct_program, &reparsed_struct);
+    }
+
+    #[test]
+    fn cross_newline_disambiguation_edge_cases_round_trip_with_ast_equivalence() {
+        let edge_cases_src = r#"
+fn cross_newline_edges(x: int, a: int, b: int, arr: list[int], i: int, flag: bool) {
+    if flag {
+        return
+    }
+    return
+    (int?)(x)
+    (a + b)
+    (x)
+    (a + b)
+    arr[i]
+    [1, 2]
+    [1, 2]
+    [3, 4]
+    a
+    -b
+    let uninit_list: list
+    [5, 6]
+    let ident_before_empty_block = a
+    {}
+}
+
+fn value_return_before_expr(x: int, a: int, b: int) -> int {
+    let casted = (int?)(x)
+    (a + b)
+    return a
+}
+"#;
+
+        let program = parse_clean(edge_cases_src, "<cross-newline-edges>");
+        let formatted = format_program(&program);
+        let reparsed = parse_clean(&formatted, "<formatted-cross-newline-edges>");
+
+        assert_eq!(format_program(&reparsed), formatted);
+        assert_programs_ast_eq(&program, &reparsed);
     }
 }

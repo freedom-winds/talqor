@@ -1,13 +1,14 @@
 const PREC = {
-  call: 14,
-  unary: 13,
-  power: 12,
-  multiplicative: 11,
-  additive: 10,
-  shift: 9,
-  bit_and: 8,
-  bit_xor: 7,
-  bit_or: 6,
+  call: 15,
+  unary: 14,
+  power: 13,
+  multiplicative: 12,
+  additive: 11,
+  shift: 10,
+  bit_and: 9,
+  bit_xor: 8,
+  bit_or: 7,
+  range: 6,
   compare: 5,
   equality: 4,
   logical_and: 3,
@@ -16,6 +17,17 @@ const PREC = {
 };
 
 const commaSep1 = (rule) => seq(rule, repeat(seq(',', rule)), optional(','));
+const commaSep = (rule) => seq(rule, repeat(seq(',', rule)));
+
+const fnHead = () => choice('fn', seq('def', 'func'));
+const iterHead = () => choice('iter', seq('def', 'iter'));
+const classHead = () => choice('class', seq('def', 'class'));
+const structHead = () => choice('struct', seq('def', 'structure'));
+
+const conditionHeader = ($) => choice(
+  $._parenthesized_condition,
+  field('condition', $.expression),
+);
 
 module.exports = grammar({
   name: 'talqor',
@@ -30,7 +42,9 @@ module.exports = grammar({
   conflicts: ($) => [
     [$.declaration, $.statement],
     [$.block, $.dict_literal],
+    [$.struct_literal, $.expression],
     [$.qualified_name, $.expression],
+    [$.qualified_name, $.vector_literal],
     [$.expression, $.arrow_parameter],
     [$.qualified_name, $.expression, $.arrow_parameter],
     [$.parenthesized_expression, $.tuple_expression, $.arrow_function, $.cast_expression],
@@ -56,6 +70,7 @@ module.exports = grammar({
       $.iterator_declaration,
       $.class_declaration,
       $.structure_declaration,
+      $.enum_declaration,
     ),
 
     statement: ($) => choice(
@@ -83,41 +98,43 @@ module.exports = grammar({
     identifier: (_) => /[A-Za-z_][A-Za-z0-9_]*/,
 
     module_path: ($) => seq($.identifier, repeat(seq('.', $.identifier))),
-    qualified_name: ($) => seq($.identifier, repeat(seq('.', $.identifier))),
+    qualified_name: ($) => seq(
+      choice($.identifier, alias('vector', $.identifier)),
+      repeat(seq('.', choice($.identifier, alias('vector', $.identifier), alias('none', $.identifier)))),
+    ),
 
     import_declaration: ($) => choice(
       seq(
         'import',
         field('module', $.module_path),
         optional(seq('as', field('alias', $.identifier))),
-        ';',
+        optional(';'),
       ),
       seq(
         'from',
         field('module', $.module_path),
         field('mode', optional(choice('strict', 'loose'))),
         'import',
-        field('items', choice('*', commaSep1($.identifier))),
+        field('items', choice('*', commaSep($.identifier))),
         optional(seq('as', field('alias', $.identifier))),
-        ';',
+        optional(';'),
       ),
     ),
 
     export_declaration: ($) => seq(
       'export',
-      field('items', commaSep1($.identifier)),
-      ';',
+      field('items', commaSep($.identifier)),
+      optional(';'),
     ),
 
     extern_declaration: ($) => seq(
       'extern',
       field('abi', $.string_literal),
-      'def',
-      'func',
+      fnHead(),
       field('name', $.identifier),
       field('parameters', $.parameter_list),
       optional(seq('->', field('return_type', $.type_reference))),
-      ';',
+      optional(';'),
     ),
 
     variable_declaration: ($) => seq(
@@ -125,14 +142,13 @@ module.exports = grammar({
       field('name', $.identifier),
       optional(seq(':', field('type', $.type_reference))),
       optional(seq('=', field('value', $.expression))),
-      ';',
+      optional(';'),
     ),
 
     function_declaration: ($) => seq(
       repeat($.annotation),
       optional('async'),
-      'def',
-      'func',
+      fnHead(),
       field('name', $.identifier),
       field('parameters', $.parameter_list),
       optional(seq('->', field('return_type', $.type_reference))),
@@ -141,8 +157,7 @@ module.exports = grammar({
 
     iterator_declaration: ($) => seq(
       repeat($.annotation),
-      'def',
-      'iter',
+      iterHead(),
       field('name', $.identifier),
       field('parameters', $.parameter_list),
       optional(seq('->', field('return_type', $.type_reference))),
@@ -151,18 +166,23 @@ module.exports = grammar({
 
     class_declaration: ($) => seq(
       repeat($.annotation),
-      'def',
-      'class',
+      classHead(),
       field('name', $.identifier),
       field('body', $.class_body),
     ),
 
     structure_declaration: ($) => seq(
       repeat($.annotation),
-      'def',
-      'structure',
+      structHead(),
       field('name', $.identifier),
       field('body', $.structure_body),
+    ),
+
+    enum_declaration: ($) => seq(
+      repeat($.annotation),
+      'enum',
+      field('name', $.identifier),
+      field('body', $.enum_body),
     ),
 
     class_body: ($) => seq(
@@ -177,11 +197,22 @@ module.exports = grammar({
       '}',
     ),
 
+    enum_body: ($) => seq(
+      '{',
+      repeat(seq($.enum_variant, optional(choice(',', ';')))),
+      '}',
+    ),
+
+    enum_variant: ($) => seq(
+      field('name', $.identifier),
+      optional(seq('(', commaSep1(field('payload', $.type_reference)), ')')),
+      optional(seq('=', field('value', $.expression))),
+    ),
+
     method_declaration: ($) => seq(
       repeat($.annotation),
       optional('async'),
-      'def',
-      'func',
+      fnHead(),
       field('name', $.identifier),
       field('parameters', $.parameter_list),
       optional(seq('->', field('return_type', $.type_reference))),
@@ -190,12 +221,20 @@ module.exports = grammar({
 
     field_declaration: ($) => seq(
       repeat($.annotation),
-      field('kind', choice('let', 'const')),
+      optional(field('kind', choice('let', 'const'))),
       field('name', $.identifier),
-      ':',
-      field('type', $.type_reference),
-      optional(seq('=', field('value', $.expression))),
-      ';',
+      choice(
+        seq(
+          ':',
+          field('type', $.type_reference),
+          optional(seq('=', field('value', $.expression))),
+        ),
+        seq(
+          '=',
+          field('value', $.expression),
+        ),
+      ),
+      optional(choice(',', ';')),
     ),
 
     annotation: ($) => seq('@', field('name', $.identifier)),
@@ -214,32 +253,39 @@ module.exports = grammar({
       optional(seq('=', field('default', $.expression))),
     ),
 
-    type_reference: ($) => seq(
+    type_reference: ($) => prec.right(seq(
       field('name', $.qualified_name),
+      optional(seq(
+        '[',
+        commaSep1(field('type_argument', $.type_reference)),
+        ']',
+      )),
       optional('?'),
-    ),
+    )),
 
-    block: ($) => seq(
+    block: ($) => prec.dynamic(1, seq(
       '{',
       repeat($.statement),
       '}',
-    ),
+    )),
 
-    if_statement: ($) => seq(
-      'if',
+    _parenthesized_condition: ($) => prec(1, seq(
       '(',
       field('condition', $.expression),
       ')',
+    )),
+
+    if_statement: ($) => seq(
+      'if',
+      conditionHeader($),
       field('body', $.block),
       repeat($.elif_clause),
       optional($.else_clause),
     ),
 
     elif_clause: ($) => seq(
-      'elif',
-      '(',
-      field('condition', $.expression),
-      ')',
+      choice('elif', seq('else', 'if')),
+      conditionHeader($),
       field('body', $.block),
     ),
 
@@ -250,9 +296,7 @@ module.exports = grammar({
 
     while_statement: ($) => seq(
       'while',
-      '(',
-      field('condition', $.expression),
-      ')',
+      conditionHeader($),
       field('body', $.block),
     ),
 
@@ -261,17 +305,16 @@ module.exports = grammar({
       field('variable', $.identifier),
       'in',
       field('iterable', $.expression),
-      'run',
+      optional('run'),
       field('body', $.block),
     ),
 
-    break_statement: (_) => seq('break', ';'),
-    continue_statement: (_) => seq('continue', ';'),
+    break_statement: (_) => seq('break', optional(';')),
+    continue_statement: (_) => seq('continue', optional(';')),
 
-    return_statement: ($) => seq(
-      'return',
-      optional(field('value', $.expression)),
-      ';',
+    return_statement: ($) => choice(
+      prec.right(seq('return', field('value', $.expression), optional(';'))),
+      prec.right(-1, seq('return', optional(';'))),
     ),
 
     try_statement: ($) => seq(
@@ -295,23 +338,24 @@ module.exports = grammar({
       field('body', $.block),
     ),
 
-    raise_statement: ($) => seq('raise', field('value', $.expression), ';'),
-    giveup_statement: ($) => seq('giveup', field('value', $.expression), ';'),
-    yield_statement: ($) => seq('yield', field('value', $.expression), ';'),
+    raise_statement: ($) => seq('raise', field('value', $.expression), optional(';')),
+    giveup_statement: ($) => seq('giveup', field('value', $.expression), optional(';')),
+    yield_statement: ($) => seq('yield', field('value', $.expression), optional(';')),
 
     assignment_statement: ($) => seq(
       field('target', choice($.identifier, $.member_expression, $.subscript_expression)),
-      '=',
+      choice('=', '+=', '-=', '*=', '/=', '%=', '<<=', '>>='),
       field('value', $.expression),
-      ';',
+      optional(';'),
     ),
 
-    expression_statement: ($) => seq($.expression, ';'),
+    expression_statement: ($) => seq($.expression, optional(';')),
 
     expression: ($) => choice(
       $.cast_expression,
       $.anonymous_function,
       $.arrow_function,
+      $.range_expression,
       $.binary_expression,
       $.unary_expression,
       $.call_expression,
@@ -319,6 +363,7 @@ module.exports = grammar({
       $.member_expression,
       $.new_expression,
       $.struct_literal,
+      $.list_fill_expression,
       $.list_literal,
       $.tuple_expression,
       $.dict_literal,
@@ -331,8 +376,7 @@ module.exports = grammar({
 
     anonymous_function: ($) => seq(
       optional('async'),
-      'def',
-      'func',
+      fnHead(),
       field('parameters', $.parameter_list),
       optional(seq('->', field('return_type', $.type_reference))),
       field('body', $.block),
@@ -360,6 +404,14 @@ module.exports = grammar({
     tuple_expression: ($) => choice(
       seq('(', field('first', $.expression), ',', ')'),
       seq('(', field('first', $.expression), ',', commaSep1($.expression), ')'),
+    ),
+
+    list_fill_expression: ($) => seq(
+      '[',
+      field('value', $.expression),
+      ';',
+      field('count', $.expression),
+      ']',
     ),
 
     list_literal: ($) => seq(
@@ -395,10 +447,10 @@ module.exports = grammar({
       ')',
     ),
 
-    struct_literal: ($) => seq(
+    struct_literal: ($) => prec.dynamic(1, seq(
       field('type', $.identifier),
       field('body', $.struct_body),
-    ),
+    )),
 
     struct_body: ($) => seq(
       '{',
@@ -459,6 +511,12 @@ module.exports = grammar({
       field('operand', $.expression),
     )),
 
+    range_expression: ($) => prec.left(PREC.range, seq(
+      field('start', $.expression),
+      '..',
+      field('end', $.expression),
+    )),
+
     binary_expression: ($) => choice(
       prec.left(PREC.logical_or, seq(field('left', $.expression), choice('||', 'or'), field('right', $.expression))),
       prec.left(PREC.logical_and, seq(field('left', $.expression), choice('&&', 'and'), field('right', $.expression))),
@@ -473,14 +531,14 @@ module.exports = grammar({
       prec.right(PREC.power, seq(field('left', $.expression), '^', field('right', $.expression))),
     ),
 
-    cast_expression: ($) => prec.right(PREC.cast, seq(
+    cast_expression: ($) => prec.dynamic(1, prec.right(PREC.cast, seq(
       '(',
       field('type', $.type_reference),
       ')',
       '(',
       field('value', $.expression),
       ')',
-    )),
+    ))),
 
     literal: ($) => choice(
       $.high_precision_literal,

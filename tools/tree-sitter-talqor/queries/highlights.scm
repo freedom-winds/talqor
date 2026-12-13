@@ -1,6 +1,54 @@
 (comment) @comment
 
 [
+  "fn"
+  "struct"
+  "enum"
+  "class"
+  "structure"
+  "def"
+  "func"
+  "iter"
+  "let"
+  "const"
+  "global"
+  "local"
+  "if"
+  "elif"
+  "else"
+  "while"
+  "for"
+  "in"
+  "run"
+  "return"
+  "break"
+  "continue"
+  "import"
+  "from"
+  "as"
+  "export"
+  "strict"
+  "loose"
+  "extern"
+  "async"
+  "await"
+  "try"
+  "except"
+  "finally"
+  "raise"
+  "giveup"
+  "yield"
+  "new"
+  "vector"
+] @keyword
+
+[
+  "and"
+  "or"
+  "not"
+] @keyword.operator
+
+[
   (integer_literal)
   (float_literal)
   (high_precision_literal)
@@ -18,8 +66,15 @@
 (function_declaration name: (identifier) @function)
 (method_declaration name: (identifier) @function)
 (iterator_declaration name: (identifier) @function)
+(extern_declaration name: (identifier) @function)
 (anonymous_function) @function
 (arrow_function) @function
+
+(class_declaration name: (identifier) @type)
+(structure_declaration name: (identifier) @type)
+(enum_declaration name: (identifier) @type)
+(enum_variant name: (identifier) @constant)
+(struct_literal type: (identifier) @type)
 
 (variable_declaration name: (identifier) @variable)
 (parameter name: (identifier) @variable.parameter)

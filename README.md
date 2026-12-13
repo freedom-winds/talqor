@@ -2,440 +2,319 @@
 
 [中文说明](README.zh-CN.md)
 
-Talqor is a native compiled high-level language implemented in Rust.
+Talqor is a native-compiled high-level programming language implemented in Rust.
 
-This repository contains the Talqor compiler, runtime, CLI, language tooling,
-embedded standard library, package workflow, self-hostable registry, and the
-first Talqor-native scientific package layer. The current line is Talqor
-v1.7, focused on persistent typed MIR/LowMIR optimization, ownership-aware
-runtime values, async fast paths, and LLVM ThinLTO performance.
+This repository contains the Talqor compiler, runtime, CLI, language tooling (`fmt`, `doc`, `test`, `lsp`, and `tree-sitter`), 11 embedded standard library modules, a self-hostable package registry, and 10 first-party scientific and machine learning packages. The active line is **Talqor v1.8 (AI-Better)**, designed around concise LLM-friendly syntax, compositional static type checking in HIR, and native execution via Cranelift JIT/AOT and LLVM 18 AOT + ThinLTO.
 
-## Project Status
+## Talqor v1.8: AI-Better Design Philosophy
 
-Talqor is no longer a loose prototype. The repository now has:
+Talqor v1.8 targets the intersection of **LLM Token Efficiency × Native Performance × High First-Try Accuracy** while preserving explicit structural boundaries and full source compatibility with earlier 1.x code:
 
-- a documented compiler pipeline from source to native code
-- Cranelift JIT and AOT execution paths
-- an LLVM backend for release-oriented native builds
-- embedded stdlib modules and a package/registry workflow
-- native interop, Python embedding, and editor tooling
-- benchmark-driven v1.2 CPU optimization work
+1. **LLM Token Efficiency ([ADR 0012](docs/adr/0012-ai-better-syntax-and-typed-hir.md))**
+   - **Progressive short syntax**: `fn`, `async fn`, `extern "C" fn`, `class`, `struct`, `enum`, and `iter` declarations; single-token contextual types (`int`, `float`, `bool`, `str`, `list[T]`, `vec`, `dict`, `tuple`, `tensor`, and nullable `T?`); `new`-free construction (`Point(1.0, 2.0)`); concise fields (`x: float`, `gain = 1.0`); half-open integer ranges (`for i in 0..n`); list repeat/fill (`[val; n]`); single-lvalue compound assignments (`+=`, `-=`, `*=`, `/=`, `%=`, `<<=`, `>>=`); optional condition parentheses (`if`, `elif` / `else if`, `while`); and optional semicolons with deterministic newline disambiguation.
+   - **Local, field, and return inference**: Type annotations are inferred automatically for initialized variables, fields with default values, and simple non-recursive functions.
+   - **Explicit structure & 100% backward compatibility**: Mandatory `{ }` blocks (eliminating indentation sensitivity and dangling-`else` hazards), mandatory explicit `self.<member>` access inside methods, and **100% backward compatibility** with all v1.0–v1.7 `.tq` programs (`def func`, `def class`, `def structure`, `Number.int64`, `Dataset.list`, `for ... in range(...) run`, etc.).
 
-Talqor is still early-stage software. Surface syntax, runtime details, package
-APIs, and tooling ergonomics will continue to evolve, but the repository is
-organized around explicit specs, ADRs, and a real compiler/runtime boundary.
+2. **Native Performance**
+   - **Dual-backend compiler pipeline**:
+     `Source -> Lexer -> Parser -> AST -> Typed HIR -> MIR -> MidMIR / LowMIR -> Cranelift JIT/AOT & LLVM 18 AOT (+ ThinLTO)`.
+   - **Deterministic memory & low-overhead primitives**: Single-threaded non-atomic Automatic Reference Counting (ARC, [ADR 0011](docs/adr/0011-owned-runtime-values.md)) with owned runtime values, unboxed 64-bit scalar registers (`i64` / `f64`), distinct value-type `struct` vs reference-type `class` semantics, allocation-free `0..n` scalar counting loops, and 40+ middle-end optimization passes across `-O0`, `-O1`, and `-O2`.
 
-## What v1.7 Adds
-
-Talqor v1.7 is a performance release focused on GCC -O2-class native code
-across scalar, vector, string, container, service, and async workloads.
-
-Main optimization tracks:
-
-- direct counting-loop lowering for `for ... in range(...)`
-- SSA-based scalar optimization for hot MIR paths
-- scalar loop optimization for nested and branchy numeric workloads
-- packed vector runtime fast paths for CPU-side math kernels
-- explicit LLVM CPU tuning flags such as `--llvm-opt`, `--cpu`, and
-  `--fast-math`
-- benchmark suites for Talqor v1.0 vs v1.2 vs C++ vs Python
-
-In practice, this release is about reducing runtime/iterator overhead,
-improving middle-end scalar optimization quality, and making AOT output more
-competitive on real CPUs.
-
-Relevant documents and reports:
-
-- [`docs/optimize_v12.md`](docs/optimize_v12.md)
-- [`bench/cross/v12_targeted_report.md`](bench/cross/v12_targeted_report.md)
-- [`bench/cross/v12_scaling_report.md`](bench/cross/v12_scaling_report.md)
-
-## Why Talqor
-
-Talqor is trying to occupy a specific space:
-
-- higher-level than C/C++
-- native-compiled rather than VM-first
-- explicit compiler architecture rather than ad hoc transpilation
-- practical interop with host/runtime systems
-- a path from general-purpose language tooling to future AI-native execution
-
-That means Talqor cares about both language features and the full delivery
-stack around them: native codegen, stdlib, CLI tooling, packages, registry,
-docs, and benchmark evidence.
-
-## Feature Overview
-
-Implemented today:
-
-- handwritten lexer, parser, AST, HIR, MIR, and codegen pipeline
-- modules, closures, iterators, classes, structures, exceptions
-- async/await lowering, task scheduler, timer, and basic async I/O future
-- Cranelift JIT, Cranelift AOT, and LLVM AOT
-- C ABI import support
-- embedded CPython bridge
-- CLI commands for `run`, `build`, `repl`, `test`, `fmt`, `doc`, `lsp`
-- package workflow based on `talqor.toml` and `talqor.lock`
-- self-hostable package registry
-- built-in native modules such as `json`, `fs`, `time`, `hashlib`, and
-  `brook`
-- Talqor-native starter packages such as `numpy`, `scipy`, and `pandas`
-- tree-sitter grammar and a minimal LSP server
+3. **High First-Try Accuracy**
+   - **Scoped Typed HIR**: Pure lexically scoped, thread-safe HIR lowering (no `thread_local!` side-tables) with parameterized homogeneous `list[T]`, nominal `Class(Name)` preservation, compositional member and element type propagation across arbitrary chains (`a.b.c`, `a.f().g()`, `xs[i].x`), explicit `T?` nullability with flow-sensitive non-null narrowing (`if x != none`, `while cur != none`, early-return guards), explicit `(T)(expr)` cast lowering, and table-driven stdlib intrinsics.
+   - **Fail-fast static diagnostics**: Undeclared identifiers, missing `self.`, type or arity mismatches, nullability violations, `@private` access errors, and `const` mutations report exact half-open byte `Span`s (`line:col`) and halt compilation cleanly before MIR lowering—zero silent fallbacks.
 
 ## Quick Example
 
+Idiomatic Talqor v1.8 (`AI-Better`) syntax:
+
 ```talqor
-from math import sqrt;
+from math import sqrt
 
-let acc = 0.0;
+struct Vec2 {
+    x: float
+    y: float
 
-for i in range(1000000) run {
-    acc = acc + sqrt((i * 0.000001) + 1.0);
+    fn norm() -> float {
+        return sqrt(self.x * self.x + self.y * self.y)
+    }
 }
 
-print(acc);
+class Trajectory {
+    samples: list[float]
+    gain = 1.0
+
+    fn _init(n: int, gain: float) {
+        self.samples = [0.0; n]
+        self.gain = gain
+    }
+
+    fn populate(step: float) -> float {
+        let total = 0.0
+        let n = len(self.samples)
+        for i in 0..n {
+            let p = Vec2(float(i) * step, 1.0)
+            let val = p.norm() * self.gain
+            self.samples[i] = val
+            if val > 1.0 {
+                total += val
+            }
+        }
+        return total
+    }
+}
+
+let tr = Trajectory(1000, 1.25)
+print(tr.populate(0.01))
 ```
 
-Run it with the default JIT:
+> **Backward Compatibility**: Legacy v1.0–v1.7 syntax—including `def func`, `def class`, `def structure`, qualified types (`Number.int64`, `Number.float64`, `Const.bool`, `Character.string`, `Dataset.list`), `new Type(...)`, `for i in range(n) run { ... }`, parenthesized conditions, and explicit `;`—lowers to the exact same HIR/MIR constructs and remains 100% supported.
+
+Run immediately with Cranelift JIT or compile to an optimized native executable:
 
 ```powershell
-cargo run -p talqor-cli -- run examples\hello.tq
+# Fast edit-run cycle via Cranelift JIT
+cargo run -p talqor-cli -- run examples/hello.tq
+
+# Native AOT binary via Cranelift (-O2 default)
+cargo run -p talqor-cli -- build examples/hello.tq -o hello
+
+# Release native AOT binary via LLVM 18 + ThinLTO
+cargo run -p talqor-cli --features llvm -- build examples/hello.tq --backend=llvm -O2 --thinlto -o hello_llvm
 ```
 
-Build a native executable:
+## Official Benchmark Suite: Are We Fast Yet? (`bench/awfy/`)
+
+Talqor v1.8 includes an automated, reproducible **Performance × LLM Token Efficiency** evaluation suite under [`bench/awfy/`](bench/awfy/README.md), built on the standard held-out **Are We Fast Yet? (AWFY)** benchmark suite.
+
+- **Evaluated compiler & runtime lanes**:
+  - **Talqor LLVM 18 AOT**: `talqor build --backend=llvm -O2 --thinlto`
+  - **Talqor Cranelift AOT**: `talqor build --backend=cranelift -O2`
+  - **C++17 Native Baselines**: GCC 16.2 (`-O2 -std=c++17`) and Clang 18.1 (`-O2 -std=c++17`)
+  - **Python Baseline**: CPython 3.10
+- **Workloads & verification**: 9 microbenchmarks (`Mandelbrot`, `NBody`, `Sieve`, `Permute`, `Queens`, `Towers`, `Bounce`, `List`, `Storage`) plus 5 Phase-4 macrobenchmark entries (`Json`, `Havlak`, `CD`, `Richards`, `DeltaBlue`) declared in [`bench/awfy/suite.py`](bench/awfy/suite.py). Every benchmark verifies its official AWFY checksum in-process on every warmup and measured iteration.
+- **Fair LLM token accounting ([`bench/awfy/tokens.py`](bench/awfy/tokens.py))**: Measures core algorithm source tokens under both `tiktoken` `o200k_base` and `cl100k_base` alongside stripped non-empty LOC, excluding shared harness and RNG boilerplate identically across C++, Python, and Talqor while preserving explicit `self.` intact.
+
+One-command reproduction (using a Python 3.10+ environment with `tiktoken` and `matplotlib`, such as `bench/awfy/.venv`):
 
 ```powershell
-cargo run -p talqor-cli -- build examples\hello.tq -o hello
+# 1. Measure core LLM tokens (o200k_base & cl100k_base) and stripped LOC across C++, Python, and Talqor
+.\bench\awfy\.venv\Scripts\python.exe bench\awfy\tokens.py
+
+# 2. Compile, verify checksums, benchmark all lanes, and emit JSON/Markdown + Pareto chart
+.\bench\awfy\.venv\Scripts\python.exe bench\awfy\run_awfy.py
+
+# 3. Re-render the 3-panel Performance x Token Pareto frontier chart from a result JSON
+.\bench\awfy\.venv\Scripts\python.exe bench\awfy\plot_pareto.py `
+  --input bench\awfy\results\latest.json `
+  --output bench\awfy\results\pareto_latest.png
 ```
 
-Build an LLVM-tuned native executable:
+See [`bench/awfy/README.md`](bench/awfy/README.md) for `--suite`, `--benchmarks`, `--lanes`, and custom binary flags, and [`bench/cross/README.md`](bench/cross/README.md) for historical v1.2–v1.7 internal regression suites.
 
-```powershell
-cargo run -p talqor-cli --features llvm -- build bench\cross\cases\nested_numeric_loop.tq --backend=llvm --llvm-opt=O3 --cpu=native -o nested_numeric_loop_native
-```
-
-## Getting Started
+## Getting Started & CLI Workflow
 
 ### Requirements
 
 Base requirements:
 
-- Rust toolchain with Cargo
-- a C/C++ toolchain usable by `rustc`
+- Rust toolchain (`rustc` and `cargo`)
+- A host C/C++ toolchain and system linker usable by `rustc` (e.g., Visual Studio 2022 `vcvars64.bat` on Windows MSVC, or `cc` on Linux/macOS)
 
 Optional requirements:
 
-- LLVM 18 for the LLVM backend (`--features llvm`)
-- Python 3.8+ with development libraries for the CPython bridge
-  (`--features python`)
-- Node.js if you want to work on `tools/tree-sitter-talqor`
+- **LLVM 18 + `clang`** for the LLVM AOT backend (`--features llvm`); run [`crates/talqor-rt/build-thinlto.ps1`](crates/talqor-rt/build-thinlto.ps1) once to prebuild the ThinLTO runtime archive for `--thinlto`
+- **Python 3.8+ development libraries** for the embedded CPython bridge (`--features python`)
+- **Python 3.10+ with `tiktoken` and `matplotlib`** for running [`bench/awfy/`](bench/awfy/README.md)
+- **Node.js** for regenerating or testing [`tools/tree-sitter-talqor`](tools/tree-sitter-talqor)
 
-### Common Commands
+### Compilation Modes
 
-Run an example:
+| Mode | Command | Default MIR Opt | Best For |
+|---|---|---|---|
+| **Cranelift JIT** | `talqor run <file.tq>` (or `talqor <file.tq>`) | `-O1` | Instant edit-run development and scripting |
+| **Cranelift AOT** | `talqor build <file.tq> --backend=cranelift -O2` | `-O2` | Fast standalone native binary builds without LLVM |
+| **LLVM 18 AOT** | `talqor build <file.tq> --backend=llvm -O2 --thinlto` | `-O2` | Maximum CPU performance and cross-runtime LTO inlining |
+
+Additional `talqor build --backend=llvm` tuning flags include `--llvm-opt=O2|O3`, `--cpu=generic|native`, `--fast-math`, `--lto`, `--thinlto`, and `--pgo-generate` / `--pgo-use`.
+
+### Developer & Tooling Commands
 
 ```powershell
-cargo run -p talqor-cli -- run examples\hello.tq
-```
+# Run a program with the JIT (supports -O0, -O1, -O2, --timings, --mir-stats)
+cargo run -p talqor-cli -- run examples/hello.tq
 
-Run the Talqor test set:
+# Start the interactive JIT REPL
+cargo run -p talqor-cli -- repl
 
-```powershell
+# Build a release AOT executable with LLVM 18 and ThinLTO
+cargo run -p talqor-cli --features llvm -- build examples/hello.tq --backend=llvm -O2 --thinlto -o hello
+
+# Run the Talqor convention test suite (positive tests and *_fail.tq diagnostics)
 cargo run -p talqor-cli -- test
-```
 
-Format Talqor source:
+# Format Talqor source files (or verify formatting in CI with --check)
+cargo run -p talqor-cli -- fmt --check examples/hello.tq
 
-```powershell
-cargo run -p talqor-cli -- fmt examples\hello.tq
-```
+# Generate Markdown API documentation (default output: target/talqor-docs)
+cargo run -p talqor-cli -- doc examples/hello.tq -o target/talqor-docs
 
-Generate Markdown docs:
-
-```powershell
-cargo run -p talqor-cli -- doc examples\hello.tq
-```
-
-Start the language server:
-
-```powershell
+# Launch the Talqor Language Server Protocol (LSP) server over stdio
 cargo run -p talqor-cli -- lsp
 ```
 
-Run the stdlib / ecosystem smoke:
+The CLI also provides `talqor import` (for converting external ML/data assets into Talqor JSON assets) and `talqor translate` (for translating a restricted pure-Python package subset into a local Talqor package scaffold).
 
-```powershell
-cargo run -p talqor-cli -- run examples\test_v11_stdlib.tq
-```
+## Embedded Standard Library & First-Party Packages
 
-## Compilation Modes
+### Embedded Standard Library (11 Modules)
 
-### Cranelift JIT
+All 11 modules under [`stdlib/`](stdlib) are embedded directly into the compiler binary and backed by compiler intrinsics or native runtime symbols:
 
-Best for fast edit/run iteration.
+- `math` — numeric constants and math intrinsics (`sqrt`, `sin`, `cos`, `tan`, `abs`, `floor`, `ceil`, `pow`, `log`, `exp`, etc.)
+- `string` — string inspection, searching, trimming, splitting, joining, replacement, and case conversion
+- `io` — console and file stream reading/writing helpers, including async line I/O
+- `json` — structured JSON parsing and serialization
+- `sys` — CLI argument inspection, environment variables, and process exit helpers
+- `path` — cross-platform path joining, normalization, directory, basename, and extension helpers
+- `fs` — convenience wrappers for text/JSON file operations, directory management, and path checks
+- `time` — host clock timestamps (`now_ms`) and sleep helpers
+- `hashlib` — native `sha1` and `sha256` cryptographic digests
+- `argparse` — declarative CLI flag, option, and positional argument parsing
+- `brook` — lightweight Flask-style development HTTP microframework serving static text, HTML, and JSON routes
 
-- command: `talqor run`
-- includes parsing, lowering, and JIT startup cost
-- good default for development
+### First-Party Packages (10 Packages)
 
-### Cranelift AOT
+The repository ships 10 Talqor-native installable packages under [`packages/`](packages), implemented in Talqor over native runtime and tensor kernels (not vendored Python wrappers):
 
-Best for simple native executable generation and baseline AOT comparison.
+- **Scientific & Data Computing**:
+  - [`numpy`](packages/numpy) — vector/array construction, elementwise math, reductions, dot products, linear algebra (`numpy.linalg`), and summary statistics (`numpy.stats`)
+  - [`scipy`](packages/scipy) — vector norms and spatial distance/similarity routines (`scipy.spatial`)
+  - [`pandas`](packages/pandas) — numeric series helpers, descriptive statistics (`pandas.stats`), and JSON series I/O (`pandas.io`)
+- **Tensor & Machine Learning**:
+  - [`tensor`](packages/tensor) — N-dimensional tensor creation, views/reshaping, matrix/convolution kernels, activations, dynamic reverse-mode autograd, and device/backend controls
+  - [`nn`](packages/nn) — neural network modules (`Linear`, `Embedding`, `LayerNorm`, `RMSNorm`, `Dropout`, `Sequential`) and functional activations (`relu`, `gelu`, `silu`, `softmax`)
+  - [`optim`](packages/optim) — gradient optimizers (`SGD`, `Momentum`, `Adam`, `AdamW`)
+  - [`losses`](packages/losses) — training objectives (`mse_loss`, `bce_loss`, `cross_entropy_loss`)
+  - [`metrics`](packages/metrics) — evaluation metrics (`mse_value`, `binary_accuracy`)
+  - [`data`](packages/data) — dataset and mini-batch iteration utilities (`Batch`, `TensorDataset`, `DataLoader`)
+  - [`random`](packages/random) — seeded random tensor initialization and dropout helpers (`randn_tensor`, `dropout_tensor`)
 
-- command: `talqor build --backend=cranelift`
-- used heavily in benchmark panels for v1.0 vs v1.2 comparison
+### Package & Registry Workflow
 
-### LLVM AOT
+Projects declare metadata, dependencies, and registries in `talqor.toml`, with deterministic versions and SHA-256 checksums pinned in `talqor.lock` and materialized under `.talqor/packages/<name>/<version>/`.
 
-Best for CPU-heavy release builds.
-
-- feature gate: `cargo build -p talqor-cli --features llvm`
-- command: `talqor build --backend=llvm`
-- tuning flags:
-  - `--llvm-opt=O2|O3`
-  - `--cpu=generic|native|...`
-  - `--fast-math`
-
-Current recommendation:
-
-- use Cranelift JIT while iterating
-- use LLVM AOT for release-oriented CPU benchmarks and native binaries
-
-### Python Bridge
-
-Talqor can embed CPython through explicit `py_*` builtins:
-
-```talqor
-let math = py_import("math");
-let root = py_call(math, "sqrt", [81.0]);
-print(py_to_float(root));
-```
-
-This is an interoperability layer, not an acceleration layer.
-
-## Standard Library
-
-Embedded stdlib modules currently include:
-
-- `math`
-- `string`
-- `io`
-- `json`
-- `sys`
-- `path`
-- `fs`
-- `time`
-- `hashlib`
-- `argparse`
-- `brook`
-
-Highlights:
-
-- `math`: intrinsic lowering for common numeric functions
-- `json`: statically shaped object/array parsing and emission
-- `fs`: convenience wrappers over text and JSON file operations
-- `argparse`: simple CLI flag/value parsing
-- `time`: host clock and sleep helpers
-- `hashlib`: `sha1` and `sha256`
-- `brook`: a small Flask-like development helper with static text/HTML/JSON
-  routes
-
-`brook` currently serves predeclared responses. Dynamic request handlers and
-callback-style routing are intentionally deferred until Talqor has a stable
-native callback ABI.
-
-## Package Ecosystem
-
-Talqor 1.1 introduced the ecosystem layer above the embedded stdlib.
-
-Projects use:
-
-- `talqor.toml` for package metadata, dependencies, and registry configuration
-- `talqor.lock` for resolved versions and checksums
-
-Installed packages are materialized under:
-
-```text
-.talqor/
-  packages/
-    <name>/
-      <version>/
-```
-
-Core package commands:
+Supported package and registry commands:
 
 - `talqor init [dir]`
-- `talqor install`
-- `talqor install <package> [version] [--registry ...]`
 - `talqor add <package> [version] [--registry ...]`
+- `talqor install` / `talqor install <package> [version] [--registry ...]`
 - `talqor uninstall <package>`
 - `talqor search [query] [--registry ...]`
 - `talqor publish [dir] [--registry ...]`
 - `talqor registry serve [--root dir] [--addr host:port]`
 - `talqor registry index [--url ...]`
 
-Example local workflow:
+Example local project workflow:
 
 ```powershell
 talqor init demo
 cd demo
-talqor install numpy --registry http://127.0.0.1:9913
-talqor install scipy --registry http://127.0.0.1:9913
-talqor run src\main.tq
+talqor add numpy --registry http://127.0.0.1:9913
+talqor add tensor --registry http://127.0.0.1:9913
+talqor run src/main.tq
 ```
-
-The first registry backend is intentionally simple:
-
-- HTTP + JSON
-- self-hostable
-- disk-backed metadata and artifacts
-- suitable for local teams and early hosted deployment
-
-## Scientific Packages
-
-The repository includes Talqor-native starter packages under
-[`packages/`](packages):
-
-- `numpy`
-- `scipy`
-- `pandas`
-
-These are not vendored Python packages. They are Talqor packages backed by
-native runtime kernels and Talqor source modules.
-
-Examples of exposed surface:
-
-- `numpy`: vector construction, reductions, dot products, scaling, variance
-- `numpy.linalg`: norms and distances
-- `numpy.stats`: mean, standard deviation, variance
-- `scipy`: vector norms and distances
-- `scipy.spatial`: cosine similarity and Euclidean distance
-- `pandas`: numeric series-style helpers
-- `pandas.stats`: lightweight `describe`
-- `pandas.io`: JSON series read/write helpers
-
-## Performance and Benchmarks
-
-Talqor v1.2 is the first release in this repository with an explicit
-benchmark-driven CPU optimization track.
-
-The benchmark area lives under [`bench/`](bench), with cross-language reports
-and plotting scripts under [`bench/cross/`](bench/cross).
-
-Current benchmark assets include:
-
-- targeted v1.2 comparison suite:
-  [`bench/cross/v12_targeted_report.md`](bench/cross/v12_targeted_report.md)
-- scaling suite with error-bar plots:
-  [`bench/cross/v12_scaling_report.md`](bench/cross/v12_scaling_report.md)
-- no-Python comparison plots:
-  [`bench/cross/v12_scaling_report_no_python.md`](bench/cross/v12_scaling_report_no_python.md)
-
-The v1.2 optimization work is primarily validated on:
-
-- scalar hot loops
-- nested numeric loops
-- branch-heavy numeric control flow
-- packed vector kernels
-- LLVM AOT CPU tuning behavior
 
 ## Native Interop
 
-Talqor currently has two different interoperability layers.
+Talqor provides two explicit host interoperability boundaries:
 
-### C ABI
+### C ABI (`extern "C"`)
 
-Talqor supports `extern "C"` imports. In the current 1.x line, that boundary
-is intentionally narrow:
+Talqor supports `extern "C" fn` declarations (as well as legacy `extern "C" def func`; [ADR 0001](docs/adr/0001-c-abi-extern-declarations.md)). In the 1.x line, the C ABI boundary is intentionally import-only and scalar-first:
 
-- import-only
-- scalar-first
-- supported types: `Int64`, `Float64`, `Bool`, `String`, `Void`
+- Supported types: `int` (`Int64`), `float` (`Float64`), `bool` (`Bool`), `str` (`String`), and `Void`
+- `str` crosses the boundary as an opaque ARC-managed `TalqorString` pointer rather than a raw `char*`
+- Exceptions (`raise` / `giveup`) do not unwind across `extern "C"` frames
 
-`String` is passed as a Talqor-managed heap pointer, not a raw `char*`.
-Complex Talqor heap structures do not yet cross the C boundary directly.
+### Python Embedding (`--features python`)
 
-Talqor's built-in native modules are implemented through the same idea:
-compiler-visible functions are lowered to host runtime symbols with
-`extern "C"`-style signatures.
+When built with `--features python`, Talqor embeds CPython via explicit `py_*` builtins ([ADR 0004](docs/adr/0004-python-embedding-strategy.md)):
 
-### Python Embedding
+```talqor
+let py_math = py_import("math")
+let root = py_call(py_math, "sqrt", [81.0])
+print(py_to_float(root))
+```
 
-Talqor can embed CPython through explicit `py_*` builtins. This is useful for
-ecosystem access, but it does not make Python code itself faster.
+This bridge provides ecosystem interoperability with host Python libraries rather than native speedups for Python code.
 
 ## Repository Layout
 
 ```text
 crates/
-  talqor/        Compiler library: lexer -> parser -> AST -> HIR -> MIR -> codegen
-  talqor-cli/    CLI frontend, package manager, registry client/server, tooling commands
-  talqor-rt/     Runtime library used by AOT output
-docs/            Specs, ADRs, architecture notes, and ecosystem design docs
-examples/        Example Talqor programs and smoke fixtures
-packages/        Talqor-native installable packages
-stdlib/          Embedded stdlib source modules
-tools/           Editor tooling, including tree-sitter-talqor
-bench/           Benchmarks, comparison scripts, and reports
-tests/           Project test area
+  talqor/                 Core compiler library (lexer -> parser -> AST -> Typed HIR -> MIR/MidMIR/LowMIR -> Cranelift/LLVM) & embedded runtime
+  talqor-cli/             CLI frontend (run/build/repl/test/fmt/doc/lsp/import/translate), package manager, and HTTP registry
+  talqor-rt/              Static runtime library linked into AOT executables (including build-thinlto.ps1)
+stdlib/                   11 compile-time embedded standard library modules (.tq)
+packages/                 10 first-party Talqor-native scientific and ML packages
+examples/                 Example programs, language smoke tests (test_*.tq), and negative diagnostic fixtures (*_fail.tq)
+bench/
+  awfy/                   Official v1.8 Are We Fast Yet? (Performance x LLM Token) cross-language benchmark suite
+  cross/                  Historical v1.2-v1.7 microbenchmark and regression suites
+tools/
+  tree-sitter-talqor/     Tree-sitter grammar and syntax highlighting queries for Talqor (including v1.8 syntax)
+paper/                    Technical papers and release reports
+docs/                     Language specifications, v1.8 planning/handoff docs, ADRs, architecture notes, and historical archives
 ```
 
 ## Documentation Map
 
-Core entry points:
+### v1.8 (AI-Better) Architecture & Roadmap
 
-- [`docs/tech/v1-boundary.md`](docs/tech/v1-boundary.md)
-- [`docs/tech/1.1-ecosystem.md`](docs/tech/1.1-ecosystem.md)
-- [`docs/optimize_v12.md`](docs/optimize_v12.md)
-- [`docs/tech/architecture.md`](docs/tech/architecture.md)
-- [`docs/spec/grammar.md`](docs/spec/grammar.md)
-- [`docs/spec/semantics.md`](docs/spec/semantics.md)
+- [`docs/v18/README.md`](docs/v18/README.md) — v1.8 documentation entry point
+- [`docs/v18/PROJECT_OVERVIEW.md`](docs/v18/PROJECT_OVERVIEW.md) — full workspace map, compiler/runtime internals, and toolchain setup
+- [`docs/v18/AI_BETTER_PLAN.md`](docs/v18/AI_BETTER_PLAN.md) — v1.8 North Star metrics, locked architectural decisions, and Phase 0–4 roadmap
+- [`docs/v18/CURRENT_STATE.md`](docs/v18/CURRENT_STATE.md) — baseline audit, test inventory, and AWFY measurements
 
-Key ADRs:
+### Language Specification
+
+- [`docs/spec/grammar.md`](docs/spec/grammar.md) — normative lexical and EBNF surface grammar (v1.0–v1.8)
+- [`docs/spec/semantics.md`](docs/spec/semantics.md) — frozen static typing, ownership, inference, and runtime semantic rules
+
+### Architecture Decision Records (ADRs 0001–0012)
 
 - [`docs/adr/0001-c-abi-extern-declarations.md`](docs/adr/0001-c-abi-extern-declarations.md)
 - [`docs/adr/0002-llvm-backend-strategy.md`](docs/adr/0002-llvm-backend-strategy.md)
 - [`docs/adr/0003-async-await-model.md`](docs/adr/0003-async-await-model.md)
 - [`docs/adr/0004-python-embedding-strategy.md`](docs/adr/0004-python-embedding-strategy.md)
 - [`docs/adr/0005-ecosystem-package-registry-and-native-libraries.md`](docs/adr/0005-ecosystem-package-registry-and-native-libraries.md)
+- [`docs/adr/0006-tensor-memory-model.md`](docs/adr/0006-tensor-memory-model.md)
+- [`docs/adr/0007-backend-adapter-abi.md`](docs/adr/0007-backend-adapter-abi.md)
+- [`docs/adr/0008-autograd-model.md`](docs/adr/0008-autograd-model.md)
+- [`docs/adr/0009-device-abstraction.md`](docs/adr/0009-device-abstraction.md)
+- [`docs/adr/0010-ecosystem-format-compatibility.md`](docs/adr/0010-ecosystem-format-compatibility.md)
+- [`docs/adr/0011-owned-runtime-values.md`](docs/adr/0011-owned-runtime-values.md)
+- [`docs/adr/0012-ai-better-syntax-and-typed-hir.md`](docs/adr/0012-ai-better-syntax-and-typed-hir.md)
 
-Long-term direction:
+### Architecture, Ecosystem, & Long-Term 2.0 Notes
 
+- [`docs/tech/architecture.md`](docs/tech/architecture.md)
+- [`docs/tech/v1-boundary.md`](docs/tech/v1-boundary.md)
+- [`docs/tech/1.1-ecosystem.md`](docs/tech/1.1-ecosystem.md)
 - [`docs/tech/2.0-long-term-goal.md`](docs/tech/2.0-long-term-goal.md)
 - [`docs/tech/2.0-ai-roadmap.md`](docs/tech/2.0-ai-roadmap.md)
 - [`docs/tech/2.0-execution-plan.md`](docs/tech/2.0-execution-plan.md)
-
-Historical archive:
-
 - [`docs/archive/v1/README.md`](docs/archive/v1/README.md)
 
 ## Current Limitations
 
-- `talqor fmt` is AST-based and currently refuses to rewrite files with
-  comments, because comment-preserving trivia formatting is not implemented.
-- the LSP server is usable, but still lightweight compared with mature
-  ecosystem language servers
-- the C ABI is intentionally narrow in 1.x
-- the package registry is practical, but not yet a final large-scale public
-  registry design
-- `brook` is a development microframework, not yet a full async web framework
-- tensor/AI acceleration is part of the 2.0 direction, not part of the v1.2
-  CPU optimization scope
-
-## Roadmap
-
-The shipped path so far is:
-
-- v1 core language/runtime/compiler
-- v1.1 ecosystem foundation
-- v1.2 CPU optimization and benchmark track
-
-The active long-term direction after that is Talqor 2.0 as an AI-native
-execution platform. See:
-
-- [`docs/tech/2.0-long-term-goal.md`](docs/tech/2.0-long-term-goal.md)
-- [`docs/tech/2.0-ai-roadmap.md`](docs/tech/2.0-ai-roadmap.md)
-- [`docs/tech/2.0-execution-plan.md`](docs/tech/2.0-execution-plan.md)
+- `talqor fmt` formats AST structure into canonical v1.8 syntax and currently refuses to rewrite files containing comments until comment-preserving trivia formatting is implemented.
+- `enum` declarations currently lower unit variants with integer discriminants; payload tagged-union variants (`Variant(T1, T2)`) and `match` are reserved in the AST for v1.8 Phase 4.
+- Built-in parameterized container typing currently covers `list[T]` (and nullable `T?`); user-defined generic functions/types and parameterized `dict[K, V]` / `tuple[...]` are deferred.
+- `extern "C"` in 1.x is import-only and scalar-first; complex Talqor heap containers do not cross the C ABI directly.
+- `brook` is a lightweight development helper serving predeclared static routes rather than dynamic callback handlers.
+- `talqor lsp` provides diagnostics, document symbols, hover, completion, and go-to-definition, while cross-workspace refactoring remains lightweight.
 
 ## License
 

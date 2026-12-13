@@ -154,7 +154,19 @@ fn collect_matching_files(
 fn should_skip_dir(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
-        .map(|name| matches!(name, ".git" | "target" | "node_modules"))
+        .map(|name| {
+            matches!(
+                name,
+                ".git"
+                    | "target"
+                    | "node_modules"
+                    | ".venv"
+                    | "venv"
+                    | "dist"
+                    | ".talqor"
+                    | "__pycache__"
+            )
+        })
         .unwrap_or(false)
 }
 
@@ -308,5 +320,79 @@ mod tests {
             find_identifier_at(with_bom, line_col_to_offset(with_bom, 1, 4)),
             Some(("beta".to_string(), Span::new(22, 26)))
         );
+    }
+
+    #[test]
+    fn collect_talqor_files_skips_venvs_dist_and_cache_dirs() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+        for skipped in [
+            ".git",
+            "target",
+            "node_modules",
+            ".venv",
+            "venv",
+            "dist",
+            ".talqor",
+            "__pycache__",
+        ] {
+            assert!(
+                should_skip_dir(Path::new(skipped)),
+                "expected '{}' to be skipped",
+                skipped
+            );
+        }
+        for kept in ["src", "stdlib", "examples", "tests", "pkg"] {
+            assert!(
+                !should_skip_dir(Path::new(kept)),
+                "expected '{}' not to be skipped",
+                kept
+            );
+        }
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock after epoch")
+            .as_nanos();
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "talqor_tooling_skip_test_{}_{}_{}",
+            std::process::id(),
+            nanos,
+            seq
+        ));
+
+        fs::create_dir_all(root.join("src")).expect("create src dir");
+        let root_file = root.join("main.tq");
+        let src_file = root.join("src").join("helper.tq");
+        fs::write(&root_file, "let x = 1\n").expect("write root tq");
+        fs::write(&src_file, "fn id(v: int) -> int {\n    return v\n}\n").expect("write src tq");
+        fs::write(root.join("README.md"), "# readme\n").expect("write non-tq");
+
+        for skipped_dir in [
+            ".venv/lib",
+            "venv/site-packages",
+            "dist/pkg",
+            ".talqor/cache",
+            "__pycache__",
+            ".git/hooks",
+            "target/debug",
+            "node_modules/dep",
+        ] {
+            let dir = root.join(skipped_dir);
+            fs::create_dir_all(&dir).expect("create skipped dir");
+            fs::write(dir.join("ignored.tq"), "let bad = 1\n").expect("write ignored tq");
+        }
+
+        let collected = collect_talqor_files(std::slice::from_ref(&root));
+        let _ = fs::remove_dir_all(&root);
+
+        let collected = collected.expect("collect_talqor_files should succeed");
+        let mut expected = vec![root_file, src_file];
+        expected.sort();
+        assert_eq!(collected, expected);
     }
 }

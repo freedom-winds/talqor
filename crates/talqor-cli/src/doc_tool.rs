@@ -91,6 +91,9 @@ fn output_relative_path(path: &Path) -> PathBuf {
             return relative.to_path_buf();
         }
     }
+    if path.is_relative() {
+        return path.to_path_buf();
+    }
     path.file_name()
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("module.tq"))
@@ -116,7 +119,11 @@ fn render_module_doc(path: &Path, program: &ast::Program) -> String {
         match decl {
             ast::TopLevelDecl::Import(import_decl) => imports.push(format_import(import_decl)),
             ast::TopLevelDecl::Export(export_decl) => {
-                exports.extend(export_decl.names.iter().map(|name| name.node.clone()));
+                for name in &export_decl.names {
+                    if !exports.contains(&name.node) {
+                        exports.push(name.node.clone());
+                    }
+                }
             }
             ast::TopLevelDecl::VarDecl(var_decl) => {
                 globals.push(pretty::var_decl_signature(var_decl))
@@ -229,52 +236,47 @@ fn format_import(import_decl: &ast::ImportDecl) -> String {
             }
         }
         ast::ImportItems::Names(names) => {
-            let mut out = format!("from {}", module_path);
-            if let Some(mode) = import_decl.mode {
-                out.push(' ');
-                out.push_str(match mode {
-                    ast::ImportMode::Strict => "strict",
-                    ast::ImportMode::Loose => "loose",
-                });
-            }
-            out.push_str(" import ");
-            out.push_str(
-                &names
-                    .iter()
-                    .map(|name| name.node.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            );
-            if let Some(alias) = &import_decl.alias {
-                out.push_str(" as ");
-                out.push_str(&alias.node);
-            }
-            out
+            let items = names
+                .iter()
+                .map(|name| name.node.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            format_from_import(&module_path, import_decl.mode, &items, import_decl.alias.as_ref())
         }
         ast::ImportItems::Wildcard => {
-            let mut out = format!("from {}", module_path);
-            if let Some(mode) = import_decl.mode {
-                out.push(' ');
-                out.push_str(match mode {
-                    ast::ImportMode::Strict => "strict",
-                    ast::ImportMode::Loose => "loose",
-                });
-            }
-            out.push_str(" import *");
-            if let Some(alias) = &import_decl.alias {
-                out.push_str(" as ");
-                out.push_str(&alias.node);
-            }
-            out
+            format_from_import(&module_path, import_decl.mode, "*", import_decl.alias.as_ref())
         }
     }
+}
+
+fn format_from_import(
+    module_path: &str,
+    mode: Option<ast::ImportMode>,
+    items: &str,
+    alias: Option<&ast::Spanned<String>>,
+) -> String {
+    let mut out = format!("from {}", module_path);
+    if let Some(mode) = mode {
+        out.push(' ');
+        out.push_str(match mode {
+            ast::ImportMode::Strict => "strict",
+            ast::ImportMode::Loose => "loose",
+        });
+    }
+    out.push_str(" import ");
+    out.push_str(items);
+    if let Some(alias) = alias {
+        out.push_str(" as ");
+        out.push_str(&alias.node);
+    }
+    out
 }
 
 fn render_class_doc(class_decl: &ast::ClassDecl) -> String {
     let mut out = String::new();
     out.push_str(&format!("### `{}`\n\n", class_decl.name.node));
     out.push_str("```talqor\n");
-    out.push_str(&format!("def class {}\n", class_decl.name.node));
+    out.push_str(&format!("class {}\n", class_decl.name.node));
     out.push_str("```\n\n");
 
     let mut fields = Vec::new();
@@ -309,7 +311,7 @@ fn render_structure_doc(structure_decl: &ast::StructureDecl) -> String {
     let mut out = String::new();
     out.push_str(&format!("### `{}`\n\n", structure_decl.name.node));
     out.push_str("```talqor\n");
-    out.push_str(&format!("def structure {}\n", structure_decl.name.node));
+    out.push_str(&format!("struct {}\n", structure_decl.name.node));
     out.push_str("```\n\n");
 
     let mut fields = Vec::new();
@@ -358,4 +360,151 @@ fn render_enum_doc(enum_decl: &ast::EnumDecl) -> String {
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use talqor::parser;
+
+    #[test]
+    fn renders_v1_8_module_markdown_with_canonical_blocks() {
+        let source = "\
+export Activation, Vec2, Layer, forward
+export Layer
+
+import math as m
+from tensor.ops strict import dot, matmul
+from prelude loose import * as pre
+
+const EPS = 0.0001
+let global_cache: list[float]? = none
+
+extern \"C\" fn c_exp(x: float) -> float
+
+iter batches(total: int, size: int) {
+    yield size
+}
+
+enum Activation {
+    Relu,
+    Gelu = 2,
+    Linear,
+}
+
+struct Vec2 {
+    x: float,
+    y = 0.0,
+
+    fn length_sq() -> float {
+        return self.x * self.x + self.y * self.y
+    }
+}
+
+class Layer {
+    weights: list[float]
+    steps = 0
+    next: Layer? = none
+
+    fn _init(weights: list[float], next: Layer? = none) {
+        self.weights = weights
+        self.next = next
+    }
+
+    fn step_once() {
+        self.steps += 1
+    }
+}
+
+fn forward(xs: list[float], layer: Layer?) -> list[float] {
+    return xs
+}
+
+fn scale_factor(k: int) {
+    return k * 2
+}
+";
+        let (program, diag) = parser::parse(source);
+        assert!(
+            !diag.has_errors(),
+            "unexpected parse errors: {}",
+            diag.format(source, "<test>")
+        );
+
+        let markdown = render_module_doc(Path::new("neural.tq"), &program);
+
+        assert!(markdown.starts_with("# Module `neural`\n\nSource: `neural.tq`\n"));
+        assert!(!markdown.contains("def class"));
+        assert!(!markdown.contains("def structure"));
+
+        assert!(markdown.contains(
+            "## Exports\n\n- `Activation`\n- `Vec2`\n- `Layer`\n- `forward`\n"
+        ));
+        assert_eq!(
+            markdown.matches("- `Layer`\n").count(),
+            1,
+            "duplicate export names should be deduplicated"
+        );
+
+        assert!(markdown.contains(
+            "## Imports\n\n- `import math as m`\n- `from tensor.ops strict import dot, matmul`\n- `from prelude loose import * as pre`\n"
+        ));
+
+        assert!(markdown.contains("## Globals\n\n"));
+        assert!(markdown.contains("EPS = 0.0001`"));
+        assert!(markdown.contains("global_cache: list[float]? = none`"));
+
+        assert!(markdown.contains("## Functions\n\n"));
+        assert!(markdown.contains("forward(xs: list[float], layer: Layer?) -> list[float]`"));
+        assert!(markdown.contains("scale_factor(k: int)`"));
+
+        assert!(markdown.contains("## Iterators\n\n"));
+        assert!(markdown.contains("batches(total: int, size: int)`"));
+
+        assert!(markdown.contains("## Externs\n\n"));
+        assert!(markdown.contains("c_exp(x: float) -> float`"));
+
+        assert!(markdown.contains("## Classes\n\n### `Layer`\n\n```talqor\nclass Layer\n```\n\n"));
+        assert!(markdown.contains("weights: list[float]`"));
+        assert!(markdown.contains("steps = 0`"));
+        assert!(markdown.contains("next: Layer? = none`"));
+        assert!(markdown.contains("_init(weights: list[float], next: Layer? = none)`"));
+        assert!(markdown.contains("step_once()`"));
+
+        assert!(markdown.contains("## Structures\n\n### `Vec2`\n\n```talqor\nstruct Vec2\n```\n\n"));
+        assert!(markdown.contains("x: float`"));
+        assert!(markdown.contains("y = 0.0`"));
+        assert!(markdown.contains("length_sq() -> float`"));
+
+        assert!(markdown.contains(
+            "## Enums\n\n### `Activation`\n\n```talqor\nenum Activation\n```\n\nVariants:\n- `Relu`\n- `Gelu = 2`\n- `Linear`\n"
+        ));
+    }
+
+    #[test]
+    fn omits_empty_sections_and_canonicalizes_legacy_declarations() {
+        let source = "\
+import util
+def class LegacyBox {
+    let count: Number.int64 = 0;
+}
+def structure LegacyPoint {
+    let x: Number.float64 = 1.0;
+}
+";
+        let (program, diag) = parser::parse(source);
+        assert!(!diag.has_errors());
+
+        let markdown = render_module_doc(Path::new("legacy.tq"), &program);
+        assert!(markdown.contains("# Module `legacy`"));
+        assert!(markdown.contains("## Imports\n\n- `import util`\n"));
+        assert!(markdown.contains("```talqor\nclass LegacyBox\n```"));
+        assert!(markdown.contains("```talqor\nstruct LegacyPoint\n```"));
+        assert!(!markdown.contains("def class"));
+        assert!(!markdown.contains("def structure"));
+        assert!(!markdown.contains("## Exports"));
+        assert!(!markdown.contains("## Functions"));
+        assert!(!markdown.contains("## Externs"));
+        assert!(!markdown.contains("## Enums"));
+    }
 }
