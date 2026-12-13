@@ -1,13 +1,13 @@
-# Talqor Language Grammar Specification (v1 Official Edition)
+# Talqor Language Grammar Specification (v1.8 Edition)
 
 ## 0. Document Scope
 
-This document defines the **formal grammar** and **parsing boundaries** of Talqor v1.  
+This document defines the **formal grammar** and **parsing boundaries** of Talqor v1 (through v1.8 "AI-Better").
 The goals are:
 
 1. the grammar can be parsed unambiguously by a hand-written Lexer / Parser;
-2. the grammar is consistent with the object model, type system, runtime, and MIR design;
-3. grammar and calling rules frozen in v1 will not be broken in later minor versions.
+2. the grammar is consistent with the object model, static HIR type system, runtime, and MIR design;
+3. all grammar and calling rules frozen in v1.0–v1.7 remain **100% backward compatible** alongside the progressive short syntax introduced in v1.8 (ADR 0012).
 
 This document describes only **language-level grammar and visible semantics**. It does not discuss compiler implementation details.
 
@@ -22,15 +22,15 @@ This document describes only **language-level grammar and visible semantics**. I
 - `{}`: repeated zero or more times (used in EBNF)
 - `|`: alternative branch
 - `"`: literal terminal
-- `;`: terminator of a simple statement
-- `{ ... }`: code block
+- `;`: optional terminator of a simple statement (`StmtEnd`: satisfied by `;`, a line break outside unclosed `(...)` / `[...]`, lookahead `}`, or `EOF`; required when separating multiple statements on the same line)
+- `{ ... }`: mandatory code block (braceless single-statement bodies and indentation-only blocks are forbidden)
 - `//`: single-line comment
 - `/* ... */`: multi-line comment
 
 ### 1.2 Case Sensitivity
 
-Talqor keywords are case-sensitive.  
-For example, `def`, `class`, and `let` are keywords, while `Def`, `Class`, and `Let` are not.
+Talqor keywords are case-sensitive.
+For example, `fn`, `def`, `class`, `struct`, and `let` are keywords, while `Fn`, `Def`, `Class`, `Struct`, and `Let` are not.
 
 ### 1.3 Identifiers
 
@@ -56,13 +56,15 @@ The following names are reserved for the compiler and runtime and may not be use
 const let global local
 from import as strict loose export extern
 if elif else for while run in break continue
-def func class structure return new
+def func fn class structure struct enum return new self
 async await yield iter
 try except finally raise giveup
 and or not
 true false none
 vector
 ```
+
+Contextual type names (`int`, `i64`, `float`, `f64`, `bool`, `str`, `string`, `list`, `vec`, `dict`, `tuple`, `tensor`, and fixed-width integer/float aliases such as `i8`, `i16`, `i32`, `u8`, `u16`, `u32`, `u64`, `f32`) are **not** reserved keywords in the lexer. They lex as ordinary `Identifier` tokens and are recognized in `TypeRef` grammar positions so built-in conversion calls (`int(x)`, `float(x)`, `str(x)`) and qualified v1.0–v1.7 type paths (`Const.bool`, `Dataset.list`, `Dataset.dict`, `Dataset.tuple`) remain valid.
 
 ### 1.5 Comments
 
@@ -72,27 +74,56 @@ vector
 /* multi-line comment */
 ```
 
+### 1.6 Statement Termination (`StmtEnd`) and Newline Disambiguation
+
+Simple statements end at `StmtEnd`, which is satisfied by:
+
+1. an explicit semicolon `;`;
+2. a line break (`\n`) occurring outside unclosed parentheses `(...)` or brackets `[...]`;
+3. a closing brace `}` immediately ahead (for the final statement in a block);
+4. end of file (`EOF`).
+
+Multiple statements written on the same line must be separated by `;`. Inside unclosed `(...)` or `[...]`, line breaks are treated as ordinary whitespace.
+
+To guarantee unambiguous parsing when `;` is omitted across lines, four newline disambiguation rules apply outside unclosed `(...)` / `[...]`:
+
+1. **Bare `return`**: If a line break immediately follows `return`, it parses as a void `return;` and never consumes the next line's expression.
+2. **Postfix `(` and `[`**: A leading `(` or `[` after a line break starts a new statement (grouped expression, cast, tuple, or list literal) rather than continuing the previous line as a call or index suffix.
+3. **Explicit casts `(T)(x)`**: The operand `(x)` of a cast `(T)(x)` must appear on the same line as `(T)`; a parenthesized expression on the next line starts a new statement.
+4. **Leading unary `-`**: A leading `-` after a line break starts a new unary-negation statement rather than continuing the previous line as binary subtraction.
+
 ---
 
 ## 2. Type System
 
 ## 2.1 Type Overview
 
-The system types of Talqor v1 are divided into six major categories:
+The system types of Talqor v1 are organized into six built-in categories (`Number`, `Character`, `Exception`, `Dataset`, `Extended`, `Const`) and concise v1.8 single-token contextual type names that resolve to the exact same static and runtime types:
 
-- `Number`
-- `Character`
-- `Exception`
-- `Dataset`
-- `Extended`
-- `Const`
+| Short Type (v1.8) | Legacy / Qualified Equivalent (v1.0–v1.7) | Description |
+|---|---|---|
+| `int`, `i64` | `Number.int64` | 64-bit signed integer (default integer literal type) |
+| `i8`, `i16`, `i32`, `u8`, `u16`, `u32`, `u64` | `Number.int8` … `Number.uint64` | Fixed-width signed / unsigned integer aliases |
+| `float`, `f64` | `Number.float64` | 64-bit IEEE-754 float (default float literal type) |
+| `f32` | `Number.float32` | 32-bit IEEE-754 float alias |
+| `bool` | `Const.bool` | Boolean (`true` / `false`) |
+| `str`, `string` | `Character.string` | UTF-8 ARC-managed string |
+| `list[T]` | *(new in v1.8)* | Statically typed homogeneous mutable list of `T` |
+| `list` | `Dataset.list` | Unparameterized mutable list (`list[any]`) |
+| `vec`, `vector` | `Dataset.vector` | Homogeneous numeric vector |
+| `dict` | `Dataset.dict` | Key-value dictionary mapping |
+| `tuple` | `Dataset.tuple` | Fixed-length ordered tuple |
+| `tensor` | `Dataset.tensor`, `Extended.Tensor` | Multi-dimensional native tensor |
+| `T?` | `T?` | Nullable `T` (permits `T` or `none`) |
 
-Users may not create new categories, but they may create:
+Users may not create new built-in categories, but they may create:
 
-- user-defined classes (`class`)
-- user-defined structures (`structure`)
-- user-defined functions (`func`)
-- user-defined async functions (`async func`)
+- user-defined classes (`class` / `def class`)
+- user-defined structures (`struct` / `def structure`)
+- user-defined enumerations (`enum`)
+- user-defined functions (`fn` / `def func`)
+- user-defined async functions (`async fn` / `async def func`)
+- user-defined generator functions (`iter` / `def iter`)
 
 ## 2.2 Number
 
@@ -153,8 +184,11 @@ Dataset._auto_list
 Dataset.tuple
 Dataset._auto_tuple
 Dataset.vector
+Dataset.tensor
 Dataset.none
 ```
+
+Short equivalents: `dict`, `list[T]`, `list`, `tuple`, `vec` (or `vector`), and `tensor`.
 
 ## 2.6 Extended
 
@@ -164,6 +198,7 @@ Extended.Function
 Extended.Structure
 Extended.AsyncTask
 Extended.Iterator
+Extended.Tensor
 Extended.none
 ```
 
@@ -171,7 +206,7 @@ Notes:
 
 - this is a runtime object classification and does not mean that all objects under Extended must share the same layout;
 - `class` instances, closure objects, and async task objects all belong to the heap-object system;
-- at the language level, `structure` is a structure type and is classified at runtime as `Extended.Structure`, but its **default-value semantics** are independent of `class`.
+- at the language level, `struct` (`structure`) is a value-type structure and is classified at runtime as `Extended.Structure`, while its **value semantics** remain distinct from `class`.
 
 ## 2.7 Const
 
@@ -182,14 +217,14 @@ Const.none
 
 Literals:
 
-- `true`: `Const.bool`
-- `false`: `Const.bool`
+- `true`: `bool` (`Const.bool`)
+- `false`: `bool` (`Const.bool`)
 - `none`: `Const.none`
 
 Notes:
 
-- in v1, the Boolean type is uniformly `Const.bool`;
-- `true` / `false` are no longer treated as independent types;
+- the Boolean type is uniformly `bool` (`Const.bool`);
+- `true` / `false` are not treated as independent types;
 - the bare literal `none` always denotes `Const.none`;
 - category-prefixed `Number.none` / `Character.none` / `Dataset.none` / `Extended.none` / `Exception.none` are explicit category null constants.
 
@@ -197,15 +232,17 @@ Notes:
 
 Users may define:
 
-- `def class <Name> { ... }`
-- `def structure <Name> { ... }`
+- `class <Name> { ... }` (or `def class <Name> { ... }`)
+- `struct <Name> { ... }` (or `def structure <Name> { ... }`)
+- `enum <Name> { ... }` (unit enums with integer discriminants in v1.8)
 
-Both may appear as type names in:
+User-defined types may appear as type names in:
 
 - variable declarations
-- parameter declarations
+- parameter declarations (including type arguments such as `list[Point]`)
 - return type declarations
 - field declarations
+- explicit casts and nullable annotations (`Point?`)
 
 ---
 
@@ -245,12 +282,12 @@ Both may appear as type names in:
 
 ### 3.1.4 Default Inference Rules
 
-If the user does not write a suffix:
+If the user does not write a literal width suffix:
 
-- a decimal integer without a decimal point is inferred as `Number.int32` first, and promoted to the first type in the same series that can hold it if necessary;
-- a literal with a decimal point or scientific notation is inferred as `Number.float64` first;
-- `0b` / `0x` are tried as unsigned integer types first by default, then fall back to signed integer types;
-- if the compiler cannot yet determine the final type internally, it may temporarily use internal `auto`, but `auto` is not a user-writable type.
+- an unsuffixed decimal, binary (`0b`), or hexadecimal (`0x`) integer without a decimal point defaults to 64-bit signed `int` (`i64` / `Number.int64`), and narrows or widens to an explicitly annotated target integer/float type if representable;
+- an unsuffixed literal with a decimal point or scientific notation defaults to 64-bit floating point `float` (`f64` / `Number.float64`);
+- an explicit width suffix (`i8`, `u8`, `i32`, `u64`, `f32`, `f64`, `d128`, `h1024`, etc.) selects the corresponding `Number.*` type directly;
+- internal placeholder types (such as `Number.highauto` or `Dataset._auto_*`) are compiler-internal only and are not user-writable types.
 
 ## 3.2 Character Literals
 
@@ -330,17 +367,20 @@ Operands are required to be `Const.bool`, and `&&` / `||` use short-circuit eval
 
 Operands are required to be integer Number types.
 
-### 4.1.5 Other Operators
+### 4.1.5 Range, Assignment, and Structural Operators
 
+- `..`: half-open integer range (`start..end`, covering `[start, end)` with step `+1`)
 - `=`: assignment
+- `+=`, `-=`, `*=`, `/=`, `%=`, `<<=`, `>>=`: compound assignment operators (single evaluation of lvalue receiver and index)
 - `.`: member access
-- `:`: type annotation, key-value separator
+- `:`: type annotation, slice separator, key-value / struct-field separator
+- `;`: statement terminator, list repeat separator (`[val; n]`)
 - `->`: return type declaration
 - `=>`: single-expression shorthand for anonymous functions
 - `@`: annotation
 - `...`: variadic-argument collection / argument expansion
-- `[]`: indexing and slicing
-- `()`: calls and grouping
+- `[]`: indexing, slicing, list literals, and type arguments (`list[T]`)
+- `()`: calls, explicit casts `(T)(x)`, tuples, and grouping
 
 ## 4.2 Keyword-Form Logical Operators
 
@@ -357,20 +397,21 @@ From high to low:
 | Level | Operator/Form | Associativity |
 |---|---|---|
 | 1 | `()` call, `[]` index/slice, `.` member access | Left-associative |
-| 2 | unary `!`, `~`, unary `-` | Right-associative |
+| 2 | `(T)(x)` cast, `await`, unary `!` (`not`), `~`, unary `-` | Right-associative |
 | 3 | `^` (power) | Right-associative |
 | 4 | `*`, `/`, `%` | Left-associative |
 | 5 | `+`, `-` | Left-associative |
 | 6 | `<<`, `>>` | Left-associative |
 | 7 | `&` | Left-associative |
 | 8 | `^^` | Left-associative |
-| 9 | `|` | Left-associative |
-| 10 | `<`, `>`, `<=`, `>=` | Left-associative |
-| 11 | `==`, `!=`, `===` | Left-associative |
-| 12 | `&&`, `and` | Left-associative |
-| 13 | `||`, `or` | Left-associative |
-| 14 | `=>` (only in anonymous-function grammar positions) | Right-associative |
-| 15 | `=` | Right-associative |
+| 9 | `\|` | Left-associative |
+| 10 | `..` (half-open integer range) | Non-associative |
+| 11 | `<`, `>`, `<=`, `>=` | Left-associative |
+| 12 | `==`, `!=`, `===` | Left-associative |
+| 13 | `&&`, `and` | Left-associative |
+| 14 | `\|\|`, `or` | Left-associative |
+| 15 | `=>` (only in anonymous-function grammar positions) | Right-associative |
+| 16 | `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `<<=`, `>>=` | Right-associative |
 
 ## 4.4 Evaluation Order
 
@@ -391,29 +432,39 @@ Talqor v1 specifies for all expressions:
 ```ebnf
 Program        = { TopLevelDecl } ;
 
+StmtEnd        = ";" | <Newline> | <Lookahead "}"> | <EOF> ;
+
 TopLevelDecl   = ImportDecl
                | ExportDecl
                | VarDeclStmt
                | FunctionDecl
+               | IteratorDecl
                | ExternDecl
                | ClassDecl
                | StructureDecl
+               | EnumDecl
+               | Stmt
                ;
 
-ExternDecl     = "extern", StringLit, "def", "func", Identifier,
+FnHead         = "fn" | "def", "func" ;
+IterHead       = "iter" | "def", "iter" ;
+ClassHead      = "class" | "def", "class" ;
+StructHead     = "struct" | "def", "structure" ;
+
+ExternDecl     = "extern", StringLit, FnHead, Identifier,
                  "(", [ ParamList ], ")",
                  [ "->", TypeRef ],
-                 ";" ;
+                 StmtEnd ;
 
-ImportDecl     = "from", ModulePath, [ ImportMode ], "import", ImportList, [ "as", Identifier ], ";"
-               | "import", ModulePath, [ "as", Identifier ], ";"
+ImportDecl     = "from", ModulePath, [ ImportMode ], "import", ImportList, [ "as", Identifier ], StmtEnd
+               | "import", ModulePath, [ "as", Identifier ], StmtEnd
                ;
 
 ImportMode     = "strict" | "loose" ;
 
 ImportList     = Identifier, { ",", Identifier } | "*" ;
 
-ExportDecl     = "export", ExportItem, { ",", ExportItem }, ";" ;
+ExportDecl     = "export", ExportItem, { ",", ExportItem }, StmtEnd ;
 ExportItem     = Identifier ;
 
 ModulePath     = Identifier, { ".", Identifier } ;
@@ -431,6 +482,7 @@ Stmt           = VarDeclStmt
                | BreakStmt
                | ContinueStmt
                | ReturnStmt
+               | YieldStmt
                | TryStmt
                | RaiseStmt
                | GiveupStmt
@@ -439,37 +491,43 @@ Stmt           = VarDeclStmt
 
 Block          = "{", { Stmt }, "}" ;
 
-VarDeclStmt    = VarPrefix, Identifier, [ ":", TypeRef ], [ "=", Expr ], ";" ;
+VarDeclStmt    = VarPrefix, Identifier, [ ":", TypeRef ], [ "=", Expr ], StmtEnd ;
 VarPrefix      = "let" | "const" | "global" | "local" ;
 
-AssignStmt     = AssignTarget, "=", Expr, ";" ;
+AssignStmt     = AssignTarget, AssignOp, Expr, StmtEnd ;
+AssignOp       = "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "<<=" | ">>=" ;
 AssignTarget   = Identifier
                | MemberExpr
                | IndexExpr
                ;
 
-ExprStmt       = Expr, ";" ;
+ExprStmt       = Expr, StmtEnd ;
 
-IfStmt         = "if", "(", Expr, ")", Block,
-                 { "elif", "(", Expr, ")", Block },
+CondHeader     = "(", Expr, ")" | HeaderExpr ;
+
+IfStmt         = "if", CondHeader, Block,
+                 { ( "elif" | "else", "if" ), CondHeader, Block },
                  [ "else", Block ] ;
 
-WhileStmt      = "while", "(", Expr, ")", Block ;
+WhileStmt      = "while", CondHeader, Block ;
 
-ForStmt        = "for", Identifier, "in", Expr, "run", Block ;
+ForStmt        = "for", Identifier, "in", HeaderExpr, [ "run" ], Block ;
 
-BreakStmt      = "break", ";" ;
-ContinueStmt   = "continue", ";" ;
+BreakStmt      = "break", StmtEnd ;
+ContinueStmt   = "continue", StmtEnd ;
 
-ReturnStmt     = "return", [ Expr ], ";" ;
+ReturnStmt     = "return", [ Expr ], StmtEnd ;
+YieldStmt      = "yield", Expr, StmtEnd ;
 
 TryStmt        = "try", Block,
                  { "except", "(", TypeRef, [ Identifier ], ")", Block },
                  [ "finally", Block ] ;
 
-RaiseStmt      = "raise", Expr, ";" ;
-GiveupStmt     = "giveup", Expr, ";" ;
+RaiseStmt      = "raise", Expr, StmtEnd ;
+GiveupStmt     = "giveup", Expr, StmtEnd ;
 ```
+
+Note: `HeaderExpr` is identical to `Expr` except that top-level unparenthesized struct literals (`QualifiedType { ... }`) are disallowed so that `{` unambiguously begins the statement `Block` (`if flag { ... }`, `while active { ... }`, `for x in items { ... }`). To write a struct literal inside a control-flow header, enclose it in parentheses.
 
 ## 5.3 Expression EBNF (Abstract Layer)
 
@@ -477,7 +535,7 @@ GiveupStmt     = "giveup", Expr, ";" ;
 Expr               = AssignmentExpr ;
 
 AssignmentExpr     = LambdaExpr
-                   | AssignableExpr, "=", AssignmentExpr
+                   | AssignableExpr, AssignOp, AssignmentExpr
                    ;
 
 LambdaExpr         = OrExpr
@@ -487,7 +545,8 @@ LambdaExpr         = OrExpr
 OrExpr             = AndExpr, { ( "||" | "or" ), AndExpr } ;
 AndExpr            = EqualityExpr, { ( "&&" | "and" ), EqualityExpr } ;
 EqualityExpr       = CompareExpr, { ( "==" | "!=" | "===" ), CompareExpr } ;
-CompareExpr        = BitOrExpr, { ( "<" | ">" | "<=" | ">=" ), BitOrExpr } ;
+CompareExpr        = RangeExpr, { ( "<" | ">" | "<=" | ">=" ), RangeExpr } ;
+RangeExpr          = BitOrExpr, [ "..", BitOrExpr ] ;
 BitOrExpr          = BitXorExpr, { "|", BitXorExpr } ;
 BitXorExpr         = BitAndExpr, { "^^", BitAndExpr } ;
 BitAndExpr         = ShiftExpr, { "&", ShiftExpr } ;
@@ -499,6 +558,7 @@ PowExpr            = UnaryExpr, [ "^", PowExpr ] ;
 UnaryExpr          = PostfixExpr
                    | ( "!" | "not" | "~" | "-" ), UnaryExpr
                    | "await", UnaryExpr
+                   | "(", TypeRef, ")", "(", Expr, ")"
                    ;
 
 PostfixExpr        = PrimaryExpr, { PostfixSuffix } ;
@@ -512,6 +572,7 @@ PrimaryExpr        = Literal
                    | Identifier
                    | "self"
                    | "new", TypeRef, "(", [ ArgumentList ], ")"
+                   | StructLiteral
                    | "(", Expr, ")"
                    | ListLiteral
                    | TupleLiteral
@@ -519,7 +580,11 @@ PrimaryExpr        = Literal
                    | VectorLiteral
                    | AnonymousFunction
                    ;
+
+AnonymousFunction  = [ "async" ], FnHead, "(", [ ParamList ], ")", [ "->", TypeRef ], Block ;
 ```
+
+Note: Calling a `class` or `struct` name directly as `ClassName(args)` or `StructName(args)` parses via `PostfixExpr` (`Identifier` followed by `CallSuffix`) and resolves semantically to constructor instantiation, identical to `new ClassName(args)` / `new StructName(args)`.
 
 ## 5.4 Parameter, Slice, and Literal EBNF
 
@@ -533,13 +598,17 @@ SliceOrIndex       = Expr
                    | [ Expr ], ":", [ Expr ], [ ":", [ Expr ] ]
                    ;
 
-ListLiteral        = "[", [ Expr, { ",", Expr }, [ "," ] ], "]" ;
+ListLiteral        = "[", [ Expr, { ",", Expr }, [ "," ] ], "]"
+                   | "[", Expr, ";", Expr, "]"
+                   ;
 TupleLiteral       = "(", Expr, ",", Expr, { ",", Expr }, [ "," ], ")"
                    | "(", Expr, ",", ")"
                    ;
 DictLiteral        = "{", [ DictItem, { ",", DictItem }, [ "," ] ], "}" ;
 DictItem           = Expr, ":", Expr ;
 VectorLiteral      = "vector", "[", [ Expr, { ",", Expr }, [ "," ] ], "]" ;
+StructLiteral      = QualifiedType, "{", [ StructFieldInit, { ",", StructFieldInit }, [ "," ] ], "}" ;
+StructFieldInit    = Identifier, ":", Expr ;
 ```
 
 ---
@@ -549,24 +618,33 @@ VectorLiteral      = "vector", "[", [ Expr, { ",", Expr }, [ "," ] ], "]" ;
 ## 6.1 Type Reference Syntax
 
 ```ebnf
-TypeRef        = QualifiedType, [ "?" ] ;
-QualifiedType  = Identifier, { ".", Identifier } ;
+TypeRef        = QualifiedType, [ "[", TypeRef, { ",", TypeRef }, "]" ], [ "?" ] ;
+QualifiedType  = Identifier, { ".", Identifier }
+               | "vector"
+               ;
 ```
 
 Notes:
 
-- `?` denotes a nullable type;
-- `T?` means `none` is allowed at that position;
+- single-token contextual type names (`int`, `i64`, `float`, `f64`, `bool`, `str`, `string`, `list`, `vec`, `dict`, `tuple`, `tensor`, and fixed-width numeric aliases) and qualified v1.0–v1.7 type paths (`Number.int64`, `Character.string`, `Const.bool`, `Dataset.list`, etc.) are interchangeable in all `TypeRef` positions;
+- `list[T]` denotes a statically typed homogeneous list whose elements have type `T` (including nested `list[list[float]]`, user types `list[Point]`, and nullable elements `list[str?]`);
+- unparameterized `list` and `Dataset.list` denote an unparameterized dynamic list (`list[any]`);
+- `?` denotes a nullable type (`T?`), permitting `none` at that position (for example, `str?` or `list[int]?`);
 - a type position without `?` does not allow direct assignment of bare `none`;
 - category null constants such as `Number.none` may only be assigned to compatible explicit type positions.
 
 ### 6.2 Examples
 
 ```talqor
-let a: Number.int32 = 3;
-let b: Character.string = "hello";
-let c: Character.string? = none;
-let d: MyStruct = MyStruct { x: 1, y: 2 };
+let a: int = 3
+let b: str = "hello"
+let c: str? = none
+let xs: list[float] = [1.0, 2.0, 3.0]
+let d: MyStruct = MyStruct { x: 1, y: 2 }
+
+// 100% compatible v1.0-v1.7 qualified syntax:
+let legacy_a: Number.int32 = 3;
+let legacy_b: Character.string = "hello";
 ```
 
 ---
@@ -576,10 +654,11 @@ let d: MyStruct = MyStruct { x: 1, y: 2 };
 ## 7.1 Syntax
 
 ```talqor
-let x: Number.int32 = 1;
-const PI: Number.float64 = 3.1415926;
-global counter: Number.int32 = 0;
-local temp: Number.float64 = 1.25;
+let x: int = 1
+let inferred = 42
+const PI: float = 3.1415926
+global counter = 0
+local temp: float = 1.25
 ```
 
 ## 7.2 Rules
@@ -626,31 +705,49 @@ export foo, Bar, baz;
 
 ## 9. Branching and Loops
 
-## 9.1 if / elif / else
+## 9.1 if / elif / else if / else
 
 ```talqor
-if (cond1) {
+if cond1 {
     ...
-} elif (cond2) {
+} elif cond2 {
+    ...
+} else if cond3 {
     ...
 } else {
     ...
 }
 ```
 
-The condition expression must be `Const.bool` or explicitly convertible to `Const.bool`.
+Rules:
+
+- outer parentheses around the condition (`if (cond1) { ... }`) are optional;
+- `else if` is a grammar-level synonym for `elif`;
+- the body of every branch must be enclosed in `{ ... }`;
+- the condition expression must be `bool` (`Const.bool`).
 
 ## 9.2 while
 
 ```talqor
-while (cond) {
+while cond {
     ...
 }
 ```
 
-## 9.3 for in run
+Outer parentheses around `cond` (`while (cond) { ... }`) are optional, and `{ ... }` is mandatory.
+
+## 9.3 for ... in
 
 ```talqor
+for i in 0..n {
+    ...
+}
+
+for item in dataset {
+    ...
+}
+
+// Compatible legacy form with explicit `run`:
 for item in dataset run {
     ...
 }
@@ -658,15 +755,17 @@ for item in dataset run {
 
 Rules:
 
-- after `in`, the value may be a `Dataset` or `Extended.Iterator`;
-- in each iteration of `for`, the current value is bound to the loop variable;
-- the loop variable is read-only inside the loop body; if mutation is needed, it may be copied into a new local variable.
+- the `run` keyword before `{` is optional;
+- after `in`, the expression may be a half-open integer range `start..end` (`[start, end)` with step `+1`), a `Dataset` (`list[T]`, `list`, `tuple`, `dict`, `vec`), or `Extended.Iterator`;
+- unparenthesized struct literals are not allowed directly as the top-level header expression in `if`, `elif`, `else if`, `while`, or `for` (wrap a struct literal in `(...)` if needed);
+- in each iteration of `for`, the current value is bound to the loop variable (typed as `int` for `start..end`, or `T` when iterating over `list[T]`);
+- the loop variable is read-only inside the loop body; if mutation is needed, copy it into a mutable local variable.
 
 ## 9.4 break / continue
 
 ```talqor
-break;
-continue;
+break
+continue
 ```
 
 These are allowed only inside loop bodies.
@@ -680,28 +779,48 @@ These are allowed only inside loop bodies.
 ### 10.1.1 Syntax
 
 ```ebnf
-FunctionDecl  = { Annotation }, "def", "func", Identifier,
+FunctionDecl  = { Annotation }, [ "async" ], FnHead, Identifier,
                 "(", [ ParamList ], ")",
                 [ "->", TypeRef ],
                 Block ;
 
+FnHead        = "fn" | "def", "func" ;
+
 ParamList     = Param, { ",", Param }, [ "," ] ;
-Param         = [ "..."], Identifier, ":", TypeRef, [ "=", Expr ] ;
+Param         = [ "..." ], Identifier, ":", TypeRef, [ "=", Expr ] ;
 ```
 
 ### 10.1.2 Example
 
 ```talqor
-def func add(a: Number.int32, b: Number.int32) -> Number.int32 {
+fn add(a: int, b: int) -> int {
+    return a + b
+}
+
+// Inferred simple non-recursive return type:
+fn square(x: float) {
+    return x * x
+}
+
+// Compatible v1.0-v1.7 form:
+def func legacy_add(a: Number.int32, b: Number.int32) -> Number.int32 {
     return a + b;
 }
 ```
+
+### 10.1.3 Return Type Inference
+
+When `-> TypeRef` is omitted on a function or method (excluding `_init`, which is always void):
+
+1. if the function body (excluding nested closures) contains no value-returning `return expr`, its return type is `Void`;
+2. if the body contains one or more `return expr` statements that do not recursively depend on the function's own unannotated signature, the return type is inferred by unifying all returned expression types;
+3. mixing `return expr` and bare `return` in the same function, returning incompatible types, or calling an unannotated function recursively is a compile-time error.
 
 ## 10.2 Parameter Rules
 
 1. ordinary parameters are bound in declaration order;
 2. parameters with default values must appear after all ordinary parameters without default values;
-3. at most one variadic parameter `...args: Dataset.list` is allowed, and it must appear at the end of the parameter list;
+3. at most one variadic parameter `...args: list` (or `list[T]` / `Dataset.list`) is allowed, and it must appear at the end of the parameter list;
 4. v1 does not support a second collection pass after mixing keyword arguments and variadic arguments;
 5. parameter default values are evaluated **once when the module containing the function definition is initialized**, not re-evaluated on every call;
 6. default-value expressions may not reference local variables that have not yet been initialized.
@@ -760,16 +879,21 @@ Annotation = "@", Identifier ;
 ## 12.1 Syntax
 
 ```ebnf
-ClassDecl      = { Annotation }, "def", "class", Identifier, ClassBlock ;
+ClassDecl      = { Annotation }, ClassHead, Identifier, ClassBlock ;
+ClassHead      = "class" | "def", "class" ;
 ClassBlock     = "{", { ClassMember }, "}" ;
 
 ClassMember    = FieldDecl
                | MethodDecl
                ;
 
-FieldDecl      = { Annotation }, ( "let" | "const" ), Identifier, ":", TypeRef, [ "=", Expr ], ";" ;
+FieldEnd       = "," | StmtEnd ;
 
-MethodDecl     = { Annotation }, "def", "func", Identifier,
+FieldDecl      = { Annotation }, [ "let" | "const" ], Identifier,
+                 ( ":", TypeRef, [ "=", Expr ] | "=", Expr ),
+                 FieldEnd ;
+
+MethodDecl     = { Annotation }, [ "async" ], FnHead, Identifier,
                  "(", [ ParamList ], ")",
                  [ "->", TypeRef ],
                  Block ;
@@ -778,103 +902,138 @@ MethodDecl     = { Annotation }, "def", "func", Identifier,
 ## 12.2 Example
 
 ```talqor
-def class Point {
-    let x: Number.float64;
-    let y: Number.float64;
+class Point {
+    x: float
+    y = 0.0
 
-    def func _init(x: Number.float64, y: Number.float64) {
-        self.x = x;
-        self.y = y;
+    fn _init(x: float, y: float) {
+        self.x = x
+        self.y = y
     }
 
-    def func norm2() -> Number.float64 {
-        return self.x * self.x + self.y * self.y;
+    fn norm2() -> float {
+        return self.x * self.x + self.y * self.y
     }
 
     @static
-    def func origin() -> Point {
-        return new Point(0.0, 0.0);
+    fn origin() -> Point {
+        return Point(0.0, 0.0)
     }
 
     @private
-    def func _reset() {
-        self.x = 0.0;
-        self.y = 0.0;
+    fn _reset() {
+        self.x = 0.0
+        self.y = 0.0
     }
 }
 ```
 
 ## 12.3 Rules
 
-1. a `class` is a **fixed-field-layout reference type**;
-2. class fields must be declared explicitly; v1 does not allow undeclared fields to be added dynamically at runtime;
-3. non-static methods semantically receive a hidden `self`;
-4. `self` is **not written explicitly** in the method signature;
-5. `self` is allowed only inside non-static method bodies;
-6. `_init` is the constructor name; if it is absent, the compiler generates a default no-argument constructor;
-7. `_init` does not write a return type, and may not explicitly `return <value>`;
-8. static methods do not receive `self`;
-9. private members may be accessed only inside the current class definition body;
-10. v1 does not support class inheritance; use composition when reuse is needed;
-11. class instances must be created through `new`.
+1. a `class` (`class Name` or `def class Name`) is a **fixed-field-layout reference type**;
+2. class fields must be declared explicitly and terminate with `,` or `StmtEnd` (`;`, newline, or before `}`); bare fields (`x: T` or `x = expr`) are mutable and equivalent to `let x: T` / `let x = expr`, while `const` fields (`const x: T [= expr]` or `const x = expr`) enforce immutability semantically;
+3. every field—whether bare, `let`, or `const`—syntactically requires `: TypeRef`, `= Expr` (from which its type is inferred), or both; undeclared fields may not be added dynamically at runtime;
+4. non-static methods semantically receive a hidden `self`;
+5. `self` is **not written explicitly** in the method signature;
+6. `self` is allowed only inside non-static method bodies, and accessing any instance field or calling any instance method inside a non-static method **strictly requires explicit `self.<member>`**;
+7. `_init` is the constructor name; if it is absent, the compiler generates a default no-argument constructor;
+8. `_init` does not write a return type, and may not explicitly `return <value>`;
+9. static methods do not receive `self`;
+10. private members may be accessed only inside the current class definition body;
+11. v1 does not support class inheritance; use composition when reuse is needed;
+12. class instances may be created either via `ClassName(args)` or `new ClassName(args)`.
 
 ## 12.4 Member Access
 
 ```talqor
-let p = new Point(1.0, 2.0);
-p.x = 3.0;
-let n = p.norm2();
-let o = Point.origin();
+let p = Point(1.0, 2.0)
+let p2 = new Point(1.0, 2.0)
+p.x += 2.0
+let n = p.norm2()
+let o = Point.origin()
 ```
 
 ---
 
-## 13. Structures
+## 13. Structures and Enumerations
 
-## 13.1 Syntax
+## 13.1 Structure Syntax
 
 ```ebnf
-StructureDecl   = { Annotation }, "def", "structure", Identifier, StructureBlock ;
+StructureDecl   = { Annotation }, StructHead, Identifier, StructureBlock ;
+StructHead      = "struct" | "def", "structure" ;
 StructureBlock  = "{", { StructureMember }, "}" ;
 
 StructureMember = FieldDecl | MethodDecl ;
 ```
 
-## 13.2 Example
+## 13.2 Structure Example
 
 ```talqor
-def structure Vec2 {
-    let x: Number.float64 = 0.0;
-    let y: Number.float64 = 0.0;
+struct Pair { a: int, b: float }
 
-    def func length2() -> Number.float64 {
-        return self.x * self.x + self.y * self.y;
+struct Vec2 {
+    x: float = 0.0
+    y = 0.0
+
+    fn length2() -> float {
+        return self.x * self.x + self.y * self.y
     }
 }
 ```
 
-## 13.3 Instantiation
+## 13.3 Structure Instantiation
 
 ```talqor
-let a = new Vec2(1.0, 2.0);
+let a = Vec2(1.0, 2.0)
+let a_legacy = new Vec2(1.0, 2.0)
 
 let b = Vec2 {
     x: 3.0,
     y: 4.0,
-};
+}
 ```
 
-## 13.4 Rules
+## 13.4 Structure Rules
 
-1. a `structure` is a **fixed-field-layout value type**;
-2. once structure fields are defined, they are fixed, and undeclared fields may not be added;
+1. a `struct` (`struct Name` or `def structure Name`) is a **fixed-field-layout value type**;
+2. once structure fields are defined, they are fixed, and undeclared fields may not be added; bare fields (`x: T` or `x = expr`) are mutable like `let`;
 3. a structure may define methods;
-4. non-static methods likewise have a hidden `self`;
-5. `new Struct(...)` constructs by field order;
+4. non-static methods likewise have a hidden `self`, and accessing instance fields or methods inside them strictly requires `self.<member>`;
+5. `Struct(args)` and `new Struct(args)` construct by field order (or `_init` if defined);
 6. `Struct { ... }` is a named-field literal construction;
 7. omitted fields take their default values if defaults exist; otherwise an error is reported;
 8. structures do not support inheritance;
 9. when a structure is used as a function parameter or return value, it follows value semantics; the compiler may optimize it into move.
+
+## 13.5 Enumerations (`enum`)
+
+### 13.5.1 Syntax
+
+```ebnf
+EnumDecl       = { Annotation }, "enum", Identifier, "{",
+                 { EnumVariant, FieldEnd },
+                 "}" ;
+EnumVariant    = Identifier, [ "(", [ TypeRef, { ",", TypeRef }, [ "," ] ], ")" ], [ "=", Expr ] ;
+```
+
+Variants may be separated by `,` or `StmtEnd` (`;`, line break, or before `}`), with an optional trailing `,` or `;`.
+
+### 13.5.2 Example and Rules
+
+```talqor
+enum DType {
+    Float32 = 0,
+    Float64 = 1,
+    Int64 = 2,
+}
+
+let dt = DType.Float64
+```
+
+1. in v1.8 (Phase 1), unit `enum` variants carry `int` (`i64`) discriminants (defaulting to `0, 1, 2, ...` or explicit integer constant expressions `= Expr`) and are accessed as `EnumName.Variant`;
+2. variant names within an `enum` must be unique;
+3. payload tuple-variant syntax `Variant(T1, T2)` is reserved in the grammar/AST for Phase 4 tagged unions and is rejected at compile time in v1.8.
 
 ---
 
@@ -883,15 +1042,19 @@ let b = Vec2 {
 ## 14.1 Syntax
 
 ```talqor
-let f = def func (x: Number.int32, y: Number.int32) -> Number.int32 {
+let f = fn (x: int, y: int) -> int {
+    return x + y
+}
+
+let f_legacy = def func (x: Number.int32, y: Number.int32) -> Number.int32 {
     return x + y;
 };
 
-let g = async def func (x: Number.int32) -> Number.int32 {
-    return x + 1;
-};
+let g = async fn (x: int) -> int {
+    return x + 1
+}
 
-let h = (x: Number.int32, y: Number.int32) => x + y;
+let h = (x: int, y: int) => x + y
 ```
 
 ## 14.2 Rules
@@ -911,14 +1074,19 @@ let h = (x: Number.int32, y: Number.int32) => x + y;
 ## 15.1 Syntax
 
 ```talqor
-async def func fetch_data(url: Character.string) -> Character.string {
+async fn fetch_data(url: str) -> str {
+    return await http_get(url)
+}
+
+// Compatible v1.0-v1.7 form:
+async def func fetch_data_legacy(url: Character.string) -> Character.string {
     return await http_get(url);
 }
 ```
 
 ## 15.2 Rules
 
-1. `async def func` defines an async function;
+1. `async fn` (or `async def func`) defines an async function;
 2. the result type of calling an async function is `Extended.AsyncTask`;
 3. `await` may appear only inside async-function bodies;
 4. `await expr` requires `expr` to be awaitable;
@@ -932,7 +1100,16 @@ async def func fetch_data(url: Character.string) -> Character.string {
 ## 16.1 Syntax
 
 ```talqor
-def iter range_like(n: Number.int32) -> Extended.Iterator {
+iter range_like(n: int) -> Extended.Iterator {
+    let i = 0
+    while i < n {
+        yield i
+        i += 1
+    }
+}
+
+// Compatible v1.0-v1.7 form:
+def iter range_like_legacy(n: Number.int32) -> Extended.Iterator {
     let i: Number.int32 = 0;
     while (i < n) {
         yield i;
@@ -943,9 +1120,9 @@ def iter range_like(n: Number.int32) -> Extended.Iterator {
 
 ## 16.2 Rules
 
-1. `def iter` defines a generator function;
-2. its return type must be `Extended.Iterator`;
-3. `yield` may appear only inside `def iter`;
+1. `iter` (or `def iter`) defines a generator function;
+2. its return type is `Extended.Iterator` (inferred automatically when `-> Extended.Iterator` is omitted);
+3. `yield` may appear only inside `iter` / `def iter`;
 4. the result of calling a generator function is an iterator object;
 5. v1 does not support `async iter`.
 
@@ -956,17 +1133,18 @@ def iter range_like(n: Number.int32) -> Extended.Iterator {
 ## 17.1 Function Calls
 
 ```talqor
-foo(1, 2);
-foo(a=1, b=2);
-foo(1, b=2);
-foo(...args);
+foo(1, 2)
+foo(a=1, b=2)
+foo(1, b=2)
+foo(...args)
 ```
 
 ## 17.2 Instantiation
 
 ```talqor
-let obj = new MyClass(1, 2);
-let s = MyStruct { x: 1, y: 2 };
+let obj = MyClass(1, 2)
+let obj2 = new MyClass(1, 2)
+let s = MyStruct { x: 1, y: 2 }
 ```
 
 ## 17.3 Indexing
@@ -1029,14 +1207,15 @@ try {
 ## 19.1 list
 
 ```talqor
-let a = [1, 2, 3];
+let a: list[int] = [1, 2, 3]
+let zeros = [0.0; 128]
 ```
 
 ## 19.2 tuple
 
 ```talqor
-let b = (1, 2, 3);
-let c = (1,);
+let b = (1, 2, 3)
+let c = (1,)
 ```
 
 ## 19.3 dict
@@ -1045,22 +1224,23 @@ let c = (1,);
 let d = {
     "x": 1,
     "y": 2,
-};
+}
 ```
 
 ## 19.4 vector
 
 ```talqor
-let v = vector[1.0, 2.0, 3.0];
+let v: vec = vector[1.0, 2.0, 3.0]
 ```
 
 ## 19.5 Rules
 
-1. list: mutable linear container;
-2. tuple: fixed-length ordered container;
-3. dict: key-value mapping;
-4. vector: homogeneous numeric vector container;
-5. `Dataset._auto_*` are compiler-internal inferred classifications only, not explicit user syntax.
+1. `list[T]`: statically typed homogeneous mutable linear container; unparameterized `list` (`Dataset.list`) denotes a dynamic `list[any]`;
+2. `[val; n]`: list repeat/fill expression that evaluates `val` once and non-negative integer count `n` (`int`) once, creating a list of length `n` (retaining an owned ARC reference per slot when `val` is a pointer value);
+3. `tuple` (`Dataset.tuple`): fixed-length ordered container;
+4. `dict` (`Dataset.dict`): key-value mapping;
+5. `vec` / `vector` (`Dataset.vector`): homogeneous numeric vector container;
+6. `Dataset._auto_*` are compiler-internal inferred classifications only, not explicit user syntax.
 
 ---
 
@@ -1068,16 +1248,16 @@ let v = vector[1.0, 2.0, 3.0];
 
 ## 20.1 Rules
 
-1. name lookup order:
+1. unqualified identifier lookup order is strictly lexical:
    - current local scope
-   - outer local scope
-   - members of the class/structure containing the current function (if inside a method)
+   - outer enclosing local scopes
    - current module top level
    - imported symbols
-2. `self` does not participate in ordinary shadowing rules;
-3. anonymous functions, methods, and structure methods all follow lexical scope;
-4. a `@private` name is not resolvable outside its visibility domain;
-5. forward references where a top-level symbol is declared before it is defined are allowed only for functions, not for variables.
+2. **explicit `self.` is mandatory for instance members**: fields and methods of an enclosing `class` or `struct` are **never** resolved implicitly through unqualified identifier lookup. Inside non-static methods, instance field access and instance method calls must always be written as `self.<member>`;
+3. `self` does not participate in ordinary shadowing rules;
+4. anonymous functions, class methods, and structure methods all follow lexical scope;
+5. a `@private` name is not resolvable outside its visibility domain;
+6. forward references where a top-level symbol is referenced before its definition are allowed for functions, classes, structures, and enumerations, not for variables.
 
 ---
 
@@ -1089,7 +1269,7 @@ v1 allows only the following implicit conversions:
 
 1. small integers to larger integers that can contain them;
 2. integers to floating point;
-3. `Character.char` to `Character.string`;
+3. `Character.char` to `str` (`Character.string`);
 4. `T` to `T?`;
 5. concrete numeric literals to the declared target numeric type (if representable).
 
@@ -1098,12 +1278,12 @@ v1 allows only the following implicit conversions:
 1. `none` to a non-nullable type;
 2. floating point to integer;
 3. mutual conversion between different structures/classes;
-4. automatic conversion between `Dataset.list` and `Dataset.vector`;
-5. mutual conversion between Boolean and integer.
+4. automatic conversion between `list` / `list[T]` and `vec` (`Dataset.vector`);
+5. mutual conversion between `bool` and integer.
 
 ## 21.3 Explicit Conversion
 
-A uniform form is used:
+A uniform cast form is used (alongside built-in conversion functions `int(x)`, `float(x)`, `str(x)`):
 
 ```talqor
 (<TypeRef>)(<Expr>)
@@ -1112,21 +1292,22 @@ A uniform form is used:
 Example:
 
 ```talqor
-let x = (Number.float64)(a);
+let x = (float)(a)
+let y = (Number.float64)(a)
 ```
 
 ---
 
 ## 22. Syntax Explicitly Unsupported in v1
 
-The following are reserved but do not enter v1:
+The following are reserved but do not enter v1 (through v1.8):
 
 - class inheritance
-- generic parameter declarations
+- user-defined generic type parameters on functions/classes/structs (built-in `list[T]` is supported in v1.8)
 - trait / interface
 - macro system
 - `async iter`
-- pattern matching
+- pattern matching and payload tagged-union `enum` variants (reserved for Phase 4)
 - custom operator overloading
 - user-defined annotation metaprogramming
 - top-level `await`
@@ -1135,5 +1316,5 @@ The following are reserved but do not enter v1:
 
 ## 23. Grammar Consistency Ruling
 
-If user documents, standard-library documents, or example code conflict with this document, this document prevails.  
+If user documents, standard-library documents, or example code conflict with this document, this document prevails.
 If this document conflicts with *Talqor v1 Supplementary Notes on Semantic Freeze*, the ruling is based on the **combined judgment of the grammar document + the semantic freeze notes**.

@@ -38,9 +38,12 @@ pub enum TokenKind {
     KwBreak,
     KwContinue,
     KwDef,
+    KwFn,
     KwFunc,
     KwClass,
+    KwStruct,
     KwStructure,
+    KwEnum,
     KwReturn,
     KwNew,
     KwAsync,
@@ -85,9 +88,17 @@ pub enum TokenKind {
     BangEq,      // !=
     EqEqEq,      // ===
     Eq,          // =
+    PlusEq,      // +=
+    MinusEq,     // -=
+    StarEq,      // *=
+    SlashEq,     // /=
+    PercentEq,   // %=
+    LtLtEq,      // <<=
+    GtGtEq,      // >>=
     Arrow,       // ->
     FatArrow,    // =>
     Dot,         // .
+    DotDot,      // ..
     DotDotDot,   // ...
     Colon,       // :
     Semicolon,   // ;
@@ -161,9 +172,12 @@ fn keyword_kind(word: &str) -> Option<TokenKind> {
         "break" => TokenKind::KwBreak,
         "continue" => TokenKind::KwContinue,
         "def" => TokenKind::KwDef,
+        "fn" => TokenKind::KwFn,
         "func" => TokenKind::KwFunc,
         "class" => TokenKind::KwClass,
+        "struct" => TokenKind::KwStruct,
         "structure" => TokenKind::KwStructure,
+        "enum" => TokenKind::KwEnum,
         "return" => TokenKind::KwReturn,
         "new" => TokenKind::KwNew,
         "async" => TokenKind::KwAsync,
@@ -533,18 +547,49 @@ impl<'src> Lexer<'src> {
     fn lex_punctuation(&mut self, start: usize) -> Token {
         let ch = self.advance_char().expect("lex_punctuation called at EOF");
         let kind = match ch {
-            '+' => TokenKind::Plus,
+            '+' => {
+                if self.peek_char() == Some('=') {
+                    self.advance_char();
+                    TokenKind::PlusEq
+                } else {
+                    TokenKind::Plus
+                }
+            }
             '-' => {
                 if self.peek_char() == Some('>') {
                     self.advance_char();
                     TokenKind::Arrow
+                } else if self.peek_char() == Some('=') {
+                    self.advance_char();
+                    TokenKind::MinusEq
                 } else {
                     TokenKind::Minus
                 }
             }
-            '*' => TokenKind::Star,
-            '/' => TokenKind::Slash,
-            '%' => TokenKind::Percent,
+            '*' => {
+                if self.peek_char() == Some('=') {
+                    self.advance_char();
+                    TokenKind::StarEq
+                } else {
+                    TokenKind::Star
+                }
+            }
+            '/' => {
+                if self.peek_char() == Some('=') {
+                    self.advance_char();
+                    TokenKind::SlashEq
+                } else {
+                    TokenKind::Slash
+                }
+            }
+            '%' => {
+                if self.peek_char() == Some('=') {
+                    self.advance_char();
+                    TokenKind::PercentEq
+                } else {
+                    TokenKind::Percent
+                }
+            }
             '^' => {
                 if self.peek_char() == Some('^') {
                     self.advance_char();
@@ -584,7 +629,12 @@ impl<'src> Lexer<'src> {
                     TokenKind::LtEq
                 } else if self.peek_char() == Some('<') {
                     self.advance_char();
-                    TokenKind::LtLt
+                    if self.peek_char() == Some('=') {
+                        self.advance_char();
+                        TokenKind::LtLtEq
+                    } else {
+                        TokenKind::LtLt
+                    }
                 } else {
                     TokenKind::Lt
                 }
@@ -595,7 +645,12 @@ impl<'src> Lexer<'src> {
                     TokenKind::GtEq
                 } else if self.peek_char() == Some('>') {
                     self.advance_char();
-                    TokenKind::GtGt
+                    if self.peek_char() == Some('=') {
+                        self.advance_char();
+                        TokenKind::GtGtEq
+                    } else {
+                        TokenKind::GtGt
+                    }
                 } else {
                     TokenKind::Gt
                 }
@@ -621,6 +676,9 @@ impl<'src> Lexer<'src> {
                     self.advance_char();
                     self.advance_char();
                     TokenKind::DotDotDot
+                } else if self.peek_char() == Some('.') {
+                    self.advance_char();
+                    TokenKind::DotDot
                 } else {
                     TokenKind::Dot
                 }
@@ -906,6 +964,105 @@ mod tests {
         assert_eq!(
             diag2.diagnostics[2].message,
             "unexpected character: '\\u{feff}'"
+        );
+    }
+
+    #[test]
+    fn short_decl_keywords_and_non_keyword_type_names() {
+        assert_eq!(
+            lex("fn struct enum"),
+            vec![
+                TokenKind::KwFn,
+                TokenKind::KwStruct,
+                TokenKind::KwEnum,
+                TokenKind::Eof,
+            ]
+        );
+
+        // Type names must remain ordinary identifiers so builtin calls like
+        // `int(x)` / `float(x)` / `str(x)` and legacy `Const.bool` / `Dataset.list` work.
+        for ident in [
+            "int", "i64", "float", "f64", "bool", "str", "string", "list", "vec", "dict", "tuple",
+            "tensor",
+        ] {
+            assert_eq!(
+                lex(ident),
+                vec![TokenKind::Identifier, TokenKind::Eof],
+                "`{}` must lex as Identifier",
+                ident
+            );
+        }
+    }
+
+    #[test]
+    fn range_and_ellipsis_tokens() {
+        let src_ident = "0..n";
+        let (toks_ident, diag_ident) = Lexer::new(src_ident).tokenize();
+        assert!(!diag_ident.has_errors());
+        assert_all_spans_valid_utf8(src_ident, &toks_ident, &diag_ident);
+        assert_eq!(
+            toks_ident.iter().map(|t| t.kind).collect::<Vec<_>>(),
+            vec![
+                TokenKind::IntLiteral,
+                TokenKind::DotDot,
+                TokenKind::Identifier,
+                TokenKind::Eof,
+            ]
+        );
+        assert_eq!(toks_ident[0].text, "0");
+        assert_eq!(toks_ident[1].text, "..");
+        assert_eq!(toks_ident[2].text, "n");
+
+        let src_ints = "0..10";
+        let (toks_ints, diag_ints) = Lexer::new(src_ints).tokenize();
+        assert!(!diag_ints.has_errors());
+        assert_all_spans_valid_utf8(src_ints, &toks_ints, &diag_ints);
+        assert_eq!(
+            toks_ints.iter().map(|t| t.kind).collect::<Vec<_>>(),
+            vec![
+                TokenKind::IntLiteral,
+                TokenKind::DotDot,
+                TokenKind::IntLiteral,
+                TokenKind::Eof,
+            ]
+        );
+        assert_eq!(toks_ints[0].text, "0");
+        assert_eq!(toks_ints[1].text, "..");
+        assert_eq!(toks_ints[2].text, "10");
+
+        assert_eq!(
+            lex("... .. ."),
+            vec![
+                TokenKind::DotDotDot,
+                TokenKind::DotDot,
+                TokenKind::Dot,
+                TokenKind::Eof,
+            ]
+        );
+    }
+
+    #[test]
+    fn compound_assignment_operators() {
+        let src = "+= -= *= /= %= <<= >>= -> << >> =";
+        let (tokens, diag) = Lexer::new(src).tokenize();
+        assert!(!diag.has_errors());
+        assert_all_spans_valid_utf8(src, &tokens, &diag);
+        assert_eq!(
+            tokens.iter().map(|t| t.kind).collect::<Vec<_>>(),
+            vec![
+                TokenKind::PlusEq,
+                TokenKind::MinusEq,
+                TokenKind::StarEq,
+                TokenKind::SlashEq,
+                TokenKind::PercentEq,
+                TokenKind::LtLtEq,
+                TokenKind::GtGtEq,
+                TokenKind::Arrow,
+                TokenKind::LtLt,
+                TokenKind::GtGt,
+                TokenKind::Eq,
+                TokenKind::Eof,
+            ]
         );
     }
 }

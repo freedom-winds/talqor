@@ -98,6 +98,7 @@ pub struct HirModule {
     pub main_body: Vec<HirStmt>,
     pub classes: Vec<HirClass>,
     pub externs: Vec<HirExternFunction>,
+    pub enums: HashMap<String, HashMap<String, i64>>,
 }
 
 /// C ABI extern function declaration.
@@ -299,6 +300,11 @@ pub enum HirExpr {
     ListLit {
         elements: Vec<HirExpr>,
     },
+    /// [value; count]
+    ListFill {
+        value: Box<HirExpr>,
+        count: Box<HirExpr>,
+    },
     /// (a, b, c)
     TupleLit {
         elements: Vec<HirExpr>,
@@ -423,6 +429,7 @@ impl HirExpr {
             HirExpr::MethodCall { ty, .. } => *ty,
             HirExpr::StaticCall { ty, .. } => *ty,
             HirExpr::ListLit { .. } => TyKind::List,
+            HirExpr::ListFill { .. } => TyKind::List,
             HirExpr::TupleLit { .. } => TyKind::Tuple,
             HirExpr::DictLit { .. } => TyKind::Dict,
             HirExpr::VectorLit { .. } => TyKind::Vector,
@@ -463,6 +470,8 @@ struct ClassInfo {
     class_id: i64,
     is_structure: bool,
     fields: Vec<(String, TyKind, usize)>, // (name, ty, index)
+    field_defaults_ast: Vec<Option<ast::Expr>>,
+    field_defaults_hir: Vec<Option<HirExpr>>,
     #[allow(dead_code)]
     methods: HashMap<String, TyKind>, // method_name -> return_ty
     static_methods: HashMap<String, TyKind>,
@@ -582,10 +591,13 @@ impl ResolvedPackageModule {
 
 pub struct HirLowering {
     functions: HashMap<String, FuncSig>,
+    func_return_classes: HashMap<String, String>,
     classes: HashMap<String, ClassInfo>,
+    enums: HashMap<String, HashMap<String, i64>>,
     scopes: Vec<HashMap<String, TyKind>>,
     pub diagnostics: DiagnosticBag,
     next_class_id: i64,
+    temp_counter: usize,
     // Closure support
     current_captures: Option<Vec<(String, TyKind)>>,
     closure_counter: usize,
@@ -622,10 +634,13 @@ impl HirLowering {
     pub fn new_with_module_resolution_context(module_context: ModuleResolutionContext) -> Self {
         Self {
             functions: HashMap::new(),
+            func_return_classes: HashMap::new(),
             classes: HashMap::new(),
+            enums: HashMap::new(),
             scopes: vec![HashMap::new()],
             diagnostics: DiagnosticBag::new(),
             next_class_id: 1,
+            temp_counter: 0,
             current_captures: None,
             closure_counter: 0,
             current_class: None,
@@ -658,28 +673,28 @@ impl HirLowering {
             }
         }
 
-        // Pass 1: collect all function signatures and class definitions
+        // Pass 1a: pre-register enums and reserve class/structure names + IDs
+        // so forward type references resolve regardless of declaration order.
         for decl in &program.decls {
             match decl {
-                ast::TopLevelDecl::Function(f) => {
-                    let params: Vec<TyKind> = f
-                        .params
-                        .iter()
-                        .map(|p| self.resolve_type(&p.type_ann))
-                        .collect();
-                    let return_ty = f
-                        .return_type
-                        .as_ref()
-                        .map(|t| self.resolve_type(t))
-                        .unwrap_or(TyKind::Void);
-                    self.functions.insert(
-                        f.name.node.clone(),
-                        FuncSig {
-                            params,
-                            return_ty,
-                            is_async: f.is_async,
-                        },
-                    );
+                ast::TopLevelDecl::Enum(e) => {
+                    self.register_enum(e);
+                }
+                ast::TopLevelDecl::Class(c) => {
+                    self.pre_register_class_name(&c.name.node, false);
+                }
+                ast::TopLevelDecl::Structure(s) => {
+                    self.pre_register_class_name(&s.name.node, true);
+                }
+                _ => {}
+            }
+        }
+
+        // Pass 1b: collect externs, iterators, class/structure members, and function signatures
+        for decl in &program.decls {
+            match decl {
+                ast::TopLevelDecl::Extern(e) => {
+                    self.register_extern(e);
                 }
                 ast::TopLevelDecl::Iterator(it) => {
                     let params: Vec<TyKind> = it
@@ -702,8 +717,83 @@ impl HirLowering {
                 ast::TopLevelDecl::Structure(s) => {
                     self.register_structure(s);
                 }
-                ast::TopLevelDecl::Extern(e) => {
-                    self.register_extern(e);
+                ast::TopLevelDecl::Function(f) => {
+                    let mut param_env = HashMap::new();
+                    let mut param_classes = HashMap::new();
+                    let params: Vec<TyKind> = f
+                        .params
+                        .iter()
+                        .map(|p| {
+                            let ty = self.resolve_type(&p.type_ann);
+                            param_env.insert(p.name.node.clone(), ty);
+                            if let Some(cls) = self.type_ref_class_name(&p.type_ann) {
+                                param_classes.insert(p.name.node.clone(), cls);
+                            }
+                            ty
+                        })
+                        .collect();
+                    let return_ty = if let Some(ref t) = f.return_type {
+                        if let Some(cls) = self.type_ref_class_name(t) {
+                            self.func_return_classes
+                                .insert(f.name.node.clone(), cls);
+                        }
+                        self.resolve_type(t)
+                    } else {
+                        self.infer_block_return_ty_pass1(&f.body, &mut param_env, &mut param_classes, None)
+                            .unwrap_or(TyKind::Void)
+                    };
+                    self.functions.insert(
+                        f.name.node.clone(),
+                        FuncSig {
+                            params,
+                            return_ty,
+                            is_async: f.is_async,
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        // Pass 1c: refine inferred return types for functions/methods that forward-called
+        // functions declared later in the file.
+        for decl in &program.decls {
+            match decl {
+                ast::TopLevelDecl::Function(f) if f.return_type.is_none() => {
+                    let mut param_env = HashMap::new();
+                    let mut param_classes = HashMap::new();
+                    for p in &f.params {
+                        let ty = self.resolve_type(&p.type_ann);
+                        param_env.insert(p.name.node.clone(), ty);
+                        if let Some(cls) = self.type_ref_class_name(&p.type_ann) {
+                            param_classes.insert(p.name.node.clone(), cls);
+                        }
+                    }
+                    if let Some(inferred) = self.infer_block_return_ty_pass1(
+                        &f.body,
+                        &mut param_env,
+                        &mut param_classes,
+                        None,
+                    ) {
+                        if let Some(sig) = self.functions.get_mut(&f.name.node) {
+                            sig.return_ty = inferred;
+                        }
+                    }
+                }
+                ast::TopLevelDecl::Class(c) => {
+                    self.refine_class_method_returns_pass1(&c.name.node, &c.members);
+                }
+                ast::TopLevelDecl::Structure(s) => {
+                    let as_class_members: Vec<ast::ClassMember> = s
+                        .members
+                        .iter()
+                        .cloned()
+                        .map(|m| match m {
+                            ast::StructureMember::Field(f) => ast::ClassMember::Field(f),
+                            ast::StructureMember::Method(f) => ast::ClassMember::Method(f),
+                        })
+                        .collect();
+                    self.refine_class_method_returns_pass1(&s.name.node, &as_class_members);
                 }
                 _ => {}
             }
@@ -777,6 +867,7 @@ impl HirLowering {
             main_body,
             classes: all_classes,
             externs: std::mem::take(&mut self.externs),
+            enums: self.enums,
         })
     }
 
@@ -1158,12 +1249,19 @@ impl HirLowering {
                 );
             }
 
+            let field_defaults_hir = class
+                .fields
+                .iter()
+                .map(|field| field.default.clone())
+                .collect::<Vec<_>>();
             self.classes.insert(
                 class.name.clone(),
                 ClassInfo {
                     class_id: class.class_id,
                     is_structure: class.is_structure,
                     fields,
+                    field_defaults_ast: Vec::new(),
+                    field_defaults_hir,
                     methods,
                     static_methods,
                     has_init: class.init_method.is_some(),
@@ -1178,6 +1276,13 @@ impl HirLowering {
                 .any(|existing| existing.name == class.name)
             {
                 self.imported_classes.push(class.clone());
+            }
+        }
+
+        // Import matching enums
+        for (enum_name, variants) in &module_hir.enums {
+            if filter(enum_name) {
+                self.enums.insert(enum_name.clone(), variants.clone());
             }
         }
 
@@ -1207,19 +1312,91 @@ impl HirLowering {
         // (already done since sub_lowering started with our set)
     }
 
-    // -- Class/Structure registration (Pass 1) --
+    // -- Enum, Class, and Structure registration (Pass 1) --
 
-    fn register_class(&mut self, c: &ast::ClassDecl, is_structure: bool) {
+    fn emit_unique_error(&mut self, span: crate::common::Span, message: String) {
+        let exists = self
+            .diagnostics
+            .diagnostics
+            .iter()
+            .any(|d| d.span == span && d.message == message);
+        if !exists {
+            self.diagnostics.error(span, message);
+        }
+    }
+
+    fn register_enum(&mut self, e: &ast::EnumDecl) {
+        let mut variants = HashMap::new();
+        let mut next_discriminant: i64 = 0;
+
+        for variant in &e.variants {
+            if !variant.fields.is_empty() {
+                self.diagnostics.error(
+                    variant.span,
+                    "enum payload variants are not supported yet (scheduled for Phase 4)"
+                        .to_string(),
+                );
+            }
+            let disc = if let Some(ref disc_expr) = variant.discriminant {
+                match self.eval_enum_discriminant(disc_expr) {
+                    Some(val) => val,
+                    None => {
+                        self.diagnostics.error(
+                            disc_expr.span,
+                            format!(
+                                "enum discriminant for '{}.{}' must be an integer literal",
+                                e.name.node, variant.name.node
+                            ),
+                        );
+                        next_discriminant
+                    }
+                }
+            } else {
+                next_discriminant
+            };
+            next_discriminant = disc.wrapping_add(1);
+            if variants.insert(variant.name.node.clone(), disc).is_some() {
+                self.diagnostics.error(
+                    variant.span,
+                    format!(
+                        "duplicate variant '{}' in enum '{}'",
+                        variant.name.node, e.name.node
+                    ),
+                );
+            }
+        }
+
+        self.enums.insert(e.name.node.clone(), variants);
+    }
+
+    fn eval_enum_discriminant(&self, expr: &ast::Expr) -> Option<i64> {
+        match &expr.node {
+            ast::ExprKind::IntLiteral(s) => Some(self.parse_int(s)),
+            ast::ExprKind::UnaryOp {
+                op: ast::UnaryOp::Neg,
+                operand,
+            } => self
+                .eval_enum_discriminant(operand)
+                .map(|v| v.wrapping_neg()),
+            ast::ExprKind::Grouped(inner) => self.eval_enum_discriminant(inner),
+            _ => None,
+        }
+    }
+
+    fn pre_register_class_name(&mut self, name: &str, is_structure: bool) {
+        if self.classes.contains_key(name) {
+            return;
+        }
         let class_id = self.next_class_id;
         self.next_class_id += 1;
-
-        // Pre-register class name so self-referencing return types resolve
         self.classes.insert(
-            c.name.node.clone(),
+            name.to_string(),
             ClassInfo {
                 class_id,
                 is_structure,
                 fields: Vec::new(),
+                field_defaults_ast: Vec::new(),
+                field_defaults_hir: Vec::new(),
                 methods: HashMap::new(),
                 static_methods: HashMap::new(),
                 has_init: false,
@@ -1227,66 +1404,139 @@ impl HirLowering {
                 private_methods: Vec::new(),
             },
         );
+    }
+
+    fn register_class(&mut self, c: &ast::ClassDecl, is_structure: bool) {
+        let class_id = self
+            .classes
+            .get(&c.name.node)
+            .map(|info| info.class_id)
+            .unwrap_or_else(|| {
+                let id = self.next_class_id;
+                self.next_class_id += 1;
+                id
+            });
+
+        let has_init_decl = c.members.iter().any(|member| {
+            matches!(member, ast::ClassMember::Method(m) if m.name.node == "_init")
+        });
 
         let mut fields = Vec::new();
+        let mut field_defaults_ast = Vec::new();
+        let mut known_fields = HashMap::new();
+        let mut private_fields = Vec::new();
+        let mut field_idx = 0;
+
+        for member in &c.members {
+            if let ast::ClassMember::Field(f) = member {
+                let ty = self.resolve_or_infer_field_type(&c.name.node, f, &known_fields);
+                known_fields.insert(f.name.node.clone(), ty);
+                let is_private = f.annotations.iter().any(|a| a.name.node == "private");
+                if is_private {
+                    private_fields.push(f.name.node.clone());
+                }
+                fields.push((f.name.node.clone(), ty, field_idx));
+                field_defaults_ast.push(f.default.clone());
+                field_idx += 1;
+            }
+        }
+
+        // Publish fields first so method return-type inference can resolve `self.<field>`.
+        self.classes.insert(
+            c.name.node.clone(),
+            ClassInfo {
+                class_id,
+                is_structure,
+                fields: fields.clone(),
+                field_defaults_ast: field_defaults_ast.clone(),
+                field_defaults_hir: Vec::new(),
+                methods: HashMap::new(),
+                static_methods: HashMap::new(),
+                has_init: has_init_decl,
+                private_fields: private_fields.clone(),
+                private_methods: Vec::new(),
+            },
+        );
+
         let mut methods = HashMap::new();
         let mut static_methods = HashMap::new();
         let mut has_init = false;
-        let mut field_idx = 0;
-        let mut private_fields = Vec::new();
         let mut private_methods = Vec::new();
 
         for member in &c.members {
-            match member {
-                ast::ClassMember::Field(f) => {
-                    let ty = self.resolve_type(&f.type_ann);
-                    let is_private = f.annotations.iter().any(|a| a.name.node == "private");
-                    if is_private {
-                        private_fields.push(f.name.node.clone());
-                    }
-                    fields.push((f.name.node.clone(), ty, field_idx));
-                    field_idx += 1;
+            if let ast::ClassMember::Method(m) = member {
+                let is_static = m.annotations.iter().any(|a| a.name.node == "static");
+                let is_private = m.annotations.iter().any(|a| a.name.node == "private");
+                let mangled = format!("{}_{}", c.name.node, m.name.node);
+                if m.name.node == "_init" {
+                    has_init = true;
                 }
-                ast::ClassMember::Method(m) => {
-                    let is_static = m.annotations.iter().any(|a| a.name.node == "static");
-                    let is_private = m.annotations.iter().any(|a| a.name.node == "private");
-                    let ret_ty = m
-                        .return_type
-                        .as_ref()
-                        .map(|t| self.resolve_type(t))
-                        .unwrap_or(TyKind::Void);
-                    let mangled = format!("{}_{}", c.name.node, m.name.node);
-                    if m.name.node == "_init" {
-                        has_init = true;
+                if is_private {
+                    private_methods.push(m.name.node.clone());
+                }
+
+                let mut param_env = HashMap::new();
+                let mut param_classes = HashMap::new();
+                let params: Vec<TyKind> = if is_static {
+                    m.params
+                        .iter()
+                        .map(|p| {
+                            let ty = self.resolve_type(&p.type_ann);
+                            param_env.insert(p.name.node.clone(), ty);
+                            if let Some(cls) = self.type_ref_class_name(&p.type_ann) {
+                                param_classes.insert(p.name.node.clone(), cls);
+                            }
+                            ty
+                        })
+                        .collect()
+                } else {
+                    let mut ps = vec![TyKind::Object]; // self
+                    for p in &m.params {
+                        let ty = self.resolve_type(&p.type_ann);
+                        param_env.insert(p.name.node.clone(), ty);
+                        if let Some(cls) = self.type_ref_class_name(&p.type_ann) {
+                            param_classes.insert(p.name.node.clone(), cls);
+                        }
+                        ps.push(ty);
                     }
-                    if is_private {
-                        private_methods.push(m.name.node.clone());
+                    ps
+                };
+
+                let ret_ty = if m.name.node == "_init" {
+                    TyKind::Void
+                } else if let Some(ref t) = m.return_type {
+                    if let Some(cls) = self.type_ref_class_name(t) {
+                        self.func_return_classes.insert(mangled.clone(), cls);
                     }
-                    if is_static {
-                        static_methods.insert(m.name.node.clone(), ret_ty);
+                    self.resolve_type(t)
+                } else {
+                    let owner = if is_static {
+                        None
                     } else {
-                        methods.insert(m.name.node.clone(), ret_ty);
-                    }
-                    // Register mangled function
-                    let params: Vec<TyKind> = if is_static {
-                        m.params
-                            .iter()
-                            .map(|p| self.resolve_type(&p.type_ann))
-                            .collect()
-                    } else {
-                        let mut ps = vec![TyKind::Object]; // self
-                        ps.extend(m.params.iter().map(|p| self.resolve_type(&p.type_ann)));
-                        ps
+                        Some(c.name.node.as_str())
                     };
-                    self.functions.insert(
-                        mangled,
-                        FuncSig {
-                            params,
-                            return_ty: ret_ty,
-                            is_async: m.is_async,
-                        },
-                    );
+                    self.infer_block_return_ty_pass1(
+                        &m.body,
+                        &mut param_env,
+                        &mut param_classes,
+                        owner,
+                    )
+                    .unwrap_or(TyKind::Void)
+                };
+
+                if is_static {
+                    static_methods.insert(m.name.node.clone(), ret_ty);
+                } else {
+                    methods.insert(m.name.node.clone(), ret_ty);
                 }
+                self.functions.insert(
+                    mangled,
+                    FuncSig {
+                        params,
+                        return_ty: ret_ty,
+                        is_async: m.is_async,
+                    },
+                );
             }
         }
 
@@ -1297,6 +1547,8 @@ impl HirLowering {
                 class_id,
                 is_structure,
                 fields,
+                field_defaults_ast,
+                field_defaults_hir: Vec::new(),
                 methods,
                 static_methods,
                 has_init,
@@ -1307,60 +1559,73 @@ impl HirLowering {
     }
 
     fn register_structure(&mut self, s: &ast::StructureDecl) {
-        let class_id = self.next_class_id;
-        self.next_class_id += 1;
-        let mut fields = Vec::new();
-        let mut methods = HashMap::new();
-        let static_methods = HashMap::new();
-        let mut field_idx = 0;
+        let members: Vec<ast::ClassMember> = s
+            .members
+            .iter()
+            .cloned()
+            .map(|m| match m {
+                ast::StructureMember::Field(f) => ast::ClassMember::Field(f),
+                ast::StructureMember::Method(f) => ast::ClassMember::Method(f),
+            })
+            .collect();
+        let synthetic = ast::ClassDecl {
+            annotations: s.annotations.clone(),
+            name: s.name.clone(),
+            members,
+            span: s.span,
+        };
+        self.register_class(&synthetic, true);
+    }
 
-        for member in &s.members {
-            match member {
-                ast::StructureMember::Field(f) => {
-                    let ty = self.resolve_type(&f.type_ann);
-                    fields.push((f.name.node.clone(), ty, field_idx));
-                    field_idx += 1;
+    fn refine_class_method_returns_pass1(
+        &mut self,
+        class_name: &str,
+        members: &[ast::ClassMember],
+    ) {
+        for member in members {
+            let ast::ClassMember::Method(m) = member else {
+                continue;
+            };
+            if m.name.node == "_init" || m.return_type.is_some() {
+                continue;
+            }
+            let is_static = m.annotations.iter().any(|a| a.name.node == "static");
+            let mangled = format!("{}_{}", class_name, m.name.node);
+            let mut param_env = HashMap::new();
+            let mut param_classes = HashMap::new();
+            for p in &m.params {
+                let ty = self.resolve_type(&p.type_ann);
+                param_env.insert(p.name.node.clone(), ty);
+                if let Some(cls) = self.type_ref_class_name(&p.type_ann) {
+                    param_classes.insert(p.name.node.clone(), cls);
                 }
-                ast::StructureMember::Method(m) => {
-                    let ret_ty = m
-                        .return_type
-                        .as_ref()
-                        .map(|t| self.resolve_type(t))
-                        .unwrap_or(TyKind::Void);
-                    methods.insert(m.name.node.clone(), ret_ty);
-                    let mangled = format!("{}_{}", s.name.node, m.name.node);
-                    let mut params = vec![TyKind::Object];
-                    params.extend(m.params.iter().map(|p| self.resolve_type(&p.type_ann)));
-                    self.functions.insert(
-                        mangled,
-                        FuncSig {
-                            params,
-                            return_ty: ret_ty,
-                            is_async: m.is_async,
-                        },
-                    );
+            }
+            let owner = if is_static { None } else { Some(class_name) };
+            if let Some(inferred) = self.infer_block_return_ty_pass1(
+                &m.body,
+                &mut param_env,
+                &mut param_classes,
+                owner,
+            ) {
+                if let Some(sig) = self.functions.get_mut(&mangled) {
+                    sig.return_ty = inferred;
+                }
+                if let Some(cls_info) = self.classes.get_mut(class_name) {
+                    if is_static {
+                        cls_info
+                            .static_methods
+                            .insert(m.name.node.clone(), inferred);
+                    } else {
+                        cls_info.methods.insert(m.name.node.clone(), inferred);
+                    }
                 }
             }
         }
-
-        self.classes.insert(
-            s.name.node.clone(),
-            ClassInfo {
-                class_id,
-                is_structure: true,
-                fields,
-                methods,
-                static_methods,
-                has_init: false,
-                private_fields: Vec::new(),
-                private_methods: Vec::new(),
-            },
-        );
     }
 
     // -- Class/Structure lowering (Pass 2) --
 
-    fn lower_class(&mut self, c: &ast::ClassDecl, _is_structure: bool) -> HirClass {
+    fn lower_class(&mut self, c: &ast::ClassDecl, is_structure: bool) -> HirClass {
         let info = self.classes.get(&c.name.node).unwrap().clone();
         let mut fields = Vec::new();
         let mut methods = Vec::new();
@@ -1372,10 +1637,20 @@ impl HirLowering {
         for member in &c.members {
             match member {
                 ast::ClassMember::Field(f) => {
-                    let ty = self.resolve_type(&f.type_ann);
-                    let is_private = f.annotations.iter().any(|a| a.name.node == "private");
-                    let default = f.default.as_ref().map(|e| self.lower_expr(e));
                     let idx = fields.len();
+                    let ty = info
+                        .fields
+                        .get(idx)
+                        .map(|(_, t, _)| *t)
+                        .unwrap_or_else(|| {
+                            f.type_ann
+                                .as_ref()
+                                .map(|tr| self.resolve_type(tr))
+                                .unwrap_or(TyKind::Int64)
+                        });
+                    let is_private =
+                        !is_structure && f.annotations.iter().any(|a| a.name.node == "private");
+                    let default = f.default.as_ref().map(|e| self.lower_expr(e));
                     fields.push(HirField {
                         name: f.name.node.clone(),
                         ty,
@@ -1416,7 +1691,7 @@ impl HirLowering {
         HirClass {
             name: c.name.node.clone(),
             class_id: info.class_id,
-            is_structure: false,
+            is_structure,
             fields,
             methods,
             static_methods,
@@ -1425,48 +1700,22 @@ impl HirLowering {
     }
 
     fn lower_structure(&mut self, s: &ast::StructureDecl) -> HirClass {
-        let info = self.classes.get(&s.name.node).unwrap().clone();
-        let mut fields = Vec::new();
-        let mut methods = Vec::new();
-
-        self.current_class = Some(s.name.node.clone());
-
-        for member in &s.members {
-            match member {
-                ast::StructureMember::Field(f) => {
-                    let ty = self.resolve_type(&f.type_ann);
-                    let default = f.default.as_ref().map(|e| self.lower_expr(e));
-                    let idx = fields.len();
-                    fields.push(HirField {
-                        name: f.name.node.clone(),
-                        ty,
-                        index: idx,
-                        default,
-                        is_private: false,
-                    });
-                }
-                ast::StructureMember::Method(m) => {
-                    let mangled = format!("{}_{}", s.name.node, m.name.node);
-                    let func = self.lower_method(m, &s.name.node, false);
-                    methods.push(HirFunction {
-                        name: mangled,
-                        ..func
-                    });
-                }
-            }
-        }
-
-        self.current_class = None;
-
-        HirClass {
-            name: s.name.node.clone(),
-            class_id: info.class_id,
-            is_structure: true,
-            fields,
-            methods,
-            static_methods: Vec::new(),
-            init_method: None,
-        }
+        let members: Vec<ast::ClassMember> = s
+            .members
+            .iter()
+            .cloned()
+            .map(|m| match m {
+                ast::StructureMember::Field(f) => ast::ClassMember::Field(f),
+                ast::StructureMember::Method(f) => ast::ClassMember::Method(f),
+            })
+            .collect();
+        let synthetic = ast::ClassDecl {
+            annotations: s.annotations.clone(),
+            name: s.name.clone(),
+            members,
+            span: s.span,
+        };
+        self.lower_class(&synthetic, true)
     }
 
     fn lower_method(
@@ -1475,6 +1724,7 @@ impl HirLowering {
         class_name: &str,
         is_static: bool,
     ) -> HirFunction {
+        let saved_var_classes = VAR_CLASS_MAP.with(|map| map.borrow().clone());
         self.push_scope();
 
         let mut params = Vec::new();
@@ -1488,20 +1738,22 @@ impl HirLowering {
         for p in &m.params {
             let ty = self.resolve_type(&p.type_ann);
             self.define_var(&p.name.node, ty);
+            if let Some(cls) = self.type_ref_class_name(&p.type_ann) {
+                VAR_CLASS_MAP.with(|map| {
+                    map.borrow_mut().insert(p.name.node.clone(), cls);
+                });
+            }
             params.push(HirParam {
                 name: p.name.node.clone(),
                 ty,
             });
         }
 
-        // Make class fields accessible via self
-        let _class_info = self.classes.get(class_name).cloned();
-
-        let return_ty = m
-            .return_type
-            .as_ref()
-            .map(|t| self.resolve_type(t))
-            .unwrap_or(TyKind::Void);
+        let explicit_return_ty = if m.name.node == "_init" {
+            Some(TyKind::Void)
+        } else {
+            m.return_type.as_ref().map(|t| self.resolve_type(t))
+        };
 
         let old_class = self.current_class.clone();
         self.current_class = Some(class_name.to_string());
@@ -1511,7 +1763,32 @@ impl HirLowering {
         self.current_async = prev_async;
         self.current_class = old_class;
 
+        let mangled = format!("{}_{}", class_name, m.name.node);
+        let return_ty = match explicit_return_ty {
+            Some(ty) => ty,
+            None => {
+                let inferred = Self::infer_hir_body_return_ty(&body);
+                if let Some(ret_cls) = self.infer_hir_body_return_class(&body) {
+                    self.func_return_classes.insert(mangled.clone(), ret_cls);
+                }
+                if let Some(sig) = self.functions.get_mut(&mangled) {
+                    sig.return_ty = inferred;
+                }
+                if let Some(cls_info) = self.classes.get_mut(class_name) {
+                    if is_static {
+                        cls_info
+                            .static_methods
+                            .insert(m.name.node.clone(), inferred);
+                    } else {
+                        cls_info.methods.insert(m.name.node.clone(), inferred);
+                    }
+                }
+                inferred
+            }
+        };
+
         self.pop_scope();
+        VAR_CLASS_MAP.with(|map| *map.borrow_mut() = saved_var_classes);
 
         HirFunction {
             name: m.name.node.clone(),
@@ -1571,7 +1848,31 @@ impl HirLowering {
 
     // -- Type resolution --
 
-    fn resolve_type(&self, type_ref: &ast::TypeRef) -> TyKind {
+    fn type_ref_class_name(&self, type_ref: &ast::TypeRef) -> Option<String> {
+        if type_ref.segments.len() == 1 {
+            let name = &type_ref.segments[0].node;
+            if self.classes.contains_key(name) {
+                return Some(name.clone());
+            }
+        }
+        None
+    }
+
+    fn resolve_type(&mut self, type_ref: &ast::TypeRef) -> TyKind {
+        // Recursively validate generic type arguments (e.g. `list[int]`).
+        for arg in &type_ref.type_args {
+            let arg_ty = self.resolve_type(arg);
+            if arg_ty == TyKind::Void && arg.segments.iter().all(|s| !s.node.is_empty()) {
+                let arg_name = arg
+                    .segments
+                    .iter()
+                    .map(|s| s.node.as_str())
+                    .collect::<Vec<_>>()
+                    .join(".");
+                self.emit_unique_error(arg.span, format!("unknown type '{}'", arg_name));
+            }
+        }
+
         let path: Vec<&str> = type_ref.segments.iter().map(|s| s.node.as_str()).collect();
         match path.as_slice() {
             ["Number", "int8" | "int16" | "int32" | "int64"] => TyKind::Int64,
@@ -1592,20 +1893,30 @@ impl HirLowering {
             ["Extended", "Class"] => TyKind::Object,
             ["Extended", "Structure"] => TyKind::Object,
             ["Extended", "AsyncTask"] => TyKind::Task,
+            ["Extended", "PyObject"] => TyKind::PyObject,
             ["Extended", "Tensor"] => TyKind::Tensor,
             // Phase 3 aliases: Parameter is tensor-like; Module uses list handles for now.
             ["Extended", "Parameter"] => TyKind::Tensor,
             ["Extended", "Module"] => TyKind::List,
             ["Exception", "Exception"] => TyKind::Exception,
             ["Exception", "Error"] => TyKind::Exception,
-            [name] => {
-                // Single-segment: check if it's a class/structure name
-                if self.classes.contains_key(*name) {
-                    TyKind::Object
-                } else {
-                    TyKind::Void
+            [name] => match *name {
+                "int" | "i64" | "i32" | "i16" | "i8" | "u64" | "u32" | "u16" | "u8" => {
+                    TyKind::Int64
                 }
-            }
+                "float" | "f64" | "f32" => TyKind::Float64,
+                "bool" => TyKind::Bool,
+                "str" | "string" => TyKind::String,
+                "list" => TyKind::List,
+                "vec" | "vector" => TyKind::Vector,
+                "dict" => TyKind::Dict,
+                "tuple" => TyKind::Tuple,
+                "tensor" => TyKind::Tensor,
+                "none" => TyKind::None,
+                _ if self.enums.contains_key(*name) => TyKind::Int64,
+                _ if self.classes.contains_key(*name) => TyKind::Object,
+                _ => TyKind::Void,
+            },
             _ => TyKind::Void,
         }
     }
@@ -1613,26 +1924,45 @@ impl HirLowering {
     // -- Function lowering --
 
     fn lower_function(&mut self, f: &ast::FunctionDecl) -> HirFunction {
+        let saved_var_classes = VAR_CLASS_MAP.with(|map| map.borrow().clone());
         self.push_scope();
         let mut params = Vec::new();
         for p in &f.params {
             let ty = self.resolve_type(&p.type_ann);
             self.define_var(&p.name.node, ty);
+            if let Some(cls) = self.type_ref_class_name(&p.type_ann) {
+                VAR_CLASS_MAP.with(|map| {
+                    map.borrow_mut().insert(p.name.node.clone(), cls);
+                });
+            }
             params.push(HirParam {
                 name: p.name.node.clone(),
                 ty,
             });
         }
-        let return_ty = f
-            .return_type
-            .as_ref()
-            .map(|t| self.resolve_type(t))
-            .unwrap_or(TyKind::Void);
+        let explicit_return_ty = f.return_type.as_ref().map(|t| self.resolve_type(t));
         let prev_async = self.current_async;
         self.current_async = f.is_async;
         let body = self.lower_block(&f.body);
         self.current_async = prev_async;
+
+        let return_ty = match explicit_return_ty {
+            Some(ty) => ty,
+            None => {
+                let inferred = Self::infer_hir_body_return_ty(&body);
+                if let Some(ret_cls) = self.infer_hir_body_return_class(&body) {
+                    self.func_return_classes
+                        .insert(f.name.node.clone(), ret_cls);
+                }
+                if let Some(sig) = self.functions.get_mut(&f.name.node) {
+                    sig.return_ty = inferred;
+                }
+                inferred
+            }
+        };
+
         self.pop_scope();
+        VAR_CLASS_MAP.with(|map| *map.borrow_mut() = saved_var_classes);
 
         HirFunction {
             name: f.name.node.clone(),
@@ -1703,24 +2033,28 @@ impl HirLowering {
             _ => HirExpr::NoneLit,
         });
         self.define_var(&v.name.node, ty);
-        // Track variable→class mapping for method resolution
-        match &init {
-            HirExpr::NewObject { class_name, .. } => {
-                VAR_CLASS_MAP.with(|m| {
-                    m.borrow_mut()
-                        .insert(v.name.node.clone(), class_name.clone());
-                });
+        // Track variable→class mapping for method & field resolution
+        if let Some(cls) = v
+            .type_ann
+            .as_ref()
+            .and_then(|tr| self.type_ref_class_name(tr))
+            .or_else(|| self.object_class_name(&init))
+        {
+            VAR_CLASS_MAP.with(|m| {
+                m.borrow_mut().insert(v.name.node.clone(), cls);
+            });
+        } else {
+            match &init {
+                HirExpr::Call { ref func, .. } => {
+                    self.track_var_class(&v.name.node, func);
+                }
+                HirExpr::StaticCall {
+                    ref method_name, ..
+                } => {
+                    self.track_var_class(&v.name.node, method_name);
+                }
+                _ => {}
             }
-            HirExpr::Call { ref func, .. } => {
-                // Regular call like Point_origin — extract class name
-                self.track_var_class(&v.name.node, func);
-            }
-            HirExpr::StaticCall {
-                ref method_name, ..
-            } => {
-                self.track_var_class(&v.name.node, method_name);
-            }
-            _ => {}
         }
         HirStmt::Let {
             name: v.name.node.clone(),
@@ -1729,62 +2063,235 @@ impl HirLowering {
         }
     }
 
-    fn lower_assign(&mut self, a: &ast::AssignStmt) -> Vec<HirStmt> {
-        let value = self.lower_expr_allow_await(&a.value);
+    fn fresh_temp_name(&mut self, prefix: &str) -> String {
+        let id = self.temp_counter;
+        self.temp_counter += 1;
+        format!("__{}_{}", prefix, id)
+    }
 
+    fn make_binary_hir(&self, op: ast::BinaryOp, left: HirExpr, right: HirExpr) -> HirExpr {
+        let ty = self.binary_result_type(op, left.ty(), right.ty());
+        HirExpr::Binary {
+            op,
+            left: Box::new(left),
+            right: Box::new(right),
+            ty,
+        }
+    }
+
+    fn lower_assign(&mut self, a: &ast::AssignStmt) -> Vec<HirStmt> {
+        let Some(bin_op) = a.op else {
+            let value = self.lower_expr_allow_await(&a.value);
+
+            return match &a.target.node {
+                ast::ExprKind::Ident(name) => {
+                    // Check if assigning to a captured variable inside a closure
+                    if let Some(ref captures) = self.current_captures {
+                        if let Some(pos) = captures.iter().position(|(n, _)| n == name) {
+                            let ty = captures[pos].1;
+                            return vec![HirStmt::CaptureSet {
+                                idx: pos,
+                                value,
+                                ty,
+                            }];
+                        }
+                    }
+                    if let Some(ty) = self.lookup_var(name) {
+                        if ty == TyKind::None && value.ty() != TyKind::None {
+                            self.define_var(name, value.ty());
+                        }
+                    }
+                    if let Some(cls) = self.object_class_name(&value) {
+                        VAR_CLASS_MAP.with(|m| {
+                            m.borrow_mut().insert(name.clone(), cls);
+                        });
+                    }
+                    vec![HirStmt::Assign {
+                        name: name.clone(),
+                        value,
+                    }]
+                }
+                ast::ExprKind::MemberAccess { object, field } => {
+                    let obj = self.lower_expr(object);
+                    // Look up field index
+                    if let Some((field_idx, field_ty)) = self.resolve_field(&obj, &field.node) {
+                        vec![HirStmt::FieldAssign {
+                            object: obj,
+                            field_idx,
+                            field_ty,
+                            value,
+                        }]
+                    } else {
+                        vec![HirStmt::Expr(value)]
+                    }
+                }
+                ast::ExprKind::Index { object, index } => {
+                    let obj = self.lower_expr(object);
+                    let obj_ty = obj.ty();
+                    if let ast::IndexKind::Single(idx_expr) = index {
+                        let idx = self.lower_expr(idx_expr);
+                        vec![HirStmt::IndexAssign {
+                            object: obj,
+                            index: idx,
+                            value,
+                            obj_ty,
+                        }]
+                    } else {
+                        vec![HirStmt::Expr(value)]
+                    }
+                }
+                _ => vec![HirStmt::Expr(value)],
+            };
+        };
+
+        // Compound assignment (`+=`, `-=`, `*=`, `/=`, `%=`, etc.)
+        // Note (ADR 0003 §4): `await` is NOT permitted on the RHS of a compound
+        // assignment (`x += await f()`), because `await` would be nested inside a
+        // binary expression whose LHS/receiver temporaries are not spilled across
+        // suspension. Use `self.lower_expr` rather than `lower_expr_allow_await`.
         match &a.target.node {
             ast::ExprKind::Ident(name) => {
-                // Check if assigning to a captured variable inside a closure
                 if let Some(ref captures) = self.current_captures {
                     if let Some(pos) = captures.iter().position(|(n, _)| n == name) {
                         let ty = captures[pos].1;
+                        let current = HirExpr::CaptureGet { idx: pos, ty };
+                        let rhs = self.lower_expr(&a.value);
+                        let combined = self.make_binary_hir(bin_op, current, rhs);
                         return vec![HirStmt::CaptureSet {
                             idx: pos,
-                            value,
+                            value: combined,
                             ty,
                         }];
                     }
                 }
-                if let Some(ty) = self.lookup_var(name) {
-                    if ty == TyKind::None && value.ty() != TyKind::None {
-                        self.define_var(name, value.ty());
-                    }
+                let var_ty = self.lookup_var(name).unwrap_or(TyKind::None);
+                let current = HirExpr::Var {
+                    name: name.clone(),
+                    ty: var_ty,
+                };
+                let rhs = self.lower_expr(&a.value);
+                let combined = self.make_binary_hir(bin_op, current, rhs);
+                if var_ty == TyKind::None && combined.ty() != TyKind::None {
+                    self.define_var(name, combined.ty());
                 }
                 vec![HirStmt::Assign {
                     name: name.clone(),
-                    value,
+                    value: combined,
                 }]
             }
             ast::ExprKind::MemberAccess { object, field } => {
-                let obj = self.lower_expr(object);
-                // Look up field index
-                if let Some((field_idx, field_ty)) = self.resolve_field(&obj, &field.node) {
-                    vec![HirStmt::FieldAssign {
-                        object: obj,
+                let mut stmts = Vec::new();
+                let lowered_obj = self.lower_expr(object);
+                let obj_ref = if matches!(lowered_obj, HirExpr::SelfExpr | HirExpr::Var { .. }) {
+                    lowered_obj
+                } else {
+                    let obj_class = self.object_class_name(&lowered_obj);
+                    let tmp_name = self.fresh_temp_name("target_obj");
+                    let obj_ty = lowered_obj.ty();
+                    self.define_var(&tmp_name, obj_ty);
+                    if let Some(cls) = obj_class {
+                        VAR_CLASS_MAP.with(|m| {
+                            m.borrow_mut().insert(tmp_name.clone(), cls);
+                        });
+                    }
+                    stmts.push(HirStmt::Let {
+                        name: tmp_name.clone(),
+                        ty: obj_ty,
+                        init: lowered_obj,
+                    });
+                    HirExpr::Var {
+                        name: tmp_name,
+                        ty: obj_ty,
+                    }
+                };
+                let rhs = self.lower_expr(&a.value);
+                if let Some((field_idx, field_ty)) = self.resolve_field(&obj_ref, &field.node) {
+                    let current = HirExpr::FieldGet {
+                        object: Box::new(obj_ref.clone()),
                         field_idx,
                         field_ty,
-                        value,
-                    }]
+                    };
+                    let combined = self.make_binary_hir(bin_op, current, rhs);
+                    stmts.push(HirStmt::FieldAssign {
+                        object: obj_ref,
+                        field_idx,
+                        field_ty,
+                        value: combined,
+                    });
                 } else {
-                    vec![HirStmt::Expr(value)]
+                    stmts.push(HirStmt::Expr(rhs));
                 }
+                stmts
             }
             ast::ExprKind::Index { object, index } => {
-                let obj = self.lower_expr(object);
-                let obj_ty = obj.ty();
                 if let ast::IndexKind::Single(idx_expr) = index {
-                    let idx = self.lower_expr(idx_expr);
-                    vec![HirStmt::IndexAssign {
-                        object: obj,
-                        index: idx,
-                        value,
+                    let mut stmts = Vec::new();
+                    let lowered_obj = self.lower_expr(object);
+                    let obj_ty = lowered_obj.ty();
+                    let obj_ref = if matches!(lowered_obj, HirExpr::SelfExpr | HirExpr::Var { .. })
+                    {
+                        lowered_obj
+                    } else {
+                        let tmp_obj = self.fresh_temp_name("target_obj");
+                        self.define_var(&tmp_obj, obj_ty);
+                        stmts.push(HirStmt::Let {
+                            name: tmp_obj.clone(),
+                            ty: obj_ty,
+                            init: lowered_obj,
+                        });
+                        HirExpr::Var {
+                            name: tmp_obj,
+                            ty: obj_ty,
+                        }
+                    };
+                    let lowered_idx = self.lower_expr(idx_expr);
+                    let idx_ref = if matches!(
+                        lowered_idx,
+                        HirExpr::IntLit(_)
+                            | HirExpr::FloatLit(_)
+                            | HirExpr::BoolLit(_)
+                            | HirExpr::NoneLit
+                            | HirExpr::Var { .. }
+                    ) {
+                        lowered_idx
+                    } else {
+                        let idx_ty = lowered_idx.ty();
+                        let tmp_idx = self.fresh_temp_name("target_idx");
+                        self.define_var(&tmp_idx, idx_ty);
+                        stmts.push(HirStmt::Let {
+                            name: tmp_idx.clone(),
+                            ty: idx_ty,
+                            init: lowered_idx,
+                        });
+                        HirExpr::Var {
+                            name: tmp_idx,
+                            ty: idx_ty,
+                        }
+                    };
+                    let rhs = self.lower_expr(&a.value);
+                    let current = HirExpr::IndexGet {
+                        object: Box::new(obj_ref.clone()),
+                        index: Box::new(idx_ref.clone()),
                         obj_ty,
-                    }]
+                    };
+                    let combined = self.make_binary_hir(bin_op, current, rhs);
+                    stmts.push(HirStmt::IndexAssign {
+                        object: obj_ref,
+                        index: idx_ref,
+                        value: combined,
+                        obj_ty,
+                    });
+                    stmts
                 } else {
-                    vec![HirStmt::Expr(value)]
+                    let _ = self.lower_expr(object);
+                    let rhs = self.lower_expr(&a.value);
+                    vec![HirStmt::Expr(rhs)]
                 }
             }
-            _ => vec![HirStmt::Expr(value)],
+            _ => {
+                let rhs = self.lower_expr(&a.value);
+                vec![HirStmt::Expr(rhs)]
+            }
         }
     }
 
@@ -1896,7 +2403,9 @@ impl HirLowering {
     fn lower_expr(&mut self, expr: &ast::Expr) -> HirExpr {
         match &expr.node {
             ast::ExprKind::IntLiteral(s) => HirExpr::IntLit(self.parse_int(s)),
-            ast::ExprKind::FloatLiteral(s) => HirExpr::FloatLit(self.parse_float(s)),
+            ast::ExprKind::FloatLiteral(s) | ast::ExprKind::HighPrecLiteral(s) => {
+                HirExpr::FloatLit(self.parse_float(s))
+            }
             ast::ExprKind::BoolLiteral(b) => HirExpr::BoolLit(*b),
             ast::ExprKind::StringLiteral(s) => HirExpr::StringLit(self.unescape_string(s)),
             ast::ExprKind::NoneLiteral => HirExpr::NoneLit,
@@ -1922,13 +2431,7 @@ impl HirLowering {
             ast::ExprKind::BinaryOp { op, left, right } => {
                 let left = self.lower_expr(left);
                 let right = self.lower_expr(right);
-                let ty = self.binary_result_type(*op, left.ty(), right.ty());
-                HirExpr::Binary {
-                    op: *op,
-                    left: Box::new(left),
-                    right: Box::new(right),
-                    ty,
-                }
+                self.make_binary_hir(*op, left, right)
             }
             ast::ExprKind::UnaryOp { op, operand } => {
                 let operand = self.lower_expr(operand);
@@ -1946,7 +2449,7 @@ impl HirLowering {
             ast::ExprKind::Call { callee, args } => self.lower_call(callee, args),
             ast::ExprKind::Grouped(inner) => self.lower_expr(inner),
             ast::ExprKind::MemberAccess { object, field } => {
-                self.lower_member_access(object, &field.node)
+                self.lower_member_access(object, field)
             }
             ast::ExprKind::New { type_ref, args } => self.lower_new(type_ref, args),
             ast::ExprKind::StructLiteral { type_name, fields } => {
@@ -1957,6 +2460,15 @@ impl HirLowering {
                 let elems: Vec<HirExpr> = elements.iter().map(|e| self.lower_expr(e)).collect();
                 HirExpr::ListLit { elements: elems }
             }
+            ast::ExprKind::ListFill { value, count } => HirExpr::ListFill {
+                value: Box::new(self.lower_expr(value)),
+                count: Box::new(self.lower_expr(count)),
+            },
+            ast::ExprKind::Range { start, end } => HirExpr::RangeCall {
+                start: Box::new(self.lower_expr(start)),
+                stop: Box::new(self.lower_expr(end)),
+                step: Box::new(HirExpr::IntLit(1)),
+            },
             ast::ExprKind::TupleLiteral(elements) => {
                 let elems: Vec<HirExpr> = elements.iter().map(|e| self.lower_expr(e)).collect();
                 HirExpr::TupleLit { elements: elems }
@@ -1980,6 +2492,41 @@ impl HirLowering {
             ast::ExprKind::ArrowFunction { params, body } => {
                 self.lower_arrow_function(params, body)
             }
+            ast::ExprKind::Cast {
+                target_type,
+                expr: inner,
+            } => {
+                let target_ty = self.resolve_type(target_type);
+                let lowered = self.lower_expr(inner);
+                let arg_ty = lowered.ty();
+                if arg_ty == target_ty {
+                    lowered
+                } else {
+                    match target_ty {
+                        TyKind::Int64 => HirExpr::IntCastCall {
+                            arg: Box::new(lowered),
+                            arg_ty,
+                        },
+                        TyKind::Float64 => HirExpr::FloatCastCall {
+                            arg: Box::new(lowered),
+                            arg_ty,
+                        },
+                        TyKind::String => {
+                            if arg_ty == TyKind::Bool {
+                                HirExpr::StrFromBoolCall {
+                                    arg: Box::new(lowered),
+                                }
+                            } else {
+                                HirExpr::StrCall {
+                                    arg: Box::new(lowered),
+                                    arg_ty,
+                                }
+                            }
+                        }
+                        _ => lowered,
+                    }
+                }
+            }
             ast::ExprKind::Await(inner) => {
                 // v1 (ADR 0003 §4): `await` is only valid at statement
                 // positions (`let x = await e;`, `x = await e;`,
@@ -1993,7 +2540,6 @@ impl HirLowering {
                 let _ = self.lower_expr(inner);
                 HirExpr::NoneLit
             }
-            _ => HirExpr::NoneLit,
         }
     }
 
@@ -2216,6 +2762,22 @@ impl HirLowering {
                 };
             }
 
+            // Check if it's a captured closure variable
+            if let Some(ref captures) = self.current_captures {
+                if let Some(pos) = captures.iter().position(|(n, _)| n == name) {
+                    if captures[pos].1 == TyKind::Closure {
+                        return HirExpr::ClosureCall {
+                            closure: Box::new(HirExpr::CaptureGet {
+                                idx: pos,
+                                ty: TyKind::Closure,
+                            }),
+                            args: lowered_args,
+                            ret_ty: TyKind::Int64,
+                        };
+                    }
+                }
+            }
+
             // Check if it's a closure variable
             if let Some(ty) = self.lookup_var(name) {
                 if ty == TyKind::Closure {
@@ -2227,6 +2789,20 @@ impl HirLowering {
                         closure: Box::new(closure_var),
                         args: lowered_args,
                         ret_ty: TyKind::Int64, // unknown return type
+                    };
+                }
+            }
+
+            // Optional `new`-free constructor call sugar: `ClassName(args)`
+            if !self.is_local_or_captured_var(name) {
+                if let Some(info) = self.classes.get(name).cloned() {
+                    return HirExpr::NewObject {
+                        class_name: name.clone(),
+                        class_id: info.class_id,
+                        is_structure: info.is_structure,
+                        num_fields: info.fields.len(),
+                        args: lowered_args,
+                        has_init: info.has_init,
                     };
                 }
             }
@@ -2274,15 +2850,17 @@ impl HirLowering {
 
         // Check for static method call: ClassName.method(args)
         if let ast::ExprKind::Ident(name) = &object.node {
-            if let Some(info) = self.classes.get(name).cloned() {
-                if info.static_methods.contains_key(method) {
-                    let mangled = format!("{}_{}", name, method);
-                    if let Some(sig) = self.functions.get(&mangled).cloned() {
-                        return HirExpr::StaticCall {
-                            method_name: mangled,
-                            args: lowered_args,
-                            ty: sig.return_ty,
-                        };
+            if !self.is_local_or_captured_var(name) {
+                if let Some(info) = self.classes.get(name).cloned() {
+                    if info.static_methods.contains_key(method) {
+                        let mangled = format!("{}_{}", name, method);
+                        if let Some(sig) = self.functions.get(&mangled).cloned() {
+                            return HirExpr::StaticCall {
+                                method_name: mangled,
+                                args: lowered_args,
+                                ty: sig.return_ty,
+                            };
+                        }
                     }
                 }
             }
@@ -2328,23 +2906,42 @@ impl HirLowering {
         }
     }
 
-    fn lower_member_access(&mut self, object: &ast::Expr, field: &str) -> HirExpr {
-        // Check for ClassName.static_method
+    fn lower_member_access(
+        &mut self,
+        object: &ast::Expr,
+        field: &ast::Spanned<String>,
+    ) -> HirExpr {
         if let ast::ExprKind::Ident(name) = &object.node {
-            if let Some(info) = self.classes.get(name).cloned() {
-                if info.static_methods.contains_key(field) {
-                    let mangled = format!("{}_{}", name, field);
-                    // Return a reference to the static method — it will be resolved when called
-                    return HirExpr::Var {
-                        name: mangled,
-                        ty: TyKind::Closure, // treat as callable
-                    };
+            if !self.is_local_or_captured_var(name) {
+                // Check for EnumName.Variant
+                if let Some(variants) = self.enums.get(name) {
+                    if let Some(&disc) = variants.get(&field.node) {
+                        return HirExpr::IntLit(disc);
+                    } else {
+                        self.diagnostics.error(
+                            field.span,
+                            format!("enum '{}' has no variant '{}'", name, field.node),
+                        );
+                        return HirExpr::IntLit(0);
+                    }
+                }
+
+                // Check for ClassName.static_method
+                if let Some(info) = self.classes.get(name).cloned() {
+                    if info.static_methods.contains_key(&field.node) {
+                        let mangled = format!("{}_{}", name, field.node);
+                        // Return a reference to the static method — it will be resolved when called
+                        return HirExpr::Var {
+                            name: mangled,
+                            ty: TyKind::Closure, // treat as callable
+                        };
+                    }
                 }
             }
         }
 
         let obj = self.lower_expr(object);
-        if let Some((field_idx, field_ty)) = self.resolve_field(&obj, field) {
+        if let Some((field_idx, field_ty)) = self.resolve_field(&obj, &field.node) {
             HirExpr::FieldGet {
                 object: Box::new(obj),
                 field_idx,
@@ -2386,11 +2983,23 @@ impl HirLowering {
         let name = type_name.first().map(|s| s.node.as_str()).unwrap_or("");
 
         if let Some(info) = self.classes.get(name).cloned() {
-            // Build args in field order
-            let mut args = vec![HirExpr::NoneLit; info.fields.len()];
+            // Build args in field order, filling omitted fields with declared defaults
+            let mut provided: Vec<Option<HirExpr>> = vec![None; info.fields.len()];
             for sf in fields {
                 if let Some((_, _, idx)) = info.fields.iter().find(|(n, _, _)| n == &sf.name.node) {
-                    args[*idx] = self.lower_expr(&sf.value);
+                    provided[*idx] = Some(self.lower_expr(&sf.value));
+                }
+            }
+            let mut args = Vec::with_capacity(info.fields.len());
+            for (idx, item) in provided.into_iter().enumerate() {
+                if let Some(val) = item {
+                    args.push(val);
+                } else if let Some(Some(hir_def)) = info.field_defaults_hir.get(idx) {
+                    args.push(hir_def.clone());
+                } else if let Some(Some(ast_def)) = info.field_defaults_ast.get(idx) {
+                    args.push(self.lower_expr(ast_def));
+                } else {
+                    args.push(HirExpr::NoneLit);
                 }
             }
             HirExpr::NewObject {
@@ -2479,21 +3088,29 @@ impl HirLowering {
             });
         }
 
-        let return_ty = return_type
-            .map(|t| self.resolve_type(t))
-            .unwrap_or(TyKind::Void);
+        let explicit_return_ty = return_type.map(|t| self.resolve_type(t));
 
         // Lower body with captures active
+        let saved_var_classes = VAR_CLASS_MAP.with(|map| map.borrow().clone());
         self.push_scope();
         for p in params {
             let ty = self.resolve_type(&p.type_ann);
             self.define_var(&p.name.node, ty);
+            if let Some(cls) = self.type_ref_class_name(&p.type_ann) {
+                VAR_CLASS_MAP.with(|map| {
+                    map.borrow_mut().insert(p.name.node.clone(), cls);
+                });
+            }
         }
         let old_captures = self.current_captures.take();
         self.current_captures = Some(captures.clone());
         let hir_body = self.lower_block(body);
         self.current_captures = old_captures;
         self.pop_scope();
+        VAR_CLASS_MAP.with(|map| *map.borrow_mut() = saved_var_classes);
+
+        let return_ty =
+            explicit_return_ty.unwrap_or_else(|| Self::infer_hir_body_return_ty(&hir_body));
 
         // Register the closure function
         let sig_params: Vec<TyKind> = hir_params.iter().map(|p| p.ty).collect();
@@ -2559,6 +3176,7 @@ impl HirLowering {
         }
 
         // Lower body expression
+        let saved_var_classes = VAR_CLASS_MAP.with(|map| map.borrow().clone());
         self.push_scope();
         for p in params {
             let ty = p
@@ -2567,12 +3185,22 @@ impl HirLowering {
                 .map(|t| self.resolve_type(t))
                 .unwrap_or(TyKind::Int64);
             self.define_var(&p.name.node, ty);
+            if let Some(cls) = p
+                .type_ann
+                .as_ref()
+                .and_then(|t| self.type_ref_class_name(t))
+            {
+                VAR_CLASS_MAP.with(|map| {
+                    map.borrow_mut().insert(p.name.node.clone(), cls);
+                });
+            }
         }
         let old_captures = self.current_captures.take();
         self.current_captures = Some(captures.clone());
         let body_expr = self.lower_expr(body);
         self.current_captures = old_captures;
         self.pop_scope();
+        VAR_CLASS_MAP.with(|map| *map.borrow_mut() = saved_var_classes);
 
         let return_ty = body_expr.ty();
         let hir_body = vec![HirStmt::Return(Some(body_expr))];
@@ -2648,6 +3276,34 @@ impl HirLowering {
                 self.find_free_vars_in_expr(&w.condition, locals, free);
                 self.find_free_vars_block_inner(&w.body, locals, free);
             }
+            ast::Stmt::For(f) => {
+                self.find_free_vars_in_expr(&f.iterable, locals, free);
+                let mut inner_locals = locals.to_vec();
+                inner_locals.push(f.var.node.clone());
+                self.find_free_vars_block_inner(&f.body, &inner_locals, free);
+            }
+            ast::Stmt::Try(t) => {
+                self.find_free_vars_block_inner(&t.body, locals, free);
+                for clause in &t.except_clauses {
+                    let mut inner_locals = locals.to_vec();
+                    if let Some(ref name) = clause.name {
+                        inner_locals.push(name.node.clone());
+                    }
+                    self.find_free_vars_block_inner(&clause.body, &inner_locals, free);
+                }
+                if let Some(ref fin) = t.finally {
+                    self.find_free_vars_block_inner(fin, locals, free);
+                }
+            }
+            ast::Stmt::Raise(r) => {
+                self.find_free_vars_in_expr(&r.expr, locals, free);
+            }
+            ast::Stmt::Giveup(g) => {
+                self.find_free_vars_in_expr(&g.expr, locals, free);
+            }
+            ast::Stmt::Yield(y) => {
+                self.find_free_vars_in_expr(&y.expr, locals, free);
+            }
             ast::Stmt::Return(r) => {
                 if let Some(ref val) = r.value {
                     self.find_free_vars_in_expr(val, locals, free);
@@ -2656,7 +3312,7 @@ impl HirLowering {
             ast::Stmt::Block(b) => {
                 self.find_free_vars_block_inner(b, locals, free);
             }
-            _ => {}
+            ast::Stmt::Break(_) | ast::Stmt::Continue(_) => {}
         }
     }
 
@@ -2682,6 +3338,8 @@ impl HirLowering {
                     && !self.functions.contains_key(name)
                     && !free.contains(name)
                     && !is_builtin(name)
+                    && (!self.enums.contains_key(name) || self.lookup_var(name).is_some())
+                    && (!self.classes.contains_key(name) || self.lookup_var(name).is_some())
                 {
                     free.push(name.clone());
                 }
@@ -2699,11 +3357,77 @@ impl HirLowering {
                     self.find_free_vars_in_expr(&a.value, locals, free);
                 }
             }
-            ast::ExprKind::Grouped(inner) => {
+            ast::ExprKind::Grouped(inner)
+            | ast::ExprKind::Await(inner)
+            | ast::ExprKind::Cast { expr: inner, .. } => {
                 self.find_free_vars_in_expr(inner, locals, free);
             }
             ast::ExprKind::MemberAccess { object, .. } => {
                 self.find_free_vars_in_expr(object, locals, free);
+            }
+            ast::ExprKind::Index { object, index } => {
+                self.find_free_vars_in_expr(object, locals, free);
+                match index {
+                    ast::IndexKind::Single(idx) => {
+                        self.find_free_vars_in_expr(idx, locals, free);
+                    }
+                    ast::IndexKind::Slice { start, end, step } => {
+                        if let Some(s) = start {
+                            self.find_free_vars_in_expr(s, locals, free);
+                        }
+                        if let Some(e) = end {
+                            self.find_free_vars_in_expr(e, locals, free);
+                        }
+                        if let Some(st) = step {
+                            self.find_free_vars_in_expr(st, locals, free);
+                        }
+                    }
+                }
+            }
+            ast::ExprKind::New { args, .. } => {
+                for a in args {
+                    self.find_free_vars_in_expr(&a.value, locals, free);
+                }
+            }
+            ast::ExprKind::StructLiteral { fields, .. } => {
+                for f in fields {
+                    self.find_free_vars_in_expr(&f.value, locals, free);
+                }
+            }
+            ast::ExprKind::ListLiteral(elems)
+            | ast::ExprKind::TupleLiteral(elems)
+            | ast::ExprKind::VectorLiteral(elems) => {
+                for e in elems {
+                    self.find_free_vars_in_expr(e, locals, free);
+                }
+            }
+            ast::ExprKind::DictLiteral(entries) => {
+                for entry in entries {
+                    self.find_free_vars_in_expr(&entry.key, locals, free);
+                    self.find_free_vars_in_expr(&entry.value, locals, free);
+                }
+            }
+            ast::ExprKind::ListFill { value, count } => {
+                self.find_free_vars_in_expr(value, locals, free);
+                self.find_free_vars_in_expr(count, locals, free);
+            }
+            ast::ExprKind::Range { start, end } => {
+                self.find_free_vars_in_expr(start, locals, free);
+                self.find_free_vars_in_expr(end, locals, free);
+            }
+            ast::ExprKind::AnonFunction { params, body, .. } => {
+                let mut inner_locals = locals.to_vec();
+                for p in params {
+                    inner_locals.push(p.name.node.clone());
+                }
+                self.find_free_vars_block_inner(body, &inner_locals, free);
+            }
+            ast::ExprKind::ArrowFunction { params, body } => {
+                let mut inner_locals = locals.to_vec();
+                for p in params {
+                    inner_locals.push(p.name.node.clone());
+                }
+                self.find_free_vars_in_expr(body, &inner_locals, free);
             }
             _ => {}
         }
@@ -2717,15 +3441,32 @@ impl HirLowering {
 
     // -- Field resolution helpers --
 
-    fn track_var_class(&self, var_name: &str, func_name: &str) {
+    fn is_local_or_captured_var(&self, name: &str) -> bool {
+        if let Some(ref captures) = self.current_captures {
+            if captures.iter().any(|(n, _)| n == name) {
+                return true;
+            }
+        }
+        self.lookup_var(name).is_some()
+    }
+
+    fn class_prefix_of_func(&self, func_name: &str) -> Option<String> {
+        if let Some(cls) = self.func_return_classes.get(func_name) {
+            return Some(cls.clone());
+        }
         for class_name in self.classes.keys() {
             if func_name.starts_with(&format!("{}_", class_name)) {
-                VAR_CLASS_MAP.with(|m| {
-                    m.borrow_mut()
-                        .insert(var_name.to_string(), class_name.clone());
-                });
-                break;
+                return Some(class_name.clone());
             }
+        }
+        None
+    }
+
+    fn track_var_class(&self, var_name: &str, func_name: &str) {
+        if let Some(class_name) = self.class_prefix_of_func(func_name) {
+            VAR_CLASS_MAP.with(|m| {
+                m.borrow_mut().insert(var_name.to_string(), class_name);
+            });
         }
     }
 
@@ -2764,6 +3505,15 @@ impl HirLowering {
             }
             HirExpr::NewObject { class_name, .. } => Some(class_name.clone()),
             HirExpr::SelfExpr => self.current_class.clone(),
+            HirExpr::Call { func, ty, .. } if *ty == TyKind::Object => {
+                self.class_prefix_of_func(func)
+            }
+            HirExpr::StaticCall {
+                method_name, ty, ..
+            } if *ty == TyKind::Object => self.class_prefix_of_func(method_name),
+            HirExpr::MethodCall {
+                method_name, ty, ..
+            } if *ty == TyKind::Object => self.func_return_classes.get(method_name).cloned(),
             _ => None,
         }
     }
@@ -2780,6 +3530,574 @@ impl HirLowering {
     }
 
     // -- Type inference helpers --
+
+    fn resolve_or_infer_field_type(
+        &mut self,
+        owner_name: &str,
+        f: &ast::FieldDecl,
+        known_fields: &HashMap<String, TyKind>,
+    ) -> TyKind {
+        if let Some(ref ty_ref) = f.type_ann {
+            return self.resolve_type(ty_ref);
+        }
+        let Some(ref default_expr) = f.default else {
+            self.diagnostics.error(
+                f.span,
+                "field declaration requires a type annotation or default value".to_string(),
+            );
+            return TyKind::Int64;
+        };
+        let empty_env = HashMap::new();
+        let empty_classes = HashMap::new();
+        if let Some(ty) = self.infer_ast_expr_ty(
+            default_expr,
+            &empty_env,
+            &empty_classes,
+            Some(owner_name),
+            Some(known_fields),
+        ) {
+            if ty != TyKind::Void && ty != TyKind::None {
+                return ty;
+            }
+        }
+        self.diagnostics.error(
+            f.span,
+            format!(
+                "cannot infer type for field '{}' in '{}'; add a type annotation",
+                f.name.node, owner_name
+            ),
+        );
+        TyKind::Int64
+    }
+
+    fn unify_return_types(tys: &[TyKind]) -> Option<TyKind> {
+        let mut saw_none = false;
+        let mut acc: Option<TyKind> = None;
+        for &ty in tys {
+            if ty == TyKind::Void {
+                continue;
+            }
+            if ty == TyKind::None {
+                saw_none = true;
+                continue;
+            }
+            acc = Some(match acc {
+                None => ty,
+                Some(prev) if prev == ty => prev,
+                Some(TyKind::Int64) if ty == TyKind::Float64 => TyKind::Float64,
+                Some(TyKind::Float64) if ty == TyKind::Int64 => TyKind::Float64,
+                Some(prev) => prev,
+            });
+        }
+        if let Some(ty) = acc {
+            Some(ty)
+        } else if saw_none {
+            Some(TyKind::None)
+        } else {
+            None
+        }
+    }
+
+    fn infer_block_return_ty_pass1(
+        &mut self,
+        block: &ast::Block,
+        env: &mut HashMap<String, TyKind>,
+        var_classes: &mut HashMap<String, String>,
+        owner_class: Option<&str>,
+    ) -> Option<TyKind> {
+        let mut out = Vec::new();
+        self.collect_block_return_tys_pass1(block, env, var_classes, owner_class, &mut out);
+        Self::unify_return_types(&out)
+    }
+
+    fn collect_block_return_tys_pass1(
+        &mut self,
+        block: &ast::Block,
+        env: &mut HashMap<String, TyKind>,
+        var_classes: &mut HashMap<String, String>,
+        owner_class: Option<&str>,
+        out: &mut Vec<TyKind>,
+    ) {
+        for stmt in &block.stmts {
+            match stmt {
+                ast::Stmt::VarDecl(v) => {
+                    let ty = if let Some(ref tr) = v.type_ann {
+                        if let Some(cls) = self.type_ref_class_name(tr) {
+                            var_classes.insert(v.name.node.clone(), cls);
+                        }
+                        Some(self.resolve_type(tr))
+                    } else if let Some(ref init) = v.init {
+                        if let Some(cls) = self.infer_ast_expr_class(init, var_classes) {
+                            var_classes.insert(v.name.node.clone(), cls);
+                        }
+                        self.infer_ast_expr_ty(init, env, var_classes, owner_class, None)
+                    } else {
+                        None
+                    };
+                    if let Some(ty) = ty {
+                        env.insert(v.name.node.clone(), ty);
+                    }
+                }
+                ast::Stmt::Return(r) => {
+                    if let Some(ref val) = r.value {
+                        if let Some(ty) =
+                            self.infer_ast_expr_ty(val, env, var_classes, owner_class, None)
+                        {
+                            out.push(ty);
+                        }
+                    }
+                }
+                ast::Stmt::If(i) => {
+                    let mut then_env = env.clone();
+                    let mut then_cls = var_classes.clone();
+                    self.collect_block_return_tys_pass1(
+                        &i.body,
+                        &mut then_env,
+                        &mut then_cls,
+                        owner_class,
+                        out,
+                    );
+                    for elif in &i.elif_clauses {
+                        let mut elif_env = env.clone();
+                        let mut elif_cls = var_classes.clone();
+                        self.collect_block_return_tys_pass1(
+                            &elif.body,
+                            &mut elif_env,
+                            &mut elif_cls,
+                            owner_class,
+                            out,
+                        );
+                    }
+                    if let Some(ref eb) = i.else_body {
+                        let mut else_env = env.clone();
+                        let mut else_cls = var_classes.clone();
+                        self.collect_block_return_tys_pass1(
+                            eb,
+                            &mut else_env,
+                            &mut else_cls,
+                            owner_class,
+                            out,
+                        );
+                    }
+                }
+                ast::Stmt::While(w) => {
+                    let mut inner_env = env.clone();
+                    let mut inner_cls = var_classes.clone();
+                    self.collect_block_return_tys_pass1(
+                        &w.body,
+                        &mut inner_env,
+                        &mut inner_cls,
+                        owner_class,
+                        out,
+                    );
+                }
+                ast::Stmt::For(f) => {
+                    let mut inner_env = env.clone();
+                    let mut inner_cls = var_classes.clone();
+                    inner_env.insert(f.var.node.clone(), TyKind::Int64);
+                    self.collect_block_return_tys_pass1(
+                        &f.body,
+                        &mut inner_env,
+                        &mut inner_cls,
+                        owner_class,
+                        out,
+                    );
+                }
+                ast::Stmt::Block(b) => {
+                    let mut inner_env = env.clone();
+                    let mut inner_cls = var_classes.clone();
+                    self.collect_block_return_tys_pass1(
+                        b,
+                        &mut inner_env,
+                        &mut inner_cls,
+                        owner_class,
+                        out,
+                    );
+                }
+                ast::Stmt::Try(t) => {
+                    let mut inner_env = env.clone();
+                    let mut inner_cls = var_classes.clone();
+                    self.collect_block_return_tys_pass1(
+                        &t.body,
+                        &mut inner_env,
+                        &mut inner_cls,
+                        owner_class,
+                        out,
+                    );
+                    for clause in &t.except_clauses {
+                        let mut exc_env = env.clone();
+                        let mut exc_cls = var_classes.clone();
+                        if let Some(ref name) = clause.name {
+                            exc_env.insert(name.node.clone(), TyKind::String);
+                        }
+                        self.collect_block_return_tys_pass1(
+                            &clause.body,
+                            &mut exc_env,
+                            &mut exc_cls,
+                            owner_class,
+                            out,
+                        );
+                    }
+                    if let Some(ref fin) = t.finally {
+                        let mut fin_env = env.clone();
+                        let mut fin_cls = var_classes.clone();
+                        self.collect_block_return_tys_pass1(
+                            fin,
+                            &mut fin_env,
+                            &mut fin_cls,
+                            owner_class,
+                            out,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn infer_ast_expr_class(
+        &self,
+        expr: &ast::Expr,
+        var_classes: &HashMap<String, String>,
+    ) -> Option<String> {
+        match &expr.node {
+            ast::ExprKind::Ident(name) => var_classes.get(name).cloned(),
+            ast::ExprKind::New { type_ref, .. } => self.type_ref_class_name(type_ref),
+            ast::ExprKind::StructLiteral { type_name, .. } => {
+                let first = type_name.first()?.node.as_str();
+                self.classes.contains_key(first).then(|| first.to_string())
+            }
+            ast::ExprKind::Call { callee, .. } => {
+                if let ast::ExprKind::Ident(name) = &callee.node {
+                    if !var_classes.contains_key(name) && self.classes.contains_key(name) {
+                        return Some(name.clone());
+                    }
+                    return self.func_return_classes.get(name).cloned();
+                }
+                None
+            }
+            ast::ExprKind::Grouped(inner) => self.infer_ast_expr_class(inner, var_classes),
+            _ => None,
+        }
+    }
+
+    fn infer_ast_expr_ty(
+        &mut self,
+        expr: &ast::Expr,
+        env: &HashMap<String, TyKind>,
+        var_classes: &HashMap<String, String>,
+        owner_class: Option<&str>,
+        known_fields: Option<&HashMap<String, TyKind>>,
+    ) -> Option<TyKind> {
+        match &expr.node {
+            ast::ExprKind::IntLiteral(_) | ast::ExprKind::CharLiteral(_) => Some(TyKind::Int64),
+            ast::ExprKind::FloatLiteral(_) | ast::ExprKind::HighPrecLiteral(_) => {
+                Some(TyKind::Float64)
+            }
+            ast::ExprKind::BoolLiteral(_) => Some(TyKind::Bool),
+            ast::ExprKind::StringLiteral(_) => Some(TyKind::String),
+            ast::ExprKind::NoneLiteral => Some(TyKind::None),
+            ast::ExprKind::ListLiteral(_) | ast::ExprKind::ListFill { .. } => Some(TyKind::List),
+            ast::ExprKind::TupleLiteral(_) => Some(TyKind::Tuple),
+            ast::ExprKind::DictLiteral(_) => Some(TyKind::Dict),
+            ast::ExprKind::VectorLiteral(_) => Some(TyKind::Vector),
+            ast::ExprKind::Range { .. } => Some(TyKind::Iterator),
+            ast::ExprKind::New { .. }
+            | ast::ExprKind::StructLiteral { .. }
+            | ast::ExprKind::SelfExpr => Some(TyKind::Object),
+            ast::ExprKind::AnonFunction { .. } | ast::ExprKind::ArrowFunction { .. } => {
+                Some(TyKind::Closure)
+            }
+            ast::ExprKind::Grouped(inner) => {
+                self.infer_ast_expr_ty(inner, env, var_classes, owner_class, known_fields)
+            }
+            ast::ExprKind::Cast { target_type, .. } => Some(self.resolve_type(target_type)),
+            ast::ExprKind::Ident(name) => env.get(name).copied().or_else(|| self.lookup_var(name)),
+            ast::ExprKind::UnaryOp { op, operand } => match op {
+                ast::UnaryOp::Not => Some(TyKind::Bool),
+                ast::UnaryOp::Neg | ast::UnaryOp::BitNot => {
+                    self.infer_ast_expr_ty(operand, env, var_classes, owner_class, known_fields)
+                }
+            },
+            ast::ExprKind::BinaryOp { op, left, right } => {
+                use ast::BinaryOp::*;
+                if matches!(op, Eq | Ne | StrictEq | Lt | Gt | Le | Ge | And | Or) {
+                    return Some(TyKind::Bool);
+                }
+                let lty = self.infer_ast_expr_ty(left, env, var_classes, owner_class, known_fields);
+                let rty =
+                    self.infer_ast_expr_ty(right, env, var_classes, owner_class, known_fields);
+                if *op == Add && (lty == Some(TyKind::String) || rty == Some(TyKind::String)) {
+                    return Some(TyKind::String);
+                }
+                if lty == Some(TyKind::Float64) || rty == Some(TyKind::Float64) {
+                    return Some(TyKind::Float64);
+                }
+                match (lty, rty) {
+                    (Some(l), Some(r)) if l != TyKind::Void && r != TyKind::Void => {
+                        Some(self.binary_result_type(*op, l, r))
+                    }
+                    (Some(l), None) if l != TyKind::Void => {
+                        Some(self.binary_result_type(*op, l, TyKind::Int64))
+                    }
+                    (None, Some(r)) if r != TyKind::Void => {
+                        Some(self.binary_result_type(*op, TyKind::Int64, r))
+                    }
+                    _ => None,
+                }
+            }
+            ast::ExprKind::MemberAccess { object, field } => match &object.node {
+                ast::ExprKind::Ident(name)
+                    if !env.contains_key(name)
+                        && !self.is_local_or_captured_var(name)
+                        && self.enums.contains_key(name) =>
+                {
+                    Some(TyKind::Int64)
+                }
+                ast::ExprKind::SelfExpr => {
+                    if let Some(kf) = known_fields {
+                        if let Some(&ty) = kf.get(&field.node) {
+                            return Some(ty);
+                        }
+                    }
+                    let cls_name = owner_class?;
+                    let info = self.classes.get(cls_name)?;
+                    info.fields
+                        .iter()
+                        .find(|(n, _, _)| n == &field.node)
+                        .map(|(_, ty, _)| *ty)
+                }
+                _ => {
+                    let cls_name = self.infer_ast_expr_class(object, var_classes)?;
+                    let info = self.classes.get(&cls_name)?;
+                    info.fields
+                        .iter()
+                        .find(|(n, _, _)| n == &field.node)
+                        .map(|(_, ty, _)| *ty)
+                }
+            },
+            ast::ExprKind::Index { object, index } => {
+                let obj_ty =
+                    self.infer_ast_expr_ty(object, env, var_classes, owner_class, known_fields)?;
+                match index {
+                    ast::IndexKind::Slice { .. } => Some(obj_ty),
+                    ast::IndexKind::Single(_) => Some(match obj_ty {
+                        TyKind::Vector | TyKind::Tensor => TyKind::Float64,
+                        TyKind::String => TyKind::String,
+                        _ => TyKind::Int64,
+                    }),
+                }
+            }
+            ast::ExprKind::Call { callee, args } => match &callee.node {
+                ast::ExprKind::Ident(name) => match name.as_str() {
+                    "print" | "append" => Some(TyKind::Void),
+                    "str" | "type" => Some(TyKind::String),
+                    "len" | "int" => Some(TyKind::Int64),
+                    "float" => Some(TyKind::Float64),
+                    "range" => Some(TyKind::Iterator),
+                    "run_task" => {
+                        if let Some(first_arg) = args.first() {
+                            if let ast::ExprKind::Call {
+                                callee: inner_callee,
+                                ..
+                            } = &first_arg.value.node
+                            {
+                                if let ast::ExprKind::Ident(fn_name) = &inner_callee.node {
+                                    if let Some(sig) = self.functions.get(fn_name) {
+                                        if sig.is_async && sig.return_ty != TyKind::Void {
+                                            return Some(sig.return_ty);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Some(TyKind::Int64)
+                    }
+                    _ => {
+                        if !self.functions.contains_key(name) {
+                            let dummy_args: Vec<HirExpr> = args
+                                .iter()
+                                .map(|a| {
+                                    let ty = self
+                                        .infer_ast_expr_ty(
+                                            &a.value,
+                                            env,
+                                            var_classes,
+                                            owner_class,
+                                            known_fields,
+                                        )
+                                        .unwrap_or(TyKind::Int64);
+                                    HirExpr::Var {
+                                        name: String::new(),
+                                        ty,
+                                    }
+                                })
+                                .collect();
+                            if let Some(intr) = lower_stdlib_intrinsic(name, &dummy_args) {
+                                return Some(intr.ty());
+                            }
+                        }
+                        if let Some(sig) = self.functions.get(name) {
+                            let ty = if sig.is_async {
+                                TyKind::Task
+                            } else {
+                                sig.return_ty
+                            };
+                            if ty != TyKind::Void {
+                                return Some(ty);
+                            }
+                            return None;
+                        }
+                        if !env.contains_key(name)
+                            && !self.is_local_or_captured_var(name)
+                            && self.classes.contains_key(name)
+                        {
+                            return Some(TyKind::Object);
+                        }
+                        None
+                    }
+                },
+                ast::ExprKind::MemberAccess { object, field } => {
+                    if let ast::ExprKind::Ident(name) = &object.node {
+                        if !env.contains_key(name) && !self.is_local_or_captured_var(name) {
+                            if let Some(info) = self.classes.get(name) {
+                                if let Some(&ty) = info.static_methods.get(&field.node) {
+                                    if ty != TyKind::Void {
+                                        return Some(ty);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let target_cls = if matches!(object.node, ast::ExprKind::SelfExpr) {
+                        owner_class.map(|s| s.to_string())
+                    } else {
+                        self.infer_ast_expr_class(object, var_classes)
+                    };
+                    if let Some(cls_name) = target_cls {
+                        if let Some(info) = self.classes.get(&cls_name) {
+                            if let Some(&ty) = info.methods.get(&field.node) {
+                                if ty != TyKind::Void {
+                                    return Some(ty);
+                                }
+                            }
+                        }
+                    }
+                    None
+                }
+                _ => None,
+            },
+            ast::ExprKind::Await(inner) => {
+                if let ast::ExprKind::Call { callee, .. } = &inner.node {
+                    if let ast::ExprKind::Ident(fn_name) = &callee.node {
+                        if let Some(sig) = self.functions.get(fn_name) {
+                            if sig.is_async && sig.return_ty != TyKind::Void {
+                                return Some(sig.return_ty);
+                            }
+                        }
+                    }
+                }
+                Some(TyKind::Int64)
+            }
+        }
+    }
+
+    fn collect_hir_return_types(stmts: &[HirStmt], out: &mut Vec<TyKind>) {
+        for stmt in stmts {
+            match stmt {
+                HirStmt::Return(Some(expr)) => out.push(expr.ty()),
+                HirStmt::If {
+                    then_body,
+                    elif_branches,
+                    else_body,
+                    ..
+                } => {
+                    Self::collect_hir_return_types(then_body, out);
+                    for (_, branch_body) in elif_branches {
+                        Self::collect_hir_return_types(branch_body, out);
+                    }
+                    Self::collect_hir_return_types(else_body, out);
+                }
+                HirStmt::While { body, .. }
+                | HirStmt::For { body, .. }
+                | HirStmt::ForRange { body, .. } => {
+                    Self::collect_hir_return_types(body, out);
+                }
+                HirStmt::Try {
+                    body,
+                    except_body,
+                    finally_body,
+                    ..
+                } => {
+                    Self::collect_hir_return_types(body, out);
+                    Self::collect_hir_return_types(except_body, out);
+                    Self::collect_hir_return_types(finally_body, out);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn infer_hir_body_return_ty(stmts: &[HirStmt]) -> TyKind {
+        let mut tys = Vec::new();
+        Self::collect_hir_return_types(stmts, &mut tys);
+        Self::unify_return_types(&tys).unwrap_or(TyKind::Void)
+    }
+
+    fn infer_hir_body_return_class(&self, stmts: &[HirStmt]) -> Option<String> {
+        for stmt in stmts {
+            match stmt {
+                HirStmt::Return(Some(expr)) => {
+                    if let Some(cls) = self.object_class_name(expr) {
+                        return Some(cls);
+                    }
+                }
+                HirStmt::If {
+                    then_body,
+                    elif_branches,
+                    else_body,
+                    ..
+                } => {
+                    if let Some(cls) = self.infer_hir_body_return_class(then_body) {
+                        return Some(cls);
+                    }
+                    for (_, branch_body) in elif_branches {
+                        if let Some(cls) = self.infer_hir_body_return_class(branch_body) {
+                            return Some(cls);
+                        }
+                    }
+                    if let Some(cls) = self.infer_hir_body_return_class(else_body) {
+                        return Some(cls);
+                    }
+                }
+                HirStmt::While { body, .. }
+                | HirStmt::For { body, .. }
+                | HirStmt::ForRange { body, .. } => {
+                    if let Some(cls) = self.infer_hir_body_return_class(body) {
+                        return Some(cls);
+                    }
+                }
+                HirStmt::Try {
+                    body,
+                    except_body,
+                    finally_body,
+                    ..
+                } => {
+                    if let Some(cls) = self.infer_hir_body_return_class(body) {
+                        return Some(cls);
+                    }
+                    if let Some(cls) = self.infer_hir_body_return_class(except_body) {
+                        return Some(cls);
+                    }
+                    if let Some(cls) = self.infer_hir_body_return_class(finally_body) {
+                        return Some(cls);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
 
     fn binary_result_type(&self, op: ast::BinaryOp, left: TyKind, right: TyKind) -> TyKind {
         use ast::BinaryOp::*;
@@ -2989,6 +4307,7 @@ fn is_builtin(name: &str) -> bool {
             | "int"
             | "float"
             | "append"
+            | "run_task"
             | "true"
             | "false"
             | "none"
@@ -4595,6 +5914,457 @@ mod tests {
             assert!(diag.has_errors(), "expected lex/parse diagnostic for {bad_src:?}");
             let _ = HirLowering::new_with_module_context(None).lower(&program);
         }
+    }
+
+    #[test]
+    fn half_open_range_lowers_to_for_range() {
+        let hir = source_to_hir(
+            r#"
+            let n = 8
+            for i in 0..n {
+                print(i)
+            }
+            "#,
+        );
+
+        match hir.main_body.as_slice() {
+            [HirStmt::Let { .. }, HirStmt::ForRange {
+                var,
+                start,
+                stop,
+                step,
+                ..
+            }] => {
+                assert_eq!(var, "i");
+                assert!(matches!(start, HirExpr::IntLit(0)));
+                assert!(matches!(stop, HirExpr::Var { name, .. } if name == "n"));
+                assert!(matches!(step, HirExpr::IntLit(1)));
+            }
+            other => panic!("expected ForRange from 0..n, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn compound_assignments_evaluate_side_effecting_targets_once() {
+        let hir = source_to_hir(
+            r#"
+            class Boxed {
+                val = 10
+            }
+            fn get_box() -> Boxed {
+                return Boxed()
+            }
+            fn idx() -> int {
+                return 0
+            }
+            let x = 5
+            x += 3
+            x -= 2
+            let f = 1.5
+            f *= 2
+            let arr = [10, 20]
+            arr[idx()] += 1
+            get_box().val += 7
+            "#,
+        );
+
+        // Local compound assignments preserve int and float-promoted types.
+        assert!(hir.main_body.iter().any(|s| matches!(
+            s,
+            HirStmt::Assign {
+                name,
+                value: HirExpr::Binary { op: ast::BinaryOp::Add, ty: TyKind::Int64, .. }
+            } if name == "x"
+        )));
+        assert!(hir.main_body.iter().any(|s| matches!(
+            s,
+            HirStmt::Assign {
+                name,
+                value: HirExpr::Binary { op: ast::BinaryOp::Mul, ty: TyKind::Float64, .. }
+            } if name == "f"
+        )));
+
+        // `idx()` and `get_box()` must each be bound once to a temp Let rather than duplicated.
+        let mut idx_calls = 0usize;
+        let mut box_calls = 0usize;
+        fn count_calls_expr(expr: &HirExpr, idx_calls: &mut usize, box_calls: &mut usize) {
+            match expr {
+                HirExpr::Call { func, args, .. } => {
+                    if func == "idx" {
+                        *idx_calls += 1;
+                    }
+                    if func == "get_box" {
+                        *box_calls += 1;
+                    }
+                    for a in args {
+                        count_calls_expr(a, idx_calls, box_calls);
+                    }
+                }
+                HirExpr::Binary { left, right, .. } => {
+                    count_calls_expr(left, idx_calls, box_calls);
+                    count_calls_expr(right, idx_calls, box_calls);
+                }
+                HirExpr::IndexGet { object, index, .. } => {
+                    count_calls_expr(object, idx_calls, box_calls);
+                    count_calls_expr(index, idx_calls, box_calls);
+                }
+                HirExpr::FieldGet { object, .. } => {
+                    count_calls_expr(object, idx_calls, box_calls);
+                }
+                _ => {}
+            }
+        }
+        for stmt in &hir.main_body {
+            match stmt {
+                HirStmt::Let { init, .. } => count_calls_expr(init, &mut idx_calls, &mut box_calls),
+                HirStmt::IndexAssign {
+                    object,
+                    index,
+                    value,
+                    ..
+                } => {
+                    count_calls_expr(object, &mut idx_calls, &mut box_calls);
+                    count_calls_expr(index, &mut idx_calls, &mut box_calls);
+                    count_calls_expr(value, &mut idx_calls, &mut box_calls);
+                }
+                HirStmt::FieldAssign { object, value, .. } => {
+                    count_calls_expr(object, &mut idx_calls, &mut box_calls);
+                    count_calls_expr(value, &mut idx_calls, &mut box_calls);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(idx_calls, 1, "arr[idx()] += 1 must evaluate idx() once");
+        assert_eq!(
+            box_calls, 1,
+            "get_box().val += 7 must evaluate get_box() once"
+        );
+    }
+
+    #[test]
+    fn list_fill_lowers_to_hir_list_fill_with_list_ty() {
+        let hir = source_to_hir("let n = 4\nlet xs = [7; n]\n");
+        match hir.main_body.as_slice() {
+            [HirStmt::Let { .. }, HirStmt::Let { name, ty, init }] => {
+                assert_eq!(name, "xs");
+                assert_eq!(*ty, TyKind::List);
+                assert!(matches!(
+                    init,
+                    HirExpr::ListFill { value, count }
+                        if matches!(value.as_ref(), HirExpr::IntLit(7))
+                            && matches!(count.as_ref(), HirExpr::Var { name, .. } if name == "n")
+                ));
+            }
+            other => panic!("expected ListFill Let, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn enum_discriminants_imports_and_diagnostics_work() {
+        let pkg_src = "export Mode\nenum Mode { Fast = 4, Safe }\n";
+        let mut package_env = ResolvedPackageEnvironment::new();
+        package_env.insert_module(
+            "modes",
+            ResolvedPackageModule::new(pkg_src, "<package>/modes.tq", "package:modes"),
+        );
+
+        let src = r#"
+            from modes import Mode
+            enum Color {
+                Red,
+                Green = 10,
+                Blue,
+                Neg = -2,
+            }
+            fn pick(c: Color, m: Mode) -> int {
+                return c + m
+            }
+            let a = Color.Red
+            let b = Color.Green
+            let c = Color.Blue
+            let d = Color.Neg
+            let e = Mode.Safe
+        "#;
+        let (program, parse_diag) = crate::parser::parse(src);
+        assert!(!parse_diag.has_errors());
+        let hir = HirLowering::new_with_module_resolution_context(
+            ModuleResolutionContext::new(None).with_package_env(package_env),
+        )
+        .lower(&program)
+        .expect("enum HIR lowering should succeed");
+
+        let pick = hir.functions.iter().find(|f| f.name == "pick").unwrap();
+        assert_eq!(pick.params[0].ty, TyKind::Int64);
+        assert_eq!(pick.params[1].ty, TyKind::Int64);
+
+        let expected = [("a", 0), ("b", 10), ("c", 11), ("d", -2), ("e", 5)];
+        for (var_name, disc) in expected {
+            assert!(
+                hir.main_body.iter().any(|s| matches!(
+                    s,
+                    HirStmt::Let { name, init: HirExpr::IntLit(v), .. }
+                        if name == var_name && *v == disc
+                )),
+                "expected {var_name} == {disc} in {:?}",
+                hir.main_body
+            );
+        }
+
+        // Unknown variant diagnostic
+        let bad_variant = "enum Color { Red }\nlet x = Color.Missing\n";
+        let (bad_prog, bad_parse) = crate::parser::parse(bad_variant);
+        assert!(!bad_parse.has_errors());
+        let err = HirLowering::new_with_module_context(None)
+            .lower(&bad_prog)
+            .expect_err("unknown enum variant must fail HIR lowering");
+        assert!(err
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("has no variant 'Missing'")));
+
+        // Payload variant diagnostic
+        let payload_src = "enum Shape { Circle(float) }\n";
+        let (payload_prog, payload_parse) = crate::parser::parse(payload_src);
+        assert!(!payload_parse.has_errors());
+        let payload_err = HirLowering::new_with_module_context(None)
+            .lower(&payload_prog)
+            .expect_err("payload enum variant must emit Phase 4 diagnostic");
+        assert!(payload_err.diagnostics.iter().any(|d| {
+            d.message
+                .contains("enum payload variants are not supported yet (scheduled for Phase 4)")
+        }));
+    }
+
+    #[test]
+    fn short_types_and_list_type_arg_validation_work() {
+        let hir = source_to_hir(
+            r#"
+            struct Pair { a: int, b: float }
+            enum Flag { Off, On }
+            fn check(
+                a: int,
+                b: i64,
+                c: u8,
+                d: float,
+                e: f32,
+                f: bool,
+                g: str,
+                h: list[int],
+                i: vec,
+                j: dict,
+                k: tuple,
+                l: tensor,
+                m: Flag,
+                n: Pair,
+            ) -> none {
+                return none
+            }
+            "#,
+        );
+        let check = hir.functions.iter().find(|f| f.name == "check").unwrap();
+        let param_tys: Vec<TyKind> = check.params.iter().map(|p| p.ty).collect();
+        assert_eq!(
+            param_tys,
+            vec![
+                TyKind::Int64,
+                TyKind::Int64,
+                TyKind::Int64,
+                TyKind::Float64,
+                TyKind::Float64,
+                TyKind::Bool,
+                TyKind::String,
+                TyKind::List,
+                TyKind::Vector,
+                TyKind::Dict,
+                TyKind::Tuple,
+                TyKind::Tensor,
+                TyKind::Int64,
+                TyKind::Object,
+            ]
+        );
+        assert_eq!(check.return_ty, TyKind::None);
+
+        // Invalid type argument inside `list[BogusType]` must not be ignored.
+        let (bad_prog, bad_parse) =
+            crate::parser::parse("fn bad(xs: list[NoSuchType]) { print(len(xs)) }\n");
+        assert!(!bad_parse.has_errors());
+        let err = HirLowering::new_with_module_context(None)
+            .lower(&bad_prog)
+            .expect_err("invalid inner type in list[...] must emit diagnostic");
+        assert!(err
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("NoSuchType")));
+    }
+
+    #[test]
+    fn field_and_return_type_inference_and_constructor_sugar_work() {
+        let hir = source_to_hir(
+            r#"
+            class Counter {
+                count = 0
+                label = ""
+                fn _init(label: str) {
+                    self.label = label
+                }
+                fn inc() {
+                    self.count += 1
+                    return self.count
+                }
+                fn describe() {
+                    return self.label
+                }
+            }
+
+            fn double(x: int) {
+                return x * 2
+            }
+
+            fn clamp(x: float) {
+                if x < 0.0 {
+                    return 0
+                }
+                return x
+            }
+
+            fn clamp_hi(x: float) {
+                if x < 1.0 {
+                    return x
+                }
+                return 1
+            }
+
+            fn noop(x: int) {
+                if x < 0 {
+                    return
+                }
+                print(x)
+            }
+
+            let c = Counter("ticks")
+            let next_val = c.inc()
+            let name = c.describe()
+            let doubled = double(next_val)
+            let clamped = clamp(-2.5)
+            "#,
+        );
+
+        let counter = hir.classes.iter().find(|c| c.name == "Counter").unwrap();
+        assert_eq!(counter.fields[0].name, "count");
+        assert_eq!(counter.fields[0].ty, TyKind::Int64);
+        assert!(matches!(counter.fields[0].default, Some(HirExpr::IntLit(0))));
+        assert_eq!(counter.fields[1].name, "label");
+        assert_eq!(counter.fields[1].ty, TyKind::String);
+        assert!(matches!(
+            counter.fields[1].default,
+            Some(HirExpr::StringLit(ref s)) if s.is_empty()
+        ));
+        assert_eq!(
+            counter.init_method.as_ref().unwrap().return_ty,
+            TyKind::Void
+        );
+
+        let inc_fn = hir
+            .functions
+            .iter()
+            .find(|f| f.name == "Counter_inc")
+            .unwrap();
+        assert_eq!(inc_fn.return_ty, TyKind::Int64);
+        let desc_fn = hir
+            .functions
+            .iter()
+            .find(|f| f.name == "Counter_describe")
+            .unwrap();
+        assert_eq!(desc_fn.return_ty, TyKind::String);
+        let double_fn = hir.functions.iter().find(|f| f.name == "double").unwrap();
+        assert_eq!(double_fn.return_ty, TyKind::Int64);
+        let clamp_fn = hir.functions.iter().find(|f| f.name == "clamp").unwrap();
+        assert_eq!(clamp_fn.return_ty, TyKind::Float64);
+        let clamp_hi_fn = hir.functions.iter().find(|f| f.name == "clamp_hi").unwrap();
+        assert_eq!(clamp_hi_fn.return_ty, TyKind::Float64);
+        let noop_fn = hir.functions.iter().find(|f| f.name == "noop").unwrap();
+        assert_eq!(noop_fn.return_ty, TyKind::Void);
+
+        assert!(hir.main_body.iter().any(|s| matches!(
+            s,
+            HirStmt::Let {
+                name,
+                ty: TyKind::Object,
+                init: HirExpr::NewObject { class_name, has_init: true, .. }
+            } if name == "c" && class_name == "Counter"
+        )));
+        assert!(hir.main_body.iter().any(|s| matches!(
+            s,
+            HirStmt::Let { name, ty: TyKind::Int64, .. } if name == "next_val"
+        )));
+        assert!(hir.main_body.iter().any(|s| matches!(
+            s,
+            HirStmt::Let { name, ty: TyKind::String, .. } if name == "name"
+        )));
+        assert!(hir.main_body.iter().any(|s| matches!(
+            s,
+            HirStmt::Let { name, ty: TyKind::Int64, .. } if name == "doubled"
+        )));
+        assert!(hir.main_body.iter().any(|s| matches!(
+            s,
+            HirStmt::Let { name, ty: TyKind::Float64, .. } if name == "clamped"
+        )));
+    }
+
+    #[test]
+    fn compound_assign_rejects_await_rhs_and_bare_ast_field_emits_diagnostic() {
+        let (await_prog, await_parse) = crate::parser::parse(
+            r#"
+            async fn g() -> int {
+                return 1
+            }
+            async fn f() -> int {
+                let x = 1
+                x += await g()
+                return x
+            }
+            "#,
+        );
+        assert!(!await_parse.has_errors());
+        let await_err = HirLowering::new_with_module_context(None)
+            .lower(&await_prog)
+            .expect_err("compound assignment with await RHS must violate ADR 0003 §4");
+        assert!(
+            await_err
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("`await` only allowed at statement position")),
+            "expected ADR 0003 await-position diagnostic, got: {:?}",
+            await_err.diagnostics
+        );
+
+        let dummy = crate::common::Span::new(0, 5);
+        let manual_prog = ast::Program {
+            decls: vec![ast::TopLevelDecl::Class(ast::ClassDecl {
+                annotations: vec![],
+                name: ast::Spanned::new("Broken".to_string(), dummy),
+                members: vec![ast::ClassMember::Field(ast::FieldDecl {
+                    annotations: vec![],
+                    mutable: true,
+                    name: ast::Spanned::new("missing".to_string(), dummy),
+                    type_ann: None,
+                    default: None,
+                    span: dummy,
+                })],
+                span: dummy,
+            })],
+            span: dummy,
+        };
+        let field_err = HirLowering::new_with_module_context(None)
+            .lower(&manual_prog)
+            .expect_err("AST field without type_ann or default must emit diagnostic");
+        assert!(
+            field_err.diagnostics.iter().any(|d| d
+                .message
+                .contains("field declaration requires a type annotation or default value")),
+            "unexpected field diagnostics: {:?}",
+            field_err.diagnostics
+        );
     }
 }
 

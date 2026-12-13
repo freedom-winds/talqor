@@ -12,6 +12,8 @@ pub enum SymbolKind {
     Extern,
     Class,
     Structure,
+    Enum,
+    EnumMember,
     Method,
     Field,
 }
@@ -91,6 +93,16 @@ pub fn collect_document_symbols(program: &ast::Program) -> Vec<SymbolNode> {
                     span: structure_decl.span,
                     selection_span: structure_decl.name.span,
                     children: collect_structure_members(&structure_decl.members),
+                });
+            }
+            ast::TopLevelDecl::Enum(enum_decl) => {
+                symbols.push(SymbolNode {
+                    name: enum_decl.name.node.clone(),
+                    detail: format!("enum {}", enum_decl.name.node),
+                    kind: SymbolKind::Enum,
+                    span: enum_decl.span,
+                    selection_span: enum_decl.name.span,
+                    children: collect_enum_variants(&enum_decl.variants),
                 });
             }
             ast::TopLevelDecl::Export(_) | ast::TopLevelDecl::Stmt(_) => {}
@@ -212,4 +224,18 @@ fn collect_structure_members(members: &[ast::StructureMember]) -> Vec<SymbolNode
         }
     }
     nodes
+}
+
+fn collect_enum_variants(variants: &[ast::EnumVariant]) -> Vec<SymbolNode> {
+    variants
+        .iter()
+        .map(|variant| SymbolNode {
+            name: variant.name.node.clone(),
+            detail: pretty::enum_variant_signature(variant),
+            kind: SymbolKind::EnumMember,
+            span: variant.span,
+            selection_span: variant.name.span,
+            children: Vec::new(),
+        })
+        .collect()
 }

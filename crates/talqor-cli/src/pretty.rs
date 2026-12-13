@@ -13,6 +13,17 @@ pub fn format_type_ref(ty: &ast::TypeRef) -> String {
         .map(|segment| segment.node.as_str())
         .collect::<Vec<_>>()
         .join(".");
+    if !ty.type_args.is_empty() {
+        out.push('[');
+        out.push_str(
+            &ty.type_args
+                .iter()
+                .map(format_type_ref)
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        out.push(']');
+    }
     if ty.nullable {
         out.push('?');
     }
@@ -68,11 +79,34 @@ pub fn field_signature(field: &ast::FieldDecl) -> String {
     let mut out = String::new();
     out.push_str(if field.mutable { "let " } else { "const " });
     out.push_str(&field.name.node);
-    out.push_str(": ");
-    out.push_str(&format_type_ref(&field.type_ann));
+    if let Some(type_ann) = &field.type_ann {
+        out.push_str(": ");
+        out.push_str(&format_type_ref(type_ann));
+    }
     if let Some(default) = &field.default {
         out.push_str(" = ");
         out.push_str(&format_expr(default));
+    }
+    out
+}
+
+pub fn enum_variant_signature(variant: &ast::EnumVariant) -> String {
+    let mut out = variant.name.node.clone();
+    if !variant.fields.is_empty() {
+        out.push('(');
+        out.push_str(
+            &variant
+                .fields
+                .iter()
+                .map(format_type_ref)
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        out.push(')');
+    }
+    if let Some(discriminant) = &variant.discriminant {
+        out.push_str(" = ");
+        out.push_str(&format_expr(discriminant));
     }
     out
 }
@@ -176,6 +210,7 @@ impl PrettyPrinter {
             }
             ast::TopLevelDecl::Class(class_decl) => self.write_class(class_decl),
             ast::TopLevelDecl::Structure(structure_decl) => self.write_structure(structure_decl),
+            ast::TopLevelDecl::Enum(enum_decl) => self.write_enum(enum_decl),
             ast::TopLevelDecl::Iterator(iterator) => self.write_iterator(iterator),
             ast::TopLevelDecl::Stmt(stmt) => self.write_stmt(stmt),
         }
@@ -299,6 +334,26 @@ impl PrettyPrinter {
         self.write_structure_body(&structure_decl.members);
     }
 
+    fn write_enum(&mut self, enum_decl: &ast::EnumDecl) {
+        if !enum_decl.annotations.is_empty() {
+            self.out
+                .push_str(&format_annotations(&enum_decl.annotations));
+            self.out.push('\n');
+        }
+        self.out.push_str("enum ");
+        self.out.push_str(&enum_decl.name.node);
+        self.out.push_str(" {\n");
+        self.indent += 1;
+        for variant in &enum_decl.variants {
+            self.write_indent();
+            self.out.push_str(&enum_variant_signature(variant));
+            self.out.push_str(",\n");
+        }
+        self.indent -= 1;
+        self.write_indent();
+        self.out.push('}');
+    }
+
     fn write_class_body(&mut self, members: &[ast::ClassMember]) {
         self.out.push_str("{\n");
         self.indent += 1;
@@ -370,7 +425,15 @@ impl PrettyPrinter {
             }
             ast::Stmt::Assign(assign) => {
                 self.out.push_str(&format_expr(&assign.target));
-                self.out.push_str(" = ");
+                match assign.op {
+                    None => self.out.push_str(" = "),
+                    Some(op) => {
+                        let (_, _, op_text) = binary_op_info(op);
+                        self.out.push(' ');
+                        self.out.push_str(op_text);
+                        self.out.push_str("= ");
+                    }
+                }
                 self.out.push_str(&format_expr(&assign.value));
                 self.out.push(';');
             }
@@ -551,6 +614,18 @@ fn format_expr_prec(expr: &ast::Expr, min_prec: u8) -> String {
                 .join(", ");
             (format!("[{}]", elements), 100)
         }
+        ast::ExprKind::ListFill { value, count } => (
+            format!("[{}; {}]", format_expr(value), format_expr(count)),
+            100,
+        ),
+        ast::ExprKind::Range { start, end } => (
+            format!(
+                "{}..{}",
+                format_expr_prec(start, 40),
+                format_expr_prec(end, 40)
+            ),
+            38,
+        ),
         ast::ExprKind::TupleLiteral(elements) => {
             let formatted = elements.iter().map(format_expr).collect::<Vec<_>>();
             let joined = formatted.join(", ");
@@ -688,7 +763,29 @@ fn binary_op_info(op: ast::BinaryOp) -> (u8, bool, &'static str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use talqor::common::Span;
     use talqor::parser;
+
+    fn dummy_span() -> Span {
+        Span::new(0, 0)
+    }
+
+    fn spanned<T>(node: T) -> ast::Spanned<T> {
+        ast::Spanned::new(node, dummy_span())
+    }
+
+    fn expr(kind: ast::ExprKind) -> ast::Expr {
+        Box::new(spanned(kind))
+    }
+
+    fn simple_type(name: &str) -> ast::TypeRef {
+        ast::TypeRef {
+            segments: vec![spanned(name.to_string())],
+            type_args: Vec::new(),
+            nullable: false,
+            span: dummy_span(),
+        }
+    }
 
     #[test]
     fn format_round_trip_for_simple_function() {
@@ -711,5 +808,211 @@ return result;
             "formatted output failed to parse: {}",
             formatted_diag.format(&formatted, "<formatted>")
         );
+    }
+
+    #[test]
+    fn formats_milestone_1a_ast_nodes() {
+        let list_int = ast::TypeRef {
+            segments: vec![spanned("list".to_string())],
+            type_args: vec![simple_type("int")],
+            nullable: false,
+            span: dummy_span(),
+        };
+        let list_int_nullable = ast::TypeRef {
+            segments: vec![spanned("list".to_string())],
+            type_args: vec![simple_type("int")],
+            nullable: true,
+            span: dummy_span(),
+        };
+        assert_eq!(format_type_ref(&list_int_nullable), "list[int]?");
+
+        let untyped_field = ast::FieldDecl {
+            annotations: Vec::new(),
+            mutable: true,
+            name: spanned("count".to_string()),
+            type_ann: None,
+            default: Some(expr(ast::ExprKind::IntLiteral("0".to_string()))),
+            span: dummy_span(),
+        };
+        assert_eq!(field_signature(&untyped_field), "let count = 0");
+
+        let typed_field = ast::FieldDecl {
+            annotations: Vec::new(),
+            mutable: false,
+            name: spanned("items".to_string()),
+            type_ann: Some(list_int_nullable.clone()),
+            default: None,
+            span: dummy_span(),
+        };
+        assert_eq!(field_signature(&typed_field), "const items: list[int]?");
+
+        let structure_decl = ast::StructureDecl {
+            annotations: Vec::new(),
+            name: spanned("Holder".to_string()),
+            members: vec![
+                ast::StructureMember::Field(untyped_field),
+                ast::StructureMember::Field(typed_field),
+            ],
+            span: dummy_span(),
+        };
+
+        let enum_decl = ast::EnumDecl {
+            annotations: vec![ast::Annotation {
+                name: spanned("repr_int".to_string()),
+                span: dummy_span(),
+            }],
+            name: spanned("Token".to_string()),
+            variants: vec![
+                ast::EnumVariant {
+                    name: spanned("Eof".to_string()),
+                    fields: Vec::new(),
+                    discriminant: Some(expr(ast::ExprKind::IntLiteral("0".to_string()))),
+                    span: dummy_span(),
+                },
+                ast::EnumVariant {
+                    name: spanned("Span".to_string()),
+                    fields: vec![simple_type("int"), simple_type("int")],
+                    discriminant: None,
+                    span: dummy_span(),
+                },
+            ],
+            span: dummy_span(),
+        };
+
+        let fill_expr = expr(ast::ExprKind::ListFill {
+            value: expr(ast::ExprKind::IntLiteral("0".to_string())),
+            count: expr(ast::ExprKind::Ident("n".to_string())),
+        });
+        assert_eq!(format_expr(&fill_expr), "[0; n]");
+
+        let range_plus_expr = expr(ast::ExprKind::Range {
+            start: expr(ast::ExprKind::IntLiteral("0".to_string())),
+            end: expr(ast::ExprKind::BinaryOp {
+                op: ast::BinaryOp::Add,
+                left: expr(ast::ExprKind::Ident("n".to_string())),
+                right: expr(ast::ExprKind::IntLiteral("1".to_string())),
+            }),
+        });
+        assert_eq!(format_expr(&range_plus_expr), "0..n + 1");
+
+        let range_eq_expr = expr(ast::ExprKind::BinaryOp {
+            op: ast::BinaryOp::Eq,
+            left: expr(ast::ExprKind::Range {
+                start: expr(ast::ExprKind::IntLiteral("0".to_string())),
+                end: expr(ast::ExprKind::Ident("n".to_string())),
+            }),
+            right: expr(ast::ExprKind::Ident("r".to_string())),
+        });
+        assert_eq!(format_expr(&range_eq_expr), "0..n == r");
+
+        let cast_expr = expr(ast::ExprKind::Cast {
+            target_type: list_int_nullable,
+            expr: expr(ast::ExprKind::Ident("xs".to_string())),
+        });
+        assert_eq!(format_expr(&cast_expr), "(list[int]?)(xs)");
+
+        let compound_ops = [
+            ast::BinaryOp::Add,
+            ast::BinaryOp::Sub,
+            ast::BinaryOp::Mul,
+            ast::BinaryOp::Div,
+            ast::BinaryOp::Mod,
+            ast::BinaryOp::Shl,
+            ast::BinaryOp::Shr,
+        ];
+        let compound_stmts: Vec<ast::Stmt> = compound_ops
+            .into_iter()
+            .map(|op| {
+                ast::Stmt::Assign(ast::AssignStmt {
+                    op: Some(op),
+                    target: expr(ast::ExprKind::Ident("total".to_string())),
+                    value: expr(ast::ExprKind::IntLiteral("1".to_string())),
+                    span: dummy_span(),
+                })
+            })
+            .collect();
+
+        let for_stmt = ast::Stmt::For(ast::ForStmt {
+            var: spanned("i".to_string()),
+            iterable: expr(ast::ExprKind::Range {
+                start: expr(ast::ExprKind::IntLiteral("0".to_string())),
+                end: expr(ast::ExprKind::Ident("n".to_string())),
+            }),
+            body: ast::Block {
+                stmts: compound_stmts,
+                span: dummy_span(),
+            },
+            span: dummy_span(),
+        });
+
+        let program = ast::Program {
+            decls: vec![
+                ast::TopLevelDecl::Enum(enum_decl),
+                ast::TopLevelDecl::Structure(structure_decl),
+                ast::TopLevelDecl::VarDecl(ast::VarDeclStmt {
+                    prefix: ast::VarPrefix::Let,
+                    name: spanned("buf".to_string()),
+                    type_ann: Some(list_int),
+                    init: Some(fill_expr),
+                    span: dummy_span(),
+                }),
+                ast::TopLevelDecl::VarDecl(ast::VarDeclStmt {
+                    prefix: ast::VarPrefix::Let,
+                    name: spanned("casted".to_string()),
+                    type_ann: None,
+                    init: Some(cast_expr),
+                    span: dummy_span(),
+                }),
+                ast::TopLevelDecl::VarDecl(ast::VarDeclStmt {
+                    prefix: ast::VarPrefix::Let,
+                    name: spanned("same_range".to_string()),
+                    type_ann: None,
+                    init: Some(range_eq_expr),
+                    span: dummy_span(),
+                }),
+                ast::TopLevelDecl::Stmt(for_stmt),
+            ],
+            span: dummy_span(),
+        };
+
+        let expected = "\
+@repr_int
+enum Token {
+    Eof = 0,
+    Span(int, int),
+}
+
+def structure Holder {
+    let count = 0;
+
+    const items: list[int]?;
+}
+
+let buf: list[int] = [0; n];
+
+let casted = (list[int]?)(xs);
+
+let same_range = 0..n == r;
+
+for i in 0..n run {
+    total += 1;
+    total -= 1;
+    total *= 1;
+    total /= 1;
+    total %= 1;
+    total <<= 1;
+    total >>= 1;
+}
+";
+        let formatted = format_program(&program);
+        assert_eq!(formatted, expected);
+
+        let (reparsed, reparse_diag) = parser::parse(&formatted);
+        assert!(
+            !reparse_diag.has_errors(),
+            "formatted Milestone 1A output failed to reparse: {}",
+            reparse_diag.format(&formatted, "<formatted>")
+        );
+        assert_eq!(format_program(&reparsed), formatted);
     }
 }

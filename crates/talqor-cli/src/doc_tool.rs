@@ -110,6 +110,7 @@ fn render_module_doc(path: &Path, program: &ast::Program) -> String {
     let mut externs = Vec::new();
     let mut classes = Vec::new();
     let mut structures = Vec::new();
+    let mut enums = Vec::new();
 
     for decl in &program.decls {
         match decl {
@@ -133,6 +134,7 @@ fn render_module_doc(path: &Path, program: &ast::Program) -> String {
             ast::TopLevelDecl::Structure(structure_decl) => {
                 structures.push(render_structure_doc(structure_decl))
             }
+            ast::TopLevelDecl::Enum(enum_decl) => enums.push(render_enum_doc(enum_decl)),
             ast::TopLevelDecl::Stmt(_) => {}
         }
     }
@@ -197,6 +199,13 @@ fn render_module_doc(path: &Path, program: &ast::Program) -> String {
         out.push_str("\n## Structures\n\n");
         for structure_doc in structures {
             out.push_str(&structure_doc);
+        }
+    }
+
+    if !enums.is_empty() {
+        out.push_str("\n## Enums\n\n");
+        for enum_doc in enums {
+            out.push_str(&enum_doc);
         }
     }
 
@@ -326,6 +335,24 @@ fn render_structure_doc(structure_decl: &ast::StructureDecl) -> String {
         out.push_str("Methods:\n");
         for method in methods {
             out.push_str(&format!("- `{}`\n", method));
+        }
+        out.push('\n');
+    }
+
+    out
+}
+
+fn render_enum_doc(enum_decl: &ast::EnumDecl) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("### `{}`\n\n", enum_decl.name.node));
+    out.push_str("```talqor\n");
+    out.push_str(&format!("enum {}\n", enum_decl.name.node));
+    out.push_str("```\n\n");
+
+    if !enum_decl.variants.is_empty() {
+        out.push_str("Variants:\n");
+        for variant in &enum_decl.variants {
+            out.push_str(&format!("- `{}`\n", pretty::enum_variant_signature(variant)));
         }
         out.push('\n');
     }

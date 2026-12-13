@@ -1,13 +1,21 @@
-# Talqor v1 Supplementary Notes on Semantic Freeze
+# Talqor v1.8 Supplementary Notes on Semantic Freeze
 
 ## 0. Purpose of This Document
 
-This document supplements two categories of content:
+This document supplements two categories of normative semantics for Talqor v1 (through v1.8 "AI-Better", ADR 0012):
 
-1. Semantics that are not suitable for detailed expansion in the grammar document, but must be frozen;
-2. Low-level decisions mentioned in the technical route document that must be fixed in advance.
+1. Semantics that are not suitable for detailed expansion in the grammar document (`docs/spec/grammar.md`), including evaluation order, ownership, type inference, and static HIR type checking;
+2. Low-level runtime, memory, and ABI invariants that must remain frozen across minor releases.
 
-This document is not a tutorial. It is a normative supplement.
+This document is not a tutorial. It is a normative specification supplement.
+
+### 0.1 Progressive Type and Keyword Equivalence (v1.0–v1.8)
+
+In all semantic rules below, the concise v1.8 forms and the qualified v1.0–v1.7 forms denote the **exact same language constructs and static/runtime types**:
+
+- Declarations: `fn` <-> `def func`, `async fn` <-> `async def func`, `extern "C" fn` <-> `extern "C" def func`, `class` <-> `def class`, `struct` <-> `def structure`, `iter` <-> `def iter`.
+- Primitive types: `int` / `i64` <-> `Number.int64`, `float` / `f64` <-> `Number.float64`, `bool` <-> `Const.bool`, `str` / `string` <-> `Character.string`.
+- Container and tensor types: `list[T]` (parameterized homogeneous list), `list` <-> `Dataset.list` (unparameterized `list[any]`), `vec` / `vector` <-> `Dataset.vector`, `dict` <-> `Dataset.dict`, `tuple` <-> `Dataset.tuple`, `tensor` <-> `Dataset.tensor` / `Extended.Tensor`, and nullable `T?`.
 
 ---
 
@@ -15,11 +23,11 @@ This document is not a tutorial. It is a normative supplement.
 
 ### 1.1 Boolean Operations
 
-- `&&`: logical AND
-- `||`: logical OR
-- `!`: logical NOT
+- `&&` (or `and`): logical AND (short-circuiting)
+- `||` (or `or`): logical OR (short-circuiting)
+- `!` (or `not`): logical NOT
 
-Operands must be of type `Const.bool`.
+Operands must be of type `bool` (`Const.bool`). Branch and loop conditions (`if`, `elif`, `else if`, `while`) likewise require `bool`.
 
 ### 1.2 Bitwise Operations
 
@@ -30,16 +38,16 @@ Operands must be of type `Const.bool`.
 - `<<`: left shift
 - `>>`: right shift
 
-Operands must be integer Number types.
+Operands must be integer types (`int` / `Number.int*` / `Number.uint*`).
 
 ### 1.3 Automatic Mixing Is Forbidden
 
-The following behaviors are forbidden in v1:
+The following behaviors are forbidden:
 
-- treating integers as `Const.bool` for `&&` / `||`;
+- treating integers as `bool` (`Const.bool`) for `&&`, `||`, `!`, `if`, or `while`;
 - relying on the implicit rule that “non-zero means true.”
 
-If conversion is needed, it must be explicit.
+If conversion is needed, it must be explicit (for example, `x != 0`).
 
 ---
 
@@ -51,11 +59,12 @@ The bare literal `none` has the fixed type `Const.none`.
 
 ## 2.2 `T?`
 
-`T?` denotes a nullable type.  
+`T?` denotes a nullable type (`TyKind::Nullable(Box<TyKind>)` in HIR).
 Its semantics are:
 
-- it can store `T`
-- it can also store `none`
+- it can store a value of type `T`;
+- it can also store `none`;
+- a value of type `T` widens implicitly to `T?`, whereas assigning `none` or `T?` into a non-nullable `T` binding is a compile-time error.
 
 ## 2.3 Category Null Constants
 
@@ -73,85 +82,87 @@ In ordinary user-level code, `T?` + `none` should be preferred.
 
 ## 3.1 Positional Parameters and Named Parameters
 
-Binding order at call time:
+Binding order at call time for any `fn` (`def func`) or method:
 
 1. fill slots from left to right using positional arguments first;
 2. then process named arguments;
 3. then process variadic arguments;
-4. if required parameters are still unbound, report an error.
+4. if required parameters are still unbound, report a compile-time error.
 
 ## 3.2 Evaluation Timing of Default Values
 
-Default values are evaluated once when the module containing the function definition is initialized.  
+Default values are evaluated once when the module containing the function definition is initialized.
 Therefore, it is not recommended to use mutable containers as default values.
 
 If this were changed in the future to “recompute on every call,” it would affect the ABI and function object initialization, so v1 freezes the rule as “evaluate once at definition time.”
 
 ---
 
-## 4. The Fundamental Difference Between `class` and `structure`
+## 4. The Fundamental Difference Between `class` and `struct` (`structure`)
 
-## 4.1 class
+## 4.1 `class` (`def class`)
 
 - reference semantics
-- heap object by default
+- ARC-managed heap object by default (ADR 0011)
 - low-cost handle copying
-- suitable for behavior encapsulation and shared state
+- suitable for behavior encapsulation and shared mutable state
 
-## 4.2 structure
+## 4.2 `struct` (`def structure`)
 
 - value semantics
 - suitable for small numeric structures and data aggregation
-- can be inlined
+- can be inlined / scalar-replaced (SROA)
 - suitable for FFI layout mapping
 
-## 4.3 Why They Must Not Be Made the Same Kind of Object
+## 4.3 Shared Ergonomics, Distinct Runtime Semantics
 
-If `class` and `structure` differed only in syntax while both used the same dynamic object model underneath, this would lead to:
+In v1.8, both `class` and `struct` support concise bare fields (`x: float` or `x = 0.0`, which are mutable and equivalent to `let x: float` / `let x = 0.0`), immutable `const` fields, `fn` methods, mandatory explicit `self.<member>` access inside non-static methods, and `new`-free constructor calls (`Point(1.0, 2.0)` alongside `new Point(1.0, 2.0)`).
+
+Despite sharing surface declaration ergonomics, `class` and `struct` must never be collapsed into the same underlying dynamic object model because doing so would cause:
 
 - degraded performance in numeric scenarios
 - unstable FFI layout
 - increased ARC pressure
-- MIR being unable to distinguish move operations effectively from reference-handle operations
+- MIR being unable to distinguish value/move operations from reference-handle operations
 
-Therefore, v1 explicitly distinguishes the two.
+Therefore, v1 permanently distinguishes reference-type `class` from value-type `struct`.
 
 ---
 
 ## 5. Unified Ruling on `_init`
 
-The constructor name is uniformly `_init`.  
-All documents, examples, and compiler implementations must use `_init`.  
-`init` is no longer accepted as the formal name.
+The constructor name is uniformly `_init`.
+All documents, examples, and compiler implementations must use `_init`.
+`init` is not accepted as the formal constructor name. Both `ClassName(args)` and `new ClassName(args)` invoke `_init` with identical initialization semantics.
 
 ---
 
-## 6. Whether Dynamic Addition of class Fields Is Allowed
+## 6. Whether Dynamic Addition of `class` or `struct` Fields Is Allowed
 
-It is not allowed in v1.  
+It is not allowed.
 Reasons:
 
-1. it conflicts with fixed object layout;
-2. it conflicts with optimization;
+1. it conflicts with fixed object layout and compile-time field-offset resolution;
+2. it conflicts with MIR optimization and SROA;
 3. it conflicts with a stable ABI;
 4. it conflicts with the goal of a lightweight runtime.
 
-If support for something like a “dynamic property table” is needed in the future, it may only be introduced as an additional standard-library object type, and must not retroactively modify v1 `class` semantics.
+Reading or assigning an undeclared field on a statically typed `class` or `struct` is rejected at compile time during HIR lowering. If a dynamic property map is needed, use `dict` (`Dataset.dict`).
 
 ---
 
 ## 7. Frozen Rules for Closure Capture
 
-In v1, closures capture by lexical scope by default.  
+Closures (`fn (...) { ... }`, `def func (...) { ... }`, and `(params) => expr`) capture by lexical scope by default.
 The implementation ruling is:
 
 1. if a value is read-only and can be statically proven not to escape, it may be captured directly by value;
 2. if it may be shared or escape, it is promoted to a heap-allocated closure environment;
-3. the closure environment is managed with ARC;
+3. the closure environment is managed with ARC (ADR 0011);
 4. the closure environment is invisible to the user;
 5. v1 does not provide an explicit capture list.
 
-This means that how a closure captures variables is determined by the compiler, but the external semantics are stable.
+How a closure captures variables is determined by the compiler, while observable lexical semantics remain stable.
 
 ---
 
@@ -163,7 +174,7 @@ Used for recoverable exceptions and participates in the normal exception propaga
 
 ## 8.2 `giveup`
 
-Used for unrecoverable errors.  
+Used for unrecoverable errors.
 The design goals are:
 
 - to clearly distinguish business exceptions from fatal errors;
@@ -171,7 +182,7 @@ The design goals are:
 
 ## 8.3 `finally`
 
-`finally` is executed regardless of how control leaves the `try` block.  
+`finally` is executed regardless of how control leaves the `try` block.
 Exit paths include:
 
 - normal fallthrough
@@ -199,75 +210,175 @@ Frozen rules for v1:
 
 ## 10. FFI Boundary Rulings
 
-## 10.1 class
+## 10.1 `class`
 
-`class` instances are not exposed directly as stable C ABI objects.  
-When crossing the C ABI boundary, one should pass:
+`class` instances are not exposed directly as stable C ABI structs.
+When crossing the `extern "C"` boundary (ADR 0001), one should pass:
 
-- a handle pointer
-- or a converted plain structure / slice / primitive
+- an opaque handle pointer
+- or a converted plain `struct` / slice / primitive
 
-## 10.2 structure
+## 10.2 `struct` (`structure`)
 
-A `structure` may participate in FFI as a stable-layout object, provided that:
+A `struct` may participate in FFI as a stable-layout object, provided that:
 
 - field order is fixed
 - field types are all ABI-representable
 - it contains no hidden heap-object fields (or such fields are explicitly wrapped)
 
-## 10.3 string / slice
+## 10.3 `str` (`Character.string`) / slice
 
-For v1, it is recommended to represent them uniformly across boundaries using:
+Across native C ABI boundaries:
 
-- `ptr + len`
-- plus `cap` when necessary (only for writable buffers)
-
-as the cross-boundary representation.
+- `str` values in `extern "C" fn` declarations pass the opaque `TalqorString` heap pointer as specified in ADR 0001 and ADR 0011;
+- explicit buffer/slice FFI wrappers should pass `ptr + len` (plus `cap` for writable buffers).
 
 ---
 
-## 11. The Minimal Frozen Boundary of async
+## 11. The Minimal Frozen Boundary of `async`
 
-v1 is not “no async at all for now, decide later.”  
-v1 must at minimum freeze the following:
+v1 freezes the core state-machine contract for `async fn` (`async def func`):
 
 1. async functions are semantically lowered into state machines;
 2. `await` is a suspension point;
-3. local state must be recoverable across suspension;
+3. local state (including ARC-owned pointer spill slots per ADR 0011) must be recoverable across suspension;
 4. both completion results and error results must be recoverable;
-5. task objects are heap objects managed by ARC.
+5. task objects (`Extended.AsyncTask`) are heap objects managed by ARC.
 
-High-level networking libraries may be added later, but this state-machine boundary must not be changed afterward.
+High-level networking and I/O libraries layer on top of this boundary without altering the state-machine ABI.
 
 ---
 
-## 12. Things That May Be Added Later, But Must Not Retroactively Alter v1
+## 12. Compound Assignment, List Fill (`[val; n]`), and Half-Open Range (`start..end`) Semantics
 
-If the following capabilities are added in the future, they must be layered on top of the existing v1 boundaries rather than retroactively altering v1:
+### 12.1 Compound Assignment Single-Lvalue Evaluation
 
-- generics
-- trait / interface
+Talqor v1.8 supports `+=`, `-=`, `*=`, `/=`, `%=`, `<<=`, and `>>=` on mutable variables, mutable object/struct fields, and mutable indexable containers:
+
+1. **Variable target (`x op= rhs`)**: reads the current value of `x`, evaluates `rhs`, computes `old op rhs` using the exact typing rules of the underlying binary operator `op` (`+` supports numeric addition and `str` concatenation; `-`, `*`, `/`, `%` require numeric operands; `<<`, `>>` require integer operands), and stores the result into `x`. Reassigning a `const` variable or read-only `for` loop variable is a compile-time error.
+2. **Member target (`recv.field op= rhs`)**: evaluates `recv` **exactly once**, reads `field` from that evaluated receiver, evaluates `rhs`, computes `old op rhs`, and writes the updated value back to `field` on the same receiver. Side-effecting receiver expressions (such as `next_bucket().count += 1` or `items[i].score += delta`) are guaranteed not to execute `recv` twice.
+3. **Index target (`container[idx] op= rhs`)**: evaluates `container` **exactly once** and `idx` **exactly once** (left-to-right), reads the element at `idx`, evaluates `rhs`, computes `old op rhs`, and writes the result back to `container[idx]`.
+4. **ARC safety**: When compound assignment updates an ARC-managed pointer slot (for example, `s += "_suffix"` on a `str` variable, field, or `list[str]` slot), the newly materialized pointer is retained/owned before the overwritten pointer is released (ADR 0011).
+
+### 12.2 List Repeat / Fill (`[val; n]`) Ownership and Fill Semantics
+
+The list repeat expression `[val; n]` constructs a mutable list of length `n` initialized with `val`:
+
+1. **Evaluation order**: `val` is evaluated **once**, followed by `n`, which is evaluated **once** and must have static integer type `int` (`Number.int*`).
+2. **Length rules**:
+   - if `n == 0`, `[val; 0]` produces a newly allocated empty `list[T]` (where `T` is the static type of `val`), after still evaluating `val` once;
+   - if `n > 0`, `[val; n]` allocates a `list[T]` of capacity and length `n` and initializes all `n` slots with the result of `val`;
+   - if `n < 0` at runtime, the runtime raises/traps on an invalid negative list length.
+3. **Value vs ARC pointer fill semantics (ADR 0011)**:
+   - if `T` is a scalar or value type (`int`, `float`, `bool`, or value `struct`), each of the `n` slots receives an independent value copy;
+   - if `T` is an ARC-managed reference/pointer type (`str`, `class` instance, nested `list`, `dict`, `tuple`, `vec`, `tensor`, closure, or task), `[val; n]` does **not** implicitly deep-clone the heap object. Instead, every slot `0..n` stores the evaluated handle and **retains its own ARC ownership reference** (so the container owns `n` references, and the temporary value from `val` is cleanly consumed or released). Consequently, mutating a mutable `class` or inner `list` through slot `0` is visible through slot `1`, while overwriting individual slots or dropping the outer list releases each slot independently without leaks or double frees.
+
+### 12.3 Half-Open Integer Range (`start..end`) Semantics
+
+The binary range operator `start..end` defines a half-open integer interval:
+
+1. **Static typing**: Both `start` and `end` must be integer expressions (`int` / `Number.int*`), evaluated once from left to right (`start` then `end`). Non-integer bounds are rejected at compile time.
+2. **Bounds and stride**: `start..end` yields consecutive `int` (`i64`) values $i$ satisfying $\text{start} \le i < \text{end}$ with fixed step `+1`. If `start >= end`, the range is empty and yields zero elements.
+3. **Loop lowering**: In `for i in start..end { ... }` (and `for i in start..end run { ... }`), `i` has static type `int`, is read-only inside the loop body, and lowers directly to an allocation-free scalar loop (`ForRange`) whose `end` bound is evaluated once prior to entering the loop.
+
+---
+
+## 13. Type Inference Rules (Local, Field, and Simple Return)
+
+### 13.1 Local and Module Variable Inference
+
+When `: TypeRef` is omitted in `let`, `const`, `global`, or `local` declarations:
+
+1. An initializer `= expr` is required, and the binding's static type is inferred directly from `expr`:
+   - unsuffixed integer literals infer `int` (`Number.int64`);
+   - unsuffixed floating-point literals infer `float` (`Number.float64`);
+   - `true` / `false` infer `bool` (`Const.bool`);
+   - string literals infer `str` (`Character.string`);
+   - non-empty homogeneous list literals `[e1, e2, ...]` infer `list[T]` (unifying numeric `int` and `float` elements to `list[float]`, or `T` and `none` to `list[T?]`);
+   - list fill `[val; n]` infers `list[T]` where `T` is `val`'s static type;
+   - constructor calls `ClassName(...)`, `new ClassName(...)`, and `StructName { ... }` infer nominal type `ClassName` / `StructName`.
+2. Empty list literals without an annotation (`let xs = []`) infer unparameterized `list` (`list[any]`); write `let xs: list[T] = []` to establish a statically typed element `T`.
+3. Bare `none` without a target type (`let x = none`) is rejected at compile time because `Const.none` does not determine the inner type `T` of `T?`; write `let x: T? = none`.
+4. Once inferred at declaration, a variable's static type cannot change on subsequent assignments.
+
+### 13.2 Class and Struct Field Inference
+
+Inside `class` and `struct` declarations:
+
+1. A field may omit `: TypeRef` when a default initializer expression `= expr` is provided (`x = 0.0`, `let count = 0`, `const tag = "v1"`). The field's static type is inferred from `expr` during class/struct header registration before method bodies are type-checked.
+2. Bare fields without `let` or `const` (`x: float` or `x = 0.0`) are mutable instance fields equivalent to `let`.
+3. A field declaration that omits both `: TypeRef` and `= expr` is a compile-time error.
+
+### 13.3 Simple Non-Recursive Return Type Inference
+
+Function and method parameter lists always require explicit `: TypeRef` annotations. When `-> TypeRef` is omitted on a `fn` / `def func` declaration or method (other than `_init`, which is always `Void`):
+
+1. **Void default**: If the function body (excluding nested anonymous functions/closures) contains no `return expr` statement, its return type is `Void`.
+2. **Value return unification**: If the body contains one or more `return expr` statements and does not call itself recursively before its return type is resolved, HIR infers the return type by unifying the static types of all `return expr` operands (permitting `int` -> `float` numeric promotion and `T` + `none` -> `T?` nullable widening).
+3. **Compile-time rejection**: Mixing `return expr` and bare `return` in the same function, returning incompatible types across branches, or recursively calling a function whose `-> TypeRef` is omitted is a compile-time error.
+
+---
+
+## 14. Static Typing, Typed HIR Propagation, and Fail-Fast Diagnostics
+
+### 14.1 Structured Static Types in HIR
+
+Per ADR 0012 (Milestone 1B), HIR represents types structurally (`hir::TyKind`) rather than erasing user types to `Object` or list elements to untyped `List`:
+
+- **Nominal classes and structs (`TyKind::Class(Name)`)**: Every variable, parameter, field, return value, and expression of a user-defined `class` or `struct` retains its exact nominal type name in HIR while lowering to the appropriate reference (`TAG_OBJECT`) or value representation in MIR.
+- **Unit enumerations (`enum`)**: Phase 1 unit `enum` variants resolve statically to `int` (`i64`) discriminant values via `EnumName.Variant`; accessing an unknown variant on `EnumName` is a compile-time error.
+- **Parameterized homogeneous lists (`TyKind::List(Box<TyKind>)`)**: `list[T]` statically checks element types across literals, `[val; n]`, `append(xs, v)`, index reads `xs[i]` (producing static type `T`), index assignments `xs[i] = v`, slices `xs[a:b]` (producing `list[T]`), and `for x in xs` loops (binding `x: T`).
+- **Legacy dynamic lists (`TyKind::List(Box::new(TyKind::Any))`)**: Unparameterized `list` and `Dataset.list` use `TyKind::Any` as their element type so existing v1.0–v1.7 heterogeneous list code remains 100% compatible. Indexing a `list[any]` yields `TyKind::Any` rather than fabricating a nominal class; accessing class members on a `list[any]` element requires an explicit cast `(MyClass)(xs[i])` or typed `list[MyClass]` annotation.
+- **Explicit nullability (`TyKind::Nullable(Box<TyKind>)`)**: `T?` is preserved in HIR so nullability violations (`let s: str = none`, passing `int?` to a non-nullable `int` parameter) are caught statically.
+
+### 14.2 Lexical Scope Isolation and Compositional Type Propagation
+
+1. **Pure lexical scoping (no global side-tables)**: Variable and closure type environments are owned per-lowering-session and follow nested block/function scopes strictly. Shadowing an identifier in an inner block or another function with a different class or primitive type never collides with outer or sibling bindings.
+2. **Mandatory `self.` for instance members**: Unqualified identifiers resolve strictly through local scopes, outer lexical closure scopes, module top-level declarations, and imports. Instance fields and instance methods of the enclosing `class` or `struct` are never implicitly in scope; omitting `self.` (writing `x` instead of `self.x`) fails name lookup at compile time unless a lexical/module binding `x` exists.
+3. **Compositional expression propagation**: Because every lowered `HirExpr` computes a full `TyKind`, nominal and element types propagate across arbitrary expression chains:
+   - chained field access: `a.b.c` resolves `a`'s class `A`, field `b`'s class `B`, and field `c`'s offset and type on `B`;
+   - chained method calls: `a.f().g()` resolves `A::f`'s return type `B` and dispatches `B::g` statically;
+   - indexed element members: `xs[i].x` and `xs[i].norm2()` on `xs: list[Point]` project `xs[i]` to `TyKind::Class("Point")` and statically resolve `.x` and `.norm2()`.
+4. **Explicit casts (`(TypeRef)(expr)`)**: HIR lowers `(T)(expr)` explicitly for numeric conversions (`int` <-> `float`), string formatting (`(str)(x)`), nullable widening (`(T?)(x)`), dynamic element narrowing from `Any`, and identity casts, while rejecting nonsensical conversions (such as unrelated classes or `list` <-> `vec`).
+
+### 14.3 Fail-Fast Diagnostics with Exact Source Spans
+
+1. **Zero silent fallbacks**: Static errors—undeclared names, missing `self.`, unknown fields or methods, `@private` access violations, incompatible binary/compound operands, type mismatches in assignments/arguments/returns, non-boolean conditions, arity mismatches in user or stdlib intrinsic calls, and invalid casts—must emit a compile-time error diagnostic rather than silently defaulting to `Void` or `int`.
+2. **Exact source `Span`**: Every HIR and parser diagnostic must carry the exact half-open byte `Span` (`[start, end)`) of the offending AST token or expression (never a dummy `0..0` span) so diagnostics point directly to the user's source line and column.
+3. **Fail-fast stage boundary**: If any error diagnostic is recorded during lexing, parsing, or HIR type-checking, compilation terminates cleanly before MIR lowering and code generation.
+
+---
+
+## 15. Things That May Be Added Later, But Must Not Retroactively Alter v1
+
+If the following capabilities are added in future milestones (such as Talqor 2.0 Phases 4–5), they must layer cleanly on top of frozen v1.0–v1.8 semantics:
+
+- user-defined generic functions, classes, and structs (extending built-in `list[T]`)
+- payload tagged-union `enum` variants (`Variant(T1, T2)`) and exhaustive `match` pattern matching
+- trait / interface polymorphism
 - macro system
-- pattern matching
-- top-level await
-- more complex schedulers
+- top-level `await`
+- more complex async work-stealing schedulers
 - deeper Python object interconversion
-- automatic C++ binding
-- GPU / MLIR backend
+- automatic C++ binding generation
+- GPU / MLIR compilation backends
 
 ---
 
-## 13. Final Summary of Rulings
+## 16. Final Summary of Rulings
 
-The key frozen points of Talqor v1 are as follows:
+The key frozen semantic invariants of Talqor v1 (through v1.8) are:
 
-1. bool is `Const.bool`
-2. Boolean operations are `&& || !`
-3. Bitwise operations are `& | ^^ ~ << >>`
-4. `class` = fixed-layout reference type
-5. `structure` = fixed-layout value type
-6. `_init` is the only formal constructor name
-7. `T?` is the nullable type notation
-8. closures have stable capture semantics
-9. exceptions may not cross the C ABI boundary directly
-10. async semantics belong to the core of v1, not to an auxiliary feature to be decided later
+1. Boolean type is `bool` (`Const.bool`); Boolean operations are `&& || !` (`and or not`) with no implicit integer truthiness
+2. Bitwise operations are `& | ^^ ~ << >>` on integer types only
+3. `class` (`def class`) = fixed-layout ARC reference type; `struct` (`def structure`) = fixed-layout value type
+4. `_init` is the sole formal constructor name, invoked by both `Type(args)` and `new Type(args)`
+5. Explicit `{ ... }` blocks and explicit `self.<member>` access for instance fields/methods are mandatory
+6. `T?` is the statically enforced nullable type notation; bare `none` is `Const.none`
+7. Compound assignments (`+=`, `-=`, `*=`, `/=`, `%=`, `<<=`, `>>=`) evaluate lvalue receivers and indices at most once
+8. `[val; n]` evaluates `val` and `n` once and retains an owned ARC reference per slot for pointer elements
+9. `start..end` is a half-open integer range `[start, end)` with step `+1`
+10. Local variables, fields with defaults, and simple non-recursive functions infer types deterministically; HIR propagates `list[T]`, `Class(Name)`, and `T?` compositionally and fails fast with exact source `Span` diagnostics
+11. Closures have stable lexical capture semantics with compiler-managed ARC environments
+12. Exceptions (`raise` / `giveup`) may not cross the `extern "C"` ABI boundary directly
+13. `async fn` (`async def func`) state-machine semantics belong to the core v1 ABI

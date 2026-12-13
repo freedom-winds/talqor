@@ -39,6 +39,7 @@ pub enum TopLevelDecl {
     Extern(ExternDecl),
     Class(ClassDecl),
     Structure(StructureDecl),
+    Enum(EnumDecl),
     Iterator(IteratorDecl),
     /// Top-level statement (expression statement, assignment, control flow).
     /// Required for script-style programs: `print("hello");`
@@ -118,6 +119,7 @@ pub enum VarPrefix {
 #[derive(Debug, Clone)]
 pub struct TypeRef {
     pub segments: Vec<Spanned<String>>,
+    pub type_args: Vec<TypeRef>,
     pub nullable: bool,
     pub span: Span,
 }
@@ -177,9 +179,9 @@ pub enum ClassMember {
 #[derive(Debug, Clone)]
 pub struct FieldDecl {
     pub annotations: Vec<Annotation>,
-    pub mutable: bool, // let = true, const = false
+    pub mutable: bool, // let / bare field = true, const = false
     pub name: Spanned<String>,
-    pub type_ann: TypeRef,
+    pub type_ann: Option<TypeRef>,
     pub default: Option<Expr>,
     pub span: Span,
 }
@@ -196,6 +198,28 @@ pub struct StructureDecl {
 pub enum StructureMember {
     Field(FieldDecl),
     Method(FunctionDecl),
+}
+
+// ---------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct EnumDecl {
+    pub annotations: Vec<Annotation>,
+    pub name: Spanned<String>,
+    pub variants: Vec<EnumVariant>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct EnumVariant {
+    pub name: Spanned<String>,
+    /// Optional payload types (reserved for Phase 4 tagged unions).
+    pub fields: Vec<TypeRef>,
+    /// Optional explicit integer discriminant (`Variant = 1`).
+    pub discriminant: Option<Expr>,
+    pub span: Span,
 }
 
 // ---------------------------------------------------------------------------
@@ -238,6 +262,7 @@ pub enum Stmt {
 
 #[derive(Debug, Clone)]
 pub struct AssignStmt {
+    pub op: Option<BinaryOp>,
     pub target: Expr,
     pub value: Expr,
     pub span: Span,
@@ -386,6 +411,18 @@ pub enum ExprKind {
 
     // List literal: [a, b, c]
     ListLiteral(Vec<Expr>),
+
+    // List fill / repeat literal: [value; count]
+    ListFill {
+        value: Expr,
+        count: Expr,
+    },
+
+    // Half-open integer range: start..end
+    Range {
+        start: Expr,
+        end: Expr,
+    },
 
     // Tuple literal: (a, b, c) or (a,)
     TupleLiteral(Vec<Expr>),
