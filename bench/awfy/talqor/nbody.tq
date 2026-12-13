@@ -1,320 +1,250 @@
 // Official AWFY Talqor NBody benchmark (inner_iterations = 100000).
-// Pre-Phase-1 v1.7 baseline enumerates the 5 bodies on NBodySystem due to
-// v1.7 Vector[i]=val no-op & List[i] Float64 erasure (upgraded in Phase 1).
-from math import sqrt, abs;
+from math import sqrt, abs
 
-def class Body {
-    let x: Number.float64;
-    let y: Number.float64;
-    let z: Number.float64;
-    let vx: Number.float64;
-    let vy: Number.float64;
-    let vz: Number.float64;
-    let mass: Number.float64;
+class Body {
+    x: float
+    y: float
+    z: float
+    vx: float
+    vy: float
+    vz: float
+    mass: float
 
-    def func _init(
-        x: Number.float64,
-        y: Number.float64,
-        z: Number.float64,
-        vx: Number.float64,
-        vy: Number.float64,
-        vz: Number.float64,
-        mass: Number.float64
-    ) {
-        let pi = 3.141592653589793;
-        let solar_mass = 4.0 * pi * pi;
-        let days_per_year = 365.24;
-        self.x = x;
-        self.y = y;
-        self.z = z;
-        self.vx = vx * days_per_year;
-        self.vy = vy * days_per_year;
-        self.vz = vz * days_per_year;
-        self.mass = mass * solar_mass;
+    fn _init(x: float, y: float, z: float, vx: float, vy: float, vz: float, mass: float) {
+        let pi = 3.141592653589793
+        let solar_mass = 4.0 * pi * pi
+        self.x = x
+        self.y = y
+        self.z = z
+        self.vx = vx * 365.24
+        self.vy = vy * 365.24
+        self.vz = vz * 365.24
+        self.mass = mass * solar_mass
     }
 
-    @static
-    def func cast(b: Body) -> Body {
-        return b;
-    }
-
-    def func offset_momentum(px: Number.float64, py: Number.float64, pz: Number.float64) {
-        let pi = 3.141592653589793;
-        let solar_mass = 4.0 * pi * pi;
-        self.vx = 0.0 - (px / solar_mass);
-        self.vy = 0.0 - (py / solar_mass);
-        self.vz = 0.0 - (pz / solar_mass);
-    }
-
-    @static
-    def func jupiter() -> Body {
-        return new Body(
-            4.84143144246472090e00,
-            0.0 - 1.16032004402742839e00,
-            0.0 - 1.03622044471123109e-01,
-            1.66007664274403694e-03,
-            7.69901118419740425e-03,
-            0.0 - 6.90460016972063023e-05,
-            9.54791938424326609e-04
-        );
-    }
-
-    @static
-    def func saturn() -> Body {
-        return new Body(
-            8.34336671824457987e00,
-            4.12479856412430479e00,
-            0.0 - 4.03523417114321381e-01,
-            0.0 - 2.76742510726862411e-03,
-            4.99852801234917238e-03,
-            2.30417297573763929e-05,
-            2.85885980666130812e-04
-        );
-    }
-
-    @static
-    def func uranus() -> Body {
-        return new Body(
-            1.28943695621391310e01,
-            0.0 - 1.51111514016986312e01,
-            0.0 - 2.23307578892655734e-01,
-            2.96460137564761618e-03,
-            2.37847173959480950e-03,
-            0.0 - 2.96589568540237556e-05,
-            4.36624404335156298e-05
-        );
-    }
-
-    @static
-    def func neptune() -> Body {
-        return new Body(
-            1.53796971148509165e01,
-            0.0 - 2.59193146099879641e01,
-            1.79258772950371181e-01,
-            2.68067772490389322e-03,
-            1.62824170038242295e-03,
-            0.0 - 9.51592254519715870e-05,
-            5.15138902046611451e-05
-        );
-    }
-
-    @static
-    def func sun() -> Body {
-        return new Body(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0);
+    fn offset_momentum(px: float, py: float, pz: float) {
+        let pi = 3.141592653589793
+        let solar_mass = 4.0 * pi * pi
+        self.vx = -(px / solar_mass)
+        self.vy = -(py / solar_mass)
+        self.vz = -(pz / solar_mass)
     }
 }
 
-def class NBodySystem {
-    let b0: Body;
-    let b1: Body;
-    let b2: Body;
-    let b3: Body;
-    let b4: Body;
+fn jupiter() {
+    return Body(
+        4.84143144246472090e00,
+        -1.16032004402742839e00,
+        -1.03622044471123109e-01,
+        1.66007664274403694e-03,
+        7.69901118419740425e-03,
+        -6.90460016972063023e-05,
+        9.54791938424326609e-04
+    )
+}
 
-    def func _init() {
-        let s0 = Body.sun();
-        let s1 = Body.jupiter();
-        let s2 = Body.saturn();
-        let s3 = Body.uranus();
-        let s4 = Body.neptune();
+fn saturn() {
+    return Body(
+        8.34336671824457987e00,
+        4.12479856412430479e00,
+        -4.03523417114321381e-01,
+        -2.76742510726862411e-03,
+        4.99852801234917238e-03,
+        2.30417297573763929e-05,
+        2.85885980666130812e-04
+    )
+}
 
-        let px = (s0.vx * s0.mass) + (s1.vx * s1.mass) + (s2.vx * s2.mass) + (s3.vx * s3.mass) + (s4.vx * s4.mass);
-        let py = (s0.vy * s0.mass) + (s1.vy * s1.mass) + (s2.vy * s2.mass) + (s3.vy * s3.mass) + (s4.vy * s4.mass);
-        let pz = (s0.vz * s0.mass) + (s1.vz * s1.mass) + (s2.vz * s2.mass) + (s3.vz * s3.mass) + (s4.vz * s4.mass);
+fn uranus() {
+    return Body(
+        1.28943695621391310e01,
+        -1.51111514016986312e01,
+        -2.23307578892655734e-01,
+        2.96460137564761618e-03,
+        2.37847173959480950e-03,
+        -2.96589568540237556e-05,
+        4.36624404335156298e-05
+    )
+}
 
-        s0.offset_momentum(px, py, pz);
+fn neptune() {
+    return Body(
+        1.53796971148509165e01,
+        -2.59193146099879641e01,
+        1.79258772950371181e-01,
+        2.68067772490389322e-03,
+        1.62824170038242295e-03,
+        -9.51592254519715870e-05,
+        5.15138902046611451e-05
+    )
+}
 
-        self.b0 = s0;
-        self.b1 = s1;
-        self.b2 = s2;
-        self.b3 = s3;
-        self.b4 = s4;
+fn sun() {
+    return Body(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+}
+
+class NBodySystem {
+    bodies: list[Body]
+
+    fn _init() {
+        let bodies = [sun(), jupiter(), saturn(), uranus(), neptune()]
+        let px = 0.0
+        let py = 0.0
+        let pz = 0.0
+
+        for i in 0..len(bodies) {
+            let b = bodies[i]
+            px += b.vx * b.mass
+            py += b.vy * b.mass
+            pz += b.vz * b.mass
+        }
+
+        bodies[0].offset_momentum(px, py, pz)
+        self.bodies = bodies
     }
 
-    def func advance_pair(raw_i: Body, raw_j: Body, dt: Number.float64) {
-        let bi = Body.cast(raw_i);
-        let bj = Body.cast(raw_j);
+    fn advance(dt: float) {
+        let n = len(self.bodies)
+        for i in 0..n {
+            let i_body = self.bodies[i]
+            for j in i + 1..n {
+                let j_body = self.bodies[j]
+                let dx = i_body.x - j_body.x
+                let dy = i_body.y - j_body.y
+                let dz = i_body.z - j_body.z
 
-        let dx = bi.x - bj.x;
-        let dy = bi.y - bj.y;
-        let dz = bi.z - bj.z;
+                let d_squared = dx * dx + dy * dy + dz * dz
+                let distance = sqrt(d_squared)
+                let mag = dt / (d_squared * distance)
 
-        let d_squared = (dx * dx) + (dy * dy) + (dz * dz);
-        let distance = sqrt(d_squared);
-        let mag = dt / (d_squared * distance);
+                i_body.vx -= dx * j_body.mass * mag
+                i_body.vy -= dy * j_body.mass * mag
+                i_body.vz -= dz * j_body.mass * mag
 
-        bi.vx = bi.vx - (dx * bj.mass * mag);
-        bi.vy = bi.vy - (dy * bj.mass * mag);
-        bi.vz = bi.vz - (dz * bj.mass * mag);
+                j_body.vx += dx * i_body.mass * mag
+                j_body.vy += dy * i_body.mass * mag
+                j_body.vz += dz * i_body.mass * mag
+            }
+        }
 
-        bj.vx = bj.vx + (dx * bi.mass * mag);
-        bj.vy = bj.vy + (dy * bi.mass * mag);
-        bj.vz = bj.vz + (dz * bi.mass * mag);
+        for i in 0..n {
+            let body = self.bodies[i]
+            body.x += dt * body.vx
+            body.y += dt * body.vy
+            body.z += dt * body.vz
+        }
     }
 
-    def func advance_pos(raw_b: Body, dt: Number.float64) {
-        let body = Body.cast(raw_b);
-        body.x = body.x + (dt * body.vx);
-        body.y = body.y + (dt * body.vy);
-        body.z = body.z + (dt * body.vz);
-    }
+    fn energy() {
+        let e = 0.0
+        let n = len(self.bodies)
+        for i in 0..n {
+            let i_body = self.bodies[i]
+            e += 0.5 * i_body.mass * (
+                i_body.vx * i_body.vx
+                + i_body.vy * i_body.vy
+                + i_body.vz * i_body.vz
+            )
 
-    def func advance(dt: Number.float64) {
-        let p0 = Body.cast(self.b0);
-        let p1 = Body.cast(self.b1);
-        let p2 = Body.cast(self.b2);
-        let p3 = Body.cast(self.b3);
-        let p4 = Body.cast(self.b4);
+            for j in i + 1..n {
+                let j_body = self.bodies[j]
+                let dx = i_body.x - j_body.x
+                let dy = i_body.y - j_body.y
+                let dz = i_body.z - j_body.z
 
-        self.advance_pair(p0, p1, dt);
-        self.advance_pair(p0, p2, dt);
-        self.advance_pair(p0, p3, dt);
-        self.advance_pair(p0, p4, dt);
-        self.advance_pair(p1, p2, dt);
-        self.advance_pair(p1, p3, dt);
-        self.advance_pair(p1, p4, dt);
-        self.advance_pair(p2, p3, dt);
-        self.advance_pair(p2, p4, dt);
-        self.advance_pair(p3, p4, dt);
-
-        self.advance_pos(p0, dt);
-        self.advance_pos(p1, dt);
-        self.advance_pos(p2, dt);
-        self.advance_pos(p3, dt);
-        self.advance_pos(p4, dt);
-    }
-
-    def func kinetic(raw_b: Body) -> Number.float64 {
-        let bi = Body.cast(raw_b);
-        return 0.5 * bi.mass * ((bi.vx * bi.vx) + (bi.vy * bi.vy) + (bi.vz * bi.vz));
-    }
-
-    def func potential(raw_i: Body, raw_j: Body) -> Number.float64 {
-        let bi = Body.cast(raw_i);
-        let bj = Body.cast(raw_j);
-        let dx = bi.x - bj.x;
-        let dy = bi.y - bj.y;
-        let dz = bi.z - bj.z;
-        let distance = sqrt((dx * dx) + (dy * dy) + (dz * dz));
-        return (bi.mass * bj.mass) / distance;
-    }
-
-    def func energy() -> Number.float64 {
-        let p0 = Body.cast(self.b0);
-        let p1 = Body.cast(self.b1);
-        let p2 = Body.cast(self.b2);
-        let p3 = Body.cast(self.b3);
-        let p4 = Body.cast(self.b4);
-
-        let e = 0.0;
-        e = e + self.kinetic(p0);
-        e = e - self.potential(p0, p1);
-        e = e - self.potential(p0, p2);
-        e = e - self.potential(p0, p3);
-        e = e - self.potential(p0, p4);
-
-        e = e + self.kinetic(p1);
-        e = e - self.potential(p1, p2);
-        e = e - self.potential(p1, p3);
-        e = e - self.potential(p1, p4);
-
-        e = e + self.kinetic(p2);
-        e = e - self.potential(p2, p3);
-        e = e - self.potential(p2, p4);
-
-        e = e + self.kinetic(p3);
-        e = e - self.potential(p3, p4);
-
-        e = e + self.kinetic(p4);
-        return e;
+                let distance = sqrt(dx * dx + dy * dy + dz * dz)
+                e -= (i_body.mass * j_body.mass) / distance
+            }
+        }
+        return e
     }
 }
 
-def class NBody {
-    def func inner_benchmark_loop(inner_iterations: Number.int64) -> Const.bool {
-        let system = new NBodySystem();
-        for i in range(inner_iterations) run {
-            system.advance(0.01);
+class NBody {
+    fn inner_benchmark_loop(inner_iterations: int) {
+        let system = NBodySystem()
+        for i in 0..inner_iterations {
+            system.advance(0.01)
         }
-        return self.verify_result(system.energy(), inner_iterations);
+        return self.verify_result(system.energy(), inner_iterations)
     }
 
-    def func verify_result(result: Number.float64, inner_iterations: Number.int64) -> Const.bool {
-        if (inner_iterations == 1) {
-            return abs(result - (0.0 - 0.16907495402506745)) < 1.0e-12;
+    fn verify_result(result: float, inner_iterations: int) {
+        if inner_iterations == 1 {
+            return abs(result - (-0.16907495402506745)) < 1e-12
         }
-        if (inner_iterations == 1000) {
-            return abs(result - (0.0 - 0.169087605234606)) < 1.0e-12;
+        if inner_iterations == 1000 {
+            return abs(result - (-0.169087605234606)) < 1e-12
         }
-        if (inner_iterations == 2500) {
-            return abs(result - (0.0 - 0.16904494640912998)) < 1.0e-12;
+        if inner_iterations == 2500 {
+            return abs(result - (-0.16904494640912998)) < 1e-12
         }
-        if (inner_iterations == 6000) {
-            return abs(result - (0.0 - 0.16906451438666262)) < 1.0e-12;
+        if inner_iterations == 6000 {
+            return abs(result - (-0.16906451438666262)) < 1e-12
         }
-        if (inner_iterations == 15000) {
-            return abs(result - (0.0 - 0.169057006678299)) < 1.0e-12;
+        if inner_iterations == 15000 {
+            return abs(result - (-0.169057006678299)) < 1e-12
         }
-        if (inner_iterations == 40000) {
-            return abs(result - (0.0 - 0.16905240492390325)) < 1.0e-12;
+        if inner_iterations == 40000 {
+            return abs(result - (-0.16905240492390325)) < 1e-12
         }
-        if (inner_iterations == 100000) {
-            return abs(result - (0.0 - 0.16907985939165887)) < 1.0e-12;
+        if inner_iterations == 100000 {
+            return abs(result - (-0.16907985939165887)) < 1e-12
         }
-        if (inner_iterations == 250000) {
-            return abs(result - (0.0 - 0.1690859889909308)) < 1.0e-12;
+        if inner_iterations == 250000 {
+            return abs(result - (-0.1690859889909308)) < 1e-12
         }
-        if (inner_iterations == 600000) {
-            return abs(result - (0.0 - 0.16909732952327347)) < 1.0e-12;
+        if inner_iterations == 600000 {
+            return abs(result - (-0.16909732952327347)) < 1e-12
         }
-        if (inner_iterations == 1500000) {
-            return abs(result - (0.0 - 0.1690571525383204)) < 1.0e-12;
+        if inner_iterations == 1500000 {
+            return abs(result - (-0.1690571525383204)) < 1e-12
         }
-        if (inner_iterations == 4000000) {
-            return abs(result - (0.0 - 0.1690492626284344)) < 1.0e-12;
+        if inner_iterations == 4000000 {
+            return abs(result - (-0.1690492626284344)) < 1e-12
         }
-        if (inner_iterations == 10000000) {
-            return abs(result - (0.0 - 0.1690778416543499)) < 1.0e-12;
+        if inner_iterations == 10000000 {
+            return abs(result - (-0.1690778416543499)) < 1e-12
         }
-        if (inner_iterations == 16000000) {
-            return abs(result - (0.0 - 0.1690175726653723)) < 1.0e-12;
+        if inner_iterations == 16000000 {
+            return abs(result - (-0.1690175726653723)) < 1e-12
         }
-        print("No verification result for", inner_iterations, "found");
-        print("Result is:", result);
-        return false;
+        print("No verification result for", inner_iterations, "found")
+        print("Result is:", result)
+        return false
     }
 }
 
 // === AWFY HARNESS ===
-from time import now_ms;
-from harness import arg_or_default, report_sample, report_result;
+from time import now_ms
+from harness import arg_or_default, report_sample, report_result
 
-def func run_main() {
-    let samples = arg_or_default(1, 9);
-    let warmup = arg_or_default(2, 1);
-    let batch = arg_or_default(3, 1);
-    let inner_param = arg_or_default(4, 100000);
-    let bench = new NBody();
+fn run_main() {
+    let samples = arg_or_default(1, 9)
+    let warmup = arg_or_default(2, 1)
+    let batch = arg_or_default(3, 1)
+    let inner_param = arg_or_default(4, 100000)
+    let bench = NBody()
 
-    for w in range(warmup) run {
-        for b in range(batch) run {
-            if (not bench.inner_benchmark_loop(inner_param)) {
-                giveup "Checksum verification failed during warmup in NBody";
+    for w in 0..warmup {
+        for b in 0..batch {
+            if not bench.inner_benchmark_loop(inner_param) {
+                giveup "Checksum verification failed during warmup in NBody"
             }
         }
     }
 
-    for s in range(samples) run {
-        let t0 = now_ms();
-        for b in range(batch) run {
-            if (not bench.inner_benchmark_loop(inner_param)) {
-                giveup "Checksum verification failed in NBody";
+    for s in 0..samples {
+        let t0 = now_ms()
+        for b in 0..batch {
+            if not bench.inner_benchmark_loop(inner_param) {
+                giveup "Checksum verification failed in NBody"
             }
         }
-        let t1 = now_ms();
-        report_sample(t1 - t0, batch);
+        let t1 = now_ms()
+        report_sample(t1 - t0, batch)
     }
-    report_result(samples, batch, inner_param);
+    report_result(samples, batch, inner_param)
 }
 
-run_main();
+run_main()

@@ -1,149 +1,112 @@
 // Official AWFY Talqor Bounce benchmark (100 balls x 50 steps, checksum = 1331).
-from math import abs;
-from som.random import Random;
+from math import abs
+from som.random import Random
 
-def class Ball {
-    let x: Number.int64;
-    let y: Number.int64;
-    let x_vel: Number.int64;
-    let y_vel: Number.int64;
-    let next: Ball;
-    let is_nil: Const.bool;
+class Ball {
+    x: int
+    y: int
+    x_vel: int
+    y_vel: int
 
-    def func _init(
-        x: Number.int64,
-        y: Number.int64,
-        xv: Number.int64,
-        yv: Number.int64,
-        nil_flag: Const.bool
-    ) {
-        self.x = x;
-        self.y = y;
-        self.x_vel = xv;
-        self.y_vel = yv;
-        self.is_nil = nil_flag;
+    fn _init(random: Random) {
+        self.x = random.next() % 500
+        self.y = random.next() % 500
+        self.x_vel = (random.next() % 300) - 150
+        self.y_vel = (random.next() % 300) - 150
     }
 
-    @static
-    def func nil_ball() -> Ball {
-        return new Ball(0, 0, 0, 0, true);
-    }
+    fn bounce() {
+        let x_limit = 500
+        let y_limit = 500
+        let bounced = false
 
-    @static
-    def func from_random(raw_r: Random, nxt: Ball) -> Ball {
-        let rng = Random.cast(raw_r);
-        let bx = rng.next() % 500;
-        let by = rng.next() % 500;
-        let bxv = (rng.next() % 300) - 150;
-        let byv = (rng.next() % 300) - 150;
-        let b = new Ball(bx, by, bxv, byv, false);
-        b.set_next(nxt);
-        return b;
-    }
+        self.x += self.x_vel
+        self.y += self.y_vel
 
-    @static
-    def func cast(b: Ball) -> Ball {
-        return b;
-    }
-
-    def func set_next(nxt: Ball) {
-        self.next = nxt;
-    }
-
-    def func bounce() -> Const.bool {
-        let x_limit = 500;
-        let y_limit = 500;
-        let bounced = false;
-
-        self.x = self.x + self.x_vel;
-        self.y = self.y + self.y_vel;
-
-        if (self.x > x_limit) {
-            self.x = x_limit;
-            self.x_vel = 0 - abs(self.x_vel);
-            bounced = true;
+        if self.x > x_limit {
+            self.x = x_limit
+            self.x_vel = -abs(self.x_vel)
+            bounced = true
         }
-        if (self.x < 0) {
-            self.x = 0;
-            self.x_vel = abs(self.x_vel);
-            bounced = true;
+        if self.x < 0 {
+            self.x = 0
+            self.x_vel = abs(self.x_vel)
+            bounced = true
         }
-        if (self.y > y_limit) {
-            self.y = y_limit;
-            self.y_vel = 0 - abs(self.y_vel);
-            bounced = true;
+        if self.y > y_limit {
+            self.y = y_limit
+            self.y_vel = -abs(self.y_vel)
+            bounced = true
         }
-        if (self.y < 0) {
-            self.y = 0;
-            self.y_vel = abs(self.y_vel);
-            bounced = true;
+        if self.y < 0 {
+            self.y = 0
+            self.y_vel = abs(self.y_vel)
+            bounced = true
         }
-        return bounced;
+        return bounced
     }
 }
 
-def class Bounce {
-    def func benchmark() -> Number.int64 {
-        let random = new Random();
-        let ball_count = 100;
-        let bounces = 0;
-        let head = Ball.nil_ball();
+class Bounce {
+    fn benchmark() {
+        let random = Random()
+        let ball_count = 100
+        let bounces = 0
+        let balls: list[Ball] = []
 
-        for i in range(ball_count) run {
-            head = Ball.from_random(random, head);
+        for i in 0..ball_count {
+            append(balls, Ball(random))
         }
 
-        for step in range(50) run {
-            let cur = Ball.cast(head);
-            while (not cur.is_nil) {
-                if (cur.bounce()) {
-                    bounces = bounces + 1;
+        for j in 0..50 {
+            for i in 0..ball_count {
+                if balls[i].bounce() {
+                    bounces += 1
                 }
-                cur = Ball.cast(cur.next);
             }
         }
-        return bounces;
+        return bounces
     }
 
-    def func verify_result(result: Number.int64) -> Const.bool {
-        return result == 1331;
+    fn verify_result(result: int) {
+        return result == 1331
     }
 }
 
 // === AWFY HARNESS ===
-from time import now_ms;
-from harness import arg_or_default, report_sample, report_result;
+from time import now_ms
+from harness import arg_or_default, report_sample, report_result
 
-def func run_main() {
-    let samples = arg_or_default(1, 9);
-    let warmup = arg_or_default(2, 1);
-    let batch = arg_or_default(3, 500);
-    let inner_param = arg_or_default(4, 1);
-    let bench = new Bounce();
+fn run_main() {
+    let samples = arg_or_default(1, 9)
+    let warmup = arg_or_default(2, 1)
+    let batch = arg_or_default(3, 500)
+    let inner_param = arg_or_default(4, 1)
+    let bench = Bounce()
 
-    for w in range(warmup) run {
-        for b in range(batch) run {
-            for k in range(inner_param) run {
-                if (not bench.verify_result(bench.benchmark())) {
-                    giveup "Checksum verification failed during warmup in Bounce";
+    for w in 0..warmup {
+        for b in 0..batch {
+            for k in 0..inner_param {
+                if not bench.verify_result(bench.benchmark()) {
+                    giveup "Checksum verification failed during warmup in Bounce"
                 }
             }
         }
     }
 
-    for s in range(samples) run {
-        let t0 = now_ms();
-        for b in range(batch) run {
-            for k in range(inner_param) run {
-                if (not bench.verify_result(bench.benchmark())) {
-                    giveup "Checksum verification failed in Bounce";
+    for s in 0..samples {
+        let t0 = now_ms()
+        for b in 0..batch {
+            for k in 0..inner_param {
+                if not bench.verify_result(bench.benchmark()) {
+                    giveup "Checksum verification failed in Bounce"
                 }
             }
         }
-        let t1 = now_ms();
-        report_sample(t1 - t0, batch);
+        let t1 = now_ms()
+        report_sample(t1 - t0, batch)
     }
-    report_result(samples, batch, inner_param);
+    report_result(samples, batch, inner_param)
 }
 
-run_main();
+run_main()

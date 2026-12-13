@@ -936,7 +936,7 @@ class Point {
 4. non-static methods semantically receive a hidden `self`;
 5. `self` is **not written explicitly** in the method signature;
 6. `self` is allowed only inside non-static method bodies, and accessing any instance field or calling any instance method inside a non-static method **strictly requires explicit `self.<member>`**;
-7. `_init` is the constructor name; if it is absent, the compiler generates a default no-argument constructor;
+7. `_init` is the constructor name; if it is absent, the compiler synthesizes a default constructor accepting zero arguments (initializing fields from their `= Expr` defaults or zero/null defaults) or positional field-order arguments (with trailing defaulted fields optional);
 8. `_init` does not write a return type, and may not explicitly `return <value>`;
 9. static methods do not receive `self`;
 10. private members may be accessed only inside the current class definition body;

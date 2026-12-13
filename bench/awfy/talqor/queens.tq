@@ -1,110 +1,95 @@
 // Official AWFY Talqor Queens benchmark (10 reps of 8-queens, checksum = true).
 
-def class Queens {
-    let free_maxs: Dataset.list;
-    let free_rows: Dataset.list;
-    let free_mins: Dataset.list;
-    let queen_rows: Dataset.list;
+class Queens {
+    free_maxs: list[bool]
+    free_rows: list[bool]
+    free_mins: list[bool]
+    queen_rows: list[int]
 
-    def func _init() {
-        self.free_maxs = [];
-        self.free_rows = [];
-        self.free_mins = [];
-        self.queen_rows = [];
-    }
-
-    def func benchmark() -> Const.bool {
-        let result = true;
-        for i in range(10) run {
-            result = result && self.queens();
+    fn benchmark() {
+        let result = true
+        for i in 0..10 {
+            result = result && self.queens()
         }
-        return result;
+        return result
     }
 
-    def func verify_result(result: Const.bool) -> Const.bool {
-        return result;
+    fn verify_result(result: bool) {
+        return result
     }
 
-    def func queens() -> Const.bool {
-        self.free_rows = [1, 1, 1, 1, 1, 1, 1, 1];
-        self.free_maxs = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1];
-        self.free_mins = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1];
-        let neg = 0 - 1;
-        self.queen_rows = [neg, neg, neg, neg, neg, neg, neg, neg];
-        return self.place_queen(0);
+    fn queens() {
+        self.free_rows = [true; 8]
+        self.free_maxs = [true; 16]
+        self.free_mins = [true; 16]
+        self.queen_rows = [-1; 8]
+        return self.place_queen(0)
     }
 
-    def func place_queen(c: Number.int64) -> Const.bool {
-        let qrows = self.queen_rows;
-        for r in range(8) run {
-            if (self.get_row_column(r, c)) {
-                qrows[r] = c;
-                self.set_row_column(r, c, 0);
+    fn place_queen(c: int) -> bool {
+        for r in 0..8 {
+            if self.get_row_column(r, c) {
+                self.queen_rows[r] = c
+                self.set_row_column(r, c, false)
 
-                if (c == 7) {
-                    return true;
+                if c == 7 {
+                    return true
                 }
-                if (self.place_queen(c + 1)) {
-                    return true;
+                if self.place_queen(c + 1) {
+                    return true
                 }
 
-                self.set_row_column(r, c, 1);
+                self.set_row_column(r, c, true)
             }
         }
-        return false;
+        return false
     }
 
-    def func get_row_column(r: Number.int64, c: Number.int64) -> Const.bool {
-        let frows = self.free_rows;
-        let fmaxs = self.free_maxs;
-        let fmins = self.free_mins;
-        return (frows[r] != 0) && (fmaxs[c + r] != 0) && (fmins[(c - r) + 7] != 0);
+    fn get_row_column(r: int, c: int) {
+        return self.free_rows[r] && self.free_maxs[c + r] && self.free_mins[c - r + 7]
     }
 
-    def func set_row_column(r: Number.int64, c: Number.int64, v: Number.int64) {
-        let frows = self.free_rows;
-        let fmaxs = self.free_maxs;
-        let fmins = self.free_mins;
-        frows[r] = v;
-        fmaxs[c + r] = v;
-        fmins[(c - r) + 7] = v;
+    fn set_row_column(r: int, c: int, v: bool) {
+        self.free_rows[r] = v
+        self.free_maxs[c + r] = v
+        self.free_mins[c - r + 7] = v
     }
 }
 
 // === AWFY HARNESS ===
-from time import now_ms;
-from harness import arg_or_default, report_sample, report_result;
+from time import now_ms
+from harness import arg_or_default, report_sample, report_result
 
-def func run_main() {
-    let samples = arg_or_default(1, 9);
-    let warmup = arg_or_default(2, 1);
-    let batch = arg_or_default(3, 160);
-    let inner_param = arg_or_default(4, 1);
-    let bench = new Queens();
+fn run_main() {
+    let samples = arg_or_default(1, 9)
+    let warmup = arg_or_default(2, 1)
+    let batch = arg_or_default(3, 160)
+    let inner_param = arg_or_default(4, 1)
+    let bench = Queens()
 
-    for w in range(warmup) run {
-        for b in range(batch) run {
-            for k in range(inner_param) run {
-                if (not bench.verify_result(bench.benchmark())) {
-                    giveup "Checksum verification failed during warmup in Queens";
+    for w in 0..warmup {
+        for b in 0..batch {
+            for k in 0..inner_param {
+                if not bench.verify_result(bench.benchmark()) {
+                    giveup "Checksum verification failed during warmup in Queens"
                 }
             }
         }
     }
 
-    for s in range(samples) run {
-        let t0 = now_ms();
-        for b in range(batch) run {
-            for k in range(inner_param) run {
-                if (not bench.verify_result(bench.benchmark())) {
-                    giveup "Checksum verification failed in Queens";
+    for s in 0..samples {
+        let t0 = now_ms()
+        for b in 0..batch {
+            for k in 0..inner_param {
+                if not bench.verify_result(bench.benchmark()) {
+                    giveup "Checksum verification failed in Queens"
                 }
             }
         }
-        let t1 = now_ms();
-        report_sample(t1 - t0, batch);
+        let t1 = now_ms()
+        report_sample(t1 - t0, batch)
     }
-    report_result(samples, batch, inner_param);
+    report_result(samples, batch, inner_param)
 }
 
-run_main();
+run_main()

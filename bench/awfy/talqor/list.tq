@@ -1,126 +1,99 @@
 // Official AWFY Talqor List benchmark (tail(15, 10, 6).length() == 10).
 
-def class Element {
-    let val: Number.int64;
-    let next: Element;
-    let is_nil: Const.bool;
+class Element {
+    val: int
+    next: Element? = none
 
-    def func _init(v: Number.int64, nil_flag: Const.bool) {
-        self.val = v;
-        self.is_nil = nil_flag;
-    }
-
-    @static
-    def func nil_el() -> Element {
-        return new Element(0, true);
-    }
-
-    @static
-    def func cast(e: Element) -> Element {
-        return e;
-    }
-
-    def func set_next(nxt: Element) {
-        self.next = nxt;
-    }
-
-    def func length() -> Number.int64 {
-        let nxt = Element.cast(self.next);
-        if (nxt.is_nil) {
-            return 1;
+    fn length() -> int {
+        let nxt = self.next
+        if nxt == none {
+            return 1
         }
-        return 1 + nxt.length();
+        return 1 + nxt.length()
     }
 }
 
-def class List {
-    def func benchmark() -> Number.int64 {
-        let result = Element.cast(
-            self.tail(self.make_list(15), self.make_list(10), self.make_list(6))
-        );
-        return result.length();
-    }
-
-    def func make_list(length: Number.int64) -> Element {
-        if (length == 0) {
-            return Element.nil_el();
+class List {
+    fn benchmark() {
+        let result = self.tail(self.make_list(15), self.make_list(10), self.make_list(6))
+        if result == none {
+            return 0
         }
-        let e = new Element(length, false);
-        e.set_next(self.make_list(length - 1));
-        return e;
+        return result.length()
     }
 
-    def func is_shorter_than(raw_x: Element, raw_y: Element) -> Const.bool {
-        let x_tail = Element.cast(raw_x);
-        let y_tail = Element.cast(raw_y);
+    fn make_list(length: int) -> Element? {
+        if length == 0 {
+            return none
+        }
+        let e = Element(length)
+        e.next = self.make_list(length - 1)
+        return e
+    }
 
-        while (not y_tail.is_nil) {
-            if (x_tail.is_nil) {
-                return true;
+    fn is_shorter_than(x: Element?, y: Element?) {
+        let x_tail = x
+        let y_tail = y
+        while y_tail != none {
+            if x_tail == none {
+                return true
             }
-            x_tail = Element.cast(x_tail.next);
-            y_tail = Element.cast(y_tail.next);
+            x_tail = x_tail.next
+            y_tail = y_tail.next
         }
-        return false;
+        return false
     }
 
-    def func tail(raw_x: Element, raw_y: Element, raw_z: Element) -> Element {
-        let x = Element.cast(raw_x);
-        let y = Element.cast(raw_y);
-        let z = Element.cast(raw_z);
-
-        if (self.is_shorter_than(y, x)) {
-            let xn = Element.cast(x.next);
-            let yn = Element.cast(y.next);
-            let zn = Element.cast(z.next);
+    fn tail(x: Element?, y: Element?, z: Element?) -> Element? {
+        if self.is_shorter_than(y, x) && x != none && y != none && z != none {
             return self.tail(
-                self.tail(xn, y, z),
-                self.tail(yn, z, x),
-                self.tail(zn, x, y)
-            );
+                self.tail(x.next, y, z),
+                self.tail(y.next, z, x),
+                self.tail(z.next, x, y)
+            )
         }
-        return z;
+        return z
     }
 
-    def func verify_result(result: Number.int64) -> Const.bool {
-        return result == 10;
+    fn verify_result(result: int) {
+        return result == 10
     }
 }
 
 // === AWFY HARNESS ===
-from time import now_ms;
-from harness import arg_or_default, report_sample, report_result;
+from time import now_ms
+from harness import arg_or_default, report_sample, report_result
 
-def func run_main() {
-    let samples = arg_or_default(1, 9);
-    let warmup = arg_or_default(2, 1);
-    let batch = arg_or_default(3, 300);
-    let inner_param = arg_or_default(4, 1);
-    let bench = new List();
+fn run_main() {
+    let samples = arg_or_default(1, 9)
+    let warmup = arg_or_default(2, 1)
+    let batch = arg_or_default(3, 300)
+    let inner_param = arg_or_default(4, 1)
+    let bench = List()
 
-    for w in range(warmup) run {
-        for b in range(batch) run {
-            for k in range(inner_param) run {
-                if (not bench.verify_result(bench.benchmark())) {
-                    giveup "Checksum verification failed during warmup in List";
+    for w in 0..warmup {
+        for b in 0..batch {
+            for k in 0..inner_param {
+                if not bench.verify_result(bench.benchmark()) {
+                    giveup "Checksum verification failed during warmup in List"
                 }
             }
         }
     }
 
-    for s in range(samples) run {
-        let t0 = now_ms();
-        for b in range(batch) run {
-            for k in range(inner_param) run {
-                if (not bench.verify_result(bench.benchmark())) {
-                    giveup "Checksum verification failed in List";
+    for s in 0..samples {
+        let t0 = now_ms()
+        for b in 0..batch {
+            for k in 0..inner_param {
+                if not bench.verify_result(bench.benchmark()) {
+                    giveup "Checksum verification failed in List"
                 }
             }
         }
-        let t1 = now_ms();
-        report_sample(t1 - t0, batch);
+        let t1 = now_ms()
+        report_sample(t1 - t0, batch)
     }
-    report_result(samples, batch, inner_param);
+    report_result(samples, batch, inner_param)
 }
 
-run_main();
+run_main()

@@ -49,7 +49,7 @@ MICROBENCHMARKS: Tuple[BenchmarkSpec, ...] = (
         checksum_kind="float",
         expected_checksum=-0.16907985939165887,
         float_tol=1e-12,
-        note="Talqor v1.7 enumerates 5-body pairs due to pre-Phase-1 Vector[i]=val & List[i] Float64 erasure",
+        note="Talqor v1.8 uses idiomatic list[Body] nested 0..n / i+1..n pairwise loops",
     ),
     BenchmarkSpec(
         name="Sieve",

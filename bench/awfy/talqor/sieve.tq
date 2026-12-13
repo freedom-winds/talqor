@@ -1,68 +1,65 @@
 // Official AWFY Talqor Sieve benchmark (size = 5000, checksum = 669).
 
-def class Sieve {
-    def func benchmark() -> Number.int64 {
-        let flags: Dataset.list = [];
-        for idx in range(5000) run {
-            append(flags, 1);
-        }
-        return self.sieve(flags, 5000);
+class Sieve {
+    fn benchmark() {
+        let flags = [true; 5000]
+        return self.sieve(flags, 5000)
     }
 
-    def func sieve(flags: Dataset.list, size: Number.int64) -> Number.int64 {
-        let prime_count = 0;
-        for i in range(2, size + 1) run {
-            if (flags[i - 1] != 0) {
-                prime_count = prime_count + 1;
-                let k = i + i;
-                while (k <= size) {
-                    flags[k - 1] = 0;
-                    k = k + i;
+    fn sieve(flags: list[bool], size: int) {
+        let prime_count = 0
+        for i in 2..size + 1 {
+            if flags[i - 1] {
+                prime_count += 1
+                let k = i + i
+                while k <= size {
+                    flags[k - 1] = false
+                    k += i
                 }
             }
         }
-        return prime_count;
+        return prime_count
     }
 
-    def func verify_result(result: Number.int64) -> Const.bool {
-        return result == 669;
+    fn verify_result(result: int) {
+        return result == 669
     }
 }
 
 // === AWFY HARNESS ===
-from time import now_ms;
-from harness import arg_or_default, report_sample, report_result;
+from time import now_ms
+from harness import arg_or_default, report_sample, report_result
 
-def func run_main() {
-    let samples = arg_or_default(1, 9);
-    let warmup = arg_or_default(2, 1);
-    let batch = arg_or_default(3, 500);
-    let inner_param = arg_or_default(4, 1);
-    let bench = new Sieve();
+fn run_main() {
+    let samples = arg_or_default(1, 9)
+    let warmup = arg_or_default(2, 1)
+    let batch = arg_or_default(3, 500)
+    let inner_param = arg_or_default(4, 1)
+    let bench = Sieve()
 
-    for w in range(warmup) run {
-        for b in range(batch) run {
-            for k in range(inner_param) run {
-                if (not bench.verify_result(bench.benchmark())) {
-                    giveup "Checksum verification failed during warmup in Sieve";
+    for w in 0..warmup {
+        for b in 0..batch {
+            for k in 0..inner_param {
+                if not bench.verify_result(bench.benchmark()) {
+                    giveup "Checksum verification failed during warmup in Sieve"
                 }
             }
         }
     }
 
-    for s in range(samples) run {
-        let t0 = now_ms();
-        for b in range(batch) run {
-            for k in range(inner_param) run {
-                if (not bench.verify_result(bench.benchmark())) {
-                    giveup "Checksum verification failed in Sieve";
+    for s in 0..samples {
+        let t0 = now_ms()
+        for b in 0..batch {
+            for k in 0..inner_param {
+                if not bench.verify_result(bench.benchmark()) {
+                    giveup "Checksum verification failed in Sieve"
                 }
             }
         }
-        let t1 = now_ms();
-        report_sample(t1 - t0, batch);
+        let t1 = now_ms()
+        report_sample(t1 - t0, batch)
     }
-    report_result(samples, batch, inner_param);
+    report_result(samples, batch, inner_param)
 }
 
-run_main();
+run_main()

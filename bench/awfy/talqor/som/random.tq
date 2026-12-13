@@ -1,20 +1,11 @@
 // Shared SOM Random LCG (seed = 74755, excluded from core token counts).
-export Random;
+export Random
 
-def class Random {
-    let seed: Number.int64;
+class Random {
+    seed = 74755
 
-    def func _init() {
-        self.seed = 74755;
-    }
-
-    @static
-    def func cast(r: Random) -> Random {
-        return r;
-    }
-
-    def func next() -> Number.int64 {
-        self.seed = ((self.seed * 1309) + 13849) & 65535;
-        return self.seed;
+    fn next() -> int {
+        self.seed = ((self.seed * 1309) + 13849) & 65535
+        return self.seed
     }
 }

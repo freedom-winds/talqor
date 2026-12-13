@@ -1,77 +1,67 @@
 // Official AWFY Talqor Storage benchmark (depth = 7, checksum = 5461).
-from som.random import Random;
+from som.random import Random
 
-def class Storage {
-    let count: Number.int64;
+class Storage {
+    count = 0
 
-    def func _init() {
-        self.count = 0;
+    fn benchmark() {
+        let random = Random()
+        self.count = 0
+        self.build_tree_depth(7, random)
+        return self.count
     }
 
-    def func benchmark() -> Number.int64 {
-        let random = new Random();
-        self.count = 0;
-        let tree = self.build_tree_depth(7, random);
-        return self.count;
-    }
-
-    def func build_tree_depth(depth: Number.int64, raw_r: Random) -> Dataset.list {
-        let rng = Random.cast(raw_r);
-        self.count = self.count + 1;
-        if (depth == 1) {
-            let n = (rng.next() % 10) + 1;
-            let leaf: Dataset.list = [];
-            for i in range(n) run {
-                append(leaf, 0);
-            }
-            return leaf;
+    fn build_tree_depth(depth: int, random: Random) -> list {
+        self.count += 1
+        if depth == 1 {
+            return [none; random.next() % 10 + 1]
         }
-        let arr: Dataset.list = [0, 0, 0, 0];
-        for i in range(4) run {
-            arr[i] = self.build_tree_depth(depth - 1, rng);
+        let arr: list = [none; 4]
+        for i in 0..4 {
+            arr[i] = self.build_tree_depth(depth - 1, random)
         }
-        return arr;
+        return arr
     }
 
-    def func verify_result(result: Number.int64) -> Const.bool {
-        return result == 5461;
+    fn verify_result(result: int) {
+        return result == 5461
     }
 }
 
 // === AWFY HARNESS ===
-from time import now_ms;
-from harness import arg_or_default, report_sample, report_result;
+from time import now_ms
+from harness import arg_or_default, report_sample, report_result
 
-def func run_main() {
-    let samples = arg_or_default(1, 9);
-    let warmup = arg_or_default(2, 1);
-    let batch = arg_or_default(3, 50);
-    let inner_param = arg_or_default(4, 1);
-    let bench = new Storage();
+fn run_main() {
+    let samples = arg_or_default(1, 9)
+    let warmup = arg_or_default(2, 1)
+    let batch = arg_or_default(3, 50)
+    let inner_param = arg_or_default(4, 1)
+    let bench = Storage()
 
-    for w in range(warmup) run {
-        for b in range(batch) run {
-            for k in range(inner_param) run {
-                if (not bench.verify_result(bench.benchmark())) {
-                    giveup "Checksum verification failed during warmup in Storage";
+    for w in 0..warmup {
+        for b in 0..batch {
+            for k in 0..inner_param {
+                if not bench.verify_result(bench.benchmark()) {
+                    giveup "Checksum verification failed during warmup in Storage"
                 }
             }
         }
     }
 
-    for s in range(samples) run {
-        let t0 = now_ms();
-        for b in range(batch) run {
-            for k in range(inner_param) run {
-                if (not bench.verify_result(bench.benchmark())) {
-                    giveup "Checksum verification failed in Storage";
+    for s in 0..samples {
+        let t0 = now_ms()
+        for b in 0..batch {
+            for k in 0..inner_param {
+                if not bench.verify_result(bench.benchmark()) {
+                    giveup "Checksum verification failed in Storage"
                 }
             }
         }
-        let t1 = now_ms();
-        report_sample(t1 - t0, batch);
+        let t1 = now_ms()
+        report_sample(t1 - t0, batch)
     }
-    report_result(samples, batch, inner_param);
+    report_result(samples, batch, inner_param)
 }
 
-run_main();
+run_main()

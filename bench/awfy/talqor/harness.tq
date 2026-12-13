@@ -1,20 +1,20 @@
 // Shared AWFY Talqor CLI argument & reporting helpers (excluded from core token counts).
-from sys import arg_count, arg_at;
+from sys import arg_count, arg_at
 
-export arg_or_default, report_sample, report_result;
+export arg_or_default, report_sample, report_result
 
-def func arg_or_default(idx: Number.int64, default_val: Number.int64) -> Number.int64 {
-    if (arg_count() > idx) {
-        return int(arg_at(idx));
+fn arg_or_default(idx: int, default_val: int) -> int {
+    if arg_count() > idx {
+        return int(arg_at(idx))
     }
-    return default_val;
+    return default_val
 }
 
-def func report_sample(elapsed_ms: Number.int64, batch: Number.int64) {
-    let us = (float(elapsed_ms) * 1000.0) / float(batch);
-    print("SAMPLE_US=", us);
+fn report_sample(elapsed_ms: int, batch: int) {
+    let us = (float(elapsed_ms) * 1000.0) / float(batch)
+    print("SAMPLE_US=", us)
 }
 
-def func report_result(samples: Number.int64, batch: Number.int64, inner_param: Number.int64) {
-    print("RESULT", samples, batch, inner_param, "verified=true");
+fn report_result(samples: int, batch: int, inner_param: int) {
+    print("RESULT", samples, batch, inner_param, "verified=true")
 }
