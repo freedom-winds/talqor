@@ -332,9 +332,10 @@ fn builder_append_piece(
             };
             let is_int64 = match value {
                 MirOperand::ConstInt(_) => true,
-                MirOperand::Local(src_local) => {
-                    func.locals.get(*src_local as usize).map(|l| l.ty) == Some(TyKind::Int64)
-                }
+                MirOperand::Local(src_local) => func
+                    .locals
+                    .get(*src_local as usize)
+                    .is_some_and(|l| l.ty == TyKind::Int64),
                 MirOperand::ConstFloat(_) | MirOperand::ConstBool(_) => false,
             };
             if !is_int64 {
@@ -531,7 +532,10 @@ fn sole_string_len_use_inner(
             arg_idx,
         } if callee == "talqor_len" && *arg_idx == 1 => {
             let MirStmt::Assign(dst, rvalue) = stmt_at(func, key)?;
-            (func.locals.get(*dst as usize).map(|l| l.ty) == Some(TyKind::Int64)
+            (func
+                .locals
+                .get(*dst as usize)
+                .is_some_and(|l| l.ty == TyKind::Int64)
                 && is_string_len_call(rvalue))
             .then_some(key)
         }
@@ -778,9 +782,7 @@ mod tests {
                                     .runtime_name()
                                     .to_string(),
                                 args: vec![MirOperand::ConstInt(32)],
-                                arg_types: MirRuntimeIntrinsic::StringBuilderNew
-                                    .arg_types()
-                                    .to_vec(),
+                                arg_types: MirRuntimeIntrinsic::StringBuilderNew.arg_types(),
                                 ret_ty: MirRuntimeIntrinsic::StringBuilderNew.ret_ty(),
                             },
                         ),
@@ -798,9 +800,7 @@ mod tests {
                                     .runtime_name()
                                     .to_string(),
                                 args: vec![MirOperand::Local(1), MirOperand::Local(0)],
-                                arg_types: MirRuntimeIntrinsic::StringBuilderAppendInt
-                                    .arg_types()
-                                    .to_vec(),
+                                arg_types: MirRuntimeIntrinsic::StringBuilderAppendInt.arg_types(),
                                 ret_ty: MirRuntimeIntrinsic::StringBuilderAppendInt.ret_ty(),
                             },
                         ),
@@ -818,9 +818,7 @@ mod tests {
                                     .runtime_name()
                                     .to_string(),
                                 args: vec![MirOperand::Local(1)],
-                                arg_types: MirRuntimeIntrinsic::StringBuilderFinish
-                                    .arg_types()
-                                    .to_vec(),
+                                arg_types: MirRuntimeIntrinsic::StringBuilderFinish.arg_types(),
                                 ret_ty: MirRuntimeIntrinsic::StringBuilderFinish.ret_ty(),
                             },
                         ),
@@ -1069,9 +1067,7 @@ mod tests {
                                         .runtime_name()
                                         .to_string(),
                                     args: vec![MirOperand::ConstInt(16)],
-                                    arg_types: MirRuntimeIntrinsic::StringBuilderNew
-                                        .arg_types()
-                                        .to_vec(),
+                                    arg_types: MirRuntimeIntrinsic::StringBuilderNew.arg_types(),
                                     ret_ty: MirRuntimeIntrinsic::StringBuilderNew.ret_ty(),
                                 },
                             ),
@@ -1090,8 +1086,7 @@ mod tests {
                                         .to_string(),
                                     args: vec![MirOperand::Local(1), MirOperand::Local(0)],
                                     arg_types: MirRuntimeIntrinsic::StringBuilderAppendInt
-                                        .arg_types()
-                                        .to_vec(),
+                                        .arg_types(),
                                     ret_ty: MirRuntimeIntrinsic::StringBuilderAppendInt.ret_ty(),
                                 },
                             ),
@@ -1102,9 +1097,7 @@ mod tests {
                                         .runtime_name()
                                         .to_string(),
                                     args: vec![MirOperand::Local(1)],
-                                    arg_types: MirRuntimeIntrinsic::StringBuilderFinish
-                                        .arg_types()
-                                        .to_vec(),
+                                    arg_types: MirRuntimeIntrinsic::StringBuilderFinish.arg_types(),
                                     ret_ty: MirRuntimeIntrinsic::StringBuilderFinish.ret_ty(),
                                 },
                             ),

@@ -1,0 +1,5683 @@
+//! Typed AST -> HIR lowering, static type resolution, flow-sensitive nullable
+//! narrowing, and fail-fast span-accurate diagnostics (Milestone 1B, ADR 0012).
+
+use super::intrinsics::{is_builtin, is_stdlib_intrinsic};
+use super::nodes::{
+    ClassInfo, FuncSig, HirClass, HirExpr, HirExternFunction, HirField, HirFunction, HirLowering,
+    HirModule, HirParam, HirStmt, VarInfo,
+};
+use super::ty::TyKind;
+use crate::ast;
+use crate::common::{DiagnosticBag, Span};
+use std::collections::{HashMap, HashSet};
+
+#[derive(Debug, Default, Clone)]
+struct NullGuard {
+    when_true_non_null: HashSet<String>,
+    when_false_non_null: HashSet<String>,
+}
+
+impl HirLowering {
+    // -----------------------------------------------------------------------
+    // Entry point: multi-pass module lowering (zero thread-local globals)
+    // -----------------------------------------------------------------------
+
+    pub fn lower(mut self, program: &ast::Program) -> Result<HirModule, DiagnosticBag> {
+        match self.lower_inner(program) {
+            Ok(module) => Ok(module),
+            Err(()) => Err(self.diagnostics),
+        }
+    }
+
+    pub(super) fn lower_sub_module(
+        mut self,
+        program: &ast::Program,
+    ) -> Result<
+        (
+            HirModule,
+            i64,
+            usize,
+            HashMap<String, std::rc::Rc<HirModule>>,
+            HashSet<String>,
+        ),
+        DiagnosticBag,
+    > {
+        match self.lower_inner(program) {
+            Ok(module) => Ok((
+                module,
+                self.next_class_id,
+                self.closure_counter,
+                self.module_cache,
+                self.imported_init_modules,
+            )),
+            Err(()) => Err(self.diagnostics),
+        }
+    }
+
+    fn lower_inner(&mut self, program: &ast::Program) -> Result<HirModule, ()> {
+        // Pass 0: process imports and exports first
+        for decl in &program.decls {
+            match decl {
+                ast::TopLevelDecl::Import(imp) => {
+                    self.process_import(imp);
+                }
+                ast::TopLevelDecl::Export(exp) => {
+                    for name in &exp.names {
+                        self.exported_symbols.push(name.node.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Pass 1a: pre-register enums and reserve class/structure names + IDs
+        // so forward type references resolve to TyKind::Class(Name) regardless of order.
+        for decl in &program.decls {
+            match decl {
+                ast::TopLevelDecl::Enum(e) => {
+                    self.register_enum(e);
+                }
+                ast::TopLevelDecl::Class(c) => {
+                    self.pre_register_class_name(&c.name.node, false);
+                }
+                ast::TopLevelDecl::Structure(s) => {
+                    self.pre_register_class_name(&s.name.node, true);
+                }
+                _ => {}
+            }
+        }
+
+        // Pass 1b: collect externs, iterators, class/structure members, and function signatures
+        let mut top_level_env: HashMap<String, TyKind> = HashMap::new();
+        for decl in &program.decls {
+            match decl {
+                ast::TopLevelDecl::Extern(e) => {
+                    self.register_extern(e);
+                }
+                ast::TopLevelDecl::Iterator(it) => {
+                    let is_variadic = it.params.iter().any(|p| p.is_variadic);
+                    let min_arity = it
+                        .params
+                        .iter()
+                        .filter(|p| p.default.is_none() && !p.is_variadic)
+                        .count();
+                    let params: Vec<TyKind> = it
+                        .params
+                        .iter()
+                        .map(|p| self.resolve_type(&p.type_ann))
+                        .collect();
+                    self.functions.insert(
+                        it.name.node.clone(),
+                        FuncSig {
+                            params,
+                            min_arity,
+                            is_variadic,
+                            return_ty: TyKind::Iterator,
+                            is_async: false,
+                        },
+                    );
+                }
+                ast::TopLevelDecl::Class(c) => {
+                    self.register_class(c, false, &top_level_env);
+                }
+                ast::TopLevelDecl::Structure(s) => {
+                    self.register_structure(s, &top_level_env);
+                }
+                ast::TopLevelDecl::VarDecl(v) => {
+                    let ty = if let Some(ref tr) = v.type_ann {
+                        Some(self.resolve_type(tr))
+                    } else if let Some(ref init) = v.init {
+                        self.infer_ast_expr_ty(init, &top_level_env, None, None)
+                    } else {
+                        None
+                    };
+                    if let Some(ty) = ty {
+                        top_level_env.insert(v.name.node.clone(), ty);
+                    }
+                }
+                ast::TopLevelDecl::Function(f) => {
+                    let mut param_env = top_level_env.clone();
+                    let is_variadic = f.params.iter().any(|p| p.is_variadic);
+                    let min_arity = f
+                        .params
+                        .iter()
+                        .filter(|p| p.default.is_none() && !p.is_variadic)
+                        .count();
+                    let params: Vec<TyKind> = f
+                        .params
+                        .iter()
+                        .map(|p| {
+                            let ty = self.resolve_type(&p.type_ann);
+                            param_env.insert(p.name.node.clone(), ty.clone());
+                            ty
+                        })
+                        .collect();
+                    let return_ty = if let Some(ref t) = f.return_type {
+                        self.resolve_type(t)
+                    } else {
+                        self.infer_block_return_ty_pass1(&f.body, &mut param_env, None)
+                            .unwrap_or(TyKind::Void)
+                    };
+                    self.functions.insert(
+                        f.name.node.clone(),
+                        FuncSig {
+                            params,
+                            min_arity,
+                            is_variadic,
+                            return_ty,
+                            is_async: f.is_async,
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        // Pass 1c: refine inferred return types for functions/methods that forward-called
+        // functions declared later in the file.
+        for decl in &program.decls {
+            match decl {
+                ast::TopLevelDecl::Function(f) if f.return_type.is_none() => {
+                    let mut param_env = top_level_env.clone();
+                    for p in &f.params {
+                        let ty = self.resolve_type(&p.type_ann);
+                        param_env.insert(p.name.node.clone(), ty);
+                    }
+                    if let Some(inferred) =
+                        self.infer_block_return_ty_pass1(&f.body, &mut param_env, None)
+                    {
+                        if let Some(sig) = self.functions.get_mut(&f.name.node) {
+                            sig.return_ty = inferred;
+                        }
+                    }
+                }
+                ast::TopLevelDecl::Class(c) => {
+                    self.refine_class_method_returns_pass1(
+                        &c.name.node,
+                        &c.members,
+                        &top_level_env,
+                    );
+                }
+                ast::TopLevelDecl::Structure(s) => {
+                    let as_class_members: Vec<ast::ClassMember> = s
+                        .members
+                        .iter()
+                        .cloned()
+                        .map(|m| match m {
+                            ast::StructureMember::Field(f) => ast::ClassMember::Field(f),
+                            ast::StructureMember::Method(f) => ast::ClassMember::Method(f),
+                        })
+                        .collect();
+                    self.refine_class_method_returns_pass1(
+                        &s.name.node,
+                        &as_class_members,
+                        &top_level_env,
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        // Pass 2: lower declarations and statements
+        let mut hir_functions = Vec::new();
+        let mut hir_classes = Vec::new();
+        let mut main_body = Vec::new();
+
+        // Prepend imported module init code (runs before current module's top-level)
+        main_body.extend(self.imported_init.drain(..));
+
+        for decl in &program.decls {
+            match decl {
+                ast::TopLevelDecl::Function(f) => {
+                    hir_functions.push(self.lower_function(f));
+                }
+                ast::TopLevelDecl::Iterator(it) => {
+                    hir_functions.push(self.lower_iterator(it));
+                }
+                ast::TopLevelDecl::Class(c) => {
+                    let hir_class = self.lower_class(c, false);
+                    for m in &hir_class.methods {
+                        hir_functions.push(m.clone());
+                    }
+                    for m in &hir_class.static_methods {
+                        hir_functions.push(m.clone());
+                    }
+                    if let Some(ref init) = hir_class.init_method {
+                        hir_functions.push(init.clone());
+                    }
+                    hir_classes.push(hir_class);
+                }
+                ast::TopLevelDecl::Structure(s) => {
+                    let hir_class = self.lower_structure(s);
+                    for m in &hir_class.methods {
+                        hir_functions.push(m.clone());
+                    }
+                    for m in &hir_class.static_methods {
+                        hir_functions.push(m.clone());
+                    }
+                    if let Some(ref init) = hir_class.init_method {
+                        hir_functions.push(init.clone());
+                    }
+                    hir_classes.push(hir_class);
+                }
+                ast::TopLevelDecl::VarDecl(v) => {
+                    main_body.push(self.lower_var_decl(v));
+                }
+                ast::TopLevelDecl::Stmt(s) => {
+                    main_body.extend(self.lower_stmt(s));
+                }
+                _ => {}
+            }
+        }
+
+        // Assemble functions: imported functions -> current module functions -> lifted closures
+        let mut all_functions = std::mem::take(&mut self.imported_functions);
+        all_functions.extend(hir_functions);
+        all_functions.append(&mut self.pending_closures);
+
+        let mut all_classes = std::mem::take(&mut self.imported_classes);
+        all_classes.extend(hir_classes);
+
+        if self.diagnostics.has_errors() {
+            return Err(());
+        }
+
+        Ok(HirModule {
+            functions: all_functions,
+            main_body,
+            classes: all_classes,
+            externs: std::mem::take(&mut self.externs),
+            enums: std::mem::take(&mut self.enums),
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // Cross-module scope & symbol API (used by sibling hir/ submodules)
+    // -----------------------------------------------------------------------
+
+    pub(super) fn push_scope(&mut self) {
+        self.scopes.push(HashMap::new());
+    }
+
+    pub(super) fn pop_scope(&mut self) {
+        if let Some(popped) = self.scopes.pop() {
+            for name in popped.keys() {
+                self.narrowed_non_null.remove(name);
+            }
+        }
+    }
+
+    pub(super) fn define_var(&mut self, name: &str, ty: TyKind) {
+        self.define_var_with_const(name, ty, false);
+    }
+
+    pub(super) fn define_var_with_const(&mut self, name: &str, ty: TyKind, is_const: bool) {
+        self.narrowed_non_null.remove(name);
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name.to_string(), VarInfo { ty, is_const });
+        }
+    }
+
+    pub(super) fn lookup_var(&self, name: &str) -> Option<TyKind> {
+        let info = self.lookup_declared_var(name)?;
+        if self.narrowed_non_null.contains(name) {
+            Some(info.ty.non_null().clone())
+        } else {
+            Some(info.ty)
+        }
+    }
+
+    pub(super) fn lookup_declared_var(&self, name: &str) -> Option<VarInfo> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(info) = scope.get(name) {
+                return Some(info.clone());
+            }
+        }
+        None
+    }
+
+    // -----------------------------------------------------------------------
+    // Structured type resolution
+    // -----------------------------------------------------------------------
+
+    pub(super) fn resolve_type(&mut self, type_ref: &ast::TypeRef) -> TyKind {
+        if type_ref.segments.is_empty()
+            || type_ref.segments.iter().any(|s| s.node.is_empty())
+        {
+            // Synthetic error-recovery TypeRef produced after a parser diagnostic.
+            return TyKind::Any;
+        }
+
+        let path: Vec<&str> = type_ref.segments.iter().map(|s| s.node.as_str()).collect();
+        let display_name = path.join(".");
+
+        if path.as_slice() != ["list"] && !type_ref.type_args.is_empty() {
+            for arg in &type_ref.type_args {
+                let _ = self.resolve_type(arg);
+            }
+            self.emit_unique_error(
+                type_ref.span,
+                format!("type '{}' does not accept type arguments", display_name),
+            );
+        }
+
+        let base_ty = match path.as_slice() {
+            ["Number", "int8" | "int16" | "int32" | "int64"] => TyKind::Int64,
+            ["Number", "uint8" | "uint16" | "uint32" | "uint64"] => TyKind::Int64,
+            ["Number", "float16" | "float32" | "float64"] => TyKind::Float64,
+            ["Number", "decimal128" | "decimal256"] => TyKind::Float64,
+            ["Const", "bool"] => TyKind::Bool,
+            ["Character", "string" | "document"] => TyKind::String,
+            ["Character", "char"] => TyKind::Int64,
+            ["Const" | "Number" | "Character" | "Dataset" | "Extended" | "Exception", "none"] => {
+                TyKind::None
+            }
+            ["Dataset", "list"] => TyKind::untyped_list(),
+            ["Dataset", "tuple"] => TyKind::Tuple,
+            ["Dataset", "dict"] => TyKind::Dict,
+            ["Dataset", "vector"] => TyKind::Vector,
+            ["Dataset", "tensor"] => TyKind::Tensor,
+            ["Extended", "Function"] => TyKind::Closure,
+            ["Extended", "Iterator"] => TyKind::Iterator,
+            ["Extended", "Class"] => TyKind::Object,
+            ["Extended", "Structure"] => TyKind::Object,
+            ["Extended", "AsyncTask" | "Task"] => TyKind::Task,
+            ["Extended", "PyObject"] => TyKind::PyObject,
+            ["Extended", "Tensor"] => TyKind::Tensor,
+            ["Extended", "Parameter"] => TyKind::Tensor,
+            ["Extended", "Module"] => TyKind::untyped_list(),
+            ["Exception", _] => TyKind::Exception,
+            [name] => match *name {
+                "int" | "i64" | "i32" | "i16" | "i8" | "u64" | "u32" | "u16" | "u8" => {
+                    TyKind::Int64
+                }
+                "float" | "f64" | "f32" => TyKind::Float64,
+                "bool" => TyKind::Bool,
+                "str" | "string" => TyKind::String,
+                "list" => {
+                    if type_ref.type_args.is_empty() {
+                        TyKind::untyped_list()
+                    } else if type_ref.type_args.len() == 1 {
+                        let elem_ty = self.resolve_type(&type_ref.type_args[0]);
+                        TyKind::list_of(elem_ty)
+                    } else {
+                        for arg in &type_ref.type_args {
+                            let _ = self.resolve_type(arg);
+                        }
+                        self.emit_unique_error(
+                            type_ref.span,
+                            "list[...] expects exactly 1 type argument".to_string(),
+                        );
+                        TyKind::untyped_list()
+                    }
+                }
+                "vec" | "vector" => TyKind::Vector,
+                "dict" => TyKind::Dict,
+                "tuple" => TyKind::Tuple,
+                "tensor" => TyKind::Tensor,
+                "none" => TyKind::None,
+                _ if self.enums.contains_key(*name) => TyKind::Int64,
+                _ if self.classes.contains_key(*name) => TyKind::Class((*name).to_string()),
+                _ => {
+                    self.emit_unique_error(
+                        type_ref.span,
+                        format!("unknown type '{}'", display_name),
+                    );
+                    TyKind::Any
+                }
+            },
+            _ => {
+                self.emit_unique_error(
+                    type_ref.span,
+                    format!("unknown type '{}'", display_name),
+                );
+                TyKind::Any
+            }
+        };
+
+        if type_ref.nullable {
+            TyKind::nullable(base_ty)
+        } else {
+            base_ty
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Extern, Enum, Class, and Structure registration (Pass 1)
+    // -----------------------------------------------------------------------
+
+    fn emit_unique_error(&mut self, span: Span, message: String) {
+        let exists = self
+            .diagnostics
+            .diagnostics
+            .iter()
+            .any(|d| d.span == span && d.message == message);
+        if !exists {
+            self.diagnostics.error(span, message);
+        }
+    }
+
+    fn register_extern(&mut self, e: &ast::ExternDecl) {
+        if e.abi.node != "C" {
+            self.diagnostics.error(
+                e.abi.span,
+                format!(
+                    "extern ABI '{}' is not supported in v1 — only \"C\" is allowed",
+                    e.abi.node
+                ),
+            );
+            return;
+        }
+
+        let mut param_tys: Vec<TyKind> = Vec::new();
+        for p in &e.params {
+            let ty = self.resolve_type(&p.type_ann);
+            if ty != TyKind::Any && !Self::is_extern_legal_ty(&ty) {
+                self.diagnostics.error(
+                    p.span,
+                    format!(
+                        "type '{}' is not supported across extern boundary in v1 (param '{}')",
+                        ty, p.name.node
+                    ),
+                );
+            }
+            param_tys.push(ty);
+        }
+
+        let return_ty = e
+            .return_type
+            .as_ref()
+            .map(|t| self.resolve_type(t))
+            .unwrap_or(TyKind::Void);
+        if return_ty != TyKind::Void
+            && return_ty != TyKind::Any
+            && !Self::is_extern_legal_ty(&return_ty)
+        {
+            let span = e
+                .return_type
+                .as_ref()
+                .map(|t| t.span)
+                .unwrap_or(e.span);
+            self.diagnostics.error(
+                span,
+                format!(
+                    "return type '{}' is not supported across extern boundary in v1 (function '{}')",
+                    return_ty, e.name.node
+                ),
+            );
+        }
+
+        let is_variadic = e.params.iter().any(|p| p.is_variadic);
+        let min_arity = e
+            .params
+            .iter()
+            .filter(|p| p.default.is_none() && !p.is_variadic)
+            .count();
+
+        self.functions.insert(
+            e.name.node.clone(),
+            FuncSig {
+                params: param_tys.clone(),
+                min_arity,
+                is_variadic,
+                return_ty: return_ty.clone(),
+                is_async: false,
+            },
+        );
+        self.extern_names.insert(e.name.node.clone());
+        self.externs.push(HirExternFunction {
+            name: e.name.node.clone(),
+            params: param_tys,
+            return_ty,
+        });
+    }
+
+    fn is_extern_legal_ty(ty: &TyKind) -> bool {
+        matches!(
+            ty,
+            TyKind::Int64 | TyKind::Float64 | TyKind::Bool | TyKind::String
+        )
+    }
+
+    fn register_enum(&mut self, e: &ast::EnumDecl) {
+        let mut variants = HashMap::new();
+        let mut next_discriminant: i64 = 0;
+
+        for variant in &e.variants {
+            if !variant.fields.is_empty() {
+                self.diagnostics.error(
+                    variant.span,
+                    "enum payload variants are not supported yet (scheduled for Phase 4)"
+                        .to_string(),
+                );
+            }
+            let disc = if let Some(ref disc_expr) = variant.discriminant {
+                match self.eval_enum_discriminant(disc_expr) {
+                    Some(val) => val,
+                    None => {
+                        self.diagnostics.error(
+                            disc_expr.span,
+                            format!(
+                                "enum discriminant for '{}.{}' must be an integer literal",
+                                e.name.node, variant.name.node
+                            ),
+                        );
+                        next_discriminant
+                    }
+                }
+            } else {
+                next_discriminant
+            };
+            next_discriminant = disc.wrapping_add(1);
+            if variants.insert(variant.name.node.clone(), disc).is_some() {
+                self.diagnostics.error(
+                    variant.span,
+                    format!(
+                        "duplicate variant '{}' in enum '{}'",
+                        variant.name.node, e.name.node
+                    ),
+                );
+            }
+        }
+
+        self.enums.insert(e.name.node.clone(), variants);
+    }
+
+    fn eval_enum_discriminant(&self, expr: &ast::Expr) -> Option<i64> {
+        match &expr.node {
+            ast::ExprKind::IntLiteral(s) => Some(self.parse_int(s)),
+            ast::ExprKind::UnaryOp {
+                op: ast::UnaryOp::Neg,
+                operand,
+            } => self
+                .eval_enum_discriminant(operand)
+                .map(|v| v.wrapping_neg()),
+            ast::ExprKind::Grouped(inner) => self.eval_enum_discriminant(inner),
+            _ => None,
+        }
+    }
+
+    fn pre_register_class_name(&mut self, name: &str, is_structure: bool) {
+        if self.classes.contains_key(name) {
+            return;
+        }
+        let class_id = self.next_class_id;
+        self.next_class_id += 1;
+        self.classes.insert(
+            name.to_string(),
+            ClassInfo {
+                class_id,
+                is_structure,
+                fields: Vec::new(),
+                field_defaults_ast: Vec::new(),
+                field_defaults_hir: Vec::new(),
+                methods: HashMap::new(),
+                static_methods: HashMap::new(),
+                has_init: false,
+                private_fields: Vec::new(),
+                private_methods: Vec::new(),
+                const_fields: Vec::new(),
+            },
+        );
+    }
+
+    fn register_class(
+        &mut self,
+        c: &ast::ClassDecl,
+        is_structure: bool,
+        top_level_env: &HashMap<String, TyKind>,
+    ) {
+        let class_id = self
+            .classes
+            .get(&c.name.node)
+            .map(|info| info.class_id)
+            .unwrap_or_else(|| {
+                let id = self.next_class_id;
+                self.next_class_id += 1;
+                id
+            });
+
+        let has_init_decl = c.members.iter().any(|member| {
+            matches!(member, ast::ClassMember::Method(m) if m.name.node == "_init")
+        });
+
+        let mut fields = Vec::new();
+        let mut field_defaults_ast = Vec::new();
+        let mut known_fields = HashMap::new();
+        let mut private_fields = Vec::new();
+        let mut const_fields = Vec::new();
+        let mut field_idx = 0;
+
+        for member in &c.members {
+            if let ast::ClassMember::Field(f) = member {
+                let ty =
+                    self.resolve_or_infer_field_type(&c.name.node, f, &known_fields, top_level_env);
+                known_fields.insert(f.name.node.clone(), ty.clone());
+                let is_private =
+                    !is_structure && f.annotations.iter().any(|a| a.name.node == "private");
+                if is_private {
+                    private_fields.push(f.name.node.clone());
+                }
+                if !f.mutable {
+                    const_fields.push(f.name.node.clone());
+                }
+                fields.push((f.name.node.clone(), ty, field_idx));
+                field_defaults_ast.push(f.default.clone());
+                field_idx += 1;
+            }
+        }
+
+        // Publish fields first so method return-type inference can resolve `self.<field>`.
+        self.classes.insert(
+            c.name.node.clone(),
+            ClassInfo {
+                class_id,
+                is_structure,
+                fields: fields.clone(),
+                field_defaults_ast: field_defaults_ast.clone(),
+                field_defaults_hir: Vec::new(),
+                methods: HashMap::new(),
+                static_methods: HashMap::new(),
+                has_init: has_init_decl,
+                private_fields: private_fields.clone(),
+                private_methods: Vec::new(),
+                const_fields: const_fields.clone(),
+            },
+        );
+
+        let mut methods = HashMap::new();
+        let mut static_methods = HashMap::new();
+        let mut has_init = false;
+        let mut private_methods = Vec::new();
+
+        for member in &c.members {
+            if let ast::ClassMember::Method(m) = member {
+                let is_static = m.annotations.iter().any(|a| a.name.node == "static");
+                let is_private = m.annotations.iter().any(|a| a.name.node == "private");
+                let mangled = format!("{}_{}", c.name.node, m.name.node);
+                if m.name.node == "_init" {
+                    has_init = true;
+                }
+                if is_private {
+                    private_methods.push(m.name.node.clone());
+                }
+
+                let is_variadic = m.params.iter().any(|p| p.is_variadic);
+                let user_min_arity = m
+                    .params
+                    .iter()
+                    .filter(|p| p.default.is_none() && !p.is_variadic)
+                    .count();
+
+                let mut param_env = top_level_env.clone();
+                let (params, min_arity): (Vec<TyKind>, usize) = if is_static {
+                    let ps = m
+                        .params
+                        .iter()
+                        .map(|p| {
+                            let ty = self.resolve_type(&p.type_ann);
+                            param_env.insert(p.name.node.clone(), ty.clone());
+                            ty
+                        })
+                        .collect();
+                    (ps, user_min_arity)
+                } else {
+                    let self_ty = TyKind::Class(c.name.node.clone());
+                    param_env.insert("self".to_string(), self_ty.clone());
+                    let mut ps = vec![self_ty];
+                    for p in &m.params {
+                        let ty = self.resolve_type(&p.type_ann);
+                        param_env.insert(p.name.node.clone(), ty.clone());
+                        ps.push(ty);
+                    }
+                    (ps, 1 + user_min_arity)
+                };
+
+                let ret_ty = if m.name.node == "_init" {
+                    TyKind::Void
+                } else if let Some(ref t) = m.return_type {
+                    self.resolve_type(t)
+                } else {
+                    let owner = if is_static {
+                        None
+                    } else {
+                        Some(c.name.node.as_str())
+                    };
+                    self.infer_block_return_ty_pass1(&m.body, &mut param_env, owner)
+                        .unwrap_or(TyKind::Void)
+                };
+
+                if is_static {
+                    static_methods.insert(m.name.node.clone(), ret_ty.clone());
+                } else {
+                    methods.insert(m.name.node.clone(), ret_ty.clone());
+                }
+                self.functions.insert(
+                    mangled,
+                    FuncSig {
+                        params,
+                        min_arity,
+                        is_variadic,
+                        return_ty: ret_ty,
+                        is_async: m.is_async,
+                    },
+                );
+            }
+        }
+
+        self.classes.insert(
+            c.name.node.clone(),
+            ClassInfo {
+                class_id,
+                is_structure,
+                fields,
+                field_defaults_ast,
+                field_defaults_hir: Vec::new(),
+                methods,
+                static_methods,
+                has_init,
+                private_fields,
+                private_methods,
+                const_fields,
+            },
+        );
+    }
+
+    fn register_structure(
+        &mut self,
+        s: &ast::StructureDecl,
+        top_level_env: &HashMap<String, TyKind>,
+    ) {
+        let members: Vec<ast::ClassMember> = s
+            .members
+            .iter()
+            .cloned()
+            .map(|m| match m {
+                ast::StructureMember::Field(f) => ast::ClassMember::Field(f),
+                ast::StructureMember::Method(f) => ast::ClassMember::Method(f),
+            })
+            .collect();
+        let synthetic = ast::ClassDecl {
+            annotations: s.annotations.clone(),
+            name: s.name.clone(),
+            members,
+            span: s.span,
+        };
+        self.register_class(&synthetic, true, top_level_env);
+    }
+
+    fn refine_class_method_returns_pass1(
+        &mut self,
+        class_name: &str,
+        members: &[ast::ClassMember],
+        top_level_env: &HashMap<String, TyKind>,
+    ) {
+        for member in members {
+            let ast::ClassMember::Method(m) = member else {
+                continue;
+            };
+            if m.name.node == "_init" || m.return_type.is_some() {
+                continue;
+            }
+            let is_static = m.annotations.iter().any(|a| a.name.node == "static");
+            let mangled = format!("{}_{}", class_name, m.name.node);
+            let mut param_env = top_level_env.clone();
+            if !is_static {
+                param_env.insert("self".to_string(), TyKind::Class(class_name.to_string()));
+            }
+            for p in &m.params {
+                let ty = self.resolve_type(&p.type_ann);
+                param_env.insert(p.name.node.clone(), ty);
+            }
+            let owner = if is_static { None } else { Some(class_name) };
+            if let Some(inferred) =
+                self.infer_block_return_ty_pass1(&m.body, &mut param_env, owner)
+            {
+                if let Some(sig) = self.functions.get_mut(&mangled) {
+                    sig.return_ty = inferred.clone();
+                }
+                if let Some(cls_info) = self.classes.get_mut(class_name) {
+                    if is_static {
+                        cls_info
+                            .static_methods
+                            .insert(m.name.node.clone(), inferred);
+                    } else {
+                        cls_info.methods.insert(m.name.node.clone(), inferred);
+                    }
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Class, Structure, Method, Function, and Iterator lowering (Pass 2)
+    // -----------------------------------------------------------------------
+
+    fn lower_class(&mut self, c: &ast::ClassDecl, is_structure: bool) -> HirClass {
+        let info = self.classes.get(&c.name.node).unwrap().clone();
+        let mut fields = Vec::new();
+        let mut field_defaults_hir = Vec::new();
+        let mut methods = Vec::new();
+        let mut static_methods = Vec::new();
+        let mut init_method = None;
+
+        let prev_class = self.current_class.replace(c.name.node.clone());
+
+        for member in &c.members {
+            match member {
+                ast::ClassMember::Field(f) => {
+                    let idx = fields.len();
+                    let ty = info
+                        .fields
+                        .get(idx)
+                        .map(|(_, t, _)| t.clone())
+                        .unwrap_or_else(|| {
+                            f.type_ann
+                                .as_ref()
+                                .map(|tr| self.resolve_type(tr))
+                                .unwrap_or(TyKind::Int64)
+                        });
+                    let is_private =
+                        !is_structure && f.annotations.iter().any(|a| a.name.node == "private");
+                    let is_const = !f.mutable;
+                    let default = f.default.as_ref().map(|def_expr| {
+                        let lowered = self.lower_expr_with_expected(def_expr, Some(&ty));
+                        match self.coerce_expr_to(lowered.clone(), &ty) {
+                            Some(coerced) => coerced,
+                            None => {
+                                self.diagnostics.error(
+                                    def_expr.span,
+                                    format!(
+                                        "default value for field '{}.{}' has incompatible type: expected '{}', found '{}'",
+                                        c.name.node,
+                                        f.name.node,
+                                        ty,
+                                        lowered.ty()
+                                    ),
+                                );
+                                lowered
+                            }
+                        }
+                    });
+                    field_defaults_hir.push(default.clone());
+                    fields.push(HirField {
+                        name: f.name.node.clone(),
+                        ty,
+                        index: idx,
+                        default,
+                        is_private,
+                        is_const,
+                    });
+                }
+                ast::ClassMember::Method(m) => {
+                    let is_static = m.annotations.iter().any(|a| a.name.node == "static");
+                    let mangled = format!("{}_{}", c.name.node, m.name.node);
+
+                    if m.name.node == "_init" {
+                        if is_static {
+                            self.diagnostics.error(
+                                m.name.span,
+                                format!("constructor '_init' of '{}' cannot be '@static'", c.name.node),
+                            );
+                        }
+                        let func = self.lower_method(m, &c.name.node, false);
+                        init_method = Some(HirFunction {
+                            name: mangled,
+                            ..func
+                        });
+                    } else if is_static {
+                        let func = self.lower_method(m, &c.name.node, true);
+                        static_methods.push(HirFunction {
+                            name: mangled,
+                            ..func
+                        });
+                    } else {
+                        let func = self.lower_method(m, &c.name.node, false);
+                        methods.push(HirFunction {
+                            name: mangled,
+                            ..func
+                        });
+                    }
+                }
+            }
+        }
+
+        if let Some(cls_info) = self.classes.get_mut(&c.name.node) {
+            cls_info.field_defaults_hir = field_defaults_hir;
+        }
+
+        self.current_class = prev_class;
+
+        HirClass {
+            name: c.name.node.clone(),
+            class_id: info.class_id,
+            is_structure,
+            fields,
+            methods,
+            static_methods,
+            init_method,
+            private_methods: info.private_methods,
+        }
+    }
+
+    fn lower_structure(&mut self, s: &ast::StructureDecl) -> HirClass {
+        let members: Vec<ast::ClassMember> = s
+            .members
+            .iter()
+            .cloned()
+            .map(|m| match m {
+                ast::StructureMember::Field(f) => ast::ClassMember::Field(f),
+                ast::StructureMember::Method(f) => ast::ClassMember::Method(f),
+            })
+            .collect();
+        let synthetic = ast::ClassDecl {
+            annotations: s.annotations.clone(),
+            name: s.name.clone(),
+            members,
+            span: s.span,
+        };
+        self.lower_class(&synthetic, true)
+    }
+
+    fn lower_method(
+        &mut self,
+        m: &ast::FunctionDecl,
+        class_name: &str,
+        is_static: bool,
+    ) -> HirFunction {
+        let saved_narrowed = std::mem::take(&mut self.narrowed_non_null);
+        self.push_scope();
+
+        let mut params = Vec::new();
+        if !is_static {
+            let self_ty = TyKind::Class(class_name.to_string());
+            self.define_var_with_const("self", self_ty.clone(), true);
+            params.push(HirParam {
+                name: "self".to_string(),
+                ty: self_ty,
+            });
+        }
+        for p in &m.params {
+            let ty = self.resolve_type(&p.type_ann);
+            self.define_var(&p.name.node, ty.clone());
+            params.push(HirParam {
+                name: p.name.node.clone(),
+                ty,
+            });
+        }
+
+        let explicit_return_ty = if m.name.node == "_init" {
+            Some(TyKind::Void)
+        } else {
+            m.return_type.as_ref().map(|t| self.resolve_type(t))
+        };
+
+        if explicit_return_ty.is_none() {
+            self.check_unannotated_recursion(
+                &m.body,
+                &m.name.node,
+                if is_static { None } else { Some(class_name) },
+            );
+        }
+
+        let old_class = self.current_class.replace(class_name.to_string());
+        let old_in_init = self.in_init_of_class.clone();
+        self.in_init_of_class = if !is_static && m.name.node == "_init" {
+            Some(class_name.to_string())
+        } else {
+            None
+        };
+        let prev_return_ty = self.current_return_ty.clone();
+        self.current_return_ty = explicit_return_ty.clone();
+        let prev_async = self.current_async;
+        self.current_async = m.is_async;
+
+        let mut body = self.lower_block(&m.body);
+
+        self.current_async = prev_async;
+        self.current_return_ty = prev_return_ty;
+        self.in_init_of_class = old_in_init;
+        self.current_class = old_class;
+
+        let mangled = format!("{}_{}", class_name, m.name.node);
+        let return_ty = match explicit_return_ty {
+            Some(ty) => {
+                self.check_explicit_return_coverage(&m.body, &ty, m.name.span, &m.name.node);
+                ty
+            }
+            None => {
+                let inferred =
+                    self.validate_and_infer_unannotated_returns(&m.body, &mut body, &m.name.node);
+                if let Some(sig) = self.functions.get_mut(&mangled) {
+                    sig.return_ty = inferred.clone();
+                }
+                if let Some(cls_info) = self.classes.get_mut(class_name) {
+                    if is_static {
+                        cls_info
+                            .static_methods
+                            .insert(m.name.node.clone(), inferred.clone());
+                    } else {
+                        cls_info
+                            .methods
+                            .insert(m.name.node.clone(), inferred.clone());
+                    }
+                }
+                inferred
+            }
+        };
+
+        self.pop_scope();
+        self.narrowed_non_null = saved_narrowed;
+
+        HirFunction {
+            name: m.name.node.clone(),
+            params,
+            return_ty,
+            body,
+            is_closure_body: false,
+            captures: Vec::new(),
+            is_async: m.is_async,
+        }
+    }
+
+    fn lower_function(&mut self, f: &ast::FunctionDecl) -> HirFunction {
+        let saved_narrowed = std::mem::take(&mut self.narrowed_non_null);
+        let prev_class = self.current_class.take();
+        let prev_in_init = self.in_init_of_class.take();
+        self.push_scope();
+
+        let mut params = Vec::new();
+        for p in &f.params {
+            let ty = self.resolve_type(&p.type_ann);
+            self.define_var(&p.name.node, ty.clone());
+            params.push(HirParam {
+                name: p.name.node.clone(),
+                ty,
+            });
+        }
+
+        let explicit_return_ty = f.return_type.as_ref().map(|t| self.resolve_type(t));
+        if explicit_return_ty.is_none() {
+            self.check_unannotated_recursion(&f.body, &f.name.node, None);
+        }
+
+        let prev_return_ty = self.current_return_ty.clone();
+        self.current_return_ty = explicit_return_ty.clone();
+        let prev_async = self.current_async;
+        self.current_async = f.is_async;
+
+        let mut body = self.lower_block(&f.body);
+
+        self.current_async = prev_async;
+        self.current_return_ty = prev_return_ty;
+
+        let return_ty = match explicit_return_ty {
+            Some(ty) => {
+                self.check_explicit_return_coverage(&f.body, &ty, f.name.span, &f.name.node);
+                ty
+            }
+            None => {
+                let inferred =
+                    self.validate_and_infer_unannotated_returns(&f.body, &mut body, &f.name.node);
+                if let Some(sig) = self.functions.get_mut(&f.name.node) {
+                    sig.return_ty = inferred.clone();
+                }
+                inferred
+            }
+        };
+
+        self.pop_scope();
+        self.in_init_of_class = prev_in_init;
+        self.current_class = prev_class;
+        self.narrowed_non_null = saved_narrowed;
+
+        HirFunction {
+            name: f.name.node.clone(),
+            params,
+            return_ty,
+            body,
+            is_closure_body: false,
+            captures: Vec::new(),
+            is_async: f.is_async,
+        }
+    }
+
+    fn lower_iterator(&mut self, it: &ast::IteratorDecl) -> HirFunction {
+        let saved_narrowed = std::mem::take(&mut self.narrowed_non_null);
+        let prev_class = self.current_class.take();
+        let prev_in_init = self.in_init_of_class.take();
+        let prev_return_ty = self.current_return_ty.replace(TyKind::Void);
+        self.push_scope();
+
+        let mut params = Vec::new();
+        for p in &it.params {
+            let ty = self.resolve_type(&p.type_ann);
+            self.define_var(&p.name.node, ty.clone());
+            params.push(HirParam {
+                name: p.name.node.clone(),
+                ty,
+            });
+        }
+
+        if let Some(ref ret_ann) = it.return_type {
+            let resolved = self.resolve_type(ret_ann);
+            if resolved != TyKind::Iterator && resolved != TyKind::Any {
+                self.diagnostics.error(
+                    ret_ann.span,
+                    format!(
+                        "iterator '{}' return type must be 'Extended.Iterator', found '{}'",
+                        it.name.node, resolved
+                    ),
+                );
+            }
+        }
+
+        let inner_body = self.lower_block(&it.body);
+        self.pop_scope();
+        self.current_return_ty = prev_return_ty;
+        self.in_init_of_class = prev_in_init;
+        self.current_class = prev_class;
+        self.narrowed_non_null = saved_narrowed;
+
+        let mut body = Vec::new();
+        body.push(HirStmt::Expr(HirExpr::Call {
+            func: "__iter_begin".to_string(),
+            args: vec![],
+            ty: TyKind::Void,
+        }));
+        body.extend(inner_body);
+        body.push(HirStmt::Return(Some(HirExpr::Call {
+            func: "__iter_end".to_string(),
+            args: vec![],
+            ty: TyKind::Iterator,
+        })));
+
+        HirFunction {
+            name: it.name.node.clone(),
+            params,
+            return_ty: TyKind::Iterator,
+            body,
+            is_closure_body: false,
+            captures: Vec::new(),
+            is_async: false,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Block and statement lowering
+    // -----------------------------------------------------------------------
+
+    pub(super) fn lower_block(&mut self, block: &ast::Block) -> Vec<HirStmt> {
+        let mut stmts = Vec::new();
+        for s in &block.stmts {
+            stmts.extend(self.lower_stmt(s));
+        }
+        stmts
+    }
+
+    fn lower_stmt(&mut self, stmt: &ast::Stmt) -> Vec<HirStmt> {
+        match stmt {
+            ast::Stmt::VarDecl(v) => vec![self.lower_var_decl(v)],
+            ast::Stmt::Assign(a) => self.lower_assign(a),
+            ast::Stmt::Expr(e) => vec![HirStmt::Expr(self.lower_expr(&e.expr))],
+            ast::Stmt::If(i) => vec![self.lower_if(i)],
+            ast::Stmt::While(w) => vec![self.lower_while(w)],
+            ast::Stmt::For(f) => vec![self.lower_for(f)],
+            ast::Stmt::Return(r) => vec![self.lower_return(r)],
+            ast::Stmt::Break(_) => vec![HirStmt::Break],
+            ast::Stmt::Continue(_) => vec![HirStmt::Continue],
+            ast::Stmt::Block(b) => {
+                self.push_scope();
+                let stmts = self.lower_block(b);
+                self.pop_scope();
+                stmts
+            }
+            ast::Stmt::Try(t) => vec![self.lower_try(t)],
+            ast::Stmt::Raise(r) => {
+                let expr = self.lower_expr(&r.expr);
+                let ty = expr.ty();
+                if !matches!(ty, TyKind::String | TyKind::Exception | TyKind::Any) {
+                    self.diagnostics.error(
+                        r.expr.span,
+                        format!("'raise' expects a string or exception message, found '{}'", ty),
+                    );
+                }
+                vec![HirStmt::Raise { expr }]
+            }
+            ast::Stmt::Giveup(g) => {
+                let expr = self.lower_expr(&g.expr);
+                let ty = expr.ty();
+                if !matches!(ty, TyKind::String | TyKind::Exception | TyKind::Any) {
+                    self.diagnostics.error(
+                        g.expr.span,
+                        format!("'giveup' expects a string or exception message, found '{}'", ty),
+                    );
+                }
+                vec![HirStmt::Giveup { expr }]
+            }
+            ast::Stmt::Yield(y) => {
+                let expr = self.lower_expr(&y.expr);
+                let expr_ty = expr.ty();
+                vec![HirStmt::Yield { expr, expr_ty }]
+            }
+        }
+    }
+
+    fn lower_return(&mut self, r: &ast::ReturnStmt) -> HirStmt {
+        let expected_ret = self.current_return_ty.clone();
+        match (&r.value, expected_ret) {
+            (None, Some(TyKind::Void)) | (None, None) => HirStmt::Return(None),
+            (None, Some(TyKind::None)) => HirStmt::Return(Some(HirExpr::NoneLit)),
+            (None, Some(expected)) => {
+                self.diagnostics.error(
+                    r.span,
+                    format!(
+                        "expected return value of type '{}', found bare 'return'",
+                        expected
+                    ),
+                );
+                HirStmt::Return(None)
+            }
+            (Some(val_expr), Some(TyKind::Void)) => {
+                let _ = self.lower_expr_allow_await_with_expected(val_expr, None);
+                self.diagnostics.error(
+                    val_expr.span,
+                    "void function cannot return a value".to_string(),
+                );
+                HirStmt::Return(None)
+            }
+            (Some(val_expr), Some(expected)) => {
+                let lowered =
+                    self.lower_expr_allow_await_with_expected(val_expr, Some(&expected));
+                match self.coerce_expr_to(lowered.clone(), &expected) {
+                    Some(coerced) => HirStmt::Return(Some(coerced)),
+                    None => {
+                        self.diagnostics.error(
+                            val_expr.span,
+                            format!(
+                                "return type mismatch: expected '{}', found '{}'",
+                                expected,
+                                lowered.ty()
+                            ),
+                        );
+                        HirStmt::Return(Some(lowered))
+                    }
+                }
+            }
+            (Some(val_expr), None) => {
+                let lowered = self.lower_expr_allow_await_with_expected(val_expr, None);
+                if lowered.ty() == TyKind::Void {
+                    self.diagnostics.error(
+                        val_expr.span,
+                        "cannot return a void expression".to_string(),
+                    );
+                }
+                HirStmt::Return(Some(lowered))
+            }
+        }
+    }
+
+    fn lower_var_decl(&mut self, v: &ast::VarDeclStmt) -> HirStmt {
+        let is_const = v.prefix == ast::VarPrefix::Const;
+        if is_const && v.init.is_none() {
+            self.diagnostics.error(
+                v.span,
+                format!("const variable '{}' must have an initializer", v.name.node),
+            );
+        } else if !is_const && v.type_ann.is_none() && v.init.is_none() {
+            self.diagnostics.error(
+                v.span,
+                format!(
+                    "variable '{}' requires a type annotation or initializer",
+                    v.name.node
+                ),
+            );
+        }
+
+        let annotated_ty = v.type_ann.as_ref().map(|tr| self.resolve_type(tr));
+        if let (Some(ref tr), Some(TyKind::Void)) = (&v.type_ann, &annotated_ty) {
+            self.diagnostics.error(
+                tr.span,
+                format!("variable '{}' cannot have void type", v.name.node),
+            );
+        }
+
+        let lowered_init = v
+            .init
+            .as_ref()
+            .map(|e| self.lower_expr_allow_await_with_expected(e, annotated_ty.as_ref()));
+
+        let (ty, init) = match (annotated_ty, lowered_init) {
+            (Some(decl_ty), Some(init_expr)) => {
+                let coerced = match self.coerce_expr_to(init_expr.clone(), &decl_ty) {
+                    Some(c) => c,
+                    None => {
+                        if let Some(ref init_ast) = v.init {
+                            self.diagnostics.error(
+                                init_ast.span,
+                                format!(
+                                    "type mismatch in declaration of '{}': expected '{}', found '{}'",
+                                    v.name.node,
+                                    decl_ty,
+                                    init_expr.ty()
+                                ),
+                            );
+                        }
+                        init_expr
+                    }
+                };
+                (decl_ty, coerced)
+            }
+            (Some(decl_ty), None) => {
+                let default_init = Self::default_expr_for_type(&decl_ty);
+                (decl_ty, default_init)
+            }
+            (None, Some(init_expr)) => {
+                let inferred = init_expr.ty();
+                if matches!(init_expr, HirExpr::NoneLit) {
+                    self.diagnostics.error(
+                        v.span,
+                        format!(
+                            "cannot infer type for '{}' from 'none'; add an explicit nullable type annotation (e.g. ': T?')",
+                            v.name.node
+                        ),
+                    );
+                    (TyKind::Any, init_expr)
+                } else if inferred == TyKind::Void {
+                    if let Some(ref init_ast) = v.init {
+                        self.diagnostics.error(
+                            init_ast.span,
+                            format!(
+                                "cannot initialize variable '{}' with a void expression",
+                                v.name.node
+                            ),
+                        );
+                    }
+                    (TyKind::Any, HirExpr::NoneLit)
+                } else {
+                    (inferred, init_expr)
+                }
+            }
+            (None, None) => (TyKind::Any, HirExpr::NoneLit),
+        };
+
+        self.define_var_with_const(&v.name.node, ty.clone(), is_const);
+
+        HirStmt::Let {
+            name: v.name.node.clone(),
+            ty,
+            init,
+        }
+    }
+
+    fn default_expr_for_type(ty: &TyKind) -> HirExpr {
+        match ty {
+            TyKind::Int64 => HirExpr::IntLit(0),
+            TyKind::Float64 => HirExpr::FloatLit(0.0),
+            TyKind::Bool => HirExpr::BoolLit(false),
+            TyKind::String => HirExpr::StringLit(String::new()),
+            _ => HirExpr::NoneLit,
+        }
+    }
+
+    fn fresh_temp_name(&mut self, prefix: &str) -> String {
+        let id = self.temp_counter;
+        self.temp_counter += 1;
+        format!("__{}_{}", prefix, id)
+    }
+
+    fn is_innermost_local(&self, name: &str) -> bool {
+        let floor = self.closure_scope_floor.min(self.scopes.len());
+        self.scopes[floor..]
+            .iter()
+            .any(|scope| scope.contains_key(name))
+    }
+
+    fn find_capture(&self, name: &str) -> Option<(usize, TyKind)> {
+        if self.is_innermost_local(name) {
+            return None;
+        }
+        let captures = self.current_captures.as_ref()?;
+        let pos = captures.iter().position(|(n, _)| n == name)?;
+        Some((pos, captures[pos].1.clone()))
+    }
+
+    fn lower_assign(&mut self, a: &ast::AssignStmt) -> Vec<HirStmt> {
+        let Some(bin_op) = a.op else {
+            return match &a.target.node {
+                ast::ExprKind::Ident(name) => {
+                    if let Some((pos, cap_ty)) = self.find_capture(name) {
+                        if let Some(declared) = self.lookup_declared_var(name) {
+                            if declared.is_const {
+                                self.diagnostics.error(
+                                    a.span,
+                                    format!("cannot assign to const variable '{}'", name),
+                                );
+                            }
+                        }
+                        let raw_val =
+                            self.lower_expr_allow_await_with_expected(&a.value, Some(&cap_ty));
+                        let value = match self.coerce_expr_to(raw_val.clone(), &cap_ty) {
+                            Some(v) => v,
+                            None => {
+                                self.diagnostics.error(
+                                    a.value.span,
+                                    format!(
+                                        "type mismatch in assignment to '{}': expected '{}', found '{}'",
+                                        name,
+                                        cap_ty,
+                                        raw_val.ty()
+                                    ),
+                                );
+                                raw_val
+                            }
+                        };
+                        return vec![HirStmt::CaptureSet {
+                            idx: pos,
+                            value,
+                            ty: cap_ty,
+                        }];
+                    }
+
+                    let Some(declared) = self.lookup_declared_var(name) else {
+                        self.emit_undefined_var_diagnostic(name, a.target.span);
+                        let value = self.lower_expr_allow_await_with_expected(&a.value, None);
+                        return vec![HirStmt::Expr(value)];
+                    };
+
+                    if declared.is_const {
+                        self.diagnostics.error(
+                            a.span,
+                            format!("cannot assign to const variable '{}'", name),
+                        );
+                    }
+
+                    let raw_val =
+                        self.lower_expr_allow_await_with_expected(&a.value, Some(&declared.ty));
+                    let raw_ty = raw_val.ty();
+                    let value = match self.coerce_expr_to(raw_val.clone(), &declared.ty) {
+                        Some(v) => v,
+                        None => {
+                            self.diagnostics.error(
+                                a.value.span,
+                                format!(
+                                    "type mismatch in assignment to '{}': expected '{}', found '{}'",
+                                    name, declared.ty, raw_ty
+                                ),
+                            );
+                            raw_val
+                        }
+                    };
+
+                    if raw_ty.is_nullable() {
+                        self.narrowed_non_null.remove(name);
+                    } else if declared.ty.is_nullable() {
+                        self.narrowed_non_null.insert(name.clone());
+                    }
+
+                    vec![HirStmt::Assign {
+                        name: name.clone(),
+                        value,
+                    }]
+                }
+                ast::ExprKind::MemberAccess { object, field } => {
+                    let obj = self.lower_expr(object);
+                    if let Some((field_idx, field_ty)) =
+                        self.resolve_field_for_assign(&obj, field, a.target.span, a.span)
+                    {
+                        let raw_val =
+                            self.lower_expr_allow_await_with_expected(&a.value, Some(&field_ty));
+                        let value = match self.coerce_expr_to(raw_val.clone(), &field_ty) {
+                            Some(v) => v,
+                            None => {
+                                self.diagnostics.error(
+                                    a.value.span,
+                                    format!(
+                                        "type mismatch in assignment to field '{}': expected '{}', found '{}'",
+                                        field.node,
+                                        field_ty,
+                                        raw_val.ty()
+                                    ),
+                                );
+                                raw_val
+                            }
+                        };
+                        vec![HirStmt::FieldAssign {
+                            object: obj,
+                            field_idx,
+                            field_ty,
+                            value,
+                        }]
+                    } else {
+                        let value = self.lower_expr_allow_await_with_expected(&a.value, None);
+                        vec![HirStmt::Expr(value)]
+                    }
+                }
+                ast::ExprKind::Index { object, index } => {
+                    let obj = self.lower_expr(object);
+                    let obj_ty = obj.ty();
+                    match index {
+                        ast::IndexKind::Single(idx_expr) => {
+                            let idx = self.lower_expr(idx_expr);
+                            self.validate_index_assign_target(&obj_ty, &idx, idx_expr.span, a.span);
+                            let expected_elem = Self::expected_index_assign_elem_ty(&obj_ty);
+                            let raw_val = self.lower_expr_allow_await_with_expected(
+                                &a.value,
+                                expected_elem.as_ref(),
+                            );
+                            let value = self.validate_and_coerce_index_assign_value(
+                                &obj_ty,
+                                raw_val,
+                                a.value.span,
+                            );
+                            vec![HirStmt::IndexAssign {
+                                object: obj,
+                                index: idx,
+                                value,
+                                obj_ty,
+                            }]
+                        }
+                        ast::IndexKind::Slice { .. } => {
+                            self.diagnostics.error(
+                                a.target.span,
+                                "slice assignment is not supported".to_string(),
+                            );
+                            let value = self.lower_expr_allow_await_with_expected(&a.value, None);
+                            vec![HirStmt::Expr(value)]
+                        }
+                    }
+                }
+                _ => {
+                    self.diagnostics
+                        .error(a.target.span, "invalid assignment target".to_string());
+                    let value = self.lower_expr_allow_await_with_expected(&a.value, None);
+                    vec![HirStmt::Expr(value)]
+                }
+            };
+        };
+
+        // Compound assignment (`+=`, `-=`, `*=`, `/=`, `%=`, `<<=`, `>>=`)
+        // ADR 0003 §4: `await` is NOT permitted on the RHS of a compound assignment.
+        match &a.target.node {
+            ast::ExprKind::Ident(name) => {
+                if let Some((pos, cap_ty)) = self.find_capture(name) {
+                    if let Some(declared) = self.lookup_declared_var(name) {
+                        if declared.is_const {
+                            self.diagnostics.error(
+                                a.span,
+                                format!("cannot assign to const variable '{}'", name),
+                            );
+                        }
+                    }
+                    let current = HirExpr::CaptureGet {
+                        idx: pos,
+                        ty: cap_ty.clone(),
+                    };
+                    let rhs = self.lower_expr(&a.value);
+                    let combined = self.make_checked_binary_hir(bin_op, current, rhs, a.span);
+                    let value = match self.coerce_expr_to(combined.clone(), &cap_ty) {
+                        Some(v) => v,
+                        None => {
+                            self.diagnostics.error(
+                                a.span,
+                                format!(
+                                    "compound assignment result '{}' cannot be assigned to '{}' of type '{}'",
+                                    combined.ty(),
+                                    name,
+                                    cap_ty
+                                ),
+                            );
+                            combined
+                        }
+                    };
+                    return vec![HirStmt::CaptureSet {
+                        idx: pos,
+                        value,
+                        ty: cap_ty,
+                    }];
+                }
+
+                let Some(declared) = self.lookup_declared_var(name) else {
+                    self.emit_undefined_var_diagnostic(name, a.target.span);
+                    let rhs = self.lower_expr(&a.value);
+                    return vec![HirStmt::Expr(rhs)];
+                };
+
+                if declared.is_const {
+                    self.diagnostics.error(
+                        a.span,
+                        format!("cannot assign to const variable '{}'", name),
+                    );
+                }
+
+                let current_ty = self.lookup_var(name).unwrap_or_else(|| declared.ty.clone());
+                let current = HirExpr::Var {
+                    name: name.clone(),
+                    ty: current_ty,
+                };
+                let rhs = self.lower_expr(&a.value);
+                let combined = self.make_checked_binary_hir(bin_op, current, rhs, a.span);
+                let comb_ty = combined.ty();
+                let value = match self.coerce_expr_to(combined.clone(), &declared.ty) {
+                    Some(v) => v,
+                    None => {
+                        self.diagnostics.error(
+                            a.span,
+                            format!(
+                                "compound assignment result '{}' cannot be assigned to '{}' of type '{}'",
+                                comb_ty, name, declared.ty
+                            ),
+                        );
+                        combined
+                    }
+                };
+
+                if comb_ty.is_nullable() {
+                    self.narrowed_non_null.remove(name);
+                } else if declared.ty.is_nullable() {
+                    self.narrowed_non_null.insert(name.clone());
+                }
+
+                vec![HirStmt::Assign {
+                    name: name.clone(),
+                    value,
+                }]
+            }
+            ast::ExprKind::MemberAccess { object, field } => {
+                let mut stmts = Vec::new();
+                let lowered_obj = self.lower_expr(object);
+                let obj_ref =
+                    if matches!(lowered_obj, HirExpr::SelfExpr(_) | HirExpr::Var { .. }) {
+                        lowered_obj
+                    } else {
+                        let tmp_name = self.fresh_temp_name("target_obj");
+                        let obj_ty = lowered_obj.ty();
+                        self.define_var(&tmp_name, obj_ty.clone());
+                        stmts.push(HirStmt::Let {
+                            name: tmp_name.clone(),
+                            ty: obj_ty.clone(),
+                            init: lowered_obj,
+                        });
+                        HirExpr::Var {
+                            name: tmp_name,
+                            ty: obj_ty,
+                        }
+                    };
+                let rhs = self.lower_expr(&a.value);
+                if let Some((field_idx, field_ty)) =
+                    self.resolve_field_for_assign(&obj_ref, field, a.target.span, a.span)
+                {
+                    let current = HirExpr::FieldGet {
+                        object: Box::new(obj_ref.clone()),
+                        field_idx,
+                        field_ty: field_ty.clone(),
+                    };
+                    let combined = self.make_checked_binary_hir(bin_op, current, rhs, a.span);
+                    let value = match self.coerce_expr_to(combined.clone(), &field_ty) {
+                        Some(v) => v,
+                        None => {
+                            self.diagnostics.error(
+                                a.span,
+                                format!(
+                                    "compound assignment result '{}' cannot be assigned to field '{}' of type '{}'",
+                                    combined.ty(),
+                                    field.node,
+                                    field_ty
+                                ),
+                            );
+                            combined
+                        }
+                    };
+                    stmts.push(HirStmt::FieldAssign {
+                        object: obj_ref,
+                        field_idx,
+                        field_ty,
+                        value,
+                    });
+                } else {
+                    stmts.push(HirStmt::Expr(rhs));
+                }
+                stmts
+            }
+            ast::ExprKind::Index { object, index } => {
+                if let ast::IndexKind::Single(idx_expr) = index {
+                    let mut stmts = Vec::new();
+                    let lowered_obj = self.lower_expr(object);
+                    let obj_ty = lowered_obj.ty();
+                    let obj_ref = if matches!(
+                        lowered_obj,
+                        HirExpr::SelfExpr(_) | HirExpr::Var { .. }
+                    ) {
+                        lowered_obj
+                    } else {
+                        let tmp_obj = self.fresh_temp_name("target_obj");
+                        self.define_var(&tmp_obj, obj_ty.clone());
+                        stmts.push(HirStmt::Let {
+                            name: tmp_obj.clone(),
+                            ty: obj_ty.clone(),
+                            init: lowered_obj,
+                        });
+                        HirExpr::Var {
+                            name: tmp_obj,
+                            ty: obj_ty.clone(),
+                        }
+                    };
+                    let lowered_idx = self.lower_expr(idx_expr);
+                    self.validate_index_assign_target(&obj_ty, &lowered_idx, idx_expr.span, a.span);
+                    let idx_ref = if matches!(
+                        lowered_idx,
+                        HirExpr::IntLit(_)
+                            | HirExpr::FloatLit(_)
+                            | HirExpr::BoolLit(_)
+                            | HirExpr::NoneLit
+                            | HirExpr::Var { .. }
+                    ) {
+                        lowered_idx
+                    } else {
+                        let idx_ty = lowered_idx.ty();
+                        let tmp_idx = self.fresh_temp_name("target_idx");
+                        self.define_var(&tmp_idx, idx_ty.clone());
+                        stmts.push(HirStmt::Let {
+                            name: tmp_idx.clone(),
+                            ty: idx_ty.clone(),
+                            init: lowered_idx,
+                        });
+                        HirExpr::Var {
+                            name: tmp_idx,
+                            ty: idx_ty,
+                        }
+                    };
+                    let elem_ret_ty = Self::index_get_ret_ty(&obj_ty);
+                    let rhs = self.lower_expr(&a.value);
+                    let current = HirExpr::IndexGet {
+                        object: Box::new(obj_ref.clone()),
+                        index: Box::new(idx_ref.clone()),
+                        obj_ty: obj_ty.clone(),
+                        ret_ty: elem_ret_ty,
+                    };
+                    let combined = self.make_checked_binary_hir(bin_op, current, rhs, a.span);
+                    let value =
+                        self.validate_and_coerce_index_assign_value(&obj_ty, combined, a.span);
+                    stmts.push(HirStmt::IndexAssign {
+                        object: obj_ref,
+                        index: idx_ref,
+                        value,
+                        obj_ty,
+                    });
+                    stmts
+                } else {
+                    self.diagnostics.error(
+                        a.target.span,
+                        "slice assignment is not supported".to_string(),
+                    );
+                    let _ = self.lower_expr(object);
+                    let rhs = self.lower_expr(&a.value);
+                    vec![HirStmt::Expr(rhs)]
+                }
+            }
+            _ => {
+                self.diagnostics
+                    .error(a.target.span, "invalid assignment target".to_string());
+                let rhs = self.lower_expr(&a.value);
+                vec![HirStmt::Expr(rhs)]
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Control-flow lowering & flow-sensitive non-null narrowing
+    // -----------------------------------------------------------------------
+
+    fn extract_null_guard(&self, cond: &ast::Expr) -> NullGuard {
+        match &cond.node {
+            ast::ExprKind::Grouped(inner) => self.extract_null_guard(inner),
+            ast::ExprKind::UnaryOp {
+                op: ast::UnaryOp::Not,
+                operand,
+            } => {
+                let inner = self.extract_null_guard(operand);
+                NullGuard {
+                    when_true_non_null: inner.when_false_non_null,
+                    when_false_non_null: inner.when_true_non_null,
+                }
+            }
+            ast::ExprKind::BinaryOp { op, left, right } => match op {
+                ast::BinaryOp::Ne => {
+                    let mut guard = NullGuard::default();
+                    if let Some(var_name) = self.match_var_compared_to_none(left, right) {
+                        guard.when_true_non_null.insert(var_name);
+                    }
+                    guard
+                }
+                ast::BinaryOp::Eq | ast::BinaryOp::StrictEq => {
+                    let mut guard = NullGuard::default();
+                    if let Some(var_name) = self.match_var_compared_to_none(left, right) {
+                        guard.when_false_non_null.insert(var_name);
+                    }
+                    guard
+                }
+                ast::BinaryOp::And => {
+                    let l = self.extract_null_guard(left);
+                    let r = self.extract_null_guard(right);
+                    let mut when_true = l.when_true_non_null;
+                    when_true.extend(r.when_true_non_null);
+                    NullGuard {
+                        when_true_non_null: when_true,
+                        when_false_non_null: HashSet::new(),
+                    }
+                }
+                ast::BinaryOp::Or => {
+                    let l = self.extract_null_guard(left);
+                    let r = self.extract_null_guard(right);
+                    let mut when_false = l.when_false_non_null;
+                    when_false.extend(r.when_false_non_null);
+                    NullGuard {
+                        when_true_non_null: HashSet::new(),
+                        when_false_non_null: when_false,
+                    }
+                }
+                _ => NullGuard::default(),
+            },
+            _ => NullGuard::default(),
+        }
+    }
+
+    fn match_var_compared_to_none(&self, left: &ast::Expr, right: &ast::Expr) -> Option<String> {
+        let l = Self::unwrap_grouped(left);
+        let r = Self::unwrap_grouped(right);
+        let candidate = match (&l.node, &r.node) {
+            (ast::ExprKind::Ident(name), ast::ExprKind::NoneLiteral)
+            | (ast::ExprKind::NoneLiteral, ast::ExprKind::Ident(name)) => name,
+            _ => return None,
+        };
+        let declared = self.lookup_declared_var(candidate)?;
+        if matches!(declared.ty, TyKind::Nullable(_)) {
+            Some(candidate.clone())
+        } else {
+            None
+        }
+    }
+
+    fn unwrap_grouped(mut expr: &ast::Expr) -> &ast::Expr {
+        while let ast::ExprKind::Grouped(ref inner) = expr.node {
+            expr = inner;
+        }
+        expr
+    }
+
+    fn stmts_definitely_diverge(stmts: &[HirStmt]) -> bool {
+        stmts.iter().any(|stmt| match stmt {
+            HirStmt::Return(_)
+            | HirStmt::Raise { .. }
+            | HirStmt::Giveup { .. }
+            | HirStmt::Break
+            | HirStmt::Continue => true,
+            HirStmt::If {
+                then_body,
+                elif_branches,
+                else_body,
+                ..
+            } => {
+                !else_body.is_empty()
+                    && Self::stmts_definitely_diverge(then_body)
+                    && elif_branches
+                        .iter()
+                        .all(|(_, b)| Self::stmts_definitely_diverge(b))
+                    && Self::stmts_definitely_diverge(else_body)
+            }
+            _ => false,
+        })
+    }
+
+    fn collect_assigned_vars_in_block(block: &ast::Block, out: &mut HashSet<String>) {
+        for stmt in &block.stmts {
+            Self::collect_assigned_vars_in_stmt(stmt, out);
+        }
+    }
+
+    fn collect_assigned_vars_in_stmt(stmt: &ast::Stmt, out: &mut HashSet<String>) {
+        match stmt {
+            ast::Stmt::Assign(a) => {
+                if let ast::ExprKind::Ident(ref name) = a.target.node {
+                    out.insert(name.clone());
+                }
+            }
+            ast::Stmt::If(i) => {
+                Self::collect_assigned_vars_in_block(&i.body, out);
+                for elif in &i.elif_clauses {
+                    Self::collect_assigned_vars_in_block(&elif.body, out);
+                }
+                if let Some(ref eb) = i.else_body {
+                    Self::collect_assigned_vars_in_block(eb, out);
+                }
+            }
+            ast::Stmt::While(w) => Self::collect_assigned_vars_in_block(&w.body, out),
+            ast::Stmt::For(f) => Self::collect_assigned_vars_in_block(&f.body, out),
+            ast::Stmt::Block(b) => Self::collect_assigned_vars_in_block(b, out),
+            ast::Stmt::Try(t) => {
+                Self::collect_assigned_vars_in_block(&t.body, out);
+                for clause in &t.except_clauses {
+                    Self::collect_assigned_vars_in_block(&clause.body, out);
+                }
+                if let Some(ref fin) = t.finally {
+                    Self::collect_assigned_vars_in_block(fin, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn check_bool_condition(&mut self, cond: &HirExpr, span: Span) {
+        let ty = cond.ty();
+        if !matches!(ty, TyKind::Bool | TyKind::Any) {
+            self.diagnostics.error(
+                span,
+                format!("condition must be 'bool', found '{}'", ty),
+            );
+        }
+    }
+
+    fn lower_if(&mut self, i: &ast::IfStmt) -> HirStmt {
+        let base_narrowed = self.narrowed_non_null.clone();
+        let guard = self.extract_null_guard(&i.condition);
+        let cond = self.lower_expr(&i.condition);
+        self.check_bool_condition(&cond, i.condition.span);
+
+        let mut surviving_branches: Vec<HashSet<String>> = Vec::new();
+
+        // Lower `then` branch with `when_true_non_null` active
+        self.narrowed_non_null = base_narrowed.clone();
+        self.narrowed_non_null
+            .extend(guard.when_true_non_null.into_iter());
+        self.push_scope();
+        let then_body = self.lower_block(&i.body);
+        self.pop_scope();
+        if !Self::stmts_definitely_diverge(&then_body) {
+            surviving_branches.push(self.narrowed_non_null.clone());
+        }
+
+        // Fallthrough to `elif` / `else` implies `i.condition` evaluated to `false`
+        let mut false_path_narrowed = base_narrowed;
+        false_path_narrowed.extend(guard.when_false_non_null.into_iter());
+
+        let mut elif_branches = Vec::new();
+        for elif in &i.elif_clauses {
+            self.narrowed_non_null = false_path_narrowed.clone();
+            let elif_guard = self.extract_null_guard(&elif.condition);
+            let elif_cond = self.lower_expr(&elif.condition);
+            self.check_bool_condition(&elif_cond, elif.condition.span);
+
+            self.narrowed_non_null
+                .extend(elif_guard.when_true_non_null.into_iter());
+            self.push_scope();
+            let elif_body = self.lower_block(&elif.body);
+            self.pop_scope();
+            if !Self::stmts_definitely_diverge(&elif_body) {
+                surviving_branches.push(self.narrowed_non_null.clone());
+            }
+
+            false_path_narrowed.extend(elif_guard.when_false_non_null.into_iter());
+            elif_branches.push((elif_cond, elif_body));
+        }
+
+        let else_body = if let Some(ref else_block) = i.else_body {
+            self.narrowed_non_null = false_path_narrowed;
+            self.push_scope();
+            let body = self.lower_block(else_block);
+            self.pop_scope();
+            if !Self::stmts_definitely_diverge(&body) {
+                surviving_branches.push(self.narrowed_non_null.clone());
+            }
+            body
+        } else {
+            surviving_branches.push(false_path_narrowed);
+            vec![]
+        };
+
+        // Intersect non-null proof sets across all non-diverging paths
+        self.narrowed_non_null = if let Some((first, rest)) = surviving_branches.split_first() {
+            let mut merged = first.clone();
+            for other in rest {
+                merged.retain(|k| other.contains(k));
+            }
+            merged
+        } else {
+            HashSet::new()
+        };
+
+        HirStmt::If {
+            cond,
+            then_body,
+            elif_branches,
+            else_body,
+        }
+    }
+
+    fn lower_while(&mut self, w: &ast::WhileStmt) -> HirStmt {
+        let mut loop_base_narrowed = self.narrowed_non_null.clone();
+        let mut assigned_in_loop = HashSet::new();
+        Self::collect_assigned_vars_in_block(&w.body, &mut assigned_in_loop);
+        for var in &assigned_in_loop {
+            loop_base_narrowed.remove(var);
+        }
+
+        self.narrowed_non_null = loop_base_narrowed.clone();
+        let guard = self.extract_null_guard(&w.condition);
+        let cond = self.lower_expr(&w.condition);
+        self.check_bool_condition(&cond, w.condition.span);
+
+        self.narrowed_non_null
+            .extend(guard.when_true_non_null.into_iter());
+        self.push_scope();
+        let body = self.lower_block(&w.body);
+        self.pop_scope();
+
+        self.narrowed_non_null = loop_base_narrowed;
+        HirStmt::While { cond, body }
+    }
+
+    fn lower_for(&mut self, f: &ast::ForStmt) -> HirStmt {
+        let iterable = self.lower_expr(&f.iterable);
+        let iter_ty = iterable.ty();
+
+        let var_ty = if matches!(iterable, HirExpr::RangeCall { .. }) {
+            TyKind::Int64
+        } else {
+            match &iter_ty {
+                TyKind::List(elem) => (**elem).clone(),
+                TyKind::Vector | TyKind::Tensor => TyKind::Float64,
+                TyKind::String => TyKind::String,
+                TyKind::Iterator
+                | TyKind::Tuple
+                | TyKind::Dict
+                | TyKind::Any
+                | TyKind::PyObject => TyKind::Any,
+                _ => {
+                    self.diagnostics.error(
+                        f.iterable.span,
+                        format!("type '{}' is not iterable", iter_ty),
+                    );
+                    TyKind::Any
+                }
+            }
+        };
+
+        let mut loop_base_narrowed = self.narrowed_non_null.clone();
+        let mut assigned_in_loop = HashSet::new();
+        Self::collect_assigned_vars_in_block(&f.body, &mut assigned_in_loop);
+        for var in &assigned_in_loop {
+            loop_base_narrowed.remove(var);
+        }
+        self.narrowed_non_null = loop_base_narrowed.clone();
+
+        self.push_scope();
+        self.define_var_with_const(&f.var.node, var_ty.clone(), true);
+        let body = self.lower_block(&f.body);
+        self.pop_scope();
+
+        self.narrowed_non_null = loop_base_narrowed;
+
+        match iterable {
+            HirExpr::RangeCall { start, stop, step } => HirStmt::ForRange {
+                var: f.var.node.clone(),
+                var_ty,
+                start: *start,
+                stop: *stop,
+                step: *step,
+                body,
+            },
+            iterable => HirStmt::For {
+                var: f.var.node.clone(),
+                var_ty,
+                iter_ty,
+                iterable,
+                body,
+            },
+        }
+    }
+
+    fn lower_try(&mut self, t: &ast::TryStmt) -> HirStmt {
+        let base_narrowed = self.narrowed_non_null.clone();
+        let mut assigned_in_try = HashSet::new();
+        Self::collect_assigned_vars_in_block(&t.body, &mut assigned_in_try);
+
+        self.push_scope();
+        let body = self.lower_block(&t.body);
+        self.pop_scope();
+        let after_try_narrowed = self.narrowed_non_null.clone();
+
+        for clause in &t.except_clauses {
+            let _ = self.resolve_type(&clause.exception_type);
+        }
+
+        let mut except_var = None;
+        let mut except_body = Vec::new();
+        let mut after_except_narrowed = base_narrowed.clone();
+        for v in &assigned_in_try {
+            after_except_narrowed.remove(v);
+        }
+
+        if let Some(first_except) = t.except_clauses.first() {
+            if let Some(ref name) = first_except.name {
+                except_var = Some(name.node.clone());
+            }
+            self.narrowed_non_null = after_except_narrowed.clone();
+            self.push_scope();
+            if let Some(ref var_name) = except_var {
+                self.define_var(var_name, TyKind::String);
+            }
+            except_body = self.lower_block(&first_except.body);
+            self.pop_scope();
+            after_except_narrowed = self.narrowed_non_null.clone();
+        }
+
+        let mut merged_narrowed = after_try_narrowed;
+        if !t.except_clauses.is_empty() && !Self::stmts_definitely_diverge(&except_body) {
+            merged_narrowed.retain(|k| after_except_narrowed.contains(k));
+        }
+        self.narrowed_non_null = merged_narrowed;
+
+        let finally_body = if let Some(ref fin) = t.finally {
+            self.push_scope();
+            let fb = self.lower_block(fin);
+            self.pop_scope();
+            fb
+        } else {
+            vec![]
+        };
+
+        HirStmt::Try {
+            body,
+            except_var,
+            except_body,
+            finally_body,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Expression lowering (bidirectional expected-type propagation)
+    // -----------------------------------------------------------------------
+
+    pub(super) fn lower_expr(&mut self, expr: &ast::Expr) -> HirExpr {
+        self.lower_expr_with_expected(expr, None)
+    }
+
+    fn lower_expr_with_expected(&mut self, expr: &ast::Expr, expected: Option<&TyKind>) -> HirExpr {
+        match &expr.node {
+            ast::ExprKind::IntLiteral(s) => HirExpr::IntLit(self.parse_int(s)),
+            ast::ExprKind::FloatLiteral(s) | ast::ExprKind::HighPrecLiteral(s) => {
+                HirExpr::FloatLit(self.parse_float(s))
+            }
+            ast::ExprKind::BoolLiteral(b) => HirExpr::BoolLit(*b),
+            ast::ExprKind::StringLiteral(s) => HirExpr::StringLit(self.unescape_string(s)),
+            ast::ExprKind::NoneLiteral => HirExpr::NoneLit,
+            ast::ExprKind::CharLiteral(s) => {
+                let ch = self.unescape_char(s);
+                HirExpr::IntLit(ch as i64)
+            }
+            ast::ExprKind::Ident(name) => {
+                if let Some((pos, ty)) = self.find_capture(name) {
+                    return HirExpr::CaptureGet { idx: pos, ty };
+                }
+                if let Some(ty) = self.lookup_var(name) {
+                    return HirExpr::Var {
+                        name: name.clone(),
+                        ty,
+                    };
+                }
+                self.emit_undefined_var_diagnostic(name, expr.span);
+                HirExpr::Var {
+                    name: name.clone(),
+                    ty: TyKind::Any,
+                }
+            }
+            ast::ExprKind::SelfExpr => {
+                if self.current_class.is_some() && self.is_local_or_captured_var("self") {
+                    if let Some((pos, ty)) = self.find_capture("self") {
+                        HirExpr::CaptureGet { idx: pos, ty }
+                    } else {
+                        HirExpr::SelfExpr(self.current_class.clone())
+                    }
+                } else {
+                    self.diagnostics.error(
+                        expr.span,
+                        "cannot use 'self' outside of a non-static class or struct method"
+                            .to_string(),
+                    );
+                    HirExpr::SelfExpr(None)
+                }
+            }
+            ast::ExprKind::BinaryOp { op, left, right } => {
+                let left_hir = self.lower_equality_operand_against_none(*op, left, right);
+                let right_hir = match op {
+                    ast::BinaryOp::And => {
+                        let guard = self.extract_null_guard(left);
+                        let saved = self.narrowed_non_null.clone();
+                        self.narrowed_non_null
+                            .extend(guard.when_true_non_null.into_iter());
+                        let r = self.lower_expr(right);
+                        self.narrowed_non_null = saved;
+                        r
+                    }
+                    ast::BinaryOp::Or => {
+                        let guard = self.extract_null_guard(left);
+                        let saved = self.narrowed_non_null.clone();
+                        self.narrowed_non_null
+                            .extend(guard.when_false_non_null.into_iter());
+                        let r = self.lower_expr(right);
+                        self.narrowed_non_null = saved;
+                        r
+                    }
+                    _ => self.lower_equality_operand_against_none(*op, right, left),
+                };
+                self.make_checked_binary_hir(*op, left_hir, right_hir, expr.span)
+            }
+            ast::ExprKind::UnaryOp { op, operand } => {
+                let lowered = self.lower_expr(operand);
+                let op_ty = lowered.ty();
+                let ty = match op {
+                    ast::UnaryOp::Neg => {
+                        if !op_ty.is_numeric() && op_ty != TyKind::Any {
+                            self.diagnostics.error(
+                                expr.span,
+                                format!("unary '-' requires numeric operand, found '{}'", op_ty),
+                            );
+                        }
+                        if op_ty == TyKind::Float64 {
+                            TyKind::Float64
+                        } else {
+                            TyKind::Int64
+                        }
+                    }
+                    ast::UnaryOp::Not => {
+                        if !matches!(op_ty, TyKind::Bool | TyKind::Any) {
+                            self.diagnostics.error(
+                                expr.span,
+                                format!("logical 'not' requires 'bool' operand, found '{}'", op_ty),
+                            );
+                        }
+                        TyKind::Bool
+                    }
+                    ast::UnaryOp::BitNot => {
+                        if !matches!(op_ty, TyKind::Int64 | TyKind::Any) {
+                            self.diagnostics.error(
+                                expr.span,
+                                format!("bitwise '~' requires 'int' operand, found '{}'", op_ty),
+                            );
+                        }
+                        TyKind::Int64
+                    }
+                };
+                HirExpr::Unary {
+                    op: *op,
+                    operand: Box::new(lowered),
+                    ty,
+                }
+            }
+            ast::ExprKind::Call { callee, args } => self.lower_call(callee, args, expr.span),
+            ast::ExprKind::Grouped(inner) => self.lower_expr_with_expected(inner, expected),
+            ast::ExprKind::MemberAccess { object, field } => {
+                self.lower_member_access(object, field, expr.span)
+            }
+            ast::ExprKind::New { type_ref, args } => self.lower_new(type_ref, args, expr.span),
+            ast::ExprKind::StructLiteral { type_name, fields } => {
+                self.lower_struct_literal(type_name, fields, expr.span)
+            }
+            ast::ExprKind::Index { object, index } => self.lower_index(object, index, expr.span),
+            ast::ExprKind::ListLiteral(elements) => self.lower_list_literal(elements, expected),
+            ast::ExprKind::ListFill { value, count } => {
+                self.lower_list_fill(value, count, expected)
+            }
+            ast::ExprKind::Range { start, end } => {
+                let s = self.lower_expr(start);
+                let e = self.lower_expr(end);
+                if !matches!(s.ty(), TyKind::Int64 | TyKind::Any) {
+                    self.diagnostics.error(
+                        start.span,
+                        format!("range start bound must be 'int', found '{}'", s.ty()),
+                    );
+                }
+                if !matches!(e.ty(), TyKind::Int64 | TyKind::Any) {
+                    self.diagnostics.error(
+                        end.span,
+                        format!("range end bound must be 'int', found '{}'", e.ty()),
+                    );
+                }
+                HirExpr::RangeCall {
+                    start: Box::new(s),
+                    stop: Box::new(e),
+                    step: Box::new(HirExpr::IntLit(1)),
+                }
+            }
+            ast::ExprKind::TupleLiteral(elements) => {
+                let elems: Vec<HirExpr> = elements.iter().map(|e| self.lower_expr(e)).collect();
+                HirExpr::TupleLit { elements: elems }
+            }
+            ast::ExprKind::DictLiteral(entries) => {
+                let keys: Vec<HirExpr> = entries.iter().map(|e| self.lower_expr(&e.key)).collect();
+                let values: Vec<HirExpr> =
+                    entries.iter().map(|e| self.lower_expr(&e.value)).collect();
+                HirExpr::DictLit { keys, values }
+            }
+            ast::ExprKind::VectorLiteral(elements) => {
+                let mut elems = Vec::with_capacity(elements.len());
+                for e in elements {
+                    let lowered = self.lower_expr_with_expected(e, Some(&TyKind::Float64));
+                    if !lowered.ty().is_numeric() && lowered.ty() != TyKind::Any {
+                        self.diagnostics.error(
+                            e.span,
+                            format!(
+                                "vector element must be numeric ('int' or 'float'), found '{}'",
+                                lowered.ty()
+                            ),
+                        );
+                    }
+                    elems.push(lowered);
+                }
+                HirExpr::VectorLit { elements: elems }
+            }
+            ast::ExprKind::AnonFunction {
+                is_async,
+                params,
+                return_type,
+                body,
+            } => self.lower_anon_function(*is_async, params, return_type.as_ref(), body, expr.span),
+            ast::ExprKind::ArrowFunction { params, body } => self.lower_arrow_function(params, body),
+            ast::ExprKind::Cast {
+                target_type,
+                expr: inner,
+            } => self.lower_cast(target_type, inner, expr.span),
+            ast::ExprKind::Await(inner) => {
+                self.diagnostics.error(
+                    expr.span,
+                    "`await` only allowed at statement position in v1 (let/assign/return). Split the expression into a temporary.".to_string(),
+                );
+                let _ = self.lower_expr(inner);
+                Self::poison_expr()
+            }
+        }
+    }
+
+    fn poison_expr() -> HirExpr {
+        HirExpr::BitCast {
+            expr: Box::new(HirExpr::NoneLit),
+            ty: TyKind::Any,
+        }
+    }
+
+    fn lower_equality_operand_against_none(
+        &mut self,
+        op: ast::BinaryOp,
+        side: &ast::Expr,
+        other_side: &ast::Expr,
+    ) -> HirExpr {
+        if matches!(
+            op,
+            ast::BinaryOp::Eq | ast::BinaryOp::Ne | ast::BinaryOp::StrictEq
+        ) && matches!(Self::unwrap_grouped(other_side).node, ast::ExprKind::NoneLiteral)
+        {
+            if let ast::ExprKind::Ident(ref name) = Self::unwrap_grouped(side).node {
+                if self.find_capture(name).is_none() {
+                    if let Some(declared) = self.lookup_declared_var(name) {
+                        if declared.ty.is_nullable() {
+                            return HirExpr::Var {
+                                name: name.clone(),
+                                ty: declared.ty,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        self.lower_expr(side)
+    }
+
+    fn emit_undefined_var_diagnostic(&mut self, name: &str, span: Span) {
+        if let Some(ref cls_name) = self.current_class {
+            if self.is_local_or_captured_var("self") {
+                if let Some(info) = self.classes.get(cls_name) {
+                    let is_member = info.fields.iter().any(|(f, _, _)| f == name)
+                        || info.methods.contains_key(name);
+                    if is_member {
+                        self.diagnostics.error(
+                            span,
+                            format!(
+                                "undefined variable '{}' (did you mean 'self.{}'?)",
+                                name, name
+                            ),
+                        );
+                        return;
+                    }
+                }
+            }
+        }
+        if is_builtin(name) {
+            self.diagnostics.error(
+                span,
+                format!("builtin '{}' must be called as a function", name),
+            );
+            return;
+        }
+        self.diagnostics
+            .error(span, format!("undefined variable '{}'", name));
+    }
+
+    fn lower_list_literal(
+        &mut self,
+        elements: &[ast::Expr],
+        expected: Option<&TyKind>,
+    ) -> HirExpr {
+        let expected_elem = expected.and_then(|t| t.non_null().list_elem());
+
+        if elements.is_empty() {
+            let elem_ty = expected_elem.cloned().unwrap_or(TyKind::Any);
+            return HirExpr::ListLit {
+                elements: Vec::new(),
+                elem_ty,
+            };
+        }
+
+        if let Some(exp_elem) = expected_elem {
+            if *exp_elem == TyKind::Any {
+                let elems = elements.iter().map(|e| self.lower_expr(e)).collect();
+                return HirExpr::ListLit {
+                    elements: elems,
+                    elem_ty: TyKind::Any,
+                };
+            }
+            let mut elems = Vec::with_capacity(elements.len());
+            for e in elements {
+                let lowered = self.lower_expr_with_expected(e, Some(exp_elem));
+                match self.coerce_expr_to(lowered.clone(), exp_elem) {
+                    Some(coerced) => elems.push(coerced),
+                    None => {
+                        self.diagnostics.error(
+                            e.span,
+                            format!(
+                                "list element type mismatch: expected '{}', found '{}'",
+                                exp_elem,
+                                lowered.ty()
+                            ),
+                        );
+                        elems.push(lowered);
+                    }
+                }
+            }
+            return HirExpr::ListLit {
+                elements: elems,
+                elem_ty: exp_elem.clone(),
+            };
+        }
+
+        let raw_elems: Vec<HirExpr> = elements.iter().map(|e| self.lower_expr(e)).collect();
+        let elem_tys: Vec<TyKind> = raw_elems.iter().map(|e| e.ty()).collect();
+        let unified = Self::unify_list_element_types(&elem_tys);
+
+        let elems = if *unified.non_null() == TyKind::Float64 {
+            raw_elems
+                .into_iter()
+                .map(|e| {
+                    if e.ty() == TyKind::Int64 {
+                        self.coerce_expr_to(e.clone(), &TyKind::Float64)
+                            .unwrap_or(e)
+                    } else {
+                        e
+                    }
+                })
+                .collect()
+        } else {
+            raw_elems
+        };
+
+        HirExpr::ListLit {
+            elements: elems,
+            elem_ty: unified,
+        }
+    }
+
+    fn lower_list_fill(
+        &mut self,
+        value: &ast::Expr,
+        count: &ast::Expr,
+        expected: Option<&TyKind>,
+    ) -> HirExpr {
+        let expected_elem = expected.and_then(|t| t.non_null().list_elem());
+
+        let (val_hir, elem_ty) = if let Some(exp_elem) = expected_elem {
+            if *exp_elem == TyKind::Any {
+                let lowered = self.lower_expr(value);
+                (lowered, TyKind::Any)
+            } else {
+                let lowered = self.lower_expr_with_expected(value, Some(exp_elem));
+                match self.coerce_expr_to(lowered.clone(), exp_elem) {
+                    Some(coerced) => (coerced, exp_elem.clone()),
+                    None => {
+                        self.diagnostics.error(
+                            value.span,
+                            format!(
+                                "list fill element type mismatch: expected '{}', found '{}'",
+                                exp_elem,
+                                lowered.ty()
+                            ),
+                        );
+                        (lowered, exp_elem.clone())
+                    }
+                }
+            }
+        } else {
+            let lowered = self.lower_expr(value);
+            let vty = lowered.ty();
+            let elem_ty = if vty == TyKind::None || vty == TyKind::Void {
+                if vty == TyKind::None {
+                    self.diagnostics.error(
+                        value.span,
+                        "cannot infer element type for '[none; n]'; annotate as 'list[T?]'"
+                            .to_string(),
+                    );
+                }
+                TyKind::Any
+            } else {
+                vty
+            };
+            (lowered, elem_ty)
+        };
+
+        let count_hir = self.lower_expr(count);
+        let count_ty = count_hir.ty();
+        if !matches!(count_ty, TyKind::Int64 | TyKind::Any) {
+            self.diagnostics.error(
+                count.span,
+                format!("list repeat count must be 'int', found '{}'", count_ty),
+            );
+        }
+
+        HirExpr::ListFill {
+            value: Box::new(val_hir),
+            count: Box::new(count_hir),
+            elem_ty,
+        }
+    }
+
+    fn lower_cast(
+        &mut self,
+        target_type: &ast::TypeRef,
+        inner: &ast::Expr,
+        cast_span: Span,
+    ) -> HirExpr {
+        let target_ty = self.resolve_type(target_type);
+        let lowered = self.lower_expr(inner);
+        let src_ty = lowered.ty();
+
+        if src_ty == target_ty {
+            return lowered;
+        }
+        if target_ty == TyKind::Void {
+            self.diagnostics
+                .error(cast_span, "cannot cast to 'void'".to_string());
+            return lowered;
+        }
+
+        // Numeric casts (`int` / `float`)
+        if target_ty == TyKind::Int64
+            && matches!(
+                src_ty,
+                TyKind::Int64 | TyKind::Float64 | TyKind::Bool | TyKind::String | TyKind::Any
+            )
+        {
+            return HirExpr::IntCastCall {
+                arg: Box::new(lowered),
+                arg_ty: src_ty,
+            };
+        }
+        if target_ty == TyKind::Float64
+            && matches!(
+                src_ty,
+                TyKind::Int64 | TyKind::Float64 | TyKind::Bool | TyKind::String | TyKind::Any
+            )
+        {
+            return HirExpr::FloatCastCall {
+                arg: Box::new(lowered),
+                arg_ty: src_ty,
+            };
+        }
+
+        // String conversion `(str)(x)`
+        if target_ty == TyKind::String && src_ty != TyKind::Void {
+            return if src_ty == TyKind::Bool {
+                HirExpr::StrFromBoolCall {
+                    arg: Box::new(lowered),
+                }
+            } else {
+                HirExpr::StrCall {
+                    arg: Box::new(lowered),
+                    arg_ty: src_ty,
+                }
+            };
+        }
+
+        // Nullable widening `(T?)(x)`
+        if let TyKind::Nullable(ref target_inner) = target_ty {
+            if src_ty == TyKind::None
+                || self.is_assignable_to(&src_ty, &target_ty)
+                || src_ty == TyKind::Any
+                || (src_ty == TyKind::Object && target_inner.is_object_like())
+            {
+                let inner_expr = if src_ty == TyKind::Int64 && **target_inner == TyKind::Float64 {
+                    self.coerce_expr_to(lowered.clone(), &TyKind::Float64)
+                        .unwrap_or(lowered)
+                } else {
+                    lowered
+                };
+                return HirExpr::BitCast {
+                    expr: Box::new(inner_expr),
+                    ty: target_ty,
+                };
+            }
+        }
+
+        // Nullable narrowing `(T)(x)` from `T?`
+        if let TyKind::Nullable(ref src_inner) = src_ty {
+            if **src_inner == target_ty
+                || Self::is_list_cast_compatible(src_inner, &target_ty)
+                || (src_inner.is_class() && target_ty == TyKind::Object)
+                || target_ty == TyKind::Any
+            {
+                return HirExpr::BitCast {
+                    expr: Box::new(lowered),
+                    ty: target_ty,
+                };
+            }
+        }
+
+        // List(Any) <-> List(T)
+        if Self::is_list_cast_compatible(&src_ty, &target_ty) {
+            return HirExpr::BitCast {
+                expr: Box::new(lowered),
+                ty: target_ty,
+            };
+        }
+
+        // Dynamic narrowing / erasure involving Any or Object
+        if src_ty == TyKind::Any || target_ty == TyKind::Any {
+            return HirExpr::BitCast {
+                expr: Box::new(lowered),
+                ty: target_ty,
+            };
+        }
+        if (src_ty == TyKind::Object && target_ty.is_class())
+            || (src_ty.is_class() && target_ty == TyKind::Object)
+        {
+            return HirExpr::BitCast {
+                expr: Box::new(lowered),
+                ty: target_ty,
+            };
+        }
+
+        self.diagnostics.error(
+            cast_span,
+            format!("cannot cast '{}' to '{}'", src_ty, target_ty),
+        );
+        HirExpr::BitCast {
+            expr: Box::new(lowered),
+            ty: target_ty,
+        }
+    }
+
+    fn is_list_cast_compatible(src: &TyKind, dst: &TyKind) -> bool {
+        match (src, dst) {
+            (TyKind::List(s), TyKind::List(d)) => {
+                **s == TyKind::Any
+                    || **d == TyKind::Any
+                    || s == d
+                    || Self::is_list_cast_compatible(s, d)
+            }
+            _ => false,
+        }
+    }
+
+    fn lower_expr_allow_await_with_expected(
+        &mut self,
+        expr: &ast::Expr,
+        expected: Option<&TyKind>,
+    ) -> HirExpr {
+        if let ast::ExprKind::Await(inner) = &expr.node {
+            if !self.current_async {
+                self.diagnostics.error(
+                    expr.span,
+                    "`await` is only allowed inside an async function body".to_string(),
+                );
+            }
+            let task_expr = self.lower_expr(inner);
+            if !matches!(task_expr.ty(), TyKind::Task | TyKind::Any) {
+                self.diagnostics.error(
+                    inner.span,
+                    format!("'await' expects a task, found '{}'", task_expr.ty()),
+                );
+            }
+            let inner_ty = self.await_inner_ty(&task_expr);
+            if inner_ty.is_pointer() {
+                self.diagnostics.error(
+                    expr.span,
+                    "v1: only scalar (int/float/bool) values may be awaited; pointer types (string, list, object, etc.) cannot cross an `await` yet (ADR 0003)".to_string(),
+                );
+            }
+            HirExpr::Await {
+                task: Box::new(task_expr),
+                ret_ty: inner_ty,
+            }
+        } else {
+            self.lower_expr_with_expected(expr, expected)
+        }
+    }
+
+    fn await_inner_ty(&self, task_expr: &HirExpr) -> TyKind {
+        match task_expr {
+            HirExpr::Call { func, .. } => {
+                if let Some(sig) = self.functions.get(func) {
+                    if sig.is_async {
+                        return sig.return_ty.clone();
+                    }
+                }
+            }
+            HirExpr::MethodCall { method_name, .. } | HirExpr::StaticCall { method_name, .. } => {
+                if let Some(sig) = self.functions.get(method_name) {
+                    if sig.is_async {
+                        return sig.return_ty.clone();
+                    }
+                }
+            }
+            HirExpr::RuntimeIntrinsic { func, .. } => {
+                if func == "talqor_timer_new" {
+                    return TyKind::None;
+                }
+                if func == "talqor_io_read_line_async" {
+                    return TyKind::String;
+                }
+            }
+            _ => {}
+        }
+        TyKind::Int64
+    }
+
+    // -----------------------------------------------------------------------
+    // Calls, methods, constructors, fields, and indexing
+    // -----------------------------------------------------------------------
+
+    fn lower_and_check_args(
+        &mut self,
+        callee_label: &str,
+        params: &[TyKind],
+        min_arity: usize,
+        is_variadic: bool,
+        args: &[ast::Argument],
+        call_span: Span,
+    ) -> Vec<HirExpr> {
+        let max_arity = params.len();
+        if is_variadic {
+            if args.len() < min_arity {
+                self.diagnostics.error(
+                    call_span,
+                    format!(
+                        "'{}' expects at least {} argument(s), found {}",
+                        callee_label,
+                        min_arity,
+                        args.len()
+                    ),
+                );
+            }
+        } else if args.len() < min_arity || args.len() > max_arity {
+            if min_arity == max_arity {
+                self.diagnostics.error(
+                    call_span,
+                    format!(
+                        "'{}' expects {} argument(s), found {}",
+                        callee_label,
+                        max_arity,
+                        args.len()
+                    ),
+                );
+            } else {
+                self.diagnostics.error(
+                    call_span,
+                    format!(
+                        "'{}' expects {} to {} argument(s), found {}",
+                        callee_label,
+                        min_arity,
+                        max_arity,
+                        args.len()
+                    ),
+                );
+            }
+        }
+
+        let fixed_count = if is_variadic {
+            params.len().saturating_sub(1)
+        } else {
+            params.len()
+        };
+        let variadic_ty = if is_variadic {
+            params.last().map(|t| t.list_elem().unwrap_or(t).clone())
+        } else {
+            None
+        };
+
+        let mut lowered_args = Vec::with_capacity(args.len());
+        for (i, arg) in args.iter().enumerate() {
+            let expected_ty = if i < fixed_count {
+                params.get(i)
+            } else {
+                variadic_ty.as_ref()
+            };
+            let lowered = self.lower_expr_with_expected(&arg.value, expected_ty);
+            if let Some(exp_ty) = expected_ty {
+                match self.coerce_expr_to(lowered.clone(), exp_ty) {
+                    Some(coerced) => lowered_args.push(coerced),
+                    None => {
+                        self.diagnostics.error(
+                            arg.span,
+                            format!(
+                                "argument {} to '{}' has incompatible type: expected '{}', found '{}'",
+                                i + 1,
+                                callee_label,
+                                exp_ty,
+                                lowered.ty()
+                            ),
+                        );
+                        lowered_args.push(lowered);
+                    }
+                }
+            } else {
+                lowered_args.push(lowered);
+            }
+        }
+        lowered_args
+    }
+
+    fn lower_call(
+        &mut self,
+        callee: &ast::Expr,
+        args: &[ast::Argument],
+        call_span: Span,
+    ) -> HirExpr {
+        if let ast::ExprKind::MemberAccess { object, field } = &callee.node {
+            return self.lower_method_call(object, field, args, call_span);
+        }
+
+        if let ast::ExprKind::Ident(name) = &callee.node {
+            // 1. Local or captured variable takes lexical precedence over builtins/globals
+            if let Some((pos, cap_ty)) = self.find_capture(name) {
+                let lowered_args: Vec<HirExpr> =
+                    args.iter().map(|a| self.lower_expr(&a.value)).collect();
+                if matches!(cap_ty, TyKind::Closure | TyKind::Any) {
+                    return HirExpr::ClosureCall {
+                        closure: Box::new(HirExpr::CaptureGet {
+                            idx: pos,
+                            ty: TyKind::Closure,
+                        }),
+                        args: lowered_args,
+                        ret_ty: TyKind::Int64,
+                    };
+                } else {
+                    self.diagnostics.error(
+                        call_span,
+                        format!("cannot call variable '{}' of non-callable type '{}'", name, cap_ty),
+                    );
+                    return Self::poison_expr();
+                }
+            }
+            if let Some(var_ty) = self.lookup_var(name) {
+                let lowered_args: Vec<HirExpr> =
+                    args.iter().map(|a| self.lower_expr(&a.value)).collect();
+                if matches!(var_ty, TyKind::Closure | TyKind::Any) {
+                    return HirExpr::ClosureCall {
+                        closure: Box::new(HirExpr::Var {
+                            name: name.clone(),
+                            ty: TyKind::Closure,
+                        }),
+                        args: lowered_args,
+                        ret_ty: TyKind::Int64,
+                    };
+                } else {
+                    self.diagnostics.error(
+                        call_span,
+                        format!("cannot call variable '{}' of non-callable type '{}'", name, var_ty),
+                    );
+                    return Self::poison_expr();
+                }
+            }
+
+            // 2. Core language builtins
+            match name.as_str() {
+                "print" => {
+                    let mut lowered_args = Vec::with_capacity(args.len());
+                    for a in args {
+                        let lowered = self.lower_expr(&a.value);
+                        if lowered.ty() == TyKind::Void {
+                            self.diagnostics.error(
+                                a.span,
+                                "cannot pass void expression to 'print'".to_string(),
+                            );
+                        }
+                        lowered_args.push(lowered);
+                    }
+                    if lowered_args.len() == 1 {
+                        let arg = lowered_args.into_iter().next().unwrap();
+                        let arg_ty = arg.ty();
+                        return HirExpr::PrintCall {
+                            arg: Box::new(arg),
+                            arg_ty,
+                        };
+                    } else {
+                        return HirExpr::Call {
+                            func: "__print_multi".to_string(),
+                            args: lowered_args,
+                            ty: TyKind::Void,
+                        };
+                    }
+                }
+                "str" => {
+                    if args.len() != 1 {
+                        for a in args {
+                            let _ = self.lower_expr(&a.value);
+                        }
+                        self.diagnostics.error(
+                            call_span,
+                            format!("'str' expects 1 argument, found {}", args.len()),
+                        );
+                        return HirExpr::StringLit(String::new());
+                    }
+                    let arg = self.lower_expr(&args[0].value);
+                    let arg_ty = arg.ty();
+                    if arg_ty == TyKind::Void {
+                        self.diagnostics.error(
+                            args[0].span,
+                            "cannot convert void expression to 'str'".to_string(),
+                        );
+                    }
+                    if arg_ty == TyKind::Bool {
+                        return HirExpr::StrFromBoolCall { arg: Box::new(arg) };
+                    }
+                    return HirExpr::StrCall {
+                        arg: Box::new(arg),
+                        arg_ty,
+                    };
+                }
+                "len" => {
+                    if args.len() != 1 {
+                        for a in args {
+                            let _ = self.lower_expr(&a.value);
+                        }
+                        self.diagnostics.error(
+                            call_span,
+                            format!("'len' expects 1 argument, found {}", args.len()),
+                        );
+                        return HirExpr::IntLit(0);
+                    }
+                    let arg = self.lower_expr(&args[0].value);
+                    let arg_ty = arg.ty();
+                    if !matches!(
+                        arg_ty,
+                        TyKind::String
+                            | TyKind::List(_)
+                            | TyKind::Tuple
+                            | TyKind::Dict
+                            | TyKind::Vector
+                            | TyKind::Tensor
+                            | TyKind::Any
+                            | TyKind::PyObject
+                    ) {
+                        self.diagnostics.error(
+                            args[0].span,
+                            format!("'len' expects a string or container, found '{}'", arg_ty),
+                        );
+                    }
+                    return HirExpr::LenCall {
+                        arg: Box::new(arg),
+                        arg_ty,
+                    };
+                }
+                "range" => {
+                    if args.is_empty() || args.len() > 3 {
+                        for a in args {
+                            let _ = self.lower_expr(&a.value);
+                        }
+                        self.diagnostics.error(
+                            call_span,
+                            format!("'range' expects 1 to 3 arguments, found {}", args.len()),
+                        );
+                        return HirExpr::RangeCall {
+                            start: Box::new(HirExpr::IntLit(0)),
+                            stop: Box::new(HirExpr::IntLit(0)),
+                            step: Box::new(HirExpr::IntLit(1)),
+                        };
+                    }
+                    let mut lowered_args = Vec::with_capacity(args.len());
+                    for a in args {
+                        let lowered = self.lower_expr(&a.value);
+                        if !lowered.ty().is_numeric() && lowered.ty() != TyKind::Any {
+                            self.diagnostics.error(
+                                a.span,
+                                format!(
+                                    "'range' argument must be numeric, found '{}'",
+                                    lowered.ty()
+                                ),
+                            );
+                        }
+                        lowered_args.push(lowered);
+                    }
+                    let mut iter = lowered_args.into_iter();
+                    let first = iter.next().unwrap_or(HirExpr::IntLit(0));
+                    let second = iter.next();
+                    let third = iter.next();
+                    let (start, stop, step) = match (second, third) {
+                        (None, None) => (HirExpr::IntLit(0), first, HirExpr::IntLit(1)),
+                        (Some(s), None) => (first, s, HirExpr::IntLit(1)),
+                        (Some(s), Some(st)) => (first, s, st),
+                        (None, Some(st)) => (HirExpr::IntLit(0), first, st),
+                    };
+                    return HirExpr::RangeCall {
+                        start: Box::new(start),
+                        stop: Box::new(stop),
+                        step: Box::new(step),
+                    };
+                }
+                "type" => {
+                    if args.len() != 1 {
+                        for a in args {
+                            let _ = self.lower_expr(&a.value);
+                        }
+                        self.diagnostics.error(
+                            call_span,
+                            format!("'type' expects 1 argument, found {}", args.len()),
+                        );
+                        return HirExpr::StringLit(String::new());
+                    }
+                    let arg = self.lower_expr(&args[0].value);
+                    let arg_ty = arg.ty();
+                    if arg_ty == TyKind::Void {
+                        self.diagnostics.error(
+                            args[0].span,
+                            "cannot inspect type of void expression".to_string(),
+                        );
+                    }
+                    return HirExpr::TypeOfCall {
+                        arg: Box::new(arg),
+                        arg_ty,
+                    };
+                }
+                "int" => {
+                    if args.len() != 1 {
+                        for a in args {
+                            let _ = self.lower_expr(&a.value);
+                        }
+                        self.diagnostics.error(
+                            call_span,
+                            format!("'int' expects 1 argument, found {}", args.len()),
+                        );
+                        return HirExpr::IntLit(0);
+                    }
+                    let arg = self.lower_expr(&args[0].value);
+                    let arg_ty = arg.ty();
+                    if !matches!(
+                        arg_ty,
+                        TyKind::Int64
+                            | TyKind::Float64
+                            | TyKind::Bool
+                            | TyKind::String
+                            | TyKind::Any
+                    ) {
+                        self.diagnostics.error(
+                            args[0].span,
+                            format!("cannot convert '{}' to 'int'", arg_ty),
+                        );
+                    }
+                    return HirExpr::IntCastCall {
+                        arg: Box::new(arg),
+                        arg_ty,
+                    };
+                }
+                "float" => {
+                    if args.len() != 1 {
+                        for a in args {
+                            let _ = self.lower_expr(&a.value);
+                        }
+                        self.diagnostics.error(
+                            call_span,
+                            format!("'float' expects 1 argument, found {}", args.len()),
+                        );
+                        return HirExpr::FloatLit(0.0);
+                    }
+                    let arg = self.lower_expr(&args[0].value);
+                    let arg_ty = arg.ty();
+                    if !matches!(
+                        arg_ty,
+                        TyKind::Int64
+                            | TyKind::Float64
+                            | TyKind::Bool
+                            | TyKind::String
+                            | TyKind::Any
+                    ) {
+                        self.diagnostics.error(
+                            args[0].span,
+                            format!("cannot convert '{}' to 'float'", arg_ty),
+                        );
+                    }
+                    return HirExpr::FloatCastCall {
+                        arg: Box::new(arg),
+                        arg_ty,
+                    };
+                }
+                "append" => {
+                    if args.len() != 2 {
+                        for a in args {
+                            let _ = self.lower_expr(&a.value);
+                        }
+                        self.diagnostics.error(
+                            call_span,
+                            format!("'append' expects 2 arguments, found {}", args.len()),
+                        );
+                        return HirExpr::NoneLit;
+                    }
+                    let list = self.lower_expr(&args[0].value);
+                    let list_ty = list.ty();
+                    if !matches!(list_ty, TyKind::List(_) | TyKind::Any) {
+                        self.diagnostics.error(
+                            args[0].span,
+                            format!(
+                                "first argument to 'append' must be a list, found '{}'",
+                                list_ty
+                            ),
+                        );
+                    }
+                    let item = if let TyKind::List(ref elem_ty) = list_ty {
+                        let raw_item = self.lower_expr_with_expected(&args[1].value, Some(elem_ty));
+                        if **elem_ty != TyKind::Any {
+                            match self.coerce_expr_to(raw_item.clone(), elem_ty) {
+                                Some(coerced) => coerced,
+                                None => {
+                                    self.diagnostics.error(
+                                        args[1].span,
+                                        format!(
+                                            "cannot append '{}' to '{}'",
+                                            raw_item.ty(),
+                                            list_ty
+                                        ),
+                                    );
+                                    raw_item
+                                }
+                            }
+                        } else {
+                            raw_item
+                        }
+                    } else {
+                        self.lower_expr(&args[1].value)
+                    };
+                    let item_ty = item.ty();
+                    return HirExpr::AppendCall {
+                        list: Box::new(list),
+                        item: Box::new(item),
+                        item_ty,
+                    };
+                }
+                "run_task" => {
+                    if args.len() != 1 {
+                        for a in args {
+                            let _ = self.lower_expr(&a.value);
+                        }
+                        self.diagnostics.error(
+                            call_span,
+                            format!("'run_task' expects 1 argument, found {}", args.len()),
+                        );
+                        return HirExpr::NoneLit;
+                    }
+                    let task = self.lower_expr(&args[0].value);
+                    if !matches!(task.ty(), TyKind::Task | TyKind::Any) {
+                        self.diagnostics.error(
+                            args[0].span,
+                            format!("'run_task' expects a task, found '{}'", task.ty()),
+                        );
+                    }
+                    let ret_ty = self.await_inner_ty(&task);
+                    return HirExpr::RunTask {
+                        task: Box::new(task),
+                        ret_ty,
+                    };
+                }
+                _ => {}
+            }
+
+            // 3. User-defined / imported / extern functions (take priority over stdlib intrinsics)
+            if let Some(sig) = self.functions.get(name).cloned() {
+                let lowered_args = self.lower_and_check_args(
+                    name,
+                    &sig.params,
+                    sig.min_arity,
+                    sig.is_variadic,
+                    args,
+                    call_span,
+                );
+                if self.extern_names.contains(name) {
+                    let arg_types = sig.params.clone();
+                    return HirExpr::RuntimeIntrinsic {
+                        func: name.clone(),
+                        args: lowered_args,
+                        arg_types,
+                        ret_ty: sig.return_ty,
+                    };
+                }
+                let call_ty = if sig.is_async {
+                    TyKind::Task
+                } else {
+                    sig.return_ty
+                };
+                return HirExpr::Call {
+                    func: name.clone(),
+                    args: lowered_args,
+                    ty: call_ty,
+                };
+            }
+
+            // 4. Table-driven stdlib intrinsics
+            let prev_diags = self.diagnostics.diagnostics.len();
+            if let Some(intr) = self.lower_stdlib_intrinsic(name, args, call_span) {
+                if self.diagnostics.diagnostics.len() > prev_diags
+                    && matches!(intr, HirExpr::NoneLit)
+                {
+                    return Self::poison_expr();
+                }
+                return intr;
+            }
+            if is_stdlib_intrinsic(name) {
+                return Self::poison_expr();
+            }
+
+            // 5. Constructor call sugar: `ClassName(args)`
+            if self.classes.contains_key(name) {
+                return self.lower_constructor_call(name, args, call_span);
+            }
+
+            // 6. Python bridge feature hint or unknown function diagnostic
+            for a in args {
+                let _ = self.lower_expr(&a.value);
+            }
+            if name.starts_with("py_") && !cfg!(feature = "python") {
+                self.diagnostics.error(
+                    call_span,
+                    format!(
+                        "unknown function '{}'; rebuild with --features python to enable the Python bridge",
+                        name
+                    ),
+                );
+                return Self::poison_expr();
+            }
+
+            if let Some(ref cls_name) = self.current_class {
+                if self.is_local_or_captured_var("self") {
+                    if let Some(info) = self.classes.get(cls_name) {
+                        if info.methods.contains_key(name) {
+                            self.diagnostics.error(
+                                callee.span,
+                                format!(
+                                    "unknown function '{}' (did you mean 'self.{}(...)'?)",
+                                    name, name
+                                ),
+                            );
+                            return Self::poison_expr();
+                        }
+                    }
+                }
+            }
+
+            self.diagnostics
+                .error(callee.span, format!("unknown function '{}'", name));
+            HirExpr::Call {
+                func: name.clone(),
+                args: Vec::new(),
+                ty: TyKind::Any,
+            }
+        } else {
+            let callee_expr = self.lower_expr(callee);
+            let lowered_args: Vec<HirExpr> =
+                args.iter().map(|a| self.lower_expr(&a.value)).collect();
+            let callee_ty = callee_expr.ty();
+            if matches!(callee_ty, TyKind::Closure | TyKind::Any) {
+                HirExpr::ClosureCall {
+                    closure: Box::new(callee_expr),
+                    args: lowered_args,
+                    ret_ty: TyKind::Int64,
+                }
+            } else {
+                self.diagnostics.error(
+                    call_span,
+                    format!("cannot call value of non-callable type '{}'", callee_ty),
+                );
+                Self::poison_expr()
+            }
+        }
+    }
+
+    fn lower_method_call(
+        &mut self,
+        object: &ast::Expr,
+        method_ident: &ast::Spanned<String>,
+        args: &[ast::Argument],
+        call_span: Span,
+    ) -> HirExpr {
+        let method = method_ident.node.as_str();
+
+        // Check for static method call: ClassName.method(args)
+        if let ast::ExprKind::Ident(name) = &object.node {
+            if !self.is_local_or_captured_var(name) {
+                if let Some(info) = self.classes.get(name).cloned() {
+                    if info.static_methods.contains_key(method) {
+                        if info.private_methods.contains(&method.to_string())
+                            && self.current_class.as_deref() != Some(name.as_str())
+                        {
+                            self.diagnostics.error(
+                                call_span,
+                                format!(
+                                    "cannot call private method '{}' of class '{}'",
+                                    method, name
+                                ),
+                            );
+                        }
+                        let mangled = format!("{}_{}", name, method);
+                        if let Some(sig) = self.functions.get(&mangled).cloned() {
+                            let label = format!("{}.{}", name, method);
+                            let lowered_args = self.lower_and_check_args(
+                                &label,
+                                &sig.params,
+                                sig.min_arity,
+                                sig.is_variadic,
+                                args,
+                                call_span,
+                            );
+                            let call_ty = if sig.is_async {
+                                TyKind::Task
+                            } else {
+                                sig.return_ty
+                            };
+                            return HirExpr::StaticCall {
+                                method_name: mangled,
+                                args: lowered_args,
+                                ty: call_ty,
+                            };
+                        }
+                    } else if info.methods.contains_key(method) {
+                        for a in args {
+                            let _ = self.lower_expr(&a.value);
+                        }
+                        self.diagnostics.error(
+                            call_span,
+                            format!(
+                                "method '{}' of '{}' is an instance method, not '@static'",
+                                method, name
+                            ),
+                        );
+                        return Self::poison_expr();
+                    } else {
+                        for a in args {
+                            let _ = self.lower_expr(&a.value);
+                        }
+                        self.diagnostics.error(
+                            method_ident.span,
+                            format!("class '{}' has no static method '{}'", name, method),
+                        );
+                        return Self::poison_expr();
+                    }
+                }
+            }
+        }
+
+        let obj = self.lower_expr(object);
+        let obj_ty = obj.ty();
+
+        if matches!(obj_ty, TyKind::Nullable(_)) {
+            for a in args {
+                let _ = self.lower_expr(&a.value);
+            }
+            self.diagnostics.error(
+                call_span,
+                format!(
+                    "cannot access member '{}' on nullable type '{}'; check '!= none' or cast first",
+                    method, obj_ty
+                ),
+            );
+            return Self::poison_expr();
+        }
+
+        if let Some(class_name) = Self::object_class_name(&obj).map(|s| s.to_string()) {
+            if let Some(info) = self.classes.get(&class_name).cloned() {
+                if !info.methods.contains_key(method) {
+                    for a in args {
+                        let _ = self.lower_expr(&a.value);
+                    }
+                    if info.static_methods.contains_key(method) {
+                        self.diagnostics.error(
+                            call_span,
+                            format!(
+                                "method '{}' of '{}' is '@static'; call it as '{}.{}()'",
+                                method, class_name, class_name, method
+                            ),
+                        );
+                    } else {
+                        self.diagnostics.error(
+                            method_ident.span,
+                            format!("type '{}' has no method '{}'", class_name, method),
+                        );
+                    }
+                    return Self::poison_expr();
+                }
+
+                if info.private_methods.contains(&method.to_string())
+                    && self.current_class.as_deref() != Some(class_name.as_str())
+                {
+                    self.diagnostics.error(
+                        call_span,
+                        format!(
+                            "cannot call private method '{}' of class '{}'",
+                            method, class_name
+                        ),
+                    );
+                }
+
+                let mangled = format!("{}_{}", class_name, method);
+                if let Some(sig) = self.functions.get(&mangled).cloned() {
+                    let method_params = if sig.params.is_empty() {
+                        &[][..]
+                    } else {
+                        &sig.params[1..]
+                    };
+                    let method_min_arity = sig.min_arity.saturating_sub(1);
+                    let label = format!("{}.{}", class_name, method);
+                    let lowered_args = self.lower_and_check_args(
+                        &label,
+                        method_params,
+                        method_min_arity,
+                        sig.is_variadic,
+                        args,
+                        call_span,
+                    );
+                    let call_ty = if sig.is_async {
+                        TyKind::Task
+                    } else {
+                        sig.return_ty
+                    };
+                    return HirExpr::MethodCall {
+                        object: Box::new(obj),
+                        method_name: mangled,
+                        args: lowered_args,
+                        ty: call_ty,
+                    };
+                }
+            }
+        }
+
+        let lowered_args: Vec<HirExpr> = args.iter().map(|a| self.lower_expr(&a.value)).collect();
+        if matches!(obj_ty, TyKind::Any | TyKind::Object | TyKind::PyObject) {
+            let mangled = format!("unknown_{}", method);
+            HirExpr::MethodCall {
+                object: Box::new(obj),
+                method_name: mangled,
+                args: lowered_args,
+                ty: TyKind::Any,
+            }
+        } else {
+            self.diagnostics.error(
+                method_ident.span,
+                format!("type '{}' has no method '{}'", obj_ty, method),
+            );
+            Self::poison_expr()
+        }
+    }
+
+    fn lower_member_access(
+        &mut self,
+        object: &ast::Expr,
+        field: &ast::Spanned<String>,
+        expr_span: Span,
+    ) -> HirExpr {
+        if let ast::ExprKind::Ident(name) = &object.node {
+            if !self.is_local_or_captured_var(name) {
+                if let Some(variants) = self.enums.get(name) {
+                    if let Some(&disc) = variants.get(&field.node) {
+                        return HirExpr::IntLit(disc);
+                    } else {
+                        self.diagnostics.error(
+                            field.span,
+                            format!("enum '{}' has no variant '{}'", name, field.node),
+                        );
+                        return HirExpr::IntLit(0);
+                    }
+                }
+
+                if let Some(info) = self.classes.get(name).cloned() {
+                    if info.static_methods.contains_key(&field.node) {
+                        if info.private_methods.contains(&field.node)
+                            && self.current_class.as_deref() != Some(name.as_str())
+                        {
+                            self.diagnostics.error(
+                                field.span,
+                                format!(
+                                    "cannot access private method '{}' of class '{}'",
+                                    field.node, name
+                                ),
+                            );
+                        }
+                        let mangled = format!("{}_{}", name, field.node);
+                        return HirExpr::Var {
+                            name: mangled,
+                            ty: TyKind::Closure,
+                        };
+                    } else {
+                        self.diagnostics.error(
+                            field.span,
+                            format!("class '{}' has no static member '{}'", name, field.node),
+                        );
+                        return Self::poison_expr();
+                    }
+                }
+            }
+        }
+
+        let obj = self.lower_expr(object);
+        if let Some((field_idx, field_ty)) = self.resolve_field(&obj, field, expr_span) {
+            HirExpr::FieldGet {
+                object: Box::new(obj),
+                field_idx,
+                field_ty,
+            }
+        } else {
+            Self::poison_expr()
+        }
+    }
+
+    fn lower_new(
+        &mut self,
+        type_ref: &ast::TypeRef,
+        args: &[ast::Argument],
+        expr_span: Span,
+    ) -> HirExpr {
+        if type_ref.segments.len() != 1 || type_ref.nullable || !type_ref.type_args.is_empty() {
+            for a in args {
+                let _ = self.lower_expr(&a.value);
+            }
+            let display = type_ref
+                .segments
+                .iter()
+                .map(|s| s.node.as_str())
+                .collect::<Vec<_>>()
+                .join(".");
+            self.diagnostics.error(
+                type_ref.span,
+                format!("cannot instantiate type '{}' with 'new'", display),
+            );
+            return Self::poison_expr();
+        }
+        let name = type_ref.segments[0].node.as_str();
+        if !self.classes.contains_key(name) {
+            for a in args {
+                let _ = self.lower_expr(&a.value);
+            }
+            self.diagnostics
+                .error(type_ref.span, format!("unknown class or struct '{}'", name));
+            return Self::poison_expr();
+        }
+        self.lower_constructor_call(name, args, expr_span)
+    }
+
+    fn lower_constructor_call(
+        &mut self,
+        name: &str,
+        args: &[ast::Argument],
+        call_span: Span,
+    ) -> HirExpr {
+        let Some(info) = self.classes.get(name).cloned() else {
+            for a in args {
+                let _ = self.lower_expr(&a.value);
+            }
+            self.diagnostics
+                .error(call_span, format!("unknown class or struct '{}'", name));
+            return Self::poison_expr();
+        };
+
+        let lowered_args = if info.has_init {
+            let init_mangled = format!("{}__init", name);
+            if let Some(sig) = self.functions.get(&init_mangled).cloned() {
+                let init_params = if sig.params.is_empty() {
+                    &[][..]
+                } else {
+                    &sig.params[1..]
+                };
+                let init_min_arity = sig.min_arity.saturating_sub(1);
+                self.lower_and_check_args(
+                    name,
+                    init_params,
+                    init_min_arity,
+                    sig.is_variadic,
+                    args,
+                    call_span,
+                )
+            } else {
+                args.iter().map(|a| self.lower_expr(&a.value)).collect()
+            }
+        } else {
+            let field_tys: Vec<TyKind> = info.fields.iter().map(|(_, t, _)| t.clone()).collect();
+            if args.is_empty() {
+                Vec::new()
+            } else {
+                let trailing_have_defaults =
+                    (args.len()..info.fields.len()).all(|idx| Self::class_field_has_default(&info, idx));
+                if args.len() > field_tys.len()
+                    || (args.len() < field_tys.len() && !trailing_have_defaults)
+                {
+                    self.diagnostics.error(
+                        call_span,
+                        format!(
+                            "constructor '{}' expects 0 or {} argument(s), found {}",
+                            name,
+                            field_tys.len(),
+                            args.len()
+                        ),
+                    );
+                }
+                let mut out = Vec::with_capacity(args.len());
+                for (i, arg) in args.iter().enumerate() {
+                    let exp = field_tys.get(i);
+                    let lowered = self.lower_expr_with_expected(&arg.value, exp);
+                    if let Some(exp_ty) = exp {
+                        match self.coerce_expr_to(lowered.clone(), exp_ty) {
+                            Some(coerced) => out.push(coerced),
+                            None => {
+                                self.diagnostics.error(
+                                    arg.span,
+                                    format!(
+                                        "argument {} to '{}' has incompatible type: expected '{}', found '{}'",
+                                        i + 1,
+                                        name,
+                                        exp_ty,
+                                        lowered.ty()
+                                    ),
+                                );
+                                out.push(lowered);
+                            }
+                        }
+                    } else {
+                        out.push(lowered);
+                    }
+                }
+                out
+            }
+        };
+
+        HirExpr::NewObject {
+            class_name: name.to_string(),
+            class_id: info.class_id,
+            is_structure: info.is_structure,
+            num_fields: info.fields.len(),
+            args: lowered_args,
+            has_init: info.has_init,
+        }
+    }
+
+    fn class_field_has_default(info: &ClassInfo, idx: usize) -> bool {
+        info.field_defaults_hir
+            .get(idx)
+            .and_then(|d| d.as_ref())
+            .is_some()
+            || info
+                .field_defaults_ast
+                .get(idx)
+                .and_then(|d| d.as_ref())
+                .is_some()
+    }
+
+    fn lower_struct_literal(
+        &mut self,
+        type_name: &[ast::Spanned<String>],
+        fields: &[ast::StructLiteralField],
+        expr_span: Span,
+    ) -> HirExpr {
+        let full_name = type_name
+            .iter()
+            .map(|s| s.node.as_str())
+            .collect::<Vec<_>>()
+            .join(".");
+        if type_name.len() != 1 || !self.classes.contains_key(&type_name[0].node) {
+            for sf in fields {
+                let _ = self.lower_expr(&sf.value);
+            }
+            let span = type_name.first().map(|s| s.span).unwrap_or(expr_span);
+            self.diagnostics
+                .error(span, format!("unknown class or struct '{}'", full_name));
+            return Self::poison_expr();
+        }
+
+        let name = type_name[0].node.as_str();
+        let info = self.classes.get(name).unwrap().clone();
+
+        let mut seen_fields = HashSet::new();
+        let mut provided: Vec<Option<HirExpr>> = vec![None; info.fields.len()];
+        for sf in fields {
+            if !seen_fields.insert(sf.name.node.clone()) {
+                self.diagnostics.error(
+                    sf.name.span,
+                    format!("duplicate field '{}' in '{}' literal", sf.name.node, name),
+                );
+            }
+            if let Some((_, field_ty, idx)) =
+                info.fields.iter().find(|(n, _, _)| n == &sf.name.node)
+            {
+                let lowered = self.lower_expr_with_expected(&sf.value, Some(field_ty));
+                let val = match self.coerce_expr_to(lowered.clone(), field_ty) {
+                    Some(coerced) => coerced,
+                    None => {
+                        self.diagnostics.error(
+                            sf.value.span,
+                            format!(
+                                "field '{}.{}' expects '{}', found '{}'",
+                                name,
+                                sf.name.node,
+                                field_ty,
+                                lowered.ty()
+                            ),
+                        );
+                        lowered
+                    }
+                };
+                provided[*idx] = Some(val);
+            } else {
+                let _ = self.lower_expr(&sf.value);
+                self.diagnostics.error(
+                    sf.name.span,
+                    format!("type '{}' has no field '{}'", name, sf.name.node),
+                );
+            }
+        }
+
+        let mut args = Vec::with_capacity(info.fields.len());
+        for (idx, item) in provided.into_iter().enumerate() {
+            if let Some(val) = item {
+                args.push(val);
+            } else if let Some(Some(hir_def)) = info.field_defaults_hir.get(idx) {
+                args.push(hir_def.clone());
+            } else if let Some(Some(ast_def)) = info.field_defaults_ast.get(idx) {
+                let fty = info.fields.get(idx).map(|(_, t, _)| t);
+                let lowered = self.lower_expr_with_expected(ast_def, fty);
+                let coerced = fty
+                    .and_then(|t| self.coerce_expr_to(lowered.clone(), t))
+                    .unwrap_or(lowered);
+                args.push(coerced);
+            } else {
+                let default_expr = info
+                    .fields
+                    .get(idx)
+                    .map(|(_, t, _)| Self::default_expr_for_type(t))
+                    .unwrap_or(HirExpr::NoneLit);
+                args.push(default_expr);
+            }
+        }
+
+        HirExpr::NewObject {
+            class_name: name.to_string(),
+            class_id: info.class_id,
+            is_structure: info.is_structure,
+            num_fields: info.fields.len(),
+            args,
+            has_init: false,
+        }
+    }
+
+    fn index_get_ret_ty(obj_ty: &TyKind) -> TyKind {
+        match obj_ty {
+            TyKind::List(elem) => (**elem).clone(),
+            TyKind::Vector | TyKind::Tensor => TyKind::Float64,
+            TyKind::String => TyKind::String,
+            TyKind::Tuple | TyKind::Dict | TyKind::Any | TyKind::PyObject => TyKind::Any,
+            _ => TyKind::Any,
+        }
+    }
+
+    fn expected_index_assign_elem_ty(obj_ty: &TyKind) -> Option<TyKind> {
+        match obj_ty {
+            TyKind::List(elem) => Some((**elem).clone()),
+            TyKind::Vector => Some(TyKind::Float64),
+            _ => None,
+        }
+    }
+
+    fn validate_index_assign_target(
+        &mut self,
+        obj_ty: &TyKind,
+        idx: &HirExpr,
+        idx_span: Span,
+        assign_span: Span,
+    ) {
+        let idx_ty = idx.ty();
+        match obj_ty {
+            TyKind::List(_) | TyKind::Vector => {
+                if !matches!(idx_ty, TyKind::Int64 | TyKind::Any) {
+                    self.diagnostics.error(
+                        idx_span,
+                        format!("index for '{}' must be 'int', found '{}'", obj_ty, idx_ty),
+                    );
+                }
+            }
+            TyKind::Dict | TyKind::Any | TyKind::PyObject => {}
+            TyKind::Tuple | TyKind::String => {
+                self.diagnostics.error(
+                    assign_span,
+                    format!("cannot assign to index of immutable type '{}'", obj_ty),
+                );
+            }
+            TyKind::Nullable(_) => {
+                self.diagnostics.error(
+                    assign_span,
+                    format!(
+                        "cannot index nullable type '{}'; check '!= none' or cast first",
+                        obj_ty
+                    ),
+                );
+            }
+            _ => {
+                self.diagnostics.error(
+                    assign_span,
+                    format!("type '{}' does not support index assignment", obj_ty),
+                );
+            }
+        }
+    }
+
+    fn validate_and_coerce_index_assign_value(
+        &mut self,
+        obj_ty: &TyKind,
+        value: HirExpr,
+        val_span: Span,
+    ) -> HirExpr {
+        match obj_ty {
+            TyKind::List(elem) if **elem != TyKind::Any => {
+                match self.coerce_expr_to(value.clone(), elem) {
+                    Some(coerced) => coerced,
+                    None => {
+                        self.diagnostics.error(
+                            val_span,
+                            format!(
+                                "cannot assign '{}' to element of '{}' (expected '{}')",
+                                value.ty(),
+                                obj_ty,
+                                elem
+                            ),
+                        );
+                        value
+                    }
+                }
+            }
+            TyKind::Vector => match self.coerce_expr_to(value.clone(), &TyKind::Float64) {
+                Some(coerced) => coerced,
+                None => {
+                    self.diagnostics.error(
+                        val_span,
+                        format!(
+                            "cannot assign '{}' to element of 'vec' (expected 'float')",
+                            value.ty()
+                        ),
+                    );
+                    value
+                }
+            },
+            _ => {
+                if value.ty() == TyKind::Void {
+                    self.diagnostics.error(
+                        val_span,
+                        "cannot assign void expression to container element".to_string(),
+                    );
+                }
+                value
+            }
+        }
+    }
+
+    fn lower_index(
+        &mut self,
+        object: &ast::Expr,
+        index: &ast::IndexKind,
+        expr_span: Span,
+    ) -> HirExpr {
+        let obj = self.lower_expr(object);
+        let obj_ty = obj.ty();
+
+        if matches!(obj_ty, TyKind::Nullable(_)) {
+            match index {
+                ast::IndexKind::Single(idx_expr) => {
+                    let _ = self.lower_expr(idx_expr);
+                }
+                ast::IndexKind::Slice { start, end, step } => {
+                    if let Some(s) = start {
+                        let _ = self.lower_expr(s);
+                    }
+                    if let Some(e) = end {
+                        let _ = self.lower_expr(e);
+                    }
+                    if let Some(st) = step {
+                        let _ = self.lower_expr(st);
+                    }
+                }
+            }
+            self.diagnostics.error(
+                expr_span,
+                format!(
+                    "cannot index nullable type '{}'; check '!= none' or cast first",
+                    obj_ty
+                ),
+            );
+            return Self::poison_expr();
+        }
+
+        match index {
+            ast::IndexKind::Single(idx_expr) => {
+                let idx = self.lower_expr(idx_expr);
+                let idx_ty = idx.ty();
+                let ret_ty = match &obj_ty {
+                    TyKind::List(elem) => {
+                        if !matches!(idx_ty, TyKind::Int64 | TyKind::Any) {
+                            self.diagnostics.error(
+                                idx_expr.span,
+                                format!("list index must be 'int', found '{}'", idx_ty),
+                            );
+                        }
+                        (**elem).clone()
+                    }
+                    TyKind::Vector | TyKind::Tensor => {
+                        if !matches!(idx_ty, TyKind::Int64 | TyKind::Any) {
+                            self.diagnostics.error(
+                                idx_expr.span,
+                                format!("'{}' index must be 'int', found '{}'", obj_ty, idx_ty),
+                            );
+                        }
+                        TyKind::Float64
+                    }
+                    TyKind::String => {
+                        if !matches!(idx_ty, TyKind::Int64 | TyKind::Any) {
+                            self.diagnostics.error(
+                                idx_expr.span,
+                                format!("string index must be 'int', found '{}'", idx_ty),
+                            );
+                        }
+                        TyKind::String
+                    }
+                    TyKind::Tuple => {
+                        if !matches!(idx_ty, TyKind::Int64 | TyKind::Any) {
+                            self.diagnostics.error(
+                                idx_expr.span,
+                                format!("tuple index must be 'int', found '{}'", idx_ty),
+                            );
+                        }
+                        TyKind::Any
+                    }
+                    TyKind::Dict | TyKind::Any | TyKind::PyObject => TyKind::Any,
+                    _ => {
+                        self.diagnostics.error(
+                            expr_span,
+                            format!("type '{}' is not indexable", obj_ty),
+                        );
+                        TyKind::Any
+                    }
+                };
+                HirExpr::IndexGet {
+                    object: Box::new(obj),
+                    index: Box::new(idx),
+                    obj_ty,
+                    ret_ty,
+                }
+            }
+            ast::IndexKind::Slice { start, end, step } => {
+                if !matches!(
+                    obj_ty,
+                    TyKind::List(_)
+                        | TyKind::String
+                        | TyKind::Vector
+                        | TyKind::Tuple
+                        | TyKind::Tensor
+                        | TyKind::Any
+                        | TyKind::PyObject
+                ) {
+                    self.diagnostics
+                        .error(expr_span, format!("type '{}' cannot be sliced", obj_ty));
+                }
+                let s = match start {
+                    Some(se) => {
+                        let lowered = self.lower_expr(se);
+                        if !matches!(lowered.ty(), TyKind::Int64 | TyKind::Any) {
+                            self.diagnostics.error(
+                                se.span,
+                                format!("slice start must be 'int', found '{}'", lowered.ty()),
+                            );
+                        }
+                        lowered
+                    }
+                    None => HirExpr::IntLit(0),
+                };
+                let e = match end {
+                    Some(ee) => {
+                        let lowered = self.lower_expr(ee);
+                        if !matches!(lowered.ty(), TyKind::Int64 | TyKind::Any) {
+                            self.diagnostics.error(
+                                ee.span,
+                                format!("slice end must be 'int', found '{}'", lowered.ty()),
+                            );
+                        }
+                        lowered
+                    }
+                    None => HirExpr::IntLit(i64::MAX),
+                };
+                if let Some(ste) = step {
+                    let lowered = self.lower_expr(ste);
+                    if !matches!(lowered.ty(), TyKind::Int64 | TyKind::Any) {
+                        self.diagnostics.error(
+                            ste.span,
+                            format!("slice step must be 'int', found '{}'", lowered.ty()),
+                        );
+                    }
+                }
+                HirExpr::SliceGet {
+                    object: Box::new(obj),
+                    start: Box::new(s),
+                    end: Box::new(e),
+                    obj_ty,
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Compositional class & field resolution (zero side-tables!)
+    // -----------------------------------------------------------------------
+
+    fn is_local_or_captured_var(&self, name: &str) -> bool {
+        if let Some(ref captures) = self.current_captures {
+            if captures.iter().any(|(n, _)| n == name) {
+                return true;
+            }
+        }
+        self.lookup_declared_var(name).is_some()
+    }
+
+    fn object_class_name(expr: &HirExpr) -> Option<String> {
+        expr.ty().class_name().map(|s| s.to_string())
+    }
+
+    fn resolve_field(
+        &mut self,
+        obj_expr: &HirExpr,
+        field: &ast::Spanned<String>,
+        access_span: Span,
+    ) -> Option<(usize, TyKind)> {
+        let obj_ty = obj_expr.ty();
+        if matches!(obj_ty, TyKind::Nullable(_)) {
+            self.diagnostics.error(
+                access_span,
+                format!(
+                    "cannot access member '{}' on nullable type '{}'; check '!= none' or cast first",
+                    field.node, obj_ty
+                ),
+            );
+            return None;
+        }
+
+        if let Some(class_name) = Self::object_class_name(obj_expr) {
+            if let Some(info) = self.classes.get(&class_name).cloned() {
+                for (name, ty, idx) in &info.fields {
+                    if name == &field.node {
+                        if info.private_fields.contains(name)
+                            && self.current_class.as_deref() != Some(class_name.as_str())
+                        {
+                            self.diagnostics.error(
+                                field.span,
+                                format!(
+                                    "cannot access private field '{}' of class '{}'",
+                                    field.node, class_name
+                                ),
+                            );
+                            return None;
+                        }
+                        return Some((*idx, ty.clone()));
+                    }
+                }
+                self.diagnostics.error(
+                    field.span,
+                    format!("type '{}' has no field '{}'", class_name, field.node),
+                );
+                return None;
+            }
+        }
+
+        self.diagnostics.error(
+            access_span,
+            format!(
+                "cannot access field '{}' on value of type '{}'",
+                field.node, obj_ty
+            ),
+        );
+        None
+    }
+
+    fn resolve_field_for_assign(
+        &mut self,
+        obj_expr: &HirExpr,
+        field: &ast::Spanned<String>,
+        target_span: Span,
+        assign_span: Span,
+    ) -> Option<(usize, TyKind)> {
+        let resolved = self.resolve_field(obj_expr, field, target_span)?;
+        if let Some(cls_name) = Self::object_class_name(obj_expr) {
+            if let Some(info) = self.classes.get(&cls_name) {
+                if info.const_fields.contains(&field.node)
+                    && self.in_init_of_class.as_deref() != Some(cls_name.as_str())
+                {
+                    self.diagnostics.error(
+                        assign_span,
+                        format!(
+                            "cannot assign to const field '{}' of '{}'",
+                            field.node, cls_name
+                        ),
+                    );
+                }
+            }
+        }
+        Some(resolved)
+    }
+
+    // -----------------------------------------------------------------------
+    // Assignability, coercions, and binary operator type checking
+    // -----------------------------------------------------------------------
+
+    fn is_assignable_to(&self, src: &TyKind, dst: &TyKind) -> bool {
+        if src == dst {
+            return true;
+        }
+        if *src == TyKind::Void || *dst == TyKind::Void {
+            return false;
+        }
+        if *src == TyKind::Any || *dst == TyKind::Any {
+            return true;
+        }
+        match (src, dst) {
+            (TyKind::Int64, TyKind::Float64) => true,
+            (TyKind::None, TyKind::Nullable(_)) => true,
+            (TyKind::Nullable(s_inner), TyKind::Nullable(d_inner)) => {
+                s_inner == d_inner
+                    || matches!(
+                        (s_inner.as_ref(), d_inner.as_ref()),
+                        (TyKind::List(a), TyKind::List(b)) if **a == TyKind::Any || **b == TyKind::Any
+                    )
+                    || (s_inner.is_class() && **d_inner == TyKind::Object)
+            }
+            (non_null_src, TyKind::Nullable(d_inner)) => {
+                self.is_assignable_to(non_null_src, d_inner)
+            }
+            (TyKind::List(s_elem), TyKind::List(d_elem)) => {
+                **s_elem == TyKind::Any || **d_elem == TyKind::Any || s_elem == d_elem
+            }
+            (TyKind::Class(_), TyKind::Object) => true,
+            _ => false,
+        }
+    }
+
+    fn coerce_expr_to(&self, expr: HirExpr, dst: &TyKind) -> Option<HirExpr> {
+        let src = expr.ty();
+        if !self.is_assignable_to(&src, dst) {
+            return None;
+        }
+        if src == *dst {
+            return Some(expr);
+        }
+        if *dst == TyKind::Float64 && matches!(src, TyKind::Int64 | TyKind::Any) {
+            return Some(Self::promote_hir_to_float(expr, src));
+        }
+        if *dst == TyKind::Bool && src == TyKind::Any {
+            return Some(HirExpr::BitCast {
+                expr: Box::new(expr),
+                ty: TyKind::Bool,
+            });
+        }
+        if let TyKind::Nullable(ref inner) = dst {
+            let coerced = if src != TyKind::None && !src.is_nullable() {
+                self.coerce_expr_to(expr, inner)?
+            } else {
+                expr
+            };
+            if !inner.is_pointer() && coerced.ty() != *dst {
+                return Some(HirExpr::BitCast {
+                    expr: Box::new(coerced),
+                    ty: dst.clone(),
+                });
+            }
+            return Some(coerced);
+        }
+        if *dst == TyKind::Any && matches!(src, TyKind::Float64 | TyKind::Bool) {
+            return Some(HirExpr::BitCast {
+                expr: Box::new(expr),
+                ty: TyKind::Any,
+            });
+        }
+        Some(expr)
+    }
+
+    fn promote_hir_to_float(expr: HirExpr, src_ty: TyKind) -> HirExpr {
+        match expr {
+            HirExpr::IntLit(v) => HirExpr::FloatLit(v as f64),
+            HirExpr::Unary {
+                op: ast::UnaryOp::Neg,
+                operand,
+                ty: TyKind::Int64,
+            } if matches!(*operand, HirExpr::IntLit(_)) => {
+                let HirExpr::IntLit(v) = *operand else {
+                    unreachable!()
+                };
+                HirExpr::FloatLit(-(v as f64))
+            }
+            other => HirExpr::FloatCastCall {
+                arg: Box::new(other),
+                arg_ty: src_ty,
+            },
+        }
+    }
+
+    fn make_checked_binary_hir(
+        &mut self,
+        op: ast::BinaryOp,
+        left: HirExpr,
+        right: HirExpr,
+        span: Span,
+    ) -> HirExpr {
+        use ast::BinaryOp::*;
+        let lty = left.ty();
+        let rty = right.ty();
+
+        let ty = match op {
+            And | Or => {
+                if !matches!(lty, TyKind::Bool | TyKind::Any)
+                    || !matches!(rty, TyKind::Bool | TyKind::Any)
+                {
+                    self.diagnostics.error(
+                        span,
+                        format!(
+                            "logical operator requires 'bool' operands, found '{}' and '{}'",
+                            lty, rty
+                        ),
+                    );
+                }
+                TyKind::Bool
+            }
+            BitAnd | BitOr | BitXor | Shl | Shr => {
+                if !matches!(lty, TyKind::Int64 | TyKind::Any)
+                    || !matches!(rty, TyKind::Int64 | TyKind::Any)
+                {
+                    self.diagnostics.error(
+                        span,
+                        format!(
+                            "bitwise operator requires 'int' operands, found '{}' and '{}'",
+                            lty, rty
+                        ),
+                    );
+                }
+                TyKind::Int64
+            }
+            Add => {
+                let both_string_like = matches!(lty, TyKind::String | TyKind::Any)
+                    && matches!(rty, TyKind::String | TyKind::Any)
+                    && (lty == TyKind::String || rty == TyKind::String);
+                let both_numeric_like = (lty.is_numeric() || lty == TyKind::Any)
+                    && (rty.is_numeric() || rty == TyKind::Any);
+                if both_string_like {
+                    TyKind::String
+                } else if both_numeric_like {
+                    if lty == TyKind::Float64 || rty == TyKind::Float64 {
+                        TyKind::Float64
+                    } else {
+                        TyKind::Int64
+                    }
+                } else {
+                    self.diagnostics.error(
+                        span,
+                        format!("cannot apply '+' to '{}' and '{}'", lty, rty),
+                    );
+                    if lty == TyKind::String || rty == TyKind::String {
+                        TyKind::String
+                    } else if lty == TyKind::Float64 || rty == TyKind::Float64 {
+                        TyKind::Float64
+                    } else {
+                        TyKind::Int64
+                    }
+                }
+            }
+            Sub | Mul | Div | Mod | Pow => {
+                if !(lty.is_numeric() || lty == TyKind::Any)
+                    || !(rty.is_numeric() || rty == TyKind::Any)
+                {
+                    self.diagnostics.error(
+                        span,
+                        format!(
+                            "arithmetic operator requires numeric operands, found '{}' and '{}'",
+                            lty, rty
+                        ),
+                    );
+                }
+                if lty == TyKind::Float64 || rty == TyKind::Float64 {
+                    TyKind::Float64
+                } else {
+                    TyKind::Int64
+                }
+            }
+            Lt | Gt | Le | Ge => {
+                let valid_numeric = (lty.is_numeric() || lty == TyKind::Any)
+                    && (rty.is_numeric() || rty == TyKind::Any);
+                let valid_string = matches!(lty, TyKind::String | TyKind::Any)
+                    && matches!(rty, TyKind::String | TyKind::Any);
+                if !valid_numeric && !valid_string {
+                    self.diagnostics.error(
+                        span,
+                        format!("cannot order-compare '{}' and '{}'", lty, rty),
+                    );
+                }
+                TyKind::Bool
+            }
+            Eq | Ne | StrictEq => {
+                if !Self::are_equality_comparable(&lty, &rty) {
+                    self.diagnostics.error(
+                        span,
+                        format!("cannot compare '{}' and '{}' for equality", lty, rty),
+                    );
+                }
+                TyKind::Bool
+            }
+        };
+
+        HirExpr::Binary {
+            op,
+            left: Box::new(left),
+            right: Box::new(right),
+            ty,
+        }
+    }
+
+    fn are_equality_comparable(lty: &TyKind, rty: &TyKind) -> bool {
+        if *lty == TyKind::Void || *rty == TyKind::Void {
+            return false;
+        }
+        if lty == rty || *lty == TyKind::Any || *rty == TyKind::Any {
+            return true;
+        }
+        if lty.is_numeric() && rty.is_numeric() {
+            return true;
+        }
+        match (lty, rty) {
+            (TyKind::None, other) | (other, TyKind::None) => {
+                other.is_nullable() || other.is_pointer()
+            }
+            (TyKind::Nullable(inner), other) | (other, TyKind::Nullable(inner)) => {
+                Self::are_equality_comparable(inner, other)
+            }
+            (TyKind::List(a), TyKind::List(b)) => **a == TyKind::Any || **b == TyKind::Any || a == b,
+            (TyKind::Class(_), TyKind::Object) | (TyKind::Object, TyKind::Class(_)) => true,
+            _ => false,
+        }
+    }
+
+    fn binary_result_type(&self, op: ast::BinaryOp, left: &TyKind, right: &TyKind) -> TyKind {
+        use ast::BinaryOp::*;
+        match op {
+            Add if *left == TyKind::String || *right == TyKind::String => TyKind::String,
+            Add | Sub | Mul | Div | Mod | Pow => {
+                if *left == TyKind::Float64 || *right == TyKind::Float64 {
+                    TyKind::Float64
+                } else {
+                    TyKind::Int64
+                }
+            }
+            BitAnd | BitOr | BitXor | Shl | Shr => TyKind::Int64,
+            Eq | Ne | StrictEq | Lt | Gt | Le | Ge | And | Or => TyKind::Bool,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Type unification & return-type inference (Pass 1 & Pass 2)
+    // -----------------------------------------------------------------------
+
+    fn unify_list_element_types(tys: &[TyKind]) -> TyKind {
+        let mut saw_none = false;
+        let mut acc: Option<TyKind> = None;
+
+        for ty in tys {
+            if *ty == TyKind::Any || *ty == TyKind::Void {
+                return TyKind::Any;
+            }
+            if *ty == TyKind::None {
+                saw_none = true;
+                continue;
+            }
+            acc = Some(match acc {
+                None => ty.clone(),
+                Some(prev) if prev == *ty => prev,
+                Some(TyKind::Int64) if *ty == TyKind::Float64 => TyKind::Float64,
+                Some(TyKind::Float64) if *ty == TyKind::Int64 => TyKind::Float64,
+                Some(TyKind::Nullable(ref inner))
+                    if **inner == *ty || (**inner == TyKind::Float64 && *ty == TyKind::Int64) =>
+                {
+                    TyKind::nullable((**inner).clone())
+                }
+                Some(TyKind::Nullable(ref inner))
+                    if **inner == TyKind::Int64 && *ty == TyKind::Float64 =>
+                {
+                    TyKind::nullable(TyKind::Float64)
+                }
+                Some(ref prev_ty)
+                    if matches!(ty, TyKind::Nullable(inner) if **inner == *prev_ty) =>
+                {
+                    ty.clone()
+                }
+                Some(TyKind::Int64)
+                    if matches!(ty, TyKind::Nullable(inner) if **inner == TyKind::Float64) =>
+                {
+                    TyKind::nullable(TyKind::Float64)
+                }
+                Some(TyKind::Float64)
+                    if matches!(ty, TyKind::Nullable(inner) if **inner == TyKind::Int64) =>
+                {
+                    TyKind::nullable(TyKind::Float64)
+                }
+                Some(TyKind::List(ref a)) if matches!(ty, TyKind::List(_)) => {
+                    let TyKind::List(ref b) = ty else {
+                        unreachable!()
+                    };
+                    if a == b {
+                        TyKind::list_of((**a).clone())
+                    } else {
+                        TyKind::untyped_list()
+                    }
+                }
+                Some(_) => return TyKind::Any,
+            });
+        }
+
+        match acc {
+            Some(ty) if saw_none => TyKind::nullable(ty),
+            Some(ty) => ty,
+            None => TyKind::Any,
+        }
+    }
+
+    fn try_unify_two_return_types(a: &TyKind, b: &TyKind) -> Option<TyKind> {
+        if a == b {
+            return Some(a.clone());
+        }
+        if *a == TyKind::Any {
+            return Some(b.clone());
+        }
+        if *b == TyKind::Any {
+            return Some(a.clone());
+        }
+        match (a, b) {
+            (TyKind::Int64, TyKind::Float64) | (TyKind::Float64, TyKind::Int64) => {
+                Some(TyKind::Float64)
+            }
+            (TyKind::None, other) | (other, TyKind::None) if *other != TyKind::Void => {
+                Some(TyKind::nullable(other.clone()))
+            }
+            (TyKind::Nullable(inner), other) | (other, TyKind::Nullable(inner)) => {
+                let unified_inner = Self::try_unify_two_return_types(inner, other)?;
+                Some(TyKind::nullable(unified_inner))
+            }
+            (TyKind::List(la), TyKind::List(lb)) => {
+                if la == lb {
+                    Some(TyKind::list_of((**la).clone()))
+                } else if **la == TyKind::Any {
+                    Some(TyKind::list_of((**lb).clone()))
+                } else if **lb == TyKind::Any {
+                    Some(TyKind::list_of((**la).clone()))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn unify_return_types(tys: &[TyKind]) -> Option<TyKind> {
+        let mut saw_none = false;
+        let mut acc: Option<TyKind> = None;
+        for ty in tys {
+            if *ty == TyKind::Void {
+                continue;
+            }
+            if *ty == TyKind::None {
+                saw_none = true;
+                continue;
+            }
+            acc = Some(match acc {
+                None => ty.clone(),
+                Some(prev) => Self::try_unify_two_return_types(&prev, ty).unwrap_or(prev),
+            });
+        }
+        match acc {
+            Some(ty) if saw_none => Some(TyKind::nullable(ty)),
+            Some(ty) => Some(ty),
+            None if saw_none => Some(TyKind::None),
+            None => None,
+        }
+    }
+
+    fn collect_ast_return_spans(
+        block: &ast::Block,
+        value_returns: &mut Vec<Span>,
+        bare_returns: &mut Vec<Span>,
+    ) {
+        for stmt in &block.stmts {
+            match stmt {
+                ast::Stmt::Return(r) => {
+                    if let Some(ref val) = r.value {
+                        value_returns.push(val.span);
+                    } else {
+                        bare_returns.push(r.span);
+                    }
+                }
+                ast::Stmt::If(i) => {
+                    Self::collect_ast_return_spans(&i.body, value_returns, bare_returns);
+                    for elif in &i.elif_clauses {
+                        Self::collect_ast_return_spans(&elif.body, value_returns, bare_returns);
+                    }
+                    if let Some(ref eb) = i.else_body {
+                        Self::collect_ast_return_spans(eb, value_returns, bare_returns);
+                    }
+                }
+                ast::Stmt::While(w) => {
+                    Self::collect_ast_return_spans(&w.body, value_returns, bare_returns);
+                }
+                ast::Stmt::For(f) => {
+                    Self::collect_ast_return_spans(&f.body, value_returns, bare_returns);
+                }
+                ast::Stmt::Block(b) => {
+                    Self::collect_ast_return_spans(b, value_returns, bare_returns);
+                }
+                ast::Stmt::Try(t) => {
+                    Self::collect_ast_return_spans(&t.body, value_returns, bare_returns);
+                    for clause in &t.except_clauses {
+                        Self::collect_ast_return_spans(&clause.body, value_returns, bare_returns);
+                    }
+                    if let Some(ref fin) = t.finally {
+                        Self::collect_ast_return_spans(fin, value_returns, bare_returns);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn find_direct_recursive_call_span(
+        block: &ast::Block,
+        fn_name: &str,
+        owner_class: Option<&str>,
+    ) -> Option<Span> {
+        for stmt in &block.stmts {
+            if let Some(span) = Self::find_recursive_call_in_stmt(stmt, fn_name, owner_class) {
+                return Some(span);
+            }
+        }
+        None
+    }
+
+    fn find_recursive_call_in_stmt(
+        stmt: &ast::Stmt,
+        fn_name: &str,
+        owner_class: Option<&str>,
+    ) -> Option<Span> {
+        match stmt {
+            ast::Stmt::VarDecl(v) => v
+                .init
+                .as_ref()
+                .and_then(|e| Self::find_recursive_call_in_expr(e, fn_name, owner_class)),
+            ast::Stmt::Assign(a) => {
+                Self::find_recursive_call_in_expr(&a.target, fn_name, owner_class)
+                    .or_else(|| Self::find_recursive_call_in_expr(&a.value, fn_name, owner_class))
+            }
+            ast::Stmt::Expr(e) => {
+                Self::find_recursive_call_in_expr(&e.expr, fn_name, owner_class)
+            }
+            ast::Stmt::Return(r) => r
+                .value
+                .as_ref()
+                .and_then(|e| Self::find_recursive_call_in_expr(e, fn_name, owner_class)),
+            ast::Stmt::If(i) => Self::find_recursive_call_in_expr(
+                &i.condition,
+                fn_name,
+                owner_class,
+            )
+            .or_else(|| Self::find_direct_recursive_call_span(&i.body, fn_name, owner_class))
+            .or_else(|| {
+                for elif in &i.elif_clauses {
+                    if let Some(sp) =
+                        Self::find_recursive_call_in_expr(&elif.condition, fn_name, owner_class)
+                            .or_else(|| {
+                                Self::find_direct_recursive_call_span(
+                                    &elif.body,
+                                    fn_name,
+                                    owner_class,
+                                )
+                            })
+                    {
+                        return Some(sp);
+                    }
+                }
+                None
+            })
+            .or_else(|| {
+                i.else_body
+                    .as_ref()
+                    .and_then(|eb| Self::find_direct_recursive_call_span(eb, fn_name, owner_class))
+            }),
+            ast::Stmt::While(w) => {
+                Self::find_recursive_call_in_expr(&w.condition, fn_name, owner_class).or_else(
+                    || Self::find_direct_recursive_call_span(&w.body, fn_name, owner_class),
+                )
+            }
+            ast::Stmt::For(f) => {
+                Self::find_recursive_call_in_expr(&f.iterable, fn_name, owner_class).or_else(|| {
+                    Self::find_direct_recursive_call_span(&f.body, fn_name, owner_class)
+                })
+            }
+            ast::Stmt::Block(b) => Self::find_direct_recursive_call_span(b, fn_name, owner_class),
+            ast::Stmt::Try(t) => Self::find_direct_recursive_call_span(&t.body, fn_name, owner_class)
+                .or_else(|| {
+                    for clause in &t.except_clauses {
+                        if let Some(sp) =
+                            Self::find_direct_recursive_call_span(&clause.body, fn_name, owner_class)
+                        {
+                            return Some(sp);
+                        }
+                    }
+                    None
+                })
+                .or_else(|| {
+                    t.finally.as_ref().and_then(|fin| {
+                        Self::find_direct_recursive_call_span(fin, fn_name, owner_class)
+                    })
+                }),
+            ast::Stmt::Raise(r) => {
+                Self::find_recursive_call_in_expr(&r.expr, fn_name, owner_class)
+            }
+            ast::Stmt::Giveup(g) => {
+                Self::find_recursive_call_in_expr(&g.expr, fn_name, owner_class)
+            }
+            ast::Stmt::Yield(y) => {
+                Self::find_recursive_call_in_expr(&y.expr, fn_name, owner_class)
+            }
+            ast::Stmt::Break(_) | ast::Stmt::Continue(_) => None,
+        }
+    }
+
+    fn find_recursive_call_in_expr(
+        expr: &ast::Expr,
+        fn_name: &str,
+        owner_class: Option<&str>,
+    ) -> Option<Span> {
+        match &expr.node {
+            ast::ExprKind::Call { callee, args } => {
+                match &callee.node {
+                    ast::ExprKind::Ident(name) if owner_class.is_none() && name == fn_name => {
+                        return Some(expr.span);
+                    }
+                    ast::ExprKind::MemberAccess { object, field } if field.node == fn_name => {
+                        if let Some(cls) = owner_class {
+                            let is_self = matches!(object.node, ast::ExprKind::SelfExpr);
+                            let is_cls =
+                                matches!(&object.node, ast::ExprKind::Ident(n) if n == cls);
+                            if is_self || is_cls {
+                                return Some(expr.span);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                if let Some(sp) = Self::find_recursive_call_in_expr(callee, fn_name, owner_class) {
+                    return Some(sp);
+                }
+                for a in args {
+                    if let Some(sp) =
+                        Self::find_recursive_call_in_expr(&a.value, fn_name, owner_class)
+                    {
+                        return Some(sp);
+                    }
+                }
+                None
+            }
+            ast::ExprKind::BinaryOp { left, right, .. }
+            | ast::ExprKind::Range {
+                start: left,
+                end: right,
+            }
+            | ast::ExprKind::ListFill {
+                value: left,
+                count: right,
+            } => Self::find_recursive_call_in_expr(left, fn_name, owner_class)
+                .or_else(|| Self::find_recursive_call_in_expr(right, fn_name, owner_class)),
+            ast::ExprKind::UnaryOp { operand, .. }
+            | ast::ExprKind::Grouped(operand)
+            | ast::ExprKind::Await(operand)
+            | ast::ExprKind::Cast { expr: operand, .. }
+            | ast::ExprKind::MemberAccess {
+                object: operand, ..
+            } => Self::find_recursive_call_in_expr(operand, fn_name, owner_class),
+            ast::ExprKind::Index { object, index } => {
+                Self::find_recursive_call_in_expr(object, fn_name, owner_class).or_else(|| {
+                    match index {
+                        ast::IndexKind::Single(idx) => {
+                            Self::find_recursive_call_in_expr(idx, fn_name, owner_class)
+                        }
+                        ast::IndexKind::Slice { start, end, step } => start
+                            .as_ref()
+                            .and_then(|e| Self::find_recursive_call_in_expr(e, fn_name, owner_class))
+                            .or_else(|| {
+                                end.as_ref().and_then(|e| {
+                                    Self::find_recursive_call_in_expr(e, fn_name, owner_class)
+                                })
+                            })
+                            .or_else(|| {
+                                step.as_ref().and_then(|e| {
+                                    Self::find_recursive_call_in_expr(e, fn_name, owner_class)
+                                })
+                            }),
+                    }
+                })
+            }
+            ast::ExprKind::New { args, .. } => {
+                for a in args {
+                    if let Some(sp) =
+                        Self::find_recursive_call_in_expr(&a.value, fn_name, owner_class)
+                    {
+                        return Some(sp);
+                    }
+                }
+                None
+            }
+            ast::ExprKind::StructLiteral { fields, .. } => {
+                for f in fields {
+                    if let Some(sp) =
+                        Self::find_recursive_call_in_expr(&f.value, fn_name, owner_class)
+                    {
+                        return Some(sp);
+                    }
+                }
+                None
+            }
+            ast::ExprKind::ListLiteral(elems)
+            | ast::ExprKind::TupleLiteral(elems)
+            | ast::ExprKind::VectorLiteral(elems) => {
+                for e in elems {
+                    if let Some(sp) = Self::find_recursive_call_in_expr(e, fn_name, owner_class) {
+                        return Some(sp);
+                    }
+                }
+                None
+            }
+            ast::ExprKind::DictLiteral(entries) => {
+                for entry in entries {
+                    if let Some(sp) =
+                        Self::find_recursive_call_in_expr(&entry.key, fn_name, owner_class)
+                            .or_else(|| {
+                                Self::find_recursive_call_in_expr(&entry.value, fn_name, owner_class)
+                            })
+                    {
+                        return Some(sp);
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn check_unannotated_recursion(
+        &mut self,
+        body: &ast::Block,
+        fn_name: &str,
+        owner_class: Option<&str>,
+    ) {
+        let mut value_returns = Vec::new();
+        let mut bare_returns = Vec::new();
+        Self::collect_ast_return_spans(body, &mut value_returns, &mut bare_returns);
+        // Recursive void procedures with zero value-return statements are valid (`permute`, `move_disks`).
+        if value_returns.is_empty() {
+            return;
+        }
+        if let Some(rec_span) = Self::find_direct_recursive_call_span(body, fn_name, owner_class) {
+            self.diagnostics.error(
+                rec_span,
+                format!(
+                    "recursive function '{}' requires an explicit '-> ReturnType' annotation",
+                    fn_name
+                ),
+            );
+        }
+    }
+
+    fn check_explicit_return_coverage(
+        &mut self,
+        ast_body: &ast::Block,
+        return_ty: &TyKind,
+        fn_span: Span,
+        fn_name: &str,
+    ) {
+        if matches!(return_ty, TyKind::Void | TyKind::None | TyKind::Any) {
+            return;
+        }
+        if !Self::ast_block_has_return_or_throw(ast_body) {
+            self.diagnostics.error(
+                fn_span,
+                format!(
+                    "function '{}' declares return type '{}' but has no 'return' statement",
+                    fn_name, return_ty
+                ),
+            );
+        }
+    }
+
+    fn ast_block_has_return_or_throw(block: &ast::Block) -> bool {
+        block.stmts.iter().any(|s| match s {
+            ast::Stmt::Return(_) | ast::Stmt::Raise(_) | ast::Stmt::Giveup(_) => true,
+            ast::Stmt::If(i) => {
+                Self::ast_block_has_return_or_throw(&i.body)
+                    || i.elif_clauses
+                        .iter()
+                        .any(|e| Self::ast_block_has_return_or_throw(&e.body))
+                    || i.else_body
+                        .as_ref()
+                        .map_or(false, Self::ast_block_has_return_or_throw)
+            }
+            ast::Stmt::While(w) => Self::ast_block_has_return_or_throw(&w.body),
+            ast::Stmt::For(f) => Self::ast_block_has_return_or_throw(&f.body),
+            ast::Stmt::Block(b) => Self::ast_block_has_return_or_throw(b),
+            ast::Stmt::Try(t) => {
+                Self::ast_block_has_return_or_throw(&t.body)
+                    || t.except_clauses
+                        .iter()
+                        .any(|c| Self::ast_block_has_return_or_throw(&c.body))
+                    || t.finally
+                        .as_ref()
+                        .map_or(false, Self::ast_block_has_return_or_throw)
+            }
+            _ => false,
+        })
+    }
+
+    fn validate_and_infer_unannotated_returns(
+        &mut self,
+        ast_body: &ast::Block,
+        hir_body: &mut [HirStmt],
+        fn_name: &str,
+    ) -> TyKind {
+        let mut value_spans = Vec::new();
+        let mut bare_spans = Vec::new();
+        Self::collect_ast_return_spans(ast_body, &mut value_spans, &mut bare_spans);
+
+        if !value_spans.is_empty() && !bare_spans.is_empty() {
+            self.diagnostics.error(
+                bare_spans[0],
+                format!(
+                    "cannot mix 'return <value>' and bare 'return' in function '{}'",
+                    fn_name
+                ),
+            );
+        }
+
+        let mut hir_tys = Vec::new();
+        Self::collect_hir_return_types(hir_body, &mut hir_tys);
+        if hir_tys.is_empty() {
+            return TyKind::Void;
+        }
+
+        let mut acc: Option<TyKind> = None;
+        for (idx, ty) in hir_tys.iter().enumerate() {
+            if *ty == TyKind::Void {
+                continue;
+            }
+            acc = match acc {
+                None => Some(ty.clone()),
+                Some(prev) => match Self::try_unify_two_return_types(&prev, ty) {
+                    Some(unified) => Some(unified),
+                    None => {
+                        let span = value_spans
+                            .get(idx)
+                            .copied()
+                            .or_else(|| value_spans.last().copied())
+                            .unwrap_or(ast_body.span);
+                        self.diagnostics.error(
+                            span,
+                            format!(
+                                "incompatible return types in '{}': '{}' vs '{}'",
+                                fn_name, prev, ty
+                            ),
+                        );
+                        Some(prev)
+                    }
+                },
+            };
+        }
+
+        let inferred = acc.unwrap_or(TyKind::Void);
+        if *inferred.non_null() == TyKind::Float64 {
+            Self::coerce_int_returns_in_hir_stmts(hir_body);
+        }
+        if matches!(inferred, TyKind::Nullable(ref inner) if !inner.is_pointer()) {
+            self.coerce_scalar_nullable_returns_in_hir_stmts(hir_body, &inferred);
+        }
+        inferred
+    }
+
+    fn coerce_scalar_nullable_returns_in_hir_stmts(
+        &self,
+        stmts: &mut [HirStmt],
+        target_ty: &TyKind,
+    ) {
+        for stmt in stmts {
+            match stmt {
+                HirStmt::Return(Some(ref mut expr)) => {
+                    if expr.ty() != *target_ty {
+                        let old = std::mem::replace(expr, HirExpr::NoneLit);
+                        *expr = self.coerce_expr_to(old.clone(), target_ty).unwrap_or(old);
+                    }
+                }
+                HirStmt::If {
+                    then_body,
+                    elif_branches,
+                    else_body,
+                    ..
+                } => {
+                    self.coerce_scalar_nullable_returns_in_hir_stmts(then_body, target_ty);
+                    for (_, branch_body) in elif_branches {
+                        self.coerce_scalar_nullable_returns_in_hir_stmts(branch_body, target_ty);
+                    }
+                    self.coerce_scalar_nullable_returns_in_hir_stmts(else_body, target_ty);
+                }
+                HirStmt::While { body, .. }
+                | HirStmt::For { body, .. }
+                | HirStmt::ForRange { body, .. } => {
+                    self.coerce_scalar_nullable_returns_in_hir_stmts(body, target_ty);
+                }
+                HirStmt::Try {
+                    body,
+                    except_body,
+                    finally_body,
+                    ..
+                } => {
+                    self.coerce_scalar_nullable_returns_in_hir_stmts(body, target_ty);
+                    self.coerce_scalar_nullable_returns_in_hir_stmts(except_body, target_ty);
+                    self.coerce_scalar_nullable_returns_in_hir_stmts(finally_body, target_ty);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn coerce_int_returns_in_hir_stmts(stmts: &mut [HirStmt]) {
+        for stmt in stmts {
+            match stmt {
+                HirStmt::Return(Some(ref mut expr)) => {
+                    if expr.ty() == TyKind::Int64 {
+                        let old = std::mem::replace(expr, HirExpr::NoneLit);
+                        *expr = Self::promote_hir_to_float(old, TyKind::Int64);
+                    }
+                }
+                HirStmt::If {
+                    then_body,
+                    elif_branches,
+                    else_body,
+                    ..
+                } => {
+                    Self::coerce_int_returns_in_hir_stmts(then_body);
+                    for (_, branch_body) in elif_branches {
+                        Self::coerce_int_returns_in_hir_stmts(branch_body);
+                    }
+                    Self::coerce_int_returns_in_hir_stmts(else_body);
+                }
+                HirStmt::While { body, .. }
+                | HirStmt::For { body, .. }
+                | HirStmt::ForRange { body, .. } => {
+                    Self::coerce_int_returns_in_hir_stmts(body);
+                }
+                HirStmt::Try {
+                    body,
+                    except_body,
+                    finally_body,
+                    ..
+                } => {
+                    Self::coerce_int_returns_in_hir_stmts(body);
+                    Self::coerce_int_returns_in_hir_stmts(except_body);
+                    Self::coerce_int_returns_in_hir_stmts(finally_body);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn collect_hir_return_types(stmts: &[HirStmt], out: &mut Vec<TyKind>) {
+        for stmt in stmts {
+            match stmt {
+                HirStmt::Return(Some(expr)) => out.push(expr.ty()),
+                HirStmt::If {
+                    then_body,
+                    elif_branches,
+                    else_body,
+                    ..
+                } => {
+                    Self::collect_hir_return_types(then_body, out);
+                    for (_, branch_body) in elif_branches {
+                        Self::collect_hir_return_types(branch_body, out);
+                    }
+                    Self::collect_hir_return_types(else_body, out);
+                }
+                HirStmt::While { body, .. }
+                | HirStmt::For { body, .. }
+                | HirStmt::ForRange { body, .. } => {
+                    Self::collect_hir_return_types(body, out);
+                }
+                HirStmt::Try {
+                    body,
+                    except_body,
+                    finally_body,
+                    ..
+                } => {
+                    Self::collect_hir_return_types(body, out);
+                    Self::collect_hir_return_types(except_body, out);
+                    Self::collect_hir_return_types(finally_body, out);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(super) fn infer_hir_body_return_ty(stmts: &[HirStmt]) -> TyKind {
+        let mut tys = Vec::new();
+        Self::collect_hir_return_types(stmts, &mut tys);
+        Self::unify_return_types(&tys).unwrap_or(TyKind::Void)
+    }
+
+    // -----------------------------------------------------------------------
+    // Pass 1 AST-level field & return-type inference helpers
+    // -----------------------------------------------------------------------
+
+    fn resolve_or_infer_field_type(
+        &mut self,
+        owner_name: &str,
+        f: &ast::FieldDecl,
+        known_fields: &HashMap<String, TyKind>,
+        top_level_env: &HashMap<String, TyKind>,
+    ) -> TyKind {
+        if let Some(ref ty_ref) = f.type_ann {
+            return self.resolve_type(ty_ref);
+        }
+        let Some(ref default_expr) = f.default else {
+            self.diagnostics.error(
+                f.span,
+                "field declaration requires a type annotation or default value".to_string(),
+            );
+            return TyKind::Int64;
+        };
+        if let Some(ty) = self.infer_ast_expr_ty(
+            default_expr,
+            top_level_env,
+            Some(owner_name),
+            Some(known_fields),
+        ) {
+            if ty != TyKind::Void && ty != TyKind::None {
+                return ty;
+            }
+        }
+        self.diagnostics.error(
+            f.span,
+            format!(
+                "cannot infer type for field '{}' in '{}'; add a type annotation",
+                f.name.node, owner_name
+            ),
+        );
+        TyKind::Int64
+    }
+
+    fn infer_block_return_ty_pass1(
+        &mut self,
+        block: &ast::Block,
+        env: &mut HashMap<String, TyKind>,
+        owner_class: Option<&str>,
+    ) -> Option<TyKind> {
+        let mut out = Vec::new();
+        self.collect_block_return_tys_pass1(block, env, owner_class, &mut out);
+        Self::unify_return_types(&out)
+    }
+
+    fn collect_block_return_tys_pass1(
+        &mut self,
+        block: &ast::Block,
+        env: &mut HashMap<String, TyKind>,
+        owner_class: Option<&str>,
+        out: &mut Vec<TyKind>,
+    ) {
+        for stmt in &block.stmts {
+            match stmt {
+                ast::Stmt::VarDecl(v) => {
+                    let ty = if let Some(ref tr) = v.type_ann {
+                        Some(self.resolve_type(tr))
+                    } else if let Some(ref init) = v.init {
+                        self.infer_ast_expr_ty(init, env, owner_class, None)
+                    } else {
+                        None
+                    };
+                    if let Some(ty) = ty {
+                        env.insert(v.name.node.clone(), ty);
+                    }
+                }
+                ast::Stmt::Return(r) => {
+                    if let Some(ref val) = r.value {
+                        if let Some(ty) = self.infer_ast_expr_ty(val, env, owner_class, None) {
+                            out.push(ty);
+                        }
+                    }
+                }
+                ast::Stmt::If(i) => {
+                    let guard = Self::extract_null_guard_env(&i.condition, env);
+                    let mut then_env = env.clone();
+                    for name in &guard.when_true_non_null {
+                        if let Some(t) = then_env.get(name).cloned() {
+                            then_env.insert(name.clone(), t.non_null().clone());
+                        }
+                    }
+                    self.collect_block_return_tys_pass1(&i.body, &mut then_env, owner_class, out);
+
+                    let mut false_env = env.clone();
+                    for name in &guard.when_false_non_null {
+                        if let Some(t) = false_env.get(name).cloned() {
+                            false_env.insert(name.clone(), t.non_null().clone());
+                        }
+                    }
+                    for elif in &i.elif_clauses {
+                        let mut elif_env = false_env.clone();
+                        self.collect_block_return_tys_pass1(
+                            &elif.body,
+                            &mut elif_env,
+                            owner_class,
+                            out,
+                        );
+                    }
+                    if let Some(ref eb) = i.else_body {
+                        let mut else_env = false_env.clone();
+                        self.collect_block_return_tys_pass1(eb, &mut else_env, owner_class, out);
+                    }
+                }
+                ast::Stmt::While(w) => {
+                    let mut inner_env = env.clone();
+                    self.collect_block_return_tys_pass1(&w.body, &mut inner_env, owner_class, out);
+                }
+                ast::Stmt::For(f) => {
+                    let mut inner_env = env.clone();
+                    let iter_ty = self.infer_ast_expr_ty(&f.iterable, env, owner_class, None);
+                    let var_ty = match iter_ty {
+                        Some(TyKind::List(elem)) => *elem,
+                        Some(TyKind::Vector | TyKind::Tensor) => TyKind::Float64,
+                        Some(TyKind::String) => TyKind::String,
+                        _ => TyKind::Int64,
+                    };
+                    inner_env.insert(f.var.node.clone(), var_ty);
+                    self.collect_block_return_tys_pass1(&f.body, &mut inner_env, owner_class, out);
+                }
+                ast::Stmt::Block(b) => {
+                    let mut inner_env = env.clone();
+                    self.collect_block_return_tys_pass1(b, &mut inner_env, owner_class, out);
+                }
+                ast::Stmt::Try(t) => {
+                    let mut inner_env = env.clone();
+                    self.collect_block_return_tys_pass1(&t.body, &mut inner_env, owner_class, out);
+                    for clause in &t.except_clauses {
+                        let mut exc_env = env.clone();
+                        if let Some(ref name) = clause.name {
+                            exc_env.insert(name.node.clone(), TyKind::String);
+                        }
+                        self.collect_block_return_tys_pass1(
+                            &clause.body,
+                            &mut exc_env,
+                            owner_class,
+                            out,
+                        );
+                    }
+                    if let Some(ref fin) = t.finally {
+                        let mut fin_env = env.clone();
+                        self.collect_block_return_tys_pass1(fin, &mut fin_env, owner_class, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn extract_null_guard_env(cond: &ast::Expr, env: &HashMap<String, TyKind>) -> NullGuard {
+        let unwrapped = Self::unwrap_grouped(cond);
+        let mut guard = NullGuard::default();
+        if let ast::ExprKind::BinaryOp { op, left, right } = &unwrapped.node {
+            let l = Self::unwrap_grouped(left);
+            let r = Self::unwrap_grouped(right);
+            if let (ast::ExprKind::Ident(name), ast::ExprKind::NoneLiteral)
+            | (ast::ExprKind::NoneLiteral, ast::ExprKind::Ident(name)) = (&l.node, &r.node)
+            {
+                if env.get(name).map_or(false, |t| t.is_nullable()) {
+                    match op {
+                        ast::BinaryOp::Ne => {
+                            guard.when_true_non_null.insert(name.clone());
+                        }
+                        ast::BinaryOp::Eq | ast::BinaryOp::StrictEq => {
+                            guard.when_false_non_null.insert(name.clone());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        guard
+    }
+
+    fn infer_ast_expr_ty(
+        &mut self,
+        expr: &ast::Expr,
+        env: &HashMap<String, TyKind>,
+        owner_class: Option<&str>,
+        known_fields: Option<&HashMap<String, TyKind>>,
+    ) -> Option<TyKind> {
+        match &expr.node {
+            ast::ExprKind::IntLiteral(_) | ast::ExprKind::CharLiteral(_) => Some(TyKind::Int64),
+            ast::ExprKind::FloatLiteral(_) | ast::ExprKind::HighPrecLiteral(_) => {
+                Some(TyKind::Float64)
+            }
+            ast::ExprKind::BoolLiteral(_) => Some(TyKind::Bool),
+            ast::ExprKind::StringLiteral(_) => Some(TyKind::String),
+            ast::ExprKind::NoneLiteral => Some(TyKind::None),
+            ast::ExprKind::ListLiteral(elems) => {
+                if elems.is_empty() {
+                    Some(TyKind::untyped_list())
+                } else {
+                    let mut elem_tys = Vec::with_capacity(elems.len());
+                    for e in elems {
+                        elem_tys.push(
+                            self.infer_ast_expr_ty(e, env, owner_class, known_fields)
+                                .unwrap_or(TyKind::Any),
+                        );
+                    }
+                    Some(TyKind::list_of(Self::unify_list_element_types(&elem_tys)))
+                }
+            }
+            ast::ExprKind::ListFill { value, .. } => {
+                let elem_ty = self
+                    .infer_ast_expr_ty(value, env, owner_class, known_fields)
+                    .filter(|t| *t != TyKind::None && *t != TyKind::Void)
+                    .unwrap_or(TyKind::Any);
+                Some(TyKind::list_of(elem_ty))
+            }
+            ast::ExprKind::TupleLiteral(_) => Some(TyKind::Tuple),
+            ast::ExprKind::DictLiteral(_) => Some(TyKind::Dict),
+            ast::ExprKind::VectorLiteral(_) => Some(TyKind::Vector),
+            ast::ExprKind::Range { .. } => Some(TyKind::Iterator),
+            ast::ExprKind::New { type_ref, .. } => Some(self.resolve_type(type_ref)),
+            ast::ExprKind::StructLiteral { type_name, .. } => {
+                if type_name.len() == 1 && self.classes.contains_key(&type_name[0].node) {
+                    Some(TyKind::Class(type_name[0].node.clone()))
+                } else {
+                    None
+                }
+            }
+            ast::ExprKind::SelfExpr => owner_class.map(|c| TyKind::Class(c.to_string())),
+            ast::ExprKind::AnonFunction { .. } | ast::ExprKind::ArrowFunction { .. } => {
+                Some(TyKind::Closure)
+            }
+            ast::ExprKind::Grouped(inner) => {
+                self.infer_ast_expr_ty(inner, env, owner_class, known_fields)
+            }
+            ast::ExprKind::Cast { target_type, .. } => Some(self.resolve_type(target_type)),
+            ast::ExprKind::Ident(name) => env
+                .get(name)
+                .cloned()
+                .or_else(|| self.lookup_var(name)),
+            ast::ExprKind::UnaryOp { op, operand } => match op {
+                ast::UnaryOp::Not => Some(TyKind::Bool),
+                ast::UnaryOp::BitNot => Some(TyKind::Int64),
+                ast::UnaryOp::Neg => {
+                    self.infer_ast_expr_ty(operand, env, owner_class, known_fields)
+                }
+            },
+            ast::ExprKind::BinaryOp { op, left, right } => {
+                use ast::BinaryOp::*;
+                if matches!(op, Eq | Ne | StrictEq | Lt | Gt | Le | Ge | And | Or) {
+                    return Some(TyKind::Bool);
+                }
+                let lty = self.infer_ast_expr_ty(left, env, owner_class, known_fields);
+                let rty = self.infer_ast_expr_ty(right, env, owner_class, known_fields);
+                if *op == Add && (lty == Some(TyKind::String) || rty == Some(TyKind::String)) {
+                    return Some(TyKind::String);
+                }
+                if lty == Some(TyKind::Float64) || rty == Some(TyKind::Float64) {
+                    return Some(TyKind::Float64);
+                }
+                match (lty, rty) {
+                    (Some(l), Some(r)) if l != TyKind::Void && r != TyKind::Void => {
+                        Some(self.binary_result_type(*op, &l, &r))
+                    }
+                    (Some(l), None) if l != TyKind::Void => {
+                        Some(self.binary_result_type(*op, &l, &TyKind::Int64))
+                    }
+                    (None, Some(r)) if r != TyKind::Void => {
+                        Some(self.binary_result_type(*op, &TyKind::Int64, &r))
+                    }
+                    _ => None,
+                }
+            }
+            ast::ExprKind::MemberAccess { object, field } => match &object.node {
+                ast::ExprKind::Ident(name)
+                    if !env.contains_key(name)
+                        && !self.is_local_or_captured_var(name)
+                        && self.enums.contains_key(name) =>
+                {
+                    Some(TyKind::Int64)
+                }
+                ast::ExprKind::SelfExpr => {
+                    if let Some(kf) = known_fields {
+                        if let Some(ty) = kf.get(&field.node) {
+                            return Some(ty.clone());
+                        }
+                    }
+                    let cls_name = owner_class?;
+                    let info = self.classes.get(cls_name)?;
+                    info.fields
+                        .iter()
+                        .find(|(n, _, _)| n == &field.node)
+                        .map(|(_, ty, _)| ty.clone())
+                }
+                _ => {
+                    let obj_ty = self.infer_ast_expr_ty(object, env, owner_class, known_fields)?;
+                    let cls_name = obj_ty.non_null().class_name()?;
+                    let info = self.classes.get(cls_name)?;
+                    info.fields
+                        .iter()
+                        .find(|(n, _, _)| n == &field.node)
+                        .map(|(_, ty, _)| ty.clone())
+                }
+            },
+            ast::ExprKind::Index { object, index } => {
+                let obj_ty = self.infer_ast_expr_ty(object, env, owner_class, known_fields)?;
+                match index {
+                    ast::IndexKind::Slice { .. } => Some(obj_ty),
+                    ast::IndexKind::Single(_) => Some(Self::index_get_ret_ty(&obj_ty)),
+                }
+            }
+            ast::ExprKind::Call { callee, args } => match &callee.node {
+                ast::ExprKind::Ident(name) => match name.as_str() {
+                    "print" | "append" => Some(TyKind::Void),
+                    "str" | "type" => Some(TyKind::String),
+                    "len" | "int" => Some(TyKind::Int64),
+                    "float" => Some(TyKind::Float64),
+                    "range" => Some(TyKind::Iterator),
+                    "run_task" => {
+                        if let Some(first_arg) = args.first() {
+                            if let ast::ExprKind::Call {
+                                callee: inner_callee,
+                                ..
+                            } = &first_arg.value.node
+                            {
+                                if let ast::ExprKind::Ident(fn_name) = &inner_callee.node {
+                                    if let Some(sig) = self.functions.get(fn_name) {
+                                        if sig.is_async && sig.return_ty != TyKind::Void {
+                                            return Some(sig.return_ty.clone());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Some(TyKind::Int64)
+                    }
+                    _ => {
+                        if let Some(sig) = self.functions.get(name) {
+                            let ty = if sig.is_async {
+                                TyKind::Task
+                            } else {
+                                sig.return_ty.clone()
+                            };
+                            return if ty != TyKind::Void { Some(ty) } else { None };
+                        }
+                        if is_stdlib_intrinsic(name) {
+                            let arg_tys: Vec<Option<TyKind>> = args
+                                .iter()
+                                .map(|a| {
+                                    self.infer_ast_expr_ty(&a.value, env, owner_class, known_fields)
+                                })
+                                .collect();
+                            return Self::infer_stdlib_intrinsic_return_ty(name, &arg_tys);
+                        }
+                        if !env.contains_key(name)
+                            && !self.is_local_or_captured_var(name)
+                            && self.classes.contains_key(name)
+                        {
+                            return Some(TyKind::Class(name.clone()));
+                        }
+                        None
+                    }
+                },
+                ast::ExprKind::MemberAccess { object, field } => {
+                    if let ast::ExprKind::Ident(name) = &object.node {
+                        if !env.contains_key(name) && !self.is_local_or_captured_var(name) {
+                            if let Some(info) = self.classes.get(name) {
+                                if let Some(ty) = info.static_methods.get(&field.node) {
+                                    if *ty != TyKind::Void {
+                                        return Some(ty.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let target_cls = if matches!(object.node, ast::ExprKind::SelfExpr) {
+                        owner_class.map(|s| s.to_string())
+                    } else {
+                        self.infer_ast_expr_ty(object, env, owner_class, known_fields)
+                            .and_then(|t| t.non_null().class_name().map(|s| s.to_string()))
+                    };
+                    if let Some(cls_name) = target_cls {
+                        if let Some(info) = self.classes.get(&cls_name) {
+                            if let Some(ty) = info.methods.get(&field.node) {
+                                if *ty != TyKind::Void {
+                                    return Some(ty.clone());
+                                }
+                            }
+                        }
+                    }
+                    None
+                }
+                _ => None,
+            },
+            ast::ExprKind::Await(inner) => {
+                if let ast::ExprKind::Call { callee, .. } = &inner.node {
+                    if let ast::ExprKind::Ident(fn_name) = &callee.node {
+                        if let Some(sig) = self.functions.get(fn_name) {
+                            if sig.is_async && sig.return_ty != TyKind::Void {
+                                return Some(sig.return_ty.clone());
+                            }
+                        }
+                    }
+                }
+                Some(TyKind::Int64)
+            }
+        }
+    }
+
+    fn infer_stdlib_intrinsic_return_ty(
+        name: &str,
+        arg_tys: &[Option<TyKind>],
+    ) -> Option<TyKind> {
+        match name {
+            "sqrt" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "atan2" | "log"
+            | "log10" | "log2" | "exp" | "floor" | "ceil" | "round" | "now_unix"
+            | "vector_sum" | "vector_mean" | "vector_std" | "vector_dot" | "tensor_item"
+            | "py_to_float" => Some(TyKind::Float64),
+            "abs" => match arg_tys.first().and_then(|t| t.as_ref()) {
+                Some(TyKind::Float64) => Some(TyKind::Float64),
+                _ => Some(TyKind::Int64),
+            },
+            "min" | "max" => {
+                let has_float = arg_tys
+                    .iter()
+                    .any(|t| matches!(t, Some(TyKind::Float64)));
+                if has_float {
+                    Some(TyKind::Float64)
+                } else {
+                    Some(TyKind::Int64)
+                }
+            }
+            "upper" | "lower" | "trim" | "replace" | "read_line" | "read_file" | "dumps_dict"
+            | "pretty_dict" | "dumps_list" | "pretty_list" | "arg_at" | "cwd" | "env" | "join"
+            | "basename" | "dirname" | "stem" | "extension" | "normalize" | "sha1" | "sha256"
+            | "tensor_get_backend" | "tensor_backend_of" | "tensor_device_of" | "py_to_str" => {
+                Some(TyKind::String)
+            }
+            "contains" | "starts_with" | "ends_with" | "write_file" | "file_exists"
+            | "tensor_requires_grad" | "tensor_set_backend" | "py_to_bool" => Some(TyKind::Bool),
+            "split" => Some(TyKind::list_of(TyKind::String)),
+            "tensor_data" => Some(TyKind::list_of(TyKind::Float64)),
+            "tensor_shape" => Some(TyKind::list_of(TyKind::Int64)),
+            "tensor_module_parameters" => Some(TyKind::list_of(TyKind::Tensor)),
+            "loads_array" | "tensor_module_new" | "py_to_list" => Some(TyKind::untyped_list()),
+            "loads_object" | "py_to_dict" => Some(TyKind::Dict),
+            "arg_count" | "now_ms" | "tensor_rank" | "tensor_numel" | "brook_new"
+            | "py_to_int" => Some(TyKind::Int64),
+            "vector_from_list" | "vector_add" | "vector_sub" | "vector_scale" => {
+                Some(TyKind::Vector)
+            }
+            "tensor_from_list"
+            | "tensor_from_list_grad"
+            | "tensor_zeros"
+            | "tensor_ones"
+            | "tensor_randn"
+            | "tensor_reshape"
+            | "tensor_view"
+            | "tensor_broadcast_to"
+            | "tensor_transpose"
+            | "tensor_slice"
+            | "tensor_contiguous"
+            | "tensor_add"
+            | "tensor_sub"
+            | "tensor_mul"
+            | "tensor_div"
+            | "tensor_matmul"
+            | "tensor_conv2d_valid"
+            | "tensor_embedding"
+            | "tensor_scale"
+            | "tensor_mean"
+            | "tensor_relu"
+            | "tensor_sigmoid"
+            | "tensor_softmax"
+            | "tensor_gelu"
+            | "tensor_grad"
+            | "tensor_layernorm"
+            | "tensor_rmsnorm"
+            | "tensor_dropout"
+            | "tensor_parameter"
+            | "tensor_mse"
+            | "tensor_bce"
+            | "tensor_cross_entropy"
+            | "tensor_to_device" => Some(TyKind::Tensor),
+            "timer_sleep" | "io_read_line_async" => Some(TyKind::Task),
+            "py_import" | "py_call" | "py_call_func" | "py_getattr" | "py_from_int"
+            | "py_from_float" | "py_from_str" | "py_from_bool" | "py_from_list"
+            | "py_from_dict" => Some(TyKind::PyObject),
+            "py_setattr" => Some(TyKind::None),
+            _ => None,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Literal parsing & unescaping
+    // -----------------------------------------------------------------------
+
+    fn parse_int(&self, s: &str) -> i64 {
+        let clean: String = s.chars().filter(|c| *c != '_').collect();
+        if clean.starts_with("0b") || clean.starts_with("0B") {
+            let digits: String = clean[2..]
+                .chars()
+                .take_while(|c| *c == '0' || *c == '1')
+                .collect();
+            i64::from_str_radix(&digits, 2).unwrap_or(0)
+        } else if clean.starts_with("0x") || clean.starts_with("0X") {
+            let digits: String = clean[2..]
+                .chars()
+                .take_while(|c| c.is_ascii_hexdigit())
+                .collect();
+            i64::from_str_radix(&digits, 16).unwrap_or(0)
+        } else {
+            let digits: String = clean.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse().unwrap_or(0)
+        }
+    }
+
+    fn parse_float(&self, s: &str) -> f64 {
+        let clean: String = s.chars().filter(|c| *c != '_').collect();
+        let num_part: String = clean
+            .chars()
+            .take_while(|c| {
+                c.is_ascii_digit() || *c == '.' || *c == 'e' || *c == 'E' || *c == '+' || *c == '-'
+            })
+            .collect();
+        num_part.parse().unwrap_or(0.0)
+    }
+
+    pub(super) fn unescape_string(&self, s: &str) -> String {
+        let inner = match s.strip_prefix('"') {
+            Some(after_open) => after_open.strip_suffix('"').unwrap_or(after_open),
+            None => s.strip_suffix('"').unwrap_or(s),
+        };
+        let mut result = String::new();
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('n') => result.push('\n'),
+                    Some('t') => result.push('\t'),
+                    Some('r') => result.push('\r'),
+                    Some('\\') => result.push('\\'),
+                    Some('"') => result.push('"'),
+                    Some('\'') => result.push('\''),
+                    Some('0') => result.push('\0'),
+                    Some(other) => {
+                        result.push('\\');
+                        result.push(other);
+                    }
+                    None => result.push('\\'),
+                }
+            } else {
+                result.push(c);
+            }
+        }
+        result
+    }
+
+    pub(super) fn unescape_char(&self, s: &str) -> char {
+        let inner = match s.strip_prefix('\'') {
+            Some(after_open) => after_open.strip_suffix('\'').unwrap_or(after_open),
+            None => s.strip_suffix('\'').unwrap_or(s),
+        };
+        let mut chars = inner.chars();
+        match chars.next() {
+            Some('\\') => match chars.next() {
+                Some('n') => '\n',
+                Some('t') => '\t',
+                Some('r') => '\r',
+                Some('\\') => '\\',
+                Some('\'') => '\'',
+                Some('0') => '\0',
+                Some(c) => c,
+                None => '\\',
+            },
+            Some(c) => c,
+            None => '\0',
+        }
+    }
+}

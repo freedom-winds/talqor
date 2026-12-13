@@ -34,9 +34,9 @@ use crate::mir::*;
 use crate::{LlvmCodegenOptions, LlvmCpuTarget};
 
 use super::{
-    backend_runtime_fast_path, runtime_signature_is, BackendRuntimeFastPath, TypedBufferElement,
-    TALQOR_CONTAINER_LEN_OFFSET, TALQOR_LIST_DATA_PTR_OFFSET, TALQOR_LIST_I64_ELEMENT_BYTES,
-    TALQOR_VECTOR_DATA_PTR_OFFSET, TALQOR_VECTOR_ELEMENT_BYTES,
+    arc_cleanup_tag, backend_runtime_fast_path, runtime_signature_is, BackendRuntimeFastPath,
+    TypedBufferElement, TALQOR_CONTAINER_LEN_OFFSET, TALQOR_LIST_DATA_PTR_OFFSET,
+    TALQOR_LIST_I64_ELEMENT_BYTES, TALQOR_VECTOR_DATA_PTR_OFFSET, TALQOR_VECTOR_ELEMENT_BYTES,
 };
 
 // ---------------------------------------------------------------------------
@@ -157,6 +157,11 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                 &[RtTy::I64, RtTy::I64],
                 Some(RtTy::F64),
             ),
+            (
+                "talqor_obj_get_tag",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
             ("talqor_obj_set", &[RtTy::I64, RtTy::I64, RtTy::I64], None),
             (
                 "talqor_obj_set_f64",
@@ -193,6 +198,11 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
             (
                 "talqor_list_set",
                 &[RtTy::I64, RtTy::I64, RtTy::I64, RtTy::I64],
+                None,
+            ),
+            (
+                "talqor_list_set_f64",
+                &[RtTy::I64, RtTy::I64, RtTy::F64],
                 None,
             ),
             (
@@ -998,9 +1008,9 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
             let param_tys: Vec<BasicMetadataTypeEnum<'ctx>> = ext
                 .params
                 .iter()
-                .map(|t| ty_to_llvm_meta(self.ctx, *t))
+                .map(|t| ty_to_llvm_meta(self.ctx, t))
                 .collect();
-            let fn_ty = fn_type_for(self.ctx, &param_tys, ext.return_ty);
+            let fn_ty = fn_type_for(self.ctx, &param_tys, &ext.return_ty);
             let fn_val = self
                 .module
                 .add_function(&ext.name, fn_ty, Some(Linkage::External));
@@ -1014,9 +1024,9 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                 .sig
                 .params
                 .iter()
-                .map(|t| ty_to_llvm_meta(self.ctx, *t))
+                .map(|t| ty_to_llvm_meta(self.ctx, t))
                 .collect();
-            let fn_ty = fn_type_for(self.ctx, &param_tys, func.sig.return_ty);
+            let fn_ty = fn_type_for(self.ctx, &param_tys, &func.sig.return_ty);
 
             // __talqor_main is visible to the linker wrapper; everything else
             // is internal to the object file.
@@ -1044,7 +1054,7 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
 
         let mut allocas: Vec<PointerValue<'ctx>> = Vec::with_capacity(func.locals.len());
         for local in &func.locals {
-            let ty = ty_to_llvm_basic(self.ctx, local.ty);
+            let ty = ty_to_llvm_basic(self.ctx, &local.ty);
             let slot = self
                 .builder
                 .build_alloca(ty, &format!("local_{}", local.id))
@@ -1065,7 +1075,7 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
         // stores observe a deterministic value (matches the Cranelift path).
         for (i, local) in func.locals.iter().enumerate() {
             if i >= func.sig.params.len() {
-                let zero = zero_value(self.ctx, local.ty);
+                let zero = zero_value(self.ctx, &local.ty);
                 self.builder
                     .build_store(allocas[i], zero)
                     .map_err(|e| format!("store zero: {}", e))?;
@@ -1107,7 +1117,7 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                         // Coerce if the rvalue came back with a type that
                         // differs from the slot (can happen for int<->float
                         // reinterpretations used as a poor-man's cast).
-                        let slot_ty = ty_to_llvm_basic(self.ctx, func.locals[*dst as usize].ty);
+                        let slot_ty = ty_to_llvm_basic(self.ctx, &func.locals[*dst as usize].ty);
                         let coerced = coerce_basic(self.builder, val, slot_ty);
                         self.builder
                             .build_store(allocas[*dst as usize], coerced)
@@ -1140,7 +1150,7 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                                 .build_return(None)
                                 .map_err(|e| format!("ret void: {}", e))?;
                         } else {
-                            let ret_ty = ty_to_llvm_basic(self.ctx, func.sig.return_ty);
+                            let ret_ty = ty_to_llvm_basic(self.ctx, &func.sig.return_ty);
                             let coerced = coerce_basic(self.builder, val, ret_ty);
                             self.builder
                                 .build_return(Some(&coerced))
@@ -1216,7 +1226,7 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                 .as_basic_value_enum(),
             MirOperand::Local(id) => {
                 let local = &locals[*id as usize];
-                let ty = ty_to_llvm_basic(self.ctx, local.ty);
+                let ty = ty_to_llvm_basic(self.ctx, &local.ty);
                 self.builder
                     .build_load(ty, allocas[*id as usize], &format!("l{}", id))
                     .expect("load local")
@@ -1240,18 +1250,18 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
         func: &str,
         args: &[MirOperand],
         arg_types: &[TyKind],
-        ret_ty: TyKind,
+        ret_ty: &TyKind,
         allocas: &[PointerValue<'ctx>],
         locals: &[MirLocal],
     ) -> Option<BasicValueEnum<'ctx>> {
         match backend_runtime_fast_path(func)? {
             BackendRuntimeFastPath::ContainerLenLoad => {
                 let expected_arg = match func {
-                    "talqor_intrinsic_list_len_known" => TyKind::List,
+                    "talqor_intrinsic_list_len_known" => TyKind::untyped_list(),
                     "talqor_intrinsic_vector_len_known" => TyKind::Vector,
                     _ => return None,
                 };
-                if !runtime_signature_is(args, arg_types, ret_ty, &[expected_arg], TyKind::Int64) {
+                if !runtime_signature_is(args, arg_types, ret_ty, &[expected_arg], &TyKind::Int64) {
                     return None;
                 }
                 let ptr = self
@@ -1271,8 +1281,8 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                     args,
                     arg_types,
                     ret_ty,
-                    &[TyKind::List, TyKind::Int64],
-                    TyKind::Int64,
+                    &[TyKind::untyped_list(), TyKind::Int64],
+                    &TyKind::Int64,
                 ) {
                     return None;
                 }
@@ -1292,8 +1302,8 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                     args,
                     arg_types,
                     ret_ty,
-                    &[TyKind::List, element.ty()],
-                    TyKind::Void,
+                    &[TyKind::untyped_list(), element.ty()],
+                    &TyKind::Void,
                 ) {
                     return None;
                 }
@@ -1304,7 +1314,7 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                     args.get(1)?,
                     allocas,
                     locals,
-                    ty_to_llvm_basic(self.ctx, element.ty()),
+                    ty_to_llvm_basic(self.ctx, &element.ty()),
                 );
                 let value = match element {
                     TypedBufferElement::I64 => loaded.into_int_value(),
@@ -1337,8 +1347,8 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                     args,
                     arg_types,
                     ret_ty,
-                    &[TyKind::List, TyKind::Int64],
-                    element.ty(),
+                    &[TyKind::untyped_list(), TyKind::Int64],
+                    &element.ty(),
                 ) {
                     return None;
                 }
@@ -1374,7 +1384,13 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                 })
             }
             BackendRuntimeFastPath::BufferI64Clear => {
-                if !runtime_signature_is(args, arg_types, ret_ty, &[TyKind::List], TyKind::List) {
+                if !runtime_signature_is(
+                    args,
+                    arg_types,
+                    ret_ty,
+                    &[TyKind::untyped_list()],
+                    &TyKind::untyped_list(),
+                ) {
                     return None;
                 }
                 let ptr = self
@@ -1393,7 +1409,7 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                     arg_types,
                     ret_ty,
                     &[TyKind::Vector, TyKind::Int64],
-                    TyKind::Float64,
+                    &TyKind::Float64,
                 ) {
                     return None;
                 }
@@ -1414,7 +1430,7 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                     arg_types,
                     ret_ty,
                     &[TyKind::Vector, TyKind::Int64],
-                    TyKind::Float64,
+                    &TyKind::Float64,
                 ) {
                     return None;
                 }
@@ -1430,8 +1446,13 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                 )
             }
             BackendRuntimeFastPath::Identity => {
-                if !runtime_signature_is(args, arg_types, ret_ty, &[TyKind::String], TyKind::String)
-                {
+                if !runtime_signature_is(
+                    args,
+                    arg_types,
+                    ret_ty,
+                    &[TyKind::String],
+                    &TyKind::String,
+                ) {
                     return None;
                 }
                 Some(self.load_operand_as(
@@ -1959,7 +1980,7 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                 ret_ty,
             } => {
                 if let Some(value) = self.try_emit_runtime_intrinsic_fast_path(
-                    func, args, arg_types, *ret_ty, allocas, locals,
+                    func, args, arg_types, ret_ty, allocas, locals,
                 ) {
                     return value;
                 }
@@ -1972,7 +1993,7 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                     .iter()
                     .zip(arg_types.iter())
                     .map(|(a, ty)| {
-                        let expected = ty_to_llvm_basic(self.ctx, *ty);
+                        let expected = ty_to_llvm_basic(self.ctx, ty);
                         let v = self.load_operand_as(a, allocas, locals, expected);
                         basic_to_meta(v)
                     })
@@ -2036,16 +2057,16 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                     Vec::with_capacity(1 + arg_types.len());
                 sig_params.push(BasicMetadataTypeEnum::IntType(self.ctx.i64_type()));
                 for ty in arg_types {
-                    sig_params.push(ty_to_llvm_meta(self.ctx, *ty));
+                    sig_params.push(ty_to_llvm_meta(self.ctx, ty));
                 }
-                let fn_ty = fn_type_for(self.ctx, &sig_params, *ret_ty);
+                let fn_ty = fn_type_for(self.ctx, &sig_params, ret_ty);
 
                 // 5. Collect args ([closure_ptr, user_args...]).
                 let mut call_args: Vec<BasicMetadataValueEnum<'ctx>> =
                     Vec::with_capacity(1 + args.len());
                 call_args.push(basic_to_meta(closure_ptr));
                 for (a, aty) in args.iter().zip(arg_types.iter()) {
-                    let expected = ty_to_llvm_basic(self.ctx, *aty);
+                    let expected = ty_to_llvm_basic(self.ctx, aty);
                     let v = self.load_operand_as(a, allocas, locals, expected);
                     call_args.push(basic_to_meta(v));
                 }
@@ -2576,19 +2597,8 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
             if i >= allocas.len() {
                 break;
             }
-            let tag = match local.ty {
-                TyKind::String => crate::runtime::TAG_STRING,
-                TyKind::Object => crate::runtime::TAG_OBJECT,
-                TyKind::List => crate::runtime::TAG_LIST,
-                TyKind::Tuple => crate::runtime::TAG_TUPLE,
-                TyKind::Dict => crate::runtime::TAG_DICT,
-                TyKind::Vector => crate::runtime::TAG_VECTOR,
-                TyKind::Tensor => crate::runtime::TAG_TENSOR,
-                TyKind::Closure => crate::runtime::TAG_CLOSURE,
-                TyKind::Iterator => crate::runtime::TAG_ITERATOR,
-                TyKind::Task => crate::runtime::TAG_TASK,
-                TyKind::PyObject => crate::runtime::TAG_PYOBJECT,
-                _ => continue,
+            let Some(tag) = arc_cleanup_tag(&local.ty) else {
+                continue;
             };
             let tag_val = self
                 .ctx
@@ -2614,7 +2624,7 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
 // Helpers: types + coercions
 // ---------------------------------------------------------------------------
 
-fn ty_to_llvm_basic<'ctx>(ctx: &'ctx Context, ty: TyKind) -> BasicTypeEnum<'ctx> {
+fn ty_to_llvm_basic<'ctx>(ctx: &'ctx Context, ty: &TyKind) -> BasicTypeEnum<'ctx> {
     match ty {
         TyKind::Float64 => ctx.f64_type().into(),
         TyKind::Int64
@@ -2622,8 +2632,11 @@ fn ty_to_llvm_basic<'ctx>(ctx: &'ctx Context, ty: TyKind) -> BasicTypeEnum<'ctx>
         | TyKind::String
         | TyKind::None
         | TyKind::Void
+        | TyKind::Any
         | TyKind::Object
-        | TyKind::List
+        | TyKind::Class(_)
+        | TyKind::List(_)
+        | TyKind::Nullable(_)
         | TyKind::Tuple
         | TyKind::Dict
         | TyKind::Vector
@@ -2636,7 +2649,7 @@ fn ty_to_llvm_basic<'ctx>(ctx: &'ctx Context, ty: TyKind) -> BasicTypeEnum<'ctx>
     }
 }
 
-fn ty_to_llvm_meta<'ctx>(ctx: &'ctx Context, ty: TyKind) -> BasicMetadataTypeEnum<'ctx> {
+fn ty_to_llvm_meta<'ctx>(ctx: &'ctx Context, ty: &TyKind) -> BasicMetadataTypeEnum<'ctx> {
     match ty_to_llvm_basic(ctx, ty) {
         BasicTypeEnum::IntType(t) => BasicMetadataTypeEnum::IntType(t),
         BasicTypeEnum::FloatType(t) => BasicMetadataTypeEnum::FloatType(t),
@@ -2647,7 +2660,7 @@ fn ty_to_llvm_meta<'ctx>(ctx: &'ctx Context, ty: TyKind) -> BasicMetadataTypeEnu
 fn fn_type_for<'ctx>(
     ctx: &'ctx Context,
     params: &[BasicMetadataTypeEnum<'ctx>],
-    return_ty: TyKind,
+    return_ty: &TyKind,
 ) -> FunctionType<'ctx> {
     match return_ty {
         TyKind::Void => ctx.void_type().fn_type(params, false),
@@ -2659,7 +2672,7 @@ fn fn_type_for<'ctx>(
     }
 }
 
-fn zero_value<'ctx>(ctx: &'ctx Context, ty: TyKind) -> BasicValueEnum<'ctx> {
+fn zero_value<'ctx>(ctx: &'ctx Context, ty: &TyKind) -> BasicValueEnum<'ctx> {
     match ty {
         TyKind::Float64 => ctx.f64_type().const_zero().as_basic_value_enum(),
         _ => ctx.i64_type().const_zero().as_basic_value_enum(),
@@ -2924,8 +2937,8 @@ mod tests {
         MirFunction {
             name: name.into(),
             sig: MirFuncSig {
-                params: vec![lhs_ty, rhs_ty],
-                return_ty: ret_ty,
+                params: vec![lhs_ty.clone(), rhs_ty.clone()],
+                return_ty: ret_ty.clone(),
             },
             locals: vec![
                 MirLocal {
@@ -2941,7 +2954,7 @@ mod tests {
                 MirLocal {
                     id: 2,
                     name: "out".into(),
-                    ty: ret_ty,
+                    ty: ret_ty.clone(),
                 },
             ],
             blocks: vec![MirBlock {
@@ -2956,6 +2969,109 @@ mod tests {
             is_async_resume: false,
             moved_locals: Default::default(),
         }
+    }
+
+    #[test]
+    fn llvm_lowers_typed_list_fast_paths_list_set_f64_and_nominal_arc_cleanup() {
+        use crate::hir::TyKind;
+        use crate::mir::*;
+
+        let mir = MirModule {
+            externs: vec![],
+            functions: vec![MirFunction {
+                name: "typed_helper".into(),
+                sig: MirFuncSig {
+                    params: vec![],
+                    return_ty: TyKind::Int64,
+                },
+                locals: vec![
+                    MirLocal {
+                        id: 0,
+                        name: "xs".into(),
+                        ty: TyKind::list_of(TyKind::Int64),
+                    },
+                    MirLocal {
+                        id: 1,
+                        name: "node".into(),
+                        ty: TyKind::Class("Node".into()),
+                    },
+                    MirLocal {
+                        id: 2,
+                        name: "maybe_node".into(),
+                        ty: TyKind::nullable(TyKind::Class("Node".into())),
+                    },
+                    MirLocal {
+                        id: 3,
+                        name: "maybe_int".into(),
+                        ty: TyKind::nullable(TyKind::Int64),
+                    },
+                    MirLocal {
+                        id: 4,
+                        name: "len".into(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 5,
+                        name: "tmp".into(),
+                        ty: TyKind::Int64,
+                    },
+                ],
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![
+                        MirStmt::Assign(
+                            4,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_intrinsic_list_len_known".into(),
+                                args: vec![MirOperand::Local(0)],
+                                arg_types: vec![TyKind::list_of(TyKind::Int64)],
+                                ret_ty: TyKind::Int64,
+                            },
+                        ),
+                        MirStmt::Assign(
+                            5,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_list_set_f64".into(),
+                                args: vec![
+                                    MirOperand::Local(0),
+                                    MirOperand::ConstInt(0),
+                                    MirOperand::ConstFloat(2.5),
+                                ],
+                                arg_types: vec![
+                                    TyKind::list_of(TyKind::Float64),
+                                    TyKind::Int64,
+                                    TyKind::Float64,
+                                ],
+                                ret_ty: TyKind::Void,
+                            },
+                        ),
+                    ],
+                    terminator: Some(MirTerminator::Return(MirOperand::Local(4))),
+                }],
+                is_closure_body: false,
+                is_async_resume: false,
+                moved_locals: Default::default(),
+            }],
+        };
+
+        let ir = lower_mir_to_ir(&mir);
+        let body = extract_llvm_fn(&ir, "typed_helper");
+        assert!(
+            !body.contains("call i64 @talqor_intrinsic_list_len_known"),
+            "expected typed list_len_known fast path to inline without runtime call:\n{}",
+            body
+        );
+        assert!(
+            body.contains("call void @talqor_list_set_f64(i64 "),
+            "expected call to talqor_list_set_f64 in IR:\n{}",
+            body
+        );
+        assert_eq!(
+            body.matches("call void @talqor_arc_release(").count(),
+            3,
+            "expected ARC release for list[int], Class(Node), and Class(Node)? (excluding int?):\n{}",
+            body
+        );
     }
 
     #[test]

@@ -31,6 +31,7 @@ impl MirPass for ArcCleanupPass {
 fn cleanup_function(func: &mut MirFunction) -> bool {
     let live_after = live_after_each_statement(func);
     let predecessors = predecessor_indices(func);
+    let entry_chain = unconditional_entry_chain(func);
     let mut changed = false;
     let mut removed_by_block: Vec<HashSet<usize>> = vec![HashSet::new(); func.blocks.len()];
 
@@ -39,14 +40,14 @@ fn cleanup_function(func: &mut MirFunction) -> bool {
     // backend cleanup, so removing the retain cannot create an unmatched drop.
     if !func.is_async_resume {
         for parameter in 0..func.sig.params.len() as LocalId {
-            let ty = func.locals[parameter as usize].ty;
+            let ty = func.locals[parameter as usize].ty.clone();
             if !ty.is_pointer() || !parameter_is_borrow_only(func, parameter) {
                 continue;
             }
             if let Some(stmt_idx) = func.blocks[0]
                 .stmts
                 .iter()
-                .position(|stmt| is_retain_of(stmt, parameter, ty))
+                .position(|stmt| is_retain_of(stmt, parameter, &ty))
             {
                 removed_by_block[0].insert(stmt_idx);
                 changed = true;
@@ -90,7 +91,15 @@ fn cleanup_function(func: &mut MirFunction) -> bool {
             let Some(consumed_local) = ownership_transfer_source(stmt, &func.locals) else {
                 continue;
             };
-            if live_after[block_idx][stmt_idx].contains(&consumed_local) {
+            if live_after[block_idx][stmt_idx].contains(&consumed_local)
+                || !can_mark_consumed_local_moved(
+                    func,
+                    &entry_chain,
+                    block_idx,
+                    stmt_idx,
+                    consumed_local,
+                )
+            {
                 continue;
             }
 
@@ -100,7 +109,7 @@ fn cleanup_function(func: &mut MirFunction) -> bool {
                 if redundant_retain_before_transfer(
                     &stmts[stmt_idx - 1],
                     consumed_local,
-                    func.locals[consumed_local as usize].ty,
+                    &func.locals[consumed_local as usize].ty,
                     &live_after[block_idx][stmt_idx - 1],
                 ) {
                     removed_by_block[block_idx].insert(stmt_idx - 1);
@@ -185,7 +194,7 @@ fn arc_call(stmt: &MirStmt, expected: &str) -> Option<(LocalId, i64, LocalId)> {
     }
 }
 
-fn is_retain_of(stmt: &MirStmt, local: LocalId, ty: TyKind) -> bool {
+fn is_retain_of(stmt: &MirStmt, local: LocalId, ty: &TyKind) -> bool {
     matches!(arc_call(stmt, "talqor_arc_retain"), Some((_, tag, source)) if tag == ty.tag() && source == local)
 }
 
@@ -261,6 +270,141 @@ fn predecessor_indices(func: &MirFunction) -> HashMap<u32, Vec<usize>> {
     predecessors
 }
 
+fn unconditional_entry_chain(func: &MirFunction) -> Vec<usize> {
+    if func.blocks.is_empty() {
+        return Vec::new();
+    }
+    let mut all_preds: HashMap<u32, Vec<usize>> = HashMap::new();
+    for (idx, block) in func.blocks.iter().enumerate() {
+        match block.terminator.as_ref() {
+            Some(crate::mir::MirTerminator::Goto(target)) => {
+                all_preds.entry(*target).or_default().push(idx);
+            }
+            Some(crate::mir::MirTerminator::Branch {
+                then_block,
+                else_block,
+                ..
+            }) => {
+                all_preds.entry(*then_block).or_default().push(idx);
+                if else_block != then_block {
+                    all_preds.entry(*else_block).or_default().push(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    if all_preds
+        .get(&func.blocks[0].id)
+        .is_some_and(|preds| !preds.is_empty())
+    {
+        return Vec::new();
+    }
+
+    let mut chain = vec![0usize];
+    let mut current = 0usize;
+    while let Some(crate::mir::MirTerminator::Goto(target)) = func.blocks[current].terminator.as_ref()
+    {
+        let Some(next_idx) = func.blocks.iter().position(|b| b.id == *target) else {
+            break;
+        };
+        if all_preds.get(target).map(Vec::as_slice) != Some(&[current])
+            || chain.contains(&next_idx)
+        {
+            break;
+        }
+        chain.push(next_idx);
+        current = next_idx;
+    }
+    chain
+}
+
+fn can_mark_consumed_local_moved(
+    func: &MirFunction,
+    _entry_chain: &[usize],
+    block_idx: usize,
+    stmt_idx: usize,
+    consumed_local: LocalId,
+) -> bool {
+    let mut def_sites = Vec::new();
+    for (b_idx, block) in func.blocks.iter().enumerate() {
+        for (s_idx, MirStmt::Assign(dst, _)) in block.stmts.iter().enumerate() {
+            if *dst == consumed_local {
+                def_sites.push((b_idx, s_idx));
+            }
+        }
+    }
+
+    let is_param_or_entry_implicit =
+        (consumed_local as usize) < func.sig.params.len() || def_sites.is_empty();
+
+    // Any definition at or after `stmt_idx` inside `block_idx` itself could reach a
+    // function return after the transfer without being consumed.
+    if def_sites
+        .iter()
+        .any(|&(def_b, def_s)| def_b == block_idx && def_s >= stmt_idx)
+    {
+        return false;
+    }
+
+    let block_id_to_idx: HashMap<u32, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(idx, b)| (b.id, idx))
+        .collect();
+
+    // Check whether any path from a definition of `consumed_local` (including function
+    // entry block 0 for parameters / entry-implicit test fixtures) can reach
+    // `Return`/`ReturnVoid` while bypassing `block_idx`. Entering `block_idx` from
+    // predecessors always executes `0..=stmt_idx` before `block_idx`'s terminator,
+    // so `block_idx` acts as a barrier.
+    let mut visited = HashSet::new();
+    let mut queue = std::collections::VecDeque::new();
+    if is_param_or_entry_implicit && block_idx != 0 && visited.insert(0usize) {
+        queue.push_back(0usize);
+    }
+    for &(def_b, _def_s) in &def_sites {
+        if def_b != block_idx && visited.insert(def_b) {
+            queue.push_back(def_b);
+        }
+    }
+
+    while let Some(curr) = queue.pop_front() {
+        if curr == block_idx {
+            continue;
+        }
+        match func.blocks[curr].terminator.as_ref() {
+            Some(crate::mir::MirTerminator::Return(_))
+            | Some(crate::mir::MirTerminator::ReturnVoid) => {
+                return false;
+            }
+            Some(crate::mir::MirTerminator::Goto(target)) => {
+                if let Some(&next) = block_id_to_idx.get(target) {
+                    if next != block_idx && visited.insert(next) {
+                        queue.push_back(next);
+                    }
+                }
+            }
+            Some(crate::mir::MirTerminator::Branch {
+                then_block,
+                else_block,
+                ..
+            }) => {
+                for target in [then_block, else_block] {
+                    if let Some(&next) = block_id_to_idx.get(target) {
+                        if next != block_idx && visited.insert(next) {
+                            queue.push_back(next);
+                        }
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+
+    true
+}
+
 fn redundant_retain_predecessor(
     func: &MirFunction,
     predecessors: &HashMap<u32, Vec<usize>>,
@@ -275,7 +419,7 @@ fn redundant_retain_predecessor(
     };
     let pred = &func.blocks[*pred_idx];
     let pred_stmt_idx = pred.stmts.len().checked_sub(1)?;
-    let source_ty = func.locals[consumed_local as usize].ty;
+    let source_ty = &func.locals[consumed_local as usize].ty;
     redundant_retain_before_transfer(
         &pred.stmts[pred_stmt_idx],
         consumed_local,
@@ -291,7 +435,7 @@ fn ownership_transfer_source(stmt: &MirStmt, locals: &[crate::mir::MirLocal]) ->
             if func == "talqor_iter_from_list" =>
         {
             match args.as_slice() {
-                [MirOperand::Local(local)] if locals[*local as usize].ty == TyKind::List => {
+                [MirOperand::Local(local)] if locals[*local as usize].ty.is_list() => {
                     Some(*local)
                 }
                 _ => None,
@@ -337,7 +481,7 @@ fn borrowed_runtime_result(stmt: &MirStmt) -> Option<LocalId> {
 fn redundant_retain_before_transfer(
     stmt: &MirStmt,
     source: LocalId,
-    source_ty: TyKind,
+    source_ty: &TyKind,
     live_after: &HashSet<LocalId>,
 ) -> bool {
     match stmt {
@@ -393,7 +537,7 @@ mod tests {
             MirLocal {
                 id: 0,
                 name: "list".to_string(),
-                ty: TyKind::List,
+                ty: TyKind::untyped_list(),
             },
             MirLocal {
                 id: 1,
@@ -449,7 +593,7 @@ mod tests {
             MirLocal {
                 id: 0,
                 name: "list".to_string(),
-                ty: TyKind::List,
+                ty: TyKind::untyped_list(),
             },
             MirLocal {
                 id: 1,
@@ -522,7 +666,7 @@ mod tests {
             MirLocal {
                 id: 0,
                 name: "list".to_string(),
-                ty: TyKind::List,
+                ty: TyKind::untyped_list(),
             },
             MirLocal {
                 id: 1,
@@ -597,8 +741,107 @@ mod tests {
 
         let mut ctx = PassContext::new(OptLevel::O2);
         let result = ArcCleanupPass.run(&mut module, &mut ctx);
-        assert!(result.changed);
+        assert!(!result.changed);
         assert_eq!(module.functions[0].blocks[0].stmts.len(), 1);
+        assert!(!module.functions[0].moved_locals.contains(&0));
+    }
+
+    #[test]
+    fn arc_cleanup_conditional_branch_transfer_keeps_retain_and_preserves_entry_local() {
+        let locals = vec![
+            MirLocal {
+                id: 0,
+                name: "xs".to_string(),
+                ty: TyKind::list_of(TyKind::Int64),
+            },
+            MirLocal {
+                id: 1,
+                name: "iter".to_string(),
+                ty: TyKind::Iterator,
+            },
+            MirLocal {
+                id: 2,
+                name: "dummy".to_string(),
+                ty: TyKind::Int64,
+            },
+            MirLocal {
+                id: 3,
+                name: "flag".to_string(),
+                ty: TyKind::Bool,
+            },
+        ];
+        let mut module = MirModule {
+            functions: vec![MirFunction {
+                name: "conditional_for".to_string(),
+                sig: MirFuncSig {
+                    params: vec![],
+                    return_ty: TyKind::Int64,
+                },
+                locals,
+                blocks: vec![
+                    MirBlock {
+                        id: 0,
+                        stmts: vec![MirStmt::Assign(
+                            0,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_list_new".to_string(),
+                                args: vec![],
+                                arg_types: vec![],
+                                ret_ty: TyKind::list_of(TyKind::Int64),
+                            },
+                        )],
+                        terminator: Some(MirTerminator::Branch {
+                            cond: MirOperand::Local(3),
+                            then_block: 1,
+                            else_block: 2,
+                        }),
+                    },
+                    MirBlock {
+                        id: 1,
+                        stmts: vec![
+                            MirStmt::Assign(
+                                2,
+                                MirRValue::RuntimeCall {
+                                    func: "talqor_arc_retain".to_string(),
+                                    args: vec![
+                                        MirOperand::ConstInt(runtime::TAG_LIST),
+                                        MirOperand::Local(0),
+                                    ],
+                                    arg_types: vec![TyKind::Int64, TyKind::Int64],
+                                    ret_ty: TyKind::Void,
+                                },
+                            ),
+                            MirStmt::Assign(
+                                1,
+                                MirRValue::RuntimeCall {
+                                    func: "talqor_iter_from_list".to_string(),
+                                    args: vec![MirOperand::Local(0)],
+                                    arg_types: vec![TyKind::Int64],
+                                    ret_ty: TyKind::Iterator,
+                                },
+                            ),
+                        ],
+                        terminator: Some(MirTerminator::Goto(2)),
+                    },
+                    MirBlock {
+                        id: 2,
+                        stmts: vec![],
+                        terminator: Some(MirTerminator::Return(MirOperand::ConstInt(0))),
+                    },
+                ],
+                is_closure_body: false,
+                is_async_resume: false,
+                moved_locals: HashSet::new(),
+            }],
+            externs: vec![],
+        };
+
+        let mut ctx = PassContext::new(OptLevel::O2);
+        let result = ArcCleanupPass.run(&mut module, &mut ctx);
+        assert!(!result.changed);
+        assert_eq!(module.functions[0].blocks[1].stmts.len(), 2);
+        assert!(!module.functions[0].moved_locals.contains(&0));
+        verify_module(&module).expect("conditional branch MIR must stay valid");
     }
 
     #[test]
@@ -669,7 +912,7 @@ mod tests {
             MirLocal {
                 id: 1,
                 name: "captured".to_string(),
-                ty: TyKind::List,
+                ty: TyKind::untyped_list(),
             },
             MirLocal {
                 id: 2,

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::collections::HashSet;
 
-use crate::mir::{LocalId, MirFunction, MirModule, MirRValue, MirStmt};
+use crate::mir::{LocalId, MirFunction, MirModule, MirOperand, MirRValue, MirStmt};
 
 use super::analysis_manager::PreservedAnalyses;
 use super::effect::{classify_runtime_call, RuntimeEffect};
@@ -38,22 +38,42 @@ impl MirPass for DeadAssignElimPass {
 
 fn eliminate_dead_assignments(func: &mut MirFunction, liveness: &Arc<LivenessInfo>) -> bool {
     let mut changed = false;
+    let arc_cleaned_locals = implicitly_arc_cleaned_locals(func);
+    let released_locals = if arc_cleaned_locals.is_empty() {
+        HashSet::new()
+    } else {
+        explicitly_released_locals(func)
+    };
+    let moved_locals = func.moved_locals.clone();
 
     for (block_idx, block) in func.blocks.iter_mut().enumerate() {
         let mut live = liveness.live_out[block_idx].clone();
         if let Some(term) = block.terminator.as_ref() {
             live.extend(locals_used_in_terminator(term));
         }
+        let mut defined_later_in_block = HashSet::new();
         let mut kept = Vec::with_capacity(block.stmts.len());
 
         for stmt in block.stmts.iter().rev() {
             match stmt {
                 MirStmt::Assign(dst, rvalue) => {
-                    if !live.contains(dst) && is_safe_to_delete_when_dead(rvalue) {
+                    let keep_for_arc_cleanup = arc_cleaned_locals.contains(dst)
+                        && !defined_later_in_block.contains(dst)
+                        && matches!(
+                            rvalue,
+                            MirRValue::Use(op)
+                                if released_locals.contains(dst)
+                                    || matches!(op, MirOperand::Local(src) if moved_locals.contains(src))
+                        );
+                    if !live.contains(dst)
+                        && !keep_for_arc_cleanup
+                        && is_safe_to_delete_when_dead(rvalue)
+                    {
                         changed = true;
                         continue;
                     }
 
+                    defined_later_in_block.insert(*dst);
                     apply_liveness_transfer(*dst, rvalue, &mut live);
                     kept.push(stmt.clone());
                 }
@@ -65,6 +85,39 @@ fn eliminate_dead_assignments(func: &mut MirFunction, liveness: &Arc<LivenessInf
     }
 
     changed
+}
+
+fn implicitly_arc_cleaned_locals(func: &MirFunction) -> HashSet<LocalId> {
+    if func.name == "__talqor_main" {
+        return HashSet::new();
+    }
+    func.locals
+        .iter()
+        .filter(|local| {
+            !func.moved_locals.contains(&local.id)
+                && crate::codegen::arc_cleanup_tag(&local.ty).is_some()
+        })
+        .map(|local| local.id)
+        .collect()
+}
+
+fn explicitly_released_locals(func: &MirFunction) -> HashSet<LocalId> {
+    let mut released = HashSet::new();
+    for block in &func.blocks {
+        for MirStmt::Assign(_, rvalue) in &block.stmts {
+            if let MirRValue::RuntimeCall {
+                func: callee, args, ..
+            } = rvalue
+            {
+                if callee == "talqor_arc_release" {
+                    if let Some(MirOperand::Local(local)) = args.get(1) {
+                        released.insert(*local);
+                    }
+                }
+            }
+        }
+    }
+    released
 }
 
 fn apply_liveness_transfer(dst: LocalId, rvalue: &MirRValue, live: &mut HashSet<LocalId>) {
@@ -280,7 +333,7 @@ mod tests {
             MirLocal {
                 id: 0,
                 name: "list".to_string(),
-                ty: TyKind::List,
+                ty: TyKind::untyped_list(),
             },
             MirLocal {
                 id: 1,
@@ -310,7 +363,7 @@ mod tests {
                     MirRValue::RuntimeCall {
                         func: "talqor_list_len".to_string(),
                         args: vec![MirOperand::Local(0)],
-                        arg_types: vec![TyKind::List],
+                        arg_types: vec![TyKind::untyped_list()],
                         ret_ty: TyKind::Int64,
                     },
                 ),
@@ -366,5 +419,294 @@ mod tests {
             &liveness,
             &ctx.analysis_manager_mut().liveness(&module, 0)
         ));
+    }
+
+    #[test]
+    fn dce_keeps_nulling_store_after_arc_release_before_branch_to_return() {
+        let node_ty = TyKind::Class("Node".to_string());
+        let mut module = MirModule {
+            externs: vec![],
+            functions: vec![MirFunction {
+                name: "loop_exit_helper".to_string(),
+                sig: MirFuncSig {
+                    params: vec![TyKind::Bool],
+                    return_ty: TyKind::Int64,
+                },
+                locals: vec![
+                    MirLocal {
+                        id: 0,
+                        name: "flag".to_string(),
+                        ty: TyKind::Bool,
+                    },
+                    MirLocal {
+                        id: 1,
+                        name: "var_local".to_string(),
+                        ty: node_ty,
+                    },
+                    MirLocal {
+                        id: 2,
+                        name: "_rel".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                ],
+                blocks: vec![
+                    MirBlock {
+                        id: 0,
+                        stmts: vec![
+                            MirStmt::Assign(
+                                2,
+                                MirRValue::RuntimeCall {
+                                    func: "talqor_arc_release".to_string(),
+                                    args: vec![
+                                        MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
+                                        MirOperand::Local(1),
+                                    ],
+                                    arg_types: vec![TyKind::Int64, TyKind::Int64],
+                                    ret_ty: TyKind::Void,
+                                },
+                            ),
+                            MirStmt::Assign(1, MirRValue::Use(MirOperand::ConstInt(0))),
+                        ],
+                        terminator: Some(MirTerminator::Branch {
+                            cond: MirOperand::Local(0),
+                            then_block: 1,
+                            else_block: 2,
+                        }),
+                    },
+                    MirBlock {
+                        id: 1,
+                        stmts: vec![],
+                        terminator: Some(MirTerminator::Return(MirOperand::ConstInt(10))),
+                    },
+                    MirBlock {
+                        id: 2,
+                        stmts: vec![],
+                        terminator: Some(MirTerminator::Return(MirOperand::ConstInt(20))),
+                    },
+                ],
+                is_closure_body: false,
+                is_async_resume: false,
+                moved_locals: HashSet::new(),
+            }],
+        };
+
+        let result = DeadAssignElimPass.run(&mut module, &mut PassContext::new(OptLevel::O2));
+        assert!(!result.changed);
+        assert_eq!(module.functions[0].blocks[0].stmts.len(), 2);
+        assert_eq!(
+            module.functions[0].blocks[0].stmts[1],
+            MirStmt::Assign(1, MirRValue::Use(MirOperand::ConstInt(0)))
+        );
+    }
+
+    #[test]
+    fn dce_keeps_conditional_pointer_reassignment_before_return() {
+        let node_ty = TyKind::Class("Node".to_string());
+        let mut module = MirModule {
+            externs: vec![],
+            functions: vec![MirFunction {
+                name: "cond_reassign".to_string(),
+                sig: MirFuncSig {
+                    params: vec![TyKind::Bool],
+                    return_ty: TyKind::Int64,
+                },
+                locals: vec![
+                    MirLocal {
+                        id: 0,
+                        name: "cond".to_string(),
+                        ty: TyKind::Bool,
+                    },
+                    MirLocal {
+                        id: 1,
+                        name: "_t0".to_string(),
+                        ty: node_ty.clone(),
+                    },
+                    MirLocal {
+                        id: 2,
+                        name: "p".to_string(),
+                        ty: node_ty.clone(),
+                    },
+                    MirLocal {
+                        id: 3,
+                        name: "_t1".to_string(),
+                        ty: node_ty,
+                    },
+                    MirLocal {
+                        id: 4,
+                        name: "_rel".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                ],
+                blocks: vec![
+                    MirBlock {
+                        id: 0,
+                        stmts: vec![
+                            MirStmt::Assign(
+                                1,
+                                MirRValue::RuntimeCall {
+                                    func: "talqor_obj_new".to_string(),
+                                    args: vec![
+                                        MirOperand::ConstInt(1),
+                                        MirOperand::ConstInt(1),
+                                    ],
+                                    arg_types: vec![TyKind::Int64, TyKind::Int64],
+                                    ret_ty: TyKind::Object,
+                                },
+                            ),
+                            MirStmt::Assign(2, MirRValue::Use(MirOperand::Local(1))),
+                        ],
+                        terminator: Some(MirTerminator::Branch {
+                            cond: MirOperand::Local(0),
+                            then_block: 1,
+                            else_block: 2,
+                        }),
+                    },
+                    MirBlock {
+                        id: 1,
+                        stmts: vec![
+                            MirStmt::Assign(
+                                3,
+                                MirRValue::RuntimeCall {
+                                    func: "talqor_obj_new".to_string(),
+                                    args: vec![
+                                        MirOperand::ConstInt(1),
+                                        MirOperand::ConstInt(1),
+                                    ],
+                                    arg_types: vec![TyKind::Int64, TyKind::Int64],
+                                    ret_ty: TyKind::Object,
+                                },
+                            ),
+                            MirStmt::Assign(
+                                4,
+                                MirRValue::RuntimeCall {
+                                    func: "talqor_arc_release".to_string(),
+                                    args: vec![
+                                        MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
+                                        MirOperand::Local(2),
+                                    ],
+                                    arg_types: vec![TyKind::Int64, TyKind::Int64],
+                                    ret_ty: TyKind::Void,
+                                },
+                            ),
+                            MirStmt::Assign(2, MirRValue::Use(MirOperand::Local(3))),
+                        ],
+                        terminator: Some(MirTerminator::Goto(2)),
+                    },
+                    MirBlock {
+                        id: 2,
+                        stmts: vec![],
+                        terminator: Some(MirTerminator::Return(MirOperand::ConstInt(0))),
+                    },
+                ],
+                is_closure_body: false,
+                is_async_resume: false,
+                moved_locals: HashSet::from([1, 3]),
+            }],
+        };
+
+        let result = DeadAssignElimPass.run(&mut module, &mut PassContext::new(OptLevel::O2));
+        assert!(!result.changed);
+        assert_eq!(module.functions[0].blocks[0].stmts.len(), 2);
+        assert_eq!(module.functions[0].blocks[1].stmts.len(), 3);
+        assert_eq!(
+            module.functions[0].blocks[1].stmts[2],
+            MirStmt::Assign(2, MirRValue::Use(MirOperand::Local(3)))
+        );
+    }
+
+    #[test]
+    fn dce_keeps_unused_owned_local_from_moved_temp_but_drops_overwritten_store() {
+        let node_ty = TyKind::Class("Node".to_string());
+        let mut module = MirModule {
+            externs: vec![],
+            functions: vec![
+                MirFunction {
+                    name: "unused_let".to_string(),
+                    sig: MirFuncSig {
+                        params: vec![],
+                        return_ty: TyKind::Int64,
+                    },
+                    locals: vec![
+                        MirLocal {
+                            id: 0,
+                            name: "_t0".to_string(),
+                            ty: node_ty.clone(),
+                        },
+                        MirLocal {
+                            id: 1,
+                            name: "unused".to_string(),
+                            ty: node_ty.clone(),
+                        },
+                    ],
+                    blocks: vec![MirBlock {
+                        id: 0,
+                        stmts: vec![
+                            MirStmt::Assign(
+                                0,
+                                MirRValue::RuntimeCall {
+                                    func: "talqor_obj_new".to_string(),
+                                    args: vec![
+                                        MirOperand::ConstInt(1),
+                                        MirOperand::ConstInt(1),
+                                    ],
+                                    arg_types: vec![TyKind::Int64, TyKind::Int64],
+                                    ret_ty: TyKind::Object,
+                                },
+                            ),
+                            MirStmt::Assign(1, MirRValue::Use(MirOperand::Local(0))),
+                        ],
+                        terminator: Some(MirTerminator::Return(MirOperand::ConstInt(42))),
+                    }],
+                    is_closure_body: false,
+                    is_async_resume: false,
+                    moved_locals: HashSet::from([0]),
+                },
+                MirFunction {
+                    name: "overwritten_store".to_string(),
+                    sig: MirFuncSig {
+                        params: vec![node_ty.clone(), node_ty.clone()],
+                        return_ty: TyKind::Int64,
+                    },
+                    locals: vec![
+                        MirLocal {
+                            id: 0,
+                            name: "a".to_string(),
+                            ty: node_ty.clone(),
+                        },
+                        MirLocal {
+                            id: 1,
+                            name: "b".to_string(),
+                            ty: node_ty.clone(),
+                        },
+                        MirLocal {
+                            id: 2,
+                            name: "p".to_string(),
+                            ty: node_ty,
+                        },
+                    ],
+                    blocks: vec![MirBlock {
+                        id: 0,
+                        stmts: vec![
+                            MirStmt::Assign(2, MirRValue::Use(MirOperand::Local(0))),
+                            MirStmt::Assign(2, MirRValue::Use(MirOperand::Local(1))),
+                        ],
+                        terminator: Some(MirTerminator::Return(MirOperand::ConstInt(0))),
+                    }],
+                    is_closure_body: false,
+                    is_async_resume: false,
+                    moved_locals: HashSet::from([0, 1]),
+                },
+            ],
+        };
+
+        let result = DeadAssignElimPass.run(&mut module, &mut PassContext::new(OptLevel::O2));
+        assert!(result.changed);
+        // `let unused = _t0; return 42` keeps both `_t0` allocation and `unused = _t0`.
+        assert_eq!(module.functions[0].blocks[0].stmts.len(), 2);
+        // Overwritten intermediate store `p = a` before `p = b` is still eliminated.
+        assert_eq!(
+            module.functions[1].blocks[0].stmts,
+            vec![MirStmt::Assign(2, MirRValue::Use(MirOperand::Local(1)))]
+        );
     }
 }

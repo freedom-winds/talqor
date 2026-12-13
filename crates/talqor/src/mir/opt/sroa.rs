@@ -244,7 +244,7 @@ fn candidate_has_replayable_fields(
         if is_dead_pointer_alias(func, *dst, rvalue, candidate.root) {
             continue;
         }
-        let Some(dst_ty) = func.locals.get(*dst as usize).map(|local| local.ty) else {
+        let Some(dst_ty) = func.locals.get(*dst as usize).map(|local| &local.ty) else {
             return false;
         };
         if !replay_aggregate_call(func, dst_ty, rvalue, candidate, &mut fields).unwrap_or(false) {
@@ -302,11 +302,11 @@ fn scalar_replace_block(
         if let Some((_, replacement)) = func
             .locals
             .get(*dst as usize)
-            .map(|local| local.ty)
+            .map(|local| local.ty.clone())
             .and_then(|dst_ty| {
                 rewrite_or_record_aggregate_call(
                     func,
-                    dst_ty,
+                    &dst_ty,
                     rvalue,
                     &active_candidates,
                     &mut fields,
@@ -338,7 +338,7 @@ fn push_snapshot_local(
     new_stmts: &mut Vec<MirStmt>,
     src: LocalId,
 ) -> Option<MirOperand> {
-    let ty = locals.get(src as usize)?.ty;
+    let ty = locals.get(src as usize)?.ty.clone();
     if ty.is_pointer() {
         return None;
     }
@@ -383,7 +383,7 @@ fn store_data_local_needing_snapshot(
 
 fn rewrite_or_record_aggregate_call(
     func: &MirFunction,
-    dst_ty: TyKind,
+    dst_ty: &TyKind,
     rvalue: &MirRValue,
     candidates: &BTreeMap<LocalId, AggregateCandidate>,
     fields: &mut BTreeMap<(LocalId, i64), FieldValue>,
@@ -423,7 +423,7 @@ fn rewrite_or_record_aggregate_call(
         (AggregateKind::Object, "talqor_obj_set_f64") => {
             let idx = idx?;
             let raw_data = args.get(2)?;
-            if !operand_has_ty(func, raw_data, TyKind::Float64) {
+            if !operand_has_ty(func, raw_data, &TyKind::Float64) {
                 return None;
             }
             let data = snapshotted_data.unwrap_or_else(|| raw_data.clone());
@@ -491,7 +491,7 @@ fn rewrite_or_record_aggregate_call(
         (AggregateKind::Tuple, "talqor_tuple_set_f64") => {
             let idx = idx?;
             let raw_data = args.get(2)?;
-            if !operand_has_ty(func, raw_data, TyKind::Float64) {
+            if !operand_has_ty(func, raw_data, &TyKind::Float64) {
                 return None;
             }
             let data = snapshotted_data.unwrap_or_else(|| raw_data.clone());
@@ -593,13 +593,13 @@ fn rewrite_or_record_aggregate_call(
 fn coerce_sroa_read_rvalue(
     func: &MirFunction,
     operand: &MirOperand,
-    dst_ty: TyKind,
+    dst_ty: &TyKind,
 ) -> Option<MirRValue> {
     let src_ty = operand_ty(func, operand)?;
-    if src_ty == dst_ty {
+    if &src_ty == dst_ty {
         return Some(MirRValue::Use(operand.clone()));
     }
-    match (src_ty, dst_ty) {
+    match (&src_ty, dst_ty) {
         (TyKind::Int64, TyKind::Bool) => Some(MirRValue::BinaryOp(
             crate::ast::BinaryOp::Ne,
             operand.clone(),
@@ -618,7 +618,7 @@ fn coerce_sroa_read_rvalue(
 
 fn replay_aggregate_call(
     func: &MirFunction,
-    dst_ty: TyKind,
+    dst_ty: &TyKind,
     rvalue: &MirRValue,
     candidate: &AggregateCandidate,
     fields: &mut BTreeMap<i64, FieldValue>,
@@ -669,10 +669,10 @@ fn is_alias_of_candidate(
     matches!(
         rvalue,
         MirRValue::Use(MirOperand::Local(src)) if *src == candidate
-    ) && matches!(
-        func.locals.get(dst as usize).map(|local| local.ty),
-        Some(ty) if ty.is_pointer()
-    )
+    ) && func
+        .locals
+        .get(dst as usize)
+        .is_some_and(|local| local.ty.is_pointer())
 }
 
 fn local_used(func: &MirFunction, needle: LocalId) -> bool {
@@ -694,8 +694,8 @@ fn const_int_operand(operand: &MirOperand) -> Option<i64> {
     }
 }
 
-fn operand_has_ty(func: &MirFunction, operand: &MirOperand, expected: TyKind) -> bool {
-    operand_ty(func, operand) == Some(expected)
+fn operand_has_ty(func: &MirFunction, operand: &MirOperand, expected: &TyKind) -> bool {
+    operand_ty(func, operand).as_ref() == Some(expected)
 }
 
 fn operand_ty(func: &MirFunction, operand: &MirOperand) -> Option<TyKind> {
@@ -703,7 +703,7 @@ fn operand_ty(func: &MirFunction, operand: &MirOperand) -> Option<TyKind> {
         MirOperand::ConstInt(_) => Some(TyKind::Int64),
         MirOperand::ConstFloat(_) => Some(TyKind::Float64),
         MirOperand::ConstBool(_) => Some(TyKind::Bool),
-        MirOperand::Local(local) => func.locals.get(*local as usize).map(|info| info.ty),
+        MirOperand::Local(local) => func.locals.get(*local as usize).map(|info| info.ty.clone()),
     }
 }
 
@@ -1276,5 +1276,78 @@ print(tuple_bool_read(true, true));
         let low =
             crate::mir::low::LowFunction::from_mid(&mid).expect("LowMIR lowering must succeed");
         low.verify().expect("LowMIR verification must succeed");
+    }
+
+    #[test]
+    fn scalar_replaces_block_local_nominal_class() {
+        let class_ty = TyKind::Class("Point".to_string());
+        let locals = vec![
+            MirLocal {
+                id: 0,
+                name: "pt".to_string(),
+                ty: class_ty.clone(),
+            },
+            MirLocal {
+                id: 1,
+                name: "dummy".to_string(),
+                ty: TyKind::Int64,
+            },
+            MirLocal {
+                id: 2,
+                name: "source".to_string(),
+                ty: TyKind::Int64,
+            },
+            MirLocal {
+                id: 3,
+                name: "out".to_string(),
+                ty: TyKind::Int64,
+            },
+        ];
+        let mut module = module(
+            vec![
+                MirStmt::Assign(
+                    0,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_struct_new".to_string(),
+                        args: vec![MirOperand::ConstInt(1), MirOperand::ConstInt(1)],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64],
+                        ret_ty: class_ty.clone(),
+                    },
+                ),
+                MirStmt::Assign(
+                    1,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_obj_set".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(0),
+                            MirOperand::Local(2),
+                        ],
+                        arg_types: vec![class_ty.clone(), TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Void,
+                    },
+                ),
+                MirStmt::Assign(
+                    3,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_obj_get".to_string(),
+                        args: vec![MirOperand::Local(0), MirOperand::ConstInt(0)],
+                        arg_types: vec![class_ty, TyKind::Int64],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+            ],
+            locals,
+        );
+
+        let pass = ScalarReplacementPass;
+        assert!(
+            pass.run(&mut module, &mut PassContext::new(OptLevel::O2))
+                .changed
+        );
+        assert_eq!(
+            module.functions[0].blocks[0].stmts,
+            vec![MirStmt::Assign(3, MirRValue::Use(MirOperand::Local(2)))]
+        );
     }
 }

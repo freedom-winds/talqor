@@ -294,6 +294,7 @@ fn is_non_vector_reallocating_runtime_call(callee: &str) -> bool {
             | "talqor_list_push"
             | "talqor_list_push_f64"
             | "talqor_list_set"
+            | "talqor_list_set_f64"
             | "talqor_intrinsic_list_push_reserved"
             | "talqor_intrinsic_buffer_i64_push_unchecked"
             | "talqor_intrinsic_buffer_f64_push_unchecked"
@@ -764,8 +765,8 @@ fn container_aliases(func: &MirFunction, container: LocalId) -> BTreeSet<LocalId
 
 fn is_list_or_vector_or_untyped_local(func: &MirFunction, local: LocalId) -> bool {
     matches!(
-        func.locals.get(local as usize).map(|info| info.ty),
-        Some(TyKind::List | TyKind::Vector | TyKind::Int64)
+        func.locals.get(local as usize).map(|info| &info.ty),
+        Some(TyKind::List(_) | TyKind::Vector | TyKind::Int64 | TyKind::Any)
     )
 }
 
@@ -908,7 +909,7 @@ fn rewrite_proven_vector_gets(
                     {
                         let intrinsic = MirRuntimeIntrinsic::VectorLoadUnchecked;
                         *callee = intrinsic.runtime_name().to_string();
-                        *arg_types = intrinsic.arg_types().to_vec();
+                        *arg_types = intrinsic.arg_types();
                         *ret_ty = intrinsic.ret_ty();
                         changed = true;
                     }
@@ -1006,7 +1007,7 @@ fn downgrade_hoisted_length_if_unshaped(
         return;
     };
     if callee == MirRuntimeIntrinsic::ListLenKnown.runtime_name()
-        && !operand_has_shape(preheader_shapes, first_arg, TyKind::List)
+        && !operand_has_shape(preheader_shapes, first_arg, TyKind::untyped_list())
     {
         *callee = MirRuntimeIntrinsic::ListLenKnown
             .fallback_runtime_name()
@@ -1051,7 +1052,7 @@ fn is_length_preserving_container_call(
     aliases: &BTreeSet<LocalId>,
 ) -> bool {
     match callee {
-        "talqor_list_set" => {
+        "talqor_list_set" | "talqor_list_set_f64" => {
             args.first()
                 .is_some_and(|arg| operand_references_any(arg, aliases))
                 && !operands_reference_any(args.get(1..).unwrap_or(&[]), aliases)
@@ -1097,6 +1098,7 @@ fn loop_contains_impure_or_container_mutating_call(
                         callee.as_str(),
                         "talqor_vec_set"
                             | "talqor_list_set"
+                            | "talqor_list_set_f64"
                             | "talqor_iter_from_list"
                             | "talqor_iter_has_next"
                             | "talqor_iter_next_tag"
@@ -1146,7 +1148,7 @@ fn local_operand(operand: &MirOperand) -> Option<LocalId> {
 }
 
 fn local_ty(func: &MirFunction, local: LocalId) -> Option<TyKind> {
-    func.locals.get(local as usize).map(|info| info.ty)
+    func.locals.get(local as usize).map(|info| info.ty.clone())
 }
 
 fn operand_ty(func: &MirFunction, operand: &MirOperand) -> Option<TyKind> {
@@ -1561,7 +1563,7 @@ mod tests {
                     MirLocal {
                         id: 0,
                         name: "xs".to_string(),
-                        ty: TyKind::List,
+                        ty: TyKind::untyped_list(),
                     },
                     MirLocal {
                         id: 1,
@@ -1588,7 +1590,7 @@ mod tests {
                                 func: "talqor_list_new".to_string(),
                                 args: vec![],
                                 arg_types: vec![],
-                                ret_ty: TyKind::List,
+                                ret_ty: TyKind::untyped_list(),
                             },
                         )],
                         terminator: Some(MirTerminator::Goto(1)),
@@ -1601,7 +1603,7 @@ mod tests {
                                 MirRValue::RuntimeCall {
                                     func: "talqor_list_len".to_string(),
                                     args: vec![MirOperand::Local(0)],
-                                    arg_types: vec![TyKind::List],
+                                    arg_types: vec![TyKind::untyped_list()],
                                     ret_ty: TyKind::Int64,
                                 },
                             ),
@@ -1632,7 +1634,11 @@ mod tests {
                                     MirOperand::ConstInt(crate::runtime::TAG_INT),
                                     MirOperand::ConstInt(1),
                                 ],
-                                arg_types: vec![TyKind::List, TyKind::Int64, TyKind::Int64],
+                                arg_types: vec![
+                                    TyKind::untyped_list(),
+                                    TyKind::Int64,
+                                    TyKind::Int64,
+                                ],
                                 ret_ty: TyKind::Void,
                             },
                         )],
@@ -1681,19 +1687,19 @@ mod tests {
             functions: vec![MirFunction {
                 name: "aliased_params".to_string(),
                 sig: MirFuncSig {
-                    params: vec![TyKind::List, TyKind::List],
+                    params: vec![TyKind::untyped_list(), TyKind::untyped_list()],
                     return_ty: TyKind::Void,
                 },
                 locals: vec![
                     MirLocal {
                         id: 0,
                         name: "a".to_string(),
-                        ty: TyKind::List,
+                        ty: TyKind::untyped_list(),
                     },
                     MirLocal {
                         id: 1,
                         name: "b".to_string(),
-                        ty: TyKind::List,
+                        ty: TyKind::untyped_list(),
                     },
                     MirLocal {
                         id: 2,
@@ -1725,7 +1731,7 @@ mod tests {
                                 MirRValue::RuntimeCall {
                                     func: "talqor_list_len".to_string(),
                                     args: vec![MirOperand::Local(0)],
-                                    arg_types: vec![TyKind::List],
+                                    arg_types: vec![TyKind::untyped_list()],
                                     ret_ty: TyKind::Int64,
                                 },
                             ),
@@ -1756,7 +1762,11 @@ mod tests {
                                     MirOperand::ConstInt(crate::runtime::TAG_INT),
                                     MirOperand::ConstInt(99),
                                 ],
-                                arg_types: vec![TyKind::List, TyKind::Int64, TyKind::Int64],
+                                arg_types: vec![
+                                    TyKind::untyped_list(),
+                                    TyKind::Int64,
+                                    TyKind::Int64,
+                                ],
                                 ret_ty: TyKind::Void,
                             },
                         )],

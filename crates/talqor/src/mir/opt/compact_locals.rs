@@ -101,10 +101,10 @@ fn remap_rvalue(rvalue: &MirRValue, local_map: &HashMap<LocalId, LocalId>) -> Mi
             *op,
             remap_operand(left, local_map),
             remap_operand(right, local_map),
-            *ty,
+            ty.clone(),
         ),
         MirRValue::UnaryOp(op, operand, ty) => {
-            MirRValue::UnaryOp(*op, remap_operand(operand, local_map), *ty)
+            MirRValue::UnaryOp(*op, remap_operand(operand, local_map), ty.clone())
         }
         MirRValue::Call { func, args, ret_ty } => MirRValue::Call {
             func: func.clone(),
@@ -112,7 +112,7 @@ fn remap_rvalue(rvalue: &MirRValue, local_map: &HashMap<LocalId, LocalId>) -> Mi
                 .iter()
                 .map(|arg| remap_operand(arg, local_map))
                 .collect(),
-            ret_ty: *ret_ty,
+            ret_ty: ret_ty.clone(),
         },
         MirRValue::RuntimeCall {
             func,
@@ -126,7 +126,7 @@ fn remap_rvalue(rvalue: &MirRValue, local_map: &HashMap<LocalId, LocalId>) -> Mi
                 .map(|arg| remap_operand(arg, local_map))
                 .collect(),
             arg_types: arg_types.clone(),
-            ret_ty: *ret_ty,
+            ret_ty: ret_ty.clone(),
         },
         MirRValue::FuncAddr(name) => MirRValue::FuncAddr(name.clone()),
         MirRValue::ClosureCall {
@@ -141,7 +141,7 @@ fn remap_rvalue(rvalue: &MirRValue, local_map: &HashMap<LocalId, LocalId>) -> Mi
                 .map(|arg| remap_operand(arg, local_map))
                 .collect(),
             arg_types: arg_types.clone(),
-            ret_ty: *ret_ty,
+            ret_ty: ret_ty.clone(),
         },
         MirRValue::PrintInt(op) => MirRValue::PrintInt(remap_operand(op, local_map)),
         MirRValue::PrintFloat(op) => MirRValue::PrintFloat(remap_operand(op, local_map)),

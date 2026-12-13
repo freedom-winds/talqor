@@ -63,16 +63,19 @@ impl LowType {
     pub const I64: Self = Self::Scalar(LowScalarType::I64);
     pub const F64: Self = Self::Scalar(LowScalarType::F64);
 
-    pub fn from_tykind(ty: TyKind) -> Self {
+    pub fn from_tykind(ty: &TyKind) -> Self {
         match ty {
-            TyKind::Int64 => Self::I64,
+            TyKind::Int64
+            | TyKind::Class(_)
+            | TyKind::List(_)
+            | TyKind::Nullable(_)
+            | TyKind::Any => Self::I64,
             TyKind::Float64 => Self::F64,
             TyKind::Bool => Self::I1,
             TyKind::None => Self::Unit,
             TyKind::Void => Self::Void,
             TyKind::String => Self::Pointer(LowPointerKind::String),
             TyKind::Object => Self::Pointer(LowPointerKind::Object),
-            TyKind::List => Self::Pointer(LowPointerKind::List),
             TyKind::Tuple => Self::Pointer(LowPointerKind::Tuple),
             TyKind::Dict => Self::Pointer(LowPointerKind::Dict),
             TyKind::Vector => Self::Pointer(LowPointerKind::Vector),
@@ -553,7 +556,18 @@ pub fn summarize_module_for_codegen(source: &MirModule) -> LowCodegenSummary {
 fn prepare_function_for_codegen(source: &MirFunction) -> Result<MirFunction, String> {
     let mid = MidFunction::from_mir(source).map_err(|error| format!("MidMIR: {error}"))?;
     let low = LowFunction::from_mid(&mid).map_err(|error| format!("LowMIR: {error}"))?;
-    scalar_low_to_backend_mir(&low)
+    let lowered = scalar_low_to_backend_mir(&low)?;
+    if let Some(ptr_ty) = source
+        .sig
+        .params
+        .iter()
+        .chain(std::iter::once(&source.sig.return_ty))
+        .chain(source.locals.iter().map(|local| &local.ty))
+        .find(|ty| ty.is_pointer())
+    {
+        return Err(format!("unsupported pointer type {ptr_ty:?}"));
+    }
+    Ok(lowered)
 }
 
 fn scalar_low_to_backend_mir(low: &LowFunction) -> Result<MirFunction, String> {
@@ -586,10 +600,19 @@ fn scalar_low_to_backend_mir(low: &LowFunction) -> Result<MirFunction, String> {
         .values
         .iter()
         .map(|value| {
+            let ty = match value.definition {
+                LowValueDefinition::Parameter { index } => low
+                    .source_sig
+                    .params
+                    .get(index)
+                    .cloned()
+                    .unwrap_or(low_scalar_tykind(value.ty)?),
+                _ => low_scalar_tykind(value.ty)?,
+            };
             Ok(MirLocal {
                 id: value.id,
                 name: format!("__low_v{}", value.id),
-                ty: low_scalar_tykind(value.ty)?,
+                ty,
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -816,7 +839,7 @@ impl<'a> LowBuilder<'a> {
             .iter()
             .map(|value| LowValue {
                 id: value.id,
-                ty: LowType::from_tykind(value.ty),
+                ty: LowType::from_tykind(&value.ty),
                 definition: lower_value_definition(value.definition),
             })
             .collect();
@@ -838,17 +861,16 @@ impl<'a> LowBuilder<'a> {
                     .sig
                     .params
                     .iter()
-                    .copied()
                     .map(LowType::from_tykind)
                     .collect(),
-                return_ty: LowType::from_tykind(self.mid.sig.return_ty),
+                return_ty: LowType::from_tykind(&self.mid.sig.return_ty),
                 abi: CallConvention::Talqor,
             },
             source_local_types: self
                 .mid
                 .source_locals
                 .iter()
-                .map(|local| LowType::from_tykind(local.ty))
+                .map(|local| LowType::from_tykind(&local.ty))
                 .collect(),
             blocks,
             values,
@@ -940,7 +962,7 @@ impl<'a> LowBuilder<'a> {
                 let effect = effect_for_op(&op);
                 Ok(LowInstruction {
                     result: instruction.result,
-                    ty: LowType::from_tykind(instruction.ty),
+                    ty: LowType::from_tykind(&instruction.ty),
                     op,
                     effect,
                     effect_flow: instruction.effect_flow.map(|flow| LowEffectFlow {
@@ -957,7 +979,7 @@ impl<'a> LowBuilder<'a> {
                 .iter()
                 .map(|param| LowBlockParam {
                     value: param.value,
-                    ty: LowType::from_tykind(param.ty),
+                    ty: LowType::from_tykind(&param.ty),
                     incoming: param
                         .incoming
                         .iter()
@@ -994,14 +1016,14 @@ impl<'a> LowBuilder<'a> {
             MidRValue::Call { func, args, ret_ty } => LowOp::Call {
                 callee: LowCallee::Direct(func.clone()),
                 args: lower_operands(args),
-                abi: conservative_call_abi(CallConvention::Talqor, args, *ret_ty, false),
+                abi: conservative_call_abi(CallConvention::Talqor, args, ret_ty, false),
             },
             MidRValue::RuntimeCall {
                 func,
                 args,
                 arg_types,
                 ret_ty,
-            } => self.lower_runtime_call(block, index, func, args, arg_types, *ret_ty)?,
+            } => self.lower_runtime_call(block, index, func, args, arg_types, ret_ty)?,
             MidRValue::ClosureCall {
                 closure,
                 args,
@@ -1010,7 +1032,7 @@ impl<'a> LowBuilder<'a> {
             } => LowOp::Call {
                 callee: LowCallee::Closure(lower_operand(closure)),
                 args: lower_operands(args),
-                abi: explicit_call_abi(CallConvention::Closure, arg_types, *ret_ty, false),
+                abi: explicit_call_abi(CallConvention::Closure, arg_types, ret_ty, false),
             },
             MidRValue::FuncAddr(name) => LowOp::FunctionAddress(name.clone()),
             MidRValue::PrintInt(value)
@@ -1045,9 +1067,9 @@ impl<'a> LowBuilder<'a> {
                     alias,
                 } => LowOp::Load {
                     address: lower_operand(address),
-                    loaded_ty: LowType::from_tykind(*loaded_ty),
+                    loaded_ty: LowType::from_tykind(loaded_ty),
                     alias: lower_alias(*alias),
-                    alignment: natural_alignment(LowType::from_tykind(*loaded_ty)),
+                    alignment: natural_alignment(LowType::from_tykind(loaded_ty)),
                 },
                 MidMemoryOp::Store {
                     address,
@@ -1057,9 +1079,9 @@ impl<'a> LowBuilder<'a> {
                 } => LowOp::Store {
                     address: lower_operand(address),
                     value: lower_operand(value),
-                    stored_ty: LowType::from_tykind(*stored_ty),
+                    stored_ty: LowType::from_tykind(stored_ty),
                     alias: lower_alias(*alias),
-                    alignment: natural_alignment(LowType::from_tykind(*stored_ty)),
+                    alignment: natural_alignment(LowType::from_tykind(stored_ty)),
                 },
                 MidMemoryOp::Guard(condition) => LowOp::Guard {
                     condition: lower_operand(condition),
@@ -1079,7 +1101,7 @@ impl<'a> LowBuilder<'a> {
         func: &str,
         args: &[MidOperand],
         arg_types: &[TyKind],
-        ret_ty: TyKind,
+        ret_ty: &TyKind,
     ) -> Result<LowOp, String> {
         let lowered = lower_operands(args);
         let binary_args = || -> Result<(LowOperand, LowOperand), String> {
@@ -1180,12 +1202,12 @@ impl<'a> LowBuilder<'a> {
 fn conservative_call_abi(
     convention: CallConvention,
     args: &[MidOperand],
-    ret_ty: TyKind,
+    ret_ty: &TyKind,
     runtime: bool,
 ) -> CallAbi {
     explicit_call_abi(
         convention,
-        &args.iter().map(|arg| arg.ty).collect::<Vec<_>>(),
+        &args.iter().map(|arg| arg.ty.clone()).collect::<Vec<_>>(),
         ret_ty,
         runtime,
     )
@@ -1194,12 +1216,12 @@ fn conservative_call_abi(
 fn explicit_call_abi(
     convention: CallConvention,
     params: &[TyKind],
-    ret_ty: TyKind,
+    ret_ty: &TyKind,
     runtime: bool,
 ) -> CallAbi {
     CallAbi {
         convention,
-        params: params.iter().copied().map(LowType::from_tykind).collect(),
+        params: params.iter().map(LowType::from_tykind).collect(),
         return_ty: LowType::from_tykind(ret_ty),
         argument_access: params
             .iter()
@@ -1216,7 +1238,7 @@ fn explicit_call_abi(
             writes_memory: true,
             allocates: runtime,
             may_throw: true,
-            may_suspend: ret_ty == TyKind::Task,
+            may_suspend: *ret_ty == TyKind::Task,
         },
         returns_fresh: false,
     }
@@ -1224,7 +1246,7 @@ fn explicit_call_abi(
 
 fn lower_operand(operand: &MidOperand) -> LowOperand {
     LowOperand {
-        ty: LowType::from_tykind(operand.ty),
+        ty: LowType::from_tykind(&operand.ty),
         kind: match operand.kind {
             MidOperandKind::Value(value) => LowOperandKind::Value(value),
             MidOperandKind::ConstInt(value) => LowOperandKind::ConstInt(value),
@@ -1308,6 +1330,12 @@ fn effect_for_op(op: &LowOp) -> LowEffectKind {
         | LowOp::Task(TaskOp::ReadyValue { .. } | TaskOp::Poll { .. })
         | LowOp::Power { .. } => LowEffectKind::Unknown,
     }
+}
+
+fn low_copy_compatible(source: LowType, target: LowType) -> bool {
+    source == target
+        || (matches!(source, LowType::I64 | LowType::Unit | LowType::Pointer(_))
+            && matches!(target, LowType::I64 | LowType::Unit | LowType::Pointer(_)))
 }
 
 fn low_abi_compatible(left: LowType, right: LowType) -> bool {
@@ -1469,12 +1497,11 @@ impl<'a> LowVerifier<'a> {
             .source_sig
             .params
             .iter()
-            .copied()
             .map(LowType::from_tykind)
             .collect::<Vec<_>>();
         if self.function.signature.params != expected_params
             || self.function.signature.return_ty
-                != LowType::from_tykind(self.function.source_sig.return_ty)
+                != LowType::from_tykind(&self.function.source_sig.return_ty)
         {
             return self.fail("lowered signature does not match source signature");
         }
@@ -1717,7 +1744,7 @@ impl<'a> LowVerifier<'a> {
             self.verify_incoming(block.id, param.incoming.iter().map(|(pred, _)| *pred))?;
             for (pred, operand) in &param.incoming {
                 self.verify_operand(operand, UseSite::Terminator(*pred))?;
-                if operand.ty != param.ty {
+                if !low_copy_compatible(operand.ty, param.ty) {
                     return self.fail(format!(
                         "block parameter v{} has an incoming type mismatch",
                         param.value
@@ -1793,7 +1820,7 @@ impl<'a> LowVerifier<'a> {
         match &instruction.op {
             LowOp::Copy(value) => {
                 operands.push(value);
-                if value.ty != instruction.ty {
+                if !low_copy_compatible(value.ty, instruction.ty) {
                     return self.fail("copy result type mismatch");
                 }
             }
@@ -2039,10 +2066,18 @@ impl<'a> LowVerifier<'a> {
             ),
         };
         let referenced = self.value(value)?;
-        let LowType::Pointer(kind) = referenced.ty else {
-            return self.fail(format!("alias v{value} is not a pointer"));
-        };
-        if !expected.contains(&kind) || !self.value_dominates(referenced, site) {
+        match referenced.ty {
+            LowType::Pointer(kind) if expected.contains(&kind) => {}
+            LowType::I64 if matches!(alias, LowAliasClass::ContainerData(_)) => {}
+            LowType::Pointer(_) => {
+                return self.fail(format!(
+                    "alias v{value} has incompatible type or does not dominate {}",
+                    site.display()
+                ));
+            }
+            _ => return self.fail(format!("alias v{value} is not a pointer")),
+        }
+        if !self.value_dominates(referenced, site) {
             return self.fail(format!(
                 "alias v{value} has incompatible type or does not dominate {}",
                 site.display()
@@ -2130,7 +2165,7 @@ impl<'a> LowVerifier<'a> {
         match &block.terminator {
             LowTerminator::Return(value) => {
                 self.verify_operand(value, site)?;
-                if value.ty != self.function.signature.return_ty {
+                if !low_copy_compatible(value.ty, self.function.signature.return_ty) {
                     return self.fail("return type mismatch");
                 }
             }
@@ -2838,5 +2873,58 @@ mod tests {
             .verify()
             .expect_err("unchecked load without proof must fail");
         assert!(error.contains("missing proof"), "{error}");
+    }
+
+    #[test]
+    fn lowers_nominal_class_parameterized_list_nullable_and_any_as_i64() {
+        let node_ty = TyKind::Class("Node".into());
+        let opt_node_ty = TyKind::nullable(node_ty.clone());
+        let float_list_ty = TyKind::list_of(TyKind::Float64);
+        let untyped_list_ty = TyKind::untyped_list();
+
+        assert_eq!(LowType::from_tykind(&node_ty), LowType::I64);
+        assert_eq!(LowType::from_tykind(&opt_node_ty), LowType::I64);
+        assert_eq!(LowType::from_tykind(&float_list_ty), LowType::I64);
+        assert_eq!(LowType::from_tykind(&untyped_list_ty), LowType::I64);
+        assert_eq!(LowType::from_tykind(&TyKind::Any), LowType::I64);
+
+        let mir = function(
+            "typed_handles",
+            vec![node_ty.clone(), float_list_ty.clone(), TyKind::Any],
+            opt_node_ty.clone(),
+            vec![
+                local(0, "node", node_ty),
+                local(1, "xs", float_list_ty),
+                local(2, "slot", TyKind::Any),
+                local(3, "out", opt_node_ty),
+            ],
+            vec![block(
+                0,
+                vec![MirStmt::Assign(
+                    3,
+                    MirRValue::Use(MirOperand::Local(0)),
+                )],
+                MirTerminator::Return(MirOperand::Local(3)),
+            )],
+        );
+
+        let mid = MidFunction::from_mir(&mir).expect("MidMIR");
+        let low = LowFunction::from_mid(&mid).expect("LowMIR");
+        assert_eq!(
+            low.signature.params,
+            vec![LowType::I64, LowType::I64, LowType::I64]
+        );
+        assert_eq!(low.signature.return_ty, LowType::I64);
+        low.verify().expect("LowMIR verification");
+
+        // ARC pointer functions must still fall back to Semantic MIR so backend
+        // ARC cleanup preserves `Class(_)` / `List(_)` local ownership metadata.
+        let prepared = prepare_module_for_codegen(&MirModule {
+            functions: vec![mir],
+            externs: vec![],
+        });
+        assert_eq!(prepared.lowered_functions, 0);
+        assert_eq!(prepared.fallback_functions, 1);
+        assert!(prepared.diagnostics[0].contains("unsupported pointer type"));
     }
 }

@@ -245,6 +245,7 @@ fn note_runtime_call_escapes(callee: &str, args: &[MirOperand], analysis: &mut E
         | "talqor_list_push"
         | "talqor_intrinsic_list_push_reserved"
         | "talqor_list_set"
+        | "talqor_list_set_f64"
         | "talqor_tuple_set"
         | "talqor_dict_set" => {
             if let Some(value) = args.last() {
@@ -304,6 +305,7 @@ fn runtime_call_borrows_args(callee: &str) -> bool {
             | "talqor_list_get_data"
             | "talqor_list_get_data_f64"
             | "talqor_list_push_f64"
+            | "talqor_list_set_f64"
             | "talqor_dict_len"
             | "talqor_dict_get_tag"
             | "talqor_dict_get_data"
@@ -370,8 +372,8 @@ fn mark_pointer_operand(
     analysis.reasons.entry(root).or_default().insert(reason);
 }
 
-fn local_ty(func: &MirFunction, local: LocalId) -> Option<TyKind> {
-    func.locals.get(local as usize).map(|info| info.ty)
+fn local_ty(func: &MirFunction, local: LocalId) -> Option<&TyKind> {
+    func.locals.get(local as usize).map(|info| &info.ty)
 }
 
 fn finalize_escape_analysis(analysis: &mut EscapeAnalysis) {
@@ -447,7 +449,7 @@ mod tests {
             MirLocal {
                 id: 1,
                 name: "list".to_string(),
-                ty: TyKind::List,
+                ty: TyKind::untyped_list(),
             },
         ];
         let func = function(
@@ -475,7 +477,7 @@ mod tests {
             MirLocal {
                 id: 0,
                 name: "list".to_string(),
-                ty: TyKind::List,
+                ty: TyKind::untyped_list(),
             },
             MirLocal {
                 id: 1,
@@ -498,7 +500,7 @@ mod tests {
                         MirOperand::ConstInt(crate::runtime::TAG_STRING),
                         MirOperand::Local(1),
                     ],
-                    arg_types: vec![TyKind::List, TyKind::Int64, TyKind::Int64],
+                    arg_types: vec![TyKind::untyped_list(), TyKind::Int64, TyKind::Int64],
                     ret_ty: TyKind::Void,
                 },
             )],
@@ -620,17 +622,17 @@ mod tests {
             MirLocal {
                 id: 0,
                 name: "a".to_string(),
-                ty: TyKind::List,
+                ty: TyKind::untyped_list(),
             },
             MirLocal {
                 id: 1,
                 name: "b".to_string(),
-                ty: TyKind::List,
+                ty: TyKind::untyped_list(),
             },
             MirLocal {
                 id: 2,
                 name: "merged".to_string(),
-                ty: TyKind::List,
+                ty: TyKind::untyped_list(),
             },
             MirLocal {
                 id: 3,
@@ -691,5 +693,60 @@ mod tests {
         assert_eq!(escape.class_for(4), EscapeClass::NonEscaping);
         assert_eq!(escape.counts.unknown_call_args, 1);
         assert_eq!(escape.counts.non_escaping, 1);
+    }
+
+    #[test]
+    fn list_set_f64_and_nominal_class_borrow_without_escaping() {
+        let class_ty = TyKind::Class("Point".to_string());
+        let list_f64_ty = TyKind::list_of(TyKind::Float64);
+        let locals = vec![
+            MirLocal {
+                id: 0,
+                name: "xs".to_string(),
+                ty: list_f64_ty.clone(),
+            },
+            MirLocal {
+                id: 1,
+                name: "pt".to_string(),
+                ty: class_ty.clone(),
+            },
+            MirLocal {
+                id: 2,
+                name: "sink".to_string(),
+                ty: TyKind::Int64,
+            },
+        ];
+        let func = function(
+            vec![
+                MirStmt::Assign(
+                    2,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_list_set_f64".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(0),
+                            MirOperand::ConstFloat(3.25),
+                        ],
+                        arg_types: vec![list_f64_ty, TyKind::Int64, TyKind::Float64],
+                        ret_ty: TyKind::Void,
+                    },
+                ),
+                MirStmt::Assign(
+                    2,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_obj_get".to_string(),
+                        args: vec![MirOperand::Local(1), MirOperand::ConstInt(0)],
+                        arg_types: vec![class_ty, TyKind::Int64],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+            ],
+            MirTerminator::Return(MirOperand::ConstInt(0)),
+            locals,
+        );
+
+        let escape = analyze_escape_v2(&func);
+        assert_eq!(escape.class_for(0), EscapeClass::NonEscaping);
+        assert_eq!(escape.class_for(1), EscapeClass::NonEscaping);
     }
 }

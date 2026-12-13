@@ -224,7 +224,7 @@ fn find_modular_sum_loop(func: &MirFunction) -> Option<ModularSumMatch> {
             if matches!(initial_sum, MirOperand::Local(local) if assigned.contains(&local)) {
                 continue;
             }
-            if func.locals.get(sum as usize).map(|local| local.ty) != Some(TyKind::Int64) {
+            if func.locals.get(sum as usize).map(|local| &local.ty) != Some(&TyKind::Int64) {
                 continue;
             }
             let temporaries_escape = assigned.iter().copied().any(|local| {
@@ -682,27 +682,27 @@ fn scalar_expr_key(
     match rvalue {
         MirRValue::Use(operand) => Some(ScalarExprKey::Use(state.canonical_operand(operand)?)),
         MirRValue::BinaryOp(op, left, right, ty)
-            if eligibility_scalar_ty(*ty) && is_scalar_safe_binary(*op) =>
+            if eligibility_scalar_ty(ty) && is_scalar_safe_binary(*op) =>
         {
             Some(ScalarExprKey::Binary {
                 op: *op,
                 left: state.canonical_operand(left)?,
                 right: state.canonical_operand(right)?,
-                ty: *ty,
+                ty: ty.clone(),
             })
         }
         MirRValue::UnaryOp(op, operand, ty)
-            if eligibility_scalar_ty(*ty) && is_scalar_safe_unary(*op) =>
+            if eligibility_scalar_ty(ty) && is_scalar_safe_unary(*op) =>
         {
             Some(ScalarExprKey::Unary {
                 op: *op,
                 operand: state.canonical_operand(operand)?,
-                ty: *ty,
+                ty: ty.clone(),
             })
         }
         MirRValue::RuntimeCall {
             func, args, ret_ty, ..
-        } if eligibility_scalar_ty(*ret_ty)
+        } if eligibility_scalar_ty(ret_ty)
             && classify_runtime_call(func) == RuntimeEffect::Pure
             && args
                 .iter()
@@ -714,7 +714,7 @@ fn scalar_expr_key(
                     .iter()
                     .map(|operand| state.canonical_operand(operand))
                     .collect::<Option<Vec<_>>>()?,
-                ret_ty: *ret_ty,
+                ret_ty: ret_ty.clone(),
             })
         }
         _ => None,
@@ -836,7 +836,7 @@ fn eligible_locals_defined_outside_loop(
 ) -> HashSet<LocalId> {
     func.locals
         .iter()
-        .filter(|local| eligibility_scalar_ty(local.ty))
+        .filter(|local| eligibility_scalar_ty(&local.ty))
         .filter(|local| def_counts.get(&local.id).copied().unwrap_or(0) == 0)
         .map(|local| local.id)
         .collect()
@@ -850,13 +850,13 @@ fn loop_invariant_rvalue(
     match rvalue {
         MirRValue::Use(operand) => operand_is_invariant(operand, invariant_locals, eligibility),
         MirRValue::BinaryOp(op, left, right, ty) => {
-            eligibility_scalar_ty(*ty)
+            eligibility_scalar_ty(ty)
                 && is_scalar_safe_binary(*op)
                 && operand_is_invariant(left, invariant_locals, eligibility)
                 && operand_is_invariant(right, invariant_locals, eligibility)
         }
         MirRValue::UnaryOp(op, operand, ty) => {
-            eligibility_scalar_ty(*ty)
+            eligibility_scalar_ty(ty)
                 && is_scalar_safe_unary(*op)
                 && operand_is_invariant(operand, invariant_locals, eligibility)
         }
@@ -864,7 +864,7 @@ fn loop_invariant_rvalue(
             func, args, ret_ty, ..
         } => {
             classify_runtime_call(func) == RuntimeEffect::Pure
-                && eligibility_scalar_ty(*ret_ty)
+                && eligibility_scalar_ty(ret_ty)
                 && args
                     .iter()
                     .all(|operand| operand_is_invariant(operand, invariant_locals, eligibility))
@@ -982,7 +982,7 @@ fn operand_is_scalar_eligible(operand: &MirOperand, eligibility: &ScalarEligibil
     }
 }
 
-fn eligibility_scalar_ty(ty: TyKind) -> bool {
+fn eligibility_scalar_ty(ty: &TyKind) -> bool {
     matches!(ty, TyKind::Int64 | TyKind::Float64 | TyKind::Bool)
 }
 
@@ -1020,7 +1020,7 @@ enum AffineConst {
 }
 
 impl AffineConst {
-    fn zero(ty: TyKind) -> Option<Self> {
+    fn zero(ty: &TyKind) -> Option<Self> {
         match ty {
             TyKind::Int64 => Some(Self::Int(0)),
             TyKind::Float64 => Some(Self::Float(0.0f64.to_bits())),
@@ -1028,7 +1028,7 @@ impl AffineConst {
         }
     }
 
-    fn one(ty: TyKind) -> Option<Self> {
+    fn one(ty: &TyKind) -> Option<Self> {
         match ty {
             TyKind::Int64 => Some(Self::Int(1)),
             TyKind::Float64 => Some(Self::Float(1.0f64.to_bits())),
@@ -1078,16 +1078,16 @@ impl AffineConst {
         }
     }
 
-    fn is_zero(self, ty: TyKind) -> bool {
+    fn is_zero(self, ty: &TyKind) -> bool {
         Self::zero(ty) == Some(self)
     }
 
-    fn is_one(self, ty: TyKind) -> bool {
+    fn is_one(self, ty: &TyKind) -> bool {
         Self::one(ty) == Some(self)
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct AffineExpr {
     induction_local: LocalId,
     scale: AffineConst,
@@ -1151,8 +1151,8 @@ fn strength_reduce_induction_expressions(
                     continue;
                 };
 
-                if affine.scale.is_zero(affine.ty)
-                    || (affine.scale.is_one(affine.ty) && affine.offset.is_zero(affine.ty))
+                if affine.scale.is_zero(&affine.ty)
+                    || (affine.scale.is_one(&affine.ty) && affine.offset.is_zero(&affine.ty))
                 {
                     continue;
                 }
@@ -1194,13 +1194,13 @@ fn strength_reduce_induction_expressions(
                 continue;
             }
 
-            let derived_local = append_strength_reduction_init(func, preheader, induction, expr);
+            let derived_local = append_strength_reduction_init(func, preheader, induction, &expr);
             append_strength_reduction_update(
                 func,
                 preheader,
                 *latch,
                 induction,
-                expr,
+                &expr,
                 derived_local,
             );
 
@@ -1220,7 +1220,7 @@ fn append_strength_reduction_init(
     func: &mut MirFunction,
     preheader: BlockId,
     induction: &InductionVariableInfo,
-    expr: AffineExpr,
+    expr: &AffineExpr,
 ) -> LocalId {
     let derived_local = push_local(
         func,
@@ -1230,11 +1230,11 @@ fn append_strength_reduction_init(
             expr.induction_local,
             func.locals.len()
         ),
-        expr.ty,
+        expr.ty.clone(),
     );
     let block = &mut func.blocks[preheader as usize];
 
-    if expr.scale.is_one(expr.ty) {
+    if expr.scale.is_one(&expr.ty) {
         block.stmts.push(MirStmt::Assign(
             derived_local,
             MirRValue::Use(MirOperand::Local(induction.local)),
@@ -1246,19 +1246,19 @@ fn append_strength_reduction_init(
                 BinaryOp::Mul,
                 MirOperand::Local(induction.local),
                 expr.scale.to_operand(),
-                expr.ty,
+                expr.ty.clone(),
             ),
         ));
     }
 
-    if !expr.offset.is_zero(expr.ty) {
+    if !expr.offset.is_zero(&expr.ty) {
         block.stmts.push(MirStmt::Assign(
             derived_local,
             MirRValue::BinaryOp(
                 BinaryOp::Add,
                 MirOperand::Local(derived_local),
                 expr.offset.to_operand(),
-                expr.ty,
+                expr.ty.clone(),
             ),
         ));
     }
@@ -1271,7 +1271,7 @@ fn append_strength_reduction_update(
     preheader: BlockId,
     latch: BlockId,
     induction: &InductionVariableInfo,
-    expr: AffineExpr,
+    expr: &AffineExpr,
     derived_local: LocalId,
 ) {
     let update_scale = match induction.update_op {
@@ -1279,14 +1279,14 @@ fn append_strength_reduction_update(
         InductionUpdateOp::Sub => expr.scale.neg(),
     };
     let delta_operand =
-        materialize_delta_operand(func, preheader, induction, update_scale, expr.ty);
+        materialize_delta_operand(func, preheader, induction, update_scale, &expr.ty);
     func.blocks[latch as usize].stmts.push(MirStmt::Assign(
         derived_local,
         MirRValue::BinaryOp(
             BinaryOp::Add,
             MirOperand::Local(derived_local),
             delta_operand,
-            expr.ty,
+            expr.ty.clone(),
         ),
     ));
 }
@@ -1296,7 +1296,7 @@ fn materialize_delta_operand(
     preheader: BlockId,
     induction: &InductionVariableInfo,
     update_scale: AffineConst,
-    ty: TyKind,
+    ty: &TyKind,
 ) -> MirOperand {
     match &induction.step {
         MirOperand::ConstInt(_) | MirOperand::ConstFloat(_) => {
@@ -1318,7 +1318,7 @@ fn materialize_delta_operand(
                         induction.local,
                         func.locals.len()
                     ),
-                    ty,
+                    ty.clone(),
                 );
                 func.blocks[preheader as usize].stmts.push(MirStmt::Assign(
                     delta_local,
@@ -1326,7 +1326,7 @@ fn materialize_delta_operand(
                         BinaryOp::Mul,
                         MirOperand::Local(*step_local),
                         update_scale.to_operand(),
-                        ty,
+                        ty.clone(),
                     ),
                 ));
                 MirOperand::Local(delta_local)
@@ -1377,7 +1377,7 @@ fn resolve_affine_from_rvalue(
             induction_map,
             visiting,
         ),
-        MirRValue::BinaryOp(BinaryOp::Mul, left, right, ty) if eligibility_scalar_ty(*ty) => {
+        MirRValue::BinaryOp(BinaryOp::Mul, left, right, ty) if eligibility_scalar_ty(ty) => {
             let scale =
                 AffineConst::from_operand(left).or_else(|| AffineConst::from_operand(right))?;
             let source = match (left, right) {
@@ -1401,7 +1401,7 @@ fn resolve_affine_from_rvalue(
             expr.offset = expr.offset.mul(scale)?;
             Some(expr)
         }
-        MirRValue::BinaryOp(BinaryOp::Add, left, right, ty) if eligibility_scalar_ty(*ty) => {
+        MirRValue::BinaryOp(BinaryOp::Add, left, right, ty) if eligibility_scalar_ty(ty) => {
             let offset =
                 AffineConst::from_operand(left).or_else(|| AffineConst::from_operand(right))?;
             let source = match (left, right) {
@@ -1424,7 +1424,7 @@ fn resolve_affine_from_rvalue(
             expr.offset = expr.offset.add(offset)?;
             Some(expr)
         }
-        MirRValue::BinaryOp(BinaryOp::Sub, left, right, ty) if eligibility_scalar_ty(*ty) => {
+        MirRValue::BinaryOp(BinaryOp::Sub, left, right, ty) if eligibility_scalar_ty(ty) => {
             let MirOperand::Local(source) = left else {
                 return None;
             };
@@ -1455,9 +1455,9 @@ fn resolve_affine_for_local(
     if let Some(induction) = induction_map.get(&local) {
         return Some(AffineExpr {
             induction_local: induction.local,
-            scale: AffineConst::one(induction.ty)?,
-            offset: AffineConst::zero(induction.ty)?,
-            ty: induction.ty,
+            scale: AffineConst::one(&induction.ty)?,
+            offset: AffineConst::zero(&induction.ty)?,
+            ty: induction.ty.clone(),
         });
     }
 

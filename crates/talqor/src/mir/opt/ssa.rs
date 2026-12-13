@@ -271,7 +271,7 @@ impl ScalarSsaFunction {
             locals.push(MirLocal {
                 id: local_id,
                 name: format!("{}#ssa{}", source.name, value.id),
-                ty: value.ty,
+                ty: value.ty.clone(),
             });
             value_locals[value.id as usize] = local_id;
         }
@@ -618,7 +618,7 @@ impl ScalarSsaFunction {
         Ok(ParallelCopy {
             dst: value_locals[phi_id as usize],
             src: MirOperand::Local(value_locals[incoming.1 as usize]),
-            ty: value.ty,
+            ty: value.ty.clone(),
         })
     }
 
@@ -631,10 +631,10 @@ impl ScalarSsaFunction {
                 *op,
                 ssa_operand_to_mir(left, value_locals),
                 ssa_operand_to_mir(right, value_locals),
-                *ty,
+                ty.clone(),
             ),
             ScalarSsaRValue::UnaryOp(op, operand, ty) => {
-                MirRValue::UnaryOp(*op, ssa_operand_to_mir(operand, value_locals), *ty)
+                MirRValue::UnaryOp(*op, ssa_operand_to_mir(operand, value_locals), ty.clone())
             }
             ScalarSsaRValue::Call { func, args, ret_ty } => MirRValue::Call {
                 func: func.clone(),
@@ -642,7 +642,7 @@ impl ScalarSsaFunction {
                     .iter()
                     .map(|operand| ssa_operand_to_mir(operand, value_locals))
                     .collect(),
-                ret_ty: *ret_ty,
+                ret_ty: ret_ty.clone(),
             },
             ScalarSsaRValue::RuntimeCall {
                 func,
@@ -656,7 +656,7 @@ impl ScalarSsaFunction {
                     .map(|operand| ssa_operand_to_mir(operand, value_locals))
                     .collect(),
                 arg_types: arg_types.clone(),
-                ret_ty: *ret_ty,
+                ret_ty: ret_ty.clone(),
             },
             ScalarSsaRValue::FuncAddr(name) => MirRValue::FuncAddr(name.clone()),
             ScalarSsaRValue::ClosureCall {
@@ -671,7 +671,7 @@ impl ScalarSsaFunction {
                     .map(|operand| ssa_operand_to_mir(operand, value_locals))
                     .collect(),
                 arg_types: arg_types.clone(),
-                ret_ty: *ret_ty,
+                ret_ty: ret_ty.clone(),
             },
             ScalarSsaRValue::PrintInt(operand) => {
                 MirRValue::PrintInt(ssa_operand_to_mir(operand, value_locals))
@@ -1074,7 +1074,7 @@ impl<'a> ScalarSsaBuilder<'a> {
 
     fn build(&mut self) -> Result<ScalarSsaFunction, String> {
         for param in 0..self.func.sig.params.len() as LocalId {
-            let ty = self.func.locals[param as usize].ty;
+            let ty = self.func.locals[param as usize].ty.clone();
             let value = self.new_value(param, ty, ScalarSsaValueKind::Param);
             self.value_stack.entry(param).or_default().push(value);
         }
@@ -1085,7 +1085,7 @@ impl<'a> ScalarSsaBuilder<'a> {
                 .copied()
                 .collect::<Vec<_>>();
             for local in phi_locals {
-                let ty = self.func.locals[local as usize].ty;
+                let ty = self.func.locals[local as usize].ty.clone();
                 let phi = self.new_value(
                     local,
                     ty,
@@ -1129,7 +1129,7 @@ impl<'a> ScalarSsaBuilder<'a> {
         for stmt in &self.func.blocks[block_id as usize].stmts {
             let MirStmt::Assign(dst, rvalue) = stmt;
             let rewritten = self.rewrite_rvalue(rvalue)?;
-            let ty = self.func.locals[*dst as usize].ty;
+            let ty = self.func.locals[*dst as usize].ty.clone();
             let value = self.new_value(*dst, ty, ScalarSsaValueKind::Assign(rewritten));
             self.blocks[block_id as usize].statements.push(value);
             self.value_stack.entry(*dst).or_default().push(value);
@@ -1185,17 +1185,17 @@ impl<'a> ScalarSsaBuilder<'a> {
                 *op,
                 self.rewrite_operand(left)?,
                 self.rewrite_operand(right)?,
-                *ty,
+                ty.clone(),
             )),
             MirRValue::UnaryOp(op, operand, ty) => Ok(ScalarSsaRValue::UnaryOp(
                 *op,
                 self.rewrite_operand(operand)?,
-                *ty,
+                ty.clone(),
             )),
             MirRValue::Call { func, args, ret_ty } => Ok(ScalarSsaRValue::Call {
                 func: func.clone(),
                 args: self.rewrite_operands(args)?,
-                ret_ty: *ret_ty,
+                ret_ty: ret_ty.clone(),
             }),
             MirRValue::RuntimeCall {
                 func,
@@ -1206,7 +1206,7 @@ impl<'a> ScalarSsaBuilder<'a> {
                 func: func.clone(),
                 args: self.rewrite_operands(args)?,
                 arg_types: arg_types.clone(),
-                ret_ty: *ret_ty,
+                ret_ty: ret_ty.clone(),
             }),
             MirRValue::FuncAddr(name) => Ok(ScalarSsaRValue::FuncAddr(name.clone())),
             MirRValue::ClosureCall {
@@ -1218,7 +1218,7 @@ impl<'a> ScalarSsaBuilder<'a> {
                 closure: self.rewrite_operand(closure)?,
                 args: self.rewrite_operands(args)?,
                 arg_types: arg_types.clone(),
-                ret_ty: *ret_ty,
+                ret_ty: ret_ty.clone(),
             }),
             MirRValue::PrintInt(operand) => {
                 Ok(ScalarSsaRValue::PrintInt(self.rewrite_operand(operand)?))
@@ -1459,15 +1459,17 @@ fn rewrite_rvalue_with_constants(
             *op,
             rewrite_operand_with_constants(left, lattice),
             rewrite_operand_with_constants(right, lattice),
-            *ty,
+            ty.clone(),
         ),
-        ScalarSsaRValue::UnaryOp(op, operand, ty) => {
-            ScalarSsaRValue::UnaryOp(*op, rewrite_operand_with_constants(operand, lattice), *ty)
-        }
+        ScalarSsaRValue::UnaryOp(op, operand, ty) => ScalarSsaRValue::UnaryOp(
+            *op,
+            rewrite_operand_with_constants(operand, lattice),
+            ty.clone(),
+        ),
         ScalarSsaRValue::Call { func, args, ret_ty } => ScalarSsaRValue::Call {
             func: func.clone(),
             args: rewrite_operands_with_constants(args, lattice),
-            ret_ty: *ret_ty,
+            ret_ty: ret_ty.clone(),
         },
         ScalarSsaRValue::RuntimeCall {
             func,
@@ -1478,7 +1480,7 @@ fn rewrite_rvalue_with_constants(
             func: func.clone(),
             args: rewrite_operands_with_constants(args, lattice),
             arg_types: arg_types.clone(),
-            ret_ty: *ret_ty,
+            ret_ty: ret_ty.clone(),
         },
         ScalarSsaRValue::FuncAddr(name) => ScalarSsaRValue::FuncAddr(name.clone()),
         ScalarSsaRValue::ClosureCall {
@@ -1490,7 +1492,7 @@ fn rewrite_rvalue_with_constants(
             closure: rewrite_operand_with_constants(closure, lattice),
             args: rewrite_operands_with_constants(args, lattice),
             arg_types: arg_types.clone(),
-            ret_ty: *ret_ty,
+            ret_ty: ret_ty.clone(),
         },
         ScalarSsaRValue::PrintInt(operand) => {
             ScalarSsaRValue::PrintInt(rewrite_operand_with_constants(operand, lattice))
@@ -1591,15 +1593,17 @@ fn rewrite_rvalue_with_gvn_leaders(
             *op,
             rewrite_operand_with_gvn_leaders(left, state),
             rewrite_operand_with_gvn_leaders(right, state),
-            *ty,
+            ty.clone(),
         ),
-        ScalarSsaRValue::UnaryOp(op, operand, ty) => {
-            ScalarSsaRValue::UnaryOp(*op, rewrite_operand_with_gvn_leaders(operand, state), *ty)
-        }
+        ScalarSsaRValue::UnaryOp(op, operand, ty) => ScalarSsaRValue::UnaryOp(
+            *op,
+            rewrite_operand_with_gvn_leaders(operand, state),
+            ty.clone(),
+        ),
         ScalarSsaRValue::Call { func, args, ret_ty } => ScalarSsaRValue::Call {
             func: func.clone(),
             args: rewrite_operands_with_gvn_leaders(args, state),
-            ret_ty: *ret_ty,
+            ret_ty: ret_ty.clone(),
         },
         ScalarSsaRValue::RuntimeCall {
             func,
@@ -1610,7 +1614,7 @@ fn rewrite_rvalue_with_gvn_leaders(
             func: func.clone(),
             args: rewrite_operands_with_gvn_leaders(args, state),
             arg_types: arg_types.clone(),
-            ret_ty: *ret_ty,
+            ret_ty: ret_ty.clone(),
         },
         ScalarSsaRValue::FuncAddr(name) => ScalarSsaRValue::FuncAddr(name.clone()),
         ScalarSsaRValue::ClosureCall {
@@ -1622,7 +1626,7 @@ fn rewrite_rvalue_with_gvn_leaders(
             closure: rewrite_operand_with_gvn_leaders(closure, state),
             args: rewrite_operands_with_gvn_leaders(args, state),
             arg_types: arg_types.clone(),
-            ret_ty: *ret_ty,
+            ret_ty: ret_ty.clone(),
         },
         ScalarSsaRValue::PrintInt(operand) => {
             ScalarSsaRValue::PrintInt(rewrite_operand_with_gvn_leaders(operand, state))
@@ -1701,12 +1705,12 @@ fn scalar_ssa_expr_key(
             op: *op,
             left: state.canonical_operand(left),
             right: state.canonical_operand(right),
-            ty: *ty,
+            ty: ty.clone(),
         }),
         ScalarSsaRValue::UnaryOp(op, operand, ty) => Some(ScalarSsaExprKey::Unary {
             op: *op,
             operand: state.canonical_operand(operand),
-            ty: *ty,
+            ty: ty.clone(),
         }),
         ScalarSsaRValue::RuntimeCall {
             func, args, ret_ty, ..
@@ -1717,7 +1721,7 @@ fn scalar_ssa_expr_key(
                     .iter()
                     .map(|operand| state.canonical_operand(operand))
                     .collect(),
-                ret_ty: *ret_ty,
+                ret_ty: ret_ty.clone(),
             })
         }
         ScalarSsaRValue::PowInt(left, right) => Some(ScalarSsaExprKey::PowInt(

@@ -81,10 +81,10 @@ pub fn initial_shape_analysis(func: &MirFunction) -> ShapeAnalysis {
     let mut analysis = ShapeAnalysis::default();
 
     for local in &func.locals {
-        if let Some(baseline) = baseline_container_shape(local.ty) {
+        if let Some(baseline) = baseline_container_shape(&local.ty) {
             analysis.baseline_shapes.insert(local.id, baseline);
         }
-        if let Some(shape) = shape_from_ty(local.ty) {
+        if let Some(shape) = shape_from_ty(&local.ty) {
             record_shape(
                 &mut analysis,
                 local.id,
@@ -136,9 +136,21 @@ pub fn operand_shape<'a>(
     }
 }
 
-pub fn operand_has_shape(analysis: &ShapeAnalysis, operand: &MirOperand, expected: TyKind) -> bool {
+pub fn operand_has_shape(
+    analysis: &ShapeAnalysis,
+    operand: &MirOperand,
+    expected: impl std::borrow::Borrow<TyKind>,
+) -> bool {
+    operand_has_shape_ref(analysis, operand, expected.borrow())
+}
+
+fn operand_has_shape_ref(
+    analysis: &ShapeAnalysis,
+    operand: &MirOperand,
+    expected: &TyKind,
+) -> bool {
     match expected {
-        TyKind::List => matches!(
+        TyKind::List(_) => matches!(
             operand_shape(analysis, operand),
             Some(RuntimeShape::KnownList { .. })
         ),
@@ -150,7 +162,7 @@ pub fn operand_has_shape(analysis: &ShapeAnalysis, operand: &MirOperand, expecte
             operand_shape(analysis, operand),
             Some(RuntimeShape::String | RuntimeShape::StringBuilderCandidate)
         ),
-        TyKind::Object => matches!(
+        TyKind::Object | TyKind::Class(_) => matches!(
             operand_shape(analysis, operand),
             Some(RuntimeShape::ShortLivedObject)
         ),
@@ -159,27 +171,30 @@ pub fn operand_has_shape(analysis: &ShapeAnalysis, operand: &MirOperand, expecte
             Some(RuntimeShape::Iterator)
         ),
         TyKind::Task => matches!(operand_shape(analysis, operand), Some(RuntimeShape::Task)),
+        TyKind::Nullable(_) | TyKind::Any => true,
         _ => true,
     }
 }
 
-fn baseline_container_shape(ty: TyKind) -> Option<RuntimeShape> {
+fn baseline_container_shape(ty: &TyKind) -> Option<RuntimeShape> {
     match ty {
-        TyKind::List => Some(RuntimeShape::KnownList { element_tag: None }),
+        TyKind::List(_) => Some(RuntimeShape::KnownList { element_tag: None }),
         TyKind::Vector => Some(RuntimeShape::FixedVector),
         TyKind::Iterator => Some(RuntimeShape::Iterator),
         TyKind::Task => Some(RuntimeShape::Task),
+        TyKind::Nullable(_) | TyKind::Any => None,
         _ => None,
     }
 }
 
-fn shape_from_ty(ty: TyKind) -> Option<RuntimeShape> {
+fn shape_from_ty(ty: &TyKind) -> Option<RuntimeShape> {
     match ty {
-        TyKind::List => Some(RuntimeShape::KnownList { element_tag: None }),
+        TyKind::List(_) => Some(RuntimeShape::KnownList { element_tag: None }),
         TyKind::Vector => Some(RuntimeShape::FixedVector),
         TyKind::String => Some(RuntimeShape::String),
         TyKind::Iterator => Some(RuntimeShape::Iterator),
         TyKind::Task => Some(RuntimeShape::Task),
+        TyKind::Nullable(_) | TyKind::Any => None,
         _ => None,
     }
 }
@@ -408,7 +423,7 @@ mod tests {
                 MirLocal {
                     id: 0,
                     name: "xs".to_string(),
-                    ty: TyKind::List,
+                    ty: TyKind::untyped_list(),
                 },
                 MirLocal {
                     id: 1,
@@ -441,7 +456,7 @@ mod tests {
                     func: "talqor_list_with_capacity".to_string(),
                     args: vec![MirOperand::ConstInt(4)],
                     arg_types: vec![TyKind::Int64],
-                    ret_ty: TyKind::List,
+                    ret_ty: TyKind::untyped_list(),
                 },
             ),
             MirStmt::Assign(
@@ -498,7 +513,7 @@ mod tests {
                 MirLocal {
                     id: 0,
                     name: "xs".to_string(),
-                    ty: TyKind::List,
+                    ty: TyKind::untyped_list(),
                 },
                 MirLocal {
                     id: 1,
@@ -563,7 +578,7 @@ mod tests {
                             func: "talqor_list_new".to_string(),
                             args: vec![],
                             arg_types: vec![],
-                            ret_ty: TyKind::List,
+                            ret_ty: TyKind::untyped_list(),
                         },
                     ),
                 ],
@@ -624,7 +639,7 @@ mod tests {
                     func: callee.to_string(),
                     args: vec![MirOperand::ConstInt(8)],
                     arg_types: vec![TyKind::Int64],
-                    ret_ty: TyKind::List,
+                    ret_ty: TyKind::untyped_list(),
                 },
             )]);
             let shapes = analyze_shapes(&func);

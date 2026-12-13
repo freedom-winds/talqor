@@ -152,7 +152,7 @@ fn rewrite_typed_i64_buffers(func: &mut MirFunction) -> bool {
                         MirRValue::RuntimeCall {
                             func: intrinsic.runtime_name().to_string(),
                             args: vec![MirOperand::Local(proof.source)],
-                            arg_types: intrinsic.arg_types().to_vec(),
+                            arg_types: intrinsic.arg_types(),
                             ret_ty: intrinsic.ret_ty(),
                         },
                     );
@@ -172,7 +172,7 @@ fn rewrite_typed_i64_buffers(func: &mut MirFunction) -> bool {
                 {
                     let intrinsic = proof.kind.new_intrinsic();
                     *func = intrinsic.runtime_name().to_string();
-                    *arg_types = intrinsic.arg_types().to_vec();
+                    *arg_types = intrinsic.arg_types();
                     *ret_ty = intrinsic.ret_ty();
                 }
                 func.blocks[preheader as usize].stmts.push(allocation);
@@ -198,7 +198,7 @@ fn rewrite_typed_i64_buffers(func: &mut MirFunction) -> bool {
                 {
                     let intrinsic = proof.kind.new_intrinsic();
                     *callee = intrinsic.runtime_name().to_string();
-                    *arg_types = intrinsic.arg_types().to_vec();
+                    *arg_types = intrinsic.arg_types();
                     *ret_ty = intrinsic.ret_ty();
                 } else if callee == "talqor_intrinsic_list_push_reserved"
                     && args
@@ -210,7 +210,7 @@ fn rewrite_typed_i64_buffers(func: &mut MirFunction) -> bool {
                     let value = args[2].clone();
                     *args = vec![args[0].clone(), value];
                     *callee = intrinsic.runtime_name().to_string();
-                    *arg_types = intrinsic.arg_types().to_vec();
+                    *arg_types = intrinsic.arg_types();
                     *ret_ty = intrinsic.ret_ty();
                 } else if callee == "talqor_intrinsic_list_get_data_fused_i64"
                     && args
@@ -221,7 +221,7 @@ fn rewrite_typed_i64_buffers(func: &mut MirFunction) -> bool {
                     let intrinsic = proof.kind.load_intrinsic();
                     func.locals[*dst as usize].ty = proof.kind.ty();
                     *callee = intrinsic.runtime_name().to_string();
-                    *arg_types = intrinsic.arg_types().to_vec();
+                    *arg_types = intrinsic.arg_types();
                     *ret_ty = intrinsic.ret_ty();
                 }
             }
@@ -299,7 +299,8 @@ fn prove_typed_buffer_candidate(
     induction: &[super::analysis::InductionVariableInfo],
 ) -> Option<TypedI64Proof> {
     if aliases.iter().any(|alias| {
-        (*alias as usize) < func.sig.params.len() || local_ty(func, *alias) != Some(TyKind::List)
+        (*alias as usize) < func.sig.params.len()
+            || !local_ty(func, *alias).is_some_and(|ty| ty.is_list())
     }) {
         return None;
     }
@@ -470,11 +471,12 @@ fn prove_typed_buffer_candidate(
     }
 
     let buffer_kind = kind?;
+    let buffer_ty = buffer_kind.ty();
     for &load_dst in &load_dsts {
         if !load_dst_compatible_with_buffer_ty(
             func,
             load_dst,
-            buffer_kind.ty(),
+            &buffer_ty,
             &aliases,
             &load_dsts,
         ) {
@@ -598,11 +600,11 @@ fn can_reach_target_without_passing_barrier(
 fn load_dst_compatible_with_buffer_ty(
     func: &MirFunction,
     dst: LocalId,
-    new_ty: TyKind,
+    new_ty: &TyKind,
     aliases: &BTreeSet<LocalId>,
     retyped_dsts: &BTreeSet<LocalId>,
 ) -> bool {
-    if local_ty(func, dst) == Some(new_ty) {
+    if local_ty(func, dst).as_ref() == Some(new_ty) {
         return true;
     }
     if (dst as usize) < func.sig.params.len() {
@@ -611,7 +613,7 @@ fn load_dst_compatible_with_buffer_ty(
 
     let post_ty = |op: &MirOperand| -> Option<TyKind> {
         match op {
-            MirOperand::Local(id) if retyped_dsts.contains(id) => Some(new_ty),
+            MirOperand::Local(id) if retyped_dsts.contains(id) => Some(new_ty.clone()),
             _ => operand_ty(func, op),
         }
     };
@@ -639,35 +641,35 @@ fn load_dst_compatible_with_buffer_ty(
             let use_compatible = match rvalue {
                 MirRValue::Use(MirOperand::Local(src)) if *src == dst => {
                     let target_ty = if retyped_dsts.contains(stmt_dst) {
-                        Some(new_ty)
+                        Some(new_ty.clone())
                     } else {
                         local_ty(func, *stmt_dst)
                     };
-                    target_ty == Some(new_ty)
+                    target_ty.as_ref() == Some(new_ty)
                 }
                 MirRValue::PrintInt(_) | MirRValue::StrFromInt(_) | MirRValue::PowInt(_, _) => {
-                    new_ty == TyKind::Int64
+                    *new_ty == TyKind::Int64
                 }
                 MirRValue::PrintFloat(_)
                 | MirRValue::StrFromFloat(_)
-                | MirRValue::PowFloat(_, _) => new_ty == TyKind::Float64,
-                MirRValue::PrintBool(_) => new_ty == TyKind::Bool,
+                | MirRValue::PowFloat(_, _) => *new_ty == TyKind::Float64,
+                MirRValue::PrintBool(_) => *new_ty == TyKind::Bool,
                 MirRValue::UnaryOp(op, _, res_ty) => match op {
-                    UnaryOp::Not => new_ty == TyKind::Bool && *res_ty == TyKind::Bool,
+                    UnaryOp::Not => *new_ty == TyKind::Bool && *res_ty == TyKind::Bool,
                     UnaryOp::Neg => {
-                        *res_ty == new_ty && matches!(new_ty, TyKind::Int64 | TyKind::Float64)
+                        res_ty == new_ty && matches!(new_ty, TyKind::Int64 | TyKind::Float64)
                     }
-                    _ => new_ty == TyKind::Int64 && *res_ty == TyKind::Int64,
+                    _ => *new_ty == TyKind::Int64 && *res_ty == TyKind::Int64,
                 },
                 MirRValue::BinaryOp(op, left, right, res_ty) => {
-                    post_ty(left) == Some(new_ty)
-                        && post_ty(right) == Some(new_ty)
+                    post_ty(left).as_ref() == Some(new_ty)
+                        && post_ty(right).as_ref() == Some(new_ty)
                         && match op {
                             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
-                                *res_ty == new_ty
+                                res_ty == new_ty
                                     && matches!(new_ty, TyKind::Int64 | TyKind::Float64)
                             }
-                            BinaryOp::Mod => new_ty == TyKind::Int64 && *res_ty == TyKind::Int64,
+                            BinaryOp::Mod => *new_ty == TyKind::Int64 && *res_ty == TyKind::Int64,
                             BinaryOp::Eq | BinaryOp::Ne | BinaryOp::StrictEq => {
                                 *res_ty == TyKind::Bool
                             }
@@ -676,7 +678,7 @@ fn load_dst_compatible_with_buffer_ty(
                                     && matches!(new_ty, TyKind::Int64 | TyKind::Float64)
                             }
                             BinaryOp::And | BinaryOp::Or => {
-                                new_ty == TyKind::Bool && *res_ty == TyKind::Bool
+                                *new_ty == TyKind::Bool && *res_ty == TyKind::Bool
                             }
                             _ => false,
                         }
@@ -688,7 +690,7 @@ fn load_dst_compatible_with_buffer_ty(
                         && args
                             .iter()
                             .zip(arg_types.iter())
-                            .all(|(arg, expected)| !operand_uses_local(arg, dst) || *expected == new_ty)
+                            .all(|(arg, expected)| !operand_uses_local(arg, dst) || expected == new_ty)
                 }
                 MirRValue::ClosureCall {
                     closure,
@@ -701,7 +703,7 @@ fn load_dst_compatible_with_buffer_ty(
                         && args
                             .iter()
                             .zip(arg_types.iter())
-                            .all(|(arg, expected)| !operand_uses_local(arg, dst) || *expected == new_ty)
+                            .all(|(arg, expected)| !operand_uses_local(arg, dst) || expected == new_ty)
                 }
                 _ => false,
             };
@@ -712,12 +714,12 @@ fn load_dst_compatible_with_buffer_ty(
         if let Some(term) = &block.terminator {
             match term {
                 MirTerminator::Return(op) if operand_uses_local(op, dst) => {
-                    if func.sig.return_ty != new_ty {
+                    if &func.sig.return_ty != new_ty {
                         return false;
                     }
                 }
                 MirTerminator::Branch { cond: op, .. } if operand_uses_local(op, dst) => {
-                    if new_ty != TyKind::Bool {
+                    if *new_ty != TyKind::Bool {
                         return false;
                     }
                 }
@@ -749,7 +751,7 @@ fn list_aliases(func: &MirFunction, source: LocalId) -> BTreeSet<LocalId> {
 }
 
 fn local_ty(func: &MirFunction, local: LocalId) -> Option<TyKind> {
-    func.locals.get(local as usize).map(|info| info.ty)
+    func.locals.get(local as usize).map(|info| info.ty.clone())
 }
 
 fn operand_ty(func: &MirFunction, operand: &MirOperand) -> Option<TyKind> {
@@ -977,6 +979,7 @@ fn validate_loop_list_pushes(
                     | "talqor_list_get_data_f64"
                     | "talqor_intrinsic_list_get_data_fused_i64"
                     | "talqor_list_set"
+                    | "talqor_list_set_f64"
                     | "talqor_list_slice"
                     | "talqor_arc_retain" => {}
                     _ => return None,
@@ -1028,7 +1031,7 @@ fn loop_has_shape_valid_append_for_aliases(
                         .first()
                         .and_then(local_operand)
                         .is_some_and(|local| aliases.contains(&local))
-                    && operand_has_shape(&shapes, &args[0], TyKind::List)
+                    && operand_has_shape(&shapes, &args[0], TyKind::untyped_list())
                 {
                     return true;
                 }
@@ -1091,11 +1094,11 @@ fn rewrite_list_data_loads(func: &mut MirFunction) -> bool {
                             .is_some_and(|idx| idx == guard.index);
                         if list_ok
                             && index_ok
-                            && operand_has_shape(&shapes, &args[0], TyKind::List)
+                            && operand_has_shape(&shapes, &args[0], TyKind::untyped_list())
                         {
                             let intrinsic = MirRuntimeIntrinsic::ListGetDataFusedI64;
                             *callee = intrinsic.runtime_name().to_string();
-                            *arg_types = intrinsic.arg_types().to_vec();
+                            *arg_types = intrinsic.arg_types();
                             *ret_ty = intrinsic.ret_ty();
                             changed = true;
                         }
@@ -1146,13 +1149,15 @@ fn rewrite_append_stmt(
     let Some(list) = args.first().and_then(local_operand) else {
         return false;
     };
-    if !reserved_lists.contains(&list) || !operand_has_shape(shapes, &args[0], TyKind::List) {
+    if !reserved_lists.contains(&list)
+        || !operand_has_shape(shapes, &args[0], TyKind::untyped_list())
+    {
         return false;
     }
     if matches!(func.as_str(), "talqor_append" | "talqor_list_push") {
         let intrinsic = MirRuntimeIntrinsic::ListPushReserved;
         *func = intrinsic.runtime_name().to_string();
-        *arg_types = intrinsic.arg_types().to_vec();
+        *arg_types = intrinsic.arg_types();
         *ret_ty = intrinsic.ret_ty();
         true
     } else {
@@ -1665,7 +1670,7 @@ fn insert_pipeline_fusion_marker(func: &mut MirFunction, block: BlockId) {
         MirRValue::RuntimeCall {
             func: intrinsic.runtime_name().to_string(),
             args: vec![MirOperand::ConstInt(0)],
-            arg_types: intrinsic.arg_types().to_vec(),
+            arg_types: intrinsic.arg_types(),
             ret_ty: intrinsic.ret_ty(),
         },
     ));
@@ -2083,7 +2088,13 @@ fn list_guard_for_loop(
     {
         return None;
     }
-    let list = length_local_source(func, len_local, loop_info, cond_stmt_idx, TyKind::List)?;
+    let list = length_local_source(
+        func,
+        len_local,
+        loop_info,
+        cond_stmt_idx,
+        &TyKind::untyped_list(),
+    )?;
     let aliases = list_aliases(func, list);
     if !list_aliases_stable_in_loop(func, loop_info, &aliases, escape) {
         return None;
@@ -2279,7 +2290,7 @@ fn length_local_source(
     len_local: LocalId,
     loop_info: &LoopInfo,
     cond_stmt_idx: usize,
-    ty: TyKind,
+    ty: &TyKind,
 ) -> Option<LocalId> {
     let mut defs = Vec::new();
     for block in &func.blocks {
@@ -2304,7 +2315,7 @@ fn length_local_source(
     else {
         return None;
     };
-    if ty == TyKind::List
+    if ty.is_list()
         && !matches!(
             callee.as_str(),
             "talqor_list_len" | "talqor_intrinsic_list_len_known"
@@ -2555,12 +2566,12 @@ mod tests {
                     MirLocal {
                         id: 0,
                         name: "xs".to_string(),
-                        ty: TyKind::List,
+                        ty: TyKind::untyped_list(),
                     },
                     MirLocal {
                         id: 1,
                         name: "tmp_list".to_string(),
-                        ty: TyKind::List,
+                        ty: TyKind::untyped_list(),
                     },
                     MirLocal {
                         id: 2,
@@ -2603,7 +2614,7 @@ mod tests {
                                     func: "talqor_list_with_capacity".to_string(),
                                     args: vec![MirOperand::ConstInt(0)],
                                     arg_types: vec![TyKind::Int64],
-                                    ret_ty: TyKind::List,
+                                    ret_ty: TyKind::untyped_list(),
                                 },
                             ),
                             MirStmt::Assign(0, MirRValue::Use(MirOperand::Local(1))),
@@ -2711,7 +2722,7 @@ mod tests {
                 MirRValue::RuntimeCall {
                     func: "talqor_intrinsic_list_len_known".to_string(),
                     args: vec![MirOperand::Local(0)],
-                    arg_types: vec![TyKind::List],
+                    arg_types: vec![TyKind::untyped_list()],
                     ret_ty: TyKind::Int64,
                 },
             ),
@@ -2720,7 +2731,7 @@ mod tests {
                 MirRValue::RuntimeCall {
                     func: "talqor_intrinsic_list_get_data_fused_i64".to_string(),
                     args: vec![MirOperand::Local(0), MirOperand::ConstInt(0)],
-                    arg_types: vec![TyKind::List, TyKind::Int64],
+                    arg_types: vec![TyKind::untyped_list(), TyKind::Int64],
                     ret_ty: TyKind::Int64,
                 },
             ),
@@ -2842,7 +2853,7 @@ mod tests {
             MirRValue::RuntimeCall {
                 func: "unknown_observer".to_string(),
                 args: vec![MirOperand::Local(0)],
-                arg_types: vec![TyKind::List],
+                arg_types: vec![TyKind::untyped_list()],
                 ret_ty: TyKind::Int64,
             },
         ));
@@ -2866,11 +2877,39 @@ mod tests {
                     MirOperand::ConstInt(crate::runtime::TAG_INT),
                     MirOperand::ConstInt(3),
                 ],
-                arg_types: vec![TyKind::List, TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                arg_types: vec![
+                    TyKind::untyped_list(),
+                    TyKind::Int64,
+                    TyKind::Int64,
+                    TyKind::Int64,
+                ],
                 ret_ty: TyKind::Void,
             },
         ));
         assert!(!TypedI64BufferPass.run(&mut mutated, &mut ctx).changed);
+
+        let mut mutated_f64 = list_range_push_module();
+        assert!(ListReservedPushPass.run(&mut mutated_f64, &mut ctx).changed);
+        add_typed_i64_consumer(&mut mutated_f64);
+        mutated_f64.functions[0].locals.push(MirLocal {
+            id: 10,
+            name: "mutation_f64".to_string(),
+            ty: TyKind::Void,
+        });
+        mutated_f64.functions[0].blocks[3].stmts.push(MirStmt::Assign(
+            10,
+            MirRValue::RuntimeCall {
+                func: "talqor_list_set_f64".to_string(),
+                args: vec![
+                    MirOperand::Local(0),
+                    MirOperand::ConstInt(0),
+                    MirOperand::ConstFloat(3.5),
+                ],
+                arg_types: vec![TyKind::untyped_list(), TyKind::Int64, TyKind::Float64],
+                ret_ty: TyKind::Void,
+            },
+        ));
+        assert!(!TypedI64BufferPass.run(&mut mutated_f64, &mut ctx).changed);
     }
 
     #[test]
@@ -3026,7 +3065,7 @@ mod tests {
                     func: "talqor_list_with_capacity".to_string(),
                     args: vec![MirOperand::ConstInt(1)],
                     arg_types: vec![TyKind::Int64],
-                    ret_ty: TyKind::List,
+                    ret_ty: TyKind::untyped_list(),
                 },
             ),
         );

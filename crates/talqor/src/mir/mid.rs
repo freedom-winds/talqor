@@ -338,15 +338,18 @@ impl<'a> MidBuilder<'a> {
             } else {
                 MidValueDefinition::Undef
             };
-            let value = builder.new_value(local.ty, Some(local.id), definition);
+            let value = builder.new_value(local.ty.clone(), Some(local.id), definition);
             builder.value_stacks[index].push(value);
         }
 
         for block in 0..source.blocks.len() as BlockId {
             for local in &phi_locals[block as usize] {
-                let ty = source.locals[*local as usize].ty;
-                let value =
-                    builder.new_value(ty, Some(*local), MidValueDefinition::BlockParam { block });
+                let ty = source.locals[*local as usize].ty.clone();
+                let value = builder.new_value(
+                    ty.clone(),
+                    Some(*local),
+                    MidValueDefinition::BlockParam { block },
+                );
                 builder.blocks[block as usize].params.push(MidBlockParam {
                     value,
                     source_local: *local,
@@ -410,9 +413,9 @@ impl<'a> MidBuilder<'a> {
             } else {
                 None
             };
-            let ty = self.source.locals[*dst as usize].ty;
+            let ty = self.source.locals[*dst as usize].ty.clone();
             let value = self.new_value(
-                ty,
+                ty.clone(),
                 Some(*dst),
                 MidValueDefinition::Instruction { block, index },
             );
@@ -444,7 +447,7 @@ impl<'a> MidBuilder<'a> {
                 .iter()
                 .map(|param| {
                     let value = self.current_value(param.source_local)?;
-                    Ok((param.value, MidOperand::value(value, param.ty)))
+                    Ok((param.value, MidOperand::value(value, param.ty.clone())))
                 })
                 .collect::<Result<Vec<_>, String>>()?;
             for (param_value, operand) in incoming {
@@ -474,7 +477,7 @@ impl<'a> MidBuilder<'a> {
         Ok(match operand {
             MirOperand::Local(local) => {
                 let value = self.current_value(*local)?;
-                MidOperand::value(value, self.source.locals[*local as usize].ty)
+                MidOperand::value(value, self.source.locals[*local as usize].ty.clone())
             }
             MirOperand::ConstInt(value) => MidOperand {
                 ty: TyKind::Int64,
@@ -505,15 +508,15 @@ impl<'a> MidBuilder<'a> {
                 *op,
                 self.rewrite_operand(left)?,
                 self.rewrite_operand(right)?,
-                *ty,
+                ty.clone(),
             ),
             MirRValue::UnaryOp(op, operand, ty) => {
-                MidRValue::UnaryOp(*op, self.rewrite_operand(operand)?, *ty)
+                MidRValue::UnaryOp(*op, self.rewrite_operand(operand)?, ty.clone())
             }
             MirRValue::Call { func, args, ret_ty } => MidRValue::Call {
                 func: func.clone(),
                 args: self.rewrite_operands(args)?,
-                ret_ty: *ret_ty,
+                ret_ty: ret_ty.clone(),
             },
             MirRValue::RuntimeCall {
                 func,
@@ -524,7 +527,7 @@ impl<'a> MidBuilder<'a> {
                 func: func.clone(),
                 args: self.rewrite_operands(args)?,
                 arg_types: arg_types.clone(),
-                ret_ty: *ret_ty,
+                ret_ty: ret_ty.clone(),
             },
             MirRValue::FuncAddr(name) => MidRValue::FuncAddr(name.clone()),
             MirRValue::ClosureCall {
@@ -536,7 +539,7 @@ impl<'a> MidBuilder<'a> {
                 closure: self.rewrite_operand(closure)?,
                 args: self.rewrite_operands(args)?,
                 arg_types: arg_types.clone(),
-                ret_ty: *ret_ty,
+                ret_ty: ret_ty.clone(),
             },
             MirRValue::PrintInt(value) => MidRValue::PrintInt(self.rewrite_operand(value)?),
             MirRValue::PrintFloat(value) => MidRValue::PrintFloat(self.rewrite_operand(value)?),
@@ -997,7 +1000,7 @@ impl<'a> MidVerifier<'a> {
                 "value parameter",
             )?;
             for (pred, operand) in &param.incoming {
-                if operand.ty != param.ty {
+                if !operand.ty.same_runtime_rep(&param.ty) {
                     return self.fail(format!(
                         "block parameter v{} in b{} receives {:?} from b{}, expected {:?}",
                         param.value, block.id, operand.ty, pred, param.ty
@@ -1034,13 +1037,13 @@ impl<'a> MidVerifier<'a> {
             ));
         }
         let site = UseSite::Instruction(block, index);
-        self.verify_rvalue(&instruction.rvalue, instruction.ty, site)
+        self.verify_rvalue(&instruction.rvalue, &instruction.ty, site)
     }
 
     fn verify_rvalue(
         &self,
         rvalue: &MidRValue,
-        result_ty: TyKind,
+        result_ty: &TyKind,
         site: UseSite,
     ) -> Result<(), String> {
         match rvalue {
@@ -1048,29 +1051,29 @@ impl<'a> MidVerifier<'a> {
                 self.expect_type(operand, result_ty, site, "use operand")?;
             }
             MidRValue::BinaryOp(op, left, right, ty) => {
-                if *ty != result_ty {
+                if ty != result_ty {
                     return self.fail(format!(
                         "binary operation annotation {ty:?} does not match result {result_ty:?}"
                     ));
                 }
                 self.verify_operand(left, site)?;
                 self.verify_operand(right, site)?;
-                verify_binary_types(*op, left.ty, right.ty, result_ty)
+                verify_binary_types(*op, &left.ty, &right.ty, result_ty)
                     .map_err(|message| Self::error(self.function, message))?;
             }
             MidRValue::UnaryOp(op, operand, ty) => {
-                if *ty != result_ty {
+                if ty != result_ty {
                     return self.fail(format!(
                         "unary operation annotation {ty:?} does not match result {result_ty:?}"
                     ));
                 }
                 self.verify_operand(operand, site)?;
-                verify_unary_types(*op, operand.ty, result_ty)
+                verify_unary_types(*op, &operand.ty, result_ty)
                     .map_err(|message| Self::error(self.function, message))?;
             }
             MidRValue::Call { args, ret_ty, .. } => {
                 self.verify_operands(args, site)?;
-                self.expect_result_abi(result_ty, *ret_ty, "call")?;
+                self.expect_result_abi(result_ty, ret_ty, "call")?;
             }
             MidRValue::RuntimeCall {
                 args,
@@ -1093,66 +1096,66 @@ impl<'a> MidVerifier<'a> {
                 }
                 for (operand, expected) in args.iter().zip(arg_types) {
                     self.verify_operand(operand, site)?;
-                    if !abi_compatible(operand.ty, *expected) {
+                    if !abi_compatible(&operand.ty, expected) {
                         return self.fail(format!(
                             "call operand has type {:?}, incompatible with ABI type {expected:?}",
                             operand.ty
                         ));
                     }
                 }
-                self.expect_result_abi(result_ty, *ret_ty, "call")?;
+                self.expect_result_abi(result_ty, ret_ty, "call")?;
                 if let MidRValue::ClosureCall { closure, .. } = rvalue {
                     self.verify_operand(closure, site)?;
-                    if !abi_compatible(closure.ty, TyKind::Closure) {
+                    if !abi_compatible(&closure.ty, &TyKind::Closure) {
                         return self
                             .fail(format!("closure call receiver has type {:?}", closure.ty));
                     }
                 }
             }
             MidRValue::FuncAddr(_) => {
-                self.require_type(result_ty, TyKind::Int64, "function address result")?;
+                self.require_type(result_ty, &TyKind::Int64, "function address result")?;
             }
             MidRValue::PrintInt(operand) => {
-                self.expect_type(operand, TyKind::Int64, site, "print operand")?;
-                self.require_type(result_ty, TyKind::Int64, "print result")?;
+                self.expect_type(operand, &TyKind::Int64, site, "print operand")?;
+                self.require_type(result_ty, &TyKind::Int64, "print result")?;
             }
             MidRValue::PrintFloat(operand) => {
-                self.expect_type(operand, TyKind::Float64, site, "print operand")?;
-                self.require_type(result_ty, TyKind::Int64, "print result")?;
+                self.expect_type(operand, &TyKind::Float64, site, "print operand")?;
+                self.require_type(result_ty, &TyKind::Int64, "print result")?;
             }
             MidRValue::PrintBool(operand) => {
-                self.expect_type(operand, TyKind::Bool, site, "print operand")?;
-                self.require_type(result_ty, TyKind::Int64, "print result")?;
+                self.expect_type(operand, &TyKind::Bool, site, "print operand")?;
+                self.require_type(result_ty, &TyKind::Int64, "print result")?;
             }
             MidRValue::PrintStr(operand) => {
-                self.expect_type(operand, TyKind::String, site, "print operand")?;
-                self.require_type(result_ty, TyKind::Int64, "print result")?;
+                self.expect_type(operand, &TyKind::String, site, "print operand")?;
+                self.require_type(result_ty, &TyKind::Int64, "print result")?;
             }
             MidRValue::StrFromInt(operand) => {
-                self.expect_type(operand, TyKind::Int64, site, "string conversion operand")?;
-                self.require_type(result_ty, TyKind::String, "string conversion result")?;
+                self.expect_type(operand, &TyKind::Int64, site, "string conversion operand")?;
+                self.require_type(result_ty, &TyKind::String, "string conversion result")?;
             }
             MidRValue::StrFromFloat(operand) => {
-                self.expect_type(operand, TyKind::Float64, site, "string conversion operand")?;
-                self.require_type(result_ty, TyKind::String, "string conversion result")?;
+                self.expect_type(operand, &TyKind::Float64, site, "string conversion operand")?;
+                self.require_type(result_ty, &TyKind::String, "string conversion result")?;
             }
             MidRValue::StrConcat(left, right) => {
-                self.expect_type(left, TyKind::String, site, "string concat operand")?;
-                self.expect_type(right, TyKind::String, site, "string concat operand")?;
-                self.require_type(result_ty, TyKind::String, "string concat result")?;
+                self.expect_type(left, &TyKind::String, site, "string concat operand")?;
+                self.expect_type(right, &TyKind::String, site, "string concat operand")?;
+                self.require_type(result_ty, &TyKind::String, "string concat result")?;
             }
             MidRValue::StringLit(_) | MidRValue::ImmortalStringLit(_) => {
-                self.require_type(result_ty, TyKind::String, "string literal result")?;
+                self.require_type(result_ty, &TyKind::String, "string literal result")?;
             }
             MidRValue::StringBuilderAppendLiteral { builder, .. } => {
                 self.verify_operand(builder, site)?;
-                if !abi_compatible(builder.ty, TyKind::String) {
+                if !abi_compatible(&builder.ty, &TyKind::String) {
                     return self.fail(format!(
                         "string builder has incompatible type {:?}",
                         builder.ty
                     ));
                 }
-                if !abi_compatible(result_ty, builder.ty) {
+                if !abi_compatible(result_ty, &builder.ty) {
                     return self.fail(format!(
                         "string builder append result has type {result_ty:?}, builder has {:?}",
                         builder.ty
@@ -1160,17 +1163,19 @@ impl<'a> MidVerifier<'a> {
                 }
             }
             MidRValue::PowInt(left, right) => {
-                self.expect_type(left, TyKind::Int64, site, "integer power operand")?;
-                self.expect_type(right, TyKind::Int64, site, "integer power operand")?;
-                self.require_type(result_ty, TyKind::Int64, "integer power result")?;
+                self.expect_type(left, &TyKind::Int64, site, "integer power operand")?;
+                self.expect_type(right, &TyKind::Int64, site, "integer power operand")?;
+                self.require_type(result_ty, &TyKind::Int64, "integer power result")?;
             }
             MidRValue::PowFloat(left, right) => {
                 self.verify_operand(left, site)?;
                 self.verify_operand(right, site)?;
-                if !left.ty.is_numeric() || !right.ty.is_numeric() {
+                if !(left.ty.is_numeric() || left.ty == TyKind::Any)
+                    || !(right.ty.is_numeric() || right.ty == TyKind::Any)
+                {
                     return self.fail("floating power operands must be numeric");
                 }
-                self.require_type(result_ty, TyKind::Float64, "floating power result")?;
+                self.require_type(result_ty, &TyKind::Float64, "floating power result")?;
             }
             MidRValue::Memory(operation) => self.verify_memory(operation, result_ty, site)?,
         }
@@ -1180,7 +1185,7 @@ impl<'a> MidVerifier<'a> {
     fn verify_memory(
         &self,
         operation: &MidMemoryOp,
-        result_ty: TyKind,
+        result_ty: &TyKind,
         site: UseSite,
     ) -> Result<(), String> {
         match operation {
@@ -1190,11 +1195,11 @@ impl<'a> MidVerifier<'a> {
                 alias,
             } => {
                 self.verify_operand(address, site)?;
-                if !is_address_type(address.ty) {
+                if !is_address_type(&address.ty) {
                     return self.fail(format!("load address has type {:?}", address.ty));
                 }
                 self.verify_alias(*alias, site)?;
-                self.require_type(result_ty, *loaded_ty, "load result")?;
+                self.require_type(result_ty, loaded_ty, "load result")?;
             }
             MidMemoryOp::Store {
                 address,
@@ -1203,17 +1208,17 @@ impl<'a> MidVerifier<'a> {
                 alias,
             } => {
                 self.verify_operand(address, site)?;
-                if !is_address_type(address.ty) {
+                if !is_address_type(&address.ty) {
                     return self.fail(format!("store address has type {:?}", address.ty));
                 }
                 self.verify_alias(*alias, site)?;
-                self.expect_type(value, *stored_ty, site, "stored value")?;
+                self.expect_type(value, stored_ty, site, "stored value")?;
                 if !matches!(result_ty, TyKind::None | TyKind::Void | TyKind::Int64) {
                     return self.fail(format!("store result has invalid type {result_ty:?}"));
                 }
             }
             MidMemoryOp::Guard(condition) | MidMemoryOp::Assume(condition) => {
-                self.expect_type(condition, TyKind::Bool, site, "memory condition")?;
+                self.expect_type(condition, &TyKind::Bool, site, "memory condition")?;
                 if !matches!(result_ty, TyKind::None | TyKind::Void | TyKind::Int64) {
                     return self.fail(format!("guard result has invalid type {result_ty:?}"));
                 }
@@ -1233,7 +1238,11 @@ impl<'a> MidVerifier<'a> {
                 let value = self.value(value)?;
                 if !matches!(
                     value.ty,
-                    TyKind::List | TyKind::Tuple | TyKind::Dict | TyKind::Vector | TyKind::Tensor
+                    TyKind::List(_)
+                        | TyKind::Tuple
+                        | TyKind::Dict
+                        | TyKind::Vector
+                        | TyKind::Tensor
                 ) {
                     return self.fail(format!(
                         "container alias references v{} of type {:?}",
@@ -1274,7 +1283,7 @@ impl<'a> MidVerifier<'a> {
         match &block.terminator {
             MidTerminator::Return(operand) => {
                 self.verify_operand(operand, site)?;
-                if !abi_compatible(operand.ty, self.function.sig.return_ty) {
+                if !abi_compatible(&operand.ty, &self.function.sig.return_ty) {
                     return self.fail(format!(
                         "return in b{} has type {:?}, function returns {:?}",
                         block.id, operand.ty, self.function.sig.return_ty
@@ -1295,7 +1304,7 @@ impl<'a> MidVerifier<'a> {
                 then_block,
                 else_block,
             } => {
-                self.expect_type(cond, TyKind::Bool, site, "branch condition")?;
+                self.expect_type(cond, &TyKind::Bool, site, "branch condition")?;
                 self.verify_cfg_edge(block.id, *then_block)?;
                 self.verify_cfg_edge(block.id, *else_block)?;
             }
@@ -1444,16 +1453,26 @@ impl<'a> MidVerifier<'a> {
     fn expect_type(
         &self,
         operand: &MidOperand,
-        expected: TyKind,
+        expected: &TyKind,
         site: UseSite,
         context: &str,
     ) -> Result<(), String> {
         self.verify_operand(operand, site)?;
-        self.require_type(operand.ty, expected, context)
+        if matches!(operand.kind, MidOperandKind::ConstInt(0))
+            && (expected.is_nullable() || expected.is_pointer())
+        {
+            return Ok(());
+        }
+        self.require_type(&operand.ty, expected, context)
     }
 
-    fn require_type(&self, actual: TyKind, expected: TyKind, context: &str) -> Result<(), String> {
-        if actual != expected {
+    fn require_type(
+        &self,
+        actual: &TyKind,
+        expected: &TyKind,
+        context: &str,
+    ) -> Result<(), String> {
+        if !mid_value_type_compatible(actual, expected) {
             return self.fail(format!(
                 "{context} has type {actual:?}, expected {expected:?}"
             ));
@@ -1463,11 +1482,11 @@ impl<'a> MidVerifier<'a> {
 
     fn expect_result_abi(
         &self,
-        result: TyKind,
-        declared: TyKind,
+        result: &TyKind,
+        declared: &TyKind,
         context: &str,
     ) -> Result<(), String> {
-        if declared == TyKind::Void && result == TyKind::Int64 {
+        if *declared == TyKind::Void && *result == TyKind::Int64 {
             return Ok(());
         }
         if !abi_compatible(result, declared) {
@@ -1585,23 +1604,46 @@ fn effect_for_mid_rvalue(rvalue: &MidRValue) -> MidEffectKind {
 
 fn verify_binary_types(
     op: BinaryOp,
-    left: TyKind,
-    right: TyKind,
-    result: TyKind,
+    left: &TyKind,
+    right: &TyKind,
+    result: &TyKind,
 ) -> Result<(), String> {
     use BinaryOp::*;
     let valid = match op {
         Add | Sub | Mul | Div | Mod | Pow => {
-            left.is_numeric() && right.is_numeric() && result.is_numeric()
+            (left.is_numeric() || *left == TyKind::Any)
+                && (right.is_numeric() || *right == TyKind::Any)
+                && (result.is_numeric() || *result == TyKind::Any)
         }
         BitAnd | BitOr | BitXor | Shl | Shr => {
-            left == TyKind::Int64 && right == TyKind::Int64 && result == TyKind::Int64
+            matches!(left, TyKind::Int64 | TyKind::Any)
+                && matches!(right, TyKind::Int64 | TyKind::Any)
+                && matches!(result, TyKind::Int64 | TyKind::Any)
         }
-        And | Or => left == TyKind::Bool && right == TyKind::Bool && result == TyKind::Bool,
+        And | Or => {
+            (*left == TyKind::Bool || *left == TyKind::Any)
+                && (*right == TyKind::Bool || *right == TyKind::Any)
+                && *result == TyKind::Bool
+        }
         Eq | Ne | StrictEq => {
-            result == TyKind::Bool && (left == right || (left.is_numeric() && right.is_numeric()))
+            *result == TyKind::Bool
+                && (left == right
+                    || (left.is_numeric() && right.is_numeric())
+                    || left.same_runtime_rep(right)
+                    || matches!(left, TyKind::Nullable(inner) if **inner == *right)
+                    || matches!(right, TyKind::Nullable(inner) if **inner == *left)
+                    || ((left.is_pointer() || left.is_nullable())
+                        && matches!(right, TyKind::None | TyKind::Int64))
+                    || ((right.is_pointer() || right.is_nullable())
+                        && matches!(left, TyKind::None | TyKind::Int64))
+                    || (*left == TyKind::Any && is_i64_abi_type(right))
+                    || (*right == TyKind::Any && is_i64_abi_type(left)))
         }
-        Lt | Gt | Le | Ge => result == TyKind::Bool && left.is_numeric() && right.is_numeric(),
+        Lt | Gt | Le | Ge => {
+            *result == TyKind::Bool
+                && (left.is_numeric() || *left == TyKind::Any)
+                && (right.is_numeric() || *right == TyKind::Any)
+        }
     };
     if valid {
         Ok(())
@@ -1612,11 +1654,16 @@ fn verify_binary_types(
     }
 }
 
-fn verify_unary_types(op: UnaryOp, operand: TyKind, result: TyKind) -> Result<(), String> {
+fn verify_unary_types(op: UnaryOp, operand: &TyKind, result: &TyKind) -> Result<(), String> {
     let valid = match op {
-        UnaryOp::Neg => operand.is_numeric() && result == operand,
-        UnaryOp::Not => operand == TyKind::Bool && result == TyKind::Bool,
-        UnaryOp::BitNot => operand == TyKind::Int64 && result == TyKind::Int64,
+        UnaryOp::Neg => (operand.is_numeric() || *operand == TyKind::Any) && result == operand,
+        UnaryOp::Not => {
+            (*operand == TyKind::Bool || *operand == TyKind::Any) && *result == TyKind::Bool
+        }
+        UnaryOp::BitNot => {
+            matches!(operand, TyKind::Int64 | TyKind::Any)
+                && matches!(result, TyKind::Int64 | TyKind::Any)
+        }
     };
     if valid {
         Ok(())
@@ -1627,16 +1674,42 @@ fn verify_unary_types(op: UnaryOp, operand: TyKind, result: TyKind) -> Result<()
     }
 }
 
-fn abi_compatible(actual: TyKind, expected: TyKind) -> bool {
-    actual == expected || (is_i64_abi_type(actual) && is_i64_abi_type(expected))
+fn mid_value_type_compatible(actual: &TyKind, expected: &TyKind) -> bool {
+    let actual_scalar_nullable = matches!(actual, TyKind::Nullable(inner) if !inner.is_pointer());
+    let expected_scalar_nullable =
+        matches!(expected, TyKind::Nullable(inner) if !inner.is_pointer());
+    actual == expected
+        || actual.same_runtime_rep(expected)
+        || (actual_scalar_nullable && *expected == TyKind::Int64)
+        || (*actual == TyKind::Int64 && expected_scalar_nullable)
 }
 
-fn is_i64_abi_type(ty: TyKind) -> bool {
-    ty == TyKind::Int64 || ty == TyKind::Bool || ty == TyKind::None || ty.is_pointer()
+fn abi_compatible(actual: &TyKind, expected: &TyKind) -> bool {
+    actual == expected
+        || actual.same_runtime_rep(expected)
+        || (is_i64_abi_type(actual) && is_i64_abi_type(expected))
 }
 
-fn is_address_type(ty: TyKind) -> bool {
-    ty == TyKind::Int64 || ty.is_pointer()
+fn is_i64_abi_type(ty: &TyKind) -> bool {
+    matches!(
+        ty,
+        TyKind::Int64
+            | TyKind::Bool
+            | TyKind::None
+            | TyKind::Any
+            | TyKind::Object
+            | TyKind::Class(_)
+            | TyKind::List(_)
+            | TyKind::Nullable(_)
+    ) || ty.is_pointer()
+}
+
+fn is_address_type(ty: &TyKind) -> bool {
+    match ty {
+        TyKind::Int64 | TyKind::Object | TyKind::Class(_) | TyKind::List(_) => true,
+        TyKind::Nullable(inner) => is_address_type(inner),
+        other => other.is_pointer(),
+    }
 }
 
 #[cfg(test)]
@@ -1906,7 +1979,7 @@ mod tests {
             })
             .expect("b2 value");
         mid.blocks[1].instructions[0].rvalue =
-            MidRValue::Use(MidOperand::value(value_from_b2.id, value_from_b2.ty));
+            MidRValue::Use(MidOperand::value(value_from_b2.id, value_from_b2.ty.clone()));
 
         let error = mid.verify().expect_err("non-dominating use must fail");
         assert!(error.contains("does not dominate"), "{error}");
@@ -1925,5 +1998,59 @@ mod tests {
 
         let error = mid.verify().expect_err("broken effect chain must fail");
         assert!(error.contains("effect chain break"), "{error}");
+    }
+
+    #[test]
+    fn verifier_accepts_nullable_nominal_class_list_and_any_comparisons() {
+        let node_ty = TyKind::Class("Node".to_string());
+        let opt_node_ty = TyKind::nullable(node_ty.clone());
+        let list_int_ty = TyKind::list_of(TyKind::Int64);
+        let list_any_ty = TyKind::untyped_list();
+
+        let mir = function(
+            "nullable_and_class_check",
+            vec![opt_node_ty.clone(), list_int_ty.clone(), TyKind::Any],
+            list_any_ty.clone(),
+            vec![
+                local(0, "p", opt_node_ty),
+                local(1, "xs", list_int_ty),
+                local(2, "any_v", TyKind::Any),
+                local(3, "is_non_null", TyKind::Bool),
+                local(4, "any_eq", TyKind::Bool),
+                local(5, "unwrapped", node_ty),
+                local(6, "erased_obj", TyKind::Object),
+                local(7, "out", list_any_ty),
+            ],
+            vec![block(
+                0,
+                vec![
+                    MirStmt::Assign(
+                        3,
+                        MirRValue::BinaryOp(
+                            BinaryOp::Ne,
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(0),
+                            TyKind::Bool,
+                        ),
+                    ),
+                    MirStmt::Assign(
+                        4,
+                        MirRValue::BinaryOp(
+                            BinaryOp::Eq,
+                            MirOperand::Local(2),
+                            MirOperand::ConstInt(7),
+                            TyKind::Bool,
+                        ),
+                    ),
+                    MirStmt::Assign(5, MirRValue::Use(MirOperand::Local(0))),
+                    MirStmt::Assign(6, MirRValue::Use(MirOperand::Local(5))),
+                    MirStmt::Assign(7, MirRValue::Use(MirOperand::Local(1))),
+                ],
+                MirTerminator::Return(MirOperand::Local(7)),
+            )],
+        );
+
+        let mid = MidFunction::from_mir(&mir).expect("valid Milestone 1B MidMIR");
+        mid.verify().expect("MidVerifier accepts Milestone 1B types");
     }
 }

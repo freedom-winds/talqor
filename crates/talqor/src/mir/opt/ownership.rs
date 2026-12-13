@@ -77,7 +77,7 @@ fn ownership_transfer_source(rvalue: &MirRValue, func: &MirFunction) -> Option<L
         MirRValue::RuntimeCall {
             func: name, args, ..
         } if name == "talqor_iter_from_list" => match args.as_slice() {
-            [MirOperand::Local(local)] if local_ty(func, *local) == Some(TyKind::List) => {
+            [MirOperand::Local(local)] if local_ty(func, *local).is_some_and(TyKind::is_list) => {
                 Some(*local)
             }
             _ => None,
@@ -85,7 +85,7 @@ fn ownership_transfer_source(rvalue: &MirRValue, func: &MirFunction) -> Option<L
         MirRValue::RuntimeCall {
             func: name, args, ..
         } if name == "talqor_task_set_awaiting" => match args.as_slice() {
-            [_, MirOperand::Local(local)] if local_ty(func, *local) == Some(TyKind::Task) => {
+            [_, MirOperand::Local(local)] if local_ty(func, *local) == Some(&TyKind::Task) => {
                 Some(*local)
             }
             _ => None,
@@ -171,8 +171,8 @@ fn note_pointer_operand(
     }
 }
 
-fn local_ty(func: &MirFunction, local: LocalId) -> Option<TyKind> {
-    func.locals.get(local as usize).map(|info| info.ty)
+fn local_ty(func: &MirFunction, local: LocalId) -> Option<&TyKind> {
+    func.locals.get(local as usize).map(|info| &info.ty)
 }
 
 #[cfg(test)]
@@ -209,7 +209,7 @@ mod tests {
             MirLocal {
                 id: 0,
                 name: "list".to_string(),
-                ty: TyKind::List,
+                ty: TyKind::untyped_list(),
             },
             MirLocal {
                 id: 1,

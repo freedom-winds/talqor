@@ -94,7 +94,7 @@ impl MirPass for AsyncShadowRewritePass {
                     base_name.to_string(),
                     ShadowInfo {
                         name: shadow.name.clone(),
-                        ret_ty: shadow.sig.return_ty,
+                        ret_ty: shadow.sig.return_ty.clone(),
                         function: shadow.clone(),
                     },
                 );
@@ -351,7 +351,7 @@ fn build_ready_immediate_shadow(
         mark_released_unreassigned_locals_moved(&blocks[0].stmts, &mut moved_locals);
     }
     if return_ty.is_pointer() {
-        ensure_owned_pointer_returns(&mut locals, &mut blocks, return_ty, &moved_locals);
+        ensure_owned_pointer_returns(&mut locals, &mut blocks, &return_ty, &moved_locals);
     }
     Some(MirFunction {
         name: shadow_name.to_string(),
@@ -507,21 +507,27 @@ fn build_linear_await_shadow(
                                 let slot_ty = task_result_type_from_tag(ptr_tag?)?;
                                 if !locals
                                     .get(ptr_local as usize)
-                                    .is_some_and(|local| local.ty == slot_ty)
+                                    .is_some_and(|local| same_pointer_rep(&local.ty, &slot_ty))
                                 {
                                     return None;
                                 }
+                                let ptr_local_ty = locals[ptr_local as usize].ty.clone();
                                 let owner = if let Some(&existing) = owned_ptr_slots.get(&key) {
                                     if !locals
                                         .get(existing as usize)
-                                        .is_some_and(|local| local.ty == slot_ty)
+                                        .is_some_and(|local| {
+                                            same_pointer_rep(&local.ty, &ptr_local_ty)
+                                        })
                                     {
                                         return None;
                                     }
                                     existing
                                 } else {
-                                    let fresh =
-                                        push_shadow_local(&mut locals, "__async_ptr_slot", slot_ty);
+                                    let fresh = push_shadow_local(
+                                        &mut locals,
+                                        "__async_ptr_slot",
+                                        ptr_local_ty,
+                                    );
                                     owned_ptr_slots.insert(key, fresh);
                                     fresh
                                 };
@@ -622,13 +628,13 @@ fn build_linear_await_shadow(
                     let child = shadow_map.get(func)?;
                     push_shadow_marker(&mut locals, &mut stmts);
                     let result_local =
-                        push_shadow_local(&mut locals, "__async_await", child.ret_ty);
+                        push_shadow_local(&mut locals, "__async_await", child.ret_ty.clone());
                     stmts.push(MirStmt::Assign(
                         result_local,
                         MirRValue::Call {
                             func: child.name.clone(),
                             args: remap_linear_operands(args, &local_map, &env)?,
-                            ret_ty: child.ret_ty,
+                            ret_ty: child.ret_ty.clone(),
                         },
                     ));
                     task_results.insert(*dst, MirOperand::Local(result_local));
@@ -681,7 +687,7 @@ fn build_linear_await_shadow(
                     ensure_owned_pointer_returns(
                         &mut locals,
                         &mut blocks,
-                        return_ty,
+                        &return_ty,
                         &moved_locals,
                     );
                 }
@@ -808,7 +814,7 @@ fn reassigned_pointer_reload_locals(resume: &MirFunction) -> HashSet<LocalId> {
 fn ensure_owned_pointer_returns(
     locals: &mut Vec<MirLocal>,
     blocks: &mut [MirBlock],
-    return_ty: TyKind,
+    return_ty: &TyKind,
     moved_locals: &HashSet<LocalId>,
 ) {
     for block in blocks {
@@ -831,7 +837,7 @@ fn ensure_owned_pointer_returns(
                 ret_ty: TyKind::Void,
             },
         ));
-        let owned_ret = push_shadow_local(locals, "__async_ret_owned", return_ty);
+        let owned_ret = push_shadow_local(locals, "__async_ret_owned", return_ty.clone());
         block.stmts.push(MirStmt::Assign(
             owned_ret,
             MirRValue::Use(MirOperand::Local(ret_local)),
@@ -944,7 +950,7 @@ fn shadow_locals(
     resume: &MirFunction,
 ) -> (Vec<MirLocal>, HashMap<LocalId, LocalId>) {
     let mut locals = Vec::new();
-    for (idx, ty) in constructor.sig.params.iter().copied().enumerate() {
+    for (idx, ty) in constructor.sig.params.iter().cloned().enumerate() {
         let name = constructor
             .locals
             .get(idx)
@@ -967,7 +973,7 @@ fn shadow_locals(
         locals.push(MirLocal {
             id,
             name: local.name.clone(),
-            ty: local.ty,
+            ty: local.ty.clone(),
         });
     }
     (locals, local_map)
@@ -982,7 +988,7 @@ fn push_shadow_marker(locals: &mut Vec<MirLocal>, stmts: &mut Vec<MirStmt>) -> L
                 .runtime_name()
                 .to_string(),
             args: vec![MirOperand::ConstInt(0)],
-            arg_types: MirRuntimeIntrinsic::TaskElisionHit.arg_types().to_vec(),
+            arg_types: MirRuntimeIntrinsic::TaskElisionHit.arg_types(),
             ret_ty: MirRuntimeIntrinsic::TaskElisionHit.ret_ty(),
         },
     ));
@@ -1134,8 +1140,12 @@ fn collect_slot_replacements(
                 if (param_id as usize) >= constructor.sig.params.len() {
                     return None;
                 }
-                if func.locals.get(*dst as usize).map(|l| l.ty)
-                    != Some(constructor.sig.params[param_id as usize])
+                if !func
+                    .locals
+                    .get(*dst as usize)
+                    .is_some_and(|l| {
+                        same_pointer_rep(&l.ty, &constructor.sig.params[param_id as usize])
+                    })
                 {
                     return None;
                 }
@@ -1315,17 +1325,17 @@ fn remap_rvalue(
             *op,
             remap_operand(left, local_map, replacements)?,
             remap_operand(right, local_map, replacements)?,
-            *ty,
+            ty.clone(),
         )),
         MirRValue::UnaryOp(op, operand, ty) => Some(MirRValue::UnaryOp(
             *op,
             remap_operand(operand, local_map, replacements)?,
-            *ty,
+            ty.clone(),
         )),
         MirRValue::Call { func, args, ret_ty } => Some(MirRValue::Call {
             func: func.clone(),
             args: remap_operands(args, local_map, replacements)?,
-            ret_ty: *ret_ty,
+            ret_ty: ret_ty.clone(),
         }),
         MirRValue::RuntimeCall {
             func,
@@ -1336,7 +1346,7 @@ fn remap_rvalue(
             func: func.clone(),
             args: remap_operands(args, local_map, replacements)?,
             arg_types: arg_types.clone(),
-            ret_ty: *ret_ty,
+            ret_ty: ret_ty.clone(),
         }),
         MirRValue::FuncAddr(name) => Some(MirRValue::FuncAddr(name.clone())),
         MirRValue::ClosureCall {
@@ -1348,7 +1358,7 @@ fn remap_rvalue(
             closure: remap_operand(closure, local_map, replacements)?,
             args: remap_operands(args, local_map, replacements)?,
             arg_types: arg_types.clone(),
-            ret_ty: *ret_ty,
+            ret_ty: ret_ty.clone(),
         }),
         MirRValue::PrintInt(op) => Some(MirRValue::PrintInt(remap_operand(
             op,
@@ -1441,17 +1451,17 @@ fn remap_linear_rvalue(
             *op,
             remap_linear_operand(left, local_map, env)?,
             remap_linear_operand(right, local_map, env)?,
-            *ty,
+            ty.clone(),
         )),
         MirRValue::UnaryOp(op, operand, ty) => Some(MirRValue::UnaryOp(
             *op,
             remap_linear_operand(operand, local_map, env)?,
-            *ty,
+            ty.clone(),
         )),
         MirRValue::Call { func, args, ret_ty } => Some(MirRValue::Call {
             func: func.clone(),
             args: remap_linear_operands(args, local_map, env)?,
-            ret_ty: *ret_ty,
+            ret_ty: ret_ty.clone(),
         }),
         MirRValue::RuntimeCall {
             func,
@@ -1462,7 +1472,7 @@ fn remap_linear_rvalue(
             func: func.clone(),
             args: remap_linear_operands(args, local_map, env)?,
             arg_types: arg_types.clone(),
-            ret_ty: *ret_ty,
+            ret_ty: ret_ty.clone(),
         }),
         MirRValue::FuncAddr(name) => Some(MirRValue::FuncAddr(name.clone())),
         MirRValue::ClosureCall {
@@ -1474,7 +1484,7 @@ fn remap_linear_rvalue(
             closure: remap_linear_operand(closure, local_map, env)?,
             args: remap_linear_operands(args, local_map, env)?,
             arg_types: arg_types.clone(),
-            ret_ty: *ret_ty,
+            ret_ty: ret_ty.clone(),
         }),
         MirRValue::PrintInt(op) => Some(MirRValue::PrintInt(remap_linear_operand(
             op, local_map, env,
@@ -1729,7 +1739,7 @@ fn match_ready_run_task_len(
                 .runtime_name()
                 .to_string(),
             args: vec![MirOperand::ConstInt(0)],
-            arg_types: MirRuntimeIntrinsic::TaskElisionHit.arg_types().to_vec(),
+            arg_types: MirRuntimeIntrinsic::TaskElisionHit.arg_types(),
             ret_ty: MirRuntimeIntrinsic::TaskElisionHit.ret_ty(),
         },
     );
@@ -1873,8 +1883,8 @@ fn match_ready_run_task(
         _ => return None,
     }
 
-    let current_result_ty = func.locals.get(*result_dst as usize)?.ty;
-    if shadow.ret_ty.is_pointer() && current_result_ty != shadow.ret_ty {
+    let current_result_ty = func.locals.get(*result_dst as usize)?.ty.clone();
+    if shadow.ret_ty.is_pointer() && !same_pointer_rep(&current_result_ty, &shadow.ret_ty) {
         let assign_count = stmts
             .iter()
             .filter(|MirStmt::Assign(dst, _)| *dst == *result_dst)
@@ -1888,7 +1898,7 @@ fn match_ready_run_task(
         if (*result_dst as usize) < func.sig.params.len()
             || assign_count != 1
             || total_assigns != 1
-            || !local_uses_compatible_with_pointer_ty(func, *result_dst, shadow.ret_ty)
+            || !local_uses_compatible_with_pointer_ty(func, *result_dst, &shadow.ret_ty)
         {
             return None;
         }
@@ -1905,7 +1915,7 @@ fn match_ready_run_task(
                 .runtime_name()
                 .to_string(),
             args: vec![MirOperand::ConstInt(0)],
-            arg_types: MirRuntimeIntrinsic::TaskElisionHit.arg_types().to_vec(),
+            arg_types: MirRuntimeIntrinsic::TaskElisionHit.arg_types(),
             ret_ty: MirRuntimeIntrinsic::TaskElisionHit.ret_ty(),
         },
     );
@@ -1915,8 +1925,10 @@ fn match_ready_run_task(
         rewritten.push(MirStmt::Assign(*result_dst, MirRValue::Use(value)));
     } else {
         if shadow.ret_ty.is_pointer() {
-            if let Some(local) = func.locals.get_mut(*result_dst as usize) {
-                local.ty = shadow.ret_ty;
+            if !same_pointer_rep(&current_result_ty, &shadow.ret_ty) {
+                if let Some(local) = func.locals.get_mut(*result_dst as usize) {
+                    local.ty = shadow.ret_ty.clone();
+                }
             }
             let total_assigns = func
                 .blocks
@@ -1949,7 +1961,7 @@ fn match_ready_run_task(
             MirRValue::Call {
                 func: shadow.name.clone(),
                 args: args.clone(),
-                ret_ty: shadow.ret_ty,
+                ret_ty: shadow.ret_ty.clone(),
             },
         ));
     }
@@ -1960,15 +1972,19 @@ fn match_ready_run_task(
     })
 }
 
+fn same_pointer_rep(left: &TyKind, right: &TyKind) -> bool {
+    left.is_pointer() && right.is_pointer() && left.same_runtime_rep(right)
+}
+
 fn local_uses_compatible_with_pointer_ty(
     func: &MirFunction,
     target: LocalId,
-    ptr_ty: TyKind,
+    ptr_ty: &TyKind,
 ) -> bool {
     let operand_ty_after = |op: &MirOperand| -> Option<TyKind> {
         match op {
-            MirOperand::Local(id) if *id == target => Some(ptr_ty),
-            MirOperand::Local(id) => func.locals.get(*id as usize).map(|l| l.ty),
+            MirOperand::Local(id) if *id == target => Some(ptr_ty.clone()),
+            MirOperand::Local(id) => func.locals.get(*id as usize).map(|l| l.ty.clone()),
             MirOperand::ConstInt(_) => Some(TyKind::Int64),
             MirOperand::ConstFloat(_) => Some(TyKind::Float64),
             MirOperand::ConstBool(_) => Some(TyKind::Bool),
@@ -1981,9 +1997,10 @@ fn local_uses_compatible_with_pointer_ty(
                 continue;
             }
             let ok = match rvalue {
-                MirRValue::Use(MirOperand::Local(id)) if *id == target => {
-                    func.locals.get(*dst as usize).map(|l| l.ty) == Some(ptr_ty)
-                }
+                MirRValue::Use(MirOperand::Local(id)) if *id == target => func
+                    .locals
+                    .get(*dst as usize)
+                    .is_some_and(|l| same_pointer_rep(&l.ty, ptr_ty)),
                 MirRValue::RuntimeCall {
                     func: callee,
                     args,
@@ -1998,9 +2015,9 @@ fn local_uses_compatible_with_pointer_ty(
                             if MirRuntimeIntrinsic::from_runtime_name(callee).is_some()
                                 && expected.is_pointer()
                             {
-                                *expected == ptr_ty
+                                same_pointer_rep(expected, ptr_ty)
                             } else {
-                                *expected == ptr_ty || *expected == TyKind::Int64
+                                same_pointer_rep(expected, ptr_ty) || *expected == TyKind::Int64
                             }
                         })
                 }
@@ -2012,27 +2029,27 @@ fn local_uses_compatible_with_pointer_ty(
                     ..
                 } => {
                     let closure_ok = !matches!(closure, MirOperand::Local(id) if *id == target)
-                        || ptr_ty == TyKind::Closure;
+                        || *ptr_ty == TyKind::Closure;
                     closure_ok
                         && args.len() == arg_types.len()
                         && args.iter().zip(arg_types.iter()).all(|(arg, expected)| {
                             !matches!(arg, MirOperand::Local(id) if *id == target)
-                                || *expected == ptr_ty
+                                || same_pointer_rep(expected, ptr_ty)
                                 || *expected == TyKind::Int64
                         })
                 }
                 MirRValue::PrintStr(MirOperand::Local(id)) if *id == target => {
-                    ptr_ty == TyKind::String
+                    *ptr_ty == TyKind::String
                 }
                 MirRValue::StrConcat(left, right) => {
-                    ptr_ty == TyKind::String
+                    *ptr_ty == TyKind::String
                         && operand_ty_after(left) == Some(TyKind::String)
                         && operand_ty_after(right) == Some(TyKind::String)
                 }
                 MirRValue::StringBuilderAppendLiteral {
                     builder: MirOperand::Local(id),
                     ..
-                } if *id == target => ptr_ty == TyKind::String,
+                } if *id == target => *ptr_ty == TyKind::String,
                 MirRValue::BinaryOp(op, left, right, res_ty) => {
                     matches!(
                         op,
@@ -2040,8 +2057,8 @@ fn local_uses_compatible_with_pointer_ty(
                             | crate::ast::BinaryOp::Ne
                             | crate::ast::BinaryOp::StrictEq
                     ) && *res_ty == TyKind::Bool
-                        && operand_ty_after(left) == Some(ptr_ty)
-                        && operand_ty_after(right) == Some(ptr_ty)
+                        && operand_ty_after(left).is_some_and(|t| same_pointer_rep(&t, ptr_ty))
+                        && operand_ty_after(right).is_some_and(|t| same_pointer_rep(&t, ptr_ty))
                 }
                 _ => false,
             };
@@ -2052,7 +2069,7 @@ fn local_uses_compatible_with_pointer_ty(
         if let Some(term) = block.terminator.as_ref() {
             match term {
                 MirTerminator::Return(MirOperand::Local(id)) if *id == target => {
-                    if func.sig.return_ty != ptr_ty {
+                    if !same_pointer_rep(&func.sig.return_ty, ptr_ty) {
                         return false;
                     }
                 }
@@ -2103,7 +2120,10 @@ fn instantiate_direct_shadow(
         .iter()
         .skip(shadow.function.sig.params.len())
     {
-        local_map.insert(local.id, add_local(caller, "__async_direct", local.ty));
+        local_map.insert(
+            local.id,
+            add_local(caller, "__async_direct", local.ty.clone()),
+        );
     }
 
     let mut output = Vec::new();
@@ -2740,7 +2760,7 @@ mod tests {
             .iter()
             .find(|func| func.name == "make_pair__sync_shadow")
             .expect("missing make_pair__sync_shadow");
-        assert_eq!(make_pair_shadow.sig.return_ty, TyKind::List);
+        assert_eq!(make_pair_shadow.sig.return_ty, TyKind::untyped_list());
 
         let multi_work_shadow = mir
             .functions
@@ -2854,7 +2874,7 @@ mod tests {
         let mut ret_locals = vec![MirLocal {
             id: 0,
             name: "arg".to_string(),
-            ty: TyKind::List,
+            ty: TyKind::untyped_list(),
         }];
         let mut ret_blocks = vec![MirBlock {
             id: 0,
@@ -2862,7 +2882,12 @@ mod tests {
             terminator: Some(MirTerminator::Return(MirOperand::Local(0))),
         }];
         let moved = HashSet::from([0]);
-        ensure_owned_pointer_returns(&mut ret_locals, &mut ret_blocks, TyKind::List, &moved);
+        ensure_owned_pointer_returns(
+            &mut ret_locals,
+            &mut ret_blocks,
+            &TyKind::untyped_list(),
+            &moved,
+        );
         assert!(ret_blocks[0].stmts.iter().any(|stmt| {
             matches!(
                 stmt,
@@ -3029,7 +3054,7 @@ fn task_result_type_from_tag(tag: i64) -> Option<TyKind> {
         crate::runtime::TAG_STRING => Some(TyKind::String),
         crate::runtime::TAG_NONE => Some(TyKind::None),
         crate::runtime::TAG_OBJECT => Some(TyKind::Object),
-        crate::runtime::TAG_LIST => Some(TyKind::List),
+        crate::runtime::TAG_LIST => Some(TyKind::untyped_list()),
         crate::runtime::TAG_TUPLE => Some(TyKind::Tuple),
         crate::runtime::TAG_DICT => Some(TyKind::Dict),
         crate::runtime::TAG_VECTOR => Some(TyKind::Vector),

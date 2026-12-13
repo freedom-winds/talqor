@@ -93,10 +93,10 @@ impl<M: Module> CraneliftCompiler<M> {
         for ext in externs {
             let mut sig = self.module.make_signature();
             for p in &ext.params {
-                sig.params.push(AbiParam::new(ty_to_cl(*p)));
+                sig.params.push(AbiParam::new(ty_to_cl(p)));
             }
             if ext.return_ty != TyKind::Void {
-                sig.returns.push(AbiParam::new(ty_to_cl(ext.return_ty)));
+                sig.returns.push(AbiParam::new(ty_to_cl(&ext.return_ty)));
             }
             let id = self
                 .module
@@ -120,6 +120,7 @@ impl<M: Module> CraneliftCompiler<M> {
             ("talqor_struct_new", &[I64, I64], Some(I64)),
             ("talqor_obj_get", &[I64, I64], Some(I64)),
             ("talqor_obj_get_f64", &[I64, I64], Some(F64)),
+            ("talqor_obj_get_tag", &[I64, I64], Some(I64)),
             ("talqor_obj_set", &[I64, I64, I64], None),
             ("talqor_obj_set_f64", &[I64, I64, F64], None),
             ("talqor_obj_set_tag", &[I64, I64, I64], None),
@@ -134,6 +135,7 @@ impl<M: Module> CraneliftCompiler<M> {
             ("talqor_list_get_data", &[I64, I64], Some(I64)),
             ("talqor_list_get_data_f64", &[I64, I64], Some(F64)),
             ("talqor_list_set", &[I64, I64, I64, I64], None),
+            ("talqor_list_set_f64", &[I64, I64, F64], None),
             ("talqor_list_slice", &[I64, I64, I64], Some(I64)),
             // --- Tuple operations ---
             ("talqor_tuple_new", &[I64], Some(I64)),
@@ -565,11 +567,11 @@ impl<M: Module> CraneliftCompiler<M> {
     fn declare_user_function(&mut self, func: &MirFunction) -> Result<(), String> {
         let mut sig = self.module.make_signature();
         for p in &func.sig.params {
-            sig.params.push(AbiParam::new(ty_to_cl(*p)));
+            sig.params.push(AbiParam::new(ty_to_cl(p)));
         }
         if func.sig.return_ty != TyKind::Void {
             sig.returns
-                .push(AbiParam::new(ty_to_cl(func.sig.return_ty)));
+                .push(AbiParam::new(ty_to_cl(&func.sig.return_ty)));
         }
 
         // __talqor_main needs Export linkage for AOT linking
@@ -598,13 +600,13 @@ impl<M: Module> CraneliftCompiler<M> {
 
         // Build signature
         for p in &func.sig.params {
-            ctx.func.signature.params.push(AbiParam::new(ty_to_cl(*p)));
+            ctx.func.signature.params.push(AbiParam::new(ty_to_cl(p)));
         }
         if func.sig.return_ty != TyKind::Void {
             ctx.func
                 .signature
                 .returns
-                .push(AbiParam::new(ty_to_cl(func.sig.return_ty)));
+                .push(AbiParam::new(ty_to_cl(&func.sig.return_ty)));
         }
 
         let mut fb_ctx = FunctionBuilderContext::new();
@@ -613,7 +615,7 @@ impl<M: Module> CraneliftCompiler<M> {
         // Declare all Cranelift variables for MIR locals
         let mut variables: Vec<Variable> = Vec::new();
         for local in &func.locals {
-            let cl_ty = ty_to_cl(local.ty);
+            let cl_ty = ty_to_cl(&local.ty);
             let var = builder.declare_var(cl_ty);
             variables.push(var);
         }
@@ -851,6 +853,10 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
         "talqor_obj_get_f64",
         runtime::talqor_obj_get_f64 as *const u8,
     );
+    jit_builder.symbol(
+        "talqor_obj_get_tag",
+        runtime::talqor_obj_get_tag as *const u8,
+    );
     jit_builder.symbol("talqor_obj_set", runtime::talqor_obj_set as *const u8);
     jit_builder.symbol(
         "talqor_obj_set_f64",
@@ -887,6 +893,10 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
         runtime::talqor_list_get_data_f64 as *const u8,
     );
     jit_builder.symbol("talqor_list_set", runtime::talqor_list_set as *const u8);
+    jit_builder.symbol(
+        "talqor_list_set_f64",
+        runtime::talqor_list_set_f64 as *const u8,
+    );
     jit_builder.symbol("talqor_list_slice", runtime::talqor_list_slice as *const u8);
 
     // Tuple operations
@@ -1861,7 +1871,7 @@ impl AotCompiler {
 // Helpers: MIR types → Cranelift types
 // ---------------------------------------------------------------------------
 
-fn ty_to_cl(ty: TyKind) -> Type {
+fn ty_to_cl(ty: &TyKind) -> Type {
     match ty {
         TyKind::Float64 => F64,
         // All pointer-sized / integer-sized types → I64
@@ -1870,8 +1880,11 @@ fn ty_to_cl(ty: TyKind) -> Type {
         | TyKind::String
         | TyKind::None
         | TyKind::Void
+        | TyKind::Any
         | TyKind::Object
-        | TyKind::List
+        | TyKind::Class(_)
+        | TyKind::List(_)
+        | TyKind::Nullable(_)
         | TyKind::Tuple
         | TyKind::Dict
         | TyKind::Vector
@@ -1944,7 +1957,7 @@ enum TypedBufferElement {
 }
 
 impl TypedBufferElement {
-    const fn ty(self) -> TyKind {
+    fn ty(self) -> TyKind {
         match self {
             Self::I64 => TyKind::Int64,
             Self::F64 => TyKind::Float64,
@@ -2001,11 +2014,17 @@ fn backend_runtime_fast_path(func: &str) -> Option<BackendRuntimeFastPath> {
 fn runtime_signature_is(
     args: &[MirOperand],
     arg_types: &[TyKind],
-    ret_ty: TyKind,
+    ret_ty: &TyKind,
     expected_args: &[TyKind],
-    expected_ret: TyKind,
+    expected_ret: &TyKind,
 ) -> bool {
-    args.len() == expected_args.len() && arg_types == expected_args && ret_ty == expected_ret
+    args.len() == expected_args.len()
+        && arg_types.len() == expected_args.len()
+        && arg_types
+            .iter()
+            .zip(expected_args.iter())
+            .all(|(a, b)| a.same_runtime_rep(b))
+        && ret_ty.same_runtime_rep(expected_ret)
 }
 
 fn try_emit_runtime_intrinsic_fast_path(
@@ -2013,18 +2032,18 @@ fn try_emit_runtime_intrinsic_fast_path(
     func: &str,
     args: &[MirOperand],
     arg_types: &[TyKind],
-    ret_ty: TyKind,
+    ret_ty: &TyKind,
     vars: &[Variable],
     locals: &[MirLocal],
 ) -> Option<Value> {
     match backend_runtime_fast_path(func)? {
         BackendRuntimeFastPath::ContainerLenLoad => {
             let expected_arg = match func {
-                "talqor_intrinsic_list_len_known" => TyKind::List,
+                "talqor_intrinsic_list_len_known" => TyKind::untyped_list(),
                 "talqor_intrinsic_vector_len_known" => TyKind::Vector,
                 _ => return None,
             };
-            if !runtime_signature_is(args, arg_types, ret_ty, &[expected_arg], TyKind::Int64) {
+            if !runtime_signature_is(args, arg_types, ret_ty, &[expected_arg], &TyKind::Int64) {
                 return None;
             }
             let ptr = load_operand_as(builder, &args[0], vars, locals, I64);
@@ -2039,8 +2058,8 @@ fn try_emit_runtime_intrinsic_fast_path(
                 args,
                 arg_types,
                 ret_ty,
-                &[TyKind::List, TyKind::Int64],
-                TyKind::Int64,
+                &[TyKind::untyped_list(), TyKind::Int64],
+                &TyKind::Int64,
             ) {
                 return None;
             }
@@ -2053,8 +2072,8 @@ fn try_emit_runtime_intrinsic_fast_path(
                 args,
                 arg_types,
                 ret_ty,
-                &[TyKind::List, element.ty()],
-                TyKind::Void,
+                &[TyKind::untyped_list(), element.ty()],
+                &TyKind::Void,
             ) {
                 return None;
             }
@@ -2073,8 +2092,8 @@ fn try_emit_runtime_intrinsic_fast_path(
                 args,
                 arg_types,
                 ret_ty,
-                &[TyKind::List, TyKind::Int64],
-                element.ty(),
+                &[TyKind::untyped_list(), TyKind::Int64],
+                &element.ty(),
             ) {
                 return None;
             }
@@ -2090,7 +2109,13 @@ fn try_emit_runtime_intrinsic_fast_path(
             }
         }
         BackendRuntimeFastPath::BufferI64Clear => {
-            if !runtime_signature_is(args, arg_types, ret_ty, &[TyKind::List], TyKind::List) {
+            if !runtime_signature_is(
+                args,
+                arg_types,
+                ret_ty,
+                &[TyKind::untyped_list()],
+                &TyKind::untyped_list(),
+            ) {
                 return None;
             }
             let ptr = load_operand_as(builder, &args[0], vars, locals, I64);
@@ -2106,7 +2131,7 @@ fn try_emit_runtime_intrinsic_fast_path(
                 arg_types,
                 ret_ty,
                 &[TyKind::Vector, TyKind::Int64],
-                TyKind::Float64,
+                &TyKind::Float64,
             ) {
                 return None;
             }
@@ -2120,7 +2145,7 @@ fn try_emit_runtime_intrinsic_fast_path(
                 arg_types,
                 ret_ty,
                 &[TyKind::Vector, TyKind::Int64],
-                TyKind::Float64,
+                &TyKind::Float64,
             ) {
                 return None;
             }
@@ -2129,7 +2154,7 @@ fn try_emit_runtime_intrinsic_fast_path(
             Some(emit_unchecked_vector_load(builder, ptr, idx))
         }
         BackendRuntimeFastPath::Identity => {
-            if !runtime_signature_is(args, arg_types, ret_ty, &[TyKind::String], TyKind::String) {
+            if !runtime_signature_is(args, arg_types, ret_ty, &[TyKind::String], &TyKind::String) {
                 return None;
             }
             Some(load_operand_as(builder, &args[0], vars, locals, I64))
@@ -2488,7 +2513,7 @@ fn emit_rvalue<M: Module>(
             ret_ty,
         } => {
             if let Some(value) = try_emit_runtime_intrinsic_fast_path(
-                builder, func, args, arg_types, *ret_ty, vars, locals,
+                builder, func, args, arg_types, ret_ty, vars, locals,
             ) {
                 return value;
             }
@@ -2502,7 +2527,7 @@ fn emit_rvalue<M: Module>(
                 .iter()
                 .zip(arg_types.iter())
                 .map(|(a, ty)| {
-                    let expected_cl = ty_to_cl(*ty);
+                    let expected_cl = ty_to_cl(ty);
                     load_operand_as(builder, a, vars, locals, expected_cl)
                 })
                 .collect();
@@ -2545,10 +2570,10 @@ fn emit_rvalue<M: Module>(
             sig.params.push(AbiParam::new(I64));
             // Then the user's parameters
             for aty in arg_types {
-                sig.params.push(AbiParam::new(ty_to_cl(*aty)));
+                sig.params.push(AbiParam::new(ty_to_cl(aty)));
             }
             if *ret_ty != TyKind::Void {
-                sig.returns.push(AbiParam::new(ty_to_cl(*ret_ty)));
+                sig.returns.push(AbiParam::new(ty_to_cl(ret_ty)));
             }
 
             let sig_ref = builder.import_signature(sig);
@@ -2557,7 +2582,7 @@ fn emit_rvalue<M: Module>(
             let mut call_args: Vec<Value> = Vec::with_capacity(1 + args.len());
             call_args.push(closure_ptr);
             for (a, aty) in args.iter().zip(arg_types.iter()) {
-                call_args.push(load_operand_as(builder, a, vars, locals, ty_to_cl(*aty)));
+                call_args.push(load_operand_as(builder, a, vars, locals, ty_to_cl(aty)));
             }
 
             // 5. call_indirect
@@ -2704,7 +2729,7 @@ fn emit_rvalue<M: Module>(
 
 fn mir_operand_ty(operand: &MirOperand, locals: &[MirLocal]) -> TyKind {
     match operand {
-        MirOperand::Local(local) => locals[*local as usize].ty,
+        MirOperand::Local(local) => locals[*local as usize].ty.clone(),
         MirOperand::ConstInt(_) => TyKind::Int64,
         MirOperand::ConstFloat(_) => TyKind::Float64,
         MirOperand::ConstBool(_) => TyKind::Bool,
@@ -2863,6 +2888,24 @@ fn emit_unary(builder: &mut FunctionBuilder, op: UnaryOp, v: Value, _ty: TyKind)
     }
 }
 
+pub(crate) fn arc_cleanup_tag(ty: &TyKind) -> Option<i64> {
+    match ty {
+        TyKind::String => Some(crate::runtime::TAG_STRING),
+        TyKind::Object | TyKind::Class(_) => Some(crate::runtime::TAG_OBJECT),
+        TyKind::List(_) => Some(crate::runtime::TAG_LIST),
+        TyKind::Tuple => Some(crate::runtime::TAG_TUPLE),
+        TyKind::Dict => Some(crate::runtime::TAG_DICT),
+        TyKind::Vector => Some(crate::runtime::TAG_VECTOR),
+        TyKind::Tensor => Some(crate::runtime::TAG_TENSOR),
+        TyKind::Closure => Some(crate::runtime::TAG_CLOSURE),
+        TyKind::Iterator => Some(crate::runtime::TAG_ITERATOR),
+        TyKind::Task => Some(crate::runtime::TAG_TASK),
+        TyKind::PyObject => Some(crate::runtime::TAG_PYOBJECT),
+        TyKind::Nullable(inner) if inner.is_pointer() => arc_cleanup_tag(inner),
+        _ => None,
+    }
+}
+
 /// Emit ARC release calls for locally-created pointer-type variables before function return.
 /// Skips function parameters (first `num_params` locals) — the caller manages those.
 fn emit_arc_cleanup(
@@ -2890,19 +2933,8 @@ fn emit_arc_cleanup(
         if i >= variables.len() {
             break;
         }
-        let tag = match local.ty {
-            TyKind::String => crate::runtime::TAG_STRING,
-            TyKind::Object => crate::runtime::TAG_OBJECT,
-            TyKind::List => crate::runtime::TAG_LIST,
-            TyKind::Tuple => crate::runtime::TAG_TUPLE,
-            TyKind::Dict => crate::runtime::TAG_DICT,
-            TyKind::Vector => crate::runtime::TAG_VECTOR,
-            TyKind::Tensor => crate::runtime::TAG_TENSOR,
-            TyKind::Closure => crate::runtime::TAG_CLOSURE,
-            TyKind::Iterator => crate::runtime::TAG_ITERATOR,
-            TyKind::Task => crate::runtime::TAG_TASK,
-            TyKind::PyObject => crate::runtime::TAG_PYOBJECT,
-            _ => continue,
+        let Some(tag) = arc_cleanup_tag(&local.ty) else {
+            continue;
         };
         let tag_val = builder.ins().iconst(I64, tag);
         let ptr_val = builder.use_var(variables[i]);
@@ -3106,14 +3138,14 @@ mod tests {
         MirFunction {
             name: name.into(),
             sig: MirFuncSig {
-                params: vec![arg_ty, arg_ty],
-                return_ty: ret_ty,
+                params: vec![arg_ty.clone(), arg_ty.clone()],
+                return_ty: ret_ty.clone(),
             },
             locals: vec![
                 MirLocal {
                     id: 0,
                     name: "a".into(),
-                    ty: arg_ty,
+                    ty: arg_ty.clone(),
                 },
                 MirLocal {
                     id: 1,
@@ -3123,7 +3155,7 @@ mod tests {
                 MirLocal {
                     id: 2,
                     name: "out".into(),
-                    ty: ret_ty,
+                    ty: ret_ty.clone(),
                 },
             ],
             blocks: vec![MirBlock {
@@ -3138,6 +3170,40 @@ mod tests {
             is_async_resume: false,
             moved_locals: Default::default(),
         }
+    }
+
+    #[test]
+    fn runtime_signature_and_arc_cleanup_handle_parameterized_and_nominal_types() {
+        let one_arg = [MirOperand::ConstInt(0)];
+        let two_args = [MirOperand::ConstInt(0), MirOperand::ConstInt(0)];
+        assert!(runtime_signature_is(
+            &one_arg,
+            &[TyKind::list_of(TyKind::Int64)],
+            &TyKind::Int64,
+            &[TyKind::untyped_list()],
+            &TyKind::Int64,
+        ));
+        assert!(runtime_signature_is(
+            &two_args,
+            &[TyKind::list_of(TyKind::Class("Point".into())), TyKind::Int64],
+            &TyKind::Int64,
+            &[TyKind::untyped_list(), TyKind::Int64],
+            &TyKind::Int64,
+        ));
+        assert_eq!(
+            arc_cleanup_tag(&TyKind::Class("Point".into())),
+            Some(runtime::TAG_OBJECT)
+        );
+        assert_eq!(
+            arc_cleanup_tag(&TyKind::list_of(TyKind::Float64)),
+            Some(runtime::TAG_LIST)
+        );
+        assert_eq!(
+            arc_cleanup_tag(&TyKind::nullable(TyKind::Class("Point".into()))),
+            Some(runtime::TAG_OBJECT)
+        );
+        assert_eq!(arc_cleanup_tag(&TyKind::nullable(TyKind::Int64)), None);
+        assert_eq!(arc_cleanup_tag(&TyKind::Any), None);
     }
 
     #[test]

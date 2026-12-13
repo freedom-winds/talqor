@@ -118,6 +118,11 @@ pub fn classify_runtime_call(func: &str) -> RuntimeEffect {
         | "talqor_py_to_list"
         | "talqor_py_to_dict" => RuntimeEffect::MayRaise,
 
+        "talqor_list_set"
+        | "talqor_list_set_f64"
+        | "talqor_list_push"
+        | "talqor_list_push_f64" => RuntimeEffect::Impure,
+
         _ if func.starts_with("talqor_io_")
             || func.starts_with("talqor_json_")
             || func.starts_with("talqor_py_")

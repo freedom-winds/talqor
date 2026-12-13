@@ -39,7 +39,7 @@ impl OwnershipSsa {
     pub fn analyze(function: &MidFunction) -> Result<Self, String> {
         let mut analysis = Self::default();
         for value in &function.values {
-            if !is_arc_pointer(value.ty) {
+            if !is_arc_pointer(&value.ty) {
                 continue;
             }
             let state = match value.definition {
@@ -74,7 +74,7 @@ impl OwnershipSsa {
             let mut changed = false;
             for block in &function.blocks {
                 for param in &block.params {
-                    if !is_arc_pointer(param.ty) {
+                    if !is_arc_pointer(&param.ty) {
                         continue;
                     }
                     let joined = param
@@ -291,21 +291,8 @@ fn rvalue_operands(rvalue: &MidRValue) -> Vec<&MidOperand> {
     }
 }
 
-fn is_arc_pointer(ty: TyKind) -> bool {
-    matches!(
-        ty,
-        TyKind::String
-            | TyKind::Object
-            | TyKind::List
-            | TyKind::Tuple
-            | TyKind::Dict
-            | TyKind::Vector
-            | TyKind::Tensor
-            | TyKind::Closure
-            | TyKind::Iterator
-            | TyKind::Task
-            | TyKind::PyObject
-    )
+fn is_arc_pointer(ty: &TyKind) -> bool {
+    ty.is_pointer()
 }
 
 #[cfg(test)]

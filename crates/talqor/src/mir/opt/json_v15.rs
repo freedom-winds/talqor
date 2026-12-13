@@ -134,7 +134,10 @@ fn specialize_function_json_literals(func: &mut MirFunction) -> bool {
                     value: text_def.canonical.len() as i64,
                 },
             );
-        } else if func.locals.get(*text_local as usize).map(|l| l.ty) == Some(TyKind::String)
+        } else if func
+            .locals
+            .get(*text_local as usize)
+            .is_some_and(|l| l.ty == TyKind::String)
             && can_replace_json_text_with_literal(&uses, *text_local)
         {
             rewrites.insert(
@@ -378,7 +381,10 @@ fn sole_string_len_use(
         return None;
     }
     let MirStmt::Assign(dst, rvalue) = func.blocks.get(key.block_idx)?.stmts.get(key.stmt_idx)?;
-    (func.locals.get(*dst as usize).map(|l| l.ty) == Some(TyKind::Int64)
+    (func
+        .locals
+        .get(*dst as usize)
+        .is_some_and(|l| l.ty == TyKind::Int64)
         && is_string_len_call(rvalue))
     .then_some(key)
 }
@@ -475,9 +481,7 @@ fn marker_stmt(next_local: &mut LocalId, extra_locals: &mut Vec<MirLocal>) -> Mi
                 .runtime_name()
                 .to_string(),
             args: vec![MirOperand::ConstInt(1)],
-            arg_types: MirRuntimeIntrinsic::JsonLiteralSpecializationHit
-                .arg_types()
-                .to_vec(),
+            arg_types: MirRuntimeIntrinsic::JsonLiteralSpecializationHit.arg_types(),
             ret_ty: MirRuntimeIntrinsic::JsonLiteralSpecializationHit.ret_ty(),
         },
     )

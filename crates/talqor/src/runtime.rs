@@ -534,6 +534,10 @@ pub extern "C" fn talqor_struct_new(class_id: i64, num_fields: i64) -> i64 {
 #[no_mangle]
 pub extern "C" fn talqor_obj_get(ptr: i64, idx: i64) -> i64 {
     if ptr == 0 {
+        raise_runtime_error("null object dereference");
+        return 0;
+    }
+    if idx < 0 {
         return 0;
     }
     let obj = unsafe { &*(ptr as *const TalqorObject) };
@@ -550,6 +554,10 @@ pub extern "C" fn talqor_obj_get(ptr: i64, idx: i64) -> i64 {
 #[no_mangle]
 pub extern "C" fn talqor_obj_get_f64(ptr: i64, idx: i64) -> f64 {
     if ptr == 0 {
+        raise_runtime_error("null object dereference");
+        return 0.0;
+    }
+    if idx < 0 {
         return 0.0;
     }
     let obj = unsafe { &*(ptr as *const TalqorObject) };
@@ -562,8 +570,30 @@ pub extern "C" fn talqor_obj_get_f64(ptr: i64, idx: i64) -> f64 {
 }
 
 #[no_mangle]
+pub extern "C" fn talqor_obj_get_tag(ptr: i64, idx: i64) -> i64 {
+    if ptr == 0 {
+        raise_runtime_error("null object dereference");
+        return TAG_NONE;
+    }
+    if idx < 0 {
+        return TAG_NONE;
+    }
+    let obj = unsafe { &*(ptr as *const TalqorObject) };
+    let i = idx as usize;
+    if i < obj.field_tags.len() {
+        obj.field_tags[i]
+    } else {
+        TAG_NONE
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn talqor_obj_set(ptr: i64, idx: i64, val: i64) {
     if ptr == 0 {
+        raise_runtime_error("null object dereference");
+        return;
+    }
+    if idx < 0 {
         return;
     }
     let obj = unsafe { &mut *(ptr as *mut TalqorObject) };
@@ -577,18 +607,30 @@ pub extern "C" fn talqor_obj_set(ptr: i64, idx: i64, val: i64) {
 #[no_mangle]
 pub extern "C" fn talqor_obj_set_f64(ptr: i64, idx: i64, val: f64) {
     if ptr == 0 {
+        raise_runtime_error("null object dereference");
+        return;
+    }
+    if idx < 0 {
         return;
     }
     let obj = unsafe { &mut *(ptr as *mut TalqorObject) };
     let i = idx as usize;
     if i < obj.fields.len() {
+        talqor_arc_release(obj.field_tags[i], obj.fields[i]);
         obj.fields[i] = val.to_bits() as i64;
+        if i < obj.field_tags.len() {
+            obj.field_tags[i] = TAG_FLOAT;
+        }
     }
 }
 
 #[no_mangle]
 pub extern "C" fn talqor_obj_set_tag(ptr: i64, idx: i64, tag: i64) {
     if ptr == 0 {
+        raise_runtime_error("null object dereference");
+        return;
+    }
+    if idx < 0 {
         return;
     }
     let obj = unsafe { &mut *(ptr as *mut TalqorObject) };
@@ -785,6 +827,11 @@ pub extern "C" fn talqor_list_set(ptr: i64, idx: i64, tag: i64, data: i64) {
         list.tags[i] = tag;
         list.data[i] = data;
     }
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_list_set_f64(ptr: i64, idx: i64, val: f64) {
+    talqor_list_set(ptr, idx, TAG_FLOAT, val.to_bits() as i64);
 }
 
 #[no_mangle]
@@ -2421,6 +2468,15 @@ pub extern "C" fn talqor_arc_release(tag: i64, ptr: i64) {
             if string.ref_count == IMMORTAL_STRING_REFCOUNT {
                 return;
             }
+            debug_assert!(
+                string.ref_count > 0,
+                "ARC double-release TAG_STRING ptr={:#x} rc={}",
+                ptr,
+                string.ref_count
+            );
+            if string.ref_count <= 0 {
+                return;
+            }
             string.ref_count -= 1;
             if string.ref_count <= 0 {
                 note_arc_deallocation();
@@ -2431,6 +2487,15 @@ pub extern "C" fn talqor_arc_release(tag: i64, ptr: i64) {
         }
         TAG_OBJECT => {
             let obj = unsafe { &mut *(ptr as *mut TalqorObject) };
+            debug_assert!(
+                obj.ref_count > 0,
+                "ARC double-release TAG_OBJECT ptr={:#x} rc={}",
+                ptr,
+                obj.ref_count
+            );
+            if obj.ref_count <= 0 {
+                return;
+            }
             obj.ref_count -= 1;
             if obj.ref_count <= 0 {
                 note_arc_deallocation();
@@ -2443,6 +2508,15 @@ pub extern "C" fn talqor_arc_release(tag: i64, ptr: i64) {
         }
         TAG_LIST => {
             let list = unsafe { &mut *(ptr as *mut TalqorList) };
+            debug_assert!(
+                list.ref_count > 0,
+                "ARC double-release TAG_LIST ptr={:#x} rc={}",
+                ptr,
+                list.ref_count
+            );
+            if list.ref_count <= 0 {
+                return;
+            }
             list.ref_count -= 1;
             if list.ref_count <= 0 {
                 note_arc_deallocation();
@@ -5384,6 +5458,69 @@ mod tests {
         assert_eq!(talqor_vec_get(vec, -1), 9.0);
 
         talqor_arc_release(TAG_VECTOR, vec);
+    }
+
+    #[test]
+    fn list_set_f64_releases_overwritten_arc_slots_and_preserves_exact_f64() {
+        let str_slot = string_ptr("overwritten-string");
+        let obj_slot = talqor_obj_new(1, 1);
+        let list = talqor_list_new();
+
+        talqor_list_push(list, TAG_STRING, str_slot);
+        talqor_list_push(list, TAG_OBJECT, obj_slot);
+        assert_eq!(unsafe { (*(str_slot as *const TalqorString)).ref_count }, 2);
+        assert_eq!(unsafe { (*(obj_slot as *const TalqorObject)).ref_count }, 2);
+
+        let exact_pi = std::f64::consts::PI;
+        let neg_zero = -0.0_f64;
+        talqor_list_set_f64(list, 0, exact_pi);
+        talqor_list_set_f64(list, -1, neg_zero);
+
+        assert_eq!(unsafe { (*(str_slot as *const TalqorString)).ref_count }, 1);
+        assert_eq!(unsafe { (*(obj_slot as *const TalqorObject)).ref_count }, 1);
+        assert_eq!(talqor_list_get_tag(list, 0), TAG_FLOAT);
+        assert_eq!(talqor_list_get_tag(list, 1), TAG_FLOAT);
+        assert_eq!(
+            talqor_list_get_data_f64(list, 0).to_bits(),
+            exact_pi.to_bits()
+        );
+        assert_eq!(
+            talqor_list_get_data_f64(list, 1).to_bits(),
+            neg_zero.to_bits()
+        );
+
+        talqor_arc_release(TAG_STRING, str_slot);
+        talqor_arc_release(TAG_OBJECT, obj_slot);
+        talqor_arc_release(TAG_LIST, list);
+    }
+
+    #[test]
+    fn null_object_pointer_operations_raise_exception_without_ub() {
+        talqor_clear_exception();
+
+        assert_eq!(talqor_obj_get(0, 0), 0);
+        assert_eq!(talqor_has_exception(), 1);
+        talqor_clear_exception();
+
+        assert_eq!(talqor_obj_get_f64(0, 0).to_bits(), 0.0_f64.to_bits());
+        assert_eq!(talqor_has_exception(), 1);
+        talqor_clear_exception();
+
+        assert_eq!(talqor_obj_get_tag(0, 0), TAG_NONE);
+        assert_eq!(talqor_has_exception(), 1);
+        talqor_clear_exception();
+
+        talqor_obj_set(0, 0, 42);
+        assert_eq!(talqor_has_exception(), 1);
+        talqor_clear_exception();
+
+        talqor_obj_set_f64(0, 0, 3.5);
+        assert_eq!(talqor_has_exception(), 1);
+        talqor_clear_exception();
+
+        talqor_obj_set_tag(0, 0, TAG_INT);
+        assert_eq!(talqor_has_exception(), 1);
+        talqor_clear_exception();
     }
 
     #[cfg(feature = "python")]

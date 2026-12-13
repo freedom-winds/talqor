@@ -113,8 +113,15 @@ fn verify_rvalue(
                 ));
             }
             if let Some(intrinsic) = MirRuntimeIntrinsic::from_runtime_name(callee) {
-                if arg_types.as_slice() != intrinsic.arg_types() {
-                    let actual = display_signature(&signature_for_types(arg_types, *ret_ty));
+                let expected_args = intrinsic.arg_types();
+                let expected_ret = intrinsic.ret_ty();
+                let args_match = arg_types.len() == expected_args.len()
+                    && arg_types
+                        .iter()
+                        .zip(expected_args.iter())
+                        .all(|(a, b)| a.same_runtime_rep(b));
+                if !args_match {
+                    let actual = display_signature(&signature_for_types(arg_types, ret_ty));
                     let expected =
                         display_signature(&super::runtime_abi::intrinsic_signature(intrinsic));
                     return Err(format!(
@@ -123,22 +130,22 @@ fn verify_rvalue(
                         block_id,
                         intrinsic.name(),
                         arg_types,
-                        intrinsic.arg_types(),
+                        expected_args,
                         actual,
                         expected
                     ));
                 }
-                if *ret_ty != intrinsic.ret_ty() {
+                if !ret_ty.same_runtime_rep(&expected_ret) {
                     return Err(format!(
                         "MIR verify '{}': block b{} intrinsic {} returns {:?}, expected {:?}",
                         func.name,
                         block_id,
                         intrinsic.name(),
                         ret_ty,
-                        intrinsic.ret_ty()
+                        expected_ret
                     ));
                 }
-                if !signature_matches_intrinsic(intrinsic, arg_types, *ret_ty) {
+                if !signature_matches_intrinsic(intrinsic, arg_types, ret_ty) {
                     return Err(format!(
                         "MIR verify '{}': block b{} intrinsic {} has unstable runtime ABI metadata",
                         func.name,
@@ -146,8 +153,8 @@ fn verify_rvalue(
                         intrinsic.name()
                     ));
                 }
-                for (arg, expected) in args.iter().zip(intrinsic.arg_types().iter()) {
-                    if !operand_has_shape(shapes, arg, *expected) {
+                for (arg, expected) in args.iter().zip(expected_args.iter()) {
+                    if !operand_has_shape(shapes, arg, expected) {
                         return Err(format!(
                             "MIR verify '{}': block b{} intrinsic {} has invalid argument shape for {:?}",
                             func.name,
@@ -298,7 +305,7 @@ mod tests {
                 MirRValue::RuntimeCall {
                     func: intrinsic.runtime_name().to_string(),
                     args: vec![MirOperand::Local(1), MirOperand::ConstInt(0)],
-                    arg_types: intrinsic.arg_types().to_vec(),
+                    arg_types: intrinsic.arg_types(),
                     ret_ty: intrinsic.ret_ty(),
                 },
             )],
@@ -310,6 +317,31 @@ mod tests {
             ty: TyKind::Vector,
         });
         func.locals[0].ty = TyKind::Float64;
+
+        assert_eq!(verify_function(&func), Ok(()));
+    }
+
+    #[test]
+    fn verifier_accepts_parameterized_list_arg_on_list_intrinsic() {
+        let intrinsic = MirRuntimeIntrinsic::ListGetDataFusedI64;
+        let mut func = test_function(vec![MirBlock {
+            id: 0,
+            stmts: vec![MirStmt::Assign(
+                0,
+                MirRValue::RuntimeCall {
+                    func: intrinsic.runtime_name().to_string(),
+                    args: vec![MirOperand::Local(1), MirOperand::ConstInt(0)],
+                    arg_types: vec![TyKind::list_of(TyKind::Int64), TyKind::Int64],
+                    ret_ty: TyKind::Int64,
+                },
+            )],
+            terminator: Some(MirTerminator::ReturnVoid),
+        }]);
+        func.locals.push(MirLocal {
+            id: 1,
+            name: "xs".to_string(),
+            ty: TyKind::list_of(TyKind::Int64),
+        });
 
         assert_eq!(verify_function(&func), Ok(()));
     }

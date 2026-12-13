@@ -182,31 +182,31 @@ impl MirRuntimeIntrinsic {
         }
     }
 
-    pub fn arg_types(self) -> &'static [TyKind] {
+    pub fn arg_types(self) -> Vec<TyKind> {
         match self {
-            Self::ListLenKnown => &[TyKind::List],
-            Self::ListPushReserved => &[TyKind::List, TyKind::Int64, TyKind::Int64],
-            Self::ListIterNextFast => &[TyKind::Iterator],
-            Self::ListGetDataFusedI64 => &[TyKind::List, TyKind::Int64],
-            Self::BufferI64New => &[TyKind::Int64],
-            Self::BufferI64PushUnchecked => &[TyKind::List, TyKind::Int64],
-            Self::BufferI64LoadUnchecked => &[TyKind::List, TyKind::Int64],
-            Self::BufferI64Clear => &[TyKind::List],
-            Self::BufferF64New => &[TyKind::Int64],
-            Self::BufferF64PushUnchecked => &[TyKind::List, TyKind::Float64],
-            Self::BufferF64LoadUnchecked => &[TyKind::List, TyKind::Int64],
-            Self::BufferBoolNew => &[TyKind::Int64],
-            Self::BufferBoolPushUnchecked => &[TyKind::List, TyKind::Bool],
-            Self::BufferBoolLoadUnchecked => &[TyKind::List, TyKind::Int64],
-            Self::ListPipelineFusionHit => &[TyKind::Int64],
-            Self::VectorLenKnown => &[TyKind::Vector],
-            Self::VectorGetUncheckedGuarded => &[TyKind::Vector, TyKind::Int64],
-            Self::VectorLoadUnchecked => &[TyKind::Vector, TyKind::Int64],
-            Self::StringBuilderNew => &[TyKind::Int64],
-            Self::StringBuilderAppendLiteral => &[TyKind::String, TyKind::Int64, TyKind::Int64],
-            Self::StringBuilderAppendValue => &[TyKind::String, TyKind::String],
-            Self::StringBuilderAppendInt => &[TyKind::String, TyKind::Int64],
-            Self::StringBuilderAppendDecoratedInt => &[
+            Self::ListLenKnown => vec![TyKind::untyped_list()],
+            Self::ListPushReserved => vec![TyKind::untyped_list(), TyKind::Int64, TyKind::Int64],
+            Self::ListIterNextFast => vec![TyKind::Iterator],
+            Self::ListGetDataFusedI64 => vec![TyKind::untyped_list(), TyKind::Int64],
+            Self::BufferI64New => vec![TyKind::Int64],
+            Self::BufferI64PushUnchecked => vec![TyKind::untyped_list(), TyKind::Int64],
+            Self::BufferI64LoadUnchecked => vec![TyKind::untyped_list(), TyKind::Int64],
+            Self::BufferI64Clear => vec![TyKind::untyped_list()],
+            Self::BufferF64New => vec![TyKind::Int64],
+            Self::BufferF64PushUnchecked => vec![TyKind::untyped_list(), TyKind::Float64],
+            Self::BufferF64LoadUnchecked => vec![TyKind::untyped_list(), TyKind::Int64],
+            Self::BufferBoolNew => vec![TyKind::Int64],
+            Self::BufferBoolPushUnchecked => vec![TyKind::untyped_list(), TyKind::Bool],
+            Self::BufferBoolLoadUnchecked => vec![TyKind::untyped_list(), TyKind::Int64],
+            Self::ListPipelineFusionHit => vec![TyKind::Int64],
+            Self::VectorLenKnown => vec![TyKind::Vector],
+            Self::VectorGetUncheckedGuarded => vec![TyKind::Vector, TyKind::Int64],
+            Self::VectorLoadUnchecked => vec![TyKind::Vector, TyKind::Int64],
+            Self::StringBuilderNew => vec![TyKind::Int64],
+            Self::StringBuilderAppendLiteral => vec![TyKind::String, TyKind::Int64, TyKind::Int64],
+            Self::StringBuilderAppendValue => vec![TyKind::String, TyKind::String],
+            Self::StringBuilderAppendInt => vec![TyKind::String, TyKind::Int64],
+            Self::StringBuilderAppendDecoratedInt => vec![
                 TyKind::String,
                 TyKind::Int64,
                 TyKind::Int64,
@@ -214,30 +214,30 @@ impl MirRuntimeIntrinsic {
                 TyKind::Int64,
                 TyKind::Int64,
             ],
-            Self::StringBuilderAppendFloat => &[TyKind::String, TyKind::Float64],
-            Self::StringBuilderAppendBool => &[TyKind::String, TyKind::Bool],
-            Self::StringBuilderLen => &[TyKind::String],
-            Self::StringBuilderClear => &[TyKind::String],
-            Self::StringBuilderFinish => &[TyKind::String],
-            Self::TaskElisionHit => &[TyKind::Int64],
-            Self::JsonLiteralSpecializationHit => &[TyKind::Int64],
+            Self::StringBuilderAppendFloat => vec![TyKind::String, TyKind::Float64],
+            Self::StringBuilderAppendBool => vec![TyKind::String, TyKind::Bool],
+            Self::StringBuilderLen => vec![TyKind::String],
+            Self::StringBuilderClear => vec![TyKind::String],
+            Self::StringBuilderFinish => vec![TyKind::String],
+            Self::TaskElisionHit => vec![TyKind::Int64],
+            Self::JsonLiteralSpecializationHit => vec![TyKind::Int64],
         }
     }
 
-    pub const fn ret_ty(self) -> TyKind {
+    pub fn ret_ty(self) -> TyKind {
         match self {
             Self::ListLenKnown => TyKind::Int64,
             Self::ListPushReserved => TyKind::Void,
             Self::ListIterNextFast => TyKind::Int64,
             Self::ListGetDataFusedI64 => TyKind::Int64,
-            Self::BufferI64New => TyKind::List,
+            Self::BufferI64New => TyKind::untyped_list(),
             Self::BufferI64PushUnchecked => TyKind::Void,
             Self::BufferI64LoadUnchecked => TyKind::Int64,
-            Self::BufferI64Clear => TyKind::List,
-            Self::BufferF64New => TyKind::List,
+            Self::BufferI64Clear => TyKind::untyped_list(),
+            Self::BufferF64New => TyKind::untyped_list(),
             Self::BufferF64PushUnchecked => TyKind::Void,
             Self::BufferF64LoadUnchecked => TyKind::Float64,
-            Self::BufferBoolNew => TyKind::List,
+            Self::BufferBoolNew => TyKind::untyped_list(),
             Self::BufferBoolPushUnchecked => TyKind::Void,
             Self::BufferBoolLoadUnchecked => TyKind::Bool,
             Self::ListPipelineFusionHit => TyKind::Int64,
@@ -413,7 +413,7 @@ impl MirPass for RuntimeIntrinsicRecognitionPass {
                     };
                     if intrinsic_args_are_valid(intrinsic, args, &shapes) {
                         *func = intrinsic.runtime_name().to_string();
-                        *arg_types = intrinsic.arg_types().to_vec();
+                        *arg_types = intrinsic.arg_types();
                         *ret_ty = intrinsic.ret_ty();
                         changed = true;
                     }
@@ -447,13 +447,13 @@ fn canonicalize_tagged_len(
         crate::runtime::TAG_VECTOR => MirRuntimeIntrinsic::VectorLenKnown,
         _ => return false,
     };
-    let expected_ty = intrinsic.arg_types()[0];
-    if !operand_has_shape(shapes, value, expected_ty) {
+    let expected_args = intrinsic.arg_types();
+    if !operand_has_shape(shapes, value, &expected_args[0]) {
         return false;
     }
     *func = intrinsic.runtime_name().to_string();
     *args = vec![value.clone()];
-    *arg_types = intrinsic.arg_types().to_vec();
+    *arg_types = expected_args;
     *ret_ty = intrinsic.ret_ty();
     true
 }
@@ -468,7 +468,7 @@ fn intrinsic_args_are_valid(
         && args
             .iter()
             .zip(expected.iter())
-            .all(|(arg, ty)| operand_has_shape(shapes, arg, *ty))
+            .all(|(arg, ty)| operand_has_shape(shapes, arg, ty))
 }
 
 #[cfg(test)]
@@ -496,7 +496,7 @@ mod tests {
             MirRuntimeIntrinsic::VectorGetUncheckedGuarded,
             MirRuntimeIntrinsic::VectorLoadUnchecked,
         ] {
-            assert_eq!(intrinsic.arg_types(), &[TyKind::Vector, TyKind::Int64]);
+            assert_eq!(intrinsic.arg_types(), vec![TyKind::Vector, TyKind::Int64]);
             assert_eq!(intrinsic.ret_ty(), TyKind::Float64);
             assert_eq!(intrinsic.effect(), RuntimeEffect::ReadOnly);
         }
@@ -525,7 +525,7 @@ mod tests {
                         MirRValue::RuntimeCall {
                             func: marker.runtime_name().to_string(),
                             args: vec![MirOperand::ConstInt(0)],
-                            arg_types: marker.arg_types().to_vec(),
+                            arg_types: marker.arg_types(),
                             ret_ty: marker.ret_ty(),
                         },
                     )],

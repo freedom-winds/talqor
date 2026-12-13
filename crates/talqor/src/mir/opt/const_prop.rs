@@ -39,6 +39,8 @@ type ValueEnv = HashMap<LocalId, KnownValue>;
 
 fn propagate_function(func: &mut MirFunction) -> bool {
     let mut changed = false;
+    let locals = &func.locals;
+    let moved_locals = &func.moved_locals;
 
     for block in &mut func.blocks {
         let mut env = ValueEnv::new();
@@ -53,7 +55,7 @@ fn propagate_function(func: &mut MirFunction) -> bool {
                     }
 
                     kill_local_and_dependents(&mut env, *dst);
-                    record_known_value(&mut env, *dst, &rewritten);
+                    record_known_value(&mut env, *dst, &rewritten, locals, moved_locals);
                 }
             }
         }
@@ -76,16 +78,18 @@ fn rewrite_rvalue(rvalue: &MirRValue, env: &ValueEnv) -> MirRValue {
         MirRValue::BinaryOp(op, left, right, ty) => {
             let left = rewrite_operand(left, env);
             let right = rewrite_operand(right, env);
-            fold_binary(*op, &left, &right).unwrap_or(MirRValue::BinaryOp(*op, left, right, *ty))
+            fold_binary(*op, &left, &right)
+                .unwrap_or_else(|| MirRValue::BinaryOp(*op, left, right, ty.clone()))
         }
         MirRValue::UnaryOp(op, operand, ty) => {
             let operand = rewrite_operand(operand, env);
-            fold_unary(*op, &operand).unwrap_or(MirRValue::UnaryOp(*op, operand, *ty))
+            fold_unary(*op, &operand)
+                .unwrap_or_else(|| MirRValue::UnaryOp(*op, operand, ty.clone()))
         }
         MirRValue::Call { func, args, ret_ty } => MirRValue::Call {
             func: func.clone(),
             args: rewrite_operands(args, env),
-            ret_ty: *ret_ty,
+            ret_ty: ret_ty.clone(),
         },
         MirRValue::RuntimeCall {
             func,
@@ -94,11 +98,11 @@ fn rewrite_rvalue(rvalue: &MirRValue, env: &ValueEnv) -> MirRValue {
             ret_ty,
         } => {
             let args = rewrite_operands(args, env);
-            try_fold_pure_runtime_call(func, &args).unwrap_or(MirRValue::RuntimeCall {
+            try_fold_pure_runtime_call(func, &args).unwrap_or_else(|| MirRValue::RuntimeCall {
                 func: func.clone(),
                 args,
                 arg_types: arg_types.clone(),
-                ret_ty: *ret_ty,
+                ret_ty: ret_ty.clone(),
             })
         }
         MirRValue::FuncAddr(name) => MirRValue::FuncAddr(name.clone()),
@@ -111,7 +115,7 @@ fn rewrite_rvalue(rvalue: &MirRValue, env: &ValueEnv) -> MirRValue {
             closure: rewrite_operand(closure, env),
             args: rewrite_operands(args, env),
             arg_types: arg_types.clone(),
-            ret_ty: *ret_ty,
+            ret_ty: ret_ty.clone(),
         },
         MirRValue::PrintInt(op) => MirRValue::PrintInt(rewrite_operand(op, env)),
         MirRValue::PrintFloat(op) => MirRValue::PrintFloat(rewrite_operand(op, env)),
@@ -232,12 +236,30 @@ fn depends_on(candidate: LocalId, changed: LocalId, env: &ValueEnv) -> bool {
     false
 }
 
-fn record_known_value(env: &mut ValueEnv, dst: LocalId, rvalue: &MirRValue) {
+fn record_known_value(
+    env: &mut ValueEnv,
+    dst: LocalId,
+    rvalue: &MirRValue,
+    locals: &[crate::mir::MirLocal],
+    moved_locals: &HashSet<LocalId>,
+) {
     let value = match rvalue {
         MirRValue::Use(MirOperand::ConstInt(value)) => Some(KnownValue::ConstInt(*value)),
         MirRValue::Use(MirOperand::ConstFloat(value)) => Some(KnownValue::ConstFloat(*value)),
         MirRValue::Use(MirOperand::ConstBool(value)) => Some(KnownValue::ConstBool(*value)),
-        MirRValue::Use(MirOperand::Local(src)) if *src != dst => Some(KnownValue::Copy(*src)),
+        MirRValue::Use(MirOperand::Local(src)) if *src != dst => {
+            let involves_arc_ptr = locals
+                .get(dst as usize)
+                .is_some_and(|l| crate::codegen::arc_cleanup_tag(&l.ty).is_some())
+                || locals
+                    .get(*src as usize)
+                    .is_some_and(|l| crate::codegen::arc_cleanup_tag(&l.ty).is_some());
+            if involves_arc_ptr && moved_locals.contains(src) != moved_locals.contains(&dst) {
+                None
+            } else {
+                Some(KnownValue::Copy(*src))
+            }
+        }
         _ => None,
     };
 

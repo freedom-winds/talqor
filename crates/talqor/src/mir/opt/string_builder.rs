@@ -403,7 +403,7 @@ fn should_lower(func: &MirFunction, shapes: &ShapeAnalysis, pieces: &[StringPiec
     pieces.iter().all(|piece| match piece {
         StringPiece::Literal(_) => true,
         StringPiece::StringValue(operand) => {
-            operand_is_string(func, operand) && operand_has_shape(shapes, operand, TyKind::String)
+            operand_is_string(func, operand) && operand_has_shape(shapes, operand, &TyKind::String)
         }
         StringPiece::IntValue(operand) => operand_ty(func, operand) == Some(TyKind::Int64),
         StringPiece::FloatValue(operand) => operand_ty(func, operand) == Some(TyKind::Float64),
@@ -466,7 +466,7 @@ fn intrinsic_call(intrinsic: MirRuntimeIntrinsic, args: Vec<MirOperand>) -> MirR
     MirRValue::RuntimeCall {
         func: intrinsic.runtime_name().to_string(),
         args,
-        arg_types: intrinsic.arg_types().to_vec(),
+        arg_types: intrinsic.arg_types(),
         ret_ty: intrinsic.ret_ty(),
     }
 }
@@ -913,7 +913,7 @@ fn loop_piece_is_supported(
     match piece {
         StringPiece::Literal(_) => true,
         StringPiece::StringValue(operand) => {
-            operand_is_string(func, operand) && operand_has_shape(shapes, operand, TyKind::String)
+            operand_is_string(func, operand) && operand_has_shape(shapes, operand, &TyKind::String)
         }
         StringPiece::IntValue(operand) => operand_ty(func, operand) == Some(TyKind::Int64),
         StringPiece::FloatValue(operand) => operand_ty(func, operand) == Some(TyKind::Float64),
@@ -959,8 +959,8 @@ fn loop_builder_shapes_are_valid(
                     } = rvalue
                     {
                         if let Some(intrinsic) = MirRuntimeIntrinsic::from_runtime_name(callee) {
-                            for (arg, expected) in args.iter().zip(intrinsic.arg_types().iter()) {
-                                if !operand_has_shape(&shapes, arg, *expected) {
+                            for (arg, expected) in args.iter().zip(intrinsic.arg_types()) {
+                                if !operand_has_shape(&shapes, arg, &expected) {
                                     return false;
                                 }
                             }
@@ -971,7 +971,7 @@ fn loop_builder_shapes_are_valid(
                 continue;
             }
             if len_sites.contains(&site) || clear_sites.contains_key(&site) {
-                if !operand_has_shape(&shapes, &builder_op, TyKind::String) {
+                if !operand_has_shape(&shapes, &builder_op, &TyKind::String) {
                     return false;
                 }
                 continue;
@@ -992,7 +992,7 @@ fn loop_builder_shapes_are_valid(
                 let mut shapes = initial_shape_analysis(&probe_func);
                 for (idx, stmt) in func.blocks[exit_block as usize].stmts.iter().enumerate() {
                     if exit_len_sites.contains(&idx) {
-                        if !operand_has_shape(&shapes, &builder_op, TyKind::String) {
+                        if !operand_has_shape(&shapes, &builder_op, &TyKind::String) {
                             return false;
                         }
                     } else {

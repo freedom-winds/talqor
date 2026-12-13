@@ -296,7 +296,7 @@ pub fn analyze_induction_variables(
             induction_vars.push(InductionVariableInfo {
                 loop_header: loop_info.header,
                 local,
-                ty: func.locals[local as usize].ty,
+                ty: func.locals[local as usize].ty.clone(),
                 update_block: update_site.0,
                 update_stmt_idx: update_site.1,
                 update_value_locals: value_locals,
@@ -358,7 +358,7 @@ pub fn analyze_scalar_eligibility(func: &MirFunction) -> ScalarEligibility {
     let eligible_locals = func
         .locals
         .iter()
-        .filter(|local| is_scalar_ty(local.ty))
+        .filter(|local| is_scalar_ty(&local.ty))
         .map(|local| local.id)
         .collect::<HashSet<_>>();
 
@@ -400,7 +400,7 @@ fn has_fragile_control_path(func: &MirFunction) -> bool {
     })
 }
 
-fn is_scalar_ty(ty: TyKind) -> bool {
+fn is_scalar_ty(ty: &TyKind) -> bool {
     matches!(ty, TyKind::Int64 | TyKind::Float64 | TyKind::Bool)
 }
 

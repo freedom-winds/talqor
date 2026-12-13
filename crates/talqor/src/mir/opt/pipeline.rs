@@ -1123,7 +1123,7 @@ mod tests {
                         MirRValue::RuntimeCall {
                             func: marker.runtime_name().to_string(),
                             args: vec![MirOperand::ConstInt(0)],
-                            arg_types: marker.arg_types().to_vec(),
+                            arg_types: marker.arg_types(),
                             ret_ty: marker.ret_ty(),
                         },
                     )],
@@ -1208,7 +1208,7 @@ mod tests {
                             MirRValue::RuntimeCall {
                                 func: marker.runtime_name().to_string(),
                                 args: vec![MirOperand::ConstInt(0)],
-                                arg_types: marker.arg_types().to_vec(),
+                                arg_types: marker.arg_types(),
                                 ret_ty: marker.ret_ty(),
                             },
                         ),

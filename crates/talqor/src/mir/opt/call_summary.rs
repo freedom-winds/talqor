@@ -442,7 +442,7 @@ fn return_facts(
             escapes_args: ArgSet::unknown(),
         };
     };
-    if !local_has_type(function, *local_id, function.sig.return_ty) {
+    if !local_has_type(function, *local_id, &function.sig.return_ty) {
         return ReturnFacts {
             alias: ReturnAlias::unknown(),
             fresh: false,
@@ -500,9 +500,9 @@ fn last_assignment<'a>(
     })
 }
 
-fn local_has_type(function: &MirFunction, local_id: LocalId, expected: TyKind) -> bool {
+fn local_has_type(function: &MirFunction, local_id: LocalId, expected: &TyKind) -> bool {
     let mut matching = function.locals.iter().filter(|local| local.id == local_id);
-    matches!(matching.next(), Some(local) if local.ty == expected) && matching.next().is_none()
+    matches!(matching.next(), Some(local) if &local.ty == expected) && matching.next().is_none()
 }
 
 fn local_is_assigned(function: &MirFunction, local_id: LocalId) -> bool {
@@ -602,7 +602,7 @@ fn validated_parameter_locals(function: &MirFunction) -> Option<Vec<LocalId>> {
     for (index, parameter_ty) in function.sig.params.iter().enumerate() {
         let local = function.locals.get(index)?;
         let expected_id = index as LocalId;
-        if local.id != expected_id || local.ty != *parameter_ty {
+        if local.id != expected_id || &local.ty != parameter_ty {
             return None;
         }
         parameter_locals.push(local.id);
@@ -667,7 +667,7 @@ fn classify_string_builder_runtime(
 fn is_zero_arg_allocation_constructor(func: &str, args: &[MirOperand], ret_ty: &TyKind) -> bool {
     args.is_empty()
         && match func {
-            "talqor_list_new" => *ret_ty == TyKind::List,
+            "talqor_list_new" => ret_ty.is_list(),
             "talqor_dict_new" => *ret_ty == TyKind::Dict,
             "talqor_vec_new" => *ret_ty == TyKind::Vector,
             _ => false,
@@ -866,15 +866,15 @@ mod tests {
         let function = function(
             "new_list",
             vec![],
-            TyKind::List,
-            vec![local(0, "result", TyKind::List)],
+            TyKind::untyped_list(),
+            vec![local(0, "result", TyKind::untyped_list())],
             vec![MirStmt::Assign(
                 0,
                 MirRValue::RuntimeCall {
                     func: "talqor_list_new".to_string(),
                     args: vec![],
                     arg_types: vec![],
-                    ret_ty: TyKind::List,
+                    ret_ty: TyKind::untyped_list(),
                 },
             )],
             MirTerminator::Return(MirOperand::Local(0)),
@@ -892,8 +892,8 @@ mod tests {
         let function = function(
             "wrong_type",
             vec![],
-            TyKind::List,
-            vec![local(0, "result", TyKind::List)],
+            TyKind::untyped_list(),
+            vec![local(0, "result", TyKind::untyped_list())],
             vec![MirStmt::Assign(
                 0,
                 MirRValue::RuntimeCall {
@@ -1107,7 +1107,7 @@ mod tests {
         let function = function(
             "mismatched_return_local",
             vec![],
-            TyKind::List,
+            TyKind::untyped_list(),
             vec![local(0, "result", TyKind::Int64)],
             vec![MirStmt::Assign(
                 0,
@@ -1115,7 +1115,7 @@ mod tests {
                     func: "talqor_list_new".to_string(),
                     args: vec![],
                     arg_types: vec![],
-                    ret_ty: TyKind::List,
+                    ret_ty: TyKind::untyped_list(),
                 },
             )],
             MirTerminator::Return(MirOperand::Local(0)),
@@ -1201,10 +1201,10 @@ mod tests {
     fn list_get_data_records_reads_and_retains() {
         let function = function(
             "get_data",
-            vec![TyKind::List, TyKind::Int64],
+            vec![TyKind::untyped_list(), TyKind::Int64],
             TyKind::Void,
             vec![
-                local(0, "list", TyKind::List),
+                local(0, "list", TyKind::untyped_list()),
                 local(1, "index", TyKind::Int64),
                 local(2, "value", TyKind::String),
             ],
@@ -1213,7 +1213,7 @@ mod tests {
                 MirRValue::RuntimeCall {
                     func: "talqor_list_get_data".to_string(),
                     args: vec![MirOperand::Local(0), MirOperand::Local(1)],
-                    arg_types: vec![TyKind::List, TyKind::Int64],
+                    arg_types: vec![TyKind::untyped_list(), TyKind::Int64],
                     ret_ty: TyKind::String,
                 },
             )],
@@ -1231,15 +1231,15 @@ mod tests {
         let function = function(
             "with_capacity",
             vec![],
-            TyKind::List,
-            vec![local(0, "result", TyKind::List)],
+            TyKind::untyped_list(),
+            vec![local(0, "result", TyKind::untyped_list())],
             vec![MirStmt::Assign(
                 0,
                 MirRValue::RuntimeCall {
                     func: "talqor_list_with_capacity".to_string(),
                     args: vec![MirOperand::ConstInt(8)],
                     arg_types: vec![TyKind::Int64],
-                    ret_ty: TyKind::List,
+                    ret_ty: TyKind::untyped_list(),
                 },
             )],
             MirTerminator::Return(MirOperand::Local(0)),
