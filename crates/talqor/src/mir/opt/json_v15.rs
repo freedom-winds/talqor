@@ -2,10 +2,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::hir::TyKind;
 use crate::mir::{
-    LocalId, MirFunction, MirLocal, MirModule, MirOperand, MirRValue, MirStmt, MirTerminator,
+    BlockId, LocalId, MirFunction, MirLocal, MirModule, MirOperand, MirRValue, MirStmt,
+    MirTerminator,
 };
 use crate::runtime;
 
+use super::analysis::{analyze_control_flow, DominatorTree};
 use super::intrinsic::MirRuntimeIntrinsic;
 use super::pass::{MirPass, OptLevel, PassContext, PassResult};
 
@@ -86,6 +88,9 @@ fn specialize_function_json_literals(func: &mut MirFunction) -> bool {
     }
 
     let uses = collect_uses(func);
+    let cfg = analyze_control_flow(func);
+    let dom = DominatorTree::compute(func, &cfg);
+    let reachable: BTreeSet<BlockId> = dom.preorder.iter().copied().collect();
     let mut rewrites = BTreeMap::<StmtKey, RewriteKind>::new();
 
     for (text_local, text_def) in &json_texts {
@@ -111,8 +116,17 @@ fn specialize_function_json_literals(func: &mut MirFunction) -> bool {
         {
             continue;
         }
+        // Require `source_object` to have no other uses (preventing dict
+        // mutations, escaping calls/closures, or aliasing copies before dumps).
+        if sole_runtime_arg_use(&uses, text_def.source_object, "talqor_json_dumps_dict", 0)
+            != Some(text_def_key)
+        {
+            continue;
+        }
 
-        if let Some(len_key) = sole_string_len_use(func, &uses, *text_local) {
+        if let Some(len_key) =
+            sole_string_len_use(func, &dom, &reachable, &uses, *text_local, text_def_key)
+        {
             rewrites.insert(text_def_key, RewriteKind::JsonTextPlaceholder);
             rewrites.insert(
                 len_key,
@@ -120,7 +134,9 @@ fn specialize_function_json_literals(func: &mut MirFunction) -> bool {
                     value: text_def.canonical.len() as i64,
                 },
             );
-        } else if can_replace_json_text_with_literal(&uses, *text_local) {
+        } else if func.locals.get(*text_local as usize).map(|l| l.ty) == Some(TyKind::String)
+            && can_replace_json_text_with_literal(&uses, *text_local)
+        {
             rewrites.insert(
                 text_def_key,
                 RewriteKind::JsonTextLiteral {
@@ -131,11 +147,7 @@ fn specialize_function_json_literals(func: &mut MirFunction) -> bool {
             continue;
         }
 
-        if sole_runtime_arg_use(&uses, text_def.source_object, "talqor_json_dumps_dict", 0)
-            .is_some()
-        {
-            rewrites.insert(object_key, RewriteKind::JsonObjectPlaceholder);
-        }
+        rewrites.insert(object_key, RewriteKind::JsonObjectPlaceholder);
     }
 
     if rewrites.is_empty() {
@@ -266,7 +278,13 @@ fn collect_rvalue_uses(
         MirRValue::UnaryOp(_, operand, _) => {
             collect_operand_use(operand, key, UseKind::Other, uses);
         }
-        MirRValue::Call { args, .. } | MirRValue::ClosureCall { args, .. } => {
+        MirRValue::Call { args, .. } => {
+            for arg in args {
+                collect_operand_use(arg, key, UseKind::Other, uses);
+            }
+        }
+        MirRValue::ClosureCall { closure, args, .. } => {
+            collect_operand_use(closure, key, UseKind::Other, uses);
             for arg in args {
                 collect_operand_use(arg, key, UseKind::Other, uses);
             }
@@ -309,6 +327,9 @@ fn collect_operand_use(
 }
 
 fn unique_definition_key(func: &MirFunction, local: LocalId) -> Option<StmtKey> {
+    if (local as usize) < func.sig.params.len() {
+        return None;
+    }
     let mut found = None;
     for (block_idx, block) in func.blocks.iter().enumerate() {
         for (stmt_idx, MirStmt::Assign(dst, _)) in block.stmts.iter().enumerate() {
@@ -326,13 +347,40 @@ fn unique_definition_key(func: &MirFunction, local: LocalId) -> Option<StmtKey> 
     found
 }
 
+fn strictly_dominates(
+    dom: &DominatorTree,
+    reachable: &BTreeSet<BlockId>,
+    def_key: StmtKey,
+    use_key: StmtKey,
+) -> bool {
+    let def_block = def_key.block_idx as BlockId;
+    let use_block = use_key.block_idx as BlockId;
+    if !reachable.contains(&def_block) || !reachable.contains(&use_block) {
+        return false;
+    }
+    if def_key.block_idx == use_key.block_idx {
+        def_key.stmt_idx < use_key.stmt_idx
+    } else {
+        dom.dominates(def_block, use_block)
+    }
+}
+
 fn sole_string_len_use(
     func: &MirFunction,
+    dom: &DominatorTree,
+    reachable: &BTreeSet<BlockId>,
     uses: &BTreeMap<LocalId, Vec<UseSite>>,
     local: LocalId,
+    text_def_key: StmtKey,
 ) -> Option<StmtKey> {
     let key = sole_runtime_arg_use(uses, local, "talqor_len", 1)?;
-    is_string_len_call(stmt_rvalue_at(func, key)?).then_some(key)
+    if !strictly_dominates(dom, reachable, text_def_key, key) {
+        return None;
+    }
+    let MirStmt::Assign(dst, rvalue) = func.blocks.get(key.block_idx)?.stmts.get(key.stmt_idx)?;
+    (func.locals.get(*dst as usize).map(|l| l.ty) == Some(TyKind::Int64)
+        && is_string_len_call(rvalue))
+    .then_some(key)
 }
 
 fn sole_runtime_arg_use(
@@ -366,13 +414,7 @@ fn can_replace_json_text_with_literal(
 }
 
 fn apply_rewrites(func: &mut MirFunction, rewrites: BTreeMap<StmtKey, RewriteKind>) -> bool {
-    let mut next_local = func
-        .locals
-        .iter()
-        .map(|local| local.id)
-        .max()
-        .unwrap_or(0)
-        .saturating_add(1);
+    let mut next_local = func.locals.len() as LocalId;
     let mut extra_locals = Vec::new();
     let hit_sites: BTreeSet<StmtKey> = rewrites
         .iter()
@@ -397,11 +439,6 @@ fn apply_rewrites(func: &mut MirFunction, rewrites: BTreeMap<StmtKey, RewriteKin
 
             match rewrites.get(&key) {
                 Some(RewriteKind::JsonObjectPlaceholder | RewriteKind::JsonTextPlaceholder) => {
-                    let MirStmt::Assign(dst, _) = stmt;
-                    rewritten.push(MirStmt::Assign(
-                        dst,
-                        MirRValue::Use(MirOperand::ConstInt(0)),
-                    ));
                     changed = true;
                 }
                 Some(RewriteKind::JsonTextLiteral { canonical }) => {
@@ -478,11 +515,6 @@ fn is_string_len_call(rvalue: &MirRValue) -> bool {
             if func == "talqor_len"
                 && matches!(args.as_slice(), [MirOperand::ConstInt(tag), MirOperand::Local(_)] if *tag == runtime::TAG_STRING)
     )
-}
-
-fn stmt_rvalue_at(func: &MirFunction, key: StmtKey) -> Option<&MirRValue> {
-    let MirStmt::Assign(_, rvalue) = func.blocks.get(key.block_idx)?.stmts.get(key.stmt_idx)?;
-    Some(rvalue)
 }
 
 #[cfg(test)]
@@ -653,5 +685,211 @@ mod tests {
             &stmts[1],
             MirStmt::Assign(3, MirRValue::Use(MirOperand::ConstInt(13)))
         ));
+    }
+
+    #[test]
+    fn json_literal_specialization_rejects_mutated_dict_before_dumps() {
+        let mut module = module_with_json_len_chain();
+        let func = &mut module.functions[0];
+        func.locals.push(MirLocal {
+            id: 4,
+            name: "key".to_string(),
+            ty: TyKind::String,
+        });
+        func.locals.push(MirLocal {
+            id: 5,
+            name: "dummy".to_string(),
+            ty: TyKind::Int64,
+        });
+        func.blocks[0].stmts.insert(
+            2,
+            MirStmt::Assign(4, MirRValue::StringLit("c".to_string())),
+        );
+        func.blocks[0].stmts.insert(
+            3,
+            MirStmt::Assign(
+                5,
+                MirRValue::RuntimeCall {
+                    func: "talqor_dict_set".to_string(),
+                    args: vec![
+                        MirOperand::Local(1),
+                        MirOperand::Local(4),
+                        MirOperand::ConstInt(runtime::TAG_INT),
+                        MirOperand::ConstInt(3),
+                    ],
+                    arg_types: vec![TyKind::Dict, TyKind::String, TyKind::Int64, TyKind::Int64],
+                    ret_ty: TyKind::Void,
+                },
+            ),
+        );
+
+        let mut ctx = PassContext::new(OptLevel::O2);
+        let result = JsonLiteralSpecializationPass.run(&mut module, &mut ctx);
+        assert!(!result.changed);
+        assert!(module.functions[0].blocks[0].stmts.iter().any(|stmt| {
+            matches!(
+                stmt,
+                MirStmt::Assign(_, MirRValue::RuntimeCall { func, .. })
+                    if func == "talqor_json_dumps_dict"
+            )
+        }));
+    }
+
+    #[test]
+    fn json_literal_specialization_rejects_closure_callee_use_and_nondominated_len() {
+        let mut closure_module = module_with_json_len_chain();
+        {
+            let func = &mut closure_module.functions[0];
+            func.locals.push(MirLocal {
+                id: 4,
+                name: "call_out".to_string(),
+                ty: TyKind::Int64,
+            });
+            func.blocks[0].stmts.insert(
+                2,
+                MirStmt::Assign(
+                    4,
+                    MirRValue::ClosureCall {
+                        closure: MirOperand::Local(1),
+                        args: vec![],
+                        arg_types: vec![],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+            );
+        }
+        let mut ctx = PassContext::new(OptLevel::O2);
+        assert!(!JsonLiteralSpecializationPass.run(&mut closure_module, &mut ctx).changed);
+
+        // Non-dominated `talqor_len`: `len(text)` executes on the `else` branch
+        // while `text = dumps_dict(obj)` only runs on the `then` branch.
+        let mut nondom = MirModule {
+            functions: vec![MirFunction {
+                name: "__talqor_main".to_string(),
+                sig: MirFuncSig {
+                    params: vec![TyKind::Bool],
+                    return_ty: TyKind::Int64,
+                },
+                locals: vec![
+                    MirLocal {
+                        id: 0,
+                        name: "cond".to_string(),
+                        ty: TyKind::Bool,
+                    },
+                    MirLocal {
+                        id: 1,
+                        name: "literal".to_string(),
+                        ty: TyKind::String,
+                    },
+                    MirLocal {
+                        id: 2,
+                        name: "obj".to_string(),
+                        ty: TyKind::Dict,
+                    },
+                    MirLocal {
+                        id: 3,
+                        name: "text".to_string(),
+                        ty: TyKind::String,
+                    },
+                    MirLocal {
+                        id: 4,
+                        name: "len".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                ],
+                blocks: vec![
+                    MirBlock {
+                        id: 0,
+                        stmts: vec![],
+                        terminator: Some(MirTerminator::Branch {
+                            cond: MirOperand::Local(0),
+                            then_block: 1,
+                            else_block: 2,
+                        }),
+                    },
+                    MirBlock {
+                        id: 1,
+                        stmts: vec![
+                            MirStmt::Assign(
+                                1,
+                                MirRValue::StringLit("{\"a\":1,\"b\":2}".to_string()),
+                            ),
+                            MirStmt::Assign(
+                                2,
+                                MirRValue::RuntimeCall {
+                                    func: "talqor_json_loads_object".to_string(),
+                                    args: vec![MirOperand::Local(1)],
+                                    arg_types: vec![TyKind::String],
+                                    ret_ty: TyKind::Dict,
+                                },
+                            ),
+                            MirStmt::Assign(
+                                3,
+                                MirRValue::RuntimeCall {
+                                    func: "talqor_json_dumps_dict".to_string(),
+                                    args: vec![MirOperand::Local(2)],
+                                    arg_types: vec![TyKind::Dict],
+                                    ret_ty: TyKind::String,
+                                },
+                            ),
+                        ],
+                        terminator: Some(MirTerminator::Goto(2)),
+                    },
+                    MirBlock {
+                        id: 2,
+                        stmts: vec![MirStmt::Assign(
+                            4,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_len".to_string(),
+                                args: vec![
+                                    MirOperand::ConstInt(runtime::TAG_STRING),
+                                    MirOperand::Local(3),
+                                ],
+                                arg_types: vec![TyKind::Int64, TyKind::String],
+                                ret_ty: TyKind::Int64,
+                            },
+                        )],
+                        terminator: Some(MirTerminator::Return(MirOperand::Local(4))),
+                    },
+                ],
+                is_closure_body: false,
+                is_async_resume: false,
+                moved_locals: HashSet::new(),
+            }],
+            externs: Vec::new(),
+        };
+        let _ = JsonLiteralSpecializationPass.run(&mut nondom, &mut ctx);
+        // Block 2's `talqor_len` is NOT dominated by Block 1's `text_def_key`,
+        // so it must NEVER be folded to `ConstInt(13)` (and `text` in Block 1
+        // must not become a `ConstInt(0)` placeholder).
+        assert!(nondom.functions[0].blocks[2].stmts.iter().any(|stmt| {
+            matches!(
+                stmt,
+                MirStmt::Assign(4, MirRValue::RuntimeCall { func, .. }) if func == "talqor_len"
+            )
+        }));
+        assert!(!nondom.functions[0].blocks[1].stmts.iter().any(|stmt| {
+            matches!(
+                stmt,
+                MirStmt::Assign(3, MirRValue::Use(MirOperand::ConstInt(0)))
+            )
+        }));
+    }
+
+    #[test]
+    fn json_literal_specialization_omits_typed_placeholders_and_passes_mid_verifier() {
+        let mut module = module_with_json_len_chain();
+        let mut ctx = PassContext::new(OptLevel::O2);
+        assert!(JsonLiteralSpecializationPass.run(&mut module, &mut ctx).changed);
+
+        // Must pass MidMIR and LowMIR verification immediately without DCE
+        // (zero `Dict <- Int64` or `String <- Int64` placeholder `Use(ConstInt(0))`).
+        let mid = crate::mir::mid::MidFunction::from_mir(&module.functions[0])
+            .expect("MidMIR lowering must succeed immediately after json_v15");
+        mid.verify()
+            .expect("MidMIR verification must succeed immediately after json_v15");
+        let low =
+            crate::mir::low::LowFunction::from_mid(&mid).expect("LowMIR lowering must succeed");
+        low.verify().expect("LowMIR verification must succeed");
     }
 }

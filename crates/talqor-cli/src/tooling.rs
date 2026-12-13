@@ -170,6 +170,9 @@ pub fn line_col_to_offset(source: &str, line: u32, col: u32) -> u32 {
     let mut current_col = 0u32;
 
     for (idx, ch) in source.char_indices() {
+        if idx == 0 && ch == '\u{FEFF}' {
+            continue;
+        }
         if current_line == line && current_col == col {
             return idx as u32;
         }
@@ -280,4 +283,30 @@ fn percent_decode(text: &str) -> String {
         index += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn line_col_to_offset_skips_leading_utf8_bom() {
+        let plain = "let alpha = 1;\nlet beta = alpha;";
+        assert_eq!(line_col_to_offset(plain, 0, 0), 0);
+        assert_eq!(line_col_to_offset(plain, 0, 4), 4);
+        assert_eq!(line_col_to_offset(plain, 1, 4), 19);
+
+        let with_bom = "\u{FEFF}let alpha = 1;\nlet beta = alpha;";
+        assert_eq!(line_col_to_offset(with_bom, 0, 0), 3);
+        assert_eq!(line_col_to_offset(with_bom, 0, 4), 7);
+        assert_eq!(line_col_to_offset(with_bom, 1, 4), 22);
+        assert_eq!(
+            find_identifier_at(with_bom, line_col_to_offset(with_bom, 0, 4)),
+            Some(("alpha".to_string(), Span::new(7, 12)))
+        );
+        assert_eq!(
+            find_identifier_at(with_bom, line_col_to_offset(with_bom, 1, 4)),
+            Some(("beta".to_string(), Span::new(22, 26)))
+        );
+    }
 }

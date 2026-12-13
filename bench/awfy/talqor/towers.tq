@@ -1,0 +1,165 @@
+// Official AWFY Talqor Towers benchmark (13 disks, checksum = 8191).
+
+def class TowersDisk {
+    let size: Number.int64;
+    let next: TowersDisk;
+    let is_nil: Const.bool;
+
+    def func _init(size: Number.int64, nil_flag: Const.bool) {
+        self.size = size;
+        self.is_nil = nil_flag;
+    }
+
+    @static
+    def func nil_disk() -> TowersDisk {
+        return new TowersDisk(0 - 1, true);
+    }
+
+    @static
+    def func cast(d: TowersDisk) -> TowersDisk {
+        return d;
+    }
+
+    def func set_next(nxt: TowersDisk) {
+        self.next = nxt;
+    }
+}
+
+def class Towers {
+    let nil: TowersDisk;
+    let p0: TowersDisk;
+    let p1: TowersDisk;
+    let p2: TowersDisk;
+    let moves_done: Number.int64;
+
+    def func _init() {
+        let nil0 = TowersDisk.nil_disk();
+        self.nil = nil0;
+        self.p0 = nil0;
+        self.p1 = nil0;
+        self.p2 = nil0;
+        self.moves_done = 0;
+    }
+
+    def func get_pile(pile: Number.int64) -> TowersDisk {
+        if (pile == 0) {
+            return self.p0;
+        }
+        if (pile == 1) {
+            return self.p1;
+        }
+        return self.p2;
+    }
+
+    def func set_pile(pile: Number.int64, disk: TowersDisk) {
+        if (pile == 0) {
+            self.p0 = disk;
+        } elif (pile == 1) {
+            self.p1 = disk;
+        } else {
+            self.p2 = disk;
+        }
+    }
+
+    def func push_disk(raw_disk: TowersDisk, pile: Number.int64) {
+        let disk = TowersDisk.cast(raw_disk);
+        let top = TowersDisk.cast(self.get_pile(pile));
+        if ((not top.is_nil) && (disk.size >= top.size)) {
+            giveup "Cannot put a big disk on a smaller one";
+        }
+        disk.set_next(top);
+        self.set_pile(pile, disk);
+    }
+
+    def func pop_disk_from(pile: Number.int64) -> TowersDisk {
+        let top = TowersDisk.cast(self.get_pile(pile));
+        if (top.is_nil) {
+            giveup "Attempting to remove a disk from an empty pile";
+        }
+        let nxt = TowersDisk.cast(top.next);
+        self.set_pile(pile, nxt);
+        let nil0 = TowersDisk.cast(self.nil);
+        top.set_next(nil0);
+        return top;
+    }
+
+    def func move_top_disk(from_pile: Number.int64, to_pile: Number.int64) {
+        self.push_disk(self.pop_disk_from(from_pile), to_pile);
+        self.moves_done = self.moves_done + 1;
+    }
+
+    def func build_tower_at(pile: Number.int64, disks: Number.int64) {
+        let i = disks;
+        while (i >= 0) {
+            self.push_disk(new TowersDisk(i, false), pile);
+            i = i - 1;
+        }
+    }
+
+    def func move_disks(disks: Number.int64, from_pile: Number.int64, to_pile: Number.int64) {
+        if (disks == 1) {
+            self.move_top_disk(from_pile, to_pile);
+        } else {
+            let other_pile = (3 - from_pile) - to_pile;
+            self.move_disks(disks - 1, from_pile, other_pile);
+            self.move_top_disk(from_pile, to_pile);
+            self.move_disks(disks - 1, other_pile, to_pile);
+        }
+    }
+
+    def func benchmark() -> Number.int64 {
+        let nil0 = TowersDisk.cast(self.nil);
+        self.p0 = nil0;
+        self.p1 = nil0;
+        self.p2 = nil0;
+        self.build_tower_at(0, 13);
+        self.moves_done = 0;
+        self.move_disks(13, 0, 1);
+        self.p0 = nil0;
+        self.p1 = nil0;
+        self.p2 = nil0;
+        return self.moves_done;
+    }
+
+    def func verify_result(result: Number.int64) -> Const.bool {
+        return result == 8191;
+    }
+}
+
+// === AWFY HARNESS ===
+from time import now_ms;
+from harness import arg_or_default, report_sample, report_result;
+
+def func run_main() {
+    let samples = arg_or_default(1, 9);
+    let warmup = arg_or_default(2, 1);
+    let batch = arg_or_default(3, 50);
+    let inner_param = arg_or_default(4, 1);
+    let bench = new Towers();
+
+    for w in range(warmup) run {
+        for b in range(batch) run {
+            for k in range(inner_param) run {
+                if (not bench.verify_result(bench.benchmark())) {
+                    giveup "Checksum verification failed during warmup in Towers";
+                }
+            }
+        }
+    }
+
+    for s in range(samples) run {
+        let t0 = now_ms();
+        for b in range(batch) run {
+            for k in range(inner_param) run {
+                if (not bench.verify_result(bench.benchmark())) {
+                    giveup "Checksum verification failed in Towers";
+                }
+            }
+        }
+        let t1 = now_ms();
+        report_sample(t1 - t0, batch);
+    }
+    report_result(samples, batch, inner_param);
+}
+
+run_main();

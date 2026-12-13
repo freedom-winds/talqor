@@ -13,8 +13,8 @@ use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub use mir::opt::{
-    FunctionStats, MirDumpConfig, ModuleDiagnostics, OptLevel, OptimizationReport, OptimizeOptions,
-    PassReport,
+    FunctionStats, MirDumpConfig, MirStatsMode, ModuleDiagnostics, OptLevel, OptimizationReport,
+    OptimizeOptions, PassReport,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -649,7 +649,21 @@ fn lower_source_to_mir(
     let mir_build_time = mir_build_start.elapsed();
 
     let profile_use = load_talqor_profile_use(options.talqor_profile_use.as_deref())?;
-    let optimization = mir::opt::optimize_module(&mut mir_module, options.optimize)?;
+    let required_stats_mode =
+        if options.print_timings || matches!(options.mir_stats, MirStatsOutput::Json) {
+            MirStatsMode::PerPass
+        } else if !matches!(options.mir_stats, MirStatsOutput::None)
+            || options.talqor_profile_generate.is_some()
+        {
+            MirStatsMode::Summary
+        } else {
+            MirStatsMode::None
+        };
+    let mut optimize_options = options.optimize;
+    if required_stats_mode > optimize_options.stats_mode {
+        optimize_options.stats_mode = required_stats_mode;
+    }
+    let optimization = mir::opt::optimize_module(&mut mir_module, optimize_options)?;
     let low_codegen = if options.mir_stats == MirStatsOutput::None {
         None
     } else {

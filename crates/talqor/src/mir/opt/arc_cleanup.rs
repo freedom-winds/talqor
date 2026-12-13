@@ -119,7 +119,47 @@ fn cleanup_function(func: &mut MirFunction) -> bool {
         }
     }
 
-    for (block_idx, removed) in removed_by_block.iter().enumerate() {
+    for (block_idx, removed) in removed_by_block.iter_mut().enumerate() {
+        if func.name != "__talqor_main" {
+            let block = &func.blocks[block_idx];
+            let returns_without_local = |local: LocalId| match block.terminator.as_ref() {
+                Some(crate::mir::MirTerminator::ReturnVoid) => true,
+                Some(crate::mir::MirTerminator::Return(op)) => *op != MirOperand::Local(local),
+                _ => false,
+            };
+            for (stmt_idx, stmt) in block.stmts.iter().enumerate() {
+                if removed.contains(&stmt_idx) {
+                    continue;
+                }
+                let Some((release_dst, release_tag, local)) = arc_call(stmt, "talqor_arc_release")
+                else {
+                    continue;
+                };
+                if func.moved_locals.contains(&local)
+                    || !func
+                        .locals
+                        .get(local as usize)
+                        .is_some_and(|info| info.ty.is_pointer() && info.ty.tag() == release_tag)
+                    || live_after[block_idx][stmt_idx].contains(&release_dst)
+                    || live_after[block_idx][stmt_idx].contains(&local)
+                    || !returns_without_local(local)
+                {
+                    continue;
+                }
+                let untouched_until_return = block.stmts[stmt_idx + 1..].iter().all(|tail| {
+                    let MirStmt::Assign(dst, rvalue) = tail;
+                    *dst != local && !super::liveness::locals_used_in_rvalue(rvalue).contains(&local)
+                });
+                if untouched_until_return {
+                    // DCE deleted the overwriting `local = Use(new_val)` after
+                    // `talqor_arc_release(tag, local)`, so backend function-exit
+                    // cleanup will release `local` at this block's return.
+                    // Drop the pre-return release to prevent double-freeing `local`.
+                    removed.insert(stmt_idx);
+                    changed = true;
+                }
+            }
+        }
         if !removed.is_empty() {
             let stmts = func.blocks[block_idx].stmts.clone();
             func.blocks[block_idx].stmts = stmts
@@ -262,6 +302,18 @@ fn ownership_transfer_source(stmt: &MirStmt, locals: &[crate::mir::MirLocal]) ->
         {
             match args.as_slice() {
                 [_, MirOperand::Local(local)] if locals[*local as usize].ty == TyKind::Task => {
+                    Some(*local)
+                }
+                _ => None,
+            }
+        }
+        MirStmt::Assign(dst, MirRValue::RuntimeCall { func, args, .. })
+            if func == "talqor_intrinsic_string_builder_finish" =>
+        {
+            match args.as_slice() {
+                [MirOperand::Local(local)]
+                    if *local != *dst && locals[*local as usize].ty == TyKind::String =>
+                {
                     Some(*local)
                 }
                 _ => None,
@@ -787,5 +839,53 @@ mod tests {
         let mut ctx = PassContext::new(OptLevel::O2);
         assert!(ArcCleanupPass.run(&mut module, &mut ctx).changed);
         assert!(module.functions[0].blocks[0].stmts.is_empty());
+    }
+
+    #[test]
+    fn arc_cleanup_marks_string_builder_finish_source_moved() {
+        let locals = vec![
+            MirLocal {
+                id: 0,
+                name: "_sb_0".to_string(),
+                ty: TyKind::String,
+            },
+            MirLocal {
+                id: 1,
+                name: "out".to_string(),
+                ty: TyKind::String,
+            },
+        ];
+        let mut module = single_block_module(
+            vec![
+                MirStmt::Assign(
+                    0,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_intrinsic_string_builder_new".to_string(),
+                        args: vec![MirOperand::ConstInt(16)],
+                        arg_types: vec![TyKind::Int64],
+                        ret_ty: TyKind::String,
+                    },
+                ),
+                MirStmt::Assign(
+                    1,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_intrinsic_string_builder_finish".to_string(),
+                        args: vec![MirOperand::Local(0)],
+                        arg_types: vec![TyKind::String],
+                        ret_ty: TyKind::String,
+                    },
+                ),
+            ],
+            locals,
+        );
+        module.functions[0].name = "helper_finish".to_string();
+        module.functions[0].sig.return_ty = TyKind::String;
+        module.functions[0].blocks[0].terminator =
+            Some(MirTerminator::Return(MirOperand::Local(1)));
+
+        let mut ctx = PassContext::new(OptLevel::O2);
+        assert!(ArcCleanupPass.run(&mut module, &mut ctx).changed);
+        assert!(module.functions[0].moved_locals.contains(&0));
+        assert!(!module.functions[0].moved_locals.contains(&1));
     }
 }

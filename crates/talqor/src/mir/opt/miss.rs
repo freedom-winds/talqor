@@ -22,7 +22,6 @@ pub enum OptimizationCandidateKind {
     StaticStringView,
     BrookResponseTemplate,
     VectorBoundsFastPath,
-    BorrowedSliceLoop,
     ListDirectIteration,
     FusedListElementLoad,
     ReservedListPush,
@@ -40,7 +39,6 @@ impl OptimizationCandidateKind {
             Self::StaticStringView => "static_string_view",
             Self::BrookResponseTemplate => "brook_response_template",
             Self::VectorBoundsFastPath => "vector_bounds_fast_path",
-            Self::BorrowedSliceLoop => "borrowed_slice_loop",
             Self::ListDirectIteration => "list_direct_iteration",
             Self::FusedListElementLoad => "fused_list_element_load",
             Self::ReservedListPush => "reserved_list_push",
@@ -200,20 +198,6 @@ pub fn analyze_optimization_records(func: &MirFunction) -> Vec<OptimizationRecor
                     ));
                 }
                 MirRValue::RuntimeCall { func, .. }
-                    if matches!(
-                        func.as_str(),
-                        "talqor_intrinsic_vector_borrowed_slice_hit"
-                            | "talqor_intrinsic_list_borrowed_slice_hit"
-                    ) =>
-                {
-                    records.push(hit(
-                        OptimizationCandidateKind::BorrowedSliceLoop,
-                        block.id,
-                        Some(*dst),
-                        "read-only loop recorded a borrowed slice region",
-                    ));
-                }
-                MirRValue::RuntimeCall { func, .. }
                     if func == "talqor_intrinsic_list_get_data_fused_i64" =>
                 {
                     records.push(hit(
@@ -354,13 +338,6 @@ pub fn records_for_diagnostic_marker(
     local: Option<LocalId>,
 ) -> Vec<OptimizationRecord> {
     match marker {
-        "talqor_intrinsic_vector_borrowed_slice_hit"
-        | "talqor_intrinsic_list_borrowed_slice_hit" => vec![hit(
-            OptimizationCandidateKind::BorrowedSliceLoop,
-            block,
-            local,
-            "read-only loop recorded a borrowed slice region",
-        )],
         "talqor_intrinsic_list_pipeline_fusion_hit" => vec![
             hit(
                 OptimizationCandidateKind::ListPipelineFusion,

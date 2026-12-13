@@ -2098,7 +2098,14 @@ mod tests {
             print(i);
         "#;
 
-        let (mir, report) = optimize_source(src, OptLevel::O2);
+        let mut mir = source_to_mir(src);
+        let report = optimize_module(
+            &mut mir,
+            OptimizeOptions::new(OptLevel::O2)
+                .with_stats_mode(crate::mir::opt::MirStatsMode::Summary),
+        )
+        .expect("optimization should succeed");
+        verify_module(&mir).expect("optimized MIR should verify");
         let main = main_function(&mir);
         assert!(report.after.statements < report.before.statements);
         assert!(main.blocks.iter().any(|block| {

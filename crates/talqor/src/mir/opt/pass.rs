@@ -1,5 +1,7 @@
 use crate::mir::{BlockId, LocalId, MirModule};
 
+use super::analysis_manager::{AnalysisManager, PreservedAnalyses};
+
 /// A diagnostic-only intrinsic that was consumed during MIR optimization.
 ///
 /// These records deliberately live in the pass context rather than the MIR so
@@ -27,6 +29,14 @@ impl OptLevel {
             Self::O2 => "O2",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum MirStatsMode {
+    #[default]
+    None,
+    Summary,
+    PerPass,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -65,6 +75,7 @@ impl MirDumpConfig {
 #[derive(Debug, Clone, Copy)]
 pub struct OptimizeOptions {
     pub opt_level: OptLevel,
+    pub stats_mode: MirStatsMode,
     pub dump: MirDumpConfig,
     pub verify_module: bool,
     pub verify_after_each_pass: bool,
@@ -82,6 +93,7 @@ impl OptimizeOptions {
     pub const fn new(opt_level: OptLevel) -> Self {
         Self {
             opt_level,
+            stats_mode: MirStatsMode::None,
             dump: MirDumpConfig::none(),
             verify_module: true,
             verify_after_each_pass: true,
@@ -95,6 +107,11 @@ impl OptimizeOptions {
             enable_string_builder: true,
         }
     }
+
+    pub const fn with_stats_mode(mut self, stats_mode: MirStatsMode) -> Self {
+        self.stats_mode = stats_mode;
+        self
+    }
 }
 
 impl Default for OptimizeOptions {
@@ -103,22 +120,42 @@ impl Default for OptimizeOptions {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PassResult {
     pub changed: bool,
+    pub preserved_analyses: PreservedAnalyses,
 }
 
 impl PassResult {
     pub const fn changed() -> Self {
-        Self { changed: true }
+        Self {
+            changed: true,
+            preserved_analyses: PreservedAnalyses::none(),
+        }
     }
 
     pub const fn unchanged() -> Self {
-        Self { changed: false }
+        Self {
+            changed: false,
+            preserved_analyses: PreservedAnalyses::all(),
+        }
+    }
+
+    pub const fn changed_with_preserved(preserved_analyses: PreservedAnalyses) -> Self {
+        Self {
+            changed: true,
+            preserved_analyses,
+        }
     }
 }
 
-#[derive(Debug, Clone)]
+impl Default for PassResult {
+    fn default() -> Self {
+        Self::unchanged()
+    }
+}
+
+#[derive(Debug)]
 pub struct PassContext {
     pub opt_level: OptLevel,
     pub enable_scalar_ssa: bool,
@@ -129,7 +166,26 @@ pub struct PassContext {
     pub enable_bounds: bool,
     pub enable_container_fusion: bool,
     pub enable_string_builder: bool,
+    analysis_manager: AnalysisManager,
     compile_time_diagnostics: Vec<CompileTimeDiagnostic>,
+}
+
+impl Clone for PassContext {
+    fn clone(&self) -> Self {
+        Self {
+            opt_level: self.opt_level,
+            enable_scalar_ssa: self.enable_scalar_ssa,
+            enable_inlining: self.enable_inlining,
+            enable_ip_specialization: self.enable_ip_specialization,
+            enable_runtime_intrinsics: self.enable_runtime_intrinsics,
+            enable_sroa: self.enable_sroa,
+            enable_bounds: self.enable_bounds,
+            enable_container_fusion: self.enable_container_fusion,
+            enable_string_builder: self.enable_string_builder,
+            analysis_manager: AnalysisManager::new(),
+            compile_time_diagnostics: self.compile_time_diagnostics.clone(),
+        }
+    }
 }
 
 impl PassContext {
@@ -144,6 +200,7 @@ impl PassContext {
             enable_bounds: true,
             enable_container_fusion: true,
             enable_string_builder: true,
+            analysis_manager: AnalysisManager::new(),
             compile_time_diagnostics: Vec::new(),
         }
     }
@@ -197,9 +254,97 @@ impl PassContext {
     pub fn compile_time_diagnostics(&self) -> &[CompileTimeDiagnostic] {
         &self.compile_time_diagnostics
     }
+
+    pub fn analysis_manager(&self) -> &AnalysisManager {
+        &self.analysis_manager
+    }
+
+    pub fn analysis_manager_mut(&mut self) -> &mut AnalysisManager {
+        &mut self.analysis_manager
+    }
 }
 
 pub trait MirPass {
     fn name(&self) -> &'static str;
     fn run(&self, module: &mut MirModule, ctx: &mut PassContext) -> PassResult;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use crate::hir::TyKind;
+    use crate::mir::{MirBlock, MirFuncSig, MirFunction, MirModule, MirTerminator};
+
+    use super::*;
+
+    fn module_with_function() -> MirModule {
+        MirModule {
+            externs: Vec::new(),
+            functions: vec![MirFunction {
+                name: "function".to_string(),
+                sig: MirFuncSig {
+                    params: Vec::new(),
+                    return_ty: TyKind::Void,
+                },
+                locals: Vec::new(),
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: Vec::new(),
+                    terminator: Some(MirTerminator::ReturnVoid),
+                }],
+                is_closure_body: false,
+                is_async_resume: false,
+                moved_locals: HashSet::new(),
+            }],
+        }
+    }
+
+    #[test]
+    fn pass_result_defaults_match_change_contract() {
+        let changed = PassResult::changed();
+        assert!(changed.changed);
+        assert_eq!(changed.preserved_analyses, PreservedAnalyses::none());
+
+        let unchanged = PassResult::unchanged();
+        assert!(!unchanged.changed);
+        assert_eq!(unchanged.preserved_analyses, PreservedAnalyses::all());
+        assert_eq!(PassResult::default(), unchanged);
+
+        let preserved = PreservedAnalyses::only(super::super::AnalysisKind::ControlFlow);
+        assert_eq!(
+            PassResult::changed_with_preserved(preserved).preserved_analyses,
+            preserved
+        );
+    }
+
+    #[test]
+    fn cloned_context_starts_with_an_empty_analysis_cache() {
+        let module = module_with_function();
+        let mut context = PassContext::new(OptLevel::O2);
+        let cached_cfg = context.analysis_manager_mut().cfg(&module, 0);
+
+        let mut clone = context.clone();
+        let cloned_cfg = clone.analysis_manager_mut().cfg(&module, 0);
+
+        assert!(!std::sync::Arc::ptr_eq(&cached_cfg, &cloned_cfg));
+    }
+
+    #[test]
+    fn optimize_options_default_to_no_stats_and_support_builder() {
+        assert_eq!(OptimizeOptions::new(OptLevel::O2).stats_mode, MirStatsMode::None);
+        assert_eq!(OptimizeOptions::default().stats_mode, MirStatsMode::None);
+        assert_eq!(
+            OptimizeOptions::new(OptLevel::O2)
+                .with_stats_mode(MirStatsMode::Summary)
+                .stats_mode,
+            MirStatsMode::Summary
+        );
+        assert_eq!(
+            OptimizeOptions::new(OptLevel::O2)
+                .with_stats_mode(MirStatsMode::PerPass)
+                .stats_mode,
+            MirStatsMode::PerPass
+        );
+    }
 }

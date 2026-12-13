@@ -1011,10 +1011,10 @@ impl<'d> Parser<'d> {
         let start = self.current_pos();
 
         match self.peek_kind() {
-            // Unary operators
+            // Unary operators (level 2: tighter than `^` at 23/22, looser than postfix at 27)
             TokenKind::Minus => {
                 self.advance();
-                let operand = self.parse_pratt(14); // unary bp
+                let operand = self.parse_pratt(24);
                 let span = self.span_from(start);
                 Box::new(Spanned::new(
                     ExprKind::UnaryOp {
@@ -1026,7 +1026,7 @@ impl<'d> Parser<'d> {
             }
             TokenKind::Bang | TokenKind::KwNot => {
                 self.advance();
-                let operand = self.parse_pratt(14);
+                let operand = self.parse_pratt(24);
                 let span = self.span_from(start);
                 Box::new(Spanned::new(
                     ExprKind::UnaryOp {
@@ -1038,7 +1038,7 @@ impl<'d> Parser<'d> {
             }
             TokenKind::Tilde => {
                 self.advance();
-                let operand = self.parse_pratt(14);
+                let operand = self.parse_pratt(24);
                 let span = self.span_from(start);
                 Box::new(Spanned::new(
                     ExprKind::UnaryOp {
@@ -1052,7 +1052,7 @@ impl<'d> Parser<'d> {
             // await expr
             TokenKind::KwAwait => {
                 self.advance();
-                let operand = self.parse_pratt(14);
+                let operand = self.parse_pratt(24);
                 let span = self.span_from(start);
                 Box::new(Spanned::new(ExprKind::Await(operand), span))
             }
@@ -1708,5 +1708,127 @@ impl<'d> Parser<'d> {
             },
             span,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_single_expr(expr_src: &str) -> Expr {
+        let src = format!("{};", expr_src);
+        let (program, diag) = parse(&src);
+        assert!(
+            !diag.has_errors(),
+            "unexpected diagnostics for `{}`: {:?}",
+            expr_src,
+            diag.diagnostics
+        );
+        assert_eq!(program.decls.len(), 1);
+        match program.decls.into_iter().next().unwrap() {
+            TopLevelDecl::Stmt(Stmt::Expr(ExprStmt { expr, .. })) => expr,
+            other => panic!("expected top-level ExprStmt, got {:?}", other),
+        }
+    }
+
+    fn sexpr(expr: &Expr) -> String {
+        match &expr.node {
+            ExprKind::IntLiteral(s)
+            | ExprKind::FloatLiteral(s)
+            | ExprKind::HighPrecLiteral(s)
+            | ExprKind::Ident(s) => s.clone(),
+            ExprKind::BoolLiteral(b) => b.to_string(),
+            ExprKind::UnaryOp { op, operand } => {
+                let sym = match op {
+                    UnaryOp::Neg => "-",
+                    UnaryOp::Not => "!",
+                    UnaryOp::BitNot => "~",
+                };
+                format!("({} {})", sym, sexpr(operand))
+            }
+            ExprKind::Await(operand) => format!("(await {})", sexpr(operand)),
+            ExprKind::Grouped(inner) => format!("(group {})", sexpr(inner)),
+            ExprKind::BinaryOp { op, left, right } => {
+                let sym = match op {
+                    BinaryOp::Add => "+",
+                    BinaryOp::Sub => "-",
+                    BinaryOp::Mul => "*",
+                    BinaryOp::Div => "/",
+                    BinaryOp::Mod => "%",
+                    BinaryOp::Pow => "^",
+                    BinaryOp::BitAnd => "&",
+                    BinaryOp::BitOr => "|",
+                    BinaryOp::BitXor => "^^",
+                    BinaryOp::Shl => "<<",
+                    BinaryOp::Shr => ">>",
+                    BinaryOp::And => "and",
+                    BinaryOp::Or => "or",
+                    BinaryOp::Eq => "==",
+                    BinaryOp::Ne => "!=",
+                    BinaryOp::StrictEq => "===",
+                    BinaryOp::Lt => "<",
+                    BinaryOp::Gt => ">",
+                    BinaryOp::Le => "<=",
+                    BinaryOp::Ge => ">=",
+                };
+                format!("({} {} {})", sym, sexpr(left), sexpr(right))
+            }
+            ExprKind::MemberAccess { object, field } => {
+                format!("(. {} {})", sexpr(object), field.node)
+            }
+            ExprKind::Call { callee, args } => {
+                if args.is_empty() {
+                    format!("(call {})", sexpr(callee))
+                } else {
+                    let rendered = args
+                        .iter()
+                        .map(|a| sexpr(&a.value))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    format!("(call {} {})", sexpr(callee), rendered)
+                }
+            }
+            ExprKind::Index { object, index } => match index {
+                IndexKind::Single(idx) => format!("(index {} {})", sexpr(object), sexpr(idx)),
+                _ => panic!("unexpected slice in test sexpr"),
+            },
+            other => panic!("unsupported expr in test sexpr: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn unary_arithmetic_and_power_precedence() {
+        assert_eq!(sexpr(&parse_single_expr("-a + b")), "(+ (- a) b)");
+        assert_eq!(sexpr(&parse_single_expr("-a * b")), "(* (- a) b)");
+        assert_eq!(sexpr(&parse_single_expr("-2 ^ 2")), "(^ (- 2) 2)");
+        assert_eq!(sexpr(&parse_single_expr("2 ^ -2")), "(^ 2 (- 2))");
+        assert_eq!(sexpr(&parse_single_expr("2 ^ -3")), "(^ 2 (- 3))");
+        assert_eq!(sexpr(&parse_single_expr("2 ^ -3 ^ 4")), "(^ 2 (^ (- 3) 4))");
+        assert_eq!(sexpr(&parse_single_expr("-foo.bar()")), "(- (call (. foo bar)))");
+    }
+
+    #[test]
+    fn unary_bitwise_and_logical_precedence() {
+        assert_eq!(sexpr(&parse_single_expr("~a & b")), "(& (~ a) b)");
+        assert_eq!(sexpr(&parse_single_expr("~a << 1")), "(<< (~ a) 1)");
+        assert_eq!(sexpr(&parse_single_expr("!a == b")), "(== (! a) b)");
+        assert_eq!(sexpr(&parse_single_expr("not a and b")), "(and (! a) b)");
+        assert_eq!(sexpr(&parse_single_expr("not a == b")), "(== (! a) b)");
+    }
+
+    #[test]
+    fn await_precedence_with_postfix_and_infix() {
+        assert_eq!(
+            sexpr(&parse_single_expr("await foo() + 1")),
+            "(+ (await (call foo)) 1)"
+        );
+        assert_eq!(
+            sexpr(&parse_single_expr("await foo.bar()[0] + 1")),
+            "(+ (await (index (call (. foo bar)) 0)) 1)"
+        );
+        assert_eq!(
+            sexpr(&parse_single_expr("(await f)()")),
+            "(call (group (await f)))"
+        );
     }
 }

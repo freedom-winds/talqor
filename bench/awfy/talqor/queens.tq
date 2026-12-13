@@ -1,0 +1,110 @@
+// Official AWFY Talqor Queens benchmark (10 reps of 8-queens, checksum = true).
+
+def class Queens {
+    let free_maxs: Dataset.list;
+    let free_rows: Dataset.list;
+    let free_mins: Dataset.list;
+    let queen_rows: Dataset.list;
+
+    def func _init() {
+        self.free_maxs = [];
+        self.free_rows = [];
+        self.free_mins = [];
+        self.queen_rows = [];
+    }
+
+    def func benchmark() -> Const.bool {
+        let result = true;
+        for i in range(10) run {
+            result = result && self.queens();
+        }
+        return result;
+    }
+
+    def func verify_result(result: Const.bool) -> Const.bool {
+        return result;
+    }
+
+    def func queens() -> Const.bool {
+        self.free_rows = [1, 1, 1, 1, 1, 1, 1, 1];
+        self.free_maxs = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1];
+        self.free_mins = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1];
+        let neg = 0 - 1;
+        self.queen_rows = [neg, neg, neg, neg, neg, neg, neg, neg];
+        return self.place_queen(0);
+    }
+
+    def func place_queen(c: Number.int64) -> Const.bool {
+        let qrows = self.queen_rows;
+        for r in range(8) run {
+            if (self.get_row_column(r, c)) {
+                qrows[r] = c;
+                self.set_row_column(r, c, 0);
+
+                if (c == 7) {
+                    return true;
+                }
+                if (self.place_queen(c + 1)) {
+                    return true;
+                }
+
+                self.set_row_column(r, c, 1);
+            }
+        }
+        return false;
+    }
+
+    def func get_row_column(r: Number.int64, c: Number.int64) -> Const.bool {
+        let frows = self.free_rows;
+        let fmaxs = self.free_maxs;
+        let fmins = self.free_mins;
+        return (frows[r] != 0) && (fmaxs[c + r] != 0) && (fmins[(c - r) + 7] != 0);
+    }
+
+    def func set_row_column(r: Number.int64, c: Number.int64, v: Number.int64) {
+        let frows = self.free_rows;
+        let fmaxs = self.free_maxs;
+        let fmins = self.free_mins;
+        frows[r] = v;
+        fmaxs[c + r] = v;
+        fmins[(c - r) + 7] = v;
+    }
+}
+
+// === AWFY HARNESS ===
+from time import now_ms;
+from harness import arg_or_default, report_sample, report_result;
+
+def func run_main() {
+    let samples = arg_or_default(1, 9);
+    let warmup = arg_or_default(2, 1);
+    let batch = arg_or_default(3, 160);
+    let inner_param = arg_or_default(4, 1);
+    let bench = new Queens();
+
+    for w in range(warmup) run {
+        for b in range(batch) run {
+            for k in range(inner_param) run {
+                if (not bench.verify_result(bench.benchmark())) {
+                    giveup "Checksum verification failed during warmup in Queens";
+                }
+            }
+        }
+    }
+
+    for s in range(samples) run {
+        let t0 = now_ms();
+        for b in range(batch) run {
+            for k in range(inner_param) run {
+                if (not bench.verify_result(bench.benchmark())) {
+                    giveup "Checksum verification failed in Queens";
+                }
+            }
+        }
+        let t1 = now_ms();
+        report_sample(t1 - t0, batch);
+    }
+    report_result(samples, batch, inner_param);
+}
+
+run_main();

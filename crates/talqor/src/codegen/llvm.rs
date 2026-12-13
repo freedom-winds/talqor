@@ -68,6 +68,14 @@ fn compile_in_context<'ctx>(
     output: &Path,
     options: &LlvmCodegenOptions,
 ) -> Result<(), String> {
+    let module = lower_module_in_context(context, mir)?;
+    emit_object(&module, output, options)
+}
+
+pub(super) fn lower_module_in_context<'ctx>(
+    context: &'ctx Context,
+    mir: &MirModule,
+) -> Result<Module<'ctx>, String> {
     let prepared = crate::mir::low::prepare_module_for_codegen(mir);
     super::report_low_codegen_selection(&prepared);
     let mir = &prepared.module;
@@ -88,7 +96,7 @@ fn compile_in_context<'ctx>(
         .verify()
         .map_err(|e| format!("llvm verify: {}", e.to_string()))?;
 
-    emit_object(&module, output, options)
+    Ok(module)
 }
 
 // ---------------------------------------------------------------------------
@@ -272,11 +280,6 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                 Some(RtTy::I64),
             ),
             (
-                "talqor_intrinsic_list_borrowed_slice_hit",
-                &[RtTy::I64],
-                Some(RtTy::I64),
-            ),
-            (
                 "talqor_intrinsic_list_get_data_fused_i64",
                 &[RtTy::I64, RtTy::I64],
                 Some(RtTy::I64),
@@ -338,11 +341,6 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
             ),
             (
                 "talqor_intrinsic_vector_len_known",
-                &[RtTy::I64],
-                Some(RtTy::I64),
-            ),
-            (
-                "talqor_intrinsic_vector_borrowed_slice_hit",
                 &[RtTy::I64],
                 Some(RtTy::I64),
             ),
@@ -411,16 +409,6 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
             (
                 "talqor_intrinsic_string_builder_finish",
                 &[RtTy::I64],
-                Some(RtTy::I64),
-            ),
-            (
-                "talqor_intrinsic_task_ready_value",
-                &[RtTy::I64, RtTy::I64],
-                Some(RtTy::I64),
-            ),
-            (
-                "talqor_intrinsic_task_await_ready_fast",
-                &[RtTy::I64, RtTy::I64],
                 Some(RtTy::I64),
             ),
             (
@@ -518,6 +506,7 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
             ("talqor_pow_int", &[RtTy::I64, RtTy::I64], Some(RtTy::I64)),
             ("talqor_int_decimal_len", &[RtTy::I64], Some(RtTy::I64)),
             ("talqor_pow_float", &[RtTy::F64, RtTy::F64], Some(RtTy::F64)),
+            ("talqor_fmod", &[RtTy::F64, RtTy::F64], Some(RtTy::F64)),
             (
                 "talqor_range",
                 &[RtTy::I64, RtTy::I64, RtTy::I64],
@@ -893,6 +882,7 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
             ("talqor_task_cancel", &[RtTy::I64], Some(RtTy::I64)),
             ("talqor_task_run", &[RtTy::I64], Some(RtTy::I64)),
             ("talqor_timer_new", &[RtTy::I64], Some(RtTy::I64)),
+            ("talqor_io_read_line_async", &[], Some(RtTy::I64)),
             ("talqor_brook_new", &[RtTy::I64], Some(RtTy::I64)),
             (
                 "talqor_brook_text",
@@ -2291,7 +2281,7 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                 Le => self.fcmp_to_i64(FloatPredicate::OLE, lf, rf),
                 Ge => self.fcmp_to_i64(FloatPredicate::OGE, lf, rf),
                 Eq | StrictEq => self.fcmp_to_i64(FloatPredicate::OEQ, lf, rf),
-                Ne => self.fcmp_to_i64(FloatPredicate::ONE, lf, rf),
+                Ne => self.fcmp_to_i64(FloatPredicate::UNE, lf, rf),
                 And | Or | BitAnd | BitOr | BitXor | Shl | Shr => {
                     // Bitwise ops are not meaningful on f64; fall back to
                     // fadd so we still produce a valid value. MIR lowering
@@ -2321,16 +2311,8 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                     .build_int_mul(li, ri, "imul")
                     .expect("imul")
                     .as_basic_value_enum(),
-                Div => self
-                    .builder
-                    .build_int_signed_div(li, ri, "sdiv")
-                    .expect("sdiv")
-                    .as_basic_value_enum(),
-                Mod => self
-                    .builder
-                    .build_int_signed_rem(li, ri, "srem")
-                    .expect("srem")
-                    .as_basic_value_enum(),
+                Div => self.emit_checked_sdiv(li, ri),
+                Mod => self.emit_checked_srem(li, ri),
                 Pow => {
                     // Should not reach here — MIR lowers Pow to PowInt.
                     self.builder
@@ -2353,16 +2335,22 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                     .build_xor(li, ri, "bxor")
                     .expect("bxor")
                     .as_basic_value_enum(),
-                Shl => self
-                    .builder
-                    .build_left_shift(li, ri, "shl")
-                    .expect("shl")
-                    .as_basic_value_enum(),
-                Shr => self
-                    .builder
-                    .build_right_shift(li, ri, true, "ashr")
-                    .expect("ashr")
-                    .as_basic_value_enum(),
+                Shl => {
+                    let mask = self.ctx.i64_type().const_int(63, false);
+                    let amt = self.builder.build_and(ri, mask, "shamt").expect("shamt");
+                    self.builder
+                        .build_left_shift(li, amt, "shl")
+                        .expect("shl")
+                        .as_basic_value_enum()
+                }
+                Shr => {
+                    let mask = self.ctx.i64_type().const_int(63, false);
+                    let amt = self.builder.build_and(ri, mask, "shamt").expect("shamt");
+                    self.builder
+                        .build_right_shift(li, amt, true, "ashr")
+                        .expect("ashr")
+                        .as_basic_value_enum()
+                }
                 Lt => self.icmp_to_i64(IntPredicate::SLT, li, ri),
                 Gt => self.icmp_to_i64(IntPredicate::SGT, li, ri),
                 Le => self.icmp_to_i64(IntPredicate::SLE, li, ri),
@@ -2453,6 +2441,116 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
             .build_int_z_extend(cmp, self.ctx.i64_type(), "zext")
             .expect("zext")
             .as_basic_value_enum()
+    }
+
+    fn emit_llvm_trap(&self) {
+        let trap_fn = self.module.get_function("llvm.trap").unwrap_or_else(|| {
+            let trap_ty = self.ctx.void_type().fn_type(&[], false);
+            self.module.add_function("llvm.trap", trap_ty, None)
+        });
+        self.builder
+            .build_call(trap_fn, &[], "")
+            .expect("call llvm.trap");
+        self.builder
+            .build_unreachable()
+            .expect("trap unreachable");
+    }
+
+    fn emit_checked_sdiv(&self, li: IntValue<'ctx>, ri: IntValue<'ctx>) -> BasicValueEnum<'ctx> {
+        let function = self.current_function();
+        let i64t = self.ctx.i64_type();
+        let zero = i64t.const_zero();
+        let min_i64 = i64t.const_int(i64::MIN as u64, true);
+        let neg_one = i64t.const_int((-1i64) as u64, true);
+
+        let is_zero = self
+            .builder
+            .build_int_compare(IntPredicate::EQ, ri, zero, "sdiv_is_zero")
+            .expect("sdiv zero compare");
+        let is_min = self
+            .builder
+            .build_int_compare(IntPredicate::EQ, li, min_i64, "sdiv_is_min")
+            .expect("sdiv min compare");
+        let is_neg1 = self
+            .builder
+            .build_int_compare(IntPredicate::EQ, ri, neg_one, "sdiv_is_neg1")
+            .expect("sdiv neg1 compare");
+        let is_ovf = self
+            .builder
+            .build_and(is_min, is_neg1, "sdiv_is_ovf")
+            .expect("sdiv ovf and");
+        let should_trap = self
+            .builder
+            .build_or(is_zero, is_ovf, "sdiv_should_trap")
+            .expect("sdiv trap or");
+
+        let trap_bb = self.ctx.append_basic_block(function, "sdiv_trap");
+        let ok_bb = self.ctx.append_basic_block(function, "sdiv_ok");
+
+        self.builder
+            .build_conditional_branch(should_trap, trap_bb, ok_bb)
+            .expect("sdiv guard branch");
+
+        self.builder.position_at_end(trap_bb);
+        self.emit_llvm_trap();
+
+        self.builder.position_at_end(ok_bb);
+        self.builder
+            .build_int_signed_div(li, ri, "sdiv")
+            .expect("sdiv")
+            .as_basic_value_enum()
+    }
+
+    fn emit_checked_srem(&self, li: IntValue<'ctx>, ri: IntValue<'ctx>) -> BasicValueEnum<'ctx> {
+        let function = self.current_function();
+        let i64t = self.ctx.i64_type();
+        let zero = i64t.const_zero();
+        let neg_one = i64t.const_int((-1i64) as u64, true);
+
+        let is_zero = self
+            .builder
+            .build_int_compare(IntPredicate::EQ, ri, zero, "srem_is_zero")
+            .expect("srem zero compare");
+
+        let trap_bb = self.ctx.append_basic_block(function, "srem_trap");
+        let nonzero_bb = self.ctx.append_basic_block(function, "srem_nonzero");
+        let div_bb = self.ctx.append_basic_block(function, "srem_div");
+        let done_bb = self.ctx.append_basic_block(function, "srem_done");
+
+        self.builder
+            .build_conditional_branch(is_zero, trap_bb, nonzero_bb)
+            .expect("srem zero branch");
+
+        self.builder.position_at_end(trap_bb);
+        self.emit_llvm_trap();
+
+        self.builder.position_at_end(nonzero_bb);
+        let is_neg1 = self
+            .builder
+            .build_int_compare(IntPredicate::EQ, ri, neg_one, "srem_is_neg1")
+            .expect("srem neg1 compare");
+        self.builder
+            .build_conditional_branch(is_neg1, done_bb, div_bb)
+            .expect("srem neg1 branch");
+        let nonzero_end = self.builder.get_insert_block().expect("srem nonzero end");
+
+        self.builder.position_at_end(div_bb);
+        let rem = self
+            .builder
+            .build_int_signed_rem(li, ri, "srem")
+            .expect("srem");
+        self.builder
+            .build_unconditional_branch(done_bb)
+            .expect("srem div done");
+        let div_end = self.builder.get_insert_block().expect("srem div end");
+
+        self.builder.position_at_end(done_bb);
+        let phi = self
+            .builder
+            .build_phi(i64t, "srem_res")
+            .expect("srem phi");
+        phi.add_incoming(&[(&zero, nonzero_end), (&rem, div_end)]);
+        phi.as_basic_value()
     }
 
     // --- ARC cleanup ---
@@ -2791,5 +2889,360 @@ mod tests {
             },
         );
         assert!(args.contains(&"-flto".to_string()));
+    }
+
+    fn lower_mir_to_ir(mir: &crate::mir::MirModule) -> String {
+        let ctx = inkwell::context::Context::create();
+        let module = super::lower_module_in_context(&ctx, mir).expect("lower to verified llvm ir");
+        module.print_to_string().to_string()
+    }
+
+    fn extract_llvm_fn<'a>(ir: &'a str, fn_name: &str) -> &'a str {
+        let needle = format!("@{}(", fn_name);
+        let start = ir
+            .find(&format!("define internal i64 {}", needle))
+            .or_else(|| ir.find(&format!("define i64 {}", needle)))
+            .or_else(|| ir.find(&format!("define void {}", needle)))
+            .unwrap_or_else(|| panic!("missing function {} in IR:\n{}", fn_name, ir));
+        let rest = &ir[start..];
+        let end = rest
+            .find("\n}\n")
+            .or_else(|| rest.find("\r\n}\r\n"))
+            .or_else(|| rest.rfind('}'))
+            .expect("closing brace of llvm function");
+        &rest[..=end]
+    }
+
+    fn binop_function(
+        name: &str,
+        op: crate::ast::BinaryOp,
+        lhs_ty: crate::hir::TyKind,
+        rhs_ty: crate::hir::TyKind,
+        ret_ty: crate::hir::TyKind,
+    ) -> crate::mir::MirFunction {
+        use crate::mir::*;
+        MirFunction {
+            name: name.into(),
+            sig: MirFuncSig {
+                params: vec![lhs_ty, rhs_ty],
+                return_ty: ret_ty,
+            },
+            locals: vec![
+                MirLocal {
+                    id: 0,
+                    name: "a".into(),
+                    ty: lhs_ty,
+                },
+                MirLocal {
+                    id: 1,
+                    name: "b".into(),
+                    ty: rhs_ty,
+                },
+                MirLocal {
+                    id: 2,
+                    name: "out".into(),
+                    ty: ret_ty,
+                },
+            ],
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![MirStmt::Assign(
+                    2,
+                    MirRValue::BinaryOp(op, MirOperand::Local(0), MirOperand::Local(1), ret_ty),
+                )],
+                terminator: Some(MirTerminator::Return(MirOperand::Local(2))),
+            }],
+            is_closure_body: false,
+            is_async_resume: false,
+            moved_locals: Default::default(),
+        }
+    }
+
+    #[test]
+    fn llvm_lowers_io_read_line_async_runtime_call() {
+        use crate::hir::TyKind;
+        use crate::mir::*;
+
+        let mir = MirModule {
+            externs: vec![],
+            functions: vec![MirFunction {
+                name: "__talqor_main".into(),
+                sig: MirFuncSig {
+                    params: vec![],
+                    return_ty: TyKind::Void,
+                },
+                locals: vec![MirLocal {
+                    id: 0,
+                    name: "task".into(),
+                    ty: TyKind::Task,
+                }],
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![MirStmt::Assign(
+                        0,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_io_read_line_async".into(),
+                            args: vec![],
+                            arg_types: vec![],
+                            ret_ty: TyKind::Task,
+                        },
+                    )],
+                    terminator: Some(MirTerminator::ReturnVoid),
+                }],
+                is_closure_body: false,
+                is_async_resume: false,
+                moved_locals: Default::default(),
+            }],
+        };
+
+        let ir = lower_mir_to_ir(&mir);
+        assert!(
+            ir.contains("call i64 @talqor_io_read_line_async()"),
+            "expected call to talqor_io_read_line_async in IR:\n{}",
+            ir
+        );
+    }
+
+    #[test]
+    fn llvm_float_ne_emits_unordered_une_predicate() {
+        use crate::ast::BinaryOp;
+        use crate::hir::TyKind;
+        use crate::mir::MirModule;
+
+        let mir = MirModule {
+            externs: vec![],
+            functions: vec![binop_function(
+                "float_ne",
+                BinaryOp::Ne,
+                TyKind::Float64,
+                TyKind::Float64,
+                TyKind::Bool,
+            )],
+        };
+
+        let ir = lower_mir_to_ir(&mir);
+        let body = extract_llvm_fn(&ir, "float_ne");
+        assert!(
+            body.contains("fcmp une double"),
+            "expected `fcmp une double` for IEEE-754 NaN != semantics:\n{}",
+            body
+        );
+        assert!(
+            !body.contains("fcmp one double"),
+            "must not emit ordered `fcmp one double` for float !=:\n{}",
+            body
+        );
+    }
+
+    #[test]
+    fn llvm_integer_shifts_mask_shift_amount_mod_64() {
+        use crate::ast::BinaryOp;
+        use crate::hir::TyKind;
+        use crate::mir::MirModule;
+
+        let mir = MirModule {
+            externs: vec![],
+            functions: vec![
+                binop_function(
+                    "int_shl",
+                    BinaryOp::Shl,
+                    TyKind::Int64,
+                    TyKind::Int64,
+                    TyKind::Int64,
+                ),
+                binop_function(
+                    "int_shr",
+                    BinaryOp::Shr,
+                    TyKind::Int64,
+                    TyKind::Int64,
+                    TyKind::Int64,
+                ),
+            ],
+        };
+
+        let ir = lower_mir_to_ir(&mir);
+        let shl_body = extract_llvm_fn(&ir, "int_shl");
+        assert!(
+            shl_body.contains("= and i64 ") && shl_body.contains(", 63"),
+            "expected shift amount mask `and i64 ..., 63` before shl:\n{}",
+            shl_body
+        );
+        assert!(
+            shl_body.contains("= shl i64 ") && shl_body.contains(", %shamt"),
+            "expected masked shift amount `%shamt` in shl:\n{}",
+            shl_body
+        );
+
+        let shr_body = extract_llvm_fn(&ir, "int_shr");
+        assert!(
+            shr_body.contains("= and i64 ") && shr_body.contains(", 63"),
+            "expected shift amount mask `and i64 ..., 63` before ashr:\n{}",
+            shr_body
+        );
+        assert!(
+            shr_body.contains("= ashr i64 ") && shr_body.contains(", %shamt"),
+            "expected masked shift amount `%shamt` in ashr:\n{}",
+            shr_body
+        );
+    }
+
+    #[test]
+    fn llvm_checked_sdiv_and_srem_guard_zero_and_min_neg1() {
+        use crate::ast::BinaryOp;
+        use crate::hir::TyKind;
+        use crate::mir::*;
+
+        let chained = MirFunction {
+            name: "int_div_and_rem".into(),
+            sig: MirFuncSig {
+                params: vec![TyKind::Int64, TyKind::Int64],
+                return_ty: TyKind::Int64,
+            },
+            locals: vec![
+                MirLocal {
+                    id: 0,
+                    name: "a".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 1,
+                    name: "b".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 2,
+                    name: "q".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 3,
+                    name: "r".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 4,
+                    name: "sum".into(),
+                    ty: TyKind::Int64,
+                },
+            ],
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![
+                    MirStmt::Assign(
+                        2,
+                        MirRValue::BinaryOp(
+                            BinaryOp::Div,
+                            MirOperand::Local(0),
+                            MirOperand::Local(1),
+                            TyKind::Int64,
+                        ),
+                    ),
+                    MirStmt::Assign(
+                        3,
+                        MirRValue::BinaryOp(
+                            BinaryOp::Mod,
+                            MirOperand::Local(0),
+                            MirOperand::Local(1),
+                            TyKind::Int64,
+                        ),
+                    ),
+                    MirStmt::Assign(
+                        4,
+                        MirRValue::BinaryOp(
+                            BinaryOp::Add,
+                            MirOperand::Local(2),
+                            MirOperand::Local(3),
+                            TyKind::Int64,
+                        ),
+                    ),
+                ],
+                terminator: Some(MirTerminator::Return(MirOperand::Local(4))),
+            }],
+            is_closure_body: false,
+            is_async_resume: false,
+            moved_locals: Default::default(),
+        };
+
+        let mir = MirModule {
+            externs: vec![],
+            functions: vec![
+                binop_function(
+                    "int_sdiv",
+                    BinaryOp::Div,
+                    TyKind::Int64,
+                    TyKind::Int64,
+                    TyKind::Int64,
+                ),
+                binop_function(
+                    "int_srem",
+                    BinaryOp::Mod,
+                    TyKind::Int64,
+                    TyKind::Int64,
+                    TyKind::Int64,
+                ),
+                chained,
+            ],
+        };
+
+        let ir = lower_mir_to_ir(&mir);
+        assert!(
+            ir.contains("@llvm.trap()"),
+            "expected @llvm.trap() declaration/call in IR:\n{}",
+            ir
+        );
+        assert!(
+            !ir.contains("@llvm.trap.1"),
+            "must reuse single @llvm.trap intrinsic declaration:\n{}",
+            ir
+        );
+
+        let sdiv_body = extract_llvm_fn(&ir, "int_sdiv");
+        assert!(
+            sdiv_body.contains("icmp eq i64") && sdiv_body.contains(", 0"),
+            "expected zero-divisor check in checked sdiv:\n{}",
+            sdiv_body
+        );
+        assert!(
+            sdiv_body.contains("-9223372036854775808") && sdiv_body.contains(", -1"),
+            "expected i64::MIN / -1 overflow check in checked sdiv:\n{}",
+            sdiv_body
+        );
+        assert!(
+            sdiv_body.contains("call void @llvm.trap()") && sdiv_body.contains("unreachable"),
+            "expected @llvm.trap + unreachable in checked sdiv:\n{}",
+            sdiv_body
+        );
+        assert!(
+            sdiv_body.contains("= sdiv i64 "),
+            "expected sdiv i64 in sdiv_ok block:\n{}",
+            sdiv_body
+        );
+
+        let srem_body = extract_llvm_fn(&ir, "int_srem");
+        assert!(
+            srem_body.contains("icmp eq i64") && srem_body.contains(", 0"),
+            "expected zero-divisor check in checked srem:\n{}",
+            srem_body
+        );
+        assert!(
+            srem_body.contains("call void @llvm.trap()") && srem_body.contains("unreachable"),
+            "expected @llvm.trap + unreachable on srem division by zero:\n{}",
+            srem_body
+        );
+        assert!(
+            srem_body.contains(", -1"),
+            "expected -1 divisor guard in checked srem:\n{}",
+            srem_body
+        );
+        assert!(
+            srem_body.contains("= srem i64 "),
+            "expected srem i64 in srem_div block:\n{}",
+            srem_body
+        );
+        assert!(
+            srem_body.contains("= phi i64 ") && srem_body.contains("[ 0, %srem_nonzero ]"),
+            "expected phi returning 0 when divisor is -1 in checked srem:\n{}",
+            srem_body
+        );
     }
 }

@@ -193,17 +193,20 @@ fn keyword_kind(word: &str) -> Option<TokenKind> {
 
 pub struct Lexer<'src> {
     source: &'src str,
-    bytes: &'src [u8],
     pos: usize,
     pub diagnostics: DiagnosticBag,
 }
 
 impl<'src> Lexer<'src> {
     pub fn new(source: &'src str) -> Self {
+        let pos = if source.starts_with('\u{FEFF}') {
+            '\u{FEFF}'.len_utf8()
+        } else {
+            0
+        };
         Self {
             source,
-            bytes: source.as_bytes(),
-            pos: 0,
+            pos,
             diagnostics: DiagnosticBag::new(),
         }
     }
@@ -225,64 +228,58 @@ impl<'src> Lexer<'src> {
     // -- helpers --
 
     fn at_end(&self) -> bool {
-        self.pos >= self.bytes.len()
+        self.pos >= self.source.len()
     }
 
-    fn peek(&self) -> u8 {
-        if self.at_end() {
-            0
-        } else {
-            self.bytes[self.pos]
-        }
+    fn rest(&self) -> &'src str {
+        &self.source[self.pos..]
     }
 
-    fn peek_at(&self, offset: usize) -> u8 {
-        let i = self.pos + offset;
-        if i >= self.bytes.len() {
-            0
-        } else {
-            self.bytes[i]
-        }
+    fn peek_char(&self) -> Option<char> {
+        self.rest().chars().next()
     }
 
-    fn advance(&mut self) -> u8 {
-        let b = self.peek();
-        if !self.at_end() {
-            self.pos += 1;
-        }
-        b
+    fn peek_nth_char(&self, n: usize) -> Option<char> {
+        self.rest().chars().nth(n)
+    }
+
+    fn advance_char(&mut self) -> Option<char> {
+        let ch = self.peek_char()?;
+        self.pos += ch.len_utf8();
+        debug_assert!(self.source.is_char_boundary(self.pos));
+        Some(ch)
     }
 
     fn skip_whitespace_and_comments(&mut self) {
         loop {
             // whitespace
-            while !self.at_end() && self.peek().is_ascii_whitespace() {
-                self.advance();
+            while matches!(self.peek_char(), Some(ch) if ch.is_ascii_whitespace()) {
+                self.advance_char();
             }
             // single-line comment
-            if self.peek() == b'/' && self.peek_at(1) == b'/' {
-                while !self.at_end() && self.peek() != b'\n' {
-                    self.advance();
+            if self.peek_char() == Some('/') && self.peek_nth_char(1) == Some('/') {
+                while matches!(self.peek_char(), Some(ch) if ch != '\n') {
+                    self.advance_char();
                 }
                 continue;
             }
             // multi-line comment
-            if self.peek() == b'/' && self.peek_at(1) == b'*' {
+            if self.peek_char() == Some('/') && self.peek_nth_char(1) == Some('*') {
                 let start = self.pos as Pos;
-                self.advance(); // /
-                self.advance(); // *
+                self.advance_char(); // /
+                self.advance_char(); // *
                 let mut depth = 1u32;
                 while !self.at_end() && depth > 0 {
-                    if self.peek() == b'/' && self.peek_at(1) == b'*' {
-                        self.advance();
-                        self.advance();
+                    if self.peek_char() == Some('/') && self.peek_nth_char(1) == Some('*') {
+                        self.advance_char();
+                        self.advance_char();
                         depth += 1;
-                    } else if self.peek() == b'*' && self.peek_at(1) == b'/' {
-                        self.advance();
-                        self.advance();
+                    } else if self.peek_char() == Some('*') && self.peek_nth_char(1) == Some('/') {
+                        self.advance_char();
+                        self.advance_char();
                         depth -= 1;
                     } else {
-                        self.advance();
+                        self.advance_char();
                     }
                 }
                 if depth > 0 {
@@ -310,15 +307,14 @@ impl<'src> Lexer<'src> {
     pub fn next_token(&mut self) -> Token {
         self.skip_whitespace_and_comments();
 
-        if self.at_end() {
+        let Some(ch) = self.peek_char() else {
             return Token::eof(self.pos as Pos);
-        }
+        };
 
         let start = self.pos;
-        let ch = self.peek();
 
         // Identifiers and keywords
-        if ch == b'_' || ch.is_ascii_alphabetic() {
+        if ch == '_' || ch.is_ascii_alphabetic() {
             return self.lex_identifier_or_keyword(start);
         }
 
@@ -328,12 +324,12 @@ impl<'src> Lexer<'src> {
         }
 
         // Char literal
-        if ch == b'\'' {
+        if ch == '\'' {
             return self.lex_char(start);
         }
 
         // String literal
-        if ch == b'"' {
+        if ch == '"' {
             return self.lex_string(start);
         }
 
@@ -344,8 +340,8 @@ impl<'src> Lexer<'src> {
     // -- identifier / keyword --
 
     fn lex_identifier_or_keyword(&mut self, start: usize) -> Token {
-        while !self.at_end() && (self.peek().is_ascii_alphanumeric() || self.peek() == b'_') {
-            self.advance();
+        while matches!(self.peek_char(), Some(ch) if ch.is_ascii_alphanumeric() || ch == '_') {
+            self.advance_char();
         }
         let text = self.text_from(start);
         let kind = keyword_kind(&text).unwrap_or(TokenKind::Identifier);
@@ -360,15 +356,12 @@ impl<'src> Lexer<'src> {
 
     fn lex_number(&mut self, start: usize) -> Token {
         // Check for 0b / 0x prefix
-        if self.peek() == b'0' {
-            let next = self.peek_at(1);
-            if next == b'b' || next == b'B' {
-                self.advance(); // 0
-                self.advance(); // b
-                while !self.at_end()
-                    && (self.peek() == b'0' || self.peek() == b'1' || self.peek() == b'_')
-                {
-                    self.advance();
+        if self.peek_char() == Some('0') {
+            if matches!(self.peek_nth_char(1), Some('b' | 'B')) {
+                self.advance_char(); // 0
+                self.advance_char(); // b
+                while matches!(self.peek_char(), Some('0' | '1' | '_')) {
+                    self.advance_char();
                 }
                 self.eat_number_suffix(start);
                 return Token {
@@ -377,11 +370,11 @@ impl<'src> Lexer<'src> {
                     text: self.text_from(start),
                 };
             }
-            if next == b'x' || next == b'X' {
-                self.advance(); // 0
-                self.advance(); // x
-                while !self.at_end() && (self.peek().is_ascii_hexdigit() || self.peek() == b'_') {
-                    self.advance();
+            if matches!(self.peek_nth_char(1), Some('x' | 'X')) {
+                self.advance_char(); // 0
+                self.advance_char(); // x
+                while matches!(self.peek_char(), Some(ch) if ch.is_ascii_hexdigit() || ch == '_') {
+                    self.advance_char();
                 }
                 self.eat_number_suffix(start);
                 return Token {
@@ -393,30 +386,32 @@ impl<'src> Lexer<'src> {
         }
 
         // Decimal digits
-        while !self.at_end() && (self.peek().is_ascii_digit() || self.peek() == b'_') {
-            self.advance();
+        while matches!(self.peek_char(), Some(ch) if ch.is_ascii_digit() || ch == '_') {
+            self.advance_char();
         }
 
         let mut is_float = false;
 
         // Decimal point (but not `..` or range-like)
-        if self.peek() == b'.' && self.peek_at(1).is_ascii_digit() {
+        if self.peek_char() == Some('.')
+            && matches!(self.peek_nth_char(1), Some(ch) if ch.is_ascii_digit())
+        {
             is_float = true;
-            self.advance(); // .
-            while !self.at_end() && (self.peek().is_ascii_digit() || self.peek() == b'_') {
-                self.advance();
+            self.advance_char(); // .
+            while matches!(self.peek_char(), Some(ch) if ch.is_ascii_digit() || ch == '_') {
+                self.advance_char();
             }
         }
 
         // Scientific notation
-        if self.peek() == b'e' || self.peek() == b'E' {
+        if matches!(self.peek_char(), Some('e' | 'E')) {
             is_float = true;
-            self.advance();
-            if self.peek() == b'+' || self.peek() == b'-' {
-                self.advance();
+            self.advance_char();
+            if matches!(self.peek_char(), Some('+' | '-')) {
+                self.advance_char();
             }
-            while !self.at_end() && self.peek().is_ascii_digit() {
-                self.advance();
+            while matches!(self.peek_char(), Some(ch) if ch.is_ascii_digit()) {
+                self.advance_char();
             }
         }
 
@@ -433,48 +428,46 @@ impl<'src> Lexer<'src> {
     /// Eat optional suffix letters for int-only paths.
     fn eat_number_suffix(&mut self, _start: usize) {
         // i8, u8, i16, u16, i32, u32, i64, u64
-        if (self.peek() == b'i' || self.peek() == b'u') && self.peek_at(1).is_ascii_digit() {
-            self.advance();
-            while !self.at_end() && self.peek().is_ascii_digit() {
-                self.advance();
+        if matches!(self.peek_char(), Some('i' | 'u'))
+            && matches!(self.peek_nth_char(1), Some(ch) if ch.is_ascii_digit())
+        {
+            self.advance_char();
+            while matches!(self.peek_char(), Some(ch) if ch.is_ascii_digit()) {
+                self.advance_char();
             }
         }
     }
 
     /// Eat suffix, return correct token kind.
     fn eat_number_suffix_with_hint(&mut self, _start: usize, has_dot: bool) -> TokenKind {
-        let p = self.peek();
-        // Integer suffixes: i8, u8, i16, u16, i32, u32, i64, u64
-        if (p == b'i' || p == b'u') && self.peek_at(1).is_ascii_digit() {
-            self.advance();
-            while !self.at_end() && self.peek().is_ascii_digit() {
-                self.advance();
+        let next_is_digit = matches!(self.peek_nth_char(1), Some(ch) if ch.is_ascii_digit());
+        match self.peek_char() {
+            // Integer suffixes: i8, u8, i16, u16, i32, u32, i64, u64
+            Some('i' | 'u') if next_is_digit => {
+                self.advance_char();
+                while matches!(self.peek_char(), Some(ch) if ch.is_ascii_digit()) {
+                    self.advance_char();
+                }
+                return TokenKind::IntLiteral;
             }
-            return TokenKind::IntLiteral;
-        }
-        // Float suffixes: f32, f64
-        if p == b'f' && (self.peek_at(1).is_ascii_digit()) {
-            self.advance();
-            while !self.at_end() && self.peek().is_ascii_digit() {
-                self.advance();
+            // Float suffixes: f32, f64
+            // Decimal suffixes: d128, d256
+            Some('f' | 'd') if next_is_digit => {
+                self.advance_char();
+                while matches!(self.peek_char(), Some(ch) if ch.is_ascii_digit()) {
+                    self.advance_char();
+                }
+                return TokenKind::FloatLiteral;
             }
-            return TokenKind::FloatLiteral;
-        }
-        // Decimal suffixes: d128, d256
-        if p == b'd' && self.peek_at(1).is_ascii_digit() {
-            self.advance();
-            while !self.at_end() && self.peek().is_ascii_digit() {
-                self.advance();
+            // High-precision suffixes: h1024, h4096
+            Some('h') if next_is_digit => {
+                self.advance_char();
+                while matches!(self.peek_char(), Some(ch) if ch.is_ascii_digit()) {
+                    self.advance_char();
+                }
+                return TokenKind::HighPrecLiteral;
             }
-            return TokenKind::FloatLiteral;
-        }
-        // High-precision suffixes: h1024, h4096
-        if p == b'h' && self.peek_at(1).is_ascii_digit() {
-            self.advance();
-            while !self.at_end() && self.peek().is_ascii_digit() {
-                self.advance();
-            }
-            return TokenKind::HighPrecLiteral;
+            _ => {}
         }
         if has_dot {
             TokenKind::FloatLiteral
@@ -486,15 +479,15 @@ impl<'src> Lexer<'src> {
     // -- char literal --
 
     fn lex_char(&mut self, start: usize) -> Token {
-        self.advance(); // opening '
-        if self.peek() == b'\\' {
-            self.advance(); // backslash
-            self.advance(); // escaped char
-        } else if !self.at_end() && self.peek() != b'\'' {
-            self.advance(); // the char
+        self.advance_char(); // opening '
+        if self.peek_char() == Some('\\') {
+            self.advance_char(); // backslash
+            self.advance_char(); // escaped char
+        } else if matches!(self.peek_char(), Some(ch) if ch != '\'') {
+            self.advance_char(); // full Unicode scalar value
         }
-        if self.peek() == b'\'' {
-            self.advance();
+        if self.peek_char() == Some('\'') {
+            self.advance_char();
         } else {
             self.diagnostics
                 .error(self.span_from(start), "unterminated character literal");
@@ -509,22 +502,21 @@ impl<'src> Lexer<'src> {
     // -- string literal --
 
     fn lex_string(&mut self, start: usize) -> Token {
-        self.advance(); // opening "
-        while !self.at_end() && self.peek() != b'"' {
-            if self.peek() == b'\\' {
-                self.advance(); // backslash
-                if !self.at_end() {
-                    self.advance(); // escaped char
-                }
-            } else if self.peek() == b'\n' {
-                // Allow multi-line strings but track them
-                self.advance();
+        self.advance_char(); // opening "
+        while let Some(ch) = self.peek_char() {
+            if ch == '"' {
+                break;
+            }
+            if ch == '\\' {
+                self.advance_char(); // backslash
+                self.advance_char(); // escaped char
             } else {
-                self.advance();
+                // Multi-line strings and multi-byte UTF-8 are consumed one char at a time
+                self.advance_char();
             }
         }
-        if self.peek() == b'"' {
-            self.advance();
+        if self.peek_char() == Some('"') {
+            self.advance_char();
         } else {
             self.diagnostics
                 .error(self.span_from(start), "unterminated string literal");
@@ -539,115 +531,115 @@ impl<'src> Lexer<'src> {
     // -- punctuation / operators --
 
     fn lex_punctuation(&mut self, start: usize) -> Token {
-        let ch = self.advance();
+        let ch = self.advance_char().expect("lex_punctuation called at EOF");
         let kind = match ch {
-            b'+' => TokenKind::Plus,
-            b'-' => {
-                if self.peek() == b'>' {
-                    self.advance();
+            '+' => TokenKind::Plus,
+            '-' => {
+                if self.peek_char() == Some('>') {
+                    self.advance_char();
                     TokenKind::Arrow
                 } else {
                     TokenKind::Minus
                 }
             }
-            b'*' => TokenKind::Star,
-            b'/' => TokenKind::Slash,
-            b'%' => TokenKind::Percent,
-            b'^' => {
-                if self.peek() == b'^' {
-                    self.advance();
+            '*' => TokenKind::Star,
+            '/' => TokenKind::Slash,
+            '%' => TokenKind::Percent,
+            '^' => {
+                if self.peek_char() == Some('^') {
+                    self.advance_char();
                     TokenKind::DoubleCaret
                 } else {
                     TokenKind::Caret
                 }
             }
-            b'&' => {
-                if self.peek() == b'&' {
-                    self.advance();
+            '&' => {
+                if self.peek_char() == Some('&') {
+                    self.advance_char();
                     TokenKind::AmpAmp
                 } else {
                     TokenKind::Amp
                 }
             }
-            b'|' => {
-                if self.peek() == b'|' {
-                    self.advance();
+            '|' => {
+                if self.peek_char() == Some('|') {
+                    self.advance_char();
                     TokenKind::PipePipe
                 } else {
                     TokenKind::Pipe
                 }
             }
-            b'~' => TokenKind::Tilde,
-            b'!' => {
-                if self.peek() == b'=' {
-                    self.advance();
+            '~' => TokenKind::Tilde,
+            '!' => {
+                if self.peek_char() == Some('=') {
+                    self.advance_char();
                     TokenKind::BangEq
                 } else {
                     TokenKind::Bang
                 }
             }
-            b'<' => {
-                if self.peek() == b'=' {
-                    self.advance();
+            '<' => {
+                if self.peek_char() == Some('=') {
+                    self.advance_char();
                     TokenKind::LtEq
-                } else if self.peek() == b'<' {
-                    self.advance();
+                } else if self.peek_char() == Some('<') {
+                    self.advance_char();
                     TokenKind::LtLt
                 } else {
                     TokenKind::Lt
                 }
             }
-            b'>' => {
-                if self.peek() == b'=' {
-                    self.advance();
+            '>' => {
+                if self.peek_char() == Some('=') {
+                    self.advance_char();
                     TokenKind::GtEq
-                } else if self.peek() == b'>' {
-                    self.advance();
+                } else if self.peek_char() == Some('>') {
+                    self.advance_char();
                     TokenKind::GtGt
                 } else {
                     TokenKind::Gt
                 }
             }
-            b'=' => {
-                if self.peek() == b'=' {
-                    self.advance();
-                    if self.peek() == b'=' {
-                        self.advance();
+            '=' => {
+                if self.peek_char() == Some('=') {
+                    self.advance_char();
+                    if self.peek_char() == Some('=') {
+                        self.advance_char();
                         TokenKind::EqEqEq
                     } else {
                         TokenKind::EqEq
                     }
-                } else if self.peek() == b'>' {
-                    self.advance();
+                } else if self.peek_char() == Some('>') {
+                    self.advance_char();
                     TokenKind::FatArrow
                 } else {
                     TokenKind::Eq
                 }
             }
-            b'.' => {
-                if self.peek() == b'.' && self.peek_at(1) == b'.' {
-                    self.advance();
-                    self.advance();
+            '.' => {
+                if self.peek_char() == Some('.') && self.peek_nth_char(1) == Some('.') {
+                    self.advance_char();
+                    self.advance_char();
                     TokenKind::DotDotDot
                 } else {
                     TokenKind::Dot
                 }
             }
-            b':' => TokenKind::Colon,
-            b';' => TokenKind::Semicolon,
-            b',' => TokenKind::Comma,
-            b'@' => TokenKind::At,
-            b'?' => TokenKind::Question,
-            b'(' => TokenKind::LParen,
-            b')' => TokenKind::RParen,
-            b'[' => TokenKind::LBracket,
-            b']' => TokenKind::RBracket,
-            b'{' => TokenKind::LBrace,
-            b'}' => TokenKind::RBrace,
+            ':' => TokenKind::Colon,
+            ';' => TokenKind::Semicolon,
+            ',' => TokenKind::Comma,
+            '@' => TokenKind::At,
+            '?' => TokenKind::Question,
+            '(' => TokenKind::LParen,
+            ')' => TokenKind::RParen,
+            '[' => TokenKind::LBracket,
+            ']' => TokenKind::RBracket,
+            '{' => TokenKind::LBrace,
+            '}' => TokenKind::RBrace,
             _ => {
                 self.diagnostics.error(
                     self.span_from(start),
-                    format!("unexpected character: {:?}", ch as char),
+                    format!("unexpected character: {:?}", ch),
                 );
                 TokenKind::Error
             }
@@ -747,6 +739,173 @@ mod tests {
         assert_eq!(
             lex("42 /* block */ 43"),
             vec![TokenKind::IntLiteral, TokenKind::IntLiteral, TokenKind::Eof]
+        );
+    }
+
+    fn assert_all_spans_valid_utf8(src: &str, tokens: &[Token], diag: &DiagnosticBag) {
+        for tok in tokens {
+            let start = tok.span.start as usize;
+            let end = tok.span.end as usize;
+            assert!(start <= end && end <= src.len());
+            assert!(src.is_char_boundary(start));
+            assert!(src.is_char_boundary(end));
+            assert_eq!(&src[start..end], tok.text);
+        }
+        for d in &diag.diagnostics {
+            let start = d.span.start as usize;
+            let end = d.span.end as usize;
+            assert!(start <= end && end <= src.len());
+            assert!(src.is_char_boundary(start));
+            assert!(src.is_char_boundary(end));
+        }
+    }
+
+    #[test]
+    fn leading_utf8_bom() {
+        let src = "\u{FEFF}let x = 1;";
+        let (tokens, diag) = Lexer::new(src).tokenize();
+        assert!(!diag.has_errors());
+        assert_all_spans_valid_utf8(src, &tokens, &diag);
+        assert_eq!(
+            tokens.iter().map(|t| t.kind).collect::<Vec<_>>(),
+            vec![
+                TokenKind::KwLet,
+                TokenKind::Identifier,
+                TokenKind::Eq,
+                TokenKind::IntLiteral,
+                TokenKind::Semicolon,
+                TokenKind::Eof,
+            ]
+        );
+        // Byte spans match untouched `source` (`\u{FEFF}` is 3 bytes).
+        assert_eq!(tokens[0].span, Span::new(3, 6));
+        assert_eq!(tokens[0].text, "let");
+
+        // BOM-only source produces Eof at byte 3 with no errors.
+        let bom_only = "\u{FEFF}";
+        let (bom_tokens, bom_diag) = Lexer::new(bom_only).tokenize();
+        assert!(!bom_diag.has_errors());
+        assert_eq!(bom_tokens, vec![Token::eof(3)]);
+
+        // Diagnostic rendering on BOM-prefixed source aligns line 1 col and strips BOM.
+        let err_src = "\u{FEFF}let $ = 1;";
+        let (_, err_diag) = Lexer::new(err_src).tokenize();
+        assert_eq!(
+            err_diag.format(err_src, "bom.tq"),
+            "bom.tq:1:5: error: unexpected character: '$'\n  let $ = 1;\n      ^\n"
+        );
+    }
+
+    #[test]
+    fn utf8_in_line_and_nested_block_comments() {
+        let src = "// 单行注释 π 🚀\n42 /* 外层 π /* 内层 中文 🚀 */ 结尾 */ 43";
+        let (tokens, diag) = Lexer::new(src).tokenize();
+        assert!(!diag.has_errors());
+        assert_all_spans_valid_utf8(src, &tokens, &diag);
+        assert_eq!(
+            tokens.iter().map(|t| t.kind).collect::<Vec<_>>(),
+            vec![TokenKind::IntLiteral, TokenKind::IntLiteral, TokenKind::Eof]
+        );
+        assert_eq!(tokens[0].text, "42");
+        assert_eq!(tokens[1].text, "43");
+
+        // Unterminated nested block comment containing multi-byte UTF-8 reports clean error.
+        let unclosed = "42 /* 未闭合 🚀 /* 嵌套 π";
+        let (u_tokens, u_diag) = Lexer::new(unclosed).tokenize();
+        assert_all_spans_valid_utf8(unclosed, &u_tokens, &u_diag);
+        assert_eq!(u_diag.diagnostics.len(), 1);
+        assert_eq!(
+            u_diag.diagnostics[0].message,
+            "unterminated multi-line comment"
+        );
+    }
+
+    #[test]
+    fn multibyte_char_literals() {
+        let src = r#"'π' '中' '🚀' '\n' '\π'"#;
+        let (tokens, diag) = Lexer::new(src).tokenize();
+        assert!(!diag.has_errors());
+        assert_all_spans_valid_utf8(src, &tokens, &diag);
+        assert_eq!(
+            tokens.iter().map(|t| t.kind).collect::<Vec<_>>(),
+            vec![
+                TokenKind::CharLiteral,
+                TokenKind::CharLiteral,
+                TokenKind::CharLiteral,
+                TokenKind::CharLiteral,
+                TokenKind::CharLiteral,
+                TokenKind::Eof,
+            ]
+        );
+        assert_eq!(tokens[0].text, "'π'");
+        assert_eq!(tokens[1].text, "'中'");
+        assert_eq!(tokens[2].text, "'🚀'");
+        assert_eq!(tokens[3].text, r"'\n'");
+        assert_eq!(tokens[4].text, r"'\π'");
+    }
+
+    #[test]
+    fn unterminated_multibyte_char_and_string_literals() {
+        for bad_char in ["'π", "'中", "'🚀", r"'\π"] {
+            let (tokens, diag) = Lexer::new(bad_char).tokenize();
+            assert_all_spans_valid_utf8(bad_char, &tokens, &diag);
+            assert_eq!(
+                tokens.iter().map(|t| t.kind).collect::<Vec<_>>(),
+                vec![TokenKind::CharLiteral, TokenKind::Eof]
+            );
+            assert_eq!(diag.diagnostics.len(), 1);
+            assert_eq!(
+                diag.diagnostics[0].message,
+                "unterminated character literal"
+            );
+        }
+
+        for bad_str in ["\"未闭合字符串 π 🚀", "\"escape \\π"] {
+            let (tokens, diag) = Lexer::new(bad_str).tokenize();
+            assert_all_spans_valid_utf8(bad_str, &tokens, &diag);
+            assert_eq!(
+                tokens.iter().map(|t| t.kind).collect::<Vec<_>>(),
+                vec![TokenKind::StringLiteral, TokenKind::Eof]
+            );
+            assert_eq!(diag.diagnostics.len(), 1);
+            assert_eq!(diag.diagnostics[0].message, "unterminated string literal");
+        }
+    }
+
+    #[test]
+    fn non_ascii_identifier_and_punctuation_diagnostics() {
+        let src = "let α = 1；";
+        let (tokens, diag) = Lexer::new(src).tokenize();
+        assert_all_spans_valid_utf8(src, &tokens, &diag);
+        assert_eq!(
+            tokens.iter().map(|t| t.kind).collect::<Vec<_>>(),
+            vec![
+                TokenKind::KwLet,
+                TokenKind::Error,
+                TokenKind::Eq,
+                TokenKind::IntLiteral,
+                TokenKind::Error,
+                TokenKind::Eof,
+            ]
+        );
+        assert_eq!(diag.diagnostics.len(), 2);
+        assert_eq!(diag.diagnostics[0].message, "unexpected character: 'α'");
+        assert_eq!(
+            diag.diagnostics[0].span,
+            Span::new(4, (4 + 'α'.len_utf8()) as Pos)
+        );
+        assert_eq!(diag.diagnostics[1].message, "unexpected character: '；'");
+
+        // Multi-char CJK identifier and mid-file stray BOM produce clean per-char diagnostics.
+        let cjk_and_stray_bom = "let 变量\u{FEFF} = 1;";
+        let (tokens2, diag2) = Lexer::new(cjk_and_stray_bom).tokenize();
+        assert_all_spans_valid_utf8(cjk_and_stray_bom, &tokens2, &diag2);
+        assert_eq!(diag2.diagnostics.len(), 3);
+        assert_eq!(diag2.diagnostics[0].message, "unexpected character: '变'");
+        assert_eq!(diag2.diagnostics[1].message, "unexpected character: '量'");
+        assert_eq!(
+            diag2.diagnostics[2].message,
+            "unexpected character: '\\u{feff}'"
         );
     }
 }

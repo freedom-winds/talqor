@@ -1,0 +1,82 @@
+// Official AWFY Talqor Permute benchmark (n = 6, checksum = 8660).
+
+def class Permute {
+    let count: Number.int64;
+    let v: Dataset.list;
+
+    def func _init() {
+        self.count = 0;
+        self.v = [];
+    }
+
+    def func benchmark() -> Number.int64 {
+        self.count = 0;
+        self.v = [0, 0, 0, 0, 0, 0];
+        self.permute(6);
+        return self.count;
+    }
+
+    def func permute(n: Number.int64) {
+        self.count = self.count + 1;
+        if (n != 0) {
+            let n1 = n - 1;
+            self.permute(n1);
+            let i = n1;
+            while (i >= 0) {
+                self.swap(n1, i);
+                self.permute(n1);
+                self.swap(n1, i);
+                i = i - 1;
+            }
+        }
+    }
+
+    def func swap(i: Number.int64, j: Number.int64) {
+        let arr = self.v;
+        let tmp = arr[i];
+        arr[i] = arr[j];
+        arr[j] = tmp;
+    }
+
+    def func verify_result(result: Number.int64) -> Const.bool {
+        return result == 8660;
+    }
+}
+
+// === AWFY HARNESS ===
+from time import now_ms;
+from harness import arg_or_default, report_sample, report_result;
+
+def func run_main() {
+    let samples = arg_or_default(1, 9);
+    let warmup = arg_or_default(2, 1);
+    let batch = arg_or_default(3, 100);
+    let inner_param = arg_or_default(4, 1);
+    let bench = new Permute();
+
+    for w in range(warmup) run {
+        for b in range(batch) run {
+            for k in range(inner_param) run {
+                if (not bench.verify_result(bench.benchmark())) {
+                    giveup "Checksum verification failed during warmup in Permute";
+                }
+            }
+        }
+    }
+
+    for s in range(samples) run {
+        let t0 = now_ms();
+        for b in range(batch) run {
+            for k in range(inner_param) run {
+                if (not bench.verify_result(bench.benchmark())) {
+                    giveup "Checksum verification failed in Permute";
+                }
+            }
+        }
+        let t1 = now_ms();
+        report_sample(t1 - t0, batch);
+    }
+    report_result(samples, batch, inner_param);
+}
+
+run_main();

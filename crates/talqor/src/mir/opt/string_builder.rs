@@ -11,6 +11,7 @@ use super::analysis::{
 };
 use super::intrinsic::MirRuntimeIntrinsic;
 use super::pass::{MirPass, OptLevel, PassContext, PassResult};
+use super::shape::{apply_shape_statement, initial_shape_analysis, operand_has_shape, ShapeAnalysis};
 
 #[derive(Debug, Default)]
 pub struct StringBuilderLoweringPass;
@@ -56,33 +57,31 @@ struct LoopCarriedRewrite {
     builder: LocalId,
     scalar_len: Option<LocalId>,
     length_only: bool,
-    remove_locals: BTreeSet<LocalId>,
+    remove_stmts: BTreeSet<(BlockId, usize)>,
     len_sites: BTreeSet<(BlockId, usize)>,
     clear_sites: BTreeMap<(BlockId, usize), LocalId>,
+    clear_temp_stmts: BTreeSet<(BlockId, usize)>,
     release_sites: BTreeSet<(BlockId, usize)>,
     initial_release: Option<MirStmt>,
     initially_empty: bool,
     capacity: i64,
 }
 
+type DefMap = BTreeMap<LocalId, (usize, MirRValue)>;
+
 fn lower_function_string_builders(func: &mut MirFunction) -> bool {
     let mut changed = false;
-    let use_counts = local_use_counts(func);
-    let mut next_local = func
-        .locals
-        .iter()
-        .map(|local| local.id)
-        .max()
-        .unwrap_or(0)
-        .saturating_add(1);
+    let mut next_local = func.locals.len() as LocalId;
 
     changed |= lower_loop_carried_string_builders(func, &mut next_local);
+    let use_counts = local_use_counts(func);
 
     for block_idx in 0..func.blocks.len() {
+        let mut shapes = initial_shape_analysis(func);
         let original = std::mem::take(&mut func.blocks[block_idx].stmts);
         let intermediate_concats = intermediate_concat_statements(&original);
-        let mut defs = BTreeMap::<LocalId, MirRValue>::new();
-        let mut rewritten = Vec::with_capacity(original.len());
+        let mut defs = DefMap::new();
+        let mut rewritten = Vec::<(Option<usize>, MirStmt)>::with_capacity(original.len());
 
         for (stmt_idx, stmt) in original.into_iter().enumerate() {
             let mut lowered = false;
@@ -93,37 +92,57 @@ fn lower_function_string_builders(func: &mut MirFunction) -> bool {
                     let mut pieces = Vec::new();
                     flatten_operand(left, &defs, &mut pieces, 0);
                     flatten_operand(right, &defs, &mut pieces, 0);
-                    let lower_chain = should_lower(func, &pieces);
+                    let lower_chain = should_lower(func, &shapes, &pieces);
                     let pieces = canonicalize_pieces(pieces);
 
                     if lower_chain {
-                        let mut removable = BTreeSet::new();
-                        collect_removable_string_defs(left, &defs, &mut removable);
-                        collect_removable_string_defs(right, &defs, &mut removable);
                         // MIR locals are not yet in SSA form: the concat result may
-                        // overwrite one of its inputs. A local-wide use count then
-                        // combines uses of the old and new versions. Keep that old
-                        // definition until MidMIR gives us versioned def-use chains.
-                        removable.remove(dst);
-                        if !removable
+                        // overwrite one of its inputs. Stop at `*dst` so any kept
+                        // prior definition retains its own inputs intact, and erase
+                        // folded definitions strictly by statement index.
+                        let mut visited = BTreeSet::new();
+                        let mut removable_locals = BTreeSet::new();
+                        let mut removable_stmts = BTreeSet::new();
+                        collect_removable_string_defs(
+                            left,
+                            *dst,
+                            &defs,
+                            &mut visited,
+                            &mut removable_locals,
+                            &mut removable_stmts,
+                            0,
+                        );
+                        collect_removable_string_defs(
+                            right,
+                            *dst,
+                            &defs,
+                            &mut visited,
+                            &mut removable_locals,
+                            &mut removable_stmts,
+                            0,
+                        );
+                        if !removable_locals
                             .iter()
                             .all(|local| use_counts.get(local).copied().unwrap_or(0) == 1)
+                            || pieces
+                                .iter()
+                                .any(|piece| piece_uses_any_local(piece, &removable_locals))
                         {
-                            note_definition(&stmt, &mut defs);
-                            rewritten.push(stmt);
+                            apply_shape_statement(&mut shapes, &stmt);
+                            note_definition(stmt_idx, &stmt, &mut defs);
+                            rewritten.push((Some(stmt_idx), stmt));
                             continue;
                         }
-                        rewritten.retain(|existing| {
-                            let MirStmt::Assign(existing_dst, _) = existing;
-                            !removable.contains(existing_dst)
+                        rewritten.retain(|(orig_idx, _)| {
+                            !orig_idx.is_some_and(|idx| removable_stmts.contains(&idx))
                         });
-                        rewritten.extend(build_builder_sequence(
-                            func,
-                            &mut next_local,
-                            *dst,
-                            pieces,
-                        ));
-                        defs.remove(dst);
+                        let built_stmts =
+                            build_builder_sequence(func, &mut next_local, *dst, pieces);
+                        for built in &built_stmts {
+                            apply_shape_statement(&mut shapes, built);
+                        }
+                        rewritten.extend(built_stmts.into_iter().map(|built| (None, built)));
+                        evict_local_and_dependents(*dst, &mut defs);
                         changed = true;
                         lowered = true;
                     }
@@ -131,12 +150,13 @@ fn lower_function_string_builders(func: &mut MirFunction) -> bool {
             }
 
             if !lowered {
-                note_definition(&stmt, &mut defs);
-                rewritten.push(stmt);
+                apply_shape_statement(&mut shapes, &stmt);
+                note_definition(stmt_idx, &stmt, &mut defs);
+                rewritten.push((Some(stmt_idx), stmt));
             }
         }
 
-        func.blocks[block_idx].stmts = rewritten;
+        func.blocks[block_idx].stmts = rewritten.into_iter().map(|(_, stmt)| stmt).collect();
     }
 
     changed
@@ -171,32 +191,84 @@ fn intermediate_concat_statements(stmts: &[MirStmt]) -> BTreeSet<usize> {
 /// consumes their values directly.
 fn collect_removable_string_defs(
     operand: &MirOperand,
-    defs: &BTreeMap<LocalId, MirRValue>,
-    removable: &mut BTreeSet<LocalId>,
+    keep_dst: LocalId,
+    defs: &DefMap,
+    visited: &mut BTreeSet<LocalId>,
+    removable_locals: &mut BTreeSet<LocalId>,
+    removable_stmts: &mut BTreeSet<usize>,
+    depth: usize,
 ) {
+    if depth > 8 {
+        return;
+    }
     let MirOperand::Local(local) = operand else {
         return;
     };
-    let Some(rvalue) = defs.get(local) else {
+    if *local == keep_dst || !visited.insert(*local) {
+        return;
+    }
+    let Some((stmt_idx, rvalue)) = defs.get(local) else {
         return;
     };
     match rvalue {
         MirRValue::Use(source) => {
-            removable.insert(*local);
-            collect_removable_string_defs(source, defs, removable);
+            removable_locals.insert(*local);
+            removable_stmts.insert(*stmt_idx);
+            collect_removable_string_defs(
+                source,
+                keep_dst,
+                defs,
+                visited,
+                removable_locals,
+                removable_stmts,
+                depth + 1,
+            );
         }
         MirRValue::StringLit(_) | MirRValue::StrFromInt(_) | MirRValue::StrFromFloat(_) => {
-            removable.insert(*local);
+            removable_locals.insert(*local);
+            removable_stmts.insert(*stmt_idx);
         }
-        MirRValue::RuntimeCall { func, .. } if func == "talqor_str_from_bool" => {
-            removable.insert(*local);
+        MirRValue::RuntimeCall { func, args, .. }
+            if func == "talqor_str_from_bool" && args.len() == 1 =>
+        {
+            removable_locals.insert(*local);
+            removable_stmts.insert(*stmt_idx);
         }
         MirRValue::StrConcat(left, right) => {
-            removable.insert(*local);
-            collect_removable_string_defs(left, defs, removable);
-            collect_removable_string_defs(right, defs, removable);
+            removable_locals.insert(*local);
+            removable_stmts.insert(*stmt_idx);
+            collect_removable_string_defs(
+                left,
+                keep_dst,
+                defs,
+                visited,
+                removable_locals,
+                removable_stmts,
+                depth + 1,
+            );
+            collect_removable_string_defs(
+                right,
+                keep_dst,
+                defs,
+                visited,
+                removable_locals,
+                removable_stmts,
+                depth + 1,
+            );
         }
         _ => {}
+    }
+}
+
+fn piece_uses_any_local(piece: &StringPiece, locals: &BTreeSet<LocalId>) -> bool {
+    match piece {
+        StringPiece::Literal(_) => false,
+        StringPiece::StringValue(op)
+        | StringPiece::IntValue(op)
+        | StringPiece::FloatValue(op)
+        | StringPiece::BoolValue(op) => {
+            matches!(op, MirOperand::Local(local) if locals.contains(local))
+        }
     }
 }
 
@@ -263,24 +335,25 @@ fn count_operand_use(operand: &MirOperand, counts: &mut BTreeMap<LocalId, usize>
 
 fn flatten_operand(
     operand: &MirOperand,
-    defs: &BTreeMap<LocalId, MirRValue>,
+    defs: &DefMap,
     pieces: &mut Vec<StringPiece>,
     depth: usize,
 ) {
-    flatten_operand_preserving(operand, defs, pieces, depth, None);
+    flatten_operand_preserving(operand, defs, pieces, depth, &[]);
 }
 
 /// Expand a transient string expression into append pieces, optionally
-/// treating one loop-carried local as an opaque leaf.  A block can contain
-/// several `text = text + suffix` updates; after the first update has been
-/// noted in `defs`, following that local back through the map would otherwise
-/// create a synthetic self-cycle and hide the later append site.
+/// treating loop-carried accumulator/alias locals as opaque leaves. A block can
+/// contain several `text = text + suffix` updates; after an earlier update has
+/// been noted in `defs`, following the accumulator or its pre-copy-prop alias
+/// back through the map would either create a synthetic cycle or duplicate the
+/// earlier append pieces.
 fn flatten_operand_preserving(
     operand: &MirOperand,
-    defs: &BTreeMap<LocalId, MirRValue>,
+    defs: &DefMap,
     pieces: &mut Vec<StringPiece>,
     depth: usize,
-    preserved_local: Option<LocalId>,
+    preserved_locals: &[LocalId],
 ) {
     if depth > 8 {
         pieces.push(StringPiece::StringValue(operand.clone()));
@@ -292,14 +365,14 @@ fn flatten_operand_preserving(
         return;
     };
 
-    if preserved_local == Some(*local) {
+    if preserved_locals.contains(local) {
         pieces.push(StringPiece::StringValue(operand.clone()));
         return;
     }
 
-    match defs.get(local) {
+    match defs.get(local).map(|(_, rvalue)| rvalue) {
         Some(MirRValue::Use(op)) => {
-            flatten_operand_preserving(op, defs, pieces, depth + 1, preserved_local);
+            flatten_operand_preserving(op, defs, pieces, depth + 1, preserved_locals);
         }
         Some(MirRValue::StringLit(text)) => {
             pieces.push(StringPiece::Literal(text.clone()));
@@ -316,20 +389,22 @@ fn flatten_operand_preserving(
             pieces.push(StringPiece::BoolValue(args[0].clone()));
         }
         Some(MirRValue::StrConcat(left, right)) => {
-            flatten_operand_preserving(left, defs, pieces, depth + 1, preserved_local);
-            flatten_operand_preserving(right, defs, pieces, depth + 1, preserved_local);
+            flatten_operand_preserving(left, defs, pieces, depth + 1, preserved_locals);
+            flatten_operand_preserving(right, defs, pieces, depth + 1, preserved_locals);
         }
         _ => pieces.push(StringPiece::StringValue(operand.clone())),
     }
 }
 
-fn should_lower(func: &MirFunction, pieces: &[StringPiece]) -> bool {
+fn should_lower(func: &MirFunction, shapes: &ShapeAnalysis, pieces: &[StringPiece]) -> bool {
     if pieces.len() < 3 {
         return false;
     }
     pieces.iter().all(|piece| match piece {
         StringPiece::Literal(_) => true,
-        StringPiece::StringValue(operand) => operand_is_string(func, operand),
+        StringPiece::StringValue(operand) => {
+            operand_is_string(func, operand) && operand_has_shape(shapes, operand, TyKind::String)
+        }
         StringPiece::IntValue(operand) => operand_ty(func, operand) == Some(TyKind::Int64),
         StringPiece::FloatValue(operand) => operand_ty(func, operand) == Some(TyKind::Float64),
         StringPiece::BoolValue(operand) => operand_ty(func, operand) == Some(TyKind::Bool),
@@ -343,6 +418,10 @@ fn build_builder_sequence(
     pieces: Vec<StringPiece>,
 ) -> Vec<MirStmt> {
     let builder = push_local(func, next_local, "_sb", TyKind::String);
+    // `StringBuilderFinish` hands off `builder`'s sole heap reference directly
+    // to `dst` without retaining, so `builder` must not be released again by
+    // backend function-exit ARC cleanup.
+    func.moved_locals.insert(builder);
     let estimated_capacity = estimated_capacity(&pieces);
     let mut stmts = Vec::with_capacity(pieces.len() + 2);
     stmts.push(MirStmt::Assign(
@@ -441,7 +520,7 @@ fn lower_loop_carried_string_builders(func: &mut MirFunction, next_local: &mut L
         } else {
             rewrite.builder = push_local(func, next_local, "_text_sink", TyKind::String);
         }
-        apply_loop_carried_rewrite(func, rewrite);
+        apply_loop_carried_rewrite(func, next_local, rewrite);
         changed = true;
     }
     changed
@@ -457,6 +536,23 @@ fn find_loop_carried_rewrite(func: &MirFunction) -> Option<LoopCarriedRewrite> {
         let Some(preheader) = loop_info.preheader else {
             continue;
         };
+        if loop_info.exit_blocks.is_empty()
+            || loop_info.body.iter().any(|&body_block| {
+                matches!(
+                    func.blocks[body_block as usize].terminator.as_ref(),
+                    Some(
+                        crate::mir::MirTerminator::Return(_)
+                            | crate::mir::MirTerminator::ReturnVoid
+                    )
+                )
+            })
+            || !loop_info.exit_blocks.iter().all(|&exit_block| {
+                let preds = cfg.predecessors(exit_block);
+                !preds.is_empty() && preds.iter().all(|pred| loop_info.body.contains(pred))
+            })
+        {
+            continue;
+        }
         for block_id in loop_info.body.iter().copied() {
             let Some(rewrite) = find_loop_carried_rewrite_in_block(
                 func,
@@ -481,36 +577,53 @@ fn find_loop_carried_rewrite_in_block(
     block_id: BlockId,
 ) -> Option<LoopCarriedRewrite> {
     let block = &func.blocks[block_id as usize];
-    let mut defs = BTreeMap::<LocalId, MirRValue>::new();
+    let mut defs = DefMap::new();
+    let mut shapes = initial_shape_analysis(func);
     for (stmt_idx, stmt) in block.stmts.iter().enumerate() {
         let MirStmt::Assign(accumulator, MirRValue::Use(MirOperand::Local(src))) = stmt else {
-            note_definition(stmt, &mut defs);
+            apply_shape_statement(&mut shapes, stmt);
+            note_definition(stmt_idx, stmt, &mut defs);
             continue;
         };
         if local_ty(func, *accumulator) != Some(TyKind::String) {
-            note_definition(stmt, &mut defs);
+            apply_shape_statement(&mut shapes, stmt);
+            note_definition(stmt_idx, stmt, &mut defs);
             continue;
-        }
+        };
 
         let mut pieces = Vec::new();
         flatten_operand(&MirOperand::Local(*src), &defs, &mut pieces, 0);
         let pieces = canonicalize_pieces(pieces);
-        if !is_loop_carried_accumulator(*accumulator, &pieces) {
-            note_definition(stmt, &mut defs);
+        if !is_loop_carried_accumulator(*accumulator, None, &pieces) {
+            apply_shape_statement(&mut shapes, stmt);
+            note_definition(stmt_idx, stmt, &mut defs);
             continue;
         }
         let primary_pieces = pieces[1..].to_vec();
         if primary_pieces.is_empty()
             || !primary_pieces
                 .iter()
-                .all(|piece| loop_piece_is_supported(func, piece))
+                .all(|piece| loop_piece_is_supported(func, &shapes, piece))
         {
-            note_definition(stmt, &mut defs);
+            apply_shape_statement(&mut shapes, stmt);
+            note_definition(stmt_idx, stmt, &mut defs);
             continue;
         }
 
+        let mut visited = BTreeSet::new();
         let mut remove_locals = BTreeSet::new();
-        collect_def_tree(*src, &defs, &mut remove_locals);
+        let mut remove_stmts = BTreeSet::new();
+        let primary_stops = [*accumulator];
+        collect_def_tree(
+            block_id,
+            *src,
+            &primary_stops,
+            &defs,
+            &mut visited,
+            &mut remove_locals,
+            &mut remove_stmts,
+            0,
+        );
         remove_locals.remove(accumulator);
 
         // A source-level `if` often puts a second `text = text + suffix`
@@ -527,9 +640,10 @@ fn find_loop_carried_rewrite_in_block(
             (block_id, stmt_idx),
             &mut append_sites,
             &mut remove_locals,
+            &mut remove_stmts,
         );
 
-        let Some((len_sites, clear_sites, release_sites, initial_release)) =
+        let Some((len_sites, clear_sites, clear_temp_stmts, release_sites, initial_release)) =
             analyze_accumulator_loop_uses(
                 func,
                 loop_info,
@@ -537,10 +651,12 @@ fn find_loop_carried_rewrite_in_block(
                 block_id,
                 stmt_idx,
                 &remove_locals,
+                &remove_stmts,
                 &append_sites,
             )
         else {
-            note_definition(stmt, &mut defs);
+            apply_shape_statement(&mut shapes, stmt);
+            note_definition(stmt_idx, stmt, &mut defs);
             continue;
         };
 
@@ -550,7 +666,8 @@ fn find_loop_carried_rewrite_in_block(
                 && (release_sites.len() != 1
                     || !release_sites.contains(&(block_id, stmt_idx.saturating_sub(1)))))
         {
-            note_definition(stmt, &mut defs);
+            apply_shape_statement(&mut shapes, stmt);
+            note_definition(stmt_idx, stmt, &mut defs);
             continue;
         }
         let mut capacity = estimate_loop_capacity(func, loop_info, inductions, &primary_pieces);
@@ -558,20 +675,40 @@ fn find_loop_carried_rewrite_in_block(
             let per_iter = append_sites
                 .values()
                 .map(|pieces| estimated_capacity(pieces))
-                .sum::<i64>()
+                .fold(0i64, i64::saturating_add)
                 .max(1);
             capacity = reset_capacity_hint(func, &len_sites, per_iter)
                 .unwrap_or_else(|| per_iter.saturating_mul(64).saturating_add(16))
                 .max(16);
         }
-        let length_only = initially_empty
-            && append_sites
-                .values()
-                .flatten()
-                .all(|piece| matches!(piece, StringPiece::Literal(_)))
+        let all_exits_len_only = initially_empty
+            && !loop_info.exit_blocks.is_empty()
             && loop_info.exit_blocks.iter().all(|exit_block| {
                 sink_only_exit_len_sites(func, *exit_block, *accumulator).is_some()
             });
+        let length_only = all_exits_len_only
+            && append_sites
+                .values()
+                .flatten()
+                .all(|piece| matches!(piece, StringPiece::Literal(_)));
+        if !length_only
+            && !loop_builder_shapes_are_valid(
+                func,
+                loop_info,
+                *accumulator,
+                all_exits_len_only,
+                &append_sites,
+                &remove_stmts,
+                &len_sites,
+                &clear_sites,
+                &clear_temp_stmts,
+                &release_sites,
+            )
+        {
+            apply_shape_statement(&mut shapes, stmt);
+            note_definition(stmt_idx, stmt, &mut defs);
+            continue;
+        }
         return Some(LoopCarriedRewrite {
             preheader,
             exit_blocks: loop_info.exit_blocks.clone(),
@@ -580,9 +717,10 @@ fn find_loop_carried_rewrite_in_block(
             builder: 0,
             scalar_len: None,
             length_only,
-            remove_locals,
+            remove_stmts,
             len_sites,
             clear_sites,
+            clear_temp_stmts,
             release_sites,
             initial_release,
             initially_empty,
@@ -603,42 +741,73 @@ fn collect_additional_loop_append_sites(
     primary_site: (BlockId, usize),
     append_sites: &mut BTreeMap<(BlockId, usize), Vec<StringPiece>>,
     remove_locals: &mut BTreeSet<LocalId>,
+    remove_stmts: &mut BTreeSet<(BlockId, usize)>,
 ) {
     for block_id in &loop_info.body {
-        let mut defs = BTreeMap::<LocalId, MirRValue>::new();
+        let mut defs = DefMap::new();
+        let mut shapes = initial_shape_analysis(func);
         for (stmt_idx, stmt) in func.blocks[*block_id as usize].stmts.iter().enumerate() {
             let MirStmt::Assign(dst, rvalue) = stmt;
             let site = (*block_id, stmt_idx);
             if site != primary_site {
                 if let MirRValue::Use(MirOperand::Local(src)) = rvalue {
                     if local_ty(func, *dst) == Some(TyKind::String) && *dst == accumulator {
+                        let current_acc_alias = match defs.get(&accumulator) {
+                            Some((prev_idx, MirRValue::Use(MirOperand::Local(alias))))
+                                if append_sites.contains_key(&(*block_id, *prev_idx)) =>
+                            {
+                                Some(*alias)
+                            }
+                            _ => None,
+                        };
+                        let mut stop_locals = vec![accumulator];
+                        if let Some(alias) = current_acc_alias {
+                            if alias != accumulator {
+                                stop_locals.push(alias);
+                            }
+                        }
                         let mut pieces = Vec::new();
                         flatten_operand_preserving(
                             &MirOperand::Local(*src),
                             &defs,
                             &mut pieces,
                             0,
-                            Some(accumulator),
+                            &stop_locals,
                         );
                         let pieces = canonicalize_pieces(pieces);
-                        if is_loop_carried_accumulator(accumulator, &pieces) {
+                        if is_loop_carried_accumulator(accumulator, current_acc_alias, &pieces) {
                             let append_pieces = pieces[1..].to_vec();
                             if !append_pieces.is_empty()
                                 && append_pieces
                                     .iter()
-                                    .all(|piece| loop_piece_is_supported(func, piece))
+                                    .all(|piece| loop_piece_is_supported(func, &shapes, piece))
                             {
-                                let mut removable = BTreeSet::new();
-                                collect_def_tree(*src, &defs, &mut removable);
-                                removable.remove(&accumulator);
+                                let mut visited = BTreeSet::new();
+                                let mut removable_locals = BTreeSet::new();
+                                let mut removable_stmts = BTreeSet::new();
+                                collect_def_tree(
+                                    *block_id,
+                                    *src,
+                                    &stop_locals,
+                                    &defs,
+                                    &mut visited,
+                                    &mut removable_locals,
+                                    &mut removable_stmts,
+                                    0,
+                                );
+                                for stop in &stop_locals {
+                                    removable_locals.remove(stop);
+                                }
                                 append_sites.insert(site, append_pieces);
-                                remove_locals.extend(removable);
+                                remove_locals.extend(removable_locals);
+                                remove_stmts.extend(removable_stmts);
                             }
                         }
                     }
                 }
             }
-            note_definition(stmt, &mut defs);
+            apply_shape_statement(&mut shapes, stmt);
+            note_definition(stmt_idx, stmt, &mut defs);
         }
     }
 }
@@ -677,23 +846,18 @@ fn format_float_constant(value: f64) -> String {
 }
 
 fn local_is_empty_string_in_block(func: &MirFunction, block_id: BlockId, local: LocalId) -> bool {
-    let defs = func.blocks[block_id as usize]
-        .stmts
-        .iter()
-        .filter_map(|stmt| {
-            let MirStmt::Assign(dst, value) = stmt;
-            Some((*dst, value))
-        })
-        .collect::<BTreeMap<_, _>>();
-    let mut current = local;
-    for _ in 0..8 {
-        match defs.get(&current) {
-            Some(MirRValue::StringLit(text)) => return text.is_empty(),
-            Some(MirRValue::Use(MirOperand::Local(next))) => current = *next,
-            _ => return false,
-        }
+    let mut empty_state = BTreeMap::<LocalId, bool>::new();
+    for MirStmt::Assign(dst, value) in &func.blocks[block_id as usize].stmts {
+        let is_empty = match value {
+            MirRValue::StringLit(text) | MirRValue::ImmortalStringLit(text) => text.is_empty(),
+            MirRValue::Use(MirOperand::Local(src)) => {
+                empty_state.get(src).copied().unwrap_or(false)
+            }
+            _ => false,
+        };
+        empty_state.insert(*dst, is_empty);
     }
-    false
+    empty_state.get(&local).copied().unwrap_or(false)
 }
 
 fn reset_capacity_hint(
@@ -729,60 +893,213 @@ fn reset_capacity_hint(
     })
 }
 
-fn is_loop_carried_accumulator(accumulator: LocalId, pieces: &[StringPiece]) -> bool {
+fn is_loop_carried_accumulator(
+    accumulator: LocalId,
+    current_acc_alias: Option<LocalId>,
+    pieces: &[StringPiece],
+) -> bool {
     matches!(
         pieces.first(),
-        Some(StringPiece::StringValue(MirOperand::Local(local))) if *local == accumulator
+        Some(StringPiece::StringValue(MirOperand::Local(local)))
+            if *local == accumulator || current_acc_alias == Some(*local)
     )
 }
 
-fn loop_piece_is_supported(func: &MirFunction, piece: &StringPiece) -> bool {
+fn loop_piece_is_supported(
+    func: &MirFunction,
+    shapes: &ShapeAnalysis,
+    piece: &StringPiece,
+) -> bool {
     match piece {
         StringPiece::Literal(_) => true,
-        StringPiece::StringValue(operand) => operand_is_string(func, operand),
+        StringPiece::StringValue(operand) => {
+            operand_is_string(func, operand) && operand_has_shape(shapes, operand, TyKind::String)
+        }
         StringPiece::IntValue(operand) => operand_ty(func, operand) == Some(TyKind::Int64),
         StringPiece::FloatValue(operand) => operand_ty(func, operand) == Some(TyKind::Float64),
         StringPiece::BoolValue(operand) => operand_ty(func, operand) == Some(TyKind::Bool),
     }
 }
 
+fn loop_builder_shapes_are_valid(
+    func: &MirFunction,
+    loop_info: &LoopInfo,
+    accumulator: LocalId,
+    all_exits_len_only: bool,
+    append_sites: &BTreeMap<(BlockId, usize), Vec<StringPiece>>,
+    remove_stmts: &BTreeSet<(BlockId, usize)>,
+    len_sites: &BTreeSet<(BlockId, usize)>,
+    clear_sites: &BTreeMap<(BlockId, usize), LocalId>,
+    clear_temp_stmts: &BTreeSet<(BlockId, usize)>,
+    release_sites: &BTreeSet<(BlockId, usize)>,
+) -> bool {
+    // Simulate post-rewrite block-level shape verification using a probe local
+    // (`builder_probe`) of type `TyKind::String` standing in for `rewrite.builder`.
+    let mut probe_func = func.clone();
+    let builder_probe = probe_func.locals.len() as LocalId;
+    probe_func.locals.push(MirLocal {
+        id: builder_probe,
+        name: "_sb_probe".to_string(),
+        ty: TyKind::String,
+    });
+    let builder_op = MirOperand::Local(builder_probe);
+
+    for &block_id in &loop_info.body {
+        let mut shapes = initial_shape_analysis(&probe_func);
+        for (idx, stmt) in func.blocks[block_id as usize].stmts.iter().enumerate() {
+            let site = (block_id, idx);
+            if let Some(pieces) = append_sites.get(&site) {
+                for piece in pieces {
+                    let built = build_append_stmt(builder_probe, piece.clone());
+                    let MirStmt::Assign(_, ref rvalue) = built;
+                    if let MirRValue::RuntimeCall {
+                        func: ref callee,
+                        ref args,
+                        ..
+                    } = rvalue
+                    {
+                        if let Some(intrinsic) = MirRuntimeIntrinsic::from_runtime_name(callee) {
+                            for (arg, expected) in args.iter().zip(intrinsic.arg_types().iter()) {
+                                if !operand_has_shape(&shapes, arg, *expected) {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                    apply_shape_statement(&mut shapes, &built);
+                }
+                continue;
+            }
+            if len_sites.contains(&site) || clear_sites.contains_key(&site) {
+                if !operand_has_shape(&shapes, &builder_op, TyKind::String) {
+                    return false;
+                }
+                continue;
+            }
+            if release_sites.contains(&site)
+                || remove_stmts.contains(&site)
+                || clear_temp_stmts.contains(&site)
+            {
+                continue;
+            }
+            apply_shape_statement(&mut shapes, stmt);
+        }
+    }
+
+    if all_exits_len_only {
+        for &exit_block in &loop_info.exit_blocks {
+            if let Some(exit_len_sites) = sink_only_exit_len_sites(func, exit_block, accumulator) {
+                let mut shapes = initial_shape_analysis(&probe_func);
+                for (idx, stmt) in func.blocks[exit_block as usize].stmts.iter().enumerate() {
+                    if exit_len_sites.contains(&idx) {
+                        if !operand_has_shape(&shapes, &builder_op, TyKind::String) {
+                            return false;
+                        }
+                    } else {
+                        apply_shape_statement(&mut shapes, stmt);
+                    }
+                }
+            }
+        }
+    }
+
+    true
+}
+
 fn collect_def_tree(
+    block_id: BlockId,
     local: LocalId,
-    defs: &BTreeMap<LocalId, MirRValue>,
+    stop_locals: &[LocalId],
+    defs: &DefMap,
+    visited: &mut BTreeSet<LocalId>,
     remove_locals: &mut BTreeSet<LocalId>,
+    remove_stmts: &mut BTreeSet<(BlockId, usize)>,
+    depth: usize,
 ) {
-    if !remove_locals.insert(local) {
+    if depth > 8 || stop_locals.contains(&local) || !visited.insert(local) {
         return;
     }
-    let Some(rvalue) = defs.get(&local) else {
+    let Some((stmt_idx, rvalue)) = defs.get(&local) else {
         return;
     };
     match rvalue {
         MirRValue::Use(operand) => {
-            collect_def_operand(operand, defs, remove_locals);
+            remove_locals.insert(local);
+            remove_stmts.insert((block_id, *stmt_idx));
+            collect_def_operand(
+                block_id,
+                operand,
+                stop_locals,
+                defs,
+                visited,
+                remove_locals,
+                remove_stmts,
+                depth + 1,
+            );
         }
-        // These nodes materialize a string from a scalar. Remove the string
-        // node, but keep the scalar producer: the direct builder append still
-        // consumes that value after lowering.
-        MirRValue::StrFromInt(_) | MirRValue::StrFromFloat(_) => {}
+        // These nodes materialize a string from a literal or scalar. Remove
+        // the string node, but keep any scalar producer: the direct builder
+        // append still consumes that value after lowering.
+        MirRValue::StringLit(_) | MirRValue::StrFromInt(_) | MirRValue::StrFromFloat(_) => {
+            remove_locals.insert(local);
+            remove_stmts.insert((block_id, *stmt_idx));
+        }
         MirRValue::RuntimeCall { func, args, .. }
-            if func == "talqor_str_from_bool" && args.len() == 1 => {}
+            if func == "talqor_str_from_bool" && args.len() == 1 =>
+        {
+            remove_locals.insert(local);
+            remove_stmts.insert((block_id, *stmt_idx));
+        }
         MirRValue::StrConcat(left, right) => {
-            collect_def_operand(left, defs, remove_locals);
-            collect_def_operand(right, defs, remove_locals);
+            remove_locals.insert(local);
+            remove_stmts.insert((block_id, *stmt_idx));
+            collect_def_operand(
+                block_id,
+                left,
+                stop_locals,
+                defs,
+                visited,
+                remove_locals,
+                remove_stmts,
+                depth + 1,
+            );
+            collect_def_operand(
+                block_id,
+                right,
+                stop_locals,
+                defs,
+                visited,
+                remove_locals,
+                remove_stmts,
+                depth + 1,
+            );
         }
         _ => {}
     }
 }
 
 fn collect_def_operand(
+    block_id: BlockId,
     operand: &MirOperand,
-    defs: &BTreeMap<LocalId, MirRValue>,
+    stop_locals: &[LocalId],
+    defs: &DefMap,
+    visited: &mut BTreeSet<LocalId>,
     remove_locals: &mut BTreeSet<LocalId>,
+    remove_stmts: &mut BTreeSet<(BlockId, usize)>,
+    depth: usize,
 ) {
     if let MirOperand::Local(local) = operand {
         if defs.contains_key(local) {
-            collect_def_tree(*local, defs, remove_locals);
+            collect_def_tree(
+                block_id,
+                *local,
+                stop_locals,
+                defs,
+                visited,
+                remove_locals,
+                remove_stmts,
+                depth,
+            );
         }
     }
 }
@@ -794,46 +1111,60 @@ fn analyze_accumulator_loop_uses(
     rewrite_block: BlockId,
     rewrite_stmt_idx: usize,
     remove_locals: &BTreeSet<LocalId>,
+    remove_stmts: &BTreeSet<(BlockId, usize)>,
     append_sites: &BTreeMap<(BlockId, usize), Vec<StringPiece>>,
 ) -> Option<(
     BTreeSet<(BlockId, usize)>,
     BTreeMap<(BlockId, usize), LocalId>,
     BTreeSet<(BlockId, usize)>,
+    BTreeSet<(BlockId, usize)>,
     Option<MirStmt>,
 )> {
+    let mut forbidden_piece_locals = remove_locals.clone();
+    forbidden_piece_locals.insert(accumulator);
+    if append_sites
+        .values()
+        .flatten()
+        .any(|piece| piece_uses_any_local(piece, &forbidden_piece_locals))
+    {
+        return None;
+    }
+
     let uses = local_use_counts(func);
     let mut len_sites = BTreeSet::new();
     let mut clear_sites = BTreeMap::new();
+    let mut clear_temp_stmts = BTreeSet::new();
     let mut release_sites = BTreeSet::new();
     let mut initial_release = None;
     for block_id in &loop_info.body {
-        let mut defs = BTreeMap::<LocalId, MirRValue>::new();
+        let mut defs = DefMap::new();
         for (stmt_idx, stmt) in func.blocks[*block_id as usize].stmts.iter().enumerate() {
             let MirStmt::Assign(dst, rvalue) = stmt;
             if *dst == accumulator {
                 if (*block_id == rewrite_block && stmt_idx == rewrite_stmt_idx)
                     || append_sites.contains_key(&(*block_id, stmt_idx))
                 {
-                    note_definition(stmt, &mut defs);
+                    note_definition(stmt_idx, stmt, &mut defs);
                     continue;
                 }
                 let MirRValue::Use(MirOperand::Local(empty_local)) = rvalue else {
                     return None;
                 };
-                if !matches!(defs.get(empty_local), Some(MirRValue::StringLit(text)) if text.is_empty())
-                    || uses.get(empty_local).copied().unwrap_or(0) != 1
-                {
+                let Some((empty_stmt_idx, MirRValue::StringLit(text))) = defs.get(empty_local)
+                else {
+                    return None;
+                };
+                if !text.is_empty() || uses.get(empty_local).copied().unwrap_or(0) != 1 {
                     return None;
                 }
                 clear_sites.insert((*block_id, stmt_idx), *empty_local);
-                note_definition(stmt, &mut defs);
+                clear_temp_stmts.insert((*block_id, *empty_stmt_idx));
+                note_definition(stmt_idx, stmt, &mut defs);
                 continue;
             }
-            if tagged_string_len_local(rvalue)
-                .is_some_and(|local| local == accumulator || remove_locals.contains(&local))
-            {
+            if tagged_string_len_local(rvalue) == Some(accumulator) {
                 len_sites.insert((*block_id, stmt_idx));
-                note_definition(stmt, &mut defs);
+                note_definition(stmt_idx, stmt, &mut defs);
                 continue;
             }
             if let Some(released) = tagged_arc_release_local(rvalue) {
@@ -842,7 +1173,7 @@ fn analyze_accumulator_loop_uses(
                     if released == accumulator {
                         initial_release.get_or_insert_with(|| stmt.clone());
                     }
-                    note_definition(stmt, &mut defs);
+                    note_definition(stmt_idx, stmt, &mut defs);
                     continue;
                 }
             }
@@ -850,21 +1181,58 @@ fn analyze_accumulator_loop_uses(
                 || remove_locals
                     .iter()
                     .any(|local| rvalue_uses_local(rvalue, *local)))
-                && !remove_locals.contains(dst)
+                && !remove_stmts.contains(&(*block_id, stmt_idx))
             {
                 return None;
             }
-            note_definition(stmt, &mut defs);
+            note_definition(stmt_idx, stmt, &mut defs);
         }
         if func.blocks[*block_id as usize]
             .terminator
             .as_ref()
-            .is_some_and(|term| terminator_uses_local(term, accumulator))
+            .is_some_and(|term| {
+                terminator_uses_local(term, accumulator)
+                    || remove_locals
+                        .iter()
+                        .any(|local| terminator_uses_local(term, *local))
+            })
         {
             return None;
         }
     }
-    Some((len_sites, clear_sites, release_sites, initial_release))
+
+    // Verify every removed temporary local has zero surviving uses across the
+    // entire function (including terminators and blocks outside the loop):
+    // every non-ARC-release/non-append-chain use must be strictly 1 (or exact
+    // 0 surviving uses after deleting `remove_stmts`, `release_sites`, and
+    // replacing `append_sites`).
+    let mut eliminated_uses = BTreeMap::<LocalId, usize>::new();
+    for &(site_block, site_idx) in remove_stmts
+        .iter()
+        .chain(release_sites.iter())
+        .chain(append_sites.keys())
+    {
+        if let Some(MirStmt::Assign(_, rvalue)) =
+            func.blocks.get(site_block as usize).and_then(|b| b.stmts.get(site_idx))
+        {
+            count_rvalue_uses(rvalue, &mut eliminated_uses);
+        }
+    }
+    for local in remove_locals {
+        let total = uses.get(local).copied().unwrap_or(0);
+        let eliminated = eliminated_uses.get(local).copied().unwrap_or(0);
+        if total == 0 || total != eliminated {
+            return None;
+        }
+    }
+
+    Some((
+        len_sites,
+        clear_sites,
+        clear_temp_stmts,
+        release_sites,
+        initial_release,
+    ))
 }
 
 fn tagged_arc_release_local(rvalue: &MirRValue) -> Option<LocalId> {
@@ -953,7 +1321,18 @@ fn terminator_uses_local(term: &crate::mir::MirTerminator, needle: LocalId) -> b
     }
 }
 
-fn apply_loop_carried_rewrite(func: &mut MirFunction, rewrite: LoopCarriedRewrite) {
+fn apply_loop_carried_rewrite(
+    func: &mut MirFunction,
+    next_local: &mut LocalId,
+    rewrite: LoopCarriedRewrite,
+) {
+    let all_exits_len_only = rewrite.initially_empty
+        && !rewrite.exit_blocks.is_empty()
+        && rewrite
+            .exit_blocks
+            .iter()
+            .all(|exit_block| sink_only_exit_len_sites(func, *exit_block, rewrite.accumulator).is_some());
+
     if let Some(length) = rewrite.scalar_len {
         func.blocks[rewrite.preheader as usize]
             .stmts
@@ -985,8 +1364,23 @@ fn apply_loop_carried_rewrite(func: &mut MirFunction, rewrite: LoopCarriedRewrit
                     ],
                 ),
             ));
-        if let Some(release) = rewrite.initial_release.clone() {
-            func.blocks[rewrite.preheader as usize].stmts.push(release);
+        if let Some(MirStmt::Assign(_, release_rvalue)) = rewrite.initial_release.clone() {
+            let rel_dummy = push_local(func, next_local, "_sb_rel", TyKind::Int64);
+            func.blocks[rewrite.preheader as usize]
+                .stmts
+                .push(MirStmt::Assign(rel_dummy, release_rvalue));
+        }
+    } else if rewrite.scalar_len.is_none() && !all_exits_len_only && rewrite.initially_empty {
+        // Every exit block unconditionally overwrites `rewrite.accumulator`
+        // with `StringBuilderFinish(rewrite.builder)` while the in-loop
+        // `release_sites` are deleted; release `accumulator`'s preheader empty
+        // string once before entering the loop so an owned empty literal or
+        // retained empty alias never leaks.
+        if let Some(MirStmt::Assign(_, release_rvalue)) = rewrite.initial_release.clone() {
+            let rel_dummy = push_local(func, next_local, "_sb_rel", TyKind::Int64);
+            func.blocks[rewrite.preheader as usize]
+                .stmts
+                .push(MirStmt::Assign(rel_dummy, release_rvalue));
         }
     }
 
@@ -994,17 +1388,14 @@ fn apply_loop_carried_rewrite(func: &mut MirFunction, rewrite: LoopCarriedRewrit
         .append_sites
         .keys()
         .map(|(block, _)| *block)
+        .chain(rewrite.remove_stmts.iter().map(|(block, _)| *block))
         .chain(rewrite.len_sites.iter().map(|(block, _)| *block))
         .chain(rewrite.clear_sites.keys().map(|(block, _)| *block))
+        .chain(rewrite.clear_temp_stmts.iter().map(|(block, _)| *block))
         .chain(rewrite.release_sites.iter().map(|(block, _)| *block))
         .collect::<BTreeSet<_>>();
     for block_id in touched_blocks {
         let original = std::mem::take(&mut func.blocks[block_id as usize].stmts);
-        let clear_temporaries = rewrite
-            .clear_sites
-            .iter()
-            .filter_map(|((site_block, _), local)| (*site_block == block_id).then_some(*local))
-            .collect::<BTreeSet<_>>();
         let append_count = rewrite
             .append_sites
             .iter()
@@ -1054,11 +1445,10 @@ fn apply_loop_carried_rewrite(func: &mut MirFunction, rewrite: LoopCarriedRewrit
                 replacement.push(MirStmt::Assign(dst, value));
                 continue;
             }
-            if rewrite.release_sites.contains(&(block_id, idx)) {
-                continue;
-            }
-            let MirStmt::Assign(dst, _) = &stmt;
-            if rewrite.remove_locals.contains(dst) || clear_temporaries.contains(dst) {
+            if rewrite.release_sites.contains(&(block_id, idx))
+                || rewrite.remove_stmts.contains(&(block_id, idx))
+                || rewrite.clear_temp_stmts.contains(&(block_id, idx))
+            {
                 continue;
             }
             replacement.push(stmt);
@@ -1066,8 +1456,10 @@ fn apply_loop_carried_rewrite(func: &mut MirFunction, rewrite: LoopCarriedRewrit
         func.blocks[block_id as usize].stmts = replacement;
     }
 
-    for exit_block in rewrite.exit_blocks {
-        if let Some(len_sites) = sink_only_exit_len_sites(func, exit_block, rewrite.accumulator) {
+    if all_exits_len_only {
+        for exit_block in rewrite.exit_blocks {
+            let len_sites = sink_only_exit_len_sites(func, exit_block, rewrite.accumulator)
+                .expect("all exits verified as sink-only len sites");
             let original = std::mem::take(&mut func.blocks[exit_block as usize].stmts);
             func.blocks[exit_block as usize].stmts = original
                 .into_iter()
@@ -1090,7 +1482,10 @@ fn apply_loop_carried_rewrite(func: &mut MirFunction, rewrite: LoopCarriedRewrit
                     }
                 })
                 .collect();
-        } else if rewrite.scalar_len.is_none() {
+        }
+    } else if rewrite.scalar_len.is_none() {
+        func.moved_locals.insert(rewrite.builder);
+        for exit_block in rewrite.exit_blocks {
             func.blocks[exit_block as usize].stmts.insert(
                 0,
                 MirStmt::Assign(
@@ -1219,8 +1614,8 @@ fn loop_trip_count(
         MirOperand::ConstFloat(_) | MirOperand::ConstBool(_) => return None,
     };
     let step = match induction.update_op {
-        super::analysis::InductionUpdateOp::Add => raw_step,
-        super::analysis::InductionUpdateOp::Sub => raw_step.checked_neg()?,
+        super::analysis::InductionUpdateOp::Add => i128::from(raw_step),
+        super::analysis::InductionUpdateOp::Sub => -i128::from(raw_step),
     };
     if step == 0 {
         return None;
@@ -1229,15 +1624,16 @@ fn loop_trip_count(
         return None;
     }
     let distance = if ascending {
-        stop.saturating_sub(start)
+        i128::from(stop) - i128::from(start)
     } else {
-        start.saturating_sub(stop)
+        i128::from(start) - i128::from(stop)
     };
     if distance <= 0 {
         return Some(0);
     }
-    let step_abs = step.saturating_abs();
-    Some((distance + step_abs - 1) / step_abs)
+    let step_abs = step.abs();
+    let trips = (distance + step_abs - 1) / step_abs;
+    Some(trips.min(i128::from(i64::MAX)) as i64)
 }
 
 fn assigned_const_int_in_block(
@@ -1258,10 +1654,36 @@ fn assigned_const_int_in_block(
         })
 }
 
-fn note_definition(stmt: &MirStmt, defs: &mut BTreeMap<LocalId, MirRValue>) {
+fn evict_local_and_dependents(local: LocalId, defs: &mut DefMap) {
+    let mut evicted = BTreeSet::from([local]);
+    defs.remove(&local);
+    loop {
+        let dependents = defs
+            .iter()
+            .filter_map(|(candidate, (_, rvalue))| {
+                evicted
+                    .iter()
+                    .any(|gone| rvalue_uses_local(rvalue, *gone))
+                    .then_some(*candidate)
+            })
+            .collect::<Vec<_>>();
+        if dependents.is_empty() {
+            break;
+        }
+        for dep in dependents {
+            defs.remove(&dep);
+            evicted.insert(dep);
+        }
+    }
+}
+
+fn note_definition(stmt_idx: usize, stmt: &MirStmt, defs: &mut DefMap) {
     match stmt {
         MirStmt::Assign(dst, rvalue) => {
-            defs.insert(*dst, rvalue.clone());
+            evict_local_and_dependents(*dst, defs);
+            if !rvalue_uses_local(rvalue, *dst) {
+                defs.insert(*dst, (stmt_idx, rvalue.clone()));
+            }
         }
     }
 }
@@ -2102,5 +2524,449 @@ print(total + len(text));
             .stmts
             .iter()
             .any(|stmt| matches!(stmt, MirStmt::Assign(_, MirRValue::StrConcat(_, _)))));
+    }
+
+    #[test]
+    fn evicts_stale_str_from_int_when_scalar_source_is_overwritten() {
+        let mut func = test_function(vec![
+            MirStmt::Assign(4, MirRValue::Use(MirOperand::ConstInt(1))),
+            MirStmt::Assign(0, MirRValue::StrFromInt(MirOperand::Local(4))),
+            MirStmt::Assign(4, MirRValue::Use(MirOperand::ConstInt(2))),
+            MirStmt::Assign(1, MirRValue::StringLit(":".to_string())),
+            MirStmt::Assign(
+                2,
+                MirRValue::StrConcat(MirOperand::Local(0), MirOperand::Local(1)),
+            ),
+            MirStmt::Assign(3, MirRValue::StringLit("!".to_string())),
+            MirStmt::Assign(
+                3,
+                MirRValue::StrConcat(MirOperand::Local(2), MirOperand::Local(3)),
+            ),
+        ]);
+        func.locals.push(MirLocal {
+            id: 4,
+            name: "x".to_string(),
+            ty: TyKind::Int64,
+        });
+        let mut module = MirModule {
+            functions: vec![func],
+            externs: Vec::new(),
+        };
+
+        let result =
+            StringBuilderLoweringPass.run(&mut module, &mut PassContext::new(OptLevel::O2));
+        assert!(result.changed);
+        let stmts = &module.functions[0].blocks[0].stmts;
+        // `0 = StrFromInt(Local(4))` must NOT be folded into `StringBuilderAppendInt(Local(4))`
+        // after `Local(4)` was overwritten with `2`; `0 = StrFromInt(Local(4))` must remain
+        // materialized before `4 = 2` and appended via `StringBuilderAppendValue`.
+        assert!(stmts.iter().any(|stmt| {
+            matches!(stmt, MirStmt::Assign(0, MirRValue::StrFromInt(MirOperand::Local(4))))
+        }));
+        assert!(!stmts.iter().any(|stmt| {
+            matches!(
+                stmt,
+                MirStmt::Assign(_, MirRValue::RuntimeCall { func, .. })
+                    if func == MirRuntimeIntrinsic::StringBuilderAppendInt.runtime_name()
+            )
+        }));
+    }
+
+    #[test]
+    fn preserves_call_producing_string_piece_inside_loop_concat_and_checks_preheader_order() {
+        let mut module = source_to_mir(
+            r#"
+def func make_str() -> Character.string {
+    return "x";
+}
+
+let seed = "PREFIX:";
+let text = seed;
+seed = "";
+for i in range(4) run {
+    let part = make_str();
+    text = text + part + ";";
+}
+print(text);
+"#,
+        );
+
+        let _ = StringBuilderLoweringPass.run(&mut module, &mut PassContext::new(OptLevel::O2));
+        crate::mir::opt::verify_module(&module).expect("MIR should verify");
+
+        let main = module
+            .functions
+            .iter()
+            .find(|func| func.name == "__talqor_main")
+            .expect("missing __talqor_main");
+        // `make_str()` call inside the loop body MUST survive (never deleted by `collect_def_tree`).
+        let has_make_str_call = main.blocks.iter().flat_map(|b| &b.stmts).any(|stmt| {
+            matches!(
+                stmt,
+                MirStmt::Assign(_, MirRValue::Call { func, .. }) if func == "make_str"
+            )
+        });
+        assert!(
+            has_make_str_call,
+            "loop string builder lowering must never delete Call producers"
+        );
+        // Also verify `collect_def_tree` directly never marks non-foldable `Call`
+        // or `talqor_str_upper` producers removable, while marking foldable nodes.
+        let mut sample_defs = DefMap::new();
+        sample_defs.insert(
+            1,
+            (
+                0,
+                MirRValue::Call {
+                    func: "make_str".to_string(),
+                    args: vec![],
+                    ret_ty: TyKind::String,
+                },
+            ),
+        );
+        sample_defs.insert(2, (1, MirRValue::StringLit(";".to_string())));
+        sample_defs.insert(
+            3,
+            (
+                2,
+                MirRValue::StrConcat(MirOperand::Local(1), MirOperand::Local(2)),
+            ),
+        );
+        let mut visited = BTreeSet::new();
+        let mut remove_locals = BTreeSet::new();
+        let mut remove_stmts = BTreeSet::new();
+        collect_def_tree(
+            0,
+            3,
+            &[0],
+            &sample_defs,
+            &mut visited,
+            &mut remove_locals,
+            &mut remove_stmts,
+            0,
+        );
+        assert!(
+            !remove_locals.contains(&1) && !remove_stmts.contains(&(0, 0)),
+            "Call producer must never be marked removable by collect_def_tree"
+        );
+        assert!(remove_locals.contains(&2) && remove_stmts.contains(&(0, 1)));
+        assert!(remove_locals.contains(&3) && remove_stmts.contains(&(0, 2)));
+
+        // Because `text` received `"PREFIX:"` before `seed = ""` in the preheader,
+        // `local_is_empty_string_in_block` must report `false` (preserving initial `text`).
+        assert!(!local_is_empty_string_in_block(
+            main,
+            0,
+            main.locals
+                .iter()
+                .find(|l| l.name == "text")
+                .expect("missing text local")
+                .id
+        ));
+    }
+
+    #[test]
+    fn loop_trip_count_handles_extreme_i64_bounds_without_overflow() {
+        let func = MirFunction {
+            name: "extreme_loop".to_string(),
+            sig: MirFuncSig {
+                params: vec![],
+                return_ty: TyKind::Void,
+            },
+            locals: vec![
+                MirLocal {
+                    id: 0,
+                    name: "idx".to_string(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 1,
+                    name: "cond".to_string(),
+                    ty: TyKind::Bool,
+                },
+            ],
+            blocks: vec![
+                MirBlock {
+                    id: 0,
+                    stmts: vec![MirStmt::Assign(
+                        0,
+                        MirRValue::Use(MirOperand::ConstInt(i64::MIN)),
+                    )],
+                    terminator: Some(MirTerminator::Goto(1)),
+                },
+                MirBlock {
+                    id: 1,
+                    stmts: vec![MirStmt::Assign(
+                        1,
+                        MirRValue::BinaryOp(
+                            crate::ast::BinaryOp::Lt,
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(i64::MAX),
+                            TyKind::Bool,
+                        ),
+                    )],
+                    terminator: Some(MirTerminator::Branch {
+                        cond: MirOperand::Local(1),
+                        then_block: 2,
+                        else_block: 3,
+                    }),
+                },
+                MirBlock {
+                    id: 2,
+                    stmts: vec![MirStmt::Assign(
+                        0,
+                        MirRValue::BinaryOp(
+                            crate::ast::BinaryOp::Add,
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(i64::MAX),
+                            TyKind::Int64,
+                        ),
+                    )],
+                    terminator: Some(MirTerminator::Goto(1)),
+                },
+                MirBlock {
+                    id: 3,
+                    stmts: vec![],
+                    terminator: Some(MirTerminator::ReturnVoid),
+                },
+            ],
+            is_closure_body: false,
+            is_async_resume: false,
+            moved_locals: HashSet::new(),
+        };
+        let cfg = analyze_control_flow(&func);
+        let dom = DominatorTree::compute(&func, &cfg);
+        let loops = analyze_loops(&func, &cfg, &dom);
+        let inductions = analyze_induction_variables(&func, &loops);
+        assert_eq!(loop_trip_count(&func, &loops[0], &inductions), Some(3));
+    }
+
+    #[test]
+    fn jit_helper_flat_and_loop_string_builders_preserve_arc_ownership_at_o2() {
+        let src = r#"
+def func report_void(name: Character.string, x: Number.int32) {
+    print("PASS " + name + " = " + str(x));
+}
+
+def func report_return(name: Character.string, x: Number.int32) -> Character.string {
+    return "PASS " + name + " = " + str(x);
+}
+
+def func report_let_return(name: Character.string, x: Number.int32) -> Character.string {
+    let msg = "PASS " + name + " = " + str(x);
+    return msg;
+}
+
+def func loop_build_empty(name: Character.string, n: Number.int32) -> Character.string {
+    let acc = "";
+    for i in range(n) run {
+        acc = acc + name + ":" + str(i) + ";";
+    }
+    return acc;
+}
+
+def func loop_build_seeded(name: Character.string, n: Number.int32) -> Character.string {
+    let acc = "HEAD|";
+    for i in range(n) run {
+        acc = acc + name + str(i) + "|";
+    }
+    return acc;
+}
+
+def func driver(name: Character.string, sink: Dataset.list) -> Number.int32 {
+    report_void(name, 191);
+    append(sink, report_return(name, 191));
+    append(sink, loop_build_empty(name, 3));
+    append(sink, loop_build_seeded(name, 2));
+    append(sink, loop_build_empty(name, 0));
+    append(sink, report_let_return(name, 191));
+    return len(sink);
+}
+
+print(driver("Mandelbrot", []));
+"#;
+
+        // Verify both default O2 and O2 with inlining disabled (so every non-main
+        // helper executes its own function-exit `emit_arc_cleanup` epilogue).
+        for enable_inlining in [true, false] {
+            let mut mir = source_to_mir(src);
+            let mut opts = crate::mir::opt::OptimizeOptions::new(OptLevel::O2);
+            opts.enable_inlining = enable_inlining;
+            crate::mir::opt::optimize_module(&mut mir, opts)
+                .expect("O2 optimization and Mid/LowMIR verification should succeed");
+
+            let name_bytes = b"Mandelbrot";
+            let name_ptr =
+                crate::runtime::talqor_str_lit(name_bytes.as_ptr(), name_bytes.len() as i64);
+            let sink_list = crate::runtime::talqor_list_new();
+
+            let main = mir
+                .functions
+                .iter_mut()
+                .find(|func| func.name == "__talqor_main")
+                .expect("missing __talqor_main");
+            let mut next_id = main.locals.len() as LocalId;
+            let res_local = push_local(main, &mut next_id, "__jit_res", TyKind::Int64);
+            main.blocks = vec![MirBlock {
+                id: 0,
+                stmts: vec![MirStmt::Assign(
+                    res_local,
+                    MirRValue::Call {
+                        func: "driver".to_string(),
+                        args: vec![
+                            MirOperand::ConstInt(name_ptr),
+                            MirOperand::ConstInt(sink_list),
+                        ],
+                        ret_ty: TyKind::Int64,
+                    },
+                )],
+                terminator: Some(MirTerminator::ReturnVoid),
+            }];
+            crate::mir::opt::verify_module(&mir).expect("JIT harness MIR should verify");
+
+            let mut jit = crate::codegen::JitCompiler::new().expect("JIT init");
+            jit.compile_and_run(&mir).expect("JIT execution failed");
+
+            let raw_name = unsafe { &*(name_ptr as *const crate::runtime::TalqorString) };
+            assert_eq!(raw_name.value, "Mandelbrot");
+            assert_eq!(
+                raw_name.ref_count, 1,
+                "caller string argument ref_count must stay 1 (inlining={enable_inlining})"
+            );
+
+            assert_eq!(crate::runtime::talqor_list_len(sink_list), 5);
+            let raw_sink = unsafe { &*(sink_list as *const crate::runtime::TalqorList) };
+
+            let s1 = unsafe { &*(raw_sink.data[0] as *const crate::runtime::TalqorString) };
+            assert_eq!(s1.value, "PASS Mandelbrot = 191");
+            assert_eq!(
+                s1.ref_count, 1,
+                "flat StringBuilderFinish return must have ref_count == 1"
+            );
+
+            let s2 = unsafe { &*(raw_sink.data[1] as *const crate::runtime::TalqorString) };
+            assert_eq!(s2.value, "Mandelbrot:0;Mandelbrot:1;Mandelbrot:2;");
+            assert_eq!(
+                s2.ref_count, 1,
+                "loop-carried initially-empty StringBuilderFinish return must have ref_count == 1"
+            );
+
+            let s3 = unsafe { &*(raw_sink.data[2] as *const crate::runtime::TalqorString) };
+            assert_eq!(s3.value, "HEAD|Mandelbrot0|Mandelbrot1|");
+            assert_eq!(
+                s3.ref_count, 1,
+                "loop-carried seeded StringBuilderFinish return must have ref_count == 1"
+            );
+
+            let s4 = unsafe { &*(raw_sink.data[3] as *const crate::runtime::TalqorString) };
+            assert_eq!(s4.value, "");
+            assert_eq!(
+                s4.ref_count, 1,
+                "0-trip loop-carried StringBuilderFinish return must have ref_count == 1"
+            );
+
+            let s5 = unsafe { &*(raw_sink.data[4] as *const crate::runtime::TalqorString) };
+            assert_eq!(s5.value, "PASS Mandelbrot = 191");
+            assert_eq!(
+                s5.ref_count, 1,
+                "let-bound StringBuilderFinish return must have ref_count == 1"
+            );
+
+            crate::runtime::talqor_arc_release(crate::runtime::TAG_LIST, sink_list);
+            crate::runtime::talqor_arc_release(crate::runtime::TAG_STRING, name_ptr);
+        }
+    }
+
+    #[test]
+    fn jit_sequential_loop_appends_do_not_duplicate_earlier_pieces_at_o2() {
+        let src = r#"
+def func seq_two_len(iters: Number.int32) -> Number.int32 {
+    let text = "";
+    for i in range(iters) run {
+        text = text + "talqor";
+        text = text + ":";
+    }
+    return len(text);
+}
+
+def func seq_three_len(iters: Number.int32) -> Number.int32 {
+    let text = "";
+    for i in range(iters) run {
+        text = text + "talqor";
+        text = text + ":";
+        text = text + "!";
+    }
+    return len(text);
+}
+
+def func seq_two_str(iters: Number.int32) -> Character.string {
+    let text = "";
+    for i in range(iters) run {
+        text = text + "talqor";
+        text = text + ":";
+    }
+    return text;
+}
+
+def func verify_all(sink: Dataset.list) -> Number.int32 {
+    let a = seq_two_len(10);
+    let b = seq_three_len(10);
+    let s = seq_two_str(3);
+    append(sink, a);
+    append(sink, b);
+    append(sink, len(s));
+    return a + b;
+}
+
+print(verify_all([]));
+"#;
+
+        let mut mir = source_to_mir(src);
+        let mut opts = crate::mir::opt::OptimizeOptions::new(OptLevel::O2);
+        opts.enable_inlining = false;
+        crate::mir::opt::optimize_module(&mut mir, opts).expect("O2 optimization should succeed");
+
+        let sink_list = crate::runtime::talqor_list_new();
+        let main = mir
+            .functions
+            .iter_mut()
+            .find(|func| func.name == "__talqor_main")
+            .expect("missing __talqor_main");
+        let mut next_id = main.locals.len() as LocalId;
+        let res_local = push_local(main, &mut next_id, "__jit_res", TyKind::Int64);
+        main.blocks = vec![MirBlock {
+            id: 0,
+            stmts: vec![MirStmt::Assign(
+                res_local,
+                MirRValue::Call {
+                    func: "verify_all".to_string(),
+                    args: vec![MirOperand::ConstInt(sink_list)],
+                    ret_ty: TyKind::Int64,
+                },
+            )],
+            terminator: Some(MirTerminator::ReturnVoid),
+        }];
+
+        let mut jit = crate::codegen::JitCompiler::new().expect("JIT init");
+        jit.compile_and_run(&mir).expect("JIT execution failed");
+
+        assert_eq!(crate::runtime::talqor_list_len(sink_list), 3);
+        assert_eq!(
+            crate::runtime::talqor_list_get_data(sink_list, 0),
+            70,
+            "\"talqor\" (6) + \":\" (1) over 10 iterations must be 70, not 130"
+        );
+        assert_eq!(
+            crate::runtime::talqor_list_get_data(sink_list, 1),
+            80,
+            "\"talqor\" (6) + \":\" (1) + \"!\" (1) over 10 iterations must be 80"
+        );
+        assert_eq!(
+            crate::runtime::talqor_list_get_data(sink_list, 2),
+            21,
+            "materialized sequential loop append over 3 iterations must have length 21"
+        );
+
+        crate::runtime::talqor_arc_release(crate::runtime::TAG_LIST, sink_list);
     }
 }

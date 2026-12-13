@@ -1,0 +1,1525 @@
+//! Conservative interprocedural-call facts for future optimizer consumers.
+//!
+//! This module is analysis-only. It does not change MIR, select a backend
+//! lowering, or authorize an optimization. Unknown calls stay at the
+//! conservative top of the lattice until a later phase has a separately
+//! qualified Foreign ABI and interprocedural contract.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::hir::TyKind;
+use crate::mir::{LocalId, MirFunction, MirModule, MirOperand, MirRValue, MirStmt, MirTerminator};
+
+/// The set of formal argument indices affected by a call or return.
+///
+/// `Unknown` is intentionally distinct from an empty set: it means the
+/// analysis cannot prove which arguments are affected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArgSet {
+    Known(BTreeSet<usize>),
+    Unknown,
+}
+
+impl ArgSet {
+    pub fn empty() -> Self {
+        Self::Known(BTreeSet::new())
+    }
+
+    pub fn single(index: usize) -> Self {
+        let mut indices = BTreeSet::new();
+        indices.insert(index);
+        Self::Known(indices)
+    }
+
+    pub const fn unknown() -> Self {
+        Self::Unknown
+    }
+
+    pub const fn is_unknown(&self) -> bool {
+        matches!(self, Self::Unknown)
+    }
+
+    fn is_known_empty(&self) -> bool {
+        matches!(self, Self::Known(indices) if indices.is_empty())
+    }
+
+    fn union(&self, other: &Self) -> Self {
+        match (self, other) {
+            (Self::Unknown, _) | (_, Self::Unknown) => Self::Unknown,
+            (Self::Known(left), Self::Known(right)) => {
+                let mut merged = left.clone();
+                merged.extend(right);
+                Self::Known(merged)
+            }
+        }
+    }
+}
+
+impl Default for ArgSet {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+/// A single direct return-alias fact.
+///
+/// This is deliberately separate from [`ArgSet`]. A function can return one
+/// formal parameter, no formal parameter, or an unknown value; it cannot
+/// return a set of alternative aliases while remaining a precise single-value
+/// fact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReturnAlias {
+    Known(Option<usize>),
+    Unknown,
+}
+
+impl ReturnAlias {
+    pub const fn known_none() -> Self {
+        Self::Known(None)
+    }
+
+    pub const fn known_parameter(index: usize) -> Self {
+        Self::Known(Some(index))
+    }
+
+    pub const fn unknown() -> Self {
+        Self::Unknown
+    }
+
+    pub const fn is_unknown(&self) -> bool {
+        matches!(self, Self::Unknown)
+    }
+
+    fn join(&self, other: &Self) -> Self {
+        match (self, other) {
+            (Self::Unknown, _) | (_, Self::Unknown) => Self::Unknown,
+            (Self::Known(left), Self::Known(right)) if left == right => {
+                Self::Known(*left)
+            }
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// Conservative effects visible at a call boundary.
+///
+/// `writes` tracks logical payload or escaped-state mutation rather than
+/// incidental refcount traffic on read-only accessors. Explicit
+/// `talqor_arc_retain` and `talqor_arc_release` calls conservatively set
+/// `writes: true` to block reordering across explicit ARC barriers, whereas
+/// container element loads (`talqor_*_get_data`) set `reads: true`,
+/// `retains: true`, and `writes: false` because retaining the loaded element
+/// does not mutate logical container state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EffectSummary {
+    pub reads: bool,
+    pub writes: bool,
+    pub allocates: bool,
+    pub retains: bool,
+    pub releases: bool,
+    pub may_raise: bool,
+    pub may_suspend: bool,
+    pub may_capture: bool,
+}
+
+impl EffectSummary {
+    pub const fn conservative_top() -> Self {
+        Self {
+            reads: true,
+            writes: true,
+            allocates: true,
+            retains: true,
+            releases: true,
+            may_raise: true,
+            may_suspend: true,
+            may_capture: true,
+        }
+    }
+
+    fn union_assign(&mut self, other: Self) {
+        self.reads |= other.reads;
+        self.writes |= other.writes;
+        self.allocates |= other.allocates;
+        self.retains |= other.retains;
+        self.releases |= other.releases;
+        self.may_raise |= other.may_raise;
+        self.may_suspend |= other.may_suspend;
+        self.may_capture |= other.may_capture;
+    }
+}
+
+/// Facts inferred for a Talqor function or a runtime call surface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallSummary {
+    pub effects: EffectSummary,
+    pub returns_fresh: bool,
+    pub returns_alias_of: ReturnAlias,
+    pub escapes_args: ArgSet,
+}
+
+impl CallSummary {
+    pub fn pure() -> Self {
+        Self {
+            effects: EffectSummary::default(),
+            returns_fresh: false,
+            returns_alias_of: ReturnAlias::known_none(),
+            escapes_args: ArgSet::empty(),
+        }
+    }
+
+    pub fn conservative_top() -> Self {
+        Self {
+            effects: EffectSummary::conservative_top(),
+            returns_fresh: false,
+            returns_alias_of: ReturnAlias::unknown(),
+            escapes_args: ArgSet::unknown(),
+        }
+    }
+
+    fn add_call_effects(&mut self, effects: EffectSummary, escapes_args: ArgSet) {
+        self.effects.union_assign(effects);
+        self.escapes_args = self.escapes_args.union(&escapes_args);
+    }
+}
+
+/// The default is conservative top so an uninitialized or future summary
+/// cannot accidentally authorize an optimization.
+impl Default for CallSummary {
+    fn default() -> Self {
+        Self::conservative_top()
+    }
+}
+
+/// Analyze a module without changing it.
+///
+/// Direct Talqor calls deliberately remain conservative in this first phase.
+/// The map is still useful as a stable fact container for a later qualified
+/// interprocedural fixed point.
+pub fn analyze_module_summaries(module: &MirModule) -> BTreeMap<String, CallSummary> {
+    module
+        .functions
+        .iter()
+        .map(|function| (function.name.clone(), analyze_function_summary(function)))
+        .collect()
+}
+
+/// Analyze a single function without changing it.
+pub fn analyze_function_summary(function: &MirFunction) -> CallSummary {
+    let mut summary = CallSummary::pure();
+    let mut has_conservative_top_boundary = false;
+
+    for block in &function.blocks {
+        for statement in &block.stmts {
+            let MirStmt::Assign(_, rvalue) = statement;
+            let (effects, escapes_args) = rvalue_effects(rvalue);
+            has_conservative_top_boundary |=
+                effects == EffectSummary::conservative_top() && escapes_args.is_unknown();
+            summary.add_call_effects(effects, escapes_args);
+        }
+    }
+
+    if has_conservative_top_boundary {
+        return CallSummary::conservative_top();
+    }
+
+    let return_summary = analyze_returns(function);
+    summary.returns_fresh = return_summary.returns_fresh;
+    summary.returns_alias_of = return_summary.returns_alias_of;
+    summary.escapes_args = summary.escapes_args.union(&return_summary.escapes_args);
+    if !summary.escapes_args.is_known_empty() {
+        summary.effects.may_capture = true;
+    }
+    summary
+}
+
+fn rvalue_effects(rvalue: &MirRValue) -> (EffectSummary, ArgSet) {
+    match rvalue {
+        MirRValue::Call { .. } | MirRValue::ClosureCall { .. } => {
+            (EffectSummary::conservative_top(), ArgSet::unknown())
+        }
+        MirRValue::RuntimeCall {
+            func, args, ret_ty, ..
+        } => runtime_call_effects(func, args, ret_ty),
+        MirRValue::PrintInt(_)
+        | MirRValue::PrintFloat(_)
+        | MirRValue::PrintBool(_)
+        | MirRValue::PrintStr(_)
+        | MirRValue::PowInt(_, _)
+        | MirRValue::PowFloat(_, _) => (EffectSummary::conservative_top(), ArgSet::unknown()),
+        MirRValue::StringBuilderAppendLiteral { .. } => (
+            EffectSummary {
+                reads: true,
+                writes: true,
+                allocates: true,
+                ..EffectSummary::default()
+            },
+            ArgSet::empty(),
+        ),
+        MirRValue::StrConcat(_, _) => (
+            EffectSummary {
+                reads: true,
+                allocates: true,
+                ..EffectSummary::default()
+            },
+            ArgSet::empty(),
+        ),
+        MirRValue::StrFromInt(_)
+        | MirRValue::StrFromFloat(_)
+        | MirRValue::StringLit(_)
+        | MirRValue::ImmortalStringLit(_) => (
+            EffectSummary {
+                allocates: true,
+                ..EffectSummary::default()
+            },
+            ArgSet::empty(),
+        ),
+        MirRValue::Use(_)
+        | MirRValue::BinaryOp(_, _, _, _)
+        | MirRValue::UnaryOp(_, _, _)
+        | MirRValue::FuncAddr(_) => (EffectSummary::default(), ArgSet::empty()),
+    }
+}
+
+fn runtime_call_effects(
+    func: &str,
+    args: &[MirOperand],
+    ret_ty: &TyKind,
+) -> (EffectSummary, ArgSet) {
+    // Keep explicit pointer effects ahead of the coarse historical classifier.
+    // In particular, `talqor_str_eq` is classified as Pure even though it
+    // dereferences both string arguments, and ARC operations read before they
+    // update their reference counts.
+    if func == "talqor_str_eq"
+        && args.len() == 2
+        && matches!(ret_ty, TyKind::Bool | TyKind::Int64)
+    {
+        return (
+            EffectSummary {
+                reads: true,
+                ..EffectSummary::default()
+            },
+            ArgSet::empty(),
+        );
+    }
+
+    if matches!(func, "talqor_arc_retain" | "talqor_arc_release")
+        && args.len() == 2
+        && *ret_ty == TyKind::Void
+    {
+        return (
+            EffectSummary {
+                reads: true,
+                writes: true,
+                retains: func == "talqor_arc_retain",
+                releases: func == "talqor_arc_release",
+                ..EffectSummary::default()
+            },
+            ArgSet::empty(),
+        );
+    }
+
+    if matches!(
+        func,
+        "talqor_list_get_data" | "talqor_tuple_get_data" | "talqor_dict_get_data"
+    ) && args.len() == 2
+        && !matches!(ret_ty, TyKind::Void | TyKind::None | TyKind::Float64)
+    {
+        return (
+            EffectSummary {
+                reads: true,
+                retains: true,
+                ..EffectSummary::default()
+            },
+            ArgSet::empty(),
+        );
+    }
+
+    if let Some(kind) = classify_string_builder_runtime(func, args, ret_ty) {
+        let writes = kind == StringBuilderOpKind::MutatingCow;
+        return (
+            EffectSummary {
+                reads: true,
+                writes,
+                allocates: writes,
+                ..EffectSummary::default()
+            },
+            ArgSet::empty(),
+        );
+    }
+
+    if is_zero_arg_allocation_constructor(func, args, ret_ty) {
+        return (
+            EffectSummary {
+                writes: true,
+                allocates: true,
+                ..EffectSummary::default()
+            },
+            ArgSet::empty(),
+        );
+    }
+
+    // Historical RuntimeEffect categories are intentionally not a contract for
+    // CallSummary. Every unlisted or ABI-mismatched runtime symbol remains
+    // conservative until it receives an explicit audited entry above.
+    (EffectSummary::conservative_top(), ArgSet::unknown())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReturnFacts {
+    alias: ReturnAlias,
+    fresh: bool,
+    escapes_args: ArgSet,
+}
+
+impl ReturnFacts {
+    fn join(self, other: Self) -> Self {
+        Self {
+            alias: self.alias.join(&other.alias),
+            fresh: self.fresh && other.fresh,
+            escapes_args: self.escapes_args.union(&other.escapes_args),
+        }
+    }
+}
+
+fn analyze_returns(function: &MirFunction) -> CallSummary {
+    if !function.sig.return_ty.is_pointer() {
+        return CallSummary::pure();
+    }
+
+    let Some(parameter_locals) = validated_parameter_locals(function) else {
+        return unknown_return_summary();
+    };
+
+    let mut facts: Option<ReturnFacts> = None;
+
+    for block in &function.blocks {
+        let Some(MirTerminator::Return(operand)) = &block.terminator else {
+            continue;
+        };
+
+        let path_facts = return_facts(
+            function,
+            &parameter_locals,
+            block,
+            operand,
+        );
+        facts = Some(match facts {
+            Some(existing) => existing.join(path_facts),
+            None => path_facts,
+        });
+    }
+
+    let Some(facts) = facts else {
+        return unknown_return_summary();
+    };
+    CallSummary {
+        effects: EffectSummary::default(),
+        returns_fresh: facts.fresh,
+        returns_alias_of: facts.alias,
+        escapes_args: facts.escapes_args,
+    }
+}
+
+fn unknown_return_summary() -> CallSummary {
+    CallSummary {
+        effects: EffectSummary::default(),
+        returns_fresh: false,
+        returns_alias_of: ReturnAlias::unknown(),
+        escapes_args: ArgSet::unknown(),
+    }
+}
+
+fn return_facts(
+    function: &MirFunction,
+    parameter_locals: &[LocalId],
+    block: &crate::mir::MirBlock,
+    operand: &MirOperand,
+) -> ReturnFacts {
+    let MirOperand::Local(local_id) = operand else {
+        return ReturnFacts {
+            alias: ReturnAlias::unknown(),
+            fresh: false,
+            escapes_args: ArgSet::unknown(),
+        };
+    };
+    if !local_has_type(function, *local_id, function.sig.return_ty) {
+        return ReturnFacts {
+            alias: ReturnAlias::unknown(),
+            fresh: false,
+            escapes_args: ArgSet::unknown(),
+        };
+    }
+
+    if let Some(rvalue) = last_assignment(block, *local_id) {
+        if let Some(return_facts) = rvalue_returns_alias(function, parameter_locals, rvalue) {
+            return return_facts;
+        }
+        if rvalue_returns_fresh(rvalue, &function.sig.return_ty) {
+            return ReturnFacts {
+                alias: ReturnAlias::known_none(),
+                fresh: true,
+                escapes_args: ArgSet::empty(),
+            };
+        }
+        return ReturnFacts {
+            alias: ReturnAlias::unknown(),
+            fresh: false,
+            escapes_args: ArgSet::unknown(),
+        };
+    }
+
+    if local_is_assigned(function, *local_id) {
+        return ReturnFacts {
+            alias: ReturnAlias::unknown(),
+            fresh: false,
+            escapes_args: ArgSet::unknown(),
+        };
+    }
+
+    let Some(parameter) = pointer_parameter_index(function, parameter_locals, *local_id) else {
+        return ReturnFacts {
+            alias: ReturnAlias::unknown(),
+            fresh: false,
+            escapes_args: ArgSet::unknown(),
+        };
+    };
+    ReturnFacts {
+        alias: ReturnAlias::known_parameter(parameter),
+        fresh: false,
+        escapes_args: ArgSet::single(parameter),
+    }
+}
+
+fn last_assignment<'a>(
+    block: &'a crate::mir::MirBlock,
+    local_id: LocalId,
+) -> Option<&'a MirRValue> {
+    block.stmts.iter().rev().find_map(|statement| {
+        let MirStmt::Assign(destination, rvalue) = statement;
+        (*destination == local_id).then_some(rvalue)
+    })
+}
+
+fn local_has_type(function: &MirFunction, local_id: LocalId, expected: TyKind) -> bool {
+    let mut matching = function.locals.iter().filter(|local| local.id == local_id);
+    matches!(matching.next(), Some(local) if local.ty == expected) && matching.next().is_none()
+}
+
+fn local_is_assigned(function: &MirFunction, local_id: LocalId) -> bool {
+    function.blocks.iter().any(|block| {
+        block.stmts.iter().any(
+            |statement| matches!(statement, MirStmt::Assign(destination, _) if *destination == local_id),
+        )
+    })
+}
+
+fn rvalue_returns_alias(
+    function: &MirFunction,
+    parameter_locals: &[LocalId],
+    rvalue: &MirRValue,
+) -> Option<ReturnFacts> {
+    match rvalue {
+        MirRValue::Use(operand) => {
+            let (alias, escapes_args) =
+                match pointer_parameter_index_from_operand(function, parameter_locals, operand) {
+                    Some(index) => (ReturnAlias::known_parameter(index), ArgSet::single(index)),
+                    None => (ReturnAlias::unknown(), ArgSet::unknown()),
+                };
+            Some(ReturnFacts {
+                alias,
+                fresh: false,
+                escapes_args,
+            })
+        }
+        MirRValue::RuntimeCall {
+            func, args, ret_ty, ..
+        } if ret_ty == &function.sig.return_ty => {
+            let kind = classify_string_builder_runtime(func, args, ret_ty)?;
+            let builder = args.first()?;
+            let param_idx =
+                pointer_parameter_index_from_operand(function, parameter_locals, builder);
+            let (alias, escapes_args) = match (kind, param_idx) {
+                (StringBuilderOpKind::FinishMustAlias, Some(index)) => {
+                    (ReturnAlias::known_parameter(index), ArgSet::single(index))
+                }
+                // CoW mutating intrinsics call `mutable_builder(builder)`, which allocates
+                // a new `TalqorString` when `builder` is an immortal string literal. They
+                // therefore cannot guarantee a must-alias return, though `args[0]` is still
+                // the sole parameter that can escape through the returned handle.
+                (StringBuilderOpKind::MutatingCow, Some(index)) => {
+                    (ReturnAlias::unknown(), ArgSet::single(index))
+                }
+                (_, None) => (ReturnAlias::unknown(), ArgSet::unknown()),
+            };
+            Some(ReturnFacts {
+                alias,
+                fresh: false,
+                escapes_args,
+            })
+        }
+        MirRValue::StringBuilderAppendLiteral { builder, .. }
+            if function.sig.return_ty == TyKind::String =>
+        {
+            let escapes_args =
+                pointer_parameter_index_from_operand(function, parameter_locals, builder)
+                    .map_or(ArgSet::unknown(), ArgSet::single);
+            Some(ReturnFacts {
+                alias: ReturnAlias::unknown(),
+                fresh: false,
+                escapes_args,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn rvalue_returns_fresh(rvalue: &MirRValue, enclosing_return_ty: &TyKind) -> bool {
+    match rvalue {
+        MirRValue::RuntimeCall {
+            func, args, ret_ty, ..
+        } => {
+            ret_ty.is_pointer()
+                && ret_ty == enclosing_return_ty
+                && runtime_returns_fresh(func, args, ret_ty)
+        }
+        MirRValue::StrFromInt(_)
+        | MirRValue::StrFromFloat(_)
+        | MirRValue::StrConcat(_, _)
+        | MirRValue::StringLit(_) => *enclosing_return_ty == TyKind::String,
+        _ => false,
+    }
+}
+
+fn validated_parameter_locals(function: &MirFunction) -> Option<Vec<LocalId>> {
+    let mut ids = BTreeSet::new();
+    for local in &function.locals {
+        if !ids.insert(local.id) {
+            return None;
+        }
+    }
+
+    let mut parameter_locals = Vec::with_capacity(function.sig.params.len());
+    for (index, parameter_ty) in function.sig.params.iter().enumerate() {
+        let local = function.locals.get(index)?;
+        let expected_id = index as LocalId;
+        if local.id != expected_id || local.ty != *parameter_ty {
+            return None;
+        }
+        parameter_locals.push(local.id);
+    }
+    Some(parameter_locals)
+}
+
+fn pointer_parameter_index(
+    function: &MirFunction,
+    parameter_locals: &[LocalId],
+    local_id: LocalId,
+) -> Option<usize> {
+    parameter_locals.iter().enumerate().find_map(|(index, id)| {
+        (*id == local_id && function.sig.params[index].is_pointer()).then_some(index)
+    })
+}
+
+fn pointer_parameter_index_from_operand(
+    function: &MirFunction,
+    parameter_locals: &[LocalId],
+    operand: &MirOperand,
+) -> Option<usize> {
+    let MirOperand::Local(local_id) = operand else {
+        return None;
+    };
+    if local_is_assigned(function, *local_id) {
+        return None;
+    }
+    pointer_parameter_index(function, parameter_locals, *local_id)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StringBuilderOpKind {
+    FinishMustAlias,
+    MutatingCow,
+}
+
+fn classify_string_builder_runtime(
+    func: &str,
+    args: &[MirOperand],
+    ret_ty: &TyKind,
+) -> Option<StringBuilderOpKind> {
+    if *ret_ty != TyKind::String {
+        return None;
+    }
+    let (expected_arity, kind) = match func {
+        "talqor_intrinsic_string_builder_finish" => (1, StringBuilderOpKind::FinishMustAlias),
+        "talqor_intrinsic_string_builder_clear" => (1, StringBuilderOpKind::MutatingCow),
+        "talqor_intrinsic_string_builder_append_value"
+        | "talqor_intrinsic_string_builder_append_int"
+        | "talqor_intrinsic_string_builder_append_float"
+        | "talqor_intrinsic_string_builder_append_bool" => (2, StringBuilderOpKind::MutatingCow),
+        "talqor_intrinsic_string_builder_append_literal" => (3, StringBuilderOpKind::MutatingCow),
+        "talqor_intrinsic_string_builder_append_decorated_int" => {
+            (6, StringBuilderOpKind::MutatingCow)
+        }
+        _ => return None,
+    };
+    (args.len() == expected_arity).then_some(kind)
+}
+
+fn is_zero_arg_allocation_constructor(func: &str, args: &[MirOperand], ret_ty: &TyKind) -> bool {
+    args.is_empty()
+        && match func {
+            "talqor_list_new" => *ret_ty == TyKind::List,
+            "talqor_dict_new" => *ret_ty == TyKind::Dict,
+            "talqor_vec_new" => *ret_ty == TyKind::Vector,
+            _ => false,
+        }
+}
+
+// Only audited zero-arg runtime allocation constructors with matching return ABI
+// can reach return-summary analysis without hitting the conservative-top boundary
+// in `runtime_call_effects`.
+fn runtime_returns_fresh(func: &str, args: &[MirOperand], ret_ty: &TyKind) -> bool {
+    is_zero_arg_allocation_constructor(func, args, ret_ty)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeSet, HashSet};
+
+    use crate::hir::TyKind;
+    use crate::mir::{MirBlock, MirFuncSig, MirLocal};
+
+    use super::*;
+
+    fn function(
+        name: &str,
+        params: Vec<TyKind>,
+        return_ty: TyKind,
+        locals: Vec<MirLocal>,
+        stmts: Vec<MirStmt>,
+        terminator: MirTerminator,
+    ) -> MirFunction {
+        MirFunction {
+            name: name.to_string(),
+            sig: MirFuncSig { params, return_ty },
+            locals,
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts,
+                terminator: Some(terminator),
+            }],
+            is_closure_body: false,
+            is_async_resume: false,
+            moved_locals: HashSet::new(),
+        }
+    }
+
+    fn local(id: LocalId, name: &str, ty: TyKind) -> MirLocal {
+        MirLocal {
+            id,
+            name: name.to_string(),
+            ty,
+        }
+    }
+
+    fn assert_top(summary: &CallSummary) {
+        assert_eq!(summary.effects, EffectSummary::conservative_top());
+        assert!(summary.returns_alias_of.is_unknown());
+        assert!(summary.escapes_args.is_unknown());
+        assert!(!summary.returns_fresh);
+    }
+
+    fn assert_unknown_return(summary: &CallSummary) {
+        assert_eq!(summary.returns_alias_of, ReturnAlias::unknown());
+        assert!(summary.escapes_args.is_unknown());
+        assert!(!summary.returns_fresh);
+    }
+
+    #[test]
+    fn user_calls_are_conservative_top() {
+        let function = function(
+            "caller",
+            vec![],
+            TyKind::Int64,
+            vec![local(0, "result", TyKind::Int64)],
+            vec![MirStmt::Assign(
+                0,
+                MirRValue::Call {
+                    func: "callee".to_string(),
+                    args: vec![],
+                    ret_ty: TyKind::Int64,
+                },
+            )],
+            MirTerminator::Return(MirOperand::Local(0)),
+        );
+
+        assert_top(&analyze_function_summary(&function));
+    }
+
+    #[test]
+    fn direct_module_calls_remain_conservative_top() {
+        let callee = function(
+            "callee",
+            vec![],
+            TyKind::Int64,
+            vec![local(0, "result", TyKind::Int64)],
+            vec![],
+            MirTerminator::Return(MirOperand::ConstInt(1)),
+        );
+        let caller = function(
+            "caller",
+            vec![],
+            TyKind::Int64,
+            vec![local(0, "result", TyKind::Int64)],
+            vec![MirStmt::Assign(
+                0,
+                MirRValue::Call {
+                    func: "callee".to_string(),
+                    args: vec![],
+                    ret_ty: TyKind::Int64,
+                },
+            )],
+            MirTerminator::Return(MirOperand::Local(0)),
+        );
+        let module = MirModule {
+            functions: vec![callee, caller],
+            externs: vec![],
+        };
+
+        let summaries = analyze_module_summaries(&module);
+        assert_top(summaries.get("caller").expect("caller summary"));
+    }
+
+    #[test]
+    fn closure_calls_are_conservative_top() {
+        let function = function(
+            "caller",
+            vec![TyKind::Closure],
+            TyKind::Int64,
+            vec![
+                local(0, "closure", TyKind::Closure),
+                local(1, "result", TyKind::Int64),
+            ],
+            vec![MirStmt::Assign(
+                1,
+                MirRValue::ClosureCall {
+                    closure: MirOperand::Local(0),
+                    args: vec![],
+                    arg_types: vec![],
+                    ret_ty: TyKind::Int64,
+                },
+            )],
+            MirTerminator::Return(MirOperand::Local(1)),
+        );
+
+        assert_top(&analyze_function_summary(&function));
+    }
+
+    #[test]
+    fn unknown_runtime_calls_are_conservative_top() {
+        let function = function(
+            "caller",
+            vec![],
+            TyKind::Int64,
+            vec![local(0, "result", TyKind::Int64)],
+            vec![MirStmt::Assign(
+                0,
+                MirRValue::RuntimeCall {
+                    func: "unknown_runtime".to_string(),
+                    args: vec![],
+                    arg_types: vec![],
+                    ret_ty: TyKind::Int64,
+                },
+            )],
+            MirTerminator::Return(MirOperand::Local(0)),
+        );
+
+        assert_top(&analyze_function_summary(&function));
+    }
+
+    #[test]
+    fn historically_pure_runtime_calls_are_conservative_top() {
+        let function = function(
+            "abs",
+            vec![TyKind::Int64],
+            TyKind::Int64,
+            vec![
+                local(0, "input", TyKind::Int64),
+                local(1, "result", TyKind::Int64),
+            ],
+            vec![MirStmt::Assign(
+                1,
+                MirRValue::RuntimeCall {
+                    func: "talqor_math_abs_i64".to_string(),
+                    args: vec![MirOperand::Local(0)],
+                    arg_types: vec![TyKind::Int64],
+                    ret_ty: TyKind::Int64,
+                },
+            )],
+            MirTerminator::Return(MirOperand::Local(1)),
+        );
+
+        assert_top(&analyze_function_summary(&function));
+    }
+
+    #[test]
+    fn allocation_is_not_an_alias_and_uses_explicit_fresh_whitelist() {
+        let function = function(
+            "new_list",
+            vec![],
+            TyKind::List,
+            vec![local(0, "result", TyKind::List)],
+            vec![MirStmt::Assign(
+                0,
+                MirRValue::RuntimeCall {
+                    func: "talqor_list_new".to_string(),
+                    args: vec![],
+                    arg_types: vec![],
+                    ret_ty: TyKind::List,
+                },
+            )],
+            MirTerminator::Return(MirOperand::Local(0)),
+        );
+
+        let summary = analyze_function_summary(&function);
+        assert!(summary.effects.allocates);
+        assert!(summary.returns_fresh);
+        assert_eq!(summary.returns_alias_of, ReturnAlias::known_none());
+        assert_eq!(summary.escapes_args, ArgSet::empty());
+    }
+
+    #[test]
+    fn wrong_runtime_return_type_is_not_fresh() {
+        let function = function(
+            "wrong_type",
+            vec![],
+            TyKind::List,
+            vec![local(0, "result", TyKind::List)],
+            vec![MirStmt::Assign(
+                0,
+                MirRValue::RuntimeCall {
+                    func: "talqor_list_new".to_string(),
+                    args: vec![],
+                    arg_types: vec![],
+                    ret_ty: TyKind::Int64,
+                },
+            )],
+            MirTerminator::Return(MirOperand::Local(0)),
+        );
+
+        let summary = analyze_function_summary(&function);
+        assert!(summary.effects.allocates);
+        assert_unknown_return(&summary);
+    }
+
+    #[test]
+    fn retain_and_release_are_recorded_separately() {
+        let function = function(
+            "arc",
+            vec![TyKind::String],
+            TyKind::Void,
+            vec![local(0, "text", TyKind::String), local(1, "anchor", TyKind::Int64)],
+            vec![
+                MirStmt::Assign(
+                    1,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_arc_retain".to_string(),
+                        args: vec![MirOperand::ConstInt(0), MirOperand::Local(0)],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Void,
+                    },
+                ),
+                MirStmt::Assign(
+                    1,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_arc_release".to_string(),
+                        args: vec![MirOperand::ConstInt(0), MirOperand::Local(0)],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Void,
+                    },
+                ),
+            ],
+            MirTerminator::ReturnVoid,
+        );
+
+        let summary = analyze_function_summary(&function);
+        assert!(summary.effects.reads);
+        assert!(summary.effects.writes);
+        assert!(summary.effects.retains);
+        assert!(summary.effects.releases);
+        assert!(!summary.effects.may_capture);
+        assert_eq!(summary.escapes_args, ArgSet::empty());
+    }
+
+    #[test]
+    fn task_runtime_calls_remain_conservative_about_suspend_and_capture() {
+        let function = function(
+            "poll",
+            vec![TyKind::Task],
+            TyKind::Int64,
+            vec![local(0, "task", TyKind::Task), local(1, "result", TyKind::Int64)],
+            vec![MirStmt::Assign(
+                1,
+                MirRValue::RuntimeCall {
+                    func: "talqor_task_poll".to_string(),
+                    args: vec![MirOperand::Local(0)],
+                    arg_types: vec![TyKind::Int64],
+                    ret_ty: TyKind::Int64,
+                },
+            )],
+            MirTerminator::Return(MirOperand::Local(1)),
+        );
+
+        let summary = analyze_function_summary(&function);
+        assert!(summary.effects.may_suspend);
+        assert!(summary.effects.may_capture);
+        assert!(summary.effects.may_raise);
+        assert!(summary.escapes_args.is_unknown());
+    }
+
+    #[test]
+    fn pointer_parameter_return_is_an_explicit_alias_and_escape() {
+        let function = function(
+            "identity",
+            vec![TyKind::String],
+            TyKind::String,
+            vec![local(0, "text", TyKind::String)],
+            vec![],
+            MirTerminator::Return(MirOperand::Local(0)),
+        );
+
+        let summary = analyze_function_summary(&function);
+        assert_eq!(summary.returns_alias_of, ReturnAlias::known_parameter(0));
+        assert_eq!(summary.escapes_args, ArgSet::single(0));
+        assert!(summary.effects.may_capture);
+        assert!(!summary.returns_fresh);
+    }
+
+    #[test]
+    fn conflicting_return_aliases_join_to_unknown() {
+        let function = MirFunction {
+            name: "choose".to_string(),
+            sig: MirFuncSig {
+                params: vec![TyKind::String, TyKind::String],
+                return_ty: TyKind::String,
+            },
+            locals: vec![
+                local(0, "left", TyKind::String),
+                local(1, "right", TyKind::String),
+            ],
+            blocks: vec![
+                MirBlock {
+                    id: 0,
+                    stmts: vec![],
+                    terminator: Some(MirTerminator::Return(MirOperand::Local(0))),
+                },
+                MirBlock {
+                    id: 1,
+                    stmts: vec![],
+                    terminator: Some(MirTerminator::Return(MirOperand::Local(1))),
+                },
+            ],
+            is_closure_body: false,
+            is_async_resume: false,
+            moved_locals: HashSet::new(),
+        };
+
+        let summary = analyze_function_summary(&function);
+        assert_eq!(summary.returns_alias_of, ReturnAlias::unknown());
+        let mut expected_escapes = BTreeSet::new();
+        expected_escapes.insert(0);
+        expected_escapes.insert(1);
+        assert_eq!(summary.escapes_args, ArgSet::Known(expected_escapes));
+        assert!(!summary.returns_fresh);
+    }
+
+    #[test]
+    fn parameter_overwritten_in_another_block_is_not_reported_as_an_alias() {
+        let function = MirFunction {
+            name: "overwritten_parameter".to_string(),
+            sig: MirFuncSig {
+                params: vec![TyKind::String],
+                return_ty: TyKind::String,
+            },
+            locals: vec![local(0, "value", TyKind::String)],
+            blocks: vec![
+                MirBlock {
+                    id: 0,
+                    stmts: vec![MirStmt::Assign(
+                        0,
+                        MirRValue::StringLit("replacement".to_string()),
+                    )],
+                    terminator: Some(MirTerminator::Goto(1)),
+                },
+                MirBlock {
+                    id: 1,
+                    stmts: vec![],
+                    terminator: Some(MirTerminator::Return(MirOperand::Local(0))),
+                },
+            ],
+            is_closure_body: false,
+            is_async_resume: false,
+            moved_locals: HashSet::new(),
+        };
+
+        assert_unknown_return(&analyze_function_summary(&function));
+    }
+
+    #[test]
+    fn copy_of_parameter_overwritten_in_another_block_is_not_an_alias() {
+        let function = MirFunction {
+            name: "copy_overwritten_parameter".to_string(),
+            sig: MirFuncSig {
+                params: vec![TyKind::String],
+                return_ty: TyKind::String,
+            },
+            locals: vec![
+                local(0, "value", TyKind::String),
+                local(1, "copy", TyKind::String),
+            ],
+            blocks: vec![
+                MirBlock {
+                    id: 0,
+                    stmts: vec![MirStmt::Assign(
+                        0,
+                        MirRValue::StringLit("replacement".to_string()),
+                    )],
+                    terminator: Some(MirTerminator::Goto(1)),
+                },
+                MirBlock {
+                    id: 1,
+                    stmts: vec![MirStmt::Assign(
+                        1,
+                        MirRValue::Use(MirOperand::Local(0)),
+                    )],
+                    terminator: Some(MirTerminator::Return(MirOperand::Local(1))),
+                },
+            ],
+            is_closure_body: false,
+            is_async_resume: false,
+            moved_locals: HashSet::new(),
+        };
+
+        assert_unknown_return(&analyze_function_summary(&function));
+    }
+
+    #[test]
+    fn fresh_call_with_mismatched_return_local_type_is_unknown() {
+        let function = function(
+            "mismatched_return_local",
+            vec![],
+            TyKind::List,
+            vec![local(0, "result", TyKind::Int64)],
+            vec![MirStmt::Assign(
+                0,
+                MirRValue::RuntimeCall {
+                    func: "talqor_list_new".to_string(),
+                    args: vec![],
+                    arg_types: vec![],
+                    ret_ty: TyKind::List,
+                },
+            )],
+            MirTerminator::Return(MirOperand::Local(0)),
+        );
+
+        assert_unknown_return(&analyze_function_summary(&function));
+    }
+
+    #[test]
+    fn invalid_parameter_local_type_is_unknown() {
+        let function = function(
+            "invalid_type",
+            vec![TyKind::String],
+            TyKind::String,
+            vec![local(0, "value", TyKind::Int64)],
+            vec![],
+            MirTerminator::Return(MirOperand::Local(0)),
+        );
+
+        assert_unknown_return(&analyze_function_summary(&function));
+    }
+
+    #[test]
+    fn gapped_parameter_local_ids_are_unknown() {
+        let function = function(
+            "gapped",
+            vec![TyKind::String],
+            TyKind::String,
+            vec![local(1, "value", TyKind::String)],
+            vec![],
+            MirTerminator::Return(MirOperand::Local(1)),
+        );
+
+        assert_unknown_return(&analyze_function_summary(&function));
+    }
+
+    #[test]
+    fn reordered_parameter_locals_are_unknown() {
+        let function = function(
+            "reordered",
+            vec![TyKind::String, TyKind::String],
+            TyKind::String,
+            vec![
+                local(1, "right", TyKind::String),
+                local(0, "left", TyKind::String),
+            ],
+            vec![],
+            MirTerminator::Return(MirOperand::Local(0)),
+        );
+
+        assert_unknown_return(&analyze_function_summary(&function));
+    }
+
+    #[test]
+    fn string_equality_records_memory_reads() {
+        let function = function(
+            "compare",
+            vec![TyKind::String, TyKind::String],
+            TyKind::Void,
+            vec![
+                local(0, "left", TyKind::String),
+                local(1, "right", TyKind::String),
+                local(2, "result", TyKind::Bool),
+            ],
+            vec![MirStmt::Assign(
+                2,
+                MirRValue::RuntimeCall {
+                    func: "talqor_str_eq".to_string(),
+                    args: vec![MirOperand::Local(0), MirOperand::Local(1)],
+                    arg_types: vec![TyKind::String, TyKind::String],
+                    ret_ty: TyKind::Bool,
+                },
+            )],
+            MirTerminator::ReturnVoid,
+        );
+
+        let summary = analyze_function_summary(&function);
+        assert!(summary.effects.reads);
+        assert!(!summary.effects.writes);
+    }
+
+    #[test]
+    fn list_get_data_records_reads_and_retains() {
+        let function = function(
+            "get_data",
+            vec![TyKind::List, TyKind::Int64],
+            TyKind::Void,
+            vec![
+                local(0, "list", TyKind::List),
+                local(1, "index", TyKind::Int64),
+                local(2, "value", TyKind::String),
+            ],
+            vec![MirStmt::Assign(
+                2,
+                MirRValue::RuntimeCall {
+                    func: "talqor_list_get_data".to_string(),
+                    args: vec![MirOperand::Local(0), MirOperand::Local(1)],
+                    arg_types: vec![TyKind::List, TyKind::Int64],
+                    ret_ty: TyKind::String,
+                },
+            )],
+            MirTerminator::ReturnVoid,
+        );
+
+        let summary = analyze_function_summary(&function);
+        assert!(summary.effects.reads);
+        assert!(summary.effects.retains);
+        assert!(!summary.effects.writes);
+    }
+
+    #[test]
+    fn argument_bearing_allocator_is_conservative_about_capture() {
+        let function = function(
+            "with_capacity",
+            vec![],
+            TyKind::List,
+            vec![local(0, "result", TyKind::List)],
+            vec![MirStmt::Assign(
+                0,
+                MirRValue::RuntimeCall {
+                    func: "talqor_list_with_capacity".to_string(),
+                    args: vec![MirOperand::ConstInt(8)],
+                    arg_types: vec![TyKind::Int64],
+                    ret_ty: TyKind::List,
+                },
+            )],
+            MirTerminator::Return(MirOperand::Local(0)),
+        );
+
+        assert_top(&analyze_function_summary(&function));
+    }
+
+    #[test]
+    fn module_analysis_is_deterministic_and_analysis_only() {
+        let module = MirModule {
+            functions: vec![
+                function(
+                    "b",
+                    vec![],
+                    TyKind::Int64,
+                    vec![local(0, "result", TyKind::Int64)],
+                    vec![],
+                    MirTerminator::Return(MirOperand::ConstInt(1)),
+                ),
+                function(
+                    "a",
+                    vec![],
+                    TyKind::Int64,
+                    vec![local(0, "result", TyKind::Int64)],
+                    vec![],
+                    MirTerminator::Return(MirOperand::ConstInt(2)),
+                ),
+            ],
+            externs: vec![],
+        };
+
+        let summaries = analyze_module_summaries(&module);
+        assert_eq!(
+            summaries.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
+        assert_eq!(module.functions[0].name, "b");
+        assert_eq!(module.functions[1].name, "a");
+    }
+
+    #[test]
+    fn str_concat_records_reads_allocates_and_returns_fresh() {
+        let concat_fn = function(
+            "concat",
+            vec![TyKind::String, TyKind::String],
+            TyKind::String,
+            vec![
+                local(0, "left", TyKind::String),
+                local(1, "right", TyKind::String),
+                local(2, "out", TyKind::String),
+            ],
+            vec![MirStmt::Assign(
+                2,
+                MirRValue::StrConcat(MirOperand::Local(0), MirOperand::Local(1)),
+            )],
+            MirTerminator::Return(MirOperand::Local(2)),
+        );
+
+        let summary = analyze_function_summary(&concat_fn);
+        assert!(summary.effects.reads);
+        assert!(summary.effects.allocates);
+        assert!(!summary.effects.writes);
+        assert!(summary.returns_fresh);
+        assert_eq!(summary.returns_alias_of, ReturnAlias::known_none());
+        assert_eq!(summary.escapes_args, ArgSet::empty());
+    }
+
+    #[test]
+    fn string_lit_and_conversions_return_fresh_while_immortal_lit_does_not() {
+        let lit_fn = function(
+            "lit",
+            vec![],
+            TyKind::String,
+            vec![local(0, "out", TyKind::String)],
+            vec![MirStmt::Assign(
+                0,
+                MirRValue::StringLit("hello".to_string()),
+            )],
+            MirTerminator::Return(MirOperand::Local(0)),
+        );
+        let lit_summary = analyze_function_summary(&lit_fn);
+        assert!(!lit_summary.effects.reads);
+        assert!(lit_summary.effects.allocates);
+        assert!(lit_summary.returns_fresh);
+        assert_eq!(lit_summary.returns_alias_of, ReturnAlias::known_none());
+        assert_eq!(lit_summary.escapes_args, ArgSet::empty());
+
+        let from_int_fn = function(
+            "from_int",
+            vec![TyKind::Int64],
+            TyKind::String,
+            vec![local(0, "n", TyKind::Int64), local(1, "out", TyKind::String)],
+            vec![MirStmt::Assign(
+                1,
+                MirRValue::StrFromInt(MirOperand::Local(0)),
+            )],
+            MirTerminator::Return(MirOperand::Local(1)),
+        );
+        let from_int_summary = analyze_function_summary(&from_int_fn);
+        assert!(from_int_summary.returns_fresh);
+        assert_eq!(from_int_summary.returns_alias_of, ReturnAlias::known_none());
+
+        let immortal_fn = function(
+            "immortal",
+            vec![],
+            TyKind::String,
+            vec![local(0, "out", TyKind::String)],
+            vec![MirStmt::Assign(
+                0,
+                MirRValue::ImmortalStringLit("pooled".to_string()),
+            )],
+            MirTerminator::Return(MirOperand::Local(0)),
+        );
+        let immortal_summary = analyze_function_summary(&immortal_fn);
+        assert!(!immortal_summary.returns_fresh);
+        assert_unknown_return(&immortal_summary);
+    }
+
+    #[test]
+    fn string_builder_finish_must_aliases_while_cow_mutations_report_unknown_alias() {
+        let finish_fn = function(
+            "finish_builder",
+            vec![TyKind::String],
+            TyKind::String,
+            vec![
+                local(0, "builder", TyKind::String),
+                local(1, "out", TyKind::String),
+            ],
+            vec![MirStmt::Assign(
+                1,
+                MirRValue::RuntimeCall {
+                    func: "talqor_intrinsic_string_builder_finish".to_string(),
+                    args: vec![MirOperand::Local(0)],
+                    arg_types: vec![TyKind::String],
+                    ret_ty: TyKind::String,
+                },
+            )],
+            MirTerminator::Return(MirOperand::Local(1)),
+        );
+        let finish_summary = analyze_function_summary(&finish_fn);
+        assert!(finish_summary.effects.reads);
+        assert!(!finish_summary.effects.writes);
+        assert!(!finish_summary.effects.allocates);
+        assert!(finish_summary.effects.may_capture);
+        assert_eq!(
+            finish_summary.returns_alias_of,
+            ReturnAlias::known_parameter(0)
+        );
+        assert_eq!(finish_summary.escapes_args, ArgSet::single(0));
+        assert!(!finish_summary.returns_fresh);
+
+        // Mutating string-builder intrinsics use CoW (`mutable_builder`), so they must not
+        // report `ReturnAlias::known_parameter`, while still tracking `args[0]` escape only.
+        let append_val_fn = function(
+            "append_val",
+            vec![TyKind::String, TyKind::String],
+            TyKind::String,
+            vec![
+                local(0, "builder", TyKind::String),
+                local(1, "suffix", TyKind::String),
+                local(2, "out", TyKind::String),
+            ],
+            vec![MirStmt::Assign(
+                2,
+                MirRValue::RuntimeCall {
+                    func: "talqor_intrinsic_string_builder_append_value".to_string(),
+                    args: vec![MirOperand::Local(0), MirOperand::Local(1)],
+                    arg_types: vec![TyKind::String, TyKind::String],
+                    ret_ty: TyKind::String,
+                },
+            )],
+            MirTerminator::Return(MirOperand::Local(2)),
+        );
+        let append_val_summary = analyze_function_summary(&append_val_fn);
+        assert!(append_val_summary.effects.reads);
+        assert!(append_val_summary.effects.writes);
+        assert!(append_val_summary.effects.allocates);
+        assert!(append_val_summary.effects.may_capture);
+        assert_eq!(append_val_summary.returns_alias_of, ReturnAlias::unknown());
+        assert_eq!(append_val_summary.escapes_args, ArgSet::single(0));
+        assert!(!append_val_summary.returns_fresh);
+
+        // `MirRValue::StringBuilderAppendLiteral` matches CoW append_literal behavior.
+        let rvalue_append_lit_fn = function(
+            "append_lit_rvalue",
+            vec![TyKind::String],
+            TyKind::String,
+            vec![
+                local(0, "builder", TyKind::String),
+                local(1, "out", TyKind::String),
+            ],
+            vec![MirStmt::Assign(
+                1,
+                MirRValue::StringBuilderAppendLiteral {
+                    builder: MirOperand::Local(0),
+                    text: "!".to_string(),
+                },
+            )],
+            MirTerminator::Return(MirOperand::Local(1)),
+        );
+        let rvalue_append_summary = analyze_function_summary(&rvalue_append_lit_fn);
+        assert!(rvalue_append_summary.effects.reads);
+        assert!(rvalue_append_summary.effects.writes);
+        assert!(rvalue_append_summary.effects.allocates);
+        assert!(!rvalue_append_summary.effects.may_raise);
+        assert!(!rvalue_append_summary.effects.may_suspend);
+        assert!(rvalue_append_summary.effects.may_capture);
+        assert_eq!(
+            rvalue_append_summary.returns_alias_of,
+            ReturnAlias::unknown()
+        );
+        assert_eq!(rvalue_append_summary.escapes_args, ArgSet::single(0));
+        assert!(!rvalue_append_summary.returns_fresh);
+    }
+
+    #[test]
+    fn malformed_runtime_arity_or_return_types_fall_back_to_conservative_top() {
+        // Mismatched pointer constructor return type (e.g. `talqor_list_new` claiming `Dict`).
+        let bad_ctor = function(
+            "bad_list_as_dict",
+            vec![],
+            TyKind::Dict,
+            vec![local(0, "out", TyKind::Dict)],
+            vec![MirStmt::Assign(
+                0,
+                MirRValue::RuntimeCall {
+                    func: "talqor_list_new".to_string(),
+                    args: vec![],
+                    arg_types: vec![],
+                    ret_ty: TyKind::Dict,
+                },
+            )],
+            MirTerminator::Return(MirOperand::Local(0)),
+        );
+        assert_top(&analyze_function_summary(&bad_ctor));
+
+        // Malformed arity on `talqor_str_eq` (1 arg instead of 2).
+        let bad_str_eq = function(
+            "bad_str_eq",
+            vec![TyKind::String],
+            TyKind::Void,
+            vec![
+                local(0, "s", TyKind::String),
+                local(1, "eq", TyKind::Bool),
+            ],
+            vec![MirStmt::Assign(
+                1,
+                MirRValue::RuntimeCall {
+                    func: "talqor_str_eq".to_string(),
+                    args: vec![MirOperand::Local(0)],
+                    arg_types: vec![TyKind::String],
+                    ret_ty: TyKind::Bool,
+                },
+            )],
+            MirTerminator::ReturnVoid,
+        );
+        assert_top(&analyze_function_summary(&bad_str_eq));
+
+        // Malformed arity on `talqor_intrinsic_string_builder_finish` (2 args instead of 1).
+        let bad_finish = function(
+            "bad_finish",
+            vec![TyKind::String, TyKind::String],
+            TyKind::String,
+            vec![
+                local(0, "a", TyKind::String),
+                local(1, "b", TyKind::String),
+                local(2, "out", TyKind::String),
+            ],
+            vec![MirStmt::Assign(
+                2,
+                MirRValue::RuntimeCall {
+                    func: "talqor_intrinsic_string_builder_finish".to_string(),
+                    args: vec![MirOperand::Local(0), MirOperand::Local(1)],
+                    arg_types: vec![TyKind::String, TyKind::String],
+                    ret_ty: TyKind::String,
+                },
+            )],
+            MirTerminator::Return(MirOperand::Local(2)),
+        );
+        assert_top(&analyze_function_summary(&bad_finish));
+    }
+}

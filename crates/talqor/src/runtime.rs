@@ -793,17 +793,19 @@ pub extern "C" fn talqor_list_slice(ptr: i64, start: i64, end: i64) -> i64 {
         return talqor_list_new();
     }
     let list = unsafe { &*(ptr as *const TalqorList) };
-    let len = list.data.len() as i64;
+    let raw_len = list.data.len().min(list.tags.len());
+    let len = raw_len as i64;
     let s = if start < 0 {
-        (len + start).max(0) as usize
+        len.saturating_add(start).clamp(0, len) as usize
     } else {
-        (start as usize).min(len as usize)
+        start.min(len) as usize
     };
     let e = if end < 0 {
-        (len + end).max(0) as usize
+        len.saturating_add(end).clamp(0, len) as usize
     } else {
-        (end as usize).min(len as usize)
-    };
+        end.min(len) as usize
+    }
+    .max(s);
     let data = list.data[s..e].to_vec();
     for (&tag, &value) in list.tags[s..e].iter().zip(&data) {
         talqor_arc_retain(tag, value);
@@ -1115,9 +1117,14 @@ pub extern "C" fn talqor_vec_set(ptr: i64, idx: i64, val: f64) {
         return;
     }
     let v = unsafe { &mut *(ptr as *mut TalqorVector) };
-    let i = idx as usize;
-    if i < v.elements.len() {
-        v.elements[i] = val;
+    let len = v.elements.len() as i64;
+    let norm = if idx < 0 {
+        len.saturating_add(idx)
+    } else {
+        idx
+    };
+    if norm >= 0 && (norm as usize) < v.elements.len() {
+        v.elements[norm as usize] = val;
     }
 }
 
@@ -1297,13 +1304,19 @@ pub extern "C" fn talqor_iter_from_range(start: i64, stop: i64, step: i64) -> i6
         while i < stop {
             list_ref.tags.push(TAG_INT);
             list_ref.data.push(i);
-            i += step;
+            let Some(next) = i.checked_add(step) else {
+                break;
+            };
+            i = next;
         }
     } else if step < 0 {
         while i > stop {
             list_ref.tags.push(TAG_INT);
             list_ref.data.push(i);
-            i += step;
+            let Some(next) = i.checked_add(step) else {
+                break;
+            };
+            i = next;
         }
     }
     talqor_list_sync_header(list_ref);
@@ -1689,6 +1702,9 @@ pub extern "C" fn talqor_str_concat(a: i64, b: i64) -> i64 {
 /// Create a heap String from raw UTF-8 bytes.
 #[no_mangle]
 pub extern "C" fn talqor_str_lit(ptr: *const u8, len: i64) -> i64 {
+    if ptr.is_null() || len <= 0 {
+        return string_ptr(String::new());
+    }
     let s = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr, len as usize)) };
     counter_add(&STRING_BYTES_COPIED, s.len() as u64);
     string_ptr(s.to_string())
@@ -1777,15 +1793,6 @@ pub extern "C" fn talqor_intrinsic_list_push_reserved(ptr: i64, tag: i64, data: 
 pub extern "C" fn talqor_intrinsic_list_iter_next_fast(iter: i64) -> i64 {
     counter_inc(&RUNTIME_INTRINSIC_CALLS);
     talqor_iter_next_data(iter)
-}
-
-#[no_mangle]
-pub extern "C" fn talqor_intrinsic_list_borrowed_slice_hit(ptr: i64) -> i64 {
-    counter_inc(&RUNTIME_INTRINSIC_CALLS);
-    if ptr != 0 {
-        counter_inc(&BORROWED_SLICE_HITS);
-    }
-    0
 }
 
 #[no_mangle]
@@ -1905,15 +1912,6 @@ pub extern "C" fn talqor_intrinsic_list_pipeline_fusion_hit(_marker: i64) -> i64
 pub extern "C" fn talqor_intrinsic_vector_len_known(ptr: i64) -> i64 {
     counter_inc(&RUNTIME_INTRINSIC_CALLS);
     talqor_vec_len(ptr)
-}
-
-#[no_mangle]
-pub extern "C" fn talqor_intrinsic_vector_borrowed_slice_hit(ptr: i64) -> i64 {
-    counter_inc(&RUNTIME_INTRINSIC_CALLS);
-    if ptr != 0 {
-        counter_inc(&BORROWED_SLICE_HITS);
-    }
-    0
 }
 
 #[no_mangle]
@@ -2168,41 +2166,6 @@ pub extern "C" fn talqor_intrinsic_string_builder_finish(builder: i64) -> i64 {
 }
 
 #[no_mangle]
-pub extern "C" fn talqor_intrinsic_task_ready_value(tag: i64, value: i64) -> i64 {
-    counter_inc(&RUNTIME_INTRINSIC_CALLS);
-    talqor_arc_retain(tag, value);
-    note_task_allocation(task_allocation_bytes(0, 0));
-    let task = Box::new(talqor_task_object(
-        TASK_KIND_READY,
-        TASK_READY,
-        tag,
-        value,
-        0,
-        0,
-        0,
-        0,
-        0,
-    ));
-    Box::into_raw(task) as i64
-}
-
-#[no_mangle]
-pub extern "C" fn talqor_intrinsic_task_await_ready_fast(_task_ptr: i64, child: i64) -> i64 {
-    counter_inc(&RUNTIME_INTRINSIC_CALLS);
-    if child == 0 {
-        return 0;
-    }
-    if talqor_task_poll(child) == TASK_READY {
-        counter_inc(&READY_AWAIT_FAST_PATH_HITS);
-        let task = unsafe { &*(child as *const TalqorTask) };
-        talqor_arc_retain(task.result_tag, task.result_val);
-        task.result_val
-    } else {
-        0
-    }
-}
-
-#[no_mangle]
 pub extern "C" fn talqor_intrinsic_task_elision_hit(_marker: i64) -> i64 {
     counter_inc(&RUNTIME_INTRINSIC_CALLS);
     counter_inc(&SYNC_SHADOW_CLONE_HITS);
@@ -2275,6 +2238,12 @@ pub extern "C" fn talqor_pow_float(base: f64, exp: f64) -> f64 {
     base.powf(exp)
 }
 
+/// IEEE-754 / C `fmod` float remainder
+#[no_mangle]
+pub extern "C" fn talqor_fmod(a: f64, b: f64) -> f64 {
+    a % b
+}
+
 /// Generic len() for any tagged type
 #[no_mangle]
 pub extern "C" fn talqor_len(tag: i64, ptr: i64) -> i64 {
@@ -2310,8 +2279,7 @@ pub extern "C" fn talqor_type_of(tag: i64) -> i64 {
         TAG_TENSOR => "Dataset.tensor",
         _ => "unknown",
     };
-    let s = Box::new(name.to_string());
-    Box::into_raw(s) as i64
+    string_ptr(name)
 }
 
 /// int(value) — convert to integer
@@ -2858,7 +2826,7 @@ pub extern "C" fn talqor_io_read_file(path_ptr: i64) -> i64 {
     }
     let path = unsafe { &*(path_ptr as *const String) };
     match std::fs::read_to_string(path.as_str()) {
-        Ok(content) => Box::into_raw(Box::new(content)) as i64,
+        Ok(content) => string_ptr(content),
         Err(_) => string_ptr(String::new()),
     }
 }
@@ -3294,11 +3262,13 @@ pub extern "C" fn talqor_brook_json_object(app_ptr: i64, path_ptr: i64, dict_ptr
     }
     let app = unsafe { &mut *(app_ptr as *mut TalqorBrookApp) };
     let body_ptr = talqor_json_dumps_dict(dict_ptr);
+    let body = clone_string(body_ptr);
+    talqor_arc_release(TAG_STRING, body_ptr);
     talqor_brook_upsert_route(
         app,
         "GET".to_string(),
         clone_string(path_ptr),
-        clone_string(body_ptr),
+        body,
         "application/json",
     );
 }
@@ -3310,11 +3280,13 @@ pub extern "C" fn talqor_brook_json_array(app_ptr: i64, path_ptr: i64, list_ptr:
     }
     let app = unsafe { &mut *(app_ptr as *mut TalqorBrookApp) };
     let body_ptr = talqor_json_dumps_list(list_ptr);
+    let body = clone_string(body_ptr);
+    talqor_arc_release(TAG_STRING, body_ptr);
     talqor_brook_upsert_route(
         app,
         "GET".to_string(),
         clone_string(path_ptr),
-        clone_string(body_ptr),
+        body,
         "application/json",
     );
 }
@@ -3371,11 +3343,13 @@ pub extern "C" fn talqor_brook_json_object_method(
     }
     let app = unsafe { &mut *(app_ptr as *mut TalqorBrookApp) };
     let body_ptr = talqor_json_dumps_dict(dict_ptr);
+    let body = clone_string(body_ptr);
+    talqor_arc_release(TAG_STRING, body_ptr);
     talqor_brook_upsert_route(
         app,
         clone_string(method_ptr).to_uppercase(),
         clone_string(path_ptr),
-        clone_string(body_ptr),
+        body,
         "application/json",
     );
 }
@@ -3392,11 +3366,13 @@ pub extern "C" fn talqor_brook_json_array_method(
     }
     let app = unsafe { &mut *(app_ptr as *mut TalqorBrookApp) };
     let body_ptr = talqor_json_dumps_list(list_ptr);
+    let body = clone_string(body_ptr);
+    talqor_arc_release(TAG_STRING, body_ptr);
     talqor_brook_upsert_route(
         app,
         clone_string(method_ptr).to_uppercase(),
         clone_string(path_ptr),
-        clone_string(body_ptr),
+        body,
         "application/json",
     );
 }
@@ -4177,11 +4153,14 @@ pub struct TalqorPyObject {
     pub inner: pyo3::Py<pyo3::PyAny>,
 }
 
-/// Helper: read a Talqor heap string (leaked i64 ptr) as a Rust `&str`.
+/// Helper: read a Talqor heap string (`TalqorString` ptr) as a Rust `&str`.
 #[cfg(feature = "python")]
-unsafe fn read_talqor_str(ptr: i64) -> &'static str {
-    let s = &*(ptr as *const String);
-    s.as_str()
+unsafe fn read_talqor_str<'a>(ptr: i64) -> &'a str {
+    if ptr == 0 {
+        ""
+    } else {
+        string_ref(ptr).as_str()
+    }
 }
 
 /// Helper: allocate a TalqorPyObject on the heap with ref_count = 1.
@@ -4197,10 +4176,7 @@ fn wrap_py_object(obj: pyo3::Py<pyo3::PyAny>) -> i64 {
 /// Helper: raise a Talqor exception from a Python error.
 #[cfg(feature = "python")]
 fn raise_from_py_err(e: pyo3::PyErr) {
-    let msg = format!("Python error: {}", e);
-    let s = Box::new(msg);
-    let ptr = Box::into_raw(s) as i64;
-    talqor_raise(ptr);
+    raise_runtime_error(format!("Python error: {}", e));
 }
 
 // -- Import / Call / Attribute access --
@@ -4225,6 +4201,10 @@ pub extern "C" fn talqor_py_import(name_ptr: i64) -> i64 {
 #[no_mangle]
 pub extern "C" fn talqor_py_call(obj_ptr: i64, method_ptr: i64, args_list: i64) -> i64 {
     use pyo3::prelude::*;
+    if obj_ptr == 0 {
+        raise_runtime_error("Python error: null PyObject pointer");
+        return 0;
+    }
     Python::with_gil(|py| {
         let wrapper = unsafe { &*(obj_ptr as *const TalqorPyObject) };
         let method = unsafe { read_talqor_str(method_ptr) };
@@ -4243,6 +4223,10 @@ pub extern "C" fn talqor_py_call(obj_ptr: i64, method_ptr: i64, args_list: i64) 
 #[no_mangle]
 pub extern "C" fn talqor_py_call_func(func_ptr: i64, args_list: i64) -> i64 {
     use pyo3::prelude::*;
+    if func_ptr == 0 {
+        raise_runtime_error("Python error: null PyObject pointer");
+        return 0;
+    }
     Python::with_gil(|py| {
         let wrapper = unsafe { &*(func_ptr as *const TalqorPyObject) };
         let py_args = list_to_py_tuple(py, args_list);
@@ -4260,6 +4244,10 @@ pub extern "C" fn talqor_py_call_func(func_ptr: i64, args_list: i64) -> i64 {
 #[no_mangle]
 pub extern "C" fn talqor_py_getattr(obj_ptr: i64, name_ptr: i64) -> i64 {
     use pyo3::prelude::*;
+    if obj_ptr == 0 {
+        raise_runtime_error("Python error: null PyObject pointer");
+        return 0;
+    }
     Python::with_gil(|py| {
         let wrapper = unsafe { &*(obj_ptr as *const TalqorPyObject) };
         let name = unsafe { read_talqor_str(name_ptr) };
@@ -4277,6 +4265,10 @@ pub extern "C" fn talqor_py_getattr(obj_ptr: i64, name_ptr: i64) -> i64 {
 #[no_mangle]
 pub extern "C" fn talqor_py_setattr(obj_ptr: i64, name_ptr: i64, val_ptr: i64) -> i64 {
     use pyo3::prelude::*;
+    if obj_ptr == 0 || val_ptr == 0 {
+        raise_runtime_error("Python error: null PyObject pointer");
+        return 0;
+    }
     Python::with_gil(|py| {
         let wrapper = unsafe { &*(obj_ptr as *const TalqorPyObject) };
         let name = unsafe { read_talqor_str(name_ptr) };
@@ -4297,6 +4289,10 @@ pub extern "C" fn talqor_py_setattr(obj_ptr: i64, name_ptr: i64, val_ptr: i64) -
 #[no_mangle]
 pub extern "C" fn talqor_py_to_int(obj_ptr: i64) -> i64 {
     use pyo3::prelude::*;
+    if obj_ptr == 0 {
+        raise_runtime_error("Python error: null PyObject pointer");
+        return 0;
+    }
     Python::with_gil(|py| {
         let wrapper = unsafe { &*(obj_ptr as *const TalqorPyObject) };
         match wrapper.inner.extract::<i64>(py) {
@@ -4313,6 +4309,10 @@ pub extern "C" fn talqor_py_to_int(obj_ptr: i64) -> i64 {
 #[no_mangle]
 pub extern "C" fn talqor_py_to_float(obj_ptr: i64) -> f64 {
     use pyo3::prelude::*;
+    if obj_ptr == 0 {
+        raise_runtime_error("Python error: null PyObject pointer");
+        return 0.0;
+    }
     Python::with_gil(|py| {
         let wrapper = unsafe { &*(obj_ptr as *const TalqorPyObject) };
         match wrapper.inner.extract::<f64>(py) {
@@ -4329,17 +4329,20 @@ pub extern "C" fn talqor_py_to_float(obj_ptr: i64) -> f64 {
 #[no_mangle]
 pub extern "C" fn talqor_py_to_str(obj_ptr: i64) -> i64 {
     use pyo3::prelude::*;
+    if obj_ptr == 0 {
+        raise_runtime_error("Python error: null PyObject pointer");
+        return string_ptr("");
+    }
     Python::with_gil(|py| {
         let wrapper = unsafe { &*(obj_ptr as *const TalqorPyObject) };
         match wrapper.inner.bind(py).str() {
             Ok(s) => {
                 let rs = s.to_str().unwrap_or("<py str error>").to_string();
-                let ptr = Box::into_raw(Box::new(rs)) as i64;
-                ptr
+                string_ptr(rs)
             }
             Err(e) => {
                 raise_from_py_err(e);
-                0
+                string_ptr("")
             }
         }
     })
@@ -4349,6 +4352,10 @@ pub extern "C" fn talqor_py_to_str(obj_ptr: i64) -> i64 {
 #[no_mangle]
 pub extern "C" fn talqor_py_to_bool(obj_ptr: i64) -> i64 {
     use pyo3::prelude::*;
+    if obj_ptr == 0 {
+        raise_runtime_error("Python error: null PyObject pointer");
+        return 0;
+    }
     Python::with_gil(|py| {
         let wrapper = unsafe { &*(obj_ptr as *const TalqorPyObject) };
         match wrapper.inner.extract::<bool>(py) {
@@ -4372,6 +4379,10 @@ pub extern "C" fn talqor_py_to_bool(obj_ptr: i64) -> i64 {
 pub extern "C" fn talqor_py_to_list(obj_ptr: i64) -> i64 {
     use pyo3::prelude::*;
     use pyo3::types::PyList;
+    if obj_ptr == 0 {
+        raise_runtime_error("Python error: null PyObject pointer");
+        return 0;
+    }
     Python::with_gil(|py| {
         let wrapper = unsafe { &*(obj_ptr as *const TalqorPyObject) };
         let bound = wrapper.inner.bind(py);
@@ -4385,6 +4396,7 @@ pub extern "C" fn talqor_py_to_list(obj_ptr: i64) -> i64 {
             let py_obj: pyo3::Py<pyo3::PyAny> = item.unbind();
             let wrapped = wrap_py_object(py_obj);
             talqor_list_push(tq_list, TAG_PYOBJECT, wrapped);
+            talqor_arc_release(TAG_PYOBJECT, wrapped);
         }
         tq_list
     })
@@ -4395,6 +4407,10 @@ pub extern "C" fn talqor_py_to_list(obj_ptr: i64) -> i64 {
 pub extern "C" fn talqor_py_to_dict(obj_ptr: i64) -> i64 {
     use pyo3::prelude::*;
     use pyo3::types::PyDict;
+    if obj_ptr == 0 {
+        raise_runtime_error("Python error: null PyObject pointer");
+        return 0;
+    }
     Python::with_gil(|py| {
         let wrapper = unsafe { &*(obj_ptr as *const TalqorPyObject) };
         let bound = wrapper.inner.bind(py);
@@ -4406,10 +4422,12 @@ pub extern "C" fn talqor_py_to_dict(obj_ptr: i64) -> i64 {
         for (key, val) in py_dict.iter() {
             // Convert key to string (v1 dicts have string keys).
             let key_str = key.str().map(|s| s.to_string()).unwrap_or_default();
-            let key_ptr = Box::into_raw(Box::new(key_str)) as i64;
+            let key_ptr = string_ptr(key_str);
             let val_py: pyo3::Py<pyo3::PyAny> = val.unbind();
             let val_wrapped = wrap_py_object(val_py);
             talqor_dict_set(tq_dict, key_ptr, TAG_PYOBJECT, val_wrapped);
+            talqor_arc_release(TAG_STRING, key_ptr);
+            talqor_arc_release(TAG_PYOBJECT, val_wrapped);
         }
         tq_dict
     })
@@ -4421,9 +4439,12 @@ pub extern "C" fn talqor_py_to_dict(obj_ptr: i64) -> i64 {
 #[no_mangle]
 pub extern "C" fn talqor_py_from_int(val: i64) -> i64 {
     use pyo3::prelude::*;
-    Python::with_gil(|py| {
-        let obj = val.into_py_any(py).unwrap();
-        wrap_py_object(obj)
+    Python::with_gil(|py| match val.into_py_any(py) {
+        Ok(obj) => wrap_py_object(obj),
+        Err(e) => {
+            raise_from_py_err(e);
+            0
+        }
     })
 }
 
@@ -4431,9 +4452,12 @@ pub extern "C" fn talqor_py_from_int(val: i64) -> i64 {
 #[no_mangle]
 pub extern "C" fn talqor_py_from_float(val: f64) -> i64 {
     use pyo3::prelude::*;
-    Python::with_gil(|py| {
-        let obj = val.into_py_any(py).unwrap();
-        wrap_py_object(obj)
+    Python::with_gil(|py| match val.into_py_any(py) {
+        Ok(obj) => wrap_py_object(obj),
+        Err(e) => {
+            raise_from_py_err(e);
+            0
+        }
     })
 }
 
@@ -4443,8 +4467,13 @@ pub extern "C" fn talqor_py_from_str(str_ptr: i64) -> i64 {
     use pyo3::prelude::*;
     Python::with_gil(|py| {
         let s = unsafe { read_talqor_str(str_ptr) };
-        let obj = s.into_py_any(py).unwrap();
-        wrap_py_object(obj)
+        match s.into_py_any(py) {
+            Ok(obj) => wrap_py_object(obj),
+            Err(e) => {
+                raise_from_py_err(e);
+                0
+            }
+        }
     })
 }
 
@@ -4454,8 +4483,13 @@ pub extern "C" fn talqor_py_from_bool(val: i64) -> i64 {
     use pyo3::prelude::*;
     Python::with_gil(|py| {
         let b = val != 0;
-        let obj = b.into_py_any(py).unwrap();
-        wrap_py_object(obj)
+        match b.into_py_any(py) {
+            Ok(obj) => wrap_py_object(obj),
+            Err(e) => {
+                raise_from_py_err(e);
+                0
+            }
+        }
     })
 }
 
@@ -4464,19 +4498,25 @@ pub extern "C" fn talqor_py_from_bool(val: i64) -> i64 {
 pub extern "C" fn talqor_py_from_list(list_ptr: i64) -> i64 {
     use pyo3::prelude::*;
     use pyo3::types::PyList;
+    if list_ptr == 0 {
+        raise_runtime_error("Python error: null list pointer");
+        return 0;
+    }
     Python::with_gil(|py| {
         let tq_list = unsafe { &*(list_ptr as *const TalqorList) };
         let items: Vec<pyo3::Py<pyo3::PyAny>> = tq_list
-            .data
+            .tags
             .iter()
-            .enumerate()
-            .map(|(i, &val)| {
-                let tag = tq_list.tags[i];
-                tagged_to_py(py, tag, val)
-            })
+            .zip(tq_list.data.iter())
+            .map(|(&tag, &val)| tagged_to_py(py, tag, val))
             .collect();
-        let py_list = PyList::new(py, items).unwrap();
-        wrap_py_object(py_list.into_any().unbind())
+        match PyList::new(py, items) {
+            Ok(py_list) => wrap_py_object(py_list.into_any().unbind()),
+            Err(e) => {
+                raise_from_py_err(e);
+                0
+            }
+        }
     })
 }
 
@@ -4485,14 +4525,27 @@ pub extern "C" fn talqor_py_from_list(list_ptr: i64) -> i64 {
 pub extern "C" fn talqor_py_from_dict(dict_ptr: i64) -> i64 {
     use pyo3::prelude::*;
     use pyo3::types::PyDict;
+    if dict_ptr == 0 {
+        raise_runtime_error("Python error: null dict pointer");
+        return 0;
+    }
     Python::with_gil(|py| {
         let tq_dict = unsafe { &*(dict_ptr as *const TalqorDict) };
         let py_dict = PyDict::new(py);
-        for (i, key) in tq_dict.keys.iter().enumerate() {
+        let len = tq_dict
+            .keys
+            .len()
+            .min(tq_dict.value_tags.len())
+            .min(tq_dict.value_data.len());
+        for i in 0..len {
+            let key = &tq_dict.keys[i];
             let tag = tq_dict.value_tags[i];
             let val = tq_dict.value_data[i];
             let py_val = tagged_to_py(py, tag, val);
-            py_dict.set_item(key.as_str(), py_val).ok();
+            if let Err(e) = py_dict.set_item(key.as_str(), py_val) {
+                raise_from_py_err(e);
+                return 0;
+            }
         }
         wrap_py_object(py_dict.into_any().unbind())
     })
@@ -4503,30 +4556,37 @@ pub extern "C" fn talqor_py_from_dict(dict_ptr: i64) -> i64 {
 /// Convert a tagged Talqor value to a Python object.
 #[cfg(feature = "python")]
 fn tagged_to_py(py: pyo3::Python<'_>, tag: i64, val: i64) -> pyo3::Py<pyo3::PyAny> {
-    match tag {
-        TAG_INT => val.into_py_any(py).unwrap(),
+    let result = match tag {
+        TAG_INT => val.into_py_any(py),
         TAG_FLOAT => {
             let f = f64::from_bits(val as u64);
-            f.into_py_any(py).unwrap()
+            f.into_py_any(py)
         }
         TAG_BOOL => {
             let b = val != 0;
-            b.into_py_any(py).unwrap()
+            b.into_py_any(py)
         }
         TAG_STRING => {
             let s = unsafe { read_talqor_str(val) };
-            s.into_py_any(py).unwrap()
+            s.into_py_any(py)
         }
         TAG_PYOBJECT => {
-            if val == 0 {
+            return if val == 0 {
                 py.None()
             } else {
                 let wrapper = unsafe { &*(val as *const TalqorPyObject) };
                 wrapper.inner.clone_ref(py)
-            }
+            };
         }
-        TAG_NONE => py.None(),
-        _ => py.None(),
+        TAG_NONE => return py.None(),
+        _ => return py.None(),
+    };
+    match result {
+        Ok(obj) => obj,
+        Err(e) => {
+            raise_from_py_err(e);
+            py.None()
+        }
     }
 }
 
@@ -4542,15 +4602,18 @@ fn list_to_py_tuple<'py>(
     }
     let tq_list = unsafe { &*(list_ptr as *const TalqorList) };
     let items: Vec<pyo3::Py<pyo3::PyAny>> = tq_list
-        .data
+        .tags
         .iter()
-        .enumerate()
-        .map(|(i, &val)| {
-            let tag = tq_list.tags[i];
-            tagged_to_py(py, tag, val)
-        })
+        .zip(tq_list.data.iter())
+        .map(|(&tag, &val)| tagged_to_py(py, tag, val))
         .collect();
-    PyTuple::new(py, items).unwrap()
+    match PyTuple::new(py, items) {
+        Ok(tuple) => tuple,
+        Err(e) => {
+            raise_from_py_err(e);
+            PyTuple::empty(py)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4579,6 +4642,7 @@ mod tests {
 
     #[test]
     fn container_headers_have_backend_stable_offsets() {
+        assert_eq!(std::mem::offset_of!(TalqorString, value), 0);
         assert_eq!(std::mem::offset_of!(TalqorList, len), 8);
         assert_eq!(std::mem::offset_of!(TalqorList, data_ptr), 16);
         assert_eq!(std::mem::offset_of!(TalqorVector, len), 8);
@@ -4808,13 +4872,14 @@ mod tests {
         let list = talqor_list_new();
         talqor_list_push(list, TAG_INT, 1);
         assert_eq!(talqor_list_get_data(list, 0), 1);
+        assert_eq!(talqor_intrinsic_list_len_known(list), 1);
 
         let hello = talqor_str_lit(b"hello".as_ptr(), 5);
         let world = talqor_str_lit(b"world".as_ptr(), 5);
         let joined = talqor_str_concat(hello, world);
         assert_eq!(talqor_str_len(joined), 10);
 
-        let task = talqor_intrinsic_task_ready_value(TAG_INT, 7);
+        let task = talqor_timer_new(0);
         assert_eq!(talqor_task_poll(task), TASK_READY);
 
         talqor_arc_retain(TAG_LIST, list);
@@ -4918,9 +4983,10 @@ mod tests {
         let list = talqor_list_with_capacity(1);
         talqor_intrinsic_list_push_reserved(list, TAG_INT, 7);
         assert_eq!(talqor_intrinsic_list_get_data_fused_i64(list, 0), 7);
-        let vec = talqor_vec_with_capacity(1);
-        talqor_intrinsic_vector_borrowed_slice_hit(vec);
-        talqor_intrinsic_list_borrowed_slice_hit(list);
+        let buffer = talqor_intrinsic_buffer_i64_new(1);
+        talqor_intrinsic_buffer_i64_push_unchecked(buffer, 9);
+        assert_eq!(talqor_intrinsic_buffer_i64_load_unchecked(buffer, 0), 9);
+        unsafe { drop(Box::from_raw(buffer as *mut TalqorList)) };
         counter_inc(&BORROWED_SLICE_INVALIDATIONS);
         counter_inc(&TYPED_CONTAINER_MATERIALIZATIONS);
         counter_inc(&REGION_ALLOCATIONS);
@@ -4936,12 +5002,12 @@ mod tests {
         assert_eq!(counters.text_materializations, 1, "{counters:?}");
         assert_eq!(counters.direct_numeric_appends, 3, "{counters:?}");
         assert_eq!(counters.static_string_view_hits, 1, "{counters:?}");
-        assert_eq!(counters.borrowed_slice_hits, 2, "{counters:?}");
+        assert_eq!(counters.borrowed_slice_hits, 1, "{counters:?}");
         assert_eq!(counters.borrowed_slice_invalidations, 1, "{counters:?}");
-        assert_eq!(counters.typed_container_hits, 1, "{counters:?}");
+        assert_eq!(counters.typed_container_hits, 2, "{counters:?}");
         assert_eq!(counters.typed_container_materializations, 1, "{counters:?}");
         assert_eq!(counters.fused_element_loads, 1, "{counters:?}");
-        assert_eq!(counters.reserved_list_pushes, 1, "{counters:?}");
+        assert_eq!(counters.reserved_list_pushes, 2, "{counters:?}");
         assert_eq!(counters.region_allocations, 1, "{counters:?}");
         assert_eq!(counters.region_allocation_bytes, 64, "{counters:?}");
         assert_eq!(counters.json_literal_specialization_hits, 1, "{counters:?}");
@@ -5177,11 +5243,154 @@ mod tests {
         assert_eq!(counters.string_allocations, 2); // one immortal header + one COW builder
     }
 
+    #[test]
+    fn type_of_and_io_read_file_return_arc_managed_talqor_strings() {
+        for (tag, expected) in [
+            (TAG_INT, "Number.int32"),
+            (TAG_STRING, "Character.string"),
+            (TAG_TENSOR, "Dataset.tensor"),
+        ] {
+            let ptr = talqor_type_of(tag);
+            assert_ne!(ptr, 0);
+            assert_eq!(unsafe { (*(ptr as *const TalqorString)).ref_count }, 1);
+            assert_eq!(unsafe { string_ref(ptr) }, expected);
+
+            talqor_arc_retain(TAG_STRING, ptr);
+            assert_eq!(unsafe { (*(ptr as *const TalqorString)).ref_count }, 2);
+            assert_eq!(unsafe { string_ref(ptr) }, expected);
+
+            talqor_arc_release(TAG_STRING, ptr);
+            assert_eq!(unsafe { (*(ptr as *const TalqorString)).ref_count }, 1);
+            assert_eq!(unsafe { string_ref(ptr) }, expected);
+
+            talqor_arc_release(TAG_STRING, ptr);
+        }
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let temp_path = std::env::temp_dir().join(format!(
+            "talqor_runtime_io_read_file_{}_{}.txt",
+            std::process::id(),
+            unique
+        ));
+        let expected_content = "talqor arc string payload\nline two";
+        std::fs::write(&temp_path, expected_content).expect("write temp file");
+
+        let path_ptr = string_ptr(temp_path.to_string_lossy().to_string());
+        let file_str_ptr = talqor_io_read_file(path_ptr);
+        let _ = std::fs::remove_file(&temp_path);
+
+        assert_ne!(file_str_ptr, 0);
+        assert_eq!(
+            unsafe { (*(file_str_ptr as *const TalqorString)).ref_count },
+            1
+        );
+        assert_eq!(unsafe { string_ref(file_str_ptr) }, expected_content);
+
+        talqor_arc_retain(TAG_STRING, file_str_ptr);
+        assert_eq!(
+            unsafe { (*(file_str_ptr as *const TalqorString)).ref_count },
+            2
+        );
+        assert_eq!(unsafe { string_ref(file_str_ptr) }, expected_content);
+
+        talqor_arc_release(TAG_STRING, file_str_ptr);
+        assert_eq!(
+            unsafe { (*(file_str_ptr as *const TalqorString)).ref_count },
+            1
+        );
+        assert_eq!(unsafe { string_ref(file_str_ptr) }, expected_content);
+
+        talqor_arc_release(TAG_STRING, file_str_ptr);
+        talqor_arc_release(TAG_STRING, path_ptr);
+    }
+
+    #[test]
+    fn list_slice_handles_inverted_negative_and_extreme_bounds_without_panic() {
+        let list = talqor_list_new();
+        talqor_list_push(list, TAG_INT, 10);
+        talqor_list_push(list, TAG_INT, 20);
+        talqor_list_push(list, TAG_INT, 30);
+
+        for (start, end) in [
+            (2, 1),
+            (3, 0),
+            (-1, -3),
+            (-100, -50),
+            (i64::MIN, -10),
+            (i64::MIN, i64::MIN),
+            (i64::MAX, i64::MAX),
+            (10, i64::MAX),
+            (i64::MAX, 0),
+        ] {
+            let empty_slice = talqor_list_slice(list, start, end);
+            assert_ne!(empty_slice, 0);
+            assert_eq!(talqor_list_len(empty_slice), 0);
+            talqor_arc_release(TAG_LIST, empty_slice);
+        }
+
+        let full_slice = talqor_list_slice(list, i64::MIN, i64::MAX);
+        assert_eq!(talqor_list_len(full_slice), 3);
+        assert_eq!(talqor_list_get_data(full_slice, 0), 10);
+        assert_eq!(talqor_list_get_data(full_slice, 2), 30);
+        talqor_arc_release(TAG_LIST, full_slice);
+
+        talqor_arc_release(TAG_LIST, list);
+    }
+
+    #[test]
+    fn str_lit_null_and_range_extremes_do_not_panic() {
+        let null_zero = talqor_str_lit(std::ptr::null(), 0);
+        assert_ne!(null_zero, 0);
+        assert_eq!(unsafe { string_ref(null_zero) }, "");
+        talqor_arc_release(TAG_STRING, null_zero);
+
+        let null_neg = talqor_str_lit(std::ptr::null(), -8);
+        assert_ne!(null_neg, 0);
+        assert_eq!(unsafe { string_ref(null_neg) }, "");
+        talqor_arc_release(TAG_STRING, null_neg);
+
+        let hi_iter = talqor_iter_from_range(i64::MAX - 2, i64::MAX, 5);
+        assert_eq!(talqor_iter_has_next(hi_iter), 1);
+        assert_eq!(talqor_iter_next_data(hi_iter), i64::MAX - 2);
+        assert_eq!(talqor_iter_has_next(hi_iter), 0);
+        talqor_arc_release(TAG_ITERATOR, hi_iter);
+
+        let lo_iter = talqor_iter_from_range(i64::MIN + 2, i64::MIN, -5);
+        assert_eq!(talqor_iter_has_next(lo_iter), 1);
+        assert_eq!(talqor_iter_next_data(lo_iter), i64::MIN + 2);
+        assert_eq!(talqor_iter_has_next(lo_iter), 0);
+        talqor_arc_release(TAG_ITERATOR, lo_iter);
+    }
+
+    #[test]
+    fn vec_set_normalizes_negative_indices_and_ignores_out_of_bounds() {
+        let vec = talqor_vec_with_capacity(3);
+        talqor_vec_push(vec, 1.0);
+        talqor_vec_push(vec, 2.0);
+        talqor_vec_push(vec, 3.0);
+
+        talqor_vec_set(vec, -1, 9.0);
+        talqor_vec_set(vec, -3, 7.0);
+        talqor_vec_set(vec, -4, 99.0);
+        talqor_vec_set(vec, i64::MIN, 99.0);
+        talqor_vec_set(vec, 3, 99.0);
+        talqor_vec_set(vec, i64::MAX, 99.0);
+
+        assert_eq!(talqor_vec_get(vec, 0), 7.0);
+        assert_eq!(talqor_vec_get(vec, 1), 2.0);
+        assert_eq!(talqor_vec_get(vec, -1), 9.0);
+
+        talqor_arc_release(TAG_VECTOR, vec);
+    }
+
     #[cfg(feature = "python")]
     #[test]
     fn test_python_import_and_call_runtime() {
-        let module_name = Box::into_raw(Box::new("math".to_string())) as i64;
-        let method_name = Box::into_raw(Box::new("sqrt".to_string())) as i64;
+        let module_name = string_ptr("math");
+        let method_name = string_ptr("sqrt");
         let args = talqor_list_new();
         talqor_list_push_f64(args, 81.0);
 
@@ -5195,6 +5404,8 @@ mod tests {
         talqor_arc_release(TAG_PYOBJECT, result);
         talqor_arc_release(TAG_PYOBJECT, math);
         talqor_arc_release(TAG_LIST, args);
+        talqor_arc_release(TAG_STRING, method_name);
+        talqor_arc_release(TAG_STRING, module_name);
     }
 
     #[cfg(feature = "python")]

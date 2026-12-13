@@ -104,6 +104,11 @@ impl DiagnosticBag {
             ));
             // Show source line
             if let Some(src_line) = source.lines().nth(line) {
+                let src_line = if line == 0 {
+                    src_line.strip_prefix('\u{FEFF}').unwrap_or(src_line)
+                } else {
+                    src_line
+                };
                 out.push_str(&format!("  {}\n", src_line));
                 out.push_str(&format!("  {}^\n", " ".repeat(col)));
             }
@@ -121,6 +126,9 @@ pub fn offset_to_line_col(source: &str, offset: Pos) -> (usize, usize) {
         if i >= offset {
             break;
         }
+        if i == 0 && ch == '\u{FEFF}' {
+            continue;
+        }
         if ch == '\n' {
             line += 1;
             col = 0;
@@ -129,4 +137,38 @@ pub fn offset_to_line_col(source: &str, offset: Pos) -> (usize, usize) {
         }
     }
     (line, col)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offset_to_line_col_skips_leading_bom() {
+        let src = "\u{FEFF}let x = 1;\nlet y = 2;";
+        assert_eq!(offset_to_line_col(src, 3), (0, 0));
+        assert_eq!(offset_to_line_col(src, 7), (0, 4));
+        // Second line starts after '\n' at byte 13 (3 + 10 + 1 = 14)
+        assert_eq!(offset_to_line_col(src, 14), (1, 0));
+        assert_eq!(offset_to_line_col(src, 18), (1, 4));
+    }
+
+    #[test]
+    fn diagnostic_format_strips_leading_bom_and_aligns_caret() {
+        let src = "\u{FEFF}let $ = 1;\nlet @ = 2;";
+        let mut bag = DiagnosticBag::new();
+        bag.error(Span::new(7, 8), "unexpected character: '$'");
+        bag.error(Span::new(18, 19), "unexpected character: '@'");
+
+        let formatted = bag.format(src, "test.tq");
+        let expected = concat!(
+            "test.tq:1:5: error: unexpected character: '$'\n",
+            "  let $ = 1;\n",
+            "      ^\n",
+            "test.tq:2:5: error: unexpected character: '@'\n",
+            "  let @ = 2;\n",
+            "      ^\n",
+        );
+        assert_eq!(formatted, expected);
+    }
 }

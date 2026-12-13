@@ -159,7 +159,7 @@ fn specialization_key(callee: &str, args: &[MirOperand]) -> Option<Specializatio
     for arg in args {
         let const_arg = match arg {
             MirOperand::ConstBool(value) => Some(ConstArg::Bool(*value)),
-            MirOperand::ConstInt(value) if value.abs() <= 16 => Some(ConstArg::Int(*value)),
+            MirOperand::ConstInt(value) if (-16..=16).contains(value) => Some(ConstArg::Int(*value)),
             MirOperand::ConstInt(_) | MirOperand::ConstFloat(_) | MirOperand::Local(_) => None,
         };
 
@@ -219,7 +219,7 @@ fn clone_name_for_key(key: &SpecializationKey, ordinal: usize) -> String {
     for (idx, arg) in key.args.iter().enumerate() {
         match arg {
             Some(ConstArg::Int(value)) if *value < 0 => {
-                name.push_str(&format!("_a{}_n{}", idx, value.abs()));
+                name.push_str(&format!("_a{}_n{}", idx, value.unsigned_abs()));
             }
             Some(ConstArg::Int(value)) => {
                 name.push_str(&format!("_a{}_i{}", idx, value));
@@ -306,5 +306,34 @@ mod tests {
             .functions
             .iter()
             .any(|func| func.name.starts_with("choose__spec_")));
+    }
+
+    #[test]
+    fn specialization_handles_i64_min_argument_without_overflow() {
+        use super::{clone_name_for_key, specialization_key, ConstArg, SpecializationKey};
+        use crate::mir::MirOperand;
+
+        assert_eq!(
+            specialization_key("callee", &[MirOperand::ConstInt(i64::MIN)]),
+            None
+        );
+        assert_eq!(
+            specialization_key(
+                "callee",
+                &[MirOperand::ConstInt(i64::MIN), MirOperand::ConstBool(true)]
+            ),
+            Some(SpecializationKey {
+                callee: "callee".to_string(),
+                args: vec![None, Some(ConstArg::Bool(true))],
+            })
+        );
+        let key = SpecializationKey {
+            callee: "callee".to_string(),
+            args: vec![Some(ConstArg::Int(i64::MIN))],
+        };
+        assert_eq!(
+            clone_name_for_key(&key, 0),
+            format!("callee__spec_0_a0_n{}", i64::MIN.unsigned_abs())
+        );
     }
 }

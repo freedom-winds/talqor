@@ -11,9 +11,9 @@ use talqor::hir::{ModuleResolutionContext, ResolvedPackageEnvironment, ResolvedP
 use talqor_cli::package::{
     self, add_dependency_to_project, decode_bundle, encode_bundle_from_project, find_project_root,
     init_project_files, install_bundle_into, load_project_lockfile, load_project_manifest,
-    lockfile_path, manifest_path, remove_dependency_from_project, DependencyDetail, DependencySpec,
-    LockedDependency, LockedPackage, PackageError, PackageLock, PackageManifest, RegistryConfig,
-    DEFAULT_REGISTRY_NAME,
+    lockfile_path, manifest_path, remove_dependency_from_project, resolve_search_path,
+    DependencyDetail, DependencySpec, LockedDependency, LockedPackage, PackageError, PackageLock,
+    PackageManifest, RegistryConfig, DEFAULT_REGISTRY_NAME,
 };
 use talqor_cli::registry::{RegistryClient, RegistryServer};
 
@@ -363,19 +363,62 @@ pub fn cmd_registry(args: &[String]) {
     }
 }
 
-pub fn module_context_for_path(input_path: &Path) -> Result<ModuleResolutionContext, String> {
-    let mut context = ModuleResolutionContext::new(input_path.parent());
-    let Some(project_root) = find_project_root(input_path) else {
-        return Ok(context);
+pub fn find_workspace_packages_dir(start: &Path) -> Option<PathBuf> {
+    if start.as_os_str().is_empty() {
+        return None;
+    }
+
+    let resolved = resolve_search_path(start);
+    let mut current = if resolved.is_dir() {
+        resolved
+    } else {
+        resolved.parent()?.to_path_buf()
     };
 
-    let lock = load_project_lockfile(&project_root).map_err(|error| error.to_string())?;
-    if lock.packages.is_empty() {
+    loop {
+        let candidate = current.join("packages");
+        if is_workspace_packages_dir(&candidate) {
+            return Some(candidate);
+        }
+        if !current.pop() {
+            return None;
+        }
+    }
+}
+
+fn is_workspace_packages_dir(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() && path.join(package::MANIFEST_FILE_NAME).is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn module_context_for_path(input_path: &Path) -> Result<ModuleResolutionContext, String> {
+    let mut context = ModuleResolutionContext::new(input_path.parent());
+    if let Some(project_root) = find_project_root(input_path) {
+        let lock = load_project_lockfile(&project_root).map_err(|error| error.to_string())?;
+        if lock.packages.is_empty() {
+            return Ok(context);
+        }
+
+        let env =
+            build_package_environment(&project_root, &lock).map_err(|error| error.to_string())?;
+        context.package_env = Some(env);
         return Ok(context);
     }
 
-    let env = build_package_environment(&project_root, &lock).map_err(|error| error.to_string())?;
-    context.package_env = Some(env);
+    if let Some(packages_dir) = find_workspace_packages_dir(input_path) {
+        let env =
+            build_workspace_package_environment(&packages_dir).map_err(|error| error.to_string())?;
+        context.package_env = Some(env);
+    }
+
     Ok(context)
 }
 
@@ -766,16 +809,104 @@ fn build_package_environment(
     Ok(env)
 }
 
-fn register_installed_package_modules(
-    project_root: &Path,
-    package: &LockedPackage,
-    env: &mut ResolvedPackageEnvironment,
-) -> Result<(), PackageError> {
+fn build_workspace_package_environment(
+    packages_dir: &Path,
+) -> Result<ResolvedPackageEnvironment, PackageError> {
+    let mut discovered = Vec::new();
+    for entry in fs::read_dir(packages_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_dir() || !path.join(package::MANIFEST_FILE_NAME).is_file() {
+            continue;
+        }
+        let dir_name = entry.file_name().to_string_lossy().into_owned();
+        let manifest = load_project_manifest(&path)?;
+        discovered.push((
+            dir_name,
+            manifest.package.name,
+            manifest.package.version,
+            path,
+        ));
+    }
+    discovered.sort_by(|left, right| (&left.0, &left.1).cmp(&(&right.0, &right.1)));
+
+    let mut env = ResolvedPackageEnvironment::new();
+    for (_dir_name, name, version, package_root) in discovered {
+        register_package_root_modules(&package_root, &name, &version, &mut env)?;
+    }
+    Ok(env)
+}
+
+fn resolve_locked_package_root(project_root: &Path, package: &LockedPackage) -> PathBuf {
     let install_root = project_root
         .join(".talqor")
         .join("packages")
         .join(&package.name)
         .join(&package.version);
+    if install_root.join(package::MANIFEST_FILE_NAME).exists() {
+        return install_root;
+    }
+
+    if let Some(raw_path) = package.source.strip_prefix("path+") {
+        let raw_path = raw_path.trim();
+        let direct = if !raw_path.is_empty() {
+            let candidate = Path::new(raw_path);
+            let resolved = if candidate.is_absolute() {
+                candidate.to_path_buf()
+            } else {
+                project_root.join(candidate)
+            };
+            if resolved.join(package::MANIFEST_FILE_NAME).exists() {
+                return resolved;
+            }
+            Some(resolved)
+        } else {
+            None
+        };
+
+        if let Ok(manifest) = load_project_manifest(project_root) {
+            if let Some(DependencySpec::Detailed(detail)) = manifest.dependencies.get(&package.name)
+            {
+                if let Some(manifest_path_dep) = &detail.path {
+                    let manifest_path_dep = manifest_path_dep.trim();
+                    if !manifest_path_dep.is_empty() {
+                        let dep_path = Path::new(manifest_path_dep);
+                        let from_manifest = if dep_path.is_absolute() {
+                            dep_path.to_path_buf()
+                        } else {
+                            project_root.join(dep_path)
+                        };
+                        if from_manifest.join(package::MANIFEST_FILE_NAME).exists() {
+                            return from_manifest;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(direct) = direct {
+            return direct;
+        }
+    }
+
+    install_root
+}
+
+fn register_installed_package_modules(
+    project_root: &Path,
+    package: &LockedPackage,
+    env: &mut ResolvedPackageEnvironment,
+) -> Result<(), PackageError> {
+    let package_root = resolve_locked_package_root(project_root, package);
+    register_package_root_modules(&package_root, &package.name, &package.version, env)
+}
+
+fn register_package_root_modules(
+    install_root: &Path,
+    name: &str,
+    version: &str,
+    env: &mut ResolvedPackageEnvironment,
+) -> Result<(), PackageError> {
     let manifest = PackageManifest::read_from(&install_root.join(package::MANIFEST_FILE_NAME))?;
     let entry_path = install_root.join(&manifest.package.entry);
     let source_root = entry_path
@@ -792,25 +923,16 @@ fn register_installed_package_modules(
         PackageError::Io(format!("cannot read '{}': {}", entry_path.display(), error))
     })?;
     env.insert_module(
-        package.name.clone(),
+        name.to_string(),
         ResolvedPackageModule::new(
             entry_source,
             entry_path.display().to_string(),
-            format!(
-                "package:{}@{}:{}",
-                package.name, package.version, package.name
-            ),
+            format!("package:{}@{}:{}", name, version, name),
         )
         .with_base_dir(&source_root),
     );
 
-    register_submodules(
-        &package.name,
-        &package.version,
-        &source_root,
-        &source_root,
-        env,
-    )?;
+    register_submodules(name, version, &source_root, &source_root, env)?;
 
     Ok(())
 }
@@ -822,8 +944,9 @@ fn register_submodules(
     current: &Path,
     env: &mut ResolvedPackageEnvironment,
 ) -> Result<(), PackageError> {
-    for entry in fs::read_dir(current)? {
-        let entry = entry?;
+    let mut entries = fs::read_dir(current)?.collect::<Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
         let path = entry.path();
         let file_type = entry.file_type()?;
         if file_type.is_dir() {
@@ -897,4 +1020,202 @@ fn hex_char(value: u8) -> char {
 fn exit_with_error(context: &str, error: PackageError) -> ! {
     eprintln!("{} error: {}", context, error);
     process::exit(1);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static CWD_LOCK: Mutex<()> = Mutex::new(());
+
+    struct CurrentDirGuard(PathBuf);
+
+    impl Drop for CurrentDirGuard {
+        fn drop(&mut self) {
+            let _ = env::set_current_dir(&self.0);
+        }
+    }
+
+    fn temp_workspace(label: &str) -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let dir = env::temp_dir().join(format!(
+            "talqor-pkg-tool-{}-{}-{}",
+            label,
+            process::id(),
+            stamp
+        ));
+        if dir.exists() {
+            fs::remove_dir_all(&dir).unwrap();
+        }
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_sample_package(packages_dir: &Path, name: &str, submodule: &str) {
+        let pkg_root = packages_dir.join(name);
+        let src_dir = pkg_root.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let manifest = PackageManifest::new(name).unwrap();
+        manifest.write_to(&manifest_path(&pkg_root)).unwrap();
+        fs::write(
+            src_dir.join("lib.tq"),
+            format!("export def root_fn() {{ return \"{}\"; }}\n", name),
+        )
+        .unwrap();
+        fs::write(
+            src_dir.join(format!("{}.tq", submodule)),
+            format!(
+                "export def sub_fn() {{ return \"{}.{}\"; }}\n",
+                name, submodule
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn module_context_for_path_discovers_repo_workspace_packages_for_v11_example() {
+        let _lock = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let original_cwd = env::current_dir().unwrap();
+        let _guard = CurrentDirGuard(original_cwd);
+
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+        env::set_current_dir(workspace_root).unwrap();
+
+        let relative_example = Path::new("examples").join("test_v11_packages.tq");
+        let context = module_context_for_path(&relative_example).expect("module context");
+        let package_env = context
+            .package_env
+            .expect("standalone workspace example should receive workspace packages");
+
+        assert!(package_env.get_module("numpy").is_some());
+        assert!(package_env.get_module("numpy.linalg").is_some());
+        assert!(package_env.get_module("numpy.stats").is_some());
+        assert!(package_env.get_module("scipy").is_some());
+        assert!(package_env.get_module("scipy.spatial").is_some());
+        assert!(package_env.get_module("pandas").is_some());
+        assert!(package_env.get_module("pandas.stats").is_some());
+    }
+
+    #[test]
+    fn module_context_for_path_isolates_manifest_project_from_workspace_packages() {
+        let ws = temp_workspace("isolation");
+        let packages_dir = ws.join("packages");
+        write_sample_package(&packages_dir, "numpy", "linalg");
+        write_sample_package(&packages_dir, "scipy", "spatial");
+        write_sample_package(&packages_dir, "pandas", "stats");
+
+        let examples_dir = ws.join("examples");
+        fs::create_dir_all(&examples_dir).unwrap();
+        let standalone = examples_dir.join("test_v11_packages.tq");
+        fs::write(&standalone, "print(1);\n").unwrap();
+
+        let standalone_ctx = module_context_for_path(&standalone).unwrap();
+        let standalone_env = standalone_ctx
+            .package_env
+            .expect("standalone file should resolve workspace packages");
+        assert!(standalone_env.get_module("numpy").is_some());
+        assert!(standalone_env.get_module("numpy.linalg").is_some());
+        assert!(standalone_env.get_module("scipy.spatial").is_some());
+        assert!(standalone_env.get_module("pandas.stats").is_some());
+
+        // An enclosed project with its own talqor.toml and no dependencies must NOT
+        // receive workspace packages.
+        let isolated_project = ws.join("subproject");
+        init_project_files(&isolated_project, "isolated-app").unwrap();
+        let isolated_src = isolated_project.join("src");
+        fs::create_dir_all(&isolated_src).unwrap();
+        let isolated_main = isolated_src.join("main.tq");
+        fs::write(&isolated_main, "print(2);\n").unwrap();
+
+        let isolated_ctx = module_context_for_path(&isolated_main).unwrap();
+        assert!(
+            isolated_ctx.package_env.is_none(),
+            "workspace packages must not leak into an isolated manifest project"
+        );
+
+        // A manifest project with a path+ lock entry must resolve only that declared
+        // dependency even on a clean checkout without .talqor/.
+        let path_project = ws.join("path_project");
+        init_project_files(&path_project, "path-app").unwrap();
+        let mut lock = PackageLock::new();
+        lock.add_or_replace(
+            LockedPackage::new("numpy", "0.1.0", "path+../packages/numpy").unwrap(),
+        )
+        .unwrap();
+        lock.write_to(&lockfile_path(&path_project)).unwrap();
+        let path_main = path_project.join("src").join("main.tq");
+        fs::create_dir_all(path_main.parent().unwrap()).unwrap();
+        fs::write(&path_main, "print(3);\n").unwrap();
+
+        let path_ctx = module_context_for_path(&path_main).unwrap();
+        let path_env = path_ctx
+            .package_env
+            .expect("path+ lock entry should resolve without .talqor directory");
+        assert!(path_env.get_module("numpy").is_some());
+        assert!(path_env.get_module("numpy.linalg").is_some());
+        assert!(path_env.get_module("scipy").is_none());
+        assert!(path_env.get_module("pandas").is_none());
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn empty_path_plus_source_does_not_alias_host_project_root() {
+        let ws = temp_workspace("empty-path-source");
+        let host_project = ws.join("host_app");
+        let mut manifest = init_project_files(&host_project, "host-app").unwrap();
+        manifest
+            .add_dependency(
+                "ghost",
+                DependencySpec::Detailed(DependencyDetail {
+                    version: "^0.1".to_string(),
+                    registry: None,
+                    path: Some("   ".to_string()),
+                    features: Vec::new(),
+                    optional: false,
+                }),
+            )
+            .unwrap();
+        manifest.write_to(&manifest_path(&host_project)).unwrap();
+
+        let host_src = host_project.join("src");
+        fs::create_dir_all(&host_src).unwrap();
+        fs::write(host_src.join("lib.tq"), "export def host_fn() { return 1; }\n").unwrap();
+        let host_main = host_src.join("main.tq");
+        fs::write(&host_main, "print(1);\n").unwrap();
+
+        let empty_locked = LockedPackage::new("ghost", "0.1.0", "path+").unwrap();
+        assert_eq!(
+            resolve_locked_package_root(&host_project, &empty_locked),
+            host_project
+                .join(".talqor")
+                .join("packages")
+                .join("ghost")
+                .join("0.1.0")
+        );
+
+        let mut lock = PackageLock::new();
+        lock.add_or_replace(empty_locked).unwrap();
+        lock.write_to(&lockfile_path(&host_project)).unwrap();
+        assert!(
+            module_context_for_path(&host_main).is_err(),
+            "empty path+ source must not silently load host project as its own dependency"
+        );
+
+        let missing_locked = LockedPackage::new("ghost", "0.1.0", "path+../missing-ghost").unwrap();
+        assert_eq!(
+            resolve_locked_package_root(&host_project, &missing_locked),
+            host_project.join("../missing-ghost")
+        );
+
+        let _ = fs::remove_dir_all(&ws);
+    }
 }

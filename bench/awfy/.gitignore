@@ -1,0 +1,18 @@
+# Compiled benchmark binaries and build artifacts
+build/
+bin/
+.venv/
+__pycache__/
+*.pyc
+*.exe
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.ll
+*.bc
+*.profraw
+*.profdata
+*.tmp

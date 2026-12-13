@@ -167,11 +167,6 @@ impl<M: Module> CraneliftCompiler<M> {
             ),
             ("talqor_intrinsic_list_iter_next_fast", &[I64], Some(I64)),
             (
-                "talqor_intrinsic_list_borrowed_slice_hit",
-                &[I64],
-                Some(I64),
-            ),
-            (
                 "talqor_intrinsic_list_get_data_fused_i64",
                 &[I64, I64],
                 Some(I64),
@@ -217,11 +212,6 @@ impl<M: Module> CraneliftCompiler<M> {
             ),
             ("talqor_intrinsic_vector_len_known", &[I64], Some(I64)),
             (
-                "talqor_intrinsic_vector_borrowed_slice_hit",
-                &[I64],
-                Some(I64),
-            ),
-            (
                 "talqor_intrinsic_vector_get_unchecked_guarded",
                 &[I64, I64],
                 Some(F64),
@@ -265,12 +255,6 @@ impl<M: Module> CraneliftCompiler<M> {
             ("talqor_intrinsic_string_builder_len", &[I64], Some(I64)),
             ("talqor_intrinsic_string_builder_clear", &[I64], Some(I64)),
             ("talqor_intrinsic_string_builder_finish", &[I64], Some(I64)),
-            ("talqor_intrinsic_task_ready_value", &[I64, I64], Some(I64)),
-            (
-                "talqor_intrinsic_task_await_ready_fast",
-                &[I64, I64],
-                Some(I64),
-            ),
             ("talqor_intrinsic_task_elision_hit", &[I64], Some(I64)),
             (
                 "talqor_intrinsic_json_literal_specialization_hit",
@@ -334,6 +318,7 @@ impl<M: Module> CraneliftCompiler<M> {
             ("talqor_pow_int", &[I64, I64], Some(I64)),
             ("talqor_int_decimal_len", &[I64], Some(I64)),
             ("talqor_pow_float", &[F64, F64], Some(F64)),
+            ("talqor_fmod", &[F64, F64], Some(F64)),
             ("talqor_range", &[I64, I64, I64], Some(I64)),
             ("talqor_len", &[I64, I64], Some(I64)),
             ("talqor_type_of", &[I64], Some(I64)),
@@ -971,10 +956,6 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
         runtime::talqor_intrinsic_list_iter_next_fast as *const u8,
     );
     jit_builder.symbol(
-        "talqor_intrinsic_list_borrowed_slice_hit",
-        runtime::talqor_intrinsic_list_borrowed_slice_hit as *const u8,
-    );
-    jit_builder.symbol(
         "talqor_intrinsic_list_get_data_fused_i64",
         runtime::talqor_intrinsic_list_get_data_fused_i64 as *const u8,
     );
@@ -1027,10 +1008,6 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
         runtime::talqor_intrinsic_vector_len_known as *const u8,
     );
     jit_builder.symbol(
-        "talqor_intrinsic_vector_borrowed_slice_hit",
-        runtime::talqor_intrinsic_vector_borrowed_slice_hit as *const u8,
-    );
-    jit_builder.symbol(
         "talqor_intrinsic_vector_get_unchecked_guarded",
         runtime::talqor_intrinsic_vector_get_unchecked_guarded as *const u8,
     );
@@ -1077,14 +1054,6 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
     jit_builder.symbol(
         "talqor_intrinsic_string_builder_finish",
         runtime::talqor_intrinsic_string_builder_finish as *const u8,
-    );
-    jit_builder.symbol(
-        "talqor_intrinsic_task_ready_value",
-        runtime::talqor_intrinsic_task_ready_value as *const u8,
-    );
-    jit_builder.symbol(
-        "talqor_intrinsic_task_await_ready_fast",
-        runtime::talqor_intrinsic_task_await_ready_fast as *const u8,
     );
     jit_builder.symbol(
         "talqor_intrinsic_task_elision_hit",
@@ -1245,6 +1214,7 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
         runtime::talqor_int_decimal_len as *const u8,
     );
     jit_builder.symbol("talqor_pow_float", runtime::talqor_pow_float as *const u8);
+    jit_builder.symbol("talqor_fmod", runtime::talqor_fmod as *const u8);
     jit_builder.symbol("talqor_range", runtime::talqor_range as *const u8);
     jit_builder.symbol("talqor_len", runtime::talqor_len as *const u8);
     jit_builder.symbol("talqor_type_of", runtime::talqor_type_of as *const u8);
@@ -2486,7 +2456,7 @@ fn emit_rvalue<M: Module>(
         MirRValue::BinaryOp(op, left, right, _result_ty) => {
             let l = load_operand(builder, left, vars, locals);
             let r = load_operand(builder, right, vars, locals);
-            emit_binary(builder, *op, l, r, mir_operand_ty(left, locals))
+            emit_binary(builder, *op, l, r, mir_operand_ty(left, locals), func_refs)
         }
 
         MirRValue::UnaryOp(op, operand, _result_ty) => {
@@ -2751,6 +2721,7 @@ fn emit_binary(
     l: Value,
     r: Value,
     _ty: TyKind,
+    func_refs: &HashMap<String, FuncRef>,
 ) -> Value {
     use BinaryOp::*;
 
@@ -2783,11 +2754,9 @@ fn emit_binary(
             Mul => builder.ins().fmul(lf, rf),
             Div => builder.ins().fdiv(lf, rf),
             Mod => {
-                // fmod: a - trunc(a/b) * b
-                let div = builder.ins().fdiv(lf, rf);
-                let trunc = builder.ins().trunc(div);
-                let prod = builder.ins().fmul(trunc, rf);
-                builder.ins().fsub(lf, prod)
+                let fref = func_refs["talqor_fmod"];
+                let inst = builder.ins().call(fref, &[lf, rf]);
+                builder.inst_results(inst)[0]
             }
             Pow => {
                 // Should not reach here — MIR lowering converts Pow to PowFloat
@@ -3126,5 +3095,141 @@ mod tests {
             Some(BackendRuntimeFastPath::Identity)
         );
         assert_eq!(backend_runtime_fast_path("talqor_vec_get"), None);
+    }
+
+    fn operator_parity_binop_fn(
+        name: &str,
+        op: BinaryOp,
+        arg_ty: TyKind,
+        ret_ty: TyKind,
+    ) -> MirFunction {
+        MirFunction {
+            name: name.into(),
+            sig: MirFuncSig {
+                params: vec![arg_ty, arg_ty],
+                return_ty: ret_ty,
+            },
+            locals: vec![
+                MirLocal {
+                    id: 0,
+                    name: "a".into(),
+                    ty: arg_ty,
+                },
+                MirLocal {
+                    id: 1,
+                    name: "b".into(),
+                    ty: arg_ty,
+                },
+                MirLocal {
+                    id: 2,
+                    name: "out".into(),
+                    ty: ret_ty,
+                },
+            ],
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![MirStmt::Assign(
+                    2,
+                    MirRValue::BinaryOp(op, MirOperand::Local(0), MirOperand::Local(1), ret_ty),
+                )],
+                terminator: Some(MirTerminator::Return(MirOperand::Local(2))),
+            }],
+            is_closure_body: false,
+            is_async_resume: false,
+            moved_locals: Default::default(),
+        }
+    }
+
+    #[test]
+    fn cranelift_jit_operator_edge_cases_match_llvm_semantics() {
+        let module = MirModule {
+            externs: vec![],
+            functions: vec![
+                operator_parity_binop_fn("jit_fmod", BinaryOp::Mod, TyKind::Float64, TyKind::Float64),
+                operator_parity_binop_fn("jit_fdiv", BinaryOp::Div, TyKind::Float64, TyKind::Float64),
+                operator_parity_binop_fn("jit_fne", BinaryOp::Ne, TyKind::Float64, TyKind::Bool),
+                operator_parity_binop_fn("jit_srem", BinaryOp::Mod, TyKind::Int64, TyKind::Int64),
+                operator_parity_binop_fn("jit_shl", BinaryOp::Shl, TyKind::Int64, TyKind::Int64),
+                operator_parity_binop_fn("jit_shr", BinaryOp::Shr, TyKind::Int64, TyKind::Int64),
+                MirFunction {
+                    name: "__talqor_main".into(),
+                    sig: MirFuncSig {
+                        params: vec![],
+                        return_ty: TyKind::Void,
+                    },
+                    locals: vec![],
+                    blocks: vec![MirBlock {
+                        id: 0,
+                        stmts: vec![],
+                        terminator: Some(MirTerminator::ReturnVoid),
+                    }],
+                    is_closure_body: false,
+                    is_async_resume: false,
+                    moved_locals: Default::default(),
+                },
+            ],
+        };
+
+        let mut jit = JitCompiler::new().unwrap();
+        jit.compile_and_run(&module).unwrap();
+
+        let fn_ptr = |name: &str| -> *const u8 {
+            let fid = jit.inner.compiled_funcs[name];
+            jit.inner.module.get_finalized_function(fid)
+        };
+
+        let fmod_fn: extern "C" fn(f64, f64) -> f64 =
+            unsafe { std::mem::transmute(fn_ptr("jit_fmod")) };
+        let fdiv_fn: extern "C" fn(f64, f64) -> f64 =
+            unsafe { std::mem::transmute(fn_ptr("jit_fdiv")) };
+        let fne_fn: extern "C" fn(f64, f64) -> i64 =
+            unsafe { std::mem::transmute(fn_ptr("jit_fne")) };
+        let srem_fn: extern "C" fn(i64, i64) -> i64 =
+            unsafe { std::mem::transmute(fn_ptr("jit_srem")) };
+        let shl_fn: extern "C" fn(i64, i64) -> i64 =
+            unsafe { std::mem::transmute(fn_ptr("jit_shl")) };
+        let shr_fn: extern "C" fn(i64, i64) -> i64 =
+            unsafe { std::mem::transmute(fn_ptr("jit_shr")) };
+
+        // Float `%` matches IEEE/C fmod and LLVM `frem double` bit-for-bit.
+        assert_eq!(fmod_fn(1.0, 0.1).to_bits(), (1.0_f64 % 0.1_f64).to_bits());
+        assert_ne!(fmod_fn(1.0, 0.1), 0.0);
+        assert_eq!(fmod_fn(1e20, 3.0).to_bits(), (1e20_f64 % 3.0_f64).to_bits());
+        assert_eq!(fmod_fn(1e20, 3.0), 1.0);
+        assert_eq!(
+            fmod_fn(5.0, f64::INFINITY).to_bits(),
+            (5.0_f64 % f64::INFINITY).to_bits()
+        );
+        assert_eq!(fmod_fn(-0.0, 1.0).to_bits(), (-0.0_f64).to_bits());
+        assert!(fmod_fn(f64::NAN, 1.0).is_nan());
+        assert!(fmod_fn(1.0, 0.0).is_nan());
+
+        // Float `!=` with IEEE-754 NaN: (0.0 / 0.0) != (0.0 / 0.0) == true (1).
+        let nan = fdiv_fn(0.0, 0.0);
+        assert!(nan.is_nan());
+        assert_eq!(fne_fn(nan, nan), 1);
+        assert_eq!(fne_fn(nan, 1.0), 1);
+        assert_eq!(fne_fn(1.0, nan), 1);
+        assert_eq!(fne_fn(2.5, 2.5), 0);
+
+        // Checked integer `%`: i64::MIN % -1 == 0 without trapping.
+        assert_eq!(srem_fn(i64::MIN, -1), 0);
+        assert_eq!(srem_fn(-17, 5), -2);
+
+        // Modulo-64 masked integer shifts.
+        assert_eq!(shl_fn(1, 64), 1);
+        assert_eq!(shl_fn(1, -1), i64::MIN);
+        assert_eq!(shr_fn(i64::MIN, 63), -1);
+        assert_eq!(shr_fn(-8, 64), -8);
+
+        #[cfg(feature = "llvm")]
+        {
+            let ctx = inkwell::context::Context::create();
+            let llvm_mod = llvm::lower_module_in_context(&ctx, &module).unwrap();
+            let ir = llvm_mod.print_to_string().to_string();
+            assert!(ir.contains("declare double @talqor_fmod(double, double)"));
+            assert!(ir.contains("frem double"));
+            assert!(ir.contains("fcmp une double"));
+        }
     }
 }

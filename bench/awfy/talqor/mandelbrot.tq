@@ -1,0 +1,112 @@
+// Official AWFY Talqor Mandelbrot benchmark (size = 500, checksum = 191).
+
+def class Mandelbrot {
+    def func inner_benchmark_loop(inner_iterations: Number.int64) -> Const.bool {
+        let res = self.mandelbrot(inner_iterations);
+        return self.verify_result(res, inner_iterations);
+    }
+
+    def func verify_result(result: Number.int64, inner_iterations: Number.int64) -> Const.bool {
+        if (inner_iterations == 500) {
+            return result == 191;
+        }
+        if (inner_iterations == 750) {
+            return result == 50;
+        }
+        if (inner_iterations == 1) {
+            return result == 128;
+        }
+        print("No verification result for", inner_iterations, "found");
+        print("Result is:", result);
+        return false;
+    }
+
+    def func mandelbrot(size: Number.int64) -> Number.int64 {
+        let sum = 0;
+        let byte_acc = 0;
+        let bit_num = 0;
+        let y = 0;
+        let fsize = float(size);
+
+        while (y < size) {
+            let ci = ((2.0 * float(y)) / fsize) - 1.0;
+            let x = 0;
+
+            while (x < size) {
+                let zr = 0.0;
+                let zrzr = 0.0;
+                let zi = 0.0;
+                let zizi = 0.0;
+                let cr = ((2.0 * float(x)) / fsize) - 1.5;
+
+                let z = 0;
+                let not_done = true;
+                let escape = 0;
+                while (not_done && (z < 50)) {
+                    zr = zrzr - zizi + cr;
+                    zi = (2.0 * zr * zi) + ci;
+
+                    zrzr = zr * zr;
+                    zizi = zi * zi;
+
+                    if ((zrzr + zizi) > 4.0) {
+                        not_done = false;
+                        escape = 1;
+                    }
+                    z = z + 1;
+                }
+
+                byte_acc = (byte_acc << 1) + escape;
+                bit_num = bit_num + 1;
+
+                if (bit_num == 8) {
+                    sum = sum ^^ byte_acc;
+                    byte_acc = 0;
+                    bit_num = 0;
+                } elif (x == (size - 1)) {
+                    byte_acc = byte_acc << (8 - bit_num);
+                    sum = sum ^^ byte_acc;
+                    byte_acc = 0;
+                    bit_num = 0;
+                }
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        return sum;
+    }
+}
+
+// === AWFY HARNESS ===
+from time import now_ms;
+from harness import arg_or_default, report_sample, report_result;
+
+def func run_main() {
+    let samples = arg_or_default(1, 9);
+    let warmup = arg_or_default(2, 1);
+    let batch = arg_or_default(3, 1);
+    let inner_param = arg_or_default(4, 500);
+    let bench = new Mandelbrot();
+
+    for w in range(warmup) run {
+        for b in range(batch) run {
+            if (not bench.inner_benchmark_loop(inner_param)) {
+                giveup "Checksum verification failed during warmup in Mandelbrot";
+            }
+        }
+    }
+
+    for s in range(samples) run {
+        let t0 = now_ms();
+        for b in range(batch) run {
+            if (not bench.inner_benchmark_loop(inner_param)) {
+                giveup "Checksum verification failed in Mandelbrot";
+            }
+        }
+        let t1 = now_ms();
+        report_sample(t1 - t0, batch);
+    }
+    report_result(samples, batch, inner_param);
+}
+
+run_main();

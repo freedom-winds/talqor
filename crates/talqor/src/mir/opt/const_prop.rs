@@ -249,9 +249,9 @@ fn record_known_value(env: &mut ValueEnv, dst: LocalId, rvalue: &MirRValue) {
 fn fold_binary(op: BinaryOp, left: &MirOperand, right: &MirOperand) -> Option<MirRValue> {
     if let (MirOperand::ConstInt(left), MirOperand::ConstInt(right)) = (left, right) {
         let folded = match op {
-            BinaryOp::Add => MirOperand::ConstInt(*left + *right),
-            BinaryOp::Sub => MirOperand::ConstInt(*left - *right),
-            BinaryOp::Mul => MirOperand::ConstInt(*left * *right),
+            BinaryOp::Add => MirOperand::ConstInt(left.wrapping_add(*right)),
+            BinaryOp::Sub => MirOperand::ConstInt(left.wrapping_sub(*right)),
+            BinaryOp::Mul => MirOperand::ConstInt(left.wrapping_mul(*right)),
             BinaryOp::Eq | BinaryOp::StrictEq => MirOperand::ConstBool(*left == *right),
             BinaryOp::Ne => MirOperand::ConstBool(*left != *right),
             BinaryOp::Lt => MirOperand::ConstBool(*left < *right),
@@ -302,7 +302,7 @@ fn fold_binary(op: BinaryOp, left: &MirOperand, right: &MirOperand) -> Option<Mi
 
 fn fold_unary(op: UnaryOp, operand: &MirOperand) -> Option<MirRValue> {
     let folded = match (op, operand) {
-        (UnaryOp::Neg, MirOperand::ConstInt(value)) => MirOperand::ConstInt(-value),
+        (UnaryOp::Neg, MirOperand::ConstInt(value)) => MirOperand::ConstInt(value.wrapping_neg()),
         (UnaryOp::Neg, MirOperand::ConstFloat(value)) => MirOperand::ConstFloat(-value),
         (UnaryOp::Not, MirOperand::ConstBool(value)) => MirOperand::ConstBool(!value),
         (UnaryOp::Not, MirOperand::ConstInt(value)) => MirOperand::ConstBool(*value == 0),
@@ -494,5 +494,79 @@ mod tests {
                 crate::mir::MirOperand::ConstInt(5)
             ))
         ));
+    }
+
+    #[test]
+    fn const_prop_wraps_signed_i64_extremes_without_panicking() {
+        let locals = (0..5)
+            .map(|id| crate::mir::MirLocal {
+                id,
+                name: format!("_t{id}"),
+                ty: crate::hir::TyKind::Int64,
+            })
+            .collect::<Vec<_>>();
+        let mut module = crate::mir::MirModule {
+            functions: vec![crate::mir::MirFunction {
+                name: "__talqor_main".to_string(),
+                sig: crate::mir::MirFuncSig {
+                    params: vec![],
+                    return_ty: crate::hir::TyKind::Int64,
+                },
+                locals,
+                blocks: vec![crate::mir::MirBlock {
+                    id: 0,
+                    stmts: vec![
+                        MirStmt::Assign(
+                            0,
+                            MirRValue::UnaryOp(
+                                UnaryOp::Neg,
+                                MirOperand::ConstInt(i64::MIN),
+                                crate::hir::TyKind::Int64,
+                            ),
+                        ),
+                        MirStmt::Assign(
+                            1,
+                            MirRValue::BinaryOp(
+                                BinaryOp::Sub,
+                                MirOperand::Local(0),
+                                MirOperand::ConstInt(1),
+                                crate::hir::TyKind::Int64,
+                            ),
+                        ),
+                        MirStmt::Assign(
+                            2,
+                            MirRValue::BinaryOp(
+                                BinaryOp::Add,
+                                MirOperand::Local(1),
+                                MirOperand::ConstInt(1),
+                                crate::hir::TyKind::Int64,
+                            ),
+                        ),
+                        MirStmt::Assign(
+                            3,
+                            MirRValue::BinaryOp(
+                                BinaryOp::Mul,
+                                MirOperand::Local(2),
+                                MirOperand::ConstInt(-1),
+                                crate::hir::TyKind::Int64,
+                            ),
+                        ),
+                        MirStmt::Assign(4, MirRValue::Use(MirOperand::Local(3))),
+                    ],
+                    terminator: Some(MirTerminator::Return(MirOperand::Local(4))),
+                }],
+                is_closure_body: false,
+                is_async_resume: false,
+                moved_locals: std::collections::HashSet::new(),
+            }],
+            externs: vec![],
+        };
+
+        let mut ctx = PassContext::new(OptLevel::O1);
+        assert!(LocalConstCopyPropPass.run(&mut module, &mut ctx).changed);
+        assert_eq!(
+            module.functions[0].blocks[0].terminator,
+            Some(MirTerminator::Return(MirOperand::ConstInt(i64::MIN)))
+        );
     }
 }

@@ -135,25 +135,22 @@ impl EscapeAnalysis {
 
 pub fn analyze_escape_v2(func: &MirFunction) -> EscapeAnalysis {
     let mut analysis = EscapeAnalysis::default();
-    analysis.pointer_locals = func
-        .locals
-        .iter()
-        .filter_map(|local| local.ty.is_pointer().then_some(local.id))
-        .collect();
-
-    if analysis.pointer_locals.is_empty() {
+    if !func.locals.iter().any(|local| local.ty.is_pointer()) {
         return analysis;
     }
 
     collect_pointer_aliases(func, &mut analysis);
+    if analysis.pointer_locals.is_empty() {
+        return analysis;
+    }
 
     for block in &func.blocks {
         for stmt in &block.stmts {
             let MirStmt::Assign(_, rvalue) = stmt;
-            note_rvalue_escapes(rvalue, func, &mut analysis);
+            note_rvalue_escapes(rvalue, &mut analysis);
         }
         if let Some(term) = &block.terminator {
-            note_terminator_escapes(term, func, &mut analysis);
+            note_terminator_escapes(term, &mut analysis);
         }
     }
 
@@ -161,70 +158,107 @@ pub fn analyze_escape_v2(func: &MirFunction) -> EscapeAnalysis {
     analysis
 }
 
+fn find_alias_root(parents: &mut BTreeMap<LocalId, LocalId>, local: LocalId) -> LocalId {
+    let parent = *parents.entry(local).or_insert(local);
+    if parent == local {
+        return local;
+    }
+    let root = find_alias_root(parents, parent);
+    parents.insert(local, root);
+    root
+}
+
+fn union_alias_locals(parents: &mut BTreeMap<LocalId, LocalId>, a: LocalId, b: LocalId) {
+    let root_a = find_alias_root(parents, a);
+    let root_b = find_alias_root(parents, b);
+    if root_a != root_b {
+        let min_root = root_a.min(root_b);
+        let max_root = root_a.max(root_b);
+        parents.insert(max_root, min_root);
+    }
+}
+
 fn collect_pointer_aliases(func: &MirFunction, analysis: &mut EscapeAnalysis) {
+    let mut parents = BTreeMap::<LocalId, LocalId>::new();
+    for local in &func.locals {
+        parents.insert(local.id, local.id);
+    }
     for block in &func.blocks {
         for stmt in &block.stmts {
             let MirStmt::Assign(dst, rvalue) = stmt;
             let MirRValue::Use(MirOperand::Local(src)) = rvalue else {
                 continue;
             };
-            if analysis.pointer_locals.contains(dst) && analysis.pointer_locals.contains(src) {
-                analysis.aliases.insert(*dst, *src);
+            union_alias_locals(&mut parents, *dst, *src);
+        }
+    }
+
+    let all_locals = parents.keys().copied().collect::<Vec<_>>();
+    let mut components = BTreeMap::<LocalId, BTreeSet<LocalId>>::new();
+    for local in all_locals {
+        let root = find_alias_root(&mut parents, local);
+        components.entry(root).or_default().insert(local);
+    }
+
+    for (root, members) in components {
+        let has_pointer = members
+            .iter()
+            .any(|id| matches!(local_ty(func, *id), Some(ty) if ty.is_pointer()));
+        if !has_pointer {
+            continue;
+        }
+        let canonical = *members.iter().next().unwrap_or(&root);
+        for member in members {
+            analysis.pointer_locals.insert(member);
+            if member != canonical {
+                analysis.aliases.insert(member, canonical);
             }
         }
     }
 }
 
-fn note_rvalue_escapes(rvalue: &MirRValue, func: &MirFunction, analysis: &mut EscapeAnalysis) {
+fn note_rvalue_escapes(rvalue: &MirRValue, analysis: &mut EscapeAnalysis) {
     match rvalue {
         MirRValue::Call { args, .. } => {
-            mark_pointer_operands(args, func, analysis, EscapeReason::UnknownCallArg);
+            mark_pointer_operands(args, analysis, EscapeReason::UnknownCallArg);
         }
         MirRValue::ClosureCall { closure, args, .. } => {
-            mark_pointer_operand(closure, func, analysis, EscapeReason::CapturedClosure);
-            mark_pointer_operands(args, func, analysis, EscapeReason::CapturedClosure);
+            mark_pointer_operand(closure, analysis, EscapeReason::CapturedClosure);
+            mark_pointer_operands(args, analysis, EscapeReason::CapturedClosure);
         }
         MirRValue::RuntimeCall {
             func: callee, args, ..
-        } => note_runtime_call_escapes(callee, args, func, analysis),
+        } => note_runtime_call_escapes(callee, args, analysis),
         _ => {}
     }
 }
 
-fn note_terminator_escapes(
-    term: &MirTerminator,
-    func: &MirFunction,
-    analysis: &mut EscapeAnalysis,
-) {
+fn note_terminator_escapes(term: &MirTerminator, analysis: &mut EscapeAnalysis) {
     if let MirTerminator::Return(operand) = term {
-        mark_pointer_operand(operand, func, analysis, EscapeReason::Returned);
+        mark_pointer_operand(operand, analysis, EscapeReason::Returned);
     }
 }
 
-fn note_runtime_call_escapes(
-    callee: &str,
-    args: &[MirOperand],
-    func: &MirFunction,
-    analysis: &mut EscapeAnalysis,
-) {
+fn note_runtime_call_escapes(callee: &str, args: &[MirOperand], analysis: &mut EscapeAnalysis) {
     match callee {
-        "talqor_list_push"
+        "talqor_append"
+        | "talqor_list_push"
         | "talqor_intrinsic_list_push_reserved"
         | "talqor_list_set"
         | "talqor_tuple_set"
         | "talqor_dict_set" => {
             if let Some(value) = args.last() {
-                mark_pointer_operand(value, func, analysis, EscapeReason::StoredToContainer);
+                mark_pointer_operand(value, analysis, EscapeReason::StoredToContainer);
             }
         }
         "talqor_obj_set" => {
             if let Some(value) = args.get(2) {
-                mark_pointer_operand(value, func, analysis, EscapeReason::StoredToObjectField);
+                mark_pointer_operand(value, analysis, EscapeReason::StoredToObjectField);
             }
         }
         "talqor_closure_set_env" => {
             if let Some(value) = args.get(2) {
-                mark_pointer_operand(value, func, analysis, EscapeReason::CapturedClosure);
+                mark_pointer_operand(value, analysis, EscapeReason::CapturedClosure);
             }
         }
         "talqor_task_set_awaiting"
@@ -233,7 +267,7 @@ fn note_runtime_call_escapes(
         | "talqor_task_set_local_i64"
         | "talqor_task_set_local_f64" => {
             for arg in args.iter().skip(1) {
-                mark_pointer_operand(arg, func, analysis, EscapeReason::TaskSpilled);
+                mark_pointer_operand(arg, analysis, EscapeReason::TaskSpilled);
             }
         }
         _ if runtime_call_borrows_args(callee)
@@ -241,7 +275,7 @@ fn note_runtime_call_escapes(
         _ => match classify_runtime_call(callee) {
             RuntimeEffect::Pure | RuntimeEffect::ReadOnly | RuntimeEffect::AllocOnly => {}
             RuntimeEffect::Impure | RuntimeEffect::MayRaise | RuntimeEffect::RetainRelease => {
-                mark_pointer_operands(args, func, analysis, EscapeReason::RuntimeCallbackArg);
+                mark_pointer_operands(args, analysis, EscapeReason::RuntimeCallbackArg);
             }
         },
     }
@@ -269,14 +303,26 @@ fn runtime_call_borrows_args(callee: &str) -> bool {
             | "talqor_list_get_tag"
             | "talqor_list_get_data"
             | "talqor_list_get_data_f64"
+            | "talqor_list_push_f64"
+            | "talqor_dict_len"
+            | "talqor_dict_get_tag"
+            | "talqor_dict_get_data"
+            | "talqor_dict_get_data_f64"
+            | "talqor_dict_set_f64"
             | "talqor_vec_len"
             | "talqor_vec_get"
+            | "talqor_vec_set"
+            | "talqor_vec_push"
             | "talqor_iter_from_list"
             | "talqor_iter_has_next"
             | "talqor_iter_next_tag"
             | "talqor_iter_next_data"
             | "talqor_intrinsic_list_len_known"
             | "talqor_intrinsic_list_iter_next_fast"
+            | "talqor_intrinsic_buffer_i64_push_unchecked"
+            | "talqor_intrinsic_buffer_f64_push_unchecked"
+            | "talqor_intrinsic_buffer_bool_push_unchecked"
+            | "talqor_intrinsic_buffer_i64_clear"
             | "talqor_intrinsic_vector_len_known"
             | "talqor_intrinsic_vector_get_unchecked_guarded"
             | "talqor_intrinsic_vector_load_unchecked"
@@ -296,31 +342,28 @@ fn runtime_call_allocates_without_arg_escape(callee: &str) -> bool {
             | "talqor_iter_from_range"
             | "talqor_task_new"
             | "talqor_intrinsic_string_builder_new"
-            | "talqor_intrinsic_task_ready_value"
     )
 }
 
 fn mark_pointer_operands(
     operands: &[MirOperand],
-    func: &MirFunction,
     analysis: &mut EscapeAnalysis,
     reason: EscapeReason,
 ) {
     for operand in operands {
-        mark_pointer_operand(operand, func, analysis, reason);
+        mark_pointer_operand(operand, analysis, reason);
     }
 }
 
 fn mark_pointer_operand(
     operand: &MirOperand,
-    func: &MirFunction,
     analysis: &mut EscapeAnalysis,
     reason: EscapeReason,
 ) {
     let MirOperand::Local(local) = operand else {
         return;
     };
-    if !matches!(local_ty(func, *local), Some(ty) if ty.is_pointer()) {
+    if !analysis.pointer_locals.contains(local) {
         return;
     }
     let root = analysis.canonical_local(*local);
@@ -466,5 +509,187 @@ mod tests {
         let escape = analyze_escape_v2(&func);
         assert_eq!(escape.class_for(0), EscapeClass::NonEscaping);
         assert_eq!(escape.class_for(1), EscapeClass::StoredToContainer);
+    }
+
+    #[test]
+    fn vec_set_and_dict_numeric_accessors_borrow_containers() {
+        let locals = vec![
+            MirLocal {
+                id: 0,
+                name: "vec".to_string(),
+                ty: TyKind::Vector,
+            },
+            MirLocal {
+                id: 1,
+                name: "dict".to_string(),
+                ty: TyKind::Dict,
+            },
+            MirLocal {
+                id: 2,
+                name: "key".to_string(),
+                ty: TyKind::String,
+            },
+            MirLocal {
+                id: 3,
+                name: "out".to_string(),
+                ty: TyKind::Int64,
+            },
+            MirLocal {
+                id: 4,
+                name: "fout".to_string(),
+                ty: TyKind::Float64,
+            },
+        ];
+        let func = function(
+            vec![
+                MirStmt::Assign(
+                    3,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_vec_set".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(0),
+                            MirOperand::ConstFloat(1.5),
+                        ],
+                        arg_types: vec![TyKind::Vector, TyKind::Int64, TyKind::Float64],
+                        ret_ty: TyKind::Void,
+                    },
+                ),
+                MirStmt::Assign(
+                    3,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_dict_set_f64".to_string(),
+                        args: vec![
+                            MirOperand::Local(1),
+                            MirOperand::Local(2),
+                            MirOperand::ConstFloat(2.5),
+                        ],
+                        arg_types: vec![TyKind::Dict, TyKind::String, TyKind::Float64],
+                        ret_ty: TyKind::Void,
+                    },
+                ),
+                MirStmt::Assign(
+                    3,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_dict_len".to_string(),
+                        args: vec![MirOperand::Local(1)],
+                        arg_types: vec![TyKind::Dict],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+                MirStmt::Assign(
+                    3,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_dict_get_tag".to_string(),
+                        args: vec![MirOperand::Local(1), MirOperand::Local(2)],
+                        arg_types: vec![TyKind::Dict, TyKind::String],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+                MirStmt::Assign(
+                    3,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_dict_get_data".to_string(),
+                        args: vec![MirOperand::Local(1), MirOperand::Local(2)],
+                        arg_types: vec![TyKind::Dict, TyKind::String],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+                MirStmt::Assign(
+                    4,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_dict_get_data_f64".to_string(),
+                        args: vec![MirOperand::Local(1), MirOperand::Local(2)],
+                        arg_types: vec![TyKind::Dict, TyKind::String],
+                        ret_ty: TyKind::Float64,
+                    },
+                ),
+            ],
+            MirTerminator::Return(MirOperand::ConstInt(0)),
+            locals,
+        );
+
+        let escape = analyze_escape_v2(&func);
+        assert_eq!(escape.class_for(0), EscapeClass::NonEscaping);
+        assert_eq!(escape.class_for(1), EscapeClass::NonEscaping);
+    }
+
+    #[test]
+    fn tracks_untyped_int64_copies_multi_defs_and_two_cycles_symmetrically() {
+        let locals = vec![
+            MirLocal {
+                id: 0,
+                name: "a".to_string(),
+                ty: TyKind::List,
+            },
+            MirLocal {
+                id: 1,
+                name: "b".to_string(),
+                ty: TyKind::List,
+            },
+            MirLocal {
+                id: 2,
+                name: "merged".to_string(),
+                ty: TyKind::List,
+            },
+            MirLocal {
+                id: 3,
+                name: "raw_i64".to_string(),
+                ty: TyKind::Int64,
+            },
+            MirLocal {
+                id: 4,
+                name: "cycle_x".to_string(),
+                ty: TyKind::Vector,
+            },
+            MirLocal {
+                id: 5,
+                name: "cycle_y".to_string(),
+                ty: TyKind::Vector,
+            },
+            MirLocal {
+                id: 6,
+                name: "sink".to_string(),
+                ty: TyKind::Int64,
+            },
+        ];
+        let func = function(
+            vec![
+                // Multi-def: merged = a; merged = b
+                MirStmt::Assign(2, MirRValue::Use(MirOperand::Local(0))),
+                MirStmt::Assign(2, MirRValue::Use(MirOperand::Local(1))),
+                // Untyped i64 copy: raw_i64 = merged, then leaked to Call
+                MirStmt::Assign(3, MirRValue::Use(MirOperand::Local(2))),
+                MirStmt::Assign(
+                    6,
+                    MirRValue::Call {
+                        func: "leak".to_string(),
+                        args: vec![MirOperand::Local(3)],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+                // 2-cycle: cycle_x = cycle_y; cycle_y = cycle_x
+                MirStmt::Assign(4, MirRValue::Use(MirOperand::Local(5))),
+                MirStmt::Assign(5, MirRValue::Use(MirOperand::Local(4))),
+            ],
+            MirTerminator::Return(MirOperand::ConstInt(0)),
+            locals,
+        );
+
+        let escape = analyze_escape_v2(&func);
+        assert!(escape.pointer_locals.contains(&3));
+        assert_eq!(escape.canonical_local(0), 0);
+        assert_eq!(escape.canonical_local(1), 0);
+        assert_eq!(escape.canonical_local(2), 0);
+        assert_eq!(escape.canonical_local(3), 0);
+        assert_eq!(escape.class_for(0), EscapeClass::UnknownCallArg);
+        assert_eq!(escape.class_for(1), EscapeClass::UnknownCallArg);
+        assert_eq!(escape.class_for(3), EscapeClass::UnknownCallArg);
+
+        assert_eq!(escape.canonical_local(4), 4);
+        assert_eq!(escape.canonical_local(5), 4);
+        assert_eq!(escape.class_for(4), EscapeClass::NonEscaping);
+        assert_eq!(escape.counts.unknown_call_args, 1);
+        assert_eq!(escape.counts.non_escaping, 1);
     }
 }

@@ -1,11 +1,11 @@
+use std::sync::Arc;
 use std::collections::HashSet;
 
 use crate::mir::{LocalId, MirFunction, MirModule, MirRValue, MirStmt};
 
+use super::analysis_manager::PreservedAnalyses;
 use super::effect::{classify_runtime_call, RuntimeEffect};
-use super::liveness::{
-    analyze_function_liveness, locals_used_in_rvalue, locals_used_in_terminator,
-};
+use super::liveness::{locals_used_in_rvalue, locals_used_in_terminator, LivenessInfo};
 use super::pass::{MirPass, PassContext, PassResult};
 
 #[derive(Debug, Default)]
@@ -16,21 +16,27 @@ impl MirPass for DeadAssignElimPass {
         "dead_assign_elim"
     }
 
-    fn run(&self, module: &mut MirModule, _ctx: &mut PassContext) -> PassResult {
+    fn run(&self, module: &mut MirModule, ctx: &mut PassContext) -> PassResult {
         let mut changed = false;
-        for func in &mut module.functions {
-            changed |= eliminate_dead_assignments(func);
+        for function_index in 0..module.functions.len() {
+            let liveness = ctx
+                .analysis_manager_mut()
+                .liveness(module, function_index);
+            if eliminate_dead_assignments(&mut module.functions[function_index], &liveness) {
+                ctx.analysis_manager_mut()
+                    .invalidate_function(function_index, PreservedAnalyses::cfg_family());
+                changed = true;
+            }
         }
         if changed {
-            PassResult::changed()
+            PassResult::changed_with_preserved(PreservedAnalyses::cfg_family())
         } else {
             PassResult::unchanged()
         }
     }
 }
 
-fn eliminate_dead_assignments(func: &mut MirFunction) -> bool {
-    let liveness = analyze_function_liveness(func);
+fn eliminate_dead_assignments(func: &mut MirFunction, liveness: &Arc<LivenessInfo>) -> bool {
     let mut changed = false;
 
     for (block_idx, block) in func.blocks.iter_mut().enumerate() {
@@ -323,5 +329,42 @@ mod tests {
 
         DeadAssignElimPass.run(&mut module, &mut PassContext::new(OptLevel::O1));
         assert!(module.functions[0].blocks[0].stmts.is_empty());
+    }
+
+    #[test]
+    fn dce_preserves_cfg_family_analyses_on_changed_functions() {
+        let locals = vec![MirLocal {
+            id: 0,
+            name: "_t0".to_string(),
+            ty: TyKind::Int64,
+        }];
+        let mut module = single_block_module(
+            vec![MirStmt::Assign(0, MirRValue::Use(MirOperand::ConstInt(42)))],
+            locals,
+        );
+        let mut ctx = PassContext::new(OptLevel::O1);
+        let cfg = ctx.analysis_manager_mut().cfg(&module, 0);
+        let dominators = ctx.analysis_manager_mut().dominators(&module, 0);
+        let loops = ctx.analysis_manager_mut().loops(&module, 0);
+        let liveness = ctx.analysis_manager_mut().liveness(&module, 0);
+
+        let result = DeadAssignElimPass.run(&mut module, &mut ctx);
+        assert_eq!(
+            result,
+            PassResult::changed_with_preserved(PreservedAnalyses::cfg_family())
+        );
+        assert!(Arc::ptr_eq(&cfg, &ctx.analysis_manager_mut().cfg(&module, 0)));
+        assert!(Arc::ptr_eq(
+            &dominators,
+            &ctx.analysis_manager_mut().dominators(&module, 0)
+        ));
+        assert!(Arc::ptr_eq(
+            &loops,
+            &ctx.analysis_manager_mut().loops(&module, 0)
+        ));
+        assert!(!Arc::ptr_eq(
+            &liveness,
+            &ctx.analysis_manager_mut().liveness(&module, 0)
+        ));
     }
 }

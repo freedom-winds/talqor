@@ -1875,8 +1875,14 @@ fn fold_scalar_binary(op: BinaryOp, left: ScalarConst, right: ScalarConst) -> Op
             BinaryOp::BitAnd => Some(ScalarConst::Int(left & right)),
             BinaryOp::BitOr => Some(ScalarConst::Int(left | right)),
             BinaryOp::BitXor => Some(ScalarConst::Int(left ^ right)),
-            BinaryOp::Shl => Some(ScalarConst::Int(left.wrapping_shl(right as u32))),
-            BinaryOp::Shr => Some(ScalarConst::Int(left.wrapping_shr(right as u32))),
+            BinaryOp::Shl => u32::try_from(right)
+                .ok()
+                .and_then(|s| left.checked_shl(s))
+                .map(ScalarConst::Int),
+            BinaryOp::Shr => u32::try_from(right)
+                .ok()
+                .and_then(|s| left.checked_shr(s))
+                .map(ScalarConst::Int),
             BinaryOp::Eq | BinaryOp::StrictEq => Some(ScalarConst::Bool(left == right)),
             BinaryOp::Ne => Some(ScalarConst::Bool(left != right)),
             BinaryOp::Lt => Some(ScalarConst::Bool(left < right)),
@@ -2603,5 +2609,33 @@ mod tests {
 
         assert!(locals.iter().any(|local| local.name.starts_with("phi_tmp")));
         assert_eq!(lowered.len(), 3);
+    }
+
+    #[test]
+    fn ssa_fold_scalar_binary_rejects_negative_and_out_of_range_shifts() {
+        assert_eq!(
+            fold_scalar_binary(BinaryOp::Shl, ScalarConst::Int(1), ScalarConst::Int(3)),
+            Some(ScalarConst::Int(8))
+        );
+        assert_eq!(
+            fold_scalar_binary(BinaryOp::Shr, ScalarConst::Int(16), ScalarConst::Int(2)),
+            Some(ScalarConst::Int(4))
+        );
+        assert_eq!(
+            fold_scalar_binary(BinaryOp::Shl, ScalarConst::Int(1), ScalarConst::Int(-1)),
+            None
+        );
+        assert_eq!(
+            fold_scalar_binary(BinaryOp::Shl, ScalarConst::Int(1), ScalarConst::Int(64)),
+            None
+        );
+        assert_eq!(
+            fold_scalar_binary(BinaryOp::Shr, ScalarConst::Int(1), ScalarConst::Int(-5)),
+            None
+        );
+        assert_eq!(
+            fold_scalar_binary(BinaryOp::Shr, ScalarConst::Int(1), ScalarConst::Int(64)),
+            None
+        );
     }
 }

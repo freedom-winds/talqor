@@ -2830,10 +2830,10 @@ impl HirLowering {
     }
 
     fn unescape_string(&self, s: &str) -> String {
-        if s.len() < 2 {
-            return String::new();
-        }
-        let inner = &s[1..s.len() - 1];
+        let inner = match s.strip_prefix('"') {
+            Some(after_open) => after_open.strip_suffix('"').unwrap_or(after_open),
+            None => s.strip_suffix('"').unwrap_or(s),
+        };
         let mut result = String::new();
         let mut chars = inner.chars();
         while let Some(c) = chars.next() {
@@ -2860,10 +2860,10 @@ impl HirLowering {
     }
 
     fn unescape_char(&self, s: &str) -> char {
-        if s.len() < 2 {
-            return '\0';
-        }
-        let inner = &s[1..s.len() - 1];
+        let inner = match s.strip_prefix('\'') {
+            Some(after_open) => after_open.strip_suffix('\'').unwrap_or(after_open),
+            None => s.strip_suffix('\'').unwrap_or(s),
+        };
         let mut chars = inner.chars();
         match chars.next() {
             Some('\\') => match chars.next() {
@@ -4559,6 +4559,41 @@ mod tests {
                 assert!(matches!(iterable, HirExpr::Var { name, .. } if name == "items"));
             }
             other => panic!("expected generic For, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn unescape_handles_multibyte_and_malformed_literals_without_panicking() {
+        let lowering = HirLowering::new_with_module_context(None);
+
+        // Normal quoted ASCII and multi-byte UTF-8 literals
+        assert_eq!(lowering.unescape_string("\"hello\\nworld\""), "hello\nworld");
+        assert_eq!(lowering.unescape_string("\"中文\\t🚀\""), "中文\t🚀");
+        assert_eq!(lowering.unescape_string("\"\""), "");
+        assert_eq!(lowering.unescape_char("'a'"), 'a');
+        assert_eq!(lowering.unescape_char("'\\n'"), '\n');
+        assert_eq!(lowering.unescape_char("'中'"), '中');
+        assert_eq!(lowering.unescape_char("''"), '\0');
+
+        // Malformed / unterminated / unquoted multi-byte literals must never slice mid-codepoint
+        assert_eq!(lowering.unescape_string("\"中"), "中");
+        assert_eq!(lowering.unescape_string("\"中文"), "中文");
+        assert_eq!(lowering.unescape_string("中\""), "中");
+        assert_eq!(lowering.unescape_string("中"), "中");
+        assert_eq!(lowering.unescape_string("\""), "");
+        assert_eq!(lowering.unescape_string(""), "");
+
+        assert_eq!(lowering.unescape_char("'中"), '中');
+        assert_eq!(lowering.unescape_char("中'"), '中');
+        assert_eq!(lowering.unescape_char("中"), '中');
+        assert_eq!(lowering.unescape_char("'"), '\0');
+        assert_eq!(lowering.unescape_char(""), '\0');
+
+        // Full lexer -> parser -> HIR recovery on unterminated multi-byte literals
+        for bad_src in ["let s = \"中文", "let c = '中"] {
+            let (program, diag) = crate::parser::parse(bad_src);
+            assert!(diag.has_errors(), "expected lex/parse diagnostic for {bad_src:?}");
+            let _ = HirLowering::new_with_module_context(None).lower(&program);
         }
     }
 }

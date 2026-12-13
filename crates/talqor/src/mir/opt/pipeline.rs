@@ -18,8 +18,7 @@ use super::cfg::CfgSimplifyPass;
 use super::compact_locals::CompactLocalsPass;
 use super::const_prop::LocalConstCopyPropPass;
 use super::container_v15::{
-    BorrowedSliceLoopPass, ListFusedElementLoadPass, ListPipelineFusionPass, ListReservedPushPass,
-    TypedI64BufferPass,
+    ListFusedElementLoadPass, ListPipelineFusionPass, ListReservedPushPass, TypedI64BufferPass,
 };
 use super::dce::DeadAssignElimPass;
 use super::effect::{classify_runtime_call, RuntimeEffect};
@@ -36,7 +35,9 @@ use super::miss::{
     analyze_optimization_records, records_for_diagnostic_marker, OptimizationOutcome,
 };
 use super::ownership::analyze_ownership;
-use super::pass::{CompileTimeDiagnostic, MirPass, OptLevel, OptimizeOptions, PassContext};
+use super::pass::{
+    CompileTimeDiagnostic, MirPass, MirStatsMode, OptLevel, OptimizeOptions, PassContext,
+};
 use super::scalar_loop::ScalarSsaOptimizationPass;
 use super::shape::analyze_shapes;
 use super::specialize::ArgSpecializationPass;
@@ -45,7 +46,7 @@ use super::string_builder::StringBuilderLoweringPass;
 use super::text_len::TextLenSpecializationPass;
 use super::verify::verify_module;
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ModuleStats {
     pub functions: usize,
     pub locals: usize,
@@ -106,7 +107,7 @@ pub struct ModuleStats {
     pub optimization_misses: usize,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FunctionStats {
     pub name: String,
     pub locals: usize,
@@ -180,7 +181,7 @@ pub struct FunctionStats {
     pub runtime_calls_by_effect: BTreeMap<String, usize>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModuleDiagnostics {
     pub totals: ModuleStats,
     pub functions: Vec<FunctionStats>,
@@ -221,9 +222,12 @@ pub fn optimize_module(
         );
     }
 
-    let before_diagnostics = collect_diagnostics(module);
+    let before_diagnostics = match options.stats_mode {
+        MirStatsMode::None => ModuleDiagnostics::default(),
+        MirStatsMode::Summary | MirStatsMode::PerPass => collect_diagnostics(module),
+    };
     let before = before_diagnostics.totals;
-    let mut pass_reports = Vec::new();
+    let mut current_stats = before;
     let mut ctx = PassContext::new(options.opt_level)
         .with_scalar_ssa(options.enable_scalar_ssa)
         .with_inlining(options.enable_inlining)
@@ -234,13 +238,21 @@ pub fn optimize_module(
         .with_container_fusion(options.enable_container_fusion)
         .with_string_builder(options.enable_string_builder);
     let pipeline = build_pipeline(options.opt_level);
+    let mut pass_reports = Vec::with_capacity(pipeline.len());
+    let mut total_time = Duration::ZERO;
 
-    let total_start = Instant::now();
     for pass in pipeline {
-        let before_pass = collect_stats(module);
+        let before_pass = match options.stats_mode {
+            MirStatsMode::PerPass => current_stats,
+            MirStatsMode::None | MirStatsMode::Summary => ModuleStats::default(),
+        };
+        let prev_diagnostics_len = ctx.compile_time_diagnostics().len();
         let start = Instant::now();
         let result = pass.run(module, &mut ctx);
         let elapsed = start.elapsed();
+        total_time += elapsed;
+        ctx.analysis_manager_mut()
+            .invalidate(module, result.preserved_analyses);
 
         if options.verify_after_each_pass {
             verify_module(module).map_err(|error| format!("after {}: {}", pass.name(), error))?;
@@ -250,7 +262,16 @@ pub fn optimize_module(
             dump_module(&format!("MIR after pass {}", pass.name()), module);
         }
 
-        let after_pass = collect_stats(module);
+        let after_pass = match options.stats_mode {
+            MirStatsMode::PerPass => {
+                if result.changed || ctx.compile_time_diagnostics().len() != prev_diagnostics_len {
+                    current_stats =
+                        collect_stats_with_diagnostics(module, ctx.compile_time_diagnostics());
+                }
+                current_stats
+            }
+            MirStatsMode::None | MirStatsMode::Summary => ModuleStats::default(),
+        };
         pass_reports.push(PassReport {
             name: pass.name(),
             changed: result.changed,
@@ -259,7 +280,6 @@ pub fn optimize_module(
             after: after_pass,
         });
     }
-    let total_time = total_start.elapsed();
 
     if options.verify_module {
         verify_module(module)?;
@@ -275,8 +295,14 @@ pub fn optimize_module(
         );
     }
 
-    let mut after_diagnostics = collect_diagnostics(module);
-    merge_compile_time_diagnostics(&mut after_diagnostics, ctx.compile_time_diagnostics());
+    let after_diagnostics = match options.stats_mode {
+        MirStatsMode::None => ModuleDiagnostics::default(),
+        MirStatsMode::Summary | MirStatsMode::PerPass => {
+            let mut diagnostics = collect_diagnostics(module);
+            merge_compile_time_diagnostics(&mut diagnostics, ctx.compile_time_diagnostics());
+            diagnostics
+        }
+    };
 
     Ok(OptimizationReport {
         opt_level: options.opt_level,
@@ -317,7 +343,6 @@ fn build_pipeline(level: OptLevel) -> Vec<Box<dyn MirPass>> {
             Box::<BoundsCheckHoistingPass>::default(),
             Box::<ListFusedElementLoadPass>::default(),
             Box::<TypedI64BufferPass>::default(),
-            Box::<BorrowedSliceLoopPass>::default(),
             Box::<ListPipelineFusionPass>::default(),
             Box::<DiagnosticMarkerLoweringPass>::default(),
             Box::<ArgSpecializationPass>::default(),
@@ -335,7 +360,6 @@ fn build_pipeline(level: OptLevel) -> Vec<Box<dyn MirPass>> {
             Box::<BoundsCheckHoistingPass>::default(),
             Box::<ListFusedElementLoadPass>::default(),
             Box::<TypedI64BufferPass>::default(),
-            Box::<BorrowedSliceLoopPass>::default(),
             Box::<ListPipelineFusionPass>::default(),
             Box::<DiagnosticMarkerLoweringPass>::default(),
             Box::<LocalConstCopyPropPass>::default(),
@@ -406,6 +430,15 @@ fn merge_compile_time_diagnostics(
 
 pub fn collect_stats(module: &MirModule) -> ModuleStats {
     collect_diagnostics(module).totals
+}
+
+fn collect_stats_with_diagnostics(
+    module: &MirModule,
+    events: &[CompileTimeDiagnostic],
+) -> ModuleStats {
+    let mut diagnostics = collect_diagnostics(module);
+    merge_compile_time_diagnostics(&mut diagnostics, events);
+    diagnostics.totals
 }
 
 pub fn collect_diagnostics(module: &MirModule) -> ModuleDiagnostics {
@@ -1102,7 +1135,11 @@ mod tests {
             }],
         };
 
-        let report = optimize_module(&mut module, OptimizeOptions::new(OptLevel::O1)).unwrap();
+        let report = optimize_module(
+            &mut module,
+            OptimizeOptions::new(OptLevel::O1).with_stats_mode(MirStatsMode::Summary),
+        )
+        .unwrap();
 
         assert!(module.functions.iter().all(|function| function
             .blocks
@@ -1124,5 +1161,128 @@ mod tests {
             Some(&1)
         );
         assert_eq!(report.after.optimization_hits, 1);
+    }
+
+    #[test]
+    fn stats_modes_gate_summary_and_per_pass_diagnostics_accurately() {
+        let marker = MirRuntimeIntrinsic::TaskElisionHit;
+        let base_module = MirModule {
+            externs: vec![],
+            functions: vec![MirFunction {
+                name: "__talqor_main".to_string(),
+                sig: MirFuncSig {
+                    params: vec![],
+                    return_ty: TyKind::Int64,
+                },
+                locals: vec![
+                    MirLocal {
+                        id: 0,
+                        name: "dead".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 1,
+                        name: "ret".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 2,
+                        name: "hit".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                ],
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![
+                        MirStmt::Assign(
+                            0,
+                            MirRValue::BinaryOp(
+                                BinaryOp::Add,
+                                MirOperand::ConstInt(2),
+                                MirOperand::ConstInt(3),
+                                TyKind::Int64,
+                            ),
+                        ),
+                        MirStmt::Assign(
+                            2,
+                            MirRValue::RuntimeCall {
+                                func: marker.runtime_name().to_string(),
+                                args: vec![MirOperand::ConstInt(0)],
+                                arg_types: marker.arg_types().to_vec(),
+                                ret_ty: marker.ret_ty(),
+                            },
+                        ),
+                        MirStmt::Assign(1, MirRValue::Use(MirOperand::ConstInt(7))),
+                    ],
+                    terminator: Some(MirTerminator::Return(MirOperand::Local(1))),
+                }],
+                is_closure_body: false,
+                is_async_resume: false,
+                moved_locals: HashSet::new(),
+            }],
+        };
+
+        let expected_before = collect_stats(&base_module);
+
+        // Default None mode skips all stats collection while still running passes.
+        let mut none_module = base_module.clone();
+        let none_report =
+            optimize_module(&mut none_module, OptimizeOptions::new(OptLevel::O2)).unwrap();
+        assert_eq!(none_report.before, ModuleStats::default());
+        assert_eq!(none_report.after, ModuleStats::default());
+        assert_eq!(none_report.before_diagnostics, ModuleDiagnostics::default());
+        assert_eq!(none_report.after_diagnostics, ModuleDiagnostics::default());
+        assert!(!none_report.passes.is_empty());
+        assert!(none_report.passes.iter().any(|pass| pass.changed));
+        assert!(none_report
+            .passes
+            .iter()
+            .all(|pass| pass.before == ModuleStats::default()
+                && pass.after == ModuleStats::default()));
+
+        // Summary mode collects entry/exit diagnostics (including lowered markers) without per-pass stats.
+        let mut summary_module = base_module.clone();
+        let summary_report = optimize_module(
+            &mut summary_module,
+            OptimizeOptions::new(OptLevel::O2).with_stats_mode(MirStatsMode::Summary),
+        )
+        .unwrap();
+        assert_eq!(summary_report.before, expected_before);
+        assert!(summary_report.after.statements < summary_report.before.statements);
+        assert_eq!(summary_report.after.optimization_hits, 1);
+        assert_eq!(summary_report.before_diagnostics.functions.len(), 1);
+        assert_eq!(summary_report.after_diagnostics.functions.len(), 1);
+        assert!(summary_report
+            .passes
+            .iter()
+            .all(|pass| pass.before == ModuleStats::default()
+                && pass.after == ModuleStats::default()));
+
+        // PerPass mode chains stats across passes, merges compile-time diagnostics, and matches after.
+        let mut per_pass_module = base_module;
+        let per_pass_report = optimize_module(
+            &mut per_pass_module,
+            OptimizeOptions::new(OptLevel::O2).with_stats_mode(MirStatsMode::PerPass),
+        )
+        .unwrap();
+        assert_eq!(per_pass_report.before, expected_before);
+        assert_eq!(per_pass_report.after, summary_report.after);
+        assert_eq!(per_pass_report.after.optimization_hits, 1);
+        assert_eq!(
+            per_pass_report.passes.first().unwrap().before,
+            per_pass_report.before
+        );
+        assert_eq!(
+            per_pass_report.passes.last().unwrap().after,
+            per_pass_report.after
+        );
+        for window in per_pass_report.passes.windows(2) {
+            assert_eq!(window[1].before, window[0].after);
+        }
+        for pass in &per_pass_report.passes {
+            if !pass.changed {
+                assert_eq!(pass.before, pass.after);
+            }
+        }
     }
 }

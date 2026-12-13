@@ -61,6 +61,7 @@ pub struct ShapeAnalysis {
     pub local_shapes: BTreeMap<LocalId, RuntimeShape>,
     pub diagnostics: Vec<ShapeDiagnostic>,
     pub counts: ShapeCounts,
+    baseline_shapes: BTreeMap<LocalId, RuntimeShape>,
 }
 
 pub fn analyze_shapes(func: &MirFunction) -> ShapeAnalysis {
@@ -80,6 +81,9 @@ pub fn initial_shape_analysis(func: &MirFunction) -> ShapeAnalysis {
     let mut analysis = ShapeAnalysis::default();
 
     for local in &func.locals {
+        if let Some(baseline) = baseline_container_shape(local.ty) {
+            analysis.baseline_shapes.insert(local.id, baseline);
+        }
         if let Some(shape) = shape_from_ty(local.ty) {
             record_shape(
                 &mut analysis,
@@ -159,6 +163,16 @@ pub fn operand_has_shape(analysis: &ShapeAnalysis, operand: &MirOperand, expecte
     }
 }
 
+fn baseline_container_shape(ty: TyKind) -> Option<RuntimeShape> {
+    match ty {
+        TyKind::List => Some(RuntimeShape::KnownList { element_tag: None }),
+        TyKind::Vector => Some(RuntimeShape::FixedVector),
+        TyKind::Iterator => Some(RuntimeShape::Iterator),
+        TyKind::Task => Some(RuntimeShape::Task),
+        _ => None,
+    }
+}
+
 fn shape_from_ty(ty: TyKind) -> Option<RuntimeShape> {
     match ty {
         TyKind::List => Some(RuntimeShape::KnownList { element_tag: None }),
@@ -197,7 +211,13 @@ fn infer_rvalue_shape(rvalue: &MirRValue, analysis: &ShapeAnalysis) -> Option<Ru
 
 fn runtime_call_shape(func: &str, _args: &[MirOperand]) -> Option<RuntimeShape> {
     match func {
-        "talqor_list_new" | "talqor_list_with_capacity" | "talqor_list_slice" => {
+        "talqor_list_new"
+        | "talqor_list_with_capacity"
+        | "talqor_list_slice"
+        | "talqor_intrinsic_buffer_i64_new"
+        | "talqor_intrinsic_buffer_f64_new"
+        | "talqor_intrinsic_buffer_bool_new"
+        | "talqor_intrinsic_buffer_i64_clear" => {
             Some(RuntimeShape::KnownList { element_tag: None })
         }
         "talqor_vec_new"
@@ -228,10 +248,9 @@ fn runtime_call_shape(func: &str, _args: &[MirOperand]) -> Option<RuntimeShape> 
         "talqor_iter_from_list" | "talqor_iter_from_range" | "talqor_iter_end" => {
             Some(RuntimeShape::Iterator)
         }
-        "talqor_task_new"
-        | "talqor_timer_new"
-        | "talqor_io_read_line_async"
-        | "talqor_intrinsic_task_ready_value" => Some(RuntimeShape::Task),
+        "talqor_task_new" | "talqor_timer_new" | "talqor_io_read_line_async" => {
+            Some(RuntimeShape::Task)
+        }
         _ => None,
     }
 }
@@ -297,10 +316,24 @@ fn invalidate_known_shapes(analysis: &mut ShapeAnalysis, reason: String) {
     let locals = analysis
         .local_shapes
         .iter()
-        .filter_map(|(local, shape)| shape.is_known().then_some(*local))
+        .filter_map(|(local, shape)| shape.is_known().then_some((*local, shape.clone())))
         .collect::<Vec<_>>();
 
-    for local in locals {
+    for (local, current_shape) in locals {
+        if let Some(baseline) = analysis.baseline_shapes.get(&local).cloned() {
+            if current_shape.label() == baseline.label() {
+                if current_shape != baseline {
+                    analysis.local_shapes.insert(local, baseline.clone());
+                    analysis.counts.invalidations += 1;
+                    analysis.diagnostics.push(ShapeDiagnostic {
+                        local,
+                        shape: baseline,
+                        reason: reason.clone(),
+                    });
+                }
+                continue;
+            }
+        }
         analysis.local_shapes.insert(local, RuntimeShape::Unknown);
         analysis.counts.invalidations += 1;
         analysis.diagnostics.push(ShapeDiagnostic {
@@ -451,5 +484,154 @@ mod tests {
         let shapes = analyze_shapes(&func);
         assert_eq!(shapes.local_shapes.get(&2), Some(&RuntimeShape::Unknown));
         assert_eq!(shapes.counts.invalidations, 1);
+    }
+
+    #[test]
+    fn call_barrier_preserves_static_container_baselines_and_drops_transient_shapes() {
+        let mut func = MirFunction {
+            name: "shape_barrier".to_string(),
+            sig: MirFuncSig {
+                params: vec![],
+                return_ty: TyKind::Void,
+            },
+            locals: vec![
+                MirLocal {
+                    id: 0,
+                    name: "xs".to_string(),
+                    ty: TyKind::List,
+                },
+                MirLocal {
+                    id: 1,
+                    name: "vec".to_string(),
+                    ty: TyKind::Vector,
+                },
+                MirLocal {
+                    id: 2,
+                    name: "iter".to_string(),
+                    ty: TyKind::Iterator,
+                },
+                MirLocal {
+                    id: 3,
+                    name: "task".to_string(),
+                    ty: TyKind::Task,
+                },
+                MirLocal {
+                    id: 4,
+                    name: "builder".to_string(),
+                    ty: TyKind::String,
+                },
+                MirLocal {
+                    id: 5,
+                    name: "obj".to_string(),
+                    ty: TyKind::Object,
+                },
+                MirLocal {
+                    id: 6,
+                    name: "untyped_list".to_string(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 7,
+                    name: "call_res".to_string(),
+                    ty: TyKind::Int64,
+                },
+            ],
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![
+                    MirStmt::Assign(
+                        4,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_intrinsic_string_builder_new".to_string(),
+                            args: vec![MirOperand::ConstInt(16)],
+                            arg_types: vec![TyKind::Int64],
+                            ret_ty: TyKind::String,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        5,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_obj_new".to_string(),
+                            args: vec![MirOperand::ConstInt(0), MirOperand::ConstInt(1)],
+                            arg_types: vec![TyKind::Int64, TyKind::Int64],
+                            ret_ty: TyKind::Object,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        6,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_list_new".to_string(),
+                            args: vec![],
+                            arg_types: vec![],
+                            ret_ty: TyKind::List,
+                        },
+                    ),
+                ],
+                terminator: Some(MirTerminator::ReturnVoid),
+            }],
+            is_closure_body: false,
+            is_async_resume: false,
+            moved_locals: HashSet::new(),
+        };
+
+        let mut shapes = initial_shape_analysis(&func);
+        shapes.local_shapes.insert(
+            0,
+            RuntimeShape::KnownList {
+                element_tag: Some(crate::runtime::TAG_INT),
+            },
+        );
+        for stmt in &func.blocks[0].stmts {
+            apply_shape_statement(&mut shapes, stmt);
+        }
+        let call_stmt = MirStmt::Assign(
+            7,
+            MirRValue::Call {
+                func: "helper".to_string(),
+                args: vec![],
+                ret_ty: TyKind::Int64,
+            },
+        );
+        func.blocks[0].stmts.push(call_stmt.clone());
+        apply_shape_statement(&mut shapes, &call_stmt);
+
+        assert_eq!(
+            shapes.local_shapes.get(&0),
+            Some(&RuntimeShape::KnownList { element_tag: None })
+        );
+        assert_eq!(
+            shapes.local_shapes.get(&1),
+            Some(&RuntimeShape::FixedVector)
+        );
+        assert_eq!(shapes.local_shapes.get(&2), Some(&RuntimeShape::Iterator));
+        assert_eq!(shapes.local_shapes.get(&3), Some(&RuntimeShape::Task));
+        assert_eq!(shapes.local_shapes.get(&4), Some(&RuntimeShape::Unknown));
+        assert_eq!(shapes.local_shapes.get(&5), Some(&RuntimeShape::Unknown));
+        assert_eq!(shapes.local_shapes.get(&6), Some(&RuntimeShape::Unknown));
+    }
+
+    #[test]
+    fn buffer_new_and_clear_intrinsics_produce_known_list_shape() {
+        for callee in [
+            "talqor_intrinsic_buffer_i64_new",
+            "talqor_intrinsic_buffer_f64_new",
+            "talqor_intrinsic_buffer_bool_new",
+            "talqor_intrinsic_buffer_i64_clear",
+        ] {
+            let func = shape_test_function(vec![MirStmt::Assign(
+                0,
+                MirRValue::RuntimeCall {
+                    func: callee.to_string(),
+                    args: vec![MirOperand::ConstInt(8)],
+                    arg_types: vec![TyKind::Int64],
+                    ret_ty: TyKind::List,
+                },
+            )]);
+            let shapes = analyze_shapes(&func);
+            assert_eq!(
+                shapes.local_shapes.get(&0),
+                Some(&RuntimeShape::KnownList { element_tag: None })
+            );
+        }
     }
 }

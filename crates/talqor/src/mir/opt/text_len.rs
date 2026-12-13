@@ -3,10 +3,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::ast::BinaryOp;
 use crate::hir::TyKind;
 use crate::mir::{
-    LocalId, MirFunction, MirLocal, MirModule, MirOperand, MirRValue, MirStmt, MirTerminator,
+    BlockId, LocalId, MirFunction, MirLocal, MirModule, MirOperand, MirRValue, MirStmt,
+    MirTerminator,
 };
 use crate::runtime;
 
+use super::analysis::{analyze_control_flow, DominatorTree};
 use super::intrinsic::MirRuntimeIntrinsic;
 use super::pass::{MirPass, OptLevel, PassContext, PassResult};
 
@@ -43,15 +45,25 @@ pub(super) enum LenPiece {
 }
 
 #[derive(Debug, Clone)]
+enum ChainPiece {
+    Const(i64),
+    Int {
+        append_key: StmtKey,
+        operand: MirOperand,
+    },
+}
+
+#[derive(Debug, Clone)]
 struct BuilderChain {
     stmt_keys: Vec<StmtKey>,
-    pieces: Vec<LenPiece>,
+    pieces: Vec<ChainPiece>,
     builder_append_counts: BTreeMap<LocalId, usize>,
     finish_dependencies: BTreeSet<LocalId>,
 }
 
 #[derive(Debug, Clone)]
 struct FinishChain {
+    finish_key: StmtKey,
     chain: BuilderChain,
 }
 
@@ -77,12 +89,16 @@ struct UseSite {
 
 #[derive(Debug, Clone)]
 struct LenRewrite {
-    pieces: Vec<LenPiece>,
+    pieces: Vec<ChainPiece>,
 }
 
 fn specialize_function_text_len(func: &mut MirFunction) -> bool {
     let uses = collect_uses(func);
-    let finishes = collect_finish_chains(func);
+    let def_counts = collect_def_counts(func);
+    let cfg = analyze_control_flow(func);
+    let dom = DominatorTree::compute(func, &cfg);
+    let reachable: BTreeSet<BlockId> = dom.preorder.iter().copied().collect();
+    let finishes = collect_finish_chains(func, &dom, &reachable, &def_counts);
     if finishes.is_empty() {
         return false;
     }
@@ -91,20 +107,38 @@ fn specialize_function_text_len(func: &mut MirFunction) -> bool {
     let mut len_rewrites = BTreeMap::<StmtKey, LenRewrite>::new();
 
     for (finish_local, finish) in finishes {
-        let Some(len_key) = sole_string_len_use(func, &uses, finish_local) else {
+        if !is_unique_non_param_def(func, &def_counts, finish_local) {
+            continue;
+        }
+        let Some((len_key, alias_keys)) = sole_string_len_use(
+            func,
+            &dom,
+            &reachable,
+            &def_counts,
+            &uses,
+            finish_local,
+            finish.finish_key,
+        ) else {
             continue;
         };
         let mut dependency_uses_ok = true;
         for (builder, append_count) in &finish.chain.builder_append_counts {
+            let expected_defs_and_uses = append_count.saturating_add(1);
             let builder_uses = uses.get(builder).map_or(0, Vec::len);
-            if builder_uses != append_count.saturating_add(1) {
+            let builder_defs = def_counts.get(builder).copied().unwrap_or(0);
+            if (*builder as usize) < func.sig.params.len()
+                || builder_uses != expected_defs_and_uses
+                || builder_defs != expected_defs_and_uses
+            {
                 dependency_uses_ok = false;
                 break;
             }
         }
         if dependency_uses_ok {
             for dependency in &finish.chain.finish_dependencies {
-                if uses.get(dependency).map_or(0, Vec::len) != 1 {
+                if !is_unique_non_param_def(func, &def_counts, *dependency)
+                    || uses.get(dependency).map_or(0, Vec::len) != 1
+                {
                     dependency_uses_ok = false;
                     break;
                 }
@@ -115,6 +149,7 @@ fn specialize_function_text_len(func: &mut MirFunction) -> bool {
         }
 
         placeholders.extend(finish.chain.stmt_keys.iter().copied());
+        placeholders.extend(alias_keys);
         len_rewrites.insert(
             len_key,
             LenRewrite {
@@ -130,9 +165,54 @@ fn specialize_function_text_len(func: &mut MirFunction) -> bool {
     apply_rewrites(func, placeholders, len_rewrites)
 }
 
-fn collect_finish_chains(func: &MirFunction) -> BTreeMap<LocalId, FinishChain> {
+fn collect_def_counts(func: &MirFunction) -> BTreeMap<LocalId, usize> {
+    let mut counts = BTreeMap::new();
+    for block in &func.blocks {
+        for MirStmt::Assign(dst, _) in &block.stmts {
+            *counts.entry(*dst).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
+fn is_unique_non_param_def(
+    func: &MirFunction,
+    def_counts: &BTreeMap<LocalId, usize>,
+    local: LocalId,
+) -> bool {
+    (local as usize) >= func.sig.params.len() && def_counts.get(&local).copied().unwrap_or(0) == 1
+}
+
+fn strictly_dominates(
+    dom: &DominatorTree,
+    reachable: &BTreeSet<BlockId>,
+    def_key: StmtKey,
+    use_key: StmtKey,
+) -> bool {
+    let def_block = def_key.block_idx as BlockId;
+    let use_block = use_key.block_idx as BlockId;
+    if !reachable.contains(&def_block) || !reachable.contains(&use_block) {
+        return false;
+    }
+    if def_key.block_idx == use_key.block_idx {
+        def_key.stmt_idx < use_key.stmt_idx
+    } else {
+        dom.dominates(def_block, use_block)
+    }
+}
+
+fn collect_finish_chains(
+    func: &MirFunction,
+    dom: &DominatorTree,
+    reachable: &BTreeSet<BlockId>,
+    def_counts: &BTreeMap<LocalId, usize>,
+) -> BTreeMap<LocalId, FinishChain> {
     let mut finishes = BTreeMap::<LocalId, FinishChain>::new();
-    for (block_idx, block) in func.blocks.iter().enumerate() {
+    for &block_id in &dom.preorder {
+        let block_idx = block_id as usize;
+        let Some(block) = func.blocks.get(block_idx) else {
+            continue;
+        };
         let mut chains = BTreeMap::<LocalId, BuilderChain>::new();
         for (stmt_idx, MirStmt::Assign(dst, rvalue)) in block.stmts.iter().enumerate() {
             let key = StmtKey {
@@ -140,19 +220,23 @@ fn collect_finish_chains(func: &MirFunction) -> BTreeMap<LocalId, FinishChain> {
                 stmt_idx,
             };
             if is_builder_new(rvalue) {
-                chains.insert(
-                    *dst,
-                    BuilderChain {
-                        stmt_keys: vec![key],
-                        pieces: Vec::new(),
-                        builder_append_counts: BTreeMap::from([(*dst, 0)]),
-                        finish_dependencies: BTreeSet::new(),
-                    },
-                );
+                if (*dst as usize) >= func.sig.params.len() {
+                    chains.insert(
+                        *dst,
+                        BuilderChain {
+                            stmt_keys: vec![key],
+                            pieces: Vec::new(),
+                            builder_append_counts: BTreeMap::from([(*dst, 0)]),
+                            finish_dependencies: BTreeSet::new(),
+                        },
+                    );
+                } else {
+                    chains.remove(dst);
+                }
                 continue;
             }
 
-            if let Some((builder, piece)) = builder_append_piece(rvalue) {
+            if let Some((builder, piece)) = builder_append_piece(func, rvalue, key) {
                 if *dst == builder {
                     if let Some(chain) = chains.get_mut(&builder) {
                         chain.stmt_keys.push(key);
@@ -166,28 +250,32 @@ fn collect_finish_chains(func: &MirFunction) -> BTreeMap<LocalId, FinishChain> {
             }
 
             if let Some((builder, value)) = builder_append_value(rvalue) {
-                if *dst == builder {
+                if *dst == builder && is_unique_non_param_def(func, def_counts, value) {
                     if let (Some(chain), Some(dependency)) =
                         (chains.get_mut(&builder), finishes.get(&value))
                     {
-                        chain
-                            .stmt_keys
-                            .extend(dependency.chain.stmt_keys.iter().copied());
-                        chain.stmt_keys.push(key);
-                        chain.pieces.extend(dependency.chain.pieces.iter().cloned());
-                        for (dep_builder, append_count) in &dependency.chain.builder_append_counts {
+                        if strictly_dominates(dom, reachable, dependency.finish_key, key) {
                             chain
-                                .builder_append_counts
-                                .entry(*dep_builder)
-                                .and_modify(|count| *count += append_count)
-                                .or_insert(*append_count);
+                                .stmt_keys
+                                .extend(dependency.chain.stmt_keys.iter().copied());
+                            chain.stmt_keys.push(key);
+                            chain.pieces.extend(dependency.chain.pieces.iter().cloned());
+                            for (dep_builder, append_count) in
+                                &dependency.chain.builder_append_counts
+                            {
+                                chain
+                                    .builder_append_counts
+                                    .entry(*dep_builder)
+                                    .and_modify(|count| *count += append_count)
+                                    .or_insert(*append_count);
+                            }
+                            chain
+                                .finish_dependencies
+                                .extend(dependency.chain.finish_dependencies.iter().copied());
+                            chain.finish_dependencies.insert(value);
+                            *chain.builder_append_counts.entry(builder).or_insert(0) += 1;
+                            continue;
                         }
-                        chain
-                            .finish_dependencies
-                            .extend(dependency.chain.finish_dependencies.iter().copied());
-                        chain.finish_dependencies.insert(value);
-                        *chain.builder_append_counts.entry(builder).or_insert(0) += 1;
-                        continue;
                     }
                 }
                 chains.remove(dst);
@@ -195,9 +283,17 @@ fn collect_finish_chains(func: &MirFunction) -> BTreeMap<LocalId, FinishChain> {
             }
 
             if let Some(builder) = builder_finish_source(rvalue) {
-                if let Some(mut chain) = chains.get(&builder).cloned() {
-                    chain.stmt_keys.push(key);
-                    finishes.insert(*dst, FinishChain { chain });
+                if is_unique_non_param_def(func, def_counts, *dst) {
+                    if let Some(mut chain) = chains.get(&builder).cloned() {
+                        chain.stmt_keys.push(key);
+                        finishes.insert(
+                            *dst,
+                            FinishChain {
+                                finish_key: key,
+                                chain,
+                            },
+                        );
+                    }
                 }
                 continue;
             }
@@ -216,21 +312,41 @@ fn is_builder_new(rvalue: &MirRValue) -> bool {
     )
 }
 
-fn builder_append_piece(rvalue: &MirRValue) -> Option<(LocalId, LenPiece)> {
+fn builder_append_piece(
+    func: &MirFunction,
+    rvalue: &MirRValue,
+    append_key: StmtKey,
+) -> Option<(LocalId, ChainPiece)> {
     match rvalue {
         MirRValue::StringBuilderAppendLiteral { builder, text } => {
             let MirOperand::Local(builder) = builder else {
                 return None;
             };
-            Some((*builder, LenPiece::Const(text.len() as i64)))
+            Some((*builder, ChainPiece::Const(text.len() as i64)))
         }
-        MirRValue::RuntimeCall { func, args, .. }
-            if func == MirRuntimeIntrinsic::StringBuilderAppendInt.runtime_name() =>
-        {
+        MirRValue::RuntimeCall {
+            func: callee, args, ..
+        } if callee == MirRuntimeIntrinsic::StringBuilderAppendInt.runtime_name() => {
             let [MirOperand::Local(builder), value] = args.as_slice() else {
                 return None;
             };
-            Some((*builder, LenPiece::Int(value.clone())))
+            let is_int64 = match value {
+                MirOperand::ConstInt(_) => true,
+                MirOperand::Local(src_local) => {
+                    func.locals.get(*src_local as usize).map(|l| l.ty) == Some(TyKind::Int64)
+                }
+                MirOperand::ConstFloat(_) | MirOperand::ConstBool(_) => false,
+            };
+            if !is_int64 {
+                return None;
+            }
+            Some((
+                *builder,
+                ChainPiece::Int {
+                    append_key,
+                    operand: value.clone(),
+                },
+            ))
         }
         _ => None,
     }
@@ -308,7 +424,13 @@ fn collect_rvalue_uses(
         MirRValue::UnaryOp(_, operand, _) => {
             collect_operand_use(operand, key, UseKind::Other, uses);
         }
-        MirRValue::Call { args, .. } | MirRValue::ClosureCall { args, .. } => {
+        MirRValue::Call { args, .. } => {
+            for arg in args {
+                collect_operand_use(arg, key, UseKind::Other, uses);
+            }
+        }
+        MirRValue::ClosureCall { closure, args, .. } => {
+            collect_operand_use(closure, key, UseKind::Other, uses);
             for arg in args {
                 collect_operand_use(arg, key, UseKind::Other, uses);
             }
@@ -359,19 +481,40 @@ fn collect_operand_use(
 
 fn sole_string_len_use(
     func: &MirFunction,
+    dom: &DominatorTree,
+    reachable: &BTreeSet<BlockId>,
+    def_counts: &BTreeMap<LocalId, usize>,
     uses: &BTreeMap<LocalId, Vec<UseSite>>,
     local: LocalId,
-) -> Option<StmtKey> {
-    sole_string_len_use_inner(func, uses, local, &mut BTreeSet::new())
+    def_key: StmtKey,
+) -> Option<(StmtKey, Vec<StmtKey>)> {
+    let mut alias_keys = Vec::new();
+    let len_key = sole_string_len_use_inner(
+        func,
+        dom,
+        reachable,
+        def_counts,
+        uses,
+        local,
+        def_key,
+        &mut BTreeSet::new(),
+        &mut alias_keys,
+    )?;
+    Some((len_key, alias_keys))
 }
 
 fn sole_string_len_use_inner(
     func: &MirFunction,
+    dom: &DominatorTree,
+    reachable: &BTreeSet<BlockId>,
+    def_counts: &BTreeMap<LocalId, usize>,
     uses: &BTreeMap<LocalId, Vec<UseSite>>,
     local: LocalId,
+    current_def_key: StmtKey,
     seen: &mut BTreeSet<LocalId>,
+    alias_keys: &mut Vec<StmtKey>,
 ) -> Option<StmtKey> {
-    if !seen.insert(local) {
+    if !seen.insert(local) || !is_unique_non_param_def(func, def_counts, local) {
         return None;
     }
     let sites = uses.get(&local)?;
@@ -379,12 +522,18 @@ fn sole_string_len_use_inner(
         return None;
     };
     let key = site.key?;
+    if !strictly_dominates(dom, reachable, current_def_key, key) {
+        return None;
+    }
     match &site.kind {
         UseKind::RuntimeArg {
             func: callee,
             arg_idx,
         } if callee == "talqor_len" && *arg_idx == 1 => {
-            is_string_len_call(stmt_rvalue_at(func, key)?).then_some(key)
+            let MirStmt::Assign(dst, rvalue) = stmt_at(func, key)?;
+            (func.locals.get(*dst as usize).map(|l| l.ty) == Some(TyKind::Int64)
+                && is_string_len_call(rvalue))
+            .then_some(key)
         }
         UseKind::Other => {
             let MirStmt::Assign(alias, MirRValue::Use(MirOperand::Local(source))) =
@@ -392,8 +541,19 @@ fn sole_string_len_use_inner(
             else {
                 return None;
             };
-            (*source == local).then_some(())?;
-            sole_string_len_use_inner(func, uses, *alias, seen)
+            (*source == local && is_unique_non_param_def(func, def_counts, *alias)).then_some(())?;
+            alias_keys.push(key);
+            sole_string_len_use_inner(
+                func,
+                dom,
+                reachable,
+                def_counts,
+                uses,
+                *alias,
+                key,
+                seen,
+                alias_keys,
+            )
         }
         _ => None,
     }
@@ -408,11 +568,6 @@ fn is_string_len_call(rvalue: &MirRValue) -> bool {
     )
 }
 
-fn stmt_rvalue_at(func: &MirFunction, key: StmtKey) -> Option<&MirRValue> {
-    let MirStmt::Assign(_, rvalue) = func.blocks.get(key.block_idx)?.stmts.get(key.stmt_idx)?;
-    Some(rvalue)
-}
-
 fn stmt_at(func: &MirFunction, key: StmtKey) -> Option<&MirStmt> {
     func.blocks.get(key.block_idx)?.stmts.get(key.stmt_idx)
 }
@@ -422,14 +577,36 @@ fn apply_rewrites(
     placeholders: BTreeSet<StmtKey>,
     len_rewrites: BTreeMap<StmtKey, LenRewrite>,
 ) -> bool {
-    let mut next_local = func
-        .locals
-        .iter()
-        .map(|local| local.id)
-        .max()
-        .unwrap_or(0)
-        .saturating_add(1);
+    let mut next_local = func.locals.len() as LocalId;
     let mut extra_locals = Vec::new();
+    let mut snapshots = BTreeMap::<StmtKey, Vec<(LocalId, LocalId)>>::new();
+    let mut resolved_len_rewrites = BTreeMap::<StmtKey, Vec<LenPiece>>::new();
+
+    for (len_key, rewrite) in len_rewrites {
+        let mut resolved = Vec::with_capacity(rewrite.pieces.len());
+        for piece in rewrite.pieces {
+            match piece {
+                ChainPiece::Const(value) => resolved.push(LenPiece::Const(value)),
+                ChainPiece::Int {
+                    append_key,
+                    operand: MirOperand::Local(src_local),
+                } => {
+                    let snap =
+                        push_local(&mut extra_locals, &mut next_local, "_text_len_snap", TyKind::Int64);
+                    snapshots
+                        .entry(append_key)
+                        .or_default()
+                        .push((snap, src_local));
+                    resolved.push(LenPiece::Int(MirOperand::Local(snap)));
+                }
+                ChainPiece::Int { operand, .. } => {
+                    resolved.push(LenPiece::Int(operand));
+                }
+            }
+        }
+        resolved_len_rewrites.insert(len_key, resolved);
+    }
+
     let mut changed = false;
 
     for (block_idx, block) in func.blocks.iter_mut().enumerate() {
@@ -440,20 +617,23 @@ fn apply_rewrites(
                 block_idx,
                 stmt_idx,
             };
+            if let Some(snaps) = snapshots.get(&key) {
+                for &(snap_dst, src_local) in snaps {
+                    rewritten.push(MirStmt::Assign(
+                        snap_dst,
+                        MirRValue::Use(MirOperand::Local(src_local)),
+                    ));
+                }
+            }
             if placeholders.contains(&key) {
-                let MirStmt::Assign(dst, _) = stmt;
-                rewritten.push(MirStmt::Assign(
-                    dst,
-                    MirRValue::Use(MirOperand::ConstInt(0)),
-                ));
                 changed = true;
                 continue;
             }
-            if let Some(rewrite) = len_rewrites.get(&key) {
+            if let Some(pieces) = resolved_len_rewrites.get(&key) {
                 let MirStmt::Assign(dst, _) = stmt;
                 rewritten.extend(length_statements(
                     dst,
-                    &rewrite.pieces,
+                    pieces,
                     &mut next_local,
                     &mut extra_locals,
                 ));
@@ -481,7 +661,7 @@ pub(super) fn length_statements(
             LenPiece::Const(value) => Some(*value),
             LenPiece::Int(_) => None,
         })
-        .sum::<i64>();
+        .fold(0i64, i64::wrapping_add);
     let mut stmts = Vec::new();
     let mut current = MirOperand::ConstInt(const_len);
 
@@ -747,5 +927,237 @@ mod tests {
             !has_builder_or_len,
             "nested literal response length should not materialize strings"
         );
+    }
+
+    #[test]
+    fn text_len_snapshots_append_int_local_before_intervening_reassignment() {
+        let mut module = module_with_builder_len();
+        // Insert `id = 999999` between `append_int(builder, id)` and `len(text)`.
+        module.functions[0].blocks[0].stmts.insert(
+            4,
+            MirStmt::Assign(0, MirRValue::Use(MirOperand::ConstInt(999_999))),
+        );
+
+        let mut ctx = PassContext::new(OptLevel::O2);
+        assert!(TextLenSpecializationPass.run(&mut module, &mut ctx).changed);
+        crate::mir::opt::verify_module(&module).expect("specialized MIR should verify");
+
+        let stmts = &module.functions[0].blocks[0].stmts;
+        let reassign_pos = stmts
+            .iter()
+            .position(|stmt| {
+                matches!(
+                    stmt,
+                    MirStmt::Assign(0, MirRValue::Use(MirOperand::ConstInt(999_999)))
+                )
+            })
+            .expect("missing reassignment to local 0");
+        let (snap_pos, snap_local) = stmts
+            .iter()
+            .enumerate()
+            .find_map(|(idx, stmt)| match stmt {
+                MirStmt::Assign(dst, MirRValue::Use(MirOperand::Local(0))) => Some((idx, *dst)),
+                _ => None,
+            })
+            .expect("missing snapshot of local 0 at append_int site");
+        assert!(
+            snap_pos < reassign_pos,
+            "snapshot must execute at append_int site before local 0 is overwritten"
+        );
+        assert!(stmts.iter().any(|stmt| {
+            matches!(
+                stmt,
+                MirStmt::Assign(_, MirRValue::RuntimeCall { func, args, .. })
+                    if func == "talqor_int_decimal_len"
+                        && args.as_slice() == [MirOperand::Local(snap_local)]
+            )
+        }));
+    }
+
+    #[test]
+    fn text_len_rejects_nondominated_len_and_closure_escaped_text() {
+        let mut closure_mod = module_with_builder_len();
+        closure_mod.functions[0].locals.push(MirLocal {
+            id: 4,
+            name: "closure_res".to_string(),
+            ty: TyKind::Int64,
+        });
+        closure_mod.functions[0].blocks[0].stmts.insert(
+            6,
+            MirStmt::Assign(
+                4,
+                MirRValue::ClosureCall {
+                    closure: MirOperand::Local(2),
+                    args: vec![],
+                    arg_types: vec![],
+                    ret_ty: TyKind::Int64,
+                },
+            ),
+        );
+        let mut ctx = PassContext::new(OptLevel::O2);
+        assert!(!TextLenSpecializationPass.run(&mut closure_mod, &mut ctx).changed);
+
+        // `length_statements` must wrap constant sums instead of panicking on i64 overflow.
+        let mut next = 10;
+        let mut extras = Vec::new();
+        let stmts = length_statements(
+            0,
+            &[LenPiece::Const(i64::MAX), LenPiece::Const(1)],
+            &mut next,
+            &mut extras,
+        );
+        assert_eq!(
+            stmts,
+            vec![MirStmt::Assign(0, MirRValue::Use(MirOperand::ConstInt(i64::MIN)))]
+        );
+    }
+
+    #[test]
+    fn text_len_deletes_multihop_cross_block_aliases_and_passes_mid_verifier() {
+        let mut module = MirModule {
+            functions: vec![MirFunction {
+                name: "cross_block_alias_len".to_string(),
+                sig: MirFuncSig {
+                    params: vec![TyKind::Int64],
+                    return_ty: TyKind::Int64,
+                },
+                locals: vec![
+                    MirLocal {
+                        id: 0,
+                        name: "id".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 1,
+                        name: "sb".to_string(),
+                        ty: TyKind::String,
+                    },
+                    MirLocal {
+                        id: 2,
+                        name: "finished".to_string(),
+                        ty: TyKind::String,
+                    },
+                    MirLocal {
+                        id: 3,
+                        name: "alias_a".to_string(),
+                        ty: TyKind::String,
+                    },
+                    MirLocal {
+                        id: 4,
+                        name: "alias_b".to_string(),
+                        ty: TyKind::String,
+                    },
+                    MirLocal {
+                        id: 5,
+                        name: "alias_c".to_string(),
+                        ty: TyKind::String,
+                    },
+                    MirLocal {
+                        id: 6,
+                        name: "out_len".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                ],
+                blocks: vec![
+                    MirBlock {
+                        id: 0,
+                        stmts: vec![
+                            MirStmt::Assign(
+                                1,
+                                MirRValue::RuntimeCall {
+                                    func: MirRuntimeIntrinsic::StringBuilderNew
+                                        .runtime_name()
+                                        .to_string(),
+                                    args: vec![MirOperand::ConstInt(16)],
+                                    arg_types: MirRuntimeIntrinsic::StringBuilderNew
+                                        .arg_types()
+                                        .to_vec(),
+                                    ret_ty: MirRuntimeIntrinsic::StringBuilderNew.ret_ty(),
+                                },
+                            ),
+                            MirStmt::Assign(
+                                1,
+                                MirRValue::StringBuilderAppendLiteral {
+                                    builder: MirOperand::Local(1),
+                                    text: "item=".to_string(),
+                                },
+                            ),
+                            MirStmt::Assign(
+                                1,
+                                MirRValue::RuntimeCall {
+                                    func: MirRuntimeIntrinsic::StringBuilderAppendInt
+                                        .runtime_name()
+                                        .to_string(),
+                                    args: vec![MirOperand::Local(1), MirOperand::Local(0)],
+                                    arg_types: MirRuntimeIntrinsic::StringBuilderAppendInt
+                                        .arg_types()
+                                        .to_vec(),
+                                    ret_ty: MirRuntimeIntrinsic::StringBuilderAppendInt.ret_ty(),
+                                },
+                            ),
+                            MirStmt::Assign(
+                                2,
+                                MirRValue::RuntimeCall {
+                                    func: MirRuntimeIntrinsic::StringBuilderFinish
+                                        .runtime_name()
+                                        .to_string(),
+                                    args: vec![MirOperand::Local(1)],
+                                    arg_types: MirRuntimeIntrinsic::StringBuilderFinish
+                                        .arg_types()
+                                        .to_vec(),
+                                    ret_ty: MirRuntimeIntrinsic::StringBuilderFinish.ret_ty(),
+                                },
+                            ),
+                        ],
+                        terminator: Some(MirTerminator::Goto(1)),
+                    },
+                    MirBlock {
+                        id: 1,
+                        stmts: vec![MirStmt::Assign(3, MirRValue::Use(MirOperand::Local(2)))],
+                        terminator: Some(MirTerminator::Goto(2)),
+                    },
+                    MirBlock {
+                        id: 2,
+                        stmts: vec![MirStmt::Assign(4, MirRValue::Use(MirOperand::Local(3)))],
+                        terminator: Some(MirTerminator::Goto(3)),
+                    },
+                    MirBlock {
+                        id: 3,
+                        stmts: vec![
+                            MirStmt::Assign(5, MirRValue::Use(MirOperand::Local(4))),
+                            MirStmt::Assign(
+                                6,
+                                MirRValue::RuntimeCall {
+                                    func: "talqor_len".to_string(),
+                                    args: vec![
+                                        MirOperand::ConstInt(runtime::TAG_STRING),
+                                        MirOperand::Local(5),
+                                    ],
+                                    arg_types: vec![TyKind::Int64, TyKind::String],
+                                    ret_ty: TyKind::Int64,
+                                },
+                            ),
+                        ],
+                        terminator: Some(MirTerminator::Return(MirOperand::Local(6))),
+                    },
+                ],
+                is_closure_body: false,
+                is_async_resume: false,
+                moved_locals: HashSet::new(),
+            }],
+            externs: Vec::new(),
+        };
+
+        let mut ctx = PassContext::new(OptLevel::O2);
+        assert!(TextLenSpecializationPass.run(&mut module, &mut ctx).changed);
+
+        // Must verify immediately in MidMIR and LowMIR even BEFORE any DCE sweep!
+        let mid = crate::mir::mid::MidFunction::from_mir(&module.functions[0])
+            .expect("MidMIR lowering must succeed without String <- Int64 placeholders");
+        mid.verify()
+            .expect("MidMIR verification must succeed immediately after text_len");
+        let low =
+            crate::mir::low::LowFunction::from_mid(&mid).expect("LowMIR lowering must succeed");
+        low.verify().expect("LowMIR verification must succeed");
     }
 }

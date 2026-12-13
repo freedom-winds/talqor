@@ -1,9 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ast::{BinaryOp, UnaryOp};
 use crate::hir::TyKind;
-use crate::mir::{LocalId, MirFunction, MirOperand, MirRValue, MirStmt};
+use crate::mir::{BlockId, LocalId, MirFunction, MirOperand, MirRValue, MirStmt};
 
+use super::analysis::analyze_control_flow;
 use super::effect::{classify_runtime_call, RuntimeEffect};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,15 +56,19 @@ pub fn analyze_async_readiness(func: &MirFunction) -> AsyncReadiness {
     let mut has_side_effect = false;
     let mut has_unknown_child = false;
     let mut task_value_defs = BTreeMap::<LocalId, &'static str>::new();
-    let int_ranges = infer_int_ranges(func);
+    let (block_in_ranges, top_state) = infer_block_entry_ranges(func);
 
-    for block in &func.blocks {
+    for (block_idx, block) in func.blocks.iter().enumerate() {
+        let mut state = block_in_ranges
+            .get(block_idx)
+            .and_then(Clone::clone)
+            .unwrap_or_else(|| top_state.clone());
         for stmt in &block.stmts {
             let MirStmt::Assign(dst, rvalue) = stmt;
             match rvalue {
                 MirRValue::RuntimeCall { func, args, .. } => {
                     if is_host_or_timer_runtime(func)
-                        && !timer_call_is_proven_ready(func, args, &int_ranges)
+                        && !timer_call_is_proven_ready(func, args, &state)
                     {
                         has_host_or_timer = true;
                     }
@@ -98,6 +103,8 @@ pub fn analyze_async_readiness(func: &MirFunction) -> AsyncReadiness {
                 }
                 _ => {}
             }
+            let next_range = rvalue_range(rvalue, &state);
+            state.insert(*dst, next_range);
         }
     }
 
@@ -129,105 +136,376 @@ pub fn analyze_async_readiness(func: &MirFunction) -> AsyncReadiness {
 /// The timer runtime contract guarantees immediate readiness exactly when
 /// `ms <= 0`.  This proof is intentionally structural: it follows MIR values
 /// and integer arithmetic, and never consults source/debug local names.
+pub(crate) fn timer_call_is_proven_ready_at(
+    function: &MirFunction,
+    block_idx: usize,
+    stmt_idx: usize,
+    runtime: &str,
+    args: &[MirOperand],
+) -> bool {
+    if runtime != "talqor_timer_new" {
+        return false;
+    }
+    let Some(block) = function.blocks.get(block_idx) else {
+        return false;
+    };
+    if stmt_idx >= block.stmts.len() {
+        return false;
+    }
+    let (block_in_ranges, top_state) = infer_block_entry_ranges(function);
+    let mut state = block_in_ranges
+        .get(block_idx)
+        .and_then(Clone::clone)
+        .unwrap_or(top_state);
+    for MirStmt::Assign(dst, rvalue) in &block.stmts[..stmt_idx] {
+        let next_range = rvalue_range(rvalue, &state);
+        state.insert(*dst, next_range);
+    }
+    timer_call_is_proven_ready(runtime, args, &state)
+}
+
+#[allow(dead_code)]
 pub(crate) fn timer_call_is_proven_ready_in_function(
     function: &MirFunction,
     runtime: &str,
     args: &[MirOperand],
 ) -> bool {
-    let ranges = infer_int_ranges(function);
-    timer_call_is_proven_ready(runtime, args, &ranges)
+    if runtime != "talqor_timer_new" {
+        return false;
+    }
+    if matches!(args, [MirOperand::ConstInt(ms)] if *ms <= 0) {
+        return true;
+    }
+    let (block_in_ranges, top_state) = infer_block_entry_ranges(function);
+    let mut matched_any = false;
+    for (block_idx, block) in function.blocks.iter().enumerate() {
+        let mut state = block_in_ranges
+            .get(block_idx)
+            .and_then(Clone::clone)
+            .unwrap_or_else(|| top_state.clone());
+        for MirStmt::Assign(dst, rvalue) in &block.stmts {
+            if let MirRValue::RuntimeCall {
+                func: callee,
+                args: call_args,
+                ..
+            } = rvalue
+            {
+                if callee == runtime && call_args.as_slice() == args {
+                    matched_any = true;
+                    if !timer_call_is_proven_ready(runtime, args, &state) {
+                        return false;
+                    }
+                }
+            }
+            let next_range = rvalue_range(rvalue, &state);
+            state.insert(*dst, next_range);
+        }
+    }
+    matched_any
 }
 
-fn timer_call_is_proven_ready(
-    runtime: &str,
-    args: &[MirOperand],
-    ranges: &BTreeMap<LocalId, IntRange>,
-) -> bool {
+fn timer_call_is_proven_ready(runtime: &str, args: &[MirOperand], state: &RangeState) -> bool {
     runtime == "talqor_timer_new"
-        && matches!(args, [delay] if operand_range(delay, ranges).is_some_and(|range| range.max <= 0))
+        && matches!(
+            args,
+            [delay] if matches!(operand_range(delay, state), ValueRange::Interval { max, .. } if max <= 0)
+        )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct IntRange {
-    min: i64,
-    max: i64,
+enum ValueRange {
+    Bottom,
+    Interval { min: i64, max: i64 },
+    Top,
 }
 
-fn infer_int_ranges(func: &MirFunction) -> BTreeMap<LocalId, IntRange> {
-    let mut ranges = BTreeMap::new();
-    // MIR is normally definition-before-use, but a small fixed point also
-    // handles values split across straight-line blocks without depending on
-    // block numbering.
-    for _ in 0..func.locals.len().saturating_add(1) {
-        let mut changed = false;
-        for block in &func.blocks {
-            for stmt in &block.stmts {
-                let MirStmt::Assign(dst, rvalue) = stmt;
-                let Some(range) = rvalue_range(rvalue, &ranges) else {
-                    continue;
-                };
-                if ranges.get(dst) != Some(&range) {
-                    ranges.insert(*dst, range);
-                    changed = true;
+impl ValueRange {
+    fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Bottom, x) | (x, Self::Bottom) => x,
+            (Self::Top, _) | (_, Self::Top) => Self::Top,
+            (
+                Self::Interval {
+                    min: a_min,
+                    max: a_max,
+                },
+                Self::Interval {
+                    min: b_min,
+                    max: b_max,
+                },
+            ) => Self::Interval {
+                min: a_min.min(b_min),
+                max: a_max.max(b_max),
+            },
+        }
+    }
+
+    fn widen(self, next: Self) -> Self {
+        let joined = self.join(next);
+        match (self, joined) {
+            (Self::Bottom, x) => x,
+            (_, Self::Bottom) => self,
+            (Self::Top, _) | (_, Self::Top) => Self::Top,
+            (
+                Self::Interval {
+                    min: old_min,
+                    max: old_max,
+                },
+                Self::Interval {
+                    min: j_min,
+                    max: j_max,
+                },
+            ) => {
+                let min = if j_min < old_min { i64::MIN } else { old_min };
+                let max = if j_max > old_max { i64::MAX } else { old_max };
+                if min == i64::MIN && max == i64::MAX {
+                    Self::Top
+                } else {
+                    Self::Interval { min, max }
                 }
+            }
+        }
+    }
+}
+
+type RangeState = BTreeMap<LocalId, ValueRange>;
+
+fn join_states(left: &RangeState, right: &RangeState) -> RangeState {
+    let mut out = left.clone();
+    for (local, right_val) in right {
+        let left_val = out.get(local).copied().unwrap_or(ValueRange::Top);
+        out.insert(*local, left_val.join(*right_val));
+    }
+    for (local, left_val) in left {
+        if !right.contains_key(local) {
+            out.insert(*local, left_val.join(ValueRange::Top));
+        }
+    }
+    out
+}
+
+fn widen_states(old: &RangeState, new: &RangeState) -> RangeState {
+    let mut out = old.clone();
+    for (local, new_val) in new {
+        let old_val = out.get(local).copied().unwrap_or(ValueRange::Top);
+        out.insert(*local, old_val.widen(*new_val));
+    }
+    for (local, old_val) in old {
+        if !new.contains_key(local) {
+            out.insert(*local, old_val.widen(ValueRange::Top));
+        }
+    }
+    out
+}
+
+fn compute_rpo(
+    func: &MirFunction,
+    cfg: &super::analysis::ControlFlowInfo,
+) -> (Vec<BlockId>, BTreeMap<BlockId, usize>) {
+    fn dfs(
+        block: BlockId,
+        cfg: &super::analysis::ControlFlowInfo,
+        visited: &mut BTreeSet<BlockId>,
+        postorder: &mut Vec<BlockId>,
+    ) {
+        if !visited.insert(block) {
+            return;
+        }
+        for &succ in cfg.successors(block) {
+            dfs(succ, cfg, visited, postorder);
+        }
+        postorder.push(block);
+    }
+
+    if func.blocks.is_empty() {
+        return (Vec::new(), BTreeMap::new());
+    }
+    let mut visited = BTreeSet::new();
+    let mut postorder = Vec::with_capacity(func.blocks.len());
+    dfs(0, cfg, &mut visited, &mut postorder);
+    postorder.reverse();
+    let index = postorder
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(idx, block)| (block, idx))
+        .collect();
+    (postorder, index)
+}
+
+fn infer_block_entry_ranges(func: &MirFunction) -> (Vec<Option<RangeState>>, RangeState) {
+    let top_state: RangeState = func
+        .locals
+        .iter()
+        .map(|local| (local.id, ValueRange::Top))
+        .collect();
+    if func.blocks.is_empty() {
+        return (Vec::new(), top_state);
+    }
+
+    let cfg = analyze_control_flow(func);
+    let (rpo, rpo_idx) = compute_rpo(func, &cfg);
+    let widen_headers: BTreeSet<BlockId> = rpo
+        .iter()
+        .copied()
+        .filter(|&block| {
+            let Some(&b_pos) = rpo_idx.get(&block) else {
+                return false;
+            };
+            cfg.predecessors(block)
+                .iter()
+                .any(|pred| rpo_idx.get(pred).is_some_and(|&p_pos| p_pos >= b_pos))
+        })
+        .collect();
+
+    let mut block_in: Vec<Option<RangeState>> = vec![None; func.blocks.len()];
+    let mut block_out: Vec<Option<RangeState>> = vec![None; func.blocks.len()];
+    let max_iters = rpo
+        .len()
+        .saturating_mul(func.locals.len().max(1))
+        .saturating_mul(4)
+        .max(64);
+    let mut converged = false;
+
+    for _ in 0..max_iters {
+        let mut changed = false;
+        for &block_id in &rpo {
+            let mut acc = if block_id == 0 {
+                Some(top_state.clone())
+            } else {
+                None
+            };
+            for &pred in cfg.predecessors(block_id) {
+                if let Some(pred_out) = &block_out[pred as usize] {
+                    acc = Some(match acc {
+                        None => pred_out.clone(),
+                        Some(cur) => join_states(&cur, pred_out),
+                    });
+                }
+            }
+            let Some(joined_in) = acc else {
+                continue;
+            };
+            let next_in = if widen_headers.contains(&block_id) {
+                match &block_in[block_id as usize] {
+                    Some(prev_in) => widen_states(prev_in, &joined_in),
+                    None => joined_in,
+                }
+            } else {
+                joined_in
+            };
+
+            let mut state = next_in.clone();
+            for MirStmt::Assign(dst, rvalue) in &func.blocks[block_id as usize].stmts {
+                let range = rvalue_range(rvalue, &state);
+                state.insert(*dst, range);
+            }
+
+            if block_in[block_id as usize].as_ref() != Some(&next_in) {
+                block_in[block_id as usize] = Some(next_in);
+                changed = true;
+            }
+            if block_out[block_id as usize].as_ref() != Some(&state) {
+                block_out[block_id as usize] = Some(state);
+                changed = true;
             }
         }
         if !changed {
+            converged = true;
             break;
         }
     }
-    ranges
+
+    if !converged {
+        return (vec![Some(top_state.clone()); func.blocks.len()], top_state);
+    }
+    (block_in, top_state)
 }
 
-fn operand_range(operand: &MirOperand, ranges: &BTreeMap<LocalId, IntRange>) -> Option<IntRange> {
+fn operand_range(operand: &MirOperand, state: &RangeState) -> ValueRange {
     match operand {
-        MirOperand::ConstInt(value) => Some(IntRange {
+        MirOperand::ConstInt(value) => ValueRange::Interval {
             min: *value,
             max: *value,
-        }),
-        MirOperand::Local(local) => ranges.get(local).copied(),
-        MirOperand::ConstFloat(_) | MirOperand::ConstBool(_) => None,
+        },
+        MirOperand::Local(local) => state.get(local).copied().unwrap_or(ValueRange::Top),
+        MirOperand::ConstFloat(_) | MirOperand::ConstBool(_) => ValueRange::Top,
     }
 }
 
-fn rvalue_range(rvalue: &MirRValue, ranges: &BTreeMap<LocalId, IntRange>) -> Option<IntRange> {
-    match rvalue {
-        MirRValue::Use(operand) => operand_range(operand, ranges),
-        MirRValue::UnaryOp(UnaryOp::Neg, operand, TyKind::Int64) => {
-            let range = operand_range(operand, ranges)?;
-            Some(IntRange {
-                min: range.max.saturating_neg(),
-                max: range.min.saturating_neg(),
-            })
+fn interval_from_i128(min_128: i128, max_128: i128) -> ValueRange {
+    if min_128 >= i128::from(i64::MIN) && max_128 <= i128::from(i64::MAX) {
+        ValueRange::Interval {
+            min: min_128 as i64,
+            max: max_128 as i64,
         }
-        MirRValue::BinaryOp(op, left, right, TyKind::Int64) => {
-            let left = operand_range(left, ranges)?;
-            let right = operand_range(right, ranges)?;
-            match op {
-                BinaryOp::Add => Some(IntRange {
-                    min: left.min.saturating_add(right.min),
-                    max: left.max.saturating_add(right.max),
-                }),
-                BinaryOp::Sub => Some(IntRange {
-                    min: left.min.saturating_sub(right.max),
-                    max: left.max.saturating_sub(right.min),
-                }),
-                BinaryOp::Mul => {
-                    let candidates = [
-                        left.min.saturating_mul(right.min),
-                        left.min.saturating_mul(right.max),
-                        left.max.saturating_mul(right.min),
-                        left.max.saturating_mul(right.max),
-                    ];
-                    Some(IntRange {
-                        min: *candidates.iter().min()?,
-                        max: *candidates.iter().max()?,
-                    })
+    } else if min_128 == max_128 {
+        let wrapped = min_128 as i64;
+        ValueRange::Interval {
+            min: wrapped,
+            max: wrapped,
+        }
+    } else {
+        ValueRange::Top
+    }
+}
+
+fn rvalue_range(rvalue: &MirRValue, state: &RangeState) -> ValueRange {
+    match rvalue {
+        MirRValue::Use(operand) => operand_range(operand, state),
+        MirRValue::UnaryOp(UnaryOp::Neg, operand, TyKind::Int64) => {
+            match operand_range(operand, state) {
+                ValueRange::Bottom => ValueRange::Bottom,
+                ValueRange::Top => ValueRange::Top,
+                ValueRange::Interval { min, max } => {
+                    interval_from_i128(-i128::from(max), -i128::from(min))
                 }
-                _ => None,
             }
         }
-        _ => None,
+        MirRValue::BinaryOp(op, left, right, TyKind::Int64) => {
+            let left_range = operand_range(left, state);
+            let right_range = operand_range(right, state);
+            let (
+                ValueRange::Interval {
+                    min: lmin,
+                    max: lmax,
+                },
+                ValueRange::Interval {
+                    min: rmin,
+                    max: rmax,
+                },
+            ) = (left_range, right_range)
+            else {
+                return if matches!(left_range, ValueRange::Bottom)
+                    || matches!(right_range, ValueRange::Bottom)
+                {
+                    ValueRange::Bottom
+                } else {
+                    ValueRange::Top
+                };
+            };
+            match op {
+                BinaryOp::Add => {
+                    interval_from_i128(i128::from(lmin) + i128::from(rmin), i128::from(lmax) + i128::from(rmax))
+                }
+                BinaryOp::Sub => {
+                    interval_from_i128(i128::from(lmin) - i128::from(rmax), i128::from(lmax) - i128::from(rmin))
+                }
+                BinaryOp::Mul => {
+                    let candidates = [
+                        i128::from(lmin) * i128::from(rmin),
+                        i128::from(lmin) * i128::from(rmax),
+                        i128::from(lmax) * i128::from(rmin),
+                        i128::from(lmax) * i128::from(rmax),
+                    ];
+                    let min_128 = *candidates.iter().min().expect("non-empty");
+                    let max_128 = *candidates.iter().max().expect("non-empty");
+                    interval_from_i128(min_128, max_128)
+                }
+                _ => ValueRange::Top,
+            }
+        }
+        _ => ValueRange::Top,
     }
 }
 
@@ -300,10 +578,7 @@ fn await_child_is_known(args: &[MirOperand], defs: &BTreeMap<LocalId, &'static s
 fn runtime_returns_task(func: &str) -> bool {
     matches!(
         func,
-        "talqor_task_new"
-            | "talqor_timer_new"
-            | "talqor_io_read_line_async"
-            | "talqor_intrinsic_task_ready_value"
+        "talqor_task_new" | "talqor_timer_new" | "talqor_io_read_line_async"
     )
 }
 
@@ -403,5 +678,148 @@ mod tests {
 
         let readiness = analyze_async_readiness(&func);
         assert_eq!(readiness.class, AsyncReadinessClass::ReadyImmediatePure);
+    }
+
+    #[test]
+    fn timer_readiness_joins_branches_and_invalidates_unknown_reassignments() {
+        // Branch 1 leaves `delay = 1000`, branch 2 sets `delay = 0`; merged `delay`
+        // has interval `[0, 1000]` so `talqor_timer_new(delay)` is NOT proven ready.
+        let branched = MirFunction {
+            name: "branched_timer__resume".to_string(),
+            sig: MirFuncSig {
+                params: vec![TyKind::Task, TyKind::Bool],
+                return_ty: TyKind::Int64,
+            },
+            locals: vec![
+                MirLocal {
+                    id: 0,
+                    name: "self".to_string(),
+                    ty: TyKind::Task,
+                },
+                MirLocal {
+                    id: 1,
+                    name: "cond".to_string(),
+                    ty: TyKind::Bool,
+                },
+                MirLocal {
+                    id: 2,
+                    name: "delay".to_string(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 3,
+                    name: "timer".to_string(),
+                    ty: TyKind::Task,
+                },
+            ],
+            blocks: vec![
+                MirBlock {
+                    id: 0,
+                    stmts: vec![MirStmt::Assign(2, MirRValue::Use(MirOperand::ConstInt(1000)))],
+                    terminator: Some(MirTerminator::Branch {
+                        cond: MirOperand::Local(1),
+                        then_block: 1,
+                        else_block: 2,
+                    }),
+                },
+                MirBlock {
+                    id: 1,
+                    stmts: vec![],
+                    terminator: Some(MirTerminator::Goto(3)),
+                },
+                MirBlock {
+                    id: 2,
+                    stmts: vec![MirStmt::Assign(2, MirRValue::Use(MirOperand::ConstInt(0)))],
+                    terminator: Some(MirTerminator::Goto(3)),
+                },
+                MirBlock {
+                    id: 3,
+                    stmts: vec![MirStmt::Assign(
+                        3,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_timer_new".to_string(),
+                            args: vec![MirOperand::Local(2)],
+                            arg_types: vec![TyKind::Int64],
+                            ret_ty: TyKind::Task,
+                        },
+                    )],
+                    terminator: Some(MirTerminator::Return(MirOperand::ConstInt(1))),
+                },
+            ],
+            is_closure_body: false,
+            is_async_resume: true,
+            moved_locals: HashSet::new(),
+        };
+        assert_eq!(
+            analyze_async_readiness(&branched).class,
+            AsyncReadinessClass::TimerOrHostDependent
+        );
+
+        // Overwriting `delay = 0` with an opaque `Call` must widen `delay` to `Top`.
+        let mut overwritten = resume(vec![
+            MirStmt::Assign(1, MirRValue::Use(MirOperand::ConstInt(0))),
+            MirStmt::Assign(
+                1,
+                MirRValue::Call {
+                    func: "dynamic_delay".to_string(),
+                    args: vec![],
+                    ret_ty: TyKind::Int64,
+                },
+            ),
+            MirStmt::Assign(
+                2,
+                MirRValue::RuntimeCall {
+                    func: "talqor_timer_new".to_string(),
+                    args: vec![MirOperand::Local(1)],
+                    arg_types: vec![TyKind::Int64],
+                    ret_ty: TyKind::Task,
+                },
+            ),
+        ]);
+        overwritten.locals.push(MirLocal {
+            id: 2,
+            name: "timer".to_string(),
+            ty: TyKind::Task,
+        });
+        assert_eq!(
+            analyze_async_readiness(&overwritten).class,
+            AsyncReadinessClass::TimerOrHostDependent
+        );
+    }
+
+    #[test]
+    fn timer_readiness_detects_i64_min_wrapping_underflow() {
+        // `i64::MIN - 1` wraps in two's complement to `i64::MAX > 0`, so it must
+        // NEVER be classified as an immediately-ready (`<= 0`) timer!
+        let mut underflow = resume(vec![
+            MirStmt::Assign(1, MirRValue::Use(MirOperand::ConstInt(i64::MIN))),
+            MirStmt::Assign(
+                1,
+                MirRValue::BinaryOp(
+                    BinaryOp::Sub,
+                    MirOperand::Local(1),
+                    MirOperand::ConstInt(1),
+                    TyKind::Int64,
+                ),
+            ),
+            MirStmt::Assign(
+                2,
+                MirRValue::RuntimeCall {
+                    func: "talqor_timer_new".to_string(),
+                    args: vec![MirOperand::Local(1)],
+                    arg_types: vec![TyKind::Int64],
+                    ret_ty: TyKind::Task,
+                },
+            ),
+        ]);
+        underflow.locals.push(MirLocal {
+            id: 2,
+            name: "timer".to_string(),
+            ty: TyKind::Task,
+        });
+        assert_eq!(
+            analyze_async_readiness(&underflow).class,
+            AsyncReadinessClass::TimerOrHostDependent
+        );
     }
 }

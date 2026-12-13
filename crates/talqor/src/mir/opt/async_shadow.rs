@@ -7,7 +7,7 @@ use crate::mir::{
 };
 
 use super::async_ready::{
-    analyze_async_readiness, timer_call_is_proven_ready_in_function, AsyncReadinessClass,
+    analyze_async_readiness, timer_call_is_proven_ready_at, AsyncReadinessClass,
 };
 use super::async_spill::verify_async_frame_layout;
 use super::intrinsic::MirRuntimeIntrinsic;
@@ -299,10 +299,23 @@ fn build_ready_immediate_shadow(
     let reachable = reachable_blocks(resume, body_entry)?;
     let assignment_counts = assignment_counts(resume, &reachable);
     let slot_values = constructor_slot_values(constructor)?;
-    let slot_replacements =
-        collect_slot_replacements(resume, &reachable, &assignment_counts, &slot_values)?;
+    let (slot_replacements, ptr_slot_copies, retained_ptr_params) = collect_slot_replacements(
+        constructor,
+        resume,
+        body_entry,
+        &reachable,
+        &assignment_counts,
+        &slot_values,
+    )?;
 
-    let (locals, local_map) = shadow_locals(constructor, resume);
+    let (mut locals, local_map) = shadow_locals(constructor, resume);
+    let mut moved_locals = remap_moved_locals(resume, &local_map);
+    for (param_idx, param_ty) in constructor.sig.params.iter().enumerate() {
+        let param_id = param_idx as LocalId;
+        if param_ty.is_pointer() && !retained_ptr_params.contains(&param_id) {
+            moved_locals.insert(param_id);
+        }
+    }
 
     let mut reachable_sorted = reachable.into_iter().collect::<Vec<_>>();
     reachable_sorted.sort_unstable();
@@ -321,12 +334,25 @@ fn build_ready_immediate_shadow(
             &block_map,
             &local_map,
             &slot_replacements,
+            &ptr_slot_copies,
             &mut return_ty,
         )?;
         blocks.push(new_block);
     }
 
     let return_ty = return_ty.unwrap_or(TyKind::Int64);
+    reconcile_shadow_moved_locals(
+        constructor.sig.params.len(),
+        &locals,
+        &blocks,
+        &mut moved_locals,
+    );
+    if blocks.len() == 1 {
+        mark_released_unreassigned_locals_moved(&blocks[0].stmts, &mut moved_locals);
+    }
+    if return_ty.is_pointer() {
+        ensure_owned_pointer_returns(&mut locals, &mut blocks, return_ty, &moved_locals);
+    }
     Some(MirFunction {
         name: shadow_name.to_string(),
         sig: MirFuncSig {
@@ -337,7 +363,7 @@ fn build_ready_immediate_shadow(
         blocks,
         is_closure_body: false,
         is_async_resume: false,
-        moved_locals: HashSet::new(),
+        moved_locals,
     })
 }
 
@@ -354,6 +380,11 @@ fn build_linear_await_shadow(
     let mut slot_values = constructor_slot_values(constructor)?;
     let await_sites = linear_await_sites(resume)?;
     let (mut locals, local_map) = shadow_locals(constructor, resume);
+    let mut moved_locals = remap_moved_locals(resume, &local_map);
+    let reassigned_ptr_locals = reassigned_pointer_reload_locals(resume);
+    let mut owned_ptr_slots = HashMap::<SlotKey, LocalId>::new();
+    let mut slot_reload_targets = HashMap::<SlotKey, LocalId>::new();
+    let mut retained_ptr_params = HashSet::<LocalId>::new();
     let mut block = async_body_entry(resume)?;
     let mut stmts = Vec::<MirStmt>::new();
     let mut env = HashMap::<LocalId, MirOperand>::new();
@@ -366,30 +397,157 @@ fn build_linear_await_shadow(
         let mut pending_state = None::<i64>;
         let mut pending_return = None::<MirOperand>;
 
-        for stmt in &old_block.stmts {
-            let MirStmt::Assign(dst, rvalue) = stmt;
+        let mut stmt_idx = 0usize;
+        while stmt_idx < old_block.stmts.len() {
+            let MirStmt::Assign(dst, rvalue) = &old_block.stmts[stmt_idx];
             match rvalue {
                 MirRValue::RuntimeCall { func, args, .. } => {
-                    if timer_call_is_proven_ready_in_function(resume, func, args) {
+                    if timer_call_is_proven_ready_at(resume, block as usize, stmt_idx, func, args) {
                         // `timer_sleep(ms <= 0)` is semantically an already
                         // ready task.  Represent its no-value result directly;
                         // the surrounding await bookkeeping is consumed below.
                         task_results.insert(*dst, MirOperand::ConstInt(0));
+                        stmt_idx += 1;
                         continue;
                     }
                     if let Some(slot) = task_get_local_slot(func, args) {
-                        let value = slot_values.get(&slot)?.clone();
-                        env.insert(*dst, value);
+                        if slot.kind != SlotKind::Ptr {
+                            let value = slot_values.get(&slot)?.clone();
+                            env.insert(*dst, value);
+                            stmt_idx += 1;
+                            continue;
+                        }
+
+                        // Every pointer frame reload in `resume` must be paired
+                        // with an immediate `talqor_arc_retain(tag, Local(dst))`.
+                        let Some(MirStmt::Assign(
+                            retain_dst,
+                            MirRValue::RuntimeCall {
+                                func: next_fn,
+                                args: next_args,
+                                ..
+                            },
+                        )) = old_block.stmts.get(stmt_idx + 1)
+                        else {
+                            return None;
+                        };
+                        if next_fn != "talqor_arc_retain"
+                            || !matches!(
+                                next_args.as_slice(),
+                                [MirOperand::ConstInt(_), MirOperand::Local(retained)]
+                                    if *retained == *dst
+                            )
+                        {
+                            return None;
+                        }
+
+                        if *slot_reload_targets.entry(slot).or_insert(*dst) != *dst {
+                            return None;
+                        }
+
+                        if let Some(&owner_local) = owned_ptr_slots.get(&slot) {
+                            if slot_values.get(&slot) != Some(&MirOperand::Local(owner_local))
+                                || moved_locals.contains(&owner_local)
+                            {
+                                return None;
+                            }
+                            // The shadow local already holds a +1 owned reference
+                            // across the elided suspension point; strip both the
+                            // slot reload and its paired retain so exit cleanup
+                            // stays 1-to-1 balanced.
+                            env.insert(*dst, MirOperand::Local(owner_local));
+                            env.insert(*retain_dst, MirOperand::ConstInt(0));
+                            stmt_idx += 2;
+                            continue;
+                        }
+
+                        // First-entry reload of a pointer parameter from constructor.
+                        let Some(MirOperand::Local(param_id)) = slot_values.get(&slot).cloned()
+                        else {
+                            return None;
+                        };
+                        if (param_id as usize) >= constructor.sig.params.len() {
+                            return None;
+                        }
+                        if !reassigned_ptr_locals.contains(dst) {
+                            if !retained_ptr_params.insert(param_id) {
+                                return None;
+                            }
+                            env.insert(*dst, MirOperand::Local(param_id));
+                            owned_ptr_slots.insert(slot, param_id);
+                        } else {
+                            let new_dst = *local_map.get(dst)?;
+                            if moved_locals.contains(&new_dst) {
+                                return None;
+                            }
+                            stmts.push(MirStmt::Assign(
+                                new_dst,
+                                MirRValue::Use(MirOperand::Local(param_id)),
+                            ));
+                            env.insert(*dst, MirOperand::Local(new_dst));
+                            slot_values.insert(slot, MirOperand::Local(new_dst));
+                            owned_ptr_slots.insert(slot, new_dst);
+                        }
+                        stmt_idx += 1;
                         continue;
                     }
-                    if let Some((kind, slot, value)) = task_set_local_value(func, args) {
+                    if let Some((kind, slot, ptr_tag, value)) = task_set_local_value(func, args) {
                         let value = remap_linear_operand(value, &local_map, &env)?;
-                        slot_values.insert(SlotKey { kind, index: slot }, value);
+                        let key = SlotKey { kind, index: slot };
+                        if kind == SlotKind::Ptr {
+                            let MirOperand::Local(ptr_local) = value else {
+                                return None;
+                            };
+                            if moved_locals.contains(&ptr_local) {
+                                // Copy propagation + DCE before shadow lowering can fold
+                                // `named = Use(_t_alloc); task_set_local_ptr(slot, named)`
+                                // directly into `task_set_local_ptr(slot, _t_alloc)`.
+                                // Materialize the move into the slot's canonical owning
+                                // shadow local so 1-to-1 ARC ownership is preserved.
+                                let slot_ty = task_result_type_from_tag(ptr_tag?)?;
+                                if !locals
+                                    .get(ptr_local as usize)
+                                    .is_some_and(|local| local.ty == slot_ty)
+                                {
+                                    return None;
+                                }
+                                let owner = if let Some(&existing) = owned_ptr_slots.get(&key) {
+                                    if !locals
+                                        .get(existing as usize)
+                                        .is_some_and(|local| local.ty == slot_ty)
+                                    {
+                                        return None;
+                                    }
+                                    existing
+                                } else {
+                                    let fresh =
+                                        push_shadow_local(&mut locals, "__async_ptr_slot", slot_ty);
+                                    owned_ptr_slots.insert(key, fresh);
+                                    fresh
+                                };
+                                stmts.push(MirStmt::Assign(
+                                    owner,
+                                    MirRValue::Use(MirOperand::Local(ptr_local)),
+                                ));
+                                slot_values.insert(key, MirOperand::Local(owner));
+                                stmt_idx += 1;
+                                continue;
+                            }
+                            if let Some(&existing_owner) = owned_ptr_slots.get(&key) {
+                                if existing_owner != ptr_local {
+                                    return None;
+                                }
+                            }
+                            owned_ptr_slots.insert(key, ptr_local);
+                        }
+                        slot_values.insert(key, value);
+                        stmt_idx += 1;
                         continue;
                     }
                     if let Some((result_ty, value)) = task_set_result_value(func, args) {
                         update_return_ty(&mut return_ty, result_ty)?;
                         pending_return = Some(remap_linear_operand(value, &local_map, &env)?);
+                        stmt_idx += 1;
                         continue;
                     }
                     if func == "talqor_task_set_state" {
@@ -397,6 +555,7 @@ fn build_linear_await_shadow(
                             return None;
                         };
                         pending_state = Some(*state);
+                        stmt_idx += 1;
                         continue;
                     }
                     if func == "talqor_task_set_awaiting" {
@@ -405,12 +564,14 @@ fn build_linear_await_shadow(
                             [_, MirOperand::ConstInt(0)] => current_awaiting = None,
                             _ => return None,
                         }
+                        stmt_idx += 1;
                         continue;
                     }
                     if func == "talqor_task_get_awaiting" {
                         let task = current_awaiting?;
                         let value = task_results.get(&task)?.clone();
                         task_results.insert(*dst, value);
+                        stmt_idx += 1;
                         continue;
                     }
                     if matches!(
@@ -421,7 +582,17 @@ fn build_linear_await_shadow(
                             return None;
                         };
                         let value = task_results.get(task)?.clone();
+                        if let MirOperand::Local(res_local) = value {
+                            if resume.moved_locals.contains(dst)
+                                && locals
+                                    .get(res_local as usize)
+                                    .is_some_and(|local| local.ty.is_pointer())
+                            {
+                                moved_locals.insert(res_local);
+                            }
+                        }
                         env.insert(*dst, value);
+                        stmt_idx += 1;
                         continue;
                     }
                     if matches!(
@@ -432,6 +603,7 @@ fn build_linear_await_shadow(
                             | "talqor_task_poll"
                             | "talqor_task_propagate_error"
                     ) {
+                        stmt_idx += 1;
                         continue;
                     }
                     if func.starts_with("talqor_task_") || func.starts_with("talqor_timer_") {
@@ -468,6 +640,7 @@ fn build_linear_await_shadow(
                     env.insert(*dst, MirOperand::Local(new_dst));
                 }
             }
+            stmt_idx += 1;
         }
 
         match old_block.terminator.as_ref()? {
@@ -486,6 +659,32 @@ fn build_linear_await_shadow(
             {
                 let value = pending_return.unwrap_or(MirOperand::ConstInt(0));
                 let return_ty = return_ty.unwrap_or(TyKind::Int64);
+                for (param_idx, param_ty) in constructor.sig.params.iter().enumerate() {
+                    let param_id = param_idx as LocalId;
+                    if param_ty.is_pointer() && !retained_ptr_params.contains(&param_id) {
+                        moved_locals.insert(param_id);
+                    }
+                }
+                let mut blocks = vec![MirBlock {
+                    id: 0,
+                    stmts,
+                    terminator: Some(MirTerminator::Return(value)),
+                }];
+                reconcile_shadow_moved_locals(
+                    constructor.sig.params.len(),
+                    &locals,
+                    &blocks,
+                    &mut moved_locals,
+                );
+                mark_released_unreassigned_locals_moved(&blocks[0].stmts, &mut moved_locals);
+                if return_ty.is_pointer() {
+                    ensure_owned_pointer_returns(
+                        &mut locals,
+                        &mut blocks,
+                        return_ty,
+                        &moved_locals,
+                    );
+                }
                 return Some(MirFunction {
                     name: shadow_name.to_string(),
                     sig: MirFuncSig {
@@ -493,14 +692,10 @@ fn build_linear_await_shadow(
                         return_ty,
                     },
                     locals,
-                    blocks: vec![MirBlock {
-                        id: 0,
-                        stmts,
-                        terminator: Some(MirTerminator::Return(value)),
-                    }],
+                    blocks,
                     is_closure_body: false,
                     is_async_resume: false,
-                    moved_locals: HashSet::new(),
+                    moved_locals,
                 });
             }
             MirTerminator::Goto(target) => block = *target,
@@ -511,6 +706,138 @@ fn build_linear_await_shadow(
     }
 
     None
+}
+
+fn remap_moved_locals(
+    resume: &MirFunction,
+    local_map: &HashMap<LocalId, LocalId>,
+) -> HashSet<LocalId> {
+    resume
+        .moved_locals
+        .iter()
+        .filter_map(|old_id| local_map.get(old_id).copied())
+        .collect()
+}
+
+/// Remove non-parameter locals from `moved_locals` when earlier copy-prop + DCE
+/// already eliminated their `owner = Use(Local(temp))` transfer (so `temp`
+/// itself remains the sole owner of its +1 allocation in `shadow`).
+fn reconcile_shadow_moved_locals(
+    num_params: usize,
+    locals: &[MirLocal],
+    blocks: &[MirBlock],
+    moved_locals: &mut HashSet<LocalId>,
+) {
+    let mut transferred = HashSet::<LocalId>::new();
+    for block in blocks {
+        for stmt in &block.stmts {
+            match stmt {
+                MirStmt::Assign(dst, MirRValue::Use(MirOperand::Local(src))) if *dst != *src => {
+                    transferred.insert(*src);
+                }
+                MirStmt::Assign(_, MirRValue::RuntimeCall { func, args, .. })
+                    if func == "talqor_iter_from_list" =>
+                {
+                    if let [MirOperand::Local(src)] = args.as_slice() {
+                        transferred.insert(*src);
+                    }
+                }
+                MirStmt::Assign(dst, MirRValue::RuntimeCall { func, .. })
+                    if func == "talqor_task_get_awaiting" =>
+                {
+                    transferred.insert(*dst);
+                }
+                _ => {}
+            }
+        }
+    }
+    moved_locals.retain(|&local_id| {
+        (local_id as usize) < num_params
+            || !locals
+                .get(local_id as usize)
+                .is_some_and(|local| local.ty.is_pointer())
+            || transferred.contains(&local_id)
+    });
+}
+
+/// In a single-block linear shadow, if `talqor_arc_release` explicitly released
+/// a local before a reassignment whose `dst = Use(new_tmp)` was subsequently
+/// eliminated by copy-prop + DCE, suppress exit cleanup on that already-released
+/// local so it is not double-freed.
+fn mark_released_unreassigned_locals_moved(
+    stmts: &[MirStmt],
+    moved_locals: &mut HashSet<LocalId>,
+) {
+    let mut released_since_last_assign = HashSet::<LocalId>::new();
+    for stmt in stmts {
+        let MirStmt::Assign(dst, rvalue) = stmt;
+        if let MirRValue::RuntimeCall { func, args, .. } = rvalue {
+            if func == "talqor_arc_release" {
+                if let [MirOperand::ConstInt(_), MirOperand::Local(released)] = args.as_slice() {
+                    released_since_last_assign.insert(*released);
+                }
+            }
+        }
+        released_since_last_assign.remove(dst);
+    }
+    moved_locals.extend(released_since_last_assign);
+}
+
+fn reassigned_pointer_reload_locals(resume: &MirFunction) -> HashSet<LocalId> {
+    let mut total_assigns = HashMap::<LocalId, usize>::new();
+    let mut ptr_reloads = HashMap::<LocalId, usize>::new();
+    for block in &resume.blocks {
+        for MirStmt::Assign(dst, rvalue) in &block.stmts {
+            *total_assigns.entry(*dst).or_insert(0) += 1;
+            if let MirRValue::RuntimeCall { func, args, .. } = rvalue {
+                if task_get_local_slot(func, args).is_some_and(|slot| slot.kind == SlotKind::Ptr) {
+                    *ptr_reloads.entry(*dst).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    ptr_reloads
+        .into_iter()
+        .filter_map(|(local, reloads)| {
+            (reloads > 0 && total_assigns.get(&local).copied().unwrap_or(0) > reloads)
+                .then_some(local)
+        })
+        .collect()
+}
+
+fn ensure_owned_pointer_returns(
+    locals: &mut Vec<MirLocal>,
+    blocks: &mut [MirBlock],
+    return_ty: TyKind,
+    moved_locals: &HashSet<LocalId>,
+) {
+    for block in blocks {
+        let Some(MirTerminator::Return(MirOperand::Local(ret_local))) = block.terminator else {
+            continue;
+        };
+        if !moved_locals.contains(&ret_local) {
+            continue;
+        }
+        let retain_tmp = push_shadow_local(locals, "__async_ret_retain", TyKind::Int64);
+        block.stmts.push(MirStmt::Assign(
+            retain_tmp,
+            MirRValue::RuntimeCall {
+                func: "talqor_arc_retain".to_string(),
+                args: vec![
+                    MirOperand::ConstInt(return_ty.tag()),
+                    MirOperand::Local(ret_local),
+                ],
+                arg_types: vec![TyKind::Int64, TyKind::Int64],
+                ret_ty: TyKind::Void,
+            },
+        ));
+        let owned_ret = push_shadow_local(locals, "__async_ret_owned", return_ty);
+        block.stmts.push(MirStmt::Assign(
+            owned_ret,
+            MirRValue::Use(MirOperand::Local(ret_local)),
+        ));
+        block.terminator = Some(MirTerminator::Return(MirOperand::Local(owned_ret)));
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -729,7 +1056,7 @@ fn constructor_slot_values(constructor: &MirFunction) -> Option<HashMap<SlotKey,
             let MirStmt::Assign(_, MirRValue::RuntimeCall { func, args, .. }) = stmt else {
                 continue;
             };
-            let Some((kind, slot, value)) = task_set_local_value(func, args) else {
+            let Some((kind, slot, _, value)) = task_set_local_value(func, args) else {
                 continue;
             };
             let value = constructor_operand_to_shadow_operand(constructor, value)?;
@@ -755,29 +1082,130 @@ fn constructor_operand_to_shadow_operand(
 }
 
 fn collect_slot_replacements(
+    constructor: &MirFunction,
     func: &MirFunction,
+    body_entry: BlockId,
     reachable: &HashSet<BlockId>,
     assignment_counts: &HashMap<LocalId, usize>,
     slot_values: &HashMap<SlotKey, MirOperand>,
-) -> Option<HashMap<LocalId, MirOperand>> {
+) -> Option<(
+    HashMap<LocalId, MirOperand>,
+    HashMap<LocalId, LocalId>,
+    HashSet<LocalId>,
+)> {
     let mut replacements = HashMap::new();
+    let mut ptr_slot_copies = HashMap::new();
+    let mut seen_ptr_slots = HashSet::new();
+    let mut retained_ptr_params = HashSet::new();
+    let entry_has_loop_backedge = reachable.iter().any(|&block_id| {
+        func.blocks
+            .get(block_id as usize)
+            .and_then(|b| b.terminator.as_ref())
+            .is_some_and(|term| match term {
+                MirTerminator::Goto(t) => *t == body_entry,
+                MirTerminator::Branch {
+                    then_block,
+                    else_block,
+                    ..
+                } => *then_block == body_entry || *else_block == body_entry,
+                MirTerminator::Return(_) | MirTerminator::ReturnVoid => false,
+            })
+    });
+
     for block_id in reachable {
         let block = func.blocks.get(*block_id as usize)?;
-        for stmt in &block.stmts {
-            let MirStmt::Assign(dst, MirRValue::RuntimeCall { func, args, .. }) = stmt else {
+        for (stmt_idx, stmt) in block.stmts.iter().enumerate() {
+            let MirStmt::Assign(dst, MirRValue::RuntimeCall { func: callee, args, .. }) = stmt
+            else {
                 continue;
             };
-            let Some(slot) = task_get_local_slot(func, args) else {
+            let Some(slot) = task_get_local_slot(callee, args) else {
                 continue;
             };
-            if assignment_counts.get(dst).copied().unwrap_or(0) != 1 {
-                return None;
-            }
             let replacement = slot_values.get(&slot)?.clone();
-            replacements.insert(*dst, replacement);
+            if slot.kind == SlotKind::Ptr {
+                if *block_id != body_entry || entry_has_loop_backedge || !seen_ptr_slots.insert(slot)
+                {
+                    return None;
+                }
+                let MirOperand::Local(param_id) = replacement else {
+                    return None;
+                };
+                if (param_id as usize) >= constructor.sig.params.len() {
+                    return None;
+                }
+                if func.locals.get(*dst as usize).map(|l| l.ty)
+                    != Some(constructor.sig.params[param_id as usize])
+                {
+                    return None;
+                }
+                let Some(MirStmt::Assign(
+                    _,
+                    MirRValue::RuntimeCall {
+                        func: next_fn,
+                        args: next_args,
+                        ..
+                    },
+                )) = block.stmts.get(stmt_idx + 1)
+                else {
+                    return None;
+                };
+                if next_fn != "talqor_arc_retain"
+                    || !matches!(
+                        next_args.as_slice(),
+                        [MirOperand::ConstInt(_), MirOperand::Local(retained)] if *retained == *dst
+                    )
+                {
+                    return None;
+                }
+                // Copy-prop + DCE before shadow rewriting can fold a pointer
+                // parameter reassignment `xs = Use(_t_new)` while leaving
+                // `talqor_arc_release(tag, xs)` in the body. Never alias `*dst`
+                // directly to `Local(param_id)` when `*dst` is reassigned or
+                // referenced by `talqor_arc_release`: in single-block shadows,
+                // keep `*dst` as its own shadow local initialized from
+                // `param_id` (`param_id` marked moved); in multi-block bodies,
+                // bail out conservatively.
+                let single_unreleased = assignment_counts.get(dst).copied().unwrap_or(0) == 1
+                    && !local_is_arc_released_in_blocks(func, reachable, *dst);
+                if single_unreleased {
+                    if !retained_ptr_params.insert(param_id) {
+                        return None;
+                    }
+                    replacements.insert(*dst, MirOperand::Local(param_id));
+                } else if reachable.len() == 1 {
+                    ptr_slot_copies.insert(*dst, param_id);
+                } else {
+                    return None;
+                }
+            } else {
+                if assignment_counts.get(dst).copied().unwrap_or(0) != 1 {
+                    return None;
+                }
+                replacements.insert(*dst, replacement);
+            }
         }
     }
-    Some(replacements)
+    Some((replacements, ptr_slot_copies, retained_ptr_params))
+}
+
+fn local_is_arc_released_in_blocks(
+    func: &MirFunction,
+    blocks: &HashSet<BlockId>,
+    target: LocalId,
+) -> bool {
+    blocks.iter().any(|block_id| {
+        func.blocks.get(*block_id as usize).is_some_and(|block| {
+            block.stmts.iter().any(|stmt| {
+                matches!(
+                    stmt,
+                    MirStmt::Assign(_, MirRValue::RuntimeCall { func: callee, args, .. })
+                        if callee == "talqor_arc_release"
+                            && args.iter().any(|arg| matches!(arg, MirOperand::Local(id) if *id == target))
+                )
+            })
+        })
+    })
 }
 
 fn transform_shadow_block(
@@ -785,6 +1213,7 @@ fn transform_shadow_block(
     block_map: &HashMap<BlockId, BlockId>,
     local_map: &HashMap<LocalId, LocalId>,
     replacements: &HashMap<LocalId, MirOperand>,
+    ptr_slot_copies: &HashMap<LocalId, LocalId>,
     return_ty: &mut Option<TyKind>,
 ) -> Option<MirBlock> {
     let new_id = *block_map.get(&old_block.id)?;
@@ -795,6 +1224,13 @@ fn transform_shadow_block(
         let MirStmt::Assign(dst, rvalue) = stmt;
         if let MirRValue::RuntimeCall { func, args, .. } = rvalue {
             if task_get_local_slot(func, args).is_some() {
+                if let Some(&param_id) = ptr_slot_copies.get(dst) {
+                    let new_dst = *local_map.get(dst)?;
+                    stmts.push(MirStmt::Assign(
+                        new_dst,
+                        MirRValue::Use(MirOperand::Local(param_id)),
+                    ));
+                }
                 continue;
             }
             if let Some((result_ty, value)) = task_set_result_value(func, args) {
@@ -1437,6 +1873,30 @@ fn match_ready_run_task(
         _ => return None,
     }
 
+    let current_result_ty = func.locals.get(*result_dst as usize)?.ty;
+    if shadow.ret_ty.is_pointer() && current_result_ty != shadow.ret_ty {
+        let assign_count = stmts
+            .iter()
+            .filter(|MirStmt::Assign(dst, _)| *dst == *result_dst)
+            .count();
+        let total_assigns = func
+            .blocks
+            .iter()
+            .flat_map(|b| &b.stmts)
+            .filter(|MirStmt::Assign(dst, _)| *dst == *result_dst)
+            .count();
+        if (*result_dst as usize) < func.sig.params.len()
+            || assign_count != 1
+            || total_assigns != 1
+            || !local_uses_compatible_with_pointer_ty(func, *result_dst, shadow.ret_ty)
+        {
+            return None;
+        }
+    }
+
+    let direct_inlined = (current_result_ty == shadow.ret_ty)
+        .then(|| instantiate_direct_shadow(func, shadow, args, shadow_map, 0))
+        .flatten();
     let marker_local = add_local(func, "__async_shadow_hit", TyKind::Int64);
     let marker = MirStmt::Assign(
         marker_local,
@@ -1450,11 +1910,40 @@ fn match_ready_run_task(
         },
     );
     let mut rewritten = vec![marker];
-    if let Some((mut direct, value)) = instantiate_direct_shadow(func, shadow, args, shadow_map, 0)
-    {
+    if let Some((mut direct, value)) = direct_inlined {
         rewritten.append(&mut direct);
         rewritten.push(MirStmt::Assign(*result_dst, MirRValue::Use(value)));
     } else {
+        if shadow.ret_ty.is_pointer() {
+            if let Some(local) = func.locals.get_mut(*result_dst as usize) {
+                local.ty = shadow.ret_ty;
+            }
+            let total_assigns = func
+                .blocks
+                .iter()
+                .flat_map(|b| &b.stmts)
+                .filter(|MirStmt::Assign(dst, _)| *dst == *result_dst)
+                .count();
+            if total_assigns == 1 {
+                let still_moved_to_owner =
+                    func.blocks.iter().flat_map(|b| &b.stmts).any(|stmt| {
+                        matches!(
+                            stmt,
+                            MirStmt::Assign(dst, MirRValue::Use(MirOperand::Local(src)))
+                                if *src == *result_dst
+                                    && *dst != *result_dst
+                                    && !func.moved_locals.contains(dst)
+                                    && func
+                                        .locals
+                                        .get(*dst as usize)
+                                        .is_some_and(|l| l.ty.is_pointer())
+                        )
+                    });
+                if !still_moved_to_owner {
+                    func.moved_locals.remove(result_dst);
+                }
+            }
+        }
         rewritten.push(MirStmt::Assign(
             *result_dst,
             MirRValue::Call {
@@ -1469,6 +1958,113 @@ fn match_ready_run_task(
         stmts: rewritten,
         next_idx: get_idx + 1,
     })
+}
+
+fn local_uses_compatible_with_pointer_ty(
+    func: &MirFunction,
+    target: LocalId,
+    ptr_ty: TyKind,
+) -> bool {
+    let operand_ty_after = |op: &MirOperand| -> Option<TyKind> {
+        match op {
+            MirOperand::Local(id) if *id == target => Some(ptr_ty),
+            MirOperand::Local(id) => func.locals.get(*id as usize).map(|l| l.ty),
+            MirOperand::ConstInt(_) => Some(TyKind::Int64),
+            MirOperand::ConstFloat(_) => Some(TyKind::Float64),
+            MirOperand::ConstBool(_) => Some(TyKind::Bool),
+        }
+    };
+
+    for block in &func.blocks {
+        for MirStmt::Assign(dst, rvalue) in &block.stmts {
+            if !super::liveness::locals_used_in_rvalue(rvalue).contains(&target) {
+                continue;
+            }
+            let ok = match rvalue {
+                MirRValue::Use(MirOperand::Local(id)) if *id == target => {
+                    func.locals.get(*dst as usize).map(|l| l.ty) == Some(ptr_ty)
+                }
+                MirRValue::RuntimeCall {
+                    func: callee,
+                    args,
+                    arg_types,
+                    ..
+                } => {
+                    args.len() == arg_types.len()
+                        && args.iter().zip(arg_types.iter()).all(|(arg, expected)| {
+                            if !matches!(arg, MirOperand::Local(id) if *id == target) {
+                                return true;
+                            }
+                            if MirRuntimeIntrinsic::from_runtime_name(callee).is_some()
+                                && expected.is_pointer()
+                            {
+                                *expected == ptr_ty
+                            } else {
+                                *expected == ptr_ty || *expected == TyKind::Int64
+                            }
+                        })
+                }
+                MirRValue::Call { .. } => true,
+                MirRValue::ClosureCall {
+                    closure,
+                    args,
+                    arg_types,
+                    ..
+                } => {
+                    let closure_ok = !matches!(closure, MirOperand::Local(id) if *id == target)
+                        || ptr_ty == TyKind::Closure;
+                    closure_ok
+                        && args.len() == arg_types.len()
+                        && args.iter().zip(arg_types.iter()).all(|(arg, expected)| {
+                            !matches!(arg, MirOperand::Local(id) if *id == target)
+                                || *expected == ptr_ty
+                                || *expected == TyKind::Int64
+                        })
+                }
+                MirRValue::PrintStr(MirOperand::Local(id)) if *id == target => {
+                    ptr_ty == TyKind::String
+                }
+                MirRValue::StrConcat(left, right) => {
+                    ptr_ty == TyKind::String
+                        && operand_ty_after(left) == Some(TyKind::String)
+                        && operand_ty_after(right) == Some(TyKind::String)
+                }
+                MirRValue::StringBuilderAppendLiteral {
+                    builder: MirOperand::Local(id),
+                    ..
+                } if *id == target => ptr_ty == TyKind::String,
+                MirRValue::BinaryOp(op, left, right, res_ty) => {
+                    matches!(
+                        op,
+                        crate::ast::BinaryOp::Eq
+                            | crate::ast::BinaryOp::Ne
+                            | crate::ast::BinaryOp::StrictEq
+                    ) && *res_ty == TyKind::Bool
+                        && operand_ty_after(left) == Some(ptr_ty)
+                        && operand_ty_after(right) == Some(ptr_ty)
+                }
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+        if let Some(term) = block.terminator.as_ref() {
+            match term {
+                MirTerminator::Return(MirOperand::Local(id)) if *id == target => {
+                    if func.sig.return_ty != ptr_ty {
+                        return false;
+                    }
+                }
+                MirTerminator::Branch {
+                    cond: MirOperand::Local(id),
+                    ..
+                } if *id == target => return false,
+                _ => {}
+            }
+        }
+    }
+    true
 }
 
 /// Instantiate a proven-ready scalar shadow directly into its caller.  The
@@ -1651,22 +2247,22 @@ fn task_get_local_slot(func: &str, args: &[MirOperand]) -> Option<SlotKey> {
 fn task_set_local_value<'a>(
     func: &str,
     args: &'a [MirOperand],
-) -> Option<(SlotKind, i64, &'a MirOperand)> {
+) -> Option<(SlotKind, i64, Option<i64>, &'a MirOperand)> {
     let kind = match func {
         "talqor_task_set_local_i64" => SlotKind::I64,
         "talqor_task_set_local_f64" => SlotKind::F64,
         "talqor_task_set_local_ptr" => {
-            let [_, MirOperand::ConstInt(index), MirOperand::ConstInt(_tag), value] = args else {
+            let [_, MirOperand::ConstInt(index), MirOperand::ConstInt(tag), value] = args else {
                 return None;
             };
-            return Some((SlotKind::Ptr, *index, value));
+            return Some((SlotKind::Ptr, *index, Some(*tag), value));
         }
         _ => return None,
     };
     let [_, MirOperand::ConstInt(index), value] = args else {
         return None;
     };
-    Some((kind, *index, value))
+    Some((kind, *index, None, value))
 }
 
 fn task_set_result_value<'a>(
@@ -1724,8 +2320,12 @@ mod tests {
             print(total);
         "#;
         let mut mir = source_to_mir(src);
-        let report = optimize_module(&mut mir, OptimizeOptions::new(OptLevel::O2))
-            .expect("optimization failed");
+        let report = optimize_module(
+            &mut mir,
+            OptimizeOptions::new(OptLevel::O2)
+                .with_stats_mode(crate::mir::opt::MirStatsMode::Summary),
+        )
+        .expect("optimization failed");
         verify_module(&mir).expect("invalid optimized MIR");
 
         assert!(mir
@@ -2096,6 +2696,324 @@ mod tests {
                 .iter()
                 .find(|func| func.name == "nested__sync_shadow")
         );
+    }
+
+    #[test]
+    fn sync_shadow_balances_arc_refcounts_for_multi_await_pointers_and_fresh_allocations() {
+        let src = r#"
+            async def func leaf(x: Number.int32) -> Number.int32 {
+                return x + 1;
+            }
+
+            async def func make_pair(base: Number.int32) -> Dataset.list {
+                let pair = [base, base + 10];
+                return pair;
+            }
+
+            async def func multi_work(items: Dataset.list) -> Dataset.list {
+                let xs = [1, 2];
+                let a = await leaf(5);
+                let b = await leaf(a + len(xs) + len(items));
+                xs = [a, b, items[0]];
+                let c = await leaf(b + len(items) + len(xs));
+                let _unused = c;
+                return xs;
+            }
+
+            def func driver(items: Dataset.list, sink: Dataset.list) -> Number.int32 {
+                let pair = run_task(make_pair(7));
+                let out = run_task(multi_work(items));
+                append(sink, pair);
+                append(sink, out);
+                return len(pair) + len(out) + len(items);
+            }
+
+            print(driver([100, 200, 300], []));
+        "#;
+
+        let mut mir = source_to_mir(src);
+        optimize_module(&mut mir, OptimizeOptions::new(OptLevel::O2)).expect("optimization failed");
+        verify_module(&mir).expect("invalid optimized MIR");
+
+        let make_pair_shadow = mir
+            .functions
+            .iter()
+            .find(|func| func.name == "make_pair__sync_shadow")
+            .expect("missing make_pair__sync_shadow");
+        assert_eq!(make_pair_shadow.sig.return_ty, TyKind::List);
+
+        let multi_work_shadow = mir
+            .functions
+            .iter()
+            .find(|func| func.name == "multi_work__sync_shadow")
+            .expect("missing multi_work__sync_shadow");
+        let retain_count = multi_work_shadow
+            .blocks
+            .iter()
+            .flat_map(|b| &b.stmts)
+            .filter(|stmt| {
+                matches!(
+                    stmt,
+                    MirStmt::Assign(_, MirRValue::RuntimeCall { func, .. })
+                        if func == "talqor_arc_retain"
+                )
+            })
+            .count();
+        assert!(
+            retain_count <= 1,
+            "multi-await shadow must strip redundant post-await reload retains (saw {retain_count} retains)"
+        );
+
+        let driver = mir
+            .functions
+            .iter()
+            .find(|func| func.name == "driver")
+            .expect("missing driver");
+        assert!(!driver
+            .blocks
+            .iter()
+            .flat_map(|b| &b.stmts)
+            .any(|stmt| matches!(
+                stmt,
+                MirStmt::Assign(_, MirRValue::RuntimeCall { func, .. })
+                    if func == "talqor_task_run"
+            )));
+
+        // Execute through the native Cranelift JIT with owned runtime lists and
+        // verify exact post-execution ARC reference counts (neither UAF nor +N leak).
+        let input_list = crate::runtime::talqor_list_new();
+        crate::runtime::talqor_list_push(input_list, crate::runtime::TAG_INT, 100);
+        crate::runtime::talqor_list_push(input_list, crate::runtime::TAG_INT, 200);
+        crate::runtime::talqor_list_push(input_list, crate::runtime::TAG_INT, 300);
+
+        let sink_list = crate::runtime::talqor_list_new();
+
+        let main = mir
+            .functions
+            .iter_mut()
+            .find(|func| func.name == "__talqor_main")
+            .expect("missing __talqor_main");
+        let call_res = add_local(main, "__jit_driver_res", TyKind::Int64);
+        main.blocks = vec![MirBlock {
+            id: 0,
+            stmts: vec![MirStmt::Assign(
+                call_res,
+                MirRValue::Call {
+                    func: "driver".to_string(),
+                    args: vec![
+                        MirOperand::ConstInt(input_list),
+                        MirOperand::ConstInt(sink_list),
+                    ],
+                    ret_ty: TyKind::Int64,
+                },
+            )],
+            terminator: Some(MirTerminator::ReturnVoid),
+        }];
+        verify_module(&mir).expect("patched JIT harness MIR should verify");
+
+        let mut jit = crate::codegen::JitCompiler::new().expect("JIT init");
+        jit.compile_and_run(&mir).expect("JIT execution failed");
+
+        let raw_input = unsafe { &*(input_list as *const crate::runtime::TalqorList) };
+        assert_eq!(
+            raw_input.ref_count, 1,
+            "input_list ref_count must remain 1 across multi-await shadow execution"
+        );
+
+        assert_eq!(crate::runtime::talqor_list_len(sink_list), 2);
+        let raw_sink = unsafe { &*(sink_list as *const crate::runtime::TalqorList) };
+        let pair_list = raw_sink.data[0];
+        assert_ne!(pair_list, 0);
+        let raw_pair = unsafe { &*(pair_list as *const crate::runtime::TalqorList) };
+        assert_eq!(
+            raw_pair.ref_count, 1,
+            "ready-immediate returned list stored in sink_list must have exact ref_count == 1"
+        );
+        assert_eq!(crate::runtime::talqor_list_len(pair_list), 2);
+        assert_eq!(crate::runtime::talqor_list_get_data(pair_list, 0), 7);
+        assert_eq!(crate::runtime::talqor_list_get_data(pair_list, 1), 17);
+
+        let out_list = raw_sink.data[1];
+        assert_ne!(out_list, 0);
+        let raw_out = unsafe { &*(out_list as *const crate::runtime::TalqorList) };
+        assert_eq!(
+            raw_out.ref_count, 1,
+            "multi-await returned list stored in sink_list must have exact ref_count == 1"
+        );
+        assert_eq!(crate::runtime::talqor_list_len(out_list), 3);
+        // a = 6, len(xs) = 2, len(items) = 3 => a + 2 + 3 = 11 => b = 12, items[0] = 100
+        assert_eq!(crate::runtime::talqor_list_get_data(out_list, 0), 6);
+        assert_eq!(crate::runtime::talqor_list_get_data(out_list, 1), 12);
+        assert_eq!(crate::runtime::talqor_list_get_data(out_list, 2), 100);
+
+        crate::runtime::talqor_arc_release(crate::runtime::TAG_LIST, sink_list);
+        crate::runtime::talqor_arc_release(crate::runtime::TAG_LIST, input_list);
+
+        // Also verify `ensure_owned_pointer_returns` retains and copies into an
+        // unmoved local whenever a pointer return operand is in `moved_locals`.
+        let mut ret_locals = vec![MirLocal {
+            id: 0,
+            name: "arg".to_string(),
+            ty: TyKind::List,
+        }];
+        let mut ret_blocks = vec![MirBlock {
+            id: 0,
+            stmts: vec![],
+            terminator: Some(MirTerminator::Return(MirOperand::Local(0))),
+        }];
+        let moved = HashSet::from([0]);
+        ensure_owned_pointer_returns(&mut ret_locals, &mut ret_blocks, TyKind::List, &moved);
+        assert!(ret_blocks[0].stmts.iter().any(|stmt| {
+            matches!(
+                stmt,
+                MirStmt::Assign(_, MirRValue::RuntimeCall { func, .. })
+                    if func == "talqor_arc_retain"
+            )
+        }));
+        assert!(matches!(
+            ret_blocks[0].terminator,
+            Some(MirTerminator::Return(MirOperand::Local(id))) if !moved.contains(&id)
+        ));
+    }
+
+    #[test]
+    fn ready_immediate_reassigned_pointer_param_preserves_caller_list_at_o2() {
+        let src = r#"
+            async def func replace_immediate(xs: Dataset.list) -> Number.int32 {
+                xs = [10, 20, 30];
+                return len(xs);
+            }
+
+            def func caller(data: Dataset.list, out_box: Dataset.list) -> Number.int32 {
+                let n = run_task(replace_immediate(data));
+                append(out_box, n + len(data) + data[0]);
+                return n;
+            }
+
+            print(caller([77, 88], []));
+        "#;
+
+        let mut mir = source_to_mir(src);
+        optimize_module(&mut mir, OptimizeOptions::new(OptLevel::O2))
+            .expect("O2 optimization and Mid/LowMIR verification should succeed");
+        verify_module(&mir).expect("invalid optimized MIR");
+
+        let shadow = mir
+            .functions
+            .iter()
+            .find(|func| func.name == "replace_immediate__sync_shadow")
+            .expect("single-block replace_immediate should lower with distinct shadow local");
+        assert!(
+            shadow.moved_locals.contains(&0),
+            "reassigned pointer parameter 0 must be marked moved so param 0 is never double-released"
+        );
+
+        let data_list = crate::runtime::talqor_list_new();
+        crate::runtime::talqor_list_push(data_list, crate::runtime::TAG_INT, 77);
+        crate::runtime::talqor_list_push(data_list, crate::runtime::TAG_INT, 88);
+        let out_box = crate::runtime::talqor_list_new();
+
+        let main = mir
+            .functions
+            .iter_mut()
+            .find(|func| func.name == "__talqor_main")
+            .expect("missing __talqor_main");
+        let call_res = add_local(main, "__jit_res", TyKind::Int64);
+        main.blocks = vec![MirBlock {
+            id: 0,
+            stmts: vec![MirStmt::Assign(
+                call_res,
+                MirRValue::Call {
+                    func: "caller".to_string(),
+                    args: vec![
+                        MirOperand::ConstInt(data_list),
+                        MirOperand::ConstInt(out_box),
+                    ],
+                    ret_ty: TyKind::Int64,
+                },
+            )],
+            terminator: Some(MirTerminator::ReturnVoid),
+        }];
+
+        let mut jit = crate::codegen::JitCompiler::new().expect("JIT init");
+        jit.compile_and_run(&mir).expect("JIT execution failed");
+
+        let raw_data = unsafe { &*(data_list as *const crate::runtime::TalqorList) };
+        assert_eq!(
+            raw_data.ref_count, 1,
+            "caller's data_list ref_count must stay 1 after replace_immediate"
+        );
+        assert_eq!(crate::runtime::talqor_list_len(data_list), 2);
+        assert_eq!(crate::runtime::talqor_list_get_data(data_list, 0), 77);
+        assert_eq!(crate::runtime::talqor_list_get_data(data_list, 1), 88);
+        assert_eq!(crate::runtime::talqor_list_get_data(out_box, 0), 82);
+
+        crate::runtime::talqor_arc_release(crate::runtime::TAG_LIST, out_box);
+        crate::runtime::talqor_arc_release(crate::runtime::TAG_LIST, data_list);
+    }
+
+    #[test]
+    fn match_ready_run_task_rejects_unretypable_multi_assigned_pointer_result_dst() {
+        let src = r#"
+            async def func make_items() -> Dataset.list {
+                let items = [4, 5];
+                return items;
+            }
+
+            print(len(run_task(make_items())));
+        "#;
+        let mut mir = source_to_mir(src);
+        // Modify `__talqor_main` so `result_dst` of `talqor_task_get_result_i64`
+        // is typed `Int64`, multi-assigned, and used in integer arithmetic.
+        {
+            let main = mir
+                .functions
+                .iter_mut()
+                .find(|func| func.name == "__talqor_main")
+                .expect("missing __talqor_main");
+            let get_local = main
+                .blocks
+                .iter()
+                .flat_map(|b| &b.stmts)
+                .find_map(|stmt| match stmt {
+                    MirStmt::Assign(dst, MirRValue::RuntimeCall { func, .. })
+                        if func == "talqor_task_get_result_i64" =>
+                    {
+                        Some(*dst)
+                    }
+                    _ => None,
+                })
+                .expect("missing talqor_task_get_result_i64");
+            main.locals[get_local as usize].ty = TyKind::Int64;
+            main.blocks[0]
+                .stmts
+                .insert(0, MirStmt::Assign(get_local, MirRValue::Use(MirOperand::ConstInt(0))));
+        }
+
+        let mut ctx = PassContext::new(OptLevel::O2);
+        AsyncShadowRewritePass.run(&mut mir, &mut ctx);
+        verify_module(&mir).expect("MIR must verify");
+
+        let main = mir
+            .functions
+            .iter()
+            .find(|func| func.name == "__talqor_main")
+            .expect("missing __talqor_main");
+        assert!(
+            main.blocks[0].stmts.iter().any(|stmt| matches!(
+                stmt,
+                MirStmt::Assign(_, MirRValue::RuntimeCall { func, .. }) if func == "talqor_task_run"
+            )),
+            "unretypable multi-assigned Int64 result_dst must bail out instead of emitting mismatched pointer Call"
+        );
+        for func in &mir.functions {
+            let mid = crate::mir::mid::MidFunction::from_mir(func)
+                .expect("MidMIR lowering must succeed");
+            mid.verify().expect("MidMIR verification must succeed");
+            let low = crate::mir::low::LowFunction::from_mid(&mid)
+                .expect("LowMIR lowering must succeed");
+            low.verify().expect("LowMIR verification must succeed");
+        }
     }
 }
 

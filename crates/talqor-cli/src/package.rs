@@ -518,11 +518,54 @@ pub fn lockfile_path(project_root: &Path) -> PathBuf {
     project_root.join(LOCK_FILE_NAME)
 }
 
-pub fn find_project_root(start: &Path) -> Option<PathBuf> {
-    let mut current = if start.is_dir() {
-        start.to_path_buf()
+pub fn resolve_search_path(path: &Path) -> PathBuf {
+    if path.as_os_str().is_empty() {
+        return PathBuf::new();
+    }
+
+    let combined = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = env::current_dir() {
+        cwd.join(path)
     } else {
-        start.parent()?.to_path_buf()
+        path.to_path_buf()
+    };
+
+    let mut normalized = PathBuf::new();
+    for component in combined.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                let can_pop = matches!(
+                    normalized.components().next_back(),
+                    Some(std::path::Component::Normal(_))
+                );
+                if can_pop {
+                    normalized.pop();
+                } else if !normalized.has_root() {
+                    normalized.push(component);
+                }
+            }
+            _ => normalized.push(component),
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        normalized
+    }
+}
+
+pub fn find_project_root(start: &Path) -> Option<PathBuf> {
+    if start.as_os_str().is_empty() {
+        return None;
+    }
+
+    let resolved = resolve_search_path(start);
+    let mut current = if resolved.is_dir() {
+        resolved
+    } else {
+        resolved.parent()?.to_path_buf()
     };
 
     loop {
@@ -957,6 +1000,40 @@ mod tests {
             layout.registry_index_path("default"),
             PathBuf::from("C:/talqor/cache/registries/default/index.json")
         );
+    }
+
+    #[test]
+    fn find_project_root_resolves_relative_paths_from_subdirectory() {
+        static CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        struct CurrentDirGuard(PathBuf);
+        impl Drop for CurrentDirGuard {
+            fn drop(&mut self) {
+                let _ = env::set_current_dir(&self.0);
+            }
+        }
+
+        let _lock = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let original_cwd = env::current_dir().unwrap();
+        let _guard = CurrentDirGuard(original_cwd);
+
+        let root = test_dir("find-root-relative");
+        init_project_files(&root, "relative-demo").unwrap();
+        let subdir = root.join("sub");
+        let nested_dir = subdir.join("nested");
+        fs::create_dir_all(&nested_dir).unwrap();
+        let script = nested_dir.join("script.tq");
+        fs::write(&script, "print(1);\n").unwrap();
+
+        env::set_current_dir(&subdir).unwrap();
+
+        assert_eq!(find_project_root(Path::new("nested/script.tq")), Some(root.clone()));
+        assert_eq!(find_project_root(Path::new("local.tq")), Some(root.clone()));
+        assert_eq!(find_project_root(Path::new(".")), Some(root.clone()));
+        assert_eq!(resolve_search_path(Path::new("")), PathBuf::new());
+        assert_eq!(find_project_root(Path::new("")), None);
+
+        drop(_guard);
+        let _ = fs::remove_dir_all(&root);
     }
 
     fn test_dir(label: &str) -> PathBuf {

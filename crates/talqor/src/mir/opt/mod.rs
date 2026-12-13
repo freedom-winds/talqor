@@ -1,10 +1,12 @@
 mod analysis;
+mod analysis_manager;
 mod arc_cleanup;
 mod async_ready;
 mod async_shadow;
 mod async_spill;
 mod bounds;
 mod call_graph;
+mod call_summary;
 mod cfg;
 mod compact_locals;
 mod const_prop;
@@ -38,6 +40,7 @@ pub use analysis::{
     compute_dominance_frontiers, ControlFlowInfo, DominatorTree, InductionUpdateOp,
     InductionVariableInfo, LoopInfo, ScalarEligibility,
 };
+pub use analysis_manager::{AnalysisKind, AnalysisManager, PreservedAnalyses};
 pub use arc_cleanup::ArcCleanupPass;
 pub use async_ready::{analyze_async_readiness, AsyncReadiness, AsyncReadinessClass};
 pub use async_shadow::AsyncShadowRewritePass;
@@ -50,12 +53,15 @@ pub use call_graph::{
     analyze_call_graph, CallGraph, CallsiteInfo, FunctionCallGraphInfo, FunctionEligibility,
     FunctionOptHints,
 };
+pub use call_summary::{
+    analyze_function_summary, analyze_module_summaries, ArgSet, CallSummary, EffectSummary,
+    ReturnAlias,
+};
 pub use cfg::CfgSimplifyPass;
 pub use compact_locals::CompactLocalsPass;
 pub use const_prop::LocalConstCopyPropPass;
 pub use container_v15::{
-    BorrowedSliceLoopPass, ListFusedElementLoadPass, ListPipelineFusionPass, ListReservedPushPass,
-    TypedI64BufferPass,
+    ListFusedElementLoadPass, ListPipelineFusionPass, ListReservedPushPass, TypedI64BufferPass,
 };
 pub use dce::DeadAssignElimPass;
 pub use effect::{classify_runtime_call, RuntimeEffect};
@@ -78,12 +84,12 @@ pub use miss::{
 pub use ownership::{analyze_ownership, OwnershipSummary};
 pub use ownership_ssa::{OwnershipSsa, OwnershipState, OwnershipValueFact};
 pub use pass::{
-    CompileTimeDiagnostic, MirDumpConfig, MirPass, OptLevel, OptimizeOptions, PassContext,
-    PassResult,
+    CompileTimeDiagnostic, MirDumpConfig, MirPass, MirStatsMode, OptLevel, OptimizeOptions,
+    PassContext, PassResult,
 };
 pub use pipeline::{
-    collect_diagnostics, optimize_module, FunctionStats, ModuleDiagnostics, ModuleStats,
-    OptimizationReport, PassReport,
+    collect_diagnostics, collect_stats, optimize_module, FunctionStats, ModuleDiagnostics,
+    ModuleStats, OptimizationReport, PassReport,
 };
 pub use runtime_abi::{
     display_signature, intrinsic_signature, kind_for_ty, signature_for_types,

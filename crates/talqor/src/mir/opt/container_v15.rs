@@ -1,17 +1,22 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::ast::BinaryOp;
+use crate::ast::{BinaryOp, UnaryOp};
 use crate::hir::TyKind;
 use crate::mir::{
     BlockId, LocalId, MirFunction, MirModule, MirOperand, MirRValue, MirStmt, MirTerminator,
 };
 
 use super::analysis::{
-    analyze_control_flow, analyze_induction_variables, analyze_loops, DominatorTree,
-    InductionUpdateOp, LoopInfo,
+    analyze_control_flow, analyze_induction_variables, analyze_loops, ControlFlowInfo,
+    DominatorTree, InductionUpdateOp, LoopInfo,
 };
+use super::effect::{classify_runtime_call, RuntimeEffect};
+use super::escape_v2::{analyze_escape_v2, EscapeAnalysis, EscapeReason};
 use super::intrinsic::MirRuntimeIntrinsic;
 use super::pass::{MirPass, OptLevel, PassContext, PassResult};
+use super::shape::{
+    apply_shape_statement, initial_shape_analysis, operand_has_shape, ShapeAnalysis,
+};
 
 #[derive(Debug, Default)]
 pub struct ListReservedPushPass;
@@ -104,33 +109,32 @@ fn rewrite_typed_i64_buffers(func: &mut MirFunction) -> bool {
         .blocks
         .iter()
         .flat_map(|block| {
-            block.stmts.iter().filter_map(move |stmt| match stmt {
+            block.stmts.iter().filter_map(|stmt| match stmt {
                 MirStmt::Assign(dst, MirRValue::RuntimeCall { func, args, .. })
                     if func == "talqor_list_with_capacity"
                         && matches!(args.as_slice(), [MirOperand::ConstInt(cap)] if *cap > 0) =>
                 {
-                    Some((*dst, block.id))
+                    Some(*dst)
                 }
                 _ => None,
             })
         })
-        .collect::<Vec<_>>();
+        .collect::<BTreeSet<_>>();
 
     let mut accepted = Vec::new();
-    for (source, source_block) in sources {
-        let aliases = list_aliases(func, source);
-        let Some(capacity) = list_capacity(func, source) else {
+    let mut claimed_locals = BTreeSet::new();
+    for source in sources {
+        if claimed_locals.contains(&source) {
             continue;
-        };
-        if let Some(proof) = prove_typed_buffer_candidate(
-            func,
-            source,
-            source_block,
-            capacity,
-            aliases,
-            &loops,
-            &induction,
-        ) {
+        }
+        let aliases = list_aliases(func, source);
+        if aliases.iter().any(|alias| claimed_locals.contains(alias)) {
+            continue;
+        }
+        if let Some(proof) =
+            prove_typed_buffer_candidate(func, &cfg, &dom, source, aliases, &loops, &induction)
+        {
+            claimed_locals.extend(proof.aliases.iter().copied());
             accepted.push(proof);
         }
     }
@@ -287,33 +291,96 @@ impl TypedBufferKind {
 
 fn prove_typed_buffer_candidate(
     func: &MirFunction,
+    cfg: &ControlFlowInfo,
+    dom: &DominatorTree,
     source: LocalId,
-    source_block: BlockId,
-    capacity: i64,
     aliases: BTreeSet<LocalId>,
     loops: &[LoopInfo],
     induction: &[super::analysis::InductionVariableInfo],
 ) -> Option<TypedI64Proof> {
-    let mut pushes = 0i64;
+    if aliases.iter().any(|alias| {
+        (*alias as usize) < func.sig.params.len() || local_ty(func, *alias) != Some(TyKind::List)
+    }) {
+        return None;
+    }
+
+    let mut alias_defs = BTreeMap::<LocalId, (BlockId, usize, &MirRValue)>::new();
+    let mut constructors = Vec::new();
+    for block in &func.blocks {
+        for (stmt_idx, stmt) in block.stmts.iter().enumerate() {
+            let MirStmt::Assign(dst, rvalue) = stmt;
+            if !aliases.contains(dst) {
+                continue;
+            }
+            if alias_defs.insert(*dst, (block.id, stmt_idx, rvalue)).is_some() {
+                return None;
+            }
+            match rvalue {
+                MirRValue::RuntimeCall {
+                    func: callee, args, ..
+                } if *dst == source && callee == "talqor_list_with_capacity" => {
+                    let [MirOperand::ConstInt(cap)] = args.as_slice() else {
+                        return None;
+                    };
+                    if *cap <= 0 {
+                        return None;
+                    }
+                    constructors.push((block.id, stmt_idx, *cap));
+                }
+                MirRValue::Use(MirOperand::Local(src))
+                    if *dst != source && aliases.contains(src) => {}
+                _ => return None,
+            }
+        }
+    }
+    if alias_defs.len() != aliases.len() {
+        return None;
+    }
+    let [(source_block, ctor_idx, capacity)] = constructors.as_slice() else {
+        return None;
+    };
+    let source_block = *source_block;
+    let ctor_idx = *ctor_idx;
+    let capacity = *capacity;
+
+    for (&alias, &(def_block, def_idx, rvalue)) in &alias_defs {
+        if alias == source {
+            continue;
+        }
+        let MirRValue::Use(MirOperand::Local(src)) = rvalue else {
+            return None;
+        };
+        let &(src_block, src_idx, _) = alias_defs.get(src)?;
+        if !stmt_strictly_dominates(dom, (src_block, src_idx), (def_block, def_idx))
+            || !stmt_strictly_dominates(dom, (source_block, ctor_idx), (def_block, def_idx))
+        {
+            return None;
+        }
+    }
+
+    let mut pushes_by_loop = BTreeMap::<BlockId, i64>::new();
+    let mut load_dsts = BTreeSet::<LocalId>::new();
     let mut saw_load = false;
     let mut kind = None;
     for block in &func.blocks {
-        for stmt in &block.stmts {
+        for (stmt_idx, stmt) in block.stmts.iter().enumerate() {
             let MirStmt::Assign(dst, rvalue) = stmt;
-            if aliases.contains(dst) {
-                let valid_definition = (*dst == source
-                    && block.id == source_block
-                    && matches!(rvalue, MirRValue::RuntimeCall { func, .. } if func == "talqor_list_with_capacity"))
-                    || matches!(rvalue, MirRValue::Use(MirOperand::Local(local)) if aliases.contains(local));
-                if !valid_definition {
-                    return None;
-                }
-            }
             if !aliases
                 .iter()
                 .any(|local| rvalue_uses_local(rvalue, *local))
             {
                 continue;
+            }
+            if !stmt_strictly_dominates(dom, (source_block, ctor_idx), (block.id, stmt_idx)) {
+                return None;
+            }
+            for &used_alias in &aliases {
+                if rvalue_uses_local(rvalue, used_alias) {
+                    let &(def_block, def_idx, _) = alias_defs.get(&used_alias)?;
+                    if !stmt_strictly_dominates(dom, (def_block, def_idx), (block.id, stmt_idx)) {
+                        return None;
+                    }
+                }
             }
             match rvalue {
                 MirRValue::Use(MirOperand::Local(local))
@@ -323,14 +390,32 @@ fn prove_typed_buffer_candidate(
                 } if args
                     .first()
                     .and_then(local_operand)
-                    .is_some_and(|l| aliases.contains(&l)) =>
+                    .is_some_and(|l| aliases.contains(&l))
+                    && !args
+                        .iter()
+                        .skip(1)
+                        .any(|arg| aliases.iter().any(|local| operand_uses_local(arg, *local))) =>
                 {
                     match callee.as_str() {
                         "talqor_intrinsic_list_push_reserved" => {
+                            if args.len() != 3 {
+                                return None;
+                            }
                             let MirOperand::ConstInt(tag) = args.get(1)? else {
                                 return None;
                             };
                             let pushed_kind = TypedBufferKind::from_tag(*tag)?;
+                            let val_ty = operand_ty(func, args.get(2)?)?;
+                            let val_ty_matches = match pushed_kind {
+                                TypedBufferKind::I64 => val_ty == TyKind::Int64,
+                                TypedBufferKind::F64 => val_ty == TyKind::Float64,
+                                TypedBufferKind::Bool => {
+                                    matches!(val_ty, TyKind::Bool | TyKind::Int64)
+                                }
+                            };
+                            if !val_ty_matches {
+                                return None;
+                            }
                             if kind.is_some_and(|known| known != pushed_kind) {
                                 return None;
                             }
@@ -345,14 +430,29 @@ fn prove_typed_buffer_candidate(
                             if containing.len() != 1 {
                                 return None;
                             }
-                            pushes = pushes.checked_add(estimate_loop_trip_count(
-                                func,
-                                containing[0],
-                                induction,
-                            )?)?;
+                            let push_loop = containing[0];
+                            if block.id == push_loop.header
+                                || blocks_reachable_after_update(cfg, push_loop, block.id)
+                                    .contains(&block.id)
+                            {
+                                return None;
+                            }
+                            let entry = pushes_by_loop.entry(push_loop.header).or_insert(0);
+                            *entry = entry.checked_add(1)?;
                         }
-                        "talqor_intrinsic_list_get_data_fused_i64" => saw_load = true,
-                        "talqor_intrinsic_list_len_known" => {}
+                        "talqor_intrinsic_list_get_data_fused_i64" => {
+                            if args.len() != 2 || operand_ty(func, &args[1]) != Some(TyKind::Int64)
+                            {
+                                return None;
+                            }
+                            saw_load = true;
+                            load_dsts.insert(*dst);
+                        }
+                        "talqor_intrinsic_list_len_known" => {
+                            if args.len() != 1 {
+                                return None;
+                            }
+                        }
                         _ => return None,
                     }
                 }
@@ -368,9 +468,20 @@ fn prove_typed_buffer_candidate(
             return None;
         }
     }
-    if pushes == 0 || pushes > capacity || !saw_load {
-        return None;
+
+    let buffer_kind = kind?;
+    for &load_dst in &load_dsts {
+        if !load_dst_compatible_with_buffer_ty(
+            func,
+            load_dst,
+            buffer_kind.ty(),
+            &aliases,
+            &load_dsts,
+        ) {
+            return None;
+        }
     }
+
     let used_blocks = func
         .blocks
         .iter()
@@ -384,22 +495,237 @@ fn prove_typed_buffer_candidate(
         })
         .map(|block| block.id)
         .collect::<BTreeSet<_>>();
-    let hoist_preheader = loops
+    let hoist_loop = loops
         .iter()
         .filter(|info| {
             info.body.contains(&source_block)
                 && used_blocks.iter().all(|block| info.body.contains(block))
                 && info.preheader.is_some()
         })
-        .max_by_key(|info| info.body.len())
-        .and_then(|info| info.preheader);
+        .max_by_key(|info| info.body.len());
+    let hoist_preheader = hoist_loop.and_then(|info| info.preheader);
+    if let Some(outer_info) = hoist_loop {
+        let outer_preheader = outer_info.preheader?;
+        if can_reach_target_without_passing_barrier(
+            cfg,
+            outer_info.header,
+            outer_preheader,
+            source_block,
+        ) {
+            return None;
+        }
+    }
+
+    let mut pushes = 0i64;
+    for (header, pushes_per_iter) in pushes_by_loop {
+        let loop_info = loops.iter().find(|info| info.header == header)?;
+        let loop_preheader = loop_info.preheader?;
+        if can_reach_target_without_passing_barrier(
+            cfg,
+            loop_info.header,
+            loop_preheader,
+            source_block,
+        ) {
+            return None;
+        }
+        let trips = prove_exact_loop_trip_upper_bound(func, loop_info, induction)?;
+        let loop_pushes = trips.checked_mul(pushes_per_iter)?;
+        pushes = pushes.checked_add(loop_pushes)?;
+    }
+    if pushes == 0 || pushes > capacity || !saw_load {
+        return None;
+    }
+
     Some(TypedI64Proof {
         source,
         source_block,
         aliases,
         hoist_preheader,
-        kind: kind?,
+        kind: buffer_kind,
     })
+}
+
+fn stmt_strictly_dominates(
+    dom: &DominatorTree,
+    def_site: (BlockId, usize),
+    use_site: (BlockId, usize),
+) -> bool {
+    if def_site.0 == use_site.0 {
+        def_site.1 < use_site.1
+    } else {
+        dom.dominates(def_site.0, use_site.0)
+    }
+}
+
+fn can_reach_target_without_passing_barrier(
+    cfg: &ControlFlowInfo,
+    from: BlockId,
+    target: BlockId,
+    barrier: BlockId,
+) -> bool {
+    if target == barrier {
+        return false;
+    }
+    let mut visited = BTreeSet::new();
+    let mut worklist = Vec::new();
+    for &succ in cfg.successors(from) {
+        if succ == barrier {
+            continue;
+        }
+        if succ == target {
+            return true;
+        }
+        if visited.insert(succ) {
+            worklist.push(succ);
+        }
+    }
+    while let Some(block) = worklist.pop() {
+        for &succ in cfg.successors(block) {
+            if succ == barrier {
+                continue;
+            }
+            if succ == target {
+                return true;
+            }
+            if visited.insert(succ) {
+                worklist.push(succ);
+            }
+        }
+    }
+    false
+}
+
+fn load_dst_compatible_with_buffer_ty(
+    func: &MirFunction,
+    dst: LocalId,
+    new_ty: TyKind,
+    aliases: &BTreeSet<LocalId>,
+    retyped_dsts: &BTreeSet<LocalId>,
+) -> bool {
+    if local_ty(func, dst) == Some(new_ty) {
+        return true;
+    }
+    if (dst as usize) < func.sig.params.len() {
+        return false;
+    }
+
+    let post_ty = |op: &MirOperand| -> Option<TyKind> {
+        match op {
+            MirOperand::Local(id) if retyped_dsts.contains(id) => Some(new_ty),
+            _ => operand_ty(func, op),
+        }
+    };
+
+    for block in &func.blocks {
+        for stmt in &block.stmts {
+            let MirStmt::Assign(stmt_dst, rvalue) = stmt;
+            if *stmt_dst == dst {
+                let is_rewritten_load = matches!(
+                    rvalue,
+                    MirRValue::RuntimeCall { func: callee, args, .. }
+                        if callee == "talqor_intrinsic_list_get_data_fused_i64"
+                            && args
+                                .first()
+                                .and_then(local_operand)
+                                .is_some_and(|local| aliases.contains(&local))
+                );
+                if !is_rewritten_load {
+                    return false;
+                }
+            }
+            if !rvalue_uses_local(rvalue, dst) {
+                continue;
+            }
+            let use_compatible = match rvalue {
+                MirRValue::Use(MirOperand::Local(src)) if *src == dst => {
+                    let target_ty = if retyped_dsts.contains(stmt_dst) {
+                        Some(new_ty)
+                    } else {
+                        local_ty(func, *stmt_dst)
+                    };
+                    target_ty == Some(new_ty)
+                }
+                MirRValue::PrintInt(_) | MirRValue::StrFromInt(_) | MirRValue::PowInt(_, _) => {
+                    new_ty == TyKind::Int64
+                }
+                MirRValue::PrintFloat(_)
+                | MirRValue::StrFromFloat(_)
+                | MirRValue::PowFloat(_, _) => new_ty == TyKind::Float64,
+                MirRValue::PrintBool(_) => new_ty == TyKind::Bool,
+                MirRValue::UnaryOp(op, _, res_ty) => match op {
+                    UnaryOp::Not => new_ty == TyKind::Bool && *res_ty == TyKind::Bool,
+                    UnaryOp::Neg => {
+                        *res_ty == new_ty && matches!(new_ty, TyKind::Int64 | TyKind::Float64)
+                    }
+                    _ => new_ty == TyKind::Int64 && *res_ty == TyKind::Int64,
+                },
+                MirRValue::BinaryOp(op, left, right, res_ty) => {
+                    post_ty(left) == Some(new_ty)
+                        && post_ty(right) == Some(new_ty)
+                        && match op {
+                            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
+                                *res_ty == new_ty
+                                    && matches!(new_ty, TyKind::Int64 | TyKind::Float64)
+                            }
+                            BinaryOp::Mod => new_ty == TyKind::Int64 && *res_ty == TyKind::Int64,
+                            BinaryOp::Eq | BinaryOp::Ne | BinaryOp::StrictEq => {
+                                *res_ty == TyKind::Bool
+                            }
+                            BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+                                *res_ty == TyKind::Bool
+                                    && matches!(new_ty, TyKind::Int64 | TyKind::Float64)
+                            }
+                            BinaryOp::And | BinaryOp::Or => {
+                                new_ty == TyKind::Bool && *res_ty == TyKind::Bool
+                            }
+                            _ => false,
+                        }
+                }
+                MirRValue::RuntimeCall {
+                    args, arg_types, ..
+                } => {
+                    args.len() == arg_types.len()
+                        && args
+                            .iter()
+                            .zip(arg_types.iter())
+                            .all(|(arg, expected)| !operand_uses_local(arg, dst) || *expected == new_ty)
+                }
+                MirRValue::ClosureCall {
+                    closure,
+                    args,
+                    arg_types,
+                    ..
+                } => {
+                    !operand_uses_local(closure, dst)
+                        && args.len() == arg_types.len()
+                        && args
+                            .iter()
+                            .zip(arg_types.iter())
+                            .all(|(arg, expected)| !operand_uses_local(arg, dst) || *expected == new_ty)
+                }
+                _ => false,
+            };
+            if !use_compatible {
+                return false;
+            }
+        }
+        if let Some(term) = &block.terminator {
+            match term {
+                MirTerminator::Return(op) if operand_uses_local(op, dst) => {
+                    if func.sig.return_ty != new_ty {
+                        return false;
+                    }
+                }
+                MirTerminator::Branch { cond: op, .. } if operand_uses_local(op, dst) => {
+                    if new_ty != TyKind::Bool {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    true
 }
 
 fn list_aliases(func: &MirFunction, source: LocalId) -> BTreeSet<LocalId> {
@@ -409,8 +735,9 @@ fn list_aliases(func: &MirFunction, source: LocalId) -> BTreeSet<LocalId> {
         for block in &func.blocks {
             for stmt in &block.stmts {
                 if let MirStmt::Assign(dst, MirRValue::Use(MirOperand::Local(src))) = stmt {
-                    if aliases.contains(src) {
+                    if aliases.contains(src) || aliases.contains(dst) {
                         aliases.insert(*dst);
+                        aliases.insert(*src);
                     }
                 }
             }
@@ -421,43 +748,16 @@ fn list_aliases(func: &MirFunction, source: LocalId) -> BTreeSet<LocalId> {
     }
 }
 
-fn list_capacity(func: &MirFunction, source: LocalId) -> Option<i64> {
-    func.blocks
-        .iter()
-        .flat_map(|b| &b.stmts)
-        .find_map(|stmt| match stmt {
-            MirStmt::Assign(dst, MirRValue::RuntimeCall { func, args, .. })
-                if *dst == source && func == "talqor_list_with_capacity" =>
-            {
-                args.first().and_then(const_int_operand)
-            }
-            _ => None,
-        })
+fn local_ty(func: &MirFunction, local: LocalId) -> Option<TyKind> {
+    func.locals.get(local as usize).map(|info| info.ty)
 }
 
-#[derive(Debug, Default)]
-pub struct BorrowedSliceLoopPass;
-
-impl MirPass for BorrowedSliceLoopPass {
-    fn name(&self) -> &'static str {
-        "borrowed-slice-loop-v15"
-    }
-
-    fn run(&self, module: &mut MirModule, ctx: &mut PassContext) -> PassResult {
-        if ctx.opt_level != OptLevel::O2 || !ctx.enable_bounds {
-            return PassResult::unchanged();
-        }
-
-        let mut changed = false;
-        for func in &mut module.functions {
-            changed |= insert_borrowed_slice_markers(func);
-        }
-
-        if changed {
-            PassResult::changed()
-        } else {
-            PassResult::unchanged()
-        }
+fn operand_ty(func: &MirFunction, operand: &MirOperand) -> Option<TyKind> {
+    match operand {
+        MirOperand::Local(local) => local_ty(func, *local),
+        MirOperand::ConstInt(_) => Some(TyKind::Int64),
+        MirOperand::ConstFloat(_) => Some(TyKind::Float64),
+        MirOperand::ConstBool(_) => Some(TyKind::Bool),
     }
 }
 
@@ -492,37 +792,79 @@ fn rewrite_reserved_pushes(func: &mut MirFunction) -> bool {
     let dom = DominatorTree::compute(func, &cfg);
     let loops = analyze_loops(func, &cfg, &dom);
     let induction = analyze_induction_variables(func, &loops);
+    let escape = analyze_escape_v2(func);
     let mut changed = false;
 
     for loop_info in &loops {
-        let trip_count = estimate_loop_trip_count(func, loop_info, &induction);
-        let mut lists = BTreeSet::new();
+        let Some(trips_hint) = estimate_reservation_capacity_hint(func, loop_info, &induction)
+        else {
+            continue;
+        };
+        let mut candidate_sources = BTreeMap::<LocalId, BlockId>::new();
         for block_id in &loop_info.body {
+            if block_in_nested_inner_loop(*block_id, loop_info, &loops) {
+                continue;
+            }
             for stmt in &func.blocks[*block_id as usize].stmts {
                 if let Some(list) = append_target(stmt) {
-                    lists.insert(list);
+                    if let Some((source, source_block)) = list_source_local(func, list) {
+                        candidate_sources.entry(source).or_insert(source_block);
+                    }
                 }
             }
         }
 
-        if lists.is_empty() {
+        if candidate_sources.is_empty() {
             continue;
         }
 
-        let mut reserved_lists = BTreeSet::new();
-        for list in lists {
-            if let Some(trips) = trip_count {
-                if reserve_list_capacity_for_local(func, loop_info, list, trips) {
-                    reserved_lists.insert(list);
-                }
+        let mut reserved_aliases = BTreeSet::new();
+        for (source, source_block) in candidate_sources {
+            if loop_info.body.contains(&source_block)
+                || !dom.dominates(source_block, loop_info.header)
+            {
+                continue;
+            }
+            let aliases = list_aliases(func, source);
+            if !aliases_single_source_from(func, source, source_block, &aliases) {
+                continue;
+            }
+            if aliases
+                .iter()
+                .any(|alias| local_defined_in_blocks(func, *alias, &loop_info.body))
+            {
+                continue;
+            }
+            let Some(pushes_per_iter) =
+                validate_loop_list_pushes(func, loop_info, &loops, &aliases, &escape)
+            else {
+                continue;
+            };
+            if !loop_has_shape_valid_append_for_aliases(func, loop_info, &aliases) {
+                continue;
+            }
+            let desired_capacity = trips_hint
+                .saturating_mul(pushes_per_iter)
+                .clamp(0, 1_000_000);
+            if let Some(capacity_updated) =
+                reserve_list_capacity_for_source(func, source, source_block, desired_capacity)
+            {
+                changed |= capacity_updated;
+                reserved_aliases.extend(aliases);
             }
         }
 
+        if reserved_aliases.is_empty() {
+            continue;
+        }
+
         for block_id in &loop_info.body {
+            let mut shapes = initial_shape_analysis(func);
             for stmt in &mut func.blocks[*block_id as usize].stmts {
-                if rewrite_append_stmt(stmt, &reserved_lists) {
+                if rewrite_append_stmt(stmt, &reserved_aliases, &shapes) {
                     changed = true;
                 }
+                apply_shape_statement(&mut shapes, stmt);
             }
         }
     }
@@ -530,20 +872,205 @@ fn rewrite_reserved_pushes(func: &mut MirFunction) -> bool {
     changed
 }
 
+fn block_in_nested_inner_loop(block_id: BlockId, outer: &LoopInfo, loops: &[LoopInfo]) -> bool {
+    loops.iter().any(|inner| {
+        inner.header != outer.header
+            && outer.body.contains(&inner.header)
+            && inner.body.contains(&block_id)
+    })
+}
+
+fn aliases_single_source_from(
+    func: &MirFunction,
+    source: LocalId,
+    source_block: BlockId,
+    aliases: &BTreeSet<LocalId>,
+) -> bool {
+    if aliases
+        .iter()
+        .any(|alias| (*alias as usize) < func.sig.params.len())
+    {
+        return false;
+    }
+    let mut source_constructors = 0usize;
+    for block in &func.blocks {
+        for stmt in &block.stmts {
+            let MirStmt::Assign(dst, rvalue) = stmt;
+            if !aliases.contains(dst) {
+                continue;
+            }
+            match rvalue {
+                MirRValue::Use(MirOperand::Local(src)) if aliases.contains(src) => {}
+                MirRValue::RuntimeCall { func: callee, .. }
+                    if *dst == source
+                        && block.id == source_block
+                        && callee == "talqor_list_with_capacity" =>
+                {
+                    source_constructors += 1;
+                }
+                _ => return false,
+            }
+        }
+    }
+    source_constructors == 1
+}
+
+fn escapes_during_execution(escape: &EscapeAnalysis, local: LocalId) -> bool {
+    let root = escape.canonical_local(local);
+    escape.reasons.get(&root).is_some_and(|reasons| {
+        reasons
+            .iter()
+            .any(|reason| *reason != EscapeReason::Returned)
+    })
+}
+
+fn validate_loop_list_pushes(
+    func: &MirFunction,
+    loop_info: &LoopInfo,
+    loops: &[LoopInfo],
+    aliases: &BTreeSet<LocalId>,
+    escape: &EscapeAnalysis,
+) -> Option<i64> {
+    let list_escaped = aliases
+        .iter()
+        .any(|alias| escapes_during_execution(escape, *alias));
+    let mut pushes_per_iter = 0i64;
+    let mut saw_external_impure_call = false;
+
+    for block_id in &loop_info.body {
+        for stmt in &func.blocks[*block_id as usize].stmts {
+            let MirStmt::Assign(_, rvalue) = stmt;
+            let uses_alias = aliases
+                .iter()
+                .any(|alias| rvalue_uses_local(rvalue, *alias));
+            if uses_alias {
+                let MirRValue::RuntimeCall {
+                    func: callee, args, ..
+                } = rvalue
+                else {
+                    return None;
+                };
+                let first_is_alias = args
+                    .first()
+                    .and_then(local_operand)
+                    .is_some_and(|local| aliases.contains(&local));
+                let tail_uses_alias = args
+                    .iter()
+                    .skip(1)
+                    .any(|arg| aliases.iter().any(|alias| operand_uses_local(arg, *alias)));
+                if !first_is_alias || tail_uses_alias {
+                    return None;
+                }
+                match callee.as_str() {
+                    "talqor_append"
+                    | "talqor_list_push"
+                    | "talqor_intrinsic_list_push_reserved" => {
+                        if block_in_nested_inner_loop(*block_id, loop_info, loops) {
+                            return None;
+                        }
+                        pushes_per_iter = pushes_per_iter.checked_add(1)?;
+                    }
+                    "talqor_list_len"
+                    | "talqor_intrinsic_list_len_known"
+                    | "talqor_list_get_tag"
+                    | "talqor_list_get_data"
+                    | "talqor_list_get_data_f64"
+                    | "talqor_intrinsic_list_get_data_fused_i64"
+                    | "talqor_list_set"
+                    | "talqor_list_slice"
+                    | "talqor_arc_retain" => {}
+                    _ => return None,
+                }
+            } else {
+                match rvalue {
+                    MirRValue::Call { .. } | MirRValue::ClosureCall { .. } => {
+                        saw_external_impure_call = true;
+                    }
+                    MirRValue::RuntimeCall { func: callee, .. } => {
+                        if !matches!(
+                            classify_runtime_call(callee),
+                            RuntimeEffect::Pure
+                                | RuntimeEffect::ReadOnly
+                                | RuntimeEffect::AllocOnly
+                        ) && callee != "talqor_arc_retain"
+                        {
+                            saw_external_impure_call = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if list_escaped && saw_external_impure_call {
+        return None;
+    }
+    (pushes_per_iter > 0).then_some(pushes_per_iter)
+}
+
+fn loop_has_shape_valid_append_for_aliases(
+    func: &MirFunction,
+    loop_info: &LoopInfo,
+    aliases: &BTreeSet<LocalId>,
+) -> bool {
+    for block_id in &loop_info.body {
+        let mut shapes = initial_shape_analysis(func);
+        for stmt in &func.blocks[*block_id as usize].stmts {
+            if let MirStmt::Assign(_, MirRValue::RuntimeCall { func: callee, args, .. }) = stmt {
+                if matches!(
+                    callee.as_str(),
+                    "talqor_append"
+                        | "talqor_list_push"
+                        | "talqor_intrinsic_list_push_reserved"
+                ) && args.len() == 3
+                    && args
+                        .first()
+                        .and_then(local_operand)
+                        .is_some_and(|local| aliases.contains(&local))
+                    && operand_has_shape(&shapes, &args[0], TyKind::List)
+                {
+                    return true;
+                }
+            }
+            apply_shape_statement(&mut shapes, stmt);
+        }
+    }
+    false
+}
+
 fn rewrite_list_data_loads(func: &mut MirFunction) -> bool {
     let cfg = analyze_control_flow(func);
     let dom = DominatorTree::compute(func, &cfg);
     let loops = analyze_loops(func, &cfg, &dom);
+    let induction = analyze_induction_variables(func, &loops);
+    let escape = analyze_escape_v2(func);
     let mut changed = false;
 
     for loop_info in &loops {
-        let guards = list_guards_for_loop(func, loop_info);
-        if guards.is_empty() {
+        let Some(guard) = list_guard_for_loop(func, &cfg, &dom, loop_info, &induction, &escape)
+        else {
             continue;
-        }
+        };
         for block_id in &loop_info.body {
-            for stmt in &mut func.blocks[*block_id as usize].stmts {
-                let MirStmt::Assign(
+            if *block_id == loop_info.header || !dom.dominates(guard.then_block, *block_id) {
+                continue;
+            }
+            if guard.after_update_blocks.contains(block_id) && Some(*block_id) != guard.update_block
+            {
+                continue;
+            }
+            let mut shapes = initial_shape_analysis(func);
+            for (stmt_idx, stmt) in func.blocks[*block_id as usize].stmts.iter_mut().enumerate() {
+                if Some(*block_id) == guard.update_block
+                    && guard
+                        .update_stmt_idx
+                        .is_some_and(|update_idx| stmt_idx >= update_idx)
+                {
+                    apply_shape_statement(&mut shapes, stmt);
+                    continue;
+                }
+                if let MirStmt::Assign(
                     _,
                     MirRValue::RuntimeCall {
                         func: callee,
@@ -552,89 +1079,30 @@ fn rewrite_list_data_loads(func: &mut MirFunction) -> bool {
                         ret_ty,
                     },
                 ) = stmt
-                else {
-                    continue;
-                };
-                if callee != "talqor_list_get_data" {
-                    continue;
-                }
-                let Some(list) = args.first().and_then(local_operand) else {
-                    continue;
-                };
-                let Some(index) = args.get(1).and_then(local_operand) else {
-                    continue;
-                };
-                if !guards.contains(&(list, index)) {
-                    continue;
-                }
-                let intrinsic = MirRuntimeIntrinsic::ListGetDataFusedI64;
-                *callee = intrinsic.runtime_name().to_string();
-                *arg_types = intrinsic.arg_types().to_vec();
-                *ret_ty = intrinsic.ret_ty();
-                changed = true;
-            }
-        }
-    }
-
-    changed
-}
-
-fn insert_borrowed_slice_markers(func: &mut MirFunction) -> bool {
-    let cfg = analyze_control_flow(func);
-    let dom = DominatorTree::compute(func, &cfg);
-    let loops = analyze_loops(func, &cfg, &dom);
-    let mut changed = false;
-
-    for loop_info in &loops {
-        let Some(preheader) = loop_info.preheader else {
-            continue;
-        };
-        let mut vector_borrows = BTreeSet::new();
-        let mut list_borrows = BTreeSet::new();
-
-        for block_id in &loop_info.body {
-            for stmt in &func.blocks[*block_id as usize].stmts {
-                let MirStmt::Assign(_, MirRValue::RuntimeCall { func, args, .. }) = stmt else {
-                    continue;
-                };
-                match func.as_str() {
-                    "talqor_intrinsic_vector_get_unchecked_guarded"
-                    | "talqor_intrinsic_vector_load_unchecked" => {
-                        if let Some(vector) = args.first().and_then(local_operand) {
-                            vector_borrows.insert(vector);
+                {
+                    if callee == "talqor_list_get_data" && args.len() == 2 {
+                        let list_ok = args
+                            .first()
+                            .and_then(local_operand)
+                            .is_some_and(|list| guard.aliases.contains(&list));
+                        let index_ok = args
+                            .get(1)
+                            .and_then(local_operand)
+                            .is_some_and(|idx| idx == guard.index);
+                        if list_ok
+                            && index_ok
+                            && operand_has_shape(&shapes, &args[0], TyKind::List)
+                        {
+                            let intrinsic = MirRuntimeIntrinsic::ListGetDataFusedI64;
+                            *callee = intrinsic.runtime_name().to_string();
+                            *arg_types = intrinsic.arg_types().to_vec();
+                            *ret_ty = intrinsic.ret_ty();
+                            changed = true;
                         }
                     }
-                    "talqor_intrinsic_list_get_data_fused_i64" => {
-                        if let Some(list) = args.first().and_then(local_operand) {
-                            list_borrows.insert(list);
-                        }
-                    }
-                    _ => {}
                 }
+                apply_shape_statement(&mut shapes, stmt);
             }
-        }
-
-        for vector in vector_borrows {
-            if local_defined_in_blocks(func, vector, &loop_info.body) {
-                continue;
-            }
-            changed |= insert_marker_if_missing(
-                func,
-                preheader,
-                vector,
-                MirRuntimeIntrinsic::VectorBorrowedSliceHit,
-            );
-        }
-        for list in list_borrows {
-            if local_defined_in_blocks(func, list, &loop_info.body) {
-                continue;
-            }
-            changed |= insert_marker_if_missing(
-                func,
-                preheader,
-                list,
-                MirRuntimeIntrinsic::ListBorrowedSliceHit,
-            );
         }
     }
 
@@ -654,7 +1122,11 @@ fn append_target(stmt: &MirStmt) -> Option<LocalId> {
     args.first().and_then(local_operand)
 }
 
-fn rewrite_append_stmt(stmt: &mut MirStmt, reserved_lists: &BTreeSet<LocalId>) -> bool {
+fn rewrite_append_stmt(
+    stmt: &mut MirStmt,
+    reserved_lists: &BTreeSet<LocalId>,
+    shapes: &ShapeAnalysis,
+) -> bool {
     let MirStmt::Assign(
         _,
         MirRValue::RuntimeCall {
@@ -668,10 +1140,13 @@ fn rewrite_append_stmt(stmt: &mut MirStmt, reserved_lists: &BTreeSet<LocalId>) -
     else {
         return false;
     };
+    if args.len() != 3 {
+        return false;
+    }
     let Some(list) = args.first().and_then(local_operand) else {
         return false;
     };
-    if !reserved_lists.contains(&list) {
+    if !reserved_lists.contains(&list) || !operand_has_shape(shapes, &args[0], TyKind::List) {
         return false;
     }
     if matches!(func.as_str(), "talqor_append" | "talqor_list_push") {
@@ -685,42 +1160,35 @@ fn rewrite_append_stmt(stmt: &mut MirStmt, reserved_lists: &BTreeSet<LocalId>) -
     }
 }
 
-fn reserve_list_capacity_for_local(
+fn reserve_list_capacity_for_source(
     func: &mut MirFunction,
-    loop_info: &LoopInfo,
-    list: LocalId,
+    source: LocalId,
+    source_block: BlockId,
     capacity: i64,
-) -> bool {
-    let Some((source, source_block)) = list_source_local(func, list) else {
-        return false;
-    };
-    if loop_info.body.contains(&source_block) {
-        return false;
-    }
-    for block in &mut func.blocks {
-        for stmt in &mut block.stmts {
-            let MirStmt::Assign(
-                dst,
-                MirRValue::RuntimeCall {
-                    func: callee, args, ..
-                },
-            ) = stmt
-            else {
-                continue;
-            };
-            if *dst != source || callee != "talqor_list_with_capacity" {
-                continue;
-            }
-            let Some(MirOperand::ConstInt(existing)) = args.first_mut() else {
-                continue;
-            };
-            if *existing < capacity {
-                *existing = capacity;
-            }
-            return true;
+) -> Option<bool> {
+    for stmt in &mut func.blocks[source_block as usize].stmts {
+        let MirStmt::Assign(
+            dst,
+            MirRValue::RuntimeCall {
+                func: callee, args, ..
+            },
+        ) = stmt
+        else {
+            continue;
+        };
+        if *dst != source || callee != "talqor_list_with_capacity" {
+            continue;
         }
+        let Some(MirOperand::ConstInt(existing)) = args.first_mut() else {
+            continue;
+        };
+        if *existing < capacity {
+            *existing = capacity;
+            return Some(true);
+        }
+        return Some(false);
     }
-    false
+    None
 }
 
 fn fuse_list_pipelines(func: &mut MirFunction) -> bool {
@@ -1089,9 +1557,7 @@ fn list_has_only_pipeline_uses(
                 continue;
             }
             let allowed_consumer = match func.as_str() {
-                "talqor_intrinsic_list_len_known" | "talqor_intrinsic_list_borrowed_slice_hit" => {
-                    block.id == consumer.preheader
-                }
+                "talqor_intrinsic_list_len_known" => block.id == consumer.preheader,
                 "talqor_intrinsic_list_get_data_fused_i64" | "talqor_list_get_tag" => {
                     block.id == consumer.body
                 }
@@ -1253,287 +1719,600 @@ fn list_source_local(func: &MirFunction, list: LocalId) -> Option<(LocalId, Bloc
     }
 }
 
-fn estimate_loop_trip_count(
+fn prove_exact_loop_trip_upper_bound(
     func: &MirFunction,
     loop_info: &LoopInfo,
     induction: &[super::analysis::InductionVariableInfo],
 ) -> Option<i64> {
-    let info = induction
-        .iter()
-        .find(|info| info.loop_header == loop_info.header && info.ty == TyKind::Int64);
-    let Some(info) = info else {
-        return estimate_named_trip_count(func, loop_info);
-    };
-    let Some(preheader) = loop_info.preheader else {
-        return None;
-    };
-    let Some(start) = assigned_const_int_in_block(func, preheader, info.local) else {
-        return estimate_named_trip_count(func, loop_info);
-    };
-    let Some(step) = const_int_operand(&info.step) else {
-        return estimate_named_trip_count(func, loop_info);
-    };
-    if step == 0 {
-        return None;
-    }
-    let Some(stop) = stop_bound_for_induction(func, loop_info, info.local) else {
-        return estimate_named_trip_count(func, loop_info);
-    };
-    let trips = match info.update_op {
-        InductionUpdateOp::Add if step > 0 => {
-            if start >= stop {
-                0
-            } else {
-                (stop - start + step - 1) / step
-            }
-        }
-        InductionUpdateOp::Add if step < 0 => {
-            if start <= stop {
-                0
-            } else {
-                (start - stop + (-step) - 1) / (-step)
-            }
-        }
-        InductionUpdateOp::Sub if step > 0 => {
-            if start <= stop {
-                0
-            } else {
-                (start - stop + step - 1) / step
-            }
-        }
-        _ => return None,
-    };
-    Some(trips.clamp(0, 1_000_000))
-}
-
-fn estimate_named_trip_count(func: &MirFunction, loop_info: &LoopInfo) -> Option<i64> {
     let preheader = loop_info.preheader?;
-    for local in &func.locals {
-        let Some(stem) = local.name.strip_suffix("_index") else {
-            continue;
-        };
-        let Some(stop_local) = func
-            .locals
-            .iter()
-            .find(|candidate| candidate.name == format!("{stem}_stop"))
-            .map(|candidate| candidate.id)
-        else {
-            continue;
-        };
-        let Some(step_local) = func
-            .locals
-            .iter()
-            .find(|candidate| candidate.name == format!("{stem}_step"))
-            .map(|candidate| candidate.id)
-        else {
-            continue;
-        };
-        let Some(start) = assigned_const_int_in_block(func, preheader, local.id) else {
-            continue;
-        };
-        let Some(stop) = assigned_const_int_in_block(func, preheader, stop_local) else {
-            continue;
-        };
-        let Some(step) = assigned_const_int_in_block(func, preheader, step_local) else {
-            continue;
-        };
-        if step > 0 {
-            return Some(if start >= stop {
-                0
-            } else {
-                ((stop - start + step - 1) / step).clamp(0, 1_000_000)
-            });
-        }
-        if step < 0 {
-            let width = -step;
-            return Some(if start <= stop {
-                0
-            } else {
-                ((start - stop + width - 1) / width).clamp(0, 1_000_000)
-            });
-        }
+    let header = &func.blocks[loop_info.header as usize];
+    let MirTerminator::Branch {
+        cond,
+        then_block,
+        else_block,
+    } = header.terminator.as_ref()?
+    else {
+        return None;
+    };
+    if !loop_info.body.contains(then_block) || loop_info.body.contains(else_block) {
+        return None;
     }
-    None
+    let cond_local = local_operand(cond)?;
+    let (cond_stmt_idx, MirRValue::BinaryOp(cmp_op, left, right, TyKind::Bool)) =
+        last_defining_rvalue_in_block(header, cond_local)?
+    else {
+        return None;
+    };
+    if !matches!(cmp_op, BinaryOp::Lt | BinaryOp::Gt) {
+        return None;
+    }
+
+    let cfg = analyze_control_flow(func);
+    let dom = DominatorTree::compute(func, &cfg);
+
+    if let Some(info) = induction.iter().find(|info| {
+        info.loop_header == loop_info.header
+            && info.ty == TyKind::Int64
+            && (Some(info.local) == local_operand(left)
+                || Some(info.local) == local_operand(right))
+    }) {
+        if header
+            .stmts
+            .iter()
+            .any(|stmt| matches!(stmt, MirStmt::Assign(dst, _) if *dst == info.local))
+        {
+            return None;
+        }
+        if loop_info.latches.is_empty()
+            || info.update_block == loop_info.header
+            || !loop_info
+                .latches
+                .iter()
+                .all(|latch| dom.dominates(info.update_block, *latch))
+            || blocks_reachable_after_update(&cfg, loop_info, info.update_block)
+                .contains(&info.update_block)
+        {
+            return None;
+        }
+
+        let (expects_positive_step, stop_operand) = if local_operand(left) == Some(info.local) {
+            (*cmp_op == BinaryOp::Lt, right)
+        } else {
+            (*cmp_op == BinaryOp::Gt, left)
+        };
+
+        let start = unique_assigned_const_int_in_block(func, preheader, info.local)?;
+        let raw_step = resolve_loop_invariant_const_int(
+            func,
+            &dom,
+            loop_info,
+            preheader,
+            &info.step,
+            cond_stmt_idx,
+        )?;
+        let signed_step = match info.update_op {
+            InductionUpdateOp::Add => i128::from(raw_step),
+            InductionUpdateOp::Sub => -i128::from(raw_step),
+        };
+        if signed_step == 0 || (signed_step > 0) != expects_positive_step {
+            return None;
+        }
+        let stop = resolve_loop_invariant_const_int(
+            func,
+            &dom,
+            loop_info,
+            preheader,
+            stop_operand,
+            cond_stmt_idx,
+        )?;
+        return exact_strided_trip_count(start, stop, signed_step);
+    }
+
+    estimate_named_trip_count(
+        func,
+        &cfg,
+        loop_info,
+        &dom,
+        *cmp_op,
+        left,
+        right,
+        cond_stmt_idx,
+    )
 }
 
-fn stop_bound_for_induction(
+fn estimate_reservation_capacity_hint(
     func: &MirFunction,
     loop_info: &LoopInfo,
-    index: LocalId,
+    induction: &[super::analysis::InductionVariableInfo],
 ) -> Option<i64> {
-    let header = &func.blocks[loop_info.header as usize];
-    let MirTerminator::Branch { cond, .. } = header.terminator.as_ref()? else {
-        return fallback_stop_bound_by_name(func, loop_info.preheader?, index);
-    };
-    let cond_local = local_operand(cond)?;
-    if let Some(MirRValue::BinaryOp(BinaryOp::Lt | BinaryOp::Gt, left, right, TyKind::Bool)) =
-        defining_rvalue_in_block(header, cond_local)
-    {
-        if local_operand(left) == Some(index) {
-            return const_int_operand(right).or_else(|| {
-                local_operand(right).and_then(|local| assigned_const_int(func, local))
-            });
-        }
-        if local_operand(right) == Some(index) {
-            return const_int_operand(left)
-                .or_else(|| local_operand(left).and_then(|local| assigned_const_int(func, local)));
-        }
-    }
-    fallback_stop_bound_by_name(func, loop_info.preheader?, index)
+    prove_exact_loop_trip_upper_bound(func, loop_info, induction)
+        .map(|trips| trips.clamp(0, 1_000_000))
 }
 
-fn fallback_stop_bound_by_name(
+fn exact_strided_trip_count(start: i64, stop: i64, signed_step: i128) -> Option<i64> {
+    if signed_step > 0 {
+        if start >= stop {
+            return Some(0);
+        }
+        let step128 = signed_step;
+        let dist = i128::from(stop) - i128::from(start);
+        let trips = (dist + step128 - 1) / step128;
+        let final_index = i128::from(start).checked_add(trips.checked_mul(step128)?)?;
+        let _ = i64::try_from(final_index).ok()?;
+        i64::try_from(trips).ok()
+    } else if signed_step < 0 {
+        if start <= stop {
+            return Some(0);
+        }
+        let step128 = -signed_step;
+        let dist = i128::from(start) - i128::from(stop);
+        let trips = (dist + step128 - 1) / step128;
+        let final_index = i128::from(start).checked_sub(trips.checked_mul(step128)?)?;
+        let _ = i64::try_from(final_index).ok()?;
+        i64::try_from(trips).ok()
+    } else {
+        None
+    }
+}
+
+fn estimate_named_trip_count(
     func: &MirFunction,
-    preheader: BlockId,
-    index: LocalId,
+    cfg: &ControlFlowInfo,
+    loop_info: &LoopInfo,
+    dom: &DominatorTree,
+    cmp_op: BinaryOp,
+    left: &MirOperand,
+    right: &MirOperand,
+    cond_stmt_idx: usize,
 ) -> Option<i64> {
-    let name = func.locals.get(index as usize)?.name.as_str();
-    let stem = name.strip_suffix("_index")?;
+    let preheader = loop_info.preheader?;
+    let header = &func.blocks[loop_info.header as usize];
+    let (index_id, expects_positive_step, stop_operand) =
+        if let Some(id) = local_operand(left).filter(|id| {
+            func.locals
+                .get(*id as usize)
+                .is_some_and(|local| local.name.ends_with("_index"))
+        }) {
+            (id, cmp_op == BinaryOp::Lt, right)
+        } else if let Some(id) = local_operand(right).filter(|id| {
+            func.locals
+                .get(*id as usize)
+                .is_some_and(|local| local.name.ends_with("_index"))
+        }) {
+            (id, cmp_op == BinaryOp::Gt, left)
+        } else {
+            return None;
+        };
+
+    if header
+        .stmts
+        .iter()
+        .any(|stmt| matches!(stmt, MirStmt::Assign(dst, _) if *dst == index_id))
+    {
+        return None;
+    }
+
+    let stem = func.locals.get(index_id as usize)?.name.strip_suffix("_index")?;
     let stop_local = func
         .locals
         .iter()
-        .find(|local| local.name == format!("{stem}_stop"))?
-        .id;
-    assigned_const_int_in_block(func, preheader, stop_local)
-        .or_else(|| assigned_const_int(func, stop_local))
+        .find(|candidate| candidate.name == format!("{stem}_stop"))
+        .map(|candidate| candidate.id)?;
+    let step_local = func
+        .locals
+        .iter()
+        .find(|candidate| candidate.name == format!("{stem}_step"))
+        .map(|candidate| candidate.id)?;
+
+    if local_defined_in_blocks(func, stop_local, &loop_info.body)
+        || local_defined_in_blocks(func, step_local, &loop_info.body)
+    {
+        return None;
+    }
+
+    let start = unique_assigned_const_int_in_block(func, preheader, index_id)?;
+    let step = unique_assigned_const_int_in_block(func, preheader, step_local)?;
+    if step == 0 || (step > 0) != expects_positive_step {
+        return None;
+    }
+
+    let stop = match stop_operand {
+        MirOperand::Local(local) if *local == stop_local => {
+            unique_assigned_const_int_in_block(func, preheader, stop_local)?
+        }
+        _ => resolve_loop_invariant_const_int(
+            func,
+            dom,
+            loop_info,
+            preheader,
+            stop_operand,
+            cond_stmt_idx,
+        )?,
+    };
+
+    if !named_index_has_dominating_step_update(
+        func,
+        cfg,
+        loop_info,
+        dom,
+        index_id,
+        step_local,
+        step,
+    ) {
+        return None;
+    }
+
+    exact_strided_trip_count(start, stop, i128::from(step))
 }
 
-fn list_guards_for_loop(func: &MirFunction, loop_info: &LoopInfo) -> BTreeSet<(LocalId, LocalId)> {
-    let mut guards = BTreeSet::new();
-    let header = &func.blocks[loop_info.header as usize];
-    let Some(MirTerminator::Branch { cond, .. }) = header.terminator.as_ref() else {
-        return guards;
-    };
-    let Some(cond_local) = local_operand(cond) else {
-        return guards;
-    };
-    let Some(MirRValue::BinaryOp(BinaryOp::Lt, left, right, TyKind::Bool)) =
-        defining_rvalue_in_block(header, cond_local)
-    else {
-        return guards;
-    };
-    let Some(index) = local_operand(left) else {
-        return guards;
-    };
-    let Some(len_local) = local_operand(right) else {
-        return guards;
-    };
-    let Some(list) = length_local_source(func, len_local, loop_info, TyKind::List) else {
-        return guards;
-    };
-    if list_mutated_in_loop(func, loop_info, list) {
-        return guards;
+fn named_index_has_dominating_step_update(
+    func: &MirFunction,
+    cfg: &ControlFlowInfo,
+    loop_info: &LoopInfo,
+    dom: &DominatorTree,
+    index_id: LocalId,
+    step_local: LocalId,
+    step: i64,
+) -> bool {
+    if loop_info.latches.is_empty() {
+        return false;
     }
-    guards.insert((list, index));
-    guards
+    let mut defs = Vec::new();
+    for block_id in &loop_info.body {
+        for (stmt_idx, stmt) in func.blocks[*block_id as usize].stmts.iter().enumerate() {
+            let MirStmt::Assign(dst, _) = stmt;
+            if *dst == index_id {
+                defs.push((*block_id, stmt_idx));
+            }
+        }
+    }
+    let [(update_block, update_idx)] = defs.as_slice() else {
+        return false;
+    };
+    if *update_block == loop_info.header
+        || !loop_info
+            .latches
+            .iter()
+            .all(|latch| dom.dominates(*update_block, *latch))
+        || blocks_reachable_after_update(cfg, loop_info, *update_block).contains(update_block)
+    {
+        return false;
+    }
+    let block = &func.blocks[*update_block as usize];
+    let MirStmt::Assign(_, rvalue) = &block.stmts[*update_idx];
+    let matches_add = |rv: &MirRValue| -> bool {
+        matches!(
+            rv,
+            MirRValue::BinaryOp(BinaryOp::Add, lhs, rhs, TyKind::Int64)
+                if (*lhs == MirOperand::Local(index_id)
+                    && (*rhs == MirOperand::Local(step_local) || *rhs == MirOperand::ConstInt(step)))
+                || (*rhs == MirOperand::Local(index_id)
+                    && (*lhs == MirOperand::Local(step_local) || *lhs == MirOperand::ConstInt(step)))
+        )
+    };
+    if matches_add(rvalue) {
+        return true;
+    }
+    if let MirRValue::Use(MirOperand::Local(temp)) = rvalue {
+        let temp_defs = block.stmts[..*update_idx]
+            .iter()
+            .filter_map(|stmt| match stmt {
+                MirStmt::Assign(dst, rv) if *dst == *temp => Some(rv),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        return matches!(temp_defs.as_slice(), [only] if matches_add(only));
+    }
+    false
+}
+
+fn resolve_loop_invariant_const_int(
+    func: &MirFunction,
+    dom: &DominatorTree,
+    loop_info: &LoopInfo,
+    preheader: BlockId,
+    operand: &MirOperand,
+    cond_stmt_idx: usize,
+) -> Option<i64> {
+    match operand {
+        MirOperand::ConstInt(value) => Some(*value),
+        MirOperand::Local(local) => {
+            if local_defined_in_blocks(func, *local, &loop_info.body) {
+                return None;
+            }
+            if func.blocks[loop_info.header as usize].stmts[cond_stmt_idx..]
+                .iter()
+                .any(|stmt| matches!(stmt, MirStmt::Assign(dst, _) if *dst == *local))
+            {
+                return None;
+            }
+            unique_assigned_const_int_in_block(func, preheader, *local)
+                .or_else(|| unique_dominating_const_int(func, dom, loop_info, *local))
+        }
+        MirOperand::ConstFloat(_) | MirOperand::ConstBool(_) => None,
+    }
+}
+
+struct LoopListLoadGuard {
+    aliases: BTreeSet<LocalId>,
+    index: LocalId,
+    then_block: BlockId,
+    update_block: Option<BlockId>,
+    update_stmt_idx: Option<usize>,
+    after_update_blocks: BTreeSet<BlockId>,
+}
+
+fn list_guard_for_loop(
+    func: &MirFunction,
+    cfg: &ControlFlowInfo,
+    dom: &DominatorTree,
+    loop_info: &LoopInfo,
+    induction: &[super::analysis::InductionVariableInfo],
+    escape: &EscapeAnalysis,
+) -> Option<LoopListLoadGuard> {
+    let header = &func.blocks[loop_info.header as usize];
+    let MirTerminator::Branch {
+        cond,
+        then_block,
+        else_block,
+    } = header.terminator.as_ref()?
+    else {
+        return None;
+    };
+    if !loop_info.body.contains(then_block) || loop_info.body.contains(else_block) {
+        return None;
+    }
+    let cond_local = local_operand(cond)?;
+    let (cond_stmt_idx, MirRValue::BinaryOp(BinaryOp::Lt, left, right, TyKind::Bool)) =
+        last_defining_rvalue_in_block(header, cond_local)?
+    else {
+        return None;
+    };
+    let index = local_operand(left)?;
+    if header
+        .stmts
+        .iter()
+        .any(|stmt| matches!(stmt, MirStmt::Assign(dst, _) if *dst == index))
+    {
+        return None;
+    }
+    let len_local = local_operand(right)?;
+    if header.stmts[cond_stmt_idx..]
+        .iter()
+        .any(|stmt| matches!(stmt, MirStmt::Assign(dst, _) if *dst == len_local))
+    {
+        return None;
+    }
+    let list = length_local_source(func, len_local, loop_info, cond_stmt_idx, TyKind::List)?;
+    let aliases = list_aliases(func, list);
+    if !list_aliases_stable_in_loop(func, loop_info, &aliases, escape) {
+        return None;
+    }
+
+    let mut index_defs = Vec::new();
+    for block_id in &loop_info.body {
+        for (stmt_idx, stmt) in func.blocks[*block_id as usize].stmts.iter().enumerate() {
+            let MirStmt::Assign(dst, _) = stmt;
+            if *dst == index {
+                index_defs.push((*block_id, stmt_idx));
+            }
+        }
+    }
+
+    let (update_block, update_stmt_idx, after_update_blocks) = match index_defs.as_slice() {
+        [] => (None, None, BTreeSet::new()),
+        [(upd_block, upd_idx)] => {
+            if let Some(ind) = induction
+                .iter()
+                .find(|info| info.loop_header == loop_info.header && info.local == index)
+            {
+                if ind.update_op != InductionUpdateOp::Add || ind.step != MirOperand::ConstInt(1) {
+                    return None;
+                }
+            }
+            if let Some(preheader) = loop_info.preheader {
+                if let Some(start) = unique_assigned_const_int_in_block(func, preheader, index) {
+                    if start < 0 {
+                        return None;
+                    }
+                }
+            }
+            let after = blocks_reachable_after_update(cfg, loop_info, *upd_block);
+            if after.contains(upd_block) {
+                return None;
+            }
+            (Some(*upd_block), Some(*upd_idx), after)
+        }
+        _ => return None,
+    };
+
+    let _ = dom;
+    Some(LoopListLoadGuard {
+        aliases,
+        index,
+        then_block: *then_block,
+        update_block,
+        update_stmt_idx,
+        after_update_blocks,
+    })
+}
+
+fn blocks_reachable_after_update(
+    cfg: &ControlFlowInfo,
+    loop_info: &LoopInfo,
+    update_block: BlockId,
+) -> BTreeSet<BlockId> {
+    let mut visited = BTreeSet::new();
+    let mut worklist = Vec::new();
+    for &succ in cfg.successors(update_block) {
+        if succ != loop_info.header && loop_info.body.contains(&succ) && visited.insert(succ) {
+            worklist.push(succ);
+        }
+    }
+    while let Some(block) = worklist.pop() {
+        for &succ in cfg.successors(block) {
+            if succ != loop_info.header && loop_info.body.contains(&succ) && visited.insert(succ) {
+                worklist.push(succ);
+            }
+        }
+    }
+    visited
+}
+
+fn list_aliases_stable_in_loop(
+    func: &MirFunction,
+    loop_info: &LoopInfo,
+    aliases: &BTreeSet<LocalId>,
+    escape: &EscapeAnalysis,
+) -> bool {
+    if aliases
+        .iter()
+        .any(|alias| local_defined_in_blocks(func, *alias, &loop_info.body))
+    {
+        return false;
+    }
+    let proven_fresh_local = aliases
+        .iter()
+        .all(|alias| (*alias as usize) >= func.sig.params.len())
+        && list_source_local_for_aliases(func, aliases).is_some()
+        && !aliases
+            .iter()
+            .any(|alias| escapes_during_execution(escape, *alias));
+    let mut saw_external_mutator = false;
+
+    for block_id in &loop_info.body {
+        for stmt in &func.blocks[*block_id as usize].stmts {
+            let MirStmt::Assign(_, rvalue) = stmt;
+            let uses_alias = aliases
+                .iter()
+                .any(|alias| rvalue_uses_local(rvalue, *alias));
+            if uses_alias {
+                let MirRValue::RuntimeCall {
+                    func: callee, args, ..
+                } = rvalue
+                else {
+                    return false;
+                };
+                let first_is_alias = args
+                    .first()
+                    .and_then(local_operand)
+                    .is_some_and(|local| aliases.contains(&local));
+                let tail_uses_alias = args
+                    .iter()
+                    .skip(1)
+                    .any(|arg| aliases.iter().any(|alias| operand_uses_local(arg, *alias)));
+                if !first_is_alias
+                    || tail_uses_alias
+                    || !matches!(
+                        callee.as_str(),
+                        "talqor_list_len"
+                            | "talqor_intrinsic_list_len_known"
+                            | "talqor_list_get_tag"
+                            | "talqor_list_get_data"
+                            | "talqor_list_get_data_f64"
+                            | "talqor_intrinsic_list_get_data_fused_i64"
+                            | "talqor_list_slice"
+                            | "talqor_iter_from_list"
+                            | "talqor_arc_retain"
+                    )
+                {
+                    return false;
+                }
+            } else {
+                match rvalue {
+                    MirRValue::Call { .. } | MirRValue::ClosureCall { .. } => {
+                        saw_external_mutator = true;
+                    }
+                    MirRValue::RuntimeCall { func: callee, .. } => {
+                        if !matches!(
+                            classify_runtime_call(callee),
+                            RuntimeEffect::Pure
+                                | RuntimeEffect::ReadOnly
+                                | RuntimeEffect::AllocOnly
+                        ) && callee != "talqor_arc_retain"
+                        {
+                            saw_external_mutator = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    proven_fresh_local || !saw_external_mutator
+}
+
+fn list_source_local_for_aliases(
+    func: &MirFunction,
+    aliases: &BTreeSet<LocalId>,
+) -> Option<(LocalId, BlockId)> {
+    let mut found = None;
+    for block in &func.blocks {
+        for stmt in &block.stmts {
+            let MirStmt::Assign(dst, rvalue) = stmt;
+            if !aliases.contains(dst) {
+                continue;
+            }
+            match rvalue {
+                MirRValue::Use(MirOperand::Local(src)) if aliases.contains(src) => {}
+                MirRValue::RuntimeCall { func: callee, .. }
+                    if matches!(
+                        callee.as_str(),
+                        "talqor_list_new" | "talqor_list_with_capacity" | "talqor_list_slice"
+                    ) =>
+                {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some((*dst, block.id));
+                }
+                _ => return None,
+            }
+        }
+    }
+    found
 }
 
 fn length_local_source(
     func: &MirFunction,
     len_local: LocalId,
     loop_info: &LoopInfo,
+    cond_stmt_idx: usize,
     ty: TyKind,
 ) -> Option<LocalId> {
-    for block_id in std::iter::once(loop_info.preheader?)
-        .chain(std::iter::once(loop_info.header))
-        .chain(loop_info.body.iter().copied())
-    {
-        for stmt in &func.blocks[block_id as usize].stmts {
-            let MirStmt::Assign(dst, MirRValue::RuntimeCall { func, args, .. }) = stmt else {
-                continue;
-            };
-            if *dst != len_local {
-                continue;
+    let mut defs = Vec::new();
+    for block in &func.blocks {
+        for (stmt_idx, stmt) in block.stmts.iter().enumerate() {
+            let MirStmt::Assign(dst, rvalue) = stmt;
+            if *dst == len_local {
+                defs.push((block.id, stmt_idx, rvalue));
             }
-            if ty == TyKind::List
-                && !matches!(
-                    func.as_str(),
-                    "talqor_list_len" | "talqor_intrinsic_list_len_known"
-                )
-            {
-                continue;
-            }
-            return args.first().and_then(local_operand);
         }
     }
-    None
-}
-
-fn insert_marker_if_missing(
-    func: &mut MirFunction,
-    preheader: BlockId,
-    container: LocalId,
-    intrinsic: MirRuntimeIntrinsic,
-) -> bool {
-    let canonical_container = canonical_local(func, container);
-    if func.blocks[preheader as usize].stmts.iter().any(|stmt| {
-        matches!(
-            stmt,
-            MirStmt::Assign(_, MirRValue::RuntimeCall { func: callee, args, .. })
-                if callee == intrinsic.runtime_name()
-                    && matches!(args.as_slice(), [MirOperand::Local(local)] if canonical_local(func, *local) == canonical_container)
+    let [(block_id, def_stmt_idx, rvalue)] = defs.as_slice() else {
+        return None;
+    };
+    let valid_block = (*block_id == loop_info.header && *def_stmt_idx < cond_stmt_idx)
+        || Some(*block_id) == loop_info.preheader;
+    if !valid_block {
+        return None;
+    }
+    let MirRValue::RuntimeCall {
+        func: callee, args, ..
+    } = rvalue
+    else {
+        return None;
+    };
+    if ty == TyKind::List
+        && !matches!(
+            callee.as_str(),
+            "talqor_list_len" | "talqor_intrinsic_list_len_known"
         )
-    }) {
-        return false;
+    {
+        return None;
     }
-
-    let local = add_local(func, "__borrowed_slice_hit", TyKind::Int64);
-    func.blocks[preheader as usize].stmts.push(MirStmt::Assign(
-        local,
-        MirRValue::RuntimeCall {
-            func: intrinsic.runtime_name().to_string(),
-            args: vec![MirOperand::Local(container)],
-            arg_types: intrinsic.arg_types().to_vec(),
-            ret_ty: intrinsic.ret_ty(),
-        },
-    ));
-    true
-}
-
-fn canonical_local(func: &MirFunction, local: LocalId) -> LocalId {
-    let mut current = local;
-    let mut seen = BTreeSet::new();
-    loop {
-        if !seen.insert(current) {
-            return current;
-        }
-        let mut next = None;
-        for block in &func.blocks {
-            for stmt in &block.stmts {
-                let MirStmt::Assign(dst, MirRValue::Use(MirOperand::Local(source))) = stmt else {
-                    continue;
-                };
-                if *dst == current {
-                    next = Some(*source);
-                    break;
-                }
-            }
-            if next.is_some() {
-                break;
-            }
-        }
-        let Some(source) = next else {
-            return current;
-        };
-        current = source;
-    }
-}
-
-fn list_mutated_in_loop(func: &MirFunction, loop_info: &LoopInfo, list: LocalId) -> bool {
-    loop_info.body.iter().any(|block_id| {
-        func.blocks[*block_id as usize].stmts.iter().any(|stmt| {
-            let MirStmt::Assign(_, MirRValue::RuntimeCall { func, args, .. }) = stmt else {
-                return false;
-            };
-            matches!(
-                func.as_str(),
-                "talqor_append"
-                    | "talqor_list_push"
-                    | "talqor_intrinsic_list_push_reserved"
-                    | "talqor_list_set"
-            ) && matches!(args.first(), Some(MirOperand::Local(local)) if *local == list)
-        })
-    })
+    args.first().and_then(local_operand)
 }
 
 fn local_defined_in_blocks(func: &MirFunction, local: LocalId, blocks: &BTreeSet<BlockId>) -> bool {
@@ -1545,39 +2324,93 @@ fn local_defined_in_blocks(func: &MirFunction, local: LocalId, blocks: &BTreeSet
     })
 }
 
-fn assigned_const_int(func: &MirFunction, local: LocalId) -> Option<i64> {
+fn unique_dominating_const_int(
+    func: &MirFunction,
+    dom: &DominatorTree,
+    loop_info: &LoopInfo,
+    local: LocalId,
+) -> Option<i64> {
+    if (local as usize) < func.sig.params.len() {
+        return None;
+    }
+    let mut defs = Vec::new();
     for block in &func.blocks {
-        if let Some(value) = assigned_const_int_in_block(func, block.id, local) {
-            return Some(value);
+        for stmt in &block.stmts {
+            let MirStmt::Assign(dst, rvalue) = stmt;
+            if *dst == local {
+                defs.push((block.id, rvalue));
+            }
         }
     }
-    None
+    let [(def_block, MirRValue::Use(MirOperand::ConstInt(value)))] = defs.as_slice() else {
+        return None;
+    };
+    if loop_info.body.contains(def_block) || !dom.dominates(*def_block, loop_info.header) {
+        return None;
+    }
+    Some(*value)
 }
 
-fn assigned_const_int_in_block(func: &MirFunction, block: BlockId, local: LocalId) -> Option<i64> {
-    func.blocks[block as usize]
+fn unique_assigned_const_int_in_block(
+    func: &MirFunction,
+    block: BlockId,
+    local: LocalId,
+) -> Option<i64> {
+    let mut seen = BTreeSet::new();
+    resolve_unique_const_in_block(func, block, local, None, &mut seen)
+}
+
+fn resolve_unique_const_in_block(
+    func: &MirFunction,
+    block: BlockId,
+    local: LocalId,
+    before_stmt_idx: Option<usize>,
+    seen: &mut BTreeSet<LocalId>,
+) -> Option<i64> {
+    if !seen.insert(local) {
+        return None;
+    }
+    let defs = func.blocks[block as usize]
         .stmts
         .iter()
-        .find_map(|stmt| match stmt {
-            MirStmt::Assign(dst, MirRValue::Use(MirOperand::ConstInt(value))) if *dst == local => {
-                Some(*value)
-            }
+        .enumerate()
+        .filter_map(|(stmt_idx, stmt)| match stmt {
+            MirStmt::Assign(dst, rvalue) if *dst == local => Some((stmt_idx, rvalue)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let [(def_idx, only)] = defs.as_slice() else {
+        return None;
+    };
+    if before_stmt_idx.is_some_and(|limit| *def_idx >= limit) {
+        return None;
+    }
+    match only {
+        MirRValue::Use(MirOperand::ConstInt(value)) => Some(*value),
+        MirRValue::Use(MirOperand::Local(source)) => {
+            resolve_unique_const_in_block(func, block, *source, Some(*def_idx), seen)
+        }
+        _ => None,
+    }
+}
+
+fn last_defining_rvalue_in_block(
+    block: &crate::mir::MirBlock,
+    local: LocalId,
+) -> Option<(usize, &MirRValue)> {
+    block
+        .stmts
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(idx, stmt)| match stmt {
+            MirStmt::Assign(dst, rvalue) if *dst == local => Some((idx, rvalue)),
             _ => None,
         })
 }
 
 fn defining_rvalue_in_block(block: &crate::mir::MirBlock, local: LocalId) -> Option<&MirRValue> {
-    block.stmts.iter().find_map(|stmt| match stmt {
-        MirStmt::Assign(dst, rvalue) if *dst == local => Some(rvalue),
-        _ => None,
-    })
-}
-
-fn const_int_operand(operand: &MirOperand) -> Option<i64> {
-    match operand {
-        MirOperand::ConstInt(value) => Some(*value),
-        MirOperand::Local(_) | MirOperand::ConstFloat(_) | MirOperand::ConstBool(_) => None,
-    }
+    last_defining_rvalue_in_block(block, local).map(|(_, rvalue)| rvalue)
 }
 
 fn local_operand(operand: &MirOperand) -> Option<LocalId> {
@@ -2038,5 +2871,199 @@ mod tests {
             },
         ));
         assert!(!TypedI64BufferPass.run(&mut mutated, &mut ctx).changed);
+    }
+
+    #[test]
+    fn loop_exceeding_reservation_cap_reserves_million_and_rejects_unchecked_typed_buffer() {
+        let mut module = list_range_push_module();
+        // Set stop bound to 2_000_000 (> 1_000_000 reservation cap).
+        module.functions[0].blocks[0].stmts[3] =
+            MirStmt::Assign(3, MirRValue::Use(MirOperand::ConstInt(2_000_000)));
+        let mut ctx = PassContext::new(OptLevel::O2);
+
+        assert!(ListReservedPushPass.run(&mut module, &mut ctx).changed);
+        assert!(matches!(
+            &module.functions[0].blocks[0].stmts[0],
+            MirStmt::Assign(_, MirRValue::RuntimeCall { func, args, .. })
+                if func == "talqor_list_with_capacity" && args == &[MirOperand::ConstInt(1_000_000)]
+        ));
+        assert!(module.functions[0].blocks[2].stmts.iter().any(|stmt| {
+            matches!(
+                stmt,
+                MirStmt::Assign(_, MirRValue::RuntimeCall { func, .. })
+                    if func == "talqor_intrinsic_list_push_reserved"
+            )
+        }));
+
+        add_typed_i64_consumer(&mut module);
+        assert!(!TypedI64BufferPass.run(&mut module, &mut ctx).changed);
+
+        let calls = module.functions[0]
+            .blocks
+            .iter()
+            .flat_map(|block| &block.stmts)
+            .filter_map(|stmt| match stmt {
+                MirStmt::Assign(_, MirRValue::RuntimeCall { func, .. }) => Some(func.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(!calls.contains(&"talqor_intrinsic_buffer_i64_push_unchecked"));
+        assert!(!calls.contains(&"talqor_intrinsic_buffer_i64_new"));
+        crate::mir::opt::verify_module(&module).expect("MIR verify must succeed");
+    }
+
+    #[test]
+    fn for_range_with_direct_call_and_append_passes_reserved_push_and_verifier() {
+        let mut module = list_range_push_module();
+        module.functions[0].blocks[0].stmts[3] =
+            MirStmt::Assign(3, MirRValue::Use(MirOperand::ConstInt(10)));
+        module.functions[0].locals.push(MirLocal {
+            id: 8,
+            name: "v".to_string(),
+            ty: TyKind::Int64,
+        });
+        module.functions[0].blocks[2].stmts.insert(
+            0,
+            MirStmt::Assign(
+                8,
+                MirRValue::Call {
+                    func: "helper".to_string(),
+                    args: vec![MirOperand::Local(2)],
+                    ret_ty: TyKind::Int64,
+                },
+            ),
+        );
+        if let MirStmt::Assign(_, MirRValue::RuntimeCall { args, .. }) =
+            &mut module.functions[0].blocks[2].stmts[1]
+        {
+            args[2] = MirOperand::Local(8);
+        }
+
+        let mut ctx = PassContext::new(OptLevel::O2);
+        assert!(ListReservedPushPass.run(&mut module, &mut ctx).changed);
+        crate::mir::opt::verify_module(&module)
+            .expect("ListReservedPushPass output after Call must pass verify_module");
+
+        let func = &module.functions[0];
+        assert!(matches!(
+            &func.blocks[0].stmts[0],
+            MirStmt::Assign(_, MirRValue::RuntimeCall { args, .. })
+                if args == &[MirOperand::ConstInt(10)]
+        ));
+        assert!(func.blocks[2].stmts.iter().any(|stmt| {
+            matches!(
+                stmt,
+                MirStmt::Assign(_, MirRValue::RuntimeCall { func, .. })
+                    if func == "talqor_intrinsic_list_push_reserved"
+            )
+        }));
+    }
+
+    #[test]
+    fn exact_trip_bound_handles_i64_extremes_without_overflow_or_panic() {
+        assert_eq!(exact_strided_trip_count(0, 10, 1), Some(10));
+        assert_eq!(exact_strided_trip_count(10, 0, -2), Some(5));
+        assert_eq!(
+            exact_strided_trip_count(0, i64::MIN, i128::from(i64::MIN)),
+            Some(1)
+        );
+        // Wrapping induction step (`(i64::MAX - 1) + 2` wraps `i64`) is soundly rejected.
+        assert_eq!(
+            exact_strided_trip_count(i64::MAX - 1, i64::MAX, 2),
+            None
+        );
+        // Huge non-fitting trip count (`2 * i64::MAX` trips > `i64::MAX`) returns `None`.
+        assert_eq!(
+            exact_strided_trip_count(i64::MIN, i64::MAX, 1),
+            None
+        );
+    }
+
+    #[test]
+    fn rejects_typed_buffer_on_incompatible_retype_duplicate_ctor_or_outer_reentry() {
+        let mut ctx = PassContext::new(OptLevel::O2);
+
+        // 1) F64 buffer whose loaded `Int64` temp is consumed by `talqor_float_cast` (expects `Int64` bits)
+        // must NOT retype local 9 to `Float64`.
+        let mut f64_int_consumer = list_range_push_module();
+        assert!(ListReservedPushPass.run(&mut f64_int_consumer, &mut ctx).changed);
+        add_typed_i64_consumer(&mut f64_int_consumer);
+        if let MirStmt::Assign(_, MirRValue::RuntimeCall { args, .. }) =
+            &mut f64_int_consumer.functions[0].blocks[2].stmts[0]
+        {
+            args[1] = MirOperand::ConstInt(crate::runtime::TAG_FLOAT);
+            args[2] = MirOperand::ConstFloat(3.5);
+        }
+        f64_int_consumer.functions[0].locals.push(MirLocal {
+            id: 10,
+            name: "cast_out".to_string(),
+            ty: TyKind::Float64,
+        });
+        f64_int_consumer.functions[0].blocks[3].stmts.push(MirStmt::Assign(
+            10,
+            MirRValue::RuntimeCall {
+                func: "talqor_float_cast".to_string(),
+                args: vec![
+                    MirOperand::ConstInt(crate::runtime::TAG_FLOAT),
+                    MirOperand::Local(9),
+                ],
+                arg_types: vec![TyKind::Int64, TyKind::Int64],
+                ret_ty: TyKind::Float64,
+            },
+        ));
+        assert!(!TypedI64BufferPass.run(&mut f64_int_consumer, &mut ctx).changed);
+        assert_eq!(f64_int_consumer.functions[0].locals[9].ty, TyKind::Int64);
+
+        // 2) Duplicate `talqor_list_with_capacity` constructor on `source` with smaller capacity must be rejected.
+        let mut duplicate_ctor = list_range_push_module();
+        assert!(ListReservedPushPass.run(&mut duplicate_ctor, &mut ctx).changed);
+        add_typed_i64_consumer(&mut duplicate_ctor);
+        duplicate_ctor.functions[0].blocks[0].stmts.insert(
+            1,
+            MirStmt::Assign(
+                1,
+                MirRValue::RuntimeCall {
+                    func: "talqor_list_with_capacity".to_string(),
+                    args: vec![MirOperand::ConstInt(1)],
+                    arg_types: vec![TyKind::Int64],
+                    ret_ty: TyKind::List,
+                },
+            ),
+        );
+        assert!(!TypedI64BufferPass.run(&mut duplicate_ctor, &mut ctx).changed);
+
+        // 3) Outer cycle re-entering push loop preheader without passing through `source_block` must be rejected.
+        let mut outer_reentry = list_range_push_module();
+        assert!(ListReservedPushPass.run(&mut outer_reentry, &mut ctx).changed);
+        add_typed_i64_consumer(&mut outer_reentry);
+        // Split preheader from source_block: b0 (source_block) -> b4 (loop preheader) -> b1 (header),
+        // and add a back-branch from b3 back to b4 (skipping b0!).
+        let init_stmts = outer_reentry.functions[0].blocks[0].stmts.split_off(2);
+        outer_reentry.functions[0].blocks[0].terminator = Some(MirTerminator::Goto(4));
+        outer_reentry.functions[0].locals.push(MirLocal {
+            id: 10,
+            name: "again".to_string(),
+            ty: TyKind::Bool,
+        });
+        outer_reentry.functions[0].blocks[3].stmts.push(MirStmt::Assign(
+            10,
+            MirRValue::Use(MirOperand::ConstBool(false)),
+        ));
+        outer_reentry.functions[0].blocks[3].terminator = Some(MirTerminator::Branch {
+            cond: MirOperand::Local(10),
+            then_block: 4,
+            else_block: 5,
+        });
+        outer_reentry.functions[0].blocks.push(MirBlock {
+            id: 4,
+            stmts: init_stmts,
+            terminator: Some(MirTerminator::Goto(1)),
+        });
+        outer_reentry.functions[0].blocks.push(MirBlock {
+            id: 5,
+            stmts: vec![],
+            terminator: Some(MirTerminator::ReturnVoid),
+        });
+        assert!(!TypedI64BufferPass.run(&mut outer_reentry, &mut ctx).changed);
     }
 }

@@ -287,6 +287,12 @@ impl TensorBackendAdapter for CpuReferenceBackend {
         if lhs.shape.len() != 2 || rhs.shape.len() != 2 {
             return Err("tensor_matmul expects rank-2 tensors".to_string());
         }
+        if lhs.shape[0] <= 0 || lhs.shape[1] <= 0 || rhs.shape[0] <= 0 || rhs.shape[1] <= 0 {
+            return Err(format!(
+                "tensor_matmul dimensions must be > 0: lhs {:?}, rhs {:?}",
+                lhs.shape, rhs.shape
+            ));
+        }
         let m = lhs.shape[0] as usize;
         let k = lhs.shape[1] as usize;
         let rk = rhs.shape[0] as usize;
@@ -297,7 +303,26 @@ impl TensorBackendAdapter for CpuReferenceBackend {
                 lhs.shape, rhs.shape
             ));
         }
-        let mut out = vec![0.0; m * n];
+        let lhs_expected = m
+            .checked_mul(k)
+            .ok_or_else(|| "tensor_matmul lhs numel overflow".to_string())?;
+        let rhs_expected = k
+            .checked_mul(n)
+            .ok_or_else(|| "tensor_matmul rhs numel overflow".to_string())?;
+        let out_len = m
+            .checked_mul(n)
+            .filter(|&len| len <= MAX_TENSOR_NUMEL)
+            .ok_or_else(|| "tensor_matmul output numel overflow".to_string())?;
+        if lhs.data.len() != lhs_expected || rhs.data.len() != rhs_expected {
+            return Err(format!(
+                "tensor_matmul data length mismatch: lhs {}/{}, rhs {}/{}",
+                lhs.data.len(),
+                lhs_expected,
+                rhs.data.len(),
+                rhs_expected
+            ));
+        }
+        let mut out = vec![0.0; out_len];
         for i in 0..m {
             for j in 0..n {
                 let mut acc = 0.0;
@@ -376,6 +401,16 @@ impl TensorBackendAdapter for CpuReferenceBackend {
         if input.shape.len() != 2 || kernel.shape.len() != 2 {
             return Err("tensor_conv2d_valid expects rank-2 input and kernel".to_string());
         }
+        if input.shape[0] <= 0
+            || input.shape[1] <= 0
+            || kernel.shape[0] <= 0
+            || kernel.shape[1] <= 0
+        {
+            return Err(format!(
+                "tensor_conv2d_valid dimensions must be > 0: input {:?}, kernel {:?}",
+                input.shape, kernel.shape
+            ));
+        }
         let in_h = input.shape[0] as usize;
         let in_w = input.shape[1] as usize;
         let k_h = kernel.shape[0] as usize;
@@ -383,9 +418,32 @@ impl TensorBackendAdapter for CpuReferenceBackend {
         if in_h < k_h || in_w < k_w {
             return Err("tensor_conv2d_valid kernel larger than input".to_string());
         }
-        let out_h = in_h - k_h + 1;
-        let out_w = in_w - k_w + 1;
-        let mut out = vec![0.0; out_h * out_w];
+        let in_expected = in_h
+            .checked_mul(in_w)
+            .ok_or_else(|| "tensor_conv2d_valid input numel overflow".to_string())?;
+        let k_expected = k_h
+            .checked_mul(k_w)
+            .ok_or_else(|| "tensor_conv2d_valid kernel numel overflow".to_string())?;
+        if input.data.len() != in_expected || kernel.data.len() != k_expected {
+            return Err(format!(
+                "tensor_conv2d_valid data length mismatch: input {}/{}, kernel {}/{}",
+                input.data.len(),
+                in_expected,
+                kernel.data.len(),
+                k_expected
+            ));
+        }
+        let out_h = (in_h - k_h)
+            .checked_add(1)
+            .ok_or_else(|| "tensor_conv2d_valid output height overflow".to_string())?;
+        let out_w = (in_w - k_w)
+            .checked_add(1)
+            .ok_or_else(|| "tensor_conv2d_valid output width overflow".to_string())?;
+        let out_len = out_h
+            .checked_mul(out_w)
+            .filter(|&len| len <= MAX_TENSOR_NUMEL)
+            .ok_or_else(|| "tensor_conv2d_valid output numel overflow".to_string())?;
+        let mut out = vec![0.0; out_len];
         for oy in 0..out_h {
             for ox in 0..out_w {
                 let mut acc = 0.0;
@@ -574,6 +632,8 @@ fn set_default_backend(kind: i64) {
     }
 }
 
+const MAX_TENSOR_NUMEL: usize = (isize::MAX as usize) / std::mem::size_of::<f64>();
+
 fn checked_numel(shape: &[i64]) -> Result<usize, String> {
     if shape.is_empty() {
         return Ok(1);
@@ -583,12 +643,29 @@ fn checked_numel(shape: &[i64]) -> Result<usize, String> {
         if dim <= 0 {
             return Err(format!("tensor shape dimension must be > 0, got {}", dim));
         }
-        let d = dim as usize;
+        let d = usize::try_from(dim).map_err(|_| "tensor numel overflow".to_string())?;
         total = total
             .checked_mul(d)
+            .filter(|&n| n <= MAX_TENSOR_NUMEL)
             .ok_or_else(|| "tensor numel overflow".to_string())?;
     }
     Ok(total)
+}
+
+fn try_contiguous_stride(shape: &[i64]) -> Option<Vec<i64>> {
+    if shape.is_empty() {
+        return Some(vec![]);
+    }
+    let mut stride = vec![0_i64; shape.len()];
+    let mut running = 1_i64;
+    for i in (0..shape.len()).rev() {
+        if shape[i] <= 0 {
+            return None;
+        }
+        stride[i] = running;
+        running = running.checked_mul(shape[i])?;
+    }
+    Some(stride)
 }
 
 fn contiguous_stride(shape: &[i64]) -> Vec<i64> {
@@ -599,7 +676,7 @@ fn contiguous_stride(shape: &[i64]) -> Vec<i64> {
     let mut running = 1_i64;
     for i in (0..shape.len()).rev() {
         stride[i] = running;
-        running *= shape[i];
+        running = running.saturating_mul(shape[i]);
     }
     stride
 }
@@ -753,40 +830,87 @@ fn vec_f64_to_list(values: &[f64]) -> i64 {
 }
 
 fn tensor_is_contiguous(tensor: &TalqorTensor) -> bool {
-    tensor.offset == 0 && tensor.stride == contiguous_stride(&tensor.shape)
+    tensor.offset == 0
+        && try_contiguous_stride(&tensor.shape)
+            .map(|expected| tensor.stride == expected)
+            .unwrap_or(false)
+}
+
+fn strided_storage_index(
+    offset: i64,
+    shape: &[i64],
+    stride: &[i64],
+    linear: usize,
+    storage_len: usize,
+    context: &str,
+) -> Result<usize, String> {
+    let rank = shape.len();
+    let mut rem = linear;
+    let mut storage_index = offset;
+    for axis in (0..rank).rev() {
+        let size = shape[axis] as usize;
+        let coord =
+            i64::try_from(rem % size).map_err(|_| format!("tensor coordinate overflow ({context})"))?;
+        rem /= size;
+        let step_offset = stride[axis]
+            .checked_mul(coord)
+            .ok_or_else(|| format!("tensor strided index overflow ({context})"))?;
+        storage_index = storage_index
+            .checked_add(step_offset)
+            .ok_or_else(|| format!("tensor strided index overflow ({context})"))?;
+    }
+    if storage_index < 0 {
+        return Err(format!("tensor storage negative index for {context}"));
+    }
+    let idx = usize::try_from(storage_index)
+        .map_err(|_| format!("tensor storage out-of-range for {context}"))?;
+    if idx >= storage_len {
+        return Err(format!("tensor storage out-of-range for {context}"));
+    }
+    Ok(idx)
 }
 
 fn tensor_collect_data(tensor: &TalqorTensor) -> Result<Vec<f64>, String> {
     if tensor.storage_ptr == 0 {
-        return Ok(Vec::new());
+        return Err("tensor has no storage".to_string());
+    }
+    if tensor.offset < 0 {
+        return Err(format!("tensor offset must be >= 0, got {}", tensor.offset));
+    }
+    let rank = tensor.shape.len();
+    if tensor.stride.len() != rank {
+        return Err(format!(
+            "tensor stride rank mismatch: expected {}, got {}",
+            rank,
+            tensor.stride.len()
+        ));
     }
     let storage = unsafe { &*(tensor.storage_ptr as *const TalqorTensorStorage) };
     let numel = checked_numel(&tensor.shape)?;
     if numel == 0 {
         return Ok(Vec::new());
     }
+    let start = usize::try_from(tensor.offset)
+        .map_err(|_| "tensor storage out-of-range for contiguous view".to_string())?;
     if tensor_is_contiguous(tensor) {
-        let end = (tensor.offset as usize).saturating_add(numel);
+        let end = start
+            .checked_add(numel)
+            .ok_or_else(|| "tensor storage out-of-range for contiguous view".to_string())?;
         if end > storage.data.len() {
             return Err("tensor storage out-of-range for contiguous view".to_string());
         }
-        return Ok(storage.data[tensor.offset as usize..end].to_vec());
+        return Ok(storage.data[start..end].to_vec());
     }
     let mut out = vec![0.0; numel];
-    let rank = tensor.shape.len();
     for (linear, dst) in out.iter_mut().enumerate().take(numel) {
-        let mut rem = linear;
-        let mut storage_index = tensor.offset;
-        for axis in (0..rank).rev() {
-            let size = tensor.shape[axis] as usize;
-            let coord = rem % size;
-            rem /= size;
-            storage_index += tensor.stride[axis] * coord as i64;
-        }
-        let idx = storage_index as usize;
-        if idx >= storage.data.len() {
-            return Err("tensor storage out-of-range for strided view".to_string());
-        }
+        let idx = strided_storage_index(
+            tensor.offset,
+            &tensor.shape,
+            &tensor.stride,
+            linear,
+            storage.data.len(),
+            "strided view",
+        )?;
         *dst = storage.data[idx];
     }
     Ok(out)
@@ -796,6 +920,17 @@ fn tensor_scatter_data(tensor: &mut TalqorTensor, data: &[f64]) -> Result<(), St
     if tensor.storage_ptr == 0 {
         return Err("tensor has no storage".to_string());
     }
+    if tensor.offset < 0 {
+        return Err(format!("tensor offset must be >= 0, got {}", tensor.offset));
+    }
+    let rank = tensor.shape.len();
+    if tensor.stride.len() != rank {
+        return Err(format!(
+            "tensor stride rank mismatch: expected {}, got {}",
+            rank,
+            tensor.stride.len()
+        ));
+    }
     let numel = checked_numel(&tensor.shape)?;
     if numel != data.len() {
         return Err(format!(
@@ -804,30 +939,28 @@ fn tensor_scatter_data(tensor: &mut TalqorTensor, data: &[f64]) -> Result<(), St
             data.len()
         ));
     }
+    let start = usize::try_from(tensor.offset)
+        .map_err(|_| "tensor storage out-of-range for contiguous scatter".to_string())?;
     let storage = unsafe { &mut *(tensor.storage_ptr as *mut TalqorTensorStorage) };
     if tensor_is_contiguous(tensor) {
-        let start = tensor.offset as usize;
-        let end = start.saturating_add(numel);
+        let end = start
+            .checked_add(numel)
+            .ok_or_else(|| "tensor storage out-of-range for contiguous scatter".to_string())?;
         if end > storage.data.len() {
             return Err("tensor storage out-of-range for contiguous scatter".to_string());
         }
         storage.data[start..end].copy_from_slice(data);
         return Ok(());
     }
-    let rank = tensor.shape.len();
     for (linear, src) in data.iter().enumerate().take(numel) {
-        let mut rem = linear;
-        let mut storage_index = tensor.offset;
-        for axis in (0..rank).rev() {
-            let size = tensor.shape[axis] as usize;
-            let coord = rem % size;
-            rem /= size;
-            storage_index += tensor.stride[axis] * coord as i64;
-        }
-        let idx = storage_index as usize;
-        if idx >= storage.data.len() {
-            return Err("tensor storage out-of-range for strided scatter".to_string());
-        }
+        let idx = strided_storage_index(
+            tensor.offset,
+            &tensor.shape,
+            &tensor.stride,
+            linear,
+            storage.data.len(),
+            "strided scatter",
+        )?;
         storage.data[idx] = *src;
     }
     Ok(())
@@ -1782,18 +1915,21 @@ pub extern "C" fn talqor_tensor_slice(tensor_ptr: i64, start: i64, end: i64) -> 
             return Err("tensor_slice does not support scalar tensors".to_string());
         }
         let len = tensor.shape[0];
+        if len <= 0 {
+            return Err(format!("tensor shape dimension must be > 0, got {}", len));
+        }
         let s = if start < 0 {
-            (len + start).max(0)
+            len.saturating_add(start).clamp(0, len)
         } else {
             start.min(len)
         };
         let e = if end < 0 {
-            (len + end).max(0)
+            len.saturating_add(end).clamp(0, len)
         } else {
             end.min(len)
         };
-        if e < s {
-            return Err("tensor_slice end < start".to_string());
+        if e <= s {
+            return Err("tensor_slice produces empty tensor (end <= start)".to_string());
         }
         let data = tensor_collect_data(tensor)?;
         let inner = if tensor.shape.len() <= 1 {
@@ -1801,8 +1937,15 @@ pub extern "C" fn talqor_tensor_slice(tensor_ptr: i64, start: i64, end: i64) -> 
         } else {
             checked_numel(&tensor.shape[1..])?
         };
-        let s_idx = s as usize * inner;
-        let e_idx = e as usize * inner;
+        let s_idx = (s as usize)
+            .checked_mul(inner)
+            .ok_or_else(|| "tensor_slice start index overflow".to_string())?;
+        let e_idx = (e as usize)
+            .checked_mul(inner)
+            .ok_or_else(|| "tensor_slice end index overflow".to_string())?;
+        if s_idx > e_idx || e_idx > data.len() {
+            return Err("tensor_slice range out of bounds".to_string());
+        }
         let out = data[s_idx..e_idx].to_vec();
         let mut out_shape = tensor.shape.clone();
         out_shape[0] = e - s;
@@ -1950,12 +2093,12 @@ pub extern "C" fn talqor_tensor_matmul(lhs_ptr: i64, rhs_ptr: i64) -> i64 {
         let backend = get_backend_adapter(backend_kind)?;
         let lhs_core = tensor_to_core(lhs_ptr)?;
         let rhs_core = tensor_to_core(rhs_ptr)?;
-        let m = lhs_core.shape[0] as usize;
-        let k = lhs_core.shape[1] as usize;
-        let n = rhs_core.shape[1] as usize;
         let out = backend.matmul(&lhs_core, &rhs_core)?;
         let requires_grad = tensor_output_requires_grad(lhs_ptr, Some(rhs_ptr));
         let grad_fn = if requires_grad {
+            let m = lhs_core.shape[0] as usize;
+            let k = lhs_core.shape[1] as usize;
+            let n = rhs_core.shape[1] as usize;
             TensorGradFn::MatMul {
                 a: lhs_ptr,
                 b: rhs_ptr,
@@ -2425,18 +2568,15 @@ pub extern "C" fn talqor_tensor_conv2d_valid(input_ptr: i64, kernel_ptr: i64) ->
         let backend = get_backend_adapter(backend_kind)?;
         let input_core = tensor_to_core(input_ptr)?;
         let kernel_core = tensor_to_core(kernel_ptr)?;
-        if input_core.shape.len() != 2 || kernel_core.shape.len() != 2 {
-            return Err("tensor_conv2d_valid expects rank-2 input and kernel".to_string());
-        }
-        let in_h = input_core.shape[0] as usize;
-        let in_w = input_core.shape[1] as usize;
-        let k_h = kernel_core.shape[0] as usize;
-        let k_w = kernel_core.shape[1] as usize;
-        let out_h = in_h - k_h + 1;
-        let out_w = in_w - k_w + 1;
         let out = backend.conv2d_valid(&input_core, &kernel_core)?;
         let requires_grad = tensor_output_requires_grad(input_ptr, Some(kernel_ptr));
         let grad_fn = if requires_grad {
+            let in_h = input_core.shape[0] as usize;
+            let in_w = input_core.shape[1] as usize;
+            let k_h = kernel_core.shape[0] as usize;
+            let k_w = kernel_core.shape[1] as usize;
+            let out_h = out.shape[0] as usize;
+            let out_w = out.shape[1] as usize;
             TensorGradFn::Conv2dValid {
                 input: input_ptr,
                 kernel: kernel_ptr,
@@ -2595,22 +2735,28 @@ pub extern "C" fn talqor_tensor_grad(tensor_ptr: i64) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn talqor_tensor_sgd_step(tensor_ptr: i64, lr: f64) {
+    let updated = {
+        let Ok(tensor) = require_tensor_ptr(tensor_ptr) else {
+            return;
+        };
+        let Some(grad) = tensor.grad_data.as_ref() else {
+            return;
+        };
+        let Ok(data) = tensor_collect_data(tensor) else {
+            return;
+        };
+        if data.len() != grad.len() {
+            return;
+        }
+        let mut next = Vec::with_capacity(data.len());
+        for (value, g) in data.iter().zip(grad.iter()) {
+            next.push(*value - lr * *g);
+        }
+        next
+    };
     let Ok(tensor) = require_tensor_mut_ptr(tensor_ptr) else {
         return;
     };
-    let Some(grad) = tensor.grad_data.clone() else {
-        return;
-    };
-    let Ok(data) = tensor_collect_data(tensor) else {
-        return;
-    };
-    if data.len() != grad.len() {
-        return;
-    }
-    let mut updated = Vec::with_capacity(data.len());
-    for (value, g) in data.iter().zip(grad.iter()) {
-        updated.push(*value - lr * *g);
-    }
     if tensor_scatter_data(tensor, &updated).is_ok() {
         tensor.version_counter = tensor.version_counter.saturating_add(1);
     }
@@ -2623,38 +2769,52 @@ pub extern "C" fn talqor_tensor_momentum_step(
     lr: f64,
     momentum: f64,
 ) {
-    let Ok(param) = require_tensor_mut_ptr(param_ptr) else {
-        return;
-    };
-    let Some(grad) = param.grad_data.clone() else {
-        return;
-    };
-    let Ok(velocity) = require_tensor_mut_ptr(velocity_ptr) else {
-        return;
-    };
-    let Ok(v_data) = tensor_collect_data(velocity) else {
-        return;
-    };
-    if grad.len() != v_data.len() {
+    if param_ptr == 0 || velocity_ptr == 0 || param_ptr == velocity_ptr {
         return;
     }
-    let mut new_v = vec![0.0; grad.len()];
-    for i in 0..grad.len() {
-        new_v[i] = momentum * v_data[i] + grad[i];
-    }
-    let _ = tensor_scatter_data(velocity, &new_v);
-    let Ok(p_data) = tensor_collect_data(param) else {
-        return;
+    let (new_v, new_p) = {
+        let Ok(param) = require_tensor_ptr(param_ptr) else {
+            return;
+        };
+        let Some(grad) = param.grad_data.as_ref() else {
+            return;
+        };
+        let Ok(velocity) = require_tensor_ptr(velocity_ptr) else {
+            return;
+        };
+        let Ok(v_data) = tensor_collect_data(velocity) else {
+            return;
+        };
+        let Ok(p_data) = tensor_collect_data(param) else {
+            return;
+        };
+        if grad.len() != v_data.len() || p_data.len() != grad.len() {
+            return;
+        }
+        let mut next_v = vec![0.0; grad.len()];
+        let mut next_p = vec![0.0; p_data.len()];
+        for i in 0..grad.len() {
+            let v_val = momentum * v_data[i] + grad[i];
+            next_v[i] = v_val;
+            next_p[i] = p_data[i] - lr * v_val;
+        }
+        (next_v, next_p)
     };
-    if p_data.len() != new_v.len() {
-        return;
+    {
+        let Ok(velocity) = require_tensor_mut_ptr(velocity_ptr) else {
+            return;
+        };
+        if tensor_scatter_data(velocity, &new_v).is_err() {
+            return;
+        }
     }
-    let mut new_p = vec![0.0; p_data.len()];
-    for i in 0..p_data.len() {
-        new_p[i] = p_data[i] - lr * new_v[i];
-    }
-    if tensor_scatter_data(param, &new_p).is_ok() {
-        param.version_counter = param.version_counter.saturating_add(1);
+    {
+        let Ok(param) = require_tensor_mut_ptr(param_ptr) else {
+            return;
+        };
+        if tensor_scatter_data(param, &new_p).is_ok() {
+            param.version_counter = param.version_counter.saturating_add(1);
+        }
     }
 }
 
@@ -2669,47 +2829,75 @@ pub extern "C" fn talqor_tensor_adam_step(
     eps: f64,
     step: i64,
 ) {
-    let Ok(param) = require_tensor_mut_ptr(param_ptr) else {
-        return;
-    };
-    let Some(grad) = param.grad_data.clone() else {
-        return;
-    };
-    let Ok(m) = require_tensor_mut_ptr(m_ptr) else {
-        return;
-    };
-    let Ok(v) = require_tensor_mut_ptr(v_ptr) else {
-        return;
-    };
-    let Ok(mut m_data) = tensor_collect_data(m) else {
-        return;
-    };
-    let Ok(mut v_data) = tensor_collect_data(v) else {
-        return;
-    };
-    if grad.len() != m_data.len() || grad.len() != v_data.len() {
+    if param_ptr == 0
+        || m_ptr == 0
+        || v_ptr == 0
+        || param_ptr == m_ptr
+        || param_ptr == v_ptr
+        || m_ptr == v_ptr
+    {
         return;
     }
-    for i in 0..grad.len() {
-        m_data[i] = beta1 * m_data[i] + (1.0 - beta1) * grad[i];
-        v_data[i] = beta2 * v_data[i] + (1.0 - beta2) * grad[i] * grad[i];
-    }
-    let t = if step <= 0 { 1 } else { step } as f64;
-    let bias1 = 1.0 - beta1.powf(t);
-    let bias2 = 1.0 - beta2.powf(t);
-    let Ok(param_data) = tensor_collect_data(param) else {
-        return;
+    let (m_data, v_data, new_param) = {
+        let Ok(param) = require_tensor_ptr(param_ptr) else {
+            return;
+        };
+        let Some(grad) = param.grad_data.as_ref() else {
+            return;
+        };
+        let Ok(m) = require_tensor_ptr(m_ptr) else {
+            return;
+        };
+        let Ok(v) = require_tensor_ptr(v_ptr) else {
+            return;
+        };
+        let Ok(mut m_vec) = tensor_collect_data(m) else {
+            return;
+        };
+        let Ok(mut v_vec) = tensor_collect_data(v) else {
+            return;
+        };
+        let Ok(param_data) = tensor_collect_data(param) else {
+            return;
+        };
+        if grad.len() != m_vec.len() || grad.len() != v_vec.len() || param_data.len() != grad.len()
+        {
+            return;
+        }
+        for i in 0..grad.len() {
+            m_vec[i] = beta1 * m_vec[i] + (1.0 - beta1) * grad[i];
+            v_vec[i] = beta2 * v_vec[i] + (1.0 - beta2) * grad[i] * grad[i];
+        }
+        let t = if step <= 0 { 1 } else { step } as f64;
+        let bias1 = 1.0 - beta1.powf(t);
+        let bias2 = 1.0 - beta2.powf(t);
+        let mut next_param = vec![0.0; grad.len()];
+        for i in 0..grad.len() {
+            let m_hat = m_vec[i] / bias1.max(1e-12);
+            let v_hat = v_vec[i] / bias2.max(1e-12);
+            next_param[i] = param_data[i] - lr * m_hat / (v_hat.sqrt() + eps);
+        }
+        (m_vec, v_vec, next_param)
     };
-    let mut new_param = vec![0.0; grad.len()];
-    for i in 0..grad.len() {
-        let m_hat = m_data[i] / bias1.max(1e-12);
-        let v_hat = v_data[i] / bias2.max(1e-12);
-        new_param[i] = param_data[i] - lr * m_hat / (v_hat.sqrt() + eps);
+    {
+        let Ok(m) = require_tensor_mut_ptr(m_ptr) else {
+            return;
+        };
+        let _ = tensor_scatter_data(m, &m_data);
     }
-    let _ = tensor_scatter_data(m, &m_data);
-    let _ = tensor_scatter_data(v, &v_data);
-    if tensor_scatter_data(param, &new_param).is_ok() {
-        param.version_counter = param.version_counter.saturating_add(1);
+    {
+        let Ok(v) = require_tensor_mut_ptr(v_ptr) else {
+            return;
+        };
+        let _ = tensor_scatter_data(v, &v_data);
+    }
+    {
+        let Ok(param) = require_tensor_mut_ptr(param_ptr) else {
+            return;
+        };
+        if tensor_scatter_data(param, &new_param).is_ok() {
+            param.version_counter = param.version_counter.saturating_add(1);
+        }
     }
 }
 
@@ -2725,17 +2913,32 @@ pub extern "C" fn talqor_tensor_adamw_step(
     weight_decay: f64,
     step: i64,
 ) {
+    if param_ptr == 0
+        || m_ptr == 0
+        || v_ptr == 0
+        || param_ptr == m_ptr
+        || param_ptr == v_ptr
+        || m_ptr == v_ptr
+    {
+        return;
+    }
     talqor_tensor_adam_step(param_ptr, m_ptr, v_ptr, lr, beta1, beta2, eps, step);
+    let new_param = {
+        let Ok(param) = require_tensor_ptr(param_ptr) else {
+            return;
+        };
+        let Ok(param_data) = tensor_collect_data(param) else {
+            return;
+        };
+        let mut next = vec![0.0; param_data.len()];
+        for i in 0..param_data.len() {
+            next[i] = param_data[i] - lr * weight_decay * param_data[i];
+        }
+        next
+    };
     let Ok(param) = require_tensor_mut_ptr(param_ptr) else {
         return;
     };
-    let Ok(param_data) = tensor_collect_data(param) else {
-        return;
-    };
-    let mut new_param = vec![0.0; param_data.len()];
-    for i in 0..param_data.len() {
-        new_param[i] = param_data[i] - lr * weight_decay * param_data[i];
-    }
     let _ = tensor_scatter_data(param, &new_param);
 }
 
@@ -3044,5 +3247,243 @@ mod tests {
         talqor_arc_release(TAG_LIST, module);
         talqor_arc_release(TAG_TENSOR, parameter);
         talqor_arc_release(TAG_TENSOR, p);
+    }
+
+    #[test]
+    fn tensor_matmul_rank1_sets_exception_without_panic() {
+        talqor_clear_exception();
+        let a_data = vec_f64_to_list(&[1.0, 2.0, 3.0]);
+        let a_shape = vec_i64_to_list(&[3]);
+        let b_data = vec_f64_to_list(&[4.0, 5.0, 6.0]);
+        let b_shape = vec_i64_to_list(&[3]);
+        let a = talqor_tensor_from_list(a_data, a_shape);
+        let b = talqor_tensor_from_list(b_data, b_shape);
+        assert_eq!(talqor_has_exception(), 0);
+
+        let out = talqor_tensor_matmul(a, b);
+        assert_eq!(out, 0);
+        assert_eq!(talqor_has_exception(), 1);
+        talqor_clear_exception();
+
+        talqor_arc_release(TAG_TENSOR, a);
+        talqor_arc_release(TAG_TENSOR, b);
+        talqor_arc_release(TAG_LIST, a_data);
+        talqor_arc_release(TAG_LIST, a_shape);
+        talqor_arc_release(TAG_LIST, b_data);
+        talqor_arc_release(TAG_LIST, b_shape);
+    }
+
+    #[test]
+    fn tensor_conv2d_valid_oversized_kernel_sets_exception_without_panic() {
+        talqor_clear_exception();
+        let in_data = vec_f64_to_list(&[1.0; 4]);
+        let in_shape = vec_i64_to_list(&[2, 2]);
+        let k_data = vec_f64_to_list(&[1.0; 9]);
+        let k_shape = vec_i64_to_list(&[3, 3]);
+        let input = talqor_tensor_from_list(in_data, in_shape);
+        let kernel = talqor_tensor_from_list(k_data, k_shape);
+        assert_eq!(talqor_has_exception(), 0);
+
+        let out = talqor_tensor_conv2d_valid(input, kernel);
+        assert_eq!(out, 0);
+        assert_eq!(talqor_has_exception(), 1);
+        talqor_clear_exception();
+
+        talqor_arc_release(TAG_TENSOR, input);
+        talqor_arc_release(TAG_TENSOR, kernel);
+        talqor_arc_release(TAG_LIST, in_data);
+        talqor_arc_release(TAG_LIST, in_shape);
+        talqor_arc_release(TAG_LIST, k_data);
+        talqor_arc_release(TAG_LIST, k_shape);
+    }
+
+    #[test]
+    fn tensor_null_storage_and_adam_length_mismatch_do_not_panic() {
+        talqor_clear_exception();
+        let null_storage_tensor = new_tensor_with_storage(
+            0,
+            vec![2],
+            vec![1],
+            0,
+            TENSOR_DTYPE_F64,
+            TENSOR_DEVICE_CPU,
+            TENSOR_BACKEND_CPU_REF,
+            true,
+            TensorGradFn::None,
+        );
+        assert!(tensor_collect_data(unsafe { &*(null_storage_tensor as *const TalqorTensor) }).is_err());
+
+        let slice_out = talqor_tensor_slice(null_storage_tensor, 0, 1);
+        assert_eq!(slice_out, 0);
+        assert_eq!(talqor_has_exception(), 1);
+        talqor_clear_exception();
+
+        let p_data = vec_f64_to_list(&[1.0, 2.0]);
+        let p_shape = vec_i64_to_list(&[2]);
+        let param = talqor_tensor_from_list_grad(p_data, p_shape, 1);
+        let m_data = vec_f64_to_list(&[0.0, 0.0, 0.0]);
+        let m_shape = vec_i64_to_list(&[3]);
+        let m = talqor_tensor_from_list(m_data, m_shape);
+        let v_data = vec_f64_to_list(&[0.0, 0.0, 0.0]);
+        let v_shape = vec_i64_to_list(&[3]);
+        let v = talqor_tensor_from_list(v_data, v_shape);
+        unsafe {
+            (*(param as *mut TalqorTensor)).grad_data = Some(vec![0.5, 0.5, 0.5]);
+        }
+        talqor_tensor_adam_step(param, m, v, 0.01, 0.9, 0.999, 1e-8, 1);
+
+        talqor_arc_release(TAG_TENSOR, v);
+        talqor_arc_release(TAG_TENSOR, m);
+        talqor_arc_release(TAG_TENSOR, param);
+        talqor_arc_release(TAG_TENSOR, null_storage_tensor);
+        talqor_arc_release(TAG_LIST, v_shape);
+        talqor_arc_release(TAG_LIST, v_data);
+        talqor_arc_release(TAG_LIST, m_shape);
+        talqor_arc_release(TAG_LIST, m_data);
+        talqor_arc_release(TAG_LIST, p_shape);
+        talqor_arc_release(TAG_LIST, p_data);
+    }
+
+    #[test]
+    fn optimizer_steps_reject_aliased_pointers_and_update_distinct_tensors() {
+        let p_data = vec_f64_to_list(&[2.0, 4.0]);
+        let p_shape = vec_i64_to_list(&[2]);
+        let param = talqor_tensor_from_list_grad(p_data, p_shape, 1);
+        let m_data = vec_f64_to_list(&[0.0, 0.0]);
+        let m_shape = vec_i64_to_list(&[2]);
+        let m = talqor_tensor_from_list(m_data, m_shape);
+        let v_data = vec_f64_to_list(&[0.0, 0.0]);
+        let v_shape = vec_i64_to_list(&[2]);
+        let v = talqor_tensor_from_list(v_data, v_shape);
+
+        unsafe {
+            (*(param as *mut TalqorTensor)).grad_data = Some(vec![1.0, -1.0]);
+        }
+
+        // Aliased pointers must not create overlapping &mut borrows or mutate param.
+        talqor_tensor_momentum_step(param, param, 0.1, 0.9);
+        talqor_tensor_adam_step(param, param, v, 0.1, 0.9, 0.999, 1e-8, 1);
+        talqor_tensor_adam_step(param, m, param, 0.1, 0.9, 0.999, 1e-8, 1);
+        talqor_tensor_adam_step(param, m, m, 0.1, 0.9, 0.999, 1e-8, 1);
+        assert_eq!(unsafe { (*(param as *const TalqorTensor)).version_counter }, 0);
+
+        // Distinct tensors update cleanly.
+        talqor_tensor_momentum_step(param, m, 0.1, 0.9);
+        assert_eq!(unsafe { (*(param as *const TalqorTensor)).version_counter }, 1);
+        talqor_tensor_adam_step(param, m, v, 0.01, 0.9, 0.999, 1e-8, 1);
+        assert_eq!(unsafe { (*(param as *const TalqorTensor)).version_counter }, 2);
+
+        talqor_arc_release(TAG_TENSOR, v);
+        talqor_arc_release(TAG_TENSOR, m);
+        talqor_arc_release(TAG_TENSOR, param);
+        talqor_arc_release(TAG_LIST, v_shape);
+        talqor_arc_release(TAG_LIST, v_data);
+        talqor_arc_release(TAG_LIST, m_shape);
+        talqor_arc_release(TAG_LIST, m_data);
+        talqor_arc_release(TAG_LIST, p_shape);
+        talqor_arc_release(TAG_LIST, p_data);
+    }
+
+    #[test]
+    fn strided_bounds_numel_overflow_and_empty_slice_return_errors_without_panic() {
+        talqor_clear_exception();
+
+        // Capacity-overflowing numel (> isize::MAX / 8) must fail checked_numel.
+        let huge_dim = (MAX_TENSOR_NUMEL as i64) + 1;
+        assert!(checked_numel(&[huge_dim]).is_err());
+        assert!(checked_numel(&[1_i64 << 32, 1_i64 << 30]).is_err());
+        // contiguous_stride must not panic on signed i64 multiplication overflow.
+        let _ = contiguous_stride(&[i64::MAX, 4]);
+
+        // Malformed negative offset, mismatched stride rank, and overflowing stride must return Err.
+        let storage_ptr = allocate_storage(
+            TENSOR_BACKEND_CPU_REF,
+            TENSOR_DEVICE_CPU,
+            vec![1.0, 2.0, 3.0, 4.0],
+        );
+        tensor_storage_retain(storage_ptr);
+        tensor_storage_retain(storage_ptr);
+
+        let neg_offset = new_tensor_with_storage(
+            storage_ptr,
+            vec![2, 2],
+            vec![2, 1],
+            -1,
+            TENSOR_DTYPE_F64,
+            TENSOR_DEVICE_CPU,
+            TENSOR_BACKEND_CPU_REF,
+            false,
+            TensorGradFn::None,
+        );
+        assert!(tensor_collect_data(unsafe { &*(neg_offset as *const TalqorTensor) }).is_err());
+        assert!(
+            tensor_scatter_data(unsafe { &mut *(neg_offset as *mut TalqorTensor) }, &[0.0; 4])
+                .is_err()
+        );
+
+        let bad_stride_rank = new_tensor_with_storage(
+            storage_ptr,
+            vec![2, 2],
+            vec![1],
+            0,
+            TENSOR_DTYPE_F64,
+            TENSOR_DEVICE_CPU,
+            TENSOR_BACKEND_CPU_REF,
+            false,
+            TensorGradFn::None,
+        );
+        assert!(
+            tensor_collect_data(unsafe { &*(bad_stride_rank as *const TalqorTensor) }).is_err()
+        );
+
+        let overflow_stride = new_tensor_with_storage(
+            storage_ptr,
+            vec![2, 2],
+            vec![i64::MAX, -5],
+            0,
+            TENSOR_DTYPE_F64,
+            TENSOR_DEVICE_CPU,
+            TENSOR_BACKEND_CPU_REF,
+            false,
+            TensorGradFn::None,
+        );
+        assert!(
+            tensor_collect_data(unsafe { &*(overflow_stride as *const TalqorTensor) }).is_err()
+        );
+        assert!(
+            tensor_scatter_data(
+                unsafe { &mut *(overflow_stride as *mut TalqorTensor) },
+                &[0.0; 4]
+            )
+            .is_err()
+        );
+
+        // Empty slices (start == end or clamped out-of-range) must raise an exception instead of creating dim 0.
+        let t_data = vec_f64_to_list(&[10.0, 20.0, 30.0]);
+        let t_shape = vec_i64_to_list(&[3]);
+        let t = talqor_tensor_from_list(t_data, t_shape);
+        assert_eq!(talqor_has_exception(), 0);
+
+        for (start, end) in [(1, 1), (0, 0), (5, 10), (-10, -5)] {
+            let empty = talqor_tensor_slice(t, start, end);
+            assert_eq!(empty, 0);
+            assert_eq!(talqor_has_exception(), 1);
+            talqor_clear_exception();
+        }
+
+        let valid = talqor_tensor_slice(t, 1, 3);
+        assert_ne!(valid, 0);
+        assert_eq!(talqor_has_exception(), 0);
+        let valid_shape = talqor_tensor_shape(valid);
+        assert_eq!(list_to_i64_vec(valid_shape), vec![2]);
+
+        talqor_arc_release(TAG_LIST, valid_shape);
+        talqor_arc_release(TAG_TENSOR, valid);
+        talqor_arc_release(TAG_TENSOR, t);
+        talqor_arc_release(TAG_LIST, t_shape);
+        talqor_arc_release(TAG_LIST, t_data);
+        talqor_arc_release(TAG_TENSOR, overflow_stride);
+        talqor_arc_release(TAG_TENSOR, bad_stride_rank);
+        talqor_arc_release(TAG_TENSOR, neg_offset);
     }
 }

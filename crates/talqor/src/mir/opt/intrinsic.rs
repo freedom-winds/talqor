@@ -10,7 +10,6 @@ pub enum MirRuntimeIntrinsic {
     ListLenKnown,
     ListPushReserved,
     ListIterNextFast,
-    ListBorrowedSliceHit,
     ListGetDataFusedI64,
     BufferI64New,
     BufferI64PushUnchecked,
@@ -24,7 +23,6 @@ pub enum MirRuntimeIntrinsic {
     BufferBoolLoadUnchecked,
     ListPipelineFusionHit,
     VectorLenKnown,
-    VectorBorrowedSliceHit,
     VectorGetUncheckedGuarded,
     VectorLoadUnchecked,
     StringBuilderNew,
@@ -37,8 +35,6 @@ pub enum MirRuntimeIntrinsic {
     StringBuilderLen,
     StringBuilderClear,
     StringBuilderFinish,
-    TaskReadyValue,
-    TaskAwaitReadyFast,
     TaskElisionHit,
     JsonLiteralSpecializationHit,
 }
@@ -48,7 +44,6 @@ impl MirRuntimeIntrinsic {
         Self::ListLenKnown,
         Self::ListPushReserved,
         Self::ListIterNextFast,
-        Self::ListBorrowedSliceHit,
         Self::ListGetDataFusedI64,
         Self::BufferI64New,
         Self::BufferI64PushUnchecked,
@@ -62,7 +57,6 @@ impl MirRuntimeIntrinsic {
         Self::BufferBoolLoadUnchecked,
         Self::ListPipelineFusionHit,
         Self::VectorLenKnown,
-        Self::VectorBorrowedSliceHit,
         Self::VectorGetUncheckedGuarded,
         Self::VectorLoadUnchecked,
         Self::StringBuilderNew,
@@ -75,8 +69,6 @@ impl MirRuntimeIntrinsic {
         Self::StringBuilderLen,
         Self::StringBuilderClear,
         Self::StringBuilderFinish,
-        Self::TaskReadyValue,
-        Self::TaskAwaitReadyFast,
         Self::TaskElisionHit,
         Self::JsonLiteralSpecializationHit,
     ];
@@ -86,7 +78,6 @@ impl MirRuntimeIntrinsic {
             Self::ListLenKnown => "list_len_known",
             Self::ListPushReserved => "list_push_reserved",
             Self::ListIterNextFast => "list_iter_next_fast",
-            Self::ListBorrowedSliceHit => "list_borrowed_slice_hit",
             Self::ListGetDataFusedI64 => "list_get_data_fused_i64",
             Self::BufferI64New => "buffer_i64_new",
             Self::BufferI64PushUnchecked => "buffer_i64_push_unchecked",
@@ -100,7 +91,6 @@ impl MirRuntimeIntrinsic {
             Self::BufferBoolLoadUnchecked => "buffer_bool_load_unchecked",
             Self::ListPipelineFusionHit => "list_pipeline_fusion_hit",
             Self::VectorLenKnown => "vector_len_known",
-            Self::VectorBorrowedSliceHit => "vector_borrowed_slice_hit",
             Self::VectorGetUncheckedGuarded => "vector_get_unchecked_guarded",
             Self::VectorLoadUnchecked => "vector_load_unchecked",
             Self::StringBuilderNew => "string_builder_new",
@@ -113,8 +103,6 @@ impl MirRuntimeIntrinsic {
             Self::StringBuilderLen => "string_builder_len",
             Self::StringBuilderClear => "string_builder_clear",
             Self::StringBuilderFinish => "string_builder_finish",
-            Self::TaskReadyValue => "task_ready_value",
-            Self::TaskAwaitReadyFast => "task_await_ready_fast",
             Self::TaskElisionHit => "task_elision_hit",
             Self::JsonLiteralSpecializationHit => "json_literal_specialization_hit",
         }
@@ -125,7 +113,6 @@ impl MirRuntimeIntrinsic {
             Self::ListLenKnown => "talqor_intrinsic_list_len_known",
             Self::ListPushReserved => "talqor_intrinsic_list_push_reserved",
             Self::ListIterNextFast => "talqor_intrinsic_list_iter_next_fast",
-            Self::ListBorrowedSliceHit => "talqor_intrinsic_list_borrowed_slice_hit",
             Self::ListGetDataFusedI64 => "talqor_intrinsic_list_get_data_fused_i64",
             Self::BufferI64New => "talqor_intrinsic_buffer_i64_new",
             Self::BufferI64PushUnchecked => "talqor_intrinsic_buffer_i64_push_unchecked",
@@ -139,7 +126,6 @@ impl MirRuntimeIntrinsic {
             Self::BufferBoolLoadUnchecked => "talqor_intrinsic_buffer_bool_load_unchecked",
             Self::ListPipelineFusionHit => "talqor_intrinsic_list_pipeline_fusion_hit",
             Self::VectorLenKnown => "talqor_intrinsic_vector_len_known",
-            Self::VectorBorrowedSliceHit => "talqor_intrinsic_vector_borrowed_slice_hit",
             Self::VectorGetUncheckedGuarded => "talqor_intrinsic_vector_get_unchecked_guarded",
             Self::VectorLoadUnchecked => "talqor_intrinsic_vector_load_unchecked",
             Self::StringBuilderNew => "talqor_intrinsic_string_builder_new",
@@ -154,8 +140,6 @@ impl MirRuntimeIntrinsic {
             Self::StringBuilderLen => "talqor_intrinsic_string_builder_len",
             Self::StringBuilderClear => "talqor_intrinsic_string_builder_clear",
             Self::StringBuilderFinish => "talqor_intrinsic_string_builder_finish",
-            Self::TaskReadyValue => "talqor_intrinsic_task_ready_value",
-            Self::TaskAwaitReadyFast => "talqor_intrinsic_task_await_ready_fast",
             Self::TaskElisionHit => "talqor_intrinsic_task_elision_hit",
             Self::JsonLiteralSpecializationHit => {
                 "talqor_intrinsic_json_literal_specialization_hit"
@@ -168,7 +152,6 @@ impl MirRuntimeIntrinsic {
             Self::ListLenKnown => "talqor_list_len",
             Self::ListPushReserved => "talqor_list_push",
             Self::ListIterNextFast => "talqor_iter_next_data",
-            Self::ListBorrowedSliceHit => "talqor_list_len",
             Self::ListGetDataFusedI64 => "talqor_list_get_data",
             Self::BufferI64New => "talqor_list_with_capacity",
             Self::BufferI64PushUnchecked => "talqor_list_push",
@@ -182,7 +165,6 @@ impl MirRuntimeIntrinsic {
             Self::BufferBoolLoadUnchecked => "talqor_list_get_data",
             Self::ListPipelineFusionHit => "talqor_list_len",
             Self::VectorLenKnown => "talqor_vec_len",
-            Self::VectorBorrowedSliceHit => "talqor_vec_len",
             Self::VectorGetUncheckedGuarded => "talqor_vec_get",
             Self::VectorLoadUnchecked => "talqor_vec_get",
             Self::StringBuilderNew => "talqor_str_lit",
@@ -195,8 +177,6 @@ impl MirRuntimeIntrinsic {
             Self::StringBuilderLen => "talqor_str_len",
             Self::StringBuilderClear => "talqor_intrinsic_string_builder_clear",
             Self::StringBuilderFinish => "talqor_str_lit",
-            Self::TaskReadyValue => "talqor_task_new",
-            Self::TaskAwaitReadyFast => "talqor_task_await_result",
             Self::TaskElisionHit => "talqor_task_run",
             Self::JsonLiteralSpecializationHit => "talqor_json_dumps_dict",
         }
@@ -207,7 +187,6 @@ impl MirRuntimeIntrinsic {
             Self::ListLenKnown => &[TyKind::List],
             Self::ListPushReserved => &[TyKind::List, TyKind::Int64, TyKind::Int64],
             Self::ListIterNextFast => &[TyKind::Iterator],
-            Self::ListBorrowedSliceHit => &[TyKind::List],
             Self::ListGetDataFusedI64 => &[TyKind::List, TyKind::Int64],
             Self::BufferI64New => &[TyKind::Int64],
             Self::BufferI64PushUnchecked => &[TyKind::List, TyKind::Int64],
@@ -221,7 +200,6 @@ impl MirRuntimeIntrinsic {
             Self::BufferBoolLoadUnchecked => &[TyKind::List, TyKind::Int64],
             Self::ListPipelineFusionHit => &[TyKind::Int64],
             Self::VectorLenKnown => &[TyKind::Vector],
-            Self::VectorBorrowedSliceHit => &[TyKind::Vector],
             Self::VectorGetUncheckedGuarded => &[TyKind::Vector, TyKind::Int64],
             Self::VectorLoadUnchecked => &[TyKind::Vector, TyKind::Int64],
             Self::StringBuilderNew => &[TyKind::Int64],
@@ -241,8 +219,6 @@ impl MirRuntimeIntrinsic {
             Self::StringBuilderLen => &[TyKind::String],
             Self::StringBuilderClear => &[TyKind::String],
             Self::StringBuilderFinish => &[TyKind::String],
-            Self::TaskReadyValue => &[TyKind::Int64, TyKind::Int64],
-            Self::TaskAwaitReadyFast => &[TyKind::Task, TyKind::Task],
             Self::TaskElisionHit => &[TyKind::Int64],
             Self::JsonLiteralSpecializationHit => &[TyKind::Int64],
         }
@@ -253,7 +229,6 @@ impl MirRuntimeIntrinsic {
             Self::ListLenKnown => TyKind::Int64,
             Self::ListPushReserved => TyKind::Void,
             Self::ListIterNextFast => TyKind::Int64,
-            Self::ListBorrowedSliceHit => TyKind::Int64,
             Self::ListGetDataFusedI64 => TyKind::Int64,
             Self::BufferI64New => TyKind::List,
             Self::BufferI64PushUnchecked => TyKind::Void,
@@ -267,7 +242,6 @@ impl MirRuntimeIntrinsic {
             Self::BufferBoolLoadUnchecked => TyKind::Bool,
             Self::ListPipelineFusionHit => TyKind::Int64,
             Self::VectorLenKnown => TyKind::Int64,
-            Self::VectorBorrowedSliceHit => TyKind::Int64,
             Self::VectorGetUncheckedGuarded => TyKind::Float64,
             Self::VectorLoadUnchecked => TyKind::Float64,
             Self::StringBuilderNew => TyKind::String,
@@ -280,8 +254,6 @@ impl MirRuntimeIntrinsic {
             Self::StringBuilderLen => TyKind::Int64,
             Self::StringBuilderClear => TyKind::String,
             Self::StringBuilderFinish => TyKind::String,
-            Self::TaskReadyValue => TyKind::Task,
-            Self::TaskAwaitReadyFast => TyKind::Int64,
             Self::TaskElisionHit => TyKind::Int64,
             Self::JsonLiteralSpecializationHit => TyKind::Int64,
         }
@@ -305,9 +277,7 @@ impl MirRuntimeIntrinsic {
             | Self::BufferBoolPushUnchecked
             | Self::BufferI64Clear
             | Self::ListIterNextFast
-            | Self::ListBorrowedSliceHit
             | Self::ListPipelineFusionHit
-            | Self::VectorBorrowedSliceHit
             | Self::StringBuilderAppendLiteral
             | Self::StringBuilderAppendValue
             | Self::StringBuilderAppendInt
@@ -315,14 +285,12 @@ impl MirRuntimeIntrinsic {
             | Self::StringBuilderAppendFloat
             | Self::StringBuilderAppendBool
             | Self::StringBuilderClear
-            | Self::TaskAwaitReadyFast
             | Self::TaskElisionHit
             | Self::JsonLiteralSpecializationHit => RuntimeEffect::Impure,
             Self::StringBuilderNew
             | Self::BufferI64New
             | Self::BufferF64New
-            | Self::BufferBoolNew
-            | Self::TaskReadyValue => RuntimeEffect::AllocOnly,
+            | Self::BufferBoolNew => RuntimeEffect::AllocOnly,
         }
     }
 
@@ -332,9 +300,7 @@ impl MirRuntimeIntrinsic {
     pub const fn is_diagnostic_marker(self) -> bool {
         matches!(
             self,
-            Self::ListBorrowedSliceHit
-                | Self::ListPipelineFusionHit
-                | Self::VectorBorrowedSliceHit
+            Self::ListPipelineFusionHit
                 | Self::TaskElisionHit
                 | Self::JsonLiteralSpecializationHit
         )
@@ -376,7 +342,7 @@ impl MirPass for DiagnosticMarkerLoweringPass {
                 let mut executable = Vec::with_capacity(block.stmts.len());
                 for stmt in std::mem::take(&mut block.stmts) {
                     let MirStmt::Assign(dst, rvalue) = &stmt;
-                    let MirRValue::RuntimeCall { func, args, .. } = rvalue else {
+                    let MirRValue::RuntimeCall { func, .. } = rvalue else {
                         executable.push(stmt);
                         continue;
                     };
@@ -389,28 +355,11 @@ impl MirPass for DiagnosticMarkerLoweringPass {
                         continue;
                     }
 
-                    // Borrowed-slice markers identify a semantic container. Use
-                    // that local as the stable site key so a repeated container
-                    // pass cannot double-count after the first marker is gone.
-                    let local = if matches!(
-                        intrinsic,
-                        MirRuntimeIntrinsic::ListBorrowedSliceHit
-                            | MirRuntimeIntrinsic::VectorBorrowedSliceHit
-                    ) {
-                        args.first()
-                            .and_then(|arg| match arg {
-                                crate::mir::MirOperand::Local(local) => Some(*local),
-                                _ => None,
-                            })
-                            .or(Some(*dst))
-                    } else {
-                        Some(*dst)
-                    };
                     ctx.record_compile_time_diagnostic(CompileTimeDiagnostic {
                         function: function.name.clone(),
                         marker: func.clone(),
                         block: block.id,
-                        local,
+                        local: Some(*dst),
                     });
                     changed = true;
                 }
