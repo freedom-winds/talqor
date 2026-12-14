@@ -23,7 +23,8 @@ use inkwell::context::Context;
 use inkwell::module::{Linkage, Module};
 use inkwell::types::{BasicMetadataTypeEnum, BasicTypeEnum, FunctionType};
 use inkwell::values::{
-    BasicMetadataValueEnum, BasicValue, BasicValueEnum, FunctionValue, IntValue, PointerValue,
+    BasicMetadataValueEnum, BasicValue, BasicValueEnum, FunctionValue, GlobalValue, IntValue,
+    PointerValue,
 };
 use inkwell::{AddressSpace, FloatPredicate, IntPredicate};
 
@@ -31,12 +32,15 @@ use crate::ast::{BinaryOp, UnaryOp};
 use crate::hir::{HirExternFunction, TyKind};
 use crate::mir::opt::MirRuntimeIntrinsic;
 use crate::mir::*;
+use crate::runtime;
 use crate::{LlvmCodegenOptions, LlvmCpuTarget};
 
 use super::{
-    arc_cleanup_tag, backend_runtime_fast_path, runtime_signature_is, BackendRuntimeFastPath,
-    TypedBufferElement, TALQOR_CONTAINER_LEN_OFFSET, TALQOR_LIST_DATA_PTR_OFFSET,
-    TALQOR_LIST_I64_ELEMENT_BYTES, TALQOR_VECTOR_DATA_PTR_OFFSET, TALQOR_VECTOR_ELEMENT_BYTES,
+    arc_cleanup_tag, backend_runtime_fast_path, build_type_meta_words, is_i64_word_ty,
+    is_inline_direct_slot_base_access, runtime_signature_is, type_meta_symbol_name,
+    BackendRuntimeFastPath, StackStructAnalysis, TypedBufferElement, TALQOR_CONTAINER_LEN_OFFSET,
+    TALQOR_LIST_DATA_PTR_OFFSET, TALQOR_LIST_I64_ELEMENT_BYTES, TALQOR_VECTOR_DATA_PTR_OFFSET,
+    TALQOR_VECTOR_ELEMENT_BYTES,
 };
 
 // ---------------------------------------------------------------------------
@@ -84,11 +88,12 @@ pub(super) fn lower_module_in_context<'ctx>(
 
     let mut lowering = Lowering::new(context, &module, &builder);
     lowering.declare_runtime_functions();
+    lowering.declare_type_metadata(mir);
     lowering.declare_extern_functions(&mir.externs);
     lowering.declare_user_functions(&mir.functions);
 
     for func in &mir.functions {
-        lowering.define_function(func)?;
+        lowering.define_function(func, mir)?;
     }
 
     // Structural sanity check before handing the IR to clang.
@@ -109,6 +114,7 @@ struct Lowering<'ctx, 'a> {
     builder: &'a Builder<'ctx>,
     runtime_funcs: HashMap<String, FunctionValue<'ctx>>,
     user_funcs: HashMap<String, FunctionValue<'ctx>>,
+    type_meta: HashMap<i64, GlobalValue<'ctx>>,
 }
 
 impl<'ctx, 'a> Lowering<'ctx, 'a> {
@@ -119,6 +125,31 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
             builder,
             runtime_funcs: HashMap::new(),
             user_funcs: HashMap::new(),
+            type_meta: HashMap::new(),
+        }
+    }
+
+    fn declare_type_metadata(&mut self, mir: &MirModule) {
+        let i64t = self.ctx.i64_type();
+        for layout in mir.type_layouts.values() {
+            if self.type_meta.contains_key(&layout.type_id) {
+                continue;
+            }
+            let words = build_type_meta_words(layout);
+            let arr_ty = i64t.array_type(words.len() as u32);
+            let word_vals: Vec<IntValue<'ctx>> = words
+                .iter()
+                .map(|&w| i64t.const_int(w as u64, true))
+                .collect();
+            let init = i64t.const_array(&word_vals);
+            let sym_name = type_meta_symbol_name(layout.type_id);
+            let global = self.module.add_global(arr_ty, None, &sym_name);
+            global.set_linkage(Linkage::Internal);
+            global.set_initializer(&init);
+            global.set_constant(true);
+            global.set_unnamed_addr(true);
+            global.set_alignment(8);
+            self.type_meta.insert(layout.type_id, global);
         }
     }
 
@@ -151,6 +182,18 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                 &[RtTy::I64, RtTy::I64],
                 Some(RtTy::I64),
             ),
+            ("talqor_obj_alloc_meta", &[RtTy::I64], Some(RtTy::I64)),
+            (
+                "talqor_struct_box_meta",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_struct_unbox_meta",
+                &[RtTy::I64, RtTy::I64, RtTy::I64],
+                None,
+            ),
+            ("talqor_null_obj_error", &[], None),
             ("talqor_obj_get", &[RtTy::I64, RtTy::I64], Some(RtTy::I64)),
             (
                 "talqor_obj_get_f64",
@@ -174,6 +217,69 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                 None,
             ),
             ("talqor_obj_clone", &[RtTy::I64], Some(RtTy::I64)),
+            // Milestone 2A fixed-layout object & stack-struct intrinsic fallbacks
+            (
+                "talqor_intrinsic_obj_alloc_fixed",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_intrinsic_struct_stack_alloc",
+                &[RtTy::I64, RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_intrinsic_mem_load_i64",
+                &[RtTy::I64, RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_intrinsic_mem_load_f64",
+                &[RtTy::I64, RtTy::I64, RtTy::I64],
+                Some(RtTy::F64),
+            ),
+            (
+                "talqor_intrinsic_mem_store_i64",
+                &[RtTy::I64, RtTy::I64, RtTy::I64, RtTy::I64],
+                None,
+            ),
+            (
+                "talqor_intrinsic_mem_store_f64",
+                &[RtTy::I64, RtTy::I64, RtTy::F64, RtTy::I64],
+                None,
+            ),
+            (
+                "talqor_intrinsic_obj_load_ptr",
+                &[RtTy::I64, RtTy::I64, RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_intrinsic_obj_store_ptr",
+                &[
+                    RtTy::I64,
+                    RtTy::I64,
+                    RtTy::I64,
+                    RtTy::I64,
+                    RtTy::I64,
+                    RtTy::I64,
+                ],
+                None,
+            ),
+            (
+                "talqor_intrinsic_struct_box",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_intrinsic_struct_unbox",
+                &[RtTy::I64, RtTy::I64, RtTy::I64],
+                None,
+            ),
+            (
+                "talqor_intrinsic_ptr_offset",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
             // List operations
             ("talqor_list_new", &[], Some(RtTy::I64)),
             ("talqor_list_with_capacity", &[RtTy::I64], Some(RtTy::I64)),
@@ -1042,11 +1148,13 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
 
     // --- Function definition ---
 
-    fn define_function(&mut self, func: &MirFunction) -> Result<(), String> {
+    fn define_function(&mut self, func: &MirFunction, mir: &MirModule) -> Result<(), String> {
         let fn_val = *self
             .user_funcs
             .get(&func.name)
             .ok_or_else(|| format!("undeclared function: {}", func.name))?;
+
+        let stack_analysis = StackStructAnalysis::analyze(func, mir);
 
         // Entry block: allocas for each MIR local.
         let entry = self.ctx.append_basic_block(fn_val, "entry");
@@ -1082,6 +1190,28 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
             }
         }
 
+        // Allocate and zero-initialize stack-inline value-struct slots ONCE in entry block
+        // before jumping to b0 (never inside loops!) so LLVM 18 SROA promotes unescaped slots.
+        let mut slot_ptrs: HashMap<u32, PointerValue<'ctx>> = HashMap::new();
+        for desc in &stack_analysis.slots {
+            let arr_ty = self.ctx.i64_type().array_type(desc.num_words());
+            let slot_ptr = self
+                .builder
+                .build_alloca(arr_ty, &format!("struct_slot_{}", desc.slot_id))
+                .map_err(|e| format!("struct slot alloca: {}", e))?;
+            if let Some(inst) = slot_ptr.as_instruction() {
+                let _ = inst.set_alignment(8);
+            }
+            let byte_len = self
+                .ctx
+                .i64_type()
+                .const_int(u64::from(desc.aligned_bytes()), false);
+            self.builder
+                .build_memset(slot_ptr, 8, self.ctx.i8_type().const_zero(), byte_len)
+                .map_err(|e| format!("struct slot zeroinit: {}", e))?;
+            slot_ptrs.insert(desc.slot_id, slot_ptr);
+        }
+
         // Create a LLVM basic block for every MIR block.
         let mut mir_bbs: Vec<BasicBlock<'ctx>> = Vec::with_capacity(func.blocks.len());
         for i in 0..func.blocks.len() {
@@ -1113,7 +1243,13 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                 }
                 match &mir_block.stmts[stmt_idx] {
                     MirStmt::Assign(dst, rvalue) => {
-                        let val = self.emit_rvalue(rvalue, &allocas, &func.locals);
+                        let val = self.emit_rvalue(
+                            rvalue,
+                            &allocas,
+                            &stack_analysis,
+                            &slot_ptrs,
+                            &func.locals,
+                        );
                         // Coerce if the rvalue came back with a type that
                         // differs from the slot (can happen for int<->float
                         // reinterpretations used as a poor-man's cast).
@@ -1143,6 +1279,9 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                                 func.sig.params.len(),
                                 ret_local,
                                 &func.moved_locals,
+                                mir,
+                                &stack_analysis,
+                                &slot_ptrs,
                             );
                         }
                         if func.sig.return_ty == TyKind::Void {
@@ -1165,6 +1304,9 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                                 func.sig.params.len(),
                                 None,
                                 &func.moved_locals,
+                                mir,
+                                &stack_analysis,
+                                &slot_ptrs,
                             );
                         }
                         self.builder
@@ -1245,6 +1387,7 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
         coerce_basic(self.builder, val, expected)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn try_emit_runtime_intrinsic_fast_path(
         &self,
         func: &str,
@@ -1252,6 +1395,8 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
         arg_types: &[TyKind],
         ret_ty: &TyKind,
         allocas: &[PointerValue<'ctx>],
+        stack_analysis: &StackStructAnalysis,
+        slot_ptrs: &HashMap<u32, PointerValue<'ctx>>,
         locals: &[MirLocal],
     ) -> Option<BasicValueEnum<'ctx>> {
         match backend_runtime_fast_path(func)? {
@@ -1462,7 +1607,714 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                     self.ctx.i64_type().into(),
                 ))
             }
+            BackendRuntimeFastPath::ObjAllocFixed => {
+                let [MirOperand::ConstInt(type_id), num_slots] = args else {
+                    return None;
+                };
+                if arg_types.len() != 2
+                    || !arg_types.iter().all(is_i64_word_ty)
+                    || !is_i64_word_ty(ret_ty)
+                {
+                    return None;
+                }
+                if let Some(&global) = self.type_meta.get(type_id) {
+                    let meta_addr = self.type_meta_addr(global);
+                    Some(self.call_rt(
+                        "talqor_obj_alloc_meta",
+                        &[basic_to_meta(meta_addr.as_basic_value_enum())],
+                        false,
+                    ))
+                } else {
+                    let tid_val = self.ctx.i64_type().const_int(*type_id as u64, true);
+                    let slots_val =
+                        self.load_operand_as(num_slots, allocas, locals, self.ctx.i64_type().into());
+                    Some(self.call_rt(
+                        "talqor_obj_new",
+                        &[
+                            basic_to_meta(tid_val.as_basic_value_enum()),
+                            basic_to_meta(slots_val),
+                        ],
+                        false,
+                    ))
+                }
+            }
+            BackendRuntimeFastPath::StructStackAlloc => {
+                let [MirOperand::ConstInt(slot_id), MirOperand::ConstInt(_), MirOperand::ConstInt(byte_size)] =
+                    args
+                else {
+                    return None;
+                };
+                if *slot_id < 0
+                    || *byte_size < 0
+                    || arg_types.len() != 3
+                    || !arg_types.iter().all(is_i64_word_ty)
+                    || !is_i64_word_ty(ret_ty)
+                {
+                    return None;
+                }
+                let sid = *slot_id as u32;
+                let &slot_ptr = slot_ptrs.get(&sid)?;
+                if stack_analysis.escaped_i64_slots.contains(&sid) {
+                    Some(
+                        self.builder
+                            .build_ptr_to_int(slot_ptr, self.ctx.i64_type(), "struct_slot_addr")
+                            .expect("struct slot ptr_to_int")
+                            .as_basic_value_enum(),
+                    )
+                } else {
+                    Some(self.ctx.i64_type().const_zero().as_basic_value_enum())
+                }
+            }
+            BackendRuntimeFastPath::MemLoadI64 => {
+                if !is_inline_direct_slot_base_access(func, args, arg_types, ret_ty) {
+                    return None;
+                }
+                let [base_op, MirOperand::ConstInt(offset), MirOperand::ConstInt(check_null)] =
+                    args
+                else {
+                    return None;
+                };
+                Some(self.emit_llvm_mem_load(
+                    self.ctx.i64_type().into(),
+                    false,
+                    base_op,
+                    *offset,
+                    *check_null,
+                    allocas,
+                    stack_analysis,
+                    slot_ptrs,
+                    locals,
+                ))
+            }
+            BackendRuntimeFastPath::MemLoadF64 => {
+                if !is_inline_direct_slot_base_access(func, args, arg_types, ret_ty) {
+                    return None;
+                }
+                let [base_op, MirOperand::ConstInt(offset), MirOperand::ConstInt(check_null)] =
+                    args
+                else {
+                    return None;
+                };
+                Some(self.emit_llvm_mem_load(
+                    self.ctx.f64_type().into(),
+                    true,
+                    base_op,
+                    *offset,
+                    *check_null,
+                    allocas,
+                    stack_analysis,
+                    slot_ptrs,
+                    locals,
+                ))
+            }
+            BackendRuntimeFastPath::MemStoreI64 => {
+                if !is_inline_direct_slot_base_access(func, args, arg_types, ret_ty) {
+                    return None;
+                }
+                let [base_op, MirOperand::ConstInt(offset), val_op, MirOperand::ConstInt(check_null)] =
+                    args
+                else {
+                    return None;
+                };
+                let val = self.load_operand_as(val_op, allocas, locals, self.ctx.i64_type().into());
+                Some(self.emit_llvm_mem_store(
+                    val,
+                    base_op,
+                    *offset,
+                    *check_null,
+                    allocas,
+                    stack_analysis,
+                    slot_ptrs,
+                    locals,
+                ))
+            }
+            BackendRuntimeFastPath::MemStoreF64 => {
+                if !is_inline_direct_slot_base_access(func, args, arg_types, ret_ty) {
+                    return None;
+                }
+                let [base_op, MirOperand::ConstInt(offset), val_op, MirOperand::ConstInt(check_null)] =
+                    args
+                else {
+                    return None;
+                };
+                let val = self.load_operand_as(val_op, allocas, locals, self.ctx.f64_type().into());
+                Some(self.emit_llvm_mem_store(
+                    val,
+                    base_op,
+                    *offset,
+                    *check_null,
+                    allocas,
+                    stack_analysis,
+                    slot_ptrs,
+                    locals,
+                ))
+            }
+            BackendRuntimeFastPath::ObjLoadPtr => {
+                if !is_inline_direct_slot_base_access(func, args, arg_types, ret_ty) {
+                    return None;
+                }
+                let [base_op, MirOperand::ConstInt(offset), MirOperand::ConstInt(tag), MirOperand::ConstInt(check_null)] =
+                    args
+                else {
+                    return None;
+                };
+                let i64t = self.ctx.i64_type();
+                if let MirOperand::Local(base_id) = base_op {
+                    if let Some(slot_id) = stack_analysis.direct_slot_of(*base_id) {
+                        if let Some(&slot_ptr) = slot_ptrs.get(&slot_id) {
+                            let field_ptr = self.gep_i8(slot_ptr, *offset, "struct_ptr_field");
+                            let val = self
+                                .builder
+                                .build_load(i64t, field_ptr, "struct_ptr_val")
+                                .expect("load struct ptr field")
+                                .into_int_value();
+                            self.emit_retain_if_nonnull(*tag, val);
+                            return Some(val.as_basic_value_enum());
+                        }
+                    }
+                }
+                let base_val = self
+                    .load_operand_as(base_op, allocas, locals, i64t.into())
+                    .into_int_value();
+                match *check_null {
+                    0 => {
+                        let base_ptr = self.ptr_from_i64(base_val, "obj_base_ptr");
+                        let field_ptr = self.gep_i8(base_ptr, *offset, "obj_field_ptr");
+                        let val = self
+                            .builder
+                            .build_load(i64t, field_ptr, "obj_ptr_val")
+                            .expect("load obj ptr")
+                            .into_int_value();
+                        self.emit_retain_if_nonnull(*tag, val);
+                        Some(val.as_basic_value_enum())
+                    }
+                    1 => {
+                        self.emit_llvm_nonnull_trap_guard(base_val);
+                        let base_ptr = self.ptr_from_i64(base_val, "obj_base_ptr");
+                        let field_ptr = self.gep_i8(base_ptr, *offset, "obj_field_ptr");
+                        let val = self
+                            .builder
+                            .build_load(i64t, field_ptr, "obj_ptr_val")
+                            .expect("load obj ptr")
+                            .into_int_value();
+                        self.emit_retain_if_nonnull(*tag, val);
+                        Some(val.as_basic_value_enum())
+                    }
+                    _ => {
+                        let function = self.current_function();
+                        let zero = i64t.const_zero();
+                        let is_null = self
+                            .builder
+                            .build_int_compare(IntPredicate::EQ, base_val, zero, "obj_is_null")
+                            .expect("obj null cmp");
+                        let null_bb = self.ctx.append_basic_block(function, "obj_null_err");
+                        let load_bb = self.ctx.append_basic_block(function, "obj_nonnull");
+                        let done_bb = self.ctx.append_basic_block(function, "obj_done");
+                        self.builder
+                            .build_conditional_branch(is_null, null_bb, load_bb)
+                            .expect("obj null br");
+
+                        self.builder.position_at_end(null_bb);
+                        self.call_rt("talqor_null_obj_error", &[], true);
+                        self.builder
+                            .build_unconditional_branch(done_bb)
+                            .expect("obj null done");
+                        let null_end = self.builder.get_insert_block().expect("obj null end");
+
+                        self.builder.position_at_end(load_bb);
+                        let base_ptr = self.ptr_from_i64(base_val, "obj_base_ptr");
+                        let field_ptr = self.gep_i8(base_ptr, *offset, "obj_field_ptr");
+                        let val = self
+                            .builder
+                            .build_load(i64t, field_ptr, "obj_ptr_val")
+                            .expect("load obj ptr")
+                            .into_int_value();
+                        self.emit_retain_if_nonnull(*tag, val);
+                        self.builder
+                            .build_unconditional_branch(done_bb)
+                            .expect("obj load done");
+                        let load_end = self.builder.get_insert_block().expect("obj load end");
+
+                        self.builder.position_at_end(done_bb);
+                        let phi = self
+                            .builder
+                            .build_phi(i64t, "obj_ptr_res")
+                            .expect("obj ptr phi");
+                        phi.add_incoming(&[(&zero, null_end), (&val, load_end)]);
+                        Some(phi.as_basic_value())
+                    }
+                }
+            }
+            BackendRuntimeFastPath::ObjStorePtr => {
+                if !is_inline_direct_slot_base_access(func, args, arg_types, ret_ty) {
+                    return None;
+                }
+                let [base_op, MirOperand::ConstInt(offset), MirOperand::ConstInt(tag), new_val_op, MirOperand::ConstInt(retain_new), MirOperand::ConstInt(check_null)] =
+                    args
+                else {
+                    return None;
+                };
+                let i64t = self.ctx.i64_type();
+                let should_retain_new =
+                    *retain_new != 0 && !matches!(new_val_op, MirOperand::ConstInt(0));
+                if let MirOperand::Local(base_id) = base_op {
+                    if let Some(slot_id) = stack_analysis.direct_slot_of(*base_id) {
+                        if let Some(&slot_ptr) = slot_ptrs.get(&slot_id) {
+                            let new_val = self
+                                .load_operand_as(new_val_op, allocas, locals, i64t.into())
+                                .into_int_value();
+                            if should_retain_new {
+                                self.emit_retain_if_nonnull(*tag, new_val);
+                            }
+                            let field_ptr = self.gep_i8(slot_ptr, *offset, "struct_ptr_field");
+                            let old_val = self
+                                .builder
+                                .build_load(i64t, field_ptr, "struct_old_ptr")
+                                .expect("load struct old ptr")
+                                .into_int_value();
+                            self.builder
+                                .build_store(field_ptr, new_val)
+                                .expect("store struct new ptr");
+                            self.emit_release_if_nonnull(*tag, old_val);
+                            return Some(i64t.const_zero().as_basic_value_enum());
+                        }
+                    }
+                }
+                let base_val = self
+                    .load_operand_as(base_op, allocas, locals, i64t.into())
+                    .into_int_value();
+                let new_val = self
+                    .load_operand_as(new_val_op, allocas, locals, i64t.into())
+                    .into_int_value();
+                match *check_null {
+                    0 => {
+                        if should_retain_new {
+                            self.emit_retain_if_nonnull(*tag, new_val);
+                        }
+                        let base_ptr = self.ptr_from_i64(base_val, "obj_base_ptr");
+                        let field_ptr = self.gep_i8(base_ptr, *offset, "obj_field_ptr");
+                        let old_val = self
+                            .builder
+                            .build_load(i64t, field_ptr, "obj_old_ptr")
+                            .expect("load obj old ptr")
+                            .into_int_value();
+                        self.builder
+                            .build_store(field_ptr, new_val)
+                            .expect("store obj new ptr");
+                        self.emit_release_if_nonnull(*tag, old_val);
+                        Some(i64t.const_zero().as_basic_value_enum())
+                    }
+                    1 => {
+                        self.emit_llvm_nonnull_trap_guard(base_val);
+                        if should_retain_new {
+                            self.emit_retain_if_nonnull(*tag, new_val);
+                        }
+                        let base_ptr = self.ptr_from_i64(base_val, "obj_base_ptr");
+                        let field_ptr = self.gep_i8(base_ptr, *offset, "obj_field_ptr");
+                        let old_val = self
+                            .builder
+                            .build_load(i64t, field_ptr, "obj_old_ptr")
+                            .expect("load obj old ptr")
+                            .into_int_value();
+                        self.builder
+                            .build_store(field_ptr, new_val)
+                            .expect("store obj new ptr");
+                        self.emit_release_if_nonnull(*tag, old_val);
+                        Some(i64t.const_zero().as_basic_value_enum())
+                    }
+                    _ => {
+                        let function = self.current_function();
+                        let zero = i64t.const_zero();
+                        let is_null = self
+                            .builder
+                            .build_int_compare(IntPredicate::EQ, base_val, zero, "obj_is_null")
+                            .expect("obj null cmp");
+                        let null_bb = self.ctx.append_basic_block(function, "obj_null_err");
+                        let store_bb = self.ctx.append_basic_block(function, "obj_nonnull");
+                        let done_bb = self.ctx.append_basic_block(function, "obj_done");
+                        self.builder
+                            .build_conditional_branch(is_null, null_bb, store_bb)
+                            .expect("obj null br");
+
+                        self.builder.position_at_end(null_bb);
+                        self.call_rt("talqor_null_obj_error", &[], true);
+                        self.builder
+                            .build_unconditional_branch(done_bb)
+                            .expect("obj null done");
+
+                        self.builder.position_at_end(store_bb);
+                        if should_retain_new {
+                            self.emit_retain_if_nonnull(*tag, new_val);
+                        }
+                        let base_ptr = self.ptr_from_i64(base_val, "obj_base_ptr");
+                        let field_ptr = self.gep_i8(base_ptr, *offset, "obj_field_ptr");
+                        let old_val = self
+                            .builder
+                            .build_load(i64t, field_ptr, "obj_old_ptr")
+                            .expect("load obj old ptr")
+                            .into_int_value();
+                        self.builder
+                            .build_store(field_ptr, new_val)
+                            .expect("store obj new ptr");
+                        self.emit_release_if_nonnull(*tag, old_val);
+                        self.builder
+                            .build_unconditional_branch(done_bb)
+                            .expect("obj store done");
+
+                        self.builder.position_at_end(done_bb);
+                        Some(zero.as_basic_value_enum())
+                    }
+                }
+            }
+            BackendRuntimeFastPath::StructBox => {
+                let [src_ptr_op, MirOperand::ConstInt(type_id)] = args else {
+                    return None;
+                };
+                if arg_types.len() != 2
+                    || !arg_types.iter().all(is_i64_word_ty)
+                    || !is_i64_word_ty(ret_ty)
+                {
+                    return None;
+                }
+                let &global = self.type_meta.get(type_id)?;
+                let src_ptr_i64 =
+                    self.load_operand_as(src_ptr_op, allocas, locals, self.ctx.i64_type().into());
+                let meta_addr = self.type_meta_addr(global);
+                Some(self.call_rt(
+                    "talqor_struct_box_meta",
+                    &[
+                        basic_to_meta(src_ptr_i64),
+                        basic_to_meta(meta_addr.as_basic_value_enum()),
+                    ],
+                    false,
+                ))
+            }
+            BackendRuntimeFastPath::StructUnbox => {
+                let [dst_ptr_op, box_ptr_op, MirOperand::ConstInt(type_id)] = args else {
+                    return None;
+                };
+                if arg_types.len() != 3
+                    || !arg_types.iter().all(is_i64_word_ty)
+                    || *ret_ty != TyKind::Void
+                {
+                    return None;
+                }
+                let &global = self.type_meta.get(type_id)?;
+                let dst_ptr_i64 =
+                    self.load_operand_as(dst_ptr_op, allocas, locals, self.ctx.i64_type().into());
+                let box_ptr_i64 =
+                    self.load_operand_as(box_ptr_op, allocas, locals, self.ctx.i64_type().into());
+                let meta_addr = self.type_meta_addr(global);
+                Some(self.call_rt(
+                    "talqor_struct_unbox_meta",
+                    &[
+                        basic_to_meta(dst_ptr_i64),
+                        basic_to_meta(box_ptr_i64),
+                        basic_to_meta(meta_addr.as_basic_value_enum()),
+                    ],
+                    true,
+                ))
+            }
+            BackendRuntimeFastPath::PtrOffset => {
+                if args.len() != 2
+                    || arg_types != [TyKind::Int64, TyKind::Int64]
+                    || *ret_ty != TyKind::Int64
+                {
+                    return None;
+                }
+                let i64t = self.ctx.i64_type();
+                let base = self
+                    .load_operand_as(&args[0], allocas, locals, i64t.into())
+                    .into_int_value();
+                let off = self
+                    .load_operand_as(&args[1], allocas, locals, i64t.into())
+                    .into_int_value();
+                Some(
+                    self.builder
+                        .build_int_add(base, off, "ptr_offset")
+                        .expect("ptr_offset")
+                        .as_basic_value_enum(),
+                )
+            }
         }
+    }
+
+    fn type_meta_addr(&self, global: GlobalValue<'ctx>) -> IntValue<'ctx> {
+        self.builder
+            .build_ptr_to_int(
+                global.as_pointer_value(),
+                self.ctx.i64_type(),
+                "type_meta_addr",
+            )
+            .expect("type meta ptr_to_int")
+    }
+
+    fn gep_i8(&self, base_ptr: PointerValue<'ctx>, byte_offset: i64, name: &str) -> PointerValue<'ctx> {
+        let off_val = self.ctx.i64_type().const_int(byte_offset as u64, true);
+        unsafe {
+            self.builder
+                .build_in_bounds_gep(self.ctx.i8_type(), base_ptr, &[off_val], name)
+                .expect("inbounds i8 gep")
+        }
+    }
+
+    fn emit_llvm_nonnull_trap_guard(&self, base_val: IntValue<'ctx>) {
+        let function = self.current_function();
+        let zero = self.ctx.i64_type().const_zero();
+        let is_null = self
+            .builder
+            .build_int_compare(IntPredicate::EQ, base_val, zero, "obj_is_null")
+            .expect("obj null cmp");
+        let trap_bb = self.ctx.append_basic_block(function, "null_trap");
+        let nonnull_bb = self.ctx.append_basic_block(function, "nonnull");
+        self.builder
+            .build_conditional_branch(is_null, trap_bb, nonnull_bb)
+            .expect("obj null trap br");
+        self.builder.position_at_end(trap_bb);
+        self.emit_llvm_trap();
+        self.builder.position_at_end(nonnull_bb);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_llvm_mem_load(
+        &self,
+        val_ty: BasicTypeEnum<'ctx>,
+        is_f64: bool,
+        base_op: &MirOperand,
+        offset: i64,
+        check_null: i64,
+        allocas: &[PointerValue<'ctx>],
+        stack_analysis: &StackStructAnalysis,
+        slot_ptrs: &HashMap<u32, PointerValue<'ctx>>,
+        locals: &[MirLocal],
+    ) -> BasicValueEnum<'ctx> {
+        if let MirOperand::Local(base_id) = base_op {
+            if let Some(slot_id) = stack_analysis.direct_slot_of(*base_id) {
+                if let Some(&slot_ptr) = slot_ptrs.get(&slot_id) {
+                    let field_ptr = self.gep_i8(slot_ptr, offset, "struct_field_ptr");
+                    return self
+                        .builder
+                        .build_load(val_ty, field_ptr, "struct_field_val")
+                        .expect("load struct field");
+                }
+            }
+        }
+        let base_val = self
+            .load_operand_as(base_op, allocas, locals, self.ctx.i64_type().into())
+            .into_int_value();
+        match check_null {
+            0 => {
+                let base_ptr = self.ptr_from_i64(base_val, "mem_base_ptr");
+                let field_ptr = self.gep_i8(base_ptr, offset, "mem_field_ptr");
+                self.builder
+                    .build_load(val_ty, field_ptr, "mem_val")
+                    .expect("mem load")
+            }
+            1 => {
+                self.emit_llvm_nonnull_trap_guard(base_val);
+                let base_ptr = self.ptr_from_i64(base_val, "mem_base_ptr");
+                let field_ptr = self.gep_i8(base_ptr, offset, "mem_field_ptr");
+                self.builder
+                    .build_load(val_ty, field_ptr, "mem_val")
+                    .expect("mem load")
+            }
+            _ => {
+                let function = self.current_function();
+                let zero_i64 = self.ctx.i64_type().const_zero();
+                let is_null = self
+                    .builder
+                    .build_int_compare(IntPredicate::EQ, base_val, zero_i64, "mem_is_null")
+                    .expect("mem null cmp");
+                let null_bb = self.ctx.append_basic_block(function, "mem_null_err");
+                let load_bb = self.ctx.append_basic_block(function, "mem_nonnull");
+                let done_bb = self.ctx.append_basic_block(function, "mem_done");
+                self.builder
+                    .build_conditional_branch(is_null, null_bb, load_bb)
+                    .expect("mem null br");
+
+                self.builder.position_at_end(null_bb);
+                self.call_rt("talqor_null_obj_error", &[], true);
+                self.builder
+                    .build_unconditional_branch(done_bb)
+                    .expect("mem null done");
+                let null_end = self.builder.get_insert_block().expect("mem null end");
+
+                self.builder.position_at_end(load_bb);
+                let base_ptr = self.ptr_from_i64(base_val, "mem_base_ptr");
+                let field_ptr = self.gep_i8(base_ptr, offset, "mem_field_ptr");
+                let loaded = self
+                    .builder
+                    .build_load(val_ty, field_ptr, "mem_val")
+                    .expect("mem load");
+                self.builder
+                    .build_unconditional_branch(done_bb)
+                    .expect("mem load done");
+                let load_end = self.builder.get_insert_block().expect("mem load end");
+
+                self.builder.position_at_end(done_bb);
+                let phi = self
+                    .builder
+                    .build_phi(val_ty, "mem_res")
+                    .expect("mem load phi");
+                let zero_val: BasicValueEnum<'ctx> = if is_f64 {
+                    self.ctx.f64_type().const_float(0.0).as_basic_value_enum()
+                } else {
+                    zero_i64.as_basic_value_enum()
+                };
+                phi.add_incoming(&[(&zero_val, null_end), (&loaded, load_end)]);
+                phi.as_basic_value()
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_llvm_mem_store(
+        &self,
+        val: BasicValueEnum<'ctx>,
+        base_op: &MirOperand,
+        offset: i64,
+        check_null: i64,
+        allocas: &[PointerValue<'ctx>],
+        stack_analysis: &StackStructAnalysis,
+        slot_ptrs: &HashMap<u32, PointerValue<'ctx>>,
+        locals: &[MirLocal],
+    ) -> BasicValueEnum<'ctx> {
+        let zero_i64 = self.ctx.i64_type().const_zero();
+        if let MirOperand::Local(base_id) = base_op {
+            if let Some(slot_id) = stack_analysis.direct_slot_of(*base_id) {
+                if let Some(&slot_ptr) = slot_ptrs.get(&slot_id) {
+                    let field_ptr = self.gep_i8(slot_ptr, offset, "struct_field_ptr");
+                    self.builder
+                        .build_store(field_ptr, val)
+                        .expect("store struct field");
+                    return zero_i64.as_basic_value_enum();
+                }
+            }
+        }
+        let base_val = self
+            .load_operand_as(base_op, allocas, locals, self.ctx.i64_type().into())
+            .into_int_value();
+        match check_null {
+            0 => {
+                let base_ptr = self.ptr_from_i64(base_val, "mem_base_ptr");
+                let field_ptr = self.gep_i8(base_ptr, offset, "mem_field_ptr");
+                self.builder.build_store(field_ptr, val).expect("mem store");
+                zero_i64.as_basic_value_enum()
+            }
+            1 => {
+                self.emit_llvm_nonnull_trap_guard(base_val);
+                let base_ptr = self.ptr_from_i64(base_val, "mem_base_ptr");
+                let field_ptr = self.gep_i8(base_ptr, offset, "mem_field_ptr");
+                self.builder.build_store(field_ptr, val).expect("mem store");
+                zero_i64.as_basic_value_enum()
+            }
+            _ => {
+                let function = self.current_function();
+                let is_null = self
+                    .builder
+                    .build_int_compare(IntPredicate::EQ, base_val, zero_i64, "mem_is_null")
+                    .expect("mem null cmp");
+                let null_bb = self.ctx.append_basic_block(function, "mem_null_err");
+                let store_bb = self.ctx.append_basic_block(function, "mem_nonnull");
+                let done_bb = self.ctx.append_basic_block(function, "mem_done");
+                self.builder
+                    .build_conditional_branch(is_null, null_bb, store_bb)
+                    .expect("mem null br");
+
+                self.builder.position_at_end(null_bb);
+                self.call_rt("talqor_null_obj_error", &[], true);
+                self.builder
+                    .build_unconditional_branch(done_bb)
+                    .expect("mem null done");
+
+                self.builder.position_at_end(store_bb);
+                let base_ptr = self.ptr_from_i64(base_val, "mem_base_ptr");
+                let field_ptr = self.gep_i8(base_ptr, offset, "mem_field_ptr");
+                self.builder.build_store(field_ptr, val).expect("mem store");
+                self.builder
+                    .build_unconditional_branch(done_bb)
+                    .expect("mem store done");
+
+                self.builder.position_at_end(done_bb);
+                zero_i64.as_basic_value_enum()
+            }
+        }
+    }
+
+    fn emit_retain_if_nonnull(&self, tag: i64, val: IntValue<'ctx>) {
+        let function = self.current_function();
+        let i64t = self.ctx.i64_type();
+        let zero = i64t.const_zero();
+        let is_nonnull = self
+            .builder
+            .build_int_compare(IntPredicate::NE, val, zero, "arc_ret_nonnull")
+            .expect("arc retain nonnull");
+        let retain_bb = self.ctx.append_basic_block(function, "arc_ret_body");
+        let cont_bb = self.ctx.append_basic_block(function, "arc_ret_cont");
+        self.builder
+            .build_conditional_branch(is_nonnull, retain_bb, cont_bb)
+            .expect("arc retain br");
+
+        self.builder.position_at_end(retain_bb);
+        if tag == runtime::TAG_OBJECT || tag == runtime::TAG_LIST {
+            let hdr_ptr = self.ptr_from_i64(val, "arc_hdr_ptr");
+            let rc = self
+                .builder
+                .build_load(i64t, hdr_ptr, "arc_rc")
+                .expect("load rc")
+                .into_int_value();
+            let next_rc = self
+                .builder
+                .build_int_add(rc, i64t.const_int(1, false), "arc_rc_inc")
+                .expect("inc rc");
+            self.builder.build_store(hdr_ptr, next_rc).expect("store rc");
+        } else {
+            let tag_val = i64t.const_int(tag as u64, true).as_basic_value_enum();
+            self.call_rt(
+                "talqor_arc_retain",
+                &[
+                    basic_to_meta(tag_val),
+                    basic_to_meta(val.as_basic_value_enum()),
+                ],
+                true,
+            );
+        }
+        self.builder
+            .build_unconditional_branch(cont_bb)
+            .expect("arc retain cont br");
+
+        self.builder.position_at_end(cont_bb);
+    }
+
+    fn emit_release_if_nonnull(&self, tag: i64, val: IntValue<'ctx>) {
+        let function = self.current_function();
+        let i64t = self.ctx.i64_type();
+        let zero = i64t.const_zero();
+        let is_nonnull = self
+            .builder
+            .build_int_compare(IntPredicate::NE, val, zero, "arc_rel_nonnull")
+            .expect("arc release nonnull");
+        let release_bb = self.ctx.append_basic_block(function, "arc_rel_body");
+        let cont_bb = self.ctx.append_basic_block(function, "arc_rel_cont");
+        self.builder
+            .build_conditional_branch(is_nonnull, release_bb, cont_bb)
+            .expect("arc release br");
+
+        self.builder.position_at_end(release_bb);
+        let tag_val = i64t.const_int(tag as u64, true).as_basic_value_enum();
+        self.call_rt(
+            "talqor_arc_release",
+            &[
+                basic_to_meta(tag_val),
+                basic_to_meta(val.as_basic_value_enum()),
+            ],
+            true,
+        );
+        self.builder
+            .build_unconditional_branch(cont_bb)
+            .expect("arc release cont br");
+
+        self.builder.position_at_end(cont_bb);
     }
 
     fn current_function(&self) -> FunctionValue<'ctx> {
@@ -1926,9 +2778,16 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
         &mut self,
         rvalue: &MirRValue,
         allocas: &[PointerValue<'ctx>],
+        stack_analysis: &StackStructAnalysis,
+        slot_ptrs: &HashMap<u32, PointerValue<'ctx>>,
         locals: &[MirLocal],
     ) -> BasicValueEnum<'ctx> {
         match rvalue {
+            MirRValue::Use(MirOperand::Local(src_id))
+                if stack_analysis.is_unescaped_direct_slot_local(*src_id) =>
+            {
+                self.ctx.i64_type().const_zero().as_basic_value_enum()
+            }
             MirRValue::Use(op) => self.load_operand(op, allocas, locals),
 
             MirRValue::BinaryOp(op, left, right, _result_ty) => {
@@ -1980,7 +2839,14 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                 ret_ty,
             } => {
                 if let Some(value) = self.try_emit_runtime_intrinsic_fast_path(
-                    func, args, arg_types, ret_ty, allocas, locals,
+                    func,
+                    args,
+                    arg_types,
+                    ret_ty,
+                    allocas,
+                    stack_analysis,
+                    slot_ptrs,
+                    locals,
                 ) {
                     return value;
                 }
@@ -2576,6 +3442,7 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
 
     // --- ARC cleanup ---
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_arc_cleanup(
         &self,
         allocas: &[PointerValue<'ctx>],
@@ -2583,15 +3450,23 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
         _num_params: usize,
         skip_local: Option<LocalId>,
         moved_locals: &std::collections::HashSet<LocalId>,
+        mir: &MirModule,
+        stack_analysis: &StackStructAnalysis,
+        slot_ptrs: &HashMap<u32, PointerValue<'ctx>>,
     ) {
         let Some(release) = self.runtime_funcs.get("talqor_arc_release").copied() else {
             return;
         };
+        let i64t = self.ctx.i64_type();
         for (i, local) in locals.iter().enumerate() {
-            if skip_local == Some(i as LocalId) {
+            let lid = i as LocalId;
+            if skip_local == Some(lid) {
                 continue;
             }
-            if moved_locals.contains(&(i as LocalId)) {
+            if moved_locals.contains(&lid) {
+                continue;
+            }
+            if stack_analysis.stack_addr_locals.contains(&lid) {
                 continue;
             }
             if i >= allocas.len() {
@@ -2600,14 +3475,10 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
             let Some(tag) = arc_cleanup_tag(&local.ty) else {
                 continue;
             };
-            let tag_val = self
-                .ctx
-                .i64_type()
-                .const_int(tag as u64, true)
-                .as_basic_value_enum();
+            let tag_val = i64t.const_int(tag as u64, true).as_basic_value_enum();
             let ptr_val = self
                 .builder
-                .build_load(self.ctx.i64_type(), allocas[i], "arc_load")
+                .build_load(i64t, allocas[i], "arc_load")
                 .expect("arc load");
             self.builder
                 .build_call(
@@ -2616,6 +3487,68 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                     "arc_rel",
                 )
                 .expect("arc call");
+        }
+
+        // Release ARC-managed and dynamically-tagged fields inside stack-allocated value structs
+        // while staying in LLVM's `ptr` domain so unescaped slots remain 100% SROA-promotable.
+        for desc in &stack_analysis.slots {
+            let Some(&slot_ptr) = slot_ptrs.get(&desc.slot_id) else {
+                continue;
+            };
+            let Some(layout) = mir.type_layout_by_id(desc.type_id) else {
+                continue;
+            };
+            for (byte_offset, tag_or_dyn) in layout.arc_and_dynamic_slot_byte_offsets() {
+                let byte_offset =
+                    i64::try_from(byte_offset).expect("valid stack struct slot byte offset");
+                let is_dyn = tag_or_dyn == runtime::SLOT_TAG_DYNAMIC_PAYLOAD;
+                if !is_dyn && !runtime::is_arc_tag(tag_or_dyn) {
+                    continue;
+                }
+                let field_ptr = self.gep_i8(slot_ptr, byte_offset, "arc_slot_field_ptr");
+                let inner_ptr = self
+                    .builder
+                    .build_load(i64t, field_ptr, "arc_slot_ptr")
+                    .expect("load stack struct arc slot")
+                    .into_int_value();
+                let function = self.current_function();
+                let zero = i64t.const_zero();
+                let is_nonnull = self
+                    .builder
+                    .build_int_compare(IntPredicate::NE, inner_ptr, zero, "arc_slot_nonnull")
+                    .expect("arc slot nonnull");
+                let rel_bb = self.ctx.append_basic_block(function, "arc_slot_rel");
+                let next_bb = self.ctx.append_basic_block(function, "arc_slot_next");
+                self.builder
+                    .build_conditional_branch(is_nonnull, rel_bb, next_bb)
+                    .expect("arc slot br");
+
+                self.builder.position_at_end(rel_bb);
+                let tag_val = if is_dyn {
+                    let tag_ptr = self.gep_i8(slot_ptr, byte_offset + 8, "arc_slot_dyn_tag_ptr");
+                    self.builder
+                        .build_load(i64t, tag_ptr, "arc_slot_dyn_tag")
+                        .expect("load stack struct dyn tag")
+                } else {
+                    i64t.const_int(tag_or_dyn as u64, true)
+                        .as_basic_value_enum()
+                };
+                self.builder
+                    .build_call(
+                        release,
+                        &[
+                            basic_to_meta(tag_val),
+                            basic_to_meta(inner_ptr.as_basic_value_enum()),
+                        ],
+                        "arc_slot_rel_call",
+                    )
+                    .expect("arc slot release call");
+                self.builder
+                    .build_unconditional_branch(next_bb)
+                    .expect("arc slot next br");
+
+                self.builder.position_at_end(next_bb);
+            }
         }
     }
 }
@@ -2915,6 +3848,9 @@ mod tests {
         let start = ir
             .find(&format!("define internal i64 {}", needle))
             .or_else(|| ir.find(&format!("define i64 {}", needle)))
+            .or_else(|| ir.find(&format!("define internal double {}", needle)))
+            .or_else(|| ir.find(&format!("define double {}", needle)))
+            .or_else(|| ir.find(&format!("define internal void {}", needle)))
             .or_else(|| ir.find(&format!("define void {}", needle)))
             .unwrap_or_else(|| panic!("missing function {} in IR:\n{}", fn_name, ir));
         let rest = &ir[start..];
@@ -2978,6 +3914,7 @@ mod tests {
 
         let mir = MirModule {
             externs: vec![],
+            type_layouts: Default::default(),
             functions: vec![MirFunction {
                 name: "typed_helper".into(),
                 sig: MirFuncSig {
@@ -3081,6 +4018,7 @@ mod tests {
 
         let mir = MirModule {
             externs: vec![],
+            type_layouts: Default::default(),
             functions: vec![MirFunction {
                 name: "__talqor_main".into(),
                 sig: MirFuncSig {
@@ -3127,6 +4065,7 @@ mod tests {
 
         let mir = MirModule {
             externs: vec![],
+            type_layouts: Default::default(),
             functions: vec![binop_function(
                 "float_ne",
                 BinaryOp::Ne,
@@ -3158,6 +4097,7 @@ mod tests {
 
         let mir = MirModule {
             externs: vec![],
+            type_layouts: Default::default(),
             functions: vec![
                 binop_function(
                     "int_shl",
@@ -3281,6 +4221,7 @@ mod tests {
 
         let mir = MirModule {
             externs: vec![],
+            type_layouts: Default::default(),
             functions: vec![
                 binop_function(
                     "int_sdiv",
@@ -3359,6 +4300,447 @@ mod tests {
             srem_body.contains("= phi i64 ") && srem_body.contains("[ 0, %srem_nonzero ]"),
             "expected phi returning 0 when divisor is -1 in checked srem:\n{}",
             srem_body
+        );
+    }
+
+    #[test]
+    fn llvm_unescaped_stack_struct_avoids_ptrtoint_and_inlines_object_intrinsics() {
+        use crate::hir::TyKind;
+        use crate::mir::*;
+        use crate::runtime;
+
+        let unescaped_fn = MirFunction {
+            name: "unescaped_struct_fn".into(),
+            sig: MirFuncSig {
+                params: vec![TyKind::Int64, TyKind::Float64],
+                return_ty: TyKind::Float64,
+            },
+            locals: vec![
+                MirLocal {
+                    id: 0,
+                    name: "x".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 1,
+                    name: "y".into(),
+                    ty: TyKind::Float64,
+                },
+                MirLocal {
+                    id: 2,
+                    name: "s0".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 3,
+                    name: "s1".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 4,
+                    name: "tmp".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 5,
+                    name: "x_read".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 6,
+                    name: "y_read".into(),
+                    ty: TyKind::Float64,
+                },
+            ],
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![
+                    MirStmt::Assign(
+                        2,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_intrinsic_struct_stack_alloc".into(),
+                            args: vec![
+                                MirOperand::ConstInt(0),
+                                MirOperand::ConstInt(700),
+                                MirOperand::ConstInt(16),
+                            ],
+                            arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ),
+                    MirStmt::Assign(3, MirRValue::Use(MirOperand::Local(2))),
+                    MirStmt::Assign(
+                        4,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_intrinsic_mem_store_i64".into(),
+                            args: vec![
+                                MirOperand::Local(2),
+                                MirOperand::ConstInt(0),
+                                MirOperand::Local(0),
+                                MirOperand::ConstInt(0),
+                            ],
+                            arg_types: vec![
+                                TyKind::Int64,
+                                TyKind::Int64,
+                                TyKind::Int64,
+                                TyKind::Int64,
+                            ],
+                            ret_ty: TyKind::Void,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        4,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_intrinsic_mem_store_f64".into(),
+                            args: vec![
+                                MirOperand::Local(3),
+                                MirOperand::ConstInt(8),
+                                MirOperand::Local(1),
+                                MirOperand::ConstInt(0),
+                            ],
+                            arg_types: vec![
+                                TyKind::Int64,
+                                TyKind::Int64,
+                                TyKind::Float64,
+                                TyKind::Int64,
+                            ],
+                            ret_ty: TyKind::Void,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        5,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_intrinsic_mem_load_i64".into(),
+                            args: vec![
+                                MirOperand::Local(3),
+                                MirOperand::ConstInt(0),
+                                MirOperand::ConstInt(0),
+                            ],
+                            arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        6,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_intrinsic_mem_load_f64".into(),
+                            args: vec![
+                                MirOperand::Local(2),
+                                MirOperand::ConstInt(8),
+                                MirOperand::ConstInt(0),
+                            ],
+                            arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                            ret_ty: TyKind::Float64,
+                        },
+                    ),
+                ],
+                terminator: Some(MirTerminator::Return(MirOperand::Local(6))),
+            }],
+            is_closure_body: false,
+            is_async_resume: false,
+            moved_locals: Default::default(),
+        };
+
+        let heap_fn = MirFunction {
+            name: "heap_obj_fast_paths".into(),
+            sig: MirFuncSig {
+                params: vec![TyKind::Int64, TyKind::Int64],
+                return_ty: TyKind::Int64,
+            },
+            locals: vec![
+                MirLocal {
+                    id: 0,
+                    name: "obj_ptr".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 1,
+                    name: "child_ptr".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 2,
+                    name: "tmp".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 3,
+                    name: "loaded".into(),
+                    ty: TyKind::Int64,
+                },
+            ],
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![
+                    MirStmt::Assign(
+                        2,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_intrinsic_mem_store_i64".into(),
+                            args: vec![
+                                MirOperand::Local(0),
+                                MirOperand::ConstInt(24),
+                                MirOperand::ConstInt(99),
+                                MirOperand::ConstInt(1),
+                            ],
+                            arg_types: vec![
+                                TyKind::Int64,
+                                TyKind::Int64,
+                                TyKind::Int64,
+                                TyKind::Int64,
+                            ],
+                            ret_ty: TyKind::Void,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        2,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_intrinsic_obj_store_ptr".into(),
+                            args: vec![
+                                MirOperand::Local(0),
+                                MirOperand::ConstInt(32),
+                                MirOperand::ConstInt(runtime::TAG_OBJECT),
+                                MirOperand::Local(1),
+                                MirOperand::ConstInt(1),
+                                MirOperand::ConstInt(2),
+                            ],
+                            arg_types: vec![
+                                TyKind::Int64,
+                                TyKind::Int64,
+                                TyKind::Int64,
+                                TyKind::Int64,
+                                TyKind::Int64,
+                                TyKind::Int64,
+                            ],
+                            ret_ty: TyKind::Void,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        3,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_intrinsic_obj_load_ptr".into(),
+                            args: vec![
+                                MirOperand::Local(0),
+                                MirOperand::ConstInt(32),
+                                MirOperand::ConstInt(runtime::TAG_OBJECT),
+                                MirOperand::ConstInt(0),
+                            ],
+                            arg_types: vec![
+                                TyKind::Int64,
+                                TyKind::Int64,
+                                TyKind::Int64,
+                                TyKind::Int64,
+                            ],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ),
+                ],
+                terminator: Some(MirTerminator::Return(MirOperand::Local(3))),
+            }],
+            is_closure_body: false,
+            is_async_resume: false,
+            moved_locals: Default::default(),
+        };
+
+        let mir = MirModule {
+            externs: vec![],
+            type_layouts: Default::default(),
+            functions: vec![unescaped_fn, heap_fn],
+        };
+
+        let ir = lower_mir_to_ir(&mir);
+
+        let unescaped_body = extract_llvm_fn(&ir, "unescaped_struct_fn");
+        let alloc_pos = unescaped_body
+            .find("%struct_slot_0 = alloca [2 x i64], align 8")
+            .unwrap_or_else(|| panic!("expected 8-byte aligned [2 x i64] alloca:\n{}", unescaped_body));
+        let memset_pos = unescaped_body
+            .find("@llvm.memset")
+            .unwrap_or_else(|| panic!("expected entry memset zero-init:\n{}", unescaped_body));
+        let br_b0_pos = unescaped_body
+            .find("br label %b0")
+            .unwrap_or_else(|| panic!("expected entry br label %b0:\n{}", unescaped_body));
+        assert!(
+            alloc_pos < memset_pos && memset_pos < br_b0_pos,
+            "stack struct alloca and zero-init must run once in entry before br label %b0:\n{}",
+            unescaped_body
+        );
+        assert!(
+            !unescaped_body.contains("ptrtoint"),
+            "unescaped stack struct must stay in LLVM ptr domain with zero ptrtoint:\n{}",
+            unescaped_body
+        );
+        assert!(
+            unescaped_body.contains("getelementptr inbounds i8, ptr %struct_slot_0"),
+            "expected direct inbounds i8 GEP on %struct_slot_0:\n{}",
+            unescaped_body
+        );
+        assert!(
+            !unescaped_body.contains("@talqor_intrinsic_"),
+            "expected all Milestone 2A memory/struct intrinsics to lower inline:\n{}",
+            unescaped_body
+        );
+
+        let heap_body = extract_llvm_fn(&ir, "heap_obj_fast_paths");
+        assert!(
+            !heap_body.contains("@talqor_intrinsic_"),
+            "expected heap object intrinsics to lower inline:\n{}",
+            heap_body
+        );
+        assert!(
+            heap_body.contains("call void @llvm.trap()") && heap_body.contains("unreachable"),
+            "expected cold @llvm.trap + unreachable for check_null == 1:\n{}",
+            heap_body
+        );
+        assert!(
+            heap_body.contains("call void @talqor_null_obj_error()"),
+            "expected recoverable talqor_null_obj_error() diamond for check_null == 2:\n{}",
+            heap_body
+        );
+        assert!(
+            heap_body.contains("inttoptr i64") && heap_body.contains("getelementptr inbounds i8, ptr"),
+            "expected inttoptr followed by inbounds i8 GEP for heap bases:\n{}",
+            heap_body
+        );
+        assert!(
+            !heap_body.contains("@talqor_arc_retain"),
+            "expected inline ref_count += 1 retain for TAG_OBJECT without C call:\n{}",
+            heap_body
+        );
+        assert!(
+            heap_body.contains("call void @talqor_arc_release("),
+            "expected talqor_arc_release for old pointer in ObjStorePtr:\n{}",
+            heap_body
+        );
+    }
+
+    #[test]
+    fn llvm_ptr_offset_marks_stack_slot_escaped_and_inlines_add() {
+        use crate::hir::TyKind;
+        use crate::mir::*;
+
+        let mir = MirModule {
+            externs: vec![],
+            type_layouts: Default::default(),
+            functions: vec![MirFunction {
+                name: "ptr_offset_struct_fn".into(),
+                sig: MirFuncSig {
+                    params: vec![TyKind::Int64],
+                    return_ty: TyKind::Int64,
+                },
+                locals: vec![
+                    MirLocal {
+                        id: 0,
+                        name: "val".into(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 1,
+                        name: "outer_slot".into(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 2,
+                        name: "inner_ptr".into(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 3,
+                        name: "tmp".into(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 4,
+                        name: "loaded".into(),
+                        ty: TyKind::Int64,
+                    },
+                ],
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![
+                        MirStmt::Assign(
+                            1,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_intrinsic_struct_stack_alloc".into(),
+                                args: vec![
+                                    MirOperand::ConstInt(0),
+                                    MirOperand::ConstInt(901),
+                                    MirOperand::ConstInt(24),
+                                ],
+                                arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                                ret_ty: TyKind::Int64,
+                            },
+                        ),
+                        MirStmt::Assign(
+                            2,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_intrinsic_ptr_offset".into(),
+                                args: vec![MirOperand::Local(1), MirOperand::ConstInt(8)],
+                                arg_types: vec![TyKind::Int64, TyKind::Int64],
+                                ret_ty: TyKind::Int64,
+                            },
+                        ),
+                        MirStmt::Assign(
+                            3,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_intrinsic_mem_store_i64".into(),
+                                args: vec![
+                                    MirOperand::Local(2),
+                                    MirOperand::ConstInt(8),
+                                    MirOperand::Local(0),
+                                    MirOperand::ConstInt(0),
+                                ],
+                                arg_types: vec![
+                                    TyKind::Int64,
+                                    TyKind::Int64,
+                                    TyKind::Int64,
+                                    TyKind::Int64,
+                                ],
+                                ret_ty: TyKind::Void,
+                            },
+                        ),
+                        MirStmt::Assign(
+                            4,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_intrinsic_mem_load_i64".into(),
+                                args: vec![
+                                    MirOperand::Local(1),
+                                    MirOperand::ConstInt(16),
+                                    MirOperand::ConstInt(0),
+                                ],
+                                arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                                ret_ty: TyKind::Int64,
+                            },
+                        ),
+                    ],
+                    terminator: Some(MirTerminator::Return(MirOperand::Local(4))),
+                }],
+                is_closure_body: false,
+                is_async_resume: false,
+                moved_locals: Default::default(),
+            }],
+        };
+
+        let ir = lower_mir_to_ir(&mir);
+        assert!(
+            ir.contains("declare i64 @talqor_intrinsic_ptr_offset(i64, i64)"),
+            "expected runtime declaration for talqor_intrinsic_ptr_offset:\n{}",
+            ir
+        );
+        let body = extract_llvm_fn(&ir, "ptr_offset_struct_fn");
+        assert!(
+            body.contains("ptrtoint ptr %struct_slot_0 to i64"),
+            "expected stack slot passed to ptr_offset to materialize ptrtoint:\n{}",
+            body
+        );
+        assert!(
+            body.contains("%ptr_offset = add i64 "),
+            "expected inline integer add for ptr_offset:\n{}",
+            body
+        );
+        assert!(
+            !body.contains("call i64 @talqor_intrinsic_ptr_offset"),
+            "expected ptr_offset fast path to inline without runtime call:\n{}",
+            body
         );
     }
 }

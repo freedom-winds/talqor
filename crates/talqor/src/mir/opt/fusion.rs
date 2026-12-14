@@ -572,6 +572,7 @@ mod tests {
     fn rewrites_simple_list_iterator_loop() {
         let mut module = MirModule {
             externs: vec![],
+            type_layouts: Default::default(),
             functions: vec![MirFunction {
                 name: "list_iter".to_string(),
                 sig: MirFuncSig {
@@ -694,6 +695,7 @@ mod tests {
         let list_int_ty = TyKind::list_of(TyKind::Int64);
         let mut module = MirModule {
             externs: vec![],
+            type_layouts: Default::default(),
             functions: vec![MirFunction {
                 name: "typed_int_iter".to_string(),
                 sig: MirFuncSig {
@@ -825,6 +827,7 @@ mod tests {
         let list_float_ty = TyKind::list_of(TyKind::Float64);
         let mut module = MirModule {
             externs: vec![],
+            type_layouts: Default::default(),
             functions: vec![MirFunction {
                 name: "typed_float_iter".to_string(),
                 sig: MirFuncSig {
@@ -969,6 +972,7 @@ mod tests {
         let list_obj_ty = TyKind::list_of(TyKind::Class("Node".to_string()));
         let mut ptr_module = MirModule {
             externs: vec![],
+            type_layouts: Default::default(),
             functions: vec![MirFunction {
                 name: "typed_obj_iter".to_string(),
                 sig: MirFuncSig {

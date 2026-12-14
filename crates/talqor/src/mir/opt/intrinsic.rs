@@ -37,6 +37,17 @@ pub enum MirRuntimeIntrinsic {
     StringBuilderFinish,
     TaskElisionHit,
     JsonLiteralSpecializationHit,
+    ObjAllocFixed,
+    StructStackAlloc,
+    MemLoadI64,
+    MemLoadF64,
+    MemStoreI64,
+    MemStoreF64,
+    ObjLoadPtr,
+    ObjStorePtr,
+    StructBox,
+    StructUnbox,
+    PtrOffset,
 }
 
 impl MirRuntimeIntrinsic {
@@ -71,6 +82,17 @@ impl MirRuntimeIntrinsic {
         Self::StringBuilderFinish,
         Self::TaskElisionHit,
         Self::JsonLiteralSpecializationHit,
+        Self::ObjAllocFixed,
+        Self::StructStackAlloc,
+        Self::MemLoadI64,
+        Self::MemLoadF64,
+        Self::MemStoreI64,
+        Self::MemStoreF64,
+        Self::ObjLoadPtr,
+        Self::ObjStorePtr,
+        Self::StructBox,
+        Self::StructUnbox,
+        Self::PtrOffset,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -105,6 +127,17 @@ impl MirRuntimeIntrinsic {
             Self::StringBuilderFinish => "string_builder_finish",
             Self::TaskElisionHit => "task_elision_hit",
             Self::JsonLiteralSpecializationHit => "json_literal_specialization_hit",
+            Self::ObjAllocFixed => "obj_alloc_fixed",
+            Self::StructStackAlloc => "struct_stack_alloc",
+            Self::MemLoadI64 => "mem_load_i64",
+            Self::MemLoadF64 => "mem_load_f64",
+            Self::MemStoreI64 => "mem_store_i64",
+            Self::MemStoreF64 => "mem_store_f64",
+            Self::ObjLoadPtr => "obj_load_ptr",
+            Self::ObjStorePtr => "obj_store_ptr",
+            Self::StructBox => "struct_box",
+            Self::StructUnbox => "struct_unbox",
+            Self::PtrOffset => "ptr_offset",
         }
     }
 
@@ -144,6 +177,17 @@ impl MirRuntimeIntrinsic {
             Self::JsonLiteralSpecializationHit => {
                 "talqor_intrinsic_json_literal_specialization_hit"
             }
+            Self::ObjAllocFixed => "talqor_intrinsic_obj_alloc_fixed",
+            Self::StructStackAlloc => "talqor_intrinsic_struct_stack_alloc",
+            Self::MemLoadI64 => "talqor_intrinsic_mem_load_i64",
+            Self::MemLoadF64 => "talqor_intrinsic_mem_load_f64",
+            Self::MemStoreI64 => "talqor_intrinsic_mem_store_i64",
+            Self::MemStoreF64 => "talqor_intrinsic_mem_store_f64",
+            Self::ObjLoadPtr => "talqor_intrinsic_obj_load_ptr",
+            Self::ObjStorePtr => "talqor_intrinsic_obj_store_ptr",
+            Self::StructBox => "talqor_intrinsic_struct_box",
+            Self::StructUnbox => "talqor_intrinsic_struct_unbox",
+            Self::PtrOffset => "talqor_intrinsic_ptr_offset",
         }
     }
 
@@ -179,6 +223,17 @@ impl MirRuntimeIntrinsic {
             Self::StringBuilderFinish => "talqor_str_lit",
             Self::TaskElisionHit => "talqor_task_run",
             Self::JsonLiteralSpecializationHit => "talqor_json_dumps_dict",
+            Self::ObjAllocFixed => "talqor_intrinsic_obj_alloc_fixed",
+            Self::StructStackAlloc => "talqor_intrinsic_struct_stack_alloc",
+            Self::MemLoadI64 => "talqor_intrinsic_mem_load_i64",
+            Self::MemLoadF64 => "talqor_intrinsic_mem_load_f64",
+            Self::MemStoreI64 => "talqor_intrinsic_mem_store_i64",
+            Self::MemStoreF64 => "talqor_intrinsic_mem_store_f64",
+            Self::ObjLoadPtr => "talqor_intrinsic_obj_load_ptr",
+            Self::ObjStorePtr => "talqor_intrinsic_obj_store_ptr",
+            Self::StructBox => "talqor_intrinsic_struct_box",
+            Self::StructUnbox => "talqor_intrinsic_struct_unbox",
+            Self::PtrOffset => "talqor_intrinsic_ptr_offset",
         }
     }
 
@@ -221,6 +276,30 @@ impl MirRuntimeIntrinsic {
             Self::StringBuilderFinish => vec![TyKind::String],
             Self::TaskElisionHit => vec![TyKind::Int64],
             Self::JsonLiteralSpecializationHit => vec![TyKind::Int64],
+            Self::ObjAllocFixed => vec![TyKind::Int64, TyKind::Int64],
+            Self::StructStackAlloc => vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+            Self::MemLoadI64 => vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+            Self::MemLoadF64 => vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+            Self::MemStoreI64 => {
+                vec![TyKind::Int64, TyKind::Int64, TyKind::Int64, TyKind::Int64]
+            }
+            Self::MemStoreF64 => {
+                vec![TyKind::Int64, TyKind::Int64, TyKind::Float64, TyKind::Int64]
+            }
+            Self::ObjLoadPtr => {
+                vec![TyKind::Int64, TyKind::Int64, TyKind::Int64, TyKind::Int64]
+            }
+            Self::ObjStorePtr => vec![
+                TyKind::Int64,
+                TyKind::Int64,
+                TyKind::Int64,
+                TyKind::Int64,
+                TyKind::Int64,
+                TyKind::Int64,
+            ],
+            Self::StructBox => vec![TyKind::Int64, TyKind::Int64],
+            Self::StructUnbox => vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+            Self::PtrOffset => vec![TyKind::Int64, TyKind::Int64],
         }
     }
 
@@ -256,11 +335,23 @@ impl MirRuntimeIntrinsic {
             Self::StringBuilderFinish => TyKind::String,
             Self::TaskElisionHit => TyKind::Int64,
             Self::JsonLiteralSpecializationHit => TyKind::Int64,
+            Self::ObjAllocFixed => TyKind::Int64,
+            Self::StructStackAlloc => TyKind::Int64,
+            Self::MemLoadI64 => TyKind::Int64,
+            Self::MemLoadF64 => TyKind::Float64,
+            Self::MemStoreI64 => TyKind::Void,
+            Self::MemStoreF64 => TyKind::Void,
+            Self::ObjLoadPtr => TyKind::Int64,
+            Self::ObjStorePtr => TyKind::Void,
+            Self::StructBox => TyKind::Int64,
+            Self::StructUnbox => TyKind::Void,
+            Self::PtrOffset => TyKind::Int64,
         }
     }
 
     pub const fn effect(self) -> RuntimeEffect {
         match self {
+            Self::PtrOffset => RuntimeEffect::Pure,
             Self::ListLenKnown
             | Self::VectorLenKnown
             | Self::ListGetDataFusedI64
@@ -270,7 +361,10 @@ impl MirRuntimeIntrinsic {
             | Self::VectorGetUncheckedGuarded
             | Self::VectorLoadUnchecked
             | Self::StringBuilderLen
-            | Self::StringBuilderFinish => RuntimeEffect::ReadOnly,
+            | Self::StringBuilderFinish
+            | Self::MemLoadI64
+            | Self::MemLoadF64
+            | Self::ObjLoadPtr => RuntimeEffect::ReadOnly,
             Self::ListPushReserved
             | Self::BufferI64PushUnchecked
             | Self::BufferF64PushUnchecked
@@ -286,11 +380,18 @@ impl MirRuntimeIntrinsic {
             | Self::StringBuilderAppendBool
             | Self::StringBuilderClear
             | Self::TaskElisionHit
-            | Self::JsonLiteralSpecializationHit => RuntimeEffect::Impure,
+            | Self::JsonLiteralSpecializationHit
+            | Self::MemStoreI64
+            | Self::MemStoreF64
+            | Self::ObjStorePtr
+            | Self::StructUnbox => RuntimeEffect::Impure,
             Self::StringBuilderNew
             | Self::BufferI64New
             | Self::BufferF64New
-            | Self::BufferBoolNew => RuntimeEffect::AllocOnly,
+            | Self::BufferBoolNew
+            | Self::ObjAllocFixed
+            | Self::StructStackAlloc
+            | Self::StructBox => RuntimeEffect::AllocOnly,
         }
     }
 
@@ -507,6 +608,7 @@ mod tests {
         let marker = MirRuntimeIntrinsic::TaskElisionHit;
         let mut module = MirModule {
             externs: vec![],
+            type_layouts: Default::default(),
             functions: vec![MirFunction {
                 name: "main".to_string(),
                 sig: MirFuncSig {
@@ -561,6 +663,7 @@ mod tests {
     fn recognition_rewrites_known_vector_len() {
         let mut module = MirModule {
             externs: vec![],
+            type_layouts: Default::default(),
             functions: vec![MirFunction {
                 name: "main".to_string(),
                 sig: MirFuncSig {
@@ -611,5 +714,69 @@ mod tests {
         };
         assert_eq!(func, MirRuntimeIntrinsic::VectorLenKnown.runtime_name());
         assert_eq!(arg_types, &[TyKind::Vector]);
+    }
+
+    #[test]
+    fn fixed_layout_object_and_struct_intrinsics_match_contract() {
+        assert_eq!(
+            MirRuntimeIntrinsic::ObjAllocFixed.runtime_name(),
+            "talqor_intrinsic_obj_alloc_fixed"
+        );
+        assert_eq!(
+            MirRuntimeIntrinsic::ObjAllocFixed.arg_types(),
+            vec![TyKind::Int64, TyKind::Int64]
+        );
+        assert_eq!(MirRuntimeIntrinsic::ObjAllocFixed.ret_ty(), TyKind::Int64);
+        assert_eq!(
+            MirRuntimeIntrinsic::ObjAllocFixed.effect(),
+            RuntimeEffect::AllocOnly
+        );
+
+        assert_eq!(
+            MirRuntimeIntrinsic::StructStackAlloc.arg_types(),
+            vec![TyKind::Int64, TyKind::Int64, TyKind::Int64]
+        );
+        assert_eq!(
+            MirRuntimeIntrinsic::StructStackAlloc.effect(),
+            RuntimeEffect::AllocOnly
+        );
+
+        assert_eq!(
+            MirRuntimeIntrinsic::MemLoadI64.effect(),
+            RuntimeEffect::ReadOnly
+        );
+        assert_eq!(MirRuntimeIntrinsic::MemLoadF64.ret_ty(), TyKind::Float64);
+        assert_eq!(
+            MirRuntimeIntrinsic::MemStoreF64.arg_types(),
+            vec![TyKind::Int64, TyKind::Int64, TyKind::Float64, TyKind::Int64]
+        );
+        assert_eq!(MirRuntimeIntrinsic::MemStoreF64.ret_ty(), TyKind::Void);
+        assert_eq!(MirRuntimeIntrinsic::ObjStorePtr.arg_types().len(), 6);
+        assert_eq!(
+            MirRuntimeIntrinsic::StructBox.effect(),
+            RuntimeEffect::AllocOnly
+        );
+        assert_eq!(
+            MirRuntimeIntrinsic::StructUnbox.effect(),
+            RuntimeEffect::Impure
+        );
+        assert_eq!(MirRuntimeIntrinsic::PtrOffset.name(), "ptr_offset");
+        assert_eq!(
+            MirRuntimeIntrinsic::PtrOffset.runtime_name(),
+            "talqor_intrinsic_ptr_offset"
+        );
+        assert_eq!(
+            MirRuntimeIntrinsic::PtrOffset.fallback_runtime_name(),
+            "talqor_intrinsic_ptr_offset"
+        );
+        assert_eq!(
+            MirRuntimeIntrinsic::PtrOffset.arg_types(),
+            vec![TyKind::Int64, TyKind::Int64]
+        );
+        assert_eq!(MirRuntimeIntrinsic::PtrOffset.ret_ty(), TyKind::Int64);
+        assert_eq!(
+            MirRuntimeIntrinsic::PtrOffset.effect(),
+            RuntimeEffect::Pure
+        );
     }
 }

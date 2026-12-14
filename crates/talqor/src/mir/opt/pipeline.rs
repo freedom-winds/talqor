@@ -1105,6 +1105,7 @@ mod tests {
         let marker = MirRuntimeIntrinsic::TaskElisionHit;
         let mut module = MirModule {
             externs: vec![],
+            type_layouts: Default::default(),
             functions: vec![MirFunction {
                 name: "main".to_string(),
                 sig: MirFuncSig {
@@ -1168,6 +1169,7 @@ mod tests {
         let marker = MirRuntimeIntrinsic::TaskElisionHit;
         let base_module = MirModule {
             externs: vec![],
+            type_layouts: Default::default(),
             functions: vec![MirFunction {
                 name: "__talqor_main".to_string(),
                 sig: MirFuncSig {

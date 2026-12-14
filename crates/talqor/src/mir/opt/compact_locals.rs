@@ -284,6 +284,7 @@ mod tests {
                 moved_locals: HashSet::new(),
             }],
             externs: vec![],
+            type_layouts: Default::default(),
         };
 
         let mut ctx = PassContext::new(OptLevel::O2);

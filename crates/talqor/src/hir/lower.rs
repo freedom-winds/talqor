@@ -9,12 +9,18 @@ use super::nodes::{
 use super::ty::TyKind;
 use crate::ast;
 use crate::common::{DiagnosticBag, Span};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 #[derive(Debug, Default, Clone)]
 struct NullGuard {
     when_true_non_null: HashSet<String>,
     when_false_non_null: HashSet<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ValueStructMutation<'a> {
+    FieldAssign(&'a str),
+    MethodCall(&'a str),
 }
 
 impl HirLowering {
@@ -69,6 +75,7 @@ impl HirLowering {
                 _ => {}
             }
         }
+        self.compute_imported_struct_mutating_methods();
 
         // Pass 1a: pre-register enums and reserve class/structure names + IDs
         // so forward type references resolve to TyKind::Class(Name) regardless of order.
@@ -172,6 +179,13 @@ impl HirLowering {
                 _ => {}
             }
         }
+
+        // Validate value-type structs for infinite-size direct or mutual by-value cycles
+        // once all Pass 1b field types are registered.
+        self.validate_recursive_value_structs(program);
+        // Refine transitive mutating-method sets across all structs (including forward-declared
+        // inline struct fields).
+        self.compute_program_struct_mutating_methods(program);
 
         // Pass 1c: refine inferred return types for functions/methods that forward-called
         // functions declared later in the file.
@@ -308,13 +322,95 @@ impl HirLowering {
     }
 
     pub(super) fn define_var(&mut self, name: &str, ty: TyKind) {
-        self.define_var_with_const(name, ty, false);
+        self.define_var_full(name, ty, false, None);
     }
 
     pub(super) fn define_var_with_const(&mut self, name: &str, ty: TyKind, is_const: bool) {
+        self.define_var_full(name, ty, is_const, None);
+    }
+
+    fn define_var_full(
+        &mut self,
+        name: &str,
+        ty: TyKind,
+        is_const: bool,
+        closure_ret_ty: Option<TyKind>,
+    ) {
         self.narrowed_non_null.remove(name);
         if let Some(scope) = self.scopes.last_mut() {
-            scope.insert(name.to_string(), VarInfo { ty, is_const });
+            scope.insert(
+                name.to_string(),
+                VarInfo {
+                    ty,
+                    is_const,
+                    closure_ret_ty,
+                },
+            );
+        }
+    }
+
+    fn set_var_closure_ret_ty(&mut self, name: &str, closure_ret_ty: Option<TyKind>) {
+        for scope in self.scopes.iter_mut().rev() {
+            if let Some(info) = scope.get_mut(name) {
+                info.closure_ret_ty = closure_ret_ty;
+                return;
+            }
+        }
+    }
+
+    fn lookup_outer_var_info(&self, name: &str) -> Option<VarInfo> {
+        let floor = self.closure_scope_floor.min(self.scopes.len());
+        for scope in self.scopes[..floor].iter().rev() {
+            if let Some(info) = scope.get(name) {
+                return Some(info.clone());
+            }
+        }
+        None
+    }
+
+    fn extract_closure_ret_ty(&self, expr: &HirExpr) -> Option<TyKind> {
+        match expr {
+            HirExpr::ClosureCreate { func_name, .. } => self
+                .functions
+                .get(func_name)
+                .map(|sig| sig.return_ty.clone())
+                .or_else(|| {
+                    self.pending_closures
+                        .iter()
+                        .rev()
+                        .find(|f| f.name == *func_name)
+                        .map(|f| f.return_ty.clone())
+                }),
+            HirExpr::Var { name, .. } => {
+                if let Some(info) = self.lookup_declared_var(name) {
+                    info.closure_ret_ty
+                } else if !self.is_local_or_captured_var(name) {
+                    self.functions.get(name).map(|sig| {
+                        if sig.is_async {
+                            TyKind::Task
+                        } else {
+                            sig.return_ty.clone()
+                        }
+                    })
+                } else {
+                    None
+                }
+            }
+            HirExpr::CaptureGet { idx, .. } => {
+                let cap_name = self
+                    .current_captures
+                    .as_ref()
+                    .and_then(|caps| caps.get(*idx))
+                    .map(|(n, _)| n.as_str())?;
+                self.lookup_outer_var_info(cap_name)
+                    .and_then(|info| info.closure_ret_ty)
+            }
+            HirExpr::BitCast { expr: inner, ty }
+                if matches!(ty, TyKind::Closure | TyKind::Nullable(_) | TyKind::Any) =>
+            {
+                self.extract_closure_ret_ty(inner)
+            }
+            _ => None,
         }
     }
 
@@ -781,6 +877,10 @@ impl HirLowering {
                 const_fields,
             },
         );
+
+        if is_structure {
+            self.compute_struct_mutating_methods_for_class_decl(c);
+        }
     }
 
     fn register_structure(
@@ -804,6 +904,152 @@ impl HirLowering {
             span: s.span,
         };
         self.register_class(&synthetic, true, top_level_env);
+    }
+
+    fn validate_recursive_value_structs(&mut self, program: &ast::Program) {
+        let mut struct_order: Vec<String> = Vec::new();
+        let mut struct_spans: HashMap<String, (Span, Vec<Span>)> = HashMap::new();
+        for decl in &program.decls {
+            if let ast::TopLevelDecl::Structure(s) = decl {
+                let field_spans: Vec<Span> = s
+                    .members
+                    .iter()
+                    .filter_map(|m| match m {
+                        ast::StructureMember::Field(f) => Some(f.span),
+                        ast::StructureMember::Method(_) => None,
+                    })
+                    .collect();
+                let struct_span = if s.name.span.start > 0 || s.name.span.end > 0 {
+                    s.name.span
+                } else {
+                    s.span
+                };
+                if !struct_spans.contains_key(&s.name.node) {
+                    struct_order.push(s.name.node.clone());
+                }
+                struct_spans.insert(s.name.node.clone(), (struct_span, field_spans));
+            }
+        }
+
+        let mut reported_cycle_structs: HashSet<String> = HashSet::new();
+
+        for root_name in &struct_order {
+            if reported_cycle_structs.contains(root_name) {
+                continue;
+            }
+            let Some(root_info) = self.classes.get(root_name) else {
+                continue;
+            };
+            if !root_info.is_structure {
+                continue;
+            }
+            let (root_span, field_spans) = match struct_spans.get(root_name) {
+                Some(entry) => entry,
+                None => continue,
+            };
+
+            let fields_snapshot: Vec<TyKind> = root_info
+                .fields
+                .iter()
+                .map(|(_, ty, _)| ty.clone())
+                .collect();
+
+            for (field_pos, field_ty) in fields_snapshot.iter().enumerate() {
+                let TyKind::Class(ref target_name) = field_ty else {
+                    continue;
+                };
+                let is_target_struct = self
+                    .classes
+                    .get(target_name)
+                    .map_or(false, |info| info.is_structure);
+                if !is_target_struct {
+                    continue;
+                }
+
+                let cycle_chain = if target_name == root_name {
+                    Some(vec![root_name.clone(), root_name.clone()])
+                } else {
+                    self.find_value_struct_path(target_name, root_name)
+                        .map(|mut tail| {
+                            let mut chain = Vec::with_capacity(tail.len() + 1);
+                            chain.push(root_name.clone());
+                            chain.append(&mut tail);
+                            chain
+                        })
+                };
+
+                if let Some(chain) = cycle_chain {
+                    for member in &chain {
+                        reported_cycle_structs.insert(member.clone());
+                    }
+                    let span = field_spans
+                        .get(field_pos)
+                        .copied()
+                        .filter(|sp| sp.start > 0 || sp.end > 0)
+                        .unwrap_or(*root_span);
+                    let message = if chain.len() <= 2 {
+                        format!(
+                            "recursive struct '{}' has infinite size; wrap recursive fields in '?' or 'list[...]', or declare '{}' as a 'class'",
+                            root_name, root_name
+                        )
+                    } else {
+                        format!(
+                            "recursive struct '{}' has infinite size (cycle: {}); wrap recursive fields in '?' or 'list[...]', or declare '{}' as a 'class'",
+                            root_name,
+                            chain.join(" -> "),
+                            root_name
+                        )
+                    };
+                    self.diagnostics.error(span, message);
+                    break;
+                }
+            }
+        }
+    }
+
+    fn find_value_struct_path(&self, start: &str, goal: &str) -> Option<Vec<String>> {
+        let mut queue: VecDeque<String> = VecDeque::new();
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut parent: HashMap<String, String> = HashMap::new();
+
+        visited.insert(start.to_string());
+        queue.push_back(start.to_string());
+
+        while let Some(curr) = queue.pop_front() {
+            let Some(info) = self.classes.get(&curr) else {
+                continue;
+            };
+            if !info.is_structure {
+                continue;
+            }
+            for (_fname, fty, _idx) in &info.fields {
+                let TyKind::Class(ref next) = fty else {
+                    continue;
+                };
+                let is_next_struct = self
+                    .classes
+                    .get(next)
+                    .map_or(false, |ni| ni.is_structure);
+                if !is_next_struct {
+                    continue;
+                }
+                if next == goal {
+                    let mut rev_path = vec![goal.to_string(), curr.clone()];
+                    let mut walk = curr.as_str();
+                    while let Some(prev) = parent.get(walk) {
+                        rev_path.push(prev.clone());
+                        walk = prev.as_str();
+                    }
+                    rev_path.reverse();
+                    return Some(rev_path);
+                }
+                if visited.insert(next.clone()) {
+                    parent.insert(next.clone(), curr.clone());
+                    queue.push_back(next.clone());
+                }
+            }
+        }
+        None
     }
 
     fn refine_class_method_returns_pass1(
@@ -1401,7 +1647,8 @@ impl HirLowering {
             (None, None) => (TyKind::Any, HirExpr::NoneLit),
         };
 
-        self.define_var_with_const(&v.name.node, ty.clone(), is_const);
+        let closure_ret_ty = self.extract_closure_ret_ty(&init);
+        self.define_var_full(&v.name.node, ty.clone(), is_const, closure_ret_ty);
 
         HirStmt::Let {
             name: v.name.node.clone(),
@@ -1472,6 +1719,8 @@ impl HirLowering {
                                 raw_val
                             }
                         };
+                        let new_closure_ret = self.extract_closure_ret_ty(&value);
+                        self.set_var_closure_ret_ty(name, new_closure_ret);
                         return vec![HirStmt::CaptureSet {
                             idx: pos,
                             value,
@@ -1515,6 +1764,9 @@ impl HirLowering {
                         self.narrowed_non_null.insert(name.clone());
                     }
 
+                    let new_closure_ret = self.extract_closure_ret_ty(&value);
+                    self.set_var_closure_ret_ty(name, new_closure_ret);
+
                     vec![HirStmt::Assign {
                         name: name.clone(),
                         value,
@@ -1523,7 +1775,7 @@ impl HirLowering {
                 ast::ExprKind::MemberAccess { object, field } => {
                     let obj = self.lower_expr(object);
                     if let Some((field_idx, field_ty)) =
-                        self.resolve_field_for_assign(&obj, field, a.target.span, a.span)
+                        self.resolve_field_for_assign(&obj, &obj, field, a.target.span, a.span)
                     {
                         let raw_val =
                             self.lower_expr_allow_await_with_expected(&a.value, Some(&field_ty));
@@ -1686,26 +1938,96 @@ impl HirLowering {
             ast::ExprKind::MemberAccess { object, field } => {
                 let mut stmts = Vec::new();
                 let lowered_obj = self.lower_expr(object);
-                let obj_ref =
-                    if matches!(lowered_obj, HirExpr::SelfExpr(_) | HirExpr::Var { .. }) {
-                        lowered_obj
-                    } else {
-                        let tmp_name = self.fresh_temp_name("target_obj");
-                        let obj_ty = lowered_obj.ty();
-                        self.define_var(&tmp_name, obj_ty.clone());
-                        stmts.push(HirStmt::Let {
-                            name: tmp_name.clone(),
-                            ty: obj_ty.clone(),
-                            init: lowered_obj,
-                        });
-                        HirExpr::Var {
-                            name: tmp_name,
-                            ty: obj_ty,
+                let orig_obj = lowered_obj.clone();
+                let obj_ref = if Self::is_pure_compound_field_place(&lowered_obj) {
+                    lowered_obj
+                } else {
+                    match Self::peel_field_gets_to_index_get(lowered_obj) {
+                        Ok((
+                            container_box,
+                            index_box,
+                            obj_ty,
+                            ret_ty,
+                            outer_fields_outer_to_inner,
+                        )) => {
+                            let container_expr = *container_box;
+                            let container_ref = if matches!(
+                                container_expr,
+                                HirExpr::Var { .. } | HirExpr::SelfExpr(_)
+                            ) {
+                                container_expr
+                            } else {
+                                let container_ty = container_expr.ty();
+                                let tmp_container = self.fresh_temp_name("target_container");
+                                self.define_var(&tmp_container, container_ty.clone());
+                                stmts.push(HirStmt::Let {
+                                    name: tmp_container.clone(),
+                                    ty: container_ty.clone(),
+                                    init: container_expr,
+                                });
+                                HirExpr::Var {
+                                    name: tmp_container,
+                                    ty: container_ty,
+                                }
+                            };
+
+                            let index_expr = *index_box;
+                            let index_ref = if matches!(
+                                index_expr,
+                                HirExpr::IntLit(_) | HirExpr::Var { .. }
+                            ) {
+                                index_expr
+                            } else {
+                                let idx_ty = index_expr.ty();
+                                let tmp_idx = self.fresh_temp_name("target_idx");
+                                self.define_var(&tmp_idx, idx_ty.clone());
+                                stmts.push(HirStmt::Let {
+                                    name: tmp_idx.clone(),
+                                    ty: idx_ty.clone(),
+                                    init: index_expr,
+                                });
+                                HirExpr::Var {
+                                    name: tmp_idx,
+                                    ty: idx_ty,
+                                }
+                            };
+
+                            let mut rebuilt = HirExpr::IndexGet {
+                                object: Box::new(container_ref),
+                                index: Box::new(index_ref),
+                                obj_ty,
+                                ret_ty,
+                            };
+                            for (field_idx, field_ty) in
+                                outer_fields_outer_to_inner.into_iter().rev()
+                            {
+                                rebuilt = HirExpr::FieldGet {
+                                    object: Box::new(rebuilt),
+                                    field_idx,
+                                    field_ty,
+                                };
+                            }
+                            rebuilt
                         }
-                    };
+                        Err(lowered_obj) => {
+                            let tmp_name = self.fresh_temp_name("target_obj");
+                            let obj_ty = lowered_obj.ty();
+                            self.define_var(&tmp_name, obj_ty.clone());
+                            stmts.push(HirStmt::Let {
+                                name: tmp_name.clone(),
+                                ty: obj_ty.clone(),
+                                init: lowered_obj,
+                            });
+                            HirExpr::Var {
+                                name: tmp_name,
+                                ty: obj_ty,
+                            }
+                        }
+                    }
+                };
                 let rhs = self.lower_expr(&a.value);
                 if let Some((field_idx, field_ty)) =
-                    self.resolve_field_for_assign(&obj_ref, field, a.target.span, a.span)
+                    self.resolve_field_for_assign(&obj_ref, &orig_obj, field, a.target.span, a.span)
                 {
                     let current = HirExpr::FieldGet {
                         object: Box::new(obj_ref.clone()),
@@ -1820,6 +2142,61 @@ impl HirLowering {
                     .error(a.target.span, "invalid assignment target".to_string());
                 let rhs = self.lower_expr(&a.value);
                 vec![HirStmt::Expr(rhs)]
+            }
+        }
+    }
+
+    fn is_pure_compound_field_place(expr: &HirExpr) -> bool {
+        match expr {
+            HirExpr::SelfExpr(_) | HirExpr::Var { .. } | HirExpr::CaptureGet { .. } => true,
+            HirExpr::FieldGet { object, .. } => Self::is_pure_compound_field_place(object),
+            _ => false,
+        }
+    }
+
+    fn peel_field_gets_to_index_get(
+        expr: HirExpr,
+    ) -> Result<
+        (
+            Box<HirExpr>,
+            Box<HirExpr>,
+            TyKind,
+            TyKind,
+            Vec<(usize, TyKind)>,
+        ),
+        HirExpr,
+    > {
+        let mut fields_outer_to_inner: Vec<(usize, TyKind)> = Vec::new();
+        let mut curr = expr;
+        loop {
+            match curr {
+                HirExpr::FieldGet {
+                    object,
+                    field_idx,
+                    field_ty,
+                } => {
+                    fields_outer_to_inner.push((field_idx, field_ty));
+                    curr = *object;
+                }
+                HirExpr::IndexGet {
+                    object,
+                    index,
+                    obj_ty,
+                    ret_ty,
+                } => {
+                    return Ok((object, index, obj_ty, ret_ty, fields_outer_to_inner));
+                }
+                other => {
+                    let mut rebuilt = other;
+                    for (field_idx, field_ty) in fields_outer_to_inner.into_iter().rev() {
+                        rebuilt = HirExpr::FieldGet {
+                            object: Box::new(rebuilt),
+                            field_idx,
+                            field_ty,
+                        };
+                    }
+                    return Err(rebuilt);
+                }
             }
         }
     }
@@ -2712,6 +3089,22 @@ impl HirLowering {
                 ty: target_ty,
             };
         }
+        // Unparameterized `Extended.Function` (`TyKind::Closure`) calls erase their 1-word `i64`
+        // return register to `TyKind::Int64`; permit explicit `(T)(cb(...))` casts back to pointer
+        // or boxed value-struct types.
+        if matches!(
+            lowered,
+            HirExpr::ClosureCall {
+                ret_ty: TyKind::Int64,
+                ..
+            }
+        ) && (target_ty.is_pointer() || target_ty == TyKind::Bool)
+        {
+            return HirExpr::BitCast {
+                expr: Box::new(lowered),
+                ty: target_ty,
+            };
+        }
 
         self.diagnostics.error(
             cast_span,
@@ -2909,13 +3302,17 @@ impl HirLowering {
                 let lowered_args: Vec<HirExpr> =
                     args.iter().map(|a| self.lower_expr(&a.value)).collect();
                 if matches!(cap_ty, TyKind::Closure | TyKind::Any) {
+                    let ret_ty = self
+                        .lookup_outer_var_info(name)
+                        .and_then(|info| info.closure_ret_ty)
+                        .unwrap_or(TyKind::Int64);
                     return HirExpr::ClosureCall {
                         closure: Box::new(HirExpr::CaptureGet {
                             idx: pos,
                             ty: TyKind::Closure,
                         }),
                         args: lowered_args,
-                        ret_ty: TyKind::Int64,
+                        ret_ty,
                     };
                 } else {
                     self.diagnostics.error(
@@ -2929,13 +3326,17 @@ impl HirLowering {
                 let lowered_args: Vec<HirExpr> =
                     args.iter().map(|a| self.lower_expr(&a.value)).collect();
                 if matches!(var_ty, TyKind::Closure | TyKind::Any) {
+                    let ret_ty = self
+                        .lookup_declared_var(name)
+                        .and_then(|info| info.closure_ret_ty)
+                        .unwrap_or(TyKind::Int64);
                     return HirExpr::ClosureCall {
                         closure: Box::new(HirExpr::Var {
                             name: name.clone(),
                             ty: TyKind::Closure,
                         }),
                         args: lowered_args,
-                        ret_ty: TyKind::Int64,
+                        ret_ty,
                     };
                 } else {
                     self.diagnostics.error(
@@ -3341,10 +3742,13 @@ impl HirLowering {
                 args.iter().map(|a| self.lower_expr(&a.value)).collect();
             let callee_ty = callee_expr.ty();
             if matches!(callee_ty, TyKind::Closure | TyKind::Any) {
+                let ret_ty = self
+                    .extract_closure_ret_ty(&callee_expr)
+                    .unwrap_or(TyKind::Int64);
                 HirExpr::ClosureCall {
                     closure: Box::new(callee_expr),
                     args: lowered_args,
-                    ret_ty: TyKind::Int64,
+                    ret_ty,
                 }
             } else {
                 self.diagnostics.error(
@@ -3478,6 +3882,14 @@ impl HirLowering {
                             "cannot call private method '{}' of class '{}'",
                             method, class_name
                         ),
+                    );
+                }
+
+                if info.is_structure && self.is_mutating_struct_method(&class_name, method) {
+                    self.check_value_struct_receiver_mutable(
+                        &obj,
+                        ValueStructMutation::MethodCall(method),
+                        call_span,
                     );
                 }
 
@@ -4164,11 +4576,13 @@ impl HirLowering {
     fn resolve_field_for_assign(
         &mut self,
         obj_expr: &HirExpr,
+        place_expr: &HirExpr,
         field: &ast::Spanned<String>,
         target_span: Span,
         assign_span: Span,
     ) -> Option<(usize, TyKind)> {
         let resolved = self.resolve_field(obj_expr, field, target_span)?;
+        let mut emitted_const_field_err = false;
         if let Some(cls_name) = Self::object_class_name(obj_expr) {
             if let Some(info) = self.classes.get(&cls_name) {
                 if info.const_fields.contains(&field.node)
@@ -4181,10 +4595,636 @@ impl HirLowering {
                             field.node, cls_name
                         ),
                     );
+                    emitted_const_field_err = true;
                 }
             }
         }
+        if !emitted_const_field_err {
+            self.check_value_struct_receiver_mutable(
+                place_expr,
+                ValueStructMutation::FieldAssign(&field.node),
+                assign_span,
+            );
+        }
         Some(resolved)
+    }
+
+    fn check_value_struct_receiver_mutable(
+        &mut self,
+        receiver: &HirExpr,
+        mutation: ValueStructMutation<'_>,
+        span: Span,
+    ) {
+        if !self.is_value_struct_ty(&receiver.ty()) {
+            return;
+        }
+        let format_const_var_err = |var_name: &str| match mutation {
+            ValueStructMutation::FieldAssign(field_name) => format!(
+                "cannot assign to field '{}' of const struct variable '{}'",
+                field_name, var_name
+            ),
+            ValueStructMutation::MethodCall(method_name) => format!(
+                "cannot call mutating method '{}' on const struct variable '{}'",
+                method_name, var_name
+            ),
+        };
+        let format_const_field_err = |parent_field_name: &str, parent_cls: &str| match mutation {
+            ValueStructMutation::FieldAssign(_) => format!(
+                "cannot assign to const field '{}' of '{}'",
+                parent_field_name, parent_cls
+            ),
+            ValueStructMutation::MethodCall(method_name) => format!(
+                "cannot call mutating method '{}' on const field '{}' of '{}'",
+                method_name, parent_field_name, parent_cls
+            ),
+        };
+        let mut curr = receiver;
+        loop {
+            match curr {
+                HirExpr::SelfExpr(_) => break,
+                HirExpr::Var { name, .. } => {
+                    if name != "self" {
+                        if let Some(declared) = self.lookup_declared_var(name) {
+                            if declared.is_const {
+                                self.diagnostics.error(span, format_const_var_err(name));
+                            }
+                        }
+                    }
+                    break;
+                }
+                HirExpr::CaptureGet { idx, .. } => {
+                    if let Some(cap_name) = self
+                        .current_captures
+                        .as_ref()
+                        .and_then(|caps| caps.get(*idx))
+                        .map(|(n, _)| n.clone())
+                    {
+                        if cap_name != "self" {
+                            if let Some(declared) = self
+                                .lookup_outer_var_info(&cap_name)
+                                .or_else(|| self.lookup_declared_var(&cap_name))
+                            {
+                                if declared.is_const {
+                                    self.diagnostics
+                                        .error(span, format_const_var_err(&cap_name));
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
+                HirExpr::FieldGet {
+                    object: parent,
+                    field_idx,
+                    ..
+                } => {
+                    if let Some(parent_cls) = Self::object_class_name(parent) {
+                        if let Some(parent_info) = self.classes.get(&parent_cls) {
+                            if let Some((parent_field_name, _, _)) =
+                                parent_info.fields.iter().find(|(_, _, idx)| idx == field_idx)
+                            {
+                                if parent_info.const_fields.contains(parent_field_name)
+                                    && self.in_init_of_class.as_deref()
+                                        != Some(parent_cls.as_str())
+                                {
+                                    self.diagnostics.error(
+                                        span,
+                                        format_const_field_err(parent_field_name, &parent_cls),
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if self.is_value_struct_ty(&parent.ty()) {
+                        curr = parent;
+                    } else {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+
+    fn is_mutating_struct_method(&self, struct_name: &str, method_name: &str) -> bool {
+        self.struct_mutating_methods
+            .get(struct_name)
+            .map_or(false, |set| set.contains(method_name))
+    }
+
+    fn compute_struct_mutating_methods_for_class_decl(&mut self, c: &ast::ClassDecl) {
+        let non_static_methods: Vec<(&str, &ast::Block)> = c
+            .members
+            .iter()
+            .filter_map(|member| match member {
+                ast::ClassMember::Method(m)
+                    if !m.annotations.iter().any(|a| a.name.node == "static") =>
+                {
+                    Some((m.name.node.as_str(), &m.body))
+                }
+                _ => None,
+            })
+            .collect();
+
+        loop {
+            let mut newly_found: Vec<String> = Vec::new();
+            for &(m_name, m_body) in &non_static_methods {
+                if self.is_mutating_struct_method(&c.name.node, m_name) {
+                    continue;
+                }
+                if self.ast_block_mutates_self(m_body, &c.name.node) {
+                    newly_found.push(m_name.to_string());
+                }
+            }
+            if newly_found.is_empty() {
+                break;
+            }
+            let entry = self
+                .struct_mutating_methods
+                .entry(c.name.node.clone())
+                .or_default();
+            for name in newly_found {
+                entry.insert(name);
+            }
+        }
+    }
+
+    fn compute_program_struct_mutating_methods(&mut self, program: &ast::Program) {
+        let struct_methods: Vec<(&str, &str, &ast::Block)> = program
+            .decls
+            .iter()
+            .filter_map(|decl| match decl {
+                ast::TopLevelDecl::Structure(s) => Some(
+                    s.members
+                        .iter()
+                        .filter_map(move |member| match member {
+                            ast::StructureMember::Method(m)
+                                if !m.annotations.iter().any(|a| a.name.node == "static") =>
+                            {
+                                Some((s.name.node.as_str(), m.name.node.as_str(), &m.body))
+                            }
+                            _ => None,
+                        }),
+                ),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+
+        loop {
+            let mut newly_found: Vec<(String, String)> = Vec::new();
+            for &(struct_name, m_name, m_body) in &struct_methods {
+                if self.is_mutating_struct_method(struct_name, m_name) {
+                    continue;
+                }
+                if self.ast_block_mutates_self(m_body, struct_name) {
+                    newly_found.push((struct_name.to_string(), m_name.to_string()));
+                }
+            }
+            if newly_found.is_empty() {
+                break;
+            }
+            for (struct_name, m_name) in newly_found {
+                self.struct_mutating_methods
+                    .entry(struct_name)
+                    .or_default()
+                    .insert(m_name);
+            }
+        }
+    }
+
+    fn compute_imported_struct_mutating_methods(&mut self) {
+        loop {
+            let mut newly_found: Vec<(String, String)> = Vec::new();
+            for cls in &self.imported_classes {
+                if !cls.is_structure {
+                    continue;
+                }
+                let prefix = format!("{}_", cls.name);
+                for m in &cls.methods {
+                    let short_name = m.name.strip_prefix(&prefix).unwrap_or(&m.name);
+                    if self.is_mutating_struct_method(&cls.name, short_name) {
+                        continue;
+                    }
+                    if self.hir_stmts_mutate_self(&m.body, &cls.name) {
+                        newly_found.push((cls.name.clone(), short_name.to_string()));
+                    }
+                }
+            }
+            if newly_found.is_empty() {
+                break;
+            }
+            for (struct_name, m_name) in newly_found {
+                self.struct_mutating_methods
+                    .entry(struct_name)
+                    .or_default()
+                    .insert(m_name);
+            }
+        }
+    }
+
+    fn resolve_self_value_struct_chain_ast(
+        &self,
+        expr: &ast::Expr,
+        owner_struct: &str,
+    ) -> Option<String> {
+        let unwrapped = Self::unwrap_grouped(expr);
+        match &unwrapped.node {
+            ast::ExprKind::SelfExpr => Some(owner_struct.to_string()),
+            ast::ExprKind::MemberAccess { object, field } => {
+                let parent_struct =
+                    self.resolve_self_value_struct_chain_ast(object, owner_struct)?;
+                let parent_info = self.classes.get(&parent_struct)?;
+                let (_, field_ty, _) = parent_info
+                    .fields
+                    .iter()
+                    .find(|(fname, _, _)| fname == &field.node)?;
+                let TyKind::Class(ref field_cls) = field_ty else {
+                    return None;
+                };
+                if self
+                    .classes
+                    .get(field_cls)
+                    .map_or(false, |ci| ci.is_structure)
+                {
+                    Some(field_cls.clone())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn ast_block_mutates_self(&self, block: &ast::Block, owner_struct: &str) -> bool {
+        block
+            .stmts
+            .iter()
+            .any(|s| self.ast_stmt_mutates_self(s, owner_struct))
+    }
+
+    fn ast_stmt_mutates_self(&self, stmt: &ast::Stmt, owner_struct: &str) -> bool {
+        match stmt {
+            ast::Stmt::VarDecl(v) => v
+                .init
+                .as_ref()
+                .map_or(false, |e| self.ast_expr_mutates_self(e, owner_struct)),
+            ast::Stmt::Assign(a) => {
+                let target_unwrapped = Self::unwrap_grouped(&a.target);
+                let mutates_self_field = match &target_unwrapped.node {
+                    ast::ExprKind::MemberAccess { object, .. } => self
+                        .resolve_self_value_struct_chain_ast(object, owner_struct)
+                        .is_some(),
+                    _ => false,
+                };
+                mutates_self_field
+                    || self.ast_expr_mutates_self(&a.target, owner_struct)
+                    || self.ast_expr_mutates_self(&a.value, owner_struct)
+            }
+            ast::Stmt::Expr(e) => self.ast_expr_mutates_self(&e.expr, owner_struct),
+            ast::Stmt::Return(r) => r
+                .value
+                .as_ref()
+                .map_or(false, |e| self.ast_expr_mutates_self(e, owner_struct)),
+            ast::Stmt::If(i) => {
+                self.ast_expr_mutates_self(&i.condition, owner_struct)
+                    || self.ast_block_mutates_self(&i.body, owner_struct)
+                    || i.elif_clauses.iter().any(|elif| {
+                        self.ast_expr_mutates_self(&elif.condition, owner_struct)
+                            || self.ast_block_mutates_self(&elif.body, owner_struct)
+                    })
+                    || i.else_body
+                        .as_ref()
+                        .map_or(false, |eb| self.ast_block_mutates_self(eb, owner_struct))
+            }
+            ast::Stmt::While(w) => {
+                self.ast_expr_mutates_self(&w.condition, owner_struct)
+                    || self.ast_block_mutates_self(&w.body, owner_struct)
+            }
+            ast::Stmt::For(f) => {
+                self.ast_expr_mutates_self(&f.iterable, owner_struct)
+                    || self.ast_block_mutates_self(&f.body, owner_struct)
+            }
+            ast::Stmt::Block(b) => self.ast_block_mutates_self(b, owner_struct),
+            ast::Stmt::Try(t) => {
+                self.ast_block_mutates_self(&t.body, owner_struct)
+                    || t.except_clauses
+                        .iter()
+                        .any(|c| self.ast_block_mutates_self(&c.body, owner_struct))
+                    || t.finally
+                        .as_ref()
+                        .map_or(false, |fin| self.ast_block_mutates_self(fin, owner_struct))
+            }
+            ast::Stmt::Raise(r) => self.ast_expr_mutates_self(&r.expr, owner_struct),
+            ast::Stmt::Giveup(g) => self.ast_expr_mutates_self(&g.expr, owner_struct),
+            ast::Stmt::Yield(y) => self.ast_expr_mutates_self(&y.expr, owner_struct),
+            ast::Stmt::Break(_) | ast::Stmt::Continue(_) => false,
+        }
+    }
+
+    fn ast_expr_mutates_self(&self, expr: &ast::Expr, owner_struct: &str) -> bool {
+        match &expr.node {
+            ast::ExprKind::Call { callee, args } => {
+                if let ast::ExprKind::MemberAccess { object, field } =
+                    &Self::unwrap_grouped(callee).node
+                {
+                    if let Some(target_struct) =
+                        self.resolve_self_value_struct_chain_ast(object, owner_struct)
+                    {
+                        if self.is_mutating_struct_method(&target_struct, &field.node) {
+                            return true;
+                        }
+                    }
+                }
+                self.ast_expr_mutates_self(callee, owner_struct)
+                    || args
+                        .iter()
+                        .any(|a| self.ast_expr_mutates_self(&a.value, owner_struct))
+            }
+            ast::ExprKind::BinaryOp { left, right, .. }
+            | ast::ExprKind::Range {
+                start: left,
+                end: right,
+            }
+            | ast::ExprKind::ListFill {
+                value: left,
+                count: right,
+            } => {
+                self.ast_expr_mutates_self(left, owner_struct)
+                    || self.ast_expr_mutates_self(right, owner_struct)
+            }
+            ast::ExprKind::UnaryOp { operand, .. }
+            | ast::ExprKind::Grouped(operand)
+            | ast::ExprKind::Await(operand)
+            | ast::ExprKind::Cast { expr: operand, .. }
+            | ast::ExprKind::MemberAccess {
+                object: operand, ..
+            } => self.ast_expr_mutates_self(operand, owner_struct),
+            ast::ExprKind::Index { object, index } => {
+                self.ast_expr_mutates_self(object, owner_struct)
+                    || match index {
+                        ast::IndexKind::Single(idx) => {
+                            self.ast_expr_mutates_self(idx, owner_struct)
+                        }
+                        ast::IndexKind::Slice { start, end, step } => {
+                            start
+                                .as_ref()
+                                .map_or(false, |e| self.ast_expr_mutates_self(e, owner_struct))
+                                || end
+                                    .as_ref()
+                                    .map_or(false, |e| self.ast_expr_mutates_self(e, owner_struct))
+                                || step
+                                    .as_ref()
+                                    .map_or(false, |e| self.ast_expr_mutates_self(e, owner_struct))
+                        }
+                    }
+            }
+            ast::ExprKind::New { args, .. } => args
+                .iter()
+                .any(|a| self.ast_expr_mutates_self(&a.value, owner_struct)),
+            ast::ExprKind::StructLiteral { fields, .. } => fields
+                .iter()
+                .any(|f| self.ast_expr_mutates_self(&f.value, owner_struct)),
+            ast::ExprKind::ListLiteral(elems)
+            | ast::ExprKind::TupleLiteral(elems)
+            | ast::ExprKind::VectorLiteral(elems) => elems
+                .iter()
+                .any(|e| self.ast_expr_mutates_self(e, owner_struct)),
+            ast::ExprKind::DictLiteral(entries) => entries.iter().any(|entry| {
+                self.ast_expr_mutates_self(&entry.key, owner_struct)
+                    || self.ast_expr_mutates_self(&entry.value, owner_struct)
+            }),
+            ast::ExprKind::IntLiteral(_)
+            | ast::ExprKind::FloatLiteral(_)
+            | ast::ExprKind::HighPrecLiteral(_)
+            | ast::ExprKind::BoolLiteral(_)
+            | ast::ExprKind::StringLiteral(_)
+            | ast::ExprKind::NoneLiteral
+            | ast::ExprKind::CharLiteral(_)
+            | ast::ExprKind::Ident(_)
+            | ast::ExprKind::SelfExpr
+            | ast::ExprKind::AnonFunction { .. }
+            | ast::ExprKind::ArrowFunction { .. } => false,
+        }
+    }
+
+    fn resolve_self_value_struct_chain_hir(
+        &self,
+        expr: &HirExpr,
+        owner_struct: &str,
+    ) -> Option<String> {
+        match expr {
+            HirExpr::SelfExpr(cls) => {
+                Some(cls.clone().unwrap_or_else(|| owner_struct.to_string()))
+            }
+            HirExpr::Var { name, .. } if name == "self" => Some(owner_struct.to_string()),
+            HirExpr::FieldGet {
+                object, field_ty, ..
+            } => {
+                let _ = self.resolve_self_value_struct_chain_hir(object, owner_struct)?;
+                let TyKind::Class(ref field_cls) = field_ty else {
+                    return None;
+                };
+                if self
+                    .classes
+                    .get(field_cls)
+                    .map_or(false, |ci| ci.is_structure)
+                {
+                    Some(field_cls.clone())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn hir_stmts_mutate_self(&self, stmts: &[HirStmt], owner_struct: &str) -> bool {
+        stmts
+            .iter()
+            .any(|s| self.hir_stmt_mutates_self(s, owner_struct))
+    }
+
+    fn hir_stmt_mutates_self(&self, stmt: &HirStmt, owner_struct: &str) -> bool {
+        match stmt {
+            HirStmt::FieldAssign { object, value, .. } => {
+                self.resolve_self_value_struct_chain_hir(object, owner_struct)
+                    .is_some()
+                    || self.hir_expr_mutates_self(object, owner_struct)
+                    || self.hir_expr_mutates_self(value, owner_struct)
+            }
+            HirStmt::Let { init, .. } => self.hir_expr_mutates_self(init, owner_struct),
+            HirStmt::Assign { value, .. } => self.hir_expr_mutates_self(value, owner_struct),
+            HirStmt::IndexAssign {
+                object,
+                index,
+                value,
+                ..
+            } => {
+                self.hir_expr_mutates_self(object, owner_struct)
+                    || self.hir_expr_mutates_self(index, owner_struct)
+                    || self.hir_expr_mutates_self(value, owner_struct)
+            }
+            HirStmt::If {
+                cond,
+                then_body,
+                elif_branches,
+                else_body,
+            } => {
+                self.hir_expr_mutates_self(cond, owner_struct)
+                    || self.hir_stmts_mutate_self(then_body, owner_struct)
+                    || elif_branches.iter().any(|(c, b)| {
+                        self.hir_expr_mutates_self(c, owner_struct)
+                            || self.hir_stmts_mutate_self(b, owner_struct)
+                    })
+                    || self.hir_stmts_mutate_self(else_body, owner_struct)
+            }
+            HirStmt::While { cond, body } => {
+                self.hir_expr_mutates_self(cond, owner_struct)
+                    || self.hir_stmts_mutate_self(body, owner_struct)
+            }
+            HirStmt::For { iterable, body, .. } => {
+                self.hir_expr_mutates_self(iterable, owner_struct)
+                    || self.hir_stmts_mutate_self(body, owner_struct)
+            }
+            HirStmt::ForRange {
+                start,
+                stop,
+                step,
+                body,
+                ..
+            } => {
+                self.hir_expr_mutates_self(start, owner_struct)
+                    || self.hir_expr_mutates_self(stop, owner_struct)
+                    || self.hir_expr_mutates_self(step, owner_struct)
+                    || self.hir_stmts_mutate_self(body, owner_struct)
+            }
+            HirStmt::Return(Some(expr)) | HirStmt::Expr(expr) => {
+                self.hir_expr_mutates_self(expr, owner_struct)
+            }
+            HirStmt::Return(None) | HirStmt::Break | HirStmt::Continue => false,
+            HirStmt::Print { args } => args
+                .iter()
+                .any(|a| self.hir_expr_mutates_self(a, owner_struct)),
+            HirStmt::Try {
+                body,
+                except_body,
+                finally_body,
+                ..
+            } => {
+                self.hir_stmts_mutate_self(body, owner_struct)
+                    || self.hir_stmts_mutate_self(except_body, owner_struct)
+                    || self.hir_stmts_mutate_self(finally_body, owner_struct)
+            }
+            HirStmt::Raise { expr }
+            | HirStmt::Giveup { expr }
+            | HirStmt::Yield { expr, .. }
+            | HirStmt::CaptureSet { value: expr, .. } => {
+                self.hir_expr_mutates_self(expr, owner_struct)
+            }
+        }
+    }
+
+    fn hir_expr_mutates_self(&self, expr: &HirExpr, owner_struct: &str) -> bool {
+        match expr {
+            HirExpr::MethodCall {
+                object,
+                method_name,
+                args,
+                ..
+            } => {
+                if let Some(target_struct) =
+                    self.resolve_self_value_struct_chain_hir(object, owner_struct)
+                {
+                    let prefix = format!("{}_", target_struct);
+                    let base_method = method_name.strip_prefix(&prefix).unwrap_or(method_name);
+                    if self.is_mutating_struct_method(&target_struct, base_method) {
+                        return true;
+                    }
+                }
+                self.hir_expr_mutates_self(object, owner_struct)
+                    || args
+                        .iter()
+                        .any(|a| self.hir_expr_mutates_self(a, owner_struct))
+            }
+            HirExpr::IntLit(_)
+            | HirExpr::FloatLit(_)
+            | HirExpr::BoolLit(_)
+            | HirExpr::StringLit(_)
+            | HirExpr::NoneLit
+            | HirExpr::Var { .. }
+            | HirExpr::ClosureCreate { .. }
+            | HirExpr::CaptureGet { .. }
+            | HirExpr::SelfExpr(_) => false,
+            HirExpr::Binary { left, right, .. }
+            | HirExpr::ListFill {
+                value: left,
+                count: right,
+                ..
+            }
+            | HirExpr::IndexGet {
+                object: left,
+                index: right,
+                ..
+            }
+            | HirExpr::AppendCall {
+                list: left,
+                item: right,
+                ..
+            } => {
+                self.hir_expr_mutates_self(left, owner_struct)
+                    || self.hir_expr_mutates_self(right, owner_struct)
+            }
+            HirExpr::Unary { operand: inner, .. }
+            | HirExpr::PrintCall { arg: inner, .. }
+            | HirExpr::StrCall { arg: inner, .. }
+            | HirExpr::FieldGet { object: inner, .. }
+            | HirExpr::LenCall { arg: inner, .. }
+            | HirExpr::StrFromBoolCall { arg: inner }
+            | HirExpr::TypeOfCall { arg: inner, .. }
+            | HirExpr::IntCastCall { arg: inner, .. }
+            | HirExpr::FloatCastCall { arg: inner, .. }
+            | HirExpr::BitCast { expr: inner, .. }
+            | HirExpr::Await { task: inner, .. }
+            | HirExpr::RunTask { task: inner, .. } => {
+                self.hir_expr_mutates_self(inner, owner_struct)
+            }
+            HirExpr::Call { args, .. }
+            | HirExpr::NewObject { args, .. }
+            | HirExpr::StaticCall { args, .. }
+            | HirExpr::ListLit { elements: args, .. }
+            | HirExpr::TupleLit { elements: args }
+            | HirExpr::VectorLit { elements: args }
+            | HirExpr::RuntimeIntrinsic { args, .. } => args
+                .iter()
+                .any(|a| self.hir_expr_mutates_self(a, owner_struct)),
+            HirExpr::ClosureCall { closure, args, .. } => {
+                self.hir_expr_mutates_self(closure, owner_struct)
+                    || args
+                        .iter()
+                        .any(|a| self.hir_expr_mutates_self(a, owner_struct))
+            }
+            HirExpr::DictLit { keys, values } => {
+                keys.iter()
+                    .any(|k| self.hir_expr_mutates_self(k, owner_struct))
+                    || values
+                        .iter()
+                        .any(|v| self.hir_expr_mutates_self(v, owner_struct))
+            }
+            HirExpr::SliceGet {
+                object, start, end, ..
+            }
+            | HirExpr::RangeCall {
+                start: object,
+                stop: start,
+                step: end,
+            } => {
+                self.hir_expr_mutates_self(object, owner_struct)
+                    || self.hir_expr_mutates_self(start, owner_struct)
+                    || self.hir_expr_mutates_self(end, owner_struct)
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -4383,7 +5423,7 @@ impl HirLowering {
                 TyKind::Bool
             }
             Eq | Ne | StrictEq => {
-                if !Self::are_equality_comparable(&lty, &rty) {
+                if !self.are_equality_comparable(&lty, &rty) {
                     self.diagnostics.error(
                         span,
                         format!("cannot compare '{}' and '{}' for equality", lty, rty),
@@ -4401,7 +5441,17 @@ impl HirLowering {
         }
     }
 
-    fn are_equality_comparable(lty: &TyKind, rty: &TyKind) -> bool {
+    fn is_value_struct_ty(&self, ty: &TyKind) -> bool {
+        match ty {
+            TyKind::Class(name) => self
+                .classes
+                .get(name)
+                .map_or(false, |info| info.is_structure),
+            _ => false,
+        }
+    }
+
+    fn are_equality_comparable(&self, lty: &TyKind, rty: &TyKind) -> bool {
         if *lty == TyKind::Void || *rty == TyKind::Void {
             return false;
         }
@@ -4413,10 +5463,10 @@ impl HirLowering {
         }
         match (lty, rty) {
             (TyKind::None, other) | (other, TyKind::None) => {
-                other.is_nullable() || other.is_pointer()
+                other.is_nullable() || (other.is_pointer() && !self.is_value_struct_ty(other))
             }
             (TyKind::Nullable(inner), other) | (other, TyKind::Nullable(inner)) => {
-                Self::are_equality_comparable(inner, other)
+                self.are_equality_comparable(inner, other)
             }
             (TyKind::List(a), TyKind::List(b)) => **a == TyKind::Any || **b == TyKind::Any || a == b,
             (TyKind::Class(_), TyKind::Object) | (TyKind::Object, TyKind::Class(_)) => true,
@@ -5493,7 +6543,19 @@ impl HirLowering {
                     }
                     None
                 }
-                _ => None,
+                _ => match &Self::unwrap_grouped(callee).node {
+                    ast::ExprKind::AnonFunction {
+                        return_type: Some(rt),
+                        ..
+                    } => {
+                        let ty = self.resolve_type(rt);
+                        if ty != TyKind::Void { Some(ty) } else { None }
+                    }
+                    ast::ExprKind::ArrowFunction { body, .. } => {
+                        self.infer_ast_expr_ty(body, env, owner_class, known_fields)
+                    }
+                    _ => None,
+                },
             },
             ast::ExprKind::Await(inner) => {
                 if let ast::ExprKind::Call { callee, .. } = &inner.node {

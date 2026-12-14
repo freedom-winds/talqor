@@ -1596,6 +1596,7 @@ mod tests {
                 moved_locals: HashSet::new(),
             }],
             externs: vec![],
+            type_layouts: Default::default(),
         };
 
         let result =
@@ -1739,6 +1740,7 @@ mod tests {
                 moved_locals: HashSet::new(),
             }],
             externs: vec![],
+            type_layouts: Default::default(),
         };
 
         let func = &mut module.functions[0];
@@ -1838,6 +1840,7 @@ mod tests {
                 moved_locals: HashSet::new(),
             }],
             externs: vec![],
+            type_layouts: Default::default(),
         };
 
         let result = ScalarSsaOptimizationPass.run(
@@ -1922,6 +1925,7 @@ mod tests {
                 moved_locals: HashSet::new(),
             }],
             externs: vec![],
+            type_layouts: Default::default(),
         };
 
         optimize_module(&mut module, OptimizeOptions::new(OptLevel::O2))

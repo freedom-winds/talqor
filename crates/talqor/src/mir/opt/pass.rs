@@ -281,6 +281,7 @@ mod tests {
     fn module_with_function() -> MirModule {
         MirModule {
             externs: Vec::new(),
+            type_layouts: Default::default(),
             functions: vec![MirFunction {
                 name: "function".to_string(),
                 sig: MirFuncSig {

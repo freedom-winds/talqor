@@ -24,16 +24,16 @@ use crate::runtime;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::types;
 use cranelift_codegen::ir::{
-    AbiParam, Block, BlockArg, FuncRef, InstBuilder, MemFlags, StackSlotData, StackSlotKind, Type,
-    Value,
+    AbiParam, Block, BlockArg, FuncRef, GlobalValue, InstBuilder, MemFlags, StackSlot,
+    StackSlotData, StackSlotKind, TrapCode, Type, Value,
 };
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
-use cranelift_module::{FuncId, Linkage, Module};
+use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 /// The Cranelift type used for all i64/bool/string-pointer values.
@@ -56,6 +56,8 @@ struct CraneliftCompiler<M: Module> {
     compiled_funcs: HashMap<String, FuncId>,
     /// Maps runtime function name -> FuncId
     runtime_funcs: HashMap<String, FuncId>,
+    /// Maps nominal type_id -> static read-only TalqorTypeMeta DataId
+    type_meta: HashMap<i64, DataId>,
 }
 
 impl<M: Module> CraneliftCompiler<M> {
@@ -64,6 +66,7 @@ impl<M: Module> CraneliftCompiler<M> {
             module,
             compiled_funcs: HashMap::new(),
             runtime_funcs: HashMap::new(),
+            type_meta: HashMap::new(),
         }
     }
 
@@ -73,12 +76,40 @@ impl<M: Module> CraneliftCompiler<M> {
         report_low_codegen_selection(&prepared);
         let mir = &prepared.module;
         self.declare_runtime_functions()?;
+        self.declare_type_metadata(mir)?;
         self.declare_extern_functions(&mir.externs)?;
         for func in &mir.functions {
             self.declare_user_function(func)?;
         }
         for func in &mir.functions {
-            self.define_function(func)?;
+            self.define_function(func, mir)?;
+        }
+        Ok(())
+    }
+
+    /// Emit 8-byte-aligned local read-only `TalqorTypeMeta` data symbols for all nominal layouts.
+    fn declare_type_metadata(&mut self, mir: &MirModule) -> Result<(), String> {
+        for layout in mir.type_layouts.values() {
+            if self.type_meta.contains_key(&layout.type_id) {
+                continue;
+            }
+            let words = build_type_meta_words(layout);
+            let mut bytes = Vec::with_capacity(words.len() * 8);
+            for word in words {
+                bytes.extend_from_slice(&word.to_ne_bytes());
+            }
+            let sym_name = type_meta_symbol_name(layout.type_id);
+            let data_id = self
+                .module
+                .declare_data(&sym_name, Linkage::Local, false, false)
+                .map_err(|e| format!("declare type meta {}: {}", sym_name, e))?;
+            let mut desc = DataDescription::new();
+            desc.set_align(8);
+            desc.define(bytes.into_boxed_slice());
+            self.module
+                .define_data(data_id, &desc)
+                .map_err(|e| format!("define type meta {}: {}", sym_name, e))?;
+            self.type_meta.insert(layout.type_id, data_id);
         }
         Ok(())
     }
@@ -118,6 +149,10 @@ impl<M: Module> CraneliftCompiler<M> {
             // --- Object operations ---
             ("talqor_obj_new", &[I64, I64], Some(I64)),
             ("talqor_struct_new", &[I64, I64], Some(I64)),
+            ("talqor_obj_alloc_meta", &[I64], Some(I64)),
+            ("talqor_struct_box_meta", &[I64, I64], Some(I64)),
+            ("talqor_struct_unbox_meta", &[I64, I64, I64], None),
+            ("talqor_null_obj_error", &[], None),
             ("talqor_obj_get", &[I64, I64], Some(I64)),
             ("talqor_obj_get_f64", &[I64, I64], Some(F64)),
             ("talqor_obj_get_tag", &[I64, I64], Some(I64)),
@@ -125,6 +160,38 @@ impl<M: Module> CraneliftCompiler<M> {
             ("talqor_obj_set_f64", &[I64, I64, F64], None),
             ("talqor_obj_set_tag", &[I64, I64, I64], None),
             ("talqor_obj_clone", &[I64], Some(I64)),
+            // --- Milestone 2A fixed-layout object & stack-struct intrinsic fallbacks ---
+            ("talqor_intrinsic_obj_alloc_fixed", &[I64, I64], Some(I64)),
+            (
+                "talqor_intrinsic_struct_stack_alloc",
+                &[I64, I64, I64],
+                Some(I64),
+            ),
+            ("talqor_intrinsic_mem_load_i64", &[I64, I64, I64], Some(I64)),
+            ("talqor_intrinsic_mem_load_f64", &[I64, I64, I64], Some(F64)),
+            (
+                "talqor_intrinsic_mem_store_i64",
+                &[I64, I64, I64, I64],
+                None,
+            ),
+            (
+                "talqor_intrinsic_mem_store_f64",
+                &[I64, I64, F64, I64],
+                None,
+            ),
+            (
+                "talqor_intrinsic_obj_load_ptr",
+                &[I64, I64, I64, I64],
+                Some(I64),
+            ),
+            (
+                "talqor_intrinsic_obj_store_ptr",
+                &[I64, I64, I64, I64, I64, I64],
+                None,
+            ),
+            ("talqor_intrinsic_struct_box", &[I64, I64], Some(I64)),
+            ("talqor_intrinsic_struct_unbox", &[I64, I64, I64], None),
+            ("talqor_intrinsic_ptr_offset", &[I64, I64], Some(I64)),
             // --- List operations ---
             ("talqor_list_new", &[], Some(I64)),
             ("talqor_list_with_capacity", &[I64], Some(I64)),
@@ -590,11 +657,13 @@ impl<M: Module> CraneliftCompiler<M> {
 
     // -- Function compilation --
 
-    fn define_function(&mut self, func: &MirFunction) -> Result<(), String> {
+    fn define_function(&mut self, func: &MirFunction, mir: &MirModule) -> Result<(), String> {
         let func_id = *self
             .compiled_funcs
             .get(&func.name)
             .ok_or_else(|| format!("undeclared function: {}", func.name))?;
+
+        let stack_analysis = StackStructAnalysis::analyze(func, mir);
 
         let mut ctx = self.module.make_context();
 
@@ -620,19 +689,33 @@ impl<M: Module> CraneliftCompiler<M> {
             variables.push(var);
         }
 
-        // Create all Cranelift blocks
+        // Allocate stack slots for stack-inline value structs (8-byte aligned)
+        let mut stack_slots: HashMap<u32, (StackSlot, u32)> = HashMap::new();
+        for desc in &stack_analysis.slots {
+            let aligned_bytes = desc.aligned_bytes();
+            let ss = builder.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                aligned_bytes,
+                3,
+            ));
+            stack_slots.insert(desc.slot_id, (ss, aligned_bytes));
+        }
+
+        // Dedicated prologue block so stack-slot zero-init runs ONCE outside any CFG loops
+        let prologue = builder.create_block();
+
+        // Create all Cranelift blocks for MIR blocks
         let mut cl_blocks: Vec<Block> = Vec::new();
         for _ in &func.blocks {
             cl_blocks.push(builder.create_block());
         }
 
-        // Entry block: append params
-        let entry = cl_blocks[0];
-        builder.append_block_params_for_function_params(entry);
-        builder.switch_to_block(entry);
+        // Prologue block: append params, bind locals, and zero-init stack struct slots once
+        builder.append_block_params_for_function_params(prologue);
+        builder.switch_to_block(prologue);
 
         // Bind function params to variables
-        let params_vals: Vec<Value> = builder.block_params(entry).to_vec();
+        let params_vals: Vec<Value> = builder.block_params(prologue).to_vec();
         for (i, val) in params_vals.iter().enumerate() {
             if i < variables.len() {
                 builder.def_var(variables[i], *val);
@@ -651,6 +734,25 @@ impl<M: Module> CraneliftCompiler<M> {
             }
         }
 
+        // Zero-store every 8-byte word of each stack struct slot ONCE in prologue
+        if !stack_analysis.slots.is_empty() {
+            let zero_i64 = builder.ins().iconst(I64, 0);
+            for desc in &stack_analysis.slots {
+                let (ss, _) = stack_slots[&desc.slot_id];
+                for word_idx in 0..desc.num_words() {
+                    builder
+                        .ins()
+                        .stack_store(zero_i64, ss, (word_idx * 8) as i32);
+                }
+            }
+        }
+
+        if !cl_blocks.is_empty() {
+            builder.ins().jump(cl_blocks[0], &[]);
+        } else {
+            builder.ins().return_(&[]);
+        }
+
         // Import function references (both user and runtime)
         let mut func_refs: HashMap<String, FuncRef> = HashMap::new();
         for (name, &fid) in &self.compiled_funcs {
@@ -662,13 +764,17 @@ impl<M: Module> CraneliftCompiler<M> {
             func_refs.insert(name.clone(), func_ref);
         }
 
+        // Import static read-only TalqorTypeMeta data references
+        let mut type_meta_gvs: HashMap<i64, GlobalValue> = HashMap::new();
+        for (&type_id, &data_id) in &self.type_meta {
+            let gv = self.module.declare_data_in_func(data_id, builder.func);
+            type_meta_gvs.insert(type_id, gv);
+        }
+
         // Compile each block
         for (mir_block_idx, mir_block) in func.blocks.iter().enumerate() {
             let cl_block = cl_blocks[mir_block_idx];
-
-            if mir_block_idx > 0 {
-                builder.switch_to_block(cl_block);
-            }
+            builder.switch_to_block(cl_block);
 
             // Emit statements
             let mut stmt_idx = 0;
@@ -691,6 +797,9 @@ impl<M: Module> CraneliftCompiler<M> {
                             rvalue,
                             &variables,
                             &func_refs,
+                            &type_meta_gvs,
+                            &stack_analysis,
+                            &stack_slots,
                             &func.locals,
                             &self.module,
                         );
@@ -720,6 +829,9 @@ impl<M: Module> CraneliftCompiler<M> {
                                 func.sig.params.len(),
                                 ret_local,
                                 &func.moved_locals,
+                                mir,
+                                &stack_analysis,
+                                &stack_slots,
                             );
                         }
                         builder.ins().return_(&[val]);
@@ -735,6 +847,9 @@ impl<M: Module> CraneliftCompiler<M> {
                                 func.sig.params.len(),
                                 None,
                                 &func.moved_locals,
+                                mir,
+                                &stack_analysis,
+                                &stack_slots,
                             );
                         }
                         builder.ins().return_(&[]);
@@ -848,6 +963,22 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
     // Object operations
     jit_builder.symbol("talqor_obj_new", runtime::talqor_obj_new as *const u8);
     jit_builder.symbol("talqor_struct_new", runtime::talqor_struct_new as *const u8);
+    jit_builder.symbol(
+        "talqor_obj_alloc_meta",
+        runtime::talqor_obj_alloc_meta as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_struct_box_meta",
+        runtime::talqor_struct_box_meta as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_struct_unbox_meta",
+        runtime::talqor_struct_unbox_meta as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_null_obj_error",
+        runtime::talqor_null_obj_error as *const u8,
+    );
     jit_builder.symbol("talqor_obj_get", runtime::talqor_obj_get as *const u8);
     jit_builder.symbol(
         "talqor_obj_get_f64",
@@ -867,6 +998,52 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
         runtime::talqor_obj_set_tag as *const u8,
     );
     jit_builder.symbol("talqor_obj_clone", runtime::talqor_obj_clone as *const u8);
+
+    // Milestone 2A fixed-layout object & stack-struct intrinsic fallbacks
+    jit_builder.symbol(
+        "talqor_intrinsic_obj_alloc_fixed",
+        runtime::talqor_intrinsic_obj_alloc_fixed as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_intrinsic_struct_stack_alloc",
+        runtime::talqor_intrinsic_struct_stack_alloc as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_intrinsic_mem_load_i64",
+        runtime::talqor_intrinsic_mem_load_i64 as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_intrinsic_mem_load_f64",
+        runtime::talqor_intrinsic_mem_load_f64 as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_intrinsic_mem_store_i64",
+        runtime::talqor_intrinsic_mem_store_i64 as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_intrinsic_mem_store_f64",
+        runtime::talqor_intrinsic_mem_store_f64 as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_intrinsic_obj_load_ptr",
+        runtime::talqor_intrinsic_obj_load_ptr as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_intrinsic_obj_store_ptr",
+        runtime::talqor_intrinsic_obj_store_ptr as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_intrinsic_struct_box",
+        runtime::talqor_intrinsic_struct_box as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_intrinsic_struct_unbox",
+        runtime::talqor_intrinsic_struct_unbox as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_intrinsic_ptr_offset",
+        runtime::talqor_intrinsic_ptr_offset as *const u8,
+    );
 
     // List operations
     jit_builder.symbol("talqor_list_new", runtime::talqor_list_new as *const u8);
@@ -1938,7 +2115,7 @@ fn load_operand_as(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BackendRuntimeFastPath {
+pub(super) enum BackendRuntimeFastPath {
     ContainerLenLoad,
     GuardedListI64Load,
     BufferPushUnchecked(TypedBufferElement),
@@ -1947,10 +2124,21 @@ enum BackendRuntimeFastPath {
     GuardedVectorLoad,
     UncheckedVectorLoad,
     Identity,
+    ObjAllocFixed,
+    StructStackAlloc,
+    MemLoadI64,
+    MemLoadF64,
+    MemStoreI64,
+    MemStoreF64,
+    ObjLoadPtr,
+    ObjStorePtr,
+    StructBox,
+    StructUnbox,
+    PtrOffset,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TypedBufferElement {
+pub(super) enum TypedBufferElement {
     I64,
     F64,
     Bool,
@@ -1973,7 +2161,556 @@ impl TypedBufferElement {
     }
 }
 
-fn backend_runtime_fast_path(func: &str) -> Option<BackendRuntimeFastPath> {
+pub(super) fn type_meta_symbol_name(type_id: i64) -> String {
+    format!("__talqor_type_meta_{}", type_id as u64)
+}
+
+pub(super) fn build_type_meta_words(layout: &MirTypeLayout) -> Vec<i64> {
+    let mut flags = layout.flags & runtime::META_MAY_CYCLE;
+    if layout.is_structure {
+        flags |= runtime::META_IS_STRUCTURE;
+    }
+    let has_arc_or_dynamic = layout
+        .slot_tags
+        .iter()
+        .copied()
+        .any(|t| runtime::is_arc_tag(t) || t == runtime::SLOT_TAG_DYNAMIC_PAYLOAD);
+    if !has_arc_or_dynamic {
+        flags |= runtime::META_NO_ARC_SLOTS;
+    }
+    let mut words = Vec::with_capacity(4 + layout.slot_tags.len());
+    words.push(layout.type_id);
+    words.push(layout.slot_tags.len() as i64);
+    words.push(flags);
+    words.push(0i64);
+    words.extend_from_slice(&layout.slot_tags);
+    words
+}
+
+pub(super) fn is_i64_word_ty(ty: &TyKind) -> bool {
+    !matches!(ty, TyKind::Float64 | TyKind::Void)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct StackStructSlotDesc {
+    pub slot_id: u32,
+    pub type_id: i64,
+    pub byte_size: u32,
+}
+
+impl StackStructSlotDesc {
+    pub const fn aligned_bytes(self) -> u32 {
+        let min_bytes = if self.byte_size < 8 {
+            8
+        } else {
+            self.byte_size
+        };
+        (min_bytes + 7) & !7
+    }
+
+    pub const fn num_words(self) -> u32 {
+        self.aligned_bytes() / 8
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct StackStructAnalysis {
+    pub slots: Vec<StackStructSlotDesc>,
+    pub stack_addr_locals: HashSet<LocalId>,
+    pub direct_slot_of_local: Vec<Option<u32>>,
+    #[cfg_attr(not(feature = "llvm"), allow(dead_code))]
+    pub escaped_i64_slots: HashSet<u32>,
+}
+
+impl StackStructAnalysis {
+    pub fn analyze(func: &MirFunction, mir: &MirModule) -> Self {
+        let mut slot_map: BTreeMap<u32, StackStructSlotDesc> = BTreeMap::new();
+        let mut stack_addr_locals: HashSet<LocalId> = HashSet::new();
+
+        for local in &func.locals {
+            if matches!(
+                &local.ty,
+                TyKind::Class(name) if mir.type_layouts.get(name).is_some_and(|l| l.is_structure)
+            ) {
+                stack_addr_locals.insert(local.id);
+            }
+        }
+
+        for block in &func.blocks {
+            for stmt in &block.stmts {
+                let MirStmt::Assign(dst, MirRValue::RuntimeCall { func: callee, args, .. }) = stmt
+                else {
+                    continue;
+                };
+                if callee == MirRuntimeIntrinsic::StructStackAlloc.runtime_name() {
+                    if let [MirOperand::ConstInt(slot_id), MirOperand::ConstInt(type_id), MirOperand::ConstInt(byte_size)] =
+                        args.as_slice()
+                    {
+                        if *slot_id >= 0 && *byte_size >= 0 {
+                            let sid = *slot_id as u32;
+                            let bsz = *byte_size as u32;
+                            slot_map
+                                .entry(sid)
+                                .and_modify(|d| d.byte_size = d.byte_size.max(bsz))
+                                .or_insert(StackStructSlotDesc {
+                                    slot_id: sid,
+                                    type_id: *type_id,
+                                    byte_size: bsz,
+                                });
+                            stack_addr_locals.insert(*dst);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Transitively propagate stack_addr_locals across Use(Local(src)).
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for block in &func.blocks {
+                for stmt in &block.stmts {
+                    if let MirStmt::Assign(dst, MirRValue::Use(MirOperand::Local(src))) = stmt {
+                        if stack_addr_locals.contains(src) && stack_addr_locals.insert(*dst) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        let num_locals = func
+            .locals
+            .iter()
+            .map(|l| l.id as usize + 1)
+            .max()
+            .unwrap_or(0)
+            .max(func.locals.len());
+
+        // Forward reachability + definite assignment check so any local that may
+        // be observed in its prologue zero-init state is not treated as a direct slot.
+        let mut reachable = vec![false; func.blocks.len()];
+        if !func.blocks.is_empty() {
+            reachable[0] = true;
+            let mut r_changed = true;
+            while r_changed {
+                r_changed = false;
+                for (b_idx, block) in func.blocks.iter().enumerate() {
+                    if !reachable[b_idx] {
+                        continue;
+                    }
+                    if let Some(term) = &block.terminator {
+                        match term {
+                            MirTerminator::Goto(t) => {
+                                if let Some(slot) = reachable.get_mut(*t as usize) {
+                                    if !*slot {
+                                        *slot = true;
+                                        r_changed = true;
+                                    }
+                                }
+                            }
+                            MirTerminator::Branch {
+                                then_block,
+                                else_block,
+                                ..
+                            } => {
+                                for &t in &[then_block, else_block] {
+                                    if let Some(slot) = reachable.get_mut(*t as usize) {
+                                        if !*slot {
+                                            *slot = true;
+                                            r_changed = true;
+                                        }
+                                    }
+                                }
+                            }
+                            MirTerminator::Return(_) | MirTerminator::ReturnVoid => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut may_read_uninit = vec![false; num_locals];
+        if !func.blocks.is_empty() && num_locals > 0 {
+            let mut preds: Vec<Vec<usize>> = vec![Vec::new(); func.blocks.len()];
+            for (b_idx, block) in func.blocks.iter().enumerate() {
+                if !reachable[b_idx] {
+                    continue;
+                }
+                if let Some(term) = &block.terminator {
+                    match term {
+                        MirTerminator::Goto(t) => {
+                            if (*t as usize) < preds.len() {
+                                preds[*t as usize].push(b_idx);
+                            }
+                        }
+                        MirTerminator::Branch {
+                            then_block,
+                            else_block,
+                            ..
+                        } => {
+                            if (*then_block as usize) < preds.len() {
+                                preds[*then_block as usize].push(b_idx);
+                            }
+                            if (*else_block as usize) < preds.len() {
+                                preds[*else_block as usize].push(b_idx);
+                            }
+                        }
+                        MirTerminator::Return(_) | MirTerminator::ReturnVoid => {}
+                    }
+                }
+            }
+
+            let mut def_in: Vec<Vec<bool>> = vec![vec![true; num_locals]; func.blocks.len()];
+            let mut def_out: Vec<Vec<bool>> = vec![vec![true; num_locals]; func.blocks.len()];
+            def_in[0] = (0..num_locals)
+                .map(|i| i < func.sig.params.len())
+                .collect();
+
+            let mut d_changed = true;
+            while d_changed {
+                d_changed = false;
+                for (b_idx, block) in func.blocks.iter().enumerate() {
+                    if !reachable[b_idx] {
+                        continue;
+                    }
+                    if b_idx > 0 {
+                        let mut next_in = vec![true; num_locals];
+                        if preds[b_idx].is_empty() {
+                            next_in.fill(false);
+                        } else {
+                            for &p in &preds[b_idx] {
+                                for i in 0..num_locals {
+                                    next_in[i] &= def_out[p][i];
+                                }
+                            }
+                        }
+                        if next_in != def_in[b_idx] {
+                            def_in[b_idx] = next_in;
+                            d_changed = true;
+                        }
+                    }
+                    let mut cur = def_in[b_idx].clone();
+                    for stmt in &block.stmts {
+                        let MirStmt::Assign(dst, _) = stmt;
+                        if (*dst as usize) < num_locals {
+                            cur[*dst as usize] = true;
+                        }
+                    }
+                    if cur != def_out[b_idx] {
+                        def_out[b_idx] = cur;
+                        d_changed = true;
+                    }
+                }
+            }
+
+            for (b_idx, block) in func.blocks.iter().enumerate() {
+                if !reachable[b_idx] {
+                    continue;
+                }
+                let mut cur = def_in[b_idx].clone();
+                for stmt in &block.stmts {
+                    let MirStmt::Assign(dst, rvalue) = stmt;
+                    for_each_rvalue_operand(rvalue, |op| {
+                        if let MirOperand::Local(id) = op {
+                            let idx = *id as usize;
+                            if idx < num_locals && !cur[idx] {
+                                may_read_uninit[idx] = true;
+                            }
+                        }
+                    });
+                    if (*dst as usize) < num_locals {
+                        cur[*dst as usize] = true;
+                    }
+                }
+                if let Some(term) = &block.terminator {
+                    match term {
+                        MirTerminator::Return(op)
+                        | MirTerminator::Branch { cond: op, .. } => {
+                            if let MirOperand::Local(id) = op {
+                                let idx = *id as usize;
+                                if idx < num_locals && !cur[idx] {
+                                    may_read_uninit[idx] = true;
+                                }
+                            }
+                        }
+                        MirTerminator::ReturnVoid | MirTerminator::Goto(_) => {}
+                    }
+                }
+            }
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum SlotFact {
+            Undef,
+            Slot(u32),
+            Unknown,
+        }
+
+        fn meet_slot_fact(a: SlotFact, b: SlotFact) -> SlotFact {
+            match (a, b) {
+                (SlotFact::Undef, x) | (x, SlotFact::Undef) => x,
+                (SlotFact::Slot(s1), SlotFact::Slot(s2)) if s1 == s2 => SlotFact::Slot(s1),
+                _ => SlotFact::Unknown,
+            }
+        }
+
+        let mut facts = vec![SlotFact::Undef; num_locals];
+        for i in 0..num_locals {
+            if i < func.sig.params.len() || may_read_uninit[i] {
+                facts[i] = SlotFact::Unknown;
+            }
+        }
+
+        let mut f_changed = true;
+        while f_changed {
+            f_changed = false;
+            for block in &func.blocks {
+                for stmt in &block.stmts {
+                    let MirStmt::Assign(dst, rvalue) = stmt;
+                    let dst_idx = *dst as usize;
+                    if dst_idx >= num_locals {
+                        continue;
+                    }
+                    let rhs_fact = match rvalue {
+                        MirRValue::RuntimeCall {
+                            func: callee, args, ..
+                        } if callee == MirRuntimeIntrinsic::StructStackAlloc.runtime_name() => {
+                            if let [MirOperand::ConstInt(slot_id), MirOperand::ConstInt(_), MirOperand::ConstInt(byte_size)] =
+                                args.as_slice()
+                            {
+                                if *slot_id >= 0 && *byte_size >= 0 {
+                                    SlotFact::Slot(*slot_id as u32)
+                                } else {
+                                    SlotFact::Unknown
+                                }
+                            } else {
+                                SlotFact::Unknown
+                            }
+                        }
+                        MirRValue::Use(MirOperand::Local(src)) => {
+                            facts.get(*src as usize).copied().unwrap_or(SlotFact::Unknown)
+                        }
+                        _ => SlotFact::Unknown,
+                    };
+                    let merged = meet_slot_fact(facts[dst_idx], rhs_fact);
+                    if merged != facts[dst_idx] {
+                        facts[dst_idx] = merged;
+                        f_changed = true;
+                    }
+                }
+            }
+        }
+
+        let direct_slot_of_local: Vec<Option<u32>> = facts
+            .into_iter()
+            .map(|f| match f {
+                SlotFact::Slot(s) => Some(s),
+                SlotFact::Undef | SlotFact::Unknown => None,
+            })
+            .collect();
+
+        let mut escaped_i64_slots: HashSet<u32> = HashSet::new();
+        let mark_operand_escape =
+            |op: &MirOperand, escaped: &mut HashSet<u32>| {
+                if let MirOperand::Local(id) = op {
+                    if let Some(slot_id) =
+                        direct_slot_of_local.get(*id as usize).copied().flatten()
+                    {
+                        escaped.insert(slot_id);
+                    }
+                }
+            };
+
+        for block in &func.blocks {
+            for stmt in &block.stmts {
+                let MirStmt::Assign(dst, rvalue) = stmt;
+                match rvalue {
+                    MirRValue::Use(MirOperand::Local(src)) => {
+                        if let Some(src_slot) =
+                            direct_slot_of_local.get(*src as usize).copied().flatten()
+                        {
+                            let dst_slot =
+                                direct_slot_of_local.get(*dst as usize).copied().flatten();
+                            if dst_slot != Some(src_slot) {
+                                escaped_i64_slots.insert(src_slot);
+                            }
+                        }
+                    }
+                    MirRValue::RuntimeCall {
+                        func: callee,
+                        args,
+                        arg_types,
+                        ret_ty,
+                    } => {
+                        if callee == MirRuntimeIntrinsic::StructStackAlloc.runtime_name() {
+                            if let [MirOperand::ConstInt(slot_id), MirOperand::ConstInt(_), MirOperand::ConstInt(byte_size)] =
+                                args.as_slice()
+                            {
+                                if *slot_id >= 0 && *byte_size >= 0 {
+                                    let sid = *slot_id as u32;
+                                    let dst_slot =
+                                        direct_slot_of_local.get(*dst as usize).copied().flatten();
+                                    if dst_slot != Some(sid) {
+                                        escaped_i64_slots.insert(sid);
+                                    }
+                                }
+                            }
+                            for arg in args {
+                                mark_operand_escape(arg, &mut escaped_i64_slots);
+                            }
+                        } else if is_inline_direct_slot_base_access(callee, args, arg_types, ret_ty)
+                        {
+                            for arg in &args[1..] {
+                                mark_operand_escape(arg, &mut escaped_i64_slots);
+                            }
+                        } else {
+                            for arg in args {
+                                mark_operand_escape(arg, &mut escaped_i64_slots);
+                            }
+                        }
+                    }
+                    other => {
+                        for_each_rvalue_operand(other, &mut |op: &MirOperand| {
+                            mark_operand_escape(op, &mut escaped_i64_slots);
+                        });
+                    }
+                }
+            }
+            if let Some(term) = &block.terminator {
+                match term {
+                    MirTerminator::Return(op) | MirTerminator::Branch { cond: op, .. } => {
+                        mark_operand_escape(op, &mut escaped_i64_slots);
+                    }
+                    MirTerminator::ReturnVoid | MirTerminator::Goto(_) => {}
+                }
+            }
+        }
+
+        Self {
+            slots: slot_map.into_values().collect(),
+            stack_addr_locals,
+            direct_slot_of_local,
+            escaped_i64_slots,
+        }
+    }
+
+    pub fn direct_slot_of(&self, local: LocalId) -> Option<u32> {
+        self.direct_slot_of_local
+            .get(local as usize)
+            .copied()
+            .flatten()
+    }
+}
+
+fn for_each_rvalue_operand(rvalue: &MirRValue, mut f: impl FnMut(&MirOperand)) {
+    match rvalue {
+        MirRValue::Use(op)
+        | MirRValue::UnaryOp(_, op, _)
+        | MirRValue::PrintInt(op)
+        | MirRValue::PrintFloat(op)
+        | MirRValue::PrintBool(op)
+        | MirRValue::PrintStr(op)
+        | MirRValue::StrFromInt(op)
+        | MirRValue::StrFromFloat(op)
+        | MirRValue::StringBuilderAppendLiteral { builder: op, .. } => f(op),
+        MirRValue::BinaryOp(_, l, r, _)
+        | MirRValue::StrConcat(l, r)
+        | MirRValue::PowInt(l, r)
+        | MirRValue::PowFloat(l, r) => {
+            f(l);
+            f(r);
+        }
+        MirRValue::Call { args, .. } | MirRValue::RuntimeCall { args, .. } => {
+            for arg in args {
+                f(arg);
+            }
+        }
+        MirRValue::ClosureCall { closure, args, .. } => {
+            f(closure);
+            for arg in args {
+                f(arg);
+            }
+        }
+        MirRValue::FuncAddr(_) | MirRValue::StringLit(_) | MirRValue::ImmortalStringLit(_) => {}
+    }
+}
+
+pub(super) fn is_inline_direct_slot_base_access(
+    func: &str,
+    args: &[MirOperand],
+    arg_types: &[TyKind],
+    ret_ty: &TyKind,
+) -> bool {
+    match backend_runtime_fast_path(func) {
+        Some(BackendRuntimeFastPath::MemLoadI64) => {
+            matches!(
+                args,
+                [_, MirOperand::ConstInt(_), MirOperand::ConstInt(_)]
+            ) && arg_types.len() == 3
+                && arg_types.iter().all(is_i64_word_ty)
+                && is_i64_word_ty(ret_ty)
+        }
+        Some(BackendRuntimeFastPath::MemLoadF64) => {
+            matches!(
+                args,
+                [_, MirOperand::ConstInt(_), MirOperand::ConstInt(_)]
+            ) && arg_types.len() == 3
+                && arg_types.iter().all(is_i64_word_ty)
+                && *ret_ty == TyKind::Float64
+        }
+        Some(BackendRuntimeFastPath::MemStoreI64) => {
+            matches!(
+                args,
+                [_, MirOperand::ConstInt(_), _, MirOperand::ConstInt(_)]
+            ) && arg_types.len() == 4
+                && arg_types.iter().all(is_i64_word_ty)
+                && *ret_ty == TyKind::Void
+        }
+        Some(BackendRuntimeFastPath::MemStoreF64) => {
+            matches!(
+                args,
+                [_, MirOperand::ConstInt(_), _, MirOperand::ConstInt(_)]
+            ) && arg_types.len() == 4
+                && is_i64_word_ty(&arg_types[0])
+                && is_i64_word_ty(&arg_types[1])
+                && arg_types[2] == TyKind::Float64
+                && is_i64_word_ty(&arg_types[3])
+                && *ret_ty == TyKind::Void
+        }
+        Some(BackendRuntimeFastPath::ObjLoadPtr) => {
+            matches!(
+                args,
+                [
+                    _,
+                    MirOperand::ConstInt(_),
+                    MirOperand::ConstInt(_),
+                    MirOperand::ConstInt(_)
+                ]
+            ) && arg_types.len() == 4
+                && arg_types.iter().all(is_i64_word_ty)
+                && is_i64_word_ty(ret_ty)
+        }
+        Some(BackendRuntimeFastPath::ObjStorePtr) => {
+            matches!(
+                args,
+                [
+                    _,
+                    MirOperand::ConstInt(_),
+                    MirOperand::ConstInt(_),
+                    _,
+                    MirOperand::ConstInt(_),
+                    MirOperand::ConstInt(_)
+                ]
+            ) && arg_types.len() == 6
+                && arg_types.iter().all(is_i64_word_ty)
+                && *ret_ty == TyKind::Void
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn backend_runtime_fast_path(func: &str) -> Option<BackendRuntimeFastPath> {
     match func {
         "talqor_intrinsic_list_len_known" | "talqor_intrinsic_vector_len_known" => {
             Some(BackendRuntimeFastPath::ContainerLenLoad)
@@ -2007,11 +2744,44 @@ fn backend_runtime_fast_path(func: &str) -> Option<BackendRuntimeFastPath> {
             Some(BackendRuntimeFastPath::UncheckedVectorLoad)
         }
         "talqor_intrinsic_string_builder_finish" => Some(BackendRuntimeFastPath::Identity),
+        x if x == MirRuntimeIntrinsic::ObjAllocFixed.runtime_name() => {
+            Some(BackendRuntimeFastPath::ObjAllocFixed)
+        }
+        x if x == MirRuntimeIntrinsic::StructStackAlloc.runtime_name() => {
+            Some(BackendRuntimeFastPath::StructStackAlloc)
+        }
+        x if x == MirRuntimeIntrinsic::MemLoadI64.runtime_name() => {
+            Some(BackendRuntimeFastPath::MemLoadI64)
+        }
+        x if x == MirRuntimeIntrinsic::MemLoadF64.runtime_name() => {
+            Some(BackendRuntimeFastPath::MemLoadF64)
+        }
+        x if x == MirRuntimeIntrinsic::MemStoreI64.runtime_name() => {
+            Some(BackendRuntimeFastPath::MemStoreI64)
+        }
+        x if x == MirRuntimeIntrinsic::MemStoreF64.runtime_name() => {
+            Some(BackendRuntimeFastPath::MemStoreF64)
+        }
+        x if x == MirRuntimeIntrinsic::ObjLoadPtr.runtime_name() => {
+            Some(BackendRuntimeFastPath::ObjLoadPtr)
+        }
+        x if x == MirRuntimeIntrinsic::ObjStorePtr.runtime_name() => {
+            Some(BackendRuntimeFastPath::ObjStorePtr)
+        }
+        x if x == MirRuntimeIntrinsic::StructBox.runtime_name() => {
+            Some(BackendRuntimeFastPath::StructBox)
+        }
+        x if x == MirRuntimeIntrinsic::StructUnbox.runtime_name() => {
+            Some(BackendRuntimeFastPath::StructUnbox)
+        }
+        x if x == MirRuntimeIntrinsic::PtrOffset.runtime_name() => {
+            Some(BackendRuntimeFastPath::PtrOffset)
+        }
         _ => None,
     }
 }
 
-fn runtime_signature_is(
+pub(super) fn runtime_signature_is(
     args: &[MirOperand],
     arg_types: &[TyKind],
     ret_ty: &TyKind,
@@ -2027,6 +2797,7 @@ fn runtime_signature_is(
         && ret_ty.same_runtime_rep(expected_ret)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn try_emit_runtime_intrinsic_fast_path(
     builder: &mut FunctionBuilder,
     func: &str,
@@ -2034,6 +2805,10 @@ fn try_emit_runtime_intrinsic_fast_path(
     arg_types: &[TyKind],
     ret_ty: &TyKind,
     vars: &[Variable],
+    func_refs: &HashMap<String, FuncRef>,
+    type_meta_gvs: &HashMap<i64, GlobalValue>,
+    stack_analysis: &StackStructAnalysis,
+    stack_slots: &HashMap<u32, (StackSlot, u32)>,
     locals: &[MirLocal],
 ) -> Option<Value> {
     match backend_runtime_fast_path(func)? {
@@ -2159,7 +2934,545 @@ fn try_emit_runtime_intrinsic_fast_path(
             }
             Some(load_operand_as(builder, &args[0], vars, locals, I64))
         }
+        BackendRuntimeFastPath::ObjAllocFixed => {
+            let [MirOperand::ConstInt(type_id), num_slots] = args else {
+                return None;
+            };
+            if arg_types.len() != 2
+                || !arg_types.iter().all(is_i64_word_ty)
+                || !is_i64_word_ty(ret_ty)
+            {
+                return None;
+            }
+            if let Some(&gv) = type_meta_gvs.get(type_id) {
+                let meta_addr = builder.ins().global_value(I64, gv);
+                let fref = func_refs["talqor_obj_alloc_meta"];
+                let call = builder.ins().call(fref, &[meta_addr]);
+                Some(builder.inst_results(call)[0])
+            } else {
+                let tid_val = builder.ins().iconst(I64, *type_id);
+                let slots_val = load_operand_as(builder, num_slots, vars, locals, I64);
+                let fref = func_refs["talqor_obj_new"];
+                let call = builder.ins().call(fref, &[tid_val, slots_val]);
+                Some(builder.inst_results(call)[0])
+            }
+        }
+        BackendRuntimeFastPath::StructStackAlloc => {
+            let [MirOperand::ConstInt(slot_id), MirOperand::ConstInt(_), MirOperand::ConstInt(byte_size)] =
+                args
+            else {
+                return None;
+            };
+            if *slot_id < 0
+                || *byte_size < 0
+                || arg_types.len() != 3
+                || !arg_types.iter().all(is_i64_word_ty)
+                || !is_i64_word_ty(ret_ty)
+            {
+                return None;
+            }
+            let &(ss, _) = stack_slots.get(&(*slot_id as u32))?;
+            Some(builder.ins().stack_addr(I64, ss, 0))
+        }
+        BackendRuntimeFastPath::MemLoadI64 => {
+            if !is_inline_direct_slot_base_access(func, args, arg_types, ret_ty) {
+                return None;
+            }
+            let [base_op, MirOperand::ConstInt(offset), MirOperand::ConstInt(check_null)] = args
+            else {
+                return None;
+            };
+            Some(emit_clif_mem_load(
+                builder,
+                I64,
+                base_op,
+                *offset,
+                *check_null,
+                vars,
+                func_refs,
+                stack_analysis,
+                stack_slots,
+                locals,
+            ))
+        }
+        BackendRuntimeFastPath::MemLoadF64 => {
+            if !is_inline_direct_slot_base_access(func, args, arg_types, ret_ty) {
+                return None;
+            }
+            let [base_op, MirOperand::ConstInt(offset), MirOperand::ConstInt(check_null)] = args
+            else {
+                return None;
+            };
+            Some(emit_clif_mem_load(
+                builder,
+                F64,
+                base_op,
+                *offset,
+                *check_null,
+                vars,
+                func_refs,
+                stack_analysis,
+                stack_slots,
+                locals,
+            ))
+        }
+        BackendRuntimeFastPath::MemStoreI64 => {
+            if !is_inline_direct_slot_base_access(func, args, arg_types, ret_ty) {
+                return None;
+            }
+            let [base_op, MirOperand::ConstInt(offset), val_op, MirOperand::ConstInt(check_null)] =
+                args
+            else {
+                return None;
+            };
+            let val = load_operand_as(builder, val_op, vars, locals, I64);
+            Some(emit_clif_mem_store(
+                builder,
+                val,
+                I64,
+                base_op,
+                *offset,
+                *check_null,
+                vars,
+                func_refs,
+                stack_analysis,
+                stack_slots,
+                locals,
+            ))
+        }
+        BackendRuntimeFastPath::MemStoreF64 => {
+            if !is_inline_direct_slot_base_access(func, args, arg_types, ret_ty) {
+                return None;
+            }
+            let [base_op, MirOperand::ConstInt(offset), val_op, MirOperand::ConstInt(check_null)] =
+                args
+            else {
+                return None;
+            };
+            let val = load_operand_as(builder, val_op, vars, locals, F64);
+            Some(emit_clif_mem_store(
+                builder,
+                val,
+                F64,
+                base_op,
+                *offset,
+                *check_null,
+                vars,
+                func_refs,
+                stack_analysis,
+                stack_slots,
+                locals,
+            ))
+        }
+        BackendRuntimeFastPath::ObjLoadPtr => {
+            if !is_inline_direct_slot_base_access(func, args, arg_types, ret_ty) {
+                return None;
+            }
+            let [base_op, MirOperand::ConstInt(offset), MirOperand::ConstInt(tag), MirOperand::ConstInt(check_null)] =
+                args
+            else {
+                return None;
+            };
+            if let MirOperand::Local(base_id) = base_op {
+                if let Some(slot_id) = stack_analysis.direct_slot_of(*base_id) {
+                    if let Some(&(ss, slot_bytes)) = stack_slots.get(&slot_id) {
+                        let val = emit_clif_stack_load(builder, I64, ss, slot_bytes, *offset);
+                        emit_clif_retain_if_nonnull(builder, func_refs, *tag, val);
+                        return Some(val);
+                    }
+                }
+            }
+            let base_val = load_operand_as(builder, base_op, vars, locals, I64);
+            match *check_null {
+                0 => {
+                    let val = emit_clif_ptr_load(builder, I64, base_val, *offset);
+                    emit_clif_retain_if_nonnull(builder, func_refs, *tag, val);
+                    Some(val)
+                }
+                1 => {
+                    builder.ins().trapz(base_val, TrapCode::unwrap_user(1));
+                    let val = emit_clif_ptr_load(builder, I64, base_val, *offset);
+                    emit_clif_retain_if_nonnull(builder, func_refs, *tag, val);
+                    Some(val)
+                }
+                _ => {
+                    let zero = builder.ins().iconst(I64, 0);
+                    let is_null = builder.ins().icmp(IntCC::Equal, base_val, zero);
+                    let null_block = builder.create_block();
+                    let load_block = builder.create_block();
+                    let done_block = builder.create_block();
+                    builder.append_block_param(done_block, I64);
+                    builder
+                        .ins()
+                        .brif(is_null, null_block, &[], load_block, &[]);
+
+                    builder.switch_to_block(null_block);
+                    let err_ref = func_refs["talqor_null_obj_error"];
+                    builder.ins().call(err_ref, &[]);
+                    jump_with_value(builder, done_block, zero);
+
+                    builder.switch_to_block(load_block);
+                    let val = emit_clif_ptr_load(builder, I64, base_val, *offset);
+                    emit_clif_retain_if_nonnull(builder, func_refs, *tag, val);
+                    jump_with_value(builder, done_block, val);
+
+                    builder.switch_to_block(done_block);
+                    Some(builder.block_params(done_block)[0])
+                }
+            }
+        }
+        BackendRuntimeFastPath::ObjStorePtr => {
+            if !is_inline_direct_slot_base_access(func, args, arg_types, ret_ty) {
+                return None;
+            }
+            let [base_op, MirOperand::ConstInt(offset), MirOperand::ConstInt(tag), new_val_op, MirOperand::ConstInt(retain_new), MirOperand::ConstInt(check_null)] =
+                args
+            else {
+                return None;
+            };
+            let should_retain_new =
+                *retain_new != 0 && !matches!(new_val_op, MirOperand::ConstInt(0));
+            if let MirOperand::Local(base_id) = base_op {
+                if let Some(slot_id) = stack_analysis.direct_slot_of(*base_id) {
+                    if let Some(&(ss, slot_bytes)) = stack_slots.get(&slot_id) {
+                        let new_val = load_operand_as(builder, new_val_op, vars, locals, I64);
+                        if should_retain_new {
+                            emit_clif_retain_if_nonnull(builder, func_refs, *tag, new_val);
+                        }
+                        let old_val = emit_clif_stack_load(builder, I64, ss, slot_bytes, *offset);
+                        emit_clif_stack_store(builder, new_val, I64, ss, slot_bytes, *offset);
+                        emit_clif_release_if_nonnull(builder, func_refs, *tag, old_val);
+                        return Some(builder.ins().iconst(I64, 0));
+                    }
+                }
+            }
+            let base_val = load_operand_as(builder, base_op, vars, locals, I64);
+            let new_val = load_operand_as(builder, new_val_op, vars, locals, I64);
+            match *check_null {
+                0 => {
+                    if should_retain_new {
+                        emit_clif_retain_if_nonnull(builder, func_refs, *tag, new_val);
+                    }
+                    let old_val = emit_clif_ptr_load(builder, I64, base_val, *offset);
+                    emit_clif_ptr_store(builder, new_val, base_val, *offset);
+                    emit_clif_release_if_nonnull(builder, func_refs, *tag, old_val);
+                    Some(builder.ins().iconst(I64, 0))
+                }
+                1 => {
+                    builder.ins().trapz(base_val, TrapCode::unwrap_user(1));
+                    if should_retain_new {
+                        emit_clif_retain_if_nonnull(builder, func_refs, *tag, new_val);
+                    }
+                    let old_val = emit_clif_ptr_load(builder, I64, base_val, *offset);
+                    emit_clif_ptr_store(builder, new_val, base_val, *offset);
+                    emit_clif_release_if_nonnull(builder, func_refs, *tag, old_val);
+                    Some(builder.ins().iconst(I64, 0))
+                }
+                _ => {
+                    let zero = builder.ins().iconst(I64, 0);
+                    let is_null = builder.ins().icmp(IntCC::Equal, base_val, zero);
+                    let null_block = builder.create_block();
+                    let store_block = builder.create_block();
+                    let done_block = builder.create_block();
+                    builder
+                        .ins()
+                        .brif(is_null, null_block, &[], store_block, &[]);
+
+                    builder.switch_to_block(null_block);
+                    let err_ref = func_refs["talqor_null_obj_error"];
+                    builder.ins().call(err_ref, &[]);
+                    builder.ins().jump(done_block, &[]);
+
+                    builder.switch_to_block(store_block);
+                    if should_retain_new {
+                        emit_clif_retain_if_nonnull(builder, func_refs, *tag, new_val);
+                    }
+                    let old_val = emit_clif_ptr_load(builder, I64, base_val, *offset);
+                    emit_clif_ptr_store(builder, new_val, base_val, *offset);
+                    emit_clif_release_if_nonnull(builder, func_refs, *tag, old_val);
+                    builder.ins().jump(done_block, &[]);
+
+                    builder.switch_to_block(done_block);
+                    Some(builder.ins().iconst(I64, 0))
+                }
+            }
+        }
+        BackendRuntimeFastPath::StructBox => {
+            let [src_ptr_op, MirOperand::ConstInt(type_id)] = args else {
+                return None;
+            };
+            if arg_types.len() != 2
+                || !arg_types.iter().all(is_i64_word_ty)
+                || !is_i64_word_ty(ret_ty)
+            {
+                return None;
+            }
+            let &gv = type_meta_gvs.get(type_id)?;
+            let src_ptr_i64 = load_operand_as(builder, src_ptr_op, vars, locals, I64);
+            let meta_addr = builder.ins().global_value(I64, gv);
+            let fref = func_refs["talqor_struct_box_meta"];
+            let call = builder.ins().call(fref, &[src_ptr_i64, meta_addr]);
+            Some(builder.inst_results(call)[0])
+        }
+        BackendRuntimeFastPath::StructUnbox => {
+            let [dst_ptr_op, box_ptr_op, MirOperand::ConstInt(type_id)] = args else {
+                return None;
+            };
+            if arg_types.len() != 3
+                || !arg_types.iter().all(is_i64_word_ty)
+                || *ret_ty != TyKind::Void
+            {
+                return None;
+            }
+            let &gv = type_meta_gvs.get(type_id)?;
+            let dst_ptr_i64 = load_operand_as(builder, dst_ptr_op, vars, locals, I64);
+            let box_ptr_i64 = load_operand_as(builder, box_ptr_op, vars, locals, I64);
+            let meta_addr = builder.ins().global_value(I64, gv);
+            let fref = func_refs["talqor_struct_unbox_meta"];
+            builder
+                .ins()
+                .call(fref, &[dst_ptr_i64, box_ptr_i64, meta_addr]);
+            Some(builder.ins().iconst(I64, 0))
+        }
+        BackendRuntimeFastPath::PtrOffset => {
+            if args.len() != 2
+                || arg_types != [TyKind::Int64, TyKind::Int64]
+                || *ret_ty != TyKind::Int64
+            {
+                return None;
+            }
+            let base = load_operand_as(builder, &args[0], vars, locals, I64);
+            let off = load_operand_as(builder, &args[1], vars, locals, I64);
+            Some(builder.ins().iadd(base, off))
+        }
     }
+}
+
+fn emit_clif_stack_load(
+    builder: &mut FunctionBuilder,
+    val_ty: Type,
+    ss: StackSlot,
+    slot_bytes: u32,
+    offset: i64,
+) -> Value {
+    let width = i64::from(val_ty.bytes());
+    if offset >= 0 && offset + width <= i64::from(slot_bytes) {
+        if let Ok(off32) = i32::try_from(offset) {
+            return builder.ins().stack_load(val_ty, ss, off32);
+        }
+    }
+    let base = builder.ins().stack_addr(I64, ss, 0);
+    emit_clif_ptr_load(builder, val_ty, base, offset)
+}
+
+fn emit_clif_stack_store(
+    builder: &mut FunctionBuilder,
+    val: Value,
+    val_ty: Type,
+    ss: StackSlot,
+    slot_bytes: u32,
+    offset: i64,
+) {
+    let width = i64::from(val_ty.bytes());
+    if offset >= 0 && offset + width <= i64::from(slot_bytes) {
+        if let Ok(off32) = i32::try_from(offset) {
+            builder.ins().stack_store(val, ss, off32);
+            return;
+        }
+    }
+    let base = builder.ins().stack_addr(I64, ss, 0);
+    emit_clif_ptr_store(builder, val, base, offset);
+}
+
+fn emit_clif_ptr_load(
+    builder: &mut FunctionBuilder,
+    val_ty: Type,
+    base: Value,
+    offset: i64,
+) -> Value {
+    if let Ok(off32) = i32::try_from(offset) {
+        builder.ins().load(val_ty, MemFlags::new(), base, off32)
+    } else {
+        let addr = builder.ins().iadd_imm(base, offset);
+        builder.ins().load(val_ty, MemFlags::new(), addr, 0)
+    }
+}
+
+fn emit_clif_ptr_store(builder: &mut FunctionBuilder, val: Value, base: Value, offset: i64) {
+    if let Ok(off32) = i32::try_from(offset) {
+        builder.ins().store(MemFlags::new(), val, base, off32);
+    } else {
+        let addr = builder.ins().iadd_imm(base, offset);
+        builder.ins().store(MemFlags::new(), val, addr, 0);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_clif_mem_load(
+    builder: &mut FunctionBuilder,
+    val_ty: Type,
+    base_op: &MirOperand,
+    offset: i64,
+    check_null: i64,
+    vars: &[Variable],
+    func_refs: &HashMap<String, FuncRef>,
+    stack_analysis: &StackStructAnalysis,
+    stack_slots: &HashMap<u32, (StackSlot, u32)>,
+    locals: &[MirLocal],
+) -> Value {
+    if let MirOperand::Local(base_id) = base_op {
+        if let Some(slot_id) = stack_analysis.direct_slot_of(*base_id) {
+            if let Some(&(ss, slot_bytes)) = stack_slots.get(&slot_id) {
+                return emit_clif_stack_load(builder, val_ty, ss, slot_bytes, offset);
+            }
+        }
+    }
+    let base_val = load_operand_as(builder, base_op, vars, locals, I64);
+    match check_null {
+        0 => emit_clif_ptr_load(builder, val_ty, base_val, offset),
+        1 => {
+            builder.ins().trapz(base_val, TrapCode::unwrap_user(1));
+            emit_clif_ptr_load(builder, val_ty, base_val, offset)
+        }
+        _ => {
+            let zero_i64 = builder.ins().iconst(I64, 0);
+            let is_null = builder.ins().icmp(IntCC::Equal, base_val, zero_i64);
+            let null_block = builder.create_block();
+            let load_block = builder.create_block();
+            let done_block = builder.create_block();
+            builder.append_block_param(done_block, val_ty);
+            builder
+                .ins()
+                .brif(is_null, null_block, &[], load_block, &[]);
+
+            builder.switch_to_block(null_block);
+            let err_ref = func_refs["talqor_null_obj_error"];
+            builder.ins().call(err_ref, &[]);
+            let zero_res = if val_ty == F64 {
+                builder.ins().f64const(0.0)
+            } else {
+                builder.ins().iconst(I64, 0)
+            };
+            jump_with_value(builder, done_block, zero_res);
+
+            builder.switch_to_block(load_block);
+            let loaded = emit_clif_ptr_load(builder, val_ty, base_val, offset);
+            jump_with_value(builder, done_block, loaded);
+
+            builder.switch_to_block(done_block);
+            builder.block_params(done_block)[0]
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_clif_mem_store(
+    builder: &mut FunctionBuilder,
+    val: Value,
+    val_ty: Type,
+    base_op: &MirOperand,
+    offset: i64,
+    check_null: i64,
+    vars: &[Variable],
+    func_refs: &HashMap<String, FuncRef>,
+    stack_analysis: &StackStructAnalysis,
+    stack_slots: &HashMap<u32, (StackSlot, u32)>,
+    locals: &[MirLocal],
+) -> Value {
+    if let MirOperand::Local(base_id) = base_op {
+        if let Some(slot_id) = stack_analysis.direct_slot_of(*base_id) {
+            if let Some(&(ss, slot_bytes)) = stack_slots.get(&slot_id) {
+                emit_clif_stack_store(builder, val, val_ty, ss, slot_bytes, offset);
+                return builder.ins().iconst(I64, 0);
+            }
+        }
+    }
+    let base_val = load_operand_as(builder, base_op, vars, locals, I64);
+    match check_null {
+        0 => {
+            emit_clif_ptr_store(builder, val, base_val, offset);
+            builder.ins().iconst(I64, 0)
+        }
+        1 => {
+            builder.ins().trapz(base_val, TrapCode::unwrap_user(1));
+            emit_clif_ptr_store(builder, val, base_val, offset);
+            builder.ins().iconst(I64, 0)
+        }
+        _ => {
+            let zero_i64 = builder.ins().iconst(I64, 0);
+            let is_null = builder.ins().icmp(IntCC::Equal, base_val, zero_i64);
+            let null_block = builder.create_block();
+            let store_block = builder.create_block();
+            let done_block = builder.create_block();
+            builder
+                .ins()
+                .brif(is_null, null_block, &[], store_block, &[]);
+
+            builder.switch_to_block(null_block);
+            let err_ref = func_refs["talqor_null_obj_error"];
+            builder.ins().call(err_ref, &[]);
+            builder.ins().jump(done_block, &[]);
+
+            builder.switch_to_block(store_block);
+            emit_clif_ptr_store(builder, val, base_val, offset);
+            builder.ins().jump(done_block, &[]);
+
+            builder.switch_to_block(done_block);
+            builder.ins().iconst(I64, 0)
+        }
+    }
+}
+
+fn emit_clif_retain_if_nonnull(
+    builder: &mut FunctionBuilder,
+    func_refs: &HashMap<String, FuncRef>,
+    tag: i64,
+    val: Value,
+) {
+    let zero = builder.ins().iconst(I64, 0);
+    let is_nonnull = builder.ins().icmp(IntCC::NotEqual, val, zero);
+    let retain_block = builder.create_block();
+    let cont_block = builder.create_block();
+    builder
+        .ins()
+        .brif(is_nonnull, retain_block, &[], cont_block, &[]);
+
+    builder.switch_to_block(retain_block);
+    if tag == runtime::TAG_OBJECT || tag == runtime::TAG_LIST {
+        let rc = builder.ins().load(I64, MemFlags::new(), val, 0);
+        let next_rc = builder.ins().iadd_imm(rc, 1);
+        builder.ins().store(MemFlags::new(), next_rc, val, 0);
+    } else {
+        let retain_ref = func_refs["talqor_arc_retain"];
+        let tag_val = builder.ins().iconst(I64, tag);
+        builder.ins().call(retain_ref, &[tag_val, val]);
+    }
+    builder.ins().jump(cont_block, &[]);
+
+    builder.switch_to_block(cont_block);
+}
+
+fn emit_clif_release_if_nonnull(
+    builder: &mut FunctionBuilder,
+    func_refs: &HashMap<String, FuncRef>,
+    tag: i64,
+    val: Value,
+) {
+    let zero = builder.ins().iconst(I64, 0);
+    let is_nonnull = builder.ins().icmp(IntCC::NotEqual, val, zero);
+    let release_block = builder.create_block();
+    let cont_block = builder.create_block();
+    builder
+        .ins()
+        .brif(is_nonnull, release_block, &[], cont_block, &[]);
+
+    builder.switch_to_block(release_block);
+    let release_ref = func_refs["talqor_arc_release"];
+    let tag_val = builder.ins().iconst(I64, tag);
+    builder.ins().call(release_ref, &[tag_val, val]);
+    builder.ins().jump(cont_block, &[]);
+
+    builder.switch_to_block(cont_block);
 }
 
 fn emit_nullable_i64_header_load(builder: &mut FunctionBuilder, ptr: Value, offset: i32) -> Value {
@@ -2467,11 +3780,15 @@ fn emit_stack_bytes(builder: &mut FunctionBuilder, bytes: &[u8]) -> (Value, Valu
     (address, len)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_rvalue<M: Module>(
     builder: &mut FunctionBuilder,
     rvalue: &MirRValue,
     vars: &[Variable],
     func_refs: &HashMap<String, FuncRef>,
+    type_meta_gvs: &HashMap<i64, GlobalValue>,
+    stack_analysis: &StackStructAnalysis,
+    stack_slots: &HashMap<u32, (StackSlot, u32)>,
     locals: &[MirLocal],
     module: &M,
 ) -> Value {
@@ -2513,7 +3830,17 @@ fn emit_rvalue<M: Module>(
             ret_ty,
         } => {
             if let Some(value) = try_emit_runtime_intrinsic_fast_path(
-                builder, func, args, arg_types, ret_ty, vars, locals,
+                builder,
+                func,
+                args,
+                arg_types,
+                ret_ty,
+                vars,
+                func_refs,
+                type_meta_gvs,
+                stack_analysis,
+                stack_slots,
+                locals,
             ) {
                 return value;
             }
@@ -2908,6 +4235,7 @@ pub(crate) fn arc_cleanup_tag(ty: &TyKind) -> Option<i64> {
 
 /// Emit ARC release calls for locally-created pointer-type variables before function return.
 /// Skips function parameters (first `num_params` locals) — the caller manages those.
+#[allow(clippy::too_many_arguments)]
 fn emit_arc_cleanup(
     builder: &mut FunctionBuilder,
     variables: &[Variable],
@@ -2916,18 +4244,26 @@ fn emit_arc_cleanup(
     _num_params: usize,
     skip_local: Option<LocalId>,
     moved_locals: &std::collections::HashSet<LocalId>,
+    mir: &MirModule,
+    stack_analysis: &StackStructAnalysis,
+    stack_slots: &HashMap<u32, (StackSlot, u32)>,
 ) {
     let Some(release_ref) = func_refs.get("talqor_arc_release") else {
         return;
     };
     for (i, local) in locals.iter().enumerate() {
+        let lid = i as LocalId;
         // Skip function parameters — caller is responsible for their lifetime
         // Skip the local being returned — caller takes ownership
-        if skip_local == Some(i as LocalId) {
+        if skip_local == Some(lid) {
             continue;
         }
         // Skip temps whose pointer has been moved into a named local (ADR 0003 §5)
-        if moved_locals.contains(&(i as LocalId)) {
+        if moved_locals.contains(&lid) {
+            continue;
+        }
+        // Value-struct / stack-allocated struct addresses MUST NEVER be passed to talqor_arc_release(TAG_OBJECT, ptr)!
+        if stack_analysis.stack_addr_locals.contains(&lid) {
             continue;
         }
         if i >= variables.len() {
@@ -2940,6 +4276,43 @@ fn emit_arc_cleanup(
         let ptr_val = builder.use_var(variables[i]);
         builder.ins().call(*release_ref, &[tag_val, ptr_val]);
     }
+
+    // Release ARC-managed and dynamically-tagged fields inside stack-allocated value structs.
+    for desc in &stack_analysis.slots {
+        let Some(&(ss, slot_bytes)) = stack_slots.get(&desc.slot_id) else {
+            continue;
+        };
+        let Some(layout) = mir.type_layout_by_id(desc.type_id) else {
+            continue;
+        };
+        for (byte_offset, tag_or_dyn) in layout.arc_and_dynamic_slot_byte_offsets() {
+            let byte_offset =
+                i64::try_from(byte_offset).expect("valid stack struct slot byte offset");
+            let is_dyn = tag_or_dyn == runtime::SLOT_TAG_DYNAMIC_PAYLOAD;
+            if !is_dyn && !runtime::is_arc_tag(tag_or_dyn) {
+                continue;
+            }
+            let inner_ptr = emit_clif_stack_load(builder, I64, ss, slot_bytes, byte_offset);
+            let zero = builder.ins().iconst(I64, 0);
+            let is_nonnull = builder.ins().icmp(IntCC::NotEqual, inner_ptr, zero);
+            let rel_block = builder.create_block();
+            let next_block = builder.create_block();
+            builder
+                .ins()
+                .brif(is_nonnull, rel_block, &[], next_block, &[]);
+
+            builder.switch_to_block(rel_block);
+            let tag_val = if is_dyn {
+                emit_clif_stack_load(builder, I64, ss, slot_bytes, byte_offset + 8)
+            } else {
+                builder.ins().iconst(I64, tag_or_dyn)
+            };
+            builder.ins().call(*release_ref, &[tag_val, inner_ptr]);
+            builder.ins().jump(next_block, &[]);
+
+            builder.switch_to_block(next_block);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2949,6 +4322,7 @@ mod tests {
     fn scalar_cfg_module() -> MirModule {
         MirModule {
             externs: vec![],
+            type_layouts: Default::default(),
             functions: vec![MirFunction {
                 name: "__talqor_main".into(),
                 sig: MirFuncSig {
@@ -3126,6 +4500,50 @@ mod tests {
             backend_runtime_fast_path("talqor_intrinsic_string_builder_finish"),
             Some(BackendRuntimeFastPath::Identity)
         );
+        assert_eq!(
+            backend_runtime_fast_path("talqor_intrinsic_obj_alloc_fixed"),
+            Some(BackendRuntimeFastPath::ObjAllocFixed)
+        );
+        assert_eq!(
+            backend_runtime_fast_path("talqor_intrinsic_struct_stack_alloc"),
+            Some(BackendRuntimeFastPath::StructStackAlloc)
+        );
+        assert_eq!(
+            backend_runtime_fast_path("talqor_intrinsic_mem_load_i64"),
+            Some(BackendRuntimeFastPath::MemLoadI64)
+        );
+        assert_eq!(
+            backend_runtime_fast_path("talqor_intrinsic_mem_load_f64"),
+            Some(BackendRuntimeFastPath::MemLoadF64)
+        );
+        assert_eq!(
+            backend_runtime_fast_path("talqor_intrinsic_mem_store_i64"),
+            Some(BackendRuntimeFastPath::MemStoreI64)
+        );
+        assert_eq!(
+            backend_runtime_fast_path("talqor_intrinsic_mem_store_f64"),
+            Some(BackendRuntimeFastPath::MemStoreF64)
+        );
+        assert_eq!(
+            backend_runtime_fast_path("talqor_intrinsic_obj_load_ptr"),
+            Some(BackendRuntimeFastPath::ObjLoadPtr)
+        );
+        assert_eq!(
+            backend_runtime_fast_path("talqor_intrinsic_obj_store_ptr"),
+            Some(BackendRuntimeFastPath::ObjStorePtr)
+        );
+        assert_eq!(
+            backend_runtime_fast_path("talqor_intrinsic_struct_box"),
+            Some(BackendRuntimeFastPath::StructBox)
+        );
+        assert_eq!(
+            backend_runtime_fast_path("talqor_intrinsic_struct_unbox"),
+            Some(BackendRuntimeFastPath::StructUnbox)
+        );
+        assert_eq!(
+            backend_runtime_fast_path(MirRuntimeIntrinsic::PtrOffset.runtime_name()),
+            Some(BackendRuntimeFastPath::PtrOffset)
+        );
         assert_eq!(backend_runtime_fast_path("talqor_vec_get"), None);
     }
 
@@ -3210,6 +4628,7 @@ mod tests {
     fn cranelift_jit_operator_edge_cases_match_llvm_semantics() {
         let module = MirModule {
             externs: vec![],
+            type_layouts: Default::default(),
             functions: vec![
                 operator_parity_binop_fn("jit_fmod", BinaryOp::Mod, TyKind::Float64, TyKind::Float64),
                 operator_parity_binop_fn("jit_fdiv", BinaryOp::Div, TyKind::Float64, TyKind::Float64),
@@ -3297,5 +4716,606 @@ mod tests {
             assert!(ir.contains("frem double"));
             assert!(ir.contains("fcmp une double"));
         }
+    }
+
+    #[test]
+    fn stack_struct_analysis_and_cranelift_jit_inline_memory_intrinsics() {
+        let analysis_fn = MirFunction {
+            name: "analysis_probe".into(),
+            sig: MirFuncSig {
+                params: vec![],
+                return_ty: TyKind::Int64,
+            },
+            locals: vec![
+                MirLocal {
+                    id: 0,
+                    name: "s0".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 1,
+                    name: "s0_copy".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 2,
+                    name: "tmp".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 3,
+                    name: "s1_escaped".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 4,
+                    name: "boxed".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 5,
+                    name: "out".into(),
+                    ty: TyKind::Int64,
+                },
+            ],
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![
+                    MirStmt::Assign(
+                        3,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_intrinsic_struct_stack_alloc".into(),
+                            args: vec![
+                                MirOperand::ConstInt(1),
+                                MirOperand::ConstInt(101),
+                                MirOperand::ConstInt(8),
+                            ],
+                            arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        0,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_intrinsic_struct_stack_alloc".into(),
+                            args: vec![
+                                MirOperand::ConstInt(0),
+                                MirOperand::ConstInt(100),
+                                MirOperand::ConstInt(16),
+                            ],
+                            arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ),
+                    MirStmt::Assign(1, MirRValue::Use(MirOperand::Local(0))),
+                    MirStmt::Assign(
+                        2,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_intrinsic_mem_store_i64".into(),
+                            args: vec![
+                                MirOperand::Local(1),
+                                MirOperand::ConstInt(0),
+                                MirOperand::ConstInt(42),
+                                MirOperand::ConstInt(0),
+                            ],
+                            arg_types: vec![
+                                TyKind::Int64,
+                                TyKind::Int64,
+                                TyKind::Int64,
+                                TyKind::Int64,
+                            ],
+                            ret_ty: TyKind::Void,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        4,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_intrinsic_struct_box".into(),
+                            args: vec![MirOperand::Local(3), MirOperand::ConstInt(101)],
+                            arg_types: vec![TyKind::Int64, TyKind::Int64],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        5,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_intrinsic_mem_load_i64".into(),
+                            args: vec![
+                                MirOperand::Local(1),
+                                MirOperand::ConstInt(0),
+                                MirOperand::ConstInt(0),
+                            ],
+                            arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ),
+                ],
+                terminator: Some(MirTerminator::Return(MirOperand::Local(5))),
+            }],
+            is_closure_body: false,
+            is_async_resume: false,
+            moved_locals: Default::default(),
+        };
+
+        let empty_mir = MirModule {
+            externs: vec![],
+            type_layouts: Default::default(),
+            functions: vec![],
+        };
+        let analysis = StackStructAnalysis::analyze(&analysis_fn, &empty_mir);
+        assert_eq!(
+            analysis.slots,
+            vec![
+                StackStructSlotDesc {
+                    slot_id: 0,
+                    type_id: 100,
+                    byte_size: 16,
+                },
+                StackStructSlotDesc {
+                    slot_id: 1,
+                    type_id: 101,
+                    byte_size: 8,
+                },
+            ]
+        );
+        assert!(analysis.stack_addr_locals.contains(&0));
+        assert!(analysis.stack_addr_locals.contains(&1));
+        assert!(analysis.stack_addr_locals.contains(&3));
+        assert!(!analysis.stack_addr_locals.contains(&4));
+        assert_eq!(analysis.direct_slot_of(0), Some(0));
+        assert_eq!(analysis.direct_slot_of(1), Some(0));
+        assert_eq!(analysis.direct_slot_of(3), Some(1));
+        assert!(!analysis.escaped_i64_slots.contains(&0));
+        assert!(analysis.escaped_i64_slots.contains(&1));
+
+        let jit_module = MirModule {
+            externs: vec![],
+            type_layouts: Default::default(),
+            functions: vec![
+                MirFunction {
+                    name: "jit_stack_struct_roundtrip".into(),
+                    sig: MirFuncSig {
+                        params: vec![TyKind::Int64, TyKind::Float64, TyKind::Int64],
+                        return_ty: TyKind::Int64,
+                    },
+                    locals: vec![
+                        MirLocal {
+                            id: 0,
+                            name: "x".into(),
+                            ty: TyKind::Int64,
+                        },
+                        MirLocal {
+                            id: 1,
+                            name: "y".into(),
+                            ty: TyKind::Float64,
+                        },
+                        MirLocal {
+                            id: 2,
+                            name: "null_ptr".into(),
+                            ty: TyKind::Int64,
+                        },
+                        MirLocal {
+                            id: 3,
+                            name: "s0".into(),
+                            ty: TyKind::Int64,
+                        },
+                        MirLocal {
+                            id: 4,
+                            name: "s1".into(),
+                            ty: TyKind::Int64,
+                        },
+                        MirLocal {
+                            id: 5,
+                            name: "tmp".into(),
+                            ty: TyKind::Int64,
+                        },
+                        MirLocal {
+                            id: 6,
+                            name: "xs".into(),
+                            ty: TyKind::list_of(TyKind::Int64),
+                        },
+                        MirLocal {
+                            id: 7,
+                            name: "xs_loaded".into(),
+                            ty: TyKind::list_of(TyKind::Int64),
+                        },
+                        MirLocal {
+                            id: 8,
+                            name: "null_loaded".into(),
+                            ty: TyKind::Int64,
+                        },
+                        MirLocal {
+                            id: 9,
+                            name: "x_out".into(),
+                            ty: TyKind::Int64,
+                        },
+                        MirLocal {
+                            id: 10,
+                            name: "y_out".into(),
+                            ty: TyKind::Float64,
+                        },
+                        MirLocal {
+                            id: 11,
+                            name: "y_ok".into(),
+                            ty: TyKind::Bool,
+                        },
+                        MirLocal {
+                            id: 12,
+                            name: "sum".into(),
+                            ty: TyKind::Int64,
+                        },
+                        MirLocal {
+                            id: 13,
+                            name: "res".into(),
+                            ty: TyKind::Int64,
+                        },
+                    ],
+                    blocks: vec![MirBlock {
+                        id: 0,
+                        stmts: vec![
+                            MirStmt::Assign(
+                                3,
+                                MirRValue::RuntimeCall {
+                                    func: "talqor_intrinsic_struct_stack_alloc".into(),
+                                    args: vec![
+                                        MirOperand::ConstInt(0),
+                                        MirOperand::ConstInt(500),
+                                        MirOperand::ConstInt(24),
+                                    ],
+                                    arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                                    ret_ty: TyKind::Int64,
+                                },
+                            ),
+                            MirStmt::Assign(4, MirRValue::Use(MirOperand::Local(3))),
+                            MirStmt::Assign(
+                                5,
+                                MirRValue::RuntimeCall {
+                                    func: "talqor_intrinsic_mem_store_i64".into(),
+                                    args: vec![
+                                        MirOperand::Local(3),
+                                        MirOperand::ConstInt(0),
+                                        MirOperand::Local(0),
+                                        MirOperand::ConstInt(0),
+                                    ],
+                                    arg_types: vec![
+                                        TyKind::Int64,
+                                        TyKind::Int64,
+                                        TyKind::Int64,
+                                        TyKind::Int64,
+                                    ],
+                                    ret_ty: TyKind::Void,
+                                },
+                            ),
+                            MirStmt::Assign(
+                                5,
+                                MirRValue::RuntimeCall {
+                                    func: "talqor_intrinsic_mem_store_f64".into(),
+                                    args: vec![
+                                        MirOperand::Local(4),
+                                        MirOperand::ConstInt(8),
+                                        MirOperand::Local(1),
+                                        MirOperand::ConstInt(0),
+                                    ],
+                                    arg_types: vec![
+                                        TyKind::Int64,
+                                        TyKind::Int64,
+                                        TyKind::Float64,
+                                        TyKind::Int64,
+                                    ],
+                                    ret_ty: TyKind::Void,
+                                },
+                            ),
+                            MirStmt::Assign(
+                                6,
+                                MirRValue::RuntimeCall {
+                                    func: "talqor_list_new".into(),
+                                    args: vec![],
+                                    arg_types: vec![],
+                                    ret_ty: TyKind::list_of(TyKind::Int64),
+                                },
+                            ),
+                            MirStmt::Assign(
+                                5,
+                                MirRValue::RuntimeCall {
+                                    func: "talqor_intrinsic_obj_store_ptr".into(),
+                                    args: vec![
+                                        MirOperand::Local(3),
+                                        MirOperand::ConstInt(16),
+                                        MirOperand::ConstInt(runtime::TAG_LIST),
+                                        MirOperand::Local(6),
+                                        MirOperand::ConstInt(1),
+                                        MirOperand::ConstInt(0),
+                                    ],
+                                    arg_types: vec![
+                                        TyKind::Int64,
+                                        TyKind::Int64,
+                                        TyKind::Int64,
+                                        TyKind::list_of(TyKind::Int64),
+                                        TyKind::Int64,
+                                        TyKind::Int64,
+                                    ],
+                                    ret_ty: TyKind::Void,
+                                },
+                            ),
+                            MirStmt::Assign(
+                                7,
+                                MirRValue::RuntimeCall {
+                                    func: "talqor_intrinsic_obj_load_ptr".into(),
+                                    args: vec![
+                                        MirOperand::Local(4),
+                                        MirOperand::ConstInt(16),
+                                        MirOperand::ConstInt(runtime::TAG_LIST),
+                                        MirOperand::ConstInt(0),
+                                    ],
+                                    arg_types: vec![
+                                        TyKind::Int64,
+                                        TyKind::Int64,
+                                        TyKind::Int64,
+                                        TyKind::Int64,
+                                    ],
+                                    ret_ty: TyKind::list_of(TyKind::Int64),
+                                },
+                            ),
+                            MirStmt::Assign(
+                                5,
+                                MirRValue::RuntimeCall {
+                                    func: "talqor_intrinsic_obj_store_ptr".into(),
+                                    args: vec![
+                                        MirOperand::Local(3),
+                                        MirOperand::ConstInt(16),
+                                        MirOperand::ConstInt(runtime::TAG_LIST),
+                                        MirOperand::ConstInt(0),
+                                        MirOperand::ConstInt(0),
+                                        MirOperand::ConstInt(0),
+                                    ],
+                                    arg_types: vec![
+                                        TyKind::Int64,
+                                        TyKind::Int64,
+                                        TyKind::Int64,
+                                        TyKind::Int64,
+                                        TyKind::Int64,
+                                        TyKind::Int64,
+                                    ],
+                                    ret_ty: TyKind::Void,
+                                },
+                            ),
+                            MirStmt::Assign(
+                                8,
+                                MirRValue::RuntimeCall {
+                                    func: "talqor_intrinsic_mem_load_i64".into(),
+                                    args: vec![
+                                        MirOperand::Local(2),
+                                        MirOperand::ConstInt(24),
+                                        MirOperand::ConstInt(2),
+                                    ],
+                                    arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                                    ret_ty: TyKind::Int64,
+                                },
+                            ),
+                            MirStmt::Assign(
+                                9,
+                                MirRValue::RuntimeCall {
+                                    func: "talqor_intrinsic_mem_load_i64".into(),
+                                    args: vec![
+                                        MirOperand::Local(4),
+                                        MirOperand::ConstInt(0),
+                                        MirOperand::ConstInt(0),
+                                    ],
+                                    arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                                    ret_ty: TyKind::Int64,
+                                },
+                            ),
+                            MirStmt::Assign(
+                                10,
+                                MirRValue::RuntimeCall {
+                                    func: "talqor_intrinsic_mem_load_f64".into(),
+                                    args: vec![
+                                        MirOperand::Local(3),
+                                        MirOperand::ConstInt(8),
+                                        MirOperand::ConstInt(0),
+                                    ],
+                                    arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                                    ret_ty: TyKind::Float64,
+                                },
+                            ),
+                            MirStmt::Assign(
+                                11,
+                                MirRValue::BinaryOp(
+                                    BinaryOp::Eq,
+                                    MirOperand::Local(10),
+                                    MirOperand::Local(1),
+                                    TyKind::Bool,
+                                ),
+                            ),
+                            MirStmt::Assign(
+                                12,
+                                MirRValue::BinaryOp(
+                                    BinaryOp::Add,
+                                    MirOperand::Local(9),
+                                    MirOperand::Local(8),
+                                    TyKind::Int64,
+                                ),
+                            ),
+                            MirStmt::Assign(
+                                13,
+                                MirRValue::BinaryOp(
+                                    BinaryOp::Mul,
+                                    MirOperand::Local(12),
+                                    MirOperand::Local(11),
+                                    TyKind::Int64,
+                                ),
+                            ),
+                        ],
+                        terminator: Some(MirTerminator::Return(MirOperand::Local(13))),
+                    }],
+                    is_closure_body: false,
+                    is_async_resume: false,
+                    moved_locals: Default::default(),
+                },
+                MirFunction {
+                    name: "__talqor_main".into(),
+                    sig: MirFuncSig {
+                        params: vec![],
+                        return_ty: TyKind::Void,
+                    },
+                    locals: vec![],
+                    blocks: vec![MirBlock {
+                        id: 0,
+                        stmts: vec![],
+                        terminator: Some(MirTerminator::ReturnVoid),
+                    }],
+                    is_closure_body: false,
+                    is_async_resume: false,
+                    moved_locals: Default::default(),
+                },
+            ],
+        };
+
+        let mut jit = JitCompiler::new().unwrap();
+        jit.compile_and_run(&jit_module).unwrap();
+        let fid = jit.inner.compiled_funcs["jit_stack_struct_roundtrip"];
+        let fptr = jit.inner.module.get_finalized_function(fid);
+        let roundtrip: extern "C" fn(i64, f64, i64) -> i64 =
+            unsafe { std::mem::transmute(fptr) };
+
+        runtime::talqor_clear_exception();
+        assert_eq!(roundtrip(17, 2.5, 0), 17);
+        assert_eq!(runtime::talqor_has_exception(), 1);
+        runtime::talqor_clear_exception();
+    }
+
+    #[test]
+    fn ptr_offset_marks_stack_slot_escaped_and_inlines_in_cranelift_jit() {
+        let fn_def = MirFunction {
+            name: "jit_ptr_offset_inner_struct".into(),
+            sig: MirFuncSig {
+                params: vec![TyKind::Int64],
+                return_ty: TyKind::Int64,
+            },
+            locals: vec![
+                MirLocal {
+                    id: 0,
+                    name: "val".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 1,
+                    name: "outer_slot".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 2,
+                    name: "inner_ptr".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 3,
+                    name: "tmp".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 4,
+                    name: "loaded".into(),
+                    ty: TyKind::Int64,
+                },
+            ],
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![
+                    MirStmt::Assign(
+                        1,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_intrinsic_struct_stack_alloc".into(),
+                            args: vec![
+                                MirOperand::ConstInt(0),
+                                MirOperand::ConstInt(900),
+                                MirOperand::ConstInt(24),
+                            ],
+                            arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        2,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_intrinsic_ptr_offset".into(),
+                            args: vec![MirOperand::Local(1), MirOperand::ConstInt(8)],
+                            arg_types: vec![TyKind::Int64, TyKind::Int64],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        3,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_intrinsic_mem_store_i64".into(),
+                            args: vec![
+                                MirOperand::Local(2),
+                                MirOperand::ConstInt(8),
+                                MirOperand::Local(0),
+                                MirOperand::ConstInt(0),
+                            ],
+                            arg_types: vec![
+                                TyKind::Int64,
+                                TyKind::Int64,
+                                TyKind::Int64,
+                                TyKind::Int64,
+                            ],
+                            ret_ty: TyKind::Void,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        4,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_intrinsic_mem_load_i64".into(),
+                            args: vec![
+                                MirOperand::Local(1),
+                                MirOperand::ConstInt(16),
+                                MirOperand::ConstInt(0),
+                            ],
+                            arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ),
+                ],
+                terminator: Some(MirTerminator::Return(MirOperand::Local(4))),
+            }],
+            is_closure_body: false,
+            is_async_resume: false,
+            moved_locals: Default::default(),
+        };
+
+        let mir = MirModule {
+            externs: vec![],
+            type_layouts: Default::default(),
+            functions: vec![
+                fn_def.clone(),
+                MirFunction {
+                    name: "__talqor_main".into(),
+                    sig: MirFuncSig {
+                        params: vec![],
+                        return_ty: TyKind::Void,
+                    },
+                    locals: vec![],
+                    blocks: vec![MirBlock {
+                        id: 0,
+                        stmts: vec![],
+                        terminator: Some(MirTerminator::ReturnVoid),
+                    }],
+                    is_closure_body: false,
+                    is_async_resume: false,
+                    moved_locals: Default::default(),
+                },
+            ],
+        };
+
+        let analysis = StackStructAnalysis::analyze(&fn_def, &mir);
+        assert!(analysis.escaped_i64_slots.contains(&0));
+
+        let mut jit = JitCompiler::new().unwrap();
+        jit.compile_and_run(&mir).unwrap();
+        let fid = jit.inner.compiled_funcs["jit_ptr_offset_inner_struct"];
+        let fptr = jit.inner.module.get_finalized_function(fid);
+        let run_fn: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(fptr) };
+        assert_eq!(run_fn(123456), 123456);
     }
 }

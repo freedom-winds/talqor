@@ -123,6 +123,19 @@ pub struct EffectSummary {
 }
 
 impl EffectSummary {
+    pub const fn pure() -> Self {
+        Self {
+            reads: false,
+            writes: false,
+            allocates: false,
+            retains: false,
+            releases: false,
+            may_raise: false,
+            may_suspend: false,
+            may_capture: false,
+        }
+    }
+
     pub const fn conservative_top() -> Self {
         Self {
             reads: true,
@@ -207,11 +220,13 @@ pub fn analyze_module_summaries(module: &MirModule) -> BTreeMap<String, CallSumm
 pub fn analyze_function_summary(function: &MirFunction) -> CallSummary {
     let mut summary = CallSummary::pure();
     let mut has_conservative_top_boundary = false;
+    let parameter_locals = validated_parameter_locals(function);
 
     for block in &function.blocks {
         for statement in &block.stmts {
             let MirStmt::Assign(_, rvalue) = statement;
-            let (effects, escapes_args) = rvalue_effects(rvalue);
+            let (effects, escapes_args) =
+                rvalue_effects(function, parameter_locals.as_deref(), rvalue);
             has_conservative_top_boundary |=
                 effects == EffectSummary::conservative_top() && escapes_args.is_unknown();
             summary.add_call_effects(effects, escapes_args);
@@ -232,14 +247,18 @@ pub fn analyze_function_summary(function: &MirFunction) -> CallSummary {
     summary
 }
 
-fn rvalue_effects(rvalue: &MirRValue) -> (EffectSummary, ArgSet) {
+fn rvalue_effects(
+    enclosing_fn: &MirFunction,
+    parameter_locals: Option<&[LocalId]>,
+    rvalue: &MirRValue,
+) -> (EffectSummary, ArgSet) {
     match rvalue {
         MirRValue::Call { .. } | MirRValue::ClosureCall { .. } => {
             (EffectSummary::conservative_top(), ArgSet::unknown())
         }
         MirRValue::RuntimeCall {
             func, args, ret_ty, ..
-        } => runtime_call_effects(func, args, ret_ty),
+        } => runtime_call_effects(enclosing_fn, parameter_locals, func, args, ret_ty),
         MirRValue::PrintInt(_)
         | MirRValue::PrintFloat(_)
         | MirRValue::PrintBool(_)
@@ -281,6 +300,8 @@ fn rvalue_effects(rvalue: &MirRValue) -> (EffectSummary, ArgSet) {
 }
 
 fn runtime_call_effects(
+    enclosing_fn: &MirFunction,
+    parameter_locals: Option<&[LocalId]>,
     func: &str,
     args: &[MirOperand],
     ret_ty: &TyKind,
@@ -341,6 +362,164 @@ fn runtime_call_effects(
                 reads: true,
                 writes,
                 allocates: writes,
+                ..EffectSummary::default()
+            },
+            ArgSet::empty(),
+        );
+    }
+
+    if func == "talqor_intrinsic_ptr_offset"
+        && args.len() == 2
+        && *ret_ty == TyKind::Int64
+    {
+        return (EffectSummary::pure(), ArgSet::empty());
+    }
+
+    if func == "talqor_intrinsic_mem_load_i64"
+        && args.len() == 3
+        && matches!(ret_ty, TyKind::Int64 | TyKind::Bool)
+    {
+        return (
+            EffectSummary {
+                reads: true,
+                may_raise: !matches!(args.get(2), Some(MirOperand::ConstInt(0))),
+                ..EffectSummary::default()
+            },
+            ArgSet::empty(),
+        );
+    }
+
+    if func == "talqor_intrinsic_mem_load_f64"
+        && args.len() == 3
+        && *ret_ty == TyKind::Float64
+    {
+        return (
+            EffectSummary {
+                reads: true,
+                may_raise: !matches!(args.get(2), Some(MirOperand::ConstInt(0))),
+                ..EffectSummary::default()
+            },
+            ArgSet::empty(),
+        );
+    }
+
+    if func == "talqor_intrinsic_obj_load_ptr"
+        && args.len() == 4
+        && !matches!(ret_ty, TyKind::Void | TyKind::None | TyKind::Float64)
+    {
+        return (
+            EffectSummary {
+                reads: true,
+                retains: true,
+                may_raise: !matches!(args.get(3), Some(MirOperand::ConstInt(0))),
+                ..EffectSummary::default()
+            },
+            ArgSet::empty(),
+        );
+    }
+
+    if func == "talqor_intrinsic_mem_store_i64"
+        && args.len() == 4
+        && *ret_ty == TyKind::Void
+    {
+        return (
+            EffectSummary {
+                writes: true,
+                may_raise: !matches!(args.get(3), Some(MirOperand::ConstInt(0))),
+                ..EffectSummary::pure()
+            },
+            ArgSet::empty(),
+        );
+    }
+
+    if func == "talqor_intrinsic_mem_store_f64"
+        && args.len() == 4
+        && *ret_ty == TyKind::Void
+    {
+        return (
+            EffectSummary {
+                writes: true,
+                may_raise: !matches!(args.get(3), Some(MirOperand::ConstInt(0))),
+                ..EffectSummary::default()
+            },
+            ArgSet::empty(),
+        );
+    }
+
+    if func == "talqor_intrinsic_obj_store_ptr"
+        && args.len() == 6
+        && *ret_ty == TyKind::Void
+    {
+        let escapes = args.get(3).map_or(ArgSet::unknown(), |op| {
+            operand_escape_arg_set(enclosing_fn, parameter_locals, op)
+        });
+        return (
+            EffectSummary {
+                writes: true,
+                retains: !matches!(args.get(4), Some(MirOperand::ConstInt(0))),
+                releases: true,
+                may_raise: !matches!(args.get(5), Some(MirOperand::ConstInt(0))),
+                ..EffectSummary::pure()
+            },
+            escapes,
+        );
+    }
+
+    if func == "talqor_intrinsic_struct_box"
+        && args.len() == 2
+        && *ret_ty == TyKind::Int64
+    {
+        let escapes = args.first().map_or(ArgSet::unknown(), |op| {
+            operand_escape_arg_set(enclosing_fn, parameter_locals, op)
+        });
+        return (
+            EffectSummary {
+                reads: true,
+                writes: true,
+                allocates: true,
+                retains: true,
+                may_raise: true,
+                ..EffectSummary::pure()
+            },
+            escapes,
+        );
+    }
+
+    if func == "talqor_intrinsic_struct_unbox"
+        && args.len() == 3
+        && *ret_ty == TyKind::Void
+    {
+        let escapes = match args.first() {
+            Some(dst_op)
+                if is_non_param_stack_buffer_operand(enclosing_fn, parameter_locals, dst_op) =>
+            {
+                ArgSet::empty()
+            }
+            _ => args.get(1).map_or(ArgSet::unknown(), |op| {
+                operand_escape_arg_set(enclosing_fn, parameter_locals, op)
+            }),
+        };
+        return (
+            EffectSummary {
+                reads: true,
+                writes: true,
+                retains: true,
+                releases: true,
+                may_raise: true,
+                ..EffectSummary::pure()
+            },
+            escapes,
+        );
+    }
+
+    if ((func == "talqor_intrinsic_obj_alloc_fixed" && args.len() == 2)
+        || (func == "talqor_intrinsic_struct_stack_alloc" && args.len() == 3))
+        && matches!(ret_ty, TyKind::Int64 | TyKind::Object | TyKind::Class(_))
+    {
+        return (
+            EffectSummary {
+                writes: true,
+                allocates: true,
                 ..EffectSummary::default()
             },
             ArgSet::empty(),
@@ -573,11 +752,33 @@ fn rvalue_returns_alias(
     }
 }
 
+fn is_boxed_object_return_ty(ty: &TyKind) -> bool {
+    match ty {
+        TyKind::Object | TyKind::Class(_) => true,
+        TyKind::Nullable(inner) => matches!(inner.as_ref(), TyKind::Object | TyKind::Class(_)),
+        _ => false,
+    }
+}
+
 fn rvalue_returns_fresh(rvalue: &MirRValue, enclosing_return_ty: &TyKind) -> bool {
     match rvalue {
         MirRValue::RuntimeCall {
             func, args, ret_ty, ..
         } => {
+            if func == "talqor_intrinsic_obj_alloc_fixed"
+                && args.len() == 2
+                && matches!(enclosing_return_ty, TyKind::Object | TyKind::Class(_))
+                && (*ret_ty == TyKind::Int64 || ret_ty == enclosing_return_ty)
+            {
+                return true;
+            }
+            if func == "talqor_intrinsic_struct_box"
+                && args.len() == 2
+                && is_boxed_object_return_ty(enclosing_return_ty)
+                && *ret_ty == TyKind::Int64
+            {
+                return true;
+            }
             ret_ty.is_pointer()
                 && ret_ty == enclosing_return_ty
                 && runtime_returns_fresh(func, args, ret_ty)
@@ -632,6 +833,179 @@ fn pointer_parameter_index_from_operand(
         return None;
     }
     pointer_parameter_index(function, parameter_locals, *local_id)
+}
+
+fn is_non_param_stack_buffer_operand(
+    function: &MirFunction,
+    parameter_locals: Option<&[LocalId]>,
+    operand: &MirOperand,
+) -> bool {
+    match operand {
+        MirOperand::ConstInt(_) | MirOperand::ConstFloat(_) | MirOperand::ConstBool(_) => true,
+        MirOperand::Local(local_id) => {
+            let Some(param_locals) = parameter_locals else {
+                return false;
+            };
+            if param_locals.contains(local_id) || (*local_id as usize) < function.sig.params.len() {
+                return false;
+            }
+            for block in &function.blocks {
+                for MirStmt::Assign(dst, rvalue) in &block.stmts {
+                    if dst == local_id {
+                        let is_stack_alloc = matches!(
+                            rvalue,
+                            MirRValue::RuntimeCall { func, args, .. }
+                                if func == "talqor_intrinsic_struct_stack_alloc" && args.len() == 3
+                        );
+                        if !is_stack_alloc {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        }
+    }
+}
+
+fn stack_unbox_sources_escape_arg_set(
+    function: &MirFunction,
+    parameter_locals: Option<&[LocalId]>,
+    stack_local: LocalId,
+    active: &mut BTreeSet<LocalId>,
+) -> ArgSet {
+    let mut acc = ArgSet::empty();
+    for block in &function.blocks {
+        for MirStmt::Assign(_, rvalue) in &block.stmts {
+            if let MirRValue::RuntimeCall { func, args, .. } = rvalue {
+                if func == "talqor_intrinsic_struct_unbox"
+                    && args.len() == 3
+                    && args.first() == Some(&MirOperand::Local(stack_local))
+                {
+                    let src_escapes = args.get(1).map_or(ArgSet::unknown(), |src| {
+                        operand_escape_arg_set_inner(function, parameter_locals, src, active)
+                    });
+                    acc = acc.union(&src_escapes);
+                    if acc.is_unknown() {
+                        return ArgSet::unknown();
+                    }
+                }
+            }
+        }
+    }
+    acc
+}
+
+fn operand_escape_arg_set(
+    function: &MirFunction,
+    parameter_locals: Option<&[LocalId]>,
+    operand: &MirOperand,
+) -> ArgSet {
+    operand_escape_arg_set_inner(function, parameter_locals, operand, &mut BTreeSet::new())
+}
+
+fn operand_escape_arg_set_inner(
+    function: &MirFunction,
+    parameter_locals: Option<&[LocalId]>,
+    operand: &MirOperand,
+    active: &mut BTreeSet<LocalId>,
+) -> ArgSet {
+    let MirOperand::Local(local_id) = operand else {
+        return ArgSet::empty();
+    };
+    let Some(param_locals) = parameter_locals else {
+        return ArgSet::unknown();
+    };
+    if !active.insert(*local_id) {
+        return ArgSet::unknown();
+    }
+
+    let param_index = param_locals.iter().position(|&id| id == *local_id);
+    let mut defs = Vec::new();
+    for block in &function.blocks {
+        for MirStmt::Assign(dst, rvalue) in &block.stmts {
+            if *dst == *local_id {
+                defs.push(rvalue);
+            }
+        }
+    }
+
+    let result = if defs.is_empty() {
+        match param_index {
+            Some(idx) => {
+                let param_ty = &function.sig.params[idx];
+                if matches!(
+                    param_ty,
+                    TyKind::Float64 | TyKind::Bool | TyKind::Void | TyKind::None
+                ) {
+                    ArgSet::empty()
+                } else {
+                    ArgSet::single(idx)
+                }
+            }
+            None if (*local_id as usize) < function.sig.params.len() => ArgSet::unknown(),
+            None => stack_unbox_sources_escape_arg_set(
+                function,
+                parameter_locals,
+                *local_id,
+                active,
+            ),
+        }
+    } else {
+        let mut acc = match param_index {
+            Some(idx) => ArgSet::single(idx),
+            None if (*local_id as usize) < function.sig.params.len() => {
+                active.remove(local_id);
+                return ArgSet::unknown();
+            }
+            None => ArgSet::empty(),
+        };
+
+        for rvalue in defs {
+            let def_escapes = match rvalue {
+                MirRValue::Use(src) => {
+                    operand_escape_arg_set_inner(function, parameter_locals, src, active)
+                }
+                MirRValue::StringLit(_)
+                | MirRValue::ImmortalStringLit(_)
+                | MirRValue::StrFromInt(_)
+                | MirRValue::StrFromFloat(_)
+                | MirRValue::StrConcat(_, _) => ArgSet::empty(),
+                MirRValue::RuntimeCall {
+                    func, args, ret_ty, ..
+                } => {
+                    if func == "talqor_intrinsic_obj_alloc_fixed" && args.len() == 2 {
+                        ArgSet::empty()
+                    } else if func == "talqor_intrinsic_struct_stack_alloc" && args.len() == 3 {
+                        stack_unbox_sources_escape_arg_set(
+                            function,
+                            parameter_locals,
+                            *local_id,
+                            active,
+                        )
+                    } else if func == "talqor_intrinsic_struct_box"
+                        && args.len() == 2
+                        && *ret_ty == TyKind::Int64
+                    {
+                        operand_escape_arg_set_inner(function, parameter_locals, &args[0], active)
+                    } else if is_zero_arg_allocation_constructor(func, args, ret_ty) {
+                        ArgSet::empty()
+                    } else {
+                        ArgSet::unknown()
+                    }
+                }
+                _ => ArgSet::unknown(),
+            };
+            acc = acc.union(&def_escapes);
+            if acc.is_unknown() {
+                break;
+            }
+        }
+        acc
+    };
+
+    active.remove(local_id);
+    result
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -783,6 +1157,7 @@ mod tests {
         let module = MirModule {
             functions: vec![callee, caller],
             externs: vec![],
+            type_layouts: Default::default(),
         };
 
         let summaries = analyze_module_summaries(&module);
@@ -1270,6 +1645,7 @@ mod tests {
                 ),
             ],
             externs: vec![],
+            type_layouts: Default::default(),
         };
 
         let summaries = analyze_module_summaries(&module);
@@ -1521,5 +1897,345 @@ mod tests {
             MirTerminator::Return(MirOperand::Local(2)),
         );
         assert_top(&analyze_function_summary(&bad_finish));
+    }
+
+    #[test]
+    fn fixed_layout_memory_and_alloc_intrinsics_have_precise_effect_summaries() {
+        let class_ty = TyKind::Class("Point".to_string());
+        let mutate_fn = function(
+            "mutate_point",
+            vec![class_ty.clone()],
+            TyKind::Float64,
+            vec![
+                local(0, "self", class_ty.clone()),
+                local(1, "ix", TyKind::Int64),
+                local(2, "fx", TyKind::Float64),
+                local(3, "ptr_slot", TyKind::Int64),
+                local(4, "sink", TyKind::Int64),
+            ],
+            vec![
+                MirStmt::Assign(
+                    1,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_intrinsic_mem_load_i64".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(16),
+                            MirOperand::ConstInt(0),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+                MirStmt::Assign(
+                    4,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_intrinsic_mem_store_f64".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(24),
+                            MirOperand::ConstFloat(2.5),
+                            MirOperand::ConstInt(0),
+                        ],
+                        arg_types: vec![
+                            TyKind::Int64,
+                            TyKind::Int64,
+                            TyKind::Float64,
+                            TyKind::Int64,
+                        ],
+                        ret_ty: TyKind::Void,
+                    },
+                ),
+                MirStmt::Assign(
+                    2,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_intrinsic_mem_load_f64".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(24),
+                            MirOperand::ConstInt(0),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Float64,
+                    },
+                ),
+                MirStmt::Assign(
+                    3,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_intrinsic_obj_load_ptr".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(32),
+                            MirOperand::ConstInt(crate::runtime::TAG_STRING),
+                            MirOperand::ConstInt(0),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+            ],
+            MirTerminator::Return(MirOperand::Local(2)),
+        );
+        let summary = analyze_function_summary(&mutate_fn);
+        assert!(summary.effects.reads);
+        assert!(summary.effects.writes);
+        assert!(summary.effects.retains);
+        assert!(!summary.effects.allocates);
+        assert!(!summary.effects.may_raise);
+        assert!(!summary.effects.may_suspend);
+        assert!(!summary.effects.may_capture);
+        assert_eq!(summary.escapes_args, ArgSet::empty());
+
+        let alloc_fn = function(
+            "alloc_both",
+            vec![],
+            class_ty.clone(),
+            vec![
+                local(0, "stack_tmp", class_ty.clone()),
+                local(1, "heap_out", class_ty),
+            ],
+            vec![
+                MirStmt::Assign(
+                    0,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_intrinsic_struct_stack_alloc".to_string(),
+                        args: vec![
+                            MirOperand::ConstInt(1),
+                            MirOperand::ConstInt(16),
+                            MirOperand::ConstInt(8),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+                MirStmt::Assign(
+                    1,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_intrinsic_obj_alloc_fixed".to_string(),
+                        args: vec![MirOperand::ConstInt(2), MirOperand::ConstInt(16)],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+            ],
+            MirTerminator::Return(MirOperand::Local(1)),
+        );
+        let alloc_summary = analyze_function_summary(&alloc_fn);
+        assert!(alloc_summary.effects.allocates);
+        assert!(alloc_summary.effects.writes);
+        assert!(!alloc_summary.effects.may_raise);
+        assert!(!alloc_summary.effects.may_capture);
+        assert!(alloc_summary.returns_fresh);
+        assert_eq!(alloc_summary.escapes_args, ArgSet::empty());
+    }
+
+    #[test]
+    fn ptr_offset_mem_store_i64_obj_store_ptr_and_struct_box_unbox_summaries_match_contract() {
+        let class_ty = TyKind::Class("Node".to_string());
+        let ptr_off_fn = function(
+            "offset_only",
+            vec![TyKind::Int64],
+            TyKind::Int64,
+            vec![
+                local(0, "base", TyKind::Int64),
+                local(1, "addr", TyKind::Int64),
+            ],
+            vec![MirStmt::Assign(
+                1,
+                MirRValue::RuntimeCall {
+                    func: "talqor_intrinsic_ptr_offset".to_string(),
+                    args: vec![MirOperand::Local(0), MirOperand::ConstInt(24)],
+                    arg_types: vec![TyKind::Int64, TyKind::Int64],
+                    ret_ty: TyKind::Int64,
+                },
+            )],
+            MirTerminator::Return(MirOperand::Local(1)),
+        );
+        let ptr_off_summary = analyze_function_summary(&ptr_off_fn);
+        assert_eq!(ptr_off_summary.effects, EffectSummary::pure());
+        assert_eq!(ptr_off_summary.escapes_args, ArgSet::empty());
+
+        let store_i64_fn = function(
+            "store_i64",
+            vec![class_ty.clone()],
+            TyKind::Void,
+            vec![local(0, "self", class_ty.clone()), local(1, "sink", TyKind::Int64)],
+            vec![MirStmt::Assign(
+                1,
+                MirRValue::RuntimeCall {
+                    func: "talqor_intrinsic_mem_store_i64".to_string(),
+                    args: vec![
+                        MirOperand::Local(0),
+                        MirOperand::ConstInt(24),
+                        MirOperand::ConstInt(7),
+                        MirOperand::ConstInt(1),
+                    ],
+                    arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                    ret_ty: TyKind::Void,
+                },
+            )],
+            MirTerminator::ReturnVoid,
+        );
+        let store_i64_summary = analyze_function_summary(&store_i64_fn);
+        assert_eq!(
+            store_i64_summary.effects,
+            EffectSummary {
+                writes: true,
+                may_raise: true,
+                ..EffectSummary::pure()
+            }
+        );
+        assert_eq!(store_i64_summary.escapes_args, ArgSet::empty());
+
+        let store_ptr_fn = function(
+            "store_ptr_param",
+            vec![class_ty.clone(), TyKind::String],
+            TyKind::Void,
+            vec![
+                local(0, "self", class_ty.clone()),
+                local(1, "label", TyKind::String),
+                local(2, "sink", TyKind::Int64),
+            ],
+            vec![MirStmt::Assign(
+                2,
+                MirRValue::RuntimeCall {
+                    func: "talqor_intrinsic_obj_store_ptr".to_string(),
+                    args: vec![
+                        MirOperand::Local(0),
+                        MirOperand::ConstInt(24),
+                        MirOperand::ConstInt(crate::runtime::TAG_STRING),
+                        MirOperand::Local(1),
+                        MirOperand::ConstInt(1),
+                        MirOperand::ConstInt(0),
+                    ],
+                    arg_types: vec![
+                        TyKind::Int64,
+                        TyKind::Int64,
+                        TyKind::Int64,
+                        TyKind::Int64,
+                        TyKind::Int64,
+                        TyKind::Int64,
+                    ],
+                    ret_ty: TyKind::Void,
+                },
+            )],
+            MirTerminator::ReturnVoid,
+        );
+        let store_ptr_summary = analyze_function_summary(&store_ptr_fn);
+        assert_eq!(
+            store_ptr_summary.effects,
+            EffectSummary {
+                writes: true,
+                retains: true,
+                releases: true,
+                may_capture: true,
+                ..EffectSummary::pure()
+            }
+        );
+        assert_eq!(store_ptr_summary.escapes_args, ArgSet::single(1));
+
+        let box_fn = function(
+            "box_stack_struct",
+            vec![],
+            TyKind::Object,
+            vec![
+                local(0, "stack_buf", class_ty.clone()),
+                local(1, "boxed", TyKind::Object),
+            ],
+            vec![
+                MirStmt::Assign(
+                    0,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_intrinsic_struct_stack_alloc".to_string(),
+                        args: vec![
+                            MirOperand::ConstInt(0),
+                            MirOperand::ConstInt(1),
+                            MirOperand::ConstInt(16),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+                MirStmt::Assign(
+                    1,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_intrinsic_struct_box".to_string(),
+                        args: vec![MirOperand::Local(0), MirOperand::ConstInt(1)],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+            ],
+            MirTerminator::Return(MirOperand::Local(1)),
+        );
+        let box_summary = analyze_function_summary(&box_fn);
+        assert_eq!(
+            box_summary.effects,
+            EffectSummary {
+                reads: true,
+                writes: true,
+                allocates: true,
+                retains: true,
+                may_raise: true,
+                ..EffectSummary::pure()
+            }
+        );
+        assert!(box_summary.returns_fresh);
+        assert_eq!(box_summary.returns_alias_of, ReturnAlias::known_none());
+        assert_eq!(box_summary.escapes_args, ArgSet::empty());
+
+        let unbox_fn = function(
+            "unbox_into_local",
+            vec![TyKind::Object],
+            TyKind::Void,
+            vec![
+                local(0, "boxed_in", TyKind::Object),
+                local(1, "stack_dst", class_ty),
+                local(2, "sink", TyKind::Int64),
+            ],
+            vec![
+                MirStmt::Assign(
+                    1,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_intrinsic_struct_stack_alloc".to_string(),
+                        args: vec![
+                            MirOperand::ConstInt(0),
+                            MirOperand::ConstInt(1),
+                            MirOperand::ConstInt(16),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+                MirStmt::Assign(
+                    2,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_intrinsic_struct_unbox".to_string(),
+                        args: vec![
+                            MirOperand::Local(1),
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(1),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Void,
+                    },
+                ),
+            ],
+            MirTerminator::ReturnVoid,
+        );
+        let unbox_summary = analyze_function_summary(&unbox_fn);
+        assert_eq!(
+            unbox_summary.effects,
+            EffectSummary {
+                reads: true,
+                writes: true,
+                allocates: true,
+                retains: true,
+                releases: true,
+                may_raise: true,
+                ..EffectSummary::pure()
+            }
+        );
+        assert_eq!(unbox_summary.escapes_args, ArgSet::empty());
     }
 }

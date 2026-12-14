@@ -1394,4 +1394,544 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn recursive_value_structs_fail_fast_with_exact_spans_while_indirection_succeeds() {
+        // 1. Direct recursive value struct fails fast with exact non-dummy field Span
+        let direct_src = "struct Bad {\n    next: Bad\n}\n";
+        let direct_err = expect_hir_err(direct_src);
+        assert_eq!(
+            direct_err.diagnostics.len(),
+            1,
+            "expected single root-cause diagnostic for direct recursive struct, got {:?}",
+            direct_err.diagnostics
+        );
+        let d0 = &direct_err.diagnostics[0];
+        assert!(
+            d0.message.contains("infinite size") && d0.message.contains("'Bad'"),
+            "unexpected diagnostic message: {}",
+            d0.message
+        );
+        assert_eq!(
+            &direct_src[d0.span.start as usize..d0.span.end as usize],
+            "next: Bad"
+        );
+
+        // 2. Mutually recursive value structs fail fast with exact non-dummy field Span
+        let mutual_src = "struct A {\n    b: B\n}\nstruct B {\n    a: A\n}\n";
+        let mutual_err = expect_hir_err(mutual_src);
+        assert_eq!(
+            mutual_err.diagnostics.len(),
+            1,
+            "expected single root-cause diagnostic for mutual recursive cycle, got {:?}",
+            mutual_err.diagnostics
+        );
+        let m0 = &mutual_err.diagnostics[0];
+        assert!(
+            m0.message.contains("infinite size") && m0.message.contains("A -> B -> A"),
+            "unexpected mutual cycle diagnostic message: {}",
+            m0.message
+        );
+        assert_eq!(
+            &mutual_src[m0.span.start as usize..m0.span.end as usize],
+            "b: B"
+        );
+
+        // Non-cyclic outer struct referencing a mutually recursive cycle blames the cycle, not Outer
+        let lollipop_src =
+            "struct Outer {\n    entry: A\n}\nstruct A {\n    b: B\n}\nstruct B {\n    a: A\n}\n";
+        let lollipop_err = expect_hir_err(lollipop_src);
+        assert!(lollipop_err
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("recursive struct 'A' has infinite size")
+                && &lollipop_src[d.span.start as usize..d.span.end as usize] == "b: B"));
+
+        // 3. Indirection via `?`, `list[...]`, or heap `class` breaks the by-value cycle
+        let ok_hir = source_to_hir(
+            r#"
+            struct OkOpt {
+                val: int
+                next: OkOpt?
+            }
+
+            struct OkList {
+                children: list[OkList]
+            }
+
+            class Holder {
+                s: Inner
+                fn _init(s: Inner) {
+                    self.s = s
+                }
+            }
+
+            struct Inner {
+                h: Holder?
+            }
+
+            class DirectHolder {
+                s: DirectInner
+                fn _init(s: DirectInner) {
+                    self.s = s
+                }
+            }
+
+            struct DirectInner {
+                h: DirectHolder
+            }
+
+            let n1 = OkOpt(1, none)
+            let n2 = OkOpt(2, n1)
+            let tree = OkList([])
+            let inner = Inner(none)
+            let holder = Holder(inner)
+            "#,
+        );
+        assert!(ok_hir
+            .classes
+            .iter()
+            .any(|c| c.name == "OkOpt" && c.is_structure));
+        assert!(ok_hir
+            .classes
+            .iter()
+            .any(|c| c.name == "OkList" && c.is_structure));
+        assert!(ok_hir
+            .classes
+            .iter()
+            .any(|c| c.name == "Inner" && c.is_structure));
+        assert!(ok_hir
+            .classes
+            .iter()
+            .any(|c| c.name == "Holder" && !c.is_structure));
+    }
+
+    #[test]
+    fn value_struct_equality_and_const_binding_immutability_are_enforced() {
+        let _ok = source_to_hir(
+            r#"
+            struct Vec2 {
+                x: float = 0.0
+                y: float = 0.0
+                fn _init(x: float, y: float) {
+                    self.x = x
+                    self.y = y
+                }
+                fn translate(dx: float, dy: float) {
+                    self.x += dx
+                    self.y += dy
+                }
+            }
+
+            let a = Vec2(1.0, 2.0)
+            let b = Vec2(1.0, 2.0)
+            a.x = 3.0
+            a.y += 1.0
+            a.translate(0.5, 0.5)
+            let same = a == b
+            let diff = a != b
+
+            let opt_v: Vec2? = a
+            if opt_v != none {
+                let eq_opt = opt_v == b
+                print(eq_opt)
+            }
+            let is_null = opt_v == none
+            print(same, diff, is_null)
+            "#,
+        );
+
+        let unrelated_eq = expect_hir_err(
+            "struct A { x: int = 1 }\nstruct B { x: int = 1 }\nlet bad = A() == B()\n",
+        );
+        assert!(unrelated_eq
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("cannot compare 'A' and 'B' for equality")));
+
+        let non_null_struct_none =
+            expect_hir_err("struct A { x: int = 1 }\nlet a = A()\nlet bad = a == none\n");
+        assert!(non_null_struct_none
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("cannot compare 'A' and 'none' for equality")));
+
+        let const_field_assign = expect_hir_err(
+            "struct Vec2 { x: float = 0.0, y: float = 0.0 }\nconst v = Vec2(1.0, 2.0)\nv.x = 5.0\n",
+        );
+        assert!(const_field_assign
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("cannot assign to field 'x' of const struct variable 'v'")));
+
+        let const_compound_assign = expect_hir_err(
+            "struct Inner { x: int = 0 }\nstruct Outer { inner: Inner }\nconst o = Outer(Inner(1))\no.inner.x += 2\n",
+        );
+        assert!(const_compound_assign
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("cannot assign to field 'x' of const struct variable 'o'")));
+    }
+
+    #[test]
+    fn closure_return_type_propagates_for_local_captured_and_inline_closures() {
+        let hir = source_to_hir(
+            r#"
+            struct Vec2 {
+                x: int
+                y: int
+            }
+
+            let base = 10
+            let shifter = fn (d: int) -> Vec2 {
+                return Vec2(base + d, base + d * 2)
+            }
+            let shifted = shifter(3)
+            let sx = shifted.x
+
+            let runner = fn () -> Vec2 {
+                return shifter(5)
+            }
+            let captured_res = runner()
+
+            let inline_res = (fn (d: int) -> Vec2 {
+                return Vec2(d, d + 1)
+            })(7)
+
+            let arrow_shifter = (d: int) => Vec2(d, d * 3)
+            let arrow_res = arrow_shifter(4)
+
+            fn invoke_erased(cb: Extended.Function) -> int {
+                return cb(1)
+            }
+            "#,
+        );
+
+        let vec2_ty = TyKind::Class("Vec2".to_string());
+        for var_name in ["shifted", "captured_res", "inline_res", "arrow_res"] {
+            let binding = hir
+                .main_body
+                .iter()
+                .find_map(|stmt| match stmt {
+                    HirStmt::Let { name, ty, init } if name == var_name => Some((ty, init)),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing Let '{}' in {:?}", var_name, hir.main_body));
+            assert_eq!(
+                *binding.0, vec2_ty,
+                "expected '{}' to have type Vec2",
+                var_name
+            );
+            assert!(
+                matches!(
+                    binding.1,
+                    HirExpr::ClosureCall { ret_ty, .. } if *ret_ty == vec2_ty
+                ),
+                "expected ClosureCall with ret_ty Vec2 for '{}', got {:?}",
+                var_name,
+                binding.1
+            );
+        }
+
+        let runner_closure = hir
+            .functions
+            .iter()
+            .find(|f| {
+                f.is_closure_body
+                    && f.captures.iter().any(|(cap_name, _)| cap_name == "shifter")
+            })
+            .expect("expected synthesized closure capturing 'shifter'");
+        assert!(
+            matches!(
+                runner_closure.body.as_slice(),
+                [HirStmt::Return(Some(HirExpr::ClosureCall { ret_ty, .. }))] if *ret_ty == vec2_ty
+            ),
+            "expected captured closure call to preserve ret_ty Vec2, got {:?}",
+            runner_closure.body
+        );
+
+        let erased_fn = hir
+            .functions
+            .iter()
+            .find(|f| f.name == "invoke_erased")
+            .expect("expected invoke_erased function");
+        assert!(
+            matches!(
+                erased_fn.body.as_slice(),
+                [HirStmt::Return(Some(HirExpr::ClosureCall {
+                    ret_ty: TyKind::Int64,
+                    ..
+                }))]
+            ),
+            "expected unannotated Extended.Function param fallback to Int64, got {:?}",
+            erased_fn.body
+        );
+    }
+
+    #[test]
+    fn compound_field_assignment_preserves_index_and_capture_places_and_runs_effects_once() {
+        let hir = source_to_hir(
+            r#"
+            struct Entry {
+                score: int
+            }
+            struct Nested {
+                entry: Entry
+            }
+
+            fn get_nested_list() -> list[Nested] {
+                return [Nested(Entry(1))]
+            }
+            fn next_idx() -> int {
+                return 0
+            }
+
+            let items = [Entry(10)]
+            items[0].score += 5
+            get_nested_list()[next_idx()].entry.score += 7
+
+            let p = Entry(2)
+            let bump = fn () {
+                p.score += 3
+            }
+            "#,
+        );
+
+        // 1. `items[0].score += 5` keeps `IndexGet` directly as the `FieldAssign` receiver
+        // without hoisting the value-struct element into a temp `Let`.
+        assert!(
+            !hir.main_body.iter().any(|s| matches!(
+                s,
+                HirStmt::Let { name, ty: TyKind::Class(cls), .. }
+                    if name.starts_with("__target_") && (cls == "Entry" || cls == "Nested")
+            )),
+            "compound field assignment must not hoist value-struct IndexGet into a copy Let: {:?}",
+            hir.main_body
+        );
+        assert!(
+            hir.main_body.iter().any(|s| matches!(
+                s,
+                HirStmt::FieldAssign {
+                    object: HirExpr::IndexGet {
+                        object: container,
+                        index: idx,
+                        ..
+                    },
+                    ..
+                } if matches!(container.as_ref(), HirExpr::Var { name, .. } if name == "items")
+                    && matches!(idx.as_ref(), HirExpr::IntLit(0))
+            )),
+            "expected direct IndexGet-rooted FieldAssign for items[0].score += 5, got {:?}",
+            hir.main_body
+        );
+
+        // 2. `get_nested_list()[next_idx()].entry.score += 7` hoists container & index once
+        // while keeping `FieldGet { object: IndexGet { .. } }` as the `FieldAssign` receiver.
+        assert!(
+            hir.main_body.iter().any(|s| matches!(
+                s,
+                HirStmt::FieldAssign {
+                    object: HirExpr::FieldGet { object: inner, .. },
+                    ..
+                } if matches!(inner.as_ref(), HirExpr::IndexGet { .. })
+            )),
+            "expected FieldGet(IndexGet)-rooted FieldAssign for nested element field +=, got {:?}",
+            hir.main_body
+        );
+
+        let mut list_calls = 0usize;
+        let mut idx_calls = 0usize;
+        fn count_calls(expr: &HirExpr, list_calls: &mut usize, idx_calls: &mut usize) {
+            match expr {
+                HirExpr::Call { func, args, .. } => {
+                    if func == "get_nested_list" {
+                        *list_calls += 1;
+                    }
+                    if func == "next_idx" {
+                        *idx_calls += 1;
+                    }
+                    for a in args {
+                        count_calls(a, list_calls, idx_calls);
+                    }
+                }
+                HirExpr::Binary { left, right, .. } => {
+                    count_calls(left, list_calls, idx_calls);
+                    count_calls(right, list_calls, idx_calls);
+                }
+                HirExpr::IndexGet { object, index, .. } => {
+                    count_calls(object, list_calls, idx_calls);
+                    count_calls(index, list_calls, idx_calls);
+                }
+                HirExpr::FieldGet { object, .. } => {
+                    count_calls(object, list_calls, idx_calls);
+                }
+                _ => {}
+            }
+        }
+        for stmt in &hir.main_body {
+            match stmt {
+                HirStmt::Let { init, .. } => count_calls(init, &mut list_calls, &mut idx_calls),
+                HirStmt::FieldAssign { object, value, .. } => {
+                    count_calls(object, &mut list_calls, &mut idx_calls);
+                    count_calls(value, &mut list_calls, &mut idx_calls);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(list_calls, 1, "container expression must run once");
+        assert_eq!(idx_calls, 1, "index expression must run once");
+
+        // 3. Captured struct `p.score += 3` inside closure keeps `CaptureGet` place root directly.
+        let bump_closure = hir
+            .functions
+            .iter()
+            .find(|f| f.is_closure_body)
+            .expect("expected synthesized bump closure");
+        assert!(
+            matches!(
+                bump_closure.body.as_slice(),
+                [HirStmt::FieldAssign {
+                    object: HirExpr::CaptureGet { idx: 0, .. },
+                    ..
+                }]
+            ),
+            "expected CaptureGet-rooted FieldAssign without temp copy in closure, got {:?}",
+            bump_closure.body
+        );
+    }
+
+    #[test]
+    fn mutating_struct_methods_on_const_receivers_fail_fast_with_exact_spans() {
+        // Non-mutating struct methods (`v.sum()`, `item.sum()` in `for`) and mutating methods
+        // on `let` struct variables succeed.
+        let _ok = source_to_hir(
+            r#"
+            struct Vec2 {
+                x: int = 0
+                y: int = 0
+                fn _init(x: int, y: int) {
+                    self.x = x
+                    self.y = y
+                }
+                fn translate(dx: int, dy: int) {
+                    self.x += dx
+                    self.y += dy
+                }
+                fn nudge(d: int) {
+                    self.translate(d, d)
+                }
+                fn sum() -> int {
+                    return self.x + self.y
+                }
+            }
+
+            const v = Vec2(1, 2)
+            let s1 = v.sum()
+            let grid = [Vec2(1, 2), Vec2(3, 4)]
+            for item in grid {
+                let s2 = item.sum()
+                print(s2)
+            }
+            let m = Vec2(5, 6)
+            m.translate(1, 2)
+            m.nudge(3)
+            print(s1, m.sum())
+            "#,
+        );
+
+        // Direct mutating method on `const v` fails fast with exact call Span.
+        let direct_src = concat!(
+            "struct Vec2 {\n",
+            "    x: int = 0\n",
+            "    y: int = 0\n",
+            "    fn _init(x: int, y: int) {\n",
+            "        self.x = x\n",
+            "        self.y = y\n",
+            "    }\n",
+            "    fn translate(dx: int, dy: int) {\n",
+            "        self.x += dx\n",
+            "        self.y += dy\n",
+            "    }\n",
+            "}\n",
+            "const v = Vec2(1, 2)\n",
+            "v.translate(3, 4)\n",
+        );
+        let direct_err = expect_hir_err(direct_src);
+        assert_eq!(
+            direct_err.diagnostics.len(),
+            1,
+            "expected single diagnostic, got {:?}",
+            direct_err.diagnostics
+        );
+        let d0 = &direct_err.diagnostics[0];
+        assert!(
+            d0.message
+                .contains("cannot call mutating method 'translate' on const struct variable 'v'"),
+            "unexpected diagnostic message: {}",
+            d0.message
+        );
+        assert_eq!(
+            &direct_src[d0.span.start as usize..d0.span.end as usize],
+            "v.translate(3, 4)"
+        );
+
+        // Transitively mutating method (`self.translate(d, d)`) on `const v` also fails fast with exact Span.
+        let transitive_src = concat!(
+            "struct Vec2 {\n",
+            "    x: int = 0\n",
+            "    y: int = 0\n",
+            "    fn translate(dx: int, dy: int) {\n",
+            "        self.x += dx\n",
+            "        self.y += dy\n",
+            "    }\n",
+            "    fn nudge(d: int) {\n",
+            "        self.translate(d, d)\n",
+            "    }\n",
+            "}\n",
+            "const v = Vec2(1, 2)\n",
+            "v.nudge(5)\n",
+        );
+        let transitive_err = expect_hir_err(transitive_src);
+        assert_eq!(transitive_err.diagnostics.len(), 1);
+        let t0 = &transitive_err.diagnostics[0];
+        assert!(
+            t0.message
+                .contains("cannot call mutating method 'nudge' on const struct variable 'v'"),
+            "unexpected transitive diagnostic message: {}",
+            t0.message
+        );
+        assert_eq!(
+            &transitive_src[t0.span.start as usize..t0.span.end as usize],
+            "v.nudge(5)"
+        );
+
+        // Mutating method on `for` loop variable (`item` is `const`) also fails fast with exact Span.
+        let loop_src = concat!(
+            "struct Vec2 {\n",
+            "    x: int = 0\n",
+            "    y: int = 0\n",
+            "    fn translate(dx: int, dy: int) {\n",
+            "        self.x += dx\n",
+            "        self.y += dy\n",
+            "    }\n",
+            "}\n",
+            "let grid = [Vec2(1, 2)]\n",
+            "for item in grid {\n",
+            "    item.translate(1, 2)\n",
+            "}\n",
+        );
+        let loop_err = expect_hir_err(loop_src);
+        assert_eq!(loop_err.diagnostics.len(), 1);
+        let l0 = &loop_err.diagnostics[0];
+        assert!(
+            l0.message
+                .contains("cannot call mutating method 'translate' on const struct variable 'item'"),
+            "unexpected loop diagnostic message: {}",
+            l0.message
+        );
+        assert_eq!(
+            &loop_src[l0.span.start as usize..l0.span.end as usize],
+            "item.translate(1, 2)"
+        );
+    }
 }

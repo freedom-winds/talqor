@@ -469,6 +469,7 @@ impl ResolvedPackageModule {
 pub(super) struct VarInfo {
     pub ty: TyKind,
     pub is_const: bool,
+    pub(super) closure_ret_ty: Option<TyKind>,
 }
 
 #[derive(Debug, Clone)]
@@ -499,6 +500,8 @@ pub(super) struct FuncSig {
 pub struct HirLowering {
     pub(super) functions: HashMap<String, FuncSig>,
     pub(super) classes: HashMap<String, ClassInfo>,
+    /// Per value-`struct` set of non-static method names that directly or transitively mutate `self`.
+    pub(super) struct_mutating_methods: HashMap<String, HashSet<String>>,
     pub(super) enums: HashMap<String, HashMap<String, i64>>,
     pub(super) scopes: Vec<HashMap<String, VarInfo>>,
     /// Minimum index in `scopes` belonging to the innermost enclosing closure (0 at module/fn root).
@@ -544,6 +547,7 @@ impl HirLowering {
         Self {
             functions: HashMap::new(),
             classes: HashMap::new(),
+            struct_mutating_methods: HashMap::new(),
             enums: HashMap::new(),
             scopes: vec![HashMap::new()],
             closure_scope_floor: 0,

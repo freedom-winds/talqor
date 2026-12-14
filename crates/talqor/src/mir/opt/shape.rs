@@ -259,7 +259,11 @@ fn runtime_call_shape(func: &str, _args: &[MirOperand]) -> Option<RuntimeShape> 
             Some(RuntimeShape::StringBuilderCandidate)
         }
         "talqor_intrinsic_string_builder_finish" => Some(RuntimeShape::String),
-        "talqor_obj_new" | "talqor_struct_new" => Some(RuntimeShape::ShortLivedObject),
+        "talqor_obj_new"
+        | "talqor_struct_new"
+        | "talqor_intrinsic_obj_alloc_fixed"
+        | "talqor_intrinsic_struct_stack_alloc"
+        | "talqor_intrinsic_struct_box" => Some(RuntimeShape::ShortLivedObject),
         "talqor_iter_from_list" | "talqor_iter_from_range" | "talqor_iter_end" => {
             Some(RuntimeShape::Iterator)
         }
@@ -646,6 +650,65 @@ mod tests {
             assert_eq!(
                 shapes.local_shapes.get(&0),
                 Some(&RuntimeShape::KnownList { element_tag: None })
+            );
+        }
+    }
+
+    #[test]
+    fn fixed_object_and_struct_alloc_intrinsics_produce_short_lived_object_shape() {
+        for (callee, args, arg_types) in [
+            (
+                "talqor_intrinsic_obj_alloc_fixed",
+                vec![MirOperand::ConstInt(1), MirOperand::ConstInt(16)],
+                vec![TyKind::Int64, TyKind::Int64],
+            ),
+            (
+                "talqor_intrinsic_struct_stack_alloc",
+                vec![
+                    MirOperand::ConstInt(1),
+                    MirOperand::ConstInt(16),
+                    MirOperand::ConstInt(8),
+                ],
+                vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+            ),
+            (
+                "talqor_intrinsic_struct_box",
+                vec![MirOperand::ConstInt(0), MirOperand::ConstInt(1)],
+                vec![TyKind::Int64, TyKind::Int64],
+            ),
+        ] {
+            let func = MirFunction {
+                name: "alloc_shape".to_string(),
+                sig: MirFuncSig {
+                    params: vec![],
+                    return_ty: TyKind::Void,
+                },
+                locals: vec![MirLocal {
+                    id: 0,
+                    name: "obj".to_string(),
+                    ty: TyKind::Class("Point".to_string()),
+                }],
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![MirStmt::Assign(
+                        0,
+                        MirRValue::RuntimeCall {
+                            func: callee.to_string(),
+                            args,
+                            arg_types,
+                            ret_ty: TyKind::Int64,
+                        },
+                    )],
+                    terminator: Some(MirTerminator::ReturnVoid),
+                }],
+                is_closure_body: false,
+                is_async_resume: false,
+                moved_locals: HashSet::new(),
+            };
+            let shapes = analyze_shapes(&func);
+            assert_eq!(
+                shapes.local_shapes.get(&0),
+                Some(&RuntimeShape::ShortLivedObject)
             );
         }
     }

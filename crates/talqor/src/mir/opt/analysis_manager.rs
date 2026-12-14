@@ -252,6 +252,7 @@ mod tests {
     fn module_with_functions(count: usize) -> MirModule {
         MirModule {
             externs: Vec::new(),
+            type_layouts: Default::default(),
             functions: (0..count)
                 .map(|index| MirFunction {
                     name: format!("function_{index}"),

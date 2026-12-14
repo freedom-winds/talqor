@@ -252,14 +252,24 @@ fn note_runtime_call_escapes(callee: &str, args: &[MirOperand], analysis: &mut E
                 mark_pointer_operand(value, analysis, EscapeReason::StoredToContainer);
             }
         }
-        "talqor_obj_set" => {
+        "talqor_obj_set" | "talqor_intrinsic_mem_store_i64" => {
             if let Some(value) = args.get(2) {
+                mark_pointer_operand(value, analysis, EscapeReason::StoredToObjectField);
+            }
+        }
+        "talqor_intrinsic_obj_store_ptr" => {
+            if let Some(value) = args.get(3) {
                 mark_pointer_operand(value, analysis, EscapeReason::StoredToObjectField);
             }
         }
         "talqor_closure_set_env" => {
             if let Some(value) = args.get(2) {
                 mark_pointer_operand(value, analysis, EscapeReason::CapturedClosure);
+            }
+        }
+        "talqor_task_set_local_ptr" => {
+            if let Some(value) = args.get(3) {
+                mark_pointer_operand(value, analysis, EscapeReason::TaskSpilled);
             }
         }
         "talqor_task_set_awaiting"
@@ -328,6 +338,12 @@ fn runtime_call_borrows_args(callee: &str) -> bool {
             | "talqor_intrinsic_vector_len_known"
             | "talqor_intrinsic_vector_get_unchecked_guarded"
             | "talqor_intrinsic_vector_load_unchecked"
+            | "talqor_intrinsic_mem_load_i64"
+            | "talqor_intrinsic_mem_load_f64"
+            | "talqor_intrinsic_obj_load_ptr"
+            | "talqor_intrinsic_mem_store_f64"
+            | "talqor_intrinsic_struct_box"
+            | "talqor_intrinsic_struct_unbox"
     )
 }
 
@@ -344,6 +360,8 @@ fn runtime_call_allocates_without_arg_escape(callee: &str) -> bool {
             | "talqor_iter_from_range"
             | "talqor_task_new"
             | "talqor_intrinsic_string_builder_new"
+            | "talqor_intrinsic_obj_alloc_fixed"
+            | "talqor_intrinsic_struct_stack_alloc"
     )
 }
 
@@ -748,5 +766,179 @@ mod tests {
         let escape = analyze_escape_v2(&func);
         assert_eq!(escape.class_for(0), EscapeClass::NonEscaping);
         assert_eq!(escape.class_for(1), EscapeClass::NonEscaping);
+    }
+
+    #[test]
+    fn fixed_layout_intrinsics_borrow_receiver_and_escape_only_stored_pointers() {
+        let node_ty = TyKind::Class("Node".to_string());
+        let locals = vec![
+            MirLocal {
+                id: 0,
+                name: "receiver".to_string(),
+                ty: node_ty.clone(),
+            },
+            MirLocal {
+                id: 1,
+                name: "stored_ptr".to_string(),
+                ty: node_ty.clone(),
+            },
+            MirLocal {
+                id: 2,
+                name: "stored_i64_ptr".to_string(),
+                ty: TyKind::String,
+            },
+            MirLocal {
+                id: 3,
+                name: "task_spilled".to_string(),
+                ty: TyKind::String,
+            },
+            MirLocal {
+                id: 4,
+                name: "task".to_string(),
+                ty: TyKind::Task,
+            },
+            MirLocal {
+                id: 5,
+                name: "sink".to_string(),
+                ty: TyKind::Int64,
+            },
+            MirLocal {
+                id: 6,
+                name: "fsink".to_string(),
+                ty: TyKind::Float64,
+            },
+        ];
+        let func = function(
+            vec![
+                MirStmt::Assign(
+                    0,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_intrinsic_obj_alloc_fixed".to_string(),
+                        args: vec![MirOperand::ConstInt(1), MirOperand::ConstInt(32)],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+                MirStmt::Assign(
+                    5,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_intrinsic_obj_store_ptr".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(16),
+                            MirOperand::ConstInt(24),
+                            MirOperand::Local(1),
+                            MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
+                            MirOperand::ConstInt(0),
+                        ],
+                        arg_types: vec![
+                            TyKind::Int64,
+                            TyKind::Int64,
+                            TyKind::Int64,
+                            TyKind::Int64,
+                            TyKind::Int64,
+                            TyKind::Int64,
+                        ],
+                        ret_ty: TyKind::Void,
+                    },
+                ),
+                MirStmt::Assign(
+                    5,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_intrinsic_mem_store_i64".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(32),
+                            MirOperand::Local(2),
+                            MirOperand::ConstInt(0),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Void,
+                    },
+                ),
+                MirStmt::Assign(
+                    5,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_intrinsic_mem_store_f64".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(40),
+                            MirOperand::ConstFloat(1.0),
+                            MirOperand::ConstInt(0),
+                        ],
+                        arg_types: vec![
+                            TyKind::Int64,
+                            TyKind::Int64,
+                            TyKind::Float64,
+                            TyKind::Int64,
+                        ],
+                        ret_ty: TyKind::Void,
+                    },
+                ),
+                MirStmt::Assign(
+                    5,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_intrinsic_mem_load_i64".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(32),
+                            MirOperand::ConstInt(0),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+                MirStmt::Assign(
+                    6,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_intrinsic_mem_load_f64".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(40),
+                            MirOperand::ConstInt(0),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Float64,
+                    },
+                ),
+                MirStmt::Assign(
+                    5,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_intrinsic_obj_load_ptr".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(16),
+                            MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
+                            MirOperand::ConstInt(0),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+                MirStmt::Assign(
+                    5,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_task_set_local_ptr".to_string(),
+                        args: vec![
+                            MirOperand::Local(4),
+                            MirOperand::ConstInt(0),
+                            MirOperand::ConstInt(crate::runtime::TAG_STRING),
+                            MirOperand::Local(3),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Void,
+                    },
+                ),
+            ],
+            MirTerminator::Return(MirOperand::ConstInt(0)),
+            locals,
+        );
+
+        let escape = analyze_escape_v2(&func);
+        assert_eq!(escape.class_for(0), EscapeClass::NonEscaping);
+        assert_eq!(escape.class_for(1), EscapeClass::StoredToObjectField);
+        assert_eq!(escape.class_for(2), EscapeClass::StoredToObjectField);
+        assert_eq!(escape.class_for(3), EscapeClass::TaskSpilled);
+        assert_eq!(escape.class_for(4), EscapeClass::NonEscaping);
     }
 }

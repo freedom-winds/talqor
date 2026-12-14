@@ -527,6 +527,7 @@ pub fn prepare_module_for_codegen(source: &MirModule) -> LowCodegenPreparation {
         module: MirModule {
             functions,
             externs: source.externs.clone(),
+            type_layouts: source.type_layouts.clone(),
         },
         lowered_functions,
         fallback_functions,
@@ -556,6 +557,20 @@ pub fn summarize_module_for_codegen(source: &MirModule) -> LowCodegenSummary {
 fn prepare_function_for_codegen(source: &MirFunction) -> Result<MirFunction, String> {
     let mid = MidFunction::from_mir(source).map_err(|error| format!("MidMIR: {error}"))?;
     let low = LowFunction::from_mid(&mid).map_err(|error| format!("LowMIR: {error}"))?;
+    if let Some(callee) = source.blocks.iter().find_map(|block| {
+        block.stmts.iter().find_map(|stmt| match stmt {
+            MirStmt::Assign(_, MirRValue::RuntimeCall { func, .. })
+                if is_semantic_mir_only_layout_intrinsic(func) =>
+            {
+                Some(func.as_str())
+            }
+            _ => None,
+        })
+    }) {
+        return Err(format!(
+            "runtime intrinsic '{callee}' requires Semantic MIR codegen"
+        ));
+    }
     let lowered = scalar_low_to_backend_mir(&low)?;
     if let Some(ptr_ty) = source
         .sig
@@ -568,6 +583,16 @@ fn prepare_function_for_codegen(source: &MirFunction) -> Result<MirFunction, Str
         return Err(format!("unsupported pointer type {ptr_ty:?}"));
     }
     Ok(lowered)
+}
+
+fn is_semantic_mir_only_layout_intrinsic(func: &str) -> bool {
+    matches!(
+        func,
+        "talqor_intrinsic_struct_stack_alloc"
+            | "talqor_intrinsic_obj_alloc_fixed"
+            | "talqor_intrinsic_struct_box"
+            | "talqor_intrinsic_struct_unbox"
+    )
 }
 
 fn scalar_low_to_backend_mir(low: &LowFunction) -> Result<MirFunction, String> {
@@ -762,17 +787,24 @@ fn low_op_to_mir(op: &LowOp, result_ty: LowType) -> Result<MirRValue, String> {
                     args,
                     ret_ty: low_scalar_tykind(abi.return_ty)?,
                 },
-                LowCallee::Runtime(func) => MirRValue::RuntimeCall {
-                    func: func.clone(),
-                    args,
-                    arg_types: abi
-                        .params
-                        .iter()
-                        .copied()
-                        .map(low_scalar_tykind)
-                        .collect::<Result<Vec<_>, _>>()?,
-                    ret_ty: low_scalar_tykind(abi.return_ty)?,
-                },
+                LowCallee::Runtime(func) => {
+                    if is_semantic_mir_only_layout_intrinsic(func) {
+                        return Err(format!(
+                            "runtime intrinsic '{func}' requires Semantic MIR codegen"
+                        ));
+                    }
+                    MirRValue::RuntimeCall {
+                        func: func.clone(),
+                        args,
+                        arg_types: abi
+                            .params
+                            .iter()
+                            .copied()
+                            .map(low_scalar_tykind)
+                            .collect::<Result<Vec<_>, _>>()?,
+                        ret_ty: low_scalar_tykind(abi.return_ty)?,
+                    }
+                }
                 LowCallee::Closure(_) => return Err("closure call is outside scalar slice".into()),
             }
         }
@@ -2387,6 +2419,7 @@ mod tests {
         let prepared = prepare_module_for_codegen(&MirModule {
             functions: vec![mir],
             externs: vec![],
+            type_layouts: Default::default(),
         });
         assert_eq!(prepared.lowered_functions, 1);
         assert_eq!(prepared.fallback_functions, 0);
@@ -2448,6 +2481,7 @@ mod tests {
         let prepared = prepare_module_for_codegen(&MirModule {
             functions: vec![mir],
             externs: vec![],
+            type_layouts: Default::default(),
         });
         assert_eq!(prepared.lowered_functions, 0);
         assert_eq!(prepared.fallback_functions, 1);
@@ -2492,6 +2526,7 @@ mod tests {
         let prepared = prepare_module_for_codegen(&MirModule {
             functions: vec![mir],
             externs: vec![],
+            type_layouts: Default::default(),
         });
         assert_eq!(prepared.lowered_functions, 1, "{:?}", prepared.diagnostics);
         let stmts = &prepared.module.functions[0].blocks[0].stmts;
@@ -2538,6 +2573,7 @@ mod tests {
             let prepared = prepare_module_for_codegen(&MirModule {
                 functions: vec![mir],
                 externs: vec![],
+                type_layouts: Default::default(),
             });
             assert_eq!(prepared.lowered_functions, 1, "{:?}", prepared.diagnostics);
             let MirStmt::Assign(_, MirRValue::BinaryOp(BinaryOp::Lt, left, _, result_ty)) =
@@ -2922,9 +2958,76 @@ mod tests {
         let prepared = prepare_module_for_codegen(&MirModule {
             functions: vec![mir],
             externs: vec![],
+            type_layouts: Default::default(),
         });
         assert_eq!(prepared.lowered_functions, 0);
         assert_eq!(prepared.fallback_functions, 1);
         assert!(prepared.diagnostics[0].contains("unsupported pointer type"));
+    }
+
+    #[test]
+    fn layout_allocation_and_boxing_intrinsics_stay_on_semantic_mir_path() {
+        for (callee, args, arg_types, ret_ty) in [
+            (
+                "talqor_intrinsic_struct_stack_alloc",
+                vec![
+                    MirOperand::ConstInt(1),
+                    MirOperand::ConstInt(16),
+                    MirOperand::ConstInt(8),
+                ],
+                vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                TyKind::Int64,
+            ),
+            (
+                "talqor_intrinsic_obj_alloc_fixed",
+                vec![MirOperand::ConstInt(1), MirOperand::ConstInt(16)],
+                vec![TyKind::Int64, TyKind::Int64],
+                TyKind::Int64,
+            ),
+            (
+                "talqor_intrinsic_struct_box",
+                vec![MirOperand::ConstInt(0), MirOperand::ConstInt(1)],
+                vec![TyKind::Int64, TyKind::Int64],
+                TyKind::Int64,
+            ),
+            (
+                "talqor_intrinsic_struct_unbox",
+                vec![
+                    MirOperand::ConstInt(0),
+                    MirOperand::ConstInt(0),
+                    MirOperand::ConstInt(16),
+                ],
+                vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                TyKind::Void,
+            ),
+        ] {
+            let mir = function(
+                "layout_intrinsic_fallback",
+                vec![],
+                TyKind::Int64,
+                vec![local(0, "raw", TyKind::Int64)],
+                vec![block(
+                    0,
+                    vec![MirStmt::Assign(
+                        0,
+                        MirRValue::RuntimeCall {
+                            func: callee.into(),
+                            args,
+                            arg_types,
+                            ret_ty,
+                        },
+                    )],
+                    MirTerminator::Return(MirOperand::ConstInt(0)),
+                )],
+            );
+            let prepared = prepare_module_for_codegen(&MirModule {
+                functions: vec![mir],
+                externs: vec![],
+                type_layouts: Default::default(),
+            });
+            assert_eq!(prepared.lowered_functions, 0);
+            assert_eq!(prepared.fallback_functions, 1);
+            assert!(prepared.diagnostics[0].contains(callee));
+        }
     }
 }

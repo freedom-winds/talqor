@@ -1,6 +1,7 @@
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
-use std::collections::HashSet;
 
+use crate::hir::TyKind;
 use crate::mir::{LocalId, MirFunction, MirModule, MirOperand, MirRValue, MirStmt};
 
 use super::analysis_manager::PreservedAnalyses;
@@ -22,7 +23,9 @@ impl MirPass for DeadAssignElimPass {
             let liveness = ctx
                 .analysis_manager_mut()
                 .liveness(module, function_index);
-            if eliminate_dead_assignments(&mut module.functions[function_index], &liveness) {
+            let type_layouts = &module.type_layouts;
+            let func = &mut module.functions[function_index];
+            if eliminate_dead_assignments(func, type_layouts, &liveness) {
                 ctx.analysis_manager_mut()
                     .invalidate_function(function_index, PreservedAnalyses::cfg_family());
                 changed = true;
@@ -36,9 +39,13 @@ impl MirPass for DeadAssignElimPass {
     }
 }
 
-fn eliminate_dead_assignments(func: &mut MirFunction, liveness: &Arc<LivenessInfo>) -> bool {
+fn eliminate_dead_assignments(
+    func: &mut MirFunction,
+    type_layouts: &BTreeMap<String, crate::mir::MirTypeLayout>,
+    liveness: &Arc<LivenessInfo>,
+) -> bool {
     let mut changed = false;
-    let arc_cleaned_locals = implicitly_arc_cleaned_locals(func);
+    let arc_cleaned_locals = implicitly_arc_cleaned_locals(func, type_layouts);
     let released_locals = if arc_cleaned_locals.is_empty() {
         HashSet::new()
     } else {
@@ -87,7 +94,23 @@ fn eliminate_dead_assignments(func: &mut MirFunction, liveness: &Arc<LivenessInf
     changed
 }
 
-fn implicitly_arc_cleaned_locals(func: &MirFunction) -> HashSet<LocalId> {
+fn is_non_arc_value_struct(
+    ty: &TyKind,
+    type_layouts: &BTreeMap<String, crate::mir::MirTypeLayout>,
+) -> bool {
+    matches!(
+        ty,
+        TyKind::Class(name)
+            if type_layouts
+                .get(name)
+                .is_some_and(|l| l.is_structure && !l.has_arc_or_dynamic_slots())
+    )
+}
+
+fn implicitly_arc_cleaned_locals(
+    func: &MirFunction,
+    type_layouts: &BTreeMap<String, crate::mir::MirTypeLayout>,
+) -> HashSet<LocalId> {
     if func.name == "__talqor_main" {
         return HashSet::new();
     }
@@ -95,6 +118,7 @@ fn implicitly_arc_cleaned_locals(func: &MirFunction) -> HashSet<LocalId> {
         .iter()
         .filter(|local| {
             !func.moved_locals.contains(&local.id)
+                && !is_non_arc_value_struct(&local.ty, type_layouts)
                 && crate::codegen::arc_cleanup_tag(&local.ty).is_some()
         })
         .map(|local| local.id)
@@ -137,10 +161,24 @@ fn is_safe_to_delete_when_dead(rvalue: &MirRValue) -> bool {
         | MirRValue::StringLit(_)
         | MirRValue::ImmortalStringLit(_) => true,
         MirRValue::StringBuilderAppendLiteral { .. } => false,
-        MirRValue::RuntimeCall { func, .. } => matches!(
-            classify_runtime_call(func),
-            RuntimeEffect::Pure | RuntimeEffect::ReadOnly | RuntimeEffect::AllocOnly
-        ),
+        MirRValue::RuntimeCall { func, args, .. } => {
+            if matches!(
+                func.as_str(),
+                "talqor_intrinsic_mem_load_i64" | "talqor_intrinsic_mem_load_f64"
+            ) && args.get(2) != Some(&MirOperand::ConstInt(0))
+            {
+                return false;
+            }
+            if func == "talqor_intrinsic_obj_load_ptr"
+                && args.get(3) != Some(&MirOperand::ConstInt(0))
+            {
+                return false;
+            }
+            matches!(
+                classify_runtime_call(func),
+                RuntimeEffect::Pure | RuntimeEffect::ReadOnly | RuntimeEffect::AllocOnly
+            )
+        }
         MirRValue::Call { .. }
         | MirRValue::ClosureCall { .. }
         | MirRValue::PrintInt(_)
@@ -181,6 +219,7 @@ mod tests {
                 moved_locals: HashSet::new(),
             }],
             externs: Vec::new(),
+            type_layouts: Default::default(),
         }
     }
 
@@ -426,6 +465,7 @@ mod tests {
         let node_ty = TyKind::Class("Node".to_string());
         let mut module = MirModule {
             externs: vec![],
+            type_layouts: Default::default(),
             functions: vec![MirFunction {
                 name: "loop_exit_helper".to_string(),
                 sig: MirFuncSig {
@@ -504,6 +544,7 @@ mod tests {
         let node_ty = TyKind::Class("Node".to_string());
         let mut module = MirModule {
             externs: vec![],
+            type_layouts: Default::default(),
             functions: vec![MirFunction {
                 name: "cond_reassign".to_string(),
                 sig: MirFuncSig {
@@ -619,6 +660,7 @@ mod tests {
         let node_ty = TyKind::Class("Node".to_string());
         let mut module = MirModule {
             externs: vec![],
+            type_layouts: Default::default(),
             functions: vec![
                 MirFunction {
                     name: "unused_let".to_string(),
@@ -708,5 +750,158 @@ mod tests {
             module.functions[1].blocks[0].stmts,
             vec![MirStmt::Assign(2, MirRValue::Use(MirOperand::Local(1)))]
         );
+    }
+
+    #[test]
+    fn dce_preserves_null_checked_fixed_layout_loads_and_eliminates_unchecked_loads() {
+        let locals = vec![
+            MirLocal {
+                id: 0,
+                name: "base".to_string(),
+                ty: TyKind::Int64,
+            },
+            MirLocal {
+                id: 1,
+                name: "_checked_1".to_string(),
+                ty: TyKind::Int64,
+            },
+            MirLocal {
+                id: 2,
+                name: "_checked_2".to_string(),
+                ty: TyKind::Int64,
+            },
+            MirLocal {
+                id: 3,
+                name: "_unchecked_i64".to_string(),
+                ty: TyKind::Int64,
+            },
+            MirLocal {
+                id: 4,
+                name: "_checked_f64".to_string(),
+                ty: TyKind::Float64,
+            },
+            MirLocal {
+                id: 5,
+                name: "_unchecked_f64".to_string(),
+                ty: TyKind::Float64,
+            },
+            MirLocal {
+                id: 6,
+                name: "_checked_ptr".to_string(),
+                ty: TyKind::Int64,
+            },
+            MirLocal {
+                id: 7,
+                name: "_unchecked_ptr".to_string(),
+                ty: TyKind::Int64,
+            },
+        ];
+        let mut module = single_block_module(
+            vec![
+                MirStmt::Assign(
+                    1,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_intrinsic_mem_load_i64".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(24),
+                            MirOperand::ConstInt(1),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+                MirStmt::Assign(
+                    2,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_intrinsic_mem_load_i64".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(24),
+                            MirOperand::ConstInt(2),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+                MirStmt::Assign(
+                    3,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_intrinsic_mem_load_i64".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(24),
+                            MirOperand::ConstInt(0),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+                MirStmt::Assign(
+                    4,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_intrinsic_mem_load_f64".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(32),
+                            MirOperand::ConstInt(1),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Float64,
+                    },
+                ),
+                MirStmt::Assign(
+                    5,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_intrinsic_mem_load_f64".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(32),
+                            MirOperand::ConstInt(0),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Float64,
+                    },
+                ),
+                MirStmt::Assign(
+                    6,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_intrinsic_obj_load_ptr".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(40),
+                            MirOperand::ConstInt(crate::runtime::TAG_STRING),
+                            MirOperand::ConstInt(1),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+                MirStmt::Assign(
+                    7,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_intrinsic_obj_load_ptr".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(40),
+                            MirOperand::ConstInt(crate::runtime::TAG_STRING),
+                            MirOperand::ConstInt(0),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+            ],
+            locals,
+        );
+
+        let result = DeadAssignElimPass.run(&mut module, &mut PassContext::new(OptLevel::O2));
+        assert!(result.changed);
+        let kept_dsts: Vec<LocalId> = module.functions[0].blocks[0]
+            .stmts
+            .iter()
+            .map(|MirStmt::Assign(dst, _)| *dst)
+            .collect();
+        assert_eq!(kept_dsts, vec![1, 2, 4, 6]);
     }
 }

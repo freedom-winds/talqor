@@ -20,8 +20,9 @@ impl MirPass for ScalarReplacementPass {
         }
 
         let mut changed = false;
+        let type_layouts = &module.type_layouts;
         for func in &mut module.functions {
-            changed |= scalar_replace_function(func);
+            changed |= scalar_replace_function(func, type_layouts);
         }
 
         if changed {
@@ -42,6 +43,7 @@ struct FieldValue {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AggregateKind {
     Object,
+    FixedLayout,
     Tuple,
     Closure,
 }
@@ -52,9 +54,13 @@ struct AggregateCandidate {
     kind: AggregateKind,
     size: Option<i64>,
     function: Option<MirOperand>,
+    is_obj_alloc_fixed: bool,
 }
 
-fn scalar_replace_function(func: &mut MirFunction) -> bool {
+fn scalar_replace_function(
+    func: &mut MirFunction,
+    type_layouts: &BTreeMap<String, crate::mir::MirTypeLayout>,
+) -> bool {
     let escape = analyze_escape_v2(func);
     if escape.pointer_locals.is_empty() {
         return false;
@@ -62,7 +68,7 @@ fn scalar_replace_function(func: &mut MirFunction) -> bool {
 
     let mut changed = false;
     for block_idx in 0..func.blocks.len() {
-        let candidates = block_candidates(func, block_idx as u32, &escape);
+        let candidates = block_candidates(func, block_idx as u32, &escape, type_layouts);
         if candidates.is_empty() {
             continue;
         }
@@ -76,16 +82,21 @@ fn block_candidates(
     func: &MirFunction,
     block_id: u32,
     escape: &super::escape_v2::EscapeAnalysis,
+    type_layouts: &BTreeMap<String, crate::mir::MirTypeLayout>,
 ) -> BTreeMap<LocalId, AggregateCandidate> {
     let mut candidates = BTreeMap::new();
     let block = &func.blocks[block_id as usize];
 
     for (alloc_stmt_idx, stmt) in block.stmts.iter().enumerate() {
         let MirStmt::Assign(dst, rvalue) = stmt;
-        let Some((kind, size, function)) = aggregate_allocation(rvalue) else {
+        let Some((kind, size, function, is_obj_alloc_fixed)) = aggregate_allocation(rvalue) else {
             continue;
         };
         if (*dst as usize) < func.sig.params.len() || assignment_count(func, *dst) != 1 {
+            continue;
+        }
+        if kind == AggregateKind::FixedLayout && layout_blocks_fixed_sroa(func, *dst, type_layouts)
+        {
             continue;
         }
         if kind == AggregateKind::Closure
@@ -103,6 +114,7 @@ fn block_candidates(
             kind,
             size,
             function,
+            is_obj_alloc_fixed,
         };
         if all_uses_are_block_local_and_supported(func, block_id, alloc_stmt_idx, *dst, kind)
             && candidate_has_replayable_fields(func, block_id, alloc_stmt_idx, &candidate)
@@ -122,25 +134,51 @@ fn assignment_count(func: &MirFunction, needle: LocalId) -> usize {
         .count()
 }
 
+fn layout_blocks_fixed_sroa(
+    func: &MirFunction,
+    dst: LocalId,
+    type_layouts: &BTreeMap<String, crate::mir::MirTypeLayout>,
+) -> bool {
+    let Some(local) = func.locals.get(dst as usize) else {
+        return true;
+    };
+    match &local.ty {
+        TyKind::Class(name) => type_layouts
+            .get(name)
+            .is_some_and(|layout| layout.has_arc_or_dynamic_slots()),
+        TyKind::Object => false,
+        _ => true,
+    }
+}
+
 fn aggregate_allocation(
     rvalue: &MirRValue,
-) -> Option<(AggregateKind, Option<i64>, Option<MirOperand>)> {
+) -> Option<(AggregateKind, Option<i64>, Option<MirOperand>, bool)> {
     let MirRValue::RuntimeCall { func, args, .. } = rvalue else {
         return None;
     };
     match func.as_str() {
         "talqor_obj_new" | "talqor_struct_new" => {
             let size = args.get(1).and_then(const_int_operand);
-            Some((AggregateKind::Object, size, None))
+            Some((AggregateKind::Object, size, None, false))
+        }
+        "talqor_intrinsic_obj_alloc_fixed" if args.len() == 2 => {
+            let size = args.get(1).and_then(const_int_operand);
+            Some((AggregateKind::FixedLayout, size, None, true))
+        }
+        "talqor_intrinsic_struct_stack_alloc" if args.len() == 3 => {
+            let size = args.get(2).and_then(const_int_operand);
+            Some((AggregateKind::FixedLayout, size, None, false))
         }
         "talqor_tuple_new" => {
             let size = args.first().and_then(const_int_operand);
-            Some((AggregateKind::Tuple, size, None))
+            Some((AggregateKind::Tuple, size, None, false))
         }
         "talqor_closure_new" => Some((
             AggregateKind::Closure,
             args.get(1).and_then(const_int_operand),
             args.first().cloned(),
+            false,
         )),
         _ => None,
     }
@@ -207,6 +245,13 @@ fn supported_aggregate_use(rvalue: &MirRValue, candidate: LocalId, kind: Aggrega
                 | "talqor_obj_get"
                 | "talqor_obj_get_f64"
         ),
+        AggregateKind::FixedLayout => matches!(
+            func.as_str(),
+            "talqor_intrinsic_mem_store_i64"
+                | "talqor_intrinsic_mem_store_f64"
+                | "talqor_intrinsic_mem_load_i64"
+                | "talqor_intrinsic_mem_load_f64"
+        ),
         AggregateKind::Tuple => matches!(
             func.as_str(),
             "talqor_tuple_set"
@@ -262,6 +307,12 @@ fn scalar_replace_block(
     let mut changed = false;
     let mut active_candidates = candidates.clone();
     let mut fields = BTreeMap::<(LocalId, i64), FieldValue>::new();
+    let mut def_counts = BTreeMap::<LocalId, usize>::new();
+    for block in &func.blocks {
+        for MirStmt::Assign(dst, _) in &block.stmts {
+            *def_counts.entry(*dst).or_insert(0) += 1;
+        }
+    }
     let mut new_stmts = Vec::with_capacity(func.blocks[block_idx].stmts.len());
     let old_stmts = std::mem::take(&mut func.blocks[block_idx].stmts);
 
@@ -282,11 +333,22 @@ fn scalar_replace_block(
                         }
                     }
                 }
+                if candidate.is_obj_alloc_fixed {
+                    func.moved_locals.insert(candidate.root);
+                }
                 changed = true;
                 continue;
             }
         }
-        if is_candidate_pointer_alias(func, *dst, rvalue, &active_candidates) {
+        if let Some(alias_candidate) =
+            matched_candidate_pointer_alias(func, &old_stmts, *dst, rvalue, &active_candidates)
+        {
+            if alias_candidate.is_obj_alloc_fixed
+                && (*dst as usize) >= func.sig.params.len()
+                && def_counts.get(dst).copied().unwrap_or(0) == 1
+            {
+                func.moved_locals.insert(*dst);
+            }
             changed = true;
             continue;
         }
@@ -370,6 +432,10 @@ fn store_data_local_needing_snapshot(
     let candidate = candidates.get(root)?;
     let data_arg = match (candidate.kind, callee.as_str()) {
         (AggregateKind::Object, "talqor_obj_set" | "talqor_obj_set_f64") => args.get(2)?,
+        (
+            AggregateKind::FixedLayout,
+            "talqor_intrinsic_mem_store_i64" | "talqor_intrinsic_mem_store_f64",
+        ) => args.get(2)?,
         (AggregateKind::Tuple, "talqor_tuple_set") => args.get(3)?,
         (AggregateKind::Tuple, "talqor_tuple_set_f64") => args.get(2)?,
         (AggregateKind::Closure, "talqor_closure_set_env") => args.get(2)?,
@@ -461,6 +527,81 @@ fn rewrite_or_record_aggregate_call(
         (AggregateKind::Object, "talqor_obj_get_f64") => {
             let idx = idx?;
             let field = fields.get(&(candidate.root, idx))?;
+            if field.ty != TyKind::Float64 {
+                return None;
+            }
+            Some((
+                candidate.root,
+                Some(coerce_sroa_read_rvalue(func, &field.data, dst_ty)?),
+            ))
+        }
+        (AggregateKind::FixedLayout, "talqor_intrinsic_mem_store_i64") => {
+            if args.len() != 4 || args.get(3).and_then(const_int_operand).is_none() {
+                return None;
+            }
+            let off = idx.filter(|off| *off >= 0)?;
+            if has_overlapping_fixed_offset(fields, candidate.root, off) {
+                return None;
+            }
+            let raw_data = args.get(2)?;
+            let field_ty = operand_ty(func, raw_data)?;
+            if !matches!(field_ty, TyKind::Int64 | TyKind::Bool) {
+                return None;
+            }
+            let data = snapshotted_data.unwrap_or_else(|| raw_data.clone());
+            fields.insert(
+                (candidate.root, off),
+                FieldValue {
+                    data,
+                    ty: field_ty,
+                    tag: None,
+                },
+            );
+            Some((candidate.root, None))
+        }
+        (AggregateKind::FixedLayout, "talqor_intrinsic_mem_store_f64") => {
+            if args.len() != 4 || args.get(3).and_then(const_int_operand).is_none() {
+                return None;
+            }
+            let off = idx.filter(|off| *off >= 0)?;
+            if has_overlapping_fixed_offset(fields, candidate.root, off) {
+                return None;
+            }
+            let raw_data = args.get(2)?;
+            if !operand_has_ty(func, raw_data, &TyKind::Float64) {
+                return None;
+            }
+            let data = snapshotted_data.unwrap_or_else(|| raw_data.clone());
+            fields.insert(
+                (candidate.root, off),
+                FieldValue {
+                    data,
+                    ty: TyKind::Float64,
+                    tag: Some(crate::runtime::TAG_FLOAT),
+                },
+            );
+            Some((candidate.root, None))
+        }
+        (AggregateKind::FixedLayout, "talqor_intrinsic_mem_load_i64") => {
+            if args.len() != 3 || args.get(2).and_then(const_int_operand).is_none() {
+                return None;
+            }
+            let off = idx.filter(|off| *off >= 0)?;
+            let field = fields.get(&(candidate.root, off))?;
+            if field.ty == TyKind::Float64 {
+                return None;
+            }
+            Some((
+                candidate.root,
+                Some(coerce_sroa_read_rvalue(func, &field.data, dst_ty)?),
+            ))
+        }
+        (AggregateKind::FixedLayout, "talqor_intrinsic_mem_load_f64") => {
+            if args.len() != 3 || args.get(2).and_then(const_int_operand).is_none() {
+                return None;
+            }
+            let off = idx.filter(|off| *off >= 0)?;
+            let field = fields.get(&(candidate.root, off))?;
             if field.ty != TyKind::Float64 {
                 return None;
             }
@@ -590,6 +731,16 @@ fn rewrite_or_record_aggregate_call(
     }
 }
 
+fn has_overlapping_fixed_offset(
+    fields: &BTreeMap<(LocalId, i64), FieldValue>,
+    root: LocalId,
+    off: i64,
+) -> bool {
+    fields
+        .keys()
+        .any(|&(r, prev_off)| r == root && prev_off != off && prev_off.abs_diff(off) < 8)
+}
+
 fn coerce_sroa_read_rvalue(
     func: &MirFunction,
     operand: &MirOperand,
@@ -649,15 +800,22 @@ fn is_dead_pointer_alias(
     is_alias_of_candidate(func, dst, rvalue, candidate) && !local_used(func, dst)
 }
 
-fn is_candidate_pointer_alias(
+fn matched_candidate_pointer_alias<'a>(
     func: &MirFunction,
+    block_stmts: &[MirStmt],
     dst: LocalId,
     rvalue: &MirRValue,
-    candidates: &BTreeMap<LocalId, AggregateCandidate>,
-) -> bool {
-    candidates.keys().any(|candidate| {
-        is_alias_of_candidate(func, dst, rvalue, *candidate) && !local_used(func, dst)
-    })
+    candidates: &'a BTreeMap<LocalId, AggregateCandidate>,
+) -> Option<&'a AggregateCandidate> {
+    let used_in_current_block = block_stmts
+        .iter()
+        .any(|MirStmt::Assign(_, rv)| rvalue_uses_local(rv, dst));
+    if used_in_current_block || local_used(func, dst) {
+        return None;
+    }
+    candidates
+        .values()
+        .find(|candidate| is_alias_of_candidate(func, dst, rvalue, candidate.root))
 }
 
 fn is_alias_of_candidate(
@@ -734,6 +892,7 @@ mod tests {
                 moved_locals: HashSet::new(),
             }],
             externs: vec![],
+            type_layouts: Default::default(),
         }
     }
 
@@ -1263,6 +1422,7 @@ print(tuple_bool_read(true, true));
                 moved_locals: HashSet::new(),
             }],
             externs: vec![],
+            type_layouts: Default::default(),
         };
 
         assert!(
@@ -1348,6 +1508,298 @@ print(tuple_bool_read(true, true));
         assert_eq!(
             module.functions[0].blocks[0].stmts,
             vec![MirStmt::Assign(3, MirRValue::Use(MirOperand::Local(2)))]
+        );
+    }
+
+    #[test]
+    fn scalar_replaces_fixed_layout_object_and_stack_struct_allocations() {
+        let class_ty = TyKind::Class("Vec2".to_string());
+        for (alloc_callee, alloc_args, alloc_arg_types, base_off) in [
+            (
+                "talqor_intrinsic_obj_alloc_fixed",
+                vec![MirOperand::ConstInt(1), MirOperand::ConstInt(16)],
+                vec![TyKind::Int64, TyKind::Int64],
+                16i64,
+            ),
+            (
+                "talqor_intrinsic_struct_stack_alloc",
+                vec![
+                    MirOperand::ConstInt(1),
+                    MirOperand::ConstInt(7),
+                    MirOperand::ConstInt(16),
+                ],
+                vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                0i64,
+            ),
+        ] {
+            let locals = vec![
+                MirLocal {
+                    id: 0,
+                    name: "agg".to_string(),
+                    ty: class_ty.clone(),
+                },
+                MirLocal {
+                    id: 1,
+                    name: "dummy".to_string(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 2,
+                    name: "src_i64".to_string(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 3,
+                    name: "out_i64".to_string(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 4,
+                    name: "src_f64".to_string(),
+                    ty: TyKind::Float64,
+                },
+                MirLocal {
+                    id: 5,
+                    name: "out_f64".to_string(),
+                    ty: TyKind::Float64,
+                },
+            ];
+            let mut mod_under_test = module(
+                vec![
+                    MirStmt::Assign(
+                        0,
+                        MirRValue::RuntimeCall {
+                            func: alloc_callee.to_string(),
+                            args: alloc_args,
+                            arg_types: alloc_arg_types,
+                            ret_ty: TyKind::Int64,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        1,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_intrinsic_mem_store_i64".to_string(),
+                            args: vec![
+                                MirOperand::Local(0),
+                                MirOperand::ConstInt(base_off),
+                                MirOperand::Local(2),
+                                MirOperand::ConstInt(0),
+                            ],
+                            arg_types: vec![
+                                TyKind::Int64,
+                                TyKind::Int64,
+                                TyKind::Int64,
+                                TyKind::Int64,
+                            ],
+                            ret_ty: TyKind::Void,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        1,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_intrinsic_mem_store_f64".to_string(),
+                            args: vec![
+                                MirOperand::Local(0),
+                                MirOperand::ConstInt(base_off + 8),
+                                MirOperand::Local(4),
+                                MirOperand::ConstInt(0),
+                            ],
+                            arg_types: vec![
+                                TyKind::Int64,
+                                TyKind::Int64,
+                                TyKind::Float64,
+                                TyKind::Int64,
+                            ],
+                            ret_ty: TyKind::Void,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        3,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_intrinsic_mem_load_i64".to_string(),
+                            args: vec![
+                                MirOperand::Local(0),
+                                MirOperand::ConstInt(base_off),
+                                MirOperand::ConstInt(0),
+                            ],
+                            arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        5,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_intrinsic_mem_load_f64".to_string(),
+                            args: vec![
+                                MirOperand::Local(0),
+                                MirOperand::ConstInt(base_off + 8),
+                                MirOperand::ConstInt(0),
+                            ],
+                            arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                            ret_ty: TyKind::Float64,
+                        },
+                    ),
+                ],
+                locals,
+            );
+
+            assert!(
+                ScalarReplacementPass
+                    .run(&mut mod_under_test, &mut PassContext::new(OptLevel::O2))
+                    .changed
+            );
+            crate::mir::opt::verify_module(&mod_under_test).expect("fixed-layout SROA must verify");
+            assert_eq!(
+                mod_under_test.functions[0].blocks[0].stmts,
+                vec![
+                    MirStmt::Assign(3, MirRValue::Use(MirOperand::Local(2))),
+                    MirStmt::Assign(5, MirRValue::Use(MirOperand::Local(4))),
+                ]
+            );
+            if alloc_callee == "talqor_intrinsic_obj_alloc_fixed" {
+                assert!(
+                    mod_under_test.functions[0].moved_locals.contains(&0),
+                    "eliminated ObjAllocFixed root local must be marked moved"
+                );
+            }
+        }
+
+        let stack_alloc_rv = MirRValue::RuntimeCall {
+            func: "talqor_intrinsic_struct_stack_alloc".to_string(),
+            args: vec![
+                MirOperand::ConstInt(0),
+                MirOperand::ConstInt(42),
+                MirOperand::ConstInt(24),
+            ],
+            arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+            ret_ty: TyKind::Int64,
+        };
+        assert_eq!(
+            aggregate_allocation(&stack_alloc_rv).and_then(|(_, size, _, _)| size),
+            Some(24),
+            "struct_stack_alloc size must read args[2] (byte_size), not args[1] (type_id)"
+        );
+
+        let mut alias_mod = module(
+            vec![
+                MirStmt::Assign(
+                    0,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_intrinsic_obj_alloc_fixed".to_string(),
+                        args: vec![MirOperand::ConstInt(1), MirOperand::ConstInt(2)],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+                MirStmt::Assign(1, MirRValue::Use(MirOperand::Local(0))),
+                MirStmt::Assign(
+                    2,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_intrinsic_mem_store_i64".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(24),
+                            MirOperand::ConstInt(99),
+                            MirOperand::ConstInt(0),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Void,
+                    },
+                ),
+                MirStmt::Assign(
+                    3,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_intrinsic_mem_load_i64".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(24),
+                            MirOperand::ConstInt(0),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+            ],
+            vec![
+                MirLocal {
+                    id: 0,
+                    name: "_t0".to_string(),
+                    ty: class_ty.clone(),
+                },
+                MirLocal {
+                    id: 1,
+                    name: "alias_obj".to_string(),
+                    ty: class_ty,
+                },
+                MirLocal {
+                    id: 2,
+                    name: "dummy".to_string(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 3,
+                    name: "out".to_string(),
+                    ty: TyKind::Int64,
+                },
+            ],
+        );
+        assert!(
+            ScalarReplacementPass
+                .run(&mut alias_mod, &mut PassContext::new(OptLevel::O2))
+                .changed
+        );
+        assert!(alias_mod.functions[0].moved_locals.contains(&0));
+        assert!(alias_mod.functions[0].moved_locals.contains(&1));
+    }
+
+    #[test]
+    fn value_struct_copy_prop_dce_and_sroa_fold_pure_scalar_struct_at_o2() {
+        let src = r#"
+struct Pair {
+    x: int
+    y: int
+}
+
+fn sum_pair() -> int {
+    let dead_pair = Pair(99, 100)
+    let p = Pair(10, 32)
+    return p.x + p.y
+}
+
+print(sum_pair())
+"#;
+        let (program, diag) = crate::parser::parse(src);
+        assert!(
+            !diag.has_errors(),
+            "parse errors: {}",
+            diag.format(src, "<test>")
+        );
+        let hir = crate::hir::HirLowering::new_with_module_resolution_context(
+            crate::hir::ModuleResolutionContext::new(None),
+        )
+        .lower(&program)
+        .unwrap_or_else(|d| panic!("HIR errors: {}", d.format(src, "<test>")));
+        let mut mir = crate::mir::MirBuilder::lower_module(&hir);
+
+        crate::mir::opt::optimize_module(
+            &mut mir,
+            crate::mir::opt::OptimizeOptions::new(OptLevel::O2),
+        )
+        .expect("O2 optimization of pure-scalar struct must succeed");
+
+        let sum_fn = mir
+            .functions
+            .iter()
+            .find(|f| f.name == "sum_pair")
+            .expect("missing sum_pair");
+        assert!(
+            sum_fn.blocks[0].stmts.is_empty(),
+            "expected all pure-scalar struct allocations/loads/stores in sum_pair to be eliminated, got {:?}",
+            sum_fn.blocks[0].stmts
+        );
+        assert_eq!(
+            sum_fn.blocks[0].terminator,
+            Some(MirTerminator::Return(MirOperand::ConstInt(42)))
         );
     }
 }

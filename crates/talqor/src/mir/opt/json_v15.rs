@@ -603,6 +603,7 @@ mod tests {
                 moved_locals: HashSet::new(),
             }],
             externs: Vec::new(),
+            type_layouts: Default::default(),
         }
     }
 
@@ -861,6 +862,7 @@ mod tests {
                 moved_locals: HashSet::new(),
             }],
             externs: Vec::new(),
+            type_layouts: Default::default(),
         };
         let _ = JsonLiteralSpecializationPass.run(&mut nondom, &mut ctx);
         // Block 2's `talqor_len` is NOT dominated by Block 1's `text_def_key`,

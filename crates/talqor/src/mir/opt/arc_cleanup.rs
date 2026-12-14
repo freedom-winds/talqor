@@ -236,6 +236,18 @@ fn rvalue_parameter_use_is_borrowed(rvalue: &MirRValue, parameter: LocalId) -> b
             if !args.iter().any(uses) {
                 return true;
             }
+            // Soundness invariant (ADR 0011): mutating-method receiver borrow elision
+            // relies on the caller holding an independent `+1` strong reference to the
+            // receiver across the call, so releasing an overwritten pointer slot inside
+            // `obj_store_ptr` cannot drop the receiver's refcount to zero mid-method.
+            if matches!(
+                func.as_str(),
+                "talqor_intrinsic_mem_store_i64"
+                    | "talqor_intrinsic_mem_store_f64"
+                    | "talqor_intrinsic_obj_store_ptr"
+            ) {
+                return args.first().is_some_and(uses) && !args[1..].iter().any(uses);
+            }
             matches!(
                 classify_runtime_call(func),
                 RuntimeEffect::Pure | RuntimeEffect::ReadOnly
@@ -528,6 +540,7 @@ mod tests {
                 moved_locals: HashSet::new(),
             }],
             externs: vec![],
+            type_layouts: Default::default(),
         }
     }
 
@@ -650,6 +663,7 @@ mod tests {
                 moved_locals: HashSet::new(),
             }],
             externs: vec![],
+            type_layouts: Default::default(),
         };
 
         let mut ctx = PassContext::new(OptLevel::O2);
@@ -737,6 +751,7 @@ mod tests {
                 moved_locals: HashSet::new(),
             }],
             externs: vec![],
+            type_layouts: Default::default(),
         };
 
         let mut ctx = PassContext::new(OptLevel::O2);
@@ -834,6 +849,7 @@ mod tests {
                 moved_locals: HashSet::new(),
             }],
             externs: vec![],
+            type_layouts: Default::default(),
         };
 
         let mut ctx = PassContext::new(OptLevel::O2);
@@ -1130,5 +1146,138 @@ mod tests {
         assert!(ArcCleanupPass.run(&mut module, &mut ctx).changed);
         assert!(module.functions[0].moved_locals.contains(&0));
         assert!(!module.functions[0].moved_locals.contains(&1));
+    }
+
+    #[test]
+    fn arc_cleanup_elides_mutating_method_receiver_retain_without_eliding_stored_param() {
+        let node_ty = TyKind::Class("Node".to_string());
+        let locals = vec![
+            MirLocal {
+                id: 0,
+                name: "self".to_string(),
+                ty: node_ty.clone(),
+            },
+            MirLocal {
+                id: 1,
+                name: "child".to_string(),
+                ty: node_ty.clone(),
+            },
+            MirLocal {
+                id: 2,
+                name: "x".to_string(),
+                ty: TyKind::Int64,
+            },
+            MirLocal {
+                id: 3,
+                name: "dummy".to_string(),
+                ty: TyKind::Int64,
+            },
+        ];
+        let mut module = single_block_module(
+            vec![
+                MirStmt::Assign(
+                    3,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_arc_retain".to_string(),
+                        args: vec![
+                            MirOperand::ConstInt(runtime::TAG_OBJECT),
+                            MirOperand::Local(0),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Void,
+                    },
+                ),
+                MirStmt::Assign(
+                    3,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_arc_retain".to_string(),
+                        args: vec![
+                            MirOperand::ConstInt(runtime::TAG_OBJECT),
+                            MirOperand::Local(1),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Void,
+                    },
+                ),
+                MirStmt::Assign(
+                    2,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_intrinsic_mem_load_i64".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(16),
+                            MirOperand::ConstInt(0),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+                MirStmt::Assign(
+                    3,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_intrinsic_mem_store_i64".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(16),
+                            MirOperand::Local(2),
+                            MirOperand::ConstInt(0),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Void,
+                    },
+                ),
+                MirStmt::Assign(
+                    3,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_intrinsic_mem_store_f64".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(24),
+                            MirOperand::ConstFloat(3.5),
+                            MirOperand::ConstInt(0),
+                        ],
+                        arg_types: vec![
+                            TyKind::Int64,
+                            TyKind::Int64,
+                            TyKind::Float64,
+                            TyKind::Int64,
+                        ],
+                        ret_ty: TyKind::Void,
+                    },
+                ),
+                MirStmt::Assign(
+                    3,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_intrinsic_obj_store_ptr".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(32),
+                            MirOperand::ConstInt(40),
+                            MirOperand::Local(1),
+                            MirOperand::ConstInt(runtime::TAG_OBJECT),
+                            MirOperand::ConstInt(0),
+                        ],
+                        arg_types: vec![
+                            TyKind::Int64,
+                            TyKind::Int64,
+                            TyKind::Int64,
+                            TyKind::Int64,
+                            TyKind::Int64,
+                            TyKind::Int64,
+                        ],
+                        ret_ty: TyKind::Void,
+                    },
+                ),
+            ],
+            locals,
+        );
+        module.functions[0].sig.params = vec![node_ty.clone(), node_ty];
+
+        let mut ctx = PassContext::new(OptLevel::O2);
+        assert!(ArcCleanupPass.run(&mut module, &mut ctx).changed);
+        assert!(module.functions[0].moved_locals.contains(&0));
+        assert!(!module.functions[0].moved_locals.contains(&1));
+        assert_eq!(module.functions[0].blocks[0].stmts.len(), 5);
+        verify_module(&module).expect("mutating receiver ARC cleanup MIR must verify");
     }
 }

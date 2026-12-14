@@ -2556,6 +2556,7 @@ mod tests {
     fn list_range_push_module() -> MirModule {
         MirModule {
             externs: vec![],
+            type_layouts: Default::default(),
             functions: vec![MirFunction {
                 name: "list_push".to_string(),
                 sig: MirFuncSig {

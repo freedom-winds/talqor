@@ -1,6 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::ast::{BinaryOp, UnaryOp};
+use crate::hir::TyKind;
 use crate::mir::{LocalId, MirFunction, MirModule, MirOperand, MirRValue, MirStmt, MirTerminator};
 
 use super::effect::try_fold_pure_runtime_call;
@@ -16,8 +17,9 @@ impl MirPass for LocalConstCopyPropPass {
 
     fn run(&self, module: &mut MirModule, _ctx: &mut PassContext) -> PassResult {
         let mut changed = false;
+        let type_layouts = &module.type_layouts;
         for func in &mut module.functions {
-            changed |= propagate_function(func);
+            changed |= propagate_function(func, type_layouts);
         }
         if changed {
             PassResult::changed()
@@ -37,9 +39,33 @@ enum KnownValue {
 
 type ValueEnv = HashMap<LocalId, KnownValue>;
 
-fn propagate_function(func: &mut MirFunction) -> bool {
+fn is_non_arc_value_struct(
+    ty: &TyKind,
+    type_layouts: &BTreeMap<String, crate::mir::MirTypeLayout>,
+) -> bool {
+    matches!(
+        ty,
+        TyKind::Class(name)
+            if type_layouts
+                .get(name)
+                .is_some_and(|l| l.is_structure && !l.has_arc_or_dynamic_slots())
+    )
+}
+
+fn propagate_function(
+    func: &mut MirFunction,
+    type_layouts: &BTreeMap<String, crate::mir::MirTypeLayout>,
+) -> bool {
     let mut changed = false;
-    let locals = &func.locals;
+    let arc_managed_locals: HashSet<LocalId> = func
+        .locals
+        .iter()
+        .filter(|local| {
+            !is_non_arc_value_struct(&local.ty, type_layouts)
+                && crate::codegen::arc_cleanup_tag(&local.ty).is_some()
+        })
+        .map(|local| local.id)
+        .collect();
     let moved_locals = &func.moved_locals;
 
     for block in &mut func.blocks {
@@ -55,7 +81,13 @@ fn propagate_function(func: &mut MirFunction) -> bool {
                     }
 
                     kill_local_and_dependents(&mut env, *dst);
-                    record_known_value(&mut env, *dst, &rewritten, locals, moved_locals);
+                    record_known_value(
+                        &mut env,
+                        *dst,
+                        &rewritten,
+                        &arc_managed_locals,
+                        moved_locals,
+                    );
                 }
             }
         }
@@ -240,7 +272,7 @@ fn record_known_value(
     env: &mut ValueEnv,
     dst: LocalId,
     rvalue: &MirRValue,
-    locals: &[crate::mir::MirLocal],
+    arc_managed_locals: &HashSet<LocalId>,
     moved_locals: &HashSet<LocalId>,
 ) {
     let value = match rvalue {
@@ -248,12 +280,8 @@ fn record_known_value(
         MirRValue::Use(MirOperand::ConstFloat(value)) => Some(KnownValue::ConstFloat(*value)),
         MirRValue::Use(MirOperand::ConstBool(value)) => Some(KnownValue::ConstBool(*value)),
         MirRValue::Use(MirOperand::Local(src)) if *src != dst => {
-            let involves_arc_ptr = locals
-                .get(dst as usize)
-                .is_some_and(|l| crate::codegen::arc_cleanup_tag(&l.ty).is_some())
-                || locals
-                    .get(*src as usize)
-                    .is_some_and(|l| crate::codegen::arc_cleanup_tag(&l.ty).is_some());
+            let involves_arc_ptr =
+                arc_managed_locals.contains(&dst) || arc_managed_locals.contains(src);
             if involves_arc_ptr && moved_locals.contains(src) != moved_locals.contains(&dst) {
                 None
             } else {
@@ -505,6 +533,7 @@ mod tests {
                 moved_locals: std::collections::HashSet::new(),
             }],
             externs: vec![],
+            type_layouts: Default::default(),
         };
 
         optimize_module(&mut module, OptimizeOptions::new(OptLevel::O1))
@@ -582,6 +611,7 @@ mod tests {
                 moved_locals: std::collections::HashSet::new(),
             }],
             externs: vec![],
+            type_layouts: Default::default(),
         };
 
         let mut ctx = PassContext::new(OptLevel::O1);

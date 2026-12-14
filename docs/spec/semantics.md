@@ -2,7 +2,7 @@
 
 ## 0. Purpose of This Document
 
-This document supplements two categories of normative semantics for Talqor v1 (through v1.8 "AI-Better", ADR 0012):
+This document supplements two categories of normative semantics for Talqor v1 (through v1.8 "AI-Better", ADR 0012 and ADR 0013):
 
 1. Semantics that are not suitable for detailed expansion in the grammar document (`docs/spec/grammar.md`), including evaluation order, ownership, type inference, and static HIR type checking;
 2. Low-level runtime, memory, and ABI invariants that must remain frozen across minor releases.
@@ -102,17 +102,17 @@ If this were changed in the future to “recompute on every call,” it would af
 
 ## 4.1 `class` (`def class`)
 
-- reference semantics
-- ARC-managed heap object by default (ADR 0011)
-- low-cost handle copying
-- suitable for behavior encapsulation and shared mutable state
+- reference semantics backed by a single contiguous fixed-offset ARC heap allocation (`24`-byte header + inline field slots described by static `TalqorTypeMeta`, ADR 0011 and ADR 0013)
+- low-cost handle copying: `let b = a`, `b = a`, argument passing, and function return copy the reference handle and retain/transfer ARC ownership, so field mutations through `b` are observable through `a`
+- cycle-safe ARC ownership via `weak` nullable references (`weak parent: Node?`, which read back as `Node?` and yield `none` once the target's strong count drops to `0`) backed up by lightweight runtime cycle reclamation for unreachable reference cycles
+- suitable for behavior encapsulation, recursive graphs/trees, and shared mutable state
 
 ## 4.2 `struct` (`def structure`)
 
-- value semantics
-- suitable for small numeric structures and data aggregation
-- can be inlined / scalar-replaced (SROA)
-- suitable for FFI layout mapping
+- true value semantics backed by a headerless fixed-offset slot layout stored inline in function stack slots, inline inside enclosing `class` / `struct` fields, and inline inside homogeneous `list[Struct]` buffers (ADR 0013)
+- independent copy isolation: `let b = a`, `b = a`, and `[s; n]` copy all field slots into independent storage (retaining incoming and releasing overwritten inner ARC pointer fields per ADR 0011), so mutating `b.field` never mutates `a.field`
+- boundary preservation: crossing type-erased or heap-escaping boundaries (`Any`, nullable `Struct?`, untyped `list` / `Dataset.list`, `tuple`, `dict`, heap-promoted closure captures, or `async` suspension spills) automatically boxes and unboxes independent value copies
+- suitable for small numeric structures, data aggregation, scalar replacement (`SROA` / `Mem2Reg`), and FFI layout mapping
 
 ## 4.3 Shared Ergonomics, Distinct Runtime Semantics
 
@@ -126,6 +126,21 @@ Despite sharing surface declaration ergonomics, `class` and `struct` must never 
 - MIR being unable to distinguish value/move operations from reference-handle operations
 
 Therefore, v1 permanently distinguishes reference-type `class` from value-type `struct`.
+
+## 4.4 Parameter Passing, Method `self` Receiver, and Return Semantics
+
+1. **Non-`self` `struct` parameters (`fn step(v: Vec3)`)**: strictly **pass-by-value**. The callee receives an independent value copy of `v` (retaining any inner ARC pointer fields on entry and releasing them on exit per ADR 0011). Mutating `v.x` inside `step` never mutates the caller's argument variable, even if the caller passes the same variable to multiple parameters. By contrast, passing a `class` argument passes a reference handle to the shared heap instance.
+2. **Method receiver `self` (`_init` and non-static methods)**: inside a `struct`'s `_init` constructor and non-static methods, `self` binds as a direct borrowed pointer to the receiver's storage (local stack slot, enclosing `class` / `struct` field offset, or addressable `list[Struct]` element slot), allowing `_init` to initialize fields in place and mutating methods (`self.x += dx`) to modify the receiver in place without heap allocation.
+3. **Returning a `struct` (`fn add(a: Vec3, b: Vec3) -> Vec3`)**: writes the returned value directly into caller-allocated stack storage (`sret`), transferring ownership of any inner ARC pointer fields to the caller with zero heap allocation and zero dangling-stack-pointer risk.
+
+## 4.5 Equality Semantics (`==` and `!=`)
+
+1. **`class` reference identity**: for nominal `class` types (`C` and nullable `C?`), `a == b` and `a != b` test **pointer reference identity**—whether `a` and `b` address the exact same heap allocation (or are both `none`). Comparing two statically unrelated nominal `class` types is a compile-time error.
+2. **`struct` structural value equality**: for nominal `struct` types (`S` and nullable `S?`), `a == b` and `a != b` test **field-wise structural value equality** recursively across all declared fields in declaration order (`int`, `bool`, and unit `enum` value equality; IEEE-754 `float` equality where `-0.0 == +0.0` is `true` and `NaN == NaN` is `false`; `str` UTF-8 byte-content equality; nested `struct` structural equality; inner `class` field reference identity; and `T?` nullability plus payload equality). Comparing two distinct nominal `struct` types is a compile-time error.
+
+## 4.6 Prohibition of Infinite-Size Recursive Value Structs
+
+A `struct` may embed another `struct` directly by value (flattening its slots contiguously in place) if and only if the direct value-containment graph across all `struct` declarations is acyclic. Any direct value self-recursion (`struct Node { next: Node }`) or mutual value recursion (`struct A { b: B }` and `struct B { a: A }`) without indirection has infinite static size and is rejected at compile time during HIR checking with an exact source `Span` diagnostic. Recursive data types must break infinite size via indirection (`Node?`, `list[Node]`, or reference-type `class`).
 
 ---
 
@@ -371,14 +386,14 @@ The key frozen semantic invariants of Talqor v1 (through v1.8) are:
 
 1. Boolean type is `bool` (`Const.bool`); Boolean operations are `&& || !` (`and or not`) with no implicit integer truthiness
 2. Bitwise operations are `& | ^^ ~ << >>` on integer types only
-3. `class` (`def class`) = fixed-layout ARC reference type; `struct` (`def structure`) = fixed-layout value type
+3. `class` (`def class`) = fixed-offset ARC reference type (aliasing handle copies, pointer-identity `==`/`!=`, cycle-safe via `weak` nullable references and runtime cycle reclamation); `struct` (`def structure`) = headerless stack-inline true value type (independent slot-copying assignment, pass-by-value non-`self` parameters, in-place borrowed `self` receiver, caller-slot `sret` return, field-wise structural `==`/`!=`, and compile-time rejection of unindirected recursive value structs)
 4. `_init` is the sole formal constructor name, invoked by both `Type(args)` and `new Type(args)`
 5. Explicit `{ ... }` blocks and explicit `self.<member>` access for instance fields/methods are mandatory
 6. `T?` is the statically enforced nullable type notation; bare `none` is `Const.none`
 7. Compound assignments (`+=`, `-=`, `*=`, `/=`, `%=`, `<<=`, `>>=`) evaluate lvalue receivers and indices at most once
-8. `[val; n]` evaluates `val` and `n` once and retains an owned ARC reference per slot for pointer elements
+8. `[val; n]` evaluates `val` and `n` once, copying independent values per slot for scalars and value `struct`s and retaining an owned ARC reference per slot for pointer elements; homogeneous `list[T]` uses an unboxed contiguous buffer distinct from dynamic `list` (`list[any]`)
 9. `start..end` is a half-open integer range `[start, end)` with step `+1`
-10. Local variables, fields with defaults, and simple non-recursive functions infer types deterministically; HIR propagates `list[T]`, `Class(Name)`, and `T?` compositionally and fails fast with exact source `Span` diagnostics
+10. Local variables, module-level `const` bindings (immutable and visible across functions in the module), fields with defaults, and simple non-recursive functions infer types deterministically; HIR propagates `list[T]`, `Class(Name)`, and `T?` compositionally and fails fast with exact source `Span` diagnostics
 11. Closures have stable lexical capture semantics with compiler-managed ARC environments
 12. Exceptions (`raise` / `giveup`) may not cross the `extern "C"` ABI boundary directly
 13. `async fn` (`async def func`) state-machine semantics belong to the core v1 ABI

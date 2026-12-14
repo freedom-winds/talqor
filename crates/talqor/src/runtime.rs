@@ -6,9 +6,10 @@
 //!
 //! Phase 2: objects, collections, closures, iterators, exceptions.
 
+use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};
 use std::cell::RefCell;
 use std::fmt::Write as _;
-use std::mem::size_of;
+use std::mem::{align_of, size_of};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -492,43 +493,315 @@ fn list_number_to_f64(list: &TalqorList, index: usize) -> f64 {
 }
 
 // ---------------------------------------------------------------------------
-// Object model — classes and structures
+// Object model — fixed-offset #[repr(C)] classes and boxed structures (ADR 0013)
 // ---------------------------------------------------------------------------
 
-pub struct TalqorObject {
+/// Type metadata flags stored in `TalqorTypeMeta::flags`.
+pub const META_IS_STRUCTURE: i64 = 1 << 0;
+pub const META_HAS_DYNAMIC_TAGS: i64 = 1 << 1;
+pub const META_NO_ARC_SLOTS: i64 = 1 << 2;
+pub const META_MAY_CYCLE: i64 = 1 << 3;
+
+/// Sentinel static slot tags for 2-slot `TyKind::Any` / `ScalarNullable` fields:
+/// `SLOT_TAG_DYNAMIC_PAYLOAD` sits at `slot_idx` and its runtime `TAG_*` sits at `slot_idx + 1`.
+pub const SLOT_TAG_DYNAMIC_PAYLOAD: i64 = -1;
+pub const SLOT_TAG_DYNAMIC_TAG: i64 = -2;
+
+#[inline]
+pub const fn is_arc_tag(tag: i64) -> bool {
+    matches!(
+        tag,
+        TAG_STRING
+            | TAG_OBJECT
+            | TAG_LIST
+            | TAG_TUPLE
+            | TAG_DICT
+            | TAG_VECTOR
+            | TAG_CLOSURE
+            | TAG_ITERATOR
+            | TAG_TASK
+            | TAG_PYOBJECT
+            | TAG_TENSOR
+    )
+}
+
+/// Static (or inline dynamic) class/struct layout & vtable descriptor pointed to
+/// by `TalqorObjectHeader::vtable_ptr`.
+///
+/// Memory layout (`32` bytes header + trailing `slot_tags: [i64; num_slots]` when `!META_HAS_DYNAMIC_TAGS`):
+/// - `+0`:  `type_id: i64`
+/// - `+8`:  `num_slots: i64`
+/// - `+16`: `flags: i64`
+/// - `+24`: `vtable_len: i64`
+/// - `+32`: `slot_tags: [i64; num_slots]`
+#[repr(C)]
+pub struct TalqorTypeMeta {
+    pub type_id: i64,
+    pub num_slots: i64,
+    pub flags: i64,
+    pub vtable_len: i64,
+}
+
+/// Unified contiguous `#[repr(C)]` heap object header for all `TAG_OBJECT` values.
+///
+/// Memory layout:
+/// - `+0`:  `ref_count: i64`
+/// - `+8`:  `type_id: i64`
+/// - `+16`: `vtable_ptr: i64` (`*const TalqorTypeMeta`)
+/// - `+24 .. +(24 + 8 * num_slots)`: inline 8-byte payload slots (`i64` / `f64` bits / pointer)
+///
+/// When `META_HAS_DYNAMIC_TAGS != 0` (`talqor_obj_new` / `talqor_struct_new`):
+/// - `+(24 + 8 * num_slots) .. +(24 + 16 * num_slots)`: mutable `dynamic_tags: [i64; num_slots]` (initialized to `TAG_NONE`)
+/// - `+(24 + 16 * num_slots) .. +(56 + 16 * num_slots)`: inline `TalqorTypeMeta`
+#[repr(C)]
+pub struct TalqorObjectHeader {
     pub ref_count: i64,
-    pub class_id: i64,
-    pub is_structure: bool,
-    pub fields: Vec<i64>,     // raw i64 values (f64 stored as bits)
-    pub field_tags: Vec<i64>, // type tag per field
+    pub type_id: i64,
+    pub vtable_ptr: i64,
+}
+
+pub type TalqorObject = TalqorObjectHeader;
+
+pub const TALQOR_OBJ_HEADER_BYTES: usize = size_of::<TalqorObjectHeader>();
+pub const TALQOR_TYPE_META_HEADER_BYTES: usize = size_of::<TalqorTypeMeta>();
+
+#[inline]
+unsafe fn obj_meta<'a>(ptr: i64) -> (&'a TalqorObjectHeader, &'a TalqorTypeMeta) {
+    let header = &*(ptr as *const TalqorObjectHeader);
+    let meta = &*(header.vtable_ptr as *const TalqorTypeMeta);
+    (header, meta)
+}
+
+#[inline]
+unsafe fn meta_static_tags_ptr(meta: *const TalqorTypeMeta) -> *const i64 {
+    (meta as *const u8).add(TALQOR_TYPE_META_HEADER_BYTES) as *const i64
+}
+
+#[inline]
+unsafe fn obj_slots_ptr(ptr: i64) -> *const i64 {
+    (ptr as *const u8).add(TALQOR_OBJ_HEADER_BYTES) as *const i64
+}
+
+#[inline]
+unsafe fn obj_slots_mut_ptr(ptr: i64) -> *mut i64 {
+    (ptr as *mut u8).add(TALQOR_OBJ_HEADER_BYTES) as *mut i64
+}
+
+#[inline]
+unsafe fn obj_dynamic_tags_mut_ptr(ptr: i64, num_slots: usize) -> *mut i64 {
+    obj_slots_mut_ptr(ptr).add(num_slots)
+}
+
+#[inline]
+unsafe fn obj_slot_effective_tag(
+    vals_ptr: *const i64,
+    meta: &TalqorTypeMeta,
+    num_slots: usize,
+    idx: usize,
+) -> i64 {
+    if (meta.flags & META_HAS_DYNAMIC_TAGS) != 0 {
+        *vals_ptr.add(num_slots + idx)
+    } else {
+        let static_tag = *meta_static_tags_ptr(meta as *const TalqorTypeMeta).add(idx);
+        if static_tag == SLOT_TAG_DYNAMIC_PAYLOAD {
+            if idx + 1 < num_slots {
+                *vals_ptr.add(idx + 1)
+            } else {
+                TAG_NONE
+            }
+        } else if static_tag == SLOT_TAG_DYNAMIC_TAG {
+            TAG_INT
+        } else {
+            static_tag
+        }
+    }
+}
+
+#[inline]
+fn fixed_object_layout(num_slots: usize) -> Layout {
+    let total_bytes = num_slots
+        .checked_mul(size_of::<i64>())
+        .and_then(|s| s.checked_add(TALQOR_OBJ_HEADER_BYTES))
+        .expect("fixed object size overflow");
+    Layout::from_size_align(total_bytes, align_of::<i64>()).expect("valid fixed object layout")
+}
+
+#[inline]
+fn dynamic_object_layout(num_slots: usize) -> (Layout, usize) {
+    let meta_offset = num_slots
+        .checked_mul(size_of::<i64>() * 2)
+        .and_then(|s| s.checked_add(TALQOR_OBJ_HEADER_BYTES))
+        .expect("dynamic object size overflow");
+    let total_bytes = meta_offset
+        .checked_add(TALQOR_TYPE_META_HEADER_BYTES)
+        .expect("dynamic object meta overflow");
+    let layout =
+        Layout::from_size_align(total_bytes, align_of::<i64>()).expect("valid dynamic object layout");
+    (layout, meta_offset)
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_null_obj_error() {
+    raise_runtime_error("null object dereference");
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_obj_alloc_meta(meta_ptr: i64) -> i64 {
+    if meta_ptr == 0 {
+        raise_runtime_error("null type metadata");
+        return 0;
+    }
+    let meta = unsafe { &*(meta_ptr as *const TalqorTypeMeta) };
+    let num_slots = meta.num_slots.max(0) as usize;
+    let layout = fixed_object_layout(num_slots);
+    note_allocation(layout.size());
+    let raw = unsafe { alloc_zeroed(layout) };
+    if raw.is_null() {
+        handle_alloc_error(layout);
+    }
+    let header = raw as *mut TalqorObjectHeader;
+    unsafe {
+        (*header).ref_count = 1;
+        (*header).type_id = meta.type_id;
+        (*header).vtable_ptr = meta_ptr;
+    }
+    raw as i64
+}
+
+fn alloc_dynamic_tagged_object(class_id: i64, num_fields: i64, is_structure: bool) -> i64 {
+    let num_slots = num_fields.max(0) as usize;
+    let (layout, meta_offset) = dynamic_object_layout(num_slots);
+    note_allocation(layout.size());
+    let raw = unsafe { alloc_zeroed(layout) };
+    if raw.is_null() {
+        handle_alloc_error(layout);
+    }
+    unsafe {
+        let inline_meta = raw.add(meta_offset) as *mut TalqorTypeMeta;
+        (*inline_meta).type_id = class_id;
+        (*inline_meta).num_slots = num_slots as i64;
+        (*inline_meta).flags =
+            META_HAS_DYNAMIC_TAGS | if is_structure { META_IS_STRUCTURE } else { 0 };
+        (*inline_meta).vtable_len = 0;
+
+        let header = raw as *mut TalqorObjectHeader;
+        (*header).ref_count = 1;
+        (*header).type_id = class_id;
+        (*header).vtable_ptr = inline_meta as i64;
+
+        if num_slots > 0 {
+            let tags_ptr = obj_dynamic_tags_mut_ptr(raw as i64, num_slots);
+            std::slice::from_raw_parts_mut(tags_ptr, num_slots).fill(TAG_NONE);
+        }
+    }
+    raw as i64
 }
 
 #[no_mangle]
 pub extern "C" fn talqor_obj_new(class_id: i64, num_fields: i64) -> i64 {
-    let field_count = num_fields.max(0) as usize;
-    note_allocation(size_of::<TalqorObject>() + field_count * size_of::<i64>() * 2);
-    let obj = Box::new(TalqorObject {
-        ref_count: 1,
-        class_id,
-        is_structure: false,
-        fields: vec![0; field_count],
-        field_tags: vec![TAG_NONE; field_count],
-    });
-    Box::into_raw(obj) as i64
+    alloc_dynamic_tagged_object(class_id, num_fields, false)
 }
 
 #[no_mangle]
 pub extern "C" fn talqor_struct_new(class_id: i64, num_fields: i64) -> i64 {
-    let field_count = num_fields.max(0) as usize;
-    note_allocation(size_of::<TalqorObject>() + field_count * size_of::<i64>() * 2);
-    let obj = Box::new(TalqorObject {
-        ref_count: 1,
-        class_id,
-        is_structure: true,
-        fields: vec![0; field_count],
-        field_tags: vec![TAG_NONE; field_count],
-    });
-    Box::into_raw(obj) as i64
+    alloc_dynamic_tagged_object(class_id, num_fields, true)
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_struct_box_meta(src_stack_ptr: i64, meta_ptr: i64) -> i64 {
+    if src_stack_ptr == 0 || meta_ptr == 0 {
+        raise_runtime_error("null struct dereference");
+        return 0;
+    }
+    let box_ptr = talqor_obj_alloc_meta(meta_ptr);
+    if box_ptr == 0 {
+        return 0;
+    }
+    unsafe {
+        let meta = &*(meta_ptr as *const TalqorTypeMeta);
+        let num_slots = meta.num_slots.max(0) as usize;
+        if num_slots > 0 {
+            let src_words = src_stack_ptr as *const i64;
+            let dst_words = obj_slots_mut_ptr(box_ptr);
+            std::ptr::copy_nonoverlapping(src_words, dst_words, num_slots);
+            if (meta.flags & META_NO_ARC_SLOTS) == 0 && (meta.flags & META_HAS_DYNAMIC_TAGS) == 0 {
+                let static_tags = meta_static_tags_ptr(meta_ptr as *const TalqorTypeMeta);
+                for i in 0..num_slots {
+                    let st = *static_tags.add(i);
+                    let val = *src_words.add(i);
+                    if st == SLOT_TAG_DYNAMIC_PAYLOAD {
+                        if val != 0 && i + 1 < num_slots {
+                            let rt_tag = *src_words.add(i + 1);
+                            if is_arc_tag(rt_tag) {
+                                talqor_arc_retain(rt_tag, val);
+                            }
+                        }
+                    } else if val != 0 && is_arc_tag(st) {
+                        talqor_arc_retain(st, val);
+                    }
+                }
+            }
+        }
+    }
+    box_ptr
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_struct_unbox_meta(dst_stack_ptr: i64, box_ptr: i64, meta_ptr: i64) {
+    if dst_stack_ptr == 0 || box_ptr == 0 || meta_ptr == 0 {
+        raise_runtime_error("null struct dereference");
+        return;
+    }
+    unsafe {
+        let meta = &*(meta_ptr as *const TalqorTypeMeta);
+        let num_slots = meta.num_slots.max(0) as usize;
+        if num_slots == 0 {
+            return;
+        }
+        let src_words = obj_slots_ptr(box_ptr);
+        let dst_words = dst_stack_ptr as *mut i64;
+        if (meta.flags & META_NO_ARC_SLOTS) != 0 || (meta.flags & META_HAS_DYNAMIC_TAGS) != 0 {
+            if src_words != dst_words as *const i64 {
+                std::ptr::copy(src_words, dst_words, num_slots);
+            }
+            return;
+        }
+        let static_tags = meta_static_tags_ptr(meta_ptr as *const TalqorTypeMeta);
+        let mut i = 0;
+        while i < num_slots {
+            let st = *static_tags.add(i);
+            if st == SLOT_TAG_DYNAMIC_PAYLOAD && i + 1 < num_slots {
+                let new_val = *src_words.add(i);
+                let new_tag = *src_words.add(i + 1);
+                if new_val != 0 && is_arc_tag(new_tag) {
+                    talqor_arc_retain(new_tag, new_val);
+                }
+                let old_val = *dst_words.add(i);
+                let old_tag = *dst_words.add(i + 1);
+                *dst_words.add(i) = new_val;
+                *dst_words.add(i + 1) = new_tag;
+                if old_val != 0 && is_arc_tag(old_tag) {
+                    talqor_arc_release(old_tag, old_val);
+                }
+                i += 2;
+                continue;
+            }
+            let new_val = *src_words.add(i);
+            if is_arc_tag(st) {
+                if new_val != 0 {
+                    talqor_arc_retain(st, new_val);
+                }
+                let old_val = *dst_words.add(i);
+                *dst_words.add(i) = new_val;
+                if old_val != 0 {
+                    talqor_arc_release(st, old_val);
+                }
+            } else {
+                *dst_words.add(i) = new_val;
+            }
+            i += 1;
+        }
+    }
 }
 
 #[no_mangle]
@@ -540,14 +813,21 @@ pub extern "C" fn talqor_obj_get(ptr: i64, idx: i64) -> i64 {
     if idx < 0 {
         return 0;
     }
-    let obj = unsafe { &*(ptr as *const TalqorObject) };
-    let i = idx as usize;
-    if i < obj.fields.len() {
-        let value = obj.fields[i];
-        talqor_arc_retain(obj.field_tags[i], value);
-        value
-    } else {
-        0
+    unsafe {
+        let (_, meta) = obj_meta(ptr);
+        let num_slots = meta.num_slots.max(0) as usize;
+        let i = idx as usize;
+        if i < num_slots {
+            let vals = obj_slots_ptr(ptr);
+            let value = *vals.add(i);
+            let tag = obj_slot_effective_tag(vals, meta, num_slots, i);
+            if value != 0 && is_arc_tag(tag) {
+                talqor_arc_retain(tag, value);
+            }
+            value
+        } else {
+            0
+        }
     }
 }
 
@@ -560,12 +840,15 @@ pub extern "C" fn talqor_obj_get_f64(ptr: i64, idx: i64) -> f64 {
     if idx < 0 {
         return 0.0;
     }
-    let obj = unsafe { &*(ptr as *const TalqorObject) };
-    let i = idx as usize;
-    if i < obj.fields.len() {
-        f64::from_bits(obj.fields[i] as u64)
-    } else {
-        0.0
+    unsafe {
+        let (_, meta) = obj_meta(ptr);
+        let num_slots = meta.num_slots.max(0) as usize;
+        let i = idx as usize;
+        if i < num_slots {
+            f64::from_bits((*obj_slots_ptr(ptr).add(i)) as u64)
+        } else {
+            0.0
+        }
     }
 }
 
@@ -578,12 +861,15 @@ pub extern "C" fn talqor_obj_get_tag(ptr: i64, idx: i64) -> i64 {
     if idx < 0 {
         return TAG_NONE;
     }
-    let obj = unsafe { &*(ptr as *const TalqorObject) };
-    let i = idx as usize;
-    if i < obj.field_tags.len() {
-        obj.field_tags[i]
-    } else {
-        TAG_NONE
+    unsafe {
+        let (_, meta) = obj_meta(ptr);
+        let num_slots = meta.num_slots.max(0) as usize;
+        let i = idx as usize;
+        if i < num_slots {
+            obj_slot_effective_tag(obj_slots_ptr(ptr), meta, num_slots, i)
+        } else {
+            TAG_NONE
+        }
     }
 }
 
@@ -596,11 +882,19 @@ pub extern "C" fn talqor_obj_set(ptr: i64, idx: i64, val: i64) {
     if idx < 0 {
         return;
     }
-    let obj = unsafe { &mut *(ptr as *mut TalqorObject) };
-    let i = idx as usize;
-    if i < obj.fields.len() {
-        talqor_arc_release(obj.field_tags[i], obj.fields[i]);
-        obj.fields[i] = val;
+    unsafe {
+        let (_, meta) = obj_meta(ptr);
+        let num_slots = meta.num_slots.max(0) as usize;
+        let i = idx as usize;
+        if i < num_slots {
+            let vals = obj_slots_mut_ptr(ptr);
+            let old_val = *vals.add(i);
+            let old_tag = obj_slot_effective_tag(vals as *const i64, meta, num_slots, i);
+            if old_val != 0 && is_arc_tag(old_tag) {
+                talqor_arc_release(old_tag, old_val);
+            }
+            *vals.add(i) = val;
+        }
     }
 }
 
@@ -613,13 +907,21 @@ pub extern "C" fn talqor_obj_set_f64(ptr: i64, idx: i64, val: f64) {
     if idx < 0 {
         return;
     }
-    let obj = unsafe { &mut *(ptr as *mut TalqorObject) };
-    let i = idx as usize;
-    if i < obj.fields.len() {
-        talqor_arc_release(obj.field_tags[i], obj.fields[i]);
-        obj.fields[i] = val.to_bits() as i64;
-        if i < obj.field_tags.len() {
-            obj.field_tags[i] = TAG_FLOAT;
+    unsafe {
+        let (_, meta) = obj_meta(ptr);
+        let num_slots = meta.num_slots.max(0) as usize;
+        let i = idx as usize;
+        if i < num_slots {
+            let vals = obj_slots_mut_ptr(ptr);
+            let old_val = *vals.add(i);
+            let old_tag = obj_slot_effective_tag(vals as *const i64, meta, num_slots, i);
+            if old_val != 0 && is_arc_tag(old_tag) {
+                talqor_arc_release(old_tag, old_val);
+            }
+            *vals.add(i) = val.to_bits() as i64;
+            if (meta.flags & META_HAS_DYNAMIC_TAGS) != 0 {
+                *obj_dynamic_tags_mut_ptr(ptr, num_slots).add(i) = TAG_FLOAT;
+            }
         }
     }
 }
@@ -633,11 +935,25 @@ pub extern "C" fn talqor_obj_set_tag(ptr: i64, idx: i64, tag: i64) {
     if idx < 0 {
         return;
     }
-    let obj = unsafe { &mut *(ptr as *mut TalqorObject) };
-    let i = idx as usize;
-    if i < obj.field_tags.len() {
-        talqor_arc_retain(tag, obj.fields[i]);
-        obj.field_tags[i] = tag;
+    unsafe {
+        let (_, meta) = obj_meta(ptr);
+        let num_slots = meta.num_slots.max(0) as usize;
+        let i = idx as usize;
+        if i < num_slots {
+            let vals = obj_slots_mut_ptr(ptr);
+            let cur = *vals.add(i);
+            if cur != 0 && is_arc_tag(tag) {
+                talqor_arc_retain(tag, cur);
+            }
+            if (meta.flags & META_HAS_DYNAMIC_TAGS) != 0 {
+                *obj_dynamic_tags_mut_ptr(ptr, num_slots).add(i) = tag;
+            } else {
+                let st = *meta_static_tags_ptr(meta as *const TalqorTypeMeta).add(i);
+                if st == SLOT_TAG_DYNAMIC_PAYLOAD && i + 1 < num_slots {
+                    *vals.add(i + 1) = tag;
+                }
+            }
+        }
     }
 }
 
@@ -646,18 +962,212 @@ pub extern "C" fn talqor_obj_clone(ptr: i64) -> i64 {
     if ptr == 0 {
         return 0;
     }
-    let obj = unsafe { &*(ptr as *const TalqorObject) };
-    for (&tag, &value) in obj.field_tags.iter().zip(&obj.fields) {
-        talqor_arc_retain(tag, value);
+    unsafe {
+        let (header, meta) = obj_meta(ptr);
+        let num_slots = meta.num_slots.max(0) as usize;
+        let src_vals = obj_slots_ptr(ptr);
+        for i in 0..num_slots {
+            let val = *src_vals.add(i);
+            if val != 0 {
+                let tag = obj_slot_effective_tag(src_vals, meta, num_slots, i);
+                if is_arc_tag(tag) {
+                    talqor_arc_retain(tag, val);
+                }
+            }
+        }
+        if (meta.flags & META_HAS_DYNAMIC_TAGS) != 0 {
+            let is_structure = (meta.flags & META_IS_STRUCTURE) != 0;
+            let clone = alloc_dynamic_tagged_object(header.type_id, num_slots as i64, is_structure);
+            if num_slots > 0 {
+                std::ptr::copy_nonoverlapping(src_vals, obj_slots_mut_ptr(clone), num_slots * 2);
+            }
+            clone
+        } else {
+            let clone = talqor_obj_alloc_meta(header.vtable_ptr);
+            if num_slots > 0 {
+                std::ptr::copy_nonoverlapping(src_vals, obj_slots_mut_ptr(clone), num_slots);
+            }
+            clone
+        }
     }
-    let clone = Box::new(TalqorObject {
-        ref_count: 1,
-        class_id: obj.class_id,
-        is_structure: obj.is_structure,
-        fields: obj.fields.clone(),
-        field_tags: obj.field_tags.clone(),
-    });
-    Box::into_raw(clone) as i64
+}
+
+// ---------------------------------------------------------------------------
+// Fixed-offset object / stack-struct runtime intrinsic fallbacks
+// ---------------------------------------------------------------------------
+
+#[no_mangle]
+pub extern "C" fn talqor_intrinsic_obj_alloc_fixed(type_id: i64, num_slots: i64) -> i64 {
+    counter_inc(&RUNTIME_INTRINSIC_CALLS);
+    talqor_obj_new(type_id, num_slots)
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_intrinsic_struct_stack_alloc(
+    _slot_id: i64,
+    type_id: i64,
+    byte_size: i64,
+) -> i64 {
+    counter_inc(&RUNTIME_INTRINSIC_CALLS);
+    let num_slots = ((byte_size.max(8) + 7) / 8).max(1);
+    let box_ptr = talqor_struct_new(type_id, num_slots);
+    box_ptr + (TALQOR_OBJ_HEADER_BYTES as i64)
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_intrinsic_mem_load_i64(
+    base_ptr: i64,
+    byte_offset: i64,
+    check_null: i64,
+) -> i64 {
+    counter_inc(&RUNTIME_INTRINSIC_CALLS);
+    if base_ptr == 0 && check_null != 0 {
+        talqor_null_obj_error();
+        return 0;
+    }
+    if base_ptr == 0 {
+        return 0;
+    }
+    unsafe {
+        let addr = (base_ptr as *const u8).offset(byte_offset as isize) as *const i64;
+        addr.read_unaligned()
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_intrinsic_mem_load_f64(
+    base_ptr: i64,
+    byte_offset: i64,
+    check_null: i64,
+) -> f64 {
+    counter_inc(&RUNTIME_INTRINSIC_CALLS);
+    if base_ptr == 0 && check_null != 0 {
+        talqor_null_obj_error();
+        return 0.0;
+    }
+    if base_ptr == 0 {
+        return 0.0;
+    }
+    unsafe {
+        let addr = (base_ptr as *const u8).offset(byte_offset as isize) as *const f64;
+        addr.read_unaligned()
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_intrinsic_mem_store_i64(
+    base_ptr: i64,
+    byte_offset: i64,
+    val: i64,
+    check_null: i64,
+) {
+    counter_inc(&RUNTIME_INTRINSIC_CALLS);
+    if base_ptr == 0 {
+        if check_null != 0 {
+            talqor_null_obj_error();
+        }
+        return;
+    }
+    unsafe {
+        let addr = (base_ptr as *mut u8).offset(byte_offset as isize) as *mut i64;
+        addr.write_unaligned(val);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_intrinsic_mem_store_f64(
+    base_ptr: i64,
+    byte_offset: i64,
+    val: f64,
+    check_null: i64,
+) {
+    counter_inc(&RUNTIME_INTRINSIC_CALLS);
+    if base_ptr == 0 {
+        if check_null != 0 {
+            talqor_null_obj_error();
+        }
+        return;
+    }
+    unsafe {
+        let addr = (base_ptr as *mut u8).offset(byte_offset as isize) as *mut f64;
+        addr.write_unaligned(val);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_intrinsic_obj_load_ptr(
+    base_ptr: i64,
+    byte_offset: i64,
+    tag: i64,
+    check_null: i64,
+) -> i64 {
+    counter_inc(&RUNTIME_INTRINSIC_CALLS);
+    if base_ptr == 0 {
+        if check_null != 0 {
+            talqor_null_obj_error();
+        }
+        return 0;
+    }
+    unsafe {
+        let addr = (base_ptr as *const u8).offset(byte_offset as isize) as *const i64;
+        let val = addr.read_unaligned();
+        if val != 0 && is_arc_tag(tag) {
+            talqor_arc_retain(tag, val);
+        }
+        val
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_intrinsic_obj_store_ptr(
+    base_ptr: i64,
+    byte_offset: i64,
+    tag: i64,
+    new_ptr: i64,
+    retain_new: i64,
+    check_null: i64,
+) {
+    counter_inc(&RUNTIME_INTRINSIC_CALLS);
+    if base_ptr == 0 {
+        if check_null != 0 {
+            talqor_null_obj_error();
+        }
+        return;
+    }
+    if retain_new != 0 && new_ptr != 0 && is_arc_tag(tag) {
+        talqor_arc_retain(tag, new_ptr);
+    }
+    unsafe {
+        let addr = (base_ptr as *mut u8).offset(byte_offset as isize) as *mut i64;
+        let old = addr.read_unaligned();
+        addr.write_unaligned(new_ptr);
+        if old != 0 && is_arc_tag(tag) {
+            talqor_arc_release(tag, old);
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_intrinsic_struct_box(_src_stack_ptr: i64, _type_id: i64) -> i64 {
+    counter_inc(&RUNTIME_INTRINSIC_CALLS);
+    raise_runtime_error("unlowered struct_box/unbox intrinsic fallback");
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_intrinsic_struct_unbox(
+    _dst_stack_ptr: i64,
+    _box_ptr: i64,
+    _type_id: i64,
+) {
+    counter_inc(&RUNTIME_INTRINSIC_CALLS);
+    raise_runtime_error("unlowered struct_box/unbox intrinsic fallback");
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_intrinsic_ptr_offset(base_ptr: i64, byte_offset: i64) -> i64 {
+    counter_inc(&RUNTIME_INTRINSIC_CALLS);
+    base_ptr.wrapping_add(byte_offset)
 }
 
 // ---------------------------------------------------------------------------
@@ -1557,8 +2067,14 @@ pub extern "C" fn talqor_write_obj(ptr: i64) {
         print!("none");
         return;
     }
-    let obj = unsafe { &*(ptr as *const TalqorObject) };
-    if obj.is_structure {
+    let header = unsafe { &*(ptr as *const TalqorObjectHeader) };
+    let is_structure = if header.vtable_ptr != 0 {
+        let meta = unsafe { &*(header.vtable_ptr as *const TalqorTypeMeta) };
+        (meta.flags & META_IS_STRUCTURE) != 0
+    } else {
+        false
+    };
+    if is_structure {
         print!("<structure@{:x}>", ptr);
     } else {
         print!("<object@{:x}>", ptr);
@@ -2486,24 +3002,60 @@ pub extern "C" fn talqor_arc_release(tag: i64, ptr: i64) {
             }
         }
         TAG_OBJECT => {
-            let obj = unsafe { &mut *(ptr as *mut TalqorObject) };
+            let header = unsafe { &mut *(ptr as *mut TalqorObjectHeader) };
             debug_assert!(
-                obj.ref_count > 0,
+                header.ref_count > 0,
                 "ARC double-release TAG_OBJECT ptr={:#x} rc={}",
                 ptr,
-                obj.ref_count
+                header.ref_count
             );
-            if obj.ref_count <= 0 {
+            if header.ref_count <= 0 {
                 return;
             }
-            obj.ref_count -= 1;
-            if obj.ref_count <= 0 {
+            header.ref_count -= 1;
+            if header.ref_count <= 0 {
                 note_arc_deallocation();
-                let obj = unsafe { Box::from_raw(ptr as *mut TalqorObject) };
-                for (&field_tag, &field) in obj.field_tags.iter().zip(&obj.fields) {
-                    talqor_arc_release(field_tag, field);
+                unsafe {
+                    let meta_ptr = header.vtable_ptr as *const TalqorTypeMeta;
+                    let num_slots = (*meta_ptr).num_slots.max(0) as usize;
+                    let flags = (*meta_ptr).flags;
+                    if (flags & META_HAS_DYNAMIC_TAGS) != 0 {
+                        let vals = obj_slots_ptr(ptr);
+                        let tags = vals.add(num_slots);
+                        for i in 0..num_slots {
+                            let v = *vals.add(i);
+                            if v != 0 {
+                                let t = *tags.add(i);
+                                if is_arc_tag(t) {
+                                    talqor_arc_release(t, v);
+                                }
+                            }
+                        }
+                        let (layout, _) = dynamic_object_layout(num_slots);
+                        dealloc(ptr as *mut u8, layout);
+                    } else {
+                        if (flags & META_NO_ARC_SLOTS) == 0 {
+                            let vals = obj_slots_ptr(ptr);
+                            let static_tags = meta_static_tags_ptr(meta_ptr);
+                            for i in 0..num_slots {
+                                let st = *static_tags.add(i);
+                                let v = *vals.add(i);
+                                if st == SLOT_TAG_DYNAMIC_PAYLOAD {
+                                    if v != 0 && i + 1 < num_slots {
+                                        let rt_tag = *vals.add(i + 1);
+                                        if is_arc_tag(rt_tag) {
+                                            talqor_arc_release(rt_tag, v);
+                                        }
+                                    }
+                                } else if v != 0 && is_arc_tag(st) {
+                                    talqor_arc_release(st, v);
+                                }
+                            }
+                        }
+                        let layout = fixed_object_layout(num_slots);
+                        dealloc(ptr as *mut u8, layout);
+                    }
                 }
-                drop(obj);
             }
         }
         TAG_LIST => {
@@ -5519,6 +6071,119 @@ mod tests {
         talqor_clear_exception();
 
         talqor_obj_set_tag(0, 0, TAG_INT);
+        assert_eq!(talqor_has_exception(), 1);
+        talqor_clear_exception();
+    }
+
+    #[test]
+    fn fixed_object_layout_header_offsets_and_arc_drop_work() {
+        assert_eq!(TALQOR_OBJ_HEADER_BYTES, 24);
+        assert_eq!(TALQOR_TYPE_META_HEADER_BYTES, 32);
+        assert_eq!(std::mem::offset_of!(TalqorObjectHeader, ref_count), 0);
+        assert_eq!(std::mem::offset_of!(TalqorObjectHeader, type_id), 8);
+        assert_eq!(std::mem::offset_of!(TalqorObjectHeader, vtable_ptr), 16);
+        assert_eq!(std::mem::offset_of!(TalqorTypeMeta, type_id), 0);
+        assert_eq!(std::mem::offset_of!(TalqorTypeMeta, num_slots), 8);
+        assert_eq!(std::mem::offset_of!(TalqorTypeMeta, flags), 16);
+        assert_eq!(std::mem::offset_of!(TalqorTypeMeta, vtable_len), 24);
+
+        // Build a 5-slot static TalqorTypeMeta:
+        // slot 0: int, slot 1: float, slot 2: str (ARC), slots 3..4: DynamicAny (payload + tag)
+        let meta_words: [i64; 9] = [
+            77, // type_id
+            5,  // num_slots
+            0,  // flags (has ARC slots)
+            0,  // vtable_len
+            TAG_INT,
+            TAG_FLOAT,
+            TAG_STRING,
+            SLOT_TAG_DYNAMIC_PAYLOAD,
+            SLOT_TAG_DYNAMIC_TAG,
+        ];
+        let meta_ptr = meta_words.as_ptr() as i64;
+        let obj = talqor_obj_alloc_meta(meta_ptr);
+        assert_ne!(obj, 0);
+
+        let header = unsafe { &*(obj as *const TalqorObjectHeader) };
+        assert_eq!(header.ref_count, 1);
+        assert_eq!(header.type_id, 77);
+        assert_eq!(header.vtable_ptr, meta_ptr);
+
+        let s1 = string_ptr("hello-fixed");
+        let s2 = string_ptr("any-payload");
+        talqor_intrinsic_mem_store_i64(obj, 24, 12345, 1);
+        talqor_intrinsic_mem_store_f64(obj, 32, -6.25, 1);
+        talqor_intrinsic_obj_store_ptr(obj, 40, TAG_STRING, s1, 1, 1);
+        // DynamicAny at slots 3..4 (+48 payload, +56 runtime tag)
+        talqor_arc_retain(TAG_STRING, s2);
+        talqor_intrinsic_mem_store_i64(obj, 48, s2, 1);
+        talqor_intrinsic_mem_store_i64(obj, 56, TAG_STRING, 1);
+
+        assert_eq!(unsafe { (*(s1 as *const TalqorString)).ref_count }, 2);
+        assert_eq!(unsafe { (*(s2 as *const TalqorString)).ref_count }, 2);
+        assert_eq!(talqor_intrinsic_mem_load_i64(obj, 24, 1), 12345);
+        assert_eq!(talqor_intrinsic_mem_load_f64(obj, 32, 1), -6.25);
+
+        let loaded_s1 = talqor_intrinsic_obj_load_ptr(obj, 40, TAG_STRING, 1);
+        assert_eq!(loaded_s1, s1);
+        assert_eq!(unsafe { (*(s1 as *const TalqorString)).ref_count }, 3);
+        talqor_arc_release(TAG_STRING, loaded_s1);
+
+        // Releasing obj drops both static TAG_STRING slot 2 and dynamic TAG_STRING slot 3..4
+        talqor_arc_release(TAG_OBJECT, obj);
+        assert_eq!(unsafe { (*(s1 as *const TalqorString)).ref_count }, 1);
+        assert_eq!(unsafe { (*(s2 as *const TalqorString)).ref_count }, 1);
+
+        talqor_arc_release(TAG_STRING, s1);
+        talqor_arc_release(TAG_STRING, s2);
+    }
+
+    #[test]
+    fn struct_box_and_unbox_meta_preserve_independent_copies_and_arc_counts() {
+        let meta_words: [i64; 6] = [88, 2, META_IS_STRUCTURE, 0, TAG_INT, TAG_STRING];
+        let meta_ptr = meta_words.as_ptr() as i64;
+
+        let s_orig = string_ptr("boxed-struct-str");
+        let s_prev = string_ptr("prev-stack-str");
+        let mut src_stack: [i64; 2] = [42, s_orig];
+        let mut dst_stack: [i64; 2] = [99, s_prev];
+
+        let boxed = talqor_struct_box_meta(src_stack.as_ptr() as i64, meta_ptr);
+        assert_ne!(boxed, 0);
+        assert_eq!(unsafe { (*(s_orig as *const TalqorString)).ref_count }, 2);
+
+        // Mutating src_stack does not mutate boxed copy
+        src_stack[0] = 777;
+        talqor_struct_unbox_meta(dst_stack.as_mut_ptr() as i64, boxed, meta_ptr);
+        assert_eq!(dst_stack[0], 42);
+        assert_eq!(dst_stack[1], s_orig);
+        // s_orig now owned by src_stack + boxed + dst_stack = 3; s_prev was released on overwrite (drop -> 0)
+        assert_eq!(unsafe { (*(s_orig as *const TalqorString)).ref_count }, 3);
+
+        // Self-unbox / overwrite with same pointer stays balanced
+        talqor_struct_unbox_meta(dst_stack.as_mut_ptr() as i64, boxed, meta_ptr);
+        assert_eq!(unsafe { (*(s_orig as *const TalqorString)).ref_count }, 3);
+
+        talqor_arc_release(TAG_OBJECT, boxed);
+        assert_eq!(unsafe { (*(s_orig as *const TalqorString)).ref_count }, 2);
+
+        // Clean up stack slots' references
+        talqor_arc_release(TAG_STRING, dst_stack[1]);
+        talqor_arc_release(TAG_STRING, src_stack[1]);
+    }
+
+    #[test]
+    fn ptr_offset_and_unlowered_struct_box_unbox_fallbacks_behave_safely() {
+        assert_eq!(talqor_intrinsic_ptr_offset(1000, 24), 1024);
+        assert_eq!(talqor_intrinsic_ptr_offset(1000, -16), 984);
+        assert_eq!(talqor_intrinsic_ptr_offset(i64::MAX, 1), i64::MIN);
+
+        talqor_clear_exception();
+        assert_eq!(talqor_intrinsic_struct_box(0, 1), 0);
+        assert_eq!(talqor_has_exception(), 1);
+        talqor_clear_exception();
+
+        talqor_intrinsic_struct_unbox(0, 0, 1);
         assert_eq!(talqor_has_exception(), 1);
         talqor_clear_exception();
     }

@@ -1795,6 +1795,7 @@ mod tests {
                 ),
             ])],
             externs: Vec::new(),
+            type_layouts: Default::default(),
         };
         for local in &mut module.functions[0].locals {
             local.name = format!("opaque_{}", local.id);
@@ -1854,6 +1855,7 @@ mod tests {
                 MirRValue::StrConcat(MirOperand::Local(0), MirOperand::Local(1)),
             )])],
             externs: Vec::new(),
+            type_layouts: Default::default(),
         };
         for local in &mut module.functions[0].locals {
             local.name = format!("opaque_{}", local.id);
@@ -1886,6 +1888,7 @@ mod tests {
                 ),
             ])],
             externs: Vec::new(),
+            type_layouts: Default::default(),
         };
         let pass = StringBuilderLoweringPass;
 
@@ -2011,6 +2014,7 @@ mod tests {
                 moved_locals: HashSet::new(),
             }],
             externs: Vec::new(),
+            type_layouts: Default::default(),
         };
 
         assert!(
@@ -2064,6 +2068,7 @@ mod tests {
                 ),
             ])],
             externs: Vec::new(),
+            type_layouts: Default::default(),
         };
 
         assert!(
@@ -2269,6 +2274,7 @@ mod tests {
                 moved_locals: HashSet::new(),
             }],
             externs: Vec::new(),
+            type_layouts: Default::default(),
         };
         for local in &mut module.functions[0].locals {
             local.name = format!("opaque_{}", local.id);
@@ -2513,6 +2519,7 @@ print(total + len(text));
                 ),
             ])],
             externs: Vec::new(),
+            type_layouts: Default::default(),
         };
         let pass = StringBuilderLoweringPass;
         let mut ctx = PassContext::new(OptLevel::O2).with_string_builder(false);
@@ -2551,6 +2558,7 @@ print(total + len(text));
         let mut module = MirModule {
             functions: vec![func],
             externs: Vec::new(),
+            type_layouts: Default::default(),
         };
 
         let result =

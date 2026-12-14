@@ -120,6 +120,7 @@ mod tests {
                 moved_locals: HashSet::new(),
             }],
             externs: vec![],
+            type_layouts: Default::default(),
         };
         let mut context = PassContext::new(OptLevel::O2);
         assert!(LiteralPoolPass.run(&mut module, &mut context).changed);

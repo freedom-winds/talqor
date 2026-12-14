@@ -1209,6 +1209,7 @@ mod tests {
     fn guarded_vector_loop() -> MirModule {
         MirModule {
             externs: vec![],
+            type_layouts: Default::default(),
             functions: vec![MirFunction {
                 name: "vector_loop".to_string(),
                 sig: MirFuncSig {
@@ -1553,6 +1554,7 @@ mod tests {
         // 1) `while len(xs) < 10 { xs.append(1) }` (`talqor_append` mutates `xs`)
         let mut append_loop = MirModule {
             externs: vec![],
+            type_layouts: Default::default(),
             functions: vec![MirFunction {
                 name: "while_len_append".to_string(),
                 sig: MirFuncSig {
@@ -1684,6 +1686,7 @@ mod tests {
         // 3) `fn f(a: list, b: list)` where `b` is mutated in the loop (`a` and `b` may alias!)
         let mut aliased_params = MirModule {
             externs: vec![],
+            type_layouts: Default::default(),
             functions: vec![MirFunction {
                 name: "aliased_params".to_string(),
                 sig: MirFuncSig {

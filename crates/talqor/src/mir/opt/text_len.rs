@@ -134,14 +134,28 @@ fn specialize_function_text_len(func: &mut MirFunction) -> bool {
                 break;
             }
         }
+        let mut dep_release_keys = Vec::new();
         if dependency_uses_ok {
             for dependency in &finish.chain.finish_dependencies {
-                if !is_unique_non_param_def(func, &def_counts, *dependency)
-                    || uses.get(dependency).map_or(0, Vec::len) != 1
-                {
+                if !is_unique_non_param_def(func, &def_counts, *dependency) {
                     dependency_uses_ok = false;
                     break;
                 }
+                let Some(dep_sites) = uses.get(dependency) else {
+                    dependency_uses_ok = false;
+                    break;
+                };
+                let Some((rel_keys, non_rel)) =
+                    partition_arc_release_sites(func, &uses, dep_sites, *dependency)
+                else {
+                    dependency_uses_ok = false;
+                    break;
+                };
+                if non_rel.len() != 1 {
+                    dependency_uses_ok = false;
+                    break;
+                }
+                dep_release_keys.extend(rel_keys);
             }
         }
         if !dependency_uses_ok {
@@ -150,6 +164,7 @@ fn specialize_function_text_len(func: &mut MirFunction) -> bool {
 
         placeholders.extend(finish.chain.stmt_keys.iter().copied());
         placeholders.extend(alias_keys);
+        placeholders.extend(dep_release_keys);
         len_rewrites.insert(
             len_key,
             LenRewrite {
@@ -504,6 +519,51 @@ fn sole_string_len_use(
     Some((len_key, alias_keys))
 }
 
+fn partition_arc_release_sites<'a>(
+    func: &MirFunction,
+    uses: &BTreeMap<LocalId, Vec<UseSite>>,
+    sites: &'a [UseSite],
+    local: LocalId,
+) -> Option<(Vec<StmtKey>, Vec<&'a UseSite>)> {
+    let mut release_keys = Vec::new();
+    let mut non_release_sites = Vec::new();
+    for site in sites {
+        let is_release_arg = matches!(
+            &site.kind,
+            UseKind::RuntimeArg {
+                func: callee,
+                arg_idx,
+            } if callee == "talqor_arc_release" && *arg_idx == 1
+        );
+        if is_release_arg {
+            let rel_key = site.key?;
+            let MirStmt::Assign(
+                rel_dst,
+                MirRValue::RuntimeCall {
+                    func: callee, args, ..
+                },
+            ) = stmt_at(func, rel_key)?
+            else {
+                return None;
+            };
+            if callee != "talqor_arc_release"
+                || uses.contains_key(rel_dst)
+                || !matches!(
+                    args.as_slice(),
+                    [tag_op, MirOperand::Local(l)]
+                        if *l == local && !matches!(tag_op, MirOperand::Local(tl) if *tl == local)
+                )
+            {
+                return None;
+            }
+            release_keys.push(rel_key);
+        } else {
+            non_release_sites.push(site);
+        }
+    }
+    Some((release_keys, non_release_sites))
+}
+
 fn sole_string_len_use_inner(
     func: &MirFunction,
     dom: &DominatorTree,
@@ -519,13 +579,16 @@ fn sole_string_len_use_inner(
         return None;
     }
     let sites = uses.get(&local)?;
-    let [site] = sites.as_slice() else {
+    let (release_keys, non_release_sites) =
+        partition_arc_release_sites(func, uses, sites, local)?;
+    let [site] = non_release_sites.as_slice() else {
         return None;
     };
     let key = site.key?;
     if !strictly_dominates(dom, reachable, current_def_key, key) {
         return None;
     }
+    alias_keys.extend(release_keys);
     match &site.kind {
         UseKind::RuntimeArg {
             func: callee,
@@ -842,6 +905,7 @@ mod tests {
                 moved_locals: HashSet::new(),
             }],
             externs: Vec::new(),
+            type_layouts: Default::default(),
         }
     }
 
@@ -1139,6 +1203,7 @@ mod tests {
                 moved_locals: HashSet::new(),
             }],
             externs: Vec::new(),
+            type_layouts: Default::default(),
         };
 
         let mut ctx = PassContext::new(OptLevel::O2);
@@ -1149,6 +1214,151 @@ mod tests {
             .expect("MidMIR lowering must succeed without String <- Int64 placeholders");
         mid.verify()
             .expect("MidMIR verification must succeed immediately after text_len");
+        let low =
+            crate::mir::low::LowFunction::from_mid(&mid).expect("LowMIR lowering must succeed");
+        low.verify().expect("LowMIR verification must succeed");
+    }
+
+    #[test]
+    fn text_len_eliminates_loop_let_pre_assignment_arc_release() {
+        let mut module = MirModule {
+            functions: vec![MirFunction {
+                name: "loop_let_len".to_string(),
+                sig: MirFuncSig {
+                    params: vec![TyKind::Bool],
+                    return_ty: TyKind::Int64,
+                },
+                locals: vec![
+                    MirLocal {
+                        id: 0,
+                        name: "cond".to_string(),
+                        ty: TyKind::Bool,
+                    },
+                    MirLocal {
+                        id: 1,
+                        name: "sb".to_string(),
+                        ty: TyKind::String,
+                    },
+                    MirLocal {
+                        id: 2,
+                        name: "finished".to_string(),
+                        ty: TyKind::String,
+                    },
+                    MirLocal {
+                        id: 3,
+                        name: "response_a".to_string(),
+                        ty: TyKind::String,
+                    },
+                    MirLocal {
+                        id: 4,
+                        name: "_rel".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 5,
+                        name: "out_len".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                ],
+                blocks: vec![
+                    MirBlock {
+                        id: 0,
+                        stmts: vec![MirStmt::Assign(5, MirRValue::Use(MirOperand::ConstInt(0)))],
+                        terminator: Some(MirTerminator::Goto(1)),
+                    },
+                    MirBlock {
+                        id: 1,
+                        stmts: vec![],
+                        terminator: Some(MirTerminator::Branch {
+                            cond: MirOperand::Local(0),
+                            then_block: 2,
+                            else_block: 3,
+                        }),
+                    },
+                    MirBlock {
+                        id: 2,
+                        stmts: vec![
+                            MirStmt::Assign(
+                                1,
+                                MirRValue::RuntimeCall {
+                                    func: MirRuntimeIntrinsic::StringBuilderNew
+                                        .runtime_name()
+                                        .to_string(),
+                                    args: vec![MirOperand::ConstInt(16)],
+                                    arg_types: MirRuntimeIntrinsic::StringBuilderNew.arg_types(),
+                                    ret_ty: MirRuntimeIntrinsic::StringBuilderNew.ret_ty(),
+                                },
+                            ),
+                            MirStmt::Assign(
+                                1,
+                                MirRValue::StringBuilderAppendLiteral {
+                                    builder: MirOperand::Local(1),
+                                    text: "GET:/health:ok".to_string(),
+                                },
+                            ),
+                            MirStmt::Assign(
+                                2,
+                                MirRValue::RuntimeCall {
+                                    func: MirRuntimeIntrinsic::StringBuilderFinish
+                                        .runtime_name()
+                                        .to_string(),
+                                    args: vec![MirOperand::Local(1)],
+                                    arg_types: MirRuntimeIntrinsic::StringBuilderFinish.arg_types(),
+                                    ret_ty: MirRuntimeIntrinsic::StringBuilderFinish.ret_ty(),
+                                },
+                            ),
+                            MirStmt::Assign(
+                                4,
+                                MirRValue::RuntimeCall {
+                                    func: "talqor_arc_release".to_string(),
+                                    args: vec![
+                                        MirOperand::ConstInt(runtime::TAG_STRING),
+                                        MirOperand::Local(3),
+                                    ],
+                                    arg_types: vec![TyKind::Int64, TyKind::Int64],
+                                    ret_ty: TyKind::Void,
+                                },
+                            ),
+                            MirStmt::Assign(3, MirRValue::Use(MirOperand::Local(2))),
+                            MirStmt::Assign(
+                                5,
+                                MirRValue::RuntimeCall {
+                                    func: "talqor_len".to_string(),
+                                    args: vec![
+                                        MirOperand::ConstInt(runtime::TAG_STRING),
+                                        MirOperand::Local(3),
+                                    ],
+                                    arg_types: vec![TyKind::Int64, TyKind::String],
+                                    ret_ty: TyKind::Int64,
+                                },
+                            ),
+                        ],
+                        terminator: Some(MirTerminator::Goto(1)),
+                    },
+                    MirBlock {
+                        id: 3,
+                        stmts: vec![],
+                        terminator: Some(MirTerminator::Return(MirOperand::Local(5))),
+                    },
+                ],
+                is_closure_body: false,
+                is_async_resume: false,
+                moved_locals: HashSet::from([1, 2]),
+            }],
+            externs: Vec::new(),
+            type_layouts: Default::default(),
+        };
+
+        let mut ctx = PassContext::new(OptLevel::O2);
+        assert!(TextLenSpecializationPass.run(&mut module, &mut ctx).changed);
+        assert_eq!(
+            module.functions[0].blocks[2].stmts,
+            vec![MirStmt::Assign(5, MirRValue::Use(MirOperand::ConstInt(14)))]
+        );
+        crate::mir::opt::verify_module(&module).expect("loop-let specialized MIR must verify");
+        let mid = crate::mir::mid::MidFunction::from_mir(&module.functions[0])
+            .expect("MidMIR lowering must succeed");
+        mid.verify().expect("MidMIR verification must succeed");
         let low =
             crate::mir::low::LowFunction::from_mid(&mid).expect("LowMIR lowering must succeed");
         low.verify().expect("LowMIR verification must succeed");
