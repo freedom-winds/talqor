@@ -1064,6 +1064,13 @@ fn rewrite_list_data_loads(func: &mut MirFunction) -> bool {
                 continue;
             }
             let mut shapes = initial_shape_analysis(func);
+            if let Some(preheader) = loop_info.preheader {
+                if dom.dominates(preheader, *block_id) {
+                    for pre_stmt in &func.blocks[preheader as usize].stmts {
+                        apply_shape_statement(&mut shapes, pre_stmt);
+                    }
+                }
+            }
             for (stmt_idx, stmt) in func.blocks[*block_id as usize].stmts.iter_mut().enumerate() {
                 if Some(*block_id) == guard.update_block
                     && guard
@@ -1073,6 +1080,7 @@ fn rewrite_list_data_loads(func: &mut MirFunction) -> bool {
                     apply_shape_statement(&mut shapes, stmt);
                     continue;
                 }
+                let use_site = (*block_id, stmt_idx);
                 if let MirStmt::Assign(
                     _,
                     MirRValue::RuntimeCall {
@@ -1083,15 +1091,20 @@ fn rewrite_list_data_loads(func: &mut MirFunction) -> bool {
                     },
                 ) = stmt
                 {
+                    let matches_guarded_index = |op: &MirOperand| -> bool {
+                        local_operand(op).is_some_and(|idx| {
+                            idx == guard.index
+                                || guard.index_copies.get(&idx).is_some_and(|&def_site| {
+                                    stmt_strictly_dominates(&dom, def_site, use_site)
+                                })
+                        })
+                    };
                     if callee == "talqor_list_get_data" && args.len() == 2 {
                         let list_ok = args
                             .first()
                             .and_then(local_operand)
                             .is_some_and(|list| guard.aliases.contains(&list));
-                        let index_ok = args
-                            .get(1)
-                            .and_then(local_operand)
-                            .is_some_and(|idx| idx == guard.index);
+                        let index_ok = args.get(1).is_some_and(matches_guarded_index);
                         if list_ok
                             && index_ok
                             && operand_has_shape(&shapes, &args[0], TyKind::untyped_list())
@@ -1101,6 +1114,25 @@ fn rewrite_list_data_loads(func: &mut MirFunction) -> bool {
                             *arg_types = intrinsic.arg_types();
                             *ret_ty = intrinsic.ret_ty();
                             changed = true;
+                        }
+                    } else if guard.proven_nonnegative
+                        && typed_list_access_expected_arity(callee)
+                            .is_some_and(|expected| args.len() == expected)
+                    {
+                        let list_ok = args
+                            .first()
+                            .and_then(local_operand)
+                            .is_some_and(|list| guard.aliases.contains(&list));
+                        let index_ok = args.get(1).is_some_and(matches_guarded_index);
+                        if list_ok
+                            && index_ok
+                            && operand_has_shape(&shapes, &args[0], TyKind::untyped_list())
+                            && args.last() != Some(&MirOperand::ConstInt(0))
+                        {
+                            if let Some(check_mode) = args.last_mut() {
+                                *check_mode = MirOperand::ConstInt(0);
+                                changed = true;
+                            }
                         }
                     }
                 }
@@ -1524,7 +1556,13 @@ fn append_block_is_filter_arm(func: &MirFunction, append_block: BlockId) -> bool
                         func,
                         ..
                     },
-                ) if func == "talqor_intrinsic_list_get_data_fused_i64"
+                ) if matches!(
+                    func.as_str(),
+                    "talqor_intrinsic_list_get_data_fused_i64"
+                        | "talqor_intrinsic_typed_list_load_i64"
+                        | "talqor_intrinsic_typed_list_load_f64"
+                        | "talqor_intrinsic_typed_list_load_ptr"
+                )
             )
         })
     })
@@ -2038,9 +2076,22 @@ fn resolve_loop_invariant_const_int(
     }
 }
 
+fn typed_list_access_expected_arity(callee: &str) -> Option<usize> {
+    match callee {
+        "talqor_intrinsic_typed_list_load_i64" | "talqor_intrinsic_typed_list_load_f64" => Some(3),
+        "talqor_intrinsic_typed_list_load_ptr"
+        | "talqor_intrinsic_typed_list_store_i64"
+        | "talqor_intrinsic_typed_list_store_f64" => Some(4),
+        "talqor_intrinsic_typed_list_store_ptr" => Some(6),
+        _ => None,
+    }
+}
+
 struct LoopListLoadGuard {
     aliases: BTreeSet<LocalId>,
     index: LocalId,
+    index_copies: BTreeMap<LocalId, (BlockId, usize)>,
+    proven_nonnegative: bool,
     then_block: BlockId,
     update_block: Option<BlockId>,
     update_stmt_idx: Option<usize>,
@@ -2066,7 +2117,7 @@ fn list_guard_for_loop(
     };
     if !loop_info.body.contains(then_block) || loop_info.body.contains(else_block) {
         return None;
-    }
+    };
     let cond_local = local_operand(cond)?;
     let (cond_stmt_idx, MirRValue::BinaryOp(BinaryOp::Lt, left, right, TyKind::Bool)) =
         last_defining_rvalue_in_block(header, cond_local)?
@@ -2088,15 +2139,26 @@ fn list_guard_for_loop(
     {
         return None;
     }
-    let list = length_local_source(
+    let (list, len_block, len_stmt_idx) = length_local_source(
         func,
         len_local,
         loop_info,
         cond_stmt_idx,
         &TyKind::untyped_list(),
     )?;
-    let aliases = list_aliases(func, list);
-    if !list_aliases_stable_in_loop(func, loop_info, &aliases, escape) {
+    let aliases = must_equal_list_aliases(func, dom, list, (len_block, len_stmt_idx), loop_info)?;
+    let may_aliases = list_aliases(func, list);
+    if !preheader_tail_preserves_list_length(
+        func,
+        len_block,
+        len_stmt_idx,
+        &aliases,
+        &may_aliases,
+        escape,
+    ) {
+        return None;
+    }
+    if !list_aliases_stable_in_loop(func, loop_info, &aliases, &may_aliases, escape) {
         return None;
     }
 
@@ -2110,37 +2172,83 @@ fn list_guard_for_loop(
         }
     }
 
-    let (update_block, update_stmt_idx, after_update_blocks) = match index_defs.as_slice() {
-        [] => (None, None, BTreeSet::new()),
-        [(upd_block, upd_idx)] => {
-            if let Some(ind) = induction
-                .iter()
-                .find(|info| info.loop_header == loop_info.header && info.local == index)
-            {
-                if ind.update_op != InductionUpdateOp::Add || ind.step != MirOperand::ConstInt(1) {
+    let start_const = loop_info
+        .preheader
+        .and_then(|ph| unique_assigned_const_int_in_block(func, ph, index))
+        .or_else(|| unique_dominating_const_int(func, dom, loop_info, index));
+    if start_const.is_some_and(|start| start < 0) {
+        return None;
+    }
+
+    let (update_block, update_stmt_idx, after_update_blocks, proven_nonnegative) =
+        match index_defs.as_slice() {
+            [] => (
+                None,
+                None,
+                BTreeSet::new(),
+                start_const.is_some_and(|start| start >= 0),
+            ),
+            [(upd_block, upd_idx)] => {
+                if *upd_block == loop_info.header {
                     return None;
                 }
-            }
-            if let Some(preheader) = loop_info.preheader {
-                if let Some(start) = unique_assigned_const_int_in_block(func, preheader, index) {
-                    if start < 0 {
+                let matched_ind = induction
+                    .iter()
+                    .find(|info| info.loop_header == loop_info.header && info.local == index);
+                if let Some(ind) = matched_ind {
+                    if ind.update_op != InductionUpdateOp::Add || ind.step != MirOperand::ConstInt(1)
+                    {
                         return None;
                     }
                 }
+                let after = blocks_reachable_after_update(cfg, loop_info, *upd_block);
+                if after.contains(upd_block) {
+                    return None;
+                }
+                let step_is_unit_add = matched_ind.is_some_and(|ind| {
+                    ind.update_op == InductionUpdateOp::Add && ind.step == MirOperand::ConstInt(1)
+                });
+                let nonneg = start_const.is_some_and(|start| start >= 0) && step_is_unit_add;
+                (Some(*upd_block), Some(*upd_idx), after, nonneg)
             }
-            let after = blocks_reachable_after_update(cfg, loop_info, *upd_block);
-            if after.contains(upd_block) {
-                return None;
-            }
-            (Some(*upd_block), Some(*upd_idx), after)
-        }
-        _ => return None,
-    };
+            _ => return None,
+        };
 
-    let _ = dom;
+    let mut index_copies = BTreeMap::new();
+    for local in &func.locals {
+        if local.id == index || (local.id as usize) < func.sig.params.len() {
+            continue;
+        }
+        let mut defs = Vec::new();
+        for block in &func.blocks {
+            for (s_idx, stmt) in block.stmts.iter().enumerate() {
+                let MirStmt::Assign(dst, rvalue) = stmt;
+                if *dst == local.id {
+                    defs.push((block.id, s_idx, rvalue));
+                }
+            }
+        }
+        let [(def_b, def_s, MirRValue::Use(MirOperand::Local(src)))] = defs.as_slice() else {
+            continue;
+        };
+        if *src != index
+            || *def_b == loop_info.header
+            || !loop_info.body.contains(def_b)
+            || !dom.dominates(*then_block, *def_b)
+            || after_update_blocks.contains(def_b)
+            || (Some(*def_b) == update_block
+                && update_stmt_idx.is_some_and(|upd_s| *def_s >= upd_s))
+        {
+            continue;
+        }
+        index_copies.insert(local.id, (*def_b, *def_s));
+    }
+
     Some(LoopListLoadGuard {
         aliases,
         index,
+        index_copies,
+        proven_nonnegative,
         then_block: *then_block,
         update_block,
         update_stmt_idx,
@@ -2170,88 +2278,271 @@ fn blocks_reachable_after_update(
     visited
 }
 
-fn list_aliases_stable_in_loop(
+fn must_equal_list_aliases(
     func: &MirFunction,
+    dom: &DominatorTree,
+    root_list: LocalId,
+    len_site: (BlockId, usize),
     loop_info: &LoopInfo,
-    aliases: &BTreeSet<LocalId>,
-    escape: &EscapeAnalysis,
-) -> bool {
-    if aliases
-        .iter()
-        .any(|alias| local_defined_in_blocks(func, *alias, &loop_info.body))
-    {
-        return false;
+) -> Option<BTreeSet<LocalId>> {
+    let mut loop_blocks = loop_info.body.clone();
+    loop_blocks.insert(loop_info.header);
+    if local_defined_in_blocks(func, root_list, &loop_blocks) {
+        return None;
     }
-    let proven_fresh_local = aliases
-        .iter()
-        .all(|alias| (*alias as usize) >= func.sig.params.len())
-        && list_source_local_for_aliases(func, aliases).is_some()
-        && !aliases
-            .iter()
-            .any(|alias| escapes_during_execution(escape, *alias));
-    let mut saw_external_mutator = false;
 
-    for block_id in &loop_info.body {
-        for stmt in &func.blocks[*block_id as usize].stmts {
-            let MirStmt::Assign(_, rvalue) = stmt;
-            let uses_alias = aliases
-                .iter()
-                .any(|alias| rvalue_uses_local(rvalue, *alias));
-            if uses_alias {
-                let MirRValue::RuntimeCall {
-                    func: callee, args, ..
-                } = rvalue
-                else {
-                    return false;
-                };
-                let first_is_alias = args
-                    .first()
-                    .and_then(local_operand)
-                    .is_some_and(|local| aliases.contains(&local));
-                let tail_uses_alias = args
-                    .iter()
-                    .skip(1)
-                    .any(|arg| aliases.iter().any(|alias| operand_uses_local(arg, *alias)));
-                if !first_is_alias
-                    || tail_uses_alias
-                    || !matches!(
-                        callee.as_str(),
-                        "talqor_list_len"
-                            | "talqor_intrinsic_list_len_known"
-                            | "talqor_list_get_tag"
-                            | "talqor_list_get_data"
-                            | "talqor_list_get_data_f64"
-                            | "talqor_intrinsic_list_get_data_fused_i64"
-                            | "talqor_list_slice"
-                            | "talqor_iter_from_list"
-                            | "talqor_arc_retain"
-                    )
-                {
-                    return false;
-                }
+    let mut stmt_def_counts = BTreeMap::<LocalId, usize>::new();
+    let mut single_defs = BTreeMap::<LocalId, (BlockId, usize, &MirRValue)>::new();
+    for block in &func.blocks {
+        for (stmt_idx, stmt) in block.stmts.iter().enumerate() {
+            let MirStmt::Assign(dst, rvalue) = stmt;
+            let count = stmt_def_counts.entry(*dst).or_insert(0);
+            *count += 1;
+            if *count == 1 {
+                single_defs.insert(*dst, (block.id, stmt_idx, rvalue));
             } else {
-                match rvalue {
-                    MirRValue::Call { .. } | MirRValue::ClosureCall { .. } => {
-                        saw_external_mutator = true;
-                    }
-                    MirRValue::RuntimeCall { func: callee, .. } => {
-                        if !matches!(
-                            classify_runtime_call(callee),
-                            RuntimeEffect::Pure
-                                | RuntimeEffect::ReadOnly
-                                | RuntimeEffect::AllocOnly
-                        ) && callee != "talqor_arc_retain"
-                        {
-                            saw_external_mutator = true;
-                        }
-                    }
-                    _ => {}
-                }
+                single_defs.remove(dst);
             }
         }
     }
 
-    proven_fresh_local || !saw_external_mutator
+    let param_count = func.sig.params.len();
+    let is_single_def_outside_loop = |local: LocalId| -> bool {
+        let defs = stmt_def_counts.get(&local).copied().unwrap_or(0);
+        if (local as usize) < param_count {
+            defs == 0
+        } else {
+            defs == 1
+                && single_defs.get(&local).is_some_and(|&(def_block, _, _)| {
+                    !loop_blocks.contains(&def_block)
+                        && dom.dominates(def_block, loop_info.header)
+                })
+        }
+    };
+    let def_dominates_site = |local: LocalId, site: (BlockId, usize)| -> bool {
+        if (local as usize) < param_count {
+            stmt_def_counts.get(&local).copied().unwrap_or(0) == 0
+        } else {
+            single_defs
+                .get(&local)
+                .is_some_and(|&(def_b, def_idx, _)| {
+                    stmt_strictly_dominates(dom, (def_b, def_idx), site)
+                })
+        }
+    };
+
+    let mut must_aliases = BTreeSet::from([root_list]);
+    if !is_single_def_outside_loop(root_list) || !def_dominates_site(root_list, len_site) {
+        return Some(must_aliases);
+    }
+
+    loop {
+        let before = must_aliases.len();
+        for (&dst, &(dst_block, dst_idx, rvalue)) in &single_defs {
+            if !is_single_def_outside_loop(dst) || !def_dominates_site(dst, len_site) {
+                continue;
+            }
+            let MirRValue::Use(MirOperand::Local(src)) = rvalue else {
+                continue;
+            };
+            if !is_single_def_outside_loop(*src)
+                || !def_dominates_site(*src, (dst_block, dst_idx))
+                || !def_dominates_site(*src, len_site)
+            {
+                continue;
+            }
+            if must_aliases.contains(src) || must_aliases.contains(&dst) {
+                must_aliases.insert(dst);
+                must_aliases.insert(*src);
+            }
+        }
+        if must_aliases.len() == before {
+            return Some(must_aliases);
+        }
+    }
+}
+
+fn compute_proven_fresh_local_list(
+    func: &MirFunction,
+    may_aliases: &BTreeSet<LocalId>,
+    escape: &EscapeAnalysis,
+) -> bool {
+    may_aliases.iter().all(|alias| {
+        (*alias as usize) >= func.sig.params.len() && escape.pointer_locals.contains(alias)
+    }) && list_source_local_for_aliases(func, may_aliases).is_some()
+        && !may_aliases
+            .iter()
+            .any(|alias| escapes_during_execution(escape, *alias))
+}
+
+fn stmt_preserves_list_guard(
+    func: &MirFunction,
+    stmt: &MirStmt,
+    must_aliases: &BTreeSet<LocalId>,
+    may_aliases: &BTreeSet<LocalId>,
+    proven_fresh_local: bool,
+    escape: &EscapeAnalysis,
+) -> bool {
+    let MirStmt::Assign(dst, rvalue) = stmt;
+    if must_aliases.contains(dst) {
+        return false;
+    }
+    if matches!(rvalue, MirRValue::Call { .. } | MirRValue::ClosureCall { .. }) {
+        return false;
+    }
+    let uses_may_alias = may_aliases
+        .iter()
+        .any(|alias| rvalue_uses_local(rvalue, *alias));
+    if uses_may_alias {
+        if matches!(rvalue, MirRValue::Use(MirOperand::Local(_))) {
+            return true;
+        }
+        let MirRValue::RuntimeCall {
+            func: callee, args, ..
+        } = rvalue
+        else {
+            return false;
+        };
+        if callee == "talqor_arc_retain"
+            && args.len() == 2
+            && args
+                .get(1)
+                .and_then(local_operand)
+                .is_some_and(|local| may_aliases.contains(&local))
+        {
+            return true;
+        }
+        let first_is_alias = args
+            .first()
+            .and_then(local_operand)
+            .is_some_and(|local| may_aliases.contains(&local));
+        let tail_uses_alias = args
+            .iter()
+            .skip(1)
+            .any(|arg| may_aliases.iter().any(|alias| operand_uses_local(arg, *alias)));
+        return first_is_alias
+            && !tail_uses_alias
+            && matches!(
+                callee.as_str(),
+                "talqor_list_len"
+                    | "talqor_intrinsic_list_len_known"
+                    | "talqor_list_get_tag"
+                    | "talqor_list_get_data"
+                    | "talqor_list_get_data_f64"
+                    | "talqor_intrinsic_list_get_data_fused_i64"
+                    | "talqor_intrinsic_typed_list_load_i64"
+                    | "talqor_intrinsic_typed_list_load_f64"
+                    | "talqor_intrinsic_typed_list_load_ptr"
+                    | "talqor_intrinsic_typed_list_store_i64"
+                    | "talqor_intrinsic_typed_list_store_f64"
+                    | "talqor_intrinsic_typed_list_store_ptr"
+                    | "talqor_list_set"
+                    | "talqor_list_set_f64"
+                    | "talqor_list_slice"
+                    | "talqor_list_clone_to_dynamic"
+                    | "talqor_list_clone_to_typed"
+                    | "talqor_iter_from_list"
+                    | "talqor_arc_retain"
+            );
+    }
+
+    if let MirRValue::RuntimeCall {
+        func: callee, args, ..
+    } = rvalue
+    {
+        let is_fresh_non_aliasing_push = matches!(
+            callee.as_str(),
+            "talqor_typed_list_push_i64"
+                | "talqor_typed_list_push_f64"
+                | "talqor_typed_list_push_ptr"
+                | "talqor_list_push"
+                | "talqor_list_push_f64"
+                | "talqor_append"
+                | "talqor_intrinsic_list_push_reserved"
+        ) && args.first().and_then(local_operand).is_some_and(|target| {
+            let target_aliases = list_aliases(func, target);
+            target_aliases.is_disjoint(may_aliases)
+                && compute_proven_fresh_local_list(func, &target_aliases, escape)
+        });
+        let non_mutating = matches!(
+            classify_runtime_call(callee),
+            RuntimeEffect::Pure | RuntimeEffect::ReadOnly | RuntimeEffect::AllocOnly
+        ) || matches!(
+            callee.as_str(),
+            "talqor_arc_retain"
+                | "talqor_arc_release"
+                | "talqor_intrinsic_typed_list_store_i64"
+                | "talqor_intrinsic_typed_list_store_f64"
+                | "talqor_intrinsic_typed_list_store_ptr"
+                | "talqor_intrinsic_mem_store_i64"
+                | "talqor_intrinsic_mem_store_f64"
+                | "talqor_intrinsic_obj_store_ptr"
+                | "talqor_intrinsic_struct_unbox"
+                | "talqor_list_set"
+                | "talqor_list_set_f64"
+                | "talqor_vec_set"
+        ) || is_fresh_non_aliasing_push;
+        if !non_mutating && !proven_fresh_local {
+            return false;
+        }
+    }
+    true
+}
+
+fn preheader_tail_preserves_list_length(
+    func: &MirFunction,
+    preheader: BlockId,
+    len_stmt_idx: usize,
+    must_aliases: &BTreeSet<LocalId>,
+    may_aliases: &BTreeSet<LocalId>,
+    escape: &EscapeAnalysis,
+) -> bool {
+    let proven_fresh_local = compute_proven_fresh_local_list(func, may_aliases, escape);
+    func.blocks[preheader as usize].stmts[len_stmt_idx + 1..]
+        .iter()
+        .all(|stmt| {
+            stmt_preserves_list_guard(
+                func,
+                stmt,
+                must_aliases,
+                may_aliases,
+                proven_fresh_local,
+                escape,
+            )
+        })
+}
+
+fn list_aliases_stable_in_loop(
+    func: &MirFunction,
+    loop_info: &LoopInfo,
+    must_aliases: &BTreeSet<LocalId>,
+    may_aliases: &BTreeSet<LocalId>,
+    escape: &EscapeAnalysis,
+) -> bool {
+    let mut loop_blocks = loop_info.body.clone();
+    loop_blocks.insert(loop_info.header);
+    if must_aliases
+        .iter()
+        .any(|alias| local_defined_in_blocks(func, *alias, &loop_blocks))
+    {
+        return false;
+    }
+    let proven_fresh_local = compute_proven_fresh_local_list(func, may_aliases, escape);
+    for block_id in &loop_blocks {
+        for stmt in &func.blocks[*block_id as usize].stmts {
+            if !stmt_preserves_list_guard(
+                func,
+                stmt,
+                must_aliases,
+                may_aliases,
+                proven_fresh_local,
+                escape,
+            ) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn list_source_local_for_aliases(
@@ -2270,7 +2561,16 @@ fn list_source_local_for_aliases(
                 MirRValue::RuntimeCall { func: callee, .. }
                     if matches!(
                         callee.as_str(),
-                        "talqor_list_new" | "talqor_list_with_capacity" | "talqor_list_slice"
+                        "talqor_list_new"
+                            | "talqor_list_with_capacity"
+                            | "talqor_list_slice"
+                            | "talqor_typed_list_with_capacity"
+                            | "talqor_typed_list_fill_i64"
+                            | "talqor_typed_list_fill_f64"
+                            | "talqor_list_fill_dynamic"
+                            | "talqor_list_clone_to_dynamic"
+                            | "talqor_list_clone_to_typed"
+                            | "talqor_list_cast_from_tagged"
                     ) =>
                 {
                     if found.is_some() {
@@ -2291,39 +2591,64 @@ fn length_local_source(
     loop_info: &LoopInfo,
     cond_stmt_idx: usize,
     ty: &TyKind,
-) -> Option<LocalId> {
-    let mut defs = Vec::new();
-    for block in &func.blocks {
-        for (stmt_idx, stmt) in block.stmts.iter().enumerate() {
-            let MirStmt::Assign(dst, rvalue) = stmt;
-            if *dst == len_local {
-                defs.push((block.id, stmt_idx, rvalue));
+) -> Option<(LocalId, BlockId, usize)> {
+    let preheader = loop_info.preheader?;
+    let mut current = len_local;
+    let mut current_upper_block = loop_info.header;
+    let mut current_upper_idx = cond_stmt_idx;
+    let mut seen = BTreeSet::new();
+    while seen.insert(current) {
+        if (current as usize) < func.sig.params.len() {
+            return None;
+        }
+        let mut defs = Vec::new();
+        for block in &func.blocks {
+            for (stmt_idx, stmt) in block.stmts.iter().enumerate() {
+                let MirStmt::Assign(dst, rvalue) = stmt;
+                if *dst == current {
+                    defs.push((block.id, stmt_idx, rvalue));
+                }
             }
         }
+        let [(block_id, def_stmt_idx, rvalue)] = defs.as_slice() else {
+            return None;
+        };
+        let valid_block = if current_upper_block == loop_info.header {
+            (*block_id == loop_info.header && *def_stmt_idx < current_upper_idx)
+                || *block_id == preheader
+        } else {
+            *block_id == preheader && *def_stmt_idx < current_upper_idx
+        };
+        if !valid_block {
+            return None;
+        }
+        match rvalue {
+            MirRValue::Use(MirOperand::Local(src)) => {
+                current = *src;
+                current_upper_block = *block_id;
+                current_upper_idx = *def_stmt_idx;
+            }
+            MirRValue::RuntimeCall {
+                func: callee, args, ..
+            } => {
+                if *block_id != preheader {
+                    return None;
+                }
+                if ty.is_list()
+                    && !matches!(
+                        callee.as_str(),
+                        "talqor_list_len" | "talqor_intrinsic_list_len_known"
+                    )
+                {
+                    return None;
+                }
+                let list_src = args.first().and_then(local_operand)?;
+                return Some((list_src, *block_id, *def_stmt_idx));
+            }
+            _ => return None,
+        }
     }
-    let [(block_id, def_stmt_idx, rvalue)] = defs.as_slice() else {
-        return None;
-    };
-    let valid_block = (*block_id == loop_info.header && *def_stmt_idx < cond_stmt_idx)
-        || Some(*block_id) == loop_info.preheader;
-    if !valid_block {
-        return None;
-    }
-    let MirRValue::RuntimeCall {
-        func: callee, args, ..
-    } = rvalue
-    else {
-        return None;
-    };
-    if ty.is_list()
-        && !matches!(
-            callee.as_str(),
-            "talqor_list_len" | "talqor_intrinsic_list_len_known"
-        )
-    {
-        return None;
-    }
-    args.first().and_then(local_operand)
+    None
 }
 
 fn local_defined_in_blocks(func: &MirFunction, local: LocalId, blocks: &BTreeSet<BlockId>) -> bool {
@@ -3105,5 +3430,908 @@ mod tests {
             terminator: Some(MirTerminator::ReturnVoid),
         });
         assert!(!TypedI64BufferPass.run(&mut outer_reentry, &mut ctx).changed);
+    }
+
+    #[test]
+    fn specializes_typed_list_loads_and_stores_to_unchecked_check_mode_zero_in_proven_loops() {
+        let node_ty = TyKind::Class("Node".to_string());
+        let list_int_ty = TyKind::list_of(TyKind::Int64);
+        let list_f64_ty = TyKind::list_of(TyKind::Float64);
+        let list_node_ty = TyKind::list_of(node_ty.clone());
+
+        let make_guarded_loop = |start: i64, push_in_loop: bool| -> MirModule {
+            let mut body_stmts = vec![
+                // ForRange body copy `i = i_index`
+                MirStmt::Assign(4, MirRValue::Use(MirOperand::Local(1))),
+                MirStmt::Assign(
+                    6,
+                    MirRValue::RuntimeCall {
+                        func: MirRuntimeIntrinsic::TypedListLoadI64
+                            .runtime_name()
+                            .to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::Local(4),
+                            MirOperand::ConstInt(1),
+                        ],
+                        arg_types: MirRuntimeIntrinsic::TypedListLoadI64.arg_types(),
+                        ret_ty: MirRuntimeIntrinsic::TypedListLoadI64.ret_ty(),
+                    },
+                ),
+                MirStmt::Assign(
+                    7,
+                    MirRValue::RuntimeCall {
+                        func: MirRuntimeIntrinsic::TypedListStoreI64
+                            .runtime_name()
+                            .to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::Local(4),
+                            MirOperand::Local(6),
+                            MirOperand::ConstInt(1),
+                        ],
+                        arg_types: MirRuntimeIntrinsic::TypedListStoreI64.arg_types(),
+                        ret_ty: MirRuntimeIntrinsic::TypedListStoreI64.ret_ty(),
+                    },
+                ),
+            ];
+            if push_in_loop {
+                body_stmts.push(MirStmt::Assign(
+                    7,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_typed_list_push_i64".to_string(),
+                        args: vec![MirOperand::Local(0), MirOperand::ConstInt(5)],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Void,
+                    },
+                ));
+            }
+            MirModule {
+                externs: vec![],
+                type_layouts: Default::default(),
+                functions: vec![MirFunction {
+                    name: "typed_for_range".to_string(),
+                    sig: MirFuncSig {
+                        params: vec![list_int_ty.clone()],
+                        return_ty: TyKind::Void,
+                    },
+                    locals: vec![
+                        MirLocal {
+                            id: 0,
+                            name: "xs".to_string(),
+                            ty: list_int_ty.clone(),
+                        },
+                        MirLocal {
+                            id: 1,
+                            name: "i_index".to_string(),
+                            ty: TyKind::Int64,
+                        },
+                        MirLocal {
+                            id: 2,
+                            name: "len_tmp".to_string(),
+                            ty: TyKind::Int64,
+                        },
+                        MirLocal {
+                            id: 3,
+                            name: "i_stop".to_string(),
+                            ty: TyKind::Int64,
+                        },
+                        MirLocal {
+                            id: 4,
+                            name: "i".to_string(),
+                            ty: TyKind::Int64,
+                        },
+                        MirLocal {
+                            id: 5,
+                            name: "cond".to_string(),
+                            ty: TyKind::Bool,
+                        },
+                        MirLocal {
+                            id: 6,
+                            name: "val".to_string(),
+                            ty: TyKind::Int64,
+                        },
+                        MirLocal {
+                            id: 7,
+                            name: "sink".to_string(),
+                            ty: TyKind::Int64,
+                        },
+                        MirLocal {
+                            id: 8,
+                            name: "next_i".to_string(),
+                            ty: TyKind::Int64,
+                        },
+                    ],
+                    blocks: vec![
+                        MirBlock {
+                            id: 0,
+                            stmts: vec![
+                                MirStmt::Assign(
+                                    2,
+                                    MirRValue::RuntimeCall {
+                                        func: MirRuntimeIntrinsic::ListLenKnown
+                                            .runtime_name()
+                                            .to_string(),
+                                        args: vec![MirOperand::Local(0)],
+                                        arg_types: MirRuntimeIntrinsic::ListLenKnown.arg_types(),
+                                        ret_ty: MirRuntimeIntrinsic::ListLenKnown.ret_ty(),
+                                    },
+                                ),
+                                MirStmt::Assign(1, MirRValue::Use(MirOperand::ConstInt(start))),
+                                MirStmt::Assign(3, MirRValue::Use(MirOperand::Local(2))),
+                            ],
+                            terminator: Some(MirTerminator::Goto(1)),
+                        },
+                        MirBlock {
+                            id: 1,
+                            stmts: vec![MirStmt::Assign(
+                                5,
+                                MirRValue::BinaryOp(
+                                    BinaryOp::Lt,
+                                    MirOperand::Local(1),
+                                    MirOperand::Local(3),
+                                    TyKind::Bool,
+                                ),
+                            )],
+                            terminator: Some(MirTerminator::Branch {
+                                cond: MirOperand::Local(5),
+                                then_block: 2,
+                                else_block: 4,
+                            }),
+                        },
+                        MirBlock {
+                            id: 2,
+                            stmts: body_stmts,
+                            terminator: Some(MirTerminator::Goto(3)),
+                        },
+                        MirBlock {
+                            id: 3,
+                            stmts: vec![
+                                MirStmt::Assign(
+                                    8,
+                                    MirRValue::BinaryOp(
+                                        BinaryOp::Add,
+                                        MirOperand::Local(1),
+                                        MirOperand::ConstInt(1),
+                                        TyKind::Int64,
+                                    ),
+                                ),
+                                MirStmt::Assign(1, MirRValue::Use(MirOperand::Local(8))),
+                            ],
+                            terminator: Some(MirTerminator::Goto(1)),
+                        },
+                        MirBlock {
+                            id: 4,
+                            stmts: vec![],
+                            terminator: Some(MirTerminator::ReturnVoid),
+                        },
+                    ],
+                    is_closure_body: false,
+                    is_async_resume: false,
+                    moved_locals: HashSet::new(),
+                }],
+            }
+        };
+
+        let mut ok_i64 = make_guarded_loop(0, false);
+        assert!(
+            ListFusedElementLoadPass
+                .run(&mut ok_i64, &mut PassContext::new(OptLevel::O2))
+                .changed
+        );
+        crate::mir::opt::verify_module(&ok_i64).expect("specialized i64 loop MIR must verify");
+        for stmt in &ok_i64.functions[0].blocks[2].stmts[1..=2] {
+            let MirStmt::Assign(_, MirRValue::RuntimeCall { args, .. }) = stmt else {
+                panic!("expected typed list intrinsic");
+            };
+            assert_eq!(args.last(), Some(&MirOperand::ConstInt(0)));
+        }
+
+        // Also verify `TypedListLoadF64`, `TypedListStoreF64`, `TypedListLoadPtr`, and `TypedListStorePtr`.
+        let mut ok_f64_ptr = make_guarded_loop(0, false);
+        ok_f64_ptr.functions[0].sig.params = vec![list_f64_ty.clone(), list_node_ty.clone()];
+        ok_f64_ptr.functions[0].locals[0].ty = list_f64_ty;
+        ok_f64_ptr.functions[0].locals.push(MirLocal {
+            id: 9,
+            name: "fval".to_string(),
+            ty: TyKind::Float64,
+        });
+        ok_f64_ptr.functions[0].blocks[2].stmts = vec![
+            MirStmt::Assign(
+                9,
+                MirRValue::RuntimeCall {
+                    func: MirRuntimeIntrinsic::TypedListLoadF64
+                        .runtime_name()
+                        .to_string(),
+                    args: vec![
+                        MirOperand::Local(0),
+                        MirOperand::Local(1),
+                        MirOperand::ConstInt(1),
+                    ],
+                    arg_types: MirRuntimeIntrinsic::TypedListLoadF64.arg_types(),
+                    ret_ty: MirRuntimeIntrinsic::TypedListLoadF64.ret_ty(),
+                },
+            ),
+            MirStmt::Assign(
+                7,
+                MirRValue::RuntimeCall {
+                    func: MirRuntimeIntrinsic::TypedListStoreF64
+                        .runtime_name()
+                        .to_string(),
+                    args: vec![
+                        MirOperand::Local(0),
+                        MirOperand::Local(1),
+                        MirOperand::Local(9),
+                        MirOperand::ConstInt(1),
+                    ],
+                    arg_types: MirRuntimeIntrinsic::TypedListStoreF64.arg_types(),
+                    ret_ty: MirRuntimeIntrinsic::TypedListStoreF64.ret_ty(),
+                },
+            ),
+            MirStmt::Assign(
+                6,
+                MirRValue::RuntimeCall {
+                    func: MirRuntimeIntrinsic::TypedListLoadPtr
+                        .runtime_name()
+                        .to_string(),
+                    args: vec![
+                        MirOperand::Local(0),
+                        MirOperand::Local(1),
+                        MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
+                        MirOperand::ConstInt(1),
+                    ],
+                    arg_types: MirRuntimeIntrinsic::TypedListLoadPtr.arg_types(),
+                    ret_ty: MirRuntimeIntrinsic::TypedListLoadPtr.ret_ty(),
+                },
+            ),
+            MirStmt::Assign(
+                7,
+                MirRValue::RuntimeCall {
+                    func: MirRuntimeIntrinsic::TypedListStorePtr
+                        .runtime_name()
+                        .to_string(),
+                    args: vec![
+                        MirOperand::Local(0),
+                        MirOperand::Local(1),
+                        MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
+                        MirOperand::Local(6),
+                        MirOperand::ConstInt(0),
+                        MirOperand::ConstInt(1),
+                    ],
+                    arg_types: MirRuntimeIntrinsic::TypedListStorePtr.arg_types(),
+                    ret_ty: MirRuntimeIntrinsic::TypedListStorePtr.ret_ty(),
+                },
+            ),
+        ];
+        ok_f64_ptr.functions[0].sig.params = vec![list_node_ty];
+        assert!(
+            ListFusedElementLoadPass
+                .run(&mut ok_f64_ptr, &mut PassContext::new(OptLevel::O2))
+                .changed
+        );
+        crate::mir::opt::verify_module(&ok_f64_ptr)
+            .expect("specialized f64/ptr loop MIR must verify");
+        for stmt in &ok_f64_ptr.functions[0].blocks[2].stmts {
+            let MirStmt::Assign(_, MirRValue::RuntimeCall { args, .. }) = stmt else {
+                panic!("expected typed list intrinsic");
+            };
+            assert_eq!(args.last(), Some(&MirOperand::ConstInt(0)));
+        }
+
+        // Negative start (`-1`) or mutating push on `xs` in loop must NOT drop bounds check (`check_mode = 1` stays).
+        let mut neg_start = make_guarded_loop(-1, false);
+        assert!(
+            !ListFusedElementLoadPass
+                .run(&mut neg_start, &mut PassContext::new(OptLevel::O2))
+                .changed
+        );
+        let mut mutated_in_loop = make_guarded_loop(0, true);
+        assert!(
+            !ListFusedElementLoadPass
+                .run(&mut mutated_in_loop, &mut PassContext::new(OptLevel::O2))
+                .changed
+        );
+    }
+
+    #[test]
+    fn p0_bce_1_rejects_multi_assigned_branch_alias_while_specializing_must_equal_list() {
+        let list_int_ty = TyKind::list_of(TyKind::Int64);
+
+        // `chosen = big; if flag { chosen = small }; for i in 0..len(big) { chosen[i] = 0x41414141 }`
+        // MUST keep `check_mode != 0` on `chosen[i]`.
+        let mut branch_alias = MirModule {
+            externs: vec![],
+            type_layouts: Default::default(),
+            functions: vec![MirFunction {
+                name: "p0_bce_1_branch_alias".to_string(),
+                sig: MirFuncSig {
+                    params: vec![list_int_ty.clone(), list_int_ty.clone(), TyKind::Bool],
+                    return_ty: TyKind::Void,
+                },
+                locals: vec![
+                    MirLocal {
+                        id: 0,
+                        name: "big".to_string(),
+                        ty: list_int_ty.clone(),
+                    },
+                    MirLocal {
+                        id: 1,
+                        name: "small".to_string(),
+                        ty: list_int_ty.clone(),
+                    },
+                    MirLocal {
+                        id: 2,
+                        name: "flag".to_string(),
+                        ty: TyKind::Bool,
+                    },
+                    MirLocal {
+                        id: 3,
+                        name: "chosen".to_string(),
+                        ty: list_int_ty.clone(),
+                    },
+                    MirLocal {
+                        id: 4,
+                        name: "i_index".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 5,
+                        name: "len_tmp".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 6,
+                        name: "i_stop".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 7,
+                        name: "i".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 8,
+                        name: "cond".to_string(),
+                        ty: TyKind::Bool,
+                    },
+                    MirLocal {
+                        id: 9,
+                        name: "sink".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 10,
+                        name: "next_i".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                ],
+                blocks: vec![
+                    MirBlock {
+                        id: 0,
+                        stmts: vec![MirStmt::Assign(3, MirRValue::Use(MirOperand::Local(0)))],
+                        terminator: Some(MirTerminator::Branch {
+                            cond: MirOperand::Local(2),
+                            then_block: 1,
+                            else_block: 2,
+                        }),
+                    },
+                    MirBlock {
+                        id: 1,
+                        stmts: vec![MirStmt::Assign(3, MirRValue::Use(MirOperand::Local(1)))],
+                        terminator: Some(MirTerminator::Goto(2)),
+                    },
+                    MirBlock {
+                        id: 2,
+                        stmts: vec![
+                            MirStmt::Assign(
+                                5,
+                                MirRValue::RuntimeCall {
+                                    func: MirRuntimeIntrinsic::ListLenKnown
+                                        .runtime_name()
+                                        .to_string(),
+                                    args: vec![MirOperand::Local(0)],
+                                    arg_types: MirRuntimeIntrinsic::ListLenKnown.arg_types(),
+                                    ret_ty: MirRuntimeIntrinsic::ListLenKnown.ret_ty(),
+                                },
+                            ),
+                            MirStmt::Assign(4, MirRValue::Use(MirOperand::ConstInt(0))),
+                            MirStmt::Assign(6, MirRValue::Use(MirOperand::Local(5))),
+                        ],
+                        terminator: Some(MirTerminator::Goto(3)),
+                    },
+                    MirBlock {
+                        id: 3,
+                        stmts: vec![MirStmt::Assign(
+                            8,
+                            MirRValue::BinaryOp(
+                                BinaryOp::Lt,
+                                MirOperand::Local(4),
+                                MirOperand::Local(6),
+                                TyKind::Bool,
+                            ),
+                        )],
+                        terminator: Some(MirTerminator::Branch {
+                            cond: MirOperand::Local(8),
+                            then_block: 4,
+                            else_block: 6,
+                        }),
+                    },
+                    MirBlock {
+                        id: 4,
+                        stmts: vec![
+                            MirStmt::Assign(7, MirRValue::Use(MirOperand::Local(4))),
+                            MirStmt::Assign(
+                                9,
+                                MirRValue::RuntimeCall {
+                                    func: MirRuntimeIntrinsic::TypedListStoreI64
+                                        .runtime_name()
+                                        .to_string(),
+                                    args: vec![
+                                        MirOperand::Local(3),
+                                        MirOperand::Local(7),
+                                        MirOperand::ConstInt(0x41414141),
+                                        MirOperand::ConstInt(1),
+                                    ],
+                                    arg_types: MirRuntimeIntrinsic::TypedListStoreI64.arg_types(),
+                                    ret_ty: MirRuntimeIntrinsic::TypedListStoreI64.ret_ty(),
+                                },
+                            ),
+                        ],
+                        terminator: Some(MirTerminator::Goto(5)),
+                    },
+                    MirBlock {
+                        id: 5,
+                        stmts: vec![
+                            MirStmt::Assign(
+                                10,
+                                MirRValue::BinaryOp(
+                                    BinaryOp::Add,
+                                    MirOperand::Local(4),
+                                    MirOperand::ConstInt(1),
+                                    TyKind::Int64,
+                                ),
+                            ),
+                            MirStmt::Assign(4, MirRValue::Use(MirOperand::Local(10))),
+                        ],
+                        terminator: Some(MirTerminator::Goto(3)),
+                    },
+                    MirBlock {
+                        id: 6,
+                        stmts: vec![],
+                        terminator: Some(MirTerminator::ReturnVoid),
+                    },
+                ],
+                is_closure_body: false,
+                is_async_resume: false,
+                moved_locals: HashSet::new(),
+            }],
+        };
+
+        crate::mir::opt::verify_module(&branch_alias).expect("input MIR must verify");
+        assert!(
+            !ListFusedElementLoadPass
+                .run(&mut branch_alias, &mut PassContext::new(OptLevel::O2))
+                .changed
+        );
+        crate::mir::opt::verify_module(&branch_alias).expect("post-pass MIR must verify");
+        let MirStmt::Assign(_, MirRValue::RuntimeCall { args, .. }) =
+            &branch_alias.functions[0].blocks[4].stmts[1]
+        else {
+            panic!("expected TypedListStoreI64 on chosen[i]");
+        };
+        assert_ne!(args.last(), Some(&MirOperand::ConstInt(0)));
+
+        // Meanwhile, canonical `for i in 0..len(xs) { xs[i] = xs[i] + 1 }` MUST still specialize to `check_mode == 0`.
+        let mut update_in_place = MirModule {
+            externs: vec![],
+            type_layouts: Default::default(),
+            functions: vec![MirFunction {
+                name: "in_place_increment".to_string(),
+                sig: MirFuncSig {
+                    params: vec![list_int_ty.clone()],
+                    return_ty: TyKind::Void,
+                },
+                locals: vec![
+                    MirLocal {
+                        id: 0,
+                        name: "xs".to_string(),
+                        ty: list_int_ty,
+                    },
+                    MirLocal {
+                        id: 1,
+                        name: "i_index".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 2,
+                        name: "len_tmp".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 3,
+                        name: "i_stop".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 4,
+                        name: "i".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 5,
+                        name: "cond".to_string(),
+                        ty: TyKind::Bool,
+                    },
+                    MirLocal {
+                        id: 6,
+                        name: "val".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 7,
+                        name: "inc".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 8,
+                        name: "sink".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 9,
+                        name: "next_i".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                ],
+                blocks: vec![
+                    MirBlock {
+                        id: 0,
+                        stmts: vec![
+                            MirStmt::Assign(
+                                2,
+                                MirRValue::RuntimeCall {
+                                    func: MirRuntimeIntrinsic::ListLenKnown
+                                        .runtime_name()
+                                        .to_string(),
+                                    args: vec![MirOperand::Local(0)],
+                                    arg_types: MirRuntimeIntrinsic::ListLenKnown.arg_types(),
+                                    ret_ty: MirRuntimeIntrinsic::ListLenKnown.ret_ty(),
+                                },
+                            ),
+                            MirStmt::Assign(1, MirRValue::Use(MirOperand::ConstInt(0))),
+                            MirStmt::Assign(3, MirRValue::Use(MirOperand::Local(2))),
+                        ],
+                        terminator: Some(MirTerminator::Goto(1)),
+                    },
+                    MirBlock {
+                        id: 1,
+                        stmts: vec![MirStmt::Assign(
+                            5,
+                            MirRValue::BinaryOp(
+                                BinaryOp::Lt,
+                                MirOperand::Local(1),
+                                MirOperand::Local(3),
+                                TyKind::Bool,
+                            ),
+                        )],
+                        terminator: Some(MirTerminator::Branch {
+                            cond: MirOperand::Local(5),
+                            then_block: 2,
+                            else_block: 4,
+                        }),
+                    },
+                    MirBlock {
+                        id: 2,
+                        stmts: vec![
+                            MirStmt::Assign(4, MirRValue::Use(MirOperand::Local(1))),
+                            MirStmt::Assign(
+                                6,
+                                MirRValue::RuntimeCall {
+                                    func: MirRuntimeIntrinsic::TypedListLoadI64
+                                        .runtime_name()
+                                        .to_string(),
+                                    args: vec![
+                                        MirOperand::Local(0),
+                                        MirOperand::Local(4),
+                                        MirOperand::ConstInt(1),
+                                    ],
+                                    arg_types: MirRuntimeIntrinsic::TypedListLoadI64.arg_types(),
+                                    ret_ty: MirRuntimeIntrinsic::TypedListLoadI64.ret_ty(),
+                                },
+                            ),
+                            MirStmt::Assign(
+                                7,
+                                MirRValue::BinaryOp(
+                                    BinaryOp::Add,
+                                    MirOperand::Local(6),
+                                    MirOperand::ConstInt(1),
+                                    TyKind::Int64,
+                                ),
+                            ),
+                            MirStmt::Assign(
+                                8,
+                                MirRValue::RuntimeCall {
+                                    func: MirRuntimeIntrinsic::TypedListStoreI64
+                                        .runtime_name()
+                                        .to_string(),
+                                    args: vec![
+                                        MirOperand::Local(0),
+                                        MirOperand::Local(4),
+                                        MirOperand::Local(7),
+                                        MirOperand::ConstInt(1),
+                                    ],
+                                    arg_types: MirRuntimeIntrinsic::TypedListStoreI64.arg_types(),
+                                    ret_ty: MirRuntimeIntrinsic::TypedListStoreI64.ret_ty(),
+                                },
+                            ),
+                        ],
+                        terminator: Some(MirTerminator::Goto(3)),
+                    },
+                    MirBlock {
+                        id: 3,
+                        stmts: vec![
+                            MirStmt::Assign(
+                                9,
+                                MirRValue::BinaryOp(
+                                    BinaryOp::Add,
+                                    MirOperand::Local(1),
+                                    MirOperand::ConstInt(1),
+                                    TyKind::Int64,
+                                ),
+                            ),
+                            MirStmt::Assign(1, MirRValue::Use(MirOperand::Local(9))),
+                        ],
+                        terminator: Some(MirTerminator::Goto(1)),
+                    },
+                    MirBlock {
+                        id: 4,
+                        stmts: vec![],
+                        terminator: Some(MirTerminator::ReturnVoid),
+                    },
+                ],
+                is_closure_body: false,
+                is_async_resume: false,
+                moved_locals: HashSet::new(),
+            }],
+        };
+
+        assert!(
+            ListFusedElementLoadPass
+                .run(&mut update_in_place, &mut PassContext::new(OptLevel::O2))
+                .changed
+        );
+        crate::mir::opt::verify_module(&update_in_place)
+            .expect("specialized in-place increment MIR must verify");
+        for idx in [1usize, 3usize] {
+            let MirStmt::Assign(_, MirRValue::RuntimeCall { args, .. }) =
+                &update_in_place.functions[0].blocks[2].stmts[idx]
+            else {
+                panic!("expected typed list load/store");
+            };
+            assert_eq!(args.last(), Some(&MirOperand::ConstInt(0)));
+        }
+    }
+
+    #[test]
+    fn p0_bce_2_rejects_stale_preheader_length_snapshot_and_in_loop_user_calls() {
+        let list_int_ty = TyKind::list_of(TyKind::Int64);
+
+        // `let xs = ...; let n = len(xs); xs = []; for i in 0..n { acc += xs[i] }`
+        // MUST keep `check_mode != 0` on `xs[i]`.
+        let mut stale_preheader = MirModule {
+            externs: vec![],
+            type_layouts: Default::default(),
+            functions: vec![MirFunction {
+                name: "p0_bce_2_stale_preheader".to_string(),
+                sig: MirFuncSig {
+                    params: vec![],
+                    return_ty: TyKind::Int64,
+                },
+                locals: vec![
+                    MirLocal {
+                        id: 0,
+                        name: "xs".to_string(),
+                        ty: list_int_ty.clone(),
+                    },
+                    MirLocal {
+                        id: 1,
+                        name: "i_index".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 2,
+                        name: "n".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 3,
+                        name: "i_stop".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 4,
+                        name: "i".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 5,
+                        name: "cond".to_string(),
+                        ty: TyKind::Bool,
+                    },
+                    MirLocal {
+                        id: 6,
+                        name: "val".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 7,
+                        name: "acc".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 8,
+                        name: "next_i".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                ],
+                blocks: vec![
+                    MirBlock {
+                        id: 0,
+                        stmts: vec![
+                            MirStmt::Assign(
+                                0,
+                                MirRValue::RuntimeCall {
+                                    func: "talqor_list_with_capacity".to_string(),
+                                    args: vec![MirOperand::ConstInt(4)],
+                                    arg_types: vec![TyKind::Int64],
+                                    ret_ty: list_int_ty.clone(),
+                                },
+                            ),
+                            MirStmt::Assign(
+                                2,
+                                MirRValue::RuntimeCall {
+                                    func: MirRuntimeIntrinsic::ListLenKnown
+                                        .runtime_name()
+                                        .to_string(),
+                                    args: vec![MirOperand::Local(0)],
+                                    arg_types: MirRuntimeIntrinsic::ListLenKnown.arg_types(),
+                                    ret_ty: MirRuntimeIntrinsic::ListLenKnown.ret_ty(),
+                                },
+                            ),
+                            MirStmt::Assign(
+                                0,
+                                MirRValue::RuntimeCall {
+                                    func: "talqor_list_new".to_string(),
+                                    args: vec![],
+                                    arg_types: vec![],
+                                    ret_ty: list_int_ty.clone(),
+                                },
+                            ),
+                            MirStmt::Assign(7, MirRValue::Use(MirOperand::ConstInt(0))),
+                            MirStmt::Assign(1, MirRValue::Use(MirOperand::ConstInt(0))),
+                            MirStmt::Assign(3, MirRValue::Use(MirOperand::Local(2))),
+                        ],
+                        terminator: Some(MirTerminator::Goto(1)),
+                    },
+                    MirBlock {
+                        id: 1,
+                        stmts: vec![MirStmt::Assign(
+                            5,
+                            MirRValue::BinaryOp(
+                                BinaryOp::Lt,
+                                MirOperand::Local(1),
+                                MirOperand::Local(3),
+                                TyKind::Bool,
+                            ),
+                        )],
+                        terminator: Some(MirTerminator::Branch {
+                            cond: MirOperand::Local(5),
+                            then_block: 2,
+                            else_block: 4,
+                        }),
+                    },
+                    MirBlock {
+                        id: 2,
+                        stmts: vec![
+                            MirStmt::Assign(4, MirRValue::Use(MirOperand::Local(1))),
+                            MirStmt::Assign(
+                                6,
+                                MirRValue::RuntimeCall {
+                                    func: MirRuntimeIntrinsic::TypedListLoadI64
+                                        .runtime_name()
+                                        .to_string(),
+                                    args: vec![
+                                        MirOperand::Local(0),
+                                        MirOperand::Local(4),
+                                        MirOperand::ConstInt(1),
+                                    ],
+                                    arg_types: MirRuntimeIntrinsic::TypedListLoadI64.arg_types(),
+                                    ret_ty: MirRuntimeIntrinsic::TypedListLoadI64.ret_ty(),
+                                },
+                            ),
+                            MirStmt::Assign(
+                                7,
+                                MirRValue::BinaryOp(
+                                    BinaryOp::Add,
+                                    MirOperand::Local(7),
+                                    MirOperand::Local(6),
+                                    TyKind::Int64,
+                                ),
+                            ),
+                        ],
+                        terminator: Some(MirTerminator::Goto(3)),
+                    },
+                    MirBlock {
+                        id: 3,
+                        stmts: vec![
+                            MirStmt::Assign(
+                                8,
+                                MirRValue::BinaryOp(
+                                    BinaryOp::Add,
+                                    MirOperand::Local(1),
+                                    MirOperand::ConstInt(1),
+                                    TyKind::Int64,
+                                ),
+                            ),
+                            MirStmt::Assign(1, MirRValue::Use(MirOperand::Local(8))),
+                        ],
+                        terminator: Some(MirTerminator::Goto(1)),
+                    },
+                    MirBlock {
+                        id: 4,
+                        stmts: vec![],
+                        terminator: Some(MirTerminator::Return(MirOperand::Local(7))),
+                    },
+                ],
+                is_closure_body: false,
+                is_async_resume: false,
+                moved_locals: HashSet::new(),
+            }],
+        };
+
+        crate::mir::opt::verify_module(&stale_preheader).expect("input MIR must verify");
+        assert!(
+            !ListFusedElementLoadPass
+                .run(&mut stale_preheader, &mut PassContext::new(OptLevel::O2))
+                .changed
+        );
+        let MirStmt::Assign(_, MirRValue::RuntimeCall { args, .. }) =
+            &stale_preheader.functions[0].blocks[2].stmts[1]
+        else {
+            panic!("expected TypedListLoadI64");
+        };
+        assert_ne!(args.last(), Some(&MirOperand::ConstInt(0)));
+
+        // Also verify a user `MirRValue::Call` inside `for i in 0..len(xs)` prevents `check_mode = 0`.
+        let mut call_in_loop = stale_preheader;
+        call_in_loop.functions[0].blocks[0].stmts.remove(2);
+        call_in_loop.functions[0].locals.push(MirLocal {
+            id: 9,
+            name: "call_sink".to_string(),
+            ty: TyKind::Void,
+        });
+        call_in_loop.functions[0].blocks[2].stmts.insert(
+            0,
+            MirStmt::Assign(
+                9,
+                MirRValue::Call {
+                    func: "maybe_clear".to_string(),
+                    args: vec![],
+                    ret_ty: TyKind::Void,
+                },
+            ),
+        );
+        crate::mir::opt::verify_module(&call_in_loop).expect("call-in-loop MIR must verify");
+        assert!(
+            !ListFusedElementLoadPass
+                .run(&mut call_in_loop, &mut PassContext::new(OptLevel::O2))
+                .changed
+        );
+        let MirStmt::Assign(_, MirRValue::RuntimeCall { args, .. }) =
+            &call_in_loop.functions[0].blocks[2].stmts[2]
+        else {
+            panic!("expected TypedListLoadI64");
+        };
+        assert_ne!(args.last(), Some(&MirOperand::ConstInt(0)));
     }
 }

@@ -245,6 +245,12 @@ fn rvalue_parameter_use_is_borrowed(rvalue: &MirRValue, parameter: LocalId) -> b
                 "talqor_intrinsic_mem_store_i64"
                     | "talqor_intrinsic_mem_store_f64"
                     | "talqor_intrinsic_obj_store_ptr"
+                    | "talqor_intrinsic_typed_list_store_i64"
+                    | "talqor_intrinsic_typed_list_store_f64"
+                    | "talqor_intrinsic_typed_list_store_ptr"
+                    | "talqor_typed_list_push_i64"
+                    | "talqor_typed_list_push_f64"
+                    | "talqor_typed_list_push_ptr"
             ) {
                 return args.first().is_some_and(uses) && !args[1..].iter().any(uses);
             }
@@ -1279,5 +1285,112 @@ mod tests {
         assert!(!module.functions[0].moved_locals.contains(&1));
         assert_eq!(module.functions[0].blocks[0].stmts.len(), 5);
         verify_module(&module).expect("mutating receiver ARC cleanup MIR must verify");
+    }
+
+    #[test]
+    fn elides_entry_retain_for_mutated_typed_list_parameters_but_retains_stored_elements() {
+        let node_ty = TyKind::Class("Node".to_string());
+        let list_bool_ty = TyKind::list_of(TyKind::Bool);
+        let list_node_ty = TyKind::list_of(node_ty.clone());
+        let locals = vec![
+            MirLocal {
+                id: 0,
+                name: "flags".to_string(),
+                ty: list_bool_ty.clone(),
+            },
+            MirLocal {
+                id: 1,
+                name: "nodes".to_string(),
+                ty: list_node_ty.clone(),
+            },
+            MirLocal {
+                id: 2,
+                name: "elem".to_string(),
+                ty: node_ty.clone(),
+            },
+            MirLocal {
+                id: 3,
+                name: "sink".to_string(),
+                ty: TyKind::Int64,
+            },
+        ];
+        let mut module = single_block_module(
+            vec![
+                MirStmt::Assign(
+                    3,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_arc_retain".to_string(),
+                        args: vec![
+                            MirOperand::ConstInt(runtime::TAG_LIST),
+                            MirOperand::Local(0),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Void,
+                    },
+                ),
+                MirStmt::Assign(
+                    3,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_arc_retain".to_string(),
+                        args: vec![
+                            MirOperand::ConstInt(runtime::TAG_LIST),
+                            MirOperand::Local(1),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Void,
+                    },
+                ),
+                MirStmt::Assign(
+                    3,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_arc_retain".to_string(),
+                        args: vec![
+                            MirOperand::ConstInt(runtime::TAG_OBJECT),
+                            MirOperand::Local(2),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Void,
+                    },
+                ),
+                MirStmt::Assign(
+                    3,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_intrinsic_typed_list_store_i64".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(2),
+                            MirOperand::ConstInt(0),
+                            MirOperand::ConstInt(0),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Void,
+                    },
+                ),
+                MirStmt::Assign(
+                    3,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_typed_list_push_ptr".to_string(),
+                        args: vec![
+                            MirOperand::Local(1),
+                            MirOperand::ConstInt(runtime::TAG_OBJECT),
+                            MirOperand::Local(2),
+                            MirOperand::ConstInt(1),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Void,
+                    },
+                ),
+            ],
+            locals,
+        );
+        module.functions[0].sig.params = vec![list_bool_ty, list_node_ty, node_ty];
+
+        let mut ctx = PassContext::new(OptLevel::O2);
+        assert!(ArcCleanupPass.run(&mut module, &mut ctx).changed);
+        assert!(module.functions[0].moved_locals.contains(&0));
+        assert!(module.functions[0].moved_locals.contains(&1));
+        assert!(!module.functions[0].moved_locals.contains(&2));
+        assert_eq!(module.functions[0].blocks[0].stmts.len(), 3);
+        verify_module(&module).expect("typed list receiver ARC cleanup MIR must verify");
     }
 }

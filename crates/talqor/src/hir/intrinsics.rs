@@ -15,6 +15,8 @@ enum ParamRule {
     String,
     /// Accepts any `TyKind::List(_)` (homogeneous or untyped) or `TyKind::Any`.
     List,
+    /// Accepts mutable tensor module lists: `TyKind::List(Any | Tensor)` or `TyKind::Any`.
+    TensorModuleList,
     Dict,
     Vector,
     Tensor,
@@ -33,6 +35,9 @@ impl ParamRule {
             ParamRule::Bool => *actual == TyKind::Bool,
             ParamRule::String => *actual == TyKind::String,
             ParamRule::List => matches!(actual, TyKind::List(_)),
+            ParamRule::TensorModuleList => {
+                matches!(actual, TyKind::List(elem) if matches!(**elem, TyKind::Any | TyKind::Tensor))
+            }
             ParamRule::Dict => *actual == TyKind::Dict,
             ParamRule::Vector => *actual == TyKind::Vector,
             ParamRule::Tensor => *actual == TyKind::Tensor,
@@ -47,6 +52,7 @@ impl ParamRule {
             ParamRule::Bool => "bool",
             ParamRule::String => "str",
             ParamRule::List => "list",
+            ParamRule::TensorModuleList => "module list or list[tensor]",
             ParamRule::Dict => "dict",
             ParamRule::Vector => "vec",
             ParamRule::Tensor => "tensor",
@@ -60,7 +66,7 @@ impl ParamRule {
             ParamRule::Float64 | ParamRule::CoerceF64 => TyKind::Float64,
             ParamRule::Bool => TyKind::Bool,
             ParamRule::String => TyKind::String,
-            ParamRule::List => TyKind::untyped_list(),
+            ParamRule::List | ParamRule::TensorModuleList => TyKind::untyped_list(),
             ParamRule::Dict => TyKind::Dict,
             ParamRule::Vector => TyKind::Vector,
             ParamRule::Tensor => TyKind::Tensor,
@@ -519,7 +525,7 @@ const INTRINSIC_TABLE: &[IntrinsicSpec] = &[
     IntrinsicSpec::std(
         "tensor_module_add_parameter",
         "talqor_tensor_module_add_parameter",
-        &[P::List, P::Tensor],
+        &[P::TensorModuleList, P::Tensor],
         R::Void,
     ),
     IntrinsicSpec::std(

@@ -121,12 +121,25 @@ fn lower_function_string_builders(func: &mut MirFunction) -> bool {
                             &mut removable_stmts,
                             0,
                         );
-                        if !removable_locals
+                        let mut rel_uses_removed = BTreeMap::<LocalId, usize>::new();
+                        for (orig_idx, prev_stmt) in &rewritten {
+                            if let Some(idx) = orig_idx {
+                                let MirStmt::Assign(_, prev_rvalue) = prev_stmt;
+                                if let Some(released) = tagged_arc_release_local(prev_rvalue) {
+                                    if removable_locals.contains(&released) {
+                                        if removable_stmts.insert(*idx) {
+                                            *rel_uses_removed.entry(released).or_insert(0) += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !removable_locals.iter().all(|local| {
+                            use_counts.get(local).copied().unwrap_or(0)
+                                == 1 + rel_uses_removed.get(local).copied().unwrap_or(0)
+                        }) || pieces
                             .iter()
-                            .all(|local| use_counts.get(local).copied().unwrap_or(0) == 1)
-                            || pieces
-                                .iter()
-                                .any(|piece| piece_uses_any_local(piece, &removable_locals))
+                            .any(|piece| piece_uses_any_local(piece, &removable_locals))
                         {
                             apply_shape_statement(&mut shapes, &stmt);
                             note_definition(stmt_idx, &stmt, &mut defs);
@@ -1154,7 +1167,7 @@ fn analyze_accumulator_loop_uses(
                 else {
                     return None;
                 };
-                if !text.is_empty() || uses.get(empty_local).copied().unwrap_or(0) != 1 {
+                if !text.is_empty() {
                     return None;
                 }
                 clear_sites.insert((*block_id, stmt_idx), *empty_local);
@@ -1201,15 +1214,34 @@ fn analyze_accumulator_loop_uses(
         }
     }
 
+    let clear_empty_locals: BTreeSet<LocalId> = clear_sites.values().copied().collect();
+    for block_id in &loop_info.body {
+        for (stmt_idx, stmt) in func.blocks[*block_id as usize].stmts.iter().enumerate() {
+            let MirStmt::Assign(dst, rvalue) = stmt;
+            if let Some(released) = tagged_arc_release_local(rvalue) {
+                if clear_empty_locals.contains(&released) {
+                    release_sites.insert((*block_id, stmt_idx));
+                }
+            }
+            if matches!(rvalue, MirRValue::Use(MirOperand::ConstInt(0)))
+                && (remove_locals.contains(dst) || clear_empty_locals.contains(dst))
+            {
+                clear_temp_stmts.insert((*block_id, stmt_idx));
+            }
+        }
+    }
+
     // Verify every removed temporary local has zero surviving uses across the
     // entire function (including terminators and blocks outside the loop):
     // every non-ARC-release/non-append-chain use must be strictly 1 (or exact
     // 0 surviving uses after deleting `remove_stmts`, `release_sites`, and
-    // replacing `append_sites`).
+    // replacing `append_sites` / `clear_sites`).
     let mut eliminated_uses = BTreeMap::<LocalId, usize>::new();
     for &(site_block, site_idx) in remove_stmts
         .iter()
         .chain(release_sites.iter())
+        .chain(clear_temp_stmts.iter())
+        .chain(clear_sites.keys())
         .chain(append_sites.keys())
     {
         if let Some(MirStmt::Assign(_, rvalue)) =
@@ -1218,7 +1250,7 @@ fn analyze_accumulator_loop_uses(
             count_rvalue_uses(rvalue, &mut eliminated_uses);
         }
     }
-    for local in remove_locals {
+    for local in remove_locals.iter().chain(clear_empty_locals.iter()) {
         let total = uses.get(local).copied().unwrap_or(0);
         let eliminated = eliminated_uses.get(local).copied().unwrap_or(0);
         if total == 0 || total != eliminated {

@@ -322,11 +322,11 @@ impl HirLowering {
     }
 
     pub(super) fn define_var(&mut self, name: &str, ty: TyKind) {
-        self.define_var_full(name, ty, false, None);
+        self.define_var_full(name, ty, false, None, None);
     }
 
     pub(super) fn define_var_with_const(&mut self, name: &str, ty: TyKind, is_const: bool) {
-        self.define_var_full(name, ty, is_const, None);
+        self.define_var_full(name, ty, is_const, None, None);
     }
 
     fn define_var_full(
@@ -334,6 +334,7 @@ impl HirLowering {
         name: &str,
         ty: TyKind,
         is_const: bool,
+        closure_param_tys: Option<Vec<TyKind>>,
         closure_ret_ty: Option<TyKind>,
     ) {
         self.narrowed_non_null.remove(name);
@@ -343,16 +344,27 @@ impl HirLowering {
                 VarInfo {
                     ty,
                     is_const,
+                    closure_param_tys,
                     closure_ret_ty,
                 },
             );
         }
     }
 
-    fn set_var_closure_ret_ty(&mut self, name: &str, closure_ret_ty: Option<TyKind>) {
+    fn intersect_var_closure_sig(
+        &mut self,
+        name: &str,
+        rhs_param_tys: Option<Vec<TyKind>>,
+        rhs_ret_ty: Option<TyKind>,
+    ) {
         for scope in self.scopes.iter_mut().rev() {
             if let Some(info) = scope.get_mut(name) {
-                info.closure_ret_ty = closure_ret_ty;
+                if info.closure_param_tys != rhs_param_tys {
+                    info.closure_param_tys = None;
+                }
+                if info.closure_ret_ty != rhs_ret_ty {
+                    info.closure_ret_ty = None;
+                }
                 return;
             }
         }
@@ -368,49 +380,64 @@ impl HirLowering {
         None
     }
 
-    fn extract_closure_ret_ty(&self, expr: &HirExpr) -> Option<TyKind> {
+    fn infer_expr_closure_sig(&self, expr: &HirExpr) -> (Option<Vec<TyKind>>, Option<TyKind>) {
         match expr {
-            HirExpr::ClosureCreate { func_name, .. } => self
-                .functions
-                .get(func_name)
-                .map(|sig| sig.return_ty.clone())
-                .or_else(|| {
-                    self.pending_closures
-                        .iter()
-                        .rev()
-                        .find(|f| f.name == *func_name)
-                        .map(|f| f.return_ty.clone())
-                }),
+            HirExpr::ClosureCreate { func_name, .. } => {
+                if let Some(f) = self
+                    .pending_closures
+                    .iter()
+                    .rev()
+                    .find(|f| f.name == *func_name)
+                {
+                    let user_param_tys: Vec<TyKind> =
+                        f.params.iter().skip(1).map(|p| p.ty.clone()).collect();
+                    (Some(user_param_tys), Some(f.return_ty.clone()))
+                } else if let Some(sig) = self.functions.get(func_name) {
+                    let user_param_tys: Vec<TyKind> = sig.params.iter().skip(1).cloned().collect();
+                    (Some(user_param_tys), Some(sig.return_ty.clone()))
+                } else {
+                    (None, None)
+                }
+            }
             HirExpr::Var { name, .. } => {
                 if let Some(info) = self.lookup_declared_var(name) {
-                    info.closure_ret_ty
+                    (info.closure_param_tys, info.closure_ret_ty)
                 } else if !self.is_local_or_captured_var(name) {
-                    self.functions.get(name).map(|sig| {
-                        if sig.is_async {
+                    if let Some(sig) = self.functions.get(name) {
+                        let ret_ty = if sig.is_async {
                             TyKind::Task
                         } else {
                             sig.return_ty.clone()
-                        }
-                    })
+                        };
+                        (Some(sig.params.clone()), Some(ret_ty))
+                    } else {
+                        (None, None)
+                    }
                 } else {
-                    None
+                    (None, None)
                 }
             }
             HirExpr::CaptureGet { idx, .. } => {
-                let cap_name = self
+                let Some(cap_name) = self
                     .current_captures
                     .as_ref()
                     .and_then(|caps| caps.get(*idx))
-                    .map(|(n, _)| n.as_str())?;
-                self.lookup_outer_var_info(cap_name)
-                    .and_then(|info| info.closure_ret_ty)
+                    .map(|(n, _)| n.as_str())
+                else {
+                    return (None, None);
+                };
+                if let Some(info) = self.lookup_outer_var_info(cap_name) {
+                    (info.closure_param_tys, info.closure_ret_ty)
+                } else {
+                    (None, None)
+                }
             }
             HirExpr::BitCast { expr: inner, ty }
-                if matches!(ty, TyKind::Closure | TyKind::Nullable(_) | TyKind::Any) =>
+                if matches!(ty, TyKind::Closure | TyKind::Nullable(_)) =>
             {
-                self.extract_closure_ret_ty(inner)
+                self.infer_expr_closure_sig(inner)
             }
-            _ => None,
+            _ => (None, None),
         }
     }
 
@@ -482,6 +509,7 @@ impl HirLowering {
             ["Extended", "Tensor"] => TyKind::Tensor,
             ["Extended", "Parameter"] => TyKind::Tensor,
             ["Extended", "Module"] => TyKind::untyped_list(),
+            ["Extended", "Any" | "any"] => TyKind::Any,
             ["Exception", _] => TyKind::Exception,
             [name] => match *name {
                 "int" | "i64" | "i32" | "i16" | "i8" | "u64" | "u32" | "u16" | "u8" => {
@@ -511,6 +539,7 @@ impl HirLowering {
                 "dict" => TyKind::Dict,
                 "tuple" => TyKind::Tuple,
                 "tensor" => TyKind::Tensor,
+                "any" => TyKind::Any,
                 "none" => TyKind::None,
                 _ if self.enums.contains_key(*name) => TyKind::Int64,
                 _ if self.classes.contains_key(*name) => TyKind::Class((*name).to_string()),
@@ -1647,8 +1676,14 @@ impl HirLowering {
             (None, None) => (TyKind::Any, HirExpr::NoneLit),
         };
 
-        let closure_ret_ty = self.extract_closure_ret_ty(&init);
-        self.define_var_full(&v.name.node, ty.clone(), is_const, closure_ret_ty);
+        let (closure_param_tys, closure_ret_ty) = self.infer_expr_closure_sig(&init);
+        self.define_var_full(
+            &v.name.node,
+            ty.clone(),
+            is_const,
+            closure_param_tys,
+            closure_ret_ty,
+        );
 
         HirStmt::Let {
             name: v.name.node.clone(),
@@ -1719,8 +1754,8 @@ impl HirLowering {
                                 raw_val
                             }
                         };
-                        let new_closure_ret = self.extract_closure_ret_ty(&value);
-                        self.set_var_closure_ret_ty(name, new_closure_ret);
+                        let (rhs_param_tys, rhs_ret_ty) = self.infer_expr_closure_sig(&value);
+                        self.intersect_var_closure_sig(name, rhs_param_tys, rhs_ret_ty);
                         return vec![HirStmt::CaptureSet {
                             idx: pos,
                             value,
@@ -1764,8 +1799,8 @@ impl HirLowering {
                         self.narrowed_non_null.insert(name.clone());
                     }
 
-                    let new_closure_ret = self.extract_closure_ret_ty(&value);
-                    self.set_var_closure_ret_ty(name, new_closure_ret);
+                    let (rhs_param_tys, rhs_ret_ty) = self.infer_expr_closure_sig(&value);
+                    self.intersect_var_closure_sig(name, rhs_param_tys, rhs_ret_ty);
 
                     vec![HirStmt::Assign {
                         name: name.clone(),
@@ -1882,6 +1917,7 @@ impl HirLowering {
                             combined
                         }
                     };
+                    self.intersect_var_closure_sig(name, None, None);
                     return vec![HirStmt::CaptureSet {
                         idx: pos,
                         value,
@@ -1929,6 +1965,8 @@ impl HirLowering {
                 } else if declared.ty.is_nullable() {
                     self.narrowed_non_null.insert(name.clone());
                 }
+
+                self.intersect_var_closure_sig(name, None, None);
 
                 vec![HirStmt::Assign {
                     name: name.clone(),
@@ -2430,6 +2468,48 @@ impl HirLowering {
         }
     }
 
+    fn tracked_loop_closure_sigs(
+        &self,
+        assigned_vars: &HashSet<String>,
+        shadowed_var: Option<&str>,
+    ) -> Vec<(String, Option<Vec<TyKind>>, Option<TyKind>)> {
+        let mut tracked = Vec::new();
+        for var in assigned_vars {
+            if shadowed_var == Some(var.as_str()) {
+                continue;
+            }
+            if let Some(info) = self.lookup_declared_var(var) {
+                if info.closure_param_tys.is_some() || info.closure_ret_ty.is_some() {
+                    tracked.push((var.clone(), info.closure_param_tys, info.closure_ret_ty));
+                }
+            }
+        }
+        tracked
+    }
+
+    fn loop_closure_sigs_changed(
+        &self,
+        tracked_before: &[(String, Option<Vec<TyKind>>, Option<TyKind>)],
+    ) -> Option<Vec<(String, Option<Vec<TyKind>>, Option<TyKind>)>> {
+        let mut changed = false;
+        let mut updated = Vec::with_capacity(tracked_before.len());
+        for (name, p_before, r_before) in tracked_before {
+            let (p_after, r_after) = self
+                .lookup_declared_var(name)
+                .map(|info| (info.closure_param_tys, info.closure_ret_ty))
+                .unwrap_or((None, None));
+            if &p_after != p_before || &r_after != r_before {
+                changed = true;
+            }
+            updated.push((name.clone(), p_after, r_after));
+        }
+        if changed {
+            Some(updated)
+        } else {
+            None
+        }
+    }
+
     fn lower_while(&mut self, w: &ast::WhileStmt) -> HirStmt {
         let mut loop_base_narrowed = self.narrowed_non_null.clone();
         let mut assigned_in_loop = HashSet::new();
@@ -2438,16 +2518,61 @@ impl HirLowering {
             loop_base_narrowed.remove(var);
         }
 
+        let tracked_before = self.tracked_loop_closure_sigs(&assigned_in_loop, None);
+        let checkpoint = if !tracked_before.is_empty() {
+            Some((
+                self.scopes.clone(),
+                self.diagnostics.diagnostics.len(),
+                self.temp_counter,
+                self.closure_counter,
+                self.pending_closures.len(),
+                self.functions.clone(),
+            ))
+        } else {
+            None
+        };
+
         self.narrowed_non_null = loop_base_narrowed.clone();
         let guard = self.extract_null_guard(&w.condition);
-        let cond = self.lower_expr(&w.condition);
+        let mut cond = self.lower_expr(&w.condition);
         self.check_bool_condition(&cond, w.condition.span);
 
         self.narrowed_non_null
-            .extend(guard.when_true_non_null.into_iter());
+            .extend(guard.when_true_non_null.clone().into_iter());
         self.push_scope();
-        let body = self.lower_block(&w.body);
+        let mut body = self.lower_block(&w.body);
         self.pop_scope();
+
+        if let Some((
+            saved_scopes,
+            saved_diag_len,
+            saved_temp_counter,
+            saved_closure_counter,
+            saved_pending_len,
+            saved_functions,
+        )) = checkpoint
+        {
+            if let Some(converged) = self.loop_closure_sigs_changed(&tracked_before) {
+                self.scopes = saved_scopes;
+                for (name, p_sig, r_sig) in converged {
+                    self.intersect_var_closure_sig(&name, p_sig, r_sig);
+                }
+                self.diagnostics.diagnostics.truncate(saved_diag_len);
+                self.temp_counter = saved_temp_counter;
+                self.closure_counter = saved_closure_counter;
+                self.pending_closures.truncate(saved_pending_len);
+                self.functions = saved_functions;
+
+                self.narrowed_non_null = loop_base_narrowed.clone();
+                cond = self.lower_expr(&w.condition);
+                self.check_bool_condition(&cond, w.condition.span);
+                self.narrowed_non_null
+                    .extend(guard.when_true_non_null.into_iter());
+                self.push_scope();
+                body = self.lower_block(&w.body);
+                self.pop_scope();
+            }
+        }
 
         self.narrowed_non_null = loop_base_narrowed;
         HirStmt::While { cond, body }
@@ -2485,12 +2610,56 @@ impl HirLowering {
         for var in &assigned_in_loop {
             loop_base_narrowed.remove(var);
         }
+
+        let tracked_before =
+            self.tracked_loop_closure_sigs(&assigned_in_loop, Some(&f.var.node));
+        let checkpoint = if !tracked_before.is_empty() {
+            Some((
+                self.scopes.clone(),
+                self.diagnostics.diagnostics.len(),
+                self.temp_counter,
+                self.closure_counter,
+                self.pending_closures.len(),
+                self.functions.clone(),
+            ))
+        } else {
+            None
+        };
+
         self.narrowed_non_null = loop_base_narrowed.clone();
 
         self.push_scope();
         self.define_var_with_const(&f.var.node, var_ty.clone(), true);
-        let body = self.lower_block(&f.body);
+        let mut body = self.lower_block(&f.body);
         self.pop_scope();
+
+        if let Some((
+            saved_scopes,
+            saved_diag_len,
+            saved_temp_counter,
+            saved_closure_counter,
+            saved_pending_len,
+            saved_functions,
+        )) = checkpoint
+        {
+            if let Some(converged) = self.loop_closure_sigs_changed(&tracked_before) {
+                self.scopes = saved_scopes;
+                for (name, p_sig, r_sig) in converged {
+                    self.intersect_var_closure_sig(&name, p_sig, r_sig);
+                }
+                self.diagnostics.diagnostics.truncate(saved_diag_len);
+                self.temp_counter = saved_temp_counter;
+                self.closure_counter = saved_closure_counter;
+                self.pending_closures.truncate(saved_pending_len);
+                self.functions = saved_functions;
+
+                self.narrowed_non_null = loop_base_narrowed.clone();
+                self.push_scope();
+                self.define_var_with_const(&f.var.node, var_ty.clone(), true);
+                body = self.lower_block(&f.body);
+                self.pop_scope();
+            }
+        }
 
         self.narrowed_non_null = loop_base_narrowed;
 
@@ -2890,13 +3059,12 @@ impl HirLowering {
         let elem_tys: Vec<TyKind> = raw_elems.iter().map(|e| e.ty()).collect();
         let unified = Self::unify_list_element_types(&elem_tys);
 
-        let elems = if *unified.non_null() == TyKind::Float64 {
+        let elems = if unified != TyKind::Any {
             raw_elems
                 .into_iter()
                 .map(|e| {
-                    if e.ty() == TyKind::Int64 {
-                        self.coerce_expr_to(e.clone(), &TyKind::Float64)
-                            .unwrap_or(e)
+                    if e.ty() != unified {
+                        self.coerce_expr_to(e.clone(), &unified).unwrap_or(e)
                     } else {
                         e
                     }
@@ -3196,15 +3364,143 @@ impl HirLowering {
     // Calls, methods, constructors, fields, and indexing
     // -----------------------------------------------------------------------
 
+    fn isolate_typed_list_for_erased_call(expr: HirExpr) -> HirExpr {
+        match expr.ty() {
+            TyKind::List(ref elem) if **elem != TyKind::Any => HirExpr::BitCast {
+                expr: Box::new(expr),
+                ty: TyKind::untyped_list(),
+            },
+            TyKind::Nullable(ref inner)
+                if matches!(inner.as_ref(), TyKind::List(ref elem) if **elem != TyKind::Any) =>
+            {
+                HirExpr::BitCast {
+                    expr: Box::new(expr),
+                    ty: TyKind::nullable(TyKind::untyped_list()),
+                }
+            }
+            _ => expr,
+        }
+    }
+
+    fn lower_closure_call_args(
+        &mut self,
+        callee_label: &str,
+        opt_param_tys: Option<&[TyKind]>,
+        args: &[ast::Argument],
+        call_span: Span,
+    ) -> Vec<HirExpr> {
+        if let Some(param_tys) = opt_param_tys {
+            self.lower_and_check_args(
+                callee_label,
+                param_tys,
+                param_tys.len(),
+                false,
+                false,
+                args,
+                call_span,
+            )
+        } else {
+            args.iter()
+                .map(|a| Self::isolate_typed_list_for_erased_call(self.lower_expr(&a.value)))
+                .collect()
+        }
+    }
+
     fn lower_and_check_args(
         &mut self,
         callee_label: &str,
         params: &[TyKind],
         min_arity: usize,
         is_variadic: bool,
+        is_extern: bool,
         args: &[ast::Argument],
         call_span: Span,
     ) -> Vec<HirExpr> {
+        if is_variadic && !is_extern {
+            if let Some(TyKind::List(elem_ty)) = params.last() {
+                let fixed_count = params.len() - 1;
+                let required_fixed = min_arity.min(fixed_count);
+                if args.len() < required_fixed {
+                    self.diagnostics.error(
+                        call_span,
+                        format!(
+                            "'{}' expects at least {} argument(s), found {}",
+                            callee_label,
+                            required_fixed,
+                            args.len()
+                        ),
+                    );
+                }
+
+                let mut lowered_args = Vec::with_capacity(params.len());
+                for (i, arg) in args.iter().enumerate().take(fixed_count) {
+                    let exp_ty = &params[i];
+                    let lowered = self.lower_expr_with_expected(&arg.value, Some(exp_ty));
+                    match self.coerce_expr_to(lowered.clone(), exp_ty) {
+                        Some(coerced) => lowered_args.push(coerced),
+                        None => {
+                            self.diagnostics.error(
+                                arg.span,
+                                format!(
+                                    "argument {} to '{}' has incompatible type: expected '{}', found '{}'",
+                                    i + 1,
+                                    callee_label,
+                                    exp_ty,
+                                    lowered.ty()
+                                ),
+                            );
+                            lowered_args.push(lowered);
+                        }
+                    }
+                }
+
+                let mut trailing_exprs =
+                    Vec::with_capacity(args.len().saturating_sub(fixed_count));
+                for (i, arg) in args.iter().enumerate().skip(fixed_count) {
+                    if **elem_ty != TyKind::Any {
+                        let lowered = self.lower_expr_with_expected(&arg.value, Some(elem_ty));
+                        match self.coerce_expr_to(lowered.clone(), elem_ty) {
+                            Some(coerced) => trailing_exprs.push(coerced),
+                            None => {
+                                self.diagnostics.error(
+                                    arg.span,
+                                    format!(
+                                        "argument {} to '{}' has incompatible type: expected '{}', found '{}'",
+                                        i + 1,
+                                        callee_label,
+                                        elem_ty,
+                                        lowered.ty()
+                                    ),
+                                );
+                                trailing_exprs.push(lowered);
+                            }
+                        }
+                    } else {
+                        let lowered = self.lower_expr(&arg.value);
+                        if lowered.ty() == TyKind::Void {
+                            self.diagnostics.error(
+                                arg.span,
+                                format!(
+                                    "argument {} to '{}' has incompatible type: expected 'any', found 'void'",
+                                    i + 1,
+                                    callee_label
+                                ),
+                            );
+                            trailing_exprs.push(HirExpr::NoneLit);
+                        } else {
+                            trailing_exprs.push(Self::isolate_typed_list_for_erased_call(lowered));
+                        }
+                    }
+                }
+
+                lowered_args.push(HirExpr::ListLit {
+                    elements: trailing_exprs,
+                    elem_ty: (**elem_ty).clone(),
+                });
+                return lowered_args;
+            }
+        }
+
         let max_arity = params.len();
         if is_variadic {
             if args.len() < min_arity {
@@ -3243,12 +3539,12 @@ impl HirLowering {
             }
         }
 
-        let fixed_count = if is_variadic {
+        let fixed_count = if is_variadic && !is_extern {
             params.len().saturating_sub(1)
         } else {
             params.len()
         };
-        let variadic_ty = if is_variadic {
+        let variadic_ty = if is_variadic && !is_extern {
             params.last().map(|t| t.list_elem().unwrap_or(t).clone())
         } else {
             None
@@ -3299,13 +3595,18 @@ impl HirLowering {
         if let ast::ExprKind::Ident(name) = &callee.node {
             // 1. Local or captured variable takes lexical precedence over builtins/globals
             if let Some((pos, cap_ty)) = self.find_capture(name) {
-                let lowered_args: Vec<HirExpr> =
-                    args.iter().map(|a| self.lower_expr(&a.value)).collect();
                 if matches!(cap_ty, TyKind::Closure | TyKind::Any) {
-                    let ret_ty = self
+                    let (opt_param_tys, opt_ret_ty) = self
                         .lookup_outer_var_info(name)
-                        .and_then(|info| info.closure_ret_ty)
-                        .unwrap_or(TyKind::Int64);
+                        .map(|info| (info.closure_param_tys, info.closure_ret_ty))
+                        .unwrap_or((None, None));
+                    let lowered_args = self.lower_closure_call_args(
+                        name,
+                        opt_param_tys.as_deref(),
+                        args,
+                        call_span,
+                    );
+                    let ret_ty = opt_ret_ty.unwrap_or(TyKind::Int64);
                     return HirExpr::ClosureCall {
                         closure: Box::new(HirExpr::CaptureGet {
                             idx: pos,
@@ -3315,6 +3616,9 @@ impl HirLowering {
                         ret_ty,
                     };
                 } else {
+                    for a in args {
+                        let _ = self.lower_expr(&a.value);
+                    }
                     self.diagnostics.error(
                         call_span,
                         format!("cannot call variable '{}' of non-callable type '{}'", name, cap_ty),
@@ -3323,13 +3627,18 @@ impl HirLowering {
                 }
             }
             if let Some(var_ty) = self.lookup_var(name) {
-                let lowered_args: Vec<HirExpr> =
-                    args.iter().map(|a| self.lower_expr(&a.value)).collect();
                 if matches!(var_ty, TyKind::Closure | TyKind::Any) {
-                    let ret_ty = self
+                    let (opt_param_tys, opt_ret_ty) = self
                         .lookup_declared_var(name)
-                        .and_then(|info| info.closure_ret_ty)
-                        .unwrap_or(TyKind::Int64);
+                        .map(|info| (info.closure_param_tys, info.closure_ret_ty))
+                        .unwrap_or((None, None));
+                    let lowered_args = self.lower_closure_call_args(
+                        name,
+                        opt_param_tys.as_deref(),
+                        args,
+                        call_span,
+                    );
+                    let ret_ty = opt_ret_ty.unwrap_or(TyKind::Int64);
                     return HirExpr::ClosureCall {
                         closure: Box::new(HirExpr::Var {
                             name: name.clone(),
@@ -3339,6 +3648,9 @@ impl HirLowering {
                         ret_ty,
                     };
                 } else {
+                    for a in args {
+                        let _ = self.lower_expr(&a.value);
+                    }
                     self.diagnostics.error(
                         call_span,
                         format!("cannot call variable '{}' of non-callable type '{}'", name, var_ty),
@@ -3649,16 +3961,23 @@ impl HirLowering {
 
             // 3. User-defined / imported / extern functions (take priority over stdlib intrinsics)
             if let Some(sig) = self.functions.get(name).cloned() {
+                let is_extern = self.extern_names.contains(name);
                 let lowered_args = self.lower_and_check_args(
                     name,
                     &sig.params,
                     sig.min_arity,
                     sig.is_variadic,
+                    is_extern,
                     args,
                     call_span,
                 );
-                if self.extern_names.contains(name) {
-                    let arg_types = sig.params.clone();
+                if is_extern {
+                    let mut arg_types = sig.params.clone();
+                    if sig.is_variadic && lowered_args.len() > arg_types.len() {
+                        for extra in lowered_args.iter().skip(arg_types.len()) {
+                            arg_types.push(extra.ty());
+                        }
+                    }
                     return HirExpr::RuntimeIntrinsic {
                         func: name.clone(),
                         args: lowered_args,
@@ -3738,19 +4057,25 @@ impl HirLowering {
             }
         } else {
             let callee_expr = self.lower_expr(callee);
-            let lowered_args: Vec<HirExpr> =
-                args.iter().map(|a| self.lower_expr(&a.value)).collect();
             let callee_ty = callee_expr.ty();
             if matches!(callee_ty, TyKind::Closure | TyKind::Any) {
-                let ret_ty = self
-                    .extract_closure_ret_ty(&callee_expr)
-                    .unwrap_or(TyKind::Int64);
+                let (opt_param_tys, opt_ret_ty) = self.infer_expr_closure_sig(&callee_expr);
+                let lowered_args = self.lower_closure_call_args(
+                    "closure",
+                    opt_param_tys.as_deref(),
+                    args,
+                    call_span,
+                );
+                let ret_ty = opt_ret_ty.unwrap_or(TyKind::Int64);
                 HirExpr::ClosureCall {
                     closure: Box::new(callee_expr),
                     args: lowered_args,
                     ret_ty,
                 }
             } else {
+                for a in args {
+                    let _ = self.lower_expr(&a.value);
+                }
                 self.diagnostics.error(
                     call_span,
                     format!("cannot call value of non-callable type '{}'", callee_ty),
@@ -3793,6 +4118,7 @@ impl HirLowering {
                                 &sig.params,
                                 sig.min_arity,
                                 sig.is_variadic,
+                                false,
                                 args,
                                 call_span,
                             );
@@ -3907,6 +4233,7 @@ impl HirLowering {
                         method_params,
                         method_min_arity,
                         sig.is_variadic,
+                        false,
                         args,
                         call_span,
                     );
@@ -4067,6 +4394,7 @@ impl HirLowering {
                     init_params,
                     init_min_arity,
                     sig.is_variadic,
+                    false,
                     args,
                     call_span,
                 )
@@ -5280,13 +5608,36 @@ impl HirLowering {
                 ty: TyKind::Bool,
             });
         }
+        if matches!(dst, TyKind::List(_)) && matches!(src, TyKind::List(_) | TyKind::Any) {
+            return Some(HirExpr::BitCast {
+                expr: Box::new(expr),
+                ty: dst.clone(),
+            });
+        }
         if let TyKind::Nullable(ref inner) = dst {
+            if src == TyKind::Any && matches!(inner.as_ref(), TyKind::List(_)) {
+                return Some(HirExpr::BitCast {
+                    expr: Box::new(expr),
+                    ty: dst.clone(),
+                });
+            }
             let coerced = if src != TyKind::None && !src.is_nullable() {
                 self.coerce_expr_to(expr, inner)?
             } else {
                 expr
             };
             if !inner.is_pointer() && coerced.ty() != *dst {
+                return Some(HirExpr::BitCast {
+                    expr: Box::new(coerced),
+                    ty: dst.clone(),
+                });
+            }
+            let needs_nullable_list_cast = matches!(inner.as_ref(), TyKind::List(_))
+                && (matches!(src, TyKind::Nullable(ref s_inner) if s_inner != inner)
+                    || (src != TyKind::None
+                        && coerced.ty() != *dst
+                        && coerced.ty() != **inner));
+            if needs_nullable_list_cast {
                 return Some(HirExpr::BitCast {
                     expr: Box::new(coerced),
                     ty: dst.clone(),
@@ -6014,13 +6365,91 @@ impl HirLowering {
         }
 
         let inferred = acc.unwrap_or(TyKind::Void);
+        self.rewrite_unannotated_returns_in_hir_stmts(hir_body, &inferred);
+        inferred
+    }
+
+    pub(super) fn rewrite_unannotated_returns_in_hir_stmts(
+        &self,
+        hir_body: &mut [HirStmt],
+        inferred: &TyKind,
+    ) {
         if *inferred.non_null() == TyKind::Float64 {
             Self::coerce_int_returns_in_hir_stmts(hir_body);
         }
         if matches!(inferred, TyKind::Nullable(ref inner) if !inner.is_pointer()) {
-            self.coerce_scalar_nullable_returns_in_hir_stmts(hir_body, &inferred);
+            self.coerce_scalar_nullable_returns_in_hir_stmts(hir_body, inferred);
         }
-        inferred
+        let target_list_elem = match inferred {
+            TyKind::List(ref elem) => Some((**elem).clone()),
+            TyKind::Nullable(ref inner) => match inner.as_ref() {
+                TyKind::List(ref elem) => Some((**elem).clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(ref elem_ty) = target_list_elem {
+            self.coerce_list_returns_in_hir_stmts(hir_body, inferred, elem_ty);
+        }
+    }
+
+    fn coerce_list_returns_in_hir_stmts(
+        &self,
+        stmts: &mut [HirStmt],
+        inferred: &TyKind,
+        target_elem_ty: &TyKind,
+    ) {
+        for stmt in stmts {
+            match stmt {
+                HirStmt::Return(Some(ref mut expr)) => {
+                    if *target_elem_ty != TyKind::Any {
+                        if let HirExpr::ListLit { elements, elem_ty } = expr {
+                            if elements.is_empty() && *elem_ty == TyKind::Any {
+                                *elem_ty = target_elem_ty.clone();
+                                continue;
+                            }
+                        }
+                    }
+                    let expr_ty = expr.ty();
+                    if expr_ty != *inferred && self.is_assignable_to(&expr_ty, inferred) {
+                        let old = std::mem::replace(expr, HirExpr::NoneLit);
+                        *expr = self.coerce_expr_to(old.clone(), inferred).unwrap_or(old);
+                    }
+                }
+                HirStmt::If {
+                    then_body,
+                    elif_branches,
+                    else_body,
+                    ..
+                } => {
+                    self.coerce_list_returns_in_hir_stmts(then_body, inferred, target_elem_ty);
+                    for (_, branch_body) in elif_branches {
+                        self.coerce_list_returns_in_hir_stmts(
+                            branch_body,
+                            inferred,
+                            target_elem_ty,
+                        );
+                    }
+                    self.coerce_list_returns_in_hir_stmts(else_body, inferred, target_elem_ty);
+                }
+                HirStmt::While { body, .. }
+                | HirStmt::For { body, .. }
+                | HirStmt::ForRange { body, .. } => {
+                    self.coerce_list_returns_in_hir_stmts(body, inferred, target_elem_ty);
+                }
+                HirStmt::Try {
+                    body,
+                    except_body,
+                    finally_body,
+                    ..
+                } => {
+                    self.coerce_list_returns_in_hir_stmts(body, inferred, target_elem_ty);
+                    self.coerce_list_returns_in_hir_stmts(except_body, inferred, target_elem_ty);
+                    self.coerce_list_returns_in_hir_stmts(finally_body, inferred, target_elem_ty);
+                }
+                _ => {}
+            }
+        }
     }
 
     fn coerce_scalar_nullable_returns_in_hir_stmts(

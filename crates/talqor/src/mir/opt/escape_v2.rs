@@ -262,6 +262,32 @@ fn note_runtime_call_escapes(callee: &str, args: &[MirOperand], analysis: &mut E
                 mark_pointer_operand(value, analysis, EscapeReason::StoredToObjectField);
             }
         }
+        "talqor_intrinsic_typed_list_store_ptr" => {
+            if let Some(value) = args.get(3) {
+                mark_pointer_operand(value, analysis, EscapeReason::StoredToContainer);
+            }
+        }
+        "talqor_typed_list_push_ptr" => {
+            if let Some(value) = args.get(2) {
+                mark_pointer_operand(value, analysis, EscapeReason::StoredToContainer);
+            }
+        }
+        "talqor_typed_list_fill_i64" => {
+            let should_mark = match args.first() {
+                Some(MirOperand::ConstInt(tag)) => crate::runtime::is_arc_tag(*tag),
+                _ => true,
+            };
+            if should_mark {
+                if let Some(value) = args.get(1) {
+                    mark_pointer_operand(value, analysis, EscapeReason::StoredToContainer);
+                }
+            }
+        }
+        "talqor_list_fill_dynamic" => {
+            if let Some(value) = args.get(1) {
+                mark_pointer_operand(value, analysis, EscapeReason::StoredToContainer);
+            }
+        }
         "talqor_closure_set_env" => {
             if let Some(value) = args.get(2) {
                 mark_pointer_operand(value, analysis, EscapeReason::CapturedClosure);
@@ -344,6 +370,16 @@ fn runtime_call_borrows_args(callee: &str) -> bool {
             | "talqor_intrinsic_mem_store_f64"
             | "talqor_intrinsic_struct_box"
             | "talqor_intrinsic_struct_unbox"
+            | "talqor_intrinsic_typed_list_load_i64"
+            | "talqor_intrinsic_typed_list_load_f64"
+            | "talqor_intrinsic_typed_list_load_ptr"
+            | "talqor_intrinsic_typed_list_store_i64"
+            | "talqor_intrinsic_typed_list_store_f64"
+            | "talqor_typed_list_push_i64"
+            | "talqor_typed_list_push_f64"
+            | "talqor_list_clone_to_dynamic"
+            | "talqor_list_clone_to_typed"
+            | "talqor_list_cast_from_tagged"
     )
 }
 
@@ -355,6 +391,8 @@ fn runtime_call_allocates_without_arg_escape(callee: &str) -> bool {
             | "talqor_tuple_new"
             | "talqor_list_new"
             | "talqor_list_with_capacity"
+            | "talqor_typed_list_with_capacity"
+            | "talqor_typed_list_fill_f64"
             | "talqor_vec_new"
             | "talqor_vec_with_capacity"
             | "talqor_iter_from_range"
@@ -940,5 +978,172 @@ mod tests {
         assert_eq!(escape.class_for(2), EscapeClass::StoredToObjectField);
         assert_eq!(escape.class_for(3), EscapeClass::TaskSpilled);
         assert_eq!(escape.class_for(4), EscapeClass::NonEscaping);
+    }
+
+    #[test]
+    fn typed_list_calls_borrow_containers_and_escape_only_stored_elements() {
+        let node_ty = TyKind::Class("Node".to_string());
+        let list_node_ty = TyKind::list_of(node_ty.clone());
+        let locals = vec![
+            MirLocal {
+                id: 0,
+                name: "xs".to_string(),
+                ty: list_node_ty,
+            },
+            MirLocal {
+                id: 1,
+                name: "pushed_node".to_string(),
+                ty: node_ty.clone(),
+            },
+            MirLocal {
+                id: 2,
+                name: "stored_node".to_string(),
+                ty: node_ty.clone(),
+            },
+            MirLocal {
+                id: 3,
+                name: "filled_node".to_string(),
+                ty: node_ty.clone(),
+            },
+            MirLocal {
+                id: 4,
+                name: "dyn_filled_node".to_string(),
+                ty: node_ty,
+            },
+            MirLocal {
+                id: 5,
+                name: "sink".to_string(),
+                ty: TyKind::Int64,
+            },
+            MirLocal {
+                id: 6,
+                name: "fsink".to_string(),
+                ty: TyKind::Float64,
+            },
+        ];
+        let func = function(
+            vec![
+                MirStmt::Assign(
+                    0,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_typed_list_with_capacity".to_string(),
+                        args: vec![
+                            MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
+                            MirOperand::ConstInt(4),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+                MirStmt::Assign(
+                    5,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_typed_list_push_ptr".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
+                            MirOperand::Local(1),
+                            MirOperand::ConstInt(1),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Void,
+                    },
+                ),
+                MirStmt::Assign(
+                    5,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_intrinsic_typed_list_store_ptr".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(0),
+                            MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
+                            MirOperand::Local(2),
+                            MirOperand::ConstInt(1),
+                            MirOperand::ConstInt(1),
+                        ],
+                        arg_types: vec![
+                            TyKind::Int64,
+                            TyKind::Int64,
+                            TyKind::Int64,
+                            TyKind::Int64,
+                            TyKind::Int64,
+                            TyKind::Int64,
+                        ],
+                        ret_ty: TyKind::Void,
+                    },
+                ),
+                MirStmt::Assign(
+                    5,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_typed_list_fill_i64".to_string(),
+                        args: vec![
+                            MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
+                            MirOperand::Local(3),
+                            MirOperand::ConstInt(2),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+                MirStmt::Assign(
+                    5,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_list_fill_dynamic".to_string(),
+                        args: vec![
+                            MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
+                            MirOperand::Local(4),
+                            MirOperand::ConstInt(2),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+                MirStmt::Assign(
+                    5,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_intrinsic_typed_list_load_ptr".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(0),
+                            MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
+                            MirOperand::ConstInt(0),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+                MirStmt::Assign(
+                    5,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_list_clone_to_dynamic".to_string(),
+                        args: vec![MirOperand::Local(0)],
+                        arg_types: vec![TyKind::Int64],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+                MirStmt::Assign(
+                    6,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_intrinsic_typed_list_load_f64".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(0),
+                            MirOperand::ConstInt(0),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Float64,
+                    },
+                ),
+            ],
+            MirTerminator::Return(MirOperand::ConstInt(0)),
+            locals,
+        );
+
+        let escape = analyze_escape_v2(&func);
+        assert_eq!(escape.class_for(0), EscapeClass::NonEscaping);
+        assert_eq!(escape.class_for(1), EscapeClass::StoredToContainer);
+        assert_eq!(escape.class_for(2), EscapeClass::StoredToContainer);
+        assert_eq!(escape.class_for(3), EscapeClass::StoredToContainer);
+        assert_eq!(escape.class_for(4), EscapeClass::StoredToContainer);
     }
 }

@@ -760,6 +760,14 @@ pub(super) fn talqor_tensor_retain_internal(ptr: i64) {
     tensor.ref_count += 1;
 }
 
+pub(super) fn talqor_tensor_retain_n_internal(ptr: i64, n: i64) {
+    if ptr == 0 || n <= 0 {
+        return;
+    }
+    let tensor = unsafe { &mut *(ptr as *mut TalqorTensor) };
+    tensor.ref_count += n;
+}
+
 pub(super) fn talqor_tensor_release_internal(ptr: i64) {
     if ptr == 0 {
         return;
@@ -783,22 +791,26 @@ fn list_to_i64_vec(ptr: i64) -> Vec<i64> {
         return Vec::new();
     }
     let list = unsafe { &*(ptr as *const TalqorList) };
-    let mut out = Vec::with_capacity(list.data.len());
-    for i in 0..list.data.len() {
-        out.push(match list.tags[i] {
-            TAG_INT => list.data[i],
-            TAG_FLOAT => f64::from_bits(list.data[i] as u64) as i64,
-            TAG_BOOL => {
-                if list.data[i] != 0 {
-                    1
-                } else {
-                    0
-                }
-            }
-            _ => 0,
-        });
+    let slice = talqor_list_data_slice(list);
+    match list.elem_tag {
+        TAG_INT => slice.to_vec(),
+        TAG_FLOAT => slice
+            .iter()
+            .map(|&bits| f64::from_bits(bits as u64) as i64)
+            .collect(),
+        TAG_BOOL => slice.iter().map(|&v| i64::from(v != 0)).collect(),
+        LIST_ELEM_DYNAMIC => slice
+            .iter()
+            .enumerate()
+            .map(|(i, &raw)| match talqor_list_tag_at(list, i, raw) {
+                TAG_INT => raw,
+                TAG_FLOAT => f64::from_bits(raw as u64) as i64,
+                TAG_BOOL => i64::from(raw != 0),
+                _ => 0,
+            })
+            .collect(),
+        _ => vec![0; slice.len()],
     }
-    out
 }
 
 fn list_to_f64_vec(ptr: i64) -> Vec<f64> {
@@ -806,27 +818,60 @@ fn list_to_f64_vec(ptr: i64) -> Vec<f64> {
         return Vec::new();
     }
     let list = unsafe { &*(ptr as *const TalqorList) };
-    let mut out = Vec::with_capacity(list.data.len());
-    for i in 0..list.data.len() {
-        out.push(list_number_to_f64(list, i));
+    let slice = talqor_list_data_slice(list);
+    match list.elem_tag {
+        TAG_FLOAT => slice
+            .iter()
+            .map(|&bits| f64::from_bits(bits as u64))
+            .collect(),
+        TAG_INT => slice.iter().map(|&v| v as f64).collect(),
+        TAG_BOOL => slice
+            .iter()
+            .map(|&v| if v != 0 { 1.0 } else { 0.0 })
+            .collect(),
+        LIST_ELEM_DYNAMIC => (0..slice.len())
+            .map(|i| list_number_to_f64(list, i))
+            .collect(),
+        _ => vec![0.0; slice.len()],
     }
-    out
 }
 
 fn vec_i64_to_list(values: &[i64]) -> i64 {
-    let ptr = talqor_list_new();
-    for v in values {
-        talqor_list_push(ptr, TAG_INT, *v);
-    }
-    ptr
+    let mut data = values.to_vec();
+    note_allocation(size_of::<TalqorList>() + data.capacity() * size_of::<i64>());
+    let len = data.len() as i64;
+    let data_ptr = data.as_mut_ptr();
+    let cap = data.capacity() as i64;
+    let list = Box::new(TalqorList {
+        ref_count: 1,
+        len,
+        data_ptr,
+        cap,
+        elem_tag: TAG_INT,
+        tags: Vec::new(),
+        data,
+        is_static_typed: true,
+    });
+    register_live_list(Box::into_raw(list) as i64)
 }
 
 fn vec_f64_to_list(values: &[f64]) -> i64 {
-    let ptr = talqor_list_new();
-    for v in values {
-        talqor_list_push(ptr, TAG_FLOAT, v.to_bits() as i64);
-    }
-    ptr
+    let mut data: Vec<i64> = values.iter().map(|v| v.to_bits() as i64).collect();
+    note_allocation(size_of::<TalqorList>() + data.capacity() * size_of::<i64>());
+    let len = data.len() as i64;
+    let data_ptr = data.as_mut_ptr();
+    let cap = data.capacity() as i64;
+    let list = Box::new(TalqorList {
+        ref_count: 1,
+        len,
+        data_ptr,
+        cap,
+        elem_tag: TAG_FLOAT,
+        tags: Vec::new(),
+        data,
+        is_static_typed: true,
+    });
+    register_live_list(Box::into_raw(list) as i64)
 }
 
 fn tensor_is_contiguous(tensor: &TalqorTensor) -> bool {
@@ -1057,6 +1102,9 @@ fn require_tensor_mut_ptr(ptr: i64) -> Result<&'static mut TalqorTensor, String>
 fn require_list_ptr(ptr: i64) -> Result<&'static TalqorList, String> {
     if ptr == 0 {
         return Err("list pointer is null".to_string());
+    }
+    if !is_live_list_ptr(ptr) {
+        return Err("value is not a list".to_string());
     }
     Ok(unsafe { &*(ptr as *const TalqorList) })
 }
@@ -1757,7 +1805,7 @@ pub extern "C" fn talqor_tensor_data(tensor_ptr: i64) -> i64 {
         Ok(data) => vec_f64_to_list(&data),
         Err(error) => {
             raise_runtime_error(error);
-            talqor_list_new()
+            talqor_typed_list_with_capacity(TAG_FLOAT, 0)
         }
     }
 }
@@ -1768,7 +1816,7 @@ pub extern "C" fn talqor_tensor_shape(tensor_ptr: i64) -> i64 {
         Ok(tensor) => vec_i64_to_list(&tensor.shape),
         Err(error) => {
             raise_runtime_error(error);
-            talqor_list_new()
+            talqor_typed_list_with_capacity(TAG_INT, 0)
         }
     }
 }
@@ -2648,16 +2696,25 @@ pub extern "C" fn talqor_tensor_module_add_parameter(module_ptr: i64, param_ptr:
     let Ok(module) = require_list_ptr(module_ptr) else {
         return;
     };
+    if module.elem_tag != LIST_ELEM_DYNAMIC && module.elem_tag != TAG_TENSOR {
+        raise_runtime_error("tensor_module_add_parameter expects list or list[tensor]");
+        return;
+    }
     if require_tensor_mut_ptr(param_ptr).is_err() {
         return;
     }
-    let already_exists = module
-        .tags
+    let is_static_typed = module.is_static_typed;
+    let slice = talqor_list_data_slice(module);
+    let already_exists = slice
         .iter()
-        .zip(module.data.iter())
-        .any(|(tag, data)| *tag == TAG_TENSOR && *data == param_ptr);
+        .enumerate()
+        .any(|(idx, &data)| data == param_ptr && talqor_list_tag_at(module, idx, data) == TAG_TENSOR);
     if !already_exists {
-        talqor_list_push(module_ptr, TAG_TENSOR, param_ptr);
+        if is_static_typed {
+            talqor_typed_list_push_ptr(module_ptr, TAG_TENSOR, param_ptr, 1);
+        } else {
+            talqor_list_push(module_ptr, TAG_TENSOR, param_ptr);
+        }
     }
 }
 
@@ -2665,17 +2722,19 @@ pub extern "C" fn talqor_tensor_module_add_parameter(module_ptr: i64, param_ptr:
 pub extern "C" fn talqor_tensor_module_parameters(module_ptr: i64) -> i64 {
     match require_list_ptr(module_ptr) {
         Ok(module) => {
-            let out = talqor_list_new();
-            for (tag, data) in module.tags.iter().zip(module.data.iter()) {
-                if *tag == TAG_TENSOR && require_tensor_ptr(*data).is_ok() {
-                    talqor_list_push(out, TAG_TENSOR, *data);
+            let slice = talqor_list_data_slice(module);
+            let out = talqor_typed_list_with_capacity(TAG_TENSOR, slice.len() as i64);
+            for (idx, &data) in slice.iter().enumerate() {
+                let tag = talqor_list_tag_at(module, idx, data);
+                if tag == TAG_TENSOR && require_tensor_ptr(data).is_ok() {
+                    talqor_typed_list_push_ptr(out, TAG_TENSOR, data, 1);
                 }
             }
             out
         }
         Err(error) => {
             raise_runtime_error(error);
-            talqor_list_new()
+            talqor_typed_list_with_capacity(TAG_TENSOR, 0)
         }
     }
 }
@@ -3241,7 +3300,20 @@ mod tests {
         let params = talqor_tensor_module_parameters(module);
         let list = unsafe { &*(params as *const TalqorList) };
         assert_eq!(list.data.len(), 1);
-        assert_eq!(list.tags[0], TAG_TENSOR);
+        assert_eq!(list.elem_tag, TAG_TENSOR);
+        assert!(list.tags.is_empty());
+        assert_eq!(talqor_list_get_tag(params, 0), TAG_TENSOR);
+
+        // Guard against corrupting non-tensor typed lists passed as module_ptr.
+        talqor_clear_exception();
+        let int_list = talqor_typed_list_with_capacity(TAG_INT, 2);
+        talqor_typed_list_push_i64(int_list, 42);
+        talqor_tensor_module_add_parameter(int_list, parameter);
+        assert_eq!(talqor_has_exception(), 1);
+        talqor_clear_exception();
+        assert_eq!(unsafe { (*(int_list as *const TalqorList)).elem_tag }, TAG_INT);
+        assert_eq!(talqor_list_len(int_list), 1);
+        talqor_arc_release(TAG_LIST, int_list);
 
         talqor_arc_release(TAG_LIST, params);
         talqor_arc_release(TAG_LIST, module);

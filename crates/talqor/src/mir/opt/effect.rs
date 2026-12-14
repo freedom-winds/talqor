@@ -47,6 +47,7 @@ pub fn classify_runtime_call(func: &str) -> RuntimeEffect {
         | "talqor_str_eq" => RuntimeEffect::Pure,
 
         "talqor_list_len"
+        | "talqor_infer_erased_any_tag"
         | "talqor_list_get_tag"
         | "talqor_list_get_data"
         | "talqor_list_get_data_f64"
@@ -84,6 +85,11 @@ pub fn classify_runtime_call(func: &str) -> RuntimeEffect {
         | "talqor_struct_new"
         | "talqor_list_new"
         | "talqor_list_with_capacity"
+        | "talqor_typed_list_with_capacity"
+        | "talqor_typed_list_fill_i64"
+        | "talqor_typed_list_fill_f64"
+        | "talqor_list_fill_dynamic"
+        | "talqor_list_clone_to_dynamic"
         | "talqor_list_slice"
         | "talqor_tuple_new"
         | "talqor_dict_new"
@@ -104,6 +110,8 @@ pub fn classify_runtime_call(func: &str) -> RuntimeEffect {
         "talqor_arc_retain" | "talqor_arc_release" => RuntimeEffect::RetainRelease,
 
         "talqor_raise"
+        | "talqor_null_obj_error"
+        | "talqor_negative_repeat_error"
         | "talqor_giveup"
         | "talqor_json_loads_object"
         | "talqor_json_loads_array"
@@ -116,12 +124,17 @@ pub fn classify_runtime_call(func: &str) -> RuntimeEffect {
         | "talqor_py_to_str"
         | "talqor_py_to_bool"
         | "talqor_py_to_list"
-        | "talqor_py_to_dict" => RuntimeEffect::MayRaise,
+        | "talqor_py_to_dict"
+        | "talqor_list_clone_to_typed"
+        | "talqor_list_cast_from_tagged" => RuntimeEffect::MayRaise,
 
         "talqor_list_set"
         | "talqor_list_set_f64"
         | "talqor_list_push"
-        | "talqor_list_push_f64" => RuntimeEffect::Impure,
+        | "talqor_list_push_f64"
+        | "talqor_typed_list_push_i64"
+        | "talqor_typed_list_push_f64"
+        | "talqor_typed_list_push_ptr" => RuntimeEffect::Impure,
 
         _ if func.starts_with("talqor_io_")
             || func.starts_with("talqor_json_")
@@ -235,5 +248,43 @@ fn fold_float_cast(args: &[MirOperand]) -> Option<MirOperand> {
             Some(MirOperand::ConstFloat(if *data { 1.0 } else { 0.0 }))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_typed_list_runtime_helpers_and_intrinsics() {
+        for callee in [
+            "talqor_typed_list_with_capacity",
+            "talqor_typed_list_fill_i64",
+            "talqor_typed_list_fill_f64",
+            "talqor_list_fill_dynamic",
+            "talqor_list_clone_to_dynamic",
+        ] {
+            assert_eq!(classify_runtime_call(callee), RuntimeEffect::AllocOnly);
+        }
+        for callee in ["talqor_list_clone_to_typed", "talqor_list_cast_from_tagged"] {
+            assert_eq!(classify_runtime_call(callee), RuntimeEffect::MayRaise);
+        }
+        for callee in [
+            "talqor_typed_list_push_i64",
+            "talqor_typed_list_push_f64",
+            "talqor_typed_list_push_ptr",
+            "talqor_intrinsic_typed_list_store_i64",
+            "talqor_intrinsic_typed_list_store_f64",
+            "talqor_intrinsic_typed_list_store_ptr",
+        ] {
+            assert_eq!(classify_runtime_call(callee), RuntimeEffect::Impure);
+        }
+        for callee in [
+            "talqor_intrinsic_typed_list_load_i64",
+            "talqor_intrinsic_typed_list_load_f64",
+            "talqor_intrinsic_typed_list_load_ptr",
+        ] {
+            assert_eq!(classify_runtime_call(callee), RuntimeEffect::ReadOnly);
+        }
     }
 }

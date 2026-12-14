@@ -549,6 +549,33 @@ fn hir_const_int(expr: &HirExpr) -> Option<i64> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MirListElemStorage {
+    TaggedDynamicOrScalarNullable,
+    UnboxedI64 { elem_tag: i64 },
+    UnboxedBool,
+    UnboxedF64,
+    UnboxedBoxedValueStruct(MirTypeLayout),
+    UnboxedArcPtr { tag: i64 },
+}
+
+impl MirListElemStorage {
+    fn elem_tag(&self) -> i64 {
+        match self {
+            Self::TaggedDynamicOrScalarNullable => crate::runtime::LIST_ELEM_DYNAMIC,
+            Self::UnboxedI64 { elem_tag } => *elem_tag,
+            Self::UnboxedBool => crate::runtime::TAG_BOOL,
+            Self::UnboxedF64 => crate::runtime::TAG_FLOAT,
+            Self::UnboxedBoxedValueStruct(_) => crate::runtime::TAG_OBJECT,
+            Self::UnboxedArcPtr { tag } => *tag,
+        }
+    }
+
+    fn is_dynamic(&self) -> bool {
+        matches!(self, Self::TaggedDynamicOrScalarNullable)
+    }
+}
+
 #[derive(Debug, Clone)]
 enum StructWriteBack {
     BoxedVar {
@@ -776,7 +803,25 @@ impl MirBuilder {
             user_param_locals.push((id, p.ty.clone()));
         }
 
-        b.retain_pointer_params(user_param_locals.iter().map(|(id, _)| *id).collect());
+        let params_to_retain: Vec<LocalId> = user_param_locals
+            .iter()
+            .filter(|(_, pty)| !(f.is_closure_body && b.is_non_dynamic_typed_list_ty(pty)))
+            .map(|(id, _)| *id)
+            .collect();
+        b.retain_pointer_params(params_to_retain);
+        if f.is_closure_body {
+            for (param_id, pty) in &user_param_locals {
+                if b.is_non_dynamic_typed_list_ty(pty) {
+                    let conv = b.coerce_list_representation(
+                        MirOperand::Local(*param_id),
+                        &TyKind::Any,
+                        pty,
+                    );
+                    b.prepare_owned_value(&conv, pty);
+                    b.emit(MirStmt::Assign(*param_id, MirRValue::Use(conv)));
+                }
+            }
+        }
         for (id, pty) in &user_param_locals {
             b.reconstruct_scalar_nullable_tag(*id, pty);
         }
@@ -1707,7 +1752,8 @@ impl MirBuilder {
                         self.owned_any_locals.push((local, tag_local));
                     }
                 } else {
-                    let val = if let Some(s_layout) = self.value_struct_layout(&init.ty()) {
+                    let init_ty = init.ty();
+                    let val = if let Some(s_layout) = self.value_struct_layout(&init_ty) {
                         let box_local = self.emit_struct_box_owned(raw_val, &s_layout, ty.clone());
                         MirOperand::Local(box_local)
                     } else if *ty == TyKind::Float64
@@ -1715,6 +1761,8 @@ impl MirBuilder {
                             || self.dynamic_tag_for_operand(&raw_val).is_some())
                     {
                         self.ensure_float64(raw_val, init)
+                    } else if matches!(ty.non_null(), TyKind::List(_)) {
+                        self.coerce_list_representation(raw_val, &init_ty, ty)
                     } else {
                         raw_val
                     };
@@ -1785,7 +1833,8 @@ impl MirBuilder {
                         }
                         self.emit(MirStmt::Assign(local, MirRValue::Use(val)));
                     } else {
-                        let val = if let Some(s_layout) = self.value_struct_layout(&value.ty()) {
+                        let val_ty = value.ty();
+                        let val = if let Some(s_layout) = self.value_struct_layout(&val_ty) {
                             let box_local =
                                 self.emit_struct_box_owned(raw_val, &s_layout, dest_ty.clone());
                             MirOperand::Local(box_local)
@@ -1794,6 +1843,8 @@ impl MirBuilder {
                                 || self.dynamic_tag_for_operand(&raw_val).is_some())
                         {
                             self.ensure_float64(raw_val, value)
+                        } else if matches!(dest_ty.non_null(), TyKind::List(_)) {
+                            self.coerce_list_representation(raw_val, &val_ty, &dest_ty)
                         } else {
                             raw_val
                         };
@@ -1918,9 +1969,11 @@ impl MirBuilder {
                         },
                     ));
                 } else {
+                    let val_ty = value.ty();
                     let mut temp_box = None;
+                    let mut temp_coerced_list = None;
                     let (packed_val, tag) =
-                        if let Some(s_layout) = self.value_struct_layout(&value.ty()) {
+                        if let Some(s_layout) = self.value_struct_layout(&val_ty) {
                             let b = self.emit_struct_box_temp(val, s_layout.type_id);
                             temp_box = Some(b);
                             (
@@ -1928,19 +1981,35 @@ impl MirBuilder {
                                 MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
                             )
                         } else {
-                            let tag = if value.ty() == TyKind::None {
+                            let coerced_val = if matches!(field_ty.non_null(), TyKind::List(_)) {
+                                let c =
+                                    self.coerce_list_representation(val.clone(), &val_ty, field_ty);
+                                if c != val {
+                                    temp_coerced_list = Some(c.clone());
+                                }
+                                c
+                            } else if *field_ty == TyKind::Any {
+                                let c = self.ensure_dynamic_if_typed_list(val.clone(), &val_ty);
+                                if c != val {
+                                    temp_coerced_list = Some(c.clone());
+                                }
+                                c
+                            } else {
+                                val
+                            };
+                            let tag = if val_ty == TyKind::None {
                                 MirOperand::ConstInt(crate::runtime::TAG_NONE)
                             } else if *field_ty == TyKind::Any {
-                                self.value_tag_operand(&val, value)
+                                self.value_tag_operand(&coerced_val, value)
                             } else {
                                 MirOperand::ConstInt(field_ty.tag())
                             };
-                            let packed_val = if self.operand_ty(&val) == TyKind::Float64 {
-                                self.pack_float64_to_i64_bits(val)
-                            } else if self.operand_ty(&val) == TyKind::Bool {
-                                self.ensure_i64_from_bool(val)
+                            let packed_val = if self.operand_ty(&coerced_val) == TyKind::Float64 {
+                                self.pack_float64_to_i64_bits(coerced_val)
+                            } else if self.operand_ty(&coerced_val) == TyKind::Bool {
+                                self.ensure_i64_from_bool(coerced_val)
                             } else {
-                                val
+                                coerced_val
                             };
                             (packed_val, tag)
                         };
@@ -1965,6 +2034,9 @@ impl MirBuilder {
                     if let Some(b) = temp_box {
                         self.emit_release_temp_box(b);
                     }
+                    if let Some(cl) = temp_coerced_list {
+                        self.release_consumed_fresh_list_or_any_temp(&cl);
+                    }
                 }
             }
             HirStmt::IndexAssign {
@@ -1976,92 +2048,216 @@ impl MirBuilder {
                 let obj = self.lower_expr(object);
                 let idx = self.lower_expr(index);
                 let val = self.lower_expr(value);
-                let tmp = self.new_temp(TyKind::Int64);
                 match obj_ty {
                     TyKind::List(elem_ty) => {
-                        if let Some(s_layout) = self.value_struct_layout(&value.ty()) {
-                            let box_tmp = self.emit_struct_box_temp(val, s_layout.type_id);
-                            self.emit(MirStmt::Assign(
-                                tmp,
-                                MirRValue::RuntimeCall {
-                                    func: "talqor_list_set".to_string(),
-                                    args: vec![
+                        let storage = self.classify_list_elem_storage(elem_ty);
+                        match storage {
+                            MirListElemStorage::TaggedDynamicOrScalarNullable => {
+                                let tmp = self.new_temp(TyKind::Int64);
+                                if let Some(s_layout) = self.value_struct_layout(&value.ty()) {
+                                    let box_tmp = self.emit_struct_box_temp(val, s_layout.type_id);
+                                    self.emit(MirStmt::Assign(
+                                        tmp,
+                                        MirRValue::RuntimeCall {
+                                            func: "talqor_list_set".to_string(),
+                                            args: vec![
+                                                obj,
+                                                idx,
+                                                MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
+                                                MirOperand::Local(box_tmp),
+                                            ],
+                                            arg_types: vec![
+                                                TyKind::Int64,
+                                                TyKind::Int64,
+                                                TyKind::Int64,
+                                                TyKind::Int64,
+                                            ],
+                                            ret_ty: TyKind::Void,
+                                        },
+                                    ));
+                                    self.emit_release_temp_box(box_tmp);
+                                } else if **elem_ty == TyKind::Float64
+                                    || (**elem_ty == TyKind::Any
+                                        && value.ty() == TyKind::Float64
+                                        && self.dynamic_tag_for_operand(&val).is_none()
+                                        && self.operand_ty(&val) == TyKind::Float64)
+                                {
+                                    let fval = self.ensure_float64(val, value);
+                                    self.emit(MirStmt::Assign(
+                                        tmp,
+                                        MirRValue::RuntimeCall {
+                                            func: "talqor_list_set_f64".to_string(),
+                                            args: vec![obj, idx, fval],
+                                            arg_types: vec![
+                                                TyKind::Int64,
+                                                TyKind::Int64,
+                                                TyKind::Float64,
+                                            ],
+                                            ret_ty: TyKind::Void,
+                                        },
+                                    ));
+                                } else if is_scalar_nullable(elem_ty) {
+                                    let (coerced_val, tag) =
+                                        self.coerce_scalar_nullable_value(val, value, elem_ty);
+                                    self.emit(MirStmt::Assign(
+                                        tmp,
+                                        MirRValue::RuntimeCall {
+                                            func: "talqor_list_set".to_string(),
+                                            args: vec![obj, idx, tag, coerced_val],
+                                            arg_types: vec![
+                                                TyKind::Int64,
+                                                TyKind::Int64,
+                                                TyKind::Int64,
+                                                TyKind::Int64,
+                                            ],
+                                            ret_ty: TyKind::Void,
+                                        },
+                                    ));
+                                } else {
+                                    let val_ty = value.ty();
+                                    let mut temp_coerced_list = None;
+                                    let val = if *elem_ty.non_null() == TyKind::Any {
+                                        let c =
+                                            self.ensure_dynamic_if_typed_list(val.clone(), &val_ty);
+                                        if c != val {
+                                            temp_coerced_list = Some(c.clone());
+                                        }
+                                        c
+                                    } else {
+                                        val
+                                    };
+                                    let tag = self.value_tag_operand(&val, value);
+                                    let packed_val = if self.operand_ty(&val) == TyKind::Float64 {
+                                        self.pack_float64_to_i64_bits(val)
+                                    } else {
+                                        val
+                                    };
+                                    self.emit(MirStmt::Assign(
+                                        tmp,
+                                        MirRValue::RuntimeCall {
+                                            func: "talqor_list_set".to_string(),
+                                            args: vec![obj, idx, tag, packed_val],
+                                            arg_types: vec![
+                                                TyKind::Int64,
+                                                TyKind::Int64,
+                                                TyKind::Int64,
+                                                TyKind::Int64,
+                                            ],
+                                            ret_ty: TyKind::Void,
+                                        },
+                                    ));
+                                    if let Some(cl) = temp_coerced_list {
+                                        self.release_consumed_fresh_list_or_any_temp(&cl);
+                                    }
+                                }
+                            }
+                            MirListElemStorage::UnboxedI64 { .. } => {
+                                let ival = if self.operand_ty(&val) == TyKind::Bool {
+                                    self.ensure_i64_from_bool(val)
+                                } else {
+                                    val
+                                };
+                                self.emit_typed_list_store_i64(obj, idx, ival, 2);
+                            }
+                            MirListElemStorage::UnboxedBool => {
+                                let bval = self.ensure_i64_from_bool(val);
+                                self.emit_typed_list_store_i64(obj, idx, bval, 2);
+                            }
+                            MirListElemStorage::UnboxedF64 => {
+                                let fval = self.ensure_float64(val, value);
+                                self.emit_typed_list_store_f64(obj, idx, fval, 2);
+                            }
+                            MirListElemStorage::UnboxedBoxedValueStruct(s_layout) => {
+                                let box_tmp = self.emit_struct_box_temp(val, s_layout.type_id);
+                                self.emit_typed_list_store_ptr(
+                                    obj,
+                                    idx,
+                                    crate::runtime::TAG_OBJECT,
+                                    MirOperand::Local(box_tmp),
+                                    0,
+                                    2,
+                                );
+                            }
+                            MirListElemStorage::UnboxedArcPtr { tag } => {
+                                let val_ty = value.ty();
+                                if let Some(s_layout) = self.value_struct_layout(&val_ty) {
+                                    let box_tmp = self.emit_struct_box_temp(val, s_layout.type_id);
+                                    self.emit_typed_list_store_ptr(
                                         obj,
                                         idx,
-                                        MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
+                                        tag,
                                         MirOperand::Local(box_tmp),
-                                    ],
-                                    arg_types: vec![
-                                        TyKind::Int64,
-                                        TyKind::Int64,
-                                        TyKind::Int64,
-                                        TyKind::Int64,
-                                    ],
-                                    ret_ty: TyKind::Void,
-                                },
-                            ));
-                            self.emit_release_temp_box(box_tmp);
-                        } else if **elem_ty == TyKind::Float64
-                            || (**elem_ty == TyKind::Any
-                                && value.ty() == TyKind::Float64
-                                && self.dynamic_tag_for_operand(&val).is_none()
-                                && self.operand_ty(&val) == TyKind::Float64)
-                        {
-                            let fval = self.ensure_float64(val, value);
-                            self.emit(MirStmt::Assign(
-                                tmp,
-                                MirRValue::RuntimeCall {
-                                    func: "talqor_list_set_f64".to_string(),
-                                    args: vec![obj, idx, fval],
-                                    arg_types: vec![
-                                        TyKind::Int64,
-                                        TyKind::Int64,
-                                        TyKind::Float64,
-                                    ],
-                                    ret_ty: TyKind::Void,
-                                },
-                            ));
-                        } else if is_scalar_nullable(elem_ty) {
-                            let (coerced_val, tag) =
-                                self.coerce_scalar_nullable_value(val, value, elem_ty);
-                            self.emit(MirStmt::Assign(
-                                tmp,
-                                MirRValue::RuntimeCall {
-                                    func: "talqor_list_set".to_string(),
-                                    args: vec![obj, idx, tag, coerced_val],
-                                    arg_types: vec![
-                                        TyKind::Int64,
-                                        TyKind::Int64,
-                                        TyKind::Int64,
-                                        TyKind::Int64,
-                                    ],
-                                    ret_ty: TyKind::Void,
-                                },
-                            ));
-                        } else {
-                            let tag = self.value_tag_operand(&val, value);
-                            let packed_val = if self.operand_ty(&val) == TyKind::Float64 {
-                                self.pack_float64_to_i64_bits(val)
-                            } else {
-                                val
-                            };
-                            self.emit(MirStmt::Assign(
-                                tmp,
-                                MirRValue::RuntimeCall {
-                                    func: "talqor_list_set".to_string(),
-                                    args: vec![obj, idx, tag, packed_val],
-                                    arg_types: vec![
-                                        TyKind::Int64,
-                                        TyKind::Int64,
-                                        TyKind::Int64,
-                                        TyKind::Int64,
-                                    ],
-                                    ret_ty: TyKind::Void,
-                                },
-                            ));
+                                        0,
+                                        2,
+                                    );
+                                } else {
+                                    let raw_val = if matches!(elem_ty.non_null(), TyKind::List(_)) {
+                                        self.coerce_list_representation(val, &val_ty, elem_ty)
+                                    } else {
+                                        val
+                                    };
+                                    let elide_temp = if obj != raw_val {
+                                        match &raw_val {
+                                            MirOperand::Local(id)
+                                                if self.is_fresh_unmoved_arc_temp(*id, tag) =>
+                                            {
+                                                Some(*id)
+                                            }
+                                            _ => None,
+                                        }
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(temp_id) = elide_temp {
+                                        self.emit_typed_list_store_ptr(obj, idx, tag, raw_val, 0, 2);
+                                        self.moved_locals.insert(temp_id);
+                                        self.zero_moved_temp_in_loop(&MirOperand::Local(temp_id));
+                                    } else {
+                                        let retain_new =
+                                            if matches!(raw_val, MirOperand::ConstInt(0)) {
+                                                0
+                                            } else {
+                                                1
+                                            };
+                                        self.emit_typed_list_store_ptr(
+                                            obj,
+                                            idx,
+                                            tag,
+                                            raw_val.clone(),
+                                            retain_new,
+                                            2,
+                                        );
+                                        if let MirOperand::Local(temp_id) = raw_val {
+                                            if self.is_fresh_unmoved_arc_temp(temp_id, tag) {
+                                                let rel_dummy = self.new_temp(TyKind::Int64);
+                                                self.emit(MirStmt::Assign(
+                                                    rel_dummy,
+                                                    MirRValue::RuntimeCall {
+                                                        func: "talqor_arc_release".to_string(),
+                                                        args: vec![
+                                                            MirOperand::ConstInt(tag),
+                                                            MirOperand::Local(temp_id),
+                                                        ],
+                                                        arg_types: vec![
+                                                            TyKind::Int64,
+                                                            TyKind::Int64,
+                                                        ],
+                                                        ret_ty: TyKind::Void,
+                                                    },
+                                                ));
+                                                self.moved_locals.insert(temp_id);
+                                                self.zero_moved_temp_in_loop(&MirOperand::Local(
+                                                    temp_id,
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     TyKind::Vector => {
+                        let tmp = self.new_temp(TyKind::Int64);
                         let fval = self.ensure_float64(val, value);
                         self.emit(MirStmt::Assign(
                             tmp,
@@ -2074,6 +2270,7 @@ impl MirBuilder {
                         ));
                     }
                     TyKind::Dict => {
+                        let tmp = self.new_temp(TyKind::Int64);
                         let key = self.ensure_string_expr(idx, index);
                         if let Some(s_layout) = self.value_struct_layout(&value.ty()) {
                             let box_tmp = self.emit_struct_box_temp(val, s_layout.type_id);
@@ -2115,12 +2312,28 @@ impl MirBuilder {
                                 },
                             ));
                         } else {
+                            let val_ty = value.ty();
+                            let mut temp_coerced_list = None;
+                            let val = {
+                                let c = self.ensure_dynamic_if_typed_list(val.clone(), &val_ty);
+                                if c != val {
+                                    temp_coerced_list = Some(c.clone());
+                                }
+                                c
+                            };
                             let tag = self.value_tag_operand(&val, value);
+                            let packed_val = if self.operand_ty(&val) == TyKind::Float64 {
+                                self.pack_float64_to_i64_bits(val)
+                            } else if self.operand_ty(&val) == TyKind::Bool {
+                                self.ensure_i64_from_bool(val)
+                            } else {
+                                val
+                            };
                             self.emit(MirStmt::Assign(
                                 tmp,
                                 MirRValue::RuntimeCall {
                                     func: "talqor_dict_set".to_string(),
-                                    args: vec![obj, key, tag, val],
+                                    args: vec![obj, key, tag, packed_val],
                                     arg_types: vec![
                                         TyKind::Int64,
                                         TyKind::Int64,
@@ -2130,6 +2343,9 @@ impl MirBuilder {
                                     ret_ty: TyKind::Void,
                                 },
                             ));
+                            if let Some(cl) = temp_coerced_list {
+                                self.release_consumed_fresh_list_or_any_temp(&cl);
+                            }
                         }
                     }
                     _ => {}
@@ -2210,6 +2426,15 @@ impl MirBuilder {
                                 )),
                             );
                         } else {
+                            let expr_ty = expr.ty();
+                            let mut temp_coerced_list = None;
+                            let val = {
+                                let c = self.ensure_dynamic_if_typed_list(val.clone(), &expr_ty);
+                                if c != val {
+                                    temp_coerced_list = Some(c.clone());
+                                }
+                                c
+                            };
                             let tag_op = self.value_tag_operand(&val, expr);
                             let packed = if self.operand_ty(&val) == TyKind::Float64 {
                                 self.pack_float64_to_i64_bits(val)
@@ -2218,13 +2443,40 @@ impl MirBuilder {
                             } else {
                                 val
                             };
-                            self.emit_finish_and_return_tagged(packed, tag_op);
+                            if let Some(self_task) = self.self_task_local {
+                                let dummy = self.new_temp(TyKind::Int64);
+                                self.emit(MirStmt::Assign(
+                                    dummy,
+                                    MirRValue::RuntimeCall {
+                                        func: "talqor_task_set_result_i64".to_string(),
+                                        args: vec![MirOperand::Local(self_task), tag_op, packed],
+                                        arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                                        ret_ty: TyKind::Void,
+                                    },
+                                ));
+                            }
+                            if let Some(cl) = temp_coerced_list {
+                                self.release_consumed_fresh_list_or_any_temp(&cl);
+                            }
+                            self.set_terminator(
+                                self.current_block,
+                                MirTerminator::Return(MirOperand::ConstInt(
+                                    crate::runtime::TASK_READY,
+                                )),
+                            );
                         }
                     } else {
-                        let ty = if expr.ty() == TyKind::None {
+                        let expr_ty = expr.ty();
+                        let async_ret_ty = self.async_return_ty.clone();
+                        let val = if matches!(async_ret_ty.non_null(), TyKind::List(_)) {
+                            self.coerce_list_representation(val, &expr_ty, &async_ret_ty)
+                        } else {
+                            val
+                        };
+                        let ty = if expr_ty == TyKind::None {
                             TyKind::None
-                        } else if self.is_value_struct_ty(&expr.ty()) {
-                            expr.ty()
+                        } else if self.is_value_struct_ty(&expr_ty) {
+                            expr_ty
                         } else {
                             self.operand_ty(&val)
                         };
@@ -2266,32 +2518,37 @@ impl MirBuilder {
                         MirTerminator::Return(MirOperand::Local(box_local)),
                     );
                 } else {
-                    let ret_val = if let Some(s_layout) = self.value_struct_layout(&expr.ty()) {
-                        let box_ty = if self.is_arc_pointer_ty(&self.current_return_ty) {
-                            self.current_return_ty.clone()
+                    let expr_ty = expr.ty();
+                    let cur_ret_ty = self.current_return_ty.clone();
+                    let ret_val = if let Some(s_layout) = self.value_struct_layout(&expr_ty) {
+                        let box_ty = if self.is_arc_pointer_ty(&cur_ret_ty) {
+                            cur_ret_ty
                         } else {
                             TyKind::Object
                         };
                         let box_local = self.emit_struct_box_owned(val, &s_layout, box_ty);
                         MirOperand::Local(box_local)
-                    } else if self.current_return_ty == TyKind::Float64
+                    } else if cur_ret_ty == TyKind::Float64
                         && (self.operand_ty(&val) != TyKind::Float64
                             || self.dynamic_tag_for_operand(&val).is_some())
                     {
                         self.ensure_float64(val, expr)
-                    } else if is_scalar_nullable(&self.current_return_ty) {
-                        let ret_ty = self.current_return_ty.clone();
+                    } else if is_scalar_nullable(&cur_ret_ty) {
                         let (coerced, _tag) =
-                            self.coerce_scalar_nullable_value(val, expr, &ret_ty);
+                            self.coerce_scalar_nullable_value(val, expr, &cur_ret_ty);
                         coerced
-                    } else if self.current_return_ty == TyKind::Any
+                    } else if cur_ret_ty == TyKind::Any
                         && self.operand_ty(&val) == TyKind::Float64
                     {
                         self.pack_float64_to_i64_bits(val)
-                    } else if self.current_return_ty == TyKind::Any
+                    } else if cur_ret_ty == TyKind::Any
                         && self.operand_ty(&val) == TyKind::Bool
                     {
                         self.ensure_i64_from_bool(val)
+                    } else if cur_ret_ty == TyKind::Any {
+                        self.ensure_dynamic_if_typed_list(val, &expr_ty)
+                    } else if matches!(cur_ret_ty.non_null(), TyKind::List(_)) {
+                        self.coerce_list_representation(val, &expr_ty, &cur_ret_ty)
                     } else {
                         val
                     };
@@ -2400,10 +2657,12 @@ impl MirBuilder {
             }
             HirStmt::CaptureSet { idx, value, ty } => {
                 let raw_val = self.lower_expr(value);
+                let val_ty = value.ty();
                 let mut temp_box = None;
+                let mut temp_coerced_list = None;
                 let (val, cap_tag) = if let Some(s_layout) = self
                     .value_struct_layout(ty)
-                    .or_else(|| self.value_struct_layout(&value.ty()))
+                    .or_else(|| self.value_struct_layout(&val_ty))
                 {
                     let b = self.emit_struct_box_temp(raw_val, s_layout.type_id);
                     temp_box = Some(b);
@@ -2414,19 +2673,34 @@ impl MirBuilder {
                 } else if is_scalar_nullable(ty) {
                     self.coerce_scalar_nullable_value(raw_val, value, ty)
                 } else {
-                    let tag_op = if value.ty() == TyKind::None {
+                    let coerced_raw = if matches!(ty.non_null(), TyKind::List(_)) {
+                        let c = self.coerce_list_representation(raw_val.clone(), &val_ty, ty);
+                        if c != raw_val {
+                            temp_coerced_list = Some(c.clone());
+                        }
+                        c
+                    } else if *ty == TyKind::Any {
+                        let c = self.ensure_dynamic_if_typed_list(raw_val.clone(), &val_ty);
+                        if c != raw_val {
+                            temp_coerced_list = Some(c.clone());
+                        }
+                        c
+                    } else {
+                        raw_val
+                    };
+                    let tag_op = if val_ty == TyKind::None {
                         MirOperand::ConstInt(crate::runtime::TAG_NONE)
-                    } else if let Some(tag_local) = self.dynamic_tag_for_operand(&raw_val) {
+                    } else if let Some(tag_local) = self.dynamic_tag_for_operand(&coerced_raw) {
                         MirOperand::Local(tag_local)
                     } else {
                         MirOperand::ConstInt(ty.tag())
                     };
-                    let packed = if self.operand_ty(&raw_val) == TyKind::Float64 {
-                        self.pack_float64_to_i64_bits(raw_val)
-                    } else if self.operand_ty(&raw_val) == TyKind::Bool {
-                        self.ensure_i64_from_bool(raw_val)
+                    let packed = if self.operand_ty(&coerced_raw) == TyKind::Float64 {
+                        self.pack_float64_to_i64_bits(coerced_raw)
+                    } else if self.operand_ty(&coerced_raw) == TyKind::Bool {
+                        self.ensure_i64_from_bool(coerced_raw)
                     } else {
-                        raw_val
+                        coerced_raw
                     };
                     (packed, tag_op)
                 };
@@ -2461,6 +2735,9 @@ impl MirBuilder {
                 ));
                 if let Some(b) = temp_box {
                     self.emit_release_temp_box(b);
+                }
+                if let Some(cl) = temp_coerced_list {
+                    self.release_consumed_fresh_list_or_any_temp(&cl);
                 }
             }
         }
@@ -2586,20 +2863,38 @@ impl MirBuilder {
         let iter_local = self.new_local("__iter".to_string(), TyKind::Iterator);
         self.named_locals.insert("__iter".to_string(), iter_local);
 
+        if !self.loop_stack.is_empty() {
+            let rel_dummy = self.new_temp(TyKind::Int64);
+            self.emit(MirStmt::Assign(
+                rel_dummy,
+                MirRValue::RuntimeCall {
+                    func: "talqor_arc_release".to_string(),
+                    args: vec![
+                        MirOperand::ConstInt(crate::runtime::TAG_ITERATOR),
+                        MirOperand::Local(iter_local),
+                    ],
+                    arg_types: vec![TyKind::Int64, TyKind::Int64],
+                    ret_ty: TyKind::Void,
+                },
+            ));
+        }
+
         if iter_ty.is_list() {
             self.prepare_owned_value(&iter_val, &iter_ty);
             self.emit(MirStmt::Assign(
                 iter_local,
                 MirRValue::RuntimeCall {
                     func: "talqor_iter_from_list".to_string(),
-                    args: vec![iter_val],
+                    args: vec![iter_val.clone()],
                     arg_types: vec![TyKind::Int64],
                     ret_ty: TyKind::Int64,
                 },
             ));
+            self.zero_moved_temp_in_loop(&iter_val);
         } else {
             self.prepare_owned_value(&iter_val, &TyKind::Iterator);
-            self.emit(MirStmt::Assign(iter_local, MirRValue::Use(iter_val)));
+            self.emit(MirStmt::Assign(iter_local, MirRValue::Use(iter_val.clone())));
+            self.zero_moved_temp_in_loop(&iter_val);
         }
 
         let val_struct_layout = self.value_struct_layout(&var_ty);
@@ -2630,6 +2925,21 @@ impl MirBuilder {
             let slot_id = self.alloc_struct_slot_id();
             self.emit_struct_stack_alloc_into(var_local, slot_id, s_layout);
         } else if self.is_arc_pointer_ty(&var_ty) {
+            if !self.loop_stack.is_empty() {
+                let rel_dummy = self.new_temp(TyKind::Int64);
+                self.emit(MirStmt::Assign(
+                    rel_dummy,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_arc_release".to_string(),
+                        args: vec![
+                            MirOperand::ConstInt(var_ty.tag()),
+                            MirOperand::Local(var_local),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Void,
+                    },
+                ));
+            }
             self.emit(MirStmt::Assign(
                 var_local,
                 MirRValue::Use(MirOperand::ConstInt(0)),
@@ -3309,6 +3619,21 @@ impl MirBuilder {
         if let Some(var_name) = except_var {
             let exc_local = self.new_local(var_name.clone(), TyKind::String);
             self.named_locals.insert(var_name.clone(), exc_local);
+            if !self.loop_stack.is_empty() {
+                let rel_dummy = self.new_temp(TyKind::Int64);
+                self.emit(MirStmt::Assign(
+                    rel_dummy,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_arc_release".to_string(),
+                        args: vec![
+                            MirOperand::ConstInt(crate::runtime::TAG_STRING),
+                            MirOperand::Local(exc_local),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Void,
+                    },
+                ));
+            }
             self.emit(MirStmt::Assign(
                 exc_local,
                 MirRValue::RuntimeCall {
@@ -3358,7 +3683,24 @@ impl MirBuilder {
                 ret_ty: TyKind::Void,
             },
         ));
+        self.emit_post_raise_terminator();
+    }
 
+    fn emit_raise_void_runtime_error(&mut self, func_name: &str) {
+        let tmp = self.new_temp(TyKind::Int64);
+        self.emit(MirStmt::Assign(
+            tmp,
+            MirRValue::RuntimeCall {
+                func: func_name.to_string(),
+                args: vec![],
+                arg_types: vec![],
+                ret_ty: TyKind::Void,
+            },
+        ));
+        self.emit_post_raise_terminator();
+    }
+
+    fn emit_post_raise_terminator(&mut self) {
         // After raise, check if we're in a try block
         if let (true, Some(except_block)) = (self.in_try, self.except_block) {
             self.set_terminator(self.current_block, MirTerminator::Goto(except_block));
@@ -3395,7 +3737,7 @@ impl MirBuilder {
             HirExpr::BoolLit(v) => MirOperand::ConstBool(*v),
             HirExpr::NoneLit => MirOperand::ConstInt(0),
             HirExpr::StringLit(s) => {
-                let tmp = self.new_temp(TyKind::String);
+                let tmp = self.new_arc_temp(TyKind::String);
                 self.emit(MirStmt::Assign(tmp, MirRValue::StringLit(s.clone())));
                 MirOperand::Local(tmp)
             }
@@ -3461,7 +3803,7 @@ impl MirBuilder {
                     // If either side is not a string, convert first
                     let l = self.ensure_string_expr(l, left);
                     let r = self.ensure_string_expr(r, right);
-                    let tmp = self.new_temp(TyKind::String);
+                    let tmp = self.new_arc_temp(TyKind::String);
                     self.emit(MirStmt::Assign(tmp, MirRValue::StrConcat(l, r)));
                     return MirOperand::Local(tmp);
                 }
@@ -3734,7 +4076,7 @@ impl MirBuilder {
                     return MirOperand::Local(tmp);
                 }
                 if func == "__iter_end" {
-                    let tmp = self.new_temp(TyKind::Iterator);
+                    let tmp = self.new_arc_temp(TyKind::Iterator);
                     self.emit(MirStmt::Assign(
                         tmp,
                         MirRValue::RuntimeCall {
@@ -3780,7 +4122,7 @@ impl MirBuilder {
                     }
                     MirOperand::Local(sret_tmp)
                 } else {
-                    let tmp = self.new_temp(if *ty == TyKind::Void {
+                    let tmp = self.new_arc_temp(if *ty == TyKind::Void {
                         TyKind::Int64
                     } else {
                         ty.clone()
@@ -4001,7 +4343,7 @@ impl MirBuilder {
                 if self.dynamic_tag_for_operand(&val).is_some() {
                     return self.ensure_string_expr(val, arg);
                 }
-                let tmp = self.new_temp(TyKind::String);
+                let tmp = self.new_arc_temp(TyKind::String);
                 if *arg_ty == TyKind::String {
                     let dummy = self.new_temp(TyKind::Int64);
                     self.emit(MirStmt::Assign(
@@ -4028,7 +4370,7 @@ impl MirBuilder {
             }
             HirExpr::StrFromBoolCall { arg } => {
                 let val = self.lower_expr(arg);
-                let tmp = self.new_temp(TyKind::String);
+                let tmp = self.new_arc_temp(TyKind::String);
                 self.emit(MirStmt::Assign(
                     tmp,
                     MirRValue::RuntimeCall {
@@ -4113,7 +4455,7 @@ impl MirBuilder {
                     let dst = self.normalize_scalar_nullable_from_tag(raw_tmp, tag_tmp, field_ty);
                     MirOperand::Local(dst)
                 } else if *field_ty == TyKind::Any {
-                    let tag_tmp = self.new_temp(TyKind::Int64);
+                    let (tmp, tag_tmp) = self.alloc_owned_any_temp_pair();
                     self.emit(MirStmt::Assign(
                         tag_tmp,
                         MirRValue::RuntimeCall {
@@ -4123,7 +4465,6 @@ impl MirBuilder {
                             ret_ty: TyKind::Int64,
                         },
                     ));
-                    let tmp = self.new_temp(TyKind::Any);
                     self.emit(MirStmt::Assign(
                         tmp,
                         MirRValue::RuntimeCall {
@@ -4133,7 +4474,6 @@ impl MirBuilder {
                             ret_ty: TyKind::Int64,
                         },
                     ));
-                    self.tagged_locals.insert(tmp, tag_tmp);
                     MirOperand::Local(tmp)
                 } else if let Some(s_layout) = self.value_struct_layout(field_ty) {
                     let box_tmp = self.new_temp(TyKind::Int64);
@@ -4211,7 +4551,7 @@ impl MirBuilder {
                     }
                     MirOperand::Local(sret_tmp)
                 } else {
-                    let tmp = self.new_temp(if *ty == TyKind::Void {
+                    let tmp = self.new_arc_temp(if *ty == TyKind::Void {
                         TyKind::Int64
                     } else {
                         ty.clone()
@@ -4232,88 +4572,327 @@ impl MirBuilder {
                 }
             }
             HirExpr::ListLit { elements, elem_ty } => {
-                let tmp = self.new_temp(TyKind::list_of(elem_ty.clone()));
-                self.emit(MirStmt::Assign(
-                    tmp,
-                    MirRValue::RuntimeCall {
-                        func: "talqor_list_with_capacity".to_string(),
-                        args: vec![MirOperand::ConstInt(elements.len() as i64)],
-                        arg_types: vec![TyKind::Int64],
-                        ret_ty: TyKind::Int64,
-                    },
-                ));
-                let dummy = self.new_temp(TyKind::Int64);
-                for elem in elements {
-                    let item_ty = elem.ty();
-                    let val = self.lower_expr(elem);
-                    if let Some(s_layout) = self.value_struct_layout(&item_ty) {
-                        let box_tmp = self.emit_struct_box_temp(val, s_layout.type_id);
+                let tmp = self.new_arc_temp(TyKind::list_of(elem_ty.clone()));
+                let storage = self.classify_list_elem_storage(elem_ty);
+                match storage {
+                    MirListElemStorage::TaggedDynamicOrScalarNullable => {
                         self.emit(MirStmt::Assign(
-                            dummy,
+                            tmp,
                             MirRValue::RuntimeCall {
-                                func: "talqor_list_push".to_string(),
+                                func: "talqor_list_with_capacity".to_string(),
+                                args: vec![MirOperand::ConstInt(elements.len() as i64)],
+                                arg_types: vec![TyKind::Int64],
+                                ret_ty: TyKind::Int64,
+                            },
+                        ));
+                        let dummy = self.new_temp(TyKind::Int64);
+                        for elem in elements {
+                            let item_ty = elem.ty();
+                            let val = self.lower_expr(elem);
+                            if let Some(s_layout) = self.value_struct_layout(&item_ty) {
+                                let box_tmp = self.emit_struct_box_temp(val, s_layout.type_id);
+                                self.emit(MirStmt::Assign(
+                                    dummy,
+                                    MirRValue::RuntimeCall {
+                                        func: "talqor_list_push".to_string(),
+                                        args: vec![
+                                            MirOperand::Local(tmp),
+                                            MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
+                                            MirOperand::Local(box_tmp),
+                                        ],
+                                        arg_types: vec![
+                                            TyKind::Int64,
+                                            TyKind::Int64,
+                                            TyKind::Int64,
+                                        ],
+                                        ret_ty: TyKind::Void,
+                                    },
+                                ));
+                                self.emit_release_temp_box(box_tmp);
+                            } else if *elem_ty == TyKind::Float64 {
+                                let fval = self.ensure_float64(val, elem);
+                                self.emit(MirStmt::Assign(
+                                    dummy,
+                                    MirRValue::RuntimeCall {
+                                        func: "talqor_list_push_f64".to_string(),
+                                        args: vec![MirOperand::Local(tmp), fval],
+                                        arg_types: vec![TyKind::Int64, TyKind::Float64],
+                                        ret_ty: TyKind::Void,
+                                    },
+                                ));
+                            } else if is_scalar_nullable(elem_ty) {
+                                let (coerced_val, tag) =
+                                    self.coerce_scalar_nullable_value(val, elem, elem_ty);
+                                self.emit(MirStmt::Assign(
+                                    dummy,
+                                    MirRValue::RuntimeCall {
+                                        func: "talqor_list_push".to_string(),
+                                        args: vec![MirOperand::Local(tmp), tag, coerced_val],
+                                        arg_types: vec![
+                                            TyKind::Int64,
+                                            TyKind::Int64,
+                                            TyKind::Int64,
+                                        ],
+                                        ret_ty: TyKind::Void,
+                                    },
+                                ));
+                            } else if item_ty == TyKind::Float64
+                                && self.dynamic_tag_for_operand(&val).is_none()
+                                && self.operand_ty(&val) == TyKind::Float64
+                            {
+                                self.emit(MirStmt::Assign(
+                                    dummy,
+                                    MirRValue::RuntimeCall {
+                                        func: "talqor_list_push_f64".to_string(),
+                                        args: vec![MirOperand::Local(tmp), val],
+                                        arg_types: vec![TyKind::Int64, TyKind::Float64],
+                                        ret_ty: TyKind::Void,
+                                    },
+                                ));
+                            } else {
+                                let mut temp_coerced_list = None;
+                                let val = if *elem_ty.non_null() == TyKind::Any {
+                                    let c =
+                                        self.ensure_dynamic_if_typed_list(val.clone(), &item_ty);
+                                    if c != val {
+                                        temp_coerced_list = Some(c.clone());
+                                    }
+                                    c
+                                } else {
+                                    val
+                                };
+                                let tag = self.value_tag_operand(&val, elem);
+                                let packed_val = if self.operand_ty(&val) == TyKind::Float64 {
+                                    self.pack_float64_to_i64_bits(val)
+                                } else {
+                                    val
+                                };
+                                self.emit(MirStmt::Assign(
+                                    dummy,
+                                    MirRValue::RuntimeCall {
+                                        func: "talqor_list_push".to_string(),
+                                        args: vec![MirOperand::Local(tmp), tag, packed_val],
+                                        arg_types: vec![
+                                            TyKind::Int64,
+                                            TyKind::Int64,
+                                            TyKind::Int64,
+                                        ],
+                                        ret_ty: TyKind::Void,
+                                    },
+                                ));
+                                if let Some(cl) = temp_coerced_list {
+                                    self.release_consumed_fresh_list_or_any_temp(&cl);
+                                }
+                            }
+                        }
+                    }
+                    typed_storage => {
+                        let elem_tag = typed_storage.elem_tag();
+                        self.emit(MirStmt::Assign(
+                            tmp,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_typed_list_with_capacity".to_string(),
                                 args: vec![
-                                    MirOperand::Local(tmp),
-                                    MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
-                                    MirOperand::Local(box_tmp),
+                                    MirOperand::ConstInt(elem_tag),
+                                    MirOperand::ConstInt(elements.len() as i64),
                                 ],
-                                arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
-                                ret_ty: TyKind::Void,
+                                arg_types: vec![TyKind::Int64, TyKind::Int64],
+                                ret_ty: TyKind::Int64,
                             },
                         ));
-                        self.emit_release_temp_box(box_tmp);
-                    } else if *elem_ty == TyKind::Float64 {
-                        let fval = self.ensure_float64(val, elem);
-                        self.emit(MirStmt::Assign(
-                            dummy,
-                            MirRValue::RuntimeCall {
-                                func: "talqor_list_push_f64".to_string(),
-                                args: vec![MirOperand::Local(tmp), fval],
-                                arg_types: vec![TyKind::Int64, TyKind::Float64],
-                                ret_ty: TyKind::Void,
-                            },
-                        ));
-                    } else if is_scalar_nullable(elem_ty) {
-                        let (coerced_val, tag) =
-                            self.coerce_scalar_nullable_value(val, elem, elem_ty);
-                        self.emit(MirStmt::Assign(
-                            dummy,
-                            MirRValue::RuntimeCall {
-                                func: "talqor_list_push".to_string(),
-                                args: vec![MirOperand::Local(tmp), tag, coerced_val],
-                                arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
-                                ret_ty: TyKind::Void,
-                            },
-                        ));
-                    } else if item_ty == TyKind::Float64
-                        && self.dynamic_tag_for_operand(&val).is_none()
-                        && self.operand_ty(&val) == TyKind::Float64
-                    {
-                        self.emit(MirStmt::Assign(
-                            dummy,
-                            MirRValue::RuntimeCall {
-                                func: "talqor_list_push_f64".to_string(),
-                                args: vec![MirOperand::Local(tmp), val],
-                                arg_types: vec![TyKind::Int64, TyKind::Float64],
-                                ret_ty: TyKind::Void,
-                            },
-                        ));
-                    } else {
-                        let tag = self.value_tag_operand(&val, elem);
-                        let packed_val = if self.operand_ty(&val) == TyKind::Float64 {
-                            self.pack_float64_to_i64_bits(val)
-                        } else {
-                            val
-                        };
-                        self.emit(MirStmt::Assign(
-                            dummy,
-                            MirRValue::RuntimeCall {
-                                func: "talqor_list_push".to_string(),
-                                args: vec![MirOperand::Local(tmp), tag, packed_val],
-                                arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
-                                ret_ty: TyKind::Void,
-                            },
-                        ));
+                        let dummy = self.new_temp(TyKind::Int64);
+                        for elem in elements {
+                            let item_ty = elem.ty();
+                            let val = self.lower_expr(elem);
+                            match &typed_storage {
+                                MirListElemStorage::UnboxedI64 { .. } => {
+                                    let ival = if self.operand_ty(&val) == TyKind::Bool {
+                                        self.ensure_i64_from_bool(val)
+                                    } else {
+                                        val
+                                    };
+                                    self.emit(MirStmt::Assign(
+                                        dummy,
+                                        MirRValue::RuntimeCall {
+                                            func: "talqor_typed_list_push_i64".to_string(),
+                                            args: vec![MirOperand::Local(tmp), ival],
+                                            arg_types: vec![TyKind::Int64, TyKind::Int64],
+                                            ret_ty: TyKind::Void,
+                                        },
+                                    ));
+                                }
+                                MirListElemStorage::UnboxedBool => {
+                                    let bval = self.ensure_i64_from_bool(val);
+                                    self.emit(MirStmt::Assign(
+                                        dummy,
+                                        MirRValue::RuntimeCall {
+                                            func: "talqor_typed_list_push_i64".to_string(),
+                                            args: vec![MirOperand::Local(tmp), bval],
+                                            arg_types: vec![TyKind::Int64, TyKind::Int64],
+                                            ret_ty: TyKind::Void,
+                                        },
+                                    ));
+                                }
+                                MirListElemStorage::UnboxedF64 => {
+                                    let fval = self.ensure_float64(val, elem);
+                                    self.emit(MirStmt::Assign(
+                                        dummy,
+                                        MirRValue::RuntimeCall {
+                                            func: "talqor_typed_list_push_f64".to_string(),
+                                            args: vec![MirOperand::Local(tmp), fval],
+                                            arg_types: vec![TyKind::Int64, TyKind::Float64],
+                                            ret_ty: TyKind::Void,
+                                        },
+                                    ));
+                                }
+                                MirListElemStorage::UnboxedBoxedValueStruct(s_layout) => {
+                                    let box_tmp = self.emit_struct_box_temp(val, s_layout.type_id);
+                                    self.emit(MirStmt::Assign(
+                                        dummy,
+                                        MirRValue::RuntimeCall {
+                                            func: "talqor_typed_list_push_ptr".to_string(),
+                                            args: vec![
+                                                MirOperand::Local(tmp),
+                                                MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
+                                                MirOperand::Local(box_tmp),
+                                                MirOperand::ConstInt(0),
+                                            ],
+                                            arg_types: vec![
+                                                TyKind::Int64,
+                                                TyKind::Int64,
+                                                TyKind::Int64,
+                                                TyKind::Int64,
+                                            ],
+                                            ret_ty: TyKind::Void,
+                                        },
+                                    ));
+                                }
+                                MirListElemStorage::UnboxedArcPtr { tag } => {
+                                    if let Some(s_layout) = self.value_struct_layout(&item_ty) {
+                                        let box_tmp =
+                                            self.emit_struct_box_temp(val, s_layout.type_id);
+                                        self.emit(MirStmt::Assign(
+                                            dummy,
+                                            MirRValue::RuntimeCall {
+                                                func: "talqor_typed_list_push_ptr".to_string(),
+                                                args: vec![
+                                                    MirOperand::Local(tmp),
+                                                    MirOperand::ConstInt(*tag),
+                                                    MirOperand::Local(box_tmp),
+                                                    MirOperand::ConstInt(0),
+                                                ],
+                                                arg_types: vec![
+                                                    TyKind::Int64,
+                                                    TyKind::Int64,
+                                                    TyKind::Int64,
+                                                    TyKind::Int64,
+                                                ],
+                                                ret_ty: TyKind::Void,
+                                            },
+                                        ));
+                                    } else {
+                                        let raw_val =
+                                            if matches!(elem_ty.non_null(), TyKind::List(_)) {
+                                                self.coerce_list_representation(
+                                                    val, &item_ty, elem_ty,
+                                                )
+                                            } else {
+                                                val
+                                            };
+                                        let elide_temp = if self.try_depth == 0 {
+                                            match &raw_val {
+                                                MirOperand::Local(id)
+                                                    if self.is_fresh_unmoved_arc_temp(*id, *tag) =>
+                                                {
+                                                    Some(*id)
+                                                }
+                                                _ => None,
+                                            }
+                                        } else {
+                                            None
+                                        };
+                                        if let Some(temp_id) = elide_temp {
+                                            self.emit(MirStmt::Assign(
+                                                dummy,
+                                                MirRValue::RuntimeCall {
+                                                    func: "talqor_typed_list_push_ptr".to_string(),
+                                                    args: vec![
+                                                        MirOperand::Local(tmp),
+                                                        MirOperand::ConstInt(*tag),
+                                                        MirOperand::Local(temp_id),
+                                                        MirOperand::ConstInt(0),
+                                                    ],
+                                                    arg_types: vec![
+                                                        TyKind::Int64,
+                                                        TyKind::Int64,
+                                                        TyKind::Int64,
+                                                        TyKind::Int64,
+                                                    ],
+                                                    ret_ty: TyKind::Void,
+                                                },
+                                            ));
+                                            self.moved_locals.insert(temp_id);
+                                            self.zero_moved_temp_in_loop(
+                                                &MirOperand::Local(temp_id),
+                                            );
+                                        } else {
+                                            let retain_new =
+                                                if matches!(raw_val, MirOperand::ConstInt(0)) {
+                                                    0
+                                                } else {
+                                                    1
+                                                };
+                                            self.emit(MirStmt::Assign(
+                                                dummy,
+                                                MirRValue::RuntimeCall {
+                                                    func: "talqor_typed_list_push_ptr".to_string(),
+                                                    args: vec![
+                                                        MirOperand::Local(tmp),
+                                                        MirOperand::ConstInt(*tag),
+                                                        raw_val.clone(),
+                                                        MirOperand::ConstInt(retain_new),
+                                                    ],
+                                                    arg_types: vec![
+                                                        TyKind::Int64,
+                                                        TyKind::Int64,
+                                                        TyKind::Int64,
+                                                        TyKind::Int64,
+                                                    ],
+                                                    ret_ty: TyKind::Void,
+                                                },
+                                            ));
+                                            if let MirOperand::Local(temp_id) = raw_val {
+                                                if self.is_fresh_unmoved_arc_temp(temp_id, *tag) {
+                                                    let rel_dummy = self.new_temp(TyKind::Int64);
+                                                    self.emit(MirStmt::Assign(
+                                                        rel_dummy,
+                                                        MirRValue::RuntimeCall {
+                                                            func: "talqor_arc_release".to_string(),
+                                                            args: vec![
+                                                                MirOperand::ConstInt(*tag),
+                                                                MirOperand::Local(temp_id),
+                                                            ],
+                                                            arg_types: vec![
+                                                                TyKind::Int64,
+                                                                TyKind::Int64,
+                                                            ],
+                                                            ret_ty: TyKind::Void,
+                                                        },
+                                                    ));
+                                                    self.moved_locals.insert(temp_id);
+                                                    self.zero_moved_temp_in_loop(
+                                                        &MirOperand::Local(temp_id),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                MirListElemStorage::TaggedDynamicOrScalarNullable => {
+                                    unreachable!()
+                                }
+                            }
+                        }
                     }
                 }
                 MirOperand::Local(tmp)
@@ -4323,172 +4902,451 @@ impl MirBuilder {
                 count,
                 elem_ty,
             } => {
-                // Evaluate `value` and `count` strictly ONCE before the fill loop.
-                // When `value` is a stack value `struct`, box a fresh independent heap
-                // copy on EACH iteration so mutating `xs[0]` never mutates `xs[1]`.
+                // Evaluate `value` FIRST and `count` SECOND, strictly once each.
+                let storage = self.classify_list_elem_storage(elem_ty);
                 let val_ty = value.ty();
-                let val_struct_layout = self.value_struct_layout(&val_ty);
                 let raw_val_op = self.lower_expr(value);
-                let push_as_f64 = val_struct_layout.is_none()
-                    && (*elem_ty == TyKind::Float64
-                        || (*elem_ty == TyKind::Any
-                            && val_ty == TyKind::Float64
-                            && self.dynamic_tag_for_operand(&raw_val_op).is_none()
-                            && self.operand_ty(&raw_val_op) == TyKind::Float64));
-                let (val_op, precomputed_tag) = if val_struct_layout.is_some() {
-                    (raw_val_op, None)
-                } else if push_as_f64 {
-                    (self.ensure_float64(raw_val_op, value), None)
-                } else if is_scalar_nullable(elem_ty) {
-                    let (coerced, tag) =
-                        self.coerce_scalar_nullable_value(raw_val_op, value, elem_ty);
-                    (coerced, Some(tag))
-                } else {
-                    let tag = self.value_tag_operand(&raw_val_op, value);
-                    let packed = if self.operand_ty(&raw_val_op) == TyKind::Float64 {
-                        self.pack_float64_to_i64_bits(raw_val_op)
-                    } else {
-                        raw_val_op
-                    };
-                    (packed, Some(tag))
-                };
-                let count_op = self.lower_expr(count);
 
-                let stop_local = self.new_temp(TyKind::Int64);
-                self.emit(MirStmt::Assign(stop_local, MirRValue::Use(count_op)));
+                match storage {
+                    MirListElemStorage::UnboxedBoxedValueStruct(s_layout) => {
+                        let count_op = self.lower_expr(count);
+                        let stop_local = self.new_temp(TyKind::Int64);
+                        self.emit(MirStmt::Assign(stop_local, MirRValue::Use(count_op)));
 
-                let is_neg = self.new_temp(TyKind::Bool);
-                self.emit(MirStmt::Assign(
-                    is_neg,
-                    MirRValue::BinaryOp(
-                        BinaryOp::Lt,
-                        MirOperand::Local(stop_local),
-                        MirOperand::ConstInt(0),
-                        TyKind::Bool,
-                    ),
-                ));
+                        if self.in_try {
+                            if let Some(except_blk) = self.except_block {
+                                let has_exc = self.new_temp(TyKind::Bool);
+                                self.emit(MirStmt::Assign(
+                                    has_exc,
+                                    MirRValue::RuntimeCall {
+                                        func: "talqor_has_exception".to_string(),
+                                        args: vec![],
+                                        arg_types: vec![],
+                                        ret_ty: TyKind::Int64,
+                                    },
+                                ));
+                                let check_neg_blk = self.new_block();
+                                self.set_terminator(
+                                    self.current_block,
+                                    MirTerminator::Branch {
+                                        cond: MirOperand::Local(has_exc),
+                                        then_block: except_blk,
+                                        else_block: check_neg_blk,
+                                    },
+                                );
+                                self.current_block = check_neg_blk;
+                            }
+                        }
 
-                let neg_err_block = self.new_block();
-                let alloc_block = self.new_block();
-                let cond_block = self.new_block();
-                let body_block = self.new_block();
-                let exit_block = self.new_block();
-                self.set_terminator(
-                    self.current_block,
-                    MirTerminator::Branch {
-                        cond: MirOperand::Local(is_neg),
-                        then_block: neg_err_block,
-                        else_block: alloc_block,
-                    },
-                );
+                        let is_neg = self.new_temp(TyKind::Bool);
+                        self.emit(MirStmt::Assign(
+                            is_neg,
+                            MirRValue::BinaryOp(
+                                BinaryOp::Lt,
+                                MirOperand::Local(stop_local),
+                                MirOperand::ConstInt(0),
+                                TyKind::Bool,
+                            ),
+                        ));
 
-                self.current_block = neg_err_block;
-                self.lower_raise(&HirExpr::StringLit(
-                    "list repeat count cannot be negative".to_string(),
-                ));
+                        let neg_err_block = self.new_block();
+                        let alloc_block = self.new_block();
+                        let cond_block = self.new_block();
+                        let body_block = self.new_block();
+                        let exit_block = self.new_block();
+                        self.set_terminator(
+                            self.current_block,
+                            MirTerminator::Branch {
+                                cond: MirOperand::Local(is_neg),
+                                then_block: neg_err_block,
+                                else_block: alloc_block,
+                            },
+                        );
 
-                self.current_block = alloc_block;
-                let list_tmp = self.new_temp(TyKind::list_of(elem_ty.clone()));
-                self.emit(MirStmt::Assign(
-                    list_tmp,
-                    MirRValue::RuntimeCall {
-                        func: "talqor_list_with_capacity".to_string(),
-                        args: vec![MirOperand::Local(stop_local)],
-                        arg_types: vec![TyKind::Int64],
-                        ret_ty: TyKind::Int64,
-                    },
-                ));
+                        self.current_block = neg_err_block;
+                        self.emit_raise_void_runtime_error("talqor_negative_repeat_error");
 
-                let idx_local = self.new_temp(TyKind::Int64);
-                self.emit(MirStmt::Assign(
-                    idx_local,
-                    MirRValue::Use(MirOperand::ConstInt(0)),
-                ));
-                self.set_terminator(self.current_block, MirTerminator::Goto(cond_block));
+                        self.current_block = alloc_block;
+                        let list_tmp = self.new_arc_temp(TyKind::list_of(elem_ty.clone()));
+                        self.emit(MirStmt::Assign(
+                            list_tmp,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_typed_list_with_capacity".to_string(),
+                                args: vec![
+                                    MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
+                                    MirOperand::Local(stop_local),
+                                ],
+                                arg_types: vec![TyKind::Int64, TyKind::Int64],
+                                ret_ty: TyKind::Int64,
+                            },
+                        ));
 
-                self.current_block = cond_block;
-                let cmp = self.new_temp(TyKind::Bool);
-                self.emit(MirStmt::Assign(
-                    cmp,
-                    MirRValue::BinaryOp(
-                        BinaryOp::Lt,
-                        MirOperand::Local(idx_local),
-                        MirOperand::Local(stop_local),
-                        TyKind::Bool,
-                    ),
-                ));
-                self.set_terminator(
-                    self.current_block,
-                    MirTerminator::Branch {
-                        cond: MirOperand::Local(cmp),
-                        then_block: body_block,
-                        else_block: exit_block,
-                    },
-                );
+                        let idx_local = self.new_temp(TyKind::Int64);
+                        self.emit(MirStmt::Assign(
+                            idx_local,
+                            MirRValue::Use(MirOperand::ConstInt(0)),
+                        ));
+                        self.set_terminator(self.current_block, MirTerminator::Goto(cond_block));
 
-                self.current_block = body_block;
-                let dummy = self.new_temp(TyKind::Int64);
-                if let Some(ref s_layout) = val_struct_layout {
-                    let box_tmp = self.emit_struct_box_temp(val_op, s_layout.type_id);
-                    self.emit(MirStmt::Assign(
-                        dummy,
-                        MirRValue::RuntimeCall {
-                            func: "talqor_list_push".to_string(),
-                            args: vec![
-                                MirOperand::Local(list_tmp),
-                                MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
-                                MirOperand::Local(box_tmp),
-                            ],
-                            arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
-                            ret_ty: TyKind::Void,
-                        },
-                    ));
-                    self.emit_release_temp_box(box_tmp);
-                } else if push_as_f64 {
-                    self.emit(MirStmt::Assign(
-                        dummy,
-                        MirRValue::RuntimeCall {
-                            func: "talqor_list_push_f64".to_string(),
-                            args: vec![MirOperand::Local(list_tmp), val_op],
-                            arg_types: vec![TyKind::Int64, TyKind::Float64],
-                            ret_ty: TyKind::Void,
-                        },
-                    ));
-                } else {
-                    let tag = precomputed_tag
-                        .unwrap_or_else(|| self.value_tag_operand(&val_op, value));
-                    self.emit(MirStmt::Assign(
-                        dummy,
-                        MirRValue::RuntimeCall {
-                            func: "talqor_list_push".to_string(),
-                            args: vec![MirOperand::Local(list_tmp), tag, val_op],
-                            arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
-                            ret_ty: TyKind::Void,
-                        },
-                    ));
+                        self.current_block = cond_block;
+                        let cmp = self.new_temp(TyKind::Bool);
+                        self.emit(MirStmt::Assign(
+                            cmp,
+                            MirRValue::BinaryOp(
+                                BinaryOp::Lt,
+                                MirOperand::Local(idx_local),
+                                MirOperand::Local(stop_local),
+                                TyKind::Bool,
+                            ),
+                        ));
+                        self.set_terminator(
+                            self.current_block,
+                            MirTerminator::Branch {
+                                cond: MirOperand::Local(cmp),
+                                then_block: body_block,
+                                else_block: exit_block,
+                            },
+                        );
+
+                        self.current_block = body_block;
+                        let box_tmp = self.emit_struct_box_temp(raw_val_op, s_layout.type_id);
+                        let dummy = self.new_temp(TyKind::Int64);
+                        self.emit(MirStmt::Assign(
+                            dummy,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_typed_list_push_ptr".to_string(),
+                                args: vec![
+                                    MirOperand::Local(list_tmp),
+                                    MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
+                                    MirOperand::Local(box_tmp),
+                                    MirOperand::ConstInt(0),
+                                ],
+                                arg_types: vec![
+                                    TyKind::Int64,
+                                    TyKind::Int64,
+                                    TyKind::Int64,
+                                    TyKind::Int64,
+                                ],
+                                ret_ty: TyKind::Void,
+                            },
+                        ));
+                        let next_idx = self.new_temp(TyKind::Int64);
+                        self.emit(MirStmt::Assign(
+                            next_idx,
+                            MirRValue::BinaryOp(
+                                BinaryOp::Add,
+                                MirOperand::Local(idx_local),
+                                MirOperand::ConstInt(1),
+                                TyKind::Int64,
+                            ),
+                        ));
+                        self.emit(MirStmt::Assign(
+                            idx_local,
+                            MirRValue::Use(MirOperand::Local(next_idx)),
+                        ));
+                        self.set_terminator(self.current_block, MirTerminator::Goto(cond_block));
+
+                        self.current_block = exit_block;
+                        MirOperand::Local(list_tmp)
+                    }
+                    other_storage => {
+                        #[derive(Clone, Copy)]
+                        enum FillTempCleanup {
+                            None,
+                            TempBox(LocalId),
+                            FreshArc { id: LocalId, tag: i64 },
+                            FreshAny { id: LocalId, tag_local: LocalId },
+                        }
+
+                        enum BulkFillKind {
+                            TypedI64 { elem_tag: i64, val: MirOperand },
+                            TypedF64 { val: MirOperand },
+                            Dynamic { tag: MirOperand, val: MirOperand },
+                        }
+
+                        let mut cleanup = FillTempCleanup::None;
+                        let fill_kind = match other_storage {
+                            MirListElemStorage::UnboxedI64 { elem_tag } => {
+                                let ival = if self.operand_ty(&raw_val_op) == TyKind::Bool {
+                                    self.ensure_i64_from_bool(raw_val_op)
+                                } else {
+                                    raw_val_op
+                                };
+                                BulkFillKind::TypedI64 {
+                                    elem_tag,
+                                    val: ival,
+                                }
+                            }
+                            MirListElemStorage::UnboxedBool => {
+                                let bval = self.ensure_i64_from_bool(raw_val_op);
+                                BulkFillKind::TypedI64 {
+                                    elem_tag: crate::runtime::TAG_BOOL,
+                                    val: bval,
+                                }
+                            }
+                            MirListElemStorage::UnboxedF64 => {
+                                let fval = self.ensure_float64(raw_val_op, value);
+                                BulkFillKind::TypedF64 { val: fval }
+                            }
+                            MirListElemStorage::UnboxedArcPtr { tag } => {
+                                let ptr_val = if let Some(s_layout) =
+                                    self.value_struct_layout(&val_ty)
+                                {
+                                    let b = self.emit_struct_box_temp(raw_val_op, s_layout.type_id);
+                                    cleanup = FillTempCleanup::TempBox(b);
+                                    MirOperand::Local(b)
+                                } else {
+                                    let coerced =
+                                        if matches!(elem_ty.non_null(), TyKind::List(_)) {
+                                            self.coerce_list_representation(
+                                                raw_val_op, &val_ty, elem_ty,
+                                            )
+                                        } else {
+                                            raw_val_op
+                                        };
+                                    if let MirOperand::Local(id) = &coerced {
+                                        if self.is_fresh_unmoved_arc_temp(*id, tag) {
+                                            cleanup = FillTempCleanup::FreshArc { id: *id, tag };
+                                        }
+                                    }
+                                    coerced
+                                };
+                                BulkFillKind::TypedI64 {
+                                    elem_tag: tag,
+                                    val: ptr_val,
+                                }
+                            }
+                            MirListElemStorage::TaggedDynamicOrScalarNullable => {
+                                let (val_op, tag_op) =
+                                    if let Some(s_layout) = self.value_struct_layout(&val_ty) {
+                                        let b =
+                                            self.emit_struct_box_temp(raw_val_op, s_layout.type_id);
+                                        cleanup = FillTempCleanup::TempBox(b);
+                                        (
+                                            MirOperand::Local(b),
+                                            MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
+                                        )
+                                    } else if is_scalar_nullable(elem_ty) {
+                                        self.coerce_scalar_nullable_value(raw_val_op, value, elem_ty)
+                                    } else if val_ty == TyKind::None {
+                                        (
+                                            MirOperand::ConstInt(0),
+                                            MirOperand::ConstInt(crate::runtime::TAG_NONE),
+                                        )
+                                    } else {
+                                        let raw_val_op = if *elem_ty.non_null() == TyKind::Any {
+                                            self.ensure_dynamic_if_typed_list(raw_val_op, &val_ty)
+                                        } else {
+                                            raw_val_op
+                                        };
+                                        let tag = self.value_tag_operand(&raw_val_op, value);
+                                        let packed =
+                                            if self.operand_ty(&raw_val_op) == TyKind::Float64 {
+                                                self.pack_float64_to_i64_bits(raw_val_op)
+                                            } else if self.operand_ty(&raw_val_op) == TyKind::Bool {
+                                                self.ensure_i64_from_bool(raw_val_op)
+                                            } else {
+                                                raw_val_op
+                                            };
+                                        if let MirOperand::Local(id) = &packed {
+                                            if self.temp_locals.contains(id)
+                                                && !self.moved_locals.contains(id)
+                                                && !self.borrowed_temps.contains(id)
+                                            {
+                                                let lty = self.locals[*id as usize].ty.clone();
+                                                if self.is_arc_pointer_ty(&lty) {
+                                                    cleanup = FillTempCleanup::FreshArc {
+                                                        id: *id,
+                                                        tag: lty.tag(),
+                                                    };
+                                                } else if lty == TyKind::Any {
+                                                    if let Some(&tl) = self.tagged_locals.get(id) {
+                                                        cleanup = FillTempCleanup::FreshAny {
+                                                            id: *id,
+                                                            tag_local: tl,
+                                                        };
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        (packed, tag)
+                                    };
+                                BulkFillKind::Dynamic {
+                                    tag: tag_op,
+                                    val: val_op,
+                                }
+                            }
+                            MirListElemStorage::UnboxedBoxedValueStruct(_) => unreachable!(),
+                        };
+
+                        let count_op = self.lower_expr(count);
+                        if let FillTempCleanup::FreshAny { id, .. } = cleanup {
+                            if !self.block_terminated(self.current_block) {
+                                self.moved_locals.insert(id);
+                            }
+                        }
+                        let stop_local = self.new_temp(TyKind::Int64);
+                        self.emit(MirStmt::Assign(stop_local, MirRValue::Use(count_op)));
+
+                        let emit_fill_cleanup = |this: &mut Self, c: FillTempCleanup| match c {
+                            FillTempCleanup::None => {}
+                            FillTempCleanup::TempBox(b) => {
+                                this.emit_release_temp_box(b);
+                            }
+                            FillTempCleanup::FreshArc { id, tag } => {
+                                let rel_dummy = this.new_temp(TyKind::Int64);
+                                this.emit(MirStmt::Assign(
+                                    rel_dummy,
+                                    MirRValue::RuntimeCall {
+                                        func: "talqor_arc_release".to_string(),
+                                        args: vec![
+                                            MirOperand::ConstInt(tag),
+                                            MirOperand::Local(id),
+                                        ],
+                                        arg_types: vec![TyKind::Int64, TyKind::Int64],
+                                        ret_ty: TyKind::Void,
+                                    },
+                                ));
+                                this.emit(MirStmt::Assign(
+                                    id,
+                                    MirRValue::Use(MirOperand::ConstInt(0)),
+                                ));
+                            }
+                            FillTempCleanup::FreshAny { id, tag_local } => {
+                                let rel_dummy = this.new_temp(TyKind::Int64);
+                                this.emit(MirStmt::Assign(
+                                    rel_dummy,
+                                    MirRValue::RuntimeCall {
+                                        func: "talqor_arc_release".to_string(),
+                                        args: vec![
+                                            MirOperand::Local(tag_local),
+                                            MirOperand::Local(id),
+                                        ],
+                                        arg_types: vec![TyKind::Int64, TyKind::Int64],
+                                        ret_ty: TyKind::Void,
+                                    },
+                                ));
+                                if !this.loop_stack.is_empty() {
+                                    this.emit(MirStmt::Assign(
+                                        id,
+                                        MirRValue::Use(MirOperand::ConstInt(0)),
+                                    ));
+                                }
+                            }
+                        };
+
+                        if self.in_try {
+                            if let Some(except_blk) = self.except_block {
+                                let has_exc = self.new_temp(TyKind::Bool);
+                                self.emit(MirStmt::Assign(
+                                    has_exc,
+                                    MirRValue::RuntimeCall {
+                                        func: "talqor_has_exception".to_string(),
+                                        args: vec![],
+                                        arg_types: vec![],
+                                        ret_ty: TyKind::Int64,
+                                    },
+                                ));
+                                let exc_cleanup_blk = self.new_block();
+                                let check_neg_blk = self.new_block();
+                                self.set_terminator(
+                                    self.current_block,
+                                    MirTerminator::Branch {
+                                        cond: MirOperand::Local(has_exc),
+                                        then_block: exc_cleanup_blk,
+                                        else_block: check_neg_blk,
+                                    },
+                                );
+                                self.current_block = exc_cleanup_blk;
+                                emit_fill_cleanup(self, cleanup);
+                                self.set_terminator(exc_cleanup_blk, MirTerminator::Goto(except_blk));
+                                self.current_block = check_neg_blk;
+                            }
+                        }
+
+                        let is_neg = self.new_temp(TyKind::Bool);
+                        self.emit(MirStmt::Assign(
+                            is_neg,
+                            MirRValue::BinaryOp(
+                                BinaryOp::Lt,
+                                MirOperand::Local(stop_local),
+                                MirOperand::ConstInt(0),
+                                TyKind::Bool,
+                            ),
+                        ));
+
+                        let neg_err_block = self.new_block();
+                        let fill_block = self.new_block();
+                        self.set_terminator(
+                            self.current_block,
+                            MirTerminator::Branch {
+                                cond: MirOperand::Local(is_neg),
+                                then_block: neg_err_block,
+                                else_block: fill_block,
+                            },
+                        );
+
+                        self.current_block = neg_err_block;
+                        emit_fill_cleanup(self, cleanup);
+                        self.emit_raise_void_runtime_error("talqor_negative_repeat_error");
+
+                        self.current_block = fill_block;
+                        let list_tmp = self.new_arc_temp(TyKind::list_of(elem_ty.clone()));
+                        match fill_kind {
+                            BulkFillKind::TypedI64 { elem_tag, val } => {
+                                self.emit(MirStmt::Assign(
+                                    list_tmp,
+                                    MirRValue::RuntimeCall {
+                                        func: "talqor_typed_list_fill_i64".to_string(),
+                                        args: vec![
+                                            MirOperand::ConstInt(elem_tag),
+                                            val,
+                                            MirOperand::Local(stop_local),
+                                        ],
+                                        arg_types: vec![
+                                            TyKind::Int64,
+                                            TyKind::Int64,
+                                            TyKind::Int64,
+                                        ],
+                                        ret_ty: TyKind::Int64,
+                                    },
+                                ));
+                            }
+                            BulkFillKind::TypedF64 { val } => {
+                                self.emit(MirStmt::Assign(
+                                    list_tmp,
+                                    MirRValue::RuntimeCall {
+                                        func: "talqor_typed_list_fill_f64".to_string(),
+                                        args: vec![val, MirOperand::Local(stop_local)],
+                                        arg_types: vec![TyKind::Float64, TyKind::Int64],
+                                        ret_ty: TyKind::Int64,
+                                    },
+                                ));
+                            }
+                            BulkFillKind::Dynamic { tag, val } => {
+                                self.emit(MirStmt::Assign(
+                                    list_tmp,
+                                    MirRValue::RuntimeCall {
+                                        func: "talqor_list_fill_dynamic".to_string(),
+                                        args: vec![tag, val, MirOperand::Local(stop_local)],
+                                        arg_types: vec![
+                                            TyKind::Int64,
+                                            TyKind::Int64,
+                                            TyKind::Int64,
+                                        ],
+                                        ret_ty: TyKind::Int64,
+                                    },
+                                ));
+                            }
+                        }
+                        emit_fill_cleanup(self, cleanup);
+                        MirOperand::Local(list_tmp)
+                    }
                 }
-                let next_idx = self.new_temp(TyKind::Int64);
-                self.emit(MirStmt::Assign(
-                    next_idx,
-                    MirRValue::BinaryOp(
-                        BinaryOp::Add,
-                        MirOperand::Local(idx_local),
-                        MirOperand::ConstInt(1),
-                        TyKind::Int64,
-                    ),
-                ));
-                self.emit(MirStmt::Assign(
-                    idx_local,
-                    MirRValue::Use(MirOperand::Local(next_idx)),
-                ));
-                self.set_terminator(self.current_block, MirTerminator::Goto(cond_block));
-
-                self.current_block = exit_block;
-                MirOperand::Local(list_tmp)
             }
             HirExpr::TupleLit { elements } => {
                 let size = elements.len() as i64;
-                let tmp = self.new_temp(TyKind::Tuple);
+                let tmp = self.new_arc_temp(TyKind::Tuple);
                 self.emit(MirStmt::Assign(
                     tmp,
                     MirRValue::RuntimeCall {
@@ -4542,7 +5400,20 @@ impl MirBuilder {
                             },
                         ));
                     } else {
+                        let mut temp_coerced_list = None;
+                        let val = {
+                            let c = self.ensure_dynamic_if_typed_list(val.clone(), &elem_ty);
+                            if c != val {
+                                temp_coerced_list = Some(c.clone());
+                            }
+                            c
+                        };
                         let tag = self.value_tag_operand(&val, elem);
+                        let packed_val = if self.operand_ty(&val) == TyKind::Float64 {
+                            self.pack_float64_to_i64_bits(val)
+                        } else {
+                            val
+                        };
                         self.emit(MirStmt::Assign(
                             dummy,
                             MirRValue::RuntimeCall {
@@ -4551,7 +5422,7 @@ impl MirBuilder {
                                     MirOperand::Local(tmp),
                                     MirOperand::ConstInt(i as i64),
                                     tag,
-                                    val,
+                                    packed_val,
                                 ],
                                 arg_types: vec![
                                     TyKind::Int64,
@@ -4562,12 +5433,15 @@ impl MirBuilder {
                                 ret_ty: TyKind::Void,
                             },
                         ));
+                        if let Some(cl) = temp_coerced_list {
+                            self.release_consumed_fresh_list_or_any_temp(&cl);
+                        }
                     }
                 }
                 MirOperand::Local(tmp)
             }
             HirExpr::DictLit { keys, values } => {
-                let tmp = self.new_temp(TyKind::Dict);
+                let tmp = self.new_arc_temp(TyKind::Dict);
                 self.emit(MirStmt::Assign(
                     tmp,
                     MirRValue::RuntimeCall {
@@ -4619,12 +5493,25 @@ impl MirBuilder {
                             },
                         ));
                     } else {
+                        let mut temp_coerced_list = None;
+                        let v = {
+                            let c = self.ensure_dynamic_if_typed_list(v.clone(), &v_ty);
+                            if c != v {
+                                temp_coerced_list = Some(c.clone());
+                            }
+                            c
+                        };
                         let tag = self.value_tag_operand(&v, value);
+                        let packed_val = if self.operand_ty(&v) == TyKind::Float64 {
+                            self.pack_float64_to_i64_bits(v)
+                        } else {
+                            v
+                        };
                         self.emit(MirStmt::Assign(
                             dummy,
                             MirRValue::RuntimeCall {
                                 func: "talqor_dict_set".to_string(),
-                                args: vec![MirOperand::Local(tmp), k, tag, v],
+                                args: vec![MirOperand::Local(tmp), k, tag, packed_val],
                                 arg_types: vec![
                                     TyKind::Int64,
                                     TyKind::Int64,
@@ -4634,12 +5521,15 @@ impl MirBuilder {
                                 ret_ty: TyKind::Void,
                             },
                         ));
+                        if let Some(cl) = temp_coerced_list {
+                            self.release_consumed_fresh_list_or_any_temp(&cl);
+                        }
                     }
                 }
                 MirOperand::Local(tmp)
             }
             HirExpr::VectorLit { elements } => {
-                let tmp = self.new_temp(TyKind::Vector);
+                let tmp = self.new_arc_temp(TyKind::Vector);
                 self.emit(MirStmt::Assign(
                     tmp,
                     MirRValue::RuntimeCall {
@@ -4675,96 +5565,145 @@ impl MirBuilder {
                 let idx = self.lower_expr(index);
                 match obj_ty {
                     TyKind::List(elem_ty) => {
-                        if let Some(s_layout) = self.value_struct_layout(ret_ty) {
-                            let box_tmp = self.new_temp(TyKind::Int64);
-                            self.emit(MirStmt::Assign(
-                                box_tmp,
-                                MirRValue::RuntimeCall {
-                                    func: "talqor_list_get_data".to_string(),
-                                    args: vec![obj, idx],
-                                    arg_types: vec![TyKind::Int64, TyKind::Int64],
-                                    ret_ty: TyKind::Int64,
-                                },
-                            ));
-                            let dst_slot = self.emit_struct_stack_alloc(&s_layout);
-                            self.emit_struct_unbox(
-                                MirOperand::Local(dst_slot),
-                                MirOperand::Local(box_tmp),
-                                s_layout.type_id,
-                            );
-                            self.emit_release_temp_box(box_tmp);
-                            MirOperand::Local(dst_slot)
-                        } else if **elem_ty == TyKind::Float64 || *ret_ty == TyKind::Float64 {
-                            let dst = self.new_temp(TyKind::Float64);
-                            self.emit(MirStmt::Assign(
-                                dst,
-                                MirRValue::RuntimeCall {
-                                    func: "talqor_list_get_data_f64".to_string(),
-                                    args: vec![obj, idx],
-                                    arg_types: vec![TyKind::Int64, TyKind::Int64],
-                                    ret_ty: TyKind::Float64,
-                                },
-                            ));
-                            MirOperand::Local(dst)
-                        } else if is_scalar_nullable(ret_ty) {
-                            let tag_tmp = self.new_temp(TyKind::Int64);
-                            self.emit(MirStmt::Assign(
-                                tag_tmp,
-                                MirRValue::RuntimeCall {
-                                    func: "talqor_list_get_tag".to_string(),
-                                    args: vec![obj.clone(), idx.clone()],
-                                    arg_types: vec![TyKind::Int64, TyKind::Int64],
-                                    ret_ty: TyKind::Int64,
-                                },
-                            ));
-                            let raw_tmp = self.new_temp(TyKind::Int64);
-                            self.emit(MirStmt::Assign(
-                                raw_tmp,
-                                MirRValue::RuntimeCall {
-                                    func: "talqor_list_get_data".to_string(),
-                                    args: vec![obj, idx],
-                                    arg_types: vec![TyKind::Int64, TyKind::Int64],
-                                    ret_ty: TyKind::Int64,
-                                },
-                            ));
-                            let dst =
-                                self.normalize_scalar_nullable_from_tag(raw_tmp, tag_tmp, ret_ty);
-                            MirOperand::Local(dst)
-                        } else if *ret_ty == TyKind::Any {
-                            let tag_tmp = self.new_temp(TyKind::Int64);
-                            self.emit(MirStmt::Assign(
-                                tag_tmp,
-                                MirRValue::RuntimeCall {
-                                    func: "talqor_list_get_tag".to_string(),
-                                    args: vec![obj.clone(), idx.clone()],
-                                    arg_types: vec![TyKind::Int64, TyKind::Int64],
-                                    ret_ty: TyKind::Int64,
-                                },
-                            ));
-                            let dst = self.new_temp(TyKind::Any);
-                            self.emit(MirStmt::Assign(
-                                dst,
-                                MirRValue::RuntimeCall {
-                                    func: "talqor_list_get_data".to_string(),
-                                    args: vec![obj, idx],
-                                    arg_types: vec![TyKind::Int64, TyKind::Int64],
-                                    ret_ty: TyKind::Int64,
-                                },
-                            ));
-                            self.tagged_locals.insert(dst, tag_tmp);
-                            MirOperand::Local(dst)
-                        } else {
-                            let dst = self.new_temp(ret_ty.clone());
-                            self.emit(MirStmt::Assign(
-                                dst,
-                                MirRValue::RuntimeCall {
-                                    func: "talqor_list_get_data".to_string(),
-                                    args: vec![obj, idx],
-                                    arg_types: vec![TyKind::Int64, TyKind::Int64],
-                                    ret_ty: TyKind::Int64,
-                                },
-                            ));
-                            MirOperand::Local(dst)
+                        let storage = self.classify_list_elem_storage(elem_ty);
+                        match storage {
+                            MirListElemStorage::TaggedDynamicOrScalarNullable => {
+                                if let Some(s_layout) = self.value_struct_layout(ret_ty) {
+                                    let box_tmp = self.new_temp(TyKind::Int64);
+                                    self.emit(MirStmt::Assign(
+                                        box_tmp,
+                                        MirRValue::RuntimeCall {
+                                            func: "talqor_list_get_data".to_string(),
+                                            args: vec![obj, idx],
+                                            arg_types: vec![TyKind::Int64, TyKind::Int64],
+                                            ret_ty: TyKind::Int64,
+                                        },
+                                    ));
+                                    let dst_slot = self.emit_struct_stack_alloc(&s_layout);
+                                    self.emit_struct_unbox(
+                                        MirOperand::Local(dst_slot),
+                                        MirOperand::Local(box_tmp),
+                                        s_layout.type_id,
+                                    );
+                                    self.emit_release_temp_box(box_tmp);
+                                    MirOperand::Local(dst_slot)
+                                } else if **elem_ty == TyKind::Float64 || *ret_ty == TyKind::Float64
+                                {
+                                    let dst = self.new_temp(TyKind::Float64);
+                                    self.emit(MirStmt::Assign(
+                                        dst,
+                                        MirRValue::RuntimeCall {
+                                            func: "talqor_list_get_data_f64".to_string(),
+                                            args: vec![obj, idx],
+                                            arg_types: vec![TyKind::Int64, TyKind::Int64],
+                                            ret_ty: TyKind::Float64,
+                                        },
+                                    ));
+                                    MirOperand::Local(dst)
+                                } else if is_scalar_nullable(ret_ty) {
+                                    let tag_tmp = self.new_temp(TyKind::Int64);
+                                    self.emit(MirStmt::Assign(
+                                        tag_tmp,
+                                        MirRValue::RuntimeCall {
+                                            func: "talqor_list_get_tag".to_string(),
+                                            args: vec![obj.clone(), idx.clone()],
+                                            arg_types: vec![TyKind::Int64, TyKind::Int64],
+                                            ret_ty: TyKind::Int64,
+                                        },
+                                    ));
+                                    let raw_tmp = self.new_temp(TyKind::Int64);
+                                    self.emit(MirStmt::Assign(
+                                        raw_tmp,
+                                        MirRValue::RuntimeCall {
+                                            func: "talqor_list_get_data".to_string(),
+                                            args: vec![obj, idx],
+                                            arg_types: vec![TyKind::Int64, TyKind::Int64],
+                                            ret_ty: TyKind::Int64,
+                                        },
+                                    ));
+                                    let dst = self.normalize_scalar_nullable_from_tag(
+                                        raw_tmp, tag_tmp, ret_ty,
+                                    );
+                                    MirOperand::Local(dst)
+                                } else if *ret_ty == TyKind::Any {
+                                    let (dst, tag_tmp) = self.alloc_owned_any_temp_pair();
+                                    self.emit(MirStmt::Assign(
+                                        tag_tmp,
+                                        MirRValue::RuntimeCall {
+                                            func: "talqor_list_get_tag".to_string(),
+                                            args: vec![obj.clone(), idx.clone()],
+                                            arg_types: vec![TyKind::Int64, TyKind::Int64],
+                                            ret_ty: TyKind::Int64,
+                                        },
+                                    ));
+                                    self.emit(MirStmt::Assign(
+                                        dst,
+                                        MirRValue::RuntimeCall {
+                                            func: "talqor_list_get_data".to_string(),
+                                            args: vec![obj, idx],
+                                            arg_types: vec![TyKind::Int64, TyKind::Int64],
+                                            ret_ty: TyKind::Int64,
+                                        },
+                                    ));
+                                    MirOperand::Local(dst)
+                                } else {
+                                    let dst = self.new_temp(ret_ty.clone());
+                                    self.emit(MirStmt::Assign(
+                                        dst,
+                                        MirRValue::RuntimeCall {
+                                            func: "talqor_list_get_data".to_string(),
+                                            args: vec![obj, idx],
+                                            arg_types: vec![TyKind::Int64, TyKind::Int64],
+                                            ret_ty: TyKind::Int64,
+                                        },
+                                    ));
+                                    MirOperand::Local(dst)
+                                }
+                            }
+                            MirListElemStorage::UnboxedI64 { .. } => {
+                                let dst = self.emit_typed_list_load_i64(obj, idx, 2);
+                                MirOperand::Local(dst)
+                            }
+                            MirListElemStorage::UnboxedBool => {
+                                let raw = self.emit_typed_list_load_i64(obj, idx, 2);
+                                let dst = self.new_temp(TyKind::Bool);
+                                self.emit(MirStmt::Assign(
+                                    dst,
+                                    MirRValue::BinaryOp(
+                                        BinaryOp::Ne,
+                                        MirOperand::Local(raw),
+                                        MirOperand::ConstInt(0),
+                                        TyKind::Bool,
+                                    ),
+                                ));
+                                MirOperand::Local(dst)
+                            }
+                            MirListElemStorage::UnboxedF64 => {
+                                let dst = self.emit_typed_list_load_f64(obj, idx, 2);
+                                MirOperand::Local(dst)
+                            }
+                            MirListElemStorage::UnboxedBoxedValueStruct(s_layout) => {
+                                let box_tmp = self.emit_typed_list_load_ptr(
+                                    TyKind::Int64,
+                                    obj,
+                                    idx,
+                                    crate::runtime::TAG_OBJECT,
+                                    2,
+                                );
+                                let dst_slot = self.emit_struct_stack_alloc(&s_layout);
+                                self.emit_struct_unbox(
+                                    MirOperand::Local(dst_slot),
+                                    MirOperand::Local(box_tmp),
+                                    s_layout.type_id,
+                                );
+                                self.emit_release_temp_box(box_tmp);
+                                MirOperand::Local(dst_slot)
+                            }
+                            MirListElemStorage::UnboxedArcPtr { tag } => {
+                                let dst =
+                                    self.emit_typed_list_load_ptr(ret_ty.clone(), obj, idx, tag, 2);
+                                MirOperand::Local(dst)
+                            }
                         }
                     }
                     TyKind::Tuple => {
@@ -4824,7 +5763,7 @@ impl MirBuilder {
                                 self.normalize_scalar_nullable_from_tag(raw_tmp, tag_tmp, ret_ty);
                             MirOperand::Local(dst)
                         } else if *ret_ty == TyKind::Any {
-                            let tag_tmp = self.new_temp(TyKind::Int64);
+                            let (dst, tag_tmp) = self.alloc_owned_any_temp_pair();
                             self.emit(MirStmt::Assign(
                                 tag_tmp,
                                 MirRValue::RuntimeCall {
@@ -4834,7 +5773,6 @@ impl MirBuilder {
                                     ret_ty: TyKind::Int64,
                                 },
                             ));
-                            let dst = self.new_temp(TyKind::Any);
                             self.emit(MirStmt::Assign(
                                 dst,
                                 MirRValue::RuntimeCall {
@@ -4844,7 +5782,6 @@ impl MirBuilder {
                                     ret_ty: TyKind::Int64,
                                 },
                             ));
-                            self.tagged_locals.insert(dst, tag_tmp);
                             MirOperand::Local(dst)
                         } else {
                             let dst = self.new_temp(ret_ty.clone());
@@ -4918,7 +5855,7 @@ impl MirBuilder {
                                 self.normalize_scalar_nullable_from_tag(raw_tmp, tag_tmp, ret_ty);
                             MirOperand::Local(dst)
                         } else if *ret_ty == TyKind::Any {
-                            let tag_tmp = self.new_temp(TyKind::Int64);
+                            let (dst, tag_tmp) = self.alloc_owned_any_temp_pair();
                             self.emit(MirStmt::Assign(
                                 tag_tmp,
                                 MirRValue::RuntimeCall {
@@ -4928,7 +5865,6 @@ impl MirBuilder {
                                     ret_ty: TyKind::Int64,
                                 },
                             ));
-                            let dst = self.new_temp(TyKind::Any);
                             self.emit(MirStmt::Assign(
                                 dst,
                                 MirRValue::RuntimeCall {
@@ -4938,7 +5874,6 @@ impl MirBuilder {
                                     ret_ty: TyKind::Int64,
                                 },
                             ));
-                            self.tagged_locals.insert(dst, tag_tmp);
                             MirOperand::Local(dst)
                         } else {
                             let dst = self.new_temp(ret_ty.clone());
@@ -5017,7 +5952,7 @@ impl MirBuilder {
                 } else {
                     TyKind::untyped_list()
                 };
-                let tmp = self.new_temp(res_ty);
+                let tmp = self.new_arc_temp(res_ty);
                 self.emit(MirStmt::Assign(
                     tmp,
                     MirRValue::RuntimeCall {
@@ -5033,7 +5968,7 @@ impl MirBuilder {
                 func_name,
                 captures,
             } => {
-                let tmp = self.new_temp(TyKind::Closure);
+                let tmp = self.new_arc_temp(TyKind::Closure);
                 let func_addr = self.new_temp(TyKind::Int64);
                 self.emit(MirStmt::Assign(
                     func_addr,
@@ -5058,6 +5993,7 @@ impl MirBuilder {
                         MirOperand::ConstInt(0)
                     };
                     let mut temp_box = None;
+                    let mut temp_coerced_list = None;
                     let (cap_val, cap_tag) =
                         if let Some(s_layout) = self.value_struct_layout(cap_ty) {
                             let b = self.emit_struct_box_temp(raw_cap_val, s_layout.type_id);
@@ -5067,10 +6003,23 @@ impl MirBuilder {
                                 MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
                             )
                         } else {
+                            let stored_cap_ty = self.operand_ty(&raw_cap_val);
+                            let raw_cap_val = if *cap_ty == TyKind::Any {
+                                let c = self
+                                    .ensure_dynamic_if_typed_list(raw_cap_val.clone(), &stored_cap_ty);
+                                if c != raw_cap_val {
+                                    temp_coerced_list = Some(c.clone());
+                                }
+                                c
+                            } else {
+                                raw_cap_val
+                            };
                             let cap_tag = if let Some(tag_local) =
                                 self.dynamic_tag_for_operand(&raw_cap_val)
                             {
                                 MirOperand::Local(tag_local)
+                            } else if *cap_ty == TyKind::Any && stored_cap_ty != TyKind::Any {
+                                MirOperand::ConstInt(stored_cap_ty.tag())
                             } else {
                                 MirOperand::ConstInt(cap_ty.tag())
                             };
@@ -5111,6 +6060,9 @@ impl MirBuilder {
                     ));
                     if let Some(b) = temp_box {
                         self.emit_release_temp_box(b);
+                    }
+                    if let Some(cl) = temp_coerced_list {
+                        self.release_consumed_fresh_list_or_any_temp(&cl);
                     }
                 }
                 MirOperand::Local(tmp)
@@ -5162,7 +6114,7 @@ impl MirBuilder {
                     self.emit_release_temp_box(box_tmp);
                     MirOperand::Local(dst)
                 } else {
-                    let tmp = self.new_temp(if call_ret_ty == TyKind::Void {
+                    let tmp = self.new_arc_temp(if call_ret_ty == TyKind::Void {
                         TyKind::Int64
                     } else {
                         call_ret_ty.clone()
@@ -5273,24 +6225,40 @@ impl MirBuilder {
             }
             HirExpr::LenCall { arg, arg_ty } => {
                 let val = self.lower_expr(arg);
-                let tag = MirOperand::ConstInt(arg_ty.tag());
                 let tmp = self.new_temp(TyKind::Int64);
-                self.emit(MirStmt::Assign(
-                    tmp,
-                    MirRValue::RuntimeCall {
-                        func: "talqor_len".to_string(),
-                        args: vec![tag, val],
-                        arg_types: vec![TyKind::Int64, TyKind::Int64],
-                        ret_ty: TyKind::Int64,
-                    },
-                ));
+                if matches!(arg_ty, TyKind::List(_)) {
+                    self.emit(MirStmt::Assign(
+                        tmp,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_list_len".to_string(),
+                            args: vec![val],
+                            arg_types: vec![TyKind::Int64],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ));
+                } else {
+                    let tag = if let Some(tag_local) = self.dynamic_tag_for_operand(&val) {
+                        MirOperand::Local(tag_local)
+                    } else {
+                        MirOperand::ConstInt(arg_ty.tag())
+                    };
+                    self.emit(MirStmt::Assign(
+                        tmp,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_len".to_string(),
+                            args: vec![tag, val],
+                            arg_types: vec![TyKind::Int64, TyKind::Int64],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ));
+                }
                 MirOperand::Local(tmp)
             }
             HirExpr::RangeCall { start, stop, step } => {
                 let s = self.lower_expr(start);
                 let e = self.lower_expr(stop);
                 let st = self.lower_expr(step);
-                let tmp = self.new_temp(TyKind::Iterator);
+                let tmp = self.new_arc_temp(TyKind::Iterator);
                 self.emit(MirStmt::Assign(
                     tmp,
                     MirRValue::RuntimeCall {
@@ -5309,7 +6277,7 @@ impl MirBuilder {
                 } else {
                     MirOperand::ConstInt(arg_ty.tag())
                 };
-                let tmp = self.new_temp(TyKind::String);
+                let tmp = self.new_arc_temp(TyKind::String);
                 self.emit(MirStmt::Assign(
                     tmp,
                     MirRValue::RuntimeCall {
@@ -5462,9 +6430,39 @@ impl MirBuilder {
                     self.emit(MirStmt::Assign(dst, MirRValue::Use(coerced.clone())));
                     self.zero_moved_temp_in_loop(&coerced);
                     MirOperand::Local(dst)
+                } else if matches!(ty.non_null(), TyKind::List(_)) {
+                    let consume_erased_closure = matches!(
+                        inner.as_ref(),
+                        HirExpr::ClosureCall { .. }
+                    ) && inner_ty == TyKind::Int64;
+                    if consume_erased_closure {
+                        self.coerce_list_representation_with_mode(
+                            inner_op,
+                            &TyKind::Any,
+                            ty,
+                            true,
+                        )
+                    } else {
+                        let coerced =
+                            self.coerce_list_representation(inner_op.clone(), &inner_ty, ty);
+                        if coerced != inner_op || *ty == self.operand_ty(&coerced) {
+                            coerced
+                        } else {
+                            self.prepare_owned_value(&coerced, ty);
+                            let dst = self.new_arc_temp(ty.clone());
+                            self.emit(MirStmt::Assign(dst, MirRValue::Use(coerced.clone())));
+                            self.zero_moved_temp_in_loop(&coerced);
+                            MirOperand::Local(dst)
+                        }
+                    }
                 } else if *ty == self.operand_ty(&inner_op) && *ty != TyKind::Any {
                     inner_op
                 } else {
+                    let inner_op = if *ty == TyKind::Any {
+                        self.ensure_dynamic_if_typed_list(inner_op, &inner_ty)
+                    } else {
+                        inner_op
+                    };
                     let tag_for_any = if *ty == TyKind::Any {
                         Some(self.value_tag_operand(&inner_op, inner))
                     } else {
@@ -5478,7 +6476,7 @@ impl MirBuilder {
                         inner_op
                     };
                     self.prepare_owned_value(&coerced, ty);
-                    let dst = self.new_temp(ty.clone());
+                    let dst = self.new_arc_temp(ty.clone());
                     if *ty == TyKind::Any {
                         let moved_owned_any = match &coerced {
                             MirOperand::Local(cid)
@@ -5515,6 +6513,202 @@ impl MirBuilder {
                 let item_val = self.lower_expr(item);
                 let tmp = self.new_temp(TyKind::Int64);
                 let list_ty = list.ty();
+                if let TyKind::List(ref elem_ty) = list_ty {
+                    let storage = self.classify_list_elem_storage(elem_ty);
+                    if !storage.is_dynamic() {
+                        match storage {
+                            MirListElemStorage::UnboxedI64 { .. } => {
+                                let ival = if self.operand_ty(&item_val) == TyKind::Bool {
+                                    self.ensure_i64_from_bool(item_val)
+                                } else {
+                                    item_val
+                                };
+                                self.emit(MirStmt::Assign(
+                                    tmp,
+                                    MirRValue::RuntimeCall {
+                                        func: "talqor_typed_list_push_i64".to_string(),
+                                        args: vec![list_val, ival],
+                                        arg_types: vec![TyKind::Int64, TyKind::Int64],
+                                        ret_ty: TyKind::Void,
+                                    },
+                                ));
+                            }
+                            MirListElemStorage::UnboxedBool => {
+                                let bval = self.ensure_i64_from_bool(item_val);
+                                self.emit(MirStmt::Assign(
+                                    tmp,
+                                    MirRValue::RuntimeCall {
+                                        func: "talqor_typed_list_push_i64".to_string(),
+                                        args: vec![list_val, bval],
+                                        arg_types: vec![TyKind::Int64, TyKind::Int64],
+                                        ret_ty: TyKind::Void,
+                                    },
+                                ));
+                            }
+                            MirListElemStorage::UnboxedF64 => {
+                                let fval = self.ensure_float64(item_val, item);
+                                self.emit(MirStmt::Assign(
+                                    tmp,
+                                    MirRValue::RuntimeCall {
+                                        func: "talqor_typed_list_push_f64".to_string(),
+                                        args: vec![list_val, fval],
+                                        arg_types: vec![TyKind::Int64, TyKind::Float64],
+                                        ret_ty: TyKind::Void,
+                                    },
+                                ));
+                            }
+                            MirListElemStorage::UnboxedBoxedValueStruct(s_layout) => {
+                                let box_tmp = self.emit_struct_box_temp(item_val, s_layout.type_id);
+                                self.emit(MirStmt::Assign(
+                                    tmp,
+                                    MirRValue::RuntimeCall {
+                                        func: "talqor_typed_list_push_ptr".to_string(),
+                                        args: vec![
+                                            list_val,
+                                            MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
+                                            MirOperand::Local(box_tmp),
+                                            MirOperand::ConstInt(0),
+                                        ],
+                                        arg_types: vec![
+                                            TyKind::Int64,
+                                            TyKind::Int64,
+                                            TyKind::Int64,
+                                            TyKind::Int64,
+                                        ],
+                                        ret_ty: TyKind::Void,
+                                    },
+                                ));
+                            }
+                            MirListElemStorage::UnboxedArcPtr { tag } => {
+                                let actual_item_ty = item.ty();
+                                if let Some(s_layout) = self
+                                    .value_struct_layout(item_ty)
+                                    .or_else(|| self.value_struct_layout(&actual_item_ty))
+                                {
+                                    let box_tmp =
+                                        self.emit_struct_box_temp(item_val, s_layout.type_id);
+                                    self.emit(MirStmt::Assign(
+                                        tmp,
+                                        MirRValue::RuntimeCall {
+                                            func: "talqor_typed_list_push_ptr".to_string(),
+                                            args: vec![
+                                                list_val,
+                                                MirOperand::ConstInt(tag),
+                                                MirOperand::Local(box_tmp),
+                                                MirOperand::ConstInt(0),
+                                            ],
+                                            arg_types: vec![
+                                                TyKind::Int64,
+                                                TyKind::Int64,
+                                                TyKind::Int64,
+                                                TyKind::Int64,
+                                            ],
+                                            ret_ty: TyKind::Void,
+                                        },
+                                    ));
+                                } else {
+                                    let raw_item = if matches!(elem_ty.non_null(), TyKind::List(_))
+                                    {
+                                        self.coerce_list_representation(
+                                            item_val,
+                                            &actual_item_ty,
+                                            elem_ty,
+                                        )
+                                    } else {
+                                        item_val
+                                    };
+                                    let elide_temp = if list_val != raw_item {
+                                        match &raw_item {
+                                            MirOperand::Local(id)
+                                                if self.is_fresh_unmoved_arc_temp(*id, tag) =>
+                                            {
+                                                Some(*id)
+                                            }
+                                            _ => None,
+                                        }
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(temp_id) = elide_temp {
+                                        self.emit(MirStmt::Assign(
+                                            tmp,
+                                            MirRValue::RuntimeCall {
+                                                func: "talqor_typed_list_push_ptr".to_string(),
+                                                args: vec![
+                                                    list_val,
+                                                    MirOperand::ConstInt(tag),
+                                                    raw_item,
+                                                    MirOperand::ConstInt(0),
+                                                ],
+                                                arg_types: vec![
+                                                    TyKind::Int64,
+                                                    TyKind::Int64,
+                                                    TyKind::Int64,
+                                                    TyKind::Int64,
+                                                ],
+                                                ret_ty: TyKind::Void,
+                                            },
+                                        ));
+                                        self.moved_locals.insert(temp_id);
+                                        self.zero_moved_temp_in_loop(&MirOperand::Local(temp_id));
+                                    } else {
+                                        let retain_new =
+                                            if matches!(raw_item, MirOperand::ConstInt(0)) {
+                                                0
+                                            } else {
+                                                1
+                                            };
+                                        self.emit(MirStmt::Assign(
+                                            tmp,
+                                            MirRValue::RuntimeCall {
+                                                func: "talqor_typed_list_push_ptr".to_string(),
+                                                args: vec![
+                                                    list_val,
+                                                    MirOperand::ConstInt(tag),
+                                                    raw_item.clone(),
+                                                    MirOperand::ConstInt(retain_new),
+                                                ],
+                                                arg_types: vec![
+                                                    TyKind::Int64,
+                                                    TyKind::Int64,
+                                                    TyKind::Int64,
+                                                    TyKind::Int64,
+                                                ],
+                                                ret_ty: TyKind::Void,
+                                            },
+                                        ));
+                                        if let MirOperand::Local(temp_id) = raw_item {
+                                            if self.is_fresh_unmoved_arc_temp(temp_id, tag) {
+                                                let rel_dummy = self.new_temp(TyKind::Int64);
+                                                self.emit(MirStmt::Assign(
+                                                    rel_dummy,
+                                                    MirRValue::RuntimeCall {
+                                                        func: "talqor_arc_release".to_string(),
+                                                        args: vec![
+                                                            MirOperand::ConstInt(tag),
+                                                            MirOperand::Local(temp_id),
+                                                        ],
+                                                        arg_types: vec![
+                                                            TyKind::Int64,
+                                                            TyKind::Int64,
+                                                        ],
+                                                        ret_ty: TyKind::Void,
+                                                    },
+                                                ));
+                                                self.moved_locals.insert(temp_id);
+                                                self.zero_moved_temp_in_loop(&MirOperand::Local(
+                                                    temp_id,
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            MirListElemStorage::TaggedDynamicOrScalarNullable => unreachable!(),
+                        }
+                        return MirOperand::Local(tmp);
+                    }
+                }
                 if let Some(s_layout) = self
                     .value_struct_layout(item_ty)
                     .or_else(|| self.value_struct_layout(&item.ty()))
@@ -5536,19 +6730,14 @@ impl MirBuilder {
                     self.emit_release_temp_box(box_tmp);
                     return MirOperand::Local(tmp);
                 }
-                let is_float_list = matches!(
-                    list_ty,
-                    TyKind::List(ref elem_ty) if **elem_ty == TyKind::Float64
-                );
                 let is_any_list = matches!(
                     list_ty,
                     TyKind::List(ref elem_ty) if **elem_ty == TyKind::Any
                 );
-                if is_float_list
-                    || (is_any_list
-                        && *item_ty == TyKind::Float64
-                        && self.dynamic_tag_for_operand(&item_val).is_none()
-                        && self.operand_ty(&item_val) == TyKind::Float64)
+                if is_any_list
+                    && *item_ty == TyKind::Float64
+                    && self.dynamic_tag_for_operand(&item_val).is_none()
+                    && self.operand_ty(&item_val) == TyKind::Float64
                 {
                     let fval = self.ensure_float64(item_val, item);
                     self.emit(MirStmt::Assign(
@@ -5574,6 +6763,16 @@ impl MirBuilder {
                             },
                         ));
                     } else {
+                        let actual_item_ty = item.ty();
+                        let mut temp_coerced_list = None;
+                        let item_val = {
+                            let c = self
+                                .ensure_dynamic_if_typed_list(item_val.clone(), &actual_item_ty);
+                            if c != item_val {
+                                temp_coerced_list = Some(c.clone());
+                            }
+                            c
+                        };
                         let tag = self.value_tag_operand(&item_val, item);
                         let packed = if self.operand_ty(&item_val) == TyKind::Float64 {
                             self.pack_float64_to_i64_bits(item_val)
@@ -5589,8 +6788,21 @@ impl MirBuilder {
                                 ret_ty: TyKind::Void,
                             },
                         ));
+                        if let Some(cl) = temp_coerced_list {
+                            self.release_consumed_fresh_list_or_any_temp(&cl);
+                        }
                     }
                 } else {
+                    let actual_item_ty = item.ty();
+                    let mut temp_coerced_list = None;
+                    let item_val = {
+                        let c =
+                            self.ensure_dynamic_if_typed_list(item_val.clone(), &actual_item_ty);
+                        if c != item_val {
+                            temp_coerced_list = Some(c.clone());
+                        }
+                        c
+                    };
                     let tag = self.value_tag_operand(&item_val, item);
                     let packed = if self.operand_ty(&item_val) == TyKind::Float64 {
                         self.pack_float64_to_i64_bits(item_val)
@@ -5606,6 +6818,9 @@ impl MirBuilder {
                             ret_ty: TyKind::Void,
                         },
                     ));
+                    if let Some(cl) = temp_coerced_list {
+                        self.release_consumed_fresh_list_or_any_temp(&cl);
+                    }
                 }
                 MirOperand::Local(tmp)
             }
@@ -5616,7 +6831,7 @@ impl MirBuilder {
                 ret_ty,
             } => {
                 let arg_vals: Vec<MirOperand> = args.iter().map(|a| self.lower_expr(a)).collect();
-                let tmp = self.new_temp(if *ret_ty == TyKind::Void {
+                let tmp = self.new_arc_temp(if *ret_ty == TyKind::Void {
                     TyKind::Int64
                 } else {
                     ret_ty.clone()
@@ -5763,11 +6978,12 @@ impl MirBuilder {
             dummy,
             MirRValue::RuntimeCall {
                 func: "talqor_task_set_awaiting".to_string(),
-                args: vec![MirOperand::Local(self_task), child_op],
+                args: vec![MirOperand::Local(self_task), child_op.clone()],
                 arg_types: vec![TyKind::Int64, TyKind::Int64],
                 ret_ty: TyKind::Void,
             },
         ));
+        self.zero_moved_temp_in_loop(&child_op);
 
         // 2. Spill every named local into task slots.
         self.emit_spill_all();
@@ -6038,10 +7254,12 @@ impl MirBuilder {
             return;
         }
 
+        let val_ty = val_expr.ty();
         let mut temp_box = None;
+        let mut temp_coerced_list = None;
         let (packed, tag) = if is_scalar_nullable(&target_ty) {
             self.coerce_scalar_nullable_value(raw_val, val_expr, &target_ty)
-        } else if let Some(s_layout) = self.value_struct_layout(&val_expr.ty()) {
+        } else if let Some(s_layout) = self.value_struct_layout(&val_ty) {
             let b = self.emit_struct_box_temp(raw_val, s_layout.type_id);
             temp_box = Some(b);
             (
@@ -6049,19 +7267,34 @@ impl MirBuilder {
                 MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
             )
         } else {
-            let tag = if val_expr.ty() == TyKind::None {
+            let coerced_raw = if matches!(target_ty.non_null(), TyKind::List(_)) {
+                let c = self.coerce_list_representation(raw_val.clone(), &val_ty, &target_ty);
+                if c != raw_val {
+                    temp_coerced_list = Some(c.clone());
+                }
+                c
+            } else if target_ty == TyKind::Any {
+                let c = self.ensure_dynamic_if_typed_list(raw_val.clone(), &val_ty);
+                if c != raw_val {
+                    temp_coerced_list = Some(c.clone());
+                }
+                c
+            } else {
+                raw_val
+            };
+            let tag = if val_ty == TyKind::None {
                 MirOperand::ConstInt(crate::runtime::TAG_NONE)
             } else if target_ty == TyKind::Any {
-                self.value_tag_operand(&raw_val, val_expr)
+                self.value_tag_operand(&coerced_raw, val_expr)
             } else {
                 MirOperand::ConstInt(target_ty.tag())
             };
-            let packed = if self.operand_ty(&raw_val) == TyKind::Float64 {
-                self.pack_float64_to_i64_bits(raw_val)
-            } else if self.operand_ty(&raw_val) == TyKind::Bool {
-                self.ensure_i64_from_bool(raw_val)
+            let packed = if self.operand_ty(&coerced_raw) == TyKind::Float64 {
+                self.pack_float64_to_i64_bits(coerced_raw)
+            } else if self.operand_ty(&coerced_raw) == TyKind::Bool {
+                self.ensure_i64_from_bool(coerced_raw)
             } else {
-                raw_val
+                coerced_raw
             };
             (packed, tag)
         };
@@ -6095,6 +7328,9 @@ impl MirBuilder {
         if let Some(b) = temp_box {
             self.emit_release_temp_box(b);
         }
+        if let Some(cl) = temp_coerced_list {
+            self.release_consumed_fresh_list_or_any_temp(&cl);
+        }
     }
 
     fn lower_new_object(
@@ -6107,7 +7343,11 @@ impl MirBuilder {
         has_init: bool,
     ) -> MirOperand {
         if let Some(layout) = self.type_layouts.get(class_name).cloned() {
-            let tmp = self.new_temp(TyKind::Class(class_name.to_string()));
+            let tmp = if layout.is_structure {
+                self.new_temp(TyKind::Class(class_name.to_string()))
+            } else {
+                self.new_arc_temp(TyKind::Class(class_name.to_string()))
+            };
             if layout.is_structure {
                 let slot_id = self.alloc_struct_slot_id();
                 self.emit_struct_stack_alloc_into(tmp, slot_id, &layout);
@@ -6140,7 +7380,11 @@ impl MirBuilder {
         }
 
         // Dynamic fallback when nominal layout metadata was omitted
-        let tmp = self.new_temp(TyKind::Class(class_name.to_string()));
+        let tmp = if is_structure {
+            self.new_temp(TyKind::Class(class_name.to_string()))
+        } else {
+            self.new_arc_temp(TyKind::Class(class_name.to_string()))
+        };
         let create_func = if is_structure {
             "talqor_struct_new"
         } else {
@@ -6440,11 +7684,36 @@ impl MirBuilder {
         }
     }
 
-    fn value_tag_operand(&self, op: &MirOperand, expr: &HirExpr) -> MirOperand {
+    fn value_tag_operand(&mut self, op: &MirOperand, expr: &HirExpr) -> MirOperand {
         if let Some(tag_local) = self.dynamic_tag_for_operand(op) {
             return MirOperand::Local(tag_local);
         }
-        MirOperand::ConstInt(expr.ty().tag())
+        let expr_ty = expr.ty();
+        if expr_ty != TyKind::Any {
+            return MirOperand::ConstInt(expr_ty.tag());
+        }
+        let op_ty = self.operand_ty(op);
+        if op_ty != TyKind::Any {
+            return MirOperand::ConstInt(op_ty.tag());
+        }
+        match op {
+            MirOperand::ConstInt(_) => MirOperand::ConstInt(crate::runtime::TAG_INT),
+            MirOperand::ConstFloat(_) => MirOperand::ConstInt(crate::runtime::TAG_FLOAT),
+            MirOperand::ConstBool(_) => MirOperand::ConstInt(crate::runtime::TAG_BOOL),
+            MirOperand::Local(_) => {
+                let tag_tmp = self.new_temp(TyKind::Int64);
+                self.emit(MirStmt::Assign(
+                    tag_tmp,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_infer_erased_any_tag".to_string(),
+                        args: vec![op.clone()],
+                        arg_types: vec![TyKind::Int64],
+                        ret_ty: TyKind::Int64,
+                    },
+                ));
+                MirOperand::Local(tag_tmp)
+            }
+        }
     }
 
     /// Ensure an operand passed to a `Float64` vector slot (`talqor_vec_set` /
@@ -6479,7 +7748,7 @@ impl MirBuilder {
     /// companion tag when `op` is a dynamically-tagged `for`-loop variable.
     fn ensure_string_expr(&mut self, op: MirOperand, expr: &HirExpr) -> MirOperand {
         if let Some(tag_local) = self.dynamic_tag_for_operand(&op) {
-            let res = self.new_temp(TyKind::String);
+            let res = self.new_arc_temp(TyKind::String);
             let str_block = self.new_block();
             let check_float_block = self.new_block();
             let float_block = self.new_block();
@@ -6926,6 +8195,10 @@ impl MirBuilder {
             self.pack_float64_to_i64_bits(raw_val)
         } else if *pty == TyKind::Any && self.operand_ty(&raw_val) == TyKind::Bool {
             self.ensure_i64_from_bool(raw_val)
+        } else if *pty == TyKind::Any {
+            self.ensure_dynamic_if_typed_list(raw_val, &arg_ty)
+        } else if matches!(pty.non_null(), TyKind::List(_)) {
+            self.coerce_list_representation(raw_val, &arg_ty, pty)
         } else {
             raw_val
         }
@@ -7160,7 +8433,10 @@ impl MirBuilder {
             } else {
                 self.emit_release_temp_box(*id);
             }
-        } else if !self.loop_stack.is_empty() && self.is_arc_pointer_ty(&local_ty) {
+            if !self.loop_stack.is_empty() {
+                self.emit(MirStmt::Assign(*id, MirRValue::Use(MirOperand::ConstInt(0))));
+            }
+        } else if self.is_arc_pointer_ty(&local_ty) {
             let dummy = self.new_temp(TyKind::Int64);
             self.emit(MirStmt::Assign(
                 dummy,
@@ -7174,7 +8450,8 @@ impl MirBuilder {
                     ret_ty: TyKind::Void,
                 },
             ));
-            self.emit(MirStmt::Assign(*id, MirRValue::Use(MirOperand::ConstInt(0))));
+            self.moved_locals.insert(*id);
+            self.zero_moved_temp_in_loop(&MirOperand::Local(*id));
         }
     }
 
@@ -7344,11 +8621,780 @@ impl MirBuilder {
     fn is_fresh_unmoved_arc_temp(&self, id: LocalId, expected_tag: i64) -> bool {
         self.temp_locals.contains(&id)
             && !self.moved_locals.contains(&id)
+            && !self.borrowed_temps.contains(&id)
             && !self.tagged_locals.contains_key(&id)
             && self
                 .locals
                 .get(id as usize)
                 .is_some_and(|l| self.is_arc_pointer_ty(&l.ty) && l.ty.tag() == expected_tag)
+    }
+
+    // -- Milestone 2B: Unboxed contiguous typed list helpers --
+
+    fn classify_list_elem_storage(&self, elem_ty: &TyKind) -> MirListElemStorage {
+        if *elem_ty == TyKind::Any
+            || *elem_ty.non_null() == TyKind::Any
+            || is_scalar_nullable(elem_ty)
+        {
+            MirListElemStorage::TaggedDynamicOrScalarNullable
+        } else if *elem_ty == TyKind::Int64 {
+            MirListElemStorage::UnboxedI64 {
+                elem_tag: crate::runtime::TAG_INT,
+            }
+        } else if matches!(elem_ty, TyKind::None | TyKind::Void)
+            || *elem_ty.non_null() == TyKind::None
+        {
+            MirListElemStorage::UnboxedI64 {
+                elem_tag: crate::runtime::TAG_NONE,
+            }
+        } else if *elem_ty == TyKind::Bool {
+            MirListElemStorage::UnboxedBool
+        } else if *elem_ty == TyKind::Float64 {
+            MirListElemStorage::UnboxedF64
+        } else if let Some(s_layout) = self.value_struct_layout(elem_ty) {
+            MirListElemStorage::UnboxedBoxedValueStruct(s_layout)
+        } else {
+            MirListElemStorage::UnboxedArcPtr {
+                tag: elem_ty.tag(),
+            }
+        }
+    }
+
+    fn emit_typed_list_load_i64(
+        &mut self,
+        list_ptr: MirOperand,
+        idx: MirOperand,
+        check_mode: i64,
+    ) -> LocalId {
+        let dst = self.new_temp(TyKind::Int64);
+        self.emit(MirStmt::Assign(
+            dst,
+            MirRValue::RuntimeCall {
+                func: MirRuntimeIntrinsic::TypedListLoadI64
+                    .runtime_name()
+                    .to_string(),
+                args: vec![list_ptr, idx, MirOperand::ConstInt(check_mode)],
+                arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                ret_ty: TyKind::Int64,
+            },
+        ));
+        dst
+    }
+
+    fn emit_typed_list_load_f64(
+        &mut self,
+        list_ptr: MirOperand,
+        idx: MirOperand,
+        check_mode: i64,
+    ) -> LocalId {
+        let dst = self.new_temp(TyKind::Float64);
+        self.emit(MirStmt::Assign(
+            dst,
+            MirRValue::RuntimeCall {
+                func: MirRuntimeIntrinsic::TypedListLoadF64
+                    .runtime_name()
+                    .to_string(),
+                args: vec![list_ptr, idx, MirOperand::ConstInt(check_mode)],
+                arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                ret_ty: TyKind::Float64,
+            },
+        ));
+        dst
+    }
+
+    fn emit_typed_list_load_ptr(
+        &mut self,
+        dst_ty: TyKind,
+        list_ptr: MirOperand,
+        idx: MirOperand,
+        elem_tag: i64,
+        check_mode: i64,
+    ) -> LocalId {
+        let dst = self.new_temp(dst_ty.clone());
+        if !self.loop_stack.is_empty() && self.is_arc_pointer_ty(&dst_ty) {
+            self.pre_released_loop_temps.insert(dst);
+            let rel_dummy = self.new_temp(TyKind::Int64);
+            self.emit(MirStmt::Assign(
+                rel_dummy,
+                MirRValue::RuntimeCall {
+                    func: "talqor_arc_release".to_string(),
+                    args: vec![MirOperand::ConstInt(elem_tag), MirOperand::Local(dst)],
+                    arg_types: vec![TyKind::Int64, TyKind::Int64],
+                    ret_ty: TyKind::Void,
+                },
+            ));
+        }
+        self.emit(MirStmt::Assign(
+            dst,
+            MirRValue::RuntimeCall {
+                func: MirRuntimeIntrinsic::TypedListLoadPtr
+                    .runtime_name()
+                    .to_string(),
+                args: vec![
+                    list_ptr,
+                    idx,
+                    MirOperand::ConstInt(elem_tag),
+                    MirOperand::ConstInt(check_mode),
+                ],
+                arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                ret_ty: TyKind::Int64,
+            },
+        ));
+        dst
+    }
+
+    fn emit_typed_list_store_i64(
+        &mut self,
+        list_ptr: MirOperand,
+        idx: MirOperand,
+        val_i64: MirOperand,
+        check_mode: i64,
+    ) {
+        let dummy = self.new_temp(TyKind::Void);
+        self.emit(MirStmt::Assign(
+            dummy,
+            MirRValue::RuntimeCall {
+                func: MirRuntimeIntrinsic::TypedListStoreI64
+                    .runtime_name()
+                    .to_string(),
+                args: vec![list_ptr, idx, val_i64, MirOperand::ConstInt(check_mode)],
+                arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                ret_ty: TyKind::Void,
+            },
+        ));
+    }
+
+    fn emit_typed_list_store_f64(
+        &mut self,
+        list_ptr: MirOperand,
+        idx: MirOperand,
+        val_f64: MirOperand,
+        check_mode: i64,
+    ) {
+        let dummy = self.new_temp(TyKind::Void);
+        self.emit(MirStmt::Assign(
+            dummy,
+            MirRValue::RuntimeCall {
+                func: MirRuntimeIntrinsic::TypedListStoreF64
+                    .runtime_name()
+                    .to_string(),
+                args: vec![list_ptr, idx, val_f64, MirOperand::ConstInt(check_mode)],
+                arg_types: vec![
+                    TyKind::Int64,
+                    TyKind::Int64,
+                    TyKind::Float64,
+                    TyKind::Int64,
+                ],
+                ret_ty: TyKind::Void,
+            },
+        ));
+    }
+
+    fn emit_typed_list_store_ptr(
+        &mut self,
+        list_ptr: MirOperand,
+        idx: MirOperand,
+        elem_tag: i64,
+        new_ptr: MirOperand,
+        retain_new: i64,
+        check_mode: i64,
+    ) {
+        let dummy = self.new_temp(TyKind::Void);
+        self.emit(MirStmt::Assign(
+            dummy,
+            MirRValue::RuntimeCall {
+                func: MirRuntimeIntrinsic::TypedListStorePtr
+                    .runtime_name()
+                    .to_string(),
+                args: vec![
+                    list_ptr,
+                    idx,
+                    MirOperand::ConstInt(elem_tag),
+                    new_ptr,
+                    MirOperand::ConstInt(retain_new),
+                    MirOperand::ConstInt(check_mode),
+                ],
+                arg_types: vec![
+                    TyKind::Int64,
+                    TyKind::Int64,
+                    TyKind::Int64,
+                    TyKind::Int64,
+                    TyKind::Int64,
+                    TyKind::Int64,
+                ],
+                ret_ty: TyKind::Void,
+            },
+        ));
+    }
+
+    fn release_consumed_fresh_list_or_any_temp(&mut self, op: &MirOperand) {
+        let MirOperand::Local(id) = op else {
+            return;
+        };
+        if !self.temp_locals.contains(id)
+            || self.moved_locals.contains(id)
+            || self.borrowed_temps.contains(id)
+        {
+            return;
+        };
+        let local_ty = self.locals[*id as usize].ty.clone();
+        if self.is_fresh_unmoved_arc_temp(*id, crate::runtime::TAG_LIST) {
+            let dummy = self.new_temp(TyKind::Int64);
+            self.emit(MirStmt::Assign(
+                dummy,
+                MirRValue::RuntimeCall {
+                    func: "talqor_arc_release".to_string(),
+                    args: vec![
+                        MirOperand::ConstInt(crate::runtime::TAG_LIST),
+                        MirOperand::Local(*id),
+                    ],
+                    arg_types: vec![TyKind::Int64, TyKind::Int64],
+                    ret_ty: TyKind::Void,
+                },
+            ));
+            self.moved_locals.insert(*id);
+            self.zero_moved_temp_in_loop(&MirOperand::Local(*id));
+        } else if local_ty == TyKind::Any {
+            if let Some(&tag_local) = self.tagged_locals.get(id) {
+                let dummy = self.new_temp(TyKind::Int64);
+                self.emit(MirStmt::Assign(
+                    dummy,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_arc_release".to_string(),
+                        args: vec![MirOperand::Local(tag_local), MirOperand::Local(*id)],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Void,
+                    },
+                ));
+                self.moved_locals.insert(*id);
+                if !self.loop_stack.is_empty() {
+                    self.emit(MirStmt::Assign(*id, MirRValue::Use(MirOperand::ConstInt(0))));
+                }
+            }
+        }
+    }
+
+    fn is_non_dynamic_typed_list_ty(&self, ty: &TyKind) -> bool {
+        let elem = match ty {
+            TyKind::List(elem) => elem.as_ref(),
+            TyKind::Nullable(inner) => match inner.as_ref() {
+                TyKind::List(elem) => elem.as_ref(),
+                _ => return false,
+            },
+            _ => return false,
+        };
+        !self.classify_list_elem_storage(elem).is_dynamic()
+    }
+
+    fn ensure_dynamic_if_typed_list(&mut self, val: MirOperand, val_ty: &TyKind) -> MirOperand {
+        match val_ty {
+            TyKind::List(elem) if !self.classify_list_elem_storage(elem).is_dynamic() => {
+                self.coerce_list_representation(val, val_ty, &TyKind::untyped_list())
+            }
+            TyKind::Nullable(inner) => match inner.as_ref() {
+                TyKind::List(elem) if !self.classify_list_elem_storage(elem).is_dynamic() => self
+                    .coerce_list_representation(
+                        val,
+                        val_ty,
+                        &TyKind::nullable(TyKind::untyped_list()),
+                    ),
+                _ => val,
+            },
+            _ => val,
+        }
+    }
+
+    fn packed_elem_spec_for(&self, dst_elem: &TyKind) -> i64 {
+        let storage = self.classify_list_elem_storage(dst_elem);
+        if storage.is_dynamic() {
+            return crate::runtime::LIST_ELEM_DYNAMIC;
+        }
+        let allow_null = dst_elem.is_nullable() || matches!(dst_elem, TyKind::None | TyKind::Any);
+        let expected_type_id = match dst_elem.non_null() {
+            TyKind::Class(name) => self
+                .type_layouts
+                .get(name)
+                .map(|l| l.type_id)
+                .unwrap_or(0),
+            _ => 0,
+        };
+        crate::runtime::pack_typed_list_elem_spec(storage.elem_tag(), allow_null, expected_type_id)
+    }
+
+    fn alloc_list_coercion_temp(&mut self, dst_ty: TyKind) -> LocalId {
+        let dst = self.new_temp(dst_ty.clone());
+        if !self.loop_stack.is_empty() && self.is_arc_pointer_ty(&dst_ty) {
+            self.pre_released_loop_temps.insert(dst);
+            let rel_dummy = self.new_temp(TyKind::Int64);
+            self.emit(MirStmt::Assign(
+                rel_dummy,
+                MirRValue::RuntimeCall {
+                    func: "talqor_arc_release".to_string(),
+                    args: vec![
+                        MirOperand::ConstInt(crate::runtime::TAG_LIST),
+                        MirOperand::Local(dst),
+                    ],
+                    arg_types: vec![TyKind::Int64, TyKind::Int64],
+                    ret_ty: TyKind::Void,
+                },
+            ));
+        }
+        dst
+    }
+
+    fn emit_convert_nested_typed_list_elements(
+        &mut self,
+        dst: LocalId,
+        inner_src_ty: &TyKind,
+        dst_elem: &TyKind,
+        may_be_null: bool,
+    ) {
+        let after_blk = if may_be_null {
+            let is_nonnull = self.new_temp(TyKind::Bool);
+            self.emit(MirStmt::Assign(
+                is_nonnull,
+                MirRValue::BinaryOp(
+                    BinaryOp::Ne,
+                    MirOperand::Local(dst),
+                    MirOperand::ConstInt(0),
+                    TyKind::Bool,
+                ),
+            ));
+            let loop_entry_blk = self.new_block();
+            let done_blk = self.new_block();
+            self.set_terminator(
+                self.current_block,
+                MirTerminator::Branch {
+                    cond: MirOperand::Local(is_nonnull),
+                    then_block: loop_entry_blk,
+                    else_block: done_blk,
+                },
+            );
+            self.current_block = loop_entry_blk;
+            Some(done_blk)
+        } else {
+            None
+        };
+
+        let idx = self.new_temp(TyKind::Int64);
+        self.emit(MirStmt::Assign(idx, MirRValue::Use(MirOperand::ConstInt(0))));
+        let len = self.new_temp(TyKind::Int64);
+        self.emit(MirStmt::Assign(
+            len,
+            MirRValue::RuntimeCall {
+                func: "talqor_list_len".to_string(),
+                args: vec![MirOperand::Local(dst)],
+                arg_types: vec![TyKind::Int64],
+                ret_ty: TyKind::Int64,
+            },
+        ));
+
+        let cond_blk = self.new_block();
+        let body_blk = self.new_block();
+        let exit_blk = self.new_block();
+        self.set_terminator(self.current_block, MirTerminator::Goto(cond_blk));
+
+        self.current_block = cond_blk;
+        let has_more = self.new_temp(TyKind::Bool);
+        self.emit(MirStmt::Assign(
+            has_more,
+            MirRValue::BinaryOp(
+                BinaryOp::Lt,
+                MirOperand::Local(idx),
+                MirOperand::Local(len),
+                TyKind::Bool,
+            ),
+        ));
+        self.set_terminator(
+            cond_blk,
+            MirTerminator::Branch {
+                cond: MirOperand::Local(has_more),
+                then_block: body_blk,
+                else_block: exit_blk,
+            },
+        );
+
+        self.current_block = body_blk;
+        self.loop_stack.push((cond_blk, exit_blk));
+        let raw_inner = self.emit_typed_list_load_ptr(
+            inner_src_ty.clone(),
+            MirOperand::Local(dst),
+            MirOperand::Local(idx),
+            crate::runtime::TAG_LIST,
+            1,
+        );
+        let conv_inner = self.coerce_list_representation(
+            MirOperand::Local(raw_inner),
+            inner_src_ty,
+            dst_elem,
+        );
+        if let MirOperand::Local(cid) = conv_inner {
+            if self.is_fresh_unmoved_arc_temp(cid, crate::runtime::TAG_LIST) {
+                self.emit_typed_list_store_ptr(
+                    MirOperand::Local(dst),
+                    MirOperand::Local(idx),
+                    crate::runtime::TAG_LIST,
+                    MirOperand::Local(cid),
+                    0,
+                    1,
+                );
+                self.moved_locals.insert(cid);
+                self.zero_moved_temp_in_loop(&MirOperand::Local(cid));
+            } else {
+                self.emit_typed_list_store_ptr(
+                    MirOperand::Local(dst),
+                    MirOperand::Local(idx),
+                    crate::runtime::TAG_LIST,
+                    MirOperand::Local(cid),
+                    1,
+                    1,
+                );
+            }
+        } else {
+            let retain_new = if matches!(conv_inner, MirOperand::ConstInt(0)) {
+                0
+            } else {
+                1
+            };
+            self.emit_typed_list_store_ptr(
+                MirOperand::Local(dst),
+                MirOperand::Local(idx),
+                crate::runtime::TAG_LIST,
+                conv_inner,
+                retain_new,
+                1,
+            );
+        }
+
+        let next_idx = self.new_temp(TyKind::Int64);
+        self.emit(MirStmt::Assign(
+            next_idx,
+            MirRValue::BinaryOp(
+                BinaryOp::Add,
+                MirOperand::Local(idx),
+                MirOperand::ConstInt(1),
+                TyKind::Int64,
+            ),
+        ));
+        self.emit(MirStmt::Assign(
+            idx,
+            MirRValue::Use(MirOperand::Local(next_idx)),
+        ));
+        self.loop_stack.pop();
+
+        let has_exc_i64 = self.new_temp(TyKind::Int64);
+        self.emit(MirStmt::Assign(
+            has_exc_i64,
+            MirRValue::RuntimeCall {
+                func: "talqor_has_exception".to_string(),
+                args: vec![],
+                arg_types: vec![],
+                ret_ty: TyKind::Int64,
+            },
+        ));
+        let has_exc = self.new_temp(TyKind::Bool);
+        self.emit(MirStmt::Assign(
+            has_exc,
+            MirRValue::BinaryOp(
+                BinaryOp::Ne,
+                MirOperand::Local(has_exc_i64),
+                MirOperand::ConstInt(0),
+                TyKind::Bool,
+            ),
+        ));
+        self.set_terminator(
+            self.current_block,
+            MirTerminator::Branch {
+                cond: MirOperand::Local(has_exc),
+                then_block: exit_blk,
+                else_block: cond_blk,
+            },
+        );
+
+        self.current_block = exit_blk;
+        if let Some(done_blk) = after_blk {
+            self.set_terminator(exit_blk, MirTerminator::Goto(done_blk));
+            self.current_block = done_blk;
+        }
+    }
+
+    fn coerce_list_representation(
+        &mut self,
+        val: MirOperand,
+        src_ty: &TyKind,
+        dst_ty: &TyKind,
+    ) -> MirOperand {
+        self.coerce_list_representation_with_mode(val, src_ty, dst_ty, false)
+    }
+
+    fn coerce_list_representation_with_mode(
+        &mut self,
+        val: MirOperand,
+        src_ty: &TyKind,
+        dst_ty: &TyKind,
+        consume_erased_any: bool,
+    ) -> MirOperand {
+        if !consume_erased_any && src_ty == dst_ty {
+            return val;
+        }
+        let (dst_elem, dst_is_nullable) = match dst_ty {
+            TyKind::List(elem) => (elem.as_ref(), false),
+            TyKind::Nullable(inner) => match inner.as_ref() {
+                TyKind::List(elem) => (elem.as_ref(), true),
+                _ => return val,
+            },
+            _ => return val,
+        };
+        if !consume_erased_any
+            && (*src_ty == TyKind::None
+                || (src_ty.is_nullable() && matches!(val, MirOperand::ConstInt(0))))
+        {
+            return val;
+        }
+
+        let dst_storage = self.classify_list_elem_storage(dst_elem);
+        let target_elem_spec = self.packed_elem_spec_for(dst_elem);
+
+        let src_list_elem = if consume_erased_any {
+            None
+        } else {
+            match src_ty {
+                TyKind::List(elem) => Some(elem.as_ref()),
+                TyKind::Nullable(inner) => match inner.as_ref() {
+                    TyKind::List(elem) => Some(elem.as_ref()),
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
+
+        if let Some(s_elem) = src_list_elem {
+            if s_elem == dst_elem {
+                return val;
+            }
+            let dst = self.alloc_list_coercion_temp(dst_ty.clone());
+            if dst_storage.is_dynamic() {
+                self.emit(MirStmt::Assign(
+                    dst,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_list_clone_to_dynamic".to_string(),
+                        args: vec![val.clone()],
+                        arg_types: vec![TyKind::Int64],
+                        ret_ty: TyKind::Int64,
+                    },
+                ));
+            } else {
+                self.emit(MirStmt::Assign(
+                    dst,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_list_clone_to_typed".to_string(),
+                        args: vec![val.clone(), MirOperand::ConstInt(target_elem_spec)],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Int64,
+                    },
+                ));
+            }
+            self.release_consumed_fresh_list_or_any_temp(&val);
+            if !dst_storage.is_dynamic() && matches!(dst_elem.non_null(), TyKind::List(_)) {
+                let inner_src_ty = if matches!(s_elem.non_null(), TyKind::List(_)) {
+                    s_elem.clone()
+                } else if dst_elem.is_nullable() {
+                    TyKind::nullable(TyKind::untyped_list())
+                } else {
+                    TyKind::untyped_list()
+                };
+                if &inner_src_ty != dst_elem {
+                    self.emit_convert_nested_typed_list_elements(
+                        dst,
+                        &inner_src_ty,
+                        dst_elem,
+                        dst_is_nullable || src_ty.is_nullable(),
+                    );
+                }
+            }
+            return MirOperand::Local(dst);
+        }
+
+        // `TyKind::Any` (or dynamic erased value) -> `List(dst_elem)` / `Nullable(List(dst_elem))`
+        let dyn_tag_local = if consume_erased_any {
+            None
+        } else {
+            self.dynamic_tag_for_operand(&val)
+        };
+        let src_tag_op = if consume_erased_any {
+            MirOperand::ConstInt(crate::runtime::TAG_UNKNOWN_ANY_CONSUME)
+        } else {
+            match dyn_tag_local {
+                Some(tl) => MirOperand::Local(tl),
+                None => match &val {
+                    MirOperand::ConstInt(_) => MirOperand::ConstInt(crate::runtime::TAG_INT),
+                    MirOperand::ConstFloat(_) => MirOperand::ConstInt(crate::runtime::TAG_FLOAT),
+                    MirOperand::ConstBool(_) => MirOperand::ConstInt(crate::runtime::TAG_BOOL),
+                    MirOperand::Local(_) => {
+                        if *src_ty == TyKind::Any {
+                            MirOperand::ConstInt(crate::runtime::TAG_UNKNOWN_ANY)
+                        } else {
+                            MirOperand::ConstInt(src_ty.tag())
+                        }
+                    }
+                },
+            }
+        };
+        let packed_val = if self.operand_ty(&val) == TyKind::Float64 {
+            self.pack_float64_to_i64_bits(val.clone())
+        } else if self.operand_ty(&val) == TyKind::Bool {
+            self.ensure_i64_from_bool(val.clone())
+        } else {
+            val.clone()
+        };
+
+        let dst = self.alloc_list_coercion_temp(dst_ty.clone());
+        if dst_is_nullable {
+            let is_none = self.new_temp(TyKind::Bool);
+            if let Some(tl) = dyn_tag_local {
+                self.emit(MirStmt::Assign(
+                    is_none,
+                    MirRValue::BinaryOp(
+                        BinaryOp::Eq,
+                        MirOperand::Local(tl),
+                        MirOperand::ConstInt(crate::runtime::TAG_NONE),
+                        TyKind::Bool,
+                    ),
+                ));
+            } else {
+                self.emit(MirStmt::Assign(
+                    is_none,
+                    MirRValue::BinaryOp(
+                        BinaryOp::Eq,
+                        packed_val.clone(),
+                        MirOperand::ConstInt(0),
+                        TyKind::Bool,
+                    ),
+                ));
+            }
+            let none_blk = self.new_block();
+            let cast_blk = self.new_block();
+            let merge_blk = self.new_block();
+            self.set_terminator(
+                self.current_block,
+                MirTerminator::Branch {
+                    cond: MirOperand::Local(is_none),
+                    then_block: none_blk,
+                    else_block: cast_blk,
+                },
+            );
+
+            self.current_block = none_blk;
+            self.emit(MirStmt::Assign(dst, MirRValue::Use(MirOperand::ConstInt(0))));
+            self.set_terminator(none_blk, MirTerminator::Goto(merge_blk));
+
+            self.current_block = cast_blk;
+            self.emit(MirStmt::Assign(
+                dst,
+                MirRValue::RuntimeCall {
+                    func: "talqor_list_cast_from_tagged".to_string(),
+                    args: vec![
+                        src_tag_op,
+                        packed_val,
+                        MirOperand::ConstInt(target_elem_spec),
+                    ],
+                    arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                    ret_ty: TyKind::Int64,
+                },
+            ));
+            self.set_terminator(cast_blk, MirTerminator::Goto(merge_blk));
+
+            self.current_block = merge_blk;
+        } else if matches!(packed_val, MirOperand::ConstInt(_)) {
+            self.emit(MirStmt::Assign(
+                dst,
+                MirRValue::RuntimeCall {
+                    func: "talqor_list_cast_from_tagged".to_string(),
+                    args: vec![
+                        src_tag_op,
+                        packed_val,
+                        MirOperand::ConstInt(target_elem_spec),
+                    ],
+                    arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                    ret_ty: TyKind::Int64,
+                },
+            ));
+        } else {
+            let is_zero = self.new_temp(TyKind::Bool);
+            self.emit(MirStmt::Assign(
+                is_zero,
+                MirRValue::BinaryOp(
+                    BinaryOp::Eq,
+                    packed_val.clone(),
+                    MirOperand::ConstInt(0),
+                    TyKind::Bool,
+                ),
+            ));
+            let zero_blk = self.new_block();
+            let cast_blk = self.new_block();
+            let merge_blk = self.new_block();
+            self.set_terminator(
+                self.current_block,
+                MirTerminator::Branch {
+                    cond: MirOperand::Local(is_zero),
+                    then_block: zero_blk,
+                    else_block: cast_blk,
+                },
+            );
+
+            self.current_block = zero_blk;
+            self.emit(MirStmt::Assign(
+                dst,
+                MirRValue::RuntimeCall {
+                    func: "talqor_list_cast_from_tagged".to_string(),
+                    args: vec![
+                        MirOperand::ConstInt(crate::runtime::TAG_INT),
+                        MirOperand::ConstInt(0),
+                        MirOperand::ConstInt(target_elem_spec),
+                    ],
+                    arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                    ret_ty: TyKind::Int64,
+                },
+            ));
+            self.set_terminator(zero_blk, MirTerminator::Goto(merge_blk));
+
+            self.current_block = cast_blk;
+            self.emit(MirStmt::Assign(
+                dst,
+                MirRValue::RuntimeCall {
+                    func: "talqor_list_cast_from_tagged".to_string(),
+                    args: vec![
+                        src_tag_op,
+                        packed_val,
+                        MirOperand::ConstInt(target_elem_spec),
+                    ],
+                    arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                    ret_ty: TyKind::Int64,
+                },
+            ));
+            self.set_terminator(cast_blk, MirTerminator::Goto(merge_blk));
+
+            self.current_block = merge_blk;
+        }
+        if !consume_erased_any {
+            self.release_consumed_fresh_list_or_any_temp(&val);
+        }
+        if !dst_storage.is_dynamic() && matches!(dst_elem.non_null(), TyKind::List(_)) {
+            let inner_src_ty = if dst_elem.is_nullable() {
+                TyKind::nullable(TyKind::untyped_list())
+            } else {
+                TyKind::untyped_list()
+            };
+            if &inner_src_ty != dst_elem {
+                self.emit_convert_nested_typed_list_elements(
+                    dst,
+                    &inner_src_ty,
+                    dst_elem,
+                    dst_is_nullable,
+                );
+            }
+        }
+        MirOperand::Local(dst)
     }
 
     fn peel_inline_struct_chain<'a>(&self, mut expr: &'a HirExpr) -> (&'a HirExpr, i64) {
@@ -7528,7 +9574,8 @@ impl MirBuilder {
             }
             MirFieldStorageKind::ArcPtr { tag } => {
                 let raw = self.lower_expr(val_expr);
-                if let Some(s_layout) = self.value_struct_layout(&val_expr.ty()) {
+                let val_ty = val_expr.ty();
+                if let Some(s_layout) = self.value_struct_layout(&val_ty) {
                     let box_tmp = self.emit_struct_box_temp(raw, s_layout.type_id);
                     if check_null != 2 {
                         self.emit_obj_store_ptr(
@@ -7552,6 +9599,12 @@ impl MirBuilder {
                     }
                     return;
                 }
+
+                let raw = if matches!(field_layout.ty.non_null(), TyKind::List(_)) {
+                    self.coerce_list_representation(raw, &val_ty, &field_layout.ty)
+                } else {
+                    raw
+                };
 
                 let elide_temp = if check_null != 2 && base_op != raw {
                     match &raw {
@@ -7605,21 +9658,23 @@ impl MirBuilder {
             }
             MirFieldStorageKind::DynamicAny => {
                 let raw = self.lower_expr(val_expr);
+                let val_ty = val_expr.ty();
                 let mut temp_box = None;
                 let (new_val, new_tag) =
-                    if let Some(s_layout) = self.value_struct_layout(&val_expr.ty()) {
+                    if let Some(s_layout) = self.value_struct_layout(&val_ty) {
                         let b = self.emit_struct_box_temp(raw, s_layout.type_id);
                         temp_box = Some(b);
                         (
                             MirOperand::Local(b),
                             MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
                         )
-                    } else if val_expr.ty() == TyKind::None {
+                    } else if val_ty == TyKind::None {
                         (
                             MirOperand::ConstInt(0),
                             MirOperand::ConstInt(crate::runtime::TAG_NONE),
                         )
                     } else {
+                        let raw = self.ensure_dynamic_if_typed_list(raw, &val_ty);
                         let tag = self.value_tag_operand(&raw, val_expr);
                         let packed = if self.operand_ty(&raw) == TyKind::Float64 {
                             self.pack_float64_to_i64_bits(raw)
@@ -7757,6 +9812,12 @@ impl MirBuilder {
                                 },
                             ));
                             self.moved_locals.insert(temp_id);
+                            if !self.loop_stack.is_empty() {
+                                self.emit(MirStmt::Assign(
+                                    temp_id,
+                                    MirRValue::Use(MirOperand::ConstInt(0)),
+                                ));
+                            }
                         }
                     }
                 }
@@ -8131,22 +10192,36 @@ impl MirBuilder {
                 } else {
                     raw_idx
                 };
-                let get_fn = match obj_ty {
-                    TyKind::List(_) => "talqor_list_get_data",
-                    TyKind::Dict => "talqor_dict_get_data",
-                    TyKind::Tuple => "talqor_tuple_get_data",
-                    _ => unreachable!(),
+                let box_tmp = match obj_ty {
+                    TyKind::List(elem) if !self.classify_list_elem_storage(elem).is_dynamic() => {
+                        self.emit_typed_list_load_ptr(
+                            TyKind::Int64,
+                            container.clone(),
+                            idx.clone(),
+                            crate::runtime::TAG_OBJECT,
+                            2,
+                        )
+                    }
+                    _ => {
+                        let get_fn = match obj_ty {
+                            TyKind::List(_) => "talqor_list_get_data",
+                            TyKind::Dict => "talqor_dict_get_data",
+                            TyKind::Tuple => "talqor_tuple_get_data",
+                            _ => unreachable!(),
+                        };
+                        let bt = self.new_temp(TyKind::Int64);
+                        self.emit(MirStmt::Assign(
+                            bt,
+                            MirRValue::RuntimeCall {
+                                func: get_fn.to_string(),
+                                args: vec![container.clone(), idx.clone()],
+                                arg_types: vec![TyKind::Int64, TyKind::Int64],
+                                ret_ty: TyKind::Int64,
+                            },
+                        ));
+                        bt
+                    }
                 };
-                let box_tmp = self.new_temp(TyKind::Int64);
-                self.emit(MirStmt::Assign(
-                    box_tmp,
-                    MirRValue::RuntimeCall {
-                        func: get_fn.to_string(),
-                        args: vec![container.clone(), idx.clone()],
-                        arg_types: vec![TyKind::Int64, TyKind::Int64],
-                        ret_ty: TyKind::Int64,
-                    },
-                ));
                 let tmp_slot = self.emit_struct_stack_alloc(&layout);
                 self.emit_struct_unbox(
                     MirOperand::Local(tmp_slot),
@@ -8237,14 +10312,27 @@ impl MirBuilder {
                 obj_ty,
                 layout,
             } => {
+                let new_box =
+                    self.emit_struct_box_temp(MirOperand::Local(tmp_slot), layout.type_id);
+                if let TyKind::List(ref elem) = obj_ty {
+                    if !self.classify_list_elem_storage(elem).is_dynamic() {
+                        self.emit_typed_list_store_ptr(
+                            container,
+                            index,
+                            crate::runtime::TAG_OBJECT,
+                            MirOperand::Local(new_box),
+                            0,
+                            2,
+                        );
+                        return;
+                    }
+                }
                 let set_fn = match obj_ty {
                     TyKind::List(_) => "talqor_list_set",
                     TyKind::Dict => "talqor_dict_set",
                     TyKind::Tuple => "talqor_tuple_set",
                     _ => return,
                 };
-                let new_box =
-                    self.emit_struct_box_temp(MirOperand::Local(tmp_slot), layout.type_id);
                 let dummy = self.new_temp(TyKind::Int64);
                 self.emit(MirStmt::Assign(
                     dummy,
@@ -8349,7 +10437,7 @@ impl MirBuilder {
                     ));
                     MirOperand::Local(sret_tmp)
                 } else {
-                    let tmp = self.new_temp(if *ty == TyKind::Void {
+                    let tmp = self.new_arc_temp(if *ty == TyKind::Void {
                         TyKind::Int64
                     } else {
                         ty.clone()
@@ -8390,7 +10478,7 @@ impl MirBuilder {
                 let res_local = if let Some(ref rl) = ret_layout {
                     self.emit_struct_stack_alloc(rl)
                 } else {
-                    self.new_temp(if *ty == TyKind::Void {
+                    self.new_arc_temp(if *ty == TyKind::Void {
                         TyKind::Int64
                     } else {
                         ty.clone()
@@ -8539,7 +10627,7 @@ impl MirBuilder {
             }
             MirOperand::Local(sret_tmp)
         } else {
-            let tmp = self.new_temp(if *ty == TyKind::Void {
+            let tmp = self.new_arc_temp(if *ty == TyKind::Void {
                 TyKind::Int64
             } else {
                 ty.clone()
@@ -9775,17 +11863,17 @@ impl MirBuilder {
         match from_ty {
             TyKind::String => op,
             TyKind::Int64 => {
-                let tmp = self.new_temp(TyKind::String);
+                let tmp = self.new_arc_temp(TyKind::String);
                 self.emit(MirStmt::Assign(tmp, MirRValue::StrFromInt(op)));
                 MirOperand::Local(tmp)
             }
             TyKind::Float64 => {
-                let tmp = self.new_temp(TyKind::String);
+                let tmp = self.new_arc_temp(TyKind::String);
                 self.emit(MirStmt::Assign(tmp, MirRValue::StrFromFloat(op)));
                 MirOperand::Local(tmp)
             }
             TyKind::Bool => {
-                let tmp = self.new_temp(TyKind::String);
+                let tmp = self.new_arc_temp(TyKind::String);
                 self.emit(MirStmt::Assign(
                     tmp,
                     MirRValue::RuntimeCall {
@@ -9901,20 +11989,22 @@ impl MirBuilder {
         raw_val: MirOperand,
         expr: &HirExpr,
     ) -> (MirOperand, MirOperand) {
-        if let Some(s_layout) = self.value_struct_layout(&expr.ty()) {
+        let expr_ty = expr.ty();
+        if let Some(s_layout) = self.value_struct_layout(&expr_ty) {
             let box_tmp = self.emit_struct_box_temp(raw_val, s_layout.type_id);
             return (
                 MirOperand::Local(box_tmp),
                 MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
             );
         }
-        if expr.ty() == TyKind::None {
+        if expr_ty == TyKind::None {
             return (
                 MirOperand::ConstInt(0),
                 MirOperand::ConstInt(crate::runtime::TAG_NONE),
             );
         }
 
+        let raw_val = self.ensure_dynamic_if_typed_list(raw_val, &expr_ty);
         let tag_op = self.value_tag_operand(&raw_val, expr);
         let raw_ty = self.operand_ty(&raw_val);
         let packed = if raw_ty == TyKind::Float64 {
@@ -9960,6 +12050,29 @@ impl MirBuilder {
         (packed, tag_op)
     }
 
+    fn alloc_owned_any_temp_pair(&mut self) -> (LocalId, LocalId) {
+        let tag_tmp = self.new_temp(TyKind::Int64);
+        let dst = self.new_temp(TyKind::Any);
+        if !self.loop_stack.is_empty() {
+            self.pre_released_loop_temps.insert(dst);
+            let rel_dummy = self.new_temp(TyKind::Int64);
+            self.emit(MirStmt::Assign(
+                rel_dummy,
+                MirRValue::RuntimeCall {
+                    func: "talqor_arc_release".to_string(),
+                    args: vec![MirOperand::Local(tag_tmp), MirOperand::Local(dst)],
+                    arg_types: vec![TyKind::Int64, TyKind::Int64],
+                    ret_ty: TyKind::Void,
+                },
+            ));
+        }
+        self.tagged_locals.insert(dst, tag_tmp);
+        if !self.is_main_fn && !self.is_async_resume {
+            self.owned_any_locals.push((dst, tag_tmp));
+        }
+        (dst, tag_tmp)
+    }
+
     fn emit_owned_any_exit_cleanup(&mut self, skip_local: Option<LocalId>) {
         if self.owned_any_locals.is_empty() {
             return;
@@ -9992,7 +12105,7 @@ impl MirBuilder {
                 && self.pre_released_loop_temps.contains(id)
             {
                 let local_ty = self.locals[*id as usize].ty.clone();
-                if self.is_arc_pointer_ty(&local_ty) {
+                if self.is_arc_pointer_ty(&local_ty) || local_ty == TyKind::Any {
                     self.emit(MirStmt::Assign(*id, MirRValue::Use(MirOperand::ConstInt(0))));
                 }
             }
@@ -10080,6 +12193,24 @@ impl MirBuilder {
         let id = self.new_local(name, ty);
         self.temp_locals.insert(id);
         id
+    }
+
+    fn new_arc_temp(&mut self, ty: TyKind) -> LocalId {
+        let tmp = self.new_temp(ty.clone());
+        if !self.loop_stack.is_empty() && self.is_arc_pointer_ty(&ty) {
+            self.pre_released_loop_temps.insert(tmp);
+            let rel_dummy = self.new_temp(TyKind::Int64);
+            self.emit(MirStmt::Assign(
+                rel_dummy,
+                MirRValue::RuntimeCall {
+                    func: "talqor_arc_release".to_string(),
+                    args: vec![MirOperand::ConstInt(ty.tag()), MirOperand::Local(tmp)],
+                    arg_types: vec![TyKind::Int64, TyKind::Int64],
+                    ret_ty: TyKind::Void,
+                },
+            ));
+        }
+        tmp
     }
 
     fn new_block(&mut self) -> BlockId {
@@ -10434,7 +12565,37 @@ mod tests {
     fn list_literal_preallocates_capacity_in_mir() {
         let mir = source_to_mir("let xs = [1, 2, 3];");
         let main = main_function(&mir);
-        let has_prealloc = main.blocks.iter().any(|block| {
+        let has_typed_prealloc = main.blocks.iter().any(|block| {
+            block.stmts.iter().any(|stmt| {
+                matches!(
+                    stmt,
+                    MirStmt::Assign(
+                        _,
+                        MirRValue::RuntimeCall {
+                            func,
+                            args,
+                            arg_types,
+                            ..
+                        }
+                    ) if func == "talqor_typed_list_with_capacity"
+                        && args.as_slice()
+                            == [
+                                MirOperand::ConstInt(crate::runtime::TAG_INT),
+                                MirOperand::ConstInt(3),
+                            ]
+                        && arg_types.as_slice() == [TyKind::Int64, TyKind::Int64]
+                )
+            })
+        });
+
+        assert!(
+            has_typed_prealloc,
+            "typed list[int] literal did not lower to talqor_typed_list_with_capacity"
+        );
+
+        let dyn_mir = source_to_mir(r#"let dyn_xs = [1, "two", true];"#);
+        let dyn_main = main_function(&dyn_mir);
+        let has_dyn_prealloc = dyn_main.blocks.iter().any(|block| {
             block.stmts.iter().any(|stmt| {
                 matches!(
                     stmt,
@@ -10454,8 +12615,8 @@ mod tests {
         });
 
         assert!(
-            has_prealloc,
-            "list literal did not lower to list_with_capacity"
+            has_dyn_prealloc,
+            "heterogeneous list[any] literal did not lower to talqor_list_with_capacity"
         );
     }
 
@@ -10804,13 +12965,15 @@ mod tests {
         let main = main_function(&mir);
         let calls = collect_runtime_calls(main);
 
-        assert!(calls.contains(&"talqor_list_with_capacity"));
-        assert!(calls.contains(&"talqor_list_push"));
-        assert!(calls.contains(&"talqor_list_push_f64"));
-        assert!(calls.contains(&"talqor_raise"));
+        assert!(calls.contains(&"talqor_typed_list_fill_i64"));
+        assert!(calls.contains(&"talqor_typed_list_fill_f64"));
+        assert!(!calls.contains(&"talqor_list_push"));
+        assert!(!calls.contains(&"talqor_typed_list_push_i64"));
+        assert!(!calls.contains(&"talqor_typed_list_push_f64"));
+        assert!(calls.contains(&"talqor_negative_repeat_error"));
 
-        // `make_val()` and `make_count()` must each appear strictly once in MIR
-        // (evaluated in the preheader block, never inside the fill loop body).
+        // `make_val()` and `make_count()` must each appear strictly once in MIR,
+        // evaluated in value-first, count-second order with zero MIR fill loop.
         let direct_calls: Vec<&str> = main
             .blocks
             .iter()
@@ -10821,15 +12984,9 @@ mod tests {
             })
             .collect();
         assert_eq!(
-            direct_calls.iter().filter(|&&f| f == "make_val").count(),
-            1,
-            "ListFill value expression must be evaluated once: {:?}",
-            direct_calls
-        );
-        assert_eq!(
-            direct_calls.iter().filter(|&&f| f == "make_count").count(),
-            1,
-            "ListFill count expression must be evaluated once: {:?}",
+            direct_calls,
+            vec!["make_val", "make_count"],
+            "ListFill must evaluate value first and count second, once each: {:?}",
             direct_calls
         );
 
@@ -10868,14 +13025,14 @@ mod tests {
         "#;
         let mir = source_to_mir(src);
         let main = main_function(&mir);
-        assert!(collect_runtime_calls(main).contains(&"talqor_raise"));
+        assert!(collect_runtime_calls(main).contains(&"talqor_negative_repeat_error"));
         let make_filled = mir
             .functions
             .iter()
             .find(|f| f.name == "make_filled")
             .expect("missing make_filled");
         assert_eq!(make_filled.sig.return_ty, TyKind::list_of(TyKind::Int64));
-        assert!(collect_runtime_calls(make_filled).contains(&"talqor_raise"));
+        assert!(collect_runtime_calls(make_filled).contains(&"talqor_negative_repeat_error"));
 
         for func in &mir.functions {
             let mid = crate::mir::mid::MidFunction::from_mir(func)
@@ -10890,8 +13047,8 @@ mod tests {
             let opt_mir = optimize_src(src, level);
             let opt_main = main_function(&opt_mir);
             assert!(
-                collect_runtime_calls(opt_main).contains(&"talqor_raise"),
-                "[1; -2] inside try at {} must fold to talqor_raise",
+                collect_runtime_calls(opt_main).contains(&"talqor_negative_repeat_error"),
+                "[1; -2] inside try at {} must fold to talqor_negative_repeat_error",
                 level.as_str()
             );
         }
@@ -11352,9 +13509,12 @@ mod tests {
 
         let main = main_function(&mir);
         let main_calls = collect_runtime_calls(main);
-        assert!(main_calls.contains(&"talqor_list_push_f64"));
-        assert!(main_calls.contains(&"talqor_list_set_f64"));
-        assert!(main_calls.contains(&"talqor_list_get_data_f64"));
+        assert!(main_calls.contains(&"talqor_typed_list_with_capacity"));
+        assert!(main_calls.contains(&"talqor_typed_list_push_f64"));
+        assert!(main_calls.contains(&"talqor_typed_list_fill_f64"));
+        assert!(main_calls.contains(&"talqor_intrinsic_typed_list_store_f64"));
+        assert!(main_calls.contains(&"talqor_intrinsic_typed_list_load_f64"));
+        assert!(main_calls.contains(&"talqor_typed_list_push_ptr"));
         assert!(main_calls.contains(&"talqor_write_float"));
         assert!(main_calls.contains(&"talqor_write_obj"));
         assert!(
@@ -12367,11 +14527,13 @@ mod tests {
             let mut measured = None;
             for _attempt in 0..3 {
                 let mut jit = crate::codegen::JitCompiler::new().expect("JitCompiler::new failed");
+                let _guard = crate::runtime::runtime_counter_test_lock();
                 crate::runtime::runtime_counters_set_enabled(true);
                 let before = crate::runtime::runtime_counters_snapshot();
                 let res = jit.compile_and_run(&loop_mir);
                 let after = crate::runtime::runtime_counters_snapshot();
                 crate::runtime::runtime_counters_set_enabled(false);
+                drop(_guard);
                 res.unwrap_or_else(|e| {
                     panic!(
                         "JIT execution ({}) failed with runtime error: {}",
@@ -12416,6 +14578,1122 @@ mod tests {
                 releases_delta,
                 retains_delta + deallocs_delta,
                 "unbalanced ARC retains vs releases reading s.tag in loop at {} (allocs={}, deallocs={}, retains={}, releases={})",
+                level.as_str(),
+                allocs_delta,
+                deallocs_delta,
+                retains_delta,
+                releases_delta
+            );
+        }
+    }
+
+    #[test]
+    fn milestone_2b_mir_lowering_signatures_typed_intrinsics_bulk_fill_len_and_coercions() {
+        let src = r#"
+            struct Pair {
+                a: int = 0
+                b: int = 0
+                fn _init(a: int, b: int) {
+                    self.a = a
+                    self.b = b
+                }
+            }
+
+            class Entry {
+                id: int = 0
+                fn _init(id: int) {
+                    self.id = id
+                }
+            }
+
+            fn known_len(xs: list[int]) -> int {
+                return len(xs)
+            }
+
+            fn narrowed_nullable_len(opt_xs: list[int]?) -> int {
+                if opt_xs != none {
+                    return len(opt_xs)
+                }
+                return 0
+            }
+
+            fn inspect_lowering(any_val: Extended.Any) -> int {
+                let ints = [1, 2]
+                ints[0] = 9
+                append(ints, 3)
+
+                let flts = [1.5; 3]
+                flts[1] = 4.25
+                append(flts, 8.0)
+
+                let flags = [true, false]
+                flags[1] = true
+
+                let entries = [Entry(1)]
+                entries[0] = Entry(2)
+                append(entries, Entry(3))
+
+                let pairs = [Pair(1, 2); 2]
+                pairs[0].a += 5
+
+                let dyn_fill: Dataset.list = [any_val; 2]
+                let widened: Dataset.list = ints
+                let narrowed: list[int] = (list[int])(widened)
+                let from_any: list[int] = (list[int])(any_val)
+
+                let pick_b = 0
+                if flags[0] {
+                    pick_b = 1
+                }
+                return narrowed[0] + entries[0].id + pairs[0].a + pick_b + len(dyn_fill) + len(from_any) + int(flts[1])
+            }
+        "#;
+
+        let mir = source_to_mir(src);
+
+        let known_len_fn = mir
+            .functions
+            .iter()
+            .find(|f| f.name == "known_len")
+            .expect("missing known_len");
+        let known_len_calls = collect_runtime_calls(known_len_fn);
+        assert!(
+            known_len_calls.contains(&"talqor_list_len")
+                && !known_len_calls.contains(&"talqor_intrinsic_list_len_known"),
+            "unoptimized base MIR must emit talqor_list_len before shape recognition: {:?}",
+            known_len_calls
+        );
+        for opt_level in [OptLevel::O1, OptLevel::O2] {
+            let opt_mir = optimize_src(src, opt_level);
+            let opt_known_len_fn = opt_mir
+                .functions
+                .iter()
+                .find(|f| f.name == "known_len")
+                .expect("missing optimized known_len");
+            let opt_known_len_calls = collect_runtime_calls(opt_known_len_fn);
+            assert!(
+                opt_known_len_calls.contains(&"talqor_intrinsic_list_len_known"),
+                "len(xs: list[int]) must specialize to ListLenKnown at {}: {:?}",
+                opt_level.as_str(),
+                opt_known_len_calls
+            );
+        }
+
+        let narrowed_len_fn = mir
+            .functions
+            .iter()
+            .find(|f| f.name == "narrowed_nullable_len")
+            .expect("missing narrowed_nullable_len");
+        let narrowed_len_calls = collect_runtime_calls(narrowed_len_fn);
+        assert!(
+            narrowed_len_calls.contains(&"talqor_list_len")
+                && !narrowed_len_calls.contains(&"talqor_intrinsic_list_len_known"),
+            "len(opt_xs) on flow-narrowed list[int]? must keep talqor_list_len for shape verification: {:?}",
+            narrowed_len_calls
+        );
+
+        let inspect_fn = mir
+            .functions
+            .iter()
+            .find(|f| f.name == "inspect_lowering")
+            .expect("missing inspect_lowering");
+        let calls = collect_runtime_calls(inspect_fn);
+
+        for expected in [
+            "talqor_typed_list_with_capacity",
+            "talqor_typed_list_push_i64",
+            "talqor_typed_list_push_f64",
+            "talqor_typed_list_push_ptr",
+            "talqor_typed_list_fill_f64",
+            "talqor_list_fill_dynamic",
+            "talqor_intrinsic_typed_list_load_i64",
+            "talqor_intrinsic_typed_list_load_f64",
+            "talqor_intrinsic_typed_list_load_ptr",
+            "talqor_intrinsic_typed_list_store_i64",
+            "talqor_intrinsic_typed_list_store_f64",
+            "talqor_intrinsic_typed_list_store_ptr",
+            "talqor_list_clone_to_dynamic",
+            "talqor_list_clone_to_typed",
+            "talqor_list_cast_from_tagged",
+        ] {
+            assert!(
+                calls.contains(&expected),
+                "missing expected Milestone 2B call `{}` in {:?}",
+                expected,
+                calls
+            );
+        }
+
+        // Verify all TypedListStore* intrinsics assign to a `TyKind::Void` destination local
+        // and that fresh `Entry(...)` stores/pushes elide retain (`retain_new == 0`).
+        let mut saw_elided_store_ptr = false;
+        let mut saw_elided_push_ptr = false;
+        for block in &inspect_fn.blocks {
+            for stmt in &block.stmts {
+                if let MirStmt::Assign(
+                    dst,
+                    MirRValue::RuntimeCall {
+                        func,
+                        args,
+                        ret_ty,
+                        ..
+                    },
+                ) = stmt
+                {
+                    if matches!(
+                        func.as_str(),
+                        "talqor_intrinsic_typed_list_store_i64"
+                            | "talqor_intrinsic_typed_list_store_f64"
+                            | "talqor_intrinsic_typed_list_store_ptr"
+                    ) {
+                        assert_eq!(*ret_ty, TyKind::Void);
+                        assert_eq!(
+                            inspect_fn.locals[*dst as usize].ty,
+                            TyKind::Void,
+                            "{} destination local must have TyKind::Void",
+                            func
+                        );
+                    }
+                    if func == "talqor_intrinsic_typed_list_store_ptr"
+                        && args.get(4) == Some(&MirOperand::ConstInt(0))
+                    {
+                        saw_elided_store_ptr = true;
+                    }
+                    if func == "talqor_typed_list_push_ptr"
+                        && args.get(3) == Some(&MirOperand::ConstInt(0))
+                    {
+                        saw_elided_push_ptr = true;
+                    }
+                }
+            }
+        }
+        assert!(
+            saw_elided_store_ptr,
+            "expected move-elided TypedListStorePtr (retain_new = 0)"
+        );
+        assert!(
+            saw_elided_push_ptr,
+            "expected move-elided talqor_typed_list_push_ptr (retain_new = 0)"
+        );
+
+        for func in &mir.functions {
+            let mid = crate::mir::mid::MidFunction::from_mir(func)
+                .unwrap_or_else(|e| panic!("MidFunction::from_mir failed on {}: {}", func.name, e));
+            let low = crate::mir::low::LowFunction::from_mid(&mid)
+                .unwrap_or_else(|e| panic!("LowFunction::from_mid failed on {}: {}", func.name, e));
+            low.verify()
+                .unwrap_or_else(|e| panic!("LowFunction::verify failed on {}: {}", func.name, e));
+        }
+
+        for level in [OptLevel::O0, OptLevel::O1, OptLevel::O2] {
+            let _ = optimize_src(src, level);
+        }
+    }
+
+    #[test]
+    fn milestone_2b_typed_lists_scalars_classes_structs_nested_neg_index_and_oob_defaults() {
+        let src = r#"
+            struct Vec2 {
+                x: int = 0
+                y: int = 0
+                fn _init(x: int, y: int) {
+                    self.x = x
+                    self.y = y
+                }
+                fn translate(dx: int, dy: int) {
+                    self.x += dx
+                    self.y += dy
+                }
+                fn sum() -> int {
+                    return self.x + self.y
+                }
+            }
+
+            struct LabeledVec {
+                tag: str
+                pos: Vec2
+                fn _init(tag: str, pos: Vec2) {
+                    self.tag = tag
+                    self.pos = pos
+                }
+            }
+
+            class Item {
+                code: int = 0
+                name: str = ""
+                fn _init(code: int, name: str) {
+                    self.code = code
+                    self.name = name
+                }
+            }
+
+            fn run_typed_array_suite() -> int {
+                // 1. list[int]: positive/negative indexing, append, OOB soft default & no-op OOB store
+                let xs = [10, 20, 30]
+                xs[1] += 5
+                append(xs, 40)
+                if len(xs) != 4 || xs[0] != 10 || xs[1] != 25 || xs[-1] != 40 || xs[-3] != 25 {
+                    raise "list[int] basic/negative read failed"
+                }
+                xs[-2] = 99
+                xs[50] = 777
+                xs[-50] = 888
+                if xs[2] != 99 || xs[50] != 0 || xs[-50] != 0 || len(xs) != 4 {
+                    raise "list[int] negative store or OOB soft default failed"
+                }
+
+                // 2. list[float]: mixed int/float elements, negative wrap, OOB soft 0.0
+                let fs: list[float] = [1, 2.5, -3.25]
+                fs[0] = 4
+                append(fs, 6)
+                fs[-2] = 7.5
+                if fs[0] != 4.0 || fs[2] != 7.5 || fs[-1] != 6.0 || fs[99] != 0.0 || fs[-99] != 0.0 {
+                    raise "list[float] operations or OOB 0.0 default failed"
+                }
+
+                // 3. list[bool]: 0/1 normalization, negative wrap, OOB soft false
+                let bs = [true, false, true]
+                bs[1] = true
+                bs[-1] = false
+                append(bs, true)
+                if !bs[0] || !bs[1] || bs[2] || !bs[-1] || bs[42] || bs[-42] {
+                    raise "list[bool] operations or OOB false default failed"
+                }
+
+                // 4. list[Class] & list[Class?]: ARC retain/release, self-assign, OOB drop, OOB none
+                let items = [Item(1, "a"), Item(2, "b")]
+                append(items, Item(3, "c"))
+                items[0] = items[0]
+                items[-2] = Item(22, "bb_" + str(2))
+                // OOB store of a fresh unmoved ARC temp must safely drop the temp without mutating `items`
+                items[88] = Item(999, "oob_" + str(999))
+                if len(items) != 3 || items[0].code != 1 || items[1].code != 22 || items[1].name != "bb_2" || items[-1].code != 3 {
+                    raise "list[Class] operations failed"
+                }
+
+                let opt_items: list[Item?] = [Item(5, "x"), none, Item(6, "y")]
+                if opt_items[1] != none || opt_items[77] != none || opt_items[-77] != none {
+                    raise "list[Class?] none or OOB soft default failed"
+                }
+                opt_items[-2] = Item(7, "z_" + str(7))
+                opt_items[0] = none
+                append(opt_items, none)
+                let mid_item = opt_items[1]
+                let mid_code = 0
+                if mid_item != none {
+                    mid_code = mid_item.code
+                }
+                if opt_items[0] != none || mid_code != 7 || opt_items[-1] != none || len(opt_items) != 4 {
+                    raise "list[Class?] updates failed"
+                }
+
+                // 5. list[Struct]: independent boxed value copies + write-back on element field/method mutation
+                let pts = [
+                    LabeledVec("p_" + str(1), Vec2(1, 2)),
+                    LabeledVec("p_" + str(2), Vec2(3, 4))
+                ]
+                let copy_p0 = pts[0]
+                copy_p0.pos.x = 500
+                if pts[0].pos.x != 1 {
+                    raise "list[Struct] read failed value isolation"
+                }
+                pts[0].pos.x += 10
+                pts[-1].pos.translate(5, 6)
+                pts[0].tag = "updated_" + str(11)
+                if pts[0].pos.x != 11 || pts[0].tag != "updated_11" || pts[1].pos.x != 8 || pts[1].pos.y != 10 {
+                    raise "list[Struct] in-place write-back failed"
+                }
+
+                // 6. list[list[int]]: nested typed 2D arrays & OOB null-list soft read
+                let mat: list[list[int]] = [[1, 2], [3, 4]]
+                append(mat, [5, 6])
+                mat[1][0] += 10
+                mat[-1][-1] = 60
+                if mat[1][0] != 13 || mat[2][1] != 60 || mat[99][0] != 0 {
+                    raise "list[list[int]] nested indexing or OOB soft read failed"
+                }
+
+                return xs[2] + items[1].code + mid_code + pts[0].pos.sum() + pts[1].pos.sum() + mat[1][0] + mat[2][1]
+            }
+
+            let res = run_typed_array_suite()
+            // 99 + 22 + 7 + (11+2) + (8+10) + 13 + 60 = 232
+            if res != 232 {
+                raise "expected 232, got " + str(res)
+            }
+        "#;
+
+        for level in [OptLevel::O0, OptLevel::O1, OptLevel::O2] {
+            run_mir_via_jit(source_to_mir(src), level);
+        }
+    }
+
+    #[test]
+    fn milestone_2b_bulk_fill_and_boundary_cloning_isolation_between_typed_and_dynamic_lists() {
+        let src = r#"
+            struct Vec2 {
+                x: int = 0
+                y: int = 0
+                fn _init(x: int, y: int) {
+                    self.x = x
+                    self.y = y
+                }
+            }
+
+            class BoxedCounter {
+                n: int = 0
+                fn _init(n: int) {
+                    self.n = n
+                }
+            }
+
+            class Bag {
+                raw: Dataset.list
+                nums: list[int]
+                fn _init(raw: Dataset.list, nums: list[int]) {
+                    self.raw = raw
+                    self.nums = nums
+                }
+            }
+
+            fn accept_dynamic(xs: Dataset.list) -> Dataset.list {
+                xs[0] = "mutated_in_dynamic"
+                append(xs, true)
+                return xs
+            }
+
+            fn accept_typed(xs: list[int]) -> int {
+                xs[0] = 888
+                return xs[0] + xs[1] + xs[2]
+            }
+
+            fn cast_any_to_ints(v: Extended.Any) -> list[int] {
+                return (list[int])(v)
+            }
+
+            fn test_fills_and_boundaries() -> int {
+                // 1. O(n) bulk [val; n]: scalars, ARC pointers, structs, n == 0, and n < 0 in try
+                let zeros = [7; 5]
+                let halves = [0.5; 4]
+                let flags = [true; 3]
+                if len(zeros) != 5 || zeros[4] != 7 || len(halves) != 4 || halves[3] != 0.5 || !flags[2] {
+                    raise "scalar [val; n] bulk fill failed"
+                }
+
+                // Class reference fill shares the same reference across slots (reference semantics)
+                let shared_boxes = [BoxedCounter(10); 4]
+                shared_boxes[0].n = 42
+                if len(shared_boxes) != 4 || shared_boxes[3].n != 42 {
+                    raise "[Class; n] reference fill semantics failed"
+                }
+
+                // Value struct fill allocates independent copies per slot (value semantics)
+                let grid = [Vec2(3, 4); 4]
+                grid[0].x = 99
+                if grid[0].x != 99 || grid[1].x != 3 || grid[3].x != 3 || grid[3].y != 4 {
+                    raise "[Struct; n] value independence failed"
+                }
+
+                // Zero-length fill with fresh ARC temp must not leak or fail
+                let empty_boxes = [BoxedCounter(5); 0]
+                if len(empty_boxes) != 0 {
+                    raise "zero-count [Class; 0] expected len 0"
+                }
+
+                // Negative fill count with fresh ARC temp inside try must clean up temp and raise
+                let caught_neg = 0
+                let neg_n = -3
+                try {
+                    let bad_fill = [BoxedCounter(77); neg_n]
+                    caught_neg = len(bad_fill) + 100
+                } except (str e) {
+                    if e == "list repeat count cannot be negative" {
+                        caught_neg = 1
+                    }
+                }
+                if caught_neg != 1 {
+                    raise "negative [Class; n] failed to raise expected error"
+                }
+
+                // 2. list[T] -> Dataset.list boundary cloning isolation
+                let src_ints = [10, 20, 30]
+                let dyn_clone: Dataset.list = src_ints
+                dyn_clone[0] = "heterogeneous_" + str(1)
+                append(dyn_clone, false)
+                src_ints[1] = 200
+                if len(src_ints) != 3 || src_ints[0] != 10 || src_ints[1] != 200 || (int)(dyn_clone[1]) != 20 || len(dyn_clone) != 4 {
+                    raise "list[int] -> Dataset.list let-coercion failed isolation"
+                }
+
+                // Passing list[int] to fn(Dataset.list) clones at call boundary without mutating caller's list[int]
+                let after_dyn_fn = accept_dynamic(src_ints)
+                if src_ints[0] != 10 || len(src_ints) != 3 || len(after_dyn_fn) != 4 {
+                    raise "fn(Dataset.list) call-arg coercion failed isolation"
+                }
+
+                // 3. Dataset.list -> list[T] & any -> list[T] narrowing clone isolation + numeric int->float promotion
+                let raw_nums: Dataset.list = [4, 5, 6]
+                let typed_copy = (list[int])(raw_nums)
+                typed_copy[0] = 400
+                raw_nums[2] = "diverged"
+                if (int)(raw_nums[0]) != 4 || typed_copy[0] != 400 || typed_copy[2] != 6 {
+                    raise "Dataset.list -> list[int] narrowing failed isolation"
+                }
+
+                let raw_for_fn: Dataset.list = [1, 2, 3]
+                let fn_sum = accept_typed((list[int])(raw_for_fn))
+                if fn_sum != 893 || (int)(raw_for_fn[0]) != 1 {
+                    raise "narrowed call arg isolation failed"
+                }
+
+                let mixed_nums: Dataset.list = [1, 2.5, 3]
+                let flt_copy = (list[float])(mixed_nums)
+                if flt_copy[0] != 1.0 || flt_copy[1] != 2.5 || flt_copy[2] != 3.0 {
+                    raise "Dataset.list -> list[float] int promotion failed"
+                }
+
+                let any_carrier: Extended.Any = [7, 8, 9]
+                let from_any = cast_any_to_ints(any_carrier)
+                from_any[0] = 70
+                let from_any_again = cast_any_to_ints(any_carrier)
+                if from_any[0] != 70 || from_any_again[0] != 7 {
+                    raise "any -> list[int] cast failed clone isolation"
+                }
+
+                // Field boundary coercion on class constructor
+                let bag = Bag(src_ints, (list[int])([11, 22]))
+                append(bag.raw, "extra")
+                if len(src_ints) != 3 || len(bag.raw) != 4 || bag.nums[1] != 22 {
+                    raise "class field Dataset.list coercion failed isolation"
+                }
+
+                // 4. Runtime type error on incompatible narrowing casts inside try
+                let caught_casts = 0
+                try {
+                    let bad_dyn: Dataset.list = [1, "not_an_int", 3]
+                    let nope = (list[int])(bad_dyn)
+                    caught_casts += len(nope) + 100
+                } except (str err1) {
+                    caught_casts += 1
+                }
+                try {
+                    let non_list_any: Extended.Any = 12345
+                    let nope2 = cast_any_to_ints(non_list_any)
+                    caught_casts += len(nope2) + 100
+                } except (str err2) {
+                    caught_casts += 10
+                }
+                if caught_casts != 11 {
+                    raise "incompatible list narrowing casts failed to raise inside try: " + str(caught_casts)
+                }
+
+                return shared_boxes[3].n + grid[0].x + src_ints[1] + typed_copy[0] + from_any[0] + bag.nums[1] + caught_casts
+            }
+
+            let total = test_fills_and_boundaries()
+            // 42 + 99 + 200 + 400 + 70 + 22 + 11 = 844
+            if total != 844 {
+                raise "expected 844, got " + str(total)
+            }
+        "#;
+
+        for level in [OptLevel::O0, OptLevel::O1, OptLevel::O2] {
+            run_mir_via_jit(source_to_mir(src), level);
+        }
+    }
+
+    #[test]
+    fn milestone_2b_loop_typed_list_arc_conservation_across_literals_fills_stores_and_clones() {
+        // Note: uses heap-allocated `str(n)` (no immortal string literals inside
+        // `run_milestone_2b_arc_conservation`) so every allocation starts at `ref_count = 1`
+        // with 0 initial retains, enabling exact `deallocs == allocs` and
+        // `releases == retains + deallocs` verification across O0, O1, and O2.
+        let src = r#"
+            struct TagVec {
+                x: int
+                label: str
+                fn _init(x: int, label: str) {
+                    self.x = x
+                    self.label = label
+                }
+            }
+
+            class Node {
+                val: int
+                label: str
+                fn _init(val: int, label: str) {
+                    self.val = val
+                    self.label = label
+                }
+            }
+
+            fn run_milestone_2b_arc_conservation() -> int {
+                let acc = 0
+                for i in 0..40 {
+                    let ints = [i, i + 1, i + 2]
+                    let filled_ints = [i + 3; 4]
+                    let nodes = [Node(i, str(1000 + i)), Node(i + 1, str(2000 + i))]
+                    nodes[0] = Node(i + 2, str(3000 + i))
+                    nodes[99] = Node(i + 9, str(4000 + i))
+                    append(nodes, Node(i + 3, str(5000 + i)))
+
+                    let filled_nodes = [Node(i, str(6000 + i)); 3]
+                    let zero_strs = [str(7000 + i); 0]
+                    let vecs = [TagVec(i, str(8000 + i)); 2]
+                    vecs[0].x += 5
+
+                    let dyn_ints: Dataset.list = ints
+                    let roundtrip: list[int] = (list[int])(dyn_ints)
+
+                    acc += roundtrip[0] + filled_ints[3] + nodes[0].val + len(filled_nodes[2].label) + len(zero_strs) + vecs[0].x + len(vecs[1].label)
+                }
+                return acc
+            }
+
+            let out = run_milestone_2b_arc_conservation()
+            // Per iteration i:
+            // roundtrip[0]=i, filled_ints[3]=i+3, nodes[0].val=i+2, len("60.."(4))=4,
+            // len(zero_strs)=0, vecs[0].x=i+5, len("80.."(4))=4
+            // => 4*i + 18; sum_{i=0..39}(4*i + 18) = 4*(39*40/2) + 40*18 = 3120 + 720 = 3840
+            if out != 3840 {
+                raise str(out)
+            }
+        "#;
+
+        for level in [OptLevel::O0, OptLevel::O1, OptLevel::O2] {
+            let mut mir = source_to_mir(src);
+            optimize_module(&mut mir, OptimizeOptions::new(level))
+                .unwrap_or_else(|e| panic!("optimize_module ({}) failed: {}", level.as_str(), e));
+            for func in &mir.functions {
+                let mid = crate::mir::mid::MidFunction::from_mir(func).unwrap_or_else(|e| {
+                    panic!(
+                        "MidFunction::from_mir ({}) failed on {}: {}",
+                        level.as_str(),
+                        func.name,
+                        e
+                    )
+                });
+                let low = crate::mir::low::LowFunction::from_mid(&mid).unwrap_or_else(|e| {
+                    panic!(
+                        "LowFunction::from_mid ({}) failed on {}: {}",
+                        level.as_str(),
+                        func.name,
+                        e
+                    )
+                });
+                low.verify().unwrap_or_else(|e| {
+                    panic!(
+                        "LowFunction::verify ({}) failed on {}: {}",
+                        level.as_str(),
+                        func.name,
+                        e
+                    )
+                });
+            }
+
+            let mut measured = None;
+            for _attempt in 0..3 {
+                let mut jit = crate::codegen::JitCompiler::new().expect("JitCompiler::new failed");
+                let _guard = crate::runtime::runtime_counter_test_lock();
+                crate::runtime::runtime_counters_set_enabled(true);
+                let before = crate::runtime::runtime_counters_snapshot();
+                let res = jit.compile_and_run(&mir);
+                let after = crate::runtime::runtime_counters_snapshot();
+                crate::runtime::runtime_counters_set_enabled(false);
+                drop(_guard);
+                res.unwrap_or_else(|e| {
+                    panic!(
+                        "JIT execution ({}) failed with runtime error: {}",
+                        level.as_str(),
+                        e
+                    )
+                });
+                if after.arc_retain_calls >= before.arc_retain_calls
+                    && after.arc_release_calls >= before.arc_release_calls
+                    && after.arc_deallocations >= before.arc_deallocations
+                    && after.allocation_count >= before.allocation_count
+                {
+                    measured = Some((
+                        after.allocation_count - before.allocation_count,
+                        after.arc_deallocations - before.arc_deallocations,
+                        after.arc_retain_calls - before.arc_retain_calls,
+                        after.arc_release_calls - before.arc_release_calls,
+                    ));
+                    break;
+                }
+            }
+
+            let (allocs_delta, deallocs_delta, retains_delta, releases_delta) =
+                measured.expect("failed to capture monotonic RuntimeCounters delta");
+            assert!(
+                allocs_delta >= 40,
+                "expected loop heap allocations at {}, got {}",
+                level.as_str(),
+                allocs_delta
+            );
+            assert_eq!(
+                deallocs_delta,
+                allocs_delta,
+                "Milestone 2B leaked or double-deallocated heap objects at {} (allocs={}, deallocs={}, retains={}, releases={})",
+                level.as_str(),
+                allocs_delta,
+                deallocs_delta,
+                retains_delta,
+                releases_delta
+            );
+            // Note: Cranelift JIT inlines `[ptr + 0] += 1` retains for `TAG_OBJECT`/`TAG_LIST`
+            // in `TypedListLoadPtr`/`ObjLoadPtr` fast paths without incrementing the C
+            // `ARC_RETAIN_CALLS` counter, whereas releases go through `talqor_arc_release`.
+            assert!(
+                releases_delta >= retains_delta + deallocs_delta,
+                "Milestone 2B ARC conservation failed at {} (allocs={}, deallocs={}, retains={}, releases={})",
+                level.as_str(),
+                allocs_delta,
+                deallocs_delta,
+                retains_delta,
+                releases_delta
+            );
+        }
+    }
+
+    #[test]
+    fn milestone_2b_conformance_review_regressions() {
+        // Uses heap-allocated `str(n)` (no immortal string literals) so every heap
+        // allocation starts at `ref_count = 1`, enabling exact `deallocs == allocs`
+        // verification across O0, O1, and O2 for all review reproductions.
+        let src = r#"
+            class Node {
+                val: int
+                label: str
+                fn _init(val: int, label: str) {
+                    self.val = val
+                    self.label = label
+                }
+            }
+
+            class Small {
+                a: int
+                fn _init(a: int) {
+                    self.a = a
+                }
+            }
+
+            class Large {
+                a: int
+                b: int
+                c: int
+                label: str
+                fn _init(a: int, b: int, c: int, label: str) {
+                    self.a = a
+                    self.b = b
+                    self.c = c
+                    self.label = label
+                }
+            }
+
+            class AnyHolder {
+                slot: Extended.Any
+                fn _init(slot: Extended.Any) {
+                    self.slot = slot
+                }
+            }
+
+            fn boom_double_free() -> int {
+                let sum = 0
+                for outer in 0..4 {
+                    for x in [10, 20, 30] {
+                        sum += x
+                    }
+                    for n in [Node(outer + 1, str(100 + outer)), Node(outer + 2, str(200 + outer))] {
+                        sum += n.val
+                    }
+                    try {
+                        for n2 in [Node(5, str(300 + outer)), Node(6, str(400 + outer))] {
+                            sum += n2.val
+                            raise str(999)
+                        }
+                    } except (str e) {
+                        sum += 1
+                    }
+                }
+                return sum
+            }
+
+            fn erase_via_param_and_mutate(a: Extended.Any) -> int {
+                append(a, str(500))
+                let as_dyn = (Dataset.list)(a)
+                return len(as_dyn)
+            }
+
+            fn erase_via_return(xs: list[int]) -> Extended.Any {
+                return xs
+            }
+
+            fn check_any_and_container_isolation() -> int {
+                let xs: list[int] = [10, 20]
+                let erased_any: Extended.Any = xs
+                append(erased_any, str(400))
+                if len(xs) != 2 || xs[0] != 10 || xs[1] != 20 || len(erased_any) != 3 {
+                    raise str(1001)
+                }
+
+                let plen = erase_via_param_and_mutate(xs)
+                if plen != 3 || len(xs) != 2 || xs[0] != 10 || xs[1] != 20 {
+                    raise str(1002)
+                }
+
+                let ret_any: Extended.Any = erase_via_return(xs)
+                append(ret_any, str(501))
+                if len(xs) != 2 || len(ret_any) != 3 {
+                    raise str(1003)
+                }
+
+                let cast_any: Extended.Any = (Extended.Any)(xs)
+                append(cast_any, str(502))
+                if len(xs) != 2 || len(cast_any) != 3 {
+                    raise str(1004)
+                }
+
+                let holder = AnyHolder(xs)
+                append(holder.slot, str(503))
+                holder.slot = xs
+                append(holder.slot, str(504))
+                let holder_dyn = (Dataset.list)(holder.slot)
+                if len(xs) != 2 || len(holder_dyn) != 3 {
+                    raise str(1005)
+                }
+
+                let dyn_outer: Dataset.list = [xs, 99]
+                append(dyn_outer[0], str(601))
+                let dyn_filled: Dataset.list = [xs; 2]
+                append(dyn_filled[0], str(604))
+                dyn_outer[1] = xs
+                append(dyn_outer[1], str(605))
+
+                let tup = (xs, 1)
+                append(tup[0], str(602))
+
+                let dct = {str(1): xs}
+                append(dct[str(1)], str(603))
+                dct[str(2)] = xs
+                append(dct[str(2)], str(606))
+
+                if len(xs) != 2 || xs[0] != 10 || xs[1] != 20 {
+                    raise str(1006)
+                }
+                return xs[0] + xs[1] + plen
+            }
+
+            fn invoke_erased_cb(cb: Extended.Function, xs: list[int]) -> int {
+                return cb(xs)
+            }
+
+            fn invoke_erased_cb_any(cb: Extended.Function, arg: Extended.Any) -> int {
+                return cb(arg)
+            }
+
+            fn check_closure_isolation_and_defense() -> int {
+                let xs: list[int] = [11, 22]
+
+                let raw_mut_cb: Extended.Function = fn (raw: Dataset.list) -> int {
+                    raw[0] = str(700)
+                    append(raw, str(701))
+                    return len(raw)
+                }
+                let r1 = invoke_erased_cb(raw_mut_cb, xs)
+                if r1 != 3 || len(xs) != 2 || xs[0] != 11 || xs[1] != 22 {
+                    raise str(2001)
+                }
+
+                let typed_mut_cb: Extended.Function = fn (ys: list[int]) -> int {
+                    ys[0] = 999
+                    append(ys, 33)
+                    return ys[0] + len(ys)
+                }
+                let r2 = invoke_erased_cb(typed_mut_cb, xs)
+                if r2 != 1002 || len(xs) != 2 || xs[0] != 11 || xs[1] != 22 {
+                    raise str(2002)
+                }
+
+                let f = fn (ys: list[int]) -> int {
+                    return ys[0] + ys[1]
+                }
+                if false {
+                    f = fn (raw: Dataset.list) -> int {
+                        raw[0] = str(800)
+                        return 0
+                    }
+                }
+                let r3 = f(xs)
+                if r3 != 33 || len(xs) != 2 || xs[0] != 11 || xs[1] != 22 {
+                    raise str(2003)
+                }
+
+                let g = fn (ys: list[int]) -> int {
+                    return ys[0]
+                }
+                let take_alt = 1
+                if take_alt == 1 {
+                    g = fn (raw: Dataset.list) -> int {
+                        raw[0] = str(801)
+                        append(raw, str(802))
+                        return len(raw)
+                    }
+                }
+                let r4 = g(xs)
+                if r4 != 3 || len(xs) != 2 || xs[0] != 11 || xs[1] != 22 {
+                    raise str(2004)
+                }
+
+                let node_cb: Extended.Function = fn (ns: list[Node]) -> int {
+                    return len(ns)
+                }
+                let caught_cb_bad = 0
+                try {
+                    let _ = invoke_erased_cb_any(node_cb, 1094795585)
+                    caught_cb_bad = 100
+                } except (str e1) {
+                    caught_cb_bad += 1
+                }
+                try {
+                    let _ = invoke_erased_cb_any(node_cb, 0)
+                    caught_cb_bad = 200
+                } except (str e2) {
+                    caught_cb_bad += 10
+                }
+                if caught_cb_bad != 11 {
+                    raise str(2005)
+                }
+
+                return r1 + r2 + r3 + r4 + caught_cb_bad
+            }
+
+            fn narrow(x: Extended.Any) -> list[int] {
+                return (list[int])(x)
+            }
+
+            fn cast_cb_to_typed(cb: Extended.Function) -> list[int] {
+                return (list[int])(cb())
+            }
+
+            fn cast_cb_to_dyn(cb: Extended.Function) -> Dataset.list {
+                return (Dataset.list)(cb())
+            }
+
+            fn check_narrow_and_nested_and_cb_return() -> int {
+                let caught = 0
+                try {
+                    let nope1 = narrow(1094795585)
+                    caught = len(nope1) + 999
+                } except (str e1) {
+                    caught += 1
+                }
+                try {
+                    let nope2 = narrow(0)
+                    caught = len(nope2) + 999
+                } except (str e2) {
+                    caught += 10
+                }
+
+                let ok_any: Extended.Any = [42, 43]
+                let ok_ints = narrow(ok_any)
+                if len(ok_ints) != 2 || ok_ints[0] != 42 || ok_ints[1] != 43 {
+                    raise str(3001)
+                }
+
+                let bad_cls_dyn: Dataset.list = [Small(7)]
+                try {
+                    let fake_large = (list[Large])(bad_cls_dyn)
+                    caught = len(fake_large[0].label) + 999
+                } except (str e3) {
+                    caught += 100
+                }
+
+                let null_cls_dyn: Dataset.list = [none]
+                try {
+                    let bad_non_null = (list[Large])(null_cls_dyn)
+                    caught = len(bad_non_null) + 999
+                } except (str e4) {
+                    caught += 1000
+                }
+                let ok_opt_large = (list[Large?])(null_cls_dyn)
+                if len(ok_opt_large) != 1 || ok_opt_large[0] != none {
+                    raise str(3002)
+                }
+
+                let raw_row0: Dataset.list = [Node(10, str(910)), Node(20, str(920))]
+                let raw_2d: Dataset.list = [raw_row0, [Node(30, str(930))]]
+                let typed_2d: list[list[Node]] = (list[list[Node]])(raw_2d)
+                raw_row0[0] = str(999)
+                if typed_2d[0][0].val != 10 || typed_2d[0][1].val != 20 || typed_2d[1][0].val != 30 {
+                    raise str(3003)
+                }
+
+                let bad_row: Dataset.list = [Small(1)]
+                let bad_2d: Dataset.list = [[Node(1, str(901))], bad_row]
+                try {
+                    let nope_2d = (list[list[Node]])(bad_2d)
+                    caught = len(nope_2d) + 999
+                } except (str e5) {
+                    caught += 10000
+                }
+
+                let mk_ints: Extended.Function = () => [100, 200, 300]
+                let cb_typed = cast_cb_to_typed(mk_ints)
+                let cb_dyn = cast_cb_to_dyn(mk_ints)
+                if len(cb_typed) != 3 || cb_typed[1] != 200 || len(cb_dyn) != 3 || (int)(cb_dyn[2]) != 300 {
+                    raise str(3004)
+                }
+
+                let mk_bad: Extended.Function = () => 1094795585
+                try {
+                    let nope_cb = cast_cb_to_typed(mk_bad)
+                    caught = len(nope_cb) + 999
+                } except (str e6) {
+                    caught += 100000
+                }
+
+                if caught != 111111 {
+                    raise str(caught)
+                }
+                return ok_ints[0] + typed_2d[0][1].val + cb_typed[1] + (int)(cb_dyn[2]) + caught
+            }
+
+            fn sum_var(...args: list[int]) -> int {
+                let total = 0
+                for v in args {
+                    total += v
+                }
+                return total + len(args)
+            }
+
+            fn raise_count() -> int {
+                raise str(777)
+                return 3
+            }
+
+            fn check_variadic_and_fill_throw() -> int {
+                let v0 = sum_var()
+                let v1 = sum_var(5)
+                let v3 = sum_var(10, 20, 30)
+                if v0 != 0 || v1 != 6 || v3 != 63 {
+                    raise str(4001)
+                }
+
+                let caught_fill = 0
+                try {
+                    let doomed = [Node(1, str(701)); raise_count()]
+                    caught_fill = len(doomed) + 100
+                } except (str e) {
+                    if e == str(777) {
+                        caught_fill = 1
+                    }
+                }
+                if caught_fill != 1 {
+                    raise str(4002)
+                }
+                return v0 + v1 + v3 + caught_fill
+            }
+
+            fn run_conformance_regressions() -> int {
+                let s1 = boom_double_free()
+                let s2 = check_any_and_container_isolation()
+                let s3 = check_closure_isolation_and_defense()
+                let s4 = check_narrow_and_nested_and_cb_return()
+                let s5 = check_variadic_and_fill_throw()
+                return s1 + s2 + s3 + s4 + s5
+            }
+
+            let out = run_conformance_regressions()
+            if out != 113116 {
+                raise str(out)
+            }
+        "#;
+
+        for level in [OptLevel::O0, OptLevel::O1, OptLevel::O2] {
+            let mut mir = source_to_mir(src);
+            optimize_module(&mut mir, OptimizeOptions::new(level))
+                .unwrap_or_else(|e| panic!("optimize_module ({}) failed: {}", level.as_str(), e));
+            for func in &mir.functions {
+                let mid = crate::mir::mid::MidFunction::from_mir(func).unwrap_or_else(|e| {
+                    panic!(
+                        "MidFunction::from_mir ({}) failed on {}: {}",
+                        level.as_str(),
+                        func.name,
+                        e
+                    )
+                });
+                let low = crate::mir::low::LowFunction::from_mid(&mid).unwrap_or_else(|e| {
+                    panic!(
+                        "LowFunction::from_mid ({}) failed on {}: {}",
+                        level.as_str(),
+                        func.name,
+                        e
+                    )
+                });
+                low.verify().unwrap_or_else(|e| {
+                    panic!(
+                        "LowFunction::verify ({}) failed on {}: {}",
+                        level.as_str(),
+                        func.name,
+                        e
+                    )
+                });
+            }
+
+            let mut measured = None;
+            for _attempt in 0..3 {
+                let mut jit = crate::codegen::JitCompiler::new().expect("JitCompiler::new failed");
+                let _guard = crate::runtime::runtime_counter_test_lock();
+                crate::runtime::runtime_counters_set_enabled(true);
+                let before = crate::runtime::runtime_counters_snapshot();
+                let res = jit.compile_and_run(&mir);
+                let after = crate::runtime::runtime_counters_snapshot();
+                crate::runtime::runtime_counters_set_enabled(false);
+                drop(_guard);
+                res.unwrap_or_else(|e| {
+                    panic!(
+                        "JIT execution ({}) failed with runtime error: {}",
+                        level.as_str(),
+                        e
+                    )
+                });
+                if after.arc_retain_calls >= before.arc_retain_calls
+                    && after.arc_release_calls >= before.arc_release_calls
+                    && after.arc_deallocations >= before.arc_deallocations
+                    && after.allocation_count >= before.allocation_count
+                {
+                    measured = Some((
+                        after.allocation_count - before.allocation_count,
+                        after.arc_deallocations - before.arc_deallocations,
+                        after.arc_retain_calls - before.arc_retain_calls,
+                        after.arc_release_calls - before.arc_release_calls,
+                    ));
+                    break;
+                }
+            }
+
+            let (allocs_delta, deallocs_delta, retains_delta, releases_delta) =
+                measured.expect("failed to capture monotonic RuntimeCounters delta");
+            assert!(
+                allocs_delta >= 20,
+                "expected heap allocations during conformance regression suite at {}, got {}",
+                level.as_str(),
+                allocs_delta
+            );
+            assert_eq!(
+                deallocs_delta,
+                allocs_delta,
+                "Milestone 2B conformance regressions leaked or double-deallocated heap objects at {} (allocs={}, deallocs={}, retains={}, releases={})",
+                level.as_str(),
+                allocs_delta,
+                deallocs_delta,
+                retains_delta,
+                releases_delta
+            );
+            assert!(
+                releases_delta >= retains_delta + deallocs_delta,
+                "Milestone 2B conformance regressions ARC conservation failed at {} (allocs={}, deallocs={}, retains={}, releases={})",
                 level.as_str(),
                 allocs_delta,
                 deallocs_delta,

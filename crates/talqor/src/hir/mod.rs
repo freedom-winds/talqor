@@ -1934,4 +1934,833 @@ mod tests {
             "item.translate(1, 2)"
         );
     }
+
+    #[test]
+    fn tensor_module_add_parameter_guards_mutated_list_type_with_exact_span() {
+        let ok_hir = source_to_hir(
+            r#"
+            let p = tensor_parameter(tensor_zeros([2, 2]))
+            let mod_untyped: Extended.Module = tensor_module_new()
+            let raw_list: list = []
+            let tensor_list: list[tensor] = []
+            tensor_module_add_parameter(mod_untyped, p)
+            tensor_module_add_parameter(raw_list, p)
+            tensor_module_add_parameter(tensor_list, p)
+            let params = tensor_module_parameters(tensor_list)
+            print(len(params))
+            "#,
+        );
+        let add_calls = ok_hir
+            .main_body
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s,
+                    HirStmt::Expr(HirExpr::RuntimeIntrinsic { func, .. })
+                        if func == "talqor_tensor_module_add_parameter"
+                )
+            })
+            .count();
+        assert_eq!(add_calls, 3);
+
+        for (decl, expected_got) in [
+            ("let xs: list[int] = [1, 2]\n", "list[int]"),
+            ("let xs: list[float] = [1.0, 2.0]\n", "list[float]"),
+            ("let xs: list[str] = [\"a\"]\n", "list[str]"),
+        ] {
+            let src = format!(
+                "let t = tensor_zeros([2])\n{}tensor_module_add_parameter(xs, t)\n",
+                decl
+            );
+            let err = expect_hir_err(&src);
+            assert_eq!(
+                err.diagnostics.len(),
+                1,
+                "expected single diagnostic for {}, got {:?}",
+                expected_got,
+                err.diagnostics
+            );
+            let d = &err.diagnostics[0];
+            assert!(
+                d.message.contains("tensor_module_add_parameter")
+                    && d.message.contains("module list or list[tensor]")
+                    && d.message.contains(expected_got),
+                "unexpected diagnostic message for {}: {}",
+                expected_got,
+                d.message
+            );
+            assert_eq!(&src[d.span.start as usize..d.span.end as usize], "xs");
+        }
+    }
+
+    #[test]
+    fn list_boundary_coercions_and_mixed_nested_list_literals_insert_bitcast() {
+        let hir = source_to_hir(
+            r#"
+            let typed_xs: list[int] = [1, 2, 3]
+            let raw: list = typed_xs
+            raw = typed_xs
+            let typed: list[int] = raw
+            let mixed_nested = [[1, 2], ["a", "b"]]
+            let opt_typed: list[int]? = typed_xs
+            let opt_raw: list? = opt_typed
+            let opt_back: list[int]? = opt_raw
+            let bag = {"k": [1, 2]}
+            let from_any: list[int] = bag["k"]
+            let opt_from_any: list[int]? = bag["k"]
+            "#,
+        );
+
+        let list_int = TyKind::list_of(TyKind::Int64);
+        let list_any = TyKind::untyped_list();
+        let opt_list_int = TyKind::nullable(list_int.clone());
+        let opt_list_any = TyKind::nullable(list_any.clone());
+
+        assert!(
+            hir.main_body.iter().any(|s| matches!(
+                s,
+                HirStmt::Let {
+                    name,
+                    ty,
+                    init: HirExpr::BitCast { expr, ty: cast_ty }
+                } if name == "raw"
+                    && *ty == list_any
+                    && *cast_ty == list_any
+                    && matches!(
+                        expr.as_ref(),
+                        HirExpr::Var { name: src_name, ty: src_ty }
+                            if src_name == "typed_xs" && *src_ty == list_int
+                    )
+            )),
+            "expected BitCast on `let raw: list = typed_xs` in {:?}",
+            hir.main_body
+        );
+
+        assert!(
+            hir.main_body.iter().any(|s| matches!(
+                s,
+                HirStmt::Assign {
+                    name,
+                    value: HirExpr::BitCast { expr, ty: cast_ty }
+                } if name == "raw"
+                    && *cast_ty == list_any
+                    && matches!(
+                        expr.as_ref(),
+                        HirExpr::Var { name: src_name, ty: src_ty }
+                            if src_name == "typed_xs" && *src_ty == list_int
+                    )
+            )),
+            "expected BitCast on `raw = typed_xs` in {:?}",
+            hir.main_body
+        );
+
+        assert!(
+            hir.main_body.iter().any(|s| matches!(
+                s,
+                HirStmt::Let {
+                    name,
+                    ty,
+                    init: HirExpr::BitCast { expr, ty: cast_ty }
+                } if name == "typed"
+                    && *ty == list_int
+                    && *cast_ty == list_int
+                    && matches!(
+                        expr.as_ref(),
+                        HirExpr::Var { name: src_name, ty: src_ty }
+                            if src_name == "raw" && *src_ty == list_any
+                    )
+            )),
+            "expected BitCast on `let typed: list[int] = raw` in {:?}",
+            hir.main_body
+        );
+
+        let mixed_init = hir
+            .main_body
+            .iter()
+            .find_map(|s| match s {
+                HirStmt::Let { name, ty, init } if name == "mixed_nested" => Some((ty, init)),
+                _ => None,
+            })
+            .expect("missing mixed_nested binding");
+        assert_eq!(*mixed_init.0, TyKind::list_of(list_any.clone()));
+        match mixed_init.1 {
+            HirExpr::ListLit { elements, elem_ty } => {
+                assert_eq!(*elem_ty, list_any);
+                assert_eq!(elements.len(), 2);
+                assert!(matches!(
+                    &elements[0],
+                    HirExpr::BitCast { expr, ty }
+                        if *ty == list_any
+                            && matches!(expr.as_ref(), HirExpr::ListLit { elem_ty: TyKind::Int64, .. })
+                ));
+                assert!(matches!(
+                    &elements[1],
+                    HirExpr::BitCast { expr, ty }
+                        if *ty == list_any
+                            && matches!(expr.as_ref(), HirExpr::ListLit { elem_ty: TyKind::String, .. })
+                ));
+            }
+            other => panic!("expected ListLit for mixed_nested, got {:?}", other),
+        }
+
+        assert!(hir.main_body.iter().any(|s| matches!(
+            s,
+            HirStmt::Let {
+                name,
+                ty,
+                init: HirExpr::BitCast { expr, ty: cast_ty }
+            } if name == "opt_raw"
+                && *ty == opt_list_any
+                && *cast_ty == opt_list_any
+                && matches!(expr.as_ref(), HirExpr::Var { name: n, .. } if n == "opt_typed")
+        )));
+        assert!(hir.main_body.iter().any(|s| matches!(
+            s,
+            HirStmt::Let {
+                name,
+                ty,
+                init: HirExpr::BitCast { expr, ty: cast_ty }
+            } if name == "opt_back"
+                && *ty == opt_list_int
+                && *cast_ty == opt_list_int
+                && matches!(expr.as_ref(), HirExpr::Var { name: n, .. } if n == "opt_raw")
+        )));
+        assert!(hir.main_body.iter().any(|s| matches!(
+            s,
+            HirStmt::Let {
+                name,
+                init: HirExpr::BitCast { expr, ty: cast_ty },
+                ..
+            } if name == "from_any"
+                && *cast_ty == list_int
+                && matches!(expr.as_ref(), HirExpr::IndexGet { .. })
+        )));
+        assert!(hir.main_body.iter().any(|s| matches!(
+            s,
+            HirStmt::Let {
+                name,
+                init: HirExpr::BitCast { expr, ty: cast_ty },
+                ..
+            } if name == "opt_from_any"
+                && *cast_ty == opt_list_int
+                && matches!(expr.as_ref(), HirExpr::IndexGet { .. })
+        )));
+    }
+
+    #[test]
+    fn unannotated_function_method_and_closure_returns_rewrite_empty_and_raw_lists() {
+        let hir = source_to_hir(
+            r#"
+            class Picker {
+                fn pick_ints(flag: bool) {
+                    if flag {
+                        return []
+                    }
+                    return [1, 2]
+                }
+            }
+
+            fn choose_ints(flag: bool) {
+                if flag {
+                    return []
+                }
+                return [1, 2]
+            }
+
+            fn choose_with_raw(flag: bool, raw_xs: list) {
+                if flag {
+                    return raw_xs
+                }
+                return [1, 2]
+            }
+
+            fn choose_nullable_ints(mode: int) {
+                if mode == 0 {
+                    return none
+                }
+                if mode == 1 {
+                    return []
+                }
+                return [1, 2]
+            }
+
+            let closure_empty = fn (flag: bool) {
+                if flag {
+                    return []
+                }
+                return [1, 2]
+            }
+
+            let closure_raw = fn (flag: bool, raw_xs: list) {
+                if flag {
+                    return raw_xs
+                }
+                return [1, 2]
+            }
+
+            let called_closure = closure_empty(true)
+            "#,
+        );
+
+        let list_int = TyKind::list_of(TyKind::Int64);
+
+        for fn_name in ["choose_ints", "Picker_pick_ints"] {
+            let func = hir
+                .functions
+                .iter()
+                .find(|f| f.name == fn_name)
+                .unwrap_or_else(|| panic!("missing function '{}'", fn_name));
+            assert_eq!(func.return_ty, list_int);
+            match func.body.first() {
+                Some(HirStmt::If { then_body, .. }) => assert!(
+                    matches!(
+                        then_body.as_slice(),
+                        [HirStmt::Return(Some(HirExpr::ListLit {
+                            elements,
+                            elem_ty: TyKind::Int64
+                        }))] if elements.is_empty()
+                    ),
+                    "expected empty `[]` return in '{}' to rewrite elem_ty to Int64, got {:?}",
+                    fn_name,
+                    then_body
+                ),
+                other => panic!("expected If in '{}', got {:?}", fn_name, other),
+            }
+        }
+
+        let choose_raw = hir
+            .functions
+            .iter()
+            .find(|f| f.name == "choose_with_raw")
+            .expect("missing choose_with_raw");
+        assert_eq!(choose_raw.return_ty, list_int);
+        match choose_raw.body.first() {
+            Some(HirStmt::If { then_body, .. }) => assert!(
+                matches!(
+                    then_body.as_slice(),
+                    [HirStmt::Return(Some(HirExpr::BitCast { expr, ty }))]
+                        if *ty == list_int
+                            && matches!(expr.as_ref(), HirExpr::Var { name, .. } if name == "raw_xs")
+                ),
+                "expected `return raw_xs` in choose_with_raw to carry BitCast -> list[int], got {:?}",
+                then_body
+            ),
+            other => panic!("expected If in choose_with_raw, got {:?}", other),
+        }
+
+        let choose_nullable = hir
+            .functions
+            .iter()
+            .find(|f| f.name == "choose_nullable_ints")
+            .expect("missing choose_nullable_ints");
+        assert_eq!(
+            choose_nullable.return_ty,
+            TyKind::nullable(list_int.clone())
+        );
+        match choose_nullable.body.get(1) {
+            Some(HirStmt::If { then_body, .. }) => assert!(
+                matches!(
+                    then_body.as_slice(),
+                    [HirStmt::Return(Some(HirExpr::ListLit {
+                        elements,
+                        elem_ty: TyKind::Int64
+                    }))] if elements.is_empty()
+                ),
+                "expected empty `[]` return in nullable list[int]? fn to rewrite elem_ty to Int64, got {:?}",
+                then_body
+            ),
+            other => panic!("expected second If in choose_nullable_ints, got {:?}", other),
+        }
+
+        let closure_empty_name = hir
+            .main_body
+            .iter()
+            .find_map(|s| match s {
+                HirStmt::Let {
+                    name,
+                    init: HirExpr::ClosureCreate { func_name, .. },
+                    ..
+                } if name == "closure_empty" => Some(func_name.clone()),
+                _ => None,
+            })
+            .expect("missing closure_empty ClosureCreate");
+        let closure_empty_fn = hir
+            .functions
+            .iter()
+            .find(|f| f.name == closure_empty_name)
+            .expect("missing synthesized closure_empty function");
+        assert_eq!(closure_empty_fn.return_ty, list_int);
+        match closure_empty_fn.body.first() {
+            Some(HirStmt::If { then_body, .. }) => assert!(
+                matches!(
+                    then_body.as_slice(),
+                    [HirStmt::Return(Some(HirExpr::ListLit {
+                        elements,
+                        elem_ty: TyKind::Int64
+                    }))] if elements.is_empty()
+                ),
+                "expected empty `[]` return in closure_empty to rewrite elem_ty to Int64, got {:?}",
+                then_body
+            ),
+            other => panic!("expected If in closure_empty, got {:?}", other),
+        }
+
+        let closure_raw_name = hir
+            .main_body
+            .iter()
+            .find_map(|s| match s {
+                HirStmt::Let {
+                    name,
+                    init: HirExpr::ClosureCreate { func_name, .. },
+                    ..
+                } if name == "closure_raw" => Some(func_name.clone()),
+                _ => None,
+            })
+            .expect("missing closure_raw ClosureCreate");
+        let closure_raw_fn = hir
+            .functions
+            .iter()
+            .find(|f| f.name == closure_raw_name)
+            .expect("missing synthesized closure_raw function");
+        assert_eq!(closure_raw_fn.return_ty, list_int);
+        match closure_raw_fn.body.first() {
+            Some(HirStmt::If { then_body, .. }) => assert!(
+                matches!(
+                    then_body.as_slice(),
+                    [HirStmt::Return(Some(HirExpr::BitCast { expr, ty }))]
+                        if *ty == list_int
+                            && matches!(expr.as_ref(), HirExpr::Var { name, .. } if name == "raw_xs")
+                ),
+                "expected `return raw_xs` in closure_raw to carry BitCast -> list[int], got {:?}",
+                then_body
+            ),
+            other => panic!("expected If in closure_raw, got {:?}", other),
+        }
+
+        assert!(hir.main_body.iter().any(|s| matches!(
+            s,
+            HirStmt::Let { name, ty, .. } if name == "called_closure" && *ty == list_int
+        )));
+    }
+
+    #[test]
+    fn conditional_and_loop_closure_reassignment_intersects_closure_signature() {
+        let hir = source_to_hir(
+            r#"
+            let cb = fn () {
+                return ["a"]
+            }
+            if false {
+                cb = fn () {
+                    return [1]
+                }
+            }
+            let after_if = cb()
+
+            let same_cb = fn (x: int) {
+                return ["a"]
+            }
+            if false {
+                same_cb = fn (y: int) {
+                    return ["b"]
+                }
+            }
+            let kept_same = same_cb(1)
+
+            let param_cb = fn (xs: list[int]) -> int {
+                return len(xs)
+            }
+            if false {
+                param_cb = fn (xs: list) -> int {
+                    append(xs, "boom")
+                    return len(xs)
+                }
+            }
+            let typed_ints: list[int] = [1, 2]
+            let param_erased_res = param_cb(typed_ints)
+
+            let loop_cb = fn () {
+                return ["a"]
+            }
+            let k = 0
+            while k < 2 {
+                let in_loop = loop_cb()
+                loop_cb = fn () {
+                    return [1]
+                }
+                k += 1
+            }
+            "#,
+        );
+
+        let list_str = TyKind::list_of(TyKind::String);
+        let list_any = TyKind::untyped_list();
+
+        // `cb` return type differs across branches (`list[str]` vs `list[int]`), so `closure_ret_ty`
+        // must intersect to `None` (`TyKind::Int64` erased return), never stale `list[int]`.
+        assert!(
+            hir.main_body.iter().any(|s| matches!(
+                s,
+                HirStmt::Let {
+                    name,
+                    ty: TyKind::Int64,
+                    init: HirExpr::ClosureCall {
+                        ret_ty: TyKind::Int64,
+                        ..
+                    }
+                } if name == "after_if"
+            )),
+            "expected `after_if` to lower with erased Int64 ClosureCall return, got {:?}",
+            hir.main_body
+        );
+
+        // `same_cb` has identical `([int]) -> list[str]` signature on both paths, so `list[str]` is kept.
+        assert!(
+            hir.main_body.iter().any(|s| matches!(
+                s,
+                HirStmt::Let {
+                    name,
+                    ty,
+                    init: HirExpr::ClosureCall { ret_ty, .. }
+                } if name == "kept_same" && *ty == list_str && *ret_ty == list_str
+            )),
+            "expected `kept_same` to retain list[str] return type, got {:?}",
+            hir.main_body
+        );
+
+        // `param_cb` diverges in parameter type (`list[int]` vs `list`) while preserving `int` return,
+        // so calling `param_cb(typed_ints)` must isolate `typed_ints` via `BitCast -> list`.
+        assert!(
+            hir.main_body.iter().any(|s| matches!(
+                s,
+                HirStmt::Let {
+                    name,
+                    ty: TyKind::Int64,
+                    init: HirExpr::ClosureCall {
+                        args,
+                        ret_ty: TyKind::Int64,
+                        ..
+                    }
+                } if name == "param_erased_res"
+                    && matches!(
+                        args.as_slice(),
+                        [HirExpr::BitCast { expr, ty }]
+                            if *ty == list_any
+                                && matches!(expr.as_ref(), HirExpr::Var { name: vn, .. } if vn == "typed_ints")
+                    )
+            )),
+            "expected `param_cb(typed_ints)` to wrap argument in BitCast -> list, got {:?}",
+            hir.main_body
+        );
+
+        // Inside `while`, `in_loop = loop_cb()` precedes `loop_cb = fn () { return [1] }` lexically
+        // but executes after it on iteration 2; back-edge convergence must also erase `ret_ty` to Int64.
+        let while_body = hir
+            .main_body
+            .iter()
+            .find_map(|s| match s {
+                HirStmt::While { body, .. } => Some(body),
+                _ => None,
+            })
+            .expect("missing While in main_body");
+        assert!(
+            while_body.iter().any(|s| matches!(
+                s,
+                HirStmt::Let {
+                    name,
+                    ty: TyKind::Int64,
+                    init: HirExpr::ClosureCall {
+                        ret_ty: TyKind::Int64,
+                        ..
+                    }
+                } if name == "in_loop"
+            )),
+            "expected `in_loop` inside while body to lower with erased Int64 return, got {:?}",
+            while_body
+        );
+    }
+
+    #[test]
+    fn closure_parameter_coercion_validation_and_erased_list_isolation_work() {
+        let hir = source_to_hir(
+            r#"
+            let raw_list: list = [10, 20]
+            let f = fn (xs: list[int]) -> int {
+                return xs[0]
+            }
+            let local_res = f(raw_list)
+
+            let captured_caller = fn () -> int {
+                return f(raw_list)
+            }
+            let cap_res = captured_caller()
+
+            let inline_res = (fn (xs: list[int]) -> int {
+                return xs[0]
+            })(raw_list)
+
+            fn invoke_erased(cb: Extended.Function, typed_ints: list[int]) -> int {
+                return cb(typed_ints)
+            }
+            "#,
+        );
+
+        let list_int = TyKind::list_of(TyKind::Int64);
+        let list_any = TyKind::untyped_list();
+
+        for var_name in ["local_res", "inline_res"] {
+            assert!(
+                hir.main_body.iter().any(|s| matches!(
+                    s,
+                    HirStmt::Let {
+                        name,
+                        ty: TyKind::Int64,
+                        init: HirExpr::ClosureCall {
+                            args,
+                            ret_ty: TyKind::Int64,
+                            ..
+                        }
+                    } if name == var_name
+                        && matches!(
+                            args.as_slice(),
+                            [HirExpr::BitCast { expr, ty }]
+                                if *ty == list_int
+                                    && matches!(expr.as_ref(), HirExpr::Var { name: vn, .. } if vn == "raw_list")
+                        )
+                )),
+                "expected '{}' ClosureCall to coerce raw_list via BitCast -> list[int], got {:?}",
+                var_name,
+                hir.main_body
+            );
+        }
+
+        let captured_caller_fn = hir
+            .functions
+            .iter()
+            .find(|func| {
+                func.is_closure_body && func.captures.iter().any(|(n, _)| n == "f")
+            })
+            .expect("missing captured_caller closure body");
+        assert!(
+            matches!(
+                captured_caller_fn.body.as_slice(),
+                [HirStmt::Return(Some(HirExpr::ClosureCall {
+                    args,
+                    ret_ty: TyKind::Int64,
+                    ..
+                }))] if matches!(
+                    args.as_slice(),
+                    [HirExpr::BitCast { expr, ty }]
+                        if *ty == list_int && matches!(expr.as_ref(), HirExpr::CaptureGet { .. })
+                )
+            ),
+            "expected captured closure call to coerce raw_list via BitCast -> list[int], got {:?}",
+            captured_caller_fn.body
+        );
+
+        let erased_fn = hir
+            .functions
+            .iter()
+            .find(|func| func.name == "invoke_erased")
+            .expect("missing invoke_erased");
+        assert!(
+            matches!(
+                erased_fn.body.as_slice(),
+                [HirStmt::Return(Some(HirExpr::ClosureCall {
+                    args,
+                    ret_ty: TyKind::Int64,
+                    ..
+                }))] if matches!(
+                    args.as_slice(),
+                    [HirExpr::BitCast { expr, ty }]
+                        if *ty == list_any
+                            && matches!(expr.as_ref(), HirExpr::Var { name, .. } if name == "typed_ints")
+                )
+            ),
+            "expected erased `cb: Extended.Function` call to wrap typed_ints in BitCast -> list, got {:?}",
+            erased_fn.body
+        );
+
+        let bad_ty_src = "let f = fn (xs: list[int]) -> int { return xs[0] }\nf(\"bad\")\n";
+        let bad_ty_err = expect_hir_err(bad_ty_src);
+        assert_eq!(bad_ty_err.diagnostics.len(), 1);
+        let d_ty = &bad_ty_err.diagnostics[0];
+        assert!(
+            d_ty.message.contains("expected 'list[int]', found 'str'"),
+            "unexpected closure arg type error: {}",
+            d_ty.message
+        );
+        assert_eq!(
+            &bad_ty_src[d_ty.span.start as usize..d_ty.span.end as usize],
+            "\"bad\""
+        );
+
+        let bad_arity_src = "let f = fn (xs: list[int]) -> int { return xs[0] }\nf()\n";
+        let bad_arity_err = expect_hir_err(bad_arity_src);
+        assert_eq!(bad_arity_err.diagnostics.len(), 1);
+        let d_arity = &bad_arity_err.diagnostics[0];
+        assert!(
+            d_arity.message.contains("'f' expects 1 argument(s), found 0"),
+            "unexpected closure arity error: {}",
+            d_arity.message
+        );
+        assert_eq!(
+            &bad_arity_src[d_arity.span.start as usize..d_arity.span.end as usize],
+            "f()"
+        );
+
+        let bad_inline_src = "(fn (xs: list[int]) -> int { return xs[0] })(\"bad\")\n";
+        let bad_inline_err = expect_hir_err(bad_inline_src);
+        assert_eq!(bad_inline_err.diagnostics.len(), 1);
+        assert!(bad_inline_err.diagnostics[0]
+            .message
+            .contains("expected 'list[int]', found 'str'"));
+    }
+
+    #[test]
+    fn variadic_functions_pack_trailing_args_into_list_lit() {
+        let hir = source_to_hir(
+            r#"
+            fn sum_all(...nums: list[int]) -> int {
+                let total = 0
+                for n in nums {
+                    total += n
+                }
+                return total
+            }
+
+            fn tag_vals(prefix: str, ...vals: list[float]) -> str {
+                return prefix
+            }
+
+            fn bag(...args: list) -> int {
+                return len(args)
+            }
+
+            let s0 = sum_all()
+            let s1 = sum_all(42)
+            let s3 = sum_all(1, 2, 3)
+
+            let t0 = tag_vals("empty")
+            let t2 = tag_vals("pair", 1, 2.5)
+
+            let typed_xs: list[int] = [7, 8]
+            let b0 = bag()
+            let b_typed = bag(typed_xs)
+            "#,
+        );
+
+        let list_any = TyKind::untyped_list();
+
+        for (binding_name, expected_len) in [("s0", 0usize), ("s1", 1usize), ("s3", 3usize)] {
+            let init = hir
+                .main_body
+                .iter()
+                .find_map(|s| match s {
+                    HirStmt::Let { name, init, .. } if name == binding_name => Some(init),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing Let '{}'", binding_name));
+            match init {
+                HirExpr::Call { func, args, ty } => {
+                    assert_eq!(func, "sum_all");
+                    assert_eq!(*ty, TyKind::Int64);
+                    assert_eq!(args.len(), 1, "variadic call must pack into 1 list param");
+                    match &args[0] {
+                        HirExpr::ListLit { elements, elem_ty } => {
+                            assert_eq!(*elem_ty, TyKind::Int64);
+                            assert_eq!(elements.len(), expected_len);
+                        }
+                        other => panic!("expected packed ListLit for '{}', got {:?}", binding_name, other),
+                    }
+                }
+                other => panic!("expected Call for '{}', got {:?}", binding_name, other),
+            }
+        }
+
+        for (binding_name, expected_prefix, expected_len) in [
+            ("t0", "empty", 0usize),
+            ("t2", "pair", 2usize),
+        ] {
+            let init = hir
+                .main_body
+                .iter()
+                .find_map(|s| match s {
+                    HirStmt::Let { name, init, .. } if name == binding_name => Some(init),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing Let '{}'", binding_name));
+            match init {
+                HirExpr::Call { func, args, .. } => {
+                    assert_eq!(func, "tag_vals");
+                    assert_eq!(args.len(), 2);
+                    assert!(
+                        matches!(&args[0], HirExpr::StringLit(s) if s == expected_prefix),
+                        "expected StringLit('{}'), got {:?}",
+                        expected_prefix,
+                        args[0]
+                    );
+                    match &args[1] {
+                        HirExpr::ListLit { elements, elem_ty } => {
+                            assert_eq!(*elem_ty, TyKind::Float64);
+                            assert_eq!(elements.len(), expected_len);
+                        }
+                        other => panic!("expected packed float ListLit, got {:?}", other),
+                    }
+                }
+                other => panic!("expected Call for '{}', got {:?}", binding_name, other),
+            }
+        }
+
+        let b_typed_init = hir
+            .main_body
+            .iter()
+            .find_map(|s| match s {
+                HirStmt::Let { name, init, .. } if name == "b_typed" => Some(init),
+                _ => None,
+            })
+            .expect("missing b_typed");
+        match b_typed_init {
+            HirExpr::Call { func, args, .. } => {
+                assert_eq!(func, "bag");
+                assert_eq!(args.len(), 1);
+                assert!(
+                    matches!(
+                        &args[0],
+                        HirExpr::ListLit {
+                            elements,
+                            elem_ty: TyKind::Any
+                        } if matches!(
+                            elements.as_slice(),
+                            [HirExpr::BitCast { expr, ty }]
+                                if *ty == list_any
+                                    && matches!(expr.as_ref(), HirExpr::Var { name, .. } if name == "typed_xs")
+                        )
+                    ),
+                    "expected bag(typed_xs) to isolate typed_xs in BitCast -> list inside ListLit(Any), got {:?}",
+                    args[0]
+                );
+            }
+            other => panic!("expected Call for b_typed, got {:?}", other),
+        }
+
+        let too_few_src =
+            "fn tag_vals(prefix: str, ...vals: list[int]) -> str { return prefix }\ntag_vals()\n";
+        let too_few_err = expect_hir_err(too_few_src);
+        assert!(too_few_err
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("'tag_vals' expects at least 1 argument(s), found 0")));
+
+        let bad_vararg_src =
+            "fn sum_all(...nums: list[int]) -> int { return len(nums) }\nsum_all(1, \"bad\")\n";
+        let bad_vararg_err = expect_hir_err(bad_vararg_src);
+        assert_eq!(bad_vararg_err.diagnostics.len(), 1);
+        let dv = &bad_vararg_err.diagnostics[0];
+        assert!(dv.message.contains("expected 'int', found 'str'"));
+        assert_eq!(
+            &bad_vararg_src[dv.span.start as usize..dv.span.end as usize],
+            "\"bad\""
+        );
+    }
 }

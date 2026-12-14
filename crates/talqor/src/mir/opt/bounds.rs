@@ -295,6 +295,17 @@ fn is_non_vector_reallocating_runtime_call(callee: &str) -> bool {
             | "talqor_list_push_f64"
             | "talqor_list_set"
             | "talqor_list_set_f64"
+            | "talqor_typed_list_push_i64"
+            | "talqor_typed_list_push_f64"
+            | "talqor_typed_list_push_ptr"
+            | "talqor_list_clone_to_typed"
+            | "talqor_list_cast_from_tagged"
+            | "talqor_intrinsic_typed_list_store_i64"
+            | "talqor_intrinsic_typed_list_store_f64"
+            | "talqor_intrinsic_typed_list_store_ptr"
+            | "talqor_intrinsic_mem_store_i64"
+            | "talqor_intrinsic_mem_store_f64"
+            | "talqor_intrinsic_obj_store_ptr"
             | "talqor_intrinsic_list_push_reserved"
             | "talqor_intrinsic_buffer_i64_push_unchecked"
             | "talqor_intrinsic_buffer_f64_push_unchecked"
@@ -804,6 +815,13 @@ fn is_fresh_container_constructor(callee: &str) -> bool {
         "talqor_list_new"
             | "talqor_list_with_capacity"
             | "talqor_list_slice"
+            | "talqor_typed_list_with_capacity"
+            | "talqor_typed_list_fill_i64"
+            | "talqor_typed_list_fill_f64"
+            | "talqor_list_fill_dynamic"
+            | "talqor_list_clone_to_dynamic"
+            | "talqor_list_clone_to_typed"
+            | "talqor_list_cast_from_tagged"
             | "talqor_vec_new"
             | "talqor_vec_with_capacity"
             | "talqor_vec_from_list"
@@ -1052,7 +1070,11 @@ fn is_length_preserving_container_call(
     aliases: &BTreeSet<LocalId>,
 ) -> bool {
     match callee {
-        "talqor_list_set" | "talqor_list_set_f64" => {
+        "talqor_list_set"
+        | "talqor_list_set_f64"
+        | "talqor_intrinsic_typed_list_store_i64"
+        | "talqor_intrinsic_typed_list_store_f64"
+        | "talqor_intrinsic_typed_list_store_ptr" => {
             args.first()
                 .is_some_and(|arg| operand_references_any(arg, aliases))
                 && !operands_reference_any(args.get(1..).unwrap_or(&[]), aliases)
@@ -1073,7 +1095,12 @@ fn is_length_preserving_container_call(
         | "talqor_list_get_data"
         | "talqor_list_get_data_f64"
         | "talqor_intrinsic_list_get_data_fused_i64"
+        | "talqor_intrinsic_typed_list_load_i64"
+        | "talqor_intrinsic_typed_list_load_f64"
+        | "talqor_intrinsic_typed_list_load_ptr"
         | "talqor_list_slice"
+        | "talqor_list_clone_to_dynamic"
+        | "talqor_list_clone_to_typed"
         | "talqor_iter_from_list"
         | "talqor_arc_retain" => true,
         _ => false,
@@ -1099,6 +1126,12 @@ fn loop_contains_impure_or_container_mutating_call(
                         "talqor_vec_set"
                             | "talqor_list_set"
                             | "talqor_list_set_f64"
+                            | "talqor_intrinsic_typed_list_store_i64"
+                            | "talqor_intrinsic_typed_list_store_f64"
+                            | "talqor_intrinsic_typed_list_store_ptr"
+                            | "talqor_intrinsic_mem_store_i64"
+                            | "talqor_intrinsic_mem_store_f64"
+                            | "talqor_intrinsic_obj_store_ptr"
                             | "talqor_iter_from_list"
                             | "talqor_iter_has_next"
                             | "talqor_iter_next_tag"
@@ -1882,5 +1915,226 @@ mod tests {
             .stmts
             .iter()
             .any(|stmt| matches!(stmt, MirStmt::Assign(2, _))));
+    }
+
+    #[test]
+    fn hoists_list_len_known_across_typed_list_stores_for_params_and_fresh_locals() {
+        let list_bool_ty = TyKind::list_of(TyKind::Bool);
+        let mut param_module = MirModule {
+            externs: vec![],
+            type_layouts: Default::default(),
+            functions: vec![MirFunction {
+                name: "sieve_like".to_string(),
+                sig: MirFuncSig {
+                    params: vec![list_bool_ty.clone()],
+                    return_ty: TyKind::Void,
+                },
+                locals: vec![
+                    MirLocal {
+                        id: 0,
+                        name: "flags".to_string(),
+                        ty: list_bool_ty,
+                    },
+                    MirLocal {
+                        id: 1,
+                        name: "i".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 2,
+                        name: "len".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 3,
+                        name: "cond".to_string(),
+                        ty: TyKind::Bool,
+                    },
+                    MirLocal {
+                        id: 4,
+                        name: "val".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 5,
+                        name: "sink".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                ],
+                blocks: vec![
+                    MirBlock {
+                        id: 0,
+                        stmts: vec![MirStmt::Assign(1, MirRValue::Use(MirOperand::ConstInt(2)))],
+                        terminator: Some(MirTerminator::Goto(1)),
+                    },
+                    MirBlock {
+                        id: 1,
+                        stmts: vec![
+                            MirStmt::Assign(
+                                2,
+                                MirRValue::RuntimeCall {
+                                    func: MirRuntimeIntrinsic::ListLenKnown
+                                        .runtime_name()
+                                        .to_string(),
+                                    args: vec![MirOperand::Local(0)],
+                                    arg_types: MirRuntimeIntrinsic::ListLenKnown.arg_types(),
+                                    ret_ty: MirRuntimeIntrinsic::ListLenKnown.ret_ty(),
+                                },
+                            ),
+                            MirStmt::Assign(
+                                3,
+                                MirRValue::BinaryOp(
+                                    BinaryOp::Lt,
+                                    MirOperand::Local(1),
+                                    MirOperand::Local(2),
+                                    TyKind::Bool,
+                                ),
+                            ),
+                        ],
+                        terminator: Some(MirTerminator::Branch {
+                            cond: MirOperand::Local(3),
+                            then_block: 2,
+                            else_block: 3,
+                        }),
+                    },
+                    MirBlock {
+                        id: 2,
+                        stmts: vec![
+                            MirStmt::Assign(
+                                4,
+                                MirRValue::RuntimeCall {
+                                    func: MirRuntimeIntrinsic::TypedListLoadI64
+                                        .runtime_name()
+                                        .to_string(),
+                                    args: vec![
+                                        MirOperand::Local(0),
+                                        MirOperand::Local(1),
+                                        MirOperand::ConstInt(1),
+                                    ],
+                                    arg_types: MirRuntimeIntrinsic::TypedListLoadI64.arg_types(),
+                                    ret_ty: MirRuntimeIntrinsic::TypedListLoadI64.ret_ty(),
+                                },
+                            ),
+                            MirStmt::Assign(
+                                5,
+                                MirRValue::RuntimeCall {
+                                    func: MirRuntimeIntrinsic::TypedListStoreI64
+                                        .runtime_name()
+                                        .to_string(),
+                                    args: vec![
+                                        MirOperand::Local(0),
+                                        MirOperand::Local(1),
+                                        MirOperand::ConstInt(0),
+                                        MirOperand::ConstInt(1),
+                                    ],
+                                    arg_types: MirRuntimeIntrinsic::TypedListStoreI64.arg_types(),
+                                    ret_ty: MirRuntimeIntrinsic::TypedListStoreI64.ret_ty(),
+                                },
+                            ),
+                            MirStmt::Assign(
+                                1,
+                                MirRValue::BinaryOp(
+                                    BinaryOp::Add,
+                                    MirOperand::Local(1),
+                                    MirOperand::ConstInt(1),
+                                    TyKind::Int64,
+                                ),
+                            ),
+                        ],
+                        terminator: Some(MirTerminator::Goto(1)),
+                    },
+                    MirBlock {
+                        id: 3,
+                        stmts: vec![],
+                        terminator: Some(MirTerminator::ReturnVoid),
+                    },
+                ],
+                is_closure_body: false,
+                is_async_resume: false,
+                moved_locals: HashSet::new(),
+            }],
+        };
+
+        assert_eq!(
+            BoundsCheckHoistingPass.run(&mut param_module, &mut PassContext::new(OptLevel::O2)),
+            bounds_changed_result()
+        );
+        verify_module(&param_module).expect("hoisted typed list param MIR must verify");
+        assert!(param_module.functions[0].blocks[0].stmts.iter().any(|stmt| {
+            matches!(
+                stmt,
+                MirStmt::Assign(2, MirRValue::RuntimeCall { func, .. })
+                    if func == MirRuntimeIntrinsic::ListLenKnown.runtime_name()
+            )
+        }));
+
+        // Fresh local `xs = talqor_typed_list_fill_i64(...)` hoists `ListLenKnown(xs)` even when
+        // another list `out` receives `talqor_typed_list_push_i64` inside the loop body.
+        let list_int_ty = TyKind::list_of(TyKind::Int64);
+        let mut fresh_module = param_module.clone();
+        let func = &mut fresh_module.functions[0];
+        func.sig.params.clear();
+        func.locals[0].ty = list_int_ty.clone();
+        func.locals.push(MirLocal {
+            id: 6,
+            name: "out".to_string(),
+            ty: list_int_ty,
+        });
+        func.blocks[0].stmts = vec![
+            MirStmt::Assign(
+                0,
+                MirRValue::RuntimeCall {
+                    func: "talqor_typed_list_fill_i64".to_string(),
+                    args: vec![
+                        MirOperand::ConstInt(crate::runtime::TAG_INT),
+                        MirOperand::ConstInt(1),
+                        MirOperand::ConstInt(16),
+                    ],
+                    arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                    ret_ty: TyKind::Int64,
+                },
+            ),
+            MirStmt::Assign(
+                6,
+                MirRValue::RuntimeCall {
+                    func: "talqor_typed_list_with_capacity".to_string(),
+                    args: vec![
+                        MirOperand::ConstInt(crate::runtime::TAG_INT),
+                        MirOperand::ConstInt(0),
+                    ],
+                    arg_types: vec![TyKind::Int64, TyKind::Int64],
+                    ret_ty: TyKind::Int64,
+                },
+            ),
+            MirStmt::Assign(1, MirRValue::Use(MirOperand::ConstInt(0))),
+        ];
+        // Put `ListLenKnown` back into header b1 and add `talqor_typed_list_push_i64(out, val)` to body b2.
+        let hoisted_len = param_module.functions[0].blocks[0].stmts[1].clone();
+        func.blocks[1].stmts.insert(0, hoisted_len);
+        func.blocks[2].stmts.insert(
+            1,
+            MirStmt::Assign(
+                5,
+                MirRValue::RuntimeCall {
+                    func: "talqor_typed_list_push_i64".to_string(),
+                    args: vec![MirOperand::Local(6), MirOperand::Local(4)],
+                    arg_types: vec![TyKind::Int64, TyKind::Int64],
+                    ret_ty: TyKind::Void,
+                },
+            ),
+        );
+
+        assert_eq!(
+            BoundsCheckHoistingPass.run(&mut fresh_module, &mut PassContext::new(OptLevel::O2)),
+            bounds_changed_result()
+        );
+        verify_module(&fresh_module).expect("hoisted fresh typed list MIR must verify");
+        assert!(fresh_module.functions[0].blocks[0].stmts.iter().any(|stmt| {
+            matches!(
+                stmt,
+                MirStmt::Assign(2, MirRValue::RuntimeCall { func, .. })
+                    if func == MirRuntimeIntrinsic::ListLenKnown.runtime_name()
+            )
+        }));
     }
 }

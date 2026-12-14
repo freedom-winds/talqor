@@ -229,6 +229,13 @@ fn runtime_call_shape(func: &str, _args: &[MirOperand]) -> Option<RuntimeShape> 
         "talqor_list_new"
         | "talqor_list_with_capacity"
         | "talqor_list_slice"
+        | "talqor_typed_list_with_capacity"
+        | "talqor_typed_list_fill_i64"
+        | "talqor_typed_list_fill_f64"
+        | "talqor_list_fill_dynamic"
+        | "talqor_list_clone_to_dynamic"
+        | "talqor_list_clone_to_typed"
+        | "talqor_list_cast_from_tagged"
         | "talqor_intrinsic_buffer_i64_new"
         | "talqor_intrinsic_buffer_f64_new"
         | "talqor_intrinsic_buffer_bool_new"
@@ -368,6 +375,7 @@ fn is_shape_barrier_runtime_call(func: &str) -> bool {
         return true;
     }
     if func.starts_with("talqor_list_")
+        || func.starts_with("talqor_typed_list_")
         || func.starts_with("talqor_vec_")
         || func.starts_with("talqor_str_")
         || func.starts_with("talqor_iter_")
@@ -709,6 +717,90 @@ mod tests {
             assert_eq!(
                 shapes.local_shapes.get(&0),
                 Some(&RuntimeShape::ShortLivedObject)
+            );
+        }
+    }
+
+    #[test]
+    fn typed_list_constructors_produce_known_list_and_pushes_do_not_act_as_shape_barriers() {
+        for callee in [
+            "talqor_typed_list_with_capacity",
+            "talqor_typed_list_fill_i64",
+            "talqor_typed_list_fill_f64",
+            "talqor_list_fill_dynamic",
+            "talqor_list_clone_to_dynamic",
+            "talqor_list_clone_to_typed",
+            "talqor_list_cast_from_tagged",
+        ] {
+            let func = MirFunction {
+                name: "typed_list_shape".to_string(),
+                sig: MirFuncSig {
+                    params: vec![],
+                    return_ty: TyKind::Void,
+                },
+                locals: vec![
+                    MirLocal {
+                        id: 0,
+                        name: "xs".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 1,
+                        name: "obj".to_string(),
+                        ty: TyKind::Object,
+                    },
+                    MirLocal {
+                        id: 2,
+                        name: "sink".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                ],
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![
+                        MirStmt::Assign(
+                            0,
+                            MirRValue::RuntimeCall {
+                                func: callee.to_string(),
+                                args: vec![MirOperand::ConstInt(0), MirOperand::ConstInt(4)],
+                                arg_types: vec![TyKind::Int64, TyKind::Int64],
+                                ret_ty: TyKind::Int64,
+                            },
+                        ),
+                        MirStmt::Assign(
+                            1,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_obj_new".to_string(),
+                                args: vec![MirOperand::ConstInt(0), MirOperand::ConstInt(1)],
+                                arg_types: vec![TyKind::Int64, TyKind::Int64],
+                                ret_ty: TyKind::Object,
+                            },
+                        ),
+                        MirStmt::Assign(
+                            2,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_typed_list_push_i64".to_string(),
+                                args: vec![MirOperand::Local(0), MirOperand::ConstInt(42)],
+                                arg_types: vec![TyKind::Int64, TyKind::Int64],
+                                ret_ty: TyKind::Void,
+                            },
+                        ),
+                    ],
+                    terminator: Some(MirTerminator::ReturnVoid),
+                }],
+                is_closure_body: false,
+                is_async_resume: false,
+                moved_locals: HashSet::new(),
+            };
+            let shapes = analyze_shapes(&func);
+            assert_eq!(
+                shapes.local_shapes.get(&0),
+                Some(&RuntimeShape::KnownList { element_tag: None })
+            );
+            assert_eq!(
+                shapes.local_shapes.get(&1),
+                Some(&RuntimeShape::ShortLivedObject),
+                "talqor_typed_list_push_* must not wipe transient object shape facts"
             );
         }
     }

@@ -48,6 +48,12 @@ pub enum MirRuntimeIntrinsic {
     StructBox,
     StructUnbox,
     PtrOffset,
+    TypedListLoadI64,
+    TypedListLoadF64,
+    TypedListLoadPtr,
+    TypedListStoreI64,
+    TypedListStoreF64,
+    TypedListStorePtr,
 }
 
 impl MirRuntimeIntrinsic {
@@ -93,6 +99,12 @@ impl MirRuntimeIntrinsic {
         Self::StructBox,
         Self::StructUnbox,
         Self::PtrOffset,
+        Self::TypedListLoadI64,
+        Self::TypedListLoadF64,
+        Self::TypedListLoadPtr,
+        Self::TypedListStoreI64,
+        Self::TypedListStoreF64,
+        Self::TypedListStorePtr,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -138,6 +150,12 @@ impl MirRuntimeIntrinsic {
             Self::StructBox => "struct_box",
             Self::StructUnbox => "struct_unbox",
             Self::PtrOffset => "ptr_offset",
+            Self::TypedListLoadI64 => "typed_list_load_i64",
+            Self::TypedListLoadF64 => "typed_list_load_f64",
+            Self::TypedListLoadPtr => "typed_list_load_ptr",
+            Self::TypedListStoreI64 => "typed_list_store_i64",
+            Self::TypedListStoreF64 => "typed_list_store_f64",
+            Self::TypedListStorePtr => "typed_list_store_ptr",
         }
     }
 
@@ -188,6 +206,12 @@ impl MirRuntimeIntrinsic {
             Self::StructBox => "talqor_intrinsic_struct_box",
             Self::StructUnbox => "talqor_intrinsic_struct_unbox",
             Self::PtrOffset => "talqor_intrinsic_ptr_offset",
+            Self::TypedListLoadI64 => "talqor_intrinsic_typed_list_load_i64",
+            Self::TypedListLoadF64 => "talqor_intrinsic_typed_list_load_f64",
+            Self::TypedListLoadPtr => "talqor_intrinsic_typed_list_load_ptr",
+            Self::TypedListStoreI64 => "talqor_intrinsic_typed_list_store_i64",
+            Self::TypedListStoreF64 => "talqor_intrinsic_typed_list_store_f64",
+            Self::TypedListStorePtr => "talqor_intrinsic_typed_list_store_ptr",
         }
     }
 
@@ -234,6 +258,12 @@ impl MirRuntimeIntrinsic {
             Self::StructBox => "talqor_intrinsic_struct_box",
             Self::StructUnbox => "talqor_intrinsic_struct_unbox",
             Self::PtrOffset => "talqor_intrinsic_ptr_offset",
+            Self::TypedListLoadI64 => "talqor_intrinsic_typed_list_load_i64",
+            Self::TypedListLoadF64 => "talqor_intrinsic_typed_list_load_f64",
+            Self::TypedListLoadPtr => "talqor_intrinsic_typed_list_load_ptr",
+            Self::TypedListStoreI64 => "talqor_intrinsic_typed_list_store_i64",
+            Self::TypedListStoreF64 => "talqor_intrinsic_typed_list_store_f64",
+            Self::TypedListStorePtr => "talqor_intrinsic_typed_list_store_ptr",
         }
     }
 
@@ -300,6 +330,25 @@ impl MirRuntimeIntrinsic {
             Self::StructBox => vec![TyKind::Int64, TyKind::Int64],
             Self::StructUnbox => vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
             Self::PtrOffset => vec![TyKind::Int64, TyKind::Int64],
+            Self::TypedListLoadI64 => vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+            Self::TypedListLoadF64 => vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+            Self::TypedListLoadPtr => {
+                vec![TyKind::Int64, TyKind::Int64, TyKind::Int64, TyKind::Int64]
+            }
+            Self::TypedListStoreI64 => {
+                vec![TyKind::Int64, TyKind::Int64, TyKind::Int64, TyKind::Int64]
+            }
+            Self::TypedListStoreF64 => {
+                vec![TyKind::Int64, TyKind::Int64, TyKind::Float64, TyKind::Int64]
+            }
+            Self::TypedListStorePtr => vec![
+                TyKind::Int64,
+                TyKind::Int64,
+                TyKind::Int64,
+                TyKind::Int64,
+                TyKind::Int64,
+                TyKind::Int64,
+            ],
         }
     }
 
@@ -346,6 +395,12 @@ impl MirRuntimeIntrinsic {
             Self::StructBox => TyKind::Int64,
             Self::StructUnbox => TyKind::Void,
             Self::PtrOffset => TyKind::Int64,
+            Self::TypedListLoadI64 => TyKind::Int64,
+            Self::TypedListLoadF64 => TyKind::Float64,
+            Self::TypedListLoadPtr => TyKind::Int64,
+            Self::TypedListStoreI64 => TyKind::Void,
+            Self::TypedListStoreF64 => TyKind::Void,
+            Self::TypedListStorePtr => TyKind::Void,
         }
     }
 
@@ -364,7 +419,10 @@ impl MirRuntimeIntrinsic {
             | Self::StringBuilderFinish
             | Self::MemLoadI64
             | Self::MemLoadF64
-            | Self::ObjLoadPtr => RuntimeEffect::ReadOnly,
+            | Self::ObjLoadPtr
+            | Self::TypedListLoadI64
+            | Self::TypedListLoadF64
+            | Self::TypedListLoadPtr => RuntimeEffect::ReadOnly,
             Self::ListPushReserved
             | Self::BufferI64PushUnchecked
             | Self::BufferF64PushUnchecked
@@ -384,7 +442,10 @@ impl MirRuntimeIntrinsic {
             | Self::MemStoreI64
             | Self::MemStoreF64
             | Self::ObjStorePtr
-            | Self::StructUnbox => RuntimeEffect::Impure,
+            | Self::StructUnbox
+            | Self::TypedListStoreI64
+            | Self::TypedListStoreF64
+            | Self::TypedListStorePtr => RuntimeEffect::Impure,
             Self::StringBuilderNew
             | Self::BufferI64New
             | Self::BufferF64New
@@ -777,6 +838,127 @@ mod tests {
         assert_eq!(
             MirRuntimeIntrinsic::PtrOffset.effect(),
             RuntimeEffect::Pure
+        );
+    }
+
+    #[test]
+    fn typed_list_load_and_store_intrinsics_match_contract() {
+        assert_eq!(
+            MirRuntimeIntrinsic::TypedListLoadI64.name(),
+            "typed_list_load_i64"
+        );
+        assert_eq!(
+            MirRuntimeIntrinsic::TypedListLoadI64.runtime_name(),
+            "talqor_intrinsic_typed_list_load_i64"
+        );
+        assert_eq!(
+            MirRuntimeIntrinsic::TypedListLoadI64.arg_types(),
+            vec![TyKind::Int64, TyKind::Int64, TyKind::Int64]
+        );
+        assert_eq!(MirRuntimeIntrinsic::TypedListLoadI64.ret_ty(), TyKind::Int64);
+        assert_eq!(
+            MirRuntimeIntrinsic::TypedListLoadI64.effect(),
+            RuntimeEffect::ReadOnly
+        );
+
+        assert_eq!(
+            MirRuntimeIntrinsic::TypedListLoadF64.name(),
+            "typed_list_load_f64"
+        );
+        assert_eq!(
+            MirRuntimeIntrinsic::TypedListLoadF64.runtime_name(),
+            "talqor_intrinsic_typed_list_load_f64"
+        );
+        assert_eq!(
+            MirRuntimeIntrinsic::TypedListLoadF64.arg_types(),
+            vec![TyKind::Int64, TyKind::Int64, TyKind::Int64]
+        );
+        assert_eq!(
+            MirRuntimeIntrinsic::TypedListLoadF64.ret_ty(),
+            TyKind::Float64
+        );
+        assert_eq!(
+            MirRuntimeIntrinsic::TypedListLoadF64.effect(),
+            RuntimeEffect::ReadOnly
+        );
+
+        assert_eq!(
+            MirRuntimeIntrinsic::TypedListLoadPtr.name(),
+            "typed_list_load_ptr"
+        );
+        assert_eq!(
+            MirRuntimeIntrinsic::TypedListLoadPtr.runtime_name(),
+            "talqor_intrinsic_typed_list_load_ptr"
+        );
+        assert_eq!(
+            MirRuntimeIntrinsic::TypedListLoadPtr.arg_types(),
+            vec![TyKind::Int64, TyKind::Int64, TyKind::Int64, TyKind::Int64]
+        );
+        assert_eq!(MirRuntimeIntrinsic::TypedListLoadPtr.ret_ty(), TyKind::Int64);
+        assert_eq!(
+            MirRuntimeIntrinsic::TypedListLoadPtr.effect(),
+            RuntimeEffect::ReadOnly
+        );
+
+        assert_eq!(
+            MirRuntimeIntrinsic::TypedListStoreI64.name(),
+            "typed_list_store_i64"
+        );
+        assert_eq!(
+            MirRuntimeIntrinsic::TypedListStoreI64.runtime_name(),
+            "talqor_intrinsic_typed_list_store_i64"
+        );
+        assert_eq!(
+            MirRuntimeIntrinsic::TypedListStoreI64.arg_types(),
+            vec![TyKind::Int64, TyKind::Int64, TyKind::Int64, TyKind::Int64]
+        );
+        assert_eq!(MirRuntimeIntrinsic::TypedListStoreI64.ret_ty(), TyKind::Void);
+        assert_eq!(
+            MirRuntimeIntrinsic::TypedListStoreI64.effect(),
+            RuntimeEffect::Impure
+        );
+
+        assert_eq!(
+            MirRuntimeIntrinsic::TypedListStoreF64.name(),
+            "typed_list_store_f64"
+        );
+        assert_eq!(
+            MirRuntimeIntrinsic::TypedListStoreF64.runtime_name(),
+            "talqor_intrinsic_typed_list_store_f64"
+        );
+        assert_eq!(
+            MirRuntimeIntrinsic::TypedListStoreF64.arg_types(),
+            vec![TyKind::Int64, TyKind::Int64, TyKind::Float64, TyKind::Int64]
+        );
+        assert_eq!(MirRuntimeIntrinsic::TypedListStoreF64.ret_ty(), TyKind::Void);
+        assert_eq!(
+            MirRuntimeIntrinsic::TypedListStoreF64.effect(),
+            RuntimeEffect::Impure
+        );
+
+        assert_eq!(
+            MirRuntimeIntrinsic::TypedListStorePtr.name(),
+            "typed_list_store_ptr"
+        );
+        assert_eq!(
+            MirRuntimeIntrinsic::TypedListStorePtr.runtime_name(),
+            "talqor_intrinsic_typed_list_store_ptr"
+        );
+        assert_eq!(
+            MirRuntimeIntrinsic::TypedListStorePtr.arg_types(),
+            vec![
+                TyKind::Int64,
+                TyKind::Int64,
+                TyKind::Int64,
+                TyKind::Int64,
+                TyKind::Int64,
+                TyKind::Int64,
+            ]
+        );
+        assert_eq!(MirRuntimeIntrinsic::TypedListStorePtr.ret_ty(), TyKind::Void);
+        assert_eq!(
+            MirRuntimeIntrinsic::TypedListStorePtr.effect(),
+            RuntimeEffect::Impure
         );
     }
 }

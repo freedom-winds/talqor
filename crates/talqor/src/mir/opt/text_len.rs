@@ -183,7 +183,12 @@ fn specialize_function_text_len(func: &mut MirFunction) -> bool {
 fn collect_def_counts(func: &MirFunction) -> BTreeMap<LocalId, usize> {
     let mut counts = BTreeMap::new();
     for block in &func.blocks {
-        for MirStmt::Assign(dst, _) in &block.stmts {
+        for MirStmt::Assign(dst, rvalue) in &block.stmts {
+            if func.moved_locals.contains(dst)
+                && matches!(rvalue, MirRValue::Use(MirOperand::ConstInt(0)))
+            {
+                continue;
+            }
             *counts.entry(*dst).or_insert(0) += 1;
         }
     }

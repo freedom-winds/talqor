@@ -558,11 +558,14 @@ fn analyze_function(func: &crate::mir::MirFunction, call_graph: &CallGraph) -> F
                     runtime_calls += 1;
                     if is_intrinsic_runtime_call(callee) {
                         runtime_intrinsic_calls += 1;
-                        match backend_fast_path_shape(callee) {
+                        match backend_fast_path_shape(callee, args) {
                             Some(BackendFastPathShape::LenLoad) => {
                                 backend_fast_path_len_loads += 1;
                             }
-                            Some(BackendFastPathShape::GuardedLoad) => {
+                            Some(
+                                BackendFastPathShape::GuardedLoad
+                                | BackendFastPathShape::UncheckedLoad,
+                            ) => {
                                 backend_fast_path_guarded_loads += 1;
                             }
                             Some(BackendFastPathShape::Identity) => {
@@ -864,17 +867,30 @@ fn is_allocation_heavy_runtime_call(func: &str) -> bool {
 enum BackendFastPathShape {
     LenLoad,
     GuardedLoad,
+    UncheckedLoad,
     Identity,
 }
 
-fn backend_fast_path_shape(func: &str) -> Option<BackendFastPathShape> {
+fn backend_fast_path_shape(func: &str, args: &[MirOperand]) -> Option<BackendFastPathShape> {
     match func {
         "talqor_intrinsic_list_len_known" | "talqor_intrinsic_vector_len_known" => {
             Some(BackendFastPathShape::LenLoad)
         }
         "talqor_intrinsic_vector_get_unchecked_guarded"
-        | "talqor_intrinsic_vector_load_unchecked"
         | "talqor_intrinsic_list_get_data_fused_i64" => Some(BackendFastPathShape::GuardedLoad),
+        "talqor_intrinsic_vector_load_unchecked" => Some(BackendFastPathShape::UncheckedLoad),
+        "talqor_intrinsic_typed_list_load_i64"
+        | "talqor_intrinsic_typed_list_load_f64"
+        | "talqor_intrinsic_typed_list_load_ptr"
+        | "talqor_intrinsic_typed_list_store_i64"
+        | "talqor_intrinsic_typed_list_store_f64"
+        | "talqor_intrinsic_typed_list_store_ptr" => {
+            if args.last() == Some(&MirOperand::ConstInt(0)) {
+                Some(BackendFastPathShape::UncheckedLoad)
+            } else {
+                Some(BackendFastPathShape::GuardedLoad)
+            }
+        }
         "talqor_intrinsic_string_builder_finish" => Some(BackendFastPathShape::Identity),
         _ => None,
     }
@@ -1285,6 +1301,33 @@ mod tests {
             if !pass.changed {
                 assert_eq!(pass.before, pass.after);
             }
+        }
+    }
+
+    #[test]
+    fn backend_fast_path_shape_classifies_typed_list_loads_and_stores_by_check_mode() {
+        for callee in [
+            "talqor_intrinsic_typed_list_load_i64",
+            "talqor_intrinsic_typed_list_load_f64",
+            "talqor_intrinsic_typed_list_load_ptr",
+            "talqor_intrinsic_typed_list_store_i64",
+            "talqor_intrinsic_typed_list_store_f64",
+            "talqor_intrinsic_typed_list_store_ptr",
+        ] {
+            assert_eq!(
+                backend_fast_path_shape(
+                    callee,
+                    &[MirOperand::Local(0), MirOperand::Local(1), MirOperand::ConstInt(0)],
+                ),
+                Some(BackendFastPathShape::UncheckedLoad)
+            );
+            assert_eq!(
+                backend_fast_path_shape(
+                    callee,
+                    &[MirOperand::Local(0), MirOperand::Local(1), MirOperand::ConstInt(1)],
+                ),
+                Some(BackendFastPathShape::GuardedLoad)
+            );
         }
     }
 }

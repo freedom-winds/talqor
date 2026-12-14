@@ -24,7 +24,7 @@ use inkwell::module::{Linkage, Module};
 use inkwell::types::{BasicMetadataTypeEnum, BasicTypeEnum, FunctionType};
 use inkwell::values::{
     BasicMetadataValueEnum, BasicValue, BasicValueEnum, FunctionValue, GlobalValue, IntValue,
-    PointerValue,
+    MetadataValue, PointerValue,
 };
 use inkwell::{AddressSpace, FloatPredicate, IntPredicate};
 
@@ -37,10 +37,10 @@ use crate::{LlvmCodegenOptions, LlvmCpuTarget};
 
 use super::{
     arc_cleanup_tag, backend_runtime_fast_path, build_type_meta_words, is_i64_word_ty,
-    is_inline_direct_slot_base_access, runtime_signature_is, type_meta_symbol_name,
-    BackendRuntimeFastPath, StackStructAnalysis, TypedBufferElement, TALQOR_CONTAINER_LEN_OFFSET,
-    TALQOR_LIST_DATA_PTR_OFFSET, TALQOR_LIST_I64_ELEMENT_BYTES, TALQOR_VECTOR_DATA_PTR_OFFSET,
-    TALQOR_VECTOR_ELEMENT_BYTES,
+    is_inline_direct_slot_base_access, is_inline_typed_list_access, runtime_signature_is,
+    type_meta_symbol_name, BackendRuntimeFastPath, StackStructAnalysis, TypedBufferElement,
+    TALQOR_CONTAINER_LEN_OFFSET, TALQOR_LIST_DATA_PTR_OFFSET, TALQOR_LIST_I64_ELEMENT_BYTES,
+    TALQOR_VECTOR_DATA_PTR_OFFSET, TALQOR_VECTOR_ELEMENT_BYTES,
 };
 
 // ---------------------------------------------------------------------------
@@ -105,13 +105,43 @@ pub(super) fn lower_module_in_context<'ctx>(
 }
 
 // ---------------------------------------------------------------------------
-// Lowering state
+// Lowering state & LLVM 18 4-Region Struct-Path TBAA
 // ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct TalqorTbaa<'ctx> {
+    kind_id: u32,
+    arc_rc: MetadataValue<'ctx>,
+    list_hdr: MetadataValue<'ctx>,
+    list_data: MetadataValue<'ctx>,
+    obj_field: MetadataValue<'ctx>,
+}
+
+impl<'ctx> TalqorTbaa<'ctx> {
+    fn new(ctx: &'ctx Context) -> Self {
+        let kind_id = ctx.get_kind_id("tbaa");
+        let root = ctx.metadata_node(&[ctx.metadata_string("Talqor TBAA").into()]);
+        let zero = ctx.i64_type().const_zero();
+        let make_tag = |name: &str| -> MetadataValue<'ctx> {
+            let scalar_ty =
+                ctx.metadata_node(&[ctx.metadata_string(name).into(), root.into(), zero.into()]);
+            ctx.metadata_node(&[scalar_ty.into(), scalar_ty.into(), zero.into()])
+        };
+        Self {
+            kind_id,
+            arc_rc: make_tag("talqor_arc_rc"),
+            list_hdr: make_tag("talqor_list_hdr"),
+            list_data: make_tag("talqor_list_data"),
+            obj_field: make_tag("talqor_obj_field"),
+        }
+    }
+}
 
 struct Lowering<'ctx, 'a> {
     ctx: &'ctx Context,
     module: &'a Module<'ctx>,
     builder: &'a Builder<'ctx>,
+    tbaa: TalqorTbaa<'ctx>,
     runtime_funcs: HashMap<String, FunctionValue<'ctx>>,
     user_funcs: HashMap<String, FunctionValue<'ctx>>,
     type_meta: HashMap<i64, GlobalValue<'ctx>>,
@@ -123,6 +153,7 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
             ctx,
             module,
             builder,
+            tbaa: TalqorTbaa::new(ctx),
             runtime_funcs: HashMap::new(),
             user_funcs: HashMap::new(),
             type_meta: HashMap::new(),
@@ -315,6 +346,92 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                 "talqor_list_slice",
                 &[RtTy::I64, RtTy::I64, RtTy::I64],
                 Some(RtTy::I64),
+            ),
+            // Milestone 2B unboxed typed list runtime & intrinsic fallbacks
+            (
+                "talqor_typed_list_with_capacity",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_typed_list_fill_i64",
+                &[RtTy::I64, RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_typed_list_fill_f64",
+                &[RtTy::F64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_list_fill_dynamic",
+                &[RtTy::I64, RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            ("talqor_typed_list_push_i64", &[RtTy::I64, RtTy::I64], None),
+            ("talqor_typed_list_push_f64", &[RtTy::I64, RtTy::F64], None),
+            (
+                "talqor_typed_list_push_ptr",
+                &[RtTy::I64, RtTy::I64, RtTy::I64, RtTy::I64],
+                None,
+            ),
+            (
+                "talqor_list_clone_to_dynamic",
+                &[RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_list_clone_to_typed",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_list_cast_from_tagged",
+                &[RtTy::I64, RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_infer_erased_any_tag",
+                &[RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            ("talqor_negative_repeat_error", &[], None),
+            (
+                "talqor_intrinsic_typed_list_load_i64",
+                &[RtTy::I64, RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_intrinsic_typed_list_load_f64",
+                &[RtTy::I64, RtTy::I64, RtTy::I64],
+                Some(RtTy::F64),
+            ),
+            (
+                "talqor_intrinsic_typed_list_load_ptr",
+                &[RtTy::I64, RtTy::I64, RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_intrinsic_typed_list_store_i64",
+                &[RtTy::I64, RtTy::I64, RtTy::I64, RtTy::I64],
+                None,
+            ),
+            (
+                "talqor_intrinsic_typed_list_store_f64",
+                &[RtTy::I64, RtTy::I64, RtTy::F64, RtTy::I64],
+                None,
+            ),
+            (
+                "talqor_intrinsic_typed_list_store_ptr",
+                &[
+                    RtTy::I64,
+                    RtTy::I64,
+                    RtTy::I64,
+                    RtTy::I64,
+                    RtTy::I64,
+                    RtTy::I64,
+                ],
+                None,
             ),
             // Tuple operations
             ("talqor_tuple_new", &[RtTy::I64], Some(RtTy::I64)),
@@ -1545,6 +1662,7 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                     ptr,
                     TALQOR_CONTAINER_LEN_OFFSET as u64,
                     self.ctx.i64_type().const_zero(),
+                    self.tbaa.list_hdr,
                 );
                 Some(ptr.as_basic_value_enum())
             }
@@ -1759,14 +1877,19 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                     return None;
                 };
                 let i64t = self.ctx.i64_type();
+                let align = Self::slot_align(*offset);
                 if let MirOperand::Local(base_id) = base_op {
                     if let Some(slot_id) = stack_analysis.direct_slot_of(*base_id) {
                         if let Some(&slot_ptr) = slot_ptrs.get(&slot_id) {
                             let field_ptr = self.gep_i8(slot_ptr, *offset, "struct_ptr_field");
                             let val = self
-                                .builder
-                                .build_load(i64t, field_ptr, "struct_ptr_val")
-                                .expect("load struct ptr field")
+                                .build_tbaa_load(
+                                    i64t.into(),
+                                    field_ptr,
+                                    self.tbaa.obj_field,
+                                    align,
+                                    "struct_ptr_val",
+                                )
                                 .into_int_value();
                             self.emit_retain_if_nonnull(*tag, val);
                             return Some(val.as_basic_value_enum());
@@ -1781,9 +1904,13 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                         let base_ptr = self.ptr_from_i64(base_val, "obj_base_ptr");
                         let field_ptr = self.gep_i8(base_ptr, *offset, "obj_field_ptr");
                         let val = self
-                            .builder
-                            .build_load(i64t, field_ptr, "obj_ptr_val")
-                            .expect("load obj ptr")
+                            .build_tbaa_load(
+                                i64t.into(),
+                                field_ptr,
+                                self.tbaa.obj_field,
+                                align,
+                                "obj_ptr_val",
+                            )
                             .into_int_value();
                         self.emit_retain_if_nonnull(*tag, val);
                         Some(val.as_basic_value_enum())
@@ -1793,9 +1920,13 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                         let base_ptr = self.ptr_from_i64(base_val, "obj_base_ptr");
                         let field_ptr = self.gep_i8(base_ptr, *offset, "obj_field_ptr");
                         let val = self
-                            .builder
-                            .build_load(i64t, field_ptr, "obj_ptr_val")
-                            .expect("load obj ptr")
+                            .build_tbaa_load(
+                                i64t.into(),
+                                field_ptr,
+                                self.tbaa.obj_field,
+                                align,
+                                "obj_ptr_val",
+                            )
                             .into_int_value();
                         self.emit_retain_if_nonnull(*tag, val);
                         Some(val.as_basic_value_enum())
@@ -1825,9 +1956,13 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                         let base_ptr = self.ptr_from_i64(base_val, "obj_base_ptr");
                         let field_ptr = self.gep_i8(base_ptr, *offset, "obj_field_ptr");
                         let val = self
-                            .builder
-                            .build_load(i64t, field_ptr, "obj_ptr_val")
-                            .expect("load obj ptr")
+                            .build_tbaa_load(
+                                i64t.into(),
+                                field_ptr,
+                                self.tbaa.obj_field,
+                                align,
+                                "obj_ptr_val",
+                            )
                             .into_int_value();
                         self.emit_retain_if_nonnull(*tag, val);
                         self.builder
@@ -1855,6 +1990,7 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                     return None;
                 };
                 let i64t = self.ctx.i64_type();
+                let align = Self::slot_align(*offset);
                 let should_retain_new =
                     *retain_new != 0 && !matches!(new_val_op, MirOperand::ConstInt(0));
                 if let MirOperand::Local(base_id) = base_op {
@@ -1868,13 +2004,15 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                             }
                             let field_ptr = self.gep_i8(slot_ptr, *offset, "struct_ptr_field");
                             let old_val = self
-                                .builder
-                                .build_load(i64t, field_ptr, "struct_old_ptr")
-                                .expect("load struct old ptr")
+                                .build_tbaa_load(
+                                    i64t.into(),
+                                    field_ptr,
+                                    self.tbaa.obj_field,
+                                    align,
+                                    "struct_old_ptr",
+                                )
                                 .into_int_value();
-                            self.builder
-                                .build_store(field_ptr, new_val)
-                                .expect("store struct new ptr");
+                            self.build_tbaa_store(field_ptr, new_val, self.tbaa.obj_field, align);
                             self.emit_release_if_nonnull(*tag, old_val);
                             return Some(i64t.const_zero().as_basic_value_enum());
                         }
@@ -1894,13 +2032,15 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                         let base_ptr = self.ptr_from_i64(base_val, "obj_base_ptr");
                         let field_ptr = self.gep_i8(base_ptr, *offset, "obj_field_ptr");
                         let old_val = self
-                            .builder
-                            .build_load(i64t, field_ptr, "obj_old_ptr")
-                            .expect("load obj old ptr")
+                            .build_tbaa_load(
+                                i64t.into(),
+                                field_ptr,
+                                self.tbaa.obj_field,
+                                align,
+                                "obj_old_ptr",
+                            )
                             .into_int_value();
-                        self.builder
-                            .build_store(field_ptr, new_val)
-                            .expect("store obj new ptr");
+                        self.build_tbaa_store(field_ptr, new_val, self.tbaa.obj_field, align);
                         self.emit_release_if_nonnull(*tag, old_val);
                         Some(i64t.const_zero().as_basic_value_enum())
                     }
@@ -1912,13 +2052,15 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                         let base_ptr = self.ptr_from_i64(base_val, "obj_base_ptr");
                         let field_ptr = self.gep_i8(base_ptr, *offset, "obj_field_ptr");
                         let old_val = self
-                            .builder
-                            .build_load(i64t, field_ptr, "obj_old_ptr")
-                            .expect("load obj old ptr")
+                            .build_tbaa_load(
+                                i64t.into(),
+                                field_ptr,
+                                self.tbaa.obj_field,
+                                align,
+                                "obj_old_ptr",
+                            )
                             .into_int_value();
-                        self.builder
-                            .build_store(field_ptr, new_val)
-                            .expect("store obj new ptr");
+                        self.build_tbaa_store(field_ptr, new_val, self.tbaa.obj_field, align);
                         self.emit_release_if_nonnull(*tag, old_val);
                         Some(i64t.const_zero().as_basic_value_enum())
                     }
@@ -1949,13 +2091,15 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                         let base_ptr = self.ptr_from_i64(base_val, "obj_base_ptr");
                         let field_ptr = self.gep_i8(base_ptr, *offset, "obj_field_ptr");
                         let old_val = self
-                            .builder
-                            .build_load(i64t, field_ptr, "obj_old_ptr")
-                            .expect("load obj old ptr")
+                            .build_tbaa_load(
+                                i64t.into(),
+                                field_ptr,
+                                self.tbaa.obj_field,
+                                align,
+                                "obj_old_ptr",
+                            )
                             .into_int_value();
-                        self.builder
-                            .build_store(field_ptr, new_val)
-                            .expect("store obj new ptr");
+                        self.build_tbaa_store(field_ptr, new_val, self.tbaa.obj_field, align);
                         self.emit_release_if_nonnull(*tag, old_val);
                         self.builder
                             .build_unconditional_branch(done_bb)
@@ -2036,6 +2180,528 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                         .as_basic_value_enum(),
                 )
             }
+            fast_path @ (BackendRuntimeFastPath::TypedListLoadI64
+            | BackendRuntimeFastPath::TypedListLoadF64) => {
+                if !is_inline_typed_list_access(fast_path, args, arg_types, ret_ty) {
+                    return None;
+                }
+                let [list_op, idx_op, MirOperand::ConstInt(check_mode)] = args else {
+                    return None;
+                };
+                let i64t = self.ctx.i64_type();
+                let is_f64 = fast_path == BackendRuntimeFastPath::TypedListLoadF64;
+                let elem_ty: BasicTypeEnum<'ctx> = if is_f64 {
+                    self.ctx.f64_type().into()
+                } else {
+                    i64t.into()
+                };
+                let list_val = self
+                    .load_operand_as(list_op, allocas, locals, i64t.into())
+                    .into_int_value();
+                let idx_val = self
+                    .load_operand_as(idx_op, allocas, locals, i64t.into())
+                    .into_int_value();
+                Some(self.emit_llvm_typed_list_load(
+                    elem_ty,
+                    is_f64,
+                    None,
+                    list_val,
+                    idx_val,
+                    *check_mode,
+                ))
+            }
+            fast_path @ BackendRuntimeFastPath::TypedListLoadPtr => {
+                if !is_inline_typed_list_access(fast_path, args, arg_types, ret_ty) {
+                    return None;
+                }
+                let [list_op, idx_op, MirOperand::ConstInt(tag), MirOperand::ConstInt(check_mode)] =
+                    args
+                else {
+                    return None;
+                };
+                let i64t = self.ctx.i64_type();
+                let list_val = self
+                    .load_operand_as(list_op, allocas, locals, i64t.into())
+                    .into_int_value();
+                let idx_val = self
+                    .load_operand_as(idx_op, allocas, locals, i64t.into())
+                    .into_int_value();
+                Some(self.emit_llvm_typed_list_load(
+                    i64t.into(),
+                    false,
+                    Some(*tag),
+                    list_val,
+                    idx_val,
+                    *check_mode,
+                ))
+            }
+            fast_path @ (BackendRuntimeFastPath::TypedListStoreI64
+            | BackendRuntimeFastPath::TypedListStoreF64) => {
+                if !is_inline_typed_list_access(fast_path, args, arg_types, ret_ty) {
+                    return None;
+                }
+                let [list_op, idx_op, val_op, MirOperand::ConstInt(check_mode)] = args else {
+                    return None;
+                };
+                let i64t = self.ctx.i64_type();
+                let elem_ty: BasicTypeEnum<'ctx> =
+                    if fast_path == BackendRuntimeFastPath::TypedListStoreF64 {
+                        self.ctx.f64_type().into()
+                    } else {
+                        i64t.into()
+                    };
+                let list_val = self
+                    .load_operand_as(list_op, allocas, locals, i64t.into())
+                    .into_int_value();
+                let idx_val = self
+                    .load_operand_as(idx_op, allocas, locals, i64t.into())
+                    .into_int_value();
+                let val = self.load_operand_as(val_op, allocas, locals, elem_ty);
+                Some(self.emit_llvm_typed_list_scalar_store(
+                    list_val,
+                    idx_val,
+                    val,
+                    *check_mode,
+                ))
+            }
+            fast_path @ BackendRuntimeFastPath::TypedListStorePtr => {
+                if !is_inline_typed_list_access(fast_path, args, arg_types, ret_ty) {
+                    return None;
+                }
+                let [list_op, idx_op, MirOperand::ConstInt(tag), new_val_op, MirOperand::ConstInt(retain_new), MirOperand::ConstInt(check_mode)] =
+                    args
+                else {
+                    return None;
+                };
+                let i64t = self.ctx.i64_type();
+                let is_const_zero = matches!(new_val_op, MirOperand::ConstInt(0));
+                let list_val = self
+                    .load_operand_as(list_op, allocas, locals, i64t.into())
+                    .into_int_value();
+                let idx_val = self
+                    .load_operand_as(idx_op, allocas, locals, i64t.into())
+                    .into_int_value();
+                let new_val = self
+                    .load_operand_as(new_val_op, allocas, locals, i64t.into())
+                    .into_int_value();
+                Some(self.emit_llvm_typed_list_store_ptr(
+                    list_val,
+                    idx_val,
+                    *tag,
+                    new_val,
+                    is_const_zero,
+                    *retain_new,
+                    *check_mode,
+                ))
+            }
+        }
+    }
+
+    const fn slot_align(byte_offset: i64) -> u32 {
+        if byte_offset.rem_euclid(8) == 0 {
+            8
+        } else {
+            1
+        }
+    }
+
+    fn build_tbaa_load(
+        &self,
+        ty: BasicTypeEnum<'ctx>,
+        ptr: PointerValue<'ctx>,
+        tbaa_tag: MetadataValue<'ctx>,
+        align: u32,
+        name: &str,
+    ) -> BasicValueEnum<'ctx> {
+        let val = self.builder.build_load(ty, ptr, name).expect("tbaa load");
+        if let Some(inst) = val.as_instruction_value() {
+            let _ = inst.set_alignment(align);
+            inst.set_metadata(tbaa_tag, self.tbaa.kind_id)
+                .expect("set load tbaa metadata");
+        }
+        val
+    }
+
+    fn build_tbaa_store<V: BasicValue<'ctx>>(
+        &self,
+        ptr: PointerValue<'ctx>,
+        val: V,
+        tbaa_tag: MetadataValue<'ctx>,
+        align: u32,
+    ) {
+        let inst = self.builder.build_store(ptr, val).expect("tbaa store");
+        let _ = inst.set_alignment(align);
+        inst.set_metadata(tbaa_tag, self.tbaa.kind_id)
+            .expect("set store tbaa metadata");
+    }
+
+    fn emit_llvm_typed_list_elem_ptr(
+        &self,
+        list_val: IntValue<'ctx>,
+        norm_idx: IntValue<'ctx>,
+    ) -> PointerValue<'ctx> {
+        let i64t = self.ctx.i64_type();
+        let list_ptr = self.ptr_from_i64(list_val, "tlist_ptr");
+        let data_slot_ptr = self.gep_i8(
+            list_ptr,
+            i64::from(TALQOR_LIST_DATA_PTR_OFFSET),
+            "tlist_data_slot",
+        );
+        let data_i64 = self
+            .build_tbaa_load(
+                i64t.into(),
+                data_slot_ptr,
+                self.tbaa.list_hdr,
+                8,
+                "tlist_data_i64",
+            )
+            .into_int_value();
+        let data_ptr = self.ptr_from_i64(data_i64, "tlist_data_ptr");
+        let byte_off = self
+            .builder
+            .build_left_shift(norm_idx, i64t.const_int(3, false), "tlist_byte_off")
+            .expect("tlist byte offset shl");
+        unsafe {
+            self.builder
+                .build_in_bounds_gep(self.ctx.i8_type(), data_ptr, &[byte_off], "tlist_elem_ptr")
+                .expect("tlist elem inbounds i8 gep")
+        }
+    }
+
+    fn emit_llvm_typed_list_bounds_check(
+        &self,
+        list_val: IntValue<'ctx>,
+        idx_val: IntValue<'ctx>,
+    ) -> (IntValue<'ctx>, IntValue<'ctx>) {
+        let i64t = self.ctx.i64_type();
+        let zero = i64t.const_zero();
+        let list_ptr = self.ptr_from_i64(list_val, "tlist_hdr_ptr");
+        let len_ptr = self.gep_i8(
+            list_ptr,
+            i64::from(TALQOR_CONTAINER_LEN_OFFSET),
+            "tlist_len_ptr",
+        );
+        let len = self
+            .build_tbaa_load(i64t.into(), len_ptr, self.tbaa.list_hdr, 8, "tlist_len")
+            .into_int_value();
+        let is_neg = self
+            .builder
+            .build_int_compare(IntPredicate::SLT, idx_val, zero, "tlist_idx_neg")
+            .expect("tlist idx neg");
+        let idx_plus_len = self
+            .builder
+            .build_int_add(idx_val, len, "tlist_idx_add_len")
+            .expect("tlist idx + len");
+        let norm = self
+            .builder
+            .build_select(is_neg, idx_plus_len, idx_val, "tlist_idx_norm")
+            .expect("tlist idx select")
+            .into_int_value();
+        let ok = self
+            .builder
+            .build_int_compare(IntPredicate::ULT, norm, len, "tlist_in_bounds")
+            .expect("tlist ult len");
+        (norm, ok)
+    }
+
+    fn emit_llvm_typed_list_load(
+        &self,
+        elem_ty: BasicTypeEnum<'ctx>,
+        is_f64: bool,
+        retain_tag: Option<i64>,
+        list_val: IntValue<'ctx>,
+        idx_val: IntValue<'ctx>,
+        check_mode: i64,
+    ) -> BasicValueEnum<'ctx> {
+        let zero_val: BasicValueEnum<'ctx> = if is_f64 {
+            self.ctx.f64_type().const_float(0.0).as_basic_value_enum()
+        } else {
+            self.ctx.i64_type().const_zero().as_basic_value_enum()
+        };
+        match check_mode {
+            0 => {
+                let elem_ptr = self.emit_llvm_typed_list_elem_ptr(list_val, idx_val);
+                let loaded =
+                    self.build_tbaa_load(elem_ty, elem_ptr, self.tbaa.list_data, 8, "tlist_val");
+                if let Some(tag) = retain_tag {
+                    self.emit_retain_if_nonnull(tag, loaded.into_int_value());
+                }
+                loaded
+            }
+            1 => {
+                let function = self.current_function();
+                let (norm, ok) = self.emit_llvm_typed_list_bounds_check(list_val, idx_val);
+                let start_end = self.builder.get_insert_block().expect("tlist load start");
+                let hit_bb = self.ctx.append_basic_block(function, "tlist_load_hit");
+                let done_bb = self.ctx.append_basic_block(function, "tlist_load_done");
+                self.builder
+                    .build_conditional_branch(ok, hit_bb, done_bb)
+                    .expect("tlist load bounds br");
+
+                self.builder.position_at_end(hit_bb);
+                let elem_ptr = self.emit_llvm_typed_list_elem_ptr(list_val, norm);
+                let loaded =
+                    self.build_tbaa_load(elem_ty, elem_ptr, self.tbaa.list_data, 8, "tlist_val");
+                if let Some(tag) = retain_tag {
+                    self.emit_retain_if_nonnull(tag, loaded.into_int_value());
+                }
+                let hit_end = self.builder.get_insert_block().expect("tlist load hit end");
+                self.builder
+                    .build_unconditional_branch(done_bb)
+                    .expect("tlist load hit done");
+
+                self.builder.position_at_end(done_bb);
+                let phi = self
+                    .builder
+                    .build_phi(elem_ty, "tlist_load_res")
+                    .expect("tlist load phi");
+                phi.add_incoming(&[(&zero_val, start_end), (&loaded, hit_end)]);
+                phi.as_basic_value()
+            }
+            _ => {
+                let function = self.current_function();
+                let zero_i64 = self.ctx.i64_type().const_zero();
+                let is_null = self
+                    .builder
+                    .build_int_compare(IntPredicate::EQ, list_val, zero_i64, "tlist_is_null")
+                    .expect("tlist null cmp");
+                let start_end = self.builder.get_insert_block().expect("tlist load start");
+                let bounds_bb = self.ctx.append_basic_block(function, "tlist_load_bounds");
+                let hit_bb = self.ctx.append_basic_block(function, "tlist_load_hit");
+                let done_bb = self.ctx.append_basic_block(function, "tlist_load_done");
+                self.builder
+                    .build_conditional_branch(is_null, done_bb, bounds_bb)
+                    .expect("tlist load null br");
+
+                self.builder.position_at_end(bounds_bb);
+                let (norm, ok) = self.emit_llvm_typed_list_bounds_check(list_val, idx_val);
+                let bounds_end = self.builder.get_insert_block().expect("tlist bounds end");
+                self.builder
+                    .build_conditional_branch(ok, hit_bb, done_bb)
+                    .expect("tlist load bounds br");
+
+                self.builder.position_at_end(hit_bb);
+                let elem_ptr = self.emit_llvm_typed_list_elem_ptr(list_val, norm);
+                let loaded =
+                    self.build_tbaa_load(elem_ty, elem_ptr, self.tbaa.list_data, 8, "tlist_val");
+                if let Some(tag) = retain_tag {
+                    self.emit_retain_if_nonnull(tag, loaded.into_int_value());
+                }
+                let hit_end = self.builder.get_insert_block().expect("tlist load hit end");
+                self.builder
+                    .build_unconditional_branch(done_bb)
+                    .expect("tlist load hit done");
+
+                self.builder.position_at_end(done_bb);
+                let phi = self
+                    .builder
+                    .build_phi(elem_ty, "tlist_load_res")
+                    .expect("tlist load phi");
+                phi.add_incoming(&[
+                    (&zero_val, start_end),
+                    (&zero_val, bounds_end),
+                    (&loaded, hit_end),
+                ]);
+                phi.as_basic_value()
+            }
+        }
+    }
+
+    fn emit_llvm_typed_list_scalar_store(
+        &self,
+        list_val: IntValue<'ctx>,
+        idx_val: IntValue<'ctx>,
+        val: BasicValueEnum<'ctx>,
+        check_mode: i64,
+    ) -> BasicValueEnum<'ctx> {
+        let zero_i64 = self.ctx.i64_type().const_zero();
+        match check_mode {
+            0 => {
+                let elem_ptr = self.emit_llvm_typed_list_elem_ptr(list_val, idx_val);
+                self.build_tbaa_store(elem_ptr, val, self.tbaa.list_data, 8);
+                zero_i64.as_basic_value_enum()
+            }
+            1 => {
+                let function = self.current_function();
+                let (norm, ok) = self.emit_llvm_typed_list_bounds_check(list_val, idx_val);
+                let hit_bb = self.ctx.append_basic_block(function, "tlist_store_hit");
+                let done_bb = self.ctx.append_basic_block(function, "tlist_store_done");
+                self.builder
+                    .build_conditional_branch(ok, hit_bb, done_bb)
+                    .expect("tlist store bounds br");
+
+                self.builder.position_at_end(hit_bb);
+                let elem_ptr = self.emit_llvm_typed_list_elem_ptr(list_val, norm);
+                self.build_tbaa_store(elem_ptr, val, self.tbaa.list_data, 8);
+                self.builder
+                    .build_unconditional_branch(done_bb)
+                    .expect("tlist store hit done");
+
+                self.builder.position_at_end(done_bb);
+                zero_i64.as_basic_value_enum()
+            }
+            _ => {
+                let function = self.current_function();
+                let is_null = self
+                    .builder
+                    .build_int_compare(IntPredicate::EQ, list_val, zero_i64, "tlist_is_null")
+                    .expect("tlist null cmp");
+                let bounds_bb = self.ctx.append_basic_block(function, "tlist_store_bounds");
+                let hit_bb = self.ctx.append_basic_block(function, "tlist_store_hit");
+                let done_bb = self.ctx.append_basic_block(function, "tlist_store_done");
+                self.builder
+                    .build_conditional_branch(is_null, done_bb, bounds_bb)
+                    .expect("tlist store null br");
+
+                self.builder.position_at_end(bounds_bb);
+                let (norm, ok) = self.emit_llvm_typed_list_bounds_check(list_val, idx_val);
+                self.builder
+                    .build_conditional_branch(ok, hit_bb, done_bb)
+                    .expect("tlist store bounds br");
+
+                self.builder.position_at_end(hit_bb);
+                let elem_ptr = self.emit_llvm_typed_list_elem_ptr(list_val, norm);
+                self.build_tbaa_store(elem_ptr, val, self.tbaa.list_data, 8);
+                self.builder
+                    .build_unconditional_branch(done_bb)
+                    .expect("tlist store hit done");
+
+                self.builder.position_at_end(done_bb);
+                zero_i64.as_basic_value_enum()
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_llvm_typed_list_store_ptr(
+        &self,
+        list_val: IntValue<'ctx>,
+        idx_val: IntValue<'ctx>,
+        tag: i64,
+        new_val: IntValue<'ctx>,
+        is_const_zero: bool,
+        retain_new: i64,
+        check_mode: i64,
+    ) -> BasicValueEnum<'ctx> {
+        let i64t = self.ctx.i64_type();
+        let zero_i64 = i64t.const_zero();
+        let should_retain_new = retain_new != 0 && !is_const_zero;
+        let needs_oob_drop = retain_new == 0 && !is_const_zero;
+        match check_mode {
+            0 => {
+                if should_retain_new {
+                    self.emit_retain_if_nonnull(tag, new_val);
+                }
+                let elem_ptr = self.emit_llvm_typed_list_elem_ptr(list_val, idx_val);
+                let old_val = self
+                    .build_tbaa_load(
+                        i64t.into(),
+                        elem_ptr,
+                        self.tbaa.list_data,
+                        8,
+                        "tlist_old_ptr",
+                    )
+                    .into_int_value();
+                self.build_tbaa_store(elem_ptr, new_val, self.tbaa.list_data, 8);
+                self.emit_release_if_nonnull(tag, old_val);
+                zero_i64.as_basic_value_enum()
+            }
+            1 => {
+                let function = self.current_function();
+                let (norm, ok) = self.emit_llvm_typed_list_bounds_check(list_val, idx_val);
+                let hit_bb = self.ctx.append_basic_block(function, "tlist_store_hit");
+                let oob_drop_opt = needs_oob_drop
+                    .then(|| self.ctx.append_basic_block(function, "tlist_oob_drop"));
+                let done_bb = self.ctx.append_basic_block(function, "tlist_store_done");
+                let miss_bb = oob_drop_opt.unwrap_or(done_bb);
+                self.builder
+                    .build_conditional_branch(ok, hit_bb, miss_bb)
+                    .expect("tlist store ptr bounds br");
+
+                self.builder.position_at_end(hit_bb);
+                if should_retain_new {
+                    self.emit_retain_if_nonnull(tag, new_val);
+                }
+                let elem_ptr = self.emit_llvm_typed_list_elem_ptr(list_val, norm);
+                let old_val = self
+                    .build_tbaa_load(
+                        i64t.into(),
+                        elem_ptr,
+                        self.tbaa.list_data,
+                        8,
+                        "tlist_old_ptr",
+                    )
+                    .into_int_value();
+                self.build_tbaa_store(elem_ptr, new_val, self.tbaa.list_data, 8);
+                self.emit_release_if_nonnull(tag, old_val);
+                self.builder
+                    .build_unconditional_branch(done_bb)
+                    .expect("tlist store ptr hit done");
+
+                if let Some(oob_drop_bb) = oob_drop_opt {
+                    self.builder.position_at_end(oob_drop_bb);
+                    self.emit_release_if_nonnull(tag, new_val);
+                    self.builder
+                        .build_unconditional_branch(done_bb)
+                        .expect("tlist oob drop done");
+                }
+
+                self.builder.position_at_end(done_bb);
+                zero_i64.as_basic_value_enum()
+            }
+            _ => {
+                let function = self.current_function();
+                let is_null = self
+                    .builder
+                    .build_int_compare(IntPredicate::EQ, list_val, zero_i64, "tlist_is_null")
+                    .expect("tlist null cmp");
+                let bounds_bb = self.ctx.append_basic_block(function, "tlist_store_bounds");
+                let hit_bb = self.ctx.append_basic_block(function, "tlist_store_hit");
+                let oob_drop_opt = needs_oob_drop
+                    .then(|| self.ctx.append_basic_block(function, "tlist_oob_drop"));
+                let done_bb = self.ctx.append_basic_block(function, "tlist_store_done");
+                let miss_bb = oob_drop_opt.unwrap_or(done_bb);
+                self.builder
+                    .build_conditional_branch(is_null, miss_bb, bounds_bb)
+                    .expect("tlist store ptr null br");
+
+                self.builder.position_at_end(bounds_bb);
+                let (norm, ok) = self.emit_llvm_typed_list_bounds_check(list_val, idx_val);
+                self.builder
+                    .build_conditional_branch(ok, hit_bb, miss_bb)
+                    .expect("tlist store ptr bounds br");
+
+                self.builder.position_at_end(hit_bb);
+                if should_retain_new {
+                    self.emit_retain_if_nonnull(tag, new_val);
+                }
+                let elem_ptr = self.emit_llvm_typed_list_elem_ptr(list_val, norm);
+                let old_val = self
+                    .build_tbaa_load(
+                        i64t.into(),
+                        elem_ptr,
+                        self.tbaa.list_data,
+                        8,
+                        "tlist_old_ptr",
+                    )
+                    .into_int_value();
+                self.build_tbaa_store(elem_ptr, new_val, self.tbaa.list_data, 8);
+                self.emit_release_if_nonnull(tag, old_val);
+                self.builder
+                    .build_unconditional_branch(done_bb)
+                    .expect("tlist store ptr hit done");
+
+                if let Some(oob_drop_bb) = oob_drop_opt {
+                    self.builder.position_at_end(oob_drop_bb);
+                    self.emit_release_if_nonnull(tag, new_val);
+                    self.builder
+                        .build_unconditional_branch(done_bb)
+                        .expect("tlist oob drop done");
+                }
+
+                self.builder.position_at_end(done_bb);
+                zero_i64.as_basic_value_enum()
+            }
         }
     }
 
@@ -2088,14 +2754,18 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
         slot_ptrs: &HashMap<u32, PointerValue<'ctx>>,
         locals: &[MirLocal],
     ) -> BasicValueEnum<'ctx> {
+        let align = Self::slot_align(offset);
         if let MirOperand::Local(base_id) = base_op {
             if let Some(slot_id) = stack_analysis.direct_slot_of(*base_id) {
                 if let Some(&slot_ptr) = slot_ptrs.get(&slot_id) {
                     let field_ptr = self.gep_i8(slot_ptr, offset, "struct_field_ptr");
-                    return self
-                        .builder
-                        .build_load(val_ty, field_ptr, "struct_field_val")
-                        .expect("load struct field");
+                    return self.build_tbaa_load(
+                        val_ty,
+                        field_ptr,
+                        self.tbaa.obj_field,
+                        align,
+                        "struct_field_val",
+                    );
                 }
             }
         }
@@ -2106,17 +2776,13 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
             0 => {
                 let base_ptr = self.ptr_from_i64(base_val, "mem_base_ptr");
                 let field_ptr = self.gep_i8(base_ptr, offset, "mem_field_ptr");
-                self.builder
-                    .build_load(val_ty, field_ptr, "mem_val")
-                    .expect("mem load")
+                self.build_tbaa_load(val_ty, field_ptr, self.tbaa.obj_field, align, "mem_val")
             }
             1 => {
                 self.emit_llvm_nonnull_trap_guard(base_val);
                 let base_ptr = self.ptr_from_i64(base_val, "mem_base_ptr");
                 let field_ptr = self.gep_i8(base_ptr, offset, "mem_field_ptr");
-                self.builder
-                    .build_load(val_ty, field_ptr, "mem_val")
-                    .expect("mem load")
+                self.build_tbaa_load(val_ty, field_ptr, self.tbaa.obj_field, align, "mem_val")
             }
             _ => {
                 let function = self.current_function();
@@ -2142,10 +2808,8 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                 self.builder.position_at_end(load_bb);
                 let base_ptr = self.ptr_from_i64(base_val, "mem_base_ptr");
                 let field_ptr = self.gep_i8(base_ptr, offset, "mem_field_ptr");
-                let loaded = self
-                    .builder
-                    .build_load(val_ty, field_ptr, "mem_val")
-                    .expect("mem load");
+                let loaded =
+                    self.build_tbaa_load(val_ty, field_ptr, self.tbaa.obj_field, align, "mem_val");
                 self.builder
                     .build_unconditional_branch(done_bb)
                     .expect("mem load done");
@@ -2179,14 +2843,13 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
         slot_ptrs: &HashMap<u32, PointerValue<'ctx>>,
         locals: &[MirLocal],
     ) -> BasicValueEnum<'ctx> {
+        let align = Self::slot_align(offset);
         let zero_i64 = self.ctx.i64_type().const_zero();
         if let MirOperand::Local(base_id) = base_op {
             if let Some(slot_id) = stack_analysis.direct_slot_of(*base_id) {
                 if let Some(&slot_ptr) = slot_ptrs.get(&slot_id) {
                     let field_ptr = self.gep_i8(slot_ptr, offset, "struct_field_ptr");
-                    self.builder
-                        .build_store(field_ptr, val)
-                        .expect("store struct field");
+                    self.build_tbaa_store(field_ptr, val, self.tbaa.obj_field, align);
                     return zero_i64.as_basic_value_enum();
                 }
             }
@@ -2198,14 +2861,14 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
             0 => {
                 let base_ptr = self.ptr_from_i64(base_val, "mem_base_ptr");
                 let field_ptr = self.gep_i8(base_ptr, offset, "mem_field_ptr");
-                self.builder.build_store(field_ptr, val).expect("mem store");
+                self.build_tbaa_store(field_ptr, val, self.tbaa.obj_field, align);
                 zero_i64.as_basic_value_enum()
             }
             1 => {
                 self.emit_llvm_nonnull_trap_guard(base_val);
                 let base_ptr = self.ptr_from_i64(base_val, "mem_base_ptr");
                 let field_ptr = self.gep_i8(base_ptr, offset, "mem_field_ptr");
-                self.builder.build_store(field_ptr, val).expect("mem store");
+                self.build_tbaa_store(field_ptr, val, self.tbaa.obj_field, align);
                 zero_i64.as_basic_value_enum()
             }
             _ => {
@@ -2230,7 +2893,7 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                 self.builder.position_at_end(store_bb);
                 let base_ptr = self.ptr_from_i64(base_val, "mem_base_ptr");
                 let field_ptr = self.gep_i8(base_ptr, offset, "mem_field_ptr");
-                self.builder.build_store(field_ptr, val).expect("mem store");
+                self.build_tbaa_store(field_ptr, val, self.tbaa.obj_field, align);
                 self.builder
                     .build_unconditional_branch(done_bb)
                     .expect("mem store done");
@@ -2259,15 +2922,13 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
         if tag == runtime::TAG_OBJECT || tag == runtime::TAG_LIST {
             let hdr_ptr = self.ptr_from_i64(val, "arc_hdr_ptr");
             let rc = self
-                .builder
-                .build_load(i64t, hdr_ptr, "arc_rc")
-                .expect("load rc")
+                .build_tbaa_load(i64t.into(), hdr_ptr, self.tbaa.arc_rc, 8, "arc_rc")
                 .into_int_value();
             let next_rc = self
                 .builder
                 .build_int_add(rc, i64t.const_int(1, false), "arc_rc_inc")
                 .expect("inc rc");
-            self.builder.build_store(hdr_ptr, next_rc).expect("store rc");
+            self.build_tbaa_store(hdr_ptr, next_rc, self.tbaa.arc_rc, 8);
         } else {
             let tag_val = i64t.const_int(tag as u64, true).as_basic_value_enum();
             self.call_rt(
@@ -2330,35 +2991,43 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
             .expect("int_to_ptr")
     }
 
-    fn load_i64_at_offset(&self, base: IntValue<'ctx>, offset: u64, name: &str) -> IntValue<'ctx> {
-        let addr = if offset == 0 {
-            base
+    fn load_i64_at_offset(
+        &self,
+        base: IntValue<'ctx>,
+        offset: u64,
+        tbaa_tag: MetadataValue<'ctx>,
+        name: &str,
+    ) -> IntValue<'ctx> {
+        let base_ptr = self.ptr_from_i64(base, name);
+        let ptr = if offset == 0 {
+            base_ptr
         } else {
-            self.builder
-                .build_int_add(base, self.ctx.i64_type().const_int(offset, false), name)
-                .expect("addr add")
+            self.gep_i8(base_ptr, offset as i64, name)
         };
-        let ptr = self.ptr_from_i64(addr, name);
-        self.builder
-            .build_load(self.ctx.i64_type(), ptr, name)
-            .expect("load i64")
-            .into_int_value()
+        self.build_tbaa_load(
+            self.ctx.i64_type().into(),
+            ptr,
+            tbaa_tag,
+            Self::slot_align(offset as i64),
+            name,
+        )
+        .into_int_value()
     }
 
-    fn store_i64_at_offset(&self, base: IntValue<'ctx>, offset: u64, value: IntValue<'ctx>) {
-        let addr = if offset == 0 {
-            base
+    fn store_i64_at_offset(
+        &self,
+        base: IntValue<'ctx>,
+        offset: u64,
+        value: IntValue<'ctx>,
+        tbaa_tag: MetadataValue<'ctx>,
+    ) {
+        let base_ptr = self.ptr_from_i64(base, "store_base_ptr");
+        let ptr = if offset == 0 {
+            base_ptr
         } else {
-            self.builder
-                .build_int_add(
-                    base,
-                    self.ctx.i64_type().const_int(offset, false),
-                    "store_addr",
-                )
-                .expect("store addr add")
+            self.gep_i8(base_ptr, offset as i64, "store_ptr")
         };
-        let ptr = self.ptr_from_i64(addr, "store_ptr");
-        self.builder.build_store(ptr, value).expect("store i64");
+        self.build_tbaa_store(ptr, value, tbaa_tag, Self::slot_align(offset as i64));
     }
 
     fn emit_nullable_i64_header_load(
@@ -2389,7 +3058,7 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
         let null_end = self.builder.get_insert_block().expect("null end");
 
         self.builder.position_at_end(load_bb);
-        let loaded = self.load_i64_at_offset(ptr, offset, name);
+        let loaded = self.load_i64_at_offset(ptr, offset, self.tbaa.list_hdr, name);
         self.builder
             .build_unconditional_branch(done_bb)
             .expect("rtfast load done");
@@ -2432,8 +3101,12 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
         let zero_end = self.builder.get_insert_block().expect("list zero end");
 
         self.builder.position_at_end(nonnull_bb);
-        let len =
-            self.load_i64_at_offset(ptr, TALQOR_CONTAINER_LEN_OFFSET as u64, "rtfast_list_len");
+        let len = self.load_i64_at_offset(
+            ptr,
+            TALQOR_CONTAINER_LEN_OFFSET as u64,
+            self.tbaa.list_hdr,
+            "rtfast_list_len",
+        );
         let is_neg = self
             .builder
             .build_int_compare(IntPredicate::SLT, idx, zero, "rtfast_list_idx_neg")
@@ -2464,8 +3137,13 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
             .expect("list bounds branch");
 
         self.builder.position_at_end(load_bb);
-        let data_ptr =
-            self.load_i64_at_offset(ptr, TALQOR_LIST_DATA_PTR_OFFSET as u64, "rtfast_list_data");
+        let data_i64 = self.load_i64_at_offset(
+            ptr,
+            TALQOR_LIST_DATA_PTR_OFFSET as u64,
+            self.tbaa.list_hdr,
+            "rtfast_list_data",
+        );
+        let data_ptr = self.ptr_from_i64(data_i64, "rtfast_list_data_ptr");
         let byte_offset = self
             .builder
             .build_int_mul(
@@ -2476,11 +3154,25 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                 "rtfast_list_elem_offset",
             )
             .expect("list elem offset");
-        let elem_addr = self
-            .builder
-            .build_int_add(data_ptr, byte_offset, "rtfast_list_elem_addr")
-            .expect("list elem addr");
-        let loaded = self.load_i64_at_offset(elem_addr, 0, "rtfast_list_elem");
+        let elem_ptr = unsafe {
+            self.builder
+                .build_in_bounds_gep(
+                    self.ctx.i8_type(),
+                    data_ptr,
+                    &[byte_offset],
+                    "rtfast_list_elem_ptr",
+                )
+                .expect("list elem gep")
+        };
+        let loaded = self
+            .build_tbaa_load(
+                self.ctx.i64_type().into(),
+                elem_ptr,
+                self.tbaa.list_data,
+                8,
+                "rtfast_list_elem",
+            )
+            .into_int_value();
         self.builder
             .build_unconditional_branch(done_bb)
             .expect("list load done");
@@ -2496,10 +3188,19 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
     }
 
     fn emit_buffer_i64_push_unchecked(&self, ptr: IntValue<'ctx>, value: IntValue<'ctx>) {
-        let len =
-            self.load_i64_at_offset(ptr, TALQOR_CONTAINER_LEN_OFFSET as u64, "typed_buffer_len");
-        let data_ptr =
-            self.load_i64_at_offset(ptr, TALQOR_LIST_DATA_PTR_OFFSET as u64, "typed_buffer_data");
+        let len = self.load_i64_at_offset(
+            ptr,
+            TALQOR_CONTAINER_LEN_OFFSET as u64,
+            self.tbaa.list_hdr,
+            "typed_buffer_len",
+        );
+        let data_i64 = self.load_i64_at_offset(
+            ptr,
+            TALQOR_LIST_DATA_PTR_OFFSET as u64,
+            self.tbaa.list_hdr,
+            "typed_buffer_data",
+        );
+        let data_ptr = self.ptr_from_i64(data_i64, "typed_buffer_data_ptr");
         let byte_offset = self
             .builder
             .build_int_mul(
@@ -2510,11 +3211,17 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                 "typed_buffer_store_offset",
             )
             .expect("typed buffer store offset");
-        let elem_addr = self
-            .builder
-            .build_int_add(data_ptr, byte_offset, "typed_buffer_store_addr")
-            .expect("typed buffer store addr");
-        self.store_i64_at_offset(elem_addr, 0, value);
+        let elem_ptr = unsafe {
+            self.builder
+                .build_in_bounds_gep(
+                    self.ctx.i8_type(),
+                    data_ptr,
+                    &[byte_offset],
+                    "typed_buffer_store_ptr",
+                )
+                .expect("typed buffer store gep")
+        };
+        self.build_tbaa_store(elem_ptr, value, self.tbaa.list_data, 8);
         let next_len = self
             .builder
             .build_int_add(
@@ -2523,7 +3230,12 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                 "typed_buffer_next_len",
             )
             .expect("typed buffer next len");
-        self.store_i64_at_offset(ptr, TALQOR_CONTAINER_LEN_OFFSET as u64, next_len);
+        self.store_i64_at_offset(
+            ptr,
+            TALQOR_CONTAINER_LEN_OFFSET as u64,
+            next_len,
+            self.tbaa.list_hdr,
+        );
     }
 
     fn emit_buffer_i64_load_unchecked(
@@ -2531,11 +3243,13 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
         ptr: IntValue<'ctx>,
         idx: IntValue<'ctx>,
     ) -> IntValue<'ctx> {
-        let data_ptr = self.load_i64_at_offset(
+        let data_i64 = self.load_i64_at_offset(
             ptr,
             TALQOR_LIST_DATA_PTR_OFFSET as u64,
+            self.tbaa.list_hdr,
             "typed_buffer_slice",
         );
+        let data_ptr = self.ptr_from_i64(data_i64, "typed_buffer_data_ptr");
         let byte_offset = self
             .builder
             .build_int_mul(
@@ -2546,11 +3260,24 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                 "typed_buffer_load_offset",
             )
             .expect("typed buffer load offset");
-        let elem_addr = self
-            .builder
-            .build_int_add(data_ptr, byte_offset, "typed_buffer_load_addr")
-            .expect("typed buffer load addr");
-        self.load_i64_at_offset(elem_addr, 0, "typed_buffer_element")
+        let elem_ptr = unsafe {
+            self.builder
+                .build_in_bounds_gep(
+                    self.ctx.i8_type(),
+                    data_ptr,
+                    &[byte_offset],
+                    "typed_buffer_load_ptr",
+                )
+                .expect("typed buffer load gep")
+        };
+        self.build_tbaa_load(
+            self.ctx.i64_type().into(),
+            elem_ptr,
+            self.tbaa.list_data,
+            8,
+            "typed_buffer_element",
+        )
+        .into_int_value()
     }
 
     fn emit_guarded_vector_load(
@@ -2582,8 +3309,12 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
         let zero_end = self.builder.get_insert_block().expect("vec zero end");
 
         self.builder.position_at_end(nonnull_bb);
-        let len =
-            self.load_i64_at_offset(ptr, TALQOR_CONTAINER_LEN_OFFSET as u64, "rtfast_vec_len");
+        let len = self.load_i64_at_offset(
+            ptr,
+            TALQOR_CONTAINER_LEN_OFFSET as u64,
+            self.tbaa.list_hdr,
+            "rtfast_vec_len",
+        );
         let is_neg = self
             .builder
             .build_int_compare(IntPredicate::SLT, idx, zero_i64, "rtfast_idx_neg")
@@ -2614,8 +3345,13 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
             .expect("vec bounds branch");
 
         self.builder.position_at_end(load_bb);
-        let data_ptr =
-            self.load_i64_at_offset(ptr, TALQOR_VECTOR_DATA_PTR_OFFSET as u64, "rtfast_vec_data");
+        let data_i64 = self.load_i64_at_offset(
+            ptr,
+            TALQOR_VECTOR_DATA_PTR_OFFSET as u64,
+            self.tbaa.list_hdr,
+            "rtfast_vec_data",
+        );
+        let data_ptr = self.ptr_from_i64(data_i64, "rtfast_vec_data_ptr");
         let elem_offset = self
             .builder
             .build_int_mul(
@@ -2626,15 +3362,24 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                 "rtfast_elem_offset",
             )
             .expect("elem offset");
-        let elem_addr = self
-            .builder
-            .build_int_add(data_ptr, elem_offset, "rtfast_elem_addr")
-            .expect("elem addr");
-        let elem_ptr = self.ptr_from_i64(elem_addr, "rtfast_elem_ptr");
+        let elem_ptr = unsafe {
+            self.builder
+                .build_in_bounds_gep(
+                    self.ctx.i8_type(),
+                    data_ptr,
+                    &[elem_offset],
+                    "rtfast_elem_ptr",
+                )
+                .expect("vec elem gep")
+        };
         let loaded = self
-            .builder
-            .build_load(self.ctx.f64_type(), elem_ptr, "rtfast_vec_value")
-            .expect("load vec value")
+            .build_tbaa_load(
+                self.ctx.f64_type().into(),
+                elem_ptr,
+                self.tbaa.list_data,
+                8,
+                "rtfast_vec_value",
+            )
             .into_float_value();
         self.builder
             .build_unconditional_branch(done_bb)
@@ -2655,8 +3400,13 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
         ptr: IntValue<'ctx>,
         idx: IntValue<'ctx>,
     ) -> inkwell::values::FloatValue<'ctx> {
-        let data_ptr =
-            self.load_i64_at_offset(ptr, TALQOR_VECTOR_DATA_PTR_OFFSET as u64, "rtfast_vec_data");
+        let data_i64 = self.load_i64_at_offset(
+            ptr,
+            TALQOR_VECTOR_DATA_PTR_OFFSET as u64,
+            self.tbaa.list_hdr,
+            "rtfast_vec_data",
+        );
+        let data_ptr = self.ptr_from_i64(data_i64, "rtfast_vec_data_ptr");
         let elem_offset = self
             .builder
             .build_left_shift(
@@ -2665,15 +3415,24 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                 "rtfast_elem_offset",
             )
             .expect("elem offset");
-        let elem_addr = self
-            .builder
-            .build_int_add(data_ptr, elem_offset, "rtfast_elem_addr")
-            .expect("elem addr");
-        let elem_ptr = self.ptr_from_i64(elem_addr, "rtfast_elem_ptr");
-        self.builder
-            .build_load(self.ctx.f64_type(), elem_ptr, "rtfast_vec_value")
-            .expect("load vec value")
-            .into_float_value()
+        let elem_ptr = unsafe {
+            self.builder
+                .build_in_bounds_gep(
+                    self.ctx.i8_type(),
+                    data_ptr,
+                    &[elem_offset],
+                    "rtfast_elem_ptr",
+                )
+                .expect("vec elem gep")
+        };
+        self.build_tbaa_load(
+            self.ctx.f64_type().into(),
+            elem_ptr,
+            self.tbaa.list_data,
+            8,
+            "rtfast_vec_value",
+        )
+        .into_float_value()
     }
 
     fn try_emit_decorated_int_append(
@@ -4741,6 +5500,639 @@ mod tests {
             !body.contains("call i64 @talqor_intrinsic_ptr_offset"),
             "expected ptr_offset fast path to inline without runtime call:\n{}",
             body
+        );
+    }
+
+    #[test]
+    fn llvm_declares_milestone_2b_typed_list_runtime_and_intrinsic_symbols() {
+        use crate::hir::TyKind;
+        use crate::mir::*;
+
+        let mir = MirModule {
+            externs: vec![],
+            type_layouts: Default::default(),
+            functions: vec![MirFunction {
+                name: "__talqor_main".into(),
+                sig: MirFuncSig {
+                    params: vec![],
+                    return_ty: TyKind::Void,
+                },
+                locals: vec![],
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![],
+                    terminator: Some(MirTerminator::ReturnVoid),
+                }],
+                is_closure_body: false,
+                is_async_resume: false,
+                moved_locals: Default::default(),
+            }],
+        };
+
+        let ir = lower_mir_to_ir(&mir);
+        let expected_decls = [
+            "declare i64 @talqor_typed_list_with_capacity(i64, i64)",
+            "declare i64 @talqor_typed_list_fill_i64(i64, i64, i64)",
+            "declare i64 @talqor_typed_list_fill_f64(double, i64)",
+            "declare i64 @talqor_list_fill_dynamic(i64, i64, i64)",
+            "declare void @talqor_typed_list_push_i64(i64, i64)",
+            "declare void @talqor_typed_list_push_f64(i64, double)",
+            "declare void @talqor_typed_list_push_ptr(i64, i64, i64, i64)",
+            "declare i64 @talqor_list_clone_to_dynamic(i64)",
+            "declare i64 @talqor_list_clone_to_typed(i64, i64)",
+            "declare i64 @talqor_list_cast_from_tagged(i64, i64, i64)",
+            "declare i64 @talqor_intrinsic_typed_list_load_i64(i64, i64, i64)",
+            "declare double @talqor_intrinsic_typed_list_load_f64(i64, i64, i64)",
+            "declare i64 @talqor_intrinsic_typed_list_load_ptr(i64, i64, i64, i64)",
+            "declare void @talqor_intrinsic_typed_list_store_i64(i64, i64, i64, i64)",
+            "declare void @talqor_intrinsic_typed_list_store_f64(i64, i64, double, i64)",
+            "declare void @talqor_intrinsic_typed_list_store_ptr(i64, i64, i64, i64, i64, i64)",
+        ];
+        for decl in expected_decls {
+            assert!(
+                ir.contains(decl),
+                "missing expected Milestone 2B runtime declaration `{}` in IR:\n{}",
+                decl,
+                ir
+            );
+        }
+    }
+
+    #[test]
+    fn llvm_typed_list_fast_paths_emit_3_tier_checks_gep_idiom_and_4_region_tbaa() {
+        use crate::hir::TyKind;
+        use crate::mir::opt::MirRuntimeIntrinsic;
+        use crate::mir::*;
+        use crate::runtime;
+
+        let unchecked_fn = MirFunction {
+            name: "unchecked_i64_f64".into(),
+            sig: MirFuncSig {
+                params: vec![
+                    TyKind::Int64,
+                    TyKind::Int64,
+                    TyKind::Int64,
+                    TyKind::Int64,
+                    TyKind::Float64,
+                ],
+                return_ty: TyKind::Float64,
+            },
+            locals: vec![
+                MirLocal {
+                    id: 0,
+                    name: "xs".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 1,
+                    name: "fs".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 2,
+                    name: "idx".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 3,
+                    name: "vi".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 4,
+                    name: "vf".into(),
+                    ty: TyKind::Float64,
+                },
+                MirLocal {
+                    id: 5,
+                    name: "tmp".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 6,
+                    name: "ri".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 7,
+                    name: "rf".into(),
+                    ty: TyKind::Float64,
+                },
+            ],
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![
+                    MirStmt::Assign(
+                        5,
+                        MirRValue::RuntimeCall {
+                            func: MirRuntimeIntrinsic::TypedListStoreI64
+                                .runtime_name()
+                                .into(),
+                            args: vec![
+                                MirOperand::Local(0),
+                                MirOperand::Local(2),
+                                MirOperand::Local(3),
+                                MirOperand::ConstInt(0),
+                            ],
+                            arg_types: vec![
+                                TyKind::list_of(TyKind::Int64),
+                                TyKind::Int64,
+                                TyKind::Int64,
+                                TyKind::Int64,
+                            ],
+                            ret_ty: TyKind::Void,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        6,
+                        MirRValue::RuntimeCall {
+                            func: MirRuntimeIntrinsic::TypedListLoadI64
+                                .runtime_name()
+                                .into(),
+                            args: vec![
+                                MirOperand::Local(0),
+                                MirOperand::Local(2),
+                                MirOperand::ConstInt(0),
+                            ],
+                            arg_types: vec![
+                                TyKind::list_of(TyKind::Int64),
+                                TyKind::Int64,
+                                TyKind::Int64,
+                            ],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        5,
+                        MirRValue::RuntimeCall {
+                            func: MirRuntimeIntrinsic::TypedListStoreF64
+                                .runtime_name()
+                                .into(),
+                            args: vec![
+                                MirOperand::Local(1),
+                                MirOperand::Local(6),
+                                MirOperand::Local(4),
+                                MirOperand::ConstInt(0),
+                            ],
+                            arg_types: vec![
+                                TyKind::list_of(TyKind::Float64),
+                                TyKind::Int64,
+                                TyKind::Float64,
+                                TyKind::Int64,
+                            ],
+                            ret_ty: TyKind::Void,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        7,
+                        MirRValue::RuntimeCall {
+                            func: MirRuntimeIntrinsic::TypedListLoadF64
+                                .runtime_name()
+                                .into(),
+                            args: vec![
+                                MirOperand::Local(1),
+                                MirOperand::Local(2),
+                                MirOperand::ConstInt(0),
+                            ],
+                            arg_types: vec![
+                                TyKind::list_of(TyKind::Float64),
+                                TyKind::Int64,
+                                TyKind::Int64,
+                            ],
+                            ret_ty: TyKind::Float64,
+                        },
+                    ),
+                ],
+                terminator: Some(MirTerminator::Return(MirOperand::Local(7))),
+            }],
+            is_closure_body: false,
+            is_async_resume: false,
+            moved_locals: Default::default(),
+        };
+
+        let checked_scalars_fn = MirFunction {
+            name: "checked_mode1_and_mode2_scalars".into(),
+            sig: MirFuncSig {
+                params: vec![
+                    TyKind::Int64,
+                    TyKind::Int64,
+                    TyKind::Int64,
+                    TyKind::Int64,
+                    TyKind::Float64,
+                ],
+                return_ty: TyKind::Float64,
+            },
+            locals: vec![
+                MirLocal {
+                    id: 0,
+                    name: "xs".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 1,
+                    name: "fs".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 2,
+                    name: "idx".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 3,
+                    name: "vi".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 4,
+                    name: "vf".into(),
+                    ty: TyKind::Float64,
+                },
+                MirLocal {
+                    id: 5,
+                    name: "tmp".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 6,
+                    name: "ri".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 7,
+                    name: "rf".into(),
+                    ty: TyKind::Float64,
+                },
+            ],
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![
+                    MirStmt::Assign(
+                        5,
+                        MirRValue::RuntimeCall {
+                            func: MirRuntimeIntrinsic::TypedListStoreI64
+                                .runtime_name()
+                                .into(),
+                            args: vec![
+                                MirOperand::Local(0),
+                                MirOperand::Local(2),
+                                MirOperand::Local(3),
+                                MirOperand::ConstInt(1),
+                            ],
+                            arg_types: vec![
+                                TyKind::list_of(TyKind::Int64),
+                                TyKind::Int64,
+                                TyKind::Int64,
+                                TyKind::Int64,
+                            ],
+                            ret_ty: TyKind::Void,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        6,
+                        MirRValue::RuntimeCall {
+                            func: MirRuntimeIntrinsic::TypedListLoadI64
+                                .runtime_name()
+                                .into(),
+                            args: vec![
+                                MirOperand::Local(0),
+                                MirOperand::Local(2),
+                                MirOperand::ConstInt(1),
+                            ],
+                            arg_types: vec![
+                                TyKind::list_of(TyKind::Int64),
+                                TyKind::Int64,
+                                TyKind::Int64,
+                            ],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        5,
+                        MirRValue::RuntimeCall {
+                            func: MirRuntimeIntrinsic::TypedListStoreF64
+                                .runtime_name()
+                                .into(),
+                            args: vec![
+                                MirOperand::Local(1),
+                                MirOperand::Local(6),
+                                MirOperand::Local(4),
+                                MirOperand::ConstInt(2),
+                            ],
+                            arg_types: vec![
+                                TyKind::list_of(TyKind::Float64),
+                                TyKind::Int64,
+                                TyKind::Float64,
+                                TyKind::Int64,
+                            ],
+                            ret_ty: TyKind::Void,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        7,
+                        MirRValue::RuntimeCall {
+                            func: MirRuntimeIntrinsic::TypedListLoadF64
+                                .runtime_name()
+                                .into(),
+                            args: vec![
+                                MirOperand::Local(1),
+                                MirOperand::Local(2),
+                                MirOperand::ConstInt(2),
+                            ],
+                            arg_types: vec![
+                                TyKind::list_of(TyKind::Float64),
+                                TyKind::Int64,
+                                TyKind::Int64,
+                            ],
+                            ret_ty: TyKind::Float64,
+                        },
+                    ),
+                ],
+                terminator: Some(MirTerminator::Return(MirOperand::Local(7))),
+            }],
+            is_closure_body: false,
+            is_async_resume: false,
+            moved_locals: Default::default(),
+        };
+
+        let ptr_load_mode0_fn = MirFunction {
+            name: "ptr_load_mode0".into(),
+            sig: MirFuncSig {
+                params: vec![TyKind::Int64, TyKind::Int64],
+                return_ty: TyKind::Int64,
+            },
+            locals: vec![
+                MirLocal {
+                    id: 0,
+                    name: "objs".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 1,
+                    name: "idx".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 2,
+                    name: "elem".into(),
+                    ty: TyKind::Int64,
+                },
+            ],
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![MirStmt::Assign(
+                    2,
+                    MirRValue::RuntimeCall {
+                        func: MirRuntimeIntrinsic::TypedListLoadPtr
+                            .runtime_name()
+                            .into(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::Local(1),
+                            MirOperand::ConstInt(runtime::TAG_OBJECT),
+                            MirOperand::ConstInt(0),
+                        ],
+                        arg_types: vec![
+                            TyKind::Int64,
+                            TyKind::Int64,
+                            TyKind::Int64,
+                            TyKind::Int64,
+                        ],
+                        ret_ty: TyKind::Int64,
+                    },
+                )],
+                terminator: Some(MirTerminator::Return(MirOperand::Local(2))),
+            }],
+            is_closure_body: false,
+            is_async_resume: false,
+            moved_locals: Default::default(),
+        };
+
+        let ptr_store_and_obj_field_fn = MirFunction {
+            name: "ptr_store_mode2_and_obj_field".into(),
+            sig: MirFuncSig {
+                params: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                return_ty: TyKind::Int64,
+            },
+            locals: vec![
+                MirLocal {
+                    id: 0,
+                    name: "objs".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 1,
+                    name: "idx".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 2,
+                    name: "obj".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 3,
+                    name: "tmp".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 4,
+                    name: "field_val".into(),
+                    ty: TyKind::Int64,
+                },
+            ],
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![
+                    MirStmt::Assign(
+                        3,
+                        MirRValue::RuntimeCall {
+                            func: MirRuntimeIntrinsic::TypedListStorePtr
+                                .runtime_name()
+                                .into(),
+                            args: vec![
+                                MirOperand::Local(0),
+                                MirOperand::Local(1),
+                                MirOperand::ConstInt(runtime::TAG_OBJECT),
+                                MirOperand::Local(2),
+                                MirOperand::ConstInt(1),
+                                MirOperand::ConstInt(1),
+                            ],
+                            arg_types: vec![
+                                TyKind::Int64,
+                                TyKind::Int64,
+                                TyKind::Int64,
+                                TyKind::Int64,
+                                TyKind::Int64,
+                                TyKind::Int64,
+                            ],
+                            ret_ty: TyKind::Void,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        3,
+                        MirRValue::RuntimeCall {
+                            func: MirRuntimeIntrinsic::TypedListStorePtr
+                                .runtime_name()
+                                .into(),
+                            args: vec![
+                                MirOperand::Local(0),
+                                MirOperand::Local(1),
+                                MirOperand::ConstInt(runtime::TAG_OBJECT),
+                                MirOperand::Local(2),
+                                MirOperand::ConstInt(0),
+                                MirOperand::ConstInt(2),
+                            ],
+                            arg_types: vec![
+                                TyKind::Int64,
+                                TyKind::Int64,
+                                TyKind::Int64,
+                                TyKind::Int64,
+                                TyKind::Int64,
+                                TyKind::Int64,
+                            ],
+                            ret_ty: TyKind::Void,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        4,
+                        MirRValue::RuntimeCall {
+                            func: MirRuntimeIntrinsic::MemLoadI64.runtime_name().into(),
+                            args: vec![
+                                MirOperand::Local(2),
+                                MirOperand::ConstInt(24),
+                                MirOperand::ConstInt(0),
+                            ],
+                            arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ),
+                ],
+                terminator: Some(MirTerminator::Return(MirOperand::Local(4))),
+            }],
+            is_closure_body: false,
+            is_async_resume: false,
+            moved_locals: Default::default(),
+        };
+
+        let mir = MirModule {
+            externs: vec![],
+            type_layouts: Default::default(),
+            functions: vec![
+                unchecked_fn,
+                checked_scalars_fn,
+                ptr_load_mode0_fn,
+                ptr_store_and_obj_field_fn,
+            ],
+        };
+
+        // lower_mir_to_ir runs `module.verify()` (including LLVM 18 TBAAVerifier).
+        let ir = lower_mir_to_ir(&mir);
+
+        // 1. check_mode == 0 scalar loads/stores: single basic block b0, zero branches, zero C calls,
+        //    zero bitcasts, and inttoptr(%data_i64) BEFORE shl + inbounds i8 GEP.
+        let unchecked_body = extract_llvm_fn(&ir, "unchecked_i64_f64");
+        assert!(
+            !unchecked_body.contains("icmp")
+                && !unchecked_body.contains("select ")
+                && !unchecked_body.contains("tlist_load_hit")
+                && !unchecked_body.contains("tlist_store_hit")
+                && !unchecked_body.contains("tlist_load_bounds")
+                && !unchecked_body.contains("tlist_store_bounds"),
+            "check_mode == 0 must emit single-block unchecked IR with zero branches or compares:\n{}",
+            unchecked_body
+        );
+        assert!(
+            !unchecked_body.contains("call ") && !unchecked_body.contains("bitcast"),
+            "check_mode == 0 scalar i64/f64 must emit zero C calls and zero bitcasts:\n{}",
+            unchecked_body
+        );
+        assert!(
+            unchecked_body.contains("store double ") && unchecked_body.contains("load double, ptr "),
+            "TypedListStoreF64 / TypedListLoadF64 must load/store `double` directly:\n{}",
+            unchecked_body
+        );
+        let inttoptr_pos = unchecked_body
+            .find("%tlist_data_ptr = inttoptr i64 %tlist_data_i64 to ptr")
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected `%tlist_data_ptr = inttoptr i64 %tlist_data_i64 to ptr`:\n{}",
+                    unchecked_body
+                )
+            });
+        let shl_pos = unchecked_body
+            .find("%tlist_byte_off = shl i64 ")
+            .unwrap_or_else(|| panic!("expected `%tlist_byte_off = shl i64`:\n{}", unchecked_body));
+        let gep_pos = unchecked_body
+            .find("%tlist_elem_ptr = getelementptr inbounds i8, ptr %tlist_data_ptr, i64 %tlist_byte_off")
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected inbounds i8 GEP on `%tlist_data_ptr` with `%tlist_byte_off`:\n{}",
+                    unchecked_body
+                )
+            });
+        assert!(
+            inttoptr_pos < shl_pos && shl_pos < gep_pos,
+            "data_ptr inttoptr must precede shl + inbounds GEP for LICM/SCEV/LoopVectorize:\n{}",
+            unchecked_body
+        );
+
+        // 2. check_mode == 1 & check_mode == 2 scalar loads/stores: zero C calls, zero bitcasts,
+        //    negative index `select` + single unsigned `icmp ult i64` + soft default phi.
+        let checked_body = extract_llvm_fn(&ir, "checked_mode1_and_mode2_scalars");
+        assert!(
+            !checked_body.contains("call ") && !checked_body.contains("bitcast"),
+            "checked scalar TypedList* fast paths must emit zero C calls and zero bitcasts even on OOB/null:\n{}",
+            checked_body
+        );
+        assert!(
+            checked_body.contains("tlist_is_null = icmp eq i64")
+                && checked_body.contains("select i1")
+                && checked_body.contains("icmp ult i64"),
+            "expected null guard (mode 2), negative-index select, and single unsigned ult bounds check:\n{}",
+            checked_body
+        );
+
+        // 3. TypedListLoadPtr (TAG_OBJECT, check_mode == 0): inline ref_count += 1 retain, zero C calls!
+        let ptr_load_body = extract_llvm_fn(&ir, "ptr_load_mode0");
+        assert!(
+            !ptr_load_body.contains("call ")
+                && !ptr_load_body.contains("@talqor_arc_retain")
+                && ptr_load_body.contains("arc_ret_body:")
+                && ptr_load_body.contains("add i64 %arc_rc, 1"),
+            "TypedListLoadPtr(TAG_OBJECT, mode 0) must inline ref_count += 1 with zero C calls:\n{}",
+            ptr_load_body
+        );
+
+        // 4. TypedListStorePtr: inline retain-before-release + cold tlist_oob_drop when retain_new == 0.
+        let ptr_store_body = extract_llvm_fn(&ir, "ptr_store_mode2_and_obj_field");
+        assert!(
+            !ptr_store_body.contains("@talqor_arc_retain")
+                && ptr_store_body.contains("tlist_oob_drop:")
+                && ptr_store_body.contains("call void @talqor_arc_release("),
+            "TypedListStorePtr must inline TAG_OBJECT retain and emit cold tlist_oob_drop for moved values:\n{}",
+            ptr_store_body
+        );
+
+        // 5. 4-region struct-path TBAA hierarchy under root "Talqor TBAA".
+        assert!(ir.contains("!\"Talqor TBAA\""), "missing TBAA root:\n{}", ir);
+        for region in [
+            "!\"talqor_arc_rc\"",
+            "!\"talqor_list_hdr\"",
+            "!\"talqor_list_data\"",
+            "!\"talqor_obj_field\"",
+        ] {
+            assert!(
+                ir.contains(region),
+                "missing disjoint struct-path TBAA region {} in IR:\n{}",
+                region,
+                ir
+            );
+        }
+        assert!(
+            unchecked_body.matches("!tbaa !").count() >= 8,
+            "expected !tbaa metadata on both list_hdr data_ptr loads and list_data element loads/stores:\n{}",
+            unchecked_body
         );
     }
 }

@@ -904,4 +904,191 @@ mod tests {
             .collect();
         assert_eq!(kept_dsts, vec![1, 2, 4, 6]);
     }
+
+    #[test]
+    fn dce_eliminates_unused_typed_list_loads_and_preserves_stores_and_released_loads() {
+        let locals = vec![
+            MirLocal {
+                id: 0,
+                name: "xs".to_string(),
+                ty: TyKind::list_of(TyKind::Int64),
+            },
+            MirLocal {
+                id: 1,
+                name: "_dead_i64".to_string(),
+                ty: TyKind::Int64,
+            },
+            MirLocal {
+                id: 2,
+                name: "_dead_f64".to_string(),
+                ty: TyKind::Float64,
+            },
+            MirLocal {
+                id: 3,
+                name: "_dead_ptr".to_string(),
+                ty: TyKind::Int64,
+            },
+            MirLocal {
+                id: 4,
+                name: "live_ptr".to_string(),
+                ty: TyKind::Int64,
+            },
+            MirLocal {
+                id: 5,
+                name: "_rel".to_string(),
+                ty: TyKind::Int64,
+            },
+            MirLocal {
+                id: 6,
+                name: "_store_i64".to_string(),
+                ty: TyKind::Int64,
+            },
+            MirLocal {
+                id: 7,
+                name: "_store_f64".to_string(),
+                ty: TyKind::Int64,
+            },
+            MirLocal {
+                id: 8,
+                name: "_store_ptr".to_string(),
+                ty: TyKind::Int64,
+            },
+        ];
+        let mut module = single_block_module(
+            vec![
+                MirStmt::Assign(
+                    1,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_intrinsic_typed_list_load_i64".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(0),
+                            MirOperand::ConstInt(1),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+                MirStmt::Assign(
+                    2,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_intrinsic_typed_list_load_f64".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(0),
+                            MirOperand::ConstInt(1),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Float64,
+                    },
+                ),
+                MirStmt::Assign(
+                    3,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_intrinsic_typed_list_load_ptr".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(0),
+                            MirOperand::ConstInt(crate::runtime::TAG_STRING),
+                            MirOperand::ConstInt(1),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+                MirStmt::Assign(
+                    4,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_intrinsic_typed_list_load_ptr".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(1),
+                            MirOperand::ConstInt(crate::runtime::TAG_STRING),
+                            MirOperand::ConstInt(1),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+                MirStmt::Assign(
+                    5,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_arc_release".to_string(),
+                        args: vec![
+                            MirOperand::ConstInt(crate::runtime::TAG_STRING),
+                            MirOperand::Local(4),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Void,
+                    },
+                ),
+                MirStmt::Assign(
+                    6,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_intrinsic_typed_list_store_i64".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(0),
+                            MirOperand::ConstInt(99),
+                            MirOperand::ConstInt(1),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Void,
+                    },
+                ),
+                MirStmt::Assign(
+                    7,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_intrinsic_typed_list_store_f64".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(0),
+                            MirOperand::ConstFloat(3.25),
+                            MirOperand::ConstInt(1),
+                        ],
+                        arg_types: vec![
+                            TyKind::Int64,
+                            TyKind::Int64,
+                            TyKind::Float64,
+                            TyKind::Int64,
+                        ],
+                        ret_ty: TyKind::Void,
+                    },
+                ),
+                MirStmt::Assign(
+                    8,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_intrinsic_typed_list_store_ptr".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(0),
+                            MirOperand::ConstInt(crate::runtime::TAG_STRING),
+                            MirOperand::ConstInt(0),
+                            MirOperand::ConstInt(0),
+                            MirOperand::ConstInt(1),
+                        ],
+                        arg_types: vec![
+                            TyKind::Int64,
+                            TyKind::Int64,
+                            TyKind::Int64,
+                            TyKind::Int64,
+                            TyKind::Int64,
+                            TyKind::Int64,
+                        ],
+                        ret_ty: TyKind::Void,
+                    },
+                ),
+            ],
+            locals,
+        );
+
+        let result = DeadAssignElimPass.run(&mut module, &mut PassContext::new(OptLevel::O2));
+        assert!(result.changed);
+        let kept_dsts: Vec<LocalId> = module.functions[0].blocks[0]
+            .stmts
+            .iter()
+            .map(|MirStmt::Assign(dst, _)| *dst)
+            .collect();
+        assert_eq!(kept_dsts, vec![4, 5, 6, 7, 8]);
+    }
 }

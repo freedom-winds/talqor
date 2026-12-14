@@ -42,6 +42,8 @@ const I64: Type = types::I64;
 const F64: Type = types::F64;
 const TALQOR_CONTAINER_LEN_OFFSET: i32 = 8;
 const TALQOR_LIST_DATA_PTR_OFFSET: i32 = 16;
+#[allow(dead_code)]
+const TALQOR_LIST_CAP_OFFSET: i32 = 24;
 const TALQOR_VECTOR_DATA_PTR_OFFSET: i32 = 16;
 const TALQOR_VECTOR_ELEMENT_BYTES: i64 = 8;
 const TALQOR_LIST_I64_ELEMENT_BYTES: i64 = 8;
@@ -204,6 +206,49 @@ impl<M: Module> CraneliftCompiler<M> {
             ("talqor_list_set", &[I64, I64, I64, I64], None),
             ("talqor_list_set_f64", &[I64, I64, F64], None),
             ("talqor_list_slice", &[I64, I64, I64], Some(I64)),
+            // --- Milestone 2B unboxed typed list runtime & intrinsic fallbacks ---
+            ("talqor_typed_list_with_capacity", &[I64, I64], Some(I64)),
+            ("talqor_typed_list_fill_i64", &[I64, I64, I64], Some(I64)),
+            ("talqor_typed_list_fill_f64", &[F64, I64], Some(I64)),
+            ("talqor_list_fill_dynamic", &[I64, I64, I64], Some(I64)),
+            ("talqor_typed_list_push_i64", &[I64, I64], None),
+            ("talqor_typed_list_push_f64", &[I64, F64], None),
+            ("talqor_typed_list_push_ptr", &[I64, I64, I64, I64], None),
+            ("talqor_list_clone_to_dynamic", &[I64], Some(I64)),
+            ("talqor_list_clone_to_typed", &[I64, I64], Some(I64)),
+            ("talqor_list_cast_from_tagged", &[I64, I64, I64], Some(I64)),
+            ("talqor_infer_erased_any_tag", &[I64], Some(I64)),
+            ("talqor_negative_repeat_error", &[], None),
+            (
+                "talqor_intrinsic_typed_list_load_i64",
+                &[I64, I64, I64],
+                Some(I64),
+            ),
+            (
+                "talqor_intrinsic_typed_list_load_f64",
+                &[I64, I64, I64],
+                Some(F64),
+            ),
+            (
+                "talqor_intrinsic_typed_list_load_ptr",
+                &[I64, I64, I64, I64],
+                Some(I64),
+            ),
+            (
+                "talqor_intrinsic_typed_list_store_i64",
+                &[I64, I64, I64, I64],
+                None,
+            ),
+            (
+                "talqor_intrinsic_typed_list_store_f64",
+                &[I64, I64, F64, I64],
+                None,
+            ),
+            (
+                "talqor_intrinsic_typed_list_store_ptr",
+                &[I64, I64, I64, I64, I64, I64],
+                None,
+            ),
             // --- Tuple operations ---
             ("talqor_tuple_new", &[I64], Some(I64)),
             ("talqor_tuple_set", &[I64, I64, I64, I64], None),
@@ -1075,6 +1120,80 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
         runtime::talqor_list_set_f64 as *const u8,
     );
     jit_builder.symbol("talqor_list_slice", runtime::talqor_list_slice as *const u8);
+
+    // Milestone 2B unboxed typed list runtime & intrinsic fallbacks
+    jit_builder.symbol(
+        "talqor_typed_list_with_capacity",
+        runtime::talqor_typed_list_with_capacity as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_typed_list_fill_i64",
+        runtime::talqor_typed_list_fill_i64 as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_typed_list_fill_f64",
+        runtime::talqor_typed_list_fill_f64 as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_list_fill_dynamic",
+        runtime::talqor_list_fill_dynamic as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_typed_list_push_i64",
+        runtime::talqor_typed_list_push_i64 as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_typed_list_push_f64",
+        runtime::talqor_typed_list_push_f64 as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_typed_list_push_ptr",
+        runtime::talqor_typed_list_push_ptr as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_infer_erased_any_tag",
+        runtime::talqor_infer_erased_any_tag as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_negative_repeat_error",
+        runtime::talqor_negative_repeat_error as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_list_clone_to_dynamic",
+        runtime::talqor_list_clone_to_dynamic as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_list_clone_to_typed",
+        runtime::talqor_list_clone_to_typed as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_list_cast_from_tagged",
+        runtime::talqor_list_cast_from_tagged as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_intrinsic_typed_list_load_i64",
+        runtime::talqor_intrinsic_typed_list_load_i64 as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_intrinsic_typed_list_load_f64",
+        runtime::talqor_intrinsic_typed_list_load_f64 as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_intrinsic_typed_list_load_ptr",
+        runtime::talqor_intrinsic_typed_list_load_ptr as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_intrinsic_typed_list_store_i64",
+        runtime::talqor_intrinsic_typed_list_store_i64 as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_intrinsic_typed_list_store_f64",
+        runtime::talqor_intrinsic_typed_list_store_f64 as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_intrinsic_typed_list_store_ptr",
+        runtime::talqor_intrinsic_typed_list_store_ptr as *const u8,
+    );
 
     // Tuple operations
     jit_builder.symbol("talqor_tuple_new", runtime::talqor_tuple_new as *const u8);
@@ -2135,6 +2254,12 @@ pub(super) enum BackendRuntimeFastPath {
     StructBox,
     StructUnbox,
     PtrOffset,
+    TypedListLoadI64,
+    TypedListLoadF64,
+    TypedListLoadPtr,
+    TypedListStoreI64,
+    TypedListStoreF64,
+    TypedListStorePtr,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2601,6 +2726,12 @@ impl StackStructAnalysis {
             .copied()
             .flatten()
     }
+
+    #[cfg(feature = "llvm")]
+    pub fn is_unescaped_direct_slot_local(&self, local: LocalId) -> bool {
+        self.direct_slot_of(local)
+            .is_some_and(|slot_id| !self.escaped_i64_slots.contains(&slot_id))
+    }
 }
 
 fn for_each_rvalue_operand(rvalue: &MirRValue, mut f: impl FnMut(&MirOperand)) {
@@ -2710,6 +2841,67 @@ pub(super) fn is_inline_direct_slot_base_access(
     }
 }
 
+pub(super) fn is_inline_typed_list_access(
+    fast_path: BackendRuntimeFastPath,
+    args: &[MirOperand],
+    arg_types: &[TyKind],
+    ret_ty: &TyKind,
+) -> bool {
+    match fast_path {
+        BackendRuntimeFastPath::TypedListLoadI64 => {
+            matches!(args, [_, _, MirOperand::ConstInt(_)])
+                && arg_types.len() == 3
+                && arg_types.iter().all(is_i64_word_ty)
+                && is_i64_word_ty(ret_ty)
+        }
+        BackendRuntimeFastPath::TypedListLoadF64 => {
+            matches!(args, [_, _, MirOperand::ConstInt(_)])
+                && arg_types.len() == 3
+                && arg_types.iter().all(is_i64_word_ty)
+                && *ret_ty == TyKind::Float64
+        }
+        BackendRuntimeFastPath::TypedListLoadPtr => {
+            matches!(
+                args,
+                [_, _, MirOperand::ConstInt(_), MirOperand::ConstInt(_)]
+            ) && arg_types.len() == 4
+                && arg_types.iter().all(is_i64_word_ty)
+                && is_i64_word_ty(ret_ty)
+        }
+        BackendRuntimeFastPath::TypedListStoreI64 => {
+            matches!(args, [_, _, _, MirOperand::ConstInt(_)])
+                && arg_types.len() == 4
+                && arg_types.iter().all(is_i64_word_ty)
+                && *ret_ty == TyKind::Void
+        }
+        BackendRuntimeFastPath::TypedListStoreF64 => {
+            matches!(args, [_, _, _, MirOperand::ConstInt(_)])
+                && arg_types.len() == 4
+                && is_i64_word_ty(&arg_types[0])
+                && is_i64_word_ty(&arg_types[1])
+                && arg_types[2] == TyKind::Float64
+                && is_i64_word_ty(&arg_types[3])
+                && *ret_ty == TyKind::Void
+        }
+        BackendRuntimeFastPath::TypedListStorePtr => {
+            matches!(
+                args,
+                [
+                    _,
+                    _,
+                    MirOperand::ConstInt(_),
+                    _,
+                    MirOperand::ConstInt(_),
+                    MirOperand::ConstInt(_)
+                ]
+            ) && arg_types.len() == 6
+                && arg_types.iter().all(is_i64_word_ty)
+                && *ret_ty == TyKind::Void
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn backend_runtime_fast_path(func: &str) -> Option<BackendRuntimeFastPath> {
     match func {
         "talqor_intrinsic_list_len_known" | "talqor_intrinsic_vector_len_known" => {
@@ -2776,6 +2968,24 @@ pub(super) fn backend_runtime_fast_path(func: &str) -> Option<BackendRuntimeFast
         }
         x if x == MirRuntimeIntrinsic::PtrOffset.runtime_name() => {
             Some(BackendRuntimeFastPath::PtrOffset)
+        }
+        x if x == MirRuntimeIntrinsic::TypedListLoadI64.runtime_name() => {
+            Some(BackendRuntimeFastPath::TypedListLoadI64)
+        }
+        x if x == MirRuntimeIntrinsic::TypedListLoadF64.runtime_name() => {
+            Some(BackendRuntimeFastPath::TypedListLoadF64)
+        }
+        x if x == MirRuntimeIntrinsic::TypedListLoadPtr.runtime_name() => {
+            Some(BackendRuntimeFastPath::TypedListLoadPtr)
+        }
+        x if x == MirRuntimeIntrinsic::TypedListStoreI64.runtime_name() => {
+            Some(BackendRuntimeFastPath::TypedListStoreI64)
+        }
+        x if x == MirRuntimeIntrinsic::TypedListStoreF64.runtime_name() => {
+            Some(BackendRuntimeFastPath::TypedListStoreF64)
+        }
+        x if x == MirRuntimeIntrinsic::TypedListStorePtr.runtime_name() => {
+            Some(BackendRuntimeFastPath::TypedListStorePtr)
         }
         _ => None,
     }
@@ -3244,6 +3454,348 @@ fn try_emit_runtime_intrinsic_fast_path(
             let base = load_operand_as(builder, &args[0], vars, locals, I64);
             let off = load_operand_as(builder, &args[1], vars, locals, I64);
             Some(builder.ins().iadd(base, off))
+        }
+        fast_path @ (BackendRuntimeFastPath::TypedListLoadI64
+        | BackendRuntimeFastPath::TypedListLoadF64) => {
+            if !is_inline_typed_list_access(fast_path, args, arg_types, ret_ty) {
+                return None;
+            }
+            let [list_op, idx_op, MirOperand::ConstInt(check_mode)] = args else {
+                return None;
+            };
+            let val_ty = if fast_path == BackendRuntimeFastPath::TypedListLoadF64 {
+                F64
+            } else {
+                I64
+            };
+            let list_val = load_operand_as(builder, list_op, vars, locals, I64);
+            let idx_val = load_operand_as(builder, idx_op, vars, locals, I64);
+            Some(emit_clif_typed_list_load(
+                builder, val_ty, None, list_val, idx_val, *check_mode, func_refs,
+            ))
+        }
+        fast_path @ BackendRuntimeFastPath::TypedListLoadPtr => {
+            if !is_inline_typed_list_access(fast_path, args, arg_types, ret_ty) {
+                return None;
+            }
+            let [list_op, idx_op, MirOperand::ConstInt(tag), MirOperand::ConstInt(check_mode)] =
+                args
+            else {
+                return None;
+            };
+            let list_val = load_operand_as(builder, list_op, vars, locals, I64);
+            let idx_val = load_operand_as(builder, idx_op, vars, locals, I64);
+            Some(emit_clif_typed_list_load(
+                builder,
+                I64,
+                Some(*tag),
+                list_val,
+                idx_val,
+                *check_mode,
+                func_refs,
+            ))
+        }
+        fast_path @ (BackendRuntimeFastPath::TypedListStoreI64
+        | BackendRuntimeFastPath::TypedListStoreF64) => {
+            if !is_inline_typed_list_access(fast_path, args, arg_types, ret_ty) {
+                return None;
+            }
+            let [list_op, idx_op, val_op, MirOperand::ConstInt(check_mode)] = args else {
+                return None;
+            };
+            let val_ty = if fast_path == BackendRuntimeFastPath::TypedListStoreF64 {
+                F64
+            } else {
+                I64
+            };
+            let list_val = load_operand_as(builder, list_op, vars, locals, I64);
+            let idx_val = load_operand_as(builder, idx_op, vars, locals, I64);
+            let val = load_operand_as(builder, val_op, vars, locals, val_ty);
+            Some(emit_clif_typed_list_scalar_store(
+                builder,
+                list_val,
+                idx_val,
+                val,
+                *check_mode,
+            ))
+        }
+        fast_path @ BackendRuntimeFastPath::TypedListStorePtr => {
+            if !is_inline_typed_list_access(fast_path, args, arg_types, ret_ty) {
+                return None;
+            }
+            let [list_op, idx_op, MirOperand::ConstInt(tag), new_val_op, MirOperand::ConstInt(retain_new), MirOperand::ConstInt(check_mode)] =
+                args
+            else {
+                return None;
+            };
+            let is_const_zero = matches!(new_val_op, MirOperand::ConstInt(0));
+            let list_val = load_operand_as(builder, list_op, vars, locals, I64);
+            let idx_val = load_operand_as(builder, idx_op, vars, locals, I64);
+            let new_val = load_operand_as(builder, new_val_op, vars, locals, I64);
+            Some(emit_clif_typed_list_store_ptr(
+                builder,
+                list_val,
+                idx_val,
+                *tag,
+                new_val,
+                is_const_zero,
+                *retain_new,
+                *check_mode,
+                func_refs,
+            ))
+        }
+    }
+}
+
+fn emit_clif_typed_list_elem_ptr(
+    builder: &mut FunctionBuilder,
+    list_val: Value,
+    norm_idx: Value,
+) -> Value {
+    let data_ptr = builder
+        .ins()
+        .load(I64, MemFlags::new(), list_val, TALQOR_LIST_DATA_PTR_OFFSET);
+    let byte_offset = builder.ins().ishl_imm(norm_idx, 3);
+    builder.ins().iadd(data_ptr, byte_offset)
+}
+
+fn emit_clif_typed_list_bounds_check(
+    builder: &mut FunctionBuilder,
+    list_val: Value,
+    idx_val: Value,
+) -> (Value, Value) {
+    let zero = builder.ins().iconst(I64, 0);
+    let len = builder
+        .ins()
+        .load(I64, MemFlags::new(), list_val, TALQOR_CONTAINER_LEN_OFFSET);
+    let is_neg = builder.ins().icmp(IntCC::SignedLessThan, idx_val, zero);
+    let idx_plus_len = builder.ins().iadd(idx_val, len);
+    let norm = builder.ins().select(is_neg, idx_plus_len, idx_val);
+    let ok = builder.ins().icmp(IntCC::UnsignedLessThan, norm, len);
+    (norm, ok)
+}
+
+fn emit_clif_typed_list_load(
+    builder: &mut FunctionBuilder,
+    val_ty: Type,
+    retain_tag: Option<i64>,
+    list_val: Value,
+    idx_val: Value,
+    check_mode: i64,
+    func_refs: &HashMap<String, FuncRef>,
+) -> Value {
+    match check_mode {
+        0 => {
+            let elem_ptr = emit_clif_typed_list_elem_ptr(builder, list_val, idx_val);
+            let loaded = builder.ins().load(val_ty, MemFlags::new(), elem_ptr, 0);
+            if let Some(tag) = retain_tag {
+                emit_clif_retain_if_nonnull(builder, func_refs, tag, loaded);
+            }
+            loaded
+        }
+        1 => {
+            let (norm, ok) = emit_clif_typed_list_bounds_check(builder, list_val, idx_val);
+            let hit_block = builder.create_block();
+            let miss_block = builder.create_block();
+            let done_block = builder.create_block();
+            builder.append_block_param(done_block, val_ty);
+            builder.ins().brif(ok, hit_block, &[], miss_block, &[]);
+
+            builder.switch_to_block(miss_block);
+            let zero_res = if val_ty == F64 {
+                builder.ins().f64const(0.0)
+            } else {
+                builder.ins().iconst(I64, 0)
+            };
+            jump_with_value(builder, done_block, zero_res);
+
+            builder.switch_to_block(hit_block);
+            let elem_ptr = emit_clif_typed_list_elem_ptr(builder, list_val, norm);
+            let loaded = builder.ins().load(val_ty, MemFlags::new(), elem_ptr, 0);
+            if let Some(tag) = retain_tag {
+                emit_clif_retain_if_nonnull(builder, func_refs, tag, loaded);
+            }
+            jump_with_value(builder, done_block, loaded);
+
+            builder.switch_to_block(done_block);
+            builder.block_params(done_block)[0]
+        }
+        _ => {
+            let zero_i64 = builder.ins().iconst(I64, 0);
+            let is_null = builder.ins().icmp(IntCC::Equal, list_val, zero_i64);
+            let bounds_block = builder.create_block();
+            let hit_block = builder.create_block();
+            let miss_block = builder.create_block();
+            let done_block = builder.create_block();
+            builder.append_block_param(done_block, val_ty);
+            builder
+                .ins()
+                .brif(is_null, miss_block, &[], bounds_block, &[]);
+
+            builder.switch_to_block(bounds_block);
+            let (norm, ok) = emit_clif_typed_list_bounds_check(builder, list_val, idx_val);
+            builder.ins().brif(ok, hit_block, &[], miss_block, &[]);
+
+            builder.switch_to_block(miss_block);
+            let zero_res = if val_ty == F64 {
+                builder.ins().f64const(0.0)
+            } else {
+                builder.ins().iconst(I64, 0)
+            };
+            jump_with_value(builder, done_block, zero_res);
+
+            builder.switch_to_block(hit_block);
+            let elem_ptr = emit_clif_typed_list_elem_ptr(builder, list_val, norm);
+            let loaded = builder.ins().load(val_ty, MemFlags::new(), elem_ptr, 0);
+            if let Some(tag) = retain_tag {
+                emit_clif_retain_if_nonnull(builder, func_refs, tag, loaded);
+            }
+            jump_with_value(builder, done_block, loaded);
+
+            builder.switch_to_block(done_block);
+            builder.block_params(done_block)[0]
+        }
+    }
+}
+
+fn emit_clif_typed_list_scalar_store(
+    builder: &mut FunctionBuilder,
+    list_val: Value,
+    idx_val: Value,
+    val: Value,
+    check_mode: i64,
+) -> Value {
+    match check_mode {
+        0 => {
+            let elem_ptr = emit_clif_typed_list_elem_ptr(builder, list_val, idx_val);
+            builder.ins().store(MemFlags::new(), val, elem_ptr, 0);
+            builder.ins().iconst(I64, 0)
+        }
+        1 => {
+            let (norm, ok) = emit_clif_typed_list_bounds_check(builder, list_val, idx_val);
+            let hit_block = builder.create_block();
+            let done_block = builder.create_block();
+            builder.ins().brif(ok, hit_block, &[], done_block, &[]);
+
+            builder.switch_to_block(hit_block);
+            let elem_ptr = emit_clif_typed_list_elem_ptr(builder, list_val, norm);
+            builder.ins().store(MemFlags::new(), val, elem_ptr, 0);
+            builder.ins().jump(done_block, &[]);
+
+            builder.switch_to_block(done_block);
+            builder.ins().iconst(I64, 0)
+        }
+        _ => {
+            let zero_i64 = builder.ins().iconst(I64, 0);
+            let is_null = builder.ins().icmp(IntCC::Equal, list_val, zero_i64);
+            let bounds_block = builder.create_block();
+            let hit_block = builder.create_block();
+            let done_block = builder.create_block();
+            builder
+                .ins()
+                .brif(is_null, done_block, &[], bounds_block, &[]);
+
+            builder.switch_to_block(bounds_block);
+            let (norm, ok) = emit_clif_typed_list_bounds_check(builder, list_val, idx_val);
+            builder.ins().brif(ok, hit_block, &[], done_block, &[]);
+
+            builder.switch_to_block(hit_block);
+            let elem_ptr = emit_clif_typed_list_elem_ptr(builder, list_val, norm);
+            builder.ins().store(MemFlags::new(), val, elem_ptr, 0);
+            builder.ins().jump(done_block, &[]);
+
+            builder.switch_to_block(done_block);
+            builder.ins().iconst(I64, 0)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_clif_typed_list_store_ptr(
+    builder: &mut FunctionBuilder,
+    list_val: Value,
+    idx_val: Value,
+    tag: i64,
+    new_val: Value,
+    is_const_zero: bool,
+    retain_new: i64,
+    check_mode: i64,
+    func_refs: &HashMap<String, FuncRef>,
+) -> Value {
+    let should_retain_new = retain_new != 0 && !is_const_zero;
+    let needs_oob_drop = retain_new == 0 && !is_const_zero;
+    match check_mode {
+        0 => {
+            if should_retain_new {
+                emit_clif_retain_if_nonnull(builder, func_refs, tag, new_val);
+            }
+            let elem_ptr = emit_clif_typed_list_elem_ptr(builder, list_val, idx_val);
+            let old_val = builder.ins().load(I64, MemFlags::new(), elem_ptr, 0);
+            builder.ins().store(MemFlags::new(), new_val, elem_ptr, 0);
+            emit_clif_release_if_nonnull(builder, func_refs, tag, old_val);
+            builder.ins().iconst(I64, 0)
+        }
+        1 => {
+            let (norm, ok) = emit_clif_typed_list_bounds_check(builder, list_val, idx_val);
+            let hit_block = builder.create_block();
+            let oob_drop_opt = needs_oob_drop.then(|| builder.create_block());
+            let done_block = builder.create_block();
+            let miss_target = oob_drop_opt.unwrap_or(done_block);
+            builder.ins().brif(ok, hit_block, &[], miss_target, &[]);
+
+            builder.switch_to_block(hit_block);
+            if should_retain_new {
+                emit_clif_retain_if_nonnull(builder, func_refs, tag, new_val);
+            }
+            let elem_ptr = emit_clif_typed_list_elem_ptr(builder, list_val, norm);
+            let old_val = builder.ins().load(I64, MemFlags::new(), elem_ptr, 0);
+            builder.ins().store(MemFlags::new(), new_val, elem_ptr, 0);
+            emit_clif_release_if_nonnull(builder, func_refs, tag, old_val);
+            builder.ins().jump(done_block, &[]);
+
+            if let Some(oob_drop_block) = oob_drop_opt {
+                builder.switch_to_block(oob_drop_block);
+                emit_clif_release_if_nonnull(builder, func_refs, tag, new_val);
+                builder.ins().jump(done_block, &[]);
+            }
+
+            builder.switch_to_block(done_block);
+            builder.ins().iconst(I64, 0)
+        }
+        _ => {
+            let zero_i64 = builder.ins().iconst(I64, 0);
+            let is_null = builder.ins().icmp(IntCC::Equal, list_val, zero_i64);
+            let bounds_block = builder.create_block();
+            let hit_block = builder.create_block();
+            let oob_drop_opt = needs_oob_drop.then(|| builder.create_block());
+            let done_block = builder.create_block();
+            let miss_target = oob_drop_opt.unwrap_or(done_block);
+            builder
+                .ins()
+                .brif(is_null, miss_target, &[], bounds_block, &[]);
+
+            builder.switch_to_block(bounds_block);
+            let (norm, ok) = emit_clif_typed_list_bounds_check(builder, list_val, idx_val);
+            builder.ins().brif(ok, hit_block, &[], miss_target, &[]);
+
+            builder.switch_to_block(hit_block);
+            if should_retain_new {
+                emit_clif_retain_if_nonnull(builder, func_refs, tag, new_val);
+            }
+            let elem_ptr = emit_clif_typed_list_elem_ptr(builder, list_val, norm);
+            let old_val = builder.ins().load(I64, MemFlags::new(), elem_ptr, 0);
+            builder.ins().store(MemFlags::new(), new_val, elem_ptr, 0);
+            emit_clif_release_if_nonnull(builder, func_refs, tag, old_val);
+            builder.ins().jump(done_block, &[]);
+
+            if let Some(oob_drop_block) = oob_drop_opt {
+                builder.switch_to_block(oob_drop_block);
+                emit_clif_release_if_nonnull(builder, func_refs, tag, new_val);
+                builder.ins().jump(done_block, &[]);
+            }
+
+            builder.switch_to_block(done_block);
+            builder.ins().iconst(I64, 0)
         }
     }
 }
@@ -5317,5 +5869,836 @@ mod tests {
         let fptr = jit.inner.module.get_finalized_function(fid);
         let run_fn: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(fptr) };
         assert_eq!(run_fn(123456), 123456);
+    }
+
+    #[test]
+    fn typed_list_fast_path_dispatch_recognizes_all_6_intrinsics_and_excludes_stack_struct_access()
+    {
+        assert_eq!(TALQOR_CONTAINER_LEN_OFFSET, 8);
+        assert_eq!(TALQOR_LIST_DATA_PTR_OFFSET, 16);
+        assert_eq!(TALQOR_LIST_CAP_OFFSET, 24);
+
+        let cases = [
+            (
+                MirRuntimeIntrinsic::TypedListLoadI64.runtime_name(),
+                BackendRuntimeFastPath::TypedListLoadI64,
+            ),
+            (
+                MirRuntimeIntrinsic::TypedListLoadF64.runtime_name(),
+                BackendRuntimeFastPath::TypedListLoadF64,
+            ),
+            (
+                MirRuntimeIntrinsic::TypedListLoadPtr.runtime_name(),
+                BackendRuntimeFastPath::TypedListLoadPtr,
+            ),
+            (
+                MirRuntimeIntrinsic::TypedListStoreI64.runtime_name(),
+                BackendRuntimeFastPath::TypedListStoreI64,
+            ),
+            (
+                MirRuntimeIntrinsic::TypedListStoreF64.runtime_name(),
+                BackendRuntimeFastPath::TypedListStoreF64,
+            ),
+            (
+                MirRuntimeIntrinsic::TypedListStorePtr.runtime_name(),
+                BackendRuntimeFastPath::TypedListStorePtr,
+            ),
+        ];
+
+        for (name, expected) in cases {
+            assert_eq!(backend_runtime_fast_path(name), Some(expected));
+        }
+
+        let load_args = [
+            MirOperand::Local(0),
+            MirOperand::Local(1),
+            MirOperand::ConstInt(0),
+        ];
+        assert!(is_inline_typed_list_access(
+            BackendRuntimeFastPath::TypedListLoadI64,
+            &load_args,
+            &[TyKind::list_of(TyKind::Int64), TyKind::Int64, TyKind::Int64],
+            &TyKind::Int64,
+        ));
+        assert!(is_inline_typed_list_access(
+            BackendRuntimeFastPath::TypedListLoadI64,
+            &load_args,
+            &[TyKind::list_of(TyKind::Bool), TyKind::Int64, TyKind::Int64],
+            &TyKind::Bool,
+        ));
+        assert!(is_inline_typed_list_access(
+            BackendRuntimeFastPath::TypedListLoadF64,
+            &load_args,
+            &[
+                TyKind::list_of(TyKind::Float64),
+                TyKind::Int64,
+                TyKind::Int64
+            ],
+            &TyKind::Float64,
+        ));
+        assert!(!is_inline_typed_list_access(
+            BackendRuntimeFastPath::TypedListLoadI64,
+            &[
+                MirOperand::Local(0),
+                MirOperand::Local(1),
+                MirOperand::Local(2),
+            ],
+            &[TyKind::list_of(TyKind::Int64), TyKind::Int64, TyKind::Int64],
+            &TyKind::Int64,
+        ));
+
+        let load_ptr_args = [
+            MirOperand::Local(0),
+            MirOperand::Local(1),
+            MirOperand::ConstInt(runtime::TAG_OBJECT),
+            MirOperand::ConstInt(2),
+        ];
+        let node_ty = TyKind::Class("Node".into());
+        assert!(is_inline_typed_list_access(
+            BackendRuntimeFastPath::TypedListLoadPtr,
+            &load_ptr_args,
+            &[
+                TyKind::list_of(node_ty.clone()),
+                TyKind::Int64,
+                TyKind::Int64,
+                TyKind::Int64
+            ],
+            &node_ty,
+        ));
+
+        let store_i64_args = [
+            MirOperand::Local(0),
+            MirOperand::Local(1),
+            MirOperand::Local(2),
+            MirOperand::ConstInt(1),
+        ];
+        assert!(is_inline_typed_list_access(
+            BackendRuntimeFastPath::TypedListStoreI64,
+            &store_i64_args,
+            &[
+                TyKind::list_of(TyKind::Bool),
+                TyKind::Int64,
+                TyKind::Bool,
+                TyKind::Int64
+            ],
+            &TyKind::Void,
+        ));
+        assert!(is_inline_typed_list_access(
+            BackendRuntimeFastPath::TypedListStoreF64,
+            &store_i64_args,
+            &[
+                TyKind::list_of(TyKind::Float64),
+                TyKind::Int64,
+                TyKind::Float64,
+                TyKind::Int64
+            ],
+            &TyKind::Void,
+        ));
+
+        let store_ptr_args = [
+            MirOperand::Local(0),
+            MirOperand::Local(1),
+            MirOperand::ConstInt(runtime::TAG_OBJECT),
+            MirOperand::Local(2),
+            MirOperand::ConstInt(0),
+            MirOperand::ConstInt(2),
+        ];
+        assert!(is_inline_typed_list_access(
+            BackendRuntimeFastPath::TypedListStorePtr,
+            &store_ptr_args,
+            &[
+                TyKind::list_of(node_ty.clone()),
+                TyKind::Int64,
+                TyKind::Int64,
+                node_ty.clone(),
+                TyKind::Int64,
+                TyKind::Int64
+            ],
+            &TyKind::Void,
+        ));
+
+        // TypedList* MUST NOT be treated as stack-allocated value-struct direct-slot accesses.
+        assert!(!is_inline_direct_slot_base_access(
+            MirRuntimeIntrinsic::TypedListLoadI64.runtime_name(),
+            &load_args,
+            &[TyKind::Int64, TyKind::Int64, TyKind::Int64],
+            &TyKind::Int64,
+        ));
+        assert!(!is_inline_direct_slot_base_access(
+            MirRuntimeIntrinsic::TypedListLoadPtr.runtime_name(),
+            &load_ptr_args,
+            &[TyKind::Int64, TyKind::Int64, TyKind::Int64, TyKind::Int64],
+            &TyKind::Int64,
+        ));
+        assert!(!is_inline_direct_slot_base_access(
+            MirRuntimeIntrinsic::TypedListStoreI64.runtime_name(),
+            &store_i64_args,
+            &[TyKind::Int64, TyKind::Int64, TyKind::Int64, TyKind::Int64],
+            &TyKind::Void,
+        ));
+        assert!(!is_inline_direct_slot_base_access(
+            MirRuntimeIntrinsic::TypedListStorePtr.runtime_name(),
+            &store_ptr_args,
+            &[
+                TyKind::Int64,
+                TyKind::Int64,
+                TyKind::Int64,
+                TyKind::Int64,
+                TyKind::Int64,
+                TyKind::Int64
+            ],
+            &TyKind::Void,
+        ));
+    }
+
+    #[allow(dead_code)]
+    #[repr(C)]
+    struct MockTypedListHeader {
+        ref_count: i64,
+        len: i64,
+        data_ptr: *mut u8,
+        cap: i64,
+        elem_kind: i64,
+        elem_stride: i64,
+    }
+
+    fn build_typed_list_3_tier_mir_module() -> MirModule {
+        let mk_load_fn = |name: &str,
+                          callee: &str,
+                          list_ty: TyKind,
+                          ret_ty: TyKind,
+                          ptr_tag: Option<i64>,
+                          check_mode: i64|
+         -> MirFunction {
+            let (args, arg_types) = if let Some(tag) = ptr_tag {
+                (
+                    vec![
+                        MirOperand::Local(0),
+                        MirOperand::Local(1),
+                        MirOperand::ConstInt(tag),
+                        MirOperand::ConstInt(check_mode),
+                    ],
+                    vec![list_ty, TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                )
+            } else {
+                (
+                    vec![
+                        MirOperand::Local(0),
+                        MirOperand::Local(1),
+                        MirOperand::ConstInt(check_mode),
+                    ],
+                    vec![list_ty, TyKind::Int64, TyKind::Int64],
+                )
+            };
+            let local_ret_ty = if ret_ty == TyKind::Float64 {
+                TyKind::Float64
+            } else if ret_ty == TyKind::Bool {
+                TyKind::Bool
+            } else {
+                TyKind::Int64
+            };
+            MirFunction {
+                name: name.into(),
+                sig: MirFuncSig {
+                    params: vec![TyKind::Int64, TyKind::Int64],
+                    return_ty: local_ret_ty.clone(),
+                },
+                locals: vec![
+                    MirLocal {
+                        id: 0,
+                        name: "list".into(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 1,
+                        name: "idx".into(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 2,
+                        name: "out".into(),
+                        ty: local_ret_ty,
+                    },
+                ],
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![MirStmt::Assign(
+                        2,
+                        MirRValue::RuntimeCall {
+                            func: callee.into(),
+                            args,
+                            arg_types,
+                            ret_ty,
+                        },
+                    )],
+                    terminator: Some(MirTerminator::Return(MirOperand::Local(2))),
+                }],
+                is_closure_body: false,
+                is_async_resume: false,
+                moved_locals: Default::default(),
+            }
+        };
+
+        let mk_store_fn = |name: &str,
+                           callee: &str,
+                           list_ty: TyKind,
+                           val_ty: TyKind,
+                           ptr_opts: Option<(i64, i64)>,
+                           check_mode: i64|
+         -> MirFunction {
+            let param_val_ty = if val_ty == TyKind::Float64 {
+                TyKind::Float64
+            } else if val_ty == TyKind::Bool {
+                TyKind::Bool
+            } else {
+                TyKind::Int64
+            };
+            let (args, arg_types) = if let Some((tag, retain_new)) = ptr_opts {
+                (
+                    vec![
+                        MirOperand::Local(0),
+                        MirOperand::Local(1),
+                        MirOperand::ConstInt(tag),
+                        MirOperand::Local(2),
+                        MirOperand::ConstInt(retain_new),
+                        MirOperand::ConstInt(check_mode),
+                    ],
+                    vec![
+                        list_ty,
+                        TyKind::Int64,
+                        TyKind::Int64,
+                        val_ty,
+                        TyKind::Int64,
+                        TyKind::Int64,
+                    ],
+                )
+            } else {
+                (
+                    vec![
+                        MirOperand::Local(0),
+                        MirOperand::Local(1),
+                        MirOperand::Local(2),
+                        MirOperand::ConstInt(check_mode),
+                    ],
+                    vec![list_ty, TyKind::Int64, val_ty, TyKind::Int64],
+                )
+            };
+            MirFunction {
+                name: name.into(),
+                sig: MirFuncSig {
+                    params: vec![TyKind::Int64, TyKind::Int64, param_val_ty.clone()],
+                    return_ty: TyKind::Int64,
+                },
+                locals: vec![
+                    MirLocal {
+                        id: 0,
+                        name: "list".into(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 1,
+                        name: "idx".into(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 2,
+                        name: "val".into(),
+                        ty: param_val_ty,
+                    },
+                    MirLocal {
+                        id: 3,
+                        name: "tmp".into(),
+                        ty: TyKind::Int64,
+                    },
+                ],
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![MirStmt::Assign(
+                        3,
+                        MirRValue::RuntimeCall {
+                            func: callee.into(),
+                            args,
+                            arg_types,
+                            ret_ty: TyKind::Void,
+                        },
+                    )],
+                    terminator: Some(MirTerminator::Return(MirOperand::Local(3))),
+                }],
+                is_closure_body: false,
+                is_async_resume: false,
+                moved_locals: Default::default(),
+            }
+        };
+
+        let int_list = TyKind::list_of(TyKind::Int64);
+        let float_list = TyKind::list_of(TyKind::Float64);
+        let bool_list = TyKind::list_of(TyKind::Bool);
+        let node_ty = TyKind::Class("Node".into());
+        let node_list = TyKind::list_of(node_ty.clone());
+
+        MirModule {
+            externs: vec![],
+            type_layouts: Default::default(),
+            functions: vec![
+                mk_store_fn(
+                    "tlist_i64_store_m0",
+                    MirRuntimeIntrinsic::TypedListStoreI64.runtime_name(),
+                    int_list.clone(),
+                    TyKind::Int64,
+                    None,
+                    0,
+                ),
+                mk_load_fn(
+                    "tlist_i64_load_m0",
+                    MirRuntimeIntrinsic::TypedListLoadI64.runtime_name(),
+                    int_list.clone(),
+                    TyKind::Int64,
+                    None,
+                    0,
+                ),
+                mk_store_fn(
+                    "tlist_i64_store_m1",
+                    MirRuntimeIntrinsic::TypedListStoreI64.runtime_name(),
+                    int_list.clone(),
+                    TyKind::Int64,
+                    None,
+                    1,
+                ),
+                mk_load_fn(
+                    "tlist_i64_load_m1",
+                    MirRuntimeIntrinsic::TypedListLoadI64.runtime_name(),
+                    int_list.clone(),
+                    TyKind::Int64,
+                    None,
+                    1,
+                ),
+                mk_store_fn(
+                    "tlist_i64_store_m2",
+                    MirRuntimeIntrinsic::TypedListStoreI64.runtime_name(),
+                    int_list.clone(),
+                    TyKind::Int64,
+                    None,
+                    2,
+                ),
+                mk_load_fn(
+                    "tlist_i64_load_m2",
+                    MirRuntimeIntrinsic::TypedListLoadI64.runtime_name(),
+                    int_list,
+                    TyKind::Int64,
+                    None,
+                    2,
+                ),
+                mk_store_fn(
+                    "tlist_f64_store_m0",
+                    MirRuntimeIntrinsic::TypedListStoreF64.runtime_name(),
+                    float_list.clone(),
+                    TyKind::Float64,
+                    None,
+                    0,
+                ),
+                mk_load_fn(
+                    "tlist_f64_load_m0",
+                    MirRuntimeIntrinsic::TypedListLoadF64.runtime_name(),
+                    float_list.clone(),
+                    TyKind::Float64,
+                    None,
+                    0,
+                ),
+                mk_store_fn(
+                    "tlist_f64_store_m1",
+                    MirRuntimeIntrinsic::TypedListStoreF64.runtime_name(),
+                    float_list.clone(),
+                    TyKind::Float64,
+                    None,
+                    1,
+                ),
+                mk_load_fn(
+                    "tlist_f64_load_m1",
+                    MirRuntimeIntrinsic::TypedListLoadF64.runtime_name(),
+                    float_list.clone(),
+                    TyKind::Float64,
+                    None,
+                    1,
+                ),
+                mk_store_fn(
+                    "tlist_f64_store_m2",
+                    MirRuntimeIntrinsic::TypedListStoreF64.runtime_name(),
+                    float_list.clone(),
+                    TyKind::Float64,
+                    None,
+                    2,
+                ),
+                mk_load_fn(
+                    "tlist_f64_load_m2",
+                    MirRuntimeIntrinsic::TypedListLoadF64.runtime_name(),
+                    float_list,
+                    TyKind::Float64,
+                    None,
+                    2,
+                ),
+                mk_store_fn(
+                    "tlist_bool_store_m1",
+                    MirRuntimeIntrinsic::TypedListStoreI64.runtime_name(),
+                    bool_list.clone(),
+                    TyKind::Bool,
+                    None,
+                    1,
+                ),
+                mk_load_fn(
+                    "tlist_bool_load_m2",
+                    MirRuntimeIntrinsic::TypedListLoadI64.runtime_name(),
+                    bool_list,
+                    TyKind::Bool,
+                    None,
+                    2,
+                ),
+                mk_store_fn(
+                    "tlist_ptr_store_borrowed",
+                    MirRuntimeIntrinsic::TypedListStorePtr.runtime_name(),
+                    node_list.clone(),
+                    node_ty.clone(),
+                    Some((runtime::TAG_OBJECT, 1)),
+                    1,
+                ),
+                mk_store_fn(
+                    "tlist_ptr_store_moved_m1",
+                    MirRuntimeIntrinsic::TypedListStorePtr.runtime_name(),
+                    node_list.clone(),
+                    node_ty.clone(),
+                    Some((runtime::TAG_OBJECT, 0)),
+                    1,
+                ),
+                mk_store_fn(
+                    "tlist_ptr_store_moved_m2",
+                    MirRuntimeIntrinsic::TypedListStorePtr.runtime_name(),
+                    node_list.clone(),
+                    node_ty.clone(),
+                    Some((runtime::TAG_OBJECT, 0)),
+                    2,
+                ),
+                mk_load_fn(
+                    "tlist_ptr_load_m0",
+                    MirRuntimeIntrinsic::TypedListLoadPtr.runtime_name(),
+                    node_list.clone(),
+                    node_ty.clone(),
+                    Some(runtime::TAG_OBJECT),
+                    0,
+                ),
+                mk_load_fn(
+                    "tlist_ptr_load_m2",
+                    MirRuntimeIntrinsic::TypedListLoadPtr.runtime_name(),
+                    node_list,
+                    node_ty,
+                    Some(runtime::TAG_OBJECT),
+                    2,
+                ),
+                MirFunction {
+                    name: "__talqor_main".into(),
+                    sig: MirFuncSig {
+                        params: vec![],
+                        return_ty: TyKind::Void,
+                    },
+                    locals: vec![],
+                    blocks: vec![MirBlock {
+                        id: 0,
+                        stmts: vec![],
+                        terminator: Some(MirTerminator::ReturnVoid),
+                    }],
+                    is_closure_body: false,
+                    is_async_resume: false,
+                    moved_locals: Default::default(),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn typed_list_3_tier_jit_execution_and_dual_backend_aot_ir_parity() {
+        let mir = build_typed_list_3_tier_mir_module();
+
+        let mut jit = JitCompiler::new().unwrap();
+        jit.compile_and_run(&mir).unwrap();
+        let fn_ptr = |name: &str| -> *const u8 {
+            let fid = jit.inner.compiled_funcs[name];
+            jit.inner.module.get_finalized_function(fid)
+        };
+
+        // 1. list[int] across check_mode = 0, 1, 2
+        let i64_store_m0: extern "C" fn(i64, i64, i64) -> i64 =
+            unsafe { std::mem::transmute(fn_ptr("tlist_i64_store_m0")) };
+        let i64_load_m0: extern "C" fn(i64, i64) -> i64 =
+            unsafe { std::mem::transmute(fn_ptr("tlist_i64_load_m0")) };
+        let i64_store_m1: extern "C" fn(i64, i64, i64) -> i64 =
+            unsafe { std::mem::transmute(fn_ptr("tlist_i64_store_m1")) };
+        let i64_load_m1: extern "C" fn(i64, i64) -> i64 =
+            unsafe { std::mem::transmute(fn_ptr("tlist_i64_load_m1")) };
+        let i64_store_m2: extern "C" fn(i64, i64, i64) -> i64 =
+            unsafe { std::mem::transmute(fn_ptr("tlist_i64_store_m2")) };
+        let i64_load_m2: extern "C" fn(i64, i64) -> i64 =
+            unsafe { std::mem::transmute(fn_ptr("tlist_i64_load_m2")) };
+
+        let mut int_buf = [10_i64, 20, 30, 40];
+        let int_hdr = MockTypedListHeader {
+            ref_count: 1,
+            len: 4,
+            data_ptr: int_buf.as_mut_ptr() as *mut u8,
+            cap: 4,
+            elem_kind: runtime::TAG_INT,
+            elem_stride: 8,
+        };
+        let int_list_ptr = (&int_hdr as *const MockTypedListHeader) as i64;
+
+        i64_store_m0(int_list_ptr, 2, -9876543210);
+        assert_eq!(i64_load_m0(int_list_ptr, 2), -9876543210);
+        assert_eq!(i64_load_m1(int_list_ptr, -1), 40);
+        assert_eq!(i64_load_m1(int_list_ptr, -4), 10);
+        assert_eq!(i64_load_m1(int_list_ptr, 4), 0);
+        assert_eq!(i64_load_m1(int_list_ptr, -5), 0);
+        assert_eq!(i64_load_m1(int_list_ptr, i64::MIN), 0);
+        i64_store_m1(int_list_ptr, -1, 777);
+        i64_store_m1(int_list_ptr, 99, 111);
+        i64_store_m1(int_list_ptr, -99, 222);
+        assert_eq!(i64_load_m2(int_list_ptr, 3), 777);
+        assert_eq!(i64_load_m2(0, 0), 0);
+        i64_store_m2(0, 0, 555);
+        i64_store_m2(int_list_ptr, -4, 999);
+        assert_eq!(int_buf, [999, 20, -9876543210, 777]);
+
+        // 2. list[float] across check_mode = 0, 1, 2 (direct double load/store, zero bitcasts)
+        let f64_store_m0: extern "C" fn(i64, i64, f64) -> i64 =
+            unsafe { std::mem::transmute(fn_ptr("tlist_f64_store_m0")) };
+        let f64_load_m0: extern "C" fn(i64, i64) -> f64 =
+            unsafe { std::mem::transmute(fn_ptr("tlist_f64_load_m0")) };
+        let f64_store_m1: extern "C" fn(i64, i64, f64) -> i64 =
+            unsafe { std::mem::transmute(fn_ptr("tlist_f64_store_m1")) };
+        let f64_load_m1: extern "C" fn(i64, i64) -> f64 =
+            unsafe { std::mem::transmute(fn_ptr("tlist_f64_load_m1")) };
+        let f64_store_m2: extern "C" fn(i64, i64, f64) -> i64 =
+            unsafe { std::mem::transmute(fn_ptr("tlist_f64_store_m2")) };
+        let f64_load_m2: extern "C" fn(i64, i64) -> f64 =
+            unsafe { std::mem::transmute(fn_ptr("tlist_f64_load_m2")) };
+
+        let mut float_buf = [1.25_f64, -0.0, 3.5];
+        let float_hdr = MockTypedListHeader {
+            ref_count: 1,
+            len: 3,
+            data_ptr: float_buf.as_mut_ptr() as *mut u8,
+            cap: 3,
+            elem_kind: runtime::TAG_FLOAT,
+            elem_stride: 8,
+        };
+        let float_list_ptr = (&float_hdr as *const MockTypedListHeader) as i64;
+
+        assert_eq!(f64_load_m0(float_list_ptr, 1).to_bits(), (-0.0_f64).to_bits());
+        f64_store_m0(float_list_ptr, 0, std::f64::consts::PI);
+        assert_eq!(f64_load_m0(float_list_ptr, 0), std::f64::consts::PI);
+        f64_store_m1(float_list_ptr, -1, 42.5);
+        f64_store_m1(float_list_ptr, 3, 99.0);
+        assert_eq!(f64_load_m1(float_list_ptr, 2), 42.5);
+        assert_eq!(f64_load_m1(float_list_ptr, 3), 0.0);
+        assert_eq!(f64_load_m2(0, 0), 0.0);
+        f64_store_m2(0, 0, 12.0);
+        f64_store_m2(float_list_ptr, -2, 8.75);
+        assert_eq!(float_buf[1], 8.75);
+
+        // 3. list[bool]
+        let bool_store_m1: extern "C" fn(i64, i64, i64) -> i64 =
+            unsafe { std::mem::transmute(fn_ptr("tlist_bool_store_m1")) };
+        let bool_load_m2: extern "C" fn(i64, i64) -> i64 =
+            unsafe { std::mem::transmute(fn_ptr("tlist_bool_load_m2")) };
+
+        let mut bool_buf = [1_i64, 0, 1];
+        let bool_hdr = MockTypedListHeader {
+            ref_count: 1,
+            len: 3,
+            data_ptr: bool_buf.as_mut_ptr() as *mut u8,
+            cap: 3,
+            elem_kind: runtime::TAG_BOOL,
+            elem_stride: 8,
+        };
+        let bool_list_ptr = (&bool_hdr as *const MockTypedListHeader) as i64;
+
+        bool_store_m1(bool_list_ptr, -2, 1);
+        bool_store_m1(bool_list_ptr, 5, 1);
+        assert_eq!(bool_load_m2(bool_list_ptr, 1), 1);
+        assert_eq!(bool_load_m2(bool_list_ptr, 5), 0);
+        assert_eq!(bool_load_m2(0, 0), 0);
+
+        // 4. list[Class] ARC ownership: inline retain, retain-before-release self-assign, & cold oob_drop
+        let ptr_store_borrowed: extern "C" fn(i64, i64, i64) -> i64 =
+            unsafe { std::mem::transmute(fn_ptr("tlist_ptr_store_borrowed")) };
+        let ptr_store_moved_m1: extern "C" fn(i64, i64, i64) -> i64 =
+            unsafe { std::mem::transmute(fn_ptr("tlist_ptr_store_moved_m1")) };
+        let ptr_store_moved_m2: extern "C" fn(i64, i64, i64) -> i64 =
+            unsafe { std::mem::transmute(fn_ptr("tlist_ptr_store_moved_m2")) };
+        let ptr_load_m0: extern "C" fn(i64, i64) -> i64 =
+            unsafe { std::mem::transmute(fn_ptr("tlist_ptr_load_m0")) };
+        let ptr_load_m2: extern "C" fn(i64, i64) -> i64 =
+            unsafe { std::mem::transmute(fn_ptr("tlist_ptr_load_m2")) };
+
+        let read_rc = |obj_ptr: i64| -> i64 { unsafe { *(obj_ptr as *const i64) } };
+
+        let obj_a = runtime::talqor_obj_new(901, 1);
+        let obj_b = runtime::talqor_obj_new(901, 1);
+        assert_eq!(read_rc(obj_a), 1);
+        assert_eq!(read_rc(obj_b), 1);
+
+        let mut ptr_buf = [0_i64, 0];
+        let ptr_hdr = MockTypedListHeader {
+            ref_count: 1,
+            len: 2,
+            data_ptr: ptr_buf.as_mut_ptr() as *mut u8,
+            cap: 2,
+            elem_kind: runtime::TAG_OBJECT,
+            elem_stride: 8,
+        };
+        let ptr_list_ptr = (&ptr_hdr as *const MockTypedListHeader) as i64;
+
+        // Borrowed store retains obj_a (rc 1 -> 2); dropping caller ref leaves list as sole owner (rc == 1).
+        ptr_store_borrowed(ptr_list_ptr, 0, obj_a);
+        assert_eq!(read_rc(obj_a), 2);
+        runtime::talqor_arc_release(runtime::TAG_OBJECT, obj_a);
+        assert_eq!(read_rc(obj_a), 1);
+
+        // Self-assignment xs[0] = xs[0] with rc == 1 MUST retain before release (zero UAF!).
+        ptr_store_borrowed(ptr_list_ptr, 0, obj_a);
+        assert_eq!(ptr_buf[0], obj_a);
+        assert_eq!(read_rc(obj_a), 1);
+
+        // LoadPtr increments rc inline (1 -> 2), OOB & null return 0 without retaining.
+        let loaded_a = ptr_load_m0(ptr_list_ptr, 0);
+        assert_eq!(loaded_a, obj_a);
+        assert_eq!(read_rc(obj_a), 2);
+        runtime::talqor_arc_release(runtime::TAG_OBJECT, loaded_a);
+        assert_eq!(read_rc(obj_a), 1);
+        assert_eq!(ptr_load_m2(ptr_list_ptr, 9), 0);
+        assert_eq!(ptr_load_m2(0, 0), 0);
+
+        // Moved store (retain_new == 0) in-bounds transfers ownership of obj_b and releases old obj_a!
+        runtime::talqor_arc_retain(runtime::TAG_OBJECT, obj_a); // observer ref (rc 1 -> 2)
+        ptr_store_moved_m1(ptr_list_ptr, 0, obj_b);
+        assert_eq!(ptr_buf[0], obj_b);
+        assert_eq!(read_rc(obj_b), 1);
+        assert_eq!(read_rc(obj_a), 1);
+        runtime::talqor_arc_release(runtime::TAG_OBJECT, obj_a);
+
+        // Moved store (retain_new == 0) on OOB (check_mode = 1 & 2) and null list (check_mode = 2)
+        // MUST release moved pointer in cold oob_drop block so zero leaks occur!
+        let moved_oob = runtime::talqor_obj_new(901, 1);
+        runtime::talqor_arc_retain(runtime::TAG_OBJECT, moved_oob); // observer ref (rc == 2)
+        ptr_store_moved_m1(ptr_list_ptr, 50, moved_oob);
+        assert_eq!(read_rc(moved_oob), 1);
+
+        runtime::talqor_arc_retain(runtime::TAG_OBJECT, moved_oob); // rc == 2
+        ptr_store_moved_m2(0, 0, moved_oob);
+        assert_eq!(read_rc(moved_oob), 1);
+
+        runtime::talqor_arc_retain(runtime::TAG_OBJECT, moved_oob); // rc == 2
+        ptr_store_moved_m2(ptr_list_ptr, -50, moved_oob);
+        assert_eq!(read_rc(moved_oob), 1);
+
+        runtime::talqor_arc_release(runtime::TAG_OBJECT, moved_oob);
+        runtime::talqor_arc_release(runtime::TAG_OBJECT, ptr_buf[0]);
+
+        // 5. Dual-backend Cranelift AOT + LLVM IR verification & AOT object emission on the same MIR
+        let nonce = std::process::id();
+        let clif_obj = std::env::temp_dir().join(format!("talqor-m2b-{nonce}-clif.o"));
+        AotCompiler::new()
+            .unwrap()
+            .compile_to_object(&mir, &clif_obj)
+            .unwrap();
+        assert!(std::fs::metadata(&clif_obj).unwrap().len() > 0);
+        let _ = std::fs::remove_file(&clif_obj);
+
+        #[cfg(feature = "llvm")]
+        {
+            let ctx = inkwell::context::Context::create();
+            let llvm_mod = llvm::lower_module_in_context(&ctx, &mir).unwrap();
+            let ir = llvm_mod.print_to_string().to_string();
+            assert!(ir.contains("!\"Talqor TBAA\""));
+            assert!(ir.contains("!\"talqor_list_hdr\""));
+            assert!(ir.contains("!\"talqor_list_data\""));
+            assert!(ir.contains("!\"talqor_arc_rc\""));
+            assert!(!ir.contains("call i64 @talqor_intrinsic_typed_list_"));
+            assert!(!ir.contains("call double @talqor_intrinsic_typed_list_"));
+            assert!(!ir.contains("call void @talqor_intrinsic_typed_list_"));
+
+            let llvm_obj = std::env::temp_dir().join(format!("talqor-m2b-{nonce}-llvm.o"));
+            LlvmCompiler::compile_to_object(&mir, &llvm_obj, &crate::LlvmCodegenOptions::default())
+                .unwrap();
+            assert!(std::fs::metadata(&llvm_obj).unwrap().len() > 0);
+            let _ = std::fs::remove_file(&llvm_obj);
+        }
+    }
+
+    #[test]
+    fn typed_list_end_to_end_source_cranelift_jit_and_llvm_aot_parity() {
+        let src = r#"
+class Node {
+    val: int
+
+    fn _init(v: int) {
+        self.val = v
+    }
+}
+
+fn exercise_all_typed_lists() -> int {
+    let ints: list[int] = [10, 20, 30]
+    ints[1] = ints[0] + ints[-1]
+
+    let floats: list[float] = [1.5, 2.5, 3.5]
+    floats[0] = floats[1] + floats[2]
+
+    let flags: list[bool] = [true, false, true]
+    flags[1] = flags[0] and flags[2]
+
+    let nodes: list[Node] = [Node(7), Node(9)]
+    nodes[0] = nodes[0]
+    nodes[1] = Node(35)
+
+    if flags[1] and floats[0] == 6.0 {
+        return ints[1] + nodes[0].val + nodes[1].val
+    }
+    return 0
+}
+"#;
+
+        let (mir, _) = crate::lower_source_to_mir(
+            src,
+            None,
+            crate::hir::ModuleResolutionContext::new(None),
+            crate::CompilationOptions::build_defaults(),
+        )
+        .unwrap();
+
+        let mut jit = JitCompiler::new().unwrap();
+        jit.compile_and_run(&mir).unwrap();
+        let fid = jit.inner.compiled_funcs["exercise_all_typed_lists"];
+        let fptr = jit.inner.module.get_finalized_function(fid);
+        let run_fn: extern "C" fn() -> i64 = unsafe { std::mem::transmute(fptr) };
+        assert_eq!(run_fn(), 82);
+
+        let nonce = std::process::id();
+        let clif_obj = std::env::temp_dir().join(format!("talqor-m2b-e2e-{nonce}-clif.o"));
+        AotCompiler::new()
+            .unwrap()
+            .compile_to_object(&mir, &clif_obj)
+            .unwrap();
+        assert!(std::fs::metadata(&clif_obj).unwrap().len() > 0);
+        let _ = std::fs::remove_file(&clif_obj);
+
+        #[cfg(feature = "llvm")]
+        {
+            let ctx = inkwell::context::Context::create();
+            let llvm_mod = llvm::lower_module_in_context(&ctx, &mir).unwrap();
+            let ir = llvm_mod.print_to_string().to_string();
+            assert!(ir.contains("!tbaa !"));
+
+            let llvm_obj = std::env::temp_dir().join(format!("talqor-m2b-e2e-{nonce}-llvm.o"));
+            LlvmCompiler::compile_to_object(&mir, &llvm_obj, &crate::LlvmCodegenOptions::default())
+                .unwrap();
+            assert!(std::fs::metadata(&llvm_obj).unwrap().len() > 0);
+            let _ = std::fs::remove_file(&llvm_obj);
+        }
     }
 }

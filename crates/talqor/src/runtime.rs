@@ -8,6 +8,7 @@
 
 use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::mem::{align_of, size_of};
 use std::path::{Path, PathBuf};
@@ -67,6 +68,16 @@ pub struct RuntimeCounters {
 }
 
 static RUNTIME_COUNTERS_ENABLED: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static RUNTIME_COUNTER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn runtime_counter_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    RUNTIME_COUNTER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[cfg(test)]
 std::thread_local! {
     // Unit tests execute runtime calls concurrently in one process. Keep the
@@ -336,6 +347,8 @@ pub const TAG_ITERATOR: i64 = 11;
 pub const TAG_TASK: i64 = 12;
 pub const TAG_PYOBJECT: i64 = 13;
 pub const TAG_TENSOR: i64 = 14;
+pub const TAG_UNKNOWN_ANY: i64 = -2;
+pub const TAG_UNKNOWN_ANY_CONSUME: i64 = -3;
 
 /// ARC-managed string allocation. The pointer exposed through the runtime ABI
 /// always addresses this header; generated code must not assume a Rust
@@ -453,9 +466,11 @@ fn tagged_to_json(tag: i64, data: i64) -> serde_json::Value {
                 return serde_json::Value::Array(Vec::new());
             }
             let list = unsafe { &*(data as *const TalqorList) };
-            let mut values = Vec::with_capacity(list.data.len());
-            for index in 0..list.data.len() {
-                values.push(tagged_to_json(list.tags[index], list.data[index]));
+            let slice = talqor_list_data_slice(list);
+            let mut values = Vec::with_capacity(slice.len());
+            for (index, &val) in slice.iter().enumerate() {
+                let elem_tag = talqor_list_tag_at(list, index, val);
+                values.push(tagged_to_json(elem_tag, val));
             }
             serde_json::Value::Array(values)
         }
@@ -477,12 +492,17 @@ fn tagged_to_json(tag: i64, data: i64) -> serde_json::Value {
     }
 }
 
+#[inline]
 fn list_number_to_f64(list: &TalqorList, index: usize) -> f64 {
-    match list.tags.get(index).copied().unwrap_or(TAG_NONE) {
-        TAG_INT => list.data.get(index).copied().unwrap_or(0) as f64,
-        TAG_FLOAT => f64::from_bits(list.data.get(index).copied().unwrap_or(0) as u64),
+    let slice = talqor_list_data_slice(list);
+    let Some(&raw) = slice.get(index) else {
+        return 0.0;
+    };
+    match talqor_list_tag_at(list, index, raw) {
+        TAG_INT => raw as f64,
+        TAG_FLOAT => f64::from_bits(raw as u64),
         TAG_BOOL => {
-            if list.data.get(index).copied().unwrap_or(0) != 0 {
+            if raw != 0 {
                 1.0
             } else {
                 0.0
@@ -643,6 +663,11 @@ fn dynamic_object_layout(num_slots: usize) -> (Layout, usize) {
 #[no_mangle]
 pub extern "C" fn talqor_null_obj_error() {
     raise_runtime_error("null object dereference");
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_negative_repeat_error() {
+    raise_runtime_error("list repeat count cannot be negative");
 }
 
 #[no_mangle]
@@ -1171,49 +1196,218 @@ pub extern "C" fn talqor_intrinsic_ptr_offset(base_ptr: i64, byte_offset: i64) -
 }
 
 // ---------------------------------------------------------------------------
-// List
+// List — unified tagless homogeneous `list[T]` & dynamic `list` (ADR 0013 §3)
 // ---------------------------------------------------------------------------
+
+pub const LIST_ELEM_DYNAMIC: i64 = -1;
+pub const LIST_SPEC_ALLOW_NULL: i64 = 1 << 8;
+
+#[inline]
+pub const fn pack_typed_list_elem_spec(
+    elem_tag: i64,
+    allow_null: bool,
+    expected_type_id: i64,
+) -> i64 {
+    if elem_tag < 0 {
+        LIST_ELEM_DYNAMIC
+    } else {
+        let null_bit = if allow_null { LIST_SPEC_ALLOW_NULL } else { 0 };
+        let tid = if expected_type_id > 0 {
+            expected_type_id << 16
+        } else {
+            0
+        };
+        (elem_tag & 0xFF) | null_bit | tid
+    }
+}
+
+thread_local! {
+    static LIVE_LIST_PTRS: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
+}
+
+#[inline]
+fn register_live_list(ptr: i64) -> i64 {
+    if ptr != 0 {
+        LIVE_LIST_PTRS.with(|s| {
+            s.borrow_mut().insert(ptr as usize);
+        });
+    }
+    ptr
+}
+
+#[inline]
+fn unregister_live_list(ptr: i64) {
+    if ptr != 0 {
+        let _ = LIVE_LIST_PTRS.try_with(|s| {
+            s.borrow_mut().remove(&(ptr as usize));
+        });
+    }
+}
+
+#[inline]
+pub fn is_live_list_ptr(ptr: i64) -> bool {
+    ptr != 0 && LIVE_LIST_PTRS.with(|s| s.borrow().contains(&(ptr as usize)))
+}
+
+pub const TALQOR_LIST_REF_COUNT_OFFSET: usize = 0;
+pub const TALQOR_LIST_LEN_OFFSET: usize = 8;
+pub const TALQOR_LIST_DATA_PTR_OFFSET: usize = 16;
+pub const TALQOR_LIST_CAP_OFFSET: usize = 24;
+pub const TALQOR_LIST_ELEM_TAG_OFFSET: usize = 32;
 
 #[repr(C)]
 pub struct TalqorList {
-    pub ref_count: i64,
-    pub len: i64,
-    pub data_ptr: *const i64,
+    pub ref_count: i64,     // +0
+    pub len: i64,           // +8
+    pub data_ptr: *mut i64, // +16
+    pub cap: i64,           // +24
+    pub elem_tag: i64,      // +32 (>= 0 homogeneous tagless with empty `tags`; LIST_ELEM_DYNAMIC = -1 when `tags.len() == data.len()`)
     pub tags: Vec<i64>,
     pub data: Vec<i64>,
+    pub is_static_typed: bool,
 }
 
+impl Drop for TalqorList {
+    fn drop(&mut self) {
+        let ptr = self as *mut TalqorList as usize;
+        let _ = LIVE_LIST_PTRS.try_with(|s| {
+            s.borrow_mut().remove(&ptr);
+        });
+    }
+}
+
+#[inline]
 fn talqor_list_sync_header(list: &mut TalqorList) {
     list.len = list.data.len() as i64;
-    list.data_ptr = list.data.as_ptr();
+    list.data_ptr = list.data.as_mut_ptr();
+    list.cap = list.data.capacity() as i64;
+}
+
+#[inline]
+unsafe fn talqor_list_sync_from_header(list: &mut TalqorList) {
+    let mut clamped = (list.len.max(0) as usize).min(list.data.capacity());
+    if list.elem_tag == LIST_ELEM_DYNAMIC {
+        clamped = clamped.min(list.data.len()).min(list.tags.len());
+        if list.tags.len() > clamped {
+            list.tags.truncate(clamped);
+        }
+    }
+    list.data.set_len(clamped);
+    list.len = clamped as i64;
+}
+
+#[inline]
+fn homogeneous_value_tag(elem_tag: i64, val: i64) -> i64 {
+    if val == 0 && is_arc_tag(elem_tag) {
+        TAG_NONE
+    } else {
+        elem_tag
+    }
+}
+
+#[inline]
+pub(crate) fn talqor_list_data_slice(list: &TalqorList) -> &[i64] {
+    let header_len = list.len.max(0) as usize;
+    let len = if list.elem_tag == LIST_ELEM_DYNAMIC {
+        header_len.min(list.data.len()).min(list.tags.len())
+    } else {
+        header_len.min(list.data.capacity())
+    };
+    if len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(list.data.as_ptr(), len) }
+    }
+}
+
+#[inline]
+pub(crate) fn talqor_list_tag_at(list: &TalqorList, idx: usize, val: i64) -> i64 {
+    if list.elem_tag != LIST_ELEM_DYNAMIC {
+        homogeneous_value_tag(list.elem_tag, val)
+    } else {
+        list.tags.get(idx).copied().unwrap_or(TAG_NONE)
+    }
+}
+
+#[inline]
+fn talqor_list_prepare_tag_write(list: &mut TalqorList, tag: i64, val: i64) {
+    let prev_tag = list.elem_tag;
+    if prev_tag == LIST_ELEM_DYNAMIC
+        || tag == prev_tag
+        || (tag == TAG_NONE && val == 0 && is_arc_tag(prev_tag))
+    {
+        return;
+    }
+    if prev_tag == TAG_NONE && is_arc_tag(tag) {
+        list.elem_tag = tag;
+        return;
+    }
+    counter_inc(&TYPED_CONTAINER_MATERIALIZATIONS);
+    let len = list.data.len();
+    list.tags.clear();
+    if is_arc_tag(prev_tag) {
+        list.tags.reserve(len);
+        for &d in &list.data {
+            list.tags.push(homogeneous_value_tag(prev_tag, d));
+        }
+    } else {
+        list.tags.resize(len, prev_tag);
+    }
+    list.elem_tag = LIST_ELEM_DYNAMIC;
+}
+
+#[inline]
+fn normalize_list_index(len: usize, idx: i64) -> Option<usize> {
+    let len_i64 = len as i64;
+    let norm = if idx < 0 {
+        len_i64.saturating_add(idx)
+    } else {
+        idx
+    };
+    if (norm as u64) < (len as u64) {
+        Some(norm as usize)
+    } else {
+        None
+    }
 }
 
 #[no_mangle]
 pub extern "C" fn talqor_list_new() -> i64 {
     note_allocation(size_of::<TalqorList>());
+    let mut data = Vec::new();
+    let data_ptr = data.as_mut_ptr();
+    let actual_cap = data.capacity() as i64;
     let list = Box::new(TalqorList {
         ref_count: 1,
         len: 0,
-        data_ptr: std::ptr::null(),
+        data_ptr,
+        cap: actual_cap,
+        elem_tag: LIST_ELEM_DYNAMIC,
         tags: Vec::new(),
-        data: Vec::new(),
+        data,
+        is_static_typed: false,
     });
-    Box::into_raw(list) as i64
+    register_live_list(Box::into_raw(list) as i64)
 }
 
 #[no_mangle]
 pub extern "C" fn talqor_list_with_capacity(capacity: i64) -> i64 {
     let cap = capacity.max(0) as usize;
     note_allocation(size_of::<TalqorList>() + cap * size_of::<i64>() * 2);
-    let data = Vec::with_capacity(cap);
+    let mut data = Vec::with_capacity(cap);
+    let data_ptr = data.as_mut_ptr();
+    let actual_cap = data.capacity() as i64;
     let list = Box::new(TalqorList {
         ref_count: 1,
         len: 0,
-        data_ptr: data.as_ptr(),
+        data_ptr,
+        cap: actual_cap,
+        elem_tag: LIST_ELEM_DYNAMIC,
         tags: Vec::with_capacity(cap),
         data,
+        is_static_typed: false,
     });
-    Box::into_raw(list) as i64
+    register_live_list(Box::into_raw(list) as i64)
 }
 
 #[no_mangle]
@@ -1221,11 +1415,32 @@ pub extern "C" fn talqor_list_push(ptr: i64, tag: i64, data: i64) {
     if ptr == 0 {
         return;
     }
+    if !is_live_list_ptr(ptr) {
+        raise_runtime_error("append expects a list");
+        return;
+    }
     let list = unsafe { &mut *(ptr as *mut TalqorList) };
-    talqor_arc_retain(tag, data);
+    if list.is_static_typed {
+        raise_runtime_error("cannot dynamically mutate a statically typed list");
+        return;
+    }
+    unsafe {
+        talqor_list_sync_from_header(list);
+    }
+    let val = if tag == TAG_BOOL {
+        i64::from(data != 0)
+    } else {
+        data
+    };
+    if val != 0 && is_arc_tag(tag) {
+        talqor_arc_retain(tag, val);
+    }
+    talqor_list_prepare_tag_write(list, tag, val);
     let before = list.data.capacity();
-    list.tags.push(tag);
-    list.data.push(data);
+    if list.elem_tag == LIST_ELEM_DYNAMIC {
+        list.tags.push(tag);
+    }
+    list.data.push(val);
     talqor_list_sync_header(list);
     if list.data.capacity() > before {
         counter_inc(&LIST_CAPACITY_GROWS);
@@ -1234,17 +1449,7 @@ pub extern "C" fn talqor_list_push(ptr: i64, tag: i64, data: i64) {
 
 #[no_mangle]
 pub extern "C" fn talqor_list_push_f64(ptr: i64, val: f64) {
-    if ptr == 0 {
-        return;
-    }
-    let list = unsafe { &mut *(ptr as *mut TalqorList) };
-    let before = list.data.capacity();
-    list.tags.push(TAG_FLOAT);
-    list.data.push(val.to_bits() as i64);
-    talqor_list_sync_header(list);
-    if list.data.capacity() > before {
-        counter_inc(&LIST_CAPACITY_GROWS);
-    }
+    talqor_list_push(ptr, TAG_FLOAT, val.to_bits() as i64);
 }
 
 #[no_mangle]
@@ -1263,14 +1468,9 @@ pub extern "C" fn talqor_list_get_tag(ptr: i64, idx: i64) -> i64 {
         return TAG_NONE;
     }
     let list = unsafe { &*(ptr as *const TalqorList) };
-    let len = list.data.len() as i64;
-    let i = if idx < 0 {
-        (len + idx) as usize
-    } else {
-        idx as usize
-    };
-    if i < list.tags.len() {
-        list.tags[i]
+    let slice = talqor_list_data_slice(list);
+    if let Some(i) = normalize_list_index(slice.len(), idx) {
+        talqor_list_tag_at(list, i, slice[i])
     } else {
         TAG_NONE
     }
@@ -1283,15 +1483,13 @@ pub extern "C" fn talqor_list_get_data(ptr: i64, idx: i64) -> i64 {
         return 0;
     }
     let list = unsafe { &*(ptr as *const TalqorList) };
-    let len = list.data.len() as i64;
-    let i = if idx < 0 {
-        (len + idx) as usize
-    } else {
-        idx as usize
-    };
-    if i < list.data.len() {
-        let value = list.data[i];
-        talqor_arc_retain(list.tags[i], value);
+    let slice = talqor_list_data_slice(list);
+    if let Some(i) = normalize_list_index(slice.len(), idx) {
+        let value = slice[i];
+        let tag = talqor_list_tag_at(list, i, value);
+        if value != 0 && is_arc_tag(tag) {
+            talqor_arc_retain(tag, value);
+        }
         value
     } else {
         0
@@ -1305,14 +1503,9 @@ pub extern "C" fn talqor_list_get_data_f64(ptr: i64, idx: i64) -> f64 {
         return 0.0;
     }
     let list = unsafe { &*(ptr as *const TalqorList) };
-    let len = list.data.len() as i64;
-    let i = if idx < 0 {
-        (len + idx) as usize
-    } else {
-        idx as usize
-    };
-    if i < list.data.len() {
-        f64::from_bits(list.data[i] as u64)
+    let slice = talqor_list_data_slice(list);
+    if let Some(i) = normalize_list_index(slice.len(), idx) {
+        f64::from_bits(slice[i] as u64)
     } else {
         0.0
     }
@@ -1324,18 +1517,38 @@ pub extern "C" fn talqor_list_set(ptr: i64, idx: i64, tag: i64, data: i64) {
     if ptr == 0 {
         return;
     }
+    if !is_live_list_ptr(ptr) {
+        raise_runtime_error("index assignment expects a list");
+        return;
+    }
     let list = unsafe { &mut *(ptr as *mut TalqorList) };
-    let len = list.data.len() as i64;
-    let i = if idx < 0 {
-        (len + idx) as usize
-    } else {
-        idx as usize
+    if list.is_static_typed {
+        raise_runtime_error("cannot dynamically mutate a statically typed list");
+        return;
+    }
+    unsafe {
+        talqor_list_sync_from_header(list);
+    }
+    let Some(i) = normalize_list_index(list.data.len(), idx) else {
+        return;
     };
-    if i < list.data.len() {
-        talqor_arc_retain(tag, data);
-        talqor_arc_release(list.tags[i], list.data[i]);
+    let val = if tag == TAG_BOOL {
+        i64::from(data != 0)
+    } else {
+        data
+    };
+    if val != 0 && is_arc_tag(tag) {
+        talqor_arc_retain(tag, val);
+    }
+    let old_val = list.data[i];
+    let old_tag = talqor_list_tag_at(list, i, old_val);
+    talqor_list_prepare_tag_write(list, tag, val);
+    if list.elem_tag == LIST_ELEM_DYNAMIC {
         list.tags[i] = tag;
-        list.data[i] = data;
+    }
+    list.data[i] = val;
+    if old_val != 0 && is_arc_tag(old_tag) {
+        talqor_arc_release(old_tag, old_val);
     }
 }
 
@@ -1349,9 +1562,13 @@ pub extern "C" fn talqor_list_slice(ptr: i64, start: i64, end: i64) -> i64 {
     if ptr == 0 {
         return talqor_list_new();
     }
+    if !is_live_list_ptr(ptr) {
+        raise_runtime_error("slice expects a list");
+        return talqor_list_new();
+    }
     let list = unsafe { &*(ptr as *const TalqorList) };
-    let raw_len = list.data.len().min(list.tags.len());
-    let len = raw_len as i64;
+    let slice = talqor_list_data_slice(list);
+    let len = slice.len() as i64;
     let s = if start < 0 {
         len.saturating_add(start).clamp(0, len) as usize
     } else {
@@ -1363,19 +1580,636 @@ pub extern "C" fn talqor_list_slice(ptr: i64, start: i64, end: i64) -> i64 {
         end.min(len) as usize
     }
     .max(s);
-    let data = list.data[s..e].to_vec();
-    for (&tag, &value) in list.tags[s..e].iter().zip(&data) {
-        talqor_arc_retain(tag, value);
-    }
+    let mut data = slice[s..e].to_vec();
+    let elem_tag = list.elem_tag;
+    let tags = if elem_tag == LIST_ELEM_DYNAMIC {
+        let sliced_tags = list.tags[s..e].to_vec();
+        for (&tag, &value) in sliced_tags.iter().zip(&data) {
+            if value != 0 && is_arc_tag(tag) {
+                talqor_arc_retain(tag, value);
+            }
+        }
+        note_allocation(size_of::<TalqorList>() + (e - s) * size_of::<i64>() * 2);
+        sliced_tags
+    } else {
+        if is_arc_tag(elem_tag) {
+            for &value in &data {
+                if value != 0 {
+                    talqor_arc_retain(elem_tag, value);
+                }
+            }
+        }
+        note_allocation(size_of::<TalqorList>() + (e - s) * size_of::<i64>());
+        Vec::new()
+    };
+    let data_ptr = data.as_mut_ptr();
+    let actual_cap = data.capacity() as i64;
     let result = Box::new(TalqorList {
         ref_count: 1,
         len: (e - s) as i64,
-        data_ptr: data.as_ptr(),
-        tags: list.tags[s..e].to_vec(),
+        data_ptr,
+        cap: actual_cap,
+        elem_tag,
+        tags,
         data,
+        is_static_typed: list.is_static_typed,
     });
-    note_allocation(size_of::<TalqorList>() + (e - s) * size_of::<i64>() * 2);
-    Box::into_raw(result) as i64
+    register_live_list(Box::into_raw(result) as i64)
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_typed_list_with_capacity(elem_tag: i64, capacity: i64) -> i64 {
+    if elem_tag < 0 {
+        return talqor_list_with_capacity(capacity);
+    }
+    let cap = capacity.max(0) as usize;
+    note_allocation(size_of::<TalqorList>() + cap * size_of::<i64>());
+    let mut data = Vec::with_capacity(cap);
+    let data_ptr = data.as_mut_ptr();
+    let actual_cap = data.capacity() as i64;
+    let list = Box::new(TalqorList {
+        ref_count: 1,
+        len: 0,
+        data_ptr,
+        cap: actual_cap,
+        elem_tag,
+        tags: Vec::new(),
+        data,
+        is_static_typed: true,
+    });
+    register_live_list(Box::into_raw(list) as i64)
+}
+
+fn alloc_list_fill_i64(elem_tag: i64, val: i64, count: i64, is_static_typed: bool) -> i64 {
+    if count < 0 {
+        raise_runtime_error("list repeat count cannot be negative");
+        return if is_static_typed {
+            talqor_typed_list_with_capacity(elem_tag, 0)
+        } else {
+            talqor_list_new()
+        };
+    }
+    let effective_tag = if elem_tag < 0 { TAG_NONE } else { elem_tag };
+    let fill_val = if effective_tag == TAG_BOOL {
+        i64::from(val != 0)
+    } else if effective_tag == TAG_NONE {
+        0
+    } else {
+        val
+    };
+    let n = count as usize;
+    note_allocation(size_of::<TalqorList>() + n * size_of::<i64>());
+    let mut data = vec![fill_val; n];
+    if n > 0 && fill_val != 0 && is_arc_tag(effective_tag) {
+        talqor_arc_retain_n(effective_tag, fill_val, count);
+    }
+    let data_ptr = data.as_mut_ptr();
+    let actual_cap = data.capacity() as i64;
+    let list = Box::new(TalqorList {
+        ref_count: 1,
+        len: count,
+        data_ptr,
+        cap: actual_cap,
+        elem_tag: effective_tag,
+        tags: Vec::new(),
+        data,
+        is_static_typed,
+    });
+    register_live_list(Box::into_raw(list) as i64)
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_typed_list_fill_i64(elem_tag: i64, val: i64, count: i64) -> i64 {
+    alloc_list_fill_i64(elem_tag, val, count, elem_tag >= 0)
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_typed_list_fill_f64(val_f64: f64, count: i64) -> i64 {
+    talqor_typed_list_fill_i64(TAG_FLOAT, val_f64.to_bits() as i64, count)
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_list_fill_dynamic(tag: i64, val: i64, count: i64) -> i64 {
+    alloc_list_fill_i64(tag, val, count, false)
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_typed_list_push_i64(ptr: i64, val: i64) {
+    if ptr == 0 {
+        return;
+    }
+    let list = unsafe { &mut *(ptr as *mut TalqorList) };
+    unsafe {
+        talqor_list_sync_from_header(list);
+    }
+    let norm_val = if list.elem_tag == TAG_BOOL {
+        i64::from(val != 0)
+    } else {
+        val
+    };
+    let before = list.data.capacity();
+    if list.elem_tag == LIST_ELEM_DYNAMIC {
+        list.tags.push(TAG_INT);
+    }
+    list.data.push(norm_val);
+    talqor_list_sync_header(list);
+    if list.data.capacity() > before {
+        counter_inc(&LIST_CAPACITY_GROWS);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_typed_list_push_f64(ptr: i64, val: f64) {
+    if ptr == 0 {
+        return;
+    }
+    let list = unsafe { &mut *(ptr as *mut TalqorList) };
+    unsafe {
+        talqor_list_sync_from_header(list);
+    }
+    let bits = val.to_bits() as i64;
+    let before = list.data.capacity();
+    if list.elem_tag == LIST_ELEM_DYNAMIC {
+        list.tags.push(TAG_FLOAT);
+    }
+    list.data.push(bits);
+    talqor_list_sync_header(list);
+    if list.data.capacity() > before {
+        counter_inc(&LIST_CAPACITY_GROWS);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_typed_list_push_ptr(ptr: i64, tag: i64, val: i64, retain_new: i64) {
+    if ptr == 0 {
+        if retain_new == 0 && val != 0 && is_arc_tag(tag) {
+            talqor_arc_release(tag, val);
+        }
+        return;
+    }
+    let list = unsafe { &mut *(ptr as *mut TalqorList) };
+    unsafe {
+        talqor_list_sync_from_header(list);
+    }
+    if retain_new != 0 && val != 0 && is_arc_tag(tag) {
+        talqor_arc_retain(tag, val);
+    }
+    let push_tag = if val == 0 && is_arc_tag(tag) {
+        TAG_NONE
+    } else {
+        tag
+    };
+    talqor_list_prepare_tag_write(list, push_tag, val);
+    let before = list.data.capacity();
+    if list.elem_tag == LIST_ELEM_DYNAMIC {
+        list.tags.push(push_tag);
+    }
+    list.data.push(val);
+    talqor_list_sync_header(list);
+    if list.data.capacity() > before {
+        counter_inc(&LIST_CAPACITY_GROWS);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_list_clone_to_dynamic(ptr: i64) -> i64 {
+    if ptr == 0 {
+        return 0;
+    }
+    if !is_live_list_ptr(ptr) {
+        raise_runtime_error("cannot convert non-list value to list");
+        return talqor_list_new();
+    }
+    let src = unsafe { &*(ptr as *const TalqorList) };
+    let slice = talqor_list_data_slice(src);
+    let len = slice.len();
+    note_allocation(size_of::<TalqorList>() + len * size_of::<i64>() * 2);
+    let mut data = Vec::with_capacity(len);
+    let mut tags = Vec::with_capacity(len);
+    for (idx, &raw) in slice.iter().enumerate() {
+        let tag = talqor_list_tag_at(src, idx, raw);
+        let cloned_val = if tag == TAG_LIST && raw != 0 {
+            talqor_list_clone_to_dynamic(raw)
+        } else {
+            if raw != 0 && is_arc_tag(tag) {
+                talqor_arc_retain(tag, raw);
+            }
+            raw
+        };
+        tags.push(tag);
+        data.push(cloned_val);
+    }
+    let data_ptr = data.as_mut_ptr();
+    let actual_cap = data.capacity() as i64;
+    let result = Box::new(TalqorList {
+        ref_count: 1,
+        len: len as i64,
+        data_ptr,
+        cap: actual_cap,
+        elem_tag: LIST_ELEM_DYNAMIC,
+        tags,
+        data,
+        is_static_typed: false,
+    });
+    register_live_list(Box::into_raw(result) as i64)
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_list_clone_to_typed(ptr: i64, elem_spec: i64) -> i64 {
+    if ptr == 0 {
+        return 0;
+    }
+    if elem_spec < 0 {
+        return talqor_list_clone_to_dynamic(ptr);
+    }
+    let elem_tag = elem_spec & 0xFF;
+    let allow_null = (elem_spec & LIST_SPEC_ALLOW_NULL) != 0;
+    let expected_type_id = elem_spec >> 16;
+    if !is_live_list_ptr(ptr) {
+        raise_runtime_error("cannot convert non-list value to typed list");
+        return talqor_typed_list_with_capacity(elem_tag, 0);
+    }
+    let src = unsafe { &*(ptr as *const TalqorList) };
+    let slice = talqor_list_data_slice(src);
+    let len = slice.len();
+    // Pass 1: validate and convert every element before retaining any ARC slots.
+    let mut data = Vec::with_capacity(len);
+    for (idx, &raw) in slice.iter().enumerate() {
+        let t = talqor_list_tag_at(src, idx, raw);
+        let is_null_val = t == TAG_NONE || (is_arc_tag(t) && raw == 0);
+        if elem_tag == TAG_INT {
+            if t == TAG_INT {
+                data.push(raw);
+            } else {
+                raise_runtime_error(format!(
+                    "cannot cast list element of tag {} to typed list of tag {}",
+                    t, elem_tag
+                ));
+                return talqor_typed_list_with_capacity(elem_tag, 0);
+            }
+        } else if elem_tag == TAG_FLOAT {
+            if t == TAG_FLOAT {
+                data.push(raw);
+            } else if t == TAG_INT {
+                data.push((raw as f64).to_bits() as i64);
+            } else {
+                raise_runtime_error(format!(
+                    "cannot cast list element of tag {} to typed list of tag {}",
+                    t, elem_tag
+                ));
+                return talqor_typed_list_with_capacity(elem_tag, 0);
+            }
+        } else if elem_tag == TAG_BOOL {
+            if t == TAG_BOOL {
+                data.push(i64::from(raw != 0));
+            } else {
+                raise_runtime_error(format!(
+                    "cannot cast list element of tag {} to typed list of tag {}",
+                    t, elem_tag
+                ));
+                return talqor_typed_list_with_capacity(elem_tag, 0);
+            }
+        } else if elem_tag == TAG_NONE {
+            if is_null_val {
+                data.push(0);
+            } else {
+                raise_runtime_error(format!(
+                    "cannot cast list element of tag {} to typed list of tag {}",
+                    t, elem_tag
+                ));
+                return talqor_typed_list_with_capacity(elem_tag, 0);
+            }
+        } else if is_arc_tag(elem_tag) {
+            if is_null_val {
+                if !allow_null {
+                    raise_runtime_error(
+                        "cannot narrow list containing 'none' to non-nullable element type",
+                    );
+                    return talqor_typed_list_with_capacity(elem_tag, 0);
+                }
+                data.push(0);
+            } else if t == elem_tag {
+                if elem_tag == TAG_OBJECT && expected_type_id > 0 {
+                    let hdr = unsafe { &*(raw as *const TalqorObjectHeader) };
+                    if hdr.type_id != expected_type_id {
+                        raise_runtime_error("list element nominal type mismatch");
+                        return talqor_typed_list_with_capacity(elem_tag, 0);
+                    }
+                }
+                data.push(raw);
+            } else {
+                raise_runtime_error(format!(
+                    "cannot cast list element of tag {} to typed list of tag {}",
+                    t, elem_tag
+                ));
+                return talqor_typed_list_with_capacity(elem_tag, 0);
+            }
+        } else if t == elem_tag {
+            data.push(raw);
+        } else {
+            raise_runtime_error(format!(
+                "cannot cast list element of tag {} to typed list of tag {}",
+                t, elem_tag
+            ));
+            return talqor_typed_list_with_capacity(elem_tag, 0);
+        }
+    }
+    // Pass 2: record allocation and retain validated non-null ARC elements.
+    note_allocation(size_of::<TalqorList>() + len * size_of::<i64>());
+    if is_arc_tag(elem_tag) {
+        for &val in &data {
+            if val != 0 {
+                talqor_arc_retain(elem_tag, val);
+            }
+        }
+    }
+    let data_ptr = data.as_mut_ptr();
+    let actual_cap = data.capacity() as i64;
+    let result = Box::new(TalqorList {
+        ref_count: 1,
+        len: len as i64,
+        data_ptr,
+        cap: actual_cap,
+        elem_tag,
+        tags: Vec::new(),
+        data,
+        is_static_typed: true,
+    });
+    register_live_list(Box::into_raw(result) as i64)
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_list_cast_from_tagged(
+    src_tag: i64,
+    ptr: i64,
+    target_elem_spec: i64,
+) -> i64 {
+    let fallback_tag = if target_elem_spec < 0 {
+        LIST_ELEM_DYNAMIC
+    } else {
+        target_elem_spec & 0xFF
+    };
+    if src_tag == TAG_UNKNOWN_ANY || src_tag == TAG_UNKNOWN_ANY_CONSUME {
+        if ptr == 0 {
+            return 0;
+        }
+        if !is_live_list_ptr(ptr) {
+            raise_runtime_error("cannot cast non-list value to list");
+            return if fallback_tag < 0 {
+                talqor_list_new()
+            } else {
+                talqor_typed_list_with_capacity(fallback_tag, 0)
+            };
+        }
+        let res = if target_elem_spec < 0 {
+            talqor_list_clone_to_dynamic(ptr)
+        } else {
+            talqor_list_clone_to_typed(ptr, target_elem_spec)
+        };
+        if src_tag == TAG_UNKNOWN_ANY_CONSUME {
+            talqor_arc_release(TAG_LIST, ptr);
+        }
+        return res;
+    }
+    if src_tag == TAG_NONE && ptr == 0 {
+        return 0;
+    }
+    if src_tag != TAG_LIST {
+        raise_runtime_error("cannot cast non-list value to list");
+        return if fallback_tag < 0 {
+            talqor_list_new()
+        } else {
+            talqor_typed_list_with_capacity(fallback_tag, 0)
+        };
+    }
+    if ptr == 0 {
+        return 0;
+    }
+    if target_elem_spec < 0 {
+        talqor_list_clone_to_dynamic(ptr)
+    } else {
+        talqor_list_clone_to_typed(ptr, target_elem_spec)
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_infer_erased_any_tag(val: i64) -> i64 {
+    if val != 0 && is_live_list_ptr(val) {
+        TAG_LIST
+    } else {
+        TAG_INT
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_intrinsic_typed_list_load_i64(
+    list_ptr: i64,
+    idx: i64,
+    _check_mode: i64,
+) -> i64 {
+    counter_inc(&RUNTIME_INTRINSIC_CALLS);
+    if list_ptr == 0 {
+        return 0;
+    }
+    let list = unsafe { &*(list_ptr as *const TalqorList) };
+    let slice = talqor_list_data_slice(list);
+    let len = slice.len() as i64;
+    let norm = if idx < 0 {
+        len.saturating_add(idx)
+    } else {
+        idx
+    };
+    if (norm as u64) < (len as u64) {
+        slice[norm as usize]
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_intrinsic_typed_list_load_f64(
+    list_ptr: i64,
+    idx: i64,
+    _check_mode: i64,
+) -> f64 {
+    counter_inc(&RUNTIME_INTRINSIC_CALLS);
+    if list_ptr == 0 {
+        return 0.0;
+    }
+    let list = unsafe { &*(list_ptr as *const TalqorList) };
+    let slice = talqor_list_data_slice(list);
+    let len = slice.len() as i64;
+    let norm = if idx < 0 {
+        len.saturating_add(idx)
+    } else {
+        idx
+    };
+    if (norm as u64) < (len as u64) {
+        f64::from_bits(slice[norm as usize] as u64)
+    } else {
+        0.0
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_intrinsic_typed_list_load_ptr(
+    list_ptr: i64,
+    idx: i64,
+    elem_tag: i64,
+    _check_mode: i64,
+) -> i64 {
+    counter_inc(&RUNTIME_INTRINSIC_CALLS);
+    if list_ptr == 0 {
+        return 0;
+    }
+    let list = unsafe { &*(list_ptr as *const TalqorList) };
+    let slice = talqor_list_data_slice(list);
+    let len = slice.len() as i64;
+    let norm = if idx < 0 {
+        len.saturating_add(idx)
+    } else {
+        idx
+    };
+    if (norm as u64) < (len as u64) {
+        let val = slice[norm as usize];
+        if val != 0 && is_arc_tag(elem_tag) {
+            talqor_arc_retain(elem_tag, val);
+        }
+        val
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_intrinsic_typed_list_store_i64(
+    list_ptr: i64,
+    idx: i64,
+    val: i64,
+    _check_mode: i64,
+) {
+    counter_inc(&RUNTIME_INTRINSIC_CALLS);
+    if list_ptr == 0 {
+        return;
+    }
+    let list = unsafe { &mut *(list_ptr as *mut TalqorList) };
+    unsafe {
+        talqor_list_sync_from_header(list);
+    }
+    let len = list.data.len() as i64;
+    let norm = if idx < 0 {
+        len.saturating_add(idx)
+    } else {
+        idx
+    };
+    if (norm as u64) < (len as u64) {
+        let i = norm as usize;
+        let store_val = if list.elem_tag == TAG_BOOL {
+            i64::from(val != 0)
+        } else {
+            val
+        };
+        if list.elem_tag == LIST_ELEM_DYNAMIC {
+            let old_val = list.data[i];
+            let old_tag = list.tags[i];
+            list.tags[i] = TAG_INT;
+            list.data[i] = store_val;
+            if old_val != 0 && is_arc_tag(old_tag) {
+                talqor_arc_release(old_tag, old_val);
+            }
+        } else {
+            list.data[i] = store_val;
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_intrinsic_typed_list_store_f64(
+    list_ptr: i64,
+    idx: i64,
+    val: f64,
+    _check_mode: i64,
+) {
+    counter_inc(&RUNTIME_INTRINSIC_CALLS);
+    if list_ptr == 0 {
+        return;
+    }
+    let list = unsafe { &mut *(list_ptr as *mut TalqorList) };
+    unsafe {
+        talqor_list_sync_from_header(list);
+    }
+    let len = list.data.len() as i64;
+    let norm = if idx < 0 {
+        len.saturating_add(idx)
+    } else {
+        idx
+    };
+    if (norm as u64) < (len as u64) {
+        let i = norm as usize;
+        let bits = val.to_bits() as i64;
+        if list.elem_tag == LIST_ELEM_DYNAMIC {
+            let old_val = list.data[i];
+            let old_tag = list.tags[i];
+            list.tags[i] = TAG_FLOAT;
+            list.data[i] = bits;
+            if old_val != 0 && is_arc_tag(old_tag) {
+                talqor_arc_release(old_tag, old_val);
+            }
+        } else {
+            list.data[i] = bits;
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_intrinsic_typed_list_store_ptr(
+    list_ptr: i64,
+    idx: i64,
+    elem_tag: i64,
+    new_ptr: i64,
+    retain_new: i64,
+    _check_mode: i64,
+) {
+    counter_inc(&RUNTIME_INTRINSIC_CALLS);
+    if list_ptr == 0 {
+        if retain_new == 0 && new_ptr != 0 && is_arc_tag(elem_tag) {
+            talqor_arc_release(elem_tag, new_ptr);
+        }
+        return;
+    }
+    let list = unsafe { &mut *(list_ptr as *mut TalqorList) };
+    unsafe {
+        talqor_list_sync_from_header(list);
+    }
+    let len = list.data.len() as i64;
+    let norm = if idx < 0 {
+        len.saturating_add(idx)
+    } else {
+        idx
+    };
+    if (norm as u64) < (len as u64) {
+        let i = norm as usize;
+        if retain_new != 0 && new_ptr != 0 && is_arc_tag(elem_tag) {
+            talqor_arc_retain(elem_tag, new_ptr);
+        }
+        let old_ptr = list.data[i];
+        let old_tag = talqor_list_tag_at(list, i, old_ptr);
+        let store_tag = if new_ptr == 0 && is_arc_tag(elem_tag) {
+            TAG_NONE
+        } else {
+            elem_tag
+        };
+        talqor_list_prepare_tag_write(list, store_tag, new_ptr);
+        if list.elem_tag == LIST_ELEM_DYNAMIC {
+            list.tags[i] = store_tag;
+        }
+        list.data[i] = new_ptr;
+        if old_ptr != 0 && is_arc_tag(old_tag) {
+            talqor_arc_release(old_tag, old_ptr);
+        }
+    } else if retain_new == 0 && new_ptr != 0 && is_arc_tag(elem_tag) {
+        talqor_arc_release(elem_tag, new_ptr);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1808,18 +2642,24 @@ pub extern "C" fn talqor_iter_yield_f64(val: f64) {
 #[no_mangle]
 pub extern "C" fn talqor_iter_end() -> i64 {
     ITER_RESULT.with(|r| {
-        if let Some((tags, data)) = r.borrow_mut().take() {
+        if let Some((tags, mut data)) = r.borrow_mut().take() {
             note_allocation(
                 size_of::<TalqorList>() + (tags.capacity() + data.capacity()) * size_of::<i64>(),
             );
+            let len = data.len() as i64;
+            let data_ptr = data.as_mut_ptr();
+            let cap = data.capacity() as i64;
             let list = Box::new(TalqorList {
                 ref_count: 1,
-                len: data.len() as i64,
-                data_ptr: data.as_ptr(),
+                len,
+                data_ptr,
+                cap,
+                elem_tag: LIST_ELEM_DYNAMIC,
                 tags,
                 data,
+                is_static_typed: false,
             });
-            let list_ptr = Box::into_raw(list) as i64;
+            let list_ptr = register_live_list(Box::into_raw(list) as i64);
             note_allocation(size_of::<TalqorIterator>());
             let iter = Box::new(TalqorIterator {
                 ref_count: 1,
@@ -1846,21 +2686,11 @@ pub extern "C" fn talqor_iter_from_list(list_ptr: i64) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn talqor_iter_from_range(start: i64, stop: i64, step: i64) -> i64 {
-    note_allocation(size_of::<TalqorList>());
-    let list = Box::new(TalqorList {
-        ref_count: 1,
-        len: 0,
-        data_ptr: std::ptr::null(),
-        tags: Vec::new(),
-        data: Vec::new(),
-    });
-    let list_ptr = Box::into_raw(list) as i64;
-    let list_ref = unsafe { &mut *(list_ptr as *mut TalqorList) };
+    let mut data = Vec::new();
     let mut i = start;
     if step > 0 {
         while i < stop {
-            list_ref.tags.push(TAG_INT);
-            list_ref.data.push(i);
+            data.push(i);
             let Some(next) = i.checked_add(step) else {
                 break;
             };
@@ -1868,15 +2698,28 @@ pub extern "C" fn talqor_iter_from_range(start: i64, stop: i64, step: i64) -> i6
         }
     } else if step < 0 {
         while i > stop {
-            list_ref.tags.push(TAG_INT);
-            list_ref.data.push(i);
+            data.push(i);
             let Some(next) = i.checked_add(step) else {
                 break;
             };
             i = next;
         }
     }
-    talqor_list_sync_header(list_ref);
+    note_allocation(size_of::<TalqorList>() + data.capacity() * size_of::<i64>());
+    let len = data.len() as i64;
+    let data_ptr = data.as_mut_ptr();
+    let cap = data.capacity() as i64;
+    let list = Box::new(TalqorList {
+        ref_count: 1,
+        len,
+        data_ptr,
+        cap,
+        elem_tag: TAG_INT,
+        tags: Vec::new(),
+        data,
+        is_static_typed: false,
+    });
+    let list_ptr = register_live_list(Box::into_raw(list) as i64);
     note_allocation(size_of::<TalqorIterator>());
     let iter = Box::new(TalqorIterator {
         ref_count: 1,
@@ -1896,7 +2739,8 @@ pub extern "C" fn talqor_iter_has_next(ptr: i64) -> i64 {
         return 0;
     }
     let list = unsafe { &*(iter.list_ptr as *const TalqorList) };
-    if iter.index < list.data.len() {
+    let slice = talqor_list_data_slice(list);
+    if iter.index < slice.len() {
         1
     } else {
         0
@@ -1913,8 +2757,9 @@ pub extern "C" fn talqor_iter_next_tag(ptr: i64) -> i64 {
         return TAG_NONE;
     }
     let list = unsafe { &*(iter.list_ptr as *const TalqorList) };
-    if iter.index < list.tags.len() {
-        list.tags[iter.index]
+    let slice = talqor_list_data_slice(list);
+    if iter.index < slice.len() {
+        talqor_list_tag_at(list, iter.index, slice[iter.index])
     } else {
         TAG_NONE
     }
@@ -1930,9 +2775,13 @@ pub extern "C" fn talqor_iter_next_data(ptr: i64) -> i64 {
         return 0;
     }
     let list = unsafe { &*(iter.list_ptr as *const TalqorList) };
-    if iter.index < list.data.len() {
-        let val = list.data[iter.index];
-        talqor_arc_retain(list.tags[iter.index], val);
+    let slice = talqor_list_data_slice(list);
+    if iter.index < slice.len() {
+        let val = slice[iter.index];
+        let tag = talqor_list_tag_at(list, iter.index, val);
+        if val != 0 && is_arc_tag(tag) {
+            talqor_arc_retain(tag, val);
+        }
         iter.index += 1;
         val
     } else {
@@ -2120,16 +2969,18 @@ pub extern "C" fn talqor_write_list(ptr: i64) {
         return;
     }
     let list = unsafe { &*(ptr as *const TalqorList) };
+    let slice = talqor_list_data_slice(list);
     print!("[");
-    for (i, (tag, data)) in list.tags.iter().zip(list.data.iter()).enumerate() {
+    for (i, &data) in slice.iter().enumerate() {
         if i > 0 {
             print!(", ");
         }
-        if *tag == TAG_STRING && *data != 0 {
-            let s = unsafe { &*(*data as *const String) };
+        let tag = talqor_list_tag_at(list, i, data);
+        if tag == TAG_STRING && data != 0 {
+            let s = unsafe { &*(data as *const String) };
             print!("\"{}\"", s);
         } else {
-            talqor_write_tagged(*tag, *data);
+            talqor_write_tagged(tag, data);
         }
     }
     print!("]");
@@ -2341,14 +3192,39 @@ pub extern "C" fn talqor_intrinsic_list_push_reserved(ptr: i64, tag: i64, data: 
     if ptr == 0 {
         return;
     }
+    if !is_live_list_ptr(ptr) {
+        raise_runtime_error("append expects a list");
+        return;
+    }
     let list = unsafe { &mut *(ptr as *mut TalqorList) };
-    if list.data.len() < list.data.capacity() && list.tags.len() < list.tags.capacity() {
-        talqor_arc_retain(tag, data);
-        list.tags.push(tag);
-        list.data.push(data);
+    if list.is_static_typed {
+        raise_runtime_error("cannot dynamically mutate a statically typed list");
+        return;
+    }
+    unsafe {
+        talqor_list_sync_from_header(list);
+    }
+    let val = if tag == TAG_BOOL {
+        i64::from(data != 0)
+    } else {
+        data
+    };
+    let can_push_tagless = list.elem_tag != LIST_ELEM_DYNAMIC
+        && (tag == list.elem_tag || (tag == TAG_NONE && val == 0 && is_arc_tag(list.elem_tag)));
+    if list.data.len() < list.data.capacity()
+        && (can_push_tagless
+            || (list.elem_tag == LIST_ELEM_DYNAMIC && list.tags.len() < list.tags.capacity()))
+    {
+        if val != 0 && is_arc_tag(tag) {
+            talqor_arc_retain(tag, val);
+        }
+        if list.elem_tag == LIST_ELEM_DYNAMIC {
+            list.tags.push(tag);
+        }
+        list.data.push(val);
         talqor_list_sync_header(list);
     } else {
-        talqor_list_push(ptr, tag, data);
+        talqor_list_push(ptr, tag, val);
     }
 }
 
@@ -2367,12 +3243,33 @@ pub extern "C" fn talqor_intrinsic_list_get_data_fused_i64(ptr: i64, idx: i64) -
         return 0;
     }
     let list = unsafe { &*(ptr as *const TalqorList) };
-    let len = list.data.len() as i64;
-    let normalized = if idx < 0 { len + idx } else { idx };
-    if normalized < 0 {
-        return 0;
+    let slice = talqor_list_data_slice(list);
+    if let Some(i) = normalize_list_index(slice.len(), idx) {
+        slice[i]
+    } else {
+        0
     }
-    list.data.get(normalized as usize).copied().unwrap_or(0)
+}
+
+fn alloc_intrinsic_typed_buffer(elem_tag: i64, capacity: i64) -> i64 {
+    counter_inc(&RUNTIME_INTRINSIC_CALLS);
+    counter_inc(&TYPED_CONTAINER_HITS);
+    let cap = capacity.max(0) as usize;
+    note_allocation(size_of::<TalqorList>() + cap * size_of::<i64>());
+    let mut data = Vec::with_capacity(cap);
+    let data_ptr = data.as_mut_ptr();
+    let actual_cap = data.capacity() as i64;
+    let list = Box::new(TalqorList {
+        ref_count: 1,
+        len: 0,
+        data_ptr,
+        cap: actual_cap,
+        elem_tag,
+        tags: Vec::new(),
+        data,
+        is_static_typed: true,
+    });
+    register_live_list(Box::into_raw(list) as i64)
 }
 
 /// Allocates the physical storage used by a proof-specialized `Buffer<i64>`.
@@ -2380,19 +3277,7 @@ pub extern "C" fn talqor_intrinsic_list_get_data_fused_i64(ptr: i64, idx: i64) -
 /// elements and prevents the value from reaching a generic-list observer.
 #[no_mangle]
 pub extern "C" fn talqor_intrinsic_buffer_i64_new(capacity: i64) -> i64 {
-    counter_inc(&RUNTIME_INTRINSIC_CALLS);
-    counter_inc(&TYPED_CONTAINER_HITS);
-    let cap = capacity.max(0) as usize;
-    note_allocation(size_of::<TalqorList>() + cap * size_of::<i64>());
-    let data = Vec::with_capacity(cap);
-    let list = Box::new(TalqorList {
-        ref_count: 1,
-        len: 0,
-        data_ptr: data.as_ptr(),
-        tags: Vec::new(),
-        data,
-    });
-    Box::into_raw(list) as i64
+    alloc_intrinsic_typed_buffer(TAG_INT, capacity)
 }
 
 /// Safe ABI fallback for backends that do not implement the direct store.
@@ -2404,6 +3289,9 @@ pub extern "C" fn talqor_intrinsic_buffer_i64_push_unchecked(ptr: i64, data: i64
         return;
     }
     let list = unsafe { &mut *(ptr as *mut TalqorList) };
+    unsafe {
+        talqor_list_sync_from_header(list);
+    }
     debug_assert!(list.data.len() < list.data.capacity());
     if list.data.len() < list.data.capacity() {
         list.data.push(data);
@@ -2420,7 +3308,10 @@ pub extern "C" fn talqor_intrinsic_buffer_i64_load_unchecked(ptr: i64, idx: i64)
         return 0;
     }
     let list = unsafe { &*(ptr as *const TalqorList) };
-    list.data.get(idx as usize).copied().unwrap_or(0)
+    talqor_list_data_slice(list)
+        .get(idx as usize)
+        .copied()
+        .unwrap_or(0)
 }
 
 #[no_mangle]
@@ -2428,15 +3319,21 @@ pub extern "C" fn talqor_intrinsic_buffer_i64_clear(ptr: i64) -> i64 {
     counter_inc(&RUNTIME_INTRINSIC_CALLS);
     if ptr != 0 {
         let list = unsafe { &mut *(ptr as *mut TalqorList) };
+        unsafe {
+            talqor_list_sync_from_header(list);
+        }
         list.data.clear();
-        list.len = 0;
+        if list.elem_tag == LIST_ELEM_DYNAMIC {
+            list.tags.clear();
+        }
+        talqor_list_sync_header(list);
     }
     ptr
 }
 
 #[no_mangle]
 pub extern "C" fn talqor_intrinsic_buffer_f64_new(capacity: i64) -> i64 {
-    talqor_intrinsic_buffer_i64_new(capacity)
+    alloc_intrinsic_typed_buffer(TAG_FLOAT, capacity)
 }
 
 #[no_mangle]
@@ -2451,7 +3348,7 @@ pub extern "C" fn talqor_intrinsic_buffer_f64_load_unchecked(ptr: i64, idx: i64)
 
 #[no_mangle]
 pub extern "C" fn talqor_intrinsic_buffer_bool_new(capacity: i64) -> i64 {
-    talqor_intrinsic_buffer_i64_new(capacity)
+    alloc_intrinsic_typed_buffer(TAG_BOOL, capacity)
 }
 
 #[no_mangle]
@@ -2891,23 +3788,75 @@ pub extern "C" fn talqor_float_cast(tag: i64, data: i64) -> f64 {
 /// append(list, value) — append a tagged value to a list
 #[no_mangle]
 pub extern "C" fn talqor_append(list_ptr: i64, tag: i64, data: i64) {
-    if list_ptr == 0 {
+    if list_ptr == 0 || !is_live_list_ptr(list_ptr) {
+        raise_runtime_error("append expects a list");
         return;
     }
-    let list = unsafe { &mut *(list_ptr as *mut TalqorList) };
-    talqor_arc_retain(tag, data);
-    let before = list.data.capacity();
-    list.tags.push(tag);
-    list.data.push(data);
-    talqor_list_sync_header(list);
-    if list.data.capacity() > before {
-        counter_inc(&LIST_CAPACITY_GROWS);
-    }
+    talqor_list_push(list_ptr, tag, data);
 }
 
 // ---------------------------------------------------------------------------
 // ARC — Automatic Reference Counting
 // ---------------------------------------------------------------------------
+
+fn talqor_arc_retain_n(tag: i64, ptr: i64, count: i64) {
+    if ptr == 0 || count <= 0 || !is_arc_tag(tag) {
+        return;
+    }
+    counter_add(&ARC_RETAIN_CALLS, count as u64);
+    match tag {
+        TAG_STRING => {
+            let string = unsafe { &mut *(ptr as *mut TalqorString) };
+            if string.ref_count == IMMORTAL_STRING_REFCOUNT {
+                return;
+            }
+            string.ref_count += count;
+        }
+        TAG_OBJECT => {
+            let obj = unsafe { &mut *(ptr as *mut TalqorObject) };
+            obj.ref_count += count;
+        }
+        TAG_LIST => {
+            let list = unsafe { &mut *(ptr as *mut TalqorList) };
+            list.ref_count += count;
+        }
+        TAG_TUPLE => {
+            let tup = unsafe { &mut *(ptr as *mut TalqorTuple) };
+            tup.ref_count += count;
+        }
+        TAG_DICT => {
+            let dict = unsafe { &mut *(ptr as *mut TalqorDict) };
+            dict.ref_count += count;
+        }
+        TAG_VECTOR => {
+            let vec = unsafe { &mut *(ptr as *mut TalqorVector) };
+            vec.ref_count += count;
+        }
+        TAG_CLOSURE => {
+            let c = unsafe { &mut *(ptr as *mut TalqorClosure) };
+            c.ref_count += count;
+        }
+        TAG_ITERATOR => {
+            let iter = unsafe { &mut *(ptr as *mut TalqorIterator) };
+            iter.ref_count += count;
+        }
+        TAG_TASK => {
+            let task = unsafe { &mut *(ptr as *mut TalqorTask) };
+            task.ref_count += count;
+        }
+        TAG_PYOBJECT => {
+            #[cfg(feature = "python")]
+            {
+                let obj = unsafe { &mut *(ptr as *mut TalqorPyObject) };
+                obj.ref_count += count;
+            }
+        }
+        TAG_TENSOR => {
+            talqor_tensor_retain_n_internal(ptr, count);
+        }
+        _ => {}
+    }
+}
 
 /// Increment the reference count of a heap object.
 /// Uses the type tag to determine the concrete type.
@@ -3071,10 +4020,25 @@ pub extern "C" fn talqor_arc_release(tag: i64, ptr: i64) {
             }
             list.ref_count -= 1;
             if list.ref_count <= 0 {
+                unregister_live_list(ptr);
                 note_arc_deallocation();
-                let list = unsafe { Box::from_raw(ptr as *mut TalqorList) };
-                for (&element_tag, &element) in list.tags.iter().zip(&list.data) {
-                    talqor_arc_release(element_tag, element);
+                let mut list = unsafe { Box::from_raw(ptr as *mut TalqorList) };
+                unsafe {
+                    talqor_list_sync_from_header(&mut list);
+                }
+                if list.elem_tag == LIST_ELEM_DYNAMIC {
+                    for (&element_tag, &element) in list.tags.iter().zip(&list.data) {
+                        if element != 0 && is_arc_tag(element_tag) {
+                            talqor_arc_release(element_tag, element);
+                        }
+                    }
+                } else if is_arc_tag(list.elem_tag) {
+                    let elem_tag = list.elem_tag;
+                    for &element in &list.data {
+                        if element != 0 {
+                            talqor_arc_release(elem_tag, element);
+                        }
+                    }
                 }
                 drop(list);
             }
@@ -3408,7 +4372,7 @@ pub extern "C" fn talqor_str_replace(s: i64, from: i64, to: i64) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn talqor_str_split(s: i64, sep: i64) -> i64 {
-    let list_ptr = talqor_list_new();
+    let list_ptr = talqor_typed_list_with_capacity(TAG_STRING, 0);
     if s == 0 {
         return list_ptr;
     }
@@ -3421,8 +4385,7 @@ pub extern "C" fn talqor_str_split(s: i64, sep: i64) -> i64 {
     for part in s_str.split(sep_str) {
         counter_add(&STRING_BYTES_COPIED, part.len() as u64);
         let part_ptr = string_ptr(part.to_string());
-        talqor_list_push(list_ptr, TAG_STRING, part_ptr);
-        talqor_arc_release(TAG_STRING, part_ptr);
+        talqor_typed_list_push_ptr(list_ptr, TAG_STRING, part_ptr, 0);
     }
     list_ptr
 }
@@ -3709,10 +4672,22 @@ pub extern "C" fn talqor_vec_from_list(list_ptr: i64) -> i64 {
         return talqor_vec_new();
     }
     let list = unsafe { &*(list_ptr as *const TalqorList) };
-    let mut elements = Vec::with_capacity(list.data.len());
-    for index in 0..list.data.len() {
-        elements.push(list_number_to_f64(list, index));
-    }
+    let slice = talqor_list_data_slice(list);
+    let elements = match list.elem_tag {
+        TAG_FLOAT => slice
+            .iter()
+            .map(|&bits| f64::from_bits(bits as u64))
+            .collect(),
+        TAG_INT => slice.iter().map(|&v| v as f64).collect(),
+        TAG_BOOL => slice
+            .iter()
+            .map(|&v| if v != 0 { 1.0 } else { 0.0 })
+            .collect(),
+        LIST_ELEM_DYNAMIC => (0..slice.len())
+            .map(|index| list_number_to_f64(list, index))
+            .collect(),
+        _ => vec![0.0; slice.len()],
+    };
     talqor_vec_from_elements(elements)
 }
 
@@ -5130,11 +6105,14 @@ pub extern "C" fn talqor_py_from_list(list_ptr: i64) -> i64 {
     }
     Python::with_gil(|py| {
         let tq_list = unsafe { &*(list_ptr as *const TalqorList) };
-        let items: Vec<pyo3::Py<pyo3::PyAny>> = tq_list
-            .tags
+        let slice = talqor_list_data_slice(tq_list);
+        let items: Vec<pyo3::Py<pyo3::PyAny>> = slice
             .iter()
-            .zip(tq_list.data.iter())
-            .map(|(&tag, &val)| tagged_to_py(py, tag, val))
+            .enumerate()
+            .map(|(idx, &val)| {
+                let tag = talqor_list_tag_at(tq_list, idx, val);
+                tagged_to_py(py, tag, val)
+            })
             .collect();
         match PyList::new(py, items) {
             Ok(py_list) => wrap_py_object(py_list.into_any().unbind()),
@@ -5227,11 +6205,14 @@ fn list_to_py_tuple<'py>(
         return PyTuple::empty(py);
     }
     let tq_list = unsafe { &*(list_ptr as *const TalqorList) };
-    let items: Vec<pyo3::Py<pyo3::PyAny>> = tq_list
-        .tags
+    let slice = talqor_list_data_slice(tq_list);
+    let items: Vec<pyo3::Py<pyo3::PyAny>> = slice
         .iter()
-        .zip(tq_list.data.iter())
-        .map(|(&tag, &val)| tagged_to_py(py, tag, val))
+        .enumerate()
+        .map(|(idx, &val)| {
+            let tag = talqor_list_tag_at(tq_list, idx, val);
+            tagged_to_py(py, tag, val)
+        })
         .collect();
     match PyTuple::new(py, items) {
         Ok(tuple) => tuple,
@@ -5248,17 +6229,7 @@ fn list_to_py_tuple<'py>(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Mutex, MutexGuard};
-
     use super::*;
-
-    static RUNTIME_COUNTER_TEST_LOCK: Mutex<()> = Mutex::new(());
-
-    fn runtime_counter_test_lock() -> MutexGuard<'static, ()> {
-        RUNTIME_COUNTER_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
 
     /// A no-op resume function for testing: immediately returns TASK_READY.
     extern "C" fn dummy_resume(task_ptr: i64) -> i64 {
@@ -5269,8 +6240,31 @@ mod tests {
     #[test]
     fn container_headers_have_backend_stable_offsets() {
         assert_eq!(std::mem::offset_of!(TalqorString, value), 0);
-        assert_eq!(std::mem::offset_of!(TalqorList, len), 8);
-        assert_eq!(std::mem::offset_of!(TalqorList, data_ptr), 16);
+        assert_eq!(
+            std::mem::offset_of!(TalqorList, ref_count),
+            TALQOR_LIST_REF_COUNT_OFFSET
+        );
+        assert_eq!(TALQOR_LIST_REF_COUNT_OFFSET, 0);
+        assert_eq!(
+            std::mem::offset_of!(TalqorList, len),
+            TALQOR_LIST_LEN_OFFSET
+        );
+        assert_eq!(TALQOR_LIST_LEN_OFFSET, 8);
+        assert_eq!(
+            std::mem::offset_of!(TalqorList, data_ptr),
+            TALQOR_LIST_DATA_PTR_OFFSET
+        );
+        assert_eq!(TALQOR_LIST_DATA_PTR_OFFSET, 16);
+        assert_eq!(
+            std::mem::offset_of!(TalqorList, cap),
+            TALQOR_LIST_CAP_OFFSET
+        );
+        assert_eq!(TALQOR_LIST_CAP_OFFSET, 24);
+        assert_eq!(
+            std::mem::offset_of!(TalqorList, elem_tag),
+            TALQOR_LIST_ELEM_TAG_OFFSET
+        );
+        assert_eq!(TALQOR_LIST_ELEM_TAG_OFFSET, 32);
         assert_eq!(std::mem::offset_of!(TalqorVector, len), 8);
         assert_eq!(std::mem::offset_of!(TalqorVector, data_ptr), 16);
     }
@@ -6186,6 +7180,644 @@ mod tests {
         talqor_intrinsic_struct_unbox(0, 0, 1);
         assert_eq!(talqor_has_exception(), 1);
         talqor_clear_exception();
+    }
+
+    #[test]
+    fn typed_list_tagless_operations_inline_header_sync_and_nullable_json() {
+        // Scalar int/float/bool typed lists and intrinsic loads/stores.
+        let ints = talqor_typed_list_with_capacity(TAG_INT, 4);
+        talqor_typed_list_push_i64(ints, 10);
+        talqor_typed_list_push_i64(ints, 20);
+        talqor_typed_list_push_i64(ints, 30);
+        {
+            let raw = unsafe { &*(ints as *const TalqorList) };
+            assert_eq!(raw.elem_tag, TAG_INT);
+            assert!(raw.tags.is_empty());
+            assert_eq!(raw.tags.capacity(), 0);
+            assert!(raw.cap >= 4);
+        }
+        assert_eq!(talqor_intrinsic_typed_list_load_i64(ints, 0, 0), 10);
+        assert_eq!(talqor_intrinsic_typed_list_load_i64(ints, -1, 0), 30);
+        assert_eq!(talqor_intrinsic_typed_list_load_i64(ints, 99, 0), 0);
+        assert_eq!(talqor_intrinsic_typed_list_load_i64(ints, i64::MIN, 0), 0);
+        assert_eq!(talqor_intrinsic_typed_list_load_i64(0, 0, 0), 0);
+        talqor_intrinsic_typed_list_store_i64(ints, -2, 250, 0);
+        talqor_intrinsic_typed_list_store_i64(ints, 99, 999, 0);
+        assert_eq!(talqor_list_get_data(ints, 1), 250);
+        assert_eq!(talqor_list_get_tag(ints, 1), TAG_INT);
+
+        let bools = talqor_typed_list_with_capacity(TAG_BOOL, 2);
+        talqor_typed_list_push_i64(bools, -7);
+        talqor_typed_list_push_i64(bools, 0);
+        talqor_intrinsic_typed_list_store_i64(bools, 1, 42, 0);
+        assert_eq!(talqor_intrinsic_typed_list_load_i64(bools, 0, 0), 1);
+        assert_eq!(talqor_intrinsic_typed_list_load_i64(bools, 1, 0), 1);
+
+        let floats = talqor_typed_list_with_capacity(TAG_FLOAT, 2);
+        talqor_typed_list_push_f64(floats, -0.0);
+        talqor_typed_list_push_f64(floats, 3.25);
+        talqor_intrinsic_typed_list_store_f64(floats, -1, 6.5, 0);
+        assert_eq!(
+            talqor_intrinsic_typed_list_load_f64(floats, 0, 0).to_bits(),
+            (-0.0_f64).to_bits()
+        );
+        assert_eq!(talqor_intrinsic_typed_list_load_f64(floats, 1, 0), 6.5);
+
+        let vec_from_floats = talqor_vec_from_list(floats);
+        assert_eq!(talqor_vec_len(vec_from_floats), 2);
+        assert_eq!(talqor_vec_get(vec_from_floats, 1), 6.5);
+        talqor_arc_release(TAG_VECTOR, vec_from_floats);
+
+        // Simulate inline codegen fast-path append into `list[str?]` (updating header `len`
+        // and writing via `data_ptr` while `Vec::len` is still 0).
+        let nullable_strs = talqor_typed_list_with_capacity(TAG_STRING, 4);
+        let s_alpha = string_ptr("alpha");
+        let s_beta = string_ptr("beta");
+        let s_gamma = string_ptr("gamma");
+        unsafe {
+            let raw = &mut *(nullable_strs as *mut TalqorList);
+            assert_eq!(raw.data.len(), 0);
+            *raw.data_ptr.add(0) = s_alpha;
+            *raw.data_ptr.add(1) = 0; // none inside list[str?]
+            *raw.data_ptr.add(2) = s_beta;
+            raw.len = 3;
+        }
+        assert_eq!(talqor_list_get_tag(nullable_strs, 0), TAG_STRING);
+        assert_eq!(talqor_list_get_tag(nullable_strs, 1), TAG_NONE);
+        assert_eq!(talqor_list_get_tag(nullable_strs, 2), TAG_STRING);
+
+        let json_ptr = talqor_json_dumps_list(nullable_strs);
+        assert_eq!(clone_string(json_ptr), "[\"alpha\",null,\"beta\"]");
+        talqor_arc_release(TAG_STRING, json_ptr);
+
+        // Slicing a tagless list preserves elem_tag and empty tags while retaining non-null ARC slots.
+        let sub = talqor_list_slice(nullable_strs, 0, 2);
+        {
+            let sub_raw = unsafe { &*(sub as *const TalqorList) };
+            assert_eq!(sub_raw.elem_tag, TAG_STRING);
+            assert!(sub_raw.tags.is_empty());
+            assert_eq!(sub_raw.len, 2);
+        }
+        assert_eq!(unsafe { (*(s_alpha as *const TalqorString)).ref_count }, 2);
+        assert_eq!(talqor_list_get_tag(sub, 1), TAG_NONE);
+        talqor_arc_release(TAG_LIST, sub);
+        assert_eq!(unsafe { (*(s_alpha as *const TalqorString)).ref_count }, 1);
+
+        // Reconciling push + intrinsic load_ptr / store_ptr (including move-elided OOB/null safety).
+        talqor_typed_list_push_ptr(nullable_strs, TAG_STRING, s_gamma, 0);
+        assert_eq!(talqor_list_len(nullable_strs), 4);
+        let loaded = talqor_intrinsic_typed_list_load_ptr(nullable_strs, 3, TAG_STRING, 0);
+        assert_eq!(loaded, s_gamma);
+        assert_eq!(unsafe { (*(s_gamma as *const TalqorString)).ref_count }, 2);
+        talqor_arc_release(TAG_STRING, loaded);
+
+        // Self-overwrite with retain_new = 1 preserves ref_count == 1.
+        talqor_intrinsic_typed_list_store_ptr(nullable_strs, 0, TAG_STRING, s_alpha, 1, 0);
+        assert_eq!(unsafe { (*(s_alpha as *const TalqorString)).ref_count }, 1);
+
+        // Move-elided (`retain_new == 0`) store/push on OOB or null list releases temp without leak.
+        let _guard = runtime_counter_test_lock();
+        runtime_counters_reset();
+        runtime_counters_set_enabled(true);
+        let oob_temp = string_ptr("oob-temp");
+        talqor_intrinsic_typed_list_store_ptr(nullable_strs, 99, TAG_STRING, oob_temp, 0, 0);
+        let null_store_temp = string_ptr("null-store-temp");
+        talqor_intrinsic_typed_list_store_ptr(0, 0, TAG_STRING, null_store_temp, 0, 0);
+        let null_push_temp = string_ptr("null-push-temp");
+        talqor_typed_list_push_ptr(0, TAG_STRING, null_push_temp, 0);
+        let snap = runtime_counters_snapshot();
+        runtime_counters_set_enabled(false);
+        drop(_guard);
+        assert_eq!(snap.allocation_count, 3);
+        assert_eq!(snap.arc_deallocations, 3);
+
+        // `talqor_str_split` returns tagless `TAG_STRING` even when `s == 0`, and moves +1 part refs.
+        let empty_split = talqor_str_split(0, 0);
+        assert_eq!(
+            unsafe { (*(empty_split as *const TalqorList)).elem_tag },
+            TAG_STRING
+        );
+        assert_eq!(talqor_list_len(empty_split), 0);
+        talqor_arc_release(TAG_LIST, empty_split);
+
+        let csv = string_ptr("x,y,z");
+        let comma = string_ptr(",");
+        let parts = talqor_str_split(csv, comma);
+        {
+            let raw_parts = unsafe { &*(parts as *const TalqorList) };
+            assert_eq!(raw_parts.elem_tag, TAG_STRING);
+            assert!(raw_parts.tags.is_empty());
+            assert_eq!(raw_parts.len, 3);
+            assert_eq!(
+                unsafe { (*(raw_parts.data[0] as *const TalqorString)).ref_count },
+                1
+            );
+        }
+        talqor_arc_release(TAG_LIST, parts);
+        talqor_arc_release(TAG_STRING, comma);
+        talqor_arc_release(TAG_STRING, csv);
+
+        // `talqor_iter_from_range` backs iterator with tagless `TAG_INT` list.
+        let range_iter = talqor_iter_from_range(2, 6, 2);
+        {
+            let raw_iter = unsafe { &*(range_iter as *const TalqorIterator) };
+            let backing = unsafe { &*(raw_iter.list_ptr as *const TalqorList) };
+            assert_eq!(backing.elem_tag, TAG_INT);
+            assert!(backing.tags.is_empty());
+        }
+        assert_eq!(talqor_iter_next_tag(range_iter), TAG_INT);
+        assert_eq!(talqor_iter_next_data(range_iter), 2);
+        assert_eq!(talqor_iter_next_tag(range_iter), TAG_INT);
+        assert_eq!(talqor_iter_next_data(range_iter), 4);
+        assert_eq!(talqor_iter_has_next(range_iter), 0);
+        talqor_arc_release(TAG_ITERATOR, range_iter);
+
+        // Dropping `nullable_strs` drops inline-pushed `s_alpha`, `s_beta`, and pushed `s_gamma`.
+        talqor_arc_release(TAG_LIST, nullable_strs);
+        talqor_arc_release(TAG_LIST, floats);
+        talqor_arc_release(TAG_LIST, bools);
+        talqor_arc_release(TAG_LIST, ints);
+    }
+
+    #[test]
+    fn dynamic_none_fill_upgrades_to_arc_tagless_and_materializes_on_heterogeneous_write() {
+        let _guard = runtime_counter_test_lock();
+        runtime_counters_reset();
+        runtime_counters_set_enabled(true);
+
+        let piles = talqor_list_fill_dynamic(TAG_NONE, 0, 3);
+        {
+            let raw = unsafe { &*(piles as *const TalqorList) };
+            assert_eq!(raw.elem_tag, TAG_NONE);
+            assert!(raw.tags.is_empty());
+            assert_eq!(raw.len, 3);
+        }
+        assert_eq!(talqor_list_get_tag(piles, 0), TAG_NONE);
+
+        // Storing an ARC pointer (`TAG_OBJECT`) into `[none; 3]` upgrades `elem_tag` in-place
+        // without allocating `tags`!
+        let disk = talqor_obj_new(1, 1);
+        talqor_list_set(piles, 1, TAG_OBJECT, disk);
+        {
+            let raw = unsafe { &*(piles as *const TalqorList) };
+            assert_eq!(raw.elem_tag, TAG_OBJECT);
+            assert!(raw.tags.is_empty());
+            assert_eq!(raw.tags.capacity(), 0);
+        }
+        assert_eq!(talqor_list_get_tag(piles, 0), TAG_NONE);
+        assert_eq!(talqor_list_get_tag(piles, 1), TAG_OBJECT);
+        assert_eq!(talqor_list_get_tag(piles, 2), TAG_NONE);
+        assert_eq!(runtime_counters_snapshot().typed_container_materializations, 0);
+
+        // Storing `none` (`TAG_NONE`, `0`) into `TAG_OBJECT` list keeps it tagless.
+        talqor_list_set(piles, 0, TAG_NONE, 0);
+        assert_eq!(
+            unsafe { (*(piles as *const TalqorList)).elem_tag },
+            TAG_OBJECT
+        );
+        assert_eq!(runtime_counters_snapshot().typed_container_materializations, 0);
+
+        // Storing a scalar `TAG_INT` materializes `tags` preserving `[TAG_NONE, TAG_OBJECT, TAG_INT]`
+        // and does NOT inflate `allocation_count`.
+        talqor_list_set(piles, 2, TAG_INT, 77);
+        {
+            let raw = unsafe { &*(piles as *const TalqorList) };
+            assert_eq!(raw.elem_tag, LIST_ELEM_DYNAMIC);
+            assert_eq!(raw.tags, vec![TAG_NONE, TAG_OBJECT, TAG_INT]);
+        }
+
+        talqor_arc_release(TAG_OBJECT, disk);
+        talqor_arc_release(TAG_LIST, piles);
+
+        let counters = runtime_counters_snapshot();
+        runtime_counters_set_enabled(false);
+        assert_eq!(counters.typed_container_materializations, 1);
+        assert_eq!(counters.allocation_count, 2); // piles + disk
+        assert_eq!(counters.arc_deallocations, 2);
+    }
+
+    #[test]
+    fn typed_list_bulk_fill_conserves_arc_counts_and_skips_immortal_strings() {
+        let _guard = runtime_counter_test_lock();
+        runtime_counters_reset();
+        runtime_counters_set_enabled(true);
+
+        let item = string_ptr("bulk-arc");
+        let filled = talqor_typed_list_fill_i64(TAG_STRING, item, 50);
+        assert_eq!(talqor_list_len(filled), 50);
+        assert_eq!(unsafe { (*(item as *const TalqorString)).ref_count }, 51);
+
+        talqor_arc_release(TAG_STRING, item);
+        assert_eq!(unsafe { (*(item as *const TalqorString)).ref_count }, 50);
+        talqor_arc_release(TAG_LIST, filled);
+
+        let counters = runtime_counters_snapshot();
+        runtime_counters_set_enabled(false);
+        assert_eq!(counters.allocation_count, 2);
+        assert_eq!(counters.arc_deallocations, 2);
+        assert_eq!(counters.arc_retain_calls, 50);
+        assert_eq!(
+            counters.arc_release_calls,
+            counters.arc_retain_calls + counters.arc_deallocations
+        );
+
+        // Immortal string ref_count stays `IMMORTAL_STRING_REFCOUNT` across bulk fill & drop.
+        let immortal = talqor_str_lit_immortal(b"const".as_ptr(), 5);
+        let imm_list = talqor_typed_list_fill_i64(TAG_STRING, immortal, 16);
+        assert_eq!(
+            unsafe { (*(immortal as *const TalqorString)).ref_count },
+            IMMORTAL_STRING_REFCOUNT
+        );
+        talqor_arc_release(TAG_LIST, imm_list);
+        assert_eq!(
+            unsafe { (*(immortal as *const TalqorString)).ref_count },
+            IMMORTAL_STRING_REFCOUNT
+        );
+
+        // Float fill and negative repeat count error handling.
+        let f_list = talqor_typed_list_fill_f64(-2.5, 4);
+        assert_eq!(talqor_list_len(f_list), 4);
+        assert_eq!(talqor_intrinsic_typed_list_load_f64(f_list, 3, 0), -2.5);
+        talqor_arc_release(TAG_LIST, f_list);
+
+        talqor_clear_exception();
+        let neg_list = talqor_typed_list_fill_i64(TAG_INT, 1, -3);
+        assert_eq!(talqor_has_exception(), 1);
+        assert_eq!(talqor_list_len(neg_list), 0);
+        assert_eq!(unsafe { (*(neg_list as *const TalqorList)).elem_tag }, TAG_INT);
+        talqor_clear_exception();
+        talqor_arc_release(TAG_LIST, neg_list);
+    }
+
+    #[test]
+    fn list_clone_to_dynamic_clone_to_typed_and_cast_from_tagged_semantics() {
+        talqor_clear_exception();
+        assert_eq!(talqor_list_clone_to_dynamic(0), 0);
+        assert_eq!(talqor_list_clone_to_typed(0, TAG_INT), 0);
+        assert_eq!(talqor_list_cast_from_tagged(TAG_NONE, 0, TAG_INT), 0);
+        assert_eq!(talqor_list_cast_from_tagged(TAG_LIST, 0, TAG_INT), 0);
+        assert_eq!(talqor_list_cast_from_tagged(TAG_UNKNOWN_ANY, 0, TAG_INT), 0);
+        assert_eq!(
+            talqor_list_cast_from_tagged(TAG_UNKNOWN_ANY_CONSUME, 0, LIST_ELEM_DYNAMIC),
+            0
+        );
+        assert_eq!(talqor_has_exception(), 0);
+
+        // Non-list cast raises runtime error and returns empty fallback list with requested elem_tag.
+        let bad_typed = talqor_list_cast_from_tagged(
+            TAG_INT,
+            42,
+            pack_typed_list_elem_spec(TAG_FLOAT, false, 0),
+        );
+        assert_eq!(talqor_has_exception(), 1);
+        assert_eq!(
+            unsafe { (*(bad_typed as *const TalqorList)).elem_tag },
+            TAG_FLOAT
+        );
+        assert_eq!(talqor_list_len(bad_typed), 0);
+        talqor_arc_release(TAG_LIST, bad_typed);
+        talqor_clear_exception();
+
+        let bad_dyn = talqor_list_cast_from_tagged(TAG_INT, 42, LIST_ELEM_DYNAMIC);
+        assert_eq!(talqor_has_exception(), 1);
+        assert_eq!(
+            unsafe { (*(bad_dyn as *const TalqorList)).elem_tag },
+            LIST_ELEM_DYNAMIC
+        );
+        talqor_arc_release(TAG_LIST, bad_dyn);
+        talqor_clear_exception();
+
+        // Clone `list[str?]` -> dynamic `list`, mutate dynamic clone independently, then clone back to `list[str?]`.
+        let s1 = string_ptr("one");
+        let typed_strs = talqor_typed_list_with_capacity(TAG_STRING, 2);
+        assert!(is_live_list_ptr(typed_strs));
+        assert!(unsafe { (*(typed_strs as *const TalqorList)).is_static_typed });
+        talqor_typed_list_push_ptr(typed_strs, TAG_STRING, s1, 1);
+        talqor_typed_list_push_ptr(typed_strs, TAG_STRING, 0, 0);
+
+        let dyn_clone = talqor_list_cast_from_tagged(TAG_LIST, typed_strs, LIST_ELEM_DYNAMIC);
+        assert_ne!(dyn_clone, typed_strs);
+        assert!(is_live_list_ptr(dyn_clone));
+        {
+            let raw_dyn = unsafe { &*(dyn_clone as *const TalqorList) };
+            assert_eq!(raw_dyn.elem_tag, LIST_ELEM_DYNAMIC);
+            assert!(!raw_dyn.is_static_typed);
+            assert_eq!(raw_dyn.tags, vec![TAG_STRING, TAG_NONE]);
+        }
+        assert_eq!(unsafe { (*(s1 as *const TalqorString)).ref_count }, 3);
+
+        // 1. Rejecting `none` when `allow_null == false` (both from dynamic `list` and from tagless `src.elem_tag == elem_tag`).
+        let reject_null_from_dyn = talqor_list_cast_from_tagged(
+            TAG_LIST,
+            dyn_clone,
+            pack_typed_list_elem_spec(TAG_STRING, false, 0),
+        );
+        assert_eq!(talqor_has_exception(), 1);
+        talqor_clear_exception();
+        assert_eq!(talqor_list_len(reject_null_from_dyn), 0);
+        assert_eq!(unsafe { (*(s1 as *const TalqorString)).ref_count }, 3);
+        talqor_arc_release(TAG_LIST, reject_null_from_dyn);
+
+        let reject_null_from_same_tag = talqor_list_clone_to_typed(
+            typed_strs,
+            pack_typed_list_elem_spec(TAG_STRING, false, 0),
+        );
+        assert_eq!(talqor_has_exception(), 1);
+        talqor_clear_exception();
+        assert_eq!(talqor_list_len(reject_null_from_same_tag), 0);
+        assert_eq!(unsafe { (*(s1 as *const TalqorString)).ref_count }, 3);
+        talqor_arc_release(TAG_LIST, reject_null_from_same_tag);
+
+        // `clone_to_typed` accepts `[TAG_STRING, TAG_NONE]` when `allow_null == true` (`list[str?]`).
+        let back_to_typed = talqor_list_cast_from_tagged(
+            TAG_LIST,
+            dyn_clone,
+            pack_typed_list_elem_spec(TAG_STRING, true, 0),
+        );
+        assert_eq!(talqor_has_exception(), 0);
+        assert_eq!(
+            unsafe { (*(back_to_typed as *const TalqorList)).elem_tag },
+            TAG_STRING
+        );
+        assert!(unsafe { (*(back_to_typed as *const TalqorList)).is_static_typed });
+        assert_eq!(talqor_list_get_tag(back_to_typed, 0), TAG_STRING);
+        assert_eq!(talqor_list_get_tag(back_to_typed, 1), TAG_NONE);
+        assert_eq!(unsafe { (*(s1 as *const TalqorString)).ref_count }, 4);
+        talqor_arc_release(TAG_LIST, back_to_typed);
+
+        // 2. Nullable `[none, obj]` with `pack_typed_list_elem_spec(TAG_OBJECT, true, small_tid)`
+        // and rejecting wrong nominal `type_id` (`Small` vs `Large` `TAG_OBJECT`).
+        let small_tid: i64 = 101;
+        let large_tid: i64 = 202;
+        let small_obj = talqor_obj_new(small_tid, 1);
+        let large_obj = talqor_obj_new(large_tid, 2);
+
+        let nullable_objs_dyn = talqor_list_new();
+        talqor_list_push(nullable_objs_dyn, TAG_NONE, 0);
+        talqor_list_push(nullable_objs_dyn, TAG_OBJECT, small_obj);
+        assert_eq!(
+            unsafe { (*(small_obj as *const TalqorObjectHeader)).ref_count },
+            2
+        );
+
+        let ok_nullable_small = talqor_list_cast_from_tagged(
+            TAG_LIST,
+            nullable_objs_dyn,
+            pack_typed_list_elem_spec(TAG_OBJECT, true, small_tid),
+        );
+        assert_eq!(talqor_has_exception(), 0);
+        assert_eq!(talqor_list_len(ok_nullable_small), 2);
+        assert_eq!(talqor_list_get_tag(ok_nullable_small, 0), TAG_NONE);
+        assert_eq!(talqor_list_get_tag(ok_nullable_small, 1), TAG_OBJECT);
+        assert_eq!(
+            unsafe { (*(small_obj as *const TalqorObjectHeader)).ref_count },
+            3
+        );
+
+        let reject_non_null_small = talqor_list_clone_to_typed(
+            nullable_objs_dyn,
+            pack_typed_list_elem_spec(TAG_OBJECT, false, small_tid),
+        );
+        assert_eq!(talqor_has_exception(), 1);
+        talqor_clear_exception();
+        assert_eq!(talqor_list_len(reject_non_null_small), 0);
+        assert_eq!(
+            unsafe { (*(small_obj as *const TalqorObjectHeader)).ref_count },
+            3
+        );
+        talqor_arc_release(TAG_LIST, reject_non_null_small);
+
+        // Even when `src.elem_tag == TAG_OBJECT`, wrong nominal `type_id` (`Large` vs `Small`) is rejected in Pass 1!
+        let mixed_objs_tagless = talqor_typed_list_with_capacity(TAG_OBJECT, 2);
+        talqor_typed_list_push_ptr(mixed_objs_tagless, TAG_OBJECT, small_obj, 1);
+        talqor_typed_list_push_ptr(mixed_objs_tagless, TAG_OBJECT, large_obj, 1);
+        assert_eq!(
+            unsafe { (*(small_obj as *const TalqorObjectHeader)).ref_count },
+            4
+        );
+        assert_eq!(
+            unsafe { (*(large_obj as *const TalqorObjectHeader)).ref_count },
+            2
+        );
+
+        let reject_wrong_nominal = talqor_list_clone_to_typed(
+            mixed_objs_tagless,
+            pack_typed_list_elem_spec(TAG_OBJECT, false, small_tid),
+        );
+        assert_eq!(talqor_has_exception(), 1);
+        talqor_clear_exception();
+        assert_eq!(talqor_list_len(reject_wrong_nominal), 0);
+        // Pass 1 must fail on `large_obj` before Pass 2 retains `small_obj`!
+        assert_eq!(
+            unsafe { (*(small_obj as *const TalqorObjectHeader)).ref_count },
+            4
+        );
+        assert_eq!(
+            unsafe { (*(large_obj as *const TalqorObjectHeader)).ref_count },
+            2
+        );
+        talqor_arc_release(TAG_LIST, reject_wrong_nominal);
+        talqor_arc_release(TAG_LIST, mixed_objs_tagless);
+        talqor_arc_release(TAG_LIST, ok_nullable_small);
+        talqor_arc_release(TAG_LIST, nullable_objs_dyn);
+        talqor_arc_release(TAG_OBJECT, large_obj);
+        talqor_arc_release(TAG_OBJECT, small_obj);
+
+        // 3. Deep-cloning nested `list[list[int]]` in `talqor_list_clone_to_dynamic`.
+        let inner_typed = talqor_typed_list_with_capacity(TAG_INT, 2);
+        talqor_typed_list_push_i64(inner_typed, 10);
+        talqor_typed_list_push_i64(inner_typed, 20);
+        let outer_typed = talqor_typed_list_with_capacity(TAG_LIST, 1);
+        talqor_typed_list_push_ptr(outer_typed, TAG_LIST, inner_typed, 1);
+        assert_eq!(unsafe { (*(inner_typed as *const TalqorList)).ref_count }, 2);
+
+        let outer_dyn = talqor_list_clone_to_dynamic(outer_typed);
+        assert_ne!(outer_dyn, outer_typed);
+        assert!(!unsafe { (*(outer_dyn as *const TalqorList)).is_static_typed });
+        // `inner_typed` must NOT be aliased inside `outer_dyn`!
+        assert_eq!(unsafe { (*(inner_typed as *const TalqorList)).ref_count }, 2);
+        let inner_dyn = talqor_list_get_data(outer_dyn, 0);
+        assert_ne!(inner_dyn, inner_typed);
+        assert!(!unsafe { (*(inner_dyn as *const TalqorList)).is_static_typed });
+        assert_eq!(
+            unsafe { (*(inner_dyn as *const TalqorList)).elem_tag },
+            LIST_ELEM_DYNAMIC
+        );
+        let nested_str = string_ptr("nested-dyn");
+        talqor_append(inner_dyn, TAG_STRING, nested_str);
+        talqor_list_set(inner_dyn, 0, TAG_STRING, nested_str);
+        assert_eq!(talqor_has_exception(), 0);
+        // Original `inner_typed: list[int]` is completely uncorrupted!
+        assert_eq!(talqor_list_len(inner_typed), 2);
+        assert_eq!(
+            unsafe { (*(inner_typed as *const TalqorList)).elem_tag },
+            TAG_INT
+        );
+        assert_eq!(talqor_intrinsic_typed_list_load_i64(inner_typed, 0, 0), 10);
+        assert_eq!(talqor_intrinsic_typed_list_load_i64(inner_typed, 1, 0), 20);
+        talqor_arc_release(TAG_STRING, nested_str);
+        talqor_arc_release(TAG_LIST, inner_dyn);
+        talqor_arc_release(TAG_LIST, outer_dyn);
+        talqor_arc_release(TAG_LIST, outer_typed);
+        talqor_arc_release(TAG_LIST, inner_typed);
+
+        // 4. `TAG_UNKNOWN_ANY` rejecting `0x41414141` without segfaulting, and
+        // `TAG_UNKNOWN_ANY_CONSUME` releasing the consumed `+1` source list.
+        let bogus_ptr: i64 = 0x4141_4141;
+        let bogus_cast = talqor_list_cast_from_tagged(
+            TAG_UNKNOWN_ANY,
+            bogus_ptr,
+            pack_typed_list_elem_spec(TAG_INT, false, 0),
+        );
+        assert_eq!(talqor_has_exception(), 1);
+        talqor_clear_exception();
+        assert_eq!(talqor_list_len(bogus_cast), 0);
+        assert_eq!(
+            unsafe { (*(bogus_cast as *const TalqorList)).elem_tag },
+            TAG_INT
+        );
+        talqor_arc_release(TAG_LIST, bogus_cast);
+
+        let bogus_consume =
+            talqor_list_cast_from_tagged(TAG_UNKNOWN_ANY_CONSUME, bogus_ptr, LIST_ELEM_DYNAMIC);
+        assert_eq!(talqor_has_exception(), 1);
+        talqor_clear_exception();
+        assert_eq!(talqor_list_len(bogus_consume), 0);
+        talqor_arc_release(TAG_LIST, bogus_consume);
+
+        let ephem_item = string_ptr("ephemeral-closure-ret");
+        let ephem_list = talqor_list_new();
+        talqor_list_push(ephem_list, TAG_STRING, ephem_item);
+        assert_eq!(unsafe { (*(ephem_item as *const TalqorString)).ref_count }, 2);
+        assert!(is_live_list_ptr(ephem_list));
+
+        let non_consuming = talqor_list_cast_from_tagged(
+            TAG_UNKNOWN_ANY,
+            ephem_list,
+            pack_typed_list_elem_spec(TAG_STRING, false, 0),
+        );
+        assert_eq!(talqor_has_exception(), 0);
+        assert!(is_live_list_ptr(ephem_list));
+        assert_eq!(unsafe { (*(ephem_item as *const TalqorString)).ref_count }, 3);
+        talqor_arc_release(TAG_LIST, non_consuming);
+        assert_eq!(unsafe { (*(ephem_item as *const TalqorString)).ref_count }, 2);
+
+        let consumed_into_typed = talqor_list_cast_from_tagged(
+            TAG_UNKNOWN_ANY_CONSUME,
+            ephem_list,
+            pack_typed_list_elem_spec(TAG_STRING, false, 0),
+        );
+        assert_eq!(talqor_has_exception(), 0);
+        assert!(!is_live_list_ptr(ephem_list));
+        assert!(is_live_list_ptr(consumed_into_typed));
+        assert_eq!(talqor_list_len(consumed_into_typed), 1);
+        // `ephem_list` was released, so `ephem_item` is owned solely by `ephem_item` local + `consumed_into_typed`!
+        assert_eq!(unsafe { (*(ephem_item as *const TalqorString)).ref_count }, 2);
+        talqor_arc_release(TAG_LIST, consumed_into_typed);
+        assert_eq!(unsafe { (*(ephem_item as *const TalqorString)).ref_count }, 1);
+        talqor_arc_release(TAG_STRING, ephem_item);
+
+        // 5. `append` / `talqor_list_push` / `talqor_list_set` refusing to dynamically mutate
+        // `is_static_typed == true` lists or non-list pointers (`0x41414141`).
+        talqor_append(0, TAG_INT, 1);
+        assert_eq!(talqor_has_exception(), 1);
+        talqor_clear_exception();
+
+        talqor_append(bogus_ptr, TAG_INT, 1);
+        assert_eq!(talqor_has_exception(), 1);
+        talqor_clear_exception();
+
+        talqor_list_push(bogus_ptr, TAG_INT, 1);
+        assert_eq!(talqor_has_exception(), 1);
+        talqor_clear_exception();
+
+        talqor_list_push_f64(bogus_ptr, 1.5);
+        assert_eq!(talqor_has_exception(), 1);
+        talqor_clear_exception();
+
+        talqor_list_set(bogus_ptr, 0, TAG_INT, 1);
+        assert_eq!(talqor_has_exception(), 1);
+        talqor_clear_exception();
+
+        let static_ints = talqor_typed_list_with_capacity(TAG_INT, 2);
+        talqor_typed_list_push_i64(static_ints, 42);
+        let stray_str = string_ptr("illegal-elem");
+        assert_eq!(unsafe { (*(stray_str as *const TalqorString)).ref_count }, 1);
+
+        talqor_append(static_ints, TAG_STRING, stray_str);
+        assert_eq!(talqor_has_exception(), 1);
+        talqor_clear_exception();
+        assert_eq!(unsafe { (*(stray_str as *const TalqorString)).ref_count }, 1);
+
+        talqor_list_push(static_ints, TAG_STRING, stray_str);
+        assert_eq!(talqor_has_exception(), 1);
+        talqor_clear_exception();
+        assert_eq!(unsafe { (*(stray_str as *const TalqorString)).ref_count }, 1);
+
+        talqor_list_push_f64(static_ints, 9.5);
+        assert_eq!(talqor_has_exception(), 1);
+        talqor_clear_exception();
+
+        talqor_list_set(static_ints, 0, TAG_STRING, stray_str);
+        assert_eq!(talqor_has_exception(), 1);
+        talqor_clear_exception();
+        assert_eq!(unsafe { (*(stray_str as *const TalqorString)).ref_count }, 1);
+        assert_eq!(
+            unsafe { (*(static_ints as *const TalqorList)).elem_tag },
+            TAG_INT
+        );
+        assert_eq!(talqor_list_len(static_ints), 1);
+        assert_eq!(talqor_intrinsic_typed_list_load_i64(static_ints, 0, 0), 42);
+
+        let sliced_static = talqor_list_slice(static_ints, 0, 1);
+        assert!(unsafe { (*(sliced_static as *const TalqorList)).is_static_typed });
+        talqor_append(sliced_static, TAG_INT, 7);
+        assert_eq!(talqor_has_exception(), 1);
+        talqor_clear_exception();
+        talqor_arc_release(TAG_LIST, sliced_static);
+        talqor_arc_release(TAG_STRING, stray_str);
+        talqor_arc_release(TAG_LIST, static_ints);
+        assert!(!is_live_list_ptr(static_ints));
+
+        // Mutating `dyn_clone` with an incompatible tag does not affect `typed_strs`,
+        // and narrowing `dyn_clone` to `list[str?]` fails in pass 1 BEFORE retaining `s1`!
+        talqor_list_push(dyn_clone, TAG_INT, 99);
+        assert_eq!(talqor_list_len(typed_strs), 2);
+        assert_eq!(unsafe { (*(s1 as *const TalqorString)).ref_count }, 3);
+
+        let failed_narrow = talqor_list_clone_to_typed(
+            dyn_clone,
+            pack_typed_list_elem_spec(TAG_STRING, true, 0),
+        );
+        assert_eq!(talqor_has_exception(), 1);
+        talqor_clear_exception();
+        assert_eq!(talqor_list_len(failed_narrow), 0);
+        assert_eq!(
+            unsafe { (*(failed_narrow as *const TalqorList)).elem_tag },
+            TAG_STRING
+        );
+        // `s1` ref_count must still be 3 (pass 1 rejected before pass 2 retained `s1`).
+        assert_eq!(unsafe { (*(s1 as *const TalqorString)).ref_count }, 3);
+        talqor_arc_release(TAG_LIST, failed_narrow);
+
+        // `TAG_INT -> TAG_FLOAT` promotion works in `talqor_list_clone_to_typed`.
+        let mixed_num = talqor_list_new();
+        talqor_list_push(mixed_num, TAG_INT, 7);
+        talqor_list_push_f64(mixed_num, 2.5);
+        let promoted = talqor_list_clone_to_typed(mixed_num, TAG_FLOAT);
+        assert_eq!(talqor_has_exception(), 0);
+        assert_eq!(
+            unsafe { (*(promoted as *const TalqorList)).elem_tag },
+            TAG_FLOAT
+        );
+        assert_eq!(talqor_intrinsic_typed_list_load_f64(promoted, 0, 0), 7.0);
+        assert_eq!(talqor_intrinsic_typed_list_load_f64(promoted, 1, 0), 2.5);
+
+        talqor_arc_release(TAG_LIST, promoted);
+        talqor_arc_release(TAG_LIST, mixed_num);
+        talqor_arc_release(TAG_LIST, dyn_clone);
+        talqor_arc_release(TAG_LIST, typed_strs);
+        talqor_arc_release(TAG_STRING, s1);
     }
 
     #[cfg(feature = "python")]

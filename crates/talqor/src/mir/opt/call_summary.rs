@@ -526,6 +526,247 @@ fn runtime_call_effects(
         );
     }
 
+    if func == "talqor_intrinsic_list_len_known"
+        && args.len() == 1
+        && *ret_ty == TyKind::Int64
+    {
+        return (
+            EffectSummary {
+                reads: true,
+                ..EffectSummary::default()
+            },
+            ArgSet::empty(),
+        );
+    }
+
+    if func == "talqor_intrinsic_typed_list_load_i64"
+        && args.len() == 3
+        && matches!(ret_ty, TyKind::Int64 | TyKind::Bool)
+    {
+        return (
+            EffectSummary {
+                reads: true,
+                ..EffectSummary::default()
+            },
+            ArgSet::empty(),
+        );
+    }
+
+    if func == "talqor_intrinsic_typed_list_load_f64"
+        && args.len() == 3
+        && *ret_ty == TyKind::Float64
+    {
+        return (
+            EffectSummary {
+                reads: true,
+                ..EffectSummary::default()
+            },
+            ArgSet::empty(),
+        );
+    }
+
+    if func == "talqor_intrinsic_typed_list_load_ptr"
+        && args.len() == 4
+        && !matches!(ret_ty, TyKind::Void | TyKind::None | TyKind::Float64)
+    {
+        return (
+            EffectSummary {
+                reads: true,
+                retains: true,
+                ..EffectSummary::default()
+            },
+            ArgSet::empty(),
+        );
+    }
+
+    if (func == "talqor_intrinsic_typed_list_store_i64"
+        || func == "talqor_intrinsic_typed_list_store_f64")
+        && args.len() == 4
+        && *ret_ty == TyKind::Void
+    {
+        return (
+            EffectSummary {
+                reads: true,
+                writes: true,
+                ..EffectSummary::pure()
+            },
+            ArgSet::empty(),
+        );
+    }
+
+    if func == "talqor_intrinsic_typed_list_store_ptr"
+        && args.len() == 6
+        && *ret_ty == TyKind::Void
+    {
+        let escapes = args.get(3).map_or(ArgSet::unknown(), |op| {
+            operand_escape_arg_set(enclosing_fn, parameter_locals, op)
+        });
+        return (
+            EffectSummary {
+                reads: true,
+                writes: true,
+                retains: !matches!(args.get(4), Some(MirOperand::ConstInt(0))),
+                releases: true,
+                ..EffectSummary::pure()
+            },
+            escapes,
+        );
+    }
+
+    if func == "talqor_typed_list_with_capacity"
+        && args.len() == 2
+        && (ret_ty.is_list() || *ret_ty == TyKind::Int64)
+    {
+        return (
+            EffectSummary {
+                writes: true,
+                allocates: true,
+                ..EffectSummary::default()
+            },
+            ArgSet::empty(),
+        );
+    }
+
+    if (func == "talqor_typed_list_fill_i64" || func == "talqor_list_fill_dynamic")
+        && args.len() == 3
+        && (ret_ty.is_list() || *ret_ty == TyKind::Int64)
+    {
+        let is_non_arc_const_tag = matches!(
+            args.first(),
+            Some(MirOperand::ConstInt(tag)) if !crate::runtime::is_arc_tag(*tag)
+        );
+        let may_raise = !matches!(args.get(2), Some(MirOperand::ConstInt(count)) if *count >= 0);
+        let escapes = if is_non_arc_const_tag {
+            ArgSet::empty()
+        } else {
+            args.get(1).map_or(ArgSet::unknown(), |op| {
+                operand_escape_arg_set(enclosing_fn, parameter_locals, op)
+            })
+        };
+        return (
+            EffectSummary {
+                reads: !is_non_arc_const_tag,
+                writes: true,
+                allocates: true,
+                retains: !is_non_arc_const_tag,
+                may_raise,
+                ..EffectSummary::pure()
+            },
+            escapes,
+        );
+    }
+
+    if func == "talqor_typed_list_fill_f64"
+        && args.len() == 2
+        && (ret_ty.is_list() || *ret_ty == TyKind::Int64)
+    {
+        let may_raise = !matches!(args.get(1), Some(MirOperand::ConstInt(count)) if *count >= 0);
+        return (
+            EffectSummary {
+                writes: true,
+                allocates: true,
+                may_raise,
+                ..EffectSummary::pure()
+            },
+            ArgSet::empty(),
+        );
+    }
+
+    if (func == "talqor_typed_list_push_i64" || func == "talqor_typed_list_push_f64")
+        && args.len() == 2
+        && *ret_ty == TyKind::Void
+    {
+        return (
+            EffectSummary {
+                reads: true,
+                writes: true,
+                allocates: true,
+                ..EffectSummary::pure()
+            },
+            ArgSet::empty(),
+        );
+    }
+
+    if func == "talqor_typed_list_push_ptr"
+        && matches!(args.len(), 3 | 4)
+        && *ret_ty == TyKind::Void
+    {
+        let escapes = args.get(2).map_or(ArgSet::unknown(), |op| {
+            operand_escape_arg_set(enclosing_fn, parameter_locals, op)
+        });
+        let retains = !matches!(args.get(3), Some(MirOperand::ConstInt(0)));
+        let releases = matches!(args.get(3), Some(MirOperand::ConstInt(0)));
+        return (
+            EffectSummary {
+                reads: true,
+                writes: true,
+                allocates: true,
+                retains,
+                releases,
+                ..EffectSummary::pure()
+            },
+            escapes,
+        );
+    }
+
+    if func == "talqor_list_clone_to_dynamic"
+        && args.len() == 1
+        && (ret_ty.is_list() || *ret_ty == TyKind::Int64)
+    {
+        return (
+            EffectSummary {
+                reads: true,
+                writes: true,
+                allocates: true,
+                retains: true,
+                ..EffectSummary::pure()
+            },
+            ArgSet::empty(),
+        );
+    }
+
+    if func == "talqor_list_clone_to_typed"
+        && args.len() == 2
+        && (ret_ty.is_list() || *ret_ty == TyKind::Int64)
+    {
+        let is_non_arc_const_tag = matches!(
+            args.get(1),
+            Some(MirOperand::ConstInt(tag)) if *tag >= 0 && !crate::runtime::is_arc_tag(*tag)
+        );
+        return (
+            EffectSummary {
+                reads: true,
+                writes: true,
+                allocates: true,
+                retains: !is_non_arc_const_tag,
+                may_raise: true,
+                ..EffectSummary::pure()
+            },
+            ArgSet::empty(),
+        );
+    }
+
+    if func == "talqor_list_cast_from_tagged"
+        && args.len() == 3
+        && (ret_ty.is_list() || *ret_ty == TyKind::Int64)
+    {
+        let is_non_arc_const_tag = matches!(
+            args.get(2),
+            Some(MirOperand::ConstInt(tag)) if *tag >= 0 && !crate::runtime::is_arc_tag(*tag)
+        );
+        return (
+            EffectSummary {
+                reads: true,
+                writes: true,
+                allocates: true,
+                retains: !is_non_arc_const_tag,
+                may_raise: true,
+                ..EffectSummary::pure()
+            },
+            ArgSet::empty(),
+        );
+    }
+
     if is_zero_arg_allocation_constructor(func, args, ret_ty) {
         return (
             EffectSummary {
@@ -779,6 +1020,12 @@ fn rvalue_returns_fresh(rvalue: &MirRValue, enclosing_return_ty: &TyKind) -> boo
             {
                 return true;
             }
+            if is_fresh_typed_list_constructor(func, args)
+                && enclosing_return_ty.is_list()
+                && (*ret_ty == TyKind::Int64 || ret_ty == enclosing_return_ty)
+            {
+                return true;
+            }
             ret_ty.is_pointer()
                 && ret_ty == enclosing_return_ty
                 && runtime_returns_fresh(func, args, ret_ty)
@@ -988,6 +1235,29 @@ fn operand_escape_arg_set_inner(
                         && *ret_ty == TyKind::Int64
                     {
                         operand_escape_arg_set_inner(function, parameter_locals, &args[0], active)
+                    } else if (func == "talqor_typed_list_with_capacity"
+                        || func == "talqor_typed_list_fill_f64")
+                        && args.len() == 2
+                    {
+                        ArgSet::empty()
+                    } else if (func == "talqor_typed_list_fill_i64"
+                        || func == "talqor_list_fill_dynamic")
+                        && args.len() == 3
+                    {
+                        let is_non_arc = matches!(
+                            args.first(),
+                            Some(MirOperand::ConstInt(tag)) if !crate::runtime::is_arc_tag(*tag)
+                        );
+                        if is_non_arc {
+                            ArgSet::empty()
+                        } else {
+                            operand_escape_arg_set_inner(
+                                function,
+                                parameter_locals,
+                                &args[1],
+                                active,
+                            )
+                        }
                     } else if is_zero_arg_allocation_constructor(func, args, ret_ty) {
                         ArgSet::empty()
                     } else {
@@ -1046,6 +1316,18 @@ fn is_zero_arg_allocation_constructor(func: &str, args: &[MirOperand], ret_ty: &
             "talqor_vec_new" => *ret_ty == TyKind::Vector,
             _ => false,
         }
+}
+
+fn is_fresh_typed_list_constructor(func: &str, args: &[MirOperand]) -> bool {
+    matches!(
+        (func, args.len()),
+        ("talqor_typed_list_with_capacity", 2)
+            | ("talqor_typed_list_fill_i64", 3)
+            | ("talqor_typed_list_fill_f64", 2)
+            | ("talqor_list_fill_dynamic", 3)
+            | ("talqor_list_clone_to_dynamic", 1)
+            | ("talqor_list_clone_to_typed", 2)
+    )
 }
 
 // Only audited zero-arg runtime allocation constructors with matching return ABI
@@ -2237,5 +2519,174 @@ mod tests {
             }
         );
         assert_eq!(unbox_summary.escapes_args, ArgSet::empty());
+    }
+
+    #[test]
+    fn typed_list_intrinsics_and_helpers_have_precise_non_raising_and_escape_summaries() {
+        let list_int_ty = TyKind::list_of(TyKind::Int64);
+        let node_ty = TyKind::Class("Node".to_string());
+        let list_node_ty = TyKind::list_of(node_ty.clone());
+
+        // Soft null/OOB list indexing (`TypedListLoad*` and `TypedListStore*`) has `may_raise: false`.
+        let scalar_loop_fn = function(
+            "typed_list_scalar_ops",
+            vec![list_int_ty.clone()],
+            TyKind::Int64,
+            vec![
+                local(0, "xs", list_int_ty),
+                local(1, "len", TyKind::Int64),
+                local(2, "val", TyKind::Int64),
+                local(3, "sink", TyKind::Int64),
+            ],
+            vec![
+                MirStmt::Assign(
+                    1,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_intrinsic_list_len_known".to_string(),
+                        args: vec![MirOperand::Local(0)],
+                        arg_types: vec![TyKind::untyped_list()],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+                MirStmt::Assign(
+                    2,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_intrinsic_typed_list_load_i64".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(0),
+                            MirOperand::ConstInt(1),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+                MirStmt::Assign(
+                    3,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_intrinsic_typed_list_store_i64".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(0),
+                            MirOperand::Local(2),
+                            MirOperand::ConstInt(1),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Void,
+                    },
+                ),
+            ],
+            MirTerminator::Return(MirOperand::Local(1)),
+        );
+        let scalar_summary = analyze_function_summary(&scalar_loop_fn);
+        assert_eq!(
+            scalar_summary.effects,
+            EffectSummary {
+                reads: true,
+                writes: true,
+                may_raise: false,
+                ..EffectSummary::pure()
+            }
+        );
+        assert_eq!(scalar_summary.escapes_args, ArgSet::empty());
+
+        // Pointer element store escapes only the stored element parameter, not the receiver list.
+        let store_ptr_fn = function(
+            "typed_list_store_ptr_param",
+            vec![list_node_ty.clone(), node_ty.clone()],
+            TyKind::Void,
+            vec![
+                local(0, "xs", list_node_ty.clone()),
+                local(1, "item", node_ty),
+                local(2, "sink", TyKind::Int64),
+            ],
+            vec![MirStmt::Assign(
+                2,
+                MirRValue::RuntimeCall {
+                    func: "talqor_intrinsic_typed_list_store_ptr".to_string(),
+                    args: vec![
+                        MirOperand::Local(0),
+                        MirOperand::ConstInt(0),
+                        MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
+                        MirOperand::Local(1),
+                        MirOperand::ConstInt(1),
+                        MirOperand::ConstInt(1),
+                    ],
+                    arg_types: vec![
+                        TyKind::Int64,
+                        TyKind::Int64,
+                        TyKind::Int64,
+                        TyKind::Int64,
+                        TyKind::Int64,
+                        TyKind::Int64,
+                    ],
+                    ret_ty: TyKind::Void,
+                },
+            )],
+            MirTerminator::ReturnVoid,
+        );
+        let store_ptr_summary = analyze_function_summary(&store_ptr_fn);
+        assert!(store_ptr_summary.effects.reads);
+        assert!(store_ptr_summary.effects.writes);
+        assert!(store_ptr_summary.effects.retains);
+        assert!(store_ptr_summary.effects.releases);
+        assert!(!store_ptr_summary.effects.may_raise);
+        assert_eq!(store_ptr_summary.escapes_args, ArgSet::single(1));
+
+        // `[0; 16]` with non-negative constant count returns a fresh list without `may_raise`.
+        let fill_fn = function(
+            "typed_fill",
+            vec![],
+            TyKind::list_of(TyKind::Int64),
+            vec![local(0, "out", TyKind::list_of(TyKind::Int64))],
+            vec![MirStmt::Assign(
+                0,
+                MirRValue::RuntimeCall {
+                    func: "talqor_typed_list_fill_i64".to_string(),
+                    args: vec![
+                        MirOperand::ConstInt(crate::runtime::TAG_INT),
+                        MirOperand::ConstInt(0),
+                        MirOperand::ConstInt(16),
+                    ],
+                    arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                    ret_ty: TyKind::Int64,
+                },
+            )],
+            MirTerminator::Return(MirOperand::Local(0)),
+        );
+        let fill_summary = analyze_function_summary(&fill_fn);
+        assert!(fill_summary.returns_fresh);
+        assert_eq!(fill_summary.returns_alias_of, ReturnAlias::known_none());
+        assert!(!fill_summary.effects.may_raise);
+        assert_eq!(fill_summary.escapes_args, ArgSet::empty());
+
+        // Narrowing `list[any] -> list[int]` (`talqor_list_clone_to_typed`) records `may_raise: true` and `returns_fresh: true`.
+        let clone_typed_fn = function(
+            "narrow_list",
+            vec![TyKind::untyped_list()],
+            TyKind::list_of(TyKind::Int64),
+            vec![
+                local(0, "dyn_xs", TyKind::untyped_list()),
+                local(1, "typed_xs", TyKind::list_of(TyKind::Int64)),
+            ],
+            vec![MirStmt::Assign(
+                1,
+                MirRValue::RuntimeCall {
+                    func: "talqor_list_clone_to_typed".to_string(),
+                    args: vec![
+                        MirOperand::Local(0),
+                        MirOperand::ConstInt(crate::runtime::TAG_INT),
+                    ],
+                    arg_types: vec![TyKind::Int64, TyKind::Int64],
+                    ret_ty: TyKind::Int64,
+                },
+            )],
+            MirTerminator::Return(MirOperand::Local(1)),
+        );
+        let clone_typed_summary = analyze_function_summary(&clone_typed_fn);
+        assert!(clone_typed_summary.returns_fresh);
+        assert!(clone_typed_summary.effects.may_raise);
+        assert!(!clone_typed_summary.effects.retains);
+        assert_eq!(clone_typed_summary.escapes_args, ArgSet::empty());
     }
 }

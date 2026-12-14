@@ -68,7 +68,7 @@ impl HirLowering {
         let old_in_init = self.in_init_of_class.take();
         let old_narrowed = self.narrowed_non_null.clone();
 
-        let hir_body = self.lower_block(body);
+        let mut hir_body = self.lower_block(body);
 
         self.narrowed_non_null = old_narrowed;
         self.in_init_of_class = old_in_init;
@@ -78,8 +78,11 @@ impl HirLowering {
         self.pop_scope();
         self.closure_scope_floor = prev_floor;
 
-        let return_ty =
-            explicit_return_ty.unwrap_or_else(|| Self::infer_hir_body_return_ty(&hir_body));
+        let return_ty = explicit_return_ty.unwrap_or_else(|| {
+            let inferred = Self::infer_hir_body_return_ty(&hir_body);
+            self.rewrite_unannotated_returns_in_hir_stmts(&mut hir_body, &inferred);
+            inferred
+        });
 
         let sig_params: Vec<TyKind> = hir_params.iter().map(|p| p.ty.clone()).collect();
         let min_arity = sig_params.len();

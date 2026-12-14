@@ -469,6 +469,7 @@ impl ResolvedPackageModule {
 pub(super) struct VarInfo {
     pub ty: TyKind,
     pub is_const: bool,
+    pub(super) closure_param_tys: Option<Vec<TyKind>>,
     pub(super) closure_ret_ty: Option<TyKind>,
 }
 
