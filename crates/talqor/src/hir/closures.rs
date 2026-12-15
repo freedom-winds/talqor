@@ -6,6 +6,7 @@ use super::nodes::{FuncSig, HirExpr, HirFunction, HirLowering, HirParam, HirStmt
 use super::ty::TyKind;
 use crate::ast;
 use crate::common::Span;
+use std::collections::HashSet;
 
 impl HirLowering {
     pub(super) fn lower_anon_function(
@@ -30,9 +31,13 @@ impl HirLowering {
         let free_vars = self.find_free_vars_block(body, &param_names);
 
         let mut captures = Vec::new();
+        let mut weak_captures = HashSet::new();
         for name in &free_vars {
-            if let Some(ty) = self.lookup_capture_source_ty(name) {
+            if let Some((ty, is_weak)) = self.lookup_capture_source(name) {
                 captures.push((name.clone(), ty));
+                if is_weak {
+                    weak_captures.insert(name.clone());
+                }
             }
         }
 
@@ -61,12 +66,17 @@ impl HirLowering {
         }
 
         let old_captures = self.current_captures.replace(captures.clone());
+        let old_weak_captures =
+            std::mem::replace(&mut self.current_weak_captures, weak_captures.clone());
         let old_return_ty =
             std::mem::replace(&mut self.current_return_ty, explicit_return_ty.clone());
         let old_async = self.current_async;
         self.current_async = false;
         let old_in_init = self.in_init_of_class.take();
         let old_narrowed = self.narrowed_non_null.clone();
+        for (cap_name, _) in &captures {
+            self.narrowed_non_null.remove(cap_name);
+        }
 
         let mut hir_body = self.lower_block(body);
 
@@ -74,6 +84,7 @@ impl HirLowering {
         self.in_init_of_class = old_in_init;
         self.current_async = old_async;
         self.current_return_ty = old_return_ty;
+        self.current_weak_captures = old_weak_captures;
         self.current_captures = old_captures;
         self.pop_scope();
         self.closure_scope_floor = prev_floor;
@@ -104,6 +115,7 @@ impl HirLowering {
             body: hir_body,
             is_closure_body: true,
             captures: captures.clone(),
+            weak_captures,
             is_async: false,
         });
 
@@ -125,9 +137,13 @@ impl HirLowering {
         let free_vars = self.find_free_vars_expr(body, &param_names);
 
         let mut captures = Vec::new();
+        let mut weak_captures = HashSet::new();
         for name in &free_vars {
-            if let Some(ty) = self.lookup_capture_source_ty(name) {
+            if let Some((ty, is_weak)) = self.lookup_capture_source(name) {
                 captures.push((name.clone(), ty));
+                if is_weak {
+                    weak_captures.insert(name.clone());
+                }
             }
         }
 
@@ -158,11 +174,16 @@ impl HirLowering {
         }
 
         let old_captures = self.current_captures.replace(captures.clone());
+        let old_weak_captures =
+            std::mem::replace(&mut self.current_weak_captures, weak_captures.clone());
         let old_return_ty = self.current_return_ty.take();
         let old_async = self.current_async;
         self.current_async = false;
         let old_in_init = self.in_init_of_class.take();
         let old_narrowed = self.narrowed_non_null.clone();
+        for (cap_name, _) in &captures {
+            self.narrowed_non_null.remove(cap_name);
+        }
 
         let body_expr = self.lower_expr(body);
 
@@ -170,6 +191,7 @@ impl HirLowering {
         self.in_init_of_class = old_in_init;
         self.current_async = old_async;
         self.current_return_ty = old_return_ty;
+        self.current_weak_captures = old_weak_captures;
         self.current_captures = old_captures;
         self.pop_scope();
         self.closure_scope_floor = prev_floor;
@@ -197,6 +219,7 @@ impl HirLowering {
             body: hir_body,
             is_closure_body: true,
             captures: captures.clone(),
+            weak_captures,
             is_async: false,
         });
 
@@ -206,17 +229,48 @@ impl HirLowering {
         }
     }
 
-    fn lookup_capture_source_ty(&self, name: &str) -> Option<TyKind> {
-        if let Some(ref outer_captures) = self.current_captures {
-            if let Some((_, ty)) = outer_captures.iter().find(|(n, _)| n == name) {
-                return Some(ty.clone());
+    fn lookup_capture_source(&self, name: &str) -> Option<(TyKind, bool)> {
+        if self.closure_scope_floor > 0 {
+            let floor = self.closure_scope_floor.min(self.scopes.len());
+            for scope in self.scopes[floor..].iter().rev() {
+                if let Some(info) = scope.get(name) {
+                    let ty = if info.is_weak {
+                        info.ty.clone()
+                    } else if self.narrowed_non_null.contains(name) {
+                        info.ty.non_null().clone()
+                    } else {
+                        info.ty.clone()
+                    };
+                    return Some((ty, info.is_weak));
+                }
+            }
+            if let Some(ref outer_captures) = self.current_captures {
+                if let Some((_, ty)) = outer_captures.iter().find(|(n, _)| n == name) {
+                    let is_weak = self.current_weak_captures.contains(name);
+                    return Some((ty.clone(), is_weak));
+                }
+            }
+        } else if !self.is_innermost_local(name) {
+            if let Some(ref outer_captures) = self.current_captures {
+                if let Some((_, ty)) = outer_captures.iter().find(|(n, _)| n == name) {
+                    let is_weak = self.current_weak_captures.contains(name);
+                    return Some((ty.clone(), is_weak));
+                }
             }
         }
         if !self.is_shadowed_by_local_scope(name) && self.lookup_visible_module_const(name).is_some()
         {
             return None;
         }
-        self.lookup_var(name)
+        let info = self.lookup_declared_var(name)?;
+        let ty = if info.is_weak {
+            info.ty.clone()
+        } else if self.narrowed_non_null.contains(name) {
+            info.ty.non_null().clone()
+        } else {
+            info.ty.clone()
+        };
+        Some((ty, info.is_weak))
     }
 
     // -- Exhaustive free variable detection for closures --
@@ -329,13 +383,13 @@ impl HirLowering {
             ast::ExprKind::SelfExpr => {
                 if !locals.iter().any(|l| l == "self")
                     && !free.iter().any(|f| f == "self")
-                    && self.lookup_capture_source_ty("self").is_some()
+                    && self.lookup_capture_source("self").is_some()
                 {
                     free.push("self".to_string());
                 }
             }
             ast::ExprKind::Ident(name) => {
-                let is_enclosing_var = self.lookup_capture_source_ty(name).is_some();
+                let is_enclosing_var = self.lookup_capture_source(name).is_some();
                 let is_known_non_var = !is_enclosing_var
                     && (self.lookup_visible_module_const(name).is_some()
                         || self.functions.contains_key(name)

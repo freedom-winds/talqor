@@ -886,6 +886,109 @@ fn runtime_call_effects(
         );
     }
 
+    if func == "talqor_weak_downgrade"
+        && args.len() == 1
+        && !matches!(
+            ret_ty,
+            TyKind::Void | TyKind::None | TyKind::Float64 | TyKind::Bool
+        )
+    {
+        let is_null_target = matches!(args.first(), Some(MirOperand::ConstInt(0)));
+        let escapes = if is_null_target {
+            ArgSet::empty()
+        } else {
+            args.first().map_or(ArgSet::unknown(), |op| {
+                operand_escape_arg_set(enclosing_fn, parameter_locals, op)
+            })
+        };
+        return (
+            EffectSummary {
+                reads: !is_null_target,
+                writes: !is_null_target,
+                allocates: !is_null_target,
+                retains: !is_null_target,
+                ..EffectSummary::pure()
+            },
+            escapes,
+        );
+    }
+
+    if func == "talqor_weak_load"
+        && args.len() == 1
+        && !matches!(
+            ret_ty,
+            TyKind::Void | TyKind::None | TyKind::Float64 | TyKind::Bool
+        )
+    {
+        return (
+            EffectSummary {
+                reads: true,
+                retains: true,
+                ..EffectSummary::pure()
+            },
+            ArgSet::empty(),
+        );
+    }
+
+    if func == "talqor_obj_load_weak"
+        && args.len() == 3
+        && !matches!(
+            ret_ty,
+            TyKind::Void | TyKind::None | TyKind::Float64 | TyKind::Bool
+        )
+    {
+        return (
+            EffectSummary {
+                reads: true,
+                retains: true,
+                may_raise: !matches!(args.get(2), Some(MirOperand::ConstInt(0))),
+                ..EffectSummary::pure()
+            },
+            ArgSet::empty(),
+        );
+    }
+
+    if func == "talqor_obj_store_weak"
+        && args.len() == 4
+        && *ret_ty == TyKind::Void
+    {
+        let is_null_target = matches!(args.get(2), Some(MirOperand::ConstInt(0)));
+        let escapes = if is_null_target {
+            ArgSet::empty()
+        } else {
+            args.get(2).map_or(ArgSet::unknown(), |op| {
+                operand_escape_arg_set(enclosing_fn, parameter_locals, op)
+            })
+        };
+        return (
+            EffectSummary {
+                reads: true,
+                writes: true,
+                allocates: !is_null_target,
+                retains: !is_null_target,
+                releases: true,
+                may_raise: !matches!(args.get(3), Some(MirOperand::ConstInt(0))),
+                ..EffectSummary::pure()
+            },
+            escapes,
+        );
+    }
+
+    if func == "talqor_gc_collect"
+        && args.is_empty()
+        && *ret_ty == TyKind::Int64
+    {
+        return (
+            EffectSummary {
+                reads: true,
+                writes: true,
+                releases: true,
+                ..EffectSummary::pure()
+            },
+            ArgSet::empty(),
+        );
+    }
+
     if is_zero_arg_allocation_constructor(func, args, ret_ty) {
         return (
             EffectSummary {
@@ -1389,6 +1492,13 @@ fn operand_escape_arg_set_inner(
                         && !matches!(ret_ty, TyKind::Void | TyKind::None | TyKind::Float64)
                     {
                         ArgSet::empty()
+                    } else if func == "talqor_weak_downgrade" && args.len() == 1 {
+                        operand_escape_arg_set_inner(
+                            function,
+                            parameter_locals,
+                            &args[0],
+                            active,
+                        )
                     } else if is_zero_arg_allocation_constructor(func, args, ret_ty) {
                         ArgSet::empty()
                     } else {
@@ -3239,5 +3349,191 @@ mod tests {
             MirTerminator::ReturnVoid,
         );
         assert_top(&analyze_function_summary(&bad_take_ret));
+    }
+
+    #[test]
+    fn weak_reference_and_gc_collect_runtime_helpers_have_exact_call_summaries() {
+        let node_ty = TyKind::Class("Node".to_string());
+        let nullable_node_ty = TyKind::nullable(node_ty.clone());
+
+        // 1. talqor_weak_downgrade escapes target arg 0 and never raises.
+        let downgrade_fn = function(
+            "downgrade_param",
+            vec![node_ty.clone()],
+            TyKind::Int64,
+            vec![
+                local(0, "target", node_ty.clone()),
+                local(1, "cb", TyKind::Int64),
+            ],
+            vec![MirStmt::Assign(
+                1,
+                MirRValue::RuntimeCall {
+                    func: "talqor_weak_downgrade".to_string(),
+                    args: vec![MirOperand::Local(0)],
+                    arg_types: vec![TyKind::Int64],
+                    ret_ty: TyKind::Int64,
+                },
+            )],
+            MirTerminator::Return(MirOperand::Local(1)),
+        );
+        let downgrade_summary = analyze_function_summary(&downgrade_fn);
+        assert_eq!(
+            downgrade_summary.effects,
+            EffectSummary {
+                reads: true,
+                writes: true,
+                allocates: true,
+                retains: true,
+                may_capture: true,
+                ..EffectSummary::pure()
+            }
+        );
+        assert_eq!(downgrade_summary.escapes_args, ArgSet::single(0));
+        assert!(!downgrade_summary.returns_fresh);
+
+        // 2. talqor_weak_load borrows cb, retains +1 target, never raises, and returns unknown alias (NOT fresh).
+        let weak_load_fn = function(
+            "upgrade_weak",
+            vec![TyKind::Int64],
+            nullable_node_ty.clone(),
+            vec![
+                local(0, "cb", TyKind::Int64),
+                local(1, "upgraded", nullable_node_ty.clone()),
+            ],
+            vec![MirStmt::Assign(
+                1,
+                MirRValue::RuntimeCall {
+                    func: "talqor_weak_load".to_string(),
+                    args: vec![MirOperand::Local(0)],
+                    arg_types: vec![TyKind::Int64],
+                    ret_ty: nullable_node_ty.clone(),
+                },
+            )],
+            MirTerminator::Return(MirOperand::Local(1)),
+        );
+        let weak_load_summary = analyze_function_summary(&weak_load_fn);
+        assert_eq!(weak_load_summary.effects.reads, true);
+        assert_eq!(weak_load_summary.effects.retains, true);
+        assert_eq!(weak_load_summary.effects.writes, false);
+        assert_eq!(weak_load_summary.effects.may_raise, false);
+        assert!(!weak_load_summary.returns_fresh);
+        assert_eq!(weak_load_summary.returns_alias_of, ReturnAlias::unknown());
+
+        // 3. talqor_obj_load_weak borrows receiver arg 0, can raise iff check_null != 0, and is NOT fresh.
+        for (check_null, expected_raise) in [(0, false), (1, true)] {
+            let load_weak_void_fn = function(
+                "load_weak_field",
+                vec![node_ty.clone()],
+                TyKind::Int64,
+                vec![
+                    local(0, "self", node_ty.clone()),
+                    local(1, "peer", nullable_node_ty.clone()),
+                ],
+                vec![MirStmt::Assign(
+                    1,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_obj_load_weak".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(24),
+                            MirOperand::ConstInt(check_null),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                        ret_ty: nullable_node_ty.clone(),
+                    },
+                )],
+                MirTerminator::Return(MirOperand::ConstInt(0)),
+            );
+            let load_summary = analyze_function_summary(&load_weak_void_fn);
+            assert_eq!(
+                load_summary.effects,
+                EffectSummary {
+                    reads: true,
+                    retains: true,
+                    may_raise: expected_raise,
+                    ..EffectSummary::pure()
+                }
+            );
+            assert_eq!(load_summary.escapes_args, ArgSet::empty());
+            assert!(!load_summary.returns_fresh);
+        }
+
+        // 4. talqor_obj_store_weak borrows receiver arg 0, escapes target arg 2, and raises iff check_null != 0.
+        for (check_null, expected_raise) in [(0, false), (1, true)] {
+            let store_weak_fn = function(
+                "store_weak_field",
+                vec![node_ty.clone(), node_ty.clone()],
+                TyKind::Void,
+                vec![
+                    local(0, "self", node_ty.clone()),
+                    local(1, "target", node_ty.clone()),
+                    local(2, "sink", TyKind::Int64),
+                ],
+                vec![MirStmt::Assign(
+                    2,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_obj_store_weak".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(24),
+                            MirOperand::Local(1),
+                            MirOperand::ConstInt(check_null),
+                        ],
+                        arg_types: vec![
+                            TyKind::Int64,
+                            TyKind::Int64,
+                            TyKind::Int64,
+                            TyKind::Int64,
+                        ],
+                        ret_ty: TyKind::Void,
+                    },
+                )],
+                MirTerminator::ReturnVoid,
+            );
+            let store_summary = analyze_function_summary(&store_weak_fn);
+            assert_eq!(
+                store_summary.effects,
+                EffectSummary {
+                    reads: true,
+                    writes: true,
+                    allocates: true,
+                    retains: true,
+                    releases: true,
+                    may_raise: expected_raise,
+                    may_capture: true,
+                    ..EffectSummary::pure()
+                }
+            );
+            assert_eq!(store_summary.escapes_args, ArgSet::single(1));
+        }
+
+        // 5. talqor_gc_collect takes 0 args, never raises, reads/writes/releases heap cycles.
+        let gc_fn = function(
+            "run_gc",
+            vec![],
+            TyKind::Int64,
+            vec![local(0, "freed", TyKind::Int64)],
+            vec![MirStmt::Assign(
+                0,
+                MirRValue::RuntimeCall {
+                    func: "talqor_gc_collect".to_string(),
+                    args: vec![],
+                    arg_types: vec![],
+                    ret_ty: TyKind::Int64,
+                },
+            )],
+            MirTerminator::Return(MirOperand::Local(0)),
+        );
+        let gc_summary = analyze_function_summary(&gc_fn);
+        assert_eq!(
+            gc_summary.effects,
+            EffectSummary {
+                reads: true,
+                writes: true,
+                releases: true,
+                ..EffectSummary::pure()
+            }
+        );
+        assert_eq!(gc_summary.escapes_args, ArgSet::empty());
     }
 }

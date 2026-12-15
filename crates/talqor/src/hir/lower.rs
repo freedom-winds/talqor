@@ -23,6 +23,13 @@ enum ValueStructMutation<'a> {
     MethodCall(&'a str),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WeakTargetError {
+    NonNullableClass(String),
+    ValueStruct(String),
+    InvalidType(TyKind),
+}
+
 impl HirLowering {
     // -----------------------------------------------------------------------
     // Entry point: multi-pass module lowering (zero thread-local globals)
@@ -175,6 +182,7 @@ impl HirLowering {
                             Some(self.resolve_type(tr))
                         } else if let Some(ref init) = v.init {
                             self.infer_ast_expr_ty(init, &top_level_env, None, None)
+                                .map(|t| self.adjust_inferred_weak_ty(t, v.is_weak))
                         } else {
                             None
                         };
@@ -338,11 +346,11 @@ impl HirLowering {
     }
 
     pub(super) fn define_var(&mut self, name: &str, ty: TyKind) {
-        self.define_var_full(name, ty, false, None, None);
+        self.define_var_full(name, ty, false, false, None, None);
     }
 
     pub(super) fn define_var_with_const(&mut self, name: &str, ty: TyKind, is_const: bool) {
-        self.define_var_full(name, ty, is_const, None, None);
+        self.define_var_full(name, ty, is_const, false, None, None);
     }
 
     fn define_var_full(
@@ -350,6 +358,7 @@ impl HirLowering {
         name: &str,
         ty: TyKind,
         is_const: bool,
+        is_weak: bool,
         closure_param_tys: Option<Vec<TyKind>>,
         closure_ret_ty: Option<TyKind>,
     ) {
@@ -360,6 +369,7 @@ impl HirLowering {
                 VarInfo {
                     ty,
                     is_const,
+                    is_weak,
                     closure_param_tys,
                     closure_ret_ty,
                 },
@@ -758,6 +768,92 @@ impl HirLowering {
         }
     }
 
+    fn is_valid_weak_target_ty(&self, ty: &TyKind) -> Result<String, WeakTargetError> {
+        match ty {
+            TyKind::Nullable(inner) => match inner.as_ref() {
+                TyKind::Class(class_name) => match self.classes.get(class_name) {
+                    Some(cls_info) if cls_info.is_structure => {
+                        Err(WeakTargetError::ValueStruct(class_name.clone()))
+                    }
+                    Some(_) => Ok(class_name.clone()),
+                    None => Err(WeakTargetError::InvalidType(ty.clone())),
+                },
+                _ => Err(WeakTargetError::InvalidType(ty.clone())),
+            },
+            TyKind::Class(class_name) => match self.classes.get(class_name) {
+                Some(cls_info) if cls_info.is_structure => {
+                    Err(WeakTargetError::ValueStruct(class_name.clone()))
+                }
+                Some(_) => Err(WeakTargetError::NonNullableClass(class_name.clone())),
+                None => Err(WeakTargetError::InvalidType(ty.clone())),
+            },
+            _ => Err(WeakTargetError::InvalidType(ty.clone())),
+        }
+    }
+
+    fn adjust_inferred_weak_ty(&self, ty: TyKind, is_weak: bool) -> TyKind {
+        if !is_weak {
+            return ty;
+        }
+        match &ty {
+            TyKind::Class(cls_name)
+                if self
+                    .classes
+                    .get(cls_name)
+                    .map_or(false, |info| !info.is_structure) =>
+            {
+                TyKind::nullable(ty)
+            }
+            _ => ty,
+        }
+    }
+
+    fn emit_weak_target_diagnostic(
+        &mut self,
+        err: WeakTargetError,
+        name: &str,
+        is_field: bool,
+        span: Span,
+    ) -> Option<TyKind> {
+        match err {
+            WeakTargetError::NonNullableClass(cls_name) => {
+                let msg = if is_field {
+                    format!(
+                        "weak field '{}' must have a nullable class type '{}?'",
+                        name, cls_name
+                    )
+                } else {
+                    format!(
+                        "weak reference '{}' must have a nullable class type '{}?'",
+                        name, cls_name
+                    )
+                };
+                self.diagnostics.error(span, msg);
+                Some(TyKind::nullable(TyKind::Class(cls_name)))
+            }
+            WeakTargetError::ValueStruct(struct_name) => {
+                self.diagnostics.error(
+                    span,
+                    format!(
+                        "cannot declare weak reference to value struct '{}'; only reference 'class' types support 'weak'",
+                        struct_name
+                    ),
+                );
+                Some(TyKind::nullable(TyKind::Class(struct_name)))
+            }
+            WeakTargetError::InvalidType(bad_ty) => {
+                self.diagnostics.error(
+                    span,
+                    format!(
+                        "weak reference requires a nullable class type, found '{}'",
+                        bad_ty
+                    ),
+                );
+                None
+            }
+        }
+    }
+
     fn register_extern(&mut self, e: &ast::ExternDecl) {
         if e.abi.node != "C" {
             self.diagnostics.error(
@@ -918,6 +1014,7 @@ impl HirLowering {
                 private_fields: Vec::new(),
                 private_methods: Vec::new(),
                 const_fields: Vec::new(),
+                weak_fields: Vec::new(),
             },
         );
     }
@@ -939,6 +1036,7 @@ impl HirLowering {
                     self.resolve_type(tr)
                 } else if let Some(ref init) = v.init {
                     self.infer_ast_expr_ty(init, &top_level_let_env, None, None)
+                        .map(|t| self.adjust_inferred_weak_ty(t, v.is_weak))
                         .unwrap_or(TyKind::Any)
                 } else {
                     TyKind::Any
@@ -951,29 +1049,31 @@ impl HirLowering {
             top_level_let_env.remove(&v.name.node);
             let annotated_ty = v.type_ann.as_ref().map(|tr| self.resolve_type(tr));
 
-            if let Some(ref init) = v.init {
-                let valid_ann = match &v.type_ann {
-                    Some(tr) => self.try_resolve_type_quiet(tr).is_some(),
-                    None => true,
-                };
-                if valid_ann {
-                    if let Some((folded_val, folded_ty)) = self.try_fold_tier1_const_decl(
-                        init,
-                        annotated_ty.as_ref(),
-                        &sequential_consts,
-                        &top_level_let_env,
-                    ) {
-                        let info = ModuleConstInfo {
-                            ty: folded_ty,
-                            value: Some(folded_val),
-                            slot_key: None,
-                            closure_param_tys: None,
-                            closure_ret_ty: None,
-                            is_imported: false,
-                        };
-                        sequential_consts.insert(v.name.node.clone(), info.clone());
-                        self.module_consts.insert(v.name.node.clone(), info);
-                        continue;
+            if !v.is_weak {
+                if let Some(ref init) = v.init {
+                    let valid_ann = match &v.type_ann {
+                        Some(tr) => self.try_resolve_type_quiet(tr).is_some(),
+                        None => true,
+                    };
+                    if valid_ann {
+                        if let Some((folded_val, folded_ty)) = self.try_fold_tier1_const_decl(
+                            init,
+                            annotated_ty.as_ref(),
+                            &sequential_consts,
+                            &top_level_let_env,
+                        ) {
+                            let info = ModuleConstInfo {
+                                ty: folded_ty,
+                                value: Some(folded_val),
+                                slot_key: None,
+                                closure_param_tys: None,
+                                closure_ret_ty: None,
+                                is_imported: false,
+                            };
+                            sequential_consts.insert(v.name.node.clone(), info.clone());
+                            self.module_consts.insert(v.name.node.clone(), info);
+                            continue;
+                        }
                     }
                 }
             }
@@ -987,10 +1087,15 @@ impl HirLowering {
             }
 
             let ty = if let Some(decl_ty) = annotated_ty {
-                decl_ty
+                if v.is_weak && !decl_ty.is_nullable() {
+                    TyKind::nullable(decl_ty)
+                } else {
+                    decl_ty
+                }
             } else if let Some(ref init) = v.init {
                 self.infer_ast_expr_ty(init, &env_for_infer, None, None)
                     .filter(|t| *t != TyKind::Void && *t != TyKind::None)
+                    .map(|t| self.adjust_inferred_weak_ty(t, v.is_weak))
                     .unwrap_or(TyKind::Any)
             } else {
                 TyKind::Any
@@ -1095,6 +1200,7 @@ impl HirLowering {
                     Some(self.resolve_type(tr))
                 } else if let Some(ref init) = v.init {
                     self.infer_ast_expr_ty(init, &sequential_env, None, None)
+                        .map(|t| self.adjust_inferred_weak_ty(t, v.is_weak))
                 } else {
                     None
                 };
@@ -1800,6 +1906,46 @@ impl HirLowering {
     }
 
     fn lower_top_level_const(&mut self, v: &ast::VarDeclStmt, main_body: &mut Vec<HirStmt>) {
+        if v.is_weak {
+            self.emit_unique_error(
+                v.span,
+                "module-level 'const' cannot be declared 'weak'; use 'let weak' or a class field"
+                    .to_string(),
+            );
+            let fallback_ty = v
+                .type_ann
+                .as_ref()
+                .and_then(|tr| self.try_resolve_type_quiet(tr))
+                .map(|t| {
+                    if t.is_nullable() {
+                        t
+                    } else {
+                        TyKind::nullable(t)
+                    }
+                })
+                .or_else(|| self.module_consts.get(&v.name.node).map(|c| c.ty.clone()))
+                .unwrap_or(TyKind::Any);
+            let slot_key = self.compute_const_slot_key(&v.name.node);
+            self.const_slot_names
+                .insert(slot_key, v.name.node.clone());
+            let info = ModuleConstInfo {
+                ty: fallback_ty,
+                value: None,
+                slot_key: Some(slot_key),
+                closure_param_tys: None,
+                closure_ret_ty: None,
+                is_imported: false,
+            };
+            if let Some(root_scope) = self.scopes.first_mut() {
+                root_scope.remove(&v.name.node);
+            }
+            self.narrowed_non_null.remove(&v.name.node);
+            self.module_consts.insert(v.name.node.clone(), info.clone());
+            self.active_top_level_consts
+                .insert(v.name.node.clone(), info);
+            return;
+        }
+
         let diag_before = self.diagnostics.diagnostics.len();
 
         let annotated_ty = v.type_ann.as_ref().map(|tr| self.resolve_type(tr));
@@ -1978,12 +2124,18 @@ impl HirLowering {
         let mut known_fields = HashMap::new();
         let mut private_fields = Vec::new();
         let mut const_fields = Vec::new();
+        let mut weak_fields = Vec::new();
         let mut field_idx = 0;
 
         for member in &c.members {
             if let ast::ClassMember::Field(f) = member {
-                let ty =
-                    self.resolve_or_infer_field_type(&c.name.node, f, &known_fields, top_level_env);
+                let ty = self.resolve_or_infer_field_type(
+                    &c.name.node,
+                    is_structure,
+                    f,
+                    &known_fields,
+                    top_level_env,
+                );
                 known_fields.insert(f.name.node.clone(), ty.clone());
                 let is_private =
                     !is_structure && f.annotations.iter().any(|a| a.name.node == "private");
@@ -1992,6 +2144,9 @@ impl HirLowering {
                 }
                 if !f.mutable {
                     const_fields.push(f.name.node.clone());
+                }
+                if f.is_weak {
+                    weak_fields.push(f.name.node.clone());
                 }
                 fields.push((f.name.node.clone(), ty, field_idx));
                 field_defaults_ast.push(f.default.clone());
@@ -2014,6 +2169,7 @@ impl HirLowering {
                 private_fields: private_fields.clone(),
                 private_methods: Vec::new(),
                 const_fields: const_fields.clone(),
+                weak_fields: weak_fields.clone(),
             },
         );
 
@@ -2111,6 +2267,7 @@ impl HirLowering {
                 private_fields,
                 private_methods,
                 const_fields,
+                weak_fields,
             },
         );
 
@@ -2362,27 +2519,32 @@ impl HirLowering {
                     let is_private =
                         !is_structure && f.annotations.iter().any(|a| a.name.node == "private");
                     let is_const = !f.mutable;
-                    let default = f.default.as_ref().map(|def_expr| {
-                        self.in_function_depth += 1;
-                        let lowered = self.lower_expr_with_expected(def_expr, Some(&ty));
-                        self.in_function_depth -= 1;
-                        match self.coerce_expr_to(lowered.clone(), &ty) {
-                            Some(coerced) => coerced,
-                            None => {
-                                self.diagnostics.error(
-                                    def_expr.span,
-                                    format!(
-                                        "default value for field '{}.{}' has incompatible type: expected '{}', found '{}'",
-                                        c.name.node,
-                                        f.name.node,
-                                        ty,
-                                        lowered.ty()
-                                    ),
-                                );
-                                lowered
-                            }
+                    let is_weak = f.is_weak;
+                    let default = match f.default.as_ref() {
+                        Some(def_expr) => {
+                            self.in_function_depth += 1;
+                            let lowered = self.lower_expr_with_expected(def_expr, Some(&ty));
+                            self.in_function_depth -= 1;
+                            Some(match self.coerce_expr_to(lowered.clone(), &ty) {
+                                Some(coerced) => coerced,
+                                None => {
+                                    self.diagnostics.error(
+                                        def_expr.span,
+                                        format!(
+                                            "default value for field '{}.{}' has incompatible type: expected '{}', found '{}'",
+                                            c.name.node,
+                                            f.name.node,
+                                            ty,
+                                            lowered.ty()
+                                        ),
+                                    );
+                                    lowered
+                                }
+                            })
                         }
-                    });
+                        None if is_weak && !is_structure => Some(HirExpr::NoneLit),
+                        None => None,
+                    };
                     field_defaults_hir.push(default.clone());
                     fields.push(HirField {
                         name: f.name.node.clone(),
@@ -2391,6 +2553,7 @@ impl HirLowering {
                         default,
                         is_private,
                         is_const,
+                        is_weak,
                     });
                 }
                 ast::ClassMember::Method(m) => {
@@ -2562,6 +2725,7 @@ impl HirLowering {
             body,
             is_closure_body: false,
             captures: Vec::new(),
+            weak_captures: HashSet::new(),
             is_async: m.is_async,
         }
     }
@@ -2626,6 +2790,7 @@ impl HirLowering {
             body,
             is_closure_body: false,
             captures: Vec::new(),
+            weak_captures: HashSet::new(),
             is_async: f.is_async,
         }
     }
@@ -2689,6 +2854,7 @@ impl HirLowering {
             body,
             is_closure_body: false,
             captures: Vec::new(),
+            weak_captures: HashSet::new(),
             is_async: false,
         }
     }
@@ -2809,11 +2975,15 @@ impl HirLowering {
 
     fn lower_var_decl(&mut self, v: &ast::VarDeclStmt) -> HirStmt {
         let is_const = v.prefix == ast::VarPrefix::Const;
+        let is_weak = v.is_weak;
+        let mut had_decl_err = false;
+
         if is_const && v.init.is_none() {
             self.diagnostics.error(
                 v.span,
                 format!("const variable '{}' must have an initializer", v.name.node),
             );
+            had_decl_err = true;
         } else if !is_const && v.type_ann.is_none() && v.init.is_none() {
             self.diagnostics.error(
                 v.span,
@@ -2822,22 +2992,48 @@ impl HirLowering {
                     v.name.node
                 ),
             );
+            had_decl_err = true;
         }
 
-        let annotated_ty = v.type_ann.as_ref().map(|tr| self.resolve_type(tr));
+        let diag_before_ty = self.diagnostics.diagnostics.len();
+        let mut annotated_ty = v.type_ann.as_ref().map(|tr| self.resolve_type(tr));
+        if self.diagnostics.diagnostics.len() > diag_before_ty {
+            had_decl_err = true;
+        }
         if let (Some(ref tr), Some(TyKind::Void)) = (&v.type_ann, &annotated_ty) {
             self.diagnostics.error(
                 tr.span,
                 format!("variable '{}' cannot have void type", v.name.node),
             );
+            had_decl_err = true;
         }
 
+        if is_weak && !had_decl_err {
+            if let (Some(ref tr), Some(ref decl_ty)) = (&v.type_ann, &annotated_ty) {
+                if let Err(err) = self.is_valid_weak_target_ty(decl_ty) {
+                    let err_span = if tr.span.start > 0 || tr.span.end > 0 {
+                        tr.span
+                    } else {
+                        v.span
+                    };
+                    if let Some(recovered) =
+                        self.emit_weak_target_diagnostic(err, &v.name.node, false, err_span)
+                    {
+                        annotated_ty = Some(recovered);
+                    }
+                    had_decl_err = true;
+                }
+            }
+        }
+
+        let diag_before_init = self.diagnostics.diagnostics.len();
         let lowered_init = v
             .init
             .as_ref()
             .map(|e| self.lower_expr_allow_await_with_expected(e, annotated_ty.as_ref()));
+        let had_init_err = self.diagnostics.diagnostics.len() > diag_before_init;
 
-        let (ty, init) = match (annotated_ty, lowered_init) {
+        let (mut ty, mut init) = match (annotated_ty, lowered_init) {
             (Some(decl_ty), Some(init_expr)) => {
                 let coerced = match self.coerce_expr_to(init_expr.clone(), &decl_ty) {
                     Some(c) => c,
@@ -2872,6 +3068,7 @@ impl HirLowering {
                             v.name.node
                         ),
                     );
+                    had_decl_err = true;
                     (TyKind::Any, init_expr)
                 } else if inferred == TyKind::Void {
                     if let Some(ref init_ast) = v.init {
@@ -2883,7 +3080,14 @@ impl HirLowering {
                             ),
                         );
                     }
+                    had_decl_err = true;
                     (TyKind::Any, HirExpr::NoneLit)
+                } else if is_weak {
+                    let promoted = self.adjust_inferred_weak_ty(inferred, true);
+                    let coerced = self
+                        .coerce_expr_to(init_expr.clone(), &promoted)
+                        .unwrap_or(init_expr);
+                    (promoted, coerced)
                 } else {
                     (inferred, init_expr)
                 }
@@ -2891,19 +3095,39 @@ impl HirLowering {
             (None, None) => (TyKind::Any, HirExpr::NoneLit),
         };
 
+        if is_weak && v.type_ann.is_none() && !had_decl_err && !had_init_err {
+            if let Err(err) = self.is_valid_weak_target_ty(&ty) {
+                if let Some(recovered) =
+                    self.emit_weak_target_diagnostic(err, &v.name.node, false, v.span)
+                {
+                    ty = recovered;
+                    init = self.coerce_expr_to(init.clone(), &ty).unwrap_or(init);
+                }
+            }
+        }
+
         let (closure_param_tys, closure_ret_ty) = self.infer_expr_closure_sig(&init);
         self.define_var_full(
             &v.name.node,
             ty.clone(),
             is_const,
+            is_weak,
             closure_param_tys,
             closure_ret_ty,
         );
 
-        HirStmt::Let {
-            name: v.name.node.clone(),
-            ty,
-            init,
+        if is_weak {
+            HirStmt::LetWeak {
+                name: v.name.node.clone(),
+                ty,
+                init,
+            }
+        } else {
+            HirStmt::Let {
+                name: v.name.node.clone(),
+                ty,
+                init,
+            }
         }
     }
 
@@ -2923,7 +3147,7 @@ impl HirLowering {
         format!("__{}_{}", prefix, id)
     }
 
-    fn is_innermost_local(&self, name: &str) -> bool {
+    pub(super) fn is_innermost_local(&self, name: &str) -> bool {
         let floor = self.closure_scope_floor.min(self.scopes.len());
         self.scopes[floor..]
             .iter()
@@ -2944,7 +3168,10 @@ impl HirLowering {
             return match &a.target.node {
                 ast::ExprKind::Ident(name) => {
                     if let Some((pos, cap_ty)) = self.find_capture(name) {
-                        if let Some(declared) = self.lookup_declared_var(name) {
+                        if let Some(declared) = self
+                            .lookup_outer_var_info(name)
+                            .or_else(|| self.lookup_declared_var(name))
+                        {
                             if declared.is_const {
                                 self.diagnostics.error(
                                     a.span,
@@ -2954,6 +3181,7 @@ impl HirLowering {
                         }
                         let raw_val =
                             self.lower_expr_allow_await_with_expected(&a.value, Some(&cap_ty));
+                        let raw_ty = raw_val.ty();
                         let value = match self.coerce_expr_to(raw_val.clone(), &cap_ty) {
                             Some(v) => v,
                             None => {
@@ -2963,12 +3191,17 @@ impl HirLowering {
                                         "type mismatch in assignment to '{}': expected '{}', found '{}'",
                                         name,
                                         cap_ty,
-                                        raw_val.ty()
+                                        raw_ty
                                     ),
                                 );
                                 raw_val
                             }
                         };
+                        if self.current_weak_captures.contains(name) || raw_ty.is_nullable() {
+                            self.narrowed_non_null.remove(name);
+                        } else if cap_ty.is_nullable() {
+                            self.narrowed_non_null.insert(name.clone());
+                        }
                         let (rhs_param_tys, rhs_ret_ty) = self.infer_expr_closure_sig(&value);
                         self.intersect_var_closure_sig(name, rhs_param_tys, rhs_ret_ty);
                         return vec![HirStmt::CaptureSet {
@@ -3019,7 +3252,7 @@ impl HirLowering {
                         }
                     };
 
-                    if raw_ty.is_nullable() {
+                    if declared.is_weak || raw_ty.is_nullable() {
                         self.narrowed_non_null.remove(name);
                     } else if declared.ty.is_nullable() {
                         self.narrowed_non_null.insert(name.clone());
@@ -3172,7 +3405,10 @@ impl HirLowering {
         match &a.target.node {
             ast::ExprKind::Ident(name) => {
                 if let Some((pos, cap_ty)) = self.find_capture(name) {
-                    if let Some(declared) = self.lookup_declared_var(name) {
+                    if let Some(declared) = self
+                        .lookup_outer_var_info(name)
+                        .or_else(|| self.lookup_declared_var(name))
+                    {
                         if declared.is_const {
                             self.diagnostics.error(
                                 a.span,
@@ -3180,12 +3416,21 @@ impl HirLowering {
                             );
                         }
                     }
-                    let current = HirExpr::CaptureGet {
+                    let cap_get = HirExpr::CaptureGet {
                         idx: pos,
                         ty: cap_ty.clone(),
                     };
+                    let current = if cap_ty.is_nullable() && self.narrowed_non_null.contains(name) {
+                        HirExpr::BitCast {
+                            expr: Box::new(cap_get),
+                            ty: cap_ty.non_null().clone(),
+                        }
+                    } else {
+                        cap_get
+                    };
                     let rhs = self.lower_expr(&a.value);
                     let combined = self.make_checked_binary_hir(bin_op, current, rhs, a.span);
+                    let comb_ty = combined.ty();
                     let value = match self.coerce_expr_to(combined.clone(), &cap_ty) {
                         Some(v) => v,
                         None => {
@@ -3193,7 +3438,7 @@ impl HirLowering {
                                 a.span,
                                 format!(
                                     "compound assignment result '{}' cannot be assigned to '{}' of type '{}'",
-                                    combined.ty(),
+                                    comb_ty,
                                     name,
                                     cap_ty
                                 ),
@@ -3201,6 +3446,11 @@ impl HirLowering {
                             combined
                         }
                     };
+                    if self.current_weak_captures.contains(name) || comb_ty.is_nullable() {
+                        self.narrowed_non_null.remove(name);
+                    } else if cap_ty.is_nullable() {
+                        self.narrowed_non_null.insert(name.clone());
+                    }
                     self.intersect_var_closure_sig(name, None, None);
                     return vec![HirStmt::CaptureSet {
                         idx: pos,
@@ -3254,7 +3504,7 @@ impl HirLowering {
                     }
                 };
 
-                if comb_ty.is_nullable() {
+                if declared.is_weak || comb_ty.is_nullable() {
                     self.narrowed_non_null.remove(name);
                 } else if declared.ty.is_nullable() {
                     self.narrowed_non_null.insert(name.clone());
@@ -3650,7 +3900,23 @@ impl HirLowering {
             | (ast::ExprKind::NoneLiteral, ast::ExprKind::Ident(name)) => name,
             _ => return None,
         };
+        if let Some((_, cap_ty)) = self.find_capture(candidate) {
+            if self.current_weak_captures.contains(candidate) {
+                return None;
+            }
+            return if matches!(cap_ty, TyKind::Nullable(_)) {
+                Some(candidate.clone())
+            } else {
+                None
+            };
+        }
+        if !self.is_innermost_local(candidate) && self.current_weak_captures.contains(candidate) {
+            return None;
+        }
         if let Some(declared) = self.lookup_declared_var(candidate) {
+            if declared.is_weak {
+                return None;
+            }
             return if matches!(declared.ty, TyKind::Nullable(_)) {
                 Some(candidate.clone())
             } else {
@@ -4115,7 +4381,17 @@ impl HirLowering {
             }
             ast::ExprKind::Ident(name) => {
                 if let Some((pos, ty)) = self.find_capture(name) {
-                    return HirExpr::CaptureGet { idx: pos, ty };
+                    let cap_get = HirExpr::CaptureGet {
+                        idx: pos,
+                        ty: ty.clone(),
+                    };
+                    if ty.is_nullable() && self.narrowed_non_null.contains(name) {
+                        return HirExpr::BitCast {
+                            expr: Box::new(cap_get),
+                            ty: ty.non_null().clone(),
+                        };
+                    }
+                    return cap_get;
                 }
                 if let Some(ty) = self.lookup_var(name) {
                     return HirExpr::Var {
@@ -4318,24 +4594,29 @@ impl HirLowering {
         ) && matches!(Self::unwrap_grouped(other_side).node, ast::ExprKind::NoneLiteral)
         {
             if let ast::ExprKind::Ident(ref name) = Self::unwrap_grouped(side).node {
-                if self.find_capture(name).is_none() {
-                    if let Some(declared) = self.lookup_declared_var(name) {
-                        if declared.ty.is_nullable() {
-                            return HirExpr::Var {
-                                name: name.clone(),
-                                ty: declared.ty,
+                if let Some((pos, cap_ty)) = self.find_capture(name) {
+                    if cap_ty.is_nullable() {
+                        return HirExpr::CaptureGet {
+                            idx: pos,
+                            ty: cap_ty,
+                        };
+                    }
+                } else if let Some(declared) = self.lookup_declared_var(name) {
+                    if declared.ty.is_nullable() {
+                        return HirExpr::Var {
+                            name: name.clone(),
+                            ty: declared.ty,
+                        };
+                    }
+                } else if let Some(info) = self.lookup_visible_module_const(name).cloned() {
+                    if info.ty.is_nullable() {
+                        if let Some(ref val) = info.value {
+                            return Self::materialize_tier1_const(val, &info.ty);
+                        } else if let Some(slot_key) = info.slot_key {
+                            return HirExpr::ModuleConstGet {
+                                slot_key,
+                                ty: info.ty,
                             };
-                        }
-                    } else if let Some(info) = self.lookup_visible_module_const(name).cloned() {
-                        if info.ty.is_nullable() {
-                            if let Some(ref val) = info.value {
-                                return Self::materialize_tier1_const(val, &info.ty);
-                            } else if let Some(slot_key) = info.slot_key {
-                                return HirExpr::ModuleConstGet {
-                                    slot_key,
-                                    ty: info.ty,
-                                };
-                            }
                         }
                     }
                 }
@@ -5662,13 +5943,8 @@ impl HirLowering {
             for a in args {
                 let _ = self.lower_expr(&a.value);
             }
-            self.diagnostics.error(
-                call_span,
-                format!(
-                    "cannot access member '{}' on nullable type '{}'; check '!= none' or cast first",
-                    method, obj_ty
-                ),
-            );
+            let msg = self.format_nullable_member_access_error(&obj, method, &obj_ty);
+            self.diagnostics.error(call_span, msg);
             return Self::poison_expr();
         }
 
@@ -6052,6 +6328,11 @@ impl HirLowering {
                 .get(idx)
                 .and_then(|d| d.as_ref())
                 .is_some()
+            || (!info.is_structure
+                && info
+                    .fields
+                    .get(idx)
+                    .map_or(false, |(fname, _, _)| info.weak_fields.contains(fname)))
     }
 
     fn lower_struct_literal(
@@ -6438,6 +6719,51 @@ impl HirLowering {
         expr.ty().class_name().map(|s| s.to_string())
     }
 
+    fn weak_binding_name_of_hir_expr(&self, expr: &HirExpr) -> Option<String> {
+        match expr {
+            HirExpr::Var { name, .. } => {
+                if self.lookup_declared_var(name).map_or(false, |d| d.is_weak) {
+                    Some(name.clone())
+                } else {
+                    None
+                }
+            }
+            HirExpr::CaptureGet { idx, .. } => {
+                let cap_name = self
+                    .current_captures
+                    .as_ref()
+                    .and_then(|caps| caps.get(*idx))
+                    .map(|(n, _)| n.as_str())?;
+                if self.current_weak_captures.contains(cap_name) {
+                    Some(cap_name.to_string())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn format_nullable_member_access_error(
+        &self,
+        receiver: &HirExpr,
+        member_name: &str,
+        obj_ty: &TyKind,
+    ) -> String {
+        if let Some(weak_name) = self.weak_binding_name_of_hir_expr(receiver) {
+            let strong_var = if weak_name == "p" { "strong" } else { "p" };
+            format!(
+                "cannot access member '{}' on nullable type '{}' (weak reference '{}'); upgrade it into a strong local binding first (e.g. 'let {} = {}') before checking '!= none'",
+                member_name, obj_ty, weak_name, strong_var, weak_name
+            )
+        } else {
+            format!(
+                "cannot access member '{}' on nullable type '{}'; check '!= none' or cast first",
+                member_name, obj_ty
+            )
+        }
+    }
+
     fn resolve_field(
         &mut self,
         obj_expr: &HirExpr,
@@ -6446,13 +6772,8 @@ impl HirLowering {
     ) -> Option<(usize, TyKind)> {
         let obj_ty = obj_expr.ty();
         if matches!(obj_ty, TyKind::Nullable(_)) {
-            self.diagnostics.error(
-                access_span,
-                format!(
-                    "cannot access member '{}' on nullable type '{}'; check '!= none' or cast first",
-                    field.node, obj_ty
-                ),
-            );
+            let msg = self.format_nullable_member_access_error(obj_expr, &field.node, &obj_ty);
+            self.diagnostics.error(access_span, msg);
             return None;
         }
 
@@ -6501,7 +6822,7 @@ impl HirLowering {
         target_span: Span,
         assign_span: Span,
     ) -> Option<(usize, TyKind)> {
-        let resolved = self.resolve_field(obj_expr, field, target_span)?;
+        let resolved = self.resolve_field(place_expr, field, target_span)?;
         let mut emitted_const_field_err = false;
         if let Some(cls_name) = Self::object_class_name(obj_expr) {
             if let Some(info) = self.classes.get(&cls_name) {
@@ -6987,7 +7308,9 @@ impl HirLowering {
                     || self.hir_expr_mutates_self(object, owner_struct)
                     || self.hir_expr_mutates_self(value, owner_struct)
             }
-            HirStmt::Let { init, .. } => self.hir_expr_mutates_self(init, owner_struct),
+            HirStmt::Let { init, .. } | HirStmt::LetWeak { init, .. } => {
+                self.hir_expr_mutates_self(init, owner_struct)
+            }
             HirStmt::Assign { value, .. } => self.hir_expr_mutates_self(value, owner_struct),
             HirStmt::IndexAssign {
                 object,
@@ -8194,27 +8517,81 @@ impl HirLowering {
     fn resolve_or_infer_field_type(
         &mut self,
         owner_name: &str,
+        is_structure: bool,
         f: &ast::FieldDecl,
         known_fields: &HashMap<String, TyKind>,
         top_level_env: &HashMap<String, TyKind>,
     ) -> TyKind {
+        if is_structure && f.is_weak {
+            self.diagnostics.error(
+                f.span,
+                format!(
+                    "value struct '{}' cannot declare weak field '{}'; use 'class' for reference graphs with weak edges",
+                    owner_name, f.name.node
+                ),
+            );
+            return f
+                .type_ann
+                .as_ref()
+                .and_then(|tr| self.try_resolve_type_quiet(tr))
+                .map(|t| {
+                    if t.is_nullable() {
+                        t
+                    } else {
+                        TyKind::nullable(t)
+                    }
+                })
+                .unwrap_or(TyKind::Any);
+        }
+
         if let Some(ref ty_ref) = f.type_ann {
-            return self.resolve_type(ty_ref);
+            let diag_before = self.diagnostics.diagnostics.len();
+            let mut resolved = self.resolve_type(ty_ref);
+            let had_resolve_err = self.diagnostics.diagnostics.len() > diag_before;
+            if f.is_weak && !had_resolve_err {
+                if let Err(err) = self.is_valid_weak_target_ty(&resolved) {
+                    let err_span = if ty_ref.span.start > 0 || ty_ref.span.end > 0 {
+                        ty_ref.span
+                    } else {
+                        f.span
+                    };
+                    if let Some(recovered) =
+                        self.emit_weak_target_diagnostic(err, &f.name.node, true, err_span)
+                    {
+                        resolved = recovered;
+                    }
+                }
+            }
+            return resolved;
         }
         let Some(ref default_expr) = f.default else {
             self.diagnostics.error(
                 f.span,
                 "field declaration requires a type annotation or default value".to_string(),
             );
-            return TyKind::Int64;
+            return if f.is_weak {
+                TyKind::Any
+            } else {
+                TyKind::Int64
+            };
         };
-        if let Some(ty) = self.infer_ast_expr_ty(
+        if let Some(raw_ty) = self.infer_ast_expr_ty(
             default_expr,
             top_level_env,
             Some(owner_name),
             Some(known_fields),
         ) {
-            if ty != TyKind::Void && ty != TyKind::None {
+            if raw_ty != TyKind::Void && raw_ty != TyKind::None {
+                let mut ty = self.adjust_inferred_weak_ty(raw_ty, f.is_weak);
+                if f.is_weak {
+                    if let Err(err) = self.is_valid_weak_target_ty(&ty) {
+                        if let Some(recovered) =
+                            self.emit_weak_target_diagnostic(err, &f.name.node, true, f.span)
+                        {
+                            ty = recovered;
+                        }
+                    }
+                }
                 return ty;
             }
         }
@@ -8225,7 +8602,11 @@ impl HirLowering {
                 f.name.node, owner_name
             ),
         );
-        TyKind::Int64
+        if f.is_weak {
+            TyKind::Any
+        } else {
+            TyKind::Int64
+        }
     }
 
     fn infer_block_return_ty_pass1(
@@ -8235,7 +8616,8 @@ impl HirLowering {
         owner_class: Option<&str>,
     ) -> Option<TyKind> {
         let mut out = Vec::new();
-        self.collect_block_return_tys_pass1(block, env, owner_class, &mut out);
+        let mut weak_vars = HashSet::new();
+        self.collect_block_return_tys_pass1(block, env, &mut weak_vars, owner_class, &mut out);
         Self::unify_return_types(&out)
     }
 
@@ -8243,6 +8625,7 @@ impl HirLowering {
         &mut self,
         block: &ast::Block,
         env: &mut HashMap<String, TyKind>,
+        weak_vars: &mut HashSet<String>,
         owner_class: Option<&str>,
         out: &mut Vec<TyKind>,
     ) {
@@ -8253,9 +8636,15 @@ impl HirLowering {
                         Some(self.resolve_type(tr))
                     } else if let Some(ref init) = v.init {
                         self.infer_ast_expr_ty(init, env, owner_class, None)
+                            .map(|t| self.adjust_inferred_weak_ty(t, v.is_weak))
                     } else {
                         None
                     };
+                    if v.is_weak {
+                        weak_vars.insert(v.name.node.clone());
+                    } else {
+                        weak_vars.remove(&v.name.node);
+                    }
                     if let Some(ty) = ty {
                         env.insert(v.name.node.clone(), ty);
                     }
@@ -8268,14 +8657,21 @@ impl HirLowering {
                     }
                 }
                 ast::Stmt::If(i) => {
-                    let guard = Self::extract_null_guard_env(&i.condition, env);
+                    let guard = Self::extract_null_guard_env(&i.condition, env, weak_vars);
                     let mut then_env = env.clone();
+                    let mut then_weak = weak_vars.clone();
                     for name in &guard.when_true_non_null {
                         if let Some(t) = then_env.get(name).cloned() {
                             then_env.insert(name.clone(), t.non_null().clone());
                         }
                     }
-                    self.collect_block_return_tys_pass1(&i.body, &mut then_env, owner_class, out);
+                    self.collect_block_return_tys_pass1(
+                        &i.body,
+                        &mut then_env,
+                        &mut then_weak,
+                        owner_class,
+                        out,
+                    );
 
                     let mut false_env = env.clone();
                     for name in &guard.when_false_non_null {
@@ -8285,24 +8681,41 @@ impl HirLowering {
                     }
                     for elif in &i.elif_clauses {
                         let mut elif_env = false_env.clone();
+                        let mut elif_weak = weak_vars.clone();
                         self.collect_block_return_tys_pass1(
                             &elif.body,
                             &mut elif_env,
+                            &mut elif_weak,
                             owner_class,
                             out,
                         );
                     }
                     if let Some(ref eb) = i.else_body {
                         let mut else_env = false_env.clone();
-                        self.collect_block_return_tys_pass1(eb, &mut else_env, owner_class, out);
+                        let mut else_weak = weak_vars.clone();
+                        self.collect_block_return_tys_pass1(
+                            eb,
+                            &mut else_env,
+                            &mut else_weak,
+                            owner_class,
+                            out,
+                        );
                     }
                 }
                 ast::Stmt::While(w) => {
                     let mut inner_env = env.clone();
-                    self.collect_block_return_tys_pass1(&w.body, &mut inner_env, owner_class, out);
+                    let mut inner_weak = weak_vars.clone();
+                    self.collect_block_return_tys_pass1(
+                        &w.body,
+                        &mut inner_env,
+                        &mut inner_weak,
+                        owner_class,
+                        out,
+                    );
                 }
                 ast::Stmt::For(f) => {
                     let mut inner_env = env.clone();
+                    let mut inner_weak = weak_vars.clone();
                     let iter_ty = self.infer_ast_expr_ty(&f.iterable, env, owner_class, None);
                     let var_ty = match iter_ty {
                         Some(TyKind::List(elem)) => *elem,
@@ -8310,31 +8723,62 @@ impl HirLowering {
                         Some(TyKind::String) => TyKind::String,
                         _ => TyKind::Int64,
                     };
+                    inner_weak.remove(&f.var.node);
                     inner_env.insert(f.var.node.clone(), var_ty);
-                    self.collect_block_return_tys_pass1(&f.body, &mut inner_env, owner_class, out);
+                    self.collect_block_return_tys_pass1(
+                        &f.body,
+                        &mut inner_env,
+                        &mut inner_weak,
+                        owner_class,
+                        out,
+                    );
                 }
                 ast::Stmt::Block(b) => {
                     let mut inner_env = env.clone();
-                    self.collect_block_return_tys_pass1(b, &mut inner_env, owner_class, out);
+                    let mut inner_weak = weak_vars.clone();
+                    self.collect_block_return_tys_pass1(
+                        b,
+                        &mut inner_env,
+                        &mut inner_weak,
+                        owner_class,
+                        out,
+                    );
                 }
                 ast::Stmt::Try(t) => {
                     let mut inner_env = env.clone();
-                    self.collect_block_return_tys_pass1(&t.body, &mut inner_env, owner_class, out);
+                    let mut inner_weak = weak_vars.clone();
+                    self.collect_block_return_tys_pass1(
+                        &t.body,
+                        &mut inner_env,
+                        &mut inner_weak,
+                        owner_class,
+                        out,
+                    );
                     for clause in &t.except_clauses {
                         let mut exc_env = env.clone();
+                        let mut exc_weak = weak_vars.clone();
                         if let Some(ref name) = clause.name {
+                            exc_weak.remove(&name.node);
                             exc_env.insert(name.node.clone(), TyKind::String);
                         }
                         self.collect_block_return_tys_pass1(
                             &clause.body,
                             &mut exc_env,
+                            &mut exc_weak,
                             owner_class,
                             out,
                         );
                     }
                     if let Some(ref fin) = t.finally {
                         let mut fin_env = env.clone();
-                        self.collect_block_return_tys_pass1(fin, &mut fin_env, owner_class, out);
+                        let mut fin_weak = weak_vars.clone();
+                        self.collect_block_return_tys_pass1(
+                            fin,
+                            &mut fin_env,
+                            &mut fin_weak,
+                            owner_class,
+                            out,
+                        );
                     }
                 }
                 _ => {}
@@ -8342,7 +8786,11 @@ impl HirLowering {
         }
     }
 
-    fn extract_null_guard_env(cond: &ast::Expr, env: &HashMap<String, TyKind>) -> NullGuard {
+    fn extract_null_guard_env(
+        cond: &ast::Expr,
+        env: &HashMap<String, TyKind>,
+        weak_vars: &HashSet<String>,
+    ) -> NullGuard {
         let unwrapped = Self::unwrap_grouped(cond);
         let mut guard = NullGuard::default();
         if let ast::ExprKind::BinaryOp { op, left, right } = &unwrapped.node {
@@ -8351,7 +8799,7 @@ impl HirLowering {
             if let (ast::ExprKind::Ident(name), ast::ExprKind::NoneLiteral)
             | (ast::ExprKind::NoneLiteral, ast::ExprKind::Ident(name)) = (&l.node, &r.node)
             {
-                if env.get(name).map_or(false, |t| t.is_nullable()) {
+                if !weak_vars.contains(name) && env.get(name).map_or(false, |t| t.is_nullable()) {
                     match op {
                         ast::BinaryOp::Ne => {
                             guard.when_true_non_null.insert(name.clone());

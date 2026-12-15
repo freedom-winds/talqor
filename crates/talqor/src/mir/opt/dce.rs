@@ -1091,4 +1091,136 @@ mod tests {
             .collect();
         assert_eq!(kept_dsts, vec![4, 5, 6, 7, 8]);
     }
+
+    #[test]
+    fn dce_preserves_unused_gc_collect_statement_and_weak_runtime_helpers() {
+        let locals = vec![
+            MirLocal {
+                id: 0,
+                name: "obj".to_string(),
+                ty: TyKind::Object,
+            },
+            MirLocal {
+                id: 1,
+                name: "_gc_count_unused".to_string(),
+                ty: TyKind::Int64,
+            },
+            MirLocal {
+                id: 2,
+                name: "weak_cb".to_string(),
+                ty: TyKind::Int64,
+            },
+            MirLocal {
+                id: 3,
+                name: "_upgraded_unused".to_string(),
+                ty: TyKind::Object,
+            },
+            MirLocal {
+                id: 4,
+                name: "_field_upgraded_unused".to_string(),
+                ty: TyKind::Object,
+            },
+            MirLocal {
+                id: 5,
+                name: "_void_sink".to_string(),
+                ty: TyKind::Int64,
+            },
+        ];
+        let mut module = single_block_module(
+            vec![
+                MirStmt::Assign(
+                    0,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_obj_new".to_string(),
+                        args: vec![MirOperand::ConstInt(1), MirOperand::ConstInt(1)],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Object,
+                    },
+                ),
+                MirStmt::Assign(
+                    2,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_weak_downgrade".to_string(),
+                        args: vec![MirOperand::Local(0)],
+                        arg_types: vec![TyKind::Object],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+                MirStmt::Assign(
+                    3,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_weak_load".to_string(),
+                        args: vec![MirOperand::Local(2)],
+                        arg_types: vec![TyKind::Int64],
+                        ret_ty: TyKind::Object,
+                    },
+                ),
+                MirStmt::Assign(
+                    5,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_obj_store_weak".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(24),
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(0),
+                        ],
+                        arg_types: vec![
+                            TyKind::Object,
+                            TyKind::Int64,
+                            TyKind::Object,
+                            TyKind::Int64,
+                        ],
+                        ret_ty: TyKind::Void,
+                    },
+                ),
+                MirStmt::Assign(
+                    4,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_obj_load_weak".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(24),
+                            MirOperand::ConstInt(0),
+                        ],
+                        arg_types: vec![TyKind::Object, TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Object,
+                    },
+                ),
+                MirStmt::Assign(
+                    1,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_gc_collect".to_string(),
+                        args: vec![],
+                        arg_types: vec![],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+            ],
+            locals,
+        );
+
+        let result = DeadAssignElimPass.run(&mut module, &mut PassContext::new(OptLevel::O2));
+        assert!(!result.changed);
+        assert_eq!(module.functions[0].blocks[0].stmts.len(), 6);
+
+        optimize_module(&mut module, OptimizeOptions::new(OptLevel::O2))
+            .expect("O2 optimization with weak and gc_collect calls should succeed");
+        let callees: Vec<&str> = module.functions[0].blocks[0]
+            .stmts
+            .iter()
+            .filter_map(|MirStmt::Assign(_, rv)| match rv {
+                MirRValue::RuntimeCall { func, .. } => Some(func.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            callees.contains(&"talqor_gc_collect"),
+            "talqor_gc_collect() statement must never be eliminated by DCE: {callees:?}"
+        );
+        assert!(callees.contains(&"talqor_weak_downgrade"));
+        assert!(callees.contains(&"talqor_weak_load"));
+        assert!(callees.contains(&"talqor_obj_store_weak"));
+        assert!(callees.contains(&"talqor_obj_load_weak"));
+    }
 }

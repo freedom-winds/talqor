@@ -13,6 +13,7 @@
   "const"
   "global"
   "local"
+  "weak"
   "if"
   "elif"
   "else"
@@ -56,6 +57,9 @@
 
 (char_literal) @string
 (string_literal) @string
+
+(field_declaration "private" @keyword)
+(method_declaration "private" @keyword)
 
 (annotation name: (identifier) @attribute)
 (true_literal) @constant.builtin

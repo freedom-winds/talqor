@@ -539,4 +539,29 @@ export SOLAR_MASS, PI
             "## Globals\n\n- `export const PI = 3.14`\n- `export const TAU: float = 2.0 * PI`\n- `const SOLAR_MASS = 4.0 * PI * PI`\n"
         ));
     }
+
+    #[test]
+    fn documents_weak_class_fields_with_canonical_signatures() {
+        let source = "\
+class TreeNode {
+    id: int = 0
+    weak parent: TreeNode?
+    let weak prev: TreeNode? = none
+    const weak root: TreeNode? = none
+}
+";
+        let (program, diag) = parser::parse(source);
+        assert!(
+            !diag.has_errors(),
+            "unexpected parse errors: {}",
+            diag.format(source, "<weak-doc>")
+        );
+
+        let markdown = render_module_doc(Path::new("tree.tq"), &program);
+        assert!(markdown.contains("### `TreeNode`"));
+        assert!(markdown.contains("- `let id: int = 0`\n"));
+        assert!(markdown.contains("- `weak parent: TreeNode?`\n"));
+        assert!(markdown.contains("- `weak prev: TreeNode? = none`\n"));
+        assert!(markdown.contains("- `const weak root: TreeNode? = none`\n"));
+    }
 }

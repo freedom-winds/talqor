@@ -23,6 +23,7 @@ const fnHead = () => choice('fn', seq('def', 'func'));
 const iterHead = () => choice('iter', seq('def', 'iter'));
 const classHead = () => choice('class', seq('def', 'class'));
 const structHead = () => choice('struct', seq('def', 'structure'));
+const ident = ($) => choice($.identifier, alias('private', $.identifier));
 
 const conditionHeader = ($) => choice(
   $._parenthesized_condition,
@@ -98,17 +99,17 @@ module.exports = grammar({
 
     identifier: (_) => /[A-Za-z_][A-Za-z0-9_]*/,
 
-    module_path: ($) => seq($.identifier, repeat(seq('.', $.identifier))),
+    module_path: ($) => seq(ident($), repeat(seq('.', ident($)))),
     qualified_name: ($) => seq(
-      choice($.identifier, alias('vector', $.identifier)),
-      repeat(seq('.', choice($.identifier, alias('vector', $.identifier), alias('none', $.identifier)))),
+      choice(ident($), alias('vector', $.identifier)),
+      repeat(seq('.', choice(ident($), alias('vector', $.identifier), alias('none', $.identifier)))),
     ),
 
     import_declaration: ($) => choice(
       seq(
         'import',
         field('module', $.module_path),
-        optional(seq('as', field('alias', $.identifier))),
+        optional(seq('as', field('alias', ident($)))),
         optional(';'),
       ),
       seq(
@@ -116,15 +117,15 @@ module.exports = grammar({
         field('module', $.module_path),
         field('mode', optional(choice('strict', 'loose'))),
         'import',
-        field('items', choice('*', commaSep($.identifier))),
-        optional(seq('as', field('alias', $.identifier))),
+        field('items', choice('*', commaSep(ident($)))),
+        optional(seq('as', field('alias', ident($)))),
         optional(';'),
       ),
     ),
 
     export_declaration: ($) => seq(
       'export',
-      field('items', commaSep($.identifier)),
+      field('items', commaSep(ident($))),
       optional(';'),
     ),
 
@@ -132,7 +133,7 @@ module.exports = grammar({
       'extern',
       field('abi', $.string_literal),
       fnHead(),
-      field('name', $.identifier),
+      field('name', ident($)),
       field('parameters', $.parameter_list),
       optional(seq('->', field('return_type', $.type_reference))),
       optional(';'),
@@ -141,15 +142,19 @@ module.exports = grammar({
     exported_variable_declaration: ($) => seq(
       'export',
       field('kind', 'const'),
-      field('name', $.identifier),
+      field('name', ident($)),
       optional(seq(':', field('type', $.type_reference))),
       optional(seq('=', field('value', $.expression))),
       optional(';'),
     ),
 
     variable_declaration: ($) => seq(
-      field('kind', choice('let', 'const', 'global', 'local')),
-      field('name', $.identifier),
+      choice(
+        seq(field('kind', choice('let', 'const')), optional('weak')),
+        field('kind', 'weak'),
+        field('kind', choice('global', 'local')),
+      ),
+      field('name', ident($)),
       optional(seq(':', field('type', $.type_reference))),
       optional(seq('=', field('value', $.expression))),
       optional(';'),
@@ -159,7 +164,7 @@ module.exports = grammar({
       repeat($.annotation),
       optional('async'),
       fnHead(),
-      field('name', $.identifier),
+      field('name', ident($)),
       field('parameters', $.parameter_list),
       optional(seq('->', field('return_type', $.type_reference))),
       field('body', $.block),
@@ -168,7 +173,7 @@ module.exports = grammar({
     iterator_declaration: ($) => seq(
       repeat($.annotation),
       iterHead(),
-      field('name', $.identifier),
+      field('name', ident($)),
       field('parameters', $.parameter_list),
       optional(seq('->', field('return_type', $.type_reference))),
       field('body', $.block),
@@ -177,21 +182,21 @@ module.exports = grammar({
     class_declaration: ($) => seq(
       repeat($.annotation),
       classHead(),
-      field('name', $.identifier),
+      field('name', ident($)),
       field('body', $.class_body),
     ),
 
     structure_declaration: ($) => seq(
       repeat($.annotation),
       structHead(),
-      field('name', $.identifier),
+      field('name', ident($)),
       field('body', $.structure_body),
     ),
 
     enum_declaration: ($) => seq(
       repeat($.annotation),
       'enum',
-      field('name', $.identifier),
+      field('name', ident($)),
       field('body', $.enum_body),
     ),
 
@@ -214,16 +219,17 @@ module.exports = grammar({
     ),
 
     enum_variant: ($) => seq(
-      field('name', $.identifier),
+      field('name', ident($)),
       optional(seq('(', commaSep1(field('payload', $.type_reference)), ')')),
       optional(seq('=', field('value', $.expression))),
     ),
 
     method_declaration: ($) => seq(
       repeat($.annotation),
+      optional('private'),
       optional('async'),
       fnHead(),
-      field('name', $.identifier),
+      field('name', ident($)),
       field('parameters', $.parameter_list),
       optional(seq('->', field('return_type', $.type_reference))),
       field('body', $.block),
@@ -231,8 +237,10 @@ module.exports = grammar({
 
     field_declaration: ($) => seq(
       repeat($.annotation),
+      optional('private'),
       optional(field('kind', choice('let', 'const'))),
-      field('name', $.identifier),
+      optional('weak'),
+      field('name', ident($)),
       choice(
         seq(
           ':',
@@ -247,7 +255,10 @@ module.exports = grammar({
       optional(choice(',', ';')),
     ),
 
-    annotation: ($) => seq('@', field('name', $.identifier)),
+    annotation: ($) => seq(
+      '@',
+      field('name', ident($)),
+    ),
 
     parameter_list: ($) => seq(
       '(',
@@ -257,7 +268,7 @@ module.exports = grammar({
 
     parameter: ($) => seq(
       optional('...'),
-      field('name', $.identifier),
+      field('name', ident($)),
       ':',
       field('type', $.type_reference),
       optional(seq('=', field('default', $.expression))),
@@ -315,7 +326,7 @@ module.exports = grammar({
 
     for_statement: ($) => seq(
       'for',
-      field('variable', $.identifier),
+      field('variable', ident($)),
       'in',
       field('iterable', $.expression),
       optional('run'),
@@ -341,7 +352,7 @@ module.exports = grammar({
       'except',
       '(',
       field('type', $.type_reference),
-      optional(field('name', $.identifier)),
+      optional(field('name', ident($))),
       ')',
       field('body', $.block),
     ),
@@ -356,7 +367,7 @@ module.exports = grammar({
     yield_statement: ($) => seq('yield', field('value', $.expression), optional(';')),
 
     assignment_statement: ($) => seq(
-      field('target', choice($.identifier, $.member_expression, $.subscript_expression)),
+      field('target', choice(ident($), $.member_expression, $.subscript_expression)),
       choice('=', '+=', '-=', '*=', '/=', '%=', '<<=', '>>='),
       field('value', $.expression),
       optional(';'),
@@ -384,7 +395,7 @@ module.exports = grammar({
       $.parenthesized_expression,
       $.literal,
       $.self_expression,
-      $.identifier,
+      ident($),
     ),
 
     anonymous_function: ($) => seq(
@@ -404,7 +415,7 @@ module.exports = grammar({
     ),
 
     arrow_parameter: ($) => seq(
-      field('name', $.identifier),
+      field('name', ident($)),
       optional(seq(':', field('type', $.type_reference))),
     ),
 
@@ -461,7 +472,7 @@ module.exports = grammar({
     ),
 
     struct_literal: ($) => prec.dynamic(1, seq(
-      field('type', $.identifier),
+      field('type', ident($)),
       field('body', $.struct_body),
     )),
 
@@ -472,7 +483,7 @@ module.exports = grammar({
     ),
 
     struct_field: ($) => seq(
-      field('name', $.identifier),
+      field('name', ident($)),
       ':',
       field('value', $.expression),
     ),
@@ -481,7 +492,7 @@ module.exports = grammar({
 
     argument: ($) => choice(
       seq(
-        field('name', $.identifier),
+        field('name', ident($)),
         '=',
         field('value', $.expression),
       ),
@@ -516,7 +527,7 @@ module.exports = grammar({
     member_expression: ($) => prec.left(PREC.call, seq(
       field('object', $.expression),
       '.',
-      field('property', $.identifier),
+      field('property', ident($)),
     )),
 
     unary_expression: ($) => prec.right(PREC.unary, seq(

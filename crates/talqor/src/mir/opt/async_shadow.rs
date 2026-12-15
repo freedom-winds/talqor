@@ -498,19 +498,19 @@ fn build_linear_await_shadow(
                             let MirOperand::Local(ptr_local) = value else {
                                 return None;
                             };
+                            let slot_ty = task_result_type_from_tag(ptr_tag?)?;
+                            if !locals
+                                .get(ptr_local as usize)
+                                .is_some_and(|local| same_pointer_rep(&local.ty, &slot_ty))
+                            {
+                                return None;
+                            }
                             if moved_locals.contains(&ptr_local) {
                                 // Copy propagation + DCE before shadow lowering can fold
                                 // `named = Use(_t_alloc); task_set_local_ptr(slot, named)`
                                 // directly into `task_set_local_ptr(slot, _t_alloc)`.
                                 // Materialize the move into the slot's canonical owning
                                 // shadow local so 1-to-1 ARC ownership is preserved.
-                                let slot_ty = task_result_type_from_tag(ptr_tag?)?;
-                                if !locals
-                                    .get(ptr_local as usize)
-                                    .is_some_and(|local| same_pointer_rep(&local.ty, &slot_ty))
-                                {
-                                    return None;
-                                }
                                 let ptr_local_ty = locals[ptr_local as usize].ty.clone();
                                 let owner = if let Some(&existing) = owned_ptr_slots.get(&key) {
                                     if !locals

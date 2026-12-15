@@ -385,6 +385,10 @@ fn is_shape_barrier_runtime_call(func: &str) -> bool {
         || func.starts_with("talqor_module_const_")
         || func.starts_with("talqor_set_any_")
         || func.starts_with("talqor_take_any_")
+        || func.starts_with("talqor_weak_")
+        || func == "talqor_obj_load_weak"
+        || func == "talqor_obj_store_weak"
+        || func == "talqor_gc_collect"
         || func == "talqor_append"
         || func == "talqor_len"
     {
@@ -974,5 +978,190 @@ mod tests {
             shapes.local_shapes.get(&3),
             Some(&RuntimeShape::ShortLivedObject)
         );
+    }
+
+    #[test]
+    fn weak_reference_and_gc_collect_calls_do_not_invalidate_known_shapes() {
+        let func = MirFunction {
+            name: "weak_and_gc_shapes".to_string(),
+            sig: MirFuncSig {
+                params: vec![],
+                return_ty: TyKind::Void,
+            },
+            locals: vec![
+                MirLocal {
+                    id: 0,
+                    name: "obj".to_string(),
+                    ty: TyKind::Class("Node".to_string()),
+                },
+                MirLocal {
+                    id: 1,
+                    name: "w".to_string(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 2,
+                    name: "loaded".to_string(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 3,
+                    name: "sink".to_string(),
+                    ty: TyKind::Int64,
+                },
+            ],
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![
+                    MirStmt::Assign(
+                        0,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_intrinsic_obj_alloc_fixed".to_string(),
+                            args: vec![MirOperand::ConstInt(1), MirOperand::ConstInt(2)],
+                            arg_types: vec![TyKind::Int64, TyKind::Int64],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        1,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_weak_downgrade".to_string(),
+                            args: vec![MirOperand::Local(0)],
+                            arg_types: vec![TyKind::Int64],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        2,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_weak_load".to_string(),
+                            args: vec![MirOperand::Local(1)],
+                            arg_types: vec![TyKind::Int64],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        3,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_obj_store_weak".to_string(),
+                            args: vec![
+                                MirOperand::Local(0),
+                                MirOperand::ConstInt(24),
+                                MirOperand::Local(0),
+                                MirOperand::ConstInt(1),
+                            ],
+                            arg_types: vec![
+                                TyKind::Int64,
+                                TyKind::Int64,
+                                TyKind::Int64,
+                                TyKind::Int64,
+                            ],
+                            ret_ty: TyKind::Void,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        2,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_obj_load_weak".to_string(),
+                            args: vec![
+                                MirOperand::Local(0),
+                                MirOperand::ConstInt(24),
+                                MirOperand::ConstInt(1),
+                            ],
+                            arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        3,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_gc_collect".to_string(),
+                            args: vec![],
+                            arg_types: vec![],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ),
+                ],
+                terminator: Some(MirTerminator::ReturnVoid),
+            }],
+            is_closure_body: false,
+            is_async_resume: false,
+            moved_locals: HashSet::new(),
+        };
+
+        let shapes = analyze_shapes(&func);
+        assert_eq!(
+            shapes.local_shapes.get(&0),
+            Some(&RuntimeShape::ShortLivedObject)
+        );
+        assert_eq!(shapes.counts.invalidations, 0);
+    }
+
+    #[test]
+    fn typed_class_and_float_list_locals_preserve_known_list_shape_across_calls() {
+        let func = MirFunction {
+            name: "typed_list_baselines".to_string(),
+            sig: MirFuncSig {
+                params: vec![
+                    TyKind::list_of(TyKind::Class("Body".to_string())),
+                    TyKind::list_of(TyKind::Float64),
+                ],
+                return_ty: TyKind::Void,
+            },
+            locals: vec![
+                MirLocal {
+                    id: 0,
+                    name: "bodies".to_string(),
+                    ty: TyKind::list_of(TyKind::Class("Body".to_string())),
+                },
+                MirLocal {
+                    id: 1,
+                    name: "masses".to_string(),
+                    ty: TyKind::list_of(TyKind::Float64),
+                },
+                MirLocal {
+                    id: 2,
+                    name: "nullable_bodies".to_string(),
+                    ty: TyKind::nullable(TyKind::list_of(TyKind::Class("Body".to_string()))),
+                },
+                MirLocal {
+                    id: 3,
+                    name: "sink".to_string(),
+                    ty: TyKind::Int64,
+                },
+            ],
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![MirStmt::Assign(
+                    3,
+                    MirRValue::Call {
+                        func: "step".to_string(),
+                        args: vec![],
+                        ret_ty: TyKind::Int64,
+                    },
+                )],
+                terminator: Some(MirTerminator::ReturnVoid),
+            }],
+            is_closure_body: false,
+            is_async_resume: false,
+            moved_locals: HashSet::new(),
+        };
+
+        let shapes = analyze_shapes(&func);
+        assert!(operand_has_shape(
+            &shapes,
+            &MirOperand::Local(0),
+            TyKind::untyped_list()
+        ));
+        assert!(operand_has_shape(
+            &shapes,
+            &MirOperand::Local(1),
+            TyKind::untyped_list()
+        ));
+        assert!(!operand_has_shape(
+            &shapes,
+            &MirOperand::Local(2),
+            TyKind::untyped_list()
+        ));
     }
 }

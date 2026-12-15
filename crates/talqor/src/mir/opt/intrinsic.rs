@@ -3,7 +3,7 @@ use crate::mir::{MirModule, MirRValue, MirStmt};
 
 use super::effect::RuntimeEffect;
 use super::pass::{CompileTimeDiagnostic, MirPass, PassContext, PassResult};
-use super::shape::{analyze_shapes, operand_has_shape};
+use super::shape::{apply_shape_statement, initial_shape_analysis, operand_has_shape};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum MirRuntimeIntrinsic {
@@ -552,33 +552,34 @@ impl MirPass for RuntimeIntrinsicRecognitionPass {
 
         let mut changed = false;
         for func in &mut module.functions {
-            let shapes = analyze_shapes(func);
+            let base_shapes = initial_shape_analysis(func);
             for block in &mut func.blocks {
+                let mut shapes = base_shapes.clone();
                 for stmt in &mut block.stmts {
-                    let MirStmt::Assign(_, rvalue) = stmt;
-                    let MirRValue::RuntimeCall {
-                        func,
-                        args,
-                        arg_types,
-                        ret_ty,
-                    } = rvalue
-                    else {
-                        continue;
-                    };
-                    if canonicalize_tagged_len(func, args, arg_types, ret_ty, &shapes) {
-                        changed = true;
-                        continue;
+                    if let MirStmt::Assign(
+                        _,
+                        MirRValue::RuntimeCall {
+                            func,
+                            args,
+                            arg_types,
+                            ret_ty,
+                        },
+                    ) = stmt
+                    {
+                        if canonicalize_tagged_len(func, args, arg_types, ret_ty, &shapes) {
+                            changed = true;
+                        } else if let Some(intrinsic) =
+                            MirRuntimeIntrinsic::from_generic_runtime_name(func)
+                        {
+                            if intrinsic_args_are_valid(intrinsic, args, &shapes) {
+                                *func = intrinsic.runtime_name().to_string();
+                                *arg_types = intrinsic.arg_types();
+                                *ret_ty = intrinsic.ret_ty();
+                                changed = true;
+                            }
+                        }
                     }
-                    let Some(intrinsic) = MirRuntimeIntrinsic::from_generic_runtime_name(func)
-                    else {
-                        continue;
-                    };
-                    if intrinsic_args_are_valid(intrinsic, args, &shapes) {
-                        *func = intrinsic.runtime_name().to_string();
-                        *arg_types = intrinsic.arg_types();
-                        *ret_ty = intrinsic.ret_ty();
-                        changed = true;
-                    }
+                    apply_shape_statement(&mut shapes, stmt);
                 }
             }
         }
@@ -960,5 +961,160 @@ mod tests {
             MirRuntimeIntrinsic::TypedListStorePtr.effect(),
             RuntimeEffect::Impure
         );
+    }
+
+    #[test]
+    fn recognition_rewrites_typed_class_and_float_list_len_and_pre_barrier_temps() {
+        let mut module = MirModule {
+            externs: vec![],
+            type_layouts: Default::default(),
+            functions: vec![MirFunction {
+                name: "typed_list_lens".to_string(),
+                sig: MirFuncSig {
+                    params: vec![
+                        TyKind::list_of(TyKind::Class("Body".to_string())),
+                        TyKind::list_of(TyKind::Float64),
+                        TyKind::nullable(TyKind::list_of(TyKind::Int64)),
+                    ],
+                    return_ty: TyKind::Int64,
+                },
+                locals: vec![
+                    MirLocal {
+                        id: 0,
+                        name: "bodies".to_string(),
+                        ty: TyKind::list_of(TyKind::Class("Body".to_string())),
+                    },
+                    MirLocal {
+                        id: 1,
+                        name: "weights".to_string(),
+                        ty: TyKind::list_of(TyKind::Float64),
+                    },
+                    MirLocal {
+                        id: 2,
+                        name: "maybe_ints".to_string(),
+                        ty: TyKind::nullable(TyKind::list_of(TyKind::Int64)),
+                    },
+                    MirLocal {
+                        id: 3,
+                        name: "raw_list".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 4,
+                        name: "n0".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 5,
+                        name: "n1".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 6,
+                        name: "n2".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 7,
+                        name: "n3".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                ],
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![
+                        MirStmt::Assign(
+                            4,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_list_len".to_string(),
+                                args: vec![MirOperand::Local(0)],
+                                arg_types: vec![TyKind::Int64],
+                                ret_ty: TyKind::Int64,
+                            },
+                        ),
+                        MirStmt::Assign(
+                            5,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_len".to_string(),
+                                args: vec![
+                                    MirOperand::ConstInt(crate::runtime::TAG_LIST),
+                                    MirOperand::Local(1),
+                                ],
+                                arg_types: vec![TyKind::Int64, TyKind::Int64],
+                                ret_ty: TyKind::Int64,
+                            },
+                        ),
+                        MirStmt::Assign(
+                            6,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_list_len".to_string(),
+                                args: vec![MirOperand::Local(2)],
+                                arg_types: vec![TyKind::Int64],
+                                ret_ty: TyKind::Int64,
+                            },
+                        ),
+                        MirStmt::Assign(
+                            3,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_typed_list_with_capacity".to_string(),
+                                args: vec![
+                                    MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
+                                    MirOperand::ConstInt(4),
+                                ],
+                                arg_types: vec![TyKind::Int64, TyKind::Int64],
+                                ret_ty: TyKind::Int64,
+                            },
+                        ),
+                        MirStmt::Assign(
+                            7,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_list_len".to_string(),
+                                args: vec![MirOperand::Local(3)],
+                                arg_types: vec![TyKind::Int64],
+                                ret_ty: TyKind::Int64,
+                            },
+                        ),
+                        MirStmt::Assign(
+                            7,
+                            MirRValue::Call {
+                                func: "external_barrier".to_string(),
+                                args: vec![],
+                                ret_ty: TyKind::Int64,
+                            },
+                        ),
+                    ],
+                    terminator: Some(MirTerminator::Return(MirOperand::Local(4))),
+                }],
+                is_closure_body: false,
+                is_async_resume: false,
+                moved_locals: HashSet::new(),
+            }],
+        };
+
+        let mut ctx = PassContext::new(super::super::OptLevel::O2);
+        assert!(RuntimeIntrinsicRecognitionPass.run(&mut module, &mut ctx).changed);
+        super::super::verify_module(&module).expect("recognized intrinsics must verify");
+
+        let stmts = &module.functions[0].blocks[0].stmts;
+        assert!(matches!(
+            &stmts[0],
+            MirStmt::Assign(4, MirRValue::RuntimeCall { func, .. })
+                if func == MirRuntimeIntrinsic::ListLenKnown.runtime_name()
+        ));
+        assert!(matches!(
+            &stmts[1],
+            MirStmt::Assign(5, MirRValue::RuntimeCall { func, .. })
+                if func == MirRuntimeIntrinsic::ListLenKnown.runtime_name()
+        ));
+        assert!(matches!(
+            &stmts[2],
+            MirStmt::Assign(6, MirRValue::RuntimeCall { func, .. })
+                if func == "talqor_list_len"
+        ));
+        assert!(matches!(
+            &stmts[4],
+            MirStmt::Assign(7, MirRValue::RuntimeCall { func, .. })
+                if func == MirRuntimeIntrinsic::ListLenKnown.runtime_name()
+        ));
     }
 }

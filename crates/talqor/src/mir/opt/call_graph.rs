@@ -159,13 +159,43 @@ pub(crate) fn has_pointer_boundary(func: &MirFunction) -> bool {
         || func.sig.return_ty.is_pointer()
 }
 
+pub(crate) fn is_non_raising_inline_runtime_call(func: &str, args: &[MirOperand]) -> bool {
+    if classify_runtime_call(func) == RuntimeEffect::Pure {
+        return true;
+    }
+    match func {
+        "talqor_intrinsic_list_len_known"
+        | "talqor_intrinsic_vector_len_known"
+        | "talqor_list_len"
+        | "talqor_vec_len"
+        | "talqor_str_len"
+        | "talqor_str_byte_len" => true,
+        "talqor_intrinsic_mem_load_i64" | "talqor_intrinsic_mem_load_f64" => {
+            args.len() == 3 && matches!(args.last(), Some(MirOperand::ConstInt(0 | 1)))
+        }
+        "talqor_intrinsic_mem_store_i64" | "talqor_intrinsic_mem_store_f64" => {
+            args.len() == 4 && matches!(args.last(), Some(MirOperand::ConstInt(0 | 1)))
+        }
+        "talqor_intrinsic_typed_list_load_i64" | "talqor_intrinsic_typed_list_load_f64" => {
+            args.len() == 3 && matches!(args.last(), Some(MirOperand::ConstInt(0 | 1 | 2)))
+        }
+        "talqor_intrinsic_typed_list_store_i64" | "talqor_intrinsic_typed_list_store_f64" => {
+            args.len() == 4 && matches!(args.last(), Some(MirOperand::ConstInt(0 | 1 | 2)))
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn has_exception_heavy_path(func: &MirFunction) -> bool {
     func.blocks.iter().any(|block| {
         block.stmts.iter().any(|stmt| match stmt {
-            MirStmt::Assign(_, MirRValue::RuntimeCall { func, .. }) => matches!(
-                classify_runtime_call(func),
-                RuntimeEffect::MayRaise | RuntimeEffect::Impure
-            ),
+            MirStmt::Assign(_, MirRValue::RuntimeCall { func, args, .. }) => {
+                !is_non_raising_inline_runtime_call(func, args)
+                    && matches!(
+                        classify_runtime_call(func),
+                        RuntimeEffect::MayRaise | RuntimeEffect::Impure
+                    )
+            }
             MirStmt::Assign(_, MirRValue::ClosureCall { .. }) => true,
             MirStmt::Assign(_, _) => false,
         })
@@ -274,7 +304,7 @@ fn classify_helper_shape(
     if func.blocks.len() == 1 && statements <= 12 {
         return "single_block_leaf";
     }
-    if func.blocks.len() <= 6 && statements <= 32 {
+    if func.blocks.len() <= 10 && statements <= 48 {
         return "small_multi_block";
     }
     "other"

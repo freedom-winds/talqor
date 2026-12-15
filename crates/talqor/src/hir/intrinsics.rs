@@ -721,6 +721,8 @@ const INTRINSIC_TABLE: &[IntrinsicSpec] = &[
         &[],
         R::Task,
     ),
+    // --- cycle collector (ADR 0013 §5.2) ---
+    IntrinsicSpec::std("gc_collect", "talqor_gc_collect", &[], R::Int64),
     // --- python bridge (ADR 0004) ---
     IntrinsicSpec::py("py_import", "talqor_py_import", &[P::String], R::PyObject),
     IntrinsicSpec::py(

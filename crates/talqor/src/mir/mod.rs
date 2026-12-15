@@ -27,6 +27,7 @@ pub enum MirFieldStorageKind {
     ArcPtr {
         tag: i64,
     },
+    WeakPtr,
     ScalarNullable,
     DynamicAny,
     InlineStruct {
@@ -62,15 +63,16 @@ pub struct MirTypeLayout {
 
 impl MirTypeLayout {
     pub fn has_arc_or_dynamic_slots(&self) -> bool {
-        self.slot_tags.iter().copied().any(|t| {
-            crate::runtime::is_arc_tag(t) || t == crate::runtime::SLOT_TAG_DYNAMIC_PAYLOAD
-        })
+        (self.flags & crate::runtime::META_NO_ARC_SLOTS) == 0
     }
 
     /// Returns `(stack_byte_offset, tag_or_SLOT_TAG_DYNAMIC_PAYLOAD)` for every
     /// ARC-managed pointer slot or dynamically-tagged `Any` payload slot in a
     /// 0-based stack-allocated value `struct` representation.
     pub fn arc_and_dynamic_slot_byte_offsets(&self) -> Vec<(u32, i64)> {
+        if (self.flags & crate::runtime::META_NO_ARC_SLOTS) != 0 {
+            return Vec::new();
+        }
         let mut scalar_nullable_slots = HashSet::new();
         for f in &self.fields {
             if matches!(f.storage, MirFieldStorageKind::ScalarNullable) {
@@ -137,7 +139,9 @@ impl MirTypeLayout {
                             }
                         }
                     }
-                    MirFieldStorageKind::ScalarI64 | MirFieldStorageKind::ScalarBool => {}
+                    MirFieldStorageKind::ScalarI64
+                    | MirFieldStorageKind::ScalarBool
+                    | MirFieldStorageKind::WeakPtr => {}
                 }
             }
             false
@@ -145,21 +149,6 @@ impl MirTypeLayout {
         let mut visited = HashSet::new();
         check(self, layouts, &mut visited)
     }
-}
-
-fn slot_tag_may_cycle(tag: i64) -> bool {
-    matches!(
-        tag,
-        crate::runtime::SLOT_TAG_DYNAMIC_PAYLOAD
-            | crate::runtime::TAG_OBJECT
-            | crate::runtime::TAG_LIST
-            | crate::runtime::TAG_TUPLE
-            | crate::runtime::TAG_DICT
-            | crate::runtime::TAG_CLOSURE
-            | crate::runtime::TAG_ITERATOR
-            | crate::runtime::TAG_TASK
-            | crate::runtime::TAG_PYOBJECT
-    )
 }
 
 fn build_type_layouts(classes: &HashMap<String, hir::HirClass>) -> BTreeMap<String, MirTypeLayout> {
@@ -194,53 +183,58 @@ fn build_type_layouts(classes: &HashMap<String, hir::HirClass>) -> BTreeMap<Stri
             let slot_offset = cur_slot;
             let byte_offset = (header_bytes + slot_offset * 8) as i64;
 
-            let (num_slots, storage) = match &field.ty {
-                TyKind::Int64 | TyKind::Void | TyKind::None => {
-                    slot_tags.push(crate::runtime::TAG_INT);
-                    (1, MirFieldStorageKind::ScalarI64)
-                }
-                TyKind::Float64 => {
-                    slot_tags.push(crate::runtime::TAG_FLOAT);
-                    (1, MirFieldStorageKind::ScalarF64)
-                }
-                TyKind::Bool => {
-                    slot_tags.push(crate::runtime::TAG_BOOL);
-                    (1, MirFieldStorageKind::ScalarBool)
-                }
-                ty if is_scalar_nullable(ty) => {
-                    slot_tags.push(crate::runtime::SLOT_TAG_DYNAMIC_PAYLOAD);
-                    slot_tags.push(crate::runtime::SLOT_TAG_DYNAMIC_TAG);
-                    (2, MirFieldStorageKind::ScalarNullable)
-                }
-                TyKind::Any => {
-                    slot_tags.push(crate::runtime::SLOT_TAG_DYNAMIC_PAYLOAD);
-                    slot_tags.push(crate::runtime::SLOT_TAG_DYNAMIC_TAG);
-                    (2, MirFieldStorageKind::DynamicAny)
-                }
-                TyKind::Class(sub_name)
-                    if classes.get(sub_name).is_some_and(|c| c.is_structure) =>
-                {
-                    if let Some(sub_layout) = resolve_one(sub_name, classes, resolving, out) {
-                        slot_tags.extend_from_slice(&sub_layout.slot_tags);
-                        (
-                            sub_layout.num_slots,
-                            MirFieldStorageKind::InlineStruct {
-                                struct_name: sub_name.clone(),
-                                byte_size: sub_layout.byte_size,
-                                num_slots: sub_layout.num_slots,
-                            },
-                        )
-                    } else {
-                        // Guard against malformed cyclic value-struct definitions.
-                        let tag = crate::runtime::TAG_OBJECT;
+            let (num_slots, storage) = if field.is_weak {
+                slot_tags.push(crate::runtime::TAG_WEAK);
+                (1, MirFieldStorageKind::WeakPtr)
+            } else {
+                match &field.ty {
+                    TyKind::Int64 | TyKind::Void | TyKind::None => {
+                        slot_tags.push(crate::runtime::TAG_INT);
+                        (1, MirFieldStorageKind::ScalarI64)
+                    }
+                    TyKind::Float64 => {
+                        slot_tags.push(crate::runtime::TAG_FLOAT);
+                        (1, MirFieldStorageKind::ScalarF64)
+                    }
+                    TyKind::Bool => {
+                        slot_tags.push(crate::runtime::TAG_BOOL);
+                        (1, MirFieldStorageKind::ScalarBool)
+                    }
+                    ty if is_scalar_nullable(ty) => {
+                        slot_tags.push(crate::runtime::SLOT_TAG_DYNAMIC_PAYLOAD);
+                        slot_tags.push(crate::runtime::SLOT_TAG_DYNAMIC_TAG);
+                        (2, MirFieldStorageKind::ScalarNullable)
+                    }
+                    TyKind::Any => {
+                        slot_tags.push(crate::runtime::SLOT_TAG_DYNAMIC_PAYLOAD);
+                        slot_tags.push(crate::runtime::SLOT_TAG_DYNAMIC_TAG);
+                        (2, MirFieldStorageKind::DynamicAny)
+                    }
+                    TyKind::Class(sub_name)
+                        if classes.get(sub_name).is_some_and(|c| c.is_structure) =>
+                    {
+                        if let Some(sub_layout) = resolve_one(sub_name, classes, resolving, out) {
+                            slot_tags.extend_from_slice(&sub_layout.slot_tags);
+                            (
+                                sub_layout.num_slots,
+                                MirFieldStorageKind::InlineStruct {
+                                    struct_name: sub_name.clone(),
+                                    byte_size: sub_layout.byte_size,
+                                    num_slots: sub_layout.num_slots,
+                                },
+                            )
+                        } else {
+                            // Guard against malformed cyclic value-struct definitions.
+                            let tag = crate::runtime::TAG_OBJECT;
+                            slot_tags.push(tag);
+                            (1, MirFieldStorageKind::ArcPtr { tag })
+                        }
+                    }
+                    other => {
+                        let tag = other.tag();
                         slot_tags.push(tag);
                         (1, MirFieldStorageKind::ArcPtr { tag })
                     }
-                }
-                other => {
-                    let tag = other.tag();
-                    slot_tags.push(tag);
-                    (1, MirFieldStorageKind::ArcPtr { tag })
                 }
             };
 
@@ -260,10 +254,18 @@ fn build_type_layouts(classes: &HashMap<String, hir::HirClass>) -> BTreeMap<Stri
 
         let num_slots = slot_tags.len();
         let byte_size = header_bytes + num_slots * 8;
-        let has_arc_or_dynamic = slot_tags.iter().copied().any(|t| {
-            crate::runtime::is_arc_tag(t) || t == crate::runtime::SLOT_TAG_DYNAMIC_PAYLOAD
+        let has_arc_or_dynamic = fields.iter().any(|f| match &f.storage {
+            MirFieldStorageKind::ScalarI64
+            | MirFieldStorageKind::ScalarF64
+            | MirFieldStorageKind::ScalarBool
+            | MirFieldStorageKind::ScalarNullable => false,
+            MirFieldStorageKind::InlineStruct { struct_name, .. } => out
+                .get(struct_name)
+                .is_none_or(|sub| (sub.flags & crate::runtime::META_NO_ARC_SLOTS) == 0),
+            MirFieldStorageKind::ArcPtr { .. }
+            | MirFieldStorageKind::WeakPtr
+            | MirFieldStorageKind::DynamicAny => true,
         });
-        let may_cycle = slot_tags.iter().copied().any(slot_tag_may_cycle);
 
         let mut flags = 0i64;
         if cls.is_structure {
@@ -271,9 +273,6 @@ fn build_type_layouts(classes: &HashMap<String, hir::HirClass>) -> BTreeMap<Stri
         }
         if !has_arc_or_dynamic {
             flags |= crate::runtime::META_NO_ARC_SLOTS;
-        }
-        if may_cycle {
-            flags |= crate::runtime::META_MAY_CYCLE;
         }
 
         let layout = MirTypeLayout {
@@ -291,13 +290,87 @@ fn build_type_layouts(classes: &HashMap<String, hir::HirClass>) -> BTreeMap<Stri
         Some(layout)
     }
 
+    fn ty_reaches_open_or_cycle<'a>(
+        ty: &'a TyKind,
+        out: &'a BTreeMap<String, MirTypeLayout>,
+        state: &mut HashMap<&'a str, u8>,
+    ) -> bool {
+        match ty {
+            TyKind::Int64
+            | TyKind::Float64
+            | TyKind::Bool
+            | TyKind::String
+            | TyKind::Exception
+            | TyKind::Vector
+            | TyKind::Tensor
+            | TyKind::None
+            | TyKind::Void => false,
+            TyKind::Nullable(inner) | TyKind::List(inner) => {
+                ty_reaches_open_or_cycle(inner, out, state)
+            }
+            TyKind::Any
+            | TyKind::Object
+            | TyKind::Dict
+            | TyKind::Tuple
+            | TyKind::Closure
+            | TyKind::Iterator
+            | TyKind::Task
+            | TyKind::PyObject => true,
+            TyKind::Class(cname) => {
+                let Some(cname_key) = out.get_key_value(cname.as_str()).map(|(k, _)| k.as_str())
+                else {
+                    return true;
+                };
+                dfs_class_reaches_cycle(cname_key, out, state)
+            }
+        }
+    }
+
+    fn dfs_class_reaches_cycle<'a>(
+        cname: &'a str,
+        out: &'a BTreeMap<String, MirTypeLayout>,
+        state: &mut HashMap<&'a str, u8>,
+    ) -> bool {
+        match state.get(cname).copied() {
+            Some(1) => return true,
+            Some(2) => return false,
+            _ => {}
+        }
+        let Some(layout) = out.get(cname) else {
+            return true;
+        };
+        state.insert(cname, 1);
+        for field in &layout.fields {
+            if matches!(field.storage, MirFieldStorageKind::WeakPtr) {
+                continue;
+            }
+            if ty_reaches_open_or_cycle(&field.ty, out, state) {
+                return true;
+            }
+        }
+        state.insert(cname, 2);
+        false
+    }
+
     let mut names: Vec<String> = classes.keys().cloned().collect();
     names.sort();
     let mut out = BTreeMap::new();
     let mut resolving = HashSet::new();
-    for name in names {
-        let _ = resolve_one(&name, classes, &mut resolving, &mut out);
+    for name in &names {
+        let _ = resolve_one(name, classes, &mut resolving, &mut out);
     }
+
+    let may_cycle_names: Vec<String> = out
+        .keys()
+        .filter(|name| dfs_class_reaches_cycle(name.as_str(), &out, &mut HashMap::new()))
+        .cloned()
+        .collect();
+    for name in may_cycle_names {
+        if let Some(layout) = out.get_mut(&name) {
+            layout.flags |= crate::runtime::META_MAY_CYCLE;
+        }
+    }
+
     out
 }
 
@@ -470,6 +543,23 @@ pub struct MirBuilder {
     owned_any_locals: Vec<(LocalId, LocalId)>,
     // Borrowed `TyKind::Any` parameter locals that have not yet been reassigned
     any_param_locals: HashSet<LocalId>,
+    // Ordered list of weak locals (`MirLocal.ty == TyKind::Int64` holding `TAG_WEAK` `WeakControlBlock*`)
+    weak_locals: Vec<LocalId>,
+    // Ephemeral `+1` strong temporaries created by weak upgrade loads (`talqor_weak_load` / `talqor_obj_load_weak`)
+    // that must be released at statement/condition end unless moved into an owning place.
+    pending_ephemeral_arc_temps: Vec<LocalId>,
+    // Fast lookup set of weak local IDs
+    weak_local_set: HashSet<LocalId>,
+    // Upgraded strong `Nullable(Class(C))` types for weak locals
+    weak_local_value_tys: HashMap<LocalId, TyKind>,
+    // Closure function name -> capture indices `idx` that are weak captures (`TAG_WEAK`)
+    func_weak_captures: HashMap<String, HashSet<usize>>,
+    // Enclosing closure's capture name -> capture index `idx`
+    current_capture_indices: HashMap<String, usize>,
+    // Enclosing closure's capture indices `idx` that are weak captures (`TAG_WEAK`)
+    current_weak_capture_indices: HashSet<usize>,
+    // Enclosing closure's upgraded `Nullable(Class(C))` types for weak capture indices
+    current_weak_capture_tys: HashMap<usize, TyKind>,
     // Stable stack-struct slot IDs for reloaded async value-struct locals
     async_struct_slot_of: HashMap<LocalId, u32>,
     // Value-struct names whose `__talqor_struct_eq__{Name}` helper was requested
@@ -628,6 +718,14 @@ impl MirBuilder {
             borrowed_temps: HashSet::new(),
             owned_any_locals: Vec::new(),
             any_param_locals: HashSet::new(),
+            weak_locals: Vec::new(),
+            pending_ephemeral_arc_temps: Vec::new(),
+            weak_local_set: HashSet::new(),
+            weak_local_value_tys: HashMap::new(),
+            func_weak_captures: HashMap::new(),
+            current_capture_indices: HashMap::new(),
+            current_weak_capture_indices: HashSet::new(),
+            current_weak_capture_tys: HashMap::new(),
             async_struct_slot_of: HashMap::new(),
             requested_struct_eq: BTreeSet::new(),
             is_async_resume: false,
@@ -657,11 +755,25 @@ impl MirBuilder {
             .collect();
         let type_layouts = build_type_layouts(&classes);
         let mut func_sigs: HashMap<String, Vec<TyKind>> = HashMap::new();
+        let mut func_weak_captures: HashMap<String, HashSet<usize>> = HashMap::new();
         for f in &hir.functions {
             func_sigs.insert(
                 f.name.clone(),
                 f.params.iter().map(|p| p.ty.clone()).collect(),
             );
+            if !f.weak_captures.is_empty() {
+                let weak_idxs: HashSet<usize> = f
+                    .captures
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, (cap_name, _))| {
+                        f.weak_captures.contains(cap_name).then_some(idx)
+                    })
+                    .collect();
+                if !weak_idxs.is_empty() {
+                    func_weak_captures.insert(f.name.clone(), weak_idxs);
+                }
+            }
         }
         for ext in &hir.externs {
             func_sigs
@@ -690,6 +802,7 @@ impl MirBuilder {
                 &classes,
                 &type_layouts,
                 &func_sigs,
+                &func_weak_captures,
                 &mut functions,
                 &mut eq_queue,
                 &mut eq_seen,
@@ -705,6 +818,7 @@ impl MirBuilder {
                 body: hir.main_body.clone(),
                 is_closure_body: false,
                 captures: Vec::new(),
+                weak_captures: HashSet::new(),
                 is_async: false,
             };
             Self::emit_function_into(
@@ -712,6 +826,7 @@ impl MirBuilder {
                 &classes,
                 &type_layouts,
                 &func_sigs,
+                &func_weak_captures,
                 &mut functions,
                 &mut eq_queue,
                 &mut eq_seen,
@@ -738,18 +853,20 @@ impl MirBuilder {
 
     /// Dispatch: async functions produce a constructor + `__resume` pair
     /// (ADR 0003 §1); sync functions produce a single MirFunction.
+    #[allow(clippy::too_many_arguments)]
     fn emit_function_into(
         f: &HirFunction,
         classes: &HashMap<String, hir::HirClass>,
         type_layouts: &BTreeMap<String, MirTypeLayout>,
         func_sigs: &HashMap<String, Vec<TyKind>>,
+        func_weak_captures: &HashMap<String, HashSet<usize>>,
         out: &mut Vec<MirFunction>,
         eq_queue: &mut VecDeque<String>,
         eq_seen: &mut BTreeSet<String>,
     ) {
         if f.is_async {
             let (constructor, resume, reqs) =
-                Self::lower_async_function(f, classes, type_layouts, func_sigs);
+                Self::lower_async_function(f, classes, type_layouts, func_sigs, func_weak_captures);
             out.push(constructor);
             out.push(resume);
             for req in reqs {
@@ -758,7 +875,8 @@ impl MirBuilder {
                 }
             }
         } else {
-            let (func, reqs) = Self::lower_function(f, classes, type_layouts, func_sigs);
+            let (func, reqs) =
+                Self::lower_function(f, classes, type_layouts, func_sigs, func_weak_captures);
             out.push(func);
             for req in reqs {
                 if eq_seen.insert(req.clone()) {
@@ -773,9 +891,18 @@ impl MirBuilder {
         classes: &HashMap<String, hir::HirClass>,
         type_layouts: &BTreeMap<String, MirTypeLayout>,
         func_sigs: &HashMap<String, Vec<TyKind>>,
+        func_weak_captures: &HashMap<String, HashSet<usize>>,
     ) -> (MirFunction, BTreeSet<String>) {
         let mut b =
             MirBuilder::new_with_context(classes.clone(), type_layouts.clone(), func_sigs.clone());
+        b.func_weak_captures = func_weak_captures.clone();
+        for (idx, (cap_name, cap_ty)) in f.captures.iter().enumerate() {
+            b.current_capture_indices.insert(cap_name.clone(), idx);
+            if f.weak_captures.contains(cap_name) {
+                b.current_weak_capture_indices.insert(idx);
+                b.current_weak_capture_tys.insert(idx, cap_ty.clone());
+            }
+        }
         b.is_main_fn = f.name == "__talqor_main";
         let return_struct_layout = b.value_struct_layout(&f.return_ty);
         let uses_sret = !f.is_async && !f.is_closure_body && return_struct_layout.is_some();
@@ -892,6 +1019,7 @@ impl MirBuilder {
                 MirTerminator::Return(zero)
             };
             b.emit_owned_any_exit_cleanup(None);
+            b.emit_weak_locals_exit_cleanup();
             b.set_terminator(b.current_block, term);
         }
 
@@ -949,6 +1077,16 @@ impl MirBuilder {
                             i64s.insert(name.clone(), idx);
                         }
                     }
+                    HirStmt::LetWeak { name, .. } => {
+                        if i64s.contains_key(name)
+                            || f64s.contains_key(name)
+                            || ptrs.contains_key(name)
+                        {
+                            continue;
+                        }
+                        let idx = ptrs.len();
+                        ptrs.insert(name.clone(), idx);
+                    }
                     HirStmt::If {
                         then_body,
                         elif_branches,
@@ -1005,6 +1143,7 @@ impl MirBuilder {
         classes: &HashMap<String, hir::HirClass>,
         type_layouts: &BTreeMap<String, MirTypeLayout>,
         func_sigs: &HashMap<String, Vec<TyKind>>,
+        func_weak_captures: &HashMap<String, HashSet<usize>>,
     ) -> (MirFunction, MirFunction, BTreeSet<String>) {
         let (i64_slots, f64_slots, ptr_slots) = Self::plan_async_slots(f);
         let num_i64 = i64_slots.len() as i64;
@@ -1034,6 +1173,7 @@ impl MirBuilder {
             classes,
             type_layouts,
             func_sigs,
+            func_weak_captures,
         );
         (constructor, resume, reqs)
     }
@@ -1218,9 +1358,11 @@ impl MirBuilder {
         classes: &HashMap<String, hir::HirClass>,
         type_layouts: &BTreeMap<String, MirTypeLayout>,
         func_sigs: &HashMap<String, Vec<TyKind>>,
+        func_weak_captures: &HashMap<String, HashSet<usize>>,
     ) -> (MirFunction, BTreeSet<String>) {
         let mut b =
             MirBuilder::new_with_context(classes.clone(), type_layouts.clone(), func_sigs.clone());
+        b.func_weak_captures = func_weak_captures.clone();
         b.current_return_ty = TyKind::Int64; // resume returns status code
         b.is_async_resume = true;
         b.async_return_ty = f.return_ty.clone();
@@ -1289,7 +1431,35 @@ impl MirBuilder {
             Some(t) => t,
             None => return,
         };
-        if ty == TyKind::Float64 {
+        if self.weak_local_set.contains(&local) {
+            if let Some(&slot) = self.ptr_slot_of.get(&name) {
+                self.emit(MirStmt::Assign(
+                    local,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_task_get_local_ptr".to_string(),
+                        args: vec![
+                            MirOperand::Local(self_task),
+                            MirOperand::ConstInt(slot as i64),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Int64,
+                    },
+                ));
+                let retain = self.new_temp(TyKind::Int64);
+                self.emit(MirStmt::Assign(
+                    retain,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_arc_retain".to_string(),
+                        args: vec![
+                            MirOperand::ConstInt(crate::runtime::TAG_WEAK),
+                            MirOperand::Local(local),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Void,
+                    },
+                ));
+            }
+        } else if ty == TyKind::Float64 {
             if let Some(&slot) = self.f64_slot_of.get(&name) {
                 self.emit(MirStmt::Assign(
                     local,
@@ -1417,7 +1587,29 @@ impl MirBuilder {
             .collect();
         let dummy = self.new_temp(TyKind::Int64);
         for (name, local, ty) in names {
-            if ty == TyKind::Float64 {
+            if self.weak_local_set.contains(&local) {
+                if let Some(&slot) = self.ptr_slot_of.get(&name) {
+                    self.emit(MirStmt::Assign(
+                        dummy,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_task_set_local_ptr".to_string(),
+                            args: vec![
+                                MirOperand::Local(self_task),
+                                MirOperand::ConstInt(slot as i64),
+                                MirOperand::ConstInt(crate::runtime::TAG_WEAK),
+                                MirOperand::Local(local),
+                            ],
+                            arg_types: vec![
+                                TyKind::Int64,
+                                TyKind::Int64,
+                                TyKind::Int64,
+                                TyKind::Int64,
+                            ],
+                            ret_ty: TyKind::Void,
+                        },
+                    ));
+                }
+            } else if ty == TyKind::Float64 {
                 if let Some(&slot) = self.f64_slot_of.get(&name) {
                     self.emit(MirStmt::Assign(
                         dummy,
@@ -1519,6 +1711,7 @@ impl MirBuilder {
         let self_task = match self.self_task_local {
             Some(t) => t,
             None => {
+                self.emit_weak_locals_exit_cleanup();
                 self.set_terminator(
                     self.current_block,
                     MirTerminator::Return(MirOperand::ConstInt(crate::runtime::TASK_READY)),
@@ -1589,6 +1782,7 @@ impl MirBuilder {
                 ));
             }
         }
+        self.emit_weak_locals_exit_cleanup();
         self.set_terminator(
             self.current_block,
             MirTerminator::Return(MirOperand::ConstInt(crate::runtime::TASK_READY)),
@@ -1608,6 +1802,7 @@ impl MirBuilder {
                 },
             ));
         }
+        self.emit_weak_locals_exit_cleanup();
         self.set_terminator(
             self.current_block,
             MirTerminator::Return(MirOperand::ConstInt(crate::runtime::TASK_READY)),
@@ -1701,6 +1896,11 @@ impl MirBuilder {
                 break;
             }
             self.lower_stmt(stmt);
+            if matches!(stmt, HirStmt::Return(_)) {
+                self.pending_ephemeral_arc_temps.clear();
+            } else {
+                self.flush_ephemeral_arc_temps(None);
+            }
         }
     }
 
@@ -1825,9 +2025,78 @@ impl MirBuilder {
                     self.zero_moved_temp_in_loop(&val);
                 }
             }
+            HirStmt::LetWeak { name, ty, init } => {
+                let init_op = self.lower_expr(init);
+                let init_arg_ty = self.operand_ty(&init_op);
+                let local = self.new_local(name.clone(), TyKind::Int64);
+                self.named_locals.insert(name.clone(), local);
+                self.weak_local_set.insert(local);
+                self.weak_local_value_tys.insert(local, ty.clone());
+                self.weak_locals.push(local);
+                if !self.loop_stack.is_empty() {
+                    let rel_dummy = self.new_temp(TyKind::Int64);
+                    self.emit(MirStmt::Assign(
+                        rel_dummy,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_arc_release".to_string(),
+                            args: vec![
+                                MirOperand::ConstInt(crate::runtime::TAG_WEAK),
+                                MirOperand::Local(local),
+                            ],
+                            arg_types: vec![TyKind::Int64, TyKind::Int64],
+                            ret_ty: TyKind::Void,
+                        },
+                    ));
+                }
+                self.emit(MirStmt::Assign(
+                    local,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_weak_downgrade".to_string(),
+                        args: vec![init_op],
+                        arg_types: vec![init_arg_ty],
+                        ret_ty: TyKind::Int64,
+                    },
+                ));
+            }
             HirStmt::Assign { name, value } => {
                 let raw_val = self.lower_expr(value);
                 if let Some(&local) = self.named_locals.get(name) {
+                    if self.weak_local_set.contains(&local) {
+                        let val_arg_ty = self.operand_ty(&raw_val);
+                        let new_cb = self.new_temp(TyKind::Int64);
+                        self.emit(MirStmt::Assign(
+                            new_cb,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_weak_downgrade".to_string(),
+                                args: vec![raw_val],
+                                arg_types: vec![val_arg_ty],
+                                ret_ty: TyKind::Int64,
+                            },
+                        ));
+                        let old_cb = self.new_temp(TyKind::Int64);
+                        self.emit(MirStmt::Assign(
+                            old_cb,
+                            MirRValue::Use(MirOperand::Local(local)),
+                        ));
+                        self.emit(MirStmt::Assign(
+                            local,
+                            MirRValue::Use(MirOperand::Local(new_cb)),
+                        ));
+                        let rel_dummy = self.new_temp(TyKind::Int64);
+                        self.emit(MirStmt::Assign(
+                            rel_dummy,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_arc_release".to_string(),
+                                args: vec![
+                                    MirOperand::ConstInt(crate::runtime::TAG_WEAK),
+                                    MirOperand::Local(old_cb),
+                                ],
+                                arg_types: vec![TyKind::Int64, TyKind::Int64],
+                                ret_ty: TyKind::Void,
+                            },
+                        ));
+                        return;
+                    }
                     let dest_ty = self.locals[local as usize].ty.clone();
                     if let Some(layout) = self.value_struct_layout(&dest_ty) {
                         self.assign_into_value_struct_slot(
@@ -2463,6 +2732,7 @@ impl MirBuilder {
                                 ));
                             }
                             self.emit_release_temp_box(box_tmp);
+                            self.emit_weak_locals_exit_cleanup();
                             self.set_terminator(
                                 self.current_block,
                                 MirTerminator::Return(MirOperand::ConstInt(
@@ -2502,6 +2772,7 @@ impl MirBuilder {
                             if let Some(cl) = temp_coerced_list {
                                 self.release_consumed_fresh_list_or_any_temp(&cl);
                             }
+                            self.emit_weak_locals_exit_cleanup();
                             self.set_terminator(
                                 self.current_block,
                                 MirTerminator::Return(MirOperand::ConstInt(
@@ -2534,6 +2805,7 @@ impl MirBuilder {
                         &sret_layout,
                     );
                     self.emit_owned_any_exit_cleanup(None);
+                    self.emit_weak_locals_exit_cleanup();
                     self.set_terminator(self.current_block, MirTerminator::ReturnVoid);
                 } else if self.box_struct_return {
                     let box_local = if let Some(s_layout) = self
@@ -2557,6 +2829,7 @@ impl MirBuilder {
                         box_local
                     };
                     self.emit_owned_any_exit_cleanup(Some(box_local));
+                    self.emit_weak_locals_exit_cleanup();
                     self.set_terminator(
                         self.current_block,
                         MirTerminator::Return(MirOperand::Local(box_local)),
@@ -2566,6 +2839,7 @@ impl MirBuilder {
                     let cur_ret_ty = self.current_return_ty.clone();
                     if cur_ret_ty == TyKind::Void {
                         self.emit_owned_any_exit_cleanup(None);
+                        self.emit_weak_locals_exit_cleanup();
                         self.set_terminator(self.current_block, MirTerminator::ReturnVoid);
                         return;
                     }
@@ -2582,6 +2856,7 @@ impl MirBuilder {
                             },
                         ));
                         self.emit_owned_any_exit_cleanup(None);
+                        self.emit_weak_locals_exit_cleanup();
                         self.set_terminator(self.current_block, MirTerminator::Return(ret_val));
                         return;
                     }
@@ -2612,6 +2887,7 @@ impl MirBuilder {
                         _ => None,
                     };
                     self.emit_owned_any_exit_cleanup(skip_any);
+                    self.emit_weak_locals_exit_cleanup();
                     self.set_terminator(self.current_block, MirTerminator::Return(ret_val));
                 }
             }
@@ -2620,6 +2896,7 @@ impl MirBuilder {
                     self.emit_finish_and_return(None);
                 } else if self.sret_local.is_some() || self.current_return_ty == TyKind::Void {
                     self.emit_owned_any_exit_cleanup(None);
+                    self.emit_weak_locals_exit_cleanup();
                     self.set_terminator(self.current_block, MirTerminator::ReturnVoid);
                 } else {
                     if self.current_return_ty == TyKind::Any && !self.box_struct_return {
@@ -2649,6 +2926,7 @@ impl MirBuilder {
                         }
                     };
                     self.emit_owned_any_exit_cleanup(None);
+                    self.emit_weak_locals_exit_cleanup();
                     self.set_terminator(self.current_block, MirTerminator::Return(default_val));
                 }
             }
@@ -2740,6 +3018,61 @@ impl MirBuilder {
                 }
             }
             HirStmt::CaptureSet { idx, value, ty } => {
+                if self.current_weak_capture_indices.contains(idx) {
+                    let raw_val = self.lower_expr(value);
+                    let val_arg_ty = self.operand_ty(&raw_val);
+                    let new_cb = self.new_temp(TyKind::Int64);
+                    self.emit(MirStmt::Assign(
+                        new_cb,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_weak_downgrade".to_string(),
+                            args: vec![raw_val],
+                            arg_types: vec![val_arg_ty],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ));
+                    let env_local = self.named_locals.get("__env").copied().unwrap_or(0);
+                    let tmp = self.new_temp(TyKind::Int64);
+                    self.emit(MirStmt::Assign(
+                        tmp,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_closure_set_env".to_string(),
+                            args: vec![
+                                MirOperand::Local(env_local),
+                                MirOperand::ConstInt(*idx as i64),
+                                MirOperand::Local(new_cb),
+                            ],
+                            arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                            ret_ty: TyKind::Void,
+                        },
+                    ));
+                    self.emit(MirStmt::Assign(
+                        tmp,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_closure_set_env_tag".to_string(),
+                            args: vec![
+                                MirOperand::Local(env_local),
+                                MirOperand::ConstInt(*idx as i64),
+                                MirOperand::ConstInt(crate::runtime::TAG_WEAK),
+                            ],
+                            arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                            ret_ty: TyKind::Void,
+                        },
+                    ));
+                    self.emit(MirStmt::Assign(
+                        tmp,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_arc_release".to_string(),
+                            args: vec![
+                                MirOperand::ConstInt(crate::runtime::TAG_WEAK),
+                                MirOperand::Local(new_cb),
+                            ],
+                            arg_types: vec![TyKind::Int64, TyKind::Int64],
+                            ret_ty: TyKind::Void,
+                        },
+                    ));
+                    return;
+                }
                 let raw_val = self.lower_expr(value);
                 let val_ty = value.ty();
                 let mut temp_box = None;
@@ -3127,6 +3460,7 @@ impl MirBuilder {
         else_body: &[HirStmt],
     ) {
         let cond_val = self.lower_expr(cond);
+        self.flush_ephemeral_arc_temps(None);
         let then_block = self.new_block();
         let merge_block = self.new_block();
 
@@ -3166,6 +3500,7 @@ impl MirBuilder {
                 let elif_then = self.new_block();
                 let elif_else = self.new_block();
                 let elif_cond_val = self.lower_expr(elif_cond);
+                self.flush_ephemeral_arc_temps(None);
                 self.set_terminator(
                     self.current_block,
                     MirTerminator::Branch {
@@ -3201,6 +3536,7 @@ impl MirBuilder {
 
         self.current_block = cond_block;
         let cond_val = self.lower_expr(cond);
+        self.flush_ephemeral_arc_temps(None);
         self.set_terminator(
             self.current_block,
             MirTerminator::Branch {
@@ -3270,6 +3606,7 @@ impl MirBuilder {
             self.emit(MirStmt::Assign(iter_local, MirRValue::Use(iter_val.clone())));
             self.zero_moved_temp_in_loop(&iter_val);
         }
+        self.flush_ephemeral_arc_temps(None);
 
         let val_struct_layout = self.value_struct_layout(&var_ty);
         let use_dynamic_tag = val_struct_layout.is_none()
@@ -3550,6 +3887,7 @@ impl MirBuilder {
 
         self.emit(MirStmt::Assign(index_local, MirRValue::Use(start_val)));
         self.emit(MirStmt::Assign(stop_local, MirRValue::Use(stop_val)));
+        self.flush_ephemeral_arc_temps(None);
 
         if let Some(step) = constant_step {
             self.lower_constant_step_range(index_local, stop_local, var_local, step, body);
@@ -3951,7 +4289,15 @@ impl MirBuilder {
         // Lower each statement in the try body, checking for exceptions after each
         let saved_try_locals = self.named_locals.clone();
         for stmt in body {
+            if self.block_terminated(self.current_block) {
+                break;
+            }
             self.lower_stmt(stmt);
+            if matches!(stmt, HirStmt::Return(_)) {
+                self.pending_ephemeral_arc_temps.clear();
+            } else {
+                self.flush_ephemeral_arc_temps(None);
+            }
             // After each statement, check if an exception was raised
             if !self.block_terminated(self.current_block) {
                 let has_exc = self.new_temp(TyKind::Bool);
@@ -4057,6 +4403,7 @@ impl MirBuilder {
                 ret_ty: TyKind::Void,
             },
         ));
+        self.flush_ephemeral_arc_temps(None);
         self.emit_post_raise_terminator();
     }
 
@@ -4071,6 +4418,7 @@ impl MirBuilder {
                 ret_ty: TyKind::Void,
             },
         ));
+        self.flush_ephemeral_arc_temps(None);
         self.emit_post_raise_terminator();
     }
 
@@ -4080,6 +4428,7 @@ impl MirBuilder {
             self.set_terminator(self.current_block, MirTerminator::Goto(except_block));
         } else if self.current_return_ty == TyKind::Void || self.sret_local.is_some() {
             self.emit_owned_any_exit_cleanup(None);
+            self.emit_weak_locals_exit_cleanup();
             self.set_terminator(self.current_block, MirTerminator::ReturnVoid);
         } else {
             // Outside try: return from function with default value matching exact return type
@@ -4110,6 +4459,7 @@ impl MirBuilder {
                 }
             };
             self.emit_owned_any_exit_cleanup(None);
+            self.emit_weak_locals_exit_cleanup();
             self.set_terminator(self.current_block, MirTerminator::Return(default_val));
         }
     }
@@ -4129,6 +4479,41 @@ impl MirBuilder {
             }
             HirExpr::Var { name, ty } => {
                 if let Some(&local) = self.named_locals.get(name) {
+                    if self.weak_local_set.contains(&local) {
+                        let load_ty = if self.is_arc_pointer_ty(ty) {
+                            ty.clone()
+                        } else {
+                            self.weak_local_value_tys
+                                .get(&local)
+                                .cloned()
+                                .unwrap_or(TyKind::Object)
+                        };
+                        let dst = self.new_arc_temp(load_ty.clone());
+                        self.pending_ephemeral_arc_temps.push(dst);
+                        self.emit(MirStmt::Assign(
+                            dst,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_weak_load".to_string(),
+                                args: vec![MirOperand::Local(local)],
+                                arg_types: vec![TyKind::Int64],
+                                ret_ty: load_ty,
+                            },
+                        ));
+                        if *ty == TyKind::Bool {
+                            let btmp = self.new_temp(TyKind::Bool);
+                            self.emit(MirStmt::Assign(
+                                btmp,
+                                MirRValue::BinaryOp(
+                                    BinaryOp::Ne,
+                                    MirOperand::Local(dst),
+                                    MirOperand::ConstInt(0),
+                                    TyKind::Bool,
+                                ),
+                            ));
+                            return MirOperand::Local(btmp);
+                        }
+                        return MirOperand::Local(dst);
+                    }
                     let local_op = MirOperand::Local(local);
                     let stored_ty = self.locals[local as usize].ty.clone();
                     if let Some(s_layout) = self.value_struct_layout(ty) {
@@ -4979,6 +5364,7 @@ impl MirBuilder {
                         root_base,
                         total_offset,
                         &field_layout,
+                        field_ty,
                         check_null,
                     );
                 }
@@ -6667,6 +7053,145 @@ impl MirBuilder {
                 // Set captured values (with ARC tags so heap captures are properly retained/released)
                 let dummy = self.new_temp(TyKind::Int64);
                 for (i, (cap_name, cap_ty)) in captures.iter().enumerate() {
+                    let is_weak_cap = self
+                        .func_weak_captures
+                        .get(func_name)
+                        .is_some_and(|set| set.contains(&i))
+                        || self
+                            .named_locals
+                            .get(cap_name)
+                            .is_some_and(|id| self.weak_local_set.contains(id))
+                        || self
+                            .current_capture_indices
+                            .get(cap_name)
+                            .is_some_and(|idx| self.current_weak_capture_indices.contains(idx));
+                    if is_weak_cap {
+                        let mut temp_weak_cb = None;
+                        let mut temp_strong_obj = None;
+                        let cb_op = if let Some(&local) = self.named_locals.get(cap_name) {
+                            if self.weak_local_set.contains(&local) {
+                                MirOperand::Local(local)
+                            } else {
+                                let arg_ty = self.operand_ty(&MirOperand::Local(local));
+                                let new_cb = self.new_temp(TyKind::Int64);
+                                self.emit(MirStmt::Assign(
+                                    new_cb,
+                                    MirRValue::RuntimeCall {
+                                        func: "talqor_weak_downgrade".to_string(),
+                                        args: vec![MirOperand::Local(local)],
+                                        arg_types: vec![arg_ty],
+                                        ret_ty: TyKind::Int64,
+                                    },
+                                ));
+                                temp_weak_cb = Some(new_cb);
+                                MirOperand::Local(new_cb)
+                            }
+                        } else if let Some(&outer_idx) = self.current_capture_indices.get(cap_name)
+                        {
+                            let outer_env = self.named_locals.get("__env").copied().unwrap_or(0);
+                            if self.current_weak_capture_indices.contains(&outer_idx) {
+                                let cb_tmp = self.new_temp(TyKind::Int64);
+                                self.emit(MirStmt::Assign(
+                                    cb_tmp,
+                                    MirRValue::RuntimeCall {
+                                        func: "talqor_closure_get_env".to_string(),
+                                        args: vec![
+                                            MirOperand::Local(outer_env),
+                                            MirOperand::ConstInt(outer_idx as i64),
+                                        ],
+                                        arg_types: vec![TyKind::Int64, TyKind::Int64],
+                                        ret_ty: TyKind::Int64,
+                                    },
+                                ));
+                                temp_weak_cb = Some(cb_tmp);
+                                MirOperand::Local(cb_tmp)
+                            } else {
+                                let obj_tmp = self.new_temp(TyKind::Int64);
+                                self.emit(MirStmt::Assign(
+                                    obj_tmp,
+                                    MirRValue::RuntimeCall {
+                                        func: "talqor_closure_get_env".to_string(),
+                                        args: vec![
+                                            MirOperand::Local(outer_env),
+                                            MirOperand::ConstInt(outer_idx as i64),
+                                        ],
+                                        arg_types: vec![TyKind::Int64, TyKind::Int64],
+                                        ret_ty: TyKind::Int64,
+                                    },
+                                ));
+                                let cb_tmp = self.new_temp(TyKind::Int64);
+                                self.emit(MirStmt::Assign(
+                                    cb_tmp,
+                                    MirRValue::RuntimeCall {
+                                        func: "talqor_weak_downgrade".to_string(),
+                                        args: vec![MirOperand::Local(obj_tmp)],
+                                        arg_types: vec![TyKind::Int64],
+                                        ret_ty: TyKind::Int64,
+                                    },
+                                ));
+                                temp_weak_cb = Some(cb_tmp);
+                                temp_strong_obj = Some(obj_tmp);
+                                MirOperand::Local(cb_tmp)
+                            }
+                        } else {
+                            MirOperand::ConstInt(0)
+                        };
+                        self.emit(MirStmt::Assign(
+                            dummy,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_closure_set_env".to_string(),
+                                args: vec![
+                                    MirOperand::Local(tmp),
+                                    MirOperand::ConstInt(i as i64),
+                                    cb_op,
+                                ],
+                                arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                                ret_ty: TyKind::Void,
+                            },
+                        ));
+                        self.emit(MirStmt::Assign(
+                            dummy,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_closure_set_env_tag".to_string(),
+                                args: vec![
+                                    MirOperand::Local(tmp),
+                                    MirOperand::ConstInt(i as i64),
+                                    MirOperand::ConstInt(crate::runtime::TAG_WEAK),
+                                ],
+                                arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                                ret_ty: TyKind::Void,
+                            },
+                        ));
+                        if let Some(cb_id) = temp_weak_cb {
+                            self.emit(MirStmt::Assign(
+                                dummy,
+                                MirRValue::RuntimeCall {
+                                    func: "talqor_arc_release".to_string(),
+                                    args: vec![
+                                        MirOperand::ConstInt(crate::runtime::TAG_WEAK),
+                                        MirOperand::Local(cb_id),
+                                    ],
+                                    arg_types: vec![TyKind::Int64, TyKind::Int64],
+                                    ret_ty: TyKind::Void,
+                                },
+                            ));
+                        }
+                        if let Some(obj_id) = temp_strong_obj {
+                            self.emit(MirStmt::Assign(
+                                dummy,
+                                MirRValue::RuntimeCall {
+                                    func: "talqor_arc_release".to_string(),
+                                    args: vec![
+                                        MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
+                                        MirOperand::Local(obj_id),
+                                    ],
+                                    arg_types: vec![TyKind::Int64, TyKind::Int64],
+                                    ret_ty: TyKind::Void,
+                                },
+                            ));
+                        }
+                        continue;
+                    }
                     let raw_cap_val = if let Some(&local) = self.named_locals.get(cap_name) {
                         MirOperand::Local(local)
                     } else {
@@ -6856,6 +7381,64 @@ impl MirBuilder {
                 } else {
                     MirOperand::ConstInt(0)
                 };
+                if self.current_weak_capture_indices.contains(idx) {
+                    let cb_tmp = self.new_temp(TyKind::Int64);
+                    self.emit(MirStmt::Assign(
+                        cb_tmp,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_closure_get_env".to_string(),
+                            args: vec![env, MirOperand::ConstInt(*idx as i64)],
+                            arg_types: vec![TyKind::Int64, TyKind::Int64],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ));
+                    let load_ty = if self.is_arc_pointer_ty(ty) {
+                        ty.clone()
+                    } else {
+                        self.current_weak_capture_tys
+                            .get(idx)
+                            .cloned()
+                            .unwrap_or(TyKind::Object)
+                    };
+                    let dst = self.new_arc_temp(load_ty.clone());
+                    self.pending_ephemeral_arc_temps.push(dst);
+                    self.emit(MirStmt::Assign(
+                        dst,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_weak_load".to_string(),
+                            args: vec![MirOperand::Local(cb_tmp)],
+                            arg_types: vec![TyKind::Int64],
+                            ret_ty: load_ty,
+                        },
+                    ));
+                    let rel_dummy = self.new_temp(TyKind::Int64);
+                    self.emit(MirStmt::Assign(
+                        rel_dummy,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_arc_release".to_string(),
+                            args: vec![
+                                MirOperand::ConstInt(crate::runtime::TAG_WEAK),
+                                MirOperand::Local(cb_tmp),
+                            ],
+                            arg_types: vec![TyKind::Int64, TyKind::Int64],
+                            ret_ty: TyKind::Void,
+                        },
+                    ));
+                    if *ty == TyKind::Bool {
+                        let btmp = self.new_temp(TyKind::Bool);
+                        self.emit(MirStmt::Assign(
+                            btmp,
+                            MirRValue::BinaryOp(
+                                BinaryOp::Ne,
+                                MirOperand::Local(dst),
+                                MirOperand::ConstInt(0),
+                                TyKind::Bool,
+                            ),
+                        ));
+                        return MirOperand::Local(btmp);
+                    }
+                    return MirOperand::Local(dst);
+                }
                 if let Some(s_layout) = self.value_struct_layout(ty) {
                     let box_tmp = self.new_temp(TyKind::Int64);
                     self.emit(MirStmt::Assign(
@@ -7781,9 +8364,33 @@ impl MirBuilder {
     /// function-exit ARC cleanup releases it.
     fn lower_run_task(&mut self, task_expr: &HirExpr, ret_ty: TyKind) -> MirOperand {
         let task_val = self.lower_expr(task_expr);
-        // Copy into a named local so ARC cleanup sees it.
+        // Copy into a temp local so ARC cleanup sees it, transferring `+1` ownership
+        // from fresh temps (or retaining named locals) to avoid double-release.
+        let is_fresh_task_temp = matches!(
+            task_val,
+            MirOperand::Local(id)
+                if self.temp_locals.contains(&id) && !self.moved_locals.contains(&id)
+        );
+        self.mark_moved_if_pointer_temp(&task_val, &TyKind::Task);
         let task_local = self.new_temp(TyKind::Task);
-        self.emit(MirStmt::Assign(task_local, MirRValue::Use(task_val)));
+        self.emit(MirStmt::Assign(task_local, MirRValue::Use(task_val.clone())));
+        if is_fresh_task_temp {
+            self.zero_moved_temp_in_loop(&task_val);
+        } else {
+            let ret_dummy = self.new_temp(TyKind::Int64);
+            self.emit(MirStmt::Assign(
+                ret_dummy,
+                MirRValue::RuntimeCall {
+                    func: "talqor_arc_retain".to_string(),
+                    args: vec![
+                        MirOperand::ConstInt(crate::runtime::TAG_TASK),
+                        MirOperand::Local(task_local),
+                    ],
+                    arg_types: vec![TyKind::Int64, TyKind::Int64],
+                    ret_ty: TyKind::Void,
+                },
+            ));
+        }
 
         let dummy = self.new_temp(TyKind::Int64);
         self.emit(MirStmt::Assign(
@@ -7921,6 +8528,7 @@ impl MirBuilder {
                 ret_ty: TyKind::Void,
             },
         ));
+        self.emit_weak_locals_exit_cleanup();
         self.set_terminator(
             self.current_block,
             MirTerminator::Return(MirOperand::ConstInt(crate::runtime::TASK_PENDING)),
@@ -8414,13 +9022,20 @@ impl MirBuilder {
         if has_init {
             for field_layout in &layout.fields {
                 if let Some(default_expr) = find_default(field_layout.field_idx) {
-                    self.emit_store_fixed_field(
-                        MirOperand::Local(obj_local),
-                        field_layout.byte_offset,
-                        field_layout,
-                        &default_expr,
-                        0,
-                    );
+                    if matches!(field_layout.storage, MirFieldStorageKind::WeakPtr)
+                        && matches!(default_expr, HirExpr::NoneLit)
+                        && !is_stack_slot
+                    {
+                        // Heap objects from `talqor_obj_alloc_meta` already zero-initialize weak slots to `0` (`none`).
+                    } else {
+                        self.emit_store_fixed_field(
+                            MirOperand::Local(obj_local),
+                            field_layout.byte_offset,
+                            field_layout,
+                            &default_expr,
+                            0,
+                        );
+                    }
                 } else {
                     self.emit_init_uninitialized_field(
                         MirOperand::Local(obj_local),
@@ -8467,21 +9082,35 @@ impl MirBuilder {
             for field_layout in &layout.fields {
                 let fidx = field_layout.field_idx;
                 if let Some(arg_expr) = args.get(fidx) {
-                    self.emit_store_fixed_field(
-                        MirOperand::Local(obj_local),
-                        field_layout.byte_offset,
-                        field_layout,
-                        arg_expr,
-                        0,
-                    );
+                    if matches!(field_layout.storage, MirFieldStorageKind::WeakPtr)
+                        && matches!(arg_expr, HirExpr::NoneLit)
+                        && !is_stack_slot
+                    {
+                        // Heap objects from `talqor_obj_alloc_meta` already zero-initialize weak slots to `0` (`none`).
+                    } else {
+                        self.emit_store_fixed_field(
+                            MirOperand::Local(obj_local),
+                            field_layout.byte_offset,
+                            field_layout,
+                            arg_expr,
+                            0,
+                        );
+                    }
                 } else if let Some(default_expr) = find_default(fidx) {
-                    self.emit_store_fixed_field(
-                        MirOperand::Local(obj_local),
-                        field_layout.byte_offset,
-                        field_layout,
-                        &default_expr,
-                        0,
-                    );
+                    if matches!(field_layout.storage, MirFieldStorageKind::WeakPtr)
+                        && matches!(default_expr, HirExpr::NoneLit)
+                        && !is_stack_slot
+                    {
+                        // Heap objects from `talqor_obj_alloc_meta` already zero-initialize weak slots to `0` (`none`).
+                    } else {
+                        self.emit_store_fixed_field(
+                            MirOperand::Local(obj_local),
+                            field_layout.byte_offset,
+                            field_layout,
+                            &default_expr,
+                            0,
+                        );
+                    }
                 } else {
                     self.emit_init_uninitialized_field(
                         MirOperand::Local(obj_local),
@@ -8598,6 +9227,18 @@ impl MirBuilder {
                         base_op,
                         total_offset,
                         *tag,
+                        MirOperand::ConstInt(0),
+                        0,
+                        0,
+                    );
+                }
+            }
+            MirFieldStorageKind::WeakPtr => {
+                if is_stack_slot {
+                    self.emit_obj_store_ptr(
+                        base_op,
+                        total_offset,
+                        crate::runtime::TAG_WEAK,
                         MirOperand::ConstInt(0),
                         0,
                         0,
@@ -10558,6 +11199,7 @@ impl MirBuilder {
         root_base: MirOperand,
         total_offset: i64,
         field_layout: &MirFieldLayout,
+        proj_ty: &TyKind,
         check_null: i64,
     ) -> MirOperand {
         match &field_layout.storage {
@@ -10591,6 +11233,60 @@ impl MirBuilder {
                     *tag,
                     check_null,
                 );
+                MirOperand::Local(dst)
+            }
+            MirFieldStorageKind::WeakPtr => {
+                let result_ty = if self.is_arc_pointer_ty(proj_ty) {
+                    proj_ty.clone()
+                } else {
+                    field_layout.ty.clone()
+                };
+                if check_null == 1 && !self.block_terminated(self.current_block) {
+                    let is_null = self.new_temp(TyKind::Bool);
+                    self.emit(MirStmt::Assign(
+                        is_null,
+                        MirRValue::BinaryOp(
+                            BinaryOp::Eq,
+                            root_base.clone(),
+                            MirOperand::ConstInt(0),
+                            TyKind::Bool,
+                        ),
+                    ));
+                    let null_blk = self.new_block();
+                    let nonnull_blk = self.new_block();
+                    self.set_terminator(
+                        self.current_block,
+                        MirTerminator::Branch {
+                            cond: MirOperand::Local(is_null),
+                            then_block: null_blk,
+                            else_block: nonnull_blk,
+                        },
+                    );
+
+                    let saved_ephem = self.pending_ephemeral_arc_temps.clone();
+                    self.current_block = null_blk;
+                    self.emit_raise_void_runtime_error("talqor_null_obj_error");
+
+                    self.pending_ephemeral_arc_temps = saved_ephem;
+                    self.current_block = nonnull_blk;
+                }
+                let dst = self.new_arc_temp(result_ty.clone());
+                self.pending_ephemeral_arc_temps.push(dst);
+                let base_ty = self.operand_ty(&root_base);
+                let chk = if check_null == 2 { 1 } else { 0 };
+                self.emit(MirStmt::Assign(
+                    dst,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_obj_load_weak".to_string(),
+                        args: vec![
+                            root_base,
+                            MirOperand::ConstInt(total_offset),
+                            MirOperand::ConstInt(chk),
+                        ],
+                        arg_types: vec![base_ty, TyKind::Int64, TyKind::Int64],
+                        ret_ty: result_ty,
+                    },
+                ));
                 MirOperand::Local(dst)
             }
             MirFieldStorageKind::ScalarNullable => {
@@ -10767,6 +11463,59 @@ impl MirBuilder {
                         }
                     }
                 }
+            }
+            MirFieldStorageKind::WeakPtr => {
+                let val_op = self.lower_expr(val_expr);
+                if self.block_terminated(self.current_block) {
+                    return;
+                }
+                if check_null == 1 {
+                    let is_null = self.new_temp(TyKind::Bool);
+                    self.emit(MirStmt::Assign(
+                        is_null,
+                        MirRValue::BinaryOp(
+                            BinaryOp::Eq,
+                            base_op.clone(),
+                            MirOperand::ConstInt(0),
+                            TyKind::Bool,
+                        ),
+                    ));
+                    let null_blk = self.new_block();
+                    let nonnull_blk = self.new_block();
+                    self.set_terminator(
+                        self.current_block,
+                        MirTerminator::Branch {
+                            cond: MirOperand::Local(is_null),
+                            then_block: null_blk,
+                            else_block: nonnull_blk,
+                        },
+                    );
+
+                    let saved_ephem = self.pending_ephemeral_arc_temps.clone();
+                    self.current_block = null_blk;
+                    self.emit_raise_void_runtime_error("talqor_null_obj_error");
+
+                    self.pending_ephemeral_arc_temps = saved_ephem;
+                    self.current_block = nonnull_blk;
+                }
+                let base_ty = self.operand_ty(&base_op);
+                let val_ty = self.operand_ty(&val_op);
+                let chk = if check_null == 2 { 1 } else { 0 };
+                let dummy = self.new_temp(TyKind::Int64);
+                self.emit(MirStmt::Assign(
+                    dummy,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_obj_store_weak".to_string(),
+                        args: vec![
+                            base_op,
+                            MirOperand::ConstInt(total_offset),
+                            val_op,
+                            MirOperand::ConstInt(chk),
+                        ],
+                        arg_types: vec![base_ty, TyKind::Int64, val_ty, TyKind::Int64],
+                        ret_ty: TyKind::Void,
+                    },
+                ));
             }
             MirFieldStorageKind::DynamicAny => {
                 let raw = self.lower_expr(val_expr);
@@ -11152,6 +11901,23 @@ impl MirBuilder {
                         dst_base.clone(),
                         f_dst_off,
                         *tag,
+                        MirOperand::Local(v),
+                        0,
+                        cur_dst_chk,
+                    );
+                }
+                MirFieldStorageKind::WeakPtr => {
+                    let v = self.emit_obj_load_ptr(
+                        TyKind::Int64,
+                        src_base.clone(),
+                        f_src_off,
+                        crate::runtime::TAG_WEAK,
+                        cur_src_chk,
+                    );
+                    self.emit_obj_store_ptr(
+                        dst_base.clone(),
+                        f_dst_off,
+                        crate::runtime::TAG_WEAK,
                         MirOperand::Local(v),
                         0,
                         cur_dst_chk,
@@ -12914,6 +13680,28 @@ impl MirBuilder {
                         );
                     }
                 }
+                MirFieldStorageKind::WeakPtr => {
+                    let lp = b.emit_mem_load_i64(MirOperand::Local(lhs), off, 0);
+                    let rp = b.emit_mem_load_i64(MirOperand::Local(rhs), off, 0);
+                    let eq = b.new_temp(TyKind::Bool);
+                    b.emit(MirStmt::Assign(
+                        eq,
+                        MirRValue::BinaryOp(
+                            BinaryOp::Eq,
+                            MirOperand::Local(lp),
+                            MirOperand::Local(rp),
+                            TyKind::Bool,
+                        ),
+                    ));
+                    b.set_terminator(
+                        b.current_block,
+                        MirTerminator::Branch {
+                            cond: MirOperand::Local(eq),
+                            then_block: next_blk,
+                            else_block: ret_false_blk,
+                        },
+                    );
+                }
                 MirFieldStorageKind::DynamicAny => {
                     let lt = b.emit_mem_load_i64(MirOperand::Local(lhs), off + 8, 0);
                     let rt = b.emit_mem_load_i64(MirOperand::Local(rhs), off + 8, 0);
@@ -13173,12 +13961,43 @@ impl MirBuilder {
         }
     }
 
-    /// Widen a `Bool` operand to an `Int64` `0`/`1` value for `bool?` or `any` storage.
+    /// Widen a `Bool` operand to an `Int64` `0`/`1` value for `bool?`, `list[bool]`, field, or `any` storage.
     fn ensure_i64_from_bool(&mut self, op: MirOperand) -> MirOperand {
         match op {
             MirOperand::ConstBool(b) => MirOperand::ConstInt(if b { 1 } else { 0 }),
             MirOperand::ConstInt(_) => op,
             other => {
+                let op_ty = self.operand_ty(&other);
+                if op_ty == TyKind::Int64 {
+                    return other;
+                }
+                if op_ty == TyKind::Bool {
+                    if self.block_terminated(self.current_block) {
+                        return MirOperand::ConstInt(0);
+                    }
+                    let dst = self.new_temp(TyKind::Int64);
+                    let one_blk = self.new_block();
+                    let zero_blk = self.new_block();
+                    let merge_blk = self.new_block();
+                    self.set_terminator(
+                        self.current_block,
+                        MirTerminator::Branch {
+                            cond: other,
+                            then_block: one_blk,
+                            else_block: zero_blk,
+                        },
+                    );
+                    self.current_block = one_blk;
+                    self.emit(MirStmt::Assign(dst, MirRValue::Use(MirOperand::ConstInt(1))));
+                    self.set_terminator(one_blk, MirTerminator::Goto(merge_blk));
+
+                    self.current_block = zero_blk;
+                    self.emit(MirStmt::Assign(dst, MirRValue::Use(MirOperand::ConstInt(0))));
+                    self.set_terminator(zero_blk, MirTerminator::Goto(merge_blk));
+
+                    self.current_block = merge_blk;
+                    return MirOperand::Local(dst);
+                }
                 let itmp = self.new_temp(TyKind::Int64);
                 self.emit(MirStmt::Assign(
                     itmp,
@@ -13315,6 +14134,61 @@ impl MirBuilder {
                 MirRValue::RuntimeCall {
                     func: "talqor_arc_release".to_string(),
                     args: vec![MirOperand::Local(tag_local), MirOperand::Local(val_local)],
+                    arg_types: vec![TyKind::Int64, TyKind::Int64],
+                    ret_ty: TyKind::Void,
+                },
+            ));
+        }
+    }
+
+    fn flush_ephemeral_arc_temps(&mut self, keep_local: Option<LocalId>) {
+        if self.pending_ephemeral_arc_temps.is_empty() {
+            return;
+        }
+        if self.block_terminated(self.current_block) {
+            self.pending_ephemeral_arc_temps.clear();
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_ephemeral_arc_temps);
+        for tid in pending {
+            if Some(tid) == keep_local || self.moved_locals.contains(&tid) {
+                continue;
+            }
+            let tag = self.locals[tid as usize].ty.tag();
+            if crate::runtime::is_arc_tag(tag) {
+                let rel_dummy = self.new_temp(TyKind::Int64);
+                self.emit(MirStmt::Assign(
+                    rel_dummy,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_arc_release".to_string(),
+                        args: vec![MirOperand::ConstInt(tag), MirOperand::Local(tid)],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Void,
+                    },
+                ));
+                self.emit(MirStmt::Assign(
+                    tid,
+                    MirRValue::Use(MirOperand::ConstInt(0)),
+                ));
+            }
+        }
+    }
+
+    fn emit_weak_locals_exit_cleanup(&mut self) {
+        if self.weak_locals.is_empty() {
+            return;
+        }
+        let entries = self.weak_locals.clone();
+        for w_local in entries {
+            let dummy = self.new_temp(TyKind::Int64);
+            self.emit(MirStmt::Assign(
+                dummy,
+                MirRValue::RuntimeCall {
+                    func: "talqor_arc_release".to_string(),
+                    args: vec![
+                        MirOperand::ConstInt(crate::runtime::TAG_WEAK),
+                        MirOperand::Local(w_local),
+                    ],
                     arg_types: vec![TyKind::Int64, TyKind::Int64],
                     ret_ty: TyKind::Void,
                 },
@@ -14507,6 +15381,7 @@ mod tests {
                     default: Some(HirExpr::NoneLit),
                     is_private: false,
                     is_const: false,
+                    is_weak: false,
                 }],
                 methods: vec![],
                 static_methods: vec![],
@@ -14528,6 +15403,7 @@ mod tests {
                 return_ty: node_ty.clone(),
                 is_closure_body: false,
                 captures: vec![],
+                weak_captures: HashSet::new(),
                 is_async: false,
                 body: vec![
                     // `let act: any = raw[0]; if act == "relu" { ... }`
@@ -17313,6 +18189,7 @@ mod tests {
                 default: Some(HirExpr::IntLit(0)),
                 is_private: false,
                 is_const: false,
+                is_weak: false,
             }],
             methods: vec![],
             static_methods: vec![],
@@ -17326,6 +18203,7 @@ mod tests {
             return_ty: TyKind::Int64,
             is_closure_body: false,
             captures: vec![],
+            weak_captures: HashSet::new(),
             is_async: false,
             body: vec![
                 // if !CONST_BOOL { raise str(901) }
@@ -18200,6 +19078,1247 @@ mod tests {
         );
         for level in [OptLevel::O0, OptLevel::O1, OptLevel::O2] {
             run_mir_via_jit(source_to_mir(utf8_and_const_str_src), level);
+        }
+    }
+
+    /// Helper for Milestone 2D tests: flushes any leftover thread-local cycle-collector
+    /// candidates before snapshotting RuntimeCounters, verifies MidMIR + LowMIR across
+    /// every function at `level`, executes via Cranelift JIT, and returns
+    /// `(allocs_delta, deallocs_delta, retains_delta, releases_delta)`.
+    fn verify_and_measure_2d_jit(mut mir: MirModule, level: OptLevel) -> (u64, u64, u64, u64) {
+        let const_keys = collect_module_const_keys(&mir);
+        optimize_module(&mut mir, OptimizeOptions::new(level))
+            .unwrap_or_else(|e| panic!("optimize_module ({}) failed: {}", level.as_str(), e));
+        crate::mir::opt::verify_module(&mir)
+            .unwrap_or_else(|e| panic!("verify_module ({}) failed: {}", level.as_str(), e));
+        // `MidMIR` requires unreachable blocks to have been pruned by `CfgSimplifyPass` (`O1`/`O2`).
+        if level != OptLevel::O0 {
+            for func in &mir.functions {
+                let mid = crate::mir::mid::MidFunction::from_mir(func).unwrap_or_else(|e| {
+                    panic!(
+                        "MidFunction::from_mir ({}) failed on {}: {}",
+                        level.as_str(),
+                        func.name,
+                        e
+                    )
+                });
+                let low = crate::mir::low::LowFunction::from_mid(&mid).unwrap_or_else(|e| {
+                    panic!(
+                        "LowFunction::from_mid ({}) failed on {}: {}",
+                        level.as_str(),
+                        func.name,
+                        e
+                    )
+                });
+                low.verify().unwrap_or_else(|e| {
+                    panic!(
+                        "LowFunction::verify ({}) failed on {}: {}",
+                        level.as_str(),
+                        func.name,
+                        e
+                    )
+                });
+            }
+        }
+
+        let mut measured = None;
+        for _attempt in 0..3 {
+            let mut jit = crate::codegen::JitCompiler::new().expect("JitCompiler::new failed");
+            let _guard = crate::runtime::runtime_counter_test_lock();
+            crate::runtime::talqor_clear_exception();
+            if !const_keys.is_empty() {
+                crate::runtime::clear_module_consts_for_test(&const_keys);
+            }
+            let _ = crate::runtime::talqor_gc_collect();
+            crate::runtime::runtime_counters_set_enabled(true);
+            let before = crate::runtime::runtime_counters_snapshot();
+            let res = jit.compile_and_run(&mir);
+            let had_exc = crate::runtime::talqor_has_exception() != 0;
+            let exc_msg = if had_exc {
+                let exc_ptr = crate::runtime::talqor_get_exception();
+                let msg = if exc_ptr == 0 {
+                    "<null exception>".to_string()
+                } else {
+                    unsafe { (&*(exc_ptr as *const crate::runtime::TalqorString)).value.clone() }
+                };
+                crate::runtime::talqor_arc_release(crate::runtime::TAG_STRING, exc_ptr);
+                crate::runtime::talqor_clear_exception();
+                Some(msg)
+            } else {
+                None
+            };
+            if !const_keys.is_empty() {
+                crate::runtime::clear_module_consts_for_test(&const_keys);
+            }
+            let after = crate::runtime::runtime_counters_snapshot();
+            crate::runtime::runtime_counters_set_enabled(false);
+            drop(_guard);
+
+            res.unwrap_or_else(|e| {
+                panic!(
+                    "JIT execution ({}) failed with runtime error: {}",
+                    level.as_str(),
+                    e
+                )
+            });
+            if let Some(msg) = exc_msg {
+                panic!(
+                    "JIT execution ({}) raised exception: {}",
+                    level.as_str(),
+                    msg
+                );
+            }
+            if after.arc_retain_calls >= before.arc_retain_calls
+                && after.arc_release_calls >= before.arc_release_calls
+                && after.arc_deallocations >= before.arc_deallocations
+                && after.allocation_count >= before.allocation_count
+            {
+                measured = Some((
+                    after.allocation_count - before.allocation_count,
+                    after.arc_deallocations - before.arc_deallocations,
+                    after.arc_retain_calls - before.arc_retain_calls,
+                    after.arc_release_calls - before.arc_release_calls,
+                ));
+                break;
+            }
+        }
+        measured.expect("failed to capture monotonic RuntimeCounters delta")
+    }
+
+    #[test]
+    fn milestone_2d_doubly_linked_list_weak_prev_deterministic_reclamation_and_layout_flags() {
+        let src = r#"
+            class WeakOnly {
+                val: int = 0
+                weak link: WeakOnly? = none
+            }
+
+            class DNode {
+                val: int = 0
+                next: DNode? = none
+                weak prev: DNode? = none
+            }
+
+            fn build_and_traverse_100() -> int {
+                let head = DNode(0, none, none)
+                let tail = head
+                for i in 1..100 {
+                    let curr = DNode(i, none, tail)
+                    tail.next = curr
+                    tail = curr
+                }
+
+                // Forward traversal: 0 + 1 + ... + 99 = 4950
+                let fwd_sum = 0
+                let fwd_count = 0
+                let cursor: DNode? = head
+                while cursor != none {
+                    let cur_node = cursor
+                    if cur_node != none {
+                        fwd_sum += cur_node.val
+                        fwd_count += 1
+                        cursor = cur_node.next
+                    }
+                }
+                if fwd_count != 100 || fwd_sum != 4950 {
+                    raise str(1001)
+                }
+
+                // Backward traversal via `weak prev`: 99 + 98 + ... + 0 = 4950
+                let bwd_sum = 0
+                let bwd_count = 0
+                let back: DNode? = tail
+                while back != none {
+                    let back_node = back
+                    if back_node != none {
+                        bwd_sum += back_node.val
+                        bwd_count += 1
+                        let p = back_node.prev
+                        if p != none {
+                            back = p
+                        } else {
+                            back = none
+                        }
+                    }
+                }
+                if bwd_count != 100 || bwd_sum != 4950 {
+                    raise str(1002)
+                }
+
+                // Also verify weak-only class field assignment and read
+                let w1 = WeakOnly(7, none)
+                let w2 = WeakOnly(8, w1)
+                w1.link = w2
+                let up = w1.link
+                let bonus = 0
+                if up != none {
+                    bonus = up.val
+                }
+                return fwd_sum + bwd_sum + bonus
+            }
+
+            let total = build_and_traverse_100()
+            if total != 9908 {
+                raise str(total)
+            }
+            // All 100 DNode instances and WeakOnly nodes MUST already be deterministically
+            // reclaimed on scope exit because `weak prev` / `weak link` formed zero strong cycles!
+            let leftover_cycles = gc_collect()
+            if leftover_cycles != 0 {
+                raise str(1099)
+            }
+        "#;
+
+        let base_mir = source_to_mir(src);
+        let weak_only_layout = base_mir
+            .type_layouts
+            .get("WeakOnly")
+            .expect("missing WeakOnly layout");
+        assert_eq!(
+            weak_only_layout.slot_tags,
+            vec![crate::runtime::TAG_INT, crate::runtime::TAG_WEAK]
+        );
+        assert_eq!(
+            weak_only_layout.fields[1].storage,
+            MirFieldStorageKind::WeakPtr
+        );
+        assert!(weak_only_layout.has_arc_or_dynamic_slots());
+        assert_eq!(
+            weak_only_layout.flags & crate::runtime::META_NO_ARC_SLOTS,
+            0,
+            "class with weak slot must NOT set META_NO_ARC_SLOTS"
+        );
+        assert_eq!(
+            weak_only_layout.flags & crate::runtime::META_MAY_CYCLE,
+            0,
+            "class with ONLY scalar + weak slots must NOT set META_MAY_CYCLE"
+        );
+
+        let dnode_layout = base_mir
+            .type_layouts
+            .get("DNode")
+            .expect("missing DNode layout");
+        assert_eq!(
+            dnode_layout.slot_tags,
+            vec![
+                crate::runtime::TAG_INT,
+                crate::runtime::TAG_OBJECT,
+                crate::runtime::TAG_WEAK,
+            ]
+        );
+        assert_eq!(dnode_layout.fields[2].storage, MirFieldStorageKind::WeakPtr);
+        assert_ne!(
+            dnode_layout.flags & crate::runtime::META_MAY_CYCLE,
+            0,
+            "DNode has strong `next: DNode?` so META_MAY_CYCLE must be set"
+        );
+
+        let trav_fn = base_mir
+            .functions
+            .iter()
+            .find(|f| f.name == "build_and_traverse_100")
+            .expect("missing build_and_traverse_100");
+        let trav_calls = collect_runtime_calls(trav_fn);
+        assert!(trav_calls.contains(&"talqor_obj_load_weak"));
+        assert!(trav_calls.contains(&"talqor_obj_store_weak"));
+
+        for level in [OptLevel::O0, OptLevel::O1, OptLevel::O2] {
+            let (allocs_delta, deallocs_delta, _, _) =
+                verify_and_measure_2d_jit(source_to_mir(src), level);
+            assert!(
+                allocs_delta >= 102,
+                "expected >= 102 heap allocations for 100-node DLL at {}, got {}",
+                level.as_str(),
+                allocs_delta
+            );
+            assert_eq!(
+                deallocs_delta,
+                allocs_delta,
+                "100-node doubly-linked list leaked or double-freed at {} (allocs={}, deallocs={})",
+                level.as_str(),
+                allocs_delta,
+                deallocs_delta
+            );
+        }
+    }
+
+    #[test]
+    fn milestone_2d_local_let_weak_bare_weak_const_weak_immediate_expiration_and_loop_arc() {
+        let src = r#"
+            class Node {
+                val: int = 0
+                fn _init(val: int) {
+                    self.val = val
+                }
+            }
+
+            fn check_local_weak_forms() -> int {
+                let n: Node? = Node(42)
+                let weak w: Node? = n
+                weak w2 = n
+                const weak cw: Node? = n
+
+                if w == none || w2 == none || cw == none {
+                    raise str(2001)
+                }
+
+                let acc = 0
+                let u1: Node? = w
+                if u1 != none {
+                    acc += u1.val
+                }
+                u1 = none
+
+                let u2: Node? = w2
+                if u2 != none {
+                    acc += u2.val
+                }
+                u2 = none
+                let u3: Node? = cw
+                if u3 != none {
+                    acc += u3.val
+                }
+                u3 = none
+                if acc != 126 {
+                    raise str(2002)
+                }
+
+                // Loop weak loads and loop `let weak` pre-release conservation
+                let loop_sum = 0
+                for i in 0..30 {
+                    let weak lw: Node? = n
+                    let ulw: Node? = lw
+                    if ulw != none {
+                        loop_sum += ulw.val
+                    }
+                    ulw = none
+                    let uw: Node? = w
+                    if uw != none {
+                        loop_sum += uw.val
+                    }
+                    uw = none
+                }
+                if loop_sum != 2520 {
+                    raise str(2003)
+                }
+
+                // Drop strong owner `n = none`: all three weak locals MUST immediately become `none`!
+                n = none
+                if w != none || w2 != none || cw != none {
+                    raise str(2004)
+                }
+
+                // Reassign mutable `w` and `w2` to a new object `n2`, then clear `w = none`
+                let n2: Node? = Node(99)
+                w = n2
+                w2 = n2
+                w = w
+                if w == none || w2 == none {
+                    raise str(2005)
+                }
+                let uw2: Node? = w
+                if uw2 != none {
+                    acc += uw2.val
+                }
+                uw2 = none
+                w = none
+                // Clearing `w = none` must NOT drop `n2` or expire `w2`!
+                if w != none || n2 == none || w2 == none {
+                    raise str(2006)
+                }
+                n2 = none
+                if w2 != none {
+                    raise str(2007)
+                }
+
+                return acc + loop_sum
+            }
+
+            let ans = check_local_weak_forms()
+            if ans != 2745 {
+                raise str(ans)
+            }
+        "#;
+
+        let base_mir = source_to_mir(src);
+        let check_fn = base_mir
+            .functions
+            .iter()
+            .find(|f| f.name == "check_local_weak_forms")
+            .expect("missing check_local_weak_forms");
+        for w_name in ["w", "w2", "cw"] {
+            let w_local = check_fn
+                .locals
+                .iter()
+                .find(|l| l.name == w_name)
+                .unwrap_or_else(|| panic!("missing weak local `{}`", w_name));
+            assert_eq!(
+                w_local.ty,
+                TyKind::Int64,
+                "weak local `{}` MirLocal.ty must be TyKind::Int64 so emit_arc_cleanup does not TAG_OBJECT-release WeakControlBlock*",
+                w_name
+            );
+        }
+        let calls = collect_runtime_calls(check_fn);
+        assert!(calls.contains(&"talqor_weak_downgrade"));
+        assert!(calls.contains(&"talqor_weak_load"));
+
+        for level in [OptLevel::O0, OptLevel::O1, OptLevel::O2] {
+            let (allocs_delta, deallocs_delta, _, _) =
+                verify_and_measure_2d_jit(source_to_mir(src), level);
+            assert!(allocs_delta >= 2);
+            assert_eq!(
+                deallocs_delta,
+                allocs_delta,
+                "local weak bindings leaked or double-freed at {} (allocs={}, deallocs={})",
+                level.as_str(),
+                allocs_delta,
+                deallocs_delta
+            );
+        }
+    }
+
+    #[test]
+    fn milestone_2d_closure_weak_capture_and_async_weak_spill_across_await() {
+        let src = r#"
+            class Node {
+                val: int = 0
+                fn _init(val: int) {
+                    self.val = val
+                }
+            }
+
+            fn make_escaped_weak_reader(target: Node) -> Extended.Function {
+                let weak w: Node? = target
+                return fn () -> int {
+                    let up = w
+                    if up != none {
+                        return up.val
+                    }
+                    return -1
+                }
+            }
+
+            fn verify_weak_closures() -> int {
+                let n: Node? = Node(64)
+                let weak w: Node? = n
+                let get_opt = fn () -> Node? {
+                    return w
+                }
+                let get_val = fn () -> int {
+                    let up = w
+                    if up != none {
+                        return up.val
+                    }
+                    return -1
+                }
+
+                let first_opt = get_opt()
+                if first_opt == none {
+                    raise str(3001)
+                }
+                let first_v = 0
+                if first_opt != none {
+                    first_v = first_opt.val
+                }
+                // Release upgraded strong temporary reference before dropping `n`!
+                first_opt = none
+                if first_v != 64 || get_val() != 64 {
+                    raise str(3002)
+                }
+
+                // Escaped closure whose enclosing `let weak` frame already returned
+                let escaped_target: Node? = Node(88)
+                let escaped_reader: Extended.Function = () => -99
+                if escaped_target != none {
+                    escaped_reader = make_escaped_weak_reader(escaped_target)
+                }
+                if (int)(escaped_reader()) != 88 {
+                    raise str(3003)
+                }
+
+                // Dropping `n` and `escaped_target` MUST free both objects immediately
+                // even though `get_opt`, `get_val`, and `escaped_reader` are still alive!
+                n = none
+                escaped_target = none
+                if get_opt() != none || get_val() != -1 || (int)(escaped_reader()) != -1 {
+                    raise str(3004)
+                }
+                if gc_collect() != 0 {
+                    raise str(3005)
+                }
+
+                return first_v + 88
+            }
+
+            let out = verify_weak_closures()
+            if out != 152 {
+                raise str(out)
+            }
+        "#;
+
+        let base_mir = source_to_mir(src);
+        let maker_fn = base_mir
+            .functions
+            .iter()
+            .find(|f| f.name == "make_escaped_weak_reader")
+            .expect("missing make_escaped_weak_reader");
+        let saw_weak_env_tag = maker_fn.blocks.iter().flat_map(|b| &b.stmts).any(|s| {
+            matches!(
+                s,
+                MirStmt::Assign(_, MirRValue::RuntimeCall { func, args, .. })
+                    if func == "talqor_closure_set_env_tag"
+                        && args.get(2) == Some(&MirOperand::ConstInt(crate::runtime::TAG_WEAK))
+            )
+        });
+        assert!(
+            saw_weak_env_tag,
+            "ClosureCreate capturing weak local must set TAG_WEAK on closure env slot"
+        );
+
+        for level in [OptLevel::O0, OptLevel::O1, OptLevel::O2] {
+            let (allocs_delta, deallocs_delta, _, _) =
+                verify_and_measure_2d_jit(source_to_mir(src), level);
+            assert!(allocs_delta >= 4);
+            assert_eq!(
+                deallocs_delta,
+                allocs_delta,
+                "weak closure capture leaked or double-freed at {} (allocs={}, deallocs={})",
+                level.as_str(),
+                allocs_delta,
+                deallocs_delta
+            );
+        }
+
+        // Also verify async weak local spilling/reloading across `await` with `TAG_WEAK`
+        // both in MIR structure and end-to-end JIT execution via `RunTask`.
+        let async_parse_src = r#"
+            class Node {
+                val: int = 0
+                fn _init(val: int) {
+                    self.val = val
+                }
+            }
+            async fn step_val(v: int) -> int {
+                return v + 5
+            }
+            async fn hold_weak_across_await(n: Node) -> int {
+                let weak w: Node? = n
+                let delta = await step_val(10)
+                let up = w
+                if up != none {
+                    return up.val + delta
+                }
+                return -1
+            }
+        "#;
+        let async_mir = source_to_mir(async_parse_src);
+        let resume_fn = async_mir
+            .functions
+            .iter()
+            .find(|f| f.name == "hold_weak_across_await__resume")
+            .expect("missing hold_weak_across_await__resume");
+        let saw_weak_task_spill = resume_fn.blocks.iter().flat_map(|b| &b.stmts).any(|s| {
+            matches!(
+                s,
+                MirStmt::Assign(_, MirRValue::RuntimeCall { func, args, .. })
+                    if func == "talqor_task_set_local_ptr"
+                        && args.get(2) == Some(&MirOperand::ConstInt(crate::runtime::TAG_WEAK))
+            )
+        });
+        assert!(
+            saw_weak_task_spill,
+            "async f__resume must spill weak locals to ptr_slot_of with TAG_WEAK"
+        );
+
+        // Execute `hold_weak_across_await(Node(27))` inside a regular function (so function-exit
+        // `emit_arc_cleanup` runs, unlike top-level `__talqor_main`) across O0/O1/O2
+        let (prog, _) = crate::parser::parse(async_parse_src);
+        let mut async_hir = crate::hir::HirLowering::new_with_module_context(None)
+            .lower(&prog)
+            .expect("async HIR should lower");
+        async_hir.functions.push(HirFunction {
+            name: "drive_hold_weak".to_string(),
+            params: vec![],
+            return_ty: TyKind::Int64,
+            body: vec![HirStmt::Return(Some(HirExpr::RunTask {
+                task: Box::new(HirExpr::Call {
+                    func: "hold_weak_across_await".to_string(),
+                    args: vec![HirExpr::NewObject {
+                        class_name: "Node".to_string(),
+                        class_id: async_hir.classes[0].class_id,
+                        is_structure: false,
+                        num_fields: 1,
+                        args: vec![HirExpr::IntLit(27)],
+                        has_init: true,
+                    }],
+                    ty: TyKind::Task,
+                }),
+                ret_ty: TyKind::Int64,
+            }))],
+            is_closure_body: false,
+            captures: vec![],
+            weak_captures: HashSet::new(),
+            is_async: false,
+        });
+        async_hir.main_body = vec![
+            HirStmt::Let {
+                name: "res".to_string(),
+                ty: TyKind::Int64,
+                init: HirExpr::Call {
+                    func: "drive_hold_weak".to_string(),
+                    args: vec![],
+                    ty: TyKind::Int64,
+                },
+            },
+            HirStmt::If {
+                cond: HirExpr::Binary {
+                    op: BinaryOp::Ne,
+                    left: Box::new(HirExpr::Var {
+                        name: "res".to_string(),
+                        ty: TyKind::Int64,
+                    }),
+                    right: Box::new(HirExpr::IntLit(42)),
+                    ty: TyKind::Bool,
+                },
+                then_body: vec![HirStmt::Raise {
+                    expr: HirExpr::StrCall {
+                        arg: Box::new(HirExpr::Var {
+                            name: "res".to_string(),
+                            ty: TyKind::Int64,
+                        }),
+                        arg_ty: TyKind::Int64,
+                    },
+                }],
+                elif_branches: vec![],
+                else_body: vec![],
+            },
+        ];
+        for level in [OptLevel::O0, OptLevel::O1, OptLevel::O2] {
+            let (allocs_delta, deallocs_delta, _, _) =
+                verify_and_measure_2d_jit(MirBuilder::lower_module(&async_hir), level);
+            assert!(allocs_delta >= 2);
+            assert_eq!(
+                deallocs_delta,
+                allocs_delta,
+                "async weak spill across await leaked or double-freed at {} (allocs={}, deallocs={})",
+                level.as_str(),
+                allocs_delta,
+                deallocs_delta
+            );
+        }
+    }
+
+    #[test]
+    fn milestone_2d_trial_deletion_cycle_collector_strong_cycles_without_weak_and_live_rescue() {
+        let src = r#"
+            class CNode {
+                val: int = 0
+                next: CNode? = none
+                fn _init(val: int) {
+                    self.val = val
+                }
+            }
+
+            class RichCycle {
+                val: int = 0
+                label: str
+                nums: list[int]
+                next: RichCycle? = none
+                live_neighbor: CNode? = none
+                fn _init(val: int, label: str, nums: list[int], live_neighbor: CNode?) {
+                    self.val = val
+                    self.label = label
+                    self.nums = nums
+                    self.live_neighbor = live_neighbor
+                }
+            }
+
+            fn spawn_two_node_cycle_with_weak_observer() -> Extended.Function {
+                let a = CNode(10)
+                let b = CNode(20)
+                a.next = b
+                b.next = a
+                let weak obs: CNode? = a
+                return fn () -> bool {
+                    return obs == none
+                }
+            }
+
+            fn spawn_self_loop() {
+                let s = CNode(30)
+                s.next = s
+            }
+
+            fn spawn_three_node_ring() {
+                let a = CNode(1)
+                let b = CNode(2)
+                let c = CNode(3)
+                a.next = b
+                b.next = c
+                c.next = a
+            }
+
+            fn spawn_cyclic_any_list() {
+                let xs: Dataset.list = []
+                append(xs, xs)
+            }
+
+            fn spawn_rich_cycle_anchoring_live_neighbor(ext: CNode) {
+                let r1 = RichCycle(100, str(9100), [10, 20, 30], ext)
+                let r2 = RichCycle(200, str(9200), [40, 50], ext)
+                r1.next = r2
+                r2.next = r1
+            }
+
+            fn verify_cycle_collector() -> int {
+                let live_ext = CNode(777)
+                let is_pair_collected = spawn_two_node_cycle_with_weak_observer()
+                spawn_self_loop()
+                spawn_three_node_ring()
+                spawn_cyclic_any_list()
+                spawn_rich_cycle_anchoring_live_neighbor(live_ext)
+
+                let collected = gc_collect()
+                if collected < 2 {
+                    raise str(4001)
+                }
+                // WeakControlBlock targeting collected white cycle nodes must be cleared!
+                if !(bool)(is_pair_collected()) {
+                    raise str(4002)
+                }
+                // Live external neighbor referenced by collected cycle MUST be rescued untouched!
+                if live_ext.val != 777 {
+                    raise str(4003)
+                }
+                // Second gc_collect() with no new cyclic garbage returns 0
+                if gc_collect() != 0 {
+                    raise str(4004)
+                }
+                return live_ext.val
+            }
+
+            let out = verify_cycle_collector()
+            if out != 777 {
+                raise str(out)
+            }
+        "#;
+
+        for level in [OptLevel::O0, OptLevel::O1, OptLevel::O2] {
+            let (allocs_delta, deallocs_delta, _, _) =
+                verify_and_measure_2d_jit(source_to_mir(src), level);
+            assert!(
+                allocs_delta >= 12,
+                "expected >= 12 heap allocations across strong cycle topologies at {}, got {}",
+                level.as_str(),
+                allocs_delta
+            );
+            assert_eq!(
+                deallocs_delta,
+                allocs_delta,
+                "strong cycle collection leaked or double-freed at {} (allocs={}, deallocs={})",
+                level.as_str(),
+                allocs_delta,
+                deallocs_delta
+            );
+        }
+    }
+
+    #[test]
+    fn milestone_2d_stress_5000_cyclic_pairs_auto_threshold_gc_and_zero_net_leaks() {
+        let src = r#"
+            class PairNode {
+                id: int = 0
+                peer: PairNode? = none
+                fn _init(id: int) {
+                    self.id = id
+                }
+            }
+
+            fn alloc_cyclic_pair(i: int) {
+                let a = PairNode(i)
+                let b = PairNode(i + 1)
+                a.peer = b
+                b.peer = a
+            }
+
+            fn run_5000_pair_stress() -> int {
+                for i in 0..5000 {
+                    alloc_cyclic_pair(i)
+                }
+                // Automatic threshold collection MUST have fired during the 10,000-object loop,
+                // leaving strictly fewer than 10,000 white objects for the final sweep.
+                let tail_swept = gc_collect()
+                if tail_swept >= 10000 {
+                    raise str(5001)
+                }
+                return tail_swept
+            }
+
+            let _ = run_5000_pair_stress()
+        "#;
+
+        for level in [OptLevel::O0, OptLevel::O1, OptLevel::O2] {
+            let (allocs_delta, deallocs_delta, _, _) =
+                verify_and_measure_2d_jit(source_to_mir(src), level);
+            assert!(
+                allocs_delta >= 10000,
+                "expected >= 10,000 cyclic object allocations at {}, got {}",
+                level.as_str(),
+                allocs_delta
+            );
+            assert_eq!(
+                deallocs_delta,
+                allocs_delta,
+                "5,000-pair (10,000-object) cyclic stress test leaked or double-freed at {} (allocs={}, deallocs={})",
+                level.as_str(),
+                allocs_delta,
+                deallocs_delta
+            );
+        }
+    }
+
+    #[test]
+    fn milestone_2d_try_and_raise_flush_ephemeral_weak_temps_and_strong_upgrade_pin() {
+        let src = r#"
+            class Node {
+                val: int = 0
+                fn _init(val: int) {
+                    self.val = val
+                }
+            }
+
+            class Holder {
+                weak link: Node? = none
+                fn _init(link: Node?) {
+                    self.link = link
+                }
+            }
+
+            fn tag_alive(flag: bool) -> str {
+                if flag {
+                    return str(7111)
+                }
+                return str(7222)
+            }
+
+            fn check_try_ephemeral_weak_local_flush() -> bool {
+                let n: Node? = Node(10)
+                let weak w: Node? = n
+                try {
+                    let alive = (w != none)
+                    if !alive {
+                        return false
+                    }
+                    n = none
+                    return w == none
+                } except (str err) {
+                    return false
+                }
+                return false
+            }
+
+            fn check_try_ephemeral_weak_field_flush() -> bool {
+                let n: Node? = Node(20)
+                let h = Holder(n)
+                try {
+                    let alive = (h.link != none)
+                    if !alive {
+                        return false
+                    }
+                    n = none
+                    return h.link == none
+                } except (str err) {
+                    return false
+                }
+                return false
+            }
+
+            fn check_raise_ephemeral_weak_flush() -> bool {
+                let n: Node? = Node(30)
+                let weak w: Node? = n
+                try {
+                    raise tag_alive(w != none)
+                } except (str err) {
+                    n = none
+                    return err == str(7111) && w == none
+                }
+                return false
+            }
+
+            fn check_strong_local_upgrade_pins_target() -> int {
+                let n: Node? = Node(42)
+                let weak w: Node? = n
+                let u = w
+                if u != none {
+                    n = none
+                    return u.val
+                }
+                return -1
+            }
+
+            if !check_try_ephemeral_weak_local_flush() {
+                raise str(7001)
+            }
+            if !check_try_ephemeral_weak_field_flush() {
+                raise str(7002)
+            }
+            if !check_raise_ephemeral_weak_flush() {
+                raise str(7003)
+            }
+            let pinned_val = check_strong_local_upgrade_pins_target()
+            if pinned_val != 42 {
+                raise str(pinned_val)
+            }
+        "#;
+
+        for level in [OptLevel::O0, OptLevel::O1, OptLevel::O2] {
+            let (allocs_delta, deallocs_delta, _, _) =
+                verify_and_measure_2d_jit(source_to_mir(src), level);
+            assert!(allocs_delta >= 4);
+            assert_eq!(
+                deallocs_delta,
+                allocs_delta,
+                "try/raise ephemeral weak flush + strong upgrade leaked or double-freed at {} (allocs={}, deallocs={})",
+                level.as_str(),
+                allocs_delta,
+                deallocs_delta
+            );
+        }
+    }
+
+    #[test]
+    fn milestone_2d_weak_field_null_receiver_halts_outside_try_and_catches_in_try() {
+        let src = r#"
+            class Node {
+                val: int = 0
+                fn _init(val: int) {
+                    self.val = val
+                }
+            }
+
+            class Holder {
+                weak link: Node? = none
+            }
+
+            fn read_weak_outside_try(opt_h: Holder?, log: list[int]) -> Node? {
+                let bad_h = (Holder)(opt_h)
+                let got = bad_h.link
+                append(log, 201)
+                return got
+            }
+
+            fn write_weak_outside_try(opt_h: Holder?, target: Node?, log: list[int]) {
+                let bad_h = (Holder)(opt_h)
+                bad_h.link = target
+                append(log, 202)
+            }
+
+            fn write_fresh_weak_outside_try(opt_h: Holder?, log: list[int]) {
+                let bad_h = (Holder)(opt_h)
+                bad_h.link = Node(555)
+                append(log, 203)
+            }
+
+            fn verify_weak_null_receiver_behavior() -> int {
+                let side_effects: list[int] = []
+                let live_n: Node? = Node(77)
+                let opt_h: Holder? = none
+                let caught = 0
+
+                // Inside try (`check_null == 2`): caught cleanly without running subsequent statements
+                // ("null object dereference" is 23 UTF-8 bytes starting with 'n' = 110 and ending with 'e' = 101;
+                // checked via byte primitives so `LiteralPoolPass` hoists zero `ImmortalStringLit` headers at `-O2`)
+                try {
+                    let bad_h1 = (Holder)(opt_h)
+                    let ignored_load = bad_h1.link
+                    append(side_effects, 101)
+                } except (str err1) {
+                    if err1.byte_len() == 23 && err1.byte_at(0) == 110 && err1.byte_at(22) == 101 {
+                        caught += 1
+                    }
+                }
+
+                try {
+                    let bad_h2 = (Holder)(opt_h)
+                    bad_h2.link = live_n
+                    append(side_effects, 102)
+                } except (str err2) {
+                    if err2.byte_len() == 23 && err2.byte_at(0) == 110 && err2.byte_at(22) == 101 {
+                        caught += 10
+                    }
+                }
+
+                // Outside try (`check_null == 1`): callee must halt immediately before mutating `side_effects`!
+                try {
+                    let ignored_res = read_weak_outside_try(opt_h, side_effects)
+                    append(side_effects, 301)
+                } except (str err3) {
+                    if err3.byte_len() == 23 && err3.byte_at(0) == 110 && err3.byte_at(22) == 101 {
+                        caught += 100
+                    }
+                }
+
+                try {
+                    write_weak_outside_try(opt_h, live_n, side_effects)
+                    append(side_effects, 302)
+                } except (str err4) {
+                    if err4.byte_len() == 23 && err4.byte_at(0) == 110 && err4.byte_at(22) == 101 {
+                        caught += 1000
+                    }
+                }
+
+                try {
+                    write_fresh_weak_outside_try(opt_h, side_effects)
+                    append(side_effects, 303)
+                } except (str err5) {
+                    if err5.byte_len() == 23 && err5.byte_at(0) == 110 && err5.byte_at(22) == 101 {
+                        caught += 10000
+                    }
+                }
+
+                if len(side_effects) != 0 {
+                    raise str(8000 + len(side_effects))
+                }
+                return caught
+            }
+
+            let code = verify_weak_null_receiver_behavior()
+            if code != 11111 {
+                raise str(code)
+            }
+        "#;
+
+        let base_mir = source_to_mir(src);
+        let read_fn = base_mir
+            .functions
+            .iter()
+            .find(|f| f.name == "read_weak_outside_try")
+            .expect("missing read_weak_outside_try");
+        assert!(
+            collect_runtime_calls(read_fn).contains(&"talqor_null_obj_error"),
+            "check_null == 1 weak field load must emit explicit talqor_null_obj_error halt branch"
+        );
+        let write_fn = base_mir
+            .functions
+            .iter()
+            .find(|f| f.name == "write_weak_outside_try")
+            .expect("missing write_weak_outside_try");
+        assert!(
+            collect_runtime_calls(write_fn).contains(&"talqor_null_obj_error"),
+            "check_null == 1 weak field store must emit explicit talqor_null_obj_error halt branch"
+        );
+
+        for level in [OptLevel::O0, OptLevel::O1, OptLevel::O2] {
+            let (allocs_delta, deallocs_delta, _, _) =
+                verify_and_measure_2d_jit(source_to_mir(src), level);
+            assert!(allocs_delta >= 2);
+            assert_eq!(
+                deallocs_delta,
+                allocs_delta,
+                "null-receiver WeakPtr load/store leaked or double-freed at {} (allocs={}, deallocs={})",
+                level.as_str(),
+                allocs_delta,
+                deallocs_delta
+            );
+        }
+    }
+
+    #[test]
+    fn milestone_2d_closed_world_layout_flags_and_zero_call_bool_to_i64() {
+        let src = r#"
+            class BoxedOpt {
+                x: int? = none
+                fn _init(x: int?) {
+                    self.x = x
+                }
+            }
+
+            class Permute {
+                v: list[int]
+                fn _init(v: list[int]) {
+                    self.v = v
+                }
+            }
+
+            class Queens {
+                free_rows: list[bool]
+                queen_rows: list[int]
+                fn _init(free_rows: list[bool], queen_rows: list[int]) {
+                    self.free_rows = free_rows
+                    self.queen_rows = queen_rows
+                }
+            }
+
+            class Body {
+                x: float = 0.0
+                y: float = 0.0
+                vx: float = 0.0
+                mass: float = 1.0
+            }
+
+            class NBodySystem {
+                bodies: list[Body]
+                fn _init(bodies: list[Body]) {
+                    self.bodies = bodies
+                }
+            }
+
+            class Ball {
+                x: int = 0
+                y: int = 0
+                bounced: bool = false
+            }
+
+            class Node {
+                next: Node? = none
+            }
+
+            class TowersDisk {
+                size: int = 0
+                next: TowersDisk? = none
+            }
+
+            class A {
+                b: B? = none
+            }
+
+            class B {
+                a: A? = none
+            }
+
+            class Holder {
+                x: Extended.Any
+                fn _init(x: Extended.Any) {
+                    self.x = x
+                }
+            }
+
+            class IterBox {
+                it: Extended.Iterator
+                fn _init(it: Extended.Iterator) {
+                    self.it = it
+                }
+            }
+
+            fn exercise_bool_stores(q: Queens, b: Ball, idx: int, flag: bool) -> int {
+                q.free_rows[idx] = flag
+                q.free_rows[idx + 1] = !flag
+                q.free_rows[idx + 2] = true
+                b.bounced = flag
+                let opt_b: bool? = flag
+                let acc = 0
+                if q.free_rows[idx] {
+                    acc += 10
+                }
+                if q.free_rows[idx + 1] {
+                    acc += 20
+                }
+                if q.free_rows[idx + 2] {
+                    acc += 40
+                }
+                if b.bounced {
+                    acc += 100
+                }
+                if opt_b != none {
+                    if opt_b {
+                        acc += 1000
+                    }
+                }
+                return acc
+            }
+
+            fn run_checks() -> int {
+                let q = Queens([false; 4], [0; 4])
+                let b = Ball(1, 2, false)
+                let box_opt = BoxedOpt(99)
+                let box_val = 0
+                let bx = box_opt.x
+                if bx != none {
+                    box_val = bx
+                }
+                return exercise_bool_stores(q, b, 0, true) + exercise_bool_stores(q, b, 1, false) + box_val
+            }
+
+            let total = run_checks()
+            if total != 1309 {
+                raise str(total)
+            }
+        "#;
+
+        let mir = source_to_mir(src);
+        let flag = |name: &str, mask: i64| -> bool {
+            let layout = mir
+                .type_layouts
+                .get(name)
+                .unwrap_or_else(|| panic!("missing MirTypeLayout for `{}`", name));
+            (layout.flags & mask) != 0
+        };
+
+        // BoxedOpt { x: int? = none } -> META_NO_ARC_SLOTS set, META_MAY_CYCLE clear
+        assert!(
+            flag("BoxedOpt", crate::runtime::META_NO_ARC_SLOTS),
+            "BoxedOpt(int?) must set META_NO_ARC_SLOTS"
+        );
+        assert!(!mir.type_layouts["BoxedOpt"].has_arc_or_dynamic_slots());
+        assert!(
+            !flag("BoxedOpt", crate::runtime::META_MAY_CYCLE),
+            "BoxedOpt(int?) must NOT set META_MAY_CYCLE"
+        );
+
+        // Acyclic benchmark classes -> META_MAY_CYCLE clear
+        for acyclic in ["Permute", "Queens", "Body", "NBodySystem", "Ball"] {
+            assert!(
+                !flag(acyclic, crate::runtime::META_MAY_CYCLE),
+                "`{}` cannot reach a strong reference cycle or open type, so META_MAY_CYCLE must be clear",
+                acyclic
+            );
+        }
+        assert!(flag("Body", crate::runtime::META_NO_ARC_SLOTS));
+        assert!(flag("Ball", crate::runtime::META_NO_ARC_SLOTS));
+        assert!(!flag("Permute", crate::runtime::META_NO_ARC_SLOTS));
+        assert!(!flag("Queens", crate::runtime::META_NO_ARC_SLOTS));
+        assert!(!flag("NBodySystem", crate::runtime::META_NO_ARC_SLOTS));
+
+        // Self-cyclic, mutually-cyclic, and open-typed classes -> META_MAY_CYCLE set
+        for cyclic_or_open in ["Node", "TowersDisk", "A", "B", "Holder", "IterBox"] {
+            assert!(
+                flag(cyclic_or_open, crate::runtime::META_MAY_CYCLE),
+                "`{}` can reach a strong cycle or open type, so META_MAY_CYCLE must be set",
+                cyclic_or_open
+            );
+            assert!(
+                !flag(cyclic_or_open, crate::runtime::META_NO_ARC_SLOTS),
+                "`{}` holds ARC or DynamicAny slots, so META_NO_ARC_SLOTS must be clear",
+                cyclic_or_open
+            );
+        }
+
+        // Zero-call ensure_i64_from_bool check
+        let bool_fn = mir
+            .functions
+            .iter()
+            .find(|f| f.name == "exercise_bool_stores")
+            .expect("missing exercise_bool_stores");
+        let bool_calls = collect_runtime_calls(bool_fn);
+        assert!(
+            !bool_calls.contains(&"talqor_int_cast"),
+            "ensure_i64_from_bool on Bool operands must emit zero talqor_int_cast C calls, got {:?}",
+            bool_calls
+        );
+
+        for level in [OptLevel::O0, OptLevel::O1, OptLevel::O2] {
+            let (allocs_delta, deallocs_delta, _, _) =
+                verify_and_measure_2d_jit(source_to_mir(src), level);
+            assert!(allocs_delta >= 3);
+            assert_eq!(
+                deallocs_delta,
+                allocs_delta,
+                "layout flags + zero-call bool widening test leaked or double-freed at {} (allocs={}, deallocs={})",
+                level.as_str(),
+                allocs_delta,
+                deallocs_delta
+            );
         }
     }
 }

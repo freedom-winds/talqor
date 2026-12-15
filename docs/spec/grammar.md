@@ -53,7 +53,7 @@ The following names are reserved for the compiler and runtime and may not be use
 ### 1.4 Keywords
 
 ```text
-const let global local
+const let global local weak
 from import as strict loose export extern
 if elif else for while run in break continue
 def func fn class structure struct enum return new self
@@ -493,8 +493,12 @@ Stmt           = VarDeclStmt
 
 Block          = "{", { Stmt }, "}" ;
 
-VarDeclStmt    = VarPrefix, Identifier, [ ":", TypeRef ], [ "=", Expr ], StmtEnd ;
-VarPrefix      = "let" | "const" | "global" | "local" ;
+VarDeclStmt    = VarDeclHead, Identifier, [ ":", TypeRef ], [ "=", Expr ], StmtEnd ;
+VarDeclHead    = ( "let" | "const" ), [ "weak" ]
+               | "weak"
+               | "global"
+               | "local"
+               ;
 
 AssignStmt     = AssignTarget, AssignOp, Expr, StmtEnd ;
 AssignOp       = "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "<<=" | ">>=" ;
@@ -663,6 +667,9 @@ const SOLAR_MASS = 4.0 * PI * PI
 export const DAYS_PER_YEAR: float = 365.24
 global counter = 0
 local temp: float = 1.25
+let weak prev: Node? = curr
+const weak anchor: Node? = curr
+weak cursor: Node? = curr
 ```
 
 ## 7.2 Rules
@@ -674,7 +681,8 @@ local temp: float = 1.25
 5. `local`: explicit current local variable declaration, allowed only inside functions / methods / blocks;
 6. if `: TypeRef` is omitted, the variable or constant's static type is inferred from its initializer by the compiler;
 7. once a `const` binding is initialized, any direct assignment (`NAME = ...`) or compound assignment (`NAME += ...`) to it—either in the declaring module or in an importing module—is a compile-time error;
-8. top-level `let` is equivalent to `global`; `global` is retained only to emphasize mutable module-global semantics, and mutable variable declarations (`let`, `global`, `local`) as well as block-local `const` declarations may not be prefixed with `export`.
+8. top-level `let` is equivalent to `global`; `global` is retained only to emphasize mutable module-global semantics, and mutable variable declarations (`let`, `global`, `local`) as well as block-local `const` declarations may not be prefixed with `export`;
+9. `weak`: `let weak`, `const weak`, and bare `weak` (a shorthand equivalent to `let weak`) declare non-owning weak class-reference local bindings (valid only on nullable reference-`class` types `C?`; see `docs/spec/semantics.md` §16). `weak` may not be combined with `export`, `global`, or `local`.
 
 ---
 
@@ -899,11 +907,11 @@ ClassMember    = FieldDecl
 
 FieldEnd       = "," | StmtEnd ;
 
-FieldDecl      = { Annotation }, [ "let" | "const" ], Identifier,
+FieldDecl      = { Annotation }, [ "private" ], [ "let" | "const" ], [ "weak" ], Identifier,
                  ( ":", TypeRef, [ "=", Expr ] | "=", Expr ),
                  FieldEnd ;
 
-MethodDecl     = { Annotation }, [ "async" ], FnHead, Identifier,
+MethodDecl     = { Annotation }, [ "private" ], [ "async" ], FnHead, Identifier,
                  "(", [ ParamList ], ")",
                  [ "->", TypeRef ],
                  Block ;
@@ -941,15 +949,15 @@ class Point {
 ## 12.3 Rules
 
 1. a `class` (`class Name` or `def class Name`) is a **fixed-field-layout reference type**;
-2. class fields must be declared explicitly and terminate with `,` or `StmtEnd` (`;`, newline, or before `}`); bare fields (`x: T` or `x = expr`) are mutable and equivalent to `let x: T` / `let x = expr`, while `const` fields (`const x: T [= expr]` or `const x = expr`) enforce immutability semantically;
-3. every field—whether bare, `let`, or `const`—syntactically requires `: TypeRef`, `= Expr` (from which its type is inferred), or both; undeclared fields may not be added dynamically at runtime;
+2. class fields must be declared explicitly and terminate with `,` or `StmtEnd` (`;`, newline, or before `}`); bare fields (`x: T` or `x = expr`) are mutable and equivalent to `let x: T` / `let x = expr`, `const` fields (`const x: T [= expr]` or `const x = expr`) enforce immutability semantically, and `weak` class fields (`weak parent: Node? = none`, `let weak parent: Node? = none`, `const weak root: Node? = none`, optionally prefixed with `@private` or `private`) hold non-owning weak references to nullable `class` types `C?` (rejected on `struct` fields; see `docs/spec/semantics.md` §16);
+3. every field—whether bare, `let`, `const`, or `weak`—syntactically requires `: TypeRef`, `= Expr` (from which its type is inferred), or both; undeclared fields may not be added dynamically at runtime;
 4. non-static methods semantically receive a hidden `self`;
 5. `self` is **not written explicitly** in the method signature;
 6. `self` is allowed only inside non-static method bodies, and accessing any instance field or calling any instance method inside a non-static method **strictly requires explicit `self.<member>`**;
 7. `_init` is the constructor name; if it is absent, the compiler synthesizes a default constructor accepting zero arguments (initializing fields from their `= Expr` defaults or zero/null defaults) or positional field-order arguments (with trailing defaulted fields optional);
 8. `_init` does not write a return type, and may not explicitly `return <value>`;
 9. static methods do not receive `self`;
-10. private members may be accessed only inside the current class definition body;
+10. private members (marked `@private` or prefixed with the contextual `private` modifier on `FieldDecl` or `MethodDecl`) may be accessed only inside the current class definition body; because `private` is a contextual member modifier rather than a reserved keyword, an identifier or field named `private` (e.g. `private: bool = false`, `self.private`) remains valid;
 11. v1 does not support class inheritance; use composition when reuse is needed;
 12. class instances may be created either via `ClassName(args)` or `new ClassName(args)`.
 

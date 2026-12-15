@@ -68,6 +68,7 @@ pub struct HirField {
     pub default: Option<HirExpr>,
     pub is_private: bool,
     pub is_const: bool,
+    pub is_weak: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -80,6 +81,7 @@ pub struct HirFunction {
     pub body: Vec<HirStmt>,
     pub is_closure_body: bool,
     pub captures: Vec<(String, TyKind)>,
+    pub weak_captures: HashSet<String>,
     pub is_async: bool,
 }
 
@@ -92,6 +94,11 @@ pub struct HirParam {
 #[derive(Debug, Clone)]
 pub enum HirStmt {
     Let {
+        name: String,
+        ty: TyKind,
+        init: HirExpr,
+    },
+    LetWeak {
         name: String,
         ty: TyKind,
         init: HirExpr,
@@ -500,6 +507,7 @@ impl ResolvedPackageModule {
 pub(super) struct VarInfo {
     pub ty: TyKind,
     pub is_const: bool,
+    pub is_weak: bool,
     pub(super) closure_param_tys: Option<Vec<TyKind>>,
     pub(super) closure_ret_ty: Option<TyKind>,
 }
@@ -517,6 +525,7 @@ pub(super) struct ClassInfo {
     pub private_fields: Vec<String>,
     pub private_methods: Vec<String>,
     pub const_fields: Vec<String>,
+    pub weak_fields: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -559,6 +568,7 @@ pub struct HirLowering {
     pub(super) next_class_id: i64,
     pub(super) temp_counter: usize,
     pub(super) current_captures: Option<Vec<(String, TyKind)>>,
+    pub(super) current_weak_captures: HashSet<String>,
     pub(super) closure_counter: usize,
     /// Synthesized closure functions collected during this lowering session (replaces thread_local! PENDING_CLOSURES).
     pub(super) pending_closures: Vec<HirFunction>,
@@ -610,6 +620,7 @@ impl HirLowering {
             next_class_id: 1,
             temp_counter: 0,
             current_captures: None,
+            current_weak_captures: HashSet::new(),
             closure_counter: 0,
             pending_closures: Vec::new(),
             current_class: None,

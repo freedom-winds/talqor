@@ -471,3 +471,144 @@ export SOLAR_MASS
       right: (identifier)))
   (export_declaration
     items: (identifier)))
+
+==================
+weak class fields and weak local bindings
+==================
+class TreeNode {
+  weak parent: Node? = none
+  let weak prev: Node? = none
+  private const weak root: Node? = none
+
+  fn link(n: Node) {
+    let weak p: Node? = n
+    const weak q: Node? = n
+    weak r: Node? = n
+  }
+}
+------------------
+(source_file
+  (class_declaration
+    name: (identifier)
+    body: (class_body
+      (field_declaration
+        name: (identifier)
+        type: (type_reference
+          name: (qualified_name
+            (identifier)))
+        value: (none_literal))
+      (field_declaration
+        name: (identifier)
+        type: (type_reference
+          name: (qualified_name
+            (identifier)))
+        value: (none_literal))
+      (field_declaration
+        name: (identifier)
+        type: (type_reference
+          name: (qualified_name
+            (identifier)))
+        value: (none_literal))
+      (method_declaration
+        name: (identifier)
+        parameters: (parameter_list
+          (parameter
+            name: (identifier)
+            type: (type_reference
+              name: (qualified_name
+                (identifier)))))
+        body: (block
+          (variable_declaration
+            name: (identifier)
+            type: (type_reference
+              name: (qualified_name
+                (identifier)))
+            value: (identifier))
+          (variable_declaration
+            name: (identifier)
+            type: (type_reference
+              name: (qualified_name
+                (identifier)))
+            value: (identifier))
+          (variable_declaration
+            name: (identifier)
+            type: (type_reference
+              name: (qualified_name
+                (identifier)))
+            value: (identifier)))))))
+
+==================
+contextual private modifier on methods and private as identifier
+==================
+class TreeNode {
+  private: bool = false
+  private flag: bool = true
+
+  private fn helper() -> int {
+    return 1
+  }
+
+  private async fn fetch() -> int {
+    return 2
+  }
+
+  private def func is_priv() -> bool {
+    let private = self.private
+    self.private = true
+    return private
+  }
+}
+------------------
+(source_file
+  (class_declaration
+    name: (identifier)
+    body: (class_body
+      (field_declaration
+        name: (identifier)
+        type: (type_reference
+          name: (qualified_name
+            (identifier)))
+        value: (false_literal))
+      (field_declaration
+        name: (identifier)
+        type: (type_reference
+          name: (qualified_name
+            (identifier)))
+        value: (true_literal))
+      (method_declaration
+        name: (identifier)
+        parameters: (parameter_list)
+        return_type: (type_reference
+          name: (qualified_name
+            (identifier)))
+        body: (block
+          (return_statement
+            value: (integer_literal))))
+      (method_declaration
+        name: (identifier)
+        parameters: (parameter_list)
+        return_type: (type_reference
+          name: (qualified_name
+            (identifier)))
+        body: (block
+          (return_statement
+            value: (integer_literal))))
+      (method_declaration
+        name: (identifier)
+        parameters: (parameter_list)
+        return_type: (type_reference
+          name: (qualified_name
+            (identifier)))
+        body: (block
+          (variable_declaration
+            name: (identifier)
+            value: (member_expression
+              object: (self_expression)
+              property: (identifier)))
+          (assignment_statement
+            target: (member_expression
+              object: (self_expression)
+              property: (identifier))
+            value: (true_literal))
+          (return_statement
+            value: (identifier)))))))

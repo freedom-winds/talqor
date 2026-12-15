@@ -266,7 +266,13 @@ fn simplify_no_await_dispatch(func: &mut MirFunction) -> bool {
         return false;
     };
     let body_entry = *then_block;
-    dispatch.stmts.clear();
+    dispatch.stmts.retain(|stmt| {
+        matches!(
+            stmt,
+            MirStmt::Assign(_, MirRValue::RuntimeCall { func, .. })
+                if func == "talqor_arc_retain"
+        )
+    });
     dispatch.terminator = Some(MirTerminator::Goto(body_entry));
     true
 }

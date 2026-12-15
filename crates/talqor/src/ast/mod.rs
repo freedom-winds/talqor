@@ -98,6 +98,7 @@ pub struct ExportDecl {
 #[derive(Debug, Clone)]
 pub struct VarDeclStmt {
     pub is_exported: bool,
+    pub is_weak: bool,
     pub prefix: VarPrefix,
     pub name: Spanned<String>,
     pub type_ann: Option<TypeRef>,
@@ -181,6 +182,7 @@ pub enum ClassMember {
 pub struct FieldDecl {
     pub annotations: Vec<Annotation>,
     pub mutable: bool, // let / bare field = true, const = false
+    pub is_weak: bool,
     pub name: Spanned<String>,
     pub type_ann: Option<TypeRef>,
     pub default: Option<Expr>,

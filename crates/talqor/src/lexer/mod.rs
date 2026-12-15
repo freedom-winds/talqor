@@ -21,6 +21,7 @@ pub enum TokenKind {
     KwLet,
     KwGlobal,
     KwLocal,
+    KwWeak,
     KwFrom,
     KwImport,
     KwAs,
@@ -155,6 +156,7 @@ fn keyword_kind(word: &str) -> Option<TokenKind> {
         "let" => TokenKind::KwLet,
         "global" => TokenKind::KwGlobal,
         "local" => TokenKind::KwLocal,
+        "weak" => TokenKind::KwWeak,
         "from" => TokenKind::KwFrom,
         "import" => TokenKind::KwImport,
         "as" => TokenKind::KwAs,
@@ -1064,5 +1066,36 @@ mod tests {
                 TokenKind::Eof,
             ]
         );
+    }
+
+    #[test]
+    fn weak_keyword_and_case_sensitive_identifiers() {
+        let src = "weak parent: TreeNode? = none\nlet weak prev = curr\nconst weak root = curr";
+        let (tokens, diag) = Lexer::new(src).tokenize();
+        assert!(!diag.has_errors());
+        assert_all_spans_valid_utf8(src, &tokens, &diag);
+        assert_eq!(tokens[0].kind, TokenKind::KwWeak);
+        assert_eq!(tokens[0].text, "weak");
+        assert_eq!(tokens[0].span, Span::new(0, 4));
+        assert_eq!(
+            lex("weak let weak const weak"),
+            vec![
+                TokenKind::KwWeak,
+                TokenKind::KwLet,
+                TokenKind::KwWeak,
+                TokenKind::KwConst,
+                TokenKind::KwWeak,
+                TokenKind::Eof,
+            ]
+        );
+
+        for ident in ["Weak", "WEAK", "weakness", "is_weak", "_weak", "weak_ref"] {
+            assert_eq!(
+                lex(ident),
+                vec![TokenKind::Identifier, TokenKind::Eof],
+                "`{}` must lex as Identifier",
+                ident
+            );
+        }
     }
 }

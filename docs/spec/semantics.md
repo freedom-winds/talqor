@@ -104,7 +104,7 @@ If this were changed in the future to “recompute on every call,” it would af
 
 - reference semantics backed by a single contiguous fixed-offset ARC heap allocation (`24`-byte header + inline field slots described by static `TalqorTypeMeta`, ADR 0011 and ADR 0013)
 - low-cost handle copying: `let b = a`, `b = a`, argument passing, and function return copy the reference handle and retain/transfer ARC ownership, so field mutations through `b` are observable through `a`
-- cycle-safe ARC ownership via `weak` nullable references (`weak parent: Node?`, which read back as `Node?` and yield `none` once the target's strong count drops to `0`) backed up by lightweight runtime cycle reclamation for unreachable reference cycles
+- cycle-safe ARC ownership via `weak` nullable references (`weak parent: Node?`, which read back as `Node?` and yield `none` once the target's strong count drops to `0`) backed up by a lightweight trial-deletion cycle collector and explicit `gc_collect() -> int` hook for unreachable reference cycles (§16)
 - suitable for behavior encapsulation, recursive graphs/trees, and shared mutable state
 
 ## 4.2 `struct` (`def structure`)
@@ -419,7 +419,45 @@ For zero-allocation lexical scanning, parsing, and protocol handling, Talqor v1.
 
 ---
 
-## 16. Things That May Be Added Later, But Must Not Retroactively Alter v1
+## 16. Dual-Insurance ARC Cycle Safety: `weak` Reference Modifier, Cycle Collector, and `gc_collect()`
+
+Per ADR 0013 §5 (Milestone 2D), Talqor pairs deterministic zero-pause `weak` references with an automatic synchronous trial-deletion cycle collector so cyclic object graphs (`parent <-> child` trees, control-flow graphs, constraint networks) neither leak memory nor sacrifice deterministic ARC destruction.
+
+### 16.1 `weak` Static Typing and Placement Rules
+
+1. **Nullable reference-`class` types only (`C?`)**:
+   - A `weak` field or `weak` binding must have static type `C?` (`TyKind::Nullable(Box::new(TyKind::Class(C)))`) where `C` is a user-defined reference `class` (`class` / `def class`, **not** a value `struct`).
+   - When `: TypeRef` is omitted (`let weak p = curr` or `weak parent = root`), if the initializer has non-nullable `class` type `C` or nullable `class` type `C?`, the `weak` binding/field infers nullable `C?`; bare `none` without `: C?` (`let weak p = none`) cannot determine `C` and is a compile-time error.
+2. **Permitted declaration positions**:
+   - **`class` fields**: `[private] weak name[: C?][ = expr]`, `[private] let weak name[: C?][ = expr]`, and `[private] const weak name[: C?][ = expr]` (where `@private` and `private` both enforce class-private visibility, and `const weak` prevents reassigning the field after `_init`).
+   - **Local bindings**: `let weak name[: C?] = expr`, `const weak name[: C?] = expr`, and bare `weak name[: C?] = expr` (equivalent to `let weak`).
+3. **Compile-time rejections (with exact source `Span` diagnostics)**:
+   - Applying `weak` to a **non-nullable `class` type `C`** (`weak parent: TreeNode`) is a compile-time error because the target may be deallocated while the weak reference is still in scope, so reading a weak reference can always yield `none`.
+   - Applying `weak` to a **value `struct` or nullable `struct?`** (`weak v: Vec3`, `weak v: Vec3?`) or declaring **any `weak` field inside a `struct`** (`struct S { weak node: Node? = none }`) is rejected at compile time.
+   - Applying `weak` to **primitives and scalar nullables** (`int`, `int?`, `float`, `float?`, `bool`, `bool?`, unit `enum`, `enum?`, `Character.char`), **strings and containers** (`str`, `str?`, `list[T]`, `list[T]?`, `list`, `vec`, `dict`, `tuple`, `tensor`, and their nullable forms), **closures / iterators / tasks** (`Extended.Function`, `Extended.Iterator`, `Extended.AsyncTask`), or **dynamic `Extended.Any`** (`Any`) is rejected at compile time.
+   - Applying `weak` to **module-level `const` / `export const`**, inline `export` declarations (`export weak`, `export let weak`, `export const weak`), or `global` / `local` declarations (`global weak`, `local weak`) is rejected at compile time.
+
+### 16.2 Runtime Weak Control Block and Upgrade-on-Load Semantics
+
+1. **Non-owning lifetime**: Storing an object handle into a `weak` field or `weak` local binding does **not** increment the target's strong `ref_count` and does **not** prevent deallocation. When the last strong reference to the target drops (`ref_count` reaches `0`), the runtime immediately zeroes the weak control entry's target pointer, releases the target's outgoing strong fields, and frees the target instance.
+2. **Zero overhead on non-weak objects**: A `class` instance that never has a `weak` reference taken allocates only its contiguous `24 + 8 * num_slots` block; the compact `WeakControlBlock` is associated lazily upon the first non-null weak store and freed once all weak handles referencing it drop (`weak_count == 0`).
+3. **Upgrade-on-load (`C?`)**: Every read of a `weak` field (`node.parent`) or `weak` local (`prev`) upgrades the weak handle on load:
+   - if the target object is still alive (strong `ref_count > 0`), the load increments the target's strong `ref_count` and produces an **owned strong `C?` reference** (which participates normally in control-flow null narrowing `if p != none { ... }` and keeps the target alive for the lifetime of that upgraded strong value);
+   - if the target has already been destroyed—or if the weak slot holds `none`—the load deterministically evaluates to `none` with zero dangling-pointer or use-after-free hazard;
+   - flow-sensitive non-null narrowing does **not** narrow a `weak` binding directly (since subsequent reads re-load the weak reference and may observe `none`); upgrading into a strong local binding (`let p = w; if p != none { ... }`) narrows `p` and pins the target alive across the branch.
+
+### 16.3 Trial-Deletion Cycle Collector and Built-In `gc_collect() -> int`
+
+1. **Automatic safety net for strong cycles**: When code omits `weak` on a cyclic reference graph, a lightweight synchronous **trial-deletion cycle collector** (without conservative stack scanning) reclaims unreachable strong cycles:
+   - **Zero tracking for acyclic values**: Only cycle-capable heap objects participate—`class` instances whose `TalqorTypeMeta.flags` sets `META_MAY_CYCLE` (classes with at least one strong `class`, `Any`, `Closure`, or mutable pointer-container slot), mutable pointer-capable containers (`list[Class]`, `list[any]`, nested pointer lists, `dict`, pointer-bearing `tuple`), and heap `Closure` environments. Purely scalar `class` instances, `list[int]`, `list[float]`, `list[bool]`, `str`, `vec`, `tensor`, and stack `struct` values never enter the collector.
+   - **Decrement-triggered buffering & three-phase collection**: Cycle-capable objects whose strong `ref_count` is decremented to a value still `> 0` are buffered as candidate roots. During collection (**Mark Gray** -> **Scan & Rescue Black** -> **Collect White**), the collector traverses strong outgoing slots (skipping `SLOT_TAG_WEAK` and scalar slots), restores trial counts for subgraphs still reachable from external strong owners (stack locals, registers, module globals, active tasks), invalidates any `WeakControlBlock` targeting unreachable white nodes, clears intra-cycle strong links, and frees all white cyclic objects.
+2. **Built-in `gc_collect() -> int`**:
+   - Signature: `gc_collect() -> int` (zero arguments; calling `gc_collect` with arguments is a compile-time arity error).
+   - Semantics: Synchronously executes a full trial-deletion cycle-collection pass over buffered cycle candidates and returns as `int` (`i64`) the exact count of cyclic heap objects reclaimed during that invocation (`0` if no unreachable cycles were present).
+
+---
+
+## 17. Things That May Be Added Later, But Must Not Retroactively Alter v1
 
 If the following capabilities are added in future milestones (such as Talqor 2.0 Phases 4–5), they must layer cleanly on top of frozen v1.0–v1.8 semantics:
 
@@ -435,7 +473,7 @@ If the following capabilities are added in future milestones (such as Talqor 2.0
 
 ---
 
-## 17. Final Summary of Rulings
+## 18. Final Summary of Rulings
 
 The key frozen semantic invariants of Talqor v1 (through v1.8) are:
 
@@ -450,6 +488,7 @@ The key frozen semantic invariants of Talqor v1 (through v1.8) are:
 9. `start..end` is a half-open integer range `[start, end)` with step `+1`
 10. Top-level `const` and `export const` bindings are visible across functions and importing modules, compile-time folded when pure or evaluated at most once during module initialization, and enforce compile-time binding immutability, deep value-`struct` place immutability, and compile-time rejection of direct `const`-rooted container mutations; local variables, fields with defaults, and simple non-recursive functions infer types deterministically; HIR propagates `list[T]`, `Class(Name)`, and `T?` compositionally and fails fast with exact source `Span` diagnostics
 11. `str` (`Character.string`) guarantees well-formed UTF-8, exposes $O(1)$ zero-allocation byte primitives (`str_byte_len` / `byte_len`, `str_byte_at` / `byte_at`) plus boundary-checked `str_slice` / `byte_slice`, and enforces UTF-8 code-point boundaries on `s[i]` and `s[a:b]`
-12. Closures have stable lexical capture semantics with compiler-managed ARC environments
-13. Exceptions (`raise` / `giveup`) may not cross the `extern "C"` ABI boundary directly
-14. `async fn` (`async def func`) state-machine semantics belong to the core v1 ABI
+12. `weak` is restricted statically to nullable reference-`class` types (`C?`) on `class` fields and local bindings (rejected on non-nullable `C`, `struct`/`struct?`, `struct` fields, scalars, containers, closures, `Any`, and module `const`), does not prevent deterministic strong-count deallocation, and upgrades on load to an owned strong `C?` (or `none` once destroyed); unreachable strong cycles are reclaimed by the trial-deletion cycle collector and explicitly queryable via `gc_collect() -> int`
+13. Closures have stable lexical capture semantics with compiler-managed ARC environments
+14. Exceptions (`raise` / `giveup`) may not cross the `extern "C"` ABI boundary directly
+15. `async fn` (`async def func`) state-machine semantics belong to the core v1 ABI

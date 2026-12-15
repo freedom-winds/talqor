@@ -154,6 +154,59 @@ pub fn flatten_symbols(symbols: &[SymbolNode]) -> Vec<SymbolNode> {
     flat
 }
 
+pub fn collect_block_var_symbols(block: &ast::Block) -> Vec<SymbolNode> {
+    let mut symbols = Vec::new();
+    append_block_var_symbols(&mut symbols, block);
+    symbols
+}
+
+fn append_block_var_symbols(symbols: &mut Vec<SymbolNode>, block: &ast::Block) {
+    for stmt in &block.stmts {
+        match stmt {
+            ast::Stmt::VarDecl(var_decl) => {
+                if !var_decl.name.node.is_empty() {
+                    symbols.push(SymbolNode {
+                        name: var_decl.name.node.clone(),
+                        detail: pretty::var_decl_signature(var_decl),
+                        kind: SymbolKind::Variable,
+                        span: var_decl.span.merge(var_decl.name.span),
+                        selection_span: var_decl.name.span,
+                        children: Vec::new(),
+                    });
+                }
+            }
+            ast::Stmt::If(if_stmt) => {
+                append_block_var_symbols(symbols, &if_stmt.body);
+                for elif in &if_stmt.elif_clauses {
+                    append_block_var_symbols(symbols, &elif.body);
+                }
+                if let Some(else_body) = &if_stmt.else_body {
+                    append_block_var_symbols(symbols, else_body);
+                }
+            }
+            ast::Stmt::While(while_stmt) => {
+                append_block_var_symbols(symbols, &while_stmt.body);
+            }
+            ast::Stmt::For(for_stmt) => {
+                append_block_var_symbols(symbols, &for_stmt.body);
+            }
+            ast::Stmt::Try(try_stmt) => {
+                append_block_var_symbols(symbols, &try_stmt.body);
+                for clause in &try_stmt.except_clauses {
+                    append_block_var_symbols(symbols, &clause.body);
+                }
+                if let Some(finally_body) = &try_stmt.finally {
+                    append_block_var_symbols(symbols, finally_body);
+                }
+            }
+            ast::Stmt::Block(inner) => {
+                append_block_var_symbols(symbols, inner);
+            }
+            _ => {}
+        }
+    }
+}
+
 fn symbol_span(decl_span: Span, annotations: &[ast::Annotation], selection_span: Span) -> Span {
     let mut span = decl_span.merge(selection_span);
     for annotation in annotations {
@@ -618,5 +671,86 @@ export const ORIGIN = Vec2 { x: 1.0, y: 2.0 }
         );
         assert!(origin_sym.span.start < origin_sym.selection_span.start);
         assert!(origin_sym.selection_span.end < origin_sym.span.end);
+    }
+
+    #[test]
+    fn collects_weak_field_and_local_declarations_with_weak_details() {
+        let source = "\
+class TreeNode {
+    weak parent: TreeNode? = none
+    let weak prev: TreeNode?
+    private const weak root: TreeNode? = none
+
+    fn link(curr: TreeNode) {
+        let weak p: TreeNode? = curr
+        const weak q: TreeNode? = curr
+        weak r: TreeNode? = curr
+    }
+}
+
+let weak top_parent: TreeNode? = none
+weak top_cursor: TreeNode? = none
+";
+        let (program, diag) = parser::parse(source);
+        assert!(
+            !diag.has_errors(),
+            "unexpected parse errors: {}",
+            diag.format(source, "<weak-symbols>")
+        );
+
+        let symbols = collect_document_symbols(&program);
+        assert_valid_symbol_spans(source, &symbols);
+
+        let tree_sym = symbols
+            .iter()
+            .find(|s| s.name == "TreeNode")
+            .expect("expected TreeNode class symbol");
+        assert_eq!(tree_sym.children.len(), 4);
+        assert_eq!(tree_sym.children[0].name, "parent");
+        assert_eq!(tree_sym.children[0].kind, SymbolKind::Field);
+        assert_eq!(tree_sym.children[0].detail, "weak parent: TreeNode? = none");
+        assert_eq!(tree_sym.children[1].name, "prev");
+        assert_eq!(tree_sym.children[1].detail, "weak prev: TreeNode?");
+        assert_eq!(tree_sym.children[2].name, "root");
+        assert_eq!(
+            tree_sym.children[2].detail,
+            "const weak root: TreeNode? = none"
+        );
+
+        let top_parent = symbols
+            .iter()
+            .find(|s| s.name == "top_parent")
+            .expect("expected top_parent variable symbol");
+        assert_eq!(top_parent.kind, SymbolKind::Variable);
+        assert_eq!(top_parent.detail, "let weak top_parent: TreeNode? = none");
+
+        let top_cursor = symbols
+            .iter()
+            .find(|s| s.name == "top_cursor")
+            .expect("expected top_cursor variable symbol");
+        assert_eq!(top_cursor.kind, SymbolKind::Variable);
+        assert_eq!(top_cursor.detail, "let weak top_cursor: TreeNode? = none");
+
+        let method_body = match &program.decls[0] {
+            ast::TopLevelDecl::Class(cls) => match &cls.members[3] {
+                ast::ClassMember::Method(m) => &m.body,
+                other => panic!("expected Method, got {:?}", other),
+            },
+            other => panic!("expected Class, got {:?}", other),
+        };
+        let local_symbols = collect_block_var_symbols(method_body);
+        assert_valid_symbol_spans(source, &local_symbols);
+        let local_details: Vec<(&str, &str)> = local_symbols
+            .iter()
+            .map(|s| (s.name.as_str(), s.detail.as_str()))
+            .collect();
+        assert_eq!(
+            local_details,
+            vec![
+                ("p", "let weak p: TreeNode? = curr"),
+                ("q", "const weak q: TreeNode? = curr"),
+                ("r", "let weak r: TreeNode? = curr"),
+            ]
+        );
     }
 }

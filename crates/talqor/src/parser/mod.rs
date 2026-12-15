@@ -68,8 +68,18 @@ impl<'src, 'd> Parser<'src, 'd> {
         if self.pos == 0 {
             return false;
         }
-        let prev_end = self.tokens[self.pos - 1].span.end as usize;
-        let next_start = self.peek().span.start as usize;
+        self.had_newline_between(self.pos - 1, self.pos)
+    }
+
+    fn had_newline_between(&self, idx_a: usize, idx_b: usize) -> bool {
+        let Some(tok_a) = self.tokens.get(idx_a) else {
+            return false;
+        };
+        let Some(tok_b) = self.tokens.get(idx_b) else {
+            return false;
+        };
+        let prev_end = tok_a.span.end as usize;
+        let next_start = tok_b.span.start as usize;
         if prev_end < next_start && next_start <= self.source.len() {
             self.source.as_bytes()[prev_end..next_start].contains(&b'\n')
         } else {
@@ -237,6 +247,32 @@ impl<'src, 'd> Parser<'src, 'd> {
                 Some(TopLevelDecl::Import(self.parse_import()))
             }
             TokenKind::KwExport => match self.peek_nth_kind(1) {
+                TokenKind::KwWeak => {
+                    let export_tok = self.advance(); // export
+                    let kw_span = Span::new(export_tok.span.start, self.peek().span.end);
+                    self.diag.error(kw_span, "cannot export a weak binding");
+                    Some(TopLevelDecl::VarDecl(
+                        self.parse_var_decl_from(export_tok.span.start, false),
+                    ))
+                }
+                TokenKind::KwConst
+                | TokenKind::KwLet
+                | TokenKind::KwGlobal
+                | TokenKind::KwLocal
+                    if self.peek_nth_kind(2) == TokenKind::KwWeak =>
+                {
+                    let export_tok = self.advance(); // export
+                    let weak_end = self
+                        .tokens
+                        .get(self.pos + 1)
+                        .map(|t| t.span.end)
+                        .unwrap_or_else(|| self.peek().span.end);
+                    let kw_span = Span::new(export_tok.span.start, weak_end);
+                    self.diag.error(kw_span, "cannot export a weak binding");
+                    Some(TopLevelDecl::VarDecl(
+                        self.parse_var_decl_from(export_tok.span.start, false),
+                    ))
+                }
                 TokenKind::KwConst => {
                     let export_tok = self.advance(); // export
                     Some(TopLevelDecl::VarDecl(
@@ -256,9 +292,11 @@ impl<'src, 'd> Parser<'src, 'd> {
                 }
                 _ => Some(TopLevelDecl::Export(self.parse_export())),
             },
-            TokenKind::KwLet | TokenKind::KwConst | TokenKind::KwGlobal | TokenKind::KwLocal => {
-                Some(TopLevelDecl::VarDecl(self.parse_var_decl()))
-            }
+            TokenKind::KwLet
+            | TokenKind::KwConst
+            | TokenKind::KwGlobal
+            | TokenKind::KwLocal
+            | TokenKind::KwWeak => Some(TopLevelDecl::VarDecl(self.parse_var_decl())),
             TokenKind::KwDef => self.parse_def_decl(annotations),
             TokenKind::KwFn => {
                 let start = self.current_pos();
@@ -759,7 +797,7 @@ impl<'src, 'd> Parser<'src, 'd> {
             if self.at(TokenKind::RBrace) || self.at(TokenKind::Eof) {
                 break;
             }
-            let member_anns = self.parse_annotations();
+            let mut member_anns = self.parse_annotations();
             if self.at(TokenKind::RBrace) || self.at(TokenKind::Eof) {
                 if !member_anns.is_empty() {
                     self.diag.error(
@@ -770,20 +808,49 @@ impl<'src, 'd> Parser<'src, 'd> {
                 break;
             }
 
+            let mut priv_start: Option<Pos> = None;
+            if self.at(TokenKind::Identifier)
+                && self.peek().text == "private"
+                && !self.had_newline_between(self.pos, self.pos + 1)
+                && matches!(
+                    self.peek_nth_kind(1),
+                    TokenKind::KwWeak
+                        | TokenKind::KwLet
+                        | TokenKind::KwConst
+                        | TokenKind::Identifier
+                        | TokenKind::KwFn
+                        | TokenKind::KwDef
+                        | TokenKind::KwAsync
+                )
+            {
+                let priv_tok = self.advance();
+                priv_start = Some(priv_tok.span.start);
+                if !member_anns.iter().any(|a| a.name.node == "private") {
+                    member_anns.push(Annotation {
+                        name: Spanned::new(priv_tok.text, priv_tok.span),
+                        span: priv_tok.span,
+                    });
+                }
+            }
+
             if self.at(TokenKind::KwLet)
                 || self.at(TokenKind::KwConst)
+                || self.at(TokenKind::KwWeak)
                 || self.at(TokenKind::Identifier)
             {
-                members.push(ParsedMember::Field(self.parse_field_decl(member_anns)));
+                let f_start = priv_start.unwrap_or_else(|| self.current_pos());
+                members.push(ParsedMember::Field(
+                    self.parse_field_decl(member_anns, f_start),
+                ));
             } else if self.at(TokenKind::KwFn) {
-                let m_start = self.current_pos();
+                let m_start = priv_start.unwrap_or_else(|| self.current_pos());
                 members.push(ParsedMember::Method(self.parse_function_decl(
                     member_anns,
                     false,
                     m_start,
                 )));
             } else if self.at(TokenKind::KwDef) {
-                let m_start = self.current_pos();
+                let m_start = priv_start.unwrap_or_else(|| self.current_pos());
                 self.advance(); // def
                 if self.at(TokenKind::KwFunc) {
                     members.push(ParsedMember::Method(self.parse_function_decl(
@@ -799,7 +866,7 @@ impl<'src, 'd> Parser<'src, 'd> {
                     self.advance();
                 }
             } else if self.at(TokenKind::KwAsync) {
-                let m_start = self.current_pos();
+                let m_start = priv_start.unwrap_or_else(|| self.current_pos());
                 self.advance(); // async
                 if self.eat(TokenKind::KwDef).is_some() {
                     if self.at(TokenKind::KwFunc) {
@@ -968,15 +1035,31 @@ impl<'src, 'd> Parser<'src, 'd> {
     // Field declarations (shared by class / structure)
     // -----------------------------------------------------------------------
 
-    fn parse_field_decl(&mut self, annotations: Vec<Annotation>) -> FieldDecl {
-        let start = self.current_pos();
-        let mutable = if self.eat(TokenKind::KwLet).is_some() {
-            true
+    fn parse_field_decl(&mut self, annotations: Vec<Annotation>, start: Pos) -> FieldDecl {
+        let (mutable, is_weak) = if self.eat(TokenKind::KwLet).is_some() {
+            let is_weak = self.eat(TokenKind::KwWeak).is_some();
+            (true, is_weak)
         } else if self.eat(TokenKind::KwConst).is_some() {
-            false
+            let is_weak = self.eat(TokenKind::KwWeak).is_some();
+            (false, is_weak)
+        } else if let Some(weak_tok) = self.eat(TokenKind::KwWeak) {
+            if matches!(self.peek_kind(), TokenKind::KwLet | TokenKind::KwConst) {
+                let kw_tok = self.advance();
+                self.diag.error(
+                    Span::new(weak_tok.span.start, kw_tok.span.end),
+                    "'weak' modifier must appear after 'let' or 'const', not before",
+                );
+                (kw_tok.kind == TokenKind::KwLet, true)
+            } else {
+                (true, true)
+            }
         } else {
-            true
+            (true, false)
         };
+        while self.at(TokenKind::KwWeak) {
+            let dup = self.advance();
+            self.diag.error(dup.span, "duplicate 'weak' modifier");
+        }
         let name_tok = self.expect(TokenKind::Identifier);
         let name = Spanned::new(name_tok.text, name_tok.span);
         let type_ann = if self.eat(TokenKind::Colon).is_some() {
@@ -1000,6 +1083,7 @@ impl<'src, 'd> Parser<'src, 'd> {
         FieldDecl {
             annotations,
             mutable,
+            is_weak,
             name,
             type_ann,
             default,
@@ -1017,30 +1101,80 @@ impl<'src, 'd> Parser<'src, 'd> {
     }
 
     fn parse_var_decl_from(&mut self, start: Pos, is_exported: bool) -> VarDeclStmt {
-        let prefix = match self.peek_kind() {
+        let (prefix, is_weak) = match self.peek_kind() {
             TokenKind::KwLet => {
                 self.advance();
-                VarPrefix::Let
+                let is_weak = self.eat(TokenKind::KwWeak).is_some();
+                (VarPrefix::Let, is_weak)
             }
             TokenKind::KwConst => {
                 self.advance();
-                VarPrefix::Const
+                let is_weak = self.eat(TokenKind::KwWeak).is_some();
+                (VarPrefix::Const, is_weak)
+            }
+            TokenKind::KwWeak => {
+                let weak_tok = self.advance();
+                match self.peek_kind() {
+                    TokenKind::KwLet | TokenKind::KwConst => {
+                        let kw_tok = self.advance();
+                        self.diag.error(
+                            Span::new(weak_tok.span.start, kw_tok.span.end),
+                            "'weak' modifier must appear after 'let' or 'const', not before",
+                        );
+                        let p = if kw_tok.kind == TokenKind::KwConst {
+                            VarPrefix::Const
+                        } else {
+                            VarPrefix::Let
+                        };
+                        (p, true)
+                    }
+                    TokenKind::KwGlobal | TokenKind::KwLocal => {
+                        let kw_tok = self.advance();
+                        self.diag.error(
+                            Span::new(weak_tok.span.start, kw_tok.span.end),
+                            "weak modifier is only supported on 'let', 'const', or bare 'weak' bindings",
+                        );
+                        let p = if kw_tok.kind == TokenKind::KwGlobal {
+                            VarPrefix::Global
+                        } else {
+                            VarPrefix::Local
+                        };
+                        (p, false)
+                    }
+                    _ => (VarPrefix::Let, true),
+                }
             }
             TokenKind::KwGlobal => {
-                self.advance();
-                VarPrefix::Global
+                let kw_tok = self.advance();
+                if let Some(weak_tok) = self.eat(TokenKind::KwWeak) {
+                    self.diag.error(
+                        Span::new(kw_tok.span.start, weak_tok.span.end),
+                        "weak modifier is only supported on 'let', 'const', or bare 'weak' bindings",
+                    );
+                }
+                (VarPrefix::Global, false)
             }
             TokenKind::KwLocal => {
-                self.advance();
-                VarPrefix::Local
+                let kw_tok = self.advance();
+                if let Some(weak_tok) = self.eat(TokenKind::KwWeak) {
+                    self.diag.error(
+                        Span::new(kw_tok.span.start, weak_tok.span.end),
+                        "weak modifier is only supported on 'let', 'const', or bare 'weak' bindings",
+                    );
+                }
+                (VarPrefix::Local, false)
             }
             _ => {
                 self.diag
                     .error(self.peek().span, "expected variable keyword");
                 self.advance();
-                VarPrefix::Let
+                (VarPrefix::Let, false)
             }
         };
+        while self.at(TokenKind::KwWeak) {
+            let dup = self.advance();
+            self.diag.error(dup.span, "duplicate 'weak' modifier");
+        }
         let name_tok = self.expect(TokenKind::Identifier);
         let name = Spanned::new(name_tok.text, name_tok.span);
         let type_ann = if self.eat(TokenKind::Colon).is_some() {
@@ -1057,6 +1191,7 @@ impl<'src, 'd> Parser<'src, 'd> {
         let span = self.span_from(start);
         VarDeclStmt {
             is_exported,
+            is_weak,
             prefix,
             name,
             type_ann,
@@ -1113,7 +1248,24 @@ impl<'src, 'd> Parser<'src, 'd> {
                         | TokenKind::KwConst
                         | TokenKind::KwGlobal
                         | TokenKind::KwLocal
+                        | TokenKind::KwWeak
                 ) {
+                    if self.peek_kind() == TokenKind::KwWeak
+                        || self.peek_nth_kind(1) == TokenKind::KwWeak
+                    {
+                        let weak_end = if self.peek_kind() == TokenKind::KwWeak {
+                            self.peek().span.end
+                        } else {
+                            self.tokens
+                                .get(self.pos + 1)
+                                .map(|t| t.span.end)
+                                .unwrap_or_else(|| self.peek().span.end)
+                        };
+                        self.diag.error(
+                            Span::new(export_tok.span.start, weak_end),
+                            "cannot export a weak binding",
+                        );
+                    }
                     Some(Stmt::VarDecl(
                         self.parse_var_decl_from(export_tok.span.start, false),
                     ))
@@ -1132,9 +1284,11 @@ impl<'src, 'd> Parser<'src, 'd> {
                     }))
                 }
             }
-            TokenKind::KwLet | TokenKind::KwConst | TokenKind::KwGlobal | TokenKind::KwLocal => {
-                Some(Stmt::VarDecl(self.parse_var_decl()))
-            }
+            TokenKind::KwLet
+            | TokenKind::KwConst
+            | TokenKind::KwGlobal
+            | TokenKind::KwLocal
+            | TokenKind::KwWeak => Some(Stmt::VarDecl(self.parse_var_decl())),
             TokenKind::KwIf => Some(Stmt::If(self.parse_if_stmt())),
             TokenKind::KwWhile => Some(Stmt::While(self.parse_while_stmt())),
             TokenKind::KwFor => Some(Stmt::For(self.parse_for_stmt())),
@@ -3030,6 +3184,270 @@ export PI, Foo\n";
                 "unexpected diagnostics for `{}`: {:?}",
                 block_export,
                 diag.diagnostics
+            );
+        }
+    }
+
+    #[test]
+    fn weak_variable_declarations_positive_forms() {
+        let src = "\
+let weak p: Node? = root\n\
+const weak q: Node? = root\n\
+weak r: Node? = root\n\
+let weak p_inferred = root\n\
+const weak q_inferred = root\n\
+weak r_inferred = root\n\
+fn link(n: Node) {\n\
+    let weak a: Node? = n\n\
+    const weak b: Node? = n\n\
+    weak c: Node? = n\n\
+    let strong_ref: Node? = n\n\
+}\n";
+        let program = parse_ok(src);
+        assert_eq!(program.decls.len(), 7);
+
+        let expected_top = [
+            ("p", VarPrefix::Let, Some("Node?"), "let weak p: Node? = root"),
+            ("q", VarPrefix::Const, Some("Node?"), "const weak q: Node? = root"),
+            ("r", VarPrefix::Let, Some("Node?"), "weak r: Node? = root"),
+            ("p_inferred", VarPrefix::Let, None, "let weak p_inferred = root"),
+            ("q_inferred", VarPrefix::Const, None, "const weak q_inferred = root"),
+            ("r_inferred", VarPrefix::Let, None, "weak r_inferred = root"),
+        ];
+
+        for (idx, (name, prefix, ty, span_text)) in expected_top.iter().enumerate() {
+            match &program.decls[idx] {
+                TopLevelDecl::VarDecl(v) => {
+                    assert!(!v.is_exported);
+                    assert!(v.is_weak, "expected `{}` to have is_weak=true", name);
+                    assert_eq!(v.prefix, *prefix);
+                    assert_eq!(v.name.node, *name);
+                    assert_eq!(
+                        v.type_ann.as_ref().map(format_type_ref).as_deref(),
+                        *ty
+                    );
+                    assert_eq!(sexpr(v.init.as_ref().unwrap()), "root");
+                    assert_eq!(
+                        &src[v.span.start as usize..v.span.end as usize],
+                        *span_text
+                    );
+                }
+                other => panic!("expected top-level VarDecl at {}, got {:?}", idx, other),
+            }
+        }
+
+        match &program.decls[6] {
+            TopLevelDecl::Function(f) => {
+                assert_eq!(f.body.stmts.len(), 4);
+                let expected_local = [
+                    ("a", VarPrefix::Let, true),
+                    ("b", VarPrefix::Const, true),
+                    ("c", VarPrefix::Let, true),
+                    ("strong_ref", VarPrefix::Let, false),
+                ];
+                for (stmt, (name, prefix, is_weak)) in
+                    f.body.stmts.iter().zip(expected_local.iter())
+                {
+                    match stmt {
+                        Stmt::VarDecl(v) => {
+                            assert!(!v.is_exported);
+                            assert_eq!(v.name.node, *name);
+                            assert_eq!(v.prefix, *prefix);
+                            assert_eq!(v.is_weak, *is_weak);
+                            assert_eq!(
+                                format_type_ref(v.type_ann.as_ref().unwrap()),
+                                "Node?"
+                            );
+                            assert_eq!(sexpr(v.init.as_ref().unwrap()), "n");
+                        }
+                        other => panic!("expected local VarDecl, got {:?}", other),
+                    }
+                }
+            }
+            other => panic!("expected Function, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn weak_field_declarations_and_private_modifiers() {
+        let src = "\
+class TreeNode {\n\
+    weak parent: TreeNode? = none\n\
+    let weak prev: TreeNode? = none\n\
+    const weak root: TreeNode? = none\n\
+    private weak hidden_parent: TreeNode? = none\n\
+    private let weak hidden_prev: TreeNode? = none\n\
+    private const weak hidden_root: TreeNode? = none\n\
+    @private\n\
+    weak ann_parent: TreeNode?\n\
+    @private\n\
+    const weak ann_root = none\n\
+    private: bool = false\n\
+    next: TreeNode? = none\n\
+}\n\
+struct Holder {\n\
+    weak target: TreeNode? = none\n\
+}\n";
+        let program = parse_ok(src);
+        assert_eq!(program.decls.len(), 2);
+
+        match &program.decls[0] {
+            TopLevelDecl::Class(cls) => {
+                assert_eq!(cls.name.node, "TreeNode");
+                assert_eq!(cls.members.len(), 10);
+                // (name, mutable, is_weak, is_private, has_type, has_default)
+                let expected = [
+                    ("parent", true, true, false, true, true),
+                    ("prev", true, true, false, true, true),
+                    ("root", false, true, false, true, true),
+                    ("hidden_parent", true, true, true, true, true),
+                    ("hidden_prev", true, true, true, true, true),
+                    ("hidden_root", false, true, true, true, true),
+                    ("ann_parent", true, true, true, true, false),
+                    ("ann_root", false, true, true, false, true),
+                    ("private", true, false, false, true, true),
+                    ("next", true, false, false, true, true),
+                ];
+                for (member, (name, mutable, is_weak, is_priv, has_ty, has_def)) in
+                    cls.members.iter().zip(expected.iter())
+                {
+                    match member {
+                        ClassMember::Field(fld) => {
+                            assert_eq!(fld.name.node, *name);
+                            assert_eq!(fld.mutable, *mutable, "mutable mismatch on {}", name);
+                            assert_eq!(fld.is_weak, *is_weak, "is_weak mismatch on {}", name);
+                            let has_priv_ann =
+                                fld.annotations.iter().any(|a| a.name.node == "private");
+                            assert_eq!(has_priv_ann, *is_priv, "private mismatch on {}", name);
+                            assert_eq!(fld.type_ann.is_some(), *has_ty);
+                            assert_eq!(fld.default.is_some(), *has_def);
+                        }
+                        other => panic!("expected Field, got {:?}", other),
+                    }
+                }
+            }
+            other => panic!("expected Class, got {:?}", other),
+        }
+
+        match &program.decls[1] {
+            TopLevelDecl::Structure(st) => match &st.members[0] {
+                StructureMember::Field(fld) => {
+                    assert_eq!(fld.name.node, "target");
+                    assert!(fld.mutable);
+                    assert!(fld.is_weak);
+                }
+                other => panic!("expected struct Field, got {:?}", other),
+            },
+            other => panic!("expected Structure, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn weak_rejected_forms_report_exact_diagnostics_and_spans() {
+        for (bad_export, expected_span_slice) in [
+            ("export weak p: Node? = n", "export weak"),
+            ("export const weak p: Node? = n", "export const weak"),
+            ("export let weak p: Node? = n", "export let weak"),
+            ("fn f() { export weak p: Node? = n }", "export weak"),
+            ("fn f() { export const weak p: Node? = n }", "export const weak"),
+            ("fn f() { export let weak p: Node? = n }", "export let weak"),
+        ] {
+            let (_, diag) = parse(bad_export);
+            assert!(
+                diag.has_errors(),
+                "expected `{}` to be rejected",
+                bad_export
+            );
+            let matched = diag
+                .diagnostics
+                .iter()
+                .find(|d| d.message == "cannot export a weak binding")
+                .unwrap_or_else(|| {
+                    panic!(
+                        "expected 'cannot export a weak binding' for `{}`, got {:?}",
+                        bad_export, diag.diagnostics
+                    )
+                });
+            assert_eq!(
+                &bad_export[matched.span.start as usize..matched.span.end as usize],
+                expected_span_slice
+            );
+        }
+
+        for (bad_scope_prefix, expected_span_slice) in [
+            ("global weak g: Node? = n", "global weak"),
+            ("local weak l: Node? = n", "local weak"),
+            ("fn f() { local weak l: Node? = n }", "local weak"),
+            ("weak global g: Node? = n", "weak global"),
+            ("weak local l: Node? = n", "weak local"),
+        ] {
+            let (_, diag) = parse(bad_scope_prefix);
+            assert!(
+                diag.has_errors(),
+                "expected `{}` to be rejected",
+                bad_scope_prefix
+            );
+            let matched = diag
+                .diagnostics
+                .iter()
+                .find(|d| {
+                    d.message
+                        == "weak modifier is only supported on 'let', 'const', or bare 'weak' bindings"
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "expected weak-prefix diagnostic for `{}`, got {:?}",
+                        bad_scope_prefix, diag.diagnostics
+                    )
+                });
+            assert_eq!(
+                &bad_scope_prefix[matched.span.start as usize..matched.span.end as usize],
+                expected_span_slice
+            );
+        }
+
+        for bad_untyped_field in [
+            "class Bad { weak mystery }",
+            "class Bad { let weak mystery }",
+            "class Bad { const weak mystery }",
+            "class Bad { private weak mystery }",
+            "class Bad { @private weak mystery }",
+        ] {
+            let (_, diag) = parse(bad_untyped_field);
+            assert!(diag.has_errors());
+            let matched = diag
+                .diagnostics
+                .iter()
+                .find(|d| {
+                    d.message == "field declaration requires a type annotation or default value"
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "expected missing type/default diagnostic for `{}`, got {:?}",
+                        bad_untyped_field, diag.diagnostics
+                    )
+                });
+            assert_eq!(
+                &bad_untyped_field[matched.span.start as usize..matched.span.end as usize],
+                "mystery"
+            );
+        }
+
+        for bad_modifier_order in [
+            "weak let x: Node? = n",
+            "weak const x: Node? = n",
+            "let weak weak x: Node? = n",
+            "weak weak x: Node? = n",
+            "class Bad { weak let p: Node? = none }",
+            "class Bad { weak const p: Node? = none }",
+            "class Bad { let weak weak p: Node? = none }",
+            "class Bad { weak weak p: Node? = none }",
+        ] {
+            let (_, diag) = parse(bad_modifier_order);
+            assert!(
+                diag.has_errors(),
+                "expected `{}` to produce a parse diagnostic",
+                bad_modifier_order
             );
         }
     }

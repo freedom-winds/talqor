@@ -8,6 +8,7 @@ dist/
 *.o
 *.a
 *.lib
+*.exp
 *.dll
 *.zip
 *.profraw

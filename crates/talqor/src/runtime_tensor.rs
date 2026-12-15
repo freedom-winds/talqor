@@ -851,6 +851,7 @@ fn vec_i64_to_list(values: &[i64]) -> i64 {
         tags: Vec::new(),
         data,
         is_static_typed: true,
+        gc_buffered: false,
     });
     register_live_list(Box::into_raw(list) as i64)
 }
@@ -870,6 +871,7 @@ fn vec_f64_to_list(values: &[f64]) -> i64 {
         tags: Vec::new(),
         data,
         is_static_typed: true,
+        gc_buffered: false,
     });
     register_live_list(Box::into_raw(list) as i64)
 }

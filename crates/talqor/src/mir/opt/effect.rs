@@ -146,7 +146,12 @@ pub fn classify_runtime_call(func: &str) -> RuntimeEffect {
         | "talqor_set_any_arg_tag"
         | "talqor_take_any_arg_tag"
         | "talqor_set_any_ret_tag"
-        | "talqor_take_any_ret_tag" => RuntimeEffect::Impure,
+        | "talqor_take_any_ret_tag"
+        | "talqor_weak_downgrade"
+        | "talqor_weak_load"
+        | "talqor_obj_load_weak"
+        | "talqor_obj_store_weak"
+        | "talqor_gc_collect" => RuntimeEffect::Impure,
 
         _ if func.starts_with("talqor_io_")
             || func.starts_with("talqor_json_")
@@ -322,6 +327,20 @@ mod tests {
             "talqor_take_any_ret_tag",
         ] {
             assert_eq!(classify_runtime_call(callee), RuntimeEffect::Impure);
+        }
+    }
+
+    #[test]
+    fn classifies_weak_reference_and_gc_collect_runtime_helpers_as_impure() {
+        for callee in [
+            "talqor_weak_downgrade",
+            "talqor_weak_load",
+            "talqor_obj_load_weak",
+            "talqor_obj_store_weak",
+            "talqor_gc_collect",
+        ] {
+            assert_eq!(classify_runtime_call(callee), RuntimeEffect::Impure);
+            assert!(try_fold_pure_runtime_call(callee, &[]).is_none());
         }
     }
 }

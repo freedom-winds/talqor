@@ -367,7 +367,10 @@ fn build_pipeline(level: OptLevel) -> Vec<Box<dyn MirPass>> {
             Box::<CfgSimplifyPass>::default(),
             Box::<AsyncShadowRewritePass>::default(),
             Box::<DiagnosticMarkerLoweringPass>::default(),
+            Box::<ArcCleanupPass>::default(),
+            Box::<DeadAssignElimPass>::default(),
             Box::<InlineSmallLeafPass>::default(),
+            Box::<LocalConstCopyPropPass>::default(),
             Box::<DeadAssignElimPass>::default(),
             Box::<CfgSimplifyPass>::default(),
             // Async direct-entry unfolding exposes ordinary scalar loops only
@@ -1565,5 +1568,317 @@ mod tests {
         assert_eq!(stats.shape_strings, 2);
         assert_eq!(stats.escape_non_escaping, 1);
         assert_eq!(stats.escape_returned, 1);
+    }
+
+    #[test]
+    fn sroa_does_not_scalar_replace_objects_targeted_by_weak_downgrade_or_obj_store_weak() {
+        let make_dynamic_weak_fn = |name: &str, use_store_weak: bool| MirFunction {
+            name: name.to_string(),
+            sig: MirFuncSig {
+                params: vec![],
+                return_ty: TyKind::Int64,
+            },
+            locals: vec![
+                MirLocal {
+                    id: 0,
+                    name: "target".to_string(),
+                    ty: TyKind::Object,
+                },
+                MirLocal {
+                    id: 1,
+                    name: "holder".to_string(),
+                    ty: TyKind::Object,
+                },
+                MirLocal {
+                    id: 2,
+                    name: "cb".to_string(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 3,
+                    name: "val".to_string(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 4,
+                    name: "sink".to_string(),
+                    ty: TyKind::Int64,
+                },
+            ],
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: {
+                    let mut stmts = vec![
+                        MirStmt::Assign(
+                            0,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_obj_new".to_string(),
+                                args: vec![MirOperand::ConstInt(1), MirOperand::ConstInt(1)],
+                                arg_types: vec![TyKind::Int64, TyKind::Int64],
+                                ret_ty: TyKind::Object,
+                            },
+                        ),
+                        MirStmt::Assign(
+                            4,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_obj_set".to_string(),
+                                args: vec![
+                                    MirOperand::Local(0),
+                                    MirOperand::ConstInt(0),
+                                    MirOperand::ConstInt(42),
+                                ],
+                                arg_types: vec![TyKind::Object, TyKind::Int64, TyKind::Int64],
+                                ret_ty: TyKind::Void,
+                            },
+                        ),
+                        MirStmt::Assign(
+                            4,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_obj_set_tag".to_string(),
+                                args: vec![
+                                    MirOperand::Local(0),
+                                    MirOperand::ConstInt(0),
+                                    MirOperand::ConstInt(crate::runtime::TAG_INT),
+                                ],
+                                arg_types: vec![TyKind::Object, TyKind::Int64, TyKind::Int64],
+                                ret_ty: TyKind::Void,
+                            },
+                        ),
+                    ];
+                    if !use_store_weak {
+                        stmts.push(MirStmt::Assign(
+                            2,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_weak_downgrade".to_string(),
+                                args: vec![MirOperand::Local(0)],
+                                arg_types: vec![TyKind::Object],
+                                ret_ty: TyKind::Int64,
+                            },
+                        ));
+                        stmts.push(MirStmt::Assign(
+                            4,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_arc_release".to_string(),
+                                args: vec![
+                                    MirOperand::ConstInt(crate::runtime::TAG_WEAK),
+                                    MirOperand::Local(2),
+                                ],
+                                arg_types: vec![TyKind::Int64, TyKind::Int64],
+                                ret_ty: TyKind::Void,
+                            },
+                        ));
+                    } else {
+                        stmts.push(MirStmt::Assign(
+                            1,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_obj_new".to_string(),
+                                args: vec![MirOperand::ConstInt(2), MirOperand::ConstInt(1)],
+                                arg_types: vec![TyKind::Int64, TyKind::Int64],
+                                ret_ty: TyKind::Object,
+                            },
+                        ));
+                        stmts.push(MirStmt::Assign(
+                            4,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_obj_store_weak".to_string(),
+                                args: vec![
+                                    MirOperand::Local(1),
+                                    MirOperand::ConstInt(24),
+                                    MirOperand::Local(0),
+                                    MirOperand::ConstInt(0),
+                                ],
+                                arg_types: vec![
+                                    TyKind::Object,
+                                    TyKind::Int64,
+                                    TyKind::Object,
+                                    TyKind::Int64,
+                                ],
+                                ret_ty: TyKind::Void,
+                            },
+                        ));
+                        stmts.push(MirStmt::Assign(
+                            4,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_arc_release".to_string(),
+                                args: vec![
+                                    MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
+                                    MirOperand::Local(1),
+                                ],
+                                arg_types: vec![TyKind::Int64, TyKind::Int64],
+                                ret_ty: TyKind::Void,
+                            },
+                        ));
+                    }
+                    stmts.push(MirStmt::Assign(
+                        3,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_obj_get".to_string(),
+                            args: vec![MirOperand::Local(0), MirOperand::ConstInt(0)],
+                            arg_types: vec![TyKind::Object, TyKind::Int64],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ));
+                    stmts.push(MirStmt::Assign(
+                        4,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_gc_collect".to_string(),
+                            args: vec![],
+                            arg_types: vec![],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ));
+                    stmts.push(MirStmt::Assign(
+                        4,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_arc_release".to_string(),
+                            args: vec![
+                                MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
+                                MirOperand::Local(0),
+                            ],
+                            arg_types: vec![TyKind::Int64, TyKind::Int64],
+                            ret_ty: TyKind::Void,
+                        },
+                    ));
+                    stmts
+                },
+                terminator: Some(MirTerminator::Return(MirOperand::Local(3))),
+            }],
+            is_closure_body: false,
+            is_async_resume: false,
+            moved_locals: HashSet::new(),
+        };
+
+        let fixed_weak_fn = MirFunction {
+            name: "fixed_alloc_weak_downgrade".to_string(),
+            sig: MirFuncSig {
+                params: vec![],
+                return_ty: TyKind::Int64,
+            },
+            locals: vec![
+                MirLocal {
+                    id: 0,
+                    name: "target".to_string(),
+                    ty: TyKind::Class("Node".to_string()),
+                },
+                MirLocal {
+                    id: 1,
+                    name: "cb".to_string(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 2,
+                    name: "val".to_string(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 3,
+                    name: "sink".to_string(),
+                    ty: TyKind::Int64,
+                },
+            ],
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![
+                    MirStmt::Assign(
+                        0,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_intrinsic_obj_alloc_fixed".to_string(),
+                            args: vec![MirOperand::ConstInt(1), MirOperand::ConstInt(1)],
+                            arg_types: vec![TyKind::Int64, TyKind::Int64],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        3,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_intrinsic_mem_store_i64".to_string(),
+                            args: vec![
+                                MirOperand::Local(0),
+                                MirOperand::ConstInt(24),
+                                MirOperand::ConstInt(99),
+                                MirOperand::ConstInt(0),
+                            ],
+                            arg_types: vec![
+                                TyKind::Int64,
+                                TyKind::Int64,
+                                TyKind::Int64,
+                                TyKind::Int64,
+                            ],
+                            ret_ty: TyKind::Void,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        1,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_weak_downgrade".to_string(),
+                            args: vec![MirOperand::Local(0)],
+                            arg_types: vec![TyKind::Int64],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        2,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_intrinsic_mem_load_i64".to_string(),
+                            args: vec![
+                                MirOperand::Local(0),
+                                MirOperand::ConstInt(24),
+                                MirOperand::ConstInt(0),
+                            ],
+                            arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ),
+                ],
+                terminator: Some(MirTerminator::Return(MirOperand::Local(2))),
+            }],
+            is_closure_body: false,
+            is_async_resume: false,
+            moved_locals: HashSet::new(),
+        };
+
+        let mut module = MirModule {
+            externs: vec![],
+            type_layouts: Default::default(),
+            functions: vec![
+                make_dynamic_weak_fn("weak_downgrade_blocks_sroa", false),
+                make_dynamic_weak_fn("obj_store_weak_blocks_sroa", true),
+                fixed_weak_fn,
+            ],
+        };
+
+        let diag = collect_diagnostics(&module);
+        assert_eq!(diag.functions[0].escape_stored_to_container, 1);
+        assert_eq!(diag.functions[1].escape_stored_to_object_field, 1);
+        assert_eq!(diag.functions[1].escape_non_escaping, 1);
+        assert_eq!(diag.functions[2].escape_stored_to_container, 1);
+        assert_eq!(diag.functions[2].shape_short_lived_objects, 1);
+
+        let mut ctx = PassContext::new(OptLevel::O2);
+        ScalarReplacementPass::default().run(&mut module, &mut ctx);
+
+        let has_alloc = |fn_idx: usize, alloc_callee: &str| {
+            module.functions[fn_idx].blocks[0].stmts.iter().any(|stmt| {
+                matches!(
+                    stmt,
+                    MirStmt::Assign(_, MirRValue::RuntimeCall { func, args, .. })
+                        if func == alloc_callee
+                            && args.first() == Some(&MirOperand::ConstInt(1))
+                )
+            })
+        };
+
+        assert!(
+            has_alloc(0, "talqor_obj_new"),
+            "object targeted by talqor_weak_downgrade must NOT be scalar-replaced by SROA"
+        );
+        assert!(
+            has_alloc(1, "talqor_obj_new"),
+            "object targeted by talqor_obj_store_weak must NOT be scalar-replaced by SROA"
+        );
+        assert!(
+            has_alloc(2, "talqor_intrinsic_obj_alloc_fixed"),
+            "fixed-layout object targeted by talqor_weak_downgrade must NOT be scalar-replaced by SROA"
+        );
     }
 }

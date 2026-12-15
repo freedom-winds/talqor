@@ -252,9 +252,14 @@ fn note_runtime_call_escapes(callee: &str, args: &[MirOperand], analysis: &mut E
                 mark_pointer_operand(value, analysis, EscapeReason::StoredToContainer);
             }
         }
-        "talqor_obj_set" | "talqor_intrinsic_mem_store_i64" => {
+        "talqor_obj_set" | "talqor_intrinsic_mem_store_i64" | "talqor_obj_store_weak" => {
             if let Some(value) = args.get(2) {
                 mark_pointer_operand(value, analysis, EscapeReason::StoredToObjectField);
+            }
+        }
+        "talqor_weak_downgrade" => {
+            if let Some(target) = args.first() {
+                mark_pointer_operand(target, analysis, EscapeReason::StoredToContainer);
             }
         }
         "talqor_intrinsic_obj_store_ptr" => {
@@ -396,6 +401,9 @@ fn runtime_call_borrows_args(callee: &str) -> bool {
             | "talqor_take_any_arg_tag"
             | "talqor_set_any_ret_tag"
             | "talqor_take_any_ret_tag"
+            | "talqor_weak_load"
+            | "talqor_obj_load_weak"
+            | "talqor_gc_collect"
     )
 }
 
@@ -1333,5 +1341,112 @@ mod tests {
         assert_eq!(escape.class_for(2), EscapeClass::NonEscaping);
         assert_eq!(escape.class_for(3), EscapeClass::StoredToContainer);
         assert_eq!(escape.class_for(4), EscapeClass::NonEscaping);
+    }
+
+    #[test]
+    fn weak_helpers_escape_downgraded_targets_while_borrowing_receivers_and_weak_handles() {
+        let node_ty = TyKind::Class("Node".to_string());
+        let weak_node_ty = TyKind::nullable(node_ty.clone());
+        let locals = vec![
+            MirLocal {
+                id: 0,
+                name: "receiver".to_string(),
+                ty: node_ty.clone(),
+            },
+            MirLocal {
+                id: 1,
+                name: "downgraded_target".to_string(),
+                ty: node_ty.clone(),
+            },
+            MirLocal {
+                id: 2,
+                name: "stored_weak_target".to_string(),
+                ty: node_ty,
+            },
+            MirLocal {
+                id: 3,
+                name: "weak_cb".to_string(),
+                ty: weak_node_ty.clone(),
+            },
+            MirLocal {
+                id: 4,
+                name: "upgraded".to_string(),
+                ty: weak_node_ty,
+            },
+            MirLocal {
+                id: 5,
+                name: "sink".to_string(),
+                ty: TyKind::Int64,
+            },
+        ];
+        let func = function(
+            vec![
+                MirStmt::Assign(
+                    3,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_weak_downgrade".to_string(),
+                        args: vec![MirOperand::Local(1)],
+                        arg_types: vec![TyKind::Int64],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+                MirStmt::Assign(
+                    4,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_weak_load".to_string(),
+                        args: vec![MirOperand::Local(3)],
+                        arg_types: vec![TyKind::Int64],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+                MirStmt::Assign(
+                    5,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_obj_store_weak".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(24),
+                            MirOperand::Local(2),
+                            MirOperand::ConstInt(1),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Void,
+                    },
+                ),
+                MirStmt::Assign(
+                    4,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_obj_load_weak".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(24),
+                            MirOperand::ConstInt(1),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+                MirStmt::Assign(
+                    5,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_gc_collect".to_string(),
+                        args: vec![],
+                        arg_types: vec![],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+            ],
+            MirTerminator::Return(MirOperand::ConstInt(0)),
+            locals,
+        );
+
+        let escape = analyze_escape_v2(&func);
+        assert!(escape.is_non_escaping(0));
+        assert!(!escape.is_non_escaping(1));
+        assert_eq!(escape.class_for(1), EscapeClass::StoredToContainer);
+        assert!(!escape.is_non_escaping(2));
+        assert_eq!(escape.class_for(2), EscapeClass::StoredToObjectField);
+        assert!(escape.is_non_escaping(3));
+        assert!(escape.is_non_escaping(4));
     }
 }

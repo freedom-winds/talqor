@@ -1,19 +1,19 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
+use crate::hir::TyKind;
 use crate::mir::{
     BlockId, LocalId, MirBlock, MirFunction, MirLocal, MirModule, MirOperand, MirRValue, MirStmt,
-    MirTerminator,
+    MirTerminator, MirTypeLayout,
 };
 
 use super::call_graph::{
     analyze_call_graph, function_direct_call_count, function_return_count,
-    function_statement_count, has_pointer_boundary, FunctionCallGraphInfo,
+    function_statement_count, is_non_raising_inline_runtime_call, FunctionCallGraphInfo,
 };
-use super::effect::{classify_runtime_call, RuntimeEffect};
 use super::pass::{MirPass, OptLevel, PassContext, PassResult};
 
-const DEFAULT_INLINE_STMT_LIMIT: usize = 32;
-const DEFAULT_INLINE_BLOCK_LIMIT: usize = 6;
+const DEFAULT_INLINE_STMT_LIMIT: usize = 48;
+const DEFAULT_INLINE_BLOCK_LIMIT: usize = 10;
 const DEFAULT_INLINE_BUDGET: usize = 256;
 
 #[derive(Debug, Default)]
@@ -109,7 +109,14 @@ fn find_inline_site(
                 if candidate.function_idx == caller_idx || candidate.cost > remaining_budget {
                     continue;
                 }
-                if args.len() != candidate.function.sig.params.len() {
+                if args.len() != candidate.function.sig.params.len()
+                    || !callsite_types_compatible_for_inline(
+                        caller,
+                        *dst,
+                        args,
+                        &candidate.function,
+                    )
+                {
                     continue;
                 }
                 let site = InlineSite {
@@ -146,7 +153,7 @@ fn build_inline_candidates(
         let Some(info) = call_graph.functions.get(&func.name) else {
             continue;
         };
-        if !is_inline_candidate(func, info, limits) {
+        if !is_inline_candidate(func, info, limits, &module.type_layouts) {
             continue;
         }
         let cost = inline_cost(func, info);
@@ -167,11 +174,16 @@ fn is_inline_candidate(
     func: &MirFunction,
     info: &FunctionCallGraphInfo,
     limits: InlineLimits,
+    type_layouts: &BTreeMap<String, MirTypeLayout>,
 ) -> bool {
     if !info.eligibility.eligible || info.hints.noinline {
         return false;
     }
-    if func.name == "__talqor_main" || has_pointer_boundary(func) {
+    if func.name == "__talqor_main"
+        || func.sig.return_ty.is_pointer()
+        || func.sig.return_ty == TyKind::Any
+        || !has_zero_arc_obligations(func, type_layouts)
+    {
         return false;
     }
     if function_direct_call_count(func) != 0 || function_return_count(func) != 1 {
@@ -203,6 +215,103 @@ fn is_inline_candidate(
     true
 }
 
+fn has_zero_arc_obligations(
+    func: &MirFunction,
+    type_layouts: &BTreeMap<String, MirTypeLayout>,
+) -> bool {
+    for local in &func.locals {
+        if local.ty == TyKind::Any {
+            return false;
+        }
+        if let TyKind::Class(name) = &local.ty {
+            if let Some(layout) = type_layouts.get(name) {
+                if layout.is_structure {
+                    if layout.has_arc_or_dynamic_slots() {
+                        return false;
+                    }
+                    continue;
+                }
+            }
+        }
+        if crate::codegen::arc_cleanup_tag(&local.ty).is_some()
+            && !func.moved_locals.contains(&local.id)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn operand_ty(func: &MirFunction, operand: &MirOperand) -> Option<TyKind> {
+    match operand {
+        MirOperand::Local(local) => func.locals.get(*local as usize).map(|l| l.ty.clone()),
+        MirOperand::ConstInt(_) => Some(TyKind::Int64),
+        MirOperand::ConstFloat(_) => Some(TyKind::Float64),
+        MirOperand::ConstBool(_) => Some(TyKind::Bool),
+    }
+}
+
+fn inline_use_assign_compatible(
+    func: &MirFunction,
+    operand: &MirOperand,
+    expected_ty: &TyKind,
+) -> bool {
+    if *expected_ty == TyKind::Any {
+        return false;
+    }
+    if matches!(operand, MirOperand::ConstInt(0))
+        && (expected_ty.is_nullable() || expected_ty.is_pointer())
+    {
+        return true;
+    }
+    let Some(actual_ty) = operand_ty(func, operand) else {
+        return false;
+    };
+    if actual_ty == TyKind::Any {
+        return false;
+    }
+    if actual_ty.is_nullable() && !expected_ty.is_nullable() {
+        return false;
+    }
+    actual_ty == *expected_ty || actual_ty.same_runtime_rep(expected_ty)
+}
+
+fn callsite_types_compatible_for_inline(
+    caller: &MirFunction,
+    dst: LocalId,
+    args: &[MirOperand],
+    callee: &MirFunction,
+) -> bool {
+    if args.len() != callee.sig.params.len() || callee.locals.len() < args.len() {
+        return false;
+    }
+    let Some(dst_local) = caller.locals.get(dst as usize) else {
+        return false;
+    };
+    for (param_idx, arg) in args.iter().enumerate() {
+        let param_ty = &callee.locals[param_idx].ty;
+        if !inline_use_assign_compatible(caller, arg, param_ty) {
+            return false;
+        }
+    }
+    for block in &callee.blocks {
+        match block.terminator.as_ref() {
+            Some(MirTerminator::Return(op)) => {
+                if !inline_use_assign_compatible(callee, op, &dst_local.ty) {
+                    return false;
+                }
+            }
+            Some(MirTerminator::ReturnVoid) => {
+                if !matches!(dst_local.ty, TyKind::Int64 | TyKind::Void | TyKind::None) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
 fn is_inline_stmt(stmt: &MirStmt) -> bool {
     match stmt {
         MirStmt::Assign(_, rvalue) => is_inline_rvalue(rvalue),
@@ -217,7 +326,7 @@ fn is_inline_rvalue(rvalue: &MirRValue) -> bool {
         | MirRValue::FuncAddr(_)
         | MirRValue::PowInt(_, _)
         | MirRValue::PowFloat(_, _) => true,
-        MirRValue::RuntimeCall { func, .. } => classify_runtime_call(func) == RuntimeEffect::Pure,
+        MirRValue::RuntimeCall { func, args, .. } => is_non_raising_inline_runtime_call(func, args),
         MirRValue::Call { .. }
         | MirRValue::ClosureCall { .. }
         | MirRValue::PrintInt(_)
@@ -283,10 +392,12 @@ fn apply_inline_site(module: &mut MirModule, site: &InlineSite) -> usize {
             .iter()
             .map(|stmt| remap_stmt(stmt, &local_map)),
     );
+    let dst_ty = caller.locals[site.dst as usize].ty.clone();
     let Some(entry_term) = inline_terminator(
         site.callee.blocks[0].terminator.as_ref(),
         &mut entry_stmts,
         site.dst,
+        &dst_ty,
         continuation_id,
         &local_map,
         &block_map,
@@ -316,6 +427,7 @@ fn apply_inline_site(module: &mut MirModule, site: &InlineSite) -> usize {
             callee_block.terminator.as_ref(),
             &mut stmts,
             site.dst,
+            &dst_ty,
             continuation_id,
             &local_map,
             &block_map,
@@ -338,6 +450,7 @@ fn inline_terminator(
     term: Option<&MirTerminator>,
     stmts: &mut Vec<MirStmt>,
     dst: LocalId,
+    dst_ty: &TyKind,
     continuation_id: BlockId,
     local_map: &HashMap<LocalId, LocalId>,
     block_map: &HashMap<BlockId, BlockId>,
@@ -351,10 +464,12 @@ fn inline_terminator(
             Some(MirTerminator::Goto(continuation_id))
         }
         MirTerminator::ReturnVoid => {
-            stmts.push(MirStmt::Assign(
-                dst,
-                MirRValue::Use(MirOperand::ConstInt(0)),
-            ));
+            if !matches!(dst_ty, TyKind::Void | TyKind::None) {
+                stmts.push(MirStmt::Assign(
+                    dst,
+                    MirRValue::Use(MirOperand::ConstInt(0)),
+                ));
+            }
             Some(MirTerminator::Goto(continuation_id))
         }
         MirTerminator::Goto(target) => Some(MirTerminator::Goto(*block_map.get(target)?)),
@@ -665,5 +780,167 @@ mod tests {
         optimize_module(&mut mir, options).expect("optimization should succeed");
         let main = function_named(&mir, "__talqor_main");
         assert!(contains_direct_call(main, "add1"));
+    }
+
+    #[test]
+    fn inline_helpers_inlines_cleaned_fixed_layout_leaf_with_moved_pointer_locals() {
+        use std::collections::HashSet;
+
+        use crate::mir::MirFuncSig;
+
+        let holder_ty = TyKind::Class("Holder".to_string());
+        let list_i64_ty = TyKind::list_of(TyKind::Int64);
+
+        // Cleaned leaf helper `Holder_write_slot(self: Holder, idx: int, val: int) -> void`
+        // where pointer locals `%0` (`self`) and `%3` (`self.arr`) have already been marked
+        // borrow-only in `moved_locals` by `ArcCleanupPass`.
+        let callee = MirFunction {
+            name: "Holder_write_slot".to_string(),
+            sig: MirFuncSig {
+                params: vec![holder_ty.clone(), TyKind::Int64, TyKind::Int64],
+                return_ty: TyKind::Void,
+            },
+            locals: vec![
+                MirLocal {
+                    id: 0,
+                    name: "self".to_string(),
+                    ty: holder_ty.clone(),
+                },
+                MirLocal {
+                    id: 1,
+                    name: "idx".to_string(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 2,
+                    name: "val".to_string(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 3,
+                    name: "arr".to_string(),
+                    ty: list_i64_ty,
+                },
+                MirLocal {
+                    id: 4,
+                    name: "sink".to_string(),
+                    ty: TyKind::Void,
+                },
+            ],
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![
+                    MirStmt::Assign(
+                        3,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_intrinsic_mem_load_i64".to_string(),
+                            args: vec![
+                                MirOperand::Local(0),
+                                MirOperand::ConstInt(24),
+                                MirOperand::ConstInt(1),
+                            ],
+                            arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        4,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_intrinsic_typed_list_store_i64".to_string(),
+                            args: vec![
+                                MirOperand::Local(3),
+                                MirOperand::Local(1),
+                                MirOperand::Local(2),
+                                MirOperand::ConstInt(2),
+                            ],
+                            arg_types: vec![
+                                TyKind::Int64,
+                                TyKind::Int64,
+                                TyKind::Int64,
+                                TyKind::Int64,
+                            ],
+                            ret_ty: TyKind::Void,
+                        },
+                    ),
+                ],
+                terminator: Some(MirTerminator::ReturnVoid),
+            }],
+            is_closure_body: false,
+            is_async_resume: false,
+            moved_locals: HashSet::from([0, 3]),
+        };
+
+        let caller = MirFunction {
+            name: "Holder_driver".to_string(),
+            sig: MirFuncSig {
+                params: vec![holder_ty.clone()],
+                return_ty: TyKind::Void,
+            },
+            locals: vec![
+                MirLocal {
+                    id: 0,
+                    name: "self".to_string(),
+                    ty: holder_ty,
+                },
+                MirLocal {
+                    id: 1,
+                    name: "call_res".to_string(),
+                    ty: TyKind::Int64,
+                },
+            ],
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![MirStmt::Assign(
+                    1,
+                    MirRValue::Call {
+                        func: "Holder_write_slot".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(0),
+                            MirOperand::ConstInt(42),
+                        ],
+                        ret_ty: TyKind::Void,
+                    },
+                )],
+                terminator: Some(MirTerminator::ReturnVoid),
+            }],
+            is_closure_body: false,
+            is_async_resume: false,
+            moved_locals: HashSet::from([0]),
+        };
+
+        let mut module = MirModule {
+            functions: vec![callee, caller],
+            externs: vec![],
+            type_layouts: Default::default(),
+        };
+
+        let mut ctx = PassContext::new(OptLevel::O2);
+        assert!(InlineSmallLeafPass.run(&mut module, &mut ctx).changed);
+
+        let driver = function_named(&module, "Holder_driver");
+        assert!(!contains_direct_call(driver, "Holder_write_slot"));
+        for local in &driver.locals {
+            if crate::codegen::arc_cleanup_tag(&local.ty).is_some() {
+                assert!(
+                    driver.moved_locals.contains(&local.id),
+                    "inlined pointer local %{} ({:?}) must preserve moved_locals ownership",
+                    local.id,
+                    local.ty
+                );
+            }
+        }
+
+        verify_module(&module).expect("inlined fixed-layout MIR must verify");
+        for func in &module.functions {
+            let mid = crate::mir::mid::MidFunction::from_mir(func)
+                .expect("MidMIR lowering must succeed after fixed-layout inlining");
+            mid.verify()
+                .expect("MidMIR verification must succeed after fixed-layout inlining");
+            let low = crate::mir::low::LowFunction::from_mid(&mid)
+                .expect("LowMIR lowering must succeed after fixed-layout inlining");
+            low.verify()
+                .expect("LowMIR verification must succeed after fixed-layout inlining");
+        }
     }
 }

@@ -648,6 +648,7 @@ mod tests {
                 members: vec![ast::ClassMember::Field(ast::FieldDecl {
                     annotations: vec![],
                     mutable: true,
+                    is_weak: false,
                     name: ast::Spanned::new("missing".to_string(), span),
                     type_ann: None,
                     default: None,
@@ -3828,5 +3829,788 @@ mod tests {
                 expected_span
             );
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Milestone 2D tests: `weak` fields & locals, weak-capture closures,
+    // cross-module `HirField.is_weak`, `gc_collect()`, and exact diagnostics
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn weak_class_fields_implicit_defaults_and_constructor_sugar_work() {
+        let hir = source_to_hir(
+            r#"
+            class Node {
+                val: int = 0
+            }
+
+            class Child {
+                id: int = 1
+                weak parent: Node?
+                let weak sibling: Node? = none
+                const weak root: Node? = none
+                private weak secret: Node? = none
+                weak inferred_parent = Node(9)
+
+                fn secret_val() -> int {
+                    let cur = self.secret
+                    if cur != none {
+                        return cur.val
+                    }
+                    return -1
+                }
+            }
+
+            class FixedParent {
+                const weak parent: Node?
+                fn _init(p: Node?) {
+                    self.parent = p
+                }
+            }
+
+            fn read_parent(c: Child) {
+                return c.parent
+            }
+
+            let n = Node(42)
+            let opt_n: Node? = n
+            let c_default = Child()
+            let c_omit_weak = Child(7)
+            let c_from_non_null = Child(8, n, opt_n, n, none, n)
+            let fp1 = FixedParent(n)
+            let fp2 = FixedParent(none)
+            c_default.parent = n
+            c_default.parent = none
+            let p_out = read_parent(c_from_non_null)
+            "#,
+        );
+
+        let opt_node = TyKind::nullable(TyKind::Class("Node".to_string()));
+        let child = hir
+            .classes
+            .iter()
+            .find(|c| c.name == "Child")
+            .expect("missing Child class");
+        assert_eq!(child.fields.len(), 6);
+
+        // Field 0 (`id`) is non-weak
+        assert_eq!(child.fields[0].name, "id");
+        assert!(!child.fields[0].is_weak);
+        assert!(!child.fields[0].is_const);
+        assert!(!child.fields[0].is_private);
+
+        // Field 1 (`weak parent: Node?`) has `is_weak == true` and implicit `Some(NoneLit)` default
+        assert_eq!(child.fields[1].name, "parent");
+        assert_eq!(child.fields[1].ty, opt_node);
+        assert!(child.fields[1].is_weak);
+        assert!(!child.fields[1].is_const);
+        assert!(!child.fields[1].is_private);
+        assert!(matches!(child.fields[1].default, Some(HirExpr::NoneLit)));
+
+        // Field 2 (`let weak sibling: Node? = none`)
+        assert_eq!(child.fields[2].name, "sibling");
+        assert_eq!(child.fields[2].ty, opt_node);
+        assert!(child.fields[2].is_weak);
+        assert!(!child.fields[2].is_const);
+
+        // Field 3 (`const weak root: Node? = none`)
+        assert_eq!(child.fields[3].name, "root");
+        assert_eq!(child.fields[3].ty, opt_node);
+        assert!(child.fields[3].is_weak);
+        assert!(child.fields[3].is_const);
+
+        // Field 4 (`private weak secret: Node? = none`)
+        assert_eq!(child.fields[4].name, "secret");
+        assert_eq!(child.fields[4].ty, opt_node);
+        assert!(child.fields[4].is_weak);
+        assert!(child.fields[4].is_private);
+
+        // Field 5 (`weak inferred_parent = Node(9)`) infers `Node?`
+        assert_eq!(child.fields[5].name, "inferred_parent");
+        assert_eq!(child.fields[5].ty, opt_node);
+        assert!(child.fields[5].is_weak);
+
+        let read_parent_fn = hir
+            .functions
+            .iter()
+            .find(|f| f.name == "read_parent")
+            .expect("missing read_parent");
+        assert_eq!(read_parent_fn.return_ty, opt_node);
+
+        assert!(hir.main_body.iter().any(|s| matches!(
+            s,
+            HirStmt::Let { name, ty, .. } if name == "p_out" && *ty == opt_node
+        )));
+    }
+
+    #[test]
+    fn weak_locals_type_inference_narrowing_and_reassignment_work() {
+        let hir = source_to_hir(
+            r#"
+            class Node {
+                val: int = 0
+                weak parent: Node?
+            }
+
+            // Declared ABOVE helper to verify Pass 1 unannotated weak return inference
+            fn caller(n: Node) {
+                return snapshot_weak(n)
+            }
+
+            fn snapshot_weak(n: Node) {
+                let weak p = n
+                return p
+            }
+
+            fn inspect_and_clear(n: Node) -> int {
+                let weak p = n
+                const weak cp: Node? = n
+                weak bp: Node? = none
+                bp = n
+                let after_assign = bp
+                let res = 0
+                let strong_p = p
+                if strong_p != none {
+                    res += strong_p.val
+                    p = none
+                }
+                let strong_cp = cp
+                if strong_cp != none {
+                    res += strong_cp.val
+                }
+                if after_assign != none {
+                    res += after_assign.val
+                }
+                return res
+            }
+
+            let root = Node(11)
+            let weak top_let_weak = root
+            weak top_bare_weak: Node? = root
+            top_let_weak = none
+            print(inspect_and_clear(root))
+            "#,
+        );
+
+        let opt_node = TyKind::nullable(TyKind::Class("Node".to_string()));
+
+        for fn_name in ["snapshot_weak", "caller"] {
+            let func = hir
+                .functions
+                .iter()
+                .find(|f| f.name == fn_name)
+                .unwrap_or_else(|| panic!("missing function '{}'", fn_name));
+            assert_eq!(func.return_ty, opt_node);
+        }
+
+        let inspect_fn = hir
+            .functions
+            .iter()
+            .find(|f| f.name == "inspect_and_clear")
+            .expect("missing inspect_and_clear");
+        for weak_var in ["p", "cp", "bp"] {
+            assert!(
+                inspect_fn.body.iter().any(|s| matches!(
+                    s,
+                    HirStmt::LetWeak { name, ty, .. } if name == weak_var && *ty == opt_node
+                )),
+                "expected LetWeak('{weak_var}', Node?) in {:?}",
+                inspect_fn.body
+            );
+        }
+        // `bp = n` must NOT narrow `bp` to non-null `Node` without an explicit `!= none` guard:
+        // `let after_assign = bp` must still infer `Node?`.
+        assert!(
+            inspect_fn.body.iter().any(|s| matches!(
+                s,
+                HirStmt::Let { name, ty, .. } if name == "after_assign" && *ty == opt_node
+            )),
+            "expected reading weak local `bp` after `bp = n` to retain nullable type Node?"
+        );
+
+        for top_weak in ["top_let_weak", "top_bare_weak"] {
+            assert!(
+                hir.main_body.iter().any(|s| matches!(
+                    s,
+                    HirStmt::LetWeak { name, ty, .. } if name == top_weak && *ty == opt_node
+                )),
+                "expected top-level LetWeak('{top_weak}', Node?) in main_body"
+            );
+        }
+
+        // Direct `if p != none` on a `weak` binding must NOT narrow `p` to non-null `Node`
+        // (and after `p = none` inside `if strong_p != none`, `p` remains `Node?`).
+        let unnarrowed_err = expect_hir_err(
+            r#"
+            class Node { val: int = 1 }
+            fn bad(n: Node) -> int {
+                let weak p = n
+                if p != none {
+                    p = none
+                    return p.val
+                }
+                return 0
+            }
+            "#,
+        );
+        assert!(unnarrowed_err
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("cannot access member 'val' on nullable type 'Node?'")));
+    }
+
+    #[test]
+    fn weak_bindings_and_weak_captures_forbid_direct_null_narrowing_until_upgraded() {
+        // 1. Direct `if w != none { return w.val }` on `let weak w: Node?` is rejected (`w` is NOT narrowed)
+        //    and includes an explicit upgrade hint.
+        let field_err = expect_hir_err(
+            r#"
+            class Node {
+                val: int = 7
+                fn get_val() -> int { return self.val }
+            }
+            fn bad_field(owner: Node) -> int {
+                let weak w: Node? = owner
+                if w != none {
+                    return w.val
+                }
+                return 0
+            }
+            "#,
+        );
+        assert_eq!(
+            field_err.diagnostics.len(),
+            1,
+            "expected single nullable weak diagnostic, got {:?}",
+            field_err.diagnostics
+        );
+        assert!(
+            field_err.diagnostics[0]
+                .message
+                .contains("cannot access member 'val' on nullable type 'Node?'")
+                && field_err.diagnostics[0]
+                    .message
+                    .contains("upgrade it into a strong local binding first (e.g. 'let p = w') before checking '!= none'"),
+            "unexpected diagnostic: {:?}",
+            field_err.diagnostics[0].message
+        );
+
+        // Method call `w.get_val()` inside `if w != none` is likewise rejected with the upgrade hint.
+        let method_err = expect_hir_err(
+            r#"
+            class Node {
+                val: int = 7
+                fn get_val() -> int { return self.val }
+            }
+            fn bad_method(owner: Node) -> int {
+                let weak w: Node? = owner
+                if w != none {
+                    return w.get_val()
+                }
+                return 0
+            }
+            "#,
+        );
+        assert_eq!(method_err.diagnostics.len(), 1);
+        assert!(
+            method_err.diagnostics[0]
+                .message
+                .contains("cannot access member 'get_val' on nullable type 'Node?'")
+                && method_err.diagnostics[0]
+                    .message
+                    .contains("upgrade it into a strong local binding first (e.g. 'let p = w') before checking '!= none'"),
+            "unexpected diagnostic: {:?}",
+            method_err.diagnostics[0].message
+        );
+
+        // 2. Diverging early-return guard `if w == none { return 0 }; return read_non_null(w)`
+        //    is rejected (`w` remains `Node?` after the guard).
+        let guard_err = expect_hir_err(
+            r#"
+            class Node { val: int = 7 }
+            fn read_non_null(n: Node) -> int {
+                return n.val
+            }
+            fn bad_guard(owner: Node) -> int {
+                let weak w: Node? = owner
+                if w == none {
+                    return 0
+                }
+                return read_non_null(w)
+            }
+            "#,
+        );
+        assert_eq!(
+            guard_err.diagnostics.len(),
+            1,
+            "expected single type mismatch diagnostic, got {:?}",
+            guard_err.diagnostics
+        );
+        assert_eq!(
+            guard_err.diagnostics[0].message,
+            "argument 1 to 'read_non_null' has incompatible type: expected 'Node', found 'Node?'"
+        );
+
+        // 3. Inside a closure (direct and nested) capturing `weak w`, `if w != none { return w.val }`
+        //    and `if w == none { return 0 }; return read_non_null(w)` are rejected (`w` remains `Node?`).
+        let closure_field_err = expect_hir_err(
+            r#"
+            class Node { val: int = 7 }
+            fn bad_closure(owner: Node) -> int {
+                let weak w: Node? = owner
+                let cb = fn () -> int {
+                    if w != none {
+                        return w.val
+                    }
+                    return 0
+                }
+                return cb()
+            }
+            "#,
+        );
+        assert_eq!(closure_field_err.diagnostics.len(), 1);
+        assert!(
+            closure_field_err.diagnostics[0]
+                .message
+                .contains("cannot access member 'val' on nullable type 'Node?'")
+                && closure_field_err.diagnostics[0]
+                    .message
+                    .contains("upgrade it into a strong local binding first (e.g. 'let p = w') before checking '!= none'"),
+            "unexpected closure diagnostic: {:?}",
+            closure_field_err.diagnostics[0].message
+        );
+
+        let nested_closure_guard_err = expect_hir_err(
+            r#"
+            class Node { val: int = 7 }
+            fn read_non_null(n: Node) -> int { return n.val }
+            fn bad_nested_closure(owner: Node) -> int {
+                let weak w: Node? = owner
+                let outer = fn () -> int {
+                    let inner = fn () -> int {
+                        if w == none {
+                            return 0
+                        }
+                        return read_non_null(w)
+                    }
+                    return inner()
+                }
+                return outer()
+            }
+            "#,
+        );
+        assert_eq!(nested_closure_guard_err.diagnostics.len(), 1);
+        assert_eq!(
+            nested_closure_guard_err.diagnostics[0].message,
+            "argument 1 to 'read_non_null' has incompatible type: expected 'Node', found 'Node?'"
+        );
+
+        // 4. Upgrading into a strong local binding first (`let p = w; if p != none { return p.val }`)
+        //    succeeds and narrows strong local `p` to `Node` (both in functions and inside weak-capturing closures),
+        //    while Pass 1 unannotated return inference on `if w != none { return w }` keeps `Node?`.
+        let hir = source_to_hir(
+            r#"
+            class Node { val: int = 42 }
+            fn read_non_null(n: Node) -> int { return n.val }
+
+            fn forward_caller(owner: Node) {
+                return pass1_weak_branch(owner)
+            }
+
+            fn pass1_weak_branch(owner: Node) {
+                let weak w: Node? = owner
+                if w != none {
+                    return w
+                }
+                return owner
+            }
+
+            fn sound_upgrade(owner: Node) -> int {
+                let weak w: Node? = owner
+                let p = w
+                if p != none {
+                    let cb = fn () -> int {
+                        let q = w
+                        if q != none {
+                            return q.val + read_non_null(q)
+                        }
+                        return 0
+                    }
+                    return p.val + read_non_null(p) + cb()
+                }
+                return 0
+            }
+            "#,
+        );
+        let node_ty = TyKind::Class("Node".to_string());
+        let opt_node = TyKind::nullable(node_ty.clone());
+
+        for fn_name in ["pass1_weak_branch", "forward_caller"] {
+            let f = hir
+                .functions
+                .iter()
+                .find(|f| f.name == fn_name)
+                .unwrap_or_else(|| panic!("missing function '{}'", fn_name));
+            assert_eq!(
+                f.return_ty, opt_node,
+                "expected '{}' to infer nullable Node?, got {:?}",
+                fn_name, f.return_ty
+            );
+        }
+
+        let sound_fn = hir
+            .functions
+            .iter()
+            .find(|f| f.name == "sound_upgrade")
+            .expect("missing sound_upgrade");
+        assert!(sound_fn.body.iter().any(|s| matches!(
+            s,
+            HirStmt::Let { name, ty, .. } if name == "p" && *ty == opt_node
+        )));
+    }
+
+    #[test]
+    fn closures_track_weak_captures_transitively_and_preserve_nullable_capture_reads() {
+        let hir = source_to_hir(
+            r#"
+            class Node {
+                val: int = 5
+            }
+
+            fn build_closures(n: Node) -> int {
+                let strong_offset = 10
+                let weak p = n
+
+                // Even when created inside `if p != none`, captured `weak` variable `p`
+                // must be typed `Node?` inside the closure (since `n` may expire later).
+                if p != none {
+                    let arrow_snap = () => p
+                    let snap: Node? = arrow_snap()
+                    if snap == none {
+                        return 0
+                    }
+                }
+
+                let outer_cb = fn () -> int {
+                    let nested_cb = fn () -> Node? {
+                        let deep_arrow = () => p
+                        return deep_arrow()
+                    }
+                    let got = nested_cb()
+                    if got != none {
+                        return got.val + strong_offset
+                    }
+                    return strong_offset
+                }
+
+                // Shadowing a weak outer binding with a strong local in an intermediate closure
+                // must NOT mark the shadowed local as a weak capture in the inner closure.
+                let shadow_outer = fn () -> int {
+                    let p = 99
+                    let shadow_inner = () => p + 1
+                    return shadow_inner()
+                }
+
+                return outer_cb() + shadow_outer()
+            }
+            "#,
+        );
+
+        let opt_node = TyKind::nullable(TyKind::Class("Node".to_string()));
+        let closures: Vec<&HirFunction> = hir
+            .functions
+            .iter()
+            .filter(|f| f.is_closure_body)
+            .collect();
+        assert_eq!(closures.len(), 6, "expected 6 synthesized closures");
+
+        // 1. `arrow_snap = () => p` inside `if p != none`
+        let arrow_snap = closures[0];
+        assert_eq!(arrow_snap.return_ty, opt_node);
+        assert_eq!(arrow_snap.captures, vec![("p".to_string(), opt_node.clone())]);
+        assert!(arrow_snap.weak_captures.contains("p"));
+        assert_eq!(arrow_snap.weak_captures.len(), 1);
+        assert!(matches!(
+            arrow_snap.body.as_slice(),
+            [HirStmt::Return(Some(HirExpr::CaptureGet { idx: 0, ty }))] if *ty == opt_node
+        ));
+
+        // 2. `deep_arrow = () => p`, `nested_cb`, and `outer_cb` all track `"p"` in `weak_captures`
+        // (while `"strong_offset"` in `outer_cb` is NOT in `weak_captures`).
+        let deep_arrow = closures
+            .iter()
+            .copied()
+            .find(|c| {
+                c.return_ty == opt_node
+                    && c.name != arrow_snap.name
+                    && matches!(c.body.as_slice(), [HirStmt::Return(Some(HirExpr::CaptureGet { .. }))])
+            })
+            .expect("missing deep_arrow closure");
+        assert!(deep_arrow.weak_captures.contains("p"));
+        assert_eq!(deep_arrow.captures, vec![("p".to_string(), opt_node.clone())]);
+
+        let nested_cb = closures
+            .iter()
+            .copied()
+            .find(|c| {
+                c.return_ty == opt_node
+                    && c.name != arrow_snap.name
+                    && c.name != deep_arrow.name
+            })
+            .expect("missing nested_cb closure");
+        assert!(nested_cb.weak_captures.contains("p"));
+        assert_eq!(nested_cb.captures, vec![("p".to_string(), opt_node.clone())]);
+
+        let outer_cb = closures
+            .iter()
+            .copied()
+            .find(|c| c.captures.iter().any(|(n, _)| n == "strong_offset"))
+            .expect("missing outer_cb closure");
+        assert!(outer_cb.weak_captures.contains("p"));
+        assert!(!outer_cb.weak_captures.contains("strong_offset"));
+        assert_eq!(outer_cb.weak_captures.len(), 1);
+
+        // 3. `shadow_inner = () => p + 1` captures strong local `p: int`, so `weak_captures` is empty.
+        let shadow_inner = closures
+            .iter()
+            .copied()
+            .find(|c| c.captures == vec![("p".to_string(), TyKind::Int64)])
+            .expect("missing shadow_inner closure");
+        assert!(shadow_inner.weak_captures.is_empty());
+    }
+
+    #[test]
+    fn cross_module_imported_class_preserves_hir_field_is_weak_and_defaults() {
+        let pkg_src = r#"
+            export GraphNode
+            class GraphNode {
+                id: int = 0
+                weak prev: GraphNode?
+            }
+        "#;
+        let mut package_env = ResolvedPackageEnvironment::new();
+        package_env.insert_module(
+            "graph_pkg",
+            ResolvedPackageModule::new(pkg_src, "<pkg>/graph_pkg.tq", "pkg:graph_pkg"),
+        );
+
+        let main_src = r#"
+            from graph_pkg import GraphNode
+
+            let n1 = GraphNode(1)
+            let n2 = GraphNode(2, n1)
+            let back = n2.prev
+        "#;
+        let (program, parse_diag) = crate::parser::parse(main_src);
+        assert!(
+            !parse_diag.has_errors(),
+            "parse errors: {}",
+            parse_diag.format(main_src, "<test>")
+        );
+        let hir = HirLowering::new_with_module_resolution_context(
+            ModuleResolutionContext::new(None).with_package_env(package_env),
+        )
+        .lower(&program)
+        .unwrap_or_else(|d| panic!("HIR errors: {}", d.format(main_src, "<test>")));
+
+        let opt_gnode = TyKind::nullable(TyKind::Class("GraphNode".to_string()));
+        let gnode = hir
+            .classes
+            .iter()
+            .find(|c| c.name == "GraphNode")
+            .expect("expected imported GraphNode in HirModule.classes");
+        assert_eq!(gnode.fields.len(), 2);
+        assert!(!gnode.fields[0].is_weak);
+        assert_eq!(gnode.fields[1].name, "prev");
+        assert_eq!(gnode.fields[1].ty, opt_gnode);
+        assert!(gnode.fields[1].is_weak);
+        assert!(matches!(gnode.fields[1].default, Some(HirExpr::NoneLit)));
+
+        assert!(hir.main_body.iter().any(|s| matches!(
+            s,
+            HirStmt::Let { name, ty, .. } if name == "back" && *ty == opt_gnode
+        )));
+    }
+
+    #[test]
+    fn gc_collect_intrinsic_lowers_without_import_and_rejects_bad_arity() {
+        let hir = source_to_hir(
+            r#"
+            fn sweep_cycles() {
+                return gc_collect()
+            }
+
+            let cb = () => gc_collect()
+            let reclaimed = gc_collect()
+            let via_fn = sweep_cycles()
+            let via_cb = cb()
+            "#,
+        );
+
+        let sweep_fn = hir
+            .functions
+            .iter()
+            .find(|f| f.name == "sweep_cycles")
+            .expect("missing sweep_cycles");
+        assert_eq!(sweep_fn.return_ty, TyKind::Int64);
+        assert!(matches!(
+            sweep_fn.body.as_slice(),
+            [HirStmt::Return(Some(HirExpr::RuntimeIntrinsic {
+                func,
+                args,
+                arg_types,
+                ret_ty: TyKind::Int64,
+            }))] if func == "talqor_gc_collect" && args.is_empty() && arg_types.is_empty()
+        ));
+
+        let cb_fn = hir
+            .functions
+            .iter()
+            .find(|f| f.is_closure_body)
+            .expect("missing closure calling gc_collect");
+        assert!(cb_fn.captures.is_empty());
+        assert_eq!(cb_fn.return_ty, TyKind::Int64);
+
+        assert!(hir.main_body.iter().any(|s| matches!(
+            s,
+            HirStmt::Let {
+                name,
+                ty: TyKind::Int64,
+                init: HirExpr::RuntimeIntrinsic {
+                    func,
+                    args,
+                    arg_types,
+                    ret_ty: TyKind::Int64,
+                }
+            } if name == "reclaimed"
+                && func == "talqor_gc_collect"
+                && args.is_empty()
+                && arg_types.is_empty()
+        )));
+
+        let bad_arity_src = "let n = gc_collect(1)\n";
+        let err = expect_hir_err(bad_arity_src);
+        assert_eq!(
+            err.diagnostics.len(),
+            1,
+            "expected single arity diagnostic, got {:?}",
+            err.diagnostics
+        );
+        let d = &err.diagnostics[0];
+        assert_eq!(
+            d.message,
+            "intrinsic 'gc_collect' expects 0 argument(s), got 1"
+        );
+        assert_eq!(
+            &bad_arity_src[d.span.start as usize..d.span.end as usize],
+            "gc_collect(1)"
+        );
+    }
+
+    #[test]
+    fn weak_invalid_targets_module_const_weak_and_const_weak_reassignment_fail_with_exact_spans() {
+        for (bad_src, expected_msg, expected_span) in [
+            (
+                "class Node { val: int = 1 }\nlet curr = Node()\nlet weak p: Node = curr\n",
+                "weak reference 'p' must have a nullable class type 'Node?'",
+                "Node",
+            ),
+            (
+                "class Node { val: int = 1 }\nclass C {\n    weak parent: Node = Node()\n}\n",
+                "weak field 'parent' must have a nullable class type 'Node?'",
+                "Node",
+            ),
+            (
+                "struct Vec2 { x: float = 0.0, y: float = 0.0 }\nlet weak v: Vec2? = none\n",
+                "cannot declare weak reference to value struct 'Vec2'; only reference 'class' types support 'weak'",
+                "Vec2?",
+            ),
+            (
+                "struct Vec2 { x: float = 0.0, y: float = 0.0 }\nlet weak v = Vec2(1.0, 2.0)\n",
+                "cannot declare weak reference to value struct 'Vec2'; only reference 'class' types support 'weak'",
+                "let weak v = Vec2(1.0, 2.0)",
+            ),
+            (
+                "struct Vec2 { x: float = 0.0, y: float = 0.0 }\nclass Holder {\n    weak f: Vec2? = none\n}\n",
+                "cannot declare weak reference to value struct 'Vec2'; only reference 'class' types support 'weak'",
+                "Vec2?",
+            ),
+            (
+                "class Node { val: int = 1 }\nstruct S {\n    weak p: Node? = none\n}\n",
+                "value struct 'S' cannot declare weak field 'p'; use 'class' for reference graphs with weak edges",
+                "weak p: Node? = none",
+            ),
+            (
+                "let weak x: int? = none\n",
+                "weak reference requires a nullable class type, found 'int?'",
+                "int?",
+            ),
+            (
+                "let weak xs: list[int]? = none\n",
+                "weak reference requires a nullable class type, found 'list[int]?'",
+                "list[int]?",
+            ),
+            (
+                "let weak s: str? = none\n",
+                "weak reference requires a nullable class type, found 'str?'",
+                "str?",
+            ),
+            (
+                "let weak a: Extended.Any = none\n",
+                "weak reference requires a nullable class type, found 'any'",
+                "Extended.Any",
+            ),
+            (
+                "class Node { val: int = 1 }\nconst weak P: Node? = none\n",
+                "module-level 'const' cannot be declared 'weak'; use 'let weak' or a class field",
+                "const weak P: Node? = none",
+            ),
+            (
+                "class Node { val: int = 1 }\nfn bad(n: Node) {\n    const weak p: Node? = n\n    p = none\n}\n",
+                "cannot assign to const variable 'p'",
+                "p = none",
+            ),
+            (
+                "class Node { val: int = 1 }\nclass Child {\n    const weak parent: Node? = none\n}\nlet c = Child()\nc.parent = none\n",
+                "cannot assign to const field 'parent' of 'Child'",
+                "c.parent = none",
+            ),
+            (
+                "class Node { val: int = 1 }\nclass Child {\n    private weak secret: Node? = none\n}\nlet c = Child()\nlet s = c.secret\n",
+                "cannot access private field 'secret' of class 'Child'",
+                "secret",
+            ),
+        ] {
+            let err = expect_hir_err(bad_src);
+            assert_eq!(
+                err.diagnostics.len(),
+                1,
+                "expected single root-cause diagnostic for {:?}, got {:?}",
+                bad_src,
+                err.diagnostics
+            );
+            let d = &err.diagnostics[0];
+            assert_eq!(d.message, expected_msg);
+            let actual_span = &bad_src[d.span.start as usize..d.span.end as usize];
+            assert!(
+                actual_span == expected_span
+                    || actual_span.trim_end_matches('?') == expected_span.trim_end_matches('?'),
+                "expected span {:?}, got {:?} in {:?}",
+                expected_span,
+                actual_span,
+                bad_src
+            );
+        }
+
+        let erased_cls_src = "let weak o: Extended.Class? = none\n";
+        let erased_err = expect_hir_err(erased_cls_src);
+        assert_eq!(erased_err.diagnostics.len(), 1);
+        assert!(
+            erased_err.diagnostics[0]
+                .message
+                .starts_with("weak reference requires a nullable class type, found '"),
+            "unexpected diagnostic for Extended.Class?: {:?}",
+            erased_err.diagnostics
+        );
     }
 }

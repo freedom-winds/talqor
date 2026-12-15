@@ -8,7 +8,7 @@
 
 use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::mem::{align_of, size_of};
 use std::path::{Path, PathBuf};
@@ -143,6 +143,7 @@ pub fn runtime_counters_enabled() -> bool {
 }
 
 pub fn runtime_counters_reset() {
+    let _ = talqor_gc_collect();
     ALLOCATION_COUNT.store(0, Ordering::Relaxed);
     ALLOCATION_BYTES.store(0, Ordering::Relaxed);
     LIST_CAPACITY_GROWS.store(0, Ordering::Relaxed);
@@ -348,6 +349,7 @@ pub const TAG_ITERATOR: i64 = 11;
 pub const TAG_TASK: i64 = 12;
 pub const TAG_PYOBJECT: i64 = 13;
 pub const TAG_TENSOR: i64 = 14;
+pub const TAG_WEAK: i64 = 15;
 pub const TAG_UNKNOWN_ANY: i64 = -2;
 pub const TAG_UNKNOWN_ANY_CONSUME: i64 = -3;
 
@@ -527,6 +529,31 @@ pub const META_MAY_CYCLE: i64 = 1 << 3;
 /// `SLOT_TAG_DYNAMIC_PAYLOAD` sits at `slot_idx` and its runtime `TAG_*` sits at `slot_idx + 1`.
 pub const SLOT_TAG_DYNAMIC_PAYLOAD: i64 = -1;
 pub const SLOT_TAG_DYNAMIC_TAG: i64 = -2;
+pub const SLOT_TAG_WEAK: i64 = TAG_WEAK;
+
+/// Low-bit flags stored in `TalqorObjectHeader::vtable_ptr` (`TalqorTypeMeta` is 8-byte aligned).
+pub const HDR_VTABLE_FLAG_PURPLE: i64 = 1;
+pub const HDR_VTABLE_FLAG_HAS_WEAK: i64 = 2;
+pub const HDR_VTABLE_FLAG_ACYCLIC: i64 = 4;
+pub const HDR_VTABLE_FAST_DEC_MASK: i64 = HDR_VTABLE_FLAG_PURPLE | HDR_VTABLE_FLAG_ACYCLIC;
+pub const HDR_VTABLE_PTR_MASK: i64 = !7;
+
+#[inline(always)]
+pub const fn header_meta_ptr(vtable_ptr: i64) -> *const TalqorTypeMeta {
+    (vtable_ptr & HDR_VTABLE_PTR_MASK) as *const TalqorTypeMeta
+}
+
+#[inline(always)]
+unsafe fn initial_header_vtable_ptr(meta_ptr: *const TalqorTypeMeta) -> i64 {
+    let clean = (meta_ptr as i64) & HDR_VTABLE_PTR_MASK;
+    if !meta_ptr.is_null()
+        && ((*meta_ptr).flags & (META_MAY_CYCLE | META_HAS_DYNAMIC_TAGS)) == 0
+    {
+        clean | HDR_VTABLE_FLAG_ACYCLIC
+    } else {
+        clean
+    }
+}
 
 #[inline]
 pub const fn is_arc_tag(tag: i64) -> bool {
@@ -543,6 +570,7 @@ pub const fn is_arc_tag(tag: i64) -> bool {
             | TAG_TASK
             | TAG_PYOBJECT
             | TAG_TENSOR
+            | TAG_WEAK
     )
 }
 
@@ -589,7 +617,7 @@ pub const TALQOR_TYPE_META_HEADER_BYTES: usize = size_of::<TalqorTypeMeta>();
 #[inline]
 unsafe fn obj_meta<'a>(ptr: i64) -> (&'a TalqorObjectHeader, &'a TalqorTypeMeta) {
     let header = &*(ptr as *const TalqorObjectHeader);
-    let meta = &*(header.vtable_ptr as *const TalqorTypeMeta);
+    let meta = &*header_meta_ptr(header.vtable_ptr);
     (header, meta)
 }
 
@@ -673,11 +701,16 @@ pub extern "C" fn talqor_negative_repeat_error() {
 
 #[no_mangle]
 pub extern "C" fn talqor_obj_alloc_meta(meta_ptr: i64) -> i64 {
-    if meta_ptr == 0 {
+    let clean_meta_ptr = meta_ptr & HDR_VTABLE_PTR_MASK;
+    if clean_meta_ptr == 0 {
         raise_runtime_error("null type metadata");
         return 0;
     }
-    let meta = unsafe { &*(meta_ptr as *const TalqorTypeMeta) };
+    debug_assert_eq!(
+        meta_ptr, clean_meta_ptr,
+        "TalqorTypeMeta pointer must be 8-byte aligned with cleared flag bits"
+    );
+    let meta = unsafe { &*(clean_meta_ptr as *const TalqorTypeMeta) };
     let num_slots = meta.num_slots.max(0) as usize;
     let layout = fixed_object_layout(num_slots);
     note_allocation(layout.size());
@@ -689,7 +722,7 @@ pub extern "C" fn talqor_obj_alloc_meta(meta_ptr: i64) -> i64 {
     unsafe {
         (*header).ref_count = 1;
         (*header).type_id = meta.type_id;
-        (*header).vtable_ptr = meta_ptr;
+        (*header).vtable_ptr = initial_header_vtable_ptr(meta as *const TalqorTypeMeta);
     }
     raw as i64
 }
@@ -713,7 +746,7 @@ fn alloc_dynamic_tagged_object(class_id: i64, num_fields: i64, is_structure: boo
         let header = raw as *mut TalqorObjectHeader;
         (*header).ref_count = 1;
         (*header).type_id = class_id;
-        (*header).vtable_ptr = inline_meta as i64;
+        (*header).vtable_ptr = initial_header_vtable_ptr(inline_meta as *const TalqorTypeMeta);
 
         if num_slots > 0 {
             let tags_ptr = obj_dynamic_tags_mut_ptr(raw as i64, num_slots);
@@ -735,23 +768,24 @@ pub extern "C" fn talqor_struct_new(class_id: i64, num_fields: i64) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn talqor_struct_box_meta(src_stack_ptr: i64, meta_ptr: i64) -> i64 {
-    if src_stack_ptr == 0 || meta_ptr == 0 {
+    let clean_meta_ptr = header_meta_ptr(meta_ptr);
+    if src_stack_ptr == 0 || clean_meta_ptr.is_null() {
         raise_runtime_error("null struct dereference");
         return 0;
     }
-    let box_ptr = talqor_obj_alloc_meta(meta_ptr);
+    let box_ptr = talqor_obj_alloc_meta(clean_meta_ptr as i64);
     if box_ptr == 0 {
         return 0;
     }
     unsafe {
-        let meta = &*(meta_ptr as *const TalqorTypeMeta);
+        let meta = &*clean_meta_ptr;
         let num_slots = meta.num_slots.max(0) as usize;
         if num_slots > 0 {
             let src_words = src_stack_ptr as *const i64;
             let dst_words = obj_slots_mut_ptr(box_ptr);
             std::ptr::copy_nonoverlapping(src_words, dst_words, num_slots);
             if (meta.flags & META_NO_ARC_SLOTS) == 0 && (meta.flags & META_HAS_DYNAMIC_TAGS) == 0 {
-                let static_tags = meta_static_tags_ptr(meta_ptr as *const TalqorTypeMeta);
+                let static_tags = meta_static_tags_ptr(clean_meta_ptr);
                 for i in 0..num_slots {
                     let st = *static_tags.add(i);
                     let val = *src_words.add(i);
@@ -774,12 +808,13 @@ pub extern "C" fn talqor_struct_box_meta(src_stack_ptr: i64, meta_ptr: i64) -> i
 
 #[no_mangle]
 pub extern "C" fn talqor_struct_unbox_meta(dst_stack_ptr: i64, box_ptr: i64, meta_ptr: i64) {
-    if dst_stack_ptr == 0 || box_ptr == 0 || meta_ptr == 0 {
+    let clean_meta_ptr = header_meta_ptr(meta_ptr);
+    if dst_stack_ptr == 0 || box_ptr == 0 || clean_meta_ptr.is_null() {
         raise_runtime_error("null struct dereference");
         return;
     }
     unsafe {
-        let meta = &*(meta_ptr as *const TalqorTypeMeta);
+        let meta = &*clean_meta_ptr;
         let num_slots = meta.num_slots.max(0) as usize;
         if num_slots == 0 {
             return;
@@ -792,7 +827,7 @@ pub extern "C" fn talqor_struct_unbox_meta(dst_stack_ptr: i64, box_ptr: i64, met
             }
             return;
         }
-        let static_tags = meta_static_tags_ptr(meta_ptr as *const TalqorTypeMeta);
+        let static_tags = meta_static_tags_ptr(clean_meta_ptr);
         let mut i = 0;
         while i < num_slots {
             let st = *static_tags.add(i);
@@ -1009,7 +1044,8 @@ pub extern "C" fn talqor_obj_clone(ptr: i64) -> i64 {
             }
             clone
         } else {
-            let clone = talqor_obj_alloc_meta(header.vtable_ptr);
+            let clean_meta_ptr = header_meta_ptr(header.vtable_ptr) as i64;
+            let clone = talqor_obj_alloc_meta(clean_meta_ptr);
             if num_slots > 0 {
                 std::ptr::copy_nonoverlapping(src_vals, obj_slots_mut_ptr(clone), num_slots);
             }
@@ -1266,11 +1302,16 @@ pub struct TalqorList {
     pub tags: Vec<i64>,
     pub data: Vec<i64>,
     pub is_static_typed: bool,
+    pub gc_buffered: bool,
 }
 
 impl Drop for TalqorList {
     fn drop(&mut self) {
         let ptr = self as *mut TalqorList as usize;
+        if self.gc_buffered {
+            self.gc_buffered = false;
+            remove_purple_key((TAG_LIST, ptr));
+        }
         let _ = LIVE_LIST_PTRS.try_with(|s| {
             s.borrow_mut().remove(&ptr);
         });
@@ -1387,6 +1428,7 @@ pub extern "C" fn talqor_list_new() -> i64 {
         tags: Vec::new(),
         data,
         is_static_typed: false,
+        gc_buffered: false,
     });
     register_live_list(Box::into_raw(list) as i64)
 }
@@ -1407,6 +1449,7 @@ pub extern "C" fn talqor_list_with_capacity(capacity: i64) -> i64 {
         tags: Vec::with_capacity(cap),
         data,
         is_static_typed: false,
+        gc_buffered: false,
     });
     register_live_list(Box::into_raw(list) as i64)
 }
@@ -1614,6 +1657,7 @@ pub extern "C" fn talqor_list_slice(ptr: i64, start: i64, end: i64) -> i64 {
         tags,
         data,
         is_static_typed: list.is_static_typed,
+        gc_buffered: false,
     });
     register_live_list(Box::into_raw(result) as i64)
 }
@@ -1637,6 +1681,7 @@ pub extern "C" fn talqor_typed_list_with_capacity(elem_tag: i64, capacity: i64) 
         tags: Vec::new(),
         data,
         is_static_typed: true,
+        gc_buffered: false,
     });
     register_live_list(Box::into_raw(list) as i64)
 }
@@ -1675,6 +1720,7 @@ fn alloc_list_fill_i64(elem_tag: i64, val: i64, count: i64, is_static_typed: boo
         tags: Vec::new(),
         data,
         is_static_typed,
+        gc_buffered: false,
     });
     register_live_list(Box::into_raw(list) as i64)
 }
@@ -1811,6 +1857,7 @@ pub extern "C" fn talqor_list_clone_to_dynamic(ptr: i64) -> i64 {
         tags,
         data,
         is_static_typed: false,
+        gc_buffered: false,
     });
     register_live_list(Box::into_raw(result) as i64)
 }
@@ -1935,6 +1982,7 @@ pub extern "C" fn talqor_list_clone_to_typed(ptr: i64, elem_spec: i64) -> i64 {
         tags: Vec::new(),
         data,
         is_static_typed: true,
+        gc_buffered: false,
     });
     register_live_list(Box::into_raw(result) as i64)
 }
@@ -2221,6 +2269,16 @@ pub struct TalqorTuple {
     pub ref_count: i64,
     pub tags: Vec<i64>,
     pub data: Vec<i64>,
+    pub gc_buffered: bool,
+}
+
+impl Drop for TalqorTuple {
+    fn drop(&mut self) {
+        if self.gc_buffered {
+            self.gc_buffered = false;
+            remove_purple_key((TAG_TUPLE, self as *mut TalqorTuple as usize));
+        }
+    }
 }
 
 #[no_mangle]
@@ -2231,6 +2289,7 @@ pub extern "C" fn talqor_tuple_new(size: i64) -> i64 {
         ref_count: 1,
         tags: vec![TAG_NONE; len],
         data: vec![0; len],
+        gc_buffered: false,
     });
     Box::into_raw(tup) as i64
 }
@@ -2325,6 +2384,16 @@ pub struct TalqorDict {
     pub keys: Vec<String>,
     pub value_tags: Vec<i64>,
     pub value_data: Vec<i64>,
+    pub gc_buffered: bool,
+}
+
+impl Drop for TalqorDict {
+    fn drop(&mut self) {
+        if self.gc_buffered {
+            self.gc_buffered = false;
+            remove_purple_key((TAG_DICT, self as *mut TalqorDict as usize));
+        }
+    }
 }
 
 #[no_mangle]
@@ -2335,6 +2404,7 @@ pub extern "C" fn talqor_dict_new() -> i64 {
         keys: Vec::new(),
         value_tags: Vec::new(),
         value_data: Vec::new(),
+        gc_buffered: false,
     });
     Box::into_raw(dict) as i64
 }
@@ -2538,6 +2608,16 @@ pub struct TalqorClosure {
     pub func_ptr: i64,      // function address
     pub captures: Vec<i64>, // captured values
     pub capture_tags: Vec<i64>,
+    pub gc_buffered: bool,
+}
+
+impl Drop for TalqorClosure {
+    fn drop(&mut self) {
+        if self.gc_buffered {
+            self.gc_buffered = false;
+            remove_purple_key((TAG_CLOSURE, self as *mut TalqorClosure as usize));
+        }
+    }
 }
 
 #[no_mangle]
@@ -2549,6 +2629,7 @@ pub extern "C" fn talqor_closure_new(func_ptr: i64, num_captures: i64) -> i64 {
         func_ptr,
         captures: vec![0; captures],
         capture_tags: vec![TAG_NONE; captures],
+        gc_buffered: false,
     });
     Box::into_raw(c) as i64
 }
@@ -2612,6 +2693,16 @@ pub struct TalqorIterator {
     pub ref_count: i64,
     pub list_ptr: i64, // pointer to TalqorList
     pub index: usize,
+    pub gc_buffered: bool,
+}
+
+impl Drop for TalqorIterator {
+    fn drop(&mut self) {
+        if self.gc_buffered {
+            self.gc_buffered = false;
+            remove_purple_key((TAG_ITERATOR, self as *mut TalqorIterator as usize));
+        }
+    }
 }
 
 thread_local! {
@@ -2659,6 +2750,7 @@ pub extern "C" fn talqor_iter_end() -> i64 {
                 tags,
                 data,
                 is_static_typed: false,
+                gc_buffered: false,
             });
             let list_ptr = register_live_list(Box::into_raw(list) as i64);
             note_allocation(size_of::<TalqorIterator>());
@@ -2666,6 +2758,7 @@ pub extern "C" fn talqor_iter_end() -> i64 {
                 ref_count: 1,
                 list_ptr,
                 index: 0,
+                gc_buffered: false,
             });
             Box::into_raw(iter) as i64
         } else {
@@ -2681,6 +2774,7 @@ pub extern "C" fn talqor_iter_from_list(list_ptr: i64) -> i64 {
         ref_count: 1,
         list_ptr,
         index: 0,
+        gc_buffered: false,
     });
     Box::into_raw(iter) as i64
 }
@@ -2719,6 +2813,7 @@ pub extern "C" fn talqor_iter_from_range(start: i64, stop: i64, step: i64) -> i6
         tags: Vec::new(),
         data,
         is_static_typed: false,
+        gc_buffered: false,
     });
     let list_ptr = register_live_list(Box::into_raw(list) as i64);
     note_allocation(size_of::<TalqorIterator>());
@@ -2726,6 +2821,7 @@ pub extern "C" fn talqor_iter_from_range(start: i64, stop: i64, step: i64) -> i6
         ref_count: 1,
         list_ptr,
         index: 0,
+        gc_buffered: false,
     });
     Box::into_raw(iter) as i64
 }
@@ -2918,8 +3014,9 @@ pub extern "C" fn talqor_write_obj(ptr: i64) {
         return;
     }
     let header = unsafe { &*(ptr as *const TalqorObjectHeader) };
-    let is_structure = if header.vtable_ptr != 0 {
-        let meta = unsafe { &*(header.vtable_ptr as *const TalqorTypeMeta) };
+    let meta_ptr = header_meta_ptr(header.vtable_ptr);
+    let is_structure = if !meta_ptr.is_null() {
+        let meta = unsafe { &*meta_ptr };
         (meta.flags & META_IS_STRUCTURE) != 0
     } else {
         false
@@ -2959,6 +3056,7 @@ pub extern "C" fn talqor_write_tagged(tag: i64, data: i64) {
         TAG_DICT => talqor_write_dict(data),
         TAG_VECTOR => talqor_write_vec(data),
         TAG_TENSOR => talqor_write_tensor(data),
+        TAG_WEAK => print!("<weak>"),
         _ => print!("<unknown>"),
     }
 }
@@ -3487,6 +3585,7 @@ fn alloc_intrinsic_typed_buffer(elem_tag: i64, capacity: i64) -> i64 {
         tags: Vec::new(),
         data,
         is_static_typed: true,
+        gc_buffered: false,
     });
     register_live_list(Box::into_raw(list) as i64)
 }
@@ -3956,6 +4055,7 @@ pub extern "C" fn talqor_type_of(tag: i64) -> i64 {
         TAG_TASK => "Extended.AsyncTask",
         TAG_PYOBJECT => "Extended.PyObject",
         TAG_TENSOR => "Dataset.tensor",
+        TAG_WEAK => "weak",
         _ => "unknown",
     };
     string_ptr(name)
@@ -4012,6 +4112,703 @@ pub extern "C" fn talqor_append(list_ptr: i64, tag: i64, data: i64) {
         return;
     }
     talqor_list_push(list_ptr, tag, data);
+}
+
+// ---------------------------------------------------------------------------
+// Lazy WeakControlBlock & 3-Phase Trial-Deletion Cycle Collector (ADR 0013 §5)
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+pub struct WeakControlBlock {
+    pub target_ptr: i64,
+    pub weak_count: i64,
+}
+
+pub const GC_PURPLE_THRESHOLD: usize = 4096;
+const GC_MAX_CASCADE_ROUNDS: usize = 4;
+
+#[derive(Default)]
+struct PurpleBuffer {
+    nodes: Vec<(i64, usize)>,
+    indices: HashMap<(i64, usize), usize>,
+}
+
+impl PurpleBuffer {
+    #[inline]
+    fn insert(&mut self, key: (i64, usize)) -> usize {
+        if !self.indices.contains_key(&key) {
+            let idx = self.nodes.len();
+            self.nodes.push(key);
+            self.indices.insert(key, idx);
+        }
+        self.nodes.len()
+    }
+
+    #[inline]
+    fn remove(&mut self, key: (i64, usize)) -> usize {
+        if let Some(idx) = self.indices.remove(&key) {
+            let last_idx = self.nodes.len() - 1;
+            if idx != last_idx {
+                let moved = self.nodes[last_idx];
+                self.nodes.swap_remove(idx);
+                self.indices.insert(moved, idx);
+            } else {
+                self.nodes.pop();
+            }
+        }
+        self.nodes.len()
+    }
+
+    #[inline]
+    fn drain_all(&mut self) -> Vec<(i64, usize)> {
+        self.indices.clear();
+        std::mem::take(&mut self.nodes)
+    }
+}
+
+thread_local! {
+    static WEAK_TARGETS: RefCell<HashMap<usize, *mut WeakControlBlock>> =
+        RefCell::new(HashMap::new());
+    static PURPLE_ROOTS: RefCell<PurpleBuffer> = RefCell::new(PurpleBuffer::default());
+    static PURPLE_COUNT: Cell<usize> = const { Cell::new(0) };
+    static ARC_RELEASE_DEPTH: Cell<u32> = const { Cell::new(0) };
+    static IN_GC: Cell<bool> = const { Cell::new(false) };
+}
+
+#[inline]
+fn remove_purple_key(key: (i64, usize)) {
+    let _ = PURPLE_ROOTS.try_with(|buf| {
+        let new_len = buf.borrow_mut().remove(key);
+        let _ = PURPLE_COUNT.try_with(|c| c.set(new_len));
+    });
+}
+
+#[inline]
+unsafe fn invalidate_weak_target(target_ptr: i64) {
+    if target_ptr == 0 {
+        return;
+    }
+    let header = &mut *(target_ptr as *mut TalqorObjectHeader);
+    if (header.vtable_ptr & HDR_VTABLE_FLAG_HAS_WEAK) == 0 {
+        return;
+    }
+    header.vtable_ptr &= !HDR_VTABLE_FLAG_HAS_WEAK;
+    let maybe_cb = WEAK_TARGETS
+        .try_with(|map| map.borrow_mut().remove(&(target_ptr as usize)))
+        .ok()
+        .flatten();
+    if let Some(cb_ptr) = maybe_cb {
+        (*cb_ptr).target_ptr = 0;
+        if (*cb_ptr).weak_count <= 0 {
+            note_arc_deallocation();
+            drop(Box::from_raw(cb_ptr));
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_weak_downgrade(target_ptr: i64) -> i64 {
+    if target_ptr == 0 {
+        return 0;
+    }
+    WEAK_TARGETS.with(|map| {
+        let mut guard = map.borrow_mut();
+        if let Some(&cb_ptr) = guard.get(&(target_ptr as usize)) {
+            unsafe {
+                (*cb_ptr).weak_count += 1;
+            }
+            counter_inc(&ARC_RETAIN_CALLS);
+            return cb_ptr as i64;
+        }
+        note_allocation(size_of::<WeakControlBlock>());
+        let cb_ptr = Box::into_raw(Box::new(WeakControlBlock {
+            target_ptr,
+            weak_count: 1,
+        }));
+        guard.insert(target_ptr as usize, cb_ptr);
+        unsafe {
+            (*(target_ptr as *mut TalqorObjectHeader)).vtable_ptr |= HDR_VTABLE_FLAG_HAS_WEAK;
+        }
+        cb_ptr as i64
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_weak_load(cb_ptr: i64) -> i64 {
+    if cb_ptr == 0 {
+        return 0;
+    }
+    unsafe {
+        let target_ptr = (*(cb_ptr as *const WeakControlBlock)).target_ptr;
+        if target_ptr == 0 {
+            return 0;
+        }
+        let header = &mut *(target_ptr as *mut TalqorObjectHeader);
+        if header.ref_count <= 0 {
+            return 0;
+        }
+        header.ref_count += 1;
+        counter_inc(&ARC_RETAIN_CALLS);
+        target_ptr
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_obj_load_weak(obj_ptr: i64, byte_offset: i64, check_null: i64) -> i64 {
+    if obj_ptr == 0 {
+        if check_null != 0 {
+            talqor_null_obj_error();
+        }
+        return 0;
+    }
+    let cb_ptr = unsafe {
+        let slot = (obj_ptr as *const u8).offset(byte_offset as isize) as *const i64;
+        *slot
+    };
+    talqor_weak_load(cb_ptr)
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_obj_store_weak(
+    obj_ptr: i64,
+    byte_offset: i64,
+    target_ptr: i64,
+    check_null: i64,
+) {
+    if obj_ptr == 0 {
+        if check_null != 0 {
+            talqor_null_obj_error();
+        }
+        return;
+    }
+    let new_cb = talqor_weak_downgrade(target_ptr);
+    unsafe {
+        let slot = (obj_ptr as *mut u8).offset(byte_offset as isize) as *mut i64;
+        let old_cb = *slot;
+        *slot = new_cb;
+        if old_cb != 0 {
+            talqor_arc_release(TAG_WEAK, old_cb);
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn is_node_gc_buffered(tag: i64, ptr: i64) -> bool {
+    match tag {
+        TAG_OBJECT => {
+            ((*(ptr as *const TalqorObjectHeader)).vtable_ptr & HDR_VTABLE_FLAG_PURPLE) != 0
+        }
+        TAG_LIST => (*(ptr as *const TalqorList)).gc_buffered,
+        TAG_TUPLE => (*(ptr as *const TalqorTuple)).gc_buffered,
+        TAG_DICT => (*(ptr as *const TalqorDict)).gc_buffered,
+        TAG_CLOSURE => (*(ptr as *const TalqorClosure)).gc_buffered,
+        TAG_ITERATOR => (*(ptr as *const TalqorIterator)).gc_buffered,
+        _ => false,
+    }
+}
+
+#[inline(always)]
+unsafe fn set_node_gc_buffered(tag: i64, ptr: i64, buffered: bool) {
+    match tag {
+        TAG_OBJECT => {
+            let hdr = &mut *(ptr as *mut TalqorObjectHeader);
+            if buffered {
+                hdr.vtable_ptr |= HDR_VTABLE_FLAG_PURPLE;
+            } else {
+                hdr.vtable_ptr &= !HDR_VTABLE_FLAG_PURPLE;
+            }
+        }
+        TAG_LIST => (*(ptr as *mut TalqorList)).gc_buffered = buffered,
+        TAG_TUPLE => (*(ptr as *mut TalqorTuple)).gc_buffered = buffered,
+        TAG_DICT => (*(ptr as *mut TalqorDict)).gc_buffered = buffered,
+        TAG_CLOSURE => (*(ptr as *mut TalqorClosure)).gc_buffered = buffered,
+        TAG_ITERATOR => (*(ptr as *mut TalqorIterator)).gc_buffered = buffered,
+        _ => {}
+    }
+}
+
+#[inline]
+unsafe fn is_cycle_capable_node(tag: i64, ptr: i64) -> bool {
+    if ptr == 0 {
+        return false;
+    }
+    match tag {
+        TAG_OBJECT => {
+            let header = &*(ptr as *const TalqorObjectHeader);
+            let meta_ptr = header_meta_ptr(header.vtable_ptr);
+            if meta_ptr.is_null() {
+                return false;
+            }
+            let flags = (*meta_ptr).flags;
+            (flags & (META_MAY_CYCLE | META_HAS_DYNAMIC_TAGS)) != 0
+        }
+        TAG_LIST => {
+            let list = &*(ptr as *const TalqorList);
+            list.elem_tag == LIST_ELEM_DYNAMIC
+                || (is_arc_tag(list.elem_tag) && list.elem_tag != TAG_WEAK)
+        }
+        TAG_DICT | TAG_TUPLE => true,
+        TAG_CLOSURE => {
+            let c = &*(ptr as *const TalqorClosure);
+            !c.captures.is_empty()
+        }
+        TAG_ITERATOR => (*(ptr as *const TalqorIterator)).list_ptr != 0,
+        _ => false,
+    }
+}
+
+#[inline]
+fn insert_purple_root_and_maybe_collect(key: (i64, usize)) {
+    let new_len = PURPLE_ROOTS
+        .try_with(|buf| {
+            let len = buf.borrow_mut().insert(key);
+            let _ = PURPLE_COUNT.try_with(|c| c.set(len));
+            len
+        })
+        .unwrap_or(0);
+    if new_len >= GC_PURPLE_THRESHOLD
+        && ARC_RELEASE_DEPTH.try_with(Cell::get).unwrap_or(1) == 0
+        && !IN_GC.try_with(Cell::get).unwrap_or(true)
+    {
+        let _ = talqor_gc_collect();
+    }
+}
+
+#[inline]
+unsafe fn maybe_buffer_purple_candidate(tag: i64, ptr: i64) {
+    if is_node_gc_buffered(tag, ptr) {
+        return;
+    }
+    if !is_cycle_capable_node(tag, ptr) {
+        return;
+    }
+    set_node_gc_buffered(tag, ptr, true);
+    insert_purple_root_and_maybe_collect((tag, ptr as usize));
+}
+
+#[inline(always)]
+unsafe fn unbuffer_purple_on_drop(tag: i64, ptr: i64) {
+    if !is_node_gc_buffered(tag, ptr) {
+        return;
+    }
+    set_node_gc_buffered(tag, ptr, false);
+    remove_purple_key((tag, ptr as usize));
+}
+
+#[inline]
+unsafe fn current_strong_ref_count(tag: i64, ptr: usize) -> i64 {
+    match tag {
+        TAG_OBJECT => (*(ptr as *const TalqorObjectHeader)).ref_count,
+        TAG_LIST => (*(ptr as *const TalqorList)).ref_count,
+        TAG_TUPLE => (*(ptr as *const TalqorTuple)).ref_count,
+        TAG_DICT => (*(ptr as *const TalqorDict)).ref_count,
+        TAG_CLOSURE => (*(ptr as *const TalqorClosure)).ref_count,
+        TAG_ITERATOR => (*(ptr as *const TalqorIterator)).ref_count,
+        _ => 0,
+    }
+}
+
+unsafe fn for_each_strong_cycle_edge(tag: i64, ptr: usize, mut visit: impl FnMut(i64, usize)) {
+    match tag {
+        TAG_OBJECT => {
+            let header = &*(ptr as *const TalqorObjectHeader);
+            let meta_ptr = header_meta_ptr(header.vtable_ptr);
+            if meta_ptr.is_null() {
+                return;
+            }
+            let meta = &*meta_ptr;
+            let num_slots = meta.num_slots.max(0) as usize;
+            let flags = meta.flags;
+            if (flags & META_HAS_DYNAMIC_TAGS) != 0 {
+                let vals = obj_slots_ptr(ptr as i64);
+                let tags = vals.add(num_slots);
+                for i in 0..num_slots {
+                    let v = *vals.add(i);
+                    if v != 0 {
+                        let t = *tags.add(i);
+                        if t != TAG_WEAK && is_cycle_capable_node(t, v) {
+                            visit(t, v as usize);
+                        }
+                    }
+                }
+            } else if (flags & META_NO_ARC_SLOTS) == 0 {
+                let vals = obj_slots_ptr(ptr as i64);
+                let static_tags = meta_static_tags_ptr(meta_ptr);
+                let mut i = 0;
+                while i < num_slots {
+                    let st = *static_tags.add(i);
+                    let v = *vals.add(i);
+                    if st == SLOT_TAG_DYNAMIC_PAYLOAD {
+                        if v != 0 && i + 1 < num_slots {
+                            let rt_tag = *vals.add(i + 1);
+                            if rt_tag != TAG_WEAK && is_cycle_capable_node(rt_tag, v) {
+                                visit(rt_tag, v as usize);
+                            }
+                        }
+                        i += 2;
+                        continue;
+                    } else if st != TAG_WEAK && v != 0 && is_cycle_capable_node(st, v) {
+                        visit(st, v as usize);
+                    }
+                    i += 1;
+                }
+            }
+        }
+        TAG_LIST => {
+            let list = &mut *(ptr as *mut TalqorList);
+            talqor_list_sync_from_header(list);
+            if list.elem_tag == LIST_ELEM_DYNAMIC {
+                for (&et, &ev) in list.tags.iter().zip(&list.data) {
+                    if ev != 0 && et != TAG_WEAK && is_cycle_capable_node(et, ev) {
+                        visit(et, ev as usize);
+                    }
+                }
+            } else if list.elem_tag != TAG_WEAK && is_arc_tag(list.elem_tag) {
+                let et = list.elem_tag;
+                for &ev in &list.data {
+                    if ev != 0 && is_cycle_capable_node(et, ev) {
+                        visit(et, ev as usize);
+                    }
+                }
+            }
+        }
+        TAG_TUPLE => {
+            let tup = &*(ptr as *const TalqorTuple);
+            for (&et, &ev) in tup.tags.iter().zip(&tup.data) {
+                if ev != 0 && et != TAG_WEAK && is_cycle_capable_node(et, ev) {
+                    visit(et, ev as usize);
+                }
+            }
+        }
+        TAG_DICT => {
+            let dict = &*(ptr as *const TalqorDict);
+            for (&vt, &vv) in dict.value_tags.iter().zip(&dict.value_data) {
+                if vv != 0 && vt != TAG_WEAK && is_cycle_capable_node(vt, vv) {
+                    visit(vt, vv as usize);
+                }
+            }
+        }
+        TAG_CLOSURE => {
+            let closure = &*(ptr as *const TalqorClosure);
+            for (&ct, &cv) in closure.capture_tags.iter().zip(&closure.captures) {
+                if cv != 0 && ct != TAG_WEAK && is_cycle_capable_node(ct, cv) {
+                    visit(ct, cv as usize);
+                }
+            }
+        }
+        TAG_ITERATOR => {
+            let iter = &*(ptr as *const TalqorIterator);
+            if iter.list_ptr != 0 && is_cycle_capable_node(TAG_LIST, iter.list_ptr) {
+                visit(TAG_LIST, iter.list_ptr as usize);
+            }
+        }
+        _ => {}
+    }
+}
+
+unsafe fn unlink_white_node_slots(
+    tag: i64,
+    ptr: usize,
+    white_set: &HashSet<(i64, usize)>,
+    external_releases: &mut Vec<(i64, i64)>,
+) {
+    match tag {
+        TAG_OBJECT => {
+            let header = &*(ptr as *const TalqorObjectHeader);
+            let meta_ptr = header_meta_ptr(header.vtable_ptr);
+            if meta_ptr.is_null() {
+                return;
+            }
+            let meta = &*meta_ptr;
+            let num_slots = meta.num_slots.max(0) as usize;
+            let flags = meta.flags;
+            if (flags & META_HAS_DYNAMIC_TAGS) != 0 {
+                let vals = obj_slots_mut_ptr(ptr as i64);
+                let tags = vals.add(num_slots);
+                for i in 0..num_slots {
+                    let v = *vals.add(i);
+                    let t = *tags.add(i);
+                    *vals.add(i) = 0;
+                    *tags.add(i) = TAG_NONE;
+                    if v != 0 && is_arc_tag(t) && !white_set.contains(&(t, v as usize)) {
+                        external_releases.push((t, v));
+                    }
+                }
+            } else if (flags & META_NO_ARC_SLOTS) == 0 {
+                let vals = obj_slots_mut_ptr(ptr as i64);
+                let static_tags = meta_static_tags_ptr(meta_ptr);
+                let mut i = 0;
+                while i < num_slots {
+                    let st = *static_tags.add(i);
+                    let v = *vals.add(i);
+                    if st == SLOT_TAG_DYNAMIC_PAYLOAD {
+                        let rt_tag = if i + 1 < num_slots {
+                            *vals.add(i + 1)
+                        } else {
+                            TAG_NONE
+                        };
+                        *vals.add(i) = 0;
+                        if i + 1 < num_slots {
+                            *vals.add(i + 1) = TAG_NONE;
+                        }
+                        if v != 0
+                            && is_arc_tag(rt_tag)
+                            && !white_set.contains(&(rt_tag, v as usize))
+                        {
+                            external_releases.push((rt_tag, v));
+                        }
+                        i += 2;
+                        continue;
+                    } else if is_arc_tag(st) {
+                        *vals.add(i) = 0;
+                        if v != 0 && !white_set.contains(&(st, v as usize)) {
+                            external_releases.push((st, v));
+                        }
+                    }
+                    i += 1;
+                }
+            }
+        }
+        TAG_LIST => {
+            let list = &mut *(ptr as *mut TalqorList);
+            talqor_list_sync_from_header(list);
+            if list.elem_tag == LIST_ELEM_DYNAMIC {
+                for (&et, &ev) in list.tags.iter().zip(&list.data) {
+                    if ev != 0 && is_arc_tag(et) && !white_set.contains(&(et, ev as usize)) {
+                        external_releases.push((et, ev));
+                    }
+                }
+            } else if is_arc_tag(list.elem_tag) {
+                let et = list.elem_tag;
+                for &ev in &list.data {
+                    if ev != 0 && !white_set.contains(&(et, ev as usize)) {
+                        external_releases.push((et, ev));
+                    }
+                }
+            }
+            list.data.clear();
+            list.tags.clear();
+            talqor_list_sync_header(list);
+        }
+        TAG_TUPLE => {
+            let tup = &mut *(ptr as *mut TalqorTuple);
+            for (&et, &ev) in tup.tags.iter().zip(&tup.data) {
+                if ev != 0 && is_arc_tag(et) && !white_set.contains(&(et, ev as usize)) {
+                    external_releases.push((et, ev));
+                }
+            }
+            tup.data.clear();
+            tup.tags.clear();
+        }
+        TAG_DICT => {
+            let dict = &mut *(ptr as *mut TalqorDict);
+            for (&vt, &vv) in dict.value_tags.iter().zip(&dict.value_data) {
+                if vv != 0 && is_arc_tag(vt) && !white_set.contains(&(vt, vv as usize)) {
+                    external_releases.push((vt, vv));
+                }
+            }
+            dict.keys.clear();
+            dict.value_tags.clear();
+            dict.value_data.clear();
+        }
+        TAG_CLOSURE => {
+            let closure = &mut *(ptr as *mut TalqorClosure);
+            for (&ct, &cv) in closure.capture_tags.iter().zip(&closure.captures) {
+                if cv != 0 && is_arc_tag(ct) && !white_set.contains(&(ct, cv as usize)) {
+                    external_releases.push((ct, cv));
+                }
+            }
+            closure.captures.clear();
+            closure.capture_tags.clear();
+        }
+        TAG_ITERATOR => {
+            let iter = &mut *(ptr as *mut TalqorIterator);
+            let lp = iter.list_ptr;
+            iter.list_ptr = 0;
+            if lp != 0 && !white_set.contains(&(TAG_LIST, lp as usize)) {
+                external_releases.push((TAG_LIST, lp));
+            }
+        }
+        _ => {}
+    }
+}
+
+unsafe fn dealloc_white_node_shell(tag: i64, ptr: usize) {
+    note_arc_deallocation();
+    match tag {
+        TAG_OBJECT => {
+            let header = &*(ptr as *const TalqorObjectHeader);
+            let meta_ptr = header_meta_ptr(header.vtable_ptr);
+            let num_slots = (*meta_ptr).num_slots.max(0) as usize;
+            let flags = (*meta_ptr).flags;
+            if (flags & META_HAS_DYNAMIC_TAGS) != 0 {
+                let (layout, _) = dynamic_object_layout(num_slots);
+                dealloc(ptr as *mut u8, layout);
+            } else {
+                let layout = fixed_object_layout(num_slots);
+                dealloc(ptr as *mut u8, layout);
+            }
+        }
+        TAG_LIST => {
+            unregister_live_list(ptr as i64);
+            drop(Box::from_raw(ptr as *mut TalqorList));
+        }
+        TAG_TUPLE => {
+            drop(Box::from_raw(ptr as *mut TalqorTuple));
+        }
+        TAG_DICT => {
+            drop(Box::from_raw(ptr as *mut TalqorDict));
+        }
+        TAG_CLOSURE => {
+            drop(Box::from_raw(ptr as *mut TalqorClosure));
+        }
+        TAG_ITERATOR => {
+            drop(Box::from_raw(ptr as *mut TalqorIterator));
+        }
+        _ => {}
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_gc_collect() -> i64 {
+    let already_in_gc = IN_GC.try_with(Cell::get).unwrap_or(true);
+    let initial_count = PURPLE_COUNT.try_with(Cell::get).unwrap_or(0);
+    if already_in_gc || initial_count == 0 {
+        return 0;
+    }
+
+    struct InGcGuard;
+    impl Drop for InGcGuard {
+        fn drop(&mut self) {
+            let _ = IN_GC.try_with(|g| g.set(false));
+        }
+    }
+    IN_GC.with(|g| g.set(true));
+    let _gc_guard = InGcGuard;
+
+    let mut total_collected: i64 = 0;
+
+    for _round in 0..GC_MAX_CASCADE_ROUNDS {
+        if PURPLE_COUNT.with(Cell::get) == 0 {
+            break;
+        }
+        let drained = PURPLE_ROOTS.with(|buf| buf.borrow_mut().drain_all());
+        PURPLE_COUNT.with(|c| c.set(0));
+        if drained.is_empty() {
+            break;
+        }
+
+        for &(tag, ptr) in &drained {
+            unsafe {
+                set_node_gc_buffered(tag, ptr as i64, false);
+            }
+        }
+
+        // Phase 1: Mark Gray — build visited cycle-capable subgraph and trial reference counts.
+        let mut visited: HashMap<(i64, usize), i64> = HashMap::with_capacity(drained.len() * 2);
+        let mut bfs_queue: VecDeque<(i64, usize)> = VecDeque::with_capacity(drained.len() * 2);
+
+        for &(tag, ptr) in &drained {
+            if visited.contains_key(&(tag, ptr)) {
+                continue;
+            }
+            let rc = unsafe { current_strong_ref_count(tag, ptr) };
+            if rc > 0 && unsafe { is_cycle_capable_node(tag, ptr as i64) } {
+                visited.insert((tag, ptr), rc);
+                bfs_queue.push_back((tag, ptr));
+            }
+        }
+
+        while let Some((utag, uptr)) = bfs_queue.pop_front() {
+            unsafe {
+                for_each_strong_cycle_edge(utag, uptr, |wtag, wptr| {
+                    let key = (wtag, wptr);
+                    let entry = visited.entry(key).or_insert_with(|| {
+                        bfs_queue.push_back(key);
+                        current_strong_ref_count(wtag, wptr)
+                    });
+                    *entry -= 1;
+                });
+            }
+        }
+
+        if visited.is_empty() {
+            break;
+        }
+
+        // Phase 2: Scan & Rescue Black — any node with trial_rc > 0 is externally anchored.
+        let mut live_set: HashSet<(i64, usize)> = HashSet::new();
+        let mut rescue_queue: VecDeque<(i64, usize)> = VecDeque::new();
+        for (&node, &trial_rc) in &visited {
+            debug_assert!(
+                trial_rc >= 0,
+                "GC trial_rc underflow for node={:?} trial_rc={}",
+                node,
+                trial_rc
+            );
+            if trial_rc > 0 && live_set.insert(node) {
+                rescue_queue.push_back(node);
+            }
+        }
+
+        while let Some((utag, uptr)) = rescue_queue.pop_front() {
+            unsafe {
+                for_each_strong_cycle_edge(utag, uptr, |wtag, wptr| {
+                    let key = (wtag, wptr);
+                    if visited.contains_key(&key) && live_set.insert(key) {
+                        rescue_queue.push_back(key);
+                    }
+                });
+            }
+        }
+
+        // Phase 3: Collect White — unreachable closed garbage cycle(s).
+        let mut white_nodes: Vec<(i64, usize)> = Vec::new();
+        let mut white_set: HashSet<(i64, usize)> = HashSet::new();
+        for &node in visited.keys() {
+            if !live_set.contains(&node) {
+                white_set.insert(node);
+                white_nodes.push(node);
+            }
+        }
+
+        if white_nodes.is_empty() {
+            break;
+        }
+
+        // Step 3a: Invalidate all WeakControlBlocks targeting white TAG_OBJECTs first.
+        for &(tag, ptr) in &white_nodes {
+            if tag == TAG_OBJECT {
+                unsafe {
+                    invalidate_weak_target(ptr as i64);
+                }
+            }
+        }
+
+        // Step 3b: Zero intra-cycle slots and collect external ARC releases.
+        let mut external_releases: Vec<(i64, i64)> = Vec::new();
+        for &(tag, ptr) in &white_nodes {
+            unsafe {
+                unlink_white_node_slots(tag, ptr, &white_set, &mut external_releases);
+            }
+        }
+
+        // Step 3c: Free raw memory shells of all white nodes.
+        for &(tag, ptr) in &white_nodes {
+            unsafe {
+                dealloc_white_node_shell(tag, ptr);
+            }
+        }
+
+        total_collected += white_nodes.len() as i64;
+
+        // Step 3d: Release outgoing references to black / acyclic external allocations.
+        for (ext_tag, ext_ptr) in external_releases {
+            talqor_arc_release(ext_tag, ext_ptr);
+        }
+    }
+
+    total_collected
 }
 
 // ---------------------------------------------------------------------------
@@ -4072,6 +4869,10 @@ fn talqor_arc_retain_n(tag: i64, ptr: i64, count: i64) {
         }
         TAG_TENSOR => {
             talqor_tensor_retain_n_internal(ptr, count);
+        }
+        TAG_WEAK => {
+            let cb = unsafe { &mut *(ptr as *mut WeakControlBlock) };
+            cb.weak_count += count;
         }
         _ => {}
     }
@@ -4135,6 +4936,399 @@ pub extern "C" fn talqor_arc_retain(tag: i64, ptr: i64) {
         TAG_TENSOR => {
             talqor_tensor_retain_internal(ptr);
         }
+        TAG_WEAK => {
+            let cb = unsafe { &mut *(ptr as *mut WeakControlBlock) };
+            cb.weak_count += 1;
+        }
+        _ => {}
+    }
+}
+
+struct ReleaseDepthGuard;
+
+impl Drop for ReleaseDepthGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        let _ = ARC_RELEASE_DEPTH.try_with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+#[inline]
+fn run_under_release_depth_guard(f: impl FnOnce()) {
+    let depth_on_entry = ARC_RELEASE_DEPTH
+        .try_with(|d| {
+            let cur = d.get();
+            d.set(cur + 1);
+            cur
+        })
+        .unwrap_or(1);
+    {
+        let _guard = ReleaseDepthGuard;
+        f();
+    }
+    if depth_on_entry == 0
+        && PURPLE_COUNT.try_with(Cell::get).unwrap_or(0) >= GC_PURPLE_THRESHOLD
+        && !IN_GC.try_with(Cell::get).unwrap_or(true)
+    {
+        let _ = talqor_gc_collect();
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn buffer_object_purple_or_mark_acyclic(ptr: i64) {
+    if !is_cycle_capable_node(TAG_OBJECT, ptr) {
+        (*(ptr as *mut TalqorObjectHeader)).vtable_ptr |= HDR_VTABLE_FLAG_ACYCLIC;
+        return;
+    }
+    (*(ptr as *mut TalqorObjectHeader)).vtable_ptr |= HDR_VTABLE_FLAG_PURPLE;
+    insert_purple_root_and_maybe_collect((TAG_OBJECT, ptr as usize));
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn destroy_released_object(ptr: i64) {
+    run_under_release_depth_guard(|| {
+        unbuffer_purple_on_drop(TAG_OBJECT, ptr);
+        invalidate_weak_target(ptr);
+        note_arc_deallocation();
+        let meta_ptr = header_meta_ptr((*(ptr as *const TalqorObjectHeader)).vtable_ptr);
+        let num_slots = (*meta_ptr).num_slots.max(0) as usize;
+        let flags = (*meta_ptr).flags;
+        if (flags & META_HAS_DYNAMIC_TAGS) != 0 {
+            let vals = obj_slots_ptr(ptr);
+            let tags = vals.add(num_slots);
+            for i in 0..num_slots {
+                let v = *vals.add(i);
+                if v != 0 {
+                    let t = *tags.add(i);
+                    if is_arc_tag(t) {
+                        talqor_arc_release(t, v);
+                    }
+                }
+            }
+            let (layout, _) = dynamic_object_layout(num_slots);
+            dealloc(ptr as *mut u8, layout);
+        } else {
+            if (flags & META_NO_ARC_SLOTS) == 0 {
+                let vals = obj_slots_ptr(ptr);
+                let static_tags = meta_static_tags_ptr(meta_ptr);
+                for i in 0..num_slots {
+                    let st = *static_tags.add(i);
+                    let v = *vals.add(i);
+                    if st == SLOT_TAG_DYNAMIC_PAYLOAD {
+                        if v != 0 && i + 1 < num_slots {
+                            let rt_tag = *vals.add(i + 1);
+                            if is_arc_tag(rt_tag) {
+                                talqor_arc_release(rt_tag, v);
+                            }
+                        }
+                    } else if v != 0 && is_arc_tag(st) {
+                        talqor_arc_release(st, v);
+                    }
+                }
+            }
+            let layout = fixed_object_layout(num_slots);
+            dealloc(ptr as *mut u8, layout);
+        }
+    });
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn buffer_list_purple(ptr: i64) {
+    (*(ptr as *mut TalqorList)).gc_buffered = true;
+    insert_purple_root_and_maybe_collect((TAG_LIST, ptr as usize));
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn destroy_released_list(ptr: i64) {
+    run_under_release_depth_guard(|| {
+        unbuffer_purple_on_drop(TAG_LIST, ptr);
+        unregister_live_list(ptr);
+        note_arc_deallocation();
+        let mut list = Box::from_raw(ptr as *mut TalqorList);
+        talqor_list_sync_from_header(&mut list);
+        if list.elem_tag == LIST_ELEM_DYNAMIC {
+            for (&element_tag, &element) in list.tags.iter().zip(&list.data) {
+                if element != 0 && is_arc_tag(element_tag) {
+                    talqor_arc_release(element_tag, element);
+                }
+            }
+        } else if is_arc_tag(list.elem_tag) {
+            let elem_tag = list.elem_tag;
+            for &element in &list.data {
+                if element != 0 {
+                    talqor_arc_release(elem_tag, element);
+                }
+            }
+        }
+        drop(list);
+    });
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn destroy_released_string(ptr: i64) {
+    note_arc_deallocation();
+    drop(Box::from_raw(ptr as *mut TalqorString));
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn destroy_released_weak(ptr: i64) {
+    let target_ptr = {
+        let cb = &mut *(ptr as *mut WeakControlBlock);
+        let tp = cb.target_ptr;
+        cb.target_ptr = 0;
+        tp
+    };
+    if target_ptr != 0 {
+        let _ = WEAK_TARGETS.try_with(|map| {
+            let mut guard = map.borrow_mut();
+            if guard.get(&(target_ptr as usize)) == Some(&(ptr as *mut WeakControlBlock)) {
+                guard.remove(&(target_ptr as usize));
+            }
+        });
+        (*(target_ptr as *mut TalqorObjectHeader)).vtable_ptr &= !HDR_VTABLE_FLAG_HAS_WEAK;
+    }
+    note_arc_deallocation();
+    drop(Box::from_raw(ptr as *mut WeakControlBlock));
+}
+
+#[cold]
+#[inline(never)]
+fn release_other_arc_tag(tag: i64, ptr: i64) {
+    match tag {
+        TAG_TUPLE => {
+            let (rc_after, already_buffered) = unsafe {
+                let tup = &mut *(ptr as *mut TalqorTuple);
+                debug_assert!(
+                    tup.ref_count > 0,
+                    "ARC double-release TAG_TUPLE ptr={:#x} rc={}",
+                    ptr,
+                    tup.ref_count
+                );
+                if tup.ref_count <= 0 {
+                    return;
+                }
+                tup.ref_count -= 1;
+                (tup.ref_count, tup.gc_buffered)
+            };
+            if rc_after > 0 {
+                if !already_buffered {
+                    unsafe {
+                        maybe_buffer_purple_candidate(TAG_TUPLE, ptr);
+                    }
+                }
+                return;
+            }
+            run_under_release_depth_guard(|| {
+                unsafe {
+                    unbuffer_purple_on_drop(TAG_TUPLE, ptr);
+                }
+                note_arc_deallocation();
+                let tup = unsafe { Box::from_raw(ptr as *mut TalqorTuple) };
+                for (&element_tag, &element) in tup.tags.iter().zip(&tup.data) {
+                    talqor_arc_release(element_tag, element);
+                }
+                drop(tup);
+            });
+        }
+        TAG_DICT => {
+            let (rc_after, already_buffered) = unsafe {
+                let dict = &mut *(ptr as *mut TalqorDict);
+                debug_assert!(
+                    dict.ref_count > 0,
+                    "ARC double-release TAG_DICT ptr={:#x} rc={}",
+                    ptr,
+                    dict.ref_count
+                );
+                if dict.ref_count <= 0 {
+                    return;
+                }
+                dict.ref_count -= 1;
+                (dict.ref_count, dict.gc_buffered)
+            };
+            if rc_after > 0 {
+                if !already_buffered {
+                    unsafe {
+                        maybe_buffer_purple_candidate(TAG_DICT, ptr);
+                    }
+                }
+                return;
+            }
+            run_under_release_depth_guard(|| {
+                unsafe {
+                    unbuffer_purple_on_drop(TAG_DICT, ptr);
+                }
+                note_arc_deallocation();
+                let dict = unsafe { Box::from_raw(ptr as *mut TalqorDict) };
+                for (&value_tag, &value) in dict.value_tags.iter().zip(&dict.value_data) {
+                    talqor_arc_release(value_tag, value);
+                }
+                drop(dict);
+            });
+        }
+        TAG_VECTOR => {
+            let rc_after = unsafe {
+                let vec = &mut *(ptr as *mut TalqorVector);
+                debug_assert!(
+                    vec.ref_count > 0,
+                    "ARC double-release TAG_VECTOR ptr={:#x} rc={}",
+                    ptr,
+                    vec.ref_count
+                );
+                if vec.ref_count <= 0 {
+                    return;
+                }
+                vec.ref_count -= 1;
+                vec.ref_count
+            };
+            if rc_after <= 0 {
+                note_arc_deallocation();
+                unsafe {
+                    drop(Box::from_raw(ptr as *mut TalqorVector));
+                }
+            }
+        }
+        TAG_CLOSURE => {
+            let (rc_after, skip_purple) = unsafe {
+                let c = &mut *(ptr as *mut TalqorClosure);
+                debug_assert!(
+                    c.ref_count > 0,
+                    "ARC double-release TAG_CLOSURE ptr={:#x} rc={}",
+                    ptr,
+                    c.ref_count
+                );
+                if c.ref_count <= 0 {
+                    return;
+                }
+                c.ref_count -= 1;
+                (c.ref_count, c.gc_buffered || c.captures.is_empty())
+            };
+            if rc_after > 0 {
+                if !skip_purple {
+                    unsafe {
+                        maybe_buffer_purple_candidate(TAG_CLOSURE, ptr);
+                    }
+                }
+                return;
+            }
+            run_under_release_depth_guard(|| {
+                unsafe {
+                    unbuffer_purple_on_drop(TAG_CLOSURE, ptr);
+                }
+                note_arc_deallocation();
+                let closure = unsafe { Box::from_raw(ptr as *mut TalqorClosure) };
+                for (&capture_tag, &capture) in closure.capture_tags.iter().zip(&closure.captures) {
+                    talqor_arc_release(capture_tag, capture);
+                }
+                drop(closure);
+            });
+        }
+        TAG_ITERATOR => {
+            let (rc_after, skip_purple) = unsafe {
+                let iter = &mut *(ptr as *mut TalqorIterator);
+                debug_assert!(
+                    iter.ref_count > 0,
+                    "ARC double-release TAG_ITERATOR ptr={:#x} rc={}",
+                    ptr,
+                    iter.ref_count
+                );
+                if iter.ref_count <= 0 {
+                    return;
+                }
+                iter.ref_count -= 1;
+                (iter.ref_count, iter.gc_buffered || iter.list_ptr == 0)
+            };
+            if rc_after > 0 {
+                if !skip_purple {
+                    unsafe {
+                        maybe_buffer_purple_candidate(TAG_ITERATOR, ptr);
+                    }
+                }
+                return;
+            }
+            run_under_release_depth_guard(|| {
+                unsafe {
+                    unbuffer_purple_on_drop(TAG_ITERATOR, ptr);
+                }
+                note_arc_deallocation();
+                let iter = unsafe { Box::from_raw(ptr as *mut TalqorIterator) };
+                if iter.list_ptr != 0 {
+                    talqor_arc_release(TAG_LIST, iter.list_ptr);
+                }
+                drop(iter);
+            });
+        }
+        TAG_TASK => {
+            let rc_after = unsafe {
+                let task = &mut *(ptr as *mut TalqorTask);
+                debug_assert!(
+                    task.ref_count > 0,
+                    "ARC double-release TAG_TASK ptr={:#x} rc={}",
+                    ptr,
+                    task.ref_count
+                );
+                if task.ref_count <= 0 {
+                    return;
+                }
+                task.ref_count -= 1;
+                task.ref_count
+            };
+            if rc_after <= 0 {
+                run_under_release_depth_guard(|| {
+                    note_arc_deallocation();
+                    let mut task = unsafe { Box::from_raw(ptr as *mut TalqorTask) };
+                    talqor_arc_release(task.result_tag, task.result_val);
+                    talqor_arc_release(task.error_tag, task.error_val);
+                    for (&slot_tag, &slot_value) in
+                        task.local_ptr_tags.iter().zip(&task.local_ptr_values)
+                    {
+                        talqor_arc_release(slot_tag, slot_value);
+                    }
+                    if task.awaiting != 0 {
+                        let child = task.awaiting;
+                        task.awaiting = 0;
+                        talqor_arc_release(TAG_TASK, child);
+                    }
+                    if task.io_state != 0 {
+                        unsafe {
+                            drop(Box::from_raw(
+                                task.io_state
+                                    as *mut std::sync::Arc<std::sync::Mutex<TalqorIoReadLineState>>,
+                            ));
+                        }
+                        task.io_state = 0;
+                    }
+                    drop(task);
+                });
+            }
+        }
+        TAG_PYOBJECT => {
+            #[cfg(feature = "python")]
+            {
+                let rc_after = unsafe {
+                    let obj = &mut *(ptr as *mut TalqorPyObject);
+                    if obj.ref_count <= 0 {
+                        return;
+                    }
+                    obj.ref_count -= 1;
+                    obj.ref_count
+                };
+                if rc_after <= 0 {
+                    note_arc_deallocation();
+                    unsafe {
+                        drop(Box::from_raw(ptr as *mut TalqorPyObject));
+                    }
+                }
+            }
+        }
+        TAG_TENSOR => {
+            talqor_tensor_release_internal(ptr);
+        }
         _ => {}
     }
 }
@@ -4147,227 +5341,113 @@ pub extern "C" fn talqor_arc_release(tag: i64, ptr: i64) {
     }
     counter_inc(&ARC_RELEASE_CALLS);
     match tag {
-        TAG_STRING => {
-            let string = unsafe { &mut *(ptr as *mut TalqorString) };
-            if string.ref_count == IMMORTAL_STRING_REFCOUNT {
-                return;
-            }
-            debug_assert!(
-                string.ref_count > 0,
-                "ARC double-release TAG_STRING ptr={:#x} rc={}",
-                ptr,
-                string.ref_count
-            );
-            if string.ref_count <= 0 {
-                return;
-            }
-            string.ref_count -= 1;
-            if string.ref_count <= 0 {
-                note_arc_deallocation();
-                unsafe {
-                    drop(Box::from_raw(ptr as *mut TalqorString));
-                }
-            }
-        }
         TAG_OBJECT => {
-            let header = unsafe { &mut *(ptr as *mut TalqorObjectHeader) };
-            debug_assert!(
-                header.ref_count > 0,
-                "ARC double-release TAG_OBJECT ptr={:#x} rc={}",
-                ptr,
-                header.ref_count
-            );
-            if header.ref_count <= 0 {
+            let (rc_after, vtable_ptr) = unsafe {
+                let header = &mut *(ptr as *mut TalqorObjectHeader);
+                debug_assert!(
+                    header.ref_count > 0,
+                    "ARC double-release TAG_OBJECT ptr={:#x} rc={}",
+                    ptr,
+                    header.ref_count
+                );
+                if header.ref_count <= 0 {
+                    return;
+                }
+                header.ref_count -= 1;
+                (header.ref_count, header.vtable_ptr)
+            };
+            if rc_after > 0 {
+                if (vtable_ptr & HDR_VTABLE_FAST_DEC_MASK) != 0 {
+                    return;
+                }
+                unsafe {
+                    buffer_object_purple_or_mark_acyclic(ptr);
+                }
                 return;
             }
-            header.ref_count -= 1;
-            if header.ref_count <= 0 {
-                note_arc_deallocation();
-                unsafe {
-                    let meta_ptr = header.vtable_ptr as *const TalqorTypeMeta;
-                    let num_slots = (*meta_ptr).num_slots.max(0) as usize;
-                    let flags = (*meta_ptr).flags;
-                    if (flags & META_HAS_DYNAMIC_TAGS) != 0 {
-                        let vals = obj_slots_ptr(ptr);
-                        let tags = vals.add(num_slots);
-                        for i in 0..num_slots {
-                            let v = *vals.add(i);
-                            if v != 0 {
-                                let t = *tags.add(i);
-                                if is_arc_tag(t) {
-                                    talqor_arc_release(t, v);
-                                }
-                            }
-                        }
-                        let (layout, _) = dynamic_object_layout(num_slots);
-                        dealloc(ptr as *mut u8, layout);
-                    } else {
-                        if (flags & META_NO_ARC_SLOTS) == 0 {
-                            let vals = obj_slots_ptr(ptr);
-                            let static_tags = meta_static_tags_ptr(meta_ptr);
-                            for i in 0..num_slots {
-                                let st = *static_tags.add(i);
-                                let v = *vals.add(i);
-                                if st == SLOT_TAG_DYNAMIC_PAYLOAD {
-                                    if v != 0 && i + 1 < num_slots {
-                                        let rt_tag = *vals.add(i + 1);
-                                        if is_arc_tag(rt_tag) {
-                                            talqor_arc_release(rt_tag, v);
-                                        }
-                                    }
-                                } else if v != 0 && is_arc_tag(st) {
-                                    talqor_arc_release(st, v);
-                                }
-                            }
-                        }
-                        let layout = fixed_object_layout(num_slots);
-                        dealloc(ptr as *mut u8, layout);
-                    }
-                }
+            unsafe {
+                destroy_released_object(ptr);
             }
         }
         TAG_LIST => {
-            let list = unsafe { &mut *(ptr as *mut TalqorList) };
-            debug_assert!(
-                list.ref_count > 0,
-                "ARC double-release TAG_LIST ptr={:#x} rc={}",
-                ptr,
-                list.ref_count
-            );
-            if list.ref_count <= 0 {
+            let (rc_after, skip_purple) = unsafe {
+                let list = &mut *(ptr as *mut TalqorList);
+                debug_assert!(
+                    list.ref_count > 0,
+                    "ARC double-release TAG_LIST ptr={:#x} rc={}",
+                    ptr,
+                    list.ref_count
+                );
+                if list.ref_count <= 0 {
+                    return;
+                }
+                list.ref_count -= 1;
+                let skip = list.gc_buffered
+                    || !(list.elem_tag == LIST_ELEM_DYNAMIC
+                        || (is_arc_tag(list.elem_tag) && list.elem_tag != TAG_WEAK));
+                (list.ref_count, skip)
+            };
+            if rc_after > 0 {
+                if skip_purple {
+                    return;
+                }
+                unsafe {
+                    buffer_list_purple(ptr);
+                }
                 return;
             }
-            list.ref_count -= 1;
-            if list.ref_count <= 0 {
-                unregister_live_list(ptr);
-                note_arc_deallocation();
-                let mut list = unsafe { Box::from_raw(ptr as *mut TalqorList) };
+            unsafe {
+                destroy_released_list(ptr);
+            }
+        }
+        TAG_STRING => {
+            let rc_after = unsafe {
+                let string = &mut *(ptr as *mut TalqorString);
+                if string.ref_count == IMMORTAL_STRING_REFCOUNT {
+                    return;
+                }
+                debug_assert!(
+                    string.ref_count > 0,
+                    "ARC double-release TAG_STRING ptr={:#x} rc={}",
+                    ptr,
+                    string.ref_count
+                );
+                if string.ref_count <= 0 {
+                    return;
+                }
+                string.ref_count -= 1;
+                string.ref_count
+            };
+            if rc_after <= 0 {
                 unsafe {
-                    talqor_list_sync_from_header(&mut list);
+                    destroy_released_string(ptr);
                 }
-                if list.elem_tag == LIST_ELEM_DYNAMIC {
-                    for (&element_tag, &element) in list.tags.iter().zip(&list.data) {
-                        if element != 0 && is_arc_tag(element_tag) {
-                            talqor_arc_release(element_tag, element);
-                        }
-                    }
-                } else if is_arc_tag(list.elem_tag) {
-                    let elem_tag = list.elem_tag;
-                    for &element in &list.data {
-                        if element != 0 {
-                            talqor_arc_release(elem_tag, element);
-                        }
-                    }
-                }
-                drop(list);
             }
         }
-        TAG_TUPLE => {
-            let tup = unsafe { &mut *(ptr as *mut TalqorTuple) };
-            tup.ref_count -= 1;
-            if tup.ref_count <= 0 {
-                note_arc_deallocation();
-                let tup = unsafe { Box::from_raw(ptr as *mut TalqorTuple) };
-                for (&element_tag, &element) in tup.tags.iter().zip(&tup.data) {
-                    talqor_arc_release(element_tag, element);
+        TAG_WEAK => {
+            let wc_after = unsafe {
+                let cb = &mut *(ptr as *mut WeakControlBlock);
+                debug_assert!(
+                    cb.weak_count > 0,
+                    "ARC double-release TAG_WEAK ptr={:#x} wc={}",
+                    ptr,
+                    cb.weak_count
+                );
+                if cb.weak_count <= 0 {
+                    return;
                 }
-                drop(tup);
-            }
-        }
-        TAG_DICT => {
-            let dict = unsafe { &mut *(ptr as *mut TalqorDict) };
-            dict.ref_count -= 1;
-            if dict.ref_count <= 0 {
-                note_arc_deallocation();
-                let dict = unsafe { Box::from_raw(ptr as *mut TalqorDict) };
-                for (&value_tag, &value) in dict.value_tags.iter().zip(&dict.value_data) {
-                    talqor_arc_release(value_tag, value);
-                }
-                drop(dict);
-            }
-        }
-        TAG_VECTOR => {
-            let vec = unsafe { &mut *(ptr as *mut TalqorVector) };
-            vec.ref_count -= 1;
-            if vec.ref_count <= 0 {
-                note_arc_deallocation();
+                cb.weak_count -= 1;
+                cb.weak_count
+            };
+            if wc_after <= 0 {
                 unsafe {
-                    drop(Box::from_raw(ptr as *mut TalqorVector));
+                    destroy_released_weak(ptr);
                 }
             }
         }
-        TAG_CLOSURE => {
-            let c = unsafe { &mut *(ptr as *mut TalqorClosure) };
-            c.ref_count -= 1;
-            if c.ref_count <= 0 {
-                note_arc_deallocation();
-                let closure = unsafe { Box::from_raw(ptr as *mut TalqorClosure) };
-                for (&capture_tag, &capture) in closure.capture_tags.iter().zip(&closure.captures) {
-                    talqor_arc_release(capture_tag, capture);
-                }
-                drop(closure);
-            }
-        }
-        TAG_ITERATOR => {
-            let iter = unsafe { &mut *(ptr as *mut TalqorIterator) };
-            iter.ref_count -= 1;
-            if iter.ref_count <= 0 {
-                note_arc_deallocation();
-                // Also release the backing list
-                if iter.list_ptr != 0 {
-                    talqor_arc_release(TAG_LIST, iter.list_ptr);
-                }
-                unsafe {
-                    drop(Box::from_raw(ptr as *mut TalqorIterator));
-                }
-            }
-        }
-        TAG_TASK => {
-            let task = unsafe { &mut *(ptr as *mut TalqorTask) };
-            task.ref_count -= 1;
-            if task.ref_count <= 0 {
-                note_arc_deallocation();
-                talqor_arc_release(task.result_tag, task.result_val);
-                talqor_arc_release(task.error_tag, task.error_val);
-                for (&slot_tag, &slot_value) in
-                    task.local_ptr_tags.iter().zip(&task.local_ptr_values)
-                {
-                    talqor_arc_release(slot_tag, slot_value);
-                }
-                if task.awaiting != 0 {
-                    let child = task.awaiting;
-                    task.awaiting = 0;
-                    talqor_arc_release(TAG_TASK, child);
-                }
-                if task.io_state != 0 {
-                    unsafe {
-                        drop(Box::from_raw(
-                            task.io_state
-                                as *mut std::sync::Arc<std::sync::Mutex<TalqorIoReadLineState>>,
-                        ));
-                    }
-                    task.io_state = 0;
-                }
-                unsafe {
-                    drop(Box::from_raw(ptr as *mut TalqorTask));
-                }
-            }
-        }
-        TAG_PYOBJECT => {
-            #[cfg(feature = "python")]
-            {
-                let obj = unsafe { &mut *(ptr as *mut TalqorPyObject) };
-                obj.ref_count -= 1;
-                if obj.ref_count <= 0 {
-                    note_arc_deallocation();
-                    unsafe {
-                        drop(Box::from_raw(ptr as *mut TalqorPyObject));
-                    }
-                }
-            }
-        }
-        TAG_TENSOR => {
-            talqor_tensor_release_internal(ptr);
+        TAG_TUPLE | TAG_DICT | TAG_VECTOR | TAG_CLOSURE | TAG_ITERATOR | TAG_TASK
+        | TAG_PYOBJECT | TAG_TENSOR => {
+            release_other_arc_tag(tag, ptr);
         }
         _ => {}
     }
@@ -7320,7 +8400,8 @@ mod tests {
         let header = unsafe { &*(obj as *const TalqorObjectHeader) };
         assert_eq!(header.ref_count, 1);
         assert_eq!(header.type_id, 77);
-        assert_eq!(header.vtable_ptr, meta_ptr);
+        assert_eq!(header.vtable_ptr, meta_ptr | HDR_VTABLE_FLAG_ACYCLIC);
+        assert_eq!(header_meta_ptr(header.vtable_ptr) as i64, meta_ptr);
 
         let s1 = string_ptr("hello-fixed");
         let s2 = string_ptr("any-payload");
@@ -8367,6 +9448,648 @@ mod tests {
         assert_eq!(snap.allocation_count, 0);
         assert_eq!(snap.allocation_bytes, 0);
         assert_eq!(snap.string_allocations, 0);
+    }
+
+    #[test]
+    fn weak_control_block_lifecycle_case_a_case_b_obj_slots_closure_and_null_guards() {
+        let _ = talqor_gc_collect();
+        talqor_clear_exception();
+
+        assert_eq!(TAG_WEAK, 15);
+        assert_eq!(SLOT_TAG_WEAK, TAG_WEAK);
+        assert!(is_arc_tag(TAG_WEAK));
+        assert_eq!(talqor_weak_downgrade(0), 0);
+        assert_eq!(talqor_weak_load(0), 0);
+
+        let weak_ty_str = talqor_type_of(TAG_WEAK);
+        assert_eq!(clone_string(weak_ty_str), "weak");
+        talqor_arc_release(TAG_STRING, weak_ty_str);
+
+        let _guard = runtime_counter_test_lock();
+        runtime_counters_reset();
+        runtime_counters_set_enabled(true);
+
+        // Acyclic class metadata: 1 int slot.
+        let scalar_meta: [i64; 5] = [501, 1, META_NO_ARC_SLOTS, 0, TAG_INT];
+        let scalar_meta_ptr = scalar_meta.as_ptr() as i64;
+
+        // Case A: Weak reference(s) drop while strong target is still alive.
+        let target_a = talqor_obj_alloc_meta(scalar_meta_ptr);
+        assert_eq!(
+            unsafe { (*(target_a as *const TalqorObjectHeader)).vtable_ptr }
+                & HDR_VTABLE_FLAG_HAS_WEAK,
+            0
+        );
+        let w1 = talqor_weak_downgrade(target_a);
+        assert_ne!(w1, 0);
+        assert_ne!(
+            unsafe { (*(target_a as *const TalqorObjectHeader)).vtable_ptr }
+                & HDR_VTABLE_FLAG_HAS_WEAK,
+            0
+        );
+        assert_eq!(unsafe { (*(w1 as *const WeakControlBlock)).weak_count }, 1);
+        assert_eq!(
+            unsafe { (*(w1 as *const WeakControlBlock)).target_ptr },
+            target_a
+        );
+
+        // Second downgrade reuses the same WeakControlBlock and bumps weak_count.
+        let w2 = talqor_weak_downgrade(target_a);
+        assert_eq!(w1, w2);
+        assert_eq!(unsafe { (*(w1 as *const WeakControlBlock)).weak_count }, 2);
+
+        talqor_arc_retain(TAG_WEAK, w1);
+        talqor_arc_retain_n(TAG_WEAK, w1, 2);
+        assert_eq!(unsafe { (*(w1 as *const WeakControlBlock)).weak_count }, 5);
+        for _ in 0..4 {
+            talqor_arc_release(TAG_WEAK, w1);
+        }
+        assert_eq!(unsafe { (*(w1 as *const WeakControlBlock)).weak_count }, 1);
+
+        // Upgrade-on-load returns +1 owned strong TAG_OBJECT.
+        let upgraded = talqor_weak_load(w1);
+        assert_eq!(upgraded, target_a);
+        assert_eq!(
+            unsafe { (*(target_a as *const TalqorObjectHeader)).ref_count },
+            2
+        );
+        talqor_arc_release(TAG_OBJECT, upgraded);
+        assert_eq!(
+            unsafe { (*(target_a as *const TalqorObjectHeader)).ref_count },
+            1
+        );
+
+        // Releasing last weak ref immediately frees WeakControlBlock and clears HAS_WEAK on live target_a.
+        talqor_arc_release(TAG_WEAK, w1);
+        assert_eq!(
+            unsafe { (*(target_a as *const TalqorObjectHeader)).vtable_ptr },
+            scalar_meta_ptr | HDR_VTABLE_FLAG_ACYCLIC
+        );
+        assert!(WEAK_TARGETS.with(|m| !m.borrow().contains_key(&(target_a as usize))));
+        talqor_arc_release(TAG_OBJECT, target_a);
+
+        // Case B: Strong target drops while weak reference is still alive (+ talqor_obj_clone masking).
+        let target_b = talqor_obj_alloc_meta(scalar_meta_ptr);
+        talqor_intrinsic_mem_store_i64(target_b, 24, 9876, 1);
+        let wb = talqor_weak_downgrade(target_b);
+        let cloned_b = talqor_obj_clone(target_b);
+        assert_ne!(cloned_b, target_b);
+        // Fresh clone must NOT inherit HAS_WEAK or PURPLE low bits, while preserving ACYCLIC.
+        assert_eq!(
+            unsafe { (*(cloned_b as *const TalqorObjectHeader)).vtable_ptr },
+            scalar_meta_ptr | HDR_VTABLE_FLAG_ACYCLIC
+        );
+        assert_eq!(talqor_intrinsic_mem_load_i64(cloned_b, 24, 1), 9876);
+        talqor_arc_release(TAG_OBJECT, cloned_b);
+
+        talqor_arc_release(TAG_OBJECT, target_b);
+        assert_eq!(unsafe { (*(wb as *const WeakControlBlock)).target_ptr }, 0);
+        assert_eq!(unsafe { (*(wb as *const WeakControlBlock)).weak_count }, 1);
+        assert_eq!(talqor_weak_load(wb), 0);
+        talqor_arc_release(TAG_WEAK, wb);
+
+        // Object weak slot (`SLOT_TAG_WEAK`), self-overwrite, closure capture, and task spill slot.
+        let child_meta: [i64; 6] = [502, 2, 0, 0, SLOT_TAG_WEAK, TAG_INT];
+        let child_meta_ptr = child_meta.as_ptr() as i64;
+        let parent = talqor_obj_alloc_meta(scalar_meta_ptr);
+        let child = talqor_obj_alloc_meta(child_meta_ptr);
+
+        assert_eq!(talqor_obj_load_weak(child, 24, 1), 0);
+        talqor_obj_store_weak(child, 24, parent, 1);
+        // Self-overwrite `child.parent = parent` must safely downgrade before releasing old cb.
+        talqor_obj_store_weak(child, 24, parent, 1);
+        let loaded_parent = talqor_obj_load_weak(child, 24, 1);
+        assert_eq!(loaded_parent, parent);
+        assert_eq!(
+            unsafe { (*(parent as *const TalqorObjectHeader)).ref_count },
+            2
+        );
+        talqor_arc_release(TAG_OBJECT, loaded_parent);
+
+        // Capture weak handle in TalqorClosure and spill in TalqorTask.
+        let raw_cb = talqor_intrinsic_mem_load_i64(child, 24, 1);
+        let closure = talqor_closure_new(0, 1);
+        talqor_closure_set_env(closure, 0, raw_cb);
+        talqor_closure_set_env_tag(closure, 0, TAG_WEAK);
+        let task = talqor_task_new_with_ptrs(0, 0, 0, 1);
+        talqor_task_set_local_ptr(task, 0, TAG_WEAK, raw_cb);
+        assert_eq!(
+            unsafe { (*(raw_cb as *const WeakControlBlock)).weak_count },
+            3
+        );
+
+        let env_cb = talqor_closure_get_env(closure, 0);
+        assert_eq!(env_cb, raw_cb);
+        let env_upgraded = talqor_weak_load(env_cb);
+        assert_eq!(env_upgraded, parent);
+        talqor_arc_release(TAG_OBJECT, env_upgraded);
+        talqor_arc_release(TAG_WEAK, env_cb);
+
+        // Drop strong parent first: child slot, closure capture, and task slot all observe invalidated 0.
+        talqor_arc_release(TAG_OBJECT, parent);
+        assert_eq!(talqor_obj_load_weak(child, 24, 1), 0);
+        assert_eq!(talqor_weak_load(talqor_task_get_local_ptr(task, 0)), 0);
+
+        // Releasing child, closure, and task releases all remaining TAG_WEAK handles and frees cb.
+        talqor_arc_release(TAG_OBJECT, child);
+        talqor_arc_release(TAG_CLOSURE, closure);
+        talqor_arc_release(TAG_TASK, task);
+
+        let snap = runtime_counters_snapshot();
+        runtime_counters_set_enabled(false);
+        drop(_guard);
+
+        assert_eq!(snap.allocation_count, snap.arc_deallocations, "{snap:?}");
+        assert_eq!(
+            snap.arc_release_calls,
+            snap.arc_retain_calls + snap.arc_deallocations,
+            "{snap:?}"
+        );
+
+        // Null receiver guards on talqor_obj_load_weak / talqor_obj_store_weak.
+        assert_eq!(talqor_obj_load_weak(0, 24, 0), 0);
+        assert_eq!(talqor_has_exception(), 0);
+        talqor_obj_store_weak(0, 24, 0, 0);
+        assert_eq!(talqor_has_exception(), 0);
+
+        assert_eq!(talqor_obj_load_weak(0, 24, 1), 0);
+        assert_eq!(talqor_has_exception(), 1);
+        let exc1 = talqor_get_exception();
+        assert_eq!(clone_string(exc1), "null object dereference");
+        talqor_arc_release(TAG_STRING, exc1);
+        talqor_clear_exception();
+
+        talqor_obj_store_weak(0, 24, 0, 1);
+        assert_eq!(talqor_has_exception(), 1);
+        let exc2 = talqor_get_exception();
+        assert_eq!(clone_string(exc2), "null object dereference");
+        talqor_arc_release(TAG_STRING, exc2);
+        talqor_clear_exception();
+    }
+
+    #[test]
+    fn gc_collect_reclaims_self_two_node_and_three_node_object_cycles_and_rescues_anchored_cycles()
+    {
+        let _ = talqor_gc_collect();
+
+        let _guard = runtime_counter_test_lock();
+        runtime_counters_reset();
+        runtime_counters_set_enabled(true);
+
+        // 0. Acyclic scalar class and scalar list[int] NEVER buffer into PURPLE_ROOTS on 2 -> 1 decrement.
+        let acyclic_meta: [i64; 5] = [601, 1, META_NO_ARC_SLOTS, 0, TAG_INT];
+        let acyclic_obj = talqor_obj_alloc_meta(acyclic_meta.as_ptr() as i64);
+        talqor_arc_retain(TAG_OBJECT, acyclic_obj);
+        talqor_arc_release(TAG_OBJECT, acyclic_obj);
+        assert_eq!(PURPLE_COUNT.with(Cell::get), 0);
+        assert_eq!(
+            unsafe { (*(acyclic_obj as *const TalqorObjectHeader)).vtable_ptr }
+                & HDR_VTABLE_FLAG_PURPLE,
+            0
+        );
+        talqor_arc_release(TAG_OBJECT, acyclic_obj);
+
+        let scalar_ints = talqor_typed_list_with_capacity(TAG_INT, 2);
+        talqor_typed_list_push_i64(scalar_ints, 42);
+        talqor_arc_retain(TAG_LIST, scalar_ints);
+        talqor_arc_release(TAG_LIST, scalar_ints);
+        assert_eq!(PURPLE_COUNT.with(Cell::get), 0);
+        assert!(!unsafe { (*(scalar_ints as *const TalqorList)).gc_buffered });
+        talqor_arc_release(TAG_LIST, scalar_ints);
+
+        // Cycle-capable Node metadata: 2 strong TAG_OBJECT slots.
+        let node_meta: [i64; 6] = [602, 2, META_MAY_CYCLE, 0, TAG_OBJECT, TAG_OBJECT];
+        let node_meta_ptr = node_meta.as_ptr() as i64;
+
+        // 1. Self-loop (`s -> s`).
+        let self_node = talqor_obj_alloc_meta(node_meta_ptr);
+        talqor_intrinsic_obj_store_ptr(self_node, 24, TAG_OBJECT, self_node, 1, 1);
+        talqor_arc_release(TAG_OBJECT, self_node);
+        assert_eq!(PURPLE_COUNT.with(Cell::get), 1);
+        assert_eq!(talqor_gc_collect(), 1);
+        assert_eq!(PURPLE_COUNT.with(Cell::get), 0);
+
+        // 2. 2-node mutual cycle with parallel edges (`a.left = b; a.right = b; b.left = a`).
+        let a = talqor_obj_alloc_meta(node_meta_ptr);
+        let b = talqor_obj_alloc_meta(node_meta_ptr);
+        talqor_intrinsic_obj_store_ptr(a, 24, TAG_OBJECT, b, 1, 1);
+        talqor_intrinsic_obj_store_ptr(a, 32, TAG_OBJECT, b, 1, 1);
+        talqor_intrinsic_obj_store_ptr(b, 24, TAG_OBJECT, a, 1, 1);
+        talqor_arc_release(TAG_OBJECT, a);
+        talqor_arc_release(TAG_OBJECT, b);
+        assert_eq!(talqor_gc_collect(), 2);
+
+        // 3. 3-node cycle (`n1 -> n2 -> n3 -> n1`).
+        let n1 = talqor_obj_alloc_meta(node_meta_ptr);
+        let n2 = talqor_obj_alloc_meta(node_meta_ptr);
+        let n3 = talqor_obj_alloc_meta(node_meta_ptr);
+        talqor_intrinsic_obj_store_ptr(n1, 24, TAG_OBJECT, n2, 1, 1);
+        talqor_intrinsic_obj_store_ptr(n2, 24, TAG_OBJECT, n3, 1, 1);
+        talqor_intrinsic_obj_store_ptr(n3, 24, TAG_OBJECT, n1, 1, 1);
+        talqor_arc_release(TAG_OBJECT, n1);
+        talqor_arc_release(TAG_OBJECT, n2);
+        talqor_arc_release(TAG_OBJECT, n3);
+        assert_eq!(talqor_gc_collect(), 3);
+
+        // 4. Externally anchored cycle (`anchor -> c1 <-> c2`): rescued black while anchor lives,
+        // then collected after external strong reference is released.
+        let c1 = talqor_obj_alloc_meta(node_meta_ptr);
+        let c2 = talqor_obj_alloc_meta(node_meta_ptr);
+        talqor_intrinsic_obj_store_ptr(c1, 24, TAG_OBJECT, c2, 1, 1);
+        talqor_intrinsic_obj_store_ptr(c2, 24, TAG_OBJECT, c1, 1, 1);
+        // Drop local c2 (`c2.ref_count: 2 -> 1`, buffered purple), but keep local c1 (`c1.ref_count == 2`).
+        talqor_arc_release(TAG_OBJECT, c2);
+        assert_eq!(PURPLE_COUNT.with(Cell::get), 1);
+        assert_eq!(talqor_gc_collect(), 0);
+        assert_eq!(unsafe { (*(c1 as *const TalqorObjectHeader)).ref_count }, 2);
+        assert_eq!(unsafe { (*(c2 as *const TalqorObjectHeader)).ref_count }, 1);
+        assert_eq!(talqor_intrinsic_mem_load_i64(c1, 24, 1), c2);
+        assert_eq!(talqor_intrinsic_mem_load_i64(c2, 24, 1), c1);
+
+        // Now drop external anchor c1 (`c1.ref_count: 2 -> 1`, re-buffering c1 as purple).
+        talqor_arc_release(TAG_OBJECT, c1);
+        assert_eq!(talqor_gc_collect(), 2);
+
+        let snap = runtime_counters_snapshot();
+        runtime_counters_set_enabled(false);
+        assert_eq!(snap.allocation_count, 10, "{snap:?}");
+        assert_eq!(snap.arc_deallocations, 10, "{snap:?}");
+    }
+
+    #[test]
+    fn gc_collect_handles_weak_back_edges_external_strings_scalar_lists_and_live_black_neighbors() {
+        let _ = talqor_gc_collect();
+
+        let _guard = runtime_counter_test_lock();
+        runtime_counters_reset();
+        runtime_counters_set_enabled(true);
+
+        // 6-slot mixed Node metadata:
+        // slot 0 (+24): strong TAG_OBJECT (`next`)
+        // slot 1 (+32): weak SLOT_TAG_WEAK (`weak_peer`)
+        // slot 2 (+40): strong TAG_STRING (`label`)
+        // slot 3 (+48): strong TAG_LIST (`nums`)
+        // slots 4..5 (+56, +64): DynamicAny (`SLOT_TAG_DYNAMIC_PAYLOAD`, `SLOT_TAG_DYNAMIC_TAG`)
+        let mixed_meta: [i64; 10] = [
+            603,
+            6,
+            META_MAY_CYCLE,
+            0,
+            TAG_OBJECT,
+            SLOT_TAG_WEAK,
+            TAG_STRING,
+            TAG_LIST,
+            SLOT_TAG_DYNAMIC_PAYLOAD,
+            SLOT_TAG_DYNAMIC_TAG,
+        ];
+        let mixed_meta_ptr = mixed_meta.as_ptr() as i64;
+
+        let a = talqor_obj_alloc_meta(mixed_meta_ptr);
+        let b = talqor_obj_alloc_meta(mixed_meta_ptr);
+        let live_x = talqor_obj_alloc_meta(mixed_meta_ptr);
+
+        // External weak observer watching white node `a`, plus internal weak back-edge `b.weak_peer = a`
+        // and weak edge `a.weak_peer = live_x`.
+        let ext_weak_a = talqor_weak_downgrade(a);
+        talqor_obj_store_weak(b, 32, a, 1);
+        talqor_obj_store_weak(a, 32, live_x, 1);
+
+        // Form strong cycle `a <-> b`.
+        talqor_intrinsic_obj_store_ptr(a, 24, TAG_OBJECT, b, 1, 1);
+        talqor_intrinsic_obj_store_ptr(b, 24, TAG_OBJECT, a, 1, 1);
+
+        // Attach external TalqorString, scalar list[int], and live black neighbor `live_x` via DynamicAny.
+        let s_a = string_ptr("cycle-owned-str");
+        talqor_intrinsic_obj_store_ptr(a, 40, TAG_STRING, s_a, 0, 1);
+
+        let ints_b = talqor_typed_list_with_capacity(TAG_INT, 3);
+        talqor_typed_list_push_i64(ints_b, 100);
+        talqor_typed_list_push_i64(ints_b, 200);
+        talqor_intrinsic_obj_store_ptr(b, 48, TAG_LIST, ints_b, 0, 1);
+
+        // Store `live_x` in `a`'s DynamicAny slot (+56/+64) with +1 retain, and a string in `b`'s DynamicAny.
+        talqor_arc_retain(TAG_OBJECT, live_x);
+        talqor_intrinsic_mem_store_i64(a, 56, live_x, 1);
+        talqor_intrinsic_mem_store_i64(a, 64, TAG_OBJECT, 1);
+
+        let s_any = string_ptr("cycle-dynamic-any-str");
+        talqor_intrinsic_mem_store_i64(b, 56, s_any, 1);
+        talqor_intrinsic_mem_store_i64(b, 64, TAG_STRING, 1);
+
+        assert_eq!(
+            unsafe { (*(live_x as *const TalqorObjectHeader)).ref_count },
+            2
+        );
+
+        // Drop external strong refs to `a` and `b` while keeping `live_x` and `ext_weak_a`.
+        talqor_arc_release(TAG_OBJECT, a);
+        talqor_arc_release(TAG_OBJECT, b);
+
+        // Also test that weak references alone do NOT keep an acyclic object alive or prevent cycle collection,
+        // and that `weak` edges are NOT counted as strong edges when `live_x` holds weak ref to `b`!
+        assert_eq!(talqor_gc_collect(), 2);
+
+        // White node `a`'s WeakControlBlock was invalidated to 0!
+        assert_eq!(talqor_weak_load(ext_weak_a), 0);
+        assert_eq!(
+            unsafe { (*(ext_weak_a as *const WeakControlBlock)).target_ptr },
+            0
+        );
+
+        // `live_x` survived with decremented strong ref_count == 1, and its weak control block was cleaned up
+        // when `a`'s weak slot released the only weak reference to `live_x`!
+        assert_eq!(
+            unsafe { (*(live_x as *const TalqorObjectHeader)).ref_count },
+            1
+        );
+        assert_eq!(
+            unsafe { (*(live_x as *const TalqorObjectHeader)).vtable_ptr }
+                & HDR_VTABLE_FLAG_HAS_WEAK,
+            0
+        );
+
+        // Release remaining external handles (`live_x` and `ext_weak_a`).
+        talqor_arc_release(TAG_OBJECT, live_x);
+        talqor_arc_release(TAG_WEAK, ext_weak_a);
+        assert_eq!(talqor_gc_collect(), 0);
+
+        let snap = runtime_counters_snapshot();
+        runtime_counters_set_enabled(false);
+        assert_eq!(snap.allocation_count, snap.arc_deallocations, "{snap:?}");
+    }
+
+    #[test]
+    fn gc_collect_reclaims_list_dict_tuple_and_closure_cycles() {
+        let _ = talqor_gc_collect();
+
+        let _guard = runtime_counter_test_lock();
+        runtime_counters_reset();
+        runtime_counters_set_enabled(true);
+
+        // 1. Dynamic TalqorList self-cycle (`self_list[0] = self_list`).
+        let self_list = talqor_list_new();
+        talqor_list_push(self_list, TAG_LIST, self_list);
+        assert!(is_live_list_ptr(self_list));
+        talqor_arc_release(TAG_LIST, self_list);
+
+        // 2. TalqorList <-> TalqorDict mutual cycle (`list -> dict -> list`) with extra string payload.
+        let cyc_list = talqor_typed_list_with_capacity(TAG_DICT, 1);
+        let cyc_dict = talqor_dict_new();
+        let key_back = string_ptr("back");
+        let key_msg = string_ptr("msg");
+        let val_msg = string_ptr("dict-payload");
+        talqor_typed_list_push_ptr(cyc_list, TAG_DICT, cyc_dict, 1);
+        talqor_dict_set(cyc_dict, key_back, TAG_LIST, cyc_list);
+        talqor_dict_set(cyc_dict, key_msg, TAG_STRING, val_msg);
+        talqor_arc_release(TAG_STRING, key_back);
+        talqor_arc_release(TAG_STRING, key_msg);
+        talqor_arc_release(TAG_STRING, val_msg);
+        talqor_arc_release(TAG_LIST, cyc_list);
+        talqor_arc_release(TAG_DICT, cyc_dict);
+
+        // 3. TalqorTuple <-> TalqorClosure mutual cycle (`tup[0] = closure`, `closure.captures[0] = tup`).
+        let cyc_tup = talqor_tuple_new(1);
+        let cyc_closure = talqor_closure_new(0, 1);
+        talqor_tuple_set(cyc_tup, 0, TAG_CLOSURE, cyc_closure);
+        talqor_closure_set_env(cyc_closure, 0, cyc_tup);
+        talqor_closure_set_env_tag(cyc_closure, 0, TAG_TUPLE);
+        talqor_arc_release(TAG_TUPLE, cyc_tup);
+        talqor_arc_release(TAG_CLOSURE, cyc_closure);
+
+        assert_eq!(talqor_gc_collect(), 5);
+        assert!(!is_live_list_ptr(self_list));
+        assert!(!is_live_list_ptr(cyc_list));
+
+        let snap = runtime_counters_snapshot();
+        runtime_counters_set_enabled(false);
+        assert_eq!(snap.allocation_count, snap.arc_deallocations, "{snap:?}");
+    }
+
+    #[test]
+    fn gc_automatic_threshold_bounds_cyclic_garbage_without_explicit_collect() {
+        let _ = talqor_gc_collect();
+
+        let _guard = runtime_counter_test_lock();
+        runtime_counters_reset();
+        runtime_counters_set_enabled(true);
+
+        let pair_meta: [i64; 5] = [604, 1, META_MAY_CYCLE, 0, TAG_OBJECT];
+        let pair_meta_ptr = pair_meta.as_ptr() as i64;
+
+        // Drop 5,000 2-node cyclic pairs (10,000 allocations) without calling talqor_gc_collect().
+        for _ in 0..5_000 {
+            let left = talqor_obj_alloc_meta(pair_meta_ptr);
+            let right = talqor_obj_alloc_meta(pair_meta_ptr);
+            talqor_intrinsic_obj_store_ptr(left, 24, TAG_OBJECT, right, 1, 1);
+            talqor_intrinsic_obj_store_ptr(right, 24, TAG_OBJECT, left, 1, 1);
+            talqor_arc_release(TAG_OBJECT, left);
+            talqor_arc_release(TAG_OBJECT, right);
+        }
+
+        let mid_snap = runtime_counters_snapshot();
+        assert_eq!(mid_snap.allocation_count, 10_000, "{mid_snap:?}");
+        // Threshold (4,096 purple roots = 2,048 pairs) must have fired automatically twice (8,192 freed),
+        // keeping uncollected purple roots strictly below GC_PURPLE_THRESHOLD!
+        assert!(
+            mid_snap.arc_deallocations >= (GC_PURPLE_THRESHOLD * 2) as u64,
+            "expected automatic threshold GC during arc_release: {mid_snap:?}"
+        );
+        assert!(PURPLE_COUNT.with(Cell::get) < GC_PURPLE_THRESHOLD);
+
+        // Final explicit collection reclaims the tail below threshold for 0 leak delta.
+        let tail_collected = talqor_gc_collect();
+        assert!(tail_collected > 0);
+        assert_eq!(PURPLE_COUNT.with(Cell::get), 0);
+
+        let final_snap = runtime_counters_snapshot();
+        runtime_counters_set_enabled(false);
+        assert_eq!(final_snap.allocation_count, 10_000, "{final_snap:?}");
+        assert_eq!(final_snap.arc_deallocations, 10_000, "{final_snap:?}");
+    }
+
+    #[test]
+    fn hdr_vtable_acyclic_and_fast_dec_mask_flags_initialize_and_clone_cleanly() {
+        assert_eq!(HDR_VTABLE_FLAG_PURPLE, 1);
+        assert_eq!(HDR_VTABLE_FLAG_HAS_WEAK, 2);
+        assert_eq!(HDR_VTABLE_FLAG_ACYCLIC, 4);
+        assert_eq!(HDR_VTABLE_FAST_DEC_MASK, 5);
+        assert_eq!(HDR_VTABLE_PTR_MASK, !7);
+
+        let _guard = runtime_counter_test_lock();
+        runtime_counters_reset();
+        runtime_counters_set_enabled(true);
+
+        // 1. Acyclic class & struct metadata set HDR_VTABLE_FLAG_ACYCLIC at allocation.
+        let acyc_meta: [i64; 5] = [610, 1, META_NO_ARC_SLOTS, 0, TAG_INT];
+        let acyc_meta_ptr = acyc_meta.as_ptr() as i64;
+        let acyc_obj = talqor_obj_alloc_meta(acyc_meta_ptr);
+        assert_eq!(
+            unsafe { (*(acyc_obj as *const TalqorObjectHeader)).vtable_ptr },
+            acyc_meta_ptr | HDR_VTABLE_FLAG_ACYCLIC
+        );
+
+        // Fallback slow-path marks HDR_VTABLE_FLAG_ACYCLIC if low bit was absent, without purple buffering.
+        unsafe {
+            (*(acyc_obj as *mut TalqorObjectHeader)).vtable_ptr = acyc_meta_ptr;
+        }
+        talqor_arc_retain(TAG_OBJECT, acyc_obj);
+        talqor_arc_release(TAG_OBJECT, acyc_obj);
+        assert_eq!(PURPLE_COUNT.with(Cell::get), 0);
+        assert_eq!(
+            unsafe { (*(acyc_obj as *const TalqorObjectHeader)).vtable_ptr },
+            acyc_meta_ptr | HDR_VTABLE_FLAG_ACYCLIC
+        );
+        talqor_arc_release(TAG_OBJECT, acyc_obj);
+
+        let acyc_struct_meta: [i64; 5] = [611, 1, META_IS_STRUCTURE | META_NO_ARC_SLOTS, 0, TAG_INT];
+        let acyc_struct_meta_ptr = acyc_struct_meta.as_ptr() as i64;
+        let stack_word: [i64; 1] = [77];
+        let boxed_struct = talqor_struct_box_meta(stack_word.as_ptr() as i64, acyc_struct_meta_ptr);
+        assert_eq!(
+            unsafe { (*(boxed_struct as *const TalqorObjectHeader)).vtable_ptr },
+            acyc_struct_meta_ptr | HDR_VTABLE_FLAG_ACYCLIC
+        );
+        talqor_arc_release(TAG_OBJECT, boxed_struct);
+
+        // 2. Dynamic-tagged (`talqor_obj_new` / `talqor_struct_new`) and `META_MAY_CYCLE` omit ACYCLIC.
+        let dyn_obj = talqor_obj_new(612, 1);
+        assert_eq!(
+            unsafe { (*(dyn_obj as *const TalqorObjectHeader)).vtable_ptr }
+                & (HDR_VTABLE_FLAG_ACYCLIC | HDR_VTABLE_FLAG_PURPLE | HDR_VTABLE_FLAG_HAS_WEAK),
+            0
+        );
+        talqor_arc_release(TAG_OBJECT, dyn_obj);
+
+        let cyc_meta: [i64; 5] = [613, 1, META_MAY_CYCLE, 0, TAG_OBJECT];
+        let cyc_meta_ptr = cyc_meta.as_ptr() as i64;
+        let cyc_src = talqor_obj_alloc_meta(cyc_meta_ptr);
+        assert_eq!(
+            unsafe { (*(cyc_src as *const TalqorObjectHeader)).vtable_ptr },
+            cyc_meta_ptr
+        );
+
+        // Put BOTH PURPLE and HAS_WEAK onto `cyc_src`, then clone: clone must have clean `cyc_meta_ptr`.
+        talqor_arc_retain(TAG_OBJECT, cyc_src);
+        talqor_arc_release(TAG_OBJECT, cyc_src);
+        let weak_cyc = talqor_weak_downgrade(cyc_src);
+        assert_eq!(
+            unsafe { (*(cyc_src as *const TalqorObjectHeader)).vtable_ptr },
+            cyc_meta_ptr | HDR_VTABLE_FLAG_PURPLE | HDR_VTABLE_FLAG_HAS_WEAK
+        );
+        let cyc_clone = talqor_obj_clone(cyc_src);
+        assert_eq!(
+            unsafe { (*(cyc_clone as *const TalqorObjectHeader)).vtable_ptr },
+            cyc_meta_ptr
+        );
+        talqor_arc_release(TAG_OBJECT, cyc_clone);
+        talqor_arc_release(TAG_OBJECT, cyc_src);
+        talqor_arc_release(TAG_WEAK, weak_cyc);
+        assert_eq!(PURPLE_COUNT.with(Cell::get), 0);
+
+        let snap = runtime_counters_snapshot();
+        runtime_counters_set_enabled(false);
+        assert_eq!(snap.allocation_count, snap.arc_deallocations, "{snap:?}");
+    }
+
+    #[test]
+    fn gc_collect_reclaims_object_iterator_list_cycles_and_rescues_anchored_iterators() {
+        let _guard = runtime_counter_test_lock();
+        runtime_counters_reset();
+        runtime_counters_set_enabled(true);
+
+        let holder_meta: [i64; 5] = [614, 1, META_MAY_CYCLE, 0, TAG_ITERATOR];
+        let holder_meta_ptr = holder_meta.as_ptr() as i64;
+
+        // 1. Full 3-node cycle `Holder -> TalqorIterator -> TalqorList -> Holder` (+ external string in list).
+        let holder = talqor_obj_alloc_meta(holder_meta_ptr);
+        let list = talqor_list_new();
+        talqor_list_push(list, TAG_OBJECT, holder);
+        let payload = string_ptr("iterator-bridged-cycle");
+        talqor_list_push(list, TAG_STRING, payload);
+        talqor_arc_release(TAG_STRING, payload);
+
+        talqor_arc_retain(TAG_LIST, list);
+        let iter = talqor_iter_from_list(list);
+        talqor_intrinsic_obj_store_ptr(holder, 24, TAG_ITERATOR, iter, 1, 1);
+
+        talqor_arc_release(TAG_OBJECT, holder);
+        talqor_arc_release(TAG_ITERATOR, iter);
+        talqor_arc_release(TAG_LIST, list);
+
+        assert_eq!(talqor_gc_collect(), 3);
+        assert!(!is_live_list_ptr(list));
+        assert_eq!(PURPLE_COUNT.with(Cell::get), 0);
+
+        // 2. Anchored `Holder -> TalqorIterator -> TalqorList -> Holder` rescued black while iterator lives,
+        // then collected when `(TAG_ITERATOR, iter2)` is the SOLE purple root!
+        let holder2 = talqor_obj_alloc_meta(holder_meta_ptr);
+        let list2 = talqor_typed_list_with_capacity(TAG_OBJECT, 1);
+        talqor_typed_list_push_ptr(list2, TAG_OBJECT, holder2, 0);
+        let iter2 = talqor_iter_from_list(list2);
+        talqor_intrinsic_obj_store_ptr(holder2, 24, TAG_ITERATOR, iter2, 1, 1);
+
+        // Buffer `iter2` while still externally anchored (`rc: 3 -> 2`): cycle must be rescued black.
+        talqor_arc_retain(TAG_ITERATOR, iter2);
+        talqor_arc_release(TAG_ITERATOR, iter2);
+        assert!(unsafe { (*(iter2 as *const TalqorIterator)).gc_buffered });
+        assert_eq!(talqor_gc_collect(), 0);
+        assert!(!unsafe { (*(iter2 as *const TalqorIterator)).gc_buffered });
+
+        assert_eq!(talqor_iter_has_next(iter2), 1);
+        let yielded = talqor_iter_next_data(iter2);
+        assert_eq!(yielded, holder2);
+        talqor_arc_release(TAG_OBJECT, yielded);
+        assert_eq!(talqor_gc_collect(), 0);
+        assert_eq!(PURPLE_COUNT.with(Cell::get), 0);
+
+        // Drop final external ref on `iter2` (`rc: 2 -> 1`): ONLY `(TAG_ITERATOR, iter2)` is buffered purple!
+        talqor_arc_release(TAG_ITERATOR, iter2);
+        assert_eq!(PURPLE_COUNT.with(Cell::get), 1);
+        assert_eq!(talqor_gc_collect(), 3);
+        assert!(!is_live_list_ptr(list2));
+        assert_eq!(PURPLE_COUNT.with(Cell::get), 0);
+
+        // 3. White `Holder` self-cycle owning a `TalqorIterator` over an acyclic `list[int]` range:
+        // `unlink_white_node_slots` releases the external backing `list[int]` cleanly.
+        let holder3_meta: [i64; 6] = [615, 2, META_MAY_CYCLE, 0, TAG_OBJECT, TAG_ITERATOR];
+        let holder3 = talqor_obj_alloc_meta(holder3_meta.as_ptr() as i64);
+        let range_iter = talqor_iter_from_range(0, 3, 1);
+        let range_list = unsafe { (*(range_iter as *const TalqorIterator)).list_ptr };
+        assert!(is_live_list_ptr(range_list));
+        talqor_intrinsic_obj_store_ptr(holder3, 24, TAG_OBJECT, holder3, 1, 1);
+        talqor_intrinsic_obj_store_ptr(holder3, 32, TAG_ITERATOR, range_iter, 0, 1);
+        talqor_arc_release(TAG_OBJECT, holder3);
+
+        assert_eq!(talqor_gc_collect(), 2);
+        assert!(!is_live_list_ptr(range_list));
+
+        let snap = runtime_counters_snapshot();
+        runtime_counters_set_enabled(false);
+        assert_eq!(snap.allocation_count, snap.arc_deallocations, "{snap:?}");
+    }
+
+    #[test]
+    fn runtime_counters_reset_drains_uncollected_garbage_cycles_before_zeroing_counters() {
+        let _guard = runtime_counter_test_lock();
+        runtime_counters_reset();
+        runtime_counters_set_enabled(true);
+
+        let pair_meta: [i64; 5] = [616, 1, META_MAY_CYCLE, 0, TAG_OBJECT];
+        let pair_meta_ptr = pair_meta.as_ptr() as i64;
+        let a = talqor_obj_alloc_meta(pair_meta_ptr);
+        let b = talqor_obj_alloc_meta(pair_meta_ptr);
+        talqor_intrinsic_obj_store_ptr(a, 24, TAG_OBJECT, b, 1, 1);
+        talqor_intrinsic_obj_store_ptr(b, 24, TAG_OBJECT, a, 1, 1);
+        talqor_arc_release(TAG_OBJECT, a);
+        talqor_arc_release(TAG_OBJECT, b);
+        assert_eq!(PURPLE_COUNT.with(Cell::get), 2);
+
+        // Resetting counters must first collect the pending garbage cycle and then zero all counters.
+        runtime_counters_reset();
+        assert_eq!(PURPLE_COUNT.with(Cell::get), 0);
+        let snap = runtime_counters_snapshot();
+        runtime_counters_set_enabled(false);
+        assert_eq!(snap, RuntimeCounters::default(), "{snap:?}");
     }
 
     #[cfg(feature = "python")]

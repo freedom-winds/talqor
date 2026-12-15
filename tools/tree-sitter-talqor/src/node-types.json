@@ -1837,6 +1837,10 @@
           {
             "type": "local",
             "named": false
+          },
+          {
+            "type": "weak",
+            "named": false
           }
         ]
       },
@@ -2255,6 +2259,10 @@
     "named": false
   },
   {
+    "type": "private",
+    "named": false
+  },
+  {
     "type": "raise",
     "named": false
   },
@@ -2296,6 +2304,10 @@
   },
   {
     "type": "vector",
+    "named": false
+  },
+  {
+    "type": "weak",
     "named": false
   },
   {

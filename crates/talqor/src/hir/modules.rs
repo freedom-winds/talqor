@@ -113,7 +113,10 @@ fn collect_refs_in_stmts(
 ) {
     for stmt in stmts {
         match stmt {
-            HirStmt::Let { init, .. } => collect_refs_in_expr(init, func_queue, class_queue),
+            HirStmt::Let { ty, init, .. } | HirStmt::LetWeak { ty, init, .. } => {
+                enqueue_ty_classes(ty, class_queue);
+                collect_refs_in_expr(init, func_queue, class_queue);
+            }
             HirStmt::Assign { value, .. } => collect_refs_in_expr(value, func_queue, class_queue),
             HirStmt::FieldAssign { object, value, .. } => {
                 collect_refs_in_expr(object, func_queue, class_queue);
@@ -614,6 +617,12 @@ impl HirLowering {
                 .filter(|field| field.is_const)
                 .map(|field| field.name.clone())
                 .collect::<Vec<_>>();
+            let weak_fields = class
+                .fields
+                .iter()
+                .filter(|field| field.is_weak)
+                .map(|field| field.name.clone())
+                .collect::<Vec<_>>();
 
             let class_prefix = format!("{}_", class.name);
 
@@ -665,6 +674,7 @@ impl HirLowering {
                     private_fields,
                     private_methods,
                     const_fields,
+                    weak_fields,
                 },
             );
 
@@ -865,6 +875,7 @@ impl HirLowering {
             return;
         }
         for field in &class.fields {
+            enqueue_ty_classes(&field.ty, class_queue);
             if let Some(ref def_expr) = field.default {
                 collect_refs_in_expr(def_expr, func_queue, class_queue);
             }

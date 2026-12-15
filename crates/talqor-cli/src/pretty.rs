@@ -77,7 +77,12 @@ pub fn extern_signature(extern_decl: &ast::ExternDecl) -> String {
 
 pub fn field_signature(field: &ast::FieldDecl) -> String {
     let mut out = String::new();
-    out.push_str(if field.mutable { "let " } else { "const " });
+    match (field.mutable, field.is_weak) {
+        (true, false) => out.push_str("let "),
+        (false, false) => out.push_str("const "),
+        (true, true) => out.push_str("weak "),
+        (false, true) => out.push_str("const weak "),
+    }
     out.push_str(&field.name.node);
     if let Some(type_ann) = &field.type_ann {
         out.push_str(": ");
@@ -122,6 +127,9 @@ pub fn var_decl_signature(var_decl: &ast::VarDeclStmt) -> String {
         ast::VarPrefix::Global => "global ",
         ast::VarPrefix::Local => "local ",
     });
+    if var_decl.is_weak {
+        out.push_str("weak ");
+    }
     out.push_str(&var_decl.name.node);
     if let Some(type_ann) = &var_decl.type_ann {
         out.push_str(": ");
@@ -961,6 +969,7 @@ mod tests {
         ast::FieldDecl {
             annotations: zero_annotations(&field.annotations),
             mutable: field.mutable,
+            is_weak: field.is_weak,
             name: zero_ident(&field.name),
             type_ann: field.type_ann.as_ref().map(zero_type_ref),
             default: field.default.as_ref().map(zero_expr),
@@ -983,6 +992,7 @@ mod tests {
     fn zero_var_decl(v: &ast::VarDeclStmt) -> ast::VarDeclStmt {
         ast::VarDeclStmt {
             is_exported: v.is_exported,
+            is_weak: v.is_weak,
             prefix: v.prefix,
             name: zero_ident(&v.name),
             type_ann: v.type_ann.as_ref().map(zero_type_ref),
@@ -1352,6 +1362,7 @@ fn add(a: Number.int32, b: Number.int32) -> Number.int32 {
         let untyped_field = ast::FieldDecl {
             annotations: Vec::new(),
             mutable: true,
+            is_weak: false,
             name: spanned("count".to_string()),
             type_ann: None,
             default: Some(expr(ast::ExprKind::IntLiteral("0".to_string()))),
@@ -1362,6 +1373,7 @@ fn add(a: Number.int32, b: Number.int32) -> Number.int32 {
         let typed_field = ast::FieldDecl {
             annotations: Vec::new(),
             mutable: false,
+            is_weak: false,
             name: spanned("items".to_string()),
             type_ann: Some(list_int_nullable.clone()),
             default: None,
@@ -1474,6 +1486,7 @@ fn add(a: Number.int32, b: Number.int32) -> Number.int32 {
                 ast::TopLevelDecl::Structure(structure_decl),
                 ast::TopLevelDecl::VarDecl(ast::VarDeclStmt {
                     is_exported: false,
+                    is_weak: false,
                     prefix: ast::VarPrefix::Let,
                     name: spanned("buf".to_string()),
                     type_ann: Some(list_int),
@@ -1482,6 +1495,7 @@ fn add(a: Number.int32, b: Number.int32) -> Number.int32 {
                 }),
                 ast::TopLevelDecl::VarDecl(ast::VarDeclStmt {
                     is_exported: false,
+                    is_weak: false,
                     prefix: ast::VarPrefix::Let,
                     name: spanned("casted".to_string()),
                     type_ann: None,
@@ -1490,6 +1504,7 @@ fn add(a: Number.int32, b: Number.int32) -> Number.int32 {
                 }),
                 ast::TopLevelDecl::VarDecl(ast::VarDeclStmt {
                     is_exported: false,
+                    is_weak: false,
                     prefix: ast::VarPrefix::Let,
                     name: spanned("same_range".to_string()),
                     type_ann: None,
@@ -1841,6 +1856,49 @@ export SOLAR_MASS
         assert_eq!(formatted, expected);
 
         let reparsed = parse_clean(&formatted, "<formatted-export-const>");
+        assert_eq!(format_program(&reparsed), formatted);
+        assert_programs_ast_eq(&program, &reparsed);
+    }
+
+    #[test]
+    fn round_trips_weak_fields_and_weak_local_bindings_with_normalization() {
+        let source = "\
+class TreeNode {
+    weak parent: TreeNode? = none;
+    let weak prev: TreeNode? = none;
+    const weak root: TreeNode? = none;
+    private const weak hidden_root: TreeNode? = none;
+
+    fn link(curr: TreeNode) {
+        let weak a: TreeNode? = curr;
+        const weak b: TreeNode? = curr;
+        weak c: TreeNode? = curr;
+    }
+}
+";
+        let program = parse_clean(source, "<weak-decls>");
+        let formatted = format_program(&program);
+        let expected = "\
+class TreeNode {
+    weak parent: TreeNode? = none
+
+    weak prev: TreeNode? = none
+
+    const weak root: TreeNode? = none
+
+    @private
+    const weak hidden_root: TreeNode? = none
+
+    fn link(curr: TreeNode) {
+        let weak a: TreeNode? = curr
+        const weak b: TreeNode? = curr
+        let weak c: TreeNode? = curr
+    }
+}
+";
+        assert_eq!(formatted, expected);
+
+        let reparsed = parse_clean(&formatted, "<formatted-weak-decls>");
         assert_eq!(format_program(&reparsed), formatted);
         assert_programs_ast_eq(&program, &reparsed);
     }

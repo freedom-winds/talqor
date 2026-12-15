@@ -319,7 +319,10 @@ impl ServerState {
             }));
         }
 
-        for symbol in symbols::flatten_symbols(&top_symbols) {
+        for symbol in symbols::flatten_symbols(&top_symbols)
+            .into_iter()
+            .chain(collect_enclosing_local_var_symbols(&program, safe_offset))
+        {
             if !prefix.is_empty() && !symbol.name.starts_with(&prefix) {
                 continue;
             }
@@ -481,11 +484,57 @@ fn resolve_symbol_at(
         }
     }
 
+    let local_vars = collect_enclosing_local_var_symbols(program, offset);
+    if let Some(exact_local) = local_vars
+        .iter()
+        .find(|sym| sym.selection_span == ident_span)
+    {
+        return Some((exact_local.clone(), ident_span));
+    }
+    if let Some(local) = local_vars.into_iter().find(|sym| sym.name == name) {
+        return Some((local, ident_span));
+    }
+
     if let Some(top) = top_symbols.iter().find(|sym| sym.name == name) {
         return Some((top.clone(), ident_span));
     }
 
     flat.into_iter().find(|sym| sym.name == name).map(|sym| (sym, ident_span))
+}
+
+fn collect_enclosing_local_var_symbols(program: &ast::Program, offset: u32) -> Vec<SymbolNode> {
+    for decl in &program.decls {
+        match decl {
+            ast::TopLevelDecl::Function(func) if span_contains(func.span, offset) => {
+                return symbols::collect_block_var_symbols(&func.body);
+            }
+            ast::TopLevelDecl::Iterator(iter) if span_contains(iter.span, offset) => {
+                return symbols::collect_block_var_symbols(&iter.body);
+            }
+            ast::TopLevelDecl::Class(class_decl) if span_contains(class_decl.span, offset) => {
+                for member in &class_decl.members {
+                    if let ast::ClassMember::Method(method) = member {
+                        if span_contains(method.span, offset) {
+                            return symbols::collect_block_var_symbols(&method.body);
+                        }
+                    }
+                }
+            }
+            ast::TopLevelDecl::Structure(struct_decl)
+                if span_contains(struct_decl.span, offset) =>
+            {
+                for member in &struct_decl.members {
+                    if let ast::StructureMember::Method(method) = member {
+                        if span_contains(method.span, offset) {
+                            return symbols::collect_block_var_symbols(&method.body);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Vec::new()
 }
 
 fn find_dot_receiver(source: &str, member_start: usize) -> Option<Option<String>> {
@@ -1046,6 +1095,7 @@ const KEYWORDS: &[&str] = &[
     "let",
     "global",
     "local",
+    "weak",
     "from",
     "import",
     "as",
@@ -1165,7 +1215,8 @@ mod tests {
 
         for required in [
             "fn", "struct", "enum", "class", "iter", "extern", "export", "import", "from", "as",
-            "strict", "loose", "const", "let", "global", "local", "if", "elif", "else", "for",
+            "strict", "loose", "const", "let", "global", "local", "weak", "if", "elif", "else",
+            "for",
             "in", "while", "run", "break", "continue", "return", "new", "async", "await", "yield",
             "try", "except", "finally", "raise", "giveup", "and", "or", "not", "true", "false",
             "none", "self", "int", "i64", "i32", "i16", "i8", "u64", "u32", "u16", "u8", "float",
@@ -2074,5 +2125,160 @@ fn circle_metric(r: float) -> float {
         for edit in origin_edits {
             assert_eq!(edit["newText"], "UNIT_VEC");
         }
+    }
+
+    #[test]
+    fn weak_fields_and_let_weak_bindings_hover_symbol_and_completion() {
+        let mut state = ServerState::default();
+        let uri = "file:///workspace/weak_tree.tq";
+        let source = "\
+class TreeNode {
+    id: int = 0
+    weak parent: TreeNode? = none
+
+    fn _init(id: int) {
+        self.id = id
+    }
+}
+
+fn inspect_parent(curr: TreeNode, root: TreeNode) -> int {
+    curr.parent = root
+    let weak prev: TreeNode? = curr
+    let upgraded: TreeNode? = prev
+    if upgraded != none {
+        return curr.id
+    }
+    return 0
+}
+";
+
+        let open_msgs = send_and_decode(
+            &mut state,
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": uri,
+                        "languageId": "talqor",
+                        "version": 1,
+                        "text": source,
+                    }
+                }
+            }),
+        );
+        assert_eq!(
+            open_msgs[0]["params"]["diagnostics"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0,
+            "expected zero diagnostics on valid weak program: {:?}",
+            open_msgs[0]["params"]["diagnostics"]
+        );
+
+        // 1. textDocument/documentSymbol includes `weak` in field detail
+        let sym_resp = send_and_decode(
+            &mut state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 40,
+                "method": "textDocument/documentSymbol",
+                "params": { "textDocument": { "uri": uri } },
+            }),
+        );
+        let doc_symbols = sym_resp[0]["result"].as_array().unwrap();
+        let tree_children = doc_symbols[0]["children"].as_array().unwrap();
+        let parent_sym = tree_children
+            .iter()
+            .find(|c| c["name"] == "parent")
+            .expect("expected parent field symbol");
+        assert_eq!(parent_sym["kind"], 8);
+        assert_eq!(parent_sym["detail"], "weak parent: TreeNode? = none");
+
+        // 2. textDocument/hover on `curr.parent` and on `let weak prev` / `prev` use site
+        let parent_use_offset = source.find("curr.parent").unwrap() + "curr.".len();
+        let (pu_line, pu_col) = offset_to_lsp_position(source, parent_use_offset as u32);
+        let hover_parent = send_and_decode(
+            &mut state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 41,
+                "method": "textDocument/hover",
+                "params": {
+                    "textDocument": { "uri": uri },
+                    "position": { "line": pu_line, "character": pu_col },
+                },
+            }),
+        );
+        assert!(hover_parent[0]["result"]["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("weak parent: TreeNode? = none"));
+
+        let hover_prev_use = send_and_decode(
+            &mut state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 42,
+                "method": "textDocument/hover",
+                "params": {
+                    "textDocument": { "uri": uri },
+                    "position": position_of_nth(source, "prev\n", 0),
+                },
+            }),
+        );
+        assert!(hover_prev_use[0]["result"]["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("let weak prev: TreeNode? = curr"));
+
+        // 3. textDocument/completion on `curr.` shows `weak parent: TreeNode? = none`,
+        //    and in-function completion offers `prev` (`let weak ...`) + `"weak"` keyword
+        let curr_dot_offset = source.find("curr.parent").unwrap() + "curr.".len();
+        let (cd_line, cd_col) = offset_to_lsp_position(source, curr_dot_offset as u32);
+        let dot_comp = send_and_decode(
+            &mut state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 43,
+                "method": "textDocument/completion",
+                "params": {
+                    "textDocument": { "uri": uri },
+                    "position": { "line": cd_line, "character": cd_col },
+                },
+            }),
+        );
+        let dot_items = dot_comp[0]["result"]["items"].as_array().unwrap();
+        let parent_comp = dot_items
+            .iter()
+            .find(|item| item["label"] == "parent")
+            .expect("expected parent in dot completion");
+        assert_eq!(parent_comp["detail"], "weak parent: TreeNode? = none");
+
+        let body_comp = send_and_decode(
+            &mut state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 44,
+                "method": "textDocument/completion",
+                "params": {
+                    "textDocument": { "uri": uri },
+                    "position": position_of_nth(source, "return 0", 0),
+                },
+            }),
+        );
+        let body_items = body_comp[0]["result"]["items"].as_array().unwrap();
+        let prev_comp = body_items
+            .iter()
+            .find(|item| item["label"] == "prev")
+            .expect("expected local weak binding `prev` in body completion");
+        assert_eq!(prev_comp["detail"], "let weak prev: TreeNode? = curr");
+        assert!(
+            body_items
+                .iter()
+                .any(|item| item["label"] == "weak" && item["kind"] == 14),
+            "expected 'weak' keyword in completion items"
+        );
     }
 }
