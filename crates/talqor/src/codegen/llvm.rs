@@ -735,6 +735,51 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
             ),
             ("talqor_str_eq", &[RtTy::I64, RtTy::I64], Some(RtTy::I64)),
             ("talqor_str_len", &[RtTy::I64], Some(RtTy::I64)),
+            // Milestone 2C module constants & string byte/char operations (ADR 0013 §4.1–§4.3)
+            (
+                "talqor_module_const_set",
+                &[RtTy::I64, RtTy::I64, RtTy::I64],
+                None,
+            ),
+            ("talqor_module_const_get", &[RtTy::I64], Some(RtTy::I64)),
+            (
+                "talqor_module_const_get_tag",
+                &[RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            ("talqor_str_byte_len", &[RtTy::I64], Some(RtTy::I64)),
+            (
+                "talqor_str_byte_at",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_str_byte_slice",
+                &[RtTy::I64, RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_str_byte_slice_checked",
+                &[RtTy::I64, RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_str_char_at",
+                &[RtTy::I64, RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            (
+                "talqor_set_any_arg_tag",
+                &[RtTy::I64, RtTy::I64],
+                None,
+            ),
+            (
+                "talqor_take_any_arg_tag",
+                &[RtTy::I64],
+                Some(RtTy::I64),
+            ),
+            ("talqor_set_any_ret_tag", &[RtTy::I64], None),
+            ("talqor_take_any_ret_tag", &[], Some(RtTy::I64)),
             // Math / builtins
             ("talqor_pow_int", &[RtTy::I64, RtTy::I64], Some(RtTy::I64)),
             ("talqor_int_decimal_len", &[RtTy::I64], Some(RtTy::I64)),
@@ -3614,11 +3659,21 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                     panic!("undefined runtime function in llvm codegen: {}", func)
                 });
 
+                let param_tys: Vec<BasicTypeEnum<'ctx>> =
+                    fn_val.get_type().get_param_types().into_iter().collect();
                 let arg_vals: Vec<BasicMetadataValueEnum<'ctx>> = args
                     .iter()
-                    .zip(arg_types.iter())
-                    .map(|(a, ty)| {
-                        let expected = ty_to_llvm_basic(self.ctx, ty);
+                    .enumerate()
+                    .map(|(idx, a)| {
+                        let expected = param_tys
+                            .get(idx)
+                            .copied()
+                            .or_else(|| {
+                                arg_types
+                                    .get(idx)
+                                    .map(|ty| ty_to_llvm_basic(self.ctx, ty))
+                            })
+                            .unwrap_or_else(|| self.ctx.i64_type().into());
                         let v = self.load_operand_as(a, allocas, locals, expected);
                         basic_to_meta(v)
                     })
@@ -6134,5 +6189,460 @@ mod tests {
             "expected !tbaa metadata on both list_hdr data_ptr loads and list_data element loads/stores:\n{}",
             unchecked_body
         );
+    }
+
+    #[test]
+    fn llvm_declares_milestone_2c_module_const_and_string_runtime_symbols() {
+        use crate::hir::TyKind;
+        use crate::mir::*;
+        use inkwell::types::BasicTypeEnum;
+
+        let mir = MirModule {
+            externs: vec![],
+            type_layouts: Default::default(),
+            functions: vec![MirFunction {
+                name: "__talqor_main".into(),
+                sig: MirFuncSig {
+                    params: vec![],
+                    return_ty: TyKind::Void,
+                },
+                locals: vec![],
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![],
+                    terminator: Some(MirTerminator::ReturnVoid),
+                }],
+                is_closure_body: false,
+                is_async_resume: false,
+                moved_locals: Default::default(),
+            }],
+        };
+
+        let ctx = inkwell::context::Context::create();
+        let module =
+            super::lower_module_in_context(&ctx, &mir).expect("lower to verified llvm ir");
+        let i64_ty: BasicTypeEnum<'_> = ctx.i64_type().into();
+
+        let expected_abi: &[(&str, usize, bool)] = &[
+            ("talqor_module_const_set", 3, false),
+            ("talqor_module_const_get", 1, true),
+            ("talqor_module_const_get_tag", 1, true),
+            ("talqor_str_byte_len", 1, true),
+            ("talqor_str_byte_at", 2, true),
+            ("talqor_str_byte_slice", 3, true),
+            ("talqor_str_byte_slice_checked", 3, true),
+            ("talqor_str_char_at", 2, true),
+            ("talqor_set_any_arg_tag", 2, false),
+            ("talqor_take_any_arg_tag", 1, true),
+            ("talqor_set_any_ret_tag", 1, false),
+            ("talqor_take_any_ret_tag", 0, true),
+        ];
+
+        for &(name, arity, returns_i64) in expected_abi {
+            let fn_val = module
+                .get_function(name)
+                .unwrap_or_else(|| panic!("missing LLVM declaration for {}", name));
+            let fn_ty = fn_val.get_type();
+            let params: Vec<BasicTypeEnum<'_>> = fn_ty.get_param_types().into_iter().collect();
+            assert_eq!(params, vec![i64_ty; arity], "param ABI mismatch for {}", name);
+            if returns_i64 {
+                assert_eq!(
+                    fn_ty.get_return_type(),
+                    Some(i64_ty),
+                    "return ABI mismatch for {}",
+                    name
+                );
+            } else {
+                assert_eq!(
+                    fn_ty.get_return_type(),
+                    None,
+                    "expected void return ABI for {}",
+                    name
+                );
+            }
+        }
+
+        let ir = module.print_to_string().to_string();
+        let expected_decls = [
+            "declare void @talqor_module_const_set(i64, i64, i64)",
+            "declare i64 @talqor_module_const_get(i64)",
+            "declare i64 @talqor_module_const_get_tag(i64)",
+            "declare i64 @talqor_str_byte_len(i64)",
+            "declare i64 @talqor_str_byte_at(i64, i64)",
+            "declare i64 @talqor_str_byte_slice(i64, i64, i64)",
+            "declare i64 @talqor_str_byte_slice_checked(i64, i64, i64)",
+            "declare i64 @talqor_str_char_at(i64, i64)",
+            "declare void @talqor_set_any_arg_tag(i64, i64)",
+            "declare i64 @talqor_take_any_arg_tag(i64)",
+            "declare void @talqor_set_any_ret_tag(i64)",
+            "declare i64 @talqor_take_any_ret_tag()",
+        ];
+        for decl in expected_decls {
+            assert!(
+                ir.contains(decl),
+                "missing expected Milestone 2C runtime declaration `{}` in IR:\n{}",
+                decl,
+                ir
+            );
+        }
+    }
+
+    #[test]
+    fn llvm_class_and_nullable_class_eq_ne_lower_to_direct_icmp_without_runtime_calls() {
+        use std::collections::HashSet;
+
+        use crate::ast::BinaryOp;
+        use crate::hir::TyKind;
+        use crate::mir::*;
+
+        let with_borrowed_params = |mut f: MirFunction| -> MirFunction {
+            f.moved_locals = HashSet::from([0, 1]);
+            f
+        };
+
+        let node_ty = TyKind::Class("Node".into());
+        let nullable_node_ty = TyKind::nullable(node_ty.clone());
+
+        let nullable_eq_const_null = MirFunction {
+            name: "nullable_class_eq_const_null".into(),
+            sig: MirFuncSig {
+                params: vec![nullable_node_ty.clone()],
+                return_ty: TyKind::Bool,
+            },
+            locals: vec![
+                MirLocal {
+                    id: 0,
+                    name: "x".into(),
+                    ty: nullable_node_ty.clone(),
+                },
+                MirLocal {
+                    id: 1,
+                    name: "out".into(),
+                    ty: TyKind::Bool,
+                },
+            ],
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![MirStmt::Assign(
+                    1,
+                    MirRValue::BinaryOp(
+                        BinaryOp::Eq,
+                        MirOperand::Local(0),
+                        MirOperand::ConstInt(0),
+                        TyKind::Bool,
+                    ),
+                )],
+                terminator: Some(MirTerminator::Return(MirOperand::Local(1))),
+            }],
+            is_closure_body: false,
+            is_async_resume: false,
+            moved_locals: HashSet::from([0]),
+        };
+
+        let mir = MirModule {
+            externs: vec![],
+            type_layouts: Default::default(),
+            functions: vec![
+                with_borrowed_params(binop_function(
+                    "class_eq",
+                    BinaryOp::Eq,
+                    node_ty.clone(),
+                    node_ty.clone(),
+                    TyKind::Bool,
+                )),
+                with_borrowed_params(binop_function(
+                    "class_ne",
+                    BinaryOp::Ne,
+                    node_ty.clone(),
+                    node_ty.clone(),
+                    TyKind::Bool,
+                )),
+                with_borrowed_params(binop_function(
+                    "nullable_class_eq",
+                    BinaryOp::Eq,
+                    nullable_node_ty.clone(),
+                    nullable_node_ty.clone(),
+                    TyKind::Bool,
+                )),
+                with_borrowed_params(binop_function(
+                    "nullable_class_ne",
+                    BinaryOp::Ne,
+                    nullable_node_ty.clone(),
+                    nullable_node_ty.clone(),
+                    TyKind::Bool,
+                )),
+                with_borrowed_params(binop_function(
+                    "mixed_class_nullable_eq",
+                    BinaryOp::Eq,
+                    node_ty,
+                    nullable_node_ty,
+                    TyKind::Bool,
+                )),
+                nullable_eq_const_null,
+            ],
+        };
+
+        let ir = lower_mir_to_ir(&mir);
+
+        for eq_fn in [
+            "class_eq",
+            "nullable_class_eq",
+            "mixed_class_nullable_eq",
+            "nullable_class_eq_const_null",
+        ] {
+            let body = extract_llvm_fn(&ir, eq_fn);
+            assert!(
+                body.contains("icmp eq i64") && body.contains("zext i1"),
+                "expected direct `icmp eq i64` + `zext i1` in {}:\n{}",
+                eq_fn,
+                body
+            );
+            assert!(
+                !body.contains("call "),
+                "expected zero runtime calls in {}:\n{}",
+                eq_fn,
+                body
+            );
+        }
+
+        for ne_fn in ["class_ne", "nullable_class_ne"] {
+            let body = extract_llvm_fn(&ir, ne_fn);
+            assert!(
+                body.contains("icmp ne i64") && body.contains("zext i1"),
+                "expected direct `icmp ne i64` + `zext i1` in {}:\n{}",
+                ne_fn,
+                body
+            );
+            assert!(
+                !body.contains("call "),
+                "expected zero runtime calls in {}:\n{}",
+                ne_fn,
+                body
+            );
+        }
+    }
+
+    #[test]
+    fn llvm_lowers_milestone_2c_string_and_module_const_runtime_calls_to_verified_ir() {
+        use std::collections::HashSet;
+
+        use crate::hir::TyKind;
+        use crate::mir::*;
+        use crate::runtime;
+
+        let mir = MirModule {
+            externs: vec![],
+            type_layouts: Default::default(),
+            functions: vec![MirFunction {
+                name: "m2c_runtime_calls".into(),
+                sig: MirFuncSig {
+                    params: vec![TyKind::String],
+                    return_ty: TyKind::Int64,
+                },
+                locals: vec![
+                    MirLocal {
+                        id: 0,
+                        name: "s".into(),
+                        ty: TyKind::String,
+                    },
+                    MirLocal {
+                        id: 1,
+                        name: "tmp".into(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 2,
+                        name: "cval".into(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 3,
+                        name: "ctag".into(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 4,
+                        name: "blen".into(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 5,
+                        name: "b0".into(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 6,
+                        name: "slice".into(),
+                        ty: TyKind::String,
+                    },
+                    MirLocal {
+                        id: 7,
+                        name: "ch".into(),
+                        ty: TyKind::String,
+                    },
+                    MirLocal {
+                        id: 8,
+                        name: "checked_slice".into(),
+                        ty: TyKind::String,
+                    },
+                ],
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![
+                        MirStmt::Assign(
+                            1,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_module_const_set".into(),
+                                args: vec![
+                                    MirOperand::ConstInt(3),
+                                    MirOperand::ConstInt(runtime::TAG_INT),
+                                    MirOperand::ConstInt(42),
+                                ],
+                                arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                                ret_ty: TyKind::Void,
+                            },
+                        ),
+                        MirStmt::Assign(
+                            2,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_module_const_get".into(),
+                                args: vec![MirOperand::ConstInt(3)],
+                                arg_types: vec![TyKind::Int64],
+                                ret_ty: TyKind::Int64,
+                            },
+                        ),
+                        MirStmt::Assign(
+                            3,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_module_const_get_tag".into(),
+                                args: vec![MirOperand::ConstInt(3)],
+                                arg_types: vec![TyKind::Int64],
+                                ret_ty: TyKind::Int64,
+                            },
+                        ),
+                        MirStmt::Assign(
+                            4,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_str_byte_len".into(),
+                                args: vec![MirOperand::Local(0)],
+                                arg_types: vec![TyKind::String],
+                                ret_ty: TyKind::Int64,
+                            },
+                        ),
+                        MirStmt::Assign(
+                            5,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_str_byte_at".into(),
+                                args: vec![MirOperand::Local(0), MirOperand::ConstInt(0)],
+                                arg_types: vec![TyKind::String, TyKind::Int64],
+                                ret_ty: TyKind::Int64,
+                            },
+                        ),
+                        MirStmt::Assign(
+                            6,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_str_byte_slice".into(),
+                                args: vec![
+                                    MirOperand::Local(0),
+                                    MirOperand::ConstInt(0),
+                                    MirOperand::Local(4),
+                                ],
+                                arg_types: vec![TyKind::String, TyKind::Int64, TyKind::Int64],
+                                ret_ty: TyKind::String,
+                            },
+                        ),
+                        MirStmt::Assign(
+                            8,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_str_byte_slice_checked".into(),
+                                args: vec![
+                                    MirOperand::Local(0),
+                                    MirOperand::ConstInt(0),
+                                    MirOperand::Local(4),
+                                ],
+                                arg_types: vec![TyKind::String, TyKind::Int64, TyKind::Int64],
+                                ret_ty: TyKind::String,
+                            },
+                        ),
+                        MirStmt::Assign(
+                            7,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_str_char_at".into(),
+                                args: vec![MirOperand::Local(8), MirOperand::ConstInt(0)],
+                                arg_types: vec![TyKind::String, TyKind::Int64],
+                                ret_ty: TyKind::String,
+                            },
+                        ),
+                        MirStmt::Assign(
+                            1,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_set_any_arg_tag".into(),
+                                args: vec![
+                                    MirOperand::ConstInt(0),
+                                    MirOperand::ConstInt(runtime::TAG_STRING),
+                                ],
+                                arg_types: vec![TyKind::Int64, TyKind::Int64],
+                                ret_ty: TyKind::Void,
+                            },
+                        ),
+                        MirStmt::Assign(
+                            1,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_take_any_arg_tag".into(),
+                                args: vec![MirOperand::ConstInt(0)],
+                                arg_types: vec![TyKind::Int64],
+                                ret_ty: TyKind::Int64,
+                            },
+                        ),
+                        MirStmt::Assign(
+                            1,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_set_any_ret_tag".into(),
+                                args: vec![MirOperand::ConstInt(runtime::TAG_INT)],
+                                arg_types: vec![TyKind::Int64],
+                                ret_ty: TyKind::Void,
+                            },
+                        ),
+                        MirStmt::Assign(
+                            1,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_take_any_ret_tag".into(),
+                                args: vec![],
+                                arg_types: vec![],
+                                ret_ty: TyKind::Int64,
+                            },
+                        ),
+                    ],
+                    terminator: Some(MirTerminator::Return(MirOperand::Local(5))),
+                }],
+                is_closure_body: false,
+                is_async_resume: false,
+                moved_locals: HashSet::from([0]),
+            }],
+        };
+
+        let ir = lower_mir_to_ir(&mir);
+        let body = extract_llvm_fn(&ir, "m2c_runtime_calls");
+        for expected_call in [
+            "call void @talqor_module_const_set(i64 3, i64 ",
+            "call i64 @talqor_module_const_get(i64 3)",
+            "call i64 @talqor_module_const_get_tag(i64 3)",
+            "call i64 @talqor_str_byte_len(i64 ",
+            "call i64 @talqor_str_byte_at(i64 ",
+            "call i64 @talqor_str_byte_slice(i64 ",
+            "call i64 @talqor_str_byte_slice_checked(i64 ",
+            "call i64 @talqor_str_char_at(i64 ",
+            "call void @talqor_set_any_arg_tag(i64 0, i64 ",
+            "call i64 @talqor_take_any_arg_tag(i64 0)",
+            "call void @talqor_set_any_ret_tag(i64 ",
+            "call i64 @talqor_take_any_ret_tag()",
+        ] {
+            assert!(
+                body.contains(expected_call),
+                "expected `{}` in lowered LLVM IR body:\n{}",
+                expected_call,
+                body
+            );
+        }
     }
 }

@@ -1840,4 +1840,239 @@ let out = accumulate(2, none)
         assert_eq!(edits[0]["newText"], "collect_totals");
         assert_eq!(edits[1]["newText"], "collect_totals");
     }
+
+    #[test]
+    fn export_const_document_symbol_hover_definition_completion_and_rename() {
+        let mut state = ServerState::default();
+        let uri = "file:///workspace/constants.tq";
+        let source = "\
+// ORIGIN and PI in comments must not be renamed
+struct Vec2 {
+    x: float = 0.0
+    y: float = 0.0
+
+    fn norm2() -> float {
+        return self.x * self.x + self.y * self.y
+    }
+}
+
+export const PI: float = 3.14
+export const ORIGIN = Vec2 { x: 1.0, y: 2.0 }
+
+fn circle_metric(r: float) -> float {
+    let tag = \"ORIGIN\"
+    return PI * r * r + ORIGIN.norm2() + ORIGIN.x
+}
+";
+
+        let open_msgs = send_and_decode(
+            &mut state,
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": uri,
+                        "languageId": "talqor",
+                        "version": 1,
+                        "text": source,
+                    }
+                }
+            }),
+        );
+        assert_eq!(
+            open_msgs[0]["params"]["diagnostics"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+
+        // 1. textDocument/documentSymbol
+        let sym_resp = send_and_decode(
+            &mut state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 30,
+                "method": "textDocument/documentSymbol",
+                "params": { "textDocument": { "uri": uri } },
+            }),
+        );
+        let doc_symbols = sym_resp[0]["result"].as_array().unwrap();
+        let top_names: Vec<&str> = doc_symbols
+            .iter()
+            .map(|s| s["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(top_names, vec!["Vec2", "PI", "ORIGIN", "circle_metric"]);
+
+        let pi_doc = &doc_symbols[1];
+        assert_eq!(pi_doc["kind"], 13);
+        assert!(pi_doc["detail"]
+            .as_str()
+            .unwrap()
+            .starts_with("export const "));
+        assert!(pi_doc["detail"]
+            .as_str()
+            .unwrap()
+            .contains("PI: float = 3.14"));
+        assert_eq!(
+            pi_doc["range"]["start"],
+            position_of_nth(source, "export const PI", 0)
+        );
+        assert_eq!(
+            pi_doc["selectionRange"]["start"],
+            position_of_nth(source, "PI: float", 0)
+        );
+
+        let origin_doc = &doc_symbols[2];
+        assert_eq!(origin_doc["kind"], 13);
+        assert!(origin_doc["detail"]
+            .as_str()
+            .unwrap()
+            .starts_with("export const "));
+        assert!(origin_doc["detail"].as_str().unwrap().contains("ORIGIN"));
+        assert_eq!(
+            origin_doc["range"]["start"],
+            position_of_nth(source, "export const ORIGIN", 0)
+        );
+        assert_eq!(
+            origin_doc["selectionRange"]["start"],
+            position_of_nth(source, "ORIGIN = Vec2", 0)
+        );
+
+        // 2. textDocument/hover on exported constants at use sites
+        let hover_pi = send_and_decode(
+            &mut state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 31,
+                "method": "textDocument/hover",
+                "params": {
+                    "textDocument": { "uri": uri },
+                    "position": position_of_nth(source, "PI * r", 0),
+                },
+            }),
+        );
+        let hover_pi_text = hover_pi[0]["result"]["contents"]["value"]
+            .as_str()
+            .unwrap();
+        assert!(hover_pi_text.contains("export const "));
+        assert!(hover_pi_text.contains("PI: float = 3.14"));
+
+        let hover_origin = send_and_decode(
+            &mut state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 32,
+                "method": "textDocument/hover",
+                "params": {
+                    "textDocument": { "uri": uri },
+                    "position": position_of_nth(source, "ORIGIN.norm2()", 0),
+                },
+            }),
+        );
+        let hover_origin_text = hover_origin[0]["result"]["contents"]["value"]
+            .as_str()
+            .unwrap();
+        assert!(hover_origin_text.contains("export const "));
+        assert!(hover_origin_text.contains("ORIGIN"));
+
+        // 3. textDocument/definition on exported constants at use sites
+        let def_pi = send_and_decode(
+            &mut state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 33,
+                "method": "textDocument/definition",
+                "params": {
+                    "textDocument": { "uri": uri },
+                    "position": position_of_nth(source, "PI * r", 0),
+                },
+            }),
+        );
+        assert_eq!(def_pi[0]["result"]["uri"], uri);
+        assert_eq!(
+            def_pi[0]["result"]["range"]["start"],
+            position_of_nth(source, "PI: float", 0)
+        );
+
+        let def_origin = send_and_decode(
+            &mut state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 34,
+                "method": "textDocument/definition",
+                "params": {
+                    "textDocument": { "uri": uri },
+                    "position": position_of_nth(source, "ORIGIN.x", 0),
+                },
+            }),
+        );
+        assert_eq!(def_origin[0]["result"]["uri"], uri);
+        assert_eq!(
+            def_origin[0]["result"]["range"]["start"],
+            position_of_nth(source, "ORIGIN = Vec2", 0)
+        );
+
+        // 4. textDocument/completion on nominal dot receiver `ORIGIN.`
+        let origin_dot_offset = source.find("ORIGIN.norm2()").unwrap() + "ORIGIN.".len();
+        let (od_line, od_col) = offset_to_lsp_position(source, origin_dot_offset as u32);
+        let origin_comp = send_and_decode(
+            &mut state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 35,
+                "method": "textDocument/completion",
+                "params": {
+                    "textDocument": { "uri": uri },
+                    "position": { "line": od_line, "character": od_col },
+                },
+            }),
+        );
+        let origin_member_labels: Vec<&str> = origin_comp[0]["result"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["label"].as_str().unwrap())
+            .collect();
+        assert_eq!(origin_member_labels, vec!["x", "y", "norm2"]);
+
+        // 5. textDocument/rename on `export const` declarations and use sites
+        let rename_origin = send_and_decode(
+            &mut state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 36,
+                "method": "textDocument/rename",
+                "params": {
+                    "textDocument": { "uri": uri },
+                    "position": position_of_nth(source, "ORIGIN = Vec2", 0),
+                    "newName": "UNIT_VEC",
+                },
+            }),
+        );
+        let origin_edits = rename_origin[0]["result"]["changes"][uri]
+            .as_array()
+            .expect("rename edits for ORIGIN");
+        assert_eq!(
+            origin_edits.len(),
+            3,
+            "rename must update export const declaration + both code references while skipping comments and strings"
+        );
+        assert_eq!(
+            origin_edits[0]["range"]["start"],
+            position_of_nth(source, "ORIGIN = Vec2", 0)
+        );
+        assert_eq!(
+            origin_edits[1]["range"]["start"],
+            position_of_nth(source, "ORIGIN.norm2()", 0)
+        );
+        assert_eq!(
+            origin_edits[2]["range"]["start"],
+            position_of_nth(source, "ORIGIN.x", 0)
+        );
+        for edit in origin_edits {
+            assert_eq!(edit["newText"], "UNIT_VEC");
+        }
+    }
 }

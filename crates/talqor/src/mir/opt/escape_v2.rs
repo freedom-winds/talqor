@@ -288,6 +288,11 @@ fn note_runtime_call_escapes(callee: &str, args: &[MirOperand], analysis: &mut E
                 mark_pointer_operand(value, analysis, EscapeReason::StoredToContainer);
             }
         }
+        "talqor_module_const_set" => {
+            if let Some(value) = args.get(2) {
+                mark_pointer_operand(value, analysis, EscapeReason::StoredToContainer);
+            }
+        }
         "talqor_closure_set_env" => {
             if let Some(value) = args.get(2) {
                 mark_pointer_operand(value, analysis, EscapeReason::CapturedClosure);
@@ -380,6 +385,17 @@ fn runtime_call_borrows_args(callee: &str) -> bool {
             | "talqor_list_clone_to_dynamic"
             | "talqor_list_clone_to_typed"
             | "talqor_list_cast_from_tagged"
+            | "talqor_str_byte_len"
+            | "talqor_str_byte_at"
+            | "talqor_str_byte_slice"
+            | "talqor_str_byte_slice_checked"
+            | "talqor_str_char_at"
+            | "talqor_module_const_get"
+            | "talqor_module_const_get_tag"
+            | "talqor_set_any_arg_tag"
+            | "talqor_take_any_arg_tag"
+            | "talqor_set_any_ret_tag"
+            | "talqor_take_any_ret_tag"
     )
 }
 
@@ -1145,5 +1161,177 @@ mod tests {
         assert_eq!(escape.class_for(2), EscapeClass::StoredToContainer);
         assert_eq!(escape.class_for(3), EscapeClass::StoredToContainer);
         assert_eq!(escape.class_for(4), EscapeClass::StoredToContainer);
+    }
+
+    #[test]
+    fn string_byte_ops_do_not_escape_input_and_module_const_set_escapes_value() {
+        let locals = vec![
+            MirLocal {
+                id: 0,
+                name: "src".to_string(),
+                ty: TyKind::String,
+            },
+            MirLocal {
+                id: 1,
+                name: "sliced".to_string(),
+                ty: TyKind::String,
+            },
+            MirLocal {
+                id: 2,
+                name: "ch".to_string(),
+                ty: TyKind::String,
+            },
+            MirLocal {
+                id: 3,
+                name: "const_val".to_string(),
+                ty: TyKind::String,
+            },
+            MirLocal {
+                id: 4,
+                name: "loaded_const".to_string(),
+                ty: TyKind::String,
+            },
+            MirLocal {
+                id: 5,
+                name: "sink".to_string(),
+                ty: TyKind::Int64,
+            },
+        ];
+        let func = function(
+            vec![
+                MirStmt::Assign(
+                    5,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_str_byte_len".to_string(),
+                        args: vec![MirOperand::Local(0)],
+                        arg_types: vec![TyKind::String],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+                MirStmt::Assign(
+                    5,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_str_byte_at".to_string(),
+                        args: vec![MirOperand::Local(0), MirOperand::ConstInt(0)],
+                        arg_types: vec![TyKind::String, TyKind::Int64],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+                MirStmt::Assign(
+                    1,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_str_byte_slice".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(0),
+                            MirOperand::ConstInt(1),
+                        ],
+                        arg_types: vec![TyKind::String, TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::String,
+                    },
+                ),
+                MirStmt::Assign(
+                    1,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_str_byte_slice_checked".to_string(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(0),
+                            MirOperand::ConstInt(1),
+                        ],
+                        arg_types: vec![TyKind::String, TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::String,
+                    },
+                ),
+                MirStmt::Assign(
+                    5,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_set_any_arg_tag".to_string(),
+                        args: vec![
+                            MirOperand::ConstInt(0),
+                            MirOperand::ConstInt(crate::runtime::TAG_STRING),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Void,
+                    },
+                ),
+                MirStmt::Assign(
+                    5,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_take_any_arg_tag".to_string(),
+                        args: vec![MirOperand::ConstInt(0)],
+                        arg_types: vec![TyKind::Int64],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+                MirStmt::Assign(
+                    5,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_set_any_ret_tag".to_string(),
+                        args: vec![MirOperand::ConstInt(crate::runtime::TAG_STRING)],
+                        arg_types: vec![TyKind::Int64],
+                        ret_ty: TyKind::Void,
+                    },
+                ),
+                MirStmt::Assign(
+                    5,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_take_any_ret_tag".to_string(),
+                        args: vec![],
+                        arg_types: vec![],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+                MirStmt::Assign(
+                    2,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_str_char_at".to_string(),
+                        args: vec![MirOperand::Local(0), MirOperand::ConstInt(0)],
+                        arg_types: vec![TyKind::String, TyKind::Int64],
+                        ret_ty: TyKind::String,
+                    },
+                ),
+                MirStmt::Assign(
+                    5,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_module_const_set".to_string(),
+                        args: vec![
+                            MirOperand::ConstInt(0),
+                            MirOperand::ConstInt(crate::runtime::TAG_STRING),
+                            MirOperand::Local(3),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Void,
+                    },
+                ),
+                MirStmt::Assign(
+                    4,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_module_const_get".to_string(),
+                        args: vec![MirOperand::ConstInt(0)],
+                        arg_types: vec![TyKind::Int64],
+                        ret_ty: TyKind::String,
+                    },
+                ),
+                MirStmt::Assign(
+                    5,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_module_const_get_tag".to_string(),
+                        args: vec![MirOperand::ConstInt(0)],
+                        arg_types: vec![TyKind::Int64],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+            ],
+            MirTerminator::Return(MirOperand::ConstInt(0)),
+            locals,
+        );
+
+        let escape = analyze_escape_v2(&func);
+        assert_eq!(escape.class_for(0), EscapeClass::NonEscaping);
+        assert_eq!(escape.class_for(1), EscapeClass::NonEscaping);
+        assert_eq!(escape.class_for(2), EscapeClass::NonEscaping);
+        assert_eq!(escape.class_for(3), EscapeClass::StoredToContainer);
+        assert_eq!(escape.class_for(4), EscapeClass::NonEscaping);
     }
 }

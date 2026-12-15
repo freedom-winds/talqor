@@ -767,6 +767,125 @@ fn runtime_call_effects(
         );
     }
 
+    if func == "talqor_str_byte_len"
+        && args.len() == 1
+        && *ret_ty == TyKind::Int64
+    {
+        return (
+            EffectSummary {
+                reads: true,
+                ..EffectSummary::pure()
+            },
+            ArgSet::empty(),
+        );
+    }
+
+    if func == "talqor_str_byte_at"
+        && args.len() == 2
+        && *ret_ty == TyKind::Int64
+    {
+        return (
+            EffectSummary {
+                reads: true,
+                may_raise: true,
+                ..EffectSummary::pure()
+            },
+            ArgSet::empty(),
+        );
+    }
+
+    if is_fresh_string_slice_or_char_runtime(func, args, ret_ty) {
+        return (
+            EffectSummary {
+                reads: true,
+                allocates: true,
+                may_raise: true,
+                ..EffectSummary::pure()
+            },
+            ArgSet::empty(),
+        );
+    }
+
+    if ((func == "talqor_set_any_arg_tag" && args.len() == 2)
+        || (func == "talqor_set_any_ret_tag" && args.len() == 1))
+        && *ret_ty == TyKind::Void
+    {
+        return (
+            EffectSummary {
+                writes: true,
+                ..EffectSummary::pure()
+            },
+            ArgSet::empty(),
+        );
+    }
+
+    if ((func == "talqor_take_any_arg_tag" && args.len() == 1)
+        || (func == "talqor_take_any_ret_tag" && args.is_empty()))
+        && *ret_ty == TyKind::Int64
+    {
+        return (
+            EffectSummary {
+                reads: true,
+                writes: true,
+                ..EffectSummary::pure()
+            },
+            ArgSet::empty(),
+        );
+    }
+
+    if func == "talqor_module_const_set"
+        && args.len() == 3
+        && *ret_ty == TyKind::Void
+    {
+        let is_non_arc_const_tag = matches!(
+            args.get(1),
+            Some(MirOperand::ConstInt(tag)) if !crate::runtime::is_arc_tag(*tag)
+        );
+        let escapes = if is_non_arc_const_tag {
+            ArgSet::empty()
+        } else {
+            args.get(2).map_or(ArgSet::unknown(), |op| {
+                operand_escape_arg_set(enclosing_fn, parameter_locals, op)
+            })
+        };
+        return (
+            EffectSummary {
+                writes: true,
+                retains: !is_non_arc_const_tag,
+                releases: true,
+                ..EffectSummary::pure()
+            },
+            escapes,
+        );
+    }
+
+    if func == "talqor_module_const_get"
+        && args.len() == 1
+        && !matches!(ret_ty, TyKind::Void | TyKind::None | TyKind::Float64)
+    {
+        return (
+            EffectSummary {
+                reads: true,
+                retains: true,
+                ..EffectSummary::pure()
+            },
+            ArgSet::empty(),
+        );
+    }
+
+    if func == "talqor_module_const_get_tag"
+        && args.len() == 1
+        && *ret_ty == TyKind::Int64
+    {
+        return (
+            EffectSummary {
+                reads: true,
+                ..EffectSummary::pure()
+            },
+            ArgSet::empty(),
+        );
+    }
+
     if is_zero_arg_allocation_constructor(func, args, ret_ty) {
         return (
             EffectSummary {
@@ -1026,6 +1145,11 @@ fn rvalue_returns_fresh(rvalue: &MirRValue, enclosing_return_ty: &TyKind) -> boo
             {
                 return true;
             }
+            if is_fresh_string_slice_or_char_runtime(func, args, ret_ty)
+                && *enclosing_return_ty == TyKind::String
+            {
+                return true;
+            }
             ret_ty.is_pointer()
                 && ret_ty == enclosing_return_ty
                 && runtime_returns_fresh(func, args, ret_ty)
@@ -1258,6 +1382,13 @@ fn operand_escape_arg_set_inner(
                                 active,
                             )
                         }
+                    } else if is_fresh_string_slice_or_char_runtime(func, args, ret_ty) {
+                        ArgSet::empty()
+                    } else if func == "talqor_module_const_get"
+                        && args.len() == 1
+                        && !matches!(ret_ty, TyKind::Void | TyKind::None | TyKind::Float64)
+                    {
+                        ArgSet::empty()
                     } else if is_zero_arg_allocation_constructor(func, args, ret_ty) {
                         ArgSet::empty()
                     } else {
@@ -1330,11 +1461,23 @@ fn is_fresh_typed_list_constructor(func: &str, args: &[MirOperand]) -> bool {
     )
 }
 
-// Only audited zero-arg runtime allocation constructors with matching return ABI
-// can reach return-summary analysis without hitting the conservative-top boundary
-// in `runtime_call_effects`.
+fn is_fresh_string_slice_or_char_runtime(
+    func: &str,
+    args: &[MirOperand],
+    ret_ty: &TyKind,
+) -> bool {
+    ((func == "talqor_str_byte_slice" && args.len() == 3)
+        || (func == "talqor_str_byte_slice_checked" && args.len() == 3)
+        || (func == "talqor_str_char_at" && args.len() == 2))
+        && matches!(ret_ty, TyKind::String | TyKind::Int64)
+}
+
+// Only audited runtime allocation helpers with matching return ABI can reach
+// return-summary analysis without hitting the conservative-top boundary in
+// `runtime_call_effects`.
 fn runtime_returns_fresh(func: &str, args: &[MirOperand], ret_ty: &TyKind) -> bool {
     is_zero_arg_allocation_constructor(func, args, ret_ty)
+        || is_fresh_string_slice_or_char_runtime(func, args, ret_ty)
 }
 
 #[cfg(test)]
@@ -2688,5 +2831,413 @@ mod tests {
         assert!(clone_typed_summary.effects.may_raise);
         assert!(!clone_typed_summary.effects.retains);
         assert_eq!(clone_typed_summary.escapes_args, ArgSet::empty());
+    }
+
+    #[test]
+    fn string_byte_primitives_and_module_const_helpers_have_precise_call_summaries() {
+        let byte_len_fn = function(
+            "byte_len",
+            vec![TyKind::String],
+            TyKind::Int64,
+            vec![local(0, "s", TyKind::String), local(1, "len", TyKind::Int64)],
+            vec![MirStmt::Assign(
+                1,
+                MirRValue::RuntimeCall {
+                    func: "talqor_str_byte_len".to_string(),
+                    args: vec![MirOperand::Local(0)],
+                    arg_types: vec![TyKind::String],
+                    ret_ty: TyKind::Int64,
+                },
+            )],
+            MirTerminator::Return(MirOperand::Local(1)),
+        );
+        let byte_len_summary = analyze_function_summary(&byte_len_fn);
+        assert_eq!(
+            byte_len_summary.effects,
+            EffectSummary {
+                reads: true,
+                ..EffectSummary::pure()
+            }
+        );
+        assert_eq!(byte_len_summary.escapes_args, ArgSet::empty());
+
+        let byte_at_fn = function(
+            "byte_at",
+            vec![TyKind::String, TyKind::Int64],
+            TyKind::Int64,
+            vec![
+                local(0, "s", TyKind::String),
+                local(1, "i", TyKind::Int64),
+                local(2, "b", TyKind::Int64),
+            ],
+            vec![MirStmt::Assign(
+                2,
+                MirRValue::RuntimeCall {
+                    func: "talqor_str_byte_at".to_string(),
+                    args: vec![MirOperand::Local(0), MirOperand::Local(1)],
+                    arg_types: vec![TyKind::String, TyKind::Int64],
+                    ret_ty: TyKind::Int64,
+                },
+            )],
+            MirTerminator::Return(MirOperand::Local(2)),
+        );
+        let byte_at_summary = analyze_function_summary(&byte_at_fn);
+        assert_eq!(
+            byte_at_summary.effects,
+            EffectSummary {
+                reads: true,
+                may_raise: true,
+                ..EffectSummary::pure()
+            }
+        );
+        assert_eq!(byte_at_summary.escapes_args, ArgSet::empty());
+
+        for (name, callee, call_args, call_arg_types) in [
+            (
+                "slice_str",
+                "talqor_str_byte_slice",
+                vec![
+                    MirOperand::Local(0),
+                    MirOperand::ConstInt(0),
+                    MirOperand::ConstInt(2),
+                ],
+                vec![TyKind::String, TyKind::Int64, TyKind::Int64],
+            ),
+            (
+                "checked_slice_str",
+                "talqor_str_byte_slice_checked",
+                vec![
+                    MirOperand::Local(0),
+                    MirOperand::ConstInt(0),
+                    MirOperand::ConstInt(2),
+                ],
+                vec![TyKind::String, TyKind::Int64, TyKind::Int64],
+            ),
+            (
+                "char_at_str",
+                "talqor_str_char_at",
+                vec![MirOperand::Local(0), MirOperand::ConstInt(0)],
+                vec![TyKind::String, TyKind::Int64],
+            ),
+        ] {
+            for rt_ret_ty in [TyKind::String, TyKind::Int64] {
+                let fn_ir = function(
+                    name,
+                    vec![TyKind::String],
+                    TyKind::String,
+                    vec![local(0, "s", TyKind::String), local(1, "out", TyKind::String)],
+                    vec![MirStmt::Assign(
+                        1,
+                        MirRValue::RuntimeCall {
+                            func: callee.to_string(),
+                            args: call_args.clone(),
+                            arg_types: call_arg_types.clone(),
+                            ret_ty: rt_ret_ty.clone(),
+                        },
+                    )],
+                    MirTerminator::Return(MirOperand::Local(1)),
+                );
+                let summary = analyze_function_summary(&fn_ir);
+                assert_eq!(
+                    summary.effects,
+                    EffectSummary {
+                        reads: true,
+                        allocates: true,
+                        may_raise: true,
+                        ..EffectSummary::pure()
+                    },
+                    "unexpected effect summary for {} with ret_ty {:?}",
+                    callee,
+                    rt_ret_ty
+                );
+                assert!(
+                    summary.returns_fresh,
+                    "expected returns_fresh for {} with ret_ty {:?}",
+                    callee,
+                    rt_ret_ty
+                );
+                assert_eq!(summary.returns_alias_of, ReturnAlias::known_none());
+                assert_eq!(summary.escapes_args, ArgSet::empty());
+
+                // Storing the freshly allocated slice/char result (even with ret_ty: Int64)
+                // into a container or module const must not mark input parameter `s` as escaping.
+                let store_fn = function(
+                    name,
+                    vec![TyKind::String],
+                    TyKind::Void,
+                    vec![
+                        local(0, "s", TyKind::String),
+                        local(1, "fresh", TyKind::String),
+                        local(2, "sink", TyKind::Int64),
+                    ],
+                    vec![
+                        MirStmt::Assign(
+                            1,
+                            MirRValue::RuntimeCall {
+                                func: callee.to_string(),
+                                args: call_args.clone(),
+                                arg_types: call_arg_types.clone(),
+                                ret_ty: rt_ret_ty,
+                            },
+                        ),
+                        MirStmt::Assign(
+                            2,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_module_const_set".to_string(),
+                                args: vec![
+                                    MirOperand::ConstInt(11),
+                                    MirOperand::ConstInt(crate::runtime::TAG_STRING),
+                                    MirOperand::Local(1),
+                                ],
+                                arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::String],
+                                ret_ty: TyKind::Void,
+                            },
+                        ),
+                    ],
+                    MirTerminator::ReturnVoid,
+                );
+                let store_summary = analyze_function_summary(&store_fn);
+                assert_eq!(store_summary.escapes_args, ArgSet::empty());
+                assert!(!store_summary.effects.may_capture);
+            }
+        }
+
+        let const_set_arc_fn = function(
+            "init_str_const",
+            vec![TyKind::Int64, TyKind::String],
+            TyKind::Void,
+            vec![
+                local(0, "unused_slot", TyKind::Int64),
+                local(1, "val", TyKind::String),
+                local(2, "sink", TyKind::Int64),
+            ],
+            vec![MirStmt::Assign(
+                2,
+                MirRValue::RuntimeCall {
+                    func: "talqor_module_const_set".to_string(),
+                    args: vec![
+                        MirOperand::ConstInt(7),
+                        MirOperand::ConstInt(crate::runtime::TAG_STRING),
+                        MirOperand::Local(1),
+                    ],
+                    arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::String],
+                    ret_ty: TyKind::Void,
+                },
+            )],
+            MirTerminator::ReturnVoid,
+        );
+        let const_set_arc_summary = analyze_function_summary(&const_set_arc_fn);
+        assert_eq!(
+            const_set_arc_summary.effects,
+            EffectSummary {
+                writes: true,
+                retains: true,
+                releases: true,
+                may_capture: true,
+                ..EffectSummary::pure()
+            }
+        );
+        assert_eq!(const_set_arc_summary.escapes_args, ArgSet::single(1));
+
+        let const_get_fn = function(
+            "read_const",
+            vec![],
+            TyKind::Int64,
+            vec![
+                local(0, "tag", TyKind::Int64),
+                local(1, "val", TyKind::String),
+            ],
+            vec![
+                MirStmt::Assign(
+                    0,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_module_const_get_tag".to_string(),
+                        args: vec![MirOperand::ConstInt(7)],
+                        arg_types: vec![TyKind::Int64],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+                MirStmt::Assign(
+                    1,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_module_const_get".to_string(),
+                        args: vec![MirOperand::ConstInt(7)],
+                        arg_types: vec![TyKind::Int64],
+                        ret_ty: TyKind::String,
+                    },
+                ),
+            ],
+            MirTerminator::Return(MirOperand::Local(0)),
+        );
+        let const_get_summary = analyze_function_summary(&const_get_fn);
+        assert_eq!(
+            const_get_summary.effects,
+            EffectSummary {
+                reads: true,
+                retains: true,
+                ..EffectSummary::pure()
+            }
+        );
+        assert_eq!(const_get_summary.escapes_args, ArgSet::empty());
+
+        let const_get_tag_only_fn = function(
+            "read_const_tag",
+            vec![],
+            TyKind::Int64,
+            vec![local(0, "tag", TyKind::Int64)],
+            vec![MirStmt::Assign(
+                0,
+                MirRValue::RuntimeCall {
+                    func: "talqor_module_const_get_tag".to_string(),
+                    args: vec![MirOperand::ConstInt(7)],
+                    arg_types: vec![TyKind::Int64],
+                    ret_ty: TyKind::Int64,
+                },
+            )],
+            MirTerminator::Return(MirOperand::Local(0)),
+        );
+        let const_get_tag_summary = analyze_function_summary(&const_get_tag_only_fn);
+        assert_eq!(
+            const_get_tag_summary.effects,
+            EffectSummary {
+                reads: true,
+                ..EffectSummary::pure()
+            }
+        );
+        assert_eq!(const_get_tag_summary.escapes_args, ArgSet::empty());
+    }
+
+    #[test]
+    fn any_tag_channel_runtime_helpers_have_precise_non_escaping_call_summaries() {
+        let set_arg_fn = function(
+            "set_arg_tag",
+            vec![TyKind::String],
+            TyKind::Void,
+            vec![
+                local(0, "unused_str", TyKind::String),
+                local(1, "sink", TyKind::Int64),
+            ],
+            vec![MirStmt::Assign(
+                1,
+                MirRValue::RuntimeCall {
+                    func: "talqor_set_any_arg_tag".to_string(),
+                    args: vec![
+                        MirOperand::ConstInt(0),
+                        MirOperand::ConstInt(crate::runtime::TAG_STRING),
+                    ],
+                    arg_types: vec![TyKind::Int64, TyKind::Int64],
+                    ret_ty: TyKind::Void,
+                },
+            )],
+            MirTerminator::ReturnVoid,
+        );
+        let set_arg_summary = analyze_function_summary(&set_arg_fn);
+        assert_eq!(
+            set_arg_summary.effects,
+            EffectSummary {
+                writes: true,
+                ..EffectSummary::pure()
+            }
+        );
+        assert_eq!(set_arg_summary.escapes_args, ArgSet::empty());
+
+        let take_arg_fn = function(
+            "take_arg_tag",
+            vec![],
+            TyKind::Int64,
+            vec![local(0, "tag", TyKind::Int64)],
+            vec![MirStmt::Assign(
+                0,
+                MirRValue::RuntimeCall {
+                    func: "talqor_take_any_arg_tag".to_string(),
+                    args: vec![MirOperand::ConstInt(0)],
+                    arg_types: vec![TyKind::Int64],
+                    ret_ty: TyKind::Int64,
+                },
+            )],
+            MirTerminator::Return(MirOperand::Local(0)),
+        );
+        let take_arg_summary = analyze_function_summary(&take_arg_fn);
+        assert_eq!(
+            take_arg_summary.effects,
+            EffectSummary {
+                reads: true,
+                writes: true,
+                ..EffectSummary::pure()
+            }
+        );
+        assert_eq!(take_arg_summary.escapes_args, ArgSet::empty());
+
+        let set_ret_fn = function(
+            "set_ret_tag",
+            vec![],
+            TyKind::Void,
+            vec![local(0, "sink", TyKind::Int64)],
+            vec![MirStmt::Assign(
+                0,
+                MirRValue::RuntimeCall {
+                    func: "talqor_set_any_ret_tag".to_string(),
+                    args: vec![MirOperand::ConstInt(crate::runtime::TAG_FLOAT)],
+                    arg_types: vec![TyKind::Int64],
+                    ret_ty: TyKind::Void,
+                },
+            )],
+            MirTerminator::ReturnVoid,
+        );
+        let set_ret_summary = analyze_function_summary(&set_ret_fn);
+        assert_eq!(
+            set_ret_summary.effects,
+            EffectSummary {
+                writes: true,
+                ..EffectSummary::pure()
+            }
+        );
+        assert_eq!(set_ret_summary.escapes_args, ArgSet::empty());
+
+        let take_ret_fn = function(
+            "take_ret_tag",
+            vec![],
+            TyKind::Int64,
+            vec![local(0, "tag", TyKind::Int64)],
+            vec![MirStmt::Assign(
+                0,
+                MirRValue::RuntimeCall {
+                    func: "talqor_take_any_ret_tag".to_string(),
+                    args: vec![],
+                    arg_types: vec![],
+                    ret_ty: TyKind::Int64,
+                },
+            )],
+            MirTerminator::Return(MirOperand::Local(0)),
+        );
+        let take_ret_summary = analyze_function_summary(&take_ret_fn);
+        assert_eq!(
+            take_ret_summary.effects,
+            EffectSummary {
+                reads: true,
+                writes: true,
+                ..EffectSummary::pure()
+            }
+        );
+        assert_eq!(take_ret_summary.escapes_args, ArgSet::empty());
+
+        // Malformed arity or return ABI stays at conservative_top.
+        let bad_take_ret = function(
+            "bad_take_ret",
+            vec![],
+            TyKind::Void,
+            vec![local(0, "sink", TyKind::Int64)],
+            vec![MirStmt::Assign(
+                0,
+                MirRValue::RuntimeCall {
+                    func: "talqor_take_any_ret_tag".to_string(),
+                    args: vec![MirOperand::ConstInt(0)],
+                    arg_types: vec![TyKind::Int64],
+                    ret_ty: TyKind::Int64,
+                },
+            )],
+            MirTerminator::ReturnVoid,
+        );
+        assert_top(&analyze_function_summary(&bad_take_ret));
     }
 }

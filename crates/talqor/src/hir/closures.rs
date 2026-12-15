@@ -212,6 +212,10 @@ impl HirLowering {
                 return Some(ty.clone());
             }
         }
+        if !self.is_shadowed_by_local_scope(name) && self.lookup_visible_module_const(name).is_some()
+        {
+            return None;
+        }
         self.lookup_var(name)
     }
 
@@ -333,7 +337,8 @@ impl HirLowering {
             ast::ExprKind::Ident(name) => {
                 let is_enclosing_var = self.lookup_capture_source_ty(name).is_some();
                 let is_known_non_var = !is_enclosing_var
-                    && (self.functions.contains_key(name)
+                    && (self.lookup_visible_module_const(name).is_some()
+                        || self.functions.contains_key(name)
                         || self.classes.contains_key(name)
                         || self.enums.contains_key(name)
                         || self.extern_names.contains(name)

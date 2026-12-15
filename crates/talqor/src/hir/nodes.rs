@@ -11,6 +11,25 @@ use std::rc::Rc;
 // Public HIR nodes
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum HirConstValue {
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Str(String),
+    None,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModuleConstInfo {
+    pub ty: TyKind,
+    pub value: Option<HirConstValue>,
+    pub slot_key: Option<i64>,
+    pub closure_param_tys: Option<Vec<TyKind>>,
+    pub closure_ret_ty: Option<TyKind>,
+    pub is_imported: bool,
+}
+
 #[derive(Debug)]
 pub struct HirModule {
     pub functions: Vec<HirFunction>,
@@ -18,6 +37,7 @@ pub struct HirModule {
     pub classes: Vec<HirClass>,
     pub externs: Vec<HirExternFunction>,
     pub enums: HashMap<String, HashMap<String, i64>>,
+    pub consts: HashMap<String, ModuleConstInfo>,
 }
 
 /// C ABI extern function declaration (`extern "C"` per ADR 0001).
@@ -142,6 +162,11 @@ pub enum HirStmt {
     },
     CaptureSet {
         idx: usize,
+        value: HirExpr,
+        ty: TyKind,
+    },
+    ModuleConstInit {
+        slot_key: i64,
         value: HirExpr,
         ty: TyKind,
     },
@@ -326,6 +351,11 @@ pub enum HirExpr {
         task: Box<HirExpr>,
         ret_ty: TyKind,
     },
+    /// Read a Tier-2 once-evaluated module `const` slot by deterministic 64-bit key
+    ModuleConstGet {
+        slot_key: i64,
+        ty: TyKind,
+    },
 }
 
 impl HirExpr {
@@ -369,6 +399,7 @@ impl HirExpr {
             HirExpr::RuntimeIntrinsic { ret_ty, .. } => ret_ty.clone(),
             HirExpr::Await { ret_ty, .. } => ret_ty.clone(),
             HirExpr::RunTask { ret_ty, .. } => ret_ty.clone(),
+            HirExpr::ModuleConstGet { ty, .. } => ty.clone(),
         }
     }
 }
@@ -504,6 +535,21 @@ pub struct HirLowering {
     /// Per value-`struct` set of non-static method names that directly or transitively mutate `self`.
     pub(super) struct_mutating_methods: HashMap<String, HashSet<String>>,
     pub(super) enums: HashMap<String, HashMap<String, i64>>,
+    pub(super) module_id: String,
+    pub(super) module_consts: HashMap<String, ModuleConstInfo>,
+    /// Qualified module constants populated by `import mod` / `import mod as alias`.
+    pub(super) qualified_module_consts: HashMap<String, HashMap<String, ModuleConstInfo>>,
+    /// Top-level `const`s active at the current lexical point in Pass 2 `main_body`
+    /// (seeded with imported `const`s; enforces no const-to-const forward references).
+    pub(super) active_top_level_consts: HashMap<String, ModuleConstInfo>,
+    /// Reverse lookup `slot_key -> const_name` for actionable immutability diagnostics on Tier-2 `const`s.
+    pub(super) const_slot_names: HashMap<i64, String>,
+    /// Optional closure parameter/return signatures for Tier-2 `const` closure bindings.
+    pub(super) module_const_closure_sigs:
+        HashMap<String, (Option<Vec<TyKind>>, Option<TyKind>)>,
+    /// Non-zero while lowering inside a function, method, iterator, or class field default
+    /// (where all top-level `module_consts` of the module are visible regardless of source order).
+    pub(super) in_function_depth: usize,
     pub(super) scopes: Vec<HashMap<String, VarInfo>>,
     /// Minimum index in `scopes` belonging to the innermost enclosing closure (0 at module/fn root).
     pub(super) closure_scope_floor: usize,
@@ -550,6 +596,13 @@ impl HirLowering {
             classes: HashMap::new(),
             struct_mutating_methods: HashMap::new(),
             enums: HashMap::new(),
+            module_id: "__root__".to_string(),
+            module_consts: HashMap::new(),
+            qualified_module_consts: HashMap::new(),
+            active_top_level_consts: HashMap::new(),
+            const_slot_names: HashMap::new(),
+            module_const_closure_sigs: HashMap::new(),
+            in_function_depth: 0,
             scopes: vec![HashMap::new()],
             closure_scope_floor: 0,
             narrowed_non_null: HashSet::new(),
@@ -573,6 +626,21 @@ impl HirLowering {
             imported_init_modules: HashSet::new(),
             externs: Vec::new(),
             extern_names: HashSet::new(),
+        }
+    }
+
+    pub(super) fn compute_const_slot_key(&self, const_name: &str) -> i64 {
+        let fq_name = format!("{}::{}", self.module_id, const_name);
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for &byte in fq_name.as_bytes() {
+            hash ^= byte as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        let key = (hash & 0x7FFF_FFFF_FFFF_FFFF) as i64;
+        if key == 0 {
+            1
+        } else {
+            key
         }
     }
 }

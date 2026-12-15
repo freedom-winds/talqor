@@ -443,3 +443,31 @@ fn run_step(grid: list[list[float]]?, nodes: list[Node?], flag: bool) {
                   body: (block
                     (continue_statement)))
                 (break_statement)))))))))
+
+==================
+inline export const and top-level const declarations
+==================
+export const PI = 3.141592653589793
+export const DAYS_PER_YEAR: float = 365.24
+const SOLAR_MASS = 4.0 * PI * PI
+export SOLAR_MASS
+------------------
+(source_file
+  (variable_declaration
+    name: (identifier)
+    value: (float_literal))
+  (variable_declaration
+    name: (identifier)
+    type: (type_reference
+      name: (qualified_name
+        (identifier)))
+    value: (float_literal))
+  (variable_declaration
+    name: (identifier)
+    value: (binary_expression
+      left: (binary_expression
+        left: (float_literal)
+        right: (identifier))
+      right: (identifier)))
+  (export_declaration
+    items: (identifier)))

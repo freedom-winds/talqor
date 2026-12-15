@@ -113,6 +113,9 @@ pub fn enum_variant_signature(variant: &ast::EnumVariant) -> String {
 
 pub fn var_decl_signature(var_decl: &ast::VarDeclStmt) -> String {
     let mut out = String::new();
+    if var_decl.is_exported {
+        out.push_str("export ");
+    }
     out.push_str(match var_decl.prefix {
         ast::VarPrefix::Let => "let ",
         ast::VarPrefix::Const => "const ",
@@ -979,6 +982,7 @@ mod tests {
 
     fn zero_var_decl(v: &ast::VarDeclStmt) -> ast::VarDeclStmt {
         ast::VarDeclStmt {
+            is_exported: v.is_exported,
             prefix: v.prefix,
             name: zero_ident(&v.name),
             type_ann: v.type_ann.as_ref().map(zero_type_ref),
@@ -1469,6 +1473,7 @@ fn add(a: Number.int32, b: Number.int32) -> Number.int32 {
                 ast::TopLevelDecl::Enum(enum_decl),
                 ast::TopLevelDecl::Structure(structure_decl),
                 ast::TopLevelDecl::VarDecl(ast::VarDeclStmt {
+                    is_exported: false,
                     prefix: ast::VarPrefix::Let,
                     name: spanned("buf".to_string()),
                     type_ann: Some(list_int),
@@ -1476,6 +1481,7 @@ fn add(a: Number.int32, b: Number.int32) -> Number.int32 {
                     span: dummy_span(),
                 }),
                 ast::TopLevelDecl::VarDecl(ast::VarDeclStmt {
+                    is_exported: false,
                     prefix: ast::VarPrefix::Let,
                     name: spanned("casted".to_string()),
                     type_ann: None,
@@ -1483,6 +1489,7 @@ fn add(a: Number.int32, b: Number.int32) -> Number.int32 {
                     span: dummy_span(),
                 }),
                 ast::TopLevelDecl::VarDecl(ast::VarDeclStmt {
+                    is_exported: false,
                     prefix: ast::VarPrefix::Let,
                     name: spanned("same_range".to_string()),
                     type_ann: None,
@@ -1808,6 +1815,32 @@ fn value_return_before_expr(x: int, a: int, b: int) -> int {
         let formatted = format_program(&program);
         let reparsed = parse_clean(&formatted, "<formatted-cross-newline-edges>");
 
+        assert_eq!(format_program(&reparsed), formatted);
+        assert_programs_ast_eq(&program, &reparsed);
+    }
+
+    #[test]
+    fn round_trips_inline_export_const_and_module_constants() {
+        let source = "\
+export const PI = 3.14;
+export const TAU: float = 2.0 * PI
+const SOLAR_MASS = 4.0 * PI * PI;
+export SOLAR_MASS
+";
+        let program = parse_clean(source, "<export-const>");
+        let formatted = format_program(&program);
+        let expected = "\
+export const PI = 3.14
+
+export const TAU: float = 2.0 * PI
+
+const SOLAR_MASS = 4.0 * PI * PI
+
+export SOLAR_MASS
+";
+        assert_eq!(formatted, expected);
+
+        let reparsed = parse_clean(&formatted, "<formatted-export-const>");
         assert_eq!(format_program(&reparsed), formatted);
         assert_programs_ast_eq(&program, &reparsed);
     }

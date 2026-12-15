@@ -7,3 +7,4 @@
 export upper, lower, trim;
 export contains, starts_with, ends_with;
 export replace, split;
+export str_byte_len, str_byte_at, str_slice, byte_len, byte_at, byte_slice;

@@ -86,6 +86,14 @@ fn mangled_method_name(class_name: &str, method_name: &str) -> String {
     }
 }
 
+fn enqueue_ty_classes(ty: &TyKind, class_queue: &mut VecDeque<String>) {
+    if let Some(cls_name) = ty.non_null().class_name() {
+        class_queue.push_back(cls_name.to_string());
+    } else if let Some(elem_ty) = ty.non_null().list_elem() {
+        enqueue_ty_classes(elem_ty, class_queue);
+    }
+}
+
 fn sig_from_hir_function(func: &HirFunction) -> FuncSig {
     let params: Vec<TyKind> = func.params.iter().map(|p| p.ty.clone()).collect();
     let min_arity = params.len();
@@ -177,7 +185,8 @@ fn collect_refs_in_stmts(
             HirStmt::Raise { expr }
             | HirStmt::Giveup { expr }
             | HirStmt::Yield { expr, .. }
-            | HirStmt::CaptureSet { value: expr, .. } => {
+            | HirStmt::CaptureSet { value: expr, .. }
+            | HirStmt::ModuleConstInit { value: expr, .. } => {
                 collect_refs_in_expr(expr, func_queue, class_queue);
             }
         }
@@ -196,6 +205,7 @@ fn collect_refs_in_expr(
         | HirExpr::StringLit(_)
         | HirExpr::NoneLit
         | HirExpr::CaptureGet { .. }
+        | HirExpr::ModuleConstGet { .. }
         | HirExpr::SelfExpr(_) => {}
         HirExpr::Var { name, ty } => {
             if *ty == TyKind::Closure {
@@ -462,6 +472,7 @@ impl HirLowering {
                     extra_search_roots: self.module_context.extra_search_roots.clone(),
                     package_env: self.module_context.package_env.clone(),
                 });
+            sub_lowering.module_id = canonical_id.clone();
             sub_lowering.loaded_modules = self.loaded_modules.clone();
             sub_lowering.module_cache = self.module_cache.clone();
             sub_lowering.imported_init_modules = self.imported_init_modules.clone();
@@ -497,17 +508,24 @@ impl HirLowering {
             rc_hir
         };
 
-        let has_exports = module_ast
-            .decls
-            .iter()
-            .any(|d| matches!(d, ast::TopLevelDecl::Export(_)));
+        let has_exports = module_ast.decls.iter().any(|d| match d {
+            ast::TopLevelDecl::Export(_) => true,
+            ast::TopLevelDecl::VarDecl(v) => v.is_exported,
+            _ => false,
+        });
         let mut exported_names: HashSet<String> = HashSet::new();
         if has_exports {
             for decl in &module_ast.decls {
-                if let ast::TopLevelDecl::Export(exp) = decl {
-                    for name in &exp.names {
-                        exported_names.insert(name.node.clone());
+                match decl {
+                    ast::TopLevelDecl::Export(exp) => {
+                        for name in &exp.names {
+                            exported_names.insert(name.node.clone());
+                        }
                     }
+                    ast::TopLevelDecl::VarDecl(v) if v.is_exported => {
+                        exported_names.insert(v.name.node.clone());
+                    }
+                    _ => {}
                 }
             }
         }
@@ -657,6 +675,99 @@ impl HirLowering {
         for (enum_name, variants) in &module_hir.enums {
             if filter(enum_name) {
                 self.enums.insert(enum_name.clone(), variants.clone());
+            }
+        }
+
+        // 3.5. Import matching module constants (preserving closure ABI signatures,
+        // `is_imported: true`, `import mod [as alias]` qualifiers, and `from mod import C as A`).
+        let module_qualifier = if matches!(imp.items, ast::ImportItems::Module) {
+            let q = imp
+                .alias
+                .as_ref()
+                .map(|a| a.node.clone())
+                .unwrap_or_else(|| {
+                    imp.module_path
+                        .last()
+                        .map(|s| s.node.clone())
+                        .unwrap_or_default()
+                });
+            self.qualified_module_consts.entry(q.clone()).or_default();
+            Some(q)
+        } else {
+            None
+        };
+
+        for (const_name, const_info) in &module_hir.consts {
+            if filter(const_name) {
+                let mut imported_info = const_info.clone();
+                imported_info.is_imported = true;
+
+                enqueue_ty_classes(&imported_info.ty, &mut class_queue);
+                if let Some(ref params) = imported_info.closure_param_tys {
+                    for p_ty in params {
+                        enqueue_ty_classes(p_ty, &mut class_queue);
+                    }
+                }
+                if let Some(ref ret_ty) = imported_info.closure_ret_ty {
+                    enqueue_ty_classes(ret_ty, &mut class_queue);
+                }
+
+                if let Some(ref qualifier) = module_qualifier {
+                    self.qualified_module_consts
+                        .entry(qualifier.clone())
+                        .or_default()
+                        .insert(const_name.clone(), imported_info.clone());
+
+                    if imp.alias.is_none() {
+                        if let Some(slot_key) = imported_info.slot_key {
+                            self.const_slot_names.insert(slot_key, const_name.clone());
+                        }
+                        if imported_info.closure_param_tys.is_some()
+                            || imported_info.closure_ret_ty.is_some()
+                        {
+                            self.module_const_closure_sigs.insert(
+                                const_name.clone(),
+                                (
+                                    imported_info.closure_param_tys.clone(),
+                                    imported_info.closure_ret_ty.clone(),
+                                ),
+                            );
+                        }
+                        self.module_consts
+                            .insert(const_name.clone(), imported_info.clone());
+                        self.active_top_level_consts
+                            .insert(const_name.clone(), imported_info);
+                    } else if let Some(slot_key) = imported_info.slot_key {
+                        self.const_slot_names
+                            .entry(slot_key)
+                            .or_insert_with(|| format!("{}.{}", qualifier, const_name));
+                    }
+                } else {
+                    let bound_name = match (&imp.items, &imp.alias) {
+                        (ast::ImportItems::Names(names), Some(alias_ident)) if names.len() == 1 => {
+                            alias_ident.node.clone()
+                        }
+                        _ => const_name.clone(),
+                    };
+                    if let Some(slot_key) = imported_info.slot_key {
+                        self.const_slot_names.insert(slot_key, bound_name.clone());
+                    }
+                    if imported_info.closure_param_tys.is_some()
+                        || imported_info.closure_ret_ty.is_some()
+                    {
+                        self.module_const_closure_sigs.insert(
+                            bound_name.clone(),
+                            (
+                                imported_info.closure_param_tys.clone(),
+                                imported_info.closure_ret_ty.clone(),
+                            ),
+                        );
+                    }
+                    self.module_consts
+                        .insert(bound_name.clone(), imported_info.clone());
+                    self.active_top_level_consts
+                        .insert(bound_name, imported_info);
+                }
             }
         }
 

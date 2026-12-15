@@ -236,7 +236,26 @@ impl<'src, 'd> Parser<'src, 'd> {
             TokenKind::KwImport | TokenKind::KwFrom => {
                 Some(TopLevelDecl::Import(self.parse_import()))
             }
-            TokenKind::KwExport => Some(TopLevelDecl::Export(self.parse_export())),
+            TokenKind::KwExport => match self.peek_nth_kind(1) {
+                TokenKind::KwConst => {
+                    let export_tok = self.advance(); // export
+                    Some(TopLevelDecl::VarDecl(
+                        self.parse_var_decl_from(export_tok.span.start, true),
+                    ))
+                }
+                TokenKind::KwLet | TokenKind::KwGlobal | TokenKind::KwLocal => {
+                    let export_tok = self.advance(); // export
+                    let kw_span = Span::new(export_tok.span.start, self.peek().span.end);
+                    self.diag.error(
+                        kw_span,
+                        "only 'const' variable declarations may be exported inline; use 'export const ...'",
+                    );
+                    Some(TopLevelDecl::VarDecl(
+                        self.parse_var_decl_from(export_tok.span.start, false),
+                    ))
+                }
+                _ => Some(TopLevelDecl::Export(self.parse_export())),
+            },
             TokenKind::KwLet | TokenKind::KwConst | TokenKind::KwGlobal | TokenKind::KwLocal => {
                 Some(TopLevelDecl::VarDecl(self.parse_var_decl()))
             }
@@ -994,6 +1013,10 @@ impl<'src, 'd> Parser<'src, 'd> {
 
     fn parse_var_decl(&mut self) -> VarDeclStmt {
         let start = self.current_pos();
+        self.parse_var_decl_from(start, false)
+    }
+
+    fn parse_var_decl_from(&mut self, start: Pos, is_exported: bool) -> VarDeclStmt {
         let prefix = match self.peek_kind() {
             TokenKind::KwLet => {
                 self.advance();
@@ -1033,6 +1056,7 @@ impl<'src, 'd> Parser<'src, 'd> {
         self.expect_stmt_end();
         let span = self.span_from(start);
         VarDeclStmt {
+            is_exported,
             prefix,
             name,
             type_ann,
@@ -1077,6 +1101,37 @@ impl<'src, 'd> Parser<'src, 'd> {
 
     fn parse_stmt(&mut self) -> Option<Stmt> {
         match self.peek_kind() {
+            TokenKind::KwExport => {
+                let export_tok = self.advance();
+                self.diag.error(
+                    export_tok.span,
+                    "'export' declarations are only allowed at module top level",
+                );
+                if matches!(
+                    self.peek_kind(),
+                    TokenKind::KwLet
+                        | TokenKind::KwConst
+                        | TokenKind::KwGlobal
+                        | TokenKind::KwLocal
+                ) {
+                    Some(Stmt::VarDecl(
+                        self.parse_var_decl_from(export_tok.span.start, false),
+                    ))
+                } else {
+                    while self.at(TokenKind::Identifier) {
+                        self.advance();
+                        if self.eat(TokenKind::Comma).is_none() {
+                            break;
+                        }
+                    }
+                    self.expect_stmt_end();
+                    let span = self.span_from(export_tok.span.start);
+                    Some(Stmt::Expr(ExprStmt {
+                        expr: Box::new(Spanned::new(ExprKind::NoneLiteral, span)),
+                        span,
+                    }))
+                }
+            }
             TokenKind::KwLet | TokenKind::KwConst | TokenKind::KwGlobal | TokenKind::KwLocal => {
                 Some(Stmt::VarDecl(self.parse_var_decl()))
             }
@@ -2871,6 +2926,110 @@ let anon2 = async def func (x: int) -> int { return x }
                 diag.has_errors(),
                 "expected hybrid/invalid form `{}` to produce a parse diagnostic",
                 invalid
+            );
+        }
+    }
+
+    #[test]
+    fn inline_export_const_and_legacy_export() {
+        let src = "\
+export const PI = 3.14\n\
+export const PI_TYPED: float = 3.14\n\
+const SOLAR_MASS = 4.0 * PI * PI\n\
+export PI, Foo\n";
+        let program = parse_ok(src);
+        assert_eq!(program.decls.len(), 4);
+
+        match &program.decls[0] {
+            TopLevelDecl::VarDecl(v) => {
+                assert!(v.is_exported);
+                assert_eq!(v.prefix, VarPrefix::Const);
+                assert_eq!(v.name.node, "PI");
+                assert!(v.type_ann.is_none());
+                assert_eq!(sexpr(v.init.as_ref().unwrap()), "3.14");
+                assert_eq!(v.span.start, 0);
+                assert_eq!(
+                    &src[v.span.start as usize..v.span.end as usize],
+                    "export const PI = 3.14"
+                );
+            }
+            other => panic!("expected exported const VarDecl, got {:?}", other),
+        }
+
+        match &program.decls[1] {
+            TopLevelDecl::VarDecl(v) => {
+                assert!(v.is_exported);
+                assert_eq!(v.prefix, VarPrefix::Const);
+                assert_eq!(v.name.node, "PI_TYPED");
+                assert_eq!(format_type_ref(v.type_ann.as_ref().unwrap()), "float");
+                assert_eq!(sexpr(v.init.as_ref().unwrap()), "3.14");
+            }
+            other => panic!("expected typed exported const VarDecl, got {:?}", other),
+        }
+
+        match &program.decls[2] {
+            TopLevelDecl::VarDecl(v) => {
+                assert!(!v.is_exported);
+                assert_eq!(v.prefix, VarPrefix::Const);
+                assert_eq!(v.name.node, "SOLAR_MASS");
+                assert_eq!(sexpr(v.init.as_ref().unwrap()), "(* (* 4.0 PI) PI)");
+            }
+            other => panic!("expected non-exported const VarDecl, got {:?}", other),
+        }
+
+        match &program.decls[3] {
+            TopLevelDecl::Export(exp) => {
+                let names: Vec<&str> = exp.names.iter().map(|n| n.node.as_str()).collect();
+                assert_eq!(names, vec!["PI", "Foo"]);
+            }
+            other => panic!("expected legacy ExportDecl, got {:?}", other),
+        }
+
+        for non_const_export in [
+            "export let x = 1",
+            "export global g = 1",
+            "export local l = 1",
+        ] {
+            let (prog, diag) = parse(non_const_export);
+            assert!(
+                diag.has_errors(),
+                "expected `{}` to be rejected",
+                non_const_export
+            );
+            assert!(
+                diag.diagnostics.iter().any(|d| d
+                    .message
+                    .contains("only 'const' variable declarations may be exported inline; use 'export const ...'")
+                    && d.span.end > d.span.start),
+                "unexpected diagnostics for `{}`: {:?}",
+                non_const_export,
+                diag.diagnostics
+            );
+            assert_eq!(prog.decls.len(), 1);
+            match &prog.decls[0] {
+                TopLevelDecl::VarDecl(v) => assert!(!v.is_exported),
+                other => panic!("expected recovered VarDecl, got {:?}", other),
+            }
+        }
+
+        for block_export in [
+            "fn f() { export const PI = 3.14 }",
+            "{ export const INNER: int = 1 }",
+        ] {
+            let (_, diag) = parse(block_export);
+            assert!(
+                diag.has_errors(),
+                "expected block-level `{}` to be rejected",
+                block_export
+            );
+            assert!(
+                diag.diagnostics.iter().any(|d| d
+                    .message
+                    .contains("'export' declarations are only allowed at module top level")
+                    && d.span.end > d.span.start),
+                "unexpected diagnostics for `{}`: {:?}",
+                block_export,
+                diag.diagnostics
             );
         }
     }

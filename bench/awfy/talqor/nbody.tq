@@ -1,6 +1,10 @@
 // Official AWFY Talqor NBody benchmark (inner_iterations = 100000).
 from math import sqrt, abs
 
+const PI = 3.141592653589793
+const SOLAR_MASS = 4.0 * PI * PI
+const DAYS_PER_YEAR = 365.24
+
 class Body {
     x: float
     y: float
@@ -11,23 +15,19 @@ class Body {
     mass: float
 
     fn _init(x: float, y: float, z: float, vx: float, vy: float, vz: float, mass: float) {
-        let pi = 3.141592653589793
-        let solar_mass = 4.0 * pi * pi
         self.x = x
         self.y = y
         self.z = z
-        self.vx = vx * 365.24
-        self.vy = vy * 365.24
-        self.vz = vz * 365.24
-        self.mass = mass * solar_mass
+        self.vx = vx * DAYS_PER_YEAR
+        self.vy = vy * DAYS_PER_YEAR
+        self.vz = vz * DAYS_PER_YEAR
+        self.mass = mass * SOLAR_MASS
     }
 
     fn offset_momentum(px: float, py: float, pz: float) {
-        let pi = 3.141592653589793
-        let solar_mass = 4.0 * pi * pi
-        self.vx = -(px / solar_mass)
-        self.vy = -(py / solar_mass)
-        self.vz = -(pz / solar_mass)
+        self.vx = -(px / SOLAR_MASS)
+        self.vy = -(py / SOLAR_MASS)
+        self.vz = -(pz / SOLAR_MASS)
     }
 }
 

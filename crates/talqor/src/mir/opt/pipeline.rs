@@ -855,6 +855,9 @@ fn is_allocation_heavy_runtime_call(func: &str) -> bool {
             | "talqor_str_lower"
             | "talqor_str_trim"
             | "talqor_str_replace"
+            | "talqor_str_byte_slice"
+            | "talqor_str_byte_slice_checked"
+            | "talqor_str_char_at"
             | "talqor_str_split"
             | "talqor_json_loads_object"
             | "talqor_json_loads_array"
@@ -1329,5 +1332,238 @@ mod tests {
                 Some(BackendFastPathShape::GuardedLoad)
             );
         }
+    }
+
+    #[test]
+    fn diagnostics_classify_string_byte_primitives_and_module_const_calls() {
+        let module = MirModule {
+            externs: vec![],
+            type_layouts: Default::default(),
+            functions: vec![MirFunction {
+                name: "byte_and_const_ops".to_string(),
+                sig: MirFuncSig {
+                    params: vec![TyKind::String],
+                    return_ty: TyKind::Int64,
+                },
+                locals: vec![
+                    MirLocal {
+                        id: 0,
+                        name: "src".to_string(),
+                        ty: TyKind::String,
+                    },
+                    MirLocal {
+                        id: 1,
+                        name: "sliced".to_string(),
+                        ty: TyKind::String,
+                    },
+                    MirLocal {
+                        id: 2,
+                        name: "ch".to_string(),
+                        ty: TyKind::String,
+                    },
+                    MirLocal {
+                        id: 3,
+                        name: "sink".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                ],
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![
+                        MirStmt::Assign(
+                            3,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_str_byte_len".to_string(),
+                                args: vec![MirOperand::Local(0)],
+                                arg_types: vec![TyKind::String],
+                                ret_ty: TyKind::Int64,
+                            },
+                        ),
+                        MirStmt::Assign(
+                            3,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_str_byte_at".to_string(),
+                                args: vec![MirOperand::Local(0), MirOperand::ConstInt(0)],
+                                arg_types: vec![TyKind::String, TyKind::Int64],
+                                ret_ty: TyKind::Int64,
+                            },
+                        ),
+                        MirStmt::Assign(
+                            1,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_str_byte_slice".to_string(),
+                                args: vec![
+                                    MirOperand::Local(0),
+                                    MirOperand::ConstInt(0),
+                                    MirOperand::ConstInt(1),
+                                ],
+                                arg_types: vec![TyKind::String, TyKind::Int64, TyKind::Int64],
+                                ret_ty: TyKind::String,
+                            },
+                        ),
+                        MirStmt::Assign(
+                            2,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_str_char_at".to_string(),
+                                args: vec![MirOperand::Local(0), MirOperand::ConstInt(0)],
+                                arg_types: vec![TyKind::String, TyKind::Int64],
+                                ret_ty: TyKind::String,
+                            },
+                        ),
+                        MirStmt::Assign(
+                            3,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_module_const_set".to_string(),
+                                args: vec![
+                                    MirOperand::ConstInt(0),
+                                    MirOperand::ConstInt(crate::runtime::TAG_STRING),
+                                    MirOperand::Local(1),
+                                ],
+                                arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::String],
+                                ret_ty: TyKind::Void,
+                            },
+                        ),
+                        MirStmt::Assign(
+                            3,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_module_const_get_tag".to_string(),
+                                args: vec![MirOperand::ConstInt(0)],
+                                arg_types: vec![TyKind::Int64],
+                                ret_ty: TyKind::Int64,
+                            },
+                        ),
+                        MirStmt::Assign(
+                            3,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_module_const_get".to_string(),
+                                args: vec![MirOperand::ConstInt(0)],
+                                arg_types: vec![TyKind::Int64],
+                                ret_ty: TyKind::Int64,
+                            },
+                        ),
+                    ],
+                    terminator: Some(MirTerminator::Return(MirOperand::Local(3))),
+                }],
+                is_closure_body: false,
+                is_async_resume: false,
+                moved_locals: HashSet::new(),
+            }],
+        };
+
+        let diag = collect_diagnostics(&module);
+        let stats = &diag.functions[0];
+        assert_eq!(stats.runtime_calls, 7);
+        // Only `talqor_str_byte_slice` and `talqor_str_char_at` count as allocation runtime calls;
+        // `talqor_str_byte_len` and `talqor_str_byte_at` are zero-allocation O(1) primitives.
+        assert_eq!(stats.allocation_runtime_calls, 2);
+        assert_eq!(stats.runtime_calls_by_effect.get("read_only"), Some(&2));
+        assert_eq!(stats.runtime_calls_by_effect.get("may_raise"), Some(&3));
+        assert_eq!(stats.runtime_calls_by_effect.get("impure"), Some(&2));
+        assert_eq!(stats.shape_strings, 3);
+        assert_eq!(stats.escape_non_escaping, 2);
+        assert_eq!(stats.escape_stored_to_container, 1);
+    }
+
+    #[test]
+    fn diagnostics_classify_checked_byte_slice_and_any_tag_channel_calls() {
+        let module = MirModule {
+            externs: vec![],
+            type_layouts: Default::default(),
+            functions: vec![MirFunction {
+                name: "checked_slice_and_any_tags".to_string(),
+                sig: MirFuncSig {
+                    params: vec![TyKind::String],
+                    return_ty: TyKind::String,
+                },
+                locals: vec![
+                    MirLocal {
+                        id: 0,
+                        name: "src".to_string(),
+                        ty: TyKind::String,
+                    },
+                    MirLocal {
+                        id: 1,
+                        name: "sliced".to_string(),
+                        ty: TyKind::String,
+                    },
+                    MirLocal {
+                        id: 2,
+                        name: "tag".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                ],
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![
+                        MirStmt::Assign(
+                            2,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_take_any_arg_tag".to_string(),
+                                args: vec![MirOperand::ConstInt(0)],
+                                arg_types: vec![TyKind::Int64],
+                                ret_ty: TyKind::Int64,
+                            },
+                        ),
+                        MirStmt::Assign(
+                            1,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_str_byte_slice_checked".to_string(),
+                                args: vec![
+                                    MirOperand::Local(0),
+                                    MirOperand::ConstInt(0),
+                                    MirOperand::ConstInt(1),
+                                ],
+                                arg_types: vec![TyKind::String, TyKind::Int64, TyKind::Int64],
+                                ret_ty: TyKind::String,
+                            },
+                        ),
+                        MirStmt::Assign(
+                            2,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_set_any_arg_tag".to_string(),
+                                args: vec![
+                                    MirOperand::ConstInt(0),
+                                    MirOperand::ConstInt(crate::runtime::TAG_STRING),
+                                ],
+                                arg_types: vec![TyKind::Int64, TyKind::Int64],
+                                ret_ty: TyKind::Void,
+                            },
+                        ),
+                        MirStmt::Assign(
+                            2,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_set_any_ret_tag".to_string(),
+                                args: vec![MirOperand::ConstInt(crate::runtime::TAG_STRING)],
+                                arg_types: vec![TyKind::Int64],
+                                ret_ty: TyKind::Void,
+                            },
+                        ),
+                        MirStmt::Assign(
+                            2,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_take_any_ret_tag".to_string(),
+                                args: vec![],
+                                arg_types: vec![],
+                                ret_ty: TyKind::Int64,
+                            },
+                        ),
+                    ],
+                    terminator: Some(MirTerminator::Return(MirOperand::Local(1))),
+                }],
+                is_closure_body: false,
+                is_async_resume: false,
+                moved_locals: HashSet::new(),
+            }],
+        };
+
+        let diag = collect_diagnostics(&module);
+        let stats = &diag.functions[0];
+        assert_eq!(stats.runtime_calls, 5);
+        assert_eq!(stats.allocation_runtime_calls, 1);
+        assert_eq!(stats.runtime_calls_by_effect.get("may_raise"), Some(&1));
+        assert_eq!(stats.runtime_calls_by_effect.get("impure"), Some(&4));
+        assert_eq!(stats.shape_strings, 2);
+        assert_eq!(stats.escape_non_escaping, 1);
+        assert_eq!(stats.escape_returned, 1);
     }
 }

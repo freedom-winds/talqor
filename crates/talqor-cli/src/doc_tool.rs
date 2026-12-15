@@ -126,7 +126,10 @@ fn render_module_doc(path: &Path, program: &ast::Program) -> String {
                 }
             }
             ast::TopLevelDecl::VarDecl(var_decl) => {
-                globals.push(pretty::var_decl_signature(var_decl))
+                if var_decl.is_exported && !exports.contains(&var_decl.name.node) {
+                    exports.push(var_decl.name.node.clone());
+                }
+                globals.push(pretty::var_decl_signature(var_decl));
             }
             ast::TopLevelDecl::Function(function) => {
                 functions.push(pretty::function_signature(function))
@@ -506,5 +509,34 @@ def structure LegacyPoint {
         assert!(!markdown.contains("## Functions"));
         assert!(!markdown.contains("## Externs"));
         assert!(!markdown.contains("## Enums"));
+    }
+
+    #[test]
+    fn documents_inline_export_const_alongside_explicit_exports() {
+        let source = "\
+export const PI = 3.14
+export const TAU: float = 2.0 * PI
+const SOLAR_MASS = 4.0 * PI * PI
+export SOLAR_MASS, PI
+";
+        let (program, diag) = parser::parse(source);
+        assert!(
+            !diag.has_errors(),
+            "unexpected parse errors: {}",
+            diag.format(source, "<export-const-doc>")
+        );
+
+        let markdown = render_module_doc(Path::new("constants.tq"), &program);
+        assert!(markdown.contains(
+            "## Exports\n\n- `PI`\n- `TAU`\n- `SOLAR_MASS`\n"
+        ));
+        assert_eq!(
+            markdown.matches("- `PI`\n").count(),
+            1,
+            "inline exported const and explicit export should be deduplicated"
+        );
+        assert!(markdown.contains(
+            "## Globals\n\n- `export const PI = 3.14`\n- `export const TAU: float = 2.0 * PI`\n- `const SOLAR_MASS = 4.0 * PI * PI`\n"
+        ));
     }
 }

@@ -7,7 +7,7 @@ The goals are:
 
 1. the grammar can be parsed unambiguously by a hand-written Lexer / Parser;
 2. the grammar is consistent with the object model, static HIR type system, runtime, and MIR design;
-3. all grammar and calling rules frozen in v1.0–v1.7 remain **100% backward compatible** alongside the progressive short syntax introduced in v1.8 (ADR 0012).
+3. all grammar and calling rules frozen in v1.0–v1.7 remain **100% backward compatible** alongside the progressive short syntax and performance primitives introduced in v1.8 (ADR 0012 and ADR 0013).
 
 This document describes only **language-level grammar and visible semantics**. It does not discuss compiler implementation details.
 
@@ -436,6 +436,7 @@ StmtEnd        = ";" | <Newline> | <Lookahead "}"> | <EOF> ;
 
 TopLevelDecl   = ImportDecl
                | ExportDecl
+               | ExportConstDecl
                | VarDeclStmt
                | FunctionDecl
                | IteratorDecl
@@ -464,8 +465,9 @@ ImportMode     = "strict" | "loose" ;
 
 ImportList     = Identifier, { ",", Identifier } | "*" ;
 
-ExportDecl     = "export", ExportItem, { ",", ExportItem }, StmtEnd ;
-ExportItem     = Identifier ;
+ExportDecl      = "export", ExportItem, { ",", ExportItem }, StmtEnd ;
+ExportItem      = Identifier ;
+ExportConstDecl = "export", "const", Identifier, [ ":", TypeRef ], "=", Expr, StmtEnd ;
 
 ModulePath     = Identifier, { ".", Identifier } ;
 ```
@@ -656,7 +658,9 @@ let legacy_b: Character.string = "hello";
 ```talqor
 let x: int = 1
 let inferred = 42
-const PI: float = 3.1415926
+const PI: float = 3.141592653589793
+const SOLAR_MASS = 4.0 * PI * PI
+export const DAYS_PER_YEAR: float = 365.24
 global counter = 0
 local temp: float = 1.25
 ```
@@ -664,12 +668,13 @@ local temp: float = 1.25
 ## 7.2 Rules
 
 1. `let`: mutable local or current-scope variable;
-2. `const`: current-scope constant, which must be initialized at declaration time;
-3. `global`: module-level global variable, allowed only at the top level;
-4. `local`: explicit current local variable declaration, allowed only inside functions / methods / blocks;
-5. if the type of a variable is omitted, it is inferred by the compiler;
-6. once the value of `const` is bound, it cannot be reassigned;
-7. top-level `let` is equivalent to `global`; `global` is retained only to emphasize the semantics.
+2. `const`: immutable constant binding in the current lexical or module top-level scope, which must be initialized at declaration time (`const NAME [: TypeRef] = Expr`);
+3. top-level `const` bindings have module-wide lexical visibility across all functions, methods, generators, closures, and subsequent top-level initializer expressions in the declaring module, and may be exported either inline via `export const NAME [: TypeRef] = Expr` or via a standalone `export NAME` declaration;
+4. `global`: module-level mutable global variable, allowed only at the top level;
+5. `local`: explicit current local variable declaration, allowed only inside functions / methods / blocks;
+6. if `: TypeRef` is omitted, the variable or constant's static type is inferred from its initializer by the compiler;
+7. once a `const` binding is initialized, any direct assignment (`NAME = ...`) or compound assignment (`NAME += ...`) to it—either in the declaring module or in an importing module—is a compile-time error;
+8. top-level `let` is equivalent to `global`; `global` is retained only to emphasize mutable module-global semantics, and mutable variable declarations (`let`, `global`, `local`) as well as block-local `const` declarations may not be prefixed with `export`.
 
 ---
 
@@ -678,28 +683,33 @@ local temp: float = 1.25
 ## 8.1 Syntax
 
 ```talqor
-import math;
-import math as m;
+import math
+import math as m
 
-from math strict import sin, cos;
-from net.http loose import Client as HttpClient;
+from math strict import sin, cos
+from net.http loose import Client as HttpClient
 
-export foo, Bar, baz;
+export const PI = 3.141592653589793
+export const DAYS_PER_YEAR: float = 365.24
+const SOLAR_MASS = 4.0 * PI * PI
+
+export foo, Bar, SOLAR_MASS
 ```
 
 ## 8.2 Rules
 
 1. modules have independent global scopes;
-2. a module is initialized once upon first import;
-3. `export` only elevates the specified top-level symbols to importable visibility;
-4. `strict import`:
+2. a module is initialized once upon first import, evaluating top-level `const` and global initializers in source order before exported symbols are observed by importers;
+3. `export` elevates top-level symbols to importable visibility either via a standalone export list (`export foo, Bar, SOLAR_MASS`) or inline on a top-level constant declaration (`export const NAME [: TypeRef] = Expr`); inline `export` is disallowed on `let`, `global`, and `local` declarations and inside block scopes;
+4. exported top-level `const` bindings may be imported across modules via `from mod import CONST_NAME` (including `strict` / `loose` and `*`) or read as qualified `mod.CONST_NAME` after `import mod [as alias]`, preserving their static type and compile-time immutability;
+5. `strict import`:
    - names imported into the current module are treated as read-only bindings;
    - rebinding those imported names in the current module is not allowed;
-5. `loose import`:
+6. `loose import`:
    - the imported names themselves still may not be redeclared and shadowed in the current module;
    - however, if the imported object itself is mutable, its internal state may be modified through its public interface;
-6. in v1, **there is no semantic notion of “directly sharing same-named global variables across modules”**;
-7. circular module imports are allowed in v1, but access to unfinished initialization within the cycle raises an error.
+7. in v1, **there is no semantic notion of “directly sharing same-named global variables across modules”**;
+8. circular module imports are allowed in v1, but access to unfinished initialization within the cycle raises an error.
 
 ---
 
@@ -1170,7 +1180,7 @@ Rules:
 1. indices start at `0`;
 2. negative indices are allowed;
 3. a slice may contain at most three parts: `start:end:step`;
-4. semantically, `dataset[...]` is equivalent to calling the built-in indexing protocol of the corresponding type;
+4. semantically, `dataset[...]` is equivalent to calling the built-in indexing protocol of the corresponding type; for `str` (`Character.string`), `s[i]` and `s[start:end]` index UTF-8 byte offsets and enforce UTF-8 code-point boundaries (alongside O(1) byte primitives `str_byte_len` / `byte_len`, `str_byte_at` / `byte_at`, and `str_slice` / `byte_slice`; see `docs/spec/semantics.md` §15);
 5. using `[]` on a non-indexable object is a compile-time error.
 
 ---
@@ -1257,7 +1267,7 @@ let v: vec = vector[1.0, 2.0, 3.0]
 3. `self` does not participate in ordinary shadowing rules;
 4. anonymous functions, class methods, and structure methods all follow lexical scope;
 5. a `@private` name is not resolvable outside its visibility domain;
-6. forward references where a top-level symbol is referenced before its definition are allowed for functions, classes, structures, and enumerations, not for variables.
+6. forward references where a top-level symbol is referenced before its definition are allowed for functions, classes, structures, and enumerations; functions and methods anywhere in a module may reference top-level `const` bindings of that module, while top-level constant and variable initializers evaluate in top-to-bottom declaration order.
 
 ---
 

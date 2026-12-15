@@ -544,4 +544,79 @@ def structure LegacyPair {
             assert!(sym.selection_span.end <= sym.span.end);
         }
     }
+
+    #[test]
+    fn collects_export_const_declarations_with_full_spans_and_selection_spans() {
+        let source = "\
+struct Vec2 {
+    x: float
+    y: float
+}
+
+export const PI: float = 3.14
+export const ORIGIN = Vec2 { x: 1.0, y: 2.0 }
+";
+        let (program, diag) = parser::parse(source);
+        assert!(
+            !diag.has_errors(),
+            "unexpected parse errors: {}",
+            diag.format(source, "<test>")
+        );
+
+        let symbols = collect_document_symbols(&program);
+        assert_valid_symbol_spans(source, &symbols);
+
+        let pi_sym = symbols
+            .iter()
+            .find(|s| s.name == "PI")
+            .expect("expected PI symbol");
+        assert_eq!(pi_sym.kind, SymbolKind::Variable);
+        assert!(
+            pi_sym.detail.starts_with("export const "),
+            "expected detail starting with 'export const ', got '{}'",
+            pi_sym.detail
+        );
+        assert!(
+            pi_sym.detail.contains("PI: float = 3.14"),
+            "expected PI signature in detail, got '{}'",
+            pi_sym.detail
+        );
+        assert_eq!(
+            &source[pi_sym.span.start as usize..pi_sym.span.end as usize],
+            "export const PI: float = 3.14"
+        );
+        assert_eq!(
+            &source[pi_sym.selection_span.start as usize..pi_sym.selection_span.end as usize],
+            "PI"
+        );
+        assert!(pi_sym.span.start < pi_sym.selection_span.start);
+        assert!(pi_sym.selection_span.end < pi_sym.span.end);
+
+        let origin_sym = symbols
+            .iter()
+            .find(|s| s.name == "ORIGIN")
+            .expect("expected ORIGIN symbol");
+        assert_eq!(origin_sym.kind, SymbolKind::Variable);
+        assert!(
+            origin_sym.detail.starts_with("export const "),
+            "expected detail starting with 'export const ', got '{}'",
+            origin_sym.detail
+        );
+        assert!(
+            origin_sym.detail.contains("ORIGIN"),
+            "expected ORIGIN in detail, got '{}'",
+            origin_sym.detail
+        );
+        assert_eq!(
+            &source[origin_sym.span.start as usize..origin_sym.span.end as usize],
+            "export const ORIGIN = Vec2 { x: 1.0, y: 2.0 }"
+        );
+        assert_eq!(
+            &source[origin_sym.selection_span.start as usize
+                ..origin_sym.selection_span.end as usize],
+            "ORIGIN"
+        );
+        assert!(origin_sym.span.start < origin_sym.selection_span.start);
+        assert!(origin_sym.selection_span.end < origin_sym.span.end);
+    }
 }

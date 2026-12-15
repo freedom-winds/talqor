@@ -428,6 +428,19 @@ impl<M: Module> CraneliftCompiler<M> {
             ("talqor_str_lit_immortal", &[I64, I64], Some(I64)),
             ("talqor_str_eq", &[I64, I64], Some(I64)),
             ("talqor_str_len", &[I64], Some(I64)),
+            // --- Milestone 2C module constants & string byte/char operations (ADR 0013 §4.1–§4.3) ---
+            ("talqor_module_const_set", &[I64, I64, I64], None),
+            ("talqor_module_const_get", &[I64], Some(I64)),
+            ("talqor_module_const_get_tag", &[I64], Some(I64)),
+            ("talqor_str_byte_len", &[I64], Some(I64)),
+            ("talqor_str_byte_at", &[I64, I64], Some(I64)),
+            ("talqor_str_byte_slice", &[I64, I64, I64], Some(I64)),
+            ("talqor_str_byte_slice_checked", &[I64, I64, I64], Some(I64)),
+            ("talqor_str_char_at", &[I64, I64], Some(I64)),
+            ("talqor_set_any_arg_tag", &[I64, I64], None),
+            ("talqor_take_any_arg_tag", &[I64], Some(I64)),
+            ("talqor_set_any_ret_tag", &[I64], None),
+            ("talqor_take_any_ret_tag", &[], Some(I64)),
             // --- Math / builtins ---
             ("talqor_pow_int", &[I64, I64], Some(I64)),
             ("talqor_int_decimal_len", &[I64], Some(I64)),
@@ -848,7 +861,9 @@ impl<M: Module> CraneliftCompiler<M> {
                             &func.locals,
                             &self.module,
                         );
-                        builder.def_var(variables[*dst as usize], val);
+                        let slot_ty = ty_to_cl(&func.locals[*dst as usize].ty);
+                        let coerced = coerce_cl(&mut builder, val, slot_ty);
+                        builder.def_var(variables[*dst as usize], coerced);
                     }
                 }
                 stmt_idx += 1;
@@ -858,7 +873,17 @@ impl<M: Module> CraneliftCompiler<M> {
             if let Some(ref term) = mir_block.terminator {
                 match term {
                     MirTerminator::Return(op) => {
-                        let val = load_operand(&mut builder, op, &variables, &func.locals);
+                        let val = if func.sig.return_ty == TyKind::Void {
+                            load_operand(&mut builder, op, &variables, &func.locals)
+                        } else {
+                            load_operand_as(
+                                &mut builder,
+                                op,
+                                &variables,
+                                &func.locals,
+                                ty_to_cl(&func.sig.return_ty),
+                            )
+                        };
                         // ARC: release pointer-type locals before return (skip main, params, return value)
                         if func.name != "__talqor_main" {
                             let ret_local = if let MirOperand::Local(id) = op {
@@ -879,7 +904,11 @@ impl<M: Module> CraneliftCompiler<M> {
                                 &stack_slots,
                             );
                         }
-                        builder.ins().return_(&[val]);
+                        if func.sig.return_ty == TyKind::Void {
+                            builder.ins().return_(&[]);
+                        } else {
+                            builder.ins().return_(&[val]);
+                        }
                     }
                     MirTerminator::ReturnVoid => {
                         // ARC: release pointer-type locals before return (skip main, params)
@@ -1512,6 +1541,56 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
     );
     jit_builder.symbol("talqor_str_eq", runtime::talqor_str_eq as *const u8);
     jit_builder.symbol("talqor_str_len", runtime::talqor_str_len as *const u8);
+
+    // Milestone 2C module constants & string byte/char operations (ADR 0013 §4.1–§4.3)
+    jit_builder.symbol(
+        "talqor_module_const_set",
+        runtime::talqor_module_const_set as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_module_const_get",
+        runtime::talqor_module_const_get as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_module_const_get_tag",
+        runtime::talqor_module_const_get_tag as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_str_byte_len",
+        runtime::talqor_str_byte_len as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_str_byte_at",
+        runtime::talqor_str_byte_at as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_str_byte_slice",
+        runtime::talqor_str_byte_slice as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_str_byte_slice_checked",
+        runtime::talqor_str_byte_slice_checked as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_str_char_at",
+        runtime::talqor_str_char_at as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_set_any_arg_tag",
+        runtime::talqor_set_any_arg_tag as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_take_any_arg_tag",
+        runtime::talqor_take_any_arg_tag as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_set_any_ret_tag",
+        runtime::talqor_set_any_ret_tag as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_take_any_ret_tag",
+        runtime::talqor_take_any_ret_tag as *const u8,
+    );
 
     // Math / builtins
     jit_builder.symbol("talqor_pow_int", runtime::talqor_pow_int as *const u8);
@@ -2211,16 +2290,8 @@ fn load_operand(
     }
 }
 
-/// Load an operand, but coerce to a specific Cranelift type if needed.
-/// For RuntimeCall emission where arg_types dictate the expected type.
-fn load_operand_as(
-    builder: &mut FunctionBuilder,
-    op: &MirOperand,
-    vars: &[Variable],
-    locals: &[MirLocal],
-    expected: Type,
-) -> Value {
-    let val = load_operand(builder, op, vars, locals);
+/// Reinterpret-cast a Cranelift value between 64-bit `I64` and `F64` representations when needed.
+fn coerce_cl(builder: &mut FunctionBuilder, val: Value, expected: Type) -> Value {
     let actual = builder.func.dfg.value_type(val);
     if actual == expected {
         val
@@ -2231,6 +2302,19 @@ fn load_operand_as(
     } else {
         val
     }
+}
+
+/// Load an operand, but coerce to a specific Cranelift type if needed.
+/// For RuntimeCall emission where arg_types dictate the expected type.
+fn load_operand_as(
+    builder: &mut FunctionBuilder,
+    op: &MirOperand,
+    vars: &[Variable],
+    locals: &[MirLocal],
+    expected: Type,
+) -> Value {
+    let val = load_operand(builder, op, vars, locals);
+    coerce_cl(builder, val, expected)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4362,9 +4446,22 @@ fn emit_rvalue<M: Module>(
             let func_ref = func_refs
                 .get(func)
                 .unwrap_or_else(|| panic!("undefined function in codegen: {}", func));
+            let sig_ref = builder.func.dfg.ext_funcs[*func_ref].signature;
+            let expected_param_tys: Vec<Type> = builder.func.dfg.signatures[sig_ref]
+                .params
+                .iter()
+                .map(|p| p.value_type)
+                .collect();
             let arg_vals: Vec<Value> = args
                 .iter()
-                .map(|a| load_operand(builder, a, vars, locals))
+                .enumerate()
+                .map(|(idx, a)| {
+                    if let Some(&expected_cl) = expected_param_tys.get(idx) {
+                        load_operand_as(builder, a, vars, locals, expected_cl)
+                    } else {
+                        load_operand(builder, a, vars, locals)
+                    }
+                })
                 .collect();
             let inst = builder.ins().call(*func_ref, &arg_vals);
             if *ret_ty == TyKind::Void {
@@ -4401,12 +4498,22 @@ fn emit_rvalue<M: Module>(
                 .get(func.as_str())
                 .unwrap_or_else(|| panic!("undefined runtime function in codegen: {}", func));
 
-            // Load args with correct types based on arg_types
+            // Coerce args to the declared ABI signature types (falling back to arg_types)
+            let sig_ref = builder.func.dfg.ext_funcs[*func_ref].signature;
+            let expected_param_tys: Vec<Type> = builder.func.dfg.signatures[sig_ref]
+                .params
+                .iter()
+                .map(|p| p.value_type)
+                .collect();
             let arg_vals: Vec<Value> = args
                 .iter()
-                .zip(arg_types.iter())
-                .map(|(a, ty)| {
-                    let expected_cl = ty_to_cl(ty);
+                .enumerate()
+                .map(|(idx, a)| {
+                    let expected_cl = expected_param_tys
+                        .get(idx)
+                        .copied()
+                        .or_else(|| arg_types.get(idx).map(ty_to_cl))
+                        .unwrap_or(I64);
                     load_operand_as(builder, a, vars, locals, expected_cl)
                 })
                 .collect();
@@ -6695,6 +6802,582 @@ fn exercise_all_typed_lists() -> int {
             assert!(ir.contains("!tbaa !"));
 
             let llvm_obj = std::env::temp_dir().join(format!("talqor-m2b-e2e-{nonce}-llvm.o"));
+            LlvmCompiler::compile_to_object(&mir, &llvm_obj, &crate::LlvmCodegenOptions::default())
+                .unwrap();
+            assert!(std::fs::metadata(&llvm_obj).unwrap().len() > 0);
+            let _ = std::fs::remove_file(&llvm_obj);
+        }
+    }
+
+    #[test]
+    fn cranelift_declares_milestone_2c_runtime_symbols_with_exact_abi_signatures() {
+        let expected: &[(&str, &[Type], &[Type])] = &[
+            ("talqor_module_const_set", &[I64, I64, I64], &[]),
+            ("talqor_module_const_get", &[I64], &[I64]),
+            ("talqor_module_const_get_tag", &[I64], &[I64]),
+            ("talqor_str_byte_len", &[I64], &[I64]),
+            ("talqor_str_byte_at", &[I64, I64], &[I64]),
+            ("talqor_str_byte_slice", &[I64, I64, I64], &[I64]),
+            ("talqor_str_byte_slice_checked", &[I64, I64, I64], &[I64]),
+            ("talqor_str_char_at", &[I64, I64], &[I64]),
+            ("talqor_set_any_arg_tag", &[I64, I64], &[]),
+            ("talqor_take_any_arg_tag", &[I64], &[I64]),
+            ("talqor_set_any_ret_tag", &[I64], &[]),
+            ("talqor_take_any_ret_tag", &[], &[I64]),
+        ];
+
+        let mut aot = AotCompiler::new().unwrap();
+        aot.inner.declare_runtime_functions().unwrap();
+        let mut aot_ctx = aot.inner.module.make_context();
+        for &(name, exp_params, exp_rets) in expected {
+            let fid = *aot
+                .inner
+                .runtime_funcs
+                .get(name)
+                .unwrap_or_else(|| panic!("missing Cranelift AOT declaration for {}", name));
+            let fref = aot
+                .inner
+                .module
+                .declare_func_in_func(fid, &mut aot_ctx.func);
+            let sig_ref = aot_ctx.func.dfg.ext_funcs[fref].signature;
+            let sig = &aot_ctx.func.dfg.signatures[sig_ref];
+            let actual_params: Vec<Type> = sig.params.iter().map(|p| p.value_type).collect();
+            let actual_rets: Vec<Type> = sig.returns.iter().map(|r| r.value_type).collect();
+            assert_eq!(
+                actual_params.as_slice(),
+                exp_params,
+                "Cranelift AOT param mismatch for {}",
+                name
+            );
+            assert_eq!(
+                actual_rets.as_slice(),
+                exp_rets,
+                "Cranelift AOT return mismatch for {}",
+                name
+            );
+        }
+
+        let mut jit = JitCompiler::new().unwrap();
+        jit.inner.declare_runtime_functions().unwrap();
+        let mut jit_ctx = jit.inner.module.make_context();
+        for &(name, exp_params, exp_rets) in expected {
+            let fid = *jit
+                .inner
+                .runtime_funcs
+                .get(name)
+                .unwrap_or_else(|| panic!("missing Cranelift JIT declaration for {}", name));
+            let fref = jit
+                .inner
+                .module
+                .declare_func_in_func(fid, &mut jit_ctx.func);
+            let sig_ref = jit_ctx.func.dfg.ext_funcs[fref].signature;
+            let sig = &jit_ctx.func.dfg.signatures[sig_ref];
+            let actual_params: Vec<Type> = sig.params.iter().map(|p| p.value_type).collect();
+            let actual_rets: Vec<Type> = sig.returns.iter().map(|r| r.value_type).collect();
+            assert_eq!(
+                actual_params.as_slice(),
+                exp_params,
+                "Cranelift JIT param mismatch for {}",
+                name
+            );
+            assert_eq!(
+                actual_rets.as_slice(),
+                exp_rets,
+                "Cranelift JIT return mismatch for {}",
+                name
+            );
+        }
+    }
+
+    #[test]
+    fn cranelift_class_and_nullable_class_eq_ne_lower_to_direct_icmp_without_runtime_calls() {
+        let mk_cmp_fn = |name: &str, op: BinaryOp, lhs_ty: TyKind, rhs_ty: TyKind| -> MirFunction {
+            MirFunction {
+                name: name.into(),
+                sig: MirFuncSig {
+                    params: vec![lhs_ty.clone(), rhs_ty.clone()],
+                    return_ty: TyKind::Bool,
+                },
+                locals: vec![
+                    MirLocal {
+                        id: 0,
+                        name: "lhs".into(),
+                        ty: lhs_ty,
+                    },
+                    MirLocal {
+                        id: 1,
+                        name: "rhs".into(),
+                        ty: rhs_ty,
+                    },
+                    MirLocal {
+                        id: 2,
+                        name: "out".into(),
+                        ty: TyKind::Bool,
+                    },
+                ],
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![MirStmt::Assign(
+                        2,
+                        MirRValue::BinaryOp(
+                            op,
+                            MirOperand::Local(0),
+                            MirOperand::Local(1),
+                            TyKind::Bool,
+                        ),
+                    )],
+                    terminator: Some(MirTerminator::Return(MirOperand::Local(2))),
+                }],
+                is_closure_body: false,
+                is_async_resume: false,
+                moved_locals: HashSet::from([0, 1]),
+            }
+        };
+
+        let node_ty = TyKind::Class("Node".into());
+        let nullable_node_ty = TyKind::nullable(node_ty.clone());
+
+        let nullable_eq_null_fn = MirFunction {
+            name: "nullable_eq_const_null".into(),
+            sig: MirFuncSig {
+                params: vec![nullable_node_ty.clone()],
+                return_ty: TyKind::Bool,
+            },
+            locals: vec![
+                MirLocal {
+                    id: 0,
+                    name: "x".into(),
+                    ty: nullable_node_ty.clone(),
+                },
+                MirLocal {
+                    id: 1,
+                    name: "out".into(),
+                    ty: TyKind::Bool,
+                },
+            ],
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![MirStmt::Assign(
+                    1,
+                    MirRValue::BinaryOp(
+                        BinaryOp::Eq,
+                        MirOperand::Local(0),
+                        MirOperand::ConstInt(0),
+                        TyKind::Bool,
+                    ),
+                )],
+                terminator: Some(MirTerminator::Return(MirOperand::Local(1))),
+            }],
+            is_closure_body: false,
+            is_async_resume: false,
+            moved_locals: HashSet::from([0]),
+        };
+
+        let mir = MirModule {
+            externs: vec![],
+            type_layouts: Default::default(),
+            functions: vec![
+                mk_cmp_fn("class_eq", BinaryOp::Eq, node_ty.clone(), node_ty.clone()),
+                mk_cmp_fn("class_ne", BinaryOp::Ne, node_ty.clone(), node_ty.clone()),
+                mk_cmp_fn(
+                    "nullable_class_eq",
+                    BinaryOp::Eq,
+                    nullable_node_ty.clone(),
+                    nullable_node_ty.clone(),
+                ),
+                mk_cmp_fn(
+                    "nullable_class_ne",
+                    BinaryOp::Ne,
+                    nullable_node_ty.clone(),
+                    nullable_node_ty.clone(),
+                ),
+                mk_cmp_fn(
+                    "mixed_class_nullable_eq",
+                    BinaryOp::Eq,
+                    node_ty,
+                    nullable_node_ty,
+                ),
+                nullable_eq_null_fn,
+                MirFunction {
+                    name: "__talqor_main".into(),
+                    sig: MirFuncSig {
+                        params: vec![],
+                        return_ty: TyKind::Void,
+                    },
+                    locals: vec![],
+                    blocks: vec![MirBlock {
+                        id: 0,
+                        stmts: vec![],
+                        terminator: Some(MirTerminator::ReturnVoid),
+                    }],
+                    is_closure_body: false,
+                    is_async_resume: false,
+                    moved_locals: Default::default(),
+                },
+            ],
+        };
+
+        let mut jit = JitCompiler::new().unwrap();
+        jit.compile_and_run(&mir).unwrap();
+        let fn_ptr = |name: &str| -> *const u8 {
+            let fid = jit.inner.compiled_funcs[name];
+            jit.inner.module.get_finalized_function(fid)
+        };
+
+        let class_eq: extern "C" fn(i64, i64) -> i64 =
+            unsafe { std::mem::transmute(fn_ptr("class_eq")) };
+        let class_ne: extern "C" fn(i64, i64) -> i64 =
+            unsafe { std::mem::transmute(fn_ptr("class_ne")) };
+        let nullable_eq: extern "C" fn(i64, i64) -> i64 =
+            unsafe { std::mem::transmute(fn_ptr("nullable_class_eq")) };
+        let nullable_ne: extern "C" fn(i64, i64) -> i64 =
+            unsafe { std::mem::transmute(fn_ptr("nullable_class_ne")) };
+        let mixed_eq: extern "C" fn(i64, i64) -> i64 =
+            unsafe { std::mem::transmute(fn_ptr("mixed_class_nullable_eq")) };
+        let is_null: extern "C" fn(i64) -> i64 =
+            unsafe { std::mem::transmute(fn_ptr("nullable_eq_const_null")) };
+
+        let obj_a = runtime::talqor_obj_new(925, 1);
+        let obj_b = runtime::talqor_obj_new(925, 1);
+        assert_ne!(obj_a, obj_b);
+
+        assert_eq!(class_eq(obj_a, obj_a), 1);
+        assert_eq!(class_eq(obj_a, obj_b), 0);
+        assert_eq!(class_ne(obj_a, obj_a), 0);
+        assert_eq!(class_ne(obj_a, obj_b), 1);
+
+        assert_eq!(nullable_eq(obj_a, obj_a), 1);
+        assert_eq!(nullable_eq(obj_a, obj_b), 0);
+        assert_eq!(nullable_eq(obj_a, 0), 0);
+        assert_eq!(nullable_eq(0, 0), 1);
+
+        assert_eq!(nullable_ne(obj_a, obj_a), 0);
+        assert_eq!(nullable_ne(obj_a, obj_b), 1);
+        assert_eq!(nullable_ne(obj_a, 0), 1);
+        assert_eq!(nullable_ne(0, 0), 0);
+
+        assert_eq!(mixed_eq(obj_a, obj_a), 1);
+        assert_eq!(mixed_eq(obj_a, 0), 0);
+        assert_eq!(is_null(0), 1);
+        assert_eq!(is_null(obj_a), 0);
+
+        runtime::talqor_arc_release(runtime::TAG_OBJECT, obj_a);
+        runtime::talqor_arc_release(runtime::TAG_OBJECT, obj_b);
+
+        let nonce = std::process::id();
+        let clif_obj = std::env::temp_dir().join(format!("talqor-m2c-cmp-{nonce}-clif.o"));
+        AotCompiler::new()
+            .unwrap()
+            .compile_to_object(&mir, &clif_obj)
+            .unwrap();
+        assert!(std::fs::metadata(&clif_obj).unwrap().len() > 0);
+        let _ = std::fs::remove_file(&clif_obj);
+    }
+
+    #[test]
+    fn cranelift_aot_and_jit_compile_milestone_2c_string_and_module_const_calls() {
+        let m2c_fn = MirFunction {
+            name: "exercise_m2c_runtime_surface".into(),
+            sig: MirFuncSig {
+                params: vec![TyKind::String],
+                return_ty: TyKind::Int64,
+            },
+            locals: vec![
+                MirLocal {
+                    id: 0,
+                    name: "s".into(),
+                    ty: TyKind::String,
+                },
+                MirLocal {
+                    id: 1,
+                    name: "tmp_void".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 2,
+                    name: "const_val".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 3,
+                    name: "const_tag".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 4,
+                    name: "blen".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 5,
+                    name: "b0".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 6,
+                    name: "sub".into(),
+                    ty: TyKind::String,
+                },
+                MirLocal {
+                    id: 7,
+                    name: "ch".into(),
+                    ty: TyKind::String,
+                },
+                MirLocal {
+                    id: 8,
+                    name: "ch_blen".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 9,
+                    name: "sum1".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 10,
+                    name: "sum2".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 11,
+                    name: "sum3".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 12,
+                    name: "checked_sub".into(),
+                    ty: TyKind::String,
+                },
+            ],
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![
+                    MirStmt::Assign(
+                        1,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_module_const_set".into(),
+                            args: vec![
+                                MirOperand::ConstInt(0),
+                                MirOperand::ConstInt(runtime::TAG_INT),
+                                MirOperand::ConstInt(100),
+                            ],
+                            arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                            ret_ty: TyKind::Void,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        2,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_module_const_get".into(),
+                            args: vec![MirOperand::ConstInt(0)],
+                            arg_types: vec![TyKind::Int64],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        3,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_module_const_get_tag".into(),
+                            args: vec![MirOperand::ConstInt(0)],
+                            arg_types: vec![TyKind::Int64],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        4,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_str_byte_len".into(),
+                            args: vec![MirOperand::Local(0)],
+                            arg_types: vec![TyKind::String],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        5,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_str_byte_at".into(),
+                            args: vec![MirOperand::Local(0), MirOperand::ConstInt(0)],
+                            arg_types: vec![TyKind::String, TyKind::Int64],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        6,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_str_byte_slice".into(),
+                            args: vec![
+                                MirOperand::Local(0),
+                                MirOperand::ConstInt(0),
+                                MirOperand::Local(4),
+                            ],
+                            arg_types: vec![TyKind::String, TyKind::Int64, TyKind::Int64],
+                            ret_ty: TyKind::String,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        12,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_str_byte_slice_checked".into(),
+                            args: vec![
+                                MirOperand::Local(0),
+                                MirOperand::ConstInt(0),
+                                MirOperand::Local(4),
+                            ],
+                            arg_types: vec![TyKind::String, TyKind::Int64, TyKind::Int64],
+                            ret_ty: TyKind::String,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        7,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_str_char_at".into(),
+                            args: vec![MirOperand::Local(12), MirOperand::ConstInt(0)],
+                            arg_types: vec![TyKind::String, TyKind::Int64],
+                            ret_ty: TyKind::String,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        1,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_set_any_arg_tag".into(),
+                            args: vec![
+                                MirOperand::ConstInt(0),
+                                MirOperand::ConstInt(runtime::TAG_STRING),
+                            ],
+                            arg_types: vec![TyKind::Int64, TyKind::Int64],
+                            ret_ty: TyKind::Void,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        1,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_take_any_arg_tag".into(),
+                            args: vec![MirOperand::ConstInt(0)],
+                            arg_types: vec![TyKind::Int64],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        1,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_set_any_ret_tag".into(),
+                            args: vec![MirOperand::ConstInt(runtime::TAG_INT)],
+                            arg_types: vec![TyKind::Int64],
+                            ret_ty: TyKind::Void,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        1,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_take_any_ret_tag".into(),
+                            args: vec![],
+                            arg_types: vec![],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        8,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_str_byte_len".into(),
+                            args: vec![MirOperand::Local(7)],
+                            arg_types: vec![TyKind::String],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        9,
+                        MirRValue::BinaryOp(
+                            BinaryOp::Add,
+                            MirOperand::Local(2),
+                            MirOperand::Local(3),
+                            TyKind::Int64,
+                        ),
+                    ),
+                    MirStmt::Assign(
+                        10,
+                        MirRValue::BinaryOp(
+                            BinaryOp::Add,
+                            MirOperand::Local(9),
+                            MirOperand::Local(5),
+                            TyKind::Int64,
+                        ),
+                    ),
+                    MirStmt::Assign(
+                        11,
+                        MirRValue::BinaryOp(
+                            BinaryOp::Add,
+                            MirOperand::Local(10),
+                            MirOperand::Local(8),
+                            TyKind::Int64,
+                        ),
+                    ),
+                ],
+                terminator: Some(MirTerminator::Return(MirOperand::Local(11))),
+            }],
+            is_closure_body: false,
+            is_async_resume: false,
+            moved_locals: HashSet::from([0]),
+        };
+
+        let mir = MirModule {
+            externs: vec![],
+            type_layouts: Default::default(),
+            functions: vec![
+                m2c_fn,
+                MirFunction {
+                    name: "__talqor_main".into(),
+                    sig: MirFuncSig {
+                        params: vec![],
+                        return_ty: TyKind::Void,
+                    },
+                    locals: vec![],
+                    blocks: vec![MirBlock {
+                        id: 0,
+                        stmts: vec![],
+                        terminator: Some(MirTerminator::ReturnVoid),
+                    }],
+                    is_closure_body: false,
+                    is_async_resume: false,
+                    moved_locals: Default::default(),
+                },
+            ],
+        };
+
+        // 1. Cranelift JIT symbol resolution & native compilation
+        let mut jit = JitCompiler::new().unwrap();
+        jit.inner.compile_module(&mir).unwrap();
+        jit.inner.module.finalize_definitions().unwrap();
+
+        // 2. Cranelift AOT object emission
+        let nonce = std::process::id();
+        let clif_obj = std::env::temp_dir().join(format!("talqor-m2c-rt-{nonce}-clif.o"));
+        AotCompiler::new()
+            .unwrap()
+            .compile_to_object(&mir, &clif_obj)
+            .unwrap();
+        assert!(std::fs::metadata(&clif_obj).unwrap().len() > 0);
+        let _ = std::fs::remove_file(&clif_obj);
+
+        // 3. LLVM 18 IR verification & AOT object emission
+        #[cfg(feature = "llvm")]
+        {
+            let ctx = inkwell::context::Context::create();
+            let llvm_mod = llvm::lower_module_in_context(&ctx, &mir).unwrap();
+            let ir = llvm_mod.print_to_string().to_string();
+            assert!(ir.contains("call void @talqor_module_const_set("));
+            assert!(ir.contains("call i64 @talqor_module_const_get("));
+            assert!(ir.contains("call i64 @talqor_module_const_get_tag("));
+            assert!(ir.contains("call i64 @talqor_str_byte_len("));
+            assert!(ir.contains("call i64 @talqor_str_byte_at("));
+            assert!(ir.contains("call i64 @talqor_str_byte_slice("));
+            assert!(ir.contains("call i64 @talqor_str_byte_slice_checked("));
+            assert!(ir.contains("call i64 @talqor_str_char_at("));
+            assert!(ir.contains("call void @talqor_set_any_arg_tag("));
+            assert!(ir.contains("call i64 @talqor_take_any_arg_tag("));
+            assert!(ir.contains("call void @talqor_set_any_ret_tag("));
+            assert!(ir.contains("call i64 @talqor_take_any_ret_tag()"));
+
+            let llvm_obj = std::env::temp_dir().join(format!("talqor-m2c-rt-{nonce}-llvm.o"));
             LlvmCompiler::compile_to_object(&mir, &llvm_obj, &crate::LlvmCodegenOptions::default())
                 .unwrap();
             assert!(std::fs::metadata(&llvm_obj).unwrap().len() > 0);

@@ -256,7 +256,10 @@ fn runtime_call_shape(func: &str, _args: &[MirOperand]) -> Option<RuntimeShape> 
         | "talqor_str_upper"
         | "talqor_str_lower"
         | "talqor_str_trim"
-        | "talqor_str_replace" => Some(RuntimeShape::String),
+        | "talqor_str_replace"
+        | "talqor_str_byte_slice"
+        | "talqor_str_byte_slice_checked"
+        | "talqor_str_char_at" => Some(RuntimeShape::String),
         "talqor_intrinsic_string_builder_new"
         | "talqor_intrinsic_string_builder_append_literal"
         | "talqor_intrinsic_string_builder_append_value"
@@ -379,6 +382,9 @@ fn is_shape_barrier_runtime_call(func: &str) -> bool {
         || func.starts_with("talqor_vec_")
         || func.starts_with("talqor_str_")
         || func.starts_with("talqor_iter_")
+        || func.starts_with("talqor_module_const_")
+        || func.starts_with("talqor_set_any_")
+        || func.starts_with("talqor_take_any_")
         || func == "talqor_append"
         || func == "talqor_len"
     {
@@ -803,5 +809,170 @@ mod tests {
                 "talqor_typed_list_push_* must not wipe transient object shape facts"
             );
         }
+    }
+
+    #[test]
+    fn string_byte_slice_and_char_at_produce_string_shape_and_module_consts_preserve_shapes() {
+        let func = MirFunction {
+            name: "str_and_module_const_shapes".to_string(),
+            sig: MirFuncSig {
+                params: vec![],
+                return_ty: TyKind::Void,
+            },
+            locals: vec![
+                MirLocal {
+                    id: 0,
+                    name: "src".to_string(),
+                    ty: TyKind::String,
+                },
+                MirLocal {
+                    id: 1,
+                    name: "sliced".to_string(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 2,
+                    name: "ch".to_string(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 3,
+                    name: "obj".to_string(),
+                    ty: TyKind::Object,
+                },
+                MirLocal {
+                    id: 4,
+                    name: "sink".to_string(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 5,
+                    name: "checked_sliced".to_string(),
+                    ty: TyKind::Int64,
+                },
+            ],
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![
+                    MirStmt::Assign(
+                        1,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_str_byte_slice".to_string(),
+                            args: vec![
+                                MirOperand::Local(0),
+                                MirOperand::ConstInt(0),
+                                MirOperand::ConstInt(1),
+                            ],
+                            arg_types: vec![TyKind::String, TyKind::Int64, TyKind::Int64],
+                            ret_ty: TyKind::String,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        5,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_str_byte_slice_checked".to_string(),
+                            args: vec![
+                                MirOperand::Local(0),
+                                MirOperand::ConstInt(0),
+                                MirOperand::ConstInt(1),
+                            ],
+                            arg_types: vec![TyKind::String, TyKind::Int64, TyKind::Int64],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        2,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_str_char_at".to_string(),
+                            args: vec![MirOperand::Local(0), MirOperand::ConstInt(0)],
+                            arg_types: vec![TyKind::String, TyKind::Int64],
+                            ret_ty: TyKind::String,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        3,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_obj_new".to_string(),
+                            args: vec![MirOperand::ConstInt(0), MirOperand::ConstInt(1)],
+                            arg_types: vec![TyKind::Int64, TyKind::Int64],
+                            ret_ty: TyKind::Object,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        4,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_module_const_set".to_string(),
+                            args: vec![
+                                MirOperand::ConstInt(0),
+                                MirOperand::ConstInt(crate::runtime::TAG_INT),
+                                MirOperand::ConstInt(42),
+                            ],
+                            arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                            ret_ty: TyKind::Void,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        4,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_module_const_get".to_string(),
+                            args: vec![MirOperand::ConstInt(0)],
+                            arg_types: vec![TyKind::Int64],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        4,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_set_any_arg_tag".to_string(),
+                            args: vec![
+                                MirOperand::ConstInt(0),
+                                MirOperand::ConstInt(crate::runtime::TAG_STRING),
+                            ],
+                            arg_types: vec![TyKind::Int64, TyKind::Int64],
+                            ret_ty: TyKind::Void,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        4,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_take_any_arg_tag".to_string(),
+                            args: vec![MirOperand::ConstInt(0)],
+                            arg_types: vec![TyKind::Int64],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        4,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_set_any_ret_tag".to_string(),
+                            args: vec![MirOperand::ConstInt(crate::runtime::TAG_INT)],
+                            arg_types: vec![TyKind::Int64],
+                            ret_ty: TyKind::Void,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        4,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_take_any_ret_tag".to_string(),
+                            args: vec![],
+                            arg_types: vec![],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ),
+                ],
+                terminator: Some(MirTerminator::ReturnVoid),
+            }],
+            is_closure_body: false,
+            is_async_resume: false,
+            moved_locals: HashSet::new(),
+        };
+        let shapes = analyze_shapes(&func);
+        assert_eq!(shapes.local_shapes.get(&1), Some(&RuntimeShape::String));
+        assert_eq!(shapes.local_shapes.get(&5), Some(&RuntimeShape::String));
+        assert_eq!(shapes.local_shapes.get(&2), Some(&RuntimeShape::String));
+        assert_eq!(
+            shapes.local_shapes.get(&3),
+            Some(&RuntimeShape::ShortLivedObject)
+        );
     }
 }

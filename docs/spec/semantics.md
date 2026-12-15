@@ -135,8 +135,13 @@ Therefore, v1 permanently distinguishes reference-type `class` from value-type `
 
 ## 4.5 Equality Semantics (`==` and `!=`)
 
-1. **`class` reference identity**: for nominal `class` types (`C` and nullable `C?`), `a == b` and `a != b` test **pointer reference identity**—whether `a` and `b` address the exact same heap allocation (or are both `none`). Comparing two statically unrelated nominal `class` types is a compile-time error.
-2. **`struct` structural value equality**: for nominal `struct` types (`S` and nullable `S?`), `a == b` and `a != b` test **field-wise structural value equality** recursively across all declared fields in declaration order (`int`, `bool`, and unit `enum` value equality; IEEE-754 `float` equality where `-0.0 == +0.0` is `true` and `NaN == NaN` is `false`; `str` UTF-8 byte-content equality; nested `struct` structural equality; inner `class` field reference identity; and `T?` nullability plus payload equality). Comparing two distinct nominal `struct` types is a compile-time error.
+1. **`class` and `class?` pointer reference identity**:
+   - For nominal `class` types (`C` and nullable `C?`), `a == b` and `a != b` test **pointer reference identity**—`a == b` is `true` if and only if `a` and `b` address the exact same heap allocation (identical ARC object pointer) or are both `none`, and `a != b` is `!(a == b)`.
+   - Comparing a `C` or `C?` value against bare `none` (`a == none`, `none == a`, `a != none`, `none != a`) is statically typed as `bool` (`Const.bool`) and performs a direct null-handle check without dereferencing instance fields.
+   - Two distinct heap allocations of `C` (`let x = Node(1); let y = Node(1)`) compare unequal (`x == y` is `false`, `x != y` is `true`) even when all field values match, whereas an aliased reference (`let z = x`) compares equal (`x == z` is `true`).
+   - Comparing two statically unrelated nominal `class` types (`ClassA == ClassB`), or comparing a `class` against a `struct` or primitive scalar, is a compile-time error with an exact source `Span`.
+2. **`struct` and `struct?` structural value equality**:
+   - By contrast, value-type `struct` instances carry no heap object identity. For nominal `struct` types (`S` and nullable `S?`, including comparisons of `S?` against `none`), `a == b` and `a != b` test **field-wise structural value equality** recursively across all declared fields in declaration order (`int`, `bool`, and unit `enum` value equality; IEEE-754 `float` equality where `-0.0 == +0.0` is `true` and `NaN == NaN` is `false`; `str` UTF-8 byte-content equality; nested `struct` structural equality; inner `class` field pointer-identity equality; and `T?` nullability plus payload equality). Two independently constructed `Vec2(1.0, 2.0) == Vec2(1.0, 2.0)` evaluate to `true`. Comparing two distinct nominal `struct` types is a compile-time error.
 
 ## 4.6 Prohibition of Infinite-Size Recursive Value Structs
 
@@ -209,17 +214,31 @@ Exit paths include:
 
 ---
 
-## 9. Module Initialization
+## 9. Module Initialization and Module-Level `const` Semantics
+
+### 9.1 Once-Only Module Initialization
 
 Frozen rules for v1:
 
-1. a module is initialized upon first import;
-2. initialization occurs at most once;
+1. a module is initialized upon first import (or at program startup for the root module);
+2. initialization occurs at most once, evaluating top-level declarations and initializers in top-to-bottom source order;
 3. if circular imports exist, module states are divided into:
    - not started
    - initializing
    - completed
 4. if an unfinished symbol of a module in the “initializing” state is accessed, a module-initialization error is reported at runtime.
+
+### 9.2 Cross-Function and Cross-Module `const` Semantics (ADR 0013 §4.1)
+
+1. **Cross-function visibility**: A top-level `const NAME [: TypeRef] = expr` binding is visible across every function (`fn` / `def func`), `class` / `struct` method, `iter` generator, closure, and subsequent top-level expression in the declaring module. Local parameters or local variables in an inner scope may lexically shadow a module-level `const` without mutating it.
+2. **Cross-module export and import**: Top-level constants may be exported inline via `export const NAME [: TypeRef] = expr` or via a separate `export NAME` list (100% compatible with v1.0–v1.7). Importing modules may bind exported constants via `from mod import NAME` (including `strict` / `loose` and `*`) or read them via qualified `mod.NAME` after `import mod [as alias]`, preserving the constant's full static HIR type. Inline `export` is illegal on mutable variable declarations (`let`, `global`, `local`) and inside block scopes.
+3. **Compile-time constant folding vs once-evaluated module initialization**:
+   - **Compile-time constant folding**: When a `const` initializer is a pure compile-time constant expression composed of primitive literals (`int`, `float`, `bool`, `str`), unit `enum` discriminants, and pure unary/binary arithmetic, bitwise, boolean, or comparison operators over literals and previously folded `const` bindings (for example, `const PI = 3.141592653589793` and `const SOLAR_MASS = 4.0 * PI * PI`), the compiler folds the expression at compile time and inlines the folded constant directly at use sites across functions and importing modules.
+   - **Once-evaluated module initialization**: When a top-level `const` initializer is not compile-time foldable (for example, `const ORIGIN = Vec3(0.0, 0.0, 0.0)` or a runtime function call), it is evaluated **at most once** during module initialization in source order and stored in an immutable module slot; reading the constant inside hot functions or loops loads the initialized value without re-running the initializer.
+4. **Compile-time `const` mutability semantics**:
+   - **Binding immutability**: Every `const` binding—whether block-local, module-top-level (`const` or `export const`), imported via `from mod import NAME`, or accessed as `mod.NAME`—enforces strict **binding immutability**. Direct assignment (`NAME = v`, `mod.NAME = v`) and compound assignment (`NAME += v`, `mod.NAME += v`, and all other `op=` forms) are compile-time errors rejected during HIR checking with an exact source `Span` diagnostic.
+   - **Value `struct` deep place immutability**: Because `struct` (`def structure`) is a true inline value type (§4.2), `const` bindings of `struct` type are **deeply immutable as places**. Direct or compound field assignment on any place rooted at a `const` `struct` binding (`ORIGIN.x = v`, `ORIGIN.x += v`, `mod.ORIGIN.x = v`, or nested value-`struct` projections) and invoking mutating `struct` methods (non-static methods that assign to `self.<field>` or invoke another mutating method on `self`) on a `const` `struct` place (`ORIGIN.translate(dx, dy)`) are rejected at compile time with an exact source `Span` diagnostic. By contrast, copying a `const` `struct` into a mutable binding (`let p = ORIGIN`) materializes an independent mutable value copy whose fields and mutating methods may be mutated freely without affecting `ORIGIN`.
+   - **Direct `const`-rooted container mutations vs reference semantics**: Direct in-place container mutations rooted directly on a `const` binding—across both module-level and block-local `const` bindings (as well as imported or module-qualified `const` bindings), such as index assignment (`LUT[i] = v`, `mod.LUT[i] = v`), compound index assignment (`LUT[i] += v`), and mutating container intrinsics (`append(LUT, v)`)—are rejected at compile time with an exact source `Span` diagnostic. Conversely, `const` does not alter reference semantics (§4.1, §12.2): mutable instance fields on reference-semantics `class` objects (excluding `const` class fields) and shared container handles accessed through mutable bindings, parameters, or `class` fields obey standard reference semantics.
 
 ---
 
@@ -364,7 +383,43 @@ Per ADR 0012 (Milestone 1B), HIR represents types structurally (`hir::TyKind`) r
 
 ---
 
-## 15. Things That May Be Added Later, But Must Not Retroactively Alter v1
+## 15. UTF-8 `str` Primitives and Indexing / Slicing Boundary Rules
+
+### 15.1 Contiguous UTF-8 Representation
+
+`str` (`string` / `Character.string`) is an immutable, ARC-managed contiguous UTF-8 byte sequence (`TalqorString`). Every valid `str` value is guaranteed to contain well-formed UTF-8 bytes at all times:
+
+- `len(s)` returns the UTF-8 byte length of `s` as `int` (`i64`) in $O(1)$ time;
+- `a == b` and `a != b` compare exact UTF-8 byte equality, and `a + b` (or `s += suffix`) concatenates valid UTF-8 byte buffers into a valid UTF-8 `str`.
+
+### 15.2 $O(1)$ Byte Inspection and Explicit Byte-Range Slicing
+
+For zero-allocation lexical scanning, parsing, and protocol handling, Talqor v1.8 (ADR 0013 §4.3) provides both free built-in functions and `str` methods:
+
+1. **`str_byte_len(s: str) -> int` / `s.byte_len() -> int`**:
+   - Returns the UTF-8 byte length of `s` in $O(1)$ time with zero allocation (identical to `len(s)` on statically typed `str`).
+2. **`str_byte_at(s: str, idx: int) -> int` / `s.byte_at(idx: int) -> int`**:
+   - Reads the raw unsigned byte (`0..=255`, returned as `int`) at zero-based byte offset `idx` in $O(1)$ time with **zero heap allocation**.
+   - `idx` does not need to lie on a UTF-8 code-point boundary (continuation bytes `0x80..=0xBF` may be inspected directly).
+   - Negative offsets are normalized as `byte_len + idx`; if the resulting offset lies outside `[0, byte_len)`, a runtime bounds error/trap is raised.
+3. **`str_slice(s: str, start: int, end: int) -> str` / `s.byte_slice(start: int, end: int) -> str`**:
+   - Extracts the half-open UTF-8 byte range `[start, end)` as a `str`.
+   - Enforces `0 <= start <= end <= byte_len` (after negative-offset normalization if applicable) **and** requires both `start` and `end` to fall on valid UTF-8 code-point boundaries (`0`, `byte_len`, or a byte offset whose byte is not a UTF-8 continuation byte `0b10xxxxxx`).
+   - Out-of-range bounds (`start < 0`, `end > byte_len`, `start > end`) or offsets that split a multi-byte UTF-8 code point fail fast with a deterministic runtime error rather than constructing ill-formed UTF-8.
+
+### 15.3 Subscript Indexing `s[i]` and Slicing `s[a:b]` UTF-8 Boundary Rules
+
+1. **Single-index `s[i]` (`str`)**:
+   - `i` (`int`) is a UTF-8 byte offset into `s` (if `i < 0`, normalized to `byte_len + i`).
+   - If the normalized offset `idx` is out of bounds (`idx < 0` or `idx >= byte_len`) or points to a UTF-8 continuation byte (`(byte & 0xC0) == 0x80`, i.e. the interior of a multi-byte UTF-8 scalar value), execution fails at runtime with an index/UTF-8-boundary error.
+   - When `idx` lies on a valid UTF-8 code-point boundary, `s[i]` returns a `str` containing the complete UTF-8 code point starting at `idx` (`1` to `4` bytes).
+2. **Range slice `s[start:end]` (`str`)**:
+   - `s[start:end]` (including omitted bounds `s[:end]`, `s[start:]`, `s[:]`) slices `s` by UTF-8 byte offsets (normalizing negative bounds relative to `byte_len` and clamping standard slice bounds to `[0, byte_len]`).
+   - Both effective slice endpoints must lie on valid UTF-8 code-point boundaries; slicing across the middle of a multi-byte UTF-8 code point fails at runtime with a UTF-8 boundary error.
+
+---
+
+## 16. Things That May Be Added Later, But Must Not Retroactively Alter v1
 
 If the following capabilities are added in future milestones (such as Talqor 2.0 Phases 4–5), they must layer cleanly on top of frozen v1.0–v1.8 semantics:
 
@@ -380,20 +435,21 @@ If the following capabilities are added in future milestones (such as Talqor 2.0
 
 ---
 
-## 16. Final Summary of Rulings
+## 17. Final Summary of Rulings
 
 The key frozen semantic invariants of Talqor v1 (through v1.8) are:
 
 1. Boolean type is `bool` (`Const.bool`); Boolean operations are `&& || !` (`and or not`) with no implicit integer truthiness
 2. Bitwise operations are `& | ^^ ~ << >>` on integer types only
-3. `class` (`def class`) = fixed-offset ARC reference type (aliasing handle copies, pointer-identity `==`/`!=`, cycle-safe via `weak` nullable references and runtime cycle reclamation); `struct` (`def structure`) = headerless stack-inline true value type (independent slot-copying assignment, pass-by-value non-`self` parameters, in-place borrowed `self` receiver, caller-slot `sret` return, field-wise structural `==`/`!=`, and compile-time rejection of unindirected recursive value structs)
+3. `class` (`def class`) = fixed-offset ARC reference type (aliasing handle copies, pointer-identity `==`/`!=` across `C`, `C?`, and `none`, cycle-safe via `weak` nullable references and runtime cycle reclamation); `struct` (`def structure`) = headerless stack-inline true value type (independent slot-copying assignment, pass-by-value non-`self` parameters, in-place borrowed `self` receiver, caller-slot `sret` return, field-wise structural `==`/`!=`, and compile-time rejection of unindirected recursive value structs)
 4. `_init` is the sole formal constructor name, invoked by both `Type(args)` and `new Type(args)`
 5. Explicit `{ ... }` blocks and explicit `self.<member>` access for instance fields/methods are mandatory
 6. `T?` is the statically enforced nullable type notation; bare `none` is `Const.none`
 7. Compound assignments (`+=`, `-=`, `*=`, `/=`, `%=`, `<<=`, `>>=`) evaluate lvalue receivers and indices at most once
 8. `[val; n]` evaluates `val` and `n` once, copying independent values per slot for scalars and value `struct`s and retaining an owned ARC reference per slot for pointer elements; homogeneous `list[T]` uses an unboxed contiguous buffer distinct from dynamic `list` (`list[any]`)
 9. `start..end` is a half-open integer range `[start, end)` with step `+1`
-10. Local variables, module-level `const` bindings (immutable and visible across functions in the module), fields with defaults, and simple non-recursive functions infer types deterministically; HIR propagates `list[T]`, `Class(Name)`, and `T?` compositionally and fails fast with exact source `Span` diagnostics
-11. Closures have stable lexical capture semantics with compiler-managed ARC environments
-12. Exceptions (`raise` / `giveup`) may not cross the `extern "C"` ABI boundary directly
-13. `async fn` (`async def func`) state-machine semantics belong to the core v1 ABI
+10. Top-level `const` and `export const` bindings are visible across functions and importing modules, compile-time folded when pure or evaluated at most once during module initialization, and enforce compile-time binding immutability, deep value-`struct` place immutability, and compile-time rejection of direct `const`-rooted container mutations; local variables, fields with defaults, and simple non-recursive functions infer types deterministically; HIR propagates `list[T]`, `Class(Name)`, and `T?` compositionally and fails fast with exact source `Span` diagnostics
+11. `str` (`Character.string`) guarantees well-formed UTF-8, exposes $O(1)$ zero-allocation byte primitives (`str_byte_len` / `byte_len`, `str_byte_at` / `byte_at`) plus boundary-checked `str_slice` / `byte_slice`, and enforces UTF-8 code-point boundaries on `s[i]` and `s[a:b]`
+12. Closures have stable lexical capture semantics with compiler-managed ARC environments
+13. Exceptions (`raise` / `giveup`) may not cross the `extern "C"` ABI boundary directly
+14. `async fn` (`async def func`) state-machine semantics belong to the core v1 ABI

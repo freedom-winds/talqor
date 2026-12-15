@@ -60,9 +60,11 @@ pub fn classify_runtime_call(func: &str) -> RuntimeEffect {
         | "talqor_dict_get_data"
         | "talqor_dict_get_data_f64"
         | "talqor_str_len"
+        | "talqor_str_byte_len"
         | "talqor_str_contains"
         | "talqor_str_starts_with"
         | "talqor_str_ends_with"
+        | "talqor_module_const_get_tag"
         | "talqor_vec_get"
         | "talqor_vec_len"
         | "talqor_vec_sum"
@@ -126,7 +128,11 @@ pub fn classify_runtime_call(func: &str) -> RuntimeEffect {
         | "talqor_py_to_list"
         | "talqor_py_to_dict"
         | "talqor_list_clone_to_typed"
-        | "talqor_list_cast_from_tagged" => RuntimeEffect::MayRaise,
+        | "talqor_list_cast_from_tagged"
+        | "talqor_str_byte_at"
+        | "talqor_str_byte_slice"
+        | "talqor_str_byte_slice_checked"
+        | "talqor_str_char_at" => RuntimeEffect::MayRaise,
 
         "talqor_list_set"
         | "talqor_list_set_f64"
@@ -134,7 +140,13 @@ pub fn classify_runtime_call(func: &str) -> RuntimeEffect {
         | "talqor_list_push_f64"
         | "talqor_typed_list_push_i64"
         | "talqor_typed_list_push_f64"
-        | "talqor_typed_list_push_ptr" => RuntimeEffect::Impure,
+        | "talqor_typed_list_push_ptr"
+        | "talqor_module_const_set"
+        | "talqor_module_const_get"
+        | "talqor_set_any_arg_tag"
+        | "talqor_take_any_arg_tag"
+        | "talqor_set_any_ret_tag"
+        | "talqor_take_any_ret_tag" => RuntimeEffect::Impure,
 
         _ if func.starts_with("talqor_io_")
             || func.starts_with("talqor_json_")
@@ -285,6 +297,31 @@ mod tests {
             "talqor_intrinsic_typed_list_load_ptr",
         ] {
             assert_eq!(classify_runtime_call(callee), RuntimeEffect::ReadOnly);
+        }
+    }
+
+    #[test]
+    fn classifies_module_const_and_string_byte_runtime_helpers() {
+        for callee in ["talqor_str_byte_len", "talqor_module_const_get_tag"] {
+            assert_eq!(classify_runtime_call(callee), RuntimeEffect::ReadOnly);
+        }
+        for callee in [
+            "talqor_str_byte_at",
+            "talqor_str_byte_slice",
+            "talqor_str_byte_slice_checked",
+            "talqor_str_char_at",
+        ] {
+            assert_eq!(classify_runtime_call(callee), RuntimeEffect::MayRaise);
+        }
+        for callee in [
+            "talqor_module_const_set",
+            "talqor_module_const_get",
+            "talqor_set_any_arg_tag",
+            "talqor_take_any_arg_tag",
+            "talqor_set_any_ret_tag",
+            "talqor_take_any_ret_tag",
+        ] {
+            assert_eq!(classify_runtime_call(callee), RuntimeEffect::Impure);
         }
     }
 }

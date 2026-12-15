@@ -1,10 +1,10 @@
 //! Typed AST -> HIR lowering, static type resolution, flow-sensitive nullable
 //! narrowing, and fail-fast span-accurate diagnostics (Milestone 1B, ADR 0012).
 
-use super::intrinsics::{is_builtin, is_stdlib_intrinsic};
+use super::intrinsics::{is_builtin, is_stdlib_intrinsic, stdlib_intrinsic_return_ty};
 use super::nodes::{
-    ClassInfo, FuncSig, HirClass, HirExpr, HirExternFunction, HirField, HirFunction, HirLowering,
-    HirModule, HirParam, HirStmt, VarInfo,
+    ClassInfo, FuncSig, HirClass, HirConstValue, HirExpr, HirExternFunction, HirField, HirFunction,
+    HirLowering, HirModule, HirParam, HirStmt, ModuleConstInfo, VarInfo,
 };
 use super::ty::TyKind;
 use crate::ast;
@@ -72,9 +72,15 @@ impl HirLowering {
                         self.exported_symbols.push(name.node.clone());
                     }
                 }
+                ast::TopLevelDecl::VarDecl(v) if v.is_exported => {
+                    self.exported_symbols.push(v.name.node.clone());
+                }
                 _ => {}
             }
         }
+        // Snapshot imported module constants as initially active at top level before
+        // Pass 1 pre-registers this module's own top-level `const`s into `self.module_consts`.
+        self.active_top_level_consts = self.module_consts.clone();
         self.compute_imported_struct_mutating_methods();
 
         // Pass 1a: pre-register enums and reserve class/structure names + IDs
@@ -94,8 +100,17 @@ impl HirLowering {
             }
         }
 
+        // Pass 1a.5: pre-register top-level `const` declarations in source order so
+        // functions, methods, and class field defaults declared above OR below a top-level
+        // `const` see all module constants (while preserving const-to-const order).
+        self.pre_register_module_consts(program);
+
         // Pass 1b: collect externs, iterators, class/structure members, and function signatures
-        let mut top_level_env: HashMap<String, TyKind> = HashMap::new();
+        let mut top_level_env: HashMap<String, TyKind> = self
+            .module_consts
+            .iter()
+            .map(|(k, info)| (k.clone(), info.ty.clone()))
+            .collect();
         for decl in &program.decls {
             match decl {
                 ast::TopLevelDecl::Extern(e) => {
@@ -131,15 +146,41 @@ impl HirLowering {
                     self.register_structure(s, &top_level_env);
                 }
                 ast::TopLevelDecl::VarDecl(v) => {
-                    let ty = if let Some(ref tr) = v.type_ann {
-                        Some(self.resolve_type(tr))
-                    } else if let Some(ref init) = v.init {
-                        self.infer_ast_expr_ty(init, &top_level_env, None, None)
+                    if v.prefix == ast::VarPrefix::Const {
+                        if let Some(existing) = self.module_consts.get(&v.name.node).cloned() {
+                            if existing.value.is_none()
+                                && existing.ty == TyKind::Any
+                                && v.type_ann.is_none()
+                            {
+                                if let Some(ref init) = v.init {
+                                    if let Some(inferred) =
+                                        self.infer_ast_expr_ty(init, &top_level_env, None, None)
+                                    {
+                                        if inferred != TyKind::Void && inferred != TyKind::None {
+                                            if let Some(entry) =
+                                                self.module_consts.get_mut(&v.name.node)
+                                            {
+                                                entry.ty = inferred.clone();
+                                            }
+                                            top_level_env.insert(v.name.node.clone(), inferred);
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                            top_level_env.insert(v.name.node.clone(), existing.ty);
+                        }
                     } else {
-                        None
-                    };
-                    if let Some(ty) = ty {
-                        top_level_env.insert(v.name.node.clone(), ty);
+                        let ty = if let Some(ref tr) = v.type_ann {
+                            Some(self.resolve_type(tr))
+                        } else if let Some(ref init) = v.init {
+                            self.infer_ast_expr_ty(init, &top_level_env, None, None)
+                        } else {
+                            None
+                        };
+                        if let Some(ty) = ty {
+                            top_level_env.insert(v.name.node.clone(), ty);
+                        }
                     }
                 }
                 ast::TopLevelDecl::Function(f) => {
@@ -186,50 +227,13 @@ impl HirLowering {
         // Refine transitive mutating-method sets across all structs (including forward-declared
         // inline struct fields).
         self.compute_program_struct_mutating_methods(program);
+        self.refine_tier2_module_consts(program, &mut top_level_env);
 
         // Pass 1c: refine inferred return types for functions/methods that forward-called
-        // functions declared later in the file.
-        for decl in &program.decls {
-            match decl {
-                ast::TopLevelDecl::Function(f) if f.return_type.is_none() => {
-                    let mut param_env = top_level_env.clone();
-                    for p in &f.params {
-                        let ty = self.resolve_type(&p.type_ann);
-                        param_env.insert(p.name.node.clone(), ty);
-                    }
-                    if let Some(inferred) =
-                        self.infer_block_return_ty_pass1(&f.body, &mut param_env, None)
-                    {
-                        if let Some(sig) = self.functions.get_mut(&f.name.node) {
-                            sig.return_ty = inferred;
-                        }
-                    }
-                }
-                ast::TopLevelDecl::Class(c) => {
-                    self.refine_class_method_returns_pass1(
-                        &c.name.node,
-                        &c.members,
-                        &top_level_env,
-                    );
-                }
-                ast::TopLevelDecl::Structure(s) => {
-                    let as_class_members: Vec<ast::ClassMember> = s
-                        .members
-                        .iter()
-                        .cloned()
-                        .map(|m| match m {
-                            ast::StructureMember::Field(f) => ast::ClassMember::Field(f),
-                            ast::StructureMember::Method(f) => ast::ClassMember::Method(f),
-                        })
-                        .collect();
-                    self.refine_class_method_returns_pass1(
-                        &s.name.node,
-                        &as_class_members,
-                        &top_level_env,
-                    );
-                }
-                _ => {}
-            }
+        // functions or closure constants declared later in the file.
+        self.refine_unannotated_returns_pass1(program, &top_level_env);
+        if self.refine_tier2_module_consts(program, &mut top_level_env) {
+            self.refine_unannotated_returns_pass1(program, &top_level_env);
         }
 
         // Pass 2: lower declarations and statements
@@ -275,7 +279,11 @@ impl HirLowering {
                     hir_classes.push(hir_class);
                 }
                 ast::TopLevelDecl::VarDecl(v) => {
-                    main_body.push(self.lower_var_decl(v));
+                    if v.prefix == ast::VarPrefix::Const {
+                        self.lower_top_level_const(v, &mut main_body);
+                    } else {
+                        main_body.push(self.lower_var_decl(v));
+                    }
                 }
                 ast::TopLevelDecl::Stmt(s) => {
                     main_body.extend(self.lower_stmt(s));
@@ -296,12 +304,20 @@ impl HirLowering {
             return Err(());
         }
 
+        let exported_set: HashSet<&str> =
+            self.exported_symbols.iter().map(|s| s.as_str()).collect();
+        let own_or_reexported_consts = std::mem::take(&mut self.module_consts)
+            .into_iter()
+            .filter(|(name, info)| !info.is_imported || exported_set.contains(name.as_str()))
+            .collect();
+
         Ok(HirModule {
             functions: all_functions,
             main_body,
             classes: all_classes,
             externs: std::mem::take(&mut self.externs),
             enums: std::mem::take(&mut self.enums),
+            consts: own_or_reexported_consts,
         })
     }
 
@@ -432,6 +448,26 @@ impl HirLowering {
                     (None, None)
                 }
             }
+            HirExpr::ModuleConstGet { slot_key, .. } => {
+                if let Some(name) = self.const_slot_names.get(slot_key) {
+                    if let Some(sig) = self.module_const_closure_sigs.get(name) {
+                        return sig.clone();
+                    }
+                    if let Some(info) = self.module_consts.get(name) {
+                        if info.closure_param_tys.is_some() || info.closure_ret_ty.is_some() {
+                            return (info.closure_param_tys.clone(), info.closure_ret_ty.clone());
+                        }
+                    }
+                }
+                for qmap in self.qualified_module_consts.values() {
+                    for info in qmap.values() {
+                        if info.slot_key == Some(*slot_key) {
+                            return (info.closure_param_tys.clone(), info.closure_ret_ty.clone());
+                        }
+                    }
+                }
+                (None, None)
+            }
             HirExpr::BitCast { expr: inner, ty }
                 if matches!(ty, TyKind::Closure | TyKind::Nullable(_)) =>
             {
@@ -451,12 +487,152 @@ impl HirLowering {
     }
 
     pub(super) fn lookup_declared_var(&self, name: &str) -> Option<VarInfo> {
+        if self.in_function_depth > 0 {
+            for scope in self.scopes[1..].iter().rev() {
+                if let Some(info) = scope.get(name) {
+                    return Some(info.clone());
+                }
+            }
+            if self.module_consts.contains_key(name) {
+                return None;
+            }
+            return self.scopes.first().and_then(|s| s.get(name)).cloned();
+        }
         for scope in self.scopes.iter().rev() {
             if let Some(info) = scope.get(name) {
                 return Some(info.clone());
             }
         }
         None
+    }
+
+    pub(super) fn is_shadowed_by_local_scope(&self, name: &str) -> bool {
+        if let Some(ref captures) = self.current_captures {
+            if captures.iter().any(|(n, _)| n == name) {
+                return true;
+            }
+        }
+        if self.in_function_depth > 0 {
+            self.scopes[1..].iter().any(|scope| scope.contains_key(name))
+        } else {
+            self.scopes.iter().any(|scope| scope.contains_key(name))
+        }
+    }
+
+    pub(super) fn lookup_visible_module_const(&self, name: &str) -> Option<&ModuleConstInfo> {
+        if self.is_shadowed_by_local_scope(name) {
+            return None;
+        }
+        if self.in_function_depth > 0 {
+            self.module_consts.get(name)
+        } else {
+            self.active_top_level_consts.get(name)
+        }
+    }
+
+    pub(super) fn materialize_tier1_const(val: &HirConstValue, ty: &TyKind) -> HirExpr {
+        let lit = match val {
+            HirConstValue::Int(v) => HirExpr::IntLit(*v),
+            HirConstValue::Float(v) => HirExpr::FloatLit(*v),
+            HirConstValue::Bool(v) => HirExpr::BoolLit(*v),
+            HirConstValue::Str(s) => HirExpr::StringLit(s.clone()),
+            HirConstValue::None => HirExpr::NoneLit,
+        };
+        if lit.ty() == *ty {
+            lit
+        } else {
+            HirExpr::BitCast {
+                expr: Box::new(lit),
+                ty: ty.clone(),
+            }
+        }
+    }
+
+    fn materialize_module_const_read(&self, name: &str, info: &ModuleConstInfo) -> HirExpr {
+        let effective_ty = if self.narrowed_non_null.contains(name) {
+            info.ty.non_null().clone()
+        } else {
+            info.ty.clone()
+        };
+        if let Some(ref val) = info.value {
+            Self::materialize_tier1_const(val, &effective_ty)
+        } else if let Some(slot_key) = info.slot_key {
+            let get_expr = HirExpr::ModuleConstGet {
+                slot_key,
+                ty: info.ty.clone(),
+            };
+            if effective_ty == info.ty {
+                get_expr
+            } else {
+                HirExpr::BitCast {
+                    expr: Box::new(get_expr),
+                    ty: effective_ty,
+                }
+            }
+        } else {
+            Self::poison_expr()
+        }
+    }
+
+    fn find_const_container_root(&self, mut expr: &HirExpr) -> Option<String> {
+        if !matches!(
+            expr.ty(),
+            TyKind::List(_)
+                | TyKind::Dict
+                | TyKind::Vector
+                | TyKind::Tuple
+                | TyKind::Any
+                | TyKind::PyObject
+        ) {
+            return None;
+        }
+        loop {
+            match expr {
+                HirExpr::ModuleConstGet { slot_key, .. } => {
+                    return Some(
+                        self.const_slot_names
+                            .get(slot_key)
+                            .cloned()
+                            .unwrap_or_else(|| "<const>".to_string()),
+                    );
+                }
+                HirExpr::Var { name, .. } => {
+                    if name != "self" {
+                        if let Some(declared) = self.lookup_declared_var(name) {
+                            if declared.is_const {
+                                return Some(name.clone());
+                            }
+                        }
+                    }
+                    return None;
+                }
+                HirExpr::CaptureGet { idx, .. } => {
+                    if let Some(cap_name) = self
+                        .current_captures
+                        .as_ref()
+                        .and_then(|caps| caps.get(*idx))
+                        .map(|(n, _)| n.clone())
+                    {
+                        if cap_name != "self" {
+                            if let Some(declared) = self
+                                .lookup_outer_var_info(&cap_name)
+                                .or_else(|| self.lookup_declared_var(&cap_name))
+                            {
+                                if declared.is_const {
+                                    return Some(cap_name);
+                                }
+                            }
+                        }
+                    }
+                    return None;
+                }
+                HirExpr::BitCast { expr: inner, .. }
+                | HirExpr::IndexGet { object: inner, .. } => {
+                    expr = inner;
+                }
+                _ => return None,
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -744,6 +920,1037 @@ impl HirLowering {
                 const_fields: Vec::new(),
             },
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Two-tier module `const` pre-registration, folding & Pass-2 lowering
+    // -----------------------------------------------------------------------
+
+    fn pre_register_module_consts(&mut self, program: &ast::Program) {
+        let mut sequential_consts = self.module_consts.clone();
+        let mut top_level_let_env: HashMap<String, TyKind> = HashMap::new();
+
+        for decl in &program.decls {
+            let ast::TopLevelDecl::VarDecl(v) = decl else {
+                continue;
+            };
+            if v.prefix != ast::VarPrefix::Const {
+                let ty = if let Some(ref tr) = v.type_ann {
+                    self.resolve_type(tr)
+                } else if let Some(ref init) = v.init {
+                    self.infer_ast_expr_ty(init, &top_level_let_env, None, None)
+                        .unwrap_or(TyKind::Any)
+                } else {
+                    TyKind::Any
+                };
+                sequential_consts.remove(&v.name.node);
+                top_level_let_env.insert(v.name.node.clone(), ty);
+                continue;
+            }
+
+            top_level_let_env.remove(&v.name.node);
+            let annotated_ty = v.type_ann.as_ref().map(|tr| self.resolve_type(tr));
+
+            if let Some(ref init) = v.init {
+                let valid_ann = match &v.type_ann {
+                    Some(tr) => self.try_resolve_type_quiet(tr).is_some(),
+                    None => true,
+                };
+                if valid_ann {
+                    if let Some((folded_val, folded_ty)) = self.try_fold_tier1_const_decl(
+                        init,
+                        annotated_ty.as_ref(),
+                        &sequential_consts,
+                        &top_level_let_env,
+                    ) {
+                        let info = ModuleConstInfo {
+                            ty: folded_ty,
+                            value: Some(folded_val),
+                            slot_key: None,
+                            closure_param_tys: None,
+                            closure_ret_ty: None,
+                            is_imported: false,
+                        };
+                        sequential_consts.insert(v.name.node.clone(), info.clone());
+                        self.module_consts.insert(v.name.node.clone(), info);
+                        continue;
+                    }
+                }
+            }
+
+            let mut env_for_infer: HashMap<String, TyKind> = sequential_consts
+                .iter()
+                .map(|(k, info)| (k.clone(), info.ty.clone()))
+                .collect();
+            for (k, t) in &top_level_let_env {
+                env_for_infer.insert(k.clone(), t.clone());
+            }
+
+            let ty = if let Some(decl_ty) = annotated_ty {
+                decl_ty
+            } else if let Some(ref init) = v.init {
+                self.infer_ast_expr_ty(init, &env_for_infer, None, None)
+                    .filter(|t| *t != TyKind::Void && *t != TyKind::None)
+                    .unwrap_or(TyKind::Any)
+            } else {
+                TyKind::Any
+            };
+
+            let (mut closure_param_tys, mut closure_ret_ty) = (None, None);
+            if ty == TyKind::Closure {
+                if let Some(ref init) = v.init {
+                    if let Some((p_tys, r_ty)) = self.infer_pass1_closure_sig(init, &env_for_infer)
+                    {
+                        closure_param_tys = p_tys.clone();
+                        closure_ret_ty = r_ty.clone();
+                        self.module_const_closure_sigs
+                            .insert(v.name.node.clone(), (p_tys, r_ty));
+                    }
+                }
+            }
+
+            let slot_key = self.compute_const_slot_key(&v.name.node);
+            self.const_slot_names
+                .insert(slot_key, v.name.node.clone());
+            let info = ModuleConstInfo {
+                ty,
+                value: None,
+                slot_key: Some(slot_key),
+                closure_param_tys,
+                closure_ret_ty,
+                is_imported: false,
+            };
+            sequential_consts.insert(v.name.node.clone(), info.clone());
+            self.module_consts.insert(v.name.node.clone(), info);
+        }
+    }
+
+    fn refine_unannotated_returns_pass1(
+        &mut self,
+        program: &ast::Program,
+        top_level_env: &HashMap<String, TyKind>,
+    ) {
+        for decl in &program.decls {
+            match decl {
+                ast::TopLevelDecl::Function(f) if f.return_type.is_none() => {
+                    let mut param_env = top_level_env.clone();
+                    for p in &f.params {
+                        let ty = self.resolve_type(&p.type_ann);
+                        param_env.insert(p.name.node.clone(), ty);
+                    }
+                    if let Some(inferred) =
+                        self.infer_block_return_ty_pass1(&f.body, &mut param_env, None)
+                    {
+                        if let Some(sig) = self.functions.get_mut(&f.name.node) {
+                            sig.return_ty = inferred;
+                        }
+                    }
+                }
+                ast::TopLevelDecl::Class(c) => {
+                    self.refine_class_method_returns_pass1(
+                        &c.name.node,
+                        &c.members,
+                        top_level_env,
+                    );
+                }
+                ast::TopLevelDecl::Structure(s) => {
+                    let as_class_members: Vec<ast::ClassMember> = s
+                        .members
+                        .iter()
+                        .cloned()
+                        .map(|m| match m {
+                            ast::StructureMember::Field(f) => ast::ClassMember::Field(f),
+                            ast::StructureMember::Method(f) => ast::ClassMember::Method(f),
+                        })
+                        .collect();
+                    self.refine_class_method_returns_pass1(
+                        &s.name.node,
+                        &as_class_members,
+                        top_level_env,
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn refine_tier2_module_consts(
+        &mut self,
+        program: &ast::Program,
+        top_level_env: &mut HashMap<String, TyKind>,
+    ) -> bool {
+        let mut changed = false;
+        let mut sequential_env: HashMap<String, TyKind> = self
+            .active_top_level_consts
+            .iter()
+            .map(|(k, info)| (k.clone(), info.ty.clone()))
+            .collect();
+
+        for decl in &program.decls {
+            let ast::TopLevelDecl::VarDecl(v) = decl else {
+                continue;
+            };
+            if v.prefix != ast::VarPrefix::Const {
+                let ty = if let Some(ref tr) = v.type_ann {
+                    Some(self.resolve_type(tr))
+                } else if let Some(ref init) = v.init {
+                    self.infer_ast_expr_ty(init, &sequential_env, None, None)
+                } else {
+                    None
+                };
+                if let Some(ty) = ty {
+                    sequential_env.insert(v.name.node.clone(), ty.clone());
+                    top_level_env.insert(v.name.node.clone(), ty);
+                }
+                continue;
+            }
+
+            if let Some(existing) = self.module_consts.get(&v.name.node).cloned() {
+                let mut updated_ty = existing.ty.clone();
+                let mut updated_param_tys = existing.closure_param_tys.clone();
+                let mut updated_ret_ty = existing.closure_ret_ty.clone();
+                if existing.value.is_none() {
+                    if let Some(ref init) = v.init {
+                        if v.type_ann.is_none() {
+                            if let Some(inferred) =
+                                self.infer_ast_expr_ty(init, &sequential_env, None, None)
+                            {
+                                if inferred != TyKind::Void && inferred != TyKind::None {
+                                    updated_ty = inferred;
+                                }
+                            }
+                        }
+                        if updated_ty == TyKind::Closure {
+                            if let Some((p_tys, r_ty)) =
+                                self.infer_pass1_closure_sig(init, &sequential_env)
+                            {
+                                updated_param_tys = p_tys.clone();
+                                updated_ret_ty = r_ty.clone();
+                                self.module_const_closure_sigs
+                                    .insert(v.name.node.clone(), (p_tys, r_ty));
+                            }
+                        }
+                    }
+                }
+                if updated_ty != existing.ty
+                    || updated_param_tys != existing.closure_param_tys
+                    || updated_ret_ty != existing.closure_ret_ty
+                {
+                    changed = true;
+                }
+                if let Some(entry) = self.module_consts.get_mut(&v.name.node) {
+                    entry.ty = updated_ty.clone();
+                    entry.closure_param_tys = updated_param_tys;
+                    entry.closure_ret_ty = updated_ret_ty;
+                }
+                sequential_env.insert(v.name.node.clone(), updated_ty.clone());
+                top_level_env.insert(v.name.node.clone(), updated_ty);
+            }
+        }
+        changed
+    }
+
+    fn infer_pass1_closure_sig(
+        &mut self,
+        expr: &ast::Expr,
+        env: &HashMap<String, TyKind>,
+    ) -> Option<(Option<Vec<TyKind>>, Option<TyKind>)> {
+        match &Self::unwrap_grouped(expr).node {
+            ast::ExprKind::ArrowFunction { params, body } => {
+                let mut inner_env = env.clone();
+                let mut param_tys = Vec::with_capacity(params.len());
+                for p in params {
+                    let p_ty = p
+                        .type_ann
+                        .as_ref()
+                        .map(|t| self.resolve_type(t))
+                        .unwrap_or(TyKind::Int64);
+                    inner_env.insert(p.name.node.clone(), p_ty.clone());
+                    param_tys.push(p_ty);
+                }
+                let ret_ty = self
+                    .infer_ast_expr_ty(body, &inner_env, None, None)
+                    .unwrap_or(TyKind::Void);
+                Some((Some(param_tys), Some(ret_ty)))
+            }
+            ast::ExprKind::AnonFunction {
+                params,
+                return_type,
+                body,
+                ..
+            } => {
+                let mut inner_env = env.clone();
+                let mut param_tys = Vec::with_capacity(params.len());
+                for p in params {
+                    let p_ty = self.resolve_type(&p.type_ann);
+                    inner_env.insert(p.name.node.clone(), p_ty.clone());
+                    param_tys.push(p_ty);
+                }
+                let ret_ty = if let Some(ref rt) = return_type {
+                    self.resolve_type(rt)
+                } else {
+                    self.infer_block_return_ty_pass1(body, &mut inner_env, None)
+                        .unwrap_or(TyKind::Void)
+                };
+                Some((Some(param_tys), Some(ret_ty)))
+            }
+            ast::ExprKind::Ident(src_name) => {
+                if let Some(env_ty) = env.get(src_name) {
+                    if !matches!(env_ty, TyKind::Closure | TyKind::Any) {
+                        return None;
+                    }
+                }
+                if let Some((p, r)) = self.module_const_closure_sigs.get(src_name) {
+                    if p.is_some() || r.is_some() {
+                        return Some((p.clone(), r.clone()));
+                    }
+                }
+                self.module_consts.get(src_name).and_then(|info| {
+                    if info.closure_param_tys.is_some() || info.closure_ret_ty.is_some() {
+                        Some((info.closure_param_tys.clone(), info.closure_ret_ty.clone()))
+                    } else {
+                        None
+                    }
+                })
+            }
+            ast::ExprKind::MemberAccess { object, field } => {
+                if let ast::ExprKind::Ident(mod_name) = &object.node {
+                    if !env.contains_key(mod_name) {
+                        if let Some(info) = self.classes.get(mod_name) {
+                            if info.static_methods.contains_key(&field.node) {
+                                let mangled = format!("{}_{}", mod_name, field.node);
+                                if let Some(sig) = self.functions.get(&mangled) {
+                                    let r_ty = if sig.is_async {
+                                        TyKind::Task
+                                    } else {
+                                        sig.return_ty.clone()
+                                    };
+                                    return Some((Some(sig.params.clone()), Some(r_ty)));
+                                }
+                            }
+                        } else if !self.enums.contains_key(mod_name) {
+                            if let Some(cinfo) = self
+                                .qualified_module_consts
+                                .get(mod_name)
+                                .and_then(|q| q.get(&field.node))
+                            {
+                                if cinfo.closure_param_tys.is_some()
+                                    || cinfo.closure_ret_ty.is_some()
+                                {
+                                    return Some((
+                                        cinfo.closure_param_tys.clone(),
+                                        cinfo.closure_ret_ty.clone(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                None
+            }
+            ast::ExprKind::Cast {
+                target_type,
+                expr: inner,
+            } => {
+                let target_ty = self.try_resolve_type_quiet(target_type)?;
+                if matches!(target_ty, TyKind::Closure | TyKind::Nullable(_)) {
+                    self.infer_pass1_closure_sig(inner, env)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn try_resolve_type_quiet(&self, type_ref: &ast::TypeRef) -> Option<TyKind> {
+        if type_ref.segments.is_empty()
+            || type_ref.segments.iter().any(|s| s.node.is_empty())
+        {
+            return None;
+        }
+        let path: Vec<&str> = type_ref.segments.iter().map(|s| s.node.as_str()).collect();
+        if path.as_slice() != ["list"] && !type_ref.type_args.is_empty() {
+            return None;
+        }
+        let base_ty = match path.as_slice() {
+            ["Number", "int8" | "int16" | "int32" | "int64"] => TyKind::Int64,
+            ["Number", "uint8" | "uint16" | "uint32" | "uint64"] => TyKind::Int64,
+            ["Number", "float16" | "float32" | "float64"] => TyKind::Float64,
+            ["Number", "decimal128" | "decimal256"] => TyKind::Float64,
+            ["Const", "bool"] => TyKind::Bool,
+            ["Character", "string" | "document"] => TyKind::String,
+            ["Character", "char"] => TyKind::Int64,
+            ["Const" | "Number" | "Character" | "Dataset" | "Extended" | "Exception", "none"] => {
+                TyKind::None
+            }
+            ["Dataset", "list"] => TyKind::untyped_list(),
+            ["Dataset", "tuple"] => TyKind::Tuple,
+            ["Dataset", "dict"] => TyKind::Dict,
+            ["Dataset", "vector"] => TyKind::Vector,
+            ["Dataset", "tensor"] => TyKind::Tensor,
+            ["Extended", "Function"] => TyKind::Closure,
+            ["Extended", "Iterator"] => TyKind::Iterator,
+            ["Extended", "Class" | "Structure"] => TyKind::Object,
+            ["Extended", "AsyncTask" | "Task"] => TyKind::Task,
+            ["Extended", "PyObject"] => TyKind::PyObject,
+            ["Extended", "Tensor" | "Parameter"] => TyKind::Tensor,
+            ["Extended", "Module"] => TyKind::untyped_list(),
+            ["Extended", "Any" | "any"] => TyKind::Any,
+            ["Exception", _] => TyKind::Exception,
+            [name] => match *name {
+                "int" | "i64" | "i32" | "i16" | "i8" | "u64" | "u32" | "u16" | "u8" => {
+                    TyKind::Int64
+                }
+                "float" | "f64" | "f32" => TyKind::Float64,
+                "bool" => TyKind::Bool,
+                "str" | "string" => TyKind::String,
+                "list" => {
+                    if type_ref.type_args.is_empty() {
+                        TyKind::untyped_list()
+                    } else if type_ref.type_args.len() == 1 {
+                        let elem_ty = self.try_resolve_type_quiet(&type_ref.type_args[0])?;
+                        TyKind::list_of(elem_ty)
+                    } else {
+                        return None;
+                    }
+                }
+                "vec" | "vector" => TyKind::Vector,
+                "dict" => TyKind::Dict,
+                "tuple" => TyKind::Tuple,
+                "tensor" => TyKind::Tensor,
+                "any" => TyKind::Any,
+                "none" => TyKind::None,
+                _ if self.enums.contains_key(*name) => TyKind::Int64,
+                _ if self.classes.contains_key(*name) => TyKind::Class((*name).to_string()),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        Some(if type_ref.nullable {
+            TyKind::nullable(base_ty)
+        } else {
+            base_ty
+        })
+    }
+
+    fn try_fold_tier1_const_decl(
+        &self,
+        init: &ast::Expr,
+        annotated_ty: Option<&TyKind>,
+        visible_consts: &HashMap<String, ModuleConstInfo>,
+        shadowed_vars: &HashMap<String, TyKind>,
+    ) -> Option<(HirConstValue, TyKind)> {
+        let (mut val, expr_ty) =
+            self.eval_tier1_const_expr(init, visible_consts, shadowed_vars)?;
+        match annotated_ty {
+            Some(decl_ty) => {
+                if *decl_ty == TyKind::Void || !self.is_assignable_to(&expr_ty, decl_ty) {
+                    return None;
+                }
+                if *decl_ty == TyKind::Float64 {
+                    if let HirConstValue::Int(i) = val {
+                        val = HirConstValue::Float(i as f64);
+                    }
+                } else if let TyKind::Nullable(ref inner) = decl_ty {
+                    if **inner == TyKind::Float64 {
+                        if let HirConstValue::Int(i) = val {
+                            val = HirConstValue::Float(i as f64);
+                        }
+                    }
+                }
+                Some((val, decl_ty.clone()))
+            }
+            None => {
+                if expr_ty == TyKind::None || expr_ty == TyKind::Void {
+                    return None;
+                }
+                Some((val, expr_ty))
+            }
+        }
+    }
+
+    fn eval_tier1_cast_value(
+        &self,
+        val: HirConstValue,
+        src_ty: TyKind,
+        target_ty: TyKind,
+    ) -> Option<(HirConstValue, TyKind)> {
+        if src_ty == target_ty {
+            return Some((val, target_ty));
+        }
+        if target_ty == TyKind::Void || src_ty == TyKind::Void {
+            return None;
+        }
+        if target_ty == TyKind::Int64
+            && matches!(
+                src_ty,
+                TyKind::Int64 | TyKind::Float64 | TyKind::Bool | TyKind::String | TyKind::Any
+            )
+        {
+            let i = match val {
+                HirConstValue::Int(i) => i,
+                HirConstValue::Float(f)
+                    if f.is_finite()
+                        && f >= (i64::MIN as f64)
+                        && f < (i64::MAX as f64) =>
+                {
+                    f as i64
+                }
+                HirConstValue::Bool(b) => i64::from(b),
+                HirConstValue::Str(ref s) => s.trim().parse::<i64>().ok()?,
+                _ => return None,
+            };
+            return Some((HirConstValue::Int(i), TyKind::Int64));
+        }
+        if target_ty == TyKind::Float64
+            && matches!(
+                src_ty,
+                TyKind::Int64 | TyKind::Float64 | TyKind::Bool | TyKind::String | TyKind::Any
+            )
+        {
+            let f = match val {
+                HirConstValue::Int(i) => i as f64,
+                HirConstValue::Float(f) => f,
+                HirConstValue::Bool(b) => {
+                    if b {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
+                HirConstValue::Str(ref s) => s.trim().parse::<f64>().ok().filter(|v| v.is_finite())?,
+                _ => return None,
+            };
+            return Some((HirConstValue::Float(f), TyKind::Float64));
+        }
+        if target_ty == TyKind::String {
+            let s = match val {
+                HirConstValue::Str(s) => s,
+                HirConstValue::Int(i) => i.to_string(),
+                HirConstValue::Float(f) if f.is_finite() => {
+                    if f.fract() == 0.0 && f.is_finite() {
+                        format!("{:.1}", f)
+                    } else {
+                        f.to_string()
+                    }
+                }
+                HirConstValue::Bool(b) => if b { "true" } else { "false" }.to_string(),
+                HirConstValue::None => "none".to_string(),
+                _ => return None,
+            };
+            return Some((HirConstValue::Str(s), TyKind::String));
+        }
+        if target_ty == TyKind::Bool {
+            match (&val, &src_ty) {
+                (HirConstValue::Bool(b), TyKind::Bool | TyKind::Any) => {
+                    return Some((HirConstValue::Bool(*b), TyKind::Bool));
+                }
+                (HirConstValue::Bool(b), TyKind::Nullable(inner)) if **inner == TyKind::Bool => {
+                    return Some((HirConstValue::Bool(*b), TyKind::Bool));
+                }
+                _ => return None,
+            }
+        }
+        if let TyKind::Nullable(ref target_inner) = target_ty {
+            if src_ty == TyKind::None {
+                return Some((HirConstValue::None, target_ty));
+            }
+            if self.is_assignable_to(&src_ty, &target_ty) || src_ty == TyKind::Any {
+                let coerced_val = if src_ty == TyKind::Int64 && **target_inner == TyKind::Float64 {
+                    match val {
+                        HirConstValue::Int(i) => HirConstValue::Float(i as f64),
+                        _ => return None,
+                    }
+                } else {
+                    val
+                };
+                return Some((coerced_val, target_ty));
+            }
+        }
+        if let TyKind::Nullable(ref src_inner) = src_ty {
+            if **src_inner == target_ty && val != HirConstValue::None {
+                return Some((val, target_ty));
+            }
+            if target_ty == TyKind::Any {
+                return Some((val, TyKind::Any));
+            }
+        }
+        if target_ty == TyKind::Any {
+            return Some((val, TyKind::Any));
+        }
+        None
+    }
+
+    fn eval_tier1_const_expr(
+        &self,
+        expr: &ast::Expr,
+        visible_consts: &HashMap<String, ModuleConstInfo>,
+        shadowed_vars: &HashMap<String, TyKind>,
+    ) -> Option<(HirConstValue, TyKind)> {
+        match &expr.node {
+            ast::ExprKind::IntLiteral(s) => {
+                Some((HirConstValue::Int(self.parse_int(s)), TyKind::Int64))
+            }
+            ast::ExprKind::FloatLiteral(s) | ast::ExprKind::HighPrecLiteral(s) => {
+                Some((HirConstValue::Float(self.parse_float(s)), TyKind::Float64))
+            }
+            ast::ExprKind::BoolLiteral(b) => Some((HirConstValue::Bool(*b), TyKind::Bool)),
+            ast::ExprKind::StringLiteral(s) => {
+                Some((HirConstValue::Str(self.unescape_string(s)), TyKind::String))
+            }
+            ast::ExprKind::CharLiteral(s) => {
+                let ch = self.unescape_char(s);
+                Some((HirConstValue::Int(ch as i64), TyKind::Int64))
+            }
+            ast::ExprKind::NoneLiteral => Some((HirConstValue::None, TyKind::None)),
+            ast::ExprKind::Grouped(inner) => {
+                self.eval_tier1_const_expr(inner, visible_consts, shadowed_vars)
+            }
+            ast::ExprKind::Ident(name) => {
+                if shadowed_vars.contains_key(name) {
+                    return None;
+                }
+                let info = visible_consts.get(name)?;
+                let val = info.value.as_ref()?;
+                Some((val.clone(), info.ty.clone()))
+            }
+            ast::ExprKind::MemberAccess { object, field } => {
+                if let ast::ExprKind::Ident(enum_name) = &object.node {
+                    if !shadowed_vars.contains_key(enum_name)
+                        && !visible_consts.contains_key(enum_name)
+                    {
+                        if let Some(variants) = self.enums.get(enum_name) {
+                            if let Some(&disc) = variants.get(&field.node) {
+                                return Some((HirConstValue::Int(disc), TyKind::Int64));
+                            }
+                        } else if !self.classes.contains_key(enum_name) {
+                            if let Some(info) = self
+                                .qualified_module_consts
+                                .get(enum_name)
+                                .and_then(|q| q.get(&field.node))
+                            {
+                                if let Some(ref val) = info.value {
+                                    return Some((val.clone(), info.ty.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+                None
+            }
+            ast::ExprKind::Cast {
+                target_type,
+                expr: inner,
+            } => {
+                let target_ty = self.try_resolve_type_quiet(target_type)?;
+                let (val, src_ty) =
+                    self.eval_tier1_const_expr(inner, visible_consts, shadowed_vars)?;
+                self.eval_tier1_cast_value(val, src_ty, target_ty)
+            }
+            ast::ExprKind::Call { callee, args } => {
+                if args.len() != 1 {
+                    return None;
+                }
+                let ast::ExprKind::Ident(name) = &callee.node else {
+                    return None;
+                };
+                if shadowed_vars.contains_key(name) || visible_consts.contains_key(name) {
+                    return None;
+                }
+                let target_ty = match name.as_str() {
+                    "int" => TyKind::Int64,
+                    "float" => TyKind::Float64,
+                    "str" => TyKind::String,
+                    _ => return None,
+                };
+                let (val, src_ty) =
+                    self.eval_tier1_const_expr(&args[0].value, visible_consts, shadowed_vars)?;
+                self.eval_tier1_cast_value(val, src_ty, target_ty)
+            }
+            ast::ExprKind::UnaryOp { op, operand } => {
+                let (val, ty) =
+                    self.eval_tier1_const_expr(operand, visible_consts, shadowed_vars)?;
+                match op {
+                    ast::UnaryOp::Neg => match (val, ty) {
+                        (HirConstValue::Int(v), TyKind::Int64) => {
+                            Some((HirConstValue::Int(v.wrapping_neg()), TyKind::Int64))
+                        }
+                        (HirConstValue::Float(v), TyKind::Float64) => {
+                            Some((HirConstValue::Float(-v), TyKind::Float64))
+                        }
+                        _ => None,
+                    },
+                    ast::UnaryOp::Not => match (val, ty) {
+                        (HirConstValue::Bool(b), TyKind::Bool) => {
+                            Some((HirConstValue::Bool(!b), TyKind::Bool))
+                        }
+                        _ => None,
+                    },
+                    ast::UnaryOp::BitNot => match (val, ty) {
+                        (HirConstValue::Int(v), TyKind::Int64) => {
+                            Some((HirConstValue::Int(!v), TyKind::Int64))
+                        }
+                        _ => None,
+                    },
+                }
+            }
+            ast::ExprKind::BinaryOp { op, left, right } => {
+                use ast::BinaryOp::*;
+                let (lval, lty) =
+                    self.eval_tier1_const_expr(left, visible_consts, shadowed_vars)?;
+                let (rval, rty) =
+                    self.eval_tier1_const_expr(right, visible_consts, shadowed_vars)?;
+
+                match op {
+                    And => match (lval, lty, rval, rty) {
+                        (HirConstValue::Bool(a), TyKind::Bool, HirConstValue::Bool(b), TyKind::Bool) => {
+                            Some((HirConstValue::Bool(a && b), TyKind::Bool))
+                        }
+                        _ => None,
+                    },
+                    Or => match (lval, lty, rval, rty) {
+                        (HirConstValue::Bool(a), TyKind::Bool, HirConstValue::Bool(b), TyKind::Bool) => {
+                            Some((HirConstValue::Bool(a || b), TyKind::Bool))
+                        }
+                        _ => None,
+                    },
+                    BitAnd | BitOr | BitXor | Shl | Shr => match (lval, lty, rval, rty) {
+                        (HirConstValue::Int(a), TyKind::Int64, HirConstValue::Int(b), TyKind::Int64) => {
+                            let res = match op {
+                                BitAnd => a & b,
+                                BitOr => a | b,
+                                BitXor => a ^ b,
+                                Shl => a.wrapping_shl((b & 63) as u32),
+                                Shr => a.wrapping_shr((b & 63) as u32),
+                                _ => unreachable!(),
+                            };
+                            Some((HirConstValue::Int(res), TyKind::Int64))
+                        }
+                        _ => None,
+                    },
+                    Add if lty == TyKind::String && rty == TyKind::String => match (lval, rval) {
+                        (HirConstValue::Str(a), HirConstValue::Str(b)) => {
+                            Some((HirConstValue::Str(format!("{}{}", a, b)), TyKind::String))
+                        }
+                        _ => None,
+                    },
+                    Add | Sub | Mul | Div | Mod | Pow => {
+                        if !matches!(lty, TyKind::Int64 | TyKind::Float64)
+                            || !matches!(rty, TyKind::Int64 | TyKind::Float64)
+                        {
+                            return None;
+                        }
+                        if lty == TyKind::Int64 && rty == TyKind::Int64 {
+                            let (HirConstValue::Int(a), HirConstValue::Int(b)) = (lval, rval)
+                            else {
+                                return None;
+                            };
+                            let res = match op {
+                                Add => a.wrapping_add(b),
+                                Sub => a.wrapping_sub(b),
+                                Mul => a.wrapping_mul(b),
+                                Div => {
+                                    if b == 0 {
+                                        return None;
+                                    }
+                                    a.checked_div(b)?
+                                }
+                                Mod => {
+                                    if b == 0 {
+                                        return None;
+                                    }
+                                    a.checked_rem(b)?
+                                }
+                                Pow => {
+                                    let exp = u32::try_from(b).ok()?;
+                                    a.checked_pow(exp)?
+                                }
+                                _ => unreachable!(),
+                            };
+                            Some((HirConstValue::Int(res), TyKind::Int64))
+                        } else {
+                            let a_f = match lval {
+                                HirConstValue::Int(i) => i as f64,
+                                HirConstValue::Float(f) => f,
+                                _ => return None,
+                            };
+                            let b_f = match rval {
+                                HirConstValue::Int(i) => i as f64,
+                                HirConstValue::Float(f) => f,
+                                _ => return None,
+                            };
+                            let res = match op {
+                                Add => a_f + b_f,
+                                Sub => a_f - b_f,
+                                Mul => a_f * b_f,
+                                Div => {
+                                    if b_f == 0.0 {
+                                        return None;
+                                    }
+                                    a_f / b_f
+                                }
+                                Mod => {
+                                    if b_f == 0.0 {
+                                        return None;
+                                    }
+                                    a_f % b_f
+                                }
+                                Pow => {
+                                    let p = a_f.powf(b_f);
+                                    if p.is_nan() {
+                                        return None;
+                                    }
+                                    p
+                                }
+                                _ => unreachable!(),
+                            };
+                            Some((HirConstValue::Float(res), TyKind::Float64))
+                        }
+                    }
+                    Lt | Le | Gt | Ge => {
+                        if matches!(lty, TyKind::Int64 | TyKind::Float64)
+                            && matches!(rty, TyKind::Int64 | TyKind::Float64)
+                        {
+                            let cmp = if lty == TyKind::Int64 && rty == TyKind::Int64 {
+                                let (HirConstValue::Int(a), HirConstValue::Int(b)) = (lval, rval)
+                                else {
+                                    return None;
+                                };
+                                match op {
+                                    Lt => a < b,
+                                    Le => a <= b,
+                                    Gt => a > b,
+                                    Ge => a >= b,
+                                    _ => unreachable!(),
+                                }
+                            } else {
+                                let a_f = match lval {
+                                    HirConstValue::Int(i) => i as f64,
+                                    HirConstValue::Float(f) => f,
+                                    _ => return None,
+                                };
+                                let b_f = match rval {
+                                    HirConstValue::Int(i) => i as f64,
+                                    HirConstValue::Float(f) => f,
+                                    _ => return None,
+                                };
+                                match op {
+                                    Lt => a_f < b_f,
+                                    Le => a_f <= b_f,
+                                    Gt => a_f > b_f,
+                                    Ge => a_f >= b_f,
+                                    _ => unreachable!(),
+                                }
+                            };
+                            Some((HirConstValue::Bool(cmp), TyKind::Bool))
+                        } else if lty == TyKind::String && rty == TyKind::String {
+                            let (HirConstValue::Str(a), HirConstValue::Str(b)) = (lval, rval)
+                            else {
+                                return None;
+                            };
+                            let cmp = match op {
+                                Lt => a < b,
+                                Le => a <= b,
+                                Gt => a > b,
+                                Ge => a >= b,
+                                _ => unreachable!(),
+                            };
+                            Some((HirConstValue::Bool(cmp), TyKind::Bool))
+                        } else {
+                            None
+                        }
+                    }
+                    StrictEq => {
+                        if !self.are_equality_comparable(&lty, &rty) {
+                            return None;
+                        }
+                        let eq = match (lval, rval) {
+                            (HirConstValue::Int(a), HirConstValue::Int(b)) => a == b,
+                            (HirConstValue::Float(a), HirConstValue::Float(b)) => a == b,
+                            (HirConstValue::Bool(a), HirConstValue::Bool(b)) => a == b,
+                            (HirConstValue::Str(a), HirConstValue::Str(b)) => a == b,
+                            (HirConstValue::None, HirConstValue::None) => true,
+                            _ => false,
+                        };
+                        Some((HirConstValue::Bool(eq), TyKind::Bool))
+                    }
+                    Eq | Ne => {
+                        if !self.are_equality_comparable(&lty, &rty) {
+                            return None;
+                        }
+                        let eq = match (lval, rval) {
+                            (HirConstValue::Int(a), HirConstValue::Int(b)) => a == b,
+                            (HirConstValue::Float(a), HirConstValue::Float(b)) => a == b,
+                            (HirConstValue::Int(a), HirConstValue::Float(b)) => (a as f64) == b,
+                            (HirConstValue::Float(a), HirConstValue::Int(b)) => a == (b as f64),
+                            (HirConstValue::Bool(a), HirConstValue::Bool(b)) => a == b,
+                            (HirConstValue::Str(a), HirConstValue::Str(b)) => a == b,
+                            (HirConstValue::None, HirConstValue::None) => true,
+                            (HirConstValue::None, _) | (_, HirConstValue::None) => false,
+                            _ => return None,
+                        };
+                        let res = if *op == Ne { !eq } else { eq };
+                        Some((HirConstValue::Bool(res), TyKind::Bool))
+                    }
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn lower_top_level_const(&mut self, v: &ast::VarDeclStmt, main_body: &mut Vec<HirStmt>) {
+        let diag_before = self.diagnostics.diagnostics.len();
+
+        let annotated_ty = v.type_ann.as_ref().map(|tr| self.resolve_type(tr));
+        if let (Some(ref tr), Some(TyKind::Void)) = (&v.type_ann, &annotated_ty) {
+            self.diagnostics.error(
+                tr.span,
+                format!("variable '{}' cannot have void type", v.name.node),
+            );
+        }
+
+        let Some(ref init_ast) = v.init else {
+            self.diagnostics.error(
+                v.span,
+                format!("const variable '{}' must have an initializer", v.name.node),
+            );
+            let fallback_ty = annotated_ty.unwrap_or(TyKind::Any);
+            let slot_key = self.compute_const_slot_key(&v.name.node);
+            self.const_slot_names
+                .insert(slot_key, v.name.node.clone());
+            let info = ModuleConstInfo {
+                ty: fallback_ty,
+                value: None,
+                slot_key: Some(slot_key),
+                closure_param_tys: None,
+                closure_ret_ty: None,
+                is_imported: false,
+            };
+            if let Some(root_scope) = self.scopes.first_mut() {
+                root_scope.remove(&v.name.node);
+            }
+            self.narrowed_non_null.remove(&v.name.node);
+            self.module_consts.insert(v.name.node.clone(), info.clone());
+            self.active_top_level_consts
+                .insert(v.name.node.clone(), info);
+            return;
+        };
+
+        // Lower `init_ast` BEFORE activating `v.name.node` in `active_top_level_consts`
+        // so const-to-const forward references and self-references fail with exact `Span`.
+        let init_expr = self.lower_expr_allow_await_with_expected(init_ast, annotated_ty.as_ref());
+
+        let (final_ty, coerced_init) = match annotated_ty.clone() {
+            Some(decl_ty) => {
+                let coerced = match self.coerce_expr_to(init_expr.clone(), &decl_ty) {
+                    Some(c) => c,
+                    None => {
+                        self.diagnostics.error(
+                            init_ast.span,
+                            format!(
+                                "type mismatch in declaration of '{}': expected '{}', found '{}'",
+                                v.name.node,
+                                decl_ty,
+                                init_expr.ty()
+                            ),
+                        );
+                        init_expr
+                    }
+                };
+                (decl_ty, coerced)
+            }
+            None => {
+                let inferred = init_expr.ty();
+                if matches!(init_expr, HirExpr::NoneLit) {
+                    self.diagnostics.error(
+                        v.span,
+                        format!(
+                            "cannot infer type for '{}' from 'none'; add an explicit nullable type annotation (e.g. ': T?')",
+                            v.name.node
+                        ),
+                    );
+                    (TyKind::Any, init_expr)
+                } else if inferred == TyKind::Void {
+                    self.diagnostics.error(
+                        init_ast.span,
+                        format!(
+                            "cannot initialize variable '{}' with a void expression",
+                            v.name.node
+                        ),
+                    );
+                    (TyKind::Any, HirExpr::NoneLit)
+                } else {
+                    (inferred, init_expr)
+                }
+            }
+        };
+
+        let had_const_errors = self.diagnostics.diagnostics.len() > diag_before;
+        let shadowed_top_vars: HashMap<String, TyKind> = self
+            .scopes
+            .first()
+            .map(|s| s.iter().map(|(k, vi)| (k.clone(), vi.ty.clone())).collect())
+            .unwrap_or_default();
+
+        // Top-level `const` takes lexical precedence at top level over any earlier `let` of the same name.
+        if let Some(root_scope) = self.scopes.first_mut() {
+            root_scope.remove(&v.name.node);
+        }
+        self.narrowed_non_null.remove(&v.name.node);
+
+        if !had_const_errors {
+            if let Some((folded_val, folded_ty)) = self.try_fold_tier1_const_decl(
+                init_ast,
+                annotated_ty.as_ref(),
+                &self.active_top_level_consts,
+                &shadowed_top_vars,
+            ) {
+                let info = ModuleConstInfo {
+                    ty: folded_ty,
+                    value: Some(folded_val),
+                    slot_key: None,
+                    closure_param_tys: None,
+                    closure_ret_ty: None,
+                    is_imported: false,
+                };
+                self.module_consts.insert(v.name.node.clone(), info.clone());
+                self.active_top_level_consts
+                    .insert(v.name.node.clone(), info);
+                return;
+            }
+        }
+
+        let slot_key = self.compute_const_slot_key(&v.name.node);
+        self.const_slot_names
+            .insert(slot_key, v.name.node.clone());
+        let (closure_param_tys, closure_ret_ty) = self.infer_expr_closure_sig(&coerced_init);
+        if closure_param_tys.is_some() || closure_ret_ty.is_some() {
+            self.module_const_closure_sigs.insert(
+                v.name.node.clone(),
+                (closure_param_tys.clone(), closure_ret_ty.clone()),
+            );
+        } else {
+            self.module_const_closure_sigs.remove(&v.name.node);
+        }
+
+        main_body.push(HirStmt::ModuleConstInit {
+            slot_key,
+            value: coerced_init,
+            ty: final_ty.clone(),
+        });
+
+        let info = ModuleConstInfo {
+            ty: final_ty,
+            value: None,
+            slot_key: Some(slot_key),
+            closure_param_tys,
+            closure_ret_ty,
+            is_imported: false,
+        };
+        self.module_consts.insert(v.name.node.clone(), info.clone());
+        self.active_top_level_consts
+            .insert(v.name.node.clone(), info);
     }
 
     fn register_class(
@@ -1156,7 +2363,9 @@ impl HirLowering {
                         !is_structure && f.annotations.iter().any(|a| a.name.node == "private");
                     let is_const = !f.mutable;
                     let default = f.default.as_ref().map(|def_expr| {
+                        self.in_function_depth += 1;
                         let lowered = self.lower_expr_with_expected(def_expr, Some(&ty));
+                        self.in_function_depth -= 1;
                         match self.coerce_expr_to(lowered.clone(), &ty) {
                             Some(coerced) => coerced,
                             None => {
@@ -1261,6 +2470,7 @@ impl HirLowering {
         is_static: bool,
     ) -> HirFunction {
         let saved_narrowed = std::mem::take(&mut self.narrowed_non_null);
+        self.in_function_depth += 1;
         self.push_scope();
 
         let mut params = Vec::new();
@@ -1342,6 +2552,7 @@ impl HirLowering {
         };
 
         self.pop_scope();
+        self.in_function_depth -= 1;
         self.narrowed_non_null = saved_narrowed;
 
         HirFunction {
@@ -1359,6 +2570,7 @@ impl HirLowering {
         let saved_narrowed = std::mem::take(&mut self.narrowed_non_null);
         let prev_class = self.current_class.take();
         let prev_in_init = self.in_init_of_class.take();
+        self.in_function_depth += 1;
         self.push_scope();
 
         let mut params = Vec::new();
@@ -1402,6 +2614,7 @@ impl HirLowering {
         };
 
         self.pop_scope();
+        self.in_function_depth -= 1;
         self.in_init_of_class = prev_in_init;
         self.current_class = prev_class;
         self.narrowed_non_null = saved_narrowed;
@@ -1422,6 +2635,7 @@ impl HirLowering {
         let prev_class = self.current_class.take();
         let prev_in_init = self.in_init_of_class.take();
         let prev_return_ty = self.current_return_ty.replace(TyKind::Void);
+        self.in_function_depth += 1;
         self.push_scope();
 
         let mut params = Vec::new();
@@ -1449,6 +2663,7 @@ impl HirLowering {
 
         let inner_body = self.lower_block(&it.body);
         self.pop_scope();
+        self.in_function_depth -= 1;
         self.current_return_ty = prev_return_ty;
         self.in_init_of_class = prev_in_init;
         self.current_class = prev_class;
@@ -1764,6 +2979,17 @@ impl HirLowering {
                     }
 
                     let Some(declared) = self.lookup_declared_var(name) else {
+                        if let Some(const_info) = self.lookup_visible_module_const(name).cloned() {
+                            self.diagnostics.error(
+                                a.span,
+                                format!("cannot assign to const variable '{}'", name),
+                            );
+                            let value = self.lower_expr_allow_await_with_expected(
+                                &a.value,
+                                Some(&const_info.ty),
+                            );
+                            return vec![HirStmt::Expr(value)];
+                        }
                         self.emit_undefined_var_diagnostic(name, a.target.span);
                         let value = self.lower_expr_allow_await_with_expected(&a.value, None);
                         return vec![HirStmt::Expr(value)];
@@ -1808,6 +3034,41 @@ impl HirLowering {
                     }]
                 }
                 ast::ExprKind::MemberAccess { object, field } => {
+                    if let ast::ExprKind::Ident(ref mod_name) = object.node {
+                        if !self.is_local_or_captured_var(mod_name)
+                            && !self.classes.contains_key(mod_name)
+                            && !self.enums.contains_key(mod_name)
+                        {
+                            if let Some(qmap) = self.qualified_module_consts.get(mod_name).cloned()
+                            {
+                                if let Some(const_info) = qmap.get(&field.node) {
+                                    self.diagnostics.error(
+                                        a.span,
+                                        format!(
+                                            "cannot assign to const variable '{}.{}'",
+                                            mod_name, field.node
+                                        ),
+                                    );
+                                    let value = self.lower_expr_allow_await_with_expected(
+                                        &a.value,
+                                        Some(&const_info.ty),
+                                    );
+                                    return vec![HirStmt::Expr(value)];
+                                } else {
+                                    self.diagnostics.error(
+                                        field.span,
+                                        format!(
+                                            "module '{}' has no exported constant '{}'",
+                                            mod_name, field.node
+                                        ),
+                                    );
+                                    let value =
+                                        self.lower_expr_allow_await_with_expected(&a.value, None);
+                                    return vec![HirStmt::Expr(value)];
+                                }
+                            }
+                        }
+                    }
                     let obj = self.lower_expr(object);
                     if let Some((field_idx, field_ty)) =
                         self.resolve_field_for_assign(&obj, &obj, field, a.target.span, a.span)
@@ -1846,7 +3107,30 @@ impl HirLowering {
                     match index {
                         ast::IndexKind::Single(idx_expr) => {
                             let idx = self.lower_expr(idx_expr);
-                            self.validate_index_assign_target(&obj_ty, &idx, idx_expr.span, a.span);
+                            if let Some(const_name) = self.find_const_container_root(&obj) {
+                                self.diagnostics.error(
+                                    a.span,
+                                    format!(
+                                        "cannot mutate const variable '{}' via index assignment",
+                                        const_name
+                                    ),
+                                );
+                                if matches!(obj_ty, TyKind::List(_) | TyKind::Vector) {
+                                    self.validate_index_assign_target(
+                                        &obj_ty,
+                                        &idx,
+                                        idx_expr.span,
+                                        a.span,
+                                    );
+                                }
+                            } else {
+                                self.validate_index_assign_target(
+                                    &obj_ty,
+                                    &idx,
+                                    idx_expr.span,
+                                    a.span,
+                                );
+                            }
                             let expected_elem = Self::expected_index_assign_elem_ty(&obj_ty);
                             let raw_val = self.lower_expr_allow_await_with_expected(
                                 &a.value,
@@ -1926,6 +3210,16 @@ impl HirLowering {
                 }
 
                 let Some(declared) = self.lookup_declared_var(name) else {
+                    if let Some(const_info) = self.lookup_visible_module_const(name).cloned() {
+                        self.diagnostics.error(
+                            a.span,
+                            format!("cannot assign to const variable '{}'", name),
+                        );
+                        let current = self.materialize_module_const_read(name, &const_info);
+                        let rhs = self.lower_expr(&a.value);
+                        let _ = self.make_checked_binary_hir(bin_op, current, rhs.clone(), a.span);
+                        return vec![HirStmt::Expr(rhs)];
+                    }
                     self.emit_undefined_var_diagnostic(name, a.target.span);
                     let rhs = self.lower_expr(&a.value);
                     return vec![HirStmt::Expr(rhs)];
@@ -1974,6 +3268,34 @@ impl HirLowering {
                 }]
             }
             ast::ExprKind::MemberAccess { object, field } => {
+                if let ast::ExprKind::Ident(ref mod_name) = object.node {
+                    if !self.is_local_or_captured_var(mod_name)
+                        && !self.classes.contains_key(mod_name)
+                        && !self.enums.contains_key(mod_name)
+                    {
+                        if let Some(qmap) = self.qualified_module_consts.get(mod_name).cloned() {
+                            if qmap.contains_key(&field.node) {
+                                self.diagnostics.error(
+                                    a.span,
+                                    format!(
+                                        "cannot assign to const variable '{}.{}'",
+                                        mod_name, field.node
+                                    ),
+                                );
+                            } else {
+                                self.diagnostics.error(
+                                    field.span,
+                                    format!(
+                                        "module '{}' has no exported constant '{}'",
+                                        mod_name, field.node
+                                    ),
+                                );
+                            }
+                            let rhs = self.lower_expr(&a.value);
+                            return vec![HirStmt::Expr(rhs)];
+                        }
+                    }
+                }
                 let mut stmts = Vec::new();
                 let lowered_obj = self.lower_expr(object);
                 let orig_obj = lowered_obj.clone();
@@ -2103,10 +3425,23 @@ impl HirLowering {
                 if let ast::IndexKind::Single(idx_expr) = index {
                     let mut stmts = Vec::new();
                     let lowered_obj = self.lower_expr(object);
+                    let const_root = self.find_const_container_root(&lowered_obj);
+                    if let Some(ref const_name) = const_root {
+                        self.diagnostics.error(
+                            a.span,
+                            format!(
+                                "cannot mutate const variable '{}' via index assignment",
+                                const_name
+                            ),
+                        );
+                    }
                     let obj_ty = lowered_obj.ty();
                     let obj_ref = if matches!(
                         lowered_obj,
-                        HirExpr::SelfExpr(_) | HirExpr::Var { .. }
+                        HirExpr::SelfExpr(_)
+                            | HirExpr::Var { .. }
+                            | HirExpr::CaptureGet { .. }
+                            | HirExpr::ModuleConstGet { .. }
                     ) {
                         lowered_obj
                     } else {
@@ -2123,7 +3458,14 @@ impl HirLowering {
                         }
                     };
                     let lowered_idx = self.lower_expr(idx_expr);
-                    self.validate_index_assign_target(&obj_ty, &lowered_idx, idx_expr.span, a.span);
+                    if const_root.is_none() || matches!(obj_ty, TyKind::List(_) | TyKind::Vector) {
+                        self.validate_index_assign_target(
+                            &obj_ty,
+                            &lowered_idx,
+                            idx_expr.span,
+                            a.span,
+                        );
+                    }
                     let idx_ref = if matches!(
                         lowered_idx,
                         HirExpr::IntLit(_)
@@ -2186,7 +3528,10 @@ impl HirLowering {
 
     fn is_pure_compound_field_place(expr: &HirExpr) -> bool {
         match expr {
-            HirExpr::SelfExpr(_) | HirExpr::Var { .. } | HirExpr::CaptureGet { .. } => true,
+            HirExpr::SelfExpr(_)
+            | HirExpr::Var { .. }
+            | HirExpr::CaptureGet { .. }
+            | HirExpr::ModuleConstGet { .. } => true,
             HirExpr::FieldGet { object, .. } => Self::is_pure_compound_field_place(object),
             _ => false,
         }
@@ -2305,12 +3650,19 @@ impl HirLowering {
             | (ast::ExprKind::NoneLiteral, ast::ExprKind::Ident(name)) => name,
             _ => return None,
         };
-        let declared = self.lookup_declared_var(candidate)?;
-        if matches!(declared.ty, TyKind::Nullable(_)) {
-            Some(candidate.clone())
-        } else {
-            None
+        if let Some(declared) = self.lookup_declared_var(candidate) {
+            return if matches!(declared.ty, TyKind::Nullable(_)) {
+                Some(candidate.clone())
+            } else {
+                None
+            };
         }
+        if let Some(const_info) = self.lookup_visible_module_const(candidate) {
+            if matches!(const_info.ty, TyKind::Nullable(_)) {
+                return Some(candidate.clone());
+            }
+        }
+        None
     }
 
     fn unwrap_grouped(mut expr: &ast::Expr) -> &ast::Expr {
@@ -2771,6 +4123,9 @@ impl HirLowering {
                         ty,
                     };
                 }
+                if let Some(info) = self.lookup_visible_module_const(name).cloned() {
+                    return self.materialize_module_const_read(name, &info);
+                }
                 self.emit_undefined_var_diagnostic(name, expr.span);
                 HirExpr::Var {
                     name: name.clone(),
@@ -2970,6 +4325,17 @@ impl HirLowering {
                                 name: name.clone(),
                                 ty: declared.ty,
                             };
+                        }
+                    } else if let Some(info) = self.lookup_visible_module_const(name).cloned() {
+                        if info.ty.is_nullable() {
+                            if let Some(ref val) = info.value {
+                                return Self::materialize_tier1_const(val, &info.ty);
+                            } else if let Some(slot_key) = info.slot_key {
+                                return HirExpr::ModuleConstGet {
+                                    slot_key,
+                                    ty: info.ty,
+                                };
+                            }
                         }
                     }
                 }
@@ -3589,6 +4955,75 @@ impl HirLowering {
         call_span: Span,
     ) -> HirExpr {
         if let ast::ExprKind::MemberAccess { object, field } = &callee.node {
+            if let ast::ExprKind::Ident(ref mod_name) = object.node {
+                if !self.is_local_or_captured_var(mod_name)
+                    && !self.classes.contains_key(mod_name)
+                    && !self.enums.contains_key(mod_name)
+                {
+                    if let Some(qmap) = self.qualified_module_consts.get(mod_name).cloned() {
+                        if let Some(const_info) = qmap.get(&field.node) {
+                            let qual_label = format!("{}.{}", mod_name, field.node);
+                            let eff_ty = if self.narrowed_non_null.contains(&qual_label) {
+                                const_info.ty.non_null().clone()
+                            } else {
+                                const_info.ty.clone()
+                            };
+                            if matches!(eff_ty, TyKind::Closure | TyKind::Any) {
+                                let opt_param_tys = const_info.closure_param_tys.as_deref();
+                                let lowered_args = self.lower_closure_call_args(
+                                    &qual_label,
+                                    opt_param_tys,
+                                    args,
+                                    call_span,
+                                );
+                                let ret_ty = const_info
+                                    .closure_ret_ty
+                                    .clone()
+                                    .unwrap_or(TyKind::Int64);
+                                let closure_expr =
+                                    self.materialize_module_const_read(&qual_label, const_info);
+                                let closure_box = if closure_expr.ty() == TyKind::Closure {
+                                    closure_expr
+                                } else {
+                                    HirExpr::BitCast {
+                                        expr: Box::new(closure_expr),
+                                        ty: TyKind::Closure,
+                                    }
+                                };
+                                return HirExpr::ClosureCall {
+                                    closure: Box::new(closure_box),
+                                    args: lowered_args,
+                                    ret_ty,
+                                };
+                            } else {
+                                for a in args {
+                                    let _ = self.lower_expr(&a.value);
+                                }
+                                self.diagnostics.error(
+                                    call_span,
+                                    format!(
+                                        "cannot call variable '{}' of non-callable type '{}'",
+                                        qual_label, eff_ty
+                                    ),
+                                );
+                                return Self::poison_expr();
+                            }
+                        } else {
+                            for a in args {
+                                let _ = self.lower_expr(&a.value);
+                            }
+                            self.diagnostics.error(
+                                field.span,
+                                format!(
+                                    "module '{}' has no exported constant '{}'",
+                                    mod_name, field.node
+                                ),
+                            );
+                            return Self::poison_expr();
+                        }
+                    }
+                }
+            }
             return self.lower_method_call(object, field, args, call_span);
         }
 
@@ -3654,6 +5089,58 @@ impl HirLowering {
                     self.diagnostics.error(
                         call_span,
                         format!("cannot call variable '{}' of non-callable type '{}'", name, var_ty),
+                    );
+                    return Self::poison_expr();
+                }
+            }
+            if let Some(const_info) = self.lookup_visible_module_const(name).cloned() {
+                let eff_ty = if self.narrowed_non_null.contains(name) {
+                    const_info.ty.non_null().clone()
+                } else {
+                    const_info.ty.clone()
+                };
+                if matches!(eff_ty, TyKind::Closure | TyKind::Any) {
+                    let (opt_param_tys, opt_ret_ty) = self
+                        .module_const_closure_sigs
+                        .get(name)
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            (
+                                const_info.closure_param_tys.clone(),
+                                const_info.closure_ret_ty.clone(),
+                            )
+                        });
+                    let lowered_args = self.lower_closure_call_args(
+                        name,
+                        opt_param_tys.as_deref(),
+                        args,
+                        call_span,
+                    );
+                    let ret_ty = opt_ret_ty.unwrap_or(TyKind::Int64);
+                    let closure_expr = self.materialize_module_const_read(name, &const_info);
+                    let closure_box = if closure_expr.ty() == TyKind::Closure {
+                        closure_expr
+                    } else {
+                        HirExpr::BitCast {
+                            expr: Box::new(closure_expr),
+                            ty: TyKind::Closure,
+                        }
+                    };
+                    return HirExpr::ClosureCall {
+                        closure: Box::new(closure_box),
+                        args: lowered_args,
+                        ret_ty,
+                    };
+                } else {
+                    for a in args {
+                        let _ = self.lower_expr(&a.value);
+                    }
+                    self.diagnostics.error(
+                        call_span,
+                        format!(
+                            "cannot call variable '{}' of non-callable type '{}'",
+                            name, eff_ty
+                        ),
                     );
                     return Self::poison_expr();
                 }
@@ -3892,6 +5379,15 @@ impl HirLowering {
                         return HirExpr::NoneLit;
                     }
                     let list = self.lower_expr(&args[0].value);
+                    if let Some(const_name) = self.find_const_container_root(&list) {
+                        self.diagnostics.error(
+                            call_span,
+                            format!(
+                                "cannot mutate const variable '{}' via 'append'",
+                                const_name
+                            ),
+                        );
+                    }
                     let list_ty = list.ty();
                     if !matches!(list_ty, TyKind::List(_) | TyKind::Any) {
                         self.diagnostics.error(
@@ -4176,6 +5672,76 @@ impl HirLowering {
             return Self::poison_expr();
         }
 
+        if obj_ty == TyKind::String {
+            match method {
+                "byte_len" => {
+                    if !args.is_empty() {
+                        for a in args {
+                            let _ = self.lower_expr(&a.value);
+                        }
+                        self.diagnostics.error(
+                            call_span,
+                            format!("'str.byte_len' expects 0 argument(s), found {}", args.len()),
+                        );
+                        return Self::poison_expr();
+                    }
+                    return HirExpr::RuntimeIntrinsic {
+                        func: "talqor_str_byte_len".to_string(),
+                        args: vec![obj],
+                        arg_types: vec![TyKind::String],
+                        ret_ty: TyKind::Int64,
+                    };
+                }
+                "byte_at" => {
+                    let diag_before = self.diagnostics.diagnostics.len();
+                    let lowered_args = self.lower_and_check_args(
+                        "str.byte_at",
+                        &[TyKind::Int64],
+                        1,
+                        false,
+                        false,
+                        args,
+                        call_span,
+                    );
+                    if self.diagnostics.diagnostics.len() > diag_before || lowered_args.len() != 1 {
+                        return Self::poison_expr();
+                    }
+                    let idx_expr = lowered_args.into_iter().next().unwrap();
+                    return HirExpr::RuntimeIntrinsic {
+                        func: "talqor_str_byte_at".to_string(),
+                        args: vec![obj, idx_expr],
+                        arg_types: vec![TyKind::String, TyKind::Int64],
+                        ret_ty: TyKind::Int64,
+                    };
+                }
+                "byte_slice" => {
+                    let diag_before = self.diagnostics.diagnostics.len();
+                    let lowered_args = self.lower_and_check_args(
+                        "str.byte_slice",
+                        &[TyKind::Int64, TyKind::Int64],
+                        2,
+                        false,
+                        false,
+                        args,
+                        call_span,
+                    );
+                    if self.diagnostics.diagnostics.len() > diag_before || lowered_args.len() != 2 {
+                        return Self::poison_expr();
+                    }
+                    let mut it = lowered_args.into_iter();
+                    let start_expr = it.next().unwrap();
+                    let end_expr = it.next().unwrap();
+                    return HirExpr::RuntimeIntrinsic {
+                        func: "talqor_str_byte_slice_checked".to_string(),
+                        args: vec![obj, start_expr, end_expr],
+                        arg_types: vec![TyKind::String, TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::String,
+                    };
+                }
+                _ => {}
+            }
+        }
+
         if let Some(class_name) = Self::object_class_name(&obj).map(|s| s.to_string()) {
             if let Some(info) = self.classes.get(&class_name).cloned() {
                 if !info.methods.contains_key(method) {
@@ -4312,6 +5878,22 @@ impl HirLowering {
                         self.diagnostics.error(
                             field.span,
                             format!("class '{}' has no static member '{}'", name, field.node),
+                        );
+                        return Self::poison_expr();
+                    }
+                }
+
+                if let Some(qmap) = self.qualified_module_consts.get(name).cloned() {
+                    if let Some(const_info) = qmap.get(&field.node) {
+                        let qual_name = format!("{}.{}", name, field.node);
+                        return self.materialize_module_const_read(&qual_name, const_info);
+                    } else {
+                        self.diagnostics.error(
+                            field.span,
+                            format!(
+                                "module '{}' has no exported constant '{}'",
+                                name, field.node
+                            ),
                         );
                         return Self::poison_expr();
                     }
@@ -4543,7 +6125,9 @@ impl HirLowering {
                 args.push(hir_def.clone());
             } else if let Some(Some(ast_def)) = info.field_defaults_ast.get(idx) {
                 let fty = info.fields.get(idx).map(|(_, t, _)| t);
+                self.in_function_depth += 1;
                 let lowered = self.lower_expr_with_expected(ast_def, fty);
+                self.in_function_depth -= 1;
                 let coerced = fty
                     .and_then(|t| self.coerce_expr_to(lowered.clone(), t))
                     .unwrap_or(lowered);
@@ -4812,7 +6396,12 @@ impl HirLowering {
                 };
                 if let Some(ste) = step {
                     let lowered = self.lower_expr(ste);
-                    if !matches!(lowered.ty(), TyKind::Int64 | TyKind::Any) {
+                    if obj_ty == TyKind::String {
+                        self.diagnostics.error(
+                            ste.span,
+                            "string slice step is not supported".to_string(),
+                        );
+                    } else if !matches!(lowered.ty(), TyKind::Int64 | TyKind::Any) {
                         self.diagnostics.error(
                             ste.span,
                             format!("slice step must be 'int', found '{}'", lowered.ty()),
@@ -4839,7 +6428,10 @@ impl HirLowering {
                 return true;
             }
         }
-        self.lookup_declared_var(name).is_some()
+        if self.lookup_declared_var(name).is_some() {
+            return true;
+        }
+        name != "self" && self.lookup_visible_module_const(name).is_some()
     }
 
     fn object_class_name(expr: &HirExpr) -> Option<String> {
@@ -5000,6 +6592,19 @@ impl HirLowering {
                         }
                     }
                     break;
+                }
+                HirExpr::ModuleConstGet { slot_key, .. } => {
+                    let const_name = self
+                        .const_slot_names
+                        .get(slot_key)
+                        .map(|s| s.as_str())
+                        .unwrap_or("<const>");
+                    self.diagnostics
+                        .error(span, format_const_var_err(const_name));
+                    break;
+                }
+                HirExpr::BitCast { expr: inner, .. } => {
+                    curr = inner;
                 }
                 HirExpr::FieldGet {
                     object: parent,
@@ -5448,7 +7053,8 @@ impl HirLowering {
             HirStmt::Raise { expr }
             | HirStmt::Giveup { expr }
             | HirStmt::Yield { expr, .. }
-            | HirStmt::CaptureSet { value: expr, .. } => {
+            | HirStmt::CaptureSet { value: expr, .. }
+            | HirStmt::ModuleConstInit { value: expr, .. } => {
                 self.hir_expr_mutates_self(expr, owner_struct)
             }
         }
@@ -5484,6 +7090,7 @@ impl HirLowering {
             | HirExpr::Var { .. }
             | HirExpr::ClosureCreate { .. }
             | HirExpr::CaptureGet { .. }
+            | HirExpr::ModuleConstGet { .. }
             | HirExpr::SelfExpr(_) => false,
             HirExpr::Binary { left, right, .. }
             | HirExpr::ListFill {
@@ -6819,7 +8426,8 @@ impl HirLowering {
             ast::ExprKind::Ident(name) => env
                 .get(name)
                 .cloned()
-                .or_else(|| self.lookup_var(name)),
+                .or_else(|| self.lookup_var(name))
+                .or_else(|| self.module_consts.get(name).map(|c| c.ty.clone())),
             ast::ExprKind::UnaryOp { op, operand } => match op {
                 ast::UnaryOp::Not => Some(TyKind::Bool),
                 ast::UnaryOp::BitNot => Some(TyKind::Int64),
@@ -6861,6 +8469,17 @@ impl HirLowering {
                 {
                     Some(TyKind::Int64)
                 }
+                ast::ExprKind::Ident(name)
+                    if !env.contains_key(name)
+                        && !self.is_local_or_captured_var(name)
+                        && !self.classes.contains_key(name)
+                        && self.qualified_module_consts.contains_key(name) =>
+                {
+                    self.qualified_module_consts
+                        .get(name)
+                        .and_then(|q| q.get(&field.node))
+                        .map(|c| c.ty.clone())
+                }
                 ast::ExprKind::SelfExpr => {
                     if let Some(kf) = known_fields {
                         if let Some(ty) = kf.get(&field.node) {
@@ -6891,58 +8510,90 @@ impl HirLowering {
                     ast::IndexKind::Single(_) => Some(Self::index_get_ret_ty(&obj_ty)),
                 }
             }
-            ast::ExprKind::Call { callee, args } => match &callee.node {
-                ast::ExprKind::Ident(name) => match name.as_str() {
-                    "print" | "append" => Some(TyKind::Void),
-                    "str" | "type" => Some(TyKind::String),
-                    "len" | "int" => Some(TyKind::Int64),
-                    "float" => Some(TyKind::Float64),
-                    "range" => Some(TyKind::Iterator),
-                    "run_task" => {
-                        if let Some(first_arg) = args.first() {
-                            if let ast::ExprKind::Call {
-                                callee: inner_callee,
-                                ..
-                            } = &first_arg.value.node
-                            {
-                                if let ast::ExprKind::Ident(fn_name) = &inner_callee.node {
-                                    if let Some(sig) = self.functions.get(fn_name) {
-                                        if sig.is_async && sig.return_ty != TyKind::Void {
-                                            return Some(sig.return_ty.clone());
+            ast::ExprKind::Call { callee, args } => match &Self::unwrap_grouped(callee).node {
+                ast::ExprKind::Ident(name) => {
+                    if matches!(env.get(name), None | Some(TyKind::Closure | TyKind::Any)) {
+                        let const_ret = self
+                            .module_const_closure_sigs
+                            .get(name)
+                            .and_then(|(_, r)| r.clone())
+                            .or_else(|| {
+                                self.module_consts
+                                    .get(name)
+                                    .and_then(|c| c.closure_ret_ty.clone())
+                            });
+                        if let Some(ret_ty) = const_ret {
+                            return if ret_ty != TyKind::Void {
+                                Some(ret_ty)
+                            } else {
+                                None
+                            };
+                        }
+                        if self
+                            .module_consts
+                            .get(name)
+                            .map_or(false, |c| c.ty == TyKind::Closure)
+                        {
+                            return Some(TyKind::Int64);
+                        }
+                    }
+                    match name.as_str() {
+                        "print" | "append" => Some(TyKind::Void),
+                        "str" | "type" => Some(TyKind::String),
+                        "len" | "int" => Some(TyKind::Int64),
+                        "float" => Some(TyKind::Float64),
+                        "range" => Some(TyKind::Iterator),
+                        "run_task" => {
+                            if let Some(first_arg) = args.first() {
+                                if let ast::ExprKind::Call {
+                                    callee: inner_callee,
+                                    ..
+                                } = &first_arg.value.node
+                                {
+                                    if let ast::ExprKind::Ident(fn_name) = &inner_callee.node {
+                                        if let Some(sig) = self.functions.get(fn_name) {
+                                            if sig.is_async && sig.return_ty != TyKind::Void {
+                                                return Some(sig.return_ty.clone());
+                                            }
                                         }
                                     }
                                 }
                             }
+                            Some(TyKind::Int64)
                         }
-                        Some(TyKind::Int64)
+                        _ => {
+                            if let Some(sig) = self.functions.get(name) {
+                                let ty = if sig.is_async {
+                                    TyKind::Task
+                                } else {
+                                    sig.return_ty.clone()
+                                };
+                                return if ty != TyKind::Void { Some(ty) } else { None };
+                            }
+                            if is_stdlib_intrinsic(name) {
+                                let arg_tys: Vec<Option<TyKind>> = args
+                                    .iter()
+                                    .map(|a| {
+                                        self.infer_ast_expr_ty(
+                                            &a.value,
+                                            env,
+                                            owner_class,
+                                            known_fields,
+                                        )
+                                    })
+                                    .collect();
+                                return Self::infer_stdlib_intrinsic_return_ty(name, &arg_tys);
+                            }
+                            if !env.contains_key(name)
+                                && !self.is_local_or_captured_var(name)
+                                && self.classes.contains_key(name)
+                            {
+                                return Some(TyKind::Class(name.clone()));
+                            }
+                            None
+                        }
                     }
-                    _ => {
-                        if let Some(sig) = self.functions.get(name) {
-                            let ty = if sig.is_async {
-                                TyKind::Task
-                            } else {
-                                sig.return_ty.clone()
-                            };
-                            return if ty != TyKind::Void { Some(ty) } else { None };
-                        }
-                        if is_stdlib_intrinsic(name) {
-                            let arg_tys: Vec<Option<TyKind>> = args
-                                .iter()
-                                .map(|a| {
-                                    self.infer_ast_expr_ty(&a.value, env, owner_class, known_fields)
-                                })
-                                .collect();
-                            return Self::infer_stdlib_intrinsic_return_ty(name, &arg_tys);
-                        }
-                        if !env.contains_key(name)
-                            && !self.is_local_or_captured_var(name)
-                            && self.classes.contains_key(name)
-                        {
-                            return Some(TyKind::Class(name.clone()));
-                        }
-                        None
-                    }
-                },
+                }
                 ast::ExprKind::MemberAccess { object, field } => {
                     if let ast::ExprKind::Ident(name) = &object.node {
                         if !env.contains_key(name) && !self.is_local_or_captured_var(name) {
@@ -6952,17 +8603,42 @@ impl HirLowering {
                                         return Some(ty.clone());
                                     }
                                 }
+                            } else if !self.enums.contains_key(name) {
+                                if let Some(cinfo) = self
+                                    .qualified_module_consts
+                                    .get(name)
+                                    .and_then(|q| q.get(&field.node))
+                                {
+                                    if let Some(ref ret_ty) = cinfo.closure_ret_ty {
+                                        return if *ret_ty != TyKind::Void {
+                                            Some(ret_ty.clone())
+                                        } else {
+                                            None
+                                        };
+                                    }
+                                    if matches!(cinfo.ty, TyKind::Closure | TyKind::Any) {
+                                        return Some(TyKind::Int64);
+                                    }
+                                }
                             }
                         }
                     }
-                    let target_cls = if matches!(object.node, ast::ExprKind::SelfExpr) {
-                        owner_class.map(|s| s.to_string())
+                    let obj_ty = if matches!(object.node, ast::ExprKind::SelfExpr) {
+                        owner_class.map(|s| TyKind::Class(s.to_string()))
                     } else {
                         self.infer_ast_expr_ty(object, env, owner_class, known_fields)
-                            .and_then(|t| t.non_null().class_name().map(|s| s.to_string()))
                     };
-                    if let Some(cls_name) = target_cls {
-                        if let Some(info) = self.classes.get(&cls_name) {
+                    if obj_ty == Some(TyKind::String) {
+                        match field.node.as_str() {
+                            "byte_len" | "byte_at" => return Some(TyKind::Int64),
+                            "byte_slice" => return Some(TyKind::String),
+                            _ => {}
+                        }
+                    }
+                    if let Some(cls_name) =
+                        obj_ty.as_ref().and_then(|t| t.non_null().class_name())
+                    {
+                        if let Some(info) = self.classes.get(cls_name) {
                             if let Some(ty) = info.methods.get(&field.node) {
                                 if *ty != TyKind::Void {
                                     return Some(ty.clone());
@@ -7006,10 +8682,6 @@ impl HirLowering {
         arg_tys: &[Option<TyKind>],
     ) -> Option<TyKind> {
         match name {
-            "sqrt" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "atan2" | "log"
-            | "log10" | "log2" | "exp" | "floor" | "ceil" | "round" | "now_unix"
-            | "vector_sum" | "vector_mean" | "vector_std" | "vector_dot" | "tensor_item"
-            | "py_to_float" => Some(TyKind::Float64),
             "abs" => match arg_tys.first().and_then(|t| t.as_ref()) {
                 Some(TyKind::Float64) => Some(TyKind::Float64),
                 _ => Some(TyKind::Int64),
@@ -7024,64 +8696,7 @@ impl HirLowering {
                     Some(TyKind::Int64)
                 }
             }
-            "upper" | "lower" | "trim" | "replace" | "read_line" | "read_file" | "dumps_dict"
-            | "pretty_dict" | "dumps_list" | "pretty_list" | "arg_at" | "cwd" | "env" | "join"
-            | "basename" | "dirname" | "stem" | "extension" | "normalize" | "sha1" | "sha256"
-            | "tensor_get_backend" | "tensor_backend_of" | "tensor_device_of" | "py_to_str" => {
-                Some(TyKind::String)
-            }
-            "contains" | "starts_with" | "ends_with" | "write_file" | "file_exists"
-            | "tensor_requires_grad" | "tensor_set_backend" | "py_to_bool" => Some(TyKind::Bool),
-            "split" => Some(TyKind::list_of(TyKind::String)),
-            "tensor_data" => Some(TyKind::list_of(TyKind::Float64)),
-            "tensor_shape" => Some(TyKind::list_of(TyKind::Int64)),
-            "tensor_module_parameters" => Some(TyKind::list_of(TyKind::Tensor)),
-            "loads_array" | "tensor_module_new" | "py_to_list" => Some(TyKind::untyped_list()),
-            "loads_object" | "py_to_dict" => Some(TyKind::Dict),
-            "arg_count" | "now_ms" | "tensor_rank" | "tensor_numel" | "brook_new"
-            | "py_to_int" => Some(TyKind::Int64),
-            "vector_from_list" | "vector_add" | "vector_sub" | "vector_scale" => {
-                Some(TyKind::Vector)
-            }
-            "tensor_from_list"
-            | "tensor_from_list_grad"
-            | "tensor_zeros"
-            | "tensor_ones"
-            | "tensor_randn"
-            | "tensor_reshape"
-            | "tensor_view"
-            | "tensor_broadcast_to"
-            | "tensor_transpose"
-            | "tensor_slice"
-            | "tensor_contiguous"
-            | "tensor_add"
-            | "tensor_sub"
-            | "tensor_mul"
-            | "tensor_div"
-            | "tensor_matmul"
-            | "tensor_conv2d_valid"
-            | "tensor_embedding"
-            | "tensor_scale"
-            | "tensor_mean"
-            | "tensor_relu"
-            | "tensor_sigmoid"
-            | "tensor_softmax"
-            | "tensor_gelu"
-            | "tensor_grad"
-            | "tensor_layernorm"
-            | "tensor_rmsnorm"
-            | "tensor_dropout"
-            | "tensor_parameter"
-            | "tensor_mse"
-            | "tensor_bce"
-            | "tensor_cross_entropy"
-            | "tensor_to_device" => Some(TyKind::Tensor),
-            "timer_sleep" | "io_read_line_async" => Some(TyKind::Task),
-            "py_import" | "py_call" | "py_call_func" | "py_getattr" | "py_from_int"
-            | "py_from_float" | "py_from_str" | "py_from_bool" | "py_from_list"
-            | "py_from_dict" => Some(TyKind::PyObject),
-            "py_setattr" => Some(TyKind::None),
-            _ => None,
+            _ => stdlib_intrinsic_return_ty(name).filter(|ty| *ty != TyKind::Void),
         }
     }
 

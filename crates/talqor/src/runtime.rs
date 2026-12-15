@@ -7,12 +7,13 @@
 //! Phase 2: objects, collections, closures, iterators, exceptions.
 
 use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};
-use std::cell::RefCell;
-use std::collections::HashSet;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::mem::{align_of, size_of};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha1::Sha1;
@@ -3167,6 +3168,224 @@ pub extern "C" fn talqor_str_len(ptr: i64) -> i64 {
     }
     let s = unsafe { &*(ptr as *const String) };
     s.len() as i64
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_str_byte_len(ptr: i64) -> i64 {
+    if ptr == 0 {
+        return 0;
+    }
+    unsafe { string_ref(ptr) }.len() as i64
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_str_byte_at(ptr: i64, idx: i64) -> i64 {
+    if ptr == 0 {
+        raise_runtime_error("string byte index out of bounds");
+        return 0;
+    }
+    let bytes = unsafe { string_ref(ptr) }.as_bytes();
+    let len = bytes.len() as i64;
+    let norm = if idx < 0 { len.saturating_add(idx) } else { idx };
+    if (norm as u64) < (len as u64) {
+        bytes[norm as usize] as i64
+    } else {
+        raise_runtime_error("string byte index out of bounds");
+        0
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_str_byte_slice(ptr: i64, start: i64, end: i64) -> i64 {
+    if ptr == 0 {
+        return string_ptr(String::new());
+    }
+    let text = unsafe { string_ref(ptr) };
+    let len = text.len() as i64;
+    let raw_s = if start < 0 {
+        len.saturating_add(start).clamp(0, len) as usize
+    } else {
+        start.min(len) as usize
+    };
+    let raw_e = if end < 0 {
+        len.saturating_add(end).clamp(0, len) as usize
+    } else {
+        end.min(len) as usize
+    };
+    if !text.is_char_boundary(raw_s) || !text.is_char_boundary(raw_e) {
+        raise_runtime_error("string slice index is not on a UTF-8 character boundary");
+        return string_ptr(String::new());
+    }
+    let s = raw_s;
+    let e = raw_e.max(raw_s);
+    counter_add(&STRING_BYTES_COPIED, (e - s) as u64);
+    string_ptr(text[s..e].to_string())
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_str_byte_slice_checked(ptr: i64, start: i64, end: i64) -> i64 {
+    if ptr == 0 {
+        if start == 0 && end == 0 {
+            return string_ptr(String::new());
+        }
+        raise_runtime_error("string slice index out of bounds");
+        return string_ptr(String::new());
+    }
+    let text = unsafe { string_ref(ptr) };
+    let len = text.len() as i64;
+    if start < 0 || end < start || end > len {
+        raise_runtime_error("string slice index out of bounds");
+        return string_ptr(String::new());
+    }
+    let (s, e) = (start as usize, end as usize);
+    if !text.is_char_boundary(s) || !text.is_char_boundary(e) {
+        raise_runtime_error("string slice index is not on a UTF-8 character boundary");
+        return string_ptr(String::new());
+    }
+    counter_add(&STRING_BYTES_COPIED, (e - s) as u64);
+    string_ptr(text[s..e].to_string())
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_str_char_at(ptr: i64, idx: i64) -> i64 {
+    if ptr == 0 {
+        raise_runtime_error("string index out of bounds");
+        return string_ptr(String::new());
+    }
+    let text = unsafe { string_ref(ptr) };
+    let len = text.len() as i64;
+    let norm = if idx < 0 { len.saturating_add(idx) } else { idx };
+    if (norm as u64) >= (len as u64) {
+        raise_runtime_error("string index out of bounds");
+        return string_ptr(String::new());
+    }
+    let b_idx = norm as usize;
+    if !text.is_char_boundary(b_idx) {
+        raise_runtime_error("string index is not on a UTF-8 character boundary");
+        return string_ptr(String::new());
+    }
+    let ch = text[b_idx..].chars().next().unwrap();
+    let end = b_idx + ch.len_utf8();
+    counter_add(&STRING_BYTES_COPIED, (end - b_idx) as u64);
+    string_ptr(text[b_idx..end].to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Tier-2 Once-Evaluated Module Constant Storage (ADR 0013 §4.1)
+// ---------------------------------------------------------------------------
+
+static MODULE_CONSTS: OnceLock<RwLock<HashMap<i64, (i64, i64)>>> = OnceLock::new();
+
+#[inline]
+fn module_consts_store() -> &'static RwLock<HashMap<i64, (i64, i64)>> {
+    MODULE_CONSTS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_module_const_set(slot_key: i64, tag: i64, val: i64) {
+    let stored_val = if tag == TAG_BOOL {
+        i64::from(val != 0)
+    } else {
+        val
+    };
+    if stored_val != 0 && is_arc_tag(tag) {
+        talqor_arc_retain(tag, stored_val);
+    }
+    let previous = {
+        let mut guard = module_consts_store()
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.insert(slot_key, (tag, stored_val))
+    };
+    if let Some((old_tag, old_val)) = previous {
+        if old_val != 0 && is_arc_tag(old_tag) {
+            talqor_arc_release(old_tag, old_val);
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_module_const_get(slot_key: i64) -> i64 {
+    let (tag, val) = {
+        let guard = module_consts_store()
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.get(&slot_key).copied().unwrap_or((TAG_NONE, 0))
+    };
+    if val != 0 && is_arc_tag(tag) {
+        talqor_arc_retain(tag, val);
+    }
+    val
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_module_const_get_tag(slot_key: i64) -> i64 {
+    let guard = module_consts_store()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard
+        .get(&slot_key)
+        .map(|&(tag, _)| tag)
+        .unwrap_or(TAG_NONE)
+}
+
+#[cfg(test)]
+pub(crate) fn clear_module_consts_for_test(keys: &[i64]) {
+    let removed = {
+        let mut guard = module_consts_store()
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut out = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(entry) = guard.remove(key) {
+                out.push(entry);
+            }
+        }
+        out
+    };
+    for (tag, val) in removed {
+        if val != 0 && is_arc_tag(tag) {
+            talqor_arc_release(tag, val);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Thread-Local Extended.Any Call/Return Tag Channel (ADR 0013)
+// ---------------------------------------------------------------------------
+
+pub const MAX_ANY_ARG_TAG_SLOTS: usize = 32;
+
+thread_local! {
+    static ANY_ARG_TAGS: [Cell<i64>; MAX_ANY_ARG_TAG_SLOTS] =
+        std::array::from_fn(|_| Cell::new(TAG_INT));
+    static ANY_RET_TAG: Cell<i64> = const { Cell::new(TAG_INT) };
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_set_any_arg_tag(slot_idx: i64, tag: i64) {
+    if (slot_idx as u64) < (MAX_ANY_ARG_TAG_SLOTS as u64) {
+        ANY_ARG_TAGS.with(|slots| slots[slot_idx as usize].set(tag));
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_take_any_arg_tag(slot_idx: i64) -> i64 {
+    if (slot_idx as u64) < (MAX_ANY_ARG_TAG_SLOTS as u64) {
+        ANY_ARG_TAGS.with(|slots| slots[slot_idx as usize].replace(TAG_INT))
+    } else {
+        TAG_INT
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_set_any_ret_tag(tag: i64) {
+    ANY_RET_TAG.with(|slot| slot.set(tag));
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_take_any_ret_tag() -> i64 {
+    ANY_RET_TAG.with(|slot| slot.replace(TAG_INT))
 }
 
 /// range(stop) or range(start, stop) or range(start, stop, step) -> iterator
@@ -7818,6 +8037,336 @@ mod tests {
         talqor_arc_release(TAG_LIST, dyn_clone);
         talqor_arc_release(TAG_LIST, typed_strs);
         talqor_arc_release(TAG_STRING, s1);
+    }
+
+    #[test]
+    fn string_byte_primitives_and_char_at_enforce_utf8_boundaries_and_zero_alloc_byte_ops() {
+        talqor_clear_exception();
+
+        // "aé🚀z" -> 'a' (0..1), 'é' (1..3: C3 A9), '🚀' (3..7: F0 9F 9A 80), 'z' (7..8: 7A)
+        let sample = string_ptr("aé🚀z");
+        let empty = string_ptr("");
+        assert_eq!(talqor_str_byte_len(0), 0);
+        assert_eq!(talqor_str_byte_len(empty), 0);
+        assert_eq!(talqor_str_byte_len(sample), 8);
+
+        // Zero-allocation verification for `talqor_str_byte_len` and `talqor_str_byte_at`.
+        let expected_bytes: [i64; 8] = [0x61, 0xC3, 0xA9, 0xF0, 0x9F, 0x9A, 0x80, 0x7A];
+        {
+            let _guard = runtime_counter_test_lock();
+            runtime_counters_reset();
+            runtime_counters_set_enabled(true);
+
+            assert_eq!(talqor_str_byte_len(sample), 8);
+            for (idx, &expected) in expected_bytes.iter().enumerate() {
+                assert_eq!(talqor_str_byte_at(sample, idx as i64), expected);
+            }
+            assert_eq!(talqor_str_byte_at(sample, -1), 0x7A);
+            assert_eq!(talqor_str_byte_at(sample, -7), 0xC3);
+            assert_eq!(talqor_str_byte_at(sample, -8), 0x61);
+
+            let snap = runtime_counters_snapshot();
+            runtime_counters_set_enabled(false);
+            assert_eq!(snap.allocation_count, 0);
+            assert_eq!(snap.string_allocations, 0);
+            assert_eq!(snap.string_bytes_copied, 0);
+        }
+        assert_eq!(talqor_has_exception(), 0);
+
+        // `talqor_str_byte_at` null and out-of-bounds checks.
+        for (ptr, bad_idx) in [
+            (0, 0),
+            (empty, 0),
+            (sample, 8),
+            (sample, -9),
+            (sample, i64::MIN),
+            (sample, i64::MAX),
+        ] {
+            assert_eq!(talqor_str_byte_at(ptr, bad_idx), 0);
+            assert_eq!(talqor_has_exception(), 1);
+            let exc = talqor_get_exception();
+            assert_eq!(clone_string(exc), "string byte index out of bounds");
+            talqor_arc_release(TAG_STRING, exc);
+            talqor_clear_exception();
+        }
+
+        // `talqor_str_byte_slice` valid slices (positive, negative, open-ended `i64::MAX`, null).
+        let null_slice = talqor_str_byte_slice(0, 0, 4);
+        assert_eq!(talqor_has_exception(), 0);
+        assert_eq!(clone_string(null_slice), "");
+        talqor_arc_release(TAG_STRING, null_slice);
+
+        for (start, end, expected) in [
+            (0, 1, "a"),
+            (1, 3, "é"),
+            (3, 7, "🚀"),
+            (0, i64::MAX, "aé🚀z"),
+            (3, i64::MAX, "🚀z"),
+            (-5, -1, "🚀"),
+            (-1, i64::MAX, "z"),
+            (-100, 3, "aé"),
+            (3, 1, ""),
+        ] {
+            let sliced = talqor_str_byte_slice(sample, start, end);
+            assert_eq!(talqor_has_exception(), 0);
+            assert_eq!(clone_string(sliced), expected);
+            talqor_arc_release(TAG_STRING, sliced);
+        }
+
+        // `talqor_str_byte_slice` UTF-8 boundary violations (including reversed `end < start`
+        // where `end` splits a multi-byte scalar, such as `"aé🚀z"[3:2]`).
+        for (bad_start, bad_end) in [(2, 3), (1, 2), (3, 5), (-3, 8), (2, 0), (3, 2), (3, -6)] {
+            let fallback = talqor_str_byte_slice(sample, bad_start, bad_end);
+            assert_eq!(talqor_has_exception(), 1);
+            let exc = talqor_get_exception();
+            assert_eq!(
+                clone_string(exc),
+                "string slice index is not on a UTF-8 character boundary"
+            );
+            talqor_arc_release(TAG_STRING, exc);
+            talqor_clear_exception();
+            assert_eq!(clone_string(fallback), "");
+            talqor_arc_release(TAG_STRING, fallback);
+        }
+
+        // `talqor_str_byte_slice_checked` strict bounds + UTF-8 boundary enforcement.
+        let checked_null_empty = talqor_str_byte_slice_checked(0, 0, 0);
+        assert_eq!(talqor_has_exception(), 0);
+        assert_eq!(clone_string(checked_null_empty), "");
+        talqor_arc_release(TAG_STRING, checked_null_empty);
+
+        for (start, end, expected) in [
+            (0, 0, ""),
+            (0, 1, "a"),
+            (1, 3, "é"),
+            (3, 7, "🚀"),
+            (7, 8, "z"),
+            (0, 8, "aé🚀z"),
+            (8, 8, ""),
+        ] {
+            let sliced = talqor_str_byte_slice_checked(sample, start, end);
+            assert_eq!(talqor_has_exception(), 0);
+            assert_eq!(clone_string(sliced), expected);
+            talqor_arc_release(TAG_STRING, sliced);
+        }
+
+        for (ptr, oob_start, oob_end) in [
+            (0, 0, 1),
+            (0, -1, 0),
+            (empty, 0, 1),
+            (sample, -1, 3),
+            (sample, 3, 1),
+            (sample, 3, 2),
+            (sample, 0, 9),
+            (sample, 9, 9),
+            (sample, i64::MIN, 0),
+            (sample, 0, i64::MAX),
+        ] {
+            let fallback = talqor_str_byte_slice_checked(ptr, oob_start, oob_end);
+            assert_eq!(talqor_has_exception(), 1);
+            let exc = talqor_get_exception();
+            assert_eq!(clone_string(exc), "string slice index out of bounds");
+            talqor_arc_release(TAG_STRING, exc);
+            talqor_clear_exception();
+            assert_eq!(clone_string(fallback), "");
+            talqor_arc_release(TAG_STRING, fallback);
+        }
+
+        for (bad_start, bad_end) in [(1, 2), (2, 2), (2, 3), (3, 5), (4, 7)] {
+            let fallback = talqor_str_byte_slice_checked(sample, bad_start, bad_end);
+            assert_eq!(talqor_has_exception(), 1);
+            let exc = talqor_get_exception();
+            assert_eq!(
+                clone_string(exc),
+                "string slice index is not on a UTF-8 character boundary"
+            );
+            talqor_arc_release(TAG_STRING, exc);
+            talqor_clear_exception();
+            assert_eq!(clone_string(fallback), "");
+            talqor_arc_release(TAG_STRING, fallback);
+        }
+
+        // `talqor_str_char_at` valid scalar extraction.
+        for (idx, expected) in [
+            (0, "a"),
+            (1, "é"),
+            (3, "🚀"),
+            (7, "z"),
+            (-1, "z"),
+            (-5, "🚀"),
+            (-7, "é"),
+            (-8, "a"),
+        ] {
+            let ch = talqor_str_char_at(sample, idx);
+            assert_eq!(talqor_has_exception(), 0);
+            assert_eq!(clone_string(ch), expected);
+            talqor_arc_release(TAG_STRING, ch);
+        }
+
+        // `talqor_str_char_at` non-UTF-8 boundary vs out-of-bounds errors.
+        for mid_utf8_idx in [2, 4, 5, 6, -2, -4] {
+            let fallback = talqor_str_char_at(sample, mid_utf8_idx);
+            assert_eq!(talqor_has_exception(), 1);
+            let exc = talqor_get_exception();
+            assert_eq!(
+                clone_string(exc),
+                "string index is not on a UTF-8 character boundary"
+            );
+            talqor_arc_release(TAG_STRING, exc);
+            talqor_clear_exception();
+            assert_eq!(clone_string(fallback), "");
+            talqor_arc_release(TAG_STRING, fallback);
+        }
+
+        for (ptr, oob_idx) in [
+            (0, 0),
+            (empty, 0),
+            (sample, 8),
+            (sample, -9),
+            (sample, i64::MIN),
+            (sample, i64::MAX),
+        ] {
+            let fallback = talqor_str_char_at(ptr, oob_idx);
+            assert_eq!(talqor_has_exception(), 1);
+            let exc = talqor_get_exception();
+            assert_eq!(clone_string(exc), "string index out of bounds");
+            talqor_arc_release(TAG_STRING, exc);
+            talqor_clear_exception();
+            assert_eq!(clone_string(fallback), "");
+            talqor_arc_release(TAG_STRING, fallback);
+        }
+
+        talqor_arc_release(TAG_STRING, empty);
+        talqor_arc_release(TAG_STRING, sample);
+    }
+
+    #[test]
+    fn module_const_storage_normalizes_scalars_and_conserves_arc_across_overwrites_and_clear() {
+        const K_MISSING: i64 = -910_001;
+        const K_INT: i64 = -910_002;
+        const K_BOOL: i64 = -910_003;
+        const K_STR: i64 = -910_004;
+        const K_LIST: i64 = -910_005;
+
+        clear_module_consts_for_test(&[K_MISSING, K_INT, K_BOOL, K_STR, K_LIST]);
+
+        assert_eq!(talqor_module_const_get_tag(K_MISSING), TAG_NONE);
+        assert_eq!(talqor_module_const_get(K_MISSING), 0);
+
+        talqor_module_const_set(K_INT, TAG_INT, 123_456);
+        assert_eq!(talqor_module_const_get_tag(K_INT), TAG_INT);
+        assert_eq!(talqor_module_const_get(K_INT), 123_456);
+
+        talqor_module_const_set(K_BOOL, TAG_BOOL, -99);
+        assert_eq!(talqor_module_const_get_tag(K_BOOL), TAG_BOOL);
+        assert_eq!(talqor_module_const_get(K_BOOL), 1);
+        talqor_module_const_set(K_BOOL, TAG_BOOL, 0);
+        assert_eq!(talqor_module_const_get(K_BOOL), 0);
+
+        let _guard = runtime_counter_test_lock();
+        runtime_counters_reset();
+        runtime_counters_set_enabled(true);
+
+        let s1 = string_ptr("tier2-const-1");
+        let s2 = string_ptr("tier2-const-2");
+        let xs = talqor_typed_list_with_capacity(TAG_STRING, 1);
+        talqor_typed_list_push_ptr(xs, TAG_STRING, s1, 1);
+
+        // Store `s1` into `K_STR`, then drop local `s1` (still held by `K_STR` and `xs`).
+        talqor_module_const_set(K_STR, TAG_STRING, s1);
+        assert_eq!(unsafe { (*(s1 as *const TalqorString)).ref_count }, 3);
+        talqor_arc_release(TAG_STRING, s1);
+        assert_eq!(unsafe { (*(s1 as *const TalqorString)).ref_count }, 2);
+
+        // `get` retains +1 before returning.
+        let loaded_s1 = talqor_module_const_get(K_STR);
+        assert_eq!(loaded_s1, s1);
+        assert_eq!(talqor_module_const_get_tag(K_STR), TAG_STRING);
+        assert_eq!(unsafe { (*(s1 as *const TalqorString)).ref_count }, 3);
+        talqor_arc_release(TAG_STRING, loaded_s1);
+        assert_eq!(unsafe { (*(s1 as *const TalqorString)).ref_count }, 2);
+
+        // Self-overwrite retains before releasing old entry.
+        talqor_module_const_set(K_STR, TAG_STRING, s1);
+        assert_eq!(unsafe { (*(s1 as *const TalqorString)).ref_count }, 2);
+
+        // Overwriting `K_STR` with `s2` releases `s1` (leaving only `xs`'s ref) and retains `s2`.
+        talqor_module_const_set(K_STR, TAG_STRING, s2);
+        assert_eq!(unsafe { (*(s1 as *const TalqorString)).ref_count }, 1);
+        assert_eq!(unsafe { (*(s2 as *const TalqorString)).ref_count }, 2);
+        talqor_arc_release(TAG_STRING, s2);
+        assert_eq!(unsafe { (*(s2 as *const TalqorString)).ref_count }, 1);
+
+        // Store `xs` into `K_LIST` and release local `xs`.
+        talqor_module_const_set(K_LIST, TAG_LIST, xs);
+        assert_eq!(unsafe { (*(xs as *const TalqorList)).ref_count }, 2);
+        talqor_arc_release(TAG_LIST, xs);
+        assert_eq!(unsafe { (*(xs as *const TalqorList)).ref_count }, 1);
+
+        let loaded_xs = talqor_module_const_get(K_LIST);
+        assert_eq!(loaded_xs, xs);
+        assert_eq!(talqor_module_const_get_tag(K_LIST), TAG_LIST);
+        assert_eq!(talqor_list_len(loaded_xs), 1);
+        talqor_arc_release(TAG_LIST, loaded_xs);
+
+        // Clearing test keys releases all remaining ARC entries (`s2` and `xs` -> `s1`).
+        clear_module_consts_for_test(&[K_INT, K_BOOL, K_STR, K_LIST]);
+        assert_eq!(talqor_module_const_get_tag(K_STR), TAG_NONE);
+        assert_eq!(talqor_module_const_get(K_STR), 0);
+        assert_eq!(talqor_module_const_get_tag(K_LIST), TAG_NONE);
+        assert_eq!(talqor_module_const_get(K_LIST), 0);
+
+        let snap = runtime_counters_snapshot();
+        runtime_counters_set_enabled(false);
+        assert_eq!(snap.allocation_count, 3);
+        assert_eq!(snap.arc_deallocations, 3);
+    }
+
+    #[test]
+    fn any_call_return_tag_channel_is_zero_alloc_consumes_slots_and_bounds_checks_indices() {
+        // Clean any prior state across all 32 parameter slots and return slot.
+        for slot in 0..MAX_ANY_ARG_TAG_SLOTS as i64 {
+            let _ = talqor_take_any_arg_tag(slot);
+        }
+        let _ = talqor_take_any_ret_tag();
+
+        let _guard = runtime_counter_test_lock();
+        runtime_counters_reset();
+        runtime_counters_set_enabled(true);
+
+        // Default unpopulated slots return TAG_INT.
+        for slot in 0..MAX_ANY_ARG_TAG_SLOTS as i64 {
+            assert_eq!(talqor_take_any_arg_tag(slot), TAG_INT);
+        }
+        assert_eq!(talqor_take_any_ret_tag(), TAG_INT);
+
+        // Set and take across first, middle, and last valid parameter slots plus return slot.
+        talqor_set_any_arg_tag(0, TAG_STRING);
+        talqor_set_any_arg_tag(15, TAG_FLOAT);
+        talqor_set_any_arg_tag(31, TAG_OBJECT);
+        talqor_set_any_ret_tag(TAG_LIST);
+
+        // Out-of-bounds parameter slot indices safely no-op and return TAG_INT.
+        for bad_slot in [-1, -99, 32, 100, i64::MIN, i64::MAX] {
+            talqor_set_any_arg_tag(bad_slot, TAG_DICT);
+            assert_eq!(talqor_take_any_arg_tag(bad_slot), TAG_INT);
+        }
+
+        // Taking consumes each tag once and resets the slot back to TAG_INT.
+        assert_eq!(talqor_take_any_arg_tag(0), TAG_STRING);
+        assert_eq!(talqor_take_any_arg_tag(0), TAG_INT);
+        assert_eq!(talqor_take_any_arg_tag(15), TAG_FLOAT);
+        assert_eq!(talqor_take_any_arg_tag(15), TAG_INT);
+        assert_eq!(talqor_take_any_arg_tag(31), TAG_OBJECT);
+        assert_eq!(talqor_take_any_arg_tag(31), TAG_INT);
+        assert_eq!(talqor_take_any_ret_tag(), TAG_LIST);
+        assert_eq!(talqor_take_any_ret_tag(), TAG_INT);
+
+        let snap = runtime_counters_snapshot();
+        runtime_counters_set_enabled(false);
+        assert_eq!(snap.allocation_count, 0);
+        assert_eq!(snap.allocation_bytes, 0);
+        assert_eq!(snap.string_allocations, 0);
     }
 
     #[cfg(feature = "python")]

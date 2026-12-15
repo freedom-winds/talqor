@@ -15,8 +15,9 @@ mod nodes;
 mod ty;
 
 pub use nodes::{
-    HirClass, HirExpr, HirExternFunction, HirField, HirFunction, HirLowering, HirModule, HirParam,
-    HirStmt, ModuleResolutionContext, ResolvedPackageEnvironment, ResolvedPackageModule,
+    HirClass, HirConstValue, HirExpr, HirExternFunction, HirField, HirFunction, HirLowering,
+    HirModule, HirParam, HirStmt, ModuleConstInfo, ModuleResolutionContext,
+    ResolvedPackageEnvironment, ResolvedPackageModule,
 };
 pub use ty::TyKind;
 
@@ -2762,5 +2763,1070 @@ mod tests {
             &bad_vararg_src[dv.span.start as usize..dv.span.end as usize],
             "\"bad\""
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Milestone 2C tests: cross-function & cross-module two-tier `const`,
+    // O(1) string byte intrinsics, and string slice step validation
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn tier1_module_consts_fold_across_functions_methods_and_closures_with_zero_captures() {
+        let hir = source_to_hir(
+            r#"
+            class Node {
+                val: int = 0
+            }
+
+            enum Mode {
+                Fast = 4,
+                Safe,
+            }
+
+            // Function declared ABOVE top-level `const`s with unannotated return type!
+            fn solar_energy(scale: float) {
+                return SOLAR_MASS * scale
+            }
+
+            class Orbit {
+                fn mask_plus(x: int) -> int {
+                    return x + MASK
+                }
+            }
+
+            const PI = 3.141592653589793
+            const SOLAR_MASS = 4.0 * PI * PI
+            const MASK = (1 << Mode.Fast) | 3
+            const LABEL = "tq-" + "v1.8"
+            const FLAG = (3 < 5) && !false
+            const WIDENED: float = 4
+            const OPT_F: float? = 2.5
+            const EMPTY_NODE: Node? = none
+            const ANY_C: Extended.Any = 42
+            const CASTED = (int)(3.75) + (int)('A')
+            const DIV_ZERO = 10 / 0
+
+            fn make_adder() -> Extended.Function {
+                return (x: int) => x + MASK
+            }
+
+            fn shadowed_pi(PI: float) -> float {
+                let local_cb = () => PI + 1.0
+                return local_cb()
+            }
+
+            let top_closure = fn () -> str {
+                return LABEL
+            }
+
+            let read_opt = OPT_F
+            let read_empty = EMPTY_NODE
+            let read_any = ANY_C
+            "#,
+        );
+
+        // 1. Verify `hir.consts` Tier-1 folded values and `slot_key == None`
+        assert!(matches!(
+            hir.consts.get("PI"),
+            Some(ModuleConstInfo {
+                ty: TyKind::Float64,
+                value: Some(HirConstValue::Float(v)),
+                slot_key: None,
+                is_imported: false,
+                ..
+            }) if (*v - 3.141592653589793).abs() < 1e-15
+        ));
+        assert!(matches!(
+            hir.consts.get("SOLAR_MASS"),
+            Some(ModuleConstInfo {
+                ty: TyKind::Float64,
+                value: Some(HirConstValue::Float(v)),
+                slot_key: None,
+                is_imported: false,
+                ..
+            }) if (*v - (4.0 * 3.141592653589793 * 3.141592653589793)).abs() < 1e-12
+        ));
+        assert_eq!(
+            hir.consts.get("MASK").and_then(|c| c.value.as_ref()),
+            Some(&HirConstValue::Int((1 << 4) | 3))
+        );
+        assert_eq!(
+            hir.consts.get("LABEL").and_then(|c| c.value.as_ref()),
+            Some(&HirConstValue::Str("tq-v1.8".to_string()))
+        );
+        assert_eq!(
+            hir.consts.get("FLAG").and_then(|c| c.value.as_ref()),
+            Some(&HirConstValue::Bool(true))
+        );
+        assert!(matches!(
+            hir.consts.get("WIDENED"),
+            Some(ModuleConstInfo {
+                ty: TyKind::Float64,
+                value: Some(HirConstValue::Float(v)),
+                slot_key: None,
+                is_imported: false,
+                ..
+            }) if (*v - 4.0).abs() < 1e-12
+        ));
+        assert_eq!(
+            hir.consts.get("CASTED").and_then(|c| c.value.as_ref()),
+            Some(&HirConstValue::Int(3 + 65))
+        );
+        // Division by zero must NOT be silently mis-folded into Tier-1
+        assert!(matches!(
+            hir.consts.get("DIV_ZERO"),
+            Some(ModuleConstInfo {
+                ty: TyKind::Int64,
+                value: None,
+                slot_key: Some(k),
+                is_imported: false,
+                ..
+            }) if *k > 0
+        ));
+
+        // Pure Tier-1 `const`s emit no `Let` in `main_body`
+        assert!(!hir
+            .main_body
+            .iter()
+            .any(|s| matches!(s, HirStmt::Let { name, .. } if name == "PI" || name == "SOLAR_MASS")));
+
+        // 2. Function declared ABOVE `const`s inferred `Float64` and folded `SOLAR_MASS` inline
+        let solar_fn = hir
+            .functions
+            .iter()
+            .find(|f| f.name == "solar_energy")
+            .expect("missing solar_energy");
+        assert_eq!(solar_fn.return_ty, TyKind::Float64);
+        assert!(matches!(
+            solar_fn.body.as_slice(),
+            [HirStmt::Return(Some(HirExpr::Binary {
+                left,
+                ty: TyKind::Float64,
+                ..
+            }))] if matches!(left.as_ref(), HirExpr::FloatLit(_))
+        ));
+
+        // 3. Method declared ABOVE `const` folded `MASK` inline
+        let orbit_method = hir
+            .functions
+            .iter()
+            .find(|f| f.name == "Orbit_mask_plus")
+            .expect("missing Orbit_mask_plus");
+        assert!(matches!(
+            orbit_method.body.as_slice(),
+            [HirStmt::Return(Some(HirExpr::Binary {
+                right,
+                ty: TyKind::Int64,
+                ..
+            }))] if matches!(right.as_ref(), HirExpr::IntLit(19))
+        ));
+
+        // 4. Closures referencing unshadowed module `const`s have `captures.is_empty()`!
+        let closure_fns: Vec<&HirFunction> = hir
+            .functions
+            .iter()
+            .filter(|f| f.is_closure_body)
+            .collect();
+        assert_eq!(closure_fns.len(), 3);
+        // `make_adder`'s arrow closure `(x: int) => x + MASK`
+        assert!(
+            closure_fns[0].captures.is_empty(),
+            "expected empty captures for closure reading module const MASK, got {:?}",
+            closure_fns[0].captures
+        );
+        // `shadowed_pi`'s closure `() => PI + 1.0` captures local parameter `PI`!
+        assert_eq!(
+            closure_fns[1].captures,
+            vec![("PI".to_string(), TyKind::Float64)]
+        );
+        // `top_closure` reading `LABEL` at top level
+        assert!(
+            closure_fns[2].captures.is_empty(),
+            "expected empty captures for top-level closure reading LABEL, got {:?}",
+            closure_fns[2].captures
+        );
+
+        // 5. Annotated `T?` and `Extended.Any` Tier-1 reads wrap raw literals in `BitCast`
+        let opt_f64 = TyKind::nullable(TyKind::Float64);
+        let opt_node = TyKind::nullable(TyKind::Class("Node".to_string()));
+        assert!(hir.main_body.iter().any(|s| matches!(
+            s,
+            HirStmt::Let {
+                name,
+                init: HirExpr::BitCast { expr, ty },
+                ..
+            } if name == "read_opt"
+                && *ty == opt_f64
+                && matches!(expr.as_ref(), HirExpr::FloatLit(v) if (*v - 2.5).abs() < 1e-12)
+        )));
+        assert!(hir.main_body.iter().any(|s| matches!(
+            s,
+            HirStmt::Let {
+                name,
+                init: HirExpr::BitCast { expr, ty },
+                ..
+            } if name == "read_empty"
+                && *ty == opt_node
+                && matches!(expr.as_ref(), HirExpr::NoneLit)
+        )));
+        assert!(hir.main_body.iter().any(|s| matches!(
+            s,
+            HirStmt::Let {
+                name,
+                init: HirExpr::BitCast { expr, ty },
+                ..
+            } if name == "read_any"
+                && *ty == TyKind::Any
+                && matches!(expr.as_ref(), HirExpr::IntLit(42))
+        )));
+
+        // 6. Const-to-const forward reference fails fast with exact `Span`
+        let fwd_src = "const A = B + 1\nconst B = 10\n";
+        let fwd_err = expect_hir_err(fwd_src);
+        assert_eq!(fwd_err.diagnostics.len(), 1);
+        let df = &fwd_err.diagnostics[0];
+        assert!(df.message.contains("undefined variable 'B'"));
+        assert_eq!(&fwd_src[df.span.start as usize..df.span.end as usize], "B");
+
+        // 7. Const reassignment inside function fails fast with exact `Span`
+        let reassign_src = "const LIMIT = 100\nfn bad() {\n    LIMIT = 200\n}\n";
+        let reassign_err = expect_hir_err(reassign_src);
+        assert_eq!(reassign_err.diagnostics.len(), 1);
+        let dr = &reassign_err.diagnostics[0];
+        assert!(dr.message.contains("cannot assign to const variable 'LIMIT'"));
+        assert_eq!(
+            &reassign_src[dr.span.start as usize..dr.span.end as usize],
+            "LIMIT = 200"
+        );
+
+        let compound_reassign_src = "const LIMIT = 100\nfn bad() {\n    LIMIT += 5\n}\n";
+        let compound_err = expect_hir_err(compound_reassign_src);
+        assert_eq!(compound_err.diagnostics.len(), 1);
+        let dc = &compound_err.diagnostics[0];
+        assert!(dc.message.contains("cannot assign to const variable 'LIMIT'"));
+        assert_eq!(
+            &compound_reassign_src[dc.span.start as usize..dc.span.end as usize],
+            "LIMIT += 5"
+        );
+    }
+
+    #[test]
+    fn tier2_module_consts_cross_module_imports_and_immutability_work() {
+        let pkg_src = r#"
+            export Vec2, TAU, PRIMES, read_secret
+            struct Vec2 {
+                x: float = 0.0
+                y: float = 0.0
+                fn _init(x: float, y: float) {
+                    self.x = x
+                    self.y = y
+                }
+                fn translate(dx: float, dy: float) {
+                    self.x += dx
+                    self.y += dy
+                }
+                fn norm2() -> float {
+                    return self.x * self.x + self.y * self.y
+                }
+            }
+            const TAU = 6.283185307179586
+            export const EULER = 2.718281828459045
+            export const UNIT_X = Vec2(1.0, 0.0)
+            const PRIMES: list[int] = [2, 3, 5, 7]
+            const SECRET_OFFSET: list[int] = [99]
+            fn read_secret() -> int {
+                return SECRET_OFFSET[0]
+            }
+        "#;
+
+        let mut package_env = ResolvedPackageEnvironment::new();
+        package_env.insert_module(
+            "consts_pkg",
+            ResolvedPackageModule::new(pkg_src, "<pkg>/consts_pkg.tq", "pkg:consts_pkg"),
+        );
+
+        let main_src = r#"
+            from consts_pkg import Vec2, TAU, EULER, UNIT_X, PRIMES, read_secret
+
+            // Function declared ABOVE local Tier-2 `const`s
+            fn sum_first_two() {
+                return LUT[0] + PRIMES[1]
+            }
+
+            const LUT: list[int] = [10, 20, 30]
+            const ORIGIN = Vec2(0.0, 0.0)
+
+            fn check_all() -> float {
+                let f = () => LUT[2]
+                return TAU + EULER + UNIT_X.norm2() + ORIGIN.x + (float)(f() + read_secret())
+            }
+        "#;
+
+        let (program, parse_diag) = crate::parser::parse(main_src);
+        assert!(
+            !parse_diag.has_errors(),
+            "parse errors: {}",
+            parse_diag.format(main_src, "<test>")
+        );
+        let hir = HirLowering::new_with_module_resolution_context(
+            ModuleResolutionContext::new(None).with_package_env(package_env.clone()),
+        )
+        .lower(&program)
+        .unwrap_or_else(|d| panic!("HIR errors: {}", d.format(main_src, "<test>")));
+
+        // Verify `hir.consts` retains only this module's own constants (`LUT`, `ORIGIN`)
+        // and does not transitively leak privately imported constants (`PRIMES`, `UNIT_X`, `TAU`).
+        let lut_key = hir
+            .consts
+            .get("LUT")
+            .and_then(|c| c.slot_key)
+            .expect("expected Tier-2 slot_key for LUT");
+        let origin_key = hir
+            .consts
+            .get("ORIGIN")
+            .and_then(|c| c.slot_key)
+            .expect("expected Tier-2 slot_key for ORIGIN");
+        assert!(lut_key > 0 && origin_key > 0 && lut_key != origin_key);
+        assert!(!hir.consts.contains_key("PRIMES"));
+        assert!(!hir.consts.contains_key("UNIT_X"));
+        assert!(!hir.consts.contains_key("TAU"));
+        assert!(!hir.consts.contains_key("SECRET_OFFSET"));
+
+        // Function declared above `LUT` inferred `Int64` and emitted `ModuleConstGet` for both `LUT` and imported `PRIMES`
+        let sum_fn = hir
+            .functions
+            .iter()
+            .find(|f| f.name == "sum_first_two")
+            .expect("missing sum_first_two");
+        assert_eq!(sum_fn.return_ty, TyKind::Int64);
+        let primes_key = match sum_fn.body.as_slice() {
+            [HirStmt::Return(Some(HirExpr::Binary { left, right, .. }))] => {
+                assert!(matches!(
+                    left.as_ref(),
+                    HirExpr::IndexGet { object, .. }
+                        if matches!(object.as_ref(), HirExpr::ModuleConstGet { slot_key, .. } if *slot_key == lut_key)
+                ));
+                match right.as_ref() {
+                    HirExpr::IndexGet { object, .. } => match object.as_ref() {
+                        HirExpr::ModuleConstGet { slot_key, .. } => *slot_key,
+                        other => panic!("expected ModuleConstGet for PRIMES, got {:?}", other),
+                    },
+                    other => panic!("expected IndexGet for PRIMES[1], got {:?}", other),
+                }
+            }
+            other => panic!("unexpected sum_first_two body: {:?}", other),
+        };
+        assert!(primes_key > 0 && primes_key != lut_key);
+
+        // Verify `ModuleConstInit` statements exist in `main_body` for both imported and local Tier-2 consts
+        for expected_key in [primes_key, lut_key, origin_key] {
+            let init_count = hir
+                .main_body
+                .iter()
+                .filter(|s| {
+                    matches!(
+                        s,
+                        HirStmt::ModuleConstInit { slot_key, .. } if *slot_key == expected_key
+                    )
+                })
+                .count();
+            assert_eq!(
+                init_count, 1,
+                "expected exactly one ModuleConstInit for slot_key {}",
+                expected_key
+            );
+        }
+
+        // Closure reading Tier-2 `LUT` has zero captures and reads via `ModuleConstGet`
+        let closure_fn = hir
+            .functions
+            .iter()
+            .find(|f| f.is_closure_body)
+            .expect("missing synthesized closure");
+        assert!(closure_fn.captures.is_empty());
+
+        // Unexported `SECRET_OFFSET` cannot be imported explicitly
+        let unexp_src = "from consts_pkg import SECRET_OFFSET\n";
+        let (unexp_prog, unexp_pdiag) = crate::parser::parse(unexp_src);
+        assert!(!unexp_pdiag.has_errors());
+        let unexp_err = HirLowering::new_with_module_resolution_context(
+            ModuleResolutionContext::new(None).with_package_env(package_env),
+        )
+        .lower(&unexp_prog)
+        .expect_err("importing unexported const must fail");
+        assert!(unexp_err
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("'SECRET_OFFSET' is not exported from module")));
+
+        // Tier-2 container & value-struct immutability diagnostics with exact `Span`s
+        let idx_mut_src = "const LUT: list[int] = [1, 2, 3]\nfn bad() {\n    LUT[0] = 9\n}\n";
+        let idx_err = expect_hir_err(idx_mut_src);
+        assert_eq!(idx_err.diagnostics.len(), 1);
+        let d_idx = &idx_err.diagnostics[0];
+        assert!(d_idx.message.contains("cannot mutate const variable 'LUT'"));
+        assert_eq!(
+            &idx_mut_src[d_idx.span.start as usize..d_idx.span.end as usize],
+            "LUT[0] = 9"
+        );
+
+        let append_mut_src = "const LUT: list[int] = [1, 2, 3]\nfn bad() {\n    append(LUT, 4)\n}\n";
+        let append_err = expect_hir_err(append_mut_src);
+        assert_eq!(append_err.diagnostics.len(), 1);
+        let d_app = &append_err.diagnostics[0];
+        assert!(d_app.message.contains("cannot mutate const variable 'LUT'"));
+        assert_eq!(
+            &append_mut_src[d_app.span.start as usize..d_app.span.end as usize],
+            "append(LUT, 4)"
+        );
+
+        let struct_mut_src = concat!(
+            "struct Vec2 {\n",
+            "    x: float = 0.0\n",
+            "    y: float = 0.0\n",
+            "    fn translate(dx: float, dy: float) {\n",
+            "        self.x += dx\n",
+            "        self.y += dy\n",
+            "    }\n",
+            "}\n",
+            "const ORIGIN = Vec2(1.0, 2.0)\n",
+            "fn bad() {\n",
+            "    ORIGIN.translate(1.0, 1.0)\n",
+            "}\n",
+        );
+        let struct_err = expect_hir_err(struct_mut_src);
+        assert_eq!(struct_err.diagnostics.len(), 1);
+        let d_st = &struct_err.diagnostics[0];
+        assert!(d_st
+            .message
+            .contains("cannot call mutating method 'translate' on const struct variable 'ORIGIN'"));
+        assert_eq!(
+            &struct_mut_src[d_st.span.start as usize..d_st.span.end as usize],
+            "ORIGIN.translate(1.0, 1.0)"
+        );
+    }
+
+    #[test]
+    fn string_byte_intrinsics_return_inference_and_slice_step_diagnostic_work() {
+        let hir = source_to_hir(
+            r#"
+            from string import str_byte_len, str_byte_at, str_slice, byte_len, byte_at, byte_slice
+
+            fn infer_blen(s: str) {
+                return str_byte_len(s)
+            }
+            fn infer_bat(s: str, i: int) {
+                return str_byte_at(s, i)
+            }
+            fn infer_bslice(s: str) {
+                return str_slice(s, 0, byte_len(s))
+            }
+            fn infer_alias_slice(s: str) {
+                return byte_slice(s, 0, byte_at(s, 0))
+            }
+
+            let s = "hello"
+            let n1 = infer_blen(s)
+            let b0 = infer_bat(s, 0)
+            let sub1 = infer_bslice(s)
+            let sub2 = infer_alias_slice(s)
+            let ok_slice = s[1:4]
+            "#,
+        );
+
+        for (fn_name, expected_ret, expected_sym) in [
+            ("infer_blen", TyKind::Int64, "talqor_str_byte_len"),
+            ("infer_bat", TyKind::Int64, "talqor_str_byte_at"),
+            (
+                "infer_bslice",
+                TyKind::String,
+                "talqor_str_byte_slice_checked",
+            ),
+            (
+                "infer_alias_slice",
+                TyKind::String,
+                "talqor_str_byte_slice_checked",
+            ),
+        ] {
+            let func = hir
+                .functions
+                .iter()
+                .find(|f| f.name == fn_name)
+                .unwrap_or_else(|| panic!("missing function '{}'", fn_name));
+            assert_eq!(func.return_ty, expected_ret);
+            assert!(
+                matches!(
+                    func.body.as_slice(),
+                    [HirStmt::Return(Some(HirExpr::RuntimeIntrinsic {
+                        func: sym,
+                        ret_ty,
+                        ..
+                    }))] if sym == expected_sym && *ret_ty == expected_ret
+                ),
+                "unexpected body for '{}': {:?}",
+                fn_name,
+                func.body
+            );
+        }
+
+        assert!(hir.main_body.iter().any(|s| matches!(
+            s,
+            HirStmt::Let { name, ty: TyKind::Int64, .. } if name == "n1"
+        )));
+        assert!(hir.main_body.iter().any(|s| matches!(
+            s,
+            HirStmt::Let { name, ty: TyKind::String, .. } if name == "sub1"
+        )));
+        assert!(hir.main_body.iter().any(|s| matches!(
+            s,
+            HirStmt::Let {
+                name,
+                ty: TyKind::String,
+                init: HirExpr::SliceGet { obj_ty: TyKind::String, .. },
+            } if name == "ok_slice"
+        )));
+
+        // `s[0:4:2]` must emit a compile-time diagnostic at `ste.span` ("2")
+        let step_src = "let s = \"abcdef\"\nlet bad = s[0:4:2]\n";
+        let step_err = expect_hir_err(step_src);
+        assert_eq!(step_err.diagnostics.len(), 1);
+        let ds = &step_err.diagnostics[0];
+        assert_eq!(ds.message, "string slice step is not supported");
+        assert_eq!(
+            &step_src[ds.span.start as usize..ds.span.end as usize],
+            "2"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Milestone 2C conformance fixes: [P0-1], [P0-4], [P1-1], [P1-2], [P1-3],
+    // [P1-5], and [P1-6]
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn closure_const_abi_signatures_propagate_across_modules_forward_aliases_and_pass1_inference() {
+        let pkg_src = r#"
+            export const SCALE = (x: float) => x * 2.5
+            export const FMT_INT = (n: int) => str(n)
+        "#;
+        let mut package_env = ResolvedPackageEnvironment::new();
+        package_env.insert_module(
+            "closure_pkg",
+            ResolvedPackageModule::new(pkg_src, "<pkg>/closure_pkg.tq", "pkg:closure_pkg"),
+        );
+
+        let main_src = r#"
+            from closure_pkg import SCALE, FMT_INT
+
+            // Functions declared ABOVE local closure constants & forward-referenced aliases
+            fn apply_imported(v: int) {
+                return SCALE(v)
+            }
+            fn apply_forward_alias(v: int) {
+                return ALIAS(v)
+            }
+            fn apply_chained(v: int) {
+                return WRAP(v)
+            }
+
+            const BASE = (x: float) => x * 2.5
+            const ALIAS = BASE
+            const WRAP = (x: float) => SCALE(x)
+
+            let scaled_lit = SCALE(4)
+            let aliased_lit = ALIAS(4)
+            let wrapped_lit = WRAP(4)
+            let formatted = FMT_INT(42)
+        "#;
+
+        let (program, parse_diag) = crate::parser::parse(main_src);
+        assert!(
+            !parse_diag.has_errors(),
+            "parse errors: {}",
+            parse_diag.format(main_src, "<test>")
+        );
+        let hir = HirLowering::new_with_module_resolution_context(
+            ModuleResolutionContext::new(None).with_package_env(package_env.clone()),
+        )
+        .lower(&program)
+        .unwrap_or_else(|d| panic!("HIR errors: {}", d.format(main_src, "<test>")));
+
+        for const_name in ["BASE", "ALIAS", "WRAP"] {
+            let info = hir
+                .consts
+                .get(const_name)
+                .unwrap_or_else(|| panic!("missing const '{}'", const_name));
+            assert_eq!(info.ty, TyKind::Closure);
+            assert_eq!(info.closure_param_tys, Some(vec![TyKind::Float64]));
+            assert_eq!(info.closure_ret_ty, Some(TyKind::Float64));
+            assert!(!info.is_imported);
+        }
+
+        for fn_name in ["apply_imported", "apply_forward_alias", "apply_chained"] {
+            let func = hir
+                .functions
+                .iter()
+                .find(|f| f.name == fn_name)
+                .unwrap_or_else(|| panic!("missing function '{}'", fn_name));
+            assert_eq!(
+                func.return_ty,
+                TyKind::Float64,
+                "expected '{}' to infer Float64 return type",
+                fn_name
+            );
+            assert!(
+                matches!(
+                    func.body.as_slice(),
+                    [HirStmt::Return(Some(HirExpr::ClosureCall {
+                        args,
+                        ret_ty: TyKind::Float64,
+                        ..
+                    }))] if matches!(args.as_slice(), [HirExpr::FloatCastCall { .. }])
+                ),
+                "expected '{}' to coerce int arg to float and return Float64, got {:?}",
+                fn_name,
+                func.body
+            );
+        }
+
+        for var_name in ["scaled_lit", "aliased_lit", "wrapped_lit"] {
+            assert!(
+                hir.main_body.iter().any(|s| matches!(
+                    s,
+                    HirStmt::Let {
+                        name,
+                        ty: TyKind::Float64,
+                        init: HirExpr::ClosureCall {
+                            args,
+                            ret_ty: TyKind::Float64,
+                            ..
+                        }
+                    } if name == var_name
+                        && matches!(args.as_slice(), [HirExpr::FloatLit(v)] if (*v - 4.0).abs() < 1e-12)
+                )),
+                "expected '{}' to coerce IntLit(4) -> FloatLit(4.0) with Float64 ClosureCall, got {:?}",
+                var_name,
+                hir.main_body
+            );
+        }
+
+        assert!(hir.main_body.iter().any(|s| matches!(
+            s,
+            HirStmt::Let {
+                name,
+                ty: TyKind::String,
+                init: HirExpr::ClosureCall {
+                    ret_ty: TyKind::String,
+                    ..
+                }
+            } if name == "formatted"
+        )));
+
+        // Imported closure const also validates argument types
+        let bad_src = "from closure_pkg import SCALE\nlet x = SCALE(\"bad\")\n";
+        let (bad_prog, bad_pdiag) = crate::parser::parse(bad_src);
+        assert!(!bad_pdiag.has_errors());
+        let bad_err = HirLowering::new_with_module_resolution_context(
+            ModuleResolutionContext::new(None).with_package_env(package_env),
+        )
+        .lower(&bad_prog)
+        .expect_err("expected type mismatch on cross-module closure const call");
+        assert!(bad_err
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("expected 'float', found 'str'")));
+    }
+
+    #[test]
+    fn tier1_whole_float_str_formatting_and_strict_eq_type_strict_folding_work() {
+        let hir = source_to_hir(
+            r#"
+            const S_WHOLE = str(3.0)
+            const S_CAST_WHOLE = (str)(3.0)
+            const S_NEG_ZERO = str(-0.0)
+            const S_CAST_NEG_ZERO = (str)(-0.0)
+            const S_FRACT = str(3.25)
+
+            const STRICT_MIXED = 1 === 1.0
+            const LOOSE_MIXED = 1 == 1.0
+            const STRICT_INT_EQ = 7 === 7
+            const STRICT_INT_NE = 7 === 8
+            const STRICT_FLOAT_EQ = 2.5 === 2.5
+            const STRICT_BOOL_EQ = true === true
+            const STRICT_STR_EQ = "tq" === "tq"
+
+            const OPT_NONE: int? = none
+            const OPT_ONE: int? = 1
+            const STRICT_NONE_EQ = OPT_NONE === none
+            const STRICT_NONE_MISMATCH = OPT_ONE === none
+            const STRICT_OPT_MIXED = OPT_ONE === 1.0
+            "#,
+        );
+
+        let get_val = |name: &str| -> Option<&HirConstValue> {
+            hir.consts.get(name).and_then(|c| c.value.as_ref())
+        };
+
+        assert_eq!(get_val("S_WHOLE"), Some(&HirConstValue::Str("3.0".to_string())));
+        assert_eq!(
+            get_val("S_CAST_WHOLE"),
+            Some(&HirConstValue::Str("3.0".to_string()))
+        );
+        assert_eq!(
+            get_val("S_NEG_ZERO"),
+            Some(&HirConstValue::Str("-0.0".to_string()))
+        );
+        assert_eq!(
+            get_val("S_CAST_NEG_ZERO"),
+            Some(&HirConstValue::Str("-0.0".to_string()))
+        );
+        assert_eq!(
+            get_val("S_FRACT"),
+            Some(&HirConstValue::Str("3.25".to_string()))
+        );
+
+        assert_eq!(get_val("STRICT_MIXED"), Some(&HirConstValue::Bool(false)));
+        assert_eq!(get_val("LOOSE_MIXED"), Some(&HirConstValue::Bool(true)));
+        assert_eq!(get_val("STRICT_INT_EQ"), Some(&HirConstValue::Bool(true)));
+        assert_eq!(get_val("STRICT_INT_NE"), Some(&HirConstValue::Bool(false)));
+        assert_eq!(get_val("STRICT_FLOAT_EQ"), Some(&HirConstValue::Bool(true)));
+        assert_eq!(get_val("STRICT_BOOL_EQ"), Some(&HirConstValue::Bool(true)));
+        assert_eq!(get_val("STRICT_STR_EQ"), Some(&HirConstValue::Bool(true)));
+        assert_eq!(get_val("STRICT_NONE_EQ"), Some(&HirConstValue::Bool(true)));
+        assert_eq!(
+            get_val("STRICT_NONE_MISMATCH"),
+            Some(&HirConstValue::Bool(false))
+        );
+        assert_eq!(get_val("STRICT_OPT_MIXED"), Some(&HirConstValue::Bool(false)));
+    }
+
+    #[test]
+    fn qualified_module_consts_aliased_const_imports_and_non_leaking_hir_consts_work() {
+        let mod_a_src = r#"
+            export const TAU = 6.283185307179586
+            export const LUT: list[int] = [10, 20]
+            export const SCALE = (x: float) => x * 2.5
+        "#;
+        // Module B imports privately from A and has `has_exports == false`
+        let mod_b_src = r#"
+            from mod_a import TAU, LUT
+            fn b_first() -> int {
+                return LUT[0]
+            }
+        "#;
+
+        let mut package_env = ResolvedPackageEnvironment::new();
+        package_env.insert_module(
+            "mod_a",
+            ResolvedPackageModule::new(mod_a_src, "<pkg>/mod_a.tq", "pkg:mod_a"),
+        );
+        package_env.insert_module(
+            "mod_b",
+            ResolvedPackageModule::new(mod_b_src, "<pkg>/mod_b.tq", "pkg:mod_b"),
+        );
+
+        // 1. Verify B's `HirModule.consts` does not contain privately imported `TAU` or `LUT`,
+        // and importing `mod_b` into C does NOT transitively leak `TAU` or `LUT`.
+        let (b_prog, b_pdiag) = crate::parser::parse(mod_b_src);
+        assert!(!b_pdiag.has_errors());
+        let b_hir = HirLowering::new_with_module_resolution_context(
+            ModuleResolutionContext::new(None).with_package_env(package_env.clone()),
+        )
+        .lower(&b_prog)
+        .expect("mod_b should lower cleanly");
+        assert!(
+            b_hir.consts.is_empty(),
+            "privately imported consts must not leak into HirModule.consts: {:?}",
+            b_hir.consts
+        );
+
+        let leak_check_src = "import mod_b\nlet leaked = mod_b.TAU\n";
+        let (leak_prog, leak_pdiag) = crate::parser::parse(leak_check_src);
+        assert!(!leak_pdiag.has_errors());
+        let leak_err = HirLowering::new_with_module_resolution_context(
+            ModuleResolutionContext::new(None).with_package_env(package_env.clone()),
+        )
+        .lower(&leak_prog)
+        .expect_err("mod_b must not leak mod_a's TAU");
+        assert_eq!(leak_err.diagnostics.len(), 1);
+        assert!(leak_err.diagnostics[0]
+            .message
+            .contains("module 'mod_b' has no exported constant 'TAU'"));
+
+        // 2. Qualified `mod.CONST`, `alias.CONST`, `from mod import CONST as ALIAS`,
+        // qualified closure const call, and local variable shadowing of module qualifier.
+        let main_src = r#"
+            import mod_a
+            import mod_a as ma
+            from mod_a import SCALE as MUL25
+            from mod_a import TAU as MY_TAU
+
+            class Holder {
+                TAU: int = 99
+            }
+
+            fn infer_qual_closure(v: int) {
+                return ma.SCALE(v)
+            }
+            fn infer_aliased_closure(v: int) {
+                return MUL25(v)
+            }
+            fn shadowed_qualifier() -> int {
+                let ma = Holder()
+                return ma.TAU
+            }
+
+            const DOUBLE_TAU = 2.0 * ma.TAU
+            let q_tau = mod_a.TAU + ma.TAU + MY_TAU
+            let q_lut = mod_a.LUT[0] + ma.LUT[1]
+            let q_call1 = mod_a.SCALE(4)
+            let q_call2 = ma.SCALE(4)
+            let q_call3 = MUL25(4)
+        "#;
+
+        let (program, pdiag) = crate::parser::parse(main_src);
+        assert!(!pdiag.has_errors(), "{}", pdiag.format(main_src, "<test>"));
+        let hir = HirLowering::new_with_module_resolution_context(
+            ModuleResolutionContext::new(None).with_package_env(package_env.clone()),
+        )
+        .lower(&program)
+        .unwrap_or_else(|d| panic!("HIR errors: {}", d.format(main_src, "<test>")));
+
+        assert!(matches!(
+            hir.consts.get("DOUBLE_TAU"),
+            Some(ModuleConstInfo {
+                ty: TyKind::Float64,
+                value: Some(HirConstValue::Float(v)),
+                slot_key: None,
+                ..
+            }) if (*v - 2.0 * 6.283185307179586).abs() < 1e-12
+        ));
+
+        for fn_name in ["infer_qual_closure", "infer_aliased_closure"] {
+            let func = hir.functions.iter().find(|f| f.name == fn_name).unwrap();
+            assert_eq!(func.return_ty, TyKind::Float64);
+        }
+        let shadowed_fn = hir
+            .functions
+            .iter()
+            .find(|f| f.name == "shadowed_qualifier")
+            .unwrap();
+        assert_eq!(shadowed_fn.return_ty, TyKind::Int64);
+
+        for var_name in ["q_call1", "q_call2", "q_call3"] {
+            assert!(hir.main_body.iter().any(|s| matches!(
+                s,
+                HirStmt::Let {
+                    name,
+                    ty: TyKind::Float64,
+                    init: HirExpr::ClosureCall {
+                        args,
+                        ret_ty: TyKind::Float64,
+                        ..
+                    }
+                } if name == var_name
+                    && matches!(args.as_slice(), [HirExpr::FloatLit(v)] if (*v - 4.0).abs() < 1e-12)
+            )));
+        }
+
+        // 3. Missing qualified constant & qualified constant assignment diagnostics (zero cascading errors)
+        for (bad_src, expected_msg, expected_span_text) in [
+            (
+                "import mod_a as ma\nlet x = ma.NOPE\n",
+                "module 'ma' has no exported constant 'NOPE'",
+                "NOPE",
+            ),
+            (
+                "import mod_a as ma\nma.TAU = 1.0\n",
+                "cannot assign to const variable 'ma.TAU'",
+                "ma.TAU = 1.0",
+            ),
+            (
+                "import mod_a as ma\nma.TAU += 1.0\n",
+                "cannot assign to const variable 'ma.TAU'",
+                "ma.TAU += 1.0",
+            ),
+        ] {
+            let (bp, bpd) = crate::parser::parse(bad_src);
+            assert!(!bpd.has_errors());
+            let bag = HirLowering::new_with_module_resolution_context(
+                ModuleResolutionContext::new(None).with_package_env(package_env.clone()),
+            )
+            .lower(&bp)
+            .expect_err("expected HIR diagnostic");
+            assert_eq!(
+                bag.diagnostics.len(),
+                1,
+                "expected single non-cascading diagnostic for {:?}, got {:?}",
+                bad_src,
+                bag.diagnostics
+            );
+            let d = &bag.diagnostics[0];
+            assert_eq!(d.message, expected_msg);
+            assert_eq!(
+                &bad_src[d.span.start as usize..d.span.end as usize],
+                expected_span_text
+            );
+        }
+    }
+
+    #[test]
+    fn str_byte_methods_checked_slice_routing_and_diagnostics_work() {
+        let hir = source_to_hir(
+            r#"
+            fn m_blen(s: str) {
+                return s.byte_len()
+            }
+            fn m_bat(s: str, i: int) {
+                return s.byte_at(i)
+            }
+            fn m_bslice(s: str, start: int, end: int) {
+                return s.byte_slice(start, end)
+            }
+
+            let text = "talqor"
+            let n = text.byte_len()
+            let b = text.byte_at(1)
+            let sub = text.byte_slice(1, 4)
+            "#,
+        );
+
+        for (fn_name, expected_ret, expected_sym, expected_arity) in [
+            ("m_blen", TyKind::Int64, "talqor_str_byte_len", 1usize),
+            ("m_bat", TyKind::Int64, "talqor_str_byte_at", 2usize),
+            (
+                "m_bslice",
+                TyKind::String,
+                "talqor_str_byte_slice_checked",
+                3usize,
+            ),
+        ] {
+            let func = hir.functions.iter().find(|f| f.name == fn_name).unwrap();
+            assert_eq!(func.return_ty, expected_ret);
+            assert!(matches!(
+                func.body.as_slice(),
+                [HirStmt::Return(Some(HirExpr::RuntimeIntrinsic {
+                    func: sym,
+                    args,
+                    arg_types,
+                    ret_ty,
+                }))] if sym == expected_sym
+                    && args.len() == expected_arity
+                    && arg_types.len() == expected_arity
+                    && arg_types[0] == TyKind::String
+                    && *ret_ty == expected_ret
+            ));
+        }
+
+        assert!(hir.main_body.iter().any(|s| matches!(
+            s,
+            HirStmt::Let { name, ty: TyKind::Int64, .. } if name == "n"
+        )));
+        assert!(hir.main_body.iter().any(|s| matches!(
+            s,
+            HirStmt::Let { name, ty: TyKind::Int64, .. } if name == "b"
+        )));
+        assert!(hir.main_body.iter().any(|s| matches!(
+            s,
+            HirStmt::Let {
+                name,
+                ty: TyKind::String,
+                init: HirExpr::RuntimeIntrinsic { func, .. }
+            } if name == "sub" && func == "talqor_str_byte_slice_checked"
+        )));
+
+        for (bad_src, expected_substr, expected_span) in [
+            (
+                "let s = \"abc\"\nlet n = s.byte_len(1)\n",
+                "'str.byte_len' expects 0 argument(s), found 1",
+                "s.byte_len(1)",
+            ),
+            (
+                "let s = \"abc\"\nlet b = s.byte_at()\n",
+                "'str.byte_at' expects 1 argument(s), found 0",
+                "s.byte_at()",
+            ),
+            (
+                "let s = \"abc\"\nlet b = s.byte_at(\"bad\")\n",
+                "expected 'int', found 'str'",
+                "\"bad\"",
+            ),
+            (
+                "let s = \"abc\"\nlet t = s.byte_slice(0)\n",
+                "'str.byte_slice' expects 2 argument(s), found 1",
+                "s.byte_slice(0)",
+            ),
+            (
+                "let s = \"abc\"\nlet t = s.byte_slice(0, \"bad\")\n",
+                "expected 'int', found 'str'",
+                "\"bad\"",
+            ),
+        ] {
+            let err = expect_hir_err(bad_src);
+            assert_eq!(
+                err.diagnostics.len(),
+                1,
+                "expected single diagnostic for {:?}, got {:?}",
+                bad_src,
+                err.diagnostics
+            );
+            let d = &err.diagnostics[0];
+            assert!(
+                d.message.contains(expected_substr),
+                "expected '{}' in '{}'",
+                expected_substr,
+                d.message
+            );
+            assert_eq!(
+                &bad_src[d.span.start as usize..d.span.end as usize],
+                expected_span
+            );
+        }
+    }
+
+    #[test]
+    fn block_local_and_top_level_const_containers_reject_direct_mutations_with_exact_spans() {
+        for (bad_src, expected_msg, expected_span) in [
+            (
+                "fn bad() {\n    const lut = [1, 2, 3]\n    lut[0] = 99\n}\n",
+                "cannot mutate const variable 'lut' via index assignment",
+                "lut[0] = 99",
+            ),
+            (
+                "fn bad() {\n    const lut = [1, 2, 3]\n    lut[0] += 1\n}\n",
+                "cannot mutate const variable 'lut' via index assignment",
+                "lut[0] += 1",
+            ),
+            (
+                "fn bad() {\n    const lut = [1, 2, 3]\n    append(lut, 4)\n}\n",
+                "cannot mutate const variable 'lut' via 'append'",
+                "append(lut, 4)",
+            ),
+            (
+                "fn bad() {\n    const lut = [1, 2, 3]\n    let f = fn () {\n        append(lut, 4)\n    }\n}\n",
+                "cannot mutate const variable 'lut' via 'append'",
+                "append(lut, 4)",
+            ),
+            (
+                "const LUT: list[int] = [1, 2, 3]\nfn bad() {\n    LUT[0] += 1\n}\n",
+                "cannot mutate const variable 'LUT' via index assignment",
+                "LUT[0] += 1",
+            ),
+        ] {
+            let err = expect_hir_err(bad_src);
+            assert_eq!(
+                err.diagnostics.len(),
+                1,
+                "expected single diagnostic for {:?}, got {:?}",
+                bad_src,
+                err.diagnostics
+            );
+            let d = &err.diagnostics[0];
+            assert_eq!(d.message, expected_msg);
+            assert_eq!(
+                &bad_src[d.span.start as usize..d.span.end as usize],
+                expected_span
+            );
+        }
     }
 }

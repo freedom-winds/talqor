@@ -65,6 +65,7 @@ module.exports = grammar({
       $.import_declaration,
       $.export_declaration,
       $.extern_declaration,
+      alias($.exported_variable_declaration, $.variable_declaration),
       $.variable_declaration,
       $.function_declaration,
       $.iterator_declaration,
@@ -134,6 +135,15 @@ module.exports = grammar({
       field('name', $.identifier),
       field('parameters', $.parameter_list),
       optional(seq('->', field('return_type', $.type_reference))),
+      optional(';'),
+    ),
+
+    exported_variable_declaration: ($) => seq(
+      'export',
+      field('kind', 'const'),
+      field('name', $.identifier),
+      optional(seq(':', field('type', $.type_reference))),
+      optional(seq('=', field('value', $.expression))),
       optional(';'),
     ),
 
@@ -265,9 +275,12 @@ module.exports = grammar({
 
     block: ($) => prec.dynamic(1, seq(
       '{',
-      repeat($.statement),
+      repeat(choice($.statement, $._disallowed_block_export)),
       '}',
     )),
+
+    _disallowed_block_export: ($) => seq('export', $._unmatchable),
+    _unmatchable: (_) => token(prec(-1, /\x00\x01\x02/)),
 
     _parenthesized_condition: ($) => prec(1, seq(
       '(',

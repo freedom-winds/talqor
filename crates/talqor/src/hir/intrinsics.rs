@@ -224,6 +224,37 @@ const INTRINSIC_TABLE: &[IntrinsicSpec] = &[
         &[P::String, P::String],
         R::ListString,
     ),
+    IntrinsicSpec::std(
+        "str_byte_len",
+        "talqor_str_byte_len",
+        &[P::String],
+        R::Int64,
+    ),
+    IntrinsicSpec::std(
+        "str_byte_at",
+        "talqor_str_byte_at",
+        &[P::String, P::Int64],
+        R::Int64,
+    ),
+    IntrinsicSpec::std(
+        "str_slice",
+        "talqor_str_byte_slice_checked",
+        &[P::String, P::Int64, P::Int64],
+        R::String,
+    ),
+    IntrinsicSpec::std("byte_len", "talqor_str_byte_len", &[P::String], R::Int64),
+    IntrinsicSpec::std(
+        "byte_at",
+        "talqor_str_byte_at",
+        &[P::String, P::Int64],
+        R::Int64,
+    ),
+    IntrinsicSpec::std(
+        "byte_slice",
+        "talqor_str_byte_slice_checked",
+        &[P::String, P::Int64, P::Int64],
+        R::String,
+    ),
     // --- io ---
     IntrinsicSpec::std("read_line", "talqor_io_read_line", &[], R::String),
     IntrinsicSpec::std("read_file", "talqor_io_read_file", &[P::String], R::String),
@@ -795,6 +826,10 @@ pub(super) fn is_builtin(name: &str) -> bool {
 
 pub(super) fn is_stdlib_intrinsic(name: &str) -> bool {
     matches!(name, "abs" | "min" | "max") || lookup_intrinsic(name).is_some()
+}
+
+pub(super) fn stdlib_intrinsic_return_ty(name: &str) -> Option<TyKind> {
+    lookup_intrinsic(name).map(|spec| spec.ret.to_ty())
 }
 
 impl HirLowering {

@@ -97,6 +97,7 @@ pub struct ExportDecl {
 
 #[derive(Debug, Clone)]
 pub struct VarDeclStmt {
+    pub is_exported: bool,
     pub prefix: VarPrefix,
     pub name: Spanned<String>,
     pub type_ann: Option<TypeRef>,
