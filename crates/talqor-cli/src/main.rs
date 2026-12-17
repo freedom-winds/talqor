@@ -153,6 +153,10 @@ Options for build:
   --no-compact-list         Ablation: disable Layer 1 inline single-allocation TalqorList
   --no-inline-list-release  Ablation: disable Layer 1 inline TAG_LIST release fast-path
   --no-layer1               Ablation: disable all Layer 1 optimizations (system allocator + no compact list + no inline list release)
+  --no-mid-opt              Ablation: disable Layer 2 MidMIR optimizer (SCCP/Inliner/GVN/LICM/BCE)
+  --no-ownership-opt        Ablation: disable Layer 2 ownership/ARC transforms (Move ABI, forwarding, destructive take)
+  --no-layer2               Ablation: disable all Layer 2 optimizations (--no-mid-opt + --no-ownership-opt)
+  --no-sscc-elision         Ablation: disable compile-time SSCC witness elision (emit all dynamic witnesses)
   --no-scalar-ssa           Disable the O2 scalar SSA-style loop optimization track
   --no-inlining             Disable O2 helper inlining
   --no-ip-specialization    Disable O2 constant-argument specialization
@@ -205,7 +209,7 @@ fn cmd_run(args: &[String]) {
         }
         if arg.starts_with('-') {
             eprintln!("error: unknown run option '{}'", arg);
-            eprintln!("usage: talqor run <file.tq> [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings] [--mir-stats|--mir-stats-json] [--runtime-counters-json] [--cycle-collector=br-fixed|br-adaptive|sscc] [--allocator=system|slab] [--no-compact-list] [--no-inline-list-release] [--no-layer1] [--talqor-profile-generate[=path]] [--talqor-profile-use=<path>] [--no-scalar-ssa] [--no-inlining] [--no-ip-specialization] [--no-runtime-intrinsics] [--no-sroa] [--no-bounds] [--no-container-fusion] [--no-string-builder]");
+            eprintln!("usage: talqor run <file.tq> [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings] [--mir-stats|--mir-stats-json] [--runtime-counters-json] [--cycle-collector=br-fixed|br-adaptive|sscc] [--allocator=system|slab] [--no-compact-list] [--no-inline-list-release] [--no-layer1] [--no-mid-opt] [--no-ownership-opt] [--no-layer2] [--no-sscc-elision] [--talqor-profile-generate[=path]] [--talqor-profile-use=<path>] [--no-scalar-ssa] [--no-inlining] [--no-ip-specialization] [--no-runtime-intrinsics] [--no-sroa] [--no-bounds] [--no-container-fusion] [--no-string-builder]");
             process::exit(1);
         }
         if input_path.is_some() {
@@ -217,7 +221,7 @@ fn cmd_run(args: &[String]) {
 
     let Some(input_path) = input_path else {
         eprintln!("error: no input file specified");
-        eprintln!("usage: talqor run <file.tq> [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings] [--mir-stats|--mir-stats-json] [--runtime-counters-json] [--cycle-collector=br-fixed|br-adaptive|sscc] [--allocator=system|slab] [--no-compact-list] [--no-inline-list-release] [--no-layer1] [--talqor-profile-generate[=path]] [--talqor-profile-use=<path>] [--no-scalar-ssa] [--no-inlining] [--no-ip-specialization] [--no-runtime-intrinsics] [--no-sroa] [--no-bounds] [--no-container-fusion] [--no-string-builder]");
+        eprintln!("usage: talqor run <file.tq> [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings] [--mir-stats|--mir-stats-json] [--runtime-counters-json] [--cycle-collector=br-fixed|br-adaptive|sscc] [--allocator=system|slab] [--no-compact-list] [--no-inline-list-release] [--no-layer1] [--no-mid-opt] [--no-ownership-opt] [--no-layer2] [--no-sscc-elision] [--talqor-profile-generate[=path]] [--talqor-profile-use=<path>] [--no-scalar-ssa] [--no-inlining] [--no-ip-specialization] [--no-runtime-intrinsics] [--no-sroa] [--no-bounds] [--no-container-fusion] [--no-string-builder]");
         process::exit(1);
     };
 
@@ -418,6 +422,12 @@ fn cmd_build(args: &[String]) {
                 "executable_bytes": executable_bytes,
                 "object_ms": object_time.as_secs_f64() * 1000.0,
                 "link_ms": link_time.as_secs_f64() * 1000.0,
+                "optimize": {
+                    "opt_level": options.optimize.opt_level.as_str(),
+                    "enable_mid_opt": options.optimize.enable_mid_opt,
+                    "enable_ownership_opt": options.optimize.enable_ownership_opt,
+                    "enable_sscc_elision": options.optimize.enable_sscc_elision,
+                },
                 "runtime": {
                     "cycle_collector": options.runtime.cycle_collector.as_cli_value(),
                     "allocator": options.runtime.allocator.as_cli_value(),
@@ -458,7 +468,7 @@ fn cmd_build(args: &[String]) {
 }
 
 fn build_usage() -> &'static str {
-    "usage: talqor build <file.tq> [-o output] [--backend=cranelift|llvm] [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings] [--mir-stats|--mir-stats-json] [--runtime-counters-json] [--cycle-collector=br-fixed|br-adaptive|sscc] [--allocator=system|slab] [--no-compact-list] [--no-inline-list-release] [--no-layer1] [--talqor-profile-generate[=path]] [--talqor-profile-use=<path>] [--no-scalar-ssa] [--no-inlining] [--no-ip-specialization] [--no-runtime-intrinsics] [--no-sroa] [--no-bounds] [--no-container-fusion] [--no-string-builder] [--llvm-opt=O2|O3] [--cpu=generic|native|...] [--fast-math] [--lto|--thinlto] [--pgo-generate[=path]] [--pgo-use=<profdata>] [--build-report-json]"
+    "usage: talqor build <file.tq> [-o output] [--backend=cranelift|llvm] [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings] [--mir-stats|--mir-stats-json] [--runtime-counters-json] [--cycle-collector=br-fixed|br-adaptive|sscc] [--allocator=system|slab] [--no-compact-list] [--no-inline-list-release] [--no-layer1] [--no-mid-opt] [--no-ownership-opt] [--no-layer2] [--no-sscc-elision] [--talqor-profile-generate[=path]] [--talqor-profile-use=<path>] [--no-scalar-ssa] [--no-inlining] [--no-ip-specialization] [--no-runtime-intrinsics] [--no-sroa] [--no-bounds] [--no-container-fusion] [--no-string-builder] [--llvm-opt=O2|O3] [--cpu=generic|native|...] [--fast-math] [--lto|--thinlto] [--pgo-generate[=path]] [--pgo-use=<profdata>] [--build-report-json]"
 }
 
 fn llvm_build_label(backend: Backend, options: &talqor::CompilationOptions) -> String {
@@ -600,6 +610,23 @@ fn apply_compile_flag(arg: &str, options: &mut talqor::CompilationOptions) -> bo
             options.runtime.allocator = talqor::AllocatorMode::System;
             options.runtime.compact_list = false;
             options.runtime.inline_list_release = false;
+            true
+        }
+        "--no-mid-opt" => {
+            options.optimize.enable_mid_opt = false;
+            true
+        }
+        "--no-ownership-opt" => {
+            options.optimize.enable_ownership_opt = false;
+            true
+        }
+        "--no-layer2" => {
+            options.optimize.enable_mid_opt = false;
+            options.optimize.enable_ownership_opt = false;
+            true
+        }
+        "--no-sscc-elision" => {
+            options.optimize.enable_sscc_elision = false;
             true
         }
         "--no-scalar-ssa" => {
@@ -1394,5 +1421,33 @@ mod runtime_lto_tests {
         let layer1_cg = layer1_off.codegen_runtime_config();
         assert!(layer1_cg.inline_arc_fast_paths);
         assert!(!layer1_cg.inline_list_release);
+    }
+
+    #[test]
+    fn layer2_and_sscc_ablation_flags() {
+        let mut opts = talqor::CompilationOptions::build_defaults();
+        assert!(opts.optimize.enable_mid_opt);
+        assert!(opts.optimize.enable_ownership_opt);
+        assert!(opts.optimize.enable_sscc_elision);
+
+        assert!(apply_compile_flag("--no-mid-opt", &mut opts));
+        assert!(!opts.optimize.enable_mid_opt);
+        assert!(opts.optimize.enable_ownership_opt);
+        assert!(opts.optimize.enable_sscc_elision);
+
+        let mut own_off = talqor::CompilationOptions::build_defaults();
+        assert!(apply_compile_flag("--no-ownership-opt", &mut own_off));
+        assert!(own_off.optimize.enable_mid_opt);
+        assert!(!own_off.optimize.enable_ownership_opt);
+        assert!(own_off.optimize.enable_sscc_elision);
+
+        let mut layer2_off = talqor::CompilationOptions::run_defaults();
+        assert!(apply_compile_flag("--no-layer2", &mut layer2_off));
+        assert!(!layer2_off.optimize.enable_mid_opt);
+        assert!(!layer2_off.optimize.enable_ownership_opt);
+        assert!(layer2_off.optimize.enable_sscc_elision);
+
+        assert!(apply_compile_flag("--no-sscc-elision", &mut layer2_off));
+        assert!(!layer2_off.optimize.enable_sscc_elision);
     }
 }

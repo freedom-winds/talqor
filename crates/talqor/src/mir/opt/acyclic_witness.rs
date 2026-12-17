@@ -1,0 +1,1745 @@
+//! Layer 3 static `AcyclicStoreWitness` emitter and compiler-side SSCC statistics (ADR 0014 §4.3).
+//!
+//! Scans every mutable strong-reference heap store site in a verified `LowFunction`,
+//! classifies it in strict priority order:
+//!   `LeafVal` > `DiffScc` > `FreshDisjoint` > `UniqueOwnedDisjoint` > emitted (residual barrier),
+//! strictly enforcing Guardrails A & B (never eliding `Borrowed` receivers, self-stores `x.f = x`,
+//! `Copy`-aliased operands, `weak`-downgraded values, or open/dynamic `Any` / `list[any]` loops).
+//!
+//! When `emit_proofs` is `true`, emitted `LowProofKind::AcyclicStoreWitness` entries are attached
+//! and machine-checked via `LowFunction::attach_verified_proofs`. When `emit_proofs` is `false`
+//! (`--no-sscc-elision`), every strong mutable store site is counted as `emitted` with zero proofs
+//! attached.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+
+use crate::hir::TyKind;
+use crate::mir::low::{
+    AcyclicWitnessReason, ArgumentAccess, LowCallee, LowFunction, LowInstruction, LowOp,
+    LowOperand, LowOperandKind, LowPointerKind, LowProof, LowProofDefinition, LowProofId,
+    LowProofKind, LowTerminator, LowType, LowValueDefinition, LowValueId, MayNotAliasReason,
+    ModuleCallAbiMap, ParamOwnership, ReturnOwnership, SccId, SsccCompileStats, TaskOp, TextOp,
+    SCC_ID_UNIVERSAL,
+};
+use crate::mir::mid::MidFunction;
+use crate::mir::{BlockId, MirFieldStorageKind, MirTypeLayout};
+use crate::runtime::{
+    is_cycle_capable_elem_tag, META_HAS_DYNAMIC_TAGS, META_MAY_CYCLE, TAG_BOOL, TAG_FLOAT,
+    TAG_INT, TAG_NONE, TAG_STRING, TAG_TENSOR, TAG_VECTOR, TAG_WEAK,
+};
+
+use super::type_scc::TypeSccGraph;
+
+/// Analyzes every mutable strong heap store site in `low`, optionally attaches verified
+/// `AcyclicStoreWitness` proofs (when `emit_proofs == true`), and returns per-function
+/// `SsccCompileStats`.
+pub fn analyze_and_attach_witnesses(
+    low: &mut LowFunction,
+    _mid: &MidFunction,
+    sccs: &TypeSccGraph,
+    call_abis: Option<&ModuleCallAbiMap>,
+    emit_proofs: bool,
+) -> Result<SsccCompileStats, String> {
+    let mut stats = SsccCompileStats::ZERO;
+    if low.blocks.is_empty() {
+        return Ok(stats);
+    }
+
+    let (predecessors, dominators) = compute_low_cfg_and_dom(low);
+    let mut proofs: Vec<LowProof> = Vec::new();
+
+    for block in &low.blocks {
+        for (inst_idx, instruction) in block.instructions.iter().enumerate() {
+            let Some(site) = classify_store_site(low, sccs, instruction) else {
+                continue;
+            };
+
+            if !emit_proofs {
+                stats.emitted = stats.emitted.saturating_add(1);
+                continue;
+            }
+
+            // R1 requires a strong heap pointer receiver (not StructSlot, Weak, Void, or erased I64)
+            // and a valid input effect token.
+            if site.receiver.ty == LowType::Void
+                || !matches!(
+                    site.receiver.ty,
+                    LowType::Pointer(kind)
+                        if !matches!(kind, LowPointerKind::StructSlot | LowPointerKind::Weak)
+                )
+            {
+                stats.emitted = stats.emitted.saturating_add(1);
+                continue;
+            }
+            let Some(effect_flow) = instruction.effect_flow else {
+                stats.emitted = stats.emitted.saturating_add(1);
+                continue;
+            };
+
+            let classified = classify_witness(
+                low,
+                sccs,
+                call_abis,
+                &predecessors,
+                &dominators,
+                block.id,
+                inst_idx,
+                &site,
+            );
+
+            match classified {
+                Some((reason, value_op)) => {
+                    match &reason {
+                        AcyclicWitnessReason::LeafVal => {
+                            stats.eliminated_leaf = stats.eliminated_leaf.saturating_add(1);
+                        }
+                        AcyclicWitnessReason::DiffScc { .. } => {
+                            stats.eliminated_diffscc = stats.eliminated_diffscc.saturating_add(1);
+                        }
+                        AcyclicWitnessReason::FreshDisjoint { .. } => {
+                            stats.eliminated_fresh = stats.eliminated_fresh.saturating_add(1);
+                        }
+                        AcyclicWitnessReason::UniqueOwnedDisjoint { .. } => {
+                            stats.eliminated_unique = stats.eliminated_unique.saturating_add(1);
+                        }
+                    }
+                    proofs.push(LowProof {
+                        id: 0 as LowProofId, // Reassigned densely by `attach_verified_proofs`.
+                        kind: LowProofKind::AcyclicStoreWitness {
+                            receiver: site.receiver,
+                            value: value_op,
+                            effect_token: effect_flow.input,
+                            reason,
+                        },
+                        definition: LowProofDefinition {
+                            block: block.id,
+                            instruction: inst_idx,
+                        },
+                    });
+                }
+                None => {
+                    stats.emitted = stats.emitted.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    if emit_proofs && !proofs.is_empty() {
+        low.attach_verified_proofs(proofs)?;
+    }
+
+    Ok(stats)
+}
+
+// ---------------------------------------------------------------------------
+// Store-site recognition (mirrors `low.rs::acyclic_store_site`)
+// ---------------------------------------------------------------------------
+
+enum StoreValue {
+    Operand {
+        value: LowOperand,
+        /// Optional explicit runtime tag operand for tagged setters whose value is
+        /// paired with a tag in the same call (`obj_store_ptr`, `typed_list_store_ptr`,
+        /// `list_set`, `tuple_set`, `typed_list_push_ptr`, `list_push`, `append`).
+        dynamic_tag: Option<LowOperand>,
+        /// True for untagged payload setters (`obj_set`, `closure_set_env`, `dict_set`,
+        /// `list_push_reserved`, `task_set_result_i64`) whose raw `i64` payload must not
+        /// be classified as `LeafVal` unless statically null (`0` / `ZeroInit`).
+        untagged_i64_payload: bool,
+    },
+    /// Split tag-commit setter (`talqor_obj_set_tag` / `talqor_closure_set_env_tag`).
+    TagCommit(LowOperand),
+}
+
+struct StoreSiteInfo {
+    receiver: LowOperand,
+    value: StoreValue,
+    is_fill_result: bool,
+}
+
+fn is_known_leaf_runtime_tag(tag: i64) -> bool {
+    matches!(
+        tag,
+        TAG_INT | TAG_FLOAT | TAG_BOOL | TAG_STRING | TAG_NONE | TAG_VECTOR | TAG_TENSOR | TAG_WEAK
+    )
+}
+
+fn is_non_heap_receiver(ty: LowType) -> bool {
+    matches!(
+        ty,
+        LowType::Pointer(LowPointerKind::StructSlot | LowPointerKind::Weak)
+    )
+}
+
+fn classify_store_site(
+    low: &LowFunction,
+    sccs: &TypeSccGraph,
+    instruction: &LowInstruction,
+) -> Option<StoreSiteInfo> {
+    match &instruction.op {
+        LowOp::Call {
+            callee: LowCallee::Runtime(name),
+            args,
+            ..
+        } => match name.as_str() {
+            "talqor_intrinsic_obj_store_ptr" | "talqor_intrinsic_typed_list_store_ptr"
+                if args.len() > 3 =>
+            {
+                if is_non_heap_receiver(args[0].ty) {
+                    return None;
+                }
+                Some(StoreSiteInfo {
+                    receiver: args[0].clone(),
+                    value: StoreValue::Operand {
+                        value: args[3].clone(),
+                        dynamic_tag: Some(args[2].clone()),
+                        untagged_i64_payload: false,
+                    },
+                    is_fill_result: false,
+                })
+            }
+            "talqor_list_set" | "talqor_tuple_set" if args.len() > 3 => Some(StoreSiteInfo {
+                receiver: args[0].clone(),
+                value: StoreValue::Operand {
+                    value: args[3].clone(),
+                    dynamic_tag: Some(args[2].clone()),
+                    untagged_i64_payload: false,
+                },
+                is_fill_result: false,
+            }),
+            "talqor_dict_set" if args.len() > 3 => Some(StoreSiteInfo {
+                receiver: args[0].clone(),
+                value: StoreValue::Operand {
+                    value: args[3].clone(),
+                    dynamic_tag: None,
+                    untagged_i64_payload: true,
+                },
+                is_fill_result: false,
+            }),
+            "talqor_task_set_local_ptr" if args.len() > 3 => Some(StoreSiteInfo {
+                receiver: args[0].clone(),
+                value: StoreValue::Operand {
+                    value: args[3].clone(),
+                    dynamic_tag: Some(args[2].clone()),
+                    untagged_i64_payload: false,
+                },
+                is_fill_result: false,
+            }),
+            "talqor_typed_list_push_ptr"
+            | "talqor_list_push"
+            | "talqor_intrinsic_list_push_reserved"
+            | "talqor_append"
+            | "talqor_obj_set"
+            | "talqor_closure_set_env"
+                if args.len() > 2 =>
+            {
+                if is_non_heap_receiver(args[0].ty) {
+                    return None;
+                }
+                let dynamic_tag = if matches!(
+                    name.as_str(),
+                    "talqor_typed_list_push_ptr" | "talqor_list_push" | "talqor_append"
+                ) {
+                    Some(args[1].clone())
+                } else {
+                    None
+                };
+                Some(StoreSiteInfo {
+                    receiver: args[0].clone(),
+                    value: StoreValue::Operand {
+                        value: args[2].clone(),
+                        dynamic_tag: dynamic_tag.clone(),
+                        untagged_i64_payload: dynamic_tag.is_none(),
+                    },
+                    is_fill_result: false,
+                })
+            }
+            "talqor_task_set_result_i64" if args.len() > 2 => Some(StoreSiteInfo {
+                receiver: args[0].clone(),
+                value: StoreValue::Operand {
+                    value: args[2].clone(),
+                    dynamic_tag: None,
+                    untagged_i64_payload: true,
+                },
+                is_fill_result: false,
+            }),
+            "talqor_task_set_awaiting" if args.len() > 1 => Some(StoreSiteInfo {
+                receiver: args[0].clone(),
+                value: StoreValue::Operand {
+                    value: args[1].clone(),
+                    dynamic_tag: None,
+                    untagged_i64_payload: args[1].ty == LowType::I64,
+                },
+                is_fill_result: false,
+            }),
+            "talqor_obj_set_tag" | "talqor_closure_set_env_tag" if args.len() > 2 => {
+                if is_non_heap_receiver(args[0].ty) {
+                    return None;
+                }
+                Some(StoreSiteInfo {
+                    receiver: args[0].clone(),
+                    value: StoreValue::TagCommit(args[2].clone()),
+                    is_fill_result: false,
+                })
+            }
+            "talqor_typed_list_fill_i64" if args.len() > 1 => {
+                let recv = LowOperand {
+                    ty: instruction.ty,
+                    kind: LowOperandKind::Value(instruction.result),
+                };
+                // Skip strictly scalar/leaf typed-list fills (not strong pointer stores).
+                if source_ty(low, &recv).is_some_and(|ty| sccs.is_leaf_ty(ty)) {
+                    return None;
+                }
+                Some(StoreSiteInfo {
+                    receiver: recv,
+                    value: StoreValue::Operand {
+                        value: args[1].clone(),
+                        dynamic_tag: Some(args[0].clone()),
+                        untagged_i64_payload: false,
+                    },
+                    is_fill_result: true,
+                })
+            }
+            "talqor_list_fill_dynamic" if args.len() > 1 => Some(StoreSiteInfo {
+                receiver: LowOperand {
+                    ty: instruction.ty,
+                    kind: LowOperandKind::Value(instruction.result),
+                },
+                value: StoreValue::Operand {
+                    value: args[1].clone(),
+                    dynamic_tag: None,
+                    untagged_i64_payload: true,
+                },
+                is_fill_result: true,
+            }),
+            _ => None,
+        },
+        LowOp::Task(TaskOp::FrameStore { frame, value, .. }) => {
+            if matches!(value.ty, LowType::I1 | LowType::F64 | LowType::Unit) {
+                return None;
+            }
+            Some(StoreSiteInfo {
+                receiver: frame.clone(),
+                value: StoreValue::Operand {
+                    value: value.clone(),
+                    dynamic_tag: None,
+                    untagged_i64_payload: value.ty == LowType::I64,
+                },
+                is_fill_result: false,
+            })
+        }
+        LowOp::BufferPushUnchecked { buffer, value, .. } => {
+            // Skip strictly scalar typed-buffer pushes.
+            let is_scalar = match value.ty {
+                LowType::I1 | LowType::F64 | LowType::Unit => true,
+                LowType::I64 => source_ty(low, value).is_some_and(|ty| {
+                    matches!(ty.non_null(), TyKind::Int64 | TyKind::Bool | TyKind::None)
+                }),
+                _ => false,
+            };
+            if is_scalar {
+                return None;
+            }
+            Some(StoreSiteInfo {
+                receiver: buffer.clone(),
+                value: StoreValue::Operand {
+                    value: value.clone(),
+                    dynamic_tag: None,
+                    untagged_i64_payload: false,
+                },
+                is_fill_result: false,
+            })
+        }
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Witness classification: LeafVal > DiffScc > FreshDisjoint > UniqueOwnedDisjoint
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn classify_witness(
+    low: &LowFunction,
+    sccs: &TypeSccGraph,
+    call_abis: Option<&ModuleCallAbiMap>,
+    predecessors: &[BTreeSet<BlockId>],
+    dominators: &[BTreeSet<BlockId>],
+    site_block: BlockId,
+    site_index: usize,
+    site: &StoreSiteInfo,
+) -> Option<(AcyclicWitnessReason, LowOperand)> {
+    match &site.value {
+        StoreValue::TagCommit(tag_op) => {
+            let is_const_leaf = matches!(
+                tag_op.kind,
+                LowOperandKind::ConstInt(tag)
+                    if !is_cycle_capable_elem_tag(tag) && is_known_leaf_runtime_tag(tag)
+            );
+            if is_const_leaf {
+                Some((AcyclicWitnessReason::LeafVal, tag_op.clone()))
+            } else {
+                None
+            }
+        }
+        StoreValue::Operand {
+            value,
+            dynamic_tag,
+            untagged_i64_payload,
+        } => {
+            // 1. LeafVal (falsifies Theorem 2.1(3)).
+            let untagged_i64_blocked =
+                *untagged_i64_payload && value.ty == LowType::I64 && !is_null_operand(low, value);
+            let tag_allows_leaf = !untagged_i64_blocked
+                && match dynamic_tag {
+                Some(tag_op) => {
+                    is_null_operand(low, value)
+                        || matches!(
+                            value.ty,
+                            LowType::I1
+                                | LowType::F64
+                                | LowType::Unit
+                                | LowType::Pointer(
+                                    LowPointerKind::String
+                                        | LowPointerKind::Vector
+                                        | LowPointerKind::Tensor
+                                        | LowPointerKind::Weak
+                                        | LowPointerKind::Exception
+                                )
+                        )
+                        || matches!(
+                            tag_op.kind,
+                            LowOperandKind::ConstInt(tag)
+                                if !is_cycle_capable_elem_tag(tag) && is_known_leaf_runtime_tag(tag)
+                        )
+                }
+                None => true,
+            };
+            if tag_allows_leaf && is_leaf_operand(low, sccs, value) {
+                return Some((AcyclicWitnessReason::LeafVal, value.clone()));
+            }
+
+            // 2. DiffScc (falsifies Theorem 2.1(1)).
+            // Unconditionally reject `SCC_ID_UNIVERSAL` (`0`) on either side because
+            // `v_top` collapses supertypes (`Any`, `Object`) and erased/unknown types
+            // (which could dynamically hold a member of the same cyclic SCC, `#71` #1).
+            let (rx_scc, rx_cyc) = operand_scc(low, sccs, &site.receiver);
+            let (val_scc, val_cyc) = operand_scc(low, sccs, value);
+            if rx_scc != SCC_ID_UNIVERSAL
+                && val_scc != SCC_ID_UNIVERSAL
+                && !(rx_cyc && val_cyc && rx_scc == val_scc)
+            {
+                let open_rx_ok =
+                    !is_open_scc_type(low, &site.receiver) || (rx_scc == SCC_ID_UNIVERSAL && rx_cyc);
+                let open_val_ok =
+                    !is_open_scc_type(low, value) || (val_scc == SCC_ID_UNIVERSAL && val_cyc);
+                if open_rx_ok && open_val_ok {
+                    return Some((
+                        AcyclicWitnessReason::DiffScc {
+                            receiver_scc: rx_scc,
+                            value_scc: val_scc,
+                            receiver_cyclic: rx_cyc,
+                            value_cyclic: val_cyc,
+                        },
+                        value.clone(),
+                    ));
+                }
+            }
+
+            // Fill-result receivers are defined at `site` itself; keep conservative for
+            // FreshDisjoint / UniqueOwnedDisjoint unless strict dominance holds.
+            if site.is_fill_result {
+                return None;
+            }
+
+            let LowOperandKind::Value(rx) = site.receiver.kind else {
+                return None;
+            };
+            let rx_val = low.values.get(rx as usize)?;
+
+            // 3. FreshDisjoint (falsifies Theorem 2.1(2); Guardrails A & B).
+            if let LowValueDefinition::Instruction { block: ab, index: ai } = rx_val.definition {
+                if let Some(alloc_inst) = low
+                    .blocks
+                    .get(ab as usize)
+                    .and_then(|b| b.instructions.get(ai))
+                {
+                    if is_fresh_alloc_instruction(alloc_inst, call_abis)
+                        && strictly_dominates(dominators, ab, ai, site_block, site_index)
+                        && value_unescaped_between(
+                            low,
+                            predecessors,
+                            rx,
+                            Some((ab, ai)),
+                            site_block,
+                            site_index,
+                            false,
+                        )
+                    {
+                        if let Some(non_alias) = find_may_not_alias(
+                            low,
+                            call_abis,
+                            predecessors,
+                            dominators,
+                            rx,
+                            &site.receiver,
+                            value,
+                            Some((ab, ai)),
+                            site_block,
+                            site_index,
+                        ) {
+                            return Some((
+                                AcyclicWitnessReason::FreshDisjoint {
+                                    alloc_site: LowProofDefinition {
+                                        block: ab,
+                                        instruction: ai,
+                                    },
+                                    non_alias,
+                                },
+                                value.clone(),
+                            ));
+                        }
+                    }
+                }
+            }
+
+            // 4. UniqueOwnedDisjoint (falsifies Theorem 2.1(2); Guardrails A & B).
+            let (is_unique, rx_alloc) = match rx_val.definition {
+                LowValueDefinition::Parameter { index } => {
+                    let ok = low.signature.param_ownership.get(index).copied()
+                        == Some(ParamOwnership::MoveUnique)
+                        && value_unescaped_between(
+                            low,
+                            predecessors,
+                            rx,
+                            None,
+                            site_block,
+                            site_index,
+                            true,
+                        );
+                    (ok, None)
+                }
+                LowValueDefinition::Instruction { block: ab, index: ai } => {
+                    let ok = low
+                        .blocks
+                        .get(ab as usize)
+                        .and_then(|b| b.instructions.get(ai))
+                        .is_some_and(|inst| {
+                            is_fresh_alloc_instruction(inst, call_abis)
+                                && strictly_dominates(dominators, ab, ai, site_block, site_index)
+                                && value_unescaped_between(
+                                    low,
+                                    predecessors,
+                                    rx,
+                                    Some((ab, ai)),
+                                    site_block,
+                                    site_index,
+                                    true,
+                                )
+                        });
+                    (ok, Some((ab, ai)))
+                }
+                LowValueDefinition::ZeroInit | LowValueDefinition::BlockParam { .. } => {
+                    (false, None)
+                }
+            };
+
+            if is_unique {
+                if let Some(non_alias) = find_may_not_alias(
+                    low,
+                    call_abis,
+                    predecessors,
+                    dominators,
+                    rx,
+                    &site.receiver,
+                    value,
+                    rx_alloc,
+                    site_block,
+                    site_index,
+                ) {
+                    return Some((
+                        AcyclicWitnessReason::UniqueOwnedDisjoint { non_alias },
+                        value.clone(),
+                    ));
+                }
+            }
+
+            None
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LowVerifier-aligned structural predicates
+// ---------------------------------------------------------------------------
+
+fn low_successors(terminator: &LowTerminator) -> Vec<BlockId> {
+    match *terminator {
+        LowTerminator::Goto(target) => vec![target],
+        LowTerminator::Branch {
+            then_block,
+            else_block,
+            ..
+        } => {
+            if then_block == else_block {
+                vec![then_block]
+            } else {
+                vec![then_block, else_block]
+            }
+        }
+        LowTerminator::Return(_) | LowTerminator::ReturnVoid => Vec::new(),
+    }
+}
+
+fn compute_low_cfg_and_dom(low: &LowFunction) -> (Vec<BTreeSet<BlockId>>, Vec<BTreeSet<BlockId>>) {
+    let n = low.blocks.len();
+    let mut predecessors = vec![BTreeSet::new(); n];
+    for block in &low.blocks {
+        for succ in low_successors(&block.terminator) {
+            if let Some(slot) = predecessors.get_mut(succ as usize) {
+                slot.insert(block.id);
+            }
+        }
+    }
+
+    let all: BTreeSet<BlockId> = (0..n as BlockId).collect();
+    let mut dom = vec![all.clone(); n];
+    dom[0] = BTreeSet::from([0]);
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in 1..n {
+            if predecessors[b].is_empty() {
+                continue;
+            }
+            let mut next = all.clone();
+            for &p in &predecessors[b] {
+                next = next.intersection(&dom[p as usize]).copied().collect();
+            }
+            next.insert(b as BlockId);
+            if next != dom[b] {
+                dom[b] = next;
+                changed = true;
+            }
+        }
+    }
+
+    (predecessors, dom)
+}
+
+fn strictly_dominates(
+    dominators: &[BTreeSet<BlockId>],
+    def_block: BlockId,
+    def_index: usize,
+    site_block: BlockId,
+    site_index: usize,
+) -> bool {
+    if def_block == site_block {
+        def_index < site_index
+    } else {
+        dominators
+            .get(site_block as usize)
+            .is_some_and(|set| set.contains(&def_block))
+    }
+}
+
+fn operand_defined_strictly_before(
+    low: &LowFunction,
+    dominators: &[BTreeSet<BlockId>],
+    operand: &LowOperand,
+    ref_block: BlockId,
+    ref_index: usize,
+) -> bool {
+    let LowOperandKind::Value(id) = operand.kind else {
+        return true;
+    };
+    let Some(val) = low.values.get(id as usize) else {
+        return false;
+    };
+    match val.definition {
+        LowValueDefinition::Parameter { .. } | LowValueDefinition::ZeroInit => true,
+        LowValueDefinition::BlockParam { block } => dominators
+            .get(ref_block as usize)
+            .is_some_and(|set| set.contains(&block)),
+        LowValueDefinition::Instruction { block, index } => {
+            strictly_dominates(dominators, block, index, ref_block, ref_index)
+        }
+    }
+}
+
+fn source_ty<'a>(low: &'a LowFunction, operand: &LowOperand) -> Option<&'a TyKind> {
+    match operand.kind {
+        LowOperandKind::Value(id) => low.source_value_types.get(id as usize),
+        LowOperandKind::ConstInt(_)
+        | LowOperandKind::ConstFloat(_)
+        | LowOperandKind::ConstBool(_) => None,
+    }
+}
+
+fn is_null_operand(low: &LowFunction, operand: &LowOperand) -> bool {
+    match operand.kind {
+        LowOperandKind::ConstInt(0) => true,
+        LowOperandKind::Value(id) => {
+            operand.ty == LowType::Unit
+                || low
+                    .values
+                    .get(id as usize)
+                    .is_some_and(|val| matches!(val.definition, LowValueDefinition::ZeroInit))
+        }
+        _ => false,
+    }
+}
+
+fn is_open_scc_type(low: &LowFunction, operand: &LowOperand) -> bool {
+    if let Some(src) = source_ty(low, operand) {
+        return ty_is_open_scc(src, &low.type_layouts);
+    }
+    matches!(
+        operand.ty,
+        LowType::Pointer(
+            LowPointerKind::Opaque
+                | LowPointerKind::Dict
+                | LowPointerKind::Tuple
+                | LowPointerKind::Closure
+                | LowPointerKind::Iterator
+                | LowPointerKind::Task
+                | LowPointerKind::TaskFrame
+                | LowPointerKind::PyObject
+        )
+    )
+}
+
+fn ty_is_open_scc(ty: &TyKind, layouts: &BTreeMap<String, MirTypeLayout>) -> bool {
+    match ty.non_null() {
+        TyKind::Any
+        | TyKind::Object
+        | TyKind::Dict
+        | TyKind::Tuple
+        | TyKind::Closure
+        | TyKind::Iterator
+        | TyKind::Task
+        | TyKind::PyObject => true,
+        TyKind::List(elem) => ty_is_open_scc(elem, layouts),
+        TyKind::Class(name) => match layouts.get(name) {
+            None => true,
+            Some(layout) => (layout.flags & META_HAS_DYNAMIC_TAGS) != 0,
+        },
+        _ => false,
+    }
+}
+
+fn operand_scc(low: &LowFunction, sccs: &TypeSccGraph, operand: &LowOperand) -> (SccId, bool) {
+    if let Some(src) = source_ty(low, operand) {
+        return sccs.scc_of_type(src);
+    }
+    match operand.ty {
+        LowType::I1
+        | LowType::F64
+        | LowType::Unit
+        | LowType::Pointer(
+            LowPointerKind::String
+            | LowPointerKind::Vector
+            | LowPointerKind::Tensor
+            | LowPointerKind::Weak
+            | LowPointerKind::Exception,
+        ) => sccs.scc_of_type(&TyKind::Int64),
+        _ => (SCC_ID_UNIVERSAL, true),
+    }
+}
+
+fn is_leaf_operand(low: &LowFunction, sccs: &TypeSccGraph, operand: &LowOperand) -> bool {
+    if matches!(
+        operand.kind,
+        LowOperandKind::ConstInt(0)
+            | LowOperandKind::ConstFloat(_)
+            | LowOperandKind::ConstBool(_)
+    ) || matches!(
+        operand.ty,
+        LowType::I1
+            | LowType::F64
+            | LowType::Unit
+            | LowType::Pointer(
+                LowPointerKind::String
+                    | LowPointerKind::Vector
+                    | LowPointerKind::Tensor
+                    | LowPointerKind::Weak
+                    | LowPointerKind::Exception
+            )
+    ) {
+        return true;
+    }
+    if matches!(operand.kind, LowOperandKind::ConstInt(_)) {
+        return operand.ty == LowType::I64;
+    }
+    let LowOperandKind::Value(id) = operand.kind else {
+        return false;
+    };
+    if low
+        .values
+        .get(id as usize)
+        .is_some_and(|val| matches!(val.definition, LowValueDefinition::ZeroInit))
+    {
+        return true;
+    }
+    source_ty(low, operand).is_some_and(|src| {
+        sccs.is_leaf_ty(src) && layout_ty_is_leaf_strict(src, &low.type_layouts, &mut HashSet::new())
+    })
+}
+
+/// Mirrors `low.rs::LowVerifier::ty_is_leaf` including the `META_MAY_CYCLE` flag check
+/// so unsharpened synthetic test layouts never fail `LowVerifier::verify`.
+fn layout_ty_is_leaf_strict(
+    ty: &TyKind,
+    layouts: &BTreeMap<String, MirTypeLayout>,
+    active: &mut HashSet<String>,
+) -> bool {
+    match ty {
+        TyKind::Int64
+        | TyKind::Float64
+        | TyKind::Bool
+        | TyKind::String
+        | TyKind::Exception
+        | TyKind::Vector
+        | TyKind::Tensor
+        | TyKind::None
+        | TyKind::Void => true,
+        TyKind::Nullable(inner) | TyKind::List(inner) => {
+            layout_ty_is_leaf_strict(inner, layouts, active)
+        }
+        TyKind::Any
+        | TyKind::Object
+        | TyKind::Dict
+        | TyKind::Tuple
+        | TyKind::Closure
+        | TyKind::Iterator
+        | TyKind::Task
+        | TyKind::PyObject => false,
+        TyKind::Class(name) => {
+            if !active.insert(name.clone()) {
+                return false;
+            }
+            let ok = layouts.get(name).is_some_and(|layout| {
+                (layout.flags & META_MAY_CYCLE) == 0
+                    && layout.fields.iter().all(|field| match &field.storage {
+                        MirFieldStorageKind::ScalarI64
+                        | MirFieldStorageKind::ScalarF64
+                        | MirFieldStorageKind::ScalarBool
+                        | MirFieldStorageKind::ScalarNullable
+                        | MirFieldStorageKind::WeakPtr => true,
+                        MirFieldStorageKind::DynamicAny => false,
+                        MirFieldStorageKind::InlineStruct { struct_name, .. } => {
+                            layout_ty_is_leaf_strict(
+                                &TyKind::Class(struct_name.clone()),
+                                layouts,
+                                active,
+                            )
+                        }
+                        MirFieldStorageKind::ArcPtr { .. } => {
+                            layout_ty_is_leaf_strict(&field.ty, layouts, active)
+                        }
+                    })
+            });
+            active.remove(name);
+            ok
+        }
+    }
+}
+
+fn is_borrowed_runtime_getter(name: &str) -> bool {
+    matches!(
+        name,
+        "talqor_task_get_local_ptr" | "talqor_task_get_awaiting"
+    )
+}
+
+fn is_known_allocator_runtime(name: &str) -> bool {
+    matches!(
+        name,
+        "talqor_intrinsic_obj_alloc_fixed"
+            | "talqor_obj_new"
+            | "talqor_list_new"
+            | "talqor_typed_list_with_capacity"
+            | "talqor_dict_new"
+            | "talqor_tuple_new"
+            | "talqor_closure_new"
+            | "talqor_intrinsic_struct_box"
+    )
+}
+
+fn is_fresh_alloc_instruction(
+    instruction: &LowInstruction,
+    call_abis: Option<&ModuleCallAbiMap>,
+) -> bool {
+    if matches!(instruction.op, LowOp::ImmortalStringLiteral(_)) {
+        return false;
+    }
+    if matches!(instruction.effect, crate::mir::low::LowEffectKind::Allocate) {
+        return true;
+    }
+    match &instruction.op {
+        LowOp::Call { callee, abi, .. } => match callee {
+            LowCallee::Runtime(name) => {
+                !is_borrowed_runtime_getter(name)
+                    && ((abi.returns_fresh && abi.return_ownership == ReturnOwnership::Fresh)
+                        || is_known_allocator_runtime(name))
+            }
+            LowCallee::Direct(name) => {
+                // Require `abi` agreement so `LowVerifier` accepts without consulting the map.
+                abi.returns_fresh
+                    && abi.return_ownership == ReturnOwnership::Fresh
+                    && call_abis
+                        .and_then(|m| m.get(name))
+                        .is_none_or(|s| s.return_ownership == ReturnOwnership::Fresh)
+            }
+            LowCallee::Closure(_) => {
+                abi.returns_fresh && abi.return_ownership == ReturnOwnership::Fresh
+            }
+        },
+        _ => false,
+    }
+}
+
+fn operand_exact_eq(left: &LowOperand, right: &LowOperand) -> bool {
+    left.ty == right.ty && left.kind == right.kind
+}
+
+fn strip_copy_aliases(low: &LowFunction, mut id: LowValueId) -> LowValueId {
+    let mut seen = HashSet::new();
+    while seen.insert(id) {
+        let Some(val) = low.values.get(id as usize) else {
+            break;
+        };
+        let LowValueDefinition::Instruction { block, index } = val.definition else {
+            break;
+        };
+        let Some(inst) = low
+            .blocks
+            .get(block as usize)
+            .and_then(|b| b.instructions.get(index))
+        else {
+            break;
+        };
+        match inst.op {
+            LowOp::Copy(LowOperand {
+                kind: LowOperandKind::Value(src),
+                ..
+            }) => id = src,
+            _ => break,
+        }
+    }
+    id
+}
+
+fn may_copy_alias(low: &LowFunction, left: &LowOperand, right: &LowOperand) -> bool {
+    if operand_exact_eq(left, right) {
+        return true;
+    }
+    match (&left.kind, &right.kind) {
+        (LowOperandKind::Value(a), LowOperandKind::Value(b)) => {
+            strip_copy_aliases(low, *a) == strip_copy_aliases(low, *b)
+        }
+        _ => false,
+    }
+}
+
+fn copy_alias_set(low: &LowFunction, root: LowValueId) -> HashSet<LowValueId> {
+    let canonical = strip_copy_aliases(low, root);
+    low.values
+        .iter()
+        .filter_map(|val| (strip_copy_aliases(low, val.id) == canonical).then_some(val.id))
+        .collect()
+}
+
+fn operand_in_aliases(operand: &LowOperand, aliases: &HashSet<LowValueId>) -> bool {
+    matches!(operand.kind, LowOperandKind::Value(id) if aliases.contains(&id))
+}
+
+fn inst_may_escape_or_alias_or_retain(
+    instruction: &LowInstruction,
+    aliases: &HashSet<LowValueId>,
+    allow_write_in_place: bool,
+) -> bool {
+    match &instruction.op {
+        LowOp::Copy(_)
+        | LowOp::Binary { .. }
+        | LowOp::Unary { .. }
+        | LowOp::Load { .. }
+        | LowOp::Guard { .. }
+        | LowOp::Assume { .. }
+        | LowOp::SliceGuard { .. }
+        | LowOp::SliceLoadUnchecked { .. }
+        | LowOp::VectorGetChecked { .. }
+        | LowOp::VectorLoadUnchecked { .. }
+        | LowOp::ListGetChecked { .. }
+        | LowOp::ListLoadUnchecked { .. }
+        | LowOp::BufferLoadUnchecked { .. }
+        | LowOp::BufferAlloc { .. }
+        | LowOp::Text(TextOp::New { .. } | TextOp::Len { .. })
+        | LowOp::Task(TaskOp::FrameLoad { .. })
+        | LowOp::FunctionAddress(_)
+        | LowOp::Print { .. }
+        | LowOp::StringLiteral(_)
+        | LowOp::ImmortalStringLiteral(_) => false,
+        LowOp::Store { address, value, .. } => {
+            operand_in_aliases(value, aliases)
+                || (!allow_write_in_place && operand_in_aliases(address, aliases))
+        }
+        LowOp::BufferPushUnchecked { buffer, value, .. } => {
+            operand_in_aliases(value, aliases)
+                || (!allow_write_in_place && operand_in_aliases(buffer, aliases))
+        }
+        LowOp::BufferMaterialize { buffer, .. } => operand_in_aliases(buffer, aliases),
+        LowOp::Text(
+            TextOp::AppendBytes { sink, .. } | TextOp::Clear { sink } | TextOp::Finish { sink },
+        ) => operand_in_aliases(sink, aliases),
+        LowOp::Text(
+            TextOp::AppendInt { sink, value }
+            | TextOp::AppendFloat { sink, value }
+            | TextOp::AppendBool { sink, value },
+        ) => operand_in_aliases(sink, aliases) || operand_in_aliases(value, aliases),
+        LowOp::Task(TaskOp::ReadyValue { value }) => operand_in_aliases(value, aliases),
+        LowOp::Task(TaskOp::Poll { task }) => operand_in_aliases(task, aliases),
+        LowOp::Task(TaskOp::FrameStore { frame, value, .. }) => {
+            operand_in_aliases(value, aliases)
+                || (!allow_write_in_place && operand_in_aliases(frame, aliases))
+        }
+        LowOp::StringFrom { value } => operand_in_aliases(value, aliases),
+        LowOp::StringConcat { left, right } | LowOp::Power { left, right } => {
+            operand_in_aliases(left, aliases) || operand_in_aliases(right, aliases)
+        }
+        LowOp::Call { callee, args, abi } => {
+            if let LowCallee::Closure(closure) = callee {
+                if operand_in_aliases(closure, aliases) {
+                    return true;
+                }
+            }
+            if let LowCallee::Runtime(name) = callee {
+                if matches!(
+                    name.as_str(),
+                    "talqor_arc_retain"
+                        | "talqor_weak_downgrade"
+                        | "talqor_arc_release"
+                        | "talqor_obj_store_weak"
+                        | "talqor_weak_store"
+                ) && args.iter().any(|arg| operand_in_aliases(arg, aliases))
+                {
+                    return true;
+                }
+                // `i64`-erased intrinsic receiver slots matching `#43` §1 & `#44`:
+                // exempt `args[0]` only (never `args[3]` `new_ptr`!).
+                let is_readonly_recv_intrinsic = matches!(
+                    name.as_str(),
+                    "talqor_intrinsic_mem_load_i64"
+                        | "talqor_intrinsic_mem_load_f64"
+                        | "talqor_intrinsic_obj_load_ptr"
+                        | "talqor_intrinsic_typed_list_load_i64"
+                        | "talqor_intrinsic_typed_list_load_f64"
+                        | "talqor_intrinsic_typed_list_load_ptr"
+                );
+                let is_write_recv_intrinsic = matches!(
+                    name.as_str(),
+                    "talqor_intrinsic_obj_store_ptr"
+                        | "talqor_intrinsic_typed_list_store_ptr"
+                        | "talqor_intrinsic_mem_store_i64"
+                        | "talqor_intrinsic_mem_store_f64"
+                        | "talqor_intrinsic_typed_list_store_i64"
+                        | "talqor_intrinsic_typed_list_store_f64"
+                );
+                if is_readonly_recv_intrinsic || is_write_recv_intrinsic {
+                    if args.iter().skip(1).any(|a| operand_in_aliases(a, aliases)) {
+                        return true;
+                    }
+                    if is_write_recv_intrinsic
+                        && !allow_write_in_place
+                        && args.first().is_some_and(|a| operand_in_aliases(a, aliases))
+                    {
+                        return true;
+                    }
+                    return false;
+                }
+            }
+            for (index, arg) in args.iter().enumerate() {
+                if !operand_in_aliases(arg, aliases) {
+                    continue;
+                }
+                let returns_borrowed_alias = matches!(
+                    abi.return_ownership,
+                    ReturnOwnership::Borrowed { param_index: None }
+                ) || matches!(
+                    abi.return_ownership,
+                    ReturnOwnership::Borrowed { param_index: Some(ret_idx) } if ret_idx == index
+                );
+                if returns_borrowed_alias {
+                    return true;
+                }
+                let access = abi.argument_access.get(index).copied();
+                let ownership = abi.param_ownership.get(index).copied();
+                let safe = match (ownership, access) {
+                    (
+                        Some(ParamOwnership::Borrowed),
+                        Some(ArgumentAccess::None | ArgumentAccess::Read),
+                    ) => true,
+                    (
+                        Some(ParamOwnership::Borrowed),
+                        Some(ArgumentAccess::Write | ArgumentAccess::ReadWrite),
+                    ) => allow_write_in_place,
+                    _ => false,
+                };
+                if !safe {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+}
+
+fn value_unescaped_between(
+    low: &LowFunction,
+    predecessors: &[BTreeSet<BlockId>],
+    root: LowValueId,
+    start: Option<(BlockId, usize)>,
+    end_block: BlockId,
+    end_index: usize,
+    allow_write_in_place: bool,
+) -> bool {
+    let aliases = copy_alias_set(low, root);
+    let (sb, start_idx) = match start {
+        Some((block, index)) => (block, index + 1),
+        None => (0, 0),
+    };
+    if sb == end_block {
+        return low.blocks[sb as usize]
+            .instructions
+            .get(start_idx..end_index)
+            .is_some_and(|slice| {
+                !slice.iter().any(|inst| {
+                    inst_may_escape_or_alias_or_retain(inst, &aliases, allow_write_in_place)
+                })
+            });
+    }
+
+    let mut forward = HashSet::new();
+    let mut fq = VecDeque::new();
+    for succ in low_successors(&low.blocks[sb as usize].terminator) {
+        if succ != sb && forward.insert(succ) {
+            fq.push_back(succ);
+        }
+    }
+    while let Some(cur) = fq.pop_front() {
+        for succ in low_successors(&low.blocks[cur as usize].terminator) {
+            if succ != sb && forward.insert(succ) {
+                fq.push_back(succ);
+            }
+        }
+    }
+
+    let mut backward = HashSet::new();
+    let mut bq = VecDeque::new();
+    for &pred in &predecessors[end_block as usize] {
+        if pred != sb && backward.insert(pred) {
+            bq.push_back(pred);
+        }
+    }
+    while let Some(cur) = bq.pop_front() {
+        for &pred in &predecessors[cur as usize] {
+            if pred != sb && backward.insert(pred) {
+                bq.push_back(pred);
+            }
+        }
+    }
+
+    let between: BTreeSet<BlockId> = forward
+        .intersection(&backward)
+        .copied()
+        .filter(|&b| b != end_block)
+        .collect();
+    let eb_loops = backward.contains(&end_block);
+
+    if low.blocks[sb as usize].instructions[start_idx..]
+        .iter()
+        .any(|inst| inst_may_escape_or_alias_or_retain(inst, &aliases, allow_write_in_place))
+    {
+        return false;
+    }
+    for &b in &between {
+        if low.blocks[b as usize]
+            .instructions
+            .iter()
+            .any(|inst| inst_may_escape_or_alias_or_retain(inst, &aliases, allow_write_in_place))
+        {
+            return false;
+        }
+    }
+    let end_insts = &low.blocks[end_block as usize].instructions;
+    let end_limit = if eb_loops { end_insts.len() } else { end_index };
+    if end_insts[..end_limit]
+        .iter()
+        .any(|inst| inst_may_escape_or_alias_or_retain(inst, &aliases, allow_write_in_place))
+    {
+        return false;
+    }
+    for target in between.iter().copied().chain(std::iter::once(end_block)) {
+        for param in &low.blocks[target as usize].params {
+            for (pred, operand) in &param.incoming {
+                if (*pred == sb || between.contains(pred) || (eb_loops && *pred == end_block))
+                    && operand_in_aliases(operand, &aliases)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn concrete_type_discriminant(ty: &TyKind, layouts: &BTreeMap<String, MirTypeLayout>) -> Option<u8> {
+    if ty_is_open_scc(ty, layouts) {
+        return None;
+    }
+    match ty.non_null() {
+        TyKind::Int64 => Some(0),
+        TyKind::Float64 => Some(1),
+        TyKind::Bool => Some(2),
+        TyKind::String => Some(3),
+        TyKind::None => Some(4),
+        TyKind::Void => Some(5),
+        TyKind::Exception => Some(6),
+        TyKind::Vector => Some(7),
+        TyKind::Tensor => Some(8),
+        TyKind::Class(_) => Some(9),
+        TyKind::List(_) => Some(10),
+        _ => None,
+    }
+}
+
+fn concrete_types_disjoint(
+    left: &TyKind,
+    right: &TyKind,
+    layouts: &BTreeMap<String, MirTypeLayout>,
+) -> bool {
+    let a = left.non_null();
+    let b = right.non_null();
+    let (Some(da), Some(db)) = (
+        concrete_type_discriminant(a, layouts),
+        concrete_type_discriminant(b, layouts),
+    ) else {
+        return false;
+    };
+    if da != db {
+        return true;
+    }
+    match (a, b) {
+        (TyKind::Class(na), TyKind::Class(nb)) => na != nb,
+        (TyKind::List(ea), TyKind::List(eb)) => concrete_types_disjoint(ea, eb, layouts),
+        _ => false,
+    }
+}
+
+fn inst_may_consume_aliases(instruction: &LowInstruction, aliases: &HashSet<LowValueId>) -> bool {
+    let LowOp::Call { callee, args, abi } = &instruction.op else {
+        return false;
+    };
+    if let LowCallee::Runtime(name) = callee {
+        match name.as_str() {
+            "talqor_arc_release" | "talqor_task_set_awaiting" => {
+                if args.get(1).is_some_and(|a| operand_in_aliases(a, aliases)) {
+                    return true;
+                }
+            }
+            "talqor_iter_from_list" => {
+                if args.first().is_some_and(|a| operand_in_aliases(a, aliases)) {
+                    return true;
+                }
+            }
+            "talqor_intrinsic_obj_store_ptr" | "talqor_intrinsic_typed_list_store_ptr" => {
+                // Fail closed on non-constant store flags (`#71` #4).
+                let moves = !matches!(
+                    args.get(4).map(|a| &a.kind),
+                    Some(LowOperandKind::ConstInt(f)) if (*f & 1) != 0
+                );
+                if moves && args.get(3).is_some_and(|a| operand_in_aliases(a, aliases)) {
+                    return true;
+                }
+            }
+            "talqor_typed_list_push_ptr" => {
+                let moves = !matches!(
+                    args.get(3).map(|a| &a.kind),
+                    Some(LowOperandKind::ConstInt(f)) if (*f & 1) != 0
+                );
+                if moves && args.get(2).is_some_and(|a| operand_in_aliases(a, aliases)) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    for (idx, arg) in args.iter().enumerate() {
+        if operand_in_aliases(arg, aliases)
+            && matches!(
+                abi.param_ownership.get(idx).copied(),
+                Some(ParamOwnership::Move | ParamOwnership::MoveUnique)
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn value_unconsumed_between(
+    low: &LowFunction,
+    predecessors: &[BTreeSet<BlockId>],
+    root: LowValueId,
+    start: Option<(BlockId, usize)>,
+    end_block: BlockId,
+    end_index: usize,
+) -> bool {
+    let aliases = copy_alias_set(low, root);
+    let (sb, start_idx) = match start {
+        Some((block, index)) => (block, index + 1),
+        None => (0, 0),
+    };
+    if sb == end_block {
+        return low.blocks[sb as usize]
+            .instructions
+            .get(start_idx..end_index)
+            .is_some_and(|slice| !slice.iter().any(|i| inst_may_consume_aliases(i, &aliases)));
+    }
+    let mut forward = HashSet::new();
+    let mut fq = VecDeque::new();
+    for succ in low_successors(&low.blocks[sb as usize].terminator) {
+        if succ != sb && forward.insert(succ) {
+            fq.push_back(succ);
+        }
+    }
+    while let Some(cur) = fq.pop_front() {
+        for succ in low_successors(&low.blocks[cur as usize].terminator) {
+            if succ != sb && forward.insert(succ) {
+                fq.push_back(succ);
+            }
+        }
+    }
+    let mut backward = HashSet::new();
+    let mut bq = VecDeque::new();
+    for &pred in &predecessors[end_block as usize] {
+        if pred != sb && backward.insert(pred) {
+            bq.push_back(pred);
+        }
+    }
+    while let Some(cur) = bq.pop_front() {
+        for &pred in &predecessors[cur as usize] {
+            if pred != sb && backward.insert(pred) {
+                bq.push_back(pred);
+            }
+        }
+    }
+    let between: BTreeSet<BlockId> = forward
+        .intersection(&backward)
+        .copied()
+        .filter(|&b| b != end_block)
+        .collect();
+    let eb_loops = backward.contains(&end_block);
+    if low.blocks[sb as usize].instructions[start_idx..]
+        .iter()
+        .any(|i| inst_may_consume_aliases(i, &aliases))
+    {
+        return false;
+    }
+    for &b in &between {
+        if low.blocks[b as usize]
+            .instructions
+            .iter()
+            .any(|i| inst_may_consume_aliases(i, &aliases))
+        {
+            return false;
+        }
+    }
+    let end_insts = &low.blocks[end_block as usize].instructions;
+    let end_limit = if eb_loops { end_insts.len() } else { end_index };
+    if end_insts[..end_limit]
+        .iter()
+        .any(|i| inst_may_consume_aliases(i, &aliases))
+    {
+        return false;
+    }
+    // Reject if `vx` (or a Copy alias) flows into a `BlockParam` phi along an intervening
+    // edge, since the phi alias could be consumed before `end_block:end_index` (`#71` #4).
+    for target in between.iter().copied().chain(std::iter::once(end_block)) {
+        for param in &low.blocks[target as usize].params {
+            for (pred, operand) in &param.incoming {
+                if (*pred == sb || between.contains(pred) || (eb_loops && *pred == end_block))
+                    && operand_in_aliases(operand, &aliases)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn find_may_not_alias(
+    low: &LowFunction,
+    call_abis: Option<&ModuleCallAbiMap>,
+    predecessors: &[BTreeSet<BlockId>],
+    dominators: &[BTreeSet<BlockId>],
+    rx_id: LowValueId,
+    receiver: &LowOperand,
+    value: &LowOperand,
+    rx_alloc: Option<(BlockId, usize)>,
+    site_block: BlockId,
+    site_index: usize,
+) -> Option<MayNotAliasReason> {
+    if may_copy_alias(low, receiver, value) {
+        return None;
+    }
+
+    // Rule 1: NullOrDisjointTypes.
+    if is_null_operand(low, value)
+        || matches!(
+            value.kind,
+            LowOperandKind::ConstFloat(_) | LowOperandKind::ConstBool(_)
+        )
+    {
+        return Some(MayNotAliasReason::NullOrDisjointTypes);
+    }
+    if !is_open_scc_type(low, receiver) && !is_open_scc_type(low, value) {
+        if let (Some(r_ty), Some(v_ty)) = (source_ty(low, receiver), source_ty(low, value)) {
+            if concrete_types_disjoint(r_ty, v_ty, &low.type_layouts) {
+                return Some(MayNotAliasReason::NullOrDisjointTypes);
+            }
+        }
+    }
+
+    // Rule 2: ReceiverFreshAfterValue (`allow_write_in_place = true` per `#71` / `#73`,
+    // matching `low.rs:3508`: writing outgoing fields of a unique `rx` with `rc == 1,
+    // in_deg_heap == 0, has_weak == 0` cannot change `rx`'s allocation identity).
+    if let Some((ab, ai)) = rx_alloc {
+        if value_unescaped_between(low, predecessors, rx_id, Some((ab, ai)), site_block, site_index, true)
+            && operand_defined_strictly_before(low, dominators, value, ab, ai)
+        {
+            return Some(MayNotAliasReason::ReceiverFreshAfterValue);
+        }
+    }
+
+    // Rule 3: ValueFreshAfterReceiver.
+    if let LowOperandKind::Value(vx) = value.kind {
+        if let Some(val_info) = low.values.get(vx as usize) {
+            if let LowValueDefinition::Instruction { block: vb, index: vi } = val_info.definition {
+                if let Some(def_inst) = low
+                    .blocks
+                    .get(vb as usize)
+                    .and_then(|b| b.instructions.get(vi))
+                {
+                    if is_fresh_alloc_instruction(def_inst, call_abis)
+                        && strictly_dominates(dominators, vb, vi, site_block, site_index)
+                        && value_unescaped_between(
+                            low,
+                            predecessors,
+                            vx,
+                            Some((vb, vi)),
+                            site_block,
+                            site_index,
+                            false,
+                        )
+                        && operand_defined_strictly_before(low, dominators, receiver, vb, vi)
+                    {
+                        return Some(MayNotAliasReason::ValueFreshAfterReceiver);
+                    }
+                }
+            }
+        }
+
+        // Rule 4: UniqueReceiverDistinctOwner (with R8 unconsumed check).
+        if let Some(val_info) = low.values.get(vx as usize) {
+            let distinct_start = match val_info.definition {
+                LowValueDefinition::Parameter { index } => matches!(
+                    low.signature.param_ownership.get(index).copied(),
+                    Some(ParamOwnership::Move | ParamOwnership::MoveUnique)
+                )
+                .then_some(None),
+                LowValueDefinition::Instruction { block: vb, index: vi } => low
+                    .blocks
+                    .get(vb as usize)
+                    .and_then(|b| b.instructions.get(vi))
+                    .is_some_and(|def_inst| {
+                        is_fresh_alloc_instruction(def_inst, call_abis)
+                            || matches!(
+                                &def_inst.op,
+                                LowOp::Call { callee, abi, .. }
+                                    if !matches!(
+                                        callee,
+                                        LowCallee::Runtime(name) if is_borrowed_runtime_getter(name)
+                                    ) && matches!(
+                                        abi.return_ownership,
+                                        ReturnOwnership::Owned | ReturnOwnership::Fresh
+                                    )
+                            )
+                    })
+                    .then_some(Some((vb, vi))),
+                LowValueDefinition::ZeroInit | LowValueDefinition::BlockParam { .. } => None,
+            };
+            if let Some(start) = distinct_start {
+                if value_unconsumed_between(low, predecessors, vx, start, site_block, site_index) {
+                    return Some(MayNotAliasReason::UniqueReceiverDistinctOwner);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mir::opt::type_scc::compute_type_sccs;
+    use crate::mir::{
+        LocalId, MirBlock, MirFieldLayout, MirFuncSig, MirFunction, MirLocal, MirOperand,
+        MirRValue, MirStmt, MirTerminator,
+    };
+    use crate::runtime::TAG_OBJECT;
+    use std::collections::HashSet;
+
+    fn local(id: LocalId, name: &str, ty: TyKind) -> MirLocal {
+        MirLocal {
+            id,
+            name: name.to_string(),
+            ty,
+        }
+    }
+
+    fn node_layouts() -> BTreeMap<String, MirTypeLayout> {
+        let node_ty = TyKind::Class("Node".to_string());
+        let mut layouts = BTreeMap::new();
+        layouts.insert(
+            "Node".to_string(),
+            MirTypeLayout {
+                name: "Node".to_string(),
+                type_id: 1,
+                is_structure: false,
+                header_bytes: 24,
+                num_slots: 1,
+                byte_size: 32,
+                flags: META_MAY_CYCLE,
+                slot_tags: vec![TAG_OBJECT],
+                fields: vec![MirFieldLayout {
+                    name: "next".to_string(),
+                    ty: TyKind::nullable(node_ty.clone()),
+                    field_idx: 0,
+                    slot_offset: 0,
+                    num_slots: 1,
+                    byte_offset: 24,
+                    storage: MirFieldStorageKind::ArcPtr { tag: TAG_OBJECT },
+                }],
+            },
+        );
+        layouts.insert(
+            "Tree".to_string(),
+            MirTypeLayout {
+                name: "Tree".to_string(),
+                type_id: 2,
+                is_structure: false,
+                header_bytes: 24,
+                num_slots: 1,
+                byte_size: 32,
+                flags: 0,
+                slot_tags: vec![TAG_OBJECT],
+                fields: vec![MirFieldLayout {
+                    name: "root".to_string(),
+                    ty: TyKind::nullable(node_ty),
+                    field_idx: 0,
+                    slot_offset: 0,
+                    num_slots: 1,
+                    byte_offset: 24,
+                    storage: MirFieldStorageKind::ArcPtr { tag: TAG_OBJECT },
+                }],
+            },
+        );
+        layouts
+    }
+
+    fn store_stmt(dst: LocalId, recv: MirOperand, val: MirOperand) -> MirStmt {
+        MirStmt::Assign(
+            dst,
+            MirRValue::RuntimeCall {
+                func: "talqor_intrinsic_obj_store_ptr".to_string(),
+                args: vec![
+                    recv,
+                    MirOperand::ConstInt(24),
+                    MirOperand::ConstInt(TAG_OBJECT),
+                    val,
+                    MirOperand::ConstInt(1),
+                    MirOperand::ConstInt(2),
+                ],
+                arg_types: vec![TyKind::Int64; 6],
+                ret_ty: TyKind::Void,
+            },
+        )
+    }
+
+    #[test]
+    fn emits_verified_leaf_diffscc_fresh_and_unique_and_respects_guardrails() {
+        let layouts = node_layouts();
+        let sccs = compute_type_sccs(&layouts);
+        let node_ty = TyKind::Class("Node".to_string());
+        let tree_ty = TyKind::Class("Tree".to_string());
+
+        let func = MirFunction {
+            name: "stores".to_string(),
+            sig: MirFuncSig {
+                params: vec![tree_ty.clone(), node_ty.clone()],
+                return_ty: TyKind::Void,
+            },
+            locals: vec![
+                local(0, "tree", tree_ty),
+                local(1, "param_node", node_ty.clone()),
+                local(2, "fresh_a", node_ty.clone()),
+                local(3, "fresh_b", node_ty.clone()),
+                local(4, "alias_a", node_ty.clone()),
+                local(5, "tmp", TyKind::Void),
+                local(6, "fresh_c", node_ty),
+                local(7, "weak_cb", TyKind::Int64),
+                local(8, "int_list", TyKind::list_of(TyKind::Int64)),
+                local(9, "any_val", TyKind::Any),
+            ],
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![
+                    // 1. LeafVal: param_node.next = none
+                    store_stmt(5, MirOperand::Local(1), MirOperand::ConstInt(0)),
+                    // 2. DiffScc: tree.root = param_node
+                    store_stmt(5, MirOperand::Local(0), MirOperand::Local(1)),
+                    // 3. Emitted (Guardrail A): borrowed param_node.next = param_node
+                    store_stmt(5, MirOperand::Local(1), MirOperand::Local(1)),
+                    // Allocate fresh_a
+                    MirStmt::Assign(
+                        2,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_intrinsic_obj_alloc_fixed".to_string(),
+                            args: vec![MirOperand::ConstInt(1), MirOperand::ConstInt(32)],
+                            arg_types: vec![TyKind::Int64; 2],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ),
+                    // 4. FreshDisjoint: fresh_a.next = param_node (ReceiverFreshAfterValue)
+                    store_stmt(5, MirOperand::Local(2), MirOperand::Local(1)),
+                    // 5. Emitted (Guardrail B): Copy-aliased self-store `alias_a = fresh_a; fresh_a.next = alias_a`
+                    MirStmt::Assign(4, MirRValue::Use(MirOperand::Local(2))),
+                    store_stmt(5, MirOperand::Local(2), MirOperand::Local(4)),
+                    // Allocate fresh_b: first store is FreshDisjoint, second (storing newer fresh_c) is UniqueOwnedDisjoint
+                    MirStmt::Assign(
+                        3,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_intrinsic_obj_alloc_fixed".to_string(),
+                            args: vec![MirOperand::ConstInt(1), MirOperand::ConstInt(32)],
+                            arg_types: vec![TyKind::Int64; 2],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ),
+                    store_stmt(5, MirOperand::Local(3), MirOperand::Local(1)),
+                    MirStmt::Assign(
+                        6,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_intrinsic_obj_alloc_fixed".to_string(),
+                            args: vec![MirOperand::ConstInt(1), MirOperand::ConstInt(32)],
+                            arg_types: vec![TyKind::Int64; 2],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ),
+                    store_stmt(5, MirOperand::Local(3), MirOperand::Local(6)),
+                    // 8. Weak downgrade invalidates freshness/uniqueness -> emitted
+                    MirStmt::Assign(
+                        7,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_weak_downgrade".to_string(),
+                            args: vec![MirOperand::Local(3)],
+                            arg_types: vec![TyKind::Int64],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ),
+                    store_stmt(5, MirOperand::Local(3), MirOperand::Local(1)),
+                    // 9. Split tag-commit with compile-time leaf tag -> LeafVal
+                    MirStmt::Assign(
+                        5,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_obj_set_tag".to_string(),
+                            args: vec![
+                                MirOperand::Local(3),
+                                MirOperand::ConstInt(0),
+                                MirOperand::ConstInt(TAG_INT),
+                            ],
+                            arg_types: vec![TyKind::Int64; 3],
+                            ret_ty: TyKind::Void,
+                        },
+                    ),
+                    // 10. Split tag-commit with cycle-capable tag -> emitted
+                    MirStmt::Assign(
+                        5,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_obj_set_tag".to_string(),
+                            args: vec![
+                                MirOperand::Local(3),
+                                MirOperand::ConstInt(0),
+                                MirOperand::ConstInt(TAG_OBJECT),
+                            ],
+                            arg_types: vec![TyKind::Int64; 3],
+                            ret_ty: TyKind::Void,
+                        },
+                    ),
+                    // 11. Universal/Any value (non-ZeroInit) vs closed cyclic receiver -> emitted (never DiffScc, `#71` #1)
+                    MirStmt::Assign(
+                        9,
+                        MirRValue::Call {
+                            func: "ext_any".to_string(),
+                            args: vec![],
+                            ret_ty: TyKind::Any,
+                        },
+                    ),
+                    store_stmt(5, MirOperand::Local(1), MirOperand::Local(9)),
+                    // Scalar list[int] fill is skipped (not a strong pointer store).
+                    MirStmt::Assign(
+                        8,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_typed_list_fill_i64".to_string(),
+                            args: vec![
+                                MirOperand::ConstInt(TAG_INT),
+                                MirOperand::ConstInt(0),
+                                MirOperand::ConstInt(4),
+                            ],
+                            arg_types: vec![TyKind::Int64; 3],
+                            ret_ty: TyKind::list_of(TyKind::Int64),
+                        },
+                    ),
+                ],
+                terminator: Some(MirTerminator::ReturnVoid),
+            }],
+            is_closure_body: false,
+            is_async_resume: false,
+            moved_locals: HashSet::new(),
+        };
+
+        let mid = MidFunction::from_mir(&func).expect("mid");
+        let mut low = LowFunction::from_mid_with_abis(&mid, &layouts, None).expect("low");
+        let stats = analyze_and_attach_witnesses(&mut low, &mid, &sccs, None, true)
+            .expect("witnesses must pass LowVerifier");
+
+        assert_eq!(stats.eliminated_leaf, 2);
+        assert_eq!(stats.eliminated_diffscc, 1);
+        assert_eq!(stats.eliminated_fresh, 2);
+        assert_eq!(stats.eliminated_unique, 1);
+        assert_eq!(stats.emitted, 5);
+        assert_eq!(stats.total(), 11);
+
+        // With emit_proofs = false (`--no-sscc-elision`), all 11 count as emitted with 0 proofs.
+        let mut low_off = LowFunction::from_mid_with_abis(&mid, &layouts, None).expect("low_off");
+        let stats_off = analyze_and_attach_witnesses(&mut low_off, &mid, &sccs, None, false)
+            .expect("stats_off");
+        assert_eq!(stats_off.emitted, 11);
+        assert_eq!(stats_off.total(), 11);
+        assert!(low_off.proofs.is_empty());
+    }
+}

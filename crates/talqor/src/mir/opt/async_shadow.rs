@@ -2752,7 +2752,8 @@ mod tests {
         "#;
 
         let mut mir = source_to_mir(src);
-        optimize_module(&mut mir, OptimizeOptions::new(OptLevel::O2)).expect("optimization failed");
+        let report = optimize_module(&mut mir, OptimizeOptions::new(OptLevel::O2))
+            .expect("optimization failed");
         verify_module(&mir).expect("invalid optimized MIR");
 
         let make_pair_shadow = mir
@@ -2830,6 +2831,27 @@ mod tests {
             terminator: Some(MirTerminator::ReturnVoid),
         }];
         verify_module(&mir).expect("patched JIT harness MIR should verify");
+
+        // Honor T1 `Move`/`MoveUnique` ABI when replacing `main.blocks` post-optimization.
+        if let Some(abi) = report.call_abis.get("driver") {
+            for (idx, (tag, ptr)) in [
+                (crate::runtime::TAG_LIST, input_list),
+                (crate::runtime::TAG_LIST, sink_list),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if matches!(
+                    abi.param_ownership.get(idx),
+                    Some(
+                        crate::mir::low::ParamOwnership::Move
+                            | crate::mir::low::ParamOwnership::MoveUnique
+                    )
+                ) {
+                    crate::runtime::talqor_arc_retain(tag, ptr);
+                }
+            }
+        }
 
         let mut jit = crate::codegen::JitCompiler::new().expect("JIT init");
         jit.compile_and_run(&mir).expect("JIT execution failed");
@@ -2920,7 +2942,7 @@ mod tests {
         "#;
 
         let mut mir = source_to_mir(src);
-        optimize_module(&mut mir, OptimizeOptions::new(OptLevel::O2))
+        let report = optimize_module(&mut mir, OptimizeOptions::new(OptLevel::O2))
             .expect("O2 optimization and Mid/LowMIR verification should succeed");
         verify_module(&mir).expect("invalid optimized MIR");
 
@@ -2960,6 +2982,27 @@ mod tests {
             )],
             terminator: Some(MirTerminator::ReturnVoid),
         }];
+
+        // Honor T1 `Move`/`MoveUnique` ABI when replacing `main.blocks` post-optimization.
+        if let Some(abi) = report.call_abis.get("caller") {
+            for (idx, (tag, ptr)) in [
+                (crate::runtime::TAG_LIST, data_list),
+                (crate::runtime::TAG_LIST, out_box),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if matches!(
+                    abi.param_ownership.get(idx),
+                    Some(
+                        crate::mir::low::ParamOwnership::Move
+                            | crate::mir::low::ParamOwnership::MoveUnique
+                    )
+                ) {
+                    crate::runtime::talqor_arc_retain(tag, ptr);
+                }
+            }
+        }
 
         let mut jit = crate::codegen::JitCompiler::new().expect("JIT init");
         jit.compile_and_run(&mir).expect("JIT execution failed");

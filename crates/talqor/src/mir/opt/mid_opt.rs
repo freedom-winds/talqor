@@ -1,0 +1,1896 @@
+//! Shared MidMIR analysis, CFG/effect maintenance, ARC-safe 3B de-SSA bridge,
+//! and the `MidOptPass` production driver (Milestone 3B Track 1).
+//!
+//! Operates directly on persistent SSA [`MidFunction`] across *all* functions
+//! (including pointers, objects, typed lists, structs, and strings), solving
+//! the scalar-only exclusion in `paper/talqor_advice.md` #6 while preserving
+//! `MidVerifier` invariants and `MidEffectFlow` chains.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+
+use crate::ast::BinaryOp;
+use crate::hir::TyKind;
+use crate::mir::low::ParamOwnership;
+use crate::mir::mid::{
+    is_safe_const_int_div_mod, MidAliasClass, MidBlock, MidBlockParam, MidEffectDefinition,
+    MidEffectFlow, MidEffectId, MidEffectKind, MidEffectParam, MidEffectValue, MidFunction,
+    MidInstruction, MidMemoryOp, MidOperand, MidOperandKind, MidRValue, MidTerminator, MidValue,
+    MidValueDefinition, MidValueId,
+};
+use crate::mir::{
+    BlockId, LocalId, MirBlock, MirFunction, MirLocal, MirModule, MirOperand, MirRValue, MirStmt,
+    MirTerminator, MirTypeLayout,
+};
+
+use super::call_summary::{analyze_module_summaries, CallSummary};
+use super::effect::{classify_runtime_call, RuntimeEffect};
+use super::mid_bce::{run_mid_bce, MidBceProof};
+use super::mid_gvn::run_mid_gvn;
+use super::mid_inline::run_mid_inliner;
+use super::mid_licm::run_mid_licm;
+use super::mid_sccp::run_mid_sccp;
+use super::pass::{MirPass, OptLevel, PassContext, PassResult};
+use super::verify::verify_function;
+
+/// Module-level MidMIR carrier pairing each function with its `moved_locals`
+/// set, static ADR 0013 layout table, and verified BCE proof records.
+#[derive(Debug, Clone)]
+pub struct MidModule {
+    pub functions: Vec<MidFunction>,
+    pub moved_locals: Vec<HashSet<LocalId>>,
+    pub type_layouts: BTreeMap<String, MirTypeLayout>,
+    pub bce_proofs: BTreeMap<String, Vec<MidBceProof>>,
+}
+
+/// General production optimizer operating on persistent SSA [`MidFunction`].
+#[derive(Debug, Default)]
+pub struct MidOptPass;
+
+impl MirPass for MidOptPass {
+    fn name(&self) -> &'static str {
+        "mid_opt"
+    }
+
+    fn run(&self, module: &mut MirModule, ctx: &mut PassContext) -> PassResult {
+        if ctx.opt_level != OptLevel::O2 || !ctx.enable_mid_opt {
+            return PassResult::unchanged();
+        }
+
+        let mut summaries = analyze_module_summaries(module);
+        // `MidOptPass` runs after `MidArcOptPass` T1 (`#140`); mark any callee with a
+        // promoted `Move`/`MoveUnique` parameter as potentially releasing on exit since
+        // `analyze_module_summaries` inspects `MirFunction` without `ctx.call_abis()`.
+        for (name, abi) in ctx.call_abis() {
+            if abi
+                .param_ownership
+                .iter()
+                .any(|o| matches!(o, ParamOwnership::Move | ParamOwnership::MoveUnique))
+            {
+                if let Some(summary) = summaries.get_mut(name) {
+                    summary.effects.releases = true;
+                }
+            }
+        }
+        let mut mid_functions = Vec::with_capacity(module.functions.len());
+        let mut moved_locals = Vec::with_capacity(module.functions.len());
+        let mut lowered_indices = Vec::new();
+
+        for (idx, func) in module.functions.iter().enumerate() {
+            if let Ok(mid) = MidFunction::from_mir(func) {
+                lowered_indices.push(idx);
+                mid_functions.push(mid);
+                moved_locals.push(func.moved_locals.clone());
+            }
+        }
+        if mid_functions.is_empty() {
+            return PassResult::unchanged();
+        }
+
+        let mut mid_module = MidModule {
+            functions: mid_functions,
+            moved_locals,
+            type_layouts: module.type_layouts.clone(),
+            bce_proofs: BTreeMap::new(),
+        };
+        let mut fn_changed = vec![false; mid_module.functions.len()];
+
+        for (i, func) in mid_module.functions.iter_mut().enumerate() {
+            fn_changed[i] |= run_verified(func, run_mid_sccp);
+        }
+
+        if ctx.enable_inlining {
+            let inlined = run_mid_inliner(&mut mid_module);
+            for (i, did_inline) in inlined.into_iter().enumerate() {
+                fn_changed[i] |= did_inline;
+            }
+        }
+
+        let layouts = &mid_module.type_layouts;
+        for (i, func) in mid_module.functions.iter_mut().enumerate() {
+            let moved = &mid_module.moved_locals[i];
+            let mut c = fn_changed[i];
+            c |= run_verified(func, run_mid_sccp);
+            c |= run_verified(func, |f| run_mid_gvn(f, layouts, &summaries));
+            c |= run_verified(func, |f| {
+                eliminate_dead_pure_instructions(f, layouts, moved)
+            });
+            c |= run_verified(func, |f| run_mid_licm(f, layouts, &summaries));
+            c |= run_verified(func, |f| run_mid_gvn(f, layouts, &summaries));
+            c |= run_verified(func, |f| {
+                eliminate_dead_pure_instructions(f, layouts, moved)
+            });
+            // Run MidBCE last so recorded `MidBceProof` value/instruction indices stay exact.
+            if ctx.enable_bounds {
+                let mut proofs = Vec::new();
+                let bce_changed = run_verified(func, |f| {
+                    let (did, emitted) = run_mid_bce(f, layouts, &summaries);
+                    if did {
+                        proofs = emitted;
+                    }
+                    did
+                });
+                if bce_changed {
+                    c = true;
+                    mid_module.bce_proofs.insert(func.name.clone(), proofs);
+                }
+            }
+            fn_changed[i] = c;
+        }
+
+        let mut any_committed = false;
+        for (slot, &orig_idx) in lowered_indices.iter().enumerate() {
+            if !fn_changed[slot] {
+                continue;
+            }
+            let mid_fn = &mid_module.functions[slot];
+            if mid_fn.verify().is_err() {
+                continue;
+            }
+            if let Ok(lowered) = mid_to_mir_arc_safe(
+                mid_fn,
+                &mid_module.moved_locals[slot],
+                &mid_module.type_layouts,
+            ) {
+                module.functions[orig_idx] = lowered;
+                any_committed = true;
+            }
+        }
+
+        if any_committed {
+            PassResult::changed()
+        } else {
+            PassResult::unchanged()
+        }
+    }
+}
+
+fn run_verified(func: &mut MidFunction, pass: impl FnOnce(&mut MidFunction) -> bool) -> bool {
+    let snapshot = func.clone();
+    if !pass(func) {
+        return false;
+    }
+    if func.verify().is_ok() {
+        true
+    } else {
+        *func = snapshot;
+        false
+    }
+}
+
+pub(crate) fn compute_mid_effect(rvalue: &MidRValue) -> MidEffectKind {
+    match rvalue {
+        MidRValue::BinaryOp(op @ (BinaryOp::Div | BinaryOp::Mod), left, right, _) => {
+            if left.ty == TyKind::Float64
+                || right.ty == TyKind::Float64
+                || is_safe_const_int_div_mod(*op, operand_const_int(left), operand_const_int(right))
+            {
+                MidEffectKind::Pure
+            } else {
+                MidEffectKind::Control
+            }
+        }
+        MidRValue::Use(_)
+        | MidRValue::BinaryOp(..)
+        | MidRValue::UnaryOp(..)
+        | MidRValue::FuncAddr(_) => MidEffectKind::Pure,
+        MidRValue::Memory(MidMemoryOp::Load { .. }) => MidEffectKind::Read,
+        MidRValue::Memory(MidMemoryOp::Store { .. }) => MidEffectKind::Write,
+        MidRValue::Memory(MidMemoryOp::Guard(_) | MidMemoryOp::Assume(_)) => MidEffectKind::Control,
+        MidRValue::StringLit(_)
+        | MidRValue::ImmortalStringLit(_)
+        | MidRValue::StrFromInt(_)
+        | MidRValue::StrFromFloat(_)
+        | MidRValue::StrConcat(..) => MidEffectKind::Allocate,
+        MidRValue::PrintInt(_)
+        | MidRValue::PrintFloat(_)
+        | MidRValue::PrintBool(_)
+        | MidRValue::PrintStr(_)
+        | MidRValue::StringBuilderAppendLiteral { .. } => MidEffectKind::Write,
+        MidRValue::Call { .. }
+        | MidRValue::RuntimeCall { .. }
+        | MidRValue::ClosureCall { .. }
+        | MidRValue::PowInt(..)
+        | MidRValue::PowFloat(..) => MidEffectKind::Unknown,
+    }
+}
+
+pub(crate) fn operand_const_int(operand: &MidOperand) -> Option<i64> {
+    match operand.kind {
+        MidOperandKind::ConstInt(value) => Some(value),
+        _ => None,
+    }
+}
+
+/// Returns a deterministic all-zero operand per ADR 0014 §4.1.1, or `None` for
+/// `TyKind::Void` (never emit `Use(zero)` for `Void`).
+pub(crate) fn typed_zero_operand(ty: &TyKind) -> Option<MidOperand> {
+    match ty {
+        TyKind::Void => None,
+        TyKind::Float64 => Some(MidOperand {
+            ty: TyKind::Float64,
+            kind: MidOperandKind::ConstFloat(0.0),
+        }),
+        TyKind::Bool => Some(MidOperand {
+            ty: TyKind::Bool,
+            kind: MidOperandKind::ConstBool(false),
+        }),
+        _ => Some(MidOperand {
+            ty: TyKind::Int64,
+            kind: MidOperandKind::ConstInt(0),
+        }),
+    }
+}
+
+/// Bit-exact operand equality using `f64::to_bits()` so `NaN` converges and
+/// `-0.0` remains distinct from `+0.0`.
+pub(crate) fn mid_operand_bits_eq(left: &MidOperand, right: &MidOperand) -> bool {
+    if left.ty != right.ty {
+        return false;
+    }
+    match (&left.kind, &right.kind) {
+        (MidOperandKind::Value(a), MidOperandKind::Value(b)) => a == b,
+        (MidOperandKind::ConstInt(a), MidOperandKind::ConstInt(b)) => a == b,
+        (MidOperandKind::ConstFloat(a), MidOperandKind::ConstFloat(b)) => a.to_bits() == b.to_bits(),
+        (MidOperandKind::ConstBool(a), MidOperandKind::ConstBool(b)) => a == b,
+        _ => false,
+    }
+}
+
+pub(crate) fn is_arc_or_managed_ty(ty: &TyKind, layouts: &BTreeMap<String, MirTypeLayout>) -> bool {
+    if *ty == TyKind::Any || crate::codegen::arc_cleanup_tag(ty).is_some() {
+        return true;
+    }
+    matches!(ty, TyKind::Class(name) if layouts.get(name).is_some_and(|l| l.is_structure))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum MidOperandKey {
+    Value(MidValueId),
+    ConstInt(i64),
+    ConstFloatBits(u64),
+    ConstBool(bool),
+}
+
+impl MidOperandKey {
+    pub(crate) fn from_operand(operand: &MidOperand) -> Self {
+        match operand.kind {
+            MidOperandKind::Value(id) => Self::Value(id),
+            MidOperandKind::ConstInt(v) => Self::ConstInt(v),
+            MidOperandKind::ConstFloat(v) => Self::ConstFloatBits(v.to_bits()),
+            MidOperandKind::ConstBool(v) => Self::ConstBool(v),
+        }
+    }
+}
+
+pub(crate) fn terminator_successors(terminator: &MidTerminator) -> Vec<BlockId> {
+    match terminator {
+        MidTerminator::Goto(target) => vec![*target],
+        MidTerminator::Branch {
+            then_block,
+            else_block,
+            ..
+        } => vec![*then_block, *else_block],
+        MidTerminator::Return(_) | MidTerminator::ReturnVoid => Vec::new(),
+    }
+}
+
+pub(crate) fn for_each_rvalue_operand<'a>(rvalue: &'a MidRValue, mut f: impl FnMut(&'a MidOperand)) {
+    match rvalue {
+        MidRValue::Use(op)
+        | MidRValue::UnaryOp(_, op, _)
+        | MidRValue::PrintInt(op)
+        | MidRValue::PrintFloat(op)
+        | MidRValue::PrintBool(op)
+        | MidRValue::PrintStr(op)
+        | MidRValue::StrFromInt(op)
+        | MidRValue::StrFromFloat(op)
+        | MidRValue::StringBuilderAppendLiteral { builder: op, .. } => f(op),
+        MidRValue::BinaryOp(_, l, r, _)
+        | MidRValue::StrConcat(l, r)
+        | MidRValue::PowInt(l, r)
+        | MidRValue::PowFloat(l, r) => {
+            f(l);
+            f(r);
+        }
+        MidRValue::Call { args, .. } | MidRValue::RuntimeCall { args, .. } => {
+            for arg in args {
+                f(arg);
+            }
+        }
+        MidRValue::ClosureCall { closure, args, .. } => {
+            f(closure);
+            for arg in args {
+                f(arg);
+            }
+        }
+        MidRValue::Memory(mem) => match mem {
+            MidMemoryOp::Load { address, .. }
+            | MidMemoryOp::Guard(address)
+            | MidMemoryOp::Assume(address) => f(address),
+            MidMemoryOp::Store { address, value, .. } => {
+                f(address);
+                f(value);
+            }
+        },
+        MidRValue::FuncAddr(_)
+        | MidRValue::StringLit(_)
+        | MidRValue::ImmortalStringLit(_) => {}
+    }
+}
+
+pub(crate) fn for_each_rvalue_operand_mut(
+    rvalue: &mut MidRValue,
+    mut f: impl FnMut(&mut MidOperand),
+) {
+    match rvalue {
+        MidRValue::Use(op)
+        | MidRValue::UnaryOp(_, op, _)
+        | MidRValue::PrintInt(op)
+        | MidRValue::PrintFloat(op)
+        | MidRValue::PrintBool(op)
+        | MidRValue::PrintStr(op)
+        | MidRValue::StrFromInt(op)
+        | MidRValue::StrFromFloat(op)
+        | MidRValue::StringBuilderAppendLiteral { builder: op, .. } => f(op),
+        MidRValue::BinaryOp(_, l, r, _)
+        | MidRValue::StrConcat(l, r)
+        | MidRValue::PowInt(l, r)
+        | MidRValue::PowFloat(l, r) => {
+            f(l);
+            f(r);
+        }
+        MidRValue::Call { args, .. } | MidRValue::RuntimeCall { args, .. } => {
+            for arg in args {
+                f(arg);
+            }
+        }
+        MidRValue::ClosureCall { closure, args, .. } => {
+            f(closure);
+            for arg in args {
+                f(arg);
+            }
+        }
+        MidRValue::Memory(mem) => match mem {
+            MidMemoryOp::Load { address, .. }
+            | MidMemoryOp::Guard(address)
+            | MidMemoryOp::Assume(address) => f(address),
+            MidMemoryOp::Store { address, value, .. } => {
+                f(address);
+                f(value);
+            }
+        },
+        MidRValue::FuncAddr(_)
+        | MidRValue::StringLit(_)
+        | MidRValue::ImmortalStringLit(_) => {}
+    }
+}
+
+pub(crate) fn for_each_terminator_operand<'a>(
+    terminator: &'a MidTerminator,
+    mut f: impl FnMut(&'a MidOperand),
+) {
+    match terminator {
+        MidTerminator::Return(op) | MidTerminator::Branch { cond: op, .. } => f(op),
+        MidTerminator::ReturnVoid | MidTerminator::Goto(_) => {}
+    }
+}
+
+pub(crate) fn for_each_terminator_operand_mut(
+    terminator: &mut MidTerminator,
+    mut f: impl FnMut(&mut MidOperand),
+) {
+    match terminator {
+        MidTerminator::Return(op) | MidTerminator::Branch { cond: op, .. } => f(op),
+        MidTerminator::ReturnVoid | MidTerminator::Goto(_) => {}
+    }
+}
+
+pub(crate) fn strip_copy_aliases(func: &MidFunction, mut id: MidValueId) -> MidValueId {
+    let mut seen = HashSet::new();
+    while seen.insert(id) {
+        let Some(val) = func.values.get(id as usize) else {
+            break;
+        };
+        let MidValueDefinition::Instruction { block, index } = val.definition else {
+            break;
+        };
+        let Some(inst) = func
+            .blocks
+            .get(block as usize)
+            .and_then(|blk| blk.instructions.get(index))
+        else {
+            break;
+        };
+        match inst.rvalue {
+            MidRValue::Use(MidOperand {
+                kind: MidOperandKind::Value(src),
+                ..
+            }) => id = src,
+            _ => break,
+        }
+    }
+    id
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MidCfg {
+    pub preds: Vec<Vec<BlockId>>,
+    pub succs: Vec<Vec<BlockId>>,
+}
+
+impl MidCfg {
+    pub(crate) fn compute(func: &MidFunction) -> Self {
+        let n = func.blocks.len();
+        let mut pred_sets = vec![BTreeSet::new(); n];
+        let mut succ_sets = vec![BTreeSet::new(); n];
+        for block in &func.blocks {
+            for succ in terminator_successors(&block.terminator) {
+                if (succ as usize) < n {
+                    succ_sets[block.id as usize].insert(succ);
+                    pred_sets[succ as usize].insert(block.id);
+                }
+            }
+        }
+        Self {
+            preds: pred_sets
+                .into_iter()
+                .map(|s| s.into_iter().collect())
+                .collect(),
+            succs: succ_sets
+                .into_iter()
+                .map(|s| s.into_iter().collect())
+                .collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MidDomTree {
+    pub dominators: Vec<BTreeSet<BlockId>>,
+    pub children: Vec<Vec<BlockId>>,
+}
+
+impl MidDomTree {
+    pub(crate) fn compute(cfg: &MidCfg) -> Self {
+        let n = cfg.preds.len();
+        if n == 0 {
+            return Self {
+                dominators: Vec::new(),
+                children: Vec::new(),
+            };
+        }
+        let all: BTreeSet<BlockId> = (0..n as BlockId).collect();
+        let mut dominators = vec![all.clone(); n];
+        dominators[0] = BTreeSet::from([0]);
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for b in 1..n {
+                if cfg.preds[b].is_empty() {
+                    continue;
+                }
+                let mut next = all.clone();
+                for &p in &cfg.preds[b] {
+                    next = next.intersection(&dominators[p as usize]).copied().collect();
+                }
+                next.insert(b as BlockId);
+                if next != dominators[b] {
+                    dominators[b] = next;
+                    changed = true;
+                }
+            }
+        }
+        let mut idom = vec![None; n];
+        for b in 1..n {
+            let strict: Vec<BlockId> = dominators[b]
+                .iter()
+                .copied()
+                .filter(|&d| d as usize != b)
+                .collect();
+            idom[b] = strict.iter().copied().find(|&cand| {
+                strict
+                    .iter()
+                    .all(|&other| other == cand || dominators[cand as usize].contains(&other))
+            });
+        }
+        let mut children = vec![Vec::new(); n];
+        for (b, parent) in idom.iter().enumerate().skip(1) {
+            if let Some(p) = parent {
+                children[*p as usize].push(b as BlockId);
+            }
+        }
+        for bucket in &mut children {
+            bucket.sort_unstable();
+        }
+        Self {
+            dominators,
+            children,
+        }
+    }
+
+    pub(crate) fn dominates(&self, a: BlockId, b: BlockId) -> bool {
+        self.dominators
+            .get(b as usize)
+            .is_some_and(|set| set.contains(&a))
+    }
+
+    pub(crate) fn def_strictly_dominates(
+        &self,
+        func: &MidFunction,
+        val: MidValueId,
+        block: BlockId,
+        index: usize,
+    ) -> bool {
+        let Some(v) = func.values.get(val as usize) else {
+            return false;
+        };
+        match v.definition {
+            MidValueDefinition::Parameter { .. } | MidValueDefinition::ZeroInit => true,
+            MidValueDefinition::BlockParam { block: db } => self.dominates(db, block),
+            MidValueDefinition::Instruction {
+                block: db,
+                index: di,
+            } => {
+                if db == block {
+                    di < index
+                } else {
+                    self.dominates(db, block)
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MidLoopInfo {
+    pub header: BlockId,
+    pub latches: BTreeSet<BlockId>,
+    pub body: BTreeSet<BlockId>,
+}
+
+pub(crate) fn discover_natural_loops(cfg: &MidCfg, dom: &MidDomTree) -> Vec<MidLoopInfo> {
+    let mut by_header: BTreeMap<BlockId, MidLoopInfo> = BTreeMap::new();
+    for (tail_idx, succs) in cfg.succs.iter().enumerate() {
+        let tail = tail_idx as BlockId;
+        for &header in succs {
+            if !dom.dominates(header, tail) {
+                continue;
+            }
+            let entry = by_header.entry(header).or_insert_with(|| MidLoopInfo {
+                header,
+                latches: BTreeSet::new(),
+                body: BTreeSet::from([header]),
+            });
+            entry.latches.insert(tail);
+            let mut work = VecDeque::new();
+            if entry.body.insert(tail) {
+                work.push_back(tail);
+            }
+            while let Some(cur) = work.pop_front() {
+                for &pred in &cfg.preds[cur as usize] {
+                    if entry.body.insert(pred) {
+                        work.push_back(pred);
+                    }
+                }
+            }
+        }
+    }
+    let mut loops: Vec<MidLoopInfo> = by_header.into_values().collect();
+    loops.sort_by_key(|lp| (lp.body.len(), lp.header));
+    loops
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum MidMemoryRegion {
+    ListLen,
+    /// Separate from `ListLen` (`#43` §2): `talqor_list_prepare_tag_write` and
+    /// `reserve` reallocate `data_ptr` without modifying `len`.
+    ListDataPtr,
+    ListData,
+    VecLen,
+    VecData,
+    /// `class_name` is `Some(name)` ONLY when the base is a direct non-`PtrOffset`,
+    /// non-`is_structure` `TyKind::Class(name)` (`#43` §2).
+    ObjField {
+        class_name: Option<String>,
+        offset: Option<i64>,
+    },
+    Stack(LocalId),
+    TaskFrame,
+    AnyHeap,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ClobberSet {
+    None,
+    Regions(Vec<MidMemoryRegion>),
+    AllHeap,
+}
+
+pub(crate) fn regions_may_alias(a: &MidMemoryRegion, b: &MidMemoryRegion) -> bool {
+    use MidMemoryRegion::*;
+    match (a, b) {
+        (AnyHeap, _) | (_, AnyHeap) => true,
+        (ListLen, ListLen)
+        | (ListDataPtr, ListDataPtr)
+        | (ListData, ListData)
+        | (VecLen, VecLen)
+        | (VecData, VecData)
+        | (TaskFrame, TaskFrame) => true,
+        (Stack(l1), Stack(l2)) => l1 == l2,
+        (
+            ObjField {
+                class_name: c1,
+                offset: o1,
+            },
+            ObjField {
+                class_name: c2,
+                offset: o2,
+            },
+        ) => {
+            // StructSlot / PtrOffset / I64 / Object / Any use `class_name: None, offset: None`
+            // and conservatively alias all object fields (including embedded InlineStruct slices).
+            let classes_overlap = match (c1, c2) {
+                (Some(n1), Some(n2)) => n1 == n2,
+                _ => return true,
+            };
+            if !classes_overlap {
+                return false;
+            }
+            match (o1, o2) {
+                (Some(a_off), Some(b_off)) => a_off.abs_diff(*b_off) < 8,
+                _ => true,
+            }
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn clobber_affects(clobber: &ClobberSet, region: &MidMemoryRegion) -> bool {
+    match clobber {
+        ClobberSet::None => false,
+        ClobberSet::AllHeap => true,
+        ClobberSet::Regions(regs) => regs.iter().any(|r| regions_may_alias(r, region)),
+    }
+}
+
+fn is_ptr_offset_value(func: &MidFunction, id: MidValueId) -> bool {
+    let root = strip_copy_aliases(func, id);
+    let Some(val) = func.values.get(root as usize) else {
+        return false;
+    };
+    let MidValueDefinition::Instruction { block, index } = val.definition else {
+        return false;
+    };
+    func.blocks
+        .get(block as usize)
+        .and_then(|b| b.instructions.get(index))
+        .is_some_and(|inst| {
+            matches!(
+                &inst.rvalue,
+                MidRValue::RuntimeCall { func: name, .. } if name == "talqor_intrinsic_ptr_offset"
+            )
+        })
+}
+
+pub(crate) fn obj_field_region_for_base(
+    func: &MidFunction,
+    base: &MidOperand,
+    offset: Option<i64>,
+    layouts: &BTreeMap<String, MirTypeLayout>,
+) -> MidMemoryRegion {
+    let Some(off) = offset else {
+        return MidMemoryRegion::AnyHeap;
+    };
+    let MidOperandKind::Value(id) = &base.kind else {
+        return MidMemoryRegion::AnyHeap;
+    };
+    if is_ptr_offset_value(func, *id) {
+        return MidMemoryRegion::AnyHeap;
+    }
+    let root = strip_copy_aliases(func, *id);
+    let Some(val) = func.values.get(root as usize) else {
+        return MidMemoryRegion::AnyHeap;
+    };
+    match val.ty.non_null() {
+        TyKind::Class(name) if layouts.get(name).is_some_and(|l| !l.is_structure) => {
+            if off < 24 {
+                MidMemoryRegion::AnyHeap
+            } else {
+                MidMemoryRegion::ObjField {
+                    class_name: Some(name.clone()),
+                    offset: Some(off),
+                }
+            }
+        }
+        TyKind::List(_) => match off {
+            8 => MidMemoryRegion::ListLen,
+            16 => MidMemoryRegion::ListDataPtr,
+            _ => MidMemoryRegion::AnyHeap,
+        },
+        TyKind::Vector if off == 8 => MidMemoryRegion::VecLen,
+        _ => MidMemoryRegion::AnyHeap,
+    }
+}
+
+pub(crate) fn alias_class_to_region(alias: MidAliasClass) -> MidMemoryRegion {
+    match alias {
+        MidAliasClass::Unknown => MidMemoryRegion::AnyHeap,
+        MidAliasClass::Stack(local) => MidMemoryRegion::Stack(local),
+        MidAliasClass::ContainerData(_) => MidMemoryRegion::AnyHeap,
+        MidAliasClass::TaskFrame(_) => MidMemoryRegion::TaskFrame,
+    }
+}
+
+pub(crate) fn is_retaining_load(rvalue: &MidRValue) -> bool {
+    matches!(
+        rvalue,
+        MidRValue::RuntimeCall { func, .. }
+            if matches!(
+                func.as_str(),
+                "talqor_intrinsic_obj_load_ptr"
+                    | "talqor_intrinsic_typed_list_load_ptr"
+                    | "talqor_list_get_data"
+                    | "talqor_tuple_get_data"
+                    | "talqor_dict_get_data"
+                    | "talqor_weak_load"
+                    | "talqor_obj_load_weak"
+                    | "talqor_module_const_get"
+                    | "talqor_list_get"
+                    | "talqor_obj_get"
+                    | "talqor_closure_get_env"
+                    | "talqor_list_pop"
+                    | "talqor_dict_get"
+                    | "talqor_tuple_get"
+            )
+    )
+}
+
+pub(crate) fn is_trapping_or_may_raise(rvalue: &MidRValue) -> bool {
+    match compute_mid_effect(rvalue) {
+        MidEffectKind::Pure => false,
+        MidEffectKind::Control => true,
+        MidEffectKind::Read => false,
+        MidEffectKind::Write | MidEffectKind::Allocate => true,
+        MidEffectKind::Unknown => match rvalue {
+            MidRValue::RuntimeCall { func, args, .. } => match func.as_str() {
+                "talqor_intrinsic_mem_load_i64"
+                | "talqor_intrinsic_mem_load_f64"
+                | "talqor_intrinsic_typed_list_load_i64"
+                | "talqor_intrinsic_typed_list_load_f64" => {
+                    args.get(2).and_then(operand_const_int) != Some(0)
+                }
+                "talqor_intrinsic_obj_load_ptr" | "talqor_intrinsic_typed_list_load_ptr" => {
+                    args.get(3).and_then(operand_const_int) != Some(0)
+                }
+                "talqor_intrinsic_list_len_known"
+                | "talqor_intrinsic_vector_len_known"
+                | "talqor_list_len"
+                | "talqor_vec_len"
+                | "talqor_intrinsic_ptr_offset" => false,
+                name => !matches!(classify_runtime_call(name), RuntimeEffect::Pure),
+            },
+            _ => true,
+        },
+    }
+}
+
+pub(crate) fn is_release_or_gc(
+    rvalue: &MidRValue,
+    summaries: &BTreeMap<String, CallSummary>,
+) -> bool {
+    match rvalue {
+        MidRValue::Call { func, .. } => summaries.get(func).is_none_or(|s| {
+            s.effects.writes || s.effects.releases || s.effects.retains || s.effects.may_raise
+        }),
+        MidRValue::ClosureCall { .. } => true,
+        MidRValue::RuntimeCall { func, .. } => match func.as_str() {
+            "talqor_intrinsic_mem_store_i64"
+            | "talqor_intrinsic_mem_store_f64"
+            | "talqor_intrinsic_typed_list_store_i64"
+            | "talqor_intrinsic_typed_list_store_f64" => false,
+            "talqor_arc_retain"
+            | "talqor_arc_release"
+            | "talqor_gc_collect"
+            | "talqor_weak_downgrade"
+            | "talqor_weak_load"
+            | "talqor_obj_load_weak"
+            | "talqor_obj_store_weak"
+            | "talqor_list_reserve"
+            | "talqor_intrinsic_obj_store_ptr"
+            | "talqor_intrinsic_typed_list_store_ptr"
+            | "talqor_list_set"
+            | "talqor_list_set_f64"
+            | "talqor_obj_set"
+            | "talqor_obj_set_f64"
+            | "talqor_obj_set_tag"
+            | "talqor_dict_set"
+            | "talqor_tuple_set"
+            | "talqor_closure_set_env"
+            | "talqor_closure_set_env_tag" => true,
+            other => matches!(
+                classify_runtime_call(other),
+                RuntimeEffect::RetainRelease | RuntimeEffect::Impure | RuntimeEffect::MayRaise
+            ),
+        },
+        _ => false,
+    }
+}
+
+pub(crate) fn is_length_mutator(
+    rvalue: &MidRValue,
+    summaries: &BTreeMap<String, CallSummary>,
+) -> bool {
+    match rvalue {
+        MidRValue::Use(_)
+        | MidRValue::BinaryOp(..)
+        | MidRValue::UnaryOp(..)
+        | MidRValue::FuncAddr(_)
+        | MidRValue::StringLit(_)
+        | MidRValue::ImmortalStringLit(_)
+        | MidRValue::StrFromInt(_)
+        | MidRValue::StrFromFloat(_)
+        | MidRValue::StrConcat(..)
+        | MidRValue::PrintInt(_)
+        | MidRValue::PrintFloat(_)
+        | MidRValue::PrintBool(_)
+        | MidRValue::PrintStr(_)
+        | MidRValue::PowInt(..)
+        | MidRValue::PowFloat(..)
+        | MidRValue::Memory(_)
+        | MidRValue::StringBuilderAppendLiteral { .. } => false,
+        MidRValue::Call { func, .. } => summaries
+            .get(func)
+            .is_none_or(|s| s.effects.writes || s.effects.may_raise),
+        MidRValue::ClosureCall { .. } => true,
+        MidRValue::RuntimeCall { func, .. } => match func.as_str() {
+            "talqor_intrinsic_mem_store_i64"
+            | "talqor_intrinsic_mem_store_f64"
+            | "talqor_intrinsic_obj_store_ptr"
+            | "talqor_intrinsic_typed_list_store_i64"
+            | "talqor_intrinsic_typed_list_store_f64"
+            | "talqor_intrinsic_typed_list_store_ptr"
+            | "talqor_list_set"
+            | "talqor_list_set_f64"
+            | "talqor_obj_set"
+            | "talqor_obj_set_f64"
+            | "talqor_obj_set_tag"
+            | "talqor_arc_retain"
+            | "talqor_arc_release"
+            | "talqor_gc_collect" => false,
+            name => !matches!(
+                classify_runtime_call(name),
+                RuntimeEffect::Pure | RuntimeEffect::ReadOnly | RuntimeEffect::AllocOnly
+            ),
+        },
+    }
+}
+
+pub(crate) fn clobbered_regions(
+    rvalue: &MidRValue,
+    func: &MidFunction,
+    layouts: &BTreeMap<String, MirTypeLayout>,
+    summaries: &BTreeMap<String, CallSummary>,
+) -> ClobberSet {
+    match rvalue {
+        MidRValue::Use(_)
+        | MidRValue::BinaryOp(..)
+        | MidRValue::UnaryOp(..)
+        | MidRValue::FuncAddr(_)
+        | MidRValue::StringLit(_)
+        | MidRValue::ImmortalStringLit(_)
+        | MidRValue::StrFromInt(_)
+        | MidRValue::StrFromFloat(_)
+        | MidRValue::StrConcat(..)
+        | MidRValue::PrintInt(_)
+        | MidRValue::PrintFloat(_)
+        | MidRValue::PrintBool(_)
+        | MidRValue::PrintStr(_)
+        | MidRValue::PowInt(..)
+        | MidRValue::PowFloat(..)
+        | MidRValue::StringBuilderAppendLiteral { .. } => ClobberSet::None,
+        MidRValue::Memory(mem) => match mem {
+            MidMemoryOp::Load { .. } | MidMemoryOp::Guard(_) | MidMemoryOp::Assume(_) => {
+                ClobberSet::None
+            }
+            MidMemoryOp::Store { alias, .. } => {
+                ClobberSet::Regions(vec![alias_class_to_region(*alias)])
+            }
+        },
+        MidRValue::Call { func: callee, .. } => {
+            if summaries.get(callee).is_some_and(|s| {
+                !s.effects.writes && !s.effects.releases && !s.effects.retains && !s.effects.may_raise
+            }) {
+                ClobberSet::None
+            } else {
+                ClobberSet::AllHeap
+            }
+        }
+        MidRValue::ClosureCall { .. } => ClobberSet::AllHeap,
+        MidRValue::RuntimeCall {
+            func: name, args, ..
+        } => match name.as_str() {
+            "talqor_arc_retain" => ClobberSet::None,
+            "talqor_intrinsic_mem_store_i64"
+            | "talqor_intrinsic_mem_store_f64"
+            | "talqor_intrinsic_obj_store_ptr" => {
+                let off = args.get(1).and_then(operand_const_int);
+                let mut regs = vec![args
+                    .first()
+                    .map(|b| obj_field_region_for_base(func, b, off, layouts))
+                    .unwrap_or(MidMemoryRegion::AnyHeap)];
+                if name == "talqor_intrinsic_obj_store_ptr" {
+                    // May release an overwritten cycle-capable pointer (triggers GC/weak).
+                    regs.push(MidMemoryRegion::AnyHeap);
+                }
+                ClobberSet::Regions(regs)
+            }
+            "talqor_intrinsic_typed_list_store_i64" | "talqor_intrinsic_typed_list_store_f64" => {
+                ClobberSet::Regions(vec![MidMemoryRegion::ListData])
+            }
+            "talqor_intrinsic_typed_list_store_ptr" => ClobberSet::Regions(vec![
+                MidMemoryRegion::ListData,
+                // Static `TAG_NONE` widening can call `talqor_list_prepare_tag_write` (`#43` §2).
+                MidMemoryRegion::ListDataPtr,
+                MidMemoryRegion::AnyHeap,
+            ]),
+            "talqor_list_set" | "talqor_list_set_f64" => ClobberSet::Regions(vec![
+                MidMemoryRegion::ListData,
+                MidMemoryRegion::ListDataPtr,
+                MidMemoryRegion::AnyHeap,
+            ]),
+            "talqor_list_reserve" => ClobberSet::Regions(vec![
+                MidMemoryRegion::ListDataPtr,
+                MidMemoryRegion::AnyHeap,
+            ]),
+            "talqor_task_set_local_ptr"
+            | "talqor_task_set_result_i64"
+            | "talqor_task_set_awaiting" => {
+                ClobberSet::Regions(vec![MidMemoryRegion::TaskFrame, MidMemoryRegion::AnyHeap])
+            }
+            other => match classify_runtime_call(other) {
+                RuntimeEffect::Pure | RuntimeEffect::ReadOnly | RuntimeEffect::AllocOnly => {
+                    ClobberSet::None
+                }
+                RuntimeEffect::RetainRelease | RuntimeEffect::MayRaise | RuntimeEffect::Impure => {
+                    ClobberSet::AllHeap
+                }
+            },
+        },
+    }
+}
+
+/// Remove unreachable blocks starting from `b0`, prune dead `incoming` entries,
+/// and compact `BlockId`s densely to `0..blocks.len()`.
+pub(crate) fn prune_unreachable_blocks(func: &mut MidFunction) -> bool {
+    if func.blocks.is_empty() {
+        return false;
+    }
+    let n = func.blocks.len();
+    let mut reachable = vec![false; n];
+    let mut queue = VecDeque::new();
+    reachable[0] = true;
+    queue.push_back(0usize);
+    while let Some(cur) = queue.pop_front() {
+        for succ in terminator_successors(&func.blocks[cur].terminator) {
+            let s = succ as usize;
+            if s < n && !reachable[s] {
+                reachable[s] = true;
+                queue.push_back(s);
+            }
+        }
+    }
+    if reachable.iter().all(|&r| r) {
+        return false;
+    }
+    let mut remap = vec![None::<BlockId>; n];
+    let mut next_id: BlockId = 0;
+    for (old, &seen) in reachable.iter().enumerate() {
+        if seen {
+            remap[old] = Some(next_id);
+            next_id += 1;
+        }
+    }
+    let mut new_blocks = Vec::with_capacity(next_id as usize);
+    for (old_idx, mut block) in std::mem::take(&mut func.blocks).into_iter().enumerate() {
+        let Some(new_id) = remap[old_idx] else {
+            continue;
+        };
+        block.id = new_id;
+        for param in &mut block.params {
+            param.incoming = std::mem::take(&mut param.incoming)
+                .into_iter()
+                .filter_map(|(pred, op)| remap[pred as usize].map(|np| (np, op)))
+                .collect();
+        }
+        if let Some(ep) = &mut block.effect_param {
+            ep.incoming = std::mem::take(&mut ep.incoming)
+                .into_iter()
+                .filter_map(|(pred, tok)| remap[pred as usize].map(|np| (np, tok)))
+                .collect();
+        }
+        match &mut block.terminator {
+            MidTerminator::Goto(target) => *target = remap[*target as usize].unwrap(),
+            MidTerminator::Branch {
+                then_block,
+                else_block,
+                ..
+            } => {
+                *then_block = remap[*then_block as usize].unwrap();
+                *else_block = remap[*else_block as usize].unwrap();
+            }
+            MidTerminator::Return(_) | MidTerminator::ReturnVoid => {}
+        }
+        new_blocks.push(block);
+    }
+    func.blocks = new_blocks;
+    for val in &mut func.values {
+        match &mut val.definition {
+            MidValueDefinition::BlockParam { block }
+            | MidValueDefinition::Instruction { block, .. } => {
+                if let Some(nb) = remap[*block as usize] {
+                    *block = nb;
+                }
+            }
+            MidValueDefinition::Parameter { .. } | MidValueDefinition::ZeroInit => {}
+        }
+    }
+    true
+}
+
+/// Recompute `instruction.effect`, densely re-index `values` (`0..m`) and
+/// `effects` (`0..e`), and re-thread every `MidEffectFlow` and `MidEffectParam`.
+pub(crate) fn rebuild_tables_and_effects(func: &mut MidFunction) {
+    // 1. Collect old initial (Parameter / ZeroInit) value IDs keyed by source_local.
+    let num_locals = func.source_locals.len();
+    let num_params = func.sig.params.len();
+    let mut old_initial = vec![None::<MidValueId>; num_locals];
+    for val in &func.values {
+        if matches!(
+            val.definition,
+            MidValueDefinition::Parameter { .. } | MidValueDefinition::ZeroInit
+        ) {
+            if let Some(local) = val.source_local {
+                if (local as usize) < num_locals && old_initial[local as usize].is_none() {
+                    old_initial[local as usize] = Some(val.id);
+                }
+            }
+        }
+    }
+
+    // 2. Assign dense new MidValueIds: initials first, then block params, then instructions.
+    let mut val_remap = HashMap::<MidValueId, MidValueId>::new();
+    let mut new_values = Vec::<MidValue>::new();
+    for local_idx in 0..num_locals {
+        let new_id = new_values.len() as MidValueId;
+        if let Some(old_id) = old_initial[local_idx] {
+            val_remap.insert(old_id, new_id);
+        }
+        let definition = if local_idx < num_params {
+            MidValueDefinition::Parameter { index: local_idx }
+        } else {
+            MidValueDefinition::ZeroInit
+        };
+        new_values.push(MidValue {
+            id: new_id,
+            ty: func.source_locals[local_idx].ty.clone(),
+            source_local: Some(local_idx as LocalId),
+            definition,
+        });
+    }
+    for (b_idx, block) in func.blocks.iter_mut().enumerate() {
+        block.id = b_idx as BlockId;
+        for param in &mut block.params {
+            let new_id = new_values.len() as MidValueId;
+            val_remap.insert(param.value, new_id);
+            param.value = new_id;
+            new_values.push(MidValue {
+                id: new_id,
+                ty: param.ty.clone(),
+                source_local: Some(param.source_local),
+                definition: MidValueDefinition::BlockParam { block: block.id },
+            });
+        }
+        for (i_idx, inst) in block.instructions.iter_mut().enumerate() {
+            let new_id = new_values.len() as MidValueId;
+            val_remap.insert(inst.result, new_id);
+            inst.result = new_id;
+            new_values.push(MidValue {
+                id: new_id,
+                ty: inst.ty.clone(),
+                source_local: Some(inst.source_local),
+                definition: MidValueDefinition::Instruction {
+                    block: block.id,
+                    index: i_idx,
+                },
+            });
+        }
+    }
+    let remap_op = |op: &mut MidOperand| {
+        if let MidOperandKind::Value(id) = &mut op.kind {
+            if let Some(&mapped) = val_remap.get(id) {
+                *id = mapped;
+            }
+        }
+    };
+    for block in &mut func.blocks {
+        for param in &mut block.params {
+            for (_, op) in &mut param.incoming {
+                remap_op(op);
+            }
+        }
+        for inst in &mut block.instructions {
+            for_each_rvalue_operand_mut(&mut inst.rvalue, remap_op);
+            if let MidRValue::Memory(MidMemoryOp::Load { alias, .. } | MidMemoryOp::Store { alias, .. }) =
+                &mut inst.rvalue
+            {
+                match alias {
+                    MidAliasClass::ContainerData(id) | MidAliasClass::TaskFrame(id) => {
+                        if let Some(&mapped) = val_remap.get(id) {
+                            *id = mapped;
+                        }
+                    }
+                    MidAliasClass::Unknown | MidAliasClass::Stack(_) => {}
+                }
+            }
+        }
+        for_each_terminator_operand_mut(&mut block.terminator, remap_op);
+    }
+    func.values = new_values;
+
+    // 3. Ensure source_locals indices are dense and rebuild effects + effect_flow chains.
+    for (idx, local) in func.source_locals.iter_mut().enumerate() {
+        local.id = idx as LocalId;
+    }
+    let cfg = MidCfg::compute(func);
+    // Prune stale or duplicate `incoming` entries on value block params (e.g. when a
+    // reachable predecessor's `Branch` was folded to `Goto` a different target).
+    for block in &mut func.blocks {
+        let valid_preds: HashSet<BlockId> = cfg.preds[block.id as usize].iter().copied().collect();
+        for param in &mut block.params {
+            let mut seen = HashSet::new();
+            param.incoming = std::mem::take(&mut param.incoming)
+                .into_iter()
+                .filter(|(pred, _)| valid_preds.contains(pred) && seen.insert(*pred))
+                .collect();
+        }
+    }
+    let mut new_effects = vec![MidEffectValue {
+        id: 0,
+        definition: MidEffectDefinition::Entry,
+    }];
+    let mut outgoing = vec![0 as MidEffectId; func.blocks.len()];
+    for block in &mut func.blocks {
+        let mut current = if block.id == 0 {
+            block.effect_param = None;
+            0
+        } else {
+            let tok = new_effects.len() as MidEffectId;
+            new_effects.push(MidEffectValue {
+                id: tok,
+                definition: MidEffectDefinition::BlockParam { block: block.id },
+            });
+            block.effect_param = Some(MidEffectParam {
+                token: tok,
+                incoming: Vec::new(),
+            });
+            tok
+        };
+        for (i_idx, inst) in block.instructions.iter_mut().enumerate() {
+            inst.effect = compute_mid_effect(&inst.rvalue);
+            if inst.effect.requires_token() {
+                let out_tok = new_effects.len() as MidEffectId;
+                new_effects.push(MidEffectValue {
+                    id: out_tok,
+                    definition: MidEffectDefinition::Instruction {
+                        block: block.id,
+                        index: i_idx,
+                    },
+                });
+                inst.effect_flow = Some(MidEffectFlow {
+                    input: current,
+                    output: out_tok,
+                });
+                current = out_tok;
+            } else {
+                inst.effect_flow = None;
+            }
+        }
+        outgoing[block.id as usize] = current;
+    }
+    for block in &mut func.blocks {
+        if let Some(ep) = &mut block.effect_param {
+            ep.incoming = cfg.preds[block.id as usize]
+                .iter()
+                .map(|&pred| (pred, outgoing[pred as usize]))
+                .collect();
+        }
+    }
+    func.effects = new_effects;
+    func.entry_effect = 0;
+}
+
+/// Remove pure dead instructions whose SSA result has zero uses (never drops
+/// `Control` trapping `Div`/`Mod`, any effectful instruction, or pure writes such
+/// as `x = 0` after `talqor_arc_release` targeting unmoved managed locals while
+/// 3B MIR still relies on implicit exit `emit_arc_cleanup`).
+pub(crate) fn eliminate_dead_pure_instructions(
+    func: &mut MidFunction,
+    layouts: &BTreeMap<String, MirTypeLayout>,
+    moved_locals: &HashSet<LocalId>,
+) -> bool {
+    let mut used = HashSet::<MidValueId>::new();
+    for block in &func.blocks {
+        for param in &block.params {
+            for (_, op) in &param.incoming {
+                if let MidOperandKind::Value(id) = op.kind {
+                    used.insert(id);
+                }
+            }
+        }
+        for inst in &block.instructions {
+            for_each_rvalue_operand(&inst.rvalue, |op| {
+                if let MidOperandKind::Value(id) = op.kind {
+                    used.insert(id);
+                }
+            });
+            if let MidRValue::Memory(MidMemoryOp::Load { alias, .. } | MidMemoryOp::Store { alias, .. }) =
+                &inst.rvalue
+            {
+                if let MidAliasClass::ContainerData(id) | MidAliasClass::TaskFrame(id) = *alias {
+                    used.insert(id);
+                }
+            }
+        }
+        for_each_terminator_operand(&block.terminator, |op| {
+            if let MidOperandKind::Value(id) = op.kind {
+                used.insert(id);
+            }
+        });
+    }
+    let mut changed = false;
+    let source_locals = &func.source_locals;
+    for block in &mut func.blocks {
+        let before = block.instructions.len();
+        block.instructions.retain(|inst| {
+            if inst.effect.requires_token() || used.contains(&inst.result) {
+                return true;
+            }
+            !moved_locals.contains(&inst.source_local)
+                && source_locals
+                    .get(inst.source_local as usize)
+                    .is_some_and(|local| is_arc_or_managed_ty(&local.ty, layouts))
+        });
+        changed |= block.instructions.len() != before;
+    }
+    if changed {
+        rebuild_tables_and_effects(func);
+    }
+    changed
+}
+
+/// ARC-safe Milestone 3B bridge lowering a verified [`MidFunction`] back to
+/// [`MirFunction`] without double-freeing managed ARC/Any/Struct locals.
+///
+/// - Non-managed scalar SSA values get fresh [`MirLocal`]s with staged parallel
+///   copy blocks on phi edges.
+/// - Managed (`ARC` / `Any` / value-`struct`) SSA values remain pinned to their
+///   `source_local`, gated by a backward SSA live-range interference check so
+///   two distinct managed values sharing a `source_local` are never simultaneously
+///   live. If any managed values interfere (or `MidRValue::Memory` is present),
+///   returns `Err` so 3B leaves the original `MirFunction` untouched until 3C
+///   native `LowFunction` codegen.
+pub fn mid_to_mir_arc_safe(
+    mid: &MidFunction,
+    moved_locals: &HashSet<LocalId>,
+    layouts: &BTreeMap<String, MirTypeLayout>,
+) -> Result<MirFunction, String> {
+    mid.verify()?;
+
+    let cfg = MidCfg::compute(mid);
+    let mut locals = mid.source_locals.clone();
+    let num_values = mid.values.len();
+    let mut value_local = vec![0 as LocalId; num_values];
+    let mut is_managed_val = vec![false; num_values];
+
+    for (idx, val) in mid.values.iter().enumerate() {
+        let managed = is_arc_or_managed_ty(&val.ty, layouts);
+        is_managed_val[idx] = managed;
+        match val.definition {
+            MidValueDefinition::Parameter { index } => {
+                value_local[idx] = index as LocalId;
+            }
+            MidValueDefinition::ZeroInit => {
+                value_local[idx] = val
+                    .source_local
+                    .ok_or_else(|| format!("de-SSA '{}': ZeroInit v{idx} lacks source_local", mid.name))?;
+            }
+            MidValueDefinition::BlockParam { .. } | MidValueDefinition::Instruction { .. } => {
+                if managed {
+                    let src = val.source_local.ok_or_else(|| {
+                        format!("de-SSA '{}': managed v{idx} lacks source_local", mid.name)
+                    })?;
+                    value_local[idx] = src;
+                } else {
+                    let new_id = locals.len() as LocalId;
+                    locals.push(MirLocal {
+                        id: new_id,
+                        name: format!("__mid_v{idx}"),
+                        ty: val.ty.clone(),
+                    });
+                    value_local[idx] = new_id;
+                }
+            }
+        }
+    }
+
+    // Reject if any managed block param incoming comes from a different local
+    // (or non-local constant) — 3B avoids emitting untracked managed edge copies.
+    for block in &mid.blocks {
+        for param in &block.params {
+            if !is_managed_val[param.value as usize] {
+                continue;
+            }
+            let target_local = value_local[param.value as usize];
+            for (_, op) in &param.incoming {
+                match op.kind {
+                    MidOperandKind::Value(src_id)
+                        if value_local[src_id as usize] == target_local => {}
+                    _ => {
+                        return Err(format!(
+                            "de-SSA '{}': managed block param v{} requires edge copy",
+                            mid.name, param.value
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // Backward liveness for managed SSA values to guarantee zero interference
+    // between distinct values mapped to the same `source_local`.
+    let n_blocks = mid.blocks.len();
+    let mut live_in = vec![HashSet::<MidValueId>::new(); n_blocks];
+    let mut live_out = vec![HashSet::<MidValueId>::new(); n_blocks];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in (0..n_blocks).rev() {
+            let block = &mid.blocks[b];
+            let mut out = HashSet::<MidValueId>::new();
+            for &succ in &cfg.succs[b] {
+                let succ_blk = &mid.blocks[succ as usize];
+                for &v in &live_in[succ as usize] {
+                    if !succ_blk.params.iter().any(|p| p.value == v) {
+                        out.insert(v);
+                    }
+                }
+                for p in &succ_blk.params {
+                    if let Some((_, op)) = p.incoming.iter().find(|(pred, _)| *pred == block.id) {
+                        if let MidOperandKind::Value(id) = op.kind {
+                            if is_managed_val[id as usize] {
+                                out.insert(id);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut cur = out.clone();
+            for_each_terminator_operand(&block.terminator, |op| {
+                if let MidOperandKind::Value(id) = op.kind {
+                    if is_managed_val[id as usize] {
+                        cur.insert(id);
+                    }
+                }
+            });
+            for inst in block.instructions.iter().rev() {
+                cur.remove(&inst.result);
+                for_each_rvalue_operand(&inst.rvalue, |op| {
+                    if let MidOperandKind::Value(id) = op.kind {
+                        if is_managed_val[id as usize] {
+                            cur.insert(id);
+                        }
+                    }
+                });
+            }
+            if out != live_out[b] || cur != live_in[b] {
+                live_out[b] = out;
+                live_in[b] = cur;
+                changed = true;
+            }
+        }
+    }
+    for (b, block) in mid.blocks.iter().enumerate() {
+        let mut cur = live_out[b].clone();
+        for_each_terminator_operand(&block.terminator, |op| {
+            if let MidOperandKind::Value(id) = op.kind {
+                if is_managed_val[id as usize] {
+                    cur.insert(id);
+                }
+            }
+        });
+        for inst in block.instructions.iter().rev() {
+            if is_managed_val[inst.result as usize] {
+                let def_local = value_local[inst.result as usize];
+                if cur
+                    .iter()
+                    .any(|&live| live != inst.result && value_local[live as usize] == def_local)
+                {
+                    return Err(format!(
+                        "de-SSA '{}': managed v{} interferes on local %{def_local}",
+                        mid.name, inst.result
+                    ));
+                }
+            }
+            cur.remove(&inst.result);
+            for_each_rvalue_operand(&inst.rvalue, |op| {
+                if let MidOperandKind::Value(id) = op.kind {
+                    if is_managed_val[id as usize] {
+                        cur.insert(id);
+                    }
+                }
+            });
+        }
+        // Check simultaneously live managed values at block entry (incl. block params).
+        let mut active_locals = HashMap::<LocalId, MidValueId>::new();
+        for &live in &cur {
+            let lid = value_local[live as usize];
+            if let Some(&prev) = active_locals.get(&lid) {
+                if prev != live {
+                    return Err(format!(
+                        "de-SSA '{}': managed v{prev} and v{live} collide on local %{lid}",
+                        mid.name
+                    ));
+                }
+            }
+            active_locals.insert(lid, live);
+        }
+    }
+
+    let op_to_mir = |op: &MidOperand| -> MirOperand {
+        match op.kind {
+            MidOperandKind::Value(id) => MirOperand::Local(value_local[id as usize]),
+            MidOperandKind::ConstInt(v) => MirOperand::ConstInt(v),
+            MidOperandKind::ConstFloat(v) => MirOperand::ConstFloat(v),
+            MidOperandKind::ConstBool(v) => MirOperand::ConstBool(v),
+        }
+    };
+
+    let first_fresh_scalar = mid.source_locals.len() as LocalId;
+
+    // Backward-reachable `MidValueId`s so dead minimal-SSA scalar block params do
+    // not emit redundant edge copies during de-SSA (`#151`).
+    let mut def_block_param = vec![None::<(usize, usize)>; num_values];
+    let mut used_vals = HashSet::<MidValueId>::new();
+    let mut work = VecDeque::<MidValueId>::new();
+    let mark_val =
+        |id: MidValueId, used: &mut HashSet<MidValueId>, queue: &mut VecDeque<MidValueId>| {
+            if used.insert(id) {
+                queue.push_back(id);
+            }
+        };
+    for (bi, block) in mid.blocks.iter().enumerate() {
+        for (pi, param) in block.params.iter().enumerate() {
+            if let Some(slot) = def_block_param.get_mut(param.value as usize) {
+                *slot = Some((bi, pi));
+            }
+        }
+        for inst in &block.instructions {
+            for_each_rvalue_operand(&inst.rvalue, |op| {
+                if let MidOperandKind::Value(id) = op.kind {
+                    mark_val(id, &mut used_vals, &mut work);
+                }
+            });
+            if let MidRValue::Memory(
+                MidMemoryOp::Load { alias, .. } | MidMemoryOp::Store { alias, .. },
+            ) = &inst.rvalue
+            {
+                if let MidAliasClass::ContainerData(id) | MidAliasClass::TaskFrame(id) = *alias {
+                    mark_val(id, &mut used_vals, &mut work);
+                }
+            }
+        }
+        for_each_terminator_operand(&block.terminator, |op| {
+            if let MidOperandKind::Value(id) = op.kind {
+                mark_val(id, &mut used_vals, &mut work);
+            }
+        });
+    }
+    while let Some(id) = work.pop_front() {
+        if let Some((bi, pi)) = def_block_param.get(id as usize).copied().flatten() {
+            for (_, op) in &mid.blocks[bi].params[pi].incoming {
+                if let MidOperandKind::Value(src) = op.kind {
+                    mark_val(src, &mut used_vals, &mut work);
+                }
+            }
+        }
+    }
+
+    // Emit sequentialized parallel copies for live scalar block params, skipping
+    // identity copies and allocating a cycle-breaking temp only on genuine cycles.
+    // Unconditional `Goto` edges append directly to the predecessor block.
+    let mut next_block = mid.blocks.len() as BlockId;
+    let mut edge_blocks = BTreeMap::<(BlockId, BlockId), BlockId>::new();
+    let mut goto_edge_stmts = HashMap::<BlockId, Vec<MirStmt>>::new();
+    let mut synthetic = Vec::<MirBlock>::new();
+    for block in &mid.blocks {
+        for &succ in &cfg.succs[block.id as usize] {
+            let scalar_params: Vec<&MidBlockParam> = mid.blocks[succ as usize]
+                .params
+                .iter()
+                .filter(|p| !is_managed_val[p.value as usize] && used_vals.contains(&p.value))
+                .collect();
+            if scalar_params.is_empty() {
+                continue;
+            }
+            let mut pending: Vec<(LocalId, MirOperand, &TyKind)> =
+                Vec::with_capacity(scalar_params.len());
+            for param in scalar_params {
+                let (_, inc) = param
+                    .incoming
+                    .iter()
+                    .find(|(pred, _)| *pred == block.id)
+                    .ok_or_else(|| {
+                        format!(
+                            "de-SSA '{}': b{succ} param v{} missing edge from b{}",
+                            mid.name, param.value, block.id
+                        )
+                    })?;
+                let dst = value_local[param.value as usize];
+                let src = op_to_mir(inc);
+                if matches!(src, MirOperand::Local(s) if s == dst) {
+                    continue;
+                }
+                pending.push((dst, src, &param.ty));
+            }
+            if pending.is_empty() {
+                continue;
+            }
+            let mut stmts = Vec::with_capacity(pending.len());
+            while !pending.is_empty() {
+                if let Some(pos) = pending.iter().position(|(dst, _, _)| {
+                    !pending
+                        .iter()
+                        .any(|(_, other_src, _)| matches!(other_src, MirOperand::Local(s) if s == dst))
+                }) {
+                    let (dst, src, _) = pending.remove(pos);
+                    stmts.push(MirStmt::Assign(dst, MirRValue::Use(src)));
+                } else {
+                    let (dst, src, ty) = pending.remove(0);
+                    let tmp = locals.len() as LocalId;
+                    locals.push(MirLocal {
+                        id: tmp,
+                        name: format!("__mid_edge_b{}_b{}_c{}", block.id, succ, tmp),
+                        ty: ty.clone(),
+                    });
+                    stmts.push(MirStmt::Assign(tmp, MirRValue::Use(MirOperand::Local(dst))));
+                    for (_, other_src, _) in &mut pending {
+                        if matches!(other_src, MirOperand::Local(s) if *s == dst) {
+                            *other_src = MirOperand::Local(tmp);
+                        }
+                    }
+                    stmts.push(MirStmt::Assign(dst, MirRValue::Use(src)));
+                }
+            }
+            if matches!(block.terminator, MidTerminator::Goto(t) if t == succ) {
+                goto_edge_stmts.insert(block.id, stmts);
+            } else {
+                let edge_id = next_block;
+                next_block += 1;
+                edge_blocks.insert((block.id, succ), edge_id);
+                synthetic.push(MirBlock {
+                    id: edge_id,
+                    stmts,
+                    terminator: Some(MirTerminator::Goto(succ)),
+                });
+            }
+        }
+    }
+
+    let mut blocks = Vec::with_capacity(mid.blocks.len() + synthetic.len());
+    for block in &mid.blocks {
+        let mut stmts = Vec::with_capacity(block.instructions.len());
+        for inst in &block.instructions {
+            let dst = value_local[inst.result as usize];
+            let rv = mid_rvalue_to_mir(&inst.rvalue, &op_to_mir)?;
+            if matches!(rv, MirRValue::Use(MirOperand::Local(s)) if s == dst) {
+                continue;
+            }
+            stmts.push(MirStmt::Assign(dst, rv));
+        }
+        if let Some(extra) = goto_edge_stmts.remove(&block.id) {
+            stmts.extend(extra);
+        }
+        let target = |succ: BlockId| edge_blocks.get(&(block.id, succ)).copied().unwrap_or(succ);
+        let term = match &block.terminator {
+            MidTerminator::Return(op) => MirTerminator::Return(op_to_mir(op)),
+            MidTerminator::ReturnVoid => MirTerminator::ReturnVoid,
+            MidTerminator::Goto(succ) => MirTerminator::Goto(target(*succ)),
+            MidTerminator::Branch {
+                cond,
+                then_block,
+                else_block,
+            } => MirTerminator::Branch {
+                cond: op_to_mir(cond),
+                then_block: target(*then_block),
+                else_block: target(*else_block),
+            },
+        };
+        blocks.push(MirBlock {
+            id: block.id,
+            stmts,
+            terminator: Some(term),
+        });
+    }
+    blocks.extend(synthetic);
+
+    // Coalesce adjacent `s = rv; dst = s` pairs for single-def, single-use fresh
+    // scalar locals of identical non-managed type (e.g. `i_next = i + 1; i = i_next`).
+    let mut local_defs = vec![0usize; locals.len()];
+    let mut local_uses = vec![0usize; locals.len()];
+    let mut bump_op = |op: &MirOperand| {
+        if let MirOperand::Local(id) = *op {
+            if let Some(slot) = local_uses.get_mut(id as usize) {
+                *slot += 1;
+            }
+        }
+    };
+    for block in &blocks {
+        for MirStmt::Assign(dst, rv) in &block.stmts {
+            if let Some(slot) = local_defs.get_mut(*dst as usize) {
+                *slot += 1;
+            }
+            match rv {
+                MirRValue::Use(op)
+                | MirRValue::UnaryOp(_, op, _)
+                | MirRValue::PrintInt(op)
+                | MirRValue::PrintFloat(op)
+                | MirRValue::PrintBool(op)
+                | MirRValue::PrintStr(op)
+                | MirRValue::StrFromInt(op)
+                | MirRValue::StrFromFloat(op)
+                | MirRValue::StringBuilderAppendLiteral { builder: op, .. } => bump_op(op),
+                MirRValue::BinaryOp(_, l, r, _)
+                | MirRValue::StrConcat(l, r)
+                | MirRValue::PowInt(l, r)
+                | MirRValue::PowFloat(l, r) => {
+                    bump_op(l);
+                    bump_op(r);
+                }
+                MirRValue::Call { args, .. } | MirRValue::RuntimeCall { args, .. } => {
+                    for arg in args {
+                        bump_op(arg);
+                    }
+                }
+                MirRValue::ClosureCall { closure, args, .. } => {
+                    bump_op(closure);
+                    for arg in args {
+                        bump_op(arg);
+                    }
+                }
+                MirRValue::FuncAddr(_)
+                | MirRValue::StringLit(_)
+                | MirRValue::ImmortalStringLit(_) => {}
+            }
+        }
+        if let Some(term) = &block.terminator {
+            match term {
+                MirTerminator::Return(op) | MirTerminator::Branch { cond: op, .. } => bump_op(op),
+                MirTerminator::ReturnVoid | MirTerminator::Goto(_) => {}
+            }
+        }
+    }
+    for block in &mut blocks {
+        let mut kept: Vec<MirStmt> = Vec::with_capacity(block.stmts.len());
+        for stmt in std::mem::take(&mut block.stmts) {
+            if let MirStmt::Assign(dst, MirRValue::Use(MirOperand::Local(use_s))) = &stmt {
+                if *dst == *use_s {
+                    continue;
+                }
+                let can_fold = matches!(
+                    kept.last(),
+                    Some(MirStmt::Assign(s, _))
+                        if *s == *use_s
+                            && *s >= first_fresh_scalar
+                            && local_defs[*s as usize] == 1
+                            && local_uses[*s as usize] == 1
+                            && locals[*s as usize].ty == locals[*dst as usize].ty
+                            && !is_arc_or_managed_ty(&locals[*dst as usize].ty, layouts)
+                );
+                if can_fold {
+                    if let Some(MirStmt::Assign(prev_dst, _)) = kept.last_mut() {
+                        *prev_dst = *dst;
+                    }
+                    continue;
+                }
+            }
+            kept.push(stmt);
+        }
+        block.stmts = kept;
+    }
+
+    let out = MirFunction {
+        name: mid.name.clone(),
+        sig: mid.sig.clone(),
+        locals,
+        blocks,
+        is_closure_body: mid.is_closure_body,
+        is_async_resume: mid.is_async_resume,
+        moved_locals: moved_locals.clone(),
+    };
+    verify_function(&out)?;
+    Ok(out)
+}
+
+fn mid_rvalue_to_mir(
+    rvalue: &MidRValue,
+    op_to_mir: &impl Fn(&MidOperand) -> MirOperand,
+) -> Result<MirRValue, String> {
+    Ok(match rvalue {
+        MidRValue::Use(op) => MirRValue::Use(op_to_mir(op)),
+        MidRValue::BinaryOp(op, l, r, ty) => {
+            MirRValue::BinaryOp(*op, op_to_mir(l), op_to_mir(r), ty.clone())
+        }
+        MidRValue::UnaryOp(op, v, ty) => MirRValue::UnaryOp(*op, op_to_mir(v), ty.clone()),
+        MidRValue::Call { func, args, ret_ty } => MirRValue::Call {
+            func: func.clone(),
+            args: args.iter().map(op_to_mir).collect(),
+            ret_ty: ret_ty.clone(),
+        },
+        MidRValue::RuntimeCall {
+            func,
+            args,
+            arg_types,
+            ret_ty,
+        } => MirRValue::RuntimeCall {
+            func: func.clone(),
+            args: args.iter().map(op_to_mir).collect(),
+            arg_types: arg_types.clone(),
+            ret_ty: ret_ty.clone(),
+        },
+        MidRValue::FuncAddr(name) => MirRValue::FuncAddr(name.clone()),
+        MidRValue::ClosureCall {
+            closure,
+            args,
+            arg_types,
+            ret_ty,
+        } => MirRValue::ClosureCall {
+            closure: op_to_mir(closure),
+            args: args.iter().map(op_to_mir).collect(),
+            arg_types: arg_types.clone(),
+            ret_ty: ret_ty.clone(),
+        },
+        MidRValue::PrintInt(op) => MirRValue::PrintInt(op_to_mir(op)),
+        MidRValue::PrintFloat(op) => MirRValue::PrintFloat(op_to_mir(op)),
+        MidRValue::PrintBool(op) => MirRValue::PrintBool(op_to_mir(op)),
+        MidRValue::PrintStr(op) => MirRValue::PrintStr(op_to_mir(op)),
+        MidRValue::StrFromInt(op) => MirRValue::StrFromInt(op_to_mir(op)),
+        MidRValue::StrFromFloat(op) => MirRValue::StrFromFloat(op_to_mir(op)),
+        MidRValue::StrConcat(l, r) => MirRValue::StrConcat(op_to_mir(l), op_to_mir(r)),
+        MidRValue::StringLit(s) => MirRValue::StringLit(s.clone()),
+        MidRValue::ImmortalStringLit(s) => MirRValue::ImmortalStringLit(s.clone()),
+        MidRValue::StringBuilderAppendLiteral { builder, text } => {
+            MirRValue::StringBuilderAppendLiteral {
+                builder: op_to_mir(builder),
+                text: text.clone(),
+            }
+        }
+        MidRValue::PowInt(l, r) => MirRValue::PowInt(op_to_mir(l), op_to_mir(r)),
+        MidRValue::PowFloat(l, r) => MirRValue::PowFloat(op_to_mir(l), op_to_mir(r)),
+        MidRValue::Memory(_) => {
+            return Err("MidMemoryOp cannot lower back to Semantic MIR in 3B".into());
+        }
+    })
+}
+
+/// Ensure a natural loop has a dedicated preheader block (a single predecessor
+/// outside `loop_info.body` ending in `Goto(header)`). Returns its `BlockId`.
+pub(crate) fn ensure_loop_preheader(func: &mut MidFunction, loop_info: &MidLoopInfo) -> BlockId {
+    let cfg = MidCfg::compute(func);
+    let outside_preds: Vec<BlockId> = cfg.preds[loop_info.header as usize]
+        .iter()
+        .copied()
+        .filter(|p| !loop_info.body.contains(p))
+        .collect();
+    if outside_preds.len() == 1 {
+        let pred = outside_preds[0];
+        if matches!(func.blocks[pred as usize].terminator, MidTerminator::Goto(t) if t == loop_info.header)
+        {
+            return pred;
+        }
+    }
+
+    let preheader_id = func.blocks.len() as BlockId;
+    let mut preheader_params = Vec::new();
+    let header_idx = loop_info.header as usize;
+
+    for param in &mut func.blocks[header_idx].params {
+        let mut outside_incoming = Vec::new();
+        let mut inside_incoming = Vec::new();
+        for (pred, op) in std::mem::take(&mut param.incoming) {
+            if loop_info.body.contains(&pred) {
+                inside_incoming.push((pred, op));
+            } else {
+                outside_incoming.push((pred, op));
+            }
+        }
+        if outside_incoming.len() == 1 {
+            inside_incoming.push((preheader_id, outside_incoming.pop().unwrap().1));
+        } else {
+            let new_val = func.values.len() as MidValueId;
+            func.values.push(MidValue {
+                id: new_val,
+                ty: param.ty.clone(),
+                source_local: Some(param.source_local),
+                definition: MidValueDefinition::BlockParam {
+                    block: preheader_id,
+                },
+            });
+            preheader_params.push(MidBlockParam {
+                value: new_val,
+                source_local: param.source_local,
+                ty: param.ty.clone(),
+                incoming: outside_incoming,
+            });
+            inside_incoming.push((preheader_id, MidOperand::value(new_val, param.ty.clone())));
+        }
+        param.incoming = inside_incoming;
+    }
+
+    for &pred in &outside_preds {
+        match &mut func.blocks[pred as usize].terminator {
+            MidTerminator::Goto(t) if *t == loop_info.header => *t = preheader_id,
+            MidTerminator::Branch {
+                then_block,
+                else_block,
+                ..
+            } => {
+                if *then_block == loop_info.header {
+                    *then_block = preheader_id;
+                }
+                if *else_block == loop_info.header {
+                    *else_block = preheader_id;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    func.blocks.push(MidBlock {
+        id: preheader_id,
+        params: preheader_params,
+        effect_param: None,
+        instructions: Vec::new(),
+        terminator: MidTerminator::Goto(loop_info.header),
+    });
+    rebuild_tables_and_effects(func);
+    preheader_id
+}
+
+pub(crate) fn append_hoisted_instruction(
+    func: &mut MidFunction,
+    preheader: BlockId,
+    inst: MidInstruction,
+) {
+    func.blocks[preheader as usize].instructions.push(inst);
+}

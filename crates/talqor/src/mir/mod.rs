@@ -290,68 +290,6 @@ fn build_type_layouts(classes: &HashMap<String, hir::HirClass>) -> BTreeMap<Stri
         Some(layout)
     }
 
-    fn ty_reaches_open_or_cycle<'a>(
-        ty: &'a TyKind,
-        out: &'a BTreeMap<String, MirTypeLayout>,
-        state: &mut HashMap<&'a str, u8>,
-    ) -> bool {
-        match ty {
-            TyKind::Int64
-            | TyKind::Float64
-            | TyKind::Bool
-            | TyKind::String
-            | TyKind::Exception
-            | TyKind::Vector
-            | TyKind::Tensor
-            | TyKind::None
-            | TyKind::Void => false,
-            TyKind::Nullable(inner) | TyKind::List(inner) => {
-                ty_reaches_open_or_cycle(inner, out, state)
-            }
-            TyKind::Any
-            | TyKind::Object
-            | TyKind::Dict
-            | TyKind::Tuple
-            | TyKind::Closure
-            | TyKind::Iterator
-            | TyKind::Task
-            | TyKind::PyObject => true,
-            TyKind::Class(cname) => {
-                let Some(cname_key) = out.get_key_value(cname.as_str()).map(|(k, _)| k.as_str())
-                else {
-                    return true;
-                };
-                dfs_class_reaches_cycle(cname_key, out, state)
-            }
-        }
-    }
-
-    fn dfs_class_reaches_cycle<'a>(
-        cname: &'a str,
-        out: &'a BTreeMap<String, MirTypeLayout>,
-        state: &mut HashMap<&'a str, u8>,
-    ) -> bool {
-        match state.get(cname).copied() {
-            Some(1) => return true,
-            Some(2) => return false,
-            _ => {}
-        }
-        let Some(layout) = out.get(cname) else {
-            return true;
-        };
-        state.insert(cname, 1);
-        for field in &layout.fields {
-            if matches!(field.storage, MirFieldStorageKind::WeakPtr) {
-                continue;
-            }
-            if ty_reaches_open_or_cycle(&field.ty, out, state) {
-                return true;
-            }
-        }
-        state.insert(cname, 2);
-        false
-    }
-
     let mut names: Vec<String> = classes.keys().cloned().collect();
     names.sort();
     let mut out = BTreeMap::new();
@@ -360,16 +298,7 @@ fn build_type_layouts(classes: &HashMap<String, hir::HirClass>) -> BTreeMap<Stri
         let _ = resolve_one(name, classes, &mut resolving, &mut out);
     }
 
-    let may_cycle_names: Vec<String> = out
-        .keys()
-        .filter(|name| dfs_class_reaches_cycle(name.as_str(), &out, &mut HashMap::new()))
-        .cloned()
-        .collect();
-    for name in may_cycle_names {
-        if let Some(layout) = out.get_mut(&name) {
-            layout.flags |= crate::runtime::META_MAY_CYCLE;
-        }
-    }
+    let _ = crate::mir::opt::type_scc::sharpen_meta_may_cycle(&mut out);
 
     out
 }

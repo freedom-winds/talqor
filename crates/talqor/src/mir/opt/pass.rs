@@ -1,3 +1,4 @@
+use crate::mir::low::{ModuleCallAbiMap, SsccCompileStats};
 use crate::mir::{BlockId, LocalId, MirModule};
 
 use super::analysis_manager::{AnalysisManager, PreservedAnalyses};
@@ -87,6 +88,9 @@ pub struct OptimizeOptions {
     pub enable_bounds: bool,
     pub enable_container_fusion: bool,
     pub enable_string_builder: bool,
+    pub enable_mid_opt: bool,
+    pub enable_ownership_opt: bool,
+    pub enable_sscc_elision: bool,
 }
 
 impl OptimizeOptions {
@@ -105,11 +109,29 @@ impl OptimizeOptions {
             enable_bounds: true,
             enable_container_fusion: true,
             enable_string_builder: true,
+            enable_mid_opt: true,
+            enable_ownership_opt: true,
+            enable_sscc_elision: true,
         }
     }
 
     pub const fn with_stats_mode(mut self, stats_mode: MirStatsMode) -> Self {
         self.stats_mode = stats_mode;
+        self
+    }
+
+    pub const fn with_mid_opt(mut self, enable_mid_opt: bool) -> Self {
+        self.enable_mid_opt = enable_mid_opt;
+        self
+    }
+
+    pub const fn with_ownership_opt(mut self, enable_ownership_opt: bool) -> Self {
+        self.enable_ownership_opt = enable_ownership_opt;
+        self
+    }
+
+    pub const fn with_sscc_elision(mut self, enable_sscc_elision: bool) -> Self {
+        self.enable_sscc_elision = enable_sscc_elision;
         self
     }
 }
@@ -166,8 +188,13 @@ pub struct PassContext {
     pub enable_bounds: bool,
     pub enable_container_fusion: bool,
     pub enable_string_builder: bool,
+    pub enable_mid_opt: bool,
+    pub enable_ownership_opt: bool,
+    pub enable_sscc_elision: bool,
     analysis_manager: AnalysisManager,
     compile_time_diagnostics: Vec<CompileTimeDiagnostic>,
+    call_abis: ModuleCallAbiMap,
+    sscc_compile_stats: SsccCompileStats,
 }
 
 impl Clone for PassContext {
@@ -182,8 +209,13 @@ impl Clone for PassContext {
             enable_bounds: self.enable_bounds,
             enable_container_fusion: self.enable_container_fusion,
             enable_string_builder: self.enable_string_builder,
+            enable_mid_opt: self.enable_mid_opt,
+            enable_ownership_opt: self.enable_ownership_opt,
+            enable_sscc_elision: self.enable_sscc_elision,
             analysis_manager: AnalysisManager::new(),
             compile_time_diagnostics: self.compile_time_diagnostics.clone(),
+            call_abis: self.call_abis.clone(),
+            sscc_compile_stats: self.sscc_compile_stats,
         }
     }
 }
@@ -200,8 +232,13 @@ impl PassContext {
             enable_bounds: true,
             enable_container_fusion: true,
             enable_string_builder: true,
+            enable_mid_opt: true,
+            enable_ownership_opt: true,
+            enable_sscc_elision: true,
             analysis_manager: AnalysisManager::new(),
             compile_time_diagnostics: Vec::new(),
+            call_abis: ModuleCallAbiMap::new(),
+            sscc_compile_stats: SsccCompileStats::ZERO,
         }
     }
 
@@ -243,6 +280,37 @@ impl PassContext {
     pub const fn with_string_builder(mut self, enable_string_builder: bool) -> Self {
         self.enable_string_builder = enable_string_builder;
         self
+    }
+
+    pub const fn with_mid_opt(mut self, enable_mid_opt: bool) -> Self {
+        self.enable_mid_opt = enable_mid_opt;
+        self
+    }
+
+    pub const fn with_ownership_opt(mut self, enable_ownership_opt: bool) -> Self {
+        self.enable_ownership_opt = enable_ownership_opt;
+        self
+    }
+
+    pub const fn with_sscc_elision(mut self, enable_sscc_elision: bool) -> Self {
+        self.enable_sscc_elision = enable_sscc_elision;
+        self
+    }
+
+    pub fn call_abis(&self) -> &ModuleCallAbiMap {
+        &self.call_abis
+    }
+
+    pub fn set_call_abis(&mut self, call_abis: ModuleCallAbiMap) {
+        self.call_abis = call_abis;
+    }
+
+    pub const fn sscc_compile_stats(&self) -> SsccCompileStats {
+        self.sscc_compile_stats
+    }
+
+    pub fn record_sscc_compile_stats(&mut self, stats: SsccCompileStats) {
+        self.sscc_compile_stats.merge(stats);
     }
 
     pub fn record_compile_time_diagnostic(&mut self, diagnostic: CompileTimeDiagnostic) {

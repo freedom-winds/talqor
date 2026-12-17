@@ -2014,18 +2014,25 @@ pub extern "C" fn talqor_intrinsic_obj_load_ptr(
     }
 }
 
+/// Store-flag bitmask for `talqor_intrinsic_obj_store_ptr` and
+/// `talqor_intrinsic_typed_list_store_ptr` (100% back-compatible with `retain_new = 0 | 1`).
+pub const ARC_STORE_FLAG_RETAIN_NEW: i64 = 1 << 0;
+pub const ARC_STORE_FLAG_SKIP_RELEASE_OLD: i64 = 1 << 1;
+
 #[no_mangle]
 pub extern "C" fn talqor_intrinsic_obj_store_ptr(
     base_ptr: i64,
     byte_offset: i64,
     tag: i64,
     new_ptr: i64,
-    retain_new: i64,
+    store_flags: i64,
     check_null: i64,
 ) {
     counter_inc(&RUNTIME_INTRINSIC_CALLS);
+    let should_retain_new = (store_flags & ARC_STORE_FLAG_RETAIN_NEW) != 0;
+    let should_release_old = (store_flags & ARC_STORE_FLAG_SKIP_RELEASE_OLD) == 0;
     if base_ptr == 0 {
-        if retain_new == 0 && new_ptr != 0 && is_arc_tag(tag) {
+        if !should_retain_new && new_ptr != 0 && is_arc_tag(tag) {
             talqor_arc_release(tag, new_ptr);
         }
         if check_null != 0 {
@@ -2033,14 +2040,18 @@ pub extern "C" fn talqor_intrinsic_obj_store_ptr(
         }
         return;
     }
-    if retain_new != 0 && new_ptr != 0 && is_arc_tag(tag) {
+    if should_retain_new && new_ptr != 0 && is_arc_tag(tag) {
         talqor_arc_retain(tag, new_ptr);
     }
     unsafe {
         let addr = (base_ptr as *mut u8).offset(byte_offset as isize) as *mut i64;
-        let old = addr.read_unaligned();
+        let old = if should_release_old {
+            addr.read_unaligned()
+        } else {
+            0
+        };
         addr.write_unaligned(new_ptr);
-        if old != 0 && is_arc_tag(tag) {
+        if should_release_old && old != 0 && is_arc_tag(tag) {
             talqor_arc_release(tag, old);
         }
     }
@@ -2878,14 +2889,15 @@ pub extern "C" fn talqor_typed_list_push_f64(ptr: i64, val: f64) {
 
 #[no_mangle]
 pub extern "C" fn talqor_typed_list_push_ptr(ptr: i64, tag: i64, val: i64, retain_new: i64) {
+    let should_retain_new = (retain_new & ARC_STORE_FLAG_RETAIN_NEW) != 0;
     if ptr == 0 {
-        if retain_new == 0 && val != 0 && is_arc_tag(tag) {
+        if !should_retain_new && val != 0 && is_arc_tag(tag) {
             talqor_arc_release(tag, val);
         }
         return;
     }
     let list = unsafe { &mut *(ptr as *mut TalqorList) };
-    if retain_new != 0 && val != 0 && is_arc_tag(tag) {
+    if should_retain_new && val != 0 && is_arc_tag(tag) {
         talqor_arc_retain(tag, val);
     }
     let push_tag = if val == 0 && is_arc_tag(tag) {
@@ -3276,12 +3288,14 @@ pub extern "C" fn talqor_intrinsic_typed_list_store_ptr(
     idx: i64,
     elem_tag: i64,
     new_ptr: i64,
-    retain_new: i64,
+    store_flags: i64,
     _check_mode: i64,
 ) {
     counter_inc(&RUNTIME_INTRINSIC_CALLS);
+    let should_retain_new = (store_flags & ARC_STORE_FLAG_RETAIN_NEW) != 0;
+    let should_release_old = (store_flags & ARC_STORE_FLAG_SKIP_RELEASE_OLD) == 0;
     if list_ptr == 0 {
-        if retain_new == 0 && new_ptr != 0 && is_arc_tag(elem_tag) {
+        if !should_retain_new && new_ptr != 0 && is_arc_tag(elem_tag) {
             talqor_arc_release(elem_tag, new_ptr);
         }
         return;
@@ -3295,11 +3309,15 @@ pub extern "C" fn talqor_intrinsic_typed_list_store_ptr(
     };
     if (norm as u64) < (len as u64) {
         let i = norm as usize;
-        if retain_new != 0 && new_ptr != 0 && is_arc_tag(elem_tag) {
+        if should_retain_new && new_ptr != 0 && is_arc_tag(elem_tag) {
             talqor_arc_retain(elem_tag, new_ptr);
         }
-        let old_ptr = unsafe { *list.data_ptr.add(i) };
-        let old_tag = talqor_list_tag_at(list, i, old_ptr);
+        let (old_ptr, old_tag) = if should_release_old {
+            let prev = unsafe { *list.data_ptr.add(i) };
+            (prev, talqor_list_tag_at(list, i, prev))
+        } else {
+            (0, TAG_NONE)
+        };
         let store_tag = if new_ptr == 0 && is_arc_tag(elem_tag) {
             TAG_NONE
         } else {
@@ -3313,10 +3331,10 @@ pub extern "C" fn talqor_intrinsic_typed_list_store_ptr(
             }
             *list.data_ptr.add(i) = new_ptr;
         }
-        if old_ptr != 0 && is_arc_tag(old_tag) {
+        if should_release_old && old_ptr != 0 && is_arc_tag(old_tag) {
             talqor_arc_release(old_tag, old_ptr);
         }
-    } else if retain_new == 0 && new_ptr != 0 && is_arc_tag(elem_tag) {
+    } else if !should_retain_new && new_ptr != 0 && is_arc_tag(elem_tag) {
         talqor_arc_release(elem_tag, new_ptr);
     }
 }
@@ -11602,6 +11620,130 @@ mod tests {
         talqor_intrinsic_obj_store_ptr(0, 24, TAG_STRING, moved_null, 0, 1);
         assert_eq!(talqor_has_exception(), 1);
         talqor_clear_exception();
+
+        let snap = runtime_counters_snapshot();
+        runtime_counters_set_enabled(false);
+        assert_eq!(snap.allocation_count, snap.arc_deallocations, "{snap:?}");
+    }
+
+    #[test]
+    fn arc_store_flags_bitmask_covers_retain_skip_old_and_null_oob_drops() {
+        assert_eq!(ARC_STORE_FLAG_RETAIN_NEW, 1);
+        assert_eq!(ARC_STORE_FLAG_SKIP_RELEASE_OLD, 2);
+
+        let _lock = runtime_counter_test_lock();
+        runtime_counters_reset();
+        runtime_counters_set_enabled(true);
+
+        // 1. ObjStorePtr: flags 0 (move+rel), 1 (retain+rel), 2 (move+skip_old), 3 (retain+skip_old).
+        let holder_meta: [i64; 5] = [710, 1, 0, 0, TAG_STRING];
+        let holder = talqor_obj_alloc_meta(holder_meta.as_ptr() as i64);
+
+        let s_a = string_ptr("obj-a");
+        // flags = 0: move s_a into empty slot (rc stays 1).
+        talqor_intrinsic_obj_store_ptr(holder, 24, TAG_STRING, s_a, 0, 1);
+        assert_eq!(unsafe { (*(s_a as *const TalqorString)).ref_count }, 1);
+
+        // flags = 2 (SKIP_RELEASE_OLD + move): destructive take of s_a, moving s_b in without releasing s_a.
+        let taken_a = talqor_intrinsic_mem_load_i64(holder, 24, 1);
+        let s_b = string_ptr("obj-b");
+        talqor_intrinsic_obj_store_ptr(
+            holder,
+            24,
+            TAG_STRING,
+            s_b,
+            ARC_STORE_FLAG_SKIP_RELEASE_OLD,
+            1,
+        );
+        assert_eq!(unsafe { (*(taken_a as *const TalqorString)).ref_count }, 1);
+        assert_eq!(unsafe { (*(s_b as *const TalqorString)).ref_count }, 1);
+        talqor_arc_release(TAG_STRING, taken_a);
+
+        // flags = 3 (RETAIN_NEW | SKIP_RELEASE_OLD): destructive take of s_b, retaining s_c in.
+        let taken_b = talqor_intrinsic_mem_load_i64(holder, 24, 1);
+        let s_c = string_ptr("obj-c");
+        talqor_intrinsic_obj_store_ptr(
+            holder,
+            24,
+            TAG_STRING,
+            s_c,
+            ARC_STORE_FLAG_RETAIN_NEW | ARC_STORE_FLAG_SKIP_RELEASE_OLD,
+            1,
+        );
+        assert_eq!(unsafe { (*(taken_b as *const TalqorString)).ref_count }, 1);
+        assert_eq!(unsafe { (*(s_c as *const TalqorString)).ref_count }, 2);
+        talqor_arc_release(TAG_STRING, taken_b);
+        talqor_arc_release(TAG_STRING, s_c);
+
+        // Null base with flags = 2 (bit 0 == 0!) MUST still drop moved incoming pointer.
+        talqor_clear_exception();
+        let null_moved = string_ptr("null-flags2");
+        talqor_intrinsic_obj_store_ptr(
+            0,
+            24,
+            TAG_STRING,
+            null_moved,
+            ARC_STORE_FLAG_SKIP_RELEASE_OLD,
+            1,
+        );
+        assert_eq!(talqor_has_exception(), 1);
+        talqor_clear_exception();
+        talqor_arc_release(TAG_OBJECT, holder);
+
+        // 2. TypedListStorePtr: flags 0, 1, 2, 3 plus OOB and null-list drop on flags = 2.
+        let list = talqor_typed_list_with_capacity(TAG_STRING, 1);
+        let l_a = string_ptr("list-a");
+        talqor_typed_list_push_ptr(list, TAG_STRING, l_a, 0);
+
+        let taken_la = talqor_intrinsic_typed_list_load_i64(list, 0, 0);
+        let l_b = string_ptr("list-b");
+        talqor_intrinsic_typed_list_store_ptr(
+            list,
+            0,
+            TAG_STRING,
+            l_b,
+            ARC_STORE_FLAG_SKIP_RELEASE_OLD,
+            1,
+        );
+        assert_eq!(unsafe { (*(taken_la as *const TalqorString)).ref_count }, 1);
+        assert_eq!(unsafe { (*(l_b as *const TalqorString)).ref_count }, 1);
+        talqor_arc_release(TAG_STRING, taken_la);
+
+        let taken_lb = talqor_intrinsic_typed_list_load_i64(list, 0, 0);
+        let l_c = string_ptr("list-c");
+        talqor_intrinsic_typed_list_store_ptr(
+            list,
+            0,
+            TAG_STRING,
+            l_c,
+            ARC_STORE_FLAG_RETAIN_NEW | ARC_STORE_FLAG_SKIP_RELEASE_OLD,
+            1,
+        );
+        assert_eq!(unsafe { (*(taken_lb as *const TalqorString)).ref_count }, 1);
+        assert_eq!(unsafe { (*(l_c as *const TalqorString)).ref_count }, 2);
+        talqor_arc_release(TAG_STRING, taken_lb);
+        talqor_arc_release(TAG_STRING, l_c);
+
+        // OOB and null-list with flags = 2 (bit 0 == 0!) MUST drop moved incoming pointers.
+        let oob_moved = string_ptr("oob-flags2");
+        talqor_intrinsic_typed_list_store_ptr(
+            list,
+            99,
+            TAG_STRING,
+            oob_moved,
+            ARC_STORE_FLAG_SKIP_RELEASE_OLD,
+            1,
+        );
+        let null_list_moved = string_ptr("null-list-flags2");
+        talqor_intrinsic_typed_list_store_ptr(
+            0,
+            0,
+            TAG_STRING,
+            null_list_moved,
+            ARC_STORE_FLAG_SKIP_RELEASE_OLD,
+            1,
+        );
+        talqor_arc_release(TAG_LIST, list);
 
         let snap = runtime_counters_snapshot();
         runtime_counters_set_enabled(false);

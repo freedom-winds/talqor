@@ -1,3 +1,4 @@
+mod acyclic_witness;
 mod analysis;
 mod analysis_manager;
 mod arc_cleanup;
@@ -20,6 +21,13 @@ mod intrinsic;
 mod json_v15;
 mod literal_pool;
 mod liveness;
+mod mid_arc_opt;
+mod mid_bce;
+mod mid_gvn;
+mod mid_inline;
+mod mid_licm;
+mod mid_opt;
+mod mid_sccp;
 mod miss;
 mod ownership;
 mod ownership_ssa;
@@ -33,7 +41,11 @@ mod sroa;
 mod ssa;
 mod string_builder;
 mod text_len;
+pub(crate) mod type_scc;
 mod verify;
+
+pub use crate::mir::low::{FunctionCallAbiSummary, ModuleCallAbiMap, SsccCompileStats};
+pub use acyclic_witness::analyze_and_attach_witnesses;
 
 pub use analysis::{
     analyze_control_flow, analyze_induction_variables, analyze_loops, analyze_scalar_eligibility,
@@ -54,8 +66,8 @@ pub use call_graph::{
     FunctionOptHints,
 };
 pub use call_summary::{
-    analyze_function_summary, analyze_module_summaries, ArgSet, CallSummary, EffectSummary,
-    ReturnAlias,
+    analyze_function_summary, analyze_module_summaries, compute_module_call_abis, ArgSet,
+    CallSummary, EffectSummary, ReturnAlias,
 };
 pub use cfg::CfgSimplifyPass;
 pub use compact_locals::CompactLocalsPass;
@@ -77,6 +89,10 @@ pub use intrinsic::{
 pub use json_v15::JsonLiteralSpecializationPass;
 pub use literal_pool::LiteralPoolPass;
 pub use liveness::{analyze_function_liveness, LivenessInfo};
+pub use mid_arc_opt::MidArcOptPass;
+pub use mid_bce::{MidBceProof, MidBoundsUpperSource};
+pub use mid_opt::{MidModule, MidOptPass};
+pub use mid_sccp::{analyze_mid_sccp, MidConst, MidConstLattice};
 pub use miss::{
     analyze_optimization_records, OptimizationCandidateKind, OptimizationMissReason,
     OptimizationOutcome, OptimizationRecord,
@@ -108,4 +124,5 @@ pub use ssa::{
 };
 pub use string_builder::StringBuilderLoweringPass;
 pub use text_len::TextLenSpecializationPass;
+pub use type_scc::{compute_type_sccs, sharpen_meta_may_cycle, ReachabilityState, TypeSccGraph};
 pub use verify::{verify_function, verify_module};

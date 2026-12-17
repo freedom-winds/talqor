@@ -3,6 +3,7 @@ use std::fmt::Write;
 use std::time::{Duration, Instant};
 
 use crate::ast::BinaryOp;
+use crate::mir::low::{ModuleCallAbiMap, SsccCompileStats};
 use crate::mir::{MirModule, MirOperand, MirRValue, MirStmt, MirTerminator};
 
 use super::analysis::{
@@ -31,6 +32,8 @@ use super::intrinsic::{
 };
 use super::json_v15::JsonLiteralSpecializationPass;
 use super::literal_pool::LiteralPoolPass;
+use super::mid_arc_opt::MidArcOptPass;
+use super::mid_opt::MidOptPass;
 use super::miss::{
     analyze_optimization_records, records_for_diagnostic_marker, OptimizationOutcome,
 };
@@ -205,6 +208,8 @@ pub struct OptimizationReport {
     pub after_diagnostics: ModuleDiagnostics,
     pub total_time: Duration,
     pub passes: Vec<PassReport>,
+    pub call_abis: ModuleCallAbiMap,
+    pub sscc_compile_stats: SsccCompileStats,
 }
 
 pub fn optimize_module(
@@ -236,7 +241,10 @@ pub fn optimize_module(
         .with_sroa(options.enable_sroa)
         .with_bounds(options.enable_bounds)
         .with_container_fusion(options.enable_container_fusion)
-        .with_string_builder(options.enable_string_builder);
+        .with_string_builder(options.enable_string_builder)
+        .with_mid_opt(options.enable_mid_opt)
+        .with_ownership_opt(options.enable_ownership_opt)
+        .with_sscc_elision(options.enable_sscc_elision);
     let pipeline = build_pipeline(options.opt_level);
     let mut pass_reports = Vec::with_capacity(pipeline.len());
     let mut total_time = Duration::ZERO;
@@ -284,7 +292,7 @@ pub fn optimize_module(
     if options.verify_module {
         verify_module(module)?;
         if matches!(options.opt_level, OptLevel::O1 | OptLevel::O2) {
-            verify_persistent_ir(module)?;
+            verify_persistent_ir(module, &mut ctx)?;
         }
     }
 
@@ -312,6 +320,8 @@ pub fn optimize_module(
         after_diagnostics,
         total_time,
         passes: pass_reports,
+        sscc_compile_stats: ctx.sscc_compile_stats(),
+        call_abis: ctx.call_abis().clone(),
     })
 }
 
@@ -330,6 +340,7 @@ fn build_pipeline(level: OptLevel) -> Vec<Box<dyn MirPass>> {
             Box::<ArcCleanupPass>::default(),
             Box::<AsyncSpillNarrowingPass>::default(),
             Box::<CfgSimplifyPass>::default(),
+            Box::<MidArcOptPass>::default(),
             Box::<CompactLocalsPass>::default(),
         ],
         OptLevel::O2 => vec![
@@ -382,6 +393,17 @@ fn build_pipeline(level: OptLevel) -> Vec<Box<dyn MirPass>> {
             Box::<ArcCleanupPass>::default(),
             Box::<AsyncSpillNarrowingPass>::default(),
             Box::<CfgSimplifyPass>::default(),
+            Box::<MidArcOptPass>::default(),
+            // Run `MidOptPass` strictly after `ArcCleanupPass` and `MidArcOptPass` so
+            // `MidInliner` never bakes pre-elision entry `talqor_arc_retain` / exit
+            // `talqor_arc_release` pairs into hot callers or blocks `ArcCleanupPass` /
+            // `MidArcOptPass` T1–T3 (`#139` / `#140`). Do NOT run `DeadAssignElimPass`
+            // or `ArcCleanupPass` after `MidArcOptPass`: `dce.rs:68-75` strips T1/T2
+            // dead `v = 0` clears (`#141`), and `arc_cleanup.rs` does not read T1 `Move`
+            // annotations from `ctx.call_abis()`.
+            Box::<MidOptPass>::default(),
+            Box::<CfgSimplifyPass>::default(),
+            Box::<MidArcOptPass>::default(),
             Box::<CompactLocalsPass>::default(),
         ],
     }
@@ -391,18 +413,35 @@ fn build_pipeline(level: OptLevel) -> Vec<Box<dyn MirPass>> {
 /// code generation is migrated operation-by-operation.  This turns their
 /// structural and proof verifiers into a hard compiler gate instead of
 /// allowing the new representations to drift as test-only scaffolding.
-fn verify_persistent_ir(module: &MirModule) -> Result<(), String> {
+fn verify_persistent_ir(module: &MirModule, ctx: &mut PassContext) -> Result<(), String> {
     crate::mir::low::verify_type_layouts(&module.type_layouts)
         .map_err(|error| format!("LowMIR type layout verification: {error}"))?;
+    let sccs = super::type_scc::compute_type_sccs(&module.type_layouts);
+    let call_abis = ctx.call_abis().clone();
+    let call_abis_opt = (!call_abis.is_empty()).then_some(&call_abis);
+    let emit_proofs = ctx.enable_sscc_elision;
     for function in &module.functions {
         let mid = crate::mir::mid::MidFunction::from_mir(function)
             .map_err(|error| format!("MidMIR lowering '{}': {}", function.name, error))?;
         mid.verify()
             .map_err(|error| format!("MidMIR verification '{}': {}", function.name, error))?;
-        let low = crate::mir::low::LowFunction::from_mid_with_layouts(&mid, &module.type_layouts)
-            .map_err(|error| format!("LowMIR lowering '{}': {}", function.name, error))?;
-        low.verify()
-            .map_err(|error| format!("LowMIR verification '{}': {}", function.name, error))?;
+        let mut low = crate::mir::low::LowFunction::from_mid_with_abis(
+            &mid,
+            &module.type_layouts,
+            call_abis_opt,
+        )
+        .map_err(|error| format!("LowMIR lowering '{}': {}", function.name, error))?;
+        let stats = super::acyclic_witness::analyze_and_attach_witnesses(
+            &mut low,
+            &mid,
+            &sccs,
+            call_abis_opt,
+            emit_proofs,
+        )
+        .map_err(|error| format!("LowMIR witness analysis '{}': {}", function.name, error))?;
+        ctx.record_sscc_compile_stats(stats);
+        // `from_mid_with_abis` already verified `low`, and `attach_verified_proofs`
+        // re-verifies whenever new proofs are appended (`#81` #9).
     }
     Ok(())
 }

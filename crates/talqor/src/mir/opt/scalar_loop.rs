@@ -2202,7 +2202,12 @@ mod tests {
             print(checksum);
         "#;
 
-        let (mir, report) = optimize_source(src, OptLevel::O2);
+        // Disable `MidOptPass` first so `MidSCCP` does not constant-fold `1000 / 29` away
+        // before we assert `scalar_ssa_opt`'s periodic closed-form division instruction.
+        let mut mir = source_to_mir(src);
+        let report = optimize_module(&mut mir, OptimizeOptions::new(OptLevel::O2).with_mid_opt(false))
+            .expect("optimization should succeed");
+        verify_module(&mir).expect("optimized MIR should verify");
         let main = main_function(&mir);
         let cfg = analyze_control_flow(main);
         let dom = DominatorTree::compute(main, &cfg);
@@ -2231,6 +2236,25 @@ mod tests {
                     )
                 )
             })));
+
+        // With full O2 (`MidOptPass` enabled), the loop stays folded and evaluates cleanly
+        // down to the exact constant `7 + sum_{i=0..1000} ((i % 29) + 2) = 15902`.
+        let (mir_o2, _) = optimize_source(src, OptLevel::O2);
+        let main_o2 = main_function(&mir_o2);
+        let cfg_o2 = analyze_control_flow(main_o2);
+        let dom_o2 = DominatorTree::compute(main_o2, &cfg_o2);
+        assert!(analyze_loops(main_o2, &cfg_o2, &dom_o2).is_empty());
+        assert!(main_o2.blocks.iter().any(|block| block.stmts.iter().any(|stmt| {
+            matches!(
+                stmt,
+                MirStmt::Assign(_, MirRValue::Use(MirOperand::ConstInt(15902)))
+                    | MirStmt::Assign(_, MirRValue::PrintInt(MirOperand::ConstInt(15902)))
+                    | MirStmt::Assign(
+                        _,
+                        MirRValue::BinaryOp(BinaryOp::Div, _, MirOperand::ConstInt(29), TyKind::Int64)
+                    )
+            )
+        })));
     }
 
     #[test]

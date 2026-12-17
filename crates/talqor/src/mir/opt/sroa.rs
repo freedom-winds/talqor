@@ -1,9 +1,17 @@
 use std::collections::BTreeMap;
 
+use crate::ast::BinaryOp;
 use crate::hir::TyKind;
-use crate::mir::{LocalId, MirFunction, MirLocal, MirModule, MirOperand, MirRValue, MirStmt};
+use crate::mir::{
+    BlockId, LocalId, MirFieldStorageKind, MirFunction, MirLocal, MirModule, MirOperand, MirRValue,
+    MirStmt, MirTypeLayout,
+};
+use crate::runtime::{ARC_STORE_FLAG_RETAIN_NEW, ARC_STORE_FLAG_SKIP_RELEASE_OLD};
 
-use super::escape_v2::analyze_escape_v2;
+use super::analysis::{analyze_control_flow, analyze_loops, DominatorTree};
+use super::call_summary::{analyze_module_summaries, CallSummary};
+use super::escape_v2::{analyze_escape_v2, analyze_escape_v2_with_context};
+use super::liveness::analyze_function_liveness;
 use super::pass::{MirPass, OptLevel, PassContext, PassResult};
 
 #[derive(Debug, Default)]
@@ -20,9 +28,17 @@ impl MirPass for ScalarReplacementPass {
         }
 
         let mut changed = false;
+        let summaries = if ctx.enable_ownership_opt {
+            Some(analyze_module_summaries(module))
+        } else {
+            None
+        };
         let type_layouts = &module.type_layouts;
         for func in &mut module.functions {
             changed |= scalar_replace_function(func, type_layouts);
+            if let Some(ref summaries) = summaries {
+                changed |= scalar_replace_function_cross_block(func, type_layouts, summaries);
+            }
         }
 
         if changed {
@@ -862,6 +878,516 @@ fn operand_ty(func: &MirFunction, operand: &MirOperand) -> Option<TyKind> {
         MirOperand::ConstFloat(_) => Some(TyKind::Float64),
         MirOperand::ConstBool(_) => Some(TyKind::Bool),
         MirOperand::Local(local) => func.locals.get(*local as usize).map(|info| info.ty.clone()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// T4: Cross-block SROA for fixed-layout heap classes (incl. static ARC slots)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+enum PromotedSlotKind {
+    ScalarI64,
+    ScalarF64,
+    ArcPtr { tag: i64, ty: TyKind },
+}
+
+fn scalar_replace_function_cross_block(
+    func: &mut MirFunction,
+    type_layouts: &BTreeMap<String, MirTypeLayout>,
+    summaries: &BTreeMap<String, CallSummary>,
+) -> bool {
+    if func.blocks.is_empty() || func.is_async_resume || type_layouts.is_empty() {
+        return false;
+    }
+
+    let mut any_changed = false;
+    loop {
+        let escape = analyze_escape_v2_with_context(func, Some(type_layouts), Some(summaries));
+        if escape.pointer_locals.is_empty() {
+            break;
+        }
+        let cfg = analyze_control_flow(func);
+        let dom = DominatorTree::compute(func, &cfg);
+        let loops = analyze_loops(func, &cfg, &dom);
+        let liveness = analyze_function_liveness(func);
+
+        let mut promoted = false;
+        'scan: for ab in 0..func.blocks.len() {
+            for ai in 0..func.blocks[ab].stmts.len() {
+                let MirStmt::Assign(root, rvalue) = &func.blocks[ab].stmts[ai];
+                let root = *root;
+                let is_fixed_alloc = matches!(
+                    rvalue,
+                    MirRValue::RuntimeCall { func: name, args, .. }
+                        if name == "talqor_intrinsic_obj_alloc_fixed" && args.len() == 2
+                );
+                if !is_fixed_alloc {
+                    continue;
+                }
+                if (root as usize) < func.sig.params.len() || assignment_count(func, root) != 1 {
+                    continue;
+                }
+                if !escape.is_non_escaping(root) || escape.has_aliases(root) {
+                    continue;
+                }
+                if rvalue_uses_local(rvalue, root) {
+                    continue;
+                }
+                let Some(TyKind::Class(class_name)) = func.locals.get(root as usize).map(|l| &l.ty)
+                else {
+                    continue;
+                };
+                let Some(layout) = type_layouts.get(class_name) else {
+                    continue;
+                };
+                if layout.is_structure {
+                    continue;
+                }
+
+                // Require exclusively scalar (`i64`/`f64`/`bool`) and static `ArcPtr` fields.
+                let mut slot_specs: BTreeMap<i64, PromotedSlotKind> = BTreeMap::new();
+                let mut layout_ok = true;
+                for field in &layout.fields {
+                    match &field.storage {
+                        MirFieldStorageKind::ScalarI64 | MirFieldStorageKind::ScalarBool => {
+                            slot_specs.insert(field.byte_offset, PromotedSlotKind::ScalarI64);
+                        }
+                        MirFieldStorageKind::ScalarF64 => {
+                            slot_specs.insert(field.byte_offset, PromotedSlotKind::ScalarF64);
+                        }
+                        MirFieldStorageKind::ArcPtr { tag } => {
+                            if crate::codegen::arc_cleanup_tag(&field.ty) != Some(*tag) {
+                                layout_ok = false;
+                                break;
+                            }
+                            slot_specs.insert(
+                                field.byte_offset,
+                                PromotedSlotKind::ArcPtr {
+                                    tag: *tag,
+                                    ty: field.ty.clone(),
+                                },
+                            );
+                        }
+                        MirFieldStorageKind::WeakPtr
+                        | MirFieldStorageKind::ScalarNullable
+                        | MirFieldStorageKind::DynamicAny
+                        | MirFieldStorageKind::InlineStruct { .. } => {
+                            layout_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !layout_ok || slot_specs.is_empty() {
+                    continue;
+                }
+
+                // Reject candidates live across any enclosing loop latch back-edge
+                // (except when the only loop-header use is a pre-overwrite `talqor_arc_release`).
+                let enclosing_loops: Vec<usize> = loops
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(li, info)| info.body.contains(&(ab as BlockId)).then_some(li))
+                    .collect();
+                let live_across_loop = enclosing_loops.iter().any(|&li| {
+                    let hdr = loops[li].header as usize;
+                    liveness.live_in[hdr].contains(&root)
+                        && !is_only_released_before_redef(func, hdr, root)
+                });
+                if live_across_loop {
+                    continue;
+                }
+
+                // Validate every use across all blocks (strictly dominated, same enclosing loops).
+                let mut uses_ok = true;
+                'uses: for (ub, blk) in func.blocks.iter().enumerate() {
+                    for (ui, stmt) in blk.stmts.iter().enumerate() {
+                        if ub == ab && ui == ai {
+                            continue;
+                        }
+                        let MirStmt::Assign(dst, rv) = stmt;
+                        if !rvalue_uses_local(rv, root) {
+                            continue;
+                        }
+                        // Allow pre-overwrite `talqor_arc_release(_, root)` inside enclosing loop.
+                        let is_release = matches!(
+                            rv,
+                            MirRValue::RuntimeCall { func: name, args, .. }
+                                if name == "talqor_arc_release"
+                                    && matches!(
+                                        args.as_slice(),
+                                        [tag_op, MirOperand::Local(l)]
+                                            if *l == root && *tag_op != MirOperand::Local(root)
+                                    )
+                        );
+                        if is_release {
+                            if !enclosing_loops.iter().all(|&li| loops[li].body.contains(&(ub as BlockId))) {
+                                uses_ok = false;
+                                break 'uses;
+                            }
+                            continue;
+                        }
+                        let dominated = if ub == ab {
+                            ui > ai
+                        } else {
+                            dom.dominates(ab as BlockId, ub as BlockId)
+                        };
+                        if !dominated
+                            || !enclosing_loops
+                                .iter()
+                                .all(|&li| loops[li].body.contains(&(ub as BlockId)))
+                        {
+                            uses_ok = false;
+                            break 'uses;
+                        }
+                        let dst_ty = match func.locals.get(*dst as usize) {
+                            Some(l) => &l.ty,
+                            None => {
+                                uses_ok = false;
+                                break 'uses;
+                            }
+                        };
+                        if !is_supported_cross_block_use(func, root, rv, dst_ty, &slot_specs) {
+                            uses_ok = false;
+                            break 'uses;
+                        }
+                    }
+                    if blk
+                        .terminator
+                        .as_ref()
+                        .is_some_and(|t| super::liveness::locals_used_in_terminator(t).contains(&root))
+                    {
+                        uses_ok = false;
+                        break 'uses;
+                    }
+                }
+                if !uses_ok {
+                    continue;
+                }
+
+                // Allocate one fresh `MirLocal` per field offset.
+                let in_loop = !enclosing_loops.is_empty();
+                let mut slot_locals: BTreeMap<i64, LocalId> = BTreeMap::new();
+                for (&off, spec) in &slot_specs {
+                    let ty = match spec {
+                        PromotedSlotKind::ScalarI64 => TyKind::Int64,
+                        PromotedSlotKind::ScalarF64 => TyKind::Float64,
+                        PromotedSlotKind::ArcPtr { ty, .. } => ty.clone(),
+                    };
+                    let id = func.locals.len() as LocalId;
+                    func.locals.push(MirLocal {
+                        id,
+                        name: format!("__sroa_{root}_o{off}_{id}"),
+                        ty,
+                    });
+                    slot_locals.insert(off, id);
+                }
+
+                // Rewrite all blocks.
+                for b_idx in 0..func.blocks.len() {
+                    let old_stmts = std::mem::take(&mut func.blocks[b_idx].stmts);
+                    let mut new_stmts = Vec::with_capacity(old_stmts.len());
+                    for (s_idx, stmt) in old_stmts.into_iter().enumerate() {
+                        if b_idx == ab && s_idx == ai {
+                            // Re-zero every promoted slot at the replaced allocation site;
+                            // release prior iteration's ARC slots when inside a loop (`#43` §1).
+                            for (&off, spec) in &slot_specs {
+                                let sl = slot_locals[&off];
+                                match spec {
+                                    PromotedSlotKind::ScalarI64 => {
+                                        new_stmts.push(MirStmt::Assign(
+                                            sl,
+                                            MirRValue::Use(MirOperand::ConstInt(0)),
+                                        ));
+                                    }
+                                    PromotedSlotKind::ScalarF64 => {
+                                        new_stmts.push(MirStmt::Assign(
+                                            sl,
+                                            MirRValue::Use(MirOperand::ConstFloat(0.0)),
+                                        ));
+                                    }
+                                    PromotedSlotKind::ArcPtr { tag, .. } => {
+                                        if in_loop {
+                                            let dummy = alloc_void_local(func, "sroa_rel");
+                                            new_stmts.push(MirStmt::Assign(
+                                                dummy,
+                                                MirRValue::RuntimeCall {
+                                                    func: "talqor_arc_release".to_string(),
+                                                    args: vec![
+                                                        MirOperand::ConstInt(*tag),
+                                                        MirOperand::Local(sl),
+                                                    ],
+                                                    arg_types: vec![TyKind::Int64, TyKind::Int64],
+                                                    ret_ty: TyKind::Void,
+                                                },
+                                            ));
+                                        }
+                                        new_stmts.push(MirStmt::Assign(
+                                            sl,
+                                            MirRValue::Use(MirOperand::ConstInt(0)),
+                                        ));
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        let MirStmt::Assign(dst, rv) = stmt;
+                        if !rvalue_uses_local(&rv, root) {
+                            new_stmts.push(MirStmt::Assign(dst, rv));
+                            continue;
+                        }
+                        rewrite_cross_block_use(
+                            func,
+                            root,
+                            dst,
+                            rv,
+                            &slot_specs,
+                            &slot_locals,
+                            &mut new_stmts,
+                        );
+                    }
+                    func.blocks[b_idx].stmts = new_stmts;
+                }
+
+                func.moved_locals.insert(root);
+                promoted = true;
+                any_changed = true;
+                break 'scan;
+            }
+        }
+        if !promoted {
+            break;
+        }
+    }
+    any_changed
+}
+
+fn alloc_void_local(func: &mut MirFunction, prefix: &str) -> LocalId {
+    let id = func.locals.len() as LocalId;
+    func.locals.push(MirLocal {
+        id,
+        name: format!("__{prefix}_{id}"),
+        ty: TyKind::Void,
+    });
+    id
+}
+
+fn is_only_released_before_redef(func: &MirFunction, hdr_idx: usize, root: LocalId) -> bool {
+    let blk = &func.blocks[hdr_idx];
+    for stmt in &blk.stmts {
+        let MirStmt::Assign(dst, rv) = stmt;
+        if rvalue_uses_local(rv, root) {
+            let is_rel = matches!(
+                rv,
+                MirRValue::RuntimeCall { func: name, args, .. }
+                    if name == "talqor_arc_release"
+                        && matches!(args.as_slice(), [_, MirOperand::Local(l)] if *l == root)
+            );
+            if !is_rel {
+                return false;
+            }
+        }
+        if *dst == root {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_supported_cross_block_use(
+    func: &MirFunction,
+    root: LocalId,
+    rvalue: &MirRValue,
+    dst_ty: &TyKind,
+    slot_specs: &BTreeMap<i64, PromotedSlotKind>,
+) -> bool {
+    match rvalue {
+        MirRValue::BinaryOp(BinaryOp::Eq | BinaryOp::Ne, l, r, TyKind::Bool) => {
+            *dst_ty == TyKind::Bool
+                && ((*l == MirOperand::Local(root) && *r == MirOperand::ConstInt(0))
+                    || (*r == MirOperand::Local(root) && *l == MirOperand::ConstInt(0)))
+        }
+        MirRValue::RuntimeCall { func: name, args, .. } => {
+            if args.first() != Some(&MirOperand::Local(root))
+                || args[1..].iter().any(|a| *a == MirOperand::Local(root))
+            {
+                return false;
+            }
+            match (name.as_str(), args.as_slice()) {
+                ("talqor_intrinsic_mem_store_i64", [_, MirOperand::ConstInt(off), val, _]) => {
+                    matches!(slot_specs.get(off), Some(PromotedSlotKind::ScalarI64))
+                        && (operand_has_ty(func, val, &TyKind::Int64)
+                            || matches!(val, MirOperand::ConstBool(_)))
+                }
+                ("talqor_intrinsic_mem_store_f64", [_, MirOperand::ConstInt(off), val, _]) => {
+                    matches!(slot_specs.get(off), Some(PromotedSlotKind::ScalarF64))
+                        && operand_has_ty(func, val, &TyKind::Float64)
+                }
+                ("talqor_intrinsic_mem_load_i64", [_, MirOperand::ConstInt(off), _]) => {
+                    match slot_specs.get(off) {
+                        Some(PromotedSlotKind::ScalarI64) => {
+                            matches!(dst_ty, TyKind::Int64 | TyKind::Bool)
+                        }
+                        Some(PromotedSlotKind::ArcPtr { ty, .. }) => dst_ty == ty,
+                        _ => false,
+                    }
+                }
+                ("talqor_intrinsic_mem_load_f64", [_, MirOperand::ConstInt(off), _]) => {
+                    matches!(slot_specs.get(off), Some(PromotedSlotKind::ScalarF64))
+                        && *dst_ty == TyKind::Float64
+                }
+                (
+                    "talqor_intrinsic_obj_store_ptr",
+                    [_, MirOperand::ConstInt(off), MirOperand::ConstInt(tag), val, MirOperand::ConstInt(_), _],
+                ) => match slot_specs.get(off) {
+                    Some(PromotedSlotKind::ArcPtr { tag: expected, ty }) if expected == tag => {
+                        *val == MirOperand::ConstInt(0) || operand_ty(func, val).as_ref() == Some(ty)
+                    }
+                    _ => false,
+                },
+                (
+                    "talqor_intrinsic_obj_load_ptr",
+                    [_, MirOperand::ConstInt(off), MirOperand::ConstInt(tag), _],
+                ) => match slot_specs.get(off) {
+                    Some(PromotedSlotKind::ArcPtr { tag: expected, ty }) if expected == tag => {
+                        dst_ty == ty
+                    }
+                    _ => false,
+                },
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn rewrite_cross_block_use(
+    func: &mut MirFunction,
+    root: LocalId,
+    dst: LocalId,
+    rvalue: MirRValue,
+    slot_specs: &BTreeMap<i64, PromotedSlotKind>,
+    slot_locals: &BTreeMap<i64, LocalId>,
+    out: &mut Vec<MirStmt>,
+) {
+    match rvalue {
+        MirRValue::BinaryOp(op @ (BinaryOp::Eq | BinaryOp::Ne), _, _, TyKind::Bool) => {
+            let is_eq = op == BinaryOp::Eq;
+            // A promoted allocation is guaranteed non-null.
+            out.push(MirStmt::Assign(dst, MirRValue::Use(MirOperand::ConstBool(!is_eq))));
+        }
+        MirRValue::RuntimeCall { func: name, args, .. } => match name.as_str() {
+            "talqor_arc_release" => {
+                // Release and zero every promoted ARC slot immediately so drops (and
+                // cycle-collector / `weak` observability after inlined helpers) are not
+                // deferred until outer function return.
+                for (&off, spec) in slot_specs {
+                    if let PromotedSlotKind::ArcPtr { tag, .. } = spec {
+                        let sl = slot_locals[&off];
+                        let dummy = alloc_void_local(func, "sroa_rel");
+                        out.push(MirStmt::Assign(
+                            dummy,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_arc_release".to_string(),
+                                args: vec![MirOperand::ConstInt(*tag), MirOperand::Local(sl)],
+                                arg_types: vec![TyKind::Int64, TyKind::Int64],
+                                ret_ty: TyKind::Void,
+                            },
+                        ));
+                        out.push(MirStmt::Assign(
+                            sl,
+                            MirRValue::Use(MirOperand::ConstInt(0)),
+                        ));
+                    }
+                }
+            }
+            "talqor_intrinsic_mem_store_i64" | "talqor_intrinsic_mem_store_f64" => {
+                let MirOperand::ConstInt(off) = args[1] else {
+                    return;
+                };
+                let sl = slot_locals[&off];
+                let val = args[2].clone();
+                let rv = if matches!(val, MirOperand::ConstBool(b) if b) {
+                    MirRValue::Use(MirOperand::ConstInt(1))
+                } else if matches!(val, MirOperand::ConstBool(false)) {
+                    MirRValue::Use(MirOperand::ConstInt(0))
+                } else {
+                    MirRValue::Use(val)
+                };
+                out.push(MirStmt::Assign(sl, rv));
+            }
+            "talqor_intrinsic_mem_load_i64" | "talqor_intrinsic_mem_load_f64" => {
+                let MirOperand::ConstInt(off) = args[1] else {
+                    return;
+                };
+                let sl = slot_locals[&off];
+                let dst_ty = func.locals[dst as usize].ty.clone();
+                let rv = coerce_sroa_read_rvalue(func, &MirOperand::Local(sl), &dst_ty)
+                    .unwrap_or_else(|| MirRValue::Use(MirOperand::Local(sl)));
+                out.push(MirStmt::Assign(dst, rv));
+            }
+            "talqor_intrinsic_obj_store_ptr" => {
+                let (
+                    MirOperand::ConstInt(off),
+                    MirOperand::ConstInt(tag),
+                    MirOperand::ConstInt(flags),
+                ) = (args[1].clone(), args[2].clone(), args[4].clone())
+                else {
+                    return;
+                };
+                let val = args[3].clone();
+                let sl = slot_locals[&off];
+                let should_retain =
+                    (flags & ARC_STORE_FLAG_RETAIN_NEW) != 0 && val != MirOperand::ConstInt(0);
+                let should_release_old = (flags & ARC_STORE_FLAG_SKIP_RELEASE_OLD) == 0;
+                if should_retain {
+                    let dummy = alloc_void_local(func, "sroa_ret");
+                    out.push(MirStmt::Assign(
+                        dummy,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_arc_retain".to_string(),
+                            args: vec![MirOperand::ConstInt(tag), val.clone()],
+                            arg_types: vec![TyKind::Int64, TyKind::Int64],
+                            ret_ty: TyKind::Void,
+                        },
+                    ));
+                }
+                if should_release_old {
+                    let dummy = alloc_void_local(func, "sroa_rel");
+                    out.push(MirStmt::Assign(
+                        dummy,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_arc_release".to_string(),
+                            args: vec![MirOperand::ConstInt(tag), MirOperand::Local(sl)],
+                            arg_types: vec![TyKind::Int64, TyKind::Int64],
+                            ret_ty: TyKind::Void,
+                        },
+                    ));
+                }
+                out.push(MirStmt::Assign(sl, MirRValue::Use(val)));
+            }
+            "talqor_intrinsic_obj_load_ptr" => {
+                let (MirOperand::ConstInt(off), MirOperand::ConstInt(tag)) =
+                    (args[1].clone(), args[2].clone())
+                else {
+                    return;
+                };
+                let sl = slot_locals[&off];
+                out.push(MirStmt::Assign(dst, MirRValue::Use(MirOperand::Local(sl))));
+                let dummy = alloc_void_local(func, "sroa_ret");
+                out.push(MirStmt::Assign(
+                    dummy,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_arc_retain".to_string(),
+                        args: vec![MirOperand::ConstInt(tag), MirOperand::Local(dst)],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64],
+                        ret_ty: TyKind::Void,
+                    },
+                ));
+            }
+            _ => unreachable!("validated by is_supported_cross_block_use for %{root}"),
+        },
+        _ => unreachable!("validated by is_supported_cross_block_use for %{root}"),
     }
 }
 
@@ -1800,6 +2326,210 @@ print(sum_pair())
         assert_eq!(
             sum_fn.blocks[0].terminator,
             Some(MirTerminator::Return(MirOperand::ConstInt(42)))
+        );
+    }
+
+    #[test]
+    fn cross_block_sroa_promotes_arc_slot_and_folds_null_check() {
+        let mut layouts = BTreeMap::new();
+        let holder_ty = TyKind::Class("Holder".to_string());
+        layouts.insert(
+            "Holder".to_string(),
+            MirTypeLayout {
+                name: "Holder".to_string(),
+                type_id: 1,
+                is_structure: false,
+                header_bytes: 24,
+                num_slots: 2,
+                byte_size: 40,
+                flags: 0,
+                slot_tags: vec![crate::runtime::TAG_INT, crate::runtime::TAG_STRING],
+                fields: vec![
+                    crate::mir::MirFieldLayout {
+                        name: "x".to_string(),
+                        ty: TyKind::Int64,
+                        field_idx: 0,
+                        slot_offset: 0,
+                        num_slots: 1,
+                        byte_offset: 24,
+                        storage: MirFieldStorageKind::ScalarI64,
+                    },
+                    crate::mir::MirFieldLayout {
+                        name: "s".to_string(),
+                        ty: TyKind::String,
+                        field_idx: 1,
+                        slot_offset: 1,
+                        num_slots: 1,
+                        byte_offset: 32,
+                        storage: MirFieldStorageKind::ArcPtr {
+                            tag: crate::runtime::TAG_STRING,
+                        },
+                    },
+                ],
+            },
+        );
+        let make_mod = || MirModule {
+            functions: vec![MirFunction {
+                name: "cross".to_string(),
+                sig: MirFuncSig {
+                    params: vec![TyKind::Bool, TyKind::String],
+                    return_ty: TyKind::Int64,
+                },
+                locals: vec![
+                    MirLocal { id: 0, name: "cond".into(), ty: TyKind::Bool },
+                    MirLocal { id: 1, name: "s".into(), ty: TyKind::String },
+                    MirLocal { id: 2, name: "h".into(), ty: holder_ty.clone() },
+                    MirLocal { id: 3, name: "nonnull".into(), ty: TyKind::Bool },
+                    MirLocal { id: 4, name: "out".into(), ty: TyKind::Int64 },
+                    MirLocal { id: 5, name: "tmp".into(), ty: TyKind::Void },
+                ],
+                blocks: vec![
+                    MirBlock {
+                        id: 0,
+                        stmts: vec![
+                            MirStmt::Assign(
+                                2,
+                                MirRValue::RuntimeCall {
+                                    func: "talqor_intrinsic_obj_alloc_fixed".into(),
+                                    args: vec![MirOperand::ConstInt(1), MirOperand::ConstInt(40)],
+                                    arg_types: vec![TyKind::Int64; 2],
+                                    ret_ty: TyKind::Int64,
+                                },
+                            ),
+                            MirStmt::Assign(
+                                3,
+                                MirRValue::BinaryOp(
+                                    BinaryOp::Ne,
+                                    MirOperand::Local(2),
+                                    MirOperand::ConstInt(0),
+                                    TyKind::Bool,
+                                ),
+                            ),
+                            MirStmt::Assign(
+                                5,
+                                MirRValue::RuntimeCall {
+                                    func: "talqor_intrinsic_obj_store_ptr".into(),
+                                    args: vec![
+                                        MirOperand::Local(2),
+                                        MirOperand::ConstInt(32),
+                                        MirOperand::ConstInt(crate::runtime::TAG_STRING),
+                                        MirOperand::Local(1),
+                                        MirOperand::ConstInt(1),
+                                        MirOperand::ConstInt(0),
+                                    ],
+                                    arg_types: vec![TyKind::Int64; 6],
+                                    ret_ty: TyKind::Void,
+                                },
+                            ),
+                        ],
+                        terminator: Some(MirTerminator::Branch {
+                            cond: MirOperand::Local(0),
+                            then_block: 1,
+                            else_block: 2,
+                        }),
+                    },
+                    MirBlock {
+                        id: 1,
+                        stmts: vec![MirStmt::Assign(
+                            5,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_intrinsic_mem_store_i64".into(),
+                                args: vec![
+                                    MirOperand::Local(2),
+                                    MirOperand::ConstInt(24),
+                                    MirOperand::ConstInt(7),
+                                    MirOperand::ConstInt(0),
+                                ],
+                                arg_types: vec![TyKind::Int64; 4],
+                                ret_ty: TyKind::Void,
+                            },
+                        )],
+                        terminator: Some(MirTerminator::Goto(2)),
+                    },
+                    MirBlock {
+                        id: 2,
+                        stmts: vec![
+                            MirStmt::Assign(
+                                4,
+                                MirRValue::RuntimeCall {
+                                    func: "talqor_intrinsic_mem_load_i64".into(),
+                                    args: vec![
+                                        MirOperand::Local(2),
+                                        MirOperand::ConstInt(24),
+                                        MirOperand::ConstInt(0),
+                                    ],
+                                    arg_types: vec![TyKind::Int64; 3],
+                                    ret_ty: TyKind::Int64,
+                                },
+                            ),
+                            MirStmt::Assign(
+                                5,
+                                MirRValue::RuntimeCall {
+                                    func: "talqor_arc_release".into(),
+                                    args: vec![
+                                        MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
+                                        MirOperand::Local(2),
+                                    ],
+                                    arg_types: vec![TyKind::Int64; 2],
+                                    ret_ty: TyKind::Void,
+                                },
+                            ),
+                        ],
+                        terminator: Some(MirTerminator::Return(MirOperand::Local(4))),
+                    },
+                ],
+                is_closure_body: false,
+                is_async_resume: false,
+                moved_locals: HashSet::new(),
+            }],
+            externs: vec![],
+            type_layouts: layouts.clone(),
+        };
+
+        // Disabled under `--no-ownership-opt`.
+        let mut off = make_mod();
+        let mut off_ctx = PassContext::new(OptLevel::O2).with_ownership_opt(false);
+        assert!(!ScalarReplacementPass.run(&mut off, &mut off_ctx).changed);
+
+        // Enabled under default O2.
+        let mut on = make_mod();
+        let mut on_ctx = PassContext::new(OptLevel::O2);
+        assert!(ScalarReplacementPass.run(&mut on, &mut on_ctx).changed);
+        crate::mir::opt::verify_module(&on).expect("valid MIR");
+        let f = &on.functions[0];
+        assert!(f.moved_locals.contains(&2));
+        assert!(f.blocks[0].stmts.contains(&MirStmt::Assign(
+            3,
+            MirRValue::Use(MirOperand::ConstBool(true))
+        )));
+        let arc_slot = f
+            .locals
+            .iter()
+            .find(|l| l.name.starts_with("__sroa_2_o32_"))
+            .expect("promoted ARC slot local");
+        assert!(!f.moved_locals.contains(&arc_slot.id));
+        let b2 = &f.blocks[2].stmts;
+        let rel_pos = b2
+            .iter()
+            .position(|s| {
+                matches!(
+                    s,
+                    MirStmt::Assign(_, MirRValue::RuntimeCall { func, args, .. })
+                        if func == "talqor_arc_release"
+                            && matches!(
+                                args.as_slice(),
+                                [MirOperand::ConstInt(tag), MirOperand::Local(id)]
+                                    if *tag == crate::runtime::TAG_STRING && *id == arc_slot.id
+                            )
+                )
+            })
+            .expect("explicit root release must release promoted ARC slot immediately");
+        assert_eq!(
+            b2.get(rel_pos + 1),
+            Some(&MirStmt::Assign(
+                arc_slot.id,
+                MirRValue::Use(MirOperand::ConstInt(0))
+            ))
         );
     }
 }

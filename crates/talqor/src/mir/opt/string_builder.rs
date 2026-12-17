@@ -2832,7 +2832,7 @@ print(driver("Mandelbrot", []));
             let mut mir = source_to_mir(src);
             let mut opts = crate::mir::opt::OptimizeOptions::new(OptLevel::O2);
             opts.enable_inlining = enable_inlining;
-            crate::mir::opt::optimize_module(&mut mir, opts)
+            let report = crate::mir::opt::optimize_module(&mut mir, opts)
                 .expect("O2 optimization and Mid/LowMIR verification should succeed");
 
             let name_bytes = b"Mandelbrot";
@@ -2863,6 +2863,27 @@ print(driver("Mandelbrot", []));
                 terminator: Some(MirTerminator::ReturnVoid),
             }];
             crate::mir::opt::verify_module(&mir).expect("JIT harness MIR should verify");
+
+            // Honor T1 `Move`/`MoveUnique` ABI when replacing `main.blocks` post-optimization.
+            if let Some(abi) = report.call_abis.get("driver") {
+                for (idx, (tag, ptr)) in [
+                    (crate::runtime::TAG_STRING, name_ptr),
+                    (crate::runtime::TAG_LIST, sink_list),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if matches!(
+                        abi.param_ownership.get(idx),
+                        Some(
+                            crate::mir::low::ParamOwnership::Move
+                                | crate::mir::low::ParamOwnership::MoveUnique
+                        )
+                    ) {
+                        crate::runtime::talqor_arc_retain(tag, ptr);
+                    }
+                }
+            }
 
             let mut jit = crate::codegen::JitCompiler::new().expect("JIT init");
             jit.compile_and_run(&mir).expect("JIT execution failed");
@@ -2965,7 +2986,8 @@ print(verify_all([]));
         let mut mir = source_to_mir(src);
         let mut opts = crate::mir::opt::OptimizeOptions::new(OptLevel::O2);
         opts.enable_inlining = false;
-        crate::mir::opt::optimize_module(&mut mir, opts).expect("O2 optimization should succeed");
+        let report = crate::mir::opt::optimize_module(&mut mir, opts)
+            .expect("O2 optimization should succeed");
 
         let sink_list = crate::runtime::talqor_list_new();
         let main = mir
@@ -2987,6 +3009,19 @@ print(verify_all([]));
             )],
             terminator: Some(MirTerminator::ReturnVoid),
         }];
+
+        // Honor T1 `Move`/`MoveUnique` ABI when replacing `main.blocks` post-optimization.
+        if let Some(abi) = report.call_abis.get("verify_all") {
+            if matches!(
+                abi.param_ownership.first(),
+                Some(
+                    crate::mir::low::ParamOwnership::Move
+                        | crate::mir::low::ParamOwnership::MoveUnique
+                )
+            ) {
+                crate::runtime::talqor_arc_retain(crate::runtime::TAG_LIST, sink_list);
+            }
+        }
 
         let mut jit = crate::codegen::JitCompiler::new().expect("JIT init");
         jit.compile_and_run(&mir).expect("JIT execution failed");

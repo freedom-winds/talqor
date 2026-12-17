@@ -51,6 +51,14 @@ const TALQOR_VECTOR_DATA_PTR_OFFSET: i32 = 16;
 const TALQOR_VECTOR_ELEMENT_BYTES: i64 = 8;
 const TALQOR_LIST_I64_ELEMENT_BYTES: i64 = 8;
 
+/// Borrowed module-level optimizer metadata handed from `mir::opt` to backends
+/// (keeping `CodegenRuntimeConfig` `Copy` and avoiding `MirModule` struct churn).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CodegenModuleMetadata<'a> {
+    pub call_abis: Option<&'a crate::mir::low::ModuleCallAbiMap>,
+    pub sscc_compile_stats: crate::mir::low::SsccCompileStats,
+}
+
 // ---------------------------------------------------------------------------
 // Generic Cranelift Compiler (shared between JIT and AOT)
 // ---------------------------------------------------------------------------
@@ -62,6 +70,9 @@ struct CraneliftCompiler<M: Module> {
     is_jit: bool,
     /// Runtime & Layer 1 codegen configuration (ablation toggles + `--runtime-counters-json`).
     codegen_cfg: crate::CodegenRuntimeConfig,
+    /// Compile-time SSCC witness elision statistics recorded at `__talqor_main` entry
+    /// when `--runtime-counters-json` is active (`!inline_arc_fast_paths`).
+    sscc_compile_stats: crate::mir::low::SsccCompileStats,
     /// Maps Talqor function name -> compiled FuncId
     compiled_funcs: HashMap<String, FuncId>,
     /// Maps runtime function name -> FuncId
@@ -80,6 +91,7 @@ impl<M: Module> CraneliftCompiler<M> {
             module,
             is_jit,
             codegen_cfg,
+            sscc_compile_stats: crate::mir::low::SsccCompileStats::ZERO,
             compiled_funcs: HashMap::new(),
             runtime_funcs: HashMap::new(),
             type_meta: HashMap::new(),
@@ -87,7 +99,12 @@ impl<M: Module> CraneliftCompiler<M> {
     }
 
     /// Compile all functions in the MIR module.
-    fn compile_module(&mut self, mir: &MirModule) -> Result<(), String> {
+    fn compile_module_with_metadata(
+        &mut self,
+        mir: &MirModule,
+        metadata: CodegenModuleMetadata<'_>,
+    ) -> Result<(), String> {
+        self.sscc_compile_stats = metadata.sscc_compile_stats;
         let prepared = crate::mir::low::prepare_module_for_codegen(mir);
         report_low_codegen_selection(&prepared);
         let mir = &prepared.module;
@@ -838,13 +855,8 @@ impl<M: Module> CraneliftCompiler<M> {
             }
         }
 
-        if !cl_blocks.is_empty() {
-            builder.ins().jump(cl_blocks[0], &[]);
-        } else {
-            builder.ins().return_(&[]);
-        }
-
-        // Import function references (both user and runtime)
+        // Import function references (both user and runtime) before prologue exits
+        // so `__talqor_main` can emit compile-time SSCC stats right after counters are enabled.
         let mut func_refs: HashMap<String, FuncRef> = HashMap::new();
         for (name, &fid) in &self.compiled_funcs {
             let func_ref = self.module.declare_func_in_func(fid, builder.func);
@@ -853,6 +865,30 @@ impl<M: Module> CraneliftCompiler<M> {
         for (name, &fid) in &self.runtime_funcs {
             let func_ref = self.module.declare_func_in_func(fid, builder.func);
             func_refs.insert(name.clone(), func_ref);
+        }
+
+        if func.name == "__talqor_main"
+            && !self.codegen_cfg.inline_arc_fast_paths
+            && self.sscc_compile_stats.total() > 0
+        {
+            if let Some(&stats_ref) = func_refs.get("talqor_rt_record_sscc_compile_stats") {
+                let s = self.sscc_compile_stats;
+                let clamp = |v: u64| v.min(i64::MAX as u64) as i64;
+                let args = [
+                    builder.ins().iconst(I64, clamp(s.emitted)),
+                    builder.ins().iconst(I64, clamp(s.eliminated_diffscc)),
+                    builder.ins().iconst(I64, clamp(s.eliminated_fresh)),
+                    builder.ins().iconst(I64, clamp(s.eliminated_unique)),
+                    builder.ins().iconst(I64, clamp(s.eliminated_leaf)),
+                ];
+                builder.ins().call(stats_ref, &args);
+            }
+        }
+
+        if !cl_blocks.is_empty() {
+            builder.ins().jump(cl_blocks[0], &[]);
+        } else {
+            builder.ins().return_(&[]);
         }
 
         // Import static read-only TalqorTypeMeta data references
@@ -1058,7 +1094,15 @@ impl JitCompiler {
     }
 
     pub fn compile_and_run(&mut self, mir: &MirModule) -> Result<(), String> {
-        self.inner.compile_module(mir)?;
+        self.compile_and_run_with_metadata(mir, CodegenModuleMetadata::default())
+    }
+
+    pub fn compile_and_run_with_metadata(
+        &mut self,
+        mir: &MirModule,
+        metadata: CodegenModuleMetadata<'_>,
+    ) -> Result<(), String> {
+        self.inner.compile_module_with_metadata(mir, metadata)?;
 
         self.inner
             .module
@@ -2329,9 +2373,18 @@ impl AotCompiler {
         })
     }
 
-    pub fn compile_to_object(mut self, mir: &MirModule, output_path: &Path) -> Result<(), String> {
+    pub fn compile_to_object(self, mir: &MirModule, output_path: &Path) -> Result<(), String> {
+        self.compile_to_object_with_metadata(mir, output_path, CodegenModuleMetadata::default())
+    }
+
+    pub fn compile_to_object_with_metadata(
+        mut self,
+        mir: &MirModule,
+        output_path: &Path,
+        metadata: CodegenModuleMetadata<'_>,
+    ) -> Result<(), String> {
         // Compile all MIR functions
-        self.inner.compile_module(mir)?;
+        self.inner.compile_module_with_metadata(mir, metadata)?;
 
         // Produce the object file
         // __talqor_main is exported with Export linkage so the linker wrapper can call it
@@ -3544,13 +3597,17 @@ fn try_emit_runtime_intrinsic_fast_path(
             if !is_inline_direct_slot_base_access(func, args, arg_types, ret_ty) {
                 return None;
             }
-            let [base_op, MirOperand::ConstInt(offset), MirOperand::ConstInt(tag), new_val_op, MirOperand::ConstInt(retain_new), MirOperand::ConstInt(check_null)] =
+            let [base_op, MirOperand::ConstInt(offset), MirOperand::ConstInt(tag), new_val_op, MirOperand::ConstInt(store_flags), MirOperand::ConstInt(check_null)] =
                 args
             else {
                 return None;
             };
-            let should_retain_new =
-                *retain_new != 0 && !matches!(new_val_op, MirOperand::ConstInt(0));
+            let is_const_zero = matches!(new_val_op, MirOperand::ConstInt(0));
+            let retain_bit = (*store_flags & runtime::ARC_STORE_FLAG_RETAIN_NEW) != 0;
+            let should_retain_new = retain_bit && !is_const_zero;
+            let should_release_old =
+                (*store_flags & runtime::ARC_STORE_FLAG_SKIP_RELEASE_OLD) == 0;
+            let needs_null_drop = !retain_bit && !is_const_zero;
             if let MirOperand::Local(base_id) = base_op {
                 if let Some(slot_id) = stack_analysis.direct_slot_of(*base_id) {
                     if let Some(&(ss, slot_bytes)) = stack_slots.get(&slot_id) {
@@ -3564,16 +3621,19 @@ fn try_emit_runtime_intrinsic_fast_path(
                                 codegen_cfg,
                             );
                         }
-                        let old_val = emit_clif_stack_load(builder, I64, ss, slot_bytes, *offset);
+                        let old_val = should_release_old
+                            .then(|| emit_clif_stack_load(builder, I64, ss, slot_bytes, *offset));
                         emit_clif_stack_store(builder, new_val, I64, ss, slot_bytes, *offset);
-                        emit_clif_release_if_nonnull(
-                            builder,
-                            func_refs,
-                            *tag,
-                            old_val,
-                            is_jit,
-                            codegen_cfg,
-                        );
+                        if let Some(old_val) = old_val {
+                            emit_clif_release_if_nonnull(
+                                builder,
+                                func_refs,
+                                *tag,
+                                old_val,
+                                is_jit,
+                                codegen_cfg,
+                            );
+                        }
                         return Some(builder.ins().iconst(I64, 0));
                     }
                 }
@@ -3585,16 +3645,19 @@ fn try_emit_runtime_intrinsic_fast_path(
                     if should_retain_new {
                         emit_clif_retain_if_nonnull(builder, func_refs, *tag, new_val, codegen_cfg);
                     }
-                    let old_val = emit_clif_ptr_load(builder, I64, base_val, *offset);
+                    let old_val = should_release_old
+                        .then(|| emit_clif_ptr_load(builder, I64, base_val, *offset));
                     emit_clif_ptr_store(builder, new_val, base_val, *offset);
-                    emit_clif_release_if_nonnull(
-                        builder,
-                        func_refs,
-                        *tag,
-                        old_val,
-                        is_jit,
-                        codegen_cfg,
-                    );
+                    if let Some(old_val) = old_val {
+                        emit_clif_release_if_nonnull(
+                            builder,
+                            func_refs,
+                            *tag,
+                            old_val,
+                            is_jit,
+                            codegen_cfg,
+                        );
+                    }
                     Some(builder.ins().iconst(I64, 0))
                 }
                 1 => {
@@ -3602,16 +3665,19 @@ fn try_emit_runtime_intrinsic_fast_path(
                     if should_retain_new {
                         emit_clif_retain_if_nonnull(builder, func_refs, *tag, new_val, codegen_cfg);
                     }
-                    let old_val = emit_clif_ptr_load(builder, I64, base_val, *offset);
+                    let old_val = should_release_old
+                        .then(|| emit_clif_ptr_load(builder, I64, base_val, *offset));
                     emit_clif_ptr_store(builder, new_val, base_val, *offset);
-                    emit_clif_release_if_nonnull(
-                        builder,
-                        func_refs,
-                        *tag,
-                        old_val,
-                        is_jit,
-                        codegen_cfg,
-                    );
+                    if let Some(old_val) = old_val {
+                        emit_clif_release_if_nonnull(
+                            builder,
+                            func_refs,
+                            *tag,
+                            old_val,
+                            is_jit,
+                            codegen_cfg,
+                        );
+                    }
                     Some(builder.ins().iconst(I64, 0))
                 }
                 _ => {
@@ -3625,6 +3691,16 @@ fn try_emit_runtime_intrinsic_fast_path(
                         .brif(is_null, null_block, &[], store_block, &[]);
 
                     builder.switch_to_block(null_block);
+                    if needs_null_drop {
+                        emit_clif_release_if_nonnull(
+                            builder,
+                            func_refs,
+                            *tag,
+                            new_val,
+                            is_jit,
+                            codegen_cfg,
+                        );
+                    }
                     let err_ref = func_refs["talqor_null_obj_error"];
                     builder.ins().call(err_ref, &[]);
                     builder.ins().jump(done_block, &[]);
@@ -3633,16 +3709,19 @@ fn try_emit_runtime_intrinsic_fast_path(
                     if should_retain_new {
                         emit_clif_retain_if_nonnull(builder, func_refs, *tag, new_val, codegen_cfg);
                     }
-                    let old_val = emit_clif_ptr_load(builder, I64, base_val, *offset);
+                    let old_val = should_release_old
+                        .then(|| emit_clif_ptr_load(builder, I64, base_val, *offset));
                     emit_clif_ptr_store(builder, new_val, base_val, *offset);
-                    emit_clif_release_if_nonnull(
-                        builder,
-                        func_refs,
-                        *tag,
-                        old_val,
-                        is_jit,
-                        codegen_cfg,
-                    );
+                    if let Some(old_val) = old_val {
+                        emit_clif_release_if_nonnull(
+                            builder,
+                            func_refs,
+                            *tag,
+                            old_val,
+                            is_jit,
+                            codegen_cfg,
+                        );
+                    }
                     builder.ins().jump(done_block, &[]);
 
                     builder.switch_to_block(done_block);
@@ -4084,23 +4163,28 @@ fn emit_clif_typed_list_store_ptr(
     tag: i64,
     new_val: Value,
     is_const_zero: bool,
-    retain_new: i64,
+    store_flags: i64,
     check_mode: i64,
     func_refs: &HashMap<String, FuncRef>,
     is_jit: bool,
     codegen_cfg: crate::CodegenRuntimeConfig,
 ) -> Value {
-    let should_retain_new = retain_new != 0 && !is_const_zero;
-    let needs_oob_drop = retain_new == 0 && !is_const_zero;
+    let retain_bit = (store_flags & runtime::ARC_STORE_FLAG_RETAIN_NEW) != 0;
+    let should_retain_new = retain_bit && !is_const_zero;
+    let should_release_old = (store_flags & runtime::ARC_STORE_FLAG_SKIP_RELEASE_OLD) == 0;
+    let needs_oob_drop = !retain_bit && !is_const_zero;
     match check_mode {
         0 => {
             if should_retain_new {
                 emit_clif_retain_if_nonnull(builder, func_refs, tag, new_val, codegen_cfg);
             }
             let elem_ptr = emit_clif_typed_list_elem_ptr(builder, list_val, idx_val);
-            let old_val = builder.ins().load(I64, MemFlags::new(), elem_ptr, 0);
+            let old_val =
+                should_release_old.then(|| builder.ins().load(I64, MemFlags::new(), elem_ptr, 0));
             builder.ins().store(MemFlags::new(), new_val, elem_ptr, 0);
-            emit_clif_release_if_nonnull(builder, func_refs, tag, old_val, is_jit, codegen_cfg);
+            if let Some(old_val) = old_val {
+                emit_clif_release_if_nonnull(builder, func_refs, tag, old_val, is_jit, codegen_cfg);
+            }
             builder.ins().iconst(I64, 0)
         }
         1 => {
@@ -4116,9 +4200,12 @@ fn emit_clif_typed_list_store_ptr(
                 emit_clif_retain_if_nonnull(builder, func_refs, tag, new_val, codegen_cfg);
             }
             let elem_ptr = emit_clif_typed_list_elem_ptr(builder, list_val, norm);
-            let old_val = builder.ins().load(I64, MemFlags::new(), elem_ptr, 0);
+            let old_val =
+                should_release_old.then(|| builder.ins().load(I64, MemFlags::new(), elem_ptr, 0));
             builder.ins().store(MemFlags::new(), new_val, elem_ptr, 0);
-            emit_clif_release_if_nonnull(builder, func_refs, tag, old_val, is_jit, codegen_cfg);
+            if let Some(old_val) = old_val {
+                emit_clif_release_if_nonnull(builder, func_refs, tag, old_val, is_jit, codegen_cfg);
+            }
             builder.ins().jump(done_block, &[]);
 
             if let Some(oob_drop_block) = oob_drop_opt {
@@ -4151,9 +4238,12 @@ fn emit_clif_typed_list_store_ptr(
                 emit_clif_retain_if_nonnull(builder, func_refs, tag, new_val, codegen_cfg);
             }
             let elem_ptr = emit_clif_typed_list_elem_ptr(builder, list_val, norm);
-            let old_val = builder.ins().load(I64, MemFlags::new(), elem_ptr, 0);
+            let old_val =
+                should_release_old.then(|| builder.ins().load(I64, MemFlags::new(), elem_ptr, 0));
             builder.ins().store(MemFlags::new(), new_val, elem_ptr, 0);
-            emit_clif_release_if_nonnull(builder, func_refs, tag, old_val, is_jit, codegen_cfg);
+            if let Some(old_val) = old_val {
+                emit_clif_release_if_nonnull(builder, func_refs, tag, old_val, is_jit, codegen_cfg);
+            }
             builder.ins().jump(done_block, &[]);
 
             if let Some(oob_drop_block) = oob_drop_opt {
@@ -7718,7 +7808,9 @@ fn exercise_all_typed_lists() -> int {
 
         // 1. Cranelift JIT symbol resolution & native compilation
         let mut jit = JitCompiler::new().unwrap();
-        jit.inner.compile_module(&mir).unwrap();
+        jit.inner
+            .compile_module_with_metadata(&mir, CodegenModuleMetadata::default())
+            .unwrap();
         jit.inner.module.finalize_definitions().unwrap();
 
         // 2. Cranelift AOT object emission
@@ -8888,5 +8980,223 @@ class CycleNode {
         runtime::talqor_arc_release(runtime::TAG_LIST, scalar_list);
         runtime::talqor_arc_release(runtime::TAG_LIST, dyn_list);
         runtime::talqor_arc_release(runtime::TAG_OBJECT, holder);
+    }
+
+    #[test]
+    fn cranelift_arc_store_flags_bitmask_null_drop_and_sscc_compile_stats() {
+        let obj_store_fn = MirFunction {
+            name: "obj_store_flags2".into(),
+            sig: MirFuncSig {
+                params: vec![TyKind::Int64, TyKind::Int64],
+                return_ty: TyKind::Int64,
+            },
+            locals: vec![
+                MirLocal {
+                    id: 0,
+                    name: "base".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 1,
+                    name: "new_val".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 2,
+                    name: "tmp".into(),
+                    ty: TyKind::Void,
+                },
+            ],
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![MirStmt::Assign(
+                    2,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_intrinsic_obj_store_ptr".into(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(24),
+                            MirOperand::ConstInt(runtime::TAG_OBJECT),
+                            MirOperand::Local(1),
+                            MirOperand::ConstInt(runtime::ARC_STORE_FLAG_SKIP_RELEASE_OLD),
+                            MirOperand::ConstInt(2),
+                        ],
+                        arg_types: vec![TyKind::Int64; 6],
+                        ret_ty: TyKind::Void,
+                    },
+                )],
+                terminator: Some(MirTerminator::Return(MirOperand::ConstInt(0))),
+            }],
+            moved_locals: HashSet::new(),
+            is_closure_body: false,
+            is_async_resume: false,
+        };
+
+        let list_store_fn = MirFunction {
+            name: "list_store_flags2".into(),
+            sig: MirFuncSig {
+                params: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                return_ty: TyKind::Int64,
+            },
+            locals: vec![
+                MirLocal {
+                    id: 0,
+                    name: "xs".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 1,
+                    name: "idx".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 2,
+                    name: "new_val".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 3,
+                    name: "tmp".into(),
+                    ty: TyKind::Void,
+                },
+            ],
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![MirStmt::Assign(
+                    3,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_intrinsic_typed_list_store_ptr".into(),
+                        args: vec![
+                            MirOperand::Local(0),
+                            MirOperand::Local(1),
+                            MirOperand::ConstInt(runtime::TAG_OBJECT),
+                            MirOperand::Local(2),
+                            MirOperand::ConstInt(runtime::ARC_STORE_FLAG_SKIP_RELEASE_OLD),
+                            MirOperand::ConstInt(2),
+                        ],
+                        arg_types: vec![TyKind::Int64; 6],
+                        ret_ty: TyKind::Void,
+                    },
+                )],
+                terminator: Some(MirTerminator::Return(MirOperand::ConstInt(0))),
+            }],
+            moved_locals: HashSet::new(),
+            is_closure_body: false,
+            is_async_resume: false,
+        };
+
+        let main_fn = MirFunction {
+            name: "__talqor_main".into(),
+            sig: MirFuncSig {
+                params: vec![],
+                return_ty: TyKind::Void,
+            },
+            locals: vec![],
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![],
+                terminator: Some(MirTerminator::ReturnVoid),
+            }],
+            moved_locals: HashSet::new(),
+            is_closure_body: false,
+            is_async_resume: false,
+        };
+
+        let mir = MirModule {
+            functions: vec![obj_store_fn, list_store_fn, main_fn],
+            externs: vec![],
+            type_layouts: Default::default(),
+        };
+
+        let stats = crate::mir::low::SsccCompileStats {
+            emitted: 3,
+            eliminated_diffscc: 7,
+            eliminated_fresh: 5,
+            eliminated_unique: 2,
+            eliminated_leaf: 11,
+        };
+        let meta = CodegenModuleMetadata {
+            call_abis: None,
+            sscc_compile_stats: stats,
+        };
+
+        let mut jit = JitCompiler::new_with_config(crate::CodegenRuntimeConfig {
+            inline_arc_fast_paths: false,
+            inline_list_release: false,
+            ..crate::CodegenRuntimeConfig::default()
+        })
+        .unwrap();
+
+        let _guard = runtime::runtime_counter_test_lock();
+        runtime::runtime_counters_reset();
+        runtime::runtime_counters_set_enabled(true);
+        jit.compile_and_run_with_metadata(&mir, meta).unwrap();
+
+        let after_main = runtime::runtime_counters_snapshot();
+        assert_eq!(after_main.sscc_barriers_emitted, 3);
+        assert_eq!(after_main.sscc_barriers_eliminated_diffscc, 7);
+        assert_eq!(after_main.sscc_barriers_eliminated_fresh, 5);
+        assert_eq!(after_main.sscc_barriers_eliminated_unique, 2);
+        assert_eq!(after_main.sscc_barriers_eliminated_leaf, 11);
+
+        let obj_store: extern "C" fn(i64, i64) -> i64 = unsafe {
+            let fid = jit.inner.compiled_funcs["obj_store_flags2"];
+            std::mem::transmute(jit.inner.module.get_finalized_function(fid))
+        };
+        let list_store: extern "C" fn(i64, i64, i64) -> i64 = unsafe {
+            let fid = jit.inner.compiled_funcs["list_store_flags2"];
+            std::mem::transmute(jit.inner.module.get_finalized_function(fid))
+        };
+
+        // 1. ObjStorePtr flags=2 (SKIP_RELEASE_OLD + moved new_val): old not released, new not retained.
+        let holder_meta: [i64; 5] = [3301, 1, 0, 0, runtime::TAG_OBJECT];
+        let leaf_meta: [i64; 4] = [3302, 0, runtime::META_NO_ARC_SLOTS, 0];
+        let holder = runtime::talqor_obj_alloc_meta(holder_meta.as_ptr() as i64);
+        let old_obj = runtime::talqor_obj_alloc_meta(leaf_meta.as_ptr() as i64);
+        let new_obj = runtime::talqor_obj_alloc_meta(leaf_meta.as_ptr() as i64);
+        unsafe {
+            *((holder as *mut u8).add(24) as *mut i64) = old_obj;
+        }
+        assert_eq!(obj_store(holder, new_obj), 0);
+        unsafe {
+            assert_eq!((*(old_obj as *const runtime::TalqorObjectHeader)).ref_count, 1);
+            assert_eq!((*(new_obj as *const runtime::TalqorObjectHeader)).ref_count, 1);
+            assert_eq!(*((holder as *const u8).add(24) as *const i64), new_obj);
+        }
+
+        // 2. ObjStorePtr flags=2 on null base (check_null=2): moved new_val MUST be released!
+        // Snapshot counters BEFORE `talqor_clear_exception()`, which also releases the exception
+        // message string (`TAG_STRING`) and would otherwise add +1 to `arc_deallocations`.
+        let moved_null_obj = runtime::talqor_obj_alloc_meta(leaf_meta.as_ptr() as i64);
+        let before_null = runtime::runtime_counters_snapshot();
+        assert_eq!(obj_store(0, moved_null_obj), 0);
+        assert_eq!(runtime::talqor_has_exception(), 1);
+        let after_null = runtime::runtime_counters_snapshot();
+        assert_eq!(after_null.arc_deallocations - before_null.arc_deallocations, 1);
+        runtime::talqor_clear_exception();
+
+        // 3. TypedListStorePtr flags=2: in-bounds skips old release + new retain; OOB drops moved new_val.
+        let xs = runtime::talqor_typed_list_with_capacity(runtime::TAG_OBJECT, 2);
+        let list_old = runtime::talqor_obj_alloc_meta(leaf_meta.as_ptr() as i64);
+        let list_new = runtime::talqor_obj_alloc_meta(leaf_meta.as_ptr() as i64);
+        runtime::talqor_typed_list_push_ptr(xs, runtime::TAG_OBJECT, list_old, 0);
+        assert_eq!(list_store(xs, 0, list_new), 0);
+        unsafe {
+            assert_eq!((*(list_old as *const runtime::TalqorObjectHeader)).ref_count, 1);
+            assert_eq!((*(list_new as *const runtime::TalqorObjectHeader)).ref_count, 1);
+        }
+        let oob_moved = runtime::talqor_obj_alloc_meta(leaf_meta.as_ptr() as i64);
+        let before_oob = runtime::runtime_counters_snapshot();
+        assert_eq!(list_store(xs, 99, oob_moved), 0);
+        let after_oob = runtime::runtime_counters_snapshot();
+        assert_eq!(after_oob.arc_deallocations - before_oob.arc_deallocations, 1);
+
+        runtime::runtime_counters_set_enabled(false);
+        drop(_guard);
+
+        runtime::talqor_arc_release(runtime::TAG_OBJECT, old_obj);
+        runtime::talqor_arc_release(runtime::TAG_OBJECT, list_old);
+        runtime::talqor_arc_release(runtime::TAG_OBJECT, holder);
+        runtime::talqor_arc_release(runtime::TAG_LIST, xs);
     }
 }

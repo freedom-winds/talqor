@@ -1,8 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::hir::TyKind;
-use crate::mir::{LocalId, MirFunction, MirOperand, MirRValue, MirStmt, MirTerminator};
+use crate::mir::{
+    LocalId, MirFunction, MirOperand, MirRValue, MirStmt, MirTerminator, MirTypeLayout,
+};
 
+use super::call_summary::{ArgSet, CallSummary, ReturnAlias};
 use super::effect::{classify_runtime_call, RuntimeEffect};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -134,12 +137,27 @@ impl EscapeAnalysis {
 }
 
 pub fn analyze_escape_v2(func: &MirFunction) -> EscapeAnalysis {
+    analyze_escape_v2_with_context(func, None, None)
+}
+
+/// Escape analysis consulting optional interprocedural `CallSummary` facts and
+/// `type_layouts` (skipping headerless value `struct`s and tracking `TyKind::Any`
+/// locals explicitly per ADR 0014 §1.2).
+pub fn analyze_escape_v2_with_context(
+    func: &MirFunction,
+    type_layouts: Option<&BTreeMap<String, MirTypeLayout>>,
+    call_summaries: Option<&BTreeMap<String, CallSummary>>,
+) -> EscapeAnalysis {
     let mut analysis = EscapeAnalysis::default();
-    if !func.locals.iter().any(|local| local.ty.is_pointer()) {
+    if !func
+        .locals
+        .iter()
+        .any(|local| is_tracked_escape_ty(&local.ty, type_layouts))
+    {
         return analysis;
     }
 
-    collect_pointer_aliases(func, &mut analysis);
+    collect_pointer_aliases(func, type_layouts, call_summaries, &mut analysis);
     if analysis.pointer_locals.is_empty() {
         return analysis;
     }
@@ -147,7 +165,7 @@ pub fn analyze_escape_v2(func: &MirFunction) -> EscapeAnalysis {
     for block in &func.blocks {
         for stmt in &block.stmts {
             let MirStmt::Assign(_, rvalue) = stmt;
-            note_rvalue_escapes(rvalue, &mut analysis);
+            note_rvalue_escapes(rvalue, call_summaries, &mut analysis);
         }
         if let Some(term) = &block.terminator {
             note_terminator_escapes(term, &mut analysis);
@@ -156,6 +174,24 @@ pub fn analyze_escape_v2(func: &MirFunction) -> EscapeAnalysis {
 
     finalize_escape_analysis(&mut analysis);
     analysis
+}
+
+fn is_tracked_escape_ty(
+    ty: &TyKind,
+    type_layouts: Option<&BTreeMap<String, MirTypeLayout>>,
+) -> bool {
+    if *ty == TyKind::Any {
+        return true;
+    }
+    if !ty.is_pointer() {
+        return false;
+    }
+    if let (Some(layouts), TyKind::Class(name)) = (type_layouts, ty) {
+        if layouts.get(name).is_some_and(|layout| layout.is_structure) {
+            return false;
+        }
+    }
+    true
 }
 
 fn find_alias_root(parents: &mut BTreeMap<LocalId, LocalId>, local: LocalId) -> LocalId {
@@ -178,7 +214,12 @@ fn union_alias_locals(parents: &mut BTreeMap<LocalId, LocalId>, a: LocalId, b: L
     }
 }
 
-fn collect_pointer_aliases(func: &MirFunction, analysis: &mut EscapeAnalysis) {
+fn collect_pointer_aliases(
+    func: &MirFunction,
+    type_layouts: Option<&BTreeMap<String, MirTypeLayout>>,
+    call_summaries: Option<&BTreeMap<String, CallSummary>>,
+    analysis: &mut EscapeAnalysis,
+) {
     let mut parents = BTreeMap::<LocalId, LocalId>::new();
     for local in &func.locals {
         parents.insert(local.id, local.id);
@@ -186,10 +227,37 @@ fn collect_pointer_aliases(func: &MirFunction, analysis: &mut EscapeAnalysis) {
     for block in &func.blocks {
         for stmt in &block.stmts {
             let MirStmt::Assign(dst, rvalue) = stmt;
-            let MirRValue::Use(MirOperand::Local(src)) = rvalue else {
-                continue;
-            };
-            union_alias_locals(&mut parents, *dst, *src);
+            match rvalue {
+                MirRValue::Use(MirOperand::Local(src)) => {
+                    union_alias_locals(&mut parents, *dst, *src);
+                }
+                MirRValue::Call { func: callee, args, .. } => {
+                    if let Some(summary) = call_summaries.and_then(|map| map.get(callee)) {
+                        match summary.returns_alias_of {
+                            ReturnAlias::Known(Some(idx)) => {
+                                if let Some(MirOperand::Local(src)) = args.get(idx) {
+                                    if matches!(local_ty(func, *dst), Some(ty) if is_tracked_escape_ty(ty, type_layouts)) {
+                                        union_alias_locals(&mut parents, *dst, *src);
+                                    }
+                                }
+                            }
+                            ReturnAlias::Unknown => {
+                                if matches!(local_ty(func, *dst), Some(ty) if is_tracked_escape_ty(ty, type_layouts)) {
+                                    for arg in args {
+                                        if let MirOperand::Local(src) = arg {
+                                            if matches!(local_ty(func, *src), Some(ty) if is_tracked_escape_ty(ty, type_layouts)) {
+                                                union_alias_locals(&mut parents, *dst, *src);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            ReturnAlias::Known(None) => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
@@ -203,7 +271,7 @@ fn collect_pointer_aliases(func: &MirFunction, analysis: &mut EscapeAnalysis) {
     for (root, members) in components {
         let has_pointer = members
             .iter()
-            .any(|id| matches!(local_ty(func, *id), Some(ty) if ty.is_pointer()));
+            .any(|id| matches!(local_ty(func, *id), Some(ty) if is_tracked_escape_ty(ty, type_layouts)));
         if !has_pointer {
             continue;
         }
@@ -217,10 +285,29 @@ fn collect_pointer_aliases(func: &MirFunction, analysis: &mut EscapeAnalysis) {
     }
 }
 
-fn note_rvalue_escapes(rvalue: &MirRValue, analysis: &mut EscapeAnalysis) {
+fn note_rvalue_escapes(
+    rvalue: &MirRValue,
+    call_summaries: Option<&BTreeMap<String, CallSummary>>,
+    analysis: &mut EscapeAnalysis,
+) {
     match rvalue {
-        MirRValue::Call { args, .. } => {
-            mark_pointer_operands(args, analysis, EscapeReason::UnknownCallArg);
+        MirRValue::Call { func, args, .. } => {
+            if let Some(summary) = call_summaries.and_then(|map| map.get(func)) {
+                match &summary.escapes_args {
+                    ArgSet::Known(indices) => {
+                        for &idx in indices {
+                            if let Some(arg) = args.get(idx) {
+                                mark_pointer_operand(arg, analysis, EscapeReason::UnknownCallArg);
+                            }
+                        }
+                    }
+                    ArgSet::Unknown => {
+                        mark_pointer_operands(args, analysis, EscapeReason::UnknownCallArg);
+                    }
+                }
+            } else {
+                mark_pointer_operands(args, analysis, EscapeReason::UnknownCallArg);
+            }
         }
         MirRValue::ClosureCall { closure, args, .. } => {
             mark_pointer_operand(closure, analysis, EscapeReason::CapturedClosure);
@@ -246,10 +333,19 @@ fn note_runtime_call_escapes(callee: &str, args: &[MirOperand], analysis: &mut E
         | "talqor_intrinsic_list_push_reserved"
         | "talqor_list_set"
         | "talqor_list_set_f64"
-        | "talqor_tuple_set"
-        | "talqor_dict_set" => {
+        | "talqor_tuple_set" => {
             if let Some(value) = args.last() {
                 mark_pointer_operand(value, analysis, EscapeReason::StoredToContainer);
+            }
+        }
+        "talqor_dict_set" => {
+            for arg in args.iter().skip(1) {
+                mark_pointer_operand(arg, analysis, EscapeReason::StoredToContainer);
+            }
+        }
+        "talqor_weak_store" => {
+            for arg in args.iter().skip(1) {
+                mark_pointer_operand(arg, analysis, EscapeReason::StoredToContainer);
             }
         }
         "talqor_obj_set" | "talqor_intrinsic_mem_store_i64" | "talqor_obj_store_weak" => {
@@ -1448,5 +1544,120 @@ mod tests {
         assert_eq!(escape.class_for(2), EscapeClass::StoredToObjectField);
         assert!(escape.is_non_escaping(3));
         assert!(escape.is_non_escaping(4));
+    }
+
+    #[test]
+    fn escape_v2_tracks_any_skips_value_structs_and_consults_call_summary() {
+        let mut layouts = BTreeMap::new();
+        layouts.insert(
+            "Point".to_string(),
+            MirTypeLayout {
+                name: "Point".to_string(),
+                type_id: 1,
+                is_structure: true,
+                header_bytes: 0,
+                num_slots: 1,
+                byte_size: 8,
+                flags: crate::runtime::META_IS_STRUCTURE | crate::runtime::META_NO_ARC_SLOTS,
+                slot_tags: vec![crate::runtime::TAG_INT],
+                fields: vec![],
+            },
+        );
+        let mut summaries = BTreeMap::new();
+        summaries.insert(
+            "read_only_helper".to_string(),
+            CallSummary {
+                effects: super::super::call_summary::EffectSummary {
+                    reads: true,
+                    ..Default::default()
+                },
+                returns_fresh: false,
+                returns_alias_of: super::super::call_summary::ReturnAlias::known_none(),
+                escapes_args: ArgSet::empty(),
+            },
+        );
+        let func = function(
+            vec![
+                MirStmt::Assign(
+                    3,
+                    MirRValue::Call {
+                        func: "read_only_helper".to_string(),
+                        args: vec![MirOperand::Local(0)],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+                MirStmt::Assign(
+                    3,
+                    MirRValue::Call {
+                        func: "unknown_sink".to_string(),
+                        args: vec![MirOperand::Local(1)],
+                        ret_ty: TyKind::Int64,
+                    },
+                ),
+            ],
+            MirTerminator::Return(MirOperand::ConstInt(0)),
+            vec![
+                MirLocal {
+                    id: 0,
+                    name: "s".to_string(),
+                    ty: TyKind::String,
+                },
+                MirLocal {
+                    id: 1,
+                    name: "dyn_val".to_string(),
+                    ty: TyKind::Any,
+                },
+                MirLocal {
+                    id: 2,
+                    name: "pt".to_string(),
+                    ty: TyKind::Class("Point".to_string()),
+                },
+                MirLocal {
+                    id: 3,
+                    name: "tmp".to_string(),
+                    ty: TyKind::Int64,
+                },
+            ],
+        );
+        let escape = analyze_escape_v2_with_context(&func, Some(&layouts), Some(&summaries));
+        assert!(escape.is_non_escaping(0));
+        assert!(!escape.is_non_escaping(1));
+        assert!(!escape.pointer_locals.contains(&2));
+
+        // `returns_alias_of: Known(Some(0))` unions `dst` with `arg0` even when `escapes_args` is empty.
+        summaries.insert(
+            "identity_borrowed".to_string(),
+            CallSummary {
+                effects: super::super::call_summary::EffectSummary::default(),
+                returns_fresh: false,
+                returns_alias_of: ReturnAlias::known_parameter(0),
+                escapes_args: ArgSet::empty(),
+            },
+        );
+        let alias_fn = function(
+            vec![MirStmt::Assign(
+                1,
+                MirRValue::Call {
+                    func: "identity_borrowed".to_string(),
+                    args: vec![MirOperand::Local(0)],
+                    ret_ty: TyKind::String,
+                },
+            )],
+            MirTerminator::Return(MirOperand::Local(1)),
+            vec![
+                MirLocal {
+                    id: 0,
+                    name: "src".to_string(),
+                    ty: TyKind::String,
+                },
+                MirLocal {
+                    id: 1,
+                    name: "ret".to_string(),
+                    ty: TyKind::String,
+                },
+            ],
+        );
+        let alias_escape = analyze_escape_v2_with_context(&alias_fn, Some(&layouts), Some(&summaries));
+        assert_eq!(alias_escape.class_for(0), EscapeClass::Returned);
     }
 }

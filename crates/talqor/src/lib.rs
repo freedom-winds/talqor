@@ -388,6 +388,7 @@ impl CompilationReport {
             })
             .collect::<Vec<_>>();
 
+        let sscc = self.optimization.sscc_compile_stats;
         serde_json::json!({
             "opt_level": self.optimization.opt_level.as_str(),
             "mir_build_ms": duration_ms(self.mir_build_time),
@@ -395,6 +396,14 @@ impl CompilationReport {
             "before": module_diagnostics_json(&self.optimization.before_diagnostics),
             "after": module_diagnostics_json(&self.optimization.after_diagnostics),
             "passes": passes,
+            "sscc_compile_stats": {
+                "emitted": sscc.emitted,
+                "eliminated_diffscc": sscc.eliminated_diffscc,
+                "eliminated_fresh": sscc.eliminated_fresh,
+                "eliminated_unique": sscc.eliminated_unique,
+                "eliminated_leaf": sscc.eliminated_leaf,
+                "total": sscc.total(),
+            },
             "low_codegen": self.low_codegen.as_ref().map(|low| serde_json::json!({
                 "lowered_functions": low.lowered_functions,
                 "fallback_functions": low.fallback_functions,
@@ -610,6 +619,10 @@ fn run_source_with_path_and_context(
     }
     report.print_mir_stats(mir_stats);
 
+    let codegen_metadata = codegen::CodegenModuleMetadata {
+        call_abis: Some(&report.optimization.call_abis),
+        sscc_compile_stats: report.optimization.sscc_compile_stats,
+    };
     let mut jit = codegen::JitCompiler::new_with_config(codegen_cfg)?;
     let _rt_guard = RuntimeConfigResetGuard;
     runtime::talqor_rt_configure(
@@ -622,7 +635,7 @@ fn run_source_with_path_and_context(
         runtime::runtime_counters_reset();
         runtime::runtime_counters_set_enabled(true);
     }
-    let run_result = jit.compile_and_run(&mir_module);
+    let run_result = jit.compile_and_run_with_metadata(&mir_module, codegen_metadata);
     if collect_runtime_counters {
         runtime::runtime_counters_set_enabled(false);
         eprintln!("RUNTIME_COUNTERS_JSON {}", runtime::runtime_counters_json());
@@ -696,8 +709,12 @@ pub fn compile_to_object_with_module_context_and_options(
     }
     report.print_mir_stats(mir_stats);
 
+    let codegen_metadata = codegen::CodegenModuleMetadata {
+        call_abis: Some(&report.optimization.call_abis),
+        sscc_compile_stats: report.optimization.sscc_compile_stats,
+    };
     let aot = codegen::AotCompiler::new_with_config(codegen_cfg)?;
-    aot.compile_to_object(&mir_module, output)?;
+    aot.compile_to_object_with_metadata(&mir_module, output, codegen_metadata)?;
 
     Ok(())
 }
@@ -772,11 +789,16 @@ pub fn compile_to_object_llvm_with_module_context_and_options(
     }
     report.print_mir_stats(mir_stats);
 
-    codegen::LlvmCompiler::compile_to_object_with_config(
+    let codegen_metadata = codegen::CodegenModuleMetadata {
+        call_abis: Some(&report.optimization.call_abis),
+        sscc_compile_stats: report.optimization.sscc_compile_stats,
+    };
+    codegen::LlvmCompiler::compile_to_object_with_metadata(
         &mir_module,
         output,
         &llvm_options,
         codegen_cfg,
+        codegen_metadata,
     )
 }
 

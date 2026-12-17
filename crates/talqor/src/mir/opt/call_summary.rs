@@ -5,10 +5,18 @@
 //! conservative top of the lattice until a later phase has a separately
 //! qualified Foreign ABI and interprocedural contract.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::hir::TyKind;
-use crate::mir::{LocalId, MirFunction, MirModule, MirOperand, MirRValue, MirStmt, MirTerminator};
+use crate::mir::low::{
+    ArgumentAccess, FunctionCallAbiSummary, ModuleCallAbiMap, ParamOwnership, ReturnOwnership,
+};
+use crate::mir::{
+    LocalId, MirFunction, MirModule, MirOperand, MirRValue, MirStmt, MirTerminator, MirTypeLayout,
+};
+use crate::runtime::{ARC_STORE_FLAG_RETAIN_NEW, ARC_STORE_FLAG_SKIP_RELEASE_OLD};
+
+use super::type_scc::TypeSccGraph;
 
 /// The set of formal argument indices affected by a call or return.
 ///
@@ -203,21 +211,171 @@ impl Default for CallSummary {
     }
 }
 
-/// Analyze a module without changing it.
+/// Analyze a module without changing it using a bottom-up call-graph SCC fixed point.
 ///
-/// Direct Talqor calls deliberately remain conservative in this first phase.
-/// The map is still useful as a stable fact container for a later qualified
-/// interprocedural fixed point.
+/// Direct calls to functions defined in `module` (and not declared in `module.externs`)
+/// propagate monotone `(EffectSummary, escapes_args)` facts, plus `returns_fresh` and
+/// `returns_alias_of` across acyclic SCCs. External/unknown direct calls, `ClosureCall`s,
+/// and non-converging recursive SCCs remain `CallSummary::conservative_top()`.
 pub fn analyze_module_summaries(module: &MirModule) -> BTreeMap<String, CallSummary> {
-    module
+    let n = module.functions.len();
+    if n == 0 {
+        return BTreeMap::new();
+    }
+    let extern_names: HashSet<&str> = module.externs.iter().map(|e| e.name.as_str()).collect();
+    let mut name_to_idx: HashMap<&str, usize> = HashMap::with_capacity(n);
+    for (idx, func) in module.functions.iter().enumerate() {
+        if !extern_names.contains(func.name.as_str()) {
+            name_to_idx.entry(func.name.as_str()).or_insert(idx);
+        }
+    }
+
+    let mut adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+    for (idx, func) in module.functions.iter().enumerate() {
+        for block in &func.blocks {
+            for MirStmt::Assign(_, rvalue) in &block.stmts {
+                if let MirRValue::Call { func: callee, .. } = rvalue {
+                    if let Some(&target) = name_to_idx.get(callee.as_str()) {
+                        adj[idx].insert(target);
+                    }
+                }
+            }
+        }
+    }
+    let has_self_loop: Vec<bool> = (0..n).map(|i| adj[i].contains(&i)).collect();
+    let adj_vec: Vec<Vec<usize>> = adj.into_iter().map(|s| s.into_iter().collect()).collect();
+    let sccs = call_graph_tarjan_sccs(n, &adj_vec);
+
+    // Seed every function at the bottom of `(EffectSummary, escapes_args)` with
+    // conservative return facts (`fresh = false`, `alias = unknown`).
+    let mut summaries: BTreeMap<String, CallSummary> = module
         .functions
         .iter()
-        .map(|function| (function.name.clone(), analyze_function_summary(function)))
-        .collect()
+        .map(|f| {
+            (
+                f.name.clone(),
+                CallSummary {
+                    effects: EffectSummary::pure(),
+                    returns_fresh: false,
+                    returns_alias_of: ReturnAlias::unknown(),
+                    escapes_args: ArgSet::empty(),
+                },
+            )
+        })
+        .collect();
+
+    // Tarjan emits SCCs in reverse topological order (callees before callers).
+    for comp in sccs {
+        let is_recursive = comp.len() >= 2 || (comp.len() == 1 && has_self_loop[comp[0]]);
+        if !is_recursive {
+            let func = &module.functions[comp[0]];
+            let next =
+                analyze_function_summary_with_callees(func, &summaries, &extern_names, true);
+            summaries.insert(func.name.clone(), next);
+            continue;
+        }
+        let max_iters = comp.len().saturating_mul(16).saturating_add(16);
+        let mut converged = false;
+        for _ in 0..max_iters {
+            let mut changed = false;
+            for &idx in &comp {
+                let func = &module.functions[idx];
+                let next =
+                    analyze_function_summary_with_callees(func, &summaries, &extern_names, false);
+                if summaries.get(&func.name) != Some(&next) {
+                    summaries.insert(func.name.clone(), next);
+                    changed = true;
+                }
+            }
+            if !changed {
+                converged = true;
+                break;
+            }
+        }
+        if !converged {
+            for &idx in &comp {
+                summaries.insert(
+                    module.functions[idx].name.clone(),
+                    CallSummary::conservative_top(),
+                );
+            }
+        }
+    }
+
+    summaries
 }
 
-/// Analyze a single function without changing it.
+fn call_graph_tarjan_sccs(n: usize, adj: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    const UNVISITED: usize = usize::MAX;
+    let mut index = vec![UNVISITED; n];
+    let mut lowlink = vec![0usize; n];
+    let mut on_stack = vec![false; n];
+    let mut stack = Vec::with_capacity(n);
+    let mut frames: Vec<(usize, usize)> = Vec::with_capacity(n);
+    let mut next_index = 0usize;
+    let mut out = Vec::new();
+
+    for start in 0..n {
+        if index[start] != UNVISITED {
+            continue;
+        }
+        index[start] = next_index;
+        lowlink[start] = next_index;
+        next_index += 1;
+        stack.push(start);
+        on_stack[start] = true;
+        frames.push((start, 0));
+
+        while let Some((v, ei)) = frames.last_mut() {
+            let v = *v;
+            if *ei < adj[v].len() {
+                let w = adj[v][*ei];
+                *ei += 1;
+                if index[w] == UNVISITED {
+                    index[w] = next_index;
+                    lowlink[w] = next_index;
+                    next_index += 1;
+                    stack.push(w);
+                    on_stack[w] = true;
+                    frames.push((w, 0));
+                } else if on_stack[w] {
+                    lowlink[v] = lowlink[v].min(index[w]);
+                }
+            } else {
+                frames.pop();
+                if let Some(&(parent, _)) = frames.last() {
+                    lowlink[parent] = lowlink[parent].min(lowlink[v]);
+                }
+                if lowlink[v] == index[v] {
+                    let mut comp = Vec::new();
+                    while let Some(w) = stack.pop() {
+                        on_stack[w] = false;
+                        comp.push(w);
+                        if w == v {
+                            break;
+                        }
+                    }
+                    out.push(comp);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Analyze a single function without changing it (direct calls remain conservative).
 pub fn analyze_function_summary(function: &MirFunction) -> CallSummary {
+    let empty_summaries = BTreeMap::new();
+    let empty_externs = HashSet::new();
+    analyze_function_summary_with_callees(function, &empty_summaries, &empty_externs, true)
+}
+
+fn analyze_function_summary_with_callees(
+    function: &MirFunction,
+    callee_summaries: &BTreeMap<String, CallSummary>,
+    extern_names: &HashSet<&str>,
+    allow_precise_returns: bool,
+) -> CallSummary {
     let mut summary = CallSummary::pure();
     let mut has_conservative_top_boundary = false;
     let parameter_locals = validated_parameter_locals(function);
@@ -225,8 +383,13 @@ pub fn analyze_function_summary(function: &MirFunction) -> CallSummary {
     for block in &function.blocks {
         for statement in &block.stmts {
             let MirStmt::Assign(_, rvalue) = statement;
-            let (effects, escapes_args) =
-                rvalue_effects(function, parameter_locals.as_deref(), rvalue);
+            let (effects, escapes_args) = rvalue_effects_with_callees(
+                function,
+                parameter_locals.as_deref(),
+                rvalue,
+                callee_summaries,
+                extern_names,
+            );
             has_conservative_top_boundary |=
                 effects == EffectSummary::conservative_top() && escapes_args.is_unknown();
             summary.add_call_effects(effects, escapes_args);
@@ -237,9 +400,18 @@ pub fn analyze_function_summary(function: &MirFunction) -> CallSummary {
         return CallSummary::conservative_top();
     }
 
-    let return_summary = analyze_returns(function);
-    summary.returns_fresh = return_summary.returns_fresh;
-    summary.returns_alias_of = return_summary.returns_alias_of;
+    let return_summary = analyze_returns_with_callees(function, callee_summaries, extern_names);
+    if allow_precise_returns {
+        summary.returns_fresh = return_summary.returns_fresh;
+        summary.returns_alias_of = return_summary.returns_alias_of;
+    } else {
+        summary.returns_fresh = false;
+        summary.returns_alias_of = if is_pointer_or_any(&function.sig.return_ty) {
+            ReturnAlias::unknown()
+        } else {
+            ReturnAlias::known_none()
+        };
+    }
     summary.escapes_args = summary.escapes_args.union(&return_summary.escapes_args);
     if !summary.escapes_args.is_known_empty() {
         summary.effects.may_capture = true;
@@ -247,15 +419,41 @@ pub fn analyze_function_summary(function: &MirFunction) -> CallSummary {
     summary
 }
 
-fn rvalue_effects(
+fn rvalue_effects_with_callees(
     enclosing_fn: &MirFunction,
     parameter_locals: Option<&[LocalId]>,
     rvalue: &MirRValue,
+    callee_summaries: &BTreeMap<String, CallSummary>,
+    extern_names: &HashSet<&str>,
 ) -> (EffectSummary, ArgSet) {
     match rvalue {
-        MirRValue::Call { .. } | MirRValue::ClosureCall { .. } => {
-            (EffectSummary::conservative_top(), ArgSet::unknown())
+        MirRValue::Call { func, args, .. } => {
+            if extern_names.contains(func.as_str()) {
+                return (EffectSummary::conservative_top(), ArgSet::unknown());
+            }
+            let Some(callee) = callee_summaries.get(func) else {
+                return (EffectSummary::conservative_top(), ArgSet::unknown());
+            };
+            let mapped_escapes = match &callee.escapes_args {
+                ArgSet::Unknown => ArgSet::unknown(),
+                ArgSet::Known(indices) => {
+                    let mut acc = ArgSet::empty();
+                    for &idx in indices {
+                        let Some(arg) = args.get(idx) else {
+                            acc = ArgSet::unknown();
+                            break;
+                        };
+                        acc = acc.union(&operand_escape_arg_set(enclosing_fn, parameter_locals, arg));
+                        if acc.is_unknown() {
+                            break;
+                        }
+                    }
+                    acc
+                }
+            };
+            (callee.effects, mapped_escapes)
         }
+        MirRValue::ClosureCall { .. } => (EffectSummary::conservative_top(), ArgSet::unknown()),
         MirRValue::RuntimeCall {
             func, args, ret_ty, ..
         } => runtime_call_effects(enclosing_fn, parameter_locals, func, args, ret_ty),
@@ -453,11 +651,23 @@ fn runtime_call_effects(
         let escapes = args.get(3).map_or(ArgSet::unknown(), |op| {
             operand_escape_arg_set(enclosing_fn, parameter_locals, op)
         });
+        let retains = !matches!(
+            args.get(4),
+            Some(MirOperand::ConstInt(f)) if (*f & ARC_STORE_FLAG_RETAIN_NEW) == 0
+        );
+        // Skipping old-value release still permits a moved-value drop when `base_ptr == 0`
+        // (bit 0 == 0), so `releases` is only false when both bit 0 and bit 1 are set.
+        let releases = !matches!(
+            args.get(4),
+            Some(MirOperand::ConstInt(f))
+                if (*f & ARC_STORE_FLAG_RETAIN_NEW) != 0
+                    && (*f & ARC_STORE_FLAG_SKIP_RELEASE_OLD) != 0
+        );
         return (
             EffectSummary {
                 writes: true,
-                retains: !matches!(args.get(4), Some(MirOperand::ConstInt(0))),
-                releases: true,
+                retains,
+                releases,
                 may_raise: !matches!(args.get(5), Some(MirOperand::ConstInt(0))),
                 ..EffectSummary::pure()
             },
@@ -601,12 +811,22 @@ fn runtime_call_effects(
         let escapes = args.get(3).map_or(ArgSet::unknown(), |op| {
             operand_escape_arg_set(enclosing_fn, parameter_locals, op)
         });
+        let retains = !matches!(
+            args.get(4),
+            Some(MirOperand::ConstInt(f)) if (*f & ARC_STORE_FLAG_RETAIN_NEW) == 0
+        );
+        let releases = !matches!(
+            args.get(4),
+            Some(MirOperand::ConstInt(f))
+                if (*f & ARC_STORE_FLAG_RETAIN_NEW) != 0
+                    && (*f & ARC_STORE_FLAG_SKIP_RELEASE_OLD) != 0
+        );
         return (
             EffectSummary {
                 reads: true,
                 writes: true,
-                retains: !matches!(args.get(4), Some(MirOperand::ConstInt(0))),
-                releases: true,
+                retains,
+                releases,
                 ..EffectSummary::pure()
             },
             escapes,
@@ -694,8 +914,14 @@ fn runtime_call_effects(
         let escapes = args.get(2).map_or(ArgSet::unknown(), |op| {
             operand_escape_arg_set(enclosing_fn, parameter_locals, op)
         });
-        let retains = !matches!(args.get(3), Some(MirOperand::ConstInt(0)));
-        let releases = matches!(args.get(3), Some(MirOperand::ConstInt(0)));
+        let retains = !matches!(
+            args.get(3),
+            Some(MirOperand::ConstInt(f)) if (*f & ARC_STORE_FLAG_RETAIN_NEW) == 0
+        );
+        let releases = !matches!(
+            args.get(3),
+            Some(MirOperand::ConstInt(f)) if (*f & ARC_STORE_FLAG_RETAIN_NEW) != 0
+        );
         return (
             EffectSummary {
                 reads: true,
@@ -974,6 +1200,36 @@ fn runtime_call_effects(
         );
     }
 
+    if (func == "talqor_task_get_local_ptr" && args.len() == 2)
+        || (func == "talqor_task_get_awaiting" && args.len() == 1)
+    {
+        return (
+            EffectSummary {
+                reads: true,
+                ..EffectSummary::pure()
+            },
+            ArgSet::empty(),
+        );
+    }
+
+    if func == "talqor_weak_store" && args.len() >= 2 && *ret_ty == TyKind::Void {
+        let mut escapes = ArgSet::empty();
+        for op in &args[1..] {
+            escapes = escapes.union(&operand_escape_arg_set(enclosing_fn, parameter_locals, op));
+        }
+        return (
+            EffectSummary {
+                reads: true,
+                writes: true,
+                allocates: true,
+                retains: true,
+                releases: true,
+                ..EffectSummary::pure()
+            },
+            escapes,
+        );
+    }
+
     if func == "talqor_gc_collect"
         && args.is_empty()
         && *ret_ty == TyKind::Int64
@@ -1023,8 +1279,16 @@ impl ReturnFacts {
     }
 }
 
-fn analyze_returns(function: &MirFunction) -> CallSummary {
-    if !function.sig.return_ty.is_pointer() {
+fn is_pointer_or_any(ty: &TyKind) -> bool {
+    ty.is_pointer() || *ty == TyKind::Any
+}
+
+fn analyze_returns_with_callees(
+    function: &MirFunction,
+    callee_summaries: &BTreeMap<String, CallSummary>,
+    extern_names: &HashSet<&str>,
+) -> CallSummary {
+    if !is_pointer_or_any(&function.sig.return_ty) {
         return CallSummary::pure();
     }
 
@@ -1039,11 +1303,13 @@ fn analyze_returns(function: &MirFunction) -> CallSummary {
             continue;
         };
 
-        let path_facts = return_facts(
+        let path_facts = return_facts_with_callees(
             function,
             &parameter_locals,
             block,
             operand,
+            callee_summaries,
+            extern_names,
         );
         facts = Some(match facts {
             Some(existing) => existing.join(path_facts),
@@ -1071,11 +1337,13 @@ fn unknown_return_summary() -> CallSummary {
     }
 }
 
-fn return_facts(
+fn return_facts_with_callees(
     function: &MirFunction,
     parameter_locals: &[LocalId],
     block: &crate::mir::MirBlock,
     operand: &MirOperand,
+    callee_summaries: &BTreeMap<String, CallSummary>,
+    extern_names: &HashSet<&str>,
 ) -> ReturnFacts {
     let MirOperand::Local(local_id) = operand else {
         return ReturnFacts {
@@ -1095,6 +1363,39 @@ fn return_facts(
     if let Some(rvalue) = last_assignment(block, *local_id) {
         if let Some(return_facts) = rvalue_returns_alias(function, parameter_locals, rvalue) {
             return return_facts;
+        }
+        if let MirRValue::Call { func: callee, args, .. } = rvalue {
+            if !extern_names.contains(callee.as_str()) {
+                if let Some(cs) = callee_summaries.get(callee) {
+                    if cs.returns_fresh && function.sig.return_ty != TyKind::Any {
+                        return ReturnFacts {
+                            alias: ReturnAlias::known_none(),
+                            fresh: true,
+                            escapes_args: ArgSet::empty(),
+                        };
+                    }
+                    if let ReturnAlias::Known(Some(j)) = cs.returns_alias_of {
+                        if let Some(arg) = args.get(j) {
+                            let alias = pointer_parameter_index_from_operand(
+                                function,
+                                parameter_locals,
+                                arg,
+                            )
+                            .map_or(ReturnAlias::unknown(), ReturnAlias::known_parameter);
+                            let escapes_args = operand_escape_arg_set(
+                                function,
+                                Some(parameter_locals),
+                                arg,
+                            );
+                            return ReturnFacts {
+                                alias,
+                                fresh: false,
+                                escapes_args,
+                            };
+                        }
+                    }
+                }
+            }
         }
         if rvalue_returns_fresh(rvalue, &function.sig.return_ty) {
             return ReturnFacts {
@@ -1519,6 +1820,209 @@ fn operand_escape_arg_set_inner(
     result
 }
 
+/// Computes the Milestone 3B `ModuleCallAbiMap` for `module` (ADR 0014 §4.2, `#43`–`#45`).
+///
+/// Produces default `Borrowed`/`None` `param_ownership` (which `MidArcOptPass` upgrades to
+/// `Move` on promoted internal parameters while clearing `param_no_header_writes[i]`),
+/// conservative `ArgumentAccess` (`Capture` for `TyKind::Any`, escaping, or unknown calls),
+/// strict `param_no_header_writes` (forbidding any reachable `writes`/`retains`/`releases`/
+/// `may_suspend`/`may_capture`, and any `allocates` when `param[i]` is cycle-capable in
+/// `sccs`), `ReturnOwnership`, and `is_internal_direct_only`.
+pub fn compute_module_call_abis(module: &MirModule, sccs: &TypeSccGraph) -> ModuleCallAbiMap {
+    let summaries = analyze_module_summaries(module);
+    let extern_names: HashSet<&str> = module.externs.iter().map(|e| e.name.as_str()).collect();
+    let mut func_addr_targets: HashSet<String> = HashSet::new();
+    for func in &module.functions {
+        for block in &func.blocks {
+            for MirStmt::Assign(_, rvalue) in &block.stmts {
+                if let MirRValue::FuncAddr(name) = rvalue {
+                    func_addr_targets.insert(name.clone());
+                }
+            }
+        }
+    }
+
+    let all_fn_names: HashSet<&str> = module.functions.iter().map(|f| f.name.as_str()).collect();
+    // Direct per-parameter read/write scan (propagated conservatively via `summary.effects`).
+    let mut abi_map = ModuleCallAbiMap::new();
+    for func in &module.functions {
+        let summary = summaries
+            .get(&func.name)
+            .cloned()
+            .unwrap_or_else(CallSummary::conservative_top);
+        let layouts = &module.type_layouts;
+        let is_sret = func.locals.first().is_some_and(|l| l.name == "__sret")
+            || (!func.is_closure_body
+                && !func.is_async_resume
+                && abi_is_value_struct(&func.sig.return_ty, layouts));
+        let is_async_ctor = all_fn_names.contains(format!("{}__resume", func.name).as_str());
+        let is_internal_direct_only = func.name != "__talqor_main"
+            && !func.is_closure_body
+            && !func.is_async_resume
+            && !is_async_ctor
+            && !is_sret
+            && !func.blocks.is_empty()
+            && !extern_names.contains(func.name.as_str())
+            && !func_addr_targets.contains(&func.name);
+
+        let param_count = func.sig.params.len();
+        let mut param_access = Vec::with_capacity(param_count);
+        let mut param_ownership = Vec::with_capacity(param_count);
+        let mut param_no_header_writes = Vec::with_capacity(param_count);
+
+        for (i, ty) in func.sig.params.iter().enumerate() {
+            let pid = i as LocalId;
+            if *ty == TyKind::Any {
+                param_access.push(ArgumentAccess::Capture);
+                param_ownership.push(ParamOwnership::None);
+                param_no_header_writes.push(false);
+                continue;
+            }
+            if !ty.is_pointer() || abi_is_value_struct(ty, layouts) {
+                param_access.push(ArgumentAccess::None);
+                param_ownership.push(ParamOwnership::None);
+                param_no_header_writes.push(false);
+                continue;
+            }
+
+            param_ownership.push(ParamOwnership::Borrowed);
+            let escapes = match &summary.escapes_args {
+                ArgSet::Unknown => true,
+                ArgSet::Known(set) => set.contains(&i),
+            } || param_may_leak_pointer_bits(func, pid);
+
+            let access = if escapes || local_is_assigned(func, pid) {
+                ArgumentAccess::Capture
+            } else {
+                match (summary.effects.reads, summary.effects.writes) {
+                    (false, false) => ArgumentAccess::None,
+                    (true, false) => ArgumentAccess::Read,
+                    (false, true) => ArgumentAccess::Write,
+                    (true, true) => ArgumentAccess::ReadWrite,
+                }
+            };
+            let no_header_writes = matches!(access, ArgumentAccess::Read | ArgumentAccess::None)
+                && !summary.effects.writes
+                && !summary.effects.retains
+                && !summary.effects.releases
+                && !summary.effects.may_suspend
+                && !summary.effects.may_capture
+                && (!summary.effects.allocates || !sccs.is_type_cyclic(ty));
+
+            param_access.push(access);
+            param_no_header_writes.push(no_header_writes);
+        }
+
+        let return_ownership = if abi_is_value_struct(&func.sig.return_ty, layouts)
+            || !is_pointer_or_any(&func.sig.return_ty)
+        {
+            ReturnOwnership::None
+        } else if func.sig.return_ty == TyKind::Any {
+            ReturnOwnership::Owned
+        } else if let Some(borrowed_idx) = detect_borrowed_getter_return(func) {
+                ReturnOwnership::Borrowed {
+                    param_index: borrowed_idx,
+                }
+            } else if summary.returns_fresh {
+                ReturnOwnership::Fresh
+            } else {
+                ReturnOwnership::Owned
+            };
+
+        abi_map.insert(
+            func.name.clone(),
+            FunctionCallAbiSummary {
+                param_access,
+                param_ownership,
+                param_no_header_writes,
+                return_ownership,
+                is_internal_direct_only,
+            },
+        );
+    }
+
+    abi_map
+}
+
+fn abi_is_value_struct(ty: &TyKind, layouts: &BTreeMap<String, MirTypeLayout>) -> bool {
+    matches!(ty, TyKind::Class(name) if layouts.get(name).is_some_and(|l| l.is_structure))
+}
+
+fn param_may_leak_pointer_bits(func: &MirFunction, pid: LocalId) -> bool {
+    let uses = |op: &MirOperand| matches!(op, MirOperand::Local(id) if *id == pid);
+    for block in &func.blocks {
+        for MirStmt::Assign(_, rvalue) in &block.stmts {
+            match rvalue {
+                MirRValue::Use(op) if uses(op) => return true,
+                MirRValue::BinaryOp(op, l, r, _) if uses(l) || uses(r) => {
+                    let is_null_cmp = matches!(
+                        op,
+                        crate::ast::BinaryOp::Eq | crate::ast::BinaryOp::Ne
+                    ) && (matches!(l, MirOperand::ConstInt(0))
+                        || matches!(r, MirOperand::ConstInt(0)));
+                    if !is_null_cmp {
+                        return true;
+                    }
+                }
+                MirRValue::UnaryOp(_, op, _)
+                | MirRValue::PrintInt(op)
+                | MirRValue::PrintFloat(op)
+                | MirRValue::PrintBool(op)
+                | MirRValue::PrintStr(op)
+                | MirRValue::StrFromInt(op)
+                | MirRValue::StrFromFloat(op)
+                    if uses(op) =>
+                {
+                    return true;
+                }
+                MirRValue::RuntimeCall { func: name, args, .. }
+                    if name == "talqor_intrinsic_ptr_offset" && args.iter().any(uses) =>
+                {
+                    return true;
+                }
+                MirRValue::ClosureCall { closure, args, .. }
+                    if uses(closure) || args.iter().any(uses) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+fn detect_borrowed_getter_return(func: &MirFunction) -> Option<Option<usize>> {
+    let mut found: Option<Option<usize>> = None;
+    for block in &func.blocks {
+        let Some(MirTerminator::Return(MirOperand::Local(ret_id))) = &block.terminator else {
+            continue;
+        };
+        let Some(MirRValue::RuntimeCall { func: name, args, .. }) =
+            last_assignment(block, *ret_id)
+        else {
+            continue;
+        };
+        if matches!(
+            name.as_str(),
+            "talqor_task_get_local_ptr" | "talqor_task_get_awaiting"
+        ) {
+            let pid = match args.first() {
+                Some(MirOperand::Local(p)) if (*p as usize) < func.sig.params.len() => {
+                    Some(*p as usize)
+                }
+                _ => None,
+            };
+            found = Some(match found {
+                None => pid,
+                Some(prev) if prev == pid => prev,
+                Some(_) => None,
+            });
+        }
+    }
+    found
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StringBuilderOpKind {
     FinishMustAlias,
@@ -1665,7 +2169,7 @@ mod tests {
     }
 
     #[test]
-    fn direct_module_calls_remain_conservative_top() {
+    fn direct_module_calls_propagate_callee_summary_and_extern_remains_top() {
         let callee = function(
             "callee",
             vec![],
@@ -1689,14 +2193,33 @@ mod tests {
             )],
             MirTerminator::Return(MirOperand::Local(0)),
         );
+        let ext_caller = function(
+            "ext_caller",
+            vec![],
+            TyKind::Int64,
+            vec![local(0, "result", TyKind::Int64)],
+            vec![MirStmt::Assign(
+                0,
+                MirRValue::Call {
+                    func: "missing_ext".to_string(),
+                    args: vec![],
+                    ret_ty: TyKind::Int64,
+                },
+            )],
+            MirTerminator::Return(MirOperand::Local(0)),
+        );
         let module = MirModule {
-            functions: vec![callee, caller],
+            functions: vec![callee, caller, ext_caller],
             externs: vec![],
             type_layouts: Default::default(),
         };
 
         let summaries = analyze_module_summaries(&module);
-        assert_top(summaries.get("caller").expect("caller summary"));
+        assert_eq!(
+            summaries.get("caller").expect("caller summary").effects,
+            EffectSummary::pure()
+        );
+        assert_top(summaries.get("ext_caller").expect("ext_caller summary"));
     }
 
     #[test]
@@ -3535,5 +4058,187 @@ mod tests {
             }
         );
         assert_eq!(gc_summary.escapes_args, ArgSet::empty());
+    }
+
+    #[test]
+    fn compute_module_call_abis_enforces_header_write_any_capture_and_store_flag_masks() {
+        let mut layouts = BTreeMap::new();
+        let node_ty = TyKind::Class("Node".to_string());
+        layouts.insert(
+            "Node".to_string(),
+            MirTypeLayout {
+                name: "Node".to_string(),
+                type_id: 1,
+                is_structure: false,
+                header_bytes: 24,
+                num_slots: 1,
+                byte_size: 32,
+                flags: crate::runtime::META_MAY_CYCLE,
+                slot_tags: vec![crate::runtime::TAG_INT],
+                fields: vec![],
+            },
+        );
+        let reader = function(
+            "reader",
+            vec![node_ty.clone(), TyKind::Any],
+            TyKind::Int64,
+            vec![
+                local(0, "n", node_ty.clone()),
+                local(1, "a", TyKind::Any),
+                local(2, "out", TyKind::Int64),
+            ],
+            vec![MirStmt::Assign(
+                2,
+                MirRValue::RuntimeCall {
+                    func: "talqor_intrinsic_mem_load_i64".to_string(),
+                    args: vec![
+                        MirOperand::Local(0),
+                        MirOperand::ConstInt(24),
+                        MirOperand::ConstInt(0),
+                    ],
+                    arg_types: vec![TyKind::Int64; 3],
+                    ret_ty: TyKind::Int64,
+                },
+            )],
+            MirTerminator::Return(MirOperand::Local(2)),
+        );
+        let store_flags2 = function(
+            "store_flags2",
+            vec![node_ty.clone(), node_ty.clone()],
+            TyKind::Void,
+            vec![
+                local(0, "dst", node_ty.clone()),
+                local(1, "val", node_ty),
+                local(2, "tmp", TyKind::Void),
+            ],
+            vec![MirStmt::Assign(
+                2,
+                MirRValue::RuntimeCall {
+                    func: "talqor_intrinsic_obj_store_ptr".to_string(),
+                    args: vec![
+                        MirOperand::Local(0),
+                        MirOperand::ConstInt(24),
+                        MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
+                        MirOperand::Local(1),
+                        MirOperand::ConstInt(ARC_STORE_FLAG_SKIP_RELEASE_OLD),
+                        MirOperand::ConstInt(0),
+                    ],
+                    arg_types: vec![TyKind::Int64; 6],
+                    ret_ty: TyKind::Void,
+                },
+            )],
+            MirTerminator::ReturnVoid,
+        );
+        let task_getter = function(
+            "task_getter",
+            vec![TyKind::Task],
+            TyKind::Task,
+            vec![local(0, "t", TyKind::Task), local(1, "w", TyKind::Task)],
+            vec![MirStmt::Assign(
+                1,
+                MirRValue::RuntimeCall {
+                    func: "talqor_task_get_awaiting".to_string(),
+                    args: vec![MirOperand::Local(0)],
+                    arg_types: vec![TyKind::Int64],
+                    ret_ty: TyKind::Task,
+                },
+            )],
+            MirTerminator::Return(MirOperand::Local(1)),
+        );
+        let box_to_any = function(
+            "box_to_any",
+            vec![TyKind::Class("Node".to_string())],
+            TyKind::Any,
+            vec![local(0, "n", TyKind::Class("Node".to_string()))],
+            vec![],
+            MirTerminator::Return(MirOperand::Local(0)),
+        );
+        let dyn_push = function(
+            "dyn_push",
+            vec![
+                TyKind::list_of(TyKind::Class("Node".to_string())),
+                TyKind::Class("Node".to_string()),
+                TyKind::Int64,
+            ],
+            TyKind::Void,
+            vec![
+                local(0, "xs", TyKind::list_of(TyKind::Class("Node".to_string()))),
+                local(1, "n", TyKind::Class("Node".to_string())),
+                local(2, "flags", TyKind::Int64),
+                local(3, "tmp", TyKind::Void),
+            ],
+            vec![MirStmt::Assign(
+                3,
+                MirRValue::RuntimeCall {
+                    func: "talqor_typed_list_push_ptr".to_string(),
+                    args: vec![
+                        MirOperand::Local(0),
+                        MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
+                        MirOperand::Local(1),
+                        MirOperand::Local(2),
+                    ],
+                    arg_types: vec![TyKind::Int64; 4],
+                    ret_ty: TyKind::Void,
+                },
+            )],
+            MirTerminator::ReturnVoid,
+        );
+        let ptr_off_reader = function(
+            "ptr_off_reader",
+            vec![TyKind::Class("Node".to_string())],
+            TyKind::Int64,
+            vec![
+                local(0, "n", TyKind::Class("Node".to_string())),
+                local(1, "p", TyKind::Int64),
+            ],
+            vec![MirStmt::Assign(
+                1,
+                MirRValue::RuntimeCall {
+                    func: "talqor_intrinsic_ptr_offset".to_string(),
+                    args: vec![MirOperand::Local(0), MirOperand::ConstInt(24)],
+                    arg_types: vec![TyKind::Int64; 2],
+                    ret_ty: TyKind::Int64,
+                },
+            )],
+            MirTerminator::Return(MirOperand::Local(1)),
+        );
+        let module = MirModule {
+            functions: vec![
+                reader,
+                store_flags2,
+                task_getter,
+                box_to_any,
+                dyn_push,
+                ptr_off_reader,
+            ],
+            externs: vec![],
+            type_layouts: layouts.clone(),
+        };
+        let sccs = super::super::type_scc::compute_type_sccs(&layouts);
+        let summaries = analyze_module_summaries(&module);
+        // `flags == 2` (SKIP_RELEASE_OLD, bit 0 == 0): retains == false, releases == true (null drop).
+        assert!(!summaries["store_flags2"].effects.retains);
+        assert!(summaries["store_flags2"].effects.releases);
+        // Dynamic `talqor_typed_list_push_ptr` flags fail closed on both retains and releases.
+        assert!(summaries["dyn_push"].effects.retains);
+        assert!(summaries["dyn_push"].effects.releases);
+        // `TyKind::Any` return fails closed on return alias and parameter escape.
+        assert!(summaries["box_to_any"].returns_alias_of.is_unknown());
+        assert!(!summaries["box_to_any"].returns_fresh);
+
+        let abis = compute_module_call_abis(&module, &sccs);
+        assert!(abis["reader"].is_internal_direct_only);
+        assert_eq!(abis["reader"].param_access[0], ArgumentAccess::Read);
+        assert!(abis["reader"].param_no_header_writes[0]);
+        assert_eq!(abis["reader"].param_access[1], ArgumentAccess::Capture);
+        assert!(!abis["reader"].param_no_header_writes[1]);
+        assert!(!abis["store_flags2"].param_no_header_writes[0]);
+        assert_eq!(
+            abis["task_getter"].return_ownership,
+            ReturnOwnership::Borrowed { param_index: Some(0) }
+        );
+        assert_eq!(abis["box_to_any"].param_access[0], ArgumentAccess::Capture);
+        assert_eq!(abis["box_to_any"].return_ownership, ReturnOwnership::Owned);
+        assert_eq!(abis["ptr_off_reader"].param_access[0], ArgumentAccess::Capture);
     }
 }
