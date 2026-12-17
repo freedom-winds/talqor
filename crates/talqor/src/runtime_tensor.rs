@@ -837,43 +837,12 @@ fn list_to_f64_vec(ptr: i64) -> Vec<f64> {
 }
 
 fn vec_i64_to_list(values: &[i64]) -> i64 {
-    let mut data = values.to_vec();
-    note_allocation(size_of::<TalqorList>() + data.capacity() * size_of::<i64>());
-    let len = data.len() as i64;
-    let data_ptr = data.as_mut_ptr();
-    let cap = data.capacity() as i64;
-    let list = Box::new(TalqorList {
-        ref_count: 1,
-        len,
-        data_ptr,
-        cap,
-        elem_tag: TAG_INT,
-        tags: Vec::new(),
-        data,
-        is_static_typed: true,
-        gc_buffered: false,
-    });
-    register_live_list(Box::into_raw(list) as i64)
+    alloc_talqor_list_from_i64_slice(TAG_INT, values, true)
 }
 
 fn vec_f64_to_list(values: &[f64]) -> i64 {
-    let mut data: Vec<i64> = values.iter().map(|v| v.to_bits() as i64).collect();
-    note_allocation(size_of::<TalqorList>() + data.capacity() * size_of::<i64>());
-    let len = data.len() as i64;
-    let data_ptr = data.as_mut_ptr();
-    let cap = data.capacity() as i64;
-    let list = Box::new(TalqorList {
-        ref_count: 1,
-        len,
-        data_ptr,
-        cap,
-        elem_tag: TAG_FLOAT,
-        tags: Vec::new(),
-        data,
-        is_static_typed: true,
-        gc_buffered: false,
-    });
-    register_live_list(Box::into_raw(list) as i64)
+    let bits: Vec<i64> = values.iter().map(|v| v.to_bits() as i64).collect();
+    alloc_talqor_list_from_i64_slice(TAG_FLOAT, &bits, true)
 }
 
 fn tensor_is_contiguous(tensor: &TalqorTensor) -> bool {
@@ -2705,7 +2674,7 @@ pub extern "C" fn talqor_tensor_module_add_parameter(module_ptr: i64, param_ptr:
     if require_tensor_mut_ptr(param_ptr).is_err() {
         return;
     }
-    let is_static_typed = module.is_static_typed;
+    let is_static_typed = module.is_static_typed();
     let slice = talqor_list_data_slice(module);
     let already_exists = slice
         .iter()
@@ -3301,9 +3270,9 @@ mod tests {
 
         let params = talqor_tensor_module_parameters(module);
         let list = unsafe { &*(params as *const TalqorList) };
-        assert_eq!(list.data.len(), 1);
+        assert_eq!(talqor_list_data_slice(list).len(), 1);
         assert_eq!(list.elem_tag, TAG_TENSOR);
-        assert!(list.tags.is_empty());
+        assert!(!list.has_tags());
         assert_eq!(talqor_list_get_tag(params, 0), TAG_TENSOR);
 
         // Guard against corrupting non-tensor typed lists passed as module_ptr.

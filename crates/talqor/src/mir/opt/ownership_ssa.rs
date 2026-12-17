@@ -43,7 +43,10 @@ impl OwnershipSsa {
                 continue;
             }
             let state = match value.definition {
-                MidValueDefinition::Parameter { .. } | MidValueDefinition::Undef => {
+                // `ZeroInit` represents deterministic all-zero bits (null `0` for
+                // pointers). Keep it conservatively `Borrowed` until 3B introduces
+                // the full ADR 0014 product lattice with `Null`/`Leaf`.
+                MidValueDefinition::Parameter { .. } | MidValueDefinition::ZeroInit => {
                     OwnershipState::Borrowed
                 }
                 MidValueDefinition::BlockParam { .. } => OwnershipState::Borrowed,
@@ -212,10 +215,7 @@ fn state_for_instruction(
     match &instruction.rvalue {
         MidRValue::Use(operand) => operand_value(operand)
             .and_then(|value| analysis.facts.get(&value))
-            .map(|fact| match fact.state {
-                OwnershipState::Immortal => OwnershipState::Immortal,
-                _ => OwnershipState::Owned,
-            })
+            .map(|fact| fact.state)
             .unwrap_or(OwnershipState::Borrowed),
         MidRValue::RuntimeCall { func, .. }
             if matches!(
@@ -252,8 +252,8 @@ fn join_state(left: OwnershipState, right: OwnershipState) -> OwnershipState {
     }
     match (left, right) {
         (OwnershipState::Consumed, _) | (_, OwnershipState::Consumed) => OwnershipState::Consumed,
-        (OwnershipState::Immortal, OwnershipState::Owned)
-        | (OwnershipState::Owned, OwnershipState::Immortal) => OwnershipState::Owned,
+        // Mixed ownership (including Immortal + Owned) falls back to Borrowed
+        // until 3B introduces the `Shared` lattice state (ADR 0014 §1).
         _ => OwnershipState::Borrowed,
     }
 }
@@ -375,5 +375,70 @@ mod tests {
         assert!(OwnershipSsa::analyze(&mid)
             .unwrap_err()
             .contains("Borrowed"));
+    }
+
+    #[test]
+    fn copy_of_borrowed_parameter_remains_borrowed() {
+        let mid = MidFunction::from_mir(&MirFunction {
+            name: "copy_borrowed".to_string(),
+            sig: MirFuncSig {
+                params: vec![TyKind::String],
+                return_ty: TyKind::Void,
+            },
+            locals: vec![
+                MirLocal {
+                    id: 0,
+                    name: "text".to_string(),
+                    ty: TyKind::String,
+                },
+                MirLocal {
+                    id: 1,
+                    name: "alias".to_string(),
+                    ty: TyKind::String,
+                },
+                MirLocal {
+                    id: 2,
+                    name: "dummy".to_string(),
+                    ty: TyKind::Int64,
+                },
+            ],
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![
+                    MirStmt::Assign(1, MirRValue::Use(MirOperand::Local(0))),
+                    MirStmt::Assign(
+                        2,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_arc_release".to_string(),
+                            args: vec![
+                                MirOperand::ConstInt(crate::runtime::TAG_STRING),
+                                MirOperand::Local(1),
+                            ],
+                            arg_types: vec![TyKind::Int64, TyKind::Int64],
+                            ret_ty: TyKind::Void,
+                        },
+                    ),
+                ],
+                terminator: Some(MirTerminator::ReturnVoid),
+            }],
+            is_closure_body: false,
+            is_async_resume: false,
+            moved_locals: HashSet::new(),
+        })
+        .expect("valid MidMIR");
+        let err = OwnershipSsa::analyze(&mid).expect_err("copy of borrowed param must not be releasable");
+        assert!(err.contains("Borrowed"), "{err}");
+    }
+
+    #[test]
+    fn join_immortal_and_owned_yields_borrowed_in_phase3a() {
+        assert_eq!(
+            join_state(OwnershipState::Immortal, OwnershipState::Owned),
+            OwnershipState::Borrowed
+        );
+        assert_eq!(
+            join_state(OwnershipState::Owned, OwnershipState::Immortal),
+            OwnershipState::Borrowed
+        );
     }
 }

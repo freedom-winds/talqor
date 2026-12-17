@@ -22,6 +22,7 @@ import math
 import os
 import platform
 import re
+import shlex
 import shutil
 import statistics
 import subprocess
@@ -144,6 +145,14 @@ def parse_args() -> argparse.Namespace:
         "--no-lto",
         action="store_true",
         help="Disable --thinlto when building Talqor LLVM -O2.",
+    )
+    parser.add_argument(
+        "--talqor-extra-flags",
+        default="",
+        help=(
+            "Optional whitespace-separated extra flags passed to `talqor build` "
+            "(e.g. '--cycle-collector=br-adaptive --allocator=system --no-layer1')."
+        ),
     )
     parser.add_argument(
         "--skip-plot",
@@ -518,6 +527,9 @@ def main() -> int:
     thinlto_active = False
     thinlto_lib: Optional[Path] = None
     talqor_short_version = "Talqor"
+    talqor_extra_flags: List[str] = (
+        shlex.split(args.talqor_extra_flags) if args.talqor_extra_flags.strip() else []
+    )
     if any(l in selected_lanes for l in ("talqor_llvm_o2", "talqor_cranelift_o2")):
         talqor_bin = resolve_binary(
             args.talqor_bin,
@@ -537,6 +549,7 @@ def main() -> int:
             llvm_flags = ["-O2", "--backend=llvm", "--llvm-opt=O2"]
             if thinlto_active:
                 llvm_flags.append("--thinlto")
+            llvm_flags.extend(talqor_extra_flags)
             toolchains["talqor_llvm_o2"] = {
                 "label": f"{talqor_short_version} LLVM -O2"
                 + (" + ThinLTO" if thinlto_active else ""),
@@ -550,7 +563,7 @@ def main() -> int:
             toolchains["talqor_cranelift_o2"] = {
                 "label": f"{talqor_short_version} Cranelift -O2",
                 "binary": str(talqor_bin),
-                "flags": ["-O2", "--backend=cranelift"],
+                "flags": ["-O2", "--backend=cranelift", *talqor_extra_flags],
                 "version": tq_ver,
             }
 
@@ -677,6 +690,7 @@ def main() -> int:
                 ]
                 if thinlto_active:
                     build_cmd.append("--thinlto")
+                build_cmd.extend(talqor_extra_flags)
                 build_cmd.extend(["-o", str(stem)])
                 try:
                     _, _, b_sec = run_checked(
@@ -697,6 +711,7 @@ def main() -> int:
                             "-O2",
                             "--backend=llvm",
                             "--llvm-opt=O2",
+                            *talqor_extra_flags,
                         ]
                         fallback_cmd = [c for c in build_cmd if c != "--thinlto"]
                         _, _, b_sec = run_checked(
@@ -741,6 +756,7 @@ def main() -> int:
                         str(src),
                         "-O2",
                         "--backend=cranelift",
+                        *talqor_extra_flags,
                         "-o",
                         str(stem),
                     ],
@@ -864,6 +880,7 @@ def main() -> int:
             "batch_scale": args.batch_scale,
             "talqor_short_version": args.title_tag or talqor_short_version,
             "thinlto_active": thinlto_active,
+            "talqor_extra_flags": talqor_extra_flags,
             "host": {
                 "system": platform.system(),
                 "release": platform.release(),
@@ -885,6 +902,9 @@ def main() -> int:
                 ),
                 "phase3_perf_gate_le_1_50x_clang": (
                     bool(tq_clang_gm <= 1.50) if not math.isnan(tq_clang_gm) else None
+                ),
+                "phase3_perf_gate_le_1_05x_clang": (
+                    bool(tq_clang_gm <= 1.05) if not math.isnan(tq_clang_gm) else None
                 ),
             },
         },

@@ -269,8 +269,9 @@ fn fold_constant_branch(
     let take_then = match cond {
         MirOperand::ConstBool(value) => *value,
         MirOperand::ConstInt(value) => *value != 0,
-        MirOperand::ConstFloat(value) => *value != 0.0,
-        MirOperand::Local(_) => return None,
+        // Never fold float branch conditions (e.g. NaN != 0.0): backends expect
+        // integer/boolean conditions and MidVerifier/LowVerifier reject floats.
+        MirOperand::ConstFloat(_) | MirOperand::Local(_) => return None,
     };
 
     Some(if take_then { then_block } else { else_block })
@@ -399,5 +400,18 @@ mod tests {
             .expect("missing optimized async resume");
         assert!(after_resume.blocks.len() <= before_resume_blocks);
         assert!(after_resume.is_async_resume);
+    }
+
+    #[test]
+    fn cfg_simplify_does_not_fold_float_branch_conditions() {
+        for value in [0.0, -0.0, 1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                fold_constant_branch(&MirOperand::ConstFloat(value), 1, 2),
+                None,
+                "float branch condition {value:?} must not be folded"
+            );
+        }
+        assert_eq!(fold_constant_branch(&MirOperand::ConstBool(true), 1, 2), Some(1));
+        assert_eq!(fold_constant_branch(&MirOperand::ConstBool(false), 1, 2), Some(2));
     }
 }

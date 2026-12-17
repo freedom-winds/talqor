@@ -40,8 +40,9 @@ use super::{
     arc_cleanup_tag, backend_runtime_fast_path, build_type_meta_words, is_i64_word_ty,
     is_inline_direct_slot_base_access, is_inline_typed_list_access, runtime_signature_is,
     type_meta_symbol_name, BackendRuntimeFastPath, StackStructAnalysis, TypedBufferElement,
-    TALQOR_CONTAINER_LEN_OFFSET, TALQOR_LIST_DATA_PTR_OFFSET, TALQOR_LIST_I64_ELEMENT_BYTES,
-    TALQOR_OBJ_VTABLE_PTR_OFFSET, TALQOR_VECTOR_DATA_PTR_OFFSET, TALQOR_VECTOR_ELEMENT_BYTES,
+    TALQOR_CONTAINER_LEN_OFFSET, TALQOR_LIST_DATA_PTR_OFFSET, TALQOR_LIST_FLAGS_OFFSET,
+    TALQOR_LIST_I64_ELEMENT_BYTES, TALQOR_OBJ_VTABLE_PTR_OFFSET, TALQOR_VECTOR_DATA_PTR_OFFSET,
+    TALQOR_VECTOR_ELEMENT_BYTES,
 };
 
 // ---------------------------------------------------------------------------
@@ -62,8 +63,22 @@ impl LlvmCompiler {
         output: &Path,
         options: &LlvmCodegenOptions,
     ) -> Result<(), String> {
+        Self::compile_to_object_with_config(
+            mir,
+            output,
+            options,
+            crate::CodegenRuntimeConfig::default(),
+        )
+    }
+
+    pub fn compile_to_object_with_config(
+        mir: &MirModule,
+        output: &Path,
+        options: &LlvmCodegenOptions,
+        codegen_cfg: crate::CodegenRuntimeConfig,
+    ) -> Result<(), String> {
         let context = Context::create();
-        compile_in_context(&context, mir, output, options)
+        compile_in_context(&context, mir, output, options, codegen_cfg)
     }
 }
 
@@ -72,14 +87,24 @@ fn compile_in_context<'ctx>(
     mir: &MirModule,
     output: &Path,
     options: &LlvmCodegenOptions,
+    codegen_cfg: crate::CodegenRuntimeConfig,
 ) -> Result<(), String> {
-    let module = lower_module_in_context(context, mir)?;
+    let module = lower_module_in_context_with_config(context, mir, codegen_cfg)?;
     emit_object(&module, output, options)
 }
 
+#[cfg(test)]
 pub(super) fn lower_module_in_context<'ctx>(
     context: &'ctx Context,
     mir: &MirModule,
+) -> Result<Module<'ctx>, String> {
+    lower_module_in_context_with_config(context, mir, crate::CodegenRuntimeConfig::default())
+}
+
+pub(super) fn lower_module_in_context_with_config<'ctx>(
+    context: &'ctx Context,
+    mir: &MirModule,
+    codegen_cfg: crate::CodegenRuntimeConfig,
 ) -> Result<Module<'ctx>, String> {
     let prepared = crate::mir::low::prepare_module_for_codegen(mir);
     super::report_low_codegen_selection(&prepared);
@@ -87,7 +112,7 @@ pub(super) fn lower_module_in_context<'ctx>(
     let module = context.create_module("talqor_module");
     let builder = context.create_builder();
 
-    let mut lowering = Lowering::new(context, &module, &builder);
+    let mut lowering = Lowering::new(context, &module, &builder, codegen_cfg);
     lowering.declare_runtime_functions();
     lowering.declare_type_metadata(mir);
     lowering.declare_extern_functions(&mir.externs);
@@ -145,18 +170,25 @@ struct Lowering<'ctx, 'a> {
     module: &'a Module<'ctx>,
     builder: &'a Builder<'ctx>,
     tbaa: TalqorTbaa<'ctx>,
+    codegen_cfg: crate::CodegenRuntimeConfig,
     runtime_funcs: HashMap<String, FunctionValue<'ctx>>,
     user_funcs: HashMap<String, FunctionValue<'ctx>>,
     type_meta: HashMap<i64, GlobalValue<'ctx>>,
 }
 
 impl<'ctx, 'a> Lowering<'ctx, 'a> {
-    fn new(ctx: &'ctx Context, module: &'a Module<'ctx>, builder: &'a Builder<'ctx>) -> Self {
+    fn new(
+        ctx: &'ctx Context,
+        module: &'a Module<'ctx>,
+        builder: &'a Builder<'ctx>,
+        codegen_cfg: crate::CodegenRuntimeConfig,
+    ) -> Self {
         Self {
             ctx,
             module,
             builder,
             tbaa: TalqorTbaa::new(ctx),
+            codegen_cfg,
             runtime_funcs: HashMap::new(),
             user_funcs: HashMap::new(),
             type_meta: HashMap::new(),
@@ -801,6 +833,22 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                 None,
             ),
             ("talqor_gc_collect", &[], Some(RtTy::I64)),
+            // Milestone 3A runtime configuration, counters & SSCC hooks (ADR 0014)
+            (
+                "talqor_rt_configure",
+                &[RtTy::I64, RtTy::I64, RtTy::I64],
+                None,
+            ),
+            ("talqor_rt_apply_env_overrides", &[], None),
+            ("talqor_runtime_counters_enable", &[RtTy::I64], None),
+            ("talqor_runtime_counters_reset", &[], None),
+            ("talqor_runtime_counters_print_json", &[], None),
+            ("talqor_sscc_record_witness", &[RtTy::I64, RtTy::I64], None),
+            (
+                "talqor_rt_record_sscc_compile_stats",
+                &[RtTy::I64, RtTy::I64, RtTy::I64, RtTy::I64, RtTy::I64],
+                None,
+            ),
             // Math / builtins
             ("talqor_pow_int", &[RtTy::I64, RtTy::I64], Some(RtTy::I64)),
             ("talqor_int_decimal_len", &[RtTy::I64], Some(RtTy::I64)),
@@ -916,6 +964,7 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
             ("talqor_path_stem", &[RtTy::I64], Some(RtTy::I64)),
             ("talqor_path_extension", &[RtTy::I64], Some(RtTy::I64)),
             ("talqor_path_normalize", &[RtTy::I64], Some(RtTy::I64)),
+            ("talqor_time_now_ns", &[], Some(RtTy::I64)),
             ("talqor_time_now_ms", &[], Some(RtTy::I64)),
             ("talqor_time_now_unix", &[], Some(RtTy::F64)),
             ("talqor_time_sleep_ms", &[RtTy::I64], None),
@@ -2361,6 +2410,9 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                 ))
             }
             BackendRuntimeFastPath::ArcRetain => {
+                if !self.codegen_cfg.inline_arc_fast_paths {
+                    return None;
+                }
                 let [MirOperand::ConstInt(tag), ptr_op] = args else {
                     return None;
                 };
@@ -2381,10 +2433,15 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                 Some(i64t.const_zero().as_basic_value_enum())
             }
             BackendRuntimeFastPath::ArcRelease => {
+                if !self.codegen_cfg.inline_arc_fast_paths {
+                    return None;
+                }
                 let [MirOperand::ConstInt(tag), ptr_op] = args else {
                     return None;
                 };
-                if *tag != runtime::TAG_OBJECT
+                let eligible = *tag == runtime::TAG_OBJECT
+                    || (*tag == runtime::TAG_LIST && self.codegen_cfg.inline_list_release);
+                if !eligible
                     || arg_types.len() != 2
                     || !arg_types.iter().all(is_i64_word_ty)
                     || *ret_ty != TyKind::Void
@@ -2396,7 +2453,7 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                     let val = self
                         .load_operand_as(ptr_op, allocas, locals, i64t.into())
                         .into_int_value();
-                    self.emit_release_if_nonnull(runtime::TAG_OBJECT, val);
+                    self.emit_release_if_nonnull(*tag, val);
                 }
                 Some(i64t.const_zero().as_basic_value_enum())
             }
@@ -3183,7 +3240,9 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
             .expect("arc retain br");
 
         self.builder.position_at_end(retain_bb);
-        if tag == runtime::TAG_OBJECT || tag == runtime::TAG_LIST {
+        if self.codegen_cfg.inline_arc_fast_paths
+            && (tag == runtime::TAG_OBJECT || tag == runtime::TAG_LIST)
+        {
             let hdr_ptr = self.ptr_from_i64(val, "arc_hdr_ptr");
             let rc = self
                 .build_tbaa_load(i64t.into(), hdr_ptr, self.tbaa.arc_rc, 8, "arc_rc")
@@ -3226,18 +3285,44 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
             .expect("arc release br");
 
         self.builder.position_at_end(release_bb);
-        if tag == runtime::TAG_OBJECT {
+        let inline_fast_dec_spec = if self.codegen_cfg.inline_arc_fast_paths {
+            if tag == runtime::TAG_OBJECT {
+                Some((
+                    i64::from(TALQOR_OBJ_VTABLE_PTR_OFFSET),
+                    self.tbaa.obj_hdr,
+                    runtime::HDR_VTABLE_FAST_DEC_MASK as u64,
+                    "arc_rel_vt_ptr",
+                    "arc_rel_vt",
+                    "arc_rel_vt_fast_mask",
+                ))
+            } else if tag == runtime::TAG_LIST && self.codegen_cfg.inline_list_release {
+                Some((
+                    i64::from(TALQOR_LIST_FLAGS_OFFSET),
+                    self.tbaa.list_hdr,
+                    runtime::LIST_FLAG_FAST_DEC_MASK as u64,
+                    "arc_rel_flags_ptr",
+                    "arc_rel_flags",
+                    "arc_rel_flags_fast_mask",
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some((flags_offset, hdr_tbaa, fast_mask, ptr_name, val_name, mask_name)) =
+            inline_fast_dec_spec
+        {
             let hdr_ptr = self.ptr_from_i64(val, "arc_rel_hdr_ptr");
             let rc = self
                 .build_tbaa_load(i64t.into(), hdr_ptr, self.tbaa.arc_rc, 8, "arc_rel_rc")
                 .into_int_value();
-            let vt_ptr = self.gep_i8(
-                hdr_ptr,
-                i64::from(TALQOR_OBJ_VTABLE_PTR_OFFSET),
-                "arc_rel_vt_ptr",
-            );
-            let vt = self
-                .build_tbaa_load(i64t.into(), vt_ptr, self.tbaa.obj_hdr, 8, "arc_rel_vt")
+            // Never mark header flags/vtable_ptr `!invariant.load` because purple bits
+            // mutate across GC cycles.
+            let flags_ptr = self.gep_i8(hdr_ptr, flags_offset, ptr_name);
+            let flags_val = self
+                .build_tbaa_load(i64t.into(), flags_ptr, hdr_tbaa, 8, val_name)
                 .into_int_value();
             let rc_gt_1 = self
                 .builder
@@ -3248,17 +3333,13 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                     "arc_rel_rc_gt_1",
                 )
                 .expect("arc rel rc > 1");
-            let vt_masked = self
+            let flags_masked = self
                 .builder
-                .build_and(
-                    vt,
-                    i64t.const_int(runtime::HDR_VTABLE_FAST_DEC_MASK as u64, false),
-                    "arc_rel_vt_fast_mask",
-                )
-                .expect("arc rel vt mask");
+                .build_and(flags_val, i64t.const_int(fast_mask, false), mask_name)
+                .expect("arc rel fast mask");
             let is_acyclic_or_purple = self
                 .builder
-                .build_int_compare(IntPredicate::NE, vt_masked, zero, "arc_rel_fast_flag")
+                .build_int_compare(IntPredicate::NE, flags_masked, zero, "arc_rel_fast_flag")
                 .expect("arc rel fast flag");
             let can_fast_dec = self
                 .builder
@@ -4320,11 +4401,14 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                     .build_float_div(lf, rf, "fdiv")
                     .expect("fdiv")
                     .as_basic_value_enum(),
-                Mod => self
-                    .builder
-                    .build_float_rem(lf, rf, "frem")
-                    .expect("frem")
-                    .as_basic_value_enum(),
+                Mod => self.call_rt(
+                    "talqor_fmod",
+                    &[
+                        basic_to_meta(lf.as_basic_value_enum()),
+                        basic_to_meta(rf.as_basic_value_enum()),
+                    ],
+                    false,
+                ),
                 Pow => {
                     // Should not reach here — MIR lowers Pow to PowFloat.
                     self.builder
@@ -4512,7 +4596,32 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
             .expect("trap unreachable");
     }
 
+    fn emit_llvm_expect_false(&self, cond: IntValue<'ctx>, name: &str) -> IntValue<'ctx> {
+        let i1t = self.ctx.bool_type();
+        let expect_fn = self.module.get_function("llvm.expect.i1").unwrap_or_else(|| {
+            let ty = i1t.fn_type(&[i1t.into(), i1t.into()], false);
+            self.module.add_function("llvm.expect.i1", ty, None)
+        });
+        self.builder
+            .build_call(expect_fn, &[cond.into(), i1t.const_zero().into()], name)
+            .expect("call llvm.expect.i1")
+            .try_as_basic_value()
+            .left()
+            .expect("llvm.expect.i1 returns i1")
+            .into_int_value()
+    }
+
     fn emit_checked_sdiv(&self, li: IntValue<'ctx>, ri: IntValue<'ctx>) -> BasicValueEnum<'ctx> {
+        if let Some(c) = ri.get_sign_extended_constant() {
+            if c != 0 && c != -1 {
+                return self
+                    .builder
+                    .build_int_signed_div(li, ri, "sdiv")
+                    .expect("sdiv")
+                    .as_basic_value_enum();
+            }
+        }
+
         let function = self.current_function();
         let i64t = self.ctx.i64_type();
         let zero = i64t.const_zero();
@@ -4535,10 +4644,11 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
             .builder
             .build_and(is_min, is_neg1, "sdiv_is_ovf")
             .expect("sdiv ovf and");
-        let should_trap = self
+        let should_trap_raw = self
             .builder
             .build_or(is_zero, is_ovf, "sdiv_should_trap")
             .expect("sdiv trap or");
+        let should_trap = self.emit_llvm_expect_false(should_trap_raw, "sdiv_trap_unlikely");
 
         let trap_bb = self.ctx.append_basic_block(function, "sdiv_trap");
         let ok_bb = self.ctx.append_basic_block(function, "sdiv_ok");
@@ -4558,15 +4668,29 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
     }
 
     fn emit_checked_srem(&self, li: IntValue<'ctx>, ri: IntValue<'ctx>) -> BasicValueEnum<'ctx> {
-        let function = self.current_function();
         let i64t = self.ctx.i64_type();
         let zero = i64t.const_zero();
+        if let Some(c) = ri.get_sign_extended_constant() {
+            if c == -1 {
+                return zero.as_basic_value_enum();
+            }
+            if c != 0 {
+                return self
+                    .builder
+                    .build_int_signed_rem(li, ri, "srem")
+                    .expect("srem")
+                    .as_basic_value_enum();
+            }
+        }
+
+        let function = self.current_function();
         let neg_one = i64t.const_int((-1i64) as u64, true);
 
-        let is_zero = self
+        let is_zero_raw = self
             .builder
             .build_int_compare(IntPredicate::EQ, ri, zero, "srem_is_zero")
             .expect("srem zero compare");
+        let is_zero = self.emit_llvm_expect_false(is_zero_raw, "srem_trap_unlikely");
 
         let trap_bb = self.ctx.append_basic_block(function, "srem_trap");
         let nonzero_bb = self.ctx.append_basic_block(function, "srem_nonzero");
@@ -4648,7 +4772,10 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                 .builder
                 .build_load(i64t, allocas[i], "arc_load")
                 .expect("arc load");
-            if tag == runtime::TAG_OBJECT {
+            let inline_eligible = self.codegen_cfg.inline_arc_fast_paths
+                && (tag == runtime::TAG_OBJECT
+                    || (tag == runtime::TAG_LIST && self.codegen_cfg.inline_list_release));
+            if inline_eligible {
                 self.emit_release_if_nonnull(tag, ptr_val.into_int_value());
             } else {
                 let tag_val = i64t.const_int(tag as u64, true).as_basic_value_enum();
@@ -4684,8 +4811,13 @@ impl<'ctx, 'a> Lowering<'ctx, 'a> {
                     .build_load(i64t, field_ptr, "arc_slot_ptr")
                     .expect("load stack struct arc slot")
                     .into_int_value();
-                if !is_dyn && tag_or_dyn == runtime::TAG_OBJECT {
-                    self.emit_release_if_nonnull(runtime::TAG_OBJECT, inner_ptr);
+                let inline_slot_eligible = !is_dyn
+                    && self.codegen_cfg.inline_arc_fast_paths
+                    && (tag_or_dyn == runtime::TAG_OBJECT
+                        || (tag_or_dyn == runtime::TAG_LIST
+                            && self.codegen_cfg.inline_list_release));
+                if inline_slot_eligible {
+                    self.emit_release_if_nonnull(tag_or_dyn, inner_ptr);
                     continue;
                 }
                 let function = self.current_function();
@@ -7717,5 +7849,421 @@ class WeakHolder {
             .expect("emit LLVM AOT object for v1.8 Phase 2 inline ARC & math");
         assert!(std::fs::metadata(&llvm_obj).unwrap().len() > 0);
         let _ = std::fs::remove_file(&llvm_obj);
+    }
+
+    #[test]
+    fn llvm_inlines_tag_list_release_fast_path_and_honors_ablation_and_counters_and_parity() {
+        use std::collections::HashSet;
+
+        use crate::ast::BinaryOp;
+        use crate::hir::TyKind;
+        use crate::mir::*;
+        use crate::runtime;
+
+        assert_eq!(super::TALQOR_LIST_FLAGS_OFFSET, 40);
+        assert_eq!(runtime::LIST_FLAG_FAST_DEC_MASK as u64, 66);
+
+        let list_arc_fn = MirFunction {
+            name: "list_release_sites".into(),
+            sig: MirFuncSig {
+                params: vec![TyKind::Int64, TyKind::Int64],
+                return_ty: TyKind::Int64,
+            },
+            locals: vec![
+                MirLocal {
+                    id: 0,
+                    name: "holder".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 1,
+                    name: "target_list".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 2,
+                    name: "cleanup_list".into(),
+                    ty: TyKind::list_of(TyKind::Int64),
+                },
+                MirLocal {
+                    id: 3,
+                    name: "tmp".into(),
+                    ty: TyKind::Int64,
+                },
+            ],
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![
+                    MirStmt::Assign(
+                        3,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_intrinsic_obj_store_ptr".into(),
+                            args: vec![
+                                MirOperand::Local(0),
+                                MirOperand::ConstInt(24),
+                                MirOperand::ConstInt(runtime::TAG_LIST),
+                                MirOperand::ConstInt(0),
+                                MirOperand::ConstInt(0),
+                                MirOperand::ConstInt(0),
+                            ],
+                            arg_types: vec![
+                                TyKind::Int64,
+                                TyKind::Int64,
+                                TyKind::Int64,
+                                TyKind::Int64,
+                                TyKind::Int64,
+                                TyKind::Int64,
+                            ],
+                            ret_ty: TyKind::Void,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        3,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_arc_retain".into(),
+                            args: vec![
+                                MirOperand::ConstInt(runtime::TAG_LIST),
+                                MirOperand::Local(1),
+                            ],
+                            arg_types: vec![TyKind::Int64, TyKind::Int64],
+                            ret_ty: TyKind::Void,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        3,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_arc_release".into(),
+                            args: vec![
+                                MirOperand::ConstInt(runtime::TAG_LIST),
+                                MirOperand::Local(1),
+                            ],
+                            arg_types: vec![TyKind::Int64, TyKind::Int64],
+                            ret_ty: TyKind::Void,
+                        },
+                    ),
+                    MirStmt::Assign(2, MirRValue::Use(MirOperand::Local(1))),
+                ],
+                terminator: Some(MirTerminator::Return(MirOperand::ConstInt(0))),
+            }],
+            is_closure_body: false,
+            is_async_resume: false,
+            moved_locals: HashSet::from([0, 1]),
+        };
+
+        let const_div_fn = MirFunction {
+            name: "const_div_rem_and_time".into(),
+            sig: MirFuncSig {
+                params: vec![TyKind::Int64, TyKind::Float64, TyKind::Float64],
+                return_ty: TyKind::Int64,
+            },
+            locals: vec![
+                MirLocal {
+                    id: 0,
+                    name: "x".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 1,
+                    name: "a".into(),
+                    ty: TyKind::Float64,
+                },
+                MirLocal {
+                    id: 2,
+                    name: "b".into(),
+                    ty: TyKind::Float64,
+                },
+                MirLocal {
+                    id: 3,
+                    name: "d2".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 4,
+                    name: "r2".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 5,
+                    name: "rm1".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 6,
+                    name: "fm".into(),
+                    ty: TyKind::Float64,
+                },
+                MirLocal {
+                    id: 7,
+                    name: "t".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 8,
+                    name: "out".into(),
+                    ty: TyKind::Int64,
+                },
+            ],
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![
+                    MirStmt::Assign(
+                        3,
+                        MirRValue::BinaryOp(
+                            BinaryOp::Div,
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(2),
+                            TyKind::Int64,
+                        ),
+                    ),
+                    MirStmt::Assign(
+                        4,
+                        MirRValue::BinaryOp(
+                            BinaryOp::Mod,
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(2),
+                            TyKind::Int64,
+                        ),
+                    ),
+                    MirStmt::Assign(
+                        5,
+                        MirRValue::BinaryOp(
+                            BinaryOp::Mod,
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(-1),
+                            TyKind::Int64,
+                        ),
+                    ),
+                    MirStmt::Assign(
+                        6,
+                        MirRValue::BinaryOp(
+                            BinaryOp::Mod,
+                            MirOperand::Local(1),
+                            MirOperand::Local(2),
+                            TyKind::Float64,
+                        ),
+                    ),
+                    MirStmt::Assign(
+                        7,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_time_now_ns".into(),
+                            args: vec![],
+                            arg_types: vec![],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        8,
+                        MirRValue::BinaryOp(
+                            BinaryOp::Add,
+                            MirOperand::Local(3),
+                            MirOperand::Local(4),
+                            TyKind::Int64,
+                        ),
+                    ),
+                    MirStmt::Assign(
+                        8,
+                        MirRValue::BinaryOp(
+                            BinaryOp::Add,
+                            MirOperand::Local(8),
+                            MirOperand::Local(5),
+                            TyKind::Int64,
+                        ),
+                    ),
+                    MirStmt::Assign(
+                        8,
+                        MirRValue::BinaryOp(
+                            BinaryOp::Add,
+                            MirOperand::Local(8),
+                            MirOperand::Local(7),
+                            TyKind::Int64,
+                        ),
+                    ),
+                ],
+                terminator: Some(MirTerminator::Return(MirOperand::Local(8))),
+            }],
+            is_closure_body: false,
+            is_async_resume: false,
+            moved_locals: Default::default(),
+        };
+
+        let div_zero_fn = MirFunction {
+            name: "const_div_zero_guards".into(),
+            sig: MirFuncSig {
+                params: vec![TyKind::Int64],
+                return_ty: TyKind::Int64,
+            },
+            locals: vec![
+                MirLocal {
+                    id: 0,
+                    name: "x".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 1,
+                    name: "q".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 2,
+                    name: "r".into(),
+                    ty: TyKind::Int64,
+                },
+            ],
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![
+                    MirStmt::Assign(
+                        1,
+                        MirRValue::BinaryOp(
+                            BinaryOp::Div,
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(0),
+                            TyKind::Int64,
+                        ),
+                    ),
+                    MirStmt::Assign(
+                        2,
+                        MirRValue::BinaryOp(
+                            BinaryOp::Mod,
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(0),
+                            TyKind::Int64,
+                        ),
+                    ),
+                ],
+                terminator: Some(MirTerminator::Return(MirOperand::Local(2))),
+            }],
+            is_closure_body: false,
+            is_async_resume: false,
+            moved_locals: Default::default(),
+        };
+
+        let mir = MirModule {
+            externs: vec![],
+            type_layouts: Default::default(),
+            functions: vec![
+                list_arc_fn,
+                const_div_fn,
+                div_zero_fn,
+                MirFunction {
+                    name: "__talqor_main".into(),
+                    sig: MirFuncSig {
+                        params: vec![],
+                        return_ty: TyKind::Void,
+                    },
+                    locals: vec![],
+                    blocks: vec![MirBlock {
+                        id: 0,
+                        stmts: vec![],
+                        terminator: Some(MirTerminator::ReturnVoid),
+                    }],
+                    is_closure_body: false,
+                    is_async_resume: false,
+                    moved_locals: Default::default(),
+                },
+            ],
+        };
+
+        // 1. Default config: inline TAG_LIST release (+40 flags & 66) at all 3 sites,
+        //    constant-divisor sdiv/srem fast-path, talqor_fmod (no frem), and talqor_time_now_ns.
+        let ir = lower_mir_to_ir(&mir);
+        let list_body = extract_llvm_fn(&ir, "list_release_sites");
+        assert_eq!(
+            list_body.matches("label %arc_rel_fast_dec").count(),
+            3,
+            "expected 3 TAG_LIST fast_dec sites:\n{}",
+            list_body
+        );
+        assert!(
+            list_body.contains("getelementptr inbounds i8, ptr %arc_rel_hdr_ptr, i64 40")
+                && list_body.contains("and i64 %arc_rel_flags, 66")
+                && list_body.contains("icmp sgt i64 %arc_rel_rc, 1")
+                && !list_body.contains("!invariant.load"),
+            "expected TAG_LIST +40 flags & 66 fast_dec without !invariant.load:\n{}",
+            list_body
+        );
+        assert!(
+            !list_body.contains("call void @talqor_arc_retain("),
+            "expected inline TAG_LIST retain in default config:\n{}",
+            list_body
+        );
+
+        let math_body = extract_llvm_fn(&ir, "const_div_rem_and_time");
+        assert!(
+            math_body.contains("= sdiv i64 ")
+                && math_body.contains("= srem i64 ")
+                && !math_body.contains("@llvm.trap()")
+                && math_body.contains("call double @talqor_fmod(double ")
+                && !math_body.contains("frem double")
+                && math_body.contains("call i64 @talqor_time_now_ns()"),
+            "expected constant-divisor fast-path, talqor_fmod, and now_ns:\n{}",
+            math_body
+        );
+
+        let div0_body = extract_llvm_fn(&ir, "const_div_zero_guards");
+        assert_eq!(
+            div0_body.matches("call void @llvm.trap()").count(),
+            2,
+            "expected constant 0 divisors to still emit @llvm.trap():\n{}",
+            div0_body
+        );
+
+        // 2. Ablation `--no-inline-list-release`: no TAG_LIST fast_dec, retain still inlined.
+        let ctx_abl = inkwell::context::Context::create();
+        let ir_abl = super::lower_module_in_context_with_config(
+            &ctx_abl,
+            &mir,
+            crate::CodegenRuntimeConfig {
+                inline_list_release: false,
+                ..Default::default()
+            },
+        )
+        .expect("lower ablated llvm ir")
+        .print_to_string()
+        .to_string();
+        let list_body_abl = extract_llvm_fn(&ir_abl, "list_release_sites");
+        assert_eq!(
+            list_body_abl.matches("label %arc_rel_fast_dec").count(),
+            0,
+            "expected 0 TAG_LIST fast_dec sites when inline_list_release=false:\n{}",
+            list_body_abl
+        );
+        assert!(
+            !list_body_abl.contains("call void @talqor_arc_retain("),
+            "retain should remain inlined when only inline_list_release is ablated:\n{}",
+            list_body_abl
+        );
+
+        // 3. `--runtime-counters-json` (`inline_arc_fast_paths = false`): disables BOTH inline
+        //    retain and inline release so AOT runtime counters are exact.
+        let ctx_cnt = inkwell::context::Context::create();
+        let ir_cnt = super::lower_module_in_context_with_config(
+            &ctx_cnt,
+            &mir,
+            crate::CodegenRuntimeConfig {
+                inline_arc_fast_paths: false,
+                inline_list_release: false,
+                ..Default::default()
+            },
+        )
+        .expect("lower counter-exact llvm ir")
+        .print_to_string()
+        .to_string();
+        let list_body_cnt = extract_llvm_fn(&ir_cnt, "list_release_sites");
+        assert_eq!(
+            list_body_cnt.matches("label %arc_rel_fast_dec").count(),
+            0
+        );
+        assert!(
+            list_body_cnt.contains("call void @talqor_arc_retain("),
+            "expected C talqor_arc_retain when inline_arc_fast_paths=false:\n{}",
+            list_body_cnt
+        );
+        assert_eq!(
+            list_body_cnt.matches("call void @talqor_arc_release(").count(),
+            3,
+            "expected all 3 releases to call talqor_arc_release when inline_arc_fast_paths=false:\n{}",
+            list_body_cnt
+        );
     }
 }

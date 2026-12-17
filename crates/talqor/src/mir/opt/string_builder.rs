@@ -2876,36 +2876,37 @@ print(driver("Mandelbrot", []));
 
             assert_eq!(crate::runtime::talqor_list_len(sink_list), 5);
             let raw_sink = unsafe { &*(sink_list as *const crate::runtime::TalqorList) };
+            let raw_sink_data = crate::runtime::talqor_list_data_slice(raw_sink);
 
-            let s1 = unsafe { &*(raw_sink.data[0] as *const crate::runtime::TalqorString) };
+            let s1 = unsafe { &*(raw_sink_data[0] as *const crate::runtime::TalqorString) };
             assert_eq!(s1.value, "PASS Mandelbrot = 191");
             assert_eq!(
                 s1.ref_count, 1,
                 "flat StringBuilderFinish return must have ref_count == 1"
             );
 
-            let s2 = unsafe { &*(raw_sink.data[1] as *const crate::runtime::TalqorString) };
+            let s2 = unsafe { &*(raw_sink_data[1] as *const crate::runtime::TalqorString) };
             assert_eq!(s2.value, "Mandelbrot:0;Mandelbrot:1;Mandelbrot:2;");
             assert_eq!(
                 s2.ref_count, 1,
                 "loop-carried initially-empty StringBuilderFinish return must have ref_count == 1"
             );
 
-            let s3 = unsafe { &*(raw_sink.data[2] as *const crate::runtime::TalqorString) };
+            let s3 = unsafe { &*(raw_sink_data[2] as *const crate::runtime::TalqorString) };
             assert_eq!(s3.value, "HEAD|Mandelbrot0|Mandelbrot1|");
             assert_eq!(
                 s3.ref_count, 1,
                 "loop-carried seeded StringBuilderFinish return must have ref_count == 1"
             );
 
-            let s4 = unsafe { &*(raw_sink.data[3] as *const crate::runtime::TalqorString) };
+            let s4 = unsafe { &*(raw_sink_data[3] as *const crate::runtime::TalqorString) };
             assert_eq!(s4.value, "");
             assert_eq!(
                 s4.ref_count, 1,
                 "0-trip loop-carried StringBuilderFinish return must have ref_count == 1"
             );
 
-            let s5 = unsafe { &*(raw_sink.data[4] as *const crate::runtime::TalqorString) };
+            let s5 = unsafe { &*(raw_sink_data[4] as *const crate::runtime::TalqorString) };
             assert_eq!(s5.value, "PASS Mandelbrot = 191");
             assert_eq!(
                 s5.ref_count, 1,

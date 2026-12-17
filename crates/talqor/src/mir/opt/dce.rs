@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
+use crate::ast::BinaryOp;
 use crate::hir::TyKind;
-use crate::mir::{LocalId, MirFunction, MirModule, MirOperand, MirRValue, MirStmt};
+use crate::mir::{LocalId, MirFunction, MirLocal, MirModule, MirOperand, MirRValue, MirStmt};
 
 use super::analysis_manager::PreservedAnalyses;
 use super::effect::{classify_runtime_call, RuntimeEffect};
@@ -74,7 +75,7 @@ fn eliminate_dead_assignments(
                         );
                     if !live.contains(dst)
                         && !keep_for_arc_cleanup
-                        && is_safe_to_delete_when_dead(rvalue)
+                        && is_safe_to_delete_when_dead(rvalue, &func.locals)
                     {
                         changed = true;
                         continue;
@@ -149,8 +150,43 @@ fn apply_liveness_transfer(dst: LocalId, rvalue: &MirRValue, live: &mut HashSet<
     live.extend(locals_used_in_rvalue(rvalue));
 }
 
-fn is_safe_to_delete_when_dead(rvalue: &MirRValue) -> bool {
+fn is_float_operand(operand: &MirOperand, locals: &[MirLocal]) -> bool {
+    match operand {
+        MirOperand::ConstFloat(_) => true,
+        MirOperand::Local(id) => locals
+            .get(*id as usize)
+            .is_some_and(|local| local.ty == TyKind::Float64),
+        MirOperand::ConstInt(_) | MirOperand::ConstBool(_) => false,
+    }
+}
+
+fn is_non_trapping_div_or_mod(
+    op: BinaryOp,
+    left: &MirOperand,
+    right: &MirOperand,
+    locals: &[MirLocal],
+) -> bool {
+    if is_float_operand(left, locals) || is_float_operand(right, locals) {
+        return true;
+    }
+    match (op, right) {
+        // Both Cranelift `srem` and LLVM `emit_checked_srem` trap only on `% 0`
+        // and evaluate `i64::MIN % -1` to `0` (ADR 0014 §4.1.5).
+        (BinaryOp::Mod, MirOperand::ConstInt(divisor)) => *divisor != 0,
+        // Both backends trap on `/ 0` and `i64::MIN / -1`.
+        (BinaryOp::Div, MirOperand::ConstInt(divisor)) => {
+            *divisor != 0
+                && (*divisor != -1 || matches!(left, MirOperand::ConstInt(lhs) if *lhs != i64::MIN))
+        }
+        _ => false,
+    }
+}
+
+fn is_safe_to_delete_when_dead(rvalue: &MirRValue, locals: &[MirLocal]) -> bool {
     match rvalue {
+        MirRValue::BinaryOp(op @ (BinaryOp::Div | BinaryOp::Mod), left, right, _) => {
+            is_non_trapping_div_or_mod(*op, left, right, locals)
+        }
         MirRValue::Use(_)
         | MirRValue::BinaryOp(_, _, _, _)
         | MirRValue::UnaryOp(_, _, _)
@@ -1222,5 +1258,150 @@ mod tests {
         assert!(callees.contains(&"talqor_weak_load"));
         assert!(callees.contains(&"talqor_obj_store_weak"));
         assert!(callees.contains(&"talqor_obj_load_weak"));
+    }
+
+    #[test]
+    fn dce_preserves_potentially_trapping_int_div_and_mod_but_drops_safe_ones() {
+        let locals = vec![
+            MirLocal {
+                id: 0,
+                name: "x".to_string(),
+                ty: TyKind::Int64,
+            },
+            MirLocal {
+                id: 1,
+                name: "y".to_string(),
+                ty: TyKind::Int64,
+            },
+            MirLocal {
+                id: 2,
+                name: "dead_i".to_string(),
+                ty: TyKind::Int64,
+            },
+            MirLocal {
+                id: 3,
+                name: "dead_f".to_string(),
+                ty: TyKind::Float64,
+            },
+        ];
+        let mut module = single_block_module(
+            vec![
+                // Must be preserved (may trap):
+                MirStmt::Assign(
+                    2,
+                    MirRValue::BinaryOp(
+                        BinaryOp::Div,
+                        MirOperand::ConstInt(1),
+                        MirOperand::ConstInt(0),
+                        TyKind::Int64,
+                    ),
+                ),
+                MirStmt::Assign(
+                    2,
+                    MirRValue::BinaryOp(
+                        BinaryOp::Mod,
+                        MirOperand::ConstInt(1),
+                        MirOperand::ConstInt(0),
+                        TyKind::Int64,
+                    ),
+                ),
+                MirStmt::Assign(
+                    2,
+                    MirRValue::BinaryOp(
+                        BinaryOp::Div,
+                        MirOperand::ConstInt(i64::MIN),
+                        MirOperand::ConstInt(-1),
+                        TyKind::Int64,
+                    ),
+                ),
+                MirStmt::Assign(
+                    2,
+                    MirRValue::BinaryOp(
+                        BinaryOp::Div,
+                        MirOperand::Local(0),
+                        MirOperand::ConstInt(-1),
+                        TyKind::Int64,
+                    ),
+                ),
+                MirStmt::Assign(
+                    2,
+                    MirRValue::BinaryOp(
+                        BinaryOp::Div,
+                        MirOperand::Local(0),
+                        MirOperand::Local(1),
+                        TyKind::Int64,
+                    ),
+                ),
+                MirStmt::Assign(
+                    2,
+                    MirRValue::BinaryOp(
+                        BinaryOp::Mod,
+                        MirOperand::Local(0),
+                        MirOperand::Local(1),
+                        TyKind::Int64,
+                    ),
+                ),
+                // Must be deleted (proven non-trapping):
+                MirStmt::Assign(
+                    2,
+                    MirRValue::BinaryOp(
+                        BinaryOp::Div,
+                        MirOperand::Local(0),
+                        MirOperand::ConstInt(2),
+                        TyKind::Int64,
+                    ),
+                ),
+                MirStmt::Assign(
+                    2,
+                    MirRValue::BinaryOp(
+                        BinaryOp::Mod,
+                        MirOperand::Local(0),
+                        MirOperand::ConstInt(2),
+                        TyKind::Int64,
+                    ),
+                ),
+                MirStmt::Assign(
+                    2,
+                    MirRValue::BinaryOp(
+                        BinaryOp::Mod,
+                        MirOperand::Local(0),
+                        MirOperand::ConstInt(-1),
+                        TyKind::Int64,
+                    ),
+                ),
+                MirStmt::Assign(
+                    2,
+                    MirRValue::BinaryOp(
+                        BinaryOp::Mod,
+                        MirOperand::ConstInt(i64::MIN),
+                        MirOperand::ConstInt(-1),
+                        TyKind::Int64,
+                    ),
+                ),
+                MirStmt::Assign(
+                    2,
+                    MirRValue::BinaryOp(
+                        BinaryOp::Div,
+                        MirOperand::ConstInt(10),
+                        MirOperand::ConstInt(-1),
+                        TyKind::Int64,
+                    ),
+                ),
+                MirStmt::Assign(
+                    3,
+                    MirRValue::BinaryOp(
+                        BinaryOp::Div,
+                        MirOperand::ConstFloat(1.0),
+                        MirOperand::ConstFloat(0.0),
+                        TyKind::Float64,
+                    ),
+                ),
+            ],
+            locals,
+        );
+
+        let result = DeadAssignElimPass.run(&mut module, &mut PassContext::new(OptLevel::O1));
+        assert!(result.changed);
+        assert_eq!(module.functions[0].blocks[0].stmts.len(), 6);
     }
 }

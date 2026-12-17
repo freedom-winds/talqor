@@ -2842,7 +2842,8 @@ mod tests {
 
         assert_eq!(crate::runtime::talqor_list_len(sink_list), 2);
         let raw_sink = unsafe { &*(sink_list as *const crate::runtime::TalqorList) };
-        let pair_list = raw_sink.data[0];
+        let raw_sink_data = crate::runtime::talqor_list_data_slice(raw_sink);
+        let pair_list = raw_sink_data[0];
         assert_ne!(pair_list, 0);
         let raw_pair = unsafe { &*(pair_list as *const crate::runtime::TalqorList) };
         assert_eq!(
@@ -2853,7 +2854,7 @@ mod tests {
         assert_eq!(crate::runtime::talqor_list_get_data(pair_list, 0), 7);
         assert_eq!(crate::runtime::talqor_list_get_data(pair_list, 1), 17);
 
-        let out_list = raw_sink.data[1];
+        let out_list = raw_sink_data[1];
         assert_ne!(out_list, 0);
         let raw_out = unsafe { &*(out_list as *const crate::runtime::TalqorList) };
         assert_eq!(

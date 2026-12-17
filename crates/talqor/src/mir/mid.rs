@@ -103,7 +103,10 @@ pub struct MidValue {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MidValueDefinition {
     Parameter { index: usize },
-    Undef,
+    /// Deterministic all-zero entry value for an unassigned non-parameter local
+    /// (`0`, `+0.0`, `false`, null pointer `0`, `Unit`, raw `0i64` for `Any` and
+    /// scalar `Nullable`, or an unused `Void` anchor). Never LLVM `undef`/`poison`.
+    ZeroInit,
     BlockParam { block: BlockId },
     Instruction { block: BlockId, index: usize },
 }
@@ -271,6 +274,9 @@ fn place_block_params(
 
     let mut params = vec![BTreeSet::new(); func.blocks.len()];
     for local in 0..func.locals.len() as LocalId {
+        if func.locals[local as usize].ty == TyKind::Void {
+            continue;
+        }
         let mut work = def_blocks[local as usize]
             .iter()
             .copied()
@@ -336,7 +342,7 @@ impl<'a> MidBuilder<'a> {
             let definition = if index < source.sig.params.len() {
                 MidValueDefinition::Parameter { index }
             } else {
-                MidValueDefinition::Undef
+                MidValueDefinition::ZeroInit
             };
             let value = builder.new_value(local.ty.clone(), Some(local.id), definition);
             builder.value_stacks[index].push(value);
@@ -401,7 +407,7 @@ impl<'a> MidBuilder<'a> {
         for (index, stmt) in self.source.blocks[block as usize].stmts.iter().enumerate() {
             let MirStmt::Assign(dst, rvalue) = stmt;
             let rewritten = self.rewrite_rvalue(rvalue)?;
-            let effect = effect_for_rvalue(rvalue);
+            let effect = effect_for_rvalue(rvalue, &self.source.locals);
             let effect_flow = if effect.requires_token() {
                 let output = self.new_effect(MidEffectDefinition::Instruction { block, index });
                 let flow = MidEffectFlow {
@@ -620,8 +626,64 @@ impl<'a> MidBuilder<'a> {
     }
 }
 
-fn effect_for_rvalue(rvalue: &MirRValue) -> MidEffectKind {
+/// Returns `true` iff a non-float `Div` or `Mod` is statically proven never to trap
+/// (`Mod` traps on `% 0` and evaluates `i64::MIN % -1` to `0`; `Div` traps on `/ 0`
+/// and `i64::MIN / -1`, per ADR 0014 §4.1.5). Shared by MidMIR and LowMIR effect
+/// classification so both IRs thread identical effect tokens.
+pub(crate) fn is_safe_const_int_div_mod(
+    op: BinaryOp,
+    left_const: Option<i64>,
+    right_const: Option<i64>,
+) -> bool {
+    match (op, right_const) {
+        (BinaryOp::Mod, Some(divisor)) => divisor != 0,
+        (BinaryOp::Div, Some(divisor)) => {
+            divisor != 0 && (divisor != -1 || matches!(left_const, Some(lhs) if lhs != i64::MIN))
+        }
+        _ => false,
+    }
+}
+
+fn mir_operand_is_float(operand: &MirOperand, locals: &[MirLocal]) -> bool {
+    match operand {
+        MirOperand::ConstFloat(_) => true,
+        MirOperand::Local(id) => locals
+            .get(*id as usize)
+            .is_some_and(|local| local.ty == TyKind::Float64),
+        MirOperand::ConstInt(_) | MirOperand::ConstBool(_) => false,
+    }
+}
+
+fn mir_operand_const_int(operand: &MirOperand) -> Option<i64> {
+    match operand {
+        MirOperand::ConstInt(value) => Some(*value),
+        _ => None,
+    }
+}
+
+fn mid_operand_const_int(operand: &MidOperand) -> Option<i64> {
+    match operand.kind {
+        MidOperandKind::ConstInt(value) => Some(value),
+        _ => None,
+    }
+}
+
+fn effect_for_rvalue(rvalue: &MirRValue, locals: &[MirLocal]) -> MidEffectKind {
     match rvalue {
+        MirRValue::BinaryOp(op @ (BinaryOp::Div | BinaryOp::Mod), left, right, _) => {
+            if mir_operand_is_float(left, locals)
+                || mir_operand_is_float(right, locals)
+                || is_safe_const_int_div_mod(
+                    *op,
+                    mir_operand_const_int(left),
+                    mir_operand_const_int(right),
+                )
+            {
+                MidEffectKind::Pure
+            } else {
+                MidEffectKind::Control
+            }
+        }
         MirRValue::Use(_)
         | MirRValue::BinaryOp(..)
         | MirRValue::UnaryOp(..)
@@ -779,14 +841,14 @@ impl<'a> MidVerifier<'a> {
                             .fail(format!("source local %{local} has multiple initial values"));
                     }
                 }
-                MidValueDefinition::Undef => {
+                MidValueDefinition::ZeroInit => {
                     let Some(local) = value.source_local else {
-                        return self.fail(format!("undef v{} has no source local", value.id));
+                        return self.fail(format!("zero-init v{} has no source local", value.id));
                     };
                     let source = self.source_local(local)?;
                     if (local as usize) < self.function.sig.params.len() || value.ty != source.ty {
                         return self.fail(format!(
-                            "undef v{} has inconsistent local or type",
+                            "zero-init v{} has inconsistent local or type",
                             value.id
                         ));
                     }
@@ -977,6 +1039,12 @@ impl<'a> MidVerifier<'a> {
     fn verify_block_params(&self, block: &MidBlock) -> Result<(), String> {
         let mut locals = HashSet::new();
         for param in &block.params {
+            if param.ty == TyKind::Void {
+                return self.fail(format!(
+                    "block parameter v{} in b{} cannot have Void type",
+                    param.value, block.id
+                ));
+            }
             let value = self.value(param.value)?;
             let source = self.source_local(param.source_local)?;
             if !locals.insert(param.source_local) {
@@ -1218,7 +1286,13 @@ impl<'a> MidVerifier<'a> {
                 }
             }
             MidMemoryOp::Guard(condition) | MidMemoryOp::Assume(condition) => {
-                self.expect_type(condition, &TyKind::Bool, site, "memory condition")?;
+                self.verify_operand(condition, site)?;
+                if condition.ty != TyKind::Bool {
+                    return self.fail(format!(
+                        "memory condition has type {:?}, expected Bool",
+                        condition.ty
+                    ));
+                }
                 if !matches!(result_ty, TyKind::None | TyKind::Void | TyKind::Int64) {
                     return self.fail(format!("guard result has invalid type {result_ty:?}"));
                 }
@@ -1283,7 +1357,19 @@ impl<'a> MidVerifier<'a> {
         match &block.terminator {
             MidTerminator::Return(operand) => {
                 self.verify_operand(operand, site)?;
-                if !abi_compatible(&operand.ty, &self.function.sig.return_ty) {
+                let ret_ty = &self.function.sig.return_ty;
+                let bool_mismatch = (operand.ty == TyKind::Bool) != (*ret_ty == TyKind::Bool);
+                let valid = if *ret_ty == TyKind::Void || bool_mismatch {
+                    false
+                } else if *ret_ty == TyKind::Float64 {
+                    operand.ty == TyKind::Float64
+                } else if matches!(ret_ty, TyKind::Nullable(inner) if !inner.is_pointer()) {
+                    operand.ty == *ret_ty
+                        || matches!(operand.ty, TyKind::Int64 | TyKind::Any | TyKind::None)
+                } else {
+                    abi_compatible(&operand.ty, ret_ty)
+                };
+                if !valid {
                     return self.fail(format!(
                         "return in b{} has type {:?}, function returns {:?}",
                         block.id, operand.ty, self.function.sig.return_ty
@@ -1291,7 +1377,9 @@ impl<'a> MidVerifier<'a> {
                 }
             }
             MidTerminator::ReturnVoid => {
-                if !matches!(self.function.sig.return_ty, TyKind::Void | TyKind::None) {
+                // `TyKind::None` lowers to a non-void `i64` return ABI in both backends,
+                // so only `TyKind::Void` may terminate with `ReturnVoid` (ADR 0014 §4.1).
+                if self.function.sig.return_ty != TyKind::Void {
                     return self.fail(format!(
                         "void return in b{} for function returning {:?}",
                         block.id, self.function.sig.return_ty
@@ -1304,7 +1392,13 @@ impl<'a> MidVerifier<'a> {
                 then_block,
                 else_block,
             } => {
-                self.expect_type(cond, &TyKind::Bool, site, "branch condition")?;
+                self.verify_operand(cond, site)?;
+                if cond.ty != TyKind::Bool {
+                    return self.fail(format!(
+                        "branch condition has type {:?}, expected Bool",
+                        cond.ty
+                    ));
+                }
                 self.verify_cfg_edge(block.id, *then_block)?;
                 self.verify_cfg_edge(block.id, *else_block)?;
             }
@@ -1327,6 +1421,9 @@ impl<'a> MidVerifier<'a> {
     }
 
     fn verify_operand(&self, operand: &MidOperand, site: UseSite) -> Result<(), String> {
+        if operand.ty == TyKind::Void {
+            return self.fail(format!("void operand cannot be used at {}", site.display()));
+        }
         match operand.kind {
             MidOperandKind::Value(value_id) => {
                 let value = self.value(value_id)?;
@@ -1359,7 +1456,7 @@ impl<'a> MidVerifier<'a> {
 
     fn value_dominates(&self, value: &MidValue, site: UseSite) -> bool {
         match value.definition {
-            MidValueDefinition::Parameter { .. } | MidValueDefinition::Undef => true,
+            MidValueDefinition::Parameter { .. } | MidValueDefinition::ZeroInit => true,
             MidValueDefinition::BlockParam { block } => {
                 self.dominators[site.block() as usize].contains(&block)
             }
@@ -1577,6 +1674,20 @@ fn compute_mid_dominators(predecessors: &[BTreeSet<BlockId>]) -> Vec<BTreeSet<Bl
 
 fn effect_for_mid_rvalue(rvalue: &MidRValue) -> MidEffectKind {
     match rvalue {
+        MidRValue::BinaryOp(op @ (BinaryOp::Div | BinaryOp::Mod), left, right, _) => {
+            if left.ty == TyKind::Float64
+                || right.ty == TyKind::Float64
+                || is_safe_const_int_div_mod(
+                    *op,
+                    mid_operand_const_int(left),
+                    mid_operand_const_int(right),
+                )
+            {
+                MidEffectKind::Pure
+            } else {
+                MidEffectKind::Control
+            }
+        }
         MidRValue::Use(_)
         | MidRValue::BinaryOp(..)
         | MidRValue::UnaryOp(..)
@@ -2052,5 +2163,252 @@ mod tests {
 
         let mid = MidFunction::from_mir(&mir).expect("valid Milestone 1B MidMIR");
         mid.verify().expect("MidVerifier accepts Milestone 1B types");
+    }
+
+    #[test]
+    fn unassigned_locals_use_zero_init_and_void_operands_are_rejected() {
+        let mir = function(
+            "zero_init_and_void",
+            vec![],
+            TyKind::Void,
+            vec![local(0, "x", TyKind::Int64), local(1, "v", TyKind::Void)],
+            vec![block(0, vec![], MirTerminator::ReturnVoid)],
+        );
+        let mut mid = MidFunction::from_mir(&mir).expect("valid MidMIR");
+        assert_eq!(mid.values[0].definition, MidValueDefinition::ZeroInit);
+        assert_eq!(mid.values[1].definition, MidValueDefinition::ZeroInit);
+
+        mid.blocks[0].terminator =
+            MidTerminator::Return(MidOperand::value(mid.values[1].id, TyKind::Void));
+        let err = mid.verify().expect_err("void operand must be rejected");
+        assert!(err.contains("void operand"), "{err}");
+    }
+
+    #[test]
+    fn verifier_enforces_strict_bool_conditions_and_return_contracts() {
+        // Branch condition rejects `Any`.
+        let mut mid = MidFunction::from_mir(&function(
+            "any_branch",
+            vec![TyKind::Any],
+            TyKind::Void,
+            vec![local(0, "c", TyKind::Any)],
+            vec![
+                block(0, vec![], MirTerminator::Goto(1)),
+                block(1, vec![], MirTerminator::ReturnVoid),
+            ],
+        ))
+        .expect("base MidMIR");
+        mid.blocks[0].terminator = MidTerminator::Branch {
+            cond: MidOperand::value(0, TyKind::Any),
+            then_block: 1,
+            else_block: 1,
+        };
+        let err = mid.verify().expect_err("Any branch condition must fail");
+        assert!(err.contains("branch condition"), "{err}");
+
+        // Guard condition rejects `Any`.
+        let mut guard_mid = MidFunction::from_mir(&function(
+            "any_guard",
+            vec![TyKind::Any],
+            TyKind::Void,
+            vec![local(0, "c", TyKind::Any), local(1, "g", TyKind::Int64)],
+            vec![block(
+                0,
+                vec![MirStmt::Assign(
+                    1,
+                    MirRValue::RuntimeCall {
+                        func: "placeholder".into(),
+                        args: vec![],
+                        arg_types: vec![],
+                        ret_ty: TyKind::Int64,
+                    },
+                )],
+                MirTerminator::ReturnVoid,
+            )],
+        ))
+        .expect("guard base");
+        guard_mid.blocks[0].instructions[0].rvalue =
+            MidRValue::Memory(MidMemoryOp::Guard(MidOperand::value(0, TyKind::Any)));
+        guard_mid.blocks[0].instructions[0].effect = MidEffectKind::Control;
+        let err = guard_mid.verify().expect_err("Any guard must fail");
+        assert!(err.contains("memory condition"), "{err}");
+
+        // `ReturnVoid` is rejected for `TyKind::None`, while explicit `Return` passes.
+        let none_void = function(
+            "none_ret_void",
+            vec![],
+            TyKind::None,
+            vec![],
+            vec![block(0, vec![], MirTerminator::ReturnVoid)],
+        );
+        let err = MidFunction::from_mir(&none_void).expect_err("ReturnVoid on None must fail");
+        assert!(err.contains("void return"), "{err}");
+
+        let none_ok = function(
+            "none_ret_val",
+            vec![],
+            TyKind::None,
+            vec![local(0, "tmp", TyKind::None)],
+            vec![block(0, vec![], MirTerminator::Return(MirOperand::Local(0)))],
+        );
+        MidFunction::from_mir(&none_ok).expect("Return(ZeroInit: None) must succeed");
+
+        // `Bool <-> Int64` mismatch on `Return` is rejected.
+        let bad_bool_ret = function(
+            "int_from_bool",
+            vec![],
+            TyKind::Bool,
+            vec![],
+            vec![block(
+                0,
+                vec![],
+                MirTerminator::Return(MirOperand::ConstInt(1)),
+            )],
+        );
+        assert!(MidFunction::from_mir(&bad_bool_ret).is_err());
+
+        let bad_int_ret = function(
+            "bool_from_int",
+            vec![],
+            TyKind::Int64,
+            vec![],
+            vec![block(
+                0,
+                vec![],
+                MirTerminator::Return(MirOperand::ConstBool(true)),
+            )],
+        );
+        assert!(MidFunction::from_mir(&bad_int_ret).is_err());
+    }
+
+    #[test]
+    fn trapping_int_div_mod_carry_control_effect_while_safe_ones_stay_pure() {
+        let mir = function(
+            "div_effects",
+            vec![TyKind::Int64, TyKind::Int64],
+            TyKind::Int64,
+            vec![
+                local(0, "x", TyKind::Int64),
+                local(1, "y", TyKind::Int64),
+                local(2, "trap_div", TyKind::Int64),
+                local(3, "trap_mod", TyKind::Int64),
+                local(4, "safe_div", TyKind::Int64),
+                local(5, "safe_mod_neg1", TyKind::Int64),
+                local(6, "safe_fdiv", TyKind::Float64),
+            ],
+            vec![block(
+                0,
+                vec![
+                    MirStmt::Assign(
+                        2,
+                        MirRValue::BinaryOp(
+                            BinaryOp::Div,
+                            MirOperand::Local(0),
+                            MirOperand::Local(1),
+                            TyKind::Int64,
+                        ),
+                    ),
+                    MirStmt::Assign(
+                        3,
+                        MirRValue::BinaryOp(
+                            BinaryOp::Mod,
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(0),
+                            TyKind::Int64,
+                        ),
+                    ),
+                    MirStmt::Assign(
+                        4,
+                        MirRValue::BinaryOp(
+                            BinaryOp::Div,
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(2),
+                            TyKind::Int64,
+                        ),
+                    ),
+                    MirStmt::Assign(
+                        5,
+                        MirRValue::BinaryOp(
+                            BinaryOp::Mod,
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(-1),
+                            TyKind::Int64,
+                        ),
+                    ),
+                    MirStmt::Assign(
+                        6,
+                        MirRValue::BinaryOp(
+                            BinaryOp::Div,
+                            MirOperand::ConstFloat(1.0),
+                            MirOperand::ConstFloat(0.0),
+                            TyKind::Float64,
+                        ),
+                    ),
+                ],
+                MirTerminator::Return(MirOperand::Local(4)),
+            )],
+        );
+        let mid = MidFunction::from_mir(&mir).expect("valid MidMIR");
+        let insns = &mid.blocks[0].instructions;
+        assert_eq!(insns[0].effect, MidEffectKind::Control);
+        assert!(insns[0].effect_flow.is_some());
+        assert_eq!(insns[1].effect, MidEffectKind::Control);
+        assert!(insns[1].effect_flow.is_some());
+        assert_eq!(insns[2].effect, MidEffectKind::Pure);
+        assert!(insns[2].effect_flow.is_none());
+        assert_eq!(insns[3].effect, MidEffectKind::Pure);
+        assert!(insns[3].effect_flow.is_none());
+        assert_eq!(insns[4].effect, MidEffectKind::Pure);
+        assert!(insns[4].effect_flow.is_none());
+    }
+
+    #[test]
+    fn skips_void_locals_during_block_param_placement_across_merges() {
+        let mir = MirFunction {
+            name: "void_anchor_in_loop".into(),
+            sig: MirFuncSig {
+                params: vec![TyKind::Bool],
+                return_ty: TyKind::Int64,
+            },
+            locals: vec![
+                local(0, "cond", TyKind::Bool),
+                local(1, "void_anchor", TyKind::Void),
+            ],
+            blocks: vec![
+                MirBlock {
+                    id: 0,
+                    stmts: vec![],
+                    terminator: Some(MirTerminator::Branch {
+                        cond: MirOperand::Local(0),
+                        then_block: 1,
+                        else_block: 2,
+                    }),
+                },
+                MirBlock {
+                    id: 1,
+                    stmts: vec![MirStmt::Assign(
+                        1,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_noop".into(),
+                            args: vec![],
+                            arg_types: vec![],
+                            ret_ty: TyKind::Void,
+                        },
+                    )],
+                    terminator: Some(MirTerminator::Goto(2)),
+                },
+                MirBlock {
+                    id: 2,
+                    stmts: vec![],
+                    terminator: Some(MirTerminator::Return(MirOperand::ConstInt(7))),
+                },
+            ],
+            is_closure_body: false,
+            is_async_resume: false,
+            moved_locals: HashSet::new(),
+        };
+        let mid = MidFunction::from_mir(&mir).expect("Void anchor must not trigger phi error");
+        assert!(mid.blocks.iter().all(|block| block.params.is_empty()));
+        mid.verify().expect("valid MidMIR");
     }
 }

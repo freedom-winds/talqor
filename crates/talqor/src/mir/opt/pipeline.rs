@@ -283,7 +283,7 @@ pub fn optimize_module(
 
     if options.verify_module {
         verify_module(module)?;
-        if options.opt_level == OptLevel::O2 {
+        if matches!(options.opt_level, OptLevel::O1 | OptLevel::O2) {
             verify_persistent_ir(module)?;
         }
     }
@@ -392,12 +392,14 @@ fn build_pipeline(level: OptLevel) -> Vec<Box<dyn MirPass>> {
 /// structural and proof verifiers into a hard compiler gate instead of
 /// allowing the new representations to drift as test-only scaffolding.
 fn verify_persistent_ir(module: &MirModule) -> Result<(), String> {
+    crate::mir::low::verify_type_layouts(&module.type_layouts)
+        .map_err(|error| format!("LowMIR type layout verification: {error}"))?;
     for function in &module.functions {
         let mid = crate::mir::mid::MidFunction::from_mir(function)
             .map_err(|error| format!("MidMIR lowering '{}': {}", function.name, error))?;
         mid.verify()
             .map_err(|error| format!("MidMIR verification '{}': {}", function.name, error))?;
-        let low = crate::mir::low::LowFunction::from_mid(&mid)
+        let low = crate::mir::low::LowFunction::from_mid_with_layouts(&mid, &module.type_layouts)
             .map_err(|error| format!("LowMIR lowering '{}': {}", function.name, error))?;
         low.verify()
             .map_err(|error| format!("LowMIR verification '{}': {}", function.name, error))?;

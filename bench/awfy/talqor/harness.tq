@@ -10,8 +10,8 @@ fn arg_or_default(idx: int, default_val: int) -> int {
     return default_val
 }
 
-fn report_sample(elapsed_ms: int, batch: int) {
-    let us = (float(elapsed_ms) * 1000.0) / float(batch)
+fn report_sample(elapsed_ns: int, batch: int) {
+    let us = (float(elapsed_ns) / 1000.0) / float(batch)
     print("SAMPLE_US=", us)
 }
 

@@ -64,7 +64,7 @@ class Towers {
 }
 
 // === AWFY HARNESS ===
-from time import now_ms
+from time import now_ns
 from harness import arg_or_default, report_sample, report_result
 
 fn run_main() {
@@ -85,7 +85,7 @@ fn run_main() {
     }
 
     for s in 0..samples {
-        let t0 = now_ms()
+        let t0 = now_ns()
         for b in 0..batch {
             for k in 0..inner_param {
                 if not bench.verify_result(bench.benchmark()) {
@@ -93,7 +93,7 @@ fn run_main() {
                 }
             }
         }
-        let t1 = now_ms()
+        let t1 = now_ns()
         report_sample(t1 - t0, batch)
     }
     report_result(samples, batch, inner_param)

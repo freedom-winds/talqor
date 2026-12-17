@@ -46,6 +46,7 @@ const TALQOR_OBJ_VTABLE_PTR_OFFSET: i32 =
 const TALQOR_LIST_DATA_PTR_OFFSET: i32 = 16;
 #[allow(dead_code)]
 const TALQOR_LIST_CAP_OFFSET: i32 = 24;
+const TALQOR_LIST_FLAGS_OFFSET: i32 = runtime::TALQOR_LIST_FLAGS_OFFSET as i32;
 const TALQOR_VECTOR_DATA_PTR_OFFSET: i32 = 16;
 const TALQOR_VECTOR_ELEMENT_BYTES: i64 = 8;
 const TALQOR_LIST_I64_ELEMENT_BYTES: i64 = 8;
@@ -59,6 +60,8 @@ struct CraneliftCompiler<M: Module> {
     /// True for `JitCompiler` (`JITModule`), where in-process unit tests inspect exact
     /// `ARC_RELEASE_CALLS` runtime counters; false for `AotCompiler` (`ObjectModule`).
     is_jit: bool,
+    /// Runtime & Layer 1 codegen configuration (ablation toggles + `--runtime-counters-json`).
+    codegen_cfg: crate::CodegenRuntimeConfig,
     /// Maps Talqor function name -> compiled FuncId
     compiled_funcs: HashMap<String, FuncId>,
     /// Maps runtime function name -> FuncId
@@ -68,10 +71,15 @@ struct CraneliftCompiler<M: Module> {
 }
 
 impl<M: Module> CraneliftCompiler<M> {
-    fn new(module: M, is_jit: bool) -> Self {
+    fn new_with_config(
+        module: M,
+        is_jit: bool,
+        codegen_cfg: crate::CodegenRuntimeConfig,
+    ) -> Self {
         Self {
             module,
             is_jit,
+            codegen_cfg,
             compiled_funcs: HashMap::new(),
             runtime_funcs: HashMap::new(),
             type_meta: HashMap::new(),
@@ -453,6 +461,18 @@ impl<M: Module> CraneliftCompiler<M> {
             ("talqor_obj_load_weak", &[I64, I64, I64], Some(I64)),
             ("talqor_obj_store_weak", &[I64, I64, I64, I64], None),
             ("talqor_gc_collect", &[], Some(I64)),
+            // --- Milestone 3A runtime configuration, counters & SSCC hooks (ADR 0014) ---
+            ("talqor_rt_configure", &[I64, I64, I64], None),
+            ("talqor_rt_apply_env_overrides", &[], None),
+            ("talqor_runtime_counters_enable", &[I64], None),
+            ("talqor_runtime_counters_reset", &[], None),
+            ("talqor_runtime_counters_print_json", &[], None),
+            ("talqor_sscc_record_witness", &[I64, I64], None),
+            (
+                "talqor_rt_record_sscc_compile_stats",
+                &[I64, I64, I64, I64, I64],
+                None,
+            ),
             // --- Math / builtins ---
             ("talqor_pow_int", &[I64, I64], Some(I64)),
             ("talqor_int_decimal_len", &[I64], Some(I64)),
@@ -520,6 +540,7 @@ impl<M: Module> CraneliftCompiler<M> {
             ("talqor_path_stem", &[I64], Some(I64)),
             ("talqor_path_extension", &[I64], Some(I64)),
             ("talqor_path_normalize", &[I64], Some(I64)),
+            ("talqor_time_now_ns", &[], Some(I64)),
             ("talqor_time_now_ms", &[], Some(I64)),
             ("talqor_time_now_unix", &[], Some(F64)),
             ("talqor_time_sleep_ms", &[I64], None),
@@ -873,6 +894,7 @@ impl<M: Module> CraneliftCompiler<M> {
                             &func.locals,
                             &self.module,
                             self.is_jit,
+                            self.codegen_cfg,
                         );
                         let slot_ty = ty_to_cl(&func.locals[*dst as usize].ty);
                         let coerced = coerce_cl(&mut builder, val, slot_ty);
@@ -916,6 +938,7 @@ impl<M: Module> CraneliftCompiler<M> {
                                 &stack_analysis,
                                 &stack_slots,
                                 self.is_jit,
+                                self.codegen_cfg,
                             );
                         }
                         if func.sig.return_ty == TyKind::Void {
@@ -939,6 +962,7 @@ impl<M: Module> CraneliftCompiler<M> {
                                 &stack_analysis,
                                 &stack_slots,
                                 self.is_jit,
+                                self.codegen_cfg,
                             );
                         }
                         builder.ins().return_(&[]);
@@ -999,6 +1023,10 @@ pub struct JitCompiler {
 
 impl JitCompiler {
     pub fn new() -> Result<Self, String> {
+        Self::new_with_config(crate::CodegenRuntimeConfig::default())
+    }
+
+    pub fn new_with_config(codegen_cfg: crate::CodegenRuntimeConfig) -> Result<Self, String> {
         let mut flag_builder = settings::builder();
         flag_builder
             .set("opt_level", "speed")
@@ -1025,7 +1053,7 @@ impl JitCompiler {
 
         let module = JITModule::new(jit_builder);
         Ok(Self {
-            inner: CraneliftCompiler::new(module, true),
+            inner: CraneliftCompiler::new_with_config(module, true, codegen_cfg),
         })
     }
 
@@ -1629,6 +1657,36 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
         runtime::talqor_gc_collect as *const u8,
     );
 
+    // Milestone 3A runtime configuration, counters & SSCC hooks (ADR 0014)
+    jit_builder.symbol(
+        "talqor_rt_configure",
+        runtime::talqor_rt_configure as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_rt_apply_env_overrides",
+        runtime::talqor_rt_apply_env_overrides as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_runtime_counters_enable",
+        runtime::talqor_runtime_counters_enable as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_runtime_counters_reset",
+        runtime::talqor_runtime_counters_reset as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_runtime_counters_print_json",
+        runtime::talqor_runtime_counters_print_json as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_sscc_record_witness",
+        runtime::talqor_sscc_record_witness as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_rt_record_sscc_compile_stats",
+        runtime::talqor_rt_record_sscc_compile_stats as *const u8,
+    );
+
     // Math / builtins
     jit_builder.symbol("talqor_pow_int", runtime::talqor_pow_int as *const u8);
     jit_builder.symbol(
@@ -1780,6 +1838,10 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
     jit_builder.symbol(
         "talqor_path_normalize",
         runtime::talqor_path_normalize as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_time_now_ns",
+        runtime::talqor_time_now_ns as *const u8,
     );
     jit_builder.symbol(
         "talqor_time_now_ms",
@@ -2236,6 +2298,10 @@ pub struct AotCompiler {
 
 impl AotCompiler {
     pub fn new() -> Result<Self, String> {
+        Self::new_with_config(crate::CodegenRuntimeConfig::default())
+    }
+
+    pub fn new_with_config(codegen_cfg: crate::CodegenRuntimeConfig) -> Result<Self, String> {
         let mut flag_builder = settings::builder();
         flag_builder
             .set("opt_level", "speed")
@@ -2259,7 +2325,7 @@ impl AotCompiler {
 
         let module = ObjectModule::new(obj_builder);
         Ok(Self {
-            inner: CraneliftCompiler::new(module, false),
+            inner: CraneliftCompiler::new_with_config(module, false, codegen_cfg),
         })
     }
 
@@ -3156,6 +3222,7 @@ fn try_emit_runtime_intrinsic_fast_path(
     stack_slots: &HashMap<u32, (StackSlot, u32)>,
     locals: &[MirLocal],
     is_jit: bool,
+    codegen_cfg: crate::CodegenRuntimeConfig,
 ) -> Option<Value> {
     match backend_runtime_fast_path(func)? {
         BackendRuntimeFastPath::ContainerLenLoad => {
@@ -3423,7 +3490,13 @@ fn try_emit_runtime_intrinsic_fast_path(
                 if let Some(slot_id) = stack_analysis.direct_slot_of(*base_id) {
                     if let Some(&(ss, slot_bytes)) = stack_slots.get(&slot_id) {
                         let val = emit_clif_stack_load(builder, I64, ss, slot_bytes, *offset);
-                        emit_clif_retain_if_nonnull(builder, func_refs, *tag, val);
+                        emit_clif_retain_if_nonnull(
+                            builder,
+                            func_refs,
+                            *tag,
+                            val,
+                            codegen_cfg,
+                        );
                         return Some(val);
                     }
                 }
@@ -3432,13 +3505,13 @@ fn try_emit_runtime_intrinsic_fast_path(
             match *check_null {
                 0 => {
                     let val = emit_clif_ptr_load(builder, I64, base_val, *offset);
-                    emit_clif_retain_if_nonnull(builder, func_refs, *tag, val);
+                    emit_clif_retain_if_nonnull(builder, func_refs, *tag, val, codegen_cfg);
                     Some(val)
                 }
                 1 => {
                     builder.ins().trapz(base_val, TrapCode::unwrap_user(1));
                     let val = emit_clif_ptr_load(builder, I64, base_val, *offset);
-                    emit_clif_retain_if_nonnull(builder, func_refs, *tag, val);
+                    emit_clif_retain_if_nonnull(builder, func_refs, *tag, val, codegen_cfg);
                     Some(val)
                 }
                 _ => {
@@ -3459,7 +3532,7 @@ fn try_emit_runtime_intrinsic_fast_path(
 
                     builder.switch_to_block(load_block);
                     let val = emit_clif_ptr_load(builder, I64, base_val, *offset);
-                    emit_clif_retain_if_nonnull(builder, func_refs, *tag, val);
+                    emit_clif_retain_if_nonnull(builder, func_refs, *tag, val, codegen_cfg);
                     jump_with_value(builder, done_block, val);
 
                     builder.switch_to_block(done_block);
@@ -3483,11 +3556,24 @@ fn try_emit_runtime_intrinsic_fast_path(
                     if let Some(&(ss, slot_bytes)) = stack_slots.get(&slot_id) {
                         let new_val = load_operand_as(builder, new_val_op, vars, locals, I64);
                         if should_retain_new {
-                            emit_clif_retain_if_nonnull(builder, func_refs, *tag, new_val);
+                            emit_clif_retain_if_nonnull(
+                                builder,
+                                func_refs,
+                                *tag,
+                                new_val,
+                                codegen_cfg,
+                            );
                         }
                         let old_val = emit_clif_stack_load(builder, I64, ss, slot_bytes, *offset);
                         emit_clif_stack_store(builder, new_val, I64, ss, slot_bytes, *offset);
-                        emit_clif_release_if_nonnull(builder, func_refs, *tag, old_val, is_jit);
+                        emit_clif_release_if_nonnull(
+                            builder,
+                            func_refs,
+                            *tag,
+                            old_val,
+                            is_jit,
+                            codegen_cfg,
+                        );
                         return Some(builder.ins().iconst(I64, 0));
                     }
                 }
@@ -3497,21 +3583,35 @@ fn try_emit_runtime_intrinsic_fast_path(
             match *check_null {
                 0 => {
                     if should_retain_new {
-                        emit_clif_retain_if_nonnull(builder, func_refs, *tag, new_val);
+                        emit_clif_retain_if_nonnull(builder, func_refs, *tag, new_val, codegen_cfg);
                     }
                     let old_val = emit_clif_ptr_load(builder, I64, base_val, *offset);
                     emit_clif_ptr_store(builder, new_val, base_val, *offset);
-                    emit_clif_release_if_nonnull(builder, func_refs, *tag, old_val, is_jit);
+                    emit_clif_release_if_nonnull(
+                        builder,
+                        func_refs,
+                        *tag,
+                        old_val,
+                        is_jit,
+                        codegen_cfg,
+                    );
                     Some(builder.ins().iconst(I64, 0))
                 }
                 1 => {
                     builder.ins().trapz(base_val, TrapCode::unwrap_user(1));
                     if should_retain_new {
-                        emit_clif_retain_if_nonnull(builder, func_refs, *tag, new_val);
+                        emit_clif_retain_if_nonnull(builder, func_refs, *tag, new_val, codegen_cfg);
                     }
                     let old_val = emit_clif_ptr_load(builder, I64, base_val, *offset);
                     emit_clif_ptr_store(builder, new_val, base_val, *offset);
-                    emit_clif_release_if_nonnull(builder, func_refs, *tag, old_val, is_jit);
+                    emit_clif_release_if_nonnull(
+                        builder,
+                        func_refs,
+                        *tag,
+                        old_val,
+                        is_jit,
+                        codegen_cfg,
+                    );
                     Some(builder.ins().iconst(I64, 0))
                 }
                 _ => {
@@ -3531,11 +3631,18 @@ fn try_emit_runtime_intrinsic_fast_path(
 
                     builder.switch_to_block(store_block);
                     if should_retain_new {
-                        emit_clif_retain_if_nonnull(builder, func_refs, *tag, new_val);
+                        emit_clif_retain_if_nonnull(builder, func_refs, *tag, new_val, codegen_cfg);
                     }
                     let old_val = emit_clif_ptr_load(builder, I64, base_val, *offset);
                     emit_clif_ptr_store(builder, new_val, base_val, *offset);
-                    emit_clif_release_if_nonnull(builder, func_refs, *tag, old_val, is_jit);
+                    emit_clif_release_if_nonnull(
+                        builder,
+                        func_refs,
+                        *tag,
+                        old_val,
+                        is_jit,
+                        codegen_cfg,
+                    );
                     builder.ins().jump(done_block, &[]);
 
                     builder.switch_to_block(done_block);
@@ -3607,7 +3714,14 @@ fn try_emit_runtime_intrinsic_fast_path(
             let list_val = load_operand_as(builder, list_op, vars, locals, I64);
             let idx_val = load_operand_as(builder, idx_op, vars, locals, I64);
             Some(emit_clif_typed_list_load(
-                builder, val_ty, None, list_val, idx_val, *check_mode, func_refs,
+                builder,
+                val_ty,
+                None,
+                list_val,
+                idx_val,
+                *check_mode,
+                func_refs,
+                codegen_cfg,
             ))
         }
         fast_path @ BackendRuntimeFastPath::TypedListLoadPtr => {
@@ -3629,6 +3743,7 @@ fn try_emit_runtime_intrinsic_fast_path(
                 idx_val,
                 *check_mode,
                 func_refs,
+                codegen_cfg,
             ))
         }
         fast_path @ (BackendRuntimeFastPath::TypedListStoreI64
@@ -3679,10 +3794,11 @@ fn try_emit_runtime_intrinsic_fast_path(
                 *check_mode,
                 func_refs,
                 is_jit,
+                codegen_cfg,
             ))
         }
         BackendRuntimeFastPath::ArcRetain => {
-            if is_jit {
+            if is_jit || !codegen_cfg.inline_arc_fast_paths {
                 return None;
             }
             let [MirOperand::ConstInt(tag), ptr_op] = args else {
@@ -3697,18 +3813,20 @@ fn try_emit_runtime_intrinsic_fast_path(
             }
             if !matches!(ptr_op, MirOperand::ConstInt(0)) {
                 let val = load_operand_as(builder, ptr_op, vars, locals, I64);
-                emit_clif_retain_if_nonnull(builder, func_refs, *tag, val);
+                emit_clif_retain_if_nonnull(builder, func_refs, *tag, val, codegen_cfg);
             }
             Some(builder.ins().iconst(I64, 0))
         }
         BackendRuntimeFastPath::ArcRelease => {
-            if is_jit {
+            if is_jit || !codegen_cfg.inline_arc_fast_paths {
                 return None;
             }
             let [MirOperand::ConstInt(tag), ptr_op] = args else {
                 return None;
             };
-            if *tag != runtime::TAG_OBJECT
+            let eligible = *tag == runtime::TAG_OBJECT
+                || (*tag == runtime::TAG_LIST && codegen_cfg.inline_list_release);
+            if !eligible
                 || arg_types.len() != 2
                 || !arg_types.iter().all(is_i64_word_ty)
                 || *ret_ty != TyKind::Void
@@ -3717,7 +3835,7 @@ fn try_emit_runtime_intrinsic_fast_path(
             }
             if !matches!(ptr_op, MirOperand::ConstInt(0)) {
                 let val = load_operand_as(builder, ptr_op, vars, locals, I64);
-                emit_clif_release_if_nonnull(builder, func_refs, runtime::TAG_OBJECT, val, false);
+                emit_clif_release_if_nonnull(builder, func_refs, *tag, val, false, codegen_cfg);
             }
             Some(builder.ins().iconst(I64, 0))
         }
@@ -3821,6 +3939,7 @@ fn emit_clif_typed_list_bounds_check(
     (norm, ok)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_clif_typed_list_load(
     builder: &mut FunctionBuilder,
     val_ty: Type,
@@ -3829,13 +3948,14 @@ fn emit_clif_typed_list_load(
     idx_val: Value,
     check_mode: i64,
     func_refs: &HashMap<String, FuncRef>,
+    codegen_cfg: crate::CodegenRuntimeConfig,
 ) -> Value {
     match check_mode {
         0 => {
             let elem_ptr = emit_clif_typed_list_elem_ptr(builder, list_val, idx_val);
             let loaded = builder.ins().load(val_ty, MemFlags::new(), elem_ptr, 0);
             if let Some(tag) = retain_tag {
-                emit_clif_retain_if_nonnull(builder, func_refs, tag, loaded);
+                emit_clif_retain_if_nonnull(builder, func_refs, tag, loaded, codegen_cfg);
             }
             loaded
         }
@@ -3859,7 +3979,7 @@ fn emit_clif_typed_list_load(
             let elem_ptr = emit_clif_typed_list_elem_ptr(builder, list_val, norm);
             let loaded = builder.ins().load(val_ty, MemFlags::new(), elem_ptr, 0);
             if let Some(tag) = retain_tag {
-                emit_clif_retain_if_nonnull(builder, func_refs, tag, loaded);
+                emit_clif_retain_if_nonnull(builder, func_refs, tag, loaded, codegen_cfg);
             }
             jump_with_value(builder, done_block, loaded);
 
@@ -3894,7 +4014,7 @@ fn emit_clif_typed_list_load(
             let elem_ptr = emit_clif_typed_list_elem_ptr(builder, list_val, norm);
             let loaded = builder.ins().load(val_ty, MemFlags::new(), elem_ptr, 0);
             if let Some(tag) = retain_tag {
-                emit_clif_retain_if_nonnull(builder, func_refs, tag, loaded);
+                emit_clif_retain_if_nonnull(builder, func_refs, tag, loaded, codegen_cfg);
             }
             jump_with_value(builder, done_block, loaded);
 
@@ -3968,18 +4088,19 @@ fn emit_clif_typed_list_store_ptr(
     check_mode: i64,
     func_refs: &HashMap<String, FuncRef>,
     is_jit: bool,
+    codegen_cfg: crate::CodegenRuntimeConfig,
 ) -> Value {
     let should_retain_new = retain_new != 0 && !is_const_zero;
     let needs_oob_drop = retain_new == 0 && !is_const_zero;
     match check_mode {
         0 => {
             if should_retain_new {
-                emit_clif_retain_if_nonnull(builder, func_refs, tag, new_val);
+                emit_clif_retain_if_nonnull(builder, func_refs, tag, new_val, codegen_cfg);
             }
             let elem_ptr = emit_clif_typed_list_elem_ptr(builder, list_val, idx_val);
             let old_val = builder.ins().load(I64, MemFlags::new(), elem_ptr, 0);
             builder.ins().store(MemFlags::new(), new_val, elem_ptr, 0);
-            emit_clif_release_if_nonnull(builder, func_refs, tag, old_val, is_jit);
+            emit_clif_release_if_nonnull(builder, func_refs, tag, old_val, is_jit, codegen_cfg);
             builder.ins().iconst(I64, 0)
         }
         1 => {
@@ -3992,17 +4113,17 @@ fn emit_clif_typed_list_store_ptr(
 
             builder.switch_to_block(hit_block);
             if should_retain_new {
-                emit_clif_retain_if_nonnull(builder, func_refs, tag, new_val);
+                emit_clif_retain_if_nonnull(builder, func_refs, tag, new_val, codegen_cfg);
             }
             let elem_ptr = emit_clif_typed_list_elem_ptr(builder, list_val, norm);
             let old_val = builder.ins().load(I64, MemFlags::new(), elem_ptr, 0);
             builder.ins().store(MemFlags::new(), new_val, elem_ptr, 0);
-            emit_clif_release_if_nonnull(builder, func_refs, tag, old_val, is_jit);
+            emit_clif_release_if_nonnull(builder, func_refs, tag, old_val, is_jit, codegen_cfg);
             builder.ins().jump(done_block, &[]);
 
             if let Some(oob_drop_block) = oob_drop_opt {
                 builder.switch_to_block(oob_drop_block);
-                emit_clif_release_if_nonnull(builder, func_refs, tag, new_val, is_jit);
+                emit_clif_release_if_nonnull(builder, func_refs, tag, new_val, is_jit, codegen_cfg);
                 builder.ins().jump(done_block, &[]);
             }
 
@@ -4027,17 +4148,17 @@ fn emit_clif_typed_list_store_ptr(
 
             builder.switch_to_block(hit_block);
             if should_retain_new {
-                emit_clif_retain_if_nonnull(builder, func_refs, tag, new_val);
+                emit_clif_retain_if_nonnull(builder, func_refs, tag, new_val, codegen_cfg);
             }
             let elem_ptr = emit_clif_typed_list_elem_ptr(builder, list_val, norm);
             let old_val = builder.ins().load(I64, MemFlags::new(), elem_ptr, 0);
             builder.ins().store(MemFlags::new(), new_val, elem_ptr, 0);
-            emit_clif_release_if_nonnull(builder, func_refs, tag, old_val, is_jit);
+            emit_clif_release_if_nonnull(builder, func_refs, tag, old_val, is_jit, codegen_cfg);
             builder.ins().jump(done_block, &[]);
 
             if let Some(oob_drop_block) = oob_drop_opt {
                 builder.switch_to_block(oob_drop_block);
-                emit_clif_release_if_nonnull(builder, func_refs, tag, new_val, is_jit);
+                emit_clif_release_if_nonnull(builder, func_refs, tag, new_val, is_jit, codegen_cfg);
                 builder.ins().jump(done_block, &[]);
             }
 
@@ -4227,6 +4348,7 @@ fn emit_clif_retain_if_nonnull(
     func_refs: &HashMap<String, FuncRef>,
     tag: i64,
     val: Value,
+    codegen_cfg: crate::CodegenRuntimeConfig,
 ) {
     let zero = builder.ins().iconst(I64, 0);
     let is_nonnull = builder.ins().icmp(IntCC::NotEqual, val, zero);
@@ -4237,7 +4359,8 @@ fn emit_clif_retain_if_nonnull(
         .brif(is_nonnull, retain_block, &[], cont_block, &[]);
 
     builder.switch_to_block(retain_block);
-    if tag == runtime::TAG_OBJECT || tag == runtime::TAG_LIST {
+    if codegen_cfg.inline_arc_fast_paths && (tag == runtime::TAG_OBJECT || tag == runtime::TAG_LIST)
+    {
         let rc = builder.ins().load(I64, MemFlags::new(), val, 0);
         let next_rc = builder.ins().iadd_imm(rc, 1);
         builder.ins().store(MemFlags::new(), next_rc, val, 0);
@@ -4257,6 +4380,7 @@ fn emit_clif_release_if_nonnull(
     tag: i64,
     val: Value,
     is_jit: bool,
+    codegen_cfg: crate::CodegenRuntimeConfig,
 ) {
     let zero = builder.ins().iconst(I64, 0);
     let is_nonnull = builder.ins().icmp(IntCC::NotEqual, val, zero);
@@ -4267,16 +4391,30 @@ fn emit_clif_release_if_nonnull(
         .brif(is_nonnull, release_block, &[], cont_block, &[]);
 
     builder.switch_to_block(release_block);
-    if !is_jit && tag == runtime::TAG_OBJECT {
+    let inline_fast_dec_spec = if !is_jit && codegen_cfg.inline_arc_fast_paths {
+        if tag == runtime::TAG_OBJECT {
+            Some((
+                TALQOR_OBJ_VTABLE_PTR_OFFSET,
+                runtime::HDR_VTABLE_FAST_DEC_MASK,
+            ))
+        } else if tag == runtime::TAG_LIST && codegen_cfg.inline_list_release {
+            Some((
+                TALQOR_LIST_FLAGS_OFFSET,
+                runtime::LIST_FLAG_FAST_DEC_MASK as i64,
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some((flags_offset, fast_mask)) = inline_fast_dec_spec {
         let rc = builder.ins().load(I64, MemFlags::new(), val, 0);
-        let vt = builder
-            .ins()
-            .load(I64, MemFlags::new(), val, TALQOR_OBJ_VTABLE_PTR_OFFSET);
+        let flags = builder.ins().load(I64, MemFlags::new(), val, flags_offset);
         let rc_gt_1 = builder.ins().icmp_imm(IntCC::SignedGreaterThan, rc, 1);
-        let vt_masked = builder
-            .ins()
-            .band_imm(vt, runtime::HDR_VTABLE_FAST_DEC_MASK);
-        let is_acyclic_or_purple = builder.ins().icmp_imm(IntCC::NotEqual, vt_masked, 0);
+        let flags_masked = builder.ins().band_imm(flags, fast_mask);
+        let is_acyclic_or_purple = builder.ins().icmp_imm(IntCC::NotEqual, flags_masked, 0);
         let can_fast_dec = builder.ins().band(rc_gt_1, is_acyclic_or_purple);
 
         let fast_dec_block = builder.create_block();
@@ -4622,6 +4760,7 @@ fn emit_rvalue<M: Module>(
     locals: &[MirLocal],
     module: &M,
     is_jit: bool,
+    codegen_cfg: crate::CodegenRuntimeConfig,
 ) -> Value {
     match rvalue {
         MirRValue::Use(op) => load_operand(builder, op, vars, locals),
@@ -4686,6 +4825,7 @@ fn emit_rvalue<M: Module>(
                 stack_slots,
                 locals,
                 is_jit,
+                codegen_cfg,
             ) {
                 return value;
             }
@@ -5103,6 +5243,7 @@ fn emit_arc_cleanup(
     stack_analysis: &StackStructAnalysis,
     stack_slots: &HashMap<u32, (StackSlot, u32)>,
     is_jit: bool,
+    codegen_cfg: crate::CodegenRuntimeConfig,
 ) {
     let Some(&release_ref) = func_refs.get("talqor_arc_release") else {
         return;
@@ -5129,8 +5270,12 @@ fn emit_arc_cleanup(
             continue;
         };
         let ptr_val = builder.use_var(variables[i]);
-        if !is_jit && tag == runtime::TAG_OBJECT {
-            emit_clif_release_if_nonnull(builder, func_refs, tag, ptr_val, false);
+        let inline_eligible = !is_jit
+            && codegen_cfg.inline_arc_fast_paths
+            && (tag == runtime::TAG_OBJECT
+                || (tag == runtime::TAG_LIST && codegen_cfg.inline_list_release));
+        if inline_eligible {
+            emit_clif_release_if_nonnull(builder, func_refs, tag, ptr_val, false, codegen_cfg);
         } else {
             let tag_val = builder.ins().iconst(I64, tag);
             builder.ins().call(release_ref, &[tag_val, ptr_val]);
@@ -5153,13 +5298,19 @@ fn emit_arc_cleanup(
                 continue;
             }
             let inner_ptr = emit_clif_stack_load(builder, I64, ss, slot_bytes, byte_offset);
-            if !is_jit && !is_dyn && tag_or_dyn == runtime::TAG_OBJECT {
+            let inline_slot_eligible = !is_jit
+                && !is_dyn
+                && codegen_cfg.inline_arc_fast_paths
+                && (tag_or_dyn == runtime::TAG_OBJECT
+                    || (tag_or_dyn == runtime::TAG_LIST && codegen_cfg.inline_list_release));
+            if inline_slot_eligible {
                 emit_clif_release_if_nonnull(
                     builder,
                     func_refs,
-                    runtime::TAG_OBJECT,
+                    tag_or_dyn,
                     inner_ptr,
                     false,
+                    codegen_cfg,
                 );
                 continue;
             }
@@ -5583,7 +5734,8 @@ mod tests {
             let llvm_mod = llvm::lower_module_in_context(&ctx, &module).unwrap();
             let ir = llvm_mod.print_to_string().to_string();
             assert!(ir.contains("declare double @talqor_fmod(double, double)"));
-            assert!(ir.contains("frem double"));
+            assert!(ir.contains("call double @talqor_fmod(double "));
+            assert!(!ir.contains("frem double"));
             assert!(ir.contains("fcmp une double"));
         }
     }
@@ -6377,7 +6529,9 @@ mod tests {
         data_ptr: *mut u8,
         cap: i64,
         elem_kind: i64,
-        elem_stride: i64,
+        flags: u64,
+        header_alloc_bytes: u32,
+        _reserved: u32,
     }
 
     fn build_typed_list_3_tier_mir_module() -> MirModule {
@@ -6762,7 +6916,9 @@ mod tests {
             data_ptr: int_buf.as_mut_ptr() as *mut u8,
             cap: 4,
             elem_kind: runtime::TAG_INT,
-            elem_stride: 8,
+            flags: 0,
+            header_alloc_bytes: 56,
+            _reserved: 0,
         };
         let int_list_ptr = (&int_hdr as *const MockTypedListHeader) as i64;
 
@@ -6803,7 +6959,9 @@ mod tests {
             data_ptr: float_buf.as_mut_ptr() as *mut u8,
             cap: 3,
             elem_kind: runtime::TAG_FLOAT,
-            elem_stride: 8,
+            flags: 0,
+            header_alloc_bytes: 56,
+            _reserved: 0,
         };
         let float_list_ptr = (&float_hdr as *const MockTypedListHeader) as i64;
 
@@ -6832,7 +6990,9 @@ mod tests {
             data_ptr: bool_buf.as_mut_ptr() as *mut u8,
             cap: 3,
             elem_kind: runtime::TAG_BOOL,
-            elem_stride: 8,
+            flags: 0,
+            header_alloc_bytes: 56,
+            _reserved: 0,
         };
         let bool_list_ptr = (&bool_hdr as *const MockTypedListHeader) as i64;
 
@@ -6868,7 +7028,9 @@ mod tests {
             data_ptr: ptr_buf.as_mut_ptr() as *mut u8,
             cap: 2,
             elem_kind: runtime::TAG_OBJECT,
-            elem_stride: 8,
+            flags: 0,
+            header_alloc_bytes: 56,
+            _reserved: 0,
         };
         let ptr_list_ptr = (&ptr_hdr as *const MockTypedListHeader) as i64;
 
@@ -8488,5 +8650,243 @@ class CycleNode {
             .unwrap();
         assert!(std::fs::metadata(&clif_obj).unwrap().len() > 0);
         let _ = std::fs::remove_file(&clif_obj);
+    }
+
+    #[test]
+    fn cranelift_aot_inlines_tag_list_fast_release_and_honors_ablation_and_now_ns() {
+        assert_eq!(TALQOR_LIST_FLAGS_OFFSET, 40);
+        assert_eq!(runtime::LIST_FLAG_FAST_DEC_MASK as i64, 66);
+
+        let release_list_fn = MirFunction {
+            name: "release_list_three_sites".into(),
+            sig: MirFuncSig {
+                params: vec![TyKind::Int64, TyKind::Int64],
+                return_ty: TyKind::Int64,
+            },
+            locals: vec![
+                MirLocal {
+                    id: 0,
+                    name: "holder".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 1,
+                    name: "target_list".into(),
+                    ty: TyKind::Int64,
+                },
+                MirLocal {
+                    id: 2,
+                    name: "cleanup_list".into(),
+                    ty: TyKind::list_of(TyKind::Int64),
+                },
+                MirLocal {
+                    id: 3,
+                    name: "tmp".into(),
+                    ty: TyKind::Int64,
+                },
+            ],
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![
+                    MirStmt::Assign(
+                        3,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_intrinsic_obj_store_ptr".into(),
+                            args: vec![
+                                MirOperand::Local(0),
+                                MirOperand::ConstInt(24),
+                                MirOperand::ConstInt(runtime::TAG_LIST),
+                                MirOperand::ConstInt(0),
+                                MirOperand::ConstInt(0),
+                                MirOperand::ConstInt(0),
+                            ],
+                            arg_types: vec![
+                                TyKind::Int64,
+                                TyKind::Int64,
+                                TyKind::Int64,
+                                TyKind::Int64,
+                                TyKind::Int64,
+                                TyKind::Int64,
+                            ],
+                            ret_ty: TyKind::Void,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        3,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_arc_release".into(),
+                            args: vec![
+                                MirOperand::ConstInt(runtime::TAG_LIST),
+                                MirOperand::Local(1),
+                            ],
+                            arg_types: vec![TyKind::Int64, TyKind::Int64],
+                            ret_ty: TyKind::Void,
+                        },
+                    ),
+                    MirStmt::Assign(2, MirRValue::Use(MirOperand::Local(1))),
+                ],
+                terminator: Some(MirTerminator::Return(MirOperand::ConstInt(0))),
+            }],
+            is_closure_body: false,
+            is_async_resume: false,
+            moved_locals: HashSet::from([0, 1]),
+        };
+
+        let now_ns_fn = MirFunction {
+            name: "read_now_ns".into(),
+            sig: MirFuncSig {
+                params: vec![],
+                return_ty: TyKind::Int64,
+            },
+            locals: vec![MirLocal {
+                id: 0,
+                name: "t".into(),
+                ty: TyKind::Int64,
+            }],
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![MirStmt::Assign(
+                    0,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_time_now_ns".into(),
+                        args: vec![],
+                        arg_types: vec![],
+                        ret_ty: TyKind::Int64,
+                    },
+                )],
+                terminator: Some(MirTerminator::Return(MirOperand::Local(0))),
+            }],
+            is_closure_body: false,
+            is_async_resume: false,
+            moved_locals: Default::default(),
+        };
+
+        let mir = MirModule {
+            externs: vec![],
+            type_layouts: Default::default(),
+            functions: vec![
+                release_list_fn,
+                now_ns_fn,
+                MirFunction {
+                    name: "__talqor_main".into(),
+                    sig: MirFuncSig {
+                        params: vec![],
+                        return_ty: TyKind::Void,
+                    },
+                    locals: vec![],
+                    blocks: vec![MirBlock {
+                        id: 0,
+                        stmts: vec![],
+                        terminator: Some(MirTerminator::ReturnVoid),
+                    }],
+                    is_closure_body: false,
+                    is_async_resume: false,
+                    moved_locals: Default::default(),
+                },
+            ],
+        };
+
+        let mut aot_sim = JitCompiler::new().unwrap();
+        aot_sim.inner.is_jit = false;
+        aot_sim.compile_and_run(&mir).unwrap();
+        let aot_fn: extern "C" fn(i64, i64) -> i64 = unsafe {
+            let fid = aot_sim.inner.compiled_funcs["release_list_three_sites"];
+            std::mem::transmute(aot_sim.inner.module.get_finalized_function(fid))
+        };
+        let now_fn: extern "C" fn() -> i64 = unsafe {
+            let fid = aot_sim.inner.compiled_funcs["read_now_ns"];
+            std::mem::transmute(aot_sim.inner.module.get_finalized_function(fid))
+        };
+
+        // Monotonic nanosecond clock via JIT intrinsic symbol resolution
+        let t0 = now_fn();
+        let t1 = now_fn();
+        assert!(t0 >= 0 && t1 >= t0, "now_ns must be monotonic: t0={t0}, t1={t1}");
+
+        // Ablation (`inline_list_release = false`): all 3 TAG_LIST releases must hit C slow path
+        let mut ablated_sim = JitCompiler::new_with_config(crate::CodegenRuntimeConfig {
+            inline_list_release: false,
+            ..Default::default()
+        })
+        .unwrap();
+        ablated_sim.inner.is_jit = false;
+        ablated_sim.compile_and_run(&mir).unwrap();
+        let ablated_fn: extern "C" fn(i64, i64) -> i64 = unsafe {
+            let fid = ablated_sim.inner.compiled_funcs["release_list_three_sites"];
+            std::mem::transmute(ablated_sim.inner.module.get_finalized_function(fid))
+        };
+
+        let holder_meta: [i64; 5] = [3201, 1, 0, 0, runtime::TAG_LIST];
+        let _guard = runtime::runtime_counter_test_lock();
+        runtime::runtime_counters_reset();
+        runtime::runtime_counters_set_enabled(true);
+
+        let holder = runtime::talqor_obj_alloc_meta(holder_meta.as_ptr() as i64);
+
+        // 1. Static scalar list (`list[int]`) carries LIST_FLAG_ACYCLIC -> 0 C calls on 3x rc>1 dec
+        let scalar_list = runtime::talqor_typed_list_with_capacity(runtime::TAG_INT, 4);
+        unsafe {
+            (*(scalar_list as *mut runtime::TalqorList)).ref_count = 4;
+            *((holder as *mut u8).add(24) as *mut i64) = scalar_list;
+        }
+        let before_scalar = runtime::runtime_counters_snapshot();
+        assert_eq!(aot_fn(holder, scalar_list), 0);
+        let after_scalar = runtime::runtime_counters_snapshot();
+        assert_eq!(
+            after_scalar.arc_release_calls - before_scalar.arc_release_calls,
+            0
+        );
+        assert_eq!(
+            unsafe { (*(scalar_list as *const runtime::TalqorList)).ref_count },
+            1
+        );
+
+        // 2. Dynamic list (`list[any]`) has flags & 66 == 0 initially -> 1 slow call to buffer
+        //    purple (sets LIST_FLAG_GC_BUFFERED), then 2 inline fast decrements!
+        let dyn_list = runtime::talqor_list_new();
+        unsafe {
+            (*(dyn_list as *mut runtime::TalqorList)).ref_count = 4;
+            *((holder as *mut u8).add(24) as *mut i64) = dyn_list;
+        }
+        let before_dyn = runtime::runtime_counters_snapshot();
+        assert_eq!(aot_fn(holder, dyn_list), 0);
+        let after_dyn = runtime::runtime_counters_snapshot();
+        assert_eq!(
+            after_dyn.arc_release_calls - before_dyn.arc_release_calls,
+            1
+        );
+        assert_eq!(
+            unsafe { (*(dyn_list as *const runtime::TalqorList)).ref_count },
+            1
+        );
+        assert_ne!(
+            unsafe { (*(dyn_list as *const runtime::TalqorList)).flags as u64 }
+                & (runtime::LIST_FLAG_GC_BUFFERED as u64),
+            0
+        );
+
+        // 3. Ablated (`--no-inline-list-release`): even scalar list hits C path all 3 times
+        unsafe {
+            (*(scalar_list as *mut runtime::TalqorList)).ref_count = 4;
+            *((holder as *mut u8).add(24) as *mut i64) = scalar_list;
+        }
+        let before_abl = runtime::runtime_counters_snapshot();
+        assert_eq!(ablated_fn(holder, scalar_list), 0);
+        let after_abl = runtime::runtime_counters_snapshot();
+        assert_eq!(
+            after_abl.arc_release_calls - before_abl.arc_release_calls,
+            3
+        );
+        assert_eq!(
+            unsafe { (*(scalar_list as *const runtime::TalqorList)).ref_count },
+            1
+        );
+
+        runtime::runtime_counters_set_enabled(false);
+        drop(_guard);
+
+        runtime::talqor_arc_release(runtime::TAG_LIST, scalar_list);
+        runtime::talqor_arc_release(runtime::TAG_LIST, dyn_list);
+        runtime::talqor_arc_release(runtime::TAG_OBJECT, holder);
     }
 }

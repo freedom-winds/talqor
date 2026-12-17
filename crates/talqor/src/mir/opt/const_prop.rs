@@ -75,7 +75,7 @@ fn propagate_function(
             match stmt {
                 MirStmt::Assign(dst, rvalue) => {
                     let rewritten = rewrite_rvalue(rvalue, &env);
-                    if &rewritten != rvalue {
+                    if !rvalue_bits_eq(&rewritten, rvalue) {
                         *rvalue = rewritten.clone();
                         changed = true;
                     }
@@ -94,7 +94,7 @@ fn propagate_function(
 
         if let Some(term) = block.terminator.as_mut() {
             let rewritten = rewrite_terminator(term, &env);
-            if &rewritten != term {
+            if !terminator_bits_eq(&rewritten, term) {
                 *term = rewritten;
                 changed = true;
             }
@@ -382,6 +382,122 @@ fn fold_pow_int(left: &MirOperand, right: &MirOperand) -> Option<MirRValue> {
     }
 }
 
+fn operand_bits_eq(left: &MirOperand, right: &MirOperand) -> bool {
+    match (left, right) {
+        (MirOperand::Local(a), MirOperand::Local(b)) => a == b,
+        (MirOperand::ConstInt(a), MirOperand::ConstInt(b)) => a == b,
+        (MirOperand::ConstFloat(a), MirOperand::ConstFloat(b)) => a.to_bits() == b.to_bits(),
+        (MirOperand::ConstBool(a), MirOperand::ConstBool(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn operands_bits_eq(left: &[MirOperand], right: &[MirOperand]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right.iter())
+            .all(|(a, b)| operand_bits_eq(a, b))
+}
+
+fn rvalue_bits_eq(left: &MirRValue, right: &MirRValue) -> bool {
+    match (left, right) {
+        (MirRValue::Use(a), MirRValue::Use(b))
+        | (MirRValue::PrintInt(a), MirRValue::PrintInt(b))
+        | (MirRValue::PrintFloat(a), MirRValue::PrintFloat(b))
+        | (MirRValue::PrintBool(a), MirRValue::PrintBool(b))
+        | (MirRValue::PrintStr(a), MirRValue::PrintStr(b))
+        | (MirRValue::StrFromInt(a), MirRValue::StrFromInt(b))
+        | (MirRValue::StrFromFloat(a), MirRValue::StrFromFloat(b)) => operand_bits_eq(a, b),
+        (MirRValue::BinaryOp(op1, l1, r1, t1), MirRValue::BinaryOp(op2, l2, r2, t2)) => {
+            op1 == op2 && operand_bits_eq(l1, l2) && operand_bits_eq(r1, r2) && t1 == t2
+        }
+        (MirRValue::UnaryOp(op1, a1, t1), MirRValue::UnaryOp(op2, a2, t2)) => {
+            op1 == op2 && operand_bits_eq(a1, a2) && t1 == t2
+        }
+        (
+            MirRValue::Call {
+                func: f1,
+                args: a1,
+                ret_ty: r1,
+            },
+            MirRValue::Call {
+                func: f2,
+                args: a2,
+                ret_ty: r2,
+            },
+        ) => f1 == f2 && operands_bits_eq(a1, a2) && r1 == r2,
+        (
+            MirRValue::RuntimeCall {
+                func: f1,
+                args: a1,
+                arg_types: at1,
+                ret_ty: r1,
+            },
+            MirRValue::RuntimeCall {
+                func: f2,
+                args: a2,
+                arg_types: at2,
+                ret_ty: r2,
+            },
+        ) => f1 == f2 && operands_bits_eq(a1, a2) && at1 == at2 && r1 == r2,
+        (MirRValue::FuncAddr(a), MirRValue::FuncAddr(b))
+        | (MirRValue::StringLit(a), MirRValue::StringLit(b))
+        | (MirRValue::ImmortalStringLit(a), MirRValue::ImmortalStringLit(b)) => a == b,
+        (
+            MirRValue::ClosureCall {
+                closure: c1,
+                args: a1,
+                arg_types: at1,
+                ret_ty: r1,
+            },
+            MirRValue::ClosureCall {
+                closure: c2,
+                args: a2,
+                arg_types: at2,
+                ret_ty: r2,
+            },
+        ) => operand_bits_eq(c1, c2) && operands_bits_eq(a1, a2) && at1 == at2 && r1 == r2,
+        (
+            MirRValue::StringBuilderAppendLiteral {
+                builder: b1,
+                text: t1,
+            },
+            MirRValue::StringBuilderAppendLiteral {
+                builder: b2,
+                text: t2,
+            },
+        ) => operand_bits_eq(b1, b2) && t1 == t2,
+        (MirRValue::StrConcat(l1, r1), MirRValue::StrConcat(l2, r2))
+        | (MirRValue::PowInt(l1, r1), MirRValue::PowInt(l2, r2))
+        | (MirRValue::PowFloat(l1, r1), MirRValue::PowFloat(l2, r2)) => {
+            operand_bits_eq(l1, l2) && operand_bits_eq(r1, r2)
+        }
+        _ => false,
+    }
+}
+
+fn terminator_bits_eq(left: &MirTerminator, right: &MirTerminator) -> bool {
+    match (left, right) {
+        (MirTerminator::Return(a), MirTerminator::Return(b)) => operand_bits_eq(a, b),
+        (MirTerminator::ReturnVoid, MirTerminator::ReturnVoid) => true,
+        (MirTerminator::Goto(a), MirTerminator::Goto(b)) => a == b,
+        (
+            MirTerminator::Branch {
+                cond: c1,
+                then_block: t1,
+                else_block: e1,
+            },
+            MirTerminator::Branch {
+                cond: c2,
+                then_block: t2,
+                else_block: e2,
+            },
+        ) => operand_bits_eq(c1, c2) && t1 == t2 && e1 == e2,
+        _ => false,
+    }
+}
+
 fn fold_pow_float(left: &MirOperand, right: &MirOperand) -> Option<MirRValue> {
     match (left, right) {
         (MirOperand::ConstFloat(base), MirOperand::ConstFloat(exp)) => {
@@ -620,5 +736,38 @@ mod tests {
             module.functions[0].blocks[0].terminator,
             Some(MirTerminator::Return(MirOperand::ConstInt(i64::MIN)))
         );
+    }
+
+    #[test]
+    fn const_prop_reports_unchanged_for_nan_constants() {
+        let mut module = crate::mir::MirModule {
+            functions: vec![crate::mir::MirFunction {
+                name: "nan_id".to_string(),
+                sig: crate::mir::MirFuncSig {
+                    params: vec![],
+                    return_ty: TyKind::Float64,
+                },
+                locals: vec![crate::mir::MirLocal {
+                    id: 0,
+                    name: "_t0".to_string(),
+                    ty: TyKind::Float64,
+                }],
+                blocks: vec![crate::mir::MirBlock {
+                    id: 0,
+                    stmts: vec![MirStmt::Assign(
+                        0,
+                        MirRValue::Use(MirOperand::ConstFloat(f64::NAN)),
+                    )],
+                    terminator: Some(MirTerminator::Return(MirOperand::ConstFloat(f64::NAN))),
+                }],
+                is_closure_body: false,
+                is_async_resume: false,
+                moved_locals: HashSet::new(),
+            }],
+            externs: vec![],
+            type_layouts: Default::default(),
+        };
+        let mut ctx = PassContext::new(OptLevel::O1);
+        assert!(!LocalConstCopyPropPass.run(&mut module, &mut ctx).changed);
     }
 }

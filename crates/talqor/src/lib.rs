@@ -115,6 +115,121 @@ pub enum MirStatsOutput {
     Json,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CycleCollectorMode {
+    #[default]
+    BrFixed,
+    BrAdaptive,
+    Sscc,
+}
+
+impl CycleCollectorMode {
+    pub const fn as_cli_value(self) -> &'static str {
+        match self {
+            Self::BrFixed => "br-fixed",
+            Self::BrAdaptive => "br-adaptive",
+            Self::Sscc => "sscc",
+        }
+    }
+
+    pub fn from_cli_value(value: &str) -> Option<Self> {
+        match value {
+            "br-fixed" => Some(Self::BrFixed),
+            "br-adaptive" => Some(Self::BrAdaptive),
+            "sscc" => Some(Self::Sscc),
+            _ => None,
+        }
+    }
+
+    pub const fn as_abi_i64(self) -> i64 {
+        match self {
+            Self::BrFixed => runtime::CYCLE_COLLECTOR_BR_FIXED as i64,
+            Self::BrAdaptive => runtime::CYCLE_COLLECTOR_BR_ADAPTIVE as i64,
+            Self::Sscc => runtime::CYCLE_COLLECTOR_SSCC as i64,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AllocatorMode {
+    System,
+    #[default]
+    Slab,
+}
+
+impl AllocatorMode {
+    pub const fn as_cli_value(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Slab => "slab",
+        }
+    }
+
+    pub fn from_cli_value(value: &str) -> Option<Self> {
+        match value {
+            "system" => Some(Self::System),
+            "slab" => Some(Self::Slab),
+            _ => None,
+        }
+    }
+
+    pub const fn as_abi_i64(self) -> i64 {
+        match self {
+            Self::System => runtime::ALLOCATOR_SYSTEM as i64,
+            Self::Slab => runtime::ALLOCATOR_SLAB as i64,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RuntimeConfigOptions {
+    pub cycle_collector: CycleCollectorMode,
+    pub allocator: AllocatorMode,
+    pub compact_list: bool,
+    pub inline_list_release: bool,
+}
+
+impl Default for RuntimeConfigOptions {
+    fn default() -> Self {
+        Self {
+            cycle_collector: CycleCollectorMode::BrFixed,
+            allocator: AllocatorMode::Slab,
+            compact_list: true,
+            inline_list_release: true,
+        }
+    }
+}
+
+impl RuntimeConfigOptions {
+    pub const fn compact_list_abi_i64(self) -> i64 {
+        if self.compact_list {
+            runtime::COMPACT_LIST_ON as i64
+        } else {
+            runtime::COMPACT_LIST_OFF as i64
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CodegenRuntimeConfig {
+    pub cycle_collector: CycleCollectorMode,
+    /// When `false` (e.g. `--runtime-counters-json` builds), disables inline ARC
+    /// retain/release fast paths so `arc_retain_calls`/`arc_release_calls` are exact.
+    pub inline_arc_fast_paths: bool,
+    /// Layer 1 ablation toggle for inline `TAG_LIST` release fast-path (`+40 flags & 66`).
+    pub inline_list_release: bool,
+}
+
+impl Default for CodegenRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            cycle_collector: CycleCollectorMode::BrFixed,
+            inline_arc_fast_paths: true,
+            inline_list_release: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuntimeCountersOutput {
     None,
@@ -127,6 +242,7 @@ pub struct CompilationOptions {
     pub print_timings: bool,
     pub mir_stats: MirStatsOutput,
     pub runtime_counters: RuntimeCountersOutput,
+    pub runtime: RuntimeConfigOptions,
     pub llvm: LlvmCodegenOptions,
     pub talqor_profile_generate: Option<String>,
     pub talqor_profile_use: Option<String>,
@@ -139,6 +255,7 @@ impl CompilationOptions {
             print_timings: false,
             mir_stats: MirStatsOutput::None,
             runtime_counters: RuntimeCountersOutput::None,
+            runtime: RuntimeConfigOptions::default(),
             llvm: LlvmCodegenOptions::default(),
             talqor_profile_generate: None,
             talqor_profile_use: None,
@@ -151,9 +268,19 @@ impl CompilationOptions {
             print_timings: false,
             mir_stats: MirStatsOutput::None,
             runtime_counters: RuntimeCountersOutput::None,
+            runtime: RuntimeConfigOptions::default(),
             llvm: LlvmCodegenOptions::default(),
             talqor_profile_generate: None,
             talqor_profile_use: None,
+        }
+    }
+
+    pub const fn codegen_runtime_config(&self) -> CodegenRuntimeConfig {
+        let inline_arc_fast_paths = !matches!(self.runtime_counters, RuntimeCountersOutput::Json);
+        CodegenRuntimeConfig {
+            cycle_collector: self.runtime.cycle_collector,
+            inline_arc_fast_paths,
+            inline_list_release: self.runtime.inline_list_release && inline_arc_fast_paths,
         }
     }
 }
@@ -452,6 +579,19 @@ pub fn run_file_with_module_context_and_options(
     run_source_with_path_and_context(&source, Some(path), module_context, options)
 }
 
+struct RuntimeConfigResetGuard;
+
+impl Drop for RuntimeConfigResetGuard {
+    fn drop(&mut self) {
+        let defaults = RuntimeConfigOptions::default();
+        runtime::talqor_rt_configure(
+            defaults.cycle_collector.as_abi_i64(),
+            defaults.allocator.as_abi_i64(),
+            defaults.compact_list_abi_i64(),
+        );
+    }
+}
+
 /// Internal: compile and JIT-execute with optional file path for module resolution.
 fn run_source_with_path_and_context(
     source: &str,
@@ -462,13 +602,21 @@ fn run_source_with_path_and_context(
     let print_timings = options.print_timings;
     let mir_stats = options.mir_stats;
     let runtime_counters = options.runtime_counters;
+    let runtime_cfg = options.runtime;
+    let codegen_cfg = options.codegen_runtime_config();
     let (mir_module, report) = lower_source_to_mir(source, file_path, module_context, options)?;
     if print_timings {
         report.print_timings();
     }
     report.print_mir_stats(mir_stats);
 
-    let mut jit = codegen::JitCompiler::new()?;
+    let mut jit = codegen::JitCompiler::new_with_config(codegen_cfg)?;
+    let _rt_guard = RuntimeConfigResetGuard;
+    runtime::talqor_rt_configure(
+        runtime_cfg.cycle_collector.as_abi_i64(),
+        runtime_cfg.allocator.as_abi_i64(),
+        runtime_cfg.compact_list_abi_i64(),
+    );
     let collect_runtime_counters = matches!(runtime_counters, RuntimeCountersOutput::Json);
     if collect_runtime_counters {
         runtime::runtime_counters_reset();
@@ -541,13 +689,14 @@ pub fn compile_to_object_with_module_context_and_options(
 ) -> Result<(), String> {
     let print_timings = options.print_timings;
     let mir_stats = options.mir_stats;
+    let codegen_cfg = options.codegen_runtime_config();
     let (mir_module, report) = lower_source_to_mir(source, file_path, module_context, options)?;
     if print_timings {
         report.print_timings();
     }
     report.print_mir_stats(mir_stats);
 
-    let aot = codegen::AotCompiler::new()?;
+    let aot = codegen::AotCompiler::new_with_config(codegen_cfg)?;
     aot.compile_to_object(&mir_module, output)?;
 
     Ok(())
@@ -616,13 +765,19 @@ pub fn compile_to_object_llvm_with_module_context_and_options(
     let print_timings = options.print_timings;
     let mir_stats = options.mir_stats;
     let llvm_options = options.llvm.clone();
+    let codegen_cfg = options.codegen_runtime_config();
     let (mir_module, report) = lower_source_to_mir(source, file_path, module_context, options)?;
     if print_timings {
         report.print_timings();
     }
     report.print_mir_stats(mir_stats);
 
-    codegen::LlvmCompiler::compile_to_object(&mir_module, output, &llvm_options)
+    codegen::LlvmCompiler::compile_to_object_with_config(
+        &mir_module,
+        output,
+        &llvm_options,
+        codegen_cfg,
+    )
 }
 
 fn lower_source_to_mir(

@@ -189,8 +189,18 @@ fn find_modular_sum_loop(func: &MirFunction) -> Option<ModularSumMatch> {
             .blocks
             .iter()
             .filter(|block| {
-                block.id != *body
-                    && matches!(block.terminator, Some(MirTerminator::Goto(target)) if target == header)
+                if block.id == *body {
+                    return false;
+                }
+                match block.terminator.as_ref() {
+                    Some(MirTerminator::Goto(target)) => *target == header,
+                    Some(MirTerminator::Branch {
+                        then_block,
+                        else_block,
+                        ..
+                    }) => *then_block == header || *else_block == header,
+                    Some(MirTerminator::Return(_) | MirTerminator::ReturnVoid) | None => false,
+                }
             })
             .map(|block| block.id)
             .collect::<Vec<_>>();
@@ -198,8 +208,14 @@ fn find_modular_sum_loop(func: &MirFunction) -> Option<ModularSumMatch> {
             continue;
         };
         let preheader_block = &func.blocks[*preheader as usize];
-        let index_initial = last_assignment_operand(preheader_block, index)
-            .map(|operand| resolve_block_copy_operand(preheader_block, operand));
+        if !matches!(
+            preheader_block.terminator,
+            Some(MirTerminator::Goto(target)) if target == header
+        ) {
+            continue;
+        }
+        let index_initial = last_assignment_operand_with_idx(preheader_block, index)
+            .map(|(idx, operand)| resolve_block_copy_operand_before(preheader_block, operand, idx));
         if !matches!(index_initial, Some(MirOperand::ConstInt(0))) {
             continue;
         }
@@ -217,12 +233,21 @@ fn find_modular_sum_loop(func: &MirFunction) -> Option<ModularSumMatch> {
             let Some((divisor, constant)) = analyze_modular_sum_body(body_block, index, sum) else {
                 continue;
             };
-            let Some(initial_sum) = last_assignment_operand(&func.blocks[*preheader as usize], sum)
+            let Some((init_idx, initial_sum)) =
+                last_assignment_operand_with_idx(&func.blocks[*preheader as usize], sum)
             else {
                 continue;
             };
             if matches!(initial_sum, MirOperand::Local(local) if assigned.contains(&local)) {
                 continue;
+            }
+            if let MirOperand::Local(init_local) = initial_sum {
+                if func.blocks[*preheader as usize].stmts[init_idx + 1..]
+                    .iter()
+                    .any(|MirStmt::Assign(dst, _)| *dst == init_local)
+                {
+                    continue;
+                }
             }
             if func.locals.get(sum as usize).map(|local| &local.ty) != Some(&TyKind::Int64) {
                 continue;
@@ -354,31 +379,44 @@ fn modular_binary_form(
     }
 }
 
-fn last_assignment_operand(block: &crate::mir::MirBlock, local: LocalId) -> Option<MirOperand> {
-    block
-        .stmts
+fn last_assignment_operand_with_idx(
+    block: &crate::mir::MirBlock,
+    local: LocalId,
+) -> Option<(usize, MirOperand)> {
+    last_assignment_operand_before(block, local, block.stmts.len())
+}
+
+fn last_assignment_operand_before(
+    block: &crate::mir::MirBlock,
+    local: LocalId,
+    limit: usize,
+) -> Option<(usize, MirOperand)> {
+    block.stmts[..limit]
         .iter()
+        .enumerate()
         .rev()
-        .find_map(|MirStmt::Assign(dst, value)| {
-            (*dst == local)
-                .then(|| match value {
-                    MirRValue::Use(operand) => Some(operand.clone()),
-                    _ => None,
-                })
-                .flatten()
+        .find(|(_, MirStmt::Assign(dst, _))| *dst == local)
+        .and_then(|(idx, MirStmt::Assign(_, value))| match value {
+            MirRValue::Use(operand) => Some((idx, operand.clone())),
+            _ => None,
         })
 }
 
-fn resolve_block_copy_operand(block: &crate::mir::MirBlock, mut operand: MirOperand) -> MirOperand {
+fn resolve_block_copy_operand_before(
+    block: &crate::mir::MirBlock,
+    mut operand: MirOperand,
+    mut limit: usize,
+) -> MirOperand {
     let mut visited = HashSet::new();
     while let MirOperand::Local(local) = operand {
         if !visited.insert(local) {
             return MirOperand::Local(local);
         }
-        let Some(next) = last_assignment_operand(block, local) else {
+        let Some((next_idx, next)) = last_assignment_operand_before(block, local, limit) else {
             return MirOperand::Local(local);
         };
         operand = next;
+        limit = next_idx;
     }
     operand
 }
@@ -1013,17 +1051,19 @@ fn is_scalar_safe_unary(op: UnaryOp) -> bool {
     matches!(op, UnaryOp::Neg | UnaryOp::Not | UnaryOp::BitNot)
 }
 
+/// Affine strength reduction is strictly restricted to wrapping `i64` arithmetic
+/// (exact modulo `2^64`). Floating-point induction variables are excluded because
+/// repeated `fadd` accumulation and constant reassociation alter IEEE-754 rounding
+/// and signed zeros (ADR 0014 §4.1.5, `paper/talqor_advice.md` #4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum AffineConst {
     Int(i64),
-    Float(u64),
 }
 
 impl AffineConst {
     fn zero(ty: &TyKind) -> Option<Self> {
         match ty {
             TyKind::Int64 => Some(Self::Int(0)),
-            TyKind::Float64 => Some(Self::Float(0.0f64.to_bits())),
             _ => None,
         }
     }
@@ -1031,7 +1071,6 @@ impl AffineConst {
     fn one(ty: &TyKind) -> Option<Self> {
         match ty {
             TyKind::Int64 => Some(Self::Int(1)),
-            TyKind::Float64 => Some(Self::Float(1.0f64.to_bits())),
             _ => None,
         }
     }
@@ -1039,42 +1078,31 @@ impl AffineConst {
     fn from_operand(operand: &MirOperand) -> Option<Self> {
         match operand {
             MirOperand::ConstInt(value) => Some(Self::Int(*value)),
-            MirOperand::ConstFloat(value) => Some(Self::Float(value.to_bits())),
-            MirOperand::Local(_) | MirOperand::ConstBool(_) => None,
+            MirOperand::Local(_) | MirOperand::ConstFloat(_) | MirOperand::ConstBool(_) => None,
         }
     }
 
     fn to_operand(self) -> MirOperand {
         match self {
             Self::Int(value) => MirOperand::ConstInt(value),
-            Self::Float(bits) => MirOperand::ConstFloat(f64::from_bits(bits)),
         }
     }
 
     fn add(self, other: Self) -> Option<Self> {
         match (self, other) {
             (Self::Int(left), Self::Int(right)) => Some(Self::Int(left.wrapping_add(right))),
-            (Self::Float(left), Self::Float(right)) => Some(Self::Float(
-                (f64::from_bits(left) + f64::from_bits(right)).to_bits(),
-            )),
-            _ => None,
         }
     }
 
     fn mul(self, other: Self) -> Option<Self> {
         match (self, other) {
             (Self::Int(left), Self::Int(right)) => Some(Self::Int(left.wrapping_mul(right))),
-            (Self::Float(left), Self::Float(right)) => Some(Self::Float(
-                (f64::from_bits(left) * f64::from_bits(right)).to_bits(),
-            )),
-            _ => None,
         }
     }
 
     fn neg(self) -> Self {
         match self {
             Self::Int(value) => Self::Int(value.wrapping_neg()),
-            Self::Float(bits) => Self::Float((-f64::from_bits(bits)).to_bits()),
         }
     }
 
@@ -1115,7 +1143,11 @@ fn strength_reduce_induction_expressions(
 
         let induction_map = induction_vars
             .iter()
-            .filter(|info| info.loop_header == loop_info.header && info.update_block == *latch)
+            .filter(|info| {
+                info.loop_header == loop_info.header
+                    && info.update_block == *latch
+                    && info.ty == TyKind::Int64
+            })
             .map(|info| (info.local, info.clone()))
             .collect::<HashMap<_, _>>();
         if induction_map.is_empty() {
@@ -1299,11 +1331,11 @@ fn materialize_delta_operand(
     ty: &TyKind,
 ) -> MirOperand {
     match &induction.step {
-        MirOperand::ConstInt(_) | MirOperand::ConstFloat(_) => {
+        MirOperand::ConstInt(_) => {
             let step = AffineConst::from_operand(&induction.step)
-                .expect("const induction step should lower to affine const");
+                .expect("const int induction step should lower to affine const");
             step.mul(update_scale)
-                .expect("matching scalar types for induction delta")
+                .expect("matching i64 types for induction delta")
                 .to_operand()
         }
         MirOperand::Local(step_local) => {
@@ -1332,7 +1364,9 @@ fn materialize_delta_operand(
                 MirOperand::Local(delta_local)
             }
         }
-        MirOperand::ConstBool(_) => unreachable!("bool steps are excluded from induction analysis"),
+        MirOperand::ConstFloat(_) | MirOperand::ConstBool(_) => {
+            unreachable!("non-int steps are excluded from strength reduction")
+        }
     }
 }
 
@@ -1377,7 +1411,7 @@ fn resolve_affine_from_rvalue(
             induction_map,
             visiting,
         ),
-        MirRValue::BinaryOp(BinaryOp::Mul, left, right, ty) if eligibility_scalar_ty(ty) => {
+        MirRValue::BinaryOp(BinaryOp::Mul, left, right, ty) if *ty == TyKind::Int64 => {
             let scale =
                 AffineConst::from_operand(left).or_else(|| AffineConst::from_operand(right))?;
             let source = match (left, right) {
@@ -1401,7 +1435,7 @@ fn resolve_affine_from_rvalue(
             expr.offset = expr.offset.mul(scale)?;
             Some(expr)
         }
-        MirRValue::BinaryOp(BinaryOp::Add, left, right, ty) if eligibility_scalar_ty(ty) => {
+        MirRValue::BinaryOp(BinaryOp::Add, left, right, ty) if *ty == TyKind::Int64 => {
             let offset =
                 AffineConst::from_operand(left).or_else(|| AffineConst::from_operand(right))?;
             let source = match (left, right) {
@@ -1424,7 +1458,7 @@ fn resolve_affine_from_rvalue(
             expr.offset = expr.offset.add(offset)?;
             Some(expr)
         }
-        MirRValue::BinaryOp(BinaryOp::Sub, left, right, ty) if eligibility_scalar_ty(ty) => {
+        MirRValue::BinaryOp(BinaryOp::Sub, left, right, ty) if *ty == TyKind::Int64 => {
             let MirOperand::Local(source) = left else {
                 return None;
             };
@@ -1453,6 +1487,9 @@ fn resolve_affine_for_local(
     visiting: &mut HashSet<LocalId>,
 ) -> Option<AffineExpr> {
     if let Some(induction) = induction_map.get(&local) {
+        if induction.ty != TyKind::Int64 {
+            return None;
+        }
         return Some(AffineExpr {
             induction_local: induction.local,
             scale: AffineConst::one(&induction.ty)?,
@@ -2274,6 +2311,39 @@ mod tests {
                 .filter(|block| matches!(block.terminator, Some(MirTerminator::Branch { .. })))
                 .count()
                 >= 2
+        );
+    }
+
+    #[test]
+    fn scalar_strength_reduction_skips_float_induction_variables() {
+        let src = r#"
+            let sum = 0.0;
+            let f = 0.0;
+
+            while (f < 10.0) {
+                let y = f * 0.1 + 0.2;
+                sum = sum + y;
+                f = f + 0.3;
+            }
+
+            print(sum);
+        "#;
+
+        let (mir, _) = optimize_source(src, OptLevel::O2);
+        let main = main_function(&mir);
+        assert!(
+            main.blocks.iter().any(|block| {
+                block.stmts.iter().any(|stmt| {
+                    matches!(
+                        stmt,
+                        MirStmt::Assign(
+                            _,
+                            MirRValue::BinaryOp(BinaryOp::Mul, _, _, TyKind::Float64)
+                        )
+                    )
+                })
+            }),
+            "float induction-variable multiply must not be strength-reduced"
         );
     }
 }

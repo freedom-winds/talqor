@@ -793,14 +793,16 @@ impl ScalarSsaFunction {
                 then_block,
                 else_block,
             } => match operand_lattice(cond, lattice) {
-                SccpLattice::Constant(value) => {
-                    let target = if scalar_const_truthy(value) {
-                        *then_block
-                    } else {
-                        *else_block
-                    };
-                    changed |= mark_block_executable(target, executable);
-                }
+                SccpLattice::Constant(value) => match scalar_const_truthy(value) {
+                    Some(take_then) => {
+                        let target = if take_then { *then_block } else { *else_block };
+                        changed |= mark_block_executable(target, executable);
+                    }
+                    None => {
+                        changed |= mark_block_executable(*then_block, executable);
+                        changed |= mark_block_executable(*else_block, executable);
+                    }
+                },
                 SccpLattice::Overdefined => {
                     changed |= mark_block_executable(*then_block, executable);
                     changed |= mark_block_executable(*else_block, executable);
@@ -829,7 +831,7 @@ impl ScalarSsaFunction {
 
                 if let Some(constant) = replacement {
                     let folded = ScalarSsaRValue::Use(constant);
-                    if *rvalue != folded {
+                    if !ssa_rvalue_bits_eq(rvalue, &folded) {
                         *rvalue = folded;
                         changed = true;
                     }
@@ -837,7 +839,7 @@ impl ScalarSsaFunction {
                 }
 
                 let rewritten = rewrite_rvalue_with_constants(rvalue, lattice);
-                if *rvalue != rewritten {
+                if !ssa_rvalue_bits_eq(rvalue, &rewritten) {
                     *rvalue = rewritten;
                     changed = true;
                 }
@@ -845,7 +847,7 @@ impl ScalarSsaFunction {
 
             let rewritten_term =
                 rewrite_terminator_with_constants(&self.blocks[block_idx].terminator, lattice);
-            if self.blocks[block_idx].terminator != rewritten_term {
+            if !ssa_terminator_bits_eq(&self.blocks[block_idx].terminator, &rewritten_term) {
                 self.blocks[block_idx].terminator = rewritten_term;
                 changed = true;
             }
@@ -873,7 +875,7 @@ impl ScalarSsaFunction {
             };
 
             let rewritten = rewrite_rvalue_with_gvn_leaders(rvalue, &state);
-            if *rvalue != rewritten {
+            if !ssa_rvalue_bits_eq(rvalue, &rewritten) {
                 *rvalue = rewritten;
                 *changed = true;
             }
@@ -882,7 +884,7 @@ impl ScalarSsaFunction {
                 if let Some(leader) = state.available.get(&key).copied() {
                     let leader = state.canonical_value(leader);
                     let folded = ScalarSsaRValue::Use(ScalarSsaOperand::Value(leader));
-                    if *rvalue != folded {
+                    if !ssa_rvalue_bits_eq(rvalue, &folded) {
                         *rvalue = folded;
                         *changed = true;
                     }
@@ -905,7 +907,7 @@ impl ScalarSsaFunction {
 
         let rewritten_term =
             rewrite_terminator_with_gvn_leaders(&self.blocks[block_id as usize].terminator, &state);
-        if self.blocks[block_id as usize].terminator != rewritten_term {
+        if !ssa_terminator_bits_eq(&self.blocks[block_id as usize].terminator, &rewritten_term) {
             self.blocks[block_id as usize].terminator = rewritten_term;
             *changed = true;
         }
@@ -923,12 +925,27 @@ enum DefSite {
     Stmt { block: BlockId, stmt_idx: usize },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy)]
 enum ScalarConst {
     Int(i64),
     Float(f64),
     Bool(bool),
 }
+
+impl PartialEq for ScalarConst {
+    fn eq(&self, other: &Self) -> bool {
+        match (*self, *other) {
+            (Self::Int(a), Self::Int(b)) => a == b,
+            // Compare IEEE-754 bit patterns so `-0.0` and `+0.0` stay distinct
+            // and identical `NaN` payloads converge without spurious churn (ADR 0014 §4.1.5).
+            (Self::Float(a), Self::Float(b)) => a.to_bits() == b.to_bits(),
+            (Self::Bool(a), Self::Bool(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for ScalarConst {}
 
 impl ScalarConst {
     fn to_operand(self) -> ScalarSsaOperand {
@@ -948,7 +965,7 @@ impl ScalarConst {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SccpLattice {
     Unknown,
     Constant(ScalarConst),
@@ -1961,11 +1978,135 @@ fn scalar_const_from_mir_operand(operand: &MirOperand) -> Option<ScalarConst> {
     }
 }
 
-fn scalar_const_truthy(value: ScalarConst) -> bool {
+fn ssa_operand_bits_eq(left: &ScalarSsaOperand, right: &ScalarSsaOperand) -> bool {
+    match (left, right) {
+        (ScalarSsaOperand::Value(a), ScalarSsaOperand::Value(b)) => a == b,
+        (ScalarSsaOperand::ConstInt(a), ScalarSsaOperand::ConstInt(b)) => a == b,
+        (ScalarSsaOperand::ConstFloat(a), ScalarSsaOperand::ConstFloat(b)) => {
+            a.to_bits() == b.to_bits()
+        }
+        (ScalarSsaOperand::ConstBool(a), ScalarSsaOperand::ConstBool(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn ssa_operands_bits_eq(left: &[ScalarSsaOperand], right: &[ScalarSsaOperand]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right.iter())
+            .all(|(a, b)| ssa_operand_bits_eq(a, b))
+}
+
+fn ssa_rvalue_bits_eq(left: &ScalarSsaRValue, right: &ScalarSsaRValue) -> bool {
+    match (left, right) {
+        (ScalarSsaRValue::Use(a), ScalarSsaRValue::Use(b))
+        | (ScalarSsaRValue::PrintInt(a), ScalarSsaRValue::PrintInt(b))
+        | (ScalarSsaRValue::PrintFloat(a), ScalarSsaRValue::PrintFloat(b))
+        | (ScalarSsaRValue::PrintBool(a), ScalarSsaRValue::PrintBool(b))
+        | (ScalarSsaRValue::PrintStr(a), ScalarSsaRValue::PrintStr(b))
+        | (ScalarSsaRValue::StrFromInt(a), ScalarSsaRValue::StrFromInt(b))
+        | (ScalarSsaRValue::StrFromFloat(a), ScalarSsaRValue::StrFromFloat(b)) => {
+            ssa_operand_bits_eq(a, b)
+        }
+        (
+            ScalarSsaRValue::BinaryOp(op1, l1, r1, t1),
+            ScalarSsaRValue::BinaryOp(op2, l2, r2, t2),
+        ) => op1 == op2 && ssa_operand_bits_eq(l1, l2) && ssa_operand_bits_eq(r1, r2) && t1 == t2,
+        (ScalarSsaRValue::UnaryOp(op1, a1, t1), ScalarSsaRValue::UnaryOp(op2, a2, t2)) => {
+            op1 == op2 && ssa_operand_bits_eq(a1, a2) && t1 == t2
+        }
+        (
+            ScalarSsaRValue::Call {
+                func: f1,
+                args: a1,
+                ret_ty: r1,
+            },
+            ScalarSsaRValue::Call {
+                func: f2,
+                args: a2,
+                ret_ty: r2,
+            },
+        ) => f1 == f2 && ssa_operands_bits_eq(a1, a2) && r1 == r2,
+        (
+            ScalarSsaRValue::RuntimeCall {
+                func: f1,
+                args: a1,
+                arg_types: at1,
+                ret_ty: r1,
+            },
+            ScalarSsaRValue::RuntimeCall {
+                func: f2,
+                args: a2,
+                arg_types: at2,
+                ret_ty: r2,
+            },
+        ) => f1 == f2 && ssa_operands_bits_eq(a1, a2) && at1 == at2 && r1 == r2,
+        (ScalarSsaRValue::FuncAddr(a), ScalarSsaRValue::FuncAddr(b))
+        | (ScalarSsaRValue::StringLit(a), ScalarSsaRValue::StringLit(b))
+        | (ScalarSsaRValue::ImmortalStringLit(a), ScalarSsaRValue::ImmortalStringLit(b)) => a == b,
+        (
+            ScalarSsaRValue::ClosureCall {
+                closure: c1,
+                args: a1,
+                arg_types: at1,
+                ret_ty: r1,
+            },
+            ScalarSsaRValue::ClosureCall {
+                closure: c2,
+                args: a2,
+                arg_types: at2,
+                ret_ty: r2,
+            },
+        ) => ssa_operand_bits_eq(c1, c2) && ssa_operands_bits_eq(a1, a2) && at1 == at2 && r1 == r2,
+        (
+            ScalarSsaRValue::StringBuilderAppendLiteral {
+                builder: b1,
+                text: t1,
+            },
+            ScalarSsaRValue::StringBuilderAppendLiteral {
+                builder: b2,
+                text: t2,
+            },
+        ) => ssa_operand_bits_eq(b1, b2) && t1 == t2,
+        (ScalarSsaRValue::StrConcat(l1, r1), ScalarSsaRValue::StrConcat(l2, r2))
+        | (ScalarSsaRValue::PowInt(l1, r1), ScalarSsaRValue::PowInt(l2, r2))
+        | (ScalarSsaRValue::PowFloat(l1, r1), ScalarSsaRValue::PowFloat(l2, r2)) => {
+            ssa_operand_bits_eq(l1, l2) && ssa_operand_bits_eq(r1, r2)
+        }
+        _ => false,
+    }
+}
+
+fn ssa_terminator_bits_eq(left: &ScalarSsaTerminator, right: &ScalarSsaTerminator) -> bool {
+    match (left, right) {
+        (ScalarSsaTerminator::Return(a), ScalarSsaTerminator::Return(b)) => {
+            ssa_operand_bits_eq(a, b)
+        }
+        (ScalarSsaTerminator::ReturnVoid, ScalarSsaTerminator::ReturnVoid) => true,
+        (ScalarSsaTerminator::Goto(a), ScalarSsaTerminator::Goto(b)) => a == b,
+        (
+            ScalarSsaTerminator::Branch {
+                cond: c1,
+                then_block: t1,
+                else_block: e1,
+            },
+            ScalarSsaTerminator::Branch {
+                cond: c2,
+                then_block: t2,
+                else_block: e2,
+            },
+        ) => ssa_operand_bits_eq(c1, c2) && t1 == t2 && e1 == e2,
+        _ => false,
+    }
+}
+
+fn scalar_const_truthy(value: ScalarConst) -> Option<bool> {
     match value {
-        ScalarConst::Int(value) => value != 0,
-        ScalarConst::Float(value) => value != 0.0,
-        ScalarConst::Bool(value) => value,
+        ScalarConst::Int(value) => Some(value != 0),
+        // Never fold float branch conditions (e.g. NaN != 0.0).
+        ScalarConst::Float(_) => None,
+        ScalarConst::Bool(value) => Some(value),
     }
 }
 
@@ -2641,5 +2782,27 @@ mod tests {
             fold_scalar_binary(BinaryOp::Shr, ScalarConst::Int(1), ScalarConst::Int(64)),
             None
         );
+    }
+
+    #[test]
+    fn sccp_distinguishes_signed_zero_and_converges_on_nan_without_folding_float_branch() {
+        let mut slot = SccpLattice::Constant(ScalarConst::Float(-0.0));
+        assert!(merge_lattice(
+            &mut slot,
+            SccpLattice::Constant(ScalarConst::Float(0.0))
+        ));
+        assert_eq!(slot, SccpLattice::Overdefined);
+
+        let mut nan_slot = SccpLattice::Constant(ScalarConst::Float(f64::NAN));
+        assert!(!merge_lattice(
+            &mut nan_slot,
+            SccpLattice::Constant(ScalarConst::Float(f64::NAN))
+        ));
+        assert_eq!(nan_slot, SccpLattice::Constant(ScalarConst::Float(f64::NAN)));
+
+        assert_eq!(scalar_const_truthy(ScalarConst::Float(f64::NAN)), None);
+        assert_eq!(scalar_const_truthy(ScalarConst::Float(0.0)), None);
+        assert_eq!(scalar_const_truthy(ScalarConst::Bool(true)), Some(true));
+        assert_eq!(scalar_const_truthy(ScalarConst::Bool(false)), Some(false));
     }
 }

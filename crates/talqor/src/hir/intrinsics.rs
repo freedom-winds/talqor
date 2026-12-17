@@ -325,6 +325,7 @@ const INTRINSIC_TABLE: &[IntrinsicSpec] = &[
         R::String,
     ),
     // --- time ---
+    IntrinsicSpec::std("now_ns", "talqor_time_now_ns", &[], R::Int64),
     IntrinsicSpec::std("now_ms", "talqor_time_now_ms", &[], R::Int64),
     IntrinsicSpec::std("now_unix", "talqor_time_now_unix", &[], R::Float64),
     IntrinsicSpec::std("sleep_ms", "talqor_time_sleep_ms", &[P::Int64], R::Void),

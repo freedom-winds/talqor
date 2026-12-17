@@ -146,7 +146,13 @@ Options for build:
   --timings                 Print MIR build/optimization timing counters
   --mir-stats               Print loop/runtime-call MIR statistics before and after optimization
   --mir-stats-json          Emit the same MIR statistics as one JSON line on stderr
-  --runtime-counters-json   Enable runtime counters for talqor run and emit one JSON line on stderr
+  --runtime-counters-json   Enable runtime counters for talqor run/build and emit one JSON line on stderr
+  --cycle-collector=<br-fixed|br-adaptive|sscc>
+                            Select ARC cycle collector mode (default: br-fixed)
+  --allocator=<system|slab> Select small-object allocator mode (default: slab)
+  --no-compact-list         Ablation: disable Layer 1 inline single-allocation TalqorList
+  --no-inline-list-release  Ablation: disable Layer 1 inline TAG_LIST release fast-path
+  --no-layer1               Ablation: disable all Layer 1 optimizations (system allocator + no compact list + no inline list release)
   --no-scalar-ssa           Disable the O2 scalar SSA-style loop optimization track
   --no-inlining             Disable O2 helper inlining
   --no-ip-specialization    Disable O2 constant-argument specialization
@@ -199,7 +205,7 @@ fn cmd_run(args: &[String]) {
         }
         if arg.starts_with('-') {
             eprintln!("error: unknown run option '{}'", arg);
-            eprintln!("usage: talqor run <file.tq> [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings] [--mir-stats|--mir-stats-json] [--runtime-counters-json] [--talqor-profile-generate[=path]] [--talqor-profile-use=<path>] [--no-scalar-ssa] [--no-inlining] [--no-ip-specialization] [--no-runtime-intrinsics] [--no-sroa] [--no-bounds] [--no-container-fusion] [--no-string-builder]");
+            eprintln!("usage: talqor run <file.tq> [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings] [--mir-stats|--mir-stats-json] [--runtime-counters-json] [--cycle-collector=br-fixed|br-adaptive|sscc] [--allocator=system|slab] [--no-compact-list] [--no-inline-list-release] [--no-layer1] [--talqor-profile-generate[=path]] [--talqor-profile-use=<path>] [--no-scalar-ssa] [--no-inlining] [--no-ip-specialization] [--no-runtime-intrinsics] [--no-sroa] [--no-bounds] [--no-container-fusion] [--no-string-builder]");
             process::exit(1);
         }
         if input_path.is_some() {
@@ -211,7 +217,7 @@ fn cmd_run(args: &[String]) {
 
     let Some(input_path) = input_path else {
         eprintln!("error: no input file specified");
-        eprintln!("usage: talqor run <file.tq> [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings] [--mir-stats|--mir-stats-json] [--runtime-counters-json] [--talqor-profile-generate[=path]] [--talqor-profile-use=<path>] [--no-scalar-ssa] [--no-inlining] [--no-ip-specialization] [--no-runtime-intrinsics] [--no-sroa] [--no-bounds] [--no-container-fusion] [--no-string-builder]");
+        eprintln!("usage: talqor run <file.tq> [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings] [--mir-stats|--mir-stats-json] [--runtime-counters-json] [--cycle-collector=br-fixed|br-adaptive|sscc] [--allocator=system|slab] [--no-compact-list] [--no-inline-list-release] [--no-layer1] [--talqor-profile-generate[=path]] [--talqor-profile-use=<path>] [--no-scalar-ssa] [--no-inlining] [--no-ip-specialization] [--no-runtime-intrinsics] [--no-sroa] [--no-bounds] [--no-container-fusion] [--no-string-builder]");
         process::exit(1);
     };
 
@@ -412,6 +418,16 @@ fn cmd_build(args: &[String]) {
                 "executable_bytes": executable_bytes,
                 "object_ms": object_time.as_secs_f64() * 1000.0,
                 "link_ms": link_time.as_secs_f64() * 1000.0,
+                "runtime": {
+                    "cycle_collector": options.runtime.cycle_collector.as_cli_value(),
+                    "allocator": options.runtime.allocator.as_cli_value(),
+                    "compact_list": options.runtime.compact_list,
+                    "inline_list_release": options.runtime.inline_list_release,
+                    "runtime_counters_json": matches!(
+                        options.runtime_counters,
+                        talqor::RuntimeCountersOutput::Json
+                    ),
+                },
                 "llvm": {
                     "opt_level": options.llvm.opt_level.as_flag().trim_start_matches('-'),
                     "cpu": options.llvm.cpu.as_cli_value(),
@@ -442,7 +458,7 @@ fn cmd_build(args: &[String]) {
 }
 
 fn build_usage() -> &'static str {
-    "usage: talqor build <file.tq> [-o output] [--backend=cranelift|llvm] [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings] [--mir-stats|--mir-stats-json] [--talqor-profile-generate[=path]] [--talqor-profile-use=<path>] [--no-scalar-ssa] [--no-inlining] [--no-ip-specialization] [--no-runtime-intrinsics] [--no-sroa] [--no-bounds] [--no-container-fusion] [--no-string-builder] [--llvm-opt=O2|O3] [--cpu=generic|native|...] [--fast-math] [--lto|--thinlto] [--pgo-generate[=path]] [--pgo-use=<profdata>] [--build-report-json]"
+    "usage: talqor build <file.tq> [-o output] [--backend=cranelift|llvm] [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings] [--mir-stats|--mir-stats-json] [--runtime-counters-json] [--cycle-collector=br-fixed|br-adaptive|sscc] [--allocator=system|slab] [--no-compact-list] [--no-inline-list-release] [--no-layer1] [--talqor-profile-generate[=path]] [--talqor-profile-use=<path>] [--no-scalar-ssa] [--no-inlining] [--no-ip-specialization] [--no-runtime-intrinsics] [--no-sroa] [--no-bounds] [--no-container-fusion] [--no-string-builder] [--llvm-opt=O2|O3] [--cpu=generic|native|...] [--fast-math] [--lto|--thinlto] [--pgo-generate[=path]] [--pgo-use=<profdata>] [--build-report-json]"
 }
 
 fn llvm_build_label(backend: Backend, options: &talqor::CompilationOptions) -> String {
@@ -461,6 +477,34 @@ fn llvm_build_label(backend: Backend, options: &talqor::CompilationOptions) -> S
 }
 
 fn apply_compile_flag(arg: &str, options: &mut talqor::CompilationOptions) -> bool {
+    if let Some(value) = arg.strip_prefix("--cycle-collector=") {
+        options.runtime.cycle_collector = match talqor::CycleCollectorMode::from_cli_value(value) {
+            Some(mode) => mode,
+            None => {
+                eprintln!(
+                    "error: unknown --cycle-collector '{}' (expected br-fixed|br-adaptive|sscc)",
+                    value
+                );
+                process::exit(1);
+            }
+        };
+        return true;
+    }
+
+    if let Some(value) = arg.strip_prefix("--allocator=") {
+        options.runtime.allocator = match talqor::AllocatorMode::from_cli_value(value) {
+            Some(mode) => mode,
+            None => {
+                eprintln!(
+                    "error: unknown --allocator '{}' (expected system|slab)",
+                    value
+                );
+                process::exit(1);
+            }
+        };
+        return true;
+    }
+
     if let Some(value) = arg.strip_prefix("--llvm-opt=") {
         options.llvm.opt_level = match value {
             "O2" => talqor::LlvmOptLevel::O2,
@@ -542,6 +586,20 @@ fn apply_compile_flag(arg: &str, options: &mut talqor::CompilationOptions) -> bo
         }
         "--runtime-counters-json" => {
             options.runtime_counters = talqor::RuntimeCountersOutput::Json;
+            true
+        }
+        "--no-compact-list" => {
+            options.runtime.compact_list = false;
+            true
+        }
+        "--no-inline-list-release" => {
+            options.runtime.inline_list_release = false;
+            true
+        }
+        "--no-layer1" => {
+            options.runtime.allocator = talqor::AllocatorMode::System;
+            options.runtime.compact_list = false;
+            options.runtime.inline_list_release = false;
             true
         }
         "--no-scalar-ssa" => {
@@ -994,6 +1052,50 @@ fn find_rust_lld_linker() -> Result<PathBuf, String> {
     }
 }
 
+fn aot_wrapper_source(options: &talqor::CompilationOptions) -> String {
+    let cc = options.runtime.cycle_collector.as_abi_i64();
+    let alloc = options.runtime.allocator.as_abi_i64();
+    let compact = options.runtime.compact_list_abi_i64();
+    if matches!(options.runtime_counters, talqor::RuntimeCountersOutput::Json) {
+        format!(
+            "extern \"C\" {{\n\
+             \x20   fn talqor_rt_configure(cycle_collector: i64, allocator: i64, compact_list: i64);\n\
+             \x20   fn talqor_rt_apply_env_overrides();\n\
+             \x20   fn talqor_runtime_counters_reset();\n\
+             \x20   fn talqor_runtime_counters_enable(enabled: i64);\n\
+             \x20   fn talqor_runtime_counters_print_json();\n\
+             \x20   fn __talqor_main();\n\
+             }}\n\
+             fn main() {{\n\
+             \x20   unsafe {{\n\
+             \x20       talqor_rt_configure({cc}, {alloc}, {compact});\n\
+             \x20       talqor_rt_apply_env_overrides();\n\
+             \x20       talqor_runtime_counters_reset();\n\
+             \x20       talqor_runtime_counters_enable(1);\n\
+             \x20       __talqor_main();\n\
+             \x20       talqor_runtime_counters_enable(0);\n\
+             \x20       talqor_runtime_counters_print_json();\n\
+             \x20   }}\n\
+             }}\n"
+        )
+    } else {
+        format!(
+            "extern \"C\" {{\n\
+             \x20   fn talqor_rt_configure(cycle_collector: i64, allocator: i64, compact_list: i64);\n\
+             \x20   fn talqor_rt_apply_env_overrides();\n\
+             \x20   fn __talqor_main();\n\
+             }}\n\
+             fn main() {{\n\
+             \x20   unsafe {{\n\
+             \x20       talqor_rt_configure({cc}, {alloc}, {compact});\n\
+             \x20       talqor_rt_apply_env_overrides();\n\
+             \x20       __talqor_main();\n\
+             \x20   }}\n\
+             }}\n"
+        )
+    }
+}
+
 /// Link an object file into a native executable using the system linker.
 fn link_executable(
     obj_path: &Path,
@@ -1012,16 +1114,11 @@ fn link_executable(
     #[cfg(not(feature = "python"))]
     let python_lib: Option<PathBuf> = None;
 
-    // Write a minimal Rust wrapper that calls into the Talqor object file.
-    // The object file exports `main` (generated by AotCompiler::emit_c_main).
-    // We use a Rust shim that calls it via extern.
+    // Write a minimal Rust wrapper that configures the runtime and calls into
+    // the Talqor object file (`__talqor_main`).
     let wrapper_path = obj_path.with_extension("rs");
-    std::fs::write(
-        &wrapper_path,
-        "extern \"C\" { fn __talqor_main(); }\n\
-         fn main() { unsafe { __talqor_main(); } }\n",
-    )
-    .map_err(|e| format!("write wrapper: {}", e))?;
+    std::fs::write(&wrapper_path, aot_wrapper_source(options))
+        .map_err(|e| format!("write wrapper: {}", e))?;
 
     // Use rustc as the linker driver — it knows how to find MSVC/gcc
     let mut cmd = process::Command::new("rustc");
@@ -1242,5 +1339,60 @@ mod runtime_lto_tests {
         let linker = find_rust_lld_linker().expect("rust LLD must be discoverable");
         assert!(linker.is_file());
         assert!(linker.to_string_lossy().contains("rustlib"));
+    }
+
+    #[test]
+    fn runtime_config_flags_and_aot_wrapper_generation() {
+        let mut opts = talqor::CompilationOptions::build_defaults();
+        assert_eq!(
+            opts.runtime.cycle_collector,
+            talqor::CycleCollectorMode::BrFixed
+        );
+        assert_eq!(opts.runtime.allocator, talqor::AllocatorMode::Slab);
+        assert!(opts.runtime.compact_list);
+        assert!(opts.runtime.inline_list_release);
+
+        let default_wrapper = aot_wrapper_source(&opts);
+        assert!(default_wrapper.contains("talqor_rt_configure(0, 1, 1);"));
+        assert!(default_wrapper.contains("talqor_rt_apply_env_overrides();"));
+        assert!(!default_wrapper.contains("talqor_runtime_counters_print_json"));
+
+        assert!(apply_compile_flag("--cycle-collector=br-adaptive", &mut opts));
+        assert!(apply_compile_flag("--allocator=system", &mut opts));
+        assert!(apply_compile_flag("--no-compact-list", &mut opts));
+        assert!(apply_compile_flag("--no-inline-list-release", &mut opts));
+        assert!(apply_compile_flag("--runtime-counters-json", &mut opts));
+
+        assert_eq!(
+            opts.runtime.cycle_collector,
+            talqor::CycleCollectorMode::BrAdaptive
+        );
+        assert_eq!(opts.runtime.allocator, talqor::AllocatorMode::System);
+        assert!(!opts.runtime.compact_list);
+        assert!(!opts.runtime.inline_list_release);
+        let cg_cfg = opts.codegen_runtime_config();
+        assert!(!cg_cfg.inline_arc_fast_paths);
+        assert!(!cg_cfg.inline_list_release);
+
+        let counter_wrapper = aot_wrapper_source(&opts);
+        assert!(counter_wrapper.contains("talqor_rt_configure(1, 0, 0);"));
+        assert!(counter_wrapper.contains("talqor_runtime_counters_reset();"));
+        assert!(counter_wrapper.contains("talqor_runtime_counters_enable(1);"));
+        assert!(counter_wrapper.contains("talqor_runtime_counters_enable(0);"));
+        assert!(counter_wrapper.contains("talqor_runtime_counters_print_json();"));
+
+        let mut layer1_off = talqor::CompilationOptions::run_defaults();
+        assert!(apply_compile_flag("--cycle-collector=sscc", &mut layer1_off));
+        assert!(apply_compile_flag("--no-layer1", &mut layer1_off));
+        assert_eq!(
+            layer1_off.runtime.cycle_collector,
+            talqor::CycleCollectorMode::Sscc
+        );
+        assert_eq!(layer1_off.runtime.allocator, talqor::AllocatorMode::System);
+        assert!(!layer1_off.runtime.compact_list);
+        assert!(!layer1_off.runtime.inline_list_release);
+        let layer1_cg = layer1_off.codegen_runtime_config();
+        assert!(layer1_cg.inline_arc_fast_paths);
+        assert!(!layer1_cg.inline_list_release);
     }
 }

@@ -43,8 +43,7 @@ pub fn classify_runtime_call(func: &str) -> RuntimeEffect {
         | "talqor_math_max_f64"
         | "talqor_int_cast"
         | "talqor_float_cast"
-        | "talqor_int_decimal_len"
-        | "talqor_str_eq" => RuntimeEffect::Pure,
+        | "talqor_int_decimal_len" => RuntimeEffect::Pure,
 
         "talqor_list_len"
         | "talqor_infer_erased_any_tag"
@@ -61,6 +60,7 @@ pub fn classify_runtime_call(func: &str) -> RuntimeEffect {
         | "talqor_dict_get_data_f64"
         | "talqor_str_len"
         | "talqor_str_byte_len"
+        | "talqor_str_eq"
         | "talqor_str_contains"
         | "talqor_str_starts_with"
         | "talqor_str_ends_with"

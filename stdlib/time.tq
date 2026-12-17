@@ -2,4 +2,4 @@
 //
 // Small host-time helpers implemented as direct runtime intrinsics.
 
-export now_ms, now_unix, sleep_ms;
+export now_ns, now_ms, now_unix, sleep_ms;
