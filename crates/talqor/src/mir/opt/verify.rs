@@ -1,7 +1,10 @@
 use crate::mir::{MirBlock, MirFunction, MirModule, MirOperand, MirRValue, MirStmt, MirTerminator};
 
 use super::intrinsic::MirRuntimeIntrinsic;
-use super::runtime_abi::{display_signature, signature_for_types, signature_matches_intrinsic};
+use super::runtime_abi::{
+    display_signature, intrinsic_arg_matches, intrinsic_ret_matches, signature_for_types,
+    signature_matches_intrinsic,
+};
 use super::shape::{
     apply_shape_statement, initial_shape_analysis, operand_has_shape, ShapeAnalysis,
 };
@@ -119,7 +122,8 @@ fn verify_rvalue(
                     && arg_types
                         .iter()
                         .zip(expected_args.iter())
-                        .all(|(a, b)| a.same_runtime_rep(b));
+                        .enumerate()
+                        .all(|(idx, (a, b))| intrinsic_arg_matches(intrinsic, idx, a, b));
                 if !args_match {
                     let actual = display_signature(&signature_for_types(arg_types, ret_ty));
                     let expected =
@@ -135,7 +139,7 @@ fn verify_rvalue(
                         expected
                     ));
                 }
-                if !ret_ty.same_runtime_rep(&expected_ret) {
+                if !intrinsic_ret_matches(intrinsic, ret_ty, &expected_ret) {
                     return Err(format!(
                         "MIR verify '{}': block b{} intrinsic {} returns {:?}, expected {:?}",
                         func.name,

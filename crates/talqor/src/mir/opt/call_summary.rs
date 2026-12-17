@@ -14,7 +14,10 @@ use crate::mir::low::{
 use crate::mir::{
     LocalId, MirFunction, MirModule, MirOperand, MirRValue, MirStmt, MirTerminator, MirTypeLayout,
 };
-use crate::runtime::{ARC_STORE_FLAG_RETAIN_NEW, ARC_STORE_FLAG_SKIP_RELEASE_OLD};
+use crate::runtime::{
+    ARC_STORE_FLAG_RETAIN_NEW, ARC_STORE_FLAG_SKIP_RELEASE_OLD, TAG_BOOL, TAG_FLOAT, TAG_INT,
+    TAG_NONE,
+};
 
 use super::type_scc::TypeSccGraph;
 
@@ -665,6 +668,61 @@ fn runtime_call_effects(
         );
         return (
             EffectSummary {
+                writes: true,
+                retains,
+                releases,
+                may_raise: !matches!(args.get(5), Some(MirOperand::ConstInt(0))),
+                ..EffectSummary::pure()
+            },
+            escapes,
+        );
+    }
+
+    if func == "talqor_intrinsic_obj_store_any"
+        && args.len() == 6
+        && *ret_ty == TyKind::Void
+    {
+        // ABI: `(base_ptr, byte_offset, new_val, new_tag, store_flags, check_null)`.
+        let is_non_arc_tag = matches!(
+            args.get(3),
+            Some(MirOperand::ConstInt(t)) if matches!(*t, TAG_INT | TAG_FLOAT | TAG_BOOL | TAG_NONE)
+        );
+        // `operand_escape_arg_set` conservatively tracks `TyKind::Int64` (erased pointers like
+        // `__sret` / `ptr_offset`), so a scalar `new_val` paired with a compile-time non-ARC tag
+        // does not escape, matching `talqor_intrinsic_mem_store_i64`.
+        let is_scalar_val = args.get(2).is_some_and(|op| match op {
+            MirOperand::Local(id) => enclosing_fn.locals.iter().any(|l| {
+                l.id == *id
+                    && matches!(
+                        l.ty,
+                        TyKind::Int64 | TyKind::Float64 | TyKind::Bool | TyKind::Void | TyKind::None
+                    )
+            }),
+            _ => true,
+        });
+        let escapes = if is_non_arc_tag && is_scalar_val {
+            ArgSet::empty()
+        } else {
+            args.get(2).map_or(ArgSet::unknown(), |op| {
+                operand_escape_arg_set(enclosing_fn, parameter_locals, op)
+            })
+        };
+        let retains = !is_non_arc_tag
+            && !matches!(
+                args.get(4),
+                Some(MirOperand::ConstInt(f)) if (*f & ARC_STORE_FLAG_RETAIN_NEW) == 0
+            );
+        // Skipping old-value release still permits a moved-value drop when `base_ptr == 0`
+        // (bit 0 == 0), so `releases` is only false when both bit 0 and bit 1 are set.
+        let releases = !matches!(
+            args.get(4),
+            Some(MirOperand::ConstInt(f))
+                if (*f & ARC_STORE_FLAG_RETAIN_NEW) != 0
+                    && (*f & ARC_STORE_FLAG_SKIP_RELEASE_OLD) != 0
+        );
+        return (
+            EffectSummary {
+                reads: true,
                 writes: true,
                 retains,
                 releases,
@@ -1872,20 +1930,33 @@ pub fn compute_module_call_abis(module: &MirModule, sccs: &TypeSccGraph) -> Modu
 
         for (i, ty) in func.sig.params.iter().enumerate() {
             let pid = i as LocalId;
+            if func.locals.get(i).is_some_and(|l| l.name == "__sret") {
+                // `__sret` is typed `TyKind::Int64` (`mir/mod.rs:853-855`); never classify it
+                // as `ArgumentAccess::None` (`#126` A1).
+                param_access.push(ArgumentAccess::Capture);
+                param_ownership.push(ParamOwnership::None);
+                param_no_header_writes.push(false);
+                continue;
+            }
             if *ty == TyKind::Any {
                 param_access.push(ArgumentAccess::Capture);
                 param_ownership.push(ParamOwnership::None);
                 param_no_header_writes.push(false);
                 continue;
             }
-            if !ty.is_pointer() || abi_is_value_struct(ty, layouts) {
+            if !ty.is_pointer() {
                 param_access.push(ArgumentAccess::None);
                 param_ownership.push(ParamOwnership::None);
                 param_no_header_writes.push(false);
                 continue;
             }
 
-            param_ownership.push(ParamOwnership::Borrowed);
+            let is_value_struct = abi_is_value_struct(ty, layouts);
+            param_ownership.push(if is_value_struct {
+                ParamOwnership::None
+            } else {
+                ParamOwnership::Borrowed
+            });
             let escapes = match &summary.escapes_args {
                 ArgSet::Unknown => true,
                 ArgSet::Known(set) => set.contains(&i),
@@ -1901,7 +1972,8 @@ pub fn compute_module_call_abis(module: &MirModule, sccs: &TypeSccGraph) -> Modu
                     (true, true) => ArgumentAccess::ReadWrite,
                 }
             };
-            let no_header_writes = matches!(access, ArgumentAccess::Read | ArgumentAccess::None)
+            let no_header_writes = !is_value_struct
+                && matches!(access, ArgumentAccess::Read | ArgumentAccess::None)
                 && !summary.effects.writes
                 && !summary.effects.retains
                 && !summary.effects.releases
@@ -4240,5 +4312,158 @@ mod tests {
         assert_eq!(abis["box_to_any"].param_access[0], ArgumentAccess::Capture);
         assert_eq!(abis["box_to_any"].return_ownership, ReturnOwnership::Owned);
         assert_eq!(abis["ptr_off_reader"].param_access[0], ArgumentAccess::Capture);
+    }
+
+    #[test]
+    fn compute_module_call_abis_tracks_value_struct_sret_and_obj_store_any() {
+        let mut layouts = BTreeMap::new();
+        let node_ty = TyKind::Class("Node".to_string());
+        let struct_ty = TyKind::Class("Cell".to_string());
+        layouts.insert(
+            "Node".to_string(),
+            MirTypeLayout {
+                name: "Node".to_string(),
+                type_id: 1,
+                is_structure: false,
+                header_bytes: 24,
+                num_slots: 1,
+                byte_size: 32,
+                flags: crate::runtime::META_MAY_CYCLE,
+                slot_tags: vec![crate::runtime::TAG_OBJECT],
+                fields: vec![],
+            },
+        );
+        layouts.insert(
+            "Cell".to_string(),
+            MirTypeLayout {
+                name: "Cell".to_string(),
+                type_id: 2,
+                is_structure: true,
+                header_bytes: 0,
+                num_slots: 2,
+                byte_size: 16,
+                flags: crate::runtime::META_HAS_DYNAMIC_TAGS,
+                slot_tags: vec![],
+                fields: vec![],
+            },
+        );
+        let cell_read = function(
+            "cell_read",
+            vec![struct_ty.clone()],
+            TyKind::Int64,
+            vec![local(0, "self", struct_ty.clone()), local(1, "v", TyKind::Int64)],
+            vec![MirStmt::Assign(
+                1,
+                MirRValue::RuntimeCall {
+                    func: "talqor_intrinsic_mem_load_i64".to_string(),
+                    args: vec![
+                        MirOperand::Local(0),
+                        MirOperand::ConstInt(0),
+                        MirOperand::ConstInt(0),
+                    ],
+                    arg_types: vec![TyKind::Int64; 3],
+                    ret_ty: TyKind::Int64,
+                },
+            )],
+            MirTerminator::Return(MirOperand::Local(1)),
+        );
+        let cell_set_int = function(
+            "cell_set_int",
+            vec![struct_ty.clone(), TyKind::Int64],
+            TyKind::Void,
+            vec![
+                local(0, "self", struct_ty.clone()),
+                local(1, "x", TyKind::Int64),
+                local(2, "tmp", TyKind::Void),
+            ],
+            vec![MirStmt::Assign(
+                2,
+                MirRValue::RuntimeCall {
+                    func: "talqor_intrinsic_obj_store_any".to_string(),
+                    args: vec![
+                        MirOperand::Local(0),
+                        MirOperand::ConstInt(0),
+                        MirOperand::Local(1),
+                        MirOperand::ConstInt(TAG_INT),
+                        MirOperand::ConstInt(ARC_STORE_FLAG_RETAIN_NEW),
+                        MirOperand::ConstInt(0),
+                    ],
+                    arg_types: vec![TyKind::Int64; 6],
+                    ret_ty: TyKind::Void,
+                },
+            )],
+            MirTerminator::ReturnVoid,
+        );
+        let cell_set_obj = function(
+            "cell_set_obj",
+            vec![struct_ty.clone(), node_ty.clone()],
+            TyKind::Void,
+            vec![
+                local(0, "self", struct_ty),
+                local(1, "n", node_ty),
+                local(2, "tmp", TyKind::Void),
+            ],
+            vec![MirStmt::Assign(
+                2,
+                MirRValue::RuntimeCall {
+                    func: "talqor_intrinsic_obj_store_any".to_string(),
+                    args: vec![
+                        MirOperand::Local(0),
+                        MirOperand::ConstInt(0),
+                        MirOperand::Local(1),
+                        MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
+                        MirOperand::ConstInt(
+                            ARC_STORE_FLAG_RETAIN_NEW | ARC_STORE_FLAG_SKIP_RELEASE_OLD,
+                        ),
+                        MirOperand::ConstInt(1),
+                    ],
+                    arg_types: vec![TyKind::Int64; 6],
+                    ret_ty: TyKind::Void,
+                },
+            )],
+            MirTerminator::ReturnVoid,
+        );
+        let cell_sret = function(
+            "cell_sret",
+            vec![TyKind::Int64],
+            TyKind::Void,
+            vec![local(0, "__sret", TyKind::Int64)],
+            vec![],
+            MirTerminator::ReturnVoid,
+        );
+        let module = MirModule {
+            functions: vec![cell_read, cell_set_int, cell_set_obj, cell_sret],
+            externs: vec![],
+            type_layouts: layouts.clone(),
+        };
+        let sccs = super::super::type_scc::compute_type_sccs(&layouts);
+        let summaries = analyze_module_summaries(&module);
+        assert!(summaries["cell_set_int"].effects.reads);
+        assert!(summaries["cell_set_int"].effects.writes);
+        assert!(!summaries["cell_set_int"].effects.retains);
+        assert!(summaries["cell_set_int"].effects.releases);
+        assert!(!summaries["cell_set_int"].effects.may_raise);
+        assert_eq!(summaries["cell_set_int"].escapes_args, ArgSet::empty());
+
+        assert!(summaries["cell_set_obj"].effects.retains);
+        assert!(!summaries["cell_set_obj"].effects.releases);
+        assert!(summaries["cell_set_obj"].effects.may_raise);
+        assert_eq!(summaries["cell_set_obj"].escapes_args, ArgSet::single(1));
+
+        let abis = compute_module_call_abis(&module, &sccs);
+        assert_eq!(abis["cell_read"].param_access[0], ArgumentAccess::Read);
+        assert_eq!(abis["cell_read"].param_ownership[0], ParamOwnership::None);
+        assert!(!abis["cell_read"].param_no_header_writes[0]);
+
+        assert_eq!(abis["cell_set_int"].param_access[0], ArgumentAccess::ReadWrite);
+        assert_eq!(abis["cell_set_int"].param_ownership[0], ParamOwnership::None);
+        assert!(!abis["cell_set_int"].param_no_header_writes[0]);
+
+        assert_eq!(abis["cell_set_obj"].param_access[0], ArgumentAccess::ReadWrite);
+        assert_eq!(abis["cell_set_obj"].param_access[1], ArgumentAccess::Capture);
+
+        assert_eq!(abis["cell_sret"].param_access[0], ArgumentAccess::Capture);
+        assert_eq!(abis["cell_sret"].param_ownership[0], ParamOwnership::None);
+        assert!(!abis["cell_sret"].param_no_header_writes[0]);
     }
 }

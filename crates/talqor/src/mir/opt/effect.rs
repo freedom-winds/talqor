@@ -151,6 +151,7 @@ pub fn classify_runtime_call(func: &str) -> RuntimeEffect {
         | "talqor_weak_load"
         | "talqor_obj_load_weak"
         | "talqor_obj_store_weak"
+        | "talqor_intrinsic_obj_store_any"
         | "talqor_gc_collect" => RuntimeEffect::Impure,
 
         _ if func.starts_with("talqor_io_")
@@ -337,6 +338,7 @@ mod tests {
             "talqor_weak_load",
             "talqor_obj_load_weak",
             "talqor_obj_store_weak",
+            "talqor_intrinsic_obj_store_any",
             "talqor_gc_collect",
         ] {
             assert_eq!(classify_runtime_call(callee), RuntimeEffect::Impure);

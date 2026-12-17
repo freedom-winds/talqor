@@ -187,6 +187,8 @@ pub struct RuntimeConfigOptions {
     pub allocator: AllocatorMode,
     pub compact_list: bool,
     pub inline_list_release: bool,
+    pub sscc_compress_scc: bool,
+    pub sscc_diag_cycles: bool,
 }
 
 impl Default for RuntimeConfigOptions {
@@ -196,6 +198,8 @@ impl Default for RuntimeConfigOptions {
             allocator: AllocatorMode::Slab,
             compact_list: true,
             inline_list_release: true,
+            sscc_compress_scc: false,
+            sscc_diag_cycles: false,
         }
     }
 }
@@ -208,6 +212,22 @@ impl RuntimeConfigOptions {
             runtime::COMPACT_LIST_OFF as i64
         }
     }
+
+    pub const fn sscc_compress_scc_abi_i64(self) -> i64 {
+        if self.sscc_compress_scc {
+            1
+        } else {
+            0
+        }
+    }
+
+    pub const fn sscc_diag_cycles_abi_i64(self) -> i64 {
+        if self.sscc_diag_cycles {
+            1
+        } else {
+            0
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,6 +238,10 @@ pub struct CodegenRuntimeConfig {
     pub inline_arc_fast_paths: bool,
     /// Layer 1 ablation toggle for inline `TAG_LIST` release fast-path (`+40 flags & 66`).
     pub inline_list_release: bool,
+    /// Opt-in Milestone 3C SSCC compressed-SCC single-representative retention (`--sscc-compress-scc`).
+    pub sscc_compress_scc: bool,
+    /// Opt-in Milestone 3C SSCC `.rodata` witness-site diagnostics (`--sscc-diag-cycles`).
+    pub sscc_diag_cycles: bool,
 }
 
 impl Default for CodegenRuntimeConfig {
@@ -226,6 +250,8 @@ impl Default for CodegenRuntimeConfig {
             cycle_collector: CycleCollectorMode::BrFixed,
             inline_arc_fast_paths: true,
             inline_list_release: true,
+            sscc_compress_scc: false,
+            sscc_diag_cycles: false,
         }
     }
 }
@@ -281,6 +307,8 @@ impl CompilationOptions {
             cycle_collector: self.runtime.cycle_collector,
             inline_arc_fast_paths,
             inline_list_release: self.runtime.inline_list_release && inline_arc_fast_paths,
+            sscc_compress_scc: self.runtime.sscc_compress_scc,
+            sscc_diag_cycles: self.runtime.sscc_diag_cycles,
         }
     }
 }
@@ -592,12 +620,20 @@ struct RuntimeConfigResetGuard;
 
 impl Drop for RuntimeConfigResetGuard {
     fn drop(&mut self) {
+        // Reclaim any cycles buffered under the active collector mode (e.g. SSCC `S_NEW`/`S_OLD`)
+        // before resetting global collector configuration and unregistering witness sites.
+        let _ = runtime::talqor_gc_collect();
         let defaults = RuntimeConfigOptions::default();
         runtime::talqor_rt_configure(
             defaults.cycle_collector.as_abi_i64(),
             defaults.allocator.as_abi_i64(),
             defaults.compact_list_abi_i64(),
         );
+        runtime::talqor_rt_configure_sscc(
+            defaults.sscc_compress_scc_abi_i64(),
+            defaults.sscc_diag_cycles_abi_i64(),
+        );
+        runtime::talqor_sscc_register_witness_sites(0, 0);
     }
 }
 
@@ -613,6 +649,7 @@ fn run_source_with_path_and_context(
     let runtime_counters = options.runtime_counters;
     let runtime_cfg = options.runtime;
     let codegen_cfg = options.codegen_runtime_config();
+    let enable_sscc_elision = options.optimize.enable_sscc_elision;
     let (mir_module, report) = lower_source_to_mir(source, file_path, module_context, options)?;
     if print_timings {
         report.print_timings();
@@ -622,6 +659,7 @@ fn run_source_with_path_and_context(
     let codegen_metadata = codegen::CodegenModuleMetadata {
         call_abis: Some(&report.optimization.call_abis),
         sscc_compile_stats: report.optimization.sscc_compile_stats,
+        enable_sscc_elision,
     };
     let mut jit = codegen::JitCompiler::new_with_config(codegen_cfg)?;
     let _rt_guard = RuntimeConfigResetGuard;
@@ -629,6 +667,10 @@ fn run_source_with_path_and_context(
         runtime_cfg.cycle_collector.as_abi_i64(),
         runtime_cfg.allocator.as_abi_i64(),
         runtime_cfg.compact_list_abi_i64(),
+    );
+    runtime::talqor_rt_configure_sscc(
+        runtime_cfg.sscc_compress_scc_abi_i64(),
+        runtime_cfg.sscc_diag_cycles_abi_i64(),
     );
     let collect_runtime_counters = matches!(runtime_counters, RuntimeCountersOutput::Json);
     if collect_runtime_counters {
@@ -703,6 +745,7 @@ pub fn compile_to_object_with_module_context_and_options(
     let print_timings = options.print_timings;
     let mir_stats = options.mir_stats;
     let codegen_cfg = options.codegen_runtime_config();
+    let enable_sscc_elision = options.optimize.enable_sscc_elision;
     let (mir_module, report) = lower_source_to_mir(source, file_path, module_context, options)?;
     if print_timings {
         report.print_timings();
@@ -712,6 +755,7 @@ pub fn compile_to_object_with_module_context_and_options(
     let codegen_metadata = codegen::CodegenModuleMetadata {
         call_abis: Some(&report.optimization.call_abis),
         sscc_compile_stats: report.optimization.sscc_compile_stats,
+        enable_sscc_elision,
     };
     let aot = codegen::AotCompiler::new_with_config(codegen_cfg)?;
     aot.compile_to_object_with_metadata(&mir_module, output, codegen_metadata)?;
@@ -783,6 +827,7 @@ pub fn compile_to_object_llvm_with_module_context_and_options(
     let mir_stats = options.mir_stats;
     let llvm_options = options.llvm.clone();
     let codegen_cfg = options.codegen_runtime_config();
+    let enable_sscc_elision = options.optimize.enable_sscc_elision;
     let (mir_module, report) = lower_source_to_mir(source, file_path, module_context, options)?;
     if print_timings {
         report.print_timings();
@@ -792,6 +837,7 @@ pub fn compile_to_object_llvm_with_module_context_and_options(
     let codegen_metadata = codegen::CodegenModuleMetadata {
         call_abis: Some(&report.optimization.call_abis),
         sscc_compile_stats: report.optimization.sscc_compile_stats,
+        enable_sscc_elision,
     };
     codegen::LlvmCompiler::compile_to_object_with_metadata(
         &mir_module,

@@ -27,6 +27,10 @@ use sha2::{Digest, Sha256};
 mod runtime_tensor;
 pub use runtime_tensor::*;
 
+#[path = "runtime_sscc.rs"]
+pub mod runtime_sscc;
+pub use runtime_sscc::*;
+
 // ---------------------------------------------------------------------------
 // Fast pointer / pair hashers (zero external crates)
 // ---------------------------------------------------------------------------
@@ -93,6 +97,10 @@ static RT_MIXED_ALLOCATOR_MODE: AtomicBool = AtomicBool::new(false);
 static RT_SLAB_OBJ_ALLOC_SEEN: AtomicBool = AtomicBool::new(false);
 #[cfg(not(test))]
 static RT_SYS_OBJ_ALLOC_SEEN: AtomicBool = AtomicBool::new(false);
+#[cfg(not(test))]
+static RT_SSCC_COMPRESS_SCC: AtomicBool = AtomicBool::new(false);
+#[cfg(not(test))]
+static RT_SSCC_DIAG_CYCLES: AtomicBool = AtomicBool::new(false);
 
 #[cfg(test)]
 std::thread_local! {
@@ -102,6 +110,8 @@ std::thread_local! {
     static TEST_RT_MIXED_ALLOCATOR_MODE: Cell<bool> = const { Cell::new(false) };
     static TEST_RT_SLAB_OBJ_ALLOC_SEEN: Cell<bool> = const { Cell::new(false) };
     static TEST_RT_SYS_OBJ_ALLOC_SEEN: Cell<bool> = const { Cell::new(false) };
+    static TEST_RT_SSCC_COMPRESS_SCC: Cell<bool> = const { Cell::new(false) };
+    static TEST_RT_SSCC_DIAG_CYCLES: Cell<bool> = const { Cell::new(false) };
 }
 
 #[inline(always)]
@@ -204,6 +214,56 @@ fn mark_sys_obj_alloc_seen() {
     TEST_RT_SYS_OBJ_ALLOC_SEEN.with(|c| c.set(true));
 }
 
+#[inline(always)]
+pub fn runtime_sscc_compress_scc() -> bool {
+    #[cfg(test)]
+    {
+        TEST_RT_SSCC_COMPRESS_SCC.with(Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        RT_SSCC_COMPRESS_SCC.load(Ordering::Relaxed)
+    }
+}
+
+#[inline(always)]
+pub fn runtime_sscc_diag_cycles() -> bool {
+    #[cfg(test)]
+    {
+        TEST_RT_SSCC_DIAG_CYCLES.with(Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        RT_SSCC_DIAG_CYCLES.load(Ordering::Relaxed)
+    }
+}
+
+pub fn runtime_get_sscc_config() -> (bool, bool) {
+    (runtime_sscc_compress_scc(), runtime_sscc_diag_cycles())
+}
+
+/// Pure SSCC sub-mode configuration setter (NO environment variable reads).
+#[no_mangle]
+pub extern "C" fn talqor_rt_configure_sscc(compress_scc: i64, diag_cycles: i64) {
+    let comp = compress_scc != 0;
+    let diag = diag_cycles != 0;
+    #[cfg(not(test))]
+    {
+        RT_SSCC_COMPRESS_SCC.store(comp, Ordering::Relaxed);
+        RT_SSCC_DIAG_CYCLES.store(diag, Ordering::Relaxed);
+    }
+    #[cfg(test)]
+    {
+        TEST_RT_SSCC_COMPRESS_SCC.with(|c| c.set(comp));
+        TEST_RT_SSCC_DIAG_CYCLES.with(|c| c.set(diag));
+    }
+    if !diag {
+        // T4: Clear witness-to-site map when disabling diagnostics so toggling diag off->on
+        // cannot retain stale witness attributions across freed/reused addresses.
+        let _ = SSCC_DIAG.try_with(|d| d.borrow_mut().clear());
+    }
+}
+
 pub fn runtime_get_config() -> (i64, i64, i64) {
     (
         runtime_cycle_collector_mode(),
@@ -276,14 +336,19 @@ pub extern "C" fn talqor_rt_configure(
     }
 }
 
-/// Apply optional AOT startup environment overrides (`TALQOR_CYCLE_COLLECTOR`,
-/// `TALQOR_ALLOCATOR`, `TALQOR_COMPACT_LIST`) once after `talqor_rt_configure`.
-/// Rejects and ignores any `br-* <-> sscc` mode switch so compiled-in ABI/barriers stay sound.
-#[no_mangle]
-pub extern "C" fn talqor_rt_apply_env_overrides() {
-    let (mut cc, mut alloc_mode, mut compact) = runtime_get_config();
-
-    if let Ok(val) = std::env::var("TALQOR_CYCLE_COLLECTOR") {
+fn resolve_env_overrides(
+    mut cc: i64,
+    mut alloc_mode: i64,
+    mut compact: i64,
+    mut comp: bool,
+    mut diag: bool,
+    env_cc: Option<&str>,
+    env_alloc: Option<&str>,
+    env_compact: Option<&str>,
+    env_comp: Option<&str>,
+    env_diag: Option<&str>,
+) -> (i64, i64, i64, bool, bool) {
+    if let Some(val) = env_cc {
         let requested = match val.trim().to_ascii_lowercase().as_str() {
             "br-fixed" | "br_fixed" | "0" => Some(CYCLE_COLLECTOR_BR_FIXED),
             "br-adaptive" | "br_adaptive" | "1" => Some(CYCLE_COLLECTOR_BR_ADAPTIVE),
@@ -310,7 +375,7 @@ pub extern "C" fn talqor_rt_apply_env_overrides() {
         }
     }
 
-    if let Ok(val) = std::env::var("TALQOR_ALLOCATOR") {
+    if let Some(val) = env_alloc {
         match val.trim().to_ascii_lowercase().as_str() {
             "system" | "0" => alloc_mode = ALLOCATOR_SYSTEM,
             "slab" | "1" => alloc_mode = ALLOCATOR_SLAB,
@@ -323,7 +388,7 @@ pub extern "C" fn talqor_rt_apply_env_overrides() {
         }
     }
 
-    if let Ok(val) = std::env::var("TALQOR_COMPACT_LIST") {
+    if let Some(val) = env_compact {
         match val.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" => compact = COMPACT_LIST_OFF,
             "1" | "on" | "true" => compact = COMPACT_LIST_ON,
@@ -336,7 +401,78 @@ pub extern "C" fn talqor_rt_apply_env_overrides() {
         }
     }
 
+    if let Some(val) = env_comp {
+        match val.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" => comp = false,
+            "1" | "on" | "true" => {
+                // B4: Upgrading `0 -> 1` without compiled compressed-SCC old-value guards risks
+                // silent figure-8 split leaks; only permit keeping `true` or downgrading `1 -> 0`.
+                if !comp || cc != CYCLE_COLLECTOR_SSCC {
+                    eprintln!(
+                        "warning: ignoring TALQOR_SSCC_COMPRESS_SCC='{}' (enabling --sscc-compress-scc requires recompilation with compressed-SCC guards)",
+                        val.trim()
+                    );
+                }
+            }
+            other => {
+                eprintln!(
+                    "warning: ignoring unknown TALQOR_SSCC_COMPRESS_SCC='{}' (expected 0|1|off|on)",
+                    other
+                );
+            }
+        }
+    }
+
+    if let Some(val) = env_diag {
+        match val.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" => diag = false,
+            "1" | "on" | "true" => {
+                if !diag || cc != CYCLE_COLLECTOR_SSCC {
+                    eprintln!(
+                        "warning: ignoring TALQOR_SSCC_DIAG_CYCLES='{}' (enabling --sscc-diag-cycles requires recompilation with witness site table)",
+                        val.trim()
+                    );
+                }
+            }
+            other => {
+                eprintln!(
+                    "warning: ignoring unknown TALQOR_SSCC_DIAG_CYCLES='{}' (expected 0|1|off|on)",
+                    other
+                );
+            }
+        }
+    }
+
+    (cc, alloc_mode, compact, comp, diag)
+}
+
+/// Apply optional AOT startup environment overrides (`TALQOR_CYCLE_COLLECTOR`,
+/// `TALQOR_ALLOCATOR`, `TALQOR_COMPACT_LIST`, `TALQOR_SSCC_COMPRESS_SCC`,
+/// `TALQOR_SSCC_DIAG_CYCLES`) once after `talqor_rt_configure` / `talqor_rt_configure_sscc`.
+/// Rejects unsound runtime upgrades (`br-* <-> sscc`, `0 -> 1` compressed SCC / diag).
+#[no_mangle]
+pub extern "C" fn talqor_rt_apply_env_overrides() {
+    let (cc, alloc_mode, compact) = runtime_get_config();
+    let (comp, diag) = runtime_get_sscc_config();
+    let env_cc = std::env::var("TALQOR_CYCLE_COLLECTOR").ok();
+    let env_alloc = std::env::var("TALQOR_ALLOCATOR").ok();
+    let env_compact = std::env::var("TALQOR_COMPACT_LIST").ok();
+    let env_comp = std::env::var("TALQOR_SSCC_COMPRESS_SCC").ok();
+    let env_diag = std::env::var("TALQOR_SSCC_DIAG_CYCLES").ok();
+    let (cc, alloc_mode, compact, comp, diag) = resolve_env_overrides(
+        cc,
+        alloc_mode,
+        compact,
+        comp,
+        diag,
+        env_cc.as_deref(),
+        env_alloc.as_deref(),
+        env_compact.as_deref(),
+        env_comp.as_deref(),
+        env_diag.as_deref(),
+    );
     talqor_rt_configure(cc, alloc_mode, compact);
+    talqor_rt_configure_sscc(i64::from(comp), i64::from(diag));
 }
 
 // ---------------------------------------------------------------------------
@@ -751,6 +887,11 @@ pub struct RuntimeCounters {
     pub sscc_barriers_eliminated_fresh: u64,
     pub sscc_barriers_eliminated_unique: u64,
     pub sscc_barriers_eliminated_leaf: u64,
+    pub sscc_minor_collects: u64,
+    pub sscc_major_collects: u64,
+    pub sscc_s_old_peak: u64,
+    pub gc_max_pause_ns: u64,
+    pub sscc_dyn_barriers_executed: u64,
 }
 
 static RUNTIME_COUNTERS_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -819,6 +960,11 @@ static SSCC_BARRIERS_ELIMINATED_DIFFSCC: AtomicU64 = AtomicU64::new(0);
 static SSCC_BARRIERS_ELIMINATED_FRESH: AtomicU64 = AtomicU64::new(0);
 static SSCC_BARRIERS_ELIMINATED_UNIQUE: AtomicU64 = AtomicU64::new(0);
 static SSCC_BARRIERS_ELIMINATED_LEAF: AtomicU64 = AtomicU64::new(0);
+static SSCC_MINOR_COLLECTS: AtomicU64 = AtomicU64::new(0);
+static SSCC_MAJOR_COLLECTS: AtomicU64 = AtomicU64::new(0);
+static SSCC_S_OLD_PEAK: AtomicU64 = AtomicU64::new(0);
+static GC_MAX_PAUSE_NS: AtomicU64 = AtomicU64::new(0);
+static SSCC_DYN_BARRIERS_EXECUTED: AtomicU64 = AtomicU64::new(0);
 
 pub fn runtime_counters_set_enabled(enabled: bool) {
     RUNTIME_COUNTERS_ENABLED.store(enabled, Ordering::Relaxed);
@@ -841,6 +987,16 @@ pub fn runtime_counters_reset() {
     let _ = talqor_gc_collect();
     slab_drain_idle();
     let _ = ADAPTIVE_PURPLE_THRESHOLD.try_with(|t| t.set(GC_PURPLE_THRESHOLD));
+    // R4/T3: Preserve live `S_OLD` witnesses across counter resets and sync `SSCC_S_OLD_PEAK`.
+    let s_old_len = SSCC_STATE
+        .try_with(|s| {
+            let mut st = s.borrow_mut();
+            st.cycle_allocs_since_major = 0;
+            let len = st.s_old.len();
+            st.s_old_peak = len;
+            len
+        })
+        .unwrap_or(0);
     ALLOCATION_COUNT.store(0, Ordering::Relaxed);
     ALLOCATION_BYTES.store(0, Ordering::Relaxed);
     LIST_CAPACITY_GROWS.store(0, Ordering::Relaxed);
@@ -888,6 +1044,11 @@ pub fn runtime_counters_reset() {
     SSCC_BARRIERS_ELIMINATED_FRESH.store(0, Ordering::Relaxed);
     SSCC_BARRIERS_ELIMINATED_UNIQUE.store(0, Ordering::Relaxed);
     SSCC_BARRIERS_ELIMINATED_LEAF.store(0, Ordering::Relaxed);
+    SSCC_MINOR_COLLECTS.store(0, Ordering::Relaxed);
+    SSCC_MAJOR_COLLECTS.store(0, Ordering::Relaxed);
+    SSCC_S_OLD_PEAK.store(s_old_len as u64, Ordering::Relaxed);
+    GC_MAX_PAUSE_NS.store(0, Ordering::Relaxed);
+    SSCC_DYN_BARRIERS_EXECUTED.store(0, Ordering::Relaxed);
 }
 
 pub fn runtime_counters_snapshot() -> RuntimeCounters {
@@ -939,6 +1100,11 @@ pub fn runtime_counters_snapshot() -> RuntimeCounters {
         sscc_barriers_eliminated_fresh: SSCC_BARRIERS_ELIMINATED_FRESH.load(Ordering::Relaxed),
         sscc_barriers_eliminated_unique: SSCC_BARRIERS_ELIMINATED_UNIQUE.load(Ordering::Relaxed),
         sscc_barriers_eliminated_leaf: SSCC_BARRIERS_ELIMINATED_LEAF.load(Ordering::Relaxed),
+        sscc_minor_collects: SSCC_MINOR_COLLECTS.load(Ordering::Relaxed),
+        sscc_major_collects: SSCC_MAJOR_COLLECTS.load(Ordering::Relaxed),
+        sscc_s_old_peak: SSCC_S_OLD_PEAK.load(Ordering::Relaxed),
+        gc_max_pause_ns: GC_MAX_PAUSE_NS.load(Ordering::Relaxed),
+        sscc_dyn_barriers_executed: SSCC_DYN_BARRIERS_EXECUTED.load(Ordering::Relaxed),
     }
 }
 
@@ -1011,7 +1177,12 @@ fn format_runtime_counters_json(c: &RuntimeCounters) -> String {
         \"sscc_barriers_eliminated_diffscc\":{},\
         \"sscc_barriers_eliminated_fresh\":{},\
         \"sscc_barriers_eliminated_unique\":{},\
-        \"sscc_barriers_eliminated_leaf\":{}\
+        \"sscc_barriers_eliminated_leaf\":{},\
+        \"sscc_minor_collects\":{},\
+        \"sscc_major_collects\":{},\
+        \"sscc_s_old_peak\":{},\
+        \"gc_max_pause_ns\":{},\
+        \"sscc_dyn_barriers_executed\":{}\
         }}",
         c.allocation_count,
         c.allocation_bytes,
@@ -1075,6 +1246,11 @@ fn format_runtime_counters_json(c: &RuntimeCounters) -> String {
         c.sscc_barriers_eliminated_fresh,
         c.sscc_barriers_eliminated_unique,
         c.sscc_barriers_eliminated_leaf,
+        c.sscc_minor_collects,
+        c.sscc_major_collects,
+        c.sscc_s_old_peak,
+        c.gc_max_pause_ns,
+        c.sscc_dyn_barriers_executed,
     );
     out
 }
@@ -1132,6 +1308,12 @@ fn counter_add(counter: &AtomicU64, amount: u64) {
 
 fn counter_inc(counter: &AtomicU64) {
     counter_add(counter, 1);
+}
+
+fn counter_max(counter: &AtomicU64, value: u64) {
+    if runtime_counters_enabled() {
+        counter.fetch_max(value, Ordering::Relaxed);
+    }
 }
 
 fn note_arc_deallocation() {
@@ -1376,6 +1558,10 @@ pub const fn header_meta_ptr(vtable_ptr: i64) -> *const TalqorTypeMeta {
 #[inline(always)]
 unsafe fn initial_header_vtable_ptr(meta_ptr: *const TalqorTypeMeta) -> i64 {
     let clean = (meta_ptr as i64) & HDR_VTABLE_PTR_MASK;
+    // Under SSCC, bit 2 (4) aliases `HDR_VTABLE_FLAG_IN_COMPRESSED_SCC` and must start 0.
+    if runtime_cycle_collector_mode() == CYCLE_COLLECTOR_SSCC {
+        return clean;
+    }
     if !meta_ptr.is_null()
         && ((*meta_ptr).flags & (META_MAY_CYCLE | META_HAS_DYNAMIC_TAGS)) == 0
     {
@@ -1771,7 +1957,8 @@ pub extern "C" fn talqor_obj_set(ptr: i64, idx: i64, val: i64) {
     if idx < 0 {
         return;
     }
-    unsafe {
+    let old_slot = unsafe {
+        let was_compressed = is_node_in_compressed_scc(TAG_OBJECT, ptr);
         let (_, meta) = obj_meta(ptr);
         let num_slots = meta.num_slots.max(0) as usize;
         let i = idx as usize;
@@ -1780,9 +1967,18 @@ pub extern "C" fn talqor_obj_set(ptr: i64, idx: i64, val: i64) {
             let old_val = *vals.add(i);
             let old_tag = obj_slot_effective_tag(vals as *const i64, meta, num_slots, i);
             *vals.add(i) = 0;
-            if old_val != 0 && is_arc_tag(old_tag) {
-                talqor_arc_release(old_tag, old_val);
+            Some((i, was_compressed, old_tag, old_val))
+        } else {
+            None
+        }
+    };
+    if let Some((i, was_compressed, old_tag, old_val)) = old_slot {
+        if old_val != 0 && is_arc_tag(old_tag) {
+            unsafe {
+                sscc_release_old_from_container(was_compressed, old_tag, old_val);
             }
+        }
+        unsafe {
             *obj_slots_mut_ptr(ptr).add(i) = val;
         }
     }
@@ -1797,7 +1993,8 @@ pub extern "C" fn talqor_obj_set_f64(ptr: i64, idx: i64, val: f64) {
     if idx < 0 {
         return;
     }
-    unsafe {
+    let old_slot = unsafe {
+        let was_compressed = is_node_in_compressed_scc(TAG_OBJECT, ptr);
         let (_, meta) = obj_meta(ptr);
         let num_slots = meta.num_slots.max(0) as usize;
         let i = idx as usize;
@@ -1814,8 +2011,15 @@ pub extern "C" fn talqor_obj_set_f64(ptr: i64, idx: i64, val: f64) {
                     *vals.add(i + 1) = TAG_FLOAT;
                 }
             }
-            if old_val != 0 && is_arc_tag(old_tag) {
-                talqor_arc_release(old_tag, old_val);
+            Some((was_compressed, old_tag, old_val))
+        } else {
+            None
+        }
+    };
+    if let Some((was_compressed, old_tag, old_val)) = old_slot {
+        if old_val != 0 && is_arc_tag(old_tag) {
+            unsafe {
+                sscc_release_old_from_container(was_compressed, old_tag, old_val);
             }
         }
     }
@@ -1858,8 +2062,18 @@ pub extern "C" fn talqor_obj_clone(ptr: i64) -> i64 {
         return 0;
     }
     unsafe {
-        let (header, meta) = obj_meta(ptr);
-        let num_slots = meta.num_slots.max(0) as usize;
+        // R3/T2: Extract scalar metadata and drop `&TalqorObjectHeader` before retaining slots
+        // (self-referential object slots call `talqor_arc_retain(TAG_OBJECT, ptr)`) or allocating.
+        let (type_id, clean_meta_ptr, num_slots, meta_flags) = {
+            let (header, meta) = obj_meta(ptr);
+            (
+                header.type_id,
+                header_meta_ptr(header.vtable_ptr) as i64,
+                meta.num_slots.max(0) as usize,
+                meta.flags,
+            )
+        };
+        let meta = &*(clean_meta_ptr as *const TalqorTypeMeta);
         let src_vals = obj_slots_ptr(ptr);
         for i in 0..num_slots {
             let val = *src_vals.add(i);
@@ -1870,18 +2084,25 @@ pub extern "C" fn talqor_obj_clone(ptr: i64) -> i64 {
                 }
             }
         }
-        if (meta.flags & META_HAS_DYNAMIC_TAGS) != 0 {
-            let is_structure = (meta.flags & META_IS_STRUCTURE) != 0;
-            let clone = alloc_dynamic_tagged_object(header.type_id, num_slots as i64, is_structure);
+        if (meta_flags & META_HAS_DYNAMIC_TAGS) != 0 {
+            let is_structure = (meta_flags & META_IS_STRUCTURE) != 0;
+            let clone = alloc_dynamic_tagged_object(type_id, num_slots as i64, is_structure);
             if num_slots > 0 {
-                std::ptr::copy_nonoverlapping(src_vals, obj_slots_mut_ptr(clone), num_slots * 2);
+                std::ptr::copy_nonoverlapping(
+                    obj_slots_ptr(ptr),
+                    obj_slots_mut_ptr(clone),
+                    num_slots * 2,
+                );
             }
             clone
         } else {
-            let clean_meta_ptr = header_meta_ptr(header.vtable_ptr) as i64;
             let clone = talqor_obj_alloc_meta(clean_meta_ptr);
             if num_slots > 0 {
-                std::ptr::copy_nonoverlapping(src_vals, obj_slots_mut_ptr(clone), num_slots);
+                std::ptr::copy_nonoverlapping(
+                    obj_slots_ptr(ptr),
+                    obj_slots_mut_ptr(clone),
+                    num_slots,
+                );
             }
             clone
         }
@@ -2018,6 +2239,9 @@ pub extern "C" fn talqor_intrinsic_obj_load_ptr(
 /// `talqor_intrinsic_typed_list_store_ptr` (100% back-compatible with `retain_new = 0 | 1`).
 pub const ARC_STORE_FLAG_RETAIN_NEW: i64 = 1 << 0;
 pub const ARC_STORE_FLAG_SKIP_RELEASE_OLD: i64 = 1 << 1;
+/// Set when `base_ptr` is a headerless `StructSlot` or interior `PtrOffset` rather than a
+/// `TalqorObjectHeader` base (prevents OOB `+16` compressed-SCC header reads, `#126` R1).
+pub const ARC_STORE_FLAG_NON_HEAP_BASE: i64 = 1 << 2;
 
 #[no_mangle]
 pub extern "C" fn talqor_intrinsic_obj_store_ptr(
@@ -2031,6 +2255,8 @@ pub extern "C" fn talqor_intrinsic_obj_store_ptr(
     counter_inc(&RUNTIME_INTRINSIC_CALLS);
     let should_retain_new = (store_flags & ARC_STORE_FLAG_RETAIN_NEW) != 0;
     let should_release_old = (store_flags & ARC_STORE_FLAG_SKIP_RELEASE_OLD) == 0;
+    let is_non_heap_base = (store_flags & ARC_STORE_FLAG_NON_HEAP_BASE) != 0
+        || byte_offset < (TALQOR_OBJ_HEADER_BYTES as i64);
     if base_ptr == 0 {
         if !should_retain_new && new_ptr != 0 && is_arc_tag(tag) {
             talqor_arc_release(tag, new_ptr);
@@ -2044,15 +2270,68 @@ pub extern "C" fn talqor_intrinsic_obj_store_ptr(
         talqor_arc_retain(tag, new_ptr);
     }
     unsafe {
+        let was_compressed =
+            !is_non_heap_base && is_node_in_compressed_scc(TAG_OBJECT, base_ptr);
         let addr = (base_ptr as *mut u8).offset(byte_offset as isize) as *mut i64;
-        let old = if should_release_old {
-            addr.read_unaligned()
-        } else {
-            0
-        };
+        let need_old = should_release_old || (was_compressed && is_cycle_capable_elem_tag(tag));
+        let old = if need_old { addr.read_unaligned() } else { 0 };
         addr.write_unaligned(new_ptr);
-        if should_release_old && old != 0 && is_arc_tag(tag) {
-            talqor_arc_release(tag, old);
+        if old != 0 && is_arc_tag(tag) {
+            if should_release_old {
+                sscc_release_old_from_container(was_compressed, tag, old);
+            } else if was_compressed && is_cycle_capable_elem_tag(tag) {
+                talqor_sscc_record_witness(tag, old);
+            }
+        }
+    }
+}
+
+/// Fused 2-slot `DynamicAny` fixed-field store (`[byte_offset] = payload`, `[byte_offset + 8] = tag`)
+/// with overwrite-before-release ARC semantics and `--sscc-compress-scc` old-value guarding (`#120`).
+#[no_mangle]
+pub extern "C" fn talqor_intrinsic_obj_store_any(
+    base_ptr: i64,
+    byte_offset: i64,
+    new_val: i64,
+    new_tag: i64,
+    store_flags: i64,
+    check_null: i64,
+) {
+    counter_inc(&RUNTIME_INTRINSIC_CALLS);
+    let should_retain_new = (store_flags & ARC_STORE_FLAG_RETAIN_NEW) != 0;
+    let should_release_old = (store_flags & ARC_STORE_FLAG_SKIP_RELEASE_OLD) == 0;
+    let is_non_heap_base = (store_flags & ARC_STORE_FLAG_NON_HEAP_BASE) != 0
+        || byte_offset < (TALQOR_OBJ_HEADER_BYTES as i64);
+    if base_ptr == 0 {
+        if !should_retain_new && new_val != 0 && is_arc_tag(new_tag) {
+            talqor_arc_release(new_tag, new_val);
+        }
+        if check_null != 0 {
+            talqor_null_obj_error();
+        }
+        return;
+    }
+    if should_retain_new && new_val != 0 && is_arc_tag(new_tag) {
+        talqor_arc_retain(new_tag, new_val);
+    }
+    unsafe {
+        let was_compressed =
+            !is_non_heap_base && is_node_in_compressed_scc(TAG_OBJECT, base_ptr);
+        let val_addr = (base_ptr as *mut u8).offset(byte_offset as isize) as *mut i64;
+        let tag_addr = val_addr.add(1);
+        let (old_val, old_tag) = if should_release_old || was_compressed {
+            (val_addr.read_unaligned(), tag_addr.read_unaligned())
+        } else {
+            (0, TAG_NONE)
+        };
+        val_addr.write_unaligned(new_val);
+        tag_addr.write_unaligned(new_tag);
+        if old_val != 0 && is_arc_tag(old_tag) {
+            if should_release_old {
+                sscc_release_old_from_container(was_compressed, old_tag, old_val);
+            } else if was_compressed && is_cycle_capable_elem_tag(old_tag) {
+                talqor_sscc_record_witness(old_tag, old_val);
+            }
         }
     }
 }
@@ -2511,7 +2790,8 @@ fn talqor_list_sync_cycle_tracking_after_widen(list: &mut TalqorList) {
         list.flags &= !LIST_FLAG_ACYCLIC;
         if (list.flags & LIST_FLAG_CYCLE_TRACKED) == 0 {
             list.flags |= LIST_FLAG_CYCLE_TRACKED;
-            inc_live_cycle_capable();
+            // R3: Never trigger GC while holding `&mut TalqorList`.
+            inc_live_cycle_capable_no_gc();
         }
     }
 }
@@ -2688,14 +2968,18 @@ pub extern "C" fn talqor_list_set(ptr: i64, idx: i64, tag: i64, data: i64) {
         raise_runtime_error("index assignment expects a list");
         return;
     }
-    let list = unsafe { &mut *(ptr as *mut TalqorList) };
-    if list.is_static_typed() {
-        raise_runtime_error("cannot dynamically mutate a statically typed list");
-        return;
-    }
-    let len = (list.len.max(0) as usize).min(list.cap.max(0) as usize);
-    let Some(i) = normalize_list_index(len, idx) else {
-        return;
+    // T2: Validate index and retain before taking `&mut TalqorList` (avoids aliasing on `x[i] = x`).
+    let i = {
+        let list = unsafe { &*(ptr as *const TalqorList) };
+        if list.is_static_typed() {
+            raise_runtime_error("cannot dynamically mutate a statically typed list");
+            return;
+        }
+        let len = (list.len.max(0) as usize).min(list.cap.max(0) as usize);
+        let Some(i) = normalize_list_index(len, idx) else {
+            return;
+        };
+        i
     };
     let val = if tag == TAG_BOOL {
         i64::from(data != 0)
@@ -2705,18 +2989,26 @@ pub extern "C" fn talqor_list_set(ptr: i64, idx: i64, tag: i64, data: i64) {
     if val != 0 && is_arc_tag(tag) {
         talqor_arc_retain(tag, val);
     }
-    let old_val = unsafe { *list.data_ptr.add(i) };
-    let old_tag = talqor_list_tag_at(list, i, old_val);
-    let cur_cap = list.cap.max(0) as usize;
-    talqor_list_prepare_tag_write(list, tag, val, cur_cap);
-    unsafe {
-        if list.has_tags() {
-            list_write_tag(list, i, tag);
+    let old_slot = {
+        let list = unsafe { &mut *(ptr as *mut TalqorList) };
+        let was_compressed = (list.flags & LIST_FLAG_IN_COMPRESSED_SCC) != 0;
+        let old_val = unsafe { *list.data_ptr.add(i) };
+        let old_tag = talqor_list_tag_at(list, i, old_val);
+        let cur_cap = list.cap.max(0) as usize;
+        talqor_list_prepare_tag_write(list, tag, val, cur_cap);
+        unsafe {
+            if list.has_tags() {
+                list_write_tag(list, i, tag);
+            }
+            *list.data_ptr.add(i) = val;
         }
-        *list.data_ptr.add(i) = val;
-    }
+        (was_compressed, old_tag, old_val)
+    };
+    let (was_compressed, old_tag, old_val) = old_slot;
     if old_val != 0 && is_arc_tag(old_tag) {
-        talqor_arc_release(old_tag, old_val);
+        unsafe {
+            sscc_release_old_from_container(was_compressed, old_tag, old_val);
+        }
     }
 }
 
@@ -2734,26 +3026,36 @@ pub extern "C" fn talqor_list_slice(ptr: i64, start: i64, end: i64) -> i64 {
         raise_runtime_error("slice expects a list");
         return talqor_list_new();
     }
-    let list = unsafe { &*(ptr as *const TalqorList) };
-    let slice = talqor_list_data_slice(list);
-    let len = slice.len() as i64;
-    let s = if start < 0 {
-        len.saturating_add(start).clamp(0, len) as usize
-    } else {
-        start.min(len) as usize
+    // R3: Extract scalar metadata and drop `&TalqorList` before `alloc_talqor_list`,
+    // which calls `inc_live_cycle_capable()` and may run `run_sscc_collect(true)`.
+    let (s, count, elem_tag, is_static_typed, has_tags) = {
+        let list = unsafe { &*(ptr as *const TalqorList) };
+        let len = (list.len.max(0) as usize).min(list.cap.max(0) as usize) as i64;
+        let s = if start < 0 {
+            len.saturating_add(start).clamp(0, len) as usize
+        } else {
+            start.min(len) as usize
+        };
+        let e = if end < 0 {
+            len.saturating_add(end).clamp(0, len) as usize
+        } else {
+            end.min(len) as usize
+        }
+        .max(s);
+        let elem_tag = list.elem_tag;
+        (
+            s,
+            e - s,
+            elem_tag,
+            list.is_static_typed(),
+            elem_tag == LIST_ELEM_DYNAMIC,
+        )
     };
-    let e = if end < 0 {
-        len.saturating_add(end).clamp(0, len) as usize
-    } else {
-        end.min(len) as usize
-    }
-    .max(s);
-    let count = e - s;
-    let elem_tag = list.elem_tag;
-    let has_tags = elem_tag == LIST_ELEM_DYNAMIC;
-    let result = alloc_talqor_list(count, elem_tag, list.is_static_typed(), has_tags, false);
+    let result = alloc_talqor_list(count, elem_tag, is_static_typed, has_tags, false);
     unsafe {
         if count > 0 {
+            let list = &*(ptr as *const TalqorList);
+            let slice = talqor_list_data_slice(list);
             std::ptr::copy_nonoverlapping(slice.as_ptr().add(s), (*result).data_ptr, count);
             if has_tags {
                 let dst_tags = list_tags_mut_ptr(&mut *result);
@@ -2927,13 +3229,19 @@ pub extern "C" fn talqor_list_clone_to_dynamic(ptr: i64) -> i64 {
         raise_runtime_error("cannot convert non-list value to list");
         return talqor_list_new();
     }
-    let src = unsafe { &*(ptr as *const TalqorList) };
-    let slice = talqor_list_data_slice(src);
-    let len = slice.len();
+    // R3: Do not hold `&TalqorList` across `alloc_talqor_list` or recursive clone calls.
+    let len = unsafe {
+        let src = &*(ptr as *const TalqorList);
+        (src.len.max(0) as usize).min(src.cap.max(0) as usize)
+    };
     let result = alloc_talqor_list(len, LIST_ELEM_DYNAMIC, false, true, false);
     unsafe {
-        for (idx, &raw) in slice.iter().enumerate() {
-            let tag = talqor_list_tag_at(src, idx, raw);
+        for idx in 0..len {
+            let (raw, tag) = {
+                let src = &*(ptr as *const TalqorList);
+                let raw = *src.data_ptr.add(idx);
+                (raw, talqor_list_tag_at(src, idx, raw))
+            };
             let cloned_val = if tag == TAG_LIST && raw != 0 {
                 talqor_list_clone_to_dynamic(raw)
             } else {
@@ -3215,31 +3523,42 @@ pub extern "C" fn talqor_intrinsic_typed_list_store_i64(
     if list_ptr == 0 {
         return;
     }
-    let list = unsafe { &mut *(list_ptr as *mut TalqorList) };
-    let len = (list.len.max(0) as usize).min(list.cap.max(0) as usize) as i64;
-    let norm = if idx < 0 {
-        len.saturating_add(idx)
-    } else {
-        idx
-    };
-    if (norm as u64) < (len as u64) {
-        let i = norm as usize;
-        let store_val = if list.elem_tag == TAG_BOOL {
-            i64::from(val != 0)
+    let old_slot = {
+        let list = unsafe { &mut *(list_ptr as *mut TalqorList) };
+        let len = (list.len.max(0) as usize).min(list.cap.max(0) as usize) as i64;
+        let norm = if idx < 0 {
+            len.saturating_add(idx)
         } else {
-            val
+            idx
         };
-        unsafe {
-            if list.has_tags() {
-                let old_val = *list.data_ptr.add(i);
-                let old_tag = *list_tags_ptr(list).add(i) as i64;
-                list_write_tag(list, i, TAG_INT);
-                *list.data_ptr.add(i) = store_val;
-                if old_val != 0 && is_arc_tag(old_tag) {
-                    talqor_arc_release(old_tag, old_val);
-                }
+        if (norm as u64) < (len as u64) {
+            let i = norm as usize;
+            let store_val = if list.elem_tag == TAG_BOOL {
+                i64::from(val != 0)
             } else {
-                *list.data_ptr.add(i) = store_val;
+                val
+            };
+            unsafe {
+                if list.has_tags() {
+                    let was_compressed = (list.flags & LIST_FLAG_IN_COMPRESSED_SCC) != 0;
+                    let old_val = *list.data_ptr.add(i);
+                    let old_tag = *list_tags_ptr(list).add(i) as i64;
+                    list_write_tag(list, i, TAG_INT);
+                    *list.data_ptr.add(i) = store_val;
+                    Some((was_compressed, old_tag, old_val))
+                } else {
+                    *list.data_ptr.add(i) = store_val;
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    };
+    if let Some((was_compressed, old_tag, old_val)) = old_slot {
+        if old_val != 0 && is_arc_tag(old_tag) {
+            unsafe {
+                sscc_release_old_from_container(was_compressed, old_tag, old_val);
             }
         }
     }
@@ -3256,27 +3575,38 @@ pub extern "C" fn talqor_intrinsic_typed_list_store_f64(
     if list_ptr == 0 {
         return;
     }
-    let list = unsafe { &mut *(list_ptr as *mut TalqorList) };
-    let len = (list.len.max(0) as usize).min(list.cap.max(0) as usize) as i64;
-    let norm = if idx < 0 {
-        len.saturating_add(idx)
-    } else {
-        idx
-    };
-    if (norm as u64) < (len as u64) {
-        let i = norm as usize;
-        let bits = val.to_bits() as i64;
-        unsafe {
-            if list.has_tags() {
-                let old_val = *list.data_ptr.add(i);
-                let old_tag = *list_tags_ptr(list).add(i) as i64;
-                list_write_tag(list, i, TAG_FLOAT);
-                *list.data_ptr.add(i) = bits;
-                if old_val != 0 && is_arc_tag(old_tag) {
-                    talqor_arc_release(old_tag, old_val);
+    let old_slot = {
+        let list = unsafe { &mut *(list_ptr as *mut TalqorList) };
+        let len = (list.len.max(0) as usize).min(list.cap.max(0) as usize) as i64;
+        let norm = if idx < 0 {
+            len.saturating_add(idx)
+        } else {
+            idx
+        };
+        if (norm as u64) < (len as u64) {
+            let i = norm as usize;
+            let bits = val.to_bits() as i64;
+            unsafe {
+                if list.has_tags() {
+                    let was_compressed = (list.flags & LIST_FLAG_IN_COMPRESSED_SCC) != 0;
+                    let old_val = *list.data_ptr.add(i);
+                    let old_tag = *list_tags_ptr(list).add(i) as i64;
+                    list_write_tag(list, i, TAG_FLOAT);
+                    *list.data_ptr.add(i) = bits;
+                    Some((was_compressed, old_tag, old_val))
+                } else {
+                    *list.data_ptr.add(i) = bits;
+                    None
                 }
-            } else {
-                *list.data_ptr.add(i) = bits;
+            }
+        } else {
+            None
+        }
+    };
+    if let Some((was_compressed, old_tag, old_val)) = old_slot {
+        if old_val != 0 && is_arc_tag(old_tag) {
+            unsafe {
+                sscc_release_old_from_container(was_compressed, old_tag, old_val);
             }
         }
     }
@@ -3300,19 +3630,34 @@ pub extern "C" fn talqor_intrinsic_typed_list_store_ptr(
         }
         return;
     }
-    let list = unsafe { &mut *(list_ptr as *mut TalqorList) };
-    let len = (list.len.max(0) as usize).min(list.cap.max(0) as usize) as i64;
-    let norm = if idx < 0 {
-        len.saturating_add(idx)
-    } else {
-        idx
-    };
-    if (norm as u64) < (len as u64) {
-        let i = norm as usize;
-        if should_retain_new && new_ptr != 0 && is_arc_tag(elem_tag) {
-            talqor_arc_retain(elem_tag, new_ptr);
+    // T2: Check bounds and retain `new_ptr` before taking `&mut TalqorList` (avoids self-store aliasing).
+    let target_idx = {
+        let list = unsafe { &*(list_ptr as *const TalqorList) };
+        let len = (list.len.max(0) as usize).min(list.cap.max(0) as usize) as i64;
+        let norm = if idx < 0 {
+            len.saturating_add(idx)
+        } else {
+            idx
+        };
+        if (norm as u64) < (len as u64) {
+            Some(norm as usize)
+        } else {
+            None
         }
-        let (old_ptr, old_tag) = if should_release_old {
+    };
+    let Some(i) = target_idx else {
+        if !should_retain_new && new_ptr != 0 && is_arc_tag(elem_tag) {
+            talqor_arc_release(elem_tag, new_ptr);
+        }
+        return;
+    };
+    if should_retain_new && new_ptr != 0 && is_arc_tag(elem_tag) {
+        talqor_arc_retain(elem_tag, new_ptr);
+    }
+    let (was_compressed, old_tag, old_ptr) = {
+        let list = unsafe { &mut *(list_ptr as *mut TalqorList) };
+        let was_compressed = (list.flags & LIST_FLAG_IN_COMPRESSED_SCC) != 0;
+        let (old_ptr, old_tag) = if should_release_old || was_compressed {
             let prev = unsafe { *list.data_ptr.add(i) };
             (prev, talqor_list_tag_at(list, i, prev))
         } else {
@@ -3331,11 +3676,16 @@ pub extern "C" fn talqor_intrinsic_typed_list_store_ptr(
             }
             *list.data_ptr.add(i) = new_ptr;
         }
-        if should_release_old && old_ptr != 0 && is_arc_tag(old_tag) {
-            talqor_arc_release(old_tag, old_ptr);
+        (was_compressed, old_tag, old_ptr)
+    };
+    if old_ptr != 0 && is_arc_tag(old_tag) {
+        if should_release_old {
+            unsafe {
+                sscc_release_old_from_container(was_compressed, old_tag, old_ptr);
+            }
+        } else if was_compressed && is_cycle_capable_elem_tag(old_tag) {
+            talqor_sscc_record_witness(old_tag, old_ptr);
         }
-    } else if !should_retain_new && new_ptr != 0 && is_arc_tag(elem_tag) {
-        talqor_arc_release(elem_tag, new_ptr);
     }
 }
 
@@ -3347,14 +3697,15 @@ pub struct TalqorTuple {
     pub ref_count: i64,
     pub tags: Vec<i64>,
     pub data: Vec<i64>,
-    pub gc_buffered: bool,
+    pub gc_flags: u8,
 }
 
 impl Drop for TalqorTuple {
     fn drop(&mut self) {
-        if self.gc_buffered {
-            self.gc_buffered = false;
-            remove_purple_key((TAG_TUPLE, self as *mut TalqorTuple as usize));
+        let was_buf = (self.gc_flags & GC_FLAG_BUFFERED) != 0;
+        self.gc_flags &= !(GC_FLAG_BUFFERED | GC_FLAG_IN_OLD);
+        if was_buf {
+            remove_gc_root_key_on_drop((TAG_TUPLE, self as *mut TalqorTuple as usize));
         }
     }
 }
@@ -3368,7 +3719,7 @@ pub extern "C" fn talqor_tuple_new(size: i64) -> i64 {
         ref_count: 1,
         tags: vec![TAG_NONE; len],
         data: vec![0; len],
-        gc_buffered: false,
+        gc_flags: 0,
     });
     Box::into_raw(tup) as i64
 }
@@ -3378,15 +3729,26 @@ pub extern "C" fn talqor_tuple_set(ptr: i64, idx: i64, tag: i64, data: i64) {
     if ptr == 0 {
         return;
     }
-    let tup = unsafe { &mut *(ptr as *mut TalqorTuple) };
     let i = idx as usize;
-    if i < tup.data.len() {
-        talqor_arc_retain(tag, data);
+    // T2: Check bounds and retain before taking `&mut TalqorTuple` (avoids self-store aliasing).
+    let in_bounds = unsafe { i < (*(ptr as *const TalqorTuple)).data.len() };
+    if !in_bounds {
+        return;
+    }
+    talqor_arc_retain(tag, data);
+    let (was_compressed, old_tag, old_data) = {
+        let tup = unsafe { &mut *(ptr as *mut TalqorTuple) };
+        let was_compressed = (tup.gc_flags & GC_FLAG_IN_COMPRESSED_SCC) != 0;
         let old_tag = tup.tags[i];
         let old_data = tup.data[i];
         tup.tags[i] = tag;
         tup.data[i] = data;
-        talqor_arc_release(old_tag, old_data);
+        (was_compressed, old_tag, old_data)
+    };
+    if old_data != 0 && is_arc_tag(old_tag) {
+        unsafe {
+            sscc_release_old_from_container(was_compressed, old_tag, old_data);
+        }
     }
 }
 
@@ -3395,15 +3757,25 @@ pub extern "C" fn talqor_tuple_set_f64(ptr: i64, idx: i64, val: f64) {
     if ptr == 0 {
         return;
     }
-    let tup = unsafe { &mut *(ptr as *mut TalqorTuple) };
-    let i = idx as usize;
-    if i < tup.data.len() {
-        let old_tag = tup.tags[i];
-        let old_data = tup.data[i];
-        tup.tags[i] = TAG_FLOAT;
-        tup.data[i] = val.to_bits() as i64;
+    let old_slot = {
+        let tup = unsafe { &mut *(ptr as *mut TalqorTuple) };
+        let i = idx as usize;
+        if i < tup.data.len() {
+            let was_compressed = (tup.gc_flags & GC_FLAG_IN_COMPRESSED_SCC) != 0;
+            let old_tag = tup.tags[i];
+            let old_data = tup.data[i];
+            tup.tags[i] = TAG_FLOAT;
+            tup.data[i] = val.to_bits() as i64;
+            Some((was_compressed, old_tag, old_data))
+        } else {
+            None
+        }
+    };
+    if let Some((was_compressed, old_tag, old_data)) = old_slot {
         if old_data != 0 && is_arc_tag(old_tag) {
-            talqor_arc_release(old_tag, old_data);
+            unsafe {
+                sscc_release_old_from_container(was_compressed, old_tag, old_data);
+            }
         }
     }
 }
@@ -3470,14 +3842,15 @@ pub struct TalqorDict {
     pub keys: Vec<String>,
     pub value_tags: Vec<i64>,
     pub value_data: Vec<i64>,
-    pub gc_buffered: bool,
+    pub gc_flags: u8,
 }
 
 impl Drop for TalqorDict {
     fn drop(&mut self) {
-        if self.gc_buffered {
-            self.gc_buffered = false;
-            remove_purple_key((TAG_DICT, self as *mut TalqorDict as usize));
+        let was_buf = (self.gc_flags & GC_FLAG_BUFFERED) != 0;
+        self.gc_flags &= !(GC_FLAG_BUFFERED | GC_FLAG_IN_OLD);
+        if was_buf {
+            remove_gc_root_key_on_drop((TAG_DICT, self as *mut TalqorDict as usize));
         }
     }
 }
@@ -3491,7 +3864,7 @@ pub extern "C" fn talqor_dict_new() -> i64 {
         keys: Vec::new(),
         value_tags: Vec::new(),
         value_data: Vec::new(),
-        gc_buffered: false,
+        gc_flags: 0,
     });
     Box::into_raw(dict) as i64
 }
@@ -3501,25 +3874,36 @@ pub extern "C" fn talqor_dict_set(ptr: i64, key_ptr: i64, tag: i64, data: i64) {
     if ptr == 0 {
         return;
     }
-    let dict = unsafe { &mut *(ptr as *mut TalqorDict) };
     let key = if key_ptr == 0 {
         String::new()
     } else {
         unsafe { string_ref(key_ptr) }.clone()
     };
-    // Check if key already exists
-    if let Some(pos) = dict.keys.iter().position(|k| k == &key) {
-        talqor_arc_retain(tag, data);
-        let old_tag = dict.value_tags[pos];
-        let old_data = dict.value_data[pos];
-        dict.value_tags[pos] = tag;
-        dict.value_data[pos] = data;
-        talqor_arc_release(old_tag, old_data);
-    } else {
-        talqor_arc_retain(tag, data);
-        dict.keys.push(key);
-        dict.value_tags.push(tag);
-        dict.value_data.push(data);
+    // T2: Retain before taking `&mut TalqorDict` (avoids aliasing on `d[k] = d`).
+    talqor_arc_retain(tag, data);
+    let old_slot = {
+        let dict = unsafe { &mut *(ptr as *mut TalqorDict) };
+        let was_compressed = (dict.gc_flags & GC_FLAG_IN_COMPRESSED_SCC) != 0;
+        // Check if key already exists
+        if let Some(pos) = dict.keys.iter().position(|k| k == &key) {
+            let old_tag = dict.value_tags[pos];
+            let old_data = dict.value_data[pos];
+            dict.value_tags[pos] = tag;
+            dict.value_data[pos] = data;
+            Some((was_compressed, old_tag, old_data))
+        } else {
+            dict.keys.push(key);
+            dict.value_tags.push(tag);
+            dict.value_data.push(data);
+            None
+        }
+    };
+    if let Some((was_compressed, old_tag, old_data)) = old_slot {
+        if old_data != 0 && is_arc_tag(old_tag) {
+            unsafe {
+                sscc_release_old_from_container(was_compressed, old_tag, old_data);
+            }
+        }
     }
 }
 
@@ -3697,14 +4081,15 @@ pub struct TalqorClosure {
     pub func_ptr: i64,      // function address
     pub captures: Vec<i64>, // captured values
     pub capture_tags: Vec<i64>,
-    pub gc_buffered: bool,
+    pub gc_flags: u8,
 }
 
 impl Drop for TalqorClosure {
     fn drop(&mut self) {
-        if self.gc_buffered {
-            self.gc_buffered = false;
-            remove_purple_key((TAG_CLOSURE, self as *mut TalqorClosure as usize));
+        let was_buf = (self.gc_flags & GC_FLAG_BUFFERED) != 0;
+        self.gc_flags &= !(GC_FLAG_BUFFERED | GC_FLAG_IN_OLD);
+        if was_buf {
+            remove_gc_root_key_on_drop((TAG_CLOSURE, self as *mut TalqorClosure as usize));
         }
     }
 }
@@ -3719,7 +4104,7 @@ pub extern "C" fn talqor_closure_new(func_ptr: i64, num_captures: i64) -> i64 {
         func_ptr,
         captures: vec![0; captures],
         capture_tags: vec![TAG_NONE; captures],
-        gc_buffered: false,
+        gc_flags: 0,
     });
     Box::into_raw(c) as i64
 }
@@ -3758,17 +4143,20 @@ pub extern "C" fn talqor_closure_set_env(ptr: i64, idx: i64, val: i64) {
         let c = &mut *(ptr as *mut TalqorClosure);
         let i = idx as usize;
         if i < c.captures.len() {
+            let was_compressed = (c.gc_flags & GC_FLAG_IN_COMPRESSED_SCC) != 0;
             let old_tag = c.capture_tags[i];
             let old_val = c.captures[i];
             c.captures[i] = 0;
-            Some((i, old_tag, old_val))
+            Some((i, was_compressed, old_tag, old_val))
         } else {
             None
         }
     };
-    if let Some((i, old_tag, old_val)) = old_slot {
+    if let Some((i, was_compressed, old_tag, old_val)) = old_slot {
         if old_val != 0 && is_arc_tag(old_tag) {
-            talqor_arc_release(old_tag, old_val);
+            unsafe {
+                sscc_release_old_from_container(was_compressed, old_tag, old_val);
+            }
         }
         unsafe {
             let c = &mut *(ptr as *mut TalqorClosure);
@@ -3800,14 +4188,15 @@ pub struct TalqorIterator {
     pub ref_count: i64,
     pub list_ptr: i64, // pointer to TalqorList
     pub index: usize,
-    pub gc_buffered: bool,
+    pub gc_flags: u8,
 }
 
 impl Drop for TalqorIterator {
     fn drop(&mut self) {
-        if self.gc_buffered {
-            self.gc_buffered = false;
-            remove_purple_key((TAG_ITERATOR, self as *mut TalqorIterator as usize));
+        let was_buf = (self.gc_flags & GC_FLAG_BUFFERED) != 0;
+        self.gc_flags &= !(GC_FLAG_BUFFERED | GC_FLAG_IN_OLD);
+        if was_buf {
+            remove_gc_root_key_on_drop((TAG_ITERATOR, self as *mut TalqorIterator as usize));
         }
     }
 }
@@ -3860,7 +4249,7 @@ pub extern "C" fn talqor_iter_end() -> i64 {
                 ref_count: 1,
                 list_ptr,
                 index: 0,
-                gc_buffered: false,
+                gc_flags: 0,
             });
             Box::into_raw(iter) as i64
         } else {
@@ -3877,7 +4266,7 @@ pub extern "C" fn talqor_iter_from_list(list_ptr: i64) -> i64 {
         ref_count: 1,
         list_ptr,
         index: 0,
-        gc_buffered: false,
+        gc_flags: 0,
     });
     Box::into_raw(iter) as i64
 }
@@ -3910,7 +4299,7 @@ pub extern "C" fn talqor_iter_from_range(start: i64, stop: i64, step: i64) -> i6
         ref_count: 1,
         list_ptr,
         index: 0,
-        gc_buffered: false,
+        gc_flags: 0,
     });
     Box::into_raw(iter) as i64
 }
@@ -5240,6 +5629,10 @@ thread_local! {
         RefCell::new(FastPtrMap::default());
     static PURPLE_ROOTS: RefCell<PurpleBuffer> = RefCell::new(PurpleBuffer::default());
     static PURPLE_COUNT: Cell<usize> = const { Cell::new(0) };
+    static SSCC_STATE: RefCell<GenerationalWitnessState> =
+        RefCell::new(GenerationalWitnessState::default());
+    static SSCC_DIAG: RefCell<WitnessDiagRegistry> =
+        RefCell::new(WitnessDiagRegistry::default());
     static LIVE_CYCLE_CAPABLE_OBJECTS: Cell<usize> = const { Cell::new(0) };
     static ADAPTIVE_PURPLE_THRESHOLD: Cell<usize> = const { Cell::new(GC_PURPLE_THRESHOLD) };
     static ARC_RELEASE_DEPTH: Cell<u32> = const { Cell::new(0) };
@@ -5247,8 +5640,30 @@ thread_local! {
 }
 
 #[inline(always)]
+fn inc_live_cycle_capable_no_gc() -> usize {
+    LIVE_CYCLE_CAPABLE_OBJECTS
+        .try_with(|c| {
+            let next = c.get().saturating_add(1);
+            c.set(next);
+            next
+        })
+        .unwrap_or(0)
+}
+
+#[inline(always)]
 fn inc_live_cycle_capable() {
-    let _ = LIVE_CYCLE_CAPABLE_OBJECTS.try_with(|c| c.set(c.get().saturating_add(1)));
+    let live = inc_live_cycle_capable_no_gc();
+    if runtime_cycle_collector_mode() == CYCLE_COLLECTOR_SSCC {
+        let needs_major = SSCC_STATE
+            .try_with(|s| s.borrow_mut().note_cycle_alloc_needs_major(live))
+            .unwrap_or(false);
+        if needs_major
+            && ARC_RELEASE_DEPTH.try_with(Cell::get).unwrap_or(1) == 0
+            && !IN_GC.try_with(Cell::get).unwrap_or(true)
+        {
+            let _ = run_sscc_collect(true);
+        }
+    }
 }
 
 #[inline(always)]
@@ -5268,18 +5683,211 @@ fn effective_gc_purple_threshold() -> usize {
                 .max(GC_PURPLE_THRESHOLD)
                 .min(GC_ADAPTIVE_MAX_THRESHOLD)
         }
-        // In 3A, CYCLE_COLLECTOR_SSCC delegates safely to br-fixed until 3C write barriers land.
         _ => GC_PURPLE_THRESHOLD,
     }
 }
 
-/// 3A SSCC store-barrier witness hook (counter-only stub in 3A; wired to `S_new` in 3C).
-#[no_mangle]
-pub extern "C" fn talqor_sscc_record_witness(_tag: i64, ptr: i64) {
-    if ptr == 0 {
+#[inline]
+unsafe fn record_witness_no_gc(tag: i64, ptr: i64) {
+    if ptr == 0 || !is_cycle_capable_elem_tag(tag) {
         return;
     }
-    counter_inc(&SSCC_WITNESSES_INSERTED);
+    if tag == TAG_LIST && !is_live_list_ptr(ptr) {
+        return;
+    }
+    if is_node_gc_buffered(tag, ptr) || !is_cycle_capable_node(tag, ptr) {
+        return;
+    }
+    set_node_gc_buffered(tag, ptr, true);
+    let inserted = SSCC_STATE
+        .try_with(|s| s.borrow_mut().insert_new((tag, ptr as usize)))
+        .unwrap_or(false);
+    if inserted {
+        counter_inc(&SSCC_WITNESSES_INSERTED);
+    }
+}
+
+#[inline]
+unsafe fn record_witness_inner(tag: i64, ptr: i64, site_id: Option<u32>) {
+    if ptr == 0 || !is_cycle_capable_elem_tag(tag) {
+        return;
+    }
+    if runtime_cycle_collector_mode() != CYCLE_COLLECTOR_SSCC {
+        return;
+    }
+    if tag == TAG_LIST && !is_live_list_ptr(ptr) {
+        return;
+    }
+    counter_inc(&SSCC_DYN_BARRIERS_EXECUTED);
+    if is_node_gc_buffered(tag, ptr) || !is_cycle_capable_node(tag, ptr) {
+        return;
+    }
+    set_node_gc_buffered(tag, ptr, true);
+    let key = (tag, ptr as usize);
+    let (inserted, needs_minor) = SSCC_STATE
+        .try_with(|s| {
+            let mut st = s.borrow_mut();
+            let ins = st.insert_new(key);
+            let live = LIVE_CYCLE_CAPABLE_OBJECTS.try_with(Cell::get).unwrap_or(0);
+            (ins, st.needs_minor(live))
+        })
+        .unwrap_or((false, false));
+    if inserted {
+        counter_inc(&SSCC_WITNESSES_INSERTED);
+        if let Some(sid) = site_id {
+            if runtime_sscc_diag_cycles() {
+                let _ = SSCC_DIAG.try_with(|d| d.borrow_mut().record_witness_site(key, sid));
+            }
+        }
+    }
+    if needs_minor
+        && ARC_RELEASE_DEPTH.try_with(Cell::get).unwrap_or(1) == 0
+        && !IN_GC.try_with(Cell::get).unwrap_or(true)
+    {
+        let _ = run_sscc_collect(false);
+    }
+}
+
+/// Register module-emitted diagnostic witness site descriptors (`--sscc-diag-cycles`).
+#[no_mangle]
+pub extern "C" fn talqor_sscc_register_witness_sites(ptr: i64, count: i64) {
+    let n = count.max(0) as usize;
+    let _ = SSCC_DIAG.try_with(|d| unsafe {
+        d.borrow_mut()
+            .register_c_sites(ptr as *const TalqorWitnessSiteDesc, n);
+    });
+}
+
+/// SSCC store-barrier witness hook (`S_NEW` insertion + amortized minor trigger).
+#[no_mangle]
+pub extern "C" fn talqor_sscc_record_witness(tag: i64, ptr: i64) {
+    unsafe {
+        record_witness_inner(tag, ptr, None);
+    }
+}
+
+/// SSCC store-barrier witness hook with compile-time source site attribution (`--sscc-diag-cycles`).
+#[no_mangle]
+pub extern "C" fn talqor_sscc_record_witness_site(tag: i64, ptr: i64, site_id: i64) {
+    let sid = if site_id >= 0 && site_id < u32::MAX as i64 {
+        Some(site_id as u32)
+    } else {
+        None
+    };
+    unsafe {
+        record_witness_inner(tag, ptr, sid);
+    }
+}
+
+/// Survival-ordered Guardrail C old-value release + witness guard under `--sscc-compress-scc`.
+/// Reads `rc_before` before `talqor_arc_release` so a freed `1 -> 0` target is never dereferenced.
+#[no_mangle]
+pub extern "C" fn talqor_sscc_release_and_guard_compressed(
+    _rx_tag: i64,
+    _rx_val: i64,
+    old_tag: i64,
+    old_val: i64,
+) {
+    if old_val == 0 || !is_arc_tag(old_tag) {
+        return;
+    }
+    if !is_cycle_capable_elem_tag(old_tag) {
+        talqor_arc_release(old_tag, old_val);
+        return;
+    }
+    let rc_before = unsafe { current_strong_ref_count(old_tag, old_val as usize) };
+    talqor_arc_release(old_tag, old_val);
+    if rc_before > 1 {
+        talqor_sscc_record_witness(old_tag, old_val);
+    }
+}
+
+/// Fast-path helper used by runtime mutators & `destroy_released_*` for `--sscc-compress-scc`.
+#[inline(always)]
+unsafe fn sscc_release_old_from_container(was_compressed: bool, old_tag: i64, old_val: i64) {
+    if !was_compressed {
+        talqor_arc_release(old_tag, old_val);
+        return;
+    }
+    talqor_sscc_release_and_guard_compressed(0, 0, old_tag, old_val);
+}
+
+/// Pre-call guard for mutating methods on an embedded `InlineStruct` inside a heap `class`
+/// under `--sscc-compress-scc` (`#120` item 4, `#126` A3, `#134` L2).
+#[no_mangle]
+pub extern "C" fn talqor_sscc_enter_inline_mut(root: i64, slot_offset: i64, num_slots: i64) {
+    if runtime_cycle_collector_mode() != CYCLE_COLLECTOR_SSCC {
+        return;
+    }
+    let _ = SSCC_STATE.try_with(|s| s.borrow_mut().enter_inline_mut());
+    if root == 0 {
+        return;
+    }
+    unsafe {
+        if !is_node_in_compressed_scc(TAG_OBJECT, root) {
+            return;
+        }
+        record_witness_no_gc(TAG_OBJECT, root);
+        let header = &*(root as *const TalqorObjectHeader);
+        let meta_ptr = header_meta_ptr(header.vtable_ptr);
+        if meta_ptr.is_null() {
+            return;
+        }
+        let meta = &*meta_ptr;
+        let total_slots = meta.num_slots.max(0) as usize;
+        if total_slots == 0 {
+            return;
+        }
+        let whole_obj = slot_offset < 0 || num_slots < 0 || num_slots >= u32::MAX as i64;
+        let start = if whole_obj {
+            0
+        } else {
+            (slot_offset.max(0) as usize).min(total_slots)
+        };
+        let end = if whole_obj {
+            total_slots
+        } else {
+            start.saturating_add(num_slots as usize).min(total_slots)
+        };
+        let vals = obj_slots_ptr(root);
+        let has_dyn = (meta.flags & META_HAS_DYNAMIC_TAGS) != 0;
+        let static_tags = if has_dyn {
+            std::ptr::null()
+        } else {
+            meta_static_tags_ptr(meta_ptr)
+        };
+        let mut i = start;
+        while i < end {
+            if !has_dyn && *static_tags.add(i) == SLOT_TAG_DYNAMIC_PAYLOAD {
+                let v = *vals.add(i);
+                if v != 0 && i + 1 < total_slots {
+                    let rt_tag = *vals.add(i + 1);
+                    if rt_tag != TAG_WEAK && is_cycle_capable_elem_tag(rt_tag) {
+                        record_witness_no_gc(rt_tag, v);
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            let v = *vals.add(i);
+            if v != 0 {
+                let t = obj_slot_effective_tag(vals, meta, total_slots, i);
+                if t != TAG_WEAK && is_cycle_capable_elem_tag(t) {
+                    record_witness_no_gc(t, v);
+                }
+            }
+            i += 1;
+        }
+    }
+}
+
+/// Post-call companion to `talqor_sscc_enter_inline_mut` (re-enables `--sscc-compress-scc`).
+#[no_mangle]
+pub extern "C" fn talqor_sscc_exit_inline_mut() {
+    if runtime_cycle_collector_mode() != CYCLE_COLLECTOR_SSCC {
+        return;
+    }
+    let _ = SSCC_STATE.try_with(|s| s.borrow_mut().exit_inline_mut());
 }
 
 #[inline]
@@ -5288,6 +5896,20 @@ fn remove_purple_key(key: (i64, usize)) {
         let new_len = buf.borrow_mut().remove(key);
         let _ = PURPLE_COUNT.try_with(|c| c.set(new_len));
     });
+}
+
+#[inline]
+fn remove_gc_root_key_on_drop(key: (i64, usize)) {
+    if runtime_cycle_collector_mode() == CYCLE_COLLECTOR_SSCC {
+        let _ = SSCC_STATE.try_with(|s| {
+            let _ = s.borrow_mut().remove_any(key);
+        });
+        if runtime_sscc_diag_cycles() {
+            let _ = SSCC_DIAG.try_with(|d| d.borrow_mut().remove_witness(key));
+        }
+    } else {
+        remove_purple_key(key);
+    }
 }
 
 #[inline]
@@ -5406,10 +6028,11 @@ unsafe fn is_node_gc_buffered(tag: i64, ptr: i64) -> bool {
             ((*(ptr as *const TalqorObjectHeader)).vtable_ptr & HDR_VTABLE_FLAG_PURPLE) != 0
         }
         TAG_LIST => (*(ptr as *const TalqorList)).is_gc_buffered(),
-        TAG_TUPLE => (*(ptr as *const TalqorTuple)).gc_buffered,
-        TAG_DICT => (*(ptr as *const TalqorDict)).gc_buffered,
-        TAG_CLOSURE => (*(ptr as *const TalqorClosure)).gc_buffered,
-        TAG_ITERATOR => (*(ptr as *const TalqorIterator)).gc_buffered,
+        TAG_TUPLE => ((*(ptr as *const TalqorTuple)).gc_flags & GC_FLAG_BUFFERED) != 0,
+        TAG_DICT => ((*(ptr as *const TalqorDict)).gc_flags & GC_FLAG_BUFFERED) != 0,
+        TAG_CLOSURE => ((*(ptr as *const TalqorClosure)).gc_flags & GC_FLAG_BUFFERED) != 0,
+        TAG_ITERATOR => ((*(ptr as *const TalqorIterator)).gc_flags & GC_FLAG_BUFFERED) != 0,
+        TAG_TASK => ((*(ptr as *const TalqorTask)).gc_flags & GC_FLAG_BUFFERED) != 0,
         _ => false,
     }
 }
@@ -5426,10 +6049,189 @@ unsafe fn set_node_gc_buffered(tag: i64, ptr: i64, buffered: bool) {
             }
         }
         TAG_LIST => (*(ptr as *mut TalqorList)).set_gc_buffered(buffered),
-        TAG_TUPLE => (*(ptr as *mut TalqorTuple)).gc_buffered = buffered,
-        TAG_DICT => (*(ptr as *mut TalqorDict)).gc_buffered = buffered,
-        TAG_CLOSURE => (*(ptr as *mut TalqorClosure)).gc_buffered = buffered,
-        TAG_ITERATOR => (*(ptr as *mut TalqorIterator)).gc_buffered = buffered,
+        TAG_TUPLE => {
+            let f = &mut (*(ptr as *mut TalqorTuple)).gc_flags;
+            if buffered {
+                *f |= GC_FLAG_BUFFERED;
+            } else {
+                *f &= !GC_FLAG_BUFFERED;
+            }
+        }
+        TAG_DICT => {
+            let f = &mut (*(ptr as *mut TalqorDict)).gc_flags;
+            if buffered {
+                *f |= GC_FLAG_BUFFERED;
+            } else {
+                *f &= !GC_FLAG_BUFFERED;
+            }
+        }
+        TAG_CLOSURE => {
+            let f = &mut (*(ptr as *mut TalqorClosure)).gc_flags;
+            if buffered {
+                *f |= GC_FLAG_BUFFERED;
+            } else {
+                *f &= !GC_FLAG_BUFFERED;
+            }
+        }
+        TAG_ITERATOR => {
+            let f = &mut (*(ptr as *mut TalqorIterator)).gc_flags;
+            if buffered {
+                *f |= GC_FLAG_BUFFERED;
+            } else {
+                *f &= !GC_FLAG_BUFFERED;
+            }
+        }
+        TAG_TASK => {
+            let f = &mut (*(ptr as *mut TalqorTask)).gc_flags;
+            if buffered {
+                *f |= GC_FLAG_BUFFERED;
+            } else {
+                *f &= !GC_FLAG_BUFFERED;
+            }
+        }
+        _ => {}
+    }
+}
+
+#[inline(always)]
+unsafe fn set_node_in_old(tag: i64, ptr: i64, in_old: bool) {
+    match tag {
+        TAG_LIST => {
+            let f = &mut (*(ptr as *mut TalqorList)).flags;
+            if in_old {
+                *f |= LIST_FLAG_IN_OLD_WITNESS;
+            } else {
+                *f &= !LIST_FLAG_IN_OLD_WITNESS;
+            }
+        }
+        TAG_TUPLE => {
+            let f = &mut (*(ptr as *mut TalqorTuple)).gc_flags;
+            if in_old {
+                *f |= GC_FLAG_IN_OLD;
+            } else {
+                *f &= !GC_FLAG_IN_OLD;
+            }
+        }
+        TAG_DICT => {
+            let f = &mut (*(ptr as *mut TalqorDict)).gc_flags;
+            if in_old {
+                *f |= GC_FLAG_IN_OLD;
+            } else {
+                *f &= !GC_FLAG_IN_OLD;
+            }
+        }
+        TAG_CLOSURE => {
+            let f = &mut (*(ptr as *mut TalqorClosure)).gc_flags;
+            if in_old {
+                *f |= GC_FLAG_IN_OLD;
+            } else {
+                *f &= !GC_FLAG_IN_OLD;
+            }
+        }
+        TAG_ITERATOR => {
+            let f = &mut (*(ptr as *mut TalqorIterator)).gc_flags;
+            if in_old {
+                *f |= GC_FLAG_IN_OLD;
+            } else {
+                *f &= !GC_FLAG_IN_OLD;
+            }
+        }
+        TAG_TASK => {
+            let f = &mut (*(ptr as *mut TalqorTask)).gc_flags;
+            if in_old {
+                *f |= GC_FLAG_IN_OLD;
+            } else {
+                *f &= !GC_FLAG_IN_OLD;
+            }
+        }
+        _ => {}
+    }
+}
+
+#[inline(always)]
+unsafe fn is_node_in_compressed_scc(tag: i64, ptr: i64) -> bool {
+    if ptr == 0
+        || runtime_cycle_collector_mode() != CYCLE_COLLECTOR_SSCC
+        || !runtime_sscc_compress_scc()
+    {
+        return false;
+    }
+    match tag {
+        TAG_OBJECT => {
+            ((*(ptr as *const TalqorObjectHeader)).vtable_ptr & HDR_VTABLE_FLAG_IN_COMPRESSED_SCC)
+                != 0
+        }
+        TAG_LIST => ((*(ptr as *const TalqorList)).flags & LIST_FLAG_IN_COMPRESSED_SCC) != 0,
+        TAG_TUPLE => ((*(ptr as *const TalqorTuple)).gc_flags & GC_FLAG_IN_COMPRESSED_SCC) != 0,
+        TAG_DICT => ((*(ptr as *const TalqorDict)).gc_flags & GC_FLAG_IN_COMPRESSED_SCC) != 0,
+        TAG_CLOSURE => ((*(ptr as *const TalqorClosure)).gc_flags & GC_FLAG_IN_COMPRESSED_SCC) != 0,
+        TAG_ITERATOR => {
+            ((*(ptr as *const TalqorIterator)).gc_flags & GC_FLAG_IN_COMPRESSED_SCC) != 0
+        }
+        TAG_TASK => ((*(ptr as *const TalqorTask)).gc_flags & GC_FLAG_IN_COMPRESSED_SCC) != 0,
+        _ => false,
+    }
+}
+
+#[inline(always)]
+unsafe fn set_node_in_compressed_scc(tag: i64, ptr: i64, compressed: bool) {
+    match tag {
+        TAG_OBJECT => {
+            let hdr = &mut *(ptr as *mut TalqorObjectHeader);
+            if compressed {
+                hdr.vtable_ptr |= HDR_VTABLE_FLAG_IN_COMPRESSED_SCC;
+            } else {
+                hdr.vtable_ptr &= !HDR_VTABLE_FLAG_IN_COMPRESSED_SCC;
+            }
+        }
+        TAG_LIST => {
+            let f = &mut (*(ptr as *mut TalqorList)).flags;
+            if compressed {
+                *f |= LIST_FLAG_IN_COMPRESSED_SCC;
+            } else {
+                *f &= !LIST_FLAG_IN_COMPRESSED_SCC;
+            }
+        }
+        TAG_TUPLE => {
+            let f = &mut (*(ptr as *mut TalqorTuple)).gc_flags;
+            if compressed {
+                *f |= GC_FLAG_IN_COMPRESSED_SCC;
+            } else {
+                *f &= !GC_FLAG_IN_COMPRESSED_SCC;
+            }
+        }
+        TAG_DICT => {
+            let f = &mut (*(ptr as *mut TalqorDict)).gc_flags;
+            if compressed {
+                *f |= GC_FLAG_IN_COMPRESSED_SCC;
+            } else {
+                *f &= !GC_FLAG_IN_COMPRESSED_SCC;
+            }
+        }
+        TAG_CLOSURE => {
+            let f = &mut (*(ptr as *mut TalqorClosure)).gc_flags;
+            if compressed {
+                *f |= GC_FLAG_IN_COMPRESSED_SCC;
+            } else {
+                *f &= !GC_FLAG_IN_COMPRESSED_SCC;
+            }
+        }
+        TAG_ITERATOR => {
+            let f = &mut (*(ptr as *mut TalqorIterator)).gc_flags;
+            if compressed {
+                *f |= GC_FLAG_IN_COMPRESSED_SCC;
+            } else {
+                *f &= !GC_FLAG_IN_COMPRESSED_SCC;
+            }
+        }
+        TAG_TASK => {
+            let f = &mut (*(ptr as *mut TalqorTask)).gc_flags;
+            if compressed {
+                *f |= GC_FLAG_IN_COMPRESSED_SCC;
+            } else {
+                *f &= !GC_FLAG_IN_COMPRESSED_SCC;
+            }
+        }
         _ => {}
     }
 }
@@ -5453,7 +6255,7 @@ unsafe fn is_cycle_capable_node(tag: i64, ptr: i64) -> bool {
             let list = &*(ptr as *const TalqorList);
             list.has_tags() || is_cycle_capable_elem_tag(list.elem_tag)
         }
-        TAG_DICT | TAG_TUPLE => true,
+        TAG_DICT | TAG_TUPLE | TAG_TASK => true,
         TAG_CLOSURE => {
             let c = &*(ptr as *const TalqorClosure);
             !c.captures.is_empty()
@@ -5496,12 +6298,15 @@ unsafe fn maybe_buffer_purple_candidate(tag: i64, ptr: i64) {
 }
 
 #[inline(always)]
-unsafe fn unbuffer_purple_on_drop(tag: i64, ptr: i64) {
-    if !is_node_gc_buffered(tag, ptr) {
-        return;
+unsafe fn unbuffer_gc_root_on_drop(tag: i64, ptr: i64) {
+    let key = (tag, ptr as usize);
+    if is_node_gc_buffered(tag, ptr) {
+        set_node_gc_buffered(tag, ptr, false);
+        set_node_in_old(tag, ptr, false);
+        remove_gc_root_key_on_drop(key);
+    } else if runtime_cycle_collector_mode() == CYCLE_COLLECTOR_SSCC && runtime_sscc_diag_cycles() {
+        let _ = SSCC_DIAG.try_with(|d| d.borrow_mut().remove_witness(key));
     }
-    set_node_gc_buffered(tag, ptr, false);
-    remove_purple_key((tag, ptr as usize));
 }
 
 #[inline]
@@ -5513,6 +6318,7 @@ unsafe fn current_strong_ref_count(tag: i64, ptr: usize) -> i64 {
         TAG_DICT => (*(ptr as *const TalqorDict)).ref_count,
         TAG_CLOSURE => (*(ptr as *const TalqorClosure)).ref_count,
         TAG_ITERATOR => (*(ptr as *const TalqorIterator)).ref_count,
+        TAG_TASK => (*(ptr as *const TalqorTask)).ref_count,
         _ => 0,
     }
 }
@@ -5614,6 +6420,29 @@ unsafe fn for_each_strong_cycle_edge(tag: i64, ptr: usize, mut visit: impl FnMut
                 visit(TAG_LIST, iter.list_ptr as usize);
             }
         }
+        TAG_TASK => {
+            let task = &*(ptr as *const TalqorTask);
+            if task.result_val != 0
+                && task.result_tag != TAG_WEAK
+                && is_cycle_capable_node(task.result_tag, task.result_val)
+            {
+                visit(task.result_tag, task.result_val as usize);
+            }
+            if task.error_val != 0
+                && task.error_tag != TAG_WEAK
+                && is_cycle_capable_node(task.error_tag, task.error_val)
+            {
+                visit(task.error_tag, task.error_val as usize);
+            }
+            for (&st, &sv) in task.local_ptr_tags.iter().zip(&task.local_ptr_values) {
+                if sv != 0 && st != TAG_WEAK && is_cycle_capable_node(st, sv) {
+                    visit(st, sv as usize);
+                }
+            }
+            if task.awaiting != 0 {
+                visit(TAG_TASK, task.awaiting as usize);
+            }
+        }
         _ => {}
     }
 }
@@ -5621,7 +6450,7 @@ unsafe fn for_each_strong_cycle_edge(tag: i64, ptr: usize, mut visit: impl FnMut
 unsafe fn unlink_white_node_slots(
     tag: i64,
     ptr: usize,
-    white_set: &HashSet<(i64, usize)>,
+    white_set: &SsccKeySet,
     external_releases: &mut Vec<(i64, i64)>,
 ) {
     match tag {
@@ -5742,6 +6571,42 @@ unsafe fn unlink_white_node_slots(
                 external_releases.push((TAG_LIST, lp));
             }
         }
+        TAG_TASK => {
+            let task = &mut *(ptr as *mut TalqorTask);
+            let rt = task.result_tag;
+            let rv = task.result_val;
+            task.result_tag = TAG_NONE;
+            task.result_val = 0;
+            if rv != 0 && is_arc_tag(rt) && !white_set.contains(&(rt, rv as usize)) {
+                external_releases.push((rt, rv));
+            }
+            let et = task.error_tag;
+            let ev = task.error_val;
+            task.error_tag = TAG_NONE;
+            task.error_val = 0;
+            if ev != 0 && is_arc_tag(et) && !white_set.contains(&(et, ev as usize)) {
+                external_releases.push((et, ev));
+            }
+            for (&st, &sv) in task.local_ptr_tags.iter().zip(&task.local_ptr_values) {
+                if sv != 0 && is_arc_tag(st) && !white_set.contains(&(st, sv as usize)) {
+                    external_releases.push((st, sv));
+                }
+            }
+            task.local_ptr_tags.clear();
+            task.local_ptr_values.clear();
+            let child = task.awaiting;
+            task.awaiting = 0;
+            if child != 0 && !white_set.contains(&(TAG_TASK, child as usize)) {
+                external_releases.push((TAG_TASK, child));
+            }
+            if task.io_state != 0 {
+                let io = task.io_state;
+                task.io_state = 0;
+                drop(Box::from_raw(
+                    io as *mut std::sync::Arc<std::sync::Mutex<TalqorIoReadLineState>>,
+                ));
+            }
+        }
         _ => {}
     }
 }
@@ -5785,12 +6650,287 @@ unsafe fn dealloc_white_node_shell(tag: i64, ptr: usize) {
             dec_live_cycle_capable();
             drop(Box::from_raw(ptr as *mut TalqorIterator));
         }
+        TAG_TASK => {
+            dec_live_cycle_capable();
+            drop(Box::from_raw(ptr as *mut TalqorTask));
+        }
         _ => {}
     }
 }
 
+fn run_sscc_collect(is_major: bool) -> i64 {
+    let already_in_gc = IN_GC.try_with(Cell::get).unwrap_or(true);
+    if already_in_gc {
+        return 0;
+    }
+    let has_work = SSCC_STATE
+        .try_with(|s| {
+            let st = s.borrow();
+            if is_major {
+                st.total_len() > 0
+            } else {
+                !st.s_new.is_empty()
+            }
+        })
+        .unwrap_or(false);
+    if !has_work {
+        return 0;
+    }
+
+    struct InGcGuard;
+    impl Drop for InGcGuard {
+        fn drop(&mut self) {
+            let _ = IN_GC.try_with(|g| g.set(false));
+        }
+    }
+    IN_GC.with(|g| g.set(true));
+    let _gc_guard = InGcGuard;
+
+    let gc_start = if runtime_counters_enabled() {
+        Some(Instant::now())
+    } else {
+        None
+    };
+    counter_inc(&GC_COLLECTS);
+    if is_major {
+        counter_inc(&SSCC_MAJOR_COLLECTS);
+    } else {
+        counter_inc(&SSCC_MINOR_COLLECTS);
+    }
+
+    let mut total_collected: i64 = 0;
+
+    // R5: Unbounded fixed-point cascade on major (terminates strictly as `white_nodes.len() >= 1`).
+    loop {
+        let drained = SSCC_STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            if is_major {
+                st.drain_major()
+            } else {
+                st.drain_minor()
+            }
+        });
+        if drained.is_empty() {
+            break;
+        }
+
+        // Caller contract (`#77`): clear `IN_WITNESS` (and `IN_OLD` on major) upfront on all drained nodes.
+        for &(tag, ptr) in &drained {
+            unsafe {
+                set_node_gc_buffered(tag, ptr as i64, false);
+                if is_major {
+                    set_node_in_old(tag, ptr as i64, false);
+                }
+            }
+        }
+
+        // Phase 1: Mark Gray — build visited cycle-capable subgraph and trial reference counts.
+        let mut visited: SsccKeyMap<i64> =
+            SsccKeyMap::with_capacity_and_hasher(drained.len() * 2, BuildHasherDefault::default());
+        let mut bfs_queue: VecDeque<(i64, usize)> = VecDeque::with_capacity(drained.len() * 2);
+
+        for &(tag, ptr) in &drained {
+            if visited.contains_key(&(tag, ptr)) {
+                continue;
+            }
+            let rc = unsafe { current_strong_ref_count(tag, ptr) };
+            if rc > 0 && unsafe { is_cycle_capable_node(tag, ptr as i64) } {
+                visited.insert((tag, ptr), rc);
+                bfs_queue.push_back((tag, ptr));
+            }
+        }
+
+        while let Some((utag, uptr)) = bfs_queue.pop_front() {
+            unsafe {
+                for_each_strong_cycle_edge(utag, uptr, |wtag, wptr| {
+                    let key = (wtag, wptr);
+                    let entry = visited.entry(key).or_insert_with(|| {
+                        bfs_queue.push_back(key);
+                        current_strong_ref_count(wtag, wptr)
+                    });
+                    *entry -= 1;
+                });
+            }
+        }
+
+        if visited.is_empty() {
+            break;
+        }
+
+        // Phase 2: Scan & Rescue Black — any node with trial_rc > 0 is externally anchored.
+        let mut live_set: SsccKeySet = SsccKeySet::default();
+        let mut rescue_queue: VecDeque<(i64, usize)> = VecDeque::new();
+        for (&node, &trial_rc) in &visited {
+            debug_assert!(
+                trial_rc >= 0,
+                "SSCC trial_rc underflow for node={:?} trial_rc={}",
+                node,
+                trial_rc
+            );
+            if trial_rc > 0 && live_set.insert(node) {
+                rescue_queue.push_back(node);
+            }
+        }
+
+        while let Some((utag, uptr)) = rescue_queue.pop_front() {
+            unsafe {
+                for_each_strong_cycle_edge(utag, uptr, |wtag, wptr| {
+                    let key = (wtag, wptr);
+                    if visited.contains_key(&key) && live_set.insert(key) {
+                        rescue_queue.push_back(key);
+                    }
+                });
+            }
+        }
+
+        // Phase 2b: Iterative Tarjan SCC survivor classification (Guardrail C).
+        if !live_set.is_empty() {
+            let effective_compress = SSCC_STATE
+                .with(|s| s.borrow().effective_compress_scc(runtime_sscc_compress_scc()));
+            let cls = classify_live_sccs(
+                &drained,
+                &live_set,
+                |k| SSCC_STATE.with(|s| s.borrow().s_old.contains(k)),
+                |node, visit| unsafe {
+                    for_each_strong_cycle_edge(node.0, node.1, |wt, wp| visit((wt, wp)));
+                },
+                effective_compress,
+                is_major,
+            );
+
+            let peak = SSCC_STATE.with(|s| {
+                let mut st = s.borrow_mut();
+                for &w in &cls.promote_to_old {
+                    st.promote_to_old(w);
+                    unsafe {
+                        set_node_gc_buffered(w.0, w.1 as i64, true);
+                        set_node_in_old(w.0, w.1 as i64, true);
+                    }
+                }
+                for &w in &cls.remove_from_old {
+                    let _ = st.s_old.remove(w);
+                    unsafe {
+                        set_node_gc_buffered(w.0, w.1 as i64, false);
+                        set_node_in_old(w.0, w.1 as i64, false);
+                    }
+                }
+                st.s_old_peak as u64
+            });
+            counter_max(&SSCC_S_OLD_PEAK, peak);
+
+            if effective_compress {
+                for &w in &cls.mark_compressed {
+                    unsafe {
+                        set_node_in_compressed_scc(w.0, w.1 as i64, true);
+                    }
+                }
+                for &w in &cls.clear_compressed {
+                    unsafe {
+                        set_node_in_compressed_scc(w.0, w.1 as i64, false);
+                    }
+                }
+            }
+
+            if runtime_sscc_diag_cycles() {
+                SSCC_DIAG.with(|d| {
+                    let mut reg = d.borrow_mut();
+                    for &w in &cls.acyclic_discard {
+                        reg.remove_witness(w);
+                    }
+                    for &w in &cls.compressed_discard {
+                        reg.remove_witness(w);
+                    }
+                    for &w in &cls.remove_from_old {
+                        reg.remove_witness(w);
+                    }
+                });
+            }
+        }
+
+        // Phase 3: Collect White — unreachable closed garbage cycle(s).
+        let mut white_nodes: Vec<(i64, usize)> = Vec::new();
+        let mut white_set: SsccKeySet = SsccKeySet::default();
+        for &node in visited.keys() {
+            if !live_set.contains(&node) {
+                white_set.insert(node);
+                white_nodes.push(node);
+            }
+        }
+
+        if white_nodes.is_empty() {
+            break;
+        }
+
+        // Minor-scan safety (T6): unlink white nodes from `S_OLD` and clear header bits before freeing.
+        SSCC_STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            for &w in &white_nodes {
+                let _ = st.remove_any(w);
+                unsafe {
+                    set_node_gc_buffered(w.0, w.1 as i64, false);
+                    set_node_in_old(w.0, w.1 as i64, false);
+                }
+            }
+        });
+
+        if runtime_sscc_diag_cycles() {
+            let diag_lines = SSCC_DIAG
+                .with(|d| d.borrow_mut().drain_white_cycle_diagnostics(&white_nodes));
+            for line in diag_lines {
+                eprintln!("{}", line);
+            }
+        }
+
+        // Step 3a: Invalidate all WeakControlBlocks targeting white TAG_OBJECTs first.
+        for &(tag, ptr) in &white_nodes {
+            if tag == TAG_OBJECT {
+                unsafe {
+                    invalidate_weak_target(ptr as i64);
+                }
+            }
+        }
+
+        // Step 3b: Zero intra-cycle slots and collect external ARC releases.
+        let mut external_releases: Vec<(i64, i64)> = Vec::new();
+        for &(tag, ptr) in &white_nodes {
+            unsafe {
+                unlink_white_node_slots(tag, ptr, &white_set, &mut external_releases);
+            }
+        }
+
+        // Step 3c: Free raw memory shells of all white nodes.
+        for &(tag, ptr) in &white_nodes {
+            unsafe {
+                dealloc_white_node_shell(tag, ptr);
+            }
+        }
+
+        total_collected += white_nodes.len() as i64;
+
+        // Step 3d: Release outgoing references to black / acyclic external allocations.
+        for (ext_tag, ext_ptr) in external_releases {
+            talqor_arc_release(ext_tag, ext_ptr);
+        }
+    }
+
+    if total_collected > 0 {
+        counter_add(&GC_CYCLES_RECLAIMED, total_collected as u64);
+    }
+    if let Some(start) = gc_start {
+        let elapsed_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        counter_add(&GC_TIME_NS, elapsed_ns);
+        counter_max(&GC_MAX_PAUSE_NS, elapsed_ns);
+    }
+
+    total_collected
+}
+
 #[no_mangle]
 pub extern "C" fn talqor_gc_collect() -> i64 {
+    // R5: Dispatch SSCC before checking `PURPLE_COUNT` (always 0 under SSCC).
+    if runtime_cycle_collector_mode() == CYCLE_COLLECTOR_SSCC {
+        return run_sscc_collect(true);
+    }
     let already_in_gc = IN_GC.try_with(Cell::get).unwrap_or(true);
     let initial_count = PURPLE_COUNT.try_with(Cell::get).unwrap_or(0);
     if already_in_gc || initial_count == 0 {
@@ -5833,7 +6973,8 @@ pub extern "C" fn talqor_gc_collect() -> i64 {
         }
 
         // Phase 1: Mark Gray — build visited cycle-capable subgraph and trial reference counts.
-        let mut visited: HashMap<(i64, usize), i64> = HashMap::with_capacity(drained.len() * 2);
+        let mut visited: SsccKeyMap<i64> =
+            SsccKeyMap::with_capacity_and_hasher(drained.len() * 2, BuildHasherDefault::default());
         let mut bfs_queue: VecDeque<(i64, usize)> = VecDeque::with_capacity(drained.len() * 2);
 
         for &(tag, ptr) in &drained {
@@ -5866,7 +7007,7 @@ pub extern "C" fn talqor_gc_collect() -> i64 {
         total_visited = total_visited.saturating_add(visited.len());
 
         // Phase 2: Scan & Rescue Black — any node with trial_rc > 0 is externally anchored.
-        let mut live_set: HashSet<(i64, usize)> = HashSet::new();
+        let mut live_set: SsccKeySet = SsccKeySet::default();
         let mut rescue_queue: VecDeque<(i64, usize)> = VecDeque::new();
         for (&node, &trial_rc) in &visited {
             debug_assert!(
@@ -5893,7 +7034,7 @@ pub extern "C" fn talqor_gc_collect() -> i64 {
 
         // Phase 3: Collect White — unreachable closed garbage cycle(s).
         let mut white_nodes: Vec<(i64, usize)> = Vec::new();
-        let mut white_set: HashSet<(i64, usize)> = HashSet::new();
+        let mut white_set: SsccKeySet = SsccKeySet::default();
         for &node in visited.keys() {
             if !live_set.contains(&node) {
                 white_set.insert(node);
@@ -5943,6 +7084,7 @@ pub extern "C" fn talqor_gc_collect() -> i64 {
     if let Some(start) = gc_start {
         let elapsed_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         counter_add(&GC_TIME_NS, elapsed_ns);
+        counter_max(&GC_MAX_PAUSE_NS, elapsed_ns);
     }
     if runtime_cycle_collector_mode() == CYCLE_COLLECTOR_BR_ADAPTIVE {
         let live = LIVE_CYCLE_CAPABLE_OBJECTS.try_with(Cell::get).unwrap_or(0);
@@ -6124,17 +7266,30 @@ fn run_under_release_depth_guard(f: impl FnOnce()) {
         let _guard = ReleaseDepthGuard;
         f();
     }
-    if depth_on_entry == 0
-        && PURPLE_COUNT.try_with(Cell::get).unwrap_or(0) >= effective_gc_purple_threshold()
-        && !IN_GC.try_with(Cell::get).unwrap_or(true)
-    {
-        let _ = talqor_gc_collect();
+    if depth_on_entry == 0 && !IN_GC.try_with(Cell::get).unwrap_or(true) {
+        if runtime_cycle_collector_mode() == CYCLE_COLLECTOR_SSCC {
+            let live = LIVE_CYCLE_CAPABLE_OBJECTS.try_with(Cell::get).unwrap_or(0);
+            let (needs_major, needs_minor) = SSCC_STATE
+                .try_with(|s| {
+                    let st = s.borrow();
+                    (st.needs_major(live), st.needs_minor(live))
+                })
+                .unwrap_or((false, false));
+            if needs_major {
+                let _ = run_sscc_collect(true);
+            } else if needs_minor {
+                let _ = run_sscc_collect(false);
+            }
+        } else if PURPLE_COUNT.try_with(Cell::get).unwrap_or(0) >= effective_gc_purple_threshold() {
+            let _ = talqor_gc_collect();
+        }
     }
 }
 
 #[cold]
 #[inline(never)]
 unsafe fn buffer_object_purple_or_mark_acyclic(ptr: i64) {
+    debug_assert_ne!(runtime_cycle_collector_mode(), CYCLE_COLLECTOR_SSCC);
     if !is_cycle_capable_node(TAG_OBJECT, ptr) {
         (*(ptr as *mut TalqorObjectHeader)).vtable_ptr |= HDR_VTABLE_FLAG_ACYCLIC;
         return;
@@ -6147,7 +7302,8 @@ unsafe fn buffer_object_purple_or_mark_acyclic(ptr: i64) {
 #[inline(never)]
 unsafe fn destroy_released_object(ptr: i64) {
     run_under_release_depth_guard(|| {
-        unbuffer_purple_on_drop(TAG_OBJECT, ptr);
+        let was_compressed = is_node_in_compressed_scc(TAG_OBJECT, ptr);
+        unbuffer_gc_root_on_drop(TAG_OBJECT, ptr);
         invalidate_weak_target(ptr);
         note_arc_deallocation();
         let meta_ptr = header_meta_ptr((*(ptr as *const TalqorObjectHeader)).vtable_ptr);
@@ -6164,7 +7320,7 @@ unsafe fn destroy_released_object(ptr: i64) {
                 if v != 0 {
                     let t = *tags.add(i);
                     if is_arc_tag(t) {
-                        talqor_arc_release(t, v);
+                        sscc_release_old_from_container(was_compressed, t, v);
                     }
                 }
             }
@@ -6181,11 +7337,11 @@ unsafe fn destroy_released_object(ptr: i64) {
                         if v != 0 && i + 1 < num_slots {
                             let rt_tag = *vals.add(i + 1);
                             if is_arc_tag(rt_tag) {
-                                talqor_arc_release(rt_tag, v);
+                                sscc_release_old_from_container(was_compressed, rt_tag, v);
                             }
                         }
                     } else if v != 0 && is_arc_tag(st) {
-                        talqor_arc_release(st, v);
+                        sscc_release_old_from_container(was_compressed, st, v);
                     }
                 }
             }
@@ -6198,6 +7354,7 @@ unsafe fn destroy_released_object(ptr: i64) {
 #[cold]
 #[inline(never)]
 unsafe fn buffer_list_purple(ptr: i64) {
+    debug_assert_ne!(runtime_cycle_collector_mode(), CYCLE_COLLECTOR_SSCC);
     (*(ptr as *mut TalqorList)).set_gc_buffered(true);
     insert_purple_root_and_maybe_collect((TAG_LIST, ptr as usize));
 }
@@ -6206,7 +7363,8 @@ unsafe fn buffer_list_purple(ptr: i64) {
 #[inline(never)]
 unsafe fn destroy_released_list(ptr: i64) {
     run_under_release_depth_guard(|| {
-        unbuffer_purple_on_drop(TAG_LIST, ptr);
+        let was_compressed = is_node_in_compressed_scc(TAG_LIST, ptr);
+        unbuffer_gc_root_on_drop(TAG_LIST, ptr);
         unregister_live_list(ptr);
         note_arc_deallocation();
         let list_ptr = ptr as *mut TalqorList;
@@ -6218,14 +7376,14 @@ unsafe fn destroy_released_list(ptr: i64) {
                 let element = *(*list_ptr).data_ptr.add(i);
                 let element_tag = *list_tags_ptr(&*list_ptr).add(i) as i64;
                 if element != 0 && is_arc_tag(element_tag) {
-                    talqor_arc_release(element_tag, element);
+                    sscc_release_old_from_container(was_compressed, element_tag, element);
                 }
             }
         } else if is_arc_tag(elem_tag) {
             for i in 0..len {
                 let element = *(*list_ptr).data_ptr.add(i);
                 if element != 0 {
-                    talqor_arc_release(elem_tag, element);
+                    sscc_release_old_from_container(was_compressed, elem_tag, element);
                 }
             }
         }
@@ -6266,6 +7424,7 @@ unsafe fn destroy_released_weak(ptr: i64) {
 #[cold]
 #[inline(never)]
 fn release_other_arc_tag(tag: i64, ptr: i64) {
+    let is_sscc = runtime_cycle_collector_mode() == CYCLE_COLLECTOR_SSCC;
     match tag {
         TAG_TUPLE => {
             let (rc_after, already_buffered) = unsafe {
@@ -6280,10 +7439,10 @@ fn release_other_arc_tag(tag: i64, ptr: i64) {
                     return;
                 }
                 tup.ref_count -= 1;
-                (tup.ref_count, tup.gc_buffered)
+                (tup.ref_count, (tup.gc_flags & GC_FLAG_BUFFERED) != 0)
             };
             if rc_after > 0 {
-                if !already_buffered {
+                if !is_sscc && !already_buffered {
                     unsafe {
                         maybe_buffer_purple_candidate(TAG_TUPLE, ptr);
                     }
@@ -6291,14 +7450,17 @@ fn release_other_arc_tag(tag: i64, ptr: i64) {
                 return;
             }
             run_under_release_depth_guard(|| {
+                let was_compressed = unsafe { is_node_in_compressed_scc(TAG_TUPLE, ptr) };
                 unsafe {
-                    unbuffer_purple_on_drop(TAG_TUPLE, ptr);
+                    unbuffer_gc_root_on_drop(TAG_TUPLE, ptr);
                 }
                 note_arc_deallocation();
                 dec_live_cycle_capable();
                 let tup = unsafe { Box::from_raw(ptr as *mut TalqorTuple) };
                 for (&element_tag, &element) in tup.tags.iter().zip(&tup.data) {
-                    talqor_arc_release(element_tag, element);
+                    unsafe {
+                        sscc_release_old_from_container(was_compressed, element_tag, element);
+                    }
                 }
                 drop(tup);
             });
@@ -6316,10 +7478,10 @@ fn release_other_arc_tag(tag: i64, ptr: i64) {
                     return;
                 }
                 dict.ref_count -= 1;
-                (dict.ref_count, dict.gc_buffered)
+                (dict.ref_count, (dict.gc_flags & GC_FLAG_BUFFERED) != 0)
             };
             if rc_after > 0 {
-                if !already_buffered {
+                if !is_sscc && !already_buffered {
                     unsafe {
                         maybe_buffer_purple_candidate(TAG_DICT, ptr);
                     }
@@ -6327,14 +7489,17 @@ fn release_other_arc_tag(tag: i64, ptr: i64) {
                 return;
             }
             run_under_release_depth_guard(|| {
+                let was_compressed = unsafe { is_node_in_compressed_scc(TAG_DICT, ptr) };
                 unsafe {
-                    unbuffer_purple_on_drop(TAG_DICT, ptr);
+                    unbuffer_gc_root_on_drop(TAG_DICT, ptr);
                 }
                 note_arc_deallocation();
                 dec_live_cycle_capable();
                 let dict = unsafe { Box::from_raw(ptr as *mut TalqorDict) };
                 for (&value_tag, &value) in dict.value_tags.iter().zip(&dict.value_data) {
-                    talqor_arc_release(value_tag, value);
+                    unsafe {
+                        sscc_release_old_from_container(was_compressed, value_tag, value);
+                    }
                 }
                 drop(dict);
             });
@@ -6374,10 +7539,13 @@ fn release_other_arc_tag(tag: i64, ptr: i64) {
                     return;
                 }
                 c.ref_count -= 1;
-                (c.ref_count, c.gc_buffered || c.captures.is_empty())
+                (
+                    c.ref_count,
+                    (c.gc_flags & GC_FLAG_BUFFERED) != 0 || c.captures.is_empty(),
+                )
             };
             if rc_after > 0 {
-                if !skip_purple {
+                if !is_sscc && !skip_purple {
                     unsafe {
                         maybe_buffer_purple_candidate(TAG_CLOSURE, ptr);
                     }
@@ -6385,14 +7553,17 @@ fn release_other_arc_tag(tag: i64, ptr: i64) {
                 return;
             }
             run_under_release_depth_guard(|| {
+                let was_compressed = unsafe { is_node_in_compressed_scc(TAG_CLOSURE, ptr) };
                 unsafe {
-                    unbuffer_purple_on_drop(TAG_CLOSURE, ptr);
+                    unbuffer_gc_root_on_drop(TAG_CLOSURE, ptr);
                 }
                 note_arc_deallocation();
                 dec_live_cycle_capable();
                 let closure = unsafe { Box::from_raw(ptr as *mut TalqorClosure) };
                 for (&capture_tag, &capture) in closure.capture_tags.iter().zip(&closure.captures) {
-                    talqor_arc_release(capture_tag, capture);
+                    unsafe {
+                        sscc_release_old_from_container(was_compressed, capture_tag, capture);
+                    }
                 }
                 drop(closure);
             });
@@ -6410,10 +7581,13 @@ fn release_other_arc_tag(tag: i64, ptr: i64) {
                     return;
                 }
                 iter.ref_count -= 1;
-                (iter.ref_count, iter.gc_buffered || iter.list_ptr == 0)
+                (
+                    iter.ref_count,
+                    (iter.gc_flags & GC_FLAG_BUFFERED) != 0 || iter.list_ptr == 0,
+                )
             };
             if rc_after > 0 {
-                if !skip_purple {
+                if !is_sscc && !skip_purple {
                     unsafe {
                         maybe_buffer_purple_candidate(TAG_ITERATOR, ptr);
                     }
@@ -6421,20 +7595,23 @@ fn release_other_arc_tag(tag: i64, ptr: i64) {
                 return;
             }
             run_under_release_depth_guard(|| {
+                let was_compressed = unsafe { is_node_in_compressed_scc(TAG_ITERATOR, ptr) };
                 unsafe {
-                    unbuffer_purple_on_drop(TAG_ITERATOR, ptr);
+                    unbuffer_gc_root_on_drop(TAG_ITERATOR, ptr);
                 }
                 note_arc_deallocation();
                 dec_live_cycle_capable();
                 let iter = unsafe { Box::from_raw(ptr as *mut TalqorIterator) };
                 if iter.list_ptr != 0 {
-                    talqor_arc_release(TAG_LIST, iter.list_ptr);
+                    unsafe {
+                        sscc_release_old_from_container(was_compressed, TAG_LIST, iter.list_ptr);
+                    }
                 }
                 drop(iter);
             });
         }
         TAG_TASK => {
-            let rc_after = unsafe {
+            let (rc_after, already_buffered) = unsafe {
                 let task = &mut *(ptr as *mut TalqorTask);
                 debug_assert!(
                     task.ref_count > 0,
@@ -6446,36 +7623,57 @@ fn release_other_arc_tag(tag: i64, ptr: i64) {
                     return;
                 }
                 task.ref_count -= 1;
-                task.ref_count
+                (task.ref_count, (task.gc_flags & GC_FLAG_BUFFERED) != 0)
             };
-            if rc_after <= 0 {
-                run_under_release_depth_guard(|| {
-                    note_arc_deallocation();
-                    let mut task = unsafe { Box::from_raw(ptr as *mut TalqorTask) };
-                    talqor_arc_release(task.result_tag, task.result_val);
-                    talqor_arc_release(task.error_tag, task.error_val);
+            if rc_after > 0 {
+                if !is_sscc && !already_buffered {
+                    unsafe {
+                        maybe_buffer_purple_candidate(TAG_TASK, ptr);
+                    }
+                }
+                return;
+            }
+            run_under_release_depth_guard(|| {
+                let was_compressed = unsafe { is_node_in_compressed_scc(TAG_TASK, ptr) };
+                unsafe {
+                    unbuffer_gc_root_on_drop(TAG_TASK, ptr);
+                }
+                note_arc_deallocation();
+                dec_live_cycle_capable();
+                let mut task = unsafe { Box::from_raw(ptr as *mut TalqorTask) };
+                unsafe {
+                    sscc_release_old_from_container(
+                        was_compressed,
+                        task.result_tag,
+                        task.result_val,
+                    );
+                    sscc_release_old_from_container(
+                        was_compressed,
+                        task.error_tag,
+                        task.error_val,
+                    );
                     for (&slot_tag, &slot_value) in
                         task.local_ptr_tags.iter().zip(&task.local_ptr_values)
                     {
-                        talqor_arc_release(slot_tag, slot_value);
+                        sscc_release_old_from_container(was_compressed, slot_tag, slot_value);
                     }
                     if task.awaiting != 0 {
                         let child = task.awaiting;
                         task.awaiting = 0;
-                        talqor_arc_release(TAG_TASK, child);
+                        sscc_release_old_from_container(was_compressed, TAG_TASK, child);
                     }
-                    if task.io_state != 0 {
-                        unsafe {
-                            drop(Box::from_raw(
-                                task.io_state
-                                    as *mut std::sync::Arc<std::sync::Mutex<TalqorIoReadLineState>>,
-                            ));
-                        }
-                        task.io_state = 0;
+                }
+                if task.io_state != 0 {
+                    unsafe {
+                        drop(Box::from_raw(
+                            task.io_state
+                                as *mut std::sync::Arc<std::sync::Mutex<TalqorIoReadLineState>>,
+                        ));
                     }
-                    drop(task);
-                });
-            }
+                    task.io_state = 0;
+                }
+                drop(task);
+            });
         }
         TAG_PYOBJECT => {
             #[cfg(feature = "python")]
@@ -6527,7 +7725,9 @@ pub extern "C" fn talqor_arc_release(tag: i64, ptr: i64) {
                 (header.ref_count, header.vtable_ptr)
             };
             if rc_after > 0 {
-                if (vtable_ptr & HDR_VTABLE_FAST_DEC_MASK) != 0 {
+                if runtime_cycle_collector_mode() == CYCLE_COLLECTOR_SSCC
+                    || (vtable_ptr & HDR_VTABLE_FAST_DEC_MASK) != 0
+                {
                     return;
                 }
                 unsafe {
@@ -6557,7 +7757,7 @@ pub extern "C" fn talqor_arc_release(tag: i64, ptr: i64) {
                 (list.ref_count, skip)
             };
             if rc_after > 0 {
-                if skip_purple {
+                if runtime_cycle_collector_mode() == CYCLE_COLLECTOR_SSCC || skip_purple {
                     return;
                 }
                 unsafe {
@@ -7544,6 +8744,17 @@ pub struct TalqorTask {
     pub local_ptr_values: Vec<i64>,
     pub timer_deadline_ms: i64, // 0 = no timer
     pub io_state: i64,          // task-kind-specific host state, or 0
+    pub gc_flags: u8,
+}
+
+impl Drop for TalqorTask {
+    fn drop(&mut self) {
+        let was_buf = (self.gc_flags & GC_FLAG_BUFFERED) != 0;
+        self.gc_flags &= !(GC_FLAG_BUFFERED | GC_FLAG_IN_OLD);
+        if was_buf {
+            remove_gc_root_key_on_drop((TAG_TASK, self as *mut TalqorTask as usize));
+        }
+    }
 }
 
 impl TalqorTask {
@@ -7647,6 +8858,7 @@ fn talqor_task_object(
     timer_deadline_ms: i64,
     io_state: i64,
 ) -> TalqorTask {
+    inc_live_cycle_capable();
     TalqorTask {
         ref_count: 1,
         kind,
@@ -7668,6 +8880,7 @@ fn talqor_task_object(
         local_ptr_values: Vec::new(),
         timer_deadline_ms,
         io_state,
+        gc_flags: 0,
     }
 }
 
@@ -7879,17 +9092,27 @@ pub extern "C" fn talqor_task_set_local_ptr(task_ptr: i64, slot: i64, tag: i64, 
     if task_ptr == 0 || slot < 0 {
         return;
     }
-    let task = unsafe { &mut *(task_ptr as *mut TalqorTask) };
     let index = slot as usize;
-    if index >= task.local_ptr_values.len() {
+    // T2: Check bounds and retain before taking `&mut TalqorTask` (avoids self-store aliasing).
+    let in_bounds = unsafe { index < (*(task_ptr as *const TalqorTask)).local_ptr_values.len() };
+    if !in_bounds {
         return;
     }
     talqor_arc_retain(tag, value);
-    let old_tag = task.local_ptr_tags[index];
-    let old_val = task.local_ptr_values[index];
-    task.local_ptr_tags[index] = tag;
-    task.local_ptr_values[index] = value;
-    talqor_arc_release(old_tag, old_val);
+    let (was_compressed, old_tag, old_val) = {
+        let task = unsafe { &mut *(task_ptr as *mut TalqorTask) };
+        let was_compressed = (task.gc_flags & GC_FLAG_IN_COMPRESSED_SCC) != 0;
+        let old_tag = task.local_ptr_tags[index];
+        let old_val = task.local_ptr_values[index];
+        task.local_ptr_tags[index] = tag;
+        task.local_ptr_values[index] = value;
+        (was_compressed, old_tag, old_val)
+    };
+    if old_val != 0 && is_arc_tag(old_tag) {
+        unsafe {
+            sscc_release_old_from_container(was_compressed, old_tag, old_val);
+        }
+    }
 }
 
 /// Borrow a pointer spill slot. The task frame remains its owner.
@@ -7907,19 +9130,24 @@ pub extern "C" fn talqor_task_get_local_ptr(task_ptr: i64, slot: i64) -> i64 {
 
 /// Set the child task that this task is awaiting. Transfers one ref to
 /// the `awaiting` slot — the caller should not release its own reference
-/// to `child`. Any prior `awaiting` child is released.
+/// to `child`. Any prior `awaiting` child is released (including self-overwrite).
 #[no_mangle]
 pub extern "C" fn talqor_task_set_awaiting(task_ptr: i64, child: i64) {
     if task_ptr == 0 {
         return;
     }
-    let task = unsafe { &mut *(task_ptr as *mut TalqorTask) };
-    if task.awaiting != 0 && task.awaiting != child {
+    let (was_compressed, prev) = {
+        let task = unsafe { &mut *(task_ptr as *mut TalqorTask) };
+        let was_compressed = (task.gc_flags & GC_FLAG_IN_COMPRESSED_SCC) != 0;
         let prev = task.awaiting;
-        task.awaiting = 0;
-        talqor_arc_release(TAG_TASK, prev);
+        task.awaiting = child;
+        (was_compressed, prev)
+    };
+    if prev != 0 {
+        unsafe {
+            sscc_release_old_from_container(was_compressed, TAG_TASK, prev);
+        }
     }
-    task.awaiting = child;
 }
 
 /// Read the current awaiting child task pointer (or 0 if none). Used by
@@ -7940,18 +9168,41 @@ pub extern "C" fn talqor_task_propagate_error(task_ptr: i64) {
     if task_ptr == 0 {
         return;
     }
-    let task = unsafe { &mut *(task_ptr as *mut TalqorTask) };
-    let child_ptr = task.awaiting;
-    if child_ptr != 0 {
-        let child = unsafe { &*(child_ptr as *const TalqorTask) };
-        talqor_arc_retain(child.error_tag, child.error_val);
-        talqor_arc_release(task.error_tag, task.error_val);
-        task.error_tag = child.error_tag;
-        task.error_val = child.error_val;
-        task.awaiting = 0;
-        talqor_arc_release(TAG_TASK, child_ptr);
+    // T1: Read `child_ptr` and child error payload before taking `&mut TalqorTask`
+    // so self-awaiting tasks (`child_ptr == task_ptr`) never create overlapping `&mut`/`&`.
+    let child_ptr = unsafe { (*(task_ptr as *const TalqorTask)).awaiting };
+    if child_ptr == 0 {
+        unsafe {
+            (*(task_ptr as *mut TalqorTask)).status = TASK_ERROR;
+        }
+        return;
     }
-    task.status = TASK_ERROR;
+    let (new_err_tag, new_err_val) = unsafe {
+        let child = &*(child_ptr as *const TalqorTask);
+        (child.error_tag, child.error_val)
+    };
+    talqor_arc_retain(new_err_tag, new_err_val);
+    let (was_compressed, old_err_tag, old_err_val) = {
+        let task = unsafe { &mut *(task_ptr as *mut TalqorTask) };
+        let was_compressed = (task.gc_flags & GC_FLAG_IN_COMPRESSED_SCC) != 0;
+        let old_err_tag = task.error_tag;
+        let old_err_val = task.error_val;
+        task.error_tag = new_err_tag;
+        task.error_val = new_err_val;
+        task.awaiting = 0;
+        task.status = TASK_ERROR;
+        (was_compressed, old_err_tag, old_err_val)
+    };
+    unsafe {
+        if old_err_val != 0 && is_arc_tag(old_err_tag) {
+            sscc_release_old_from_container(was_compressed, old_err_tag, old_err_val);
+        }
+        sscc_release_old_from_container(was_compressed, TAG_TASK, child_ptr);
+    }
+    // R7: `propagate_error` writes `error_val` directly without a compiled store barrier.
+    if new_err_val != 0 && is_cycle_capable_elem_tag(new_err_tag) {
+        talqor_sscc_record_witness(TAG_TASK, task_ptr);
+    }
 }
 
 /// Called by compiled resume code right after a `suspend` to read the
@@ -7965,42 +9216,77 @@ pub extern "C" fn talqor_task_await_result(task_ptr: i64, out_i64: i64) -> i64 {
     if task_ptr == 0 {
         return TASK_ERROR;
     }
-    let task = unsafe { &mut *(task_ptr as *mut TalqorTask) };
-    if task.awaiting == 0 {
+    // R3: Do not hold `&mut TalqorTask` across `talqor_task_poll(child_ptr)` (may trigger GC).
+    let child_ptr = unsafe { (*(task_ptr as *const TalqorTask)).awaiting };
+    if child_ptr == 0 {
         return TASK_ERROR;
     }
-    // Drive the child forward.
-    let child_status = talqor_task_poll(task.awaiting);
+    let child_status = talqor_task_poll(child_ptr);
     if child_status == TASK_PENDING {
         talqor_task_note_await_pending();
         TASK_PENDING
     } else if child_status == TASK_READY {
         counter_inc(&READY_AWAIT_FAST_PATH_HITS);
         talqor_task_note_await_ready();
-        let child = unsafe { &*(task.awaiting as *const TalqorTask) };
-        let val = child.result_val;
-        talqor_arc_retain(child.result_tag, val);
-        if out_i64 != 0 {
+        // T1: Read `prev` and child result before taking `&mut TalqorTask` (safe if `prev == task_ptr`).
+        let prev = unsafe { (*(task_ptr as *const TalqorTask)).awaiting };
+        if prev != 0 {
+            let (res_tag, val) = unsafe {
+                let child = &*(prev as *const TalqorTask);
+                (child.result_tag, child.result_val)
+            };
+            talqor_arc_retain(res_tag, val);
+            if out_i64 != 0 {
+                unsafe {
+                    *(out_i64 as *mut i64) = val;
+                }
+            }
+            let was_compressed = {
+                let task = unsafe { &mut *(task_ptr as *mut TalqorTask) };
+                let was_compressed = (task.gc_flags & GC_FLAG_IN_COMPRESSED_SCC) != 0;
+                task.awaiting = 0;
+                was_compressed
+            };
             unsafe {
-                *(out_i64 as *mut i64) = val;
+                sscc_release_old_from_container(was_compressed, TAG_TASK, prev);
             }
         }
-        let prev = task.awaiting;
-        task.awaiting = 0;
-        talqor_arc_release(TAG_TASK, prev);
         TASK_READY
     } else {
         talqor_task_note_await_error();
-        // Propagate error payload up and mark self-task errored.
-        let child = unsafe { &*(task.awaiting as *const TalqorTask) };
-        talqor_arc_retain(child.error_tag, child.error_val);
-        talqor_arc_release(task.error_tag, task.error_val);
-        task.error_tag = child.error_tag;
-        task.error_val = child.error_val;
-        task.status = TASK_ERROR;
-        let prev = task.awaiting;
-        task.awaiting = 0;
-        talqor_arc_release(TAG_TASK, prev);
+        // T1: Read `prev` and child error before taking `&mut TalqorTask` (safe if `prev == task_ptr`).
+        let prev = unsafe { (*(task_ptr as *const TalqorTask)).awaiting };
+        if prev == 0 {
+            unsafe {
+                (*(task_ptr as *mut TalqorTask)).status = TASK_ERROR;
+            }
+            return TASK_ERROR;
+        }
+        let (new_err_tag, new_err_val) = unsafe {
+            let child = &*(prev as *const TalqorTask);
+            (child.error_tag, child.error_val)
+        };
+        talqor_arc_retain(new_err_tag, new_err_val);
+        let (was_compressed, old_err_tag, old_err_val) = {
+            let task = unsafe { &mut *(task_ptr as *mut TalqorTask) };
+            let was_compressed = (task.gc_flags & GC_FLAG_IN_COMPRESSED_SCC) != 0;
+            let old_err_tag = task.error_tag;
+            let old_err_val = task.error_val;
+            task.error_tag = new_err_tag;
+            task.error_val = new_err_val;
+            task.status = TASK_ERROR;
+            task.awaiting = 0;
+            (was_compressed, old_err_tag, old_err_val)
+        };
+        unsafe {
+            if old_err_val != 0 && is_arc_tag(old_err_tag) {
+                sscc_release_old_from_container(was_compressed, old_err_tag, old_err_val);
+            }
+            sscc_release_old_from_container(was_compressed, TAG_TASK, prev);
+        }
+        if new_err_val != 0 && is_cycle_capable_elem_tag(new_err_tag) {
+            talqor_sscc_record_witness(TAG_TASK, task_ptr);
+        }
         TASK_ERROR
     }
 }
@@ -8012,12 +9298,23 @@ pub extern "C" fn talqor_task_set_result_i64(task_ptr: i64, tag: i64, value: i64
     if task_ptr == 0 {
         return;
     }
-    let task = unsafe { &mut *(task_ptr as *mut TalqorTask) };
+    // T2: Retain before taking `&mut TalqorTask` (avoids aliasing when `value == task_ptr`).
     talqor_arc_retain(tag, value);
-    talqor_arc_release(task.result_tag, task.result_val);
-    task.result_tag = tag;
-    task.result_val = value;
-    task.status = TASK_READY;
+    let (was_compressed, old_tag, old_val) = {
+        let task = unsafe { &mut *(task_ptr as *mut TalqorTask) };
+        let was_compressed = (task.gc_flags & GC_FLAG_IN_COMPRESSED_SCC) != 0;
+        let old_tag = task.result_tag;
+        let old_val = task.result_val;
+        task.result_tag = tag;
+        task.result_val = value;
+        task.status = TASK_READY;
+        (was_compressed, old_tag, old_val)
+    };
+    if old_val != 0 && is_arc_tag(old_tag) {
+        unsafe {
+            sscc_release_old_from_container(was_compressed, old_tag, old_val);
+        }
+    }
 }
 
 #[no_mangle]
@@ -8025,11 +9322,21 @@ pub extern "C" fn talqor_task_set_result_f64(task_ptr: i64, value: f64) {
     if task_ptr == 0 {
         return;
     }
-    let task = unsafe { &mut *(task_ptr as *mut TalqorTask) };
-    talqor_arc_release(task.result_tag, task.result_val);
-    task.result_tag = TAG_FLOAT;
-    task.result_val = value.to_bits() as i64;
-    task.status = TASK_READY;
+    let (was_compressed, old_tag, old_val) = {
+        let task = unsafe { &mut *(task_ptr as *mut TalqorTask) };
+        let was_compressed = (task.gc_flags & GC_FLAG_IN_COMPRESSED_SCC) != 0;
+        let old_tag = task.result_tag;
+        let old_val = task.result_val;
+        task.result_tag = TAG_FLOAT;
+        task.result_val = value.to_bits() as i64;
+        task.status = TASK_READY;
+        (was_compressed, old_tag, old_val)
+    };
+    if old_val != 0 && is_arc_tag(old_tag) {
+        unsafe {
+            sscc_release_old_from_container(was_compressed, old_tag, old_val);
+        }
+    }
 }
 
 /// Read back a task's i64-packed result. For f64 results the caller
@@ -8070,32 +9377,64 @@ pub extern "C" fn talqor_task_cancel(task_ptr: i64) -> i64 {
     if task_ptr == 0 {
         return TASK_ERROR;
     }
-    let task = unsafe { &mut *(task_ptr as *mut TalqorTask) };
-    if task.status != TASK_PENDING {
-        return task.status;
+    // R3: Mark `TASK_ERROR` and detach all owned slots before dropping `&mut TalqorTask`
+    // so recursive cancellation on task cycles terminates immediately and never aliases.
+    let (was_compressed, child, local_tags, local_vals, res_tag, res_val, err_tag, err_val) = {
+        let task = unsafe { &mut *(task_ptr as *mut TalqorTask) };
+        if task.status != TASK_PENDING {
+            return task.status;
+        }
+        counter_inc(&TASK_CANCELLATIONS);
+        task.status = TASK_ERROR;
+        let was_compressed = (task.gc_flags & GC_FLAG_IN_COMPRESSED_SCC) != 0;
+        let child = task.awaiting;
+        task.awaiting = 0;
+        let local_tags = std::mem::take(&mut task.local_ptr_tags);
+        let local_vals = std::mem::take(&mut task.local_ptr_values);
+        let res_tag = task.result_tag;
+        let res_val = task.result_val;
+        task.result_tag = TAG_NONE;
+        task.result_val = 0;
+        let err_tag = task.error_tag;
+        let err_val = task.error_val;
+        task.error_tag = TAG_NONE;
+        task.error_val = 0;
+        (
+            was_compressed,
+            child,
+            local_tags,
+            local_vals,
+            res_tag,
+            res_val,
+            err_tag,
+            err_val,
+        )
+    };
+    if child != 0 {
+        if child != task_ptr {
+            talqor_task_cancel(child);
+        }
+        unsafe {
+            sscc_release_old_from_container(was_compressed, TAG_TASK, child);
+        }
     }
-    counter_inc(&TASK_CANCELLATIONS);
-
-    let child = task.awaiting;
-    task.awaiting = 0;
-    if child != 0 && child != task_ptr {
-        talqor_task_cancel(child);
-        talqor_arc_release(TAG_TASK, child);
+    for (&tag, &value) in local_tags.iter().zip(&local_vals) {
+        if value != 0 && is_arc_tag(tag) {
+            unsafe {
+                sscc_release_old_from_container(was_compressed, tag, value);
+            }
+        }
     }
-    for index in 0..task.local_ptr_values.len() {
-        let tag = task.local_ptr_tags[index];
-        let value = task.local_ptr_values[index];
-        task.local_ptr_tags[index] = TAG_NONE;
-        task.local_ptr_values[index] = 0;
-        talqor_arc_release(tag, value);
+    if res_val != 0 && is_arc_tag(res_tag) {
+        unsafe {
+            sscc_release_old_from_container(was_compressed, res_tag, res_val);
+        }
     }
-    talqor_arc_release(task.result_tag, task.result_val);
-    task.result_tag = TAG_NONE;
-    task.result_val = 0;
-    talqor_arc_release(task.error_tag, task.error_val);
-    task.error_tag = TAG_NONE;
-    task.error_val = 0;
-    task.status = TASK_ERROR;
+    if err_val != 0 && is_arc_tag(err_tag) {
+        unsafe {
+            sscc_release_old_from_container(was_compressed, err_tag, err_val);
+        }
+    }
     TASK_ERROR
 }
 
@@ -11225,9 +12564,15 @@ mod tests {
         // Buffer `iter2` while still externally anchored (`rc: 3 -> 2`): cycle must be rescued black.
         talqor_arc_retain(TAG_ITERATOR, iter2);
         talqor_arc_release(TAG_ITERATOR, iter2);
-        assert!(unsafe { (*(iter2 as *const TalqorIterator)).gc_buffered });
+        assert_ne!(
+            unsafe { (*(iter2 as *const TalqorIterator)).gc_flags & GC_FLAG_BUFFERED },
+            0
+        );
         assert_eq!(talqor_gc_collect(), 0);
-        assert!(!unsafe { (*(iter2 as *const TalqorIterator)).gc_buffered });
+        assert_eq!(
+            unsafe { (*(iter2 as *const TalqorIterator)).gc_flags & GC_FLAG_BUFFERED },
+            0
+        );
 
         assert_eq!(talqor_iter_has_next(iter2), 1);
         let yielded = talqor_iter_next_data(iter2);
@@ -11288,13 +12633,16 @@ mod tests {
 
     struct TestRuntimeConfigGuard {
         prev: (i64, i64, i64),
+        prev_sscc: (bool, bool),
     }
 
     impl TestRuntimeConfigGuard {
         fn set(cc: i64, alloc: i64, compact: i64) -> Self {
             let prev = runtime_get_config();
+            let prev_sscc = runtime_get_sscc_config();
             talqor_rt_configure(cc, alloc, compact);
-            Self { prev }
+            talqor_rt_configure_sscc(0, 0);
+            Self { prev, prev_sscc }
         }
     }
 
@@ -11302,6 +12650,7 @@ mod tests {
         fn drop(&mut self) {
             let _ = talqor_gc_collect();
             talqor_rt_configure(self.prev.0, self.prev.1, self.prev.2);
+            talqor_rt_configure_sscc(i64::from(self.prev_sscc.0), i64::from(self.prev_sscc.1));
         }
     }
 
@@ -11516,17 +12865,18 @@ mod tests {
         );
         assert_eq!(fixed_snap.purple_enqueued, 10_000);
 
-        // 2. 3A SSCC delegates safely to br-fixed (no cyclic leak!) + counter hooks + JSON schema.
+        // 2. 3C SSCC uses pure-acyclic decref (0 purple) + store-side witnesses + 3C JSON counters.
         talqor_rt_configure(CYCLE_COLLECTOR_SSCC, ALLOCATOR_SLAB, COMPACT_LIST_ON);
+        talqor_rt_configure_sscc(0, 0);
         runtime_counters_reset();
         runtime_counters_set_enabled(true);
 
         let self_node = talqor_obj_alloc_meta(node_meta_ptr);
         talqor_intrinsic_obj_store_ptr(self_node, 24, TAG_OBJECT, self_node, 1, 1);
+        talqor_sscc_record_witness(TAG_OBJECT, self_node);
         talqor_arc_release(TAG_OBJECT, self_node);
-        assert_eq!(talqor_gc_collect(), 1, "3A sscc must safely delegate to br-fixed");
+        assert_eq!(talqor_gc_collect(), 1, "3C sscc must collect witnessed self-cycle");
 
-        talqor_sscc_record_witness(TAG_OBJECT, 0x1000);
         talqor_rt_record_sscc_compile_stats(11, 2, 3, 4, 5);
 
         let json_str = runtime_counters_json();
@@ -11536,8 +12886,12 @@ mod tests {
         assert_eq!(parsed["gc_collects"], 1);
         assert_eq!(parsed["gc_cycles_reclaimed"], 1);
         assert!(parsed["gc_time_ns"].is_u64());
-        assert_eq!(parsed["purple_enqueued"], 1);
+        assert!(parsed["gc_max_pause_ns"].is_u64());
+        assert_eq!(parsed["purple_enqueued"], 0);
         assert_eq!(parsed["sscc_witnesses_inserted"], 1);
+        assert_eq!(parsed["sscc_minor_collects"], 0);
+        assert_eq!(parsed["sscc_major_collects"], 1);
+        assert_eq!(parsed["sscc_dyn_barriers_executed"], 1);
         assert_eq!(parsed["sscc_barriers_emitted"], 11);
         assert_eq!(parsed["sscc_barriers_eliminated_diffscc"], 2);
         assert_eq!(parsed["sscc_barriers_eliminated_fresh"], 3);
@@ -11748,6 +13102,246 @@ mod tests {
         let snap = runtime_counters_snapshot();
         runtime_counters_set_enabled(false);
         assert_eq!(snap.allocation_count, snap.arc_deallocations, "{snap:?}");
+    }
+
+    #[test]
+    fn sscc_runtime_closure_covers_base_compressed_figure8_weak_task_any_and_inline_mut() {
+        let _lock = runtime_counter_test_lock();
+        let _cfg = TestRuntimeConfigGuard::set(
+            CYCLE_COLLECTOR_SSCC,
+            ALLOCATOR_SLAB,
+            COMPACT_LIST_ON,
+        );
+        runtime_counters_reset();
+        runtime_counters_set_enabled(true);
+
+        // 1. Bit-4 (`HDR_VTABLE_FLAG_ACYCLIC`) is suppressed under SSCC, and decref never buffers purple.
+        let acyc_meta: [i64; 5] = [711, 1, META_NO_ARC_SLOTS, 0, TAG_INT];
+        let acyc_obj = talqor_obj_alloc_meta(acyc_meta.as_ptr() as i64);
+        unsafe {
+            assert_eq!(
+                (*(acyc_obj as *const TalqorObjectHeader)).vtable_ptr & HDR_VTABLE_FLAG_ACYCLIC,
+                0,
+                "SSCC must not set bit-4 ACYCLIC alias on fresh objects"
+            );
+        }
+        talqor_arc_retain(TAG_OBJECT, acyc_obj);
+        talqor_arc_release(TAG_OBJECT, acyc_obj);
+        assert_eq!(PURPLE_COUNT.with(Cell::get), 0);
+        talqor_arc_release(TAG_OBJECT, acyc_obj);
+
+        // Leaf tags and non-list pointers are safely ignored by `talqor_sscc_record_witness`.
+        talqor_sscc_record_witness(TAG_STRING, 0x1000);
+        talqor_sscc_record_witness(TAG_LIST, 0x1000);
+
+        // 2. Figure-8 split under opt-in `--sscc-compress-scc` + weak target invalidation:
+        //    {a, b} <-> {c, d} compressed to 1 S_OLD rep -> sever bridge via `release_and_guard_compressed`
+        //    -> detached {c, d} cycle still reclaims with 0 leaks!
+        talqor_rt_configure_sscc(1, 0);
+        let pair_meta: [i64; 6] = [712, 2, META_MAY_CYCLE, 0, TAG_OBJECT, TAG_OBJECT];
+        let pair_meta_ptr = pair_meta.as_ptr() as i64;
+        let a = talqor_obj_alloc_meta(pair_meta_ptr);
+        let b = talqor_obj_alloc_meta(pair_meta_ptr);
+        let c = talqor_obj_alloc_meta(pair_meta_ptr);
+        let d = talqor_obj_alloc_meta(pair_meta_ptr);
+        let weak_d = talqor_weak_downgrade(d);
+
+        // Wire {a <-> b} and {c <-> d} and bridges a -> c, d -> a.
+        talqor_intrinsic_obj_store_ptr(a, 24, TAG_OBJECT, b, ARC_STORE_FLAG_RETAIN_NEW, 1);
+        talqor_sscc_record_witness(TAG_OBJECT, a);
+        talqor_intrinsic_obj_store_ptr(b, 24, TAG_OBJECT, a, ARC_STORE_FLAG_RETAIN_NEW, 1);
+        talqor_sscc_record_witness(TAG_OBJECT, b);
+        talqor_intrinsic_obj_store_ptr(c, 24, TAG_OBJECT, d, ARC_STORE_FLAG_RETAIN_NEW, 1);
+        talqor_sscc_record_witness(TAG_OBJECT, c);
+        talqor_intrinsic_obj_store_ptr(d, 24, TAG_OBJECT, c, ARC_STORE_FLAG_RETAIN_NEW, 1);
+        talqor_sscc_record_witness(TAG_OBJECT, d);
+        talqor_intrinsic_obj_store_ptr(a, 32, TAG_OBJECT, c, ARC_STORE_FLAG_RETAIN_NEW, 1);
+        talqor_intrinsic_obj_store_ptr(d, 32, TAG_OBJECT, a, ARC_STORE_FLAG_RETAIN_NEW, 1);
+        talqor_arc_release(TAG_OBJECT, b);
+        talqor_arc_release(TAG_OBJECT, c);
+        talqor_arc_release(TAG_OBJECT, d);
+
+        // Live GC compresses {a, b, c, d} to 1 S_OLD witness and sets `IN_COMPRESSED_SCC = 1`.
+        assert_eq!(talqor_gc_collect(), 0);
+        assert_eq!(SSCC_STATE.with(|s| s.borrow().s_old.len()), 1);
+        unsafe {
+            assert!(is_node_in_compressed_scc(TAG_OBJECT, a));
+            assert!(is_node_in_compressed_scc(TAG_OBJECT, c));
+        }
+
+        // Sever both bridges using `talqor_intrinsic_obj_store_ptr` (which runs compressed-SCC guard!).
+        talqor_intrinsic_obj_store_ptr(a, 32, TAG_OBJECT, 0, ARC_STORE_FLAG_RETAIN_NEW, 1);
+        talqor_intrinsic_obj_store_ptr(d, 32, TAG_OBJECT, 0, ARC_STORE_FLAG_RETAIN_NEW, 1);
+        // Detached {c, d} must now reclaim (2 nodes) and invalidate `weak_d`!
+        assert_eq!(talqor_gc_collect(), 2);
+        assert_eq!(talqor_weak_load(weak_d), 0);
+        talqor_arc_release(TAG_WEAK, weak_d);
+
+        // Exercise `enter_inline_mut` / `exit_inline_mut` suppression + whole-object `u32::MAX` sentinel.
+        talqor_sscc_enter_inline_mut(a, 0, u32::MAX as i64);
+        assert_eq!(SSCC_STATE.with(|s| s.borrow().compress_suppress_depth), 1);
+        assert_eq!(talqor_gc_collect(), 0);
+        talqor_sscc_exit_inline_mut();
+        assert_eq!(SSCC_STATE.with(|s| s.borrow().compress_suppress_depth), 0);
+
+        talqor_arc_release(TAG_OBJECT, a);
+        assert_eq!(talqor_gc_collect(), 2);
+
+        // 3. `talqor_intrinsic_obj_store_any` + `ARC_STORE_FLAG_NON_HEAP_BASE` + `TAG_TASK` cycle.
+        talqor_rt_configure_sscc(0, 1);
+        let any_meta: [i64; 6] = [
+            713,
+            2,
+            META_MAY_CYCLE,
+            0,
+            SLOT_TAG_DYNAMIC_PAYLOAD,
+            SLOT_TAG_DYNAMIC_TAG,
+        ];
+        let any_obj = talqor_obj_alloc_meta(any_meta.as_ptr() as i64);
+        let owner = "AnyBox";
+        let field = "v";
+        let file = "sscc_test.tq";
+        let site_desc = TalqorWitnessSiteDesc {
+            owner_type_ptr: owner.as_ptr(),
+            owner_type_len: owner.len(),
+            field_or_op_ptr: field.as_ptr(),
+            field_or_op_len: field.len(),
+            file_ptr: file.as_ptr(),
+            file_len: file.len(),
+            line: 7,
+            col: 3,
+            suggest_weak: 0,
+            _pad: [0; 7],
+        };
+        talqor_sscc_register_witness_sites(&site_desc as *const TalqorWitnessSiteDesc as i64, 1);
+        talqor_intrinsic_obj_store_any(any_obj, 24, any_obj, TAG_OBJECT, ARC_STORE_FLAG_RETAIN_NEW, 1);
+        talqor_sscc_record_witness_site(TAG_OBJECT, any_obj, 0);
+        talqor_arc_release(TAG_OBJECT, any_obj);
+        assert_eq!(talqor_gc_collect(), 1);
+        talqor_sscc_register_witness_sites(0, 0);
+
+        // Headerless stack-struct store with `ARC_STORE_FLAG_NON_HEAP_BASE` (never reads +16 header).
+        let mut stack_slot: [i64; 2] = [0, TAG_NONE];
+        let s_stack = string_ptr("stack-any");
+        talqor_intrinsic_obj_store_any(
+            stack_slot.as_mut_ptr() as i64,
+            0,
+            s_stack,
+            TAG_STRING,
+            ARC_STORE_FLAG_NON_HEAP_BASE,
+            0,
+        );
+        talqor_intrinsic_obj_store_any(
+            stack_slot.as_mut_ptr() as i64,
+            0,
+            0,
+            TAG_NONE,
+            ARC_STORE_FLAG_NON_HEAP_BASE,
+            0,
+        );
+
+        // `TAG_TASK` self-awaiting cycle + self-overwrite ref balance.
+        let t1 = talqor_task_new_with_ptrs(dummy_resume as *const () as i64, 0, 0, 1);
+        talqor_arc_retain(TAG_TASK, t1);
+        talqor_task_set_awaiting(t1, t1);
+        // Self-overwrite transfers another ref and must release the previous awaiting ref (no leak!).
+        talqor_arc_retain(TAG_TASK, t1);
+        talqor_task_set_awaiting(t1, t1);
+        talqor_sscc_record_witness(TAG_TASK, t1);
+        talqor_arc_release(TAG_TASK, t1);
+        assert_eq!(talqor_gc_collect(), 1);
+
+        let snap = runtime_counters_snapshot();
+        runtime_counters_set_enabled(false);
+        assert_eq!(snap.purple_enqueued, 0, "{snap:?}");
+        assert!(snap.sscc_s_old_peak >= 1, "{snap:?}");
+        assert_eq!(snap.allocation_count, snap.arc_deallocations, "{snap:?}");
+
+        // B4: `resolve_env_overrides` permits safe switches/downgrades and blocks unsound `0 -> 1` upgrades.
+        assert_eq!(
+            resolve_env_overrides(
+                CYCLE_COLLECTOR_BR_FIXED,
+                ALLOCATOR_SLAB,
+                COMPACT_LIST_ON,
+                false,
+                false,
+                Some("br-adaptive"),
+                Some("system"),
+                Some("0"),
+                Some("1"),
+                Some("1"),
+            ),
+            (
+                CYCLE_COLLECTOR_BR_ADAPTIVE,
+                ALLOCATOR_SYSTEM,
+                COMPACT_LIST_OFF,
+                false,
+                false,
+            )
+        );
+        assert_eq!(
+            resolve_env_overrides(
+                CYCLE_COLLECTOR_BR_FIXED,
+                ALLOCATOR_SLAB,
+                COMPACT_LIST_ON,
+                false,
+                false,
+                Some("sscc"),
+                None,
+                None,
+                Some("1"),
+                None,
+            ),
+            (
+                CYCLE_COLLECTOR_BR_FIXED,
+                ALLOCATOR_SLAB,
+                COMPACT_LIST_ON,
+                false,
+                false,
+            )
+        );
+        assert_eq!(
+            resolve_env_overrides(
+                CYCLE_COLLECTOR_SSCC,
+                ALLOCATOR_SLAB,
+                COMPACT_LIST_ON,
+                false,
+                false,
+                Some("br-fixed"),
+                None,
+                None,
+                Some("1"),
+                Some("1"),
+            ),
+            (
+                CYCLE_COLLECTOR_SSCC,
+                ALLOCATOR_SLAB,
+                COMPACT_LIST_ON,
+                false,
+                false,
+            )
+        );
+        assert_eq!(
+            resolve_env_overrides(
+                CYCLE_COLLECTOR_SSCC,
+                ALLOCATOR_SLAB,
+                COMPACT_LIST_ON,
+                true,
+                true,
+                None,
+                None,
+                None,
+                Some("0"),
+                Some("0"),
+            ),
+            (
+                CYCLE_COLLECTOR_SSCC,
+                ALLOCATOR_SLAB,
+                COMPACT_LIST_ON,
+                false,
+                false,
+            )
+        );
     }
 
     #[cfg(feature = "python")]

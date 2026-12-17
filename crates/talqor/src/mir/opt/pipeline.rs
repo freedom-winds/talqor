@@ -409,40 +409,19 @@ fn build_pipeline(level: OptLevel) -> Vec<Box<dyn MirPass>> {
     }
 }
 
-/// Keep the persistent typed IRs on the production O2 path even while native
-/// code generation is migrated operation-by-operation.  This turns their
-/// structural and proof verifiers into a hard compiler gate instead of
-/// allowing the new representations to drift as test-only scaffolding.
+/// Verify the full Milestone 3C `LowModule` preparation pipeline (MidMIR lowering,
+/// LowMIR lowering, stack-slot promotion, explicit exit ARC cleanup, `inline_struct_barriers`,
+/// SSCC witness analysis, and `LowVerifier`) on `O1`/`O2` and record cumulative SSCC stats.
 fn verify_persistent_ir(module: &MirModule, ctx: &mut PassContext) -> Result<(), String> {
-    crate::mir::low::verify_type_layouts(&module.type_layouts)
-        .map_err(|error| format!("LowMIR type layout verification: {error}"))?;
-    let sccs = super::type_scc::compute_type_sccs(&module.type_layouts);
     let call_abis = ctx.call_abis().clone();
     let call_abis_opt = (!call_abis.is_empty()).then_some(&call_abis);
-    let emit_proofs = ctx.enable_sscc_elision;
-    for function in &module.functions {
-        let mid = crate::mir::mid::MidFunction::from_mir(function)
-            .map_err(|error| format!("MidMIR lowering '{}': {}", function.name, error))?;
-        mid.verify()
-            .map_err(|error| format!("MidMIR verification '{}': {}", function.name, error))?;
-        let mut low = crate::mir::low::LowFunction::from_mid_with_abis(
-            &mid,
-            &module.type_layouts,
-            call_abis_opt,
-        )
-        .map_err(|error| format!("LowMIR lowering '{}': {}", function.name, error))?;
-        let stats = super::acyclic_witness::analyze_and_attach_witnesses(
-            &mut low,
-            &mid,
-            &sccs,
-            call_abis_opt,
-            emit_proofs,
-        )
-        .map_err(|error| format!("LowMIR witness analysis '{}': {}", function.name, error))?;
-        ctx.record_sscc_compile_stats(stats);
-        // `from_mid_with_abis` already verified `low`, and `attach_verified_proofs`
-        // re-verifies whenever new proofs are appended (`#81` #9).
-    }
+    let options = crate::mir::low::LowPrepareOptions {
+        emit_sscc_proofs: ctx.enable_sscc_elision,
+        collect_all_witness_sites: false,
+        attach_bce_proofs: false,
+    };
+    let low_mod = crate::mir::low::prepare_low_module(module, call_abis_opt, None, options)?;
+    ctx.record_sscc_compile_stats(low_mod.sscc_compile_stats);
     Ok(())
 }
 

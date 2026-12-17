@@ -59,7 +59,8 @@ impl MirPass for MidOptPass {
         let mut summaries = analyze_module_summaries(module);
         // `MidOptPass` runs after `MidArcOptPass` T1 (`#140`); mark any callee with a
         // promoted `Move`/`MoveUnique` parameter as potentially releasing on exit since
-        // `analyze_module_summaries` inspects `MirFunction` without `ctx.call_abis()`.
+        // `analyze_module_summaries` inspects `MirFunction` without `ctx.call_abis()`,
+        // then propagate transitively across direct callers (`#148` §3).
         for (name, abi) in ctx.call_abis() {
             if abi
                 .param_ownership
@@ -71,6 +72,7 @@ impl MirPass for MidOptPass {
                 }
             }
         }
+        propagate_transitive_releases(module, &mut summaries);
         let mut mid_functions = Vec::with_capacity(module.functions.len());
         let mut moved_locals = Vec::with_capacity(module.functions.len());
         let mut lowered_indices = Vec::new();
@@ -795,20 +797,51 @@ pub(crate) fn is_trapping_or_may_raise(rvalue: &MidRValue) -> bool {
     }
 }
 
+fn propagate_transitive_releases(
+    module: &MirModule,
+    summaries: &mut BTreeMap<String, CallSummary>,
+) {
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for func in &module.functions {
+            if summaries.get(&func.name).is_some_and(|s| s.effects.releases) {
+                continue;
+            }
+            let calls_releasing = func.blocks.iter().any(|block| {
+                block.stmts.iter().any(|MirStmt::Assign(_, rv)| {
+                    matches!(
+                        rv,
+                        MirRValue::Call { func: callee, .. }
+                            if summaries.get(callee).is_some_and(|s| s.effects.releases)
+                    )
+                })
+            });
+            if calls_releasing {
+                if let Some(summary) = summaries.get_mut(&func.name) {
+                    summary.effects.releases = true;
+                    changed = true;
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn is_release_or_gc(
     rvalue: &MidRValue,
     summaries: &BTreeMap<String, CallSummary>,
 ) -> bool {
     match rvalue {
         MidRValue::Call { func, .. } => summaries.get(func).is_none_or(|s| {
-            s.effects.writes || s.effects.releases || s.effects.retains || s.effects.may_raise
+            s.effects.writes
+                || s.effects.allocates
+                || s.effects.releases
+                || s.effects.retains
+                || s.effects.may_raise
         }),
         MidRValue::ClosureCall { .. } => true,
         MidRValue::RuntimeCall { func, .. } => match func.as_str() {
-            "talqor_intrinsic_mem_store_i64"
-            | "talqor_intrinsic_mem_store_f64"
-            | "talqor_intrinsic_typed_list_store_i64"
-            | "talqor_intrinsic_typed_list_store_f64" => false,
+            "talqor_intrinsic_mem_store_i64" | "talqor_intrinsic_mem_store_f64" => false,
             "talqor_arc_retain"
             | "talqor_arc_release"
             | "talqor_gc_collect"
@@ -818,6 +851,9 @@ pub(crate) fn is_release_or_gc(
             | "talqor_obj_store_weak"
             | "talqor_list_reserve"
             | "talqor_intrinsic_obj_store_ptr"
+            | "talqor_intrinsic_obj_store_any"
+            | "talqor_intrinsic_typed_list_store_i64"
+            | "talqor_intrinsic_typed_list_store_f64"
             | "talqor_intrinsic_typed_list_store_ptr"
             | "talqor_list_set"
             | "talqor_list_set_f64"
@@ -830,7 +866,10 @@ pub(crate) fn is_release_or_gc(
             | "talqor_closure_set_env_tag" => true,
             other => matches!(
                 classify_runtime_call(other),
-                RuntimeEffect::RetainRelease | RuntimeEffect::Impure | RuntimeEffect::MayRaise
+                RuntimeEffect::AllocOnly
+                    | RuntimeEffect::RetainRelease
+                    | RuntimeEffect::Impure
+                    | RuntimeEffect::MayRaise
             ),
         },
         _ => false,
@@ -867,6 +906,7 @@ pub(crate) fn is_length_mutator(
             "talqor_intrinsic_mem_store_i64"
             | "talqor_intrinsic_mem_store_f64"
             | "talqor_intrinsic_obj_store_ptr"
+            | "talqor_intrinsic_obj_store_any"
             | "talqor_intrinsic_typed_list_store_i64"
             | "talqor_intrinsic_typed_list_store_f64"
             | "talqor_intrinsic_typed_list_store_ptr"
@@ -919,7 +959,11 @@ pub(crate) fn clobbered_regions(
         },
         MidRValue::Call { func: callee, .. } => {
             if summaries.get(callee).is_some_and(|s| {
-                !s.effects.writes && !s.effects.releases && !s.effects.retains && !s.effects.may_raise
+                !s.effects.writes
+                    && !s.effects.allocates
+                    && !s.effects.releases
+                    && !s.effects.retains
+                    && !s.effects.may_raise
             }) {
                 ClobberSet::None
             } else {
@@ -931,6 +975,7 @@ pub(crate) fn clobbered_regions(
             func: name, args, ..
         } => match name.as_str() {
             "talqor_arc_retain" => ClobberSet::None,
+            "talqor_intrinsic_obj_store_any" => ClobberSet::AllHeap,
             "talqor_intrinsic_mem_store_i64"
             | "talqor_intrinsic_mem_store_f64"
             | "talqor_intrinsic_obj_store_ptr" => {
@@ -1893,4 +1938,114 @@ pub(crate) fn append_hoisted_instruction(
     inst: MidInstruction,
 ) {
     func.blocks[preheader as usize].instructions.push(inst);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mir::MirFuncSig;
+
+    fn empty_fn(name: &str, stmts: Vec<MirStmt>) -> MirFunction {
+        MirFunction {
+            name: name.to_string(),
+            sig: MirFuncSig {
+                params: vec![],
+                return_ty: TyKind::Void,
+            },
+            locals: vec![MirLocal {
+                id: 0,
+                name: "tmp".to_string(),
+                ty: TyKind::Void,
+            }],
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts,
+                terminator: Some(MirTerminator::ReturnVoid),
+            }],
+            is_closure_body: false,
+            is_async_resume: false,
+            moved_locals: HashSet::new(),
+        }
+    }
+
+    #[test]
+    fn sscc_alloc_gc_clobbers_and_transitive_move_releases() {
+        let leaf = empty_fn("leaf_move", vec![]);
+        let mid_caller = empty_fn(
+            "mid_caller",
+            vec![MirStmt::Assign(
+                0,
+                MirRValue::Call {
+                    func: "leaf_move".to_string(),
+                    args: vec![],
+                    ret_ty: TyKind::Void,
+                },
+            )],
+        );
+        let outer = empty_fn(
+            "outer_caller",
+            vec![MirStmt::Assign(
+                0,
+                MirRValue::Call {
+                    func: "mid_caller".to_string(),
+                    args: vec![],
+                    ret_ty: TyKind::Void,
+                },
+            )],
+        );
+        let pure_fn = empty_fn("pure_fn", vec![]);
+        let alloc_fn = empty_fn("alloc_fn", vec![]);
+        let mid_ir = MidFunction::from_mir(&pure_fn).expect("mid");
+        let module = MirModule {
+            functions: vec![leaf, mid_caller, outer, pure_fn, alloc_fn],
+            externs: vec![],
+            type_layouts: BTreeMap::new(),
+        };
+        let mut summaries = analyze_module_summaries(&module);
+        summaries.get_mut("leaf_move").unwrap().effects.releases = true;
+        summaries.get_mut("alloc_fn").unwrap().effects.allocates = true;
+        propagate_transitive_releases(&module, &mut summaries);
+
+        assert!(summaries["mid_caller"].effects.releases);
+        assert!(summaries["outer_caller"].effects.releases);
+        assert!(!summaries["pure_fn"].effects.releases);
+
+        let layouts = BTreeMap::new();
+        let alloc_call = MidRValue::Call {
+            func: "alloc_fn".to_string(),
+            args: vec![],
+            ret_ty: TyKind::Void,
+        };
+        assert!(is_release_or_gc(&alloc_call, &summaries));
+        assert!(matches!(
+            clobbered_regions(&alloc_call, &mid_ir, &layouts, &summaries),
+            ClobberSet::AllHeap
+        ));
+
+        let rt = |name: &str| MidRValue::RuntimeCall {
+            func: name.to_string(),
+            args: vec![],
+            arg_types: vec![],
+            ret_ty: TyKind::Void,
+        };
+        assert!(is_release_or_gc(
+            &rt("talqor_intrinsic_typed_list_store_i64"),
+            &summaries
+        ));
+        assert!(is_release_or_gc(
+            &rt("talqor_intrinsic_typed_list_store_f64"),
+            &summaries
+        ));
+        let obj_any = rt("talqor_intrinsic_obj_store_any");
+        assert!(is_release_or_gc(&obj_any, &summaries));
+        assert!(!is_length_mutator(&obj_any, &summaries));
+        assert!(matches!(
+            clobbered_regions(&obj_any, &mid_ir, &layouts, &summaries),
+            ClobberSet::AllHeap
+        ));
+        assert!(is_release_or_gc(
+            &rt("talqor_intrinsic_obj_alloc_fixed"),
+            &summaries
+        ));
+    }
 }

@@ -139,13 +139,18 @@ enum StoreValue {
     Operand {
         value: LowOperand,
         /// Optional explicit runtime tag operand for tagged setters whose value is
-        /// paired with a tag in the same call (`obj_store_ptr`, `typed_list_store_ptr`,
-        /// `list_set`, `tuple_set`, `typed_list_push_ptr`, `list_push`, `append`).
+        /// paired with a tag in the same call (`obj_store_ptr`, `obj_store_any`,
+        /// `typed_list_store_ptr`, `list_set`, `tuple_set`, `typed_list_push_ptr`,
+        /// `list_push`, `append`).
         dynamic_tag: Option<LowOperand>,
-        /// True for untagged payload setters (`obj_set`, `closure_set_env`, `dict_set`,
-        /// `list_push_reserved`, `task_set_result_i64`) whose raw `i64` payload must not
-        /// be classified as `LeafVal` unless statically null (`0` / `ZeroInit`).
+        /// True for untagged payload setters (`dict_set`, `list_push_reserved`,
+        /// `task_set_result_i64`) whose raw `i64` payload must not be classified as
+        /// `LeafVal` unless statically null (`0` / `ZeroInit`).
         untagged_i64_payload: bool,
+        /// True when `LowVerifier` accepts `LeafVal` solely from a compile-time leaf
+        /// `dynamic_tag` constant even if `value` is statically `TyKind::Any`
+        /// (`talqor_intrinsic_obj_store_any`, `#161`).
+        const_leaf_tag_overrides_any: bool,
     },
     /// Split tag-commit setter (`talqor_obj_set_tag` / `talqor_closure_set_env_tag`).
     TagCommit(LowOperand),
@@ -194,6 +199,22 @@ fn classify_store_site(
                         value: args[3].clone(),
                         dynamic_tag: Some(args[2].clone()),
                         untagged_i64_payload: false,
+                        const_leaf_tag_overrides_any: false,
+                    },
+                    is_fill_result: false,
+                })
+            }
+            "talqor_intrinsic_obj_store_any" if args.len() > 3 => {
+                if is_non_heap_receiver(args[0].ty) {
+                    return None;
+                }
+                Some(StoreSiteInfo {
+                    receiver: args[0].clone(),
+                    value: StoreValue::Operand {
+                        value: args[2].clone(),
+                        dynamic_tag: Some(args[3].clone()),
+                        untagged_i64_payload: false,
+                        const_leaf_tag_overrides_any: true,
                     },
                     is_fill_result: false,
                 })
@@ -204,6 +225,7 @@ fn classify_store_site(
                     value: args[3].clone(),
                     dynamic_tag: Some(args[2].clone()),
                     untagged_i64_payload: false,
+                    const_leaf_tag_overrides_any: false,
                 },
                 is_fill_result: false,
             }),
@@ -213,6 +235,7 @@ fn classify_store_site(
                     value: args[3].clone(),
                     dynamic_tag: None,
                     untagged_i64_payload: true,
+                    const_leaf_tag_overrides_any: false,
                 },
                 is_fill_result: false,
             }),
@@ -222,15 +245,16 @@ fn classify_store_site(
                     value: args[3].clone(),
                     dynamic_tag: Some(args[2].clone()),
                     untagged_i64_payload: false,
+                    const_leaf_tag_overrides_any: false,
                 },
                 is_fill_result: false,
             }),
+            // `#126` C1: split value halves `talqor_obj_set` / `talqor_closure_set_env` are
+            // omitted so only the committing `*_set_tag` fires the SSCC witness barrier.
             "talqor_typed_list_push_ptr"
             | "talqor_list_push"
             | "talqor_intrinsic_list_push_reserved"
             | "talqor_append"
-            | "talqor_obj_set"
-            | "talqor_closure_set_env"
                 if args.len() > 2 =>
             {
                 if is_non_heap_receiver(args[0].ty) {
@@ -250,6 +274,7 @@ fn classify_store_site(
                         value: args[2].clone(),
                         dynamic_tag: dynamic_tag.clone(),
                         untagged_i64_payload: dynamic_tag.is_none(),
+                        const_leaf_tag_overrides_any: false,
                     },
                     is_fill_result: false,
                 })
@@ -260,6 +285,7 @@ fn classify_store_site(
                     value: args[2].clone(),
                     dynamic_tag: None,
                     untagged_i64_payload: true,
+                    const_leaf_tag_overrides_any: false,
                 },
                 is_fill_result: false,
             }),
@@ -269,6 +295,7 @@ fn classify_store_site(
                     value: args[1].clone(),
                     dynamic_tag: None,
                     untagged_i64_payload: args[1].ty == LowType::I64,
+                    const_leaf_tag_overrides_any: false,
                 },
                 is_fill_result: false,
             }),
@@ -297,6 +324,7 @@ fn classify_store_site(
                         value: args[1].clone(),
                         dynamic_tag: Some(args[0].clone()),
                         untagged_i64_payload: false,
+                        const_leaf_tag_overrides_any: false,
                     },
                     is_fill_result: true,
                 })
@@ -310,6 +338,7 @@ fn classify_store_site(
                     value: args[1].clone(),
                     dynamic_tag: None,
                     untagged_i64_payload: true,
+                    const_leaf_tag_overrides_any: false,
                 },
                 is_fill_result: true,
             }),
@@ -325,6 +354,7 @@ fn classify_store_site(
                     value: value.clone(),
                     dynamic_tag: None,
                     untagged_i64_payload: value.ty == LowType::I64,
+                    const_leaf_tag_overrides_any: false,
                 },
                 is_fill_result: false,
             })
@@ -347,6 +377,7 @@ fn classify_store_site(
                     value: value.clone(),
                     dynamic_tag: None,
                     untagged_i64_payload: false,
+                    const_leaf_tag_overrides_any: false,
                 },
                 is_fill_result: false,
             })
@@ -387,45 +418,64 @@ fn classify_witness(
             value,
             dynamic_tag,
             untagged_i64_payload,
+            const_leaf_tag_overrides_any,
         } => {
             // 1. LeafVal (falsifies Theorem 2.1(3)).
+            let is_null = is_null_operand(low, value);
             let untagged_i64_blocked =
-                *untagged_i64_payload && value.ty == LowType::I64 && !is_null_operand(low, value);
+                *untagged_i64_payload && value.ty == LowType::I64 && !is_null;
+            let is_const_leaf_tag = dynamic_tag.as_ref().is_some_and(|tag_op| {
+                matches!(
+                    tag_op.kind,
+                    LowOperandKind::ConstInt(tag)
+                        if !is_cycle_capable_elem_tag(tag) && is_known_leaf_runtime_tag(tag)
+                )
+            });
             let tag_allows_leaf = !untagged_i64_blocked
                 && match dynamic_tag {
-                Some(tag_op) => {
-                    is_null_operand(low, value)
-                        || matches!(
-                            value.ty,
-                            LowType::I1
-                                | LowType::F64
-                                | LowType::Unit
-                                | LowType::Pointer(
-                                    LowPointerKind::String
-                                        | LowPointerKind::Vector
-                                        | LowPointerKind::Tensor
-                                        | LowPointerKind::Weak
-                                        | LowPointerKind::Exception
-                                )
-                        )
-                        || matches!(
-                            tag_op.kind,
-                            LowOperandKind::ConstInt(tag)
-                                if !is_cycle_capable_elem_tag(tag) && is_known_leaf_runtime_tag(tag)
-                        )
-                }
-                None => true,
-            };
-            if tag_allows_leaf && is_leaf_operand(low, sccs, value) {
+                    Some(_) => {
+                        is_null
+                            || matches!(
+                                value.ty,
+                                LowType::I1
+                                    | LowType::F64
+                                    | LowType::Unit
+                                    | LowType::Pointer(
+                                        LowPointerKind::String
+                                            | LowPointerKind::Vector
+                                            | LowPointerKind::Tensor
+                                            | LowPointerKind::Weak
+                                            | LowPointerKind::Exception
+                                    )
+                            )
+                            || is_const_leaf_tag
+                    }
+                    None => true,
+                };
+            if tag_allows_leaf
+                && (is_leaf_operand(low, sccs, value)
+                    || (*const_leaf_tag_overrides_any && is_const_leaf_tag))
+            {
                 return Some((AcyclicWitnessReason::LeafVal, value.clone()));
             }
+
+            // `LowType::I64` paired with an untagged setter or a non-leaf/dynamic runtime tag
+            // (e.g. `emit_copy_struct_at_offsets` loading `DynamicAny` / `ArcPtr` payloads into
+            // `TyKind::Int64`) is type-erased and may hold an arbitrary heap pointer.
+            let erased_i64_payload = value.ty == LowType::I64
+                && !is_null
+                && (*untagged_i64_payload || (dynamic_tag.is_some() && !is_const_leaf_tag));
 
             // 2. DiffScc (falsifies Theorem 2.1(1)).
             // Unconditionally reject `SCC_ID_UNIVERSAL` (`0`) on either side because
             // `v_top` collapses supertypes (`Any`, `Object`) and erased/unknown types
             // (which could dynamically hold a member of the same cyclic SCC, `#71` #1).
             let (rx_scc, rx_cyc) = operand_scc(low, sccs, &site.receiver);
-            let (val_scc, val_cyc) = operand_scc(low, sccs, value);
+            let (val_scc, val_cyc) = if erased_i64_payload {
+                (SCC_ID_UNIVERSAL, true)
+            } else {
+                operand_scc(low, sccs, value)
+            };
             if rx_scc != SCC_ID_UNIVERSAL
                 && val_scc != SCC_ID_UNIVERSAL
                 && !(rx_cyc && val_cyc && rx_scc == val_scc)
@@ -485,6 +535,7 @@ fn classify_witness(
                             rx,
                             &site.receiver,
                             value,
+                            erased_i64_payload,
                             Some((ab, ai)),
                             site_block,
                             site_index,
@@ -554,6 +605,7 @@ fn classify_witness(
                     rx,
                     &site.receiver,
                     value,
+                    erased_i64_payload,
                     rx_alloc,
                     site_block,
                     site_index,
@@ -975,6 +1027,8 @@ fn inst_may_escape_or_alias_or_retain(
         | LowOp::ListLoadUnchecked { .. }
         | LowOp::BufferLoadUnchecked { .. }
         | LowOp::BufferAlloc { .. }
+        | LowOp::StackSlotAddr { .. }
+        | LowOp::ReleaseStackSlot { .. }
         | LowOp::Text(TextOp::New { .. } | TextOp::Len { .. })
         | LowOp::Task(TaskOp::FrameLoad { .. })
         | LowOp::FunctionAddress(_)
@@ -1004,8 +1058,9 @@ fn inst_may_escape_or_alias_or_retain(
             operand_in_aliases(value, aliases)
                 || (!allow_write_in_place && operand_in_aliases(frame, aliases))
         }
-        LowOp::StringFrom { value } => operand_in_aliases(value, aliases),
-        LowOp::StringConcat { left, right } | LowOp::Power { left, right } => {
+        LowOp::ArcRelease { value, .. } => operand_in_aliases(value, aliases),
+        LowOp::StringFrom { value, .. } => operand_in_aliases(value, aliases),
+        LowOp::StringConcat { left, right } | LowOp::Power { left, right, .. } => {
             operand_in_aliases(left, aliases) || operand_in_aliases(right, aliases)
         }
         LowOp::Call { callee, args, abi } => {
@@ -1027,7 +1082,7 @@ fn inst_may_escape_or_alias_or_retain(
                     return true;
                 }
                 // `i64`-erased intrinsic receiver slots matching `#43` §1 & `#44`:
-                // exempt `args[0]` only (never `args[3]` `new_ptr`!).
+                // exempt `args[0]` only (never `args[3]` `new_ptr` or `args[2]` `new_val`!).
                 let is_readonly_recv_intrinsic = matches!(
                     name.as_str(),
                     "talqor_intrinsic_mem_load_i64"
@@ -1040,6 +1095,7 @@ fn inst_may_escape_or_alias_or_retain(
                 let is_write_recv_intrinsic = matches!(
                     name.as_str(),
                     "talqor_intrinsic_obj_store_ptr"
+                        | "talqor_intrinsic_obj_store_any"
                         | "talqor_intrinsic_typed_list_store_ptr"
                         | "talqor_intrinsic_mem_store_i64"
                         | "talqor_intrinsic_mem_store_f64"
@@ -1238,6 +1294,9 @@ fn concrete_types_disjoint(
 }
 
 fn inst_may_consume_aliases(instruction: &LowInstruction, aliases: &HashSet<LowValueId>) -> bool {
+    if let LowOp::ArcRelease { value, .. } = &instruction.op {
+        return operand_in_aliases(value, aliases);
+    }
     let LowOp::Call { callee, args, abi } = &instruction.op else {
         return false;
     };
@@ -1260,6 +1319,16 @@ fn inst_may_consume_aliases(instruction: &LowInstruction, aliases: &HashSet<LowV
                     Some(LowOperandKind::ConstInt(f)) if (*f & 1) != 0
                 );
                 if moves && args.get(3).is_some_and(|a| operand_in_aliases(a, aliases)) {
+                    return true;
+                }
+            }
+            "talqor_intrinsic_obj_store_any" => {
+                // ABI: `(base, off, new_val, new_tag, store_flags, check_null)`; fail closed.
+                let moves = !matches!(
+                    args.get(4).map(|a| &a.kind),
+                    Some(LowOperandKind::ConstInt(f)) if (*f & 1) != 0
+                );
+                if moves && args.get(2).is_some_and(|a| operand_in_aliases(a, aliases)) {
                     return true;
                 }
             }
@@ -1389,6 +1458,7 @@ fn find_may_not_alias(
     rx_id: LowValueId,
     receiver: &LowOperand,
     value: &LowOperand,
+    erased_i64_payload: bool,
     rx_alloc: Option<(BlockId, usize)>,
     site_block: BlockId,
     site_index: usize,
@@ -1406,7 +1476,7 @@ fn find_may_not_alias(
     {
         return Some(MayNotAliasReason::NullOrDisjointTypes);
     }
-    if !is_open_scc_type(low, receiver) && !is_open_scc_type(low, value) {
+    if !erased_i64_payload && !is_open_scc_type(low, receiver) && !is_open_scc_type(low, value) {
         if let (Some(r_ty), Some(v_ty)) = (source_ty(low, receiver), source_ty(low, value)) {
             if concrete_types_disjoint(r_ty, v_ty, &low.type_layouts) {
                 return Some(MayNotAliasReason::NullOrDisjointTypes);
@@ -1741,5 +1811,153 @@ mod tests {
         assert_eq!(stats_off.emitted, 11);
         assert_eq!(stats_off.total(), 11);
         assert!(low_off.proofs.is_empty());
+    }
+
+    #[test]
+    fn handles_obj_store_any_erased_i64_and_skips_split_value_setters() {
+        let layouts = node_layouts();
+        let sccs = compute_type_sccs(&layouts);
+        let node_ty = TyKind::Class("Node".to_string());
+        let any_store = |recv: MirOperand, val: MirOperand, tag: MirOperand| {
+            MirStmt::Assign(
+                4,
+                MirRValue::RuntimeCall {
+                    func: "talqor_intrinsic_obj_store_any".to_string(),
+                    args: vec![
+                        recv,
+                        MirOperand::ConstInt(24),
+                        val,
+                        tag,
+                        MirOperand::ConstInt(1),
+                        MirOperand::ConstInt(0),
+                    ],
+                    arg_types: vec![TyKind::Int64; 6],
+                    ret_ty: TyKind::Void,
+                },
+            )
+        };
+        let func = MirFunction {
+            name: "any_stores".to_string(),
+            sig: MirFuncSig {
+                params: vec![node_ty.clone(), TyKind::Int64, TyKind::Int64, TyKind::Any],
+                return_ty: TyKind::Void,
+            },
+            locals: vec![
+                local(0, "node", node_ty.clone()),
+                local(1, "erased_val", TyKind::Int64),
+                local(2, "dyn_tag", TyKind::Int64),
+                local(3, "any_val", TyKind::Any),
+                local(4, "tmp", TyKind::Void),
+                local(5, "fresh_node", node_ty),
+                local(6, "erased_after", TyKind::Int64),
+            ],
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![
+                    // Skipped (`#126` C1): split value setters must not register witness sites.
+                    MirStmt::Assign(
+                        4,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_obj_set".to_string(),
+                            args: vec![
+                                MirOperand::Local(0),
+                                MirOperand::ConstInt(0),
+                                MirOperand::Local(1),
+                            ],
+                            arg_types: vec![TyKind::Int64; 3],
+                            ret_ty: TyKind::Void,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        4,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_closure_set_env".to_string(),
+                            args: vec![
+                                MirOperand::Local(0),
+                                MirOperand::ConstInt(0),
+                                MirOperand::Local(1),
+                            ],
+                            arg_types: vec![TyKind::Int64; 3],
+                            ret_ty: TyKind::Void,
+                        },
+                    ),
+                    // 1. LeafVal: const scalar leaf tag.
+                    any_store(
+                        MirOperand::Local(0),
+                        MirOperand::ConstInt(42),
+                        MirOperand::ConstInt(TAG_INT),
+                    ),
+                    // 2. LeafVal: const leaf tag overrides static `TyKind::Any` (`#161`).
+                    any_store(
+                        MirOperand::Local(0),
+                        MirOperand::Local(3),
+                        MirOperand::ConstInt(TAG_STRING),
+                    ),
+                    // 3. LeafVal: null payload regardless of dynamic tag.
+                    any_store(
+                        MirOperand::Local(0),
+                        MirOperand::ConstInt(0),
+                        MirOperand::Local(2),
+                    ),
+                    // 4. Emitted: erased `Int64` + dynamic tag (must NOT emit `DiffScc`).
+                    any_store(
+                        MirOperand::Local(0),
+                        MirOperand::Local(1),
+                        MirOperand::Local(2),
+                    ),
+                    // 5. Emitted: erased `Int64` + cycle-capable const tag.
+                    any_store(
+                        MirOperand::Local(0),
+                        MirOperand::Local(1),
+                        MirOperand::ConstInt(TAG_OBJECT),
+                    ),
+                    // 6. Emitted: erased `Int64` loaded after `fresh_node` (must NOT emit
+                    //    `NullOrDisjointTypes` against `Class("Node")`).
+                    MirStmt::Assign(
+                        5,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_intrinsic_obj_alloc_fixed".to_string(),
+                            args: vec![MirOperand::ConstInt(1), MirOperand::ConstInt(32)],
+                            arg_types: vec![TyKind::Int64; 2],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        6,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_intrinsic_mem_load_i64".to_string(),
+                            args: vec![
+                                MirOperand::Local(0),
+                                MirOperand::ConstInt(24),
+                                MirOperand::ConstInt(0),
+                            ],
+                            arg_types: vec![TyKind::Int64; 3],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ),
+                    any_store(
+                        MirOperand::Local(5),
+                        MirOperand::Local(6),
+                        MirOperand::Local(2),
+                    ),
+                ],
+                terminator: Some(MirTerminator::ReturnVoid),
+            }],
+            is_closure_body: false,
+            is_async_resume: false,
+            moved_locals: HashSet::new(),
+        };
+
+        let mid = MidFunction::from_mir(&func).expect("mid");
+        let mut low = LowFunction::from_mid_with_abis(&mid, &layouts, None).expect("low");
+        let stats = analyze_and_attach_witnesses(&mut low, &mid, &sccs, None, true)
+            .expect("any-store witnesses must pass LowVerifier");
+
+        assert_eq!(stats.eliminated_leaf, 3);
+        assert_eq!(stats.eliminated_diffscc, 0);
+        assert_eq!(stats.eliminated_fresh, 0);
+        assert_eq!(stats.eliminated_unique, 0);
+        assert_eq!(stats.emitted, 3);
+        assert_eq!(stats.total(), 6);
     }
 }

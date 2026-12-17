@@ -157,6 +157,8 @@ Options for build:
   --no-ownership-opt        Ablation: disable Layer 2 ownership/ARC transforms (Move ABI, forwarding, destructive take)
   --no-layer2               Ablation: disable all Layer 2 optimizations (--no-mid-opt + --no-ownership-opt)
   --no-sscc-elision         Ablation: disable compile-time SSCC witness elision (emit all dynamic witnesses)
+  --sscc-compress-scc       Opt-in SSCC mode: retain one representative per surviving cyclic SCC in S_old
+  --sscc-diag-cycles        Opt-in SSCC mode: emit witness-site diagnostics when cycles are collected
   --no-scalar-ssa           Disable the O2 scalar SSA-style loop optimization track
   --no-inlining             Disable O2 helper inlining
   --no-ip-specialization    Disable O2 constant-argument specialization
@@ -209,7 +211,7 @@ fn cmd_run(args: &[String]) {
         }
         if arg.starts_with('-') {
             eprintln!("error: unknown run option '{}'", arg);
-            eprintln!("usage: talqor run <file.tq> [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings] [--mir-stats|--mir-stats-json] [--runtime-counters-json] [--cycle-collector=br-fixed|br-adaptive|sscc] [--allocator=system|slab] [--no-compact-list] [--no-inline-list-release] [--no-layer1] [--no-mid-opt] [--no-ownership-opt] [--no-layer2] [--no-sscc-elision] [--talqor-profile-generate[=path]] [--talqor-profile-use=<path>] [--no-scalar-ssa] [--no-inlining] [--no-ip-specialization] [--no-runtime-intrinsics] [--no-sroa] [--no-bounds] [--no-container-fusion] [--no-string-builder]");
+            eprintln!("usage: talqor run <file.tq> [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings] [--mir-stats|--mir-stats-json] [--runtime-counters-json] [--cycle-collector=br-fixed|br-adaptive|sscc] [--allocator=system|slab] [--no-compact-list] [--no-inline-list-release] [--no-layer1] [--no-mid-opt] [--no-ownership-opt] [--no-layer2] [--no-sscc-elision] [--sscc-compress-scc] [--sscc-diag-cycles] [--talqor-profile-generate[=path]] [--talqor-profile-use=<path>] [--no-scalar-ssa] [--no-inlining] [--no-ip-specialization] [--no-runtime-intrinsics] [--no-sroa] [--no-bounds] [--no-container-fusion] [--no-string-builder]");
             process::exit(1);
         }
         if input_path.is_some() {
@@ -221,7 +223,7 @@ fn cmd_run(args: &[String]) {
 
     let Some(input_path) = input_path else {
         eprintln!("error: no input file specified");
-        eprintln!("usage: talqor run <file.tq> [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings] [--mir-stats|--mir-stats-json] [--runtime-counters-json] [--cycle-collector=br-fixed|br-adaptive|sscc] [--allocator=system|slab] [--no-compact-list] [--no-inline-list-release] [--no-layer1] [--no-mid-opt] [--no-ownership-opt] [--no-layer2] [--no-sscc-elision] [--talqor-profile-generate[=path]] [--talqor-profile-use=<path>] [--no-scalar-ssa] [--no-inlining] [--no-ip-specialization] [--no-runtime-intrinsics] [--no-sroa] [--no-bounds] [--no-container-fusion] [--no-string-builder]");
+        eprintln!("usage: talqor run <file.tq> [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings] [--mir-stats|--mir-stats-json] [--runtime-counters-json] [--cycle-collector=br-fixed|br-adaptive|sscc] [--allocator=system|slab] [--no-compact-list] [--no-inline-list-release] [--no-layer1] [--no-mid-opt] [--no-ownership-opt] [--no-layer2] [--no-sscc-elision] [--sscc-compress-scc] [--sscc-diag-cycles] [--talqor-profile-generate[=path]] [--talqor-profile-use=<path>] [--no-scalar-ssa] [--no-inlining] [--no-ip-specialization] [--no-runtime-intrinsics] [--no-sroa] [--no-bounds] [--no-container-fusion] [--no-string-builder]");
         process::exit(1);
     };
 
@@ -433,6 +435,8 @@ fn cmd_build(args: &[String]) {
                     "allocator": options.runtime.allocator.as_cli_value(),
                     "compact_list": options.runtime.compact_list,
                     "inline_list_release": options.runtime.inline_list_release,
+                    "sscc_compress_scc": options.runtime.sscc_compress_scc,
+                    "sscc_diag_cycles": options.runtime.sscc_diag_cycles,
                     "runtime_counters_json": matches!(
                         options.runtime_counters,
                         talqor::RuntimeCountersOutput::Json
@@ -468,7 +472,7 @@ fn cmd_build(args: &[String]) {
 }
 
 fn build_usage() -> &'static str {
-    "usage: talqor build <file.tq> [-o output] [--backend=cranelift|llvm] [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings] [--mir-stats|--mir-stats-json] [--runtime-counters-json] [--cycle-collector=br-fixed|br-adaptive|sscc] [--allocator=system|slab] [--no-compact-list] [--no-inline-list-release] [--no-layer1] [--no-mid-opt] [--no-ownership-opt] [--no-layer2] [--no-sscc-elision] [--talqor-profile-generate[=path]] [--talqor-profile-use=<path>] [--no-scalar-ssa] [--no-inlining] [--no-ip-specialization] [--no-runtime-intrinsics] [--no-sroa] [--no-bounds] [--no-container-fusion] [--no-string-builder] [--llvm-opt=O2|O3] [--cpu=generic|native|...] [--fast-math] [--lto|--thinlto] [--pgo-generate[=path]] [--pgo-use=<profdata>] [--build-report-json]"
+    "usage: talqor build <file.tq> [-o output] [--backend=cranelift|llvm] [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings] [--mir-stats|--mir-stats-json] [--runtime-counters-json] [--cycle-collector=br-fixed|br-adaptive|sscc] [--allocator=system|slab] [--no-compact-list] [--no-inline-list-release] [--no-layer1] [--no-mid-opt] [--no-ownership-opt] [--no-layer2] [--no-sscc-elision] [--sscc-compress-scc] [--sscc-diag-cycles] [--talqor-profile-generate[=path]] [--talqor-profile-use=<path>] [--no-scalar-ssa] [--no-inlining] [--no-ip-specialization] [--no-runtime-intrinsics] [--no-sroa] [--no-bounds] [--no-container-fusion] [--no-string-builder] [--llvm-opt=O2|O3] [--cpu=generic|native|...] [--fast-math] [--lto|--thinlto] [--pgo-generate[=path]] [--pgo-use=<profdata>] [--build-report-json]"
 }
 
 fn llvm_build_label(backend: Backend, options: &talqor::CompilationOptions) -> String {
@@ -627,6 +631,14 @@ fn apply_compile_flag(arg: &str, options: &mut talqor::CompilationOptions) -> bo
         }
         "--no-sscc-elision" => {
             options.optimize.enable_sscc_elision = false;
+            true
+        }
+        "--sscc-compress-scc" => {
+            options.runtime.sscc_compress_scc = true;
+            true
+        }
+        "--sscc-diag-cycles" => {
+            options.runtime.sscc_diag_cycles = true;
             true
         }
         "--no-scalar-ssa" => {
@@ -1083,10 +1095,13 @@ fn aot_wrapper_source(options: &talqor::CompilationOptions) -> String {
     let cc = options.runtime.cycle_collector.as_abi_i64();
     let alloc = options.runtime.allocator.as_abi_i64();
     let compact = options.runtime.compact_list_abi_i64();
+    let sscc_compress = options.runtime.sscc_compress_scc_abi_i64();
+    let sscc_diag = options.runtime.sscc_diag_cycles_abi_i64();
     if matches!(options.runtime_counters, talqor::RuntimeCountersOutput::Json) {
         format!(
             "extern \"C\" {{\n\
              \x20   fn talqor_rt_configure(cycle_collector: i64, allocator: i64, compact_list: i64);\n\
+             \x20   fn talqor_rt_configure_sscc(compress_scc: i64, diag_cycles: i64);\n\
              \x20   fn talqor_rt_apply_env_overrides();\n\
              \x20   fn talqor_runtime_counters_reset();\n\
              \x20   fn talqor_runtime_counters_enable(enabled: i64);\n\
@@ -1096,6 +1111,7 @@ fn aot_wrapper_source(options: &talqor::CompilationOptions) -> String {
              fn main() {{\n\
              \x20   unsafe {{\n\
              \x20       talqor_rt_configure({cc}, {alloc}, {compact});\n\
+             \x20       talqor_rt_configure_sscc({sscc_compress}, {sscc_diag});\n\
              \x20       talqor_rt_apply_env_overrides();\n\
              \x20       talqor_runtime_counters_reset();\n\
              \x20       talqor_runtime_counters_enable(1);\n\
@@ -1109,12 +1125,14 @@ fn aot_wrapper_source(options: &talqor::CompilationOptions) -> String {
         format!(
             "extern \"C\" {{\n\
              \x20   fn talqor_rt_configure(cycle_collector: i64, allocator: i64, compact_list: i64);\n\
+             \x20   fn talqor_rt_configure_sscc(compress_scc: i64, diag_cycles: i64);\n\
              \x20   fn talqor_rt_apply_env_overrides();\n\
              \x20   fn __talqor_main();\n\
              }}\n\
              fn main() {{\n\
              \x20   unsafe {{\n\
              \x20       talqor_rt_configure({cc}, {alloc}, {compact});\n\
+             \x20       talqor_rt_configure_sscc({sscc_compress}, {sscc_diag});\n\
              \x20       talqor_rt_apply_env_overrides();\n\
              \x20       __talqor_main();\n\
              \x20   }}\n\
@@ -1381,6 +1399,7 @@ mod runtime_lto_tests {
 
         let default_wrapper = aot_wrapper_source(&opts);
         assert!(default_wrapper.contains("talqor_rt_configure(0, 1, 1);"));
+        assert!(default_wrapper.contains("talqor_rt_configure_sscc(0, 0);"));
         assert!(default_wrapper.contains("talqor_rt_apply_env_overrides();"));
         assert!(!default_wrapper.contains("talqor_runtime_counters_print_json"));
 
@@ -1449,5 +1468,17 @@ mod runtime_lto_tests {
 
         assert!(apply_compile_flag("--no-sscc-elision", &mut layer2_off));
         assert!(!layer2_off.optimize.enable_sscc_elision);
+
+        assert!(!layer2_off.runtime.sscc_compress_scc);
+        assert!(!layer2_off.runtime.sscc_diag_cycles);
+        assert!(apply_compile_flag("--sscc-compress-scc", &mut layer2_off));
+        assert!(apply_compile_flag("--sscc-diag-cycles", &mut layer2_off));
+        assert!(layer2_off.runtime.sscc_compress_scc);
+        assert!(layer2_off.runtime.sscc_diag_cycles);
+        let sscc_cg = layer2_off.codegen_runtime_config();
+        assert!(sscc_cg.sscc_compress_scc);
+        assert!(sscc_cg.sscc_diag_cycles);
+        let sscc_wrapper = aot_wrapper_source(&layer2_off);
+        assert!(sscc_wrapper.contains("talqor_rt_configure_sscc(1, 1);"));
     }
 }

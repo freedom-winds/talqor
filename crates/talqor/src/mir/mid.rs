@@ -1116,7 +1116,20 @@ impl<'a> MidVerifier<'a> {
     ) -> Result<(), String> {
         match rvalue {
             MidRValue::Use(operand) => {
-                self.expect_type(operand, result_ty, site, "use operand")?;
+                // Mirror `LowVerifier::low_copy_compatible`: Semantic MIR copies raw `Int64`
+                // handle words (e.g. `DynamicAny` / `mem_load_i64` / synthetic pointer params)
+                // into and out of pointer/nullable locals, while still rejecting non-zero
+                // integer literals, `Bool`, `Float64`, and `Void` mismatches.
+                let raw_word_ptr_copy = (operand.ty == TyKind::Int64
+                    && (result_ty.is_pointer() || result_ty.is_nullable())
+                    && !matches!(operand.kind, MidOperandKind::ConstInt(v) if v != 0))
+                    || ((operand.ty.is_pointer() || operand.ty.is_nullable())
+                        && *result_ty == TyKind::Int64);
+                if raw_word_ptr_copy {
+                    self.verify_operand(operand, site)?;
+                } else {
+                    self.expect_type(operand, result_ty, site, "use operand")?;
+                }
             }
             MidRValue::BinaryOp(op, left, right, ty) => {
                 if ty != result_ty {
@@ -2279,6 +2292,43 @@ mod tests {
             )],
         );
         assert!(MidFunction::from_mir(&bad_int_ret).is_err());
+
+        // `Use` of an `Int64` handle local (or null `ConstInt(0)`) into pointer locals is
+        // permitted (matching `LowVerifier::low_copy_compatible`), while non-zero integer
+        // literals remain rejected.
+        let raw_ptr_copy = function(
+            "raw_ptr_copy",
+            vec![TyKind::Int64],
+            TyKind::Void,
+            vec![
+                local(0, "raw", TyKind::Int64),
+                local(1, "node", TyKind::Class("Node".into())),
+                local(2, "xs", TyKind::list_of(TyKind::Int64)),
+                local(3, "null_node", TyKind::Class("Node".into())),
+            ],
+            vec![block(
+                0,
+                vec![
+                    MirStmt::Assign(1, MirRValue::Use(MirOperand::Local(0))),
+                    MirStmt::Assign(2, MirRValue::Use(MirOperand::Local(0))),
+                    MirStmt::Assign(3, MirRValue::Use(MirOperand::ConstInt(0))),
+                ],
+                MirTerminator::ReturnVoid,
+            )],
+        );
+        MidFunction::from_mir(&raw_ptr_copy).expect("Int64 handle copy into pointer must succeed");
+        let nonzero_ptr_lit = function(
+            "nonzero_ptr_lit",
+            vec![],
+            TyKind::Void,
+            vec![local(0, "node", TyKind::Class("Node".into()))],
+            vec![block(
+                0,
+                vec![MirStmt::Assign(0, MirRValue::Use(MirOperand::ConstInt(1)))],
+                MirTerminator::ReturnVoid,
+            )],
+        );
+        assert!(MidFunction::from_mir(&nonzero_ptr_lit).is_err());
     }
 
     #[test]
