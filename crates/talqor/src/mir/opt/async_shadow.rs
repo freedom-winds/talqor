@@ -12,10 +12,15 @@ use super::async_ready::{
 use super::async_spill::verify_async_frame_layout;
 use super::intrinsic::MirRuntimeIntrinsic;
 use super::pass::{MirPass, PassContext, PassResult};
-use super::text_len::{length_statements, LenPiece};
 
 #[derive(Debug, Default)]
 pub struct AsyncShadowRewritePass;
+
+#[derive(Debug, Clone)]
+enum LenPiece {
+    Const(i64),
+    Int(MirOperand),
+}
 
 #[derive(Debug, Clone)]
 struct ShadowInfo {
@@ -1798,6 +1803,69 @@ fn instantiate_len_pieces(pieces: &[LenPiece], args: &[MirOperand]) -> Option<Ve
             LenPiece::Int(MirOperand::ConstFloat(_) | MirOperand::ConstBool(_)) => None,
         })
         .collect()
+}
+
+fn length_statements(
+    dst: LocalId,
+    pieces: &[LenPiece],
+    next_local: &mut LocalId,
+    extra_locals: &mut Vec<MirLocal>,
+) -> Vec<MirStmt> {
+    let const_len = pieces
+        .iter()
+        .filter_map(|piece| match piece {
+            LenPiece::Const(value) => Some(*value),
+            LenPiece::Int(_) => None,
+        })
+        .fold(0i64, i64::wrapping_add);
+    let mut stmts = Vec::new();
+    let mut current = MirOperand::ConstInt(const_len);
+
+    for piece in pieces {
+        let LenPiece::Int(value) = piece else {
+            continue;
+        };
+        let digits = push_len_local(extra_locals, next_local, "_text_len_digits", TyKind::Int64);
+        stmts.push(MirStmt::Assign(
+            digits,
+            MirRValue::RuntimeCall {
+                func: "talqor_int_decimal_len".to_string(),
+                args: vec![value.clone()],
+                arg_types: vec![TyKind::Int64],
+                ret_ty: TyKind::Int64,
+            },
+        ));
+        let sum = push_len_local(extra_locals, next_local, "_text_len_sum", TyKind::Int64);
+        stmts.push(MirStmt::Assign(
+            sum,
+            MirRValue::BinaryOp(
+                crate::ast::BinaryOp::Add,
+                current,
+                MirOperand::Local(digits),
+                TyKind::Int64,
+            ),
+        ));
+        current = MirOperand::Local(sum);
+    }
+
+    stmts.push(MirStmt::Assign(dst, MirRValue::Use(current)));
+    stmts
+}
+
+fn push_len_local(
+    extra_locals: &mut Vec<MirLocal>,
+    next_local: &mut LocalId,
+    prefix: &str,
+    ty: TyKind,
+) -> LocalId {
+    let id = *next_local;
+    *next_local = (*next_local).saturating_add(1);
+    extra_locals.push(MirLocal {
+        id,
+        name: format!("{}_{}", prefix, id),
+        ty,
+    });
+    id
 }
 
 fn match_ready_run_task(

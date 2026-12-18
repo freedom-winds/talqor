@@ -18,9 +18,6 @@ use super::call_graph::{analyze_call_graph, CallGraph};
 use super::cfg::CfgSimplifyPass;
 use super::compact_locals::CompactLocalsPass;
 use super::const_prop::LocalConstCopyPropPass;
-use super::container_v15::{
-    ListFusedElementLoadPass, ListPipelineFusionPass, ListReservedPushPass, TypedI64BufferPass,
-};
 use super::dce::DeadAssignElimPass;
 use super::effect::{classify_runtime_call, RuntimeEffect};
 use super::escape_v2::analyze_escape_v2;
@@ -30,7 +27,6 @@ use super::intrinsic::{
     is_intrinsic_runtime_call, DiagnosticMarkerLoweringPass, MirRuntimeIntrinsic,
     RuntimeIntrinsicRecognitionPass,
 };
-use super::json_v15::JsonLiteralSpecializationPass;
 use super::literal_pool::LiteralPoolPass;
 use super::mid_arc_opt::MidArcOptPass;
 use super::mid_opt::MidOptPass;
@@ -41,12 +37,10 @@ use super::ownership::analyze_ownership;
 use super::pass::{
     CompileTimeDiagnostic, MirPass, MirStatsMode, OptLevel, OptimizeOptions, PassContext,
 };
-use super::scalar_loop::ScalarSsaOptimizationPass;
 use super::shape::analyze_shapes;
 use super::specialize::ArgSpecializationPass;
 use super::sroa::ScalarReplacementPass;
 use super::string_builder::StringBuilderLoweringPass;
-use super::text_len::TextLenSpecializationPass;
 use super::verify::verify_module;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -234,7 +228,6 @@ pub fn optimize_module(
     let before = before_diagnostics.totals;
     let mut current_stats = before;
     let mut ctx = PassContext::new(options.opt_level)
-        .with_scalar_ssa(options.enable_scalar_ssa)
         .with_inlining(options.enable_inlining)
         .with_ip_specialization(options.enable_ip_specialization)
         .with_runtime_intrinsics(options.enable_runtime_intrinsics)
@@ -349,12 +342,8 @@ fn build_pipeline(level: OptLevel) -> Vec<Box<dyn MirPass>> {
             Box::<DeadAssignElimPass>::default(),
             Box::<CfgSimplifyPass>::default(),
             Box::<RuntimeIntrinsicRecognitionPass>::default(),
-            Box::<ListReservedPushPass>::default(),
             Box::<ListDirectIterationPass>::default(),
             Box::<BoundsCheckHoistingPass>::default(),
-            Box::<ListFusedElementLoadPass>::default(),
-            Box::<TypedI64BufferPass>::default(),
-            Box::<ListPipelineFusionPass>::default(),
             Box::<DiagnosticMarkerLoweringPass>::default(),
             Box::<ArgSpecializationPass>::default(),
             Box::<LocalConstCopyPropPass>::default(),
@@ -363,15 +352,9 @@ fn build_pipeline(level: OptLevel) -> Vec<Box<dyn MirPass>> {
             Box::<InlineSmallLeafPass>::default(),
             Box::<StringBuilderLoweringPass>::default(),
             Box::<DeadAssignElimPass>::default(),
-            Box::<TextLenSpecializationPass>::default(),
-            Box::<JsonLiteralSpecializationPass>::default(),
             Box::<DiagnosticMarkerLoweringPass>::default(),
-            Box::<ScalarSsaOptimizationPass>::default(),
             Box::<ScalarReplacementPass>::default(),
             Box::<BoundsCheckHoistingPass>::default(),
-            Box::<ListFusedElementLoadPass>::default(),
-            Box::<TypedI64BufferPass>::default(),
-            Box::<ListPipelineFusionPass>::default(),
             Box::<DiagnosticMarkerLoweringPass>::default(),
             Box::<LocalConstCopyPropPass>::default(),
             Box::<DeadAssignElimPass>::default(),
@@ -384,23 +367,26 @@ fn build_pipeline(level: OptLevel) -> Vec<Box<dyn MirPass>> {
             Box::<LocalConstCopyPropPass>::default(),
             Box::<DeadAssignElimPass>::default(),
             Box::<CfgSimplifyPass>::default(),
-            // Async direct-entry unfolding exposes ordinary scalar loops only
-            // after the first SSA phase has already run.  Re-enter the scalar
-            // optimizer here so those newly synchronous hot paths receive the
-            // same loop reductions and value-numbering treatment.
-            Box::<ScalarSsaOptimizationPass>::default(),
             Box::<LiteralPoolPass>::default(),
             Box::<ArcCleanupPass>::default(),
             Box::<AsyncSpillNarrowingPass>::default(),
             Box::<CfgSimplifyPass>::default(),
             Box::<MidArcOptPass>::default(),
-            // Run `MidOptPass` strictly after `ArcCleanupPass` and `MidArcOptPass` so
-            // `MidInliner` never bakes pre-elision entry `talqor_arc_retain` / exit
-            // `talqor_arc_release` pairs into hot callers or blocks `ArcCleanupPass` /
-            // `MidArcOptPass` T1–T3 (`#139` / `#140`). Do NOT run `DeadAssignElimPass`
-            // or `ArcCleanupPass` after `MidArcOptPass`: `dce.rs:68-75` strips T1/T2
-            // dead `v = 0` clears (`#141`), and `arc_cleanup.rs` does not read T1 `Move`
-            // annotations from `ctx.call_abis()`.
+            // Run `MidOptPass` strictly after `AsyncShadowRewritePass`, `ArcCleanupPass`,
+            // and `MidArcOptPass` so `MidInliner` never bakes pre-elision entry
+            // `talqor_arc_retain` / exit `talqor_arc_release` pairs into hot callers or
+            // blocks `ArcCleanupPass` / `MidArcOptPass` T1–T3 (`#139` / `#140`). Do NOT
+            // run `DeadAssignElimPass` or `ArcCleanupPass` after `MidArcOptPass`:
+            // `dce.rs:68-75` strips T1/T2 dead `v = 0` clears (`#141`), and
+            // `arc_cleanup.rs` does not read T1 `Move` annotations from `ctx.call_abis()`.
+            Box::<MidOptPass>::default(),
+            Box::<CfgSimplifyPass>::default(),
+            Box::<MidArcOptPass>::default(),
+            // Second post-`AsyncShadowRewritePass` `MidOptPass` run (`#85`): re-runs
+            // SCCP/inlining/GVN/LICM/BCE after `MidArcOptPass` #2 shrinks functions and
+            // removes ARC effect barriers, followed by a final `MidArcOptPass` so
+            // `ctx.call_abis()` stays synchronized with the final MIR before
+            // `CompactLocalsPass` and `verify_persistent_ir`.
             Box::<MidOptPass>::default(),
             Box::<CfgSimplifyPass>::default(),
             Box::<MidArcOptPass>::default(),

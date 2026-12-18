@@ -1,0 +1,217 @@
+// Talqor Scale Benchmark: Acyclic Mutable Left-Leaning Red-Black Tree (N up to 500k).
+// Inserts a bijective pseudo-random permutation of keys 1..=N (triggering pointer-mutating
+// rotations and color flips on shared/owned RBNode objects), verifies exact RB invariants
+// (count, key sum, black height, no red-red edge), runs K read-only lookup sweeps, then drops.
+from time import now_ns
+from harness import arg_or_default, report_phase_sample, report_result
+
+class RBNode {
+    key: int
+    val: int
+    is_red: bool
+    left: RBNode? = none
+    right: RBNode? = none
+
+    fn _init(key: int, val: int, is_red: bool) {
+        self.key = key
+        self.val = val
+        self.is_red = is_red
+        self.left = none
+        self.right = none
+    }
+}
+
+fn is_node_red(h: RBNode?) -> bool {
+    if h == none {
+        return false
+    }
+    return h.is_red
+}
+
+fn rotate_left(h: RBNode) -> RBNode {
+    let x = h.right
+    if x == none {
+        return h
+    }
+    h.right = x.left
+    x.left = h
+    x.is_red = h.is_red
+    h.is_red = true
+    return x
+}
+
+fn rotate_right(h: RBNode) -> RBNode {
+    let x = h.left
+    if x == none {
+        return h
+    }
+    h.left = x.right
+    x.right = h
+    x.is_red = h.is_red
+    h.is_red = true
+    return x
+}
+
+fn flip_colors(h: RBNode) {
+    h.is_red = not h.is_red
+    let l = h.left
+    if l != none {
+        l.is_red = not l.is_red
+    }
+    let r = h.right
+    if r != none {
+        r.is_red = not r.is_red
+    }
+}
+
+fn rb_insert_rec(h: RBNode?, key: int, val: int) -> RBNode {
+    if h == none {
+        return RBNode(key, val, true)
+    }
+    let cur = h
+    if key < cur.key {
+        cur.left = rb_insert_rec(cur.left, key, val)
+    } elif key > cur.key {
+        cur.right = rb_insert_rec(cur.right, key, val)
+    } else {
+        cur.val = val
+    }
+
+    if is_node_red(cur.right) && not is_node_red(cur.left) {
+        cur = rotate_left(cur)
+    }
+    let l = cur.left
+    if l != none && l.is_red && is_node_red(l.left) {
+        cur = rotate_right(cur)
+    }
+    if is_node_red(cur.left) && is_node_red(cur.right) {
+        flip_colors(cur)
+    }
+    return cur
+}
+
+fn rb_insert(root: RBNode?, key: int, val: int) -> RBNode {
+    let r = rb_insert_rec(root, key, val)
+    r.is_red = false
+    return r
+}
+
+fn rb_get(root: RBNode?, key: int) -> int {
+    let cur = root
+    while cur != none {
+        if key < cur.key {
+            cur = cur.left
+        } elif key > cur.key {
+            cur = cur.right
+        } else {
+            return cur.val
+        }
+    }
+    return -1
+}
+
+fn check_black_height(h: RBNode?) -> int {
+    if h == none {
+        return 1
+    }
+    if h.is_red {
+        if is_node_red(h.left) || is_node_red(h.right) {
+            return -1
+        }
+    }
+    let lb = check_black_height(h.left)
+    if lb < 0 {
+        return -1
+    }
+    let rb = check_black_height(h.right)
+    if rb < 0 || lb != rb {
+        return -1
+    }
+    if h.is_red {
+        return lb
+    }
+    return lb + 1
+}
+
+fn pick_coprime_step(n: int) -> int {
+    let p1 = 1000003
+    if n % p1 != 0 {
+        return p1
+    }
+    return 1000033
+}
+
+fn build_rbtree(n: int) -> RBNode? {
+    let root: RBNode? = none
+    let step = pick_coprime_step(n)
+    for i in 0..n {
+        let k = ((i * step) % n) + 1
+        root = rb_insert(root, k, k)
+    }
+    return root
+}
+
+fn lookup_sweep(root: RBNode?, n: int) -> int {
+    let step = pick_coprime_step(n)
+    let total = 0
+    for i in 0..n {
+        let k = ((i * step) % n) + 1
+        let v = rb_get(root, k)
+        if v != k {
+            giveup "Lookup mismatch in AcyclicRBTree"
+        }
+        total += v
+    }
+    return total
+}
+
+fn run_once(n: int, lookups: int, expected: int) {
+    let root = build_rbtree(n)
+    if check_black_height(root) < 1 {
+        giveup "Red-Black invariant failed in AcyclicRBTree"
+    }
+    for r in 0..lookups {
+        let got = lookup_sweep(root, n)
+        if got != expected {
+            giveup "Checksum mismatch in AcyclicRBTree"
+        }
+    }
+    root = none
+}
+
+fn run_main() {
+    let samples = arg_or_default(1, 5)
+    let warmup = arg_or_default(2, 1)
+    let n = arg_or_default(3, 50000)
+    let lookups = arg_or_default(4, 2)
+    let expected = (n * (n + 1)) / 2
+
+    for w in 0..warmup {
+        run_once(n, lookups, expected)
+    }
+
+    for s in 0..samples {
+        let t0 = now_ns()
+        let root = build_rbtree(n)
+        let t1 = now_ns()
+
+        if check_black_height(root) < 1 {
+            giveup "Red-Black invariant failed in AcyclicRBTree"
+        }
+        for r in 0..lookups {
+            let got = lookup_sweep(root, n)
+            if got != expected {
+                giveup "Checksum mismatch in AcyclicRBTree"
+            }
+        }
+        let t2 = now_ns()
+
+        root = none
+        let t3 = now_ns()
+
+        report_phase_sample(t1 - t0, t2 - t1, t3 - t2)
+    }
+    report_result(samples, n, lookups)
+}
+
+run_main()

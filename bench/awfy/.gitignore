@@ -1,6 +1,7 @@
 # Compiled benchmark binaries and build artifacts
 build/
 bin/
+results/ablation/
 .venv/
 __pycache__/
 *.pyc

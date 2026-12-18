@@ -238,6 +238,10 @@ pub struct CodegenRuntimeConfig {
     pub inline_arc_fast_paths: bool,
     /// Layer 1 ablation toggle for inline `TAG_LIST` release fast-path (`+40 flags & 66`).
     pub inline_list_release: bool,
+    /// Layer 2 escape-promotion toggle for non-escaping fixed-capacity scalar lists
+    /// (gated on `enable_mid_opt && enable_ownership_opt` at `-O1`/`-O2`, independent of
+    /// `inline_arc_fast_paths` so `--runtime-counters-json` measures stack-promoted code).
+    pub stack_scalar_lists: bool,
     /// Opt-in Milestone 3C SSCC compressed-SCC single-representative retention (`--sscc-compress-scc`).
     pub sscc_compress_scc: bool,
     /// Opt-in Milestone 3C SSCC `.rodata` witness-site diagnostics (`--sscc-diag-cycles`).
@@ -250,6 +254,7 @@ impl Default for CodegenRuntimeConfig {
             cycle_collector: CycleCollectorMode::BrFixed,
             inline_arc_fast_paths: true,
             inline_list_release: true,
+            stack_scalar_lists: true,
             sscc_compress_scc: false,
             sscc_diag_cycles: false,
         }
@@ -303,10 +308,14 @@ impl CompilationOptions {
 
     pub const fn codegen_runtime_config(&self) -> CodegenRuntimeConfig {
         let inline_arc_fast_paths = !matches!(self.runtime_counters, RuntimeCountersOutput::Json);
+        let stack_scalar_lists = !matches!(self.optimize.opt_level, OptLevel::O0)
+            && self.optimize.enable_mid_opt
+            && self.optimize.enable_ownership_opt;
         CodegenRuntimeConfig {
             cycle_collector: self.runtime.cycle_collector,
             inline_arc_fast_paths,
             inline_list_release: self.runtime.inline_list_release && inline_arc_fast_paths,
+            stack_scalar_lists,
             sscc_compress_scc: self.runtime.sscc_compress_scc,
             sscc_diag_cycles: self.runtime.sscc_diag_cycles,
         }

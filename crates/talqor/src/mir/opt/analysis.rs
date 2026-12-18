@@ -3,8 +3,6 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use crate::hir::TyKind;
 use crate::mir::{BlockId, LocalId, MirFunction, MirOperand, MirRValue, MirStmt, MirTerminator};
 
-use super::effect::{classify_runtime_call, RuntimeEffect};
-
 #[derive(Debug, Clone)]
 pub struct ControlFlowInfo {
     pub predecessors: Vec<Vec<BlockId>>,
@@ -116,13 +114,6 @@ pub struct LoopInfo {
     pub body: BTreeSet<BlockId>,
     pub preheader: Option<BlockId>,
     pub exit_blocks: Vec<BlockId>,
-}
-
-#[derive(Debug, Clone)]
-pub struct ScalarEligibility {
-    pub function_eligible: bool,
-    pub eligible_locals: HashSet<LocalId>,
-    pub excluded_reason: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -344,64 +335,6 @@ fn find_preheader(cfg: &ControlFlowInfo, loop_info: &LoopInfo) -> Option<BlockId
         [only] if *only == loop_info.header => Some(*candidate),
         _ => None,
     }
-}
-
-pub fn analyze_scalar_eligibility(func: &MirFunction) -> ScalarEligibility {
-    if func.is_async_resume {
-        return ScalarEligibility {
-            function_eligible: false,
-            eligible_locals: HashSet::new(),
-            excluded_reason: Some("async resume function"),
-        };
-    }
-
-    let eligible_locals = func
-        .locals
-        .iter()
-        .filter(|local| is_scalar_ty(&local.ty))
-        .map(|local| local.id)
-        .collect::<HashSet<_>>();
-
-    if eligible_locals.len() != func.locals.len() {
-        return ScalarEligibility {
-            function_eligible: false,
-            eligible_locals,
-            excluded_reason: Some("non-scalar locals present"),
-        };
-    }
-
-    if has_fragile_control_path(func) {
-        return ScalarEligibility {
-            function_eligible: false,
-            eligible_locals,
-            excluded_reason: Some("call or may-raise runtime path present"),
-        };
-    }
-
-    ScalarEligibility {
-        function_eligible: true,
-        eligible_locals,
-        excluded_reason: None,
-    }
-}
-
-fn has_fragile_control_path(func: &MirFunction) -> bool {
-    func.blocks.iter().any(|block| {
-        block.stmts.iter().any(|stmt| match stmt {
-            MirStmt::Assign(_, MirRValue::Call { .. } | MirRValue::ClosureCall { .. }) => true,
-            MirStmt::Assign(_, MirRValue::RuntimeCall { func, .. }) => {
-                matches!(
-                    classify_runtime_call(func),
-                    RuntimeEffect::MayRaise | RuntimeEffect::Impure | RuntimeEffect::RetainRelease
-                )
-            }
-            MirStmt::Assign(_, _) => false,
-        })
-    })
-}
-
-fn is_scalar_ty(ty: &TyKind) -> bool {
-    matches!(ty, TyKind::Int64 | TyKind::Float64 | TyKind::Bool)
 }
 
 fn successors_of(term: Option<&MirTerminator>) -> Vec<BlockId> {
@@ -670,23 +603,6 @@ mod tests {
         assert_eq!(induction.len(), 1);
         assert_eq!(induction[0].local, 1);
         assert!(induction[0].update_value_locals.is_empty());
-    }
-
-    #[test]
-    fn scalar_eligibility_rejects_pointer_locals() {
-        let mut func = simple_loop_function();
-        func.locals.push(MirLocal {
-            id: 3,
-            name: "vec".to_string(),
-            ty: TyKind::Vector,
-        });
-
-        let eligibility = analyze_scalar_eligibility(&func);
-        assert!(!eligibility.function_eligible);
-        assert_eq!(
-            eligibility.excluded_reason,
-            Some("non-scalar locals present")
-        );
     }
 
     #[test]

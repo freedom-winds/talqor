@@ -46,8 +46,8 @@ use crate::mir::{BlockId, MirFieldStorageKind, MirTypeLayout};
 use crate::runtime;
 
 use super::low_clif::{
-    collect_non_heap_base_values, is_cycle_capable_store_tag, low_pointer_kind_to_tag,
-    LowSsccCodegenFlags,
+    collect_non_heap_base_values, collect_stack_scalar_lists, is_cycle_capable_store_tag,
+    low_pointer_kind_to_tag, LowSsccCodegenFlags, StackScalarListInitKind, StackScalarListPlan,
 };
 use super::{
     backend_runtime_fast_path, build_type_meta_words, type_meta_symbol_name,
@@ -57,6 +57,9 @@ use super::{
 };
 
 const TALQOR_LIST_DEREF_BYTES: u64 = std::mem::size_of::<runtime::TalqorList>() as u64;
+const TALQOR_LIST_CAP_OFFSET: i64 = std::mem::offset_of!(runtime::TalqorList, cap) as i64;
+const TALQOR_LIST_ELEM_TAG_OFFSET: i64 =
+    std::mem::offset_of!(runtime::TalqorList, elem_tag) as i64;
 const TALQOR_VECTOR_DEREF_BYTES: u64 = std::mem::size_of::<runtime::TalqorVector>() as u64;
 
 /// Lower a verified `LowModule` directly into a verified LLVM 18 `Module`.
@@ -69,7 +72,14 @@ pub(super) fn lower_low_module_in_context<'ctx>(
     let module = context.create_module("talqor_module");
     let builder = context.create_builder();
 
-    let mut lowering = LowLlvmLowering::new(context, &module, &builder, codegen_cfg, sscc_flags);
+    let mut lowering = LowLlvmLowering::new(
+        context,
+        &module,
+        &builder,
+        codegen_cfg,
+        sscc_flags,
+        collect_list_layout_preserving_funcs(low_mod),
+    );
     lowering.declare_runtime_functions();
     lowering.declare_type_metadata(&low_mod.type_layouts);
     lowering.declare_witness_site_table(&low_mod.witness_sites);
@@ -169,6 +179,24 @@ struct LowLlvmLowering<'ctx, 'a> {
     witness_site_table: Option<(GlobalValue<'ctx>, usize)>,
     assumed_in_bb: RefCell<HashSet<(usize, usize, u64)>>,
     entry_dominator_bb: Cell<usize>,
+    /// Dominator-scoped cache of already-checked `(list_val, idx_val, elem_bytes)` -> `elem_ptr`
+    /// (`null` iff list was null or index OOB; non-null iff in-bounds element pointer).
+    /// Propagated across acyclic RPO joins (or `idom` when the whole function preserves list
+    /// layout) and cleared on any op that could resize, reallocate, or free a `TalqorList`.
+    checked_tlist_slots: RefCell<HashMap<(usize, usize, u8), PointerValue<'ctx>>>,
+    /// Dominating cache of `list_val -> data_ptr` (`null` if list was null) across layout-preserving ops.
+    cached_tlist_data_ptrs: RefCell<HashMap<usize, PointerValue<'ctx>>>,
+    /// Dominating cache of `list_val -> len` (`0` if list was null) across layout-preserving ops.
+    cached_tlist_lens: RefCell<HashMap<usize, IntValue<'ctx>>>,
+    /// Function-scoped dominating `inttoptr` cache for concrete `Class` loads with `@llvm.assume`.
+    known_ptr_for_i64: RefCell<HashMap<usize, PointerValue<'ctx>>>,
+    /// Enables `cached_tlist_data_ptrs` / `cached_tlist_lens` on multi-block functions.
+    enable_tlist_hdr_cache: Cell<bool>,
+    /// Closed-world set of `LowModule` functions guaranteed never to resize/reallocate/free a `TalqorList`.
+    list_layout_preserving_funcs: HashSet<String>,
+    prof_kind_id: u32,
+    branch_likely_md: MetadataValue<'ctx>,
+    branch_unlikely_md: MetadataValue<'ctx>,
 }
 
 impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
@@ -178,7 +206,20 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
         builder: &'a Builder<'ctx>,
         codegen_cfg: crate::CodegenRuntimeConfig,
         sscc_flags: LowSsccCodegenFlags,
+        list_layout_preserving_funcs: HashSet<String>,
     ) -> Self {
+        let i32t = ctx.i32_type();
+        let bw_tag = ctx.metadata_string("branch_weights");
+        let branch_likely_md = ctx.metadata_node(&[
+            bw_tag.into(),
+            i32t.const_int(2000, false).into(),
+            i32t.const_int(1, false).into(),
+        ]);
+        let branch_unlikely_md = ctx.metadata_node(&[
+            bw_tag.into(),
+            i32t.const_int(1, false).into(),
+            i32t.const_int(2000, false).into(),
+        ]);
         Self {
             ctx,
             module,
@@ -192,6 +233,15 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
             witness_site_table: None,
             assumed_in_bb: RefCell::new(HashSet::new()),
             entry_dominator_bb: Cell::new(0),
+            checked_tlist_slots: RefCell::new(HashMap::new()),
+            cached_tlist_data_ptrs: RefCell::new(HashMap::new()),
+            cached_tlist_lens: RefCell::new(HashMap::new()),
+            known_ptr_for_i64: RefCell::new(HashMap::new()),
+            enable_tlist_hdr_cache: Cell::new(false),
+            list_layout_preserving_funcs,
+            prof_kind_id: ctx.get_kind_id("prof"),
+            branch_likely_md,
+            branch_unlikely_md,
         }
     }
 
@@ -363,7 +413,7 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
                     {
                         if let Some(sig) = sig_by_name.get(callee.as_str()) {
                             if args.len() != sig.params.len()
-                                || (inst.ty == LowType::Void) != (sig.return_ty == LowType::Void)
+                                || (sig.return_ty != LowType::Void && inst.ty == LowType::Void)
                             {
                                 call_incompatible.insert(callee.as_str());
                             }
@@ -546,6 +596,24 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
             slot_ptrs.insert(slot.slot_id, (slot_ptr, slot));
         }
 
+        // Allocate 8-byte-aligned stack buffers for non-escaping fixed-capacity scalar lists
+        // ONCE in the entry block so frame size is strictly static O(1).
+        let stack_list_plan =
+            collect_stack_scalar_lists(func, low_mod, self.codegen_cfg.stack_scalar_lists);
+        let mut stack_list_ptrs: Vec<PointerValue<'ctx>> =
+            Vec::with_capacity(stack_list_plan.lists.len());
+        for (idx, desc) in stack_list_plan.lists.iter().enumerate() {
+            let arr_ty = self.ctx.i64_type().array_type(desc.total_words() as u32);
+            let list_ptr = self
+                .builder
+                .build_alloca(arr_ty, &format!("stack_list_{idx}"))
+                .map_err(|e| format!("stack list alloca: {}", e))?;
+            if let Some(inst) = list_ptr.as_instruction() {
+                let _ = inst.set_alignment(8);
+            }
+            stack_list_ptrs.push(list_ptr);
+        }
+
         // `__talqor_main` startup hooks (after AOT wrapper enabled counters & configured RT).
         if func.name == "__talqor_main" {
             if self.sscc_flags.diag_cycles {
@@ -596,6 +664,8 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
 
         // Create one LLVM BasicBlock per LowBlock.
         self.assumed_in_bb.borrow_mut().clear();
+        self.known_ptr_for_i64.borrow_mut().clear();
+        self.enable_tlist_hdr_cache.set(func.blocks.len() > 1);
         let mut llvm_bbs: Vec<BasicBlock<'ctx>> = Vec::with_capacity(func.blocks.len());
         for low_block in &func.blocks {
             llvm_bbs.push(
@@ -662,21 +732,135 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
         let direct_slot_of = collect_direct_stack_slot_values(func);
         let ptr_offset_values = collect_non_heap_base_values(func);
         let rpo_indices = compute_low_rpo(&func.blocks, &block_index_by_id);
+        let mut reachable = vec![false; func.blocks.len()];
+        for &b_idx in &rpo_indices {
+            reachable[b_idx] = true;
+        }
+        let mut block_preds: Vec<Vec<usize>> = vec![Vec::new(); func.blocks.len()];
+        for &b_idx in &rpo_indices {
+            match &func.blocks[b_idx].terminator {
+                LowTerminator::Goto(t) => {
+                    let ti = block_index_by_id[t];
+                    if reachable[ti] {
+                        block_preds[ti].push(b_idx);
+                    }
+                }
+                LowTerminator::Branch {
+                    then_block,
+                    else_block,
+                    ..
+                } => {
+                    let ti = block_index_by_id[then_block];
+                    if reachable[ti] {
+                        block_preds[ti].push(b_idx);
+                    }
+                    let ei = block_index_by_id[else_block];
+                    if reachable[ei] && ei != ti {
+                        block_preds[ei].push(b_idx);
+                    }
+                }
+                LowTerminator::Return(_) | LowTerminator::ReturnVoid => {}
+            }
+        }
+        let func_preserves_tlist_layout = self.list_layout_preserving_funcs.contains(&func.name);
+        let idoms = compute_low_idoms(func.blocks.len(), &rpo_indices, &block_preds);
+        let mut block_out_tlist_slots: Vec<Option<HashMap<(usize, usize, u8), PointerValue<'ctx>>>> =
+            vec![None; func.blocks.len()];
+        let mut block_out_tlist_data_ptrs: Vec<Option<HashMap<usize, PointerValue<'ctx>>>> =
+            vec![None; func.blocks.len()];
+        let mut block_out_tlist_lens: Vec<Option<HashMap<usize, IntValue<'ctx>>>> =
+            vec![None; func.blocks.len()];
 
         for &b_idx in &rpo_indices {
             let low_block = &func.blocks[b_idx];
+            {
+                let mut slots = self.checked_tlist_slots.borrow_mut();
+                let mut data_ptrs = self.cached_tlist_data_ptrs.borrow_mut();
+                let mut lens = self.cached_tlist_lens.borrow_mut();
+                slots.clear();
+                data_ptrs.clear();
+                lens.clear();
+                if b_idx != 0 {
+                    if func_preserves_tlist_layout {
+                        if let Some(dom_b) = idoms[b_idx] {
+                            if let Some(dom_slots) = block_out_tlist_slots[dom_b].as_ref() {
+                                *slots = dom_slots.clone();
+                            }
+                            if let Some(dom_data) = block_out_tlist_data_ptrs[dom_b].as_ref() {
+                                *data_ptrs = dom_data.clone();
+                            }
+                            if let Some(dom_lens) = block_out_tlist_lens[dom_b].as_ref() {
+                                *lens = dom_lens.clone();
+                            }
+                        }
+                    } else {
+                        let preds = &block_preds[b_idx];
+                        if !preds.is_empty()
+                            && preds.iter().all(|&p| block_out_tlist_slots[p].is_some())
+                        {
+                            let first_slots = block_out_tlist_slots[preds[0]].as_ref().unwrap();
+                            for (&k, &pv) in first_slots {
+                                let pv_ref = pv.as_value_ref() as usize;
+                                if preds[1..].iter().all(|&p| {
+                                    block_out_tlist_slots[p]
+                                        .as_ref()
+                                        .unwrap()
+                                        .get(&k)
+                                        .is_some_and(|other| other.as_value_ref() as usize == pv_ref)
+                                }) {
+                                    slots.insert(k, pv);
+                                }
+                            }
+                            let first_data = block_out_tlist_data_ptrs[preds[0]].as_ref().unwrap();
+                            for (&k, &pv) in first_data {
+                                let pv_ref = pv.as_value_ref() as usize;
+                                if preds[1..].iter().all(|&p| {
+                                    block_out_tlist_data_ptrs[p]
+                                        .as_ref()
+                                        .unwrap()
+                                        .get(&k)
+                                        .is_some_and(|other| other.as_value_ref() as usize == pv_ref)
+                                }) {
+                                    data_ptrs.insert(k, pv);
+                                }
+                            }
+                            let first_lens = block_out_tlist_lens[preds[0]].as_ref().unwrap();
+                            for (&k, &lv) in first_lens {
+                                let lv_ref = lv.as_value_ref() as usize;
+                                if preds[1..].iter().all(|&p| {
+                                    block_out_tlist_lens[p]
+                                        .as_ref()
+                                        .unwrap()
+                                        .get(&k)
+                                        .is_some_and(|other| other.as_value_ref() as usize == lv_ref)
+                                }) {
+                                    lens.insert(k, lv);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             self.builder.position_at_end(llvm_bbs[b_idx]);
 
             for (inst_idx, inst) in low_block.instructions.iter().enumerate() {
+                if !low_op_preserves_tlist_layout(&inst.op, &self.list_layout_preserving_funcs) {
+                    self.checked_tlist_slots.borrow_mut().clear();
+                    self.cached_tlist_data_ptrs.borrow_mut().clear();
+                    self.cached_tlist_lens.borrow_mut().clear();
+                }
                 let val = self.emit_low_op(
                     func,
                     low_mod,
                     low_block.id,
                     inst_idx,
+                    inst.result,
                     inst.ty,
                     &inst.op,
                     &values,
                     &slot_ptrs,
+                    &stack_list_ptrs,
+                    &stack_list_plan,
                     &direct_slot_of,
                     &ptr_offset_values,
                     &layout_by_id,
@@ -691,7 +875,11 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
                 }
             }
 
-            // Capture the block's true exit BB right before emitting the terminator!
+            // Save block-exit checked list slots & header caches for RPO/idom propagation,
+            // and capture the block's true exit BB right before emitting the terminator!
+            block_out_tlist_slots[b_idx] = Some(self.checked_tlist_slots.borrow().clone());
+            block_out_tlist_data_ptrs[b_idx] = Some(self.cached_tlist_data_ptrs.borrow().clone());
+            block_out_tlist_lens[b_idx] = Some(self.cached_tlist_lens.borrow().clone());
             block_exit_bb[b_idx] = self.builder.get_insert_block();
 
             match &low_block.terminator {
@@ -904,10 +1092,13 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
         low_mod: &LowModule,
         block_id: BlockId,
         inst_idx: usize,
+        result_vid: LowValueId,
         result_ty: LowType,
         op: &LowOp,
         values: &[Option<BasicValueEnum<'ctx>>],
         slot_ptrs: &HashMap<u32, (PointerValue<'ctx>, LowStackSlot)>,
+        stack_list_ptrs: &[PointerValue<'ctx>],
+        stack_list_plan: &StackScalarListPlan,
         direct_slot_of: &HashMap<LowValueId, u32>,
         ptr_offset_values: &HashSet<LowValueId>,
         layout_by_id: &HashMap<i64, &MirTypeLayout>,
@@ -992,7 +1183,7 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
             }
 
             LowOp::ArcRelease { tag, value } => {
-                if !is_const_zero_low(value) {
+                if !is_const_zero_low(value) && !stack_list_plan.is_stack_list_operand(value) {
                     let ptr_val = self
                         .load_operand_as(func, value, values, i64t.into())
                         .into_int_value();
@@ -1132,9 +1323,13 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
                 let i = self
                     .load_operand_as(func, index, values, i64t.into())
                     .into_int_value();
-                let is_f64 = *element_ty == LowType::F64;
-                let ty = low_ty_to_llvm_basic(self.ctx, *element_ty);
-                Ok(self.emit_low_typed_list_load(ty, is_f64, None, l, i, 0))
+                if stack_list_plan.is_packed_bool_operand(list) {
+                    Ok(self.emit_low_packed_bool_list_load(l, i, 0))
+                } else {
+                    let is_f64 = *element_ty == LowType::F64;
+                    let ty = low_ty_to_llvm_basic(self.ctx, *element_ty);
+                    Ok(self.emit_low_typed_list_load(ty, is_f64, None, l, i, 0))
+                }
             }
 
             LowOp::BufferAlloc {
@@ -1246,21 +1441,221 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
                 Ok(self.call_rt(rt, &[l.into(), r.into()], false))
             }
 
-            LowOp::Call { callee, args, abi } => self.emit_call(
-                func,
-                low_mod,
-                block_id,
-                inst_idx,
-                callee,
-                args,
-                &abi.params,
-                result_ty,
-                values,
-                slot_ptrs,
-                direct_slot_of,
-                ptr_offset_values,
-            ),
+            LowOp::Call { callee, args, abi } => {
+                if let Some(&list_idx) = stack_list_plan.by_root.get(&result_vid) {
+                    return Ok(self.emit_stack_scalar_list_init(
+                        func,
+                        list_idx,
+                        args,
+                        values,
+                        stack_list_ptrs,
+                        stack_list_plan,
+                    ));
+                }
+                if let LowCallee::Runtime(name) = callee {
+                    if name == "talqor_arc_release"
+                        && args
+                            .get(1)
+                            .is_some_and(|v| stack_list_plan.is_stack_list_operand(v))
+                    {
+                        return Ok(i64t.const_zero().as_basic_value_enum());
+                    }
+                }
+                let res = self.emit_call(
+                    func,
+                    low_mod,
+                    block_id,
+                    inst_idx,
+                    callee,
+                    args,
+                    &abi.params,
+                    result_ty,
+                    values,
+                    slot_ptrs,
+                    stack_list_plan,
+                    direct_slot_of,
+                    ptr_offset_values,
+                )?;
+                if let LowCallee::Runtime(name) = callee {
+                    if matches!(
+                        name.as_str(),
+                        "talqor_intrinsic_typed_list_load_ptr" | "talqor_intrinsic_obj_load_ptr"
+                    ) {
+                        if let Some(deref_bytes) = func
+                            .source_value_types
+                            .get(result_vid as usize)
+                            .and_then(|ty| concrete_class_deref_bytes(ty, &low_mod.type_layouts))
+                        {
+                            if let BasicValueEnum::IntValue(res_i64) = res {
+                                if !res_i64.is_const() {
+                                    self.emit_null_guarded_class_deref_assume(res_i64, deref_bytes);
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(res)
+            }
         }
+    }
+
+    fn emit_stack_scalar_list_init(
+        &self,
+        func: &LowFunction,
+        list_idx: usize,
+        args: &[LowOperand],
+        values: &[Option<BasicValueEnum<'ctx>>],
+        stack_list_ptrs: &[PointerValue<'ctx>],
+        stack_list_plan: &StackScalarListPlan,
+    ) -> BasicValueEnum<'ctx> {
+        let i64t = self.ctx.i64_type();
+        let f64t = self.ctx.f64_type();
+        let desc = stack_list_plan.lists[list_idx];
+        let hdr_ptr = stack_list_ptrs[list_idx];
+        let data_ptr = self.gep_i8(hdr_ptr, 56, "stack_list_data");
+        let data_i64 = self
+            .builder
+            .build_ptr_to_int(data_ptr, i64t, "stack_list_data_i64")
+            .expect("stack_list data ptrtoint");
+
+        let initial_len = match desc.kind {
+            StackScalarListInitKind::WithCapacity => 0u64,
+            StackScalarListInitKind::FillI64 | StackScalarListInitKind::FillF64 => desc.cap as u64,
+        };
+        let flags_bits = runtime::LIST_FLAG_STATIC_TYPED
+            | runtime::LIST_FLAG_INLINE_BUF
+            | runtime::LIST_FLAG_ACYCLIC;
+
+        let hdr_words: [(i64, IntValue<'ctx>); 7] = [
+            (0, i64t.const_int((i64::MAX / 4) as u64, false)),
+            (8, i64t.const_int(initial_len, false)),
+            (16, data_i64),
+            (24, i64t.const_int(desc.cap as u64, false)),
+            (32, i64t.const_int(desc.elem_tag as u64, true)),
+            (40, i64t.const_int(flags_bits, false)),
+            (48, i64t.const_zero()),
+        ];
+        for (off, word) in hdr_words {
+            let (slot_p, tbaa_tag) = if off == 0 {
+                (hdr_ptr, self.tbaa.arc_rc)
+            } else {
+                (self.gep_i8(hdr_ptr, off, "stack_list_hdr_slot"), self.tbaa.list_hdr)
+            };
+            self.build_tbaa_store(slot_p, word, tbaa_tag, 8);
+        }
+
+        if desc.cap > 0
+            && matches!(
+                desc.kind,
+                StackScalarListInitKind::FillI64 | StackScalarListInitKind::FillF64
+            )
+        {
+            if desc.is_packed_bool() {
+                let raw = self
+                    .load_operand_as(func, &args[1], values, i64t.into())
+                    .into_int_value();
+                let nz = self
+                    .builder
+                    .build_int_compare(
+                        IntPredicate::NE,
+                        raw,
+                        i64t.const_zero(),
+                        "stack_list_bool_nz",
+                    )
+                    .expect("ne");
+                let fill_byte = self
+                    .builder
+                    .build_int_z_extend(nz, self.ctx.i8_type(), "stack_list_bool_i8")
+                    .expect("zext");
+                let byte_len = i64t.const_int(desc.cap as u64, false);
+                self.builder
+                    .build_memset(data_ptr, 8, fill_byte, byte_len)
+                    .expect("stack_list bool memset");
+            } else {
+                let (fill_val, data_tbaa, is_const_zero): (
+                    BasicValueEnum<'ctx>,
+                    MetadataValue<'ctx>,
+                    bool,
+                ) = match desc.kind {
+                    StackScalarListInitKind::FillI64 => {
+                        let raw = self
+                            .load_operand_as(func, &args[1], values, i64t.into())
+                            .into_int_value();
+                        let is_zero = raw.get_zero_extended_constant() == Some(0);
+                        (raw.as_basic_value_enum(), self.tbaa.list_data_word, is_zero)
+                    }
+                    StackScalarListInitKind::FillF64 => {
+                        let v = self.load_operand_as(func, &args[0], values, f64t.into());
+                        let is_zero = matches!(
+                            args[0].kind,
+                            LowOperandKind::ConstFloat(f) if f.to_bits() == 0
+                        );
+                        (v, self.tbaa.list_data_f64, is_zero)
+                    }
+                    StackScalarListInitKind::WithCapacity => unreachable!(),
+                };
+
+                if is_const_zero {
+                    let byte_len = i64t.const_int((desc.cap * 8) as u64, false);
+                    self.builder
+                        .build_memset(data_ptr, 8, self.ctx.i8_type().const_zero(), byte_len)
+                        .expect("stack_list memset");
+                } else {
+                    let function = self.current_function();
+                    let pre_bb = self.builder.get_insert_block().expect("fill pre");
+                    let loop_bb = self.ctx.append_basic_block(function, "stack_list_fill_loop");
+                    let done_bb = self.ctx.append_basic_block(function, "stack_list_fill_done");
+                    self.builder
+                        .build_unconditional_branch(loop_bb)
+                        .expect("fill br");
+
+                    self.builder.position_at_end(loop_bb);
+                    let idx_phi = self
+                        .builder
+                        .build_phi(i64t, "stack_list_fill_i")
+                        .expect("fill phi");
+                    let idx = idx_phi.as_basic_value().into_int_value();
+                    let byte_off = self
+                        .builder
+                        .build_left_shift(idx, i64t.const_int(3, false), "stack_list_fill_off")
+                        .expect("shl");
+                    let elem_ptr = unsafe {
+                        self.builder
+                            .build_in_bounds_gep(
+                                self.ctx.i8_type(),
+                                data_ptr,
+                                &[byte_off],
+                                "stack_list_fill_ptr",
+                            )
+                            .expect("gep")
+                    };
+                    self.build_tbaa_store(elem_ptr, fill_val, data_tbaa, 8);
+                    let next_idx = self
+                        .builder
+                        .build_int_nuw_add(idx, i64t.const_int(1, false), "stack_list_fill_next")
+                        .expect("add");
+                    let cont = self
+                        .builder
+                        .build_int_compare(
+                            IntPredicate::ULT,
+                            next_idx,
+                            i64t.const_int(desc.cap as u64, false),
+                            "stack_list_fill_cont",
+                        )
+                        .expect("ult");
+                    let zero = i64t.const_zero();
+                    idx_phi.add_incoming(&[(&zero, pre_bb), (&next_idx, loop_bb)]);
+                    self.build_branch_weighted(cont, loop_bb, done_bb, true);
+
+                    self.builder.position_at_end(done_bb);
+                }
+            }
+        }
+
+        self.builder
+            .build_ptr_to_int(hdr_ptr, i64t, "stack_list_hdr_i64")
+            .expect("stack_list hdr ptrtoint")
+            .as_basic_value_enum()
     }
 
     fn emit_global_str_lit(&self, text: &str, immortal: bool) -> BasicValueEnum<'ctx> {
@@ -1302,9 +1697,7 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
         let start_bb = self.builder.get_insert_block().expect("immortal start");
         let init_bb = self.ctx.append_basic_block(function, "immortal_init");
         let done_bb = self.ctx.append_basic_block(function, "immortal_done");
-        self.builder
-            .build_conditional_branch(is_init, done_bb, init_bb)
-            .expect("immortal br");
+        self.build_branch_weighted(is_init, done_bb, init_bb, true);
 
         self.builder.position_at_end(init_bb);
         let created = self
@@ -1511,6 +1904,7 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
         result_ty: LowType,
         values: &[Option<BasicValueEnum<'ctx>>],
         slot_ptrs: &HashMap<u32, (PointerValue<'ctx>, LowStackSlot)>,
+        stack_list_plan: &StackScalarListPlan,
         direct_slot_of: &HashMap<LowValueId, u32>,
         ptr_offset_values: &HashSet<LowValueId>,
     ) -> Result<BasicValueEnum<'ctx>, String> {
@@ -1564,11 +1958,16 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
                         v.into()
                     })
                     .collect();
+                let call_name = if fn_val.get_type().get_return_type().is_none() {
+                    ""
+                } else {
+                    "call"
+                };
                 let site = self
                     .builder
-                    .build_call(fn_val, &call_args, "call")
+                    .build_call(fn_val, &call_args, call_name)
                     .expect("build_call");
-                if result_ty == LowType::Void {
+                if result_ty == LowType::Void || fn_val.get_type().get_return_type().is_none() {
                     i64t.const_zero().as_basic_value_enum()
                 } else {
                     match site.try_as_basic_value().left() {
@@ -1630,8 +2029,18 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
                     args,
                     values,
                     slot_ptrs,
+                    stack_list_plan,
                     direct_slot_of,
                     ptr_offset_values,
+                ) {
+                    val
+                } else if let Some(val) = self.try_emit_low_typed_list_push_fast_path(
+                    func,
+                    block_id,
+                    inst_idx,
+                    name,
+                    args,
+                    values,
                 ) {
                     val
                 } else {
@@ -1891,6 +2300,7 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
         args: &[LowOperand],
         values: &[Option<BasicValueEnum<'ctx>>],
         slot_ptrs: &HashMap<u32, (PointerValue<'ctx>, LowStackSlot)>,
+        stack_list_plan: &StackScalarListPlan,
         direct_slot_of: &HashMap<LowValueId, u32>,
         ptr_offset_values: &HashSet<LowValueId>,
     ) -> Option<BasicValueEnum<'ctx>> {
@@ -1901,11 +2311,15 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
                 let ptr = self
                     .load_operand_as(func, args.first()?, values, i64t.into())
                     .into_int_value();
-                Some(self.emit_nullable_i64_header_load(
-                    ptr,
-                    TALQOR_CONTAINER_LEN_OFFSET as i64,
-                    "rtfast_len",
-                ))
+                if name == "talqor_intrinsic_list_len_known" {
+                    Some(self.emit_low_list_len_and_cache(ptr))
+                } else {
+                    Some(self.emit_nullable_i64_header_load(
+                        ptr,
+                        TALQOR_CONTAINER_LEN_OFFSET as i64,
+                        "rtfast_len",
+                    ))
+                }
             }
             BackendRuntimeFastPath::GuardedVectorLoad => {
                 let ptr = self
@@ -2197,8 +2611,9 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
                 let is_f64 = name == "talqor_intrinsic_typed_list_load_f64";
                 let is_ptr = name == "talqor_intrinsic_typed_list_load_ptr";
                 let elem_ty: BasicTypeEnum<'ctx> = if is_f64 { f64t.into() } else { i64t.into() };
+                let list_op = args.first()?;
                 let list_val = self
-                    .load_operand_as(func, args.first()?, values, i64t.into())
+                    .load_operand_as(func, list_op, values, i64t.into())
                     .into_int_value();
                 let idx_val = self
                     .load_operand_as(func, args.get(1)?, values, i64t.into())
@@ -2208,6 +2623,11 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
                 } else {
                     (None, const_int_low(args.get(2)?)?)
                 };
+                if !is_f64 && !is_ptr && stack_list_plan.is_packed_bool_operand(list_op) {
+                    return Some(self.emit_low_packed_bool_list_load(
+                        list_val, idx_val, check_mode,
+                    ));
+                }
                 Some(self.emit_low_typed_list_load(
                     elem_ty, is_f64, retain_tag, list_val, idx_val, check_mode,
                 ))
@@ -2215,14 +2635,23 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
             BackendRuntimeFastPath::TypedListStoreI64 | BackendRuntimeFastPath::TypedListStoreF64 => {
                 let is_f64 = name == "talqor_intrinsic_typed_list_store_f64";
                 let elem_ty: BasicTypeEnum<'ctx> = if is_f64 { f64t.into() } else { i64t.into() };
+                let list_op = args.first()?;
                 let list_val = self
-                    .load_operand_as(func, args.first()?, values, i64t.into())
+                    .load_operand_as(func, list_op, values, i64t.into())
                     .into_int_value();
                 let idx_val = self
                     .load_operand_as(func, args.get(1)?, values, i64t.into())
                     .into_int_value();
                 let val = self.load_operand_as(func, args.get(2)?, values, elem_ty);
                 let check_mode = const_int_low(args.get(3)?)?;
+                if !is_f64 && stack_list_plan.is_packed_bool_operand(list_op) {
+                    return Some(self.emit_low_packed_bool_list_store(
+                        list_val,
+                        idx_val,
+                        val.into_int_value(),
+                        check_mode,
+                    ));
+                }
                 Some(self.emit_low_typed_list_scalar_store(
                     list_val, idx_val, val, is_f64, check_mode,
                 ))
@@ -2411,9 +2840,7 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
                 let null_bb = self.ctx.append_basic_block(function, "mem_null_err");
                 let load_bb = self.ctx.append_basic_block(function, "mem_nonnull");
                 let done_bb = self.ctx.append_basic_block(function, "mem_done");
-                self.builder
-                    .build_conditional_branch(is_null, null_bb, load_bb)
-                    .expect("null br");
+                self.build_branch_weighted(is_null, null_bb, load_bb, false);
 
                 self.builder.position_at_end(null_bb);
                 self.call_rt("talqor_null_obj_error", &[], true);
@@ -2488,9 +2915,7 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
                 let null_bb = self.ctx.append_basic_block(function, "mem_null_err");
                 let store_bb = self.ctx.append_basic_block(function, "mem_nonnull");
                 let done_bb = self.ctx.append_basic_block(function, "mem_done");
-                self.builder
-                    .build_conditional_branch(is_null, null_bb, store_bb)
-                    .expect("null br");
+                self.build_branch_weighted(is_null, null_bb, store_bb, false);
 
                 self.builder.position_at_end(null_bb);
                 self.call_rt("talqor_null_obj_error", &[], true);
@@ -2598,9 +3023,7 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
                 let null_bb = self.ctx.append_basic_block(function, "obj_null_err");
                 let store_bb = self.ctx.append_basic_block(function, "obj_nonnull");
                 let done_bb = self.ctx.append_basic_block(function, "obj_done");
-                self.builder
-                    .build_conditional_branch(is_null, null_bb, store_bb)
-                    .expect("null br");
+                self.build_branch_weighted(is_null, null_bb, store_bb, false);
 
                 self.builder.position_at_end(null_bb);
                 if needs_null_drop {
@@ -2640,12 +3063,165 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
         }
     }
 
+    fn emit_low_list_len_and_cache(&self, list_val: IntValue<'ctx>) -> BasicValueEnum<'ctx> {
+        let list_key = list_val.as_value_ref() as usize;
+        if self.enable_tlist_hdr_cache.get() {
+            if let Some(&cached_len) = self.cached_tlist_lens.borrow().get(&list_key) {
+                return cached_len.as_basic_value_enum();
+            }
+        }
+        if !self.enable_tlist_hdr_cache.get() {
+            return self.emit_nullable_i64_header_load(
+                list_val,
+                TALQOR_CONTAINER_LEN_OFFSET as i64,
+                "rtfast_len",
+            );
+        }
+        let i64t = self.ctx.i64_type();
+        let zero = i64t.const_zero();
+        let ptr_ty = self.ctx.ptr_type(AddressSpace::default());
+        let null_ptr = ptr_ty.const_null();
+        let function = self.current_function();
+        let is_null = self
+            .builder
+            .build_int_compare(IntPredicate::EQ, list_val, zero, "hdr_is_null")
+            .expect("eq");
+        let start_end = self.builder.get_insert_block().expect("start");
+        let load_bb = self.ctx.append_basic_block(function, "hdr_load");
+        let done_bb = self.ctx.append_basic_block(function, "hdr_done");
+        self.build_branch_weighted(is_null, done_bb, load_bb, false);
+
+        self.builder.position_at_end(load_bb);
+        let base_ptr = self.ptr_from_i64(list_val, "hdr_ptr");
+        self.emit_llvm_assume_deref_align(base_ptr, TALQOR_LIST_DEREF_BYTES);
+        let len_ptr = self.gep_i8(
+            base_ptr,
+            i64::from(TALQOR_CONTAINER_LEN_OFFSET),
+            "hdr_len_ptr",
+        );
+        let loaded_len = self
+            .build_tbaa_load(i64t.into(), len_ptr, self.tbaa.list_hdr, 8, "rtfast_len")
+            .into_int_value();
+        let need_data = !self.cached_tlist_data_ptrs.borrow().contains_key(&list_key);
+        let loaded_data = need_data.then(|| {
+            let data_slot = self.gep_i8(
+                base_ptr,
+                i64::from(TALQOR_LIST_DATA_PTR_OFFSET),
+                "hdr_data_slot",
+            );
+            let data_i64 = self
+                .build_tbaa_load(
+                    i64t.into(),
+                    data_slot,
+                    self.tbaa.list_hdr,
+                    8,
+                    "hdr_data_i64",
+                )
+                .into_int_value();
+            self.ptr_from_i64(data_i64, "hdr_data_ptr")
+        });
+        let load_end = self.builder.get_insert_block().expect("load end");
+        self.builder
+            .build_unconditional_branch(done_bb)
+            .expect("br");
+
+        self.builder.position_at_end(done_bb);
+        let len_phi = self.builder.build_phi(i64t, "hdr_res").expect("phi");
+        len_phi.add_incoming(&[(&zero, start_end), (&loaded_len, load_end)]);
+        let len_val = len_phi.as_basic_value().into_int_value();
+        self.cached_tlist_lens
+            .borrow_mut()
+            .insert(list_key, len_val);
+        if let Some(dp) = loaded_data {
+            let data_phi = self
+                .builder
+                .build_phi(ptr_ty, "hdr_data_res")
+                .expect("data phi");
+            data_phi.add_incoming(&[(&null_ptr, start_end), (&dp, load_end)]);
+            self.cached_tlist_data_ptrs
+                .borrow_mut()
+                .insert(list_key, data_phi.as_basic_value().into_pointer_value());
+        }
+        len_val.as_basic_value_enum()
+    }
+
+    fn cache_tlist_hdr_mode1(
+        &self,
+        list_val: IntValue<'ctx>,
+        len: IntValue<'ctx>,
+        data_ptr: PointerValue<'ctx>,
+    ) {
+        if !self.enable_tlist_hdr_cache.get() {
+            return;
+        }
+        let list_key = list_val.as_value_ref() as usize;
+        self.cached_tlist_lens
+            .borrow_mut()
+            .entry(list_key)
+            .or_insert(len);
+        self.cached_tlist_data_ptrs
+            .borrow_mut()
+            .entry(list_key)
+            .or_insert(data_ptr);
+    }
+
+    fn cache_tlist_hdr_mode2_at_done(
+        &self,
+        list_val: IntValue<'ctx>,
+        len: IntValue<'ctx>,
+        data_ptr: PointerValue<'ctx>,
+        start_end: BasicBlock<'ctx>,
+        bounds_end: BasicBlock<'ctx>,
+        hit_end: BasicBlock<'ctx>,
+    ) {
+        if !self.enable_tlist_hdr_cache.get() {
+            return;
+        }
+        let list_key = list_val.as_value_ref() as usize;
+        let need_len = !self.cached_tlist_lens.borrow().contains_key(&list_key);
+        let need_data = !self.cached_tlist_data_ptrs.borrow().contains_key(&list_key);
+        if need_len {
+            let i64t = self.ctx.i64_type();
+            let zero = i64t.const_zero();
+            let len_phi = self
+                .builder
+                .build_phi(i64t, "tlist_cached_len")
+                .expect("len phi");
+            len_phi.add_incoming(&[(&zero, start_end), (&len, bounds_end), (&len, hit_end)]);
+            self.cached_tlist_lens
+                .borrow_mut()
+                .insert(list_key, len_phi.as_basic_value().into_int_value());
+        }
+        if need_data {
+            let ptr_ty = self.ctx.ptr_type(AddressSpace::default());
+            let null_ptr = ptr_ty.const_null();
+            let data_phi = self
+                .builder
+                .build_phi(ptr_ty, "tlist_cached_data")
+                .expect("data phi");
+            data_phi.add_incoming(&[
+                (&null_ptr, start_end),
+                (&data_ptr, bounds_end),
+                (&data_ptr, hit_end),
+            ]);
+            self.cached_tlist_data_ptrs
+                .borrow_mut()
+                .insert(list_key, data_phi.as_basic_value().into_pointer_value());
+        }
+    }
+
     fn emit_low_typed_list_elem_ptr(
         &self,
         list_val: IntValue<'ctx>,
         norm_idx: IntValue<'ctx>,
         assume_nonnull_hdr: bool,
     ) -> PointerValue<'ctx> {
+        let list_key = list_val.as_value_ref() as usize;
+        if self.enable_tlist_hdr_cache.get() {
+            if let Some(&cached_data) = self.cached_tlist_data_ptrs.borrow().get(&list_key) {
+                return self.emit_low_typed_list_elem_ptr_from_data(cached_data, norm_idx);
+            }
+        }
         let i64t = self.ctx.i64_type();
         let list_ptr = self.ptr_from_i64(list_val, "tlist_ptr");
         if assume_nonnull_hdr {
@@ -2666,6 +3242,11 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
             )
             .into_int_value();
         let data_ptr = self.ptr_from_i64(data_i64, "tlist_data_ptr");
+        if self.enable_tlist_hdr_cache.get() {
+            self.cached_tlist_data_ptrs
+                .borrow_mut()
+                .insert(list_key, data_ptr);
+        }
         self.emit_low_typed_list_elem_ptr_from_data(data_ptr, norm_idx)
     }
 
@@ -2673,28 +3254,82 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
         &self,
         list_val: IntValue<'ctx>,
         idx_val: IntValue<'ctx>,
-    ) -> (IntValue<'ctx>, IntValue<'ctx>, PointerValue<'ctx>) {
+    ) -> (
+        IntValue<'ctx>,
+        IntValue<'ctx>,
+        IntValue<'ctx>,
+        PointerValue<'ctx>,
+    ) {
         let i64t = self.ctx.i64_type();
-        let (hdr_ptr, norm, ok) =
-            self.emit_low_container_bounds_check(list_val, idx_val, TALQOR_LIST_DEREF_BYTES);
+        let zero = i64t.const_zero();
+        let list_key = list_val.as_value_ref() as usize;
+        let cached_len = if self.enable_tlist_hdr_cache.get() {
+            self.cached_tlist_lens.borrow().get(&list_key).copied()
+        } else {
+            None
+        };
+        let cached_data = if self.enable_tlist_hdr_cache.get() {
+            self.cached_tlist_data_ptrs.borrow().get(&list_key).copied()
+        } else {
+            None
+        };
+        let hdr_ptr = (cached_len.is_none() || cached_data.is_none()).then(|| {
+            let p = self.ptr_from_i64(list_val, "tlist_hdr_ptr");
+            self.emit_llvm_assume_deref_align(p, TALQOR_LIST_DEREF_BYTES);
+            p
+        });
+        let len = match cached_len {
+            Some(l) => l,
+            None => {
+                let len_ptr = self.gep_i8(
+                    hdr_ptr.expect("hdr_ptr"),
+                    i64::from(TALQOR_CONTAINER_LEN_OFFSET),
+                    "tlist_len_ptr",
+                );
+                self.build_tbaa_load(i64t.into(), len_ptr, self.tbaa.list_hdr, 8, "tlist_len")
+                    .into_int_value()
+            }
+        };
+        let is_neg = self
+            .builder
+            .build_int_compare(IntPredicate::SLT, idx_val, zero, "tlist_idx_neg")
+            .expect("slt");
+        let idx_plus_len = self
+            .builder
+            .build_int_add(idx_val, len, "tlist_idx_add_len")
+            .expect("add");
+        let norm = self
+            .builder
+            .build_select(is_neg, idx_plus_len, idx_val, "tlist_idx_norm")
+            .expect("sel")
+            .into_int_value();
+        let ok = self
+            .builder
+            .build_int_compare(IntPredicate::ULT, norm, len, "tlist_in_bounds")
+            .expect("ult");
         // Hoist `data_ptr` load into the post-null-check bounds block (header is already
         // `dereferenceable(56)`) so LLVM CSEs repeated `data_ptr` loads across adjacent accesses.
-        let data_slot_ptr = self.gep_i8(
-            hdr_ptr,
-            i64::from(TALQOR_LIST_DATA_PTR_OFFSET),
-            "tlist_data_slot",
-        );
-        let data_i64 = self
-            .build_tbaa_load(
-                i64t.into(),
-                data_slot_ptr,
-                self.tbaa.list_hdr,
-                8,
-                "tlist_data_i64",
-            )
-            .into_int_value();
-        let data_ptr = self.ptr_from_i64(data_i64, "tlist_data_ptr");
-        (norm, ok, data_ptr)
+        let data_ptr = match cached_data {
+            Some(dp) => dp,
+            None => {
+                let data_slot_ptr = self.gep_i8(
+                    hdr_ptr.expect("hdr_ptr"),
+                    i64::from(TALQOR_LIST_DATA_PTR_OFFSET),
+                    "tlist_data_slot",
+                );
+                let data_i64 = self
+                    .build_tbaa_load(
+                        i64t.into(),
+                        data_slot_ptr,
+                        self.tbaa.list_hdr,
+                        8,
+                        "tlist_data_i64",
+                    )
+                    .into_int_value();
+                self.ptr_from_i64(data_i64, "tlist_data_ptr")
+            }
+        };
+        (norm, ok, len, data_ptr)
     }
 
     fn emit_low_container_bounds_check(
@@ -2754,9 +3389,19 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
         } else {
             self.ctx.i64_type().const_zero().as_basic_value_enum()
         };
+        let ptr_ty = self.ctx.ptr_type(AddressSpace::default());
+        let null_ptr = ptr_ty.const_null();
+        let slot_key = (
+            list_val.as_value_ref() as usize,
+            idx_val.as_value_ref() as usize,
+            8u8,
+        );
         match check_mode {
             0 => {
                 let elem_ptr = self.emit_low_typed_list_elem_ptr(list_val, idx_val, true);
+                self.checked_tlist_slots
+                    .borrow_mut()
+                    .insert(slot_key, elem_ptr);
                 let loaded = self.build_tbaa_load(elem_ty, elem_ptr, data_tbaa, 8, "tlist_val");
                 if let Some(tag) = retain_tag {
                     self.emit_low_llvm_retain_if_nonnull(tag, loaded.into_int_value());
@@ -2764,14 +3409,43 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
                 loaded
             }
             1 => {
+                if let Some(&cached_elem) = self.checked_tlist_slots.borrow().get(&slot_key) {
+                    let function = self.current_function();
+                    let ok = self
+                        .builder
+                        .build_is_not_null(cached_elem, "tlist_cached_ok")
+                        .expect("is_not_null");
+                    let start_end = self.builder.get_insert_block().expect("start");
+                    let hit_bb = self.ctx.append_basic_block(function, "tlist_load_hit");
+                    let done_bb = self.ctx.append_basic_block(function, "tlist_load_done");
+                    self.build_branch_weighted(ok, hit_bb, done_bb, true);
+
+                    self.builder.position_at_end(hit_bb);
+                    let loaded = self.build_tbaa_load(elem_ty, cached_elem, data_tbaa, 8, "tlist_val");
+                    if let Some(tag) = retain_tag {
+                        self.emit_low_llvm_retain_if_nonnull(tag, loaded.into_int_value());
+                    }
+                    let hit_end = self.builder.get_insert_block().expect("hit end");
+                    self.builder
+                        .build_unconditional_branch(done_bb)
+                        .expect("done");
+
+                    self.builder.position_at_end(done_bb);
+                    let phi = self
+                        .builder
+                        .build_phi(elem_ty, "tlist_load_res")
+                        .expect("phi");
+                    phi.add_incoming(&[(&zero_val, start_end), (&loaded, hit_end)]);
+                    return phi.as_basic_value();
+                }
                 let function = self.current_function();
-                let (norm, ok, data_ptr) = self.emit_low_typed_list_bounds_check(list_val, idx_val);
+                let (norm, ok, len, data_ptr) =
+                    self.emit_low_typed_list_bounds_check(list_val, idx_val);
+                self.cache_tlist_hdr_mode1(list_val, len, data_ptr);
                 let start_end = self.builder.get_insert_block().expect("start");
                 let hit_bb = self.ctx.append_basic_block(function, "tlist_load_hit");
                 let done_bb = self.ctx.append_basic_block(function, "tlist_load_done");
-                self.builder
-                    .build_conditional_branch(ok, hit_bb, done_bb)
-                    .expect("br");
+                self.build_branch_weighted(ok, hit_bb, done_bb, true);
 
                 self.builder.position_at_end(hit_bb);
                 let elem_ptr = self.emit_low_typed_list_elem_ptr_from_data(data_ptr, norm);
@@ -2790,9 +3464,46 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
                     .build_phi(elem_ty, "tlist_load_res")
                     .expect("phi");
                 phi.add_incoming(&[(&zero_val, start_end), (&loaded, hit_end)]);
+                let elem_phi = self
+                    .builder
+                    .build_phi(ptr_ty, "tlist_cached_elem")
+                    .expect("elem phi");
+                elem_phi.add_incoming(&[(&null_ptr, start_end), (&elem_ptr, hit_end)]);
+                self.checked_tlist_slots
+                    .borrow_mut()
+                    .insert(slot_key, elem_phi.as_basic_value().into_pointer_value());
                 phi.as_basic_value()
             }
             _ => {
+                if let Some(&cached_elem) = self.checked_tlist_slots.borrow().get(&slot_key) {
+                    let function = self.current_function();
+                    let ok = self
+                        .builder
+                        .build_is_not_null(cached_elem, "tlist_cached_ok")
+                        .expect("is_not_null");
+                    let start_end = self.builder.get_insert_block().expect("start");
+                    let hit_bb = self.ctx.append_basic_block(function, "tlist_load_hit");
+                    let done_bb = self.ctx.append_basic_block(function, "tlist_load_done");
+                    self.build_branch_weighted(ok, hit_bb, done_bb, true);
+
+                    self.builder.position_at_end(hit_bb);
+                    let loaded = self.build_tbaa_load(elem_ty, cached_elem, data_tbaa, 8, "tlist_val");
+                    if let Some(tag) = retain_tag {
+                        self.emit_low_llvm_retain_if_nonnull(tag, loaded.into_int_value());
+                    }
+                    let hit_end = self.builder.get_insert_block().expect("hit end");
+                    self.builder
+                        .build_unconditional_branch(done_bb)
+                        .expect("done");
+
+                    self.builder.position_at_end(done_bb);
+                    let phi = self
+                        .builder
+                        .build_phi(elem_ty, "tlist_load_res")
+                        .expect("phi");
+                    phi.add_incoming(&[(&zero_val, start_end), (&loaded, hit_end)]);
+                    return phi.as_basic_value();
+                }
                 let function = self.current_function();
                 let zero_i64 = self.ctx.i64_type().const_zero();
                 let is_null = self
@@ -2803,16 +3514,13 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
                 let bounds_bb = self.ctx.append_basic_block(function, "tlist_load_bounds");
                 let hit_bb = self.ctx.append_basic_block(function, "tlist_load_hit");
                 let done_bb = self.ctx.append_basic_block(function, "tlist_load_done");
-                self.builder
-                    .build_conditional_branch(is_null, done_bb, bounds_bb)
-                    .expect("br");
+                self.build_branch_weighted(is_null, done_bb, bounds_bb, false);
 
                 self.builder.position_at_end(bounds_bb);
-                let (norm, ok, data_ptr) = self.emit_low_typed_list_bounds_check(list_val, idx_val);
+                let (norm, ok, len, data_ptr) =
+                    self.emit_low_typed_list_bounds_check(list_val, idx_val);
                 let bounds_end = self.builder.get_insert_block().expect("bounds end");
-                self.builder
-                    .build_conditional_branch(ok, hit_bb, done_bb)
-                    .expect("br");
+                self.build_branch_weighted(ok, hit_bb, done_bb, true);
 
                 self.builder.position_at_end(hit_bb);
                 let elem_ptr = self.emit_low_typed_list_elem_ptr_from_data(data_ptr, norm);
@@ -2835,6 +3543,21 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
                     (&zero_val, bounds_end),
                     (&loaded, hit_end),
                 ]);
+                let elem_phi = self
+                    .builder
+                    .build_phi(ptr_ty, "tlist_cached_elem")
+                    .expect("elem phi");
+                elem_phi.add_incoming(&[
+                    (&null_ptr, start_end),
+                    (&null_ptr, bounds_end),
+                    (&elem_ptr, hit_end),
+                ]);
+                self.cache_tlist_hdr_mode2_at_done(
+                    list_val, len, data_ptr, start_end, bounds_end, hit_end,
+                );
+                self.checked_tlist_slots
+                    .borrow_mut()
+                    .insert(slot_key, elem_phi.as_basic_value().into_pointer_value());
                 phi.as_basic_value()
             }
         }
@@ -2854,53 +3577,122 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
             self.tbaa.list_data_word
         };
         let zero_i64 = self.ctx.i64_type().const_zero();
+        let ptr_ty = self.ctx.ptr_type(AddressSpace::default());
+        let null_ptr = ptr_ty.const_null();
+        let slot_key = (
+            list_val.as_value_ref() as usize,
+            idx_val.as_value_ref() as usize,
+            8u8,
+        );
         match check_mode {
             0 => {
                 let elem_ptr = self.emit_low_typed_list_elem_ptr(list_val, idx_val, true);
+                self.checked_tlist_slots
+                    .borrow_mut()
+                    .insert(slot_key, elem_ptr);
                 self.build_tbaa_store(elem_ptr, val, data_tbaa, 8);
                 zero_i64.as_basic_value_enum()
             }
             1 => {
+                if let Some(&cached_elem) = self.checked_tlist_slots.borrow().get(&slot_key) {
+                    let function = self.current_function();
+                    let ok = self
+                        .builder
+                        .build_is_not_null(cached_elem, "tlist_cached_ok")
+                        .expect("is_not_null");
+                    let hit_bb = self.ctx.append_basic_block(function, "tlist_store_hit");
+                    let done_bb = self.ctx.append_basic_block(function, "tlist_store_done");
+                    self.build_branch_weighted(ok, hit_bb, done_bb, true);
+                    self.builder.position_at_end(hit_bb);
+                    self.build_tbaa_store(cached_elem, val, data_tbaa, 8);
+                    self.builder
+                        .build_unconditional_branch(done_bb)
+                        .expect("done");
+                    self.builder.position_at_end(done_bb);
+                    return zero_i64.as_basic_value_enum();
+                }
                 let function = self.current_function();
-                let (norm, ok, data_ptr) = self.emit_low_typed_list_bounds_check(list_val, idx_val);
+                let (norm, ok, len, data_ptr) =
+                    self.emit_low_typed_list_bounds_check(list_val, idx_val);
+                self.cache_tlist_hdr_mode1(list_val, len, data_ptr);
+                let start_end = self.builder.get_insert_block().expect("start");
                 let hit_bb = self.ctx.append_basic_block(function, "tlist_store_hit");
                 let done_bb = self.ctx.append_basic_block(function, "tlist_store_done");
-                self.builder
-                    .build_conditional_branch(ok, hit_bb, done_bb)
-                    .expect("br");
+                self.build_branch_weighted(ok, hit_bb, done_bb, true);
                 self.builder.position_at_end(hit_bb);
                 let elem_ptr = self.emit_low_typed_list_elem_ptr_from_data(data_ptr, norm);
                 self.build_tbaa_store(elem_ptr, val, data_tbaa, 8);
+                let hit_end = self.builder.get_insert_block().expect("hit end");
                 self.builder
                     .build_unconditional_branch(done_bb)
                     .expect("done");
                 self.builder.position_at_end(done_bb);
+                let elem_phi = self
+                    .builder
+                    .build_phi(ptr_ty, "tlist_cached_elem")
+                    .expect("elem phi");
+                elem_phi.add_incoming(&[(&null_ptr, start_end), (&elem_ptr, hit_end)]);
+                self.checked_tlist_slots
+                    .borrow_mut()
+                    .insert(slot_key, elem_phi.as_basic_value().into_pointer_value());
                 zero_i64.as_basic_value_enum()
             }
             _ => {
+                if let Some(&cached_elem) = self.checked_tlist_slots.borrow().get(&slot_key) {
+                    let function = self.current_function();
+                    let ok = self
+                        .builder
+                        .build_is_not_null(cached_elem, "tlist_cached_ok")
+                        .expect("is_not_null");
+                    let hit_bb = self.ctx.append_basic_block(function, "tlist_store_hit");
+                    let done_bb = self.ctx.append_basic_block(function, "tlist_store_done");
+                    self.build_branch_weighted(ok, hit_bb, done_bb, true);
+                    self.builder.position_at_end(hit_bb);
+                    self.build_tbaa_store(cached_elem, val, data_tbaa, 8);
+                    self.builder
+                        .build_unconditional_branch(done_bb)
+                        .expect("done");
+                    self.builder.position_at_end(done_bb);
+                    return zero_i64.as_basic_value_enum();
+                }
                 let function = self.current_function();
                 let is_null = self
                     .builder
                     .build_int_compare(IntPredicate::EQ, list_val, zero_i64, "tlist_is_null")
                     .expect("eq");
+                let start_end = self.builder.get_insert_block().expect("start");
                 let bounds_bb = self.ctx.append_basic_block(function, "tlist_store_bounds");
                 let hit_bb = self.ctx.append_basic_block(function, "tlist_store_hit");
                 let done_bb = self.ctx.append_basic_block(function, "tlist_store_done");
-                self.builder
-                    .build_conditional_branch(is_null, done_bb, bounds_bb)
-                    .expect("br");
+                self.build_branch_weighted(is_null, done_bb, bounds_bb, false);
                 self.builder.position_at_end(bounds_bb);
-                let (norm, ok, data_ptr) = self.emit_low_typed_list_bounds_check(list_val, idx_val);
-                self.builder
-                    .build_conditional_branch(ok, hit_bb, done_bb)
-                    .expect("br");
+                let (norm, ok, len, data_ptr) =
+                    self.emit_low_typed_list_bounds_check(list_val, idx_val);
+                let bounds_end = self.builder.get_insert_block().expect("bounds end");
+                self.build_branch_weighted(ok, hit_bb, done_bb, true);
                 self.builder.position_at_end(hit_bb);
                 let elem_ptr = self.emit_low_typed_list_elem_ptr_from_data(data_ptr, norm);
                 self.build_tbaa_store(elem_ptr, val, data_tbaa, 8);
+                let hit_end = self.builder.get_insert_block().expect("hit end");
                 self.builder
                     .build_unconditional_branch(done_bb)
                     .expect("done");
                 self.builder.position_at_end(done_bb);
+                let elem_phi = self
+                    .builder
+                    .build_phi(ptr_ty, "tlist_cached_elem")
+                    .expect("elem phi");
+                elem_phi.add_incoming(&[
+                    (&null_ptr, start_end),
+                    (&null_ptr, bounds_end),
+                    (&elem_ptr, hit_end),
+                ]);
+                self.cache_tlist_hdr_mode2_at_done(
+                    list_val, len, data_ptr, start_end, bounds_end, hit_end,
+                );
+                self.checked_tlist_slots
+                    .borrow_mut()
+                    .insert(slot_key, elem_phi.as_basic_value().into_pointer_value());
                 zero_i64.as_basic_value_enum()
             }
         }
@@ -2920,6 +3712,13 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
     ) -> BasicValueEnum<'ctx> {
         let i64t = self.ctx.i64_type();
         let zero_i64 = i64t.const_zero();
+        let ptr_ty = self.ctx.ptr_type(AddressSpace::default());
+        let null_ptr = ptr_ty.const_null();
+        let slot_key = (
+            list_val.as_value_ref() as usize,
+            idx_val.as_value_ref() as usize,
+            8u8,
+        );
         let retain_bit = (store_flags & runtime::ARC_STORE_FLAG_RETAIN_NEW) != 0;
         let should_retain_new = retain_bit && !is_const_zero;
         let should_release_old = (store_flags & runtime::ARC_STORE_FLAG_SKIP_RELEASE_OLD) == 0;
@@ -2929,14 +3728,10 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
                 && self.sscc_flags.compress_scc
                 && is_cycle_capable_store_tag(tag);
 
-        let emit_hit = |norm_idx: IntValue<'ctx>, preloaded_data: Option<PointerValue<'ctx>>| {
+        let emit_hit_with_elem = |elem_ptr: PointerValue<'ctx>| {
             if should_retain_new {
                 self.emit_low_llvm_retain_if_nonnull(tag, new_val);
             }
-            let elem_ptr = match preloaded_data {
-                Some(data_ptr) => self.emit_low_typed_list_elem_ptr_from_data(data_ptr, norm_idx),
-                None => self.emit_low_typed_list_elem_ptr(list_val, norm_idx, true),
-            };
             let old_val = (should_release_old || need_old_for_compressed).then(|| {
                 self.build_tbaa_load(
                     i64t.into(),
@@ -2974,78 +3769,787 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
 
         match check_mode {
             0 => {
-                emit_hit(idx_val, None);
+                let elem_ptr = self.emit_low_typed_list_elem_ptr(list_val, idx_val, true);
+                self.checked_tlist_slots
+                    .borrow_mut()
+                    .insert(slot_key, elem_ptr);
+                emit_hit_with_elem(elem_ptr);
                 zero_i64.as_basic_value_enum()
             }
             1 => {
+                if let Some(&cached_elem) = self.checked_tlist_slots.borrow().get(&slot_key) {
+                    let function = self.current_function();
+                    let ok = self
+                        .builder
+                        .build_is_not_null(cached_elem, "tlist_cached_ok")
+                        .expect("is_not_null");
+                    let hit_bb = self.ctx.append_basic_block(function, "tlist_store_hit");
+                    let oob_drop_opt = needs_oob_drop
+                        .then(|| self.ctx.append_basic_block(function, "tlist_oob_drop"));
+                    let done_bb = self.ctx.append_basic_block(function, "tlist_store_done");
+                    let miss_bb = oob_drop_opt.unwrap_or(done_bb);
+                    self.build_branch_weighted(ok, hit_bb, miss_bb, true);
+
+                    self.builder.position_at_end(hit_bb);
+                    emit_hit_with_elem(cached_elem);
+                    self.builder
+                        .build_unconditional_branch(done_bb)
+                        .expect("done");
+
+                    if let Some(oob_bb) = oob_drop_opt {
+                        self.builder.position_at_end(oob_bb);
+                        self.emit_low_llvm_release_if_nonnull(tag, new_val);
+                        self.builder
+                            .build_unconditional_branch(done_bb)
+                            .expect("oob done");
+                    }
+
+                    self.builder.position_at_end(done_bb);
+                    return zero_i64.as_basic_value_enum();
+                }
                 let function = self.current_function();
-                let (norm, ok, data_ptr) = self.emit_low_typed_list_bounds_check(list_val, idx_val);
+                let (norm, ok, len, data_ptr) =
+                    self.emit_low_typed_list_bounds_check(list_val, idx_val);
+                self.cache_tlist_hdr_mode1(list_val, len, data_ptr);
+                let start_end = self.builder.get_insert_block().expect("start");
                 let hit_bb = self.ctx.append_basic_block(function, "tlist_store_hit");
                 let oob_drop_opt = needs_oob_drop
                     .then(|| self.ctx.append_basic_block(function, "tlist_oob_drop"));
                 let done_bb = self.ctx.append_basic_block(function, "tlist_store_done");
                 let miss_bb = oob_drop_opt.unwrap_or(done_bb);
-                self.builder
-                    .build_conditional_branch(ok, hit_bb, miss_bb)
-                    .expect("br");
+                self.build_branch_weighted(ok, hit_bb, miss_bb, true);
 
                 self.builder.position_at_end(hit_bb);
-                emit_hit(norm, Some(data_ptr));
+                let elem_ptr = self.emit_low_typed_list_elem_ptr_from_data(data_ptr, norm);
+                emit_hit_with_elem(elem_ptr);
+                let hit_end = self.builder.get_insert_block().expect("hit end");
                 self.builder
                     .build_unconditional_branch(done_bb)
                     .expect("done");
 
-                if let Some(oob_bb) = oob_drop_opt {
+                let oob_end_opt = oob_drop_opt.map(|oob_bb| {
                     self.builder.position_at_end(oob_bb);
                     self.emit_low_llvm_release_if_nonnull(tag, new_val);
+                    let end = self.builder.get_insert_block().expect("oob end");
                     self.builder
                         .build_unconditional_branch(done_bb)
                         .expect("oob done");
-                }
+                    end
+                });
 
                 self.builder.position_at_end(done_bb);
+                let elem_phi = self
+                    .builder
+                    .build_phi(ptr_ty, "tlist_cached_elem")
+                    .expect("elem phi");
+                if let Some(oob_end) = oob_end_opt {
+                    elem_phi.add_incoming(&[(&null_ptr, oob_end), (&elem_ptr, hit_end)]);
+                } else {
+                    elem_phi.add_incoming(&[(&null_ptr, start_end), (&elem_ptr, hit_end)]);
+                }
+                self.checked_tlist_slots
+                    .borrow_mut()
+                    .insert(slot_key, elem_phi.as_basic_value().into_pointer_value());
                 zero_i64.as_basic_value_enum()
             }
             _ => {
+                if let Some(&cached_elem) = self.checked_tlist_slots.borrow().get(&slot_key) {
+                    let function = self.current_function();
+                    let ok = self
+                        .builder
+                        .build_is_not_null(cached_elem, "tlist_cached_ok")
+                        .expect("is_not_null");
+                    let hit_bb = self.ctx.append_basic_block(function, "tlist_store_hit");
+                    let oob_drop_opt = needs_oob_drop
+                        .then(|| self.ctx.append_basic_block(function, "tlist_oob_drop"));
+                    let done_bb = self.ctx.append_basic_block(function, "tlist_store_done");
+                    let miss_bb = oob_drop_opt.unwrap_or(done_bb);
+                    self.build_branch_weighted(ok, hit_bb, miss_bb, true);
+
+                    self.builder.position_at_end(hit_bb);
+                    emit_hit_with_elem(cached_elem);
+                    self.builder
+                        .build_unconditional_branch(done_bb)
+                        .expect("done");
+
+                    if let Some(oob_bb) = oob_drop_opt {
+                        self.builder.position_at_end(oob_bb);
+                        self.emit_low_llvm_release_if_nonnull(tag, new_val);
+                        self.builder
+                            .build_unconditional_branch(done_bb)
+                            .expect("oob done");
+                    }
+
+                    self.builder.position_at_end(done_bb);
+                    return zero_i64.as_basic_value_enum();
+                }
                 let function = self.current_function();
                 let is_null = self
                     .builder
                     .build_int_compare(IntPredicate::EQ, list_val, zero_i64, "tlist_is_null")
                     .expect("eq");
+                let start_end = self.builder.get_insert_block().expect("start");
                 let bounds_bb = self.ctx.append_basic_block(function, "tlist_store_bounds");
                 let hit_bb = self.ctx.append_basic_block(function, "tlist_store_hit");
                 let oob_drop_opt = needs_oob_drop
                     .then(|| self.ctx.append_basic_block(function, "tlist_oob_drop"));
                 let done_bb = self.ctx.append_basic_block(function, "tlist_store_done");
                 let miss_bb = oob_drop_opt.unwrap_or(done_bb);
-                self.builder
-                    .build_conditional_branch(is_null, miss_bb, bounds_bb)
-                    .expect("br");
+                self.build_branch_weighted(is_null, miss_bb, bounds_bb, false);
 
                 self.builder.position_at_end(bounds_bb);
-                let (norm, ok, data_ptr) = self.emit_low_typed_list_bounds_check(list_val, idx_val);
-                self.builder
-                    .build_conditional_branch(ok, hit_bb, miss_bb)
-                    .expect("br");
+                let (norm, ok, len, data_ptr) =
+                    self.emit_low_typed_list_bounds_check(list_val, idx_val);
+                let bounds_end = self.builder.get_insert_block().expect("bounds end");
+                self.build_branch_weighted(ok, hit_bb, miss_bb, true);
 
                 self.builder.position_at_end(hit_bb);
-                emit_hit(norm, Some(data_ptr));
+                let elem_ptr = self.emit_low_typed_list_elem_ptr_from_data(data_ptr, norm);
+                emit_hit_with_elem(elem_ptr);
+                let hit_end = self.builder.get_insert_block().expect("hit end");
                 self.builder
                     .build_unconditional_branch(done_bb)
                     .expect("done");
 
-                if let Some(oob_bb) = oob_drop_opt {
+                let oob_end_opt = oob_drop_opt.map(|oob_bb| {
                     self.builder.position_at_end(oob_bb);
                     self.emit_low_llvm_release_if_nonnull(tag, new_val);
+                    let end = self.builder.get_insert_block().expect("oob end");
                     self.builder
                         .build_unconditional_branch(done_bb)
                         .expect("oob done");
-                }
+                    end
+                });
 
                 self.builder.position_at_end(done_bb);
+                let elem_phi = self
+                    .builder
+                    .build_phi(ptr_ty, "tlist_cached_elem")
+                    .expect("elem phi");
+                if let Some(oob_end) = oob_end_opt {
+                    elem_phi.add_incoming(&[(&null_ptr, oob_end), (&elem_ptr, hit_end)]);
+                } else {
+                    elem_phi.add_incoming(&[
+                        (&null_ptr, start_end),
+                        (&null_ptr, bounds_end),
+                        (&elem_ptr, hit_end),
+                    ]);
+                    self.cache_tlist_hdr_mode2_at_done(
+                        list_val, len, data_ptr, start_end, bounds_end, hit_end,
+                    );
+                }
+                self.checked_tlist_slots
+                    .borrow_mut()
+                    .insert(slot_key, elem_phi.as_basic_value().into_pointer_value());
                 zero_i64.as_basic_value_enum()
             }
         }
+    }
+
+    fn emit_low_packed_bool_list_elem_ptr_from_data(
+        &self,
+        data_ptr: PointerValue<'ctx>,
+        norm_idx: IntValue<'ctx>,
+    ) -> PointerValue<'ctx> {
+        unsafe {
+            self.builder
+                .build_in_bounds_gep(self.ctx.i8_type(), data_ptr, &[norm_idx], "tlist_belem_ptr")
+                .expect("gep")
+        }
+    }
+
+    fn emit_low_packed_bool_list_elem_ptr(
+        &self,
+        list_val: IntValue<'ctx>,
+        norm_idx: IntValue<'ctx>,
+    ) -> PointerValue<'ctx> {
+        let list_key = list_val.as_value_ref() as usize;
+        if self.enable_tlist_hdr_cache.get() {
+            if let Some(&cached_data) = self.cached_tlist_data_ptrs.borrow().get(&list_key) {
+                return self.emit_low_packed_bool_list_elem_ptr_from_data(cached_data, norm_idx);
+            }
+        }
+        let i64t = self.ctx.i64_type();
+        let list_ptr = self.ptr_from_i64(list_val, "tlist_ptr");
+        self.emit_llvm_assume_deref_align(list_ptr, TALQOR_LIST_DEREF_BYTES);
+        let data_slot_ptr = self.gep_i8(
+            list_ptr,
+            i64::from(TALQOR_LIST_DATA_PTR_OFFSET),
+            "tlist_data_slot",
+        );
+        let data_i64 = self
+            .build_tbaa_load(
+                i64t.into(),
+                data_slot_ptr,
+                self.tbaa.list_hdr,
+                8,
+                "tlist_data_i64",
+            )
+            .into_int_value();
+        let data_ptr = self.ptr_from_i64(data_i64, "tlist_data_ptr");
+        if self.enable_tlist_hdr_cache.get() {
+            self.cached_tlist_data_ptrs
+                .borrow_mut()
+                .insert(list_key, data_ptr);
+        }
+        self.emit_low_packed_bool_list_elem_ptr_from_data(data_ptr, norm_idx)
+    }
+
+    fn emit_low_packed_bool_list_load(
+        &self,
+        list_val: IntValue<'ctx>,
+        idx_val: IntValue<'ctx>,
+        check_mode: i64,
+    ) -> BasicValueEnum<'ctx> {
+        let i64t = self.ctx.i64_type();
+        let i8t = self.ctx.i8_type();
+        let zero_val = i64t.const_zero().as_basic_value_enum();
+        let ptr_ty = self.ctx.ptr_type(AddressSpace::default());
+        let null_ptr = ptr_ty.const_null();
+        let slot_key = (
+            list_val.as_value_ref() as usize,
+            idx_val.as_value_ref() as usize,
+            1u8,
+        );
+        let load_byte_as_i64 = |elem_ptr: PointerValue<'ctx>| -> BasicValueEnum<'ctx> {
+            let b = self
+                .build_tbaa_load(
+                    i8t.into(),
+                    elem_ptr,
+                    self.tbaa.list_data_word,
+                    1,
+                    "tlist_bval",
+                )
+                .into_int_value();
+            self.builder
+                .build_int_z_extend(b, i64t, "tlist_bool_i64")
+                .expect("zext")
+                .as_basic_value_enum()
+        };
+        match check_mode {
+            0 => {
+                let elem_ptr = self.emit_low_packed_bool_list_elem_ptr(list_val, idx_val);
+                self.checked_tlist_slots
+                    .borrow_mut()
+                    .insert(slot_key, elem_ptr);
+                load_byte_as_i64(elem_ptr)
+            }
+            1 => {
+                if let Some(&cached_elem) = self.checked_tlist_slots.borrow().get(&slot_key) {
+                    let function = self.current_function();
+                    let ok = self
+                        .builder
+                        .build_is_not_null(cached_elem, "tlist_cached_ok")
+                        .expect("is_not_null");
+                    let start_end = self.builder.get_insert_block().expect("start");
+                    let hit_bb = self.ctx.append_basic_block(function, "tlist_bload_hit");
+                    let done_bb = self.ctx.append_basic_block(function, "tlist_bload_done");
+                    self.build_branch_weighted(ok, hit_bb, done_bb, true);
+
+                    self.builder.position_at_end(hit_bb);
+                    let loaded = load_byte_as_i64(cached_elem);
+                    let hit_end = self.builder.get_insert_block().expect("hit end");
+                    self.builder
+                        .build_unconditional_branch(done_bb)
+                        .expect("done");
+
+                    self.builder.position_at_end(done_bb);
+                    let phi = self
+                        .builder
+                        .build_phi(i64t, "tlist_bload_res")
+                        .expect("phi");
+                    phi.add_incoming(&[(&zero_val, start_end), (&loaded, hit_end)]);
+                    return phi.as_basic_value();
+                }
+                let function = self.current_function();
+                let (norm, ok, len, data_ptr) =
+                    self.emit_low_typed_list_bounds_check(list_val, idx_val);
+                self.cache_tlist_hdr_mode1(list_val, len, data_ptr);
+                let start_end = self.builder.get_insert_block().expect("start");
+                let hit_bb = self.ctx.append_basic_block(function, "tlist_bload_hit");
+                let done_bb = self.ctx.append_basic_block(function, "tlist_bload_done");
+                self.build_branch_weighted(ok, hit_bb, done_bb, true);
+
+                self.builder.position_at_end(hit_bb);
+                let elem_ptr = self.emit_low_packed_bool_list_elem_ptr_from_data(data_ptr, norm);
+                let loaded = load_byte_as_i64(elem_ptr);
+                let hit_end = self.builder.get_insert_block().expect("hit end");
+                self.builder
+                    .build_unconditional_branch(done_bb)
+                    .expect("done");
+
+                self.builder.position_at_end(done_bb);
+                let phi = self
+                    .builder
+                    .build_phi(i64t, "tlist_bload_res")
+                    .expect("phi");
+                phi.add_incoming(&[(&zero_val, start_end), (&loaded, hit_end)]);
+                let elem_phi = self
+                    .builder
+                    .build_phi(ptr_ty, "tlist_cached_belem")
+                    .expect("elem phi");
+                elem_phi.add_incoming(&[(&null_ptr, start_end), (&elem_ptr, hit_end)]);
+                self.checked_tlist_slots
+                    .borrow_mut()
+                    .insert(slot_key, elem_phi.as_basic_value().into_pointer_value());
+                phi.as_basic_value()
+            }
+            _ => {
+                if let Some(&cached_elem) = self.checked_tlist_slots.borrow().get(&slot_key) {
+                    let function = self.current_function();
+                    let ok = self
+                        .builder
+                        .build_is_not_null(cached_elem, "tlist_cached_ok")
+                        .expect("is_not_null");
+                    let start_end = self.builder.get_insert_block().expect("start");
+                    let hit_bb = self.ctx.append_basic_block(function, "tlist_bload_hit");
+                    let done_bb = self.ctx.append_basic_block(function, "tlist_bload_done");
+                    self.build_branch_weighted(ok, hit_bb, done_bb, true);
+
+                    self.builder.position_at_end(hit_bb);
+                    let loaded = load_byte_as_i64(cached_elem);
+                    let hit_end = self.builder.get_insert_block().expect("hit end");
+                    self.builder
+                        .build_unconditional_branch(done_bb)
+                        .expect("done");
+
+                    self.builder.position_at_end(done_bb);
+                    let phi = self
+                        .builder
+                        .build_phi(i64t, "tlist_bload_res")
+                        .expect("phi");
+                    phi.add_incoming(&[(&zero_val, start_end), (&loaded, hit_end)]);
+                    return phi.as_basic_value();
+                }
+                let function = self.current_function();
+                let zero_i64 = i64t.const_zero();
+                let is_null = self
+                    .builder
+                    .build_int_compare(IntPredicate::EQ, list_val, zero_i64, "tlist_is_null")
+                    .expect("eq");
+                let start_end = self.builder.get_insert_block().expect("start");
+                let bounds_bb = self.ctx.append_basic_block(function, "tlist_bload_bounds");
+                let hit_bb = self.ctx.append_basic_block(function, "tlist_bload_hit");
+                let done_bb = self.ctx.append_basic_block(function, "tlist_bload_done");
+                self.build_branch_weighted(is_null, done_bb, bounds_bb, false);
+
+                self.builder.position_at_end(bounds_bb);
+                let (norm, ok, len, data_ptr) =
+                    self.emit_low_typed_list_bounds_check(list_val, idx_val);
+                let bounds_end = self.builder.get_insert_block().expect("bounds end");
+                self.build_branch_weighted(ok, hit_bb, done_bb, true);
+
+                self.builder.position_at_end(hit_bb);
+                let elem_ptr = self.emit_low_packed_bool_list_elem_ptr_from_data(data_ptr, norm);
+                let loaded = load_byte_as_i64(elem_ptr);
+                let hit_end = self.builder.get_insert_block().expect("hit end");
+                self.builder
+                    .build_unconditional_branch(done_bb)
+                    .expect("done");
+
+                self.builder.position_at_end(done_bb);
+                let phi = self
+                    .builder
+                    .build_phi(i64t, "tlist_bload_res")
+                    .expect("phi");
+                phi.add_incoming(&[
+                    (&zero_val, start_end),
+                    (&zero_val, bounds_end),
+                    (&loaded, hit_end),
+                ]);
+                let elem_phi = self
+                    .builder
+                    .build_phi(ptr_ty, "tlist_cached_belem")
+                    .expect("elem phi");
+                elem_phi.add_incoming(&[
+                    (&null_ptr, start_end),
+                    (&null_ptr, bounds_end),
+                    (&elem_ptr, hit_end),
+                ]);
+                self.cache_tlist_hdr_mode2_at_done(
+                    list_val, len, data_ptr, start_end, bounds_end, hit_end,
+                );
+                self.checked_tlist_slots
+                    .borrow_mut()
+                    .insert(slot_key, elem_phi.as_basic_value().into_pointer_value());
+                phi.as_basic_value()
+            }
+        }
+    }
+
+    fn emit_low_packed_bool_list_store(
+        &self,
+        list_val: IntValue<'ctx>,
+        idx_val: IntValue<'ctx>,
+        val_i64: IntValue<'ctx>,
+        check_mode: i64,
+    ) -> BasicValueEnum<'ctx> {
+        let i64t = self.ctx.i64_type();
+        let i8t = self.ctx.i8_type();
+        let zero_i64 = i64t.const_zero();
+        let ptr_ty = self.ctx.ptr_type(AddressSpace::default());
+        let null_ptr = ptr_ty.const_null();
+        let nz = self
+            .builder
+            .build_int_compare(IntPredicate::NE, val_i64, zero_i64, "tlist_bool_nz")
+            .expect("ne");
+        let val_i8 = self
+            .builder
+            .build_int_z_extend(nz, i8t, "tlist_bool_i8")
+            .expect("zext");
+        let slot_key = (
+            list_val.as_value_ref() as usize,
+            idx_val.as_value_ref() as usize,
+            1u8,
+        );
+        match check_mode {
+            0 => {
+                let elem_ptr = self.emit_low_packed_bool_list_elem_ptr(list_val, idx_val);
+                self.checked_tlist_slots
+                    .borrow_mut()
+                    .insert(slot_key, elem_ptr);
+                self.build_tbaa_store(elem_ptr, val_i8, self.tbaa.list_data_word, 1);
+                zero_i64.as_basic_value_enum()
+            }
+            1 => {
+                if let Some(&cached_elem) = self.checked_tlist_slots.borrow().get(&slot_key) {
+                    let function = self.current_function();
+                    let ok = self
+                        .builder
+                        .build_is_not_null(cached_elem, "tlist_cached_ok")
+                        .expect("is_not_null");
+                    let hit_bb = self.ctx.append_basic_block(function, "tlist_bstore_hit");
+                    let done_bb = self.ctx.append_basic_block(function, "tlist_bstore_done");
+                    self.build_branch_weighted(ok, hit_bb, done_bb, true);
+                    self.builder.position_at_end(hit_bb);
+                    self.build_tbaa_store(cached_elem, val_i8, self.tbaa.list_data_word, 1);
+                    self.builder
+                        .build_unconditional_branch(done_bb)
+                        .expect("done");
+                    self.builder.position_at_end(done_bb);
+                    return zero_i64.as_basic_value_enum();
+                }
+                let function = self.current_function();
+                let (norm, ok, len, data_ptr) =
+                    self.emit_low_typed_list_bounds_check(list_val, idx_val);
+                self.cache_tlist_hdr_mode1(list_val, len, data_ptr);
+                let start_end = self.builder.get_insert_block().expect("start");
+                let hit_bb = self.ctx.append_basic_block(function, "tlist_bstore_hit");
+                let done_bb = self.ctx.append_basic_block(function, "tlist_bstore_done");
+                self.build_branch_weighted(ok, hit_bb, done_bb, true);
+                self.builder.position_at_end(hit_bb);
+                let elem_ptr = self.emit_low_packed_bool_list_elem_ptr_from_data(data_ptr, norm);
+                self.build_tbaa_store(elem_ptr, val_i8, self.tbaa.list_data_word, 1);
+                let hit_end = self.builder.get_insert_block().expect("hit end");
+                self.builder
+                    .build_unconditional_branch(done_bb)
+                    .expect("done");
+                self.builder.position_at_end(done_bb);
+                let elem_phi = self
+                    .builder
+                    .build_phi(ptr_ty, "tlist_cached_belem")
+                    .expect("elem phi");
+                elem_phi.add_incoming(&[(&null_ptr, start_end), (&elem_ptr, hit_end)]);
+                self.checked_tlist_slots
+                    .borrow_mut()
+                    .insert(slot_key, elem_phi.as_basic_value().into_pointer_value());
+                zero_i64.as_basic_value_enum()
+            }
+            _ => {
+                if let Some(&cached_elem) = self.checked_tlist_slots.borrow().get(&slot_key) {
+                    let function = self.current_function();
+                    let ok = self
+                        .builder
+                        .build_is_not_null(cached_elem, "tlist_cached_ok")
+                        .expect("is_not_null");
+                    let hit_bb = self.ctx.append_basic_block(function, "tlist_bstore_hit");
+                    let done_bb = self.ctx.append_basic_block(function, "tlist_bstore_done");
+                    self.build_branch_weighted(ok, hit_bb, done_bb, true);
+                    self.builder.position_at_end(hit_bb);
+                    self.build_tbaa_store(cached_elem, val_i8, self.tbaa.list_data_word, 1);
+                    self.builder
+                        .build_unconditional_branch(done_bb)
+                        .expect("done");
+                    self.builder.position_at_end(done_bb);
+                    return zero_i64.as_basic_value_enum();
+                }
+                let function = self.current_function();
+                let is_null = self
+                    .builder
+                    .build_int_compare(IntPredicate::EQ, list_val, zero_i64, "tlist_is_null")
+                    .expect("eq");
+                let start_end = self.builder.get_insert_block().expect("start");
+                let bounds_bb = self.ctx.append_basic_block(function, "tlist_bstore_bounds");
+                let hit_bb = self.ctx.append_basic_block(function, "tlist_bstore_hit");
+                let done_bb = self.ctx.append_basic_block(function, "tlist_bstore_done");
+                self.build_branch_weighted(is_null, done_bb, bounds_bb, false);
+                self.builder.position_at_end(bounds_bb);
+                let (norm, ok, len, data_ptr) =
+                    self.emit_low_typed_list_bounds_check(list_val, idx_val);
+                let bounds_end = self.builder.get_insert_block().expect("bounds end");
+                self.build_branch_weighted(ok, hit_bb, done_bb, true);
+                self.builder.position_at_end(hit_bb);
+                let elem_ptr = self.emit_low_packed_bool_list_elem_ptr_from_data(data_ptr, norm);
+                self.build_tbaa_store(elem_ptr, val_i8, self.tbaa.list_data_word, 1);
+                let hit_end = self.builder.get_insert_block().expect("hit end");
+                self.builder
+                    .build_unconditional_branch(done_bb)
+                    .expect("done");
+                self.builder.position_at_end(done_bb);
+                let elem_phi = self
+                    .builder
+                    .build_phi(ptr_ty, "tlist_cached_belem")
+                    .expect("elem phi");
+                elem_phi.add_incoming(&[
+                    (&null_ptr, start_end),
+                    (&null_ptr, bounds_end),
+                    (&elem_ptr, hit_end),
+                ]);
+                self.cache_tlist_hdr_mode2_at_done(
+                    list_val, len, data_ptr, start_end, bounds_end, hit_end,
+                );
+                self.checked_tlist_slots
+                    .borrow_mut()
+                    .insert(slot_key, elem_phi.as_basic_value().into_pointer_value());
+                zero_i64.as_basic_value_enum()
+            }
+        }
+    }
+
+    /// Inline capacity-hit fast path for `talqor_typed_list_push_{i64,f64,ptr}`:
+    /// avoids a C call on every non-growing append to a static-typed, tag-sidecar-free list,
+    /// falling back to the exact C helper on null, capacity growth, tag widening, or dynamic lists.
+    #[allow(clippy::too_many_arguments)]
+    fn try_emit_low_typed_list_push_fast_path(
+        &self,
+        func: &LowFunction,
+        block_id: BlockId,
+        inst_idx: usize,
+        name: &str,
+        args: &[LowOperand],
+        values: &[Option<BasicValueEnum<'ctx>>],
+    ) -> Option<BasicValueEnum<'ctx>> {
+        enum PushKind {
+            I64,
+            F64,
+            Ptr {
+                tag: i64,
+                retain_flags: i64,
+                should_retain_new: bool,
+            },
+        }
+        let kind = match name {
+            "talqor_typed_list_push_i64" if args.len() == 2 => PushKind::I64,
+            "talqor_typed_list_push_f64" if args.len() == 2 => PushKind::F64,
+            "talqor_typed_list_push_ptr" if args.len() == 4 => {
+                let tag = const_int_low(&args[1])?;
+                let retain_flags = const_int_low(&args[3])?;
+                let is_const_zero = is_const_zero_low(&args[2]);
+                let should_retain_new = (retain_flags & runtime::ARC_STORE_FLAG_RETAIN_NEW) != 0
+                    && !is_const_zero
+                    && runtime::is_arc_tag(tag);
+                if should_retain_new && !self.codegen_cfg.inline_arc_fast_paths {
+                    return None;
+                }
+                if !is_const_zero
+                    && is_cycle_capable_store_tag(tag)
+                    && self
+                        .site_needs_sscc_barrier(func, block_id, inst_idx)
+                        .is_some()
+                {
+                    return None;
+                }
+                PushKind::Ptr {
+                    tag,
+                    retain_flags,
+                    should_retain_new,
+                }
+            }
+            _ => return None,
+        };
+
+        let i64t = self.ctx.i64_type();
+        let f64t = self.ctx.f64_type();
+        let zero_i64 = i64t.const_zero();
+        let list_val = self
+            .load_operand_as(func, &args[0], values, i64t.into())
+            .into_int_value();
+        let elem_val: BasicValueEnum<'ctx> = match kind {
+            PushKind::I64 => self.load_operand_as(func, &args[1], values, i64t.into()),
+            PushKind::F64 => self.load_operand_as(func, &args[1], values, f64t.into()),
+            PushKind::Ptr { .. } => self.load_operand_as(func, &args[2], values, i64t.into()),
+        };
+
+        let function = self.current_function();
+        let check_bb = self.ctx.append_basic_block(function, "tpush_check");
+        let fast_bb = self.ctx.append_basic_block(function, "tpush_fast");
+        let slow_bb = self.ctx.append_basic_block(function, "tpush_slow");
+        let done_bb = self.ctx.append_basic_block(function, "tpush_done");
+
+        let is_nonnull = self
+            .builder
+            .build_int_compare(IntPredicate::NE, list_val, zero_i64, "tpush_nonnull")
+            .expect("ne");
+        self.build_branch_weighted(is_nonnull, check_bb, slow_bb, true);
+
+        self.builder.position_at_end(check_bb);
+        let hdr_ptr = self.ptr_from_i64(list_val, "tpush_hdr");
+        self.emit_llvm_assume_deref_align(hdr_ptr, TALQOR_LIST_DEREF_BYTES);
+        let len_ptr = self.gep_i8(
+            hdr_ptr,
+            i64::from(TALQOR_CONTAINER_LEN_OFFSET),
+            "tpush_len_ptr",
+        );
+        let len = self
+            .build_tbaa_load(i64t.into(), len_ptr, self.tbaa.list_hdr, 8, "tpush_len")
+            .into_int_value();
+        let cap_ptr = self.gep_i8(hdr_ptr, TALQOR_LIST_CAP_OFFSET, "tpush_cap_ptr");
+        let cap = self
+            .build_tbaa_load(i64t.into(), cap_ptr, self.tbaa.list_hdr, 8, "tpush_cap")
+            .into_int_value();
+        let flags_ptr = self.gep_i8(
+            hdr_ptr,
+            i64::from(TALQOR_LIST_FLAGS_OFFSET),
+            "tpush_flags_ptr",
+        );
+        let flags = self
+            .build_tbaa_load(i64t.into(), flags_ptr, self.tbaa.list_hdr, 8, "tpush_flags")
+            .into_int_value();
+        let has_cap = self
+            .builder
+            .build_int_compare(IntPredicate::ULT, len, cap, "tpush_has_cap")
+            .expect("ult");
+        let tags_mask = self
+            .builder
+            .build_and(
+                flags,
+                i64t.const_int(runtime::LIST_FLAG_HAS_TAGS, false),
+                "tpush_tags_bit",
+            )
+            .expect("and");
+        let no_tags = self
+            .builder
+            .build_int_compare(IntPredicate::EQ, tags_mask, zero_i64, "tpush_no_tags")
+            .expect("eq");
+        let mut can_fast = self
+            .builder
+            .build_and(has_cap, no_tags, "tpush_can_fast")
+            .expect("and");
+        if let PushKind::Ptr { tag, .. } = kind {
+            let etag_ptr = self.gep_i8(hdr_ptr, TALQOR_LIST_ELEM_TAG_OFFSET, "tpush_etag_ptr");
+            let etag = self
+                .build_tbaa_load(i64t.into(), etag_ptr, self.tbaa.list_hdr, 8, "tpush_etag")
+                .into_int_value();
+            let tag_ok = self
+                .builder
+                .build_int_compare(
+                    IntPredicate::EQ,
+                    etag,
+                    i64t.const_int(tag as u64, true),
+                    "tpush_tag_ok",
+                )
+                .expect("eq");
+            can_fast = self
+                .builder
+                .build_and(can_fast, tag_ok, "tpush_ptr_can_fast")
+                .expect("and");
+        }
+        self.build_branch_weighted(can_fast, fast_bb, slow_bb, true);
+
+        self.builder.position_at_end(fast_bb);
+        let data_slot_ptr = self.gep_i8(
+            hdr_ptr,
+            i64::from(TALQOR_LIST_DATA_PTR_OFFSET),
+            "tpush_data_slot",
+        );
+        let data_i64 = self
+            .build_tbaa_load(
+                i64t.into(),
+                data_slot_ptr,
+                self.tbaa.list_hdr,
+                8,
+                "tpush_data_i64",
+            )
+            .into_int_value();
+        let data_ptr = self.ptr_from_i64(data_i64, "tpush_data_ptr");
+        let elem_ptr = self.emit_low_typed_list_elem_ptr_from_data(data_ptr, len);
+        match kind {
+            PushKind::I64 => {
+                let raw_i64 = elem_val.into_int_value();
+                let etag_ptr = self.gep_i8(hdr_ptr, TALQOR_LIST_ELEM_TAG_OFFSET, "tpush_etag_ptr");
+                let etag = self
+                    .build_tbaa_load(i64t.into(), etag_ptr, self.tbaa.list_hdr, 8, "tpush_etag")
+                    .into_int_value();
+                let is_bool = self
+                    .builder
+                    .build_int_compare(
+                        IntPredicate::EQ,
+                        etag,
+                        i64t.const_int(runtime::TAG_BOOL as u64, true),
+                        "tpush_is_bool",
+                    )
+                    .expect("eq");
+                let nz = self
+                    .builder
+                    .build_int_compare(IntPredicate::NE, raw_i64, zero_i64, "tpush_bool_nz")
+                    .expect("ne");
+                let norm_bool = self
+                    .builder
+                    .build_int_z_extend(nz, i64t, "tpush_norm_bool")
+                    .expect("zext");
+                let store_val = self
+                    .builder
+                    .build_select(is_bool, norm_bool, raw_i64, "tpush_store_val")
+                    .expect("select");
+                self.build_tbaa_store(elem_ptr, store_val, self.tbaa.list_data_word, 8);
+            }
+            PushKind::F64 => {
+                self.build_tbaa_store(elem_ptr, elem_val, self.tbaa.list_data_f64, 8);
+            }
+            PushKind::Ptr {
+                tag,
+                should_retain_new,
+                ..
+            } => {
+                let ptr_i64 = elem_val.into_int_value();
+                if should_retain_new {
+                    self.emit_low_llvm_retain_if_nonnull(tag, ptr_i64);
+                }
+                self.build_tbaa_store(elem_ptr, ptr_i64, self.tbaa.list_data_word, 8);
+            }
+        }
+        let next_len = self
+            .builder
+            .build_int_nuw_add(len, i64t.const_int(1, false), "tpush_next_len")
+            .expect("add");
+        self.build_tbaa_store(len_ptr, next_len, self.tbaa.list_hdr, 8);
+        self.builder
+            .build_unconditional_branch(done_bb)
+            .expect("done");
+
+        self.builder.position_at_end(slow_bb);
+        match kind {
+            PushKind::I64 | PushKind::F64 => {
+                self.call_rt(name, &[list_val.into(), elem_val.into()], true);
+            }
+            PushKind::Ptr {
+                tag, retain_flags, ..
+            } => {
+                let tag_v = i64t.const_int(tag as u64, true);
+                let flags_v = i64t.const_int(retain_flags as u64, true);
+                self.call_rt(
+                    name,
+                    &[list_val.into(), tag_v.into(), elem_val.into(), flags_v.into()],
+                    true,
+                );
+            }
+        }
+        self.builder
+            .build_unconditional_branch(done_bb)
+            .expect("done");
+
+        self.builder.position_at_end(done_bb);
+        Some(zero_i64.as_basic_value_enum())
     }
 
     fn emit_low_llvm_retain_if_nonnull(&self, tag: i64, val: IntValue<'ctx>) {
@@ -3155,9 +4659,7 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
 
             let fast_bb = self.ctx.append_basic_block(function, "arc_rel_fast_dec");
             let slow_bb = self.ctx.append_basic_block(function, "arc_rel_slow");
-            self.builder
-                .build_conditional_branch(can_fast_dec, fast_bb, slow_bb)
-                .expect("br");
+            self.build_branch_weighted(can_fast_dec, fast_bb, slow_bb, true);
 
             self.builder.position_at_end(fast_bb);
             let dec = self
@@ -3334,9 +4836,7 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
         let guard_bb = self.ctx.append_basic_block(function, "sscc_comp_guard");
         let normal_bb = self.ctx.append_basic_block(function, "sscc_comp_normal");
         let done_bb = self.ctx.append_basic_block(function, "sscc_comp_done");
-        self.builder
-            .build_conditional_branch(is_comp, guard_bb, normal_bb)
-            .expect("br");
+        self.build_branch_weighted(is_comp, guard_bb, normal_bb, false);
 
         self.builder.position_at_end(guard_bb);
         let old_nonnull = self
@@ -3655,16 +5155,12 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
         let check_bb = self.ctx.append_basic_block(function, "vec_check");
         let load_bb = self.ctx.append_basic_block(function, "vec_load");
         let done_bb = self.ctx.append_basic_block(function, "vec_done");
-        self.builder
-            .build_conditional_branch(is_null, done_bb, check_bb)
-            .expect("br");
+        self.build_branch_weighted(is_null, done_bb, check_bb, false);
         self.builder.position_at_end(check_bb);
         let (_hdr_ptr, norm, ok) =
             self.emit_low_container_bounds_check(ptr_val, idx_val, TALQOR_VECTOR_DEREF_BYTES);
         let check_end = self.builder.get_insert_block().expect("check end");
-        self.builder
-            .build_conditional_branch(ok, load_bb, done_bb)
-            .expect("br");
+        self.build_branch_weighted(ok, load_bb, done_bb, true);
         self.builder.position_at_end(load_bb);
         let loaded = self.emit_unchecked_vector_load(ptr_val, norm);
         let load_end = self.builder.get_insert_block().expect("load end");
@@ -3840,12 +5336,29 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
             .expect("eq");
         let trap_bb = self.ctx.append_basic_block(function, "null_trap");
         let ok_bb = self.ctx.append_basic_block(function, "nonnull");
-        self.builder
-            .build_conditional_branch(is_null, trap_bb, ok_bb)
-            .expect("br");
+        self.build_branch_weighted(is_null, trap_bb, ok_bb, false);
         self.builder.position_at_end(trap_bb);
         self.emit_llvm_trap();
         self.builder.position_at_end(ok_bb);
+    }
+
+    fn build_branch_weighted(
+        &self,
+        cond: IntValue<'ctx>,
+        then_bb: BasicBlock<'ctx>,
+        else_bb: BasicBlock<'ctx>,
+        then_likely: bool,
+    ) {
+        let br = self
+            .builder
+            .build_conditional_branch(cond, then_bb, else_bb)
+            .expect("br");
+        let md = if then_likely {
+            self.branch_likely_md
+        } else {
+            self.branch_unlikely_md
+        };
+        let _ = br.set_metadata(md, self.prof_kind_id);
     }
 
     fn emit_llvm_expect_false(&self, cond: IntValue<'ctx>, name: &str) -> IntValue<'ctx> {
@@ -3922,7 +5435,36 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
             .expect("store tbaa");
     }
 
+    fn emit_null_guarded_class_deref_assume(&self, val: IntValue<'ctx>, deref_bytes: u64) {
+        let i64t = self.ctx.i64_type();
+        let p0 = self.ptr_from_i64(val, "obj_deref_ptr");
+        self.known_ptr_for_i64
+            .borrow_mut()
+            .insert(val.as_value_ref() as usize, p0);
+        let function = self.current_function();
+        let is_nonnull = self
+            .builder
+            .build_int_compare(IntPredicate::NE, val, i64t.const_zero(), "obj_deref_nz")
+            .expect("ne");
+        let ok_bb = self.ctx.append_basic_block(function, "obj_deref_ok");
+        let done_bb = self.ctx.append_basic_block(function, "obj_deref_done");
+        self.build_branch_weighted(is_nonnull, ok_bb, done_bb, true);
+        self.builder.position_at_end(ok_bb);
+        self.emit_llvm_assume_deref_align(p0, deref_bytes);
+        self.builder
+            .build_unconditional_branch(done_bb)
+            .expect("br");
+        self.builder.position_at_end(done_bb);
+    }
+
     fn ptr_from_i64(&self, val: IntValue<'ctx>, name: &str) -> PointerValue<'ctx> {
+        if let Some(&cached) = self
+            .known_ptr_for_i64
+            .borrow()
+            .get(&(val.as_value_ref() as usize))
+        {
+            return cached;
+        }
         self.builder
             .build_int_to_ptr(val, self.ctx.ptr_type(AddressSpace::default()), name)
             .expect("inttoptr")
@@ -3979,6 +5521,106 @@ const fn slot_align(byte_offset: i64) -> u32 {
         8
     } else {
         1
+    }
+}
+
+/// Greatest fixed-point over `low_mod.functions` identifying functions that can never resize,
+/// reallocate, or free any live `TalqorList` (including across direct calls/recursion).
+fn collect_list_layout_preserving_funcs(low_mod: &LowModule) -> HashSet<String> {
+    let mut preserving: HashSet<String> = low_mod
+        .functions
+        .iter()
+        .map(|f| f.name.clone())
+        .collect();
+    loop {
+        let mut changed = false;
+        for func in &low_mod.functions {
+            if !preserving.contains(&func.name) {
+                continue;
+            }
+            let ok = func.blocks.iter().all(|b| {
+                b.instructions
+                    .iter()
+                    .all(|inst| low_op_preserves_tlist_layout(&inst.op, &preserving))
+            });
+            if !ok {
+                preserving.remove(&func.name);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    preserving
+}
+
+/// Returns `true` iff `op` cannot resize, reallocate, or free any live `TalqorList` backing
+/// buffer, so dominating `checked_tlist_slots` / `data_ptr` / `len` caches stay valid.
+fn low_op_preserves_tlist_layout(op: &LowOp, preserving_funcs: &HashSet<String>) -> bool {
+    match op {
+        LowOp::Copy(_)
+        | LowOp::Binary { .. }
+        | LowOp::Unary { .. }
+        | LowOp::Load { .. }
+        | LowOp::Store { .. }
+        | LowOp::Guard { .. }
+        | LowOp::Assume { .. }
+        | LowOp::StackSlotAddr { .. }
+        | LowOp::FunctionAddress(_)
+        | LowOp::StringLiteral(_)
+        | LowOp::ImmortalStringLiteral(_)
+        | LowOp::ListLoadUnchecked { .. }
+        | LowOp::VectorLoadUnchecked { .. }
+        | LowOp::BufferLoadUnchecked { .. } => true,
+        LowOp::ArcRelease { tag, .. } => {
+            *tag == runtime::TAG_STRING || *tag == runtime::TAG_VECTOR
+        }
+        LowOp::Call {
+            callee: LowCallee::Direct(name),
+            ..
+        } => preserving_funcs.contains(name.as_str()),
+        LowOp::Call {
+            callee: LowCallee::Runtime(name),
+            args,
+            ..
+        } => match name.as_str() {
+            "talqor_intrinsic_mem_load_i64"
+            | "talqor_intrinsic_mem_load_f64"
+            | "talqor_intrinsic_mem_store_i64"
+            | "talqor_intrinsic_mem_store_f64"
+            | "talqor_intrinsic_obj_load_ptr"
+            | "talqor_intrinsic_typed_list_load_i64"
+            | "talqor_intrinsic_typed_list_load_f64"
+            | "talqor_intrinsic_typed_list_load_ptr"
+            | "talqor_intrinsic_typed_list_store_i64"
+            | "talqor_intrinsic_typed_list_store_f64"
+            | "talqor_intrinsic_list_len_known"
+            | "talqor_list_len"
+            | "talqor_intrinsic_ptr_offset"
+            | "talqor_arc_retain"
+            | "talqor_raise"
+            | "talqor_has_exception"
+            | "talqor_get_exception"
+            | "talqor_clear_exception"
+            | "talqor_null_obj_error"
+            | "talqor_sscc_record_witness"
+            | "talqor_sscc_record_witness_site" => true,
+            "talqor_arc_release" => args
+                .first()
+                .and_then(const_int_low)
+                .is_some_and(|tag| tag == runtime::TAG_STRING || tag == runtime::TAG_VECTOR),
+            "talqor_intrinsic_obj_store_ptr" | "talqor_intrinsic_typed_list_store_ptr" => args
+                .get(2)
+                .and_then(const_int_low)
+                .is_some_and(|tag| {
+                    tag != runtime::TAG_LIST
+                        && tag != runtime::TAG_UNKNOWN_ANY
+                        && tag != runtime::TAG_UNKNOWN_ANY_CONSUME
+                }),
+            _ => false,
+        },
+        _ => false,
     }
 }
 
@@ -4081,6 +5723,21 @@ fn coerce_basic<'ctx>(
             .as_basic_value_enum(),
         _ => val,
     }
+}
+
+fn concrete_class_deref_bytes(
+    ty: &TyKind,
+    layouts: &BTreeMap<String, MirTypeLayout>,
+) -> Option<u64> {
+    let TyKind::Class(name) = ty.non_null() else {
+        return None;
+    };
+    let layout = layouts.get(name)?;
+    if layout.is_structure {
+        return None;
+    }
+    let bytes = layout.byte_size.max(runtime::TALQOR_OBJ_HEADER_BYTES) as u64;
+    (bytes >= runtime::TALQOR_OBJ_HEADER_BYTES as u64).then_some(bytes)
 }
 
 fn llvm_promoted_ptr_deref_bytes(
@@ -4214,6 +5871,56 @@ fn collect_direct_stack_slot_values(func: &LowFunction) -> HashMap<LowValueId, u
         }
     }
     direct
+}
+
+fn compute_low_idoms(
+    num_blocks: usize,
+    rpo_indices: &[usize],
+    block_preds: &[Vec<usize>],
+) -> Vec<Option<usize>> {
+    let mut idom: Vec<Option<usize>> = vec![None; num_blocks];
+    if rpo_indices.is_empty() {
+        return idom;
+    }
+    let mut rpo_pos: Vec<usize> = vec![usize::MAX; num_blocks];
+    for (pos, &b) in rpo_indices.iter().enumerate() {
+        rpo_pos[b] = pos;
+    }
+    let entry = rpo_indices[0];
+    idom[entry] = Some(entry);
+
+    let intersect = |mut a: usize, mut b: usize, idom: &[Option<usize>]| -> usize {
+        while a != b {
+            while rpo_pos[a] > rpo_pos[b] {
+                a = idom[a].expect("visited rpo ancestor");
+            }
+            while rpo_pos[b] > rpo_pos[a] {
+                b = idom[b].expect("visited rpo ancestor");
+            }
+        }
+        a
+    };
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in &rpo_indices[1..] {
+            let mut new_idom: Option<usize> = None;
+            for &p in &block_preds[b] {
+                if idom[p].is_some() {
+                    new_idom = Some(match new_idom {
+                        None => p,
+                        Some(cur) => intersect(p, cur, &idom),
+                    });
+                }
+            }
+            if new_idom.is_some() && idom[b] != new_idom {
+                idom[b] = new_idom;
+                changed = true;
+            }
+        }
+    }
+    idom
 }
 
 fn compute_low_rpo(blocks: &[LowBlock], index_by_id: &HashMap<BlockId, usize>) -> Vec<usize> {

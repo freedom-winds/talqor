@@ -41,7 +41,8 @@ use super::{
     emit_clif_typed_list_bounds_check, emit_clif_typed_list_elem_ptr, emit_guarded_list_i64_load,
     emit_guarded_vector_load, emit_nullable_i64_header_load, emit_unary,
     emit_unchecked_vector_load, jump_with_value, BackendRuntimeFastPath, TypedBufferElement,
-    TALQOR_CONTAINER_LEN_OFFSET, TALQOR_LIST_FLAGS_OFFSET, TALQOR_OBJ_VTABLE_PTR_OFFSET,
+    TALQOR_CONTAINER_LEN_OFFSET, TALQOR_LIST_DATA_PTR_OFFSET, TALQOR_LIST_FLAGS_OFFSET,
+    TALQOR_OBJ_VTABLE_PTR_OFFSET,
 };
 
 /// Extra Milestone 3C SSCC codegen toggles (threaded from `CodegenRuntimeConfig` in 3C).
@@ -269,6 +270,20 @@ pub(super) fn define_low_function<M: Module>(
         stack_slots.insert(slot.slot_id, (ss, slot));
     }
 
+    // Allocate 8-byte-aligned stack buffers for non-escaping fixed-capacity scalar lists.
+    let stack_list_plan =
+        collect_stack_scalar_lists(func, low_mod, codegen_cfg.stack_scalar_lists);
+    let mut stack_list_slots: Vec<StackSlot> = Vec::with_capacity(stack_list_plan.lists.len());
+    for desc in &stack_list_plan.lists {
+        let bytes = desc.total_bytes() as u32;
+        let ss = builder.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            bytes,
+            3,
+        ));
+        stack_list_slots.push(ss);
+    }
+
     // Compute Reverse Post-Order and backward liveness so unpruned dead `LowBlockParam`s
     // and dead pure instructions are omitted before Cranelift regalloc2 sees them.
     let rpo_indices = compute_low_rpo(&func.blocks, &block_index_by_id);
@@ -412,6 +427,8 @@ pub(super) fn define_low_function<M: Module>(
         local_data_gvs: HashMap::new(),
         live_values: &live_values,
         stack_slots: &stack_slots,
+        stack_list_plan: &stack_list_plan,
+        stack_list_slots: &stack_list_slots,
         direct_slot_of: &direct_slot_of,
         non_heap_base_values: &non_heap_base_values,
         layout_by_id: &layout_by_id,
@@ -435,6 +452,7 @@ pub(super) fn define_low_function<M: Module>(
                 &mut builder,
                 low_block.id,
                 inst_idx,
+                inst.result,
                 inst.ty,
                 &inst.op,
             )?;
@@ -509,6 +527,8 @@ struct LowClifEnv<'a, M: Module> {
     local_data_gvs: HashMap<DataId, GlobalValue>,
     live_values: &'a HashSet<LowValueId>,
     stack_slots: &'a HashMap<u32, (StackSlot, LowStackSlot)>,
+    stack_list_plan: &'a StackScalarListPlan,
+    stack_list_slots: &'a [StackSlot],
     direct_slot_of: &'a HashMap<LowValueId, u32>,
     non_heap_base_values: &'a HashSet<LowValueId>,
     layout_by_id: &'a HashMap<i64, &'a MirTypeLayout>,
@@ -590,6 +610,7 @@ impl<'a, M: Module> LowClifEnv<'a, M> {
         builder: &mut FunctionBuilder,
         block_id: BlockId,
         inst_idx: usize,
+        result_vid: LowValueId,
         result_ty: LowType,
         op: &LowOp,
     ) -> Result<Value, String> {
@@ -656,7 +677,7 @@ impl<'a, M: Module> LowClifEnv<'a, M> {
             }
 
             LowOp::ArcRelease { tag, value } => {
-                if !is_const_zero_low(value) {
+                if !is_const_zero_low(value) && !self.stack_list_plan.is_stack_list_operand(value) {
                     let ptr = self.load_operand_as(builder, value, I64);
                     emit_low_clif_release_if_nonnull(
                         builder,
@@ -789,10 +810,15 @@ impl<'a, M: Module> LowClifEnv<'a, M> {
             } => {
                 let l = self.load_operand_as(builder, list, I64);
                 let i = self.load_operand_as(builder, index, I64);
-                let elem_ptr = emit_clif_typed_list_elem_ptr(builder, l, i);
-                Ok(builder
-                    .ins()
-                    .load(low_ty_to_cl(*element_ty), MemFlags::new(), elem_ptr, 0))
+                if self.stack_list_plan.is_packed_bool_operand(list) {
+                    let elem_ptr = emit_clif_packed_bool_elem_ptr(builder, l, i);
+                    Ok(builder.ins().uload8(I64, MemFlags::new(), elem_ptr, 0))
+                } else {
+                    let elem_ptr = emit_clif_typed_list_elem_ptr(builder, l, i);
+                    Ok(builder
+                        .ins()
+                        .load(low_ty_to_cl(*element_ty), MemFlags::new(), elem_ptr, 0))
+                }
             }
 
             LowOp::BufferAlloc {
@@ -914,9 +940,116 @@ impl<'a, M: Module> LowClifEnv<'a, M> {
             }
 
             LowOp::Call { callee, args, abi } => {
-                self.emit_call(builder, block_id, inst_idx, callee, args, &abi.params, result_ty)
+                if let Some(&list_idx) = self.stack_list_plan.by_root.get(&result_vid) {
+                    return Ok(self.emit_stack_scalar_list_init(builder, list_idx, args));
+                }
+                if let LowCallee::Runtime(name) = callee {
+                    if name == "talqor_arc_release"
+                        && args
+                            .get(1)
+                            .is_some_and(|v| self.stack_list_plan.is_stack_list_operand(v))
+                    {
+                        return Ok(builder.ins().iconst(I64, 0));
+                    }
+                }
+                self.emit_call(
+                    builder,
+                    block_id,
+                    inst_idx,
+                    callee,
+                    args,
+                    &abi.params,
+                    result_ty,
+                )
             }
         }
+    }
+
+    fn emit_stack_scalar_list_init(
+        &self,
+        builder: &mut FunctionBuilder,
+        list_idx: usize,
+        args: &[LowOperand],
+    ) -> Value {
+        let desc = self.stack_list_plan.lists[list_idx];
+        let ss = self.stack_list_slots[list_idx];
+        let hdr_addr = builder.ins().stack_addr(I64, ss, 0);
+        let data_addr = builder.ins().iadd_imm(hdr_addr, 56);
+
+        let initial_len = match desc.kind {
+            StackScalarListInitKind::WithCapacity => 0i64,
+            StackScalarListInitKind::FillI64 | StackScalarListInitKind::FillF64 => desc.cap as i64,
+        };
+        let rc_immortal = builder.ins().iconst(I64, i64::MAX / 4);
+        let len_val = builder.ins().iconst(I64, initial_len);
+        let cap_val = builder.ins().iconst(I64, desc.cap as i64);
+        let elem_tag_val = builder.ins().iconst(I64, desc.elem_tag);
+        let flags_bits = (runtime::LIST_FLAG_STATIC_TYPED
+            | runtime::LIST_FLAG_INLINE_BUF
+            | runtime::LIST_FLAG_ACYCLIC) as i64;
+        let flags_val = builder.ins().iconst(I64, flags_bits);
+        let zero_i64 = builder.ins().iconst(I64, 0);
+
+        let mf = MemFlags::new();
+        builder.ins().store(mf, rc_immortal, hdr_addr, 0);
+        builder.ins().store(mf, len_val, hdr_addr, 8);
+        builder.ins().store(mf, data_addr, hdr_addr, 16);
+        builder.ins().store(mf, cap_val, hdr_addr, 24);
+        builder.ins().store(mf, elem_tag_val, hdr_addr, 32);
+        builder.ins().store(mf, flags_val, hdr_addr, 40);
+        builder.ins().store(mf, zero_i64, hdr_addr, 48);
+
+        if desc.cap > 0
+            && matches!(
+                desc.kind,
+                StackScalarListInitKind::FillI64 | StackScalarListInitKind::FillF64
+            )
+        {
+            let (fill_val, fill_words) = match desc.kind {
+                StackScalarListInitKind::FillI64 => {
+                    let raw = self.load_operand_as(builder, &args[1], I64);
+                    if desc.is_packed_bool() {
+                        let nz = builder.ins().icmp_imm(IntCC::NotEqual, raw, 0);
+                        let byte_i64 = builder.ins().uextend(I64, nz);
+                        let splat = builder
+                            .ins()
+                            .imul_imm(byte_i64, 0x0101_0101_0101_0101_u64 as i64);
+                        (splat, (desc.payload_bytes() / 8) as i64)
+                    } else {
+                        (raw, desc.cap as i64)
+                    }
+                }
+                StackScalarListInitKind::FillF64 => {
+                    (self.load_operand_as(builder, &args[0], F64), desc.cap as i64)
+                }
+                StackScalarListInitKind::WithCapacity => unreachable!(),
+            };
+            let loop_bb = builder.create_block();
+            let done_bb = builder.create_block();
+            builder.append_block_param(loop_bb, I64);
+            builder.ins().jump(loop_bb, &[BlockArg::Value(zero_i64)]);
+
+            builder.switch_to_block(loop_bb);
+            let idx = builder.block_params(loop_bb)[0];
+            let byte_off = builder.ins().ishl_imm(idx, 3);
+            let elem_addr = builder.ins().iadd(data_addr, byte_off);
+            builder.ins().store(mf, fill_val, elem_addr, 0);
+            let next_idx = builder.ins().iadd_imm(idx, 1);
+            let cont = builder
+                .ins()
+                .icmp_imm(IntCC::UnsignedLessThan, next_idx, fill_words);
+            builder.ins().brif(
+                cont,
+                loop_bb,
+                &[BlockArg::Value(next_idx)],
+                done_bb,
+                &[],
+            );
+
+            builder.switch_to_block(done_bb);
+        }
+
+        hdr_addr
     }
 
     fn data_gv(&mut self, builder: &mut FunctionBuilder, data_id: DataId) -> GlobalValue {
@@ -1658,13 +1791,19 @@ impl<'a, M: Module> LowClifEnv<'a, M> {
                 let is_f64 = func == "talqor_intrinsic_typed_list_load_f64";
                 let is_ptr = func == "talqor_intrinsic_typed_list_load_ptr";
                 let val_ty = if is_f64 { F64 } else { I64 };
-                let list_val = self.load_operand_as(builder, args.first()?, I64);
+                let list_op = args.first()?;
+                let list_val = self.load_operand_as(builder, list_op, I64);
                 let idx_val = self.load_operand_as(builder, args.get(1)?, I64);
                 let (retain_tag, check_mode) = if is_ptr {
                     (Some(const_int_low(args.get(2)?)?), const_int_low(args.get(3)?)?)
                 } else {
                     (None, const_int_low(args.get(2)?)?)
                 };
+                if !is_f64 && !is_ptr && self.stack_list_plan.is_packed_bool_operand(list_op) {
+                    return Some(self.emit_low_packed_bool_list_load(
+                        builder, list_val, idx_val, check_mode,
+                    ));
+                }
                 Some(self.emit_low_typed_list_load(
                     builder, val_ty, retain_tag, list_val, idx_val, check_mode,
                 ))
@@ -1672,10 +1811,16 @@ impl<'a, M: Module> LowClifEnv<'a, M> {
             BackendRuntimeFastPath::TypedListStoreI64 | BackendRuntimeFastPath::TypedListStoreF64 => {
                 let is_f64 = func == "talqor_intrinsic_typed_list_store_f64";
                 let val_ty = if is_f64 { F64 } else { I64 };
-                let list_val = self.load_operand_as(builder, args.first()?, I64);
+                let list_op = args.first()?;
+                let list_val = self.load_operand_as(builder, list_op, I64);
                 let idx_val = self.load_operand_as(builder, args.get(1)?, I64);
                 let val = self.load_operand_as(builder, args.get(2)?, val_ty);
                 let check_mode = const_int_low(args.get(3)?)?;
+                if !is_f64 && self.stack_list_plan.is_packed_bool_operand(list_op) {
+                    return Some(self.emit_low_packed_bool_list_store(
+                        builder, list_val, idx_val, val, check_mode,
+                    ));
+                }
                 Some(self.emit_low_typed_list_scalar_store(
                     builder, list_val, idx_val, val, check_mode,
                 ))
@@ -2136,6 +2281,120 @@ impl<'a, M: Module> LowClifEnv<'a, M> {
         }
     }
 
+    fn emit_low_packed_bool_list_load(
+        &self,
+        builder: &mut FunctionBuilder,
+        list_val: Value,
+        idx_val: Value,
+        check_mode: i64,
+    ) -> Value {
+        match check_mode {
+            0 => {
+                let elem_ptr = emit_clif_packed_bool_elem_ptr(builder, list_val, idx_val);
+                builder.ins().uload8(I64, MemFlags::new(), elem_ptr, 0)
+            }
+            1 => {
+                let (norm, ok) = emit_clif_typed_list_bounds_check(builder, list_val, idx_val);
+                let hit_bb = builder.create_block();
+                let miss_bb = builder.create_block();
+                let done_bb = builder.create_block();
+                builder.append_block_param(done_bb, I64);
+                builder.ins().brif(ok, hit_bb, &[], miss_bb, &[]);
+
+                builder.switch_to_block(miss_bb);
+                let zero_res = builder.ins().iconst(I64, 0);
+                jump_with_value(builder, done_bb, zero_res);
+
+                builder.switch_to_block(hit_bb);
+                let elem_ptr = emit_clif_packed_bool_elem_ptr(builder, list_val, norm);
+                let loaded = builder.ins().uload8(I64, MemFlags::new(), elem_ptr, 0);
+                jump_with_value(builder, done_bb, loaded);
+
+                builder.switch_to_block(done_bb);
+                builder.block_params(done_bb)[0]
+            }
+            _ => {
+                let zero = builder.ins().iconst(I64, 0);
+                let is_null = builder.ins().icmp(IntCC::Equal, list_val, zero);
+                let bounds_bb = builder.create_block();
+                let hit_bb = builder.create_block();
+                let miss_bb = builder.create_block();
+                let done_bb = builder.create_block();
+                builder.append_block_param(done_bb, I64);
+                builder.ins().brif(is_null, miss_bb, &[], bounds_bb, &[]);
+
+                builder.switch_to_block(bounds_bb);
+                let (norm, ok) = emit_clif_typed_list_bounds_check(builder, list_val, idx_val);
+                builder.ins().brif(ok, hit_bb, &[], miss_bb, &[]);
+
+                builder.switch_to_block(miss_bb);
+                let zero_res = builder.ins().iconst(I64, 0);
+                jump_with_value(builder, done_bb, zero_res);
+
+                builder.switch_to_block(hit_bb);
+                let elem_ptr = emit_clif_packed_bool_elem_ptr(builder, list_val, norm);
+                let loaded = builder.ins().uload8(I64, MemFlags::new(), elem_ptr, 0);
+                jump_with_value(builder, done_bb, loaded);
+
+                builder.switch_to_block(done_bb);
+                builder.block_params(done_bb)[0]
+            }
+        }
+    }
+
+    fn emit_low_packed_bool_list_store(
+        &self,
+        builder: &mut FunctionBuilder,
+        list_val: Value,
+        idx_val: Value,
+        val: Value,
+        check_mode: i64,
+    ) -> Value {
+        let nz = builder.ins().icmp_imm(IntCC::NotEqual, val, 0);
+        let norm_val = builder.ins().uextend(I64, nz);
+        match check_mode {
+            0 => {
+                let elem_ptr = emit_clif_packed_bool_elem_ptr(builder, list_val, idx_val);
+                builder.ins().istore8(MemFlags::new(), norm_val, elem_ptr, 0);
+                builder.ins().iconst(I64, 0)
+            }
+            1 => {
+                let (norm, ok) = emit_clif_typed_list_bounds_check(builder, list_val, idx_val);
+                let hit_bb = builder.create_block();
+                let done_bb = builder.create_block();
+                builder.ins().brif(ok, hit_bb, &[], done_bb, &[]);
+
+                builder.switch_to_block(hit_bb);
+                let elem_ptr = emit_clif_packed_bool_elem_ptr(builder, list_val, norm);
+                builder.ins().istore8(MemFlags::new(), norm_val, elem_ptr, 0);
+                builder.ins().jump(done_bb, &[]);
+
+                builder.switch_to_block(done_bb);
+                builder.ins().iconst(I64, 0)
+            }
+            _ => {
+                let zero = builder.ins().iconst(I64, 0);
+                let is_null = builder.ins().icmp(IntCC::Equal, list_val, zero);
+                let bounds_bb = builder.create_block();
+                let hit_bb = builder.create_block();
+                let done_bb = builder.create_block();
+                builder.ins().brif(is_null, done_bb, &[], bounds_bb, &[]);
+
+                builder.switch_to_block(bounds_bb);
+                let (norm, ok) = emit_clif_typed_list_bounds_check(builder, list_val, idx_val);
+                builder.ins().brif(ok, hit_bb, &[], done_bb, &[]);
+
+                builder.switch_to_block(hit_bb);
+                let elem_ptr = emit_clif_packed_bool_elem_ptr(builder, list_val, norm);
+                builder.ins().istore8(MemFlags::new(), norm_val, elem_ptr, 0);
+                builder.ins().jump(done_bb, &[]);
+
+                builder.switch_to_block(done_bb);
+                builder.ins().iconst(I64, 0)
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn emit_low_typed_list_store_ptr(
         &self,
@@ -2537,6 +2796,21 @@ fn emit_low_clif_compressed_scc_old_guard(
 // ---------------------------------------------------------------------------
 // Helpers: RPO traversal, StackSlot provenance, constant predicates
 // ---------------------------------------------------------------------------
+
+#[inline]
+fn emit_clif_packed_bool_elem_ptr(
+    builder: &mut FunctionBuilder,
+    list_val: Value,
+    idx_val: Value,
+) -> Value {
+    let data_ptr = builder.ins().load(
+        I64,
+        MemFlags::new(),
+        list_val,
+        TALQOR_LIST_DATA_PTR_OFFSET,
+    );
+    builder.ins().iadd(data_ptr, idx_val)
+}
 
 #[inline]
 fn const_int_low(op: &LowOperand) -> Option<i64> {
@@ -2943,4 +3217,443 @@ fn visit_clif_low_op_operands(op: &LowOp, f: &mut impl FnMut(&LowOperand)) {
         | LowOp::StringLiteral(_)
         | LowOp::ImmortalStringLiteral(_) => {}
     }
+}
+
+// ---------------------------------------------------------------------------
+// Non-Escaping Fixed-Capacity Scalar List Stack Allocation (Milestone 3D)
+// ---------------------------------------------------------------------------
+
+const MAX_STACK_SCALAR_LIST_CAP: usize = 8192;
+const MAX_STACK_LIST_FRAME_BYTES: usize = 65_536 + 512;
+const MAX_RECURSIVE_STACK_LIST_FRAME_BYTES: usize = 1088;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StackScalarListInitKind {
+    WithCapacity,
+    FillI64,
+    FillF64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct StackScalarListDesc {
+    pub root_vid: LowValueId,
+    pub elem_tag: i64,
+    pub cap: usize,
+    pub kind: StackScalarListInitKind,
+}
+
+impl StackScalarListDesc {
+    /// Non-escaping stack `TAG_BOOL` lists pack elements at 1 byte (`u8`) per entry.
+    #[inline]
+    pub(super) fn is_packed_bool(&self) -> bool {
+        self.elem_tag == runtime::TAG_BOOL
+    }
+
+    #[inline]
+    pub(super) fn payload_bytes(&self) -> usize {
+        if self.is_packed_bool() {
+            (self.cap + 7) & !7
+        } else {
+            self.cap * 8
+        }
+    }
+
+    #[inline]
+    pub(super) fn total_bytes(&self) -> usize {
+        runtime::TALQOR_LIST_HEADER_BYTES + self.payload_bytes()
+    }
+
+    #[cfg(feature = "llvm")]
+    #[inline]
+    pub(super) fn total_words(&self) -> usize {
+        self.total_bytes() / 8
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct StackScalarListPlan {
+    pub lists: Vec<StackScalarListDesc>,
+    pub by_root: HashMap<LowValueId, usize>,
+    pub alias_to_list: HashMap<LowValueId, usize>,
+}
+
+impl StackScalarListPlan {
+    #[inline]
+    pub(super) fn is_stack_list_operand(&self, op: &LowOperand) -> bool {
+        matches!(op.kind, LowOperandKind::Value(vid) if self.alias_to_list.contains_key(&vid))
+    }
+
+    #[inline]
+    pub(super) fn is_packed_bool_operand(&self, op: &LowOperand) -> bool {
+        matches!(
+            op.kind,
+            LowOperandKind::Value(vid)
+                if self
+                    .alias_to_list
+                    .get(&vid)
+                    .is_some_and(|&idx| self.lists[idx].is_packed_bool())
+        )
+    }
+}
+
+fn operand_in_set(op: &LowOperand, set: &HashSet<LowValueId>) -> bool {
+    matches!(op.kind, LowOperandKind::Value(vid) if set.contains(&vid))
+}
+
+fn op_mentions_any(op: &LowOp, set: &HashSet<LowValueId>) -> bool {
+    let mut found = false;
+    visit_clif_low_op_operands(op, &mut |operand| {
+        if operand_in_set(operand, set) {
+            found = true;
+        }
+    });
+    found
+}
+
+fn resolve_const_int_via_copies(
+    func: &LowFunction,
+    copy_src_of: &[Option<LowOperand>],
+    op: &LowOperand,
+) -> Option<i64> {
+    let mut cur = op.clone();
+    for _ in 0..16 {
+        match cur.kind {
+            LowOperandKind::ConstInt(v) => return Some(v),
+            LowOperandKind::ConstBool(b) => return Some(if b { 1 } else { 0 }),
+            LowOperandKind::Value(vid) => {
+                if let Some(src) = copy_src_of.get(vid as usize).and_then(|o| o.as_ref()) {
+                    cur = src.clone();
+                } else if matches!(
+                    func.values.get(vid as usize).map(|v| (v.ty, v.definition)),
+                    Some((LowType::I64 | LowType::I1, LowValueDefinition::ZeroInit))
+                ) {
+                    return Some(0);
+                } else {
+                    return None;
+                }
+            }
+            LowOperandKind::ConstFloat(_) => return None,
+        }
+    }
+    None
+}
+
+/// Returns `true` if `func_name` can transitively reach itself (direct or mutual recursion)
+/// or any indirect `LowCallee::Closure` call in `low_mod`'s call graph.
+fn function_is_potentially_recursive(low_mod: &LowModule, func_name: &str) -> bool {
+    let mut direct_callees: HashMap<&str, (Vec<&str>, bool)> =
+        HashMap::with_capacity(low_mod.functions.len());
+    for f in &low_mod.functions {
+        let mut callees: Vec<&str> = Vec::new();
+        let mut calls_closure = false;
+        for block in &f.blocks {
+            for inst in &block.instructions {
+                if let LowOp::Call { callee, .. } = &inst.op {
+                    match callee {
+                        LowCallee::Direct(name) => callees.push(name.as_str()),
+                        LowCallee::Closure(_) => calls_closure = true,
+                        LowCallee::Runtime(_) => {}
+                    }
+                }
+            }
+        }
+        direct_callees.insert(f.name.as_str(), (callees, calls_closure));
+    }
+
+    let Some((start_callees, start_closure)) = direct_callees.get(func_name) else {
+        return true;
+    };
+    if *start_closure {
+        return true;
+    }
+
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut stack: Vec<&str> = start_callees.clone();
+    while let Some(callee) = stack.pop() {
+        if callee == func_name {
+            return true;
+        }
+        if !visited.insert(callee) {
+            continue;
+        }
+        if let Some((next_callees, calls_closure)) = direct_callees.get(callee) {
+            if *calls_closure {
+                return true;
+            }
+            stack.extend(next_callees.iter().copied());
+        }
+    }
+    false
+}
+
+/// Identifies non-escaping, non-resizing fixed-capacity scalar `list[int|float|bool]`
+/// allocations (`0 <= cap <= 8192`) so both `low_llvm` and `low_clif` can back them with
+/// a static `O(1)` entry-frame `56 + cap * 8` byte stack slot (even when allocated inside
+/// a loop after inlining, because `BlockParam`/return/call/heap escapes are strictly banned).
+pub(super) fn collect_stack_scalar_lists(
+    func: &LowFunction,
+    low_mod: &LowModule,
+    enabled: bool,
+) -> StackScalarListPlan {
+    let mut plan = StackScalarListPlan::default();
+    if !enabled || func.blocks.is_empty() {
+        return plan;
+    }
+
+    let block_index_by_id: HashMap<BlockId, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
+    let rpo_indices = compute_low_rpo(&func.blocks, &block_index_by_id);
+    let live_values = compute_live_values(func, &rpo_indices);
+
+    let is_potentially_recursive = function_is_potentially_recursive(low_mod, &func.name);
+    let mut copy_src_of: Vec<Option<LowOperand>> = vec![None; func.values.len()];
+    for &b_idx in &rpo_indices {
+        for inst in &func.blocks[b_idx].instructions {
+            if let LowOp::Copy(src) = &inst.op {
+                copy_src_of[inst.result as usize] = Some(src.clone());
+            }
+        }
+    }
+
+    let max_frame_bytes = if is_potentially_recursive {
+        MAX_RECURSIVE_STACK_LIST_FRAME_BYTES
+    } else {
+        MAX_STACK_LIST_FRAME_BYTES
+    };
+    let mut used_bytes = 0usize;
+
+    let mut candidates: Vec<StackScalarListDesc> = Vec::new();
+    for &b_idx in &rpo_indices {
+        let block = &func.blocks[b_idx];
+        for inst in &block.instructions {
+            let LowOp::Call {
+                callee: LowCallee::Runtime(name),
+                args,
+                ..
+            } = &inst.op
+            else {
+                continue;
+            };
+            let parsed = match name.as_str() {
+                "talqor_typed_list_fill_i64" if args.len() == 3 => {
+                    match (
+                        resolve_const_int_via_copies(func, &copy_src_of, &args[0]),
+                        resolve_const_int_via_copies(func, &copy_src_of, &args[2]),
+                    ) {
+                        (Some(tag), Some(cap))
+                            if matches!(tag, runtime::TAG_INT | runtime::TAG_BOOL)
+                                && (0..=MAX_STACK_SCALAR_LIST_CAP as i64).contains(&cap) =>
+                        {
+                            Some((tag, cap as usize, StackScalarListInitKind::FillI64))
+                        }
+                        _ => None,
+                    }
+                }
+                "talqor_typed_list_fill_f64" if args.len() == 2 => {
+                    match resolve_const_int_via_copies(func, &copy_src_of, &args[1]) {
+                        Some(cap) if (0..=MAX_STACK_SCALAR_LIST_CAP as i64).contains(&cap) => {
+                            Some((runtime::TAG_FLOAT, cap as usize, StackScalarListInitKind::FillF64))
+                        }
+                        _ => None,
+                    }
+                }
+                "talqor_typed_list_with_capacity" if args.len() == 2 => {
+                    match (
+                        resolve_const_int_via_copies(func, &copy_src_of, &args[0]),
+                        resolve_const_int_via_copies(func, &copy_src_of, &args[1]),
+                    ) {
+                        (Some(tag), Some(cap))
+                            if matches!(
+                                tag,
+                                runtime::TAG_INT | runtime::TAG_FLOAT | runtime::TAG_BOOL
+                            ) && (0..=MAX_STACK_SCALAR_LIST_CAP as i64).contains(&cap) =>
+                        {
+                            Some((tag, cap as usize, StackScalarListInitKind::WithCapacity))
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if let Some((elem_tag, cap, kind)) = parsed {
+                candidates.push(StackScalarListDesc {
+                    root_vid: inst.result,
+                    elem_tag,
+                    cap,
+                    kind,
+                });
+            }
+        }
+    }
+
+    for cand in candidates {
+        let bytes = cand.total_bytes();
+        if used_bytes + bytes > max_frame_bytes {
+            continue;
+        }
+        let cand_is_f64 = cand.elem_tag == runtime::TAG_FLOAT;
+        let cand_is_packed_bool = cand.is_packed_bool();
+        // Transitive Copy-only alias group (rejects any BlockParam merge below).
+        let mut group: HashSet<LowValueId> = HashSet::new();
+        group.insert(cand.root_vid);
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b_idx in &rpo_indices {
+                for inst in &func.blocks[b_idx].instructions {
+                    if let LowOp::Copy(src) = &inst.op {
+                        if operand_in_set(src, &group) && group.insert(inst.result) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut safe = true;
+
+        // Reject if any inline-struct barrier references a value in `group`.
+        for barriers in func.inline_struct_barriers.values() {
+            if barriers.iter().any(|b| group.contains(&b.root)) {
+                safe = false;
+                break;
+            }
+        }
+        if !safe {
+            continue;
+        }
+
+        'blocks: for &b_idx in &rpo_indices {
+            let block = &func.blocks[b_idx];
+            // Reject any LIVE BlockParam receiving a stack-list alias (prevents heap/null phi merge
+            // while allowing unpruned dead outer-loop Cytron phis).
+            for bp in &block.params {
+                if !live_values.contains(&bp.value) {
+                    continue;
+                }
+                if bp.incoming.iter().any(|(_, op)| operand_in_set(op, &group)) {
+                    safe = false;
+                    break 'blocks;
+                }
+            }
+            // Reject any terminator using a stack-list alias.
+            match &block.terminator {
+                LowTerminator::Return(op) | LowTerminator::Branch { cond: op, .. } => {
+                    if operand_in_set(op, &group) {
+                        safe = false;
+                        break 'blocks;
+                    }
+                }
+                LowTerminator::ReturnVoid | LowTerminator::Goto(_) => {}
+            }
+            for inst in &block.instructions {
+                if !op_mentions_any(&inst.op, &group) {
+                    continue;
+                }
+                let ok = match &inst.op {
+                    LowOp::Copy(_) => true,
+                    LowOp::ArcRelease { tag, value } => {
+                        *tag == runtime::TAG_LIST && operand_in_set(value, &group)
+                    }
+                    LowOp::ListLoadUnchecked {
+                        list,
+                        index,
+                        element_ty,
+                        ..
+                    } => {
+                        operand_in_set(list, &group)
+                            && !operand_in_set(index, &group)
+                            && if cand_is_f64 {
+                                *element_ty == LowType::F64
+                            } else {
+                                matches!(*element_ty, LowType::I64 | LowType::I1)
+                            }
+                    }
+                    LowOp::ListGetChecked {
+                        list,
+                        index,
+                        element_ty,
+                    } => {
+                        operand_in_set(list, &group)
+                            && !operand_in_set(index, &group)
+                            && !cand_is_f64
+                            && !cand_is_packed_bool
+                            && matches!(*element_ty, LowType::I64 | LowType::I1)
+                    }
+                    LowOp::Call {
+                        callee: LowCallee::Runtime(name),
+                        args,
+                        ..
+                    } => match name.as_str() {
+                        "talqor_intrinsic_typed_list_load_i64" => {
+                            !cand_is_f64
+                                && args.len() == 3
+                                && operand_in_set(&args[0], &group)
+                                && !operand_in_set(&args[1], &group)
+                                && !operand_in_set(&args[2], &group)
+                                && const_int_low(&args[2]).is_some()
+                        }
+                        "talqor_intrinsic_typed_list_load_f64" => {
+                            cand_is_f64
+                                && args.len() == 3
+                                && operand_in_set(&args[0], &group)
+                                && !operand_in_set(&args[1], &group)
+                                && !operand_in_set(&args[2], &group)
+                                && const_int_low(&args[2]).is_some()
+                        }
+                        "talqor_intrinsic_typed_list_store_i64" => {
+                            !cand_is_f64
+                                && args.len() == 4
+                                && operand_in_set(&args[0], &group)
+                                && !operand_in_set(&args[1], &group)
+                                && !operand_in_set(&args[2], &group)
+                                && !operand_in_set(&args[3], &group)
+                                && const_int_low(&args[3]).is_some()
+                        }
+                        "talqor_intrinsic_typed_list_store_f64" => {
+                            cand_is_f64
+                                && args.len() == 4
+                                && operand_in_set(&args[0], &group)
+                                && !operand_in_set(&args[1], &group)
+                                && !operand_in_set(&args[2], &group)
+                                && !operand_in_set(&args[3], &group)
+                                && const_int_low(&args[3]).is_some()
+                        }
+                        "talqor_intrinsic_list_len_known" | "talqor_list_len" => {
+                            args.len() == 1 && operand_in_set(&args[0], &group)
+                        }
+                        "talqor_arc_release" => {
+                            args.len() == 2
+                                && resolve_const_int_via_copies(func, &copy_src_of, &args[0])
+                                    == Some(runtime::TAG_LIST)
+                                && !operand_in_set(&args[0], &group)
+                                && operand_in_set(&args[1], &group)
+                        }
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                if !ok {
+                    safe = false;
+                    break 'blocks;
+                }
+            }
+        }
+
+        if safe {
+            let list_idx = plan.lists.len();
+            plan.lists.push(cand);
+            plan.by_root.insert(cand.root_vid, list_idx);
+            for vid in group {
+                plan.alias_to_list.insert(vid, list_idx);
+            }
+            used_bytes += bytes;
+        }
+    }
+
+    plan
 }

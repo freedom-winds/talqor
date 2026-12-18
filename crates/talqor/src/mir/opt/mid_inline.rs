@@ -32,8 +32,10 @@ use super::mid_opt::{
 };
 
 const MAX_INLINE_INSTS: usize = 48;
-const MAX_INLINE_BLOCKS: usize = 10;
-const MODULE_INLINE_BUDGET: usize = 256;
+const MAX_SINGLE_CALLSITE_INSTS: usize = 64;
+const MAX_INLINE_BLOCKS: usize = 14;
+const MAX_SINGLE_CALLSITE_BLOCKS: usize = 18;
+const MODULE_INLINE_BUDGET: usize = 384;
 const MAX_INLINE_DEPTH: usize = 4;
 const MAX_INLINES_PER_CALLER: usize = 16;
 
@@ -141,6 +143,8 @@ fn is_inline_eligible(
     recursive: &BTreeSet<String>,
     async_ctors: &HashSet<String>,
     layouts: &BTreeMap<String, MirTypeLayout>,
+    max_insts: usize,
+    max_blocks: usize,
 ) -> bool {
     if callee.name == "__talqor_main"
         || callee.is_closure_body
@@ -152,7 +156,7 @@ fn is_inline_eligible(
         return false;
     }
     let inst_count: usize = callee.blocks.iter().map(|b| b.instructions.len()).sum();
-    if inst_count == 0 || inst_count > MAX_INLINE_INSTS || callee.blocks.len() > MAX_INLINE_BLOCKS {
+    if inst_count == 0 || inst_count > max_insts || callee.blocks.len() > max_blocks {
         return false;
     }
     if callee.sig.return_ty == TyKind::Any || callee.sig.params.iter().any(|t| *t == TyKind::Any) {
@@ -386,7 +390,26 @@ pub fn run_mid_inliner(module: &mut MidModule) -> Vec<bool> {
             .map(|(i, f)| (f.name.clone(), i))
             .collect();
 
-        let mut best: Option<(usize, usize, BlockId, usize, usize)> = None; // (cost, caller, blk, inst, callee)
+        let mut direct_call_counts: HashMap<String, usize> = HashMap::new();
+        let mut addr_taken: HashSet<String> = HashSet::new();
+        for f in &module.functions {
+            for b in &f.blocks {
+                for inst in &b.instructions {
+                    match &inst.rvalue {
+                        MidRValue::Call { func, .. } => {
+                            *direct_call_counts.entry(func.clone()).or_insert(0) += 1;
+                        }
+                        MidRValue::FuncAddr(name) => {
+                            addr_taken.insert(name.clone());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // (priority_tier, cost, caller, blk, inst, callee)
+        let mut best: Option<(usize, usize, usize, BlockId, usize, usize)> = None;
         for caller_idx in 0..n {
             if depths[caller_idx] >= MAX_INLINE_DEPTH
                 || inlines_per_caller[caller_idx] >= MAX_INLINES_PER_CALLER
@@ -414,7 +437,21 @@ pub fn run_mid_inliner(module: &mut MidModule) -> Vec<bool> {
                         continue;
                     }
                     let callee = &module.functions[callee_idx];
-                    if !is_inline_eligible(callee, &recursive, &async_ctors, &module.type_layouts) {
+                    let is_single_callsite = direct_call_counts.get(func).copied() == Some(1)
+                        && !addr_taken.contains(func);
+                    let (max_insts, max_blocks) = if is_single_callsite {
+                        (MAX_SINGLE_CALLSITE_INSTS, MAX_SINGLE_CALLSITE_BLOCKS)
+                    } else {
+                        (MAX_INLINE_INSTS, MAX_INLINE_BLOCKS)
+                    };
+                    if !is_inline_eligible(
+                        callee,
+                        &recursive,
+                        &async_ctors,
+                        &module.type_layouts,
+                        max_insts,
+                        max_blocks,
+                    ) {
                         continue;
                     }
                     if !callsite_compatible(callee, args, &inst.ty, &module.type_layouts) {
@@ -443,14 +480,15 @@ pub fn run_mid_inliner(module: &mut MidModule) -> Vec<bool> {
                     if cost > budget {
                         continue;
                     }
-                    if best.is_none_or(|b| cost < b.0) {
-                        best = Some((cost, caller_idx, block.id, i_idx, callee_idx));
+                    let tier = if in_loop || is_single_callsite { 0 } else { 1 };
+                    if best.is_none_or(|b| (tier, cost) < (b.0, b.1)) {
+                        best = Some((tier, cost, caller_idx, block.id, i_idx, callee_idx));
                     }
                 }
             }
         }
 
-        let Some((cost, caller_idx, call_block, call_idx, callee_idx)) = best else {
+        let Some((_, cost, caller_idx, call_block, call_idx, callee_idx)) = best else {
             break;
         };
         let callee_snapshot = module.functions[callee_idx].clone();
@@ -1187,5 +1225,103 @@ mod tests {
         };
         assert_eq!(run_mid_inliner(&mut moved_or_stripped), vec![true, false]);
         moved_or_stripped.functions[0].verify().unwrap();
+    }
+
+    #[test]
+    fn inliner_allows_single_callsite_up_to_64_insts_but_caps_multi_callsite_at_48() {
+        let mut stmts = Vec::new();
+        for _ in 0..56 {
+            stmts.push(MirStmt::Assign(
+                0,
+                MirRValue::BinaryOp(
+                    BinaryOp::Add,
+                    MirOperand::Local(0),
+                    MirOperand::ConstInt(1),
+                    TyKind::Int64,
+                ),
+            ));
+        }
+        let helper = MirFunction {
+            name: "big_helper".into(),
+            sig: MirFuncSig {
+                params: vec![TyKind::Int64],
+                return_ty: TyKind::Int64,
+            },
+            locals: vec![MirLocal {
+                id: 0,
+                name: "x".into(),
+                ty: TyKind::Int64,
+            }],
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts,
+                terminator: Some(MirTerminator::Return(MirOperand::Local(0))),
+            }],
+            is_closure_body: false,
+            is_async_resume: false,
+            moved_locals: HashSet::new(),
+        };
+        let make_caller = |two_calls: bool| {
+            let mut c_stmts = vec![MirStmt::Assign(
+                1,
+                MirRValue::Call {
+                    func: "big_helper".into(),
+                    args: vec![MirOperand::Local(0)],
+                    ret_ty: TyKind::Int64,
+                },
+            )];
+            if two_calls {
+                c_stmts.push(MirStmt::Assign(
+                    1,
+                    MirRValue::Call {
+                        func: "big_helper".into(),
+                        args: vec![MirOperand::Local(1)],
+                        ret_ty: TyKind::Int64,
+                    },
+                ));
+            }
+            MirFunction {
+                name: "caller".into(),
+                sig: MirFuncSig {
+                    params: vec![TyKind::Int64],
+                    return_ty: TyKind::Int64,
+                },
+                locals: vec![
+                    MirLocal { id: 0, name: "x".into(), ty: TyKind::Int64 },
+                    MirLocal { id: 1, name: "r".into(), ty: TyKind::Int64 },
+                ],
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: c_stmts,
+                    terminator: Some(MirTerminator::Return(MirOperand::Local(1))),
+                }],
+                is_closure_body: false,
+                is_async_resume: false,
+                moved_locals: HashSet::new(),
+            }
+        };
+
+        let mut single = MidModule {
+            functions: vec![
+                MidFunction::from_mir(&make_caller(false)).unwrap(),
+                MidFunction::from_mir(&helper).unwrap(),
+            ],
+            moved_locals: vec![HashSet::new(), HashSet::new()],
+            type_layouts: BTreeMap::new(),
+            bce_proofs: BTreeMap::new(),
+        };
+        assert_eq!(run_mid_inliner(&mut single), vec![true, false]);
+        single.functions[0].verify().unwrap();
+
+        let mut multi = MidModule {
+            functions: vec![
+                MidFunction::from_mir(&make_caller(true)).unwrap(),
+                MidFunction::from_mir(&helper).unwrap(),
+            ],
+            moved_locals: vec![HashSet::new(), HashSet::new()],
+            type_layouts: BTreeMap::new(),
+            bce_proofs: BTreeMap::new(),
+        };
+        assert_eq!(run_mid_inliner(&mut multi), vec![false, false]);
     }
 }

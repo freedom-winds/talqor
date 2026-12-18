@@ -503,9 +503,10 @@ fn classify_witness(
                 return None;
             }
 
-            let LowOperandKind::Value(rx) = site.receiver.kind else {
+            let LowOperandKind::Value(rx_raw) = site.receiver.kind else {
                 return None;
             };
+            let rx = strip_copy_aliases(low, rx_raw);
             let rx_val = low.values.get(rx as usize)?;
 
             // 3. FreshDisjoint (falsifies Theorem 2.1(2); Guardrails A & B).
@@ -703,9 +704,10 @@ fn operand_defined_strictly_before(
     ref_block: BlockId,
     ref_index: usize,
 ) -> bool {
-    let LowOperandKind::Value(id) = operand.kind else {
+    let LowOperandKind::Value(raw_id) = operand.kind else {
         return true;
     };
+    let id = strip_copy_aliases(low, raw_id);
     let Some(val) = low.values.get(id as usize) else {
         return false;
     };
@@ -909,9 +911,14 @@ fn is_known_allocator_runtime(name: &str) -> bool {
     matches!(
         name,
         "talqor_intrinsic_obj_alloc_fixed"
+            | "talqor_obj_alloc_meta"
             | "talqor_obj_new"
             | "talqor_list_new"
+            | "talqor_list_with_capacity"
             | "talqor_typed_list_with_capacity"
+            | "talqor_typed_list_fill_i64"
+            | "talqor_typed_list_fill_f64"
+            | "talqor_list_fill_dynamic"
             | "talqor_dict_new"
             | "talqor_tuple_new"
             | "talqor_closure_new"
@@ -1101,6 +1108,9 @@ fn inst_may_escape_or_alias_or_retain(
                         | "talqor_intrinsic_mem_store_f64"
                         | "talqor_intrinsic_typed_list_store_i64"
                         | "talqor_intrinsic_typed_list_store_f64"
+                        | "talqor_list_set"
+                        | "talqor_list_set_f64"
+                        | "talqor_tuple_set"
                 );
                 if is_readonly_recv_intrinsic || is_write_recv_intrinsic {
                     if args.iter().skip(1).any(|a| operand_in_aliases(a, aliases)) {
@@ -1496,7 +1506,8 @@ fn find_may_not_alias(
     }
 
     // Rule 3: ValueFreshAfterReceiver.
-    if let LowOperandKind::Value(vx) = value.kind {
+    if let LowOperandKind::Value(vx_raw) = value.kind {
+        let vx = strip_copy_aliases(low, vx_raw);
         if let Some(val_info) = low.values.get(vx as usize) {
             if let LowValueDefinition::Instruction { block: vb, index: vi } = val_info.definition {
                 if let Some(def_inst) = low
@@ -1959,5 +1970,421 @@ mod tests {
         assert_eq!(stats.eliminated_unique, 0);
         assert_eq!(stats.emitted, 3);
         assert_eq!(stats.total(), 6);
+    }
+
+    #[test]
+    fn obj_alloc_meta_fresh_and_recursive_call_witness_elision() {
+        let layouts = node_layouts();
+        let sccs = compute_type_sccs(&layouts);
+        let node_ty = TyKind::Class("Node".to_string());
+        let nullable_node = TyKind::nullable(node_ty.clone());
+
+        // Pattern: `e = talqor_obj_alloc_meta(...); e.val = n; e.next = 0; e_copy = e;
+        //           nxt = make_list(n - 1); nxt_copy = nxt; e_copy.next = nxt_copy`
+        let make_fn = |self_store: bool| MirFunction {
+            name: "make_list".to_string(),
+            sig: MirFuncSig {
+                params: vec![TyKind::Int64],
+                return_ty: nullable_node.clone(),
+            },
+            locals: vec![
+                local(0, "n", TyKind::Int64),
+                local(1, "e", node_ty.clone()),
+                local(2, "e_copy", node_ty.clone()),
+                local(3, "nxt", nullable_node.clone()),
+                local(4, "nxt_copy", nullable_node.clone()),
+                local(5, "tmp", TyKind::Void),
+                local(6, "filled", TyKind::untyped_list()),
+                local(7, "fresh_b", node_ty.clone()),
+                local(8, "fresh_b_copy", node_ty.clone()),
+            ],
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![
+                    MirStmt::Assign(
+                        1,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_obj_alloc_meta".to_string(),
+                            args: vec![MirOperand::ConstInt(1)],
+                            arg_types: vec![TyKind::Int64],
+                            ret_ty: node_ty.clone(),
+                        },
+                    ),
+                    // Scalar field init + null pointer init on fresh `e`.
+                    MirStmt::Assign(
+                        5,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_intrinsic_mem_store_i64".to_string(),
+                            args: vec![
+                                MirOperand::Local(1),
+                                MirOperand::ConstInt(24),
+                                MirOperand::Local(0),
+                                MirOperand::ConstInt(0),
+                            ],
+                            arg_types: vec![TyKind::Int64; 4],
+                            ret_ty: TyKind::Void,
+                        },
+                    ),
+                    store_stmt(5, MirOperand::Local(1), MirOperand::ConstInt(0)),
+                    MirStmt::Assign(2, MirRValue::Use(MirOperand::Local(1))),
+                    // Recursive/helper call does NOT receive `e`; `e` stays unique & unescaped.
+                    MirStmt::Assign(
+                        3,
+                        MirRValue::Call {
+                            func: "make_list".to_string(),
+                            args: vec![MirOperand::Local(0)],
+                            ret_ty: nullable_node.clone(),
+                        },
+                    ),
+                    MirStmt::Assign(4, MirRValue::Use(MirOperand::Local(3))),
+                    if self_store {
+                        // Guardrail B: Copy-aliased self-store must STILL be emitted (never elided).
+                        store_stmt(5, MirOperand::Local(2), MirOperand::Local(1))
+                    } else {
+                        // `e_copy.next = nxt_copy` -> UniqueOwnedDisjoint
+                        store_stmt(5, MirOperand::Local(2), MirOperand::Local(4))
+                    },
+                    // Fresh `talqor_obj_alloc_meta` with no prior writes + Copy alias -> FreshDisjoint.
+                    MirStmt::Assign(
+                        7,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_obj_alloc_meta".to_string(),
+                            args: vec![MirOperand::ConstInt(1)],
+                            arg_types: vec![TyKind::Int64],
+                            ret_ty: node_ty.clone(),
+                        },
+                    ),
+                    MirStmt::Assign(8, MirRValue::Use(MirOperand::Local(7))),
+                    store_stmt(5, MirOperand::Local(8), MirOperand::Local(4)),
+                    // Fresh filled open-SCC pointer list followed by store of pre-existing `nxt_copy` -> FreshDisjoint.
+                    MirStmt::Assign(
+                        6,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_typed_list_fill_i64".to_string(),
+                            args: vec![
+                                MirOperand::ConstInt(TAG_OBJECT),
+                                MirOperand::ConstInt(0),
+                                MirOperand::ConstInt(4),
+                            ],
+                            arg_types: vec![TyKind::Int64; 3],
+                            ret_ty: TyKind::untyped_list(),
+                        },
+                    ),
+                    MirStmt::Assign(
+                        5,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_intrinsic_typed_list_store_ptr".to_string(),
+                            args: vec![
+                                MirOperand::Local(6),
+                                MirOperand::ConstInt(0),
+                                MirOperand::ConstInt(TAG_OBJECT),
+                                MirOperand::Local(4),
+                                MirOperand::ConstInt(1),
+                                MirOperand::ConstInt(2),
+                            ],
+                            arg_types: vec![TyKind::Int64; 6],
+                            ret_ty: TyKind::Void,
+                        },
+                    ),
+                ],
+                terminator: Some(MirTerminator::Return(MirOperand::Local(1))),
+            }],
+            is_closure_body: false,
+            is_async_resume: false,
+            moved_locals: HashSet::new(),
+        };
+
+        // 1. Callee returns `ReturnOwnership::Fresh` -> `ValueFreshAfterReceiver`, 0 barriers emitted.
+        let func_fresh = make_fn(false);
+        let mid_fresh = MidFunction::from_mir(&func_fresh).expect("mid_fresh");
+        let mut abis_fresh = ModuleCallAbiMap::new();
+        abis_fresh.insert(
+            "make_list".to_string(),
+            crate::mir::low::FunctionCallAbiSummary {
+                param_access: vec![ArgumentAccess::Read],
+                param_ownership: vec![ParamOwnership::None],
+                param_no_header_writes: vec![true],
+                return_ownership: ReturnOwnership::Fresh,
+                is_internal_direct_only: true,
+            },
+        );
+        let mut low_fresh =
+            LowFunction::from_mid_with_abis(&mid_fresh, &layouts, Some(&abis_fresh))
+                .expect("low_fresh");
+        let stats_fresh =
+            analyze_and_attach_witnesses(&mut low_fresh, &mid_fresh, &sccs, Some(&abis_fresh), true)
+                .expect("fresh-callee obj_alloc_meta witnesses must pass LowVerifier");
+        assert_eq!(stats_fresh.emitted, 0, "{stats_fresh:?}");
+        assert_eq!(stats_fresh.eliminated_leaf, 2, "{stats_fresh:?}");
+        assert_eq!(stats_fresh.eliminated_diffscc, 0, "{stats_fresh:?}");
+        assert_eq!(stats_fresh.eliminated_fresh, 2, "{stats_fresh:?}");
+        assert_eq!(stats_fresh.eliminated_unique, 1, "{stats_fresh:?}");
+
+        // 2. Callee returns `ReturnOwnership::Owned` -> `UniqueReceiverDistinctOwner`, 0 barriers emitted.
+        let mut low_owned =
+            LowFunction::from_mid_with_abis(&mid_fresh, &layouts, None).expect("low_owned");
+        let stats_owned =
+            analyze_and_attach_witnesses(&mut low_owned, &mid_fresh, &sccs, None, true)
+                .expect("owned-callee obj_alloc_meta witnesses must pass LowVerifier");
+        assert_eq!(stats_owned.emitted, 0, "{stats_owned:?}");
+        assert_eq!(stats_owned.eliminated_leaf, 2, "{stats_owned:?}");
+        assert_eq!(stats_owned.eliminated_diffscc, 0, "{stats_owned:?}");
+        assert_eq!(stats_owned.eliminated_fresh, 2, "{stats_owned:?}");
+        assert_eq!(stats_owned.eliminated_unique, 1, "{stats_owned:?}");
+
+        // 3. Guardrail B: Copy-aliased self-store `e_copy.next = e` stays emitted.
+        let func_self = make_fn(true);
+        let mid_self = MidFunction::from_mir(&func_self).expect("mid_self");
+        let mut low_self =
+            LowFunction::from_mid_with_abis(&mid_self, &layouts, None).expect("low_self");
+        let stats_self =
+            analyze_and_attach_witnesses(&mut low_self, &mid_self, &sccs, None, true)
+                .expect("self-store witness pass must verify");
+        assert_eq!(stats_self.emitted, 1, "{stats_self:?}");
+        assert_eq!(stats_self.eliminated_fresh, 2, "{stats_self:?}");
+    }
+
+    #[test]
+    fn dynamic_list_set_loop_proves_unique_owned_disjoint_and_rejects_self_store() {
+        let layouts: BTreeMap<String, MirTypeLayout> = BTreeMap::new();
+        let sccs = compute_type_sccs(&layouts);
+        let list_ty = TyKind::untyped_list();
+
+        let make_fn = |self_store: bool| MirFunction {
+            name: "build_tree".to_string(),
+            sig: MirFuncSig {
+                params: vec![TyKind::Int64],
+                return_ty: list_ty.clone(),
+            },
+            locals: vec![
+                local(0, "depth", TyKind::Int64),
+                local(1, "arr", list_ty.clone()),
+                local(2, "i", TyKind::Int64),
+                local(3, "cond", TyKind::Bool),
+                local(4, "child", list_ty.clone()),
+                local(5, "dummy", TyKind::Int64),
+            ],
+            blocks: vec![
+                MirBlock {
+                    id: 0,
+                    stmts: vec![
+                        MirStmt::Assign(
+                            1,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_list_fill_dynamic".to_string(),
+                                args: vec![
+                                    MirOperand::ConstInt(TAG_NONE),
+                                    MirOperand::ConstInt(0),
+                                    MirOperand::ConstInt(4),
+                                ],
+                                arg_types: vec![TyKind::Int64; 3],
+                                ret_ty: list_ty.clone(),
+                            },
+                        ),
+                        MirStmt::Assign(2, MirRValue::Use(MirOperand::ConstInt(0))),
+                    ],
+                    terminator: Some(MirTerminator::Goto(1)),
+                },
+                MirBlock {
+                    id: 1,
+                    stmts: vec![MirStmt::Assign(
+                        3,
+                        MirRValue::BinaryOp(
+                            crate::ast::BinaryOp::Lt,
+                            MirOperand::Local(2),
+                            MirOperand::ConstInt(4),
+                            TyKind::Bool,
+                        ),
+                    )],
+                    terminator: Some(MirTerminator::Branch {
+                        cond: MirOperand::Local(3),
+                        then_block: 2,
+                        else_block: 3,
+                    }),
+                },
+                MirBlock {
+                    id: 2,
+                    stmts: vec![
+                        MirStmt::Assign(
+                            4,
+                            MirRValue::Call {
+                                func: "build_tree".to_string(),
+                                args: vec![MirOperand::Local(0)],
+                                ret_ty: list_ty.clone(),
+                            },
+                        ),
+                        MirStmt::Assign(
+                            5,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_list_set".to_string(),
+                                args: vec![
+                                    MirOperand::Local(1),
+                                    MirOperand::Local(2),
+                                    MirOperand::ConstInt(crate::runtime::TAG_LIST),
+                                    if self_store {
+                                        MirOperand::Local(1)
+                                    } else {
+                                        MirOperand::Local(4)
+                                    },
+                                ],
+                                arg_types: vec![TyKind::Int64; 4],
+                                ret_ty: TyKind::Void,
+                            },
+                        ),
+                        MirStmt::Assign(
+                            5,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_arc_release".to_string(),
+                                args: vec![
+                                    MirOperand::ConstInt(crate::runtime::TAG_LIST),
+                                    MirOperand::Local(4),
+                                ],
+                                arg_types: vec![TyKind::Int64; 2],
+                                ret_ty: TyKind::Void,
+                            },
+                        ),
+                        MirStmt::Assign(
+                            2,
+                            MirRValue::BinaryOp(
+                                crate::ast::BinaryOp::Add,
+                                MirOperand::Local(2),
+                                MirOperand::ConstInt(1),
+                                TyKind::Int64,
+                            ),
+                        ),
+                    ],
+                    terminator: Some(MirTerminator::Goto(1)),
+                },
+                MirBlock {
+                    id: 3,
+                    stmts: Vec::new(),
+                    terminator: Some(MirTerminator::Return(MirOperand::Local(1))),
+                },
+            ],
+            is_closure_body: false,
+            is_async_resume: false,
+            moved_locals: HashSet::new(),
+        };
+
+        // 1. Fresh recursive callee -> `UniqueOwnedDisjoint { ValueFreshAfterReceiver }`, 0 barriers emitted.
+        let func = make_fn(false);
+        let mid = MidFunction::from_mir(&func).expect("mid");
+        let mut abis_fresh = ModuleCallAbiMap::new();
+        abis_fresh.insert(
+            "build_tree".to_string(),
+            crate::mir::low::FunctionCallAbiSummary {
+                param_access: vec![ArgumentAccess::Read],
+                param_ownership: vec![ParamOwnership::None],
+                param_no_header_writes: vec![true],
+                return_ownership: ReturnOwnership::Fresh,
+                is_internal_direct_only: true,
+            },
+        );
+        let mut low_fresh =
+            LowFunction::from_mid_with_abis(&mid, &layouts, Some(&abis_fresh)).expect("low_fresh");
+        let stats_fresh =
+            analyze_and_attach_witnesses(&mut low_fresh, &mid, &sccs, Some(&abis_fresh), true)
+                .expect("fresh dynamic list_set loop must pass LowVerifier");
+        assert_eq!(stats_fresh.emitted, 0, "{stats_fresh:?}");
+        assert_eq!(stats_fresh.eliminated_leaf, 1, "{stats_fresh:?}");
+        assert_eq!(stats_fresh.eliminated_diffscc, 0, "{stats_fresh:?}");
+        assert_eq!(stats_fresh.eliminated_fresh, 0, "{stats_fresh:?}");
+        assert_eq!(stats_fresh.eliminated_unique, 1, "{stats_fresh:?}");
+        assert!(
+            low_fresh.proofs.iter().any(|p| matches!(
+                p.kind,
+                LowProofKind::AcyclicStoreWitness {
+                    reason: AcyclicWitnessReason::UniqueOwnedDisjoint {
+                        non_alias: MayNotAliasReason::ValueFreshAfterReceiver,
+                    },
+                    ..
+                }
+            )),
+            "expected UniqueOwnedDisjoint(ValueFreshAfterReceiver), got {:?}",
+            low_fresh.proofs
+        );
+
+        // 2. Owned callee (without Fresh ABI) -> `UniqueOwnedDisjoint { UniqueReceiverDistinctOwner }`, 0 barriers emitted.
+        let mut low_owned =
+            LowFunction::from_mid_with_abis(&mid, &layouts, None).expect("low_owned");
+        let stats_owned =
+            analyze_and_attach_witnesses(&mut low_owned, &mid, &sccs, None, true)
+                .expect("owned dynamic list_set loop must pass LowVerifier");
+        assert_eq!(stats_owned.emitted, 0, "{stats_owned:?}");
+        assert_eq!(stats_owned.eliminated_leaf, 1, "{stats_owned:?}");
+        assert_eq!(stats_owned.eliminated_unique, 1, "{stats_owned:?}");
+        assert!(
+            low_owned.proofs.iter().any(|p| matches!(
+                p.kind,
+                LowProofKind::AcyclicStoreWitness {
+                    reason: AcyclicWitnessReason::UniqueOwnedDisjoint {
+                        non_alias: MayNotAliasReason::UniqueReceiverDistinctOwner,
+                    },
+                    ..
+                }
+            )),
+            "expected UniqueOwnedDisjoint(UniqueReceiverDistinctOwner), got {:?}",
+            low_owned.proofs
+        );
+
+        // 3. Guardrail B: self-store `talqor_list_set(arr, i, TAG_LIST, arr)` emits a barrier
+        //    and `LowVerifier` rejects a forged `UniqueOwnedDisjoint` witness on it.
+        let func_self = make_fn(true);
+        let mid_self = MidFunction::from_mir(&func_self).expect("mid_self");
+        let mut low_self =
+            LowFunction::from_mid_with_abis(&mid_self, &layouts, None).expect("low_self");
+        let stats_self =
+            analyze_and_attach_witnesses(&mut low_self, &mid_self, &sccs, None, true)
+                .expect("self-store dynamic list_set pass must verify");
+        assert_eq!(stats_self.emitted, 1, "{stats_self:?}");
+        assert_eq!(stats_self.eliminated_leaf, 1, "{stats_self:?}");
+        assert_eq!(stats_self.eliminated_unique, 0, "{stats_self:?}");
+
+        let mut low_forged =
+            LowFunction::from_mid_with_abis(&mid_self, &layouts, None).expect("low_forged");
+        let (set_blk, set_idx, rx_op, val_op, eff_tok) = low_forged
+            .blocks
+            .iter()
+            .find_map(|b| {
+                b.instructions.iter().enumerate().find_map(|(idx, inst)| {
+                    if let LowOp::Call {
+                        callee: LowCallee::Runtime(name),
+                        args,
+                        ..
+                    } = &inst.op
+                    {
+                        if name == "talqor_list_set" {
+                            return Some((
+                                b.id,
+                                idx,
+                                args[0].clone(),
+                                args[3].clone(),
+                                inst.effect_flow.expect("effect_flow").input,
+                            ));
+                        }
+                    }
+                    None
+                })
+            })
+            .expect("missing talqor_list_set site");
+        let forged = LowProof {
+            id: 0 as LowProofId,
+            kind: LowProofKind::AcyclicStoreWitness {
+                receiver: rx_op,
+                value: val_op,
+                effect_token: eff_tok,
+                reason: AcyclicWitnessReason::UniqueOwnedDisjoint {
+                    non_alias: MayNotAliasReason::UniqueReceiverDistinctOwner,
+                },
+            },
+            definition: LowProofDefinition {
+                block: set_blk,
+                instruction: set_idx,
+            },
+        };
+        assert!(
+            low_forged.attach_verified_proofs(vec![forged]).is_err(),
+            "LowVerifier must reject forged UniqueOwnedDisjoint on talqor_list_set(arr, i, TAG_LIST, arr)"
+        );
     }
 }

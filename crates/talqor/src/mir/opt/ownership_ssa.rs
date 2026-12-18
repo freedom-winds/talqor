@@ -1025,6 +1025,7 @@ fn apply_instruction_transfer(
                 | "talqor_intrinsic_mem_load_i64"
                 | "talqor_intrinsic_typed_list_load_i64" => OwnershipState::Borrowed,
                 "talqor_intrinsic_obj_alloc_fixed"
+                | "talqor_obj_alloc_meta"
                 | "talqor_obj_new"
                 | "talqor_list_new"
                 | "talqor_list_with_capacity"

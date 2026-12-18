@@ -1,0 +1,138 @@
+// Talqor Scale Benchmark: Honest Worst-Case Adversarial Store-Heavy Pointer Churn.
+// Allocates a pool of P escaped same-SCC GraphNode objects (0% static SSCC barrier
+// elision on mutations) and executes ops = P * 20 deterministic LCG steps parameterized
+// by mutation percentage `rho_pct` (0..=100; e.g. 1, 10, 50, 100) to map the exact
+// crossover frontier between SSCC and adaptive Bacon-Rajan (`br-adaptive`).
+from time import now_ns
+from harness import arg_or_default, report_phase_sample, report_result
+
+class GraphNode {
+    id: int
+    a: GraphNode? = none
+    b: GraphNode? = none
+
+    fn _init(id: int) {
+        self.id = id
+        self.a = none
+        self.b = none
+    }
+}
+
+fn build_pool(p: int) -> list[GraphNode] {
+    let nodes: list[GraphNode] = []
+    for i in 0..p {
+        append(nodes, GraphNode(i))
+    }
+    for i in 0..p {
+        nodes[i].a = nodes[(i + 1) % p]
+        nodes[i].b = nodes[(i + 7) % p]
+    }
+    return nodes
+}
+
+fn run_churn(nodes: list[GraphNode], p: int, rho_pct: int) -> int {
+    let ops = p * 20
+    let rng = 123456789
+    let acc = 0
+
+    for t in 0..ops {
+        rng = ((rng * 1664525) + 1013904223) & 2147483647
+        let u = rng % p
+        rng = ((rng * 1664525) + 1013904223) & 2147483647
+        let v = rng % p
+
+        if (t % 100) < rho_pct {
+            // Unproved escaped same-SCC strong heap writes (fires SSCC barrier).
+            let nu = nodes[u]
+            let nv = nodes[v]
+            nu.a = nv
+            if (t & 1) == 0 {
+                nv.b = nu
+            }
+            acc = (acc + nu.id + nv.id) & 1073741823
+        } else {
+            // Read-only 4-hop traversal (transient rc: 2 -> 1 without heap writes).
+            let cur: GraphNode? = nodes[u]
+            for h in 0..4 {
+                if cur != none {
+                    acc = (acc + cur.id) & 1073741823
+                    if (h & 1) == 0 {
+                        cur = cur.a
+                    } else {
+                        cur = cur.b
+                    }
+                }
+            }
+        }
+    }
+    return acc
+}
+
+fn verify_pool_integrity(nodes: list[GraphNode], p: int) {
+    let id_sum = 0
+    for i in 0..p {
+        let node = nodes[i]
+        if node.id != i {
+            giveup "Pool node corruption in AdversarialStoreHeavy"
+        }
+        id_sum += node.id
+    }
+    let expected_sum = (p * (p - 1)) / 2
+    if id_sum != expected_sum {
+        giveup "Pool sum mismatch in AdversarialStoreHeavy"
+    }
+}
+
+fn clear_pool(nodes: list[GraphNode], p: int) {
+    for i in 0..p {
+        nodes[i].a = none
+        nodes[i].b = none
+    }
+}
+
+fn run_main() {
+    let samples = arg_or_default(1, 5)
+    let warmup = arg_or_default(2, 1)
+    let p = arg_or_default(3, 10000)
+    let rho_pct = arg_or_default(4, 100)
+
+    let ref_acc = -1
+    for w in 0..warmup {
+        let nodes = build_pool(p)
+        let acc = run_churn(nodes, p, rho_pct)
+        verify_pool_integrity(nodes, p)
+        if ref_acc < 0 {
+            ref_acc = acc
+        } elif acc != ref_acc {
+            giveup "Non-deterministic checksum during warmup in AdversarialStoreHeavy"
+        }
+        clear_pool(nodes, p)
+        nodes = []
+        let _r = gc_collect()
+    }
+
+    for s in 0..samples {
+        let t0 = now_ns()
+        let nodes = build_pool(p)
+        let t1 = now_ns()
+
+        let acc = run_churn(nodes, p, rho_pct)
+        verify_pool_integrity(nodes, p)
+        if ref_acc < 0 {
+            ref_acc = acc
+        } elif acc != ref_acc {
+            giveup "Checksum mismatch across samples in AdversarialStoreHeavy"
+        }
+        let t2 = now_ns()
+
+        clear_pool(nodes, p)
+        nodes = []
+        let _r = gc_collect()
+        let t3 = now_ns()
+
+        report_phase_sample(t1 - t0, t2 - t1, t3 - t2)
+    }
+    report_result(samples, p, rho_pct)
+}
+
+run_main()

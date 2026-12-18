@@ -121,6 +121,7 @@ impl MirPass for MidOptPass {
             c |= run_verified(func, |f| {
                 eliminate_dead_pure_instructions(f, layouts, moved)
             });
+            c |= run_verified(func, |f| run_mid_list_prereserve(f, &summaries));
             // Run MidBCE last so recorded `MidBceProof` value/instruction indices stay exact.
             if ctx.enable_bounds {
                 let mut proofs = Vec::new();
@@ -1389,11 +1390,63 @@ pub fn mid_to_mir_arc_safe(
         }
     }
 
-    // Reject if any managed block param incoming comes from a different local
+    // Compute backward-reachable `MidValueId`s from real instructions and terminators
+    // (propagating through `BlockParam.incoming` only when the param itself is
+    // reachable), so dead minimal-SSA block params neither trigger spurious
+    // managed edge-copy/interference rollbacks nor emit redundant edge copies.
+    let mut def_block_param = vec![None::<(usize, usize)>; num_values];
+    let mut used_vals = HashSet::<MidValueId>::new();
+    let mut work = VecDeque::<MidValueId>::new();
+    let mark_val =
+        |id: MidValueId, used: &mut HashSet<MidValueId>, queue: &mut VecDeque<MidValueId>| {
+            if used.insert(id) {
+                queue.push_back(id);
+            }
+        };
+    for (bi, block) in mid.blocks.iter().enumerate() {
+        for (pi, param) in block.params.iter().enumerate() {
+            if let Some(slot) = def_block_param.get_mut(param.value as usize) {
+                *slot = Some((bi, pi));
+            }
+        }
+        for inst in &block.instructions {
+            for_each_rvalue_operand(&inst.rvalue, |op| {
+                if let MidOperandKind::Value(id) = op.kind {
+                    mark_val(id, &mut used_vals, &mut work);
+                }
+            });
+            if let MidRValue::Memory(
+                MidMemoryOp::Load { alias, .. } | MidMemoryOp::Store { alias, .. },
+            ) = &inst.rvalue
+            {
+                if let MidAliasClass::ContainerData(id) | MidAliasClass::TaskFrame(id) = *alias {
+                    mark_val(id, &mut used_vals, &mut work);
+                }
+            }
+        }
+        for_each_terminator_operand(&block.terminator, |op| {
+            if let MidOperandKind::Value(id) = op.kind {
+                mark_val(id, &mut used_vals, &mut work);
+            }
+        });
+    }
+    while let Some(id) = work.pop_front() {
+        if let Some((bi, pi)) = def_block_param.get(id as usize).copied().flatten() {
+            for (_, op) in &mid.blocks[bi].params[pi].incoming {
+                if let MidOperandKind::Value(src) = op.kind {
+                    mark_val(src, &mut used_vals, &mut work);
+                }
+            }
+        }
+    }
+
+    // Reject if any *live* managed block param incoming comes from a different local
     // (or non-local constant) — 3B avoids emitting untracked managed edge copies.
+    // Dead minimal-SSA block params (e.g. loop-header phis for locals whose loads
+    // were CSE'd by GVN or hoisted by LICM) are never read and emit no edge copies.
     for block in &mid.blocks {
         for param in &block.params {
-            if !is_managed_val[param.value as usize] {
+            if !is_managed_val[param.value as usize] || !used_vals.contains(&param.value) {
                 continue;
             }
             let target_local = value_local[param.value as usize];
@@ -1431,6 +1484,9 @@ pub fn mid_to_mir_arc_safe(
                     }
                 }
                 for p in &succ_blk.params {
+                    if !live_in[succ as usize].contains(&p.value) {
+                        continue;
+                    }
                     if let Some((_, op)) = p.incoming.iter().find(|(pred, _)| *pred == block.id) {
                         if let MidOperandKind::Value(id) = op.kind {
                             if is_managed_val[id as usize] {
@@ -1522,54 +1578,6 @@ pub fn mid_to_mir_arc_safe(
     };
 
     let first_fresh_scalar = mid.source_locals.len() as LocalId;
-
-    // Backward-reachable `MidValueId`s so dead minimal-SSA scalar block params do
-    // not emit redundant edge copies during de-SSA (`#151`).
-    let mut def_block_param = vec![None::<(usize, usize)>; num_values];
-    let mut used_vals = HashSet::<MidValueId>::new();
-    let mut work = VecDeque::<MidValueId>::new();
-    let mark_val =
-        |id: MidValueId, used: &mut HashSet<MidValueId>, queue: &mut VecDeque<MidValueId>| {
-            if used.insert(id) {
-                queue.push_back(id);
-            }
-        };
-    for (bi, block) in mid.blocks.iter().enumerate() {
-        for (pi, param) in block.params.iter().enumerate() {
-            if let Some(slot) = def_block_param.get_mut(param.value as usize) {
-                *slot = Some((bi, pi));
-            }
-        }
-        for inst in &block.instructions {
-            for_each_rvalue_operand(&inst.rvalue, |op| {
-                if let MidOperandKind::Value(id) = op.kind {
-                    mark_val(id, &mut used_vals, &mut work);
-                }
-            });
-            if let MidRValue::Memory(
-                MidMemoryOp::Load { alias, .. } | MidMemoryOp::Store { alias, .. },
-            ) = &inst.rvalue
-            {
-                if let MidAliasClass::ContainerData(id) | MidAliasClass::TaskFrame(id) = *alias {
-                    mark_val(id, &mut used_vals, &mut work);
-                }
-            }
-        }
-        for_each_terminator_operand(&block.terminator, |op| {
-            if let MidOperandKind::Value(id) = op.kind {
-                mark_val(id, &mut used_vals, &mut work);
-            }
-        });
-    }
-    while let Some(id) = work.pop_front() {
-        if let Some((bi, pi)) = def_block_param.get(id as usize).copied().flatten() {
-            for (_, op) in &mid.blocks[bi].params[pi].incoming {
-                if let MidOperandKind::Value(src) = op.kind {
-                    mark_val(src, &mut used_vals, &mut work);
-                }
-            }
-        }
-    }
 
     // Emit sequentialized parallel copies for live scalar block params, skipping
     // identity copies and allocating a cycle-breaking temp only on genuine cycles.
@@ -1940,6 +1948,770 @@ pub(crate) fn append_hoisted_instruction(
     func.blocks[preheader as usize].instructions.push(inst);
 }
 
+const MAX_LIST_PRERESERVE_CAP: i64 = 65_536;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EmptyListAllocKind {
+    TypedWithCap,
+    UntypedWithCap,
+    UntypedNew,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListPrereserveCap {
+    Const(i64),
+    Dynamic(MidValueId),
+}
+
+fn resolve_const_i64(func: &MidFunction, operand: &MidOperand) -> Option<i64> {
+    match operand.kind {
+        MidOperandKind::ConstInt(v) => Some(v),
+        MidOperandKind::Value(id) => {
+            let root = strip_copy_aliases(func, id);
+            let MidValueDefinition::Instruction { block, index } =
+                func.values.get(root as usize)?.definition
+            else {
+                return None;
+            };
+            let inst = func.blocks.get(block as usize)?.instructions.get(index)?;
+            match &inst.rvalue {
+                MidRValue::Use(op) => operand_const_int(op),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn rvalue_uses_any_alias(rvalue: &MidRValue, aliases: &HashSet<MidValueId>) -> bool {
+    let mut found = false;
+    for_each_rvalue_operand(rvalue, |op| {
+        if let MidOperandKind::Value(id) = op.kind {
+            if aliases.contains(&id) {
+                found = true;
+            }
+        }
+    });
+    found
+}
+
+fn terminator_uses_any_alias(term: &MidTerminator, aliases: &HashSet<MidValueId>) -> bool {
+    let mut found = false;
+    for_each_terminator_operand(term, |op| {
+        if let MidOperandKind::Value(id) = op.kind {
+            if aliases.contains(&id) {
+                found = true;
+            }
+        }
+    });
+    found
+}
+
+fn is_matching_list_push(
+    rvalue: &MidRValue,
+    kind: EmptyListAllocKind,
+    aliases: &HashSet<MidValueId>,
+) -> bool {
+    let MidRValue::RuntimeCall {
+        func: name, args, ..
+    } = rvalue
+    else {
+        return false;
+    };
+    let kind_ok = match kind {
+        EmptyListAllocKind::TypedWithCap => matches!(
+            name.as_str(),
+            "talqor_typed_list_push_i64"
+                | "talqor_typed_list_push_f64"
+                | "talqor_typed_list_push_ptr"
+        ),
+        EmptyListAllocKind::UntypedWithCap | EmptyListAllocKind::UntypedNew => matches!(
+            name.as_str(),
+            "talqor_list_push" | "talqor_list_push_f64" | "talqor_append"
+        ),
+    };
+    if !kind_ok || args.len() < 2 {
+        return false;
+    }
+    let recv_ok = matches!(args[0].kind, MidOperandKind::Value(id) if aliases.contains(&id));
+    let other_uses_alias = args
+        .iter()
+        .skip(1)
+        .any(|a| matches!(a.kind, MidOperandKind::Value(id) if aliases.contains(&id)));
+    recv_ok && !other_uses_alias
+}
+
+fn blocks_strictly_between(cfg: &MidCfg, start: BlockId, end: BlockId) -> BTreeSet<BlockId> {
+    let mut forward = HashSet::new();
+    let mut fq = VecDeque::new();
+    for &succ in &cfg.succs[start as usize] {
+        if succ != start && succ != end && forward.insert(succ) {
+            fq.push_back(succ);
+        }
+    }
+    while let Some(cur) = fq.pop_front() {
+        for &succ in &cfg.succs[cur as usize] {
+            if succ != start && succ != end && forward.insert(succ) {
+                fq.push_back(succ);
+            }
+        }
+    }
+
+    let mut backward = HashSet::new();
+    let mut bq = VecDeque::new();
+    for &pred in &cfg.preds[end as usize] {
+        if pred != start && pred != end && backward.insert(pred) {
+            bq.push_back(pred);
+        }
+    }
+    while let Some(cur) = bq.pop_front() {
+        for &pred in &cfg.preds[cur as usize] {
+            if pred != start && pred != end && backward.insert(pred) {
+                bq.push_back(pred);
+            }
+        }
+    }
+
+    forward.intersection(&backward).copied().collect()
+}
+
+fn rvalue_safe_for_total_prereserve(
+    rvalue: &MidRValue,
+    summaries: &BTreeMap<String, CallSummary>,
+) -> bool {
+    match rvalue {
+        MidRValue::Call { func: callee, .. } => summaries
+            .get(callee)
+            .is_some_and(|s| !s.effects.may_raise && !s.effects.may_suspend),
+        MidRValue::ClosureCall { .. }
+        | MidRValue::PowInt(..)
+        | MidRValue::PrintInt(_)
+        | MidRValue::PrintFloat(_)
+        | MidRValue::PrintBool(_)
+        | MidRValue::PrintStr(_)
+        | MidRValue::StringBuilderAppendLiteral { .. } => false,
+        MidRValue::RuntimeCall { func: name, .. } => {
+            classify_runtime_call(name) == RuntimeEffect::Pure
+                || matches!(
+                    name.as_str(),
+                    "talqor_typed_list_push_i64"
+                        | "talqor_typed_list_push_f64"
+                        | "talqor_typed_list_push_ptr"
+                        | "talqor_list_push"
+                        | "talqor_list_push_f64"
+                        | "talqor_append"
+                        | "talqor_obj_alloc_meta"
+                        | "talqor_intrinsic_obj_alloc_fixed"
+                        | "talqor_obj_new"
+                        | "talqor_arc_retain"
+                        | "talqor_arc_release"
+                )
+        }
+        MidRValue::BinaryOp(BinaryOp::Div | BinaryOp::Mod, ..) => {
+            compute_mid_effect(rvalue) == MidEffectKind::Pure
+        }
+        MidRValue::Memory(MidMemoryOp::Guard(_)) => false,
+        MidRValue::Use(_)
+        | MidRValue::BinaryOp(..)
+        | MidRValue::UnaryOp(..)
+        | MidRValue::FuncAddr(_)
+        | MidRValue::StringLit(_)
+        | MidRValue::ImmortalStringLit(_)
+        | MidRValue::StrFromInt(_)
+        | MidRValue::StrFromFloat(_)
+        | MidRValue::StrConcat(..)
+        | MidRValue::PowFloat(..)
+        | MidRValue::Memory(
+            MidMemoryOp::Load { .. } | MidMemoryOp::Store { .. } | MidMemoryOp::Assume(_),
+        ) => true,
+    }
+}
+
+fn unconditionally_reaches_without_trap(
+    func: &MidFunction,
+    cfg: &MidCfg,
+    start_block: BlockId,
+    start_inst_idx: usize,
+    target: BlockId,
+    summaries: &BTreeMap<String, CallSummary>,
+) -> bool {
+    if !func.blocks[start_block as usize].instructions[start_inst_idx + 1..]
+        .iter()
+        .all(|inst| rvalue_safe_for_total_prereserve(&inst.rvalue, summaries))
+    {
+        return false;
+    }
+    let mut cur = start_block;
+    let mut seen = HashSet::new();
+    while cur != target {
+        if !seen.insert(cur) {
+            return false;
+        }
+        if cur != start_block
+            && !func.blocks[cur as usize]
+                .instructions
+                .iter()
+                .all(|inst| rvalue_safe_for_total_prereserve(&inst.rvalue, summaries))
+        {
+            return false;
+        }
+        let succs = &cfg.succs[cur as usize];
+        if succs.len() != 1 {
+            return false;
+        }
+        cur = succs[0];
+    }
+    true
+}
+
+fn loop_is_total_without_early_exit(
+    func: &MidFunction,
+    lp: &MidLoopInfo,
+    has_nested_loop: bool,
+    cfg: &MidCfg,
+    summaries: &BTreeMap<String, CallSummary>,
+) -> bool {
+    if has_nested_loop {
+        return false;
+    }
+    for &b in &lp.body {
+        if b != lp.header
+            && cfg.succs[b as usize]
+                .iter()
+                .any(|succ| !lp.body.contains(succ))
+        {
+            return false;
+        }
+        if !func.blocks[b as usize]
+            .instructions
+            .iter()
+            .all(|inst| rvalue_safe_for_total_prereserve(&inst.rvalue, summaries))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn extract_counted_loop_trip_bound(
+    func: &MidFunction,
+    lp: &MidLoopInfo,
+    has_nested_loop: bool,
+    cfg: &MidCfg,
+    dom: &MidDomTree,
+    summaries: &BTreeMap<String, CallSummary>,
+) -> Option<(BlockId, ListPrereserveCap)> {
+    if lp.header == 0 || lp.latches.len() != 1 {
+        return None;
+    }
+    let latch = *lp.latches.iter().next()?;
+    let header_block = func.blocks.get(lp.header as usize)?;
+    let MidTerminator::Branch {
+        cond,
+        then_block,
+        else_block,
+    } = &header_block.terminator
+    else {
+        return None;
+    };
+    let then_in = lp.body.contains(then_block);
+    let else_in = lp.body.contains(else_block);
+    if then_in == else_in {
+        return None;
+    }
+    let mut enter_on_true = then_in;
+    let mut cond_id = match cond.kind {
+        MidOperandKind::Value(id) => strip_copy_aliases(func, id),
+        _ => return None,
+    };
+    let mut seen = HashSet::new();
+    let (mut cmp_op, lhs, rhs) = loop {
+        if !seen.insert(cond_id) {
+            return None;
+        }
+        let MidValueDefinition::Instruction { block, index } =
+            func.values.get(cond_id as usize)?.definition
+        else {
+            return None;
+        };
+        if block != lp.header {
+            return None;
+        }
+        let inst = func.blocks[block as usize].instructions.get(index)?;
+        match &inst.rvalue {
+            MidRValue::UnaryOp(
+                crate::ast::UnaryOp::Not,
+                MidOperand {
+                    kind: MidOperandKind::Value(inner),
+                    ..
+                },
+                TyKind::Bool,
+            ) => {
+                enter_on_true = !enter_on_true;
+                cond_id = strip_copy_aliases(func, *inner);
+            }
+            MidRValue::BinaryOp(op, l, r, TyKind::Bool) => break (*op, l, r),
+            _ => return None,
+        }
+    };
+
+    if !enter_on_true {
+        cmp_op = match cmp_op {
+            BinaryOp::Lt => BinaryOp::Ge,
+            BinaryOp::Le => BinaryOp::Gt,
+            BinaryOp::Gt => BinaryOp::Le,
+            BinaryOp::Ge => BinaryOp::Lt,
+            BinaryOp::Ne => BinaryOp::Eq,
+            BinaryOp::Eq => BinaryOp::Ne,
+            _ => return None,
+        };
+    }
+
+    let find_unit_iv = |op: &MidOperand| -> Option<i64> {
+        let MidOperandKind::Value(id) = op.kind else {
+            return None;
+        };
+        let iv_root = strip_copy_aliases(func, id);
+        let param = header_block
+            .params
+            .iter()
+            .find(|p| p.value == iv_root && p.ty == TyKind::Int64)?;
+        let mut init_const: Option<i64> = None;
+        let mut latch_next: Option<MidValueId> = None;
+        for (pred, incoming) in &param.incoming {
+            if *pred == latch {
+                if let MidOperandKind::Value(nv) = incoming.kind {
+                    latch_next = Some(strip_copy_aliases(func, nv));
+                } else {
+                    return None;
+                }
+            } else if !lp.body.contains(pred) {
+                let k = resolve_const_i64(func, incoming)?;
+                if k < 0 {
+                    return None;
+                }
+                match init_const {
+                    Some(prev) if prev != k => return None,
+                    None => init_const = Some(k),
+                    _ => {}
+                }
+            } else {
+                return None;
+            }
+        }
+        let start = init_const?;
+        let next_id = latch_next?;
+        let MidValueDefinition::Instruction {
+            block: upd_block,
+            index: upd_idx,
+        } = func.values.get(next_id as usize)?.definition
+        else {
+            return None;
+        };
+        if !lp.body.contains(&upd_block) || !dom.dominates(upd_block, latch) {
+            return None;
+        }
+        let upd_inst = func.blocks[upd_block as usize].instructions.get(upd_idx)?;
+        let MidRValue::BinaryOp(BinaryOp::Add, l, r, TyKind::Int64) = &upd_inst.rvalue else {
+            return None;
+        };
+        let step_ok = match (&l.kind, resolve_const_i64(func, r)) {
+            (MidOperandKind::Value(lv), Some(1)) if strip_copy_aliases(func, *lv) == iv_root => {
+                true
+            }
+            _ => matches!(
+                (resolve_const_i64(func, l), &r.kind),
+                (Some(1), MidOperandKind::Value(rv)) if strip_copy_aliases(func, *rv) == iv_root
+            ),
+        };
+        step_ok.then_some(start)
+    };
+
+    let (start, upper_op, inclusive, is_ne) = match cmp_op {
+        BinaryOp::Lt => (find_unit_iv(lhs)?, rhs, false, false),
+        BinaryOp::Le => (find_unit_iv(lhs)?, rhs, true, false),
+        BinaryOp::Gt => (find_unit_iv(rhs)?, lhs, false, false),
+        BinaryOp::Ge => (find_unit_iv(rhs)?, lhs, true, false),
+        BinaryOp::Ne => {
+            if let Some(s) = find_unit_iv(lhs) {
+                (s, rhs, false, true)
+            } else {
+                (find_unit_iv(rhs)?, lhs, false, true)
+            }
+        }
+        _ => return None,
+    };
+
+    if let Some(u) = resolve_const_i64(func, upper_op) {
+        let trip_count = if inclusive {
+            u.checked_add(1)?.checked_sub(start)?
+        } else {
+            u.checked_sub(start)?
+        };
+        if (1..=MAX_LIST_PRERESERVE_CAP).contains(&trip_count) {
+            return Some((latch, ListPrereserveCap::Const(trip_count)));
+        }
+        return None;
+    }
+
+    if is_ne || start != 0 || inclusive {
+        return None;
+    }
+    let MidOperandKind::Value(u_raw) = upper_op.kind else {
+        return None;
+    };
+    let u = strip_copy_aliases(func, u_raw);
+    if func.values.get(u as usize)?.ty != TyKind::Int64 {
+        return None;
+    }
+    if loop_is_total_without_early_exit(func, lp, has_nested_loop, cfg, summaries) {
+        Some((latch, ListPrereserveCap::Dynamic(u)))
+    } else {
+        None
+    }
+}
+
+/// General counted-loop list capacity pre-reserve (`MidOptPass`, gated on `enable_mid_opt`).
+///
+/// When a fresh empty list (`talqor_typed_list_with_capacity(tag, 0)`,
+/// `talqor_list_with_capacity(0)`, or `talqor_list_new()`) is unused before entering a
+/// counted `start..N` loop whose body executes a single unconditional append to that list
+/// without reading or escaping it, upgrades initial capacity from `0` to the trip count
+/// while keeping `len == 0` (100% semantics-preserving even on early exit).
+fn run_mid_list_prereserve(
+    func: &mut MidFunction,
+    summaries: &BTreeMap<String, CallSummary>,
+) -> bool {
+    if func.blocks.is_empty() {
+        return false;
+    }
+    let cfg = MidCfg::compute(func);
+    let dom = MidDomTree::compute(&cfg);
+    let loops = discover_natural_loops(&cfg, &dom);
+    if loops.is_empty() {
+        return false;
+    }
+
+    let mut allocs: Vec<(BlockId, usize, MidValueId, EmptyListAllocKind)> = Vec::new();
+    for block in &func.blocks {
+        for (idx, inst) in block.instructions.iter().enumerate() {
+            let MidRValue::RuntimeCall {
+                func: name, args, ..
+            } = &inst.rvalue
+            else {
+                continue;
+            };
+            let kind = match name.as_str() {
+                "talqor_typed_list_with_capacity"
+                    if args.len() == 2 && resolve_const_i64(func, &args[1]) == Some(0) =>
+                {
+                    EmptyListAllocKind::TypedWithCap
+                }
+                "talqor_list_with_capacity"
+                    if args.len() == 1 && resolve_const_i64(func, &args[0]) == Some(0) =>
+                {
+                    EmptyListAllocKind::UntypedWithCap
+                }
+                "talqor_list_new" if args.is_empty() => EmptyListAllocKind::UntypedNew,
+                _ => continue,
+            };
+            allocs.push((block.id, idx, inst.result, kind));
+        }
+    }
+    if allocs.is_empty() {
+        return false;
+    }
+
+    let mut alias_groups: HashMap<MidValueId, HashSet<MidValueId>> = HashMap::new();
+    for &(_, _, root, _) in &allocs {
+        alias_groups.entry(root).or_default().insert(root);
+    }
+    for val in &func.values {
+        let root = strip_copy_aliases(func, val.id);
+        if let Some(group) = alias_groups.get_mut(&root) {
+            group.insert(val.id);
+        }
+    }
+
+    let mut replacements: BTreeMap<(BlockId, usize), (EmptyListAllocKind, ListPrereserveCap)> =
+        BTreeMap::new();
+
+    for lp in &loops {
+        let mut inner_blocks = HashSet::new();
+        for other in &loops {
+            if other.header != lp.header && lp.body.contains(&other.header) {
+                inner_blocks.extend(other.body.iter().copied());
+            }
+        }
+        let has_nested_loop = !inner_blocks.is_empty();
+        let Some((latch, cap_source)) =
+            extract_counted_loop_trip_bound(func, lp, has_nested_loop, &cfg, &dom, summaries)
+        else {
+            continue;
+        };
+
+        for &(alloc_block, alloc_idx, xs_root, kind) in &allocs {
+            if replacements.contains_key(&(alloc_block, alloc_idx)) {
+                continue;
+            }
+            if lp.body.contains(&alloc_block) || !dom.dominates(alloc_block, lp.header) {
+                continue;
+            }
+            if let ListPrereserveCap::Dynamic(u) = cap_source {
+                if !dom.def_strictly_dominates(func, u, alloc_block, alloc_idx)
+                    || !unconditionally_reaches_without_trap(
+                        func,
+                        &cfg,
+                        alloc_block,
+                        alloc_idx,
+                        lp.header,
+                        summaries,
+                    )
+                {
+                    continue;
+                }
+            }
+            let aliases = &alias_groups[&xs_root];
+
+            // 1. Verify `xs` is unused (no non-Use reads/writes/escapes/phis) before entering `lp`.
+            let between = blocks_strictly_between(&cfg, alloc_block, lp.header);
+            let mut used_before = func.blocks[alloc_block as usize].instructions[alloc_idx + 1..]
+                .iter()
+                .any(|inst| {
+                    !matches!(inst.rvalue, MidRValue::Use(_))
+                        && rvalue_uses_any_alias(&inst.rvalue, aliases)
+                })
+                || terminator_uses_any_alias(&func.blocks[alloc_block as usize].terminator, aliases);
+            if !used_before {
+                for &b in &between {
+                    let blk = &func.blocks[b as usize];
+                    if blk.params.iter().any(|p| {
+                        p.incoming.iter().any(|(_, op)| {
+                            matches!(op.kind, MidOperandKind::Value(id) if aliases.contains(&id))
+                        })
+                    }) || blk.instructions.iter().any(|inst| {
+                        !matches!(inst.rvalue, MidRValue::Use(_))
+                            && rvalue_uses_any_alias(&inst.rvalue, aliases)
+                    }) || terminator_uses_any_alias(&blk.terminator, aliases)
+                    {
+                        used_before = true;
+                        break;
+                    }
+                }
+            }
+            if used_before {
+                continue;
+            }
+
+            // 2. Verify `lp.body` executes 1 unconditional push to `xs` with zero other uses/phis.
+            let mut push_blocks: Vec<BlockId> = Vec::new();
+            let mut invalid_in_loop = false;
+            for &b in &lp.body {
+                let blk = &func.blocks[b as usize];
+                if blk.params.iter().any(|p| {
+                    p.incoming.iter().any(|(_, op)| {
+                        matches!(op.kind, MidOperandKind::Value(id) if aliases.contains(&id))
+                    })
+                }) || terminator_uses_any_alias(&blk.terminator, aliases)
+                {
+                    invalid_in_loop = true;
+                    break;
+                }
+                for inst in &blk.instructions {
+                    if matches!(inst.rvalue, MidRValue::Use(_)) {
+                        continue;
+                    }
+                    if is_matching_list_push(&inst.rvalue, kind, aliases) {
+                        push_blocks.push(b);
+                    } else if rvalue_uses_any_alias(&inst.rvalue, aliases) {
+                        invalid_in_loop = true;
+                        break;
+                    }
+                }
+                if invalid_in_loop {
+                    break;
+                }
+            }
+            if invalid_in_loop
+                || push_blocks.len() != 1
+                || inner_blocks.contains(&push_blocks[0])
+                || !dom.dominates(push_blocks[0], latch)
+            {
+                continue;
+            }
+
+            replacements.insert((alloc_block, alloc_idx), (kind, cap_source));
+        }
+    }
+
+    if replacements.is_empty() {
+        return false;
+    }
+
+    let mut need_rebuild = false;
+    let mut next_val_id = func.values.len() as MidValueId;
+    // Process in reverse `(block_id, inst_idx)` order so splitting a block at a
+    // higher instruction index preserves lower instruction indices in that block.
+    for ((block_id, inst_idx), (kind, cap_source)) in replacements.into_iter().rev() {
+        let rewrite_alloc_rvalue = |rvalue: &mut MidRValue, new_cap_op: MidOperand| {
+            if let MidRValue::RuntimeCall {
+                func: name,
+                args,
+                arg_types,
+                ..
+            } = rvalue
+            {
+                match kind {
+                    EmptyListAllocKind::TypedWithCap => {
+                        args[1] = new_cap_op;
+                    }
+                    EmptyListAllocKind::UntypedWithCap => {
+                        args[0] = new_cap_op;
+                    }
+                    EmptyListAllocKind::UntypedNew => {
+                        *name = "talqor_list_with_capacity".to_string();
+                        *args = vec![new_cap_op];
+                        *arg_types = vec![TyKind::Int64];
+                    }
+                }
+            }
+        };
+
+        match cap_source {
+            ListPrereserveCap::Const(n) => {
+                let new_cap_op = MidOperand {
+                    ty: TyKind::Int64,
+                    kind: MidOperandKind::ConstInt(n),
+                };
+                rewrite_alloc_rvalue(
+                    &mut func.blocks[block_id as usize].instructions[inst_idx].rvalue,
+                    new_cap_op,
+                );
+            }
+            ListPrereserveCap::Dynamic(u) => {
+                // Clamp dynamic capacity in IR to `min(u, MAX_LIST_PRERESERVE_CAP)`
+                // (runtime already clamps `cap.max(0)` for negative values).
+                need_rebuild = true;
+                let cmp_local = func.source_locals.len() as LocalId;
+                func.source_locals.push(MirLocal {
+                    id: cmp_local,
+                    name: format!("_prereserve_cmp_{cmp_local}"),
+                    ty: TyKind::Bool,
+                });
+                let cap_local = func.source_locals.len() as LocalId;
+                func.source_locals.push(MirLocal {
+                    id: cap_local,
+                    name: format!("_prereserve_cap_{cap_local}"),
+                    ty: TyKind::Int64,
+                });
+                let cmp_val = next_val_id;
+                next_val_id += 1;
+                let clamped_val = next_val_id;
+                next_val_id += 1;
+
+                let hi_block = func.blocks.len() as BlockId;
+                let cont_block = hi_block + 1;
+
+                let tail_insts = func.blocks[block_id as usize]
+                    .instructions
+                    .split_off(inst_idx);
+                let old_term = std::mem::replace(
+                    &mut func.blocks[block_id as usize].terminator,
+                    MidTerminator::Branch {
+                        cond: MidOperand {
+                            ty: TyKind::Bool,
+                            kind: MidOperandKind::Value(cmp_val),
+                        },
+                        then_block: hi_block,
+                        else_block: cont_block,
+                    },
+                );
+                func.blocks[block_id as usize]
+                    .instructions
+                    .push(MidInstruction {
+                        result: cmp_val,
+                        source_local: cmp_local,
+                        ty: TyKind::Bool,
+                        rvalue: MidRValue::BinaryOp(
+                            BinaryOp::Gt,
+                            MidOperand {
+                                ty: TyKind::Int64,
+                                kind: MidOperandKind::Value(u),
+                            },
+                            MidOperand {
+                                ty: TyKind::Int64,
+                                kind: MidOperandKind::ConstInt(MAX_LIST_PRERESERVE_CAP),
+                            },
+                            TyKind::Bool,
+                        ),
+                        effect: MidEffectKind::Pure,
+                        effect_flow: None,
+                    });
+
+                let mut cont_insts = tail_insts;
+                rewrite_alloc_rvalue(
+                    &mut cont_insts[0].rvalue,
+                    MidOperand {
+                        ty: TyKind::Int64,
+                        kind: MidOperandKind::Value(clamped_val),
+                    },
+                );
+
+                for succ in terminator_successors(&old_term) {
+                    if let Some(succ_blk) = func.blocks.get_mut(succ as usize) {
+                        for param in &mut succ_blk.params {
+                            for (pred, _) in &mut param.incoming {
+                                if *pred == block_id {
+                                    *pred = cont_block;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                func.blocks.push(MidBlock {
+                    id: hi_block,
+                    params: Vec::new(),
+                    effect_param: None,
+                    instructions: Vec::new(),
+                    terminator: MidTerminator::Goto(cont_block),
+                });
+                func.blocks.push(MidBlock {
+                    id: cont_block,
+                    params: vec![MidBlockParam {
+                        value: clamped_val,
+                        source_local: cap_local,
+                        ty: TyKind::Int64,
+                        incoming: vec![
+                            (
+                                hi_block,
+                                MidOperand {
+                                    ty: TyKind::Int64,
+                                    kind: MidOperandKind::ConstInt(MAX_LIST_PRERESERVE_CAP),
+                                },
+                            ),
+                            (
+                                block_id,
+                                MidOperand {
+                                    ty: TyKind::Int64,
+                                    kind: MidOperandKind::Value(u),
+                                },
+                            ),
+                        ],
+                    }],
+                    effect_param: None,
+                    instructions: cont_insts,
+                    terminator: old_term,
+                });
+            }
+        }
+    }
+    if need_rebuild {
+        rebuild_tables_and_effects(func);
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2047,5 +2819,634 @@ mod tests {
             &rt("talqor_intrinsic_obj_alloc_fixed"),
             &summaries
         ));
+    }
+
+    #[test]
+    fn prereserves_counted_loop_list_capacity_and_rejects_unsafe_cases() {
+        let summaries = BTreeMap::new();
+        let make_counted_push_fn =
+            |name: &str,
+             typed: bool,
+             upper: MirOperand,
+             read_before: bool,
+             read_in_loop: bool,
+             conditional_push: bool| {
+                let list_ty = if typed {
+                    TyKind::list_of(TyKind::Object)
+                } else {
+                    TyKind::untyped_list()
+                };
+                let alloc_rv = if typed {
+                    MirRValue::RuntimeCall {
+                        func: "talqor_typed_list_with_capacity".to_string(),
+                        args: vec![
+                            MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
+                            MirOperand::ConstInt(0),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Int64],
+                        ret_ty: list_ty.clone(),
+                    }
+                } else {
+                    MirRValue::RuntimeCall {
+                        func: "talqor_list_new".to_string(),
+                        args: vec![],
+                        arg_types: vec![],
+                        ret_ty: list_ty.clone(),
+                    }
+                };
+                let push_rv = if typed {
+                    MirRValue::RuntimeCall {
+                        func: "talqor_typed_list_push_ptr".to_string(),
+                        args: vec![
+                            MirOperand::Local(1),
+                            MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
+                            MirOperand::ConstInt(0),
+                            MirOperand::ConstInt(0),
+                        ],
+                        arg_types: vec![TyKind::Int64; 4],
+                        ret_ty: TyKind::Void,
+                    }
+                } else {
+                    MirRValue::RuntimeCall {
+                        func: "talqor_list_push".to_string(),
+                        args: vec![
+                            MirOperand::Local(1),
+                            MirOperand::ConstInt(crate::runtime::TAG_INT),
+                            MirOperand::Local(2),
+                        ],
+                        arg_types: vec![TyKind::Int64; 3],
+                        ret_ty: TyKind::Void,
+                    }
+                };
+
+                let mut entry_stmts = vec![
+                    MirStmt::Assign(1, alloc_rv),
+                    MirStmt::Assign(2, MirRValue::Use(MirOperand::ConstInt(0))),
+                ];
+                if read_before {
+                    entry_stmts.push(MirStmt::Assign(
+                        5,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_list_len".to_string(),
+                            args: vec![MirOperand::Local(1)],
+                            arg_types: vec![list_ty.clone()],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ));
+                }
+
+                let mut blocks = vec![
+                    MirBlock {
+                        id: 0,
+                        stmts: entry_stmts,
+                        terminator: Some(MirTerminator::Goto(1)),
+                    },
+                    MirBlock {
+                        id: 1,
+                        stmts: vec![MirStmt::Assign(
+                            3,
+                            MirRValue::BinaryOp(
+                                BinaryOp::Lt,
+                                MirOperand::Local(2),
+                                upper,
+                                TyKind::Bool,
+                            ),
+                        )],
+                        terminator: Some(MirTerminator::Branch {
+                            cond: MirOperand::Local(3),
+                            then_block: 2,
+                            else_block: if conditional_push { 5 } else { 3 },
+                        }),
+                    },
+                ];
+
+                if conditional_push {
+                    blocks.push(MirBlock {
+                        id: 2,
+                        stmts: vec![MirStmt::Assign(
+                            6,
+                            MirRValue::BinaryOp(
+                                BinaryOp::Gt,
+                                MirOperand::Local(2),
+                                MirOperand::ConstInt(5),
+                                TyKind::Bool,
+                            ),
+                        )],
+                        terminator: Some(MirTerminator::Branch {
+                            cond: MirOperand::Local(6),
+                            then_block: 3,
+                            else_block: 4,
+                        }),
+                    });
+                    blocks.push(MirBlock {
+                        id: 3,
+                        stmts: vec![MirStmt::Assign(4, push_rv)],
+                        terminator: Some(MirTerminator::Goto(4)),
+                    });
+                    blocks.push(MirBlock {
+                        id: 4,
+                        stmts: vec![MirStmt::Assign(
+                            2,
+                            MirRValue::BinaryOp(
+                                BinaryOp::Add,
+                                MirOperand::Local(2),
+                                MirOperand::ConstInt(1),
+                                TyKind::Int64,
+                            ),
+                        )],
+                        terminator: Some(MirTerminator::Goto(1)),
+                    });
+                    blocks.push(MirBlock {
+                        id: 5,
+                        stmts: vec![],
+                        terminator: Some(MirTerminator::Return(MirOperand::Local(1))),
+                    });
+                } else {
+                    let mut body_stmts = vec![MirStmt::Assign(4, push_rv)];
+                    if read_in_loop {
+                        body_stmts.push(MirStmt::Assign(
+                            5,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_list_len".to_string(),
+                                args: vec![MirOperand::Local(1)],
+                                arg_types: vec![list_ty.clone()],
+                                ret_ty: TyKind::Int64,
+                            },
+                        ));
+                    }
+                    body_stmts.push(MirStmt::Assign(
+                        2,
+                        MirRValue::BinaryOp(
+                            BinaryOp::Add,
+                            MirOperand::Local(2),
+                            MirOperand::ConstInt(1),
+                            TyKind::Int64,
+                        ),
+                    ));
+                    blocks.push(MirBlock {
+                        id: 2,
+                        stmts: body_stmts,
+                        terminator: Some(MirTerminator::Goto(1)),
+                    });
+                    blocks.push(MirBlock {
+                        id: 3,
+                        stmts: vec![],
+                        terminator: Some(MirTerminator::Return(MirOperand::Local(1))),
+                    });
+                }
+
+                MirFunction {
+                    name: name.to_string(),
+                    sig: MirFuncSig {
+                        params: vec![TyKind::Int64],
+                        return_ty: list_ty.clone(),
+                    },
+                    locals: vec![
+                        MirLocal {
+                            id: 0,
+                            name: "n".to_string(),
+                            ty: TyKind::Int64,
+                        },
+                        MirLocal {
+                            id: 1,
+                            name: "xs".to_string(),
+                            ty: list_ty,
+                        },
+                        MirLocal {
+                            id: 2,
+                            name: "i".to_string(),
+                            ty: TyKind::Int64,
+                        },
+                        MirLocal {
+                            id: 3,
+                            name: "cond".to_string(),
+                            ty: TyKind::Bool,
+                        },
+                        MirLocal {
+                            id: 4,
+                            name: "tmp".to_string(),
+                            ty: TyKind::Void,
+                        },
+                        MirLocal {
+                            id: 5,
+                            name: "len".to_string(),
+                            ty: TyKind::Int64,
+                        },
+                        MirLocal {
+                            id: 6,
+                            name: "flag".to_string(),
+                            ty: TyKind::Bool,
+                        },
+                    ],
+                    blocks,
+                    is_closure_body: false,
+                    is_async_resume: false,
+                    moved_locals: HashSet::new(),
+                }
+            };
+
+        // 1. Typed list[Object] with constant 0..100 -> capacity upgraded to 100.
+        let mut mid_const = MidFunction::from_mir(&make_counted_push_fn(
+            "const_typed",
+            true,
+            MirOperand::ConstInt(100),
+            false,
+            false,
+            false,
+        ))
+        .expect("mid_const");
+        assert!(run_mid_list_prereserve(&mut mid_const, &summaries));
+        mid_const.verify().expect("verified const_typed");
+        match &mid_const.blocks[0].instructions[0].rvalue {
+            MidRValue::RuntimeCall { func, args, .. } => {
+                assert_eq!(func, "talqor_typed_list_with_capacity");
+                assert_eq!(operand_const_int(&args[1]), Some(100));
+            }
+            other => panic!("unexpected rvalue: {other:?}"),
+        }
+
+        // 2. Untyped list_new with dominating dynamic `n` -> rewritten to
+        //    `talqor_list_with_capacity(min(n, MAX_LIST_PRERESERVE_CAP))` via IR clamp diamond.
+        let mut mid_dyn = MidFunction::from_mir(&make_counted_push_fn(
+            "dyn_untyped",
+            false,
+            MirOperand::Local(0),
+            false,
+            false,
+            false,
+        ))
+        .expect("mid_dyn");
+        assert!(run_mid_list_prereserve(&mut mid_dyn, &summaries));
+        mid_dyn.verify().expect("verified dyn_untyped");
+        assert!(mid_dyn.blocks[0].instructions.iter().any(|inst| matches!(
+            &inst.rvalue,
+            MidRValue::BinaryOp(
+                BinaryOp::Gt,
+                _,
+                MidOperand {
+                    kind: MidOperandKind::ConstInt(MAX_LIST_PRERESERVE_CAP),
+                    ..
+                },
+                TyKind::Bool
+            )
+        )));
+        let cap_arg = mid_dyn
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .find_map(|inst| match &inst.rvalue {
+                MidRValue::RuntimeCall { func, args, .. }
+                    if func == "talqor_list_with_capacity" && args.len() == 1 =>
+                {
+                    match args[0].kind {
+                        MidOperandKind::Value(id) => Some(id),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .expect("clamped talqor_list_with_capacity call");
+        assert!(matches!(
+            mid_dyn.values[cap_arg as usize].definition,
+            MidValueDefinition::BlockParam { .. }
+        ));
+
+        // 3. Rejects dynamic `n` with non-allowlisted Impure runtime call inside loop
+        //    or raising call between alloc and loop header.
+        let mut impure_loop_mir =
+            make_counted_push_fn("dyn_impure", false, MirOperand::Local(0), false, false, false);
+        impure_loop_mir.blocks[2].stmts.insert(
+            0,
+            MirStmt::Assign(
+                4,
+                MirRValue::RuntimeCall {
+                    func: "talqor_unknown_impure_hook".to_string(),
+                    args: vec![],
+                    arg_types: vec![],
+                    ret_ty: TyKind::Void,
+                },
+            ),
+        );
+        let mut mid_impure = MidFunction::from_mir(&impure_loop_mir).expect("mid_impure");
+        assert!(
+            !run_mid_list_prereserve(&mut mid_impure, &summaries),
+            "dynamic loop with non-allowlisted Impure call must NOT pre-reserve"
+        );
+
+        let mut trap_before_mir = make_counted_push_fn(
+            "dyn_trap_before",
+            false,
+            MirOperand::Local(0),
+            false,
+            false,
+            false,
+        );
+        trap_before_mir.blocks[0].stmts.push(MirStmt::Assign(
+            4,
+            MirRValue::RuntimeCall {
+                func: "talqor_raise".to_string(),
+                args: vec![MirOperand::ConstInt(0)],
+                arg_types: vec![TyKind::Int64],
+                ret_ty: TyKind::Void,
+            },
+        ));
+        let mut mid_trap_before =
+            MidFunction::from_mir(&trap_before_mir).expect("mid_trap_before");
+        assert!(
+            !run_mid_list_prereserve(&mut mid_trap_before, &summaries),
+            "dynamic alloc with raising op before header must NOT pre-reserve"
+        );
+
+        // 4. Rejects read before loop, read inside loop, conditional push, and oversized constant.
+        for (label, upper, read_before, read_in_loop, cond_push) in [
+            ("read_before", MirOperand::ConstInt(100), true, false, false),
+            ("read_in_loop", MirOperand::ConstInt(100), false, true, false),
+            ("cond_push", MirOperand::ConstInt(100), false, false, true),
+            ("oversized", MirOperand::ConstInt(100_000), false, false, false),
+        ] {
+            let mut mid = MidFunction::from_mir(&make_counted_push_fn(
+                label,
+                true,
+                upper,
+                read_before,
+                read_in_loop,
+                cond_push,
+            ))
+            .expect(label);
+            assert!(
+                !run_mid_list_prereserve(&mut mid, &summaries),
+                "case {label} must NOT pre-reserve"
+            );
+        }
+    }
+
+    #[test]
+    fn mid_to_mir_ignores_dead_managed_block_params_but_rejects_live_edge_copies() {
+        let cls_ty = TyKind::Class("Box".to_string());
+        let list_ty = TyKind::list_of(TyKind::Bool);
+        let mut layouts = BTreeMap::new();
+        layouts.insert(
+            "Box".to_string(),
+            MirTypeLayout {
+                name: "Box".to_string(),
+                type_id: 1,
+                is_structure: false,
+                header_bytes: 24,
+                num_slots: 1,
+                byte_size: 32,
+                flags: 0,
+                slot_tags: vec![crate::runtime::TAG_LIST],
+                fields: vec![crate::mir::MirFieldLayout {
+                    name: "rows".to_string(),
+                    ty: list_ty.clone(),
+                    field_idx: 0,
+                    slot_offset: 0,
+                    num_slots: 1,
+                    byte_offset: 24,
+                    storage: crate::mir::MirFieldStorageKind::ArcPtr {
+                        tag: crate::runtime::TAG_LIST,
+                    },
+                }],
+            },
+        );
+
+        let make_box_loop = |name: &str, return_xs2: bool| -> MirFunction {
+            let ret_ty = if return_xs2 {
+                list_ty.clone()
+            } else {
+                TyKind::Int64
+            };
+            let exit_term = if return_xs2 {
+                MirTerminator::Return(MirOperand::Local(4))
+            } else {
+                MirTerminator::Return(MirOperand::Local(7))
+            };
+            MirFunction {
+                name: name.to_string(),
+                sig: MirFuncSig {
+                    params: vec![cls_ty.clone()],
+                    return_ty: ret_ty,
+                },
+                locals: vec![
+                    MirLocal {
+                        id: 0,
+                        name: "self".to_string(),
+                        ty: cls_ty.clone(),
+                    },
+                    MirLocal {
+                        id: 1,
+                        name: "i".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 2,
+                        name: "cond".to_string(),
+                        ty: TyKind::Bool,
+                    },
+                    MirLocal {
+                        id: 3,
+                        name: "xs1".to_string(),
+                        ty: list_ty.clone(),
+                    },
+                    MirLocal {
+                        id: 4,
+                        name: "xs2".to_string(),
+                        ty: list_ty.clone(),
+                    },
+                    MirLocal {
+                        id: 5,
+                        name: "v1".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 6,
+                        name: "v2".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                    MirLocal {
+                        id: 7,
+                        name: "sum".to_string(),
+                        ty: TyKind::Int64,
+                    },
+                ],
+                blocks: vec![
+                    MirBlock {
+                        id: 0,
+                        stmts: vec![
+                            MirStmt::Assign(1, MirRValue::Use(MirOperand::ConstInt(0))),
+                            MirStmt::Assign(7, MirRValue::Use(MirOperand::ConstInt(0))),
+                        ],
+                        terminator: Some(MirTerminator::Goto(1)),
+                    },
+                    MirBlock {
+                        id: 1,
+                        stmts: vec![MirStmt::Assign(
+                            2,
+                            MirRValue::BinaryOp(
+                                BinaryOp::Lt,
+                                MirOperand::Local(1),
+                                MirOperand::ConstInt(8),
+                                TyKind::Bool,
+                            ),
+                        )],
+                        terminator: Some(MirTerminator::Branch {
+                            cond: MirOperand::Local(2),
+                            then_block: 2,
+                            else_block: 3,
+                        }),
+                    },
+                    MirBlock {
+                        id: 2,
+                        stmts: vec![
+                            MirStmt::Assign(
+                                3,
+                                MirRValue::RuntimeCall {
+                                    func: "talqor_intrinsic_mem_load_i64".to_string(),
+                                    args: vec![
+                                        MirOperand::Local(0),
+                                        MirOperand::ConstInt(24),
+                                        MirOperand::ConstInt(1),
+                                    ],
+                                    arg_types: vec![cls_ty.clone(), TyKind::Int64, TyKind::Int64],
+                                    ret_ty: TyKind::Int64,
+                                },
+                            ),
+                            MirStmt::Assign(
+                                4,
+                                MirRValue::RuntimeCall {
+                                    func: "talqor_intrinsic_mem_load_i64".to_string(),
+                                    args: vec![
+                                        MirOperand::Local(0),
+                                        MirOperand::ConstInt(24),
+                                        MirOperand::ConstInt(1),
+                                    ],
+                                    arg_types: vec![cls_ty.clone(), TyKind::Int64, TyKind::Int64],
+                                    ret_ty: TyKind::Int64,
+                                },
+                            ),
+                            MirStmt::Assign(
+                                5,
+                                MirRValue::RuntimeCall {
+                                    func: "talqor_intrinsic_typed_list_load_i64".to_string(),
+                                    args: vec![
+                                        MirOperand::Local(3),
+                                        MirOperand::Local(1),
+                                        MirOperand::ConstInt(2),
+                                    ],
+                                    arg_types: vec![list_ty.clone(), TyKind::Int64, TyKind::Int64],
+                                    ret_ty: TyKind::Int64,
+                                },
+                            ),
+                            MirStmt::Assign(
+                                6,
+                                MirRValue::RuntimeCall {
+                                    func: "talqor_intrinsic_typed_list_load_i64".to_string(),
+                                    args: vec![
+                                        MirOperand::Local(4),
+                                        MirOperand::Local(1),
+                                        MirOperand::ConstInt(2),
+                                    ],
+                                    arg_types: vec![list_ty.clone(), TyKind::Int64, TyKind::Int64],
+                                    ret_ty: TyKind::Int64,
+                                },
+                            ),
+                            MirStmt::Assign(
+                                7,
+                                MirRValue::BinaryOp(
+                                    BinaryOp::Add,
+                                    MirOperand::Local(5),
+                                    MirOperand::Local(6),
+                                    TyKind::Int64,
+                                ),
+                            ),
+                            MirStmt::Assign(
+                                1,
+                                MirRValue::BinaryOp(
+                                    BinaryOp::Add,
+                                    MirOperand::Local(1),
+                                    MirOperand::ConstInt(1),
+                                    TyKind::Int64,
+                                ),
+                            ),
+                        ],
+                        terminator: Some(MirTerminator::Goto(1)),
+                    },
+                    MirBlock {
+                        id: 3,
+                        stmts: vec![],
+                        terminator: Some(exit_term),
+                    },
+                ],
+                is_closure_body: false,
+                is_async_resume: false,
+                moved_locals: HashSet::from([3, 4]),
+            }
+        };
+
+        // 1. Dead managed loop-header BlockParam whose back-edge incoming was rewritten
+        //    to another local (e.g. via GVN CSE) must NOT trigger rollback.
+        let mir_dead = make_box_loop("dead_managed_phi", false);
+        let mut mid_dead = MidFunction::from_mir(&mir_dead).expect("mid_dead");
+        let v_xs1 = mid_dead.blocks[2].instructions[0].result;
+        let xs2_phi = mid_dead.blocks[1]
+            .params
+            .iter_mut()
+            .find(|p| p.source_local == 4)
+            .expect("minimal-SSA dead phi for xs2");
+        for (pred, op) in &mut xs2_phi.incoming {
+            if *pred == 2 {
+                *op = MidOperand::value(v_xs1, list_ty.clone());
+            }
+        }
+        mid_dead.verify().expect("mid_dead verified");
+        mid_to_mir_arc_safe(&mid_dead, &mir_dead.moved_locals, &layouts)
+            .expect("dead managed block param with rewritten incoming must succeed");
+
+        // 2. Real MidGVN + MidLICM hoisting a managed field load into b0 while b1 retains
+        //    its dead minimal-SSA phi `(b0, ZeroInit)` must NOT falsely interfere on local %3.
+        let mut mid_opt = MidFunction::from_mir(&mir_dead).expect("mid_opt");
+        assert!(run_mid_gvn(&mut mid_opt, &layouts, &BTreeMap::new()));
+        assert!(run_mid_licm(&mut mid_opt, &layouts, &BTreeMap::new()));
+        mid_opt.verify().expect("mid_opt verified");
+        let lowered = mid_to_mir_arc_safe(&mid_opt, &mir_dead.moved_locals, &layouts)
+            .expect("LICM-hoisted managed field load must not roll back");
+        assert!(
+            lowered.blocks[0].stmts.iter().any(|s| matches!(
+                s,
+                MirStmt::Assign(_, MirRValue::RuntimeCall { func, .. })
+                    if func == "talqor_intrinsic_mem_load_i64"
+            )),
+            "expected hoisted field load in preheader b0"
+        );
+        assert!(
+            !lowered.blocks[2].stmts.iter().any(|s| matches!(
+                s,
+                MirStmt::Assign(_, MirRValue::RuntimeCall { func, .. })
+                    if func == "talqor_intrinsic_mem_load_i64"
+            )),
+            "loop body b2 should have no remaining field reloads"
+        );
+
+        // 3. LIVE managed BlockParam with a differing-local incoming MUST still be rejected.
+        let mir_live = make_box_loop("live_managed_phi", true);
+        let mut mid_live = MidFunction::from_mir(&mir_live).expect("mid_live");
+        let v_xs1_live = mid_live.blocks[2].instructions[0].result;
+        let xs2_phi_live = mid_live.blocks[1]
+            .params
+            .iter_mut()
+            .find(|p| p.source_local == 4)
+            .expect("live phi for xs2");
+        for (pred, op) in &mut xs2_phi_live.incoming {
+            if *pred == 2 {
+                *op = MidOperand::value(v_xs1_live, list_ty.clone());
+            }
+        }
+        mid_live.verify().expect("mid_live verified");
+        let err = mid_to_mir_arc_safe(&mid_live, &mir_live.moved_locals, &layouts)
+            .expect_err("live managed block param requiring edge copy must be rejected");
+        assert!(
+            err.contains("requires edge copy"),
+            "unexpected rejection error: {err}"
+        );
     }
 }

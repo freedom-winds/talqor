@@ -17,6 +17,7 @@ Produces:
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import math
 import os
@@ -152,6 +153,15 @@ def parse_args() -> argparse.Namespace:
         help=(
             "Optional whitespace-separated extra flags passed to `talqor build` "
             "(e.g. '--cycle-collector=br-adaptive --allocator=system --no-layer1')."
+        ),
+    )
+    parser.add_argument(
+        "--cpu-affinity",
+        default="auto" if sys.platform == "win32" else "none",
+        help=(
+            "CPU affinity for timed benchmark runs: 'auto' (dynamically probes all "
+            "available logical CPUs and picks the fastest idle core on Windows), "
+            "integer CPU index (e.g. '15'), hex mask (e.g. '0x8000'), or 'none' to disable."
         ),
     )
     parser.add_argument(
@@ -292,6 +302,116 @@ def query_version(cmd: Sequence[str], env: Optional[Mapping[str, str]] = None) -
     return "unknown"
 
 
+def _windows_kernel32():
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.GetCurrentProcess.restype = ctypes.c_void_p
+    k32.GetProcessAffinityMask.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    k32.GetProcessAffinityMask.restype = ctypes.c_int
+    k32.SetProcessAffinityMask.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    k32.SetProcessAffinityMask.restype = ctypes.c_int
+    return k32
+
+
+def _get_windows_affinity_masks() -> Optional[Tuple[int, int]]:
+    if sys.platform != "win32":
+        return None
+    try:
+        k32 = _windows_kernel32()
+        proc_mask = ctypes.c_size_t()
+        sys_mask = ctypes.c_size_t()
+        ok = k32.GetProcessAffinityMask(
+            k32.GetCurrentProcess(), ctypes.byref(proc_mask), ctypes.byref(sys_mask)
+        )
+        if ok and proc_mask.value:
+            return int(proc_mask.value), int(sys_mask.value)
+    except Exception:
+        return None
+    return None
+
+
+def _probe_fastest_windows_cpu(proc_mask: int) -> Tuple[int, int]:
+    """Probe every set logical CPU in `proc_mask` with a short arithmetic loop and
+    return `(1 << best_cpu, best_cpu)` for the fastest idle core."""
+    k32 = _windows_kernel32()
+    handle = k32.GetCurrentProcess()
+
+    def _burn(iters: int) -> int:
+        x = 123456789
+        for _ in range(iters):
+            x = (x * 1664525 + 1013904223) & 0x7FFFFFFF
+        return x
+
+    best_ns: Optional[float] = None
+    best_cpu: Optional[int] = None
+    try:
+        for cpu in range(proc_mask.bit_length()):
+            bit = 1 << cpu
+            if (proc_mask & bit) == 0:
+                continue
+            if not k32.SetProcessAffinityMask(handle, bit):
+                continue
+            _burn(4000)  # migrate & settle on target CPU
+            trials: List[int] = []
+            for _ in range(3):
+                t0 = time.perf_counter_ns()
+                _burn(20000)
+                trials.append(time.perf_counter_ns() - t0)
+            med_ns = float(statistics.median(trials))
+            if best_ns is None or med_ns < best_ns:
+                best_ns = med_ns
+                best_cpu = cpu
+    finally:
+        k32.SetProcessAffinityMask(handle, proc_mask)
+
+    if best_cpu is None:
+        lsb = proc_mask & -proc_mask
+        return lsb, lsb.bit_length() - 1
+    return 1 << best_cpu, best_cpu
+
+
+def resolve_cpu_affinity_mask(spec: str) -> Tuple[Optional[int], Optional[int]]:
+    """Resolve `--cpu-affinity` into `(bitmask, single_cpu_index_or_none)`."""
+    raw = spec.strip().lower()
+    if raw in ("", "none", "off", "false", "0x0"):
+        return None, None
+    if sys.platform != "win32":
+        return None, None
+
+    masks = _get_windows_affinity_masks()
+    if masks is None:
+        return None, None
+    proc_mask, _ = masks
+
+    if raw == "auto":
+        return _probe_fastest_windows_cpu(proc_mask)
+
+    if raw.startswith("0x"):
+        req_mask = int(raw, 16)
+        eff_mask = req_mask & proc_mask
+        if eff_mask == 0:
+            raise ValueError(
+                f"Requested --cpu-affinity={spec!r} has no CPUs in process affinity mask {hex(proc_mask)}"
+            )
+        single_cpu = (
+            eff_mask.bit_length() - 1 if (eff_mask & (eff_mask - 1)) == 0 else None
+        )
+        return eff_mask, single_cpu
+
+    cpu_idx = int(raw, 10)
+    if cpu_idx < 0:
+        raise ValueError(f"Invalid negative --cpu-affinity CPU index: {spec!r}")
+    bit = 1 << cpu_idx
+    if (proc_mask & bit) == 0:
+        raise ValueError(
+            f"Requested CPU {cpu_idx} is outside process affinity mask {hex(proc_mask)}"
+        )
+    return bit, cpu_idx
+
+
 def run_checked(
     cmd: Sequence[str],
     *,
@@ -299,27 +419,57 @@ def run_checked(
     env: Optional[Mapping[str, str]],
     timeout_sec: float,
     label: str,
+    cpu_affinity_mask: Optional[int] = None,
 ) -> Tuple[str, str, float]:
     t0 = time.perf_counter()
-    proc = subprocess.run(
-        list(cmd),
-        cwd=str(cwd),
-        env=dict(env) if env is not None else None,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout_sec,
-    )
-    elapsed = time.perf_counter() - t0
-    if proc.returncode != 0:
-        raise RuntimeError(
-            f"{label} failed with exit code {proc.returncode}:\n"
-            f"  cmd: {' '.join(cmd)}\n"
-            f"  stdout:\n{proc.stdout}\n"
-            f"  stderr:\n{proc.stderr}"
+    if cpu_affinity_mask is not None and sys.platform == "win32":
+        k32 = _windows_kernel32()
+        handle = k32.GetCurrentProcess()
+        orig_masks = _get_windows_affinity_masks()
+        pinned = bool(k32.SetProcessAffinityMask(handle, cpu_affinity_mask))
+        try:
+            proc_obj = subprocess.Popen(
+                list(cmd),
+                cwd=str(cwd),
+                env=dict(env) if env is not None else None,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+        finally:
+            if pinned and orig_masks is not None:
+                k32.SetProcessAffinityMask(handle, orig_masks[0])
+        try:
+            stdout, stderr = proc_obj.communicate(timeout=timeout_sec)
+        except subprocess.TimeoutExpired:
+            proc_obj.kill()
+            proc_obj.communicate()
+            raise
+        returncode = proc_obj.returncode
+    else:
+        proc = subprocess.run(
+            list(cmd),
+            cwd=str(cwd),
+            env=dict(env) if env is not None else None,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_sec,
         )
-    return proc.stdout, proc.stderr, elapsed
+        stdout, stderr, returncode = proc.stdout, proc.stderr, proc.returncode
+
+    elapsed = time.perf_counter() - t0
+    if returncode != 0:
+        raise RuntimeError(
+            f"{label} failed with exit code {returncode}:\n"
+            f"  cmd: {' '.join(cmd)}\n"
+            f"  stdout:\n{stdout}\n"
+            f"  stderr:\n{stderr}"
+        )
+    return stdout, stderr, elapsed
 
 
 def parse_benchmark_output(stdout: str, expected_samples: int, label: str) -> List[float]:
@@ -382,11 +532,17 @@ def render_full_markdown(payload: Dict[str, object]) -> str:
     tokens_report = payload["tokens"]
     tok_by_slug = {r["slug"]: r for r in tokens_report["benchmarks"]}
 
+    aff_info = meta.get("cpu_affinity") or {}
+    aff_note = (
+        f", pinned to CPU `{aff_info['cpu_index']}` (`{aff_info['mask_hex']}`)"
+        if aff_info.get("cpu_index") is not None
+        else (f", CPU affinity `{aff_info['mask_hex']}`" if aff_info.get("mask_hex") else "")
+    )
     lines: List[str] = [
         f"# Are We Fast Yet? ({meta['suite_label']}) — Benchmark & LLM Token Report",
         "",
         f"- **Generated (UTC)**: `{meta['timestamp_utc']}`",
-        f"- **Protocol**: in-process median after `{meta['warmup']}` warmup batch (`{meta['native_samples']}` native / `{meta['python_samples']}` Python samples), mandatory checksum verification on every iteration.",
+        f"- **Protocol**: in-process median after `{meta['warmup']}` warmup batch (`{meta['native_samples']}` native / `{meta['python_samples']}` Python samples){aff_note}, mandatory checksum verification on every iteration.",
         "",
         "## 1. Active Toolchains",
         "",
@@ -491,6 +647,13 @@ def main() -> int:
     if unknown:
         raise ValueError(f"Unknown lane(s): {', '.join(unknown)}")
 
+    # Validate explicit --cpu-affinity up front; defer 'auto' idle-core probe until
+    # after compilation finishes so builds don't perturb idle-core selection.
+    affinity_mask: Optional[int] = None
+    affinity_cpu: Optional[int] = None
+    if args.cpu_affinity.strip().lower() != "auto":
+        affinity_mask, affinity_cpu = resolve_cpu_affinity_mask(args.cpu_affinity)
+
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -583,11 +746,153 @@ def main() -> int:
     print(f"[AWFY] Computing core LLM token counts ({len(specs)} benchmarks)...")
     tokens_report = compute_token_report(specs)
 
-    # 2. Build & execute all selected benchmarks across lanes
+    # 2a. Compile/prepare all native binaries up front (decouples noisy builds from timed runs)
     exe_suffix = ".exe" if platform.system() == "Windows" else ""
     cpp_dir = AWFY_DIR / "cpp"
     py_dir = AWFY_DIR / "python"
     tq_dir = AWFY_DIR / "talqor"
+
+    native_lanes = [l for l in selected_lanes if l != "cpython"]
+    built_bins: Dict[Tuple[str, str], Tuple[Path, float]] = {}
+    if native_lanes:
+        print(
+            f"[AWFY] Building {len(specs)} benchmarks across {len(native_lanes)} native lane(s)..."
+        )
+        for spec in specs:
+            for lane in native_lanes:
+                if lane == "gcc_o2":
+                    assert gcc_bin is not None
+                    src = source_path("cpp", spec.slug)
+                    out_dir = BUILD_DIR / "gcc_o2"
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    exe = out_dir / f"{spec.slug}_gcc_o2{exe_suffix}"
+                    _, _, b_sec = run_checked(
+                        [
+                            str(gcc_bin),
+                            "-O2",
+                            "-std=c++17",
+                            f"-I{cpp_dir}",
+                            str(src),
+                            "-o",
+                            str(exe),
+                        ],
+                        cwd=cpp_dir,
+                        env=gcc_env,
+                        timeout_sec=180.0,
+                        label=f"GCC build {spec.name}",
+                    )
+                    built_bins[(spec.slug, lane)] = (exe, b_sec)
+
+                elif lane == "clang_o2":
+                    assert clang_bin is not None
+                    src = source_path("cpp", spec.slug)
+                    out_dir = BUILD_DIR / "clang_o2"
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    exe = out_dir / f"{spec.slug}_clang_o2{exe_suffix}"
+                    _, _, b_sec = run_checked(
+                        [
+                            str(clang_bin),
+                            "-O2",
+                            "-std=c++17",
+                            f"-I{cpp_dir}",
+                            str(src),
+                            "-o",
+                            str(exe),
+                        ],
+                        cwd=cpp_dir,
+                        env=msvc_llvm_env,
+                        timeout_sec=180.0,
+                        label=f"Clang build {spec.name}",
+                    )
+                    built_bins[(spec.slug, lane)] = (exe, b_sec)
+
+                elif lane == "talqor_llvm_o2":
+                    assert talqor_bin is not None
+                    src = source_path("talqor", spec.slug)
+                    out_dir = BUILD_DIR / "talqor_llvm_o2"
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    stem = out_dir / f"{spec.slug}_tq_llvm_o2"
+                    exe = out_dir / f"{spec.slug}_tq_llvm_o2{exe_suffix}"
+                    build_cmd = [
+                        str(talqor_bin),
+                        "build",
+                        str(src),
+                        "-O2",
+                        "--backend=llvm",
+                        "--llvm-opt=O2",
+                    ]
+                    if thinlto_active:
+                        build_cmd.append("--thinlto")
+                    build_cmd.extend(talqor_extra_flags)
+                    build_cmd.extend(["-o", str(stem)])
+                    try:
+                        _, _, b_sec = run_checked(
+                            build_cmd,
+                            cwd=tq_dir,
+                            env=msvc_llvm_env,
+                            timeout_sec=240.0,
+                            label=f"Talqor LLVM build {spec.name}",
+                        )
+                    except RuntimeError as err:
+                        if thinlto_active and "ThinLTO runtime" in str(err):
+                            print(
+                                "  [warn] ThinLTO manifest mismatch on rebuilt compiler; falling back to non-LTO LLVM -O2."
+                            )
+                            thinlto_active = False
+                            toolchains["talqor_llvm_o2"]["label"] = f"{talqor_short_version} LLVM -O2"
+                            toolchains["talqor_llvm_o2"]["flags"] = [
+                                "-O2",
+                                "--backend=llvm",
+                                "--llvm-opt=O2",
+                                *talqor_extra_flags,
+                            ]
+                            fallback_cmd = [c for c in build_cmd if c != "--thinlto"]
+                            _, _, b_sec = run_checked(
+                                fallback_cmd,
+                                cwd=tq_dir,
+                                env=msvc_llvm_env,
+                                timeout_sec=240.0,
+                                label=f"Talqor LLVM (non-LTO) build {spec.name}",
+                            )
+                        else:
+                            raise
+                    built_bins[(spec.slug, lane)] = (exe, b_sec)
+
+                elif lane == "talqor_cranelift_o2":
+                    assert talqor_bin is not None
+                    src = source_path("talqor", spec.slug)
+                    out_dir = BUILD_DIR / "talqor_cranelift_o2"
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    stem = out_dir / f"{spec.slug}_tq_cl_o2"
+                    exe = out_dir / f"{spec.slug}_tq_cl_o2{exe_suffix}"
+                    _, _, b_sec = run_checked(
+                        [
+                            str(talqor_bin),
+                            "build",
+                            str(src),
+                            "-O2",
+                            "--backend=cranelift",
+                            *talqor_extra_flags,
+                            "-o",
+                            str(stem),
+                        ],
+                        cwd=tq_dir,
+                        env=msvc_llvm_env,
+                        timeout_sec=240.0,
+                        label=f"Talqor Cranelift build {spec.name}",
+                    )
+                    built_bins[(spec.slug, lane)] = (exe, b_sec)
+
+    # 2b. Select fastest idle CPU (if 'auto') and interleave timed runs per benchmark
+    if args.cpu_affinity.strip().lower() == "auto":
+        affinity_mask, affinity_cpu = resolve_cpu_affinity_mask("auto")
+    if affinity_mask is not None:
+        cpu_desc = (
+            f"CPU {affinity_cpu} ({hex(affinity_mask)})"
+            if affinity_cpu is not None
+            else hex(affinity_mask)
+        )
+        print(f"[AWFY] Pinning interleaved timed runs to fastest idle {cpu_desc}")
 
     benchmark_rows: List[Dict[str, object]] = []
     for idx, spec in enumerate(specs, start=1):
@@ -600,26 +905,7 @@ def main() -> int:
 
         for lane in selected_lanes:
             if lane == "gcc_o2":
-                assert gcc_bin is not None
-                src = source_path("cpp", spec.slug)
-                out_dir = BUILD_DIR / "gcc_o2"
-                out_dir.mkdir(parents=True, exist_ok=True)
-                exe = out_dir / f"{spec.slug}_gcc_o2{exe_suffix}"
-                _, _, b_sec = run_checked(
-                    [
-                        str(gcc_bin),
-                        "-O2",
-                        "-std=c++17",
-                        f"-I{cpp_dir}",
-                        str(src),
-                        "-o",
-                        str(exe),
-                    ],
-                    cwd=cpp_dir,
-                    env=gcc_env,
-                    timeout_sec=180.0,
-                    label=f"GCC build {spec.name}",
-                )
+                exe, b_sec = built_bins[(spec.slug, lane)]
                 stdout, _, _ = run_checked(
                     [
                         str(exe),
@@ -632,31 +918,13 @@ def main() -> int:
                     env=gcc_env,
                     timeout_sec=args.timeout,
                     label=f"GCC run {spec.name}",
+                    cpu_affinity_mask=affinity_mask,
                 )
                 samples_us = parse_benchmark_output(stdout, args.samples, f"GCC {spec.name}")
                 lane_results[lane] = summarize_samples(samples_us, build_sec=b_sec)
 
             elif lane == "clang_o2":
-                assert clang_bin is not None
-                src = source_path("cpp", spec.slug)
-                out_dir = BUILD_DIR / "clang_o2"
-                out_dir.mkdir(parents=True, exist_ok=True)
-                exe = out_dir / f"{spec.slug}_clang_o2{exe_suffix}"
-                _, _, b_sec = run_checked(
-                    [
-                        str(clang_bin),
-                        "-O2",
-                        "-std=c++17",
-                        f"-I{cpp_dir}",
-                        str(src),
-                        "-o",
-                        str(exe),
-                    ],
-                    cwd=cpp_dir,
-                    env=msvc_llvm_env,
-                    timeout_sec=180.0,
-                    label=f"Clang build {spec.name}",
-                )
+                exe, b_sec = built_bins[(spec.slug, lane)]
                 stdout, _, _ = run_checked(
                     [
                         str(exe),
@@ -669,61 +937,13 @@ def main() -> int:
                     env=msvc_llvm_env,
                     timeout_sec=args.timeout,
                     label=f"Clang run {spec.name}",
+                    cpu_affinity_mask=affinity_mask,
                 )
                 samples_us = parse_benchmark_output(stdout, args.samples, f"Clang {spec.name}")
                 lane_results[lane] = summarize_samples(samples_us, build_sec=b_sec)
 
             elif lane == "talqor_llvm_o2":
-                assert talqor_bin is not None
-                src = source_path("talqor", spec.slug)
-                out_dir = BUILD_DIR / "talqor_llvm_o2"
-                out_dir.mkdir(parents=True, exist_ok=True)
-                stem = out_dir / f"{spec.slug}_tq_llvm_o2"
-                exe = out_dir / f"{spec.slug}_tq_llvm_o2{exe_suffix}"
-                build_cmd = [
-                    str(talqor_bin),
-                    "build",
-                    str(src),
-                    "-O2",
-                    "--backend=llvm",
-                    "--llvm-opt=O2",
-                ]
-                if thinlto_active:
-                    build_cmd.append("--thinlto")
-                build_cmd.extend(talqor_extra_flags)
-                build_cmd.extend(["-o", str(stem)])
-                try:
-                    _, _, b_sec = run_checked(
-                        build_cmd,
-                        cwd=tq_dir,
-                        env=msvc_llvm_env,
-                        timeout_sec=240.0,
-                        label=f"Talqor LLVM build {spec.name}",
-                    )
-                except RuntimeError as err:
-                    if thinlto_active and "ThinLTO runtime" in str(err):
-                        print(
-                            "  [warn] ThinLTO manifest mismatch on rebuilt compiler; falling back to non-LTO LLVM -O2."
-                        )
-                        thinlto_active = False
-                        toolchains["talqor_llvm_o2"]["label"] = f"{talqor_short_version} LLVM -O2"
-                        toolchains["talqor_llvm_o2"]["flags"] = [
-                            "-O2",
-                            "--backend=llvm",
-                            "--llvm-opt=O2",
-                            *talqor_extra_flags,
-                        ]
-                        fallback_cmd = [c for c in build_cmd if c != "--thinlto"]
-                        _, _, b_sec = run_checked(
-                            fallback_cmd,
-                            cwd=tq_dir,
-                            env=msvc_llvm_env,
-                            timeout_sec=240.0,
-                            label=f"Talqor LLVM (non-LTO) build {spec.name}",
-                        )
-                    else:
-                        raise
-
+                exe, b_sec = built_bins[(spec.slug, lane)]
                 stdout, _, _ = run_checked(
                     [
                         str(exe),
@@ -736,6 +956,7 @@ def main() -> int:
                     env=msvc_llvm_env,
                     timeout_sec=args.timeout,
                     label=f"Talqor LLVM run {spec.name}",
+                    cpu_affinity_mask=affinity_mask,
                 )
                 samples_us = parse_benchmark_output(
                     stdout, args.samples, f"Talqor LLVM {spec.name}"
@@ -743,28 +964,7 @@ def main() -> int:
                 lane_results[lane] = summarize_samples(samples_us, build_sec=b_sec)
 
             elif lane == "talqor_cranelift_o2":
-                assert talqor_bin is not None
-                src = source_path("talqor", spec.slug)
-                out_dir = BUILD_DIR / "talqor_cranelift_o2"
-                out_dir.mkdir(parents=True, exist_ok=True)
-                stem = out_dir / f"{spec.slug}_tq_cl_o2"
-                exe = out_dir / f"{spec.slug}_tq_cl_o2{exe_suffix}"
-                _, _, b_sec = run_checked(
-                    [
-                        str(talqor_bin),
-                        "build",
-                        str(src),
-                        "-O2",
-                        "--backend=cranelift",
-                        *talqor_extra_flags,
-                        "-o",
-                        str(stem),
-                    ],
-                    cwd=tq_dir,
-                    env=msvc_llvm_env,
-                    timeout_sec=240.0,
-                    label=f"Talqor Cranelift build {spec.name}",
-                )
+                exe, b_sec = built_bins[(spec.slug, lane)]
                 stdout, _, _ = run_checked(
                     [
                         str(exe),
@@ -777,6 +977,7 @@ def main() -> int:
                     env=msvc_llvm_env,
                     timeout_sec=args.timeout,
                     label=f"Talqor Cranelift run {spec.name}",
+                    cpu_affinity_mask=affinity_mask,
                 )
                 samples_us = parse_benchmark_output(
                     stdout, args.samples, f"Talqor Cranelift {spec.name}"
@@ -801,6 +1002,7 @@ def main() -> int:
                     env=py_env,
                     timeout_sec=args.timeout,
                     label=f"CPython run {spec.name}",
+                    cpu_affinity_mask=affinity_mask,
                 )
                 samples_us = parse_benchmark_output(
                     stdout, args.python_samples, f"CPython {spec.name}"
@@ -881,6 +1083,11 @@ def main() -> int:
             "talqor_short_version": args.title_tag or talqor_short_version,
             "thinlto_active": thinlto_active,
             "talqor_extra_flags": talqor_extra_flags,
+            "cpu_affinity": {
+                "spec": args.cpu_affinity,
+                "mask_hex": hex(affinity_mask) if affinity_mask is not None else None,
+                "cpu_index": affinity_cpu,
+            },
             "host": {
                 "system": platform.system(),
                 "release": platform.release(),

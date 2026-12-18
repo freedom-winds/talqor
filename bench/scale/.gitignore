@@ -1,0 +1,17 @@
+# Compiled scale benchmark binaries, generated fuzz inputs, and temporary artifacts
+build/
+results/fuzz_failures/
+__pycache__/
+*.pyc
+*.exe
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.ll
+*.bc
+*.profraw
+*.profdata
+*.tmp

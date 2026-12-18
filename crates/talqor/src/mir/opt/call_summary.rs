@@ -12,13 +12,15 @@ use crate::mir::low::{
     ArgumentAccess, FunctionCallAbiSummary, ModuleCallAbiMap, ParamOwnership, ReturnOwnership,
 };
 use crate::mir::{
-    LocalId, MirFunction, MirModule, MirOperand, MirRValue, MirStmt, MirTerminator, MirTypeLayout,
+    LocalId, MirFieldStorageKind, MirFunction, MirModule, MirOperand, MirRValue, MirStmt,
+    MirTerminator, MirTypeLayout,
 };
 use crate::runtime::{
     ARC_STORE_FLAG_RETAIN_NEW, ARC_STORE_FLAG_SKIP_RELEASE_OLD, TAG_BOOL, TAG_FLOAT, TAG_INT,
     TAG_NONE,
 };
 
+use super::liveness::locals_used_in_rvalue;
 use super::type_scc::TypeSccGraph;
 
 /// The set of formal argument indices affected by a call or return.
@@ -50,7 +52,7 @@ impl ArgSet {
         matches!(self, Self::Unknown)
     }
 
-    fn is_known_empty(&self) -> bool {
+    pub(crate) fn is_known_empty(&self) -> bool {
         matches!(self, Self::Known(indices) if indices.is_empty())
     }
 
@@ -112,6 +114,94 @@ impl ReturnAlias {
     }
 }
 
+/// Sound monotone over-approximation of written nominal `(Class, byte_offset)` fields
+/// and list/vector mutations (`Copy` so [`EffectSummary`] stays `Copy`).
+///
+/// False positives are strictly conservative; false negatives are impossible.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FieldWriteSummary {
+    /// True iff `analyze_module_summaries` / `analyze_function_summary` populated this summary.
+    /// When `false` (e.g. a manual `EffectSummary { writes: true, ..Default::default() }` stub),
+    /// queries fall back conservatively to `EffectSummary::writes`.
+    pub precise: bool,
+    /// True if any unknown/untyped object, inline-struct `ptr_offset`, `Object`, `Any`,
+    /// extern, closure, or dynamic setter may write an arbitrary nominal class field.
+    pub writes_unknown_obj_field: bool,
+    /// True if any `list` / `vec` element slot may be written.
+    pub writes_list_data: bool,
+    /// True if any `list` / `vec` length or backing `data_ptr` may be mutated.
+    pub writes_list_len_or_ptr: bool,
+    /// 2-hash 128-bit Bloom filter of concretely written `(class_name, byte_offset)` fields.
+    pub obj_field_bits: u128,
+}
+
+impl FieldWriteSummary {
+    pub const UNANALYZED: Self = Self {
+        precise: false,
+        writes_unknown_obj_field: false,
+        writes_list_data: false,
+        writes_list_len_or_ptr: false,
+        obj_field_bits: 0,
+    };
+
+    pub const EMPTY_PRECISE: Self = Self {
+        precise: true,
+        writes_unknown_obj_field: false,
+        writes_list_data: false,
+        writes_list_len_or_ptr: false,
+        obj_field_bits: 0,
+    };
+
+    pub const TOP: Self = Self {
+        precise: true,
+        writes_unknown_obj_field: true,
+        writes_list_data: true,
+        writes_list_len_or_ptr: true,
+        obj_field_bits: u128::MAX,
+    };
+
+    #[inline]
+    pub fn field_mask(class_name: &str, byte_offset: i64) -> u128 {
+        let mut h1: u64 = 0xcbf29ce484222325;
+        let mut h2: u64 = 0x84222325cbf29ce4;
+        for &b in class_name.as_bytes() {
+            h1 ^= b as u64;
+            h1 = h1.wrapping_mul(0x100000001b3);
+            h2 ^= b as u64;
+            h2 = h2.wrapping_mul(0x100000001b5);
+        }
+        h1 ^= 0xff;
+        h1 = h1.wrapping_mul(0x100000001b3);
+        h2 ^= 0x5a;
+        h2 = h2.wrapping_mul(0x100000001b5);
+        for b in byte_offset.to_le_bytes() {
+            h1 ^= b as u64;
+            h1 = h1.wrapping_mul(0x100000001b3);
+            h2 ^= b as u64;
+            h2 = h2.wrapping_mul(0x100000001b5);
+        }
+        let b1 = (h1 ^ (h1 >> 32)) & 127;
+        let b2 = (h2 ^ (h2 >> 32)) & 127;
+        (1u128 << b1) | (1u128 << b2)
+    }
+
+    pub fn record_obj_field(&mut self, class_name: &str, byte_offset: i64) {
+        self.precise = true;
+        self.obj_field_bits |= Self::field_mask(class_name, byte_offset);
+    }
+
+    pub fn union_assign(&mut self, other: Self) {
+        if !other.precise {
+            return;
+        }
+        self.precise = true;
+        self.writes_unknown_obj_field |= other.writes_unknown_obj_field;
+        self.writes_list_data |= other.writes_list_data;
+        self.writes_list_len_or_ptr |= other.writes_list_len_or_ptr;
+        self.obj_field_bits |= other.obj_field_bits;
+    }
+}
+
 /// Conservative effects visible at a call boundary.
 ///
 /// `writes` tracks logical payload or escaped-state mutation rather than
@@ -121,7 +211,7 @@ impl ReturnAlias {
 /// container element loads (`talqor_*_get_data`) set `reads: true`,
 /// `retains: true`, and `writes: false` because retaining the loaded element
 /// does not mutate logical container state.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct EffectSummary {
     pub reads: bool,
     pub writes: bool,
@@ -131,7 +221,23 @@ pub struct EffectSummary {
     pub may_raise: bool,
     pub may_suspend: bool,
     pub may_capture: bool,
+    pub(crate) field_writes: FieldWriteSummary,
 }
+
+impl PartialEq for EffectSummary {
+    fn eq(&self, other: &Self) -> bool {
+        self.reads == other.reads
+            && self.writes == other.writes
+            && self.allocates == other.allocates
+            && self.retains == other.retains
+            && self.releases == other.releases
+            && self.may_raise == other.may_raise
+            && self.may_suspend == other.may_suspend
+            && self.may_capture == other.may_capture
+    }
+}
+
+impl Eq for EffectSummary {}
 
 impl EffectSummary {
     pub const fn pure() -> Self {
@@ -144,6 +250,7 @@ impl EffectSummary {
             may_raise: false,
             may_suspend: false,
             may_capture: false,
+            field_writes: FieldWriteSummary::UNANALYZED,
         }
     }
 
@@ -157,7 +264,36 @@ impl EffectSummary {
             may_raise: true,
             may_suspend: true,
             may_capture: true,
+            field_writes: FieldWriteSummary::TOP,
         }
+    }
+
+    /// Returns `true` if a call with this summary may mutate nominal `(class_name, byte_offset)`.
+    pub fn may_write_obj_field(&self, class_name: &str, byte_offset: i64) -> bool {
+        if !self.field_writes.precise {
+            return self.writes;
+        }
+        if self.field_writes.writes_unknown_obj_field {
+            return true;
+        }
+        let mask = FieldWriteSummary::field_mask(class_name, byte_offset);
+        (self.field_writes.obj_field_bits & mask) == mask
+    }
+
+    /// Returns `true` if a call with this summary may write any list/vector element slot.
+    pub fn may_write_list_data(&self) -> bool {
+        if !self.field_writes.precise {
+            return self.writes;
+        }
+        self.field_writes.writes_list_data
+    }
+
+    /// Returns `true` if a call with this summary may mutate any list/vector length or `data_ptr`.
+    pub fn may_write_list_len_or_ptr(&self) -> bool {
+        if !self.field_writes.precise {
+            return self.writes;
+        }
+        self.field_writes.writes_list_len_or_ptr
     }
 
     fn union_assign(&mut self, other: Self) {
@@ -169,6 +305,9 @@ impl EffectSummary {
         self.may_raise |= other.may_raise;
         self.may_suspend |= other.may_suspend;
         self.may_capture |= other.may_capture;
+        if other.field_writes.precise {
+            self.field_writes.union_assign(other.field_writes);
+        }
     }
 }
 
@@ -249,8 +388,10 @@ pub fn analyze_module_summaries(module: &MirModule) -> BTreeMap<String, CallSumm
     let adj_vec: Vec<Vec<usize>> = adj.into_iter().map(|s| s.into_iter().collect()).collect();
     let sccs = call_graph_tarjan_sccs(n, &adj_vec);
 
-    // Seed every function at the bottom of `(EffectSummary, escapes_args)` with
-    // conservative return facts (`fresh = false`, `alias = unknown`).
+    // Seed every function at the bottom of `(EffectSummary, escapes_args, FieldWriteSummary)`
+    // with conservative return facts (`fresh = false`, `alias = unknown`).
+    let mut seed_effects = EffectSummary::pure();
+    seed_effects.field_writes = FieldWriteSummary::EMPTY_PRECISE;
     let mut summaries: BTreeMap<String, CallSummary> = module
         .functions
         .iter()
@@ -258,7 +399,7 @@ pub fn analyze_module_summaries(module: &MirModule) -> BTreeMap<String, CallSumm
             (
                 f.name.clone(),
                 CallSummary {
-                    effects: EffectSummary::pure(),
+                    effects: seed_effects,
                     returns_fresh: false,
                     returns_alias_of: ReturnAlias::unknown(),
                     escapes_args: ArgSet::empty(),
@@ -268,12 +409,18 @@ pub fn analyze_module_summaries(module: &MirModule) -> BTreeMap<String, CallSumm
         .collect();
 
     // Tarjan emits SCCs in reverse topological order (callees before callers).
+    let layouts_opt = Some(&module.type_layouts);
     for comp in sccs {
         let is_recursive = comp.len() >= 2 || (comp.len() == 1 && has_self_loop[comp[0]]);
         if !is_recursive {
             let func = &module.functions[comp[0]];
-            let next =
-                analyze_function_summary_with_callees(func, &summaries, &extern_names, true);
+            let next = analyze_function_summary_with_callees(
+                func,
+                &summaries,
+                &extern_names,
+                layouts_opt,
+                true,
+            );
             summaries.insert(func.name.clone(), next);
             continue;
         }
@@ -283,9 +430,17 @@ pub fn analyze_module_summaries(module: &MirModule) -> BTreeMap<String, CallSumm
             let mut changed = false;
             for &idx in &comp {
                 let func = &module.functions[idx];
-                let next =
-                    analyze_function_summary_with_callees(func, &summaries, &extern_names, false);
-                if summaries.get(&func.name) != Some(&next) {
+                let next = analyze_function_summary_with_callees(
+                    func,
+                    &summaries,
+                    &extern_names,
+                    layouts_opt,
+                    false,
+                );
+                let prev = summaries.get(&func.name);
+                let differs = prev != Some(&next)
+                    || prev.map(|s| s.effects.field_writes) != Some(next.effects.field_writes);
+                if differs {
                     summaries.insert(func.name.clone(), next);
                     changed = true;
                 }
@@ -302,13 +457,43 @@ pub fn analyze_module_summaries(module: &MirModule) -> BTreeMap<String, CallSumm
                     CallSummary::conservative_top(),
                 );
             }
+        } else {
+            // Least fixed-point refinement for `returns_fresh` across converged recursive SCCs
+            // (e.g. recursive constructors like `make_list` / `build_tree_depth` that allocate
+            // locally and return an unescaped fresh handle or `none` on every return path).
+            let mut fresh_changed = true;
+            while fresh_changed {
+                fresh_changed = false;
+                for &idx in &comp {
+                    let func = &module.functions[idx];
+                    let Some(cur) = summaries.get(&func.name) else {
+                        continue;
+                    };
+                    if cur.returns_fresh
+                        || cur.effects == EffectSummary::conservative_top()
+                        || !is_pointer_or_any(&func.sig.return_ty)
+                        || func.sig.return_ty == TyKind::Any
+                    {
+                        continue;
+                    }
+                    let ret_summary =
+                        analyze_returns_with_callees(func, &summaries, &extern_names);
+                    if ret_summary.returns_fresh {
+                        if let Some(entry) = summaries.get_mut(&func.name) {
+                            entry.returns_fresh = true;
+                            entry.returns_alias_of = ReturnAlias::known_none();
+                            fresh_changed = true;
+                        }
+                    }
+                }
+            }
         }
     }
 
     summaries
 }
 
-fn call_graph_tarjan_sccs(n: usize, adj: &[Vec<usize>]) -> Vec<Vec<usize>> {
+pub(crate) fn call_graph_tarjan_sccs(n: usize, adj: &[Vec<usize>]) -> Vec<Vec<usize>> {
     const UNVISITED: usize = usize::MAX;
     let mut index = vec![UNVISITED; n];
     let mut lowlink = vec![0usize; n];
@@ -370,18 +555,219 @@ fn call_graph_tarjan_sccs(n: usize, adj: &[Vec<usize>]) -> Vec<Vec<usize>> {
 pub fn analyze_function_summary(function: &MirFunction) -> CallSummary {
     let empty_summaries = BTreeMap::new();
     let empty_externs = HashSet::new();
-    analyze_function_summary_with_callees(function, &empty_summaries, &empty_externs, true)
+    analyze_function_summary_with_callees(function, &empty_summaries, &empty_externs, None, true)
+}
+
+fn collect_stack_and_ptr_offset_locals(
+    function: &MirFunction,
+) -> (HashSet<LocalId>, HashSet<LocalId>) {
+    let mut stack_only = HashSet::new();
+    let mut non_stack_def = HashSet::new();
+    let mut ptr_offsets = HashSet::new();
+    for block in &function.blocks {
+        for MirStmt::Assign(dst, rvalue) in &block.stmts {
+            match rvalue {
+                MirRValue::RuntimeCall { func, .. }
+                    if func == "talqor_intrinsic_struct_stack_alloc" =>
+                {
+                    stack_only.insert(*dst);
+                }
+                MirRValue::RuntimeCall { func, .. }
+                    if func == "talqor_intrinsic_ptr_offset" =>
+                {
+                    ptr_offsets.insert(*dst);
+                    non_stack_def.insert(*dst);
+                }
+                _ => {
+                    non_stack_def.insert(*dst);
+                }
+            }
+        }
+    }
+    stack_only.retain(|id| !non_stack_def.contains(id));
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for block in &function.blocks {
+            for MirStmt::Assign(dst, rvalue) in &block.stmts {
+                if let MirRValue::Use(MirOperand::Local(src)) = rvalue {
+                    if ptr_offsets.contains(src) && ptr_offsets.insert(*dst) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    (stack_only, ptr_offsets)
+}
+
+fn field_offset_in_inline_struct(layout: &MirTypeLayout, offset: i64) -> bool {
+    layout.fields.iter().any(|f| {
+        if let MirFieldStorageKind::InlineStruct { byte_size, .. } = f.storage {
+            offset >= f.byte_offset && offset < f.byte_offset + (byte_size as i64)
+        } else {
+            false
+        }
+    })
+}
+
+fn rvalue_field_writes_with_callees(
+    function: &MirFunction,
+    rvalue: &MirRValue,
+    stmt_effects: EffectSummary,
+    callee_summaries: &BTreeMap<String, CallSummary>,
+    extern_names: &HashSet<&str>,
+    layouts: Option<&BTreeMap<String, MirTypeLayout>>,
+    stack_only_locals: &HashSet<LocalId>,
+    ptr_offset_locals: &HashSet<LocalId>,
+) -> FieldWriteSummary {
+    match rvalue {
+        MirRValue::Call { func, .. } => {
+            if extern_names.contains(func.as_str()) {
+                return FieldWriteSummary::TOP;
+            }
+            match callee_summaries.get(func) {
+                Some(callee) if callee.effects.field_writes.precise => callee.effects.field_writes,
+                Some(callee) if !callee.effects.writes => FieldWriteSummary::EMPTY_PRECISE,
+                _ => FieldWriteSummary::TOP,
+            }
+        }
+        MirRValue::ClosureCall { .. } => FieldWriteSummary::TOP,
+        MirRValue::PrintInt(_)
+        | MirRValue::PrintFloat(_)
+        | MirRValue::PrintBool(_)
+        | MirRValue::PrintStr(_)
+        | MirRValue::PowInt(_, _)
+        | MirRValue::PowFloat(_, _) => FieldWriteSummary::TOP,
+        MirRValue::Use(_)
+        | MirRValue::BinaryOp(..)
+        | MirRValue::UnaryOp(..)
+        | MirRValue::FuncAddr(_)
+        | MirRValue::StringLit(_)
+        | MirRValue::ImmortalStringLit(_)
+        | MirRValue::StrFromInt(_)
+        | MirRValue::StrFromFloat(_)
+        | MirRValue::StrConcat(..)
+        | MirRValue::StringBuilderAppendLiteral { .. } => FieldWriteSummary::EMPTY_PRECISE,
+        MirRValue::RuntimeCall { func, args, .. } => match func.as_str() {
+            "talqor_intrinsic_mem_store_i64"
+            | "talqor_intrinsic_mem_store_f64"
+            | "talqor_intrinsic_obj_store_ptr"
+            | "talqor_intrinsic_obj_store_any" => {
+                let mut fw = FieldWriteSummary::EMPTY_PRECISE;
+                let (Some(MirOperand::Local(base)), Some(MirOperand::ConstInt(off))) =
+                    (args.first(), args.get(1))
+                else {
+                    return FieldWriteSummary::TOP;
+                };
+                if stack_only_locals.contains(base) {
+                    return fw;
+                }
+                if ptr_offset_locals.contains(base) || *off < 24 {
+                    return FieldWriteSummary::TOP;
+                }
+                let cls_opt = function
+                    .locals
+                    .get(*base as usize)
+                    .and_then(|l| match l.ty.non_null() {
+                        TyKind::Class(name) => Some(name.as_str()),
+                        _ => None,
+                    });
+                let Some(cls) = cls_opt else {
+                    return FieldWriteSummary::TOP;
+                };
+                let Some(layout) = layouts.and_then(|ls| ls.get(cls)) else {
+                    return FieldWriteSummary::TOP;
+                };
+                if layout.is_structure
+                    || field_offset_in_inline_struct(layout, *off)
+                    || (func == "talqor_intrinsic_obj_store_any"
+                        && field_offset_in_inline_struct(layout, *off + 8))
+                {
+                    fw.writes_unknown_obj_field = true;
+                    return fw;
+                }
+                fw.record_obj_field(cls, *off);
+                if func == "talqor_intrinsic_obj_store_any" {
+                    fw.record_obj_field(cls, *off + 8);
+                }
+                fw
+            }
+            "talqor_intrinsic_typed_list_store_i64" | "talqor_intrinsic_typed_list_store_f64" => {
+                FieldWriteSummary {
+                    precise: true,
+                    writes_unknown_obj_field: false,
+                    writes_list_data: true,
+                    writes_list_len_or_ptr: false,
+                    obj_field_bits: 0,
+                }
+            }
+            "talqor_intrinsic_typed_list_store_ptr"
+            | "talqor_list_set"
+            | "talqor_list_set_f64"
+            | "talqor_typed_list_push_i64"
+            | "talqor_typed_list_push_f64"
+            | "talqor_typed_list_push_ptr"
+            | "talqor_list_push"
+            | "talqor_intrinsic_list_push_reserved"
+            | "talqor_append"
+            | "talqor_list_pop"
+            | "talqor_list_reserve"
+            | "talqor_list_clear"
+            | "talqor_vec_set"
+            | "talqor_vec_push" => FieldWriteSummary {
+                precise: true,
+                writes_unknown_obj_field: false,
+                writes_list_data: true,
+                writes_list_len_or_ptr: true,
+                obj_field_bits: 0,
+            },
+            "talqor_arc_retain"
+            | "talqor_arc_release"
+            | "talqor_gc_collect"
+            | "talqor_raise"
+            | "talqor_null_obj_error"
+            | "talqor_negative_repeat_error"
+            | "talqor_dict_set"
+            | "talqor_tuple_set"
+            | "talqor_tuple_set_f64"
+            | "talqor_closure_set_env"
+            | "talqor_closure_set_env_tag"
+            | "talqor_task_set_local_ptr"
+            | "talqor_task_set_result_i64"
+            | "talqor_task_set_awaiting"
+            | "talqor_intrinsic_obj_alloc_fixed"
+            | "talqor_obj_alloc_meta"
+            | "talqor_obj_new"
+            | "talqor_list_new"
+            | "talqor_typed_list_with_capacity"
+            | "talqor_typed_list_fill_i64"
+            | "talqor_typed_list_fill_f64"
+            | "talqor_list_fill_dynamic"
+            | "talqor_dict_new"
+            | "talqor_vec_new"
+            | "talqor_intrinsic_struct_stack_alloc"
+            | "talqor_intrinsic_struct_box"
+            | "talqor_intrinsic_ptr_offset"
+            | "talqor_weak_downgrade" => FieldWriteSummary::EMPTY_PRECISE,
+            _ if !stmt_effects.writes => FieldWriteSummary::EMPTY_PRECISE,
+            _ => FieldWriteSummary::TOP,
+        },
+    }
 }
 
 fn analyze_function_summary_with_callees(
     function: &MirFunction,
     callee_summaries: &BTreeMap<String, CallSummary>,
     extern_names: &HashSet<&str>,
+    layouts: Option<&BTreeMap<String, MirTypeLayout>>,
     allow_precise_returns: bool,
 ) -> CallSummary {
     let mut summary = CallSummary::pure();
+    summary.effects.field_writes = FieldWriteSummary::EMPTY_PRECISE;
     let mut has_conservative_top_boundary = false;
     let parameter_locals = validated_parameter_locals(function);
+    let (stack_only_locals, ptr_offset_locals) = collect_stack_and_ptr_offset_locals(function);
 
     for block in &function.blocks {
         for statement in &block.stmts {
@@ -396,6 +782,17 @@ fn analyze_function_summary_with_callees(
             has_conservative_top_boundary |=
                 effects == EffectSummary::conservative_top() && escapes_args.is_unknown();
             summary.add_call_effects(effects, escapes_args);
+            let fw = rvalue_field_writes_with_callees(
+                function,
+                rvalue,
+                effects,
+                callee_summaries,
+                extern_names,
+                layouts,
+                &stack_only_locals,
+                &ptr_offset_locals,
+            );
+            summary.effects.field_writes.union_assign(fw);
         }
     }
 
@@ -781,8 +1178,9 @@ fn runtime_call_effects(
     }
 
     if ((func == "talqor_intrinsic_obj_alloc_fixed" && args.len() == 2)
+        || (func == "talqor_obj_alloc_meta" && args.len() == 1)
         || (func == "talqor_intrinsic_struct_stack_alloc" && args.len() == 3))
-        && matches!(ret_ty, TyKind::Int64 | TyKind::Object | TyKind::Class(_))
+        && (matches!(ret_ty, TyKind::Int64) || is_boxed_object_return_ty(ret_ty))
     {
         return (
             EffectSummary {
@@ -1288,6 +1686,95 @@ fn runtime_call_effects(
         );
     }
 
+    if matches!(func, "talqor_list_set" | "talqor_tuple_set")
+        && args.len() == 4
+        && *ret_ty == TyKind::Void
+    {
+        let is_non_arc_const_tag = matches!(
+            args.get(2),
+            Some(MirOperand::ConstInt(tag)) if !crate::runtime::is_arc_tag(*tag)
+        );
+        let is_scalar_val = args.get(3).is_some_and(|op| match op {
+            MirOperand::Local(id) => enclosing_fn.locals.iter().any(|l| {
+                l.id == *id
+                    && matches!(
+                        l.ty,
+                        TyKind::Int64 | TyKind::Float64 | TyKind::Bool | TyKind::Void | TyKind::None
+                    )
+            }),
+            _ => true,
+        });
+        let escapes = if is_non_arc_const_tag && is_scalar_val {
+            ArgSet::empty()
+        } else {
+            args.get(3).map_or(ArgSet::unknown(), |op| {
+                operand_escape_arg_set(enclosing_fn, parameter_locals, op)
+            })
+        };
+        return (
+            EffectSummary {
+                reads: true,
+                writes: true,
+                retains: !is_non_arc_const_tag,
+                releases: true,
+                may_raise: true,
+                ..EffectSummary::pure()
+            },
+            escapes,
+        );
+    }
+
+    if matches!(func, "talqor_list_set_f64" | "talqor_tuple_set_f64")
+        && args.len() == 3
+        && *ret_ty == TyKind::Void
+    {
+        return (
+            EffectSummary {
+                reads: true,
+                writes: true,
+                releases: true,
+                may_raise: true,
+                ..EffectSummary::pure()
+            },
+            ArgSet::empty(),
+        );
+    }
+
+    if matches!(
+        func,
+        "talqor_negative_repeat_error" | "talqor_null_obj_error"
+    ) && args.is_empty()
+        && *ret_ty == TyKind::Void
+    {
+        return (
+            EffectSummary {
+                writes: true,
+                allocates: true,
+                retains: true,
+                releases: true,
+                may_raise: true,
+                ..EffectSummary::pure()
+            },
+            ArgSet::empty(),
+        );
+    }
+
+    if func == "talqor_raise" && args.len() == 1 && *ret_ty == TyKind::Void {
+        let escapes = args.first().map_or(ArgSet::unknown(), |op| {
+            operand_escape_arg_set(enclosing_fn, parameter_locals, op)
+        });
+        return (
+            EffectSummary {
+                writes: true,
+                retains: true,
+                releases: true,
+                may_raise: true,
+                ..EffectSummary::pure()
+            },
+            escapes,
+        );
+    }
+
     if func == "talqor_gc_collect"
         && args.is_empty()
         && *ret_ty == TyKind::Int64
@@ -1395,6 +1882,176 @@ fn unknown_return_summary() -> CallSummary {
     }
 }
 
+fn is_non_escaping_fresh_use_rvalue(
+    rv: &MirRValue,
+    dst: LocalId,
+    aliases: &HashSet<LocalId>,
+    callee_summaries: &BTreeMap<String, CallSummary>,
+    extern_names: &HashSet<&str>,
+) -> bool {
+    if aliases.contains(&dst) {
+        return false;
+    }
+    match rv {
+        MirRValue::BinaryOp(
+            crate::ast::BinaryOp::Eq | crate::ast::BinaryOp::Ne | crate::ast::BinaryOp::StrictEq,
+            ..,
+        ) => true,
+        MirRValue::RuntimeCall { func: name, args, .. } => {
+            let sole_recv = args
+                .first()
+                .is_some_and(|a| matches!(a, MirOperand::Local(l) if aliases.contains(l)))
+                && !args[1..]
+                    .iter()
+                    .any(|a| matches!(a, MirOperand::Local(l) if aliases.contains(l)));
+            sole_recv
+                && matches!(
+                    name.as_str(),
+                    "talqor_intrinsic_mem_store_i64"
+                        | "talqor_intrinsic_mem_store_f64"
+                        | "talqor_intrinsic_obj_store_ptr"
+                        | "talqor_intrinsic_obj_store_any"
+                        | "talqor_intrinsic_typed_list_store_i64"
+                        | "talqor_intrinsic_typed_list_store_f64"
+                        | "talqor_intrinsic_typed_list_store_ptr"
+                        | "talqor_typed_list_push_i64"
+                        | "talqor_typed_list_push_f64"
+                        | "talqor_typed_list_push_ptr"
+                        | "talqor_list_set"
+                        | "talqor_list_set_f64"
+                        | "talqor_append"
+                        | "talqor_intrinsic_mem_load_i64"
+                        | "talqor_intrinsic_mem_load_f64"
+                        | "talqor_intrinsic_obj_load_ptr"
+                        | "talqor_intrinsic_typed_list_load_i64"
+                        | "talqor_intrinsic_typed_list_load_f64"
+                        | "talqor_intrinsic_typed_list_load_ptr"
+                        | "talqor_intrinsic_list_len_known"
+                        | "talqor_list_len"
+                )
+        }
+        MirRValue::Call { func: callee, .. } => {
+            !extern_names.contains(callee.as_str())
+                && callee_summaries.get(callee).is_some_and(|cs| {
+                    cs.escapes_args.is_known_empty()
+                        && !cs.effects.retains
+                        && !cs.effects.releases
+                        && !cs.effects.may_capture
+                })
+        }
+        _ => false,
+    }
+}
+
+fn local_stays_fresh_in_block(
+    block: &crate::mir::MirBlock,
+    assign_idx: usize,
+    root_local: LocalId,
+    callee_summaries: &BTreeMap<String, CallSummary>,
+    extern_names: &HashSet<&str>,
+) -> bool {
+    let mut aliases: HashSet<LocalId> = HashSet::from([root_local]);
+    for MirStmt::Assign(dst, rv) in &block.stmts[assign_idx + 1..] {
+        let uses_alias = locals_used_in_rvalue(rv)
+            .iter()
+            .any(|l| aliases.contains(l));
+        if !uses_alias {
+            aliases.remove(dst);
+            continue;
+        }
+        if let MirRValue::Use(MirOperand::Local(src)) = rv {
+            if aliases.contains(src) {
+                aliases.insert(*dst);
+                continue;
+            }
+        }
+        if !is_non_escaping_fresh_use_rvalue(rv, *dst, &aliases, callee_summaries, extern_names) {
+            return false;
+        }
+    }
+    true
+}
+
+fn find_single_def_fresh_across_function(
+    function: &MirFunction,
+    parameter_locals: &[LocalId],
+    local_id: LocalId,
+    callee_summaries: &BTreeMap<String, CallSummary>,
+    extern_names: &HashSet<&str>,
+) -> bool {
+    let mut aliases: HashSet<LocalId> = HashSet::new();
+    let mut def_sites: HashSet<(usize, usize)> = HashSet::new();
+    let mut cur = local_id;
+    let mut root_is_fresh = false;
+
+    for _hop in 0..3 {
+        if parameter_locals.contains(&cur) || !aliases.insert(cur) {
+            return false;
+        }
+        let mut def_site: Option<(usize, usize, &MirRValue)> = None;
+        for (bi, blk) in function.blocks.iter().enumerate() {
+            for (si, MirStmt::Assign(dst, rv)) in blk.stmts.iter().enumerate() {
+                if *dst == cur {
+                    if def_site.is_some() {
+                        return false;
+                    }
+                    def_site = Some((bi, si, rv));
+                }
+            }
+        }
+        let Some((def_bi, def_si, def_rv)) = def_site else {
+            return false;
+        };
+        def_sites.insert((def_bi, def_si));
+        let def_is_fresh = rvalue_returns_fresh(def_rv, &function.sig.return_ty)
+            || matches!(
+                def_rv,
+                MirRValue::Call { func: callee, .. }
+                    if !extern_names.contains(callee.as_str())
+                        && callee_summaries
+                            .get(callee)
+                            .is_some_and(|cs| cs.returns_fresh && function.sig.return_ty != TyKind::Any)
+            );
+        if def_is_fresh {
+            root_is_fresh = true;
+            break;
+        }
+        if let MirRValue::Use(MirOperand::Local(src)) = def_rv {
+            cur = *src;
+            continue;
+        }
+        return false;
+    }
+    if !root_is_fresh {
+        return false;
+    }
+
+    for (bi, blk) in function.blocks.iter().enumerate() {
+        for (si, MirStmt::Assign(dst, rv)) in blk.stmts.iter().enumerate() {
+            if def_sites.contains(&(bi, si)) {
+                continue;
+            }
+            if locals_used_in_rvalue(rv).iter().any(|l| aliases.contains(l))
+                && !is_non_escaping_fresh_use_rvalue(
+                    rv,
+                    *dst,
+                    &aliases,
+                    callee_summaries,
+                    extern_names,
+                )
+            {
+                return false;
+            }
+        }
+        if let Some(MirTerminator::Branch { cond, .. }) = &blk.terminator {
+            if matches!(cond, MirOperand::Local(l) if aliases.contains(l)) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn return_facts_with_callees(
     function: &MirFunction,
     parameter_locals: &[LocalId],
@@ -1403,6 +2060,19 @@ fn return_facts_with_callees(
     callee_summaries: &BTreeMap<String, CallSummary>,
     extern_names: &HashSet<&str>,
 ) -> ReturnFacts {
+    // Returning `none` (`ConstInt(0)`) for a `Nullable(_)` pointer return type never aliases any
+    // parameter and preserves `ReturnOwnership::Fresh` (`noalias` + `dereferenceable_or_null`).
+    if matches!(operand, MirOperand::ConstInt(0))
+        && matches!(function.sig.return_ty, TyKind::Nullable(_))
+        && is_pointer_or_any(&function.sig.return_ty)
+    {
+        return ReturnFacts {
+            alias: ReturnAlias::known_none(),
+            fresh: true,
+            escapes_args: ArgSet::empty(),
+        };
+    }
+
     let MirOperand::Local(local_id) = operand else {
         return ReturnFacts {
             alias: ReturnAlias::unknown(),
@@ -1418,14 +2088,78 @@ fn return_facts_with_callees(
         };
     }
 
-    if let Some(rvalue) = last_assignment(block, *local_id) {
+    if let Some((assign_idx, rvalue)) = last_assignment_with_idx(block, *local_id) {
+        // Resolve `x = Use(ConstInt(0))` for nullable returns and 1-hop copy `x = Use(src)` of a
+        // fresh local in the same block before falling through to parameter-alias analysis.
+        if let MirRValue::Use(MirOperand::ConstInt(0)) = rvalue {
+            if matches!(function.sig.return_ty, TyKind::Nullable(_))
+                && is_pointer_or_any(&function.sig.return_ty)
+            {
+                return ReturnFacts {
+                    alias: ReturnAlias::known_none(),
+                    fresh: true,
+                    escapes_args: ArgSet::empty(),
+                };
+            }
+        }
+        if let MirRValue::Use(MirOperand::Local(src)) = rvalue {
+            if let Some((src_idx, src_rv)) =
+                last_assignment_before(block, assign_idx, *src)
+            {
+                let src_fresh = rvalue_returns_fresh(src_rv, &function.sig.return_ty)
+                    || matches!(
+                        src_rv,
+                        MirRValue::Call { func: callee, .. }
+                            if !extern_names.contains(callee.as_str())
+                                && callee_summaries.get(callee).is_some_and(|cs| {
+                                    cs.returns_fresh && function.sig.return_ty != TyKind::Any
+                                })
+                    );
+                if src_fresh
+                    && local_stays_fresh_in_block(
+                        block,
+                        src_idx,
+                        *src,
+                        callee_summaries,
+                        extern_names,
+                    )
+                {
+                    return ReturnFacts {
+                        alias: ReturnAlias::known_none(),
+                        fresh: true,
+                        escapes_args: ArgSet::empty(),
+                    };
+                }
+            } else if find_single_def_fresh_across_function(
+                function,
+                parameter_locals,
+                *local_id,
+                callee_summaries,
+                extern_names,
+            ) {
+                return ReturnFacts {
+                    alias: ReturnAlias::known_none(),
+                    fresh: true,
+                    escapes_args: ArgSet::empty(),
+                };
+            }
+        }
         if let Some(return_facts) = rvalue_returns_alias(function, parameter_locals, rvalue) {
             return return_facts;
         }
         if let MirRValue::Call { func: callee, args, .. } = rvalue {
             if !extern_names.contains(callee.as_str()) {
                 if let Some(cs) = callee_summaries.get(callee) {
-                    if cs.returns_fresh && function.sig.return_ty != TyKind::Any {
+                    if cs.returns_fresh
+                        && function.sig.return_ty != TyKind::Any
+                        && local_stays_fresh_in_block(
+                            block,
+                            assign_idx,
+                            *local_id,
+                            callee_summaries,
+                            extern_names,
+                        )
+                    {
                         return ReturnFacts {
                             alias: ReturnAlias::known_none(),
                             fresh: true,
@@ -1455,7 +2189,15 @@ fn return_facts_with_callees(
                 }
             }
         }
-        if rvalue_returns_fresh(rvalue, &function.sig.return_ty) {
+        if rvalue_returns_fresh(rvalue, &function.sig.return_ty)
+            && local_stays_fresh_in_block(
+                block,
+                assign_idx,
+                *local_id,
+                callee_summaries,
+                extern_names,
+            )
+        {
             return ReturnFacts {
                 alias: ReturnAlias::known_none(),
                 fresh: true,
@@ -1470,6 +2212,19 @@ fn return_facts_with_callees(
     }
 
     if local_is_assigned(function, *local_id) {
+        if find_single_def_fresh_across_function(
+            function,
+            parameter_locals,
+            *local_id,
+            callee_summaries,
+            extern_names,
+        ) {
+            return ReturnFacts {
+                alias: ReturnAlias::known_none(),
+                fresh: true,
+                escapes_args: ArgSet::empty(),
+            };
+        }
         return ReturnFacts {
             alias: ReturnAlias::unknown(),
             fresh: false,
@@ -1478,6 +2233,19 @@ fn return_facts_with_callees(
     }
 
     let Some(parameter) = pointer_parameter_index(function, parameter_locals, *local_id) else {
+        // ADR 0014 §4.1.1: every unassigned non-parameter pointer local is deterministically
+        // zero-initialized (`0` / null), which never aliases any parameter and satisfies
+        // `ReturnOwnership::Fresh` (`noalias` + `dereferenceable_or_null`).
+        if !parameter_locals.contains(local_id)
+            && (*local_id as usize) >= function.sig.params.len()
+            && function.sig.return_ty.is_pointer()
+        {
+            return ReturnFacts {
+                alias: ReturnAlias::known_none(),
+                fresh: true,
+                escapes_args: ArgSet::empty(),
+            };
+        }
         return ReturnFacts {
             alias: ReturnAlias::unknown(),
             fresh: false,
@@ -1491,19 +2259,39 @@ fn return_facts_with_callees(
     }
 }
 
-fn last_assignment<'a>(
+fn last_assignment_with_idx<'a>(
     block: &'a crate::mir::MirBlock,
     local_id: LocalId,
-) -> Option<&'a MirRValue> {
-    block.stmts.iter().rev().find_map(|statement| {
+) -> Option<(usize, &'a MirRValue)> {
+    block.stmts.iter().enumerate().rev().find_map(|(idx, statement)| {
         let MirStmt::Assign(destination, rvalue) = statement;
-        (*destination == local_id).then_some(rvalue)
+        (*destination == local_id).then_some((idx, rvalue))
     })
+}
+
+fn last_assignment_before<'a>(
+    block: &'a crate::mir::MirBlock,
+    before_idx: usize,
+    local_id: LocalId,
+) -> Option<(usize, &'a MirRValue)> {
+    block.stmts[..before_idx]
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(idx, statement)| {
+            let MirStmt::Assign(destination, rvalue) = statement;
+            (*destination == local_id).then_some((idx, rvalue))
+        })
 }
 
 fn local_has_type(function: &MirFunction, local_id: LocalId, expected: &TyKind) -> bool {
     let mut matching = function.locals.iter().filter(|local| local.id == local_id);
-    matches!(matching.next(), Some(local) if &local.ty == expected) && matching.next().is_none()
+    matches!(
+        matching.next(),
+        Some(local)
+            if &local.ty == expected
+                || matches!(expected, TyKind::Nullable(inner) if &local.ty == inner.as_ref())
+    ) && matching.next().is_none()
 }
 
 fn local_is_assigned(function: &MirFunction, local_id: LocalId) -> bool {
@@ -1587,10 +2375,12 @@ fn rvalue_returns_fresh(rvalue: &MirRValue, enclosing_return_ty: &TyKind) -> boo
         MirRValue::RuntimeCall {
             func, args, ret_ty, ..
         } => {
-            if func == "talqor_intrinsic_obj_alloc_fixed"
-                && args.len() == 2
-                && matches!(enclosing_return_ty, TyKind::Object | TyKind::Class(_))
-                && (*ret_ty == TyKind::Int64 || ret_ty == enclosing_return_ty)
+            if ((func == "talqor_intrinsic_obj_alloc_fixed" && args.len() == 2)
+                || (func == "talqor_obj_alloc_meta" && args.len() == 1))
+                && is_boxed_object_return_ty(enclosing_return_ty)
+                && (*ret_ty == TyKind::Int64
+                    || ret_ty == enclosing_return_ty
+                    || is_boxed_object_return_ty(ret_ty))
             {
                 return true;
             }
@@ -1602,8 +2392,10 @@ fn rvalue_returns_fresh(rvalue: &MirRValue, enclosing_return_ty: &TyKind) -> boo
                 return true;
             }
             if is_fresh_typed_list_constructor(func, args)
-                && enclosing_return_ty.is_list()
-                && (*ret_ty == TyKind::Int64 || ret_ty == enclosing_return_ty)
+                && enclosing_return_ty.non_null().is_list()
+                && (*ret_ty == TyKind::Int64
+                    || ret_ty == enclosing_return_ty
+                    || ret_ty.non_null().is_list())
             {
                 return true;
             }
@@ -1807,7 +2599,9 @@ fn operand_escape_arg_set_inner(
                 MirRValue::RuntimeCall {
                     func, args, ret_ty, ..
                 } => {
-                    if func == "talqor_intrinsic_obj_alloc_fixed" && args.len() == 2 {
+                    if (func == "talqor_intrinsic_obj_alloc_fixed" && args.len() == 2)
+                        || (func == "talqor_obj_alloc_meta" && args.len() == 1)
+                    {
                         ArgSet::empty()
                     } else if func == "talqor_intrinsic_struct_stack_alloc" && args.len() == 3 {
                         stack_unbox_sources_escape_arg_set(
@@ -2071,7 +2865,7 @@ fn detect_borrowed_getter_return(func: &MirFunction) -> Option<Option<usize>> {
             continue;
         };
         let Some(MirRValue::RuntimeCall { func: name, args, .. }) =
-            last_assignment(block, *ret_id)
+            last_assignment_with_idx(block, *ret_id).map(|(_, rv)| rv)
         else {
             continue;
         };
@@ -4465,5 +5259,536 @@ mod tests {
         assert_eq!(abis["cell_sret"].param_access[0], ArgumentAccess::Capture);
         assert_eq!(abis["cell_sret"].param_ownership[0], ParamOwnership::None);
         assert!(!abis["cell_sret"].param_no_header_writes[0]);
+    }
+
+    #[test]
+    fn analyze_module_summaries_tracks_closed_world_field_writes_across_recursion() {
+        let mut layouts = BTreeMap::new();
+        layouts.insert(
+            "Holder".into(),
+            MirTypeLayout {
+                name: "Holder".into(),
+                type_id: 10,
+                is_structure: false,
+                header_bytes: 24,
+                num_slots: 2,
+                byte_size: 40,
+                flags: 0,
+                slot_tags: vec![crate::runtime::TAG_LIST, TAG_INT],
+                fields: vec![
+                    crate::mir::MirFieldLayout {
+                        name: "items".into(),
+                        ty: TyKind::list_of(TyKind::Int64),
+                        field_idx: 0,
+                        slot_offset: 0,
+                        num_slots: 1,
+                        byte_offset: 24,
+                        storage: MirFieldStorageKind::ArcPtr {
+                            tag: crate::runtime::TAG_LIST,
+                        },
+                    },
+                    crate::mir::MirFieldLayout {
+                        name: "count".into(),
+                        ty: TyKind::Int64,
+                        field_idx: 1,
+                        slot_offset: 1,
+                        num_slots: 1,
+                        byte_offset: 32,
+                        storage: MirFieldStorageKind::ScalarI64,
+                    },
+                ],
+            },
+        );
+        let holder_ty = TyKind::Class("Holder".into());
+        let list_ty = TyKind::list_of(TyKind::Int64);
+        let step_fn = MirFunction {
+            name: "step".into(),
+            sig: crate::mir::MirFuncSig {
+                params: vec![holder_ty.clone(), TyKind::Int64],
+                return_ty: TyKind::Void,
+            },
+            locals: vec![
+                crate::mir::MirLocal { id: 0, name: "self".into(), ty: holder_ty.clone() },
+                crate::mir::MirLocal { id: 1, name: "n".into(), ty: TyKind::Int64 },
+                crate::mir::MirLocal { id: 2, name: "xs".into(), ty: list_ty },
+                crate::mir::MirLocal { id: 3, name: "t".into(), ty: TyKind::Int64 },
+            ],
+            blocks: vec![crate::mir::MirBlock {
+                id: 0,
+                stmts: vec![
+                    MirStmt::Assign(
+                        3,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_intrinsic_mem_store_i64".into(),
+                            args: vec![
+                                MirOperand::Local(0),
+                                MirOperand::ConstInt(32),
+                                MirOperand::Local(1),
+                                MirOperand::ConstInt(0),
+                            ],
+                            arg_types: vec![TyKind::Int64; 4],
+                            ret_ty: TyKind::Void,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        2,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_intrinsic_mem_load_i64".into(),
+                            args: vec![
+                                MirOperand::Local(0),
+                                MirOperand::ConstInt(24),
+                                MirOperand::ConstInt(0),
+                            ],
+                            arg_types: vec![TyKind::Int64; 3],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        3,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_intrinsic_typed_list_store_i64".into(),
+                            args: vec![
+                                MirOperand::Local(2),
+                                MirOperand::ConstInt(0),
+                                MirOperand::Local(1),
+                                MirOperand::ConstInt(0),
+                            ],
+                            arg_types: vec![TyKind::Int64; 4],
+                            ret_ty: TyKind::Void,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        3,
+                        MirRValue::Call {
+                            func: "step".into(),
+                            args: vec![MirOperand::Local(0), MirOperand::ConstInt(0)],
+                            ret_ty: TyKind::Void,
+                        },
+                    ),
+                ],
+                terminator: Some(MirTerminator::ReturnVoid),
+            }],
+            is_closure_body: false,
+            is_async_resume: false,
+            moved_locals: HashSet::from([2]),
+        };
+        let module = MirModule {
+            functions: vec![step_fn],
+            externs: vec![],
+            type_layouts: layouts,
+        };
+        let summaries = analyze_module_summaries(&module);
+        let eff = summaries["step"].effects;
+        assert!(eff.may_write_obj_field("Holder", 32));
+        assert!(!eff.may_write_obj_field("Holder", 24));
+        assert!(eff.may_write_list_data());
+        assert!(!eff.may_write_list_len_or_ptr());
+    }
+
+    #[test]
+    fn analyze_module_summaries_marks_recursive_obj_alloc_meta_or_null_fresh_and_rejects_escape() {
+        let mut layouts = BTreeMap::new();
+        layouts.insert(
+            "Node".to_string(),
+            MirTypeLayout {
+                name: "Node".into(),
+                type_id: 22,
+                is_structure: false,
+                header_bytes: 24,
+                num_slots: 2,
+                byte_size: 40,
+                flags: crate::runtime::META_MAY_CYCLE,
+                slot_tags: vec![crate::runtime::TAG_OBJECT, TAG_INT],
+                fields: vec![
+                    crate::mir::MirFieldLayout {
+                        name: "next".into(),
+                        ty: TyKind::nullable(TyKind::Class("Node".into())),
+                        field_idx: 0,
+                        slot_offset: 0,
+                        num_slots: 1,
+                        byte_offset: 24,
+                        storage: MirFieldStorageKind::ArcPtr {
+                            tag: crate::runtime::TAG_OBJECT,
+                        },
+                    },
+                    crate::mir::MirFieldLayout {
+                        name: "val".into(),
+                        ty: TyKind::Int64,
+                        field_idx: 1,
+                        slot_offset: 1,
+                        num_slots: 1,
+                        byte_offset: 32,
+                        storage: MirFieldStorageKind::ScalarI64,
+                    },
+                ],
+            },
+        );
+        let node_ty = TyKind::Class("Node".into());
+        let opt_node_ty = TyKind::nullable(node_ty.clone());
+
+        // Recursive constructor returning `none` (0) or fresh `talqor_obj_alloc_meta` with `e.next = build(n - 1)`.
+        let build_list = MirFunction {
+            name: "build_list".into(),
+            sig: MirFuncSig {
+                params: vec![TyKind::Int64],
+                return_ty: opt_node_ty.clone(),
+            },
+            locals: vec![
+                local(0, "n", TyKind::Int64),
+                local(1, "cond", TyKind::Bool),
+                local(2, "e", node_ty.clone()),
+                local(3, "nxt", opt_node_ty.clone()),
+                local(4, "nm1", TyKind::Int64),
+                local(5, "tmp", TyKind::Int64),
+            ],
+            blocks: vec![
+                MirBlock {
+                    id: 0,
+                    stmts: vec![MirStmt::Assign(
+                        1,
+                        MirRValue::BinaryOp(
+                            crate::ast::BinaryOp::Eq,
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(0),
+                            TyKind::Bool,
+                        ),
+                    )],
+                    terminator: Some(MirTerminator::Branch {
+                        cond: MirOperand::Local(1),
+                        then_block: 1,
+                        else_block: 2,
+                    }),
+                },
+                MirBlock {
+                    id: 1,
+                    stmts: vec![],
+                    terminator: Some(MirTerminator::Return(MirOperand::ConstInt(0))),
+                },
+                MirBlock {
+                    id: 2,
+                    stmts: vec![
+                        MirStmt::Assign(
+                            2,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_obj_alloc_meta".into(),
+                                args: vec![MirOperand::ConstInt(1234)],
+                                arg_types: vec![TyKind::Int64],
+                                ret_ty: node_ty.clone(),
+                            },
+                        ),
+                        MirStmt::Assign(
+                            4,
+                            MirRValue::BinaryOp(
+                                crate::ast::BinaryOp::Sub,
+                                MirOperand::Local(0),
+                                MirOperand::ConstInt(1),
+                                TyKind::Int64,
+                            ),
+                        ),
+                        MirStmt::Assign(
+                            3,
+                            MirRValue::Call {
+                                func: "build_list".into(),
+                                args: vec![MirOperand::Local(4)],
+                                ret_ty: opt_node_ty.clone(),
+                            },
+                        ),
+                        MirStmt::Assign(
+                            5,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_intrinsic_obj_store_ptr".into(),
+                                args: vec![
+                                    MirOperand::Local(2),
+                                    MirOperand::ConstInt(24),
+                                    MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
+                                    MirOperand::Local(3),
+                                    MirOperand::ConstInt(ARC_STORE_FLAG_SKIP_RELEASE_OLD),
+                                    MirOperand::ConstInt(1),
+                                ],
+                                arg_types: vec![TyKind::Int64; 6],
+                                ret_ty: TyKind::Void,
+                            },
+                        ),
+                    ],
+                    terminator: Some(MirTerminator::Return(MirOperand::Local(2))),
+                },
+            ],
+            is_closure_body: false,
+            is_async_resume: false,
+            moved_locals: HashSet::new(),
+        };
+
+        // Escaping allocator (`holder.next = e; return e`) must NOT be marked `returns_fresh`.
+        let escaping_alloc = MirFunction {
+            name: "escaping_alloc".into(),
+            sig: MirFuncSig {
+                params: vec![node_ty.clone()],
+                return_ty: node_ty.clone(),
+            },
+            locals: vec![
+                local(0, "holder", node_ty.clone()),
+                local(1, "e", node_ty.clone()),
+                local(2, "tmp", TyKind::Int64),
+            ],
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![
+                    MirStmt::Assign(
+                        1,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_obj_alloc_meta".into(),
+                            args: vec![MirOperand::ConstInt(1234)],
+                            arg_types: vec![TyKind::Int64],
+                            ret_ty: node_ty,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        2,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_intrinsic_obj_store_ptr".into(),
+                            args: vec![
+                                MirOperand::Local(0),
+                                MirOperand::ConstInt(24),
+                                MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
+                                MirOperand::Local(1),
+                                MirOperand::ConstInt(ARC_STORE_FLAG_RETAIN_NEW),
+                                MirOperand::ConstInt(1),
+                            ],
+                            arg_types: vec![TyKind::Int64; 6],
+                            ret_ty: TyKind::Void,
+                        },
+                    ),
+                ],
+                terminator: Some(MirTerminator::Return(MirOperand::Local(1))),
+            }],
+            is_closure_body: false,
+            is_async_resume: false,
+            moved_locals: HashSet::new(),
+        };
+
+        let module = MirModule {
+            functions: vec![build_list, escaping_alloc],
+            externs: vec![],
+            type_layouts: layouts.clone(),
+        };
+        let summaries = analyze_module_summaries(&module);
+        assert!(
+            summaries["build_list"].returns_fresh,
+            "recursive talqor_obj_alloc_meta / null constructor must be returns_fresh"
+        );
+        assert!(
+            !summaries["escaping_alloc"].returns_fresh,
+            "escaped fresh allocation must not be returns_fresh"
+        );
+        let sccs = super::super::type_scc::compute_type_sccs(&layouts);
+        let abis = compute_module_call_abis(&module, &sccs);
+        assert_eq!(abis["build_list"].return_ownership, ReturnOwnership::Fresh);
+        assert_eq!(
+            abis["escaping_alloc"].return_ownership,
+            ReturnOwnership::Owned
+        );
+    }
+
+    #[test]
+    fn analyze_module_summaries_marks_recursive_dynamic_list_fill_and_list_set_fresh() {
+        let list_any_ty = TyKind::list_of(TyKind::Any);
+        let build_tree = MirFunction {
+            name: "build_tree_depth".into(),
+            sig: MirFuncSig {
+                params: vec![TyKind::Int64],
+                return_ty: list_any_ty.clone(),
+            },
+            locals: vec![
+                local(0, "depth", TyKind::Int64),
+                local(1, "is_base", TyKind::Bool),
+                local(2, "err_ret", list_any_ty.clone()),
+                local(3, "raw_arr", list_any_ty.clone()),
+                local(4, "arr", list_any_ty.clone()),
+                local(5, "child", list_any_ty.clone()),
+                local(6, "next_depth", TyKind::Int64),
+                local(7, "tmp", TyKind::Void),
+            ],
+            blocks: vec![
+                MirBlock {
+                    id: 0,
+                    stmts: vec![MirStmt::Assign(
+                        1,
+                        MirRValue::BinaryOp(
+                            crate::ast::BinaryOp::Lt,
+                            MirOperand::Local(0),
+                            MirOperand::ConstInt(0),
+                            TyKind::Bool,
+                        ),
+                    )],
+                    terminator: Some(MirTerminator::Branch {
+                        cond: MirOperand::Local(1),
+                        then_block: 1,
+                        else_block: 2,
+                    }),
+                },
+                // Cold error path returning unassigned zero-init non-parameter local `err_ret`.
+                MirBlock {
+                    id: 1,
+                    stmts: vec![MirStmt::Assign(
+                        7,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_negative_repeat_error".into(),
+                            args: vec![],
+                            arg_types: vec![],
+                            ret_ty: TyKind::Void,
+                        },
+                    )],
+                    terminator: Some(MirTerminator::Return(MirOperand::Local(2))),
+                },
+                // Recursive tree builder: `raw_arr = fill_dynamic(4, 0, 4); arr = Use(raw_arr)`
+                // populated in `b3` via `talqor_list_set(arr, 0, TAG_LIST, child)` and returned.
+                MirBlock {
+                    id: 2,
+                    stmts: vec![
+                        MirStmt::Assign(
+                            3,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_list_fill_dynamic".into(),
+                                args: vec![
+                                    MirOperand::ConstInt(TAG_NONE),
+                                    MirOperand::ConstInt(0),
+                                    MirOperand::ConstInt(4),
+                                ],
+                                arg_types: vec![TyKind::Int64; 3],
+                                ret_ty: TyKind::Int64,
+                            },
+                        ),
+                        MirStmt::Assign(4, MirRValue::Use(MirOperand::Local(3))),
+                    ],
+                    terminator: Some(MirTerminator::Goto(3)),
+                },
+                MirBlock {
+                    id: 3,
+                    stmts: vec![
+                        MirStmt::Assign(
+                            6,
+                            MirRValue::BinaryOp(
+                                crate::ast::BinaryOp::Sub,
+                                MirOperand::Local(0),
+                                MirOperand::ConstInt(1),
+                                TyKind::Int64,
+                            ),
+                        ),
+                        MirStmt::Assign(
+                            5,
+                            MirRValue::Call {
+                                func: "build_tree_depth".into(),
+                                args: vec![MirOperand::Local(6)],
+                                ret_ty: list_any_ty.clone(),
+                            },
+                        ),
+                        MirStmt::Assign(
+                            7,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_list_set".into(),
+                                args: vec![
+                                    MirOperand::Local(4),
+                                    MirOperand::ConstInt(0),
+                                    MirOperand::ConstInt(crate::runtime::TAG_LIST),
+                                    MirOperand::Local(5),
+                                ],
+                                arg_types: vec![
+                                    list_any_ty.clone(),
+                                    TyKind::Int64,
+                                    TyKind::Int64,
+                                    list_any_ty.clone(),
+                                ],
+                                ret_ty: TyKind::Void,
+                            },
+                        ),
+                    ],
+                    terminator: Some(MirTerminator::Return(MirOperand::Local(4))),
+                },
+            ],
+            is_closure_body: false,
+            is_async_resume: false,
+            moved_locals: HashSet::new(),
+        };
+
+        // Self-storing into `arr` (`talqor_list_set(arr, 0, TAG_LIST, arr)`) must NOT be fresh.
+        let self_store_list = MirFunction {
+            name: "self_store_list".into(),
+            sig: MirFuncSig {
+                params: vec![],
+                return_ty: list_any_ty.clone(),
+            },
+            locals: vec![
+                local(0, "raw_arr", list_any_ty.clone()),
+                local(1, "arr", list_any_ty.clone()),
+                local(2, "tmp", TyKind::Void),
+            ],
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![
+                    MirStmt::Assign(
+                        0,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_list_fill_dynamic".into(),
+                            args: vec![
+                                MirOperand::ConstInt(TAG_NONE),
+                                MirOperand::ConstInt(0),
+                                MirOperand::ConstInt(4),
+                            ],
+                            arg_types: vec![TyKind::Int64; 3],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ),
+                    MirStmt::Assign(1, MirRValue::Use(MirOperand::Local(0))),
+                    MirStmt::Assign(
+                        2,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_list_set".into(),
+                            args: vec![
+                                MirOperand::Local(1),
+                                MirOperand::ConstInt(0),
+                                MirOperand::ConstInt(crate::runtime::TAG_LIST),
+                                MirOperand::Local(1),
+                            ],
+                            arg_types: vec![
+                                list_any_ty.clone(),
+                                TyKind::Int64,
+                                TyKind::Int64,
+                                list_any_ty,
+                            ],
+                            ret_ty: TyKind::Void,
+                        },
+                    ),
+                ],
+                terminator: Some(MirTerminator::Return(MirOperand::Local(1))),
+            }],
+            is_closure_body: false,
+            is_async_resume: false,
+            moved_locals: HashSet::new(),
+        };
+
+        let module = MirModule {
+            functions: vec![build_tree, self_store_list],
+            externs: vec![],
+            type_layouts: BTreeMap::new(),
+        };
+        let summaries = analyze_module_summaries(&module);
+        assert!(
+            summaries["build_tree_depth"].returns_fresh,
+            "recursive dynamic list_fill + copy + list_set + cold error return must be returns_fresh"
+        );
+        assert!(
+            !summaries["self_store_list"].returns_fresh,
+            "self-storing list_set(arr, 0, TAG_LIST, arr) must not be returns_fresh"
+        );
+        let sccs = super::super::type_scc::compute_type_sccs(&module.type_layouts);
+        let abis = compute_module_call_abis(&module, &sccs);
+        assert_eq!(
+            abis["build_tree_depth"].return_ownership,
+            ReturnOwnership::Fresh
+        );
+        assert_eq!(
+            abis["self_store_list"].return_ownership,
+            ReturnOwnership::Owned
+        );
     }
 }

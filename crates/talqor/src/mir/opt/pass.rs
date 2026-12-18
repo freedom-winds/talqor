@@ -80,6 +80,7 @@ pub struct OptimizeOptions {
     pub dump: MirDumpConfig,
     pub verify_module: bool,
     pub verify_after_each_pass: bool,
+    /// Deprecated no-op retained for CLI/API compatibility after removing legacy `ScalarSsaOptimizationPass`.
     pub enable_scalar_ssa: bool,
     pub enable_inlining: bool,
     pub enable_ip_specialization: bool,
@@ -180,7 +181,6 @@ impl Default for PassResult {
 #[derive(Debug)]
 pub struct PassContext {
     pub opt_level: OptLevel,
-    pub enable_scalar_ssa: bool,
     pub enable_inlining: bool,
     pub enable_ip_specialization: bool,
     pub enable_runtime_intrinsics: bool,
@@ -201,7 +201,6 @@ impl Clone for PassContext {
     fn clone(&self) -> Self {
         Self {
             opt_level: self.opt_level,
-            enable_scalar_ssa: self.enable_scalar_ssa,
             enable_inlining: self.enable_inlining,
             enable_ip_specialization: self.enable_ip_specialization,
             enable_runtime_intrinsics: self.enable_runtime_intrinsics,
@@ -224,7 +223,6 @@ impl PassContext {
     pub const fn new(opt_level: OptLevel) -> Self {
         Self {
             opt_level,
-            enable_scalar_ssa: true,
             enable_inlining: true,
             enable_ip_specialization: true,
             enable_runtime_intrinsics: true,
@@ -240,11 +238,6 @@ impl PassContext {
             call_abis: ModuleCallAbiMap::new(),
             sscc_compile_stats: SsccCompileStats::ZERO,
         }
-    }
-
-    pub const fn with_scalar_ssa(mut self, enable_scalar_ssa: bool) -> Self {
-        self.enable_scalar_ssa = enable_scalar_ssa;
-        self
     }
 
     pub const fn with_inlining(mut self, enable_inlining: bool) -> Self {

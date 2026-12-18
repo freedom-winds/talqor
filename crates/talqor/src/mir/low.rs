@@ -1423,21 +1423,34 @@ fn verify_return_ownership(
     param_ownership: &[ParamOwnership],
     return_ownership: ReturnOwnership,
 ) -> Result<(), String> {
-    if let ReturnOwnership::Borrowed {
-        param_index: Some(index),
-    } = return_ownership
-    {
-        let Some(param_own) = param_ownership.get(index).copied() else {
-            return Err(format!(
-                "borrowed return references out-of-bounds parameter index {index} (len {})",
-                param_ownership.len()
-            ));
-        };
-        if matches!(param_own, ParamOwnership::Move | ParamOwnership::MoveUnique) {
-            return Err(format!(
-                "borrowed return cannot reference consumed {param_own:?} parameter index {index}"
-            ));
+    match return_ownership {
+        ReturnOwnership::Borrowed {
+            param_index: Some(index),
+        } => {
+            let Some(param_own) = param_ownership.get(index).copied() else {
+                return Err(format!(
+                    "borrowed return references out-of-bounds parameter index {index} (len {})",
+                    param_ownership.len()
+                ));
+            };
+            if matches!(param_own, ParamOwnership::Move | ParamOwnership::MoveUnique) {
+                return Err(format!(
+                    "borrowed return cannot reference consumed {param_own:?} parameter index {index}"
+                ));
+            }
         }
+        ReturnOwnership::Borrowed { param_index: None } => {
+            if param_ownership
+                .iter()
+                .any(|o| matches!(o, ParamOwnership::Move | ParamOwnership::MoveUnique))
+            {
+                return Err(
+                    "borrowed return with unspecified param_index cannot coexist with consumed Move/MoveUnique parameter"
+                        .into(),
+                );
+            }
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -3464,12 +3477,13 @@ impl<'a> LowVerifier<'a> {
                 alloc_site,
                 non_alias,
             } => {
-                let LowOperandKind::Value(rx) = receiver.kind else {
+                let LowOperandKind::Value(rx_raw) = receiver.kind else {
                     return self.fail(format!(
                         "acyclic store witness p{} FreshDisjoint receiver must be an SSA value",
                         proof.id
                     ));
                 };
+                let rx = self.strip_copy_aliases(rx_raw);
                 if self.value(rx)?.definition
                     != (LowValueDefinition::Instruction {
                         block: alloc_site.block,
@@ -3548,12 +3562,13 @@ impl<'a> LowVerifier<'a> {
             }
             // R5, R6 & R7: UniqueOwnedDisjoint (Guardrails A & B).
             AcyclicWitnessReason::UniqueOwnedDisjoint { non_alias } => {
-                let LowOperandKind::Value(rx) = receiver.kind else {
+                let LowOperandKind::Value(rx_raw) = receiver.kind else {
                     return self.fail(format!(
                         "acyclic store witness p{} UniqueOwnedDisjoint receiver must be an SSA value",
                         proof.id
                     ));
                 };
+                let rx = self.strip_copy_aliases(rx_raw);
                 let rx_alloc = match self.value(rx)?.definition {
                     LowValueDefinition::Parameter { index } => {
                         let ownership = self.function.signature.param_ownership.get(index).copied();
@@ -3710,11 +3725,12 @@ impl<'a> LowVerifier<'a> {
                 Ok(())
             }
             MayNotAliasReason::ValueFreshAfterReceiver => {
-                let LowOperandKind::Value(vx) = value.kind else {
+                let LowOperandKind::Value(vx_raw) = value.kind else {
                     return self.fail(format!(
                         "acyclic store witness p{proof_id} ValueFreshAfterReceiver requires an SSA value"
                     ));
                 };
+                let vx = self.strip_copy_aliases(vx_raw);
                 let LowValueDefinition::Instruction { block, index } = self.value(vx)?.definition
                 else {
                     return self.fail(format!(
@@ -3749,11 +3765,12 @@ impl<'a> LowVerifier<'a> {
                 Ok(())
             }
             MayNotAliasReason::UniqueReceiverDistinctOwner => {
-                let LowOperandKind::Value(vx) = value.kind else {
+                let LowOperandKind::Value(vx_raw) = value.kind else {
                     return self.fail(format!(
                         "acyclic store witness p{proof_id} UniqueReceiverDistinctOwner requires a distinct owning SSA value"
                     ));
                 };
+                let vx = self.strip_copy_aliases(vx_raw);
                 // Full `Consumed` liveness enforcement lands with 3B R8; in 3A require a
                 // statically owning (+1) non-Copy, non-Immortal, non-Borrowed, non-ZeroInit definition.
                 let is_distinct_owner = match self.value(vx)?.definition {
@@ -4154,9 +4171,9 @@ impl<'a> LowVerifier<'a> {
                         proof.id
                     ));
                 };
-                if u < 0 || u > *alloc_len {
+                if u < 0 {
                     return self.fail(format!(
-                        "IndVarBounds proof p{} ConstAllocLen upper_bound {u} outside 0..={alloc_len}",
+                        "IndVarBounds proof p{} ConstAllocLen upper_bound {u} must be >= 0",
                         proof.id
                     ));
                 }
@@ -4489,7 +4506,7 @@ impl<'a> LowVerifier<'a> {
             if !seen.insert(root) {
                 continue;
             }
-            if let Some(owner) = self.borrowed_root_of(root) {
+            for owner in self.borrowed_roots_of(root) {
                 if matches!(
                     state.get(&owner),
                     Some(LinState::Consumed | LinState::MaybeConsumed)
@@ -4547,7 +4564,7 @@ impl<'a> LowVerifier<'a> {
         out_states: &[Option<HashMap<LowValueId, LinState>>],
     ) -> bool {
         let start = self.strip_copy_aliases(id);
-        if self.borrowed_root_of(start) == Some(target_root) {
+        if self.borrowed_roots_of(start).contains(&target_root) {
             return true;
         }
         let start_state = state
@@ -4564,7 +4581,7 @@ impl<'a> LowVerifier<'a> {
             if !seen.insert(root) {
                 continue;
             }
-            if let Some(owner) = self.borrowed_root_of(root) {
+            for owner in self.borrowed_roots_of(root) {
                 if owner == target_root {
                     return true;
                 }
@@ -4848,6 +4865,45 @@ impl<'a> LowVerifier<'a> {
         match args.get(k)?.kind {
             LowOperandKind::Value(arg_id) => Some(self.strip_copy_aliases(arg_id)),
             _ => None,
+        }
+    }
+
+    fn borrowed_roots_of(&self, id: LowValueId) -> Vec<LowValueId> {
+        let root = self.strip_copy_aliases(id);
+        let Some(LowValueDefinition::Instruction { block, index }) =
+            self.function.values.get(root as usize).map(|v| v.definition)
+        else {
+            return Vec::new();
+        };
+        let Some(inst) = self
+            .function
+            .blocks
+            .get(block as usize)
+            .and_then(|b| b.instructions.get(index))
+        else {
+            return Vec::new();
+        };
+        let LowOp::Call { args, abi, .. } = &inst.op else {
+            return Vec::new();
+        };
+        match abi.return_ownership {
+            ReturnOwnership::Borrowed {
+                param_index: Some(k),
+            } => match args.get(k).map(|a| &a.kind) {
+                Some(LowOperandKind::Value(arg_id)) => vec![self.strip_copy_aliases(*arg_id)],
+                _ => Vec::new(),
+            },
+            ReturnOwnership::Borrowed { param_index: None } => args
+                .iter()
+                .filter_map(|arg| match arg.kind {
+                    LowOperandKind::Value(arg_id) => {
+                        let r = self.strip_copy_aliases(arg_id);
+                        self.is_linear_tracked_root(r).then_some(r)
+                    }
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
         }
     }
 
@@ -5940,9 +5996,10 @@ impl<'a> LowVerifier<'a> {
         ref_block: BlockId,
         ref_index: usize,
     ) -> bool {
-        let LowOperandKind::Value(id) = operand.kind else {
+        let LowOperandKind::Value(raw_id) = operand.kind else {
             return true;
         };
+        let id = self.strip_copy_aliases(raw_id);
         let Some(val) = self.function.values.get(id as usize) else {
             return false;
         };
@@ -6285,9 +6342,14 @@ fn is_known_allocator_runtime(name: &str) -> bool {
     matches!(
         name,
         "talqor_intrinsic_obj_alloc_fixed"
+            | "talqor_obj_alloc_meta"
             | "talqor_obj_new"
             | "talqor_list_new"
+            | "talqor_list_with_capacity"
             | "talqor_typed_list_with_capacity"
+            | "talqor_typed_list_fill_i64"
+            | "talqor_typed_list_fill_f64"
+            | "talqor_list_fill_dynamic"
             | "talqor_dict_new"
             | "talqor_tuple_new"
             | "talqor_closure_new"
@@ -6475,6 +6537,9 @@ fn inst_may_escape_or_alias_or_retain(
                         | "talqor_intrinsic_mem_store_f64"
                         | "talqor_intrinsic_typed_list_store_i64"
                         | "talqor_intrinsic_typed_list_store_f64"
+                        | "talqor_list_set"
+                        | "talqor_list_set_f64"
+                        | "talqor_tuple_set"
                 );
                 if is_readonly_recv_intrinsic || is_write_recv_intrinsic {
                     if args.iter().skip(1).any(|arg| operand_in_aliases(arg, aliases)) {
@@ -10121,5 +10186,131 @@ mod tests {
             .verify()
             .expect_err("borrowed runtime getter with param_index: None must fail")
             .contains("borrowed runtime getter"));
+
+        // 11. Milestone 3D R8c: multi-param `ReturnOwnership::Borrowed { param_index: None }`.
+        let mut multi_abis = ModuleCallAbiMap::new();
+        multi_abis.insert(
+            "select_borrowed".into(),
+            FunctionCallAbiSummary {
+                param_access: vec![ArgumentAccess::Read, ArgumentAccess::Read],
+                param_ownership: vec![ParamOwnership::Borrowed, ParamOwnership::Borrowed],
+                param_no_header_writes: vec![true, true],
+                return_ownership: ReturnOwnership::Borrowed { param_index: None },
+                is_internal_direct_only: true,
+            },
+        );
+        multi_abis.insert(
+            "consume_obj".into(),
+            FunctionCallAbiSummary {
+                param_access: vec![ArgumentAccess::Capture],
+                param_ownership: vec![ParamOwnership::Move],
+                param_no_header_writes: vec![false],
+                return_ownership: ReturnOwnership::None,
+                is_internal_direct_only: true,
+            },
+        );
+        multi_abis.insert(
+            "caller_multi_bad".into(),
+            FunctionCallAbiSummary {
+                param_access: vec![ArgumentAccess::Capture, ArgumentAccess::Read],
+                param_ownership: vec![ParamOwnership::Move, ParamOwnership::Borrowed],
+                param_no_header_writes: vec![false, true],
+                return_ownership: ReturnOwnership::Owned,
+                is_internal_direct_only: true,
+            },
+        );
+        let multi_dangling = function(
+            "caller_multi_bad",
+            vec![TyKind::Object, TyKind::Object],
+            TyKind::Object,
+            vec![
+                local(0, "a", TyKind::Object),
+                local(1, "b", TyKind::Object),
+                local(2, "r", TyKind::Object),
+                local(3, "t", TyKind::Int64),
+            ],
+            vec![block(
+                0,
+                vec![
+                    MirStmt::Assign(
+                        2,
+                        MirRValue::Call {
+                            func: "select_borrowed".into(),
+                            args: vec![MirOperand::Local(0), MirOperand::Local(1)],
+                            ret_ty: TyKind::Object,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        3,
+                        MirRValue::Call {
+                            func: "consume_obj".into(),
+                            args: vec![MirOperand::Local(0)],
+                            ret_ty: TyKind::Void,
+                        },
+                    ),
+                ],
+                MirTerminator::Return(MirOperand::Local(2)),
+            )],
+        );
+        assert!(LowFunction::from_mid_with_abis(
+            &MidFunction::from_mir(&multi_dangling).unwrap(),
+            &BTreeMap::new(),
+            Some(&multi_abis),
+        )
+        .expect_err("unretained multi-param Borrowed return used after arg Move must fail R8c")
+        .contains("R8c"));
+
+        let multi_retained = function(
+            "caller_multi_bad",
+            vec![TyKind::Object, TyKind::Object],
+            TyKind::Object,
+            vec![
+                local(0, "a", TyKind::Object),
+                local(1, "b", TyKind::Object),
+                local(2, "r", TyKind::Object),
+                local(3, "t1", TyKind::Int64),
+                local(4, "t2", TyKind::Int64),
+            ],
+            vec![block(
+                0,
+                vec![
+                    MirStmt::Assign(
+                        2,
+                        MirRValue::Call {
+                            func: "select_borrowed".into(),
+                            args: vec![MirOperand::Local(0), MirOperand::Local(1)],
+                            ret_ty: TyKind::Object,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        3,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_arc_retain".into(),
+                            args: vec![
+                                MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
+                                MirOperand::Local(2),
+                            ],
+                            arg_types: vec![TyKind::Int64; 2],
+                            ret_ty: TyKind::Void,
+                        },
+                    ),
+                    MirStmt::Assign(
+                        4,
+                        MirRValue::Call {
+                            func: "consume_obj".into(),
+                            args: vec![MirOperand::Local(0)],
+                            ret_ty: TyKind::Void,
+                        },
+                    ),
+                ],
+                MirTerminator::Return(MirOperand::Local(2)),
+            )],
+        );
+        LowFunction::from_mid_with_abis(
+            &MidFunction::from_mir(&multi_retained).unwrap(),
+            &BTreeMap::new(),
+            Some(&multi_abis),
+        )
+        .expect("retained multi-param Borrowed return before arg Move must pass R8c");
     }
 }

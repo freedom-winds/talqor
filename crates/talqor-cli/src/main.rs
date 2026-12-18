@@ -159,7 +159,7 @@ Options for build:
   --no-sscc-elision         Ablation: disable compile-time SSCC witness elision (emit all dynamic witnesses)
   --sscc-compress-scc       Opt-in SSCC mode: retain one representative per surviving cyclic SCC in S_old
   --sscc-diag-cycles        Opt-in SSCC mode: emit witness-site diagnostics when cycles are collected
-  --no-scalar-ssa           Disable the O2 scalar SSA-style loop optimization track
+  --no-scalar-ssa           Deprecated no-op (legacy scalar SSA pass removed; use --no-mid-opt)
   --no-inlining             Disable O2 helper inlining
   --no-ip-specialization    Disable O2 constant-argument specialization
   --no-runtime-intrinsics   Disable v1.4 MIR runtime intrinsic recognition
@@ -642,6 +642,7 @@ fn apply_compile_flag(arg: &str, options: &mut talqor::CompilationOptions) -> bo
             true
         }
         "--no-scalar-ssa" => {
+            // Deprecated no-op: legacy ScalarSsaOptimizationPass was removed in Milestone 3D.
             options.optimize.enable_scalar_ssa = false;
             true
         }

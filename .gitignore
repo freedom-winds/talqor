@@ -14,6 +14,10 @@ dist/
 *.profraw
 *.profdata
 
+# Benchmark temporary build & fuzz repro artifacts
+bench/scale/build/
+bench/scale/results/fuzz_failures/
+
 # Python cache & virtual environments
 .venv/
 __pycache__/
