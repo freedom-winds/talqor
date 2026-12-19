@@ -332,6 +332,39 @@ pub struct LiveSccClassification {
     pub clear_compressed: Vec<(i64, usize)>,
 }
 
+/// Per-invocation scan-work and temporary heap-container telemetry for `classify_live_sccs`.
+/// Only collected when `stats` is `Some(...)` (i.e. `--runtime-counters-json` enabled).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GcScanStats {
+    pub nodes_visited: u64,
+    pub edges_visited: u64,
+    pub temp_allocations: u64,
+    pub temp_bytes: u64,
+}
+
+#[inline(always)]
+fn record_vec_cap<T>(v: &Vec<T>, stats: &mut GcScanStats) {
+    let cap = v.capacity();
+    if cap > 0 {
+        stats.temp_allocations = stats.temp_allocations.saturating_add(1);
+        stats.temp_bytes = stats
+            .temp_bytes
+            .saturating_add((cap.saturating_mul(std::mem::size_of::<T>())) as u64);
+    }
+}
+
+#[inline(always)]
+fn record_map_cap<K, V, S>(m: &HashMap<K, V, S>, stats: &mut GcScanStats) {
+    let cap = m.capacity();
+    if cap > 0 {
+        let slot_bytes = std::mem::size_of::<K>() + std::mem::size_of::<V>() + 1;
+        stats.temp_allocations = stats.temp_allocations.saturating_add(1);
+        stats.temp_bytes = stats
+            .temp_bytes
+            .saturating_add((cap.saturating_mul(slot_bytes)) as u64);
+    }
+}
+
 /// Run iterative (non-recursive, heap-stack) Tarjan SCC on the induced subgraph `G[live_set]`
 /// and classify surviving witnesses per ADR 0014 §3.3 Guardrail C.
 ///
@@ -353,9 +386,35 @@ pub fn classify_live_sccs<FEdge, FOld>(
     drained_witnesses: &[(i64, usize)],
     live_set: &SsccKeySet,
     is_already_in_old: FOld,
+    for_each_edge: FEdge,
+    compress_scc: bool,
+    is_major: bool,
+) -> LiveSccClassification
+where
+    FEdge: FnMut((i64, usize), &mut dyn FnMut((i64, usize))),
+    FOld: Fn((i64, usize)) -> bool,
+{
+    classify_live_sccs_with_stats(
+        drained_witnesses,
+        live_set,
+        is_already_in_old,
+        for_each_edge,
+        compress_scc,
+        is_major,
+        None,
+    )
+}
+
+/// Instrumented variant of `classify_live_sccs` used when `--runtime-counters-json` is enabled.
+/// Passing `stats = None` executes zero telemetry updates.
+pub fn classify_live_sccs_with_stats<FEdge, FOld>(
+    drained_witnesses: &[(i64, usize)],
+    live_set: &SsccKeySet,
+    is_already_in_old: FOld,
     mut for_each_edge: FEdge,
     compress_scc: bool,
     is_major: bool,
+    mut stats: Option<&mut GcScanStats>,
 ) -> LiveSccClassification
 where
     FEdge: FnMut((i64, usize), &mut dyn FnMut((i64, usize))),
@@ -387,11 +446,16 @@ where
     // Build compact induced adjacency list over `live_set`.
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut has_self_loop = vec![false; n];
+    let mut build_edges: u64 = 0;
     for u in 0..n {
         let node = id_to_node[u];
         let neighbors = &mut adj[u];
         let self_loop = &mut has_self_loop[u];
+        let track_edges = stats.is_some();
         for_each_edge(node, &mut |target| {
+            if track_edges {
+                build_edges = build_edges.saturating_add(1);
+            }
             if let Some(&v) = node_to_id.get(&target) {
                 if v == u {
                     *self_loop = true;
@@ -399,6 +463,10 @@ where
                 neighbors.push(v);
             }
         });
+    }
+    if let Some(st) = stats.as_deref_mut() {
+        st.nodes_visited = st.nodes_visited.saturating_add(n as u64);
+        st.edges_visited = st.edges_visited.saturating_add(build_edges);
     }
 
     // Iterative Tarjan SCC (explicit heap call stack; safe for N >= 10^6 chains).
@@ -415,9 +483,16 @@ where
     let mut existing_old: Vec<(i64, usize)> = Vec::new();
     let mut drained_in_scc: Vec<(i64, usize)> = Vec::new();
 
+    let mut dfs_nodes: u64 = 0;
+    let mut dfs_edges: u64 = 0;
+    let track_dfs = stats.is_some();
+
     for start in 0..n {
         if index[start] != UNVISITED {
             continue;
+        }
+        if track_dfs {
+            dfs_nodes = dfs_nodes.saturating_add(1);
         }
         index[start] = next_index;
         lowlink[start] = next_index;
@@ -428,9 +503,15 @@ where
 
         while let Some(&(u, edge_idx)) = call_stack.last() {
             if edge_idx < adj[u].len() {
+                if track_dfs {
+                    dfs_edges = dfs_edges.saturating_add(1);
+                }
                 let v = adj[u][edge_idx];
                 call_stack.last_mut().expect("call stack non-empty").1 = edge_idx + 1;
                 if index[v] == UNVISITED {
+                    if track_dfs {
+                        dfs_nodes = dfs_nodes.saturating_add(1);
+                    }
                     index[v] = next_index;
                     lowlink[v] = next_index;
                     next_index += 1;
@@ -519,6 +600,33 @@ where
                 }
             }
         }
+    }
+
+    if let Some(st) = stats.as_deref_mut() {
+        st.nodes_visited = st.nodes_visited.saturating_add(dfs_nodes);
+        st.edges_visited = st.edges_visited.saturating_add(dfs_edges);
+        record_vec_cap(&id_to_node, st);
+        record_map_cap(&node_to_id, st);
+        record_vec_cap(&is_drained, st);
+        record_vec_cap(&adj, st);
+        for neighbors in &adj {
+            record_vec_cap(neighbors, st);
+        }
+        record_vec_cap(&has_self_loop, st);
+        record_vec_cap(&index, st);
+        record_vec_cap(&lowlink, st);
+        record_vec_cap(&on_stack, st);
+        record_vec_cap(&tarjan_stack, st);
+        record_vec_cap(&call_stack, st);
+        record_vec_cap(&scc_members, st);
+        record_vec_cap(&existing_old, st);
+        record_vec_cap(&drained_in_scc, st);
+        record_vec_cap(&result.acyclic_discard, st);
+        record_vec_cap(&result.compressed_discard, st);
+        record_vec_cap(&result.promote_to_old, st);
+        record_vec_cap(&result.remove_from_old, st);
+        record_vec_cap(&result.mark_compressed, st);
+        record_vec_cap(&result.clear_compressed, st);
     }
 
     result

@@ -61,6 +61,19 @@ TRACKED_KEYS = (
     "sscc_barriers_eliminated_fresh",
     "sscc_barriers_eliminated_unique",
     "sscc_barriers_eliminated_leaf",
+    "total_nodes_visited",
+    "total_edges_visited",
+    "repeated_node_visits",
+    "max_scan_nodes",
+    "witness_checks",
+    "witness_insertions",
+    "witness_retained",
+    "gc_temp_allocations",
+    "gc_temp_bytes",
+    "trial_time_ns",
+    "rescue_time_ns",
+    "tarjan_time_ns",
+    "cascade_free_time_ns",
 )
 
 
