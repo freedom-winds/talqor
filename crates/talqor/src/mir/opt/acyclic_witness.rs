@@ -6,14 +6,17 @@
 //! strictly enforcing Guardrails A & B (never eliding `Borrowed` receivers, self-stores `x.f = x`,
 //! `Copy`-aliased operands, `weak`-downgraded values, or open/dynamic `Any` / `list[any]` loops).
 //!
-//! When `emit_proofs` is `true`, emitted `LowProofKind::AcyclicStoreWitness` entries are attached
-//! and machine-checked via `LowFunction::attach_verified_proofs`. When `emit_proofs` is `false`
-//! (`--no-sscc-elision`), every strong mutable store site is counted as `emitted` with zero proofs
-//! attached.
+//! When `mode` is `SsccElisionMode::Full`, all 4 rules run and emitted
+//! `LowProofKind::AcyclicStoreWitness` entries are machine-checked via
+//! `LowFunction::attach_verified_proofs`. Under `SsccElisionMode::TypeSccOnly`
+//! (`--sscc-elision=type-scc`), only rule 2 (`DiffScc`) runs. Under
+//! `SsccElisionMode::Off` (`--no-sscc-elision` / `--sscc-elision=none`), every
+//! strong mutable store site is counted as `emitted` with zero proofs attached.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 use crate::hir::TyKind;
+use crate::mir::low::low_prepare::SsccElisionMode;
 use crate::mir::low::{
     AcyclicWitnessReason, ArgumentAccess, LowCallee, LowFunction, LowInstruction, LowOp,
     LowOperand, LowOperandKind, LowPointerKind, LowProof, LowProofDefinition, LowProofId,
@@ -31,14 +34,14 @@ use crate::runtime::{
 use super::type_scc::TypeSccGraph;
 
 /// Analyzes every mutable strong heap store site in `low`, optionally attaches verified
-/// `AcyclicStoreWitness` proofs (when `emit_proofs == true`), and returns per-function
+/// `AcyclicStoreWitness` proofs according to `mode`, and returns per-function
 /// `SsccCompileStats`.
 pub fn analyze_and_attach_witnesses(
     low: &mut LowFunction,
     _mid: &MidFunction,
     sccs: &TypeSccGraph,
     call_abis: Option<&ModuleCallAbiMap>,
-    emit_proofs: bool,
+    mode: SsccElisionMode,
 ) -> Result<SsccCompileStats, String> {
     let mut stats = SsccCompileStats::ZERO;
     if low.blocks.is_empty() {
@@ -47,6 +50,7 @@ pub fn analyze_and_attach_witnesses(
 
     let (predecessors, dominators) = compute_low_cfg_and_dom(low);
     let mut proofs: Vec<LowProof> = Vec::new();
+    let emit_proofs = mode.is_enabled();
 
     for block in &low.blocks {
         for (inst_idx, instruction) in block.instructions.iter().enumerate() {
@@ -85,6 +89,7 @@ pub fn analyze_and_attach_witnesses(
                 block.id,
                 inst_idx,
                 &site,
+                mode,
             );
 
             match classified {
@@ -400,9 +405,14 @@ fn classify_witness(
     site_block: BlockId,
     site_index: usize,
     site: &StoreSiteInfo,
+    mode: SsccElisionMode,
 ) -> Option<(AcyclicWitnessReason, LowOperand)> {
+    let type_scc_only = mode == SsccElisionMode::TypeSccOnly;
     match &site.value {
         StoreValue::TagCommit(tag_op) => {
+            if type_scc_only {
+                return None;
+            }
             let is_const_leaf = matches!(
                 tag_op.kind,
                 LowOperandKind::ConstInt(tag)
@@ -452,7 +462,8 @@ fn classify_witness(
                     }
                     None => true,
                 };
-            if tag_allows_leaf
+            if !type_scc_only
+                && tag_allows_leaf
                 && (is_leaf_operand(low, sccs, value)
                     || (*const_leaf_tag_overrides_any && is_const_leaf_tag))
             {
@@ -495,6 +506,11 @@ fn classify_witness(
                         value.clone(),
                     ));
                 }
+            }
+
+            // Under `--sscc-elision=type-scc` (Config G), stop after rule 2 (`DiffScc`).
+            if type_scc_only {
+                return None;
             }
 
             // Fill-result receivers are defined at `site` itself; keep conservative for
@@ -1805,8 +1821,14 @@ mod tests {
 
         let mid = MidFunction::from_mir(&func).expect("mid");
         let mut low = LowFunction::from_mid_with_abis(&mid, &layouts, None).expect("low");
-        let stats = analyze_and_attach_witnesses(&mut low, &mid, &sccs, None, true)
-            .expect("witnesses must pass LowVerifier");
+        let stats = analyze_and_attach_witnesses(
+            &mut low,
+            &mid,
+            &sccs,
+            None,
+            SsccElisionMode::Full,
+        )
+        .expect("witnesses must pass LowVerifier");
 
         assert_eq!(stats.eliminated_leaf, 2);
         assert_eq!(stats.eliminated_diffscc, 1);
@@ -1815,10 +1837,41 @@ mod tests {
         assert_eq!(stats.emitted, 5);
         assert_eq!(stats.total(), 11);
 
-        // With emit_proofs = false (`--no-sscc-elision`), all 11 count as emitted with 0 proofs.
+        // With `SsccElisionMode::TypeSccOnly` (`--sscc-elision=type-scc`), only DiffScc fires.
+        let mut low_scc = LowFunction::from_mid_with_abis(&mid, &layouts, None).expect("low_scc");
+        let stats_scc = analyze_and_attach_witnesses(
+            &mut low_scc,
+            &mid,
+            &sccs,
+            None,
+            SsccElisionMode::TypeSccOnly,
+        )
+        .expect("type-scc-only witnesses must pass LowVerifier");
+        assert_eq!(stats_scc.eliminated_leaf, 0, "{stats_scc:?}");
+        assert_eq!(stats_scc.eliminated_diffscc, 1, "{stats_scc:?}");
+        assert_eq!(stats_scc.eliminated_fresh, 0, "{stats_scc:?}");
+        assert_eq!(stats_scc.eliminated_unique, 0, "{stats_scc:?}");
+        assert_eq!(stats_scc.emitted, 10, "{stats_scc:?}");
+        assert_eq!(stats_scc.total(), 11);
+        assert_eq!(low_scc.proofs.len(), 1);
+        assert!(matches!(
+            low_scc.proofs[0].kind,
+            LowProofKind::AcyclicStoreWitness {
+                reason: AcyclicWitnessReason::DiffScc { .. },
+                ..
+            }
+        ));
+
+        // With `SsccElisionMode::Off` (`--no-sscc-elision`), all 11 count as emitted with 0 proofs.
         let mut low_off = LowFunction::from_mid_with_abis(&mid, &layouts, None).expect("low_off");
-        let stats_off = analyze_and_attach_witnesses(&mut low_off, &mid, &sccs, None, false)
-            .expect("stats_off");
+        let stats_off = analyze_and_attach_witnesses(
+            &mut low_off,
+            &mid,
+            &sccs,
+            None,
+            SsccElisionMode::Off,
+        )
+        .expect("stats_off");
         assert_eq!(stats_off.emitted, 11);
         assert_eq!(stats_off.total(), 11);
         assert!(low_off.proofs.is_empty());
@@ -1961,8 +2014,14 @@ mod tests {
 
         let mid = MidFunction::from_mir(&func).expect("mid");
         let mut low = LowFunction::from_mid_with_abis(&mid, &layouts, None).expect("low");
-        let stats = analyze_and_attach_witnesses(&mut low, &mid, &sccs, None, true)
-            .expect("any-store witnesses must pass LowVerifier");
+        let stats = analyze_and_attach_witnesses(
+            &mut low,
+            &mid,
+            &sccs,
+            None,
+            SsccElisionMode::Full,
+        )
+        .expect("any-store witnesses must pass LowVerifier");
 
         assert_eq!(stats.eliminated_leaf, 3);
         assert_eq!(stats.eliminated_diffscc, 0);
@@ -2111,9 +2170,14 @@ mod tests {
         let mut low_fresh =
             LowFunction::from_mid_with_abis(&mid_fresh, &layouts, Some(&abis_fresh))
                 .expect("low_fresh");
-        let stats_fresh =
-            analyze_and_attach_witnesses(&mut low_fresh, &mid_fresh, &sccs, Some(&abis_fresh), true)
-                .expect("fresh-callee obj_alloc_meta witnesses must pass LowVerifier");
+        let stats_fresh = analyze_and_attach_witnesses(
+            &mut low_fresh,
+            &mid_fresh,
+            &sccs,
+            Some(&abis_fresh),
+            SsccElisionMode::Full,
+        )
+        .expect("fresh-callee obj_alloc_meta witnesses must pass LowVerifier");
         assert_eq!(stats_fresh.emitted, 0, "{stats_fresh:?}");
         assert_eq!(stats_fresh.eliminated_leaf, 2, "{stats_fresh:?}");
         assert_eq!(stats_fresh.eliminated_diffscc, 0, "{stats_fresh:?}");
@@ -2123,9 +2187,14 @@ mod tests {
         // 2. Callee returns `ReturnOwnership::Owned` -> `UniqueReceiverDistinctOwner`, 0 barriers emitted.
         let mut low_owned =
             LowFunction::from_mid_with_abis(&mid_fresh, &layouts, None).expect("low_owned");
-        let stats_owned =
-            analyze_and_attach_witnesses(&mut low_owned, &mid_fresh, &sccs, None, true)
-                .expect("owned-callee obj_alloc_meta witnesses must pass LowVerifier");
+        let stats_owned = analyze_and_attach_witnesses(
+            &mut low_owned,
+            &mid_fresh,
+            &sccs,
+            None,
+            SsccElisionMode::Full,
+        )
+        .expect("owned-callee obj_alloc_meta witnesses must pass LowVerifier");
         assert_eq!(stats_owned.emitted, 0, "{stats_owned:?}");
         assert_eq!(stats_owned.eliminated_leaf, 2, "{stats_owned:?}");
         assert_eq!(stats_owned.eliminated_diffscc, 0, "{stats_owned:?}");
@@ -2137,9 +2206,14 @@ mod tests {
         let mid_self = MidFunction::from_mir(&func_self).expect("mid_self");
         let mut low_self =
             LowFunction::from_mid_with_abis(&mid_self, &layouts, None).expect("low_self");
-        let stats_self =
-            analyze_and_attach_witnesses(&mut low_self, &mid_self, &sccs, None, true)
-                .expect("self-store witness pass must verify");
+        let stats_self = analyze_and_attach_witnesses(
+            &mut low_self,
+            &mid_self,
+            &sccs,
+            None,
+            SsccElisionMode::Full,
+        )
+        .expect("self-store witness pass must verify");
         assert_eq!(stats_self.emitted, 1, "{stats_self:?}");
         assert_eq!(stats_self.eliminated_fresh, 2, "{stats_self:?}");
     }
@@ -2282,9 +2356,14 @@ mod tests {
         );
         let mut low_fresh =
             LowFunction::from_mid_with_abis(&mid, &layouts, Some(&abis_fresh)).expect("low_fresh");
-        let stats_fresh =
-            analyze_and_attach_witnesses(&mut low_fresh, &mid, &sccs, Some(&abis_fresh), true)
-                .expect("fresh dynamic list_set loop must pass LowVerifier");
+        let stats_fresh = analyze_and_attach_witnesses(
+            &mut low_fresh,
+            &mid,
+            &sccs,
+            Some(&abis_fresh),
+            SsccElisionMode::Full,
+        )
+        .expect("fresh dynamic list_set loop must pass LowVerifier");
         assert_eq!(stats_fresh.emitted, 0, "{stats_fresh:?}");
         assert_eq!(stats_fresh.eliminated_leaf, 1, "{stats_fresh:?}");
         assert_eq!(stats_fresh.eliminated_diffscc, 0, "{stats_fresh:?}");
@@ -2307,9 +2386,14 @@ mod tests {
         // 2. Owned callee (without Fresh ABI) -> `UniqueOwnedDisjoint { UniqueReceiverDistinctOwner }`, 0 barriers emitted.
         let mut low_owned =
             LowFunction::from_mid_with_abis(&mid, &layouts, None).expect("low_owned");
-        let stats_owned =
-            analyze_and_attach_witnesses(&mut low_owned, &mid, &sccs, None, true)
-                .expect("owned dynamic list_set loop must pass LowVerifier");
+        let stats_owned = analyze_and_attach_witnesses(
+            &mut low_owned,
+            &mid,
+            &sccs,
+            None,
+            SsccElisionMode::Full,
+        )
+        .expect("owned dynamic list_set loop must pass LowVerifier");
         assert_eq!(stats_owned.emitted, 0, "{stats_owned:?}");
         assert_eq!(stats_owned.eliminated_leaf, 1, "{stats_owned:?}");
         assert_eq!(stats_owned.eliminated_unique, 1, "{stats_owned:?}");
@@ -2333,9 +2417,14 @@ mod tests {
         let mid_self = MidFunction::from_mir(&func_self).expect("mid_self");
         let mut low_self =
             LowFunction::from_mid_with_abis(&mid_self, &layouts, None).expect("low_self");
-        let stats_self =
-            analyze_and_attach_witnesses(&mut low_self, &mid_self, &sccs, None, true)
-                .expect("self-store dynamic list_set pass must verify");
+        let stats_self = analyze_and_attach_witnesses(
+            &mut low_self,
+            &mid_self,
+            &sccs,
+            None,
+            SsccElisionMode::Full,
+        )
+        .expect("self-store dynamic list_set pass must verify");
         assert_eq!(stats_self.emitted, 1, "{stats_self:?}");
         assert_eq!(stats_self.eliminated_leaf, 1, "{stats_self:?}");
         assert_eq!(stats_self.eliminated_unique, 0, "{stats_self:?}");

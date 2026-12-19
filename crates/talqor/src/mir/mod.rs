@@ -12680,7 +12680,43 @@ impl MirBuilder {
 
         let cmp_blk = if matches!(boxed_ty, TyKind::Any | TyKind::Object) {
             self.current_block = check_tid_or_cmp_blk;
-            let tid = self.emit_mem_load_i64(boxed_op.clone(), 8, 0);
+            let raw_tid_slot = self.emit_mem_load_i64(boxed_op.clone(), 8, 0);
+            // `TalqorObjectHeader` packs `type_id: u32` at +8 and `gc_buf_slot: u32` at +12.
+            let tid = self.new_temp(TyKind::Int64);
+            #[cfg(target_endian = "little")]
+            {
+                self.emit(MirStmt::Assign(
+                    tid,
+                    MirRValue::BinaryOp(
+                        BinaryOp::BitAnd,
+                        MirOperand::Local(raw_tid_slot),
+                        MirOperand::ConstInt(0xFFFF_FFFF),
+                        TyKind::Int64,
+                    ),
+                ));
+            }
+            #[cfg(target_endian = "big")]
+            {
+                let shifted = self.new_temp(TyKind::Int64);
+                self.emit(MirStmt::Assign(
+                    shifted,
+                    MirRValue::BinaryOp(
+                        BinaryOp::Shr,
+                        MirOperand::Local(raw_tid_slot),
+                        MirOperand::ConstInt(32),
+                        TyKind::Int64,
+                    ),
+                ));
+                self.emit(MirStmt::Assign(
+                    tid,
+                    MirRValue::BinaryOp(
+                        BinaryOp::BitAnd,
+                        MirOperand::Local(shifted),
+                        MirOperand::ConstInt(0xFFFF_FFFF),
+                        TyKind::Int64,
+                    ),
+                ));
+            }
             let tid_match = self.new_temp(TyKind::Bool);
             self.emit(MirStmt::Assign(
                 tid_match,

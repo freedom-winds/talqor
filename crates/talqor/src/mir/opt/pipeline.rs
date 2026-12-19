@@ -237,7 +237,7 @@ pub fn optimize_module(
         .with_string_builder(options.enable_string_builder)
         .with_mid_opt(options.enable_mid_opt)
         .with_ownership_opt(options.enable_ownership_opt)
-        .with_sscc_elision(options.enable_sscc_elision);
+        .with_sscc_elision_mode(options.effective_sscc_elision_mode());
     let pipeline = build_pipeline(options.opt_level);
     let mut pass_reports = Vec::with_capacity(pipeline.len());
     let mut total_time = Duration::ZERO;
@@ -402,7 +402,7 @@ fn verify_persistent_ir(module: &MirModule, ctx: &mut PassContext) -> Result<(),
     let call_abis = ctx.call_abis().clone();
     let call_abis_opt = (!call_abis.is_empty()).then_some(&call_abis);
     let options = crate::mir::low::LowPrepareOptions {
-        emit_sscc_proofs: ctx.enable_sscc_elision,
+        sscc_elision_mode: ctx.effective_sscc_elision_mode(),
         collect_all_witness_sites: false,
         attach_bce_proofs: false,
     };

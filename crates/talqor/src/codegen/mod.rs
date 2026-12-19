@@ -62,6 +62,17 @@ pub struct CodegenModuleMetadata<'a> {
     pub call_abis: Option<&'a crate::mir::low::ModuleCallAbiMap>,
     pub sscc_compile_stats: crate::mir::low::SsccCompileStats,
     pub enable_sscc_elision: bool,
+    pub sscc_elision_mode: crate::SsccElisionMode,
+}
+
+impl CodegenModuleMetadata<'_> {
+    pub const fn effective_sscc_elision_mode(self) -> crate::SsccElisionMode {
+        if self.enable_sscc_elision {
+            self.sscc_elision_mode
+        } else {
+            crate::SsccElisionMode::Off
+        }
+    }
 }
 
 impl Default for CodegenModuleMetadata<'_> {
@@ -70,6 +81,7 @@ impl Default for CodegenModuleMetadata<'_> {
             call_abis: None,
             sscc_compile_stats: crate::mir::low::SsccCompileStats::ZERO,
             enable_sscc_elision: true,
+            sscc_elision_mode: crate::SsccElisionMode::Full,
         }
     }
 }
@@ -121,7 +133,7 @@ impl<M: Module> CraneliftCompiler<M> {
             metadata.call_abis,
             None,
             crate::mir::low::LowPrepareOptions {
-                emit_sscc_proofs: metadata.enable_sscc_elision,
+                sscc_elision_mode: metadata.effective_sscc_elision_mode(),
                 collect_all_witness_sites: false,
                 attach_bce_proofs: true,
             },
@@ -545,6 +557,7 @@ impl<M: Module> CraneliftCompiler<M> {
             // --- Milestone 3A/3C runtime configuration, counters & SSCC hooks (ADR 0014) ---
             ("talqor_rt_configure", &[I64, I64, I64], None),
             ("talqor_rt_configure_sscc", &[I64, I64], None),
+            ("talqor_rt_configure_sscc_ext", &[I64, I64], None),
             ("talqor_rt_apply_env_overrides", &[], None),
             ("talqor_runtime_counters_enable", &[I64], None),
             ("talqor_runtime_counters_reset", &[], None),
@@ -1493,6 +1506,10 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
     jit_builder.symbol(
         "talqor_rt_configure_sscc",
         runtime::talqor_rt_configure_sscc as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_rt_configure_sscc_ext",
+        runtime::talqor_rt_configure_sscc_ext as *const u8,
     );
     jit_builder.symbol(
         "talqor_rt_apply_env_overrides",
@@ -7372,6 +7389,7 @@ class CycleNode {
             call_abis: None,
             sscc_compile_stats: stats,
             enable_sscc_elision: true,
+            sscc_elision_mode: crate::SsccElisionMode::Full,
         };
 
         let mut jit = JitCompiler::new_with_config(crate::CodegenRuntimeConfig {

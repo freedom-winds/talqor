@@ -1,7 +1,8 @@
 param(
     [string]$OutputDirectory = "target/runtime-lto",
     [string]$Target = "",
-    [string]$BuildDirectory = ""
+    [string]$BuildDirectory = "",
+    [string]$Features = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -36,7 +37,11 @@ try {
     try {
         # An explicit --target keeps linker-plugin flags away from host build
         # scripts, which must remain ordinary native executables.
-        cargo build --locked -p talqor-rt --release --target $Target
+        $cargoArgs = @('build', '--locked', '-p', 'talqor-rt', '--release', '--target', $Target)
+        if (-not [string]::IsNullOrWhiteSpace($Features)) {
+            $cargoArgs += @('--features', $Features)
+        }
+        & cargo @cargoArgs
         if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
     }
     finally {
@@ -77,7 +82,7 @@ try {
         rustc_llvm_version = $rustcLlvm
         cargo_version = ((cargo -V) -join '').Trim()
         rustflags = @('-Clinker-plugin-lto', '-Cembed-bitcode=yes', '-Copt-level=2')
-        cargo_command = "cargo build --locked -p talqor-rt --release --target $Target"
+        cargo_command = $(if ([string]::IsNullOrWhiteSpace($Features)) { "cargo build --locked -p talqor-rt --release --target $Target" } else { "cargo build --locked -p talqor-rt --release --target $Target --features $Features" })
         cargo_lock_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $repoRoot 'Cargo.lock')).Hash.ToLowerInvariant()
     }
     $manifestJson = $manifest | ConvertTo-Json -Depth 4

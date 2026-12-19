@@ -12,6 +12,7 @@ pub mod runtime;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub use mir::low::low_prepare::SsccElisionMode;
 pub use mir::opt::{
     FunctionStats, MirDumpConfig, MirStatsMode, ModuleDiagnostics, OptLevel, OptimizationReport,
     OptimizeOptions, PassReport,
@@ -181,6 +182,37 @@ impl AllocatorMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GcAdjMode {
+    Legacy,
+    #[default]
+    Csr,
+}
+
+impl GcAdjMode {
+    pub const fn as_cli_value(self) -> &'static str {
+        match self {
+            Self::Legacy => "legacy",
+            Self::Csr => "csr",
+        }
+    }
+
+    pub fn from_cli_value(value: &str) -> Option<Self> {
+        match value {
+            "legacy" => Some(Self::Legacy),
+            "csr" => Some(Self::Csr),
+            _ => None,
+        }
+    }
+
+    pub const fn as_abi_i64(self) -> i64 {
+        match self {
+            Self::Legacy => runtime::GC_ADJ_LEGACY,
+            Self::Csr => runtime::GC_ADJ_CSR,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RuntimeConfigOptions {
     pub cycle_collector: CycleCollectorMode,
@@ -189,6 +221,8 @@ pub struct RuntimeConfigOptions {
     pub inline_list_release: bool,
     pub sscc_compress_scc: bool,
     pub sscc_diag_cycles: bool,
+    pub sscc_compress_fvs: bool,
+    pub gc_adj_mode: GcAdjMode,
 }
 
 impl Default for RuntimeConfigOptions {
@@ -200,6 +234,8 @@ impl Default for RuntimeConfigOptions {
             inline_list_release: true,
             sscc_compress_scc: false,
             sscc_diag_cycles: false,
+            sscc_compress_fvs: false,
+            gc_adj_mode: GcAdjMode::Csr,
         }
     }
 }
@@ -227,6 +263,18 @@ impl RuntimeConfigOptions {
         } else {
             0
         }
+    }
+
+    pub const fn sscc_compress_fvs_abi_i64(self) -> i64 {
+        if self.sscc_compress_fvs {
+            1
+        } else {
+            0
+        }
+    }
+
+    pub const fn gc_adj_mode_abi_i64(self) -> i64 {
+        self.gc_adj_mode.as_abi_i64()
     }
 }
 
@@ -645,6 +693,10 @@ impl Drop for RuntimeConfigResetGuard {
             defaults.sscc_compress_scc_abi_i64(),
             defaults.sscc_diag_cycles_abi_i64(),
         );
+        runtime::talqor_rt_configure_sscc_ext(
+            defaults.sscc_compress_fvs_abi_i64(),
+            defaults.gc_adj_mode_abi_i64(),
+        );
         runtime::talqor_sscc_register_witness_sites(0, 0);
     }
 }
@@ -661,7 +713,7 @@ fn run_source_with_path_and_context(
     let runtime_counters = options.runtime_counters;
     let runtime_cfg = options.runtime;
     let codegen_cfg = options.codegen_runtime_config();
-    let enable_sscc_elision = options.optimize.enable_sscc_elision;
+    let sscc_elision_mode = options.optimize.effective_sscc_elision_mode();
     let (mir_module, report) = lower_source_to_mir(source, file_path, module_context, options)?;
     if print_timings {
         report.print_timings();
@@ -671,7 +723,8 @@ fn run_source_with_path_and_context(
     let codegen_metadata = codegen::CodegenModuleMetadata {
         call_abis: Some(&report.optimization.call_abis),
         sscc_compile_stats: report.optimization.sscc_compile_stats,
-        enable_sscc_elision,
+        enable_sscc_elision: sscc_elision_mode.is_enabled(),
+        sscc_elision_mode,
     };
     let mut jit = codegen::JitCompiler::new_with_config(codegen_cfg)?;
     let _rt_guard = RuntimeConfigResetGuard;
@@ -684,6 +737,11 @@ fn run_source_with_path_and_context(
         runtime_cfg.sscc_compress_scc_abi_i64(),
         runtime_cfg.sscc_diag_cycles_abi_i64(),
     );
+    runtime::talqor_rt_configure_sscc_ext(
+        runtime_cfg.sscc_compress_fvs_abi_i64(),
+        runtime_cfg.gc_adj_mode_abi_i64(),
+    );
+    runtime::sscc_ext_apply_env_overrides();
     runtime::oracle_configure_log_from_env();
     let collect_runtime_counters = matches!(runtime_counters, RuntimeCountersOutput::Json);
     if collect_runtime_counters {
@@ -758,7 +816,7 @@ pub fn compile_to_object_with_module_context_and_options(
     let print_timings = options.print_timings;
     let mir_stats = options.mir_stats;
     let codegen_cfg = options.codegen_runtime_config();
-    let enable_sscc_elision = options.optimize.enable_sscc_elision;
+    let sscc_elision_mode = options.optimize.effective_sscc_elision_mode();
     let (mir_module, report) = lower_source_to_mir(source, file_path, module_context, options)?;
     if print_timings {
         report.print_timings();
@@ -768,7 +826,8 @@ pub fn compile_to_object_with_module_context_and_options(
     let codegen_metadata = codegen::CodegenModuleMetadata {
         call_abis: Some(&report.optimization.call_abis),
         sscc_compile_stats: report.optimization.sscc_compile_stats,
-        enable_sscc_elision,
+        enable_sscc_elision: sscc_elision_mode.is_enabled(),
+        sscc_elision_mode,
     };
     let aot = codegen::AotCompiler::new_with_config(codegen_cfg)?;
     aot.compile_to_object_with_metadata(&mir_module, output, codegen_metadata)?;
@@ -840,7 +899,7 @@ pub fn compile_to_object_llvm_with_module_context_and_options(
     let mir_stats = options.mir_stats;
     let llvm_options = options.llvm.clone();
     let codegen_cfg = options.codegen_runtime_config();
-    let enable_sscc_elision = options.optimize.enable_sscc_elision;
+    let sscc_elision_mode = options.optimize.effective_sscc_elision_mode();
     let (mir_module, report) = lower_source_to_mir(source, file_path, module_context, options)?;
     if print_timings {
         report.print_timings();
@@ -850,7 +909,8 @@ pub fn compile_to_object_llvm_with_module_context_and_options(
     let codegen_metadata = codegen::CodegenModuleMetadata {
         call_abis: Some(&report.optimization.call_abis),
         sscc_compile_stats: report.optimization.sscc_compile_stats,
-        enable_sscc_elision,
+        enable_sscc_elision: sscc_elision_mode.is_enabled(),
+        sscc_elision_mode,
     };
     codegen::LlvmCompiler::compile_to_object_with_metadata(
         &mir_module,
@@ -1261,4 +1321,79 @@ fn function_stats_json(stats: &FunctionStats) -> serde_json::Value {
         "runtime_calls_by_callee": stats.runtime_calls_by_callee,
         "runtime_calls_by_effect": stats.runtime_calls_by_effect,
     })
+}
+
+#[cfg(test)]
+mod phase40e_tests {
+    use super::*;
+
+    #[test]
+    fn phase40e_buffered_boxed_cyclic_struct_eq_masks_gc_buf_slot() {
+        let src = r#"
+struct Wrap {
+    v: any = 0
+    fn _init(v: any) {
+        self.v = v
+    }
+}
+
+struct Other {
+    v: any = 0
+    fn _init(v: any) {
+        self.v = v
+    }
+}
+
+fn check_opt_eq(opt_s: Wrap?, a: any, oa: any) -> bool {
+    let eq_ok = (opt_s == a)
+    let neq_bad = (opt_s != a)
+    let diff_eq = (opt_s == oa)
+    return eq_ok && !neq_bad && !diff_eq
+}
+
+fn check_buffered_eq() -> bool {
+    let s = Wrap(42)
+    let a: any = s
+    let b: any = a
+    let before_eq = (s == a)
+    let before_rev = (a == s)
+    // Dropping `b` decrements the boxed cyclic struct's RC 2 -> 1, buffering
+    // it in PURPLE_ROOTS (`gc_buf_slot != 0` at header offset +12) under BR.
+    b = none
+    let after_eq = (s == a)
+    let after_neq = (s != a)
+    let after_rev_eq = (a == s)
+    let after_rev_neq = (a != s)
+
+    let o = Other(42)
+    let oa: any = o
+    let ob: any = oa
+    ob = none
+    let diff_type_eq = (s == oa)
+    let diff_type_rev = (oa == s)
+    let opt_ok = check_opt_eq(s, a, oa)
+    return before_eq && before_rev && after_eq && !after_neq
+        && after_rev_eq && !after_rev_neq && !diff_type_eq && !diff_type_rev && opt_ok
+}
+
+if !check_buffered_eq() {
+    raise "buffered boxed cyclic struct equality mismatch"
+}
+"#;
+        for collector in [
+            CycleCollectorMode::BrAdaptive,
+            CycleCollectorMode::BrFixed,
+            CycleCollectorMode::Sscc,
+        ] {
+            let mut opts = CompilationOptions::run_defaults();
+            opts.optimize.opt_level = OptLevel::O2;
+            opts.runtime.cycle_collector = collector;
+            run_source_with_options(src, opts).unwrap_or_else(|e| {
+                panic!(
+                    "buffered boxed cyclic struct eq failed under {:?}: {e}",
+                    collector
+                )
+            });
+        }
+    }
 }

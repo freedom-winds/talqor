@@ -6,6 +6,7 @@ edition.workspace = true
 [features]
 default = []
 python = ["talqor/python"]
+legacy-gc-buffer = ["talqor/legacy-gc-buffer"]
 
 [lib]
 crate-type = ["staticlib"]

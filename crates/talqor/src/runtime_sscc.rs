@@ -69,6 +69,13 @@ pub const GC_FLAG_BUFFERED: u8 = 1 << 0;
 pub const GC_FLAG_IN_OLD: u8 = 1 << 1;
 pub const GC_FLAG_IN_COMPRESSED_SCC: u8 = 1 << 2;
 
+/// Intrusive `u32 gc_buf_slot` encoding shared symmetrically by `PurpleBuffer`, `S_NEW`, and `S_OLD`.
+/// - `0`: unbuffered;
+/// - bits `0..30` (`& GC_BUF_SLOT_INDEX_MASK`): 1-based index (`idx + 1`) into `GcNodeBuffer::nodes`;
+/// - bit `31` (`GC_BUF_SLOT_OLD_BIT`): `1` iff resident in `S_OLD`, `0` iff in `S_NEW` or `PURPLE_ROOTS`.
+pub const GC_BUF_SLOT_OLD_BIT: u32 = 1 << 31;
+pub const GC_BUF_SLOT_INDEX_MASK: u32 = !GC_BUF_SLOT_OLD_BIT;
+
 #[inline(always)]
 pub const fn sscc_minor_threshold(live_cycle_capable: usize) -> usize {
     let half = live_cycle_capable / 2;
@@ -96,16 +103,76 @@ pub const fn sscc_major_threshold(s_old_len: usize, live_cycle_capable: usize) -
 }
 
 // ---------------------------------------------------------------------------
-// O(1)-removable generational witness sets (`S_NEW` and `S_OLD`)
+// Symmetric O(1)-removable GC node buffers (`PURPLE_ROOTS`, `S_NEW`, `S_OLD`)
 // ---------------------------------------------------------------------------
 
+/// Backing slot-index strategy for [`GcNodeBuffer`]:
+/// - Default runtime (`IntrusiveHeaderSlots` ZST in `runtime.rs`): stores `(idx + 1) | old_bit`
+///   directly inside each heap node's `gc_buf_slot: u32` (0 extra header bytes, 0 hash ops).
+/// - Legacy ablation (`--features legacy-gc-buffer`) & fake-pointer unit tests (`MapSlotStore`):
+///   side `SsccKeyMap<usize>` index table.
+pub trait GcSlotStore: Default {
+    /// Look up the 0-based index of `key` in this buffer (`None` if absent or in the other generation).
+    ///
+    /// # Safety
+    /// For intrusive implementations, `key` must refer to a valid live heap allocation of type `key.0`.
+    unsafe fn get_index(&self, key: (i64, usize), is_old: bool) -> Option<usize>;
+
+    /// Record 0-based `idx` for `key` in this buffer.
+    ///
+    /// # Safety
+    /// Same pointer-validity precondition as [`Self::get_index`].
+    unsafe fn set_index(&mut self, key: (i64, usize), is_old: bool, idx: usize);
+
+    /// Remove `key` from this buffer's index and return its former 0-based index if present.
+    ///
+    /// # Safety
+    /// Same pointer-validity precondition as [`Self::get_index`].
+    unsafe fn clear_index(&mut self, key: (i64, usize), is_old: bool) -> Option<usize>;
+
+    /// Clear all index entries corresponding to `drained` (called by `drain_all` and `clear`).
+    ///
+    /// # Safety
+    /// Every element in `drained` must refer to a valid live heap allocation (or `MapSlotStore` ignores ptrs).
+    unsafe fn clear_all(&mut self, drained: &[(i64, usize)], is_old: bool);
+}
+
 #[derive(Default)]
-pub struct WitnessSet {
-    nodes: Vec<(i64, usize)>,
+pub struct MapSlotStore {
     indices: SsccKeyMap<usize>,
 }
 
-impl WitnessSet {
+impl GcSlotStore for MapSlotStore {
+    #[inline(always)]
+    unsafe fn get_index(&self, key: (i64, usize), _is_old: bool) -> Option<usize> {
+        self.indices.get(&key).copied()
+    }
+
+    #[inline(always)]
+    unsafe fn set_index(&mut self, key: (i64, usize), _is_old: bool, idx: usize) {
+        self.indices.insert(key, idx);
+    }
+
+    #[inline(always)]
+    unsafe fn clear_index(&mut self, key: (i64, usize), _is_old: bool) -> Option<usize> {
+        self.indices.remove(&key)
+    }
+
+    #[inline(always)]
+    unsafe fn clear_all(&mut self, _drained: &[(i64, usize)], _is_old: bool) {
+        self.indices.clear();
+    }
+}
+
+/// Symmetric flat `Vec` + pluggable `O(1)` slot store shared identically by
+/// `PURPLE_ROOTS` (`br-fixed` / `br-adaptive`), `S_NEW`, and `S_OLD` (`sscc`).
+#[derive(Default)]
+pub struct GcNodeBuffer<S: GcSlotStore = MapSlotStore, const IS_OLD: bool = false> {
+    nodes: Vec<(i64, usize)>,
+    slots: S,
+}
+
+impl<S: GcSlotStore, const IS_OLD: bool> GcNodeBuffer<S, IS_OLD> {
     #[inline]
     pub fn new() -> Self {
         Self::default()
@@ -123,16 +190,16 @@ impl WitnessSet {
 
     #[inline]
     pub fn contains(&self, key: (i64, usize)) -> bool {
-        self.indices.contains_key(&key)
+        unsafe { self.slots.get_index(key, IS_OLD).is_some() }
     }
 
     /// Insert `key` if absent. Returns `(new_len, newly_inserted)`.
     #[inline]
     pub fn insert(&mut self, key: (i64, usize)) -> (usize, bool) {
-        if !self.indices.contains_key(&key) {
+        if unsafe { self.slots.get_index(key, IS_OLD).is_none() } {
             let idx = self.nodes.len();
             self.nodes.push(key);
-            self.indices.insert(key, idx);
+            unsafe { self.slots.set_index(key, IS_OLD, idx) };
             (self.nodes.len(), true)
         } else {
             (self.nodes.len(), false)
@@ -142,12 +209,12 @@ impl WitnessSet {
     /// Remove `key` in `O(1)` via swap-remove. Returns `(new_len, removed)`.
     #[inline]
     pub fn remove(&mut self, key: (i64, usize)) -> (usize, bool) {
-        if let Some(idx) = self.indices.remove(&key) {
+        if let Some(idx) = unsafe { self.slots.clear_index(key, IS_OLD) } {
             let last_idx = self.nodes.len() - 1;
             if idx != last_idx {
                 let moved = self.nodes[last_idx];
                 self.nodes.swap_remove(idx);
-                self.indices.insert(moved, idx);
+                unsafe { self.slots.set_index(moved, IS_OLD, idx) };
             } else {
                 self.nodes.pop();
             }
@@ -159,13 +226,14 @@ impl WitnessSet {
 
     #[inline]
     pub fn drain_all(&mut self) -> Vec<(i64, usize)> {
-        self.indices.clear();
-        std::mem::take(&mut self.nodes)
+        let drained = std::mem::take(&mut self.nodes);
+        unsafe { self.slots.clear_all(&drained, IS_OLD) };
+        drained
     }
 
     #[inline]
     pub fn clear(&mut self) {
-        self.indices.clear();
+        unsafe { self.slots.clear_all(&self.nodes, IS_OLD) };
         self.nodes.clear();
     }
 
@@ -175,10 +243,12 @@ impl WitnessSet {
     }
 }
 
+pub type WitnessSet<S = MapSlotStore, const IS_OLD: bool = false> = GcNodeBuffer<S, IS_OLD>;
+
 #[derive(Default)]
-pub struct GenerationalWitnessState {
-    pub s_new: WitnessSet,
-    pub s_old: WitnessSet,
+pub struct GenerationalWitnessState<S: GcSlotStore = MapSlotStore> {
+    pub s_new: GcNodeBuffer<S, false>,
+    pub s_old: GcNodeBuffer<S, true>,
     pub cycle_allocs_since_major: usize,
     pub s_old_peak: usize,
     /// Active nesting depth of embedded-`InlineStruct` mutating method calls (`#120` item 4).
@@ -187,7 +257,7 @@ pub struct GenerationalWitnessState {
     pub compress_suppress_depth: u32,
 }
 
-impl GenerationalWitnessState {
+impl<S: GcSlotStore> GenerationalWitnessState<S> {
     #[inline]
     pub fn new() -> Self {
         Self::default()
@@ -231,11 +301,14 @@ impl GenerationalWitnessState {
     #[inline]
     pub fn remove_any(&mut self, key: (i64, usize)) -> bool {
         let (_, removed_new) = self.s_new.remove(key);
+        if removed_new {
+            return true;
+        }
         let (old_len, removed_old) = self.s_old.remove(key);
         if removed_old && old_len == 0 {
             self.cycle_allocs_since_major = 0;
         }
-        removed_new || removed_old
+        removed_old
     }
 
     /// Drain `S_NEW` only for a minor collection (`S_OLD` stays intact with `IN_WITNESS = 1`).
@@ -633,6 +706,326 @@ where
 }
 
 // ---------------------------------------------------------------------------
+// Single-pass BFS-order Contiguous CSR Subgraph & Zero-Alloc-Per-Node Tarjan + DFS-FVS
+// ---------------------------------------------------------------------------
+
+pub const CSR_FLAG_LIVE: u8 = 1 << 0;
+pub const CSR_FLAG_DRAINED: u8 = 1 << 1;
+pub const CSR_FLAG_IN_OLD: u8 = 1 << 2;
+pub const CSR_FLAG_SELF_LOOP: u8 = 1 << 3;
+
+/// Compact contiguous Compressed Sparse Row (CSR) representation of the Phase 1
+/// visited cycle-capable subgraph, built in a single BFS pass and shared symmetrically
+/// across Phase 2 Rescue (`br-*` & `sscc`), Phase 2b Tarjan/DFS-FVS (`sscc`), and
+/// Phase 3 White unlinking (zero `Vec<Vec<usize>>` inner allocations, zero `live_set`/`white_set` maps).
+pub struct GcSubgraphCsr {
+    pub nodes: Vec<(i64, usize)>,
+    pub trial_rc: Vec<i64>,
+    pub node_to_id: SsccKeyMap<u32>,
+    /// Length `nodes.len() + 1`; edges of dense node `u` live in `edges[offsets[u]..offsets[u + 1]]`.
+    pub offsets: Vec<u32>,
+    pub edges: Vec<u32>,
+    /// Bitmask of `CSR_FLAG_*` per dense node.
+    pub flags: Vec<u8>,
+}
+
+impl GcSubgraphCsr {
+    #[inline]
+    pub fn with_capacity(node_cap: usize) -> Self {
+        Self {
+            nodes: Vec::with_capacity(node_cap),
+            trial_rc: Vec::with_capacity(node_cap),
+            node_to_id: SsccKeyMap::with_capacity_and_hasher(
+                node_cap,
+                BuildHasherDefault::default(),
+            ),
+            offsets: Vec::with_capacity(node_cap.saturating_add(1)),
+            edges: Vec::with_capacity(node_cap.saturating_mul(2)),
+            flags: Vec::with_capacity(node_cap),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    #[inline]
+    pub fn is_white_key(&self, key: (i64, usize)) -> bool {
+        self.node_to_id
+            .get(&key)
+            .is_some_and(|&id| (self.flags[id as usize] & CSR_FLAG_LIVE) == 0)
+    }
+
+    pub fn record_temp_stats(&self, stats: &mut GcScanStats) {
+        record_vec_cap(&self.nodes, stats);
+        record_vec_cap(&self.trial_rc, stats);
+        record_map_cap(&self.node_to_id, stats);
+        record_vec_cap(&self.offsets, stats);
+        record_vec_cap(&self.edges, stats);
+        record_vec_cap(&self.flags, stats);
+    }
+}
+
+/// Run iterative explicit-stack Tarjan SCC directly over the `CSR_FLAG_LIVE` subset of a
+/// pre-built [`GcSubgraphCsr`] (zero per-node `Vec<Vec<usize>>` allocations, zero extra
+/// `for_each_strong_cycle_edge` traversal, zero `node_to_id` rebuild).
+///
+/// Modes:
+/// - Base SSCC (`!compress_scc && !compress_fvs`): Guardrail C — retains every live-cycle witness.
+/// - Experimental `--sscc-compress-fvs` (`compress_fvs && is_major && !compress_scc`):
+///   3-color DFS back-edge FVS construction tracking active gray ancestors on `call_stack`
+///   (`in_active_stack`, strictly distinct from Tarjan's `on_stack`). For each non-trivial live
+///   SCC `K`, lets `F_K = { v ∈ K | ∃ back edge (u, v) with in_active_stack[v] == 1 }` (including
+///   self-loops `u -> u`) and replaces `W_K` with `F_K` iff `0 < |F_K| < |W_K|`, strictly
+///   preserving `G[V \ W']` is a DAG with zero overwrite guards (`IN_COMPRESSED_SCC` untouched).
+/// - Experimental `--sscc-compress-scc` (`compress_scc`): retains 1 representative per SCC with
+///   the 4-line fallback for split witnessless SCCs.
+pub fn classify_live_sccs_csr(
+    csr: &GcSubgraphCsr,
+    compress_scc: bool,
+    compress_fvs: bool,
+    is_major: bool,
+    mut stats: Option<&mut GcScanStats>,
+) -> LiveSccClassification {
+    let mut result = LiveSccClassification::default();
+    let n = csr.nodes.len();
+    if n == 0 {
+        return result;
+    }
+
+    const UNVISITED: u32 = u32::MAX;
+    debug_assert!(n < UNVISITED as usize);
+    let use_fvs = compress_fvs && is_major && !compress_scc;
+
+    let mut index = vec![UNVISITED; n];
+    let mut lowlink = vec![0u32; n];
+    let mut on_stack = vec![0u8; n];
+    let mut in_active_stack: Vec<u8> = if use_fvs { vec![0u8; n] } else { Vec::new() };
+    let mut is_fvs_target: Vec<u8> = if use_fvs { vec![0u8; n] } else { Vec::new() };
+    let mut tarjan_stack: Vec<u32> = Vec::with_capacity(n.min(1024));
+    let mut call_stack: Vec<(u32, u32)> = Vec::with_capacity(n.min(1024));
+    let mut next_index: u32 = 0;
+
+    let mut scc_members: Vec<u32> = Vec::new();
+    let mut existing_old: Vec<(i64, usize)> = Vec::new();
+    let mut drained_in_scc: Vec<(i64, usize)> = Vec::new();
+
+    let mut dfs_nodes: u64 = 0;
+    let mut dfs_edges: u64 = 0;
+    let track_dfs = stats.is_some();
+
+    for start in 0..n {
+        if (csr.flags[start] & CSR_FLAG_LIVE) == 0 || index[start] != UNVISITED {
+            continue;
+        }
+        if track_dfs {
+            dfs_nodes = dfs_nodes.saturating_add(1);
+        }
+        index[start] = next_index;
+        lowlink[start] = next_index;
+        next_index += 1;
+        tarjan_stack.push(start as u32);
+        on_stack[start] = 1;
+        if use_fvs {
+            in_active_stack[start] = 1;
+        }
+        call_stack.push((start as u32, csr.offsets[start]));
+
+        while let Some(&(u32_u, e_idx)) = call_stack.last() {
+            let u = u32_u as usize;
+            let e_end = csr.offsets[u + 1];
+            if e_idx < e_end {
+                if track_dfs {
+                    dfs_edges = dfs_edges.saturating_add(1);
+                }
+                let v = csr.edges[e_idx as usize] as usize;
+                call_stack.last_mut().expect("call stack non-empty").1 = e_idx + 1;
+                debug_assert!(
+                    (csr.flags[v] & CSR_FLAG_LIVE) != 0,
+                    "live_set must be closed under outgoing strong edges"
+                );
+                if index[v] == UNVISITED {
+                    if track_dfs {
+                        dfs_nodes = dfs_nodes.saturating_add(1);
+                    }
+                    index[v] = next_index;
+                    lowlink[v] = next_index;
+                    next_index += 1;
+                    tarjan_stack.push(v as u32);
+                    on_stack[v] = 1;
+                    if use_fvs {
+                        in_active_stack[v] = 1;
+                    }
+                    call_stack.push((v as u32, csr.offsets[v]));
+                } else {
+                    if use_fvs && in_active_stack[v] != 0 {
+                        is_fvs_target[v] = 1;
+                    }
+                    if on_stack[v] != 0 && index[v] < lowlink[u] {
+                        lowlink[u] = index[v];
+                    }
+                }
+            } else {
+                call_stack.pop();
+                if use_fvs {
+                    in_active_stack[u] = 0;
+                }
+                if let Some(&(parent, _)) = call_stack.last() {
+                    let p = parent as usize;
+                    if lowlink[u] < lowlink[p] {
+                        lowlink[p] = lowlink[u];
+                    }
+                }
+                if lowlink[u] == index[u] {
+                    scc_members.clear();
+                    loop {
+                        let w = tarjan_stack.pop().expect("tarjan stack non-empty");
+                        on_stack[w as usize] = 0;
+                        scc_members.push(w);
+                        if w as usize == u {
+                            break;
+                        }
+                    }
+
+                    let is_cyclic =
+                        scc_members.len() > 1 || (csr.flags[u] & CSR_FLAG_SELF_LOOP) != 0;
+                    if !is_cyclic {
+                        let node_u = csr.nodes[u];
+                        if (csr.flags[u] & CSR_FLAG_DRAINED) != 0 {
+                            result.acyclic_discard.push(node_u);
+                        }
+                        if compress_scc && is_major {
+                            result.clear_compressed.push(node_u);
+                        }
+                    } else if use_fvs {
+                        // Major-GC 3-color DFS-FVS (`--sscc-compress-fvs`):
+                        // Replace W_K = (drained ∩ K) ∪ (S_OLD ∩ K) with F_K iff 0 < |F_K| < |W_K|.
+                        let mut w_count: usize = 0;
+                        let mut f_count: usize = 0;
+                        for &m in &scc_members {
+                            let mi = m as usize;
+                            if (csr.flags[mi] & (CSR_FLAG_DRAINED | CSR_FLAG_IN_OLD)) != 0 {
+                                w_count += 1;
+                            }
+                            if is_fvs_target[mi] != 0 {
+                                f_count += 1;
+                            }
+                        }
+                        assert!(
+                            f_count > 0,
+                            "DFS-FVS invariant violated: cyclic SCC had 0 active-stack back edges"
+                        );
+                        if w_count > 0 && f_count < w_count {
+                            for &m in &scc_members {
+                                let mi = m as usize;
+                                let node_m = csr.nodes[mi];
+                                let was_old = (csr.flags[mi] & CSR_FLAG_IN_OLD) != 0;
+                                let was_drained = (csr.flags[mi] & CSR_FLAG_DRAINED) != 0;
+                                if is_fvs_target[mi] != 0 {
+                                    if !was_old {
+                                        result.promote_to_old.push(node_m);
+                                    }
+                                } else if was_old {
+                                    result.remove_from_old.push(node_m);
+                                } else if was_drained {
+                                    result.compressed_discard.push(node_m);
+                                }
+                            }
+                        } else {
+                            // Keep W_K unchanged (same as Base SSCC).
+                            for &m in &scc_members {
+                                let mi = m as usize;
+                                if (csr.flags[mi] & CSR_FLAG_DRAINED) != 0
+                                    && (csr.flags[mi] & CSR_FLAG_IN_OLD) == 0
+                                {
+                                    result.promote_to_old.push(csr.nodes[mi]);
+                                }
+                            }
+                        }
+                    } else if !compress_scc {
+                        // Base SSCC (Guardrail C): NEVER drop live-cycle witnesses.
+                        for &m in &scc_members {
+                            let mi = m as usize;
+                            if (csr.flags[mi] & CSR_FLAG_DRAINED) != 0
+                                && (csr.flags[mi] & CSR_FLAG_IN_OLD) == 0
+                            {
+                                result.promote_to_old.push(csr.nodes[mi]);
+                            }
+                        }
+                    } else {
+                        // Opt-in `--sscc-compress-scc`: keep strictly 1 representative in `S_OLD`.
+                        existing_old.clear();
+                        drained_in_scc.clear();
+                        for &m in &scc_members {
+                            let mi = m as usize;
+                            let node_m = csr.nodes[mi];
+                            if (csr.flags[mi] & CSR_FLAG_IN_OLD) != 0 {
+                                existing_old.push(node_m);
+                            } else if (csr.flags[mi] & CSR_FLAG_DRAINED) != 0 {
+                                drained_in_scc.push(node_m);
+                            }
+                        }
+                        if !existing_old.is_empty() {
+                            for &extra in &existing_old[1..] {
+                                result.remove_from_old.push(extra);
+                            }
+                            result
+                                .compressed_discard
+                                .extend(drained_in_scc.iter().copied());
+                            for &m in &scc_members {
+                                result.mark_compressed.push(csr.nodes[m as usize]);
+                            }
+                        } else if let Some(&rep) = drained_in_scc.first() {
+                            result.promote_to_old.push(rep);
+                            result
+                                .compressed_discard
+                                .extend(drained_in_scc[1..].iter().copied());
+                            for &m in &scc_members {
+                                result.mark_compressed.push(csr.nodes[m as usize]);
+                            }
+                        } else if let Some(&rep) = scc_members.first() {
+                            result.promote_to_old.push(csr.nodes[rep as usize]);
+                            for &m in &scc_members {
+                                result.mark_compressed.push(csr.nodes[m as usize]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(st) = stats.as_deref_mut() {
+        st.nodes_visited = st.nodes_visited.saturating_add(dfs_nodes);
+        st.edges_visited = st.edges_visited.saturating_add(dfs_edges);
+        record_vec_cap(&index, st);
+        record_vec_cap(&lowlink, st);
+        record_vec_cap(&on_stack, st);
+        record_vec_cap(&in_active_stack, st);
+        record_vec_cap(&is_fvs_target, st);
+        record_vec_cap(&tarjan_stack, st);
+        record_vec_cap(&call_stack, st);
+        record_vec_cap(&scc_members, st);
+        record_vec_cap(&existing_old, st);
+        record_vec_cap(&drained_in_scc, st);
+        record_vec_cap(&result.acyclic_discard, st);
+        record_vec_cap(&result.compressed_discard, st);
+        record_vec_cap(&result.promote_to_old, st);
+        record_vec_cap(&result.remove_from_old, st);
+        record_vec_cap(&result.mark_compressed, st);
+        record_vec_cap(&result.clear_compressed, st);
+    }
+
+    result
+}
+
+// ---------------------------------------------------------------------------
 // Diagnostic missing-`weak` witness registry (`--sscc-diag-cycles`)
 // ---------------------------------------------------------------------------
 
@@ -792,7 +1185,7 @@ mod tests {
 
     #[test]
     fn witness_set_o1_insert_dedup_remove_and_generational_disjointness() {
-        let mut state = GenerationalWitnessState::new();
+        let mut state: GenerationalWitnessState = GenerationalWitnessState::new();
         let a = (5, 0x1000);
         let b = (5, 0x2000);
         let c = (6, 0x3000);
@@ -840,7 +1233,7 @@ mod tests {
         assert_eq!(sscc_major_threshold(3_000, 1_000), 6_000);
         assert_eq!(sscc_major_threshold(1_000, 20_000), 10_000);
 
-        let mut state = GenerationalWitnessState::new();
+        let mut state: GenerationalWitnessState = GenerationalWitnessState::new();
         // Zero overhead when S_OLD is empty: never requests major scan.
         for _ in 0..10_000 {
             assert!(!state.note_cycle_alloc_needs_major(100));
@@ -1189,5 +1582,160 @@ mod tests {
             reg.register_c_sites(std::ptr::null(), 0);
         }
         assert!(reg.drain_white_cycle_diagnostics(&[(5, 0x4000)]).is_empty());
+    }
+
+    fn build_test_csr(
+        nodes: &[(i64, usize)],
+        drained: &[(i64, usize)],
+        old: &[(i64, usize)],
+        edges_list: &[(usize, usize)],
+    ) -> GcSubgraphCsr {
+        let mut csr = GcSubgraphCsr::with_capacity(nodes.len());
+        for (i, &n) in nodes.iter().enumerate() {
+            csr.nodes.push(n);
+            csr.trial_rc.push(1);
+            let mut f = CSR_FLAG_LIVE;
+            if drained.contains(&n) {
+                f |= CSR_FLAG_DRAINED;
+            }
+            if old.contains(&n) {
+                f |= CSR_FLAG_IN_OLD;
+            }
+            csr.flags.push(f);
+            csr.node_to_id.insert(n, i as u32);
+        }
+        for u in 0..nodes.len() {
+            csr.offsets.push(csr.edges.len() as u32);
+            for &(src, dst) in edges_list {
+                if src == u {
+                    if dst == u {
+                        csr.flags[u] |= CSR_FLAG_SELF_LOOP;
+                    }
+                    csr.edges.push(dst as u32);
+                }
+            }
+        }
+        csr.offsets.push(csr.edges.len() as u32);
+        csr
+    }
+
+    /// Returns `true` iff the subgraph of `(0..n, edges_list)` induced on `V \ witnesses` is a DAG.
+    fn is_dag_without(n: usize, edges_list: &[(usize, usize)], witnesses: &[usize]) -> bool {
+        let mut blocked = vec![false; n];
+        for &w in witnesses {
+            blocked[w] = true;
+        }
+        let mut indeg = vec![0usize; n];
+        let mut adj = vec![Vec::new(); n];
+        for &(u, v) in edges_list {
+            if !blocked[u] && !blocked[v] {
+                if u == v {
+                    return false;
+                }
+                adj[u].push(v);
+                indeg[v] += 1;
+            }
+        }
+        let mut q: Vec<usize> = (0..n).filter(|&u| !blocked[u] && indeg[u] == 0).collect();
+        let mut popped = 0usize;
+        let expected = (0..n).filter(|&u| !blocked[u]).count();
+        while let Some(u) = q.pop() {
+            popped += 1;
+            for &v in &adj[u] {
+                indeg[v] -= 1;
+                if indeg[v] == 0 {
+                    q.push(v);
+                }
+            }
+        }
+        popped == expected
+    }
+
+    #[test]
+    fn dfs_fvs_compresses_3cycle_figure8_4node_split_and_2node_selfloop_preserving_fvs_dag() {
+        // 1. 3-cycle: 0 -> 1 -> 2 -> 0, all 3 witnessed -> DFS-FVS compresses 3 -> 1, G[V\W'] is DAG.
+        let n3 = [(5, 0x10), (5, 0x20), (5, 0x30)];
+        let e3 = [(0, 1), (1, 2), (2, 0)];
+        let csr3 = build_test_csr(&n3, &n3, &[], &e3);
+        let cls3 = classify_live_sccs_csr(&csr3, false, true, true, None);
+        assert_eq!(cls3.promote_to_old.len(), 1, "3-cycle must compress 3 -> 1: {cls3:?}");
+        assert_eq!(cls3.compressed_discard.len(), 2, "{cls3:?}");
+        assert!(cls3.mark_compressed.is_empty(), "DFS-FVS never touches IN_COMPRESSED_SCC");
+        let w3: Vec<usize> = cls3
+            .promote_to_old
+            .iter()
+            .map(|k| n3.iter().position(|x| x == k).unwrap())
+            .collect();
+        assert!(is_dag_without(3, &e3, &w3));
+
+        // On Minor GC (`is_major = false`), `--sscc-compress-fvs` must behave like Base SSCC (keep all 3).
+        let cls3_minor = classify_live_sccs_csr(&csr3, false, true, false, None);
+        assert_eq!(cls3_minor.promote_to_old.len(), 3, "{cls3_minor:?}");
+        assert!(cls3_minor.compressed_discard.is_empty());
+
+        // 2. Figure-8: {0->1->0} <-> {2->3->2} bridged by 1->2, 3->0, all 4 witnessed -> compresses 4 -> 2,
+        //    and remains a DAG after deleting ANY subset of bridge edges (zero overwrite guards!).
+        let n4 = [(5, 0x100), (5, 0x108), (5, 0x110), (5, 0x118)];
+        let e_fig8 = [(0, 1), (1, 0), (1, 2), (2, 3), (3, 2), (3, 0)];
+        let csr_fig8 = build_test_csr(&n4, &n4, &[], &e_fig8);
+        let cls_fig8 = classify_live_sccs_csr(&csr_fig8, false, true, true, None);
+        assert!(
+            cls_fig8.promote_to_old.len() < 4 && cls_fig8.promote_to_old.len() >= 2,
+            "figure-8 must compress 4 -> 2 (tau_DFVS=2): {cls_fig8:?}"
+        );
+        let w_fig8: Vec<usize> = cls_fig8
+            .promote_to_old
+            .iter()
+            .map(|k| n4.iter().position(|x| x == k).unwrap())
+            .collect();
+        assert!(is_dag_without(4, &e_fig8, &w_fig8));
+        // Deleting any single edge or both bridges preserves DAG property (deletion monotonicity).
+        for del in 0..e_fig8.len() {
+            let sub: Vec<(usize, usize)> = e_fig8
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i != del)
+                .map(|(_, &e)| e)
+                .collect();
+            assert!(is_dag_without(4, &sub, &w_fig8));
+        }
+
+        // 3. 4-node asymmetric split: 0 -> 1 -> 2 <-> 3, 3 -> 0 (all 4 witnessed).
+        //    DFS-FVS must compress and ALWAYS preserve G[V\W'] DAG across all permutations.
+        let e_asym = [(0, 1), (1, 2), (2, 3), (3, 2), (3, 0)];
+        let csr_asym = build_test_csr(&n4, &n4, &[], &e_asym);
+        let cls_asym = classify_live_sccs_csr(&csr_asym, false, true, true, None);
+        assert!(cls_asym.promote_to_old.len() < 4, "{cls_asym:?}");
+        let w_asym: Vec<usize> = cls_asym
+            .promote_to_old
+            .iter()
+            .map(|k| n4.iter().position(|x| x == k).unwrap())
+            .collect();
+        assert!(is_dag_without(4, &e_asym, &w_asym));
+        // Delete D -> A (3 -> 0): {C, D} must still be broken!
+        let e_asym_split = [(0, 1), (1, 2), (2, 3), (3, 2)];
+        assert!(is_dag_without(4, &e_asym_split, &w_asym));
+
+        // 4. 2-node self-loop: 0 -> 1, 1 -> 0, 1 -> 1 (both permutations of node ordering!).
+        let n2 = [(5, 0x200), (5, 0x208)];
+        let e2_a = [(0, 1), (1, 0), (1, 1)];
+        let csr2_a = build_test_csr(&n2, &n2, &[], &e2_a);
+        let cls2_a = classify_live_sccs_csr(&csr2_a, false, true, true, None);
+        let w2_a: Vec<usize> = cls2_a
+            .promote_to_old
+            .iter()
+            .map(|k| n2.iter().position(|x| x == k).unwrap())
+            .collect();
+        assert!(w2_a.contains(&1), "self-loop node B must ALWAYS stay in F_K: {cls2_a:?}");
+        assert!(is_dag_without(2, &e2_a, &w2_a));
+        assert!(is_dag_without(2, &[(0, 1), (1, 1)], &w2_a));
+
+        // Reversed DFS start order (B=0, A=1): 0 -> 1, 0 -> 0, 1 -> 0 -> compresses 2 -> 1 ({B})!
+        let e2_b = [(0, 1), (0, 0), (1, 0)];
+        let csr2_b = build_test_csr(&n2, &n2, &[], &e2_b);
+        let cls2_b = classify_live_sccs_csr(&csr2_b, false, true, true, None);
+        assert_eq!(cls2_b.promote_to_old, vec![n2[0]], "starting at B compresses 2 -> 1: {cls2_b:?}");
+        assert!(is_dag_without(2, &e2_b, &[0]));
+        assert!(is_dag_without(2, &[(1, 0), (0, 0)], &[0]));
     }
 }

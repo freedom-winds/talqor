@@ -16,6 +16,9 @@ llvm = ["dep:inkwell", "dep:llvm-sys"]
 # pyo3 auto-detects the Python install via `python3` in PATH or the
 # PYO3_PYTHON env var.
 python = ["dep:pyo3"]
+# Ablation Config A/C toggle: use legacy FastKeyMap/SsccKeyMap side-index in
+# PurpleBuffer & WitnessSet instead of the symmetric intrusive `u32 gc_buf_slot`.
+legacy-gc-buffer = []
 
 [dependencies]
 cranelift-codegen = "0.130.0"

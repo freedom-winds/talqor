@@ -1,3 +1,4 @@
+use crate::mir::low::low_prepare::SsccElisionMode;
 use crate::mir::low::{ModuleCallAbiMap, SsccCompileStats};
 use crate::mir::{BlockId, LocalId, MirModule};
 
@@ -92,6 +93,7 @@ pub struct OptimizeOptions {
     pub enable_mid_opt: bool,
     pub enable_ownership_opt: bool,
     pub enable_sscc_elision: bool,
+    pub sscc_elision_mode: SsccElisionMode,
 }
 
 impl OptimizeOptions {
@@ -113,6 +115,7 @@ impl OptimizeOptions {
             enable_mid_opt: true,
             enable_ownership_opt: true,
             enable_sscc_elision: true,
+            sscc_elision_mode: SsccElisionMode::Full,
         }
     }
 
@@ -133,7 +136,26 @@ impl OptimizeOptions {
 
     pub const fn with_sscc_elision(mut self, enable_sscc_elision: bool) -> Self {
         self.enable_sscc_elision = enable_sscc_elision;
+        self.sscc_elision_mode = if enable_sscc_elision {
+            SsccElisionMode::Full
+        } else {
+            SsccElisionMode::Off
+        };
         self
+    }
+
+    pub const fn with_sscc_elision_mode(mut self, mode: SsccElisionMode) -> Self {
+        self.sscc_elision_mode = mode;
+        self.enable_sscc_elision = mode.is_enabled();
+        self
+    }
+
+    pub const fn effective_sscc_elision_mode(self) -> SsccElisionMode {
+        if self.enable_sscc_elision {
+            self.sscc_elision_mode
+        } else {
+            SsccElisionMode::Off
+        }
     }
 }
 
@@ -191,6 +213,7 @@ pub struct PassContext {
     pub enable_mid_opt: bool,
     pub enable_ownership_opt: bool,
     pub enable_sscc_elision: bool,
+    pub sscc_elision_mode: SsccElisionMode,
     analysis_manager: AnalysisManager,
     compile_time_diagnostics: Vec<CompileTimeDiagnostic>,
     call_abis: ModuleCallAbiMap,
@@ -211,6 +234,7 @@ impl Clone for PassContext {
             enable_mid_opt: self.enable_mid_opt,
             enable_ownership_opt: self.enable_ownership_opt,
             enable_sscc_elision: self.enable_sscc_elision,
+            sscc_elision_mode: self.sscc_elision_mode,
             analysis_manager: AnalysisManager::new(),
             compile_time_diagnostics: self.compile_time_diagnostics.clone(),
             call_abis: self.call_abis.clone(),
@@ -233,6 +257,7 @@ impl PassContext {
             enable_mid_opt: true,
             enable_ownership_opt: true,
             enable_sscc_elision: true,
+            sscc_elision_mode: SsccElisionMode::Full,
             analysis_manager: AnalysisManager::new(),
             compile_time_diagnostics: Vec::new(),
             call_abis: ModuleCallAbiMap::new(),
@@ -287,7 +312,26 @@ impl PassContext {
 
     pub const fn with_sscc_elision(mut self, enable_sscc_elision: bool) -> Self {
         self.enable_sscc_elision = enable_sscc_elision;
+        self.sscc_elision_mode = if enable_sscc_elision {
+            SsccElisionMode::Full
+        } else {
+            SsccElisionMode::Off
+        };
         self
+    }
+
+    pub const fn with_sscc_elision_mode(mut self, mode: SsccElisionMode) -> Self {
+        self.sscc_elision_mode = mode;
+        self.enable_sscc_elision = mode.is_enabled();
+        self
+    }
+
+    pub const fn effective_sscc_elision_mode(&self) -> SsccElisionMode {
+        if self.enable_sscc_elision {
+            self.sscc_elision_mode
+        } else {
+            SsccElisionMode::Off
+        }
     }
 
     pub fn call_abis(&self) -> &ModuleCallAbiMap {

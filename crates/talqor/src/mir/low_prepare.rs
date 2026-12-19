@@ -97,13 +97,49 @@ impl LowModule {
     }
 }
 
+/// Compile-time SSCC write-barrier elision policy (`--sscc-elision=full|type-scc|none`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SsccElisionMode {
+    /// Default: all 4 rules (`LeafVal > DiffScc > FreshDisjoint > UniqueOwnedDisjoint`).
+    #[default]
+    Full,
+    /// Ablation Config G: rule 2 (`DiffScc` type-SCC elision) only; skips `LeafVal`,
+    /// `TagCommit` leaf check, `FreshDisjoint`, and `UniqueOwnedDisjoint`.
+    TypeSccOnly,
+    /// Ablation Config F (`--no-sscc-elision` / `--sscc-elision=none`): emit 0 proofs.
+    Off,
+}
+
+impl SsccElisionMode {
+    pub const fn as_cli_value(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::TypeSccOnly => "type-scc",
+            Self::Off => "none",
+        }
+    }
+
+    pub fn from_cli_value(value: &str) -> Option<Self> {
+        match value {
+            "full" => Some(Self::Full),
+            "type-scc" => Some(Self::TypeSccOnly),
+            "none" => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
 /// Configuration for [`prepare_low_module`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LowPrepareOptions {
-    /// When `true`, attach verified `AcyclicStoreWitness` proofs so backends elide
-    /// SSCC store barriers on statically acyclic stores. When `false` (`--no-sscc-elision`),
-    /// every store site is counted as `emitted` and carries no witness.
-    pub emit_sscc_proofs: bool,
+    /// Compile-time SSCC write-barrier elision mode (`full` / `type-scc` / `none`).
+    /// When `Off` (`--no-sscc-elision`), every store site is counted as `emitted`
+    /// and carries no witness.
+    pub sscc_elision_mode: SsccElisionMode,
     /// When `true`, record a [`LowWitnessSiteDesc`] for every store site (even witnessed
     /// ones); when `false`, record only un-witnessed sites that may invoke a runtime barrier.
     pub collect_all_witness_sites: bool,
@@ -115,7 +151,7 @@ pub struct LowPrepareOptions {
 impl Default for LowPrepareOptions {
     fn default() -> Self {
         Self {
-            emit_sscc_proofs: true,
+            sscc_elision_mode: SsccElisionMode::Full,
             collect_all_witness_sites: false,
             attach_bce_proofs: true,
         }
@@ -264,7 +300,7 @@ fn prepare_single_function(
         &mid,
         sccs,
         call_abis,
-        options.emit_sscc_proofs,
+        options.sscc_elision_mode,
     )
     .map_err(|err| format!("LowMIR witness analysis '{}': {err}", orig_func.name))?;
 

@@ -129,7 +129,7 @@ pub(super) fn lower_module_in_context_with_metadata<'ctx>(
         metadata.call_abis,
         None,
         crate::mir::low::LowPrepareOptions {
-            emit_sscc_proofs: metadata.enable_sscc_elision,
+            sscc_elision_mode: metadata.effective_sscc_elision_mode(),
             collect_all_witness_sites: false,
             attach_bce_proofs: true,
         },
@@ -788,6 +788,7 @@ pub(super) fn declare_standard_runtime_functions<'ctx>(
             None,
         ),
         ("talqor_rt_configure_sscc", &[RtTy::I64, RtTy::I64], None),
+        ("talqor_rt_configure_sscc_ext", &[RtTy::I64, RtTy::I64], None),
         ("talqor_rt_apply_env_overrides", &[], None),
         ("talqor_runtime_counters_enable", &[RtTy::I64], None),
         ("talqor_runtime_counters_reset", &[], None),
@@ -5127,6 +5128,7 @@ class WeakHolder {
             call_abis: Some(&call_abis),
             sscc_compile_stats: stats,
             enable_sscc_elision: true,
+            sscc_elision_mode: crate::SsccElisionMode::Full,
         };
 
         // 1. Default fast-path build: no sscc compile stats call; ptr promotion + attrs + assume + 2-level TBAA.
@@ -5514,6 +5516,7 @@ let b = make_tiny_any(seed)
                 call_abis: Some(&sret_report.optimization.call_abis),
                 sscc_compile_stats: sret_report.optimization.sscc_compile_stats,
                 enable_sscc_elision: true,
+                sscc_elision_mode: crate::SsccElisionMode::Full,
             },
         )
         .expect("lower sret regression llvm ir")
