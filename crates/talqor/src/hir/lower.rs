@@ -3,8 +3,9 @@
 
 use super::intrinsics::{is_builtin, is_stdlib_intrinsic, stdlib_intrinsic_return_ty};
 use super::nodes::{
-    ClassInfo, FuncSig, HirClass, HirConstValue, HirExpr, HirExternFunction, HirField, HirFunction,
-    HirLowering, HirModule, HirParam, HirStmt, ModuleConstInfo, VarInfo,
+    ClassInfo, FuncSig, HirClass, HirConstValue, HirEnum, HirEnumVariant, HirExpr,
+    HirExternFunction, HirField, HirFunction, HirLowering, HirMatchExprArm, HirMatchPattern,
+    HirMatchStmtArm, HirModule, HirParam, HirStmt, ModuleConstInfo, VarInfo,
 };
 use super::ty::TyKind;
 use crate::ast;
@@ -91,11 +92,11 @@ impl HirLowering {
         self.compute_imported_struct_mutating_methods();
 
         // Pass 1a: pre-register enums and reserve class/structure names + IDs
-        // so forward type references resolve to TyKind::Class(Name) regardless of order.
+        // so forward type references resolve to TyKind::Class(Name) / TyKind::Enum(Name) regardless of order.
         for decl in &program.decls {
             match decl {
                 ast::TopLevelDecl::Enum(e) => {
-                    self.register_enum(e);
+                    self.pre_register_enum(e);
                 }
                 ast::TopLevelDecl::Class(c) => {
                     self.pre_register_class_name(&c.name.node, false);
@@ -104,6 +105,13 @@ impl HirLowering {
                     self.pre_register_class_name(&s.name.node, true);
                 }
                 _ => {}
+            }
+        }
+
+        // Pass 1a.2: resolve enum variant payload types once all enum/class/struct names exist.
+        for decl in &program.decls {
+            if let ast::TopLevelDecl::Enum(e) = decl {
+                self.resolve_enum_payload_types(e);
             }
         }
 
@@ -310,6 +318,17 @@ impl HirLowering {
         let mut all_classes = std::mem::take(&mut self.imported_classes);
         all_classes.extend(hir_classes);
 
+        let mut all_enum_defs = std::mem::take(&mut self.imported_enums);
+        let mut own_enum_names: Vec<String> = self.enum_defs.keys().cloned().collect();
+        own_enum_names.sort();
+        for name in own_enum_names {
+            if let Some(def) = self.enum_defs.remove(&name) {
+                if !all_enum_defs.iter().any(|existing| existing.name == def.name) {
+                    all_enum_defs.push(def);
+                }
+            }
+        }
+
         if self.diagnostics.has_errors() {
             return Err(());
         }
@@ -327,6 +346,7 @@ impl HirLowering {
             classes: all_classes,
             externs: std::mem::take(&mut self.externs),
             enums: std::mem::take(&mut self.enums),
+            enum_defs: all_enum_defs,
             consts: own_or_reexported_consts,
         })
     }
@@ -755,6 +775,13 @@ impl HirLowering {
                 "tensor" => TyKind::Tensor,
                 "any" => TyKind::Any,
                 "none" => TyKind::None,
+                _ if self.enum_defs.contains_key(*name) => {
+                    if self.enum_defs[*name].has_payload {
+                        TyKind::Enum((*name).to_string())
+                    } else {
+                        TyKind::Int64
+                    }
+                }
                 _ if self.enums.contains_key(*name) => TyKind::Int64,
                 _ if self.classes.contains_key(*name) => TyKind::Class((*name).to_string()),
                 _ => {
@@ -964,18 +991,14 @@ impl HirLowering {
         )
     }
 
-    fn register_enum(&mut self, e: &ast::EnumDecl) {
-        let mut variants = HashMap::new();
+    fn pre_register_enum(&mut self, e: &ast::EnumDecl) {
+        let mut variants_map = HashMap::new();
+        let mut variants_vec = Vec::with_capacity(e.variants.len());
+        let mut seen_discs: HashMap<i64, String> = HashMap::new();
         let mut next_discriminant: i64 = 0;
+        let has_payload = e.variants.iter().any(|v| !v.fields.is_empty());
 
         for variant in &e.variants {
-            if !variant.fields.is_empty() {
-                self.diagnostics.error(
-                    variant.span,
-                    "enum payload variants are not supported yet (scheduled for Phase 4)"
-                        .to_string(),
-                );
-            }
             let disc = if let Some(ref disc_expr) = variant.discriminant {
                 match self.eval_enum_discriminant(disc_expr) {
                     Some(val) => val,
@@ -994,7 +1017,10 @@ impl HirLowering {
                 next_discriminant
             };
             next_discriminant = disc.wrapping_add(1);
-            if variants.insert(variant.name.node.clone(), disc).is_some() {
+            if variants_map
+                .insert(variant.name.node.clone(), disc)
+                .is_some()
+            {
                 self.diagnostics.error(
                     variant.span,
                     format!(
@@ -1002,10 +1028,63 @@ impl HirLowering {
                         variant.name.node, e.name.node
                     ),
                 );
+            } else {
+                if let Some(prev_name) = seen_discs.insert(disc, variant.name.node.clone()) {
+                    if has_payload {
+                        self.diagnostics.error(
+                            variant.span,
+                            format!(
+                                "duplicate discriminant {} in payload enum '{}' (used by '{}' and '{}')",
+                                disc, e.name.node, prev_name, variant.name.node
+                            ),
+                        );
+                    }
+                }
+                variants_vec.push(HirEnumVariant {
+                    name: variant.name.node.clone(),
+                    discriminant: disc,
+                    payload_tys: Vec::new(),
+                });
             }
         }
 
-        self.enums.insert(e.name.node.clone(), variants);
+        let type_id = if has_payload {
+            let id = self.next_class_id;
+            self.next_class_id += 1;
+            id
+        } else {
+            0
+        };
+
+        self.enums.insert(e.name.node.clone(), variants_map);
+        self.enum_defs.insert(
+            e.name.node.clone(),
+            HirEnum {
+                name: e.name.node.clone(),
+                type_id,
+                has_payload,
+                variants: variants_vec,
+            },
+        );
+    }
+
+    fn resolve_enum_payload_types(&mut self, e: &ast::EnumDecl) {
+        let mut resolved_variants = Vec::new();
+        for variant in &e.variants {
+            let payload_tys: Vec<TyKind> = variant
+                .fields
+                .iter()
+                .map(|tr| self.resolve_type(tr))
+                .collect();
+            resolved_variants.push((variant.name.node.clone(), payload_tys));
+        }
+        if let Some(def) = self.enum_defs.get_mut(&e.name.node) {
+            for (v_name, payload_tys) in resolved_variants {
+                if let Some(hv) = def.variants.iter_mut().find(|v| v.name == v_name) {
+                    hv.payload_tys = payload_tys;
+                }
+            }
+        }
     }
 
     fn eval_enum_discriminant(&self, expr: &ast::Expr) -> Option<i64> {
@@ -1455,6 +1534,13 @@ impl HirLowering {
                 "tensor" => TyKind::Tensor,
                 "any" => TyKind::Any,
                 "none" => TyKind::None,
+                _ if self.enum_defs.contains_key(*name) => {
+                    if self.enum_defs[*name].has_payload {
+                        TyKind::Enum((*name).to_string())
+                    } else {
+                        TyKind::Int64
+                    }
+                }
                 _ if self.enums.contains_key(*name) => TyKind::Int64,
                 _ if self.classes.contains_key(*name) => TyKind::Class((*name).to_string()),
                 _ => return None,
@@ -1655,8 +1741,14 @@ impl HirLowering {
                         && !visible_consts.contains_key(enum_name)
                     {
                         if let Some(variants) = self.enums.get(enum_name) {
-                            if let Some(&disc) = variants.get(&field.node) {
-                                return Some((HirConstValue::Int(disc), TyKind::Int64));
+                            let is_payload = self
+                                .enum_defs
+                                .get(enum_name)
+                                .map_or(false, |d| d.has_payload);
+                            if !is_payload {
+                                if let Some(&disc) = variants.get(&field.node) {
+                                    return Some((HirConstValue::Int(disc), TyKind::Int64));
+                                }
                             }
                         } else if !self.classes.contains_key(enum_name) {
                             if let Some(info) = self
@@ -2950,6 +3042,7 @@ impl HirLowering {
             ast::Stmt::Assign(a) => self.lower_assign(a),
             ast::Stmt::Expr(e) => vec![HirStmt::Expr(self.lower_expr(&e.expr))],
             ast::Stmt::If(i) => vec![self.lower_if(i)],
+            ast::Stmt::Match(m) => vec![self.lower_match_stmt(m)],
             ast::Stmt::While(w) => vec![self.lower_while(w)],
             ast::Stmt::For(f) => vec![self.lower_for(f)],
             ast::Stmt::Return(r) => vec![self.lower_return(r)],
@@ -4038,6 +4131,12 @@ impl HirLowering {
                         .all(|(_, b)| Self::stmts_definitely_diverge(b))
                     && Self::stmts_definitely_diverge(else_body)
             }
+            HirStmt::Match { arms, .. } => {
+                !arms.is_empty()
+                    && arms
+                        .iter()
+                        .all(|arm| Self::stmts_definitely_diverge(&arm.body))
+            }
             _ => false,
         })
     }
@@ -4062,6 +4161,11 @@ impl HirLowering {
                 }
                 if let Some(ref eb) = i.else_body {
                     Self::collect_assigned_vars_in_block(eb, out);
+                }
+            }
+            ast::Stmt::Match(m) => {
+                for arm in &m.arms {
+                    Self::collect_assigned_vars_in_stmt(&arm.body, out);
                 }
             }
             ast::Stmt::While(w) => Self::collect_assigned_vars_in_block(&w.body, out),
@@ -4143,6 +4247,12 @@ impl HirLowering {
                         .as_ref()
                         .is_some_and(Self::block_may_invoke_closure)
             }
+            ast::Stmt::Match(m) => {
+                Self::expr_may_invoke_closure(&m.scrutinee)
+                    || m.arms
+                        .iter()
+                        .any(|arm| Self::stmt_may_invoke_closure(&arm.body))
+            }
             ast::Stmt::While(w) => {
                 Self::expr_may_invoke_closure(&w.condition)
                     || Self::block_may_invoke_closure(&w.body)
@@ -4216,6 +4326,10 @@ impl HirLowering {
             ast::ExprKind::DictLiteral(entries) => entries.iter().any(|e| {
                 Self::expr_may_invoke_closure(&e.key) || Self::expr_may_invoke_closure(&e.value)
             }),
+            ast::ExprKind::Match { scrutinee, arms } => {
+                Self::expr_may_invoke_closure(scrutinee)
+                    || arms.iter().any(|a| Self::expr_may_invoke_closure(&a.body))
+            }
             ast::ExprKind::IntLiteral(_)
             | ast::ExprKind::FloatLiteral(_)
             | ast::ExprKind::HighPrecLiteral(_)
@@ -4309,6 +4423,689 @@ impl HirLowering {
             elif_branches,
             else_body,
         }
+    }
+
+    fn lower_match_stmt(&mut self, m: &ast::MatchStmt) -> HirStmt {
+        let mut base_narrowed = self.narrowed_non_null.clone();
+        let scrutinee = self.lower_expr(&m.scrutinee);
+        let scrutinee_ty = scrutinee.ty();
+        if Self::expr_may_invoke_closure(&m.scrutinee) {
+            self.strip_mutably_captured(&mut base_narrowed);
+        }
+
+        let patterns_with_spans: Vec<(&ast::MatchPattern, Span)> = m
+            .arms
+            .iter()
+            .map(|arm| (&arm.pattern, arm.span))
+            .collect();
+        let hir_patterns = self.check_and_lower_match_patterns(
+            &scrutinee_ty,
+            &patterns_with_spans,
+            m.span,
+        );
+
+        let mut surviving_branches: Vec<HashSet<String>> = Vec::new();
+        let mut hir_arms = Vec::with_capacity(m.arms.len());
+
+        for (arm, hir_pat) in m.arms.iter().zip(hir_patterns.into_iter()) {
+            self.narrowed_non_null = base_narrowed.clone();
+            self.push_scope();
+            if let (
+                HirMatchPattern::EnumVariant { ref bindings, .. },
+                ast::MatchPattern::EnumVariant {
+                    bindings: ref ast_bindings,
+                    ..
+                },
+            ) = (&hir_pat, &arm.pattern)
+            {
+                for ((binding_opt, payload_ty), ast_b) in
+                    bindings.iter().zip(ast_bindings.iter())
+                {
+                    if let Some(ref var_name) = binding_opt {
+                        self.define_var(var_name, payload_ty.clone());
+                        self.mark_var_mutably_captured(var_name, ast_b.span);
+                    }
+                }
+            }
+            let body = match arm.body.as_ref() {
+                ast::Stmt::Block(b) => self.lower_block(b),
+                other => self.lower_stmt(other),
+            };
+            self.pop_scope();
+            if !Self::stmts_definitely_diverge(&body) {
+                surviving_branches.push(self.narrowed_non_null.clone());
+            }
+            hir_arms.push(HirMatchStmtArm {
+                pattern: hir_pat,
+                body,
+            });
+        }
+
+        self.narrowed_non_null = if let Some((first, rest)) = surviving_branches.split_first() {
+            let mut merged = first.clone();
+            for other in rest {
+                merged.retain(|k| other.contains(k));
+            }
+            merged
+        } else {
+            HashSet::new()
+        };
+
+        HirStmt::Match {
+            scrutinee,
+            scrutinee_ty,
+            arms: hir_arms,
+        }
+    }
+
+    fn lower_match_expr(
+        &mut self,
+        scrutinee_ast: &ast::Expr,
+        arms_ast: &[ast::MatchExprArm],
+        expected: Option<&TyKind>,
+        match_span: Span,
+    ) -> HirExpr {
+        let mut base_narrowed = self.narrowed_non_null.clone();
+        let scrutinee = self.lower_expr(scrutinee_ast);
+        let scrutinee_ty = scrutinee.ty();
+        if Self::expr_may_invoke_closure(scrutinee_ast) {
+            self.strip_mutably_captured(&mut base_narrowed);
+        }
+
+        let patterns_with_spans: Vec<(&ast::MatchPattern, Span)> = arms_ast
+            .iter()
+            .map(|arm| (&arm.pattern, arm.span))
+            .collect();
+        let hir_patterns = self.check_and_lower_match_patterns(
+            &scrutinee_ty,
+            &patterns_with_spans,
+            match_span,
+        );
+
+        let mut surviving_branches: Vec<HashSet<String>> = Vec::new();
+        let mut raw_arms: Vec<(HirMatchPattern, HirExpr, Span)> =
+            Vec::with_capacity(arms_ast.len());
+
+        for (arm, hir_pat) in arms_ast.iter().zip(hir_patterns.into_iter()) {
+            self.narrowed_non_null = base_narrowed.clone();
+            self.push_scope();
+            if let (
+                HirMatchPattern::EnumVariant { ref bindings, .. },
+                ast::MatchPattern::EnumVariant {
+                    bindings: ref ast_bindings,
+                    ..
+                },
+            ) = (&hir_pat, &arm.pattern)
+            {
+                for ((binding_opt, payload_ty), ast_b) in
+                    bindings.iter().zip(ast_bindings.iter())
+                {
+                    if let Some(ref var_name) = binding_opt {
+                        self.define_var(var_name, payload_ty.clone());
+                        self.mark_var_mutably_captured(var_name, ast_b.span);
+                    }
+                }
+            }
+            let body_expr = self.lower_expr_with_expected(&arm.body, expected);
+            self.pop_scope();
+            surviving_branches.push(self.narrowed_non_null.clone());
+            raw_arms.push((hir_pat, body_expr, arm.body.span));
+        }
+
+        self.narrowed_non_null = if let Some((first, rest)) = surviving_branches.split_first() {
+            let mut merged = first.clone();
+            for other in rest {
+                merged.retain(|k| other.contains(k));
+            }
+            merged
+        } else {
+            base_narrowed
+        };
+
+        let result_ty = if let Some(exp_ty) = expected {
+            if *exp_ty != TyKind::Any && *exp_ty != TyKind::Void {
+                exp_ty.clone()
+            } else {
+                self.unify_match_expr_arm_types(&raw_arms, match_span)
+            }
+        } else {
+            self.unify_match_expr_arm_types(&raw_arms, match_span)
+        };
+
+        let mut hir_arms = Vec::with_capacity(raw_arms.len());
+        for (pattern, body_expr, body_span) in raw_arms {
+            let coerced = match self.coerce_expr_to(body_expr.clone(), &result_ty) {
+                Some(c) => c,
+                None => {
+                    self.diagnostics.error(
+                        body_span,
+                        format!(
+                            "match arm type mismatch: expected '{}', found '{}'",
+                            result_ty,
+                            body_expr.ty()
+                        ),
+                    );
+                    body_expr
+                }
+            };
+            hir_arms.push(HirMatchExprArm {
+                pattern,
+                body: coerced,
+            });
+        }
+
+        HirExpr::MatchExpr {
+            scrutinee: Box::new(scrutinee),
+            scrutinee_ty,
+            arms: hir_arms,
+            ty: result_ty,
+        }
+    }
+
+    fn unify_match_expr_arm_types(
+        &mut self,
+        arms: &[(HirMatchPattern, HirExpr, Span)],
+        match_span: Span,
+    ) -> TyKind {
+        let mut acc: Option<TyKind> = None;
+        for (_, expr, span) in arms {
+            let ty = expr.ty();
+            if ty == TyKind::Void {
+                self.diagnostics.error(
+                    *span,
+                    "match expression arm cannot evaluate to 'void'".to_string(),
+                );
+                continue;
+            }
+            acc = match acc {
+                None => Some(ty),
+                Some(prev) => match Self::try_unify_two_return_types(&prev, &ty) {
+                    Some(unified) => Some(unified),
+                    None => {
+                        self.diagnostics.error(
+                            *span,
+                            format!(
+                                "incompatible match arm types: expected '{}', found '{}'",
+                                prev, ty
+                            ),
+                        );
+                        Some(prev)
+                    }
+                },
+            };
+        }
+        let _ = match_span;
+        acc.unwrap_or(TyKind::Any)
+    }
+
+    fn check_and_lower_match_patterns(
+        &mut self,
+        scrutinee_ty: &TyKind,
+        arms: &[(&ast::MatchPattern, Span)],
+        match_span: Span,
+    ) -> Vec<HirMatchPattern> {
+        if arms.is_empty() {
+            self.diagnostics.error(
+                match_span,
+                "match must have at least one arm".to_string(),
+            );
+            return Vec::new();
+        }
+
+        let payload_enum_target: Option<(String, bool)> = match scrutinee_ty {
+            TyKind::Enum(name) => Some((name.clone(), false)),
+            TyKind::Nullable(inner) => match inner.as_ref() {
+                TyKind::Enum(name) => Some((name.clone(), true)),
+                _ => None,
+            },
+            _ => None,
+        };
+
+        let unit_enum_target: Option<String> = if *scrutinee_ty == TyKind::Int64 {
+            arms.iter().find_map(|(pat, _)| match pat {
+                ast::MatchPattern::EnumVariant { enum_name, .. } => Some(enum_name.node.clone()),
+                _ => None,
+            })
+        } else {
+            None
+        };
+
+        let mut seen_wildcard = false;
+        let mut seen_none = false;
+        let mut seen_variants: HashSet<String> = HashSet::new();
+        let mut seen_ints: HashSet<i64> = HashSet::new();
+        let mut seen_floats: HashSet<u64> = HashSet::new();
+        let mut seen_bools: HashSet<bool> = HashSet::new();
+        let mut seen_strings: HashSet<String> = HashSet::new();
+        let mut out = Vec::with_capacity(arms.len());
+
+        for (pat, arm_span) in arms {
+            if seen_wildcard {
+                self.diagnostics.error(
+                    *arm_span,
+                    "unreachable match arm after wildcard '_'".to_string(),
+                );
+            }
+
+            if let ast::MatchPattern::Wildcard(_) = pat {
+                seen_wildcard = true;
+                out.push(HirMatchPattern::Wildcard);
+                continue;
+            }
+
+            if let Some((ref target_enum, is_nullable_enum)) = payload_enum_target {
+                match pat {
+                    ast::MatchPattern::NoneLiteral(sp) if is_nullable_enum => {
+                        if !seen_none {
+                            seen_none = true;
+                        } else {
+                            self.diagnostics.error(
+                                *sp,
+                                "duplicate 'none' pattern in match".to_string(),
+                            );
+                        }
+                        out.push(HirMatchPattern::NoneLit);
+                    }
+                    ast::MatchPattern::EnumVariant {
+                        enum_name,
+                        variant_name,
+                        bindings,
+                        has_parens,
+                        span,
+                    } => {
+                        if &enum_name.node != target_enum {
+                            self.diagnostics.error(
+                                enum_name.span,
+                                format!(
+                                    "pattern enum '{}' does not match scrutinee type '{}'",
+                                    enum_name.node, scrutinee_ty
+                                ),
+                            );
+                            out.push(HirMatchPattern::Wildcard);
+                            continue;
+                        }
+                        let Some(enum_def) = self.enum_defs.get(target_enum).cloned() else {
+                            self.diagnostics.error(
+                                enum_name.span,
+                                format!("unknown enum '{}'", target_enum),
+                            );
+                            out.push(HirMatchPattern::Wildcard);
+                            continue;
+                        };
+                        let Some(variant) = enum_def
+                            .variants
+                            .iter()
+                            .find(|v| v.name == variant_name.node)
+                        else {
+                            self.diagnostics.error(
+                                variant_name.span,
+                                format!(
+                                    "enum '{}' has no variant '{}'",
+                                    target_enum, variant_name.node
+                                ),
+                            );
+                            out.push(HirMatchPattern::Wildcard);
+                            continue;
+                        };
+                        if !seen_variants.insert(variant.name.clone()) {
+                            self.diagnostics.error(
+                                *span,
+                                format!(
+                                    "duplicate match arm for variant '{}.{}'",
+                                    target_enum, variant.name
+                                ),
+                            );
+                        }
+                        if variant.payload_tys.is_empty() && *has_parens && bindings.is_empty() {
+                            self.diagnostics.error(
+                                *span,
+                                format!(
+                                    "unit variant '{}.{}' takes no payload bindings",
+                                    target_enum, variant.name
+                                ),
+                            );
+                        } else if bindings.len() != variant.payload_tys.len() {
+                            self.diagnostics.error(
+                                *span,
+                                format!(
+                                    "variant '{}.{}' expects {} payload binding(s), found {}",
+                                    target_enum,
+                                    variant.name,
+                                    variant.payload_tys.len(),
+                                    bindings.len()
+                                ),
+                            );
+                        }
+                        let mut seen_binding_names = HashSet::new();
+                        let mut lowered_bindings = Vec::with_capacity(variant.payload_tys.len());
+                        for (idx, payload_ty) in variant.payload_tys.iter().enumerate() {
+                            if let Some(b) = bindings.get(idx) {
+                                if b.node == "_" {
+                                    lowered_bindings.push((None, payload_ty.clone()));
+                                } else {
+                                    if !seen_binding_names.insert(b.node.clone()) {
+                                        self.diagnostics.error(
+                                            b.span,
+                                            format!(
+                                                "duplicate binding '{}' in match pattern",
+                                                b.node
+                                            ),
+                                        );
+                                    }
+                                    lowered_bindings
+                                        .push((Some(b.node.clone()), payload_ty.clone()));
+                                }
+                            } else {
+                                lowered_bindings.push((None, payload_ty.clone()));
+                            }
+                        }
+                        out.push(HirMatchPattern::EnumVariant {
+                            enum_name: target_enum.clone(),
+                            discriminant: variant.discriminant,
+                            bindings: lowered_bindings,
+                        });
+                    }
+                    other => {
+                        self.diagnostics.error(
+                            other.span(),
+                            format!(
+                                "invalid pattern for enum scrutinee of type '{}'",
+                                scrutinee_ty
+                            ),
+                        );
+                        out.push(HirMatchPattern::Wildcard);
+                    }
+                }
+                continue;
+            }
+
+            if let Some(ref unit_enum_name) = unit_enum_target {
+                match pat {
+                    ast::MatchPattern::EnumVariant {
+                        enum_name,
+                        variant_name,
+                        bindings,
+                        has_parens,
+                        span,
+                    } => {
+                        if &enum_name.node != unit_enum_name {
+                            self.diagnostics.error(
+                                enum_name.span,
+                                format!(
+                                    "cannot mix enum '{}' with '{}' in the same match",
+                                    enum_name.node, unit_enum_name
+                                ),
+                            );
+                            out.push(HirMatchPattern::Wildcard);
+                            continue;
+                        }
+                        let Some(enum_def) = self.enum_defs.get(unit_enum_name).cloned() else {
+                            self.diagnostics.error(
+                                enum_name.span,
+                                format!("unknown enum '{}'", unit_enum_name),
+                            );
+                            out.push(HirMatchPattern::Wildcard);
+                            continue;
+                        };
+                        if enum_def.has_payload {
+                            self.diagnostics.error(
+                                *span,
+                                format!(
+                                    "cannot match 'int' scrutinee against payload enum '{}'",
+                                    unit_enum_name
+                                ),
+                            );
+                            out.push(HirMatchPattern::Wildcard);
+                            continue;
+                        }
+                        let Some(variant) = enum_def
+                            .variants
+                            .iter()
+                            .find(|v| v.name == variant_name.node)
+                        else {
+                            self.diagnostics.error(
+                                variant_name.span,
+                                format!(
+                                    "enum '{}' has no variant '{}'",
+                                    unit_enum_name, variant_name.node
+                                ),
+                            );
+                            out.push(HirMatchPattern::Wildcard);
+                            continue;
+                        };
+                        if *has_parens || !bindings.is_empty() {
+                            self.diagnostics.error(
+                                *span,
+                                format!(
+                                    "unit enum variant '{}.{}' takes no payload bindings",
+                                    unit_enum_name, variant.name
+                                ),
+                            );
+                        }
+                        if !seen_variants.insert(variant.name.clone()) {
+                            self.diagnostics.error(
+                                *span,
+                                format!(
+                                    "duplicate match arm for variant '{}.{}'",
+                                    unit_enum_name, variant.name
+                                ),
+                            );
+                        }
+                        out.push(HirMatchPattern::IntLit(variant.discriminant));
+                    }
+                    other => {
+                        self.diagnostics.error(
+                            other.span(),
+                            format!(
+                                "cannot mix non-enum pattern with unit enum '{}' in match",
+                                unit_enum_name
+                            ),
+                        );
+                        out.push(HirMatchPattern::Wildcard);
+                    }
+                }
+                continue;
+            }
+
+            // Literal / none patterns
+            match pat {
+                ast::MatchPattern::IntLiteral {
+                    negated,
+                    value,
+                    span,
+                } => {
+                    let parsed = self.parse_int(value);
+                    let v = if *negated { parsed.wrapping_neg() } else { parsed };
+                    if !matches!(scrutinee_ty.non_null(), TyKind::Int64 | TyKind::Any) {
+                        self.diagnostics.error(
+                            *span,
+                            format!(
+                                "integer pattern does not match scrutinee of type '{}'",
+                                scrutinee_ty
+                            ),
+                        );
+                    } else if !seen_ints.insert(v) {
+                        self.diagnostics.error(
+                            *span,
+                            format!("duplicate match arm for integer literal '{}'", v),
+                        );
+                    }
+                    out.push(HirMatchPattern::IntLit(v));
+                }
+                ast::MatchPattern::FloatLiteral {
+                    negated,
+                    value,
+                    span,
+                } => {
+                    let parsed = self.parse_float(value);
+                    let v = if *negated { -parsed } else { parsed };
+                    if !matches!(scrutinee_ty.non_null(), TyKind::Float64 | TyKind::Any) {
+                        self.diagnostics.error(
+                            *span,
+                            format!(
+                                "float pattern does not match scrutinee of type '{}'",
+                                scrutinee_ty
+                            ),
+                        );
+                    } else if !seen_floats.insert(v.to_bits()) {
+                        self.diagnostics.error(
+                            *span,
+                            format!("duplicate match arm for float literal '{}'", v),
+                        );
+                    }
+                    out.push(HirMatchPattern::FloatLit(v));
+                }
+                ast::MatchPattern::BoolLiteral(b, span) => {
+                    if !matches!(scrutinee_ty.non_null(), TyKind::Bool | TyKind::Any) {
+                        self.diagnostics.error(
+                            *span,
+                            format!(
+                                "boolean pattern does not match scrutinee of type '{}'",
+                                scrutinee_ty
+                            ),
+                        );
+                    } else if !seen_bools.insert(*b) {
+                        self.diagnostics.error(
+                            *span,
+                            format!("duplicate match arm for boolean literal '{}'", b),
+                        );
+                    }
+                    out.push(HirMatchPattern::BoolLit(*b));
+                }
+                ast::MatchPattern::StringLiteral(raw, span) => {
+                    let unescaped = self.unescape_string(raw);
+                    if !matches!(scrutinee_ty.non_null(), TyKind::String | TyKind::Any) {
+                        self.diagnostics.error(
+                            *span,
+                            format!(
+                                "string pattern does not match scrutinee of type '{}'",
+                                scrutinee_ty
+                            ),
+                        );
+                    } else if !seen_strings.insert(unescaped.clone()) {
+                        self.diagnostics.error(
+                            *span,
+                            format!("duplicate match arm for string literal \"{}\"", unescaped),
+                        );
+                    }
+                    out.push(HirMatchPattern::StringLit(unescaped));
+                }
+                ast::MatchPattern::NoneLiteral(span) => {
+                    if !scrutinee_ty.is_nullable() && *scrutinee_ty != TyKind::Any {
+                        self.diagnostics.error(
+                            *span,
+                            format!(
+                                "'none' pattern is only valid for nullable scrutinees, found '{}'",
+                                scrutinee_ty
+                            ),
+                        );
+                    } else if seen_none {
+                        self.diagnostics.error(
+                            *span,
+                            "duplicate 'none' pattern in match".to_string(),
+                        );
+                    } else {
+                        seen_none = true;
+                    }
+                    out.push(HirMatchPattern::NoneLit);
+                }
+                ast::MatchPattern::EnumVariant {
+                    enum_name, span, ..
+                } => {
+                    self.diagnostics.error(
+                        *span,
+                        format!(
+                            "enum pattern '{}' does not match scrutinee of type '{}'",
+                            enum_name.node, scrutinee_ty
+                        ),
+                    );
+                    out.push(HirMatchPattern::Wildcard);
+                }
+                ast::MatchPattern::Wildcard(_) => unreachable!(),
+            }
+        }
+
+        // Exhaustiveness check
+        if !seen_wildcard {
+            if let Some((ref target_enum, is_nullable_enum)) = payload_enum_target {
+                if let Some(enum_def) = self.enum_defs.get(target_enum) {
+                    let mut missing: Vec<String> = Vec::new();
+                    if is_nullable_enum && !seen_none {
+                        missing.push("none".to_string());
+                    }
+                    for v in &enum_def.variants {
+                        if !seen_variants.contains(&v.name) {
+                            missing.push(format!("{}.{}", target_enum, v.name));
+                        }
+                    }
+                    if !missing.is_empty() {
+                        self.diagnostics.error(
+                            match_span,
+                            format!(
+                                "non-exhaustive match on '{}': missing {}",
+                                scrutinee_ty,
+                                missing.join(", ")
+                            ),
+                        );
+                    }
+                }
+            } else if let Some(ref unit_enum_name) = unit_enum_target {
+                if let Some(enum_def) = self.enum_defs.get(unit_enum_name) {
+                    if !enum_def.has_payload {
+                        let missing: Vec<String> = enum_def
+                            .variants
+                            .iter()
+                            .filter(|v| !seen_variants.contains(&v.name))
+                            .map(|v| format!("{}.{}", unit_enum_name, v.name))
+                            .collect();
+                        if !missing.is_empty() {
+                            self.diagnostics.error(
+                                match_span,
+                                format!(
+                                    "non-exhaustive match on enum '{}': missing {}",
+                                    unit_enum_name,
+                                    missing.join(", ")
+                                ),
+                            );
+                        }
+                    }
+                }
+            } else if *scrutinee_ty == TyKind::Bool {
+                let mut missing = Vec::new();
+                if !seen_bools.contains(&true) {
+                    missing.push("true");
+                }
+                if !seen_bools.contains(&false) {
+                    missing.push("false");
+                }
+                if !missing.is_empty() {
+                    self.diagnostics.error(
+                        match_span,
+                        format!(
+                            "non-exhaustive match on 'bool': missing {}",
+                            missing.join(", ")
+                        ),
+                    );
+                }
+            } else if *scrutinee_ty == TyKind::None {
+                if !seen_none {
+                    self.diagnostics.error(
+                        match_span,
+                        "non-exhaustive match on 'none': missing none".to_string(),
+                    );
+                }
+            } else {
+                self.diagnostics.error(
+                    match_span,
+                    format!(
+                        "non-exhaustive match on '{}': add a wildcard '_' arm",
+                        scrutinee_ty
+                    ),
+                );
+            }
+        }
+
+        out
     }
 
     fn tracked_loop_closure_sigs(
@@ -4824,6 +5621,9 @@ impl HirLowering {
                 target_type,
                 expr: inner,
             } => self.lower_cast(target_type, inner, expr.span),
+            ast::ExprKind::Match { scrutinee, arms } => {
+                self.lower_match_expr(scrutinee, arms, expected, expr.span)
+            }
             ast::ExprKind::Await(inner) => {
                 self.diagnostics.error(
                     expr.span,
@@ -5498,6 +6298,92 @@ impl HirLowering {
     ) -> HirExpr {
         if let ast::ExprKind::MemberAccess { object, field } = &callee.node {
             if let ast::ExprKind::Ident(ref mod_name) = object.node {
+                if !self.is_local_or_captured_var(mod_name) {
+                    if let Some(enum_def) = self.enum_defs.get(mod_name).cloned() {
+                        if !enum_def.has_payload {
+                            for a in args {
+                                let _ = self.lower_expr(&a.value);
+                            }
+                            self.diagnostics.error(
+                                call_span,
+                                format!(
+                                    "unit enum variant '{}.{}' takes no payload arguments",
+                                    mod_name, field.node
+                                ),
+                            );
+                            return HirExpr::IntLit(0);
+                        }
+                        let Some(variant) = enum_def
+                            .variants
+                            .iter()
+                            .find(|v| v.name == field.node)
+                            .cloned()
+                        else {
+                            for a in args {
+                                let _ = self.lower_expr(&a.value);
+                            }
+                            self.diagnostics.error(
+                                field.span,
+                                format!("enum '{}' has no variant '{}'", mod_name, field.node),
+                            );
+                            return Self::poison_expr();
+                        };
+                        if args.len() != variant.payload_tys.len() {
+                            self.diagnostics.error(
+                                call_span,
+                                format!(
+                                    "enum variant '{}.{}' expects {} argument(s), found {}",
+                                    mod_name,
+                                    field.node,
+                                    variant.payload_tys.len(),
+                                    args.len()
+                                ),
+                            );
+                        }
+                        let mut lowered_args = Vec::with_capacity(args.len());
+                        for (idx, arg) in args.iter().enumerate() {
+                            if arg.name.is_some() || arg.is_spread {
+                                self.diagnostics.error(
+                                    arg.span,
+                                    format!(
+                                        "enum variant '{}.{}' does not accept named or spread arguments",
+                                        mod_name, field.node
+                                    ),
+                                );
+                            }
+                            if let Some(exp_ty) = variant.payload_tys.get(idx) {
+                                let lowered =
+                                    self.lower_expr_with_expected(&arg.value, Some(exp_ty));
+                                match self.coerce_expr_to(lowered.clone(), exp_ty) {
+                                    Some(c) => lowered_args.push(c),
+                                    None => {
+                                        self.diagnostics.error(
+                                            arg.span,
+                                            format!(
+                                                "argument {} to '{}.{}' has incompatible type: expected '{}', found '{}'",
+                                                idx + 1,
+                                                mod_name,
+                                                field.node,
+                                                exp_ty,
+                                                lowered.ty()
+                                            ),
+                                        );
+                                        lowered_args.push(lowered);
+                                    }
+                                }
+                            } else {
+                                lowered_args.push(self.lower_expr(&arg.value));
+                            }
+                        }
+                        return HirExpr::EnumConstruct {
+                            enum_name: enum_def.name,
+                            type_id: enum_def.type_id,
+                            discriminant: variant.discriminant,
+                            args: lowered_args,
+                            arg_tys: variant.payload_tys,
+                        };
+                    }
+                }
                 if !self.is_local_or_captured_var(mod_name)
                     && !self.classes.contains_key(mod_name)
                     && !self.enums.contains_key(mod_name)
@@ -6392,6 +7278,43 @@ impl HirLowering {
     ) -> HirExpr {
         if let ast::ExprKind::Ident(name) = &object.node {
             if !self.is_local_or_captured_var(name) {
+                if let Some(enum_def) = self.enum_defs.get(name).cloned() {
+                    if let Some(variant) = enum_def.variants.iter().find(|v| v.name == field.node) {
+                        if !enum_def.has_payload {
+                            return HirExpr::IntLit(variant.discriminant);
+                        }
+                        if variant.payload_tys.is_empty() {
+                            return HirExpr::EnumConstruct {
+                                enum_name: enum_def.name,
+                                type_id: enum_def.type_id,
+                                discriminant: variant.discriminant,
+                                args: Vec::new(),
+                                arg_tys: Vec::new(),
+                            };
+                        } else {
+                            self.diagnostics.error(
+                                expr_span,
+                                format!(
+                                    "enum variant '{}.{}' requires {} payload argument(s)",
+                                    name,
+                                    field.node,
+                                    variant.payload_tys.len()
+                                ),
+                            );
+                            return Self::poison_expr();
+                        }
+                    } else {
+                        self.diagnostics.error(
+                            field.span,
+                            format!("enum '{}' has no variant '{}'", name, field.node),
+                        );
+                        return if enum_def.has_payload {
+                            Self::poison_expr()
+                        } else {
+                            HirExpr::IntLit(0)
+                        };
+                    }
+                }
                 if let Some(variants) = self.enums.get(name) {
                     if let Some(&disc) = variants.get(&field.node) {
                         return HirExpr::IntLit(disc);
@@ -7427,6 +8350,12 @@ impl HirLowering {
                         .as_ref()
                         .map_or(false, |eb| self.ast_block_mutates_self(eb, owner_struct))
             }
+            ast::Stmt::Match(m) => {
+                self.ast_expr_mutates_self(&m.scrutinee, owner_struct)
+                    || m.arms
+                        .iter()
+                        .any(|arm| self.ast_stmt_mutates_self(&arm.body, owner_struct))
+            }
             ast::Stmt::While(w) => {
                 self.ast_expr_mutates_self(&w.condition, owner_struct)
                     || self.ast_block_mutates_self(&w.body, owner_struct)
@@ -7524,6 +8453,12 @@ impl HirLowering {
                 self.ast_expr_mutates_self(&entry.key, owner_struct)
                     || self.ast_expr_mutates_self(&entry.value, owner_struct)
             }),
+            ast::ExprKind::Match { scrutinee, arms } => {
+                self.ast_expr_mutates_self(scrutinee, owner_struct)
+                    || arms
+                        .iter()
+                        .any(|arm| self.ast_expr_mutates_self(&arm.body, owner_struct))
+            }
             ast::ExprKind::IntLiteral(_)
             | ast::ExprKind::FloatLiteral(_)
             | ast::ExprKind::HighPrecLiteral(_)
@@ -7611,6 +8546,14 @@ impl HirLowering {
                     })
                     || self.hir_stmts_mutate_self(else_body, owner_struct)
             }
+            HirStmt::Match {
+                scrutinee, arms, ..
+            } => {
+                self.hir_expr_mutates_self(scrutinee, owner_struct)
+                    || arms
+                        .iter()
+                        .any(|arm| self.hir_stmts_mutate_self(&arm.body, owner_struct))
+            }
             HirStmt::While { cond, body } => {
                 self.hir_expr_mutates_self(cond, owner_struct)
                     || self.hir_stmts_mutate_self(body, owner_struct)
@@ -7690,6 +8633,17 @@ impl HirLowering {
             | HirExpr::CaptureGet { .. }
             | HirExpr::ModuleConstGet { .. }
             | HirExpr::SelfExpr(_) => false,
+            HirExpr::EnumConstruct { args, .. } => args
+                .iter()
+                .any(|a| self.hir_expr_mutates_self(a, owner_struct)),
+            HirExpr::MatchExpr {
+                scrutinee, arms, ..
+            } => {
+                self.hir_expr_mutates_self(scrutinee, owner_struct)
+                    || arms
+                        .iter()
+                        .any(|arm| self.hir_expr_mutates_self(&arm.body, owner_struct))
+            }
             HirExpr::Binary { left, right, .. }
             | HirExpr::ListFill {
                 value: left,
@@ -7783,7 +8737,7 @@ impl HirLowering {
                         (s_inner.as_ref(), d_inner.as_ref()),
                         (TyKind::List(a), TyKind::List(b)) if **a == TyKind::Any || **b == TyKind::Any
                     )
-                    || (s_inner.is_class() && **d_inner == TyKind::Object)
+                    || ((s_inner.is_class() || s_inner.is_enum()) && **d_inner == TyKind::Object)
             }
             (non_null_src, TyKind::Nullable(d_inner)) => {
                 self.is_assignable_to(non_null_src, d_inner)
@@ -7791,7 +8745,7 @@ impl HirLowering {
             (TyKind::List(s_elem), TyKind::List(d_elem)) => {
                 **s_elem == TyKind::Any || **d_elem == TyKind::Any || s_elem == d_elem
             }
-            (TyKind::Class(_), TyKind::Object) => true,
+            (TyKind::Class(_) | TyKind::Enum(_), TyKind::Object) => true,
             _ => false,
         }
     }
@@ -8025,7 +8979,8 @@ impl HirLowering {
                 self.are_equality_comparable(inner, other)
             }
             (TyKind::List(a), TyKind::List(b)) => **a == TyKind::Any || **b == TyKind::Any || a == b,
-            (TyKind::Class(_), TyKind::Object) | (TyKind::Object, TyKind::Class(_)) => true,
+            (TyKind::Class(_) | TyKind::Enum(_), TyKind::Object)
+            | (TyKind::Object, TyKind::Class(_) | TyKind::Enum(_)) => true,
             _ => false,
         }
     }
@@ -8196,6 +9151,15 @@ impl HirLowering {
                         Self::collect_ast_return_spans(eb, value_returns, bare_returns);
                     }
                 }
+                ast::Stmt::Match(m) => {
+                    for arm in &m.arms {
+                        let tmp_block = ast::Block {
+                            stmts: vec![(*arm.body).clone()],
+                            span: arm.span,
+                        };
+                        Self::collect_ast_return_spans(&tmp_block, value_returns, bare_returns);
+                    }
+                }
                 ast::Stmt::While(w) => {
                     Self::collect_ast_return_spans(&w.body, value_returns, bare_returns);
                 }
@@ -8308,6 +9272,21 @@ impl HirLowering {
                         Self::find_direct_recursive_call_span(fin, fn_name, owner_class)
                     })
                 }),
+            ast::Stmt::Match(m) => Self::find_recursive_call_in_expr(
+                &m.scrutinee,
+                fn_name,
+                owner_class,
+            )
+            .or_else(|| {
+                for arm in &m.arms {
+                    if let Some(sp) =
+                        Self::find_recursive_call_in_stmt(&arm.body, fn_name, owner_class)
+                    {
+                        return Some(sp);
+                    }
+                }
+                None
+            }),
             ast::Stmt::Raise(r) => {
                 Self::find_recursive_call_in_expr(&r.expr, fn_name, owner_class)
             }
@@ -8438,6 +9417,20 @@ impl HirLowering {
                 }
                 None
             }
+            ast::ExprKind::Match { scrutinee, arms } => {
+                if let Some(sp) = Self::find_recursive_call_in_expr(scrutinee, fn_name, owner_class)
+                {
+                    return Some(sp);
+                }
+                for arm in arms {
+                    if let Some(sp) =
+                        Self::find_recursive_call_in_expr(&arm.body, fn_name, owner_class)
+                    {
+                        return Some(sp);
+                    }
+                }
+                None
+            }
             _ => None,
         }
     }
@@ -8487,8 +9480,8 @@ impl HirLowering {
         }
     }
 
-    fn ast_block_has_return_or_throw(block: &ast::Block) -> bool {
-        block.stmts.iter().any(|s| match s {
+    fn ast_stmt_has_return_or_throw(s: &ast::Stmt) -> bool {
+        match s {
             ast::Stmt::Return(_) | ast::Stmt::Raise(_) | ast::Stmt::Giveup(_) => true,
             ast::Stmt::If(i) => {
                 Self::ast_block_has_return_or_throw(&i.body)
@@ -8499,6 +9492,10 @@ impl HirLowering {
                         .as_ref()
                         .map_or(false, Self::ast_block_has_return_or_throw)
             }
+            ast::Stmt::Match(m) => m
+                .arms
+                .iter()
+                .any(|arm| Self::ast_stmt_has_return_or_throw(&arm.body)),
             ast::Stmt::While(w) => Self::ast_block_has_return_or_throw(&w.body),
             ast::Stmt::For(f) => Self::ast_block_has_return_or_throw(&f.body),
             ast::Stmt::Block(b) => Self::ast_block_has_return_or_throw(b),
@@ -8512,7 +9509,11 @@ impl HirLowering {
                         .map_or(false, Self::ast_block_has_return_or_throw)
             }
             _ => false,
-        })
+        }
+    }
+
+    fn ast_block_has_return_or_throw(block: &ast::Block) -> bool {
+        block.stmts.iter().any(Self::ast_stmt_has_return_or_throw)
     }
 
     fn validate_and_infer_unannotated_returns(
@@ -8652,6 +9653,15 @@ impl HirLowering {
                     self.coerce_list_returns_in_hir_stmts(except_body, inferred, target_elem_ty);
                     self.coerce_list_returns_in_hir_stmts(finally_body, inferred, target_elem_ty);
                 }
+                HirStmt::Match { arms, .. } => {
+                    for arm in arms {
+                        self.coerce_list_returns_in_hir_stmts(
+                            &mut arm.body,
+                            inferred,
+                            target_elem_ty,
+                        );
+                    }
+                }
                 _ => {}
             }
         }
@@ -8697,6 +9707,11 @@ impl HirLowering {
                     self.coerce_scalar_nullable_returns_in_hir_stmts(except_body, target_ty);
                     self.coerce_scalar_nullable_returns_in_hir_stmts(finally_body, target_ty);
                 }
+                HirStmt::Match { arms, .. } => {
+                    for arm in arms {
+                        self.coerce_scalar_nullable_returns_in_hir_stmts(&mut arm.body, target_ty);
+                    }
+                }
                 _ => {}
             }
         }
@@ -8738,6 +9753,11 @@ impl HirLowering {
                     Self::coerce_int_returns_in_hir_stmts(except_body);
                     Self::coerce_int_returns_in_hir_stmts(finally_body);
                 }
+                HirStmt::Match { arms, .. } => {
+                    for arm in arms {
+                        Self::coerce_int_returns_in_hir_stmts(&mut arm.body);
+                    }
+                }
                 _ => {}
             }
         }
@@ -8773,6 +9793,11 @@ impl HirLowering {
                     Self::collect_hir_return_types(body, out);
                     Self::collect_hir_return_types(except_body, out);
                     Self::collect_hir_return_types(finally_body, out);
+                }
+                HirStmt::Match { arms, .. } => {
+                    for arm in arms {
+                        Self::collect_hir_return_types(&arm.body, out);
+                    }
                 }
                 _ => {}
             }
@@ -9019,6 +10044,43 @@ impl HirLowering {
                         out,
                     );
                 }
+                ast::Stmt::Match(m) => {
+                    for arm in &m.arms {
+                        let mut arm_env = env.clone();
+                        let mut arm_weak = weak_vars.clone();
+                        if let ast::MatchPattern::EnumVariant {
+                            enum_name,
+                            variant_name,
+                            bindings,
+                            ..
+                        } = &arm.pattern
+                        {
+                            if let Some(def) = self.enum_defs.get(&enum_name.node) {
+                                if let Some(v) =
+                                    def.variants.iter().find(|v| v.name == variant_name.node)
+                                {
+                                    for (b, ty) in bindings.iter().zip(v.payload_tys.iter()) {
+                                        if b.node != "_" {
+                                            arm_weak.remove(&b.node);
+                                            arm_env.insert(b.node.clone(), ty.clone());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let tmp_block = ast::Block {
+                            stmts: vec![(*arm.body).clone()],
+                            span: arm.span,
+                        };
+                        self.collect_block_return_tys_pass1(
+                            &tmp_block,
+                            &mut arm_env,
+                            &mut arm_weak,
+                            owner_class,
+                            out,
+                        );
+                    }
+                }
                 ast::Stmt::Try(t) => {
                     let mut inner_env = env.clone();
                     let mut inner_weak = weak_vars.clone();
@@ -9190,7 +10252,11 @@ impl HirLowering {
                         && !self.is_local_or_captured_var(name)
                         && self.enums.contains_key(name) =>
                 {
-                    Some(TyKind::Int64)
+                    if self.enum_defs.get(name).map_or(false, |d| d.has_payload) {
+                        Some(TyKind::Enum(name.clone()))
+                    } else {
+                        Some(TyKind::Int64)
+                    }
                 }
                 ast::ExprKind::Ident(name)
                     if !env.contains_key(name)
@@ -9326,6 +10392,11 @@ impl HirLowering {
                                         return Some(ty.clone());
                                     }
                                 }
+                            } else if let Some(def) = self.enum_defs.get(name) {
+                                if def.has_payload {
+                                    return Some(TyKind::Enum(name.clone()));
+                                }
+                                return Some(TyKind::Int64);
                             } else if !self.enums.contains_key(name) {
                                 if let Some(cinfo) = self
                                     .qualified_module_consts
@@ -9385,6 +10456,37 @@ impl HirLowering {
                     _ => None,
                 },
             },
+            ast::ExprKind::Match { arms, .. } => {
+                let mut arm_tys = Vec::new();
+                for arm in arms {
+                    let mut arm_env = env.clone();
+                    if let ast::MatchPattern::EnumVariant {
+                        enum_name,
+                        variant_name,
+                        bindings,
+                        ..
+                    } = &arm.pattern
+                    {
+                        if let Some(def) = self.enum_defs.get(&enum_name.node) {
+                            if let Some(v) =
+                                def.variants.iter().find(|v| v.name == variant_name.node)
+                            {
+                                for (b, ty) in bindings.iter().zip(v.payload_tys.iter()) {
+                                    if b.node != "_" {
+                                        arm_env.insert(b.node.clone(), ty.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(ty) =
+                        self.infer_ast_expr_ty(&arm.body, &arm_env, owner_class, known_fields)
+                    {
+                        arm_tys.push(ty);
+                    }
+                }
+                Self::unify_return_types(&arm_tys)
+            }
             ast::ExprKind::Await(inner) => {
                 if let ast::ExprKind::Call { callee, .. } = &inner.node {
                     if let ast::ExprKind::Ident(fn_name) = &callee.node {
@@ -9471,6 +10573,8 @@ impl HirLowering {
                     Some('n') => result.push('\n'),
                     Some('t') => result.push('\t'),
                     Some('r') => result.push('\r'),
+                    Some('b') => result.push('\x08'),
+                    Some('f') => result.push('\x0c'),
                     Some('\\') => result.push('\\'),
                     Some('"') => result.push('"'),
                     Some('\'') => result.push('\''),
@@ -9499,6 +10603,8 @@ impl HirLowering {
                 Some('n') => '\n',
                 Some('t') => '\t',
                 Some('r') => '\r',
+                Some('b') => '\x08',
+                Some('f') => '\x0c',
                 Some('\\') => '\\',
                 Some('\'') => '\'',
                 Some('0') => '\0',

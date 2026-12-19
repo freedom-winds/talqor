@@ -791,7 +791,7 @@ fn ty_is_open_scc(ty: &TyKind, layouts: &BTreeMap<String, MirTypeLayout>) -> boo
         | TyKind::Task
         | TyKind::PyObject => true,
         TyKind::List(elem) => ty_is_open_scc(elem, layouts),
-        TyKind::Class(name) => match layouts.get(name) {
+        TyKind::Class(name) | TyKind::Enum(name) => match layouts.get(name) {
             None => true,
             Some(layout) => (layout.flags & META_HAS_DYNAMIC_TAGS) != 0,
         },
@@ -885,7 +885,7 @@ fn layout_ty_is_leaf_strict(
         | TyKind::Iterator
         | TyKind::Task
         | TyKind::PyObject => false,
-        TyKind::Class(name) => {
+        TyKind::Class(name) | TyKind::Enum(name) => {
             if !active.insert(name.clone()) {
                 return false;
             }
@@ -908,6 +908,9 @@ fn layout_ty_is_leaf_strict(
                         MirFieldStorageKind::ArcPtr { .. } => {
                             layout_ty_is_leaf_strict(&field.ty, layouts, active)
                         }
+                        MirFieldStorageKind::EnumPayload { payload_tys } => payload_tys
+                            .iter()
+                            .all(|pty| layout_ty_is_leaf_strict(pty, layouts, active)),
                     })
             });
             active.remove(name);
@@ -1292,6 +1295,7 @@ fn concrete_type_discriminant(ty: &TyKind, layouts: &BTreeMap<String, MirTypeLay
         TyKind::Tensor => Some(8),
         TyKind::Class(_) => Some(9),
         TyKind::List(_) => Some(10),
+        TyKind::Enum(_) => Some(11),
         _ => None,
     }
 }
@@ -1314,6 +1318,7 @@ fn concrete_types_disjoint(
     }
     match (a, b) {
         (TyKind::Class(na), TyKind::Class(nb)) => na != nb,
+        (TyKind::Enum(na), TyKind::Enum(nb)) => na != nb,
         (TyKind::List(ea), TyKind::List(eb)) => concrete_types_disjoint(ea, eb, layouts),
         _ => false,
     }

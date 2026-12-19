@@ -17,6 +17,7 @@
   "if"
   "elif"
   "else"
+  "match"
   "while"
   "for"
   "in"
@@ -78,6 +79,7 @@
 (structure_declaration name: (identifier) @type)
 (enum_declaration name: (identifier) @type)
 (enum_variant name: (identifier) @constant)
+(enum_variant_pattern enum: (identifier) @type variant: (identifier) @constant)
 (struct_literal type: (identifier) @type)
 
 (variable_declaration name: (identifier) @variable)

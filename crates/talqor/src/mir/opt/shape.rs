@@ -162,7 +162,7 @@ fn operand_has_shape_ref(
             operand_shape(analysis, operand),
             Some(RuntimeShape::String | RuntimeShape::StringBuilderCandidate)
         ),
-        TyKind::Object | TyKind::Class(_) => matches!(
+        TyKind::Object | TyKind::Class(_) | TyKind::Enum(_) => matches!(
             operand_shape(analysis, operand),
             Some(RuntimeShape::ShortLivedObject)
         ),

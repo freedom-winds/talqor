@@ -70,6 +70,7 @@ enum VertexKey {
     /// Ordered first so the SCC containing `v_top` always maps to `SCC_ID_UNIVERSAL = 0`.
     Universal,
     Class(String),
+    Enum(String),
     List(String),
 }
 
@@ -97,8 +98,12 @@ pub fn compute_type_sccs(layouts: &BTreeMap<String, MirTypeLayout>) -> TypeSccGr
     keys.push(VertexKey::Universal);
     key_to_id.insert(VertexKey::Universal, 0);
 
-    for name in layouts.keys() {
-        let key = VertexKey::Class(name.clone());
+    for (name, layout) in layouts {
+        let key = if layout.is_enum() {
+            VertexKey::Enum(name.clone())
+        } else {
+            VertexKey::Class(name.clone())
+        };
         let id = keys.len();
         keys.push(key.clone());
         key_to_id.insert(key, id);
@@ -106,19 +111,22 @@ pub fn compute_type_sccs(layouts: &BTreeMap<String, MirTypeLayout>) -> TypeSccGr
 
     for layout in layouts.values() {
         for field in &layout.fields {
-            if matches!(
-                field.storage,
+            match &field.storage {
                 MirFieldStorageKind::WeakPtr
-                    | MirFieldStorageKind::ScalarI64
-                    | MirFieldStorageKind::ScalarF64
-                    | MirFieldStorageKind::ScalarBool
-                    | MirFieldStorageKind::ScalarNullable
-                    | MirFieldStorageKind::DynamicAny
-            ) {
-                continue;
-            }
-            if matches!(field.storage, MirFieldStorageKind::ArcPtr { .. }) {
-                collect_list_vertices(&field.ty, layouts, &mut list_elem_tys);
+                | MirFieldStorageKind::ScalarI64
+                | MirFieldStorageKind::ScalarF64
+                | MirFieldStorageKind::ScalarBool
+                | MirFieldStorageKind::ScalarNullable
+                | MirFieldStorageKind::DynamicAny
+                | MirFieldStorageKind::InlineStruct { .. } => {}
+                MirFieldStorageKind::ArcPtr { .. } => {
+                    collect_list_vertices(&field.ty, layouts, &mut list_elem_tys);
+                }
+                MirFieldStorageKind::EnumPayload { payload_tys } => {
+                    for pty in payload_tys {
+                        collect_list_vertices(pty, layouts, &mut list_elem_tys);
+                    }
+                }
             }
         }
     }
@@ -145,7 +153,12 @@ pub fn compute_type_sccs(layouts: &BTreeMap<String, MirTypeLayout>) -> TypeSccGr
     }
 
     for (name, layout) in layouts {
-        let u = key_to_id[&VertexKey::Class(name.clone())];
+        let key = if layout.is_enum() {
+            VertexKey::Enum(name.clone())
+        } else {
+            VertexKey::Class(name.clone())
+        };
+        let u = key_to_id[&key];
         if (layout.flags & META_HAS_DYNAMIC_TAGS) != 0 {
             adj_sets[u].insert(0);
         }
@@ -245,7 +258,11 @@ pub fn compute_type_sccs(layouts: &BTreeMap<String, MirTypeLayout>) -> TypeSccGr
 pub fn sharpen_meta_may_cycle(layouts: &mut BTreeMap<String, MirTypeLayout>) -> TypeSccGraph {
     let graph = compute_type_sccs(layouts);
     for (name, layout) in layouts.iter_mut() {
-        let (_, is_cyclic) = graph.scc_of_class(name);
+        let (_, is_cyclic) = if layout.is_enum() {
+            graph.scc_of_enum(name)
+        } else {
+            graph.scc_of_class(name)
+        };
         if is_cyclic {
             layout.flags |= META_MAY_CYCLE;
         } else {
@@ -271,6 +288,14 @@ impl TypeSccGraph {
     /// `(SCC_ID_UNIVERSAL, true)`.
     pub fn scc_of_class(&self, name: &str) -> (SccId, bool) {
         match self.vertex_to_scc.get(&VertexKey::Class(name.to_string())) {
+            Some(&id) => (id, self.is_scc_cyclic(id)),
+            None => (SCC_ID_UNIVERSAL, true),
+        }
+    }
+
+    /// Returns `(scc_id, is_cyclic)` for a nominal payload enum name.
+    pub fn scc_of_enum(&self, name: &str) -> (SccId, bool) {
+        match self.vertex_to_scc.get(&VertexKey::Enum(name.to_string())) {
             Some(&id) => (id, self.is_scc_cyclic(id)),
             None => (SCC_ID_UNIVERSAL, true),
         }
@@ -302,6 +327,7 @@ impl TypeSccGraph {
             | TyKind::Task
             | TyKind::PyObject => (SCC_ID_UNIVERSAL, true),
             TyKind::Class(name) => self.scc_of_class(name),
+            TyKind::Enum(name) => self.scc_of_enum(name),
             TyKind::List(elem) => {
                 if self.is_leaf_ty(elem) {
                     let key = format!("list[leaf:{}]", self.canonical_label(elem.non_null()));
@@ -354,6 +380,11 @@ impl TypeSccGraph {
                 .get(&VertexKey::Class(name.clone()))
                 .and_then(|&id| self.scc_leaf.get(id as usize).copied())
                 .unwrap_or(false),
+            TyKind::Enum(name) => self
+                .vertex_to_scc
+                .get(&VertexKey::Enum(name.clone()))
+                .and_then(|&id| self.scc_leaf.get(id as usize).copied())
+                .unwrap_or(false),
             TyKind::List(elem) => self.is_leaf_ty(elem),
             TyKind::Nullable(_) => unreachable!("non_null() unwraps all Nullable layers"),
         }
@@ -386,6 +417,13 @@ impl TypeSccGraph {
                     None
                 }
             }
+            TyKind::Enum(name) => {
+                if self.vertex_to_scc.contains_key(&VertexKey::Enum(name.clone())) {
+                    Some(format!("enum:{name}"))
+                } else {
+                    None
+                }
+            }
             TyKind::List(inner) => {
                 if self.is_leaf_ty(inner) {
                     None
@@ -401,6 +439,7 @@ impl TypeSccGraph {
     fn canonical_label(&self, ty: &TyKind) -> String {
         match ty.non_null() {
             TyKind::Class(name) => format!("class:{name}"),
+            TyKind::Enum(name) => format!("enum:{name}"),
             TyKind::List(inner) => format!("list[{}]", self.canonical_label(inner.non_null())),
             other => primitive_leaf_label(other).to_string(),
         }
@@ -463,11 +502,20 @@ fn canonical_elem_key_with_layouts(
             Some(_) => TypeTarget::Vertex(VertexKey::Class(name.clone())),
             None => TypeTarget::Universal,
         },
+        TyKind::Enum(name) => match layouts.get(name) {
+            Some(layout) if (layout.flags & META_HAS_DYNAMIC_TAGS) != 0 => TypeTarget::Universal,
+            Some(layout) if layout.is_enum() => TypeTarget::Vertex(VertexKey::Enum(name.clone())),
+            Some(_) => TypeTarget::Vertex(VertexKey::Class(name.clone())),
+            None => TypeTarget::Universal,
+        },
         TyKind::List(inner) => match canonical_elem_key_with_layouts(inner, layouts) {
             TypeTarget::Leaf => TypeTarget::Leaf,
             TypeTarget::Universal => TypeTarget::Universal,
             TypeTarget::Vertex(VertexKey::Class(name)) => {
                 TypeTarget::Vertex(VertexKey::List(format!("class:{name}")))
+            }
+            TypeTarget::Vertex(VertexKey::Enum(name)) => {
+                TypeTarget::Vertex(VertexKey::List(format!("enum:{name}")))
             }
             TypeTarget::Vertex(VertexKey::List(inner_key)) => {
                 TypeTarget::Vertex(VertexKey::List(format!("list[{inner_key}]")))
@@ -548,6 +596,20 @@ fn collect_layout_edges(
                     TypeTarget::Vertex(target_key) => {
                         let target = key_to_id.get(&target_key).copied().unwrap_or(0);
                         adj_sets[owner].insert(target);
+                    }
+                }
+            }
+            MirFieldStorageKind::EnumPayload { payload_tys } => {
+                for pty in payload_tys {
+                    match classify_ty(pty.non_null(), layouts) {
+                        TypeTarget::Leaf => {}
+                        TypeTarget::Universal => {
+                            adj_sets[owner].insert(0);
+                        }
+                        TypeTarget::Vertex(target_key) => {
+                            let target = key_to_id.get(&target_key).copied().unwrap_or(0);
+                            adj_sets[owner].insert(target);
+                        }
                     }
                 }
             }
@@ -902,5 +964,159 @@ mod tests {
             ReachabilityState::MayCycle(1).join(ReachabilityState::MayCycle(2)),
             ReachabilityState::MayCycle(SCC_ID_UNIVERSAL)
         );
+    }
+
+    #[test]
+    fn milestone_4a_enum_type_scc_closed_and_leaf() {
+        let mut layouts = BTreeMap::new();
+        // Closed recursive `JsonValue` <-> `JsonObject` <-> `list[JsonValue]`
+        let json_obj = make_class(
+            "JsonObject",
+            1,
+            0,
+            vec![
+                make_field(
+                    0,
+                    "names",
+                    TyKind::list_of(TyKind::String),
+                    MirFieldStorageKind::ArcPtr { tag: TAG_LIST },
+                ),
+                make_field(
+                    1,
+                    "values",
+                    TyKind::list_of(TyKind::Enum("JsonValue".into())),
+                    MirFieldStorageKind::ArcPtr { tag: TAG_LIST },
+                ),
+            ],
+        );
+        let json_val = MirTypeLayout {
+            name: "JsonValue".into(),
+            type_id: 2,
+            is_structure: false,
+            header_bytes: 24,
+            num_slots: 3,
+            byte_size: 48,
+            flags: 0,
+            slot_tags: vec![
+                crate::runtime::TAG_INT,
+                crate::runtime::SLOT_TAG_DYNAMIC_PAYLOAD,
+                crate::runtime::SLOT_TAG_DYNAMIC_TAG,
+            ],
+            fields: vec![
+                make_field(0, "__disc", TyKind::Int64, MirFieldStorageKind::ScalarI64),
+                MirFieldLayout {
+                    name: "__payload_0".into(),
+                    ty: TyKind::Any,
+                    field_idx: 1,
+                    slot_offset: 1,
+                    num_slots: 2,
+                    byte_offset: 32,
+                    storage: MirFieldStorageKind::EnumPayload {
+                        payload_tys: vec![
+                            TyKind::Bool,
+                            TyKind::String,
+                            TyKind::list_of(TyKind::Enum("JsonValue".into())),
+                            TyKind::Class("JsonObject".into()),
+                        ],
+                    },
+                },
+            ],
+        };
+        // Non-recursive acyclic leaf `RbKey` with scalar + value-struct `Vector2D`
+        let vec2 = MirTypeLayout {
+            name: "Vector2D".into(),
+            type_id: 3,
+            is_structure: true,
+            header_bytes: 24,
+            num_slots: 2,
+            byte_size: 40,
+            flags: crate::runtime::META_IS_STRUCTURE | crate::runtime::META_NO_ARC_SLOTS,
+            slot_tags: vec![crate::runtime::TAG_FLOAT, crate::runtime::TAG_FLOAT],
+            fields: vec![
+                make_field(0, "x", TyKind::Float64, MirFieldStorageKind::ScalarF64),
+                make_field(1, "y", TyKind::Float64, MirFieldStorageKind::ScalarF64),
+            ],
+        };
+        let rb_key = MirTypeLayout {
+            name: "RbKey".into(),
+            type_id: 4,
+            is_structure: false,
+            header_bytes: 24,
+            num_slots: 3,
+            byte_size: 48,
+            flags: 0,
+            slot_tags: vec![
+                crate::runtime::TAG_INT,
+                crate::runtime::SLOT_TAG_DYNAMIC_PAYLOAD,
+                crate::runtime::SLOT_TAG_DYNAMIC_TAG,
+            ],
+            fields: vec![
+                make_field(0, "__disc", TyKind::Int64, MirFieldStorageKind::ScalarI64),
+                MirFieldLayout {
+                    name: "__payload_0".into(),
+                    ty: TyKind::Any,
+                    field_idx: 1,
+                    slot_offset: 1,
+                    num_slots: 2,
+                    byte_offset: 32,
+                    storage: MirFieldStorageKind::EnumPayload {
+                        payload_tys: vec![TyKind::Int64, TyKind::Class("Vector2D".into())],
+                    },
+                },
+            ],
+        };
+        // Open enum with `Any` payload must enter `SCC_ID_UNIVERSAL`.
+        let dyn_enum = MirTypeLayout {
+            name: "DynBox".into(),
+            type_id: 5,
+            is_structure: false,
+            header_bytes: 24,
+            num_slots: 3,
+            byte_size: 48,
+            flags: 0,
+            slot_tags: vec![
+                crate::runtime::TAG_INT,
+                crate::runtime::SLOT_TAG_DYNAMIC_PAYLOAD,
+                crate::runtime::SLOT_TAG_DYNAMIC_TAG,
+            ],
+            fields: vec![
+                make_field(0, "__disc", TyKind::Int64, MirFieldStorageKind::ScalarI64),
+                MirFieldLayout {
+                    name: "__payload_0".into(),
+                    ty: TyKind::Any,
+                    field_idx: 1,
+                    slot_offset: 1,
+                    num_slots: 2,
+                    byte_offset: 32,
+                    storage: MirFieldStorageKind::EnumPayload {
+                        payload_tys: vec![TyKind::Any],
+                    },
+                },
+            ],
+        };
+        layouts.insert("JsonObject".into(), json_obj);
+        layouts.insert("JsonValue".into(), json_val);
+        layouts.insert("Vector2D".into(), vec2);
+        layouts.insert("RbKey".into(), rb_key);
+        layouts.insert("DynBox".into(), dyn_enum);
+
+        let graph = sharpen_meta_may_cycle(&mut layouts);
+
+        let (jv_scc, jv_cyc) = graph.scc_of_enum("JsonValue");
+        let (jo_scc, jo_cyc) = graph.scc_of_class("JsonObject");
+        assert!(jv_cyc && jo_cyc, "JsonValue and JsonObject must form a cyclic SCC");
+        assert_eq!(jv_scc, jo_scc, "JsonValue and JsonObject must share the same closed SCC");
+        assert_ne!(jv_scc, SCC_ID_UNIVERSAL, "closed recursive JsonValue must NOT collapse into SCC_ID_UNIVERSAL");
+        assert_ne!(layouts["JsonValue"].flags & META_MAY_CYCLE, 0);
+        assert_ne!(layouts["JsonObject"].flags & META_MAY_CYCLE, 0);
+
+        let (rk_scc, rk_cyc) = graph.scc_of_enum("RbKey");
+        assert!(!rk_cyc, "RbKey(int | Vector2D) must be acyclic");
+        assert_ne!(rk_scc, SCC_ID_UNIVERSAL);
+        assert_eq!(layouts["RbKey"].flags & META_MAY_CYCLE, 0);
+        assert!(graph.is_leaf_ty(&TyKind::Enum("RbKey".into())));
+
+        assert_eq!(graph.scc_of_enum("DynBox"), (SCC_ID_UNIVERSAL, true));
+        assert_ne!(layouts["DynBox"].flags & META_MAY_CYCLE, 0);
     }
 }

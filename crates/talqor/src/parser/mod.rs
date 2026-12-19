@@ -31,6 +31,7 @@ pub struct Parser<'src, 'd> {
     diag: &'d mut DiagnosticBag,
     paren_depth: u32,
     allow_struct_literal: bool,
+    in_match_arm: bool,
 }
 
 impl<'src, 'd> Parser<'src, 'd> {
@@ -42,6 +43,7 @@ impl<'src, 'd> Parser<'src, 'd> {
             diag,
             paren_depth: 0,
             allow_struct_literal: true,
+            in_match_arm: false,
         }
     }
 
@@ -101,11 +103,14 @@ impl<'src, 'd> Parser<'src, 'd> {
     fn with_braces<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         let prev_paren = self.paren_depth;
         let prev_struct = self.allow_struct_literal;
+        let prev_match_arm = self.in_match_arm;
         self.paren_depth = 0;
         self.allow_struct_literal = true;
+        self.in_match_arm = false;
         let out = f(self);
         self.paren_depth = prev_paren;
         self.allow_struct_literal = prev_struct;
+        self.in_match_arm = prev_match_arm;
         out
     }
 
@@ -119,6 +124,9 @@ impl<'src, 'd> Parser<'src, 'd> {
 
     fn expect_stmt_end(&mut self) {
         if self.eat(TokenKind::Semicolon).is_some() {
+            return;
+        }
+        if self.in_match_arm && self.at(TokenKind::Comma) {
             return;
         }
         if self.at(TokenKind::RBrace)
@@ -1290,6 +1298,7 @@ impl<'src, 'd> Parser<'src, 'd> {
             | TokenKind::KwLocal
             | TokenKind::KwWeak => Some(Stmt::VarDecl(self.parse_var_decl())),
             TokenKind::KwIf => Some(Stmt::If(self.parse_if_stmt())),
+            TokenKind::KwMatch => Some(Stmt::Match(self.parse_match_stmt())),
             TokenKind::KwWhile => Some(Stmt::While(self.parse_while_stmt())),
             TokenKind::KwFor => Some(Stmt::For(self.parse_for_stmt())),
             TokenKind::KwBreak => {
@@ -1364,6 +1373,226 @@ impl<'src, 'd> Parser<'src, 'd> {
         }
     }
 
+    fn parse_match_pattern(&mut self) -> MatchPattern {
+        let start = self.current_pos();
+        match self.peek_kind() {
+            TokenKind::Identifier => {
+                let tok = self.advance();
+                if tok.text == "_" && !self.at(TokenKind::Dot) {
+                    return MatchPattern::Wildcard(tok.span);
+                }
+                if self.eat(TokenKind::Dot).is_some() {
+                    let enum_name = Spanned::new(tok.text, tok.span);
+                    let var_tok = self.expect(TokenKind::Identifier);
+                    let variant_name = Spanned::new(var_tok.text, var_tok.span);
+                    let mut bindings = Vec::new();
+                    let mut has_parens = false;
+                    if self.eat(TokenKind::LParen).is_some() {
+                        has_parens = true;
+                        self.with_parens(|p| {
+                            if !p.at(TokenKind::RParen) {
+                                let b = p.expect(TokenKind::Identifier);
+                                bindings.push(Spanned::new(b.text, b.span));
+                                while p.eat(TokenKind::Comma).is_some() {
+                                    if p.at(TokenKind::RParen) {
+                                        break;
+                                    }
+                                    let b = p.expect(TokenKind::Identifier);
+                                    bindings.push(Spanned::new(b.text, b.span));
+                                }
+                            }
+                        });
+                        self.expect(TokenKind::RParen);
+                    }
+                    let span = self.span_from(start);
+                    MatchPattern::EnumVariant {
+                        enum_name,
+                        variant_name,
+                        bindings,
+                        has_parens,
+                        span,
+                    }
+                } else {
+                    self.diag.error(
+                        tok.span,
+                        format!(
+                            "expected enum pattern '{}.Variant', literal, or '_' in match arm",
+                            tok.text
+                        ),
+                    );
+                    MatchPattern::Wildcard(tok.span)
+                }
+            }
+            TokenKind::Minus => {
+                self.advance();
+                if self.at(TokenKind::IntLiteral) {
+                    let lit = self.advance();
+                    let span = self.span_from(start);
+                    MatchPattern::IntLiteral {
+                        negated: true,
+                        value: lit.text,
+                        span,
+                    }
+                } else if self.at(TokenKind::FloatLiteral) {
+                    let lit = self.advance();
+                    let span = self.span_from(start);
+                    MatchPattern::FloatLiteral {
+                        negated: true,
+                        value: lit.text,
+                        span,
+                    }
+                } else {
+                    let tok = self.peek().clone();
+                    self.diag.error(
+                        tok.span,
+                        "expected integer or float literal after '-' in match pattern",
+                    );
+                    MatchPattern::Wildcard(self.span_from(start))
+                }
+            }
+            TokenKind::IntLiteral => {
+                let lit = self.advance();
+                MatchPattern::IntLiteral {
+                    negated: false,
+                    value: lit.text,
+                    span: lit.span,
+                }
+            }
+            TokenKind::FloatLiteral => {
+                let lit = self.advance();
+                MatchPattern::FloatLiteral {
+                    negated: false,
+                    value: lit.text,
+                    span: lit.span,
+                }
+            }
+            TokenKind::KwTrue => {
+                let tok = self.advance();
+                MatchPattern::BoolLiteral(true, tok.span)
+            }
+            TokenKind::KwFalse => {
+                let tok = self.advance();
+                MatchPattern::BoolLiteral(false, tok.span)
+            }
+            TokenKind::StringLiteral => {
+                let tok = self.advance();
+                MatchPattern::StringLiteral(tok.text, tok.span)
+            }
+            TokenKind::KwNone => {
+                let tok = self.advance();
+                MatchPattern::NoneLiteral(tok.span)
+            }
+            _ => {
+                let tok = self.advance();
+                self.diag.error(
+                    tok.span,
+                    format!(
+                        "expected match pattern (enum variant, literal, or '_'), found {:?}",
+                        tok.kind
+                    ),
+                );
+                MatchPattern::Wildcard(tok.span)
+            }
+        }
+    }
+
+    fn parse_match_stmt(&mut self) -> MatchStmt {
+        let start = self.current_pos();
+        self.advance(); // match
+        let scrutinee = self.parse_header_expr();
+        self.expect(TokenKind::LBrace);
+        let arms = self.with_braces(|p| {
+            let mut arms = Vec::new();
+            while !p.at(TokenKind::RBrace) && !p.at(TokenKind::Eof) {
+                if p.eat(TokenKind::Comma).is_some() || p.eat(TokenKind::Semicolon).is_some() {
+                    continue;
+                }
+                if p.at(TokenKind::RBrace) || p.at(TokenKind::Eof) {
+                    break;
+                }
+                let arm_start = p.current_pos();
+                let pattern = p.parse_match_pattern();
+                p.expect(TokenKind::FatArrow);
+                let body = if p.at(TokenKind::LBrace) {
+                    Stmt::Block(p.parse_block())
+                } else {
+                    let prev_in_match_arm = p.in_match_arm;
+                    p.in_match_arm = true;
+                    let stmt = p.parse_stmt().unwrap_or_else(|| {
+                        let tok = p.advance();
+                        p.diag.error(
+                            tok.span,
+                            format!("expected statement or block in match arm, found {:?}", tok.kind),
+                        );
+                        Stmt::Block(Block {
+                            stmts: Vec::new(),
+                            span: tok.span,
+                        })
+                    });
+                    p.in_match_arm = prev_in_match_arm;
+                    stmt
+                };
+                let arm_span = p.span_from(arm_start);
+                arms.push(MatchStmtArm {
+                    pattern,
+                    body: Box::new(body),
+                    span: arm_span,
+                });
+                let _ = p.eat(TokenKind::Comma).or_else(|| p.eat(TokenKind::Semicolon));
+            }
+            arms
+        });
+        self.expect(TokenKind::RBrace);
+        let span = self.span_from(start);
+        MatchStmt {
+            scrutinee,
+            arms,
+            span,
+        }
+    }
+
+    fn parse_match_expr(&mut self, start: Pos) -> Expr {
+        self.advance(); // match
+        let scrutinee = self.parse_header_expr();
+        self.expect(TokenKind::LBrace);
+        let arms = self.with_braces(|p| {
+            let mut arms = Vec::new();
+            while !p.at(TokenKind::RBrace) && !p.at(TokenKind::Eof) {
+                if p.eat(TokenKind::Comma).is_some() || p.eat(TokenKind::Semicolon).is_some() {
+                    continue;
+                }
+                if p.at(TokenKind::RBrace) || p.at(TokenKind::Eof) {
+                    break;
+                }
+                let arm_start = p.current_pos();
+                let pattern = p.parse_match_pattern();
+                p.expect(TokenKind::FatArrow);
+                let body = p.parse_expr();
+                let arm_span = p.span_from(arm_start);
+                arms.push(MatchExprArm {
+                    pattern,
+                    body,
+                    span: arm_span,
+                });
+                if p.eat(TokenKind::Comma).is_none()
+                    && p.eat(TokenKind::Semicolon).is_none()
+                    && !p.at(TokenKind::RBrace)
+                    && !p.at(TokenKind::Eof)
+                    && !p.had_newline_before_peek()
+                {
+                    p.diag.error(
+                        p.peek().span,
+                        "expected ',', ';', or newline after match arm expression",
+                    );
+                }
+            }
+            arms
+        });
+        self.expect(TokenKind::RBrace);
+        let span = self.span_from(start);
+        Box::new(Spanned::new(ExprKind::Match { scrutinee, arms }, span))
+    }
+
     fn parse_while_stmt(&mut self) -> WhileStmt {
         let start = self.current_pos();
         self.advance(); // while
@@ -1399,6 +1628,7 @@ impl<'src, 'd> Parser<'src, 'd> {
         let start = self.current_pos();
         self.advance(); // return
         let value = if !self.at(TokenKind::Semicolon)
+            && !(self.in_match_arm && self.at(TokenKind::Comma))
             && !self.at(TokenKind::RBrace)
             && !self.at(TokenKind::Eof)
             && !self.had_newline_before_peek()
@@ -1759,6 +1989,8 @@ impl<'src, 'd> Parser<'src, 'd> {
                 let span = self.span_from(start);
                 Box::new(Spanned::new(ExprKind::VectorLiteral(elements), span))
             }
+
+            TokenKind::KwMatch => self.parse_match_expr(start),
 
             // Anonymous function: fn (...) -> T { ... } / def func (...) -> T { ... }
             // or: async fn (...) -> T { ... } / async def func (...) -> T { ... }

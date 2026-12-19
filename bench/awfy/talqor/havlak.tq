@@ -1,0 +1,596 @@
+// Official AWFY Talqor Havlak benchmark (loop recognition; inner=1 -> 1605 loops, 5213 nodes).
+// Drafted for Milestone 4A (unit enum + match, class identity ==, cyclic CFG stressing SSCC).
+
+const UNVISITED = 2147483647
+const MAX_NON_BACK_PREDS = 32768
+
+enum BasicBlockClass {
+    Top,
+    NonHeader,
+    Reducible,
+    SelfLoop,
+    Irreducible,
+    Dead,
+    Last,
+}
+
+class BasicBlock {
+    name: int
+    in_edges: list[BasicBlock] = []
+    out_edges: list[BasicBlock] = []
+
+    fn get_num_pred() {
+        return len(self.in_edges)
+    }
+
+    fn add_out_edge(target: BasicBlock) {
+        append(self.out_edges, target)
+    }
+
+    fn add_in_edge(src: BasicBlock) {
+        append(self.in_edges, src)
+    }
+}
+
+class BasicBlockEdge {
+    from_bb: BasicBlock
+    to_bb: BasicBlock
+
+    fn _init(cfg: ControlFlowGraph, from_name: int, to_name: int) {
+        self.from_bb = cfg.create_node(from_name)
+        self.to_bb = cfg.create_node(to_name)
+        self.from_bb.add_out_edge(self.to_bb)
+        self.to_bb.add_in_edge(self.from_bb)
+        cfg.add_edge(self)
+    }
+}
+
+class ControlFlowGraph {
+    start_basic_block: BasicBlock? = none
+    basic_blocks: list[BasicBlock?] = []
+    edge_list: list[BasicBlockEdge] = []
+    num_created = 0
+
+    fn create_node(name: int) {
+        while name >= len(self.basic_blocks) {
+            append(self.basic_blocks, none)
+        }
+        let existing = self.basic_blocks[name]
+        if existing != none {
+            return existing
+        }
+        let node = BasicBlock(name)
+        self.basic_blocks[name] = node
+        self.num_created += 1
+        if self.num_created == 1 {
+            self.start_basic_block = node
+        }
+        return node
+    }
+
+    fn add_edge(edge: BasicBlockEdge) {
+        append(self.edge_list, edge)
+    }
+
+    fn num_nodes() {
+        return self.num_created
+    }
+}
+
+class IntSet {
+    items: list[int] = []
+
+    fn size() {
+        return len(self.items)
+    }
+
+    fn contains(val: int) {
+        for i in 0..len(self.items) {
+            if self.items[i] == val {
+                return true
+            }
+        }
+        return false
+    }
+
+    fn add(val: int) {
+        if not self.contains(val) {
+            append(self.items, val)
+        }
+    }
+}
+
+class SimpleLoop {
+    is_reducible: bool
+    parent: SimpleLoop? = none
+    is_root = false
+    nesting_level = 0
+    depth_level = 0
+    counter = 0
+    basic_blocks: list[BasicBlock] = []
+    children: list[SimpleLoop] = []
+    header: BasicBlock? = none
+
+    fn _init(bb: BasicBlock?, is_reducible: bool) {
+        self.is_reducible = is_reducible
+        self.header = bb
+        if bb != none {
+            self.add_node(bb)
+        }
+    }
+
+    fn add_node(bb: BasicBlock) {
+        for i in 0..len(self.basic_blocks) {
+            if self.basic_blocks[i] == bb {
+                return
+            }
+        }
+        append(self.basic_blocks, bb)
+    }
+
+    fn add_child_loop(child: SimpleLoop) {
+        for i in 0..len(self.children) {
+            if self.children[i] == child {
+                return
+            }
+        }
+        append(self.children, child)
+    }
+
+    fn set_parent(parent: SimpleLoop) {
+        self.parent = parent
+        parent.add_child_loop(self)
+    }
+
+    fn set_nesting_level(level: int) {
+        self.nesting_level = level
+        if level == 0 {
+            self.is_root = true
+        }
+    }
+}
+
+class LoopStructureGraph {
+    loop_counter = 0
+    loops: list[SimpleLoop] = []
+    root: SimpleLoop
+
+    fn _init() {
+        self.root = SimpleLoop(none, true)
+        self.root.set_nesting_level(0)
+        self.root.counter = self.loop_counter
+        self.loop_counter += 1
+        append(self.loops, self.root)
+    }
+
+    fn create_new_loop(bb: BasicBlock?, is_reducible: bool) {
+        let loop = SimpleLoop(bb, is_reducible)
+        loop.counter = self.loop_counter
+        self.loop_counter += 1
+        append(self.loops, loop)
+        return loop
+    }
+
+    fn calculate_nesting_level() {
+        for i in 0..len(self.loops) {
+            let item = self.loops[i]
+            if not item.is_root and item.parent == none {
+                item.set_parent(self.root)
+            }
+        }
+        self.calc_rec(self.root, 0)
+    }
+
+    fn calc_rec(loop: SimpleLoop, depth: int) {
+        loop.depth_level = depth
+        for i in 0..len(loop.children) {
+            let child = loop.children[i]
+            self.calc_rec(child, depth + 1)
+            let cand = 1 + child.nesting_level
+            if cand > loop.nesting_level {
+                loop.set_nesting_level(cand)
+            }
+        }
+    }
+
+    fn num_loops() {
+        return len(self.loops)
+    }
+}
+
+class UnionFindNode {
+    parent: UnionFindNode? = none
+    bb: BasicBlock? = none
+    dfs_number = 0
+    loop: SimpleLoop? = none
+
+    fn init_node(bb: BasicBlock, dfs_num: int) {
+        self.parent = self
+        self.bb = bb
+        self.dfs_number = dfs_num
+        self.loop = none
+    }
+
+    fn find_set() {
+        let node_list: list[UnionFindNode] = []
+        let node = self
+        while true {
+            let p = node.parent
+            if p == none or p == node {
+                break
+            }
+            let gp = p.parent
+            if gp != none and p != gp {
+                append(node_list, node)
+            }
+            node = p
+        }
+        for i in 0..len(node_list) {
+            node_list[i].parent = node
+        }
+        return node
+    }
+}
+
+class IdDictEntry {
+    hash: int
+    key: BasicBlock
+    val: int
+    next: IdDictEntry? = none
+}
+
+class IdentityDict {
+    buckets: list[IdDictEntry?] = [none; 16]
+    size = 0
+
+    fn hash_bb(bb: BasicBlock) {
+        let h = bb.name
+        return h ^^ (h >> 16)
+    }
+
+    fn at(key: BasicBlock) {
+        let h = self.hash_bb(key)
+        let idx = (len(self.buckets) - 1) & h
+        let cur = self.buckets[idx]
+        while cur != none {
+            if cur.hash == h and cur.key == key {
+                return cur.val
+            }
+            cur = cur.next
+        }
+        return UNVISITED
+    }
+
+    fn at_put(key: BasicBlock, val: int) {
+        let h = self.hash_bb(key)
+        let idx = (len(self.buckets) - 1) & h
+        let cur = self.buckets[idx]
+        if cur == none {
+            self.buckets[idx] = IdDictEntry(h, key, val)
+            self.size += 1
+        } else {
+            while cur != none {
+                if cur.hash == h and cur.key == key {
+                    cur.val = val
+                    return
+                }
+                let nxt = cur.next
+                if nxt == none {
+                    cur.next = IdDictEntry(h, key, val)
+                    self.size += 1
+                    break
+                }
+                cur = nxt
+            }
+        }
+        if self.size > len(self.buckets) {
+            self.resize()
+        }
+    }
+
+    fn resize() {
+        let old = self.buckets
+        let old_len = len(old)
+        let fresh: list[IdDictEntry?] = [none; old_len * 2]
+        let mask = old_len * 2 - 1
+        for i in 0..old_len {
+            let cur = old[i]
+            while cur != none {
+                let nxt = cur.next
+                let dst = cur.hash & mask
+                cur.next = fresh[dst]
+                fresh[dst] = cur
+                cur = nxt
+            }
+        }
+        self.buckets = fresh
+    }
+}
+
+class HavlakLoopFinder {
+    cfg: ControlFlowGraph
+    lsg: LoopStructureGraph
+    non_back_preds: list[IntSet] = []
+    back_preds: list[list[int]] = []
+    number = IdentityDict()
+    header: list[int] = []
+    bb_type: list[BasicBlockClass] = []
+    last: list[int] = []
+    nodes: list[UnionFindNode] = []
+
+    fn is_ancestor(w: int, v: int) {
+        return w <= v and v <= self.last[w]
+    }
+
+    fn do_dfs(current_node: BasicBlock, current: int) -> int {
+        self.nodes[current].init_node(current_node, current)
+        self.number.at_put(current_node, current)
+        let last_id = current
+        for i in 0..len(current_node.out_edges) {
+            let target = current_node.out_edges[i]
+            if self.number.at(target) == UNVISITED {
+                last_id = self.do_dfs(target, last_id + 1)
+            }
+        }
+        self.last[current] = last_id
+        return last_id
+    }
+
+    fn find_loops() {
+        let start = self.cfg.start_basic_block
+        if start == none {
+            return
+        }
+        let size = self.cfg.num_nodes()
+        self.non_back_preds = []
+        self.back_preds = []
+        self.number = IdentityDict()
+        self.nodes = []
+        self.header = [0; size]
+        self.bb_type = [BasicBlockClass.Top; size]
+        self.last = [0; size]
+        for i in 0..size {
+            append(self.non_back_preds, IntSet())
+            let empty_bp: list[int] = []
+            append(self.back_preds, empty_bp)
+            append(self.nodes, UnionFindNode())
+        }
+        for i in 0..len(self.cfg.basic_blocks) {
+            let bb = self.cfg.basic_blocks[i]
+            if bb != none {
+                self.number.at_put(bb, UNVISITED)
+            }
+        }
+        self.do_dfs(start, 0)
+
+        for w in 0..size {
+            self.header[w] = 0
+            self.bb_type[w] = BasicBlockClass.NonHeader
+            let node_w = self.nodes[w].bb
+            if node_w == none {
+                self.bb_type[w] = BasicBlockClass.Dead
+            } elif node_w.get_num_pred() > 0 {
+                for j in 0..len(node_w.in_edges) {
+                    let v = self.number.at(node_w.in_edges[j])
+                    if v != UNVISITED {
+                        if self.is_ancestor(w, v) {
+                            append(self.back_preds[w], v)
+                        } else {
+                            self.non_back_preds[w].add(v)
+                        }
+                    }
+                }
+            }
+        }
+
+        let w = size - 1
+        while w >= 0 {
+            let node_pool: list[UnionFindNode] = []
+            let node_w = self.nodes[w].bb
+            if node_w != none {
+                let bp = self.back_preds[w]
+                for i in 0..len(bp) {
+                    let v = bp[i]
+                    if v != w {
+                        append(node_pool, self.nodes[v].find_set())
+                    } else {
+                        self.bb_type[w] = BasicBlockClass.SelfLoop
+                    }
+                }
+                let work_list: list[UnionFindNode] = []
+                for i in 0..len(node_pool) {
+                    append(work_list, node_pool[i])
+                }
+                if len(node_pool) != 0 {
+                    self.bb_type[w] = BasicBlockClass.Reducible
+                }
+                let head = 0
+                while head < len(work_list) {
+                    let x = work_list[head]
+                    head += 1
+                    let nbp = self.non_back_preds[x.dfs_number]
+                    if nbp.size() > MAX_NON_BACK_PREDS {
+                        return
+                    }
+                    for i in 0..len(nbp.items) {
+                        let ydash = self.nodes[nbp.items[i]].find_set()
+                        if not self.is_ancestor(w, ydash.dfs_number) {
+                            self.bb_type[w] = BasicBlockClass.Irreducible
+                            self.non_back_preds[w].add(ydash.dfs_number)
+                        } elif ydash.dfs_number != w {
+                            let found = false
+                            for k in 0..len(node_pool) {
+                                if node_pool[k] == ydash {
+                                    found = true
+                                    break
+                                }
+                            }
+                            if not found {
+                                append(work_list, ydash)
+                                append(node_pool, ydash)
+                            }
+                        }
+                    }
+                }
+            }
+            let is_self = match self.bb_type[w] {
+                BasicBlockClass.SelfLoop => true,
+                _ => false,
+            }
+            if len(node_pool) > 0 or is_self {
+                let is_red = match self.bb_type[w] {
+                    BasicBlockClass.Irreducible => false,
+                    _ => true,
+                }
+                let loop = self.lsg.create_new_loop(node_w, is_red)
+                self.nodes[w].loop = loop
+                for i in 0..len(node_pool) {
+                    let node = node_pool[i]
+                    self.header[node.dfs_number] = w
+                    node.parent = self.nodes[w]
+                    let nl = node.loop
+                    if nl != none {
+                        nl.set_parent(loop)
+                    } else {
+                        let nbb = node.bb
+                        if nbb != none {
+                            loop.add_node(nbb)
+                        }
+                    }
+                }
+            }
+            w -= 1
+        }
+    }
+}
+
+class LoopTesterApp {
+    cfg = ControlFlowGraph()
+    lsg = LoopStructureGraph()
+
+    fn _init() {
+        self.cfg.create_node(0)
+    }
+
+    fn build_diamond(start: int) {
+        BasicBlockEdge(self.cfg, start, start + 1)
+        BasicBlockEdge(self.cfg, start, start + 2)
+        BasicBlockEdge(self.cfg, start + 1, start + 3)
+        BasicBlockEdge(self.cfg, start + 2, start + 3)
+        return start + 3
+    }
+
+    fn build_connect(start: int, stop: int) {
+        BasicBlockEdge(self.cfg, start, stop)
+    }
+
+    fn build_straight(start: int, n: int) {
+        for i in 0..n {
+            self.build_connect(start + i, start + i + 1)
+        }
+        return start + n
+    }
+
+    fn build_base_loop(from_bb: int) {
+        let header = self.build_straight(from_bb, 1)
+        let d1 = self.build_diamond(header)
+        let d11 = self.build_straight(d1, 1)
+        let d2 = self.build_diamond(d11)
+        let footer = self.build_straight(d2, 1)
+        self.build_connect(d2, d11)
+        self.build_connect(d1, header)
+        self.build_connect(footer, from_bb)
+        return self.build_straight(footer, 1)
+    }
+
+    fn run_app(dummy: int, find_iters: int, par: int, ppar: int, pppar: int) {
+        self.cfg.create_node(0)
+        self.build_base_loop(0)
+        self.cfg.create_node(1)
+        BasicBlockEdge(self.cfg, 0, 2)
+        for i in 0..dummy {
+            HavlakLoopFinder(self.cfg, self.lsg).find_loops()
+        }
+        let n = 2
+        for p in 0..par {
+            self.cfg.create_node(n + 1)
+            self.build_connect(2, n + 1)
+            n += 1
+            for pp in 0..ppar {
+                let top = n
+                n = self.build_straight(n, 1)
+                for ppp in 0..pppar {
+                    n = self.build_base_loop(n)
+                }
+                let bottom = self.build_straight(n, 1)
+                self.build_connect(n, top)
+                n = bottom
+            }
+            self.build_connect(n, 1)
+        }
+        HavlakLoopFinder(self.cfg, self.lsg).find_loops()
+        for i in 0..find_iters {
+            HavlakLoopFinder(self.cfg, LoopStructureGraph()).find_loops()
+        }
+        self.lsg.calculate_nesting_level()
+        return [self.lsg.num_loops(), self.cfg.num_nodes()]
+    }
+}
+
+class Havlak {
+    fn inner_benchmark_loop(inner_iterations: int) {
+        let res = LoopTesterApp().run_app(inner_iterations, 50, 10, 10, 5)
+        let loops = res[0]
+        let nodes = res[1]
+        if inner_iterations == 15000 {
+            return loops == 46602 and nodes == 5213
+        }
+        if inner_iterations == 1500 {
+            return loops == 6102 and nodes == 5213
+        }
+        if inner_iterations == 150 {
+            return loops == 2052 and nodes == 5213
+        }
+        if inner_iterations == 15 {
+            return loops == 1647 and nodes == 5213
+        }
+        if inner_iterations == 1 {
+            return loops == 1605 and nodes == 5213
+        }
+        return false
+    }
+}
+
+// === AWFY HARNESS ===
+from time import now_ns
+from harness import arg_or_default, report_sample, report_result
+
+fn run_main() {
+    let samples = arg_or_default(1, 9)
+    let warmup = arg_or_default(2, 1)
+    let batch = arg_or_default(3, 5)
+    let inner_param = arg_or_default(4, 1)
+    let bench = Havlak()
+
+    for w in 0..warmup {
+        for b in 0..batch {
+            if not bench.inner_benchmark_loop(inner_param) {
+                giveup "Checksum verification failed during warmup in Havlak"
+            }
+        }
+    }
+
+    for s in 0..samples {
+        let t0 = now_ns()
+        for b in 0..batch {
+            if not bench.inner_benchmark_loop(inner_param) {
+                giveup "Checksum verification failed in Havlak"
+            }
+        }
+        let t1 = now_ns()
+        report_sample(t1 - t0, batch)
+    }
+    report_result(samples, batch, inner_param)
+}
+
+run_main()

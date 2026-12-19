@@ -159,7 +159,7 @@ fn layout_blocks_fixed_sroa(
         return true;
     };
     match &local.ty {
-        TyKind::Class(name) => type_layouts
+        TyKind::Class(name) | TyKind::Enum(name) => type_layouts
             .get(name)
             .is_some_and(|layout| layout.has_arc_or_dynamic_slots()),
         TyKind::Object => false,
@@ -972,6 +972,7 @@ fn scalar_replace_function_cross_block(
                         MirFieldStorageKind::WeakPtr
                         | MirFieldStorageKind::ScalarNullable
                         | MirFieldStorageKind::DynamicAny
+                        | MirFieldStorageKind::EnumPayload { .. }
                         | MirFieldStorageKind::InlineStruct { .. } => {
                             layout_ok = false;
                             break;

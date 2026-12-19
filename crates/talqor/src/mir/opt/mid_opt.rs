@@ -716,7 +716,9 @@ pub(crate) fn obj_field_region_for_base(
         return MidMemoryRegion::AnyHeap;
     };
     match val.ty.non_null() {
-        TyKind::Class(name) if layouts.get(name).is_some_and(|l| !l.is_structure) => {
+        TyKind::Class(name) | TyKind::Enum(name)
+            if layouts.get(name).is_some_and(|l| !l.is_structure) =>
+        {
             if off < 24 {
                 MidMemoryRegion::AnyHeap
             } else {

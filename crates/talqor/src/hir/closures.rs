@@ -430,6 +430,22 @@ impl HirLowering {
                     Self::collect_mutably_captured_in_block(eb, scope_stack, out);
                 }
             }
+            ast::Stmt::Match(m) => {
+                Self::collect_mutably_captured_in_expr(&m.scrutinee, scope_stack, out);
+                for arm in &m.arms {
+                    let mut arm_scope = HashMap::new();
+                    if let ast::MatchPattern::EnumVariant { bindings, .. } = &arm.pattern {
+                        for b in bindings {
+                            if b.node != "_" {
+                                arm_scope.insert(b.node.clone(), Some(b.span));
+                            }
+                        }
+                    }
+                    scope_stack.push(arm_scope);
+                    Self::collect_mutably_captured_in_stmt(&arm.body, scope_stack, out);
+                    scope_stack.pop();
+                }
+            }
             ast::Stmt::While(w) => {
                 Self::collect_mutably_captured_in_expr(&w.condition, scope_stack, out);
                 Self::collect_mutably_captured_in_block(&w.body, scope_stack, out);
@@ -569,6 +585,22 @@ impl HirLowering {
                     Self::collect_mutably_captured_in_expr(&entry.value, scope_stack, out);
                 }
             }
+            ast::ExprKind::Match { scrutinee, arms } => {
+                Self::collect_mutably_captured_in_expr(scrutinee, scope_stack, out);
+                for arm in arms {
+                    let mut arm_scope = HashMap::new();
+                    if let ast::MatchPattern::EnumVariant { bindings, .. } = &arm.pattern {
+                        for b in bindings {
+                            if b.node != "_" {
+                                arm_scope.insert(b.node.clone(), Some(b.span));
+                            }
+                        }
+                    }
+                    scope_stack.push(arm_scope);
+                    Self::collect_mutably_captured_in_expr(&arm.body, scope_stack, out);
+                    scope_stack.pop();
+                }
+            }
             ast::ExprKind::IntLiteral(_)
             | ast::ExprKind::FloatLiteral(_)
             | ast::ExprKind::HighPrecLiteral(_)
@@ -625,6 +657,20 @@ impl HirLowering {
                 }
                 if let Some(ref eb) = i.else_body {
                     Self::collect_assigned_free_vars_in_block(eb, locals, out);
+                }
+            }
+            ast::Stmt::Match(m) => {
+                Self::collect_assigned_free_vars_in_expr(&m.scrutinee, locals, out);
+                for arm in &m.arms {
+                    let mut inner_locals = locals.to_vec();
+                    if let ast::MatchPattern::EnumVariant { bindings, .. } = &arm.pattern {
+                        for b in bindings {
+                            if b.node != "_" {
+                                inner_locals.push(b.node.clone());
+                            }
+                        }
+                    }
+                    Self::collect_assigned_free_vars_in_stmt(&arm.body, &inner_locals, out);
                 }
             }
             ast::Stmt::While(w) => {
@@ -755,6 +801,20 @@ impl HirLowering {
                     Self::collect_assigned_free_vars_in_expr(&entry.value, locals, out);
                 }
             }
+            ast::ExprKind::Match { scrutinee, arms } => {
+                Self::collect_assigned_free_vars_in_expr(scrutinee, locals, out);
+                for arm in arms {
+                    let mut inner_locals = locals.to_vec();
+                    if let ast::MatchPattern::EnumVariant { bindings, .. } = &arm.pattern {
+                        for b in bindings {
+                            if b.node != "_" {
+                                inner_locals.push(b.node.clone());
+                            }
+                        }
+                    }
+                    Self::collect_assigned_free_vars_in_expr(&arm.body, &inner_locals, out);
+                }
+            }
             ast::ExprKind::IntLiteral(_)
             | ast::ExprKind::FloatLiteral(_)
             | ast::ExprKind::HighPrecLiteral(_)
@@ -819,6 +879,20 @@ impl HirLowering {
                 }
                 if let Some(ref eb) = i.else_body {
                     self.find_free_vars_block_inner(eb, locals, free);
+                }
+            }
+            ast::Stmt::Match(m) => {
+                self.find_free_vars_in_expr(&m.scrutinee, locals, free);
+                for arm in &m.arms {
+                    let mut inner_locals = locals.to_vec();
+                    if let ast::MatchPattern::EnumVariant { bindings, .. } = &arm.pattern {
+                        for b in bindings {
+                            if b.node != "_" {
+                                inner_locals.push(b.node.clone());
+                            }
+                        }
+                    }
+                    self.find_free_vars_stmt(&arm.body, &inner_locals, free);
                 }
             }
             ast::Stmt::While(w) => {
@@ -1010,6 +1084,20 @@ impl HirLowering {
             }
             ast::ExprKind::Grouped(inner) => {
                 self.find_free_vars_in_expr(inner, locals, free);
+            }
+            ast::ExprKind::Match { scrutinee, arms } => {
+                self.find_free_vars_in_expr(scrutinee, locals, free);
+                for arm in arms {
+                    let mut inner_locals = locals.to_vec();
+                    if let ast::MatchPattern::EnumVariant { bindings, .. } = &arm.pattern {
+                        for b in bindings {
+                            if b.node != "_" {
+                                inner_locals.push(b.node.clone());
+                            }
+                        }
+                    }
+                    self.find_free_vars_in_expr(&arm.body, &inner_locals, free);
+                }
             }
         }
     }

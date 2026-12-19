@@ -612,3 +612,71 @@ class TreeNode {
             value: (true_literal))
           (return_statement
             value: (identifier)))))))
+
+==================
+match statement and match expression
+==================
+fn classify(v: JsonValue) -> int {
+  let score = match v {
+    JsonValue.Null => 0,
+    JsonValue.Bool(_) => 1,
+    JsonValue.Pair(a, b) => a,
+  }
+  match score {
+    0 => return 0,
+    _ => {
+      return score
+    },
+  }
+}
+------------------
+(source_file
+  (function_declaration
+    name: (identifier)
+    parameters: (parameter_list
+      (parameter
+        name: (identifier)
+        type: (type_reference
+          name: (qualified_name
+            (identifier)))))
+    return_type: (type_reference
+      name: (qualified_name
+        (identifier)))
+    body: (block
+      (variable_declaration
+        name: (identifier)
+        value: (match_expression
+          scrutinee: (identifier)
+          (match_expression_arm
+            pattern: (match_pattern
+              (enum_variant_pattern
+                enum: (identifier)
+                variant: (identifier)))
+            value: (integer_literal))
+          (match_expression_arm
+            pattern: (match_pattern
+              (enum_variant_pattern
+                enum: (identifier)
+                variant: (identifier)
+                binding: (identifier)))
+            value: (integer_literal))
+          (match_expression_arm
+            pattern: (match_pattern
+              (enum_variant_pattern
+                enum: (identifier)
+                variant: (identifier)
+                binding: (identifier)
+                binding: (identifier)))
+            value: (identifier))))
+      (match_statement
+        scrutinee: (identifier)
+        (match_statement_arm
+          pattern: (match_pattern
+            (integer_literal))
+          body: (return_statement
+            value: (integer_literal)))
+        (match_statement_arm
+          pattern: (match_pattern)
+          body: (block
+            (return_statement
+              value: (identifier))))))))

@@ -2268,7 +2268,7 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
         let Some(ty) = func.source_value_types.get(vid as usize) else {
             return self.tbaa.obj_field;
         };
-        let TyKind::Class(class_name) = ty.non_null() else {
+        let (TyKind::Class(class_name) | TyKind::Enum(class_name)) = ty.non_null() else {
             return self.tbaa.obj_field;
         };
         let Some(layout) = low_mod.type_layouts.get(class_name) else {
@@ -5729,7 +5729,7 @@ fn concrete_class_deref_bytes(
     ty: &TyKind,
     layouts: &BTreeMap<String, MirTypeLayout>,
 ) -> Option<u64> {
-    let TyKind::Class(name) = ty.non_null() else {
+    let (TyKind::Class(name) | TyKind::Enum(name)) = ty.non_null() else {
         return None;
     };
     let layout = layouts.get(name)?;
@@ -5745,7 +5745,7 @@ fn llvm_promoted_ptr_deref_bytes(
     layouts: &BTreeMap<String, MirTypeLayout>,
 ) -> Option<u64> {
     match ty {
-        TyKind::Class(name) => {
+        TyKind::Class(name) | TyKind::Enum(name) => {
             let layout = layouts.get(name)?;
             if layout.is_structure {
                 None
@@ -5754,7 +5754,7 @@ fn llvm_promoted_ptr_deref_bytes(
             }
         }
         TyKind::Nullable(inner) => match inner.non_null() {
-            TyKind::Class(name) => {
+            TyKind::Class(name) | TyKind::Enum(name) => {
                 let layout = layouts.get(name)?;
                 if layout.is_structure {
                     Some((runtime::TALQOR_OBJ_HEADER_BYTES + layout.num_slots * 8) as u64)

@@ -724,6 +724,14 @@ fn find_nominal_in_stmt(stmt: &ast::Stmt, var_name: &str) -> Option<String> {
             }
             None
         }
+        ast::Stmt::Match(match_stmt) => {
+            for arm in &match_stmt.arms {
+                if let Some(ty) = find_nominal_in_stmt(&arm.body, var_name) {
+                    return Some(ty);
+                }
+            }
+            None
+        }
         ast::Stmt::While(while_stmt) => find_nominal_in_block(&while_stmt.body, var_name),
         ast::Stmt::For(for_stmt) => find_nominal_in_block(&for_stmt.body, var_name),
         ast::Stmt::Try(try_stmt) => {
@@ -1119,6 +1127,7 @@ const KEYWORDS: &[&str] = &[
     "structure",
     "struct",
     "enum",
+    "match",
     "return",
     "new",
     "async",
@@ -1214,7 +1223,7 @@ mod tests {
         assert_eq!(unique.len(), KEYWORDS.len());
 
         for required in [
-            "fn", "struct", "enum", "class", "iter", "extern", "export", "import", "from", "as",
+            "fn", "struct", "enum", "match", "class", "iter", "extern", "export", "import", "from", "as",
             "strict", "loose", "const", "let", "global", "local", "weak", "if", "elif", "else",
             "for",
             "in", "while", "run", "break", "continue", "return", "new", "async", "await", "yield",
@@ -1855,6 +1864,7 @@ let out = accumulate(2, none)
             "fn",
             "struct",
             "enum",
+            "match",
             "list",
             "i32",
             "f32",

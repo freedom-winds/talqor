@@ -111,7 +111,7 @@ impl LowType {
                 _ => Self::I64,
             },
             TyKind::String => Self::Pointer(LowPointerKind::String),
-            TyKind::Object => Self::Pointer(LowPointerKind::Object),
+            TyKind::Object | TyKind::Enum(_) => Self::Pointer(LowPointerKind::Object),
             TyKind::Tuple => Self::Pointer(LowPointerKind::Tuple),
             TyKind::Dict => Self::Pointer(LowPointerKind::Dict),
             TyKind::Vector => Self::Pointer(LowPointerKind::Vector),
@@ -1916,6 +1916,28 @@ pub fn verify_type_layouts(layouts: &BTreeMap<String, MirTypeLayout>) -> Result<
                     expected_tags.push(*tag);
                     has_arc_or_dynamic = true;
                 }
+                MirFieldStorageKind::EnumPayload { payload_tys } => {
+                    if layout.is_structure {
+                        return Err(format!(
+                            "type layout '{key}': value struct cannot contain EnumPayload field '{}'",
+                            field.name
+                        ));
+                    }
+                    if field.num_slots != 2 || field.ty != TyKind::Any {
+                        return Err(format!(
+                            "type layout '{key}': field '{}' invalid EnumPayload layout",
+                            field.name
+                        ));
+                    }
+                    expected_tags.push(crate::runtime::SLOT_TAG_DYNAMIC_PAYLOAD);
+                    expected_tags.push(crate::runtime::SLOT_TAG_DYNAMIC_TAG);
+                    if payload_tys
+                        .iter()
+                        .any(|ty| ty.is_pointer() || *ty == TyKind::Any)
+                    {
+                        has_arc_or_dynamic = true;
+                    }
+                }
             }
             cursor += field.num_slots;
         }
@@ -1944,7 +1966,11 @@ pub fn verify_type_layouts(layouts: &BTreeMap<String, MirTypeLayout>) -> Result<
 
     let sccs = compute_type_sccs(layouts);
     for (key, layout) in layouts {
-        let (_, expected_may_cycle) = sccs.scc_of_class(key.as_str());
+        let (_, expected_may_cycle) = if layout.is_enum() {
+            sccs.scc_of_enum(key.as_str())
+        } else {
+            sccs.scc_of_class(key.as_str())
+        };
         let actual_may_cycle = (layout.flags & crate::runtime::META_MAY_CYCLE) != 0;
         if actual_may_cycle != expected_may_cycle {
             return Err(format!(
@@ -5425,7 +5451,9 @@ impl<'a> LowVerifier<'a> {
                         .source_value_types
                         .get(entry.root as usize)
                         .and_then(|ty| match ty.non_null() {
-                            TyKind::Class(cls) => self.function.type_layouts.get(cls),
+                            TyKind::Class(cls) | TyKind::Enum(cls) => {
+                                self.function.type_layouts.get(cls)
+                            }
                             _ => None,
                         });
                     let Some(c_layout) = c_layout else {
@@ -5512,7 +5540,9 @@ impl<'a> LowVerifier<'a> {
                                 .source_value_types
                                 .get(root as usize)
                                 .and_then(|ty| match ty.non_null() {
-                                    TyKind::Class(cls) => self.function.type_layouts.get(cls),
+                                    TyKind::Class(cls) | TyKind::Enum(cls) => {
+                                        self.function.type_layouts.get(cls)
+                                    }
                                     _ => None,
                                 });
                             let (may_close, req_off, req_num) = if matches!(
@@ -5946,7 +5976,7 @@ impl<'a> LowVerifier<'a> {
             | TyKind::Iterator
             | TyKind::Task
             | TyKind::PyObject => false,
-            TyKind::Class(name) => {
+            TyKind::Class(name) | TyKind::Enum(name) => {
                 if !active.insert(name.clone()) {
                     return false;
                 }
@@ -5968,6 +5998,9 @@ impl<'a> LowVerifier<'a> {
                                 MirFieldStorageKind::ArcPtr { .. } => {
                                     self.ty_is_leaf(&field.ty, active)
                                 }
+                                MirFieldStorageKind::EnumPayload { payload_tys } => payload_tys
+                                    .iter()
+                                    .all(|pty| self.ty_is_leaf(pty, active)),
                             })
                     });
                 active.remove(name);
@@ -6604,7 +6637,7 @@ fn ty_is_open_scc(ty: &TyKind, layouts: &BTreeMap<String, MirTypeLayout>) -> boo
         | TyKind::Task
         | TyKind::PyObject => true,
         TyKind::List(elem) => ty_is_open_scc(elem, layouts),
-        TyKind::Class(name) => match layouts.get(name) {
+        TyKind::Class(name) | TyKind::Enum(name) => match layouts.get(name) {
             None => true,
             Some(layout) => (layout.flags & crate::runtime::META_HAS_DYNAMIC_TAGS) != 0,
         },
@@ -6629,7 +6662,17 @@ impl LinState {
             (Self::Owned(a), Self::Owned(b)) => Self::Owned(a.min(b)),
             (Self::Borrowed(a), Self::Borrowed(b)) => Self::Borrowed(a.min(b)),
             (Self::Owned(a), Self::Borrowed(b)) | (Self::Borrowed(b), Self::Owned(a)) => {
-                Self::Borrowed(a.saturating_sub(1).min(b))
+                // `Owned(a)` holds `a` consumable owned refs; `Borrowed(b)` holds 1 borrowed ref
+                // plus `b` consumable retained refs. On both incoming paths at least `min(a, b)`
+                // consumable refs exist; downgrading to `Owned(k)` when `k >= 1` is strictly more
+                // conservative on post-consume uses (`Consumed` vs `Borrowed(0)`) and preserves
+                // exact lattice associativity, commutativity, and finite-height monotonicity.
+                let k = a.min(b);
+                if k >= 1 {
+                    Self::Owned(k)
+                } else {
+                    Self::Borrowed(0)
+                }
             }
         }
     }
@@ -6834,6 +6877,7 @@ fn concrete_type_discriminant(ty: &TyKind, layouts: &BTreeMap<String, MirTypeLay
         TyKind::Tensor => Some(8),
         TyKind::Class(_) => Some(9),
         TyKind::List(_) => Some(10),
+        TyKind::Enum(_) => Some(11),
         _ => None,
     }
 }
@@ -6856,6 +6900,7 @@ fn concrete_types_disjoint(
     }
     match (a, b) {
         (TyKind::Class(na), TyKind::Class(nb)) => na != nb,
+        (TyKind::Enum(na), TyKind::Enum(nb)) => na != nb,
         (TyKind::List(ea), TyKind::List(eb)) => concrete_types_disjoint(ea, eb, layouts),
         _ => false,
     }
@@ -10314,5 +10359,32 @@ mod tests {
             Some(&multi_abis),
         )
         .expect("retained multi-param Borrowed return before arg Move must pass R8c");
+    }
+
+    #[test]
+    fn r8_lin_state_join_retained_borrow_and_owned_allows_single_move() {
+        assert_eq!(LinState::Owned(1).join(LinState::Borrowed(1)), LinState::Owned(1));
+        assert_eq!(LinState::Borrowed(1).join(LinState::Owned(1)), LinState::Owned(1));
+        assert_eq!(LinState::Owned(2).join(LinState::Borrowed(1)), LinState::Owned(1));
+        assert_eq!(LinState::Owned(1).join(LinState::Borrowed(0)), LinState::Borrowed(0));
+        assert_eq!(LinState::Borrowed(0).join(LinState::Owned(2)), LinState::Borrowed(0));
+        // Associativity check across mixed Owned/Borrowed triples.
+        let states = [
+            LinState::Owned(1),
+            LinState::Owned(2),
+            LinState::Borrowed(0),
+            LinState::Borrowed(1),
+            LinState::Borrowed(2),
+            LinState::Consumed,
+            LinState::MaybeConsumed,
+        ];
+        for a in states {
+            for b in states {
+                assert_eq!(a.join(b), b.join(a));
+                for c in states {
+                    assert_eq!(a.join(b).join(c), a.join(b.join(c)));
+                }
+            }
+        }
     }
 }

@@ -218,7 +218,7 @@ pub struct EnumDecl {
 #[derive(Debug, Clone)]
 pub struct EnumVariant {
     pub name: Spanned<String>,
-    /// Optional payload types (reserved for Phase 4 tagged unions).
+    /// Optional payload types for closed tagged-union variants.
     pub fields: Vec<TypeRef>,
     /// Optional explicit integer discriminant (`Variant = 1`).
     pub discriminant: Option<Expr>,
@@ -251,6 +251,7 @@ pub enum Stmt {
     Assign(AssignStmt),
     Expr(ExprStmt),
     If(IfStmt),
+    Match(MatchStmt),
     While(WhileStmt),
     For(ForStmt),
     Break(Span),
@@ -290,6 +291,66 @@ pub struct IfStmt {
 pub struct ElifClause {
     pub condition: Expr,
     pub body: Block,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum MatchPattern {
+    Wildcard(Span),
+    EnumVariant {
+        enum_name: Spanned<String>,
+        variant_name: Spanned<String>,
+        bindings: Vec<Spanned<String>>,
+        has_parens: bool,
+        span: Span,
+    },
+    IntLiteral {
+        negated: bool,
+        value: String,
+        span: Span,
+    },
+    FloatLiteral {
+        negated: bool,
+        value: String,
+        span: Span,
+    },
+    BoolLiteral(bool, Span),
+    StringLiteral(String, Span),
+    NoneLiteral(Span),
+}
+
+impl MatchPattern {
+    pub fn span(&self) -> Span {
+        match self {
+            MatchPattern::Wildcard(s)
+            | MatchPattern::EnumVariant { span: s, .. }
+            | MatchPattern::IntLiteral { span: s, .. }
+            | MatchPattern::FloatLiteral { span: s, .. }
+            | MatchPattern::BoolLiteral(_, s)
+            | MatchPattern::StringLiteral(_, s)
+            | MatchPattern::NoneLiteral(s) => *s,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MatchStmt {
+    pub scrutinee: Expr,
+    pub arms: Vec<MatchStmtArm>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct MatchStmtArm {
+    pub pattern: MatchPattern,
+    pub body: Box<Stmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct MatchExprArm {
+    pub pattern: MatchPattern,
+    pub body: Expr,
     pub span: Span,
 }
 
@@ -461,6 +522,12 @@ pub enum ExprKind {
 
     // Grouping: (expr) — not tuple
     Grouped(Expr),
+
+    // Match expression: match expr { Pattern => expr, ... }
+    Match {
+        scrutinee: Expr,
+        arms: Vec<MatchExprArm>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

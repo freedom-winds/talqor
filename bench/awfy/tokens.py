@@ -16,8 +16,9 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 from pathlib import Path
-from typing import Dict, List, Sequence
+from typing import Dict, List, Sequence, Tuple
 
 import tiktoken
 
@@ -25,6 +26,51 @@ from suite import AWFY_DIR, HARNESS_MARKER, BenchmarkSpec, select_suite, source_
 
 
 LANGUAGES = ("python", "talqor", "cpp")
+
+# Static benchmark input payloads excluded from primary core-code token counts
+# (and reported separately under raw_* fields) identically across all 3 languages.
+_JSON_PAYLOAD_PATTERNS = {
+    "python": re.compile(r"(_RAP_BENCHMARK_MINIFIED\s*=\s*)'((?:\\.|[^'\\])*)'"),
+    "talqor": re.compile(r'(RAP_BENCHMARK_MINIFIED\s*=\s*)"((?:\\.|[^"\\])*)"'),
+    "cpp": re.compile(r'(kRapBenchmarkMinified\s*=\s*)R"([^\s()\\]{0,16})\(([\s\S]*?)\)\2"'),
+}
+
+
+def _unescape_payload(lang: str, literal_body: str) -> str:
+    if lang == "cpp":
+        return literal_body
+    # Decode standard backslash escapes so payload byte counts match the exact UTF-8 input.
+    out: List[str] = []
+    i = 0
+    n = len(literal_body)
+    simple = {"n": "\n", "r": "\r", "t": "\t", "b": "\b", "f": "\f", '"': '"', "'": "'", "\\": "\\", "/": "/"}
+    while i < n:
+        ch = literal_body[i]
+        if ch == "\\" and i + 1 < n and literal_body[i + 1] in simple:
+            out.append(simple[literal_body[i + 1]])
+            i += 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def strip_static_payload(lang: str, slug: str, code: str) -> Tuple[str, int]:
+    """Strip static data payloads (currently Json's 25,820 B fixture) symmetrically.
+
+    Replaces the literal RHS with `""` identically in Python, Talqor, and C++ so
+    the variable declaration and identifier cost stay identical across languages.
+    """
+    if slug != "json":
+        return code, 0
+    pattern = _JSON_PAYLOAD_PATTERNS[lang]
+    match = pattern.search(code)
+    if match is None:
+        return code, 0
+    raw_body = match.group(3) if lang == "cpp" else match.group(2)
+    payload_bytes = len(_unescape_payload(lang, raw_body).encode("utf-8"))
+    stripped = code[: match.start()] + match.group(1) + '""' + code[match.end() :]
+    return stripped, payload_bytes
 
 
 def truncate_at_harness(raw: str) -> str:
@@ -194,7 +240,7 @@ def strip_python_comments(code: str) -> str:
     return "".join(out)
 
 
-def extract_core_source(lang: str, raw: str) -> str:
+def extract_core_source(lang: str, raw: str, *, slug: str = "", exclude_static_payload: bool = False) -> Tuple[str, int]:
     body = truncate_at_harness(raw)
     if lang == "python":
         uncommented = strip_python_comments(body)
@@ -205,8 +251,12 @@ def extract_core_source(lang: str, raw: str) -> str:
     else:
         raise ValueError(f"Unsupported language: {lang}")
 
+    payload_bytes = 0
+    if exclude_static_payload and slug:
+        uncommented, payload_bytes = strip_static_payload(lang, slug, uncommented)
+
     non_empty_lines = [line.rstrip() for line in uncommented.splitlines() if line.strip()]
-    return "\n".join(non_empty_lines)
+    return "\n".join(non_empty_lines), payload_bytes
 
 
 def geomean(values: Sequence[float]) -> float:
@@ -225,48 +275,79 @@ def compute_token_report(specs: Sequence[BenchmarkSpec]) -> Dict[str, object]:
         lang: {"o200k_base": 0, "cl100k_base": 0, "loc": 0}
         for lang in LANGUAGES
     }
+    raw_totals = {
+        lang: {"raw_o200k_base": 0, "raw_cl100k_base": 0}
+        for lang in LANGUAGES
+    }
+    total_payload_bytes = 0
 
     for spec in specs:
         per_lang: Dict[str, Dict[str, object]] = {}
+        row_payload_bytes = 0
         for lang in LANGUAGES:
             path = source_path(lang, spec.slug)
             raw = path.read_text(encoding="utf-8")
-            core = extract_core_source(lang, raw)
+            raw_core, _ = extract_core_source(lang, raw, slug=spec.slug, exclude_static_payload=False)
+            core, payload_bytes = extract_core_source(lang, raw, slug=spec.slug, exclude_static_payload=True)
             o200k_cnt = len(enc_o200k.encode(core))
             cl100k_cnt = len(enc_cl100k.encode(core))
+            raw_o200k_cnt = len(enc_o200k.encode(raw_core))
+            raw_cl100k_cnt = len(enc_cl100k.encode(raw_core))
             loc = len(core.splitlines()) if core else 0
-            per_lang[lang] = {
+            entry: Dict[str, object] = {
                 "file": str(path.relative_to(AWFY_DIR)).replace("\\", "/"),
                 "o200k_base": o200k_cnt,
                 "cl100k_base": cl100k_cnt,
                 "loc": loc,
                 "o200k_per_loc": round(o200k_cnt / loc, 3) if loc else 0.0,
             }
+            if payload_bytes > 0:
+                entry["raw_o200k_base"] = raw_o200k_cnt
+                entry["raw_cl100k_base"] = raw_cl100k_cnt
+                entry["json_payload_bytes"] = payload_bytes
+                row_payload_bytes = max(row_payload_bytes, payload_bytes)
+            per_lang[lang] = entry
             totals[lang]["o200k_base"] += o200k_cnt
             totals[lang]["cl100k_base"] += cl100k_cnt
             totals[lang]["loc"] += loc
+            raw_totals[lang]["raw_o200k_base"] += raw_o200k_cnt
+            raw_totals[lang]["raw_cl100k_base"] += raw_cl100k_cnt
 
         cpp_o200k = max(1, int(per_lang["cpp"]["o200k_base"]))
         cpp_cl100k = max(1, int(per_lang["cpp"]["cl100k_base"]))
         py_o200k = max(1, int(per_lang["python"]["o200k_base"]))
 
-        rows.append(
-            {
-                "benchmark": spec.name,
-                "slug": spec.slug,
-                "tier": spec.tier,
-                "languages": per_lang,
-                "ratios_o200k": {
-                    "python_vs_cpp": per_lang["python"]["o200k_base"] / cpp_o200k,
-                    "talqor_vs_cpp": per_lang["talqor"]["o200k_base"] / cpp_o200k,
-                    "talqor_vs_python": per_lang["talqor"]["o200k_base"] / py_o200k,
-                },
-                "ratios_cl100k": {
-                    "python_vs_cpp": per_lang["python"]["cl100k_base"] / cpp_cl100k,
-                    "talqor_vs_cpp": per_lang["talqor"]["cl100k_base"] / cpp_cl100k,
-                },
+        row: Dict[str, object] = {
+            "benchmark": spec.name,
+            "slug": spec.slug,
+            "tier": spec.tier,
+            "languages": per_lang,
+            "ratios_o200k": {
+                "python_vs_cpp": per_lang["python"]["o200k_base"] / cpp_o200k,
+                "talqor_vs_cpp": per_lang["talqor"]["o200k_base"] / cpp_o200k,
+                "talqor_vs_python": per_lang["talqor"]["o200k_base"] / py_o200k,
+            },
+            "ratios_cl100k": {
+                "python_vs_cpp": per_lang["python"]["cl100k_base"] / cpp_cl100k,
+                "talqor_vs_cpp": per_lang["talqor"]["cl100k_base"] / cpp_cl100k,
+            },
+        }
+        if row_payload_bytes > 0:
+            total_payload_bytes += row_payload_bytes
+            raw_cpp_o200k = max(1, int(per_lang["cpp"]["raw_o200k_base"]))
+            raw_cpp_cl100k = max(1, int(per_lang["cpp"]["raw_cl100k_base"]))
+            raw_py_o200k = max(1, int(per_lang["python"]["raw_o200k_base"]))
+            row["json_payload_bytes"] = row_payload_bytes
+            row["raw_ratios_o200k"] = {
+                "python_vs_cpp": per_lang["python"]["raw_o200k_base"] / raw_cpp_o200k,
+                "talqor_vs_cpp": per_lang["talqor"]["raw_o200k_base"] / raw_cpp_o200k,
+                "talqor_vs_python": per_lang["talqor"]["raw_o200k_base"] / raw_py_o200k,
             }
-        )
+            row["raw_ratios_cl100k"] = {
+                "python_vs_cpp": per_lang["python"]["raw_cl100k_base"] / raw_cpp_cl100k,
+                "talqor_vs_cpp": per_lang["talqor"]["raw_cl100k_base"] / raw_cpp_cl100k,
+            }
+        rows.append(row)
 
     cpp_tot_o200k = max(1, totals["cpp"]["o200k_base"])
     cpp_tot_cl100k = max(1, totals["cpp"]["cl100k_base"])
@@ -306,6 +387,23 @@ def compute_token_report(specs: Sequence[BenchmarkSpec]) -> Dict[str, object]:
             "cpp_vs_cpp": 1.0,
         },
     }
+    if total_payload_bytes > 0:
+        raw_cpp_tot_o200k = max(1, raw_totals["cpp"]["raw_o200k_base"])
+        raw_cpp_tot_cl100k = max(1, raw_totals["cpp"]["raw_cl100k_base"])
+        raw_py_tot_o200k = max(1, raw_totals["python"]["raw_o200k_base"])
+        summary["json_payload_bytes"] = total_payload_bytes
+        summary["raw_totals"] = raw_totals
+        summary["raw_total_ratios_o200k"] = {
+            "python_vs_cpp": raw_totals["python"]["raw_o200k_base"] / raw_cpp_tot_o200k,
+            "talqor_vs_cpp": raw_totals["talqor"]["raw_o200k_base"] / raw_cpp_tot_o200k,
+            "talqor_vs_python": raw_totals["talqor"]["raw_o200k_base"] / raw_py_tot_o200k,
+            "cpp_vs_cpp": 1.0,
+        }
+        summary["raw_total_ratios_cl100k"] = {
+            "python_vs_cpp": raw_totals["python"]["raw_cl100k_base"] / raw_cpp_tot_cl100k,
+            "talqor_vs_cpp": raw_totals["talqor"]["raw_cl100k_base"] / raw_cpp_tot_cl100k,
+            "cpp_vs_cpp": 1.0,
+        }
 
     return {
         "tokenizers": ["o200k_base", "cl100k_base"],
@@ -322,6 +420,7 @@ def compute_token_report(specs: Sequence[BenchmarkSpec]) -> Dict[str, object]:
             "strip_comments": True,
             "strip_blank_lines": True,
             "preserve_self": True,
+            "exclude_static_payload": True,
         },
         "benchmarks": rows,
         "summary": summary,
@@ -371,6 +470,37 @@ def render_markdown_table(report: Dict[str, object]) -> str:
         f"- Tokens/LOC (`o200k_base`): Python `{py_t['o200k_per_loc']:.2f}`, "
         f"Talqor `{tq_t['o200k_per_loc']:.2f}`, C++ `{cpp_t['o200k_per_loc']:.2f}`."
     )
+    if "json_payload_bytes" in summary:
+        payload_b = summary["json_payload_bytes"]
+        tr_cl = summary["total_ratios_cl100k"]
+        raw_t = summary["raw_totals"]
+        raw_o = summary["raw_total_ratios_o200k"]
+        raw_c = summary["raw_total_ratios_cl100k"]
+        lines.append(
+            f"- Core metrics above exclude the `{payload_b:,}` B static `Json` payload string "
+            f"(replaced symmetrically with `\"\"`); `Talqor / C++` total = `{tr['talqor_vs_cpp']:.3f}x` "
+            f"(`o200k_base`), `{tr_cl['talqor_vs_cpp']:.3f}x` (`cl100k_base`)."
+        )
+        json_row = next((r for r in rows if r.get("json_payload_bytes", 0) > 0), None)
+        if json_row is not None:
+            j_py = json_row["languages"]["python"]
+            j_tq = json_row["languages"]["talqor"]
+            j_cpp = json_row["languages"]["cpp"]
+            j_rat = json_row["raw_ratios_o200k"]
+            lines.append(
+                f"- Raw `Json` (incl. `{payload_b:,}` B payload): "
+                f"Python `{j_py['raw_o200k_base']:,}` (`{j_py['raw_cl100k_base']:,}`), "
+                f"Talqor `{j_tq['raw_o200k_base']:,}` (`{j_tq['raw_cl100k_base']:,}`), "
+                f"C++ `{j_cpp['raw_o200k_base']:,}` (`{j_cpp['raw_cl100k_base']:,}`); "
+                f"Py/C++ `{j_rat['python_vs_cpp']:.3f}x`, Talqor/C++ `{j_rat['talqor_vs_cpp']:.3f}x`."
+            )
+        lines.append(
+            f"- Raw Total (incl. `{payload_b:,}` B payload): "
+            f"Python `{raw_t['python']['raw_o200k_base']:,}` (`{raw_t['python']['raw_cl100k_base']:,}`), "
+            f"Talqor `{raw_t['talqor']['raw_o200k_base']:,}` (`{raw_t['talqor']['raw_cl100k_base']:,}`), "
+            f"C++ `{raw_t['cpp']['raw_o200k_base']:,}` (`{raw_t['cpp']['raw_cl100k_base']:,}`); "
+            f"Talqor/C++ `{raw_o['talqor_vs_cpp']:.3f}x` (`o200k_base`), `{raw_c['talqor_vs_cpp']:.3f}x` (`cl100k_base`)."
+        )
     return "\n".join(lines) + "\n"
 
 

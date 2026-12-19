@@ -1823,6 +1823,7 @@ fn is_i64_abi_type(ty: &TyKind) -> bool {
             | TyKind::Any
             | TyKind::Object
             | TyKind::Class(_)
+            | TyKind::Enum(_)
             | TyKind::List(_)
             | TyKind::Nullable(_)
     ) || ty.is_pointer()
@@ -1830,7 +1831,9 @@ fn is_i64_abi_type(ty: &TyKind) -> bool {
 
 fn is_address_type(ty: &TyKind) -> bool {
     match ty {
-        TyKind::Int64 | TyKind::Object | TyKind::Class(_) | TyKind::List(_) => true,
+        TyKind::Int64 | TyKind::Object | TyKind::Class(_) | TyKind::Enum(_) | TyKind::List(_) => {
+            true
+        }
         TyKind::Nullable(inner) => is_address_type(inner),
         other => other.is_pointer(),
     }

@@ -30,6 +30,22 @@ pub struct ModuleConstInfo {
     pub is_imported: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct HirEnumVariant {
+    pub name: String,
+    pub discriminant: i64,
+    pub payload_tys: Vec<TyKind>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirEnum {
+    pub name: String,
+    /// Unique nominal type id allocated from `next_class_id` when `has_payload` is true (0 for unit enums).
+    pub type_id: i64,
+    pub has_payload: bool,
+    pub variants: Vec<HirEnumVariant>,
+}
+
 #[derive(Debug)]
 pub struct HirModule {
     pub functions: Vec<HirFunction>,
@@ -37,6 +53,7 @@ pub struct HirModule {
     pub classes: Vec<HirClass>,
     pub externs: Vec<HirExternFunction>,
     pub enums: HashMap<String, HashMap<String, i64>>,
+    pub enum_defs: Vec<HirEnum>,
     pub consts: HashMap<String, ModuleConstInfo>,
 }
 
@@ -92,6 +109,34 @@ pub struct HirParam {
 }
 
 #[derive(Debug, Clone)]
+pub enum HirMatchPattern {
+    Wildcard,
+    EnumVariant {
+        enum_name: String,
+        discriminant: i64,
+        /// `(Option<binding_name>, payload_ty)` for each payload slot `0..arity` (`None` = `_`).
+        bindings: Vec<(Option<String>, TyKind)>,
+    },
+    IntLit(i64),
+    FloatLit(f64),
+    BoolLit(bool),
+    StringLit(String),
+    NoneLit,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirMatchStmtArm {
+    pub pattern: HirMatchPattern,
+    pub body: Vec<HirStmt>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirMatchExprArm {
+    pub pattern: HirMatchPattern,
+    pub body: HirExpr,
+}
+
+#[derive(Debug, Clone)]
 pub enum HirStmt {
     Let {
         name: String,
@@ -124,6 +169,11 @@ pub enum HirStmt {
         then_body: Vec<HirStmt>,
         elif_branches: Vec<(HirExpr, Vec<HirStmt>)>,
         else_body: Vec<HirStmt>,
+    },
+    Match {
+        scrutinee: HirExpr,
+        scrutinee_ty: TyKind,
+        arms: Vec<HirMatchStmtArm>,
     },
     While {
         cond: HirExpr,
@@ -363,6 +413,21 @@ pub enum HirExpr {
         slot_key: i64,
         ty: TyKind,
     },
+    /// Construct a closed tagged-union payload enum variant (`Enum.Variant` or `Enum.Variant(e1, ...)`).
+    EnumConstruct {
+        enum_name: String,
+        type_id: i64,
+        discriminant: i64,
+        args: Vec<HirExpr>,
+        arg_tys: Vec<TyKind>,
+    },
+    /// Expression-form `match scrutinee { ... }`.
+    MatchExpr {
+        scrutinee: Box<HirExpr>,
+        scrutinee_ty: TyKind,
+        arms: Vec<HirMatchExprArm>,
+        ty: TyKind,
+    },
 }
 
 impl HirExpr {
@@ -407,6 +472,8 @@ impl HirExpr {
             HirExpr::Await { ret_ty, .. } => ret_ty.clone(),
             HirExpr::RunTask { ret_ty, .. } => ret_ty.clone(),
             HirExpr::ModuleConstGet { ty, .. } => ty.clone(),
+            HirExpr::EnumConstruct { enum_name, .. } => TyKind::Enum(enum_name.clone()),
+            HirExpr::MatchExpr { ty, .. } => ty.clone(),
         }
     }
 }
@@ -545,6 +612,8 @@ pub struct HirLowering {
     /// Per value-`struct` set of non-static method names that directly or transitively mutate `self`.
     pub(super) struct_mutating_methods: HashMap<String, HashSet<String>>,
     pub(super) enums: HashMap<String, HashMap<String, i64>>,
+    pub(super) enum_defs: HashMap<String, HirEnum>,
+    pub(super) imported_enums: Vec<HirEnum>,
     pub(super) module_id: String,
     pub(super) module_consts: HashMap<String, ModuleConstInfo>,
     /// Qualified module constants populated by `import mod` / `import mod as alias`.
@@ -613,6 +682,8 @@ impl HirLowering {
             classes: HashMap::new(),
             struct_mutating_methods: HashMap::new(),
             enums: HashMap::new(),
+            enum_defs: HashMap::new(),
+            imported_enums: Vec::new(),
             module_id: "__root__".to_string(),
             module_consts: HashMap::new(),
             qualified_module_consts: HashMap::new(),

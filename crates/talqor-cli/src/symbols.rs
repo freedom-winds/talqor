@@ -184,6 +184,15 @@ fn append_block_var_symbols(symbols: &mut Vec<SymbolNode>, block: &ast::Block) {
                     append_block_var_symbols(symbols, else_body);
                 }
             }
+            ast::Stmt::Match(match_stmt) => {
+                for arm in &match_stmt.arms {
+                    let tmp_block = ast::Block {
+                        stmts: vec![(*arm.body).clone()],
+                        span: arm.span,
+                    };
+                    append_block_var_symbols(symbols, &tmp_block);
+                }
+            }
             ast::Stmt::While(while_stmt) => {
                 append_block_var_symbols(symbols, &while_stmt.body);
             }

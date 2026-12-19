@@ -102,8 +102,6 @@ impl MirPass for MidArcOptPass {
                             curr.return_ownership,
                             ReturnOwnership::Borrowed { param_index: Some(ri) } if ri == i
                         )
-                        && find_entry_param_retain(func, i as LocalId, &module.type_layouts)
-                            .is_none()
                     {
                         curr.param_ownership[i] = own;
                         curr.param_no_header_writes[i] = false;
@@ -343,15 +341,20 @@ fn find_entry_param_retain(
     if func.moved_locals.contains(&param) || func.blocks.is_empty() {
         return None;
     }
+    // Entry parameter retains emitted by `retain_pointer_params` form a contiguous
+    // prefix at the very start of `blocks[0]`, with at most one retain per parameter.
+    // Stop immediately on any non-param-retain statement or duplicate param retain so
+    // a body-level retain (e.g. `let node = self`) is never mistaken for an entry retain.
+    let mut seen_params = HashSet::new();
     for (idx, stmt) in func.blocks[0].stmts.iter().enumerate() {
-        if let Some((_, rtag, rlocal)) = arc_rt_call(stmt, "talqor_arc_retain") {
-            if rtag == tag && rlocal == param {
-                return Some(idx);
-            }
-        }
-        let MirStmt::Assign(dst, rvalue) = stmt;
-        if *dst == param || locals_used_in_rvalue(rvalue).contains(&param) {
+        let Some((_, rtag, rlocal)) = arc_rt_call(stmt, "talqor_arc_retain") else {
             return None;
+        };
+        if (rlocal as usize) >= func.sig.params.len() || !seen_params.insert(rlocal) {
+            return None;
+        }
+        if rtag == tag && rlocal == param {
+            return Some(idx);
         }
     }
     None
@@ -1004,6 +1007,9 @@ fn run_t1_move_abi(
                 continue;
             }
             let param = param_idx as LocalId;
+            if move_params.contains(&(callee.name.clone(), param)) {
+                continue;
+            }
             let Some(tag) = managed_tag(&callee.locals[param_idx].ty, &module.type_layouts) else {
                 continue;
             };
@@ -1505,7 +1511,7 @@ fn concrete_heap_class<'a>(
     layouts: &BTreeMap<String, MirTypeLayout>,
 ) -> Option<&'a str> {
     match ty {
-        TyKind::Class(name) => {
+        TyKind::Class(name) | TyKind::Enum(name) => {
             let layout = layouts.get(name)?;
             if layout.is_structure {
                 None
@@ -1514,7 +1520,7 @@ fn concrete_heap_class<'a>(
             }
         }
         TyKind::Nullable(inner) => match inner.non_null() {
-            TyKind::Class(name) => {
+            TyKind::Class(name) | TyKind::Enum(name) => {
                 let layout = layouts.get(name)?;
                 if layout.is_structure {
                     None
@@ -5868,5 +5874,66 @@ mod tests {
         )
         .expect("LowMIR verification must pass on zero-split T4b+T3");
         assert_eq!(low_mod.functions.len(), 1);
+    }
+
+    #[test]
+    fn find_entry_param_retain_ignores_body_retain_after_prologue() {
+        let node_ty = TyKind::Class("Node".into());
+        let mut layouts = BTreeMap::new();
+        layouts.insert(
+            "Node".into(),
+            MirTypeLayout {
+                name: "Node".into(),
+                type_id: 1,
+                is_structure: false,
+                header_bytes: 24,
+                num_slots: 1,
+                byte_size: 32,
+                flags: 0,
+                slot_tags: vec![TAG_OBJECT],
+                fields: vec![],
+            },
+        );
+        // Simulate a function whose entry retain was already dropped by an earlier pass,
+        // leaving a body allocation followed by a body-level `talqor_arc_retain(TAG_OBJECT, %0)`
+        // (e.g. `let node = self` after `let list = []`).
+        let func = MirFunction {
+            name: "find_set".into(),
+            sig: MirFuncSig {
+                params: vec![node_ty.clone()],
+                return_ty: node_ty.clone(),
+            },
+            locals: vec![
+                MirLocal { id: 0, name: "self".into(), ty: node_ty.clone() },
+                MirLocal { id: 1, name: "_t1".into(), ty: TyKind::list_of(node_ty.clone()) },
+                MirLocal { id: 2, name: "_t2".into(), ty: TyKind::Int64 },
+                MirLocal { id: 3, name: "node".into(), ty: node_ty.clone() },
+            ],
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![
+                    MirStmt::Assign(
+                        1,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_typed_list_with_capacity".into(),
+                            args: vec![MirOperand::ConstInt(TAG_OBJECT), MirOperand::ConstInt(0)],
+                            arg_types: vec![TyKind::Int64, TyKind::Int64],
+                            ret_ty: TyKind::Int64,
+                        },
+                    ),
+                    make_arc_call_stmt(2, "talqor_arc_retain", TAG_OBJECT, MirOperand::Local(0)),
+                    MirStmt::Assign(3, MirRValue::Use(MirOperand::Local(0))),
+                ],
+                terminator: Some(MirTerminator::Return(MirOperand::Local(3))),
+            }],
+            is_closure_body: false,
+            is_async_resume: false,
+            moved_locals: HashSet::new(),
+        };
+        assert_eq!(
+            find_entry_param_retain(&func, 0, &layouts),
+            None,
+            "body-level retain after non-prologue statement must never be mistaken for entry param retain"
+        );
     }
 }

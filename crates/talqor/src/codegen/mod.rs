@@ -2239,6 +2239,7 @@ fn ty_to_cl(ty: &TyKind) -> Type {
         | TyKind::Any
         | TyKind::Object
         | TyKind::Class(_)
+        | TyKind::Enum(_)
         | TyKind::List(_)
         | TyKind::Nullable(_)
         | TyKind::Tuple
@@ -3552,7 +3553,7 @@ fn emit_unary(builder: &mut FunctionBuilder, op: UnaryOp, v: Value, _ty: TyKind)
 pub(crate) fn arc_cleanup_tag(ty: &TyKind) -> Option<i64> {
     match ty {
         TyKind::String => Some(crate::runtime::TAG_STRING),
-        TyKind::Object | TyKind::Class(_) => Some(crate::runtime::TAG_OBJECT),
+        TyKind::Object | TyKind::Class(_) | TyKind::Enum(_) => Some(crate::runtime::TAG_OBJECT),
         TyKind::List(_) => Some(crate::runtime::TAG_LIST),
         TyKind::Tuple => Some(crate::runtime::TAG_TUPLE),
         TyKind::Dict => Some(crate::runtime::TAG_DICT),
@@ -7549,6 +7550,266 @@ if collected < 2 {
             assert!(
                 after_low > before_low && after_fb == before_fb,
                 "LowMIR coverage must be 100% with 0 fallback (before={before_low}/{before_fb}, after={after_low}/{after_fb})"
+            );
+        }
+    }
+
+    #[test]
+    fn cranelift_milestone_4a_payload_enum_match_struct_isolation_and_sscc() {
+        let src = r#"
+struct Vec2 {
+    x: float
+    y: float
+}
+
+enum Color {
+    Red,
+    Black,
+}
+
+enum NodeVal {
+    Empty,
+    Pt(Vec2),
+    Pair(int, str),
+    List(list[NodeVal]),
+    Obj(Holder),
+}
+
+class Holder {
+    items: list[NodeVal] = []
+}
+
+fn check_struct_isolation() -> int {
+    let orig = Vec2(10.0, 20.0)
+    let e = NodeVal.Pt(orig)
+    orig.x = 999.0
+    match e {
+        NodeVal.Pt(p) => {
+            p.y = 888.0
+            if int(p.x) != 10 {
+                raise "expected isolated input struct payload x==10"
+            }
+        },
+        _ => raise "expected NodeVal.Pt",
+    }
+    let y_after = match e {
+        NodeVal.Pt(p2) => int(p2.y),
+        _ => -1,
+    }
+    if y_after != 20 {
+        raise "expected isolated output struct payload y==20"
+    }
+    return y_after
+}
+
+fn check_unit_enum_and_optional(c: Color, opt: NodeVal?) -> int {
+    let base = match c {
+        Color.Red => 5,
+        Color.Black => 10,
+    }
+    if opt == none {
+        return base
+    }
+    match opt {
+        NodeVal.Pair(n, s) => return base + n + str_byte_len(s),
+        _ => return -1,
+    }
+}
+
+fn make_enum_cycle() -> int {
+    let h = Holder()
+    let e = NodeVal.Obj(h)
+    append(h.items, e)
+    return len(h.items)
+}
+
+let a = check_struct_isolation()
+let b = check_unit_enum_and_optional(Color.Black, NodeVal.Pair(7, "\b\f"))
+let c = check_unit_enum_and_optional(Color.Red, none)
+let d = make_enum_cycle()
+if a + b + c + d != 20 + 19 + 5 + 1 {
+    raise "unexpected 4A total"
+}
+let collected = gc_collect()
+if collected < 2 {
+    raise "SSCC failed to collect closed recursive enum cycle"
+}
+"#;
+        let (before_low, before_fb) = crate::mir::low::low_codegen_counters();
+        let mut opts = crate::CompilationOptions::run_defaults();
+        opts.optimize.opt_level = crate::OptLevel::O2;
+        opts.runtime.cycle_collector = crate::CycleCollectorMode::Sscc;
+        crate::run_source_with_options(src, opts)
+            .expect("Milestone 4A Cranelift JIT + SSCC end-to-end must succeed");
+        let (after_low, after_fb) = crate::mir::low::low_codegen_counters();
+        assert!(
+            after_low > before_low && after_fb == before_fb,
+            "LowMIR coverage must be 100% with 0 fallback (before={before_low}/{before_fb}, after={after_low}/{after_fb})"
+        );
+    }
+
+    #[test]
+    fn cranelift_milestone_4a_audit_blockers_1_to_3_regressions() {
+        let src = r#"
+class Holder {
+    oi: int? = none
+    of: float? = none
+    ob: bool? = none
+    os: str? = none
+}
+
+enum E {
+    A(int),
+    B(str),
+}
+
+fn check_any(a: any) -> str {
+    return match a {
+        "hi" => "STR_HI",
+        none => "NONE",
+        false => "BOOL_FALSE",
+        true => "BOOL_TRUE",
+        0 => "INT0",
+        42 => "INT42",
+        0.0 => "FLOAT0",
+        2.5 => "FLOAT25",
+        _ => "OTHER",
+    }
+}
+
+fn check_nullables(h: Holder) -> str {
+    let bi = h.oi
+    let ri = match bi {
+        0 => "I0",
+        7 => "I7",
+        none => "INONE",
+        _ => "IOTHER",
+    }
+    let bf = h.of
+    let rf = match bf {
+        0.0 => "F0",
+        2.5 => "F25",
+        none => "FNONE",
+        _ => "FOTHER",
+    }
+    let bb = h.ob
+    let rb = match bb {
+        false => "BFALSE",
+        true => "BTRUE",
+        none => "BNONE",
+        _ => "BOTHER",
+    }
+    let bs = h.os
+    let rs = match bs {
+        "" => "SEMPTY",
+        "ok" => "SOK",
+        none => "SNONE",
+        _ => "SOTHER",
+    }
+    return ri + ":" + rf + ":" + rb + ":" + rs
+}
+
+fn match_str_loop() -> int {
+    let hits = 0
+    for i in 0..50 {
+        let s = "beta"
+        let r = match s {
+            "alpha" => 1,
+            "beta" => 2,
+            "gamma" => 3,
+            _ => 0,
+        }
+        hits += r
+    }
+    return hits
+}
+
+fn check_null_cast_enum_trap() -> int {
+    let opt: E? = none
+    let bad = (E)(opt)
+    let caught_stmt = 0
+    try {
+        match bad {
+            E.A(x) => caught_stmt = -1,
+            E.B(s) => caught_stmt = -2,
+        }
+    } except (str err) {
+        caught_stmt = 1
+    }
+    let caught_expr = 0
+    try {
+        let v = match bad {
+            E.A(x) => x,
+            E.B(s) => 0,
+        }
+        caught_expr = v - 99
+    } except (str err) {
+        caught_expr = 1
+    }
+    return caught_stmt + caught_expr
+}
+
+let a1: any = 42
+if check_any(a1) != "INT42" { raise "any 42 mismatch" }
+let a2: any = false
+if check_any(a2) != "BOOL_FALSE" { raise "any false mismatch" }
+let a3: any = 0
+if check_any(a3) != "INT0" { raise "any 0 mismatch" }
+let a4: any = -0.0
+if check_any(a4) != "FLOAT0" { raise "any -0.0 mismatch" }
+let a5: any = "hi"
+if check_any(a5) != "STR_HI" { raise "any str mismatch" }
+let a6: any = none
+if check_any(a6) != "NONE" { raise "any none mismatch" }
+
+let h0 = Holder()
+if check_nullables(h0) != "INONE:FNONE:BNONE:SNONE" { raise "h0 mismatch" }
+let h1 = Holder(0, -0.0, false, "")
+if check_nullables(h1) != "I0:F0:BFALSE:SEMPTY" { raise "h1 mismatch" }
+let h2 = Holder(7, 2.5, true, "ok")
+if check_nullables(h2) != "I7:F25:BTRUE:SOK" { raise "h2 mismatch" }
+
+if match_str_loop() != 100 { raise "match_str_loop mismatch" }
+if check_null_cast_enum_trap() != 2 { raise "null-cast enum must throw catchable error" }
+"#;
+        // Verify MIR emits zero heap `StringLit` inside `match_str_loop` (uses `ImmortalStringLit`).
+        let mut opts_mir = crate::CompilationOptions::run_defaults();
+        opts_mir.optimize.opt_level = crate::OptLevel::O0;
+        let (mir_o0, _) = crate::lower_source_to_mir(
+            src,
+            None,
+            crate::hir::ModuleResolutionContext::new(None),
+            opts_mir,
+        )
+        .expect("lower 4A blocker regressions at O0");
+        let str_loop_fn = mir_o0
+            .functions
+            .iter()
+            .find(|f| f.name == "match_str_loop")
+            .expect("match_str_loop fn");
+        let immortal_count = str_loop_fn
+            .blocks
+            .iter()
+            .flat_map(|b| b.stmts.iter())
+            .filter(|s| matches!(s, crate::mir::MirStmt::Assign(_, crate::mir::MirRValue::ImmortalStringLit(_))))
+            .count();
+        assert!(
+            immortal_count >= 3,
+            "match StringLit patterns must emit ImmortalStringLit (got {immortal_count})"
+        );
+
+        // Execute on Cranelift JIT at BOTH -O0 and -O2 with 100% LowMIR coverage.
+        for level in [crate::OptLevel::O0, crate::OptLevel::O2] {
+            let (before_low, before_fb) = crate::mir::low::low_codegen_counters();
+            let mut opts = crate::CompilationOptions::run_defaults();
+            opts.optimize.opt_level = level;
+            opts.runtime.cycle_collector = crate::CycleCollectorMode::Sscc;
+            crate::run_source_with_options(src, opts)
+                .unwrap_or_else(|e| panic!("4A blocker regression failed at {level:?}: {e}"));
+            let (after_low, after_fb) = crate::mir::low::low_codegen_counters();
+            assert!(
+                after_low > before_low && after_fb == before_fb,
+                "LowMIR coverage must be 100% with 0 fallback at {level:?}"
             );
         }
     }

@@ -1,8 +1,8 @@
 //! Module source resolution, embedded stdlib registry, and cross-module import lowering.
 
 use super::nodes::{
-    ClassInfo, FuncSig, HirClass, HirExpr, HirFunction, HirLowering, HirModule, HirStmt,
-    ModuleResolutionContext,
+    ClassInfo, FuncSig, HirClass, HirEnum, HirExpr, HirFunction, HirLowering, HirMatchPattern,
+    HirModule, HirStmt, ModuleResolutionContext,
 };
 use super::ty::TyKind;
 use crate::ast;
@@ -86,11 +86,17 @@ fn mangled_method_name(class_name: &str, method_name: &str) -> String {
     }
 }
 
-fn enqueue_ty_classes(ty: &TyKind, class_queue: &mut VecDeque<String>) {
+fn enqueue_ty_deps(
+    ty: &TyKind,
+    class_queue: &mut VecDeque<String>,
+    enum_queue: &mut VecDeque<String>,
+) {
     if let Some(cls_name) = ty.non_null().class_name() {
         class_queue.push_back(cls_name.to_string());
+    } else if let Some(enum_name) = ty.non_null().enum_name() {
+        enum_queue.push_back(enum_name.to_string());
     } else if let Some(elem_ty) = ty.non_null().list_elem() {
-        enqueue_ty_classes(elem_ty, class_queue);
+        enqueue_ty_deps(elem_ty, class_queue, enum_queue);
     }
 }
 
@@ -110,17 +116,20 @@ fn collect_refs_in_stmts(
     stmts: &[HirStmt],
     func_queue: &mut VecDeque<String>,
     class_queue: &mut VecDeque<String>,
+    enum_queue: &mut VecDeque<String>,
 ) {
     for stmt in stmts {
         match stmt {
             HirStmt::Let { ty, init, .. } | HirStmt::LetWeak { ty, init, .. } => {
-                enqueue_ty_classes(ty, class_queue);
-                collect_refs_in_expr(init, func_queue, class_queue);
+                enqueue_ty_deps(ty, class_queue, enum_queue);
+                collect_refs_in_expr(init, func_queue, class_queue, enum_queue);
             }
-            HirStmt::Assign { value, .. } => collect_refs_in_expr(value, func_queue, class_queue),
+            HirStmt::Assign { value, .. } => {
+                collect_refs_in_expr(value, func_queue, class_queue, enum_queue)
+            }
             HirStmt::FieldAssign { object, value, .. } => {
-                collect_refs_in_expr(object, func_queue, class_queue);
-                collect_refs_in_expr(value, func_queue, class_queue);
+                collect_refs_in_expr(object, func_queue, class_queue, enum_queue);
+                collect_refs_in_expr(value, func_queue, class_queue, enum_queue);
             }
             HirStmt::IndexAssign {
                 object,
@@ -128,9 +137,9 @@ fn collect_refs_in_stmts(
                 value,
                 ..
             } => {
-                collect_refs_in_expr(object, func_queue, class_queue);
-                collect_refs_in_expr(index, func_queue, class_queue);
-                collect_refs_in_expr(value, func_queue, class_queue);
+                collect_refs_in_expr(object, func_queue, class_queue, enum_queue);
+                collect_refs_in_expr(index, func_queue, class_queue, enum_queue);
+                collect_refs_in_expr(value, func_queue, class_queue, enum_queue);
             }
             HirStmt::If {
                 cond,
@@ -138,21 +147,43 @@ fn collect_refs_in_stmts(
                 elif_branches,
                 else_body,
             } => {
-                collect_refs_in_expr(cond, func_queue, class_queue);
-                collect_refs_in_stmts(then_body, func_queue, class_queue);
+                collect_refs_in_expr(cond, func_queue, class_queue, enum_queue);
+                collect_refs_in_stmts(then_body, func_queue, class_queue, enum_queue);
                 for (elif_cond, elif_body) in elif_branches {
-                    collect_refs_in_expr(elif_cond, func_queue, class_queue);
-                    collect_refs_in_stmts(elif_body, func_queue, class_queue);
+                    collect_refs_in_expr(elif_cond, func_queue, class_queue, enum_queue);
+                    collect_refs_in_stmts(elif_body, func_queue, class_queue, enum_queue);
                 }
-                collect_refs_in_stmts(else_body, func_queue, class_queue);
+                collect_refs_in_stmts(else_body, func_queue, class_queue, enum_queue);
+            }
+            HirStmt::Match {
+                scrutinee,
+                scrutinee_ty,
+                arms,
+            } => {
+                enqueue_ty_deps(scrutinee_ty, class_queue, enum_queue);
+                collect_refs_in_expr(scrutinee, func_queue, class_queue, enum_queue);
+                for arm in arms {
+                    if let HirMatchPattern::EnumVariant {
+                        enum_name,
+                        bindings,
+                        ..
+                    } = &arm.pattern
+                    {
+                        enum_queue.push_back(enum_name.clone());
+                        for (_, ty) in bindings {
+                            enqueue_ty_deps(ty, class_queue, enum_queue);
+                        }
+                    }
+                    collect_refs_in_stmts(&arm.body, func_queue, class_queue, enum_queue);
+                }
             }
             HirStmt::While { cond, body } => {
-                collect_refs_in_expr(cond, func_queue, class_queue);
-                collect_refs_in_stmts(body, func_queue, class_queue);
+                collect_refs_in_expr(cond, func_queue, class_queue, enum_queue);
+                collect_refs_in_stmts(body, func_queue, class_queue, enum_queue);
             }
             HirStmt::For { iterable, body, .. } => {
-                collect_refs_in_expr(iterable, func_queue, class_queue);
-                collect_refs_in_stmts(body, func_queue, class_queue);
+                collect_refs_in_expr(iterable, func_queue, class_queue, enum_queue);
+                collect_refs_in_stmts(body, func_queue, class_queue, enum_queue);
             }
             HirStmt::ForRange {
                 start,
@@ -161,18 +192,18 @@ fn collect_refs_in_stmts(
                 body,
                 ..
             } => {
-                collect_refs_in_expr(start, func_queue, class_queue);
-                collect_refs_in_expr(stop, func_queue, class_queue);
-                collect_refs_in_expr(step, func_queue, class_queue);
-                collect_refs_in_stmts(body, func_queue, class_queue);
+                collect_refs_in_expr(start, func_queue, class_queue, enum_queue);
+                collect_refs_in_expr(stop, func_queue, class_queue, enum_queue);
+                collect_refs_in_expr(step, func_queue, class_queue, enum_queue);
+                collect_refs_in_stmts(body, func_queue, class_queue, enum_queue);
             }
             HirStmt::Return(Some(expr)) | HirStmt::Expr(expr) => {
-                collect_refs_in_expr(expr, func_queue, class_queue);
+                collect_refs_in_expr(expr, func_queue, class_queue, enum_queue);
             }
             HirStmt::Return(None) | HirStmt::Break | HirStmt::Continue => {}
             HirStmt::Print { args } => {
                 for arg in args {
-                    collect_refs_in_expr(arg, func_queue, class_queue);
+                    collect_refs_in_expr(arg, func_queue, class_queue, enum_queue);
                 }
             }
             HirStmt::Try {
@@ -181,16 +212,16 @@ fn collect_refs_in_stmts(
                 finally_body,
                 ..
             } => {
-                collect_refs_in_stmts(body, func_queue, class_queue);
-                collect_refs_in_stmts(except_body, func_queue, class_queue);
-                collect_refs_in_stmts(finally_body, func_queue, class_queue);
+                collect_refs_in_stmts(body, func_queue, class_queue, enum_queue);
+                collect_refs_in_stmts(except_body, func_queue, class_queue, enum_queue);
+                collect_refs_in_stmts(finally_body, func_queue, class_queue, enum_queue);
             }
             HirStmt::Raise { expr }
             | HirStmt::Giveup { expr }
             | HirStmt::Yield { expr, .. }
             | HirStmt::CaptureSet { value: expr, .. }
             | HirStmt::ModuleConstInit { value: expr, .. } => {
-                collect_refs_in_expr(expr, func_queue, class_queue);
+                collect_refs_in_expr(expr, func_queue, class_queue, enum_queue);
             }
         }
     }
@@ -200,6 +231,7 @@ fn collect_refs_in_expr(
     expr: &HirExpr,
     func_queue: &mut VecDeque<String>,
     class_queue: &mut VecDeque<String>,
+    enum_queue: &mut VecDeque<String>,
 ) {
     match expr {
         HirExpr::IntLit(_)
@@ -211,21 +243,22 @@ fn collect_refs_in_expr(
         | HirExpr::ModuleConstGet { .. }
         | HirExpr::SelfExpr(_) => {}
         HirExpr::Var { name, ty } => {
+            enqueue_ty_deps(ty, class_queue, enum_queue);
             if *ty == TyKind::Closure {
                 func_queue.push_back(name.clone());
             }
         }
         HirExpr::Binary { left, right, .. } => {
-            collect_refs_in_expr(left, func_queue, class_queue);
-            collect_refs_in_expr(right, func_queue, class_queue);
+            collect_refs_in_expr(left, func_queue, class_queue, enum_queue);
+            collect_refs_in_expr(right, func_queue, class_queue, enum_queue);
         }
         HirExpr::Unary { operand, .. } => {
-            collect_refs_in_expr(operand, func_queue, class_queue);
+            collect_refs_in_expr(operand, func_queue, class_queue, enum_queue);
         }
         HirExpr::Call { func, args, .. } => {
             func_queue.push_back(func.clone());
             for arg in args {
-                collect_refs_in_expr(arg, func_queue, class_queue);
+                collect_refs_in_expr(arg, func_queue, class_queue, enum_queue);
             }
         }
         HirExpr::MethodCall {
@@ -235,9 +268,9 @@ fn collect_refs_in_expr(
             ..
         } => {
             func_queue.push_back(method_name.clone());
-            collect_refs_in_expr(object, func_queue, class_queue);
+            collect_refs_in_expr(object, func_queue, class_queue, enum_queue);
             for arg in args {
-                collect_refs_in_expr(arg, func_queue, class_queue);
+                collect_refs_in_expr(arg, func_queue, class_queue, enum_queue);
             }
         }
         HirExpr::StaticCall {
@@ -245,7 +278,7 @@ fn collect_refs_in_expr(
         } => {
             func_queue.push_back(method_name.clone());
             for arg in args {
-                collect_refs_in_expr(arg, func_queue, class_queue);
+                collect_refs_in_expr(arg, func_queue, class_queue, enum_queue);
             }
         }
         HirExpr::NewObject {
@@ -259,16 +292,54 @@ fn collect_refs_in_expr(
                 func_queue.push_back(format!("{}__init", class_name));
             }
             for arg in args {
-                collect_refs_in_expr(arg, func_queue, class_queue);
+                collect_refs_in_expr(arg, func_queue, class_queue, enum_queue);
+            }
+        }
+        HirExpr::EnumConstruct {
+            enum_name,
+            args,
+            arg_tys,
+            ..
+        } => {
+            enum_queue.push_back(enum_name.clone());
+            for ty in arg_tys {
+                enqueue_ty_deps(ty, class_queue, enum_queue);
+            }
+            for arg in args {
+                collect_refs_in_expr(arg, func_queue, class_queue, enum_queue);
+            }
+        }
+        HirExpr::MatchExpr {
+            scrutinee,
+            scrutinee_ty,
+            arms,
+            ty,
+        } => {
+            enqueue_ty_deps(scrutinee_ty, class_queue, enum_queue);
+            enqueue_ty_deps(ty, class_queue, enum_queue);
+            collect_refs_in_expr(scrutinee, func_queue, class_queue, enum_queue);
+            for arm in arms {
+                if let HirMatchPattern::EnumVariant {
+                    enum_name,
+                    bindings,
+                    ..
+                } = &arm.pattern
+                {
+                    enum_queue.push_back(enum_name.clone());
+                    for (_, bty) in bindings {
+                        enqueue_ty_deps(bty, class_queue, enum_queue);
+                    }
+                }
+                collect_refs_in_expr(&arm.body, func_queue, class_queue, enum_queue);
             }
         }
         HirExpr::ClosureCreate { func_name, .. } => {
             func_queue.push_back(func_name.clone());
         }
         HirExpr::ClosureCall { closure, args, .. } => {
-            collect_refs_in_expr(closure, func_queue, class_queue);
+            collect_refs_in_expr(closure, func_queue, class_queue, enum_queue);
             for arg in args {
-                collect_refs_in_expr(arg, func_queue, class_queue);
+                collect_refs_in_expr(arg, func_queue, class_queue, enum_queue);
             }
         }
         HirExpr::PrintCall { arg, .. }
@@ -282,22 +353,31 @@ fn collect_refs_in_expr(
         | HirExpr::Await { task: arg, .. }
         | HirExpr::RunTask { task: arg, .. }
         | HirExpr::FieldGet { object: arg, .. } => {
-            collect_refs_in_expr(arg, func_queue, class_queue);
+            collect_refs_in_expr(arg, func_queue, class_queue, enum_queue);
         }
-        HirExpr::ListLit { elements, .. }
-        | HirExpr::TupleLit { elements }
+        HirExpr::ListLit { elements, elem_ty } => {
+            enqueue_ty_deps(elem_ty, class_queue, enum_queue);
+            for elem in elements {
+                collect_refs_in_expr(elem, func_queue, class_queue, enum_queue);
+            }
+        }
+        HirExpr::TupleLit { elements }
         | HirExpr::VectorLit { elements }
         | HirExpr::RuntimeIntrinsic { args: elements, .. } => {
             for elem in elements {
-                collect_refs_in_expr(elem, func_queue, class_queue);
+                collect_refs_in_expr(elem, func_queue, class_queue, enum_queue);
             }
         }
         HirExpr::ListFill {
             value: lhs,
             count: rhs,
-            ..
+            elem_ty,
+        } => {
+            enqueue_ty_deps(elem_ty, class_queue, enum_queue);
+            collect_refs_in_expr(lhs, func_queue, class_queue, enum_queue);
+            collect_refs_in_expr(rhs, func_queue, class_queue, enum_queue);
         }
-        | HirExpr::IndexGet {
+        HirExpr::IndexGet {
             object: lhs,
             index: rhs,
             ..
@@ -307,28 +387,28 @@ fn collect_refs_in_expr(
             item: rhs,
             ..
         } => {
-            collect_refs_in_expr(lhs, func_queue, class_queue);
-            collect_refs_in_expr(rhs, func_queue, class_queue);
+            collect_refs_in_expr(lhs, func_queue, class_queue, enum_queue);
+            collect_refs_in_expr(rhs, func_queue, class_queue, enum_queue);
         }
         HirExpr::DictLit { keys, values } => {
             for key in keys {
-                collect_refs_in_expr(key, func_queue, class_queue);
+                collect_refs_in_expr(key, func_queue, class_queue, enum_queue);
             }
             for val in values {
-                collect_refs_in_expr(val, func_queue, class_queue);
+                collect_refs_in_expr(val, func_queue, class_queue, enum_queue);
             }
         }
         HirExpr::SliceGet {
             object, start, end, ..
         } => {
-            collect_refs_in_expr(object, func_queue, class_queue);
-            collect_refs_in_expr(start, func_queue, class_queue);
-            collect_refs_in_expr(end, func_queue, class_queue);
+            collect_refs_in_expr(object, func_queue, class_queue, enum_queue);
+            collect_refs_in_expr(start, func_queue, class_queue, enum_queue);
+            collect_refs_in_expr(end, func_queue, class_queue, enum_queue);
         }
         HirExpr::RangeCall { start, stop, step } => {
-            collect_refs_in_expr(start, func_queue, class_queue);
-            collect_refs_in_expr(stop, func_queue, class_queue);
-            collect_refs_in_expr(step, func_queue, class_queue);
+            collect_refs_in_expr(start, func_queue, class_queue, enum_queue);
+            collect_refs_in_expr(stop, func_queue, class_queue, enum_queue);
+            collect_refs_in_expr(step, func_queue, class_queue, enum_queue);
         }
     }
 }
@@ -578,17 +658,28 @@ impl HirLowering {
 
         let mut func_queue: VecDeque<String> = VecDeque::new();
         let mut class_queue: VecDeque<String> = VecDeque::new();
+        let mut enum_queue: VecDeque<String> = VecDeque::new();
 
         // 1. Import matching functions and always import synthesized closure bodies.
         for func in &module_hir.functions {
             if func.is_closure_body {
                 self.functions
                     .insert(func.name.clone(), sig_from_hir_function(func));
-                self.push_imported_function(func.clone(), &mut func_queue, &mut class_queue);
+                self.push_imported_function(
+                    func.clone(),
+                    &mut func_queue,
+                    &mut class_queue,
+                    &mut enum_queue,
+                );
             } else if !all_class_method_names.contains(&func.name) && filter(&func.name) {
                 self.functions
                     .insert(func.name.clone(), sig_from_hir_function(func));
-                self.push_imported_function(func.clone(), &mut func_queue, &mut class_queue);
+                self.push_imported_function(
+                    func.clone(),
+                    &mut func_queue,
+                    &mut class_queue,
+                    &mut enum_queue,
+                );
             }
         }
 
@@ -632,7 +723,12 @@ impl HirLowering {
                 mangled_fn.name = mangled.clone();
                 self.functions
                     .insert(mangled, sig_from_hir_function(&mangled_fn));
-                self.push_imported_function(mangled_fn, &mut func_queue, &mut class_queue);
+                self.push_imported_function(
+                    mangled_fn,
+                    &mut func_queue,
+                    &mut class_queue,
+                    &mut enum_queue,
+                );
             }
             for m in &class.methods {
                 let method_base = m.name.strip_prefix(&class_prefix).unwrap_or(&m.name);
@@ -642,7 +738,12 @@ impl HirLowering {
                 mangled_fn.name = mangled.clone();
                 self.functions
                     .insert(mangled, sig_from_hir_function(&mangled_fn));
-                self.push_imported_function(mangled_fn, &mut func_queue, &mut class_queue);
+                self.push_imported_function(
+                    mangled_fn,
+                    &mut func_queue,
+                    &mut class_queue,
+                    &mut enum_queue,
+                );
             }
             for m in &class.static_methods {
                 let method_base = m.name.strip_prefix(&class_prefix).unwrap_or(&m.name);
@@ -652,7 +753,12 @@ impl HirLowering {
                 mangled_fn.name = mangled.clone();
                 self.functions
                     .insert(mangled, sig_from_hir_function(&mangled_fn));
-                self.push_imported_function(mangled_fn, &mut func_queue, &mut class_queue);
+                self.push_imported_function(
+                    mangled_fn,
+                    &mut func_queue,
+                    &mut class_queue,
+                    &mut enum_queue,
+                );
             }
 
             let field_defaults_hir = class
@@ -678,13 +784,25 @@ impl HirLowering {
                 },
             );
 
-            self.push_imported_class(class.clone(), &mut func_queue, &mut class_queue);
+            self.push_imported_class(
+                class.clone(),
+                &mut func_queue,
+                &mut class_queue,
+                &mut enum_queue,
+            );
         }
 
-        // 3. Import matching enums.
+        // 3. Import matching enums (preserving both unit discriminants and payload enum definitions).
         for (enum_name, variants) in &module_hir.enums {
             if filter(enum_name) {
                 self.enums.insert(enum_name.clone(), variants.clone());
+            }
+        }
+        for enum_def in &module_hir.enum_defs {
+            if filter(&enum_def.name) {
+                self.enum_defs
+                    .insert(enum_def.name.clone(), enum_def.clone());
+                self.push_imported_enum(enum_def.clone(), &mut class_queue, &mut enum_queue);
             }
         }
 
@@ -712,14 +830,14 @@ impl HirLowering {
                 let mut imported_info = const_info.clone();
                 imported_info.is_imported = true;
 
-                enqueue_ty_classes(&imported_info.ty, &mut class_queue);
+                enqueue_ty_deps(&imported_info.ty, &mut class_queue, &mut enum_queue);
                 if let Some(ref params) = imported_info.closure_param_tys {
                     for p_ty in params {
-                        enqueue_ty_classes(p_ty, &mut class_queue);
+                        enqueue_ty_deps(p_ty, &mut class_queue, &mut enum_queue);
                     }
                 }
                 if let Some(ref ret_ty) = imported_info.closure_ret_ty {
-                    enqueue_ty_classes(ret_ty, &mut class_queue);
+                    enqueue_ty_deps(ret_ty, &mut class_queue, &mut enum_queue);
                 }
 
                 if let Some(ref qualifier) = module_qualifier {
@@ -784,12 +902,17 @@ impl HirLowering {
         // 4. Import module initialization code (top-level statements) and seed reachability.
         let include_init = self.imported_init_modules.insert(canonical_id);
         if include_init {
-            collect_refs_in_stmts(&module_hir.main_body, &mut func_queue, &mut class_queue);
+            collect_refs_in_stmts(
+                &module_hir.main_body,
+                &mut func_queue,
+                &mut class_queue,
+                &mut enum_queue,
+            );
             self.imported_init
                 .extend(module_hir.main_body.iter().cloned());
         }
 
-        // 5. Retain private helper functions/classes transitively referenced by imported
+        // 5. Retain private helper functions/classes/enums transitively referenced by imported
         // functions, methods, or init code so MIR/codegen never encounters missing symbols,
         // without leaking unexported symbols into the importer's HIR lookup tables.
         let func_by_name: HashMap<&str, &HirFunction> = module_hir
@@ -802,14 +925,20 @@ impl HirLowering {
             .iter()
             .map(|c| (c.name.as_str(), c))
             .collect();
+        let enum_by_name: HashMap<&str, &HirEnum> = module_hir
+            .enum_defs
+            .iter()
+            .map(|e| (e.name.as_str(), e))
+            .collect();
 
-        while !func_queue.is_empty() || !class_queue.is_empty() {
+        while !func_queue.is_empty() || !class_queue.is_empty() || !enum_queue.is_empty() {
             while let Some(callee) = func_queue.pop_front() {
                 if let Some(&helper_fn) = func_by_name.get(callee.as_str()) {
                     self.push_imported_function(
                         helper_fn.clone(),
                         &mut func_queue,
                         &mut class_queue,
+                        &mut enum_queue,
                     );
                 }
             }
@@ -819,6 +948,16 @@ impl HirLowering {
                         helper_cls.clone(),
                         &mut func_queue,
                         &mut class_queue,
+                        &mut enum_queue,
+                    );
+                }
+            }
+            while let Some(enum_name) = enum_queue.pop_front() {
+                if let Some(&helper_enum) = enum_by_name.get(enum_name.as_str()) {
+                    self.push_imported_enum(
+                        helper_enum.clone(),
+                        &mut class_queue,
+                        &mut enum_queue,
                     );
                 }
             }
@@ -849,6 +988,7 @@ impl HirLowering {
         func: HirFunction,
         func_queue: &mut VecDeque<String>,
         class_queue: &mut VecDeque<String>,
+        enum_queue: &mut VecDeque<String>,
     ) {
         if self
             .imported_functions
@@ -857,7 +997,11 @@ impl HirLowering {
         {
             return;
         }
-        collect_refs_in_stmts(&func.body, func_queue, class_queue);
+        for param in &func.params {
+            enqueue_ty_deps(&param.ty, class_queue, enum_queue);
+        }
+        enqueue_ty_deps(&func.return_ty, class_queue, enum_queue);
+        collect_refs_in_stmts(&func.body, func_queue, class_queue, enum_queue);
         self.imported_functions.push(func);
     }
 
@@ -866,6 +1010,7 @@ impl HirLowering {
         class: HirClass,
         func_queue: &mut VecDeque<String>,
         class_queue: &mut VecDeque<String>,
+        enum_queue: &mut VecDeque<String>,
     ) {
         if self
             .imported_classes
@@ -875,11 +1020,32 @@ impl HirLowering {
             return;
         }
         for field in &class.fields {
-            enqueue_ty_classes(&field.ty, class_queue);
+            enqueue_ty_deps(&field.ty, class_queue, enum_queue);
             if let Some(ref def_expr) = field.default {
-                collect_refs_in_expr(def_expr, func_queue, class_queue);
+                collect_refs_in_expr(def_expr, func_queue, class_queue, enum_queue);
             }
         }
         self.imported_classes.push(class);
+    }
+
+    fn push_imported_enum(
+        &mut self,
+        enum_def: HirEnum,
+        class_queue: &mut VecDeque<String>,
+        enum_queue: &mut VecDeque<String>,
+    ) {
+        if self
+            .imported_enums
+            .iter()
+            .any(|existing| existing.name == enum_def.name)
+        {
+            return;
+        }
+        for variant in &enum_def.variants {
+            for ty in &variant.payload_tys {
+                enqueue_ty_deps(ty, class_queue, enum_queue);
+            }
+        }
+        self.imported_enums.push(enum_def);
     }
 }

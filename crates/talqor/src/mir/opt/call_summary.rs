@@ -670,7 +670,7 @@ fn rvalue_field_writes_with_callees(
                     .locals
                     .get(*base as usize)
                     .and_then(|l| match l.ty.non_null() {
-                        TyKind::Class(name) => Some(name.as_str()),
+                        TyKind::Class(name) | TyKind::Enum(name) => Some(name.as_str()),
                         _ => None,
                     });
                 let Some(cls) = cls_opt else {
@@ -2364,8 +2364,10 @@ fn rvalue_returns_alias(
 
 fn is_boxed_object_return_ty(ty: &TyKind) -> bool {
     match ty {
-        TyKind::Object | TyKind::Class(_) => true,
-        TyKind::Nullable(inner) => matches!(inner.as_ref(), TyKind::Object | TyKind::Class(_)),
+        TyKind::Object | TyKind::Class(_) | TyKind::Enum(_) => true,
+        TyKind::Nullable(inner) => {
+            matches!(inner.as_ref(), TyKind::Object | TyKind::Class(_) | TyKind::Enum(_))
+        }
         _ => false,
     }
 }

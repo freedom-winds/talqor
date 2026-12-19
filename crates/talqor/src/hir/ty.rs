@@ -17,6 +17,8 @@ pub enum TyKind {
     Object,
     /// Statically known nominal `class` or `struct` type.
     Class(String),
+    /// Statically known nominal closed tagged-union payload `enum` type.
+    Enum(String),
     /// Parameterized homogeneous list `list[T]` (`List(Box::new(TyKind::Any))` for legacy `Dataset.list`).
     List(Box<TyKind>),
     /// Statically nullable wrapper `T?`.
@@ -82,8 +84,19 @@ impl TyKind {
         }
     }
 
+    pub fn is_enum(&self) -> bool {
+        matches!(self, TyKind::Enum(_))
+    }
+
+    pub fn enum_name(&self) -> Option<&str> {
+        match self {
+            TyKind::Enum(name) => Some(name.as_str()),
+            _ => Option::None,
+        }
+    }
+
     pub fn is_object_like(&self) -> bool {
-        matches!(self, TyKind::Object | TyKind::Class(_))
+        matches!(self, TyKind::Object | TyKind::Class(_) | TyKind::Enum(_))
     }
 
     pub fn is_nullable(&self) -> bool {
@@ -102,6 +115,7 @@ impl TyKind {
             TyKind::String
             | TyKind::Object
             | TyKind::Class(_)
+            | TyKind::Enum(_)
             | TyKind::List(_)
             | TyKind::Tuple
             | TyKind::Dict
@@ -129,7 +143,7 @@ impl TyKind {
             TyKind::Bool => runtime::TAG_BOOL,
             TyKind::String | TyKind::Exception => runtime::TAG_STRING,
             TyKind::None | TyKind::Void => runtime::TAG_NONE,
-            TyKind::Object | TyKind::Class(_) => runtime::TAG_OBJECT,
+            TyKind::Object | TyKind::Class(_) | TyKind::Enum(_) => runtime::TAG_OBJECT,
             TyKind::List(_) => runtime::TAG_LIST,
             TyKind::Nullable(inner) => inner.tag(),
             TyKind::Tuple => runtime::TAG_TUPLE,
@@ -151,7 +165,10 @@ impl TyKind {
         }
         match (self, other) {
             (TyKind::List(_), TyKind::List(_)) => true,
-            (TyKind::Object | TyKind::Class(_), TyKind::Object | TyKind::Class(_)) => true,
+            (
+                TyKind::Object | TyKind::Class(_) | TyKind::Enum(_),
+                TyKind::Object | TyKind::Class(_) | TyKind::Enum(_),
+            ) => true,
             (TyKind::Nullable(inner), rhs) | (rhs, TyKind::Nullable(inner)) => {
                 (inner.is_pointer() && inner.same_runtime_rep(rhs)) || *rhs == TyKind::None
             }
@@ -174,7 +191,7 @@ impl fmt::Display for TyKind {
             TyKind::Void => write!(f, "void"),
             TyKind::Any => write!(f, "any"),
             TyKind::Object => write!(f, "object"),
-            TyKind::Class(name) => write!(f, "{}", name),
+            TyKind::Class(name) | TyKind::Enum(name) => write!(f, "{}", name),
             TyKind::List(elem) => {
                 if **elem == TyKind::Any {
                     write!(f, "list")

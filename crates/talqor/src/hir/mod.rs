@@ -15,9 +15,10 @@ mod nodes;
 mod ty;
 
 pub use nodes::{
-    HirClass, HirConstValue, HirExpr, HirExternFunction, HirField, HirFunction, HirLowering,
-    HirModule, HirParam, HirStmt, ModuleConstInfo, ModuleResolutionContext,
-    ResolvedPackageEnvironment, ResolvedPackageModule,
+    HirClass, HirConstValue, HirEnum, HirEnumVariant, HirExpr, HirExternFunction, HirField,
+    HirFunction, HirLowering, HirMatchExprArm, HirMatchPattern, HirMatchStmtArm, HirModule,
+    HirParam, HirStmt, ModuleConstInfo, ModuleResolutionContext, ResolvedPackageEnvironment,
+    ResolvedPackageModule,
 };
 pub use ty::TyKind;
 
@@ -440,11 +441,16 @@ mod tests {
             .iter()
             .any(|d| d.message.contains("has no variant 'Missing'")));
 
-        let payload_err = expect_hir_err("enum Shape { Circle(float) }\n");
-        assert!(payload_err.diagnostics.iter().any(|d| {
-            d.message
-                .contains("enum payload variants are not supported yet (scheduled for Phase 4)")
-        }));
+        let payload_hir = source_to_hir("enum Shape { Circle(float), Unit }\nlet s = Shape.Circle(2.5)\n");
+        let shape_def = payload_hir
+            .enum_defs
+            .iter()
+            .find(|e| e.name == "Shape")
+            .expect("payload enum Shape should exist");
+        assert!(shape_def.has_payload);
+        assert_eq!(shape_def.variants.len(), 2);
+        assert_eq!(shape_def.variants[0].payload_tys, vec![TyKind::Float64]);
+        assert!(shape_def.variants[1].payload_tys.is_empty());
     }
 
     #[test]
@@ -5176,5 +5182,199 @@ mod tests {
             }
         "#;
         let _ = source_to_hir(ok_outer_cap_inner_shadow);
+    }
+
+    #[test]
+    fn milestone_4a_payload_enum_and_match_positive_and_negative() {
+        // Positive: payload enum, forward ref class, value-struct payload, recursive list[Self],
+        // exhaustive match stmt & expr, wildcard binding, Enum? narrowing, unit enum compat, \b/\f escapes.
+        let ok_src = r#"
+            struct Vec2 { x: float, y: float }
+            enum Color { Red, Green, Blue }
+            enum Val {
+                Null,
+                Num(int),
+                Pair(int, str),
+                Pt(Vec2),
+                Arr(list[Val]),
+                Obj(Holder),
+            }
+            class Holder {
+                items: list[Val] = []
+            }
+            fn describe(v: Val?, c: Color) -> int {
+                let esc = "\b\f\n\t"
+                let c_score = match c {
+                    Color.Red => 1,
+                    Color.Green => 2,
+                    Color.Blue => 3,
+                }
+                if v == none {
+                    return c_score + str_byte_len(esc)
+                }
+                match v {
+                    Val.Null => return 0,
+                    Val.Num(n) => return n,
+                    Val.Pair(a, _) => return a,
+                    Val.Pt(p) => return int(p.x + p.y),
+                    Val.Arr(xs) => return len(xs),
+                    Val.Obj(h) => return len(h.items),
+                }
+            }
+            let unit_list: list[Color] = [Color.Red, Color.Blue]
+            let r = describe(Val.Pair(7, "ok"), unit_list[0])
+        "#;
+        let hir = source_to_hir(ok_src);
+        assert!(
+            hir.enum_defs.iter().any(|e| e.name == "Val" && e.has_payload),
+            "expected payload enum Val in hir.enum_defs"
+        );
+        // Unit enum Color remains zero-overhead scalar Int64 in list[Color]
+        let unit_let = hir.main_body.iter().find_map(|s| match s {
+            HirStmt::Let { name, ty, .. } if name == "unit_list" => Some(ty.clone()),
+            _ => None,
+        });
+        assert_eq!(unit_let, Some(TyKind::list_of(TyKind::Int64)));
+
+        // Cross-module export/import of payload enum + payload class
+        let temp_dir = std::env::temp_dir().join(format!(
+            "talqor_4a_mod_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let mod_path = temp_dir.join("shapes.tq");
+        std::fs::write(
+            &mod_path,
+            "class Boxed { val: int }\nenum Shape { Empty, One(Boxed) }\nexport Boxed, Shape\n",
+        )
+        .unwrap();
+        let importer_src = r#"
+            from shapes import Shape, Boxed
+            fn get_v(s: Shape) -> int {
+                match s {
+                    Shape.Empty => return 0,
+                    Shape.One(b) => return b.val,
+                }
+            }
+            let x = get_v(Shape.One(Boxed(42)))
+        "#;
+        let (imp_prog, imp_pdiag) = crate::parser::parse(importer_src);
+        assert!(!imp_pdiag.has_errors(), "{}", imp_pdiag.format(importer_src, "<imp>"));
+        let imp_hir = HirLowering::new_with_module_resolution_context(
+            ModuleResolutionContext::new(Some(temp_dir.as_path())),
+        )
+        .lower(&imp_prog)
+        .unwrap_or_else(|d| panic!("import HIR failed: {}", d.format(importer_src, "<imp>")));
+        assert!(imp_hir.enum_defs.iter().any(|e| e.name == "Shape" && e.has_payload));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+
+        // Negative 1: `weak` rejected on Enum and Enum?
+        for bad_weak in [
+            "enum E { A, B(int) }\nclass C { weak e: E? = none }\n",
+            "enum E { A, B(int) }\nfn f(e: E) { weak w: E? = e }\n",
+        ] {
+            let err = expect_hir_err(bad_weak);
+            assert!(
+                err.diagnostics.iter().any(|d| d.message.contains("weak")),
+                "expected weak rejection for `{bad_weak}`, got {:?}",
+                err.diagnostics
+            );
+        }
+
+        // Negative 2: non-exhaustive match rejected with exact span on `match`
+        let missing_src = "enum E { A, B(int), C }\nfn f(e: E) -> int {\n    match e {\n        E.A => return 1,\n    }\n}\n";
+        let missing_err = expect_hir_err(missing_src);
+        let d = missing_err
+            .diagnostics
+            .iter()
+            .find(|d| d.message.contains("non-exhaustive match"))
+            .expect("expected non-exhaustive match error");
+        assert!(d.message.contains("E.B") && d.message.contains("E.C"));
+        let match_pos = missing_src.find("match e").unwrap();
+        assert_eq!(d.span.start, match_pos as u32, "diagnostic span must point to match");
+
+        // Negative 3: duplicate variant arm rejected
+        let dup_src = "enum E { A, B(int) }\nfn f(e: E) -> int { match e { E.A => return 1, E.A => return 2, _ => return 0, } }\n";
+        let dup_err = expect_hir_err(dup_src);
+        assert!(dup_err.diagnostics.iter().any(|d| d.message.contains("duplicate")));
+
+        // Negative 4: unreachable arm after wildcard `_` rejected
+        let unreach_src = "enum E { A, B(int) }\nfn f(e: E) -> int { match e { _ => return 0, E.A => return 1, } }\n";
+        let unreach_err = expect_hir_err(unreach_src);
+        assert!(unreach_err.diagnostics.iter().any(|d| d.message.contains("unreachable")));
+
+        // Negative 5: wrong arity in construction and pattern, missing args on payload variant, type mismatch
+        for bad_case in [
+            "enum E { A, B(int, str) }\nlet x = E.B(1)\n",
+            "enum E { A, B(int) }\nlet x = E.B\n",
+            "enum E { A, B(int) }\nlet x = E.B(\"bad\")\n",
+            "enum E { A, B(int, str) }\nfn f(e: E) -> int { match e { E.A => return 0, E.B(x) => return x, } }\n",
+        ] {
+            let err = expect_hir_err(bad_case);
+            assert!(
+                !err.diagnostics.is_empty(),
+                "expected error for `{bad_case}`"
+            );
+        }
+
+        // Negative 6 (#141 Blocker 4): mutably captured `match` arm binding must invalidate
+        // `narrowed_non_null` across calls in BOTH match statements and match expressions.
+        let bad_match_stmt_cap = r#"
+            class BoxItem { val: int = 1 }
+            enum OptBox { NoneBox, Some(BoxItem?) }
+            fn f(e: OptBox) -> int {
+                match e {
+                    OptBox.Some(x) => {
+                        let clear = fn () { x = none }
+                        if x != none {
+                            clear()
+                            return x.val
+                        }
+                        return 0
+                    },
+                    OptBox.NoneBox => return 0,
+                }
+            }
+        "#;
+        let cap_err = expect_hir_err(bad_match_stmt_cap);
+        assert!(
+            cap_err
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("cannot access member 'val' on nullable type")),
+            "expected nullable access error after mutable closure capture of match binding, got {:?}",
+            cap_err.diagnostics
+        );
+
+        let bad_match_expr_cap = r#"
+            class BoxItem { val: int = 1 }
+            enum OptBox { NoneBox, Some(BoxItem?) }
+            fn invoke(cb: any) -> int { return 0 }
+            fn f(e: OptBox) -> int {
+                return match e {
+                    OptBox.Some(x) => match x {
+                        _ => (fn () -> int {
+                            let clear = fn () { x = none }
+                            if x != none {
+                                clear()
+                                return x.val
+                            }
+                            return 0
+                        })(),
+                    },
+                    OptBox.NoneBox => 0,
+                }
+            }
+        "#;
+        let expr_cap_err = expect_hir_err(bad_match_expr_cap);
+        assert!(
+            expr_cap_err
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("cannot access member 'val' on nullable type")),
+            "expected nullable access error in match expression arm binding capture, got {:?}",
+            expr_cap_err.diagnostics
+        );
     }
 }

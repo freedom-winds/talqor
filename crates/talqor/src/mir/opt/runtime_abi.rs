@@ -51,7 +51,7 @@ pub fn kind_for_ty(ty: &TyKind) -> RuntimeArgKind {
         TyKind::Vector => RuntimeArgKind::VectorPtr,
         TyKind::Dict => RuntimeArgKind::DictPtr,
         TyKind::Task => RuntimeArgKind::TaskPtr,
-        TyKind::Object | TyKind::Class(_) => RuntimeArgKind::ObjectPtr,
+        TyKind::Object | TyKind::Class(_) | TyKind::Enum(_) => RuntimeArgKind::ObjectPtr,
         TyKind::Nullable(inner) => {
             if inner.is_pointer() {
                 kind_for_ty(inner)

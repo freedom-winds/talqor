@@ -434,7 +434,7 @@ Per ADR 0013 §5 (Milestone 2D), Talqor pairs deterministic zero-pause `weak` re
 3. **Compile-time rejections (with exact source `Span` diagnostics)**:
    - Applying `weak` to a **non-nullable `class` type `C`** (`weak parent: TreeNode`) is a compile-time error because the target may be deallocated while the weak reference is still in scope, so reading a weak reference can always yield `none`.
    - Applying `weak` to a **value `struct` or nullable `struct?`** (`weak v: Vec3`, `weak v: Vec3?`) or declaring **any `weak` field inside a `struct`** (`struct S { weak node: Node? = none }`) is rejected at compile time.
-   - Applying `weak` to **primitives and scalar nullables** (`int`, `int?`, `float`, `float?`, `bool`, `bool?`, unit `enum`, `enum?`, `Character.char`), **strings and containers** (`str`, `str?`, `list[T]`, `list[T]?`, `list`, `vec`, `dict`, `tuple`, `tensor`, and their nullable forms), **closures / iterators / tasks** (`Extended.Function`, `Extended.Iterator`, `Extended.AsyncTask`), or **dynamic `Extended.Any`** (`Any`) is rejected at compile time.
+   - Applying `weak` to **primitives, enums, and scalar nullables** (`int`, `int?`, `float`, `float?`, `bool`, `bool?`, unit or payload `enum`, `enum?`, `Character.char`), **strings and containers** (`str`, `str?`, `list[T]`, `list[T]?`, `list`, `vec`, `dict`, `tuple`, `tensor`, and their nullable forms), **closures / iterators / tasks** (`Extended.Function`, `Extended.Iterator`, `Extended.AsyncTask`), or **dynamic `Extended.Any`** (`Any`) is rejected at compile time.
    - Applying `weak` to **module-level `const` / `export const`**, inline `export` declarations (`export weak`, `export let weak`, `export const weak`), or `global` / `local` declarations (`global weak`, `local weak`) is rejected at compile time.
 
 ### 16.2 Runtime Weak Control Block and Upgrade-on-Load Semantics
@@ -455,6 +455,22 @@ Per ADR 0013 §5 (Milestone 2D), Talqor pairs deterministic zero-pause `weak` re
    - Signature: `gc_collect() -> int` (zero arguments; calling `gc_collect` with arguments is a compile-time arity error).
    - Semantics: Synchronously executes a full trial-deletion cycle-collection pass over buffered cycle candidates and returns as `int` (`i64`) the exact count of cyclic heap objects reclaimed during that invocation (`0` if no unreachable cycles were present).
 
+### 16.4 Closed Tagged-Union `enum` and Exhaustive `match` (Milestone 4A)
+
+1. **Unit `enum` backward compatibility**:
+   - An `enum` whose variants all carry zero payload fields remains a zero-overhead `int` (`i64`) scalar representation (`list[UnitEnum]` stays unboxed 8-byte `TAG_INT`).
+   - Exhaustive `match` on a unit `enum` validates that all variant arms belong to the same unit `enum`, rejects duplicate variants and unreachable arms after `_`, and requires either all variants or a wildcard `_` arm.
+2. **Closed tagged-union payload `enum`**:
+   - An `enum` with at least one payload variant `Variant(T1, ..., Tk)` defines a closed nominal immutable tagged union (`TyKind::Enum(Name)`), allocated as an immutable ARC-managed heap object carrying its integer discriminant and statically typed variant payloads (`Enum?` is a single-slot nullable pointer supporting `== none` / `!= none` and flow-sensitive non-null narrowing `if e != none { match e { ... } }`; `list[Enum]` uses a tagless `TAG_OBJECT` typed list).
+   - **Immutability and `weak` prohibition**: Payload enum instances are immutable after construction; applying `weak` to `Enum` or `Enum?` is rejected at compile time.
+   - **ARC & SSCC ownership**: Variant payloads are evaluated before allocation and retained/released deterministically via the enum's static `TalqorTypeMeta`. Closed recursive enums (such as `enum JsonValue { Array(list[JsonValue]), Object(JsonObject) }`) emit exact strong-reference edges in the closed-world type-SCC graph rather than falling back to the universal open SCC.
+   - **Value-`struct` payload isolation**: Constructing a payload variant with a value `struct` (`RbKey.Voxel(v)`) copies the `struct` by value into the variant payload; destructuring it in `match` (`RbKey.Voxel(u) => ...`) unboxes an independent value copy into `u`, preserving strict value-type isolation with zero aliasing.
+3. **Exhaustive `match` rules**:
+   - Scrutinees of payload `enum` type must match only variants of that enum (or `_`); variant binding arity must match the variant declaration; `_` in a binding position discards that payload without introducing a local variable; non-`_` bindings within a single pattern must be unique.
+   - Duplicate variant patterns, duplicate literal patterns, unreachable arms after `_`, and non-exhaustive arm sets are rejected at compile time with exact source `Span` diagnostics.
+   - Expression-form `match` (`let r = match x { ... }`) requires all non-diverging arms to unify to a single result type (supporting `T` + `none` -> `T?` and numeric widening where applicable).
+   - Cross-module `export` / `import` preserves full payload enum metadata (variant discriminants, payload types, and transitively referenced payload classes/structs/enums).
+
 ---
 
 ## 17. Things That May Be Added Later, But Must Not Retroactively Alter v1
@@ -462,7 +478,6 @@ Per ADR 0013 §5 (Milestone 2D), Talqor pairs deterministic zero-pause `weak` re
 If the following capabilities are added in future milestones (such as Talqor 2.0 Phases 4–5), they must layer cleanly on top of frozen v1.0–v1.8 semantics:
 
 - user-defined generic functions, classes, and structs (extending built-in `list[T]`)
-- payload tagged-union `enum` variants (`Variant(T1, T2)`) and exhaustive `match` pattern matching
 - trait / interface polymorphism
 - macro system
 - top-level `await`
@@ -488,7 +503,8 @@ The key frozen semantic invariants of Talqor v1 (through v1.8) are:
 9. `start..end` is a half-open integer range `[start, end)` with step `+1`
 10. Top-level `const` and `export const` bindings are visible across functions and importing modules, compile-time folded when pure or evaluated at most once during module initialization, and enforce compile-time binding immutability, deep value-`struct` place immutability, and compile-time rejection of direct `const`-rooted container mutations; local variables, fields with defaults, and simple non-recursive functions infer types deterministically; HIR propagates `list[T]`, `Class(Name)`, and `T?` compositionally and fails fast with exact source `Span` diagnostics
 11. `str` (`Character.string`) guarantees well-formed UTF-8, exposes $O(1)$ zero-allocation byte primitives (`str_byte_len` / `byte_len`, `str_byte_at` / `byte_at`) plus boundary-checked `str_slice` / `byte_slice`, and enforces UTF-8 code-point boundaries on `s[i]` and `s[a:b]`
-12. `weak` is restricted statically to nullable reference-`class` types (`C?`) on `class` fields and local bindings (rejected on non-nullable `C`, `struct`/`struct?`, `struct` fields, scalars, containers, closures, `Any`, and module `const`), does not prevent deterministic strong-count deallocation, and upgrades on load to an owned strong `C?` (or `none` once destroyed); unreachable strong cycles are reclaimed by the trial-deletion cycle collector and explicitly queryable via `gc_collect() -> int`
-13. Closures have stable lexical capture semantics with compiler-managed ARC environments
-14. Exceptions (`raise` / `giveup`) may not cross the `extern "C"` ABI boundary directly
-15. `async fn` (`async def func`) state-machine semantics belong to the core v1 ABI
+12. `weak` is restricted statically to nullable reference-`class` types (`C?`) on `class` fields and local bindings (rejected on non-nullable `C`, `struct`/`struct?`, `struct` fields, `enum`/`enum?`, scalars, containers, closures, `Any`, and module `const`), does not prevent deterministic strong-count deallocation, and upgrades on load to an owned strong `C?` (or `none` once destroyed); unreachable strong cycles are reclaimed by the trial-deletion cycle collector and explicitly queryable via `gc_collect() -> int`
+13. Unit `enum`s remain zero-overhead `i64` scalars (`list[UnitEnum]` unboxed), while payload `enum`s are immutable closed tagged unions with ARC-managed payloads, value-copied `struct` payload isolation, nullable narrowing (`Enum?`), and compile-time exhaustive `match` (statement and expression forms)
+14. Closures have stable lexical capture semantics with compiler-managed ARC environments
+15. Exceptions (`raise` / `giveup`) may not cross the `extern "C"` ABI boundary directly
+16. `async fn` (`async def func`) state-machine semantics belong to the core v1 ABI

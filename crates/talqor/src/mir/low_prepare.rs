@@ -1836,6 +1836,21 @@ fn struct_fields_may_reach_scc(
             | MirFieldStorageKind::ScalarNullable
             | MirFieldStorageKind::WeakPtr => {}
             MirFieldStorageKind::DynamicAny => return true,
+            MirFieldStorageKind::EnumPayload { payload_tys } => {
+                for pty in payload_tys {
+                    let inner = pty.non_null();
+                    if sccs.is_leaf_ty(inner) {
+                        continue;
+                    }
+                    if sccs.is_open_scc_ty(inner) {
+                        return true;
+                    }
+                    let (f_scc, f_cyc) = sccs.scc_of_type(inner);
+                    if f_scc == SCC_ID_UNIVERSAL || (f_cyc && f_scc == c_scc) {
+                        return true;
+                    }
+                }
+            }
             MirFieldStorageKind::InlineStruct { struct_name, .. } => {
                 let Some(sub) = layouts.get(struct_name) else {
                     return true;
@@ -2035,7 +2050,7 @@ fn populate_inline_struct_barriers(
                             .source_value_types
                             .get(root as usize)
                             .and_then(|ty| match ty.non_null() {
-                                TyKind::Class(cls) => type_layouts.get(cls),
+                                TyKind::Class(cls) | TyKind::Enum(cls) => type_layouts.get(cls),
                                 _ => None,
                             });
                         let s_name = match callee {
@@ -2176,7 +2191,7 @@ fn receiver_class_name(low: &LowFunction, operand: &LowOperand) -> Option<String
     };
     let src = low.source_value_types.get(id as usize)?;
     match src.non_null() {
-        TyKind::Class(name) => Some(name.clone()),
+        TyKind::Class(name) | TyKind::Enum(name) => Some(name.clone()),
         TyKind::List(_) => Some("list".into()),
         TyKind::Dict => Some("dict".into()),
         TyKind::Tuple => Some("tuple".into()),

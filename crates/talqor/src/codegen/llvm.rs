@@ -5565,4 +5565,75 @@ let b = make_tiny_any(seed)
             );
         }
     }
+
+    #[test]
+    fn llvm_milestone_4a_payload_enum_match_lowmir_100pct_and_sscc() {
+        let src = r#"
+struct Vec2 { x: float, y: float }
+enum RbKey { Sign(int), Voxel(Vec2) }
+enum JsonVal { Null, Arr(list[JsonVal]), Obj(JsonObj) }
+class JsonObj { vals: list[JsonVal] = [] }
+
+fn score_key(k: RbKey) -> int {
+    return match k {
+        RbKey.Sign(i) => i,
+        RbKey.Voxel(v) => int(v.x + v.y),
+    }
+}
+
+fn make_tree() -> JsonVal {
+    let o = JsonObj()
+    let v = JsonVal.Obj(o)
+    append(o.vals, JsonVal.Null)
+    return v
+}
+
+let s = score_key(RbKey.Voxel(Vec2(3.0, 4.0)))
+let t = make_tree()
+"#;
+        let mut opts = crate::CompilationOptions::build_defaults();
+        opts.runtime.cycle_collector = crate::CycleCollectorMode::Sscc;
+        let codegen_cfg = opts.codegen_runtime_config();
+        let (mir, report) = crate::lower_source_to_mir(
+            src,
+            None,
+            crate::hir::ModuleResolutionContext::new(None),
+            opts,
+        )
+        .expect("lower Milestone 4A LLVM test source");
+
+        let (before_low, before_fb) = crate::mir::low::low_codegen_counters();
+        let ctx = inkwell::context::Context::create();
+        let ir = super::lower_module_in_context_with_metadata(
+            &ctx,
+            &mir,
+            codegen_cfg,
+            crate::codegen::CodegenModuleMetadata {
+                call_abis: Some(&report.optimization.call_abis),
+                sscc_compile_stats: report.optimization.sscc_compile_stats,
+                enable_sscc_elision: true,
+                sscc_elision_mode: crate::SsccElisionMode::Full,
+            },
+        )
+        .expect("LLVM 18 LowMIR lowering for Milestone 4A payload enum + match must succeed")
+        .print_to_string()
+        .to_string();
+        let (after_low, after_fb) = crate::mir::low::low_codegen_counters();
+        assert!(
+            after_low > before_low && after_fb == before_fb,
+            "LLVM LowMIR coverage must be 100% with 0 fallback (before={before_low}/{before_fb}, after={after_low}/{after_fb})"
+        );
+        assert!(
+            ir.contains("define ") && ir.contains("@score_key("),
+            "expected score_key LLVM function in generated IR"
+        );
+        // Verify closed SCC sharpening: RbKey is acyclic leaf (META_MAY_CYCLE == 0), JsonVal is cyclic.
+        let sccs = crate::mir::opt::type_scc::compute_type_sccs(&mir.type_layouts);
+        assert_eq!(mir.type_layouts["RbKey"].flags & crate::runtime::META_MAY_CYCLE, 0);
+        assert_ne!(mir.type_layouts["JsonVal"].flags & crate::runtime::META_MAY_CYCLE, 0);
+        assert_ne!(
+            sccs.scc_of_enum("JsonVal").0,
+            crate::mir::low::SCC_ID_UNIVERSAL
+        );
+    }
 }

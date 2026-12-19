@@ -463,6 +463,7 @@ impl PrettyPrinter {
                 self.out.push_str(&format_expr(&expr_stmt.expr));
             }
             ast::Stmt::If(if_stmt) => self.write_if_stmt(if_stmt),
+            ast::Stmt::Match(match_stmt) => self.write_match_stmt(match_stmt),
             ast::Stmt::While(while_stmt) => {
                 self.out.push_str("while ");
                 self.out.push_str(&format_header_expr(&while_stmt.condition));
@@ -518,6 +519,23 @@ impl PrettyPrinter {
             self.out.push_str(" else ");
             self.write_block(else_body);
         }
+    }
+
+    fn write_match_stmt(&mut self, match_stmt: &ast::MatchStmt) {
+        self.out.push_str("match ");
+        self.out.push_str(&format_header_expr(&match_stmt.scrutinee));
+        self.out.push_str(" {\n");
+        self.indent += 1;
+        for arm in &match_stmt.arms {
+            self.write_indent();
+            self.out.push_str(&format_match_pattern(&arm.pattern));
+            self.out.push_str(" => ");
+            self.write_stmt(&arm.body);
+            self.out.push_str(",\n");
+        }
+        self.indent -= 1;
+        self.write_indent();
+        self.out.push('}');
     }
 
     fn write_try_stmt(&mut self, try_stmt: &ast::TryStmt) {
@@ -722,6 +740,18 @@ fn format_expr_prec(expr: &ast::Expr, min_prec: u8) -> String {
             85,
         ),
         ast::ExprKind::Grouped(inner) => (format!("({})", format_expr(inner)), 100),
+        ast::ExprKind::Match { scrutinee, arms } => {
+            let mut out = format!("match {} {{\n", format_header_expr(scrutinee));
+            for arm in arms {
+                out.push_str("    ");
+                out.push_str(&format_match_pattern(&arm.pattern));
+                out.push_str(" => ");
+                out.push_str(&format_expr(&arm.body));
+                out.push_str(",\n");
+            }
+            out.push('}');
+            (out, 100)
+        }
     };
 
     if prec < min_prec {
@@ -786,7 +816,8 @@ fn expr_prec(expr: &ast::Expr) -> u8 {
         | ast::ExprKind::TupleLiteral(_)
         | ast::ExprKind::DictLiteral(_)
         | ast::ExprKind::VectorLiteral(_)
-        | ast::ExprKind::Grouped(_) => 100,
+        | ast::ExprKind::Grouped(_)
+        | ast::ExprKind::Match { .. } => 100,
         ast::ExprKind::StructLiteral { .. } => 95,
         ast::ExprKind::MemberAccess { .. }
         | ast::ExprKind::Call { .. }
@@ -840,7 +871,49 @@ fn will_expose_struct_literal(expr: &ast::Expr, min_prec: u8) -> bool {
         | ast::ExprKind::VectorLiteral(_)
         | ast::ExprKind::AnonFunction { .. }
         | ast::ExprKind::Cast { .. }
-        | ast::ExprKind::Grouped(_) => false,
+        | ast::ExprKind::Grouped(_)
+        | ast::ExprKind::Match { .. } => false,
+    }
+}
+
+fn format_match_pattern(pattern: &ast::MatchPattern) -> String {
+    match pattern {
+        ast::MatchPattern::Wildcard(_) => "_".to_string(),
+        ast::MatchPattern::EnumVariant {
+            enum_name,
+            variant_name,
+            bindings,
+            has_parens,
+            ..
+        } => {
+            if *has_parens || !bindings.is_empty() {
+                let args = bindings
+                    .iter()
+                    .map(|b| b.node.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{}.{}({})", enum_name.node, variant_name.node, args)
+            } else {
+                format!("{}.{}", enum_name.node, variant_name.node)
+            }
+        }
+        ast::MatchPattern::IntLiteral { negated, value, .. } => {
+            if *negated {
+                format!("-{}", value)
+            } else {
+                value.clone()
+            }
+        }
+        ast::MatchPattern::FloatLiteral { negated, value, .. } => {
+            if *negated {
+                format!("-{}", value)
+            } else {
+                value.clone()
+            }
+        }
+        ast::MatchPattern::BoolLiteral(b, _) => b.to_string(),
+        ast::MatchPattern::StringLiteral(s, _) => s.clone(),
+        ast::MatchPattern::NoneLiteral(_) => "none".to_string(),
     }
 }
 
@@ -1119,8 +1192,55 @@ mod tests {
                 expr: zero_expr(expr),
             },
             ast::ExprKind::Grouped(inner) => ast::ExprKind::Grouped(zero_expr(inner)),
+            ast::ExprKind::Match { scrutinee, arms } => ast::ExprKind::Match {
+                scrutinee: zero_expr(scrutinee),
+                arms: arms
+                    .iter()
+                    .map(|arm| ast::MatchExprArm {
+                        pattern: zero_match_pattern(&arm.pattern),
+                        body: zero_expr(&arm.body),
+                        span: dummy_span(),
+                    })
+                    .collect(),
+            },
         };
         expr(kind)
+    }
+
+    fn zero_match_pattern(pat: &ast::MatchPattern) -> ast::MatchPattern {
+        match pat {
+            ast::MatchPattern::Wildcard(_) => ast::MatchPattern::Wildcard(dummy_span()),
+            ast::MatchPattern::EnumVariant {
+                enum_name,
+                variant_name,
+                bindings,
+                has_parens,
+                ..
+            } => ast::MatchPattern::EnumVariant {
+                enum_name: zero_ident(enum_name),
+                variant_name: zero_ident(variant_name),
+                bindings: bindings.iter().map(zero_ident).collect(),
+                has_parens: *has_parens,
+                span: dummy_span(),
+            },
+            ast::MatchPattern::IntLiteral { negated, value, .. } => ast::MatchPattern::IntLiteral {
+                negated: *negated,
+                value: value.clone(),
+                span: dummy_span(),
+            },
+            ast::MatchPattern::FloatLiteral { negated, value, .. } => {
+                ast::MatchPattern::FloatLiteral {
+                    negated: *negated,
+                    value: value.clone(),
+                    span: dummy_span(),
+                }
+            }
+            ast::MatchPattern::BoolLiteral(b, _) => ast::MatchPattern::BoolLiteral(*b, dummy_span()),
+            ast::MatchPattern::StringLiteral(s, _) => {
+                ast::MatchPattern::StringLiteral(s.clone(), dummy_span())
+            }
+            ast::MatchPattern::NoneLiteral(_) => ast::MatchPattern::NoneLiteral(dummy_span()),
+        }
     }
 
     fn zero_block(block: &ast::Block) -> ast::Block {
@@ -1156,6 +1276,19 @@ mod tests {
                     })
                     .collect(),
                 else_body: if_stmt.else_body.as_ref().map(zero_block),
+                span: dummy_span(),
+            }),
+            ast::Stmt::Match(m) => ast::Stmt::Match(ast::MatchStmt {
+                scrutinee: zero_expr(&m.scrutinee),
+                arms: m
+                    .arms
+                    .iter()
+                    .map(|arm| ast::MatchStmtArm {
+                        pattern: zero_match_pattern(&arm.pattern),
+                        body: Box::new(zero_stmt(&arm.body)),
+                        span: dummy_span(),
+                    })
+                    .collect(),
                 span: dummy_span(),
             }),
             ast::Stmt::While(w) => ast::Stmt::While(ast::WhileStmt {
@@ -1899,6 +2032,36 @@ class TreeNode {
         assert_eq!(formatted, expected);
 
         let reparsed = parse_clean(&formatted, "<formatted-weak-decls>");
+        assert_eq!(format_program(&reparsed), formatted);
+        assert_programs_ast_eq(&program, &reparsed);
+    }
+
+    #[test]
+    fn round_trips_payload_enum_and_match_stmt_expr() {
+        let source = "\
+enum JsonValue {
+    Null,
+    Bool(bool),
+    Pair(int, str),
+}
+
+fn classify(v: JsonValue) -> int {
+    let tag = match v {
+        JsonValue.Null => 0,
+        JsonValue.Bool(_) => 1,
+        JsonValue.Pair(n, _) => n,
+    }
+    match tag {
+        0 => return 0,
+        _ => {
+            return tag
+        },
+    }
+}
+";
+        let program = parse_clean(source, "<enum-match>");
+        let formatted = format_program(&program);
+        let reparsed = parse_clean(&formatted, "<formatted-enum-match>");
         assert_eq!(format_program(&reparsed), formatted);
         assert_programs_ast_eq(&program, &reparsed);
     }

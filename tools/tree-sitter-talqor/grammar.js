@@ -80,6 +80,7 @@ module.exports = grammar({
       $.assignment_statement,
       $.expression_statement,
       $.if_statement,
+      $.match_statement,
       $.while_statement,
       $.for_statement,
       $.break_statement,
@@ -318,6 +319,52 @@ module.exports = grammar({
       field('body', $.block),
     ),
 
+    match_statement: ($) => seq(
+      'match',
+      field('value', $.expression),
+      '{',
+      repeat(seq($.match_statement_arm, optional(choice(',', ';')))),
+      '}',
+    ),
+
+    match_statement_arm: ($) => seq(
+      field('pattern', $.match_pattern),
+      '=>',
+      field('body', choice($.block, $.statement)),
+    ),
+
+    match_expression: ($) => seq(
+      'match',
+      field('value', $.expression),
+      '{',
+      repeat(seq($.match_expression_arm, optional(choice(',', ';')))),
+      '}',
+    ),
+
+    match_expression_arm: ($) => seq(
+      field('pattern', $.match_pattern),
+      '=>',
+      field('body', $.expression),
+    ),
+
+    match_pattern: ($) => choice(
+      '_',
+      $.enum_variant_pattern,
+      seq(optional('-'), $.integer_literal),
+      seq(optional('-'), $.float_literal),
+      $.true_literal,
+      $.false_literal,
+      $.string_literal,
+      $.none_literal,
+    ),
+
+    enum_variant_pattern: ($) => seq(
+      field('enum', ident($)),
+      '.',
+      field('variant', ident($)),
+      optional(seq('(', optional(commaSep1(choice('_', ident($)))), ')')),
+    ),
+
     while_statement: ($) => seq(
       'while',
       conditionHeader($),
@@ -378,6 +425,7 @@ module.exports = grammar({
     expression: ($) => choice(
       $.cast_expression,
       $.anonymous_function,
+      $.match_expression,
       $.arrow_function,
       $.range_expression,
       $.binary_expression,

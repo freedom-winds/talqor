@@ -1,0 +1,753 @@
+// Official AWFY Talqor CD benchmark (Collision Detector; 100 aircraft -> 4305 collisions).
+// Drafted for Milestone 4A (true-value struct Vector2D/3D, weak parent RB-tree, enum + match).
+from math import sqrt, cos, sin, floor
+
+const MIN_X = 0.0
+const MIN_Y = 0.0
+const MAX_X = 1000.0
+const MAX_Y = 1000.0
+const MIN_Z = 0.0
+const MAX_Z = 10.0
+const PROXIMITY_RADIUS = 1.0
+const GOOD_VOXEL_SIZE = PROXIMITY_RADIUS * 2.0
+const INF_POS = 1.0 / 0.0
+const INF_NEG = -1.0 / 0.0
+
+fn compare_numbers(a: float, b: float) {
+    if a == b {
+        return 0
+    }
+    if a < b {
+        return -1
+    }
+    if a > b {
+        return 1
+    }
+    if a == a {
+        return 1
+    }
+    return -1
+}
+
+struct Vector2D {
+    x: float
+    y: float
+
+    fn plus(other: Vector2D) {
+        return Vector2D(self.x + other.x, self.y + other.y)
+    }
+
+    fn minus(other: Vector2D) {
+        return Vector2D(self.x - other.x, self.y - other.y)
+    }
+
+    fn compare_to(other: Vector2D) {
+        let res = compare_numbers(self.x, other.x)
+        if res != 0 {
+            return res
+        }
+        return compare_numbers(self.y, other.y)
+    }
+}
+
+struct Vector3D {
+    x: float
+    y: float
+    z: float
+
+    fn plus(other: Vector3D) {
+        return Vector3D(self.x + other.x, self.y + other.y, self.z + other.z)
+    }
+
+    fn minus(other: Vector3D) {
+        return Vector3D(self.x - other.x, self.y - other.y, self.z - other.z)
+    }
+
+    fn dot(other: Vector3D) {
+        return self.x * other.x + self.y * other.y + self.z * other.z
+    }
+
+    fn squared_magnitude() {
+        return self.dot(self)
+    }
+
+    fn magnitude() {
+        return sqrt(self.squared_magnitude())
+    }
+
+    fn times(amount: float) {
+        return Vector3D(self.x * amount, self.y * amount, self.z * amount)
+    }
+}
+
+const HORIZONTAL = Vector2D(GOOD_VOXEL_SIZE, 0.0)
+const VERTICAL = Vector2D(0.0, GOOD_VOXEL_SIZE)
+
+enum Color {
+    Red,
+    Black,
+}
+
+enum RbKey {
+    Sign(int),
+    Voxel(Vector2D),
+}
+
+enum RbVal {
+    Pos(Vector3D),
+    Flag,
+    Motions(list[Motion]),
+}
+
+fn compare_key(a: RbKey, b: RbKey) -> int {
+    match a {
+        RbKey.Sign(x) => match b {
+            RbKey.Sign(y) => {
+                if x == y { return 0 }
+                if x < y { return -1 }
+                return 1
+            },
+            _ => return -1,
+        },
+        RbKey.Voxel(u) => match b {
+            RbKey.Voxel(v) => return u.compare_to(v),
+            _ => return 1,
+        },
+    }
+}
+
+class RbNode {
+    key: RbKey
+    val: RbVal
+    left: RbNode? = none
+    right: RbNode? = none
+    weak parent: RbNode? = none
+    color = Color.Red
+
+    fn successor() {
+        let r = self.right
+        if r != none {
+            let cur = r
+            while true {
+                let l = cur.left
+                if l == none {
+                    break
+                }
+                cur = l
+            }
+            return cur
+        }
+        let x = self
+        let y = x.parent
+        while y != none {
+            if x != y.right {
+                break
+            }
+            x = y
+            y = y.parent
+        }
+        return y
+    }
+}
+
+fn is_red(n: RbNode?) -> bool {
+    if n == none {
+        return false
+    }
+    match n.color {
+        Color.Red => return true,
+        Color.Black => return false,
+    }
+}
+
+fn is_black(n: RbNode?) {
+    return not is_red(n)
+}
+
+class RedBlackTree {
+    root: RbNode? = none
+
+    fn find_node(key: RbKey) {
+        let cur = self.root
+        while cur != none {
+            let cmp = compare_key(key, cur.key)
+            if cmp == 0 {
+                return cur
+            }
+            if cmp < 0 {
+                cur = cur.left
+            } else {
+                cur = cur.right
+            }
+        }
+        return none
+    }
+
+    fn get(key: RbKey) {
+        let n = self.find_node(key)
+        if n == none {
+            return none
+        }
+        return n.val
+    }
+
+    fn put(key: RbKey, val: RbVal) {
+        let y: RbNode? = none
+        let x = self.root
+        while x != none {
+            y = x
+            let cmp = compare_key(key, x.key)
+            if cmp < 0 {
+                x = x.left
+            } elif cmp > 0 {
+                x = x.right
+            } else {
+                let old = x.val
+                x.val = val
+                return old
+            }
+        }
+        let z = RbNode(key, val)
+        z.parent = y
+        if y == none {
+            self.root = z
+        } elif compare_key(key, y.key) < 0 {
+            y.left = z
+        } else {
+            y.right = z
+        }
+
+        let cur = z
+        while cur != self.root {
+            let p = cur.parent
+            if p == none or not is_red(p) {
+                break
+            }
+            let gp = p.parent
+            if gp == none {
+                break
+            }
+            if p == gp.left {
+                let uncle = gp.right
+                if is_red(uncle) {
+                    p.color = Color.Black
+                    if uncle != none { uncle.color = Color.Black }
+                    gp.color = Color.Red
+                    cur = gp
+                } else {
+                    if cur == p.right {
+                        cur = p
+                        self.left_rotate(cur)
+                        p = cur.parent
+                        if p != none { gp = p.parent }
+                    }
+                    if p != none { p.color = Color.Black }
+                    if gp != none {
+                        gp.color = Color.Red
+                        self.right_rotate(gp)
+                    }
+                }
+            } else {
+                let uncle = gp.left
+                if is_red(uncle) {
+                    p.color = Color.Black
+                    if uncle != none { uncle.color = Color.Black }
+                    gp.color = Color.Red
+                    cur = gp
+                } else {
+                    if cur == p.left {
+                        cur = p
+                        self.right_rotate(cur)
+                        p = cur.parent
+                        if p != none { gp = p.parent }
+                    }
+                    if p != none { p.color = Color.Black }
+                    if gp != none {
+                        gp.color = Color.Red
+                        self.left_rotate(gp)
+                    }
+                }
+            }
+        }
+        let root = self.root
+        if root != none {
+            root.color = Color.Black
+        }
+        return none
+    }
+
+    fn left_rotate(x: RbNode) {
+        let y = x.right
+        if y == none {
+            return
+        }
+        let yl = y.left
+        x.right = yl
+        if yl != none {
+            yl.parent = x
+        }
+        let xp = x.parent
+        y.parent = xp
+        if xp == none {
+            self.root = y
+        } elif x == xp.left {
+            xp.left = y
+        } else {
+            xp.right = y
+        }
+        y.left = x
+        x.parent = y
+    }
+
+    fn right_rotate(y: RbNode) {
+        let x = y.left
+        if x == none {
+            return
+        }
+        let xr = x.right
+        y.left = xr
+        if xr != none {
+            xr.parent = y
+        }
+        let yp = y.parent
+        x.parent = yp
+        if yp == none {
+            self.root = x
+        } elif y == yp.left {
+            yp.left = x
+        } else {
+            yp.right = x
+        }
+        x.right = y
+        y.parent = x
+    }
+
+    fn remove(key: RbKey) {
+        let z = self.find_node(key)
+        if z == none {
+            return
+        }
+        let y = z
+        if z.left != none and z.right != none {
+            let succ = z.successor()
+            if succ != none {
+                y = succ
+            }
+        }
+        let x = y.left
+        if x == none {
+            x = y.right
+        }
+        let yp = y.parent
+        let x_parent = yp
+        if x != none {
+            x.parent = yp
+        }
+        if yp == none {
+            self.root = x
+        } elif y == yp.left {
+            yp.left = x
+        } else {
+            yp.right = x
+        }
+        if y != z {
+            if is_black(y) {
+                self.remove_fixup(x, x_parent)
+            }
+            let zp = z.parent
+            y.parent = zp
+            y.color = z.color
+            let zl = z.left
+            let zr = z.right
+            y.left = zl
+            y.right = zr
+            if zl != none { zl.parent = y }
+            if zr != none { zr.parent = y }
+            if zp == none {
+                self.root = y
+            } elif z == zp.left {
+                zp.left = y
+            } else {
+                zp.right = y
+            }
+        } elif is_black(y) {
+            self.remove_fixup(x, x_parent)
+        }
+    }
+
+    fn remove_fixup(x_in: RbNode?, xp_in: RbNode?) {
+        let x = x_in
+        let xp = xp_in
+        while x != self.root and is_black(x) {
+            if xp == none {
+                break
+            }
+            if x == xp.left {
+                let w = xp.right
+                if w != none and is_red(w) {
+                    w.color = Color.Black
+                    xp.color = Color.Red
+                    self.left_rotate(xp)
+                    w = xp.right
+                }
+                if w == none {
+                    break
+                }
+                if is_black(w.left) and is_black(w.right) {
+                    w.color = Color.Red
+                    x = xp
+                    xp = xp.parent
+                } else {
+                    if is_black(w.right) {
+                        let wl = w.left
+                        if wl != none { wl.color = Color.Black }
+                        w.color = Color.Red
+                        self.right_rotate(w)
+                        w = xp.right
+                    }
+                    if w != none {
+                        w.color = xp.color
+                        let wr = w.right
+                        if wr != none { wr.color = Color.Black }
+                    }
+                    xp.color = Color.Black
+                    self.left_rotate(xp)
+                    x = self.root
+                    xp = none
+                }
+            } else {
+                let w = xp.left
+                if w != none and is_red(w) {
+                    w.color = Color.Black
+                    xp.color = Color.Red
+                    self.right_rotate(xp)
+                    w = xp.left
+                }
+                if w == none {
+                    break
+                }
+                if is_black(w.right) and is_black(w.left) {
+                    w.color = Color.Red
+                    x = xp
+                    xp = xp.parent
+                } else {
+                    if is_black(w.left) {
+                        let wr = w.right
+                        if wr != none { wr.color = Color.Black }
+                        w.color = Color.Red
+                        self.left_rotate(w)
+                        w = xp.left
+                    }
+                    if w != none {
+                        w.color = xp.color
+                        let wl = w.left
+                        if wl != none { wl.color = Color.Black }
+                    }
+                    xp.color = Color.Black
+                    self.right_rotate(xp)
+                    x = self.root
+                    xp = none
+                }
+            }
+        }
+        if x != none {
+            x.color = Color.Black
+        }
+    }
+
+    fn min_node() {
+        let cur = self.root
+        if cur == none {
+            return none
+        }
+        while cur != none {
+            let l = cur.left
+            if l == none {
+                break
+            }
+            cur = l
+        }
+        return cur
+    }
+}
+
+struct Collision {
+    aircraft_a: int
+    aircraft_b: int
+    position: Vector3D
+}
+
+class Motion {
+    call_sign: int
+    pos_one: Vector3D
+    pos_two: Vector3D
+
+    fn find_intersection(other: Motion) {
+        let init1 = self.pos_one
+        let init2 = other.pos_one
+        let vec1 = self.pos_two.minus(init1)
+        let vec2 = other.pos_two.minus(init2)
+        let radius = PROXIMITY_RADIUS
+        let a = vec2.minus(vec1).squared_magnitude()
+        if a != 0.0 {
+            let b = 2.0 * init1.minus(init2).dot(vec1.minus(vec2))
+            let c = -(radius * radius) + init2.minus(init1).squared_magnitude()
+            let discr = b * b - 4.0 * a * c
+            if discr < 0.0 {
+                return none
+            }
+            let v1 = (-b - sqrt(discr)) / (2.0 * a)
+            let v2 = (-b + sqrt(discr)) / (2.0 * a)
+            if v1 <= v2 and ((v1 <= 1.0 and 1.0 <= v2) or (v1 <= 0.0 and 0.0 <= v2) or (0.0 <= v1 and v2 <= 1.0)) {
+                let v = v1
+                if v1 <= 0.0 {
+                    v = 0.0
+                }
+                let res = init1.plus(vec1.times(v)).plus(init2.plus(vec2.times(v))).times(0.5)
+                if res.x >= MIN_X and res.x <= MAX_X and res.y >= MIN_Y and res.y <= MAX_Y and res.z >= MIN_Z and res.z <= MAX_Z {
+                    return res
+                }
+            }
+            return none
+        }
+        if init2.minus(init1).magnitude() <= radius {
+            return init1.plus(init2).times(0.5)
+        }
+        return none
+    }
+}
+
+struct Aircraft {
+    call_sign: int
+    position: Vector3D
+}
+
+fn is_in_voxel(voxel: Vector2D, motion: Motion) {
+    if voxel.x > MAX_X or voxel.x < MIN_X or voxel.y > MAX_Y or voxel.y < MIN_Y {
+        return false
+    }
+    let init = motion.pos_one
+    let fin = motion.pos_two
+    let vs = GOOD_VOXEL_SIZE
+    let r = PROXIMITY_RADIUS / 2.0
+    let vx = voxel.x
+    let x0 = init.x
+    let xv = fin.x - init.x
+    let vy = voxel.y
+    let y0 = init.y
+    let yv = fin.y - init.y
+
+    let low_x = INF_POS
+    let high_x = INF_POS
+    if xv == 0.0 {
+        if vx - r - x0 < 0.0 { low_x = INF_NEG }
+        if vx + vs + r - x0 < 0.0 { high_x = INF_NEG }
+    } else {
+        low_x = (vx - r - x0) / xv
+        high_x = (vx + vs + r - x0) / xv
+    }
+    if xv < 0.0 {
+        let tmp = low_x
+        low_x = high_x
+        high_x = tmp
+    }
+
+    let low_y = INF_POS
+    let high_y = INF_POS
+    if yv == 0.0 {
+        if vy - r - y0 < 0.0 { low_y = INF_NEG }
+        if vy + vs + r - y0 < 0.0 { high_y = INF_NEG }
+    } else {
+        low_y = (vy - r - y0) / yv
+        high_y = (vy + vs + r - y0) / yv
+    }
+    if yv < 0.0 {
+        let tmp = low_y
+        low_y = high_y
+        high_y = tmp
+    }
+
+    let x_ok = (xv == 0.0 and vx <= x0 + r and x0 - r <= vx + vs) or (low_x <= 1.0 and 1.0 <= high_x) or (low_x <= 0.0 and 0.0 <= high_x) or (0.0 <= low_x and high_x <= 1.0)
+    let y_ok = (yv == 0.0 and vy <= y0 + r and y0 - r <= vy + vs) or (low_y <= 1.0 and 1.0 <= high_y) or (low_y <= 0.0 and 0.0 <= high_y) or (0.0 <= low_y and high_y <= 1.0)
+    let xy_ok = xv == 0.0 or yv == 0.0 or (low_y <= high_x and high_x <= high_y) or (low_y <= low_x and low_x <= high_y) or (low_x <= low_y and high_y <= high_x)
+    return x_ok and y_ok and xy_ok
+}
+
+fn voxel_hash(pos: Vector3D) {
+    let x = GOOD_VOXEL_SIZE * floor(pos.x / GOOD_VOXEL_SIZE)
+    let y = GOOD_VOXEL_SIZE * floor(pos.y / GOOD_VOXEL_SIZE)
+    if pos.x < 0.0 { x -= GOOD_VOXEL_SIZE }
+    if pos.y < 0.0 { y -= GOOD_VOXEL_SIZE }
+    return Vector2D(x, y)
+}
+
+fn recurse_voxel(voxel_map: RedBlackTree, seen: RedBlackTree, next_v: Vector2D, motion: Motion) {
+    if not is_in_voxel(next_v, motion) {
+        return
+    }
+    let key = RbKey.Voxel(next_v)
+    if seen.put(key, RbVal.Flag) != none {
+        return
+    }
+    let existing = voxel_map.get(key)
+    if existing == none {
+        let bucket: list[Motion] = [motion]
+        voxel_map.put(key, RbVal.Motions(bucket))
+    } else {
+        match existing {
+            RbVal.Motions(bucket) => append(bucket, motion),
+            _ => {},
+        }
+    }
+    recurse_voxel(voxel_map, seen, next_v.minus(HORIZONTAL), motion)
+    recurse_voxel(voxel_map, seen, next_v.plus(HORIZONTAL), motion)
+    recurse_voxel(voxel_map, seen, next_v.minus(VERTICAL), motion)
+    recurse_voxel(voxel_map, seen, next_v.plus(VERTICAL), motion)
+    recurse_voxel(voxel_map, seen, next_v.minus(HORIZONTAL).minus(VERTICAL), motion)
+    recurse_voxel(voxel_map, seen, next_v.minus(HORIZONTAL).plus(VERTICAL), motion)
+    recurse_voxel(voxel_map, seen, next_v.plus(HORIZONTAL).minus(VERTICAL), motion)
+    recurse_voxel(voxel_map, seen, next_v.plus(HORIZONTAL).plus(VERTICAL), motion)
+}
+
+class CollisionDetector {
+    state = RedBlackTree()
+
+    fn handle_new_frame(frame: list[Aircraft]) {
+        let motions: list[Motion] = []
+        let seen = RedBlackTree()
+        for i in 0..len(frame) {
+            let ac = frame[i]
+            let key = RbKey.Sign(ac.call_sign)
+            let old_val = self.state.put(key, RbVal.Pos(ac.position))
+            seen.put(key, RbVal.Flag)
+            let old_pos = ac.position
+            if old_val != none {
+                match old_val {
+                    RbVal.Pos(p) => old_pos = p,
+                    _ => {},
+                }
+            }
+            append(motions, Motion(ac.call_sign, old_pos, ac.position))
+        }
+        let to_remove: list[RbKey] = []
+        let cur = self.state.min_node()
+        while cur != none {
+            if seen.get(cur.key) == none {
+                append(to_remove, cur.key)
+            }
+            cur = cur.successor()
+        }
+        for i in 0..len(to_remove) {
+            self.state.remove(to_remove[i])
+        }
+        let voxel_map = RedBlackTree()
+        for i in 0..len(motions) {
+            let m = motions[i]
+            recurse_voxel(voxel_map, RedBlackTree(), voxel_hash(m.pos_one), m)
+        }
+        let all_reduced: list[list[Motion]] = []
+        let vcur = voxel_map.min_node()
+        while vcur != none {
+            match vcur.val {
+                RbVal.Motions(bucket) => {
+                    if len(bucket) > 1 {
+                        append(all_reduced, bucket)
+                    }
+                },
+                _ => {},
+            }
+            vcur = vcur.successor()
+        }
+        let collisions: list[Collision] = []
+        for r in 0..len(all_reduced) {
+            let reduced = all_reduced[r]
+            for i in 0..len(reduced) {
+                let m1 = reduced[i]
+                for j in (i + 1)..len(reduced) {
+                    let m2 = reduced[j]
+                    let hit = m1.find_intersection(m2)
+                    if hit != none {
+                        append(collisions, Collision(m1.call_sign, m2.call_sign, hit))
+                    }
+                }
+            }
+        }
+        return collisions
+    }
+}
+
+class CD {
+    fn benchmark_aircraft(num_aircraft: int) {
+        let detector = CollisionDetector()
+        let actual = 0
+        for f in 0..200 {
+            let t = float(f) / 10.0
+            let frame: list[Aircraft] = []
+            let i = 0
+            while i < num_aircraft {
+                append(frame, Aircraft(i, Vector3D(t, cos(t) * 2.0 + float(i) * 3.0, 10.0)))
+                append(frame, Aircraft(i + 1, Vector3D(t, sin(t) * 2.0 + float(i) * 3.0, 10.0)))
+                i += 2
+            }
+            actual += len(detector.handle_new_frame(frame))
+        }
+        return actual
+    }
+
+    fn inner_benchmark_loop(num_aircraft: int) {
+        let actual = self.benchmark_aircraft(num_aircraft)
+        if num_aircraft == 1000 or num_aircraft == 500 {
+            return actual == 14484
+        }
+        if num_aircraft == 250 {
+            return actual == 10830
+        }
+        if num_aircraft == 200 {
+            return actual == 8655
+        }
+        if num_aircraft == 100 {
+            return actual == 4305
+        }
+        if num_aircraft == 10 {
+            return actual == 390
+        }
+        if num_aircraft == 2 {
+            return actual == 42
+        }
+        return false
+    }
+}
+
+// === AWFY HARNESS ===
+from time import now_ns
+from harness import arg_or_default, report_sample, report_result
+
+fn run_main() {
+    let samples = arg_or_default(1, 9)
+    let warmup = arg_or_default(2, 1)
+    let batch = arg_or_default(3, 2)
+    let inner_param = arg_or_default(4, 100)
+    let bench = CD()
+
+    for w in 0..warmup {
+        for b in 0..batch {
+            if not bench.inner_benchmark_loop(inner_param) {
+                giveup "Checksum verification failed during warmup in CD"
+            }
+        }
+    }
+
+    for s in 0..samples {
+        let t0 = now_ns()
+        for b in 0..batch {
+            if not bench.inner_benchmark_loop(inner_param) {
+                giveup "Checksum verification failed in CD"
+            }
+        }
+        let t1 = now_ns()
+        report_sample(t1 - t0, batch)
+    }
+    report_result(samples, batch, inner_param)
+}
+
+run_main()

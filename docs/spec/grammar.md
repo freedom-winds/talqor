@@ -55,7 +55,7 @@ The following names are reserved for the compiler and runtime and may not be use
 ```text
 const let global local weak
 from import as strict loose export extern
-if elif else for while run in break continue
+if elif else match for while run in break continue
 def func fn class structure struct enum return new self
 async await yield iter
 try except finally raise giveup
@@ -234,7 +234,7 @@ Users may define:
 
 - `class <Name> { ... }` (or `def class <Name> { ... }`)
 - `struct <Name> { ... }` (or `def structure <Name> { ... }`)
-- `enum <Name> { ... }` (unit enums with integer discriminants in v1.8)
+- `enum <Name> { ... }` (unit enums with integer discriminants and closed tagged-union payload enums)
 
 User-defined types may appear as type names in:
 
@@ -479,6 +479,7 @@ Stmt           = VarDeclStmt
                | AssignStmt
                | ExprStmt
                | IfStmt
+               | MatchStmt
                | WhileStmt
                | ForStmt
                | BreakStmt
@@ -515,6 +516,26 @@ IfStmt         = "if", CondHeader, Block,
                  { ( "elif" | "else", "if" ), CondHeader, Block },
                  [ "else", Block ] ;
 
+MatchStmt      = "match", HeaderExpr, "{",
+                 { MatchStmtArm, [ "," | ";" ] },
+                 "}" ;
+MatchStmtArm   = MatchPattern, "=>", ( Block | Stmt ) ;
+
+MatchExpr      = "match", HeaderExpr, "{",
+                 { MatchExprArm, [ "," | ";" ] },
+                 "}" ;
+MatchExprArm   = MatchPattern, "=>", Expr ;
+
+MatchPattern   = "_"
+               | Identifier, ".", Identifier, [ "(", [ MatchBinding, { ",", MatchBinding }, [ "," ] ], ")" ]
+               | [ "-" ], IntLit
+               | [ "-" ], FloatLit
+               | BoolLit
+               | StringLit
+               | "none"
+               ;
+MatchBinding   = "_" | Identifier ;
+
 WhileStmt      = "while", CondHeader, Block ;
 
 ForStmt        = "for", Identifier, "in", HeaderExpr, [ "run" ], Block ;
@@ -533,7 +554,7 @@ RaiseStmt      = "raise", Expr, StmtEnd ;
 GiveupStmt     = "giveup", Expr, StmtEnd ;
 ```
 
-Note: `HeaderExpr` is identical to `Expr` except that top-level unparenthesized struct literals (`QualifiedType { ... }`) are disallowed so that `{` unambiguously begins the statement `Block` (`if flag { ... }`, `while active { ... }`, `for x in items { ... }`). To write a struct literal inside a control-flow header, enclose it in parentheses.
+Note: `HeaderExpr` is identical to `Expr` except that top-level unparenthesized struct literals (`QualifiedType { ... }`) are disallowed so that `{` unambiguously begins the statement `Block` or `match` body (`if flag { ... }`, `match val { ... }`, `while active { ... }`, `for x in items { ... }`). To write a struct literal inside a control-flow header, enclose it in parentheses.
 
 ## 5.3 Expression EBNF (Abstract Layer)
 
@@ -585,6 +606,7 @@ PrimaryExpr        = Literal
                    | DictLiteral
                    | VectorLiteral
                    | AnonymousFunction
+                   | MatchExpr
                    ;
 
 AnonymousFunction  = [ "async" ], FnHead, "(", [ ParamList ], ")", [ "->", TypeRef ], Block ;
@@ -779,7 +801,31 @@ Rules:
 - in each iteration of `for`, the current value is bound to the loop variable (typed as `int` for `start..end`, or `T` when iterating over `list[T]`);
 - the loop variable is read-only inside the loop body; if mutation is needed, copy it into a mutable local variable.
 
-## 9.4 break / continue
+## 9.4 match (Statement and Expression)
+
+```talqor
+match val {
+    JsonValue.Object(root) => {
+        return len(root.names)
+    },
+    JsonValue.Null => return 0,
+    _ => return -1,
+}
+
+let is_red = match color {
+    Color.Red => true,
+    Color.Black => false,
+}
+```
+
+Rules:
+
+- `match` appears in both statement position (`MatchStmt`, where each arm body is a `{ ... }` block or a single statement such as `return`, `giveup`, assignment, nested `match`, or expression statement) and expression position (`MatchExpr`, where each arm body evaluates to a value of a unified result type);
+- arms may be separated by `,`, `;`, or line breaks (optional trailing `,` or `;`);
+- supported patterns are wildcard `_`, enum variant patterns `EnumName.Variant` and `EnumName.Variant(x1, _, x2)`, and scalar/`none` literals (`int`, `float`, `bool`, `str`, `none`, with optional unary `-` on numeric literals);
+- exhaustiveness, duplicate-arm rejection, unreachable arms after `_`, and payload binding types are enforced statically at compile time (see `docs/spec/semantics.md` §16.4).
+
+## 9.5 break / continue
 
 ```talqor
 break
@@ -1046,12 +1092,22 @@ enum DType {
     Int64 = 2,
 }
 
+enum JsonValue {
+    Null,
+    Bool(bool),
+    Number(str),
+    Str(str),
+    Array(list[JsonValue]),
+    Object(JsonObject),
+}
+
 let dt = DType.Float64
+let j = JsonValue.Bool(true)
 ```
 
-1. in v1.8 (Phase 1), unit `enum` variants carry `int` (`i64`) discriminants (defaulting to `0, 1, 2, ...` or explicit integer constant expressions `= Expr`) and are accessed as `EnumName.Variant`;
-2. variant names within an `enum` must be unique;
-3. payload tuple-variant syntax `Variant(T1, T2)` is reserved in the grammar/AST for Phase 4 tagged unions and is rejected at compile time in v1.8.
+1. **Unit `enum`** (all variants have empty payload lists `()` omitted): variants carry `int` (`i64`) discriminants (defaulting to `0, 1, 2, ...` or explicit integer constant expressions `= Expr`), erase to zero-overhead `i64` scalars (keeping `list[UnitEnum]` unboxed 8-byte `TAG_INT`), and participate in exhaustive `match`;
+2. **Closed tagged-union payload `enum`** (at least one variant declares payload types `Variant(T1, T2, ...)`): introduces a distinct nominal type `EnumName` (`TyKind::Enum`), where 0-payload variants are constructed via `EnumName.Variant` and payload variants via `EnumName.Variant(e1, e2, ...)`;
+3. variant names and discriminants within an `enum` must be unique; payload variants may reference forward-declared classes, structs, enums, or recursively reference their own enum (directly or via `list[EnumName]` / `Class`).
 
 ---
 
