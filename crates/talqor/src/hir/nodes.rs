@@ -65,16 +65,26 @@ pub struct HirExternFunction {
     pub return_ty: TyKind,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HirVtableSlot {
+    pub slot_idx: usize,
+    pub method_name: String,
+    pub target_func: String,
+    pub declaring_class: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct HirClass {
     pub name: String,
     pub class_id: i64,
     pub is_structure: bool,
+    pub super_class: Option<String>,
     pub fields: Vec<HirField>,
     pub methods: Vec<HirFunction>,
     pub static_methods: Vec<HirFunction>,
     pub init_method: Option<HirFunction>,
     pub private_methods: Vec<String>,
+    pub vtable_slots: Vec<HirVtableSlot>,
 }
 
 #[derive(Debug, Clone)]
@@ -281,10 +291,19 @@ pub enum HirExpr {
         field_idx: usize,
         field_ty: TyKind,
     },
-    /// obj.method(args) — non-static
+    /// obj.method(args) — non-static (direct)
     MethodCall {
         object: Box<HirExpr>,
         method_name: String,
+        args: Vec<HirExpr>,
+        ty: TyKind,
+    },
+    /// obj.method(args) — virtual dispatch through static `TalqorTypeMeta` vtable slot
+    VirtualMethodCall {
+        object: Box<HirExpr>,
+        base_class: String,
+        vtable_slot: usize,
+        static_target: String,
         args: Vec<HirExpr>,
         ty: TyKind,
     },
@@ -447,6 +466,7 @@ impl HirExpr {
             HirExpr::NewObject { class_name, .. } => TyKind::Class(class_name.clone()),
             HirExpr::FieldGet { field_ty, .. } => field_ty.clone(),
             HirExpr::MethodCall { ty, .. } => ty.clone(),
+            HirExpr::VirtualMethodCall { ty, .. } => ty.clone(),
             HirExpr::StaticCall { ty, .. } => ty.clone(),
             HirExpr::ListLit { elem_ty, .. } => TyKind::List(Box::new(elem_ty.clone())),
             HirExpr::ListFill { elem_ty, .. } => TyKind::List(Box::new(elem_ty.clone())),
@@ -584,16 +604,22 @@ pub(super) struct VarInfo {
 pub(super) struct ClassInfo {
     pub class_id: i64,
     pub is_structure: bool,
+    pub super_class: Option<String>,
     pub fields: Vec<(String, TyKind, usize)>,
     pub field_defaults_ast: Vec<Option<ast::Expr>>,
     pub field_defaults_hir: Vec<Option<HirExpr>>,
+    pub field_declaring_class: HashMap<String, String>,
     pub methods: HashMap<String, TyKind>,
+    pub method_targets: HashMap<String, String>,
+    pub method_declaring_class: HashMap<String, String>,
+    pub own_method_names: Vec<String>,
     pub static_methods: HashMap<String, TyKind>,
     pub has_init: bool,
     pub private_fields: Vec<String>,
     pub private_methods: Vec<String>,
     pub const_fields: Vec<String>,
     pub weak_fields: Vec<String>,
+    pub vtable_slots: Vec<HirVtableSlot>,
 }
 
 #[derive(Debug, Clone)]

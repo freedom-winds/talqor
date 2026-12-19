@@ -116,7 +116,7 @@ impl HirLowering {
         self.mutably_captured_spans = old_mutably_captured_spans;
 
         let return_ty = explicit_return_ty.unwrap_or_else(|| {
-            let inferred = Self::infer_hir_body_return_ty(&hir_body);
+            let inferred = self.infer_hir_body_return_ty(&hir_body);
             self.rewrite_unannotated_returns_in_hir_stmts(&mut hir_body, &inferred);
             inferred
         });
@@ -957,6 +957,22 @@ impl HirLowering {
                 }
             }
             ast::ExprKind::Ident(name) => {
+                if name == "super"
+                    && !locals.iter().any(|l| l == "super")
+                    && self
+                        .current_class
+                        .as_deref()
+                        .and_then(|c| self.classes.get(c))
+                        .is_some_and(|ci| ci.super_class.is_some())
+                {
+                    if !locals.iter().any(|l| l == "self")
+                        && !free.iter().any(|f| f == "self")
+                        && self.lookup_capture_source("self", false).is_some()
+                    {
+                        free.push("self".to_string());
+                    }
+                    return;
+                }
                 let is_enclosing_var = self.lookup_capture_source(name, false).is_some();
                 let is_known_non_var = !is_enclosing_var
                     && (self.lookup_visible_module_const(name).is_some()

@@ -157,6 +157,14 @@ pub enum MidRValue {
         args: Vec<MidOperand>,
         ret_ty: TyKind,
     },
+    VirtualCall {
+        receiver: MidOperand,
+        base_class: String,
+        vtable_slot: usize,
+        args: Vec<MidOperand>,
+        arg_types: Vec<TyKind>,
+        ret_ty: TyKind,
+    },
     RuntimeCall {
         func: String,
         args: Vec<MidOperand>,
@@ -524,6 +532,25 @@ impl<'a> MidBuilder<'a> {
                 args: self.rewrite_operands(args)?,
                 ret_ty: ret_ty.clone(),
             },
+            MirRValue::VirtualCall {
+                receiver,
+                base_class,
+                vtable_slot,
+                args,
+                ret_ty,
+            } => {
+                let lowered_rx = self.rewrite_operand(receiver)?;
+                let lowered_args = self.rewrite_operands(args)?;
+                let arg_types = lowered_args.iter().map(|op| op.ty.clone()).collect();
+                MidRValue::VirtualCall {
+                    receiver: lowered_rx,
+                    base_class: base_class.clone(),
+                    vtable_slot: *vtable_slot,
+                    args: lowered_args,
+                    arg_types,
+                    ret_ty: ret_ty.clone(),
+                }
+            }
             MirRValue::RuntimeCall {
                 func,
                 args,
@@ -699,6 +726,7 @@ fn effect_for_rvalue(rvalue: &MirRValue, locals: &[MirLocal]) -> MidEffectKind {
         | MirRValue::PrintStr(_)
         | MirRValue::StringBuilderAppendLiteral { .. } => MidEffectKind::Write,
         MirRValue::Call { .. }
+        | MirRValue::VirtualCall { .. }
         | MirRValue::RuntimeCall { .. }
         | MirRValue::ClosureCall { .. }
         | MirRValue::PowInt(..)
@@ -1155,6 +1183,32 @@ impl<'a> MidVerifier<'a> {
             MidRValue::Call { args, ret_ty, .. } => {
                 self.verify_operands(args, site)?;
                 self.expect_result_abi(result_ty, ret_ty, "call")?;
+            }
+            MidRValue::VirtualCall {
+                receiver,
+                args,
+                arg_types,
+                ret_ty,
+                ..
+            } => {
+                self.verify_operand(receiver, site)?;
+                if args.len() != arg_types.len() {
+                    return self.fail(format!(
+                        "virtual call has {} operands but {} argument types",
+                        args.len(),
+                        arg_types.len()
+                    ));
+                }
+                for (operand, expected) in args.iter().zip(arg_types) {
+                    self.verify_operand(operand, site)?;
+                    if !abi_compatible(&operand.ty, expected) {
+                        return self.fail(format!(
+                            "virtual call operand has type {:?}, incompatible with ABI type {expected:?}",
+                            operand.ty
+                        ));
+                    }
+                }
+                self.expect_result_abi(result_ty, ret_ty, "virtual call")?;
             }
             MidRValue::RuntimeCall {
                 args,
@@ -1719,6 +1773,7 @@ fn effect_for_mid_rvalue(rvalue: &MidRValue) -> MidEffectKind {
         | MidRValue::PrintStr(_)
         | MidRValue::StringBuilderAppendLiteral { .. } => MidEffectKind::Write,
         MidRValue::Call { .. }
+        | MidRValue::VirtualCall { .. }
         | MidRValue::RuntimeCall { .. }
         | MidRValue::ClosureCall { .. }
         | MidRValue::PowInt(..)

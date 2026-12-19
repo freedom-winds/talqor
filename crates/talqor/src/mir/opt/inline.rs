@@ -328,6 +328,7 @@ fn is_inline_rvalue(rvalue: &MirRValue) -> bool {
         | MirRValue::PowFloat(_, _) => true,
         MirRValue::RuntimeCall { func, args, .. } => is_non_raising_inline_runtime_call(func, args),
         MirRValue::Call { .. }
+        | MirRValue::VirtualCall { .. }
         | MirRValue::ClosureCall { .. }
         | MirRValue::PrintInt(_)
         | MirRValue::PrintFloat(_)
@@ -528,6 +529,22 @@ fn remap_rvalue(rvalue: &MirRValue, local_map: &HashMap<LocalId, LocalId>) -> Mi
         }
         MirRValue::Call { func, args, ret_ty } => MirRValue::Call {
             func: func.clone(),
+            args: args
+                .iter()
+                .map(|arg| remap_operand(arg, local_map))
+                .collect(),
+            ret_ty: ret_ty.clone(),
+        },
+        MirRValue::VirtualCall {
+            receiver,
+            base_class,
+            vtable_slot,
+            args,
+            ret_ty,
+        } => MirRValue::VirtualCall {
+            receiver: remap_operand(receiver, local_map),
+            base_class: base_class.clone(),
+            vtable_slot: *vtable_slot,
             args: args
                 .iter()
                 .map(|arg| remap_operand(arg, local_map))

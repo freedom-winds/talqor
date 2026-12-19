@@ -1344,6 +1344,94 @@ impl<'a, M: Module> LowClifEnv<'a, M> {
                 }
             }
 
+            LowCallee::Virtual {
+                receiver,
+                base_class: _,
+                vtable_slot,
+            } => {
+                let rx_val = self.load_operand_as(builder, receiver, I64);
+                let ret_cl_ty = if result_ty == LowType::Void {
+                    I64
+                } else {
+                    low_ty_to_cl(result_ty)
+                };
+                let is_null = builder.ins().icmp_imm(IntCC::Equal, rx_val, 0);
+                let null_bb = builder.create_block();
+                let dispatch_bb = builder.create_block();
+                let done_bb = builder.create_block();
+                builder.append_block_param(done_bb, ret_cl_ty);
+                builder.ins().brif(is_null, null_bb, &[], dispatch_bb, &[]);
+
+                builder.switch_to_block(null_bb);
+                builder
+                    .ins()
+                    .call(self.func_refs["talqor_null_obj_error"], &[]);
+                let zero_res = if ret_cl_ty == F64 {
+                    builder.ins().f64const(0.0)
+                } else if ret_cl_ty == cranelift_codegen::ir::types::I8 {
+                    builder.ins().iconst(cranelift_codegen::ir::types::I8, 0)
+                } else {
+                    builder.ins().iconst(I64, 0)
+                };
+                jump_with_value(builder, done_bb, zero_res);
+
+                builder.switch_to_block(dispatch_bb);
+                // Non-invariant load of `[receiver + 16]` (`vtable_ptr | GC/weak low 3 bits`),
+                // mandatory `& !7` (`HDR_VTABLE_PTR_MASK`), then immutable `.rodata` loads of
+                // `num_slots` (`[meta + 8]`) and `vtable_fn_ptrs[slot]` (`[meta + 32 + 8*num_slots + 8*slot]`).
+                let raw_vt = builder.ins().load(I64, MemFlags::trusted(), rx_val, 16);
+                let meta_ptr = builder
+                    .ins()
+                    .band_imm(raw_vt, runtime::HDR_VTABLE_PTR_MASK);
+                let num_slots = builder
+                    .ins()
+                    .load(I64, MemFlags::trusted().with_readonly(), meta_ptr, 8);
+                let word_idx = builder
+                    .ins()
+                    .iadd_imm(num_slots, (4 + *vtable_slot) as i64);
+                let byte_off = builder.ins().ishl_imm(word_idx, 3);
+                let fn_slot_addr = builder.ins().iadd(meta_ptr, byte_off);
+                let fn_ptr = builder.ins().load(
+                    I64,
+                    MemFlags::trusted().with_readonly(),
+                    fn_slot_addr,
+                    0,
+                );
+
+                let mut sig = self.module.make_signature();
+                for (i, a) in args.iter().enumerate() {
+                    let ty = abi_params.get(i).copied().unwrap_or(a.ty);
+                    sig.params.push(AbiParam::new(low_ty_to_cl(ty)));
+                }
+                if result_ty != LowType::Void {
+                    sig.returns.push(AbiParam::new(low_ty_to_cl(result_ty)));
+                }
+                let sig_ref = builder.import_signature(sig);
+                let call_args: Vec<Value> = args
+                    .iter()
+                    .enumerate()
+                    .map(|(i, a)| {
+                        let expected = abi_params
+                            .get(i)
+                            .copied()
+                            .map(low_ty_to_cl)
+                            .unwrap_or_else(|| low_ty_to_cl(a.ty));
+                        self.load_operand_as(builder, a, expected)
+                    })
+                    .collect();
+                let inst = builder.ins().call_indirect(sig_ref, fn_ptr, &call_args);
+                let call_val =
+                    if result_ty == LowType::Void || builder.inst_results(inst).is_empty() {
+                        builder.ins().iconst(I64, 0)
+                    } else {
+                        builder.inst_results(inst)[0]
+                    };
+                jump_with_value(builder, done_bb, call_val);
+
+                builder.switch_to_block(done_bb);
+                builder.block_params(done_bb)[0]
+            }
+
             LowCallee::Closure(closure_op) => {
                 let closure_ptr = self.load_operand_as(builder, closure_op, I64);
                 let get_fn = self.func_refs["talqor_closure_get_func"];
@@ -3203,6 +3291,8 @@ fn visit_clif_low_op_operands(op: &LowOp, f: &mut impl FnMut(&LowOperand)) {
         LowOp::Call { callee, args, .. } => {
             if let LowCallee::Closure(c) = callee {
                 f(c);
+            } else if let LowCallee::Virtual { receiver, .. } = callee {
+                f(receiver);
             }
             for arg in args {
                 f(arg);
@@ -3351,7 +3441,7 @@ fn function_is_potentially_recursive(low_mod: &LowModule, func_name: &str) -> bo
                 if let LowOp::Call { callee, .. } = &inst.op {
                     match callee {
                         LowCallee::Direct(name) => callees.push(name.as_str()),
-                        LowCallee::Closure(_) => calls_closure = true,
+                        LowCallee::Closure(_) | LowCallee::Virtual { .. } => calls_closure = true,
                         LowCallee::Runtime(_) => {}
                     }
                 }

@@ -93,9 +93,13 @@ pub fn collect_document_symbols(program: &ast::Program) -> Vec<SymbolNode> {
             }
             ast::TopLevelDecl::Class(class_decl) => {
                 if !class_decl.name.node.is_empty() {
+                    let detail = match &class_decl.super_class {
+                        Some(sup) => format!("class {} : {}", class_decl.name.node, sup.node),
+                        None => format!("class {}", class_decl.name.node),
+                    };
                     symbols.push(SymbolNode {
                         name: class_decl.name.node.clone(),
-                        detail: format!("class {}", class_decl.name.node),
+                        detail,
                         kind: SymbolKind::Class,
                         span: symbol_span(
                             class_decl.span,

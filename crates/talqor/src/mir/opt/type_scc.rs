@@ -162,6 +162,31 @@ pub fn compute_type_sccs(layouts: &BTreeMap<String, MirTypeLayout>) -> TypeSccGr
         if (layout.flags & META_HAS_DYNAMIC_TAGS) != 0 {
             adj_sets[u].insert(0);
         }
+        // ADR 0014 §1.3 & ADR 0015 §5.1: one-way `(v_Base, v_Sub)` subtype edge so any
+        // strong slot of static type `Base` conservatively reaches runtime instances of `Sub`,
+        // while keeping pure-scalar subclasses acyclic when siblings are cyclic.
+        if let Some(ref base_name) = layout.super_class {
+            match layouts.get(base_name) {
+                Some(base_layout)
+                    if !base_layout.is_structure
+                        && (base_layout.flags & META_HAS_DYNAMIC_TAGS) == 0 =>
+                {
+                    let v_base = key_to_id[&VertexKey::Class(base_name.clone())];
+                    adj_sets[v_base].insert(u);
+                }
+                Some(_) => {
+                    // Base has dynamic tags or malformed struct base: fail closed to v_top.
+                    if let Some(&v_base) = key_to_id.get(&VertexKey::Class(base_name.clone())) {
+                        adj_sets[v_base].insert(u);
+                    }
+                    adj_sets[u].insert(0);
+                }
+                None => {
+                    // Missing ancestor in closed-world layouts: fail closed to v_top.
+                    adj_sets[u].insert(0);
+                }
+            }
+        }
         let mut active_structs = HashSet::new();
         active_structs.insert(name.clone());
         collect_layout_edges(
@@ -712,6 +737,8 @@ mod tests {
         let num_slots = fields.len();
         let header_bytes = if (flags & META_IS_STRUCTURE) != 0 { 0 } else { 24 };
         MirTypeLayout {
+            super_class: None,
+            vtable_slots: Vec::new(),
             name: name.to_string(),
             type_id: id,
             is_structure: (flags & META_IS_STRUCTURE) != 0,
@@ -993,6 +1020,8 @@ mod tests {
             ],
         );
         let json_val = MirTypeLayout {
+            super_class: None,
+            vtable_slots: Vec::new(),
             name: "JsonValue".into(),
             type_id: 2,
             is_structure: false,
@@ -1027,6 +1056,8 @@ mod tests {
         };
         // Non-recursive acyclic leaf `RbKey` with scalar + value-struct `Vector2D`
         let vec2 = MirTypeLayout {
+            super_class: None,
+            vtable_slots: Vec::new(),
             name: "Vector2D".into(),
             type_id: 3,
             is_structure: true,
@@ -1041,6 +1072,8 @@ mod tests {
             ],
         };
         let rb_key = MirTypeLayout {
+            super_class: None,
+            vtable_slots: Vec::new(),
             name: "RbKey".into(),
             type_id: 4,
             is_structure: false,
@@ -1070,6 +1103,8 @@ mod tests {
         };
         // Open enum with `Any` payload must enter `SCC_ID_UNIVERSAL`.
         let dyn_enum = MirTypeLayout {
+            super_class: None,
+            vtable_slots: Vec::new(),
             name: "DynBox".into(),
             type_id: 5,
             is_structure: false,
@@ -1188,5 +1223,165 @@ mod tests {
         let (pkt_scc, pkt_cyc) = graph.scc_of_class("Packet");
         assert!(pkt_cyc);
         assert_ne!(pkt_scc, SCC_ID_UNIVERSAL);
+    }
+
+    #[test]
+    fn single_inheritance_delta_blue_hierarchy_and_plain_subclass_leaf_precision() {
+        let mut layouts = BTreeMap::new();
+        let make_sub = |name: &str,
+                        id: i64,
+                        sup: Option<&str>,
+                        fields: Vec<MirFieldLayout>|
+         -> MirTypeLayout {
+            let mut l = make_class(name, id, 0, fields);
+            l.super_class = sup.map(str::to_string);
+            l
+        };
+
+        // AbstractConstraint (root) -> BinaryConstraint -> EqualityConstraint
+        // AbstractConstraint (root) -> PlainConstraint (pure scalar subclass -> stays acyclic leaf!)
+        // Variable <-> list[AbstractConstraint] / AbstractConstraint?
+        // Planner (scalar-only -> acyclic leaf)
+        layouts.insert(
+            "AbstractConstraint".to_string(),
+            make_sub("AbstractConstraint", 1, None, vec![]),
+        );
+        layouts.insert(
+            "BinaryConstraint".to_string(),
+            make_sub(
+                "BinaryConstraint",
+                2,
+                Some("AbstractConstraint"),
+                vec![
+                    make_field(
+                        0,
+                        "v1",
+                        TyKind::Class("Variable".to_string()),
+                        MirFieldStorageKind::ArcPtr { tag: TAG_OBJECT },
+                    ),
+                    make_field(
+                        1,
+                        "v2",
+                        TyKind::Class("Variable".to_string()),
+                        MirFieldStorageKind::ArcPtr { tag: TAG_OBJECT },
+                    ),
+                ],
+            ),
+        );
+        layouts.insert(
+            "EqualityConstraint".to_string(),
+            make_sub(
+                "EqualityConstraint",
+                3,
+                Some("BinaryConstraint"),
+                vec![
+                    make_field(
+                        0,
+                        "v1",
+                        TyKind::Class("Variable".to_string()),
+                        MirFieldStorageKind::ArcPtr { tag: TAG_OBJECT },
+                    ),
+                    make_field(
+                        1,
+                        "v2",
+                        TyKind::Class("Variable".to_string()),
+                        MirFieldStorageKind::ArcPtr { tag: TAG_OBJECT },
+                    ),
+                ],
+            ),
+        );
+        layouts.insert(
+            "PlainConstraint".to_string(),
+            make_sub(
+                "PlainConstraint",
+                4,
+                Some("AbstractConstraint"),
+                vec![make_field(
+                    0,
+                    "tag",
+                    TyKind::Int64,
+                    MirFieldStorageKind::ScalarI64,
+                )],
+            ),
+        );
+        layouts.insert(
+            "Variable".to_string(),
+            make_sub(
+                "Variable",
+                5,
+                None,
+                vec![
+                    make_field(
+                        0,
+                        "constraints",
+                        TyKind::list_of(TyKind::Class("AbstractConstraint".to_string())),
+                        MirFieldStorageKind::ArcPtr { tag: TAG_LIST },
+                    ),
+                    make_field(
+                        1,
+                        "determined_by",
+                        TyKind::nullable(TyKind::Class("AbstractConstraint".to_string())),
+                        MirFieldStorageKind::ArcPtr { tag: TAG_OBJECT },
+                    ),
+                ],
+            ),
+        );
+        layouts.insert(
+            "Planner".to_string(),
+            make_sub(
+                "Planner",
+                6,
+                None,
+                vec![make_field(
+                    0,
+                    "current_mark",
+                    TyKind::Int64,
+                    MirFieldStorageKind::ScalarI64,
+                )],
+            ),
+        );
+
+        let graph = sharpen_meta_may_cycle(&mut layouts);
+        let (abs_scc, abs_cyc) = graph.scc_of_class("AbstractConstraint");
+        let (bin_scc, bin_cyc) = graph.scc_of_class("BinaryConstraint");
+        let (eq_scc, eq_cyc) = graph.scc_of_class("EqualityConstraint");
+        let (var_scc, var_cyc) = graph.scc_of_class("Variable");
+        assert!(abs_cyc && bin_cyc && eq_cyc && var_cyc);
+        assert_ne!(abs_scc, SCC_ID_UNIVERSAL);
+        assert_eq!(abs_scc, bin_scc);
+        assert_eq!(abs_scc, eq_scc);
+        assert_eq!(abs_scc, var_scc);
+
+        // Pure-scalar subclass `PlainConstraint` and `Planner` remain acyclic leaves!
+        assert!(!graph.scc_of_class("PlainConstraint").1);
+        assert_eq!(layouts["PlainConstraint"].flags & META_MAY_CYCLE, 0);
+        assert!(graph.is_leaf_ty(&TyKind::Class("PlainConstraint".to_string())));
+        assert!(!graph.scc_of_class("Planner").1);
+        assert_eq!(layouts["Planner"].flags & META_MAY_CYCLE, 0);
+        assert!(graph.is_leaf_ty(&TyKind::Class("Planner".to_string())));
+    }
+
+    #[test]
+    fn single_inheritance_dynamic_any_subclass_propagates_universal_to_base() {
+        let mut layouts = BTreeMap::new();
+        layouts.insert("Base".to_string(), make_class("Base", 1, 0, vec![]));
+        let mut dyn_sub = make_class(
+            "DynSub",
+            2,
+            0,
+            vec![make_field(
+                0,
+                "payload",
+                TyKind::Any,
+                MirFieldStorageKind::DynamicAny,
+            )],
+        );
+        dyn_sub.super_class = Some("Base".to_string());
+        layouts.insert("DynSub".to_string(), dyn_sub);
+
+        let graph = sharpen_meta_may_cycle(&mut layouts);
+        assert_eq!(graph.scc_of_class("DynSub"), (SCC_ID_UNIVERSAL, true));
+        assert_eq!(graph.scc_of_class("Base"), (SCC_ID_UNIVERSAL, true));
+        assert_ne!(layouts["Base"].flags & META_MAY_CYCLE, 0);
     }
 }

@@ -136,7 +136,7 @@ fn bucket_region_probe(bucket: EpochBucket) -> MidMemoryRegion {
 
 fn concrete_non_weak_obj_field<'a>(
     region: &'a MidMemoryRegion,
-    layouts: &BTreeMap<String, MirTypeLayout>,
+    layouts: &'a BTreeMap<String, MirTypeLayout>,
 ) -> Option<(&'a str, i64)> {
     let MidMemoryRegion::ObjField {
         class_name: Some(cls),
@@ -162,7 +162,7 @@ fn concrete_non_weak_obj_field<'a>(
     if is_inline_or_weak {
         return None;
     }
-    Some((cls.as_str(), *off))
+    Some((crate::mir::root_ancestor_class(cls.as_str(), layouts), *off))
 }
 
 struct GvnState<'a> {
@@ -327,7 +327,9 @@ impl<'a> GvnState<'a> {
                         if eff.field_writes.writes_unknown_obj_field {
                             field_epochs.clear();
                         } else if eff.field_writes.obj_field_bits != 0 {
-                            field_epochs.retain(|(cls, off), _| !eff.may_write_obj_field(cls, *off));
+                            field_epochs.retain(|(cls, off), _| {
+                                !eff.may_write_obj_field_in_layouts(cls, *off, self.layouts)
+                            });
                         }
                         return;
                     }
@@ -349,7 +351,7 @@ impl<'a> GvnState<'a> {
                     if let Some((wcls, woff)) = concrete_non_weak_obj_field(&region, self.layouts) {
                         let is_any = name == "talqor_intrinsic_obj_store_any";
                         field_epochs.retain(|(c, o), _| {
-                            !(c == wcls
+                            !(crate::mir::root_ancestor_class(c.as_str(), self.layouts) == wcls
                                 && (o.abs_diff(woff) < 8 || (is_any && o.abs_diff(woff + 8) < 8)))
                         });
                     } else {
@@ -560,7 +562,9 @@ impl<'a> GvnState<'a> {
                                 let to_bump: Vec<(String, i64)> = self
                                     .tracked_obj_fields
                                     .iter()
-                                    .filter(|(cls, off)| eff.may_write_obj_field(cls, *off))
+                                    .filter(|(cls, off)| {
+                                        eff.may_write_obj_field_in_layouts(cls, *off, self.layouts)
+                                    })
                                     .cloned()
                                     .collect();
                                 for fk in to_bump {
@@ -623,7 +627,7 @@ impl<'a> GvnState<'a> {
                             .tracked_obj_fields
                             .iter()
                             .filter(|(c, o)| {
-                                c == wcls
+                                crate::mir::root_ancestor_class(c.as_str(), self.layouts) == wcls
                                     && (o.abs_diff(woff) < 8
                                         || (is_any && o.abs_diff(woff + 8) < 8))
                             })
@@ -1026,6 +1030,8 @@ mod tests {
         layouts.insert(
             "State".into(),
             MirTypeLayout {
+                super_class: None,
+                vtable_slots: Vec::new(),
                 name: "State".into(),
                 type_id: 30,
                 is_structure: false,
@@ -1140,6 +1146,8 @@ mod tests {
         layouts.insert(
             "State".to_string(),
             MirTypeLayout {
+                super_class: None,
+                vtable_slots: Vec::new(),
                 name: "State".into(),
                 type_id: 30,
                 is_structure: false,
@@ -1325,6 +1333,8 @@ mod tests {
         layouts.insert(
             "Board".to_string(),
             MirTypeLayout {
+                super_class: None,
+                vtable_slots: Vec::new(),
                 name: "Board".into(),
                 type_id: 31,
                 is_structure: false,
@@ -1532,6 +1542,8 @@ mod tests {
         layouts.insert(
             "Towers".into(),
             MirTypeLayout {
+                super_class: None,
+                vtable_slots: Vec::new(),
                 name: "Towers".into(),
                 type_id: 51,
                 is_structure: false,
@@ -1556,6 +1568,8 @@ mod tests {
         layouts.insert(
             "Disk".into(),
             MirTypeLayout {
+                super_class: None,
+                vtable_slots: Vec::new(),
                 name: "Disk".into(),
                 type_id: 52,
                 is_structure: false,

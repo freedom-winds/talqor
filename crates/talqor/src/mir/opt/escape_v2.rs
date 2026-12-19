@@ -313,6 +313,10 @@ fn note_rvalue_escapes(
             mark_pointer_operand(closure, analysis, EscapeReason::CapturedClosure);
             mark_pointer_operands(args, analysis, EscapeReason::CapturedClosure);
         }
+        MirRValue::VirtualCall { receiver, args, .. } => {
+            mark_pointer_operand(receiver, analysis, EscapeReason::UnknownCallArg);
+            mark_pointer_operands(args, analysis, EscapeReason::UnknownCallArg);
+        }
         MirRValue::RuntimeCall {
             func: callee, args, ..
         } => note_runtime_call_escapes(callee, args, analysis),
@@ -1554,6 +1558,8 @@ mod tests {
         layouts.insert(
             "Point".to_string(),
             MirTypeLayout {
+                super_class: None,
+                vtable_slots: Vec::new(),
                 name: "Point".to_string(),
                 type_id: 1,
                 is_structure: true,

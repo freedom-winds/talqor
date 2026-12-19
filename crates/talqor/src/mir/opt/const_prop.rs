@@ -123,6 +123,19 @@ fn rewrite_rvalue(rvalue: &MirRValue, env: &ValueEnv) -> MirRValue {
             args: rewrite_operands(args, env),
             ret_ty: ret_ty.clone(),
         },
+        MirRValue::VirtualCall {
+            receiver,
+            base_class,
+            vtable_slot,
+            args,
+            ret_ty,
+        } => MirRValue::VirtualCall {
+            receiver: rewrite_operand(receiver, env),
+            base_class: base_class.clone(),
+            vtable_slot: *vtable_slot,
+            args: rewrite_operands(args, env),
+            ret_ty: ret_ty.clone(),
+        },
         MirRValue::RuntimeCall {
             func,
             args,
@@ -458,6 +471,28 @@ fn rvalue_bits_eq(left: &MirRValue, right: &MirRValue) -> bool {
                 ret_ty: r2,
             },
         ) => operand_bits_eq(c1, c2) && operands_bits_eq(a1, a2) && at1 == at2 && r1 == r2,
+        (
+            MirRValue::VirtualCall {
+                receiver: rx1,
+                base_class: b1,
+                vtable_slot: s1,
+                args: a1,
+                ret_ty: r1,
+            },
+            MirRValue::VirtualCall {
+                receiver: rx2,
+                base_class: b2,
+                vtable_slot: s2,
+                args: a2,
+                ret_ty: r2,
+            },
+        ) => {
+            operand_bits_eq(rx1, rx2)
+                && b1 == b2
+                && s1 == s2
+                && operands_bits_eq(a1, a2)
+                && r1 == r2
+        }
         (
             MirRValue::StringBuilderAppendLiteral {
                 builder: b1,

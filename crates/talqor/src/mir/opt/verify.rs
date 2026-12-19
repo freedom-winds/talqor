@@ -100,6 +100,10 @@ fn verify_rvalue(
         }
         MirRValue::UnaryOp(_, operand, _) => verify_operand(func, block_id, operand),
         MirRValue::Call { args, .. } => verify_operands(func, block_id, args),
+        MirRValue::VirtualCall { receiver, args, .. } => {
+            verify_operand(func, block_id, receiver)?;
+            verify_operands(func, block_id, args)
+        }
         MirRValue::RuntimeCall {
             func: callee,
             args,

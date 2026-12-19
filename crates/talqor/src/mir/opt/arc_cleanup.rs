@@ -232,6 +232,7 @@ fn rvalue_preserves_heap_ptr_immutability(
             classify_runtime_call(callee) == RuntimeEffect::Pure
         }
         MirRValue::ClosureCall { .. }
+        | MirRValue::VirtualCall { .. }
         | MirRValue::PrintInt(_)
         | MirRValue::PrintFloat(_)
         | MirRValue::PrintBool(_)
@@ -667,6 +668,7 @@ fn try_elide_single_block_borrowed_load(
                 }
             }
             MirRValue::ClosureCall { .. }
+            | MirRValue::VirtualCall { .. }
             | MirRValue::PrintInt(_)
             | MirRValue::PrintFloat(_)
             | MirRValue::PrintBool(_)
@@ -1026,6 +1028,7 @@ fn rvalue_parameter_use_is_borrowed_ip(
                     && borrowed_params.contains(&(callee.clone(), arg_idx as LocalId)))
         }),
         MirRValue::ClosureCall { closure, args, .. } => !uses(closure) && !args.iter().any(uses),
+        MirRValue::VirtualCall { receiver, args, .. } => !uses(receiver) && !args.iter().any(uses),
         MirRValue::StringBuilderAppendLiteral { builder, .. } => !uses(builder),
         MirRValue::FuncAddr(_) | MirRValue::StringLit(_) | MirRValue::ImmortalStringLit(_) => true,
     }

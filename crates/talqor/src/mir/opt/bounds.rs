@@ -258,7 +258,7 @@ fn loop_contains_non_readonly_call(func: &MirFunction, loop_info: &LoopInfo) -> 
             .stmts
             .iter()
             .any(|stmt| match stmt {
-                MirStmt::Assign(_, MirRValue::Call { .. } | MirRValue::ClosureCall { .. }) => true,
+                MirStmt::Assign(_, MirRValue::Call { .. } | MirRValue::ClosureCall { .. } | MirRValue::VirtualCall { .. }) => true,
                 MirStmt::Assign(_, MirRValue::RuntimeCall { func: callee, .. }) => !matches!(
                     classify_runtime_call(callee),
                     RuntimeEffect::Pure | RuntimeEffect::ReadOnly
@@ -274,7 +274,7 @@ fn loop_contains_potential_vector_length_mutator(func: &MirFunction, loop_info: 
             .stmts
             .iter()
             .any(|stmt| match stmt {
-                MirStmt::Assign(_, MirRValue::Call { .. } | MirRValue::ClosureCall { .. }) => true,
+                MirStmt::Assign(_, MirRValue::Call { .. } | MirRValue::ClosureCall { .. } | MirRValue::VirtualCall { .. }) => true,
                 MirStmt::Assign(_, MirRValue::RuntimeCall { func: callee, .. }) => {
                     !is_non_vector_reallocating_runtime_call(callee)
                 }
@@ -386,7 +386,7 @@ fn preheader_tail_preserves_vector_length(
             }
         } else {
             match rvalue {
-                MirRValue::Call { .. } | MirRValue::ClosureCall { .. }
+                MirRValue::Call { .. } | MirRValue::ClosureCall { .. } | MirRValue::VirtualCall { .. }
                     if !all_non_escaping || !proven_fresh_local =>
                 {
                     return false;
@@ -897,6 +897,9 @@ fn rvalue_references_any(rvalue: &MirRValue, locals: &BTreeSet<LocalId>) -> bool
         MirRValue::ClosureCall { closure, args, .. } => {
             operand_references_any(closure, locals) || operands_reference_any(args, locals)
         }
+        MirRValue::VirtualCall { receiver, args, .. } => {
+            operand_references_any(receiver, locals) || operands_reference_any(args, locals)
+        }
         MirRValue::FuncAddr(_) | MirRValue::StringLit(_) | MirRValue::ImmortalStringLit(_) => false,
     }
 }
@@ -1116,7 +1119,7 @@ fn loop_contains_impure_or_container_mutating_call(
             .stmts
             .iter()
             .any(|stmt| match stmt {
-                MirStmt::Assign(_, MirRValue::Call { .. } | MirRValue::ClosureCall { .. }) => true,
+                MirStmt::Assign(_, MirRValue::Call { .. } | MirRValue::ClosureCall { .. } | MirRValue::VirtualCall { .. }) => true,
                 MirStmt::Assign(_, MirRValue::RuntimeCall { func: callee, .. }) => {
                     !matches!(
                         classify_runtime_call(callee),

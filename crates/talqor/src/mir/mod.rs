@@ -57,6 +57,14 @@ pub struct MirFieldLayout {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirVtableSlot {
+    pub slot_idx: usize,
+    pub method_name: String,
+    pub target_func: String,
+    pub declaring_class: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MirTypeLayout {
     pub name: String,
     pub type_id: i64,
@@ -67,6 +75,8 @@ pub struct MirTypeLayout {
     pub flags: i64,
     pub slot_tags: Vec<i64>,
     pub fields: Vec<MirFieldLayout>,
+    pub super_class: Option<String>,
+    pub vtable_slots: Vec<MirVtableSlot>,
 }
 
 impl MirTypeLayout {
@@ -171,6 +181,28 @@ impl MirTypeLayout {
         let mut visited = HashSet::new();
         check(self, layouts, &mut visited)
     }
+}
+
+/// Walks `MirTypeLayout.super_class` up to the root ancestor class (cycle-guarded)
+/// so MIR field-aliasing, `FieldWriteSummary`, GVN, LICM, `MidArcOpt`, and LLVM TBAA
+/// treat inherited prefix fields on `Base` and `Sub` as the same alias class.
+pub(crate) fn root_ancestor_class<'a>(
+    class_name: &'a str,
+    layouts: &'a BTreeMap<String, MirTypeLayout>,
+) -> &'a str {
+    let mut cur = class_name;
+    let mut steps = 0usize;
+    while let Some(layout) = layouts.get(cur) {
+        let Some(ref sup) = layout.super_class else {
+            break;
+        };
+        if steps > layouts.len() || !layouts.contains_key(sup.as_str()) {
+            break;
+        }
+        steps += 1;
+        cur = sup.as_str();
+    }
+    cur
 }
 
 fn build_type_layouts(
@@ -301,6 +333,20 @@ fn build_type_layouts(
             flags |= crate::runtime::META_NO_ARC_SLOTS;
         }
 
+        let vtable_slots = if cls.is_structure {
+            Vec::new()
+        } else {
+            cls.vtable_slots
+                .iter()
+                .map(|s| MirVtableSlot {
+                    slot_idx: s.slot_idx,
+                    method_name: s.method_name.clone(),
+                    target_func: s.target_func.clone(),
+                    declaring_class: s.declaring_class.clone(),
+                })
+                .collect()
+        };
+
         let layout = MirTypeLayout {
             name: cls.name.clone(),
             type_id: cls.class_id,
@@ -311,6 +357,12 @@ fn build_type_layouts(
             flags,
             slot_tags,
             fields,
+            super_class: if cls.is_structure {
+                None
+            } else {
+                cls.super_class.clone()
+            },
+            vtable_slots,
         };
         out.insert(name.to_string(), layout.clone());
         Some(layout)
@@ -398,6 +450,8 @@ fn build_type_layouts(
                 flags,
                 slot_tags,
                 fields,
+                super_class: None,
+                vtable_slots: Vec::new(),
             },
         );
     }
@@ -479,6 +533,14 @@ pub enum MirRValue {
     UnaryOp(UnaryOp, MirOperand, TyKind),
     Call {
         func: String,
+        args: Vec<MirOperand>,
+        ret_ty: TyKind,
+    },
+    /// Virtual method dispatch through static `TalqorTypeMeta` vtable slot
+    VirtualCall {
+        receiver: MirOperand,
+        base_class: String,
+        vtable_slot: usize,
         args: Vec<MirOperand>,
         ret_ty: TyKind,
     },
@@ -6628,6 +6690,21 @@ impl MirBuilder {
                 args,
                 ty,
             } => self.lower_method_call(object, method_name, args, ty),
+            HirExpr::VirtualMethodCall {
+                object,
+                base_class,
+                vtable_slot,
+                static_target,
+                args,
+                ty,
+            } => self.lower_virtual_method_call(
+                object,
+                base_class,
+                *vtable_slot,
+                static_target,
+                args,
+                ty,
+            ),
             HirExpr::StaticCall {
                 method_name,
                 args,
@@ -13757,6 +13834,108 @@ impl MirBuilder {
         }
     }
 
+    fn lower_virtual_method_call(
+        &mut self,
+        object: &HirExpr,
+        base_class: &str,
+        vtable_slot: usize,
+        static_target: &str,
+        args: &[HirExpr],
+        ty: &TyKind,
+    ) -> MirOperand {
+        let param_tys = self.func_sigs.get(static_target).cloned();
+        let obj = self.lower_expr(object);
+        let mut temp_boxes = Vec::new();
+        let mut pending_any_tags = Vec::new();
+        let mut call_args = Vec::with_capacity(1 + args.len());
+        call_args.push(obj.clone());
+        for (i, a) in args.iter().enumerate() {
+            let target_pty = param_tys.as_ref().and_then(|p| p.get(i + 1));
+            let want_any_tag = target_pty == Some(&TyKind::Any) && i + 1 < 32;
+            let (coerced, maybe_tag) = self.coerce_call_arg_with_any_tag(
+                a,
+                target_pty,
+                want_any_tag,
+                &mut temp_boxes,
+            );
+            if let Some(tag_op) = maybe_tag {
+                pending_any_tags.push(((i + 1) as i64, tag_op));
+            }
+            call_args.push(coerced);
+        }
+
+        if let Some(ret_layout) = self.value_struct_layout(ty) {
+            let sret_tmp = self.emit_struct_stack_alloc(&ret_layout);
+            let mut sret_args = Vec::with_capacity(1 + call_args.len());
+            sret_args.push(MirOperand::Local(sret_tmp));
+            sret_args.append(&mut call_args);
+            self.emit_set_any_arg_tags(pending_any_tags);
+            let dummy = self.new_temp(TyKind::Int64);
+            self.emit(MirStmt::Assign(
+                dummy,
+                MirRValue::VirtualCall {
+                    receiver: obj,
+                    base_class: base_class.to_string(),
+                    vtable_slot,
+                    args: sret_args,
+                    ret_ty: TyKind::Void,
+                },
+            ));
+            for b in temp_boxes {
+                self.emit_release_temp_box(b);
+            }
+            MirOperand::Local(sret_tmp)
+        } else if *ty == TyKind::Any {
+            let (tmp, tag_tmp) = self.alloc_owned_any_temp_pair();
+            self.emit_set_any_arg_tags(pending_any_tags);
+            self.emit(MirStmt::Assign(
+                tmp,
+                MirRValue::VirtualCall {
+                    receiver: obj,
+                    base_class: base_class.to_string(),
+                    vtable_slot,
+                    args: call_args,
+                    ret_ty: ty.clone(),
+                },
+            ));
+            self.emit(MirStmt::Assign(
+                tag_tmp,
+                MirRValue::RuntimeCall {
+                    func: "talqor_take_any_ret_tag".to_string(),
+                    args: vec![],
+                    arg_types: vec![],
+                    ret_ty: TyKind::Int64,
+                },
+            ));
+            for b in temp_boxes {
+                self.emit_release_temp_box(b);
+            }
+            MirOperand::Local(tmp)
+        } else {
+            let tmp = self.new_arc_temp(if *ty == TyKind::Void {
+                TyKind::Int64
+            } else {
+                ty.clone()
+            });
+            self.emit_set_any_arg_tags(pending_any_tags);
+            self.emit(MirStmt::Assign(
+                tmp,
+                MirRValue::VirtualCall {
+                    receiver: obj,
+                    base_class: base_class.to_string(),
+                    vtable_slot,
+                    args: call_args,
+                    ret_ty: ty.clone(),
+                },
+            ));
+            for b in temp_boxes {
+                self.emit_release_temp_box(b);
+            }
+            self.reconstruct_scalar_nullable_tag(tmp, ty);
+            MirOperand::Local(tmp)
+        }
+    }
+
     fn emit_nullable_str_eq(&mut self, l: MirOperand, r: MirOperand) -> MirOperand {
         let res = self.new_temp(TyKind::Bool);
         let same_ptr = self.new_temp(TyKind::Bool);
@@ -16527,6 +16706,8 @@ mod tests {
                 name: "Node".to_string(),
                 class_id: 1,
                 is_structure: false,
+                super_class: None,
+                vtable_slots: vec![],
                 fields: vec![HirField {
                     name: "weight".to_string(),
                     ty: TyKind::nullable(TyKind::Float64),
@@ -19335,6 +19516,8 @@ mod tests {
             name: "Node".to_string(),
             class_id: 1,
             is_structure: false,
+            super_class: None,
+            vtable_slots: vec![],
             fields: vec![HirField {
                 name: "val".to_string(),
                 ty: TyKind::Int64,

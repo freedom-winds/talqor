@@ -648,13 +648,19 @@ def build_lane_binary(
         )
     elif lane in ("clang_strong_o2", "clang_strong_o2_lto"):
         assert clang_bin is not None
-        src = CPP_STRONG_DIR / f"{spec.slug}.cpp"
+        strong_src = CPP_STRONG_DIR / f"{spec.slug}.cpp"
+        if strong_src.is_file():
+            src = strong_src
+            inc_dir = CPP_STRONG_DIR
+        else:
+            src = source_path("cpp", spec.slug)
+            inc_dir = cpp_dir
         flags = ["-O2", "-std=c++17"]
         if lane == "clang_strong_o2_lto":
             flags.extend(["-flto", "-fuse-ld=lld"])
-        cmd = [str(clang_bin), *flags, f"-I{CPP_STRONG_DIR}", str(src), "-o", str(exe)]
+        cmd = [str(clang_bin), *flags, f"-I{inc_dir}", str(src), "-o", str(exe)]
         res = win_proc.run_process(
-            cmd, cwd=CPP_STRONG_DIR, env=msvc_llvm_env, timeout_sec=timeout_sec,
+            cmd, cwd=inc_dir, env=msvc_llvm_env, timeout_sec=timeout_sec,
             label=f"{lane} build {spec.name}", measure_job_rss=True,
         )
     elif lane == "talqor_llvm_o2":

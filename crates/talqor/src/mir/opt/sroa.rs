@@ -2337,6 +2337,8 @@ print(sum_pair())
         layouts.insert(
             "Holder".to_string(),
             MirTypeLayout {
+                super_class: None,
+                vtable_slots: Vec::new(),
                 name: "Holder".to_string(),
                 type_id: 1,
                 is_structure: false,

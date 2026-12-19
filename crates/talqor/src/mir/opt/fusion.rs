@@ -904,7 +904,9 @@ fn can_use_unchecked_mode_in_iter_loop(
         func.blocks[*block_id as usize].stmts.iter().any(|stmt| {
             let MirStmt::Assign(_, rvalue) = stmt;
             match rvalue {
-                MirRValue::Call { .. } | MirRValue::ClosureCall { .. } => true,
+                MirRValue::Call { .. }
+                | MirRValue::VirtualCall { .. }
+                | MirRValue::ClosureCall { .. } => true,
                 MirRValue::RuntimeCall {
                     func: callee, args, ..
                 } => {
@@ -987,6 +989,14 @@ fn list_mutated_in_loop(
                 MirRValue::ClosureCall { closure, args, .. } => {
                     !proven_non_escaping_fresh
                         || local_operand(closure).is_some_and(|local| aliases.contains(&local))
+                        || args
+                            .iter()
+                            .filter_map(local_operand)
+                            .any(|local| aliases.contains(&local))
+                }
+                MirRValue::VirtualCall { receiver, args, .. } => {
+                    !proven_non_escaping_fresh
+                        || local_operand(receiver).is_some_and(|local| aliases.contains(&local))
                         || args
                             .iter()
                             .filter_map(local_operand)

@@ -1365,6 +1365,19 @@ fn remap_rvalue(
             arg_types: arg_types.clone(),
             ret_ty: ret_ty.clone(),
         }),
+        MirRValue::VirtualCall {
+            receiver,
+            base_class,
+            vtable_slot,
+            args,
+            ret_ty,
+        } => Some(MirRValue::VirtualCall {
+            receiver: remap_operand(receiver, local_map, replacements)?,
+            base_class: base_class.clone(),
+            vtable_slot: *vtable_slot,
+            args: remap_operands(args, local_map, replacements)?,
+            ret_ty: ret_ty.clone(),
+        }),
         MirRValue::PrintInt(op) => Some(MirRValue::PrintInt(remap_operand(
             op,
             local_map,
@@ -1489,6 +1502,19 @@ fn remap_linear_rvalue(
             closure: remap_linear_operand(closure, local_map, env)?,
             args: remap_linear_operands(args, local_map, env)?,
             arg_types: arg_types.clone(),
+            ret_ty: ret_ty.clone(),
+        }),
+        MirRValue::VirtualCall {
+            receiver,
+            base_class,
+            vtable_slot,
+            args,
+            ret_ty,
+        } => Some(MirRValue::VirtualCall {
+            receiver: remap_linear_operand(receiver, local_map, env)?,
+            base_class: base_class.clone(),
+            vtable_slot: *vtable_slot,
+            args: remap_linear_operands(args, local_map, env)?,
             ret_ty: ret_ty.clone(),
         }),
         MirRValue::PrintInt(op) => Some(MirRValue::PrintInt(remap_linear_operand(
@@ -2290,6 +2316,12 @@ fn collect_rvalue_uses(rvalue: &MirRValue, counts: &mut HashMap<LocalId, usize>)
         }
         MirRValue::ClosureCall { closure, args, .. } => {
             collect_operand_use(closure, counts);
+            for arg in args {
+                collect_operand_use(arg, counts);
+            }
+        }
+        MirRValue::VirtualCall { receiver, args, .. } => {
+            collect_operand_use(receiver, counts);
             for arg in args {
                 collect_operand_use(arg, counts);
             }

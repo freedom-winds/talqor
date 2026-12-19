@@ -17,8 +17,8 @@ mod ty;
 pub use nodes::{
     HirClass, HirConstValue, HirEnum, HirEnumVariant, HirExpr, HirExternFunction, HirField,
     HirFunction, HirLowering, HirMatchExprArm, HirMatchPattern, HirMatchStmtArm, HirModule,
-    HirParam, HirStmt, ModuleConstInfo, ModuleResolutionContext, ResolvedPackageEnvironment,
-    ResolvedPackageModule,
+    HirParam, HirStmt, HirVtableSlot, ModuleConstInfo, ModuleResolutionContext,
+    ResolvedPackageEnvironment, ResolvedPackageModule,
 };
 pub use ty::TyKind;
 
@@ -651,6 +651,7 @@ mod tests {
             decls: vec![ast::TopLevelDecl::Class(ast::ClassDecl {
                 annotations: vec![],
                 name: ast::Spanned::new("Broken".to_string(), span),
+                super_class: None,
                 members: vec![ast::ClassMember::Field(ast::FieldDecl {
                     annotations: vec![],
                     mutable: true,

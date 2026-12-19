@@ -336,6 +336,12 @@ fn count_rvalue_uses(rvalue: &MirRValue, counts: &mut BTreeMap<LocalId, usize>) 
                 count_operand_use(operand, counts);
             }
         }
+        MirRValue::VirtualCall { receiver, args, .. } => {
+            count_operand_use(receiver, counts);
+            for operand in args {
+                count_operand_use(operand, counts);
+            }
+        }
         MirRValue::FuncAddr(_) | MirRValue::StringLit(_) | MirRValue::ImmortalStringLit(_) => {}
     }
 }
@@ -1331,6 +1337,12 @@ fn rvalue_uses_local(rvalue: &MirRValue, needle: LocalId) -> bool {
             .any(|operand| operand_uses_local(operand, needle)),
         MirRValue::ClosureCall { closure, args, .. } => {
             operand_uses_local(closure, needle)
+                || args
+                    .iter()
+                    .any(|operand| operand_uses_local(operand, needle))
+        }
+        MirRValue::VirtualCall { receiver, args, .. } => {
+            operand_uses_local(receiver, needle)
                 || args
                     .iter()
                     .any(|operand| operand_uses_local(operand, needle))

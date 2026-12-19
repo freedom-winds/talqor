@@ -586,6 +586,16 @@ fn infer_receiver_type_name(
             })
             .map(|sym| sym.name.clone());
     }
+    if receiver == "super" {
+        for decl in &program.decls {
+            if let ast::TopLevelDecl::Class(class_decl) = decl {
+                if span_contains(class_decl.span, offset) {
+                    return class_decl.super_class.as_ref().map(|s| s.node.clone());
+                }
+            }
+        }
+        return None;
+    }
 
     if let Some(nominal) = top_symbols.iter().find(|sym| {
         sym.name == receiver

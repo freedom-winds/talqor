@@ -114,6 +114,22 @@ fn remap_rvalue(rvalue: &MirRValue, local_map: &HashMap<LocalId, LocalId>) -> Mi
                 .collect(),
             ret_ty: ret_ty.clone(),
         },
+        MirRValue::VirtualCall {
+            receiver,
+            base_class,
+            vtable_slot,
+            args,
+            ret_ty,
+        } => MirRValue::VirtualCall {
+            receiver: remap_operand(receiver, local_map),
+            base_class: base_class.clone(),
+            vtable_slot: *vtable_slot,
+            args: args
+                .iter()
+                .map(|arg| remap_operand(arg, local_map))
+                .collect(),
+            ret_ty: ret_ty.clone(),
+        },
         MirRValue::RuntimeCall {
             func,
             args,

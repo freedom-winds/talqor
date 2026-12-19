@@ -526,7 +526,7 @@ impl DropObserveInfo {
             return false;
         }
         match rvalue {
-            MirRValue::ClosureCall { .. } => true,
+            MirRValue::ClosureCall { .. } | MirRValue::VirtualCall { .. } => true,
             MirRValue::Call { func: callee, .. } => {
                 !self.defined_funcs.contains(callee) || self.weak_observing_funcs.contains(callee)
             }
@@ -552,7 +552,7 @@ impl DropObserveInfo {
             return false;
         }
         match rvalue {
-            MirRValue::ClosureCall { .. } => true,
+            MirRValue::ClosureCall { .. } | MirRValue::VirtualCall { .. } => true,
             MirRValue::Call { func: callee, .. } => {
                 !self.defined_funcs.contains(callee) || self.gc_observing_funcs.contains(callee)
             }
@@ -909,6 +909,11 @@ fn run_t1_move_abi(
 ) -> bool {
     let extern_names: HashSet<String> = module.externs.iter().map(|e| e.name.clone()).collect();
     let mut func_addr_targets: HashSet<String> = HashSet::new();
+    for layout in module.type_layouts.values() {
+        for slot in &layout.vtable_slots {
+            func_addr_targets.insert(slot.target_func.clone());
+        }
+    }
     let mut callsites_by_callee: HashMap<String, Vec<CallsiteRef>> = HashMap::new();
 
     for (caller_idx, func) in module.functions.iter().enumerate() {
@@ -1791,10 +1796,14 @@ fn obj_write_may_alias_class_field(
     let Some(scls) = concrete_heap_class(&func.locals[*sb as usize].ty, layouts) else {
         return true;
     };
-    if offset_in_inline_struct(scls, *so, layouts) {
+    if offset_in_inline_struct(scls, *so, layouts)
+        || offset_in_inline_struct(target_class, target_off, layouts)
+    {
         return true;
     }
-    scls == target_class && so.abs_diff(target_off) < 8
+    crate::mir::root_ancestor_class(scls, layouts)
+        == crate::mir::root_ancestor_class(target_class, layouts)
+        && so.abs_diff(target_off) < 8
 }
 
 fn stmt_preserves_slot_and_base(
@@ -2798,6 +2807,11 @@ fn run_t0_readonly_borrowed_sccs(
     }
     let extern_names: HashSet<String> = module.externs.iter().map(|e| e.name.clone()).collect();
     let mut func_addr_targets: HashSet<String> = HashSet::new();
+    for layout in module.type_layouts.values() {
+        for slot in &layout.vtable_slots {
+            func_addr_targets.insert(slot.target_func.clone());
+        }
+    }
     let mut name_to_idx: HashMap<String, usize> = HashMap::with_capacity(n);
     let all_fn_names: HashSet<String> = module.functions.iter().map(|f| f.name.clone()).collect();
     for (idx, func) in module.functions.iter().enumerate() {
@@ -3296,9 +3310,9 @@ fn run_t4_fresh_alloc_skip_old(
                                 let written_by_call = obj_cls.as_deref().map_or(
                                     !callee_writes.is_empty(),
                                     |cls| {
-                                        callee_writes
-                                            .iter()
-                                            .any(|e| e.may_write_obj_field(cls, off))
+                                        callee_writes.iter().any(|e| {
+                                            e.may_write_obj_field_in_layouts(cls, off, layouts)
+                                        })
                                     },
                                 );
                                 if !ranges_overlap(&written_ranges, off, 8)
@@ -3330,8 +3344,12 @@ fn run_t4_fresh_alloc_skip_old(
                                     !callee_writes.is_empty(),
                                     |cls| {
                                         callee_writes.iter().any(|e| {
-                                            e.may_write_obj_field(cls, off)
-                                                || e.may_write_obj_field(cls, off + 8)
+                                            e.may_write_obj_field_in_layouts(cls, off, layouts)
+                                                || e.may_write_obj_field_in_layouts(
+                                                    cls,
+                                                    off + 8,
+                                                    layouts,
+                                                )
                                         })
                                     },
                                 );
@@ -3480,9 +3498,10 @@ fn step_known_zero_slots(
         MirRValue::Call { func: callee, .. } => {
             if let Some(cs) = summaries.get(callee) {
                 if cs.effects.field_writes.precise {
-                    state
-                        .zero_slots
-                        .retain(|(_, k_off), cls| !cs.effects.may_write_obj_field(cls, *k_off));
+                    state.zero_slots.retain(|(_, k_off), cls| {
+                        !cs.effects
+                            .may_write_obj_field_in_layouts(cls, *k_off, layouts)
+                    });
                     return;
                 }
             }
@@ -3517,7 +3536,8 @@ fn step_known_zero_slots(
                             .and_then(|l| concrete_heap_class(&l.ty, layouts))
                         {
                             if !offset_in_inline_struct(cls, *off, layouts) {
-                                state.zero_slots.insert((*base, *off), cls.to_string());
+                                let root_cls = crate::mir::root_ancestor_class(cls, layouts);
+                                state.zero_slots.insert((*base, *off), root_cls.to_string());
                             }
                         }
                     }
@@ -3861,14 +3881,17 @@ fn stmt_preserves_borrowed_load(
                 ..
             } = &load.base
             {
-                if summary.effects.may_write_obj_field(owner_class, *offset) {
+                if summary
+                    .effects
+                    .may_write_obj_field_in_layouts(owner_class, *offset, layouts)
+                {
                     return false;
                 }
             }
             match &load.slot {
-                SlotKind::Obj { class_name, offset } => {
-                    !summary.effects.may_write_obj_field(class_name, *offset)
-                }
+                SlotKind::Obj { class_name, offset } => !summary
+                    .effects
+                    .may_write_obj_field_in_layouts(class_name, *offset, layouts),
                 SlotKind::ListElem { .. } => {
                     !summary.effects.may_write_list_data()
                         && !summary.effects.may_write_list_len_or_ptr()
@@ -4218,6 +4241,8 @@ mod tests {
         layouts.insert(
             "TowersDisk".to_string(),
             MirTypeLayout {
+                super_class: None,
+                vtable_slots: Vec::new(),
                 name: "TowersDisk".to_string(),
                 type_id: 1,
                 is_structure: false,
@@ -4251,6 +4276,8 @@ mod tests {
         layouts.insert(
             "Towers".to_string(),
             MirTypeLayout {
+                super_class: None,
+                vtable_slots: Vec::new(),
                 name: "Towers".to_string(),
                 type_id: 2,
                 is_structure: false,
@@ -5073,6 +5100,8 @@ mod tests {
         layouts.insert(
             "Elem".into(),
             MirTypeLayout {
+                super_class: None,
+                vtable_slots: Vec::new(),
                 name: "Elem".into(),
                 type_id: 20,
                 is_structure: false,
@@ -5377,6 +5406,8 @@ mod tests {
         layouts.insert(
             "Disk".to_string(),
             MirTypeLayout {
+                super_class: None,
+                vtable_slots: Vec::new(),
                 name: "Disk".into(),
                 type_id: 21,
                 is_structure: false,
@@ -5892,6 +5923,8 @@ mod tests {
                 flags: 0,
                 slot_tags: vec![TAG_OBJECT],
                 fields: vec![],
+                super_class: None,
+                vtable_slots: Vec::new(),
             },
         );
         // Simulate a function whose entry retain was already dropped by an earlier pass,

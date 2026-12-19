@@ -5,7 +5,7 @@ use super::intrinsics::{is_builtin, is_stdlib_intrinsic, stdlib_intrinsic_return
 use super::nodes::{
     ClassInfo, FuncSig, HirClass, HirConstValue, HirEnum, HirEnumVariant, HirExpr,
     HirExternFunction, HirField, HirFunction, HirLowering, HirMatchExprArm, HirMatchPattern,
-    HirMatchStmtArm, HirModule, HirParam, HirStmt, ModuleConstInfo, VarInfo,
+    HirMatchStmtArm, HirModule, HirParam, HirStmt, HirVtableSlot, ModuleConstInfo, VarInfo,
 };
 use super::ty::TyKind;
 use crate::ast;
@@ -99,10 +99,14 @@ impl HirLowering {
                     self.pre_register_enum(e);
                 }
                 ast::TopLevelDecl::Class(c) => {
-                    self.pre_register_class_name(&c.name.node, false);
+                    self.pre_register_class_name(
+                        &c.name.node,
+                        false,
+                        c.super_class.as_ref().map(|s| s.node.clone()),
+                    );
                 }
                 ast::TopLevelDecl::Structure(s) => {
-                    self.pre_register_class_name(&s.name.node, true);
+                    self.pre_register_class_name(&s.name.node, true, None);
                 }
                 _ => {}
             }
@@ -115,6 +119,10 @@ impl HirLowering {
             }
         }
 
+        // Pass 1a.3: validate class inheritance targets (existing class, non-struct, acyclic)
+        // before flattening inherited fields/methods in Pass 1b.
+        self.validate_class_inheritance_hierarchy(program);
+
         // Pass 1a.5: pre-register top-level `const` declarations in source order so
         // functions, methods, and class field defaults declared above OR below a top-level
         // `const` see all module constants (while preserving const-to-const order).
@@ -126,6 +134,15 @@ impl HirLowering {
             .iter()
             .map(|(k, info)| (k.clone(), info.ty.clone()))
             .collect();
+
+        // Register `class` declarations in topological parent-before-child order so derived
+        // classes always see flattened ancestor fields and inherited methods even when
+        // declared before their base class.
+        let topo_classes = self.topological_class_decls(program);
+        for c in &topo_classes {
+            self.register_class(c, false, &top_level_env);
+        }
+
         for decl in &program.decls {
             match decl {
                 ast::TopLevelDecl::Extern(e) => {
@@ -154,8 +171,8 @@ impl HirLowering {
                         },
                     );
                 }
-                ast::TopLevelDecl::Class(c) => {
-                    self.register_class(c, false, &top_level_env);
+                ast::TopLevelDecl::Class(_) => {
+                    // Already registered in topological order above.
                 }
                 ast::TopLevelDecl::Structure(s) => {
                     self.register_structure(s, &top_level_env);
@@ -252,6 +269,10 @@ impl HirLowering {
             self.refine_unannotated_returns_pass1(program, &top_level_env);
         }
 
+        // Pass 1d: propagate refined ancestor return types, enforce `override` rules &
+        // invariant signatures, and assign deterministic root-to-leaf `vtable_slots`.
+        self.finalize_class_inheritance_and_vtables(&topo_classes);
+
         // Pass 2: lower declarations and statements
         let mut hir_functions = Vec::new();
         let mut hir_classes = Vec::new();
@@ -262,6 +283,22 @@ impl HirLowering {
 
         Self::collect_mutably_captured_in_decls(&program.decls, &mut self.mutably_captured_spans);
 
+        // Lower classes in topological parent-before-child order so inherited field defaults
+        // are always lowered before subclasses clone them.
+        for c in &topo_classes {
+            let hir_class = self.lower_class(c, false);
+            for m in &hir_class.methods {
+                hir_functions.push(m.clone());
+            }
+            for m in &hir_class.static_methods {
+                hir_functions.push(m.clone());
+            }
+            if let Some(ref init) = hir_class.init_method {
+                hir_functions.push(init.clone());
+            }
+            hir_classes.push(hir_class);
+        }
+
         for decl in &program.decls {
             match decl {
                 ast::TopLevelDecl::Function(f) => {
@@ -270,18 +307,8 @@ impl HirLowering {
                 ast::TopLevelDecl::Iterator(it) => {
                     hir_functions.push(self.lower_iterator(it));
                 }
-                ast::TopLevelDecl::Class(c) => {
-                    let hir_class = self.lower_class(c, false);
-                    for m in &hir_class.methods {
-                        hir_functions.push(m.clone());
-                    }
-                    for m in &hir_class.static_methods {
-                        hir_functions.push(m.clone());
-                    }
-                    if let Some(ref init) = hir_class.init_method {
-                        hir_functions.push(init.clone());
-                    }
-                    hir_classes.push(hir_class);
+                ast::TopLevelDecl::Class(_) => {
+                    // Already lowered in topological order above.
                 }
                 ast::TopLevelDecl::Structure(s) => {
                     let hir_class = self.lower_structure(s);
@@ -1139,7 +1166,12 @@ impl HirLowering {
         }
     }
 
-    fn pre_register_class_name(&mut self, name: &str, is_structure: bool) {
+    fn pre_register_class_name(
+        &mut self,
+        name: &str,
+        is_structure: bool,
+        super_class: Option<String>,
+    ) {
         if self.classes.contains_key(name) {
             return;
         }
@@ -1150,18 +1182,160 @@ impl HirLowering {
             ClassInfo {
                 class_id,
                 is_structure,
+                super_class,
                 fields: Vec::new(),
                 field_defaults_ast: Vec::new(),
                 field_defaults_hir: Vec::new(),
+                field_declaring_class: HashMap::new(),
                 methods: HashMap::new(),
+                method_targets: HashMap::new(),
+                method_declaring_class: HashMap::new(),
+                own_method_names: Vec::new(),
                 static_methods: HashMap::new(),
                 has_init: false,
                 private_fields: Vec::new(),
                 private_methods: Vec::new(),
                 const_fields: Vec::new(),
                 weak_fields: Vec::new(),
+                vtable_slots: Vec::new(),
             },
         );
+    }
+
+    fn validate_class_inheritance_hierarchy(&mut self, program: &ast::Program) {
+        let mut class_super_spans: HashMap<String, Span> = HashMap::new();
+        let mut class_order: Vec<String> = Vec::new();
+        for decl in &program.decls {
+            if let ast::TopLevelDecl::Class(c) = decl {
+                class_order.push(c.name.node.clone());
+                if let Some(ref sup) = c.super_class {
+                    class_super_spans.insert(c.name.node.clone(), sup.span);
+                }
+            }
+        }
+
+        // 1. Validate that every declared `super_class` names an in-scope reference `class`.
+        for name in &class_order {
+            let sup_opt = self
+                .classes
+                .get(name)
+                .and_then(|ci| ci.super_class.clone());
+            let Some(sup_name) = sup_opt else {
+                continue;
+            };
+            let span = class_super_spans
+                .get(name)
+                .copied()
+                .unwrap_or_else(|| Span::new(0, 0));
+            match self.classes.get(&sup_name) {
+                None => {
+                    let msg = if self.enums.contains_key(&sup_name)
+                        || self.functions.contains_key(&sup_name)
+                    {
+                        format!(
+                            "class '{}' cannot inherit from non-class type '{}'",
+                            name, sup_name
+                        )
+                    } else {
+                        format!("unknown base class '{}' for class '{}'", sup_name, name)
+                    };
+                    self.diagnostics.error(span, msg);
+                    if let Some(ci) = self.classes.get_mut(name) {
+                        ci.super_class = None;
+                    }
+                }
+                Some(sup_info) if sup_info.is_structure => {
+                    self.diagnostics.error(
+                        span,
+                        format!(
+                            "class '{}' cannot inherit from value struct '{}'; only reference 'class' types can be subclassed",
+                            name, sup_name
+                        ),
+                    );
+                    if let Some(ci) = self.classes.get_mut(name) {
+                        ci.super_class = None;
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+
+        // 2. Reject cyclic inheritance chains (`class A : A`, `A : B` + `B : A`, etc.).
+        let mut reported_cycle: HashSet<String> = HashSet::new();
+        for start in &class_order {
+            if reported_cycle.contains(start) {
+                continue;
+            }
+            let mut path: Vec<String> = Vec::new();
+            let mut pos_in_path: HashMap<String, usize> = HashMap::new();
+            let mut cur = start.clone();
+            while let Some(next) = self
+                .classes
+                .get(&cur)
+                .and_then(|ci| ci.super_class.clone())
+            {
+                pos_in_path.insert(cur.clone(), path.len());
+                path.push(cur.clone());
+                if let Some(&cycle_start_idx) = pos_in_path.get(&next) {
+                    let mut chain: Vec<String> = path[cycle_start_idx..].to_vec();
+                    chain.push(next.clone());
+                    for node in &chain {
+                        reported_cycle.insert(node.clone());
+                        if let Some(ci) = self.classes.get_mut(node) {
+                            ci.super_class = None;
+                        }
+                    }
+                    let span = class_super_spans
+                        .get(&chain[0])
+                        .copied()
+                        .unwrap_or_else(|| Span::new(0, 0));
+                    self.diagnostics.error(
+                        span,
+                        format!("cyclic class inheritance detected: {}", chain.join(" -> ")),
+                    );
+                    break;
+                }
+                cur = next;
+            }
+        }
+    }
+
+    fn topological_class_decls<'a>(&self, program: &'a ast::Program) -> Vec<&'a ast::ClassDecl> {
+        let mut by_name: HashMap<&str, &'a ast::ClassDecl> = HashMap::new();
+        let mut order: Vec<&'a ast::ClassDecl> = Vec::new();
+        for decl in &program.decls {
+            if let ast::TopLevelDecl::Class(c) = decl {
+                by_name.insert(c.name.node.as_str(), c);
+                order.push(c);
+            }
+        }
+
+        let mut visited: HashSet<&str> = HashSet::new();
+        let mut out: Vec<&'a ast::ClassDecl> = Vec::with_capacity(order.len());
+        fn visit<'a>(
+            c: &'a ast::ClassDecl,
+            by_name: &HashMap<&str, &'a ast::ClassDecl>,
+            classes: &HashMap<String, ClassInfo>,
+            visited: &mut HashSet<&'a str>,
+            out: &mut Vec<&'a ast::ClassDecl>,
+        ) {
+            if !visited.insert(c.name.node.as_str()) {
+                return;
+            }
+            if let Some(sup_name) = classes
+                .get(&c.name.node)
+                .and_then(|ci| ci.super_class.as_deref())
+            {
+                if let Some(&sup_decl) = by_name.get(sup_name) {
+                    visit(sup_decl, by_name, classes, visited, out);
+                }
+            }
+            out.push(c);
+        }
+        for c in order {
+            visit(c, &by_name, &self.classes, &mut visited, &mut out);
+        }
+        out
     }
 
     // -----------------------------------------------------------------------
@@ -2307,14 +2481,14 @@ impl HirLowering {
         is_structure: bool,
         top_level_env: &HashMap<String, TyKind>,
     ) {
-        let class_id = self
+        let (class_id, super_class) = self
             .classes
             .get(&c.name.node)
-            .map(|info| info.class_id)
+            .map(|info| (info.class_id, info.super_class.clone()))
             .unwrap_or_else(|| {
                 let id = self.next_class_id;
                 self.next_class_id += 1;
-                id
+                (id, None)
             });
 
         let has_init_decl = c.members.iter().any(|member| {
@@ -2323,11 +2497,39 @@ impl HirLowering {
 
         let mut fields = Vec::new();
         let mut field_defaults_ast = Vec::new();
+        let mut field_defaults_hir = Vec::new();
+        let mut field_declaring_class = HashMap::new();
         let mut known_fields = HashMap::new();
         let mut private_fields = Vec::new();
         let mut const_fields = Vec::new();
         let mut weak_fields = Vec::new();
-        let mut field_idx = 0;
+
+        // Inherit prefix fields 0..K verbatim from immediate superclass (already flattened).
+        if !is_structure {
+            if let Some(ref sup_name) = super_class {
+                if let Some(sup_info) = self.classes.get(sup_name).cloned() {
+                    for (idx, (fname, fty, _)) in sup_info.fields.iter().enumerate() {
+                        known_fields.insert(fname.clone(), fty.clone());
+                        fields.push((fname.clone(), fty.clone(), idx));
+                        field_defaults_ast
+                            .push(sup_info.field_defaults_ast.get(idx).cloned().flatten());
+                        field_defaults_hir
+                            .push(sup_info.field_defaults_hir.get(idx).cloned().flatten());
+                        let decl_cls = sup_info
+                            .field_declaring_class
+                            .get(fname)
+                            .cloned()
+                            .unwrap_or_else(|| sup_name.clone());
+                        field_declaring_class.insert(fname.clone(), decl_cls);
+                    }
+                    private_fields.extend(sup_info.private_fields);
+                    const_fields.extend(sup_info.const_fields);
+                    weak_fields.extend(sup_info.weak_fields);
+                }
+            }
+        }
+
+        let mut field_idx = fields.len();
 
         for member in &c.members {
             if let ast::ClassMember::Field(f) = member {
@@ -2338,6 +2540,18 @@ impl HirLowering {
                     &known_fields,
                     top_level_env,
                 );
+                if let Some(prev_decl_cls) = field_declaring_class.get(&f.name.node) {
+                    if prev_decl_cls != &c.name.node {
+                        self.diagnostics.error(
+                            f.name.span,
+                            format!(
+                                "field '{}' in class '{}' shadows inherited field from class '{}'",
+                                f.name.node, c.name.node, prev_decl_cls
+                            ),
+                        );
+                        continue;
+                    }
+                }
                 known_fields.insert(f.name.node.clone(), ty.clone());
                 let is_private =
                     !is_structure && f.annotations.iter().any(|a| a.name.node == "private");
@@ -2352,33 +2566,57 @@ impl HirLowering {
                 }
                 fields.push((f.name.node.clone(), ty, field_idx));
                 field_defaults_ast.push(f.default.clone());
+                field_defaults_hir.push(None);
+                field_declaring_class.insert(f.name.node.clone(), c.name.node.clone());
                 field_idx += 1;
             }
         }
 
-        // Publish fields first so method return-type inference can resolve `self.<field>`.
+        // Seed methods from immediate superclass before publishing fields so Pass 1
+        // return-type inference inside `Sub` can also resolve inherited `self.m()` / `super.m()`.
+        let mut methods = HashMap::new();
+        let mut method_targets = HashMap::new();
+        let mut method_declaring_class = HashMap::new();
+        let mut private_methods = Vec::new();
+        if !is_structure {
+            if let Some(ref sup_name) = super_class {
+                if let Some(sup_info) = self.classes.get(sup_name).cloned() {
+                    methods = sup_info.methods;
+                    method_targets = sup_info.method_targets;
+                    method_declaring_class = sup_info.method_declaring_class;
+                    private_methods = sup_info.private_methods;
+                }
+            }
+        }
+
+        // Publish fields & inherited methods first so method return-type inference can resolve `self.<member>`.
         self.classes.insert(
             c.name.node.clone(),
             ClassInfo {
                 class_id,
                 is_structure,
+                super_class: super_class.clone(),
                 fields: fields.clone(),
                 field_defaults_ast: field_defaults_ast.clone(),
-                field_defaults_hir: Vec::new(),
-                methods: HashMap::new(),
+                field_defaults_hir: field_defaults_hir.clone(),
+                field_declaring_class: field_declaring_class.clone(),
+                methods: methods.clone(),
+                method_targets: method_targets.clone(),
+                method_declaring_class: method_declaring_class.clone(),
+                own_method_names: Vec::new(),
                 static_methods: HashMap::new(),
                 has_init: has_init_decl,
                 private_fields: private_fields.clone(),
-                private_methods: Vec::new(),
+                private_methods: private_methods.clone(),
                 const_fields: const_fields.clone(),
                 weak_fields: weak_fields.clone(),
+                vtable_slots: Vec::new(),
             },
         );
 
-        let mut methods = HashMap::new();
         let mut static_methods = HashMap::new();
+        let mut own_method_names = Vec::new();
         let mut has_init = false;
-        let mut private_methods = Vec::new();
 
         for member in &c.members {
             if let ast::ClassMember::Method(m) = member {
@@ -2388,8 +2626,11 @@ impl HirLowering {
                 if m.name.node == "_init" {
                     has_init = true;
                 }
-                if is_private {
+                if is_private && !private_methods.contains(&m.name.node) {
                     private_methods.push(m.name.node.clone());
+                } else if !is_private && !is_static && m.name.node != "_init" {
+                    // Non-private override widens or keeps non-private visibility.
+                    private_methods.retain(|pm| pm != &m.name.node);
                 }
 
                 let is_variadic = m.params.iter().any(|p| p.is_variadic);
@@ -2441,6 +2682,14 @@ impl HirLowering {
                     static_methods.insert(m.name.node.clone(), ret_ty.clone());
                 } else {
                     methods.insert(m.name.node.clone(), ret_ty.clone());
+                    method_targets.insert(m.name.node.clone(), mangled.clone());
+                    method_declaring_class.insert(m.name.node.clone(), c.name.node.clone());
+                    if m.name.node != "_init"
+                        && !is_private
+                        && !own_method_names.contains(&m.name.node)
+                    {
+                        own_method_names.push(m.name.node.clone());
+                    }
                 }
                 self.functions.insert(
                     mangled,
@@ -2460,16 +2709,22 @@ impl HirLowering {
             ClassInfo {
                 class_id,
                 is_structure,
+                super_class,
                 fields,
                 field_defaults_ast,
-                field_defaults_hir: Vec::new(),
+                field_defaults_hir,
+                field_declaring_class,
                 methods,
+                method_targets,
+                method_declaring_class,
+                own_method_names,
                 static_methods,
                 has_init,
                 private_fields,
                 private_methods,
                 const_fields,
                 weak_fields,
+                vtable_slots: Vec::new(),
             },
         );
 
@@ -2495,10 +2750,333 @@ impl HirLowering {
         let synthetic = ast::ClassDecl {
             annotations: s.annotations.clone(),
             name: s.name.clone(),
+            super_class: None,
             members,
             span: s.span,
         };
         self.register_class(&synthetic, true, top_level_env);
+    }
+
+    fn finalize_class_inheritance_and_vtables(&mut self, topo_classes: &[&ast::ClassDecl]) {
+        // 1. Propagate any refined Pass 1c return types down inherited non-overridden methods.
+        for c in topo_classes {
+            let Some(sup_name) = self
+                .classes
+                .get(&c.name.node)
+                .and_then(|ci| ci.super_class.clone())
+            else {
+                continue;
+            };
+            let Some(sup_info) = self.classes.get(&sup_name).cloned() else {
+                continue;
+            };
+            if let Some(sub_info) = self.classes.get_mut(&c.name.node) {
+                for (mname, mret) in &sup_info.methods {
+                    if !sub_info.own_method_names.contains(mname) && mname != "_init" {
+                        sub_info.methods.insert(mname.clone(), mret.clone());
+                    }
+                }
+            }
+        }
+
+        // 2. Enforce all `override` rules and invariant signatures (ADR 0015 §1.2).
+        for c in topo_classes {
+            let sup_opt = self
+                .classes
+                .get(&c.name.node)
+                .and_then(|ci| ci.super_class.clone());
+            let sup_info_opt = sup_opt
+                .as_ref()
+                .and_then(|s| self.classes.get(s).cloned());
+
+            for member in &c.members {
+                let ast::ClassMember::Method(m) = member else {
+                    continue;
+                };
+                let is_static = m.annotations.iter().any(|a| a.name.node == "static");
+                let is_private = m.annotations.iter().any(|a| a.name.node == "private");
+
+                if m.name.node == "_init" {
+                    if m.is_override {
+                        self.diagnostics.error(
+                            m.name.span,
+                            format!(
+                                "constructor '_init' of class '{}' cannot be marked 'override'",
+                                c.name.node
+                            ),
+                        );
+                    }
+                    continue;
+                }
+                if is_static {
+                    if m.is_override {
+                        self.diagnostics.error(
+                            m.name.span,
+                            format!(
+                                "static method '{}.{}' cannot be marked 'override'",
+                                c.name.node, m.name.node
+                            ),
+                        );
+                    }
+                    continue;
+                }
+
+                let ancestor_target = sup_info_opt.as_ref().and_then(|si| {
+                    si.method_targets
+                        .get(&m.name.node)
+                        .map(|t| (t.clone(), si.private_methods.contains(&m.name.node)))
+                });
+                let ancestor_decl_cls = sup_info_opt.as_ref().and_then(|si| {
+                    si.method_declaring_class.get(&m.name.node).cloned()
+                });
+
+                match (m.is_override, ancestor_target) {
+                    (false, Some((_, anc_is_private))) => {
+                        if !anc_is_private {
+                            let anc_name = ancestor_decl_cls
+                                .as_deref()
+                                .or(sup_opt.as_deref())
+                                .unwrap_or("base");
+                            self.diagnostics.error(
+                                m.name.span,
+                                format!(
+                                    "method '{}' in class '{}' overrides inherited method from '{}'; add explicit 'override' modifier",
+                                    m.name.node, c.name.node, anc_name
+                                ),
+                            );
+                        }
+                    }
+                    (true, None) => {
+                        self.diagnostics.error(
+                            m.name.span,
+                            format!(
+                                "method '{}' in class '{}' is marked 'override' but does not override any ancestor method",
+                                m.name.node, c.name.node
+                            ),
+                        );
+                    }
+                    (true, Some((anc_mangled, anc_is_private))) => {
+                        let anc_name = ancestor_decl_cls
+                            .as_deref()
+                            .or(sup_opt.as_deref())
+                            .unwrap_or("base");
+                        if anc_is_private {
+                            self.diagnostics.error(
+                                m.name.span,
+                                format!(
+                                    "cannot override private method '{}' from class '{}'",
+                                    m.name.node, anc_name
+                                ),
+                            );
+                            continue;
+                        }
+                        if is_private {
+                            self.diagnostics.error(
+                                m.name.span,
+                                format!(
+                                    "override method '{}' in class '{}' cannot reduce visibility of non-private method from '{}'",
+                                    m.name.node, c.name.node, anc_name
+                                ),
+                            );
+                        }
+                        let sub_mangled = format!("{}_{}", c.name.node, m.name.node);
+                        if let (Some(sub_sig), Some(base_sig)) = (
+                            self.functions.get(&sub_mangled).cloned(),
+                            self.functions.get(&anc_mangled).cloned(),
+                        ) {
+                            let sub_params = if sub_sig.params.is_empty() {
+                                &[][..]
+                            } else {
+                                &sub_sig.params[1..]
+                            };
+                            let base_params = if base_sig.params.is_empty() {
+                                &[][..]
+                            } else {
+                                &base_sig.params[1..]
+                            };
+                            if sub_sig.is_async != base_sig.is_async
+                                || sub_params != base_params
+                                || sub_sig.return_ty != base_sig.return_ty
+                                || sub_sig.min_arity != base_sig.min_arity
+                                || sub_sig.is_variadic != base_sig.is_variadic
+                            {
+                                let fmt_sig = |is_async: bool, ps: &[TyKind], ret: &TyKind| {
+                                    let pstr: Vec<String> =
+                                        ps.iter().map(|t| t.to_string()).collect();
+                                    let prefix = if is_async { "async fn" } else { "fn" };
+                                    format!("{}({}) -> {}", prefix, pstr.join(", "), ret)
+                                };
+                                self.diagnostics.error(
+                                    m.name.span,
+                                    format!(
+                                        "override signature mismatch for '{}.{}': expected '{}', found '{}'",
+                                        c.name.node,
+                                        m.name.node,
+                                        fmt_sig(base_sig.is_async, base_params, &base_sig.return_ty),
+                                        fmt_sig(sub_sig.is_async, sub_params, &sub_sig.return_ty),
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    (false, None) => {}
+                }
+            }
+        }
+
+        // 3. Identify all classes participating in an inheritance hierarchy (have a superclass
+        // or at least one subclass), then compute deterministic root-to-leaf `vtable_slots`.
+        let mut has_subclass: HashSet<String> = HashSet::new();
+        for info in self.classes.values() {
+            if !info.is_structure {
+                let mut cur = info.super_class.as_deref();
+                let mut seen = HashSet::new();
+                while let Some(anc) = cur {
+                    if !seen.insert(anc.to_string()) {
+                        break;
+                    }
+                    has_subclass.insert(anc.to_string());
+                    cur = self
+                        .classes
+                        .get(anc)
+                        .and_then(|ci| ci.super_class.as_deref());
+                }
+            }
+        }
+
+        // Build topological order over ALL non-struct classes in `self.classes` (including imported
+        // bases that might now have subclasses in this module).
+        let mut all_cls_names: Vec<String> = self
+            .classes
+            .iter()
+            .filter(|(_, ci)| !ci.is_structure)
+            .map(|(n, _)| n.clone())
+            .collect();
+        all_cls_names.sort();
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut topo_all: Vec<String> = Vec::with_capacity(all_cls_names.len());
+        fn visit_all(
+            name: &str,
+            classes: &HashMap<String, ClassInfo>,
+            visited: &mut HashSet<String>,
+            out: &mut Vec<String>,
+        ) {
+            if !visited.insert(name.to_string()) {
+                return;
+            }
+            if let Some(sup) = classes
+                .get(name)
+                .and_then(|ci| ci.super_class.as_deref())
+            {
+                if classes.contains_key(sup) {
+                    visit_all(sup, classes, visited, out);
+                }
+            }
+            out.push(name.to_string());
+        }
+        for name in &all_cls_names {
+            visit_all(name, &self.classes, &mut visited, &mut topo_all);
+        }
+
+        let mut newly_virtualized_roots: HashMap<String, Vec<HirVtableSlot>> = HashMap::new();
+        for cls_name in topo_all {
+            let Some(info) = self.classes.get(&cls_name).cloned() else {
+                continue;
+            };
+            let in_hierarchy = info.super_class.is_some() || has_subclass.contains(&cls_name);
+            if !in_hierarchy {
+                continue;
+            }
+            let was_imported_root_without_vtable = info.super_class.is_none()
+                && info.vtable_slots.is_empty()
+                && self.imported_classes.iter().any(|c| c.name == cls_name);
+            // Preserve pre-computed vtable slots for already-finalized imported classes
+            // (which already carry exact inherited prefix slots and `declaring_class`es).
+            let vtable = if !info.vtable_slots.is_empty() {
+                info.vtable_slots.clone()
+            } else {
+                let mut vt: Vec<HirVtableSlot> = match &info.super_class {
+                    Some(sup_name) => self
+                        .classes
+                        .get(sup_name)
+                        .map(|si| si.vtable_slots.clone())
+                        .or_else(|| {
+                            self.imported_classes
+                                .iter()
+                                .find(|c| c.name == *sup_name)
+                                .map(|c| c.vtable_slots.clone())
+                        })
+                        .unwrap_or_default(),
+                    None => Vec::new(),
+                };
+                for mname in &info.own_method_names {
+                    // `@private` methods are strictly non-virtual and never enter `vtable_slots`.
+                    if info.private_methods.contains(mname) {
+                        continue;
+                    }
+                    let target_func = format!("{}_{}", cls_name, mname);
+                    if let Some(existing) = vt.iter_mut().find(|s| s.method_name == *mname) {
+                        existing.target_func = target_func;
+                    } else {
+                        let slot_idx = vt.len();
+                        vt.push(HirVtableSlot {
+                            slot_idx,
+                            method_name: mname.clone(),
+                            target_func,
+                            declaring_class: cls_name.clone(),
+                        });
+                    }
+                }
+                vt
+            };
+            if was_imported_root_without_vtable && !vtable.is_empty() {
+                newly_virtualized_roots.insert(cls_name.clone(), vtable.clone());
+            }
+            if let Some(ci) = self.classes.get_mut(&cls_name) {
+                ci.vtable_slots = vtable.clone();
+            }
+            // Keep imported HirClass metadata synchronized when an imported class gains subclasses.
+            for imp_cls in &mut self.imported_classes {
+                if imp_cls.name == cls_name {
+                    imp_cls.vtable_slots = vtable.clone();
+                }
+            }
+        }
+
+        // 4. When an imported root class had no subclasses in its defining module, its
+        // imported template methods and helper functions lowered `self.m()` / `r.m()` as
+        // direct `HirExpr::MethodCall`. Upgrade those calls to `HirExpr::VirtualMethodCall`
+        // now that the root class has subclasses in this module. (Safe because root classes
+        // have `super_class == None` and thus never contain `super.m()` calls, and `@private`
+        // methods are absent from `vtable_slots`.)
+        if !newly_virtualized_roots.is_empty() {
+            for func in &mut self.imported_functions {
+                upgrade_imported_virtual_calls_in_stmts(&mut func.body, &newly_virtualized_roots);
+            }
+            upgrade_imported_virtual_calls_in_stmts(
+                &mut self.imported_init,
+                &newly_virtualized_roots,
+            );
+            for imp_cls in &mut self.imported_classes {
+                for m in &mut imp_cls.methods {
+                    upgrade_imported_virtual_calls_in_stmts(&mut m.body, &newly_virtualized_roots);
+                }
+                for m in &mut imp_cls.static_methods {
+                    upgrade_imported_virtual_calls_in_stmts(&mut m.body, &newly_virtualized_roots);
+                }
+                if let Some(ref mut init) = imp_cls.init_method {
+                    upgrade_imported_virtual_calls_in_stmts(
+                        &mut init.body,
+                        &newly_virtualized_roots,
+                    );
+                }
+                for f in &mut imp_cls.fields {
+                    if let Some(ref mut def) = f.default {
+                        upgrade_imported_virtual_calls_in_expr(def, &newly_virtualized_roots);
+                    }
+                }
+            }
+        }
     }
 
     fn validate_recursive_value_structs(&mut self, program: &ast::Program) {
@@ -2702,11 +3280,39 @@ impl HirLowering {
         let mut static_methods = Vec::new();
         let mut init_method = None;
 
+        // Prepend flattened inherited prefix fields 0..K from superclass (already lowered in
+        // topological order or imported).
+        let mut inherited_names: HashSet<String> = HashSet::new();
+        if !is_structure {
+            if let Some(ref sup_name) = info.super_class {
+                if let Some(sup_info) = self.classes.get(sup_name).cloned() {
+                    for (idx, (fname, fty, _)) in sup_info.fields.iter().enumerate() {
+                        let def_hir = sup_info.field_defaults_hir.get(idx).cloned().flatten();
+                        field_defaults_hir.push(def_hir.clone());
+                        fields.push(HirField {
+                            name: fname.clone(),
+                            ty: fty.clone(),
+                            index: idx,
+                            default: def_hir,
+                            is_private: sup_info.private_fields.contains(fname),
+                            is_const: sup_info.const_fields.contains(fname),
+                            is_weak: sup_info.weak_fields.contains(fname),
+                        });
+                        inherited_names.insert(fname.clone());
+                    }
+                }
+            }
+        }
+
         let prev_class = self.current_class.replace(c.name.node.clone());
 
         for member in &c.members {
             match member {
                 ast::ClassMember::Field(f) => {
+                    // Skip shadowed fields that already emitted a diagnostic in Pass 1b.
+                    if inherited_names.contains(&f.name.node) {
+                        continue;
+                    }
                     let idx = fields.len();
                     let ty = info
                         .fields
@@ -2801,11 +3407,13 @@ impl HirLowering {
             name: c.name.node.clone(),
             class_id: info.class_id,
             is_structure,
+            super_class: info.super_class,
             fields,
             methods,
             static_methods,
             init_method,
             private_methods: info.private_methods,
+            vtable_slots: info.vtable_slots,
         }
     }
 
@@ -2822,6 +3430,7 @@ impl HirLowering {
         let synthetic = ast::ClassDecl {
             annotations: s.annotations.clone(),
             name: s.name.clone(),
+            super_class: None,
             members,
             span: s.span,
         };
@@ -2859,7 +3468,20 @@ impl HirLowering {
                 ty: self_ty,
             });
         }
+        let is_derived = self
+            .classes
+            .get(class_name)
+            .is_some_and(|ci| ci.super_class.is_some());
         for p in &m.params {
+            if is_derived && p.name.node == "super" {
+                self.diagnostics.error(
+                    p.name.span,
+                    format!(
+                        "cannot name parameter 'super' inside derived class '{}'",
+                        class_name
+                    ),
+                );
+            }
             let ty = self.resolve_type(&p.type_ann);
             self.define_var(&p.name.node, ty.clone());
             self.mark_var_mutably_captured(&p.name.node, p.name.span);
@@ -3225,6 +3847,24 @@ impl HirLowering {
         let is_const = v.prefix == ast::VarPrefix::Const;
         let is_weak = v.is_weak;
         let mut had_decl_err = false;
+
+        if v.name.node == "super" {
+            if let Some(ref cls_name) = self.current_class {
+                if self
+                    .classes
+                    .get(cls_name)
+                    .is_some_and(|ci| ci.super_class.is_some())
+                {
+                    self.diagnostics.error(
+                        v.name.span,
+                        format!(
+                            "cannot declare variable named 'super' inside derived class '{}'",
+                            cls_name
+                        ),
+                    );
+                }
+            }
+        }
 
         if is_const && v.init.is_none() {
             self.diagnostics.error(
@@ -4701,7 +5341,7 @@ impl HirLowering {
             }
             acc = match acc {
                 None => Some(ty),
-                Some(prev) => match Self::try_unify_two_return_types(&prev, &ty) {
+                Some(prev) => match self.try_unify_two_return_types(&prev, &ty) {
                     Some(unified) => Some(unified),
                     None => {
                         self.diagnostics.error(
@@ -5537,6 +6177,13 @@ impl HirLowering {
                 if let Some(info) = self.lookup_visible_module_const(name).cloned() {
                     return self.materialize_module_const_read(name, &info);
                 }
+                if name == "super" {
+                    self.diagnostics.error(
+                        expr.span,
+                        "'super' can only be used as the target of a method call ('super.method(...)' or 'super._init(...)')".to_string(),
+                    );
+                    return Self::poison_expr();
+                }
                 self.emit_undefined_var_diagnostic(name, expr.span);
                 HirExpr::Var {
                     name: name.clone(),
@@ -5846,7 +6493,7 @@ impl HirLowering {
 
         let raw_elems: Vec<HirExpr> = elements.iter().map(|e| self.lower_expr(e)).collect();
         let elem_tys: Vec<TyKind> = raw_elems.iter().map(|e| e.ty()).collect();
-        let unified = Self::unify_list_element_types(&elem_tys);
+        let unified = self.unify_list_element_types(&elem_tys);
 
         let elems = if unified != TyKind::Any {
             raw_elems
@@ -6082,6 +6729,14 @@ impl HirLowering {
                 ty: target_ty,
             };
         }
+        if let (TyKind::Class(ref src_cls), TyKind::Class(ref dst_cls)) = (&src_ty, &target_ty) {
+            if self.is_subtype_or_eq(src_cls, dst_cls) {
+                return HirExpr::BitCast {
+                    expr: Box::new(lowered),
+                    ty: target_ty,
+                };
+            }
+        }
         // Unparameterized `Extended.Function` (`TyKind::Closure`) calls erase their 1-word `i64`
         // return register to `TyKind::Int64`; permit explicit `(T)(cb(...))` casts back to pointer
         // or boxed value-struct types.
@@ -6186,7 +6841,12 @@ impl HirLowering {
                     }
                 }
             }
-            HirExpr::MethodCall { method_name, .. } | HirExpr::StaticCall { method_name, .. } => {
+            HirExpr::MethodCall { method_name, .. }
+            | HirExpr::StaticCall { method_name, .. }
+            | HirExpr::VirtualMethodCall {
+                static_target: method_name,
+                ..
+            } => {
                 if let Some(sig) = self.functions.get(method_name) {
                     if sig.is_async {
                         return sig.return_ty.clone();
@@ -7190,6 +7850,13 @@ impl HirLowering {
     ) -> HirExpr {
         let method = method_ident.node.as_str();
 
+        // Check for contextual `super.method(args)` / `super._init(args)` non-virtual base call
+        if let ast::ExprKind::Ident(name) = &object.node {
+            if name == "super" && !self.is_local_or_captured_var("super") {
+                return self.lower_super_method_call(method_ident, args, call_span);
+            }
+        }
+
         // Check for static method call: ClassName.method(args)
         if let ast::ExprKind::Ident(name) = &object.node {
             if !self.is_local_or_captured_var(name) {
@@ -7444,14 +8111,19 @@ impl HirLowering {
                     return Self::poison_expr();
                 }
 
+                let method_decl_cls = info
+                    .method_declaring_class
+                    .get(method)
+                    .map(|s| s.as_str())
+                    .unwrap_or(class_name.as_str());
                 if info.private_methods.contains(&method.to_string())
-                    && self.current_class.as_deref() != Some(class_name.as_str())
+                    && self.current_class.as_deref() != Some(method_decl_cls)
                 {
                     self.diagnostics.error(
                         call_span,
                         format!(
                             "cannot call private method '{}' of class '{}'",
-                            method, class_name
+                            method, method_decl_cls
                         ),
                     );
                 }
@@ -7464,7 +8136,11 @@ impl HirLowering {
                     );
                 }
 
-                let mangled = format!("{}_{}", class_name, method);
+                let mangled = info
+                    .method_targets
+                    .get(method)
+                    .cloned()
+                    .unwrap_or_else(|| format!("{}_{}", class_name, method));
                 if let Some(sig) = self.functions.get(&mangled).cloned() {
                     let method_params = if sig.params.is_empty() {
                         &[][..]
@@ -7488,6 +8164,24 @@ impl HirLowering {
                         sig.return_ty
                     };
                     self.invalidate_narrowed_for_call();
+                    if !info.is_structure
+                        && !info.private_methods.iter().any(|pm| pm == method)
+                    {
+                        if let Some(slot) = info
+                            .vtable_slots
+                            .iter()
+                            .find(|s| s.method_name == method)
+                        {
+                            return HirExpr::VirtualMethodCall {
+                                object: Box::new(obj),
+                                base_class: class_name,
+                                vtable_slot: slot.slot_idx,
+                                static_target: mangled,
+                                args: lowered_args,
+                                ty: call_ty,
+                            };
+                        }
+                    }
                     return HirExpr::MethodCall {
                         object: Box::new(obj),
                         method_name: mangled,
@@ -7517,6 +8211,198 @@ impl HirLowering {
         }
     }
 
+    fn lower_super_method_call(
+        &mut self,
+        method_ident: &ast::Spanned<String>,
+        args: &[ast::Argument],
+        call_span: Span,
+    ) -> HirExpr {
+        let method = method_ident.node.as_str();
+        let Some(cur_cls) = self.current_class.clone() else {
+            for a in args {
+                let _ = self.lower_expr(&a.value);
+            }
+            self.diagnostics.error(
+                call_span,
+                "cannot use 'super' outside an instance method or '_init' of a derived class"
+                    .to_string(),
+            );
+            return Self::poison_expr();
+        };
+        if !self.is_local_or_captured_var("self") {
+            for a in args {
+                let _ = self.lower_expr(&a.value);
+            }
+            self.diagnostics.error(
+                call_span,
+                format!(
+                    "cannot use 'super' inside static method of class '{}'",
+                    cur_cls
+                ),
+            );
+            return Self::poison_expr();
+        }
+        let base_opt = self
+            .classes
+            .get(&cur_cls)
+            .and_then(|ci| ci.super_class.clone());
+        let Some(base_name) = base_opt else {
+            for a in args {
+                let _ = self.lower_expr(&a.value);
+            }
+            self.diagnostics.error(
+                call_span,
+                format!("class '{}' has no base class for 'super'", cur_cls),
+            );
+            return Self::poison_expr();
+        };
+
+        let self_expr = if let Some((pos, ty)) = self.find_capture("self") {
+            HirExpr::CaptureGet { idx: pos, ty }
+        } else {
+            HirExpr::SelfExpr(Some(cur_cls.clone()))
+        };
+
+        if method == "_init" {
+            if self.in_init_of_class.as_deref() != Some(cur_cls.as_str()) {
+                for a in args {
+                    let _ = self.lower_expr(&a.value);
+                }
+                self.diagnostics.error(
+                    call_span,
+                    "'super._init(...)' can only be called inside '_init'".to_string(),
+                );
+                return Self::poison_expr();
+            }
+            // Find nearest ancestor defining `_init`.
+            let mut target_ancestor = None;
+            let mut walk = Some(base_name.clone());
+            let mut visited = HashSet::new();
+            while let Some(anc) = walk {
+                if !visited.insert(anc.clone()) {
+                    break;
+                }
+                if let Some(anc_info) = self.classes.get(&anc) {
+                    if anc_info.has_init {
+                        target_ancestor = Some(anc);
+                        break;
+                    }
+                    walk = anc_info.super_class.clone();
+                } else {
+                    break;
+                }
+            }
+            let Some(anc_name) = target_ancestor else {
+                for a in args {
+                    let _ = self.lower_expr(&a.value);
+                }
+                self.diagnostics.error(
+                    method_ident.span,
+                    format!("base class '{}' has no '_init' constructor", base_name),
+                );
+                return Self::poison_expr();
+            };
+            let mangled = format!("{}__init", anc_name);
+            if let Some(sig) = self.functions.get(&mangled).cloned() {
+                let init_params = if sig.params.is_empty() {
+                    &[][..]
+                } else {
+                    &sig.params[1..]
+                };
+                let init_min_arity = sig.min_arity.saturating_sub(1);
+                let label = format!("{}._init", anc_name);
+                let lowered_args = self.lower_and_check_args(
+                    &label,
+                    init_params,
+                    init_min_arity,
+                    sig.is_variadic,
+                    false,
+                    args,
+                    call_span,
+                );
+                self.invalidate_narrowed_for_call();
+                return HirExpr::MethodCall {
+                    object: Box::new(self_expr),
+                    method_name: mangled,
+                    args: lowered_args,
+                    ty: TyKind::Void,
+                };
+            }
+            return Self::poison_expr();
+        }
+
+        let Some(base_info) = self.classes.get(&base_name).cloned() else {
+            for a in args {
+                let _ = self.lower_expr(&a.value);
+            }
+            self.diagnostics.error(
+                call_span,
+                format!("unknown base class '{}' for 'super'", base_name),
+            );
+            return Self::poison_expr();
+        };
+        let Some(target_mangled) = base_info.method_targets.get(method).cloned() else {
+            for a in args {
+                let _ = self.lower_expr(&a.value);
+            }
+            self.diagnostics.error(
+                method_ident.span,
+                format!(
+                    "base class '{}' has no instance method '{}'",
+                    base_name, method
+                ),
+            );
+            return Self::poison_expr();
+        };
+        let decl_cls = base_info
+            .method_declaring_class
+            .get(method)
+            .map(|s| s.as_str())
+            .unwrap_or(base_name.as_str());
+        if base_info.private_methods.contains(&method.to_string())
+            && self.current_class.as_deref() != Some(decl_cls)
+        {
+            self.diagnostics.error(
+                call_span,
+                format!(
+                    "cannot call private method '{}' of class '{}' via 'super'",
+                    method, decl_cls
+                ),
+            );
+        }
+        if let Some(sig) = self.functions.get(&target_mangled).cloned() {
+            let method_params = if sig.params.is_empty() {
+                &[][..]
+            } else {
+                &sig.params[1..]
+            };
+            let method_min_arity = sig.min_arity.saturating_sub(1);
+            let label = format!("super.{}", method);
+            let lowered_args = self.lower_and_check_args(
+                &label,
+                method_params,
+                method_min_arity,
+                sig.is_variadic,
+                false,
+                args,
+                call_span,
+            );
+            let call_ty = if sig.is_async {
+                TyKind::Task
+            } else {
+                sig.return_ty
+            };
+            self.invalidate_narrowed_for_call();
+            return HirExpr::MethodCall {
+                object: Box::new(self_expr),
+                method_name: target_mangled,
+                args: lowered_args,
+                ty: call_ty,
+            };
+        }
+        Self::poison_expr()
+    }
+
     fn lower_member_access(
         &mut self,
         object: &ast::Expr,
@@ -7524,6 +8410,16 @@ impl HirLowering {
         expr_span: Span,
     ) -> HirExpr {
         if let ast::ExprKind::Ident(name) = &object.node {
+            if name == "super" && !self.is_local_or_captured_var("super") {
+                self.diagnostics.error(
+                    expr_span,
+                    format!(
+                        "cannot access field 'super.{}'; use 'self.{}' for inherited fields or 'super.method(...)' for base methods",
+                        field.node, field.node
+                    ),
+                );
+                return Self::poison_expr();
+            }
             if !self.is_local_or_captured_var(name) {
                 if let Some(enum_def) = self.enum_defs.get(name).cloned() {
                     if let Some(variant) = enum_def.variants.iter().find(|v| v.name == field.node) {
@@ -8226,14 +9122,19 @@ impl HirLowering {
             if let Some(info) = self.classes.get(&class_name).cloned() {
                 for (name, ty, idx) in &info.fields {
                     if name == &field.node {
+                        let decl_cls = info
+                            .field_declaring_class
+                            .get(name)
+                            .map(|s| s.as_str())
+                            .unwrap_or(class_name.as_str());
                         if info.private_fields.contains(name)
-                            && self.current_class.as_deref() != Some(class_name.as_str())
+                            && self.current_class.as_deref() != Some(decl_cls)
                         {
                             self.diagnostics.error(
                                 field.span,
                                 format!(
                                     "cannot access private field '{}' of class '{}'",
-                                    field.node, class_name
+                                    field.node, decl_cls
                                 ),
                             );
                             return None;
@@ -8271,14 +9172,19 @@ impl HirLowering {
         let mut emitted_const_field_err = false;
         if let Some(cls_name) = Self::object_class_name(obj_expr) {
             if let Some(info) = self.classes.get(&cls_name) {
+                let decl_cls = info
+                    .field_declaring_class
+                    .get(&field.node)
+                    .map(|s| s.as_str())
+                    .unwrap_or(cls_name.as_str());
                 if info.const_fields.contains(&field.node)
-                    && self.in_init_of_class.as_deref() != Some(cls_name.as_str())
+                    && self.in_init_of_class.as_deref() != Some(decl_cls)
                 {
                     self.diagnostics.error(
                         assign_span,
                         format!(
                             "cannot assign to const field '{}' of '{}'",
-                            field.node, cls_name
+                            field.node, decl_cls
                         ),
                     );
                     emitted_const_field_err = true;
@@ -8870,6 +9776,12 @@ impl HirLowering {
                         .iter()
                         .any(|a| self.hir_expr_mutates_self(a, owner_struct))
             }
+            HirExpr::VirtualMethodCall { object, args, .. } => {
+                self.hir_expr_mutates_self(object, owner_struct)
+                    || args
+                        .iter()
+                        .any(|a| self.hir_expr_mutates_self(a, owner_struct))
+            }
             HirExpr::IntLit(_)
             | HirExpr::FloatLit(_)
             | HirExpr::BoolLit(_)
@@ -8965,6 +9877,74 @@ impl HirLowering {
     // Assignability, coercions, and binary operator type checking
     // -----------------------------------------------------------------------
 
+    fn class_super_name(&self, name: &str) -> Option<&str> {
+        if let Some(ci) = self.classes.get(name) {
+            return ci.super_class.as_deref();
+        }
+        self.imported_classes
+            .iter()
+            .find(|c| c.name == name)
+            .and_then(|c| c.super_class.as_deref())
+    }
+
+    fn is_subtype_or_eq(&self, sub: &str, sup: &str) -> bool {
+        if sub == sup {
+            return true;
+        }
+        if self.classes.get(sub).is_some_and(|ci| ci.is_structure)
+            || self.classes.get(sup).is_some_and(|ci| ci.is_structure)
+        {
+            return false;
+        }
+        let mut cur = sub;
+        let mut visited: HashSet<&str> = HashSet::new();
+        while let Some(next) = self.class_super_name(cur) {
+            if next == sup {
+                return true;
+            }
+            if !visited.insert(next) {
+                break;
+            }
+            cur = next;
+        }
+        false
+    }
+
+    fn common_superclass(&self, a: &str, b: &str) -> Option<String> {
+        if a == b {
+            return Some(a.to_string());
+        }
+        if self.classes.get(a).is_some_and(|ci| ci.is_structure)
+            || self.classes.get(b).is_some_and(|ci| ci.is_structure)
+        {
+            return None;
+        }
+        let mut ancestors_a: HashSet<&str> = HashSet::new();
+        let mut cur = a;
+        ancestors_a.insert(cur);
+        while let Some(next) = self.class_super_name(cur) {
+            if !ancestors_a.insert(next) {
+                break;
+            }
+            cur = next;
+        }
+        let mut cur_b = b;
+        let mut seen_b: HashSet<&str> = HashSet::new();
+        loop {
+            if ancestors_a.contains(cur_b) {
+                return Some(cur_b.to_string());
+            }
+            if !seen_b.insert(cur_b) {
+                break;
+            }
+            let Some(next) = self.class_super_name(cur_b) else {
+                break;
+            };
+            cur_b = next;
+        }
+        None
+    }
+
     fn is_assignable_to(&self, src: &TyKind, dst: &TyKind) -> bool {
         if src == dst {
             return true;
@@ -8984,6 +9964,10 @@ impl HirLowering {
                         (s_inner.as_ref(), d_inner.as_ref()),
                         (TyKind::List(a), TyKind::List(b)) if **a == TyKind::Any || **b == TyKind::Any
                     )
+                    || matches!(
+                        (s_inner.as_ref(), d_inner.as_ref()),
+                        (TyKind::Class(s), TyKind::Class(d)) if self.is_subtype_or_eq(s, d)
+                    )
                     || ((s_inner.is_class() || s_inner.is_enum()) && **d_inner == TyKind::Object)
                     || matches!(
                         (s_inner.as_ref(), d_inner.as_ref()),
@@ -8993,12 +9977,14 @@ impl HirLowering {
             (non_null_src, TyKind::Nullable(d_inner)) => {
                 self.is_assignable_to(non_null_src, d_inner)
             }
+            // `list[T]` is strictly INVARIANT (no `list[Sub] -> list[Base]` covariance).
             (TyKind::List(s_elem), TyKind::List(d_elem)) => {
                 **s_elem == TyKind::Any || **d_elem == TyKind::Any || s_elem == d_elem
             }
             (TyKind::Func { .. }, TyKind::Closure) | (TyKind::Closure, TyKind::Func { .. }) => {
                 true
             }
+            (TyKind::Class(s), TyKind::Class(d)) => self.is_subtype_or_eq(s, d),
             (TyKind::Class(_) | TyKind::Enum(_), TyKind::Object) => true,
             _ => false,
         }
@@ -9273,6 +10259,11 @@ impl HirLowering {
                 self.are_equality_comparable(inner, other)
             }
             (TyKind::List(a), TyKind::List(b)) => **a == TyKind::Any || **b == TyKind::Any || a == b,
+            (TyKind::Class(a), TyKind::Class(b))
+                if !self.is_value_struct_ty(lty) && !self.is_value_struct_ty(rty) =>
+            {
+                self.is_subtype_or_eq(a, b) || self.is_subtype_or_eq(b, a)
+            }
             (TyKind::Class(_) | TyKind::Enum(_), TyKind::Object)
             | (TyKind::Object, TyKind::Class(_) | TyKind::Enum(_)) => true,
             _ => false,
@@ -9299,7 +10290,7 @@ impl HirLowering {
     // Type unification & return-type inference (Pass 1 & Pass 2)
     // -----------------------------------------------------------------------
 
-    fn unify_list_element_types(tys: &[TyKind]) -> TyKind {
+    fn unify_list_element_types(&self, tys: &[TyKind]) -> TyKind {
         let mut saw_none = false;
         let mut acc: Option<TyKind> = None;
 
@@ -9316,6 +10307,15 @@ impl HirLowering {
                 Some(prev) if prev == *ty => prev,
                 Some(TyKind::Int64) if *ty == TyKind::Float64 => TyKind::Float64,
                 Some(TyKind::Float64) if *ty == TyKind::Int64 => TyKind::Float64,
+                Some(TyKind::Class(ref a)) if matches!(ty, TyKind::Class(_)) => {
+                    let TyKind::Class(ref b) = ty else {
+                        unreachable!()
+                    };
+                    match self.common_superclass(a, b) {
+                        Some(lca) => TyKind::Class(lca),
+                        None => return TyKind::Any,
+                    }
+                }
                 Some(TyKind::Nullable(ref inner))
                     if **inner == *ty || (**inner == TyKind::Float64 && *ty == TyKind::Int64) =>
                 {
@@ -9362,7 +10362,7 @@ impl HirLowering {
         }
     }
 
-    fn try_unify_two_return_types(a: &TyKind, b: &TyKind) -> Option<TyKind> {
+    fn try_unify_two_return_types(&self, a: &TyKind, b: &TyKind) -> Option<TyKind> {
         if a == b {
             return Some(a.clone());
         }
@@ -9376,11 +10376,14 @@ impl HirLowering {
             (TyKind::Int64, TyKind::Float64) | (TyKind::Float64, TyKind::Int64) => {
                 Some(TyKind::Float64)
             }
+            (TyKind::Class(ca), TyKind::Class(cb)) => {
+                self.common_superclass(ca, cb).map(TyKind::Class)
+            }
             (TyKind::None, other) | (other, TyKind::None) if *other != TyKind::Void => {
                 Some(TyKind::nullable(other.clone()))
             }
             (TyKind::Nullable(inner), other) | (other, TyKind::Nullable(inner)) => {
-                let unified_inner = Self::try_unify_two_return_types(inner, other)?;
+                let unified_inner = self.try_unify_two_return_types(inner, other)?;
                 Some(TyKind::nullable(unified_inner))
             }
             (TyKind::List(la), TyKind::List(lb)) => {
@@ -9398,7 +10401,7 @@ impl HirLowering {
         }
     }
 
-    fn unify_return_types(tys: &[TyKind]) -> Option<TyKind> {
+    fn unify_return_types(&self, tys: &[TyKind]) -> Option<TyKind> {
         let mut saw_none = false;
         let mut acc: Option<TyKind> = None;
         for ty in tys {
@@ -9411,7 +10414,7 @@ impl HirLowering {
             }
             acc = Some(match acc {
                 None => ty.clone(),
-                Some(prev) => Self::try_unify_two_return_types(&prev, ty).unwrap_or(prev),
+                Some(prev) => self.try_unify_two_return_types(&prev, ty).unwrap_or(prev),
             });
         }
         match acc {
@@ -9843,7 +10846,7 @@ impl HirLowering {
             }
             acc = match acc {
                 None => Some(ty.clone()),
-                Some(prev) => match Self::try_unify_two_return_types(&prev, ty) {
+                Some(prev) => match self.try_unify_two_return_types(&prev, ty) {
                     Some(unified) => Some(unified),
                     None => {
                         let span = value_spans
@@ -10098,10 +11101,10 @@ impl HirLowering {
         }
     }
 
-    pub(super) fn infer_hir_body_return_ty(stmts: &[HirStmt]) -> TyKind {
+    pub(super) fn infer_hir_body_return_ty(&self, stmts: &[HirStmt]) -> TyKind {
         let mut tys = Vec::new();
         Self::collect_hir_return_types(stmts, &mut tys);
-        Self::unify_return_types(&tys).unwrap_or(TyKind::Void)
+        self.unify_return_types(&tys).unwrap_or(TyKind::Void)
     }
 
     // -----------------------------------------------------------------------
@@ -10212,7 +11215,7 @@ impl HirLowering {
         let mut out = Vec::new();
         let mut weak_vars = HashSet::new();
         self.collect_block_return_tys_pass1(block, env, &mut weak_vars, owner_class, &mut out);
-        Self::unify_return_types(&out)
+        self.unify_return_types(&out)
     }
 
     fn collect_block_return_tys_pass1(
@@ -10472,7 +11475,7 @@ impl HirLowering {
                                 .unwrap_or(TyKind::Any),
                         );
                     }
-                    Some(TyKind::list_of(Self::unify_list_element_types(&elem_tys)))
+                    Some(TyKind::list_of(self.unify_list_element_types(&elem_tys)))
                 }
             }
             ast::ExprKind::ListFill { value, .. } => {
@@ -10687,6 +11690,27 @@ impl HirLowering {
                 }
                 ast::ExprKind::MemberAccess { object, field } => {
                     if let ast::ExprKind::Ident(name) = &object.node {
+                        if name == "super"
+                            && !env.contains_key("super")
+                            && !self.is_local_or_captured_var("super")
+                        {
+                            if let Some(cls_name) = owner_class {
+                                if let Some(base_name) = self
+                                    .classes
+                                    .get(cls_name)
+                                    .and_then(|ci| ci.super_class.as_deref())
+                                {
+                                    if let Some(base_info) = self.classes.get(base_name) {
+                                        if let Some(ty) = base_info.methods.get(&field.node) {
+                                            if *ty != TyKind::Void {
+                                                return Some(ty.clone());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            return None;
+                        }
                         if !env.contains_key(name) && !self.is_local_or_captured_var(name) {
                             if let Some(info) = self.classes.get(name) {
                                 if let Some(ty) = info.static_methods.get(&field.node) {
@@ -10800,7 +11824,7 @@ impl HirLowering {
                         arm_tys.push(ty);
                     }
                 }
-                Self::unify_return_types(&arm_tys)
+                self.unify_return_types(&arm_tys)
             }
             ast::ExprKind::Await(inner) => {
                 if let ast::ExprKind::Call { callee, .. } = &inner.node {
@@ -10929,5 +11953,246 @@ impl HirLowering {
             Some(c) => c,
             None => '\0',
         }
+    }
+}
+
+fn upgrade_imported_virtual_calls_in_stmts(
+    stmts: &mut [HirStmt],
+    roots: &HashMap<String, Vec<HirVtableSlot>>,
+) {
+    for stmt in stmts {
+        match stmt {
+            HirStmt::Let { init, .. } | HirStmt::LetWeak { init, .. } => {
+                upgrade_imported_virtual_calls_in_expr(init, roots);
+            }
+            HirStmt::Assign { value, .. }
+            | HirStmt::CaptureSet { value, .. }
+            | HirStmt::ModuleConstInit { value, .. } => {
+                upgrade_imported_virtual_calls_in_expr(value, roots);
+            }
+            HirStmt::FieldAssign { object, value, .. } => {
+                upgrade_imported_virtual_calls_in_expr(object, roots);
+                upgrade_imported_virtual_calls_in_expr(value, roots);
+            }
+            HirStmt::IndexAssign {
+                object,
+                index,
+                value,
+                ..
+            } => {
+                upgrade_imported_virtual_calls_in_expr(object, roots);
+                upgrade_imported_virtual_calls_in_expr(index, roots);
+                upgrade_imported_virtual_calls_in_expr(value, roots);
+            }
+            HirStmt::If {
+                cond,
+                then_body,
+                elif_branches,
+                else_body,
+            } => {
+                upgrade_imported_virtual_calls_in_expr(cond, roots);
+                upgrade_imported_virtual_calls_in_stmts(then_body, roots);
+                for (ec, eb) in elif_branches {
+                    upgrade_imported_virtual_calls_in_expr(ec, roots);
+                    upgrade_imported_virtual_calls_in_stmts(eb, roots);
+                }
+                upgrade_imported_virtual_calls_in_stmts(else_body, roots);
+            }
+            HirStmt::Match {
+                scrutinee, arms, ..
+            } => {
+                upgrade_imported_virtual_calls_in_expr(scrutinee, roots);
+                for arm in arms {
+                    upgrade_imported_virtual_calls_in_stmts(&mut arm.body, roots);
+                }
+            }
+            HirStmt::While { cond, body } => {
+                upgrade_imported_virtual_calls_in_expr(cond, roots);
+                upgrade_imported_virtual_calls_in_stmts(body, roots);
+            }
+            HirStmt::For { iterable, body, .. } => {
+                upgrade_imported_virtual_calls_in_expr(iterable, roots);
+                upgrade_imported_virtual_calls_in_stmts(body, roots);
+            }
+            HirStmt::ForRange {
+                start,
+                stop,
+                step,
+                body,
+                ..
+            } => {
+                upgrade_imported_virtual_calls_in_expr(start, roots);
+                upgrade_imported_virtual_calls_in_expr(stop, roots);
+                upgrade_imported_virtual_calls_in_expr(step, roots);
+                upgrade_imported_virtual_calls_in_stmts(body, roots);
+            }
+            HirStmt::Return(Some(e))
+            | HirStmt::Expr(e)
+            | HirStmt::Raise { expr: e }
+            | HirStmt::Giveup { expr: e }
+            | HirStmt::Yield { expr: e, .. } => {
+                upgrade_imported_virtual_calls_in_expr(e, roots);
+            }
+            HirStmt::Print { args } => {
+                for a in args {
+                    upgrade_imported_virtual_calls_in_expr(a, roots);
+                }
+            }
+            HirStmt::Try {
+                body,
+                except_body,
+                finally_body,
+                ..
+            } => {
+                upgrade_imported_virtual_calls_in_stmts(body, roots);
+                upgrade_imported_virtual_calls_in_stmts(except_body, roots);
+                upgrade_imported_virtual_calls_in_stmts(finally_body, roots);
+            }
+            HirStmt::Return(None) | HirStmt::Break | HirStmt::Continue => {}
+        }
+    }
+}
+
+fn upgrade_imported_virtual_calls_in_expr(
+    expr: &mut HirExpr,
+    roots: &HashMap<String, Vec<HirVtableSlot>>,
+) {
+    match expr {
+        HirExpr::Binary { left, right, .. } => {
+            upgrade_imported_virtual_calls_in_expr(left, roots);
+            upgrade_imported_virtual_calls_in_expr(right, roots);
+        }
+        HirExpr::Unary { operand, .. } => {
+            upgrade_imported_virtual_calls_in_expr(operand, roots);
+        }
+        HirExpr::Call { args, .. }
+        | HirExpr::NewObject { args, .. }
+        | HirExpr::StaticCall { args, .. }
+        | HirExpr::RuntimeIntrinsic { args, .. } => {
+            for a in args {
+                upgrade_imported_virtual_calls_in_expr(a, roots);
+            }
+        }
+        HirExpr::PrintCall { arg, .. }
+        | HirExpr::StrCall { arg, .. }
+        | HirExpr::LenCall { arg, .. }
+        | HirExpr::StrFromBoolCall { arg }
+        | HirExpr::TypeOfCall { arg, .. }
+        | HirExpr::IntCastCall { arg, .. }
+        | HirExpr::FloatCastCall { arg, .. } => {
+            upgrade_imported_virtual_calls_in_expr(arg, roots);
+        }
+        HirExpr::FieldGet { object, .. } => {
+            upgrade_imported_virtual_calls_in_expr(object, roots);
+        }
+        HirExpr::MethodCall {
+            object,
+            method_name,
+            args,
+            ty,
+        } => {
+            upgrade_imported_virtual_calls_in_expr(object, roots);
+            for a in args.iter_mut() {
+                upgrade_imported_virtual_calls_in_expr(a, roots);
+            }
+            if let TyKind::Class(cls_name) = object.ty().non_null() {
+                if let Some(vtable) = roots.get(cls_name) {
+                    if let Some(slot) = vtable.iter().find(|s| s.target_func == *method_name) {
+                        let moved_obj = std::mem::replace(object.as_mut(), HirExpr::NoneLit);
+                        let moved_args = std::mem::take(args);
+                        let moved_target = std::mem::take(method_name);
+                        let moved_ty = ty.clone();
+                        *expr = HirExpr::VirtualMethodCall {
+                            object: Box::new(moved_obj),
+                            base_class: cls_name.clone(),
+                            vtable_slot: slot.slot_idx,
+                            static_target: moved_target,
+                            args: moved_args,
+                            ty: moved_ty,
+                        };
+                    }
+                }
+            }
+        }
+        HirExpr::VirtualMethodCall { object, args, .. } => {
+            upgrade_imported_virtual_calls_in_expr(object, roots);
+            for a in args {
+                upgrade_imported_virtual_calls_in_expr(a, roots);
+            }
+        }
+        HirExpr::ListLit { elements, .. }
+        | HirExpr::TupleLit { elements }
+        | HirExpr::VectorLit { elements } => {
+            for e in elements {
+                upgrade_imported_virtual_calls_in_expr(e, roots);
+            }
+        }
+        HirExpr::ListFill { value, count, .. } => {
+            upgrade_imported_virtual_calls_in_expr(value, roots);
+            upgrade_imported_virtual_calls_in_expr(count, roots);
+        }
+        HirExpr::DictLit { keys, values } => {
+            for k in keys {
+                upgrade_imported_virtual_calls_in_expr(k, roots);
+            }
+            for v in values {
+                upgrade_imported_virtual_calls_in_expr(v, roots);
+            }
+        }
+        HirExpr::IndexGet { object, index, .. } => {
+            upgrade_imported_virtual_calls_in_expr(object, roots);
+            upgrade_imported_virtual_calls_in_expr(index, roots);
+        }
+        HirExpr::SliceGet {
+            object, start, end, ..
+        } => {
+            upgrade_imported_virtual_calls_in_expr(object, roots);
+            upgrade_imported_virtual_calls_in_expr(start, roots);
+            upgrade_imported_virtual_calls_in_expr(end, roots);
+        }
+        HirExpr::ClosureCall { closure, args, .. } => {
+            upgrade_imported_virtual_calls_in_expr(closure, roots);
+            for a in args {
+                upgrade_imported_virtual_calls_in_expr(a, roots);
+            }
+        }
+        HirExpr::RangeCall { start, stop, step } => {
+            upgrade_imported_virtual_calls_in_expr(start, roots);
+            upgrade_imported_virtual_calls_in_expr(stop, roots);
+            upgrade_imported_virtual_calls_in_expr(step, roots);
+        }
+        HirExpr::BitCast { expr: inner, .. } => {
+            upgrade_imported_virtual_calls_in_expr(inner, roots);
+        }
+        HirExpr::AppendCall { list, item, .. } => {
+            upgrade_imported_virtual_calls_in_expr(list, roots);
+            upgrade_imported_virtual_calls_in_expr(item, roots);
+        }
+        HirExpr::Await { task, .. } | HirExpr::RunTask { task, .. } => {
+            upgrade_imported_virtual_calls_in_expr(task, roots);
+        }
+        HirExpr::EnumConstruct { args, .. } => {
+            for a in args {
+                upgrade_imported_virtual_calls_in_expr(a, roots);
+            }
+        }
+        HirExpr::MatchExpr {
+            scrutinee, arms, ..
+        } => {
+            upgrade_imported_virtual_calls_in_expr(scrutinee, roots);
+            for arm in arms {
+                upgrade_imported_virtual_calls_in_expr(&mut arm.body, roots);
+            }
+        }
+        HirExpr::IntLit(_)
+        | HirExpr::FloatLit(_)
+        | HirExpr::BoolLit(_)
+        | HirExpr::StringLit(_)
+        | HirExpr::NoneLit
+        | HirExpr::Var { .. }
+        | HirExpr::ClosureCreate { .. }
+        | HirExpr::CaptureGet { .. }
+        | HirExpr::SelfExpr(_)
+        | HirExpr::ModuleConstGet { .. } => {}
     }
 }

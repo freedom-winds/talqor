@@ -579,6 +579,7 @@ impl<'src, 'd> Parser<'src, 'd> {
         FunctionDecl {
             annotations,
             is_async,
+            is_override: false,
             name,
             params,
             return_type,
@@ -881,10 +882,35 @@ impl<'src, 'd> Parser<'src, 'd> {
                 }
             }
 
-            if self.at(TokenKind::KwLet)
-                || self.at(TokenKind::KwConst)
-                || self.at(TokenKind::KwWeak)
-                || self.at(TokenKind::Identifier)
+            let mut is_override = false;
+            let mut override_span: Option<Span> = None;
+            if self.at(TokenKind::Identifier)
+                && self.peek().text == "override"
+                && !self.had_newline_between(self.pos, self.pos + 1)
+                && matches!(
+                    self.peek_nth_kind(1),
+                    TokenKind::KwFn | TokenKind::KwDef | TokenKind::KwAsync
+                )
+            {
+                let ov_tok = self.advance();
+                if priv_start.is_none() {
+                    priv_start = Some(ov_tok.span.start);
+                }
+                is_override = true;
+                override_span = Some(ov_tok.span);
+                if body_kind != "class" {
+                    self.diag.error(
+                        ov_tok.span,
+                        "value 'struct' methods cannot be marked 'override'",
+                    );
+                }
+            }
+
+            if !is_override
+                && (self.at(TokenKind::KwLet)
+                    || self.at(TokenKind::KwConst)
+                    || self.at(TokenKind::KwWeak)
+                    || self.at(TokenKind::Identifier))
             {
                 let f_start = priv_start.unwrap_or_else(|| self.current_pos());
                 members.push(ParsedMember::Field(
@@ -892,20 +918,16 @@ impl<'src, 'd> Parser<'src, 'd> {
                 ));
             } else if self.at(TokenKind::KwFn) {
                 let m_start = priv_start.unwrap_or_else(|| self.current_pos());
-                members.push(ParsedMember::Method(self.parse_function_decl(
-                    member_anns,
-                    false,
-                    m_start,
-                )));
+                let mut method = self.parse_function_decl(member_anns, false, m_start);
+                method.is_override = is_override;
+                members.push(ParsedMember::Method(method));
             } else if self.at(TokenKind::KwDef) {
                 let m_start = priv_start.unwrap_or_else(|| self.current_pos());
                 self.advance(); // def
                 if self.at(TokenKind::KwFunc) {
-                    members.push(ParsedMember::Method(self.parse_function_decl(
-                        member_anns,
-                        false,
-                        m_start,
-                    )));
+                    let mut method = self.parse_function_decl(member_anns, false, m_start);
+                    method.is_override = is_override;
+                    members.push(ParsedMember::Method(method));
                 } else {
                     self.diag.error(
                         self.peek().span,
@@ -918,11 +940,9 @@ impl<'src, 'd> Parser<'src, 'd> {
                 self.advance(); // async
                 if self.eat(TokenKind::KwDef).is_some() {
                     if self.at(TokenKind::KwFunc) {
-                        members.push(ParsedMember::Method(self.parse_function_decl(
-                            member_anns,
-                            true,
-                            m_start,
-                        )));
+                        let mut method = self.parse_function_decl(member_anns, true, m_start);
+                        method.is_override = is_override;
+                        members.push(ParsedMember::Method(method));
                     } else {
                         self.diag.error(
                             self.peek().span,
@@ -931,11 +951,9 @@ impl<'src, 'd> Parser<'src, 'd> {
                         self.advance();
                     }
                 } else if self.at(TokenKind::KwFn) {
-                    members.push(ParsedMember::Method(self.parse_function_decl(
-                        member_anns,
-                        true,
-                        m_start,
-                    )));
+                    let mut method = self.parse_function_decl(member_anns, true, m_start);
+                    method.is_override = is_override;
+                    members.push(ParsedMember::Method(method));
                 } else {
                     self.diag.error(
                         self.peek().span,
@@ -947,6 +965,7 @@ impl<'src, 'd> Parser<'src, 'd> {
                     self.advance();
                 }
             } else {
+                let _ = override_span;
                 let tok = self.advance();
                 self.diag
                     .error(tok.span, format!("unexpected token in {} body", body_kind));
@@ -959,6 +978,27 @@ impl<'src, 'd> Parser<'src, 'd> {
         self.advance(); // class
         let name_tok = self.expect(TokenKind::Identifier);
         let name = Spanned::new(name_tok.text, name_tok.span);
+        let super_class = if self.eat(TokenKind::Colon).is_some() {
+            let base_tok = self.expect(TokenKind::Identifier);
+            let base = Spanned::new(base_tok.text, base_tok.span);
+            if self.at(TokenKind::Comma) {
+                let comma_span = self.peek().span;
+                self.diag.error(
+                    comma_span,
+                    "multiple inheritance is not supported; a class may inherit from at most one base class",
+                );
+                while self.eat(TokenKind::Comma).is_some() {
+                    if self.at(TokenKind::Identifier) {
+                        self.advance();
+                    } else {
+                        break;
+                    }
+                }
+            }
+            Some(base)
+        } else {
+            None
+        };
         self.expect(TokenKind::LBrace);
         let parsed = self.with_braces(|p| p.parse_type_body_members("class"));
         let members = parsed
@@ -973,6 +1013,7 @@ impl<'src, 'd> Parser<'src, 'd> {
         ClassDecl {
             annotations,
             name,
+            super_class,
             members,
             span,
         }
@@ -982,6 +1023,23 @@ impl<'src, 'd> Parser<'src, 'd> {
         self.advance(); // struct or structure
         let name_tok = self.expect(TokenKind::Identifier);
         let name = Spanned::new(name_tok.text, name_tok.span);
+        if let Some(colon_tok) = self.eat(TokenKind::Colon) {
+            let mut err_end = colon_tok.span.end;
+            if self.at(TokenKind::Identifier) {
+                err_end = self.advance().span.end;
+                while self.eat(TokenKind::Comma).is_some() {
+                    if self.at(TokenKind::Identifier) {
+                        err_end = self.advance().span.end;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            self.diag.error(
+                Span::new(colon_tok.span.start, err_end),
+                "value 'struct' types cannot inherit from another type (only reference 'class' supports single inheritance)",
+            );
+        }
         self.expect(TokenKind::LBrace);
         let parsed = self.with_braces(|p| p.parse_type_body_members("structure"));
         let members = parsed

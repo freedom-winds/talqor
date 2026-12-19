@@ -53,6 +53,9 @@ pub fn format_type_ref(ty: &ast::TypeRef) -> String {
 
 pub fn function_signature(function: &ast::FunctionDecl) -> String {
     let mut out = String::new();
+    if function.is_override {
+        out.push_str("override ");
+    }
     if function.is_async {
         out.push_str("async ");
     }
@@ -355,6 +358,10 @@ impl PrettyPrinter {
         }
         self.out.push_str("class ");
         self.out.push_str(&class_decl.name.node);
+        if let Some(ref sup) = class_decl.super_class {
+            self.out.push_str(" : ");
+            self.out.push_str(&sup.node);
+        }
         self.out.push(' ');
         self.write_class_body(&class_decl.members);
     }
@@ -1082,6 +1089,7 @@ mod tests {
         ast::FunctionDecl {
             annotations: zero_annotations(&func.annotations),
             is_async: func.is_async,
+            is_override: func.is_override,
             name: zero_ident(&func.name),
             params: func.params.iter().map(zero_param).collect(),
             return_type: func.return_type.as_ref().map(zero_type_ref),
@@ -1401,6 +1409,7 @@ mod tests {
                 ast::TopLevelDecl::Class(c) => ast::TopLevelDecl::Class(ast::ClassDecl {
                     annotations: zero_annotations(&c.annotations),
                     name: zero_ident(&c.name),
+                    super_class: c.super_class.as_ref().map(zero_ident),
                     members: c
                         .members
                         .iter()
@@ -2128,6 +2137,36 @@ class Holder {
         assert_eq!(formatted, expected);
 
         let reparsed = parse_clean(&formatted, "<formatted-fn-types>");
+        assert_eq!(format_program(&reparsed), formatted);
+        assert_programs_ast_eq(&program, &reparsed);
+    }
+
+    #[test]
+    fn round_trips_single_inheritance_override_and_super_calls() {
+        let source = "\
+class Base {
+    value: int = 1
+    fn score(x: int) -> int { return self.value + x }
+}
+
+class Child : Base {
+    bonus: int = 2
+    fn _init(v: int, b: int) {
+        super._init(v)
+        self.bonus = b
+    }
+    override fn score(x: int) -> int {
+        return super.score(x) + self.bonus
+    }
+}
+";
+        let program = parse_clean(source, "<inheritance-4c>");
+        let formatted = format_program(&program);
+        assert!(formatted.contains("class Child : Base {"));
+        assert!(formatted.contains("override fn score(x: int) -> int {"));
+        assert!(formatted.contains("super._init(v)"));
+        assert!(formatted.contains("super.score(x)"));
+        let reparsed = parse_clean(&formatted, "<formatted-inheritance-4c>");
         assert_eq!(format_program(&reparsed), formatted);
         assert_programs_ast_eq(&program, &reparsed);
     }

@@ -278,6 +278,20 @@ fn collect_refs_in_expr(
                 collect_refs_in_expr(arg, func_queue, class_queue, enum_queue);
             }
         }
+        HirExpr::VirtualMethodCall {
+            object,
+            base_class,
+            static_target,
+            args,
+            ..
+        } => {
+            class_queue.push_back(base_class.clone());
+            func_queue.push_back(static_target.clone());
+            collect_refs_in_expr(object, func_queue, class_queue, enum_queue);
+            for arg in args {
+                collect_refs_in_expr(arg, func_queue, class_queue, enum_queue);
+            }
+        }
         HirExpr::StaticCall {
             method_name, args, ..
         } => {
@@ -688,7 +702,17 @@ impl HirLowering {
             }
         }
 
-        // 2. Import matching classes and their methods, preserving private & const metadata.
+        // 2. Import matching classes and their methods, preserving private, const, and inheritance metadata.
+        let module_class_map: HashMap<&str, &HirClass> = module_hir
+            .classes
+            .iter()
+            .map(|c| (c.name.as_str(), c))
+            .collect();
+        let module_func_map: HashMap<&str, &HirFunction> = module_hir
+            .functions
+            .iter()
+            .map(|f| (f.name.as_str(), f))
+            .collect();
         for class in &module_hir.classes {
             if !filter(&class.name) {
                 continue;
@@ -698,7 +722,32 @@ impl HirLowering {
                 .iter()
                 .map(|field| (field.name.clone(), field.ty.clone(), field.index))
                 .collect::<Vec<_>>();
+            let mut field_declaring_class = HashMap::new();
+            for field in &class.fields {
+                // Walk ancestor chain to locate the original declaring class of this field.
+                let mut decl_cls = class.name.clone();
+                let mut cur = class.super_class.as_deref();
+                let mut seen = HashSet::new();
+                while let Some(anc_name) = cur {
+                    if !seen.insert(anc_name) {
+                        break;
+                    }
+                    if let Some(&anc) = module_class_map.get(anc_name) {
+                        if anc.fields.iter().any(|f| f.name == field.name) {
+                            decl_cls = anc.name.clone();
+                        }
+                        cur = anc.super_class.as_deref();
+                    } else {
+                        break;
+                    }
+                }
+                field_declaring_class.insert(field.name.clone(), decl_cls);
+            }
+
             let mut methods = HashMap::new();
+            let mut method_targets = HashMap::new();
+            let mut method_declaring_class = HashMap::new();
+            let mut own_method_names = Vec::new();
             let mut static_methods = HashMap::new();
             let private_fields = class
                 .fields
@@ -706,7 +755,7 @@ impl HirLowering {
                 .filter(|field| field.is_private)
                 .map(|field| field.name.clone())
                 .collect::<Vec<_>>();
-            let private_methods = class.private_methods.clone();
+            let mut private_methods = class.private_methods.clone();
             let const_fields = class
                 .fields
                 .iter()
@@ -719,6 +768,63 @@ impl HirLowering {
                 .filter(|field| field.is_weak)
                 .map(|field| field.name.clone())
                 .collect::<Vec<_>>();
+
+            // Inherit methods from ancestor chain (root-to-parent order).
+            let mut ancestors = Vec::new();
+            {
+                let mut cur = class.super_class.as_deref();
+                let mut seen = HashSet::new();
+                while let Some(anc_name) = cur {
+                    if !seen.insert(anc_name) {
+                        break;
+                    }
+                    if let Some(&anc) = module_class_map.get(anc_name) {
+                        ancestors.push(anc);
+                        cur = anc.super_class.as_deref();
+                    } else {
+                        break;
+                    }
+                }
+                ancestors.reverse();
+            }
+            for anc in &ancestors {
+                let anc_prefix = format!("{}_", anc.name);
+                for pm in &anc.private_methods {
+                    if !private_methods.contains(pm) {
+                        private_methods.push(pm.clone());
+                    }
+                }
+                for m in &anc.methods {
+                    let method_base = m.name.strip_prefix(&anc_prefix).unwrap_or(&m.name);
+                    let mangled = mangled_method_name(&anc.name, &m.name);
+                    methods.insert(method_base.to_string(), m.return_ty.clone());
+                    method_targets.insert(method_base.to_string(), mangled.clone());
+                    method_declaring_class.insert(method_base.to_string(), anc.name.clone());
+                    let mut mangled_fn = m.clone();
+                    mangled_fn.name = mangled.clone();
+                    self.functions
+                        .insert(mangled, sig_from_hir_function(&mangled_fn));
+                    self.push_imported_function(
+                        mangled_fn,
+                        &mut func_queue,
+                        &mut class_queue,
+                        &mut enum_queue,
+                    );
+                }
+                if let Some(ref anc_init) = anc.init_method {
+                    let mangled = mangled_method_name(&anc.name, &anc_init.name);
+                    let mut mangled_fn = anc_init.clone();
+                    mangled_fn.name = mangled.clone();
+                    self.functions
+                        .insert(mangled, sig_from_hir_function(&mangled_fn));
+                    self.push_imported_function(
+                        mangled_fn,
+                        &mut func_queue,
+                        &mut class_queue,
+                        &mut enum_queue,
+                    );
+                }
+            }
 
             let class_prefix = format!("{}_", class.name);
 
@@ -737,8 +843,23 @@ impl HirLowering {
             }
             for m in &class.methods {
                 let method_base = m.name.strip_prefix(&class_prefix).unwrap_or(&m.name);
-                methods.insert(method_base.to_string(), m.return_ty.clone());
                 let mangled = mangled_method_name(&class.name, &m.name);
+                let is_own_private = class.private_methods.iter().any(|pm| pm == method_base);
+                if is_own_private {
+                    if !private_methods.iter().any(|pm| pm == method_base) {
+                        private_methods.push(method_base.to_string());
+                    }
+                } else {
+                    // Own non-private method overrides/shadows any inherited `@private` method
+                    // of the same name and participates in virtual dispatch.
+                    private_methods.retain(|pm| pm != method_base);
+                    if !own_method_names.iter().any(|n| n == method_base) {
+                        own_method_names.push(method_base.to_string());
+                    }
+                }
+                methods.insert(method_base.to_string(), m.return_ty.clone());
+                method_targets.insert(method_base.to_string(), mangled.clone());
+                method_declaring_class.insert(method_base.to_string(), class.name.clone());
                 let mut mangled_fn = m.clone();
                 mangled_fn.name = mangled.clone();
                 self.functions
@@ -765,6 +886,14 @@ impl HirLowering {
                     &mut enum_queue,
                 );
             }
+            for slot in &class.vtable_slots {
+                if let Some(&target_fn) = module_func_map.get(slot.target_func.as_str()) {
+                    self.functions
+                        .entry(slot.target_func.clone())
+                        .or_insert_with(|| sig_from_hir_function(target_fn));
+                    func_queue.push_back(slot.target_func.clone());
+                }
+            }
 
             let field_defaults_hir = class
                 .fields
@@ -776,16 +905,22 @@ impl HirLowering {
                 ClassInfo {
                     class_id: class.class_id,
                     is_structure: class.is_structure,
+                    super_class: class.super_class.clone(),
                     fields,
                     field_defaults_ast: Vec::new(),
                     field_defaults_hir,
+                    field_declaring_class,
                     methods,
+                    method_targets,
+                    method_declaring_class,
+                    own_method_names,
                     static_methods,
                     has_init: class.init_method.is_some(),
                     private_fields,
                     private_methods,
                     const_fields,
                     weak_fields,
+                    vtable_slots: class.vtable_slots.clone(),
                 },
             );
 
@@ -1023,6 +1158,13 @@ impl HirLowering {
             .any(|existing| existing.name == class.name)
         {
             return;
+        }
+        if let Some(ref sup) = class.super_class {
+            class_queue.push_back(sup.clone());
+        }
+        for slot in &class.vtable_slots {
+            func_queue.push_back(slot.target_func.clone());
+            class_queue.push_back(slot.declaring_class.clone());
         }
         for field in &class.fields {
             enqueue_ty_deps(&field.ty, class_queue, enum_queue);

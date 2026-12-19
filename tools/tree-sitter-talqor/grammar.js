@@ -184,6 +184,7 @@ module.exports = grammar({
       repeat($.annotation),
       classHead(),
       field('name', ident($)),
+      optional(seq(':', field('superclass', ident($)))),
       field('body', $.class_body),
     ),
 
@@ -228,6 +229,7 @@ module.exports = grammar({
     method_declaration: ($) => seq(
       repeat($.annotation),
       optional('private'),
+      optional('override'),
       optional('async'),
       fnHead(),
       field('name', ident($)),

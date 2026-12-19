@@ -2131,6 +2131,7 @@ fn populate_inline_struct_barriers(
                             let callee_label = match callee {
                                 LowCallee::Direct(name) | LowCallee::Runtime(name) => name.as_str(),
                                 LowCallee::Closure(_) => "<closure>",
+                                LowCallee::Virtual { base_class, .. } => base_class.as_str(),
                             };
                             let field_path = c_layout.and_then(|cl| {
                                 find_inline_field_path_at_offset(
@@ -2404,6 +2405,8 @@ fn visit_low_op_operands_mut(op: &mut LowOp, f: &mut impl FnMut(&mut LowOperand)
         LowOp::Call { callee, args, .. } => {
             if let LowCallee::Closure(c) = callee {
                 f(c);
+            } else if let LowCallee::Virtual { receiver, .. } = callee {
+                f(receiver);
             }
             for arg in args {
                 f(arg);
@@ -2485,6 +2488,8 @@ mod tests {
 
     fn point_layout(type_id: i64) -> MirTypeLayout {
         MirTypeLayout {
+            super_class: None,
+            vtable_slots: Vec::new(),
             name: "Point".into(),
             type_id,
             is_structure: true,
@@ -2507,6 +2512,8 @@ mod tests {
 
     fn named_struct_layout(type_id: i64) -> MirTypeLayout {
         MirTypeLayout {
+            super_class: None,
+            vtable_slots: Vec::new(),
             name: "Named".into(),
             type_id,
             is_structure: true,
@@ -2532,6 +2539,8 @@ mod tests {
     fn node_layout(type_id: i64) -> MirTypeLayout {
         let hdr = crate::runtime::TALQOR_OBJ_HEADER_BYTES;
         MirTypeLayout {
+            super_class: None,
+            vtable_slots: Vec::new(),
             name: "Node".into(),
             type_id,
             is_structure: false,
@@ -2832,6 +2841,8 @@ mod tests {
         layouts.insert(
             "Holder".into(),
             MirTypeLayout {
+                super_class: None,
+                vtable_slots: Vec::new(),
                 name: "Holder".into(),
                 type_id: 2,
                 is_structure: true,
@@ -2856,6 +2867,8 @@ mod tests {
         layouts.insert(
             "Node".into(),
             MirTypeLayout {
+                super_class: None,
+                vtable_slots: Vec::new(),
                 name: "Node".into(),
                 type_id: 3,
                 is_structure: false,
@@ -2897,6 +2910,8 @@ mod tests {
         layouts.insert(
             "DynBox".into(),
             MirTypeLayout {
+                super_class: None,
+                vtable_slots: Vec::new(),
                 name: "DynBox".into(),
                 type_id: 4,
                 is_structure: false,

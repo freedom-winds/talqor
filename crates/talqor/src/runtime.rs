@@ -1895,6 +1895,13 @@ unsafe fn meta_static_tags_ptr(meta: *const TalqorTypeMeta) -> *const i64 {
 }
 
 #[inline]
+#[allow(dead_code)]
+pub(crate) unsafe fn meta_vtable_ptrs_ptr(meta: *const TalqorTypeMeta) -> *const usize {
+    let num_slots = (*meta).num_slots.max(0) as usize;
+    (meta as *const u8).add(TALQOR_TYPE_META_HEADER_BYTES + 8 * num_slots) as *const usize
+}
+
+#[inline]
 unsafe fn obj_slots_ptr(ptr: i64) -> *const i64 {
     (ptr as *const u8).add(TALQOR_OBJ_HEADER_BYTES) as *const i64
 }

@@ -1,0 +1,622 @@
+// Official AWFY Talqor DeltaBlue benchmark (constraint solver; inner=1200 -> true).
+// Drafted for Milestone 4C (single inheritance + override + vtable virtual dispatch).
+
+enum StrengthSym {
+    AbsoluteStrongest,
+    Required,
+    StrongPreferred,
+    Preferred,
+    StrongDefault,
+    Default,
+    WeakDefault,
+    AbsoluteWeakest,
+}
+
+enum Direction {
+    NoneDir,
+    Forward,
+    Backward,
+}
+
+fn strength_value(sym: StrengthSym) -> int {
+    match sym {
+        StrengthSym.AbsoluteStrongest => return -10000,
+        StrengthSym.Required => return -800,
+        StrengthSym.StrongPreferred => return -600,
+        StrengthSym.Preferred => return -400,
+        StrengthSym.StrongDefault => return -200,
+        StrengthSym.Default => return 0,
+        StrengthSym.WeakDefault => return 500,
+        StrengthSym.AbsoluteWeakest => return 10000,
+    }
+}
+
+struct Strength {
+    value: int
+
+    fn _init(sym: StrengthSym) {
+        self.value = strength_value(sym)
+    }
+
+    fn same_as(other: Strength) {
+        return self.value == other.value
+    }
+
+    fn stronger(other: Strength) {
+        return self.value < other.value
+    }
+
+    fn weaker(other: Strength) {
+        return self.value > other.value
+    }
+
+    fn weakest(other: Strength) {
+        if other.weaker(self) {
+            return other
+        }
+        return self
+    }
+}
+
+class Variable {
+    value = 0
+    constraints: list[AbstractConstraint] = []
+    determined_by: AbstractConstraint? = none
+    mark = 0
+    walk_strength = Strength(StrengthSym.AbsoluteWeakest)
+    stay = true
+
+    fn add_constraint(c: AbstractConstraint) {
+        append(self.constraints, c)
+    }
+
+    fn remove_constraint(c: AbstractConstraint) {
+        let next: list[AbstractConstraint] = []
+        for i in 0..len(self.constraints) {
+            if self.constraints[i] != c {
+                append(next, self.constraints[i])
+            }
+        }
+        self.constraints = next
+        if self.determined_by == c {
+            self.determined_by = none
+        }
+    }
+}
+
+class AbstractConstraint {
+    strength: Strength
+
+    fn _init(sym: StrengthSym) {
+        self.strength = Strength(sym)
+    }
+
+    fn is_input() -> bool { return false }
+    fn is_satisfied() -> bool { return false }
+    fn add_to_graph() {}
+    fn remove_from_graph() {}
+    fn choose_method(mark: int) {}
+    fn execute() {}
+    fn mark_inputs(mark: int) {}
+    fn inputs_known(mark: int) -> bool { return true }
+    fn mark_unsatisfied() {}
+    fn get_output() -> Variable? { return none }
+    fn recalculate() {}
+
+    fn add_constraint(planner: Planner) {
+        self.add_to_graph()
+        planner.incremental_add(self)
+    }
+
+    fn destroy_constraint(planner: Planner) {
+        if self.is_satisfied() {
+            planner.incremental_remove(self)
+        }
+        self.remove_from_graph()
+    }
+
+    fn satisfy(mark: int, planner: Planner) -> AbstractConstraint? {
+        self.choose_method(mark)
+        if self.is_satisfied() {
+            self.mark_inputs(mark)
+            let out = self.get_output()
+            if out == none {
+                giveup "satisfied constraint missing output"
+            }
+            let overridden = out.determined_by
+            if overridden != none {
+                overridden.mark_unsatisfied()
+            }
+            out.determined_by = self
+            if not planner.add_propagate(self, mark) {
+                giveup "Cycle encountered"
+            }
+            out.mark = mark
+            return overridden
+        }
+        if self.strength.same_as(Strength(StrengthSym.Required)) {
+            giveup "Could not satisfy a required constraint"
+        }
+        return none
+    }
+}
+
+class BinaryConstraint : AbstractConstraint {
+    v1: Variable
+    v2: Variable
+    direction = Direction.NoneDir
+
+    fn _init(v1: Variable, v2: Variable, sym: StrengthSym) {
+        super._init(sym)
+        self.v1 = v1
+        self.v2 = v2
+    }
+
+    override fn is_satisfied() -> bool {
+        return self.direction != Direction.NoneDir
+    }
+
+    override fn add_to_graph() {
+        self.v1.add_constraint(self)
+        self.v2.add_constraint(self)
+        self.direction = Direction.NoneDir
+    }
+
+    override fn remove_from_graph() {
+        self.v1.remove_constraint(self)
+        self.v2.remove_constraint(self)
+        self.direction = Direction.NoneDir
+    }
+
+    override fn choose_method(mark: int) {
+        if self.v1.mark == mark {
+            if self.v2.mark != mark and self.strength.stronger(self.v2.walk_strength) {
+                self.direction = Direction.Forward
+            } else {
+                self.direction = Direction.NoneDir
+            }
+            return
+        }
+        if self.v2.mark == mark {
+            if self.v1.mark != mark and self.strength.stronger(self.v1.walk_strength) {
+                self.direction = Direction.Backward
+            } else {
+                self.direction = Direction.NoneDir
+            }
+            return
+        }
+        if self.v1.walk_strength.weaker(self.v2.walk_strength) {
+            if self.strength.stronger(self.v1.walk_strength) {
+                self.direction = Direction.Backward
+            } else {
+                self.direction = Direction.NoneDir
+            }
+            return
+        }
+        if self.strength.stronger(self.v2.walk_strength) {
+            self.direction = Direction.Forward
+        } else {
+            self.direction = Direction.NoneDir
+        }
+    }
+
+    override fn mark_inputs(mark: int) {
+        if self.direction == Direction.Forward {
+            self.v1.mark = mark
+        } else {
+            self.v2.mark = mark
+        }
+    }
+
+    override fn inputs_known(mark: int) -> bool {
+        let inp = self.v2
+        if self.direction == Direction.Forward {
+            inp = self.v1
+        }
+        return inp.mark == mark or inp.stay or inp.determined_by == none
+    }
+
+    override fn mark_unsatisfied() {
+        self.direction = Direction.NoneDir
+    }
+
+    override fn get_output() -> Variable? {
+        if self.direction == Direction.Forward {
+            return self.v2
+        }
+        return self.v1
+    }
+
+    override fn recalculate() {
+        let inp = self.v2
+        let out = self.v1
+        if self.direction == Direction.Forward {
+            inp = self.v1
+            out = self.v2
+        }
+        out.walk_strength = self.strength.weakest(inp.walk_strength)
+        out.stay = inp.stay
+        if out.stay {
+            self.execute()
+        }
+    }
+}
+
+class UnaryConstraint : AbstractConstraint {
+    output: Variable
+    satisfied = false
+
+    fn _init(v: Variable, sym: StrengthSym) {
+        super._init(sym)
+        self.output = v
+    }
+
+    override fn is_satisfied() -> bool { return self.satisfied }
+
+    override fn add_to_graph() {
+        self.output.add_constraint(self)
+        self.satisfied = false
+    }
+
+    override fn remove_from_graph() {
+        self.output.remove_constraint(self)
+        self.satisfied = false
+    }
+
+    override fn choose_method(mark: int) {
+        self.satisfied = self.output.mark != mark and self.strength.stronger(self.output.walk_strength)
+    }
+
+    override fn mark_unsatisfied() { self.satisfied = false }
+    override fn get_output() -> Variable? { return self.output }
+
+    override fn recalculate() {
+        self.output.walk_strength = self.strength
+        self.output.stay = not self.is_input()
+        if self.output.stay {
+            self.execute()
+        }
+    }
+}
+
+class EditConstraint : UnaryConstraint {
+    fn _init(v: Variable, sym: StrengthSym, planner: Planner) {
+        super._init(v, sym)
+        self.add_constraint(planner)
+    }
+
+    override fn is_input() -> bool { return true }
+}
+
+class StayConstraint : UnaryConstraint {
+    fn _init(v: Variable, sym: StrengthSym, planner: Planner) {
+        super._init(v, sym)
+        self.add_constraint(planner)
+    }
+}
+
+class EqualityConstraint : BinaryConstraint {
+    fn _init(v1: Variable, v2: Variable, sym: StrengthSym, planner: Planner) {
+        super._init(v1, v2, sym)
+        self.add_constraint(planner)
+    }
+
+    override fn execute() {
+        if self.direction == Direction.Forward {
+            self.v2.value = self.v1.value
+        } else {
+            self.v1.value = self.v2.value
+        }
+    }
+}
+
+class ScaleConstraint : BinaryConstraint {
+    scale: Variable
+    offset: Variable
+
+    fn _init(src: Variable, scale: Variable, offset: Variable, dst: Variable, sym: StrengthSym, planner: Planner) {
+        super._init(src, dst, sym)
+        self.scale = scale
+        self.offset = offset
+        self.add_constraint(planner)
+    }
+
+    override fn add_to_graph() {
+        self.v1.add_constraint(self)
+        self.v2.add_constraint(self)
+        self.scale.add_constraint(self)
+        self.offset.add_constraint(self)
+        self.direction = Direction.NoneDir
+    }
+
+    override fn remove_from_graph() {
+        self.v1.remove_constraint(self)
+        self.v2.remove_constraint(self)
+        self.scale.remove_constraint(self)
+        self.offset.remove_constraint(self)
+        self.direction = Direction.NoneDir
+    }
+
+    override fn execute() {
+        if self.direction == Direction.Forward {
+            self.v2.value = self.v1.value * self.scale.value + self.offset.value
+        } else {
+            self.v1.value = (self.v2.value - self.offset.value) / self.scale.value
+        }
+    }
+
+    override fn mark_inputs(mark: int) {
+        if self.direction == Direction.Forward {
+            self.v1.mark = mark
+        } else {
+            self.v2.mark = mark
+        }
+        self.scale.mark = mark
+        self.offset.mark = mark
+    }
+
+    override fn inputs_known(mark: int) -> bool {
+        let inp = self.v2
+        if self.direction == Direction.Forward {
+            inp = self.v1
+        }
+        let s = self.scale
+        let o = self.offset
+        return (inp.mark == mark or inp.stay or inp.determined_by == none)
+            and (s.mark == mark or s.stay or s.determined_by == none)
+            and (o.mark == mark or o.stay or o.determined_by == none)
+    }
+
+    override fn recalculate() {
+        let inp = self.v2
+        let out = self.v1
+        if self.direction == Direction.Forward {
+            inp = self.v1
+            out = self.v2
+        }
+        out.walk_strength = self.strength.weakest(inp.walk_strength)
+        out.stay = inp.stay and self.scale.stay and self.offset.stay
+        if out.stay {
+            self.execute()
+        }
+    }
+}
+
+class Planner {
+    current_mark = 1
+
+    fn new_mark() {
+        self.current_mark += 1
+        return self.current_mark
+    }
+
+    fn incremental_add(c: AbstractConstraint) {
+        let mark = self.new_mark()
+        let overridden = c.satisfy(mark, self)
+        while overridden != none {
+            overridden = overridden.satisfy(mark, self)
+        }
+    }
+
+    fn incremental_remove(c: AbstractConstraint) {
+        let out = c.get_output()
+        c.mark_unsatisfied()
+        c.remove_from_graph()
+        if out == none {
+            return
+        }
+        let unsatisfied = self.remove_propagate_from(out)
+        for i in 0..len(unsatisfied) {
+            self.incremental_add(unsatisfied[i])
+        }
+    }
+
+    fn add_constraints_consuming_to(v: Variable, coll: list[AbstractConstraint]) {
+        let det = v.determined_by
+        for i in 0..len(v.constraints) {
+            let c = v.constraints[i]
+            if c != det and c.is_satisfied() {
+                append(coll, c)
+            }
+        }
+    }
+
+    fn remove_propagate_from(out: Variable) {
+        let unsatisfied: list[AbstractConstraint] = []
+        out.determined_by = none
+        out.walk_strength = Strength(StrengthSym.AbsoluteWeakest)
+        out.stay = true
+        let todo: list[Variable] = [out]
+        let head = 0
+        while head < len(todo) {
+            let v = todo[head]
+            head += 1
+            for i in 0..len(v.constraints) {
+                let c = v.constraints[i]
+                if not c.is_satisfied() {
+                    append(unsatisfied, c)
+                }
+            }
+            let det = v.determined_by
+            for i in 0..len(v.constraints) {
+                let c = v.constraints[i]
+                if c != det and c.is_satisfied() {
+                    c.recalculate()
+                    let co = c.get_output()
+                    if co != none {
+                        append(todo, co)
+                    }
+                }
+            }
+        }
+        for i in 1..len(unsatisfied) {
+            let key = unsatisfied[i]
+            let j = i - 1
+            while j >= 0 and key.strength.stronger(unsatisfied[j].strength) {
+                unsatisfied[j + 1] = unsatisfied[j]
+                j -= 1
+            }
+            unsatisfied[j + 1] = key
+        }
+        return unsatisfied
+    }
+
+    fn extract_plan(edit_c: AbstractConstraint) {
+        let sources: list[AbstractConstraint] = []
+        if edit_c.is_input() and edit_c.is_satisfied() {
+            append(sources, edit_c)
+        }
+        let mark = self.new_mark()
+        let plan: list[AbstractConstraint] = []
+        let head = 0
+        while head < len(sources) {
+            let c = sources[head]
+            head += 1
+            let out = c.get_output()
+            if out != none and out.mark != mark and c.inputs_known(mark) {
+                append(plan, c)
+                out.mark = mark
+                self.add_constraints_consuming_to(out, sources)
+            }
+        }
+        return plan
+    }
+
+    fn add_propagate(c: AbstractConstraint, mark: int) {
+        let todo: list[AbstractConstraint] = [c]
+        let head = 0
+        while head < len(todo) {
+            let d = todo[head]
+            head += 1
+            let out = d.get_output()
+            if out != none {
+                if out.mark == mark {
+                    self.incremental_remove(c)
+                    return false
+                }
+                d.recalculate()
+                self.add_constraints_consuming_to(out, todo)
+            }
+        }
+        return true
+    }
+
+    fn change(var: Variable, new_value: int) {
+        let edit_c = EditConstraint(var, StrengthSym.Preferred, self)
+        let plan = self.extract_plan(edit_c)
+        for k in 0..10 {
+            var.value = new_value
+            for i in 0..len(plan) {
+                plan[i].execute()
+            }
+        }
+        edit_c.destroy_constraint(self)
+    }
+}
+
+class DeltaBlue {
+    fn chain_test(n: int) {
+        let planner = Planner()
+        let variables: list[Variable] = []
+        for i in 0..(n + 1) {
+            append(variables, Variable(0))
+        }
+        for i in 0..n {
+            EqualityConstraint(variables[i], variables[i + 1], StrengthSym.Required, planner)
+        }
+        StayConstraint(variables[n], StrengthSym.StrongDefault, planner)
+        let edit_c = EditConstraint(variables[0], StrengthSym.Preferred, planner)
+        let plan = planner.extract_plan(edit_c)
+        for i in 0..100 {
+            variables[0].value = i
+            for j in 0..len(plan) {
+                plan[j].execute()
+            }
+            if variables[n].value != i {
+                giveup "Chain test failed!"
+            }
+        }
+        edit_c.destroy_constraint(planner)
+    }
+
+    fn projection_test(n: int) {
+        let planner = Planner()
+        let dests: list[Variable] = []
+        let scale = Variable(10)
+        let offset = Variable(1000)
+        let src: Variable? = none
+        let dst: Variable? = none
+        for i in 1..(n + 1) {
+            let s = Variable(i)
+            let d = Variable(i)
+            src = s
+            dst = d
+            append(dests, d)
+            StayConstraint(s, StrengthSym.Default, planner)
+            ScaleConstraint(s, scale, offset, d, StrengthSym.Required, planner)
+        }
+        if src == none or dst == none {
+            return
+        }
+        planner.change(src, 17)
+        if dst.value != 1170 {
+            giveup "Projection test 1 failed!"
+        }
+        planner.change(dst, 1050)
+        if src.value != 5 {
+            giveup "Projection test 2 failed!"
+        }
+        planner.change(scale, 5)
+        for i in 0..(n - 1) {
+            if dests[i].value != (i + 1) * 5 + 1000 {
+                giveup "Projection test 3 failed!"
+            }
+        }
+        planner.change(offset, 2000)
+        for i in 0..(n - 1) {
+            if dests[i].value != (i + 1) * 5 + 2000 {
+                giveup "Projection test 4 failed!"
+            }
+        }
+    }
+
+    fn inner_benchmark_loop(inner_iterations: int) {
+        self.chain_test(inner_iterations)
+        self.projection_test(inner_iterations)
+        return true
+    }
+}
+
+// === AWFY HARNESS ===
+from time import now_ns
+from harness import arg_or_default, report_sample, report_result
+
+fn run_main() {
+    let samples = arg_or_default(1, 9)
+    let warmup = arg_or_default(2, 1)
+    let batch = arg_or_default(3, 5)
+    let inner_param = arg_or_default(4, 1200)
+    let bench = DeltaBlue()
+
+    for w in 0..warmup {
+        for b in 0..batch {
+            if not bench.inner_benchmark_loop(inner_param) {
+                giveup "Checksum verification failed during warmup in DeltaBlue"
+            }
+        }
+    }
+
+    for s in 0..samples {
+        let t0 = now_ns()
+        for b in 0..batch {
+            if not bench.inner_benchmark_loop(inner_param) {
+                giveup "Checksum verification failed in DeltaBlue"
+            }
+        }
+        let t1 = now_ns()
+        report_sample(t1 - t0, batch)
+    }
+    report_result(samples, batch, inner_param)
+}
+
+run_main()

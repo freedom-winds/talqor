@@ -114,6 +114,10 @@ fn note_maybe_escaping_rvalue(
             note_pointer_operand(closure, func, maybe_escaping);
             note_pointer_operands(args, func, maybe_escaping);
         }
+        MirRValue::VirtualCall { receiver, args, .. } => {
+            note_pointer_operand(receiver, func, maybe_escaping);
+            note_pointer_operands(args, func, maybe_escaping);
+        }
         MirRValue::RuntimeCall {
             func: callee, args, ..
         } => {

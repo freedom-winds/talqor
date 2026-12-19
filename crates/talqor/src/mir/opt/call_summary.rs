@@ -280,6 +280,18 @@ impl EffectSummary {
         (self.field_writes.obj_field_bits & mask) == mask
     }
 
+    /// Subtype-aware variant of [`Self::may_write_obj_field`] that canonicalizes `class_name`
+    /// to its root ancestor in `layouts` so `Base` and `Sub` inherited prefix fields alias.
+    pub fn may_write_obj_field_in_layouts(
+        &self,
+        class_name: &str,
+        byte_offset: i64,
+        layouts: &BTreeMap<String, MirTypeLayout>,
+    ) -> bool {
+        let root_cls = crate::mir::root_ancestor_class(class_name, layouts);
+        self.may_write_obj_field(root_cls, byte_offset)
+    }
+
     /// Returns `true` if a call with this summary may write any list/vector element slot.
     pub fn may_write_list_data(&self) -> bool {
         if !self.field_writes.precise {
@@ -372,14 +384,35 @@ pub fn analyze_module_summaries(module: &MirModule) -> BTreeMap<String, CallSumm
         }
     }
 
+    let subclasses = super::devirt::build_subclass_map(&module.type_layouts);
     let mut adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
     for (idx, func) in module.functions.iter().enumerate() {
         for block in &func.blocks {
             for MirStmt::Assign(_, rvalue) in &block.stmts {
-                if let MirRValue::Call { func: callee, .. } = rvalue {
-                    if let Some(&target) = name_to_idx.get(callee.as_str()) {
-                        adj[idx].insert(target);
+                match rvalue {
+                    MirRValue::Call { func: callee, .. } => {
+                        if let Some(&target) = name_to_idx.get(callee.as_str()) {
+                            adj[idx].insert(target);
+                        }
                     }
+                    MirRValue::VirtualCall {
+                        base_class,
+                        vtable_slot,
+                        ..
+                    } => {
+                        for cls in super::devirt::transitive_subclasses(base_class, &subclasses) {
+                            if let Some(slot) = module
+                                .type_layouts
+                                .get(&cls)
+                                .and_then(|l| l.vtable_slots.get(*vtable_slot))
+                            {
+                                if let Some(&target) = name_to_idx.get(slot.target_func.as_str()) {
+                                    adj[idx].insert(target);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -632,7 +665,7 @@ fn rvalue_field_writes_with_callees(
                 _ => FieldWriteSummary::TOP,
             }
         }
-        MirRValue::ClosureCall { .. } => FieldWriteSummary::TOP,
+        MirRValue::ClosureCall { .. } | MirRValue::VirtualCall { .. } => FieldWriteSummary::TOP,
         MirRValue::PrintInt(_)
         | MirRValue::PrintFloat(_)
         | MirRValue::PrintBool(_)
@@ -687,9 +720,11 @@ fn rvalue_field_writes_with_callees(
                     fw.writes_unknown_obj_field = true;
                     return fw;
                 }
-                fw.record_obj_field(cls, *off);
+                let root_cls =
+                    layouts.map_or(cls, |ls| crate::mir::root_ancestor_class(cls, ls));
+                fw.record_obj_field(root_cls, *off);
                 if func == "talqor_intrinsic_obj_store_any" {
-                    fw.record_obj_field(cls, *off + 8);
+                    fw.record_obj_field(root_cls, *off + 8);
                 }
                 fw
             }
@@ -853,7 +888,9 @@ fn rvalue_effects_with_callees(
             };
             (callee.effects, mapped_escapes)
         }
-        MirRValue::ClosureCall { .. } => (EffectSummary::conservative_top(), ArgSet::unknown()),
+        MirRValue::ClosureCall { .. } | MirRValue::VirtualCall { .. } => {
+            (EffectSummary::conservative_top(), ArgSet::unknown())
+        }
         MirRValue::RuntimeCall {
             func, args, ret_ty, ..
         } => runtime_call_effects(enclosing_fn, parameter_locals, func, args, ret_ty),
@@ -2695,6 +2732,21 @@ pub fn compute_module_call_abis(module: &MirModule, sccs: &TypeSccGraph) -> Modu
             }
         }
     }
+    // Any method occupying a static vtable slot may be invoked indirectly via `LowCallee::Virtual`
+    // and therefore must never receive `Move`/`MoveUnique` direct-only parameter promotion.
+    let mut vtable_slot_groups: BTreeMap<(String, usize), BTreeSet<String>> = BTreeMap::new();
+    for layout in module.type_layouts.values() {
+        if layout.is_structure {
+            continue;
+        }
+        for slot in &layout.vtable_slots {
+            func_addr_targets.insert(slot.target_func.clone());
+            vtable_slot_groups
+                .entry((slot.declaring_class.clone(), slot.slot_idx))
+                .or_default()
+                .insert(slot.target_func.clone());
+        }
+    }
 
     let all_fn_names: HashSet<&str> = module.functions.iter().map(|f| f.name.as_str()).collect();
     // Direct per-parameter read/write scan (propagated conservatively via `summary.effects`).
@@ -2809,6 +2861,104 @@ pub fn compute_module_call_abis(module: &MirModule, sccs: &TypeSccGraph) -> Modu
         );
     }
 
+    // ADR 0015 §3.4: unify canonical slot-level `CallAbi` across all overrides sharing
+    // each vtable slot `(declaring_class, slot_idx)` so indirect virtual callers and
+    // every override implementation agree 100% on ownership and access guarantees.
+    let join_access = |a: ArgumentAccess, b: ArgumentAccess| -> ArgumentAccess {
+        use ArgumentAccess::*;
+        match (a, b) {
+            (Capture, _) | (_, Capture) => Capture,
+            (ReadWrite, _) | (_, ReadWrite) | (Read, Write) | (Write, Read) => ReadWrite,
+            (Write, _) | (_, Write) => Write,
+            (Read, _) | (_, Read) => Read,
+            (None, None) => None,
+        }
+    };
+    let join_ret_own = |a: ReturnOwnership, b: ReturnOwnership| -> ReturnOwnership {
+        if a == b {
+            a
+        } else if matches!(a, ReturnOwnership::None) || matches!(b, ReturnOwnership::None) {
+            ReturnOwnership::None
+        } else {
+            ReturnOwnership::Owned
+        }
+    };
+    for targets in vtable_slot_groups.values() {
+        if targets.is_empty() {
+            continue;
+        }
+        let mut canonical: Option<FunctionCallAbiSummary> = None;
+        let mut any_missing = false;
+        for target in targets {
+            let Some(entry) = abi_map.get(target) else {
+                any_missing = true;
+                continue;
+            };
+            canonical = Some(match canonical {
+                None => {
+                    let mut c = entry.clone();
+                    c.is_internal_direct_only = false;
+                    for own in &mut c.param_ownership {
+                        if matches!(own, ParamOwnership::Move | ParamOwnership::MoveUnique) {
+                            *own = ParamOwnership::Borrowed;
+                        }
+                    }
+                    c
+                }
+                Some(mut acc) => {
+                    acc.is_internal_direct_only = false;
+                    if acc.param_access.len() == entry.param_access.len() {
+                        for (a, b) in acc.param_access.iter_mut().zip(&entry.param_access) {
+                            *a = join_access(*a, *b);
+                        }
+                    } else {
+                        for a in &mut acc.param_access {
+                            *a = ArgumentAccess::Capture;
+                        }
+                    }
+                    if acc.param_no_header_writes.len() == entry.param_no_header_writes.len() {
+                        for (a, b) in acc
+                            .param_no_header_writes
+                            .iter_mut()
+                            .zip(&entry.param_no_header_writes)
+                        {
+                            *a &= *b;
+                        }
+                    } else {
+                        for a in &mut acc.param_no_header_writes {
+                            *a = false;
+                        }
+                    }
+                    for own in &mut acc.param_ownership {
+                        if matches!(own, ParamOwnership::Move | ParamOwnership::MoveUnique) {
+                            *own = ParamOwnership::Borrowed;
+                        }
+                    }
+                    acc.return_ownership = join_ret_own(acc.return_ownership, entry.return_ownership);
+                    acc
+                }
+            });
+        }
+        if let Some(mut joined) = canonical {
+            if any_missing {
+                for a in &mut joined.param_access {
+                    *a = ArgumentAccess::Capture;
+                }
+                for nhw in &mut joined.param_no_header_writes {
+                    *nhw = false;
+                }
+                if !matches!(joined.return_ownership, ReturnOwnership::None) {
+                    joined.return_ownership = ReturnOwnership::Owned;
+                }
+            }
+            for target in targets {
+                if abi_map.contains_key(target) {
+                    abi_map.insert(target.clone(), joined.clone());
+                }
+            }
+        }
+    }
+
     abi_map
 }
 
@@ -2850,6 +3000,11 @@ fn param_may_leak_pointer_bits(func: &MirFunction, pid: LocalId) -> bool {
                 }
                 MirRValue::ClosureCall { closure, args, .. }
                     if uses(closure) || args.iter().any(uses) =>
+                {
+                    return true;
+                }
+                MirRValue::VirtualCall { receiver, args, .. }
+                    if uses(receiver) || args.iter().any(uses) =>
                 {
                     return true;
                 }
@@ -4935,6 +5090,8 @@ mod tests {
         layouts.insert(
             "Node".to_string(),
             MirTypeLayout {
+                super_class: None,
+                vtable_slots: Vec::new(),
                 name: "Node".to_string(),
                 type_id: 1,
                 is_structure: false,
@@ -5118,6 +5275,8 @@ mod tests {
         layouts.insert(
             "Node".to_string(),
             MirTypeLayout {
+                super_class: None,
+                vtable_slots: Vec::new(),
                 name: "Node".to_string(),
                 type_id: 1,
                 is_structure: false,
@@ -5132,6 +5291,8 @@ mod tests {
         layouts.insert(
             "Cell".to_string(),
             MirTypeLayout {
+                super_class: None,
+                vtable_slots: Vec::new(),
                 name: "Cell".to_string(),
                 type_id: 2,
                 is_structure: true,
@@ -5269,6 +5430,8 @@ mod tests {
         layouts.insert(
             "Holder".into(),
             MirTypeLayout {
+                super_class: None,
+                vtable_slots: Vec::new(),
                 name: "Holder".into(),
                 type_id: 10,
                 is_structure: false,
@@ -5393,6 +5556,8 @@ mod tests {
         layouts.insert(
             "Node".to_string(),
             MirTypeLayout {
+                super_class: None,
+                vtable_slots: Vec::new(),
                 name: "Node".into(),
                 type_id: 22,
                 is_structure: false,

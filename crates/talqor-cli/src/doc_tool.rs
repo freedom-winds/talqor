@@ -279,7 +279,11 @@ fn render_class_doc(class_decl: &ast::ClassDecl) -> String {
     let mut out = String::new();
     out.push_str(&format!("### `{}`\n\n", class_decl.name.node));
     out.push_str("```talqor\n");
-    out.push_str(&format!("class {}\n", class_decl.name.node));
+    if let Some(ref sup) = class_decl.super_class {
+        out.push_str(&format!("class {} : {}\n", class_decl.name.node, sup.node));
+    } else {
+        out.push_str(&format!("class {}\n", class_decl.name.node));
+    }
     out.push_str("```\n\n");
 
     let mut fields = Vec::new();

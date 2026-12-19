@@ -139,13 +139,32 @@ Therefore, v1 permanently distinguishes reference-type `class` from value-type `
    - For nominal `class` types (`C` and nullable `C?`), `a == b` and `a != b` test **pointer reference identity**—`a == b` is `true` if and only if `a` and `b` address the exact same heap allocation (identical ARC object pointer) or are both `none`, and `a != b` is `!(a == b)`.
    - Comparing a `C` or `C?` value against bare `none` (`a == none`, `none == a`, `a != none`, `none != a`) is statically typed as `bool` (`Const.bool`) and performs a direct null-handle check without dereferencing instance fields.
    - Two distinct heap allocations of `C` (`let x = Node(1); let y = Node(1)`) compare unequal (`x == y` is `false`, `x != y` is `true`) even when all field values match, whereas an aliased reference (`let z = x`) compares equal (`x == z` is `true`).
-   - Comparing two statically unrelated nominal `class` types (`ClassA == ClassB`), or comparing a `class` against a `struct` or primitive scalar, is a compile-time error with an exact source `Span`.
+   - **Subtype-compatible identity**: Two nominal `class` operands `A` and `B` (including nullable `A?` / `B?`) may be compared with `==` and `!=` if and only if one is a subtype of or equal to the other (`A <: B` or `B <: A` along the single-inheritance chain); at runtime this remains a single raw-pointer comparison with zero allocation or ARC overhead.
+   - Comparing two statically unrelated nominal `class` types (`SubA == SubB` where neither inherits from the other), or comparing a `class` against a `struct` or primitive scalar, is a compile-time error with an exact source `Span`.
 2. **`struct` and `struct?` structural value equality**:
    - By contrast, value-type `struct` instances carry no heap object identity. For nominal `struct` types (`S` and nullable `S?`, including comparisons of `S?` against `none`), `a == b` and `a != b` test **field-wise structural value equality** recursively across all declared fields in declaration order (`int`, `bool`, and unit `enum` value equality; IEEE-754 `float` equality where `-0.0 == +0.0` is `true` and `NaN == NaN` is `false`; `str` UTF-8 byte-content equality; nested `struct` structural equality; inner `class` field pointer-identity equality; and `T?` nullability plus payload equality). Two independently constructed `Vec2(1.0, 2.0) == Vec2(1.0, 2.0)` evaluate to `true`. Comparing two distinct nominal `struct` types is a compile-time error.
 
 ## 4.6 Prohibition of Infinite-Size Recursive Value Structs
 
 A `struct` may embed another `struct` directly by value (flattening its slots contiguously in place) if and only if the direct value-containment graph across all `struct` declarations is acyclic. Any direct value self-recursion (`struct Node { next: Node }`) or mutual value recursion (`struct A { b: B }` and `struct B { a: A }`) without indirection has infinite static size and is rejected at compile time during HIR checking with an exact source `Span` diagnostic. Recursive data types must break infinite size via indirection (`Node?`, `list[Node]`, or reference-type `class`).
+
+## 4.7 Nominal Single Inheritance, `override`, `super`, and Virtual Dispatch (ADR 0015)
+
+1. **`class`-only single inheritance & prefix slot layout**:
+   - A `class` may declare at most one base `class` (`class Sub : Base { ... }`). Value `struct` declarations cannot inherit from any type and cannot be subclassed; cyclic class hierarchies and unknown/non-class base types are rejected at compile time with an exact source `Span`.
+   - Every `Sub` instance occupies a single contiguous heap block (`24 + 8 * (K + M)` bytes) whose header and first `K` field slots (`0..K`) are byte-for-byte identical to `Base`, followed by `Sub`'s own newly declared slots (`K..K+M`). Declaring a field in `Sub` with the same name as any inherited ancestor field is rejected at compile time.
+2. **Zero-cost upcasts & `list[T]` invariance**:
+   - Upcasts `Sub -> Base`, `Sub? -> Base?`, `Sub -> Base?`, and `Sub -> Object` are implicit zero-cost pointer identity conversions requiring no allocation or pointer adjustment.
+   - Mutable `list[T]` is strictly **invariant**: assigning `list[Sub]` to `list[Base]` (or `list[Sub?]` to `list[Base?]`) is rejected at compile time to prevent heap-type pollution, while upcasting individual elements (e.g., `append(base_list, sub)` or `[sub1, sub2]` typed as `list[Base]`) is permitted.
+   - `weak` subtype widening (`weak base: Base? = sub`) is permitted because `Sub -> Base?` upcasts cleanly before taking the weak reference.
+3. **Explicit `override` and static signature invariance**:
+   - Re-declaring an inherited instance method in a derived class requires the contextual `override` modifier (`override fn m(...)`); omitting `override` on an inherited method or placing `override` on a method with no matching ancestor method is a compile-time error.
+   - `_init` constructors and `@static` methods are non-virtual and cannot be marked `override`.
+   - Overriding methods must preserve exact parameter arity, invariant parameter `TyKind`s, invariant return `TyKind`, and `async`-ness, and may not tighten visibility (`private override` cannot override a non-private base method). `private` fields and methods remain strictly class-private to their declaring class.
+4. **Static `super.m(...)` / `super._init(...)` and dynamic dispatch during `_init`**:
+   - Inside an instance method or `_init` of a derived class `Sub : Base`, `super.m(args...)` and `super._init(args...)` statically resolve `m` / `_init` on the immediate superclass chain and perform a direct non-virtual call without vtable indirection. Standalone `super` values, `super.field` access, `super` outside a derived instance method/`_init`, and local variables or parameters named `super` inside a derived class are rejected at compile time.
+   - On `Sub(...)` allocation, the instance's `vtable_ptr` points to `Sub`'s static `TalqorTypeMeta` vtable from the moment of allocation (so virtual calls made during `_init` dispatch to `Sub`'s overrides). Inherited and own field defaults run before constructor body statements without clobbering `Sub`'s defaults when `super._init(...)` executes.
+   - Non-`super` instance method calls on a class receiver dispatch dynamically through the receiver's `TalqorTypeMeta` vtable (masking low GC/weak header flag bits with `& !7`), and may be devirtualized transparently to direct calls by closed-world CHA/RTA analysis when only one target implementation is reachable.
 
 ---
 
@@ -505,7 +524,7 @@ The key frozen semantic invariants of Talqor v1 (through v1.8) are:
 
 1. Boolean type is `bool` (`Const.bool`); Boolean operations are `&& || !` (`and or not`) with no implicit integer truthiness
 2. Bitwise operations are `& | ^^ ~ << >>` on integer types only
-3. `class` (`def class`) = fixed-offset ARC reference type (aliasing handle copies, pointer-identity `==`/`!=` across `C`, `C?`, and `none`, cycle-safe via `weak` nullable references and runtime cycle reclamation); `struct` (`def structure`) = headerless stack-inline true value type (independent slot-copying assignment, pass-by-value non-`self` parameters, in-place borrowed `self` receiver, caller-slot `sret` return, field-wise structural `==`/`!=`, and compile-time rejection of unindirected recursive value structs)
+3. `class` (`def class`) = fixed-offset ARC reference type supporting nominal single inheritance (`class Sub : Base`), contiguous prefix field layout, explicit invariant `override` virtual methods, direct `super.m(...)`/`super._init(...)` calls, zero-cost upcasts (`Sub -> Base`, `Sub? -> Base?`), strictly invariant `list[T]`, subtype-compatible pointer-identity `==`/`!=`, and cycle safety via `weak` nullable references + runtime cycle reclamation; `struct` (`def structure`) = headerless stack-inline true value type (no inheritance, independent slot-copying assignment, pass-by-value non-`self` parameters, in-place borrowed `self` receiver, caller-slot `sret` return, field-wise structural `==`/`!=`, and compile-time rejection of unindirected recursive value structs)
 4. `_init` is the sole formal constructor name, invoked by both `Type(args)` and `new Type(args)`
 5. Explicit `{ ... }` blocks and explicit `self.<member>` access for instance fields/methods are mandatory
 6. `T?` is the statically enforced nullable type notation; bare `none` is `Const.none`

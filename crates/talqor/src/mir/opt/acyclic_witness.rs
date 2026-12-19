@@ -490,6 +490,13 @@ fn classify_witness(
             if rx_scc != SCC_ID_UNIVERSAL
                 && val_scc != SCC_ID_UNIVERSAL
                 && !(rx_cyc && val_cyc && rx_scc == val_scc)
+                && crate::mir::low::receiver_subtypes_safe_for_diff_scc(
+                    source_ty(low, &site.receiver),
+                    val_scc,
+                    val_cyc,
+                    &low.type_layouts,
+                    sccs,
+                )
             {
                 let open_rx_ok =
                     !is_open_scc_type(low, &site.receiver) || (rx_scc == SCC_ID_UNIVERSAL && rx_cyc);
@@ -972,7 +979,7 @@ fn is_fresh_alloc_instruction(
                         .and_then(|m| m.get(name))
                         .is_none_or(|s| s.return_ownership == ReturnOwnership::Fresh)
             }
-            LowCallee::Closure(_) => {
+            LowCallee::Closure(_) | LowCallee::Virtual { .. } => {
                 abi.returns_fresh && abi.return_ownership == ReturnOwnership::Fresh
             }
         },
@@ -1094,6 +1101,11 @@ fn inst_may_escape_or_alias_or_retain(
         LowOp::Call { callee, args, abi } => {
             if let LowCallee::Closure(closure) = callee {
                 if operand_in_aliases(closure, aliases) {
+                    return true;
+                }
+            }
+            if let LowCallee::Virtual { receiver, .. } = callee {
+                if operand_in_aliases(receiver, aliases) {
                     return true;
                 }
             }
@@ -1319,7 +1331,9 @@ fn concrete_types_disjoint(
         return true;
     }
     match (a, b) {
-        (TyKind::Class(na), TyKind::Class(nb)) => na != nb,
+        (TyKind::Class(na), TyKind::Class(nb)) => {
+            !crate::mir::low::classes_may_overlap(na, nb, layouts)
+        }
         (TyKind::Enum(na), TyKind::Enum(nb)) => na != nb,
         (TyKind::List(ea), TyKind::List(eb)) => concrete_types_disjoint(ea, eb, layouts),
         _ => false,
@@ -1622,6 +1636,8 @@ mod tests {
         layouts.insert(
             "Node".to_string(),
             MirTypeLayout {
+                super_class: None,
+                vtable_slots: Vec::new(),
                 name: "Node".to_string(),
                 type_id: 1,
                 is_structure: false,
@@ -1644,6 +1660,8 @@ mod tests {
         layouts.insert(
             "Tree".to_string(),
             MirTypeLayout {
+                super_class: None,
+                vtable_slots: Vec::new(),
                 name: "Tree".to_string(),
                 type_id: 2,
                 is_structure: false,
@@ -2481,6 +2499,187 @@ mod tests {
         assert!(
             low_forged.attach_verified_proofs(vec![forged]).is_err(),
             "LowVerifier must reject forged UniqueOwnedDisjoint on talqor_list_set(arr, i, TAG_LIST, arr)"
+        );
+    }
+
+    #[test]
+    fn subtype_soundness_rejects_base_sub_diffscc_and_disjoint_types_bypass() {
+        // ADR 0015 §5.1 / #95 #1 critical counterexample:
+        //   class Base { next: Sub? }
+        //   class Sub : Base {}
+        //   fn make_cycle(a: Base, b: Sub) { a.next = b }  // called with make_cycle(s, s)
+        // One-way `(v_Base, v_Sub)` puts `Base` in an acyclic SCC and `Sub` in a cyclic SCC,
+        // so both `acyclic_witness` and `LowVerifier` MUST reject `DiffScc` AND
+        // `NullOrDisjointTypes` on `a.next = b`.
+        let base_ty = TyKind::Class("Base".to_string());
+        let sub_ty = TyKind::Class("Sub".to_string());
+        let mut layouts = BTreeMap::new();
+        let next_field = MirFieldLayout {
+            name: "next".to_string(),
+            ty: TyKind::nullable(sub_ty.clone()),
+            field_idx: 0,
+            slot_offset: 0,
+            num_slots: 1,
+            byte_offset: 24,
+            storage: MirFieldStorageKind::ArcPtr { tag: TAG_OBJECT },
+        };
+        layouts.insert(
+            "Base".to_string(),
+            MirTypeLayout {
+                super_class: None,
+                vtable_slots: Vec::new(),
+                name: "Base".to_string(),
+                type_id: 1,
+                is_structure: false,
+                header_bytes: 24,
+                num_slots: 1,
+                byte_size: 32,
+                flags: 0,
+                slot_tags: vec![TAG_OBJECT],
+                fields: vec![next_field.clone()],
+            },
+        );
+        layouts.insert(
+            "Sub".to_string(),
+            MirTypeLayout {
+                super_class: Some("Base".to_string()),
+                vtable_slots: Vec::new(),
+                name: "Sub".to_string(),
+                type_id: 2,
+                is_structure: false,
+                header_bytes: 24,
+                num_slots: 1,
+                byte_size: 32,
+                flags: META_MAY_CYCLE,
+                slot_tags: vec![TAG_OBJECT],
+                fields: vec![next_field],
+            },
+        );
+        let sccs = compute_type_sccs(&layouts);
+        // Confirm the preconditions of the #95 #1 counterexample:
+        assert!(!sccs.scc_of_class("Base").1);
+        assert!(sccs.scc_of_class("Sub").1);
+        assert_ne!(sccs.scc_of_class("Base").0, sccs.scc_of_class("Sub").0);
+
+        let func = MirFunction {
+            name: "make_cycle".to_string(),
+            sig: MirFuncSig {
+                params: vec![base_ty.clone(), sub_ty.clone()],
+                return_ty: TyKind::Void,
+            },
+            locals: vec![
+                local(0, "a", base_ty.clone()),
+                local(1, "b", sub_ty.clone()),
+                local(2, "dummy", TyKind::Void),
+            ],
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![store_stmt(2, MirOperand::Local(0), MirOperand::Local(1))],
+                terminator: Some(MirTerminator::ReturnVoid),
+            }],
+            is_closure_body: false,
+            is_async_resume: false,
+            moved_locals: HashSet::new(),
+        };
+        let mid = MidFunction::from_mir(&func).expect("mid");
+        let mut low = LowFunction::from_mid_with_abis(&mid, &layouts, None).expect("low");
+        let stats = analyze_and_attach_witnesses(
+            &mut low,
+            &mid,
+            &sccs,
+            None,
+            SsccElisionMode::Full,
+        )
+        .expect("acyclic witness pass must verify");
+        assert_eq!(
+            stats.eliminated_diffscc, 0,
+            "DiffScc MUST NOT fire on `a: Base; a.next = b: Sub`: {stats:?}"
+        );
+        assert_eq!(
+            stats.eliminated_leaf, 0,
+            "Leaf MUST NOT fire when value is cyclic Sub: {stats:?}"
+        );
+        assert_eq!(stats.emitted, 1, "barrier must remain emitted: {stats:?}");
+
+        // Now forge BOTH `DiffScc` and `NullOrDisjointTypes` witnesses and verify
+        // `LowVerifier` rejects BOTH!
+        let (store_blk, store_idx, rx_op, val_op, eff_tok) = low
+            .blocks
+            .iter()
+            .find_map(|b| {
+                b.instructions.iter().enumerate().find_map(|(idx, inst)| {
+                    if let LowOp::Call {
+                        callee: LowCallee::Runtime(name),
+                        args,
+                        ..
+                    } = &inst.op
+                    {
+                        if name == "talqor_intrinsic_obj_store_ptr" {
+                            return Some((
+                                b.id,
+                                idx,
+                                args[0].clone(),
+                                args[3].clone(),
+                                inst.effect_flow.expect("effect_flow").input,
+                            ));
+                        }
+                    }
+                    None
+                })
+            })
+            .expect("missing talqor_intrinsic_obj_store_ptr");
+
+        let mut low_forged_diffscc =
+            LowFunction::from_mid_with_abis(&mid, &layouts, None).expect("low_forged_diffscc");
+        let (base_scc, base_cyc) = sccs.scc_of_class("Base");
+        let (sub_scc, sub_cyc) = sccs.scc_of_class("Sub");
+        let forged_diffscc = LowProof {
+            id: 0 as LowProofId,
+            kind: LowProofKind::AcyclicStoreWitness {
+                receiver: rx_op.clone(),
+                value: val_op.clone(),
+                effect_token: eff_tok,
+                reason: AcyclicWitnessReason::DiffScc {
+                    receiver_scc: base_scc,
+                    receiver_cyclic: base_cyc,
+                    value_scc: sub_scc,
+                    value_cyclic: sub_cyc,
+                },
+            },
+            definition: LowProofDefinition {
+                block: store_blk,
+                instruction: store_idx,
+            },
+        };
+        assert!(
+            low_forged_diffscc
+                .attach_verified_proofs(vec![forged_diffscc])
+                .is_err(),
+            "LowVerifier R2 must reject forged DiffScc on `Base.next = Sub`"
+        );
+
+        let mut low_forged_disjoint =
+            LowFunction::from_mid_with_abis(&mid, &layouts, None).expect("low_forged_disjoint");
+        let forged_disjoint = LowProof {
+            id: 0 as LowProofId,
+            kind: LowProofKind::AcyclicStoreWitness {
+                receiver: rx_op,
+                value: val_op,
+                effect_token: eff_tok,
+                reason: AcyclicWitnessReason::UniqueOwnedDisjoint {
+                    non_alias: MayNotAliasReason::NullOrDisjointTypes,
+                },
+            },
+            definition: LowProofDefinition {
+                block: store_blk,
+                instruction: store_idx,
+            },
+        };
+        assert!(
+            low_forged_disjoint
+                .attach_verified_proofs(vec![forged_disjoint])
+                .is_err(),
+            "LowVerifier must reject forged NullOrDisjointTypes on `Base` vs `Sub`"
         );
     }
 }

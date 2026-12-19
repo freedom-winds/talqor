@@ -216,6 +216,7 @@ fn is_safe_to_delete_when_dead(rvalue: &MirRValue, locals: &[MirLocal]) -> bool 
             )
         }
         MirRValue::Call { .. }
+        | MirRValue::VirtualCall { .. }
         | MirRValue::ClosureCall { .. }
         | MirRValue::PrintInt(_)
         | MirRValue::PrintFloat(_)

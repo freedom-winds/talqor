@@ -117,7 +117,7 @@ fn operands_invariant(
 
 fn concrete_non_weak_obj_field<'a>(
     region: &'a MidMemoryRegion,
-    layouts: &BTreeMap<String, MirTypeLayout>,
+    layouts: &'a BTreeMap<String, MirTypeLayout>,
 ) -> Option<(&'a str, i64)> {
     let MidMemoryRegion::ObjField {
         class_name: Some(cls),
@@ -143,7 +143,7 @@ fn concrete_non_weak_obj_field<'a>(
     if is_inline_or_weak {
         return None;
     }
-    Some((cls.as_str(), *off))
+    Some((crate::mir::root_ancestor_class(cls.as_str(), layouts), *off))
 }
 
 fn read_region_if_hoistable(
@@ -197,7 +197,7 @@ fn inst_clobbers_region(
             if let Some(summary) = summaries.get(callee) {
                 if summary.effects.field_writes.precise {
                     if let Some((cls, off)) = concrete_non_weak_obj_field(region, layouts) {
-                        return summary.effects.may_write_obj_field(cls, off);
+                        return summary.effects.may_write_obj_field_in_layouts(cls, off, layouts);
                     }
                     match region {
                         MidMemoryRegion::ListLen
@@ -1047,6 +1047,8 @@ mod tests {
         layouts.insert(
             "State".into(),
             MirTypeLayout {
+                super_class: None,
+                vtable_slots: Vec::new(),
                 name: "State".into(),
                 type_id: 31,
                 is_structure: false,
@@ -1192,6 +1194,8 @@ mod tests {
         layouts.insert(
             "Holder".to_string(),
             MirTypeLayout {
+                super_class: None,
+                vtable_slots: Vec::new(),
                 name: "Holder".into(),
                 type_id: 31,
                 is_structure: false,

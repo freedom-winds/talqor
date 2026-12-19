@@ -1016,6 +1016,20 @@ fn render_rvalue(rvalue: &MirRValue) -> String {
             render_operand_list(args),
             ret_ty
         ),
+        MirRValue::VirtualCall {
+            receiver,
+            base_class,
+            vtable_slot,
+            args,
+            ret_ty,
+        } => format!(
+            "vcall {} as {}[slot {}]({}) -> {:?}",
+            render_operand(receiver),
+            base_class,
+            vtable_slot,
+            render_operand_list(args),
+            ret_ty
+        ),
         MirRValue::RuntimeCall {
             func, args, ret_ty, ..
         } => {

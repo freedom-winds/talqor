@@ -233,7 +233,7 @@ Notes:
 
 Users may define:
 
-- `class <Name> { ... }` (or `def class <Name> { ... }`)
+- `class <Name> [: <Base>] { ... }` (or `def class <Name> [: <Base>] { ... }`)
 - `struct <Name> { ... }` (or `def structure <Name> { ... }`)
 - `enum <Name> { ... }` (unit enums with integer discriminants and closed tagged-union payload enums)
 
@@ -954,7 +954,7 @@ Annotation = "@", Identifier ;
 ## 12.1 Syntax
 
 ```ebnf
-ClassDecl      = { Annotation }, ClassHead, Identifier, ClassBlock ;
+ClassDecl      = { Annotation }, ClassHead, Identifier, [ ":", Identifier ], ClassBlock ;
 ClassHead      = "class" | "def", "class" ;
 ClassBlock     = "{", { ClassMember }, "}" ;
 
@@ -968,10 +968,12 @@ FieldDecl      = { Annotation }, [ "private" ], [ "let" | "const" ], [ "weak" ],
                  ( ":", TypeRef, [ "=", Expr ] | "=", Expr ),
                  FieldEnd ;
 
-MethodDecl     = { Annotation }, [ "private" ], [ "async" ], FnHead, Identifier,
+MethodDecl     = { Annotation }, [ "private" ], [ "override" ], [ "async" ], FnHead, Identifier,
                  "(", [ ParamList ], ")",
                  [ "->", TypeRef ],
                  Block ;
+
+SuperCallExpr  = "super", ".", Identifier, "(", [ ArgumentList ], ")" ;
 ```
 
 ## 12.2 Example
@@ -1015,7 +1017,7 @@ class Point {
 8. `_init` does not write a return type, and may not explicitly `return <value>`;
 9. static methods do not receive `self`;
 10. private members (marked `@private` or prefixed with the contextual `private` modifier on `FieldDecl` or `MethodDecl`) may be accessed only inside the current class definition body; because `private` is a contextual member modifier rather than a reserved keyword, an identifier or field named `private` (e.g. `private: bool = false`, `self.private`) remains valid;
-11. v1 does not support class inheritance; use composition when reuse is needed;
+11. nominal single inheritance is supported on reference-type `class` declarations (`class Sub : Base { ... }`), where `Base` must be an in-scope `class` (value `struct` types cannot inherit or be subclassed, and inheritance chains must be acyclic); derived classes cannot shadow inherited field names, must mark overriding instance methods with the contextual `override` modifier (`override fn m(...)`, invariant parameter/return types and non-tightening visibility; `_init` and `@static` cannot be `override`), and may invoke direct non-virtual base methods via contextual `super.m(...)` / `super._init(...)` strictly inside derived instance methods or `_init` (standalone `super` values, `super.field`, and local `super` shadowing inside derived classes are rejected; see `docs/spec/semantics.md` §4.7 and ADR 0015);
 12. class instances may be created either via `ClassName(args)` or `new ClassName(args)`.
 
 ## 12.4 Member Access
@@ -1356,15 +1358,17 @@ v1 allows only the following implicit conversions:
 2. integers to floating point;
 3. `Character.char` to `str` (`Character.string`);
 4. `T` to `T?`;
-5. concrete numeric literals to the declared target numeric type (if representable).
+5. nominal `class` upcasts along a single-inheritance chain (`Sub` to `Base`, `Sub?` to `Base?`, `Sub` to `Base?`, and `Sub` to `Object`), which are zero-cost pointer identity conversions;
+6. concrete numeric literals to the declared target numeric type (if representable).
 
 ## 21.2 Forbidden Implicit Conversions
 
 1. `none` to a non-nullable type;
 2. floating point to integer;
-3. mutual conversion between different structures/classes;
-4. automatic conversion between `list` / `list[T]` and `vec` (`Dataset.vector`);
-5. mutual conversion between `bool` and integer.
+3. mutual conversion between different `struct` types or unrelated `class` types, or implicit downcasts (`Base` to `Sub`);
+4. covariant conversion between typed lists (`list[Sub]` to `list[Base]` or `list[Sub?]` to `list[Base?]` — `list[T]` is strictly invariant);
+5. automatic conversion between `list` / `list[T]` and `vec` (`Dataset.vector`);
+6. mutual conversion between `bool` and integer.
 
 ## 21.3 Explicit Conversion
 
@@ -1387,7 +1391,7 @@ let y = (Number.float64)(a)
 
 The following are reserved but do not enter v1 (through v1.8):
 
-- class inheritance
+- multiple class inheritance, mixins, and `struct` inheritance (single `class` inheritance is supported in v1.8)
 - user-defined generic type parameters on functions/classes/structs (built-in `list[T]` is supported in v1.8)
 - trait / interface
 - macro system

@@ -81,10 +81,12 @@ pub(super) fn lower_low_module_in_context<'ctx>(
         collect_list_layout_preserving_funcs(low_mod),
     );
     lowering.declare_runtime_functions();
+    lowering.declare_extern_functions(&low_mod.externs);
+    // Declare user functions BEFORE `TalqorTypeMeta` so vtable `.rodata` globals can embed
+    // relocatable function pointers directly (ADR 0015 §3.2).
+    lowering.declare_user_functions(low_mod);
     lowering.declare_type_metadata(&low_mod.type_layouts);
     lowering.declare_witness_site_table(&low_mod.witness_sites);
-    lowering.declare_extern_functions(&low_mod.externs);
-    lowering.declare_user_functions(low_mod);
 
     for func in &low_mod.functions {
         lowering.define_function(func, low_mod)?;
@@ -255,21 +257,45 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
 
     fn declare_type_metadata(&mut self, layouts: &BTreeMap<String, MirTypeLayout>) {
         let i64t = self.ctx.i64_type();
+        let ptr_ty = self.ctx.ptr_type(AddressSpace::default());
         for layout in layouts.values() {
             if self.type_meta.contains_key(&layout.type_id) {
                 continue;
             }
             let words = build_type_meta_words(layout);
-            let arr_ty = i64t.array_type(words.len() as u32);
             let word_vals: Vec<IntValue<'ctx>> = words
                 .iter()
                 .map(|&w| i64t.const_int(w as u64, true))
                 .collect();
-            let init = i64t.const_array(&word_vals);
+            let header_and_tags = i64t.const_array(&word_vals);
             let sym_name = type_meta_symbol_name(layout.type_id);
-            let global = self.module.add_global(arr_ty, None, &sym_name);
+            let global = if layout.vtable_slots.is_empty() {
+                let arr_ty = i64t.array_type(words.len() as u32);
+                let g = self.module.add_global(arr_ty, None, &sym_name);
+                g.set_initializer(&header_and_tags);
+                g
+            } else {
+                let fn_ptrs: Vec<PointerValue<'ctx>> = layout
+                    .vtable_slots
+                    .iter()
+                    .map(|slot| {
+                        self.user_funcs
+                            .get(slot.target_func.as_str())
+                            .map(|f| f.as_global_value().as_pointer_value())
+                            .unwrap_or_else(|| ptr_ty.const_null())
+                    })
+                    .collect();
+                let vtable_arr = ptr_ty.const_array(&fn_ptrs);
+                let struct_init = self
+                    .ctx
+                    .const_struct(&[header_and_tags.into(), vtable_arr.into()], false);
+                let g = self
+                    .module
+                    .add_global(struct_init.get_type(), None, &sym_name);
+                g.set_initializer(&struct_init);
+                g
+            };
             global.set_linkage(Linkage::Internal);
-            global.set_initializer(&init);
             global.set_constant(true);
             global.set_unnamed_addr(true);
             global.set_alignment(8);
@@ -390,6 +416,13 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
     fn declare_user_functions(&mut self, low_mod: &LowModule) {
         let mut func_addr_targets: HashSet<&str> = HashSet::new();
         let mut sig_by_name: HashMap<&str, &crate::mir::low::LowSignature> = HashMap::new();
+        for layout in low_mod.type_layouts.values() {
+            if !layout.is_structure {
+                for slot in &layout.vtable_slots {
+                    func_addr_targets.insert(slot.target_func.as_str());
+                }
+            }
+        }
         for func in &low_mod.functions {
             sig_by_name.insert(func.name.as_str(), &func.signature);
             for block in &func.blocks {
@@ -1982,6 +2015,134 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
                 }
             }
 
+            LowCallee::Virtual {
+                receiver,
+                base_class: _,
+                vtable_slot,
+            } => {
+                let ptr_ty = self.ctx.ptr_type(AddressSpace::default());
+                let rx_i64 = self
+                    .load_operand_as(func, receiver, values, i64t.into())
+                    .into_int_value();
+                let function = self.current_function();
+                let zero_i64 = i64t.const_zero();
+                let is_null = self
+                    .builder
+                    .build_int_compare(IntPredicate::EQ, rx_i64, zero_i64, "vcall_is_null")
+                    .expect("vcall null cmp");
+                let null_bb = self.ctx.append_basic_block(function, "vcall_null_err");
+                let dispatch_bb = self.ctx.append_basic_block(function, "vcall_dispatch");
+                let done_bb = self.ctx.append_basic_block(function, "vcall_done");
+                self.build_branch_weighted(is_null, null_bb, dispatch_bb, false);
+
+                self.builder.position_at_end(null_bb);
+                self.call_rt("talqor_null_obj_error", &[], true);
+                let null_end = self.builder.get_insert_block().expect("vcall null end");
+                self.builder
+                    .build_unconditional_branch(done_bb)
+                    .expect("vcall null br");
+
+                self.builder.position_at_end(dispatch_bb);
+                let rx_ptr = self.ptr_from_i64(rx_i64, "vcall_rx_ptr");
+                let vt_field_ptr = self.gep_i8(rx_ptr, 16, "vcall_vt_field");
+                // CRITICAL (ADR 0014 §3.3 & ADR 0015 §3.3): load of `[receiver + 16]` MUST be
+                // non-invariant because GC/weak/SSCC mutate low 3 header flag bits in place.
+                let raw_vt_val = self
+                    .builder
+                    .build_load(i64t, vt_field_ptr, "vcall_raw_vt")
+                    .expect("vcall load raw_vt");
+                if let Some(inst) = raw_vt_val.as_instruction_value() {
+                    let _ = inst.set_alignment(8);
+                }
+                let mask = i64t.const_int(runtime::HDR_VTABLE_PTR_MASK as u64, true);
+                let meta_i64 = self
+                    .builder
+                    .build_and(raw_vt_val.into_int_value(), mask, "vcall_meta_i64")
+                    .expect("vcall mask vt");
+                let meta_ptr = self.ptr_from_i64(meta_i64, "vcall_meta_ptr");
+
+                // Immutable `.rodata` `TalqorTypeMeta` loads (`!invariant.load`).
+                let inv_kind = self.ctx.get_kind_id("invariant.load");
+                let empty_md = self.ctx.metadata_node(&[]);
+
+                let ns_ptr = self.gep_i8(meta_ptr, 8, "vcall_ns_ptr");
+                let ns_val = self
+                    .builder
+                    .build_load(i64t, ns_ptr, "vcall_num_slots")
+                    .expect("vcall load num_slots");
+                if let Some(inst) = ns_val.as_instruction_value() {
+                    let _ = inst.set_alignment(8);
+                    let _ = inst.set_metadata(empty_md, inv_kind);
+                }
+                let word_idx = self
+                    .builder
+                    .build_int_add(
+                        ns_val.into_int_value(),
+                        i64t.const_int((4 + *vtable_slot) as u64, false),
+                        "vcall_word_idx",
+                    )
+                    .expect("vcall word_idx");
+                let byte_off = self
+                    .builder
+                    .build_left_shift(word_idx, i64t.const_int(3, false), "vcall_byte_off")
+                    .expect("vcall byte_off");
+                let fn_slot_ptr = unsafe {
+                    self.builder
+                        .build_in_bounds_gep(self.ctx.i8_type(), meta_ptr, &[byte_off], "vcall_slot")
+                }
+                .expect("vcall slot gep");
+                let fn_ptr_val = self
+                    .builder
+                    .build_load(ptr_ty, fn_slot_ptr, "vcall_fn_ptr")
+                    .expect("vcall load fn_ptr");
+                if let Some(inst) = fn_ptr_val.as_instruction_value() {
+                    let _ = inst.set_alignment(8);
+                    let _ = inst.set_metadata(empty_md, inv_kind);
+                }
+
+                let mut sig_params: Vec<BasicMetadataTypeEnum<'ctx>> =
+                    Vec::with_capacity(args.len());
+                for (i, a) in args.iter().enumerate() {
+                    let lt = abi_params.get(i).copied().unwrap_or(a.ty);
+                    sig_params.push(low_ty_to_llvm_meta(self.ctx, lt));
+                }
+                let fn_ty = fn_type_for_low(self.ctx, &sig_params, result_ty);
+                let mut call_args: Vec<BasicMetadataValueEnum<'ctx>> =
+                    Vec::with_capacity(args.len());
+                for (i, a) in args.iter().enumerate() {
+                    let lt = abi_params.get(i).copied().unwrap_or(a.ty);
+                    let v = self.load_operand_as(func, a, values, low_ty_to_llvm_basic(self.ctx, lt));
+                    call_args.push(v.into());
+                }
+                let call_name = if result_ty == LowType::Void { "" } else { "vcall" };
+                let site = self
+                    .builder
+                    .build_indirect_call(fn_ty, fn_ptr_val.into_pointer_value(), &call_args, call_name)
+                    .expect("vcall indirect call");
+                let call_val = if result_ty == LowType::Void {
+                    zero_i64.as_basic_value_enum()
+                } else {
+                    site.try_as_basic_value()
+                        .left()
+                        .unwrap_or_else(|| zero_i64.as_basic_value_enum())
+                };
+                let dispatch_end = self.builder.get_insert_block().expect("vcall dispatch end");
+                self.builder
+                    .build_unconditional_branch(done_bb)
+                    .expect("vcall dispatch br");
+
+                self.builder.position_at_end(done_bb);
+                if result_ty == LowType::Void {
+                    zero_i64.as_basic_value_enum()
+                } else {
+                    let phi_ty = low_ty_to_llvm_basic(self.ctx, result_ty);
+                    let zero_val = phi_ty.const_zero();
+                    let phi = self.builder.build_phi(phi_ty, "vcall_res").expect("vcall phi");
+                    phi.add_incoming(&[(&zero_val, null_end), (&call_val, dispatch_end)]);
+                    phi.as_basic_value()
+                }
+            }
+
             LowCallee::Closure(closure_op) => {
                 let closure_ptr = self.load_operand_as(func, closure_op, values, i64t.into());
                 let func_int = self
@@ -2286,7 +2447,10 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
                 }
             }
         }
-        self.tbaa.obj_field_leaf(self.ctx, class_name, offset)
+        // Use the root ancestor class name so `Base` and `Sub` prefix field accesses
+        // share the same TBAA leaf and never violate LLVM strict aliasing.
+        let root_class = crate::mir::root_ancestor_class(class_name.as_str(), &low_mod.type_layouts);
+        self.tbaa.obj_field_leaf(self.ctx, root_class, offset)
     }
 
     #[allow(clippy::too_many_arguments)]

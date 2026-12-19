@@ -982,6 +982,22 @@ fn apply_instruction_transfer(
                 }
             }
         }
+        MidRValue::VirtualCall { receiver, args, .. } => {
+            for op in std::iter::once(receiver).chain(args.iter()) {
+                if let Some(vid) = operand_value(op) {
+                    if tracked.contains(&vid) {
+                        demote_alias_group(
+                            vid,
+                            OwnershipState::Shared,
+                            alias_groups,
+                            group_members,
+                            state,
+                        );
+                        escapes.insert(vid);
+                    }
+                }
+            }
+        }
         MidRValue::Memory(MidMemoryOp::Store { address, value, .. }) => {
             if let Some(rx) = operand_value(address) {
                 demote_alias_group(
@@ -1046,7 +1062,7 @@ fn apply_instruction_transfer(
                     OwnershipState::Shared
                 }
             }
-            MidRValue::ClosureCall { .. } => OwnershipState::Shared,
+            MidRValue::ClosureCall { .. } | MidRValue::VirtualCall { .. } => OwnershipState::Shared,
             _ => OwnershipState::Borrowed,
         };
         state.insert(inst.result, res_state);
@@ -1134,6 +1150,9 @@ fn rvalue_operands(rvalue: &MidRValue) -> Vec<&MidOperand> {
         MidRValue::Call { args, .. } | MidRValue::RuntimeCall { args, .. } => args.iter().collect(),
         MidRValue::ClosureCall { closure, args, .. } => {
             std::iter::once(closure).chain(args).collect()
+        }
+        MidRValue::VirtualCall { receiver, args, .. } => {
+            std::iter::once(receiver).chain(args).collect()
         }
         MidRValue::Memory(mem) => match mem {
             MidMemoryOp::Load { address, .. } => vec![address],

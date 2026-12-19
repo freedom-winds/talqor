@@ -39,17 +39,40 @@ const MODULE_INLINE_BUDGET: usize = 384;
 const MAX_INLINE_DEPTH: usize = 4;
 const MAX_INLINES_PER_CALLER: usize = 16;
 
-fn find_recursive_functions(functions: &[MidFunction]) -> BTreeSet<String> {
+fn find_recursive_functions(
+    functions: &[MidFunction],
+    type_layouts: &BTreeMap<String, MirTypeLayout>,
+) -> BTreeSet<String> {
     let names: HashSet<&str> = functions.iter().map(|f| f.name.as_str()).collect();
+    let subclasses = super::devirt::build_subclass_map(type_layouts);
     let mut edges = HashMap::<&str, Vec<&str>>::new();
     for f in functions {
         let mut out = Vec::new();
         for b in &f.blocks {
             for inst in &b.instructions {
-                if let MidRValue::Call { func, .. } = &inst.rvalue {
-                    if let Some(&target) = names.get(func.as_str()) {
-                        out.push(target);
+                match &inst.rvalue {
+                    MidRValue::Call { func, .. } => {
+                        if let Some(&target) = names.get(func.as_str()) {
+                            out.push(target);
+                        }
                     }
+                    MidRValue::VirtualCall {
+                        base_class,
+                        vtable_slot,
+                        ..
+                    } => {
+                        for cls in super::devirt::transitive_subclasses(base_class, &subclasses) {
+                            if let Some(slot) = type_layouts
+                                .get(&cls)
+                                .and_then(|l| l.vtable_slots.get(*vtable_slot))
+                            {
+                                if let Some(&target) = names.get(slot.target_func.as_str()) {
+                                    out.push(target);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -382,7 +405,7 @@ pub fn run_mid_inliner(module: &mut MidModule) -> Vec<bool> {
         .collect();
 
     while budget > 0 {
-        let recursive = find_recursive_functions(&module.functions);
+        let recursive = find_recursive_functions(&module.functions, &module.type_layouts);
         let name_to_idx: HashMap<String, usize> = module
             .functions
             .iter()
@@ -392,6 +415,11 @@ pub fn run_mid_inliner(module: &mut MidModule) -> Vec<bool> {
 
         let mut direct_call_counts: HashMap<String, usize> = HashMap::new();
         let mut addr_taken: HashSet<String> = HashSet::new();
+        for layout in module.type_layouts.values() {
+            for slot in &layout.vtable_slots {
+                addr_taken.insert(slot.target_func.clone());
+            }
+        }
         for f in &module.functions {
             for b in &f.blocks {
                 for inst in &b.instructions {

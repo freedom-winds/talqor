@@ -141,6 +141,7 @@ pub struct TypeRef {
 pub struct FunctionDecl {
     pub annotations: Vec<Annotation>,
     pub is_async: bool,
+    pub is_override: bool,
     pub name: Spanned<String>,
     pub params: Vec<Param>,
     pub return_type: Option<TypeRef>,
@@ -175,6 +176,7 @@ pub struct Param {
 pub struct ClassDecl {
     pub annotations: Vec<Annotation>,
     pub name: Spanned<String>,
+    pub super_class: Option<Spanned<String>>,
     pub members: Vec<ClassMember>,
     pub span: Span,
 }

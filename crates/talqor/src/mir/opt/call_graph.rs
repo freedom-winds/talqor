@@ -196,7 +196,9 @@ pub(crate) fn has_exception_heavy_path(func: &MirFunction) -> bool {
                         RuntimeEffect::MayRaise | RuntimeEffect::Impure
                     )
             }
-            MirStmt::Assign(_, MirRValue::ClosureCall { .. }) => true,
+            MirStmt::Assign(_, MirRValue::ClosureCall { .. } | MirRValue::VirtualCall { .. }) => {
+                true
+            }
             MirStmt::Assign(_, _) => false,
         })
     })
@@ -344,6 +346,7 @@ fn is_pure_helper_body(func: &MirFunction) -> bool {
                 }
                 MirRValue::Call { .. }
                 | MirRValue::ClosureCall { .. }
+                | MirRValue::VirtualCall { .. }
                 | MirRValue::PrintInt(_)
                 | MirRValue::PrintFloat(_)
                 | MirRValue::PrintBool(_)

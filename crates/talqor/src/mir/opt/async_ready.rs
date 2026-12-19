@@ -90,10 +90,14 @@ pub fn analyze_async_readiness(func: &MirFunction) -> AsyncReadiness {
                         task_value_defs.insert(*dst, "task");
                     }
                 }
-                MirRValue::Call { ret_ty, .. } if *ret_ty == TyKind::Task => {
+                MirRValue::Call { ret_ty, .. } | MirRValue::VirtualCall { ret_ty, .. }
+                    if *ret_ty == TyKind::Task =>
+                {
                     task_value_defs.insert(*dst, "task");
                 }
-                MirRValue::Call { .. } | MirRValue::ClosureCall { .. } => {
+                MirRValue::Call { .. }
+                | MirRValue::VirtualCall { .. }
+                | MirRValue::ClosureCall { .. } => {
                     has_side_effect = true;
                 }
                 MirRValue::BinaryOp(crate::ast::BinaryOp::Eq, left, right, _) => {

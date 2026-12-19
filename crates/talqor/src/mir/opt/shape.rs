@@ -117,7 +117,7 @@ pub fn apply_shape_statement(analysis: &mut ShapeAnalysis, stmt: &MirStmt) {
         }
     } else if matches!(
         rvalue,
-        MirRValue::Call { .. } | MirRValue::ClosureCall { .. }
+        MirRValue::Call { .. } | MirRValue::VirtualCall { .. } | MirRValue::ClosureCall { .. }
     ) {
         invalidate_known_shapes(
             analysis,
@@ -211,6 +211,7 @@ fn infer_rvalue_shape(rvalue: &MirRValue, analysis: &ShapeAnalysis) -> Option<Ru
         MirRValue::StringBuilderAppendLiteral { .. } => Some(RuntimeShape::StringBuilderCandidate),
         MirRValue::RuntimeCall { func, args, .. } => runtime_call_shape(func, args),
         MirRValue::Call { .. }
+        | MirRValue::VirtualCall { .. }
         | MirRValue::ClosureCall { .. }
         | MirRValue::FuncAddr(_)
         | MirRValue::BinaryOp(_, _, _, _)

@@ -149,8 +149,14 @@ impl<M: Module> CraneliftCompiler<M> {
     /// Compile a pre-verified `LowModule` directly via `low_clif`.
     fn compile_low_module(&mut self, low_mod: &crate::mir::low::LowModule) -> Result<(), String> {
         self.declare_runtime_functions()?;
-        self.declare_type_metadata_layouts(&low_mod.type_layouts)?;
         self.declare_extern_functions(&low_mod.externs)?;
+        // Declare all user functions BEFORE `TalqorTypeMeta` so vtable entries can attach
+        // relocatable `write_function_addr` references (ADR 0015 §3.2).
+        for func in &low_mod.functions {
+            let fid = low_clif::declare_low_function(&mut self.module, func)?;
+            self.compiled_funcs.insert(func.name.clone(), fid);
+        }
+        self.declare_type_metadata_layouts(&low_mod.type_layouts)?;
         let sscc_flags = low_clif::LowSsccCodegenFlags {
             compress_scc: self.codegen_cfg.sscc_compress_scc,
             diag_cycles: self.codegen_cfg.sscc_diag_cycles,
@@ -160,10 +166,6 @@ impl<M: Module> CraneliftCompiler<M> {
         } else {
             None
         };
-        for func in &low_mod.functions {
-            let fid = low_clif::declare_low_function(&mut self.module, func)?;
-            self.compiled_funcs.insert(func.name.clone(), fid);
-        }
         let mut string_pool = low_clif::LowClifStringPool::default();
         for func in &low_mod.functions {
             let fid = self.compiled_funcs[&func.name];
@@ -186,7 +188,8 @@ impl<M: Module> CraneliftCompiler<M> {
         Ok(())
     }
 
-    /// Emit 8-byte-aligned local read-only `TalqorTypeMeta` data symbols for all nominal layouts.
+    /// Emit 8-byte-aligned local read-only `TalqorTypeMeta` data symbols for all nominal layouts,
+    /// including relocatable trailing `vtable_fn_ptrs: [usize; vtable_len]` entries (ADR 0015 §3.2).
     fn declare_type_metadata_layouts(
         &mut self,
         type_layouts: &BTreeMap<String, MirTypeLayout>,
@@ -196,9 +199,13 @@ impl<M: Module> CraneliftCompiler<M> {
                 continue;
             }
             let words = build_type_meta_words(layout);
-            let mut bytes = Vec::with_capacity(words.len() * 8);
-            for word in words {
+            let total_words = words.len() + layout.vtable_slots.len();
+            let mut bytes = Vec::with_capacity(total_words * 8);
+            for word in &words {
                 bytes.extend_from_slice(&word.to_ne_bytes());
+            }
+            for _ in &layout.vtable_slots {
+                bytes.extend_from_slice(&0u64.to_ne_bytes());
             }
             let sym_name = type_meta_symbol_name(layout.type_id);
             let data_id = self
@@ -208,6 +215,18 @@ impl<M: Module> CraneliftCompiler<M> {
             let mut desc = DataDescription::new();
             desc.set_align(8);
             desc.define(bytes.into_boxed_slice());
+            let vtable_base_word = words.len();
+            for slot in &layout.vtable_slots {
+                let func_id = *self.compiled_funcs.get(&slot.target_func).ok_or_else(|| {
+                    format!(
+                        "define type meta {} ({}): missing vtable target function '{}'",
+                        sym_name, layout.name, slot.target_func
+                    )
+                })?;
+                let func_ref = self.module.declare_func_in_data(func_id, &mut desc);
+                let byte_offset = ((vtable_base_word + slot.slot_idx) * 8) as u32;
+                desc.write_function_addr(byte_offset, func_ref);
+            }
             self.module
                 .define_data(data_id, &desc)
                 .map_err(|e| format!("define type meta {}: {}", sym_name, e))?;
@@ -2350,7 +2369,7 @@ pub(super) fn build_type_meta_words(layout: &MirTypeLayout) -> Vec<i64> {
     words.push(layout.type_id);
     words.push(layout.slot_tags.len() as i64);
     words.push(flags);
-    words.push(0i64);
+    words.push(layout.vtable_slots.len() as i64);
     words.extend_from_slice(&layout.slot_tags);
     words
 }
@@ -2811,6 +2830,12 @@ fn for_each_rvalue_operand(rvalue: &MirRValue, mut f: impl FnMut(&MirOperand)) {
         }
         MirRValue::ClosureCall { closure, args, .. } => {
             f(closure);
+            for arg in args {
+                f(arg);
+            }
+        }
+        MirRValue::VirtualCall { receiver, args, .. } => {
+            f(receiver);
             for arg in args {
                 f(arg);
             }
@@ -4132,6 +4157,8 @@ mod tests {
         jit_type_layouts.insert(
             "Struct500".into(),
             MirTypeLayout {
+                super_class: None,
+                vtable_slots: Vec::new(),
                 name: "Struct500".into(),
                 type_id: 500,
                 is_structure: true,
@@ -4599,6 +4626,8 @@ mod tests {
         type_layouts.insert(
             "Outer900".into(),
             MirTypeLayout {
+                super_class: None,
+                vtable_slots: Vec::new(),
                 name: "Outer900".into(),
                 type_id: 900,
                 is_structure: true,

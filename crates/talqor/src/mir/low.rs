@@ -608,6 +608,11 @@ pub enum LowCallee {
     Direct(String),
     Runtime(String),
     Closure(LowOperand),
+    Virtual {
+        receiver: LowOperand,
+        base_class: String,
+        vtable_slot: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1164,6 +1169,59 @@ impl<'a> LowBuilder<'a> {
                 arg_types,
                 ret_ty,
             } => self.lower_runtime_call(block, index, func, args, arg_types, ret_ty)?,
+            MidRValue::VirtualCall {
+                receiver,
+                base_class,
+                vtable_slot,
+                args,
+                arg_types,
+                ret_ty,
+            } => {
+                let mut abi = explicit_call_abi(
+                    CallConvention::Talqor,
+                    arg_types,
+                    ret_ty,
+                    false,
+                    self.type_layouts,
+                );
+                if let Some(call_abis) = self.call_abis {
+                    if let Some(slot) = self
+                        .type_layouts
+                        .get(base_class)
+                        .and_then(|l| l.vtable_slots.get(*vtable_slot))
+                    {
+                        if let Some(summary) = call_abis.get(&slot.target_func) {
+                            if summary.param_ownership.len() == args.len()
+                                && summary.param_access.len() == args.len()
+                            {
+                                abi.argument_access = summary.param_access.clone();
+                                abi.param_ownership = summary
+                                    .param_ownership
+                                    .iter()
+                                    .map(|o| match o {
+                                        ParamOwnership::Move | ParamOwnership::MoveUnique => {
+                                            ParamOwnership::Borrowed
+                                        }
+                                        other => *other,
+                                    })
+                                    .collect();
+                                abi.return_ownership = summary.return_ownership;
+                                abi.returns_fresh =
+                                    matches!(summary.return_ownership, ReturnOwnership::Fresh);
+                            }
+                        }
+                    }
+                }
+                LowOp::Call {
+                    callee: LowCallee::Virtual {
+                        receiver: self.lower_operand(receiver),
+                        base_class: base_class.clone(),
+                        vtable_slot: *vtable_slot,
+                    },
+                    args: self.lower_operands(args),
+                    abi,
+                }
+            }
             MidRValue::ClosureCall {
                 closure,
                 args,
@@ -1953,6 +2011,91 @@ pub fn verify_type_layouts(layouts: &BTreeMap<String, MirTypeLayout>) -> Result<
                 !has_arc_or_dynamic
             ));
         }
+
+        // ADR 0015 §2.3: single-inheritance & vtable layout invariants.
+        if layout.is_structure {
+            if layout.super_class.is_some() {
+                return Err(format!(
+                    "type layout '{key}': value struct cannot declare super_class"
+                ));
+            }
+            if !layout.vtable_slots.is_empty() {
+                return Err(format!(
+                    "type layout '{key}': value struct must have empty vtable_slots"
+                ));
+            }
+        }
+        for (v_idx, slot) in layout.vtable_slots.iter().enumerate() {
+            if slot.slot_idx != v_idx {
+                return Err(format!(
+                    "type layout '{key}': vtable slot '{}' has slot_idx {}, expected {v_idx}",
+                    slot.method_name, slot.slot_idx
+                ));
+            }
+        }
+        if let Some(ref base_name) = layout.super_class {
+            let base = layouts.get(base_name).ok_or_else(|| {
+                format!(
+                    "type layout '{key}': super_class '{base_name}' missing from type_layouts"
+                )
+            })?;
+            if base.is_structure {
+                return Err(format!(
+                    "type layout '{key}': super_class '{base_name}' cannot be a value struct"
+                ));
+            }
+            // Acyclic inheritance check.
+            let mut walk = Some(base_name.as_str());
+            let mut seen = HashSet::new();
+            seen.insert(key.as_str());
+            while let Some(cur) = walk {
+                if !seen.insert(cur) {
+                    return Err(format!(
+                        "type layout '{key}': cyclic super_class chain involving '{cur}'"
+                    ));
+                }
+                walk = layouts
+                    .get(cur)
+                    .and_then(|l| l.super_class.as_deref());
+            }
+            // Prefix field & slot_tags invariant (`0..K`).
+            if layout.fields.len() < base.fields.len() || layout.num_slots < base.num_slots {
+                return Err(format!(
+                    "type layout '{key}': fewer fields/slots than super_class '{base_name}'"
+                ));
+            }
+            for (i, base_field) in base.fields.iter().enumerate() {
+                if layout.fields[i] != *base_field {
+                    return Err(format!(
+                        "type layout '{key}': inherited field #{i} does not match prefix of '{base_name}'"
+                    ));
+                }
+            }
+            if layout.slot_tags[..base.num_slots] != base.slot_tags[..] {
+                return Err(format!(
+                    "type layout '{key}': slot_tags prefix does not match super_class '{base_name}'"
+                ));
+            }
+            // Vtable prefix invariant (`0..V_base`).
+            if layout.vtable_slots.len() < base.vtable_slots.len() {
+                return Err(format!(
+                    "type layout '{key}': fewer vtable slots ({}) than super_class '{base_name}' ({})",
+                    layout.vtable_slots.len(),
+                    base.vtable_slots.len()
+                ));
+            }
+            for (v, base_slot) in base.vtable_slots.iter().enumerate() {
+                let sub_slot = &layout.vtable_slots[v];
+                if sub_slot.slot_idx != v
+                    || sub_slot.method_name != base_slot.method_name
+                    || sub_slot.declaring_class != base_slot.declaring_class
+                {
+                    return Err(format!(
+                        "type layout '{key}': vtable slot #{v} does not match prefix of '{base_name}'"
+                    ));
+                }
+            }
+        }
     }
 
     let mut inline_state = HashMap::<&str, u8>::new();
@@ -2084,6 +2227,7 @@ struct LowVerifier<'a> {
     function: &'a LowFunction,
     predecessors: Vec<BTreeSet<BlockId>>,
     dominators: Vec<BTreeSet<BlockId>>,
+    type_sccs: crate::mir::opt::TypeSccGraph,
 }
 
 impl<'a> LowVerifier<'a> {
@@ -2091,6 +2235,7 @@ impl<'a> LowVerifier<'a> {
         if function.blocks.is_empty() {
             return Err(Self::error(function, "function has no entry block"));
         }
+        let type_sccs = crate::mir::opt::compute_type_sccs(&function.type_layouts);
         let mut predecessors = vec![BTreeSet::new(); function.blocks.len()];
         for (index, block) in function.blocks.iter().enumerate() {
             if block.id as usize != index {
@@ -2141,6 +2286,7 @@ impl<'a> LowVerifier<'a> {
             function,
             predecessors,
             dominators,
+            type_sccs,
         })
     }
 
@@ -2838,6 +2984,80 @@ impl<'a> LowVerifier<'a> {
                 operands.extend(args);
                 if let LowCallee::Closure(value) = callee {
                     operands.push(value);
+                } else if let LowCallee::Virtual {
+                    receiver,
+                    base_class,
+                    vtable_slot,
+                } = callee
+                {
+                    operands.push(receiver);
+                    if receiver.ty != LowType::Pointer(LowPointerKind::Object) {
+                        return self.fail(format!(
+                            "virtual call receiver must have Object pointer type, found {:?} at {}",
+                            receiver.ty,
+                            site.display()
+                        ));
+                    }
+                    let Some(base_layout) = self.function.type_layouts.get(base_class) else {
+                        return self.fail(format!(
+                            "virtual call references unknown base class '{base_class}' at {}",
+                            site.display()
+                        ));
+                    };
+                    if base_layout.is_structure {
+                        return self.fail(format!(
+                            "virtual call cannot dispatch on value struct '{base_class}' at {}",
+                            site.display()
+                        ));
+                    }
+                    if *vtable_slot >= base_layout.vtable_slots.len() {
+                        return self.fail(format!(
+                            "virtual call vtable_slot {vtable_slot} out of bounds for '{base_class}' (len {}) at {}",
+                            base_layout.vtable_slots.len(),
+                            site.display()
+                        ));
+                    }
+                    let rx_idx = if args
+                        .first()
+                        .is_some_and(|a| a.ty == LowType::Pointer(LowPointerKind::StructSlot))
+                        && abi.return_ty == LowType::Void
+                    {
+                        1
+                    } else {
+                        0
+                    };
+                    if args.get(rx_idx) != Some(receiver) {
+                        return self.fail(format!(
+                            "virtual call receiver must match args[{rx_idx}] at {}",
+                            site.display()
+                        ));
+                    }
+                    if let Some(src_ty) = self.source_ty(receiver) {
+                        let valid_rx = match src_ty.non_null() {
+                            TyKind::Object | TyKind::Any => true,
+                            TyKind::Class(rc) => is_class_subtype_or_eq(
+                                rc,
+                                base_class,
+                                &self.function.type_layouts,
+                            ),
+                            _ => false,
+                        };
+                        if !valid_rx {
+                            return self.fail(format!(
+                                "virtual call receiver static type '{}' is not a subtype of '{base_class}' at {}",
+                                src_ty,
+                                site.display()
+                            ));
+                        }
+                    }
+                    if abi.param_ownership.iter().any(|o| {
+                        matches!(o, ParamOwnership::Move | ParamOwnership::MoveUnique)
+                    }) {
+                        return self.fail(format!(
+                            "virtual call ABI cannot use Move/MoveUnique parameter ownership at {}",
+                            site.display()
+                        ));
+                    }
                 }
                 if abi.params.len() != args.len()
                     || abi.argument_access.len() != args.len()
@@ -3428,6 +3648,23 @@ impl<'a> LowVerifier<'a> {
                 if exp_rx_scc == SCC_ID_UNIVERSAL || exp_val_scc == SCC_ID_UNIVERSAL {
                     return self.fail(format!(
                         "acyclic store witness p{} DiffScc rejects universal SCC operand ({exp_rx_scc} vs {exp_val_scc})",
+                        proof.id
+                    ));
+                }
+                // ADR 0015 §5.1 / `#95` #1: subtype-quantified DiffScc soundness check.
+                // Under one-way `(v_Base, v_Sub)` edges, a receiver typed `Base` can hold a
+                // runtime instance of any subtype `R' <=: Base` that lies in `exp_val_scc`
+                // (e.g. `class Base { next: Sub? }; class Sub : Base {}`). Reject `DiffScc`
+                // unless EVERY subtype `R' <=: T_receiver` is disjoint from `exp_val_scc`.
+                if !receiver_subtypes_safe_for_diff_scc(
+                    self.source_ty(receiver),
+                    exp_val_scc,
+                    exp_val_cyc,
+                    &self.function.type_layouts,
+                    graph,
+                ) {
+                    return self.fail(format!(
+                        "acyclic store witness p{} DiffScc rejected: a subtype of receiver shares cyclic/universal SCC {exp_val_scc} with stored value",
                         proof.id
                     ));
                 }
@@ -5957,6 +6194,9 @@ impl<'a> LowVerifier<'a> {
     }
 
     fn ty_is_leaf(&self, ty: &TyKind, active: &mut HashSet<String>) -> bool {
+        if !self.type_sccs.is_leaf_ty(ty) {
+            return false;
+        }
         match ty {
             TyKind::Int64
             | TyKind::Float64
@@ -5985,25 +6225,7 @@ impl<'a> LowVerifier<'a> {
                     .function
                     .type_layouts
                     .get(name)
-                    .is_some_and(|layout| {
-                        (layout.flags & crate::runtime::META_MAY_CYCLE) == 0
-                            && layout.fields.iter().all(|field| match &field.storage {
-                                MirFieldStorageKind::ScalarI64
-                                | MirFieldStorageKind::ScalarF64
-                                | MirFieldStorageKind::ScalarBool
-                                | MirFieldStorageKind::ScalarNullable
-                                | MirFieldStorageKind::WeakPtr => true,
-                                MirFieldStorageKind::DynamicAny => false,
-                                MirFieldStorageKind::InlineStruct { struct_name, .. } => self
-                                    .ty_is_leaf(&TyKind::Class(struct_name.clone()), active),
-                                MirFieldStorageKind::ArcPtr { .. } => {
-                                    self.ty_is_leaf(&field.ty, active)
-                                }
-                                MirFieldStorageKind::EnumPayload { payload_tys } => payload_tys
-                                    .iter()
-                                    .all(|pty| self.ty_is_leaf(pty, active)),
-                            })
-                    });
+                    .is_some_and(|layout| (layout.flags & crate::runtime::META_MAY_CYCLE) == 0);
                 active.remove(name);
                 ok
             }
@@ -6539,6 +6761,11 @@ fn inst_may_escape_or_alias_or_retain(
                     return true;
                 }
             }
+            if let LowCallee::Virtual { receiver, .. } = callee {
+                if operand_in_aliases(receiver, aliases) {
+                    return true;
+                }
+            }
             if let LowCallee::Runtime(name) = callee {
                 if matches!(
                     name.as_str(),
@@ -6771,6 +6998,8 @@ fn visit_low_op_operands(op: &LowOp, f: &mut impl FnMut(&LowOperand)) {
         LowOp::Call { callee, args, .. } => {
             if let LowCallee::Closure(c) = callee {
                 f(c);
+            } else if let LowCallee::Virtual { receiver, .. } = callee {
+                f(receiver);
             }
             for arg in args {
                 f(arg);
@@ -6884,6 +7113,115 @@ fn concrete_type_discriminant(ty: &TyKind, layouts: &BTreeMap<String, MirTypeLay
     }
 }
 
+/// Returns `true` iff `sub == sup` or walking `layouts[cur].super_class` reaches
+/// `sup` along a valid acyclic reference-class inheritance chain.
+pub(crate) fn is_class_subtype_or_eq(
+    sub: &str,
+    sup: &str,
+    layouts: &BTreeMap<String, MirTypeLayout>,
+) -> bool {
+    if sub == sup {
+        return true;
+    }
+    let Some(sub_layout) = layouts.get(sub) else {
+        return false;
+    };
+    let Some(sup_layout) = layouts.get(sup) else {
+        return false;
+    };
+    if sub_layout.is_structure || sup_layout.is_structure {
+        return false;
+    }
+    let mut cur = sub;
+    let mut visited = HashSet::new();
+    visited.insert(cur);
+    while let Some(next) = layouts
+        .get(cur)
+        .and_then(|l| l.super_class.as_deref())
+    {
+        if next == sup {
+            return true;
+        }
+        if !visited.insert(next) {
+            return false;
+        }
+        cur = next;
+    }
+    false
+}
+
+/// Fail-closed overlap test for `NullOrDisjointTypes`: returns `true` if `a` and `b`
+/// can refer to the same runtime instance (equal, one is a subtype of the other, or
+/// either has missing/malformed/cyclic layout metadata).
+pub(crate) fn classes_may_overlap(
+    a: &str,
+    b: &str,
+    layouts: &BTreeMap<String, MirTypeLayout>,
+) -> bool {
+    if a == b {
+        return true;
+    }
+    let (Some(la), Some(lb)) = (layouts.get(a), layouts.get(b)) else {
+        return true;
+    };
+    let has_valid_acyclic_chain = |start: &str| -> bool {
+        let mut cur = start;
+        let mut seen = HashSet::new();
+        seen.insert(cur);
+        while let Some(next) = layouts.get(cur).and_then(|l| l.super_class.as_deref()) {
+            if !layouts.contains_key(next) || !seen.insert(next) {
+                return false;
+            }
+            cur = next;
+        }
+        true
+    };
+    if !has_valid_acyclic_chain(a) || !has_valid_acyclic_chain(b) {
+        return true;
+    }
+    if la.is_structure || lb.is_structure {
+        return false;
+    }
+    is_class_subtype_or_eq(a, b, layouts) || is_class_subtype_or_eq(b, a, layouts)
+}
+
+/// ADR 0015 §5.1 (`#95` #1): under one-way `(v_Base, v_Sub)` edges in `G_T`, a store
+/// `u.f = v` through a `Base`-typed receiver can execute on any concrete subtype `R' <=: Base`.
+/// `DiffScc` is sound iff `val_scc != SCC_ID_UNIVERSAL` and every concrete subtype `R' <=: T_rx`
+/// satisfies `scc_id(R') != SCC_ID_UNIVERSAL` and `!(is_cyclic(R') && val_cyc && scc_id(R') == val_scc)`.
+pub(crate) fn receiver_subtypes_safe_for_diff_scc(
+    rx_ty: Option<&TyKind>,
+    val_scc: SccId,
+    val_cyc: bool,
+    layouts: &BTreeMap<String, MirTypeLayout>,
+    sccs: &TypeSccGraph,
+) -> bool {
+    if val_scc == SCC_ID_UNIVERSAL {
+        return false;
+    }
+    let Some(ty) = rx_ty else {
+        return false;
+    };
+    match ty.non_null() {
+        TyKind::Class(base_name) => {
+            if !layouts.contains_key(base_name) {
+                return false;
+            }
+            for candidate in layouts.keys() {
+                if is_class_subtype_or_eq(candidate, base_name, layouts) {
+                    let (r_scc, r_cyc) = sccs.scc_of_class(candidate);
+                    if r_scc == SCC_ID_UNIVERSAL || (r_cyc && val_cyc && r_scc == val_scc) {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+        // `list[T]` is strictly invariant in Talqor; other closed non-class types have no subtypes.
+        _ => true,
+    }
+}
+
 fn concrete_types_disjoint(
     left: &TyKind,
     right: &TyKind,
@@ -6901,7 +7239,7 @@ fn concrete_types_disjoint(
         return true;
     }
     match (a, b) {
-        (TyKind::Class(na), TyKind::Class(nb)) => na != nb,
+        (TyKind::Class(na), TyKind::Class(nb)) => !classes_may_overlap(na, nb, layouts),
         (TyKind::Enum(na), TyKind::Enum(nb)) => na != nb,
         (TyKind::List(ea), TyKind::List(eb)) => concrete_types_disjoint(ea, eb, layouts),
         _ => false,
@@ -7560,6 +7898,8 @@ mod tests {
         layouts.insert(
             "Point".into(),
             MirTypeLayout {
+                super_class: None,
+                vtable_slots: Vec::new(),
                 name: "Point".into(),
                 type_id: 1,
                 is_structure: true,
@@ -7726,6 +8066,8 @@ mod tests {
         layouts.insert(
             "Point".into(),
             MirTypeLayout {
+                super_class: None,
+                vtable_slots: Vec::new(),
                 name: "Point".into(),
                 type_id: 1,
                 is_structure: true,
@@ -8206,6 +8548,8 @@ mod tests {
         layouts.insert(
             "Point".into(),
             MirTypeLayout {
+                super_class: None,
+                vtable_slots: Vec::new(),
                 name: "Point".into(),
                 type_id: 1,
                 is_structure: true,
@@ -8322,6 +8666,8 @@ mod tests {
         layouts.insert(
             "Point".into(),
             MirTypeLayout {
+                super_class: None,
+                vtable_slots: Vec::new(),
                 name: "Point".into(),
                 type_id: 1,
                 is_structure: true,
@@ -8344,6 +8690,8 @@ mod tests {
         layouts.insert(
             "Node".into(),
             MirTypeLayout {
+                super_class: None,
+                vtable_slots: Vec::new(),
                 name: "Node".into(),
                 type_id: 2,
                 is_structure: false,
@@ -8379,6 +8727,8 @@ mod tests {
         layouts.insert(
             "Wrapper".into(),
             MirTypeLayout {
+                super_class: None,
+                vtable_slots: Vec::new(),
                 name: "Wrapper".into(),
                 type_id: 3,
                 is_structure: false,
@@ -8403,6 +8753,8 @@ mod tests {
         layouts.insert(
             "LeafBox".into(),
             MirTypeLayout {
+                super_class: None,
+                vtable_slots: Vec::new(),
                 name: "LeafBox".into(),
                 type_id: 4,
                 is_structure: false,
@@ -8453,6 +8805,8 @@ mod tests {
         weak_struct.insert(
             "BadStruct".into(),
             MirTypeLayout {
+                super_class: None,
+                vtable_slots: Vec::new(),
                 name: "BadStruct".into(),
                 type_id: 5,
                 is_structure: true,
@@ -8490,6 +8844,8 @@ mod tests {
         layouts.insert(
             "Leaf".into(),
             MirTypeLayout {
+                super_class: None,
+                vtable_slots: Vec::new(),
                 name: "Leaf".into(),
                 type_id: 10,
                 is_structure: false,
@@ -8513,6 +8869,8 @@ mod tests {
             layouts.insert(
                 name.into(),
                 MirTypeLayout {
+                    super_class: None,
+                    vtable_slots: Vec::new(),
                     name: name.into(),
                     type_id,
                     is_structure: false,
@@ -9291,6 +9649,8 @@ mod tests {
         dyn_layouts.insert(
             "DynBox".into(),
             MirTypeLayout {
+                super_class: None,
+                vtable_slots: Vec::new(),
                 name: "DynBox".into(),
                 type_id: 13,
                 is_structure: false,
@@ -9802,6 +10162,8 @@ mod tests {
         layouts.insert(
             "Point".into(),
             MirTypeLayout {
+                super_class: None,
+                vtable_slots: Vec::new(),
                 name: "Point".into(),
                 type_id: 1,
                 is_structure: true,

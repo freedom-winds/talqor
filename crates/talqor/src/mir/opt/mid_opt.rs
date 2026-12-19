@@ -23,6 +23,7 @@ use crate::mir::{
 };
 
 use super::call_summary::{analyze_module_summaries, CallSummary};
+use super::devirt::run_mid_devirt;
 use super::effect::{classify_runtime_call, RuntimeEffect};
 use super::mid_bce::{run_mid_bce, MidBceProof};
 use super::mid_gvn::run_mid_gvn;
@@ -100,10 +101,24 @@ impl MirPass for MidOptPass {
             fn_changed[i] |= run_verified(func, run_mid_sccp);
         }
 
+        // Closed-world CHA/RTA devirtualization (`devirt -> mid_inline -> devirt`, ADR 0015 §4).
+        let devirt_1 = run_mid_devirt(&mut mid_module);
+        for (i, did) in devirt_1.into_iter().enumerate() {
+            fn_changed[i] |= did;
+        }
+
         if ctx.enable_inlining {
             let inlined = run_mid_inliner(&mut mid_module);
+            let mut any_inlined = false;
             for (i, did_inline) in inlined.into_iter().enumerate() {
                 fn_changed[i] |= did_inline;
+                any_inlined |= did_inline;
+            }
+            if any_inlined {
+                let devirt_2 = run_mid_devirt(&mut mid_module);
+                for (i, did) in devirt_2.into_iter().enumerate() {
+                    fn_changed[i] |= did;
+                }
             }
         }
 
@@ -210,6 +225,7 @@ pub(crate) fn compute_mid_effect(rvalue: &MidRValue) -> MidEffectKind {
         | MidRValue::PrintStr(_)
         | MidRValue::StringBuilderAppendLiteral { .. } => MidEffectKind::Write,
         MidRValue::Call { .. }
+        | MidRValue::VirtualCall { .. }
         | MidRValue::RuntimeCall { .. }
         | MidRValue::ClosureCall { .. }
         | MidRValue::PowInt(..)
@@ -326,6 +342,12 @@ pub(crate) fn for_each_rvalue_operand<'a>(rvalue: &'a MidRValue, mut f: impl FnM
                 f(arg);
             }
         }
+        MidRValue::VirtualCall { receiver, args, .. } => {
+            f(receiver);
+            for arg in args {
+                f(arg);
+            }
+        }
         MidRValue::Memory(mem) => match mem {
             MidMemoryOp::Load { address, .. }
             | MidMemoryOp::Guard(address)
@@ -369,6 +391,12 @@ pub(crate) fn for_each_rvalue_operand_mut(
         }
         MidRValue::ClosureCall { closure, args, .. } => {
             f(closure);
+            for arg in args {
+                f(arg);
+            }
+        }
+        MidRValue::VirtualCall { receiver, args, .. } => {
+            f(receiver);
             for arg in args {
                 f(arg);
             }
@@ -716,16 +744,30 @@ pub(crate) fn obj_field_region_for_base(
         return MidMemoryRegion::AnyHeap;
     };
     match val.ty.non_null() {
-        TyKind::Class(name) | TyKind::Enum(name)
-            if layouts.get(name).is_some_and(|l| !l.is_structure) =>
-        {
-            if off < 24 {
-                MidMemoryRegion::AnyHeap
-            } else {
-                MidMemoryRegion::ObjField {
-                    class_name: Some(name.clone()),
-                    offset: Some(off),
+        TyKind::Class(name) | TyKind::Enum(name) => {
+            let Some(layout) = layouts.get(name) else {
+                return MidMemoryRegion::AnyHeap;
+            };
+            if layout.is_structure || off < 24 {
+                return MidMemoryRegion::AnyHeap;
+            }
+            // Check inline-struct and weak-field overlap against the CONCRETE layout
+            // before canonicalizing to the root ancestor class (subclass-added fields
+            // at `off >= base_size` are not present in the root ancestor's `fields`).
+            let is_inline_or_weak = layout.fields.iter().any(|f| match f.storage {
+                crate::mir::MirFieldStorageKind::InlineStruct { byte_size, .. } => {
+                    off >= f.byte_offset && off < f.byte_offset + (byte_size as i64)
                 }
+                crate::mir::MirFieldStorageKind::WeakPtr => f.byte_offset == off,
+                _ => false,
+            });
+            if is_inline_or_weak {
+                return MidMemoryRegion::AnyHeap;
+            }
+            let root_cls = crate::mir::root_ancestor_class(name.as_str(), layouts);
+            MidMemoryRegion::ObjField {
+                class_name: Some(root_cls.to_string()),
+                offset: Some(off),
             }
         }
         TyKind::List(_) => match off {
@@ -842,7 +884,7 @@ pub(crate) fn is_release_or_gc(
                 || s.effects.retains
                 || s.effects.may_raise
         }),
-        MidRValue::ClosureCall { .. } => true,
+        MidRValue::ClosureCall { .. } | MidRValue::VirtualCall { .. } => true,
         MidRValue::RuntimeCall { func, .. } => match func.as_str() {
             "talqor_intrinsic_mem_store_i64" | "talqor_intrinsic_mem_store_f64" => false,
             "talqor_arc_retain"
@@ -906,7 +948,7 @@ pub(crate) fn is_length_mutator(
         MidRValue::Call { func, .. } => summaries
             .get(func)
             .is_none_or(|s| s.effects.writes || s.effects.may_raise),
-        MidRValue::ClosureCall { .. } => true,
+        MidRValue::ClosureCall { .. } | MidRValue::VirtualCall { .. } => true,
         MidRValue::RuntimeCall { func, .. } => match func.as_str() {
             "talqor_intrinsic_mem_store_i64"
             | "talqor_intrinsic_mem_store_f64"
@@ -977,7 +1019,7 @@ pub(crate) fn clobbered_regions(
                 ClobberSet::AllHeap
             }
         }
-        MidRValue::ClosureCall { .. } => ClobberSet::AllHeap,
+        MidRValue::ClosureCall { .. } | MidRValue::VirtualCall { .. } => ClobberSet::AllHeap,
         MidRValue::RuntimeCall {
             func: name, args, ..
         } => match name.as_str() {
@@ -1747,6 +1789,12 @@ pub fn mid_to_mir_arc_safe(
                         bump_op(arg);
                     }
                 }
+                MirRValue::VirtualCall { receiver, args, .. } => {
+                    bump_op(receiver);
+                    for arg in args {
+                        bump_op(arg);
+                    }
+                }
                 MirRValue::FuncAddr(_)
                 | MirRValue::StringLit(_)
                 | MirRValue::ImmortalStringLit(_) => {}
@@ -1837,6 +1885,20 @@ fn mid_rvalue_to_mir(
             closure: op_to_mir(closure),
             args: args.iter().map(op_to_mir).collect(),
             arg_types: arg_types.clone(),
+            ret_ty: ret_ty.clone(),
+        },
+        MidRValue::VirtualCall {
+            receiver,
+            base_class,
+            vtable_slot,
+            args,
+            ret_ty,
+            ..
+        } => MirRValue::VirtualCall {
+            receiver: op_to_mir(receiver),
+            base_class: base_class.clone(),
+            vtable_slot: *vtable_slot,
+            args: args.iter().map(op_to_mir).collect(),
             ret_ty: ret_ty.clone(),
         },
         MidRValue::PrintInt(op) => MirRValue::PrintInt(op_to_mir(op)),
@@ -2090,6 +2152,7 @@ fn rvalue_safe_for_total_prereserve(
             .get(callee)
             .is_some_and(|s| !s.effects.may_raise && !s.effects.may_suspend),
         MidRValue::ClosureCall { .. }
+        | MidRValue::VirtualCall { .. }
         | MidRValue::PowInt(..)
         | MidRValue::PrintInt(_)
         | MidRValue::PrintFloat(_)
@@ -3194,6 +3257,8 @@ mod tests {
         layouts.insert(
             "Box".to_string(),
             MirTypeLayout {
+                super_class: None,
+                vtable_slots: Vec::new(),
                 name: "Box".to_string(),
                 type_id: 1,
                 is_structure: false,

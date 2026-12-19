@@ -2274,6 +2274,8 @@ mod tests {
         type_layouts.insert(
             "Pair700".into(),
             MirTypeLayout {
+                super_class: None,
+                vtable_slots: Vec::new(),
                 name: "Pair700".into(),
                 type_id: 700,
                 is_structure: true,
@@ -2387,6 +2389,8 @@ mod tests {
         type_layouts.insert(
             "Outer901".into(),
             MirTypeLayout {
+                super_class: None,
+                vtable_slots: Vec::new(),
                 name: "Outer901".into(),
                 type_id: 901,
                 is_structure: true,
@@ -4791,6 +4795,8 @@ class WeakHolder {
         type_layouts.insert(
             "Vec2".into(),
             MirTypeLayout {
+                super_class: None,
+                vtable_slots: Vec::new(),
                 name: "Vec2".into(),
                 type_id: 4100,
                 is_structure: true,
@@ -4824,6 +4830,8 @@ class WeakHolder {
         type_layouts.insert(
             "Node".into(),
             MirTypeLayout {
+                super_class: None,
+                vtable_slots: Vec::new(),
                 name: "Node".into(),
                 type_id: 4101,
                 is_structure: false,
@@ -5282,6 +5290,8 @@ class WeakHolder {
         type_layouts.insert(
             "Node".into(),
             MirTypeLayout {
+                super_class: None,
+                vtable_slots: Vec::new(),
                 name: "Node".into(),
                 type_id: 4101,
                 is_structure: false,

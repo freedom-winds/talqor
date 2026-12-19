@@ -12,6 +12,7 @@ mod cfg;
 mod compact_locals;
 mod const_prop;
 mod dce;
+mod devirt;
 mod effect;
 mod escape_v2;
 mod fusion;
@@ -67,6 +68,7 @@ pub use cfg::CfgSimplifyPass;
 pub use compact_locals::CompactLocalsPass;
 pub use const_prop::LocalConstCopyPropPass;
 pub use dce::DeadAssignElimPass;
+pub use devirt::{run_mid_devirt, run_mid_devirt_with_stats, DevirtStats};
 pub use effect::{classify_runtime_call, RuntimeEffect};
 pub use escape_v2::{
     analyze_escape_v2, EscapeAnalysis, EscapeClass, EscapeCounts, EscapeDiagnostic, EscapeReason,
