@@ -97,6 +97,11 @@ fn enqueue_ty_deps(
         enum_queue.push_back(enum_name.to_string());
     } else if let Some(elem_ty) = ty.non_null().list_elem() {
         enqueue_ty_deps(elem_ty, class_queue, enum_queue);
+    } else if let TyKind::Func { params, ret } = ty.non_null() {
+        for p in params {
+            enqueue_ty_deps(p, class_queue, enum_queue);
+        }
+        enqueue_ty_deps(ret, class_queue, enum_queue);
     }
 }
 
@@ -244,7 +249,7 @@ fn collect_refs_in_expr(
         | HirExpr::SelfExpr(_) => {}
         HirExpr::Var { name, ty } => {
             enqueue_ty_deps(ty, class_queue, enum_queue);
-            if *ty == TyKind::Closure {
+            if matches!(ty, TyKind::Closure | TyKind::Func { .. }) {
                 func_queue.push_back(name.clone());
             }
         }

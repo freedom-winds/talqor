@@ -787,6 +787,7 @@ fn ty_is_open_scc(ty: &TyKind, layouts: &BTreeMap<String, MirTypeLayout>) -> boo
         | TyKind::Dict
         | TyKind::Tuple
         | TyKind::Closure
+        | TyKind::Func { .. }
         | TyKind::Iterator
         | TyKind::Task
         | TyKind::PyObject => true,
@@ -882,6 +883,7 @@ fn layout_ty_is_leaf_strict(
         | TyKind::Dict
         | TyKind::Tuple
         | TyKind::Closure
+        | TyKind::Func { .. }
         | TyKind::Iterator
         | TyKind::Task
         | TyKind::PyObject => false,

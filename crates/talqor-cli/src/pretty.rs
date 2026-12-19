@@ -7,6 +7,27 @@ pub fn format_program(program: &ast::Program) -> String {
 }
 
 pub fn format_type_ref(ty: &ast::TypeRef) -> String {
+    if let Some(fn_sig) = &ty.fn_sig {
+        let mut inner = String::from("fn(");
+        inner.push_str(
+            &fn_sig
+                .params
+                .iter()
+                .map(format_type_ref)
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        inner.push(')');
+        if let Some(ret) = &fn_sig.ret {
+            inner.push_str(" -> ");
+            inner.push_str(&format_type_ref(ret));
+        }
+        return if ty.nullable {
+            format!("({})?", inner)
+        } else {
+            inner
+        };
+    }
     let mut out = ty
         .segments
         .iter()
@@ -997,6 +1018,7 @@ mod tests {
         ast::TypeRef {
             segments: vec![spanned(name.to_string())],
             type_args: Vec::new(),
+            fn_sig: None,
             nullable: false,
             span: dummy_span(),
         }
@@ -1023,6 +1045,12 @@ mod tests {
         ast::TypeRef {
             segments: ty.segments.iter().map(zero_ident).collect(),
             type_args: ty.type_args.iter().map(zero_type_ref).collect(),
+            fn_sig: ty.fn_sig.as_ref().map(|sig| {
+                Box::new(ast::FnTypeRef {
+                    params: sig.params.iter().map(zero_type_ref).collect(),
+                    ret: sig.ret.as_ref().map(|r| Box::new(zero_type_ref(r))),
+                })
+            }),
             nullable: ty.nullable,
             span: dummy_span(),
         }
@@ -1481,12 +1509,14 @@ fn add(a: Number.int32, b: Number.int32) -> Number.int32 {
         let list_int = ast::TypeRef {
             segments: vec![spanned("list".to_string())],
             type_args: vec![simple_type("int")],
+            fn_sig: None,
             nullable: false,
             span: dummy_span(),
         };
         let list_int_nullable = ast::TypeRef {
             segments: vec![spanned("list".to_string())],
             type_args: vec![simple_type("int")],
+            fn_sig: None,
             nullable: true,
             span: dummy_span(),
         };
@@ -2062,6 +2092,42 @@ fn classify(v: JsonValue) -> int {
         let program = parse_clean(source, "<enum-match>");
         let formatted = format_program(&program);
         let reparsed = parse_clean(&formatted, "<formatted-enum-match>");
+        assert_eq!(format_program(&reparsed), formatted);
+        assert_programs_ast_eq(&program, &reparsed);
+    }
+
+    #[test]
+    fn formats_function_type_refs_and_disambiguates_nullability() {
+        let src = "\
+class Holder {
+    cb: fn(int, str) -> bool?
+    sink: fn(int)
+    zero: fn() -> int
+    opt_cb: (fn(int) -> int)? = none
+    opt_sink: (fn(int))? = none
+    nested: fn(fn(int) -> int) -> (fn(int))?
+}
+";
+        let expected = "\
+class Holder {
+    let cb: fn(int, str) -> bool?
+
+    let sink: fn(int)
+
+    let zero: fn() -> int
+
+    let opt_cb: (fn(int) -> int)? = none
+
+    let opt_sink: (fn(int))? = none
+
+    let nested: fn(fn(int) -> int) -> (fn(int))?
+}
+";
+        let program = parse_clean(src, "<fn-types>");
+        let formatted = format_program(&program);
+        assert_eq!(formatted, expected);
+
+        let reparsed = parse_clean(&formatted, "<formatted-fn-types>");
         assert_eq!(format_program(&reparsed), formatted);
         assert_programs_ast_eq(&program, &reparsed);
     }

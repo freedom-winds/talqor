@@ -275,15 +275,32 @@ module.exports = grammar({
       optional(seq('=', field('default', $.expression))),
     ),
 
-    type_reference: ($) => prec.right(seq(
-      field('name', $.qualified_name),
-      optional(seq(
-        '[',
-        commaSep1(field('type_argument', $.type_reference)),
-        ']',
-      )),
-      optional('?'),
+    function_type: ($) => prec.right(seq(
+      'fn',
+      '(',
+      optional(commaSep1(field('parameter_type', $.type_reference))),
+      ')',
+      optional(seq('->', field('return_type', $.type_reference))),
     )),
+
+    type_reference: ($) => choice(
+      $.function_type,
+      prec.right(seq(
+        '(',
+        $.function_type,
+        ')',
+        optional('?'),
+      )),
+      prec.right(seq(
+        field('name', $.qualified_name),
+        optional(seq(
+          '[',
+          commaSep1(field('type_argument', $.type_reference)),
+          ']',
+        )),
+        optional('?'),
+      )),
+    ),
 
     block: ($) => prec.dynamic(1, seq(
       '{',

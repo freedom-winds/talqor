@@ -184,6 +184,17 @@ The implementation ruling is:
 
 How a closure captures variables is determined by the compiler, while observable lexical semantics remain stable.
 
+### 7.1 Typed Function / Closure Signatures and Object-Field Storage (Milestone 4B)
+
+1. **Type representation and backward compatibility**: `fn(T1, ..., Tn) -> R` (and void `fn(T1, ..., Tn)`) denote statically typed function/closure types (`TyKind::Func { params, ret }`) backed by a single 1-word `TAG_CLOSURE` ARC pointer slot in locals, parameters, returns, `list[...]` elements, `class` fields, and `struct` fields. Nullable function types are written `(fn(T1, ...) -> R)?` (`0` represents `none`), while unparenthesized trailing `?` binds to the return type (`fn(T1) -> R?`). Unparameterized `Extended.Function` (`TyKind::Closure`) remains supported for legacy code.
+2. **Assignability and casts**:
+   - Assigning or passing a `TyKind::Func` value to another `TyKind::Func` requires exact parameter-type and return-type match (preventing indirect ABI mismatch across `int` / `float` / `void` / pointer registers);
+   - Assigning a closure literal (`ClosureCreate`) or `Extended.Function` variable with a statically known signature to `fn(T1, ...) -> R` succeeds iff its exact parameter and return types match; unannotated `Extended.Function` values with unknown signatures require an explicit `(fn(T1, ...) -> R)(f)` cast;
+   - Any `TyKind::Func` widens implicitly to unparameterized `Extended.Function` and to its own nullable `(fn(...) -> R)?`, and compares for pointer identity with `==` / `!=` (including against `none`).
+3. **Direct field invocation**: On a `class` or `struct` receiver `obj`, `obj.fn_field(args)` resolves instance methods first and, if no method matches, checks declared fields of type `fn(...) -> R` or `Extended.Function`, lowering directly to `ClosureCall` on the loaded field value (parenthesized `(obj.fn_field)(args)` is identically supported). Calling a nullable function field `(fn(...) -> R)?` directly without prior null narrowing into a local binding is a compile-time error.
+4. **Cycle-collector soundness**: Because a function type signature does not bound what types a closure captures in its environment, `TyKind::Func` maps to the universal cycle-capable vertex `v_top` (`SCC_ID_UNIVERSAL = 0`) in `type_scc.rs`. Any `class` (or boxed `struct`) holding a strong `fn(...) -> R` field therefore sets `META_MAY_CYCLE` and emits SSCC write barriers when mutated after escape, guaranteeing reclamation of cross-closure strong cycles (such as `Scheduler -> TaskControlBlock -> Closure -> Scheduler`).
+5. **`weak` restriction**: Consistent with §16.1, `weak` continues to apply only to nullable nominal `class` types (`C?`), not function/closure types.
+
 ---
 
 ## 8. `raise` and `giveup`

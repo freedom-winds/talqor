@@ -2246,6 +2246,7 @@ fn ty_to_cl(ty: &TyKind) -> Type {
         | TyKind::Dict
         | TyKind::Vector
         | TyKind::Closure
+        | TyKind::Func { .. }
         | TyKind::Iterator
         | TyKind::Exception
         | TyKind::Task
@@ -3559,7 +3560,7 @@ pub(crate) fn arc_cleanup_tag(ty: &TyKind) -> Option<i64> {
         TyKind::Dict => Some(crate::runtime::TAG_DICT),
         TyKind::Vector => Some(crate::runtime::TAG_VECTOR),
         TyKind::Tensor => Some(crate::runtime::TAG_TENSOR),
-        TyKind::Closure => Some(crate::runtime::TAG_CLOSURE),
+        TyKind::Closure | TyKind::Func { .. } => Some(crate::runtime::TAG_CLOSURE),
         TyKind::Iterator => Some(crate::runtime::TAG_ITERATOR),
         TyKind::Task => Some(crate::runtime::TAG_TASK),
         TyKind::PyObject => Some(crate::runtime::TAG_PYOBJECT),

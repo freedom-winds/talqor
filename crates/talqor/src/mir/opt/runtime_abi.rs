@@ -59,7 +59,7 @@ pub fn kind_for_ty(ty: &TyKind) -> RuntimeArgKind {
                 RuntimeArgKind::RawI64
             }
         }
-        TyKind::Tuple | TyKind::Tensor | TyKind::Closure | TyKind::PyObject => {
+        TyKind::Tuple | TyKind::Tensor | TyKind::Closure | TyKind::Func { .. } | TyKind::PyObject => {
             RuntimeArgKind::OpaquePtr
         }
         TyKind::Int64 | TyKind::Any | TyKind::Exception => RuntimeArgKind::RawI64,

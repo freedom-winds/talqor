@@ -743,6 +743,45 @@ impl<'src, 'd> Parser<'src, 'd> {
 
     fn parse_type_ref(&mut self) -> TypeRef {
         let start = self.current_pos();
+        if self.at(TokenKind::KwFn) {
+            self.advance(); // fn
+            self.expect(TokenKind::LParen);
+            let mut params = Vec::new();
+            self.with_parens(|p| {
+                if !p.at(TokenKind::RParen) {
+                    params.push(p.parse_type_ref());
+                    while p.eat(TokenKind::Comma).is_some() {
+                        if p.at(TokenKind::RParen) {
+                            break;
+                        }
+                        params.push(p.parse_type_ref());
+                    }
+                }
+            });
+            self.expect(TokenKind::RParen);
+            let ret = if self.eat(TokenKind::Arrow).is_some() {
+                Some(Box::new(self.parse_type_ref()))
+            } else {
+                None
+            };
+            let span = self.span_from(start);
+            return TypeRef {
+                segments: Vec::new(),
+                type_args: Vec::new(),
+                fn_sig: Some(Box::new(FnTypeRef { params, ret })),
+                nullable: false,
+                span,
+            };
+        }
+        if self.at(TokenKind::LParen) && self.starts_paren_fn_type_at(self.pos) {
+            self.advance(); // (
+            let mut inner = self.with_parens(|p| p.parse_type_ref());
+            self.expect(TokenKind::RParen);
+            let outer_nullable = self.eat(TokenKind::Question).is_some();
+            inner.nullable = inner.nullable || outer_nullable;
+            inner.span = self.span_from(start);
+            return inner;
+        }
         let mut segments = Vec::new();
         let tok = self.expect_type_segment();
         segments.push(Spanned::new(tok.text, tok.span));
@@ -776,6 +815,7 @@ impl<'src, 'd> Parser<'src, 'd> {
         TypeRef {
             segments,
             type_args,
+            fn_sig: None,
             nullable,
             span,
         }
@@ -2173,9 +2213,58 @@ impl<'src, 'd> Parser<'src, 'd> {
         )
     }
 
+    fn starts_paren_fn_type_at(&self, start_idx: usize) -> bool {
+        let mut idx = start_idx;
+        if self.token_kind_at(idx) != TokenKind::LParen {
+            return false;
+        }
+        while self.token_kind_at(idx) == TokenKind::LParen {
+            idx += 1;
+        }
+        self.token_kind_at(idx) == TokenKind::KwFn
+    }
+
     /// Pure token-index lookahead matching `TypeRef` without mutating parser state.
     /// Returns the token index immediately after the `TypeRef` if valid.
     fn scan_type_ref_lookahead(&self, start_idx: usize) -> Option<usize> {
+        if self.token_kind_at(start_idx) == TokenKind::KwFn {
+            if self.token_kind_at(start_idx + 1) != TokenKind::LParen {
+                return None;
+            }
+            let mut cur = start_idx + 2;
+            if self.token_kind_at(cur) != TokenKind::RParen {
+                cur = self.scan_type_ref_lookahead(cur)?;
+                while self.token_kind_at(cur) == TokenKind::Comma {
+                    cur += 1;
+                    if self.token_kind_at(cur) == TokenKind::RParen {
+                        break;
+                    }
+                    cur = self.scan_type_ref_lookahead(cur)?;
+                }
+            }
+            if self.token_kind_at(cur) != TokenKind::RParen {
+                return None;
+            }
+            cur += 1;
+            if self.token_kind_at(cur) == TokenKind::Arrow {
+                cur = self.scan_type_ref_lookahead(cur + 1)?;
+            }
+            return Some(cur);
+        }
+        if self.token_kind_at(start_idx) == TokenKind::LParen {
+            if !self.starts_paren_fn_type_at(start_idx) {
+                return None;
+            }
+            let mut cur = self.scan_type_ref_lookahead(start_idx + 1)?;
+            if self.token_kind_at(cur) != TokenKind::RParen {
+                return None;
+            }
+            cur += 1;
+            if self.token_kind_at(cur) == TokenKind::Question {
+                cur += 1;
+            }
+            return Some(cur);
+        }
         if !Self::is_type_segment_kind(self.token_kind_at(start_idx)) {
             return None;
         }
@@ -2210,6 +2299,13 @@ impl<'src, 'd> Parser<'src, 'd> {
         Some(cur)
     }
 
+    fn is_builtin_type_namespace(name: &str) -> bool {
+        matches!(
+            name,
+            "Number" | "Character" | "Const" | "Dataset" | "Extended" | "Exception"
+        )
+    }
+
     /// Returns `true` when tokens starting at `self.pos` (right after `(`) form
     /// `TypeRef ')' '('` without a statement-level newline between `')'` and `'('`.
     fn looks_like_cast_type_ref(&self) -> bool {
@@ -2219,9 +2315,37 @@ impl<'src, 'd> Parser<'src, 'd> {
         if self.token_kind_at(rparen_idx) != TokenKind::RParen {
             return false;
         }
+        // Disambiguate `(obj.fn_field)(arg)` / `(mod.FN)(arg)` from qualified casts
+        // `(Number.int64)(x)`: multi-segment Talqor types only live under the 6 built-in
+        // type namespaces.
+        if self.token_kind_at(self.pos + 1) == TokenKind::Dot
+            && !Self::is_builtin_type_namespace(&self.tokens[self.pos].text)
+        {
+            return false;
+        }
         let lparen_idx = rparen_idx + 1;
         if self.token_kind_at(lparen_idx) != TokenKind::LParen {
             return false;
+        }
+        // Grouped calls with 0 args `(f)()` or >=2 args `(add)(a, b)` are never casts.
+        if self.token_kind_at(lparen_idx + 1) == TokenKind::RParen {
+            return false;
+        }
+        let mut depth = 0usize;
+        let mut cur = lparen_idx;
+        while cur < self.tokens.len() {
+            match self.tokens[cur].kind {
+                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => depth += 1,
+                TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                TokenKind::Comma if depth == 1 => return false,
+                _ => {}
+            }
+            cur += 1;
         }
         if self.paren_depth == 0 {
             let rparen_end = self.tokens[rparen_idx].span.end as usize;
@@ -2717,6 +2841,23 @@ mod tests {
     }
 
     fn format_type_ref(ty: &TypeRef) -> String {
+        if let Some(fn_sig) = &ty.fn_sig {
+            let params = fn_sig
+                .params
+                .iter()
+                .map(format_type_ref)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let inner = match &fn_sig.ret {
+                Some(ret) => format!("fn({}) -> {}", params, format_type_ref(ret)),
+                None => format!("fn({})", params),
+            };
+            return if ty.nullable {
+                format!("({})?", inner)
+            } else {
+                inner
+            };
+        }
         let base = ty
             .segments
             .iter()
@@ -3682,5 +3823,113 @@ struct Holder {\n\
                 bad_modifier_order
             );
         }
+    }
+
+    #[test]
+    fn parses_function_types_nullability_and_casts() {
+        let src = r#"
+class Task {
+    callback: fn(Packet?) -> Task?
+    sink: fn(int,)
+    opt_cb: (fn(int) -> int)? = none
+    opt_void: (fn(int))? = none
+
+    fn execute(msg: Packet?, extra: fn() -> int) -> Task? {
+        let a = (fn(int) -> int)(extra)
+        let b = ((fn(int) -> int)?)(none)
+        let c = (fn (x: int) -> int { return x + 1 })(5)
+        return (self.callback)(msg)
+    }
+}
+"#;
+        let program = parse_ok(src);
+        let TopLevelDecl::Class(cls) = &program.decls[0] else {
+            panic!("expected class");
+        };
+        let ClassMember::Field(cb_field) = &cls.members[0] else {
+            panic!("expected callback field");
+        };
+        let cb_ty = cb_field.type_ann.as_ref().unwrap();
+        assert!(!cb_ty.nullable, "trailing ? must bind to return type, not fn");
+        assert_eq!(format_type_ref(cb_ty), "fn(Packet?) -> Task?");
+        assert!(cb_ty.fn_sig.as_ref().unwrap().ret.as_ref().unwrap().nullable);
+
+        let ClassMember::Field(sink_field) = &cls.members[1] else {
+            panic!("expected sink field");
+        };
+        assert_eq!(format_type_ref(sink_field.type_ann.as_ref().unwrap()), "fn(int)");
+
+        let ClassMember::Field(opt_cb_field) = &cls.members[2] else {
+            panic!("expected opt_cb field");
+        };
+        let opt_cb_ty = opt_cb_field.type_ann.as_ref().unwrap();
+        assert!(opt_cb_ty.nullable);
+        assert_eq!(format_type_ref(opt_cb_ty), "(fn(int) -> int)?");
+
+        let ClassMember::Field(opt_void_field) = &cls.members[3] else {
+            panic!("expected opt_void field");
+        };
+        let opt_void_ty = opt_void_field.type_ann.as_ref().unwrap();
+        assert!(opt_void_ty.nullable);
+        assert_eq!(format_type_ref(opt_void_ty), "(fn(int))?");
+
+        let ClassMember::Method(run_m) = &cls.members[4] else {
+            panic!("expected run method");
+        };
+        let Stmt::VarDecl(va) = &run_m.body.stmts[0] else {
+            panic!("expected let a");
+        };
+        assert!(matches!(
+            va.init.as_ref().unwrap().node,
+            ExprKind::Cast { ref target_type, .. } if format_type_ref(target_type) == "fn(int) -> int"
+        ));
+        let Stmt::VarDecl(vb) = &run_m.body.stmts[1] else {
+            panic!("expected let b");
+        };
+        assert!(matches!(
+            vb.init.as_ref().unwrap().node,
+            ExprKind::Cast { ref target_type, .. } if format_type_ref(target_type) == "(fn(int) -> int)?"
+        ));
+        let Stmt::VarDecl(vc) = &run_m.body.stmts[2] else {
+            panic!("expected let c");
+        };
+        assert!(
+            matches!(vc.init.as_ref().unwrap().node, ExprKind::Call { .. }),
+            "immediately-invoked anonymous function must parse as call, not cast"
+        );
+
+        let let_d = r#"
+fn grouped_calls(f: fn() -> int, add: fn(int, int) -> int) -> int {
+    let z = (f)()
+    let s = (add)(10, 32)
+    let cast_nested = (int)(add(1, 2))
+    return z + s + cast_nested
+}
+"#;
+        let gprog = parse_ok(let_d);
+        let TopLevelDecl::Function(gf) = &gprog.decls[0] else {
+            panic!("expected function");
+        };
+        let Stmt::VarDecl(vz) = &gf.body.stmts[0] else {
+            panic!("expected let z");
+        };
+        assert!(
+            matches!(vz.init.as_ref().unwrap().node, ExprKind::Call { .. }),
+            "0-arg grouped call (f)() must parse as call, not cast"
+        );
+        let Stmt::VarDecl(vs) = &gf.body.stmts[1] else {
+            panic!("expected let s");
+        };
+        assert!(
+            matches!(vs.init.as_ref().unwrap().node, ExprKind::Call { .. }),
+            "multi-arg grouped call (add)(10, 32) must parse as call, not cast"
+        );
+        let Stmt::VarDecl(vc_nested) = &gf.body.stmts[2] else {
+            panic!("expected let cast_nested");
+        };
+        assert!(
+            matches!(vc_nested.init.as_ref().unwrap().node, ExprKind::Cast { .. }),
+            "cast with nested multi-arg call (int)(add(1, 2)) must remain a cast"
+        );
     }
 }

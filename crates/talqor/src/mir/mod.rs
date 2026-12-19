@@ -8668,7 +8668,7 @@ impl MirBuilder {
                     ));
                     MirOperand::Local(btmp)
                 } else {
-                    let tmp = self.new_temp(ty.clone());
+                    let tmp = self.new_arc_temp(ty.clone());
                     self.emit(MirStmt::Assign(
                         tmp,
                         MirRValue::RuntimeCall {
@@ -11160,6 +11160,7 @@ impl MirBuilder {
             | TyKind::Vector
             | TyKind::Tensor
             | TyKind::Closure
+            | TyKind::Func { .. }
             | TyKind::Iterator
             | TyKind::Task
             | TyKind::PyObject => true,
@@ -11175,6 +11176,7 @@ impl MirBuilder {
                     | TyKind::Vector
                     | TyKind::Tensor
                     | TyKind::Closure
+                    | TyKind::Func { .. }
                     | TyKind::Iterator
                     | TyKind::Task
                     | TyKind::PyObject
@@ -21466,6 +21468,77 @@ mod tests {
                 deallocs_delta,
                 allocs_delta,
                 "layout flags + zero-call bool widening test leaked or double-freed at {} (allocs={}, deallocs={})",
+                level.as_str(),
+                allocs_delta,
+                deallocs_delta
+            );
+        }
+    }
+
+    #[test]
+    fn capture_get_in_loop_uses_arc_temp_and_frees_without_leak() {
+        let src = r#"
+class Boxed {
+    count: int
+    dest: int
+    fn init(count: int, dest: int) {
+        self.count = count
+        self.dest = dest
+    }
+}
+
+class Holder {
+    cb: fn(int) -> int
+    fn init(cb: fn(int) -> int) {
+        self.cb = cb
+    }
+    fn invoke(x: int) -> int {
+        return self.cb(x)
+    }
+}
+
+fn make_holder() -> Holder {
+    let data = Boxed(0, 1)
+    let h = Holder(fn (x: int) -> int {
+        let i = 0
+        while i < x {
+            data.count = data.count + 1
+            if data.count == 2 {
+                data.dest = data.dest + 1
+                data.count = 0
+            }
+            i = i + 1
+        }
+        return data.dest
+    })
+    return h
+}
+
+fn execute_all() -> int {
+    let total = 0
+    let k = 0
+    while k < 10 {
+        let h = make_holder()
+        total = total + h.invoke(25)
+        k = k + 1
+    }
+    return total
+}
+
+let total = execute_all()
+if total != 130 {
+    raise str(total)
+}
+        "#;
+
+        for level in [OptLevel::O0, OptLevel::O1, OptLevel::O2] {
+            let (allocs_delta, deallocs_delta, _, _) =
+                verify_and_measure_2d_jit(source_to_mir(src), level);
+            assert!(allocs_delta >= 30, "expected >= 30 allocations, got {}", allocs_delta);
+            assert_eq!(
+                deallocs_delta,
+                allocs_delta,
+                "CaptureGet in loop leaked or double-freed at {} (allocs={}, deallocs={})",
                 level.as_str(),
                 allocs_delta,
                 deallocs_delta

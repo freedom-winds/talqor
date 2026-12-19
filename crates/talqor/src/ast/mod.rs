@@ -119,9 +119,16 @@ pub enum VarPrefix {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
+pub struct FnTypeRef {
+    pub params: Vec<TypeRef>,
+    pub ret: Option<Box<TypeRef>>,
+}
+
+#[derive(Debug, Clone)]
 pub struct TypeRef {
     pub segments: Vec<Spanned<String>>,
     pub type_args: Vec<TypeRef>,
+    pub fn_sig: Option<Box<FnTypeRef>>,
     pub nullable: bool,
     pub span: Span,
 }

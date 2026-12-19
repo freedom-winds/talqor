@@ -27,6 +27,11 @@ pub enum TyKind {
     Dict,
     Vector,
     Closure,
+    /// Statically typed first-class function / closure `fn(T1, ...) -> R` (Milestone 4B).
+    Func {
+        params: Vec<TyKind>,
+        ret: Box<TyKind>,
+    },
     Iterator,
     Exception,
     Task,
@@ -121,6 +126,7 @@ impl TyKind {
             | TyKind::Dict
             | TyKind::Vector
             | TyKind::Closure
+            | TyKind::Func { .. }
             | TyKind::Iterator
             | TyKind::Exception
             | TyKind::Task
@@ -149,7 +155,7 @@ impl TyKind {
             TyKind::Tuple => runtime::TAG_TUPLE,
             TyKind::Dict => runtime::TAG_DICT,
             TyKind::Vector => runtime::TAG_VECTOR,
-            TyKind::Closure => runtime::TAG_CLOSURE,
+            TyKind::Closure | TyKind::Func { .. } => runtime::TAG_CLOSURE,
             TyKind::Iterator => runtime::TAG_ITERATOR,
             TyKind::Task => runtime::TAG_TASK,
             TyKind::PyObject => runtime::TAG_PYOBJECT,
@@ -165,6 +171,10 @@ impl TyKind {
         }
         match (self, other) {
             (TyKind::List(_), TyKind::List(_)) => true,
+            (
+                TyKind::Closure | TyKind::Func { .. },
+                TyKind::Closure | TyKind::Func { .. },
+            ) => true,
             (
                 TyKind::Object | TyKind::Class(_) | TyKind::Enum(_),
                 TyKind::Object | TyKind::Class(_) | TyKind::Enum(_),
@@ -199,11 +209,31 @@ impl fmt::Display for TyKind {
                     write!(f, "list[{}]", elem)
                 }
             }
-            TyKind::Nullable(inner) => write!(f, "{}?", inner),
+            TyKind::Nullable(inner) => {
+                if matches!(inner.as_ref(), TyKind::Func { .. }) {
+                    write!(f, "({})?", inner)
+                } else {
+                    write!(f, "{}?", inner)
+                }
+            }
             TyKind::Tuple => write!(f, "tuple"),
             TyKind::Dict => write!(f, "dict"),
             TyKind::Vector => write!(f, "vec"),
             TyKind::Closure => write!(f, "closure"),
+            TyKind::Func { params, ret } => {
+                write!(f, "fn(")?;
+                for (i, p) in params.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{}", p)?;
+                }
+                write!(f, ")")?;
+                if **ret != TyKind::Void {
+                    write!(f, " -> {}", ret)?;
+                }
+                Ok(())
+            }
             TyKind::Iterator => write!(f, "iterator"),
             TyKind::Exception => write!(f, "exception"),
             TyKind::Task => write!(f, "task"),

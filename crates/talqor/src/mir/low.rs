@@ -115,7 +115,7 @@ impl LowType {
             TyKind::Tuple => Self::Pointer(LowPointerKind::Tuple),
             TyKind::Dict => Self::Pointer(LowPointerKind::Dict),
             TyKind::Vector => Self::Pointer(LowPointerKind::Vector),
-            TyKind::Closure => Self::Pointer(LowPointerKind::Closure),
+            TyKind::Closure | TyKind::Func { .. } => Self::Pointer(LowPointerKind::Closure),
             TyKind::Iterator => Self::Pointer(LowPointerKind::Iterator),
             TyKind::Exception => Self::Pointer(LowPointerKind::Exception),
             TyKind::Task => Self::Pointer(LowPointerKind::Task),
@@ -5973,6 +5973,7 @@ impl<'a> LowVerifier<'a> {
             | TyKind::Dict
             | TyKind::Tuple
             | TyKind::Closure
+            | TyKind::Func { .. }
             | TyKind::Iterator
             | TyKind::Task
             | TyKind::PyObject => false,
@@ -6633,6 +6634,7 @@ fn ty_is_open_scc(ty: &TyKind, layouts: &BTreeMap<String, MirTypeLayout>) -> boo
         | TyKind::Dict
         | TyKind::Tuple
         | TyKind::Closure
+        | TyKind::Func { .. }
         | TyKind::Iterator
         | TyKind::Task
         | TyKind::PyObject => true,

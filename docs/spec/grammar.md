@@ -114,6 +114,7 @@ The system types of Talqor v1 are organized into six built-in categories (`Numbe
 | `dict` | `Dataset.dict` | Key-value dictionary mapping |
 | `tuple` | `Dataset.tuple` | Fixed-length ordered tuple |
 | `tensor` | `Dataset.tensor`, `Extended.Tensor` | Multi-dimensional native tensor |
+| `fn(T1, ...) -> R` | `Extended.Function` *(erased)* | Statically typed first-class function / closure value (omitting `-> R` denotes `void`; nullable form is `(fn(T1, ...) -> R)?`) |
 | `T?` | `T?` | Nullable `T` (permits `T` or `none`) |
 
 Users may not create new built-in categories, but they may create:
@@ -646,7 +647,11 @@ StructFieldInit    = Identifier, ":", Expr ;
 ## 6.1 Type Reference Syntax
 
 ```ebnf
-TypeRef        = QualifiedType, [ "[", TypeRef, { ",", TypeRef }, "]" ], [ "?" ] ;
+TypeRef        = QualifiedType, [ "[", TypeRef, { ",", TypeRef }, "]" ], [ "?" ]
+               | FnType
+               | "(", FnType, ")", [ "?" ]
+               ;
+FnType         = "fn", "(", [ TypeRef, { ",", TypeRef }, [ "," ] ], ")", [ "->", TypeRef ] ;
 QualifiedType  = Identifier, { ".", Identifier }
                | "vector"
                ;
@@ -655,7 +660,10 @@ QualifiedType  = Identifier, { ".", Identifier }
 Notes:
 
 - single-token contextual type names (`int`, `i64`, `float`, `f64`, `bool`, `str`, `string`, `list`, `vec`, `dict`, `tuple`, `tensor`, and fixed-width numeric aliases) and qualified v1.0–v1.7 type paths (`Number.int64`, `Character.string`, `Const.bool`, `Dataset.list`, etc.) are interchangeable in all `TypeRef` positions;
-- `list[T]` denotes a statically typed homogeneous list whose elements have type `T` (including nested `list[list[float]]`, user types `list[Point]`, and nullable elements `list[str?]`);
+- `fn(T1, T2) -> R` denotes a typed function/closure value taking `(T1, T2)` and returning `R`; omitting `-> R` (`fn(T1)`) denotes a `void`-returning function type;
+- trailing `?` on a function type binds tightly to the return type (`fn(Packet?) -> Node?` parses as `fn(Packet?) -> (Node?)`); to make the function value itself nullable, wrap it in parentheses: `(fn(T1) -> R)?` or `(fn(T1))?`;
+- unparameterized `Extended.Function` remains accepted for v1.0–v1.7 backward compatibility;
+- `list[T]` denotes a statically typed homogeneous list whose elements have type `T` (including nested `list[list[float]]`, user types `list[Point]`, function types `list[fn(int) -> int]`, and nullable elements `list[str?]`);
 - unparameterized `list` and `Dataset.list` denote an unparameterized dynamic list (`list[any]`);
 - `?` denotes a nullable type (`T?`), permitting `none` at that position (for example, `str?` or `list[int]?`);
 - a type position without `?` does not allow direct assignment of bare `none`;
@@ -669,6 +677,9 @@ let b: str = "hello"
 let c: str? = none
 let xs: list[float] = [1.0, 2.0, 3.0]
 let d: MyStruct = MyStruct { x: 1, y: 2 }
+let cb: fn(int, float) -> bool = fn (n: int, x: float) -> bool { return x > n }
+let sink: fn(str) = fn (msg: str) { print(msg) }
+let opt_cb: (fn(int) -> int?)? = none
 
 // 100% compatible v1.0-v1.7 qualified syntax:
 let legacy_a: Number.int32 = 3;

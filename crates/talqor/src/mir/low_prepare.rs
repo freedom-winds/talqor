@@ -2195,7 +2195,7 @@ fn receiver_class_name(low: &LowFunction, operand: &LowOperand) -> Option<String
         TyKind::List(_) => Some("list".into()),
         TyKind::Dict => Some("dict".into()),
         TyKind::Tuple => Some("tuple".into()),
-        TyKind::Closure => Some("closure".into()),
+        TyKind::Closure | TyKind::Func { .. } => Some("closure".into()),
         TyKind::Task => Some("task".into()),
         TyKind::Object => Some("object".into()),
         _ => None,

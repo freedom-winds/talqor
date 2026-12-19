@@ -473,7 +473,10 @@ impl HirLowering {
                     (None, None)
                 }
             }
-            HirExpr::Var { name, .. } => {
+            HirExpr::Var { name, ty } => {
+                if let TyKind::Func { params, ret } = ty.non_null() {
+                    return (Some(params.clone()), Some((**ret).clone()));
+                }
                 if let Some(info) = self.lookup_declared_var(name) {
                     (info.closure_param_tys, info.closure_ret_ty)
                 } else if !self.is_local_or_captured_var(name) {
@@ -491,7 +494,10 @@ impl HirLowering {
                     (None, None)
                 }
             }
-            HirExpr::CaptureGet { idx, .. } => {
+            HirExpr::CaptureGet { idx, ty } => {
+                if let TyKind::Func { params, ret } = ty.non_null() {
+                    return (Some(params.clone()), Some((**ret).clone()));
+                }
                 let Some(cap_name) = self
                     .current_captures
                     .as_ref()
@@ -506,7 +512,10 @@ impl HirLowering {
                     (None, None)
                 }
             }
-            HirExpr::ModuleConstGet { slot_key, .. } => {
+            HirExpr::ModuleConstGet { slot_key, ty } => {
+                if let TyKind::Func { params, ret } = ty.non_null() {
+                    return (Some(params.clone()), Some((**ret).clone()));
+                }
                 if let Some(name) = self.const_slot_names.get(slot_key) {
                     if let Some(sig) = self.module_const_closure_sigs.get(name) {
                         return sig.clone();
@@ -526,10 +535,22 @@ impl HirLowering {
                 }
                 (None, None)
             }
-            HirExpr::BitCast { expr: inner, ty }
-                if matches!(ty, TyKind::Closure | TyKind::Nullable(_)) =>
-            {
-                self.infer_expr_closure_sig(inner)
+            HirExpr::FieldGet { field_ty, .. } => match field_ty.non_null() {
+                TyKind::Func { params, ret } => (Some(params.clone()), Some((**ret).clone())),
+                _ => (None, None),
+            },
+            HirExpr::IndexGet { ret_ty, .. } => match ret_ty.non_null() {
+                TyKind::Func { params, ret } => (Some(params.clone()), Some((**ret).clone())),
+                _ => (None, None),
+            },
+            HirExpr::BitCast { expr: inner, ty } => {
+                if let TyKind::Func { params, ret } = ty.non_null() {
+                    (Some(params.clone()), Some((**ret).clone()))
+                } else if matches!(ty, TyKind::Closure | TyKind::Nullable(_)) {
+                    self.infer_expr_closure_sig(inner)
+                } else {
+                    (None, None)
+                }
             }
             _ => (None, None),
         }
@@ -698,6 +719,23 @@ impl HirLowering {
     // -----------------------------------------------------------------------
 
     pub(super) fn resolve_type(&mut self, type_ref: &ast::TypeRef) -> TyKind {
+        if let Some(ref fn_sig) = type_ref.fn_sig {
+            let params: Vec<TyKind> = fn_sig.params.iter().map(|p| self.resolve_type(p)).collect();
+            let ret = fn_sig
+                .ret
+                .as_ref()
+                .map(|r| self.resolve_type(r))
+                .unwrap_or(TyKind::Void);
+            let func_ty = TyKind::Func {
+                params,
+                ret: Box::new(ret),
+            };
+            return if type_ref.nullable {
+                TyKind::nullable(func_ty)
+            } else {
+                func_ty
+            };
+        }
         if type_ref.segments.is_empty()
             || type_ref.segments.iter().any(|s| s.node.is_empty())
         {
@@ -1209,7 +1247,16 @@ impl HirLowering {
             };
 
             let (mut closure_param_tys, mut closure_ret_ty) = (None, None);
-            if ty == TyKind::Closure {
+            if let TyKind::Func {
+                ref params,
+                ref ret,
+            } = ty
+            {
+                closure_param_tys = Some(params.clone());
+                closure_ret_ty = Some((**ret).clone());
+                self.module_const_closure_sigs
+                    .insert(v.name.node.clone(), (closure_param_tys.clone(), closure_ret_ty.clone()));
+            } else if ty == TyKind::Closure {
                 if let Some(ref init) = v.init {
                     if let Some((p_tys, r_ty)) = self.infer_pass1_closure_sig(init, &env_for_infer)
                     {
@@ -1333,7 +1380,18 @@ impl HirLowering {
                                 }
                             }
                         }
-                        if updated_ty == TyKind::Closure {
+                        if let TyKind::Func {
+                            ref params,
+                            ref ret,
+                        } = updated_ty
+                        {
+                            updated_param_tys = Some(params.clone());
+                            updated_ret_ty = Some((**ret).clone());
+                            self.module_const_closure_sigs.insert(
+                                v.name.node.clone(),
+                                (updated_param_tys.clone(), updated_ret_ty.clone()),
+                            );
+                        } else if updated_ty == TyKind::Closure {
                             if let Some((p_tys, r_ty)) =
                                 self.infer_pass1_closure_sig(init, &sequential_env)
                             {
@@ -1409,6 +1467,9 @@ impl HirLowering {
             }
             ast::ExprKind::Ident(src_name) => {
                 if let Some(env_ty) = env.get(src_name) {
+                    if let TyKind::Func { params, ret } = env_ty.non_null() {
+                        return Some((Some(params.clone()), Some((**ret).clone())));
+                    }
                     if !matches!(env_ty, TyKind::Closure | TyKind::Any) {
                         return None;
                     }
@@ -1466,7 +1527,9 @@ impl HirLowering {
                 expr: inner,
             } => {
                 let target_ty = self.try_resolve_type_quiet(target_type)?;
-                if matches!(target_ty, TyKind::Closure | TyKind::Nullable(_)) {
+                if let TyKind::Func { params, ret } = target_ty.non_null() {
+                    Some((Some(params.clone()), Some((**ret).clone())))
+                } else if matches!(target_ty, TyKind::Closure | TyKind::Nullable(_)) {
                     self.infer_pass1_closure_sig(inner, env)
                 } else {
                     None
@@ -1477,6 +1540,25 @@ impl HirLowering {
     }
 
     fn try_resolve_type_quiet(&self, type_ref: &ast::TypeRef) -> Option<TyKind> {
+        if let Some(ref fn_sig) = type_ref.fn_sig {
+            let mut params = Vec::with_capacity(fn_sig.params.len());
+            for p in &fn_sig.params {
+                params.push(self.try_resolve_type_quiet(p)?);
+            }
+            let ret = match &fn_sig.ret {
+                Some(r) => self.try_resolve_type_quiet(r)?,
+                None => TyKind::Void,
+            };
+            let func_ty = TyKind::Func {
+                params,
+                ret: Box::new(ret),
+            };
+            return Some(if type_ref.nullable {
+                TyKind::nullable(func_ty)
+            } else {
+                func_ty
+            });
+        }
         if type_ref.segments.is_empty()
             || type_ref.segments.iter().any(|s| s.node.is_empty())
         {
@@ -5856,6 +5938,29 @@ impl HirLowering {
         inner: &ast::Expr,
         cast_span: Span,
     ) -> HirExpr {
+        if target_type.fn_sig.is_none()
+            && target_type.type_args.is_empty()
+            && !target_type.nullable
+            && target_type.segments.len() == 1
+            && self.try_resolve_type_quiet(target_type).is_none()
+            && (self.is_local_or_captured_var(&target_type.segments[0].node)
+                || self.functions.contains_key(&target_type.segments[0].node)
+                || self
+                    .lookup_visible_module_const(&target_type.segments[0].node)
+                    .is_some())
+        {
+            let callee = ast::Expr::new(ast::Spanned::new(
+                ast::ExprKind::Ident(target_type.segments[0].node.clone()),
+                target_type.span,
+            ));
+            let arg = ast::Argument {
+                name: None,
+                is_spread: false,
+                value: inner.clone(),
+                span: inner.span,
+            };
+            return self.lower_call(&callee, &[arg], cast_span);
+        }
         let target_ty = self.resolve_type(target_type);
         let lowered = self.lower_expr(inner);
         let src_ty = lowered.ty();
@@ -5909,10 +6014,17 @@ impl HirLowering {
 
         // Nullable widening `(T?)(x)`
         if let TyKind::Nullable(ref target_inner) = target_ty {
-            if src_ty == TyKind::None
-                || self.is_assignable_to(&src_ty, &target_ty)
-                || src_ty == TyKind::Any
-                || (src_ty == TyKind::Object && target_inner.is_object_like())
+            let closure_sig_ok = match (&src_ty, target_inner.as_ref()) {
+                (TyKind::Closure, TyKind::Func { params, ret }) => {
+                    self.closure_cast_sig_compatible(&lowered, params, ret)
+                }
+                _ => true,
+            };
+            if closure_sig_ok
+                && (src_ty == TyKind::None
+                    || self.is_assignable_to(&src_ty, &target_ty)
+                    || src_ty == TyKind::Any
+                    || (src_ty == TyKind::Object && target_inner.is_object_like()))
             {
                 let inner_expr = if src_ty == TyKind::Int64 && **target_inner == TyKind::Float64 {
                     self.coerce_expr_to(lowered.clone(), &TyKind::Float64)
@@ -5958,6 +6070,12 @@ impl HirLowering {
         }
         if (src_ty == TyKind::Object && target_ty.is_class())
             || (src_ty.is_class() && target_ty == TyKind::Object)
+            || (matches!(src_ty, TyKind::Func { .. }) && target_ty == TyKind::Closure)
+            || matches!(
+                (&src_ty, &target_ty),
+                (TyKind::Closure, TyKind::Func { params, ret })
+                    if self.closure_cast_sig_compatible(&lowered, params, ret)
+            )
         {
             return HirExpr::BitCast {
                 expr: Box::new(lowered),
@@ -5989,6 +6107,26 @@ impl HirLowering {
             expr: Box::new(lowered),
             ty: target_ty,
         }
+    }
+
+    fn closure_cast_sig_compatible(
+        &self,
+        expr: &HirExpr,
+        dst_params: &[TyKind],
+        dst_ret: &TyKind,
+    ) -> bool {
+        let (s_params, s_ret) = self.infer_expr_closure_sig(expr);
+        if let Some(ref sp) = s_params {
+            if sp != dst_params {
+                return false;
+            }
+        }
+        if let Some(ref sr) = s_ret {
+            if sr != dst_ret {
+                return false;
+            }
+        }
+        true
     }
 
     fn is_list_cast_compatible(src: &TyKind, dst: &TyKind) -> bool {
@@ -6396,21 +6534,29 @@ impl HirLowering {
                             } else {
                                 const_info.ty.clone()
                             };
-                            if matches!(eff_ty, TyKind::Closure | TyKind::Any) {
-                                let opt_param_tys = const_info.closure_param_tys.as_deref();
+                            if matches!(eff_ty, TyKind::Closure | TyKind::Func { .. } | TyKind::Any) {
+                                let (fn_params, fn_ret) = match eff_ty {
+                                    TyKind::Func { params, ret } => {
+                                        (Some(params), Some(*ret))
+                                    }
+                                    _ => (
+                                        const_info.closure_param_tys.clone(),
+                                        const_info.closure_ret_ty.clone(),
+                                    ),
+                                };
                                 let lowered_args = self.lower_closure_call_args(
                                     &qual_label,
-                                    opt_param_tys,
+                                    fn_params.as_deref(),
                                     args,
                                     call_span,
                                 );
-                                let ret_ty = const_info
-                                    .closure_ret_ty
-                                    .clone()
-                                    .unwrap_or(TyKind::Int64);
+                                let ret_ty = fn_ret.unwrap_or(TyKind::Int64);
                                 let closure_expr =
                                     self.materialize_module_const_read(&qual_label, const_info);
-                                let closure_box = if closure_expr.ty() == TyKind::Closure {
+                                let closure_box = if matches!(
+                                    closure_expr.ty(),
+                                    TyKind::Closure | TyKind::Func { .. }
+                                ) {
                                     closure_expr
                                 } else {
                                     HirExpr::BitCast {
@@ -6459,11 +6605,16 @@ impl HirLowering {
         if let ast::ExprKind::Ident(name) = &callee.node {
             // 1. Local or captured variable takes lexical precedence over builtins/globals
             if let Some((pos, cap_ty)) = self.find_capture(name) {
-                if matches!(cap_ty, TyKind::Closure | TyKind::Any) {
-                    let (opt_param_tys, opt_ret_ty) = self
-                        .lookup_outer_var_info(name)
-                        .map(|info| (info.closure_param_tys, info.closure_ret_ty))
-                        .unwrap_or((None, None));
+                if matches!(cap_ty, TyKind::Closure | TyKind::Func { .. } | TyKind::Any) {
+                    let (opt_param_tys, opt_ret_ty) = match cap_ty {
+                        TyKind::Func { ref params, ref ret } => {
+                            (Some(params.clone()), Some((**ret).clone()))
+                        }
+                        _ => self
+                            .lookup_outer_var_info(name)
+                            .map(|info| (info.closure_param_tys, info.closure_ret_ty))
+                            .unwrap_or((None, None)),
+                    };
                     let lowered_args = self.lower_closure_call_args(
                         name,
                         opt_param_tys.as_deref(),
@@ -6492,11 +6643,16 @@ impl HirLowering {
                 }
             }
             if let Some(var_ty) = self.lookup_var(name) {
-                if matches!(var_ty, TyKind::Closure | TyKind::Any) {
-                    let (opt_param_tys, opt_ret_ty) = self
-                        .lookup_declared_var(name)
-                        .map(|info| (info.closure_param_tys, info.closure_ret_ty))
-                        .unwrap_or((None, None));
+                if matches!(var_ty, TyKind::Closure | TyKind::Func { .. } | TyKind::Any) {
+                    let (opt_param_tys, opt_ret_ty) = match var_ty {
+                        TyKind::Func { ref params, ref ret } => {
+                            (Some(params.clone()), Some((**ret).clone()))
+                        }
+                        _ => self
+                            .lookup_declared_var(name)
+                            .map(|info| (info.closure_param_tys, info.closure_ret_ty))
+                            .unwrap_or((None, None)),
+                    };
                     let lowered_args = self.lower_closure_call_args(
                         name,
                         opt_param_tys.as_deref(),
@@ -6530,17 +6686,22 @@ impl HirLowering {
                 } else {
                     const_info.ty.clone()
                 };
-                if matches!(eff_ty, TyKind::Closure | TyKind::Any) {
-                    let (opt_param_tys, opt_ret_ty) = self
-                        .module_const_closure_sigs
-                        .get(name)
-                        .cloned()
-                        .unwrap_or_else(|| {
-                            (
-                                const_info.closure_param_tys.clone(),
-                                const_info.closure_ret_ty.clone(),
-                            )
-                        });
+                if matches!(eff_ty, TyKind::Closure | TyKind::Func { .. } | TyKind::Any) {
+                    let (opt_param_tys, opt_ret_ty) = match eff_ty {
+                        TyKind::Func { ref params, ref ret } => {
+                            (Some(params.clone()), Some((**ret).clone()))
+                        }
+                        _ => self
+                            .module_const_closure_sigs
+                            .get(name)
+                            .cloned()
+                            .unwrap_or_else(|| {
+                                (
+                                    const_info.closure_param_tys.clone(),
+                                    const_info.closure_ret_ty.clone(),
+                                )
+                            }),
+                    };
                     let lowered_args = self.lower_closure_call_args(
                         name,
                         opt_param_tys.as_deref(),
@@ -6549,7 +6710,10 @@ impl HirLowering {
                     );
                     let ret_ty = opt_ret_ty.unwrap_or(TyKind::Int64);
                     let closure_expr = self.materialize_module_const_read(name, &const_info);
-                    let closure_box = if closure_expr.ty() == TyKind::Closure {
+                    let closure_box = if matches!(
+                        closure_expr.ty(),
+                        TyKind::Closure | TyKind::Func { .. }
+                    ) {
                         closure_expr
                     } else {
                         HirExpr::BitCast {
@@ -6989,7 +7153,7 @@ impl HirLowering {
         } else {
             let callee_expr = self.lower_expr(callee);
             let callee_ty = callee_expr.ty();
-            if matches!(callee_ty, TyKind::Closure | TyKind::Any) {
+            if matches!(callee_ty, TyKind::Closure | TyKind::Func { .. } | TyKind::Any) {
                 let (opt_param_tys, opt_ret_ty) = self.infer_expr_closure_sig(&callee_expr);
                 let lowered_args = self.lower_closure_call_args(
                     "closure",
@@ -7177,6 +7341,89 @@ impl HirLowering {
         if let Some(class_name) = Self::object_class_name(&obj).map(|s| s.to_string()) {
             if let Some(info) = self.classes.get(&class_name).cloned() {
                 if !info.methods.contains_key(method) {
+                    if let Some((field_name, field_ty, field_idx)) = info
+                        .fields
+                        .iter()
+                        .find(|(n, _, _)| n == method)
+                        .cloned()
+                    {
+                        if info.private_fields.contains(&field_name)
+                            && self.current_class.as_deref() != Some(class_name.as_str())
+                        {
+                            for a in args {
+                                let _ = self.lower_expr(&a.value);
+                            }
+                            self.diagnostics.error(
+                                method_ident.span,
+                                format!(
+                                    "cannot access private field '{}' of class '{}'",
+                                    method, class_name
+                                ),
+                            );
+                            return Self::poison_expr();
+                        }
+                        if matches!(
+                            field_ty,
+                            TyKind::Nullable(ref inner)
+                                if matches!(
+                                    inner.as_ref(),
+                                    TyKind::Closure | TyKind::Func { .. } | TyKind::Any
+                                )
+                        ) {
+                            for a in args {
+                                let _ = self.lower_expr(&a.value);
+                            }
+                            self.diagnostics.error(
+                                call_span,
+                                format!(
+                                    "cannot call nullable field '{}' of type '{}' without checking for none",
+                                    method, field_ty
+                                ),
+                            );
+                            return Self::poison_expr();
+                        }
+                        if matches!(
+                            field_ty,
+                            TyKind::Func { .. } | TyKind::Closure | TyKind::Any
+                        ) {
+                            let (opt_param_tys, opt_ret_ty) = match &field_ty {
+                                TyKind::Func { params, ret } => {
+                                    (Some(params.as_slice()), Some((**ret).clone()))
+                                }
+                                _ => (None, None),
+                            };
+                            let label = format!("{}.{}", class_name, method);
+                            let lowered_args = self.lower_closure_call_args(
+                                &label,
+                                opt_param_tys,
+                                args,
+                                call_span,
+                            );
+                            let ret_ty = opt_ret_ty.unwrap_or(TyKind::Int64);
+                            let field_get = HirExpr::FieldGet {
+                                object: Box::new(obj),
+                                field_idx,
+                                field_ty: field_ty.clone(),
+                            };
+                            let closure_expr = if matches!(
+                                field_ty,
+                                TyKind::Closure | TyKind::Func { .. }
+                            ) {
+                                field_get
+                            } else {
+                                HirExpr::BitCast {
+                                    expr: Box::new(field_get),
+                                    ty: TyKind::Closure,
+                                }
+                            };
+                            self.invalidate_narrowed_for_call();
+                            return HirExpr::ClosureCall {
+                                closure: Box::new(closure_expr),
+                                args: lowered_args,
+                                ret_ty,
+                            };
+                        }
+                    }
                     for a in args {
                         let _ = self.lower_expr(&a.value);
                     }
@@ -8738,12 +8985,19 @@ impl HirLowering {
                         (TyKind::List(a), TyKind::List(b)) if **a == TyKind::Any || **b == TyKind::Any
                     )
                     || ((s_inner.is_class() || s_inner.is_enum()) && **d_inner == TyKind::Object)
+                    || matches!(
+                        (s_inner.as_ref(), d_inner.as_ref()),
+                        (TyKind::Func { .. }, TyKind::Closure)
+                    )
             }
             (non_null_src, TyKind::Nullable(d_inner)) => {
                 self.is_assignable_to(non_null_src, d_inner)
             }
             (TyKind::List(s_elem), TyKind::List(d_elem)) => {
                 **s_elem == TyKind::Any || **d_elem == TyKind::Any || s_elem == d_elem
+            }
+            (TyKind::Func { .. }, TyKind::Closure) | (TyKind::Closure, TyKind::Func { .. }) => {
+                true
             }
             (TyKind::Class(_) | TyKind::Enum(_), TyKind::Object) => true,
             _ => false,
@@ -8773,8 +9027,48 @@ impl HirLowering {
                 ty: dst.clone(),
             });
         }
+        if let TyKind::Func {
+            params: d_params,
+            ret: d_ret,
+        } = dst
+        {
+            if src == TyKind::Closure {
+                let (Some(s_params), Some(s_ret)) = self.infer_expr_closure_sig(&expr) else {
+                    return None;
+                };
+                if s_params != *d_params || s_ret != **d_ret {
+                    return None;
+                }
+                return Some(HirExpr::BitCast {
+                    expr: Box::new(expr),
+                    ty: dst.clone(),
+                });
+            }
+            if src == TyKind::Any {
+                return Some(HirExpr::BitCast {
+                    expr: Box::new(expr),
+                    ty: dst.clone(),
+                });
+            }
+        }
+        if *dst == TyKind::Closure && matches!(src, TyKind::Func { .. }) {
+            return Some(HirExpr::BitCast {
+                expr: Box::new(expr),
+                ty: TyKind::Closure,
+            });
+        }
         if let TyKind::Nullable(ref inner) = dst {
-            if src == TyKind::Any && matches!(inner.as_ref(), TyKind::List(_)) {
+            if src == TyKind::Any
+                && matches!(inner.as_ref(), TyKind::List(_) | TyKind::Func { .. })
+            {
+                return Some(HirExpr::BitCast {
+                    expr: Box::new(expr),
+                    ty: dst.clone(),
+                });
+            }
+            if **inner == TyKind::Closure
+                && matches!(src, TyKind::Nullable(ref s_inner) if matches!(s_inner.as_ref(), TyKind::Func { .. }))
+            {
                 return Some(HirExpr::BitCast {
                     expr: Box::new(expr),
                     ty: dst.clone(),
@@ -10301,7 +10595,17 @@ impl HirLowering {
             }
             ast::ExprKind::Call { callee, args } => match &Self::unwrap_grouped(callee).node {
                 ast::ExprKind::Ident(name) => {
-                    if matches!(env.get(name), None | Some(TyKind::Closure | TyKind::Any)) {
+                    if matches!(
+                        env.get(name),
+                        None | Some(TyKind::Closure | TyKind::Func { .. } | TyKind::Any)
+                    ) {
+                        if let Some(TyKind::Func { ret, .. }) = env.get(name) {
+                            return if **ret != TyKind::Void {
+                                Some((**ret).clone())
+                            } else {
+                                None
+                            };
+                        }
                         let const_ret = self
                             .module_const_closure_sigs
                             .get(name)
@@ -10318,11 +10622,9 @@ impl HirLowering {
                                 None
                             };
                         }
-                        if self
-                            .module_consts
-                            .get(name)
-                            .map_or(false, |c| c.ty == TyKind::Closure)
-                        {
+                        if self.module_consts.get(name).map_or(false, |c| {
+                            matches!(c.ty, TyKind::Closure | TyKind::Func { .. })
+                        }) {
                             return Some(TyKind::Int64);
                         }
                     }
@@ -10410,7 +10712,10 @@ impl HirLowering {
                                             None
                                         };
                                     }
-                                    if matches!(cinfo.ty, TyKind::Closure | TyKind::Any) {
+                                    if matches!(
+                                        cinfo.ty,
+                                        TyKind::Closure | TyKind::Func { .. } | TyKind::Any
+                                    ) {
                                         return Some(TyKind::Int64);
                                     }
                                 }
@@ -10436,6 +10741,16 @@ impl HirLowering {
                             if let Some(ty) = info.methods.get(&field.node) {
                                 if *ty != TyKind::Void {
                                     return Some(ty.clone());
+                                }
+                            } else if let Some((_, fty, _)) =
+                                info.fields.iter().find(|(n, _, _)| n == &field.node)
+                            {
+                                match fty {
+                                    TyKind::Func { ret, .. } if **ret != TyKind::Void => {
+                                        return Some((**ret).clone());
+                                    }
+                                    TyKind::Closure => return Some(TyKind::Int64),
+                                    _ => {}
                                 }
                             }
                         }

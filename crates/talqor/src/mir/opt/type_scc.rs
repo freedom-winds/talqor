@@ -323,6 +323,7 @@ impl TypeSccGraph {
             | TyKind::Dict
             | TyKind::Tuple
             | TyKind::Closure
+            | TyKind::Func { .. }
             | TyKind::Iterator
             | TyKind::Task
             | TyKind::PyObject => (SCC_ID_UNIVERSAL, true),
@@ -372,6 +373,7 @@ impl TypeSccGraph {
             | TyKind::Dict
             | TyKind::Tuple
             | TyKind::Closure
+            | TyKind::Func { .. }
             | TyKind::Iterator
             | TyKind::Task
             | TyKind::PyObject => false,
@@ -494,6 +496,7 @@ fn canonical_elem_key_with_layouts(
         | TyKind::Dict
         | TyKind::Tuple
         | TyKind::Closure
+        | TyKind::Func { .. }
         | TyKind::Iterator
         | TyKind::Task
         | TyKind::PyObject => TypeTarget::Universal,
@@ -1118,5 +1121,72 @@ mod tests {
 
         assert_eq!(graph.scc_of_enum("DynBox"), (SCC_ID_UNIVERSAL, true));
         assert_ne!(layouts["DynBox"].flags & META_MAY_CYCLE, 0);
+    }
+
+    #[test]
+    fn typed_func_field_places_owner_and_wrapper_in_universal_scc() {
+        let mut layouts = BTreeMap::new();
+        let packet_ty = TyKind::Class("Packet".to_string());
+        let tcb_ty = TyKind::Class("TaskControlBlock".to_string());
+        let fn_ty = TyKind::Func {
+            params: vec![TyKind::nullable(packet_ty.clone())],
+            ret: Box::new(TyKind::nullable(tcb_ty.clone())),
+        };
+        layouts.insert(
+            "Packet".to_string(),
+            make_class(
+                "Packet",
+                1,
+                0,
+                vec![make_field(
+                    0,
+                    "link",
+                    TyKind::nullable(packet_ty.clone()),
+                    MirFieldStorageKind::ArcPtr { tag: TAG_OBJECT },
+                )],
+            ),
+        );
+        layouts.insert(
+            "TaskControlBlock".to_string(),
+            make_class(
+                "TaskControlBlock",
+                2,
+                0,
+                vec![make_field(
+                    0,
+                    "function",
+                    fn_ty.clone(),
+                    MirFieldStorageKind::ArcPtr {
+                        tag: crate::runtime::TAG_CLOSURE,
+                    },
+                )],
+            ),
+        );
+        layouts.insert(
+            "Scheduler".to_string(),
+            make_class(
+                "Scheduler",
+                3,
+                0,
+                vec![make_field(
+                    0,
+                    "task_list",
+                    TyKind::nullable(tcb_ty.clone()),
+                    MirFieldStorageKind::ArcPtr { tag: TAG_OBJECT },
+                )],
+            ),
+        );
+
+        let graph = sharpen_meta_may_cycle(&mut layouts);
+        assert_eq!(graph.scc_of_type(&fn_ty), (SCC_ID_UNIVERSAL, true));
+        assert!(!graph.is_leaf_ty(&fn_ty));
+        assert_eq!(graph.scc_of_class("TaskControlBlock"), (SCC_ID_UNIVERSAL, true));
+        assert_eq!(graph.scc_of_class("Scheduler"), (SCC_ID_UNIVERSAL, true));
+        assert_ne!(layouts["TaskControlBlock"].flags & META_MAY_CYCLE, 0);
+        assert_ne!(layouts["Scheduler"].flags & META_MAY_CYCLE, 0);
+        // Closed cyclic Packet must stay sharp outside SCC_ID_UNIVERSAL.
+        let (pkt_scc, pkt_cyc) = graph.scc_of_class("Packet");
+        assert!(pkt_cyc);
+        assert_ne!(pkt_scc, SCC_ID_UNIVERSAL);
     }
 }

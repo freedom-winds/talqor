@@ -763,6 +763,9 @@ fn var_decl_nominal_name(var_decl: &ast::VarDeclStmt) -> Option<String> {
 }
 
 fn type_ref_nominal_name(ty: &ast::TypeRef) -> Option<String> {
+    if ty.fn_sig.is_some() {
+        return None;
+    }
     if ty.segments.len() == 1 && ty.type_args.is_empty() {
         Some(ty.segments[0].node.clone())
     } else {

@@ -5377,4 +5377,174 @@ mod tests {
             expr_cap_err.diagnostics
         );
     }
+
+    #[test]
+    fn typed_closure_fields_direct_and_grouped_calls_and_diagnostics() {
+        let ok_src = r#"
+class BoxVal {
+    v: int = 0
+}
+
+struct Handler {
+    op: fn(int) -> int
+    fn invoke(x: int) -> int {
+        return self.op(x)
+    }
+}
+
+class Runner {
+    cb: fn(BoxVal?) -> BoxVal?
+    sink: fn(int)
+    opt_cb: (fn(int) -> int)? = none
+
+    fn _init(cb: fn(BoxVal?) -> BoxVal?, sink: fn(int)) {
+        self.cb = cb
+        self.sink = sink
+    }
+
+    fn execute(arg: BoxVal?) -> BoxVal? {
+        self.sink(1)
+        let r1 = self.cb(arg)
+        let r2 = (self.cb)(r1)
+        let f = self.opt_cb
+        if f != none {
+            let _ = f(2)
+        }
+        return r2
+    }
+}
+
+fn dbl(x: int) -> int {
+    return x * 2
+}
+
+fn test_all() -> int {
+    let h = Handler(fn (x: int) -> int { return x + 10 })
+    let r = Runner(
+        fn (b: BoxVal?) -> BoxVal? { return b },
+        fn (n: int) { let _ = n },
+    )
+    let out = r.execute(BoxVal(5))
+    let _ = r.cb(none)
+    let _ = (r.cb)(out)
+    let _ = r.opt_cb == none
+    let zero_fn: fn() -> int = fn () -> int { return 7 }
+    let add_fn: fn(int, int) -> int = fn (a: int, b: int) -> int { return a + b }
+    let ok_erase: Extended.Function = zero_fn
+    let _ = ok_erase
+    let ok_opt: (fn(int) -> int)? = ((fn(int) -> int)?)(fn (x: int) -> int { return x + 1 })
+    let _ = ok_opt
+    let ext_roundtrip = (fn(int) -> int)(fn (x: int) -> int { return x + 2 })
+    let _ = ext_roundtrip
+    return h.invoke(1) + h.op(2) + (zero_fn)() + (add_fn)(10, 32) + (dbl)(21)
+}
+"#;
+        let _ = source_to_hir(ok_src);
+
+        // Negative cases: signature mismatch, unknown Extended.Function, unguarded nullable call,
+        // non-nullable none assignment, and invalid `weak` on function types.
+        for (src, expected_substr) in [
+            (
+                r#"
+class Bad { cb: fn(int) -> int }
+fn f() { let b = Bad(fn (x: float) -> int { return 0 }) }
+"#,
+                "incompatible type",
+            ),
+            (
+                r#"
+class Bad { cb: fn(int) -> int }
+fn f() { let b = Bad(fn (x: int) -> float { return 0.0 }) }
+"#,
+                "incompatible type",
+            ),
+            (
+                r#"
+class Bad { cb: fn(int) -> int }
+fn f() { let b = Bad(fn (x: int, y: int) -> int { return x + y }) }
+"#,
+                "incompatible type",
+            ),
+            (
+                r#"
+fn f(ext: Extended.Function) {
+    let g: fn(int) -> int = ext
+}
+"#,
+                "type mismatch",
+            ),
+            (
+                r#"
+class Bad { opt_cb: (fn(int) -> int)? = none }
+fn f(b: Bad) -> int { return b.opt_cb(1) }
+"#,
+                "nullable field",
+            ),
+            (
+                r#"
+class Bad { cb: fn(int) -> int = none }
+"#,
+                "incompatible",
+            ),
+            (
+                r#"
+class Bad { weak cb: (fn(int) -> int)? = none }
+"#,
+                "weak",
+            ),
+            (
+                r#"
+class Node { val: int = 99 }
+fn f() {
+    let g: fn(int) -> int = fn (x: int) -> int { return x + 1 }
+    let _bad: fn(float, str) -> Node = (fn(float, str) -> Node)(g)
+}
+"#,
+                "cannot cast",
+            ),
+            (
+                r#"
+fn f() {
+    let _bad: fn(float) -> int = (fn(float) -> int)(fn (x: str) -> str { return x })
+}
+"#,
+                "cannot cast",
+            ),
+            (
+                r#"
+fn f() {
+    let _bad: (fn(float) -> int)? = ((fn(float) -> int)?)(fn (x: str) -> str { return x })
+}
+"#,
+                "cannot cast",
+            ),
+            (
+                r#"
+fn f() {
+    let g: fn(int) -> int = fn (x: int) -> int { return x + 1 }
+    let _bad: (fn(float) -> int)? = ((fn(float) -> int)?)(g)
+}
+"#,
+                "cannot cast",
+            ),
+        ] {
+            let (program, parse_diag) = crate::parser::parse(src);
+            assert!(
+                !parse_diag.has_errors(),
+                "unexpected parse error for:\n{}\n{}",
+                src,
+                parse_diag.format(src, "<test>")
+            );
+            let err = HirLowering::new()
+                .lower(&program)
+                .expect_err(&format!("expected HIR error containing '{}' for:\n{}", expected_substr, src));
+            let rendered = err.format(src, "<test>");
+            assert!(
+                rendered.to_lowercase().contains(&expected_substr.to_lowercase()),
+                "expected error containing '{}', got:\n{}",
+                expected_substr,
+                rendered
+            );
+        }
+    }
 }

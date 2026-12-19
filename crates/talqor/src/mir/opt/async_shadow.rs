@@ -2097,7 +2097,7 @@ fn local_uses_compatible_with_pointer_ty(
                     ..
                 } => {
                     let closure_ok = !matches!(closure, MirOperand::Local(id) if *id == target)
-                        || *ptr_ty == TyKind::Closure;
+                        || matches!(ptr_ty, TyKind::Closure | TyKind::Func { .. });
                     closure_ok
                         && args.len() == arg_types.len()
                         && args.iter().zip(arg_types.iter()).all(|(arg, expected)| {
