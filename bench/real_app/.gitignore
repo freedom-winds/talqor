@@ -1,0 +1,14 @@
+# Compiled real-app benchmark binaries and temporary artifacts
+build/
+__pycache__/
+*.pyc
+*.exe
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.ll
+*.bc
+*.tmp

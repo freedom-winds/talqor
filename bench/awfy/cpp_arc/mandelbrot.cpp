@@ -1,0 +1,86 @@
+/* AWFY C++17 ARC (shared_ptr/weak_ptr) Mandelbrot benchmark (checksum = 191). */
+#include <any>
+#include <iostream>
+
+#include "harness.h"
+
+class Mandelbrot final : public Benchmark {
+ public:
+  std::any benchmark() override { return nullptr; }
+  bool verify_result(std::any) override { return false; }
+
+  bool inner_benchmark_loop(int32_t inner_iterations) override {
+    return verify_result(mandelbrot(inner_iterations), inner_iterations);
+  }
+
+ private:
+  bool verify_result(int32_t result, int32_t inner_iterations) {
+    if (inner_iterations == 500) {
+      return result == 191;
+    }
+    if (inner_iterations == 750) {
+      return result == 50;
+    }
+    if (inner_iterations == 1) {
+      return result == 128;
+    }
+    std::cout << "No verification result for " << inner_iterations << " found\n";
+    std::cout << "Result is: " << result << "\n";
+    return false;
+  }
+
+  int32_t mandelbrot(int32_t size) {
+    int32_t sum = 0;
+    int32_t byte_acc = 0;
+    int32_t bit_num = 0;
+
+    int32_t y = 0;
+    while (y < size) {
+      const double ci = (2.0 * y / size) - 1.0;
+      int32_t x = 0;
+      while (x < size) {
+        double zr = 0.0;
+        double zrzr = 0.0;
+        double zi = 0.0;
+        double zizi = 0.0;
+        const double cr = (2.0 * x / size) - 1.5;
+
+        int32_t z = 0;
+        bool not_done = true;
+        int32_t escape = 0;
+        while (not_done && z < 50) {
+          zr = zrzr - zizi + cr;
+          zi = (2.0 * zr * zi) + ci;
+          zrzr = zr * zr;
+          zizi = zi * zi;
+          if (zrzr + zizi > 4.0) {
+            not_done = false;
+            escape = 1;
+          }
+          z += 1;
+        }
+
+        byte_acc = (byte_acc << 1) + escape;
+        bit_num += 1;
+        if (bit_num == 8) {
+          sum ^= byte_acc;
+          byte_acc = 0;
+          bit_num = 0;
+        } else if (x == size - 1) {
+          byte_acc <<= (8 - bit_num);
+          sum ^= byte_acc;
+          byte_acc = 0;
+          bit_num = 0;
+        }
+        x += 1;
+      }
+      y += 1;
+    }
+    return sum;
+  }
+};
+
+// === AWFY HARNESS ===
+int main(int argc, char** argv) {
+  return awfy::run_benchmark<Mandelbrot>("Mandelbrot", argc, argv, 9, 1, 1, 500);
+}

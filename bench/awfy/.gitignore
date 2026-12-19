@@ -1,5 +1,6 @@
 # Compiled benchmark binaries and build artifacts
 build/
+build_multilang/
 bin/
 results/ablation/
 .venv/

@@ -1,0 +1,2237 @@
+// Milestone 4D(1): Beyond-AWFY Real Mutable Object-Graph Application.
+// Domain: SSA Compiler IR Optimization & Incremental CFG/Dominator/GVN Rewriting Engine.
+//
+// Models a multi-function compiler IR (`IrModule -> list[IrFunc] -> BasicBlock <-> IrInst`)
+// combining:
+//   - Strong cyclic CFG edges (`BasicBlock.preds` <-> `BasicBlock.succs`, `phi_inputs`)
+//   - Strong cyclic SSA chains (`IrInst.operands` <-> `IrInst.users`, branch targets)
+//   - Strong cyclic interprocedural call-graph edges (`IrFunc.callees` <-> `IrFunc.callers`)
+//   - Weak parent / ownership back-pointers (`idom`, `parent_block`, `parent_func`,
+//     `module_ref`, `loop_owner`, `parent_loop`, `owner_func`)
+//   - Value structs (`SourceSpan`, `CostMetrics`, `LoopStats`, `PassStats`)
+//
+// CLI arguments (matching bench/scale convention):
+//   arg 1: samples        (default 3)
+//   arg 2: warmup         (default 1)
+//   arg 3: target_nodes N (default 10000; typical sweep: 10000, 50000, 200000)
+//   arg 4: rho_write_pct  (0..100, default 50; pointer mutation density)
+//   arg 5: survival_pct   (0..100, default 50; surviving subgraph ratio per epoch)
+//   arg 6: epochs         (default 4; incremental module rebuild epochs)
+//
+// Uses strict non-negative 30-bit masked arithmetic (`MASK30 = 0x3fffffff`) so checksums
+// match `ir_opt_engine.cpp` bit-for-bit with zero signed-overflow ambiguity.
+
+from sys import arg_count, arg_at
+from time import now_ns
+
+const MASK30 = 1073741823
+const MASK31 = 2147483647
+const INF_POS = 1073741820
+
+// IR instruction opcodes
+const OP_CONST = 1
+const OP_PARAM = 2
+const OP_PHI = 3
+const OP_ADD = 4
+const OP_SUB = 5
+const OP_MUL = 6
+const OP_SHL = 7
+const OP_AND = 8
+const OP_XOR = 9
+const OP_CMP = 10
+const OP_LOAD = 11
+const OP_STORE = 12
+const OP_CALL = 13
+const OP_JMP = 14
+const OP_BR_COND = 15
+const OP_RET = 16
+
+// BasicBlock flags (bitmask)
+const BB_ENTRY = 1
+const BB_EXIT = 2
+const BB_HEADER = 4
+const BB_LATCH = 8
+const BB_DEAD = 16
+const BB_SPLIT = 32
+const BB_COLD = 64
+const BB_IRRED = 128
+
+// IrInst flags (bitmask)
+const INST_DEAD = 1
+const INST_PURE = 2
+const INST_HOISTED = 4
+const INST_PHI = 8
+const INST_TERM = 16
+const INST_COMM = 32
+const INST_PINNED = 64
+
+// Type tags (symbolic SSA scalar types)
+const TY_I32 = 1
+const TY_I64 = 2
+const TY_BOOL = 3
+const TY_PTR = 4
+
+// ---------------------------------------------------------------------------
+// Value Structs
+// ---------------------------------------------------------------------------
+
+struct SourceSpan {
+    file_id: int
+    line: int
+    col: int
+    length: int
+
+    fn hash_mix() -> int {
+        let h = (self.file_id * 131 + self.line) & MASK30
+        h = (h * 37 + self.col) & MASK30
+        h = (h * 17 + self.length) & MASK30
+        return h
+    }
+
+    fn merge(other: SourceSpan) -> SourceSpan {
+        let min_line = self.line
+        if other.line < min_line {
+            min_line = other.line
+        }
+        let max_len = self.length
+        if other.length > max_len {
+            max_len = other.length
+        }
+        return SourceSpan(self.file_id, min_line, self.col, max_len)
+    }
+}
+
+struct CostMetrics {
+    est_cycles: int
+    code_size: int
+    reg_pressure: int
+    loop_depth: int
+
+    fn add(other: CostMetrics) -> CostMetrics {
+        let max_reg = self.reg_pressure
+        if other.reg_pressure > max_reg {
+            max_reg = other.reg_pressure
+        }
+        let max_depth = self.loop_depth
+        if other.loop_depth > max_depth {
+            max_depth = other.loop_depth
+        }
+        return CostMetrics(
+            (self.est_cycles + other.est_cycles) & MASK30,
+            (self.code_size + other.code_size) & MASK30,
+            max_reg,
+            max_depth,
+        )
+    }
+
+    fn weighted_cost() -> int {
+        let scale = 1 + self.loop_depth * 3
+        return ((self.est_cycles * scale) + self.code_size * 2 + self.reg_pressure) & MASK30
+    }
+}
+
+struct LoopStats {
+    headers: int
+    back_edges: int
+    nested_loops: int
+    hoisted_insts: int
+
+    fn checksum() -> int {
+        let h = (self.headers * 17 + self.back_edges * 31) & MASK30
+        h = (h + self.nested_loops * 53 + self.hoisted_insts * 97) & MASK30
+        return h
+    }
+}
+
+struct PassStats {
+    folded: int
+    gvn_dedup: int
+    jump_threaded: int
+    blocks_split: int
+    dead_pruned: int
+    licm_hoisted: int
+    dce_removed: int
+    cfg_rewires: int
+    blocks_evicted: int
+    funcs_rebuilt: int
+    dom_iters: int
+    irred_edges: int
+
+    fn checksum() -> int {
+        let h = (self.folded * 7 + self.gvn_dedup * 13) & MASK30
+        h = (h + self.jump_threaded * 19 + self.blocks_split * 23) & MASK30
+        h = (h + self.dead_pruned * 29 + self.licm_hoisted * 37) & MASK30
+        h = (h + self.dce_removed * 41 + self.cfg_rewires * 43) & MASK30
+        h = (h + self.blocks_evicted * 47 + self.funcs_rebuilt * 53) & MASK30
+        h = (h + self.dom_iters * 59 + self.irred_edges * 61) & MASK30
+        return h
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic PRNG & Integer Mixing
+// ---------------------------------------------------------------------------
+
+fn bit_xor(a: int, b: int) -> int {
+    return (a | b) - (a & b)
+}
+
+fn mix_hash(acc: int, val: int) -> int {
+    let v = val & MASK30
+    let h = (bit_xor(acc, v) * 265443576) & MASK30
+    h = (bit_xor(h, h >> 11) + v + 1315423911) & MASK30
+    return h
+}
+
+fn clamp_int(v: int, lo: int, hi: int) -> int {
+    if v < lo {
+        return lo
+    }
+    if v > hi {
+        return hi
+    }
+    return v
+}
+
+class Rng {
+    state: int
+
+    fn _init(seed: int) {
+        self.state = seed & MASK31
+        if self.state == 0 {
+            self.state = 123456789
+        }
+    }
+
+    fn next_raw() -> int {
+        self.state = ((self.state * 1664525) + 1013904223) & MASK31
+        return self.state
+    }
+
+    fn next_mod(m: int) -> int {
+        if m <= 1 {
+            return 0
+        }
+        return self.next_raw() % m
+    }
+
+    fn next_range(lo: int, hi: int) -> int {
+        if hi <= lo {
+            return lo
+        }
+        return lo + self.next_mod(hi - lo + 1)
+    }
+
+    fn chance(pct: int) -> bool {
+        if pct <= 0 {
+            return false
+        }
+        if pct >= 100 {
+            return true
+        }
+        return self.next_mod(100) < pct
+    }
+}
+
+// Mutable accumulator wrapper for pass statistics (avoids returning large structs).
+class StatsBox {
+    headers: int
+    back_edges: int
+    nested_loops: int
+    hoisted_insts: int
+    folded: int
+    gvn_dedup: int
+    jump_threaded: int
+    blocks_split: int
+    dead_pruned: int
+    licm_hoisted: int
+    dce_removed: int
+    cfg_rewires: int
+    blocks_evicted: int
+    funcs_rebuilt: int
+    dom_iters: int
+    irred_edges: int
+    node_count_est: int
+    gvn_hits_dry: int
+    licm_hits_dry: int
+    dce_hits_dry: int
+
+    fn _init() {
+        self.headers = 0
+        self.back_edges = 0
+        self.nested_loops = 0
+        self.hoisted_insts = 0
+        self.folded = 0
+        self.gvn_dedup = 0
+        self.jump_threaded = 0
+        self.blocks_split = 0
+        self.dead_pruned = 0
+        self.licm_hoisted = 0
+        self.dce_removed = 0
+        self.cfg_rewires = 0
+        self.blocks_evicted = 0
+        self.funcs_rebuilt = 0
+        self.dom_iters = 0
+        self.irred_edges = 0
+        self.node_count_est = 0
+        self.gvn_hits_dry = 0
+        self.licm_hits_dry = 0
+        self.dce_hits_dry = 0
+    }
+
+    fn snapshot_loops() -> LoopStats {
+        return LoopStats(
+            self.headers,
+            self.back_edges,
+            self.nested_loops,
+            self.hoisted_insts,
+        )
+    }
+
+    fn snapshot_passes() -> PassStats {
+        return PassStats(
+            self.folded,
+            self.gvn_dedup,
+            self.jump_threaded,
+            self.blocks_split,
+            self.dead_pruned,
+            self.licm_hoisted,
+            self.dce_removed,
+            self.cfg_rewires,
+            self.blocks_evicted,
+            self.funcs_rebuilt,
+            self.dom_iters,
+            self.irred_edges,
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core IR Mutable Object Graph
+// ---------------------------------------------------------------------------
+
+class IrModule {
+    name_id: int
+    epoch: int
+    next_func_id: int
+    next_block_id: int
+    next_inst_id: int
+    next_loop_id: int
+    next_global_id: int
+    funcs: list[IrFunc]
+    globals: list[IrGlobal]
+    call_edges: int
+
+    fn _init(name_id: int) {
+        self.name_id = name_id
+        self.epoch = 0
+        self.next_func_id = 1
+        self.next_block_id = 1
+        self.next_inst_id = 1
+        self.next_loop_id = 1
+        self.next_global_id = 1
+        self.funcs = []
+        self.globals = []
+        self.call_edges = 0
+    }
+}
+
+class IrGlobal {
+    id: int
+    sym_hash: int
+    size_bytes: int
+    is_const: bool
+    weak owner_func: IrFunc? = none
+    init_inst: IrInst? = none
+
+    fn _init(id: int, sym_hash: int, size_bytes: int, is_const: bool) {
+        self.id = id
+        self.sym_hash = sym_hash
+        self.size_bytes = size_bytes
+        self.is_const = is_const
+        self.owner_func = none
+        self.init_inst = none
+    }
+}
+
+class IrFunc {
+    id: int
+    name_hash: int
+    epoch_born: int
+    is_hot: bool
+    next_local_bb: int
+    entry: BasicBlock? = none
+    blocks: list[BasicBlock]
+    loop_trees: list[LoopNode]
+    weak module_ref: IrModule? = none
+    callees: list[IrFunc]
+    callers: list[IrFunc]
+    summary_cost: CostMetrics
+
+    fn _init(id: int, name_hash: int, epoch_born: int, is_hot: bool) {
+        self.id = id
+        self.name_hash = name_hash
+        self.epoch_born = epoch_born
+        self.is_hot = is_hot
+        self.next_local_bb = 0
+        self.entry = none
+        self.blocks = []
+        self.loop_trees = []
+        self.module_ref = none
+        self.callees = []
+        self.callers = []
+        self.summary_cost = CostMetrics(0, 0, 0, 0)
+    }
+}
+
+class BasicBlock {
+    id: int
+    func_id: int
+    local_idx: int
+    epoch: int
+    rpo_order: int
+    flags: int
+    loop_depth: int
+    idom_idx: int
+    dom_depth: int
+    freq_weight: int
+    visit_stamp: int
+    span: SourceSpan
+    cost: CostMetrics
+    preds: list[BasicBlock]
+    succs: list[BasicBlock]
+    insts: list[IrInst]
+    dom_children: list[BasicBlock]
+    phi_inputs: list[BasicBlock]
+    weak idom: BasicBlock? = none
+    weak loop_owner: LoopNode? = none
+    weak parent_func: IrFunc? = none
+
+    fn _init(id: int, func_id: int, local_idx: int, epoch: int, flags: int, span: SourceSpan) {
+        self.id = id
+        self.func_id = func_id
+        self.local_idx = local_idx
+        self.epoch = epoch
+        self.rpo_order = -1
+        self.flags = flags
+        self.loop_depth = 0
+        self.idom_idx = -1
+        self.dom_depth = 0
+        self.freq_weight = 1
+        self.visit_stamp = 0
+        self.span = span
+        self.cost = CostMetrics(0, 0, 1, 0)
+        self.preds = []
+        self.succs = []
+        self.insts = []
+        self.dom_children = []
+        self.phi_inputs = []
+        self.idom = none
+        self.loop_owner = none
+        self.parent_func = none
+    }
+}
+
+class IrInst {
+    id: int
+    opcode: int
+    const_val: int
+    value_num: int
+    type_tag: int
+    flags: int
+    span: SourceSpan
+    cost: CostMetrics
+    weak parent_block: BasicBlock? = none
+    operands: list[IrInst]
+    users: list[IrInst]
+    target_block: BasicBlock? = none
+    alt_block: BasicBlock? = none
+
+    fn _init(
+        id: int,
+        opcode: int,
+        const_val: int,
+        type_tag: int,
+        flags: int,
+        span: SourceSpan,
+        cost: CostMetrics,
+    ) {
+        self.id = id
+        self.opcode = opcode
+        self.const_val = const_val
+        self.value_num = id
+        self.type_tag = type_tag
+        self.flags = flags
+        self.span = span
+        self.cost = cost
+        self.parent_block = none
+        self.operands = []
+        self.users = []
+        self.target_block = none
+        self.alt_block = none
+    }
+}
+
+class LoopNode {
+    id: int
+    depth: int
+    trip_hint: int
+    is_reducible: bool
+    header: BasicBlock? = none
+    weak parent_loop: LoopNode? = none
+    children: list[LoopNode]
+    blocks: list[BasicBlock]
+    back_edges_from: list[BasicBlock]
+
+    fn _init(id: int, depth: int, trip_hint: int, is_reducible: bool) {
+        self.id = id
+        self.depth = depth
+        self.trip_hint = trip_hint
+        self.is_reducible = is_reducible
+        self.header = none
+        self.parent_loop = none
+        self.children = []
+        self.blocks = []
+        self.back_edges_from = []
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Graph Utility & Edge-Management Helpers
+// ---------------------------------------------------------------------------
+
+fn opcode_cost(op: int) -> CostMetrics {
+    if op == OP_CONST || op == OP_PARAM {
+        return CostMetrics(1, 1, 1, 0)
+    }
+    if op == OP_PHI {
+        return CostMetrics(0, 1, 2, 0)
+    }
+    if op == OP_MUL || op == OP_LOAD || op == OP_STORE {
+        return CostMetrics(4, 3, 2, 0)
+    }
+    if op == OP_CALL {
+        return CostMetrics(8, 5, 4, 0)
+    }
+    if op == OP_BR_COND || op == OP_JMP || op == OP_RET {
+        return CostMetrics(2, 2, 1, 0)
+    }
+    return CostMetrics(1, 2, 1, 0)
+}
+
+fn opcode_flags(op: int) -> int {
+    if op == OP_CONST || op == OP_PARAM {
+        return INST_PURE
+    }
+    if op == OP_PHI {
+        return INST_PHI | INST_PINNED
+    }
+    if op == OP_ADD || op == OP_MUL || op == OP_AND || op == OP_XOR {
+        return INST_PURE | INST_COMM
+    }
+    if op == OP_SUB || op == OP_SHL || op == OP_CMP {
+        return INST_PURE
+    }
+    if op == OP_LOAD || op == OP_STORE || op == OP_CALL {
+        return INST_PINNED
+    }
+    if op == OP_JMP || op == OP_BR_COND || op == OP_RET {
+        return INST_TERM | INST_PINNED
+    }
+    return 0
+}
+
+fn list_has_bb(xs: list[BasicBlock], target: BasicBlock) -> bool {
+    for i in 0..len(xs) {
+        if xs[i] == target {
+            return true
+        }
+    }
+    return false
+}
+
+fn list_remove_bb(xs: list[BasicBlock], target: BasicBlock) -> list[BasicBlock] {
+    let out: list[BasicBlock] = []
+    for i in 0..len(xs) {
+        if xs[i] != target {
+            append(out, xs[i])
+        }
+    }
+    return out
+}
+
+fn list_replace_bb(xs: list[BasicBlock], old_bb: BasicBlock, new_bb: BasicBlock) {
+    for i in 0..len(xs) {
+        if xs[i] == old_bb {
+            xs[i] = new_bb
+        }
+    }
+}
+
+fn list_has_inst(xs: list[IrInst], target: IrInst) -> bool {
+    for i in 0..len(xs) {
+        if xs[i] == target {
+            return true
+        }
+    }
+    return false
+}
+
+fn list_remove_inst(xs: list[IrInst], target: IrInst) -> list[IrInst] {
+    let out: list[IrInst] = []
+    for i in 0..len(xs) {
+        if xs[i] != target {
+            append(out, xs[i])
+        }
+    }
+    return out
+}
+
+fn list_has_func(xs: list[IrFunc], target: IrFunc) -> bool {
+    for i in 0..len(xs) {
+        if xs[i] == target {
+            return true
+        }
+    }
+    return false
+}
+
+fn list_remove_func(xs: list[IrFunc], target: IrFunc) -> list[IrFunc] {
+    let out: list[IrFunc] = []
+    for i in 0..len(xs) {
+        if xs[i] != target {
+            append(out, xs[i])
+        }
+    }
+    return out
+}
+
+fn connect_cfg(from_bb: BasicBlock, to_bb: BasicBlock) {
+    if not list_has_bb(from_bb.succs, to_bb) {
+        append(from_bb.succs, to_bb)
+    }
+    if not list_has_bb(to_bb.preds, from_bb) {
+        append(to_bb.preds, from_bb)
+    }
+}
+
+fn disconnect_cfg(from_bb: BasicBlock, to_bb: BasicBlock) {
+    from_bb.succs = list_remove_bb(from_bb.succs, to_bb)
+    to_bb.preds = list_remove_bb(to_bb.preds, from_bb)
+}
+
+fn add_def_use(user: IrInst, op: IrInst) {
+    append(user.operands, op)
+    if not list_has_inst(op.users, user) {
+        append(op.users, user)
+    }
+}
+
+fn unlink_operand_edges(inst: IrInst) {
+    for i in 0..len(inst.operands) {
+        let op = inst.operands[i]
+        op.users = list_remove_inst(op.users, inst)
+    }
+    inst.operands = []
+}
+
+fn replace_all_uses(old_inst: IrInst, new_inst: IrInst) -> int {
+    if old_inst == new_inst {
+        return 0
+    }
+    let old_users = old_inst.users
+    let rewired = 0
+    for i in 0..len(old_users) {
+        let u = old_users[i]
+        if u == new_inst {
+            continue
+        }
+        let changed = false
+        for j in 0..len(u.operands) {
+            if u.operands[j] == old_inst {
+                u.operands[j] = new_inst
+                changed = true
+                rewired += 1
+            }
+        }
+        if changed && not list_has_inst(new_inst.users, u) {
+            append(new_inst.users, u)
+        }
+    }
+    old_inst.users = []
+    return rewired
+}
+
+fn make_block(module: IrModule, ir_fn: IrFunc, flags: int, line: int) -> BasicBlock {
+    let bid = module.next_block_id
+    module.next_block_id += 1
+    let local_idx = ir_fn.next_local_bb
+    ir_fn.next_local_bb += 1
+    let span = SourceSpan((ir_fn.id % 16) + 1, line, (local_idx * 4) & 255, 4)
+    let bb = BasicBlock(bid, ir_fn.id, local_idx, module.epoch, flags, span)
+    bb.parent_func = ir_fn
+    append(ir_fn.blocks, bb)
+    return bb
+}
+
+fn make_inst(
+    module: IrModule,
+    bb: BasicBlock,
+    opcode: int,
+    const_val: int,
+    type_tag: int,
+    line: int,
+) -> IrInst {
+    let iid = module.next_inst_id
+    module.next_inst_id += 1
+    let span = SourceSpan((bb.func_id % 16) + 1, line, (iid * 3) & 255, 2)
+    let cost = opcode_cost(opcode)
+    let flags = opcode_flags(opcode)
+    let inst = IrInst(iid, opcode, const_val, type_tag, flags, span, cost)
+    inst.parent_block = bb
+    append(bb.insts, inst)
+    bb.cost = bb.cost.add(cost)
+    return inst
+}
+
+fn get_terminator(bb: BasicBlock) -> IrInst? {
+    let n = len(bb.insts)
+    if n == 0 {
+        return none
+    }
+    let last = bb.insts[n - 1]
+    if (last.flags & INST_TERM) != 0 {
+        return last
+    }
+    return none
+}
+
+fn emit_jmp(module: IrModule, from_bb: BasicBlock, target: BasicBlock, line: int) -> IrInst {
+    let t = make_inst(module, from_bb, OP_JMP, 0, TY_I32, line)
+    t.target_block = target
+    connect_cfg(from_bb, target)
+    return t
+}
+
+fn emit_br_cond(
+    module: IrModule,
+    from_bb: BasicBlock,
+    cond: IrInst,
+    true_bb: BasicBlock,
+    false_bb: BasicBlock,
+    line: int,
+) -> IrInst {
+    let t = make_inst(module, from_bb, OP_BR_COND, 0, TY_BOOL, line)
+    add_def_use(t, cond)
+    t.target_block = true_bb
+    t.alt_block = false_bb
+    connect_cfg(from_bb, true_bb)
+    connect_cfg(from_bb, false_bb)
+    return t
+}
+
+fn emit_ret(module: IrModule, bb: BasicBlock, val: IrInst, line: int) -> IrInst {
+    let t = make_inst(module, bb, OP_RET, 0, TY_I64, line)
+    add_def_use(t, val)
+    return t
+}
+
+fn reindex_blocks(ir_fn: IrFunc) {
+    let n = len(ir_fn.blocks)
+    for i in 0..n {
+        let bb = ir_fn.blocks[i]
+        bb.local_idx = i
+    }
+    ir_fn.next_local_bb = n
+}
+
+// ---------------------------------------------------------------------------
+// Realistic Multi-Function Cyclic CFG Synthesis
+// ---------------------------------------------------------------------------
+
+fn emit_block_compute(
+    module: IrModule,
+    bb: BasicBlock,
+    seed_a: IrInst,
+    seed_b: IrInst,
+    c_zero: IrInst,
+    c_one: IrInst,
+    rng: Rng,
+    line_base: int,
+    allow_gvn_dup: bool,
+) -> IrInst {
+    let x1 = make_inst(module, bb, OP_ADD, 0, TY_I64, line_base)
+    add_def_use(x1, seed_a)
+    add_def_use(x1, seed_b)
+
+    let x2 = x1
+    let kind = rng.next_mod(5)
+    if kind == 0 {
+        // Algebraic identity target: x + 0
+        x2 = make_inst(module, bb, OP_ADD, 0, TY_I64, line_base + 1)
+        add_def_use(x2, x1)
+        add_def_use(x2, c_zero)
+    } elif kind == 1 {
+        // Algebraic identity target: x * 1
+        x2 = make_inst(module, bb, OP_MUL, 0, TY_I64, line_base + 1)
+        add_def_use(x2, x1)
+        add_def_use(x2, c_one)
+    } elif kind == 2 {
+        // Constant-fold target: ADD(const, const)
+        let k1 = make_inst(module, bb, OP_CONST, rng.next_range(1, 31), TY_I64, line_base + 1)
+        let k2 = make_inst(module, bb, OP_CONST, rng.next_range(2, 17), TY_I64, line_base + 2)
+        let fold = make_inst(module, bb, OP_ADD, 0, TY_I64, line_base + 3)
+        add_def_use(fold, k1)
+        add_def_use(fold, k2)
+        x2 = make_inst(module, bb, OP_XOR, 0, TY_I64, line_base + 4)
+        add_def_use(x2, x1)
+        add_def_use(x2, fold)
+    } elif kind == 3 {
+        // Self-cancel target: x ^ x
+        let z = make_inst(module, bb, OP_XOR, 0, TY_I64, line_base + 1)
+        add_def_use(z, x1)
+        add_def_use(z, x1)
+        x2 = make_inst(module, bb, OP_ADD, 0, TY_I64, line_base + 2)
+        add_def_use(x2, seed_a)
+        add_def_use(x2, z)
+    } else {
+        // Commutative GVN duplicate target when enabled
+        x2 = make_inst(module, bb, OP_ADD, 0, TY_I64, line_base + 1)
+        if allow_gvn_dup {
+            add_def_use(x2, seed_b)
+            add_def_use(x2, seed_a)
+        } else {
+            add_def_use(x2, x1)
+            add_def_use(x2, seed_b)
+        }
+    }
+
+    if rng.chance(25) {
+        // Occasional pinned side-effecting instruction
+        let ld = make_inst(module, bb, OP_LOAD, rng.next_range(0, 63), TY_I64, line_base + 5)
+        add_def_use(ld, x2)
+        return ld
+    }
+    return x2
+}
+
+fn build_structured_func(
+    module: IrModule,
+    rng: Rng,
+    func_idx: int,
+    num_motifs: int,
+    epoch: int,
+) -> IrFunc {
+    let fid = module.next_func_id
+    module.next_func_id += 1
+    let is_hot = (func_idx % 4) == 0
+    let name_hash = mix_hash(fid * 97 + epoch * 13, 4099 + func_idx)
+    let ir_fn = IrFunc(fid, name_hash, epoch, is_hot)
+    ir_fn.module_ref = module
+
+    let line = 10 + (func_idx % 50) * 10
+    let entry = make_block(module, ir_fn, BB_ENTRY, line)
+    ir_fn.entry = entry
+
+    let p0 = make_inst(module, entry, OP_PARAM, 0, TY_I64, line + 1)
+    let p1 = make_inst(module, entry, OP_PARAM, 1, TY_I64, line + 2)
+    let c0 = make_inst(module, entry, OP_CONST, 0, TY_I64, line + 3)
+    let c1 = make_inst(module, entry, OP_CONST, 1, TY_I64, line + 4)
+    let c_inv = make_inst(module, entry, OP_CONST, rng.next_range(3, 29), TY_I64, line + 5)
+    let inv_expr = make_inst(module, entry, OP_MUL, 0, TY_I64, line + 6)
+    add_def_use(inv_expr, p0)
+    add_def_use(inv_expr, c_inv)
+
+    // Attach a module global weakly referencing this function for cross-class ownership.
+    let gid = module.next_global_id
+    module.next_global_id += 1
+    let glob = IrGlobal(gid, mix_hash(name_hash, gid), 8 * rng.next_range(1, 16), (gid & 1) == 0)
+    glob.owner_func = ir_fn
+    glob.init_inst = c_inv
+    append(module.globals, glob)
+
+    let cur_bb = entry
+    let cur_val = emit_block_compute(module, entry, p0, p1, c0, c1, rng, line + 7, true)
+
+    for m in 0..num_motifs {
+        let mb = line + (m + 1) * 20
+        let motif = (func_idx + m) % 4
+
+        if motif == 0 {
+            // Diamond if/else with PHI merge and duplicate GVN expressions.
+            let cond = make_inst(module, cur_bb, OP_CMP, 0, TY_BOOL, mb)
+            add_def_use(cond, cur_val)
+            add_def_use(cond, p1)
+
+            let then_bb = make_block(module, ir_fn, 0, mb + 2)
+            let else_bb = make_block(module, ir_fn, 0, mb + 5)
+            let merge_bb = make_block(module, ir_fn, 0, mb + 8)
+            emit_br_cond(module, cur_bb, cond, then_bb, else_bb, mb + 1)
+
+            let vt = emit_block_compute(module, then_bb, cur_val, p0, c0, c1, rng, mb + 3, true)
+            let ve = emit_block_compute(module, else_bb, cur_val, p1, c0, c1, rng, mb + 6, true)
+
+            // Occasional jump-trampoline block between then_bb and merge_bb
+            if (m & 1) == 0 {
+                let tramp = make_block(module, ir_fn, BB_COLD, mb + 7)
+                emit_jmp(module, then_bb, tramp, mb + 7)
+                emit_jmp(module, tramp, merge_bb, mb + 7)
+                append(merge_bb.phi_inputs, tramp)
+            } else {
+                emit_jmp(module, then_bb, merge_bb, mb + 7)
+                append(merge_bb.phi_inputs, then_bb)
+            }
+            emit_jmp(module, else_bb, merge_bb, mb + 7)
+            append(merge_bb.phi_inputs, else_bb)
+
+            let phi = make_inst(module, merge_bb, OP_PHI, 0, TY_I64, mb + 8)
+            add_def_use(phi, vt)
+            add_def_use(phi, ve)
+            cur_val = emit_block_compute(module, merge_bb, phi, inv_expr, c0, c1, rng, mb + 9, true)
+            cur_bb = merge_bb
+        } elif motif == 1 {
+            // Single reducible loop with preheader, header, body, latch, and LICM candidate.
+            let pre_bb = make_block(module, ir_fn, 0, mb)
+            let hdr_bb = make_block(module, ir_fn, BB_HEADER, mb + 2)
+            let body_bb = make_block(module, ir_fn, 0, mb + 5)
+            let latch_bb = make_block(module, ir_fn, BB_LATCH, mb + 8)
+            let after_bb = make_block(module, ir_fn, 0, mb + 11)
+
+            emit_jmp(module, cur_bb, pre_bb, mb)
+            emit_jmp(module, pre_bb, hdr_bb, mb + 1)
+            append(hdr_bb.phi_inputs, pre_bb)
+            append(hdr_bb.phi_inputs, latch_bb)
+
+            let phi = make_inst(module, hdr_bb, OP_PHI, 0, TY_I64, mb + 2)
+            add_def_use(phi, cur_val)
+            let cmp = make_inst(module, hdr_bb, OP_CMP, 0, TY_BOOL, mb + 3)
+            add_def_use(cmp, phi)
+            add_def_use(cmp, c_inv)
+            emit_br_cond(module, hdr_bb, cmp, body_bb, after_bb, mb + 4)
+
+            // Loop-invariant pure computation (depends only on entry params)
+            let licm_cand = make_inst(module, body_bb, OP_ADD, 0, TY_I64, mb + 5)
+            add_def_use(licm_cand, p0)
+            add_def_use(licm_cand, c_inv)
+            let bv = emit_block_compute(module, body_bb, phi, licm_cand, c0, c1, rng, mb + 6, true)
+            emit_jmp(module, body_bb, latch_bb, mb + 7)
+
+            let lv = make_inst(module, latch_bb, OP_ADD, 0, TY_I64, mb + 8)
+            add_def_use(lv, bv)
+            add_def_use(lv, c1)
+            add_def_use(phi, lv)
+            emit_jmp(module, latch_bb, hdr_bb, mb + 9)
+
+            cur_val = make_inst(module, after_bb, OP_SUB, 0, TY_I64, mb + 11)
+            add_def_use(cur_val, phi)
+            add_def_use(cur_val, c1)
+            cur_bb = after_bb
+        } elif motif == 2 {
+            // Nested 2-level loop stressing dominator & loop-nest tree construction.
+            let outer_hdr = make_block(module, ir_fn, BB_HEADER, mb)
+            let inner_hdr = make_block(module, ir_fn, BB_HEADER, mb + 3)
+            let inner_body = make_block(module, ir_fn, 0, mb + 6)
+            let outer_latch = make_block(module, ir_fn, BB_LATCH, mb + 9)
+            let exit_bb = make_block(module, ir_fn, 0, mb + 12)
+
+            emit_jmp(module, cur_bb, outer_hdr, mb)
+            append(outer_hdr.phi_inputs, cur_bb)
+            append(outer_hdr.phi_inputs, outer_latch)
+
+            let op_phi = make_inst(module, outer_hdr, OP_PHI, 0, TY_I64, mb + 1)
+            add_def_use(op_phi, cur_val)
+            let ocmp = make_inst(module, outer_hdr, OP_CMP, 0, TY_BOOL, mb + 2)
+            add_def_use(ocmp, op_phi)
+            add_def_use(ocmp, p1)
+            emit_br_cond(module, outer_hdr, ocmp, inner_hdr, exit_bb, mb + 2)
+
+            let ip_phi = make_inst(module, inner_hdr, OP_PHI, 0, TY_I64, mb + 3)
+            add_def_use(ip_phi, op_phi)
+            let icmp = make_inst(module, inner_hdr, OP_CMP, 0, TY_BOOL, mb + 4)
+            add_def_use(icmp, ip_phi)
+            add_def_use(icmp, c_inv)
+            emit_br_cond(module, inner_hdr, icmp, inner_body, outer_latch, mb + 5)
+
+            let inv_in = make_inst(module, inner_body, OP_SHL, 0, TY_I64, mb + 6)
+            add_def_use(inv_in, p1)
+            add_def_use(inv_in, c1)
+            let iv = emit_block_compute(module, inner_body, ip_phi, inv_in, c0, c1, rng, mb + 7, false)
+            add_def_use(ip_phi, iv)
+            emit_jmp(module, inner_body, inner_hdr, mb + 8)
+
+            let ov = make_inst(module, outer_latch, OP_ADD, 0, TY_I64, mb + 9)
+            add_def_use(ov, op_phi)
+            add_def_use(ov, ip_phi)
+            add_def_use(op_phi, ov)
+            emit_jmp(module, outer_latch, outer_hdr, mb + 10)
+
+            cur_val = make_inst(module, exit_bb, OP_AND, 0, TY_I64, mb + 12)
+            add_def_use(cur_val, op_phi)
+            add_def_use(cur_val, p0)
+            cur_bb = exit_bb
+        } else {
+            // Irreducible 2-entry loop + critical edge (when func_idx % 3 == 0),
+            // otherwise multi-way switch-like diamond creating critical edges.
+            let h1 = make_block(module, ir_fn, BB_IRRED, mb + 1)
+            let h2 = make_block(module, ir_fn, BB_IRRED, mb + 4)
+            let join = make_block(module, ir_fn, 0, mb + 8)
+            let cnd = make_inst(module, cur_bb, OP_CMP, 0, TY_BOOL, mb)
+            add_def_use(cnd, cur_val)
+            add_def_use(cnd, c0)
+            emit_br_cond(module, cur_bb, cnd, h1, h2, mb)
+
+            let v1 = emit_block_compute(module, h1, cur_val, p0, c0, c1, rng, mb + 2, true)
+            let v2 = emit_block_compute(module, h2, cur_val, p1, c0, c1, rng, mb + 5, true)
+            let c1b = make_inst(module, h1, OP_CMP, 0, TY_BOOL, mb + 3)
+            add_def_use(c1b, v1)
+            add_def_use(c1b, c1)
+            let c2b = make_inst(module, h2, OP_CMP, 0, TY_BOOL, mb + 6)
+            add_def_use(c2b, v2)
+            add_def_use(c2b, c1)
+            emit_br_cond(module, h1, c1b, h2, join, mb + 3)
+            emit_br_cond(module, h2, c2b, h1, join, mb + 6)
+
+            let jphi = make_inst(module, join, OP_PHI, 0, TY_I64, mb + 8)
+            add_def_use(jphi, v1)
+            add_def_use(jphi, v2)
+            append(join.phi_inputs, h1)
+            append(join.phi_inputs, h2)
+            cur_val = jphi
+            cur_bb = join
+        }
+    }
+
+    // Add a synthetic unreachable cyclic 2-block dead island for dead-block pruning.
+    let dead_a = make_block(module, ir_fn, BB_DEAD | BB_COLD, line + 200)
+    let dead_b = make_block(module, ir_fn, BB_DEAD | BB_COLD, line + 204)
+    let d1 = make_inst(module, dead_a, OP_CONST, 7, TY_I64, line + 201)
+    let d2 = make_inst(module, dead_b, OP_ADD, 0, TY_I64, line + 205)
+    add_def_use(d2, d1)
+    add_def_use(d2, d1)
+    emit_jmp(module, dead_a, dead_b, line + 202)
+    emit_jmp(module, dead_b, dead_a, line + 206)
+
+    // Exit block
+    let exit_block = make_block(module, ir_fn, BB_EXIT, line + 220)
+    emit_jmp(module, cur_bb, exit_block, line + 219)
+    let call_inst = make_inst(module, exit_block, OP_CALL, func_idx & 63, TY_I64, line + 221)
+    add_def_use(call_inst, cur_val)
+    let store_inst = make_inst(module, exit_block, OP_STORE, 0, TY_I64, line + 222)
+    add_def_use(store_inst, call_inst)
+    add_def_use(store_inst, p0)
+    emit_ret(module, exit_block, call_inst, line + 223)
+
+    // Occasional dead unused arithmetic instruction for DCE.
+    let _dead_i = make_inst(module, entry, OP_SUB, 0, TY_I64, line + 9)
+    add_def_use(_dead_i, p1)
+    add_def_use(_dead_i, c1)
+
+    append(module.funcs, ir_fn)
+    return ir_fn
+}
+
+fn wire_call_graph(module: IrModule, rng: Rng, start_idx: int) {
+    let total = len(module.funcs)
+    if total < 2 {
+        return
+    }
+    let idx = start_idx
+    if idx < 0 {
+        idx = 0
+    }
+    for i in idx..total {
+        let f = module.funcs[i]
+        // Create deterministic mutually-recursive 2/3-ir_fn SCC clusters + cross-epoch edges.
+        let t1 = (i + 1) % total
+        if t1 != i {
+            let g = module.funcs[t1]
+            if not list_has_func(f.callees, g) {
+                append(f.callees, g)
+                module.call_edges += 1
+            }
+            if not list_has_func(g.callers, f) {
+                append(g.callers, f)
+            }
+        }
+        if (i % 3) == 0 && total >= 3 {
+            let t2 = (i + total - 1) % total
+            if t2 != i {
+                let g2 = module.funcs[t2]
+                if not list_has_func(f.callees, g2) {
+                    append(f.callees, g2)
+                    module.call_edges += 1
+                }
+                if not list_has_func(g2.callers, f) {
+                    append(g2.callers, f)
+                }
+            }
+        }
+        let extra = rng.next_mod(total)
+        if extra != i && rng.chance(50) {
+            let ge = module.funcs[extra]
+            if not list_has_func(f.callees, ge) {
+                append(f.callees, ge)
+                module.call_edges += 1
+            }
+            if not list_has_func(ge.callers, f) {
+                append(ge.callers, f)
+            }
+        }
+    }
+}
+
+fn count_module_nodes(module: IrModule) -> int {
+    let n = len(module.funcs) + len(module.globals)
+    for fi in 0..len(module.funcs) {
+        let f = module.funcs[fi]
+        let blks = len(f.blocks)
+        n += blks + len(f.loop_trees)
+        for bi in 0..blks {
+            n += len(f.blocks[bi].insts)
+        }
+    }
+    return n
+}
+
+fn build_funcs_to_target(module: IrModule, target_nodes: int, rng: Rng, epoch: int) -> int {
+    let start_idx = len(module.funcs)
+    let cur_nodes = count_module_nodes(module)
+    let built = 0
+    while cur_nodes < target_nodes {
+        let fidx = len(module.funcs)
+        let motifs = 2 + (fidx % 3)
+        let f = build_structured_func(module, rng, fidx, motifs, epoch)
+        let added = 2 + len(f.blocks)
+        for bi in 0..len(f.blocks) {
+            added += len(f.blocks[bi].insts)
+        }
+        cur_nodes += added
+        built += 1
+    }
+    wire_call_graph(module, rng, start_idx)
+    return built
+}
+
+// ---------------------------------------------------------------------------
+// Pass 1: Iterative RPO & Reachability DFS
+// ---------------------------------------------------------------------------
+
+fn compute_rpo_and_reachability(ir_fn: IrFunc, allow_ptr_writes: bool) -> list[BasicBlock] {
+    let n = len(ir_fn.blocks)
+    let rpo: list[BasicBlock] = []
+    if n == 0 {
+        return rpo
+    }
+    reindex_blocks(ir_fn)
+    let visited: list[int] = [0; n]
+    for i in 0..n {
+        let bb = ir_fn.blocks[i]
+        bb.rpo_order = -1
+        bb.visit_stamp = 0
+        if allow_ptr_writes {
+            bb.dom_children = []
+            bb.idom = none
+        }
+        bb.idom_idx = -1
+        bb.dom_depth = 0
+    }
+
+    let entry_bb = ir_fn.entry
+    if entry_bb == none {
+        return rpo
+    }
+    let stack_bb: list[int] = [0; n]
+    let stack_it: list[int] = [0; n]
+    stack_bb[0] = entry_bb.local_idx
+    let sp = 1
+    let postorder: list[int] = []
+    visited[entry_bb.local_idx] = 1
+
+    while sp > 0 {
+        let top = sp - 1
+        let bi = stack_bb[top]
+        let it = stack_it[top]
+        let bb = ir_fn.blocks[bi]
+        if it < len(bb.succs) {
+            stack_it[top] = it + 1
+            let succ = bb.succs[it]
+            let si = succ.local_idx
+            if si >= 0 && si < n && visited[si] == 0 {
+                visited[si] = 1
+                stack_bb[sp] = si
+                stack_it[sp] = 0
+                sp += 1
+            }
+        } else {
+            sp -= 1
+            append(postorder, bi)
+        }
+    }
+
+    // Reverse postorder
+    let p_len = len(postorder)
+    for k in 0..p_len {
+        let bi = postorder[p_len - 1 - k]
+        let bb = ir_fn.blocks[bi]
+        bb.rpo_order = k
+        bb.visit_stamp = 1
+        if (bb.flags & BB_DEAD) != 0 {
+            bb.flags = bb.flags - BB_DEAD
+        }
+        append(rpo, bb)
+    }
+
+    // Mark unreachable blocks as BB_DEAD
+    for i in 0..n {
+        if visited[i] == 0 {
+            let bb = ir_fn.blocks[i]
+            bb.flags = bb.flags | BB_DEAD
+        }
+    }
+    return rpo
+}
+
+// ---------------------------------------------------------------------------
+// Pass 2: Cooper-Harvey-Kennedy Iterative Dominator Tree
+// ---------------------------------------------------------------------------
+
+fn dom_intersect(doms: list[int], b1_in: int, b2_in: int) -> int {
+    let f1 = b1_in
+    let f2 = b2_in
+    while f1 != f2 {
+        while f1 > f2 {
+            f1 = doms[f1]
+        }
+        while f2 > f1 {
+            f2 = doms[f2]
+        }
+    }
+    return f1
+}
+
+fn build_dominator_tree(
+    ir_fn: IrFunc,
+    rpo: list[BasicBlock],
+    stats: StatsBox,
+    allow_ptr_writes: bool,
+) {
+    let m = len(rpo)
+    if m == 0 {
+        return
+    }
+    let doms: list[int] = [-1; m]
+    doms[0] = 0
+
+    let changed = true
+    let iters = 0
+    while changed && iters < 32 {
+        changed = false
+        iters += 1
+        for r in 1..m {
+            let bb = rpo[r]
+            let new_idom = -1
+            for pi in 0..len(bb.preds) {
+                let p = bb.preds[pi]
+                let pr = p.rpo_order
+                if pr >= 0 && pr < m && doms[pr] != -1 {
+                    if new_idom == -1 {
+                        new_idom = pr
+                    } else {
+                        new_idom = dom_intersect(doms, pr, new_idom)
+                    }
+                }
+            }
+            if new_idom != -1 && doms[r] != new_idom {
+                doms[r] = new_idom
+                changed = true
+            }
+        }
+    }
+    stats.dom_iters += iters
+
+    if allow_ptr_writes {
+        for r in 0..m {
+            rpo[r].dom_children = []
+            rpo[r].idom = none
+        }
+    }
+
+    rpo[0].idom_idx = 0
+    rpo[0].dom_depth = 0
+    for r in 1..m {
+        let bb = rpo[r]
+        let di = doms[r]
+        if di >= 0 && di < m {
+            let parent = rpo[di]
+            bb.idom_idx = parent.local_idx
+            bb.dom_depth = parent.dom_depth + 1
+            if allow_ptr_writes {
+                bb.idom = parent
+                append(parent.dom_children, bb)
+            }
+        }
+    }
+}
+
+fn dominates_rpo(ir_fn: IrFunc, a: BasicBlock, b: BasicBlock) -> bool {
+    if a == b {
+        return true
+    }
+    if a.rpo_order < 0 || b.rpo_order < 0 {
+        return false
+    }
+    let cur = b
+    let steps = 0
+    let limit = len(ir_fn.blocks) + 2
+    while steps < limit {
+        let pid = cur.idom_idx
+        if pid < 0 || pid >= len(ir_fn.blocks) {
+            return false
+        }
+        let parent = ir_fn.blocks[pid]
+        if parent == a {
+            return true
+        }
+        if parent == cur {
+            return false
+        }
+        cur = parent
+        steps += 1
+    }
+    return false
+}
+
+// ---------------------------------------------------------------------------
+// Pass 3: Natural Loop-Nest Recognition
+// ---------------------------------------------------------------------------
+
+fn detect_loop_nests(
+    ir_fn: IrFunc,
+    module: IrModule,
+    rpo: list[BasicBlock],
+    stats: StatsBox,
+    allow_ptr_writes: bool,
+) {
+    let m = len(rpo)
+    if allow_ptr_writes {
+        ir_fn.loop_trees = []
+    }
+    for i in 0..len(ir_fn.blocks) {
+        let bb = ir_fn.blocks[i]
+        bb.loop_depth = 0
+        bb.freq_weight = 1
+        if allow_ptr_writes {
+            bb.loop_owner = none
+        }
+    }
+
+    let header_loop: list[int] = [-1; len(ir_fn.blocks)]
+    let found_loops: list[LoopNode] = []
+
+    for r in 0..m {
+        let u = rpo[r]
+        for si in 0..len(u.succs) {
+            let v = u.succs[si]
+            if v.rpo_order < 0 {
+                continue
+            }
+            if dominates_rpo(ir_fn, v, u) {
+                stats.back_edges += 1
+                let h_idx = v.local_idx
+                let lid = header_loop[h_idx]
+                let ln_opt: LoopNode? = none
+                if lid == -1 {
+                    let nid = module.next_loop_id
+                    module.next_loop_id += 1
+                    let ln = LoopNode(nid, 1, 8 + (nid % 16), true)
+                    ln.header = v
+                    append(ln.blocks, v)
+                    header_loop[h_idx] = len(found_loops)
+                    append(found_loops, ln)
+                    stats.headers += 1
+                    v.flags = v.flags | BB_HEADER
+                    ln_opt = ln
+                } else {
+                    ln_opt = found_loops[lid]
+                }
+                if ln_opt != none {
+                    append(ln_opt.back_edges_from, u)
+                    // Reverse-CFG worklist collecting natural loop body.
+                    let wl: list[BasicBlock] = []
+                    if u != v && not list_has_bb(ln_opt.blocks, u) {
+                        append(ln_opt.blocks, u)
+                        append(wl, u)
+                    }
+                    let wi = 0
+                    while wi < len(wl) {
+                        let cur = wl[wi]
+                        wi += 1
+                        for pi in 0..len(cur.preds) {
+                            let pred = cur.preds[pi]
+                            if pred.rpo_order >= 0 && not list_has_bb(ln_opt.blocks, pred) {
+                                append(ln_opt.blocks, pred)
+                                append(wl, pred)
+                            }
+                        }
+                    }
+                }
+            } elif v.rpo_order < u.rpo_order {
+                // Non-dominating backward edge in RPO indicates irreducibility.
+                stats.irred_edges += 1
+                v.flags = v.flags | BB_IRRED
+            }
+        }
+    }
+
+    // Nesting depth computation via header dominance between detected loops.
+    let num_loops = len(found_loops)
+    for i in 0..num_loops {
+        let li = found_loops[i]
+        let hi = li.header
+        if hi == none {
+            continue
+        }
+        let best_parent: LoopNode? = none
+        let best_size = INF_POS
+        for j in 0..num_loops {
+            if i == j {
+                continue
+            }
+            let lj = found_loops[j]
+            let hj = lj.header
+            if hj != none && list_has_bb(lj.blocks, hi) && len(lj.blocks) >= len(li.blocks) {
+                if len(lj.blocks) < best_size {
+                    best_size = len(lj.blocks)
+                    best_parent = lj
+                }
+            }
+        }
+        if best_parent != none {
+            li.parent_loop = best_parent
+            append(best_parent.children, li)
+            li.depth = best_parent.depth + 1
+            stats.nested_loops += 1
+        }
+    }
+
+    for i in 0..num_loops {
+        let ln = found_loops[i]
+        for bi in 0..len(ln.blocks) {
+            let bb = ln.blocks[bi]
+            if ln.depth > bb.loop_depth {
+                bb.loop_depth = ln.depth
+                let fw = 1
+                for _d in 0..bb.loop_depth {
+                    fw = fw * 4
+                }
+                bb.freq_weight = fw & 1023
+                if allow_ptr_writes {
+                    bb.loop_owner = ln
+                }
+            }
+        }
+    }
+
+    if allow_ptr_writes {
+        ir_fn.loop_trees = found_loops
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pass 4: Constant Folding & Algebraic Simplification
+// ---------------------------------------------------------------------------
+
+fn eval_const_binop(op: int, a: int, b: int) -> int {
+    if op == OP_ADD {
+        return (a + b) & MASK30
+    }
+    if op == OP_SUB {
+        return (a - b) & MASK30
+    }
+    if op == OP_MUL {
+        return (a * b) & MASK30
+    }
+    if op == OP_AND {
+        return a & b
+    }
+    if op == OP_XOR {
+        return bit_xor(a, b)
+    }
+    if op == OP_SHL {
+        let sh = b & 15
+        return (a << sh) & MASK30
+    }
+    return 0
+}
+
+fn pass_const_fold(ir_fn: IrFunc, rho_pct: int, rng: Rng, stats: StatsBox) {
+    for bi in 0..len(ir_fn.blocks) {
+        let bb = ir_fn.blocks[bi]
+        if (bb.flags & BB_DEAD) != 0 {
+            continue
+        }
+        for ii in 0..len(bb.insts) {
+            let inst = bb.insts[ii]
+            if (inst.flags & INST_DEAD) != 0 || len(inst.operands) != 2 {
+                continue
+            }
+            let op = inst.opcode
+            if op < OP_ADD || op > OP_XOR {
+                continue
+            }
+            let a = inst.operands[0]
+            let b = inst.operands[1]
+            if a.opcode == OP_CONST && b.opcode == OP_CONST {
+                let folded_val = eval_const_binop(op, a.const_val, b.const_val)
+                stats.folded += 1
+                if rng.chance(rho_pct) {
+                    unlink_operand_edges(inst)
+                    inst.opcode = OP_CONST
+                    inst.const_val = folded_val
+                    inst.flags = INST_PURE
+                    stats.cfg_rewires += 1
+                }
+            } elif op == OP_ADD && b.opcode == OP_CONST && b.const_val == 0 {
+                stats.folded += 1
+                if rng.chance(rho_pct) {
+                    stats.cfg_rewires += replace_all_uses(inst, a)
+                    unlink_operand_edges(inst)
+                    inst.flags = inst.flags | INST_DEAD
+                }
+            } elif op == OP_MUL && b.opcode == OP_CONST && b.const_val == 1 {
+                stats.folded += 1
+                if rng.chance(rho_pct) {
+                    stats.cfg_rewires += replace_all_uses(inst, a)
+                    unlink_operand_edges(inst)
+                    inst.flags = inst.flags | INST_DEAD
+                }
+            } elif op == OP_XOR && a == b {
+                stats.folded += 1
+                if rng.chance(rho_pct) {
+                    unlink_operand_edges(inst)
+                    inst.opcode = OP_CONST
+                    inst.const_val = 0
+                    inst.flags = INST_PURE
+                    stats.cfg_rewires += 1
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pass 5: Scoped Dominator-Order GVN (Open-Addressing Hash Table)
+// ---------------------------------------------------------------------------
+
+fn gvn_hash_key(op: int, v1: int, v2: int, cval: int, table_mask: int) -> int {
+    let h = mix_hash(op * 37 + 11, v1)
+    h = mix_hash(h, v2)
+    h = mix_hash(h, cval)
+    return h & table_mask
+}
+
+fn pass_gvn(ir_fn: IrFunc, rpo: list[BasicBlock], rho_pct: int, rng: Rng, stats: StatsBox) {
+    let m = len(rpo)
+    if m == 0 {
+        return
+    }
+    let table_cap = 128
+    let table_mask = table_cap - 1
+    let ht_occ: list[int] = [0; table_cap]
+    let ht_op: list[int] = [0; table_cap]
+    let ht_v1: list[int] = [0; table_cap]
+    let ht_v2: list[int] = [0; table_cap]
+    let ht_c: list[int] = [0; table_cap]
+    let ht_blk: list[int] = [0; table_cap]
+    let ht_ins: list[int] = [0; table_cap]
+
+    let next_vn = 1
+    // Iterative dominator-order walk over RPO (rpo order guarantees dom precedes use
+    // for reducible regions; fallback checks parent scope consistency via block array).
+    for r in 0..m {
+        let bb = rpo[r]
+        let bi = bb.local_idx
+        for ii in 0..len(bb.insts) {
+            let inst = bb.insts[ii]
+            if (inst.flags & INST_DEAD) != 0 {
+                continue
+            }
+            if (inst.flags & INST_PURE) == 0 {
+                inst.value_num = next_vn
+                next_vn += 1
+                continue
+            }
+            let op = inst.opcode
+            let v1 = 0
+            let v2 = 0
+            let cval = inst.const_val
+            if len(inst.operands) >= 1 {
+                v1 = inst.operands[0].value_num
+            }
+            if len(inst.operands) >= 2 {
+                v2 = inst.operands[1].value_num
+            }
+            if (inst.flags & INST_COMM) != 0 && v1 > v2 {
+                let tmp = v1
+                v1 = v2
+                v2 = tmp
+            }
+
+            let slot = gvn_hash_key(op, v1, v2, cval, table_mask)
+            let probes = 0
+            let found = false
+            while probes < table_cap {
+                if ht_occ[slot] == 0 {
+                    break
+                }
+                if ht_op[slot] == op && ht_v1[slot] == v1 && ht_v2[slot] == v2 && ht_c[slot] == cval {
+                    let def_blk = ir_fn.blocks[ht_blk[slot]]
+                    if dominates_rpo(ir_fn, def_blk, bb) {
+                        let def_inst = def_blk.insts[ht_ins[slot]]
+                        inst.value_num = def_inst.value_num
+                        stats.gvn_dedup += 1
+                        if def_inst != inst && rng.chance(rho_pct) {
+                            stats.cfg_rewires += replace_all_uses(inst, def_inst)
+                            unlink_operand_edges(inst)
+                            inst.flags = inst.flags | INST_DEAD
+                        } else {
+                            stats.gvn_hits_dry += 1
+                        }
+                        found = true
+                        break
+                    }
+                }
+                slot = (slot + 1) & table_mask
+                probes += 1
+            }
+
+            if not found {
+                inst.value_num = next_vn
+                next_vn += 1
+                if probes < table_cap && ht_occ[slot] == 0 {
+                    ht_occ[slot] = 1
+                    ht_op[slot] = op
+                    ht_v1[slot] = v1
+                    ht_v2[slot] = v2
+                    ht_c[slot] = cval
+                    ht_blk[slot] = bi
+                    ht_ins[slot] = ii
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pass 6: CFG Jump-Threading & Critical-Edge Block Splitting
+// ---------------------------------------------------------------------------
+
+fn pass_jump_thread_and_split(
+    ir_fn: IrFunc,
+    module: IrModule,
+    rho_pct: int,
+    rng: Rng,
+    stats: StatsBox,
+) {
+    let orig_len = len(ir_fn.blocks)
+
+    // 6a: Jump-threading over single-JMP trampoline blocks.
+    for bi in 0..orig_len {
+        let t = ir_fn.blocks[bi]
+        if (t.flags & BB_DEAD) != 0 || (t.flags & BB_ENTRY) != 0 {
+            continue
+        }
+        if len(t.insts) != 1 || len(t.succs) != 1 || len(t.preds) == 0 {
+            continue
+        }
+        let term = get_terminator(t)
+        if term == none || term.opcode != OP_JMP {
+            continue
+        }
+        let dest = t.succs[0]
+        if dest == t || dest == ir_fn.entry {
+            continue
+        }
+        if rng.chance(rho_pct) {
+            let preds_snap = t.preds
+            let moved = false
+            for pi in 0..len(preds_snap) {
+                let p = preds_snap[pi]
+                if p == t || p == dest {
+                    continue
+                }
+                let pt = get_terminator(p)
+                if pt != none {
+                    if pt.target_block == t {
+                        pt.target_block = dest
+                    }
+                    if pt.alt_block == t {
+                        pt.alt_block = dest
+                    }
+                }
+                disconnect_cfg(p, t)
+                connect_cfg(p, dest)
+                list_replace_bb(dest.phi_inputs, t, p)
+                moved = true
+                stats.cfg_rewires += 1
+            }
+            if moved {
+                stats.jump_threaded += 1
+                if len(t.preds) == 0 {
+                    t.flags = t.flags | BB_DEAD
+                }
+            }
+        }
+    }
+
+    // 6b: Critical-edge block splitting (multi-succ -> multi-pred edges).
+    let split_budget = 2
+    let splits_done = 0
+    for bi in 0..orig_len {
+        if splits_done >= split_budget {
+            break
+        }
+        let src = ir_fn.blocks[bi]
+        if (src.flags & BB_DEAD) != 0 || len(src.succs) <= 1 {
+            continue
+        }
+        let succs_snap = src.succs
+        for si in 0..len(succs_snap) {
+            if splits_done >= split_budget {
+                break
+            }
+            let dst = succs_snap[si]
+            if (dst.flags & BB_DEAD) != 0 || len(dst.preds) <= 1 {
+                continue
+            }
+            if rng.chance(rho_pct) {
+                let split_bb = make_block(module, ir_fn, BB_SPLIT, src.span.line + 1)
+                let sterm = get_terminator(src)
+                if sterm != none {
+                    if sterm.target_block == dst {
+                        sterm.target_block = split_bb
+                    } elif sterm.alt_block == dst {
+                        sterm.alt_block = split_bb
+                    }
+                }
+                disconnect_cfg(src, dst)
+                connect_cfg(src, split_bb)
+                emit_jmp(module, split_bb, dst, src.span.line + 2)
+                list_replace_bb(dst.phi_inputs, src, split_bb)
+                stats.blocks_split += 1
+                stats.cfg_rewires += 2
+                splits_done += 1
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pass 7: Loop-Invariant Code Motion (LICM)
+// ---------------------------------------------------------------------------
+
+fn find_preheader(ln: LoopNode) -> BasicBlock? {
+    let hdr = ln.header
+    if hdr == none {
+        return none
+    }
+    let candidate: BasicBlock? = none
+    let outside_preds = 0
+    for pi in 0..len(hdr.preds) {
+        let p = hdr.preds[pi]
+        if not list_has_bb(ln.blocks, p) {
+            candidate = p
+            outside_preds += 1
+        }
+    }
+    if outside_preds == 1 {
+        return candidate
+    }
+    return none
+}
+
+fn is_loop_invariant(inst: IrInst, ln: LoopNode) -> bool {
+    if (inst.flags & INST_PURE) == 0 || (inst.flags & INST_PHI) != 0 || (inst.flags & INST_TERM) != 0 {
+        return false
+    }
+    if (inst.flags & INST_DEAD) != 0 || (inst.flags & INST_HOISTED) != 0 {
+        return false
+    }
+    if len(inst.operands) == 0 {
+        return false
+    }
+    for i in 0..len(inst.operands) {
+        let op = inst.operands[i]
+        if op.opcode == OP_CONST || op.opcode == OP_PARAM || (op.flags & INST_HOISTED) != 0 {
+            continue
+        }
+        let pb = op.parent_block
+        if pb == none {
+            return false
+        }
+        if list_has_bb(ln.blocks, pb) {
+            return false
+        }
+    }
+    return true
+}
+
+fn pass_licm(ir_fn: IrFunc, rho_pct: int, rng: Rng, stats: StatsBox) {
+    for li in 0..len(ir_fn.loop_trees) {
+        let ln = ir_fn.loop_trees[li]
+        let pre = find_preheader(ln)
+        if pre == none {
+            continue
+        }
+        let pre_term = get_terminator(pre)
+        for bi in 0..len(ln.blocks) {
+            let bb = ln.blocks[bi]
+            if bb == ln.header {
+                continue
+            }
+            let keep_insts: list[IrInst] = []
+            let moved_any = false
+            for ii in 0..len(bb.insts) {
+                let inst = bb.insts[ii]
+                if is_loop_invariant(inst, ln) {
+                    if rng.chance(rho_pct) {
+                        inst.flags = inst.flags | INST_HOISTED
+                        inst.parent_block = pre
+                        if pre_term != none && len(pre.insts) >= 1 {
+                            let plen = len(pre.insts)
+                            let last = pre.insts[plen - 1]
+                            pre.insts[plen - 1] = inst
+                            append(pre.insts, last)
+                        } else {
+                            append(pre.insts, inst)
+                        }
+                        pre.cost = pre.cost.add(inst.cost)
+                        stats.licm_hoisted += 1
+                        stats.hoisted_insts += 1
+                        stats.cfg_rewires += 1
+                        moved_any = true
+                        continue
+                    } else {
+                        stats.licm_hits_dry += 1
+                    }
+                }
+                append(keep_insts, inst)
+            }
+            if moved_any {
+                bb.insts = keep_insts
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pass 8: Dead-Instruction Elimination & Unreachable Block Pruning
+// ---------------------------------------------------------------------------
+
+fn pass_dce_and_prune(ir_fn: IrFunc, rho_pct: int, rng: Rng, stats: StatsBox) {
+    let wl: list[IrInst] = []
+    for bi in 0..len(ir_fn.blocks) {
+        let bb = ir_fn.blocks[bi]
+        for ii in 0..len(bb.insts) {
+            let inst = bb.insts[ii]
+            let dead_flag = (inst.flags & INST_DEAD) != 0
+            let unpinned_unused = (inst.flags & INST_PINNED) == 0 && len(inst.users) == 0
+            if dead_flag || unpinned_unused {
+                append(wl, inst)
+            }
+        }
+    }
+
+    let wi = 0
+    while wi < len(wl) {
+        let inst = wl[wi]
+        wi += 1
+        if rng.chance(rho_pct) {
+            let ops = inst.operands
+            for oi in 0..len(ops) {
+                let op = ops[oi]
+                op.users = list_remove_inst(op.users, inst)
+                if (op.flags & INST_PINNED) == 0 && len(op.users) == 0 && (op.flags & INST_DEAD) == 0 {
+                    append(wl, op)
+                }
+            }
+            inst.operands = []
+            inst.flags = inst.flags | INST_DEAD
+            stats.dce_removed += 1
+            stats.cfg_rewires += 1
+        } else {
+            stats.dce_hits_dry += 1
+        }
+    }
+
+    // Remove dead instructions from blocks and prune unreachable blocks.
+    let live_blocks: list[BasicBlock] = []
+    let entry_bb = ir_fn.entry
+    let total_cost = CostMetrics(0, 0, 0, 0)
+    for bi in 0..len(ir_fn.blocks) {
+        let bb = ir_fn.blocks[bi]
+        if (bb.flags & BB_DEAD) != 0 && bb != entry_bb {
+            if rng.chance(rho_pct) {
+                // Sever outbound references into live blocks before dropping dead block.
+                for si in 0..len(bb.succs) {
+                    let s = bb.succs[si]
+                    s.preds = list_remove_bb(s.preds, bb)
+                }
+                for pi in 0..len(bb.preds) {
+                    let p = bb.preds[pi]
+                    p.succs = list_remove_bb(p.succs, bb)
+                }
+                bb.succs = []
+                bb.preds = []
+                bb.phi_inputs = []
+                stats.dead_pruned += 1
+                stats.cfg_rewires += 1
+                continue
+            }
+        }
+        let live_insts: list[IrInst] = []
+        for ii in 0..len(bb.insts) {
+            let inst = bb.insts[ii]
+            if (inst.flags & INST_DEAD) != 0 && (inst.flags & INST_TERM) == 0 && rng.chance(rho_pct) {
+                continue
+            }
+            append(live_insts, inst)
+        }
+        if len(live_insts) != len(bb.insts) {
+            bb.insts = live_insts
+        }
+        total_cost = total_cost.add(bb.cost)
+        append(live_blocks, bb)
+    }
+    if len(live_blocks) != len(ir_fn.blocks) {
+        ir_fn.blocks = live_blocks
+        reindex_blocks(ir_fn)
+    }
+    ir_fn.summary_cost = total_cost
+}
+
+fn verify_func_integrity(ir_fn: IrFunc) {
+    if ir_fn.entry == none {
+        giveup "Function missing entry block in ir_opt_engine"
+    }
+    if len(ir_fn.blocks) == 0 {
+        giveup "Function has zero blocks in ir_opt_engine"
+    }
+    for bi in 0..len(ir_fn.blocks) {
+        let bb = ir_fn.blocks[bi]
+        if bb.id <= 0 {
+            giveup "Corrupt block id in ir_opt_engine"
+        }
+        if bb.parent_func != ir_fn {
+            giveup "Broken weak parent_func back-pointer in ir_opt_engine"
+        }
+        for si in 0..len(bb.succs) {
+            let s = bb.succs[si]
+            if s.id <= 0 {
+                giveup "Corrupt successor block in ir_opt_engine"
+            }
+        }
+    }
+}
+
+fn optimize_func(
+    module: IrModule,
+    ir_fn: IrFunc,
+    rho_pct: int,
+    rng: Rng,
+    stats: StatsBox,
+) {
+    let allow_ptr_writes = rho_pct > 0
+    let rpo = compute_rpo_and_reachability(ir_fn, allow_ptr_writes)
+    build_dominator_tree(ir_fn, rpo, stats, allow_ptr_writes)
+    detect_loop_nests(ir_fn, module, rpo, stats, allow_ptr_writes)
+    if rho_pct > 0 {
+        pass_const_fold(ir_fn, rho_pct, rng, stats)
+        pass_gvn(ir_fn, rpo, rho_pct, rng, stats)
+        pass_jump_thread_and_split(ir_fn, module, rho_pct, rng, stats)
+        pass_licm(ir_fn, rho_pct, rng, stats)
+        pass_dce_and_prune(ir_fn, rho_pct, rng, stats)
+    } else {
+        // Read-heavy analysis-only pass (0 pointer mutations).
+        pass_const_fold(ir_fn, 0, rng, stats)
+        pass_gvn(ir_fn, rpo, 0, rng, stats)
+        pass_licm(ir_fn, 0, rng, stats)
+        pass_dce_and_prune(ir_fn, 0, rng, stats)
+    }
+    verify_func_integrity(ir_fn)
+}
+
+// ---------------------------------------------------------------------------
+// Incremental Module Rebuild Epochs & Deterministic Checksum
+// ---------------------------------------------------------------------------
+
+fn run_incremental_epoch(
+    module: IrModule,
+    epoch: int,
+    target_nodes: int,
+    rho_pct: int,
+    survival_pct: int,
+    rng: Rng,
+    stats: StatsBox,
+) {
+    module.epoch = epoch
+    let old_n = len(module.funcs)
+    if old_n == 0 {
+        return
+    }
+    let keep_count = (old_n * survival_pct) / 100
+    if keep_count < 0 {
+        keep_count = 0
+    }
+    if keep_count > old_n {
+        keep_count = old_n
+    }
+
+    // Rotate retention window deterministically so both surviving and evicted subsets churn.
+    let offset = (epoch * 7) % old_n
+    let is_kept: list[int] = [0; old_n]
+    let kept: list[IrFunc] = []
+    for k in 0..keep_count {
+        let idx = (offset + k) % old_n
+        is_kept[idx] = 1
+        append(kept, module.funcs[idx])
+    }
+
+    let evicted: list[IrFunc] = []
+    for i in 0..old_n {
+        if is_kept[i] == 0 {
+            let ef = module.funcs[i]
+            stats.blocks_evicted += len(ef.blocks)
+            append(evicted, ef)
+        }
+    }
+
+    // Sever cross-edges from *surviving* funcs into *evicted* funcs so evicted cyclic
+    // call-graph SCCs and CFGs become unreachable garbage for the cycle collector.
+    for ki in 0..len(kept) {
+        let kf = kept[ki]
+        let new_callees: list[IrFunc] = []
+        for ci in 0..len(kf.callees) {
+            let target = kf.callees[ci]
+            if not list_has_func(evicted, target) {
+                append(new_callees, target)
+            }
+        }
+        kf.callees = new_callees
+
+        let new_callers: list[IrFunc] = []
+        for ci in 0..len(kf.callers) {
+            let src = kf.callers[ci]
+            if not list_has_func(evicted, src) {
+                append(new_callers, src)
+            }
+        }
+        kf.callers = new_callers
+    }
+
+    // Retain only globals whose weak owner_func is still alive.
+    let kept_globals: list[IrGlobal] = []
+    for gi in 0..len(module.globals) {
+        let g = module.globals[gi]
+        let ow = g.owner_func
+        if ow != none && list_has_func(kept, ow) {
+            append(kept_globals, g)
+        }
+    }
+    module.globals = kept_globals
+    module.funcs = kept
+
+    // Rebuild fresh functions to restore graph scale back to ~target_nodes.
+    let built = build_funcs_to_target(module, target_nodes, rng, epoch)
+    stats.funcs_rebuilt += built
+
+    // Re-optimize newly built functions and incrementally re-analyze surviving functions.
+    for fi in 0..len(module.funcs) {
+        let f = module.funcs[fi]
+        if f.epoch_born == epoch || (fi % 2) == (epoch & 1) {
+            optimize_func(module, f, rho_pct, rng, stats)
+        } else {
+            let rpo = compute_rpo_and_reachability(f, rho_pct > 0)
+            build_dominator_tree(f, rpo, stats, rho_pct > 0)
+        }
+    }
+}
+
+fn compute_module_checksum(module: IrModule, stats: StatsBox) -> int {
+    let h = mix_hash(146959810, module.epoch)
+    h = mix_hash(h, len(module.funcs))
+    h = mix_hash(h, len(module.globals))
+    for fi in 0..len(module.funcs) {
+        let f = module.funcs[fi]
+        h = mix_hash(h, f.id)
+        h = mix_hash(h, len(f.blocks))
+        h = mix_hash(h, len(f.callees))
+        h = mix_hash(h, len(f.loop_trees))
+        h = mix_hash(h, f.summary_cost.weighted_cost())
+        for bi in 0..len(f.blocks) {
+            let bb = f.blocks[bi]
+            h = mix_hash(h, bb.id)
+            h = mix_hash(h, bb.rpo_order + 1)
+            h = mix_hash(h, bb.dom_depth)
+            h = mix_hash(h, bb.loop_depth)
+            h = mix_hash(h, len(bb.preds))
+            h = mix_hash(h, len(bb.succs))
+            h = mix_hash(h, len(bb.insts))
+            h = mix_hash(h, bb.span.hash_mix())
+            for ii in 0..len(bb.insts) {
+                let inst = bb.insts[ii]
+                h = mix_hash(h, inst.opcode)
+                h = mix_hash(h, inst.const_val)
+                h = mix_hash(h, inst.value_num)
+                h = mix_hash(h, len(inst.operands))
+                h = mix_hash(h, len(inst.users))
+            }
+        }
+    }
+    let ls = stats.snapshot_loops()
+    let ps = stats.snapshot_passes()
+    h = mix_hash(h, ls.checksum())
+    h = mix_hash(h, ps.checksum())
+    return h
+}
+
+fn arg_or_default(idx: int, default_val: int) -> int {
+    if arg_count() > idx {
+        return int(arg_at(idx))
+    }
+    return default_val
+}
+
+fn optimize_initial_funcs(module: IrModule, rho_pct: int, rng: Rng, stats: StatsBox) {
+    for fi in 0..len(module.funcs) {
+        optimize_func(module, module.funcs[fi], rho_pct, rng, stats)
+    }
+}
+
+fn run_once_body(
+    target_nodes: int,
+    rho_pct: int,
+    survival_pct: int,
+    epochs: int,
+    out_times: list[int],
+    out_stats: list[int],
+) -> int {
+    let t0 = now_ns()
+    let rng = Rng(20261219)
+    let module = IrModule(1)
+    let stats = StatsBox()
+    let _init_built = build_funcs_to_target(module, target_nodes, rng, 0)
+    let t1 = now_ns()
+
+    optimize_initial_funcs(module, rho_pct, rng, stats)
+    for ep in 1..(epochs + 1) {
+        run_incremental_epoch(module, ep, target_nodes, rho_pct, survival_pct, rng, stats)
+    }
+    let checksum = compute_module_checksum(module, stats)
+    let final_nodes = count_module_nodes(module)
+    stats.node_count_est = final_nodes
+    let t2 = now_ns()
+
+    out_times[0] = t0
+    out_times[1] = t1
+    out_times[2] = t2
+    out_times[3] = final_nodes
+    out_stats[0] = stats.folded
+    out_stats[1] = stats.gvn_dedup
+    out_stats[2] = stats.jump_threaded
+    out_stats[3] = stats.blocks_split
+    out_stats[4] = stats.dead_pruned
+    out_stats[5] = stats.licm_hoisted
+    out_stats[6] = stats.dce_removed
+    out_stats[7] = stats.cfg_rewires
+    out_stats[8] = stats.blocks_evicted
+    out_stats[9] = stats.funcs_rebuilt
+
+    // Clear module roots before returning so zero frame temporaries pin evicted graphs
+    // when the caller invokes gc_collect().
+    module.globals = []
+    module.funcs = []
+    return checksum
+}
+
+fn run_once(
+    target_nodes: int,
+    rho_pct: int,
+    survival_pct: int,
+    epochs: int,
+    do_report: bool,
+) -> int {
+    let out_times: list[int] = [0; 4]
+    let out_stats: list[int] = [0; 10]
+    let checksum = run_once_body(target_nodes, rho_pct, survival_pct, epochs, out_times, out_stats)
+    let _reclaimed = gc_collect()
+    let t3 = now_ns()
+
+    if do_report {
+        let t0 = out_times[0]
+        let t1 = out_times[1]
+        let t2 = out_times[2]
+        let build_us = float(t1 - t0) / 1000.0
+        let work_us = float(t2 - t1) / 1000.0
+        let drop_us = float(t3 - t2) / 1000.0
+        let total_us = float(t3 - t0) / 1000.0
+        print("PHASE_US", build_us, work_us, drop_us, total_us)
+        print(
+            "STATS",
+            out_times[3],
+            out_stats[0],
+            out_stats[1],
+            out_stats[2],
+            out_stats[3],
+            out_stats[4],
+            out_stats[5],
+            out_stats[6],
+            out_stats[7],
+            out_stats[8],
+            out_stats[9],
+        )
+    }
+    return checksum
+}
+
+fn run_main() {
+    let samples = clamp_int(arg_or_default(1, 3), 1, 50)
+    let warmup = clamp_int(arg_or_default(2, 1), 0, 10)
+    let target_nodes = clamp_int(arg_or_default(3, 10000), 200, 1000000)
+    let rho_pct = clamp_int(arg_or_default(4, 50), 0, 100)
+    let survival_pct = clamp_int(arg_or_default(5, 50), 0, 100)
+    let epochs = clamp_int(arg_or_default(6, 4), 1, 20)
+
+    let ref_checksum = -1
+    for _w in 0..warmup {
+        let chk = run_once(target_nodes, rho_pct, survival_pct, epochs, false)
+        if ref_checksum < 0 {
+            ref_checksum = chk
+        } elif chk != ref_checksum {
+            giveup "Non-deterministic checksum during warmup in ir_opt_engine"
+        }
+    }
+
+    for _s in 0..samples {
+        let chk = run_once(target_nodes, rho_pct, survival_pct, epochs, true)
+        if ref_checksum < 0 {
+            ref_checksum = chk
+        } elif chk != ref_checksum {
+            giveup "Non-deterministic checksum during sample in ir_opt_engine"
+        }
+    }
+
+    print("CHECKSUM", ref_checksum)
+    print(
+        "RESULT",
+        samples,
+        target_nodes,
+        rho_pct,
+        survival_pct,
+        epochs,
+        ref_checksum,
+        "verified=true",
+    )
+}
+
+run_main()
