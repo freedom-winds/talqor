@@ -500,6 +500,8 @@ fn runtime_call_borrows_args(callee: &str) -> bool {
             | "talqor_weak_load"
             | "talqor_obj_load_weak"
             | "talqor_gc_collect"
+            | "talqor_sscc_oracle_bind"
+            | "talqor_sscc_oracle_snapshot"
     )
 }
 

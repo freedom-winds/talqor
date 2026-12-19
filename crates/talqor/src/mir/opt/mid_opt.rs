@@ -846,6 +846,8 @@ pub(crate) fn is_release_or_gc(
             "talqor_arc_retain"
             | "talqor_arc_release"
             | "talqor_gc_collect"
+            | "talqor_sscc_oracle_bind"
+            | "talqor_sscc_oracle_snapshot"
             | "talqor_weak_downgrade"
             | "talqor_weak_load"
             | "talqor_obj_load_weak"
@@ -918,7 +920,9 @@ pub(crate) fn is_length_mutator(
             | "talqor_obj_set_tag"
             | "talqor_arc_retain"
             | "talqor_arc_release"
-            | "talqor_gc_collect" => false,
+            | "talqor_gc_collect"
+            | "talqor_sscc_oracle_bind"
+            | "talqor_sscc_oracle_snapshot" => false,
             name => !matches!(
                 classify_runtime_call(name),
                 RuntimeEffect::Pure | RuntimeEffect::ReadOnly | RuntimeEffect::AllocOnly

@@ -152,7 +152,9 @@ pub fn classify_runtime_call(func: &str) -> RuntimeEffect {
         | "talqor_obj_load_weak"
         | "talqor_obj_store_weak"
         | "talqor_intrinsic_obj_store_any"
-        | "talqor_gc_collect" => RuntimeEffect::Impure,
+        | "talqor_gc_collect"
+        | "talqor_sscc_oracle_bind"
+        | "talqor_sscc_oracle_snapshot" => RuntimeEffect::Impure,
 
         _ if func.starts_with("talqor_io_")
             || func.starts_with("talqor_json_")

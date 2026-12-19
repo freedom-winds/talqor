@@ -389,6 +389,8 @@ fn is_shape_barrier_runtime_call(func: &str) -> bool {
         || func == "talqor_obj_load_weak"
         || func == "talqor_obj_store_weak"
         || func == "talqor_gc_collect"
+        || func == "talqor_sscc_oracle_bind"
+        || func == "talqor_sscc_oracle_snapshot"
         || func == "talqor_append"
         || func == "talqor_len"
     {

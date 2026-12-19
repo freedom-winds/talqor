@@ -779,6 +779,8 @@ pub(super) fn declare_standard_runtime_functions<'ctx>(
             None,
         ),
         ("talqor_gc_collect", &[], Some(RtTy::I64)),
+        ("talqor_sscc_oracle_bind", &[RtTy::I64, RtTy::I64], None),
+        ("talqor_sscc_oracle_snapshot", &[RtTy::I64], None),
         // Milestone 3A/3C runtime configuration, counters & SSCC hooks (ADR 0014)
         (
             "talqor_rt_configure",

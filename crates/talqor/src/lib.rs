@@ -629,6 +629,9 @@ struct RuntimeConfigResetGuard;
 
 impl Drop for RuntimeConfigResetGuard {
     fn drop(&mut self) {
+        // Disable and reset any opt-in Shadow Graph Oracle sink before cleanup GC so
+        // host teardown doesn't emit spurious snapshots or leak registry state across JIT runs.
+        runtime::oracle_reset_and_disable();
         // Reclaim any cycles buffered under the active collector mode (e.g. SSCC `S_NEW`/`S_OLD`)
         // before resetting global collector configuration and unregistering witness sites.
         let _ = runtime::talqor_gc_collect();
@@ -681,6 +684,7 @@ fn run_source_with_path_and_context(
         runtime_cfg.sscc_compress_scc_abi_i64(),
         runtime_cfg.sscc_diag_cycles_abi_i64(),
     );
+    runtime::oracle_configure_log_from_env();
     let collect_runtime_counters = matches!(runtime_counters, RuntimeCountersOutput::Json);
     if collect_runtime_counters {
         runtime::runtime_counters_reset();

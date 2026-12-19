@@ -540,6 +540,8 @@ impl<M: Module> CraneliftCompiler<M> {
             ("talqor_obj_load_weak", &[I64, I64, I64], Some(I64)),
             ("talqor_obj_store_weak", &[I64, I64, I64, I64], None),
             ("talqor_gc_collect", &[], Some(I64)),
+            ("talqor_sscc_oracle_bind", &[I64, I64], None),
+            ("talqor_sscc_oracle_snapshot", &[I64], None),
             // --- Milestone 3A/3C runtime configuration, counters & SSCC hooks (ADR 0014) ---
             ("talqor_rt_configure", &[I64, I64, I64], None),
             ("talqor_rt_configure_sscc", &[I64, I64], None),
@@ -1469,6 +1471,14 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
     jit_builder.symbol(
         "talqor_gc_collect",
         runtime::talqor_gc_collect as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_sscc_oracle_bind",
+        runtime::talqor_sscc_oracle_bind as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_sscc_oracle_snapshot",
+        runtime::talqor_sscc_oracle_snapshot as *const u8,
     );
 
     // Milestone 3A/3C runtime configuration, counters & SSCC hooks (ADR 0014)

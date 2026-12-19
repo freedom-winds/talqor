@@ -316,7 +316,8 @@ pub struct LiveSccClassification {
     pub acyclic_discard: Vec<(i64, usize)>,
     /// Opt-in `--sscc-compress-scc` only: drained witnesses in a non-trivial live SCC displaced
     /// by the single surviving representative. Together with `acyclic_discard` and
-    /// `promote_to_old`, this partitions `drained_witnesses ∩ live_set` into 3 disjoint buckets.
+    /// `promote_to_old` (excluding the experimental fallback re-election of an undrained node in
+    /// a witnessless split SCC), this partitions `drained_witnesses ∩ live_set` into 3 disjoint buckets.
     pub compressed_discard: Vec<(i64, usize)>,
     /// Live-cycle witnesses to promote into `S_OLD` (never duplicates an existing `S_OLD` entry).
     pub promote_to_old: Vec<(i64, usize)>,
@@ -502,6 +503,14 @@ where
                             result
                                 .compressed_discard
                                 .extend(drained_in_scc[1..].iter().copied());
+                            for &m in &scc_members {
+                                result.mark_compressed.push(id_to_node[m]);
+                            }
+                        } else if let Some(&rep) = scc_members.first() {
+                            // Experimental fallback: re-elect a witness if a compressed SCC
+                            // split off from its drained representative (e.g. 4-node asymmetric
+                            // split or 2-node self-loop `A->B, B->A, B->B`). Not a full proof.
+                            result.promote_to_old.push(id_to_node[rep]);
                             for &m in &scc_members {
                                 result.mark_compressed.push(id_to_node[m]);
                             }
@@ -899,6 +908,126 @@ mod tests {
         assert_eq!(split_base.promote_to_old.len(), 2);
         assert!(split_base.promote_to_old.contains(&a));
         assert!(split_base.promote_to_old.contains(&d));
+    }
+
+    #[test]
+    fn compress_scc_4node_asymmetric_split_exhaustive_all_representatives() {
+        // Topology: A -> B -> C <-> D, D -> A (single SCC before split).
+        // After deleting D -> A, SCCs are {A} (trivial), {B} (trivial), {C, D} (cyclic).
+        // Force EVERY possible representative choice rep ∈ {A, B, C, D} (no HashSet randomness).
+        let a = (5, 0x1000);
+        let b = (5, 0x1008);
+        let c = (5, 0x1010);
+        let d = (5, 0x1018);
+        let live = key_set(&[a, b, c, d]);
+
+        let post_delete_d_to_a = |node: (i64, usize), visit: &mut dyn FnMut((i64, usize))| match node {
+            x if x == a => visit(b),
+            x if x == b => visit(c),
+            x if x == c => visit(d),
+            x if x == d => visit(c),
+            _ => {}
+        };
+        let post_delete_b_to_c = |node: (i64, usize), visit: &mut dyn FnMut((i64, usize))| match node {
+            x if x == a => visit(b),
+            x if x == c => visit(d),
+            x if x == d => {
+                visit(c);
+                visit(a);
+            }
+            _ => {}
+        };
+
+        for &rep in &[a, b, c, d] {
+            // Simulate exact post-overwrite-guard drained set when `D -> A` is deleted:
+            //   - rep == A: A already in S_OLD (guard no-op) -> drained = {A}
+            //   - rep == B: guard adds A to S_NEW -> drained = {A, B}
+            //   - rep == C / D: guard adds A to S_NEW -> drained = {A, rep}
+            let drained_da: Vec<(i64, usize)> = if rep == a { vec![a] } else { vec![a, rep] };
+            for &is_major in &[true, false] {
+                let cls = classify_live_sccs(
+                    &drained_da,
+                    &live,
+                    |k| !is_major && k == rep,
+                    post_delete_d_to_a,
+                    true,
+                    is_major,
+                );
+                let live_old_cd = cls.promote_to_old.iter().any(|x| *x == c || *x == d)
+                    || (!is_major && (rep == c || rep == d));
+                assert!(
+                    live_old_cd,
+                    "4-node split lost witness for {{C,D}} with rep={rep:?} is_major={is_major}: {cls:?}"
+                );
+                assert!(cls.mark_compressed.contains(&c));
+                assert!(cls.mark_compressed.contains(&d));
+                if is_major {
+                    assert!(cls.clear_compressed.contains(&a));
+                    assert!(cls.clear_compressed.contains(&b));
+                }
+            }
+
+            // Symmetric deletion of `B -> C` for all representatives.
+            let drained_bc: Vec<(i64, usize)> = if rep == c { vec![c] } else { vec![c, rep] };
+            for &is_major in &[true, false] {
+                let cls = classify_live_sccs(
+                    &drained_bc,
+                    &live,
+                    |k| !is_major && k == rep,
+                    post_delete_b_to_c,
+                    true,
+                    is_major,
+                );
+                let live_old_cd = cls.promote_to_old.iter().any(|x| *x == c || *x == d)
+                    || (!is_major && (rep == c || rep == d));
+                assert!(
+                    live_old_cd,
+                    "4-node B->C split lost witness for {{C,D}} with rep={rep:?} is_major={is_major}: {cls:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compress_scc_2node_selfloop_exhaustive_all_representatives() {
+        // External review minimal counterexample: A -> B, B -> A, B -> B.
+        // After deleting B -> A, SCCs are {A} (trivial) and {B} (non-trivial via self-loop).
+        // Force EVERY representative choice rep ∈ {A, B} across both major and minor scans.
+        let a = (5, 0x2000);
+        let b = (5, 0x2008);
+        let live = key_set(&[a, b]);
+
+        let post_delete_b_to_a = |node: (i64, usize), visit: &mut dyn FnMut((i64, usize))| match node {
+            x if x == a => visit(b),
+            x if x == b => visit(b),
+            _ => {}
+        };
+
+        for &rep in &[a, b] {
+            // If rep == A, overwrite guard on old_val=A is a no-op -> drained = {A}.
+            // If rep == B, overwrite guard adds A to S_NEW -> drained = {A, B}.
+            let drained: Vec<(i64, usize)> = if rep == a { vec![a] } else { vec![a, b] };
+            for &is_major in &[true, false] {
+                let cls = classify_live_sccs(
+                    &drained,
+                    &live,
+                    |k| !is_major && k == rep,
+                    post_delete_b_to_a,
+                    true,
+                    is_major,
+                );
+                let has_b_witness = cls.promote_to_old.contains(&b) || (!is_major && rep == b);
+                assert!(
+                    has_b_witness,
+                    "2-node self-loop lost witness for {{B}} with rep={rep:?} is_major={is_major}: {cls:?}"
+                );
+                assert!(cls.mark_compressed.contains(&b));
+                if is_major {
+                    assert!(cls.clear_compressed.contains(&a));
+                    assert!(cls.acyclic_discard.contains(&a));
+                }
+            }
+        }
     }
 
     #[test]

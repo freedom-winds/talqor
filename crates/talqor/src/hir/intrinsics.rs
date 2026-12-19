@@ -21,6 +21,8 @@ enum ParamRule {
     Vector,
     Tensor,
     PyObject,
+    /// Accepts any heap `class` object pointer (or `Any`) passed as borrowed `i64`.
+    ClassPtr,
 }
 
 impl ParamRule {
@@ -42,6 +44,7 @@ impl ParamRule {
             ParamRule::Vector => *actual == TyKind::Vector,
             ParamRule::Tensor => *actual == TyKind::Tensor,
             ParamRule::PyObject => *actual == TyKind::PyObject,
+            ParamRule::ClassPtr => matches!(actual, TyKind::Class(_)),
         }
     }
 
@@ -57,6 +60,7 @@ impl ParamRule {
             ParamRule::Vector => "vec",
             ParamRule::Tensor => "tensor",
             ParamRule::PyObject => "pyobject",
+            ParamRule::ClassPtr => "object",
         }
     }
 
@@ -71,6 +75,7 @@ impl ParamRule {
             ParamRule::Vector => TyKind::Vector,
             ParamRule::Tensor => TyKind::Tensor,
             ParamRule::PyObject => TyKind::PyObject,
+            ParamRule::ClassPtr => TyKind::Int64,
         }
     }
 
@@ -724,6 +729,19 @@ const INTRINSIC_TABLE: &[IntrinsicSpec] = &[
     ),
     // --- cycle collector (ADR 0013 §5.2) ---
     IntrinsicSpec::std("gc_collect", "talqor_gc_collect", &[], R::Int64),
+    // --- opt-in SSCC Shadow Graph Oracle debug hooks (Milestone 4.0c) ---
+    IntrinsicSpec::std(
+        "oracle_bind",
+        "talqor_sscc_oracle_bind",
+        &[P::ClassPtr, P::Int64],
+        R::Void,
+    ),
+    IntrinsicSpec::std(
+        "oracle_snapshot",
+        "talqor_sscc_oracle_snapshot",
+        &[P::Int64],
+        R::Void,
+    ),
     // --- python bridge (ADR 0004) ---
     IntrinsicSpec::py("py_import", "talqor_py_import", &[P::String], R::PyObject),
     IntrinsicSpec::py(

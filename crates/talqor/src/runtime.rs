@@ -101,6 +101,8 @@ static RT_SYS_OBJ_ALLOC_SEEN: AtomicBool = AtomicBool::new(false);
 static RT_SSCC_COMPRESS_SCC: AtomicBool = AtomicBool::new(false);
 #[cfg(not(test))]
 static RT_SSCC_DIAG_CYCLES: AtomicBool = AtomicBool::new(false);
+#[cfg(not(test))]
+static RT_ORACLE_ENABLED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(test)]
 std::thread_local! {
@@ -112,6 +114,7 @@ std::thread_local! {
     static TEST_RT_SYS_OBJ_ALLOC_SEEN: Cell<bool> = const { Cell::new(false) };
     static TEST_RT_SSCC_COMPRESS_SCC: Cell<bool> = const { Cell::new(false) };
     static TEST_RT_SSCC_DIAG_CYCLES: Cell<bool> = const { Cell::new(false) };
+    static TEST_RT_ORACLE_ENABLED: Cell<bool> = const { Cell::new(false) };
 }
 
 #[inline(always)]
@@ -473,6 +476,7 @@ pub extern "C" fn talqor_rt_apply_env_overrides() {
     );
     talqor_rt_configure(cc, alloc_mode, compact);
     talqor_rt_configure_sscc(i64::from(comp), i64::from(diag));
+    oracle_configure_log_from_env();
 }
 
 // ---------------------------------------------------------------------------
@@ -1739,6 +1743,7 @@ pub extern "C" fn talqor_obj_alloc_meta(meta_ptr: i64) -> i64 {
     }
     if (meta.flags & (META_MAY_CYCLE | META_HAS_DYNAMIC_TAGS)) != 0 {
         inc_live_cycle_capable();
+        oracle_note_node_alloc(TAG_OBJECT, raw as usize);
     }
     raw as i64
 }
@@ -1767,6 +1772,7 @@ fn alloc_dynamic_tagged_object(class_id: i64, num_fields: i64, is_structure: boo
         }
     }
     inc_live_cycle_capable();
+    oracle_note_node_alloc(TAG_OBJECT, raw as usize);
     raw as i64
 }
 
@@ -2624,6 +2630,9 @@ fn alloc_talqor_list(
         });
     }
     register_live_list(ptr as i64);
+    if !is_acyclic {
+        oracle_note_node_alloc(TAG_LIST, ptr as usize);
+    }
     ptr
 }
 
@@ -2792,6 +2801,7 @@ fn talqor_list_sync_cycle_tracking_after_widen(list: &mut TalqorList) {
             list.flags |= LIST_FLAG_CYCLE_TRACKED;
             // R3: Never trigger GC while holding `&mut TalqorList`.
             inc_live_cycle_capable_no_gc();
+            oracle_note_node_alloc(TAG_LIST, list as *mut TalqorList as usize);
         }
     }
 }
@@ -3721,7 +3731,9 @@ pub extern "C" fn talqor_tuple_new(size: i64) -> i64 {
         data: vec![0; len],
         gc_flags: 0,
     });
-    Box::into_raw(tup) as i64
+    let raw = Box::into_raw(tup) as usize;
+    oracle_note_node_alloc(TAG_TUPLE, raw);
+    raw as i64
 }
 
 #[no_mangle]
@@ -3866,7 +3878,9 @@ pub extern "C" fn talqor_dict_new() -> i64 {
         value_data: Vec::new(),
         gc_flags: 0,
     });
-    Box::into_raw(dict) as i64
+    let raw = Box::into_raw(dict) as usize;
+    oracle_note_node_alloc(TAG_DICT, raw);
+    raw as i64
 }
 
 #[no_mangle]
@@ -4106,7 +4120,9 @@ pub extern "C" fn talqor_closure_new(func_ptr: i64, num_captures: i64) -> i64 {
         capture_tags: vec![TAG_NONE; captures],
         gc_flags: 0,
     });
-    Box::into_raw(c) as i64
+    let raw = Box::into_raw(c) as usize;
+    oracle_note_node_alloc(TAG_CLOSURE, raw);
+    raw as i64
 }
 
 #[no_mangle]
@@ -4251,7 +4267,9 @@ pub extern "C" fn talqor_iter_end() -> i64 {
                 index: 0,
                 gc_flags: 0,
             });
-            Box::into_raw(iter) as i64
+            let raw = Box::into_raw(iter) as usize;
+            oracle_note_node_alloc(TAG_ITERATOR, raw);
+            raw as i64
         } else {
             0
         }
@@ -4268,7 +4286,9 @@ pub extern "C" fn talqor_iter_from_list(list_ptr: i64) -> i64 {
         index: 0,
         gc_flags: 0,
     });
-    Box::into_raw(iter) as i64
+    let raw = Box::into_raw(iter) as usize;
+    oracle_note_node_alloc(TAG_ITERATOR, raw);
+    raw as i64
 }
 
 #[no_mangle]
@@ -4301,7 +4321,9 @@ pub extern "C" fn talqor_iter_from_range(start: i64, stop: i64, step: i64) -> i6
         index: 0,
         gc_flags: 0,
     });
-    Box::into_raw(iter) as i64
+    let raw = Box::into_raw(iter) as usize;
+    oracle_note_node_alloc(TAG_ITERATOR, raw);
+    raw as i64
 }
 
 #[no_mangle]
@@ -5633,10 +5655,268 @@ thread_local! {
         RefCell::new(GenerationalWitnessState::default());
     static SSCC_DIAG: RefCell<WitnessDiagRegistry> =
         RefCell::new(WitnessDiagRegistry::default());
+    // Opt-in Shadow Graph Oracle live registry (`TALQOR_SSCC_ORACLE_LOG`, Milestone 4.0c).
+    static ORACLE_LIVE_NODES: RefCell<FastKeyMap<OracleNodeEntry>> =
+        RefCell::new(FastKeyMap::default());
+    static ORACLE_NEXT_EPOCH: Cell<u64> = const { Cell::new(0) };
+    static ORACLE_SEQ: Cell<u64> = const { Cell::new(0) };
+    static ORACLE_LAST_STEP_ID: Cell<i64> = const { Cell::new(0) };
+    static ORACLE_LOG_SINK: RefCell<OracleLogSink> = const { RefCell::new(OracleLogSink::Disabled) };
     static LIVE_CYCLE_CAPABLE_OBJECTS: Cell<usize> = const { Cell::new(0) };
     static ADAPTIVE_PURPLE_THRESHOLD: Cell<usize> = const { Cell::new(GC_PURPLE_THRESHOLD) };
     static ARC_RELEASE_DEPTH: Cell<u32> = const { Cell::new(0) };
     static IN_GC: Cell<bool> = const { Cell::new(false) };
+}
+
+#[derive(Clone, Copy)]
+struct OracleNodeEntry {
+    alloc_epoch: u64,
+    oracle_id: Option<i64>,
+}
+
+enum OracleLogSink {
+    Disabled,
+    Stderr,
+    File(std::fs::File),
+}
+
+#[inline(always)]
+pub fn oracle_enabled() -> bool {
+    #[cfg(test)]
+    {
+        TEST_RT_ORACLE_ENABLED.with(Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        RT_ORACLE_ENABLED.load(Ordering::Relaxed)
+    }
+}
+
+fn oracle_set_enabled(enabled: bool) {
+    #[cfg(not(test))]
+    RT_ORACLE_ENABLED.store(enabled, Ordering::Relaxed);
+    #[cfg(test)]
+    TEST_RT_ORACLE_ENABLED.with(|c| c.set(enabled));
+}
+
+pub fn oracle_configure_log(target: &str) {
+    let sink = if target == "stderr" {
+        OracleLogSink::Stderr
+    } else {
+        match std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(target)
+        {
+            Ok(f) => OracleLogSink::File(f),
+            Err(err) => {
+                eprintln!("warning: failed to open TALQOR_SSCC_ORACLE_LOG='{}': {}", target, err);
+                return;
+            }
+        }
+    };
+    let _ = ORACLE_LOG_SINK.try_with(|s| *s.borrow_mut() = sink);
+    oracle_set_enabled(true);
+}
+
+pub fn oracle_configure_log_from_env() {
+    if let Ok(path) = std::env::var("TALQOR_SSCC_ORACLE_LOG") {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() {
+            oracle_configure_log(trimmed);
+        }
+    }
+}
+
+pub fn oracle_reset_and_disable() {
+    oracle_set_enabled(false);
+    let _ = ORACLE_LOG_SINK.try_with(|s| *s.borrow_mut() = OracleLogSink::Disabled);
+    let _ = ORACLE_LIVE_NODES.try_with(|m| m.borrow_mut().clear());
+    let _ = ORACLE_NEXT_EPOCH.try_with(|c| c.set(0));
+    let _ = ORACLE_SEQ.try_with(|c| c.set(0));
+    let _ = ORACLE_LAST_STEP_ID.try_with(|c| c.set(0));
+}
+
+#[inline(always)]
+fn oracle_note_node_alloc(tag: i64, ptr: usize) {
+    if !oracle_enabled() || ptr == 0 {
+        return;
+    }
+    let _ = ORACLE_NEXT_EPOCH.try_with(|ep_cell| {
+        let ep = ep_cell.get().saturating_add(1);
+        ep_cell.set(ep);
+        let _ = ORACLE_LIVE_NODES.try_with(|map| {
+            map.borrow_mut().insert(
+                (tag, ptr),
+                OracleNodeEntry {
+                    alloc_epoch: ep,
+                    oracle_id: None,
+                },
+            );
+        });
+    });
+}
+
+#[inline(always)]
+fn oracle_note_node_freed(key: (i64, usize)) {
+    if !oracle_enabled() {
+        return;
+    }
+    let _ = ORACLE_LIVE_NODES.try_with(|map| {
+        map.borrow_mut().remove(&key);
+    });
+}
+
+unsafe fn oracle_hdr_in_old(tag: i64, ptr: usize) -> bool {
+    match tag {
+        TAG_LIST => ((*(ptr as *const TalqorList)).flags & LIST_FLAG_IN_OLD_WITNESS) != 0,
+        TAG_TUPLE => ((*(ptr as *const TalqorTuple)).gc_flags & GC_FLAG_IN_OLD) != 0,
+        TAG_DICT => ((*(ptr as *const TalqorDict)).gc_flags & GC_FLAG_IN_OLD) != 0,
+        TAG_CLOSURE => ((*(ptr as *const TalqorClosure)).gc_flags & GC_FLAG_IN_OLD) != 0,
+        TAG_ITERATOR => ((*(ptr as *const TalqorIterator)).gc_flags & GC_FLAG_IN_OLD) != 0,
+        TAG_TASK => ((*(ptr as *const TalqorTask)).gc_flags & GC_FLAG_IN_OLD) != 0,
+        _ => false,
+    }
+}
+
+/// Build one JSONL snapshot of live cycle-capable nodes, strong multigraph edges, and `S_new`/`S_old`.
+pub fn oracle_snapshot_json(event: &str, step_id: i64) -> String {
+    let seq = ORACLE_SEQ
+        .try_with(|c| {
+            let next = c.get().saturating_add(1);
+            c.set(next);
+            next
+        })
+        .unwrap_or(0);
+    let (s_new_vec, s_old_vec): (Vec<(i64, usize)>, Vec<(i64, usize)>) = SSCC_STATE
+        .try_with(|s| {
+            let st = s.borrow();
+            (st.s_new.as_slice().to_vec(), st.s_old.as_slice().to_vec())
+        })
+        .unwrap_or_default();
+    let s_new_set: SsccKeySet = s_new_vec.iter().copied().collect();
+    let s_old_set: SsccKeySet = s_old_vec.iter().copied().collect();
+
+    let mut nodes: Vec<((i64, usize), OracleNodeEntry)> = ORACLE_LIVE_NODES
+        .try_with(|m| m.borrow().iter().map(|(&k, &v)| (k, v)).collect())
+        .unwrap_or_default();
+    nodes.sort_unstable_by_key(|&((t, p), _)| (t, p));
+
+    let mut out = String::with_capacity(256 + nodes.len() * 128);
+    let _ = write!(
+        out,
+        "{{\"seq\":{},\"event\":\"{}\",\"step_id\":{},\"nodes\":[",
+        seq, event, step_id
+    );
+    let mut edges_buf: Vec<(i64, usize)> = Vec::new();
+    for (idx, ((tag, ptr), entry)) in nodes.into_iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let (rc, cyc, hdr_buf, hdr_old_raw, hdr_comp, type_id) = unsafe {
+            let rc = current_strong_ref_count(tag, ptr);
+            let cyc = is_cycle_capable_node(tag, ptr as i64);
+            let hb = is_node_gc_buffered(tag, ptr as i64);
+            let ho = oracle_hdr_in_old(tag, ptr);
+            let hc = is_node_in_compressed_scc(tag, ptr as i64);
+            let tid = if tag == TAG_OBJECT {
+                (*(ptr as *const TalqorObjectHeader)).type_id
+            } else {
+                -tag
+            };
+            edges_buf.clear();
+            for_each_strong_cycle_edge(tag, ptr, |dt, dp| edges_buf.push((dt, dp)));
+            (rc, cyc, hb, ho, hc, tid)
+        };
+        let in_new = s_new_set.contains(&(tag, ptr));
+        let in_old = s_old_set.contains(&(tag, ptr));
+        // `TAG_OBJECT` does not carry an `IN_OLD` header bit prior to Milestone 4.0e `gc_buf_slot`.
+        let hdr_old = if tag == TAG_OBJECT { in_old } else { hdr_old_raw };
+        let _ = write!(
+            out,
+            "{{\"tag\":{},\"ptr\":{},\"epoch\":{},\"oid\":",
+            tag, ptr, entry.alloc_epoch
+        );
+        match entry.oracle_id {
+            Some(oid) => {
+                let _ = write!(out, "{}", oid);
+            }
+            None => out.push_str("null"),
+        }
+        let _ = write!(
+            out,
+            ",\"type_id\":{},\"cycle_capable\":{},\"rc\":{},\"in_new\":{},\"in_old\":{},\"in_comp\":{},\"hdr_buf\":{},\"hdr_old\":{},\"hdr_comp\":{},\"edges\":[",
+            type_id, cyc, rc, in_new, in_old, hdr_comp, hdr_buf, hdr_old, hdr_comp
+        );
+        for (ei, &(dt, dp)) in edges_buf.iter().enumerate() {
+            if ei > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "[{},{}]", dt, dp);
+        }
+        out.push_str("]}");
+    }
+    out.push_str("],\"s_new\":[");
+    for (i, &(t, p)) in s_new_vec.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "[{},{}]", t, p);
+    }
+    out.push_str("],\"s_old\":[");
+    for (i, &(t, p)) in s_old_vec.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "[{},{}]", t, p);
+    }
+    out.push_str("]}");
+    out
+}
+
+fn oracle_emit_snapshot(event: &str, step_id: i64) {
+    if !oracle_enabled() {
+        return;
+    }
+    let line = oracle_snapshot_json(event, step_id);
+    let _ = ORACLE_LOG_SINK.try_with(|s| {
+        use std::io::Write as _;
+        match &mut *s.borrow_mut() {
+            OracleLogSink::Disabled => {}
+            OracleLogSink::Stderr => {
+                eprintln!("{}", line);
+            }
+            OracleLogSink::File(f) => {
+                let _ = writeln!(f, "{}", line);
+                let _ = f.flush();
+            }
+        }
+    });
+}
+
+/// Bind a user-level abstract `oracle_id` to a live heap `TAG_OBJECT` pointer (no-op unless enabled).
+#[no_mangle]
+pub extern "C" fn talqor_sscc_oracle_bind(obj_ptr: i64, oracle_id: i64) {
+    if !oracle_enabled() || obj_ptr == 0 {
+        return;
+    }
+    let _ = ORACLE_LIVE_NODES.try_with(|m| {
+        let mut guard = m.borrow_mut();
+        if let Some(entry) = guard.get_mut(&(TAG_OBJECT, obj_ptr as usize)) {
+            entry.oracle_id = Some(oracle_id);
+        }
+    });
+}
+
+/// Emit a synchronous Shadow Graph Oracle JSONL snapshot tagged with `step_id` (no-op unless enabled).
+#[no_mangle]
+pub extern "C" fn talqor_sscc_oracle_snapshot(step_id: i64) {
+    if !oracle_enabled() {
+        return;
+    }
+    let _ = ORACLE_LAST_STEP_ID.try_with(|c| c.set(step_id));
+    oracle_emit_snapshot("step", step_id);
 }
 
 #[inline(always)]
@@ -6300,6 +6580,7 @@ unsafe fn maybe_buffer_purple_candidate(tag: i64, ptr: i64) {
 #[inline(always)]
 unsafe fn unbuffer_gc_root_on_drop(tag: i64, ptr: i64) {
     let key = (tag, ptr as usize);
+    oracle_note_node_freed(key);
     if is_node_gc_buffered(tag, ptr) {
         set_node_gc_buffered(tag, ptr, false);
         set_node_in_old(tag, ptr, false);
@@ -6612,6 +6893,7 @@ unsafe fn unlink_white_node_slots(
 }
 
 unsafe fn dealloc_white_node_shell(tag: i64, ptr: usize) {
+    oracle_note_node_freed((tag, ptr));
     note_arc_deallocation();
     match tag {
         TAG_OBJECT => {
@@ -6699,6 +6981,17 @@ fn run_sscc_collect(is_major: bool) -> i64 {
     }
 
     let mut total_collected: i64 = 0;
+    if oracle_enabled() {
+        let step_id = ORACLE_LAST_STEP_ID.try_with(Cell::get).unwrap_or(0);
+        oracle_emit_snapshot(
+            if is_major {
+                "major_gc_enter"
+            } else {
+                "minor_gc_enter"
+            },
+            step_id,
+        );
+    }
 
     // R5: Unbounded fixed-point cascade on major (terminates strictly as `white_nodes.len() >= 1`).
     loop {
@@ -6920,6 +7213,17 @@ fn run_sscc_collect(is_major: bool) -> i64 {
         let elapsed_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         counter_add(&GC_TIME_NS, elapsed_ns);
         counter_max(&GC_MAX_PAUSE_NS, elapsed_ns);
+    }
+    if oracle_enabled() {
+        let step_id = ORACLE_LAST_STEP_ID.try_with(Cell::get).unwrap_or(0);
+        oracle_emit_snapshot(
+            if is_major {
+                "major_gc_exit"
+            } else {
+                "minor_gc_exit"
+            },
+            step_id,
+        );
     }
 
     total_collected
@@ -8910,7 +9214,9 @@ pub extern "C" fn talqor_task_new(resume_fn: i64, num_i64_slots: i64, num_f64_sl
         0,
         0,
     ));
-    Box::into_raw(task) as i64
+    let raw = Box::into_raw(task) as usize;
+    oracle_note_node_alloc(TAG_TASK, raw);
+    raw as i64
 }
 
 /// Allocate a task with tagged, owning pointer spill slots. Kept separate
@@ -8942,7 +9248,9 @@ pub extern "C" fn talqor_task_new_with_ptrs(
     );
     task.local_ptr_tags = vec![TAG_NONE; ptr_slots];
     task.local_ptr_values = vec![0; ptr_slots];
-    Box::into_raw(Box::new(task)) as i64
+    let raw = Box::into_raw(Box::new(task)) as usize;
+    oracle_note_node_alloc(TAG_TASK, raw);
+    raw as i64
 }
 
 /// Construct a timer task that becomes READY after `ms` milliseconds.
@@ -8961,7 +9269,9 @@ pub extern "C" fn talqor_timer_new(ms: i64) -> i64 {
             0,
             0,
         ));
-        return Box::into_raw(task) as i64;
+        let raw = Box::into_raw(task) as usize;
+        oracle_note_node_alloc(TAG_TASK, raw);
+        return raw as i64;
     }
 
     let deadline = now_ms().saturating_add(ms.max(0));
@@ -8977,7 +9287,9 @@ pub extern "C" fn talqor_timer_new(ms: i64) -> i64 {
         deadline,
         0,
     ));
-    Box::into_raw(task) as i64
+    let raw = Box::into_raw(task) as usize;
+    oracle_note_node_alloc(TAG_TASK, raw);
+    raw as i64
 }
 
 /// Construct an async stdin-line task. The blocking host read runs on a
@@ -9027,7 +9339,9 @@ pub extern "C" fn talqor_io_read_line_async() -> i64 {
         0,
         Box::into_raw(Box::new(shared)) as i64,
     ));
-    Box::into_raw(task) as i64
+    let raw = Box::into_raw(task) as usize;
+    oracle_note_node_alloc(TAG_TASK, raw);
+    raw as i64
 }
 
 // ---- state-machine helpers called from compiler-generated code ----
@@ -13342,6 +13656,146 @@ mod tests {
                 false,
             )
         );
+    }
+
+    #[test]
+    fn sscc_counterexamples_exhaustive_all_representatives_and_oracle_snapshot() {
+        let _lock = runtime_counter_test_lock();
+        let _cfg = TestRuntimeConfigGuard::set(
+            CYCLE_COLLECTOR_SSCC,
+            ALLOCATOR_SLAB,
+            COMPACT_LIST_ON,
+        );
+        let pair_meta: [i64; 6] = [740, 2, META_MAY_CYCLE, 0, TAG_OBJECT, TAG_OBJECT];
+        let pair_meta_ptr = pair_meta.as_ptr() as i64;
+
+        // 1. 4-node asymmetric split (`A -> B -> C <-> D, D -> A`) under experimental
+        //    `--sscc-compress-scc`: force EVERY representative rep ∈ {A, B, C, D} via a
+        //    minor scan witnessing ONLY `rep`, sever `D -> A`, run Major GC #2, drop all
+        //    roots, and confirm zero leaks (0 residual, exact white reclamation = 2).
+        for rep_idx in 0..4usize {
+            runtime_counters_reset();
+            runtime_counters_set_enabled(true);
+            talqor_rt_configure_sscc(1, 0);
+            ORACLE_LIVE_NODES.with(|m| m.borrow_mut().clear());
+            oracle_set_enabled(true);
+
+            let nodes = [
+                talqor_obj_alloc_meta(pair_meta_ptr),
+                talqor_obj_alloc_meta(pair_meta_ptr),
+                talqor_obj_alloc_meta(pair_meta_ptr),
+                talqor_obj_alloc_meta(pair_meta_ptr),
+            ];
+            let [a, b, c, d] = nodes;
+            for (i, &ptr) in nodes.iter().enumerate() {
+                talqor_sscc_oracle_bind(ptr, (i + 1) as i64);
+            }
+            talqor_intrinsic_obj_store_ptr(a, 24, TAG_OBJECT, b, ARC_STORE_FLAG_RETAIN_NEW, 1);
+            talqor_intrinsic_obj_store_ptr(b, 24, TAG_OBJECT, c, ARC_STORE_FLAG_RETAIN_NEW, 1);
+            talqor_intrinsic_obj_store_ptr(c, 24, TAG_OBJECT, d, ARC_STORE_FLAG_RETAIN_NEW, 1);
+            talqor_intrinsic_obj_store_ptr(d, 24, TAG_OBJECT, c, ARC_STORE_FLAG_RETAIN_NEW, 1);
+            talqor_intrinsic_obj_store_ptr(d, 32, TAG_OBJECT, a, ARC_STORE_FLAG_RETAIN_NEW, 1);
+
+            // Force strictly `nodes[rep_idx]` into S_OLD and compress all 4 nodes via real minor GC.
+            talqor_sscc_record_witness(TAG_OBJECT, nodes[rep_idx]);
+            assert_eq!(run_sscc_collect(false), 0);
+            assert_eq!(SSCC_STATE.with(|s| s.borrow().s_old.len()), 1);
+            assert!(SSCC_STATE.with(|s| s.borrow().s_old.contains((TAG_OBJECT, nodes[rep_idx] as usize))));
+
+            // Sever `D -> A` via real compressed-SCC overwrite guard.
+            talqor_intrinsic_obj_store_ptr(d, 32, TAG_OBJECT, 0, ARC_STORE_FLAG_RETAIN_NEW, 1);
+            assert_eq!(talqor_gc_collect(), 0);
+            // Verify snapshot JSON serializes cleanly and parses as valid JSON.
+            let snap_json = oracle_snapshot_json("step", 1);
+            let parsed: serde_json::Value =
+                serde_json::from_str(&snap_json).expect("valid oracle snapshot JSON");
+            assert_eq!(parsed["nodes"].as_array().unwrap().len(), 4);
+            assert_eq!(parsed["s_old"].as_array().unwrap().len(), 1);
+
+            for &ptr in &nodes {
+                talqor_arc_release(TAG_OBJECT, ptr);
+            }
+            assert_eq!(
+                talqor_gc_collect(),
+                2,
+                "4-node split rep_idx={rep_idx} must reclaim {{C, D}}"
+            );
+            let snap = runtime_counters_snapshot();
+            runtime_counters_set_enabled(false);
+            oracle_set_enabled(false);
+            ORACLE_LIVE_NODES.with(|m| m.borrow_mut().clear());
+            assert_eq!(snap.purple_enqueued, 0, "{snap:?}");
+            assert_eq!(
+                snap.allocation_count, snap.arc_deallocations,
+                "4-node split leak for rep_idx={rep_idx}: {snap:?}"
+            );
+        }
+
+        // 2. 2-node self-loop (`A -> B, B -> A, B -> B`) under `--sscc-compress-scc`:
+        //    force BOTH rep ∈ {A, B}, sever `B -> A`, Major GC #2, drop roots, assert 0 leaks.
+        for rep_idx in 0..2usize {
+            runtime_counters_reset();
+            runtime_counters_set_enabled(true);
+            talqor_rt_configure_sscc(1, 0);
+
+            let a = talqor_obj_alloc_meta(pair_meta_ptr);
+            let b = talqor_obj_alloc_meta(pair_meta_ptr);
+            let nodes = [a, b];
+            talqor_intrinsic_obj_store_ptr(a, 24, TAG_OBJECT, b, ARC_STORE_FLAG_RETAIN_NEW, 1);
+            talqor_intrinsic_obj_store_ptr(b, 24, TAG_OBJECT, a, ARC_STORE_FLAG_RETAIN_NEW, 1);
+            talqor_intrinsic_obj_store_ptr(b, 32, TAG_OBJECT, b, ARC_STORE_FLAG_RETAIN_NEW, 1);
+
+            talqor_sscc_record_witness(TAG_OBJECT, nodes[rep_idx]);
+            assert_eq!(run_sscc_collect(false), 0);
+            assert_eq!(SSCC_STATE.with(|s| s.borrow().s_old.len()), 1);
+            assert!(SSCC_STATE.with(|s| s.borrow().s_old.contains((TAG_OBJECT, nodes[rep_idx] as usize))));
+
+            // Sever `B -> A` while `B -> B` remains intact.
+            talqor_intrinsic_obj_store_ptr(b, 24, TAG_OBJECT, 0, ARC_STORE_FLAG_RETAIN_NEW, 1);
+            assert_eq!(talqor_gc_collect(), 0);
+            assert_eq!(
+                SSCC_STATE.with(|s| s.borrow().s_old.len()),
+                1,
+                "2-node self-loop rep_idx={rep_idx} must retain witness for {{B}}"
+            );
+
+            talqor_arc_release(TAG_OBJECT, a);
+            talqor_arc_release(TAG_OBJECT, b);
+            assert_eq!(
+                talqor_gc_collect(),
+                1,
+                "2-node self-loop rep_idx={rep_idx} must reclaim {{B}}"
+            );
+            let snap = runtime_counters_snapshot();
+            runtime_counters_set_enabled(false);
+            assert_eq!(snap.purple_enqueued, 0, "{snap:?}");
+            assert_eq!(
+                snap.allocation_count, snap.arc_deallocations,
+                "2-node self-loop leak for rep_idx={rep_idx}: {snap:?}"
+            );
+        }
+
+        // 3. Base SSCC control (`compress_scc = 0`): zero purple, zero leaks on both topologies.
+        runtime_counters_reset();
+        runtime_counters_set_enabled(true);
+        talqor_rt_configure_sscc(0, 0);
+        let a = talqor_obj_alloc_meta(pair_meta_ptr);
+        let b = talqor_obj_alloc_meta(pair_meta_ptr);
+        talqor_intrinsic_obj_store_ptr(a, 24, TAG_OBJECT, b, ARC_STORE_FLAG_RETAIN_NEW, 1);
+        talqor_sscc_record_witness(TAG_OBJECT, a);
+        talqor_intrinsic_obj_store_ptr(b, 24, TAG_OBJECT, a, ARC_STORE_FLAG_RETAIN_NEW, 1);
+        talqor_sscc_record_witness(TAG_OBJECT, b);
+        talqor_intrinsic_obj_store_ptr(b, 32, TAG_OBJECT, b, ARC_STORE_FLAG_RETAIN_NEW, 1);
+        talqor_sscc_record_witness(TAG_OBJECT, b);
+        talqor_intrinsic_obj_store_ptr(b, 24, TAG_OBJECT, 0, ARC_STORE_FLAG_RETAIN_NEW, 1);
+        assert_eq!(talqor_gc_collect(), 0);
+        talqor_arc_release(TAG_OBJECT, a);
+        talqor_arc_release(TAG_OBJECT, b);
+        assert_eq!(talqor_gc_collect(), 1);
+        let snap = runtime_counters_snapshot();
+        runtime_counters_set_enabled(false);
+        assert_eq!(snap.purple_enqueued, 0, "{snap:?}");
+        assert_eq!(snap.allocation_count, snap.arc_deallocations, "{snap:?}");
     }
 
     #[cfg(feature = "python")]

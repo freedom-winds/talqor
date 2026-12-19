@@ -6802,7 +6802,9 @@ fn low_op_may_mutate_length(op: &LowOp) -> bool {
             | "talqor_obj_set_tag"
             | "talqor_arc_retain"
             | "talqor_arc_release"
-            | "talqor_gc_collect" => false,
+            | "talqor_gc_collect"
+            | "talqor_sscc_oracle_bind"
+            | "talqor_sscc_oracle_snapshot" => false,
             other => !matches!(
                 classify_runtime_call(other),
                 RuntimeEffect::Pure | RuntimeEffect::ReadOnly | RuntimeEffect::AllocOnly

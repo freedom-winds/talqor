@@ -394,6 +394,8 @@ fn is_weak_runtime_op(name: &str) -> bool {
 
 fn is_gc_or_rt_inspect_op(name: &str) -> bool {
     name == "talqor_gc_collect"
+        || name == "talqor_sscc_oracle_bind"
+        || name == "talqor_sscc_oracle_snapshot"
         || name.starts_with("talqor_gc_")
         || name.starts_with("talqor_runtime_counters_")
         || name.starts_with("talqor_rt_")
