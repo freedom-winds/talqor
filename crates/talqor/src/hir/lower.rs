@@ -252,6 +252,8 @@ impl HirLowering {
         // Prepend imported module init code (runs before current module's top-level)
         main_body.extend(self.imported_init.drain(..));
 
+        Self::collect_mutably_captured_in_decls(&program.decls, &mut self.mutably_captured_spans);
+
         for decl in &program.decls {
             match decl {
                 ast::TopLevelDecl::Function(f) => {
@@ -370,11 +372,37 @@ impl HirLowering {
                     ty,
                     is_const,
                     is_weak,
+                    is_mutably_captured: false,
                     closure_param_tys,
                     closure_ret_ty,
                 },
             );
         }
+    }
+
+    pub(super) fn mark_var_mutably_captured(&mut self, name: &str, span: Span) {
+        if self.mutably_captured_spans.contains(&span) {
+            if let Some(info) = self.scopes.last_mut().and_then(|s| s.get_mut(name)) {
+                info.is_mutably_captured = true;
+            }
+        }
+    }
+
+    pub(super) fn is_var_mutably_captured(&self, name: &str) -> bool {
+        if self.is_innermost_local(name) {
+            let floor = self.closure_scope_floor.min(self.scopes.len());
+            for scope in self.scopes[floor..].iter().rev() {
+                if let Some(info) = scope.get(name) {
+                    return info.is_mutably_captured;
+                }
+            }
+            return false;
+        }
+        if self.find_capture(name).is_some() {
+            return self.current_closure_mutated_captures.contains(name);
+        }
+        self.lookup_declared_var(name)
+            .is_some_and(|info| info.is_mutably_captured)
     }
 
     fn intersect_var_closure_sig(
@@ -2633,6 +2661,18 @@ impl HirLowering {
         is_static: bool,
     ) -> HirFunction {
         let saved_narrowed = std::mem::take(&mut self.narrowed_non_null);
+        let mut method_mutably_captured_spans = HashSet::new();
+        Self::collect_mutably_captured_in_fn_body(
+            &m.params,
+            &m.body,
+            &mut method_mutably_captured_spans,
+        );
+        let saved_mutably_captured = std::mem::replace(
+            &mut self.mutably_captured_spans,
+            method_mutably_captured_spans,
+        );
+        let saved_closure_mutated =
+            std::mem::take(&mut self.current_closure_mutated_captures);
         self.in_function_depth += 1;
         self.push_scope();
 
@@ -2648,6 +2688,7 @@ impl HirLowering {
         for p in &m.params {
             let ty = self.resolve_type(&p.type_ann);
             self.define_var(&p.name.node, ty.clone());
+            self.mark_var_mutably_captured(&p.name.node, p.name.span);
             params.push(HirParam {
                 name: p.name.node.clone(),
                 ty,
@@ -2716,6 +2757,8 @@ impl HirLowering {
 
         self.pop_scope();
         self.in_function_depth -= 1;
+        self.current_closure_mutated_captures = saved_closure_mutated;
+        self.mutably_captured_spans = saved_mutably_captured;
         self.narrowed_non_null = saved_narrowed;
 
         HirFunction {
@@ -2732,6 +2775,18 @@ impl HirLowering {
 
     fn lower_function(&mut self, f: &ast::FunctionDecl) -> HirFunction {
         let saved_narrowed = std::mem::take(&mut self.narrowed_non_null);
+        let mut fn_mutably_captured_spans = HashSet::new();
+        Self::collect_mutably_captured_in_fn_body(
+            &f.params,
+            &f.body,
+            &mut fn_mutably_captured_spans,
+        );
+        let saved_mutably_captured = std::mem::replace(
+            &mut self.mutably_captured_spans,
+            fn_mutably_captured_spans,
+        );
+        let saved_closure_mutated =
+            std::mem::take(&mut self.current_closure_mutated_captures);
         let prev_class = self.current_class.take();
         let prev_in_init = self.in_init_of_class.take();
         self.in_function_depth += 1;
@@ -2741,6 +2796,7 @@ impl HirLowering {
         for p in &f.params {
             let ty = self.resolve_type(&p.type_ann);
             self.define_var(&p.name.node, ty.clone());
+            self.mark_var_mutably_captured(&p.name.node, p.name.span);
             params.push(HirParam {
                 name: p.name.node.clone(),
                 ty,
@@ -2781,6 +2837,8 @@ impl HirLowering {
         self.in_function_depth -= 1;
         self.in_init_of_class = prev_in_init;
         self.current_class = prev_class;
+        self.current_closure_mutated_captures = saved_closure_mutated;
+        self.mutably_captured_spans = saved_mutably_captured;
         self.narrowed_non_null = saved_narrowed;
 
         HirFunction {
@@ -2797,6 +2855,18 @@ impl HirLowering {
 
     fn lower_iterator(&mut self, it: &ast::IteratorDecl) -> HirFunction {
         let saved_narrowed = std::mem::take(&mut self.narrowed_non_null);
+        let mut iter_mutably_captured_spans = HashSet::new();
+        Self::collect_mutably_captured_in_fn_body(
+            &it.params,
+            &it.body,
+            &mut iter_mutably_captured_spans,
+        );
+        let saved_mutably_captured = std::mem::replace(
+            &mut self.mutably_captured_spans,
+            iter_mutably_captured_spans,
+        );
+        let saved_closure_mutated =
+            std::mem::take(&mut self.current_closure_mutated_captures);
         let prev_class = self.current_class.take();
         let prev_in_init = self.in_init_of_class.take();
         let prev_return_ty = self.current_return_ty.replace(TyKind::Void);
@@ -2807,6 +2877,7 @@ impl HirLowering {
         for p in &it.params {
             let ty = self.resolve_type(&p.type_ann);
             self.define_var(&p.name.node, ty.clone());
+            self.mark_var_mutably_captured(&p.name.node, p.name.span);
             params.push(HirParam {
                 name: p.name.node.clone(),
                 ty,
@@ -2832,6 +2903,8 @@ impl HirLowering {
         self.current_return_ty = prev_return_ty;
         self.in_init_of_class = prev_in_init;
         self.current_class = prev_class;
+        self.current_closure_mutated_captures = saved_closure_mutated;
+        self.mutably_captured_spans = saved_mutably_captured;
         self.narrowed_non_null = saved_narrowed;
 
         let mut body = Vec::new();
@@ -3115,6 +3188,7 @@ impl HirLowering {
             closure_param_tys,
             closure_ret_ty,
         );
+        self.mark_var_mutably_captured(&v.name.node, v.name.span);
 
         if is_weak {
             HirStmt::LetWeak {
@@ -3867,7 +3941,10 @@ impl HirLowering {
                     guard
                 }
                 ast::BinaryOp::And => {
-                    let l = self.extract_null_guard(left);
+                    let mut l = self.extract_null_guard(left);
+                    if Self::expr_may_invoke_closure(right) {
+                        self.strip_mutably_captured(&mut l.when_true_non_null);
+                    }
                     let r = self.extract_null_guard(right);
                     let mut when_true = l.when_true_non_null;
                     when_true.extend(r.when_true_non_null);
@@ -3877,7 +3954,10 @@ impl HirLowering {
                     }
                 }
                 ast::BinaryOp::Or => {
-                    let l = self.extract_null_guard(left);
+                    let mut l = self.extract_null_guard(left);
+                    if Self::expr_may_invoke_closure(right) {
+                        self.strip_mutably_captured(&mut l.when_false_non_null);
+                    }
                     let r = self.extract_null_guard(right);
                     let mut when_false = l.when_false_non_null;
                     when_false.extend(r.when_false_non_null);
@@ -4010,11 +4090,152 @@ impl HirLowering {
         }
     }
 
+    fn strip_mutably_captured(&self, set: &mut HashSet<String>) {
+        if set.is_empty()
+            || (self.mutably_captured_spans.is_empty()
+                && self.current_closure_mutated_captures.is_empty())
+        {
+            return;
+        }
+        set.retain(|name| !self.is_var_mutably_captured(name));
+    }
+
+    pub(super) fn invalidate_narrowed_for_call(&mut self) {
+        if self.narrowed_non_null.is_empty()
+            || (self.mutably_captured_spans.is_empty()
+                && self.current_closure_mutated_captures.is_empty())
+        {
+            return;
+        }
+        let to_remove: Vec<String> = self
+            .narrowed_non_null
+            .iter()
+            .filter(|name| self.is_var_mutably_captured(name))
+            .cloned()
+            .collect();
+        for name in to_remove {
+            self.narrowed_non_null.remove(&name);
+        }
+    }
+
+    fn block_may_invoke_closure(block: &ast::Block) -> bool {
+        block.stmts.iter().any(Self::stmt_may_invoke_closure)
+    }
+
+    fn stmt_may_invoke_closure(stmt: &ast::Stmt) -> bool {
+        match stmt {
+            ast::Stmt::VarDecl(v) => v
+                .init
+                .as_ref()
+                .is_some_and(Self::expr_may_invoke_closure),
+            ast::Stmt::Assign(a) => {
+                Self::expr_may_invoke_closure(&a.target) || Self::expr_may_invoke_closure(&a.value)
+            }
+            ast::Stmt::Expr(e) => Self::expr_may_invoke_closure(&e.expr),
+            ast::Stmt::If(i) => {
+                Self::expr_may_invoke_closure(&i.condition)
+                    || Self::block_may_invoke_closure(&i.body)
+                    || i.elif_clauses.iter().any(|elif| {
+                        Self::expr_may_invoke_closure(&elif.condition)
+                            || Self::block_may_invoke_closure(&elif.body)
+                    })
+                    || i.else_body
+                        .as_ref()
+                        .is_some_and(Self::block_may_invoke_closure)
+            }
+            ast::Stmt::While(w) => {
+                Self::expr_may_invoke_closure(&w.condition)
+                    || Self::block_may_invoke_closure(&w.body)
+            }
+            ast::Stmt::For(f) => {
+                Self::expr_may_invoke_closure(&f.iterable)
+                    || Self::block_may_invoke_closure(&f.body)
+            }
+            ast::Stmt::Return(r) => r
+                .value
+                .as_ref()
+                .is_some_and(Self::expr_may_invoke_closure),
+            ast::Stmt::Try(t) => {
+                Self::block_may_invoke_closure(&t.body)
+                    || t.except_clauses
+                        .iter()
+                        .any(|c| Self::block_may_invoke_closure(&c.body))
+                    || t.finally
+                        .as_ref()
+                        .is_some_and(Self::block_may_invoke_closure)
+            }
+            ast::Stmt::Raise(r) => Self::expr_may_invoke_closure(&r.expr),
+            ast::Stmt::Giveup(g) => Self::expr_may_invoke_closure(&g.expr),
+            ast::Stmt::Yield(y) => Self::expr_may_invoke_closure(&y.expr),
+            ast::Stmt::Block(b) => Self::block_may_invoke_closure(b),
+            ast::Stmt::Break(_) | ast::Stmt::Continue(_) => false,
+        }
+    }
+
+    fn expr_may_invoke_closure(expr: &ast::Expr) -> bool {
+        match &expr.node {
+            ast::ExprKind::Call { .. }
+            | ast::ExprKind::New { .. }
+            | ast::ExprKind::Await(_) => true,
+            // Creating a closure does not execute its body.
+            ast::ExprKind::AnonFunction { .. } | ast::ExprKind::ArrowFunction { .. } => false,
+            ast::ExprKind::BinaryOp { left, right, .. } => {
+                Self::expr_may_invoke_closure(left) || Self::expr_may_invoke_closure(right)
+            }
+            ast::ExprKind::UnaryOp { operand, .. }
+            | ast::ExprKind::Cast { expr: operand, .. }
+            | ast::ExprKind::Grouped(operand)
+            | ast::ExprKind::MemberAccess {
+                object: operand, ..
+            } => Self::expr_may_invoke_closure(operand),
+            ast::ExprKind::Index { object, index } => {
+                Self::expr_may_invoke_closure(object)
+                    || match index {
+                        ast::IndexKind::Single(idx) => Self::expr_may_invoke_closure(idx),
+                        ast::IndexKind::Slice { start, end, step } => {
+                            start.as_ref().is_some_and(Self::expr_may_invoke_closure)
+                                || end.as_ref().is_some_and(Self::expr_may_invoke_closure)
+                                || step.as_ref().is_some_and(Self::expr_may_invoke_closure)
+                        }
+                    }
+            }
+            ast::ExprKind::StructLiteral { fields, .. } => fields
+                .iter()
+                .any(|f| Self::expr_may_invoke_closure(&f.value)),
+            ast::ExprKind::ListLiteral(elems)
+            | ast::ExprKind::TupleLiteral(elems)
+            | ast::ExprKind::VectorLiteral(elems) => {
+                elems.iter().any(Self::expr_may_invoke_closure)
+            }
+            ast::ExprKind::ListFill { value, count } => {
+                Self::expr_may_invoke_closure(value) || Self::expr_may_invoke_closure(count)
+            }
+            ast::ExprKind::Range { start, end } => {
+                Self::expr_may_invoke_closure(start) || Self::expr_may_invoke_closure(end)
+            }
+            ast::ExprKind::DictLiteral(entries) => entries.iter().any(|e| {
+                Self::expr_may_invoke_closure(&e.key) || Self::expr_may_invoke_closure(&e.value)
+            }),
+            ast::ExprKind::IntLiteral(_)
+            | ast::ExprKind::FloatLiteral(_)
+            | ast::ExprKind::HighPrecLiteral(_)
+            | ast::ExprKind::CharLiteral(_)
+            | ast::ExprKind::StringLiteral(_)
+            | ast::ExprKind::BoolLiteral(_)
+            | ast::ExprKind::NoneLiteral
+            | ast::ExprKind::SelfExpr
+            | ast::ExprKind::Ident(_) => false,
+        }
+    }
+
     fn lower_if(&mut self, i: &ast::IfStmt) -> HirStmt {
-        let base_narrowed = self.narrowed_non_null.clone();
+        let mut base_narrowed = self.narrowed_non_null.clone();
         let guard = self.extract_null_guard(&i.condition);
         let cond = self.lower_expr(&i.condition);
         self.check_bool_condition(&cond, i.condition.span);
+        if Self::expr_may_invoke_closure(&i.condition) {
+            self.strip_mutably_captured(&mut base_narrowed);
+        }
 
         let mut surviving_branches: Vec<HashSet<String>> = Vec::new();
 
@@ -4039,7 +4260,11 @@ impl HirLowering {
             let elif_guard = self.extract_null_guard(&elif.condition);
             let elif_cond = self.lower_expr(&elif.condition);
             self.check_bool_condition(&elif_cond, elif.condition.span);
+            if Self::expr_may_invoke_closure(&elif.condition) {
+                self.strip_mutably_captured(&mut false_path_narrowed);
+            }
 
+            self.narrowed_non_null = false_path_narrowed.clone();
             self.narrowed_non_null
                 .extend(elif_guard.when_true_non_null.into_iter());
             self.push_scope();
@@ -4135,6 +4360,11 @@ impl HirLowering {
         for var in &assigned_in_loop {
             loop_base_narrowed.remove(var);
         }
+        if Self::expr_may_invoke_closure(&w.condition)
+            || Self::block_may_invoke_closure(&w.body)
+        {
+            self.strip_mutably_captured(&mut loop_base_narrowed);
+        }
 
         let tracked_before = self.tracked_loop_closure_sigs(&assigned_in_loop, None);
         let checkpoint = if !tracked_before.is_empty() {
@@ -4228,6 +4458,9 @@ impl HirLowering {
         for var in &assigned_in_loop {
             loop_base_narrowed.remove(var);
         }
+        if Self::block_may_invoke_closure(&f.body) {
+            self.strip_mutably_captured(&mut loop_base_narrowed);
+        }
 
         let tracked_before =
             self.tracked_loop_closure_sigs(&assigned_in_loop, Some(&f.var.node));
@@ -4316,10 +4549,14 @@ impl HirLowering {
 
         let mut except_var = None;
         let mut except_body = Vec::new();
-        let mut after_except_narrowed = base_narrowed.clone();
+        let mut pre_except_narrowed = base_narrowed.clone();
         for v in &assigned_in_try {
-            after_except_narrowed.remove(v);
+            pre_except_narrowed.remove(v);
         }
+        if Self::block_may_invoke_closure(&t.body) {
+            self.strip_mutably_captured(&mut pre_except_narrowed);
+        }
+        let mut after_except_narrowed = pre_except_narrowed.clone();
 
         if let Some(first_except) = t.except_clauses.first() {
             if let Some(ref name) = first_except.name {
@@ -4329,6 +4566,9 @@ impl HirLowering {
             self.push_scope();
             if let Some(ref var_name) = except_var {
                 self.define_var(var_name, TyKind::String);
+                if let Some(ref exc_name) = first_except.name {
+                    self.mark_var_mutably_captured(var_name, exc_name.span);
+                }
             }
             except_body = self.lower_block(&first_except.body);
             self.pop_scope();
@@ -4342,6 +4582,22 @@ impl HirLowering {
         self.narrowed_non_null = merged_narrowed;
 
         let finally_body = if let Some(ref fin) = t.finally {
+            let mut finally_base = self.narrowed_non_null.clone();
+            finally_base.retain(|k| pre_except_narrowed.contains(k));
+            let mut assigned_in_except = HashSet::new();
+            for clause in &t.except_clauses {
+                Self::collect_assigned_vars_in_block(&clause.body, &mut assigned_in_except);
+            }
+            for v in &assigned_in_except {
+                finally_base.remove(v);
+            }
+            if t.except_clauses
+                .iter()
+                .any(|c| Self::block_may_invoke_closure(&c.body))
+            {
+                self.strip_mutably_captured(&mut finally_base);
+            }
+            self.narrowed_non_null = finally_base;
             self.push_scope();
             let fb = self.lower_block(fin);
             self.pop_scope();
@@ -4433,7 +4689,9 @@ impl HirLowering {
                         self.narrowed_non_null
                             .extend(guard.when_true_non_null.into_iter());
                         let r = self.lower_expr(right);
-                        self.narrowed_non_null = saved;
+                        let mut next = saved;
+                        next.retain(|k| self.narrowed_non_null.contains(k));
+                        self.narrowed_non_null = next;
                         r
                     }
                     ast::BinaryOp::Or => {
@@ -4442,7 +4700,9 @@ impl HirLowering {
                         self.narrowed_non_null
                             .extend(guard.when_false_non_null.into_iter());
                         let r = self.lower_expr(right);
-                        self.narrowed_non_null = saved;
+                        let mut next = saved;
+                        next.retain(|k| self.narrowed_non_null.contains(k));
+                        self.narrowed_non_null = next;
                         r
                     }
                     _ => self.lower_equality_operand_against_none(*op, right, left),
@@ -4969,6 +5229,7 @@ impl HirLowering {
                     "v1: only scalar (int/float/bool) values may be awaited; pointer types (string, list, object, etc.) cannot cross an `await` yet (ADR 0003)".to_string(),
                 );
             }
+            self.invalidate_narrowed_for_call();
             HirExpr::Await {
                 task: Box::new(task_expr),
                 ret_ty: inner_ty,
@@ -5271,6 +5532,7 @@ impl HirLowering {
                                         ty: TyKind::Closure,
                                     }
                                 };
+                                self.invalidate_narrowed_for_call();
                                 return HirExpr::ClosureCall {
                                     closure: Box::new(closure_box),
                                     args: lowered_args,
@@ -5323,6 +5585,7 @@ impl HirLowering {
                         call_span,
                     );
                     let ret_ty = opt_ret_ty.unwrap_or(TyKind::Int64);
+                    self.invalidate_narrowed_for_call();
                     return HirExpr::ClosureCall {
                         closure: Box::new(HirExpr::CaptureGet {
                             idx: pos,
@@ -5355,6 +5618,7 @@ impl HirLowering {
                         call_span,
                     );
                     let ret_ty = opt_ret_ty.unwrap_or(TyKind::Int64);
+                    self.invalidate_narrowed_for_call();
                     return HirExpr::ClosureCall {
                         closure: Box::new(HirExpr::Var {
                             name: name.clone(),
@@ -5407,6 +5671,7 @@ impl HirLowering {
                             ty: TyKind::Closure,
                         }
                     };
+                    self.invalidate_narrowed_for_call();
                     return HirExpr::ClosureCall {
                         closure: Box::new(closure_box),
                         args: lowered_args,
@@ -5728,6 +5993,7 @@ impl HirLowering {
                         );
                     }
                     let ret_ty = self.await_inner_ty(&task);
+                    self.invalidate_narrowed_for_call();
                     return HirExpr::RunTask {
                         task: Box::new(task),
                         ret_ty,
@@ -5755,6 +6021,7 @@ impl HirLowering {
                             arg_types.push(extra.ty());
                         }
                     }
+                    self.invalidate_narrowed_for_call();
                     return HirExpr::RuntimeIntrinsic {
                         func: name.clone(),
                         args: lowered_args,
@@ -5767,6 +6034,7 @@ impl HirLowering {
                 } else {
                     sig.return_ty
                 };
+                self.invalidate_narrowed_for_call();
                 return HirExpr::Call {
                     func: name.clone(),
                     args: lowered_args,
@@ -5844,6 +6112,7 @@ impl HirLowering {
                     call_span,
                 );
                 let ret_ty = opt_ret_ty.unwrap_or(TyKind::Int64);
+                self.invalidate_narrowed_for_call();
                 HirExpr::ClosureCall {
                     closure: Box::new(callee_expr),
                     args: lowered_args,
@@ -5904,6 +6173,7 @@ impl HirLowering {
                             } else {
                                 sig.return_ty
                             };
+                            self.invalidate_narrowed_for_call();
                             return HirExpr::StaticCall {
                                 method_name: mangled,
                                 args: lowered_args,
@@ -6084,6 +6354,7 @@ impl HirLowering {
                     } else {
                         sig.return_ty
                     };
+                    self.invalidate_narrowed_for_call();
                     return HirExpr::MethodCall {
                         object: Box::new(obj),
                         method_name: mangled,
@@ -6097,6 +6368,7 @@ impl HirLowering {
         let lowered_args: Vec<HirExpr> = args.iter().map(|a| self.lower_expr(&a.value)).collect();
         if matches!(obj_ty, TyKind::Any | TyKind::Object | TyKind::PyObject) {
             let mangled = format!("unknown_{}", method);
+            self.invalidate_narrowed_for_call();
             HirExpr::MethodCall {
                 object: Box::new(obj),
                 method_name: mangled,
@@ -6308,6 +6580,9 @@ impl HirLowering {
             }
         };
 
+        if info.has_init {
+            self.invalidate_narrowed_for_call();
+        }
         HirExpr::NewObject {
             class_name: name.to_string(),
             class_id: info.class_id,

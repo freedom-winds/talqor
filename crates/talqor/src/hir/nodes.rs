@@ -2,7 +2,7 @@
 
 use super::ty::TyKind;
 use crate::ast;
-use crate::common::DiagnosticBag;
+use crate::common::{DiagnosticBag, Span};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -508,6 +508,7 @@ pub(super) struct VarInfo {
     pub ty: TyKind,
     pub is_const: bool,
     pub is_weak: bool,
+    pub is_mutably_captured: bool,
     pub(super) closure_param_tys: Option<Vec<TyKind>>,
     pub(super) closure_ret_ty: Option<TyKind>,
 }
@@ -564,6 +565,12 @@ pub struct HirLowering {
     pub(super) closure_scope_floor: usize,
     /// Scoped variables proven non-null on the current control-flow path (`if x != none`, etc.).
     pub(super) narrowed_non_null: HashSet<String>,
+    /// Exact declaration spans of local/parameter variables assigned inside any nested
+    /// anonymous function (respects shadowing so inner/outer bindings are never conflated).
+    pub(super) mutably_captured_spans: HashSet<Span>,
+    /// Subset of `current_captures` that may be mutated across call sites inside the current
+    /// closure body (directly mutated, nested-mutated, or inherited from an outer mutable binding).
+    pub(super) current_closure_mutated_captures: HashSet<String>,
     pub diagnostics: DiagnosticBag,
     pub(super) next_class_id: i64,
     pub(super) temp_counter: usize,
@@ -616,6 +623,8 @@ impl HirLowering {
             scopes: vec![HashMap::new()],
             closure_scope_floor: 0,
             narrowed_non_null: HashSet::new(),
+            mutably_captured_spans: HashSet::new(),
+            current_closure_mutated_captures: HashSet::new(),
             diagnostics: DiagnosticBag::new(),
             next_class_id: 1,
             temp_counter: 0,

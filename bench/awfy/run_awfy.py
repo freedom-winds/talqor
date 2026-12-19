@@ -2,22 +2,27 @@
 """One-command official Are We Fast Yet? (AWFY) automated benchmark runner.
 
 Compiles and executes the AWFY suite across:
-  1. GCC 16.2 `-O2` (`-O2 -std=c++17`)
-  2. Clang 18.1.8 `-O2` (`-O2 -std=c++17`, under VS 2022 `vcvars64.bat`)
-  3. Talqor LLVM `-O2` (`+ --thinlto` when `talqor_rt_thinlto.lib` is available, or `--no-lto`)
-  4. Talqor Cranelift `-O2`
-  5. CPython 3.10.6
+  1. GCC 16.2 `-O2` (`-O2 -std=c++17`) [upstream `bench/awfy/cpp/`]
+  2. Clang 18.1.8 `-O2` (`-O2 -std=c++17`) [upstream `bench/awfy/cpp/`]
+  3. Clang 18.1.8 `-O2 -flto` (`-O2 -flto -fuse-ld=lld -std=c++17`) [upstream `bench/awfy/cpp/`]
+  4. Strong C++ Clang `-O2` & `-O2 -flto` [idiomatic `bench/awfy/cpp_strong/`]
+  5. Talqor LLVM `-O2` (`+ --thinlto` when `talqor_rt_thinlto.lib` is available, or `--no-lto`)
+  6. Talqor Cranelift `-O2`
+  7. CPython 3.10.6
+
+Supports independent dual-core P-core (HT sibling idle verified) vs E-core
+(non-HT) pinning, cyclic/alternating benchmark interleaving, and cold compile
+wall-time + Windows Job Object peak compiler RSS reporting.
 
 Produces:
   - Machine-readable JSON report (`results/latest.json`)
-  - Dual-tokenizer JSON report (`results/tokens_latest.json`)
+  - Dual-tokenizer JSON report (`results/tokens_latest.json`, official `cpp/` only)
   - Publication-ready Markdown summary (`results/latest.md`)
   - 3-panel Pareto frontier PNG chart (`results/pareto_latest.png`)
 """
 from __future__ import annotations
 
 import argparse
-import ctypes
 import json
 import math
 import os
@@ -29,17 +34,20 @@ import statistics
 import subprocess
 import sys
 import time
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 from suite import AWFY_DIR, BenchmarkSpec, select_suite, source_path
 from tokens import compute_token_report, geomean, render_markdown_table
+import win_proc
 
 
 REPO_ROOT = AWFY_DIR.parent.parent
 BUILD_DIR = AWFY_DIR / "build"
 RESULTS_DIR = AWFY_DIR / "results"
+CPP_STRONG_DIR = AWFY_DIR / "cpp_strong"
 
 DEFAULT_GCC_BIN = REPO_ROOT / "target" / "tools" / "w64devkit" / "w64devkit" / "bin" / "g++.exe"
 DEFAULT_CLANG_BIN = Path(r"G:\Programs\LLVM\bin\clang++.exe")
@@ -58,6 +66,19 @@ FALLBACK_FROZEN_TALQOR_BIN = Path(
 LANE_ORDER = (
     "gcc_o2",
     "clang_o2",
+    "clang_o2_lto",
+    "clang_strong_o2",
+    "clang_strong_o2_lto",
+    "talqor_llvm_o2",
+    "talqor_cranelift_o2",
+    "cpython",
+)
+
+DEFAULT_LANES = (
+    "gcc_o2",
+    "clang_o2",
+    "clang_o2_lto",
+    "clang_strong_o2_lto",
     "talqor_llvm_o2",
     "talqor_cranelift_o2",
     "cpython",
@@ -65,6 +86,27 @@ LANE_ORDER = (
 
 SAMPLE_RE = re.compile(r"^SAMPLE_US=\s*([0-9eE+\-.]+)\s*$")
 RESULT_RE = re.compile(r"^RESULT\s+(.*)$")
+
+
+@dataclass(frozen=True)
+class BuildArtifact:
+    exe: Path
+    build_sec: float
+    binary_bytes: int
+    build_peak_rss_bytes: Optional[int]
+    build_peak_process_mem_bytes: Optional[int]
+    build_peak_job_mem_bytes: Optional[int]
+    job_object_ok: bool
+
+    def to_metrics_dict(self) -> Dict[str, object]:
+        return {
+            "cold_build_sec": round(self.build_sec, 4),
+            "binary_bytes": self.binary_bytes,
+            "build_peak_rss_bytes": self.build_peak_rss_bytes,
+            "build_peak_process_mem_bytes": self.build_peak_process_mem_bytes,
+            "build_peak_job_mem_bytes": self.build_peak_job_mem_bytes,
+            "job_object_ok": self.job_object_ok,
+        }
 
 
 def parse_args() -> argparse.Namespace:
@@ -84,8 +126,11 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--lanes",
-        default=",".join(LANE_ORDER),
-        help=f"Comma-separated lanes to run (default: {','.join(LANE_ORDER)}).",
+        default=",".join(DEFAULT_LANES),
+        help=(
+            f"Comma-separated lanes to run (available: {','.join(LANE_ORDER)}; "
+            f"default: {','.join(DEFAULT_LANES)})."
+        ),
     )
     parser.add_argument(
         "--samples",
@@ -104,6 +149,12 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=1,
         help="In-process warmup batches before timed samples (default: 1).",
+    )
+    parser.add_argument(
+        "--rounds",
+        type=int,
+        default=1,
+        help="Interleaved rounds per benchmark (alternating lane order; default: 1).",
     )
     parser.add_argument(
         "--batch-scale",
@@ -148,6 +199,11 @@ def parse_args() -> argparse.Namespace:
         help="Disable --thinlto when building Talqor LLVM -O2.",
     )
     parser.add_argument(
+        "--warm-build",
+        action="store_true",
+        help="Skip cleaning prior build artifacts before compiling (default: cold clean compile).",
+    )
+    parser.add_argument(
         "--talqor-extra-flags",
         default="",
         help=(
@@ -156,13 +212,44 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--core-profile",
+        choices=("auto", "p_core", "e_core", "both", "none"),
+        default="auto",
+        help=(
+            "Core pinning profile on hybrid CPUs (default: 'auto', honoring explicit "
+            "--cpu-affinity if set, else picking an idle P-core; 'both' runs P-core "
+            "and E-core independently and reports separate tables)."
+        ),
+    )
+    parser.add_argument(
+        "--p-core",
+        default="auto",
+        help="Logical P-core index (0..11) or 'auto' (picks idle physical P-core pair).",
+    )
+    parser.add_argument(
+        "--e-core",
+        default="18",
+        help="Logical E-core index (12..19) or 'auto' (default: 18).",
+    )
+    parser.add_argument(
+        "--max-sibling-util",
+        type=float,
+        default=5.0,
+        help="Threshold (%%) below which a P-core HT sibling is considered idle (default: 5.0).",
+    )
+    parser.add_argument(
         "--cpu-affinity",
         default="auto" if sys.platform == "win32" else "none",
         help=(
-            "CPU affinity for timed benchmark runs: 'auto' (dynamically probes all "
-            "available logical CPUs and picks the fastest idle core on Windows), "
-            "integer CPU index (e.g. '15'), hex mask (e.g. '0x8000'), or 'none' to disable."
+            "Legacy single-core CPU affinity override: 'auto' (delegates to --core-profile), "
+            "integer CPU index (e.g. '18'), hex mask (e.g. '0x40000'), or 'none'."
         ),
+    )
+    parser.add_argument(
+        "--cooldown-sec",
+        type=float,
+        default=1.5,
+        help="Cooldown pause between P-core and E-core passes when --core-profile=both (default: 1.5).",
     )
     parser.add_argument(
         "--skip-plot",
@@ -172,7 +259,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--title-tag",
         default="",
-        help="Optional short Talqor label for chart title (e.g. 'Talqor v1.7').",
+        help="Optional short Talqor label for chart title (e.g. 'Talqor v1.8').",
     )
     parser.add_argument(
         "--json-out",
@@ -197,7 +284,9 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def resolve_binary(explicit: str, default_path: Path, which_name: str, fallbacks: Sequence[Path] = ()) -> Path:
+def resolve_binary(
+    explicit: str, default_path: Path, which_name: str, fallbacks: Sequence[Path] = ()
+) -> Path:
     if explicit:
         p = Path(explicit)
         if p.is_file():
@@ -302,77 +391,6 @@ def query_version(cmd: Sequence[str], env: Optional[Mapping[str, str]] = None) -
     return "unknown"
 
 
-def _windows_kernel32():
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    k32.GetCurrentProcess.restype = ctypes.c_void_p
-    k32.GetProcessAffinityMask.argtypes = [
-        ctypes.c_void_p,
-        ctypes.POINTER(ctypes.c_size_t),
-        ctypes.POINTER(ctypes.c_size_t),
-    ]
-    k32.GetProcessAffinityMask.restype = ctypes.c_int
-    k32.SetProcessAffinityMask.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
-    k32.SetProcessAffinityMask.restype = ctypes.c_int
-    return k32
-
-
-def _get_windows_affinity_masks() -> Optional[Tuple[int, int]]:
-    if sys.platform != "win32":
-        return None
-    try:
-        k32 = _windows_kernel32()
-        proc_mask = ctypes.c_size_t()
-        sys_mask = ctypes.c_size_t()
-        ok = k32.GetProcessAffinityMask(
-            k32.GetCurrentProcess(), ctypes.byref(proc_mask), ctypes.byref(sys_mask)
-        )
-        if ok and proc_mask.value:
-            return int(proc_mask.value), int(sys_mask.value)
-    except Exception:
-        return None
-    return None
-
-
-def _probe_fastest_windows_cpu(proc_mask: int) -> Tuple[int, int]:
-    """Probe every set logical CPU in `proc_mask` with a short arithmetic loop and
-    return `(1 << best_cpu, best_cpu)` for the fastest idle core."""
-    k32 = _windows_kernel32()
-    handle = k32.GetCurrentProcess()
-
-    def _burn(iters: int) -> int:
-        x = 123456789
-        for _ in range(iters):
-            x = (x * 1664525 + 1013904223) & 0x7FFFFFFF
-        return x
-
-    best_ns: Optional[float] = None
-    best_cpu: Optional[int] = None
-    try:
-        for cpu in range(proc_mask.bit_length()):
-            bit = 1 << cpu
-            if (proc_mask & bit) == 0:
-                continue
-            if not k32.SetProcessAffinityMask(handle, bit):
-                continue
-            _burn(4000)  # migrate & settle on target CPU
-            trials: List[int] = []
-            for _ in range(3):
-                t0 = time.perf_counter_ns()
-                _burn(20000)
-                trials.append(time.perf_counter_ns() - t0)
-            med_ns = float(statistics.median(trials))
-            if best_ns is None or med_ns < best_ns:
-                best_ns = med_ns
-                best_cpu = cpu
-    finally:
-        k32.SetProcessAffinityMask(handle, proc_mask)
-
-    if best_cpu is None:
-        lsb = proc_mask & -proc_mask
-        return lsb, lsb.bit_length() - 1
-    return 1 << best_cpu, best_cpu
-
-
 def resolve_cpu_affinity_mask(spec: str) -> Tuple[Optional[int], Optional[int]]:
     """Resolve `--cpu-affinity` into `(bitmask, single_cpu_index_or_none)`."""
     raw = spec.strip().lower()
@@ -381,13 +399,14 @@ def resolve_cpu_affinity_mask(spec: str) -> Tuple[Optional[int], Optional[int]]:
     if sys.platform != "win32":
         return None, None
 
-    masks = _get_windows_affinity_masks()
+    masks = win_proc.get_process_affinity_masks()
     if masks is None:
         return None, None
     proc_mask, _ = masks
 
     if raw == "auto":
-        return _probe_fastest_windows_cpu(proc_mask)
+        sel = win_proc.select_core_for_profile("p_core")
+        return sel.mask, sel.cpu_index
 
     if raw.startswith("0x"):
         req_mask = int(raw, 16)
@@ -412,6 +431,77 @@ def resolve_cpu_affinity_mask(spec: str) -> Tuple[Optional[int], Optional[int]]:
     return bit, cpu_idx
 
 
+def resolve_profile_selections(
+    core_profile: str,
+    cpu_affinity_spec: str,
+    p_core_spec: str,
+    e_core_spec: str,
+    max_sibling_util_pct: float,
+) -> List[win_proc.CpuSelection]:
+    """Resolve requested core profile(s) into verified `CpuSelection` entries."""
+    if sys.platform != "win32" or core_profile == "none":
+        return [win_proc.select_core_for_profile("none", max_sibling_util_pct=max_sibling_util_pct)]
+
+    # Explicit legacy --cpu-affinity overrides --core-profile=auto
+    aff_raw = cpu_affinity_spec.strip().lower()
+    if core_profile == "auto" and aff_raw not in ("", "auto"):
+        if aff_raw in ("none", "off", "false", "0x0"):
+            return [win_proc.select_core_for_profile("none", max_sibling_util_pct=max_sibling_util_pct)]
+        mask, cpu_idx = resolve_cpu_affinity_mask(cpu_affinity_spec)
+        if cpu_idx is not None:
+            return [
+                win_proc.select_core_for_profile(
+                    "explicit",
+                    explicit_cpu=cpu_idx,
+                    max_sibling_util_pct=max_sibling_util_pct,
+                )
+            ]
+        return [
+            win_proc.CpuSelection(
+                profile="explicit",
+                cpu_index=None,
+                mask=mask,
+                mask_hex=hex(mask) if mask is not None else None,
+                efficiency_class=None,
+                sibling_cpus=(),
+                cpu_util_pct=None,
+                sibling_util_pct=None,
+                sibling_idle_ok=None,
+                max_sibling_util_threshold_pct=max_sibling_util_pct,
+            )
+        ]
+
+    profiles: List[str]
+    if core_profile == "both":
+        profiles = ["p_core", "e_core"]
+    elif core_profile == "auto":
+        profiles = ["p_core"]
+    else:
+        profiles = [core_profile]
+
+    selections: List[win_proc.CpuSelection] = []
+    for prof in profiles:
+        if prof == "p_core":
+            explicit_p = None if p_core_spec.strip().lower() == "auto" else int(p_core_spec)
+            selections.append(
+                win_proc.select_core_for_profile(
+                    "p_core",
+                    explicit_cpu=explicit_p,
+                    max_sibling_util_pct=max_sibling_util_pct,
+                )
+            )
+        elif prof == "e_core":
+            explicit_e = None if e_core_spec.strip().lower() == "auto" else int(e_core_spec)
+            selections.append(
+                win_proc.select_core_for_profile(
+                    "e_core",
+                    explicit_cpu=explicit_e,
+                    max_sibling_util_pct=max_sibling_util_pct,
+                )
+            )
+    return selections
+
+
 def run_checked(
     cmd: Sequence[str],
     *,
@@ -421,55 +511,17 @@ def run_checked(
     label: str,
     cpu_affinity_mask: Optional[int] = None,
 ) -> Tuple[str, str, float]:
-    t0 = time.perf_counter()
-    if cpu_affinity_mask is not None and sys.platform == "win32":
-        k32 = _windows_kernel32()
-        handle = k32.GetCurrentProcess()
-        orig_masks = _get_windows_affinity_masks()
-        pinned = bool(k32.SetProcessAffinityMask(handle, cpu_affinity_mask))
-        try:
-            proc_obj = subprocess.Popen(
-                list(cmd),
-                cwd=str(cwd),
-                env=dict(env) if env is not None else None,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            )
-        finally:
-            if pinned and orig_masks is not None:
-                k32.SetProcessAffinityMask(handle, orig_masks[0])
-        try:
-            stdout, stderr = proc_obj.communicate(timeout=timeout_sec)
-        except subprocess.TimeoutExpired:
-            proc_obj.kill()
-            proc_obj.communicate()
-            raise
-        returncode = proc_obj.returncode
-    else:
-        proc = subprocess.run(
-            list(cmd),
-            cwd=str(cwd),
-            env=dict(env) if env is not None else None,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_sec,
-        )
-        stdout, stderr, returncode = proc.stdout, proc.stderr, proc.returncode
-
-    elapsed = time.perf_counter() - t0
-    if returncode != 0:
-        raise RuntimeError(
-            f"{label} failed with exit code {returncode}:\n"
-            f"  cmd: {' '.join(cmd)}\n"
-            f"  stdout:\n{stdout}\n"
-            f"  stderr:\n{stderr}"
-        )
-    return stdout, stderr, elapsed
+    """Backward-compatible wrapper returning `(stdout, stderr, elapsed_sec)`."""
+    res = win_proc.run_process(
+        cmd,
+        cwd=cwd,
+        env=env,
+        timeout_sec=timeout_sec,
+        label=label,
+        cpu_affinity_mask=cpu_affinity_mask,
+        measure_job_rss=False,
+    )
+    return res.stdout, res.stderr, res.elapsed_sec
 
 
 def parse_benchmark_output(stdout: str, expected_samples: int, label: str) -> List[float]:
@@ -500,11 +552,18 @@ def parse_benchmark_output(stdout: str, expected_samples: int, label: str) -> Li
     return samples
 
 
-def summarize_samples(samples_us: Sequence[float], build_sec: float = 0.0) -> Dict[str, object]:
+def summarize_samples(
+    samples_us: Sequence[float],
+    build_artifact: Optional[BuildArtifact] = None,
+    *,
+    build_sec: float = 0.0,
+    affinity_verified: Optional[bool] = None,
+    verified_affinity_mask_hex: Optional[str] = None,
+) -> Dict[str, object]:
     med = float(statistics.median(samples_us))
     mean = float(statistics.fmean(samples_us))
     stdev = float(statistics.stdev(samples_us)) if len(samples_us) >= 2 else 0.0
-    return {
+    out: Dict[str, object] = {
         "samples_us": [round(x, 4) for x in samples_us],
         "median_us": round(med, 4),
         "min_us": round(min(samples_us), 4),
@@ -512,9 +571,145 @@ def summarize_samples(samples_us: Sequence[float], build_sec: float = 0.0) -> Di
         "mean_us": round(mean, 4),
         "stdev_us": round(stdev, 4),
         "cv": round(stdev / med, 4) if med > 0 else 0.0,
-        "build_sec": round(build_sec, 4),
+        "build_sec": round(build_artifact.build_sec if build_artifact else build_sec, 4),
         "verified": True,
     }
+    if build_artifact is not None:
+        out["binary_bytes"] = build_artifact.binary_bytes
+        out["build_peak_rss_bytes"] = build_artifact.build_peak_rss_bytes
+        out["build_peak_process_mem_bytes"] = build_artifact.build_peak_process_mem_bytes
+        out["build_peak_job_mem_bytes"] = build_artifact.build_peak_job_mem_bytes
+    if affinity_verified is not None:
+        out["affinity_verified"] = affinity_verified
+    if verified_affinity_mask_hex is not None:
+        out["verified_affinity_mask_hex"] = verified_affinity_mask_hex
+    return out
+
+
+def _clean_stem_artifacts(stem: Path) -> None:
+    for ext in ("", ".exe", ".obj", ".o", ".pdb", ".ilk", ".lib", ".exp", ".bc", ".ll"):
+        cand = Path(f"{stem}{ext}")
+        if cand.is_file():
+            try:
+                cand.unlink()
+            except OSError:
+                pass
+
+
+def build_lane_binary(
+    *,
+    lane: str,
+    spec: BenchmarkSpec,
+    out_dir: Path,
+    cold_build: bool,
+    gcc_bin: Optional[Path] = None,
+    gcc_env: Optional[Mapping[str, str]] = None,
+    clang_bin: Optional[Path] = None,
+    msvc_llvm_env: Optional[Mapping[str, str]] = None,
+    talqor_bin: Optional[Path] = None,
+    thinlto_active: bool = False,
+    talqor_extra_flags: Sequence[str] = (),
+    timeout_sec: float = 240.0,
+    tag_suffix: str = "",
+) -> Tuple[BuildArtifact, bool]:
+    """Build one `(benchmark, lane)` native executable and measure cold compile + Job RSS.
+
+    Returns `(BuildArtifact, effective_thinlto_active)`.
+    """
+    exe_suffix = ".exe" if platform.system() == "Windows" else ""
+    cpp_dir = AWFY_DIR / "cpp"
+    tq_dir = AWFY_DIR / "talqor"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    name_tag = f"{spec.slug}_{lane}{tag_suffix}"
+    stem = out_dir / name_tag
+    exe = Path(f"{stem}{exe_suffix}")
+    if cold_build:
+        _clean_stem_artifacts(stem)
+
+    eff_lto = thinlto_active
+    if lane == "gcc_o2":
+        assert gcc_bin is not None
+        src = source_path("cpp", spec.slug)
+        cmd = [str(gcc_bin), "-O2", "-std=c++17", f"-I{cpp_dir}", str(src), "-o", str(exe)]
+        res = win_proc.run_process(
+            cmd, cwd=cpp_dir, env=gcc_env, timeout_sec=timeout_sec,
+            label=f"GCC build {spec.name}", measure_job_rss=True,
+        )
+    elif lane in ("clang_o2", "clang_o2_lto"):
+        assert clang_bin is not None
+        src = source_path("cpp", spec.slug)
+        flags = ["-O2", "-std=c++17"]
+        if lane == "clang_o2_lto":
+            flags.extend(["-flto", "-fuse-ld=lld"])
+        cmd = [str(clang_bin), *flags, f"-I{cpp_dir}", str(src), "-o", str(exe)]
+        res = win_proc.run_process(
+            cmd, cwd=cpp_dir, env=msvc_llvm_env, timeout_sec=timeout_sec,
+            label=f"{lane} build {spec.name}", measure_job_rss=True,
+        )
+    elif lane in ("clang_strong_o2", "clang_strong_o2_lto"):
+        assert clang_bin is not None
+        src = CPP_STRONG_DIR / f"{spec.slug}.cpp"
+        flags = ["-O2", "-std=c++17"]
+        if lane == "clang_strong_o2_lto":
+            flags.extend(["-flto", "-fuse-ld=lld"])
+        cmd = [str(clang_bin), *flags, f"-I{CPP_STRONG_DIR}", str(src), "-o", str(exe)]
+        res = win_proc.run_process(
+            cmd, cwd=CPP_STRONG_DIR, env=msvc_llvm_env, timeout_sec=timeout_sec,
+            label=f"{lane} build {spec.name}", measure_job_rss=True,
+        )
+    elif lane == "talqor_llvm_o2":
+        assert talqor_bin is not None
+        src = source_path("talqor", spec.slug)
+        cmd = [str(talqor_bin), "build", str(src), "-O2", "--backend=llvm", "--llvm-opt=O2"]
+        if eff_lto:
+            cmd.append("--thinlto")
+        cmd.extend(talqor_extra_flags)
+        cmd.extend(["-o", str(stem)])
+        try:
+            res = win_proc.run_process(
+                cmd, cwd=tq_dir, env=msvc_llvm_env, timeout_sec=timeout_sec,
+                label=f"Talqor LLVM build {spec.name}", measure_job_rss=True,
+            )
+        except RuntimeError as err:
+            if eff_lto and "ThinLTO runtime" in str(err):
+                print(
+                    "  [warn] ThinLTO manifest mismatch on rebuilt compiler; falling back to non-LTO LLVM -O2."
+                )
+                eff_lto = False
+                fallback_cmd = [c for c in cmd if c != "--thinlto"]
+                res = win_proc.run_process(
+                    fallback_cmd, cwd=tq_dir, env=msvc_llvm_env, timeout_sec=timeout_sec,
+                    label=f"Talqor LLVM (non-LTO) build {spec.name}", measure_job_rss=True,
+                )
+            else:
+                raise
+    elif lane == "talqor_cranelift_o2":
+        assert talqor_bin is not None
+        src = source_path("talqor", spec.slug)
+        cmd = [
+            str(talqor_bin), "build", str(src), "-O2", "--backend=cranelift",
+            *talqor_extra_flags, "-o", str(stem),
+        ]
+        res = win_proc.run_process(
+            cmd, cwd=tq_dir, env=msvc_llvm_env, timeout_sec=timeout_sec,
+            label=f"Talqor Cranelift build {spec.name}", measure_job_rss=True,
+        )
+    else:
+        raise ValueError(f"Unsupported native build lane: {lane}")
+
+    binary_bytes = exe.stat().st_size if exe.is_file() else 0
+    return (
+        BuildArtifact(
+            exe=exe,
+            build_sec=res.elapsed_sec,
+            binary_bytes=binary_bytes,
+            build_peak_rss_bytes=res.peak_rss_bytes,
+            build_peak_process_mem_bytes=res.peak_process_mem_bytes,
+            build_peak_job_mem_bytes=res.peak_job_mem_bytes,
+            job_object_ok=res.job_object_ok,
+        ),
+        eff_lto,
+    )
 
 
 def format_us(val: Optional[float]) -> str:
@@ -525,24 +720,369 @@ def format_us(val: Optional[float]) -> str:
     return f"{val:,.1f}"
 
 
+def _format_mb(b: Optional[int]) -> str:
+    if b is None:
+        return "n/a"
+    return f"{b / (1024.0 * 1024.0):.1f}"
+
+
+def _ratio_or_dash(num: Optional[float], den: Optional[float]) -> str:
+    if num is None or den is None or math.isnan(num) or math.isnan(den) or den <= 0:
+        return "—"
+    return f"{num / den:.2f}x"
+
+
+def _compute_profile_geomeans(
+    benchmark_rows: Sequence[Mapping[str, object]],
+    lane_keys: Sequence[str],
+) -> Dict[str, Dict[str, float]]:
+    gm_clang: Dict[str, float] = {}
+    gm_clang_lto: Dict[str, float] = {}
+    gm_strong_lto: Dict[str, float] = {}
+    gm_py: Dict[str, float] = {}
+    for lk in lane_keys:
+        rc = [r["ratio_vs_clang"][lk] for r in benchmark_rows if lk in r.get("ratio_vs_clang", {})]
+        rl = [r["ratio_vs_clang_lto"][lk] for r in benchmark_rows if lk in r.get("ratio_vs_clang_lto", {})]
+        rs = [
+            r["ratio_vs_clang_strong_lto"][lk]
+            for r in benchmark_rows
+            if lk in r.get("ratio_vs_clang_strong_lto", {})
+        ]
+        sp = [r["speedup_vs_cpython"][lk] for r in benchmark_rows if lk in r.get("speedup_vs_cpython", {})]
+        if rc:
+            gm_clang[lk] = round(geomean(rc), 4)
+        if rl:
+            gm_clang_lto[lk] = round(geomean(rl), 4)
+        if rs:
+            gm_strong_lto[lk] = round(geomean(rs), 4)
+        if sp:
+            gm_py[lk] = round(geomean(sp), 4)
+    return {
+        "geomean_ratio_vs_clang": gm_clang,
+        "geomean_ratio_vs_clang_lto": gm_clang_lto,
+        "geomean_ratio_vs_clang_strong_lto": gm_strong_lto,
+        "geomean_speedup_vs_cpython": gm_py,
+    }
+
+
+def _run_timed_single(
+    *,
+    lane: str,
+    spec: BenchmarkSpec,
+    batch: int,
+    native_samples: int,
+    python_samples: int,
+    warmup: int,
+    timeout_sec: float,
+    built_bins: Mapping[Tuple[str, str], BuildArtifact],
+    gcc_env: Optional[Mapping[str, str]],
+    msvc_llvm_env: Optional[Mapping[str, str]],
+    python_bin: Optional[Path],
+    cpu_affinity_mask: Optional[int],
+) -> Dict[str, object]:
+    cpp_dir = AWFY_DIR / "cpp"
+    py_dir = AWFY_DIR / "python"
+    tq_dir = AWFY_DIR / "talqor"
+
+    if lane == "cpython":
+        assert python_bin is not None
+        src = source_path("python", spec.slug)
+        py_env = dict(os.environ)
+        py_env["PYTHONPATH"] = str(py_dir)
+        res = win_proc.run_process(
+            [str(python_bin), str(src), str(python_samples), str(warmup), str(batch), str(spec.inner_param)],
+            cwd=py_dir, env=py_env, timeout_sec=timeout_sec,
+            label=f"CPython run {spec.name}", cpu_affinity_mask=cpu_affinity_mask,
+        )
+        samples_us = parse_benchmark_output(res.stdout, python_samples, f"CPython {spec.name}")
+        return summarize_samples(
+            samples_us,
+            build_sec=0.0,
+            affinity_verified=res.affinity_verified,
+            verified_affinity_mask_hex=res.verified_affinity_mask_hex,
+        )
+
+    art = built_bins[(spec.slug, lane)]
+    if lane == "gcc_o2":
+        cwd, env = cpp_dir, gcc_env
+    elif lane in ("clang_o2", "clang_o2_lto"):
+        cwd, env = cpp_dir, msvc_llvm_env
+    elif lane in ("clang_strong_o2", "clang_strong_o2_lto"):
+        cwd, env = CPP_STRONG_DIR, msvc_llvm_env
+    else:
+        cwd, env = tq_dir, msvc_llvm_env
+
+    res = win_proc.run_process(
+        [str(art.exe), str(native_samples), str(warmup), str(batch), str(spec.inner_param)],
+        cwd=cwd, env=env, timeout_sec=timeout_sec,
+        label=f"{lane} run {spec.name}", cpu_affinity_mask=cpu_affinity_mask,
+    )
+    samples_us = parse_benchmark_output(res.stdout, native_samples, f"{lane} {spec.name}")
+    return summarize_samples(
+        samples_us,
+        build_artifact=art,
+        affinity_verified=res.affinity_verified,
+        verified_affinity_mask_hex=res.verified_affinity_mask_hex,
+    )
+
+
+def run_profile_suite(
+    *,
+    selection: win_proc.CpuSelection,
+    specs: Sequence[BenchmarkSpec],
+    selected_lanes: Sequence[str],
+    built_bins: Mapping[Tuple[str, str], BuildArtifact],
+    native_samples: int,
+    python_samples: int,
+    warmup: int,
+    rounds: int,
+    batch_scale: float,
+    timeout_sec: float,
+    gcc_env: Optional[Mapping[str, str]],
+    msvc_llvm_env: Optional[Mapping[str, str]],
+    python_bin: Optional[Path],
+) -> Dict[str, object]:
+    """Execute cyclic-interleaved timed runs pinned to a single verified core."""
+    print(
+        f"\n[AWFY] Profile={selection.profile} CPU={selection.cpu_index} "
+        f"mask={selection.mask_hex} eff={selection.efficiency_class} "
+        f"siblings={list(selection.sibling_cpus)} sibling_util={selection.sibling_util_pct}% "
+        f"sibling_idle_ok={selection.sibling_idle_ok}"
+    )
+
+    benchmark_rows: List[Dict[str, object]] = []
+    for idx, spec in enumerate(specs, start=1):
+        batch = max(1, int(round(spec.default_batch * batch_scale)))
+        print(
+            f"  [{idx}/{len(specs)}] {spec.name} "
+            f"(inner={spec.inner_param}, batch={batch}, warmup={warmup}, rounds={rounds})"
+        )
+        all_samples: Dict[str, List[float]] = {lane: [] for lane in selected_lanes}
+        aff_ok_map: Dict[str, bool] = {lane: True for lane in selected_lanes}
+        aff_mask_map: Dict[str, Optional[str]] = {lane: None for lane in selected_lanes}
+
+        # Cyclic lane rotation per benchmark + alternating direction per round
+        shift = (idx - 1) % max(1, len(selected_lanes))
+        base_order = list(selected_lanes[shift:]) + list(selected_lanes[:shift])
+        for rnd in range(max(1, rounds)):
+            order = base_order if (rnd % 2 == 0) else list(reversed(base_order))
+            for lane in order:
+                row_res = _run_timed_single(
+                    lane=lane,
+                    spec=spec,
+                    batch=batch,
+                    native_samples=native_samples,
+                    python_samples=python_samples,
+                    warmup=warmup,
+                    timeout_sec=timeout_sec,
+                    built_bins=built_bins,
+                    gcc_env=gcc_env,
+                    msvc_llvm_env=msvc_llvm_env,
+                    python_bin=python_bin,
+                    cpu_affinity_mask=selection.mask,
+                )
+                all_samples[lane].extend(row_res["samples_us"])
+                aff_ok_map[lane] = aff_ok_map[lane] and bool(row_res.get("affinity_verified", True))
+                aff_mask_map[lane] = row_res.get("verified_affinity_mask_hex")
+
+        lane_results: Dict[str, Dict[str, object]] = {}
+        for lane in selected_lanes:
+            art = built_bins.get((spec.slug, lane))
+            lane_results[lane] = summarize_samples(
+                all_samples[lane],
+                build_artifact=art,
+                affinity_verified=aff_ok_map[lane],
+                verified_affinity_mask_hex=aff_mask_map[lane],
+            )
+            med = lane_results[lane]["median_us"]
+            print(f"      {lane:22s} -> median {med:11.2f} us  [aff_ok={aff_ok_map[lane]}]")
+
+        clang_med = lane_results.get("clang_o2", {}).get("median_us", 0.0)
+        clang_lto_med = lane_results.get("clang_o2_lto", {}).get("median_us", 0.0)
+        strong_lto_med = lane_results.get("clang_strong_o2_lto", {}).get("median_us", 0.0)
+        py_med = lane_results.get("cpython", {}).get("median_us", 0.0)
+
+        benchmark_rows.append(
+            {
+                "benchmark": spec.name,
+                "slug": spec.slug,
+                "tier": spec.tier,
+                "inner_param": spec.inner_param,
+                "batch": batch,
+                "expected_checksum": spec.expected_checksum,
+                "lanes": lane_results,
+                "ratio_vs_clang": {
+                    lk: round(lv["median_us"] / clang_med, 4)
+                    for lk, lv in lane_results.items() if clang_med > 0
+                },
+                "ratio_vs_clang_lto": {
+                    lk: round(lv["median_us"] / clang_lto_med, 4)
+                    for lk, lv in lane_results.items() if clang_lto_med > 0
+                },
+                "ratio_vs_clang_strong_lto": {
+                    lk: round(lv["median_us"] / strong_lto_med, 4)
+                    for lk, lv in lane_results.items() if strong_lto_med > 0
+                },
+                "speedup_vs_cpython": {
+                    lk: round(py_med / lv["median_us"], 4)
+                    for lk, lv in lane_results.items() if py_med > 0 and lv["median_us"] > 0
+                },
+            }
+        )
+
+    post_sib_util: Optional[float] = None
+    post_sib_idle_ok: Optional[bool] = selection.sibling_idle_ok
+    if sys.platform == "win32" and selection.sibling_cpus:
+        util_after = win_proc.sample_cpu_utilization(window_ms=150)
+        vals = [util_after[s] for s in selection.sibling_cpus if s in util_after]
+        if vals:
+            post_sib_util = round(max(vals), 2)
+            post_sib_idle_ok = bool(
+                selection.sibling_idle_ok and post_sib_util <= selection.max_sibling_util_threshold_pct
+            )
+
+    aff_dict = selection.to_dict()
+    aff_dict["sibling_util_pct_post"] = post_sib_util
+    aff_dict["sibling_idle_ok_combined"] = post_sib_idle_ok
+
+    summary = _compute_profile_geomeans(benchmark_rows, selected_lanes)
+    return {
+        "cpu_affinity": aff_dict,
+        "benchmarks": benchmark_rows,
+        "summary": summary,
+    }
+
+
+def _render_profile_table(
+    profile_name: str,
+    profile_data: Mapping[str, object],
+    selected_lanes: Sequence[str],
+    tok_by_slug: Mapping[str, Mapping[str, object]],
+    include_tokens: bool = True,
+) -> List[str]:
+    aff = profile_data["cpu_affinity"]
+    rows = profile_data["benchmarks"]
+    summary = profile_data["summary"]
+
+    title_map = {
+        "p_core": "P-Core (HT Sibling Idle Verification)",
+        "e_core": "E-Core (Non-HT)",
+    }
+    label = title_map.get(profile_name, profile_name)
+    sib_note = (
+        f", sibling `{aff['sibling_cpus']}` util pre/post=`{aff['sibling_util_pct']}%`/`{aff.get('sibling_util_pct_post')}%` idle_ok=`{aff.get('sibling_idle_ok_combined')}`"
+        if aff.get("sibling_cpus")
+        else ", non-HT"
+    )
+    lines: List[str] = [
+        f"### {label} — CPU `{aff['cpu_index']}` (`{aff['mask_hex']}`{sib_note})",
+        "",
+    ]
+
+    lane_headers = {
+        "gcc_o2": "GCC `-O2`",
+        "clang_o2": "Clang `-O2`",
+        "clang_o2_lto": "Clang `-flto`",
+        "clang_strong_o2": "Strong `-O2`",
+        "clang_strong_o2_lto": "Strong `-flto`",
+        "talqor_llvm_o2": "Tq LLVM `-O2`",
+        "talqor_cranelift_o2": "Tq CL `-O2`",
+        "cpython": "CPython",
+    }
+    hdr = ["| Benchmark"] + [f"{lane_headers[l]} (us)" for l in selected_lanes]
+    aln = ["|---"] + ["---:" for _ in selected_lanes]
+    if "talqor_llvm_o2" in selected_lanes and "clang_o2" in selected_lanes:
+        hdr.append("Tq / Clang `-O2`")
+        aln.append("---:")
+    if "talqor_llvm_o2" in selected_lanes and "clang_o2_lto" in selected_lanes:
+        hdr.append("Tq / Clang `-flto`")
+        aln.append("---:")
+    if "talqor_llvm_o2" in selected_lanes and "clang_strong_o2_lto" in selected_lanes:
+        hdr.append("Tq / Strong `-flto`")
+        aln.append("---:")
+    if include_tokens:
+        hdr.append("Token `o200k` (Py / Tq / C++)")
+        aln.append("---:")
+
+    lines.append(" | ".join(hdr) + " |")
+    lines.append(" | ".join(aln) + " |")
+
+    for row in rows:
+        lanes = row["lanes"]
+        cells = [f"| {row['benchmark']}"]
+        for lk in selected_lanes:
+            cells.append(format_us(lanes.get(lk, {}).get("median_us", float("nan"))))
+        tq_us = lanes.get("talqor_llvm_o2", {}).get("median_us")
+        if "talqor_llvm_o2" in selected_lanes and "clang_o2" in selected_lanes:
+            cells.append(_ratio_or_dash(tq_us, lanes.get("clang_o2", {}).get("median_us")))
+        if "talqor_llvm_o2" in selected_lanes and "clang_o2_lto" in selected_lanes:
+            cells.append(_ratio_or_dash(tq_us, lanes.get("clang_o2_lto", {}).get("median_us")))
+        if "talqor_llvm_o2" in selected_lanes and "clang_strong_o2_lto" in selected_lanes:
+            cells.append(_ratio_or_dash(tq_us, lanes.get("clang_strong_o2_lto", {}).get("median_us")))
+        if include_tokens:
+            tl = tok_by_slug[row["slug"]]["languages"]
+            cells.append(f"{tl['python']['o200k_base']:,} / {tl['talqor']['o200k_base']:,} / {tl['cpp']['o200k_base']:,}")
+        lines.append(" | ".join(cells) + " |")
+
+    gm_c = summary["geomean_ratio_vs_clang"]
+    gm_l = summary.get("geomean_ratio_vs_clang_lto", {})
+    gm_s = summary.get("geomean_ratio_vs_clang_strong_lto", {})
+    gm_cells = [f"| **Geomean ({len(rows)})**"]
+    for lk in selected_lanes:
+        if lk in gm_c:
+            gm_cells.append(f"**{gm_c[lk]:.2f}x**")
+        elif lk in gm_l:
+            gm_cells.append(f"**{gm_l[lk]:.2f}x** (vs flto)")
+        elif lk in gm_s:
+            gm_cells.append(f"**{gm_s[lk]:.2f}x** (vs strong flto)")
+        else:
+            gm_cells.append("—")
+    if "talqor_llvm_o2" in selected_lanes and "clang_o2" in selected_lanes:
+        v = gm_c.get("talqor_llvm_o2")
+        gm_cells.append(f"**{v:.2f}x**" if v is not None else "—")
+    if "talqor_llvm_o2" in selected_lanes and "clang_o2_lto" in selected_lanes:
+        v = gm_l.get("talqor_llvm_o2")
+        gm_cells.append(f"**{v:.2f}x**" if v is not None else "—")
+    if "talqor_llvm_o2" in selected_lanes and "clang_strong_o2_lto" in selected_lanes:
+        v = gm_s.get("talqor_llvm_o2")
+        gm_cells.append(f"**{v:.2f}x**" if v is not None else "—")
+    if include_tokens:
+        gm_cells.append("official `cpp/` only")
+    lines.append(" | ".join(gm_cells) + " |")
+    lines.append("")
+    return lines
+
+
+def render_compile_table(compile_summary: Mapping[str, Mapping[str, object]]) -> List[str]:
+    lines: List[str] = [
+        "## 3. Cold Compile Wall-Time & Peak Compiler RSS (per Lane)",
+        "",
+        "| Lane | Total Cold Build (s) | Median Build (s) | Max Direct RSS (MB) | Max Job Peak Mem (MB) | Median Binary (KB) |",
+        "|---|---:|---:|---:|---:|---:|",
+    ]
+    for lane, info in compile_summary.items():
+        lines.append(
+            f"| `{lane}` | {info['total_build_sec']:.2f} | {info['median_build_sec']:.2f} | "
+            f"{_format_mb(info.get('max_direct_rss_bytes'))} | "
+            f"{_format_mb(info.get('max_job_mem_bytes'))} | "
+            f"{info['median_binary_bytes'] / 1024.0:.1f} |"
+        )
+    lines.append("")
+    return lines
+
+
 def render_full_markdown(payload: Dict[str, object]) -> str:
     meta = payload["meta"]
-    benchmarks = payload["benchmarks"]
-    summary = payload["summary"]
     tokens_report = payload["tokens"]
     tok_by_slug = {r["slug"]: r for r in tokens_report["benchmarks"]}
+    selected_lanes: Sequence[str] = meta["selected_lanes"]
+    profiles: Mapping[str, Mapping[str, object]] = payload["profiles"]
 
-    aff_info = meta.get("cpu_affinity") or {}
-    aff_note = (
-        f", pinned to CPU `{aff_info['cpu_index']}` (`{aff_info['mask_hex']}`)"
-        if aff_info.get("cpu_index") is not None
-        else (f", CPU affinity `{aff_info['mask_hex']}`" if aff_info.get("mask_hex") else "")
-    )
     lines: List[str] = [
         f"# Are We Fast Yet? ({meta['suite_label']}) — Benchmark & LLM Token Report",
         "",
         f"- **Generated (UTC)**: `{meta['timestamp_utc']}`",
-        f"- **Protocol**: in-process median after `{meta['warmup']}` warmup batch (`{meta['native_samples']}` native / `{meta['python_samples']}` Python samples){aff_note}, mandatory checksum verification on every iteration.",
+        f"- **Protocol**: cyclic-interleaved per benchmark (`rounds={meta['rounds']}`), in-process median after `{meta['warmup']}` warmup batch (`{meta['native_samples']}` native / `{meta['python_samples']}` Python samples), cold_build=`{meta['cold_build']}`, mandatory checksum verification.",
         "",
         "## 1. Active Toolchains",
         "",
@@ -554,89 +1094,46 @@ def render_full_markdown(payload: Dict[str, object]) -> str:
             f"| `{lane_key}` | {info['label']} | `{info['version']}` (`{info['binary']}`) |"
         )
 
-    lines.extend(
-        [
-            "",
-            "## 2. Per-Benchmark Performance & Core Token Summary",
-            "",
-            "| Benchmark | GCC `-O2` (us) | Clang `-O2` (us) | Talqor LLVM `-O2` (us) | Talqor Cranelift `-O2` (us) | CPython (us) | Talqor / Clang | Py / Tq (LLVM) | Token `o200k` (Py / Tq / C++) |",
-            "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
-        ]
-    )
+    lines.extend(["", "## 2. Per-Core Performance Summary (Independent Tables)", ""])
+    for pname, pdata in profiles.items():
+        lines.extend(_render_profile_table(pname, pdata, selected_lanes, tok_by_slug))
 
-    for row in benchmarks:
-        lanes = row["lanes"]
-        gcc_us = lanes.get("gcc_o2", {}).get("median_us", float("nan"))
-        clang_us = lanes.get("clang_o2", {}).get("median_us", float("nan"))
-        tq_llvm_us = lanes.get("talqor_llvm_o2", {}).get("median_us", float("nan"))
-        tq_cl_us = lanes.get("talqor_cranelift_o2", {}).get("median_us", float("nan"))
-        py_us = lanes.get("cpython", {}).get("median_us", float("nan"))
+    if payload.get("compile_summary"):
+        lines.extend(render_compile_table(payload["compile_summary"]))
 
-        tq_vs_clang = (
-            f"{tq_llvm_us / clang_us:.2f}x"
-            if not math.isnan(tq_llvm_us) and not math.isnan(clang_us) and clang_us > 0
-            else "—"
-        )
-        py_vs_tq = (
-            f"{py_us / tq_llvm_us:.2f}x"
-            if not math.isnan(py_us) and not math.isnan(tq_llvm_us) and tq_llvm_us > 0
-            else "—"
-        )
-        t_langs = tok_by_slug[row["slug"]]["languages"]
-        tok_cell = (
-            f"{t_langs['python']['o200k_base']:,} / "
-            f"{t_langs['talqor']['o200k_base']:,} / "
-            f"{t_langs['cpp']['o200k_base']:,}"
-        )
-        lines.append(
-            f"| {row['benchmark']} | {format_us(gcc_us)} | {format_us(clang_us)} | "
-            f"{format_us(tq_llvm_us)} | {format_us(tq_cl_us)} | {format_us(py_us)} | "
-            f"{tq_vs_clang} | {py_vs_tq} | {tok_cell} |"
-        )
-
-    gm_clang = summary["geomean_ratio_vs_clang"]
-    gm_py = summary["geomean_speedup_vs_cpython"]
-    tok_tot = tokens_report["summary"]["totals"]
-    tok_gm = tokens_report["summary"]["geomean_ratios_o200k"]
-
-    def fmt_pair(lane_k: str) -> str:
-        rc = gm_clang.get(lane_k, float("nan"))
-        rp = gm_py.get(lane_k, float("nan"))
-        if math.isnan(rc) and math.isnan(rp):
-            return "—"
-        if not math.isnan(rc) and not math.isnan(rp):
-            return f"**{rc:.2f}x Clang** ({rp:.1f}x Py)"
-        if not math.isnan(rc):
-            return f"**{rc:.2f}x Clang**"
-        return f"**{rp:.1f}x Py**"
-
-    tq_clang_tot = (
-        f"**{gm_clang['talqor_llvm_o2']:.2f}x**"
-        if not math.isnan(gm_clang.get("talqor_llvm_o2", float("nan")))
-        else "—"
-    )
-    tq_py_tot = (
-        f"**{gm_py['talqor_llvm_o2']:.2f}x**"
-        if not math.isnan(gm_py.get("talqor_llvm_o2", float("nan")))
-        else "—"
-    )
-    tok_tot_cell = (
-        f"**{tok_tot['python']['o200k_base']:,} / "
-        f"{tok_tot['talqor']['o200k_base']:,} / "
-        f"{tok_tot['cpp']['o200k_base']:,}** "
-        f"(geomean **{tok_gm['python_vs_cpp']:.2f}x / {tok_gm['talqor_vs_cpp']:.2f}x / 1.00x**)"
-    )
-
-    lines.append(
-        f"| **Geomean ({len(benchmarks)} benchmarks)** | "
-        f"{fmt_pair('gcc_o2')} | {fmt_pair('clang_o2')} | "
-        f"{fmt_pair('talqor_llvm_o2')} | {fmt_pair('talqor_cranelift_o2')} | "
-        f"{fmt_pair('cpython')} | {tq_clang_tot} | {tq_py_tot} | {tok_tot_cell} |"
-    )
-    lines.append("")
     lines.append(render_markdown_table(tokens_report).strip())
     lines.append("")
     return "\n".join(lines)
+
+
+def summarize_compile_metrics(
+    built_bins: Mapping[Tuple[str, str], BuildArtifact],
+    native_lanes: Sequence[str],
+    specs: Sequence[BenchmarkSpec],
+) -> Tuple[Dict[str, object], Dict[str, Dict[str, object]]]:
+    per_entry: Dict[str, Dict[str, object]] = {}
+    summary: Dict[str, Dict[str, object]] = {}
+    for lane in native_lanes:
+        arts = [built_bins[(s.slug, lane)] for s in specs if (s.slug, lane) in built_bins]
+        if not arts:
+            continue
+        secs = [a.build_sec for a in arts]
+        bins = [a.binary_bytes for a in arts]
+        directs = [a.build_peak_rss_bytes for a in arts if a.build_peak_rss_bytes is not None]
+        jobs = [a.build_peak_job_mem_bytes for a in arts if a.build_peak_job_mem_bytes is not None]
+        summary[lane] = {
+            "count": len(arts),
+            "total_build_sec": round(sum(secs), 4),
+            "median_build_sec": round(float(statistics.median(secs)), 4),
+            "max_direct_rss_bytes": max(directs) if directs else None,
+            "max_job_mem_bytes": max(jobs) if jobs else None,
+            "median_binary_bytes": int(statistics.median(bins)),
+        }
+        per_entry[lane] = {
+            s.slug: built_bins[(s.slug, lane)].to_metrics_dict()
+            for s in specs if (s.slug, lane) in built_bins
+        }
+    return per_entry, summary
 
 
 def main() -> int:
@@ -647,13 +1144,6 @@ def main() -> int:
     if unknown:
         raise ValueError(f"Unknown lane(s): {', '.join(unknown)}")
 
-    # Validate explicit --cpu-affinity up front; defer 'auto' idle-core probe until
-    # after compilation finishes so builds don't perturb idle-core selection.
-    affinity_mask: Optional[int] = None
-    affinity_cpu: Optional[int] = None
-    if args.cpu_affinity.strip().lower() != "auto":
-        affinity_mask, affinity_cpu = resolve_cpu_affinity_mask(args.cpu_affinity)
-
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -661,7 +1151,17 @@ def main() -> int:
     toolchains: Dict[str, Dict[str, object]] = {}
     vcvars_path = Path(args.vcvars)
     msvc_llvm_env: Optional[Dict[str, str]] = None
-    if any(l in selected_lanes for l in ("clang_o2", "talqor_llvm_o2", "talqor_cranelift_o2")):
+    if any(
+        l in selected_lanes
+        for l in (
+            "clang_o2",
+            "clang_o2_lto",
+            "clang_strong_o2",
+            "clang_strong_o2_lto",
+            "talqor_llvm_o2",
+            "talqor_cranelift_o2",
+        )
+    ):
         msvc_llvm_env = load_msvc_llvm_env(vcvars_path, DEFAULT_LLVM_BIN_DIR)
 
     gcc_bin: Optional[Path] = None
@@ -670,21 +1170,44 @@ def main() -> int:
         gcc_bin = resolve_binary(args.gcc_bin, DEFAULT_GCC_BIN, "g++")
         gcc_env = prepend_dir_to_env(os.environ, gcc_bin.parent)
         toolchains["gcc_o2"] = {
-            "label": "C++ GCC 16.2 -O2",
+            "label": "C++ GCC 16.2 -O2 (upstream)",
             "binary": str(gcc_bin),
             "flags": ["-O2", "-std=c++17"],
             "version": query_version([str(gcc_bin), "--version"], env=gcc_env),
         }
 
     clang_bin: Optional[Path] = None
-    if "clang_o2" in selected_lanes:
+    if any(l in selected_lanes for l in ("clang_o2", "clang_o2_lto", "clang_strong_o2", "clang_strong_o2_lto")):
         clang_bin = resolve_binary(args.clang_bin, DEFAULT_CLANG_BIN, "clang++")
-        toolchains["clang_o2"] = {
-            "label": "C++ Clang 18.1.8 -O2",
-            "binary": str(clang_bin),
-            "flags": ["-O2", "-std=c++17"],
-            "version": query_version([str(clang_bin), "--version"], env=msvc_llvm_env),
-        }
+        clang_ver = query_version([str(clang_bin), "--version"], env=msvc_llvm_env)
+        if "clang_o2" in selected_lanes:
+            toolchains["clang_o2"] = {
+                "label": "C++ Clang 18.1.8 -O2 (upstream)",
+                "binary": str(clang_bin),
+                "flags": ["-O2", "-std=c++17"],
+                "version": clang_ver,
+            }
+        if "clang_o2_lto" in selected_lanes:
+            toolchains["clang_o2_lto"] = {
+                "label": "C++ Clang 18.1.8 -O2 -flto (upstream)",
+                "binary": str(clang_bin),
+                "flags": ["-O2", "-flto", "-fuse-ld=lld", "-std=c++17"],
+                "version": clang_ver,
+            }
+        if "clang_strong_o2" in selected_lanes:
+            toolchains["clang_strong_o2"] = {
+                "label": "Strong C++ Clang 18.1.8 -O2 (cpp_strong/)",
+                "binary": str(clang_bin),
+                "flags": ["-O2", "-std=c++17"],
+                "version": clang_ver,
+            }
+        if "clang_strong_o2_lto" in selected_lanes:
+            toolchains["clang_strong_o2_lto"] = {
+                "label": "Strong C++ Clang 18.1.8 -O2 -flto (cpp_strong/)",
+                "binary": str(clang_bin),
+                "flags": ["-O2", "-flto", "-fuse-ld=lld", "-std=c++17"],
+                "version": clang_ver,
+            }
 
     talqor_bin: Optional[Path] = None
     thinlto_active = False
@@ -742,326 +1265,81 @@ def main() -> int:
             "version": query_version([str(python_bin), "--version"]),
         }
 
-    # 1. Dual-tokenizer & LOC analysis
-    print(f"[AWFY] Computing core LLM token counts ({len(specs)} benchmarks)...")
+    # 1. Dual-tokenizer & LOC analysis (official `cpp/` strictly untouched!)
+    print(f"[AWFY] Computing core LLM token counts ({len(specs)} benchmarks, official cpp/)...")
     tokens_report = compute_token_report(specs)
 
-    # 2a. Compile/prepare all native binaries up front (decouples noisy builds from timed runs)
-    exe_suffix = ".exe" if platform.system() == "Windows" else ""
-    cpp_dir = AWFY_DIR / "cpp"
-    py_dir = AWFY_DIR / "python"
-    tq_dir = AWFY_DIR / "talqor"
-
+    # 2a. Compile all native binaries up front with cold-compile + Job Object RSS tracking
+    cold_build = not args.warm_build
     native_lanes = [l for l in selected_lanes if l != "cpython"]
-    built_bins: Dict[Tuple[str, str], Tuple[Path, float]] = {}
+    built_bins: Dict[Tuple[str, str], BuildArtifact] = {}
     if native_lanes:
         print(
-            f"[AWFY] Building {len(specs)} benchmarks across {len(native_lanes)} native lane(s)..."
+            f"[AWFY] Building {len(specs)} benchmarks across {len(native_lanes)} native lane(s) "
+            f"(cold_build={cold_build})..."
         )
         for spec in specs:
             for lane in native_lanes:
-                if lane == "gcc_o2":
-                    assert gcc_bin is not None
-                    src = source_path("cpp", spec.slug)
-                    out_dir = BUILD_DIR / "gcc_o2"
-                    out_dir.mkdir(parents=True, exist_ok=True)
-                    exe = out_dir / f"{spec.slug}_gcc_o2{exe_suffix}"
-                    _, _, b_sec = run_checked(
-                        [
-                            str(gcc_bin),
-                            "-O2",
-                            "-std=c++17",
-                            f"-I{cpp_dir}",
-                            str(src),
-                            "-o",
-                            str(exe),
-                        ],
-                        cwd=cpp_dir,
-                        env=gcc_env,
-                        timeout_sec=180.0,
-                        label=f"GCC build {spec.name}",
-                    )
-                    built_bins[(spec.slug, lane)] = (exe, b_sec)
-
-                elif lane == "clang_o2":
-                    assert clang_bin is not None
-                    src = source_path("cpp", spec.slug)
-                    out_dir = BUILD_DIR / "clang_o2"
-                    out_dir.mkdir(parents=True, exist_ok=True)
-                    exe = out_dir / f"{spec.slug}_clang_o2{exe_suffix}"
-                    _, _, b_sec = run_checked(
-                        [
-                            str(clang_bin),
-                            "-O2",
-                            "-std=c++17",
-                            f"-I{cpp_dir}",
-                            str(src),
-                            "-o",
-                            str(exe),
-                        ],
-                        cwd=cpp_dir,
-                        env=msvc_llvm_env,
-                        timeout_sec=180.0,
-                        label=f"Clang build {spec.name}",
-                    )
-                    built_bins[(spec.slug, lane)] = (exe, b_sec)
-
-                elif lane == "talqor_llvm_o2":
-                    assert talqor_bin is not None
-                    src = source_path("talqor", spec.slug)
-                    out_dir = BUILD_DIR / "talqor_llvm_o2"
-                    out_dir.mkdir(parents=True, exist_ok=True)
-                    stem = out_dir / f"{spec.slug}_tq_llvm_o2"
-                    exe = out_dir / f"{spec.slug}_tq_llvm_o2{exe_suffix}"
-                    build_cmd = [
-                        str(talqor_bin),
-                        "build",
-                        str(src),
-                        "-O2",
-                        "--backend=llvm",
-                        "--llvm-opt=O2",
+                art, eff_lto = build_lane_binary(
+                    lane=lane,
+                    spec=spec,
+                    out_dir=BUILD_DIR / lane,
+                    cold_build=cold_build,
+                    gcc_bin=gcc_bin,
+                    gcc_env=gcc_env,
+                    clang_bin=clang_bin,
+                    msvc_llvm_env=msvc_llvm_env,
+                    talqor_bin=talqor_bin,
+                    thinlto_active=thinlto_active,
+                    talqor_extra_flags=talqor_extra_flags,
+                    timeout_sec=240.0,
+                )
+                if lane == "talqor_llvm_o2" and eff_lto != thinlto_active:
+                    thinlto_active = eff_lto
+                    toolchains["talqor_llvm_o2"]["label"] = f"{talqor_short_version} LLVM -O2"
+                    toolchains["talqor_llvm_o2"]["flags"] = [
+                        "-O2", "--backend=llvm", "--llvm-opt=O2", *talqor_extra_flags,
                     ]
-                    if thinlto_active:
-                        build_cmd.append("--thinlto")
-                    build_cmd.extend(talqor_extra_flags)
-                    build_cmd.extend(["-o", str(stem)])
-                    try:
-                        _, _, b_sec = run_checked(
-                            build_cmd,
-                            cwd=tq_dir,
-                            env=msvc_llvm_env,
-                            timeout_sec=240.0,
-                            label=f"Talqor LLVM build {spec.name}",
-                        )
-                    except RuntimeError as err:
-                        if thinlto_active and "ThinLTO runtime" in str(err):
-                            print(
-                                "  [warn] ThinLTO manifest mismatch on rebuilt compiler; falling back to non-LTO LLVM -O2."
-                            )
-                            thinlto_active = False
-                            toolchains["talqor_llvm_o2"]["label"] = f"{talqor_short_version} LLVM -O2"
-                            toolchains["talqor_llvm_o2"]["flags"] = [
-                                "-O2",
-                                "--backend=llvm",
-                                "--llvm-opt=O2",
-                                *talqor_extra_flags,
-                            ]
-                            fallback_cmd = [c for c in build_cmd if c != "--thinlto"]
-                            _, _, b_sec = run_checked(
-                                fallback_cmd,
-                                cwd=tq_dir,
-                                env=msvc_llvm_env,
-                                timeout_sec=240.0,
-                                label=f"Talqor LLVM (non-LTO) build {spec.name}",
-                            )
-                        else:
-                            raise
-                    built_bins[(spec.slug, lane)] = (exe, b_sec)
+                built_bins[(spec.slug, lane)] = art
 
-                elif lane == "talqor_cranelift_o2":
-                    assert talqor_bin is not None
-                    src = source_path("talqor", spec.slug)
-                    out_dir = BUILD_DIR / "talqor_cranelift_o2"
-                    out_dir.mkdir(parents=True, exist_ok=True)
-                    stem = out_dir / f"{spec.slug}_tq_cl_o2"
-                    exe = out_dir / f"{spec.slug}_tq_cl_o2{exe_suffix}"
-                    _, _, b_sec = run_checked(
-                        [
-                            str(talqor_bin),
-                            "build",
-                            str(src),
-                            "-O2",
-                            "--backend=cranelift",
-                            *talqor_extra_flags,
-                            "-o",
-                            str(stem),
-                        ],
-                        cwd=tq_dir,
-                        env=msvc_llvm_env,
-                        timeout_sec=240.0,
-                        label=f"Talqor Cranelift build {spec.name}",
-                    )
-                    built_bins[(spec.slug, lane)] = (exe, b_sec)
+    compile_by_lane, compile_summary = summarize_compile_metrics(built_bins, native_lanes, specs)
 
-    # 2b. Select fastest idle CPU (if 'auto') and interleave timed runs per benchmark
-    if args.cpu_affinity.strip().lower() == "auto":
-        affinity_mask, affinity_cpu = resolve_cpu_affinity_mask("auto")
-    if affinity_mask is not None:
-        cpu_desc = (
-            f"CPU {affinity_cpu} ({hex(affinity_mask)})"
-            if affinity_cpu is not None
-            else hex(affinity_mask)
-        )
-        print(f"[AWFY] Pinning interleaved timed runs to fastest idle {cpu_desc}")
-
-    benchmark_rows: List[Dict[str, object]] = []
-    for idx, spec in enumerate(specs, start=1):
-        batch = max(1, int(round(spec.default_batch * args.batch_scale)))
-        print(
-            f"[{idx}/{len(specs)}] {spec.name} "
-            f"(inner={spec.inner_param}, batch={batch}, warmup={args.warmup})"
-        )
-        lane_results: Dict[str, Dict[str, object]] = {}
-
-        for lane in selected_lanes:
-            if lane == "gcc_o2":
-                exe, b_sec = built_bins[(spec.slug, lane)]
-                stdout, _, _ = run_checked(
-                    [
-                        str(exe),
-                        str(args.samples),
-                        str(args.warmup),
-                        str(batch),
-                        str(spec.inner_param),
-                    ],
-                    cwd=cpp_dir,
-                    env=gcc_env,
-                    timeout_sec=args.timeout,
-                    label=f"GCC run {spec.name}",
-                    cpu_affinity_mask=affinity_mask,
-                )
-                samples_us = parse_benchmark_output(stdout, args.samples, f"GCC {spec.name}")
-                lane_results[lane] = summarize_samples(samples_us, build_sec=b_sec)
-
-            elif lane == "clang_o2":
-                exe, b_sec = built_bins[(spec.slug, lane)]
-                stdout, _, _ = run_checked(
-                    [
-                        str(exe),
-                        str(args.samples),
-                        str(args.warmup),
-                        str(batch),
-                        str(spec.inner_param),
-                    ],
-                    cwd=cpp_dir,
-                    env=msvc_llvm_env,
-                    timeout_sec=args.timeout,
-                    label=f"Clang run {spec.name}",
-                    cpu_affinity_mask=affinity_mask,
-                )
-                samples_us = parse_benchmark_output(stdout, args.samples, f"Clang {spec.name}")
-                lane_results[lane] = summarize_samples(samples_us, build_sec=b_sec)
-
-            elif lane == "talqor_llvm_o2":
-                exe, b_sec = built_bins[(spec.slug, lane)]
-                stdout, _, _ = run_checked(
-                    [
-                        str(exe),
-                        str(args.samples),
-                        str(args.warmup),
-                        str(batch),
-                        str(spec.inner_param),
-                    ],
-                    cwd=tq_dir,
-                    env=msvc_llvm_env,
-                    timeout_sec=args.timeout,
-                    label=f"Talqor LLVM run {spec.name}",
-                    cpu_affinity_mask=affinity_mask,
-                )
-                samples_us = parse_benchmark_output(
-                    stdout, args.samples, f"Talqor LLVM {spec.name}"
-                )
-                lane_results[lane] = summarize_samples(samples_us, build_sec=b_sec)
-
-            elif lane == "talqor_cranelift_o2":
-                exe, b_sec = built_bins[(spec.slug, lane)]
-                stdout, _, _ = run_checked(
-                    [
-                        str(exe),
-                        str(args.samples),
-                        str(args.warmup),
-                        str(batch),
-                        str(spec.inner_param),
-                    ],
-                    cwd=tq_dir,
-                    env=msvc_llvm_env,
-                    timeout_sec=args.timeout,
-                    label=f"Talqor Cranelift run {spec.name}",
-                    cpu_affinity_mask=affinity_mask,
-                )
-                samples_us = parse_benchmark_output(
-                    stdout, args.samples, f"Talqor Cranelift {spec.name}"
-                )
-                lane_results[lane] = summarize_samples(samples_us, build_sec=b_sec)
-
-            elif lane == "cpython":
-                assert python_bin is not None
-                src = source_path("python", spec.slug)
-                py_env = dict(os.environ)
-                py_env["PYTHONPATH"] = str(py_dir)
-                stdout, _, _ = run_checked(
-                    [
-                        str(python_bin),
-                        str(src),
-                        str(args.python_samples),
-                        str(args.warmup),
-                        str(batch),
-                        str(spec.inner_param),
-                    ],
-                    cwd=py_dir,
-                    env=py_env,
-                    timeout_sec=args.timeout,
-                    label=f"CPython run {spec.name}",
-                    cpu_affinity_mask=affinity_mask,
-                )
-                samples_us = parse_benchmark_output(
-                    stdout, args.python_samples, f"CPython {spec.name}"
-                )
-                lane_results[lane] = summarize_samples(samples_us, build_sec=0.0)
-
-            med = lane_results[lane]["median_us"]
-            print(f"    {lane:20s} -> median {med:11.2f} us  [verified]")
-
-        clang_med = lane_results.get("clang_o2", {}).get("median_us", 0.0)
-        py_med = lane_results.get("cpython", {}).get("median_us", 0.0)
-        ratios_vs_clang = {
-            lk: round(lv["median_us"] / clang_med, 4)
-            for lk, lv in lane_results.items()
-            if clang_med > 0
-        }
-        speedups_vs_py = {
-            lk: round(py_med / lv["median_us"], 4)
-            for lk, lv in lane_results.items()
-            if py_med > 0 and lv["median_us"] > 0
-        }
-
-        benchmark_rows.append(
-            {
-                "benchmark": spec.name,
-                "slug": spec.slug,
-                "tier": spec.tier,
-                "inner_param": spec.inner_param,
-                "batch": batch,
-                "expected_checksum": spec.expected_checksum,
-                "lanes": lane_results,
-                "ratio_vs_clang": ratios_vs_clang,
-                "speedup_vs_cpython": speedups_vs_py,
-            }
-        )
-
-    # 3. Aggregate suite geomeans & v1.8 AI-Better gate checks
-    geomean_vs_clang: Dict[str, float] = {}
-    geomean_speedup_py: Dict[str, float] = {}
-    for lane in selected_lanes:
-        r_clang = [
-            row["ratio_vs_clang"][lane]
-            for row in benchmark_rows
-            if lane in row["ratio_vs_clang"]
-        ]
-        s_py = [
-            row["speedup_vs_cpython"][lane]
-            for row in benchmark_rows
-            if lane in row["speedup_vs_cpython"]
-        ]
-        if r_clang:
-            geomean_vs_clang[lane] = round(geomean(r_clang), 4)
-        if s_py:
-            geomean_speedup_py[lane] = round(geomean(s_py), 4)
-
-    tq_tok_ratio_tot = float(
-        tokens_report["summary"]["total_ratios_o200k"]["talqor_vs_cpp"]
+    # 2b. Resolve core profile(s) after builds settle so CPU utilization isn't perturbed by compilers
+    selections = resolve_profile_selections(
+        args.core_profile,
+        args.cpu_affinity,
+        args.p_core,
+        args.e_core,
+        args.max_sibling_util,
     )
-    tq_clang_gm = geomean_vs_clang.get("talqor_llvm_o2", float("nan"))
+
+    profiles_out: Dict[str, Dict[str, object]] = {}
+    for s_idx, sel in enumerate(selections):
+        if s_idx > 0 and args.cooldown_sec > 0:
+            time.sleep(args.cooldown_sec)
+        key = sel.profile if sel.profile not in profiles_out else f"{sel.profile}_{sel.cpu_index}"
+        profiles_out[key] = run_profile_suite(
+            selection=sel,
+            specs=specs,
+            selected_lanes=selected_lanes,
+            built_bins=built_bins,
+            native_samples=args.samples,
+            python_samples=args.python_samples,
+            warmup=args.warmup,
+            rounds=args.rounds,
+            batch_scale=args.batch_scale,
+            timeout_sec=args.timeout,
+            gcc_env=gcc_env,
+            msvc_llvm_env=msvc_llvm_env,
+            python_bin=python_bin,
+        )
+
+    primary_profile = next(iter(profiles_out.keys()))
+    primary_data = profiles_out[primary_profile]
+    primary_summary = primary_data["summary"]
+
+    tq_tok_ratio_tot = float(tokens_report["summary"]["total_ratios_o200k"]["talqor_vs_cpp"])
+    tq_clang_gm = primary_summary["geomean_ratio_vs_clang"].get("talqor_llvm_o2", float("nan"))
 
     suite_label = (
         f"{len(specs)} Microbenchmarks"
@@ -1071,6 +1349,7 @@ def main() -> int:
 
     payload: Dict[str, object] = {
         "meta": {
+            "schema_version": 2,
             "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "suite": args.suite,
             "suite_label": suite_label,
@@ -1079,15 +1358,14 @@ def main() -> int:
             "native_samples": args.samples,
             "python_samples": args.python_samples,
             "warmup": args.warmup,
+            "rounds": args.rounds,
             "batch_scale": args.batch_scale,
+            "cold_build": cold_build,
             "talqor_short_version": args.title_tag or talqor_short_version,
             "thinlto_active": thinlto_active,
             "talqor_extra_flags": talqor_extra_flags,
-            "cpu_affinity": {
-                "spec": args.cpu_affinity,
-                "mask_hex": hex(affinity_mask) if affinity_mask is not None else None,
-                "cpu_index": affinity_cpu,
-            },
+            "primary_profile": primary_profile,
+            "cpu_affinity": primary_data["cpu_affinity"],
             "host": {
                 "system": platform.system(),
                 "release": platform.release(),
@@ -1096,8 +1374,7 @@ def main() -> int:
             "toolchains": toolchains,
         },
         "summary": {
-            "geomean_ratio_vs_clang": geomean_vs_clang,
-            "geomean_speedup_vs_cpython": geomean_speedup_py,
+            **primary_summary,
             "v18_gates_micro9": {
                 "token_total_vs_cpp_o200k": round(tq_tok_ratio_tot, 4),
                 "phase1_token_gate_le_0_82x_cpp": tq_tok_ratio_tot <= 0.82,
@@ -1115,8 +1392,11 @@ def main() -> int:
                 ),
             },
         },
+        "compile_by_lane": compile_by_lane,
+        "compile_summary": compile_summary,
+        "profiles": profiles_out,
         "tokens": tokens_report,
-        "benchmarks": benchmark_rows,
+        "benchmarks": primary_data["benchmarks"],
     }
 
     json_out = Path(args.json_out)

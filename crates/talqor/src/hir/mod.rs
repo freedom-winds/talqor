@@ -4613,4 +4613,568 @@ mod tests {
             erased_err.diagnostics
         );
     }
+
+    #[test]
+    fn mutable_capture_invalidates_narrowing_across_calls() {
+        // 1. Outer nullable local mutably captured by closure: invalidated after call inside `if x != none`
+        let bad_after_call = r#"
+            class BoxItem { val: int = 1 }
+            fn f() -> int {
+                let x: BoxItem? = BoxItem(1)
+                let mutate = fn () {
+                    x = none
+                }
+                if x != none {
+                    mutate()
+                    return x.val
+                }
+                return 0
+            }
+        "#;
+        let err = expect_hir_err(bad_after_call);
+        assert!(
+            err.diagnostics
+                .iter()
+                .any(|d| d.message.contains("cannot access member 'val' on nullable type")),
+            "expected nullable access error after mutating closure call, got {:?}",
+            err.diagnostics
+        );
+
+        // 2. Arbitrary user function call inside narrowed scope also invalidates mutably-captured `x`
+        let bad_after_helper = r#"
+            class BoxItem { val: int = 1 }
+            fn helper() {}
+            fn f() -> int {
+                let x: BoxItem? = BoxItem(1)
+                let mutate = fn () {
+                    x = none
+                }
+                if x != none {
+                    helper()
+                    return x.val
+                }
+                return 0
+            }
+        "#;
+        let err = expect_hir_err(bad_after_helper);
+        assert!(
+            err.diagnostics
+                .iter()
+                .any(|d| d.message.contains("cannot access member 'val' on nullable type")),
+            "expected nullable access error after helper call, got {:?}",
+            err.diagnostics
+        );
+
+        // 3. Fresh re-check `if x != none` after the call cleanly re-narrows `x`
+        let renarrow_ok = r#"
+            class BoxItem { val: int = 1 }
+            fn f() -> int {
+                let x: BoxItem? = BoxItem(1)
+                let mutate = fn () {
+                    x = none
+                }
+                if x != none {
+                    mutate()
+                    if x != none {
+                        return x.val
+                    }
+                }
+                return 0
+            }
+        "#;
+        let _ = source_to_hir(renarrow_ok);
+
+        // 4. Re-entrant closure mutating its own capture across a call inside `if x != none`
+        let bad_reentrant = r#"
+            class BoxItem { val: int = 1 }
+            fn helper() {}
+            fn f() -> int {
+                let x: BoxItem? = BoxItem(1)
+                let c = fn () -> int {
+                    if x != none {
+                        helper()
+                        let v = x.val
+                        x = none
+                        return v
+                    }
+                    return 0
+                }
+                return c()
+            }
+        "#;
+        let err = expect_hir_err(bad_reentrant);
+        assert!(
+            err.diagnostics
+                .iter()
+                .any(|d| d.message.contains("cannot access member 'val' on nullable type")),
+            "expected nullable access error on re-entrant mutable capture across call, got {:?}",
+            err.diagnostics
+        );
+
+        // 5. Closure defined INSIDE `if x != none` assigning `x = none`:
+        //    - must capture `x` with un-narrowed type `BoxItem?` (so `x = none` type-checks)
+        //    - must reject unguarded `x.val` after calling `mutate()`
+        let inside_if_bad = r#"
+            class BoxItem { val: int = 1 }
+            fn f() -> int {
+                let x: BoxItem? = BoxItem(1)
+                if x != none {
+                    let mutate = fn () {
+                        x = none
+                    }
+                    mutate()
+                    return x.val
+                }
+                return 0
+            }
+        "#;
+        let err = expect_hir_err(inside_if_bad);
+        assert_eq!(
+            err.diagnostics.len(),
+            1,
+            "expected only the post-call nullable error (not capture type mismatch), got {:?}",
+            err.diagnostics
+        );
+        assert!(
+            err.diagnostics[0]
+                .message
+                .contains("cannot access member 'val' on nullable type"),
+            "unexpected diagnostic: {:?}",
+            err.diagnostics[0]
+        );
+
+        // 6. Short-circuit `if x != none and mutate()` must reject unguarded `x.val`
+        let bad_short_circuit = r#"
+            class BoxItem { val: int = 1 }
+            fn f() -> int {
+                let x: BoxItem? = BoxItem(1)
+                let mutate = fn () -> bool {
+                    x = none
+                    return true
+                }
+                if x != none and mutate() {
+                    return x.val
+                }
+                return 0
+            }
+        "#;
+        let err = expect_hir_err(bad_short_circuit);
+        assert!(
+            err.diagnostics
+                .iter()
+                .any(|d| d.message.contains("cannot access member 'val' on nullable type")),
+            "expected nullable access error in short-circuit if condition, got {:?}",
+            err.diagnostics
+        );
+
+        // 7. Condition call after prior narrowing invalidates `then_body` too
+        let bad_cond_call = r#"
+            class BoxItem { val: int = 1 }
+            fn f() -> int {
+                let x: BoxItem? = BoxItem(1)
+                let mutate = fn () -> bool {
+                    x = none
+                    return true
+                }
+                if x != none {
+                    if mutate() {
+                        return x.val
+                    }
+                }
+                return 0
+            }
+        "#;
+        let err = expect_hir_err(bad_cond_call);
+        assert!(
+            err.diagnostics
+                .iter()
+                .any(|d| d.message.contains("cannot access member 'val' on nullable type")),
+            "expected nullable access error when condition invokes mutating closure, got {:?}",
+            err.diagnostics
+        );
+
+        // 8. `if mutate() and x != none { return x.val }` stays valid (null check is after call)
+        let ok_call_before_guard = r#"
+            class BoxItem { val: int = 1 }
+            fn f() -> int {
+                let x: BoxItem? = BoxItem(1)
+                let mutate = fn () -> bool {
+                    x = none
+                    return true
+                }
+                if mutate() and x != none {
+                    return x.val
+                }
+                return 0
+            }
+        "#;
+        let _ = source_to_hir(ok_call_before_guard);
+
+        // 9. Loop body with call invalidates mutably-captured outer nullable local before the call
+        let bad_while = r#"
+            class BoxItem { val: int = 1 }
+            fn f(flag: bool) -> int {
+                let x: BoxItem? = BoxItem(1)
+                let mutate = fn () {
+                    x = none
+                }
+                if x != none {
+                    while flag {
+                        let v = x.val
+                        mutate()
+                        return v
+                    }
+                }
+                return 0
+            }
+        "#;
+        let err = expect_hir_err(bad_while);
+        assert!(
+            err.diagnostics
+                .iter()
+                .any(|d| d.message.contains("cannot access member 'val' on nullable type")),
+            "expected nullable access error in while loop with call, got {:?}",
+            err.diagnostics
+        );
+
+        // 10. Non-captured nullable locals AND read-only captured locals stay narrowed across calls
+        //     (including same-named uncaptured local in another function!)
+        let legitimate_narrowing = r#"
+            class BoxItem { val: int = 1 }
+            fn pure_pred(b: BoxItem) -> bool {
+                return b.val > 0
+            }
+            fn helper() {}
+            fn has_mut_capture() -> int {
+                let x: BoxItem? = BoxItem(1)
+                let mutate = fn () {
+                    x = none
+                }
+                if x != none {
+                    mutate()
+                }
+                return 0
+            }
+            fn uncaptured_and_readonly() -> int {
+                let x: BoxItem? = BoxItem(2)
+                let y: BoxItem? = BoxItem(3)
+                let read_only = () => y
+                if x != none and pure_pred(x) {
+                    helper()
+                    let r = read_only()
+                    if y != none and r != none {
+                        helper()
+                        return x.val + y.val
+                    }
+                }
+                return 0
+            }
+        "#;
+        let _ = source_to_hir(legitimate_narrowing);
+    }
+
+    #[test]
+    fn mutable_capture_narrowing_adversarial_regressions() {
+        // Defect 1a: `BinaryOp::And` / `Or` must NOT restore vars invalidated while lowering `right`
+        let bad_and_restore = r#"
+            class BoxItem { val: int = 1 }
+            fn f(flag: bool) -> int {
+                let x: BoxItem? = BoxItem(1)
+                let mutate = fn () -> bool {
+                    x = none
+                    return true
+                }
+                if x != none {
+                    let ok = flag and mutate()
+                    if ok {
+                        return x.val
+                    }
+                    return x.val
+                }
+                return 0
+            }
+        "#;
+        let err = expect_hir_err(bad_and_restore);
+        assert!(
+            err.diagnostics
+                .iter()
+                .any(|d| d.message.contains("cannot access member 'val' on nullable type")),
+            "expected nullable error after `flag and mutate()`, got {:?}",
+            err.diagnostics
+        );
+
+        let bad_or_restore = r#"
+            class BoxItem { val: int = 1 }
+            fn f(flag: bool) -> int {
+                let x: BoxItem? = BoxItem(1)
+                let mutate = fn () -> bool {
+                    x = none
+                    return false
+                }
+                if x != none {
+                    let ok = flag or mutate()
+                    if ok {
+                        return x.val
+                    }
+                    return x.val
+                }
+                return 0
+            }
+        "#;
+        let err = expect_hir_err(bad_or_restore);
+        assert!(
+            err.diagnostics
+                .iter()
+                .any(|d| d.message.contains("cannot access member 'val' on nullable type")),
+            "expected nullable error after `flag or mutate()`, got {:?}",
+            err.diagnostics
+        );
+
+        // Defect 1b: nested `(flag and mutate()) and (x.val > 0)` must reject `x.val`
+        let bad_nested_and = r#"
+            class BoxItem { val: int = 1 }
+            fn f(flag: bool) -> int {
+                let x: BoxItem? = BoxItem(1)
+                let mutate = fn () -> bool {
+                    x = none
+                    return true
+                }
+                if x != none {
+                    if (flag and mutate()) and (x.val > 0) {
+                        return 1
+                    }
+                }
+                return 0
+            }
+        "#;
+        let err = expect_hir_err(bad_nested_and);
+        assert!(
+            err.diagnostics
+                .iter()
+                .any(|d| d.message.contains("cannot access member 'val' on nullable type")),
+            "expected nullable error in nested `(flag and mutate()) and (x.val > 0)`, got {:?}",
+            err.diagnostics
+        );
+
+        // Defect 2: `run_task(t)` must invalidate mutably-captured outer nullable local
+        let bad_run_task = r#"
+            class BoxItem { val: int = 1 }
+            async fn work() -> int { return 1 }
+            fn f() -> int {
+                let x: BoxItem? = BoxItem(1)
+                let mutate = fn () {
+                    x = none
+                }
+                if x != none {
+                    let t = work()
+                    let r = run_task(t)
+                    return x.val + r
+                }
+                return 0
+            }
+        "#;
+        let err = expect_hir_err(bad_run_task);
+        assert!(
+            err.diagnostics
+                .iter()
+                .any(|d| d.message.contains("cannot access member 'val' on nullable type")),
+            "expected nullable error after run_task, got {:?}",
+            err.diagnostics
+        );
+
+        // Defect 3a: arrow closure wrapping a nested mutator inside `if x != none`
+        //   must capture `x` un-narrowed (`BoxItem?`) and reject post-call `x.val`
+        let arrow_nested_mutator = r#"
+            class BoxItem { val: int = 1 }
+            fn f() -> int {
+                let x: BoxItem? = BoxItem(1)
+                if x != none {
+                    let mk = () => fn () {
+                        x = none
+                    }
+                    let m = mk()
+                    return x.val
+                }
+                return 0
+            }
+        "#;
+        let err = expect_hir_err(arrow_nested_mutator);
+        assert_eq!(
+            err.diagnostics.len(),
+            1,
+            "expected only the post-call nullable error (not capture type mismatch), got {:?}",
+            err.diagnostics
+        );
+        assert!(
+            err.diagnostics[0]
+                .message
+                .contains("cannot access member 'val' on nullable type"),
+            "unexpected diagnostic: {:?}",
+            err.diagnostics[0]
+        );
+
+        // Defect 3b: sibling reader closure reading outer mutably-captured `x` across call
+        let sibling_reader_bad = r#"
+            class BoxItem { val: int = 1 }
+            fn f() -> int {
+                let x: BoxItem? = BoxItem(1)
+                let mutate = fn () {
+                    x = none
+                }
+                let reader = fn () -> int {
+                    if x != none {
+                        mutate()
+                        return x.val
+                    }
+                    return 0
+                }
+                return reader()
+            }
+        "#;
+        let err = expect_hir_err(sibling_reader_bad);
+        assert!(
+            err.diagnostics
+                .iter()
+                .any(|d| d.message.contains("cannot access member 'val' on nullable type")),
+            "expected nullable error inside sibling reader closure, got {:?}",
+            err.diagnostics
+        );
+
+        // Defect 4: `try ... except { return ... } finally { return x.val }` and `try ... finally`
+        let bad_try_finally_diverge = r#"
+            class BoxItem { val: int = 1 }
+            fn f() -> int {
+                let x: BoxItem? = BoxItem(1)
+                let mutate = fn () {
+                    x = none
+                }
+                if x != none {
+                    try {
+                        mutate()
+                        x = BoxItem(2)
+                    } except (str e) {
+                        return 0
+                    } finally {
+                        return x.val
+                    }
+                }
+                return 0
+            }
+        "#;
+        let err = expect_hir_err(bad_try_finally_diverge);
+        assert!(
+            err.diagnostics
+                .iter()
+                .any(|d| d.message.contains("cannot access member 'val' on nullable type")),
+            "expected nullable error in finally after diverging except, got {:?}",
+            err.diagnostics
+        );
+
+        let bad_try_finally_no_except = r#"
+            class BoxItem { val: int = 1 }
+            fn f() -> int {
+                let x: BoxItem? = BoxItem(1)
+                let mutate = fn () {
+                    x = none
+                }
+                if x != none {
+                    try {
+                        mutate()
+                        x = BoxItem(2)
+                    } finally {
+                        return x.val
+                    }
+                }
+                return 0
+            }
+        "#;
+        let err = expect_hir_err(bad_try_finally_no_except);
+        assert!(
+            err.diagnostics
+                .iter()
+                .any(|d| d.message.contains("cannot access member 'val' on nullable type")),
+            "expected nullable error in finally with no except, got {:?}",
+            err.diagnostics
+        );
+
+        // Positive try/finally: untouched narrowed local stays narrowed inside `finally`
+        let ok_try_finally = r#"
+            class BoxItem { val: int = 1 }
+            fn f() -> int {
+                let x: BoxItem? = BoxItem(1)
+                if x != none {
+                    try {
+                        let a = x.val
+                    } finally {
+                        return x.val
+                    }
+                }
+                return 0
+            }
+        "#;
+        let _ = source_to_hir(ok_try_finally);
+
+        // Defect 5a: arrow param shadowing must NOT mark outer `x` as mutably captured
+        let ok_arrow_param_shadow = r#"
+            class BoxItem { val: int = 1 }
+            fn helper() {}
+            fn f() -> int {
+                let x: BoxItem? = BoxItem(1)
+                let mk = (x: BoxItem?) => fn () {
+                    x = none
+                }
+                if x != none {
+                    let m = mk(x)
+                    helper()
+                    return x.val
+                }
+                return 0
+            }
+        "#;
+        let _ = source_to_hir(ok_arrow_param_shadow);
+
+        // Defect 5b: inner-block `let x` mutated by closure must NOT invalidate outer uncaptured `x`
+        let ok_inner_block_shadow = r#"
+            class BoxItem { val: int = 1 }
+            fn helper() {}
+            fn f(flag: bool) -> int {
+                let x: BoxItem? = BoxItem(1)
+                if flag {
+                    let x: BoxItem? = BoxItem(2)
+                    let m = fn () {
+                        x = none
+                    }
+                    m()
+                }
+                if x != none {
+                    helper()
+                    return x.val
+                }
+                return 0
+            }
+        "#;
+        let _ = source_to_hir(ok_inner_block_shadow);
+
+        // Defect 5c: outer `x` mutably captured must NOT over-invalidate shadowed inner uncaptured `x`
+        let ok_outer_cap_inner_shadow = r#"
+            class BoxItem { val: int = 1 }
+            fn helper() {}
+            fn f(flag: bool) -> int {
+                let x: BoxItem? = BoxItem(1)
+                let m = fn () {
+                    x = none
+                }
+                m()
+                if flag {
+                    let x: BoxItem? = BoxItem(2)
+                    if x != none {
+                        helper()
+                        return x.val
+                    }
+                }
+                return 0
+            }
+        "#;
+        let _ = source_to_hir(ok_outer_cap_inner_shadow);
+    }
 }
