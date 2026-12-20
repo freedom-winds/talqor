@@ -76,11 +76,50 @@ pub const GC_FLAG_IN_COMPRESSED_SCC: u8 = 1 << 2;
 pub const GC_BUF_SLOT_OLD_BIT: u32 = 1 << 31;
 pub const GC_BUF_SLOT_INDEX_MASK: u32 = !GC_BUF_SLOT_OLD_BIT;
 
+/// Phase 5B Deliverable 2 scheduling budget modes (default = `COUPLED`, preserving Theorem 3B).
+pub const SSCC_MAJOR_BUDGET_COUPLED: i64 = 0;
+pub const SSCC_MAJOR_BUDGET_DECOUPLED: i64 = 1;
+pub const SSCC_MAJOR_BUDGET_FIXED: i64 = 2;
+/// Exponential minor-backoff upper cap (exact symmetric mirror of `GC_ADAPTIVE_MAX_THRESHOLD`).
+pub const SSCC_MINOR_BACKOFF_MAX: usize = 1 << 20;
+
 #[inline(always)]
 pub const fn sscc_minor_threshold(live_cycle_capable: usize) -> usize {
     let half = live_cycle_capable / 2;
     if half > SSCC_MIN_THRESHOLD {
         half
+    } else {
+        SSCC_MIN_THRESHOLD
+    }
+}
+
+#[inline(always)]
+pub const fn sscc_minor_threshold_with_backoff(
+    live_cycle_capable: usize,
+    adaptive_minor_threshold: usize,
+    minor_backoff: bool,
+) -> usize {
+    let base = sscc_minor_threshold(live_cycle_capable);
+    if !minor_backoff {
+        return base;
+    }
+    let m = if adaptive_minor_threshold > base {
+        adaptive_minor_threshold
+    } else {
+        base
+    };
+    if m > SSCC_MINOR_BACKOFF_MAX {
+        SSCC_MINOR_BACKOFF_MAX
+    } else {
+        m
+    }
+}
+
+#[inline(always)]
+pub const fn sscc_major_threshold_decoupled(live_cycle_capable: usize) -> usize {
+    let half_live = live_cycle_capable / 2;
+    if half_live > SSCC_MIN_THRESHOLD {
+        half_live
     } else {
         SSCC_MIN_THRESHOLD
     }
@@ -250,7 +289,12 @@ pub struct GenerationalWitnessState<S: GcSlotStore = MapSlotStore> {
     pub s_new: GcNodeBuffer<S, false>,
     pub s_old: GcNodeBuffer<S, true>,
     pub cycle_allocs_since_major: usize,
+    /// Monotonic count of cycle-capable allocations since startup/reset (used by fixed-index alignment).
+    pub total_cycle_allocs: u64,
+    pub s_new_peak: usize,
     pub s_old_peak: usize,
+    /// Opt-in `--sscc-minor-backoff` adaptive threshold (`0` means initial `SSCC_MIN_THRESHOLD`).
+    pub adaptive_minor_threshold: usize,
     /// Active nesting depth of embedded-`InlineStruct` mutating method calls (`#120` item 4).
     /// While `> 0`, `--sscc-compress-scc` compression is suppressed during GC so pre-witnessed
     /// children cannot be `compressed_discard`ed and uncompressed roots cannot be newly compressed.
@@ -280,7 +324,10 @@ impl<S: GcSlotStore> GenerationalWitnessState<S> {
         if self.s_old.contains(key) {
             return false;
         }
-        let (_, inserted) = self.s_new.insert(key);
+        let (new_len, inserted) = self.s_new.insert(key);
+        if new_len > self.s_new_peak {
+            self.s_new_peak = new_len;
+        }
         inserted
     }
 
@@ -332,14 +379,53 @@ impl<S: GcSlotStore> GenerationalWitnessState<S> {
         combined
     }
 
-    /// Zero-overhead amortized major trigger checked on cycle-capable allocation.
+    /// Zero-overhead amortized major trigger checked on cycle-capable allocation (default coupled mode).
     #[inline]
     pub fn note_cycle_alloc_needs_major(&mut self, live_cycle_capable: usize) -> bool {
-        if self.s_old.is_empty() {
-            return false;
+        self.note_cycle_alloc_needs_major_with_policy(
+            live_cycle_capable,
+            SSCC_MAJOR_BUDGET_COUPLED,
+            0,
+        )
+    }
+
+    /// Policy-parameterized cycle-capable allocation trigger supporting:
+    /// - `SSCC_MAJOR_BUDGET_COUPLED` (default): `max(4096, 2*|S_old|, L/2)` when `S_old != ∅`;
+    /// - `SSCC_MAJOR_BUDGET_DECOUPLED`: `max(4096, L/2)` independent of `|S_old|` when `S_old != ∅`;
+    /// - `SSCC_MAJOR_BUDGET_FIXED`: exact monotonic `total_cycle_allocs % fixed_interval == 0` when `W != ∅`.
+    #[inline]
+    pub fn note_cycle_alloc_needs_major_with_policy(
+        &mut self,
+        live_cycle_capable: usize,
+        major_budget_mode: i64,
+        fixed_interval: u64,
+    ) -> bool {
+        self.total_cycle_allocs = self.total_cycle_allocs.saturating_add(1);
+        match major_budget_mode {
+            SSCC_MAJOR_BUDGET_FIXED => {
+                if !self.s_old.is_empty() {
+                    self.cycle_allocs_since_major = self.cycle_allocs_since_major.saturating_add(1);
+                }
+                fixed_interval > 0
+                    && (self.total_cycle_allocs % fixed_interval) == 0
+                    && self.total_len() > 0
+            }
+            SSCC_MAJOR_BUDGET_DECOUPLED => {
+                if self.s_old.is_empty() {
+                    return false;
+                }
+                self.cycle_allocs_since_major = self.cycle_allocs_since_major.saturating_add(1);
+                self.cycle_allocs_since_major >= sscc_major_threshold_decoupled(live_cycle_capable)
+            }
+            _ => {
+                if self.s_old.is_empty() {
+                    return false;
+                }
+                self.cycle_allocs_since_major = self.cycle_allocs_since_major.saturating_add(1);
+                self.cycle_allocs_since_major
+                    >= sscc_major_threshold(self.s_old.len(), live_cycle_capable)
+            }
         }
-        self.cycle_allocs_since_major = self.cycle_allocs_since_major.saturating_add(1);
-        self.cycle_allocs_since_major >= sscc_major_threshold(self.s_old.len(), live_cycle_capable)
     }
 
     #[inline]
@@ -348,10 +434,85 @@ impl<S: GcSlotStore> GenerationalWitnessState<S> {
     }
 
     #[inline]
+    pub fn needs_minor_with_backoff(
+        &self,
+        live_cycle_capable: usize,
+        minor_backoff: bool,
+    ) -> bool {
+        self.s_new.len()
+            >= sscc_minor_threshold_with_backoff(
+                live_cycle_capable,
+                self.adaptive_minor_threshold,
+                minor_backoff,
+            )
+    }
+
+    #[inline]
+    pub fn effective_minor_threshold(
+        &self,
+        live_cycle_capable: usize,
+        minor_backoff: bool,
+    ) -> usize {
+        sscc_minor_threshold_with_backoff(
+            live_cycle_capable,
+            self.adaptive_minor_threshold,
+            minor_backoff,
+        )
+    }
+
+    /// Update adaptive minor threshold after a Minor GC when `--sscc-minor-backoff` is enabled
+    /// (symmetric mirror of `br-adaptive` in `runtime.rs`). Returns `(next_threshold, doubled)`.
+    #[inline]
+    pub fn update_minor_backoff_after_collect(
+        &mut self,
+        live_cycle_capable: usize,
+        reclaimed: usize,
+        total_visited: usize,
+    ) -> (usize, bool) {
+        let live_scaled = sscc_minor_threshold(live_cycle_capable);
+        let cur = self.adaptive_minor_threshold.max(SSCC_MIN_THRESHOLD);
+        let (next, doubled) = if reclaimed == 0 {
+            let n = cur
+                .saturating_mul(2)
+                .max(live_scaled)
+                .min(SSCC_MINOR_BACKOFF_MAX);
+            (n, n > cur)
+        } else if reclaimed.saturating_mul(4) >= total_visited {
+            let n = (cur / 2)
+                .max(live_scaled)
+                .max(SSCC_MIN_THRESHOLD)
+                .min(SSCC_MINOR_BACKOFF_MAX);
+            (n, false)
+        } else {
+            let n = cur.max(live_scaled).min(SSCC_MINOR_BACKOFF_MAX);
+            (n, false)
+        };
+        self.adaptive_minor_threshold = next;
+        (next, doubled)
+    }
+
+    #[inline]
     pub fn needs_major(&self, live_cycle_capable: usize) -> bool {
         !self.s_old.is_empty()
             && self.cycle_allocs_since_major
                 >= sscc_major_threshold(self.s_old.len(), live_cycle_capable)
+    }
+
+    #[inline]
+    pub fn needs_major_with_policy(
+        &self,
+        live_cycle_capable: usize,
+        major_budget_mode: i64,
+    ) -> bool {
+        match major_budget_mode {
+            SSCC_MAJOR_BUDGET_FIXED => false,
+            SSCC_MAJOR_BUDGET_DECOUPLED => {
+                !self.s_old.is_empty()
+                    && self.cycle_allocs_since_major
+                        >= sscc_major_threshold_decoupled(live_cycle_capable)
+            }
+            _ => self.needs_major(live_cycle_capable),
+        }
     }
 
     #[inline]
@@ -374,7 +535,10 @@ impl<S: GcSlotStore> GenerationalWitnessState<S> {
         self.s_new.clear();
         self.s_old.clear();
         self.cycle_allocs_since_major = 0;
+        self.total_cycle_allocs = 0;
+        self.s_new_peak = 0;
         self.s_old_peak = 0;
+        self.adaptive_minor_threshold = 0;
         self.compress_suppress_depth = 0;
     }
 }
@@ -1897,5 +2061,79 @@ mod tests {
         // 3. Dangling witness (rc == 0) is explicitly flagged.
         let dangling = verify_full_rescan_independent(&[c], |_| 0, |_| true, |_, _| {});
         assert_eq!(dangling.dangling_witnesses, vec![c]);
+    }
+
+    #[test]
+    fn phase5b_scheduling_decoupled_fixed_and_minor_backoff_policies() {
+        // 1. Coupled vs Decoupled: with |S_old| = 20_000 and L = 20_000,
+        //    coupled threshold = max(4096, 40_000, 10_000) = 40_000,
+        //    decoupled threshold = max(4096, 10_000) = 10_000.
+        assert_eq!(sscc_major_threshold(20_000, 20_000), 40_000);
+        assert_eq!(sscc_major_threshold_decoupled(20_000), 10_000);
+
+        let mut st_coupled: GenerationalWitnessState = GenerationalWitnessState::new();
+        let mut st_decoupled: GenerationalWitnessState = GenerationalWitnessState::new();
+        for i in 1..=20_000usize {
+            st_coupled.promote_to_old((5, i * 8));
+            st_decoupled.promote_to_old((5, i * 8));
+        }
+        let mut hit_coupled = None;
+        let mut hit_decoupled = None;
+        for step in 1..=45_000usize {
+            if hit_coupled.is_none()
+                && st_coupled.note_cycle_alloc_needs_major_with_policy(
+                    20_000,
+                    SSCC_MAJOR_BUDGET_COUPLED,
+                    0,
+                )
+            {
+                hit_coupled = Some(step);
+            }
+            if hit_decoupled.is_none()
+                && st_decoupled.note_cycle_alloc_needs_major_with_policy(
+                    20_000,
+                    SSCC_MAJOR_BUDGET_DECOUPLED,
+                    0,
+                )
+            {
+                hit_decoupled = Some(step);
+            }
+        }
+        assert_eq!(hit_coupled, Some(40_000));
+        assert_eq!(hit_decoupled, Some(10_000));
+
+        // 2. Fixed-index alignment fires identically regardless of |S_old| size.
+        let mut st_base: GenerationalWitnessState = GenerationalWitnessState::new();
+        let mut st_fvs: GenerationalWitnessState = GenerationalWitnessState::new();
+        for i in 1..=500usize {
+            st_base.promote_to_old((5, i * 8));
+        }
+        st_fvs.promote_to_old((5, 8)); // 500x smaller S_old
+        let mut hits_base = Vec::new();
+        let mut hits_fvs = Vec::new();
+        for step in 1..=250u64 {
+            if st_base.note_cycle_alloc_needs_major_with_policy(1000, SSCC_MAJOR_BUDGET_FIXED, 100) {
+                hits_base.push(step);
+            }
+            if st_fvs.note_cycle_alloc_needs_major_with_policy(1000, SSCC_MAJOR_BUDGET_FIXED, 100) {
+                hits_fvs.push(step);
+            }
+        }
+        assert_eq!(hits_base, vec![100, 200]);
+        assert_eq!(hits_fvs, vec![100, 200]);
+        assert!(!st_base.needs_major_with_policy(10, SSCC_MAJOR_BUDGET_FIXED));
+
+        // 3. Minor backoff: doubles on reclaimed==0 up to 1<<20, halves on >=25% yield, untouched when off.
+        let mut st_bo: GenerationalWitnessState = GenerationalWitnessState::new();
+        assert_eq!(st_bo.effective_minor_threshold(100, false), SSCC_MIN_THRESHOLD);
+        assert_eq!(st_bo.effective_minor_threshold(100, true), SSCC_MIN_THRESHOLD);
+        let (t1, d1) = st_bo.update_minor_backoff_after_collect(100, 0, 4096);
+        assert_eq!((t1, d1), (8192, true));
+        assert_eq!(st_bo.effective_minor_threshold(100, false), SSCC_MIN_THRESHOLD);
+        assert_eq!(st_bo.effective_minor_threshold(100, true), 8192);
+        let (t2, d2) = st_bo.update_minor_backoff_after_collect(100, 0, 8192);
+        assert_eq!((t2, d2), (16384, true));
+        let (t3, d3) = st_bo.update_minor_backoff_after_collect(100, 5000, 16384);
+        assert_eq!((t3, d3), (8192, false));
     }
 }

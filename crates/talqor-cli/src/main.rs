@@ -156,12 +156,17 @@ Options for build:
   --no-mid-opt              Ablation: disable Layer 2 MidMIR optimizer (SCCP/Inliner/GVN/LICM/BCE)
   --no-ownership-opt        Ablation: disable Layer 2 ownership/ARC transforms (Move ABI, forwarding, destructive take)
   --no-layer2               Ablation: disable all Layer 2 optimizations (--no-mid-opt + --no-ownership-opt)
-  --sscc-elision=<full|type-scc|none>
+  --sscc-elision=<full|type-scc-leaf-fresh|type-scc-leaf|type-scc|none>
                             Ablation: select compile-time SSCC witness elision mode (default: full)
   --no-sscc-elision         Ablation: alias for --sscc-elision=none (emit all dynamic witnesses)
   --sscc-compress-scc       Opt-in SSCC mode: retain one representative per surviving cyclic SCC in S_old
   --sscc-compress-fvs       Opt-in SSCC mode (Major GC only): 3-color DFS-FVS safe witness compression (default: off)
   --sscc-adj=<legacy|csr>   Ablation: select GC subgraph adjacency representation (default: csr)
+  --sscc-major-budget=<coupled|decoupled|fixed>
+                            Opt-in SSCC scheduling ablation: Major GC budget mode (default: coupled)
+  --sscc-major-fixed-interval=<N>
+                            Opt-in SSCC scheduling ablation: cycle-capable alloc interval for fixed Major (default: 0)
+  --sscc-minor-backoff      Opt-in SSCC scheduling ablation: enable Minor empty-collection backoff (default: off)
   --sscc-diag-cycles        Opt-in SSCC mode: emit witness-site diagnostics when cycles are collected
   --no-scalar-ssa           Deprecated no-op (legacy scalar SSA pass removed; use --no-mid-opt)
   --no-inlining             Disable O2 helper inlining
@@ -215,7 +220,7 @@ fn cmd_run(args: &[String]) {
         }
         if arg.starts_with('-') {
             eprintln!("error: unknown run option '{}'", arg);
-            eprintln!("usage: talqor run <file.tq> [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings] [--mir-stats|--mir-stats-json] [--runtime-counters-json] [--cycle-collector=br-fixed|br-adaptive|sscc] [--allocator=system|slab] [--no-compact-list] [--no-inline-list-release] [--no-layer1] [--no-mid-opt] [--no-ownership-opt] [--no-layer2] [--no-sscc-elision] [--sscc-elision=full|type-scc|none] [--sscc-compress-scc] [--sscc-compress-fvs] [--sscc-adj=legacy|csr] [--sscc-diag-cycles] [--talqor-profile-generate[=path]] [--talqor-profile-use=<path>] [--no-scalar-ssa] [--no-inlining] [--no-ip-specialization] [--no-runtime-intrinsics] [--no-sroa] [--no-bounds] [--no-container-fusion] [--no-string-builder]");
+            eprintln!("usage: talqor run <file.tq> [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings] [--mir-stats|--mir-stats-json] [--runtime-counters-json] [--cycle-collector=br-fixed|br-adaptive|sscc] [--allocator=system|slab] [--no-compact-list] [--no-inline-list-release] [--no-layer1] [--no-mid-opt] [--no-ownership-opt] [--no-layer2] [--no-sscc-elision] [--sscc-elision=full|type-scc-leaf-fresh|type-scc-leaf|type-scc|none] [--sscc-compress-scc] [--sscc-compress-fvs] [--sscc-adj=legacy|csr] [--sscc-diag-cycles] [--talqor-profile-generate[=path]] [--talqor-profile-use=<path>] [--no-scalar-ssa] [--no-inlining] [--no-ip-specialization] [--no-runtime-intrinsics] [--no-sroa] [--no-bounds] [--no-container-fusion] [--no-string-builder]");
             process::exit(1);
         }
         if input_path.is_some() {
@@ -227,7 +232,7 @@ fn cmd_run(args: &[String]) {
 
     let Some(input_path) = input_path else {
         eprintln!("error: no input file specified");
-        eprintln!("usage: talqor run <file.tq> [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings] [--mir-stats|--mir-stats-json] [--runtime-counters-json] [--cycle-collector=br-fixed|br-adaptive|sscc] [--allocator=system|slab] [--no-compact-list] [--no-inline-list-release] [--no-layer1] [--no-mid-opt] [--no-ownership-opt] [--no-layer2] [--no-sscc-elision] [--sscc-elision=full|type-scc|none] [--sscc-compress-scc] [--sscc-compress-fvs] [--sscc-adj=legacy|csr] [--sscc-diag-cycles] [--talqor-profile-generate[=path]] [--talqor-profile-use=<path>] [--no-scalar-ssa] [--no-inlining] [--no-ip-specialization] [--no-runtime-intrinsics] [--no-sroa] [--no-bounds] [--no-container-fusion] [--no-string-builder]");
+        eprintln!("usage: talqor run <file.tq> [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings] [--mir-stats|--mir-stats-json] [--runtime-counters-json] [--cycle-collector=br-fixed|br-adaptive|sscc] [--allocator=system|slab] [--no-compact-list] [--no-inline-list-release] [--no-layer1] [--no-mid-opt] [--no-ownership-opt] [--no-layer2] [--no-sscc-elision] [--sscc-elision=full|type-scc-leaf-fresh|type-scc-leaf|type-scc|none] [--sscc-compress-scc] [--sscc-compress-fvs] [--sscc-adj=legacy|csr] [--sscc-diag-cycles] [--talqor-profile-generate[=path]] [--talqor-profile-use=<path>] [--no-scalar-ssa] [--no-inlining] [--no-ip-specialization] [--no-runtime-intrinsics] [--no-sroa] [--no-bounds] [--no-container-fusion] [--no-string-builder]");
         process::exit(1);
     };
 
@@ -443,6 +448,9 @@ fn cmd_build(args: &[String]) {
                     "sscc_compress_scc": options.runtime.sscc_compress_scc,
                     "sscc_compress_fvs": options.runtime.sscc_compress_fvs,
                     "gc_adj_mode": options.runtime.gc_adj_mode.as_cli_value(),
+                    "sscc_major_budget": options.runtime.sscc_major_budget.as_cli_value(),
+                    "sscc_major_fixed_interval": options.runtime.sscc_major_fixed_interval,
+                    "sscc_minor_backoff": options.runtime.sscc_minor_backoff,
                     "sscc_diag_cycles": options.runtime.sscc_diag_cycles,
                     "runtime_counters_json": matches!(
                         options.runtime_counters,
@@ -479,7 +487,7 @@ fn cmd_build(args: &[String]) {
 }
 
 fn build_usage() -> &'static str {
-    "usage: talqor build <file.tq> [-o output] [--backend=cranelift|llvm] [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings] [--mir-stats|--mir-stats-json] [--runtime-counters-json] [--cycle-collector=br-fixed|br-adaptive|sscc] [--allocator=system|slab] [--no-compact-list] [--no-inline-list-release] [--no-layer1] [--no-mid-opt] [--no-ownership-opt] [--no-layer2] [--no-sscc-elision] [--sscc-elision=full|type-scc|none] [--sscc-compress-scc] [--sscc-compress-fvs] [--sscc-adj=legacy|csr] [--sscc-diag-cycles] [--talqor-profile-generate[=path]] [--talqor-profile-use=<path>] [--no-scalar-ssa] [--no-inlining] [--no-ip-specialization] [--no-runtime-intrinsics] [--no-sroa] [--no-bounds] [--no-container-fusion] [--no-string-builder] [--llvm-opt=O2|O3] [--cpu=generic|native|...] [--fast-math] [--lto|--thinlto] [--pgo-generate[=path]] [--pgo-use=<profdata>] [--build-report-json]"
+    "usage: talqor build <file.tq> [-o output] [--backend=cranelift|llvm] [-O0|-O1|-O2] [--dump-mir] [--dump-mir-after-each-pass] [--timings] [--mir-stats|--mir-stats-json] [--runtime-counters-json] [--cycle-collector=br-fixed|br-adaptive|sscc] [--allocator=system|slab] [--no-compact-list] [--no-inline-list-release] [--no-layer1] [--no-mid-opt] [--no-ownership-opt] [--no-layer2] [--no-sscc-elision] [--sscc-elision=full|type-scc-leaf-fresh|type-scc-leaf|type-scc|none] [--sscc-compress-scc] [--sscc-compress-fvs] [--sscc-adj=legacy|csr] [--sscc-diag-cycles] [--talqor-profile-generate[=path]] [--talqor-profile-use=<path>] [--no-scalar-ssa] [--no-inlining] [--no-ip-specialization] [--no-runtime-intrinsics] [--no-sroa] [--no-bounds] [--no-container-fusion] [--no-string-builder] [--llvm-opt=O2|O3] [--cpu=generic|native|...] [--fast-math] [--lto|--thinlto] [--pgo-generate[=path]] [--pgo-use=<profdata>] [--build-report-json]"
 }
 
 fn llvm_build_label(backend: Backend, options: &talqor::CompilationOptions) -> String {
@@ -581,12 +589,40 @@ fn apply_compile_flag(arg: &str, options: &mut talqor::CompilationOptions) -> bo
         return true;
     }
 
+    if let Some(value) = arg.strip_prefix("--sscc-major-budget=") {
+        options.runtime.sscc_major_budget = match talqor::SsccMajorBudgetMode::from_cli_value(value) {
+            Some(mode) => mode,
+            None => {
+                eprintln!(
+                    "error: unknown --sscc-major-budget '{}' (expected coupled|decoupled|fixed)",
+                    value
+                );
+                process::exit(1);
+            }
+        };
+        return true;
+    }
+
+    if let Some(value) = arg.strip_prefix("--sscc-major-fixed-interval=") {
+        options.runtime.sscc_major_fixed_interval = match value.parse::<u64>() {
+            Ok(n) => n,
+            Err(_) => {
+                eprintln!(
+                    "error: invalid --sscc-major-fixed-interval '{}' (expected non-negative integer)",
+                    value
+                );
+                process::exit(1);
+            }
+        };
+        return true;
+    }
+
     if let Some(value) = arg.strip_prefix("--sscc-elision=") {
         let mode = match talqor::SsccElisionMode::from_cli_value(value) {
             Some(mode) => mode,
             None => {
                 eprintln!(
-                    "error: unknown --sscc-elision '{}' (expected full|type-scc|none)",
+                    "error: unknown --sscc-elision '{}' (expected full|type-scc-leaf-fresh|type-scc-leaf|type-scc|none)",
                     value
                 );
                 process::exit(1);
@@ -677,6 +713,10 @@ fn apply_compile_flag(arg: &str, options: &mut talqor::CompilationOptions) -> bo
         }
         "--sscc-compress-fvs" => {
             options.runtime.sscc_compress_fvs = true;
+            true
+        }
+        "--sscc-minor-backoff" => {
+            options.runtime.sscc_minor_backoff = true;
             true
         }
         "--sscc-diag-cycles" => {
@@ -1142,12 +1182,16 @@ fn aot_wrapper_source(options: &talqor::CompilationOptions) -> String {
     let sscc_diag = options.runtime.sscc_diag_cycles_abi_i64();
     let sscc_fvs = options.runtime.sscc_compress_fvs_abi_i64();
     let gc_adj = options.runtime.gc_adj_mode_abi_i64();
+    let sscc_major_budget = options.runtime.sscc_major_budget_abi_i64();
+    let sscc_major_fixed = options.runtime.sscc_major_fixed_interval_abi_i64();
+    let sscc_minor_backoff = options.runtime.sscc_minor_backoff_abi_i64();
     if matches!(options.runtime_counters, talqor::RuntimeCountersOutput::Json) {
         format!(
             "extern \"C\" {{\n\
              \x20   fn talqor_rt_configure(cycle_collector: i64, allocator: i64, compact_list: i64);\n\
              \x20   fn talqor_rt_configure_sscc(compress_scc: i64, diag_cycles: i64);\n\
              \x20   fn talqor_rt_configure_sscc_ext(compress_fvs: i64, adj_mode: i64);\n\
+             \x20   fn talqor_rt_configure_sscc_schedule(major_budget_mode: i64, fixed_alloc_interval: i64, minor_backoff: i64);\n\
              \x20   fn talqor_rt_apply_env_overrides();\n\
              \x20   fn talqor_runtime_counters_reset();\n\
              \x20   fn talqor_runtime_counters_enable(enabled: i64);\n\
@@ -1159,6 +1203,7 @@ fn aot_wrapper_source(options: &talqor::CompilationOptions) -> String {
              \x20       talqor_rt_configure({cc}, {alloc}, {compact});\n\
              \x20       talqor_rt_configure_sscc({sscc_compress}, {sscc_diag});\n\
              \x20       talqor_rt_configure_sscc_ext({sscc_fvs}, {gc_adj});\n\
+             \x20       talqor_rt_configure_sscc_schedule({sscc_major_budget}, {sscc_major_fixed}, {sscc_minor_backoff});\n\
              \x20       talqor_rt_apply_env_overrides();\n\
              \x20       talqor_runtime_counters_reset();\n\
              \x20       talqor_runtime_counters_enable(1);\n\
@@ -1174,6 +1219,7 @@ fn aot_wrapper_source(options: &talqor::CompilationOptions) -> String {
              \x20   fn talqor_rt_configure(cycle_collector: i64, allocator: i64, compact_list: i64);\n\
              \x20   fn talqor_rt_configure_sscc(compress_scc: i64, diag_cycles: i64);\n\
              \x20   fn talqor_rt_configure_sscc_ext(compress_fvs: i64, adj_mode: i64);\n\
+             \x20   fn talqor_rt_configure_sscc_schedule(major_budget_mode: i64, fixed_alloc_interval: i64, minor_backoff: i64);\n\
              \x20   fn talqor_rt_apply_env_overrides();\n\
              \x20   fn __talqor_main();\n\
              }}\n\
@@ -1182,6 +1228,7 @@ fn aot_wrapper_source(options: &talqor::CompilationOptions) -> String {
              \x20       talqor_rt_configure({cc}, {alloc}, {compact});\n\
              \x20       talqor_rt_configure_sscc({sscc_compress}, {sscc_diag});\n\
              \x20       talqor_rt_configure_sscc_ext({sscc_fvs}, {gc_adj});\n\
+             \x20       talqor_rt_configure_sscc_schedule({sscc_major_budget}, {sscc_major_fixed}, {sscc_minor_backoff});\n\
              \x20       talqor_rt_apply_env_overrides();\n\
              \x20       __talqor_main();\n\
              \x20   }}\n\
@@ -1528,6 +1575,32 @@ mod runtime_lto_tests {
             layer2_off.optimize.effective_sscc_elision_mode(),
             talqor::SsccElisionMode::TypeSccOnly
         );
+        assert_eq!(
+            layer2_off.optimize.effective_sscc_elision_mode().as_cli_value(),
+            "type-scc"
+        );
+
+        assert!(apply_compile_flag("--sscc-elision=type-scc-leaf", &mut layer2_off));
+        assert!(layer2_off.optimize.enable_sscc_elision);
+        assert_eq!(
+            layer2_off.optimize.effective_sscc_elision_mode(),
+            talqor::SsccElisionMode::TypeSccLeaf
+        );
+        assert_eq!(
+            layer2_off.optimize.effective_sscc_elision_mode().as_cli_value(),
+            "type-scc-leaf"
+        );
+
+        assert!(apply_compile_flag("--sscc-elision=type-scc-leaf-fresh", &mut layer2_off));
+        assert!(layer2_off.optimize.enable_sscc_elision);
+        assert_eq!(
+            layer2_off.optimize.effective_sscc_elision_mode(),
+            talqor::SsccElisionMode::TypeSccLeafFresh
+        );
+        assert_eq!(
+            layer2_off.optimize.effective_sscc_elision_mode().as_cli_value(),
+            "type-scc-leaf-fresh"
+        );
 
         assert!(apply_compile_flag("--sscc-elision=full", &mut layer2_off));
         assert!(layer2_off.optimize.enable_sscc_elision);
@@ -1564,5 +1637,29 @@ mod runtime_lto_tests {
         assert_eq!(layer2_off.runtime.gc_adj_mode, talqor::GcAdjMode::Legacy);
         let ext_wrapper = aot_wrapper_source(&layer2_off);
         assert!(ext_wrapper.contains("talqor_rt_configure_sscc_ext(1, 0);"));
+        assert!(ext_wrapper.contains("talqor_rt_configure_sscc_schedule(0, 0, 0);"));
+
+        assert_eq!(
+            layer2_off.runtime.sscc_major_budget,
+            talqor::SsccMajorBudgetMode::Coupled
+        );
+        assert_eq!(layer2_off.runtime.sscc_major_fixed_interval, 0);
+        assert!(!layer2_off.runtime.sscc_minor_backoff);
+        assert!(apply_compile_flag("--sscc-major-budget=decoupled", &mut layer2_off));
+        assert_eq!(
+            layer2_off.runtime.sscc_major_budget,
+            talqor::SsccMajorBudgetMode::Decoupled
+        );
+        assert!(apply_compile_flag("--sscc-major-budget=fixed", &mut layer2_off));
+        assert!(apply_compile_flag("--sscc-major-fixed-interval=4096", &mut layer2_off));
+        assert!(apply_compile_flag("--sscc-minor-backoff", &mut layer2_off));
+        assert_eq!(
+            layer2_off.runtime.sscc_major_budget,
+            talqor::SsccMajorBudgetMode::Fixed
+        );
+        assert_eq!(layer2_off.runtime.sscc_major_fixed_interval, 4096);
+        assert!(layer2_off.runtime.sscc_minor_backoff);
+        let sched_wrapper = aot_wrapper_source(&layer2_off);
+        assert!(sched_wrapper.contains("talqor_rt_configure_sscc_schedule(2, 4096, 1);"));
     }
 }

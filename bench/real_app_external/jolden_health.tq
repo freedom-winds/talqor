@@ -1,0 +1,511 @@
+// External Benchmark 2: Olden / JOlden `Health` Discrete-Event Hospital Simulation
+//
+// External provenance:
+//   - Anne Rogers, Martin C. Carlisle, John Reppy, and Laurie Hendren,
+//     "Supporting Dynamic Data Structures on Distributed-Memory Machines,"
+//     ACM Transactions on Programming Languages and Systems (TOPLAS),
+//     17(2):233-263, March 1995. (Original Olden `health` benchmark.)
+//   - Brendon Cahoon and Kathryn S. McKinley, "Data Flow Analysis for Software
+//     Prefetching Linked Data Structures in Java," Proc. PACT '01, pp. 280-291,
+//     2001. DOI: 10.1109/PACT.2001.953309. (JOlden object-oriented port.)
+//
+// Adaptation note (exact parity disclosure):
+//   - Preserves the 4-ary Village tree, Hospital queues (`waiting`, `assess`,
+//     `inside`, `up`), personnel = 2^(level-1), assess_time = 3, inside_time = 10,
+//     exact Park-Miller Lehmer PRNG (`IA=16807, IM=2147483647, IQ=127773, IR=2836`),
+//     and discrete-step migration rules.
+//   - Replaces floating-point probability thresholds (`0.1`, `0.666`) with exact
+//     integer cutoffs (`PM_IM / 10`, `(PM_IM * 2) / 3`) for bit-for-bit C++17 parity.
+//   - Models all links (`Village.back`, circular sentinel `ListNode.{next,prev}`,
+//     `Patient.home_village`) as genuine strong cyclic references; discharged
+//     patients unlink cleanly, while the hierarchical cyclic village/hospital/queue
+//     graph persists across all `time` steps and is dropped automatically at episode end.
+//
+//   NOTE on complementarity with `quad_edge_delaunay`:
+//     - `jolden_health` primarily stresses LONG-LIVED cyclic survival (`S_old`
+//       pressure + store-barrier filtering under continuous short-lived patient churn).
+//     - `quad_edge_delaunay` additionally generates massive amounts of UNREACHABLE
+//       cyclic garbage (detached QuadEdge 4-cycles on every `DeleteEdge`).
+//
+// CLI arguments:
+//   arg 1: samples     (default 3)
+//   arg 2: warmup      (default 1)
+//   arg 3: max_level   (default 5 -> 341 villages; 6 -> 1365 villages)
+//   arg 4: max_time    (default 500; discrete simulation timesteps)
+//   arg 5: seed        (default 19950301)
+
+from sys import arg_count, arg_at
+from time import now_ns
+
+const MASK30 = 1073741823
+const PM_IA = 16807
+const PM_IM = 2147483647
+const PM_IQ = 127773
+const PM_IR = 2836
+const STAY_THRESHOLD = 214748364      // ~10% transfer up (floor(PM_IM / 10))
+const ARRIVAL_THRESHOLD = 1431655764  // ~33.3% arrival rate (floor(2 * PM_IM / 3))
+const ASSESS_TIME = 3
+const INSIDE_TIME = 10
+
+fn bit_xor(a: int, b: int) -> int {
+    return (a | b) - (a & b)
+}
+
+fn mix_hash(acc: int, val: int) -> int {
+    let v = val & MASK30
+    let h = (bit_xor(acc, v) * 265443576) & MASK30
+    h = (bit_xor(h, h >> 11) + v + 1315423911) & MASK30
+    return h
+}
+
+fn clamp_int(v: int, lo: int, hi: int) -> int {
+    if v < lo {
+        return lo
+    }
+    if v > hi {
+        return hi
+    }
+    return v
+}
+
+fn my_rand(idum: int) -> int {
+    let s = idum
+    if s <= 0 {
+        s = 123456789
+    }
+    let k = s / PM_IQ
+    s = PM_IA * (s - k * PM_IQ) - PM_IR * k
+    if s < 0 {
+        s = s + PM_IM
+    }
+    return s
+}
+
+class Patient {
+    id: int
+    hosps_visited: int
+    time: int
+    time_left: int
+    home_village: Village? = none
+
+    fn _init(id: int, home: Village) {
+        self.id = id
+        self.hosps_visited = 0
+        self.time = 0
+        self.time_left = 0
+        self.home_village = home
+    }
+}
+
+class ListNode {
+    patient: Patient? = none
+    next: ListNode? = none
+    prev: ListNode? = none
+
+    fn _init(patient: Patient?) {
+        self.patient = patient
+        self.next = none
+        self.prev = none
+    }
+}
+
+class PatientList {
+    head: ListNode
+    count: int
+
+    fn _init() {
+        let sentinel = ListNode(none)
+        sentinel.next = sentinel
+        sentinel.prev = sentinel
+        self.head = sentinel
+        self.count = 0
+    }
+
+    fn is_empty() -> bool {
+        return self.count == 0
+    }
+
+    fn push_back(p: Patient) {
+        let node = ListNode(p)
+        let tail = req_node(self.head.prev)
+        node.next = self.head
+        node.prev = tail
+        tail.next = node
+        self.head.prev = node
+        self.count += 1
+    }
+
+    fn pop_front() -> Patient? {
+        if self.count == 0 {
+            return none
+        }
+        let first = req_node(self.head.next)
+        let second = req_node(first.next)
+        self.head.next = second
+        second.prev = self.head
+        first.next = none
+        first.prev = none
+        self.count -= 1
+        let p = first.patient
+        first.patient = none
+        return p
+    }
+
+    fn unlink_node(node: ListNode) -> ListNode {
+        let nxt = req_node(node.next)
+        let prv = req_node(node.prev)
+        prv.next = nxt
+        nxt.prev = prv
+        node.next = none
+        node.prev = none
+        node.patient = none
+        self.count -= 1
+        return nxt
+    }
+}
+
+fn req_node(n: ListNode?) -> ListNode {
+    if n != none {
+        return n
+    }
+    giveup "Unexpected null ListNode pointer"
+}
+
+fn req_patient(p: Patient?) -> Patient {
+    if p != none {
+        return p
+    }
+    giveup "Unexpected null Patient pointer"
+}
+
+class Hospital {
+    personnel: int
+    free_personnel: int
+    num_waiting_patients: int
+    waiting: PatientList
+    assess: PatientList
+    inside: PatientList
+    up: PatientList
+    total_patients: int
+    total_time: int
+    total_hosps: int
+
+    fn _init(level: int) {
+        let p = 1 << (level - 1)
+        self.personnel = p
+        self.free_personnel = p
+        self.num_waiting_patients = 0
+        self.waiting = PatientList()
+        self.assess = PatientList()
+        self.inside = PatientList()
+        self.up = PatientList()
+        self.total_patients = 0
+        self.total_time = 0
+        self.total_hosps = 0
+    }
+}
+
+class Village {
+    level: int
+    label: int
+    seed: int
+    back: Village? = none
+    forward: list[Village]
+    hosp: Hospital
+
+    fn _init(level: int, label: int, back: Village?, seed: int) {
+        self.level = level
+        self.label = label
+        self.seed = seed
+        self.back = back
+        self.forward = []
+        self.hosp = Hospital(level)
+    }
+}
+
+class SimStats {
+    villages: int
+    generated: int
+    discharged: int
+    transferred_up: int
+    assessments: int
+    admissions: int
+    hosps_visited: int
+    patient_time: int
+    next_patient_id: int
+
+    fn _init() {
+        self.villages = 0
+        self.generated = 0
+        self.discharged = 0
+        self.transferred_up = 0
+        self.assessments = 0
+        self.admissions = 0
+        self.hosps_visited = 0
+        self.patient_time = 0
+        self.next_patient_id = 1
+    }
+}
+
+fn create_village(level: int, label: int, back: Village?, seed: int, stats: SimStats) -> Village {
+    let v = Village(level, label, back, seed)
+    stats.villages += 1
+    if level > 1 {
+        for i in 0..4 {
+            let child_seed = (seed * (i + 3) + label * 17 + i + 1) % PM_IM
+            if child_seed <= 0 {
+                child_seed = 1234567 + i
+            }
+            let child = create_village(level - 1, label * 4 + i + 1, v, child_seed, stats)
+            append(v.forward, child)
+        }
+    }
+    return v
+}
+
+fn put_in_hospital(hosp: Hospital, p: Patient, stats: SimStats) {
+    p.hosps_visited += 1
+    if hosp.free_personnel > 0 {
+        hosp.free_personnel -= 1
+        p.time += ASSESS_TIME
+        p.time_left = ASSESS_TIME
+        hosp.assess.push_back(p)
+        stats.assessments += 1
+    } else {
+        hosp.num_waiting_patients += 1
+        hosp.waiting.push_back(p)
+    }
+}
+
+fn check_patients_inside(hosp: Hospital, stats: SimStats) {
+    let cur = req_node(hosp.inside.head.next)
+    while cur != hosp.inside.head {
+        let p = req_patient(cur.patient)
+        p.time_left -= 1
+        if p.time_left == 0 {
+            hosp.free_personnel += 1
+            hosp.total_patients += 1
+            hosp.total_time += p.time
+            hosp.total_hosps += p.hosps_visited
+            stats.discharged += 1
+            stats.patient_time += p.time
+            stats.hosps_visited += p.hosps_visited
+            cur = hosp.inside.unlink_node(cur)
+        } else {
+            cur = req_node(cur.next)
+        }
+    }
+}
+
+fn check_patients_assess(v: Village, stats: SimStats) {
+    let hosp = v.hosp
+    let cur = req_node(hosp.assess.head.next)
+    while cur != hosp.assess.head {
+        let p = req_patient(cur.patient)
+        p.time_left -= 1
+        if p.time_left == 0 {
+            let r = my_rand(v.seed)
+            v.seed = r
+            let stay = (r > STAY_THRESHOLD) || (v.back == none)
+            if stay {
+                p.time += INSIDE_TIME
+                p.time_left = INSIDE_TIME
+                hosp.inside.push_back(p)
+                stats.admissions += 1
+            } else {
+                hosp.free_personnel += 1
+                p.time += 1
+                hosp.up.push_back(p)
+                stats.transferred_up += 1
+            }
+            cur = hosp.assess.unlink_node(cur)
+        } else {
+            cur = req_node(cur.next)
+        }
+    }
+}
+
+fn check_patients_waiting(hosp: Hospital, stats: SimStats) {
+    while hosp.free_personnel > 0 && not hosp.waiting.is_empty() {
+        let p_opt = hosp.waiting.pop_front()
+        if p_opt == none {
+            break
+        }
+        let p = req_patient(p_opt)
+        hosp.free_personnel -= 1
+        hosp.num_waiting_patients -= 1
+        p.time += ASSESS_TIME
+        p.time_left = ASSESS_TIME
+        hosp.assess.push_back(p)
+        stats.assessments += 1
+    }
+}
+
+fn generate_patient(v: Village, stats: SimStats) {
+    let r = my_rand(v.seed)
+    v.seed = r
+    if r > ARRIVAL_THRESHOLD {
+        let pid = stats.next_patient_id
+        stats.next_patient_id += 1
+        let p = Patient(pid, v)
+        stats.generated += 1
+        put_in_hospital(v.hosp, p, stats)
+    }
+}
+
+fn sim_village(v: Village, stats: SimStats) {
+    let hosp = v.hosp
+    let n_children = len(v.forward)
+    for i in 0..n_children {
+        let child = v.forward[i]
+        sim_village(child, stats)
+        // Drain patients transferred up from child hospital into this hospital.
+        while not child.hosp.up.is_empty() {
+            let p_opt = child.hosp.up.pop_front()
+            if p_opt != none {
+                put_in_hospital(hosp, req_patient(p_opt), stats)
+            }
+        }
+    }
+
+    check_patients_inside(hosp, stats)
+    check_patients_assess(v, stats)
+    check_patients_waiting(hosp, stats)
+    generate_patient(v, stats)
+}
+
+fn gather_results(v: Village, out_acc: list[int]) {
+    for i in 0..len(v.forward) {
+        gather_results(v.forward[i], out_acc)
+    }
+    let h = v.hosp
+    let remaining = h.waiting.count + h.assess.count + h.inside.count + h.up.count
+    out_acc[0] = out_acc[0] + remaining
+    out_acc[1] = mix_hash(out_acc[1], v.label)
+    out_acc[1] = mix_hash(out_acc[1], h.total_patients)
+    out_acc[1] = mix_hash(out_acc[1], h.total_time)
+    out_acc[1] = mix_hash(out_acc[1], h.total_hosps)
+    out_acc[1] = mix_hash(out_acc[1], remaining)
+}
+
+fn run_once_body(
+    max_level: int,
+    max_time: int,
+    seed: int,
+    out_times: list[int],
+    out_stats: list[int],
+) -> int {
+    let t0 = now_ns()
+    let stats = SimStats()
+    let root = create_village(max_level, 0, none, seed, stats)
+    let t1 = now_ns()
+
+    for _t in 0..max_time {
+        sim_village(root, stats)
+    }
+
+    let acc: list[int] = [0, 53]
+    gather_results(root, acc)
+    let remaining = acc[0]
+    let chk = acc[1]
+    chk = mix_hash(chk, stats.villages)
+    chk = mix_hash(chk, stats.generated)
+    chk = mix_hash(chk, stats.discharged)
+    chk = mix_hash(chk, stats.transferred_up)
+    chk = mix_hash(chk, stats.assessments)
+    chk = mix_hash(chk, stats.admissions)
+    chk = mix_hash(chk, stats.hosps_visited)
+    chk = mix_hash(chk, stats.patient_time)
+    chk = mix_hash(chk, remaining)
+
+    // Conservation sanity check: generated == discharged + remaining.
+    if stats.generated != stats.discharged + remaining {
+        giveup "Patient conservation violated in jolden_health"
+    }
+    let t2 = now_ns()
+
+    out_times[0] = t0
+    out_times[1] = t1
+    out_times[2] = t2
+    out_stats[0] = stats.villages
+    out_stats[1] = stats.generated
+    out_stats[2] = stats.discharged
+    out_stats[3] = stats.transferred_up
+    out_stats[4] = stats.assessments
+    out_stats[5] = stats.admissions
+    out_stats[6] = stats.hosps_visited
+    out_stats[7] = stats.patient_time
+    out_stats[8] = remaining
+
+    // Root `Village` goes out of scope on return; Talqor's cycle collector
+    // automatically reclaims the entire cyclic Village/Hospital/ListNode/Patient graph.
+    return chk
+}
+
+fn run_once(max_level: int, max_time: int, seed: int, do_report: bool) -> int {
+    let out_times: list[int] = [0; 3]
+    let out_stats: list[int] = [0; 9]
+    let chk = run_once_body(max_level, max_time, seed, out_times, out_stats)
+    let _reclaimed = gc_collect()
+    let t3 = now_ns()
+
+    if do_report {
+        let build_us = float(out_times[1] - out_times[0]) / 1000.0
+        let work_us = float(out_times[2] - out_times[1]) / 1000.0
+        let drop_us = float(t3 - out_times[2]) / 1000.0
+        let total_us = float(t3 - out_times[0]) / 1000.0
+        print("PHASE_US", build_us, work_us, drop_us, total_us)
+        print(
+            "STATS",
+            out_stats[0],
+            out_stats[1],
+            out_stats[2],
+            out_stats[3],
+            out_stats[4],
+            out_stats[5],
+            out_stats[6],
+            out_stats[7],
+            out_stats[8],
+        )
+    }
+    return chk
+}
+
+fn arg_or_default(idx: int, default_val: int) -> int {
+    if arg_count() > idx {
+        return int(arg_at(idx))
+    }
+    return default_val
+}
+
+fn run_main() {
+    let samples = clamp_int(arg_or_default(1, 3), 1, 50)
+    let warmup = clamp_int(arg_or_default(2, 1), 0, 10)
+    let max_level = clamp_int(arg_or_default(3, 5), 1, 8)
+    let max_time = clamp_int(arg_or_default(4, 500), 1, 10000)
+    let seed = arg_or_default(5, 19950301)
+
+    let ref_chk = -1
+    for _w in 0..warmup {
+        let c = run_once(max_level, max_time, seed, false)
+        if ref_chk < 0 {
+            ref_chk = c
+        } elif c != ref_chk {
+            giveup "Non-deterministic checksum during warmup in jolden_health"
+        }
+    }
+
+    for _s in 0..samples {
+        let c = run_once(max_level, max_time, seed, true)
+        if ref_chk < 0 {
+            ref_chk = c
+        } elif c != ref_chk {
+            giveup "Non-deterministic checksum during sample in jolden_health"
+        }
+    }
+
+    print("CHECKSUM", ref_chk)
+    print("RESULT", samples, max_level, max_time, seed, ref_chk, "verified=true")
+}
+
+run_main()

@@ -1,0 +1,1021 @@
+// External Benchmark 1: Guibas-Stolfi Topological Quad-Edge Dynamic Delaunay Mesh
+//
+// External provenance:
+//   - Leonidas Guibas and Jorge Stolfi, "Primitives for the Manipulation of General
+//     Subdivisions and the Computation of Voronoi Diagrams," ACM Transactions on
+//     Graphics (TOG), 4(2):74-123, April 1985. DOI: 10.1145/282918.282923.
+//   - Olivier Devillers, "On Deletion in Delaunay Triangulations," Proc. 15th Annual
+//     ACM Symposium on Computational Geometry (SoCG '99), pp. 181-188, 1999.
+//     (Ear-clipping empty-circumcircle retriangulation of the deleted vertex's star cavity.)
+//
+// Object-graph structure (genuine strong cyclic references):
+//   - Every QuadEdge record allocates 4 objects linked in a strong `rot` 4-cycle:
+//       q0 -> q1 -> q2 -> q3 -> q0
+//     plus primal/dual `onext` self-loops / vertex-orbit cyclic rings.
+//   - `DeleteEdge` splices the edge out of the vertex rings without breaking its
+//     internal `rot` 4-cycle, producing authentic unreachable cyclic garbage.
+//   - Mixed lifetimes: long-lived anchor sites + surviving dynamic regions remain
+//     live across epochs while expiring sites are deleted and replaced each epoch.
+//
+// Exact 64-bit integer arithmetic:
+//   - All sites lie strictly inside [1, 2047] x [1, 2047].
+//   - Super-triangle vertices: (-3000, -2000), (5048, -2000), (1024, 6048).
+//   - Max coordinate delta <= 8048; max |in_circle det| <= 12 * 8048^4 ~ 5.04e16
+//     which fits with >180x headroom inside signed 64-bit integer (`int` / `int64_t`).
+//   - Guarantees zero floating-point rounding drift and bit-for-bit parity with C++17.
+//
+// CLI arguments:
+//   arg 1: samples       (default 3)
+//   arg 2: warmup        (default 1)
+//   arg 3: initial_sites (default 600; typical sweep: 600, 1500, 3000)
+//   arg 4: batch_sites   (default 250; dynamic sites inserted per epoch)
+//   arg 5: survival_pct  (0..100, default 50; % of dynamic sites retained per epoch)
+//   arg 6: epochs        (default 6; dynamic insert/delete epochs)
+//   arg 7: verify_flag   (0 or 1, default 0; if 1, verify exact Delaunay property)
+
+from sys import arg_count, arg_at
+from time import now_ns
+
+const MASK30 = 1073741823
+const MASK31 = 2147483647
+const COORD_MIN = 1
+const COORD_MAX = 2047
+const COORD_SPAN = 2047
+
+// Fixed Park-Miller Lehmer PRNG (minimal standard LCG, Schrage's method).
+const PM_IA = 16807
+const PM_IM = 2147483647
+const PM_IQ = 127773
+const PM_IR = 2836
+
+fn bit_xor(a: int, b: int) -> int {
+    return (a | b) - (a & b)
+}
+
+fn mix_hash(acc: int, val: int) -> int {
+    let v = val & MASK30
+    let h = (bit_xor(acc, v) * 265443576) & MASK30
+    h = (bit_xor(h, h >> 11) + v + 1315423911) & MASK30
+    return h
+}
+
+fn clamp_int(v: int, lo: int, hi: int) -> int {
+    if v < lo {
+        return lo
+    }
+    if v > hi {
+        return hi
+    }
+    return v
+}
+
+class LehmerRng {
+    seed: int
+
+    fn _init(seed: int) {
+        let s = seed % PM_IM
+        if s <= 0 {
+            s = 123456789
+        }
+        self.seed = s
+    }
+
+    fn next_int() -> int {
+        let k = self.seed / PM_IQ
+        let s = PM_IA * (self.seed - k * PM_IQ) - PM_IR * k
+        if s < 0 {
+            s = s + PM_IM
+        }
+        self.seed = s
+        return s
+    }
+
+    fn next_mod(m: int) -> int {
+        if m <= 1 {
+            return 0
+        }
+        return self.next_int() % m
+    }
+}
+
+class Vertex {
+    id: int
+    x: int
+    y: int
+    born_epoch: int
+    is_anchor: bool
+
+    fn _init(id: int, x: int, y: int, born_epoch: int, is_anchor: bool) {
+        self.id = id
+        self.x = x
+        self.y = y
+        self.born_epoch = born_epoch
+        self.is_anchor = is_anchor
+    }
+}
+
+class QuadEdge {
+    id: int
+    idx: int
+    org: Vertex? = none
+    rot: QuadEdge? = none
+    onext: QuadEdge? = none
+    stamp: int
+
+    fn _init(id: int, idx: int) {
+        self.id = id
+        self.idx = idx
+        self.org = none
+        self.rot = none
+        self.onext = none
+        self.stamp = 0
+    }
+}
+
+class SiteHandle {
+    vertex: Vertex
+    alive: bool
+
+    fn _init(vertex: Vertex) {
+        self.vertex = vertex
+        self.alive = true
+    }
+}
+
+class MeshStats {
+    sites_inserted: int
+    sites_deleted: int
+    sites_skipped_dup: int
+    sites_skipped_deg: int
+    edges_made: int
+    edges_deleted: int
+    edge_flips: int
+    ear_diags: int
+    locate_steps: int
+    on_edge_splits: int
+    delaunay_checks: int
+    delaunay_failures: int
+
+    fn _init() {
+        self.sites_inserted = 0
+        self.sites_deleted = 0
+        self.sites_skipped_dup = 0
+        self.sites_skipped_deg = 0
+        self.edges_made = 0
+        self.edges_deleted = 0
+        self.edge_flips = 0
+        self.ear_diags = 0
+        self.locate_steps = 0
+        self.on_edge_splits = 0
+        self.delaunay_checks = 0
+        self.delaunay_failures = 0
+    }
+}
+
+class Mesh {
+    start_edge: QuadEdge? = none
+    next_edge_id: int
+    next_vertex_id: int
+    visit_stamp: int
+    stats: MeshStats
+    super_a: Vertex
+    super_b: Vertex
+    super_c: Vertex
+
+    fn _init(stats: MeshStats, sa: Vertex, sb: Vertex, sc: Vertex) {
+        self.start_edge = none
+        self.next_edge_id = 1
+        self.next_vertex_id = 3
+        self.visit_stamp = 1
+        self.stats = stats
+        self.super_a = sa
+        self.super_b = sb
+        self.super_c = sc
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Guibas-Stolfi Quad-Edge Algebra
+// ---------------------------------------------------------------------------
+
+fn req_edge(e: QuadEdge?) -> QuadEdge {
+    if e != none {
+        return e
+    }
+    giveup "Unexpected null QuadEdge pointer"
+}
+
+fn req_vert(v: Vertex?) -> Vertex {
+    if v != none {
+        return v
+    }
+    giveup "Unexpected null Vertex pointer"
+}
+
+fn qe_rot(e: QuadEdge) -> QuadEdge {
+    return req_edge(e.rot)
+}
+
+fn qe_sym(e: QuadEdge) -> QuadEdge {
+    return qe_rot(qe_rot(e))
+}
+
+fn qe_inv_rot(e: QuadEdge) -> QuadEdge {
+    return qe_rot(qe_sym(e))
+}
+
+fn qe_onext(e: QuadEdge) -> QuadEdge {
+    return req_edge(e.onext)
+}
+
+fn qe_oprev(e: QuadEdge) -> QuadEdge {
+    return qe_rot(qe_onext(qe_rot(e)))
+}
+
+fn qe_lnext(e: QuadEdge) -> QuadEdge {
+    return qe_rot(qe_onext(qe_inv_rot(e)))
+}
+
+fn qe_lprev(e: QuadEdge) -> QuadEdge {
+    return qe_sym(qe_onext(e))
+}
+
+fn qe_dprev(e: QuadEdge) -> QuadEdge {
+    return qe_inv_rot(qe_onext(qe_inv_rot(e)))
+}
+
+fn qe_org(e: QuadEdge) -> Vertex {
+    return req_vert(e.org)
+}
+
+fn qe_dest(e: QuadEdge) -> Vertex {
+    return req_vert(qe_sym(e).org)
+}
+
+fn qe_set_end_points(e: QuadEdge, o: Vertex, d: Vertex) {
+    e.org = o
+    qe_sym(e).org = d
+}
+
+fn qe_primal(e: QuadEdge) -> QuadEdge {
+    if e.idx == 0 {
+        return e
+    }
+    if e.idx == 2 {
+        return qe_sym(e)
+    }
+    giveup "Expected primal edge (idx 0 or 2)"
+}
+
+fn make_edge(mesh: Mesh) -> QuadEdge {
+    let eid = mesh.next_edge_id
+    mesh.next_edge_id += 1
+    let q0 = QuadEdge(eid, 0)
+    let q1 = QuadEdge(eid, 1)
+    let q2 = QuadEdge(eid, 2)
+    let q3 = QuadEdge(eid, 3)
+
+    // Canonical strong 4-cycle on `rot`.
+    q0.rot = q1
+    q1.rot = q2
+    q2.rot = q3
+    q3.rot = q0
+
+    // Canonical primal self-loops and dual 2-cycle on `onext`.
+    q0.onext = q0
+    q2.onext = q2
+    q1.onext = q3
+    q3.onext = q1
+
+    mesh.stats.edges_made += 1
+    return q0
+}
+
+fn splice(a: QuadEdge, b: QuadEdge) {
+    let alpha = qe_rot(qe_onext(a))
+    let beta = qe_rot(qe_onext(b))
+
+    let t1 = qe_onext(b)
+    let t2 = qe_onext(a)
+    let t3 = qe_onext(beta)
+    let t4 = qe_onext(alpha)
+
+    a.onext = t1
+    b.onext = t2
+    alpha.onext = t3
+    beta.onext = t4
+}
+
+fn connect_edges(mesh: Mesh, a: QuadEdge, b: QuadEdge) -> QuadEdge {
+    let e = make_edge(mesh)
+    splice(e, qe_lnext(a))
+    splice(qe_sym(e), b)
+    qe_set_end_points(e, qe_dest(a), qe_org(b))
+    return e
+}
+
+fn delete_edge(mesh: Mesh, e: QuadEdge) {
+    splice(e, qe_oprev(e))
+    splice(qe_sym(e), qe_oprev(qe_sym(e)))
+    // Internal `rot` 4-cycle and `onext` self-loops intentionally remain intact;
+    // Talqor's cycle collector automatically reclaims the unreachable 4-cycle.
+    mesh.stats.edges_deleted += 1
+}
+
+fn swap_edge(mesh: Mesh, e: QuadEdge) {
+    let a = qe_oprev(e)
+    let b = qe_oprev(qe_sym(e))
+    splice(e, a)
+    splice(qe_sym(e), b)
+    splice(e, qe_lnext(a))
+    splice(qe_sym(e), qe_lnext(b))
+    qe_set_end_points(e, qe_dest(a), qe_dest(b))
+    mesh.stats.edge_flips += 1
+}
+
+// ---------------------------------------------------------------------------
+// Exact 64-bit Integer Predicates
+// ---------------------------------------------------------------------------
+
+fn tri_area2(a: Vertex, b: Vertex, c: Vertex) -> int {
+    return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+fn is_ccw(a: Vertex, b: Vertex, c: Vertex) -> bool {
+    return tri_area2(a, b, c) > 0
+}
+
+fn right_of(x: Vertex, e: QuadEdge) -> bool {
+    return is_ccw(x, qe_dest(e), qe_org(e))
+}
+
+fn left_of(x: Vertex, e: QuadEdge) -> bool {
+    return is_ccw(x, qe_org(e), qe_dest(e))
+}
+
+fn same_pos(a: Vertex, b: Vertex) -> bool {
+    return a.x == b.x && a.y == b.y
+}
+
+fn in_circle(a: Vertex, b: Vertex, c: Vertex, d: Vertex) -> bool {
+    let adx = a.x - d.x
+    let ady = a.y - d.y
+    let bdx = b.x - d.x
+    let bdy = b.y - d.y
+    let cdx = c.x - d.x
+    let cdy = c.y - d.y
+
+    let alift = adx * adx + ady * ady
+    let blift = bdx * bdx + bdy * bdy
+    let clift = cdx * cdx + cdy * cdy
+
+    let term1 = adx * (bdy * clift - blift * cdy)
+    let term2 = ady * (bdx * clift - blift * cdx)
+    let term3 = alift * (bdx * cdy - bdy * cdx)
+    let det = term1 - term2 + term3
+    return det > 0
+}
+
+fn on_edge_segment(p: Vertex, e: QuadEdge) -> bool {
+    let a = qe_org(e)
+    let b = qe_dest(e)
+    if tri_area2(a, b, p) != 0 {
+        return false
+    }
+    let min_x = a.x
+    let max_x = b.x
+    if min_x > max_x {
+        min_x = b.x
+        max_x = a.x
+    }
+    let min_y = a.y
+    let max_y = b.y
+    if min_y > max_y {
+        min_y = b.y
+        max_y = a.y
+    }
+    return p.x >= min_x && p.x <= max_x && p.y >= min_y && p.y <= max_y
+}
+
+fn is_super_vertex(v: Vertex) -> bool {
+    return v.id < 3
+}
+
+fn is_super_edge(e: QuadEdge) -> bool {
+    return is_super_vertex(qe_org(e)) && is_super_vertex(qe_dest(e))
+}
+
+// ---------------------------------------------------------------------------
+// Subdivision Construction, Point Location, Insertion, and Deletion
+// ---------------------------------------------------------------------------
+
+fn create_mesh(stats: MeshStats) -> Mesh {
+    let sa = Vertex(0, -3000, -2000, 0, true)
+    let sb = Vertex(1, 5048, -2000, 0, true)
+    let sc = Vertex(2, 1024, 6048, 0, true)
+    let mesh = Mesh(stats, sa, sb, sc)
+
+    let ea = make_edge(mesh)
+    qe_set_end_points(ea, sa, sb)
+
+    let eb = make_edge(mesh)
+    splice(qe_sym(ea), eb)
+    qe_set_end_points(eb, sb, sc)
+
+    let _ec = connect_edges(mesh, eb, ea)
+    mesh.start_edge = ea
+    return mesh
+}
+
+fn locate_point(mesh: Mesh, p: Vertex) -> QuadEdge {
+    let e = req_edge(mesh.start_edge)
+    let limit = mesh.stats.edges_made + 16
+    let steps = 0
+    while steps < limit {
+        steps += 1
+        if same_pos(p, qe_org(e)) || same_pos(p, qe_dest(e)) {
+            mesh.stats.locate_steps += steps
+            return e
+        } elif right_of(p, e) {
+            e = qe_sym(e)
+        } elif not right_of(p, qe_onext(e)) {
+            e = qe_onext(e)
+        } elif not right_of(p, qe_dprev(e)) {
+            e = qe_dprev(e)
+        } else {
+            mesh.stats.locate_steps += steps
+            return e
+        }
+    }
+    giveup "QuadEdge locate exceeded step limit"
+}
+
+fn insert_site(mesh: Mesh, x: int, y: int, epoch: int, is_anchor: bool) -> SiteHandle? {
+    let vid = mesh.next_vertex_id
+    let probe = Vertex(vid, x, y, epoch, is_anchor)
+    let e = locate_point(mesh, probe)
+
+    if same_pos(probe, qe_org(e)) || same_pos(probe, qe_dest(e)) {
+        mesh.stats.sites_skipped_dup += 1
+        return none
+    }
+
+    if on_edge_segment(probe, e) {
+        if is_super_edge(e) {
+            giveup "Inserted point landed on super-triangle boundary"
+        }
+        let t = qe_oprev(e)
+        delete_edge(mesh, e)
+        e = t
+        mesh.stats.on_edge_splits += 1
+    }
+
+    mesh.next_vertex_id += 1
+    let v = probe
+
+    // Connect v to all vertices around the enclosing face.
+    let base = make_edge(mesh)
+    qe_set_end_points(base, qe_org(e), v)
+    splice(base, e)
+    let start_e = base
+
+    let guard = 0
+    while true {
+        guard += 1
+        if guard > 64 {
+            giveup "Enclosing face spoke loop exceeded guard"
+        }
+        base = connect_edges(mesh, e, qe_sym(base))
+        e = qe_oprev(base)
+        if qe_lnext(e) == start_e {
+            break
+        }
+    }
+
+    // `handle_edge` originates at `v` (`sym(start_e)` points from `v` to `org(e)`).
+    let handle_edge = qe_sym(start_e)
+
+    // Restore Delaunay property via Guibas-Stolfi in-circle edge flips.
+    let flip_guard = 0
+    let flip_limit = (mesh.stats.edges_made + 16) * 4
+    while true {
+        flip_guard += 1
+        if flip_guard > flip_limit {
+            giveup "Edge flip loop exceeded guard"
+        }
+        let t = qe_oprev(e)
+        if right_of(qe_dest(t), e) && in_circle(qe_org(e), qe_dest(t), qe_dest(e), v) {
+            swap_edge(mesh, e)
+            e = qe_oprev(e)
+        } elif qe_onext(e) == start_e {
+            break
+        } else {
+            e = qe_lprev(qe_onext(e))
+        }
+    }
+
+    mesh.start_edge = handle_edge
+    mesh.stats.sites_inserted += 1
+    return SiteHandle(v)
+}
+
+fn find_safe_start_edge(boundary: list[QuadEdge]) -> QuadEdge {
+    return boundary[0]
+}
+
+// Deletes `handle.vertex` using star-cavity ear-clipping Delaunay retriangulation
+// (Devillers, SoCG '99), detaching all incident QuadEdge 4-cycles via `delete_edge`.
+fn delete_site(mesh: Mesh, handle: SiteHandle) -> bool {
+    if not handle.alive {
+        return false
+    }
+    let v = handle.vertex
+    if is_super_vertex(v) {
+        return false
+    }
+
+    // Always locate a live outgoing spoke from v so deleted QuadEdge 4-cycles
+    // are never retained by SiteHandle (immediately unreachable for cycle collection).
+    let loc = locate_point(mesh, v)
+    let spoke = loc
+    if same_pos(qe_org(loc), v) {
+        spoke = loc
+    } elif same_pos(qe_dest(loc), v) {
+        spoke = qe_sym(loc)
+    } else {
+        mesh.stats.sites_skipped_deg += 1
+        return false
+    }
+
+    // Collect CCW outgoing spokes around `v` and boundary polygon edges (hole on LEFT).
+    let spokes: list[QuadEdge] = []
+    let boundary: list[QuadEdge] = []
+    let verts: list[Vertex] = []
+
+    let cur = spoke
+    let deg = 0
+    while true {
+        deg += 1
+        if deg > 256 {
+            // Very high-degree vertex (rare pathological case); skip safely.
+            mesh.stats.sites_skipped_deg += 1
+            return false
+        }
+        append(spokes, cur)
+        let b_edge = qe_lnext(cur)
+        append(boundary, b_edge)
+        append(verts, qe_org(b_edge))
+        cur = qe_onext(cur)
+        if cur == spoke {
+            break
+        }
+    }
+
+    if deg < 3 {
+        giveup "Vertex degree < 3 inside triangulated super-triangle"
+    }
+
+    // Verify boundary consistency before detaching any edges.
+    for i in 0..deg {
+        let nxt = (i + 1) % deg
+        if not same_pos(qe_dest(boundary[i]), verts[nxt]) {
+            giveup "Star boundary cycle mismatch prior to DeleteEdge"
+        }
+    }
+
+    // Detach every incident spoke -> genuine unreachable QuadEdge 4-cycles!
+    for i in 0..deg {
+        delete_edge(mesh, spokes[i])
+    }
+    mesh.start_edge = find_safe_start_edge(boundary)
+    handle.alive = false
+
+    // Ear-clip the remaining m-gon hole using the exact empty-circumcircle ear test.
+    let m = deg
+    while m > 3 {
+        let ear = -1
+        for i in 0..m {
+            let prev_i = (i + m - 1) % m
+            let next_i = (i + 1) % m
+            let a = verts[prev_i]
+            let b = verts[i]
+            let c = verts[next_i]
+            if not is_ccw(a, b, c) {
+                continue
+            }
+            let valid = true
+            for j in 0..m {
+                if j == prev_i || j == i || j == next_i {
+                    continue
+                }
+                if in_circle(a, b, c, verts[j]) {
+                    valid = false
+                    break
+                }
+            }
+            if valid {
+                ear = i
+                break
+            }
+        }
+
+        // Fallback for exact cocircular degeneracies: choose strictly convex ear
+        // with no other cavity vertex strictly inside or on triangle (a, b, c).
+        if ear < 0 {
+            for i in 0..m {
+                let prev_i = (i + m - 1) % m
+                let next_i = (i + 1) % m
+                let a = verts[prev_i]
+                let b = verts[i]
+                let c = verts[next_i]
+                if not is_ccw(a, b, c) {
+                    continue
+                }
+                let ok_tri = true
+                for j in 0..m {
+                    if j == prev_i || j == i || j == next_i {
+                        continue
+                    }
+                    let q = verts[j]
+                    if tri_area2(a, b, q) >= 0 && tri_area2(b, c, q) >= 0 && tri_area2(c, a, q) >= 0 {
+                        ok_tri = false
+                        break
+                    }
+                }
+                if ok_tri {
+                    ear = i
+                    break
+                }
+            }
+        }
+
+        if ear < 0 {
+            giveup "Failed to find valid ear in star cavity retriangulation"
+        }
+
+        let prev_i = (ear + m - 1) % m
+        let p_prev = boundary[prev_i]
+        let p_cur = boundary[ear]
+        // `connect_edges(p_cur, p_prev)` creates `verts[next_i] -> verts[prev_i]`
+        // with the clipped triangle on its RIGHT face and the remaining hole on its LEFT.
+        let diag = connect_edges(mesh, p_cur, p_prev)
+        let new_hole_edge = qe_sym(diag)
+        mesh.stats.ear_diags += 1
+
+        let next_boundary: list[QuadEdge] = []
+        let next_verts: list[Vertex] = []
+        for i in 0..m {
+            if i == ear {
+                continue
+            } elif i == prev_i {
+                append(next_boundary, new_hole_edge)
+                append(next_verts, verts[i])
+            } else {
+                append(next_boundary, boundary[i])
+                append(next_verts, verts[i])
+            }
+        }
+        boundary = next_boundary
+        verts = next_verts
+        m = m - 1
+    }
+
+    mesh.start_edge = boundary[0]
+    mesh.stats.sites_deleted += 1
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Graph Traversal, Structural Summary, Checksum & Optional Exact Verifier
+// ---------------------------------------------------------------------------
+
+fn collect_mesh_summary(mesh: Mesh, verify_exact: bool, out_summary: list[int]) -> int {
+    let stamp = mesh.visit_stamp + 1
+    mesh.visit_stamp = stamp
+
+    let start = qe_primal(req_edge(mesh.start_edge))
+    start.stamp = stamp
+    let queue: list[QuadEdge] = [start]
+    let qi = 0
+
+    let edge_count = 0
+    let vert_sum = 0
+    let tri_count = 0
+    let geom_hash = 17
+    let rot_ok = true
+
+    while qi < len(queue) {
+        let e = queue[qi]
+        qi += 1
+        edge_count += 1
+
+        // Verify canonical 4-cycle `rot^4 == id` and aggregate topology hash.
+        let r1 = qe_rot(e)
+        let r2 = qe_rot(r1)
+        let r3 = qe_rot(r2)
+        let r4 = qe_rot(r3)
+        if r4 != e {
+            rot_ok = false
+        }
+
+        let o = qe_org(e)
+        let d = qe_dest(e)
+        vert_sum = (vert_sum + o.id + d.id) & MASK30
+        geom_hash = mix_hash(geom_hash, (o.x * 4096 + o.y) & MASK30)
+        geom_hash = mix_hash(geom_hash, (d.x * 4096 + d.y) & MASK30)
+
+        // Check BOTH incident faces (left face of `e` and left face of `sym(e)`)
+        // so `tri_count / 3` equals exact face count F on S^2 (V - E + F = 2).
+        let l1 = qe_lnext(e)
+        let l2 = qe_lnext(l1)
+        if not is_super_edge(e) {
+            if verify_exact {
+                let c_left = qe_dest(l1)
+                let r_prev = qe_oprev(e)
+                let c_right = qe_dest(r_prev)
+                if is_ccw(o, d, c_left) && right_of(c_right, e) {
+                    mesh.stats.delaunay_checks += 1
+                    if in_circle(o, d, c_left, c_right) {
+                        mesh.stats.delaunay_failures += 1
+                    }
+                }
+            }
+        }
+        if qe_lnext(l2) == e {
+            tri_count += 1
+        }
+        let sl1 = qe_lnext(r2)
+        let sl2 = qe_lnext(sl1)
+        if qe_lnext(sl2) == r2 {
+            tri_count += 1
+        }
+
+        // Push adjacent primal edges via both origin and destination orbits.
+        let n1 = qe_primal(qe_onext(e))
+        if n1.stamp != stamp {
+            n1.stamp = stamp
+            append(queue, n1)
+        }
+        let n2 = qe_primal(qe_oprev(e))
+        if n2.stamp != stamp {
+            n2.stamp = stamp
+            append(queue, n2)
+        }
+        let n3 = qe_primal(qe_onext(r2))
+        if n3.stamp != stamp {
+            n3.stamp = stamp
+            append(queue, n3)
+        }
+        let n4 = qe_primal(qe_oprev(r2))
+        if n4.stamp != stamp {
+            n4.stamp = stamp
+            append(queue, n4)
+        }
+    }
+
+    if not rot_ok {
+        giveup "QuadEdge rot^4 identity invariant violated"
+    }
+
+    // Count exact live faces using Euler formula check: tri_count counts each triangle 3 times.
+    let live_faces = tri_count / 3
+    out_summary[0] = edge_count
+    out_summary[1] = live_faces
+    out_summary[2] = vert_sum
+    out_summary[3] = geom_hash
+    return geom_hash
+}
+
+fn next_unique_coord(rng: LehmerRng, out_xy: list[int]) {
+    out_xy[0] = COORD_MIN + rng.next_mod(COORD_SPAN)
+    out_xy[1] = COORD_MIN + rng.next_mod(COORD_SPAN)
+}
+
+fn run_once_body(
+    initial_sites: int,
+    batch_sites: int,
+    survival_pct: int,
+    epochs: int,
+    verify_exact: bool,
+    out_times: list[int],
+    out_stats: list[int],
+) -> int {
+    let t0 = now_ns()
+    let rng = LehmerRng(19850401)
+    let stats = MeshStats()
+    let mesh = create_mesh(stats)
+
+    let anchors: list[SiteHandle] = []
+    let dynamic_pool: list[SiteHandle] = []
+    let xy: list[int] = [0; 2]
+
+    // Deterministic anchor grid (long-lived sites retained across all epochs).
+    let anchor_count = initial_sites / 4
+    if anchor_count < 16 {
+        anchor_count = 16
+    }
+    let dyn_init = initial_sites - anchor_count
+    if dyn_init < 0 {
+        dyn_init = 0
+    }
+
+    for _i in 0..anchor_count {
+        next_unique_coord(rng, xy)
+        let h = insert_site(mesh, xy[0], xy[1], 0, true)
+        if h != none {
+            append(anchors, h)
+        }
+    }
+    for _i in 0..dyn_init {
+        next_unique_coord(rng, xy)
+        let h = insert_site(mesh, xy[0], xy[1], 0, false)
+        if h != none {
+            append(dynamic_pool, h)
+        }
+    }
+    let t1 = now_ns()
+
+    let chk = 31
+    let summary: list[int] = [0; 4]
+
+    for ep in 1..(epochs + 1) {
+        // Insert a fresh batch of dynamic sites (short- and medium-lived).
+        for _b in 0..batch_sites {
+            next_unique_coord(rng, xy)
+            let h = insert_site(mesh, xy[0], xy[1], ep, false)
+            if h != none {
+                append(dynamic_pool, h)
+            }
+        }
+
+        // Delete (100 - survival_pct)% of expiring dynamic sites via DeleteSite,
+        // releasing genuine unreachable QuadEdge 4-cycles while retaining survivors.
+        let kept: list[SiteHandle] = []
+        let target_keep = (len(dynamic_pool) * survival_pct) / 100
+        let del_prob = 100 - survival_pct
+        for i in 0..len(dynamic_pool) {
+            let h = dynamic_pool[i]
+            let roll = rng.next_mod(100)
+            if roll < del_prob && len(kept) + (len(dynamic_pool) - i - 1) >= target_keep {
+                let ok = delete_site(mesh, h)
+                if not ok && h.alive {
+                    append(kept, h)
+                }
+            } else {
+                append(kept, h)
+            }
+        }
+        dynamic_pool = kept
+
+        let ep_hash = collect_mesh_summary(mesh, verify_exact, summary)
+        chk = mix_hash(chk, ep_hash)
+        chk = mix_hash(chk, summary[0])
+        chk = mix_hash(chk, summary[1])
+        chk = mix_hash(chk, len(dynamic_pool))
+    }
+
+    let final_hash = collect_mesh_summary(mesh, verify_exact, summary)
+    let live_verts = 3 + len(anchors) + len(dynamic_pool)
+    let live_edges = summary[0]
+    let live_faces = summary[1]
+
+    // Euler formula invariant for a planar triangulation on the sphere: V - E + F = 2.
+    if live_verts - live_edges + live_faces != 2 {
+        giveup "Euler formula V - E + F == 2 violated"
+    }
+    if verify_exact && stats.delaunay_failures != 0 {
+        giveup "Exact Delaunay empty-circumcircle invariant violated"
+    }
+
+    chk = mix_hash(chk, final_hash)
+    chk = mix_hash(chk, live_verts)
+    chk = mix_hash(chk, live_edges)
+    chk = mix_hash(chk, live_faces)
+    chk = mix_hash(chk, stats.sites_inserted)
+    chk = mix_hash(chk, stats.sites_deleted)
+    chk = mix_hash(chk, stats.edge_flips)
+    chk = mix_hash(chk, stats.ear_diags)
+    chk = mix_hash(chk, stats.edges_made)
+    chk = mix_hash(chk, stats.edges_deleted)
+    let t2 = now_ns()
+
+    out_times[0] = t0
+    out_times[1] = t1
+    out_times[2] = t2
+    out_stats[0] = live_verts
+    out_stats[1] = live_edges
+    out_stats[2] = live_faces
+    out_stats[3] = stats.sites_inserted
+    out_stats[4] = stats.sites_deleted
+    out_stats[5] = stats.edges_made
+    out_stats[6] = stats.edges_deleted
+    out_stats[7] = stats.edge_flips
+    out_stats[8] = stats.ear_diags
+    out_stats[9] = stats.sites_skipped_dup
+    out_stats[10] = stats.on_edge_splits
+    out_stats[11] = stats.delaunay_checks
+
+    // Drop all live roots before returning so caller's `gc_collect()` reclaims the entire mesh.
+    anchors = []
+    dynamic_pool = []
+    mesh.start_edge = none
+    return chk
+}
+
+fn run_once(
+    initial_sites: int,
+    batch_sites: int,
+    survival_pct: int,
+    epochs: int,
+    verify_exact: bool,
+    do_report: bool,
+) -> int {
+    let out_times: list[int] = [0; 3]
+    let out_stats: list[int] = [0; 12]
+    let chk = run_once_body(
+        initial_sites,
+        batch_sites,
+        survival_pct,
+        epochs,
+        verify_exact,
+        out_times,
+        out_stats,
+    )
+    let _reclaimed = gc_collect()
+    let t3 = now_ns()
+
+    if do_report {
+        let build_us = float(out_times[1] - out_times[0]) / 1000.0
+        let work_us = float(out_times[2] - out_times[1]) / 1000.0
+        let drop_us = float(t3 - out_times[2]) / 1000.0
+        let total_us = float(t3 - out_times[0]) / 1000.0
+        print("PHASE_US", build_us, work_us, drop_us, total_us)
+        print(
+            "STATS",
+            out_stats[0],
+            out_stats[1],
+            out_stats[2],
+            out_stats[3],
+            out_stats[4],
+            out_stats[5],
+            out_stats[6],
+            out_stats[7],
+            out_stats[8],
+            out_stats[9],
+            out_stats[10],
+            out_stats[11],
+        )
+    }
+    return chk
+}
+
+fn arg_or_default(idx: int, default_val: int) -> int {
+    if arg_count() > idx {
+        return int(arg_at(idx))
+    }
+    return default_val
+}
+
+fn run_main() {
+    let samples = clamp_int(arg_or_default(1, 3), 1, 50)
+    let warmup = clamp_int(arg_or_default(2, 1), 0, 10)
+    let initial_sites = clamp_int(arg_or_default(3, 600), 16, 50000)
+    let batch_sites = clamp_int(arg_or_default(4, 250), 0, 20000)
+    let survival_pct = clamp_int(arg_or_default(5, 50), 0, 100)
+    let epochs = clamp_int(arg_or_default(6, 6), 1, 50)
+    let verify_flag = clamp_int(arg_or_default(7, 0), 0, 1)
+    let verify_exact = verify_flag != 0
+
+    let ref_chk = -1
+    for _w in 0..warmup {
+        let c = run_once(initial_sites, batch_sites, survival_pct, epochs, verify_exact, false)
+        if ref_chk < 0 {
+            ref_chk = c
+        } elif c != ref_chk {
+            giveup "Non-deterministic checksum during warmup in quad_edge_delaunay"
+        }
+    }
+
+    for _s in 0..samples {
+        let c = run_once(initial_sites, batch_sites, survival_pct, epochs, verify_exact, true)
+        if ref_chk < 0 {
+            ref_chk = c
+        } elif c != ref_chk {
+            giveup "Non-deterministic checksum during sample in quad_edge_delaunay"
+        }
+    }
+
+    print("CHECKSUM", ref_chk)
+    print(
+        "RESULT",
+        samples,
+        initial_sites,
+        batch_sites,
+        survival_pct,
+        epochs,
+        ref_chk,
+        "verified=true",
+    )
+}
+
+run_main()

@@ -1,0 +1,98 @@
+// Linux Nim-parity Talqor Towers benchmark (13 disks, checksum = 8191).
+// Exact explicit reclamation endpoint parity: calls `gc_collect()` before timer stop.
+from time import now_ns
+from harness import arg_or_default, report_sample, report_result
+
+class TowersDisk {
+    size: int
+    next: TowersDisk? = none
+}
+
+class Towers {
+    piles: list[TowersDisk?]
+    moves_done = 0
+
+    fn push_disk(disk: TowersDisk, pile: int) {
+        let top = self.piles[pile]
+        if top != none && disk.size >= top.size {
+            raise "Cannot put a big disk on a smaller one"
+        }
+        disk.next = top
+        self.piles[pile] = disk
+    }
+
+    fn pop_disk_from(pile: int) -> TowersDisk {
+        let top = self.piles[pile]
+        if top == none {
+            raise "Attempting to remove a disk from an empty pile"
+        }
+        self.piles[pile] = top.next
+        top.next = none
+        return top
+    }
+
+    fn move_top_disk(from_pile: int, to_pile: int) {
+        self.push_disk(self.pop_disk_from(from_pile), to_pile)
+        self.moves_done += 1
+    }
+
+    fn build_tower_at(pile: int, disks: int) {
+        for i in range(disks, -1, -1) {
+            self.push_disk(TowersDisk(i), pile)
+        }
+    }
+
+    fn move_disks(disks: int, from_pile: int, to_pile: int) {
+        if disks == 1 {
+            self.move_top_disk(from_pile, to_pile)
+        } else {
+            let other_pile = 3 - from_pile - to_pile
+            self.move_disks(disks - 1, from_pile, other_pile)
+            self.move_top_disk(from_pile, to_pile)
+            self.move_disks(disks - 1, other_pile, to_pile)
+        }
+    }
+
+    fn benchmark() {
+        self.piles = [none; 3]
+        self.build_tower_at(0, 13)
+        self.moves_done = 0
+        self.move_disks(13, 0, 1)
+        return self.moves_done
+    }
+}
+
+fn run_main() {
+    let samples = arg_or_default(1, 5)
+    let warmup = arg_or_default(2, 1)
+    let batch = arg_or_default(3, 50)
+    let bench = Towers()
+    let last = 0
+
+    for w in 0..warmup {
+        for b in 0..batch {
+            let res = bench.benchmark()
+            if res != 8191 {
+                giveup "Checksum mismatch during warmup in Towers"
+            }
+        }
+        let _r = gc_collect()
+    }
+
+    for s in 0..samples {
+        let t0 = now_ns()
+        for b in 0..batch {
+            let res = bench.benchmark()
+            if res != 8191 {
+                giveup "Checksum mismatch in Towers"
+            }
+            last = res
+        }
+        let _r = gc_collect()
+        let t1 = now_ns()
+        report_sample(t1 - t0, batch)
+    }
+    report_result(samples, batch, 1, last)
+}
+
+run_main()

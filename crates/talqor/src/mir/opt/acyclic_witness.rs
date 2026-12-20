@@ -8,10 +8,13 @@
 //!
 //! When `mode` is `SsccElisionMode::Full`, all 4 rules run and emitted
 //! `LowProofKind::AcyclicStoreWitness` entries are machine-checked via
-//! `LowFunction::attach_verified_proofs`. Under `SsccElisionMode::TypeSccOnly`
-//! (`--sscc-elision=type-scc`), only rule 2 (`DiffScc`) runs. Under
-//! `SsccElisionMode::Off` (`--no-sscc-elision` / `--sscc-elision=none`), every
-//! strong mutable store site is counted as `emitted` with zero proofs attached.
+//! `LowFunction::attach_verified_proofs`. The 5-tier ablation ladder enables:
+//!   - `SsccElisionMode::Off` (`--sscc-elision=none` / `--no-sscc-elision`): 0 rules
+//!   - `SsccElisionMode::TypeSccOnly` (`--sscc-elision=type-scc`): `DiffScc` only
+//!   - `SsccElisionMode::TypeSccLeaf` (`--sscc-elision=type-scc-leaf`): `DiffScc + LeafVal`
+//!   - `SsccElisionMode::TypeSccLeafFresh` (`--sscc-elision=type-scc-leaf-fresh`):
+//!     `DiffScc + LeafVal + FreshDisjoint`
+//!   - `SsccElisionMode::Full` (`--sscc-elision=full`): all 4 rules.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
@@ -407,10 +410,12 @@ fn classify_witness(
     site: &StoreSiteInfo,
     mode: SsccElisionMode,
 ) -> Option<(AcyclicWitnessReason, LowOperand)> {
-    let type_scc_only = mode == SsccElisionMode::TypeSccOnly;
+    let allow_leaf = mode.allows_leaf();
+    let allow_fresh = mode.allows_fresh();
+    let allow_unique = mode.allows_unique();
     match &site.value {
         StoreValue::TagCommit(tag_op) => {
-            if type_scc_only {
+            if !allow_leaf {
                 return None;
             }
             let is_const_leaf = matches!(
@@ -462,7 +467,7 @@ fn classify_witness(
                     }
                     None => true,
                 };
-            if !type_scc_only
+            if allow_leaf
                 && tag_allows_leaf
                 && (is_leaf_operand(low, sccs, value)
                     || (*const_leaf_tag_overrides_any && is_const_leaf_tag))
@@ -515,8 +520,9 @@ fn classify_witness(
                 }
             }
 
-            // Under `--sscc-elision=type-scc` (Config G), stop after rule 2 (`DiffScc`).
-            if type_scc_only {
+            // Under `--sscc-elision=type-scc` and `--sscc-elision=type-scc-leaf`, stop
+            // after the pure type layer (`DiffScc` / `LeafVal`).
+            if !allow_fresh && !allow_unique {
                 return None;
             }
 
@@ -533,50 +539,58 @@ fn classify_witness(
             let rx_val = low.values.get(rx as usize)?;
 
             // 3. FreshDisjoint (falsifies Theorem 2.1(2); Guardrails A & B).
-            if let LowValueDefinition::Instruction { block: ab, index: ai } = rx_val.definition {
-                if let Some(alloc_inst) = low
-                    .blocks
-                    .get(ab as usize)
-                    .and_then(|b| b.instructions.get(ai))
+            if allow_fresh {
+                if let LowValueDefinition::Instruction { block: ab, index: ai } = rx_val.definition
                 {
-                    if is_fresh_alloc_instruction(alloc_inst, call_abis)
-                        && strictly_dominates(dominators, ab, ai, site_block, site_index)
-                        && value_unescaped_between(
-                            low,
-                            predecessors,
-                            rx,
-                            Some((ab, ai)),
-                            site_block,
-                            site_index,
-                            false,
-                        )
+                    if let Some(alloc_inst) = low
+                        .blocks
+                        .get(ab as usize)
+                        .and_then(|b| b.instructions.get(ai))
                     {
-                        if let Some(non_alias) = find_may_not_alias(
-                            low,
-                            call_abis,
-                            predecessors,
-                            dominators,
-                            rx,
-                            &site.receiver,
-                            value,
-                            erased_i64_payload,
-                            Some((ab, ai)),
-                            site_block,
-                            site_index,
-                        ) {
-                            return Some((
-                                AcyclicWitnessReason::FreshDisjoint {
-                                    alloc_site: LowProofDefinition {
-                                        block: ab,
-                                        instruction: ai,
+                        if is_fresh_alloc_instruction(alloc_inst, call_abis)
+                            && strictly_dominates(dominators, ab, ai, site_block, site_index)
+                            && value_unescaped_between(
+                                low,
+                                predecessors,
+                                rx,
+                                Some((ab, ai)),
+                                site_block,
+                                site_index,
+                                false,
+                            )
+                        {
+                            if let Some(non_alias) = find_may_not_alias(
+                                low,
+                                call_abis,
+                                predecessors,
+                                dominators,
+                                rx,
+                                &site.receiver,
+                                value,
+                                erased_i64_payload,
+                                Some((ab, ai)),
+                                site_block,
+                                site_index,
+                            ) {
+                                return Some((
+                                    AcyclicWitnessReason::FreshDisjoint {
+                                        alloc_site: LowProofDefinition {
+                                            block: ab,
+                                            instruction: ai,
+                                        },
+                                        non_alias,
                                     },
-                                    non_alias,
-                                },
-                                value.clone(),
-                            ));
+                                    value.clone(),
+                                ));
+                            }
                         }
                     }
                 }
+            }
+
+            // Under `--sscc-elision=type-scc-leaf-fresh`, stop before `UniqueOwnedDisjoint`.
+            if !allow_unique {
+                return None;
             }
 
             // 4. UniqueOwnedDisjoint (falsifies Theorem 2.1(2); Guardrails A & B).
@@ -1861,6 +1875,59 @@ mod tests {
         assert_eq!(stats.eliminated_unique, 1);
         assert_eq!(stats.emitted, 5);
         assert_eq!(stats.total(), 11);
+
+        // With `SsccElisionMode::TypeSccLeafFresh` (`--sscc-elision=type-scc-leaf-fresh`),
+        // `LeafVal`, `DiffScc`, and `FreshDisjoint` fire, omitting `UniqueOwnedDisjoint`.
+        let mut low_fresh =
+            LowFunction::from_mid_with_abis(&mid, &layouts, None).expect("low_fresh");
+        let stats_fresh = analyze_and_attach_witnesses(
+            &mut low_fresh,
+            &mid,
+            &sccs,
+            None,
+            SsccElisionMode::TypeSccLeafFresh,
+        )
+        .expect("type-scc-leaf-fresh witnesses must pass LowVerifier");
+        assert_eq!(stats_fresh.eliminated_leaf, 2, "{stats_fresh:?}");
+        assert_eq!(stats_fresh.eliminated_diffscc, 1, "{stats_fresh:?}");
+        assert_eq!(stats_fresh.eliminated_fresh, 2, "{stats_fresh:?}");
+        assert_eq!(stats_fresh.eliminated_unique, 0, "{stats_fresh:?}");
+        assert_eq!(stats_fresh.emitted, 6, "{stats_fresh:?}");
+        assert_eq!(stats_fresh.total(), 11);
+        assert_eq!(low_fresh.proofs.len(), 5);
+        assert!(low_fresh.proofs.iter().all(|p| !matches!(
+            p.kind,
+            LowProofKind::AcyclicStoreWitness {
+                reason: AcyclicWitnessReason::UniqueOwnedDisjoint { .. },
+                ..
+            }
+        )));
+
+        // With `SsccElisionMode::TypeSccLeaf` (`--sscc-elision=type-scc-leaf`), only the
+        // pure type layer (`DiffScc + LeafVal`) fires, omitting both ownership rules.
+        let mut low_leaf = LowFunction::from_mid_with_abis(&mid, &layouts, None).expect("low_leaf");
+        let stats_leaf = analyze_and_attach_witnesses(
+            &mut low_leaf,
+            &mid,
+            &sccs,
+            None,
+            SsccElisionMode::TypeSccLeaf,
+        )
+        .expect("type-scc-leaf witnesses must pass LowVerifier");
+        assert_eq!(stats_leaf.eliminated_leaf, 2, "{stats_leaf:?}");
+        assert_eq!(stats_leaf.eliminated_diffscc, 1, "{stats_leaf:?}");
+        assert_eq!(stats_leaf.eliminated_fresh, 0, "{stats_leaf:?}");
+        assert_eq!(stats_leaf.eliminated_unique, 0, "{stats_leaf:?}");
+        assert_eq!(stats_leaf.emitted, 8, "{stats_leaf:?}");
+        assert_eq!(stats_leaf.total(), 11);
+        assert_eq!(low_leaf.proofs.len(), 3);
+        assert!(low_leaf.proofs.iter().all(|p| matches!(
+            p.kind,
+            LowProofKind::AcyclicStoreWitness {
+                reason: AcyclicWitnessReason::LeafVal | AcyclicWitnessReason::DiffScc { .. },
+                ..
+            }
+        )));
 
         // With `SsccElisionMode::TypeSccOnly` (`--sscc-elision=type-scc`), only DiffScc fires.
         let mut low_scc = LowFunction::from_mid_with_abis(&mid, &layouts, None).expect("low_scc");

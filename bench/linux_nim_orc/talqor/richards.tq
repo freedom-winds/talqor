@@ -1,0 +1,375 @@
+// Official AWFY Talqor Richards benchmark (queue_count=23246, hold_count=9297; checksum = true).
+// Drafted for Milestone 4B (typed closure fields on classes).
+
+const IDLER = 0
+const WORKER = 1
+const HANDLER_A = 2
+const HANDLER_B = 3
+const DEVICE_A = 4
+const DEVICE_B = 5
+const NUM_TYPES = 6
+
+const DEVICE_PACKET_KIND = 0
+const WORK_PACKET_KIND = 1
+const DATA_SIZE = 4
+
+class Packet {
+    link: Packet?
+    identity: int
+    kind: int
+    datum = 0
+    data = [0; DATA_SIZE]
+}
+
+fn append_packet(packet: Packet, queue_head: Packet?) {
+    packet.link = none
+    if queue_head == none {
+        return packet
+    }
+    let mouse = queue_head
+    while true {
+        let nxt = mouse.link
+        if nxt == none {
+            break
+        }
+        mouse = nxt
+    }
+    mouse.link = packet
+    return queue_head
+}
+
+class DeviceData {
+    pending: Packet? = none
+}
+
+class HandlerData {
+    work_in: Packet? = none
+    device_in: Packet? = none
+
+    fn work_in_add(packet: Packet) {
+        self.work_in = append_packet(packet, self.work_in)
+    }
+
+    fn device_in_add(packet: Packet) {
+        self.device_in = append_packet(packet, self.device_in)
+    }
+}
+
+class IdleData {
+    control = 1
+    count = 10000
+}
+
+class WorkerData {
+    destination = HANDLER_A
+    count = 0
+}
+
+class TaskControlBlock {
+    link: TaskControlBlock?
+    identity: int
+    priority: int
+    input: Packet?
+    task_holding: bool
+    task_waiting: bool
+    packet_pending: bool
+    function: fn(Packet?) -> TaskControlBlock?
+
+    fn _init(
+        link: TaskControlBlock?,
+        identity: int,
+        priority: int,
+        init_work: Packet?,
+        holding: bool,
+        waiting: bool,
+        pending: bool,
+        function: fn(Packet?) -> TaskControlBlock?,
+    ) {
+        self.link = link
+        self.identity = identity
+        self.priority = priority
+        self.input = init_work
+        self.task_holding = holding
+        self.task_waiting = waiting
+        self.packet_pending = pending
+        self.function = function
+    }
+
+    fn is_holding_or_waiting() {
+        return self.task_holding or (not self.packet_pending and self.task_waiting)
+    }
+
+    fn is_waiting_with_packet() {
+        return self.packet_pending and self.task_waiting and not self.task_holding
+    }
+
+    fn add_input_and_check_priority(packet: Packet, old_task: TaskControlBlock) {
+        if self.input == none {
+            self.input = packet
+            self.packet_pending = true
+            if self.priority > old_task.priority {
+                return self
+            }
+        } else {
+            self.input = append_packet(packet, self.input)
+        }
+        return old_task
+    }
+
+    fn run_task() {
+        let message: Packet? = none
+        if self.is_waiting_with_packet() {
+            let cur = self.input
+            if cur != none {
+                message = cur
+                self.input = cur.link
+                if self.input == none {
+                    self.packet_pending = false
+                    self.task_waiting = false
+                    self.task_holding = false
+                } else {
+                    self.packet_pending = true
+                    self.task_waiting = false
+                    self.task_holding = false
+                }
+            }
+        }
+        return (self.function)(message)
+    }
+}
+
+class Scheduler {
+    task_list: TaskControlBlock? = none
+    current_task: TaskControlBlock? = none
+    current_task_identity = 0
+    task_table: list[TaskControlBlock?] = [none; NUM_TYPES]
+    queue_count = 0
+    hold_count = 0
+
+    fn create_task(
+        id: int,
+        prio: int,
+        work: Packet?,
+        holding: bool,
+        waiting: bool,
+        pending: bool,
+        func_cb: fn(Packet?) -> TaskControlBlock?,
+    ) {
+        let t = TaskControlBlock(self.task_list, id, prio, work, holding, waiting, pending, func_cb)
+        self.task_list = t
+        self.task_table[id] = t
+    }
+
+    fn create_device(id: int, prio: int) {
+        let data = DeviceData()
+        self.create_task(id, prio, none, false, true, false, fn (work_arg: Packet?) -> TaskControlBlock? {
+            if work_arg == none {
+                let pend = data.pending
+                if pend == none {
+                    return self.mark_waiting()
+                }
+                data.pending = none
+                return self.queue_packet(pend)
+            }
+            data.pending = work_arg
+            return self.hold_self()
+        })
+    }
+
+    fn create_handler(id: int, prio: int, work: Packet?) {
+        let data = HandlerData()
+        self.create_task(id, prio, work, false, true, true, fn (work_arg: Packet?) -> TaskControlBlock? {
+            if work_arg != none {
+                if work_arg.kind == WORK_PACKET_KIND {
+                    data.work_in_add(work_arg)
+                } else {
+                    data.device_in_add(work_arg)
+                }
+            }
+            let wp = data.work_in
+            if wp == none {
+                return self.mark_waiting()
+            }
+            let count = wp.datum
+            if count >= DATA_SIZE {
+                data.work_in = wp.link
+                return self.queue_packet(wp)
+            }
+            let dp = data.device_in
+            if dp == none {
+                return self.mark_waiting()
+            }
+            data.device_in = dp.link
+            dp.datum = wp.data[count]
+            wp.datum = count + 1
+            return self.queue_packet(dp)
+        })
+    }
+
+    fn create_idler(id: int, prio: int) {
+        let data = IdleData()
+        self.create_task(id, prio, none, false, false, false, fn (_work: Packet?) -> TaskControlBlock? {
+            data.count -= 1
+            if data.count == 0 {
+                return self.hold_self()
+            }
+            if (data.control & 1) == 0 {
+                data.control /= 2
+                return self.release(DEVICE_A)
+            }
+            data.control = (data.control / 2) ^^ 53256
+            return self.release(DEVICE_B)
+        })
+    }
+
+    fn create_worker(id: int, prio: int, work: Packet?) {
+        let data = WorkerData()
+        self.create_task(id, prio, work, false, true, true, fn (work_arg: Packet?) -> TaskControlBlock? {
+            if work_arg == none {
+                return self.mark_waiting()
+            }
+            if data.destination == HANDLER_A {
+                data.destination = HANDLER_B
+            } else {
+                data.destination = HANDLER_A
+            }
+            work_arg.identity = data.destination
+            work_arg.datum = 0
+            for i in 0..DATA_SIZE {
+                data.count += 1
+                if data.count > 26 {
+                    data.count = 1
+                }
+                work_arg.data[i] = 65 + data.count - 1
+            }
+            return self.queue_packet(work_arg)
+        })
+    }
+
+    fn hold_self() {
+        let cur = self.current_task
+        if cur == none {
+            return none
+        }
+        self.hold_count += 1
+        cur.task_holding = true
+        return cur.link
+    }
+
+    fn mark_waiting() {
+        let cur = self.current_task
+        if cur == none {
+            return none
+        }
+        cur.task_waiting = true
+        return cur
+    }
+
+    fn queue_packet(packet: Packet) {
+        let cur = self.current_task
+        let task = self.task_table[packet.identity]
+        if cur == none or task == none {
+            giveup "find_task failed"
+        }
+        self.queue_count += 1
+        packet.link = none
+        packet.identity = self.current_task_identity
+        return task.add_input_and_check_priority(packet, cur)
+    }
+
+    fn release(id: int) {
+        let cur = self.current_task
+        let task = self.task_table[id]
+        if cur == none or task == none {
+            giveup "find_task failed"
+        }
+        task.task_holding = false
+        if task.priority > cur.priority {
+            return task
+        }
+        return cur
+    }
+
+    fn start() {
+        self.create_idler(IDLER, 0)
+        let wkq = Packet(none, WORKER, WORK_PACKET_KIND)
+        wkq = Packet(wkq, WORKER, WORK_PACKET_KIND)
+        self.create_worker(WORKER, 1000, wkq)
+
+        wkq = Packet(none, DEVICE_A, DEVICE_PACKET_KIND)
+        wkq = Packet(wkq, DEVICE_A, DEVICE_PACKET_KIND)
+        wkq = Packet(wkq, DEVICE_A, DEVICE_PACKET_KIND)
+        self.create_handler(HANDLER_A, 2000, wkq)
+
+        wkq = Packet(none, DEVICE_B, DEVICE_PACKET_KIND)
+        wkq = Packet(wkq, DEVICE_B, DEVICE_PACKET_KIND)
+        wkq = Packet(wkq, DEVICE_B, DEVICE_PACKET_KIND)
+        self.create_handler(HANDLER_B, 3000, wkq)
+
+        self.create_device(DEVICE_A, 4000)
+        self.create_device(DEVICE_B, 5000)
+
+        self.current_task = self.task_list
+        while true {
+            let cur = self.current_task
+            if cur == none {
+                break
+            }
+            if cur.is_holding_or_waiting() {
+                self.current_task = cur.link
+            } else {
+                self.current_task_identity = cur.identity
+                self.current_task = cur.run_task()
+            }
+        }
+        return self.queue_count == 23246 and self.hold_count == 9297
+    }
+}
+
+class Richards {
+    fn benchmark() {
+        return Scheduler().start()
+    }
+
+    fn verify_result(result: bool) {
+        return result
+    }
+}
+
+// === LINUX NIM PARITY HARNESS ===
+from time import now_ns
+from harness import arg_or_default, report_sample, report_result
+
+fn run_main() {
+    let samples = arg_or_default(1, 5)
+    let warmup = arg_or_default(2, 1)
+    let batch = arg_or_default(3, 20)
+    let last = 0
+
+    for w in 0..warmup {
+        for b in 0..batch {
+            let sched = Scheduler()
+            if not sched.start() {
+                giveup "Checksum mismatch during warmup in Richards"
+            }
+        }
+        let _r = gc_collect()
+    }
+
+    for s in 0..samples {
+        let t0 = now_ns()
+        for b in 0..batch {
+            let sched = Scheduler()
+            if not sched.start() {
+                giveup "Checksum mismatch in Richards"
+            }
+            last = sched.queue_count * 100000 + sched.hold_count
+        }
+        let _r = gc_collect()
+        let t1 = now_ns()
+        report_sample(t1 - t0, batch)
+    }
+    report_result(samples, batch, 1, last)
+}
+
+run_main()

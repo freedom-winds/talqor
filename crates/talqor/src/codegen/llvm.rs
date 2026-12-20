@@ -789,6 +789,11 @@ pub(super) fn declare_standard_runtime_functions<'ctx>(
         ),
         ("talqor_rt_configure_sscc", &[RtTy::I64, RtTy::I64], None),
         ("talqor_rt_configure_sscc_ext", &[RtTy::I64, RtTy::I64], None),
+        (
+            "talqor_rt_configure_sscc_schedule",
+            &[RtTy::I64, RtTy::I64, RtTy::I64],
+            None,
+        ),
         ("talqor_rt_apply_env_overrides", &[], None),
         ("talqor_runtime_counters_enable", &[RtTy::I64], None),
         ("talqor_runtime_counters_reset", &[], None),

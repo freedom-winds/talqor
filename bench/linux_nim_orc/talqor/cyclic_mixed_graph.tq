@@ -1,0 +1,217 @@
+// Linux Nim-parity Talqor CyclicMixedGraph benchmark (matches bench/scale/talqor/cyclic_mixed_graph.tq).
+// Explicit reclamation endpoint parity: clears roots and calls `gc_collect()` before drop timer stop.
+from time import now_ns
+from harness import arg_or_default, report_phase_sample, report_result
+
+class CycleNode {
+    id: int
+    next: CycleNode? = none
+    peer: CycleNode? = none
+
+    fn _init(id: int) {
+        self.id = id
+        self.next = none
+        self.peer = none
+    }
+}
+
+class ScratchNode {
+    val: int
+    left: ScratchNode? = none
+    right: ScratchNode? = none
+
+    fn _init(val: int, left: ScratchNode?, right: ScratchNode?) {
+        self.val = val
+        self.left = left
+        self.right = right
+    }
+}
+
+fn make_cycle3(base_id: int) -> CycleNode {
+    let a = CycleNode(base_id)
+    let b = CycleNode(base_id + 1)
+    let c = CycleNode(base_id + 2)
+    a.next = b
+    b.next = c
+    c.next = a
+    a.peer = c
+    return a
+}
+
+fn spawn_dead_cycles(count: int, seed_base: int) -> int {
+    let acc = 0
+    for i in 0..count {
+        let x = CycleNode(seed_base + i * 2)
+        let y = CycleNode(seed_base + i * 2 + 1)
+        x.next = y
+        y.next = x
+        acc += x.id + y.id
+    }
+    return acc
+}
+
+fn build_scratch(lo: int, hi: int) -> ScratchNode? {
+    if lo > hi {
+        return none
+    }
+    let mid = lo + (hi - lo) / 2
+    let left = build_scratch(lo, mid - 1)
+    let right = build_scratch(mid + 1, hi)
+    return ScratchNode(mid, left, right)
+}
+
+fn sum_scratch(root: ScratchNode?) -> int {
+    if root == none {
+        return 0
+    }
+    return root.val + sum_scratch(root.left) + sum_scratch(root.right)
+}
+
+fn verify_live_clusters(roots: list[CycleNode?]) -> int {
+    let total = 0
+    let count = len(roots)
+    for i in 0..count {
+        let a = roots[i]
+        if a == none {
+            giveup "Unexpected none root in CyclicMixedGraph"
+        }
+        let b = a.next
+        if b == none {
+            giveup "Broken cycle edge a.next in CyclicMixedGraph"
+        }
+        let c = b.next
+        if c == none {
+            giveup "Broken cycle edge b.next in CyclicMixedGraph"
+        }
+        let back = c.next
+        if back == none || back.id != a.id {
+            giveup "Broken cycle closure c.next in CyclicMixedGraph"
+        }
+        total += a.id + b.id + c.id
+    }
+    return total
+}
+
+fn run_once(n: int, rounds_in: int) -> int {
+    let rounds = rounds_in
+    if rounds < 1 {
+        rounds = 1
+    }
+    let live_count = n / 10
+    if live_count < 1 {
+        live_count = 1
+    }
+    let dead_per_round = n / (5 * rounds)
+    if dead_per_round < 1 {
+        dead_per_round = 1
+    }
+    let scratch_n = n / (5 * rounds)
+    if scratch_n < 15 {
+        scratch_n = 15
+    }
+    let expected_scratch = (scratch_n * (scratch_n + 1)) / 2
+
+    let roots: list[CycleNode?] = [none; live_count]
+    let expected_live = 0
+    for i in 0..live_count {
+        let base_id = i * 3 + 1
+        roots[i] = make_cycle3(base_id)
+        expected_live += base_id + (base_id + 1) + (base_id + 2)
+    }
+
+    for r in 0..rounds {
+        let dead_sum = spawn_dead_cycles(dead_per_round, r * 1000000 + 1)
+        if dead_sum <= 0 {
+            giveup "Invalid dead_sum in CyclicMixedGraph"
+        }
+        let st = build_scratch(1, scratch_n)
+        let ssum = sum_scratch(st)
+        if ssum != expected_scratch {
+            giveup "Scratch checksum mismatch in CyclicMixedGraph"
+        }
+        st = none
+        let got_live = verify_live_clusters(roots)
+        if got_live != expected_live {
+            giveup "Live cluster checksum mismatch in CyclicMixedGraph"
+        }
+    }
+
+    for i in 0..live_count {
+        roots[i] = none
+    }
+    roots = []
+    let _final_reclaimed = gc_collect()
+    return expected_live
+}
+
+fn run_main() {
+    let samples = arg_or_default(1, 5)
+    let warmup = arg_or_default(2, 1)
+    let n = arg_or_default(3, 50000)
+    let rounds = arg_or_default(4, 5)
+    if rounds < 1 {
+        rounds = 1
+    }
+
+    let last = 0
+    for w in 0..warmup {
+        last = run_once(n, rounds)
+    }
+
+    let live_count = n / 10
+    if live_count < 1 {
+        live_count = 1
+    }
+    let dead_per_round = n / (5 * rounds)
+    if dead_per_round < 1 {
+        dead_per_round = 1
+    }
+    let scratch_n = n / (5 * rounds)
+    if scratch_n < 15 {
+        scratch_n = 15
+    }
+    let expected_scratch = (scratch_n * (scratch_n + 1)) / 2
+
+    for s in 0..samples {
+        let t0 = now_ns()
+        let roots: list[CycleNode?] = [none; live_count]
+        let expected_live = 0
+        for i in 0..live_count {
+            let base_id = i * 3 + 1
+            roots[i] = make_cycle3(base_id)
+            expected_live += base_id + (base_id + 1) + (base_id + 2)
+        }
+        let t1 = now_ns()
+
+        for r in 0..rounds {
+            let dead_sum = spawn_dead_cycles(dead_per_round, r * 1000000 + 1)
+            if dead_sum <= 0 {
+                giveup "Invalid dead_sum in CyclicMixedGraph"
+            }
+            let st = build_scratch(1, scratch_n)
+            let ssum = sum_scratch(st)
+            if ssum != expected_scratch {
+                giveup "Scratch checksum mismatch in CyclicMixedGraph"
+            }
+            st = none
+            let got_live = verify_live_clusters(roots)
+            if got_live != expected_live {
+                giveup "Live cluster checksum mismatch in CyclicMixedGraph"
+            }
+        }
+        let t2 = now_ns()
+
+        for i in 0..live_count {
+            roots[i] = none
+        }
+        roots = []
+        let _final_reclaimed = gc_collect()
+        let t3 = now_ns()
+        last = expected_live
+
+        report_phase_sample(t1 - t0, t2 - t1, t3 - t2)
+    }
+    report_result(samples, n, rounds, last)
+}
+
+run_main()

@@ -1,0 +1,104 @@
+// Linux Nim-parity Talqor AcyclicLList benchmark (matches bench/scale/talqor/acyclic_llist.tq).
+// Explicit reclamation endpoint parity: calls `gc_collect()` before drop timer stop.
+from time import now_ns
+from harness import arg_or_default, report_phase_sample, report_result
+
+class ListNode {
+    val: int
+    next: ListNode? = none
+
+    fn _init(val: int, next: ListNode?) {
+        self.val = val
+        self.next = next
+    }
+}
+
+fn build_list(n: int) -> ListNode? {
+    let head: ListNode? = none
+    for i in range(n, 0, -1) {
+        head = ListNode(i, head)
+    }
+    return head
+}
+
+fn sum_list(head: ListNode?) -> int {
+    let total = 0
+    let cur = head
+    while cur != none {
+        total += cur.val
+        cur = cur.next
+    }
+    return total
+}
+
+fn reverse_list(head: ListNode?) -> ListNode? {
+    let prev: ListNode? = none
+    let cur = head
+    while cur != none {
+        let nxt = cur.next
+        cur.next = prev
+        prev = cur
+        cur = nxt
+    }
+    return prev
+}
+
+fn unlink_list(head: ListNode?) {
+    let cur = head
+    while cur != none {
+        let nxt = cur.next
+        cur.next = none
+        cur = nxt
+    }
+}
+
+fn run_once(n: int, rounds: int, expected: int) {
+    let head = build_list(n)
+    for r in 0..rounds {
+        let got = sum_list(head)
+        if got != expected {
+            giveup "Checksum mismatch in AcyclicLList"
+        }
+        head = reverse_list(head)
+    }
+    unlink_list(head)
+    head = none
+    let _r = gc_collect()
+}
+
+fn run_main() {
+    let samples = arg_or_default(1, 5)
+    let warmup = arg_or_default(2, 1)
+    let n = arg_or_default(3, 100000)
+    let rounds = arg_or_default(4, 4)
+    let expected = (n * (n + 1)) / 2
+
+    for w in 0..warmup {
+        run_once(n, rounds, expected)
+    }
+
+    for s in 0..samples {
+        let t0 = now_ns()
+        let head = build_list(n)
+        let t1 = now_ns()
+
+        for r in 0..rounds {
+            let got = sum_list(head)
+            if got != expected {
+                giveup "Checksum mismatch in AcyclicLList"
+            }
+            head = reverse_list(head)
+        }
+        let t2 = now_ns()
+
+        unlink_list(head)
+        head = none
+        let _r = gc_collect()
+        let t3 = now_ns()
+
+        report_phase_sample(t1 - t0, t2 - t1, t3 - t2)
+    }
+    report_result(samples, n, rounds, expected)
+}
+
+run_main()

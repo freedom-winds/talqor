@@ -1,0 +1,95 @@
+// Linux Nim-parity Talqor List benchmark (tail(15, 10, 6).length() == 10).
+// Exact explicit reclamation endpoint parity: calls `gc_collect()` before timer stop.
+from time import now_ns
+from harness import arg_or_default, report_sample, report_result
+
+class Element {
+    val: int
+    next: Element? = none
+
+    fn length() -> int {
+        let nxt = self.next
+        if nxt == none {
+            return 1
+        }
+        return 1 + nxt.length()
+    }
+}
+
+class List {
+    fn benchmark() {
+        let result = self.tail(self.make_list(15), self.make_list(10), self.make_list(6))
+        if result == none {
+            return 0
+        }
+        return result.length()
+    }
+
+    fn make_list(length: int) -> Element? {
+        if length == 0 {
+            return none
+        }
+        let e = Element(length)
+        e.next = self.make_list(length - 1)
+        return e
+    }
+
+    fn is_shorter_than(x: Element?, y: Element?) {
+        let x_tail = x
+        let y_tail = y
+        while y_tail != none {
+            if x_tail == none {
+                return true
+            }
+            x_tail = x_tail.next
+            y_tail = y_tail.next
+        }
+        return false
+    }
+
+    fn tail(x: Element?, y: Element?, z: Element?) -> Element? {
+        if self.is_shorter_than(y, x) && x != none && y != none && z != none {
+            return self.tail(
+                self.tail(x.next, y, z),
+                self.tail(y.next, z, x),
+                self.tail(z.next, x, y)
+            )
+        }
+        return z
+    }
+}
+
+fn run_main() {
+    let samples = arg_or_default(1, 5)
+    let warmup = arg_or_default(2, 1)
+    let batch = arg_or_default(3, 300)
+    let bench = List()
+    let last = 0
+
+    for w in 0..warmup {
+        for b in 0..batch {
+            let res = bench.benchmark()
+            if res != 10 {
+                giveup "Checksum mismatch during warmup in List"
+            }
+        }
+        let _r = gc_collect()
+    }
+
+    for s in 0..samples {
+        let t0 = now_ns()
+        for b in 0..batch {
+            let res = bench.benchmark()
+            if res != 10 {
+                giveup "Checksum mismatch in List"
+            }
+            last = res
+        }
+        let _r = gc_collect()
+        let t1 = now_ns()
+        report_sample(t1 - t0, batch)
+    }
+    report_result(samples, batch, 1, last)
+}
+
+run_main()

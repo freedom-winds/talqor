@@ -1,0 +1,200 @@
+// Linux Nim-parity Talqor CyclicFigure8Split benchmark (matches bench/scale/talqor/cyclic_figure8_split.tq).
+// Explicit reclamation endpoint parity: matches `GC_fullCollect()` waves in Nim ORC.
+from time import now_ns
+from harness import arg_or_default, report_phase_sample, report_result
+
+class FigNode {
+    id: int
+    next: FigNode? = none
+    bridge: FigNode? = none
+
+    fn _init(id: int) {
+        self.id = id
+        self.next = none
+        self.bridge = none
+    }
+}
+
+fn make_figure8(base_id: int) -> FigNode {
+    let a = FigNode(base_id)
+    let b = FigNode(base_id + 1)
+    let c = FigNode(base_id + 2)
+    let d = FigNode(base_id + 3)
+    let e = FigNode(base_id + 4)
+
+    a.next = b
+    b.next = c
+    c.next = a
+
+    d.next = e
+    e.next = d
+
+    b.bridge = d
+    d.bridge = b
+    return a
+}
+
+fn sever_bridges(roots: list[FigNode?]) {
+    let count = len(roots)
+    for i in 0..count {
+        let a = roots[i]
+        if a != none {
+            let b = a.next
+            if b != none {
+                let d = b.bridge
+                if d != none {
+                    d.bridge = none
+                }
+                b.bridge = none
+            }
+        }
+    }
+}
+
+fn verify_surviving_left_lobes(roots: list[FigNode?], start_idx: int) -> int {
+    let count = len(roots)
+    let total = 0
+    for i in start_idx..count {
+        let a = roots[i]
+        if a == none {
+            giveup "Missing live figure-8 left lobe"
+        }
+        let b = a.next
+        if b == none {
+            giveup "Broken left lobe a.next after bridge split"
+        }
+        let c = b.next
+        if c == none {
+            giveup "Broken left lobe b.next after bridge split"
+        }
+        let back = c.next
+        if back == none || back.id != a.id {
+            giveup "Broken left lobe c.next after bridge split"
+        }
+        total += a.id + b.id + c.id
+    }
+    return total
+}
+
+fn expected_left_sum(start_idx: int, count: int) -> int {
+    let total = 0
+    for i in start_idx..count {
+        let base_id = i * 5 + 1
+        total += base_id + (base_id + 1) + (base_id + 2)
+    }
+    return total
+}
+
+fn run_once(k: int, waves: int) -> int {
+    let roots: list[FigNode?] = [none; k]
+    for i in 0..k {
+        roots[i] = make_figure8(i * 5 + 1)
+    }
+
+    let r0 = gc_collect()
+    if r0 != 0 {
+        giveup "Unexpected reclamation while all figure-8 SCCs are live"
+    }
+
+    sever_bridges(roots)
+    let _r1 = gc_collect()
+
+    let exp_all = expected_left_sum(0, k)
+    if verify_surviving_left_lobes(roots, 0) != exp_all {
+        giveup "Left lobe checksum failed after bridge severing"
+    }
+
+    let chunk = (k + waves - 1) / waves
+    if chunk < 1 {
+        chunk = 1
+    }
+    let dropped = 0
+    for w in 0..waves {
+        let end_idx = dropped + chunk
+        if end_idx > k {
+            end_idx = k
+        }
+        for i in dropped..end_idx {
+            roots[i] = none
+        }
+        dropped = end_idx
+        let _rw = gc_collect()
+        if dropped < k {
+            if verify_surviving_left_lobes(roots, dropped) != expected_left_sum(dropped, k) {
+                giveup "Surviving left lobe checksum failed mid-wave"
+            }
+        }
+    }
+    roots = []
+    let _rf = gc_collect()
+    return exp_all
+}
+
+fn run_main() {
+    let samples = arg_or_default(1, 5)
+    let warmup = arg_or_default(2, 1)
+    let n = arg_or_default(3, 10000)
+    let waves = arg_or_default(4, 3)
+    let k = n / 5
+    if k < 1 {
+        k = 1
+    }
+    if waves < 1 {
+        waves = 1
+    }
+    let exp_all = expected_left_sum(0, k)
+
+    for w in 0..warmup {
+        let _c = run_once(k, waves)
+    }
+
+    for s in 0..samples {
+        let t0 = now_ns()
+        let roots: list[FigNode?] = [none; k]
+        for i in 0..k {
+            roots[i] = make_figure8(i * 5 + 1)
+        }
+        let t1 = now_ns()
+
+        let r0 = gc_collect()
+        if r0 != 0 {
+            giveup "Unexpected reclamation while all figure-8 SCCs are live"
+        }
+        sever_bridges(roots)
+        let _r1 = gc_collect()
+        if verify_surviving_left_lobes(roots, 0) != exp_all {
+            giveup "Left lobe checksum failed after bridge severing"
+        }
+        let t2 = now_ns()
+
+        let chunk = (k + waves - 1) / waves
+        if chunk < 1 {
+            chunk = 1
+        }
+        let dropped = 0
+        for w in 0..waves {
+            let end_idx = dropped + chunk
+            if end_idx > k {
+                end_idx = k
+            }
+            for i in dropped..end_idx {
+                roots[i] = none
+            }
+            dropped = end_idx
+            let _rw = gc_collect()
+            if dropped < k {
+                if verify_surviving_left_lobes(roots, dropped) != expected_left_sum(dropped, k) {
+                    giveup "Surviving left lobe checksum failed mid-wave"
+                }
+            }
+        }
+        roots = []
+        let _rf = gc_collect()
+        let t3 = now_ns()
+
+        report_phase_sample(t1 - t0, t2 - t1, t3 - t2)
+    }
+    report_result(samples, n, waves, exp_all)
+}
+
+run_main()

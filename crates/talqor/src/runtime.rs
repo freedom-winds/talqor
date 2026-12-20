@@ -114,6 +114,14 @@ static RT_ORACLE_ENABLED: AtomicBool = AtomicBool::new(false);
 static RT_SSCC_VERIFY_FULL_RESCAN: AtomicBool = AtomicBool::new(false);
 #[cfg(not(test))]
 static SSCC_VERIFY_FULL_RESCAN_RUNS: AtomicU64 = AtomicU64::new(0);
+#[cfg(not(test))]
+static RT_SSCC_MAJOR_BUDGET_MODE: AtomicI64 = AtomicI64::new(SSCC_MAJOR_BUDGET_COUPLED);
+#[cfg(not(test))]
+static RT_SSCC_MAJOR_FIXED_ALLOC_INTERVAL: AtomicU64 = AtomicU64::new(0);
+#[cfg(not(test))]
+static RT_SSCC_MINOR_BACKOFF: AtomicBool = AtomicBool::new(false);
+#[cfg(not(test))]
+static RT_GC_ROUND_LOG_ENABLED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(test)]
 std::thread_local! {
@@ -130,6 +138,10 @@ std::thread_local! {
     static TEST_RT_ORACLE_ENABLED: Cell<bool> = const { Cell::new(false) };
     static TEST_RT_SSCC_VERIFY_FULL_RESCAN: Cell<bool> = const { Cell::new(false) };
     static TEST_SSCC_VERIFY_FULL_RESCAN_RUNS: Cell<u64> = const { Cell::new(0) };
+    static TEST_RT_SSCC_MAJOR_BUDGET_MODE: Cell<i64> = const { Cell::new(SSCC_MAJOR_BUDGET_COUPLED) };
+    static TEST_RT_SSCC_MAJOR_FIXED_ALLOC_INTERVAL: Cell<u64> = const { Cell::new(0) };
+    static TEST_RT_SSCC_MINOR_BACKOFF: Cell<bool> = const { Cell::new(false) };
+    static TEST_RT_GC_ROUND_LOG_ENABLED: Cell<bool> = const { Cell::new(false) };
 }
 
 #[inline(always)]
@@ -343,6 +355,97 @@ pub fn runtime_reset_sscc_verify_full_rescan_runs() {
     SSCC_VERIFY_FULL_RESCAN_RUNS.store(0, Ordering::Relaxed);
 }
 
+#[inline(always)]
+pub fn runtime_sscc_major_budget_mode() -> i64 {
+    #[cfg(test)]
+    {
+        TEST_RT_SSCC_MAJOR_BUDGET_MODE.with(Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        RT_SSCC_MAJOR_BUDGET_MODE.load(Ordering::Relaxed)
+    }
+}
+
+#[inline(always)]
+pub fn runtime_sscc_major_fixed_alloc_interval() -> u64 {
+    #[cfg(test)]
+    {
+        TEST_RT_SSCC_MAJOR_FIXED_ALLOC_INTERVAL.with(Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        RT_SSCC_MAJOR_FIXED_ALLOC_INTERVAL.load(Ordering::Relaxed)
+    }
+}
+
+#[inline(always)]
+pub fn runtime_sscc_minor_backoff() -> bool {
+    #[cfg(test)]
+    {
+        TEST_RT_SSCC_MINOR_BACKOFF.with(Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        RT_SSCC_MINOR_BACKOFF.load(Ordering::Relaxed)
+    }
+}
+
+pub fn runtime_get_sscc_schedule_config() -> (i64, u64, bool) {
+    (
+        runtime_sscc_major_budget_mode(),
+        runtime_sscc_major_fixed_alloc_interval(),
+        runtime_sscc_minor_backoff(),
+    )
+}
+
+#[inline(always)]
+pub fn gc_round_log_enabled() -> bool {
+    #[cfg(test)]
+    {
+        TEST_RT_GC_ROUND_LOG_ENABLED.with(Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        RT_GC_ROUND_LOG_ENABLED.load(Ordering::Relaxed)
+    }
+}
+
+fn gc_round_log_set_enabled(enabled: bool) {
+    #[cfg(not(test))]
+    RT_GC_ROUND_LOG_ENABLED.store(enabled, Ordering::Relaxed);
+    #[cfg(test)]
+    TEST_RT_GC_ROUND_LOG_ENABLED.with(|c| c.set(enabled));
+}
+
+/// Phase 5B Deliverable 2 opt-in scheduling policy setter (defaults remain `COUPLED, 0, false`,
+/// leaving Theorem 3B untouched unless explicitly enabled).
+#[no_mangle]
+pub extern "C" fn talqor_rt_configure_sscc_schedule(
+    major_budget_mode: i64,
+    fixed_alloc_interval: i64,
+    minor_backoff: i64,
+) {
+    let mode = match major_budget_mode {
+        SSCC_MAJOR_BUDGET_DECOUPLED | SSCC_MAJOR_BUDGET_FIXED => major_budget_mode,
+        _ => SSCC_MAJOR_BUDGET_COUPLED,
+    };
+    let fixed = fixed_alloc_interval.max(0) as u64;
+    let backoff = minor_backoff != 0;
+    #[cfg(not(test))]
+    {
+        RT_SSCC_MAJOR_BUDGET_MODE.store(mode, Ordering::Relaxed);
+        RT_SSCC_MAJOR_FIXED_ALLOC_INTERVAL.store(fixed, Ordering::Relaxed);
+        RT_SSCC_MINOR_BACKOFF.store(backoff, Ordering::Relaxed);
+    }
+    #[cfg(test)]
+    {
+        TEST_RT_SSCC_MAJOR_BUDGET_MODE.with(|c| c.set(mode));
+        TEST_RT_SSCC_MAJOR_FIXED_ALLOC_INTERVAL.with(|c| c.set(fixed));
+        TEST_RT_SSCC_MINOR_BACKOFF.with(|c| c.set(backoff));
+    }
+}
+
 /// Additive Milestone 4.0e SSCC / GC subgraph configuration setter (preserves 2-arg
 /// `talqor_rt_configure_sscc` ABI).
 #[no_mangle]
@@ -420,6 +523,49 @@ pub fn sscc_ext_apply_env_overrides() {
             }
         }
     }
+    let (mut sched_mode, mut fixed_interval, mut minor_backoff) = runtime_get_sscc_schedule_config();
+    if let Ok(val) = std::env::var("TALQOR_SSCC_MAJOR_BUDGET_MODE") {
+        match val.trim().to_ascii_lowercase().as_str() {
+            "coupled" | "0" => sched_mode = SSCC_MAJOR_BUDGET_COUPLED,
+            "decoupled" | "1" => sched_mode = SSCC_MAJOR_BUDGET_DECOUPLED,
+            "fixed" | "2" => sched_mode = SSCC_MAJOR_BUDGET_FIXED,
+            other => {
+                eprintln!(
+                    "warning: ignoring unknown TALQOR_SSCC_MAJOR_BUDGET_MODE='{}' (expected coupled|decoupled|fixed)",
+                    other
+                );
+            }
+        }
+    }
+    if let Ok(val) = std::env::var("TALQOR_SSCC_MAJOR_FIXED_ALLOC_INTERVAL") {
+        match val.trim().parse::<u64>() {
+            Ok(v) => fixed_interval = v,
+            Err(_) => {
+                eprintln!(
+                    "warning: ignoring invalid TALQOR_SSCC_MAJOR_FIXED_ALLOC_INTERVAL='{}' (expected u64)",
+                    val.trim()
+                );
+            }
+        }
+    }
+    if let Ok(val) = std::env::var("TALQOR_SSCC_MINOR_BACKOFF") {
+        match val.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" => minor_backoff = false,
+            "1" | "on" | "true" => minor_backoff = true,
+            other => {
+                eprintln!(
+                    "warning: ignoring unknown TALQOR_SSCC_MINOR_BACKOFF='{}' (expected 0|1|off|on|false|true)",
+                    other
+                );
+            }
+        }
+    }
+    talqor_rt_configure_sscc_schedule(
+        sched_mode,
+        fixed_interval.min(i64::MAX as u64) as i64,
+        i64::from(minor_backoff),
+    );
+    gc_round_log_configure_from_env();
 }
 
 /// Pure SSCC sub-mode configuration setter (NO environment variable reads).
@@ -1087,6 +1233,11 @@ pub struct RuntimeCounters {
     pub rescue_time_ns: u64,
     pub tarjan_time_ns: u64,
     pub cascade_free_time_ns: u64,
+    pub sscc_s_new_peak: u64,
+    pub live_cycle_capable_peak: u64,
+    pub gc_reclaimed_bytes: u64,
+    pub sscc_minor_backoff_doublings: u64,
+    pub sscc_minor_threshold_peak: u64,
 }
 
 static RUNTIME_COUNTERS_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -1173,6 +1324,11 @@ static TRIAL_TIME_NS: AtomicU64 = AtomicU64::new(0);
 static RESCUE_TIME_NS: AtomicU64 = AtomicU64::new(0);
 static TARJAN_TIME_NS: AtomicU64 = AtomicU64::new(0);
 static CASCADE_FREE_TIME_NS: AtomicU64 = AtomicU64::new(0);
+static SSCC_S_NEW_PEAK: AtomicU64 = AtomicU64::new(0);
+static LIVE_CYCLE_CAPABLE_PEAK: AtomicU64 = AtomicU64::new(0);
+static GC_RECLAIMED_BYTES: AtomicU64 = AtomicU64::new(0);
+static SSCC_MINOR_BACKOFF_DOUBLINGS: AtomicU64 = AtomicU64::new(0);
+static SSCC_MINOR_THRESHOLD_PEAK: AtomicU64 = AtomicU64::new(0);
 
 pub fn runtime_counters_set_enabled(enabled: bool) {
     RUNTIME_COUNTERS_ENABLED.store(enabled, Ordering::Relaxed);
@@ -1196,15 +1352,20 @@ pub fn runtime_counters_reset() {
     slab_drain_idle();
     let _ = ADAPTIVE_PURPLE_THRESHOLD.try_with(|t| t.set(GC_PURPLE_THRESHOLD));
     // R4/T3: Preserve live `S_OLD` witnesses across counter resets and sync `SSCC_S_OLD_PEAK`.
-    let s_old_len = SSCC_STATE
+    let (s_new_len, s_old_len) = SSCC_STATE
         .try_with(|s| {
             let mut st = s.borrow_mut();
             st.cycle_allocs_since_major = 0;
-            let len = st.s_old.len();
-            st.s_old_peak = len;
-            len
+            st.total_cycle_allocs = 0;
+            st.adaptive_minor_threshold = 0;
+            let nlen = st.s_new.len();
+            let olen = st.s_old.len();
+            st.s_new_peak = nlen;
+            st.s_old_peak = olen;
+            (nlen, olen)
         })
-        .unwrap_or(0);
+        .unwrap_or((0, 0));
+    let cur_live = LIVE_CYCLE_CAPABLE_OBJECTS.try_with(Cell::get).unwrap_or(0);
     ALLOCATION_COUNT.store(0, Ordering::Relaxed);
     ALLOCATION_BYTES.store(0, Ordering::Relaxed);
     LIST_CAPACITY_GROWS.store(0, Ordering::Relaxed);
@@ -1270,6 +1431,12 @@ pub fn runtime_counters_reset() {
     RESCUE_TIME_NS.store(0, Ordering::Relaxed);
     TARJAN_TIME_NS.store(0, Ordering::Relaxed);
     CASCADE_FREE_TIME_NS.store(0, Ordering::Relaxed);
+    SSCC_S_NEW_PEAK.store(s_new_len as u64, Ordering::Relaxed);
+    LIVE_CYCLE_CAPABLE_PEAK.store(cur_live as u64, Ordering::Relaxed);
+    GC_RECLAIMED_BYTES.store(0, Ordering::Relaxed);
+    SSCC_MINOR_BACKOFF_DOUBLINGS.store(0, Ordering::Relaxed);
+    SSCC_MINOR_THRESHOLD_PEAK.store(0, Ordering::Relaxed);
+    let _ = GC_ROUND_LOG_SEQ.try_with(|c| c.set(0));
     let _ = GC_SEEN_NODES.try_with(|s| s.borrow_mut().clear());
 }
 
@@ -1340,6 +1507,11 @@ pub fn runtime_counters_snapshot() -> RuntimeCounters {
         rescue_time_ns: RESCUE_TIME_NS.load(Ordering::Relaxed),
         tarjan_time_ns: TARJAN_TIME_NS.load(Ordering::Relaxed),
         cascade_free_time_ns: CASCADE_FREE_TIME_NS.load(Ordering::Relaxed),
+        sscc_s_new_peak: SSCC_S_NEW_PEAK.load(Ordering::Relaxed),
+        live_cycle_capable_peak: LIVE_CYCLE_CAPABLE_PEAK.load(Ordering::Relaxed),
+        gc_reclaimed_bytes: GC_RECLAIMED_BYTES.load(Ordering::Relaxed),
+        sscc_minor_backoff_doublings: SSCC_MINOR_BACKOFF_DOUBLINGS.load(Ordering::Relaxed),
+        sscc_minor_threshold_peak: SSCC_MINOR_THRESHOLD_PEAK.load(Ordering::Relaxed),
     }
 }
 
@@ -1430,7 +1602,12 @@ fn format_runtime_counters_json(c: &RuntimeCounters) -> String {
         \"trial_time_ns\":{},\
         \"rescue_time_ns\":{},\
         \"tarjan_time_ns\":{},\
-        \"cascade_free_time_ns\":{}\
+        \"cascade_free_time_ns\":{},\
+        \"sscc_s_new_peak\":{},\
+        \"live_cycle_capable_peak\":{},\
+        \"gc_reclaimed_bytes\":{},\
+        \"sscc_minor_backoff_doublings\":{},\
+        \"sscc_minor_threshold_peak\":{}\
         }}",
         c.allocation_count,
         c.allocation_bytes,
@@ -1512,6 +1689,11 @@ fn format_runtime_counters_json(c: &RuntimeCounters) -> String {
         c.rescue_time_ns,
         c.tarjan_time_ns,
         c.cascade_free_time_ns,
+        c.sscc_s_new_peak,
+        c.live_cycle_capable_peak,
+        c.gc_reclaimed_bytes,
+        c.sscc_minor_backoff_doublings,
+        c.sscc_minor_threshold_peak,
     );
     out
 }
@@ -2996,11 +3178,12 @@ pub(crate) fn alloc_talqor_list_from_i64_slice(
     ptr as i64
 }
 
-unsafe fn free_talqor_list_shell(ptr: *mut TalqorList) {
+unsafe fn free_talqor_list_shell(ptr: *mut TalqorList) -> usize {
     let flags = (*ptr).flags;
     let cap = (*ptr).cap.max(0) as usize;
     let data_ptr = (*ptr).data_ptr;
     let header_bytes = (*ptr).header_alloc_bytes as usize;
+    let mut freed_bytes = header_bytes;
 
     if (flags & LIST_FLAG_CYCLE_TRACKED) != 0 {
         dec_live_cycle_capable();
@@ -3008,6 +3191,7 @@ unsafe fn free_talqor_list_shell(ptr: *mut TalqorList) {
     if (flags & LIST_FLAG_INLINE_BUF) == 0 && cap > 0 {
         let has_tags = (flags & LIST_FLAG_HAS_TAGS) != 0;
         let buf_layout = list_buf_layout(cap, has_tags);
+        freed_bytes = freed_bytes.saturating_add(buf_layout.size());
         list_block_free(
             data_ptr as *mut u8,
             buf_layout,
@@ -3017,6 +3201,7 @@ unsafe fn free_talqor_list_shell(ptr: *mut TalqorList) {
     let hdr_layout = Layout::from_size_align(header_bytes, align_of::<TalqorList>())
         .expect("valid list header layout");
     list_block_free(ptr as *mut u8, hdr_layout, (flags & LIST_FLAG_HDR_SLAB) != 0);
+    freed_bytes
 }
 
 #[inline]
@@ -6099,6 +6284,9 @@ thread_local! {
     static ORACLE_SEQ: Cell<u64> = const { Cell::new(0) };
     static ORACLE_LAST_STEP_ID: Cell<i64> = const { Cell::new(0) };
     static ORACLE_LOG_SINK: RefCell<OracleLogSink> = const { RefCell::new(OracleLogSink::Disabled) };
+    // Opt-in per-round GC telemetry log (`TALQOR_GC_ROUND_LOG=<path|stderr>`, Phase 5B-2).
+    static GC_ROUND_LOG_SEQ: Cell<u64> = const { Cell::new(0) };
+    static GC_ROUND_LOG_SINK: RefCell<OracleLogSink> = const { RefCell::new(OracleLogSink::Disabled) };
     static LIVE_CYCLE_CAPABLE_OBJECTS: Cell<usize> = const { Cell::new(0) };
     static ADAPTIVE_PURPLE_THRESHOLD: Cell<usize> = const { Cell::new(GC_PURPLE_THRESHOLD) };
     static ARC_RELEASE_DEPTH: Cell<u32> = const { Cell::new(0) };
@@ -6316,11 +6504,120 @@ pub fn oracle_configure_log_from_env() {
 pub fn oracle_reset_and_disable() {
     oracle_set_enabled(false);
     runtime_set_sscc_verify_full_rescan(false);
+    gc_round_log_disable();
     let _ = ORACLE_LOG_SINK.try_with(|s| *s.borrow_mut() = OracleLogSink::Disabled);
     let _ = ORACLE_LIVE_NODES.try_with(|m| m.borrow_mut().clear());
     let _ = ORACLE_NEXT_EPOCH.try_with(|c| c.set(0));
     let _ = ORACLE_SEQ.try_with(|c| c.set(0));
     let _ = ORACLE_LAST_STEP_ID.try_with(|c| c.set(0));
+}
+
+pub fn gc_round_log_configure(target: &str) {
+    let sink = if target == "stderr" {
+        OracleLogSink::Stderr
+    } else {
+        match std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(target)
+        {
+            Ok(f) => OracleLogSink::File(f),
+            Err(err) => {
+                eprintln!(
+                    "warning: failed to open TALQOR_GC_ROUND_LOG='{}': {}",
+                    target, err
+                );
+                return;
+            }
+        }
+    };
+    let _ = GC_ROUND_LOG_SINK.try_with(|s| *s.borrow_mut() = sink);
+    let _ = GC_ROUND_LOG_SEQ.try_with(|c| c.set(0));
+    gc_round_log_set_enabled(true);
+}
+
+pub fn gc_round_log_configure_from_env() {
+    if let Ok(path) = std::env::var("TALQOR_GC_ROUND_LOG") {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() {
+            gc_round_log_configure(trimmed);
+        }
+    }
+}
+
+pub fn gc_round_log_disable() {
+    gc_round_log_set_enabled(false);
+    let _ = GC_ROUND_LOG_SINK.try_with(|s| *s.borrow_mut() = OracleLogSink::Disabled);
+    let _ = GC_ROUND_LOG_SEQ.try_with(|c| c.set(0));
+}
+
+#[derive(Clone, Copy, Default)]
+struct GcCollectOutcome {
+    reclaimed_nodes: i64,
+    reclaimed_bytes: u64,
+    total_visited: usize,
+    nodes_visited: u64,
+    edges_visited: u64,
+    repeated_node_visits: u64,
+    cascade_rounds: u32,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gc_round_log_emit(
+    kind: &str,
+    alloc_idx: u64,
+    live_before: usize,
+    s_new_before: usize,
+    s_old_before: usize,
+    s_old_after: usize,
+    outcome: GcCollectOutcome,
+    pause_ns: u64,
+    minor_threshold_after: usize,
+) {
+    if !gc_round_log_enabled() {
+        return;
+    }
+    let seq = GC_ROUND_LOG_SEQ
+        .try_with(|c| {
+            let next = c.get().saturating_add(1);
+            c.set(next);
+            next
+        })
+        .unwrap_or(0);
+    let mut line = String::with_capacity(256);
+    let _ = write!(
+        line,
+        "{{\"gc_seq\":{},\"kind\":\"{}\",\"alloc_idx\":{},\"live_before\":{},\"s_new_before\":{},\"s_old_before\":{},\"s_old_after\":{},\"nodes_visited\":{},\"edges_visited\":{},\"repeated_node_visits\":{},\"reclaimed_nodes\":{},\"reclaimed_bytes\":{},\"cascade_rounds\":{},\"pause_ns\":{},\"minor_threshold_after\":{}}}",
+        seq,
+        kind,
+        alloc_idx,
+        live_before,
+        s_new_before,
+        s_old_before,
+        s_old_after,
+        outcome.nodes_visited,
+        outcome.edges_visited,
+        outcome.repeated_node_visits,
+        outcome.reclaimed_nodes,
+        outcome.reclaimed_bytes,
+        outcome.cascade_rounds,
+        pause_ns,
+        minor_threshold_after,
+    );
+    let _ = GC_ROUND_LOG_SINK.try_with(|s| {
+        use std::io::Write as _;
+        match &mut *s.borrow_mut() {
+            OracleLogSink::Disabled => {}
+            OracleLogSink::Stderr => {
+                eprintln!("{}", line);
+            }
+            OracleLogSink::File(f) => {
+                let _ = writeln!(f, "{}", line);
+                let _ = f.flush();
+            }
+        }
+    });
 }
 
 #[inline(always)]
@@ -6548,21 +6845,31 @@ pub extern "C" fn talqor_sscc_oracle_snapshot(step_id: i64) {
 
 #[inline(always)]
 fn inc_live_cycle_capable_no_gc() -> usize {
-    LIVE_CYCLE_CAPABLE_OBJECTS
+    let next = LIVE_CYCLE_CAPABLE_OBJECTS
         .try_with(|c| {
             let next = c.get().saturating_add(1);
             c.set(next);
             next
         })
-        .unwrap_or(0)
+        .unwrap_or(0);
+    counter_max(&LIVE_CYCLE_CAPABLE_PEAK, next as u64);
+    next
 }
 
 #[inline(always)]
 fn inc_live_cycle_capable() {
     let live = inc_live_cycle_capable_no_gc();
     if runtime_cycle_collector_mode() == CYCLE_COLLECTOR_SSCC {
+        let sched_mode = runtime_sscc_major_budget_mode();
+        let fixed_interval = runtime_sscc_major_fixed_alloc_interval();
         let needs_major = SSCC_STATE
-            .try_with(|s| s.borrow_mut().note_cycle_alloc_needs_major(live))
+            .try_with(|s| {
+                s.borrow_mut().note_cycle_alloc_needs_major_with_policy(
+                    live,
+                    sched_mode,
+                    fixed_interval,
+                )
+            })
             .unwrap_or(false);
         if needs_major && !IN_GC.try_with(Cell::get).unwrap_or(true) {
             record_pending_gc(PendingGcKind::Major);
@@ -6641,17 +6948,23 @@ unsafe fn record_witness_inner(tag: i64, ptr: i64, site_id: Option<u32>, allow_f
     }
     set_node_gc_buffered(tag, ptr, true);
     let key = (tag, ptr as usize);
-    let (inserted, needs_minor) = SSCC_STATE
+    let minor_backoff = runtime_sscc_minor_backoff();
+    let (inserted, s_new_peak, needs_minor) = SSCC_STATE
         .try_with(|s| {
             let mut st = s.borrow_mut();
             let ins = st.insert_new(key);
             let live = LIVE_CYCLE_CAPABLE_OBJECTS.try_with(Cell::get).unwrap_or(0);
-            (ins, st.needs_minor(live))
+            (
+                ins,
+                st.s_new_peak as u64,
+                st.needs_minor_with_backoff(live, minor_backoff),
+            )
         })
-        .unwrap_or((false, false));
+        .unwrap_or((false, 0, false));
     if inserted {
         counter_inc(&SSCC_WITNESSES_INSERTED);
         counter_inc(&WITNESS_INSERTIONS);
+        counter_max(&SSCC_S_NEW_PEAK, s_new_peak);
         if let Some(sid) = site_id {
             if runtime_sscc_diag_cycles() {
                 let _ = SSCC_DIAG.try_with(|d| d.borrow_mut().record_witness_site(key, sid));
@@ -7548,7 +7861,7 @@ unsafe fn unlink_white_node_slots(
     }
 }
 
-unsafe fn dealloc_white_node_shell(tag: i64, ptr: usize) {
+unsafe fn dealloc_white_node_shell(tag: i64, ptr: usize) -> usize {
     gc_counters_note_node_freed((tag, ptr));
     oracle_note_node_freed((tag, ptr));
     note_arc_deallocation();
@@ -7563,37 +7876,67 @@ unsafe fn dealloc_white_node_shell(tag: i64, ptr: usize) {
             }
             if (flags & META_HAS_DYNAMIC_TAGS) != 0 {
                 let (layout, _) = dynamic_object_layout(num_slots);
+                let sz = layout.size();
                 object_free(ptr as *mut u8, layout);
+                sz
             } else {
                 let layout = fixed_object_layout(num_slots);
+                let sz = layout.size();
                 object_free(ptr as *mut u8, layout);
+                sz
             }
         }
         TAG_LIST => {
             unregister_live_list(ptr as i64);
-            free_talqor_list_shell(ptr as *mut TalqorList);
+            free_talqor_list_shell(ptr as *mut TalqorList)
         }
         TAG_TUPLE => {
             dec_live_cycle_capable();
-            drop(Box::from_raw(ptr as *mut TalqorTuple));
+            let tup = Box::from_raw(ptr as *mut TalqorTuple);
+            let sz = size_of::<TalqorTuple>()
+                .saturating_add(tup.data.capacity().saturating_mul(size_of::<i64>() * 2));
+            drop(tup);
+            sz
         }
         TAG_DICT => {
             dec_live_cycle_capable();
-            drop(Box::from_raw(ptr as *mut TalqorDict));
+            let dict = Box::from_raw(ptr as *mut TalqorDict);
+            let sz = size_of::<TalqorDict>()
+                .saturating_add(dict.keys.capacity().saturating_mul(size_of::<String>()))
+                .saturating_add(
+                    dict.value_data
+                        .capacity()
+                        .saturating_mul(size_of::<i64>() * 2),
+                );
+            drop(dict);
+            sz
         }
         TAG_CLOSURE => {
             dec_live_cycle_capable();
-            drop(Box::from_raw(ptr as *mut TalqorClosure));
+            let clo = Box::from_raw(ptr as *mut TalqorClosure);
+            let sz = size_of::<TalqorClosure>()
+                .saturating_add(clo.captures.capacity().saturating_mul(size_of::<i64>() * 2));
+            drop(clo);
+            sz
         }
         TAG_ITERATOR => {
             dec_live_cycle_capable();
             drop(Box::from_raw(ptr as *mut TalqorIterator));
+            size_of::<TalqorIterator>()
         }
         TAG_TASK => {
             dec_live_cycle_capable();
-            drop(Box::from_raw(ptr as *mut TalqorTask));
+            let task = Box::from_raw(ptr as *mut TalqorTask);
+            let sz = task_allocation_bytes(task.local_i64_len, task.local_f64_len)
+                .saturating_add(
+                    task.local_ptr_values
+                        .capacity()
+                        .saturating_mul(size_of::<i64>() * 2),
+                );
+            drop(task);
+            sz
         }
-        _ => {}
+        _ => 0,
     }
 }
 
@@ -7830,10 +8173,24 @@ fn run_sscc_collect(is_major: bool) -> i64 {
     let _gc_guard = InGcGuard;
 
     let profiling = runtime_counters_enabled();
-    let gc_start = if profiling {
+    let round_log = gc_round_log_enabled();
+    let track_stats = profiling || round_log;
+    let gc_start = if track_stats {
         Some(Instant::now())
     } else {
         None
+    };
+    let (alloc_idx_before, live_before, s_new_before, s_old_before) = if round_log {
+        let live = LIVE_CYCLE_CAPABLE_OBJECTS.try_with(Cell::get).unwrap_or(0);
+        let (ai, sn, so) = SSCC_STATE
+            .try_with(|s| {
+                let st = s.borrow();
+                (st.total_cycle_allocs, st.s_new.len(), st.s_old.len())
+            })
+            .unwrap_or((0, 0, 0));
+        (ai, live, sn, so)
+    } else {
+        (0, 0, 0, 0)
     };
     counter_inc(&GC_COLLECTS);
     if is_major {
@@ -7855,11 +8212,12 @@ fn run_sscc_collect(is_major: bool) -> i64 {
     }
 
     let use_csr = runtime_gc_adj_csr() || runtime_sscc_compress_fvs();
-    let total_collected = if use_csr {
-        run_sscc_collect_csr_rounds(is_major, profiling)
+    let outcome = if use_csr {
+        run_sscc_collect_csr_rounds(is_major, profiling, round_log)
     } else {
-        run_sscc_collect_legacy_rounds(is_major, profiling)
+        run_sscc_collect_legacy_rounds(is_major, profiling, round_log)
     };
+    let total_collected = outcome.reclaimed_nodes;
 
     // Re-pin any active embedded-InlineStruct mutation host roots in `S_NEW` so subsequent
     // interior writes inside the callee continue to uphold (I5) DFVS without triggering GC.
@@ -7876,13 +8234,62 @@ fn run_sscc_collect(is_major: bool) -> i64 {
         }
     });
 
+    if !is_major && runtime_sscc_minor_backoff() {
+        let live_after = LIVE_CYCLE_CAPABLE_OBJECTS.try_with(Cell::get).unwrap_or(0);
+        let (next_thr, doubled) = SSCC_STATE
+            .try_with(|s| {
+                s.borrow_mut().update_minor_backoff_after_collect(
+                    live_after,
+                    total_collected.max(0) as usize,
+                    outcome.total_visited,
+                )
+            })
+            .unwrap_or((SSCC_MIN_THRESHOLD, false));
+        if doubled {
+            counter_inc(&SSCC_MINOR_BACKOFF_DOUBLINGS);
+        }
+        counter_max(&SSCC_MINOR_THRESHOLD_PEAK, next_thr as u64);
+    }
+
     if total_collected > 0 {
         counter_add(&GC_CYCLES_RECLAIMED, total_collected as u64);
     }
-    if let Some(start) = gc_start {
-        let elapsed_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-        counter_add(&GC_TIME_NS, elapsed_ns);
-        counter_max(&GC_MAX_PAUSE_NS, elapsed_ns);
+    if outcome.reclaimed_bytes > 0 {
+        counter_add(&GC_RECLAIMED_BYTES, outcome.reclaimed_bytes);
+    }
+    let elapsed_ns = if let Some(start) = gc_start {
+        let ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        if profiling {
+            counter_add(&GC_TIME_NS, ns);
+            counter_max(&GC_MAX_PAUSE_NS, ns);
+        }
+        ns
+    } else {
+        0
+    };
+    if round_log {
+        let live_after = LIVE_CYCLE_CAPABLE_OBJECTS.try_with(Cell::get).unwrap_or(0);
+        let minor_backoff = runtime_sscc_minor_backoff();
+        let (s_old_after, minor_thr_after) = SSCC_STATE
+            .try_with(|s| {
+                let st = s.borrow();
+                (
+                    st.s_old.len(),
+                    st.effective_minor_threshold(live_after, minor_backoff),
+                )
+            })
+            .unwrap_or((0, SSCC_MIN_THRESHOLD));
+        gc_round_log_emit(
+            if is_major { "major" } else { "minor" },
+            alloc_idx_before,
+            live_before,
+            s_new_before,
+            s_old_before,
+            s_old_after,
+            outcome,
+            elapsed_ns,
+            minor_thr_after,
+        );
     }
     if is_major && runtime_sscc_verify_full_rescan() {
         verify_sscc_major_full_rescan();
@@ -7902,7 +8309,11 @@ fn run_sscc_collect(is_major: bool) -> i64 {
     total_collected
 }
 
-fn run_sscc_collect_csr_rounds(is_major: bool, profiling: bool) -> i64 {
+fn run_sscc_collect_csr_rounds(
+    is_major: bool,
+    profiling: bool,
+    round_log: bool,
+) -> GcCollectOutcome {
     struct CascadeTrackGuard;
     impl Drop for CascadeTrackGuard {
         fn drop(&mut self) {
@@ -7911,7 +8322,8 @@ fn run_sscc_collect_csr_rounds(is_major: bool, profiling: bool) -> i64 {
         }
     }
 
-    let mut total_collected: i64 = 0;
+    let mut outcome = GcCollectOutcome::default();
+    let track_stats = profiling || round_log;
     let mut round_idx: usize = 0;
     let mut pending_dirty_seeds: Vec<(i64, usize)> = Vec::new();
     let compress_fvs = runtime_sscc_compress_fvs();
@@ -7967,12 +8379,16 @@ fn run_sscc_collect_csr_rounds(is_major: bool, profiling: bool) -> i64 {
             }
             break;
         }
+        outcome.cascade_rounds = outcome.cascade_rounds.saturating_add(1);
+        outcome.total_visited = outcome.total_visited.saturating_add(csr.nodes.len());
 
-        if profiling {
+        if track_stats {
             let vlen = csr.nodes.len() as u64;
             round_nodes = round_nodes.saturating_add(vlen);
             round_edges = round_edges.saturating_add(csr.edges.len() as u64);
-            MAX_SCAN_NODES.fetch_max(vlen, Ordering::Relaxed);
+            if profiling {
+                MAX_SCAN_NODES.fetch_max(vlen, Ordering::Relaxed);
+            }
             GC_SEEN_NODES.with(|s| {
                 let mut seen = s.borrow_mut();
                 for &node in &csr.nodes {
@@ -7985,13 +8401,17 @@ fn run_sscc_collect_csr_rounds(is_major: bool, profiling: bool) -> i64 {
 
         // Phase 2: Scan & Rescue Black directly on `GcSubgraphCsr`.
         let rescue_t0 = if profiling { Some(Instant::now()) } else { None };
-        let (live_count, rescue_edges, rescue_queue) = rescue_black_csr(&mut csr, profiling);
+        let (live_count, rescue_edges, rescue_queue) = rescue_black_csr(&mut csr, track_stats);
 
-        if let Some(t0) = rescue_t0 {
-            RESCUE_TIME_NS.fetch_add(elapsed_ns_u64(t0), Ordering::Relaxed);
+        if track_stats {
+            if let Some(t0) = rescue_t0 {
+                RESCUE_TIME_NS.fetch_add(elapsed_ns_u64(t0), Ordering::Relaxed);
+            }
             round_nodes = round_nodes.saturating_add(live_count as u64);
             round_edges = round_edges.saturating_add(rescue_edges);
-            gc_temp_vec_cap(&rescue_queue, &mut round_temp_allocs, &mut round_temp_bytes);
+            if profiling {
+                gc_temp_vec_cap(&rescue_queue, &mut round_temp_allocs, &mut round_temp_bytes);
+            }
         }
 
         // Phase 2b: Iterative Tarjan SCC + optional Major-GC DFS-FVS directly on `GcSubgraphCsr`.
@@ -8003,20 +8423,22 @@ fn run_sscc_collect_csr_rounds(is_major: bool, profiling: bool) -> i64 {
                 effective_compress,
                 compress_fvs,
                 is_major,
-                if profiling {
+                if track_stats {
                     Some(&mut tarjan_stats)
                 } else {
                     None
                 },
             );
 
-            if profiling {
-                WITNESS_RETAINED.fetch_add(cls.promote_to_old.len() as u64, Ordering::Relaxed);
+            if track_stats {
+                if profiling {
+                    WITNESS_RETAINED.fetch_add(cls.promote_to_old.len() as u64, Ordering::Relaxed);
+                    round_temp_allocs =
+                        round_temp_allocs.saturating_add(tarjan_stats.temp_allocations);
+                    round_temp_bytes = round_temp_bytes.saturating_add(tarjan_stats.temp_bytes);
+                }
                 round_nodes = round_nodes.saturating_add(tarjan_stats.nodes_visited);
                 round_edges = round_edges.saturating_add(tarjan_stats.edges_visited);
-                round_temp_allocs =
-                    round_temp_allocs.saturating_add(tarjan_stats.temp_allocations);
-                round_temp_bytes = round_temp_bytes.saturating_add(tarjan_stats.temp_bytes);
             }
 
             let peak = SSCC_STATE.with(|s| {
@@ -8082,6 +8504,12 @@ fn run_sscc_collect_csr_rounds(is_major: bool, profiling: bool) -> i64 {
         }
 
         if white_nodes.is_empty() {
+            if track_stats {
+                outcome.nodes_visited = outcome.nodes_visited.saturating_add(round_nodes);
+                outcome.edges_visited = outcome.edges_visited.saturating_add(round_edges);
+                outcome.repeated_node_visits =
+                    outcome.repeated_node_visits.saturating_add(round_repeated);
+            }
             if let Some(t0) = free_t0 {
                 CASCADE_FREE_TIME_NS.fetch_add(elapsed_ns_u64(t0), Ordering::Relaxed);
                 let mut csr_stats = GcScanStats::default();
@@ -8136,13 +8564,15 @@ fn run_sscc_collect_csr_rounds(is_major: bool, profiling: bool) -> i64 {
         }
 
         // Step 3c: Free raw memory shells of all white nodes.
+        let mut freed_bytes: u64 = 0;
         for &(tag, ptr) in &white_nodes {
             unsafe {
-                dealloc_white_node_shell(tag, ptr);
+                freed_bytes = freed_bytes.saturating_add(dealloc_white_node_shell(tag, ptr) as u64);
             }
         }
 
-        total_collected += white_nodes.len() as i64;
+        outcome.reclaimed_nodes += white_nodes.len() as i64;
+        outcome.reclaimed_bytes = outcome.reclaimed_bytes.saturating_add(freed_bytes);
 
         // Step 3d: Release outgoing references to black / acyclic external allocations, tracking
         // surviving cycle-capable decrements for O(k) component-scoped Major GC cascades.
@@ -8166,6 +8596,12 @@ fn run_sscc_collect_csr_rounds(is_major: bool, profiling: bool) -> i64 {
             }
         }
 
+        if track_stats {
+            outcome.nodes_visited = outcome.nodes_visited.saturating_add(round_nodes);
+            outcome.edges_visited = outcome.edges_visited.saturating_add(round_edges);
+            outcome.repeated_node_visits =
+                outcome.repeated_node_visits.saturating_add(round_repeated);
+        }
         if let Some(t0) = free_t0 {
             CASCADE_FREE_TIME_NS.fetch_add(elapsed_ns_u64(t0), Ordering::Relaxed);
             let mut csr_stats = GcScanStats::default();
@@ -8195,11 +8631,16 @@ fn run_sscc_collect_csr_rounds(is_major: bool, profiling: bool) -> i64 {
         }
     }
 
-    total_collected
+    outcome
 }
 
-fn run_sscc_collect_legacy_rounds(is_major: bool, profiling: bool) -> i64 {
-    let mut total_collected: i64 = 0;
+fn run_sscc_collect_legacy_rounds(
+    is_major: bool,
+    profiling: bool,
+    round_log: bool,
+) -> GcCollectOutcome {
+    let mut outcome = GcCollectOutcome::default();
+    let track_stats = profiling || round_log;
 
     // R5: Unbounded fixed-point cascade on major (terminates strictly as `white_nodes.len() >= 1`).
     loop {
@@ -8278,11 +8719,16 @@ fn run_sscc_collect_legacy_rounds(is_major: bool, profiling: bool) -> i64 {
             }
             break;
         }
+        outcome.cascade_rounds = outcome.cascade_rounds.saturating_add(1);
+        outcome.total_visited = outcome.total_visited.saturating_add(visited.len());
 
-        if profiling {
+        if track_stats {
             let vlen = visited.len() as u64;
             round_nodes = round_nodes.saturating_add(vlen);
-            MAX_SCAN_NODES.fetch_max(vlen, Ordering::Relaxed);
+            if profiling {
+                MAX_SCAN_NODES.fetch_max(vlen, Ordering::Relaxed);
+                gc_temp_deque_cap(&bfs_queue, &mut round_temp_allocs, &mut round_temp_bytes);
+            }
             GC_SEEN_NODES.with(|s| {
                 let mut seen = s.borrow_mut();
                 for &node in visited.keys() {
@@ -8291,7 +8737,6 @@ fn run_sscc_collect_legacy_rounds(is_major: bool, profiling: bool) -> i64 {
                     }
                 }
             });
-            gc_temp_deque_cap(&bfs_queue, &mut round_temp_allocs, &mut round_temp_bytes);
         }
 
         // Phase 2: Scan & Rescue Black — any node with trial_rc > 0 is externally anchored.
@@ -8425,6 +8870,12 @@ fn run_sscc_collect_legacy_rounds(is_major: bool, profiling: bool) -> i64 {
         }
 
         if white_nodes.is_empty() {
+            if track_stats {
+                outcome.nodes_visited = outcome.nodes_visited.saturating_add(round_nodes);
+                outcome.edges_visited = outcome.edges_visited.saturating_add(round_edges);
+                outcome.repeated_node_visits =
+                    outcome.repeated_node_visits.saturating_add(round_repeated);
+            }
             if let Some(t0) = free_t0 {
                 CASCADE_FREE_TIME_NS.fetch_add(elapsed_ns_u64(t0), Ordering::Relaxed);
                 gc_temp_map_cap(&visited, &mut round_temp_allocs, &mut round_temp_bytes);
@@ -8483,19 +8934,27 @@ fn run_sscc_collect_legacy_rounds(is_major: bool, profiling: bool) -> i64 {
         }
 
         // Step 3c: Free raw memory shells of all white nodes.
+        let mut freed_bytes: u64 = 0;
         for &(tag, ptr) in &white_nodes {
             unsafe {
-                dealloc_white_node_shell(tag, ptr);
+                freed_bytes = freed_bytes.saturating_add(dealloc_white_node_shell(tag, ptr) as u64);
             }
         }
 
-        total_collected += white_nodes.len() as i64;
+        outcome.reclaimed_nodes += white_nodes.len() as i64;
+        outcome.reclaimed_bytes = outcome.reclaimed_bytes.saturating_add(freed_bytes);
 
         // Step 3d: Release outgoing references to black / acyclic external allocations.
         for (ext_tag, ext_ptr) in &external_releases {
             talqor_arc_release(*ext_tag, *ext_ptr);
         }
 
+        if track_stats {
+            outcome.nodes_visited = outcome.nodes_visited.saturating_add(round_nodes);
+            outcome.edges_visited = outcome.edges_visited.saturating_add(round_edges);
+            outcome.repeated_node_visits =
+                outcome.repeated_node_visits.saturating_add(round_repeated);
+        }
         if let Some(t0) = free_t0 {
             CASCADE_FREE_TIME_NS.fetch_add(elapsed_ns_u64(t0), Ordering::Relaxed);
             gc_temp_map_cap(&visited, &mut round_temp_allocs, &mut round_temp_bytes);
@@ -8515,12 +8974,12 @@ fn run_sscc_collect_legacy_rounds(is_major: bool, profiling: bool) -> i64 {
         }
     }
 
-    total_collected
+    outcome
 }
 
-fn run_br_collect_csr_rounds(profiling: bool) -> (i64, usize) {
-    let mut total_collected: i64 = 0;
-    let mut total_visited: usize = 0;
+fn run_br_collect_csr_rounds(profiling: bool, round_log: bool) -> GcCollectOutcome {
+    let mut outcome = GcCollectOutcome::default();
+    let track_stats = profiling || round_log;
 
     for _round in 0..GC_MAX_CASCADE_ROUNDS {
         if PURPLE_COUNT.with(Cell::get) == 0 {
@@ -8561,13 +9020,16 @@ fn run_br_collect_csr_rounds(profiling: bool) -> (i64, usize) {
             }
             break;
         }
-        total_visited = total_visited.saturating_add(csr.nodes.len());
+        outcome.cascade_rounds = outcome.cascade_rounds.saturating_add(1);
+        outcome.total_visited = outcome.total_visited.saturating_add(csr.nodes.len());
 
-        if profiling {
+        if track_stats {
             let vlen = csr.nodes.len() as u64;
             round_nodes = round_nodes.saturating_add(vlen);
             round_edges = round_edges.saturating_add(csr.edges.len() as u64);
-            MAX_SCAN_NODES.fetch_max(vlen, Ordering::Relaxed);
+            if profiling {
+                MAX_SCAN_NODES.fetch_max(vlen, Ordering::Relaxed);
+            }
             GC_SEEN_NODES.with(|s| {
                 let mut seen = s.borrow_mut();
                 for &node in &csr.nodes {
@@ -8580,13 +9042,17 @@ fn run_br_collect_csr_rounds(profiling: bool) -> (i64, usize) {
 
         // Phase 2: Scan & Rescue Black directly on `GcSubgraphCsr` (symmetric with SSCC).
         let rescue_t0 = if profiling { Some(Instant::now()) } else { None };
-        let (live_count, rescue_edges, rescue_queue) = rescue_black_csr(&mut csr, profiling);
+        let (live_count, rescue_edges, rescue_queue) = rescue_black_csr(&mut csr, track_stats);
 
-        if let Some(t0) = rescue_t0 {
-            RESCUE_TIME_NS.fetch_add(elapsed_ns_u64(t0), Ordering::Relaxed);
+        if track_stats {
+            if let Some(t0) = rescue_t0 {
+                RESCUE_TIME_NS.fetch_add(elapsed_ns_u64(t0), Ordering::Relaxed);
+            }
             round_nodes = round_nodes.saturating_add(live_count as u64);
             round_edges = round_edges.saturating_add(rescue_edges);
-            gc_temp_vec_cap(&rescue_queue, &mut round_temp_allocs, &mut round_temp_bytes);
+            if profiling {
+                gc_temp_vec_cap(&rescue_queue, &mut round_temp_allocs, &mut round_temp_bytes);
+            }
         }
 
         // Phase 3: Collect White — zero `white_set` allocation.
@@ -8600,6 +9066,12 @@ fn run_br_collect_csr_rounds(profiling: bool) -> (i64, usize) {
         }
 
         if white_nodes.is_empty() {
+            if track_stats {
+                outcome.nodes_visited = outcome.nodes_visited.saturating_add(round_nodes);
+                outcome.edges_visited = outcome.edges_visited.saturating_add(round_edges);
+                outcome.repeated_node_visits =
+                    outcome.repeated_node_visits.saturating_add(round_repeated);
+            }
             if let Some(t0) = free_t0 {
                 CASCADE_FREE_TIME_NS.fetch_add(elapsed_ns_u64(t0), Ordering::Relaxed);
                 let mut csr_stats = GcScanStats::default();
@@ -8634,19 +9106,27 @@ fn run_br_collect_csr_rounds(profiling: bool) -> (i64, usize) {
         }
 
         // Step 3c: Free raw memory shells of all white nodes.
+        let mut freed_bytes: u64 = 0;
         for &(tag, ptr) in &white_nodes {
             unsafe {
-                dealloc_white_node_shell(tag, ptr);
+                freed_bytes = freed_bytes.saturating_add(dealloc_white_node_shell(tag, ptr) as u64);
             }
         }
 
-        total_collected += white_nodes.len() as i64;
+        outcome.reclaimed_nodes += white_nodes.len() as i64;
+        outcome.reclaimed_bytes = outcome.reclaimed_bytes.saturating_add(freed_bytes);
 
         // Step 3d: Release outgoing references to black / acyclic external allocations.
         for &(ext_tag, ext_ptr) in &external_releases {
             talqor_arc_release(ext_tag, ext_ptr);
         }
 
+        if track_stats {
+            outcome.nodes_visited = outcome.nodes_visited.saturating_add(round_nodes);
+            outcome.edges_visited = outcome.edges_visited.saturating_add(round_edges);
+            outcome.repeated_node_visits =
+                outcome.repeated_node_visits.saturating_add(round_repeated);
+        }
         if let Some(t0) = free_t0 {
             CASCADE_FREE_TIME_NS.fetch_add(elapsed_ns_u64(t0), Ordering::Relaxed);
             let mut csr_stats = GcScanStats::default();
@@ -8667,7 +9147,7 @@ fn run_br_collect_csr_rounds(profiling: bool) -> (i64, usize) {
         }
     }
 
-    (total_collected, total_visited)
+    outcome
 }
 
 #[no_mangle]
@@ -8702,27 +9182,43 @@ pub extern "C" fn talqor_gc_collect() -> i64 {
     let _gc_guard = InGcGuard;
 
     let profiling = runtime_counters_enabled();
-    let gc_start = if profiling {
+    let round_log = gc_round_log_enabled();
+    let gc_start = if profiling || round_log {
         Some(Instant::now())
     } else {
         None
     };
+    let live_before = if round_log {
+        LIVE_CYCLE_CAPABLE_OBJECTS.try_with(Cell::get).unwrap_or(0)
+    } else {
+        0
+    };
     counter_inc(&GC_COLLECTS);
 
-    let (total_collected, total_visited) = if runtime_gc_adj_csr() {
-        run_br_collect_csr_rounds(profiling)
+    let outcome = if runtime_gc_adj_csr() {
+        run_br_collect_csr_rounds(profiling, round_log)
     } else {
-        run_br_collect_legacy_rounds(profiling)
+        run_br_collect_legacy_rounds(profiling, round_log)
     };
+    let total_collected = outcome.reclaimed_nodes;
+    let total_visited = outcome.total_visited;
 
     if total_collected > 0 {
         counter_add(&GC_CYCLES_RECLAIMED, total_collected as u64);
     }
-    if let Some(start) = gc_start {
-        let elapsed_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-        counter_add(&GC_TIME_NS, elapsed_ns);
-        counter_max(&GC_MAX_PAUSE_NS, elapsed_ns);
+    if outcome.reclaimed_bytes > 0 {
+        counter_add(&GC_RECLAIMED_BYTES, outcome.reclaimed_bytes);
     }
+    let elapsed_ns = if let Some(start) = gc_start {
+        let ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        if profiling {
+            counter_add(&GC_TIME_NS, ns);
+            counter_max(&GC_MAX_PAUSE_NS, ns);
+        }
+        ns
+    } else {
+        0
+    };
     if runtime_cycle_collector_mode() == CYCLE_COLLECTOR_BR_ADAPTIVE {
         let live = LIVE_CYCLE_CAPABLE_OBJECTS.try_with(Cell::get).unwrap_or(0);
         let live_scaled = (live / 2).max(GC_PURPLE_THRESHOLD);
@@ -8744,13 +9240,27 @@ pub extern "C" fn talqor_gc_collect() -> i64 {
         };
         let _ = ADAPTIVE_PURPLE_THRESHOLD.try_with(|t| t.set(next));
     }
+    if round_log {
+        let thr_after = effective_gc_purple_threshold();
+        gc_round_log_emit(
+            "br",
+            0,
+            live_before,
+            initial_count,
+            0,
+            0,
+            outcome,
+            elapsed_ns,
+            thr_after,
+        );
+    }
 
     total_collected
 }
 
-fn run_br_collect_legacy_rounds(profiling: bool) -> (i64, usize) {
-    let mut total_collected: i64 = 0;
-    let mut total_visited: usize = 0;
+fn run_br_collect_legacy_rounds(profiling: bool, round_log: bool) -> GcCollectOutcome {
+    let mut outcome = GcCollectOutcome::default();
+    let track_stats = profiling || round_log;
 
     for _round in 0..GC_MAX_CASCADE_ROUNDS {
         if PURPLE_COUNT.with(Cell::get) == 0 {
@@ -8821,12 +9331,16 @@ fn run_br_collect_legacy_rounds(profiling: bool) -> (i64, usize) {
             }
             break;
         }
-        total_visited = total_visited.saturating_add(visited.len());
+        outcome.cascade_rounds = outcome.cascade_rounds.saturating_add(1);
+        outcome.total_visited = outcome.total_visited.saturating_add(visited.len());
 
-        if profiling {
+        if track_stats {
             let vlen = visited.len() as u64;
             round_nodes = round_nodes.saturating_add(vlen);
-            MAX_SCAN_NODES.fetch_max(vlen, Ordering::Relaxed);
+            if profiling {
+                MAX_SCAN_NODES.fetch_max(vlen, Ordering::Relaxed);
+                gc_temp_deque_cap(&bfs_queue, &mut round_temp_allocs, &mut round_temp_bytes);
+            }
             GC_SEEN_NODES.with(|s| {
                 let mut seen = s.borrow_mut();
                 for &node in visited.keys() {
@@ -8835,7 +9349,6 @@ fn run_br_collect_legacy_rounds(profiling: bool) -> (i64, usize) {
                     }
                 }
             });
-            gc_temp_deque_cap(&bfs_queue, &mut round_temp_allocs, &mut round_temp_bytes);
         }
 
         // Phase 2: Scan & Rescue Black — any node with trial_rc > 0 is externally anchored.
@@ -8886,6 +9399,12 @@ fn run_br_collect_legacy_rounds(profiling: bool) -> (i64, usize) {
         }
 
         if white_nodes.is_empty() {
+            if track_stats {
+                outcome.nodes_visited = outcome.nodes_visited.saturating_add(round_nodes);
+                outcome.edges_visited = outcome.edges_visited.saturating_add(round_edges);
+                outcome.repeated_node_visits =
+                    outcome.repeated_node_visits.saturating_add(round_repeated);
+            }
             if let Some(t0) = free_t0 {
                 CASCADE_FREE_TIME_NS.fetch_add(elapsed_ns_u64(t0), Ordering::Relaxed);
                 gc_temp_map_cap(&visited, &mut round_temp_allocs, &mut round_temp_bytes);
@@ -8924,19 +9443,27 @@ fn run_br_collect_legacy_rounds(profiling: bool) -> (i64, usize) {
         }
 
         // Step 3c: Free raw memory shells of all white nodes.
+        let mut freed_bytes: u64 = 0;
         for &(tag, ptr) in &white_nodes {
             unsafe {
-                dealloc_white_node_shell(tag, ptr);
+                freed_bytes = freed_bytes.saturating_add(dealloc_white_node_shell(tag, ptr) as u64);
             }
         }
 
-        total_collected += white_nodes.len() as i64;
+        outcome.reclaimed_nodes += white_nodes.len() as i64;
+        outcome.reclaimed_bytes = outcome.reclaimed_bytes.saturating_add(freed_bytes);
 
         // Step 3d: Release outgoing references to black / acyclic external allocations.
         for (ext_tag, ext_ptr) in &external_releases {
             talqor_arc_release(*ext_tag, *ext_ptr);
         }
 
+        if track_stats {
+            outcome.nodes_visited = outcome.nodes_visited.saturating_add(round_nodes);
+            outcome.edges_visited = outcome.edges_visited.saturating_add(round_edges);
+            outcome.repeated_node_visits =
+                outcome.repeated_node_visits.saturating_add(round_repeated);
+        }
         if let Some(t0) = free_t0 {
             CASCADE_FREE_TIME_NS.fetch_add(elapsed_ns_u64(t0), Ordering::Relaxed);
             gc_temp_map_cap(&visited, &mut round_temp_allocs, &mut round_temp_bytes);
@@ -8956,7 +9483,7 @@ fn run_br_collect_legacy_rounds(profiling: bool) -> (i64, usize) {
         }
     }
 
-    (total_collected, total_visited)
+    outcome
 }
 
 // ---------------------------------------------------------------------------
@@ -9121,10 +9648,15 @@ fn run_under_release_depth_guard(f: impl FnOnce()) {
             // direct GC invocation here; latch `PENDING_GC_KIND` (`Major` dominates `Minor`)
             // so the next safe point strictly after mu_5 flushes once `WF(sigma')` holds.
             let live = LIVE_CYCLE_CAPABLE_OBJECTS.try_with(Cell::get).unwrap_or(0);
+            let sched_mode = runtime_sscc_major_budget_mode();
+            let minor_backoff = runtime_sscc_minor_backoff();
             let (needs_major, needs_minor) = SSCC_STATE
                 .try_with(|s| {
                     let st = s.borrow();
-                    (st.needs_major(live), st.needs_minor(live))
+                    (
+                        st.needs_major_with_policy(live, sched_mode),
+                        st.needs_minor_with_backoff(live, minor_backoff),
+                    )
                 })
                 .unwrap_or((false, false));
             if needs_major {
@@ -9570,7 +10102,7 @@ unsafe fn drain_released_worklist(initial_tag: i64, initial_ptr: i64) {
                         }
                     }
                     (*list_ptr).len = 0;
-                    free_talqor_list_shell(list_ptr);
+                    let _ = free_talqor_list_shell(list_ptr);
                 }
                 TAG_TUPLE => {
                     let was_compressed = is_node_in_compressed_scc(TAG_TUPLE, ptr);
@@ -14921,6 +15453,7 @@ mod tests {
         prev: (i64, i64, i64),
         prev_sscc: (bool, bool),
         prev_sscc_ext: (bool, i64),
+        prev_sscc_sched: (i64, u64, bool),
     }
 
     impl TestRuntimeConfigGuard {
@@ -14928,23 +15461,32 @@ mod tests {
             let prev = runtime_get_config();
             let prev_sscc = runtime_get_sscc_config();
             let prev_sscc_ext = runtime_get_sscc_ext_config();
+            let prev_sscc_sched = runtime_get_sscc_schedule_config();
             talqor_rt_configure(cc, alloc, compact);
             talqor_rt_configure_sscc(0, 0);
             talqor_rt_configure_sscc_ext(0, GC_ADJ_CSR);
+            talqor_rt_configure_sscc_schedule(SSCC_MAJOR_BUDGET_COUPLED, 0, 0);
             Self {
                 prev,
                 prev_sscc,
                 prev_sscc_ext,
+                prev_sscc_sched,
             }
         }
     }
 
     impl Drop for TestRuntimeConfigGuard {
         fn drop(&mut self) {
+            gc_round_log_disable();
             let _ = talqor_gc_collect();
             talqor_rt_configure(self.prev.0, self.prev.1, self.prev.2);
             talqor_rt_configure_sscc(i64::from(self.prev_sscc.0), i64::from(self.prev_sscc.1));
             talqor_rt_configure_sscc_ext(i64::from(self.prev_sscc_ext.0), self.prev_sscc_ext.1);
+            talqor_rt_configure_sscc_schedule(
+                self.prev_sscc_sched.0,
+                self.prev_sscc_sched.1.min(i64::MAX as u64) as i64,
+                i64::from(self.prev_sscc_sched.2),
+            );
         }
     }
 
@@ -16909,6 +17451,145 @@ if last != 249999 {
             assert_eq!(snap.purple_enqueued, 0, "{snap:?}");
             assert_eq!(snap.allocation_count, snap.arc_deallocations, "{snap:?}");
         }
+    }
+
+    #[test]
+    fn phase5b_schedule_decoupled_fixed_alignment_minor_backoff_and_round_log() {
+        let _lock = runtime_counter_test_lock();
+        let node_meta: [i64; 5] = [820, 1, META_MAY_CYCLE, 0, TAG_OBJECT];
+        let node_meta_ptr = node_meta.as_ptr() as i64;
+
+        // 1. Fixed-allocation-index alignment: Base SSCC and DFS-FVS trigger Major GC at
+        //    identical `alloc_idx` points despite DFS-FVS compressing 3-cycles 3 -> 1 in S_old!
+        let mut alloc_indices_by_mode: [Vec<u64>; 2] = [Vec::new(), Vec::new()];
+        let mut s_old_peak_by_mode: [u64; 2] = [0, 0];
+        for (mi, compress_fvs) in [0i64, 1i64].into_iter().enumerate() {
+            let _cfg = TestRuntimeConfigGuard::set(
+                CYCLE_COLLECTOR_SSCC,
+                ALLOCATOR_SLAB,
+                COMPACT_LIST_ON,
+            );
+            let _verify = TestVerifyFullRescanGuard::enable();
+            runtime_counters_reset();
+            runtime_counters_set_enabled(true);
+            talqor_rt_configure_sscc(0, 0);
+            talqor_rt_configure_sscc_ext(compress_fvs, GC_ADJ_CSR);
+            talqor_rt_configure_sscc_schedule(SSCC_MAJOR_BUDGET_FIXED, 1200, 0);
+
+            let log_path = std::env::temp_dir().join(format!(
+                "talqor_5b_fixed_align_{}_{}.jsonl",
+                std::process::id(),
+                compress_fvs
+            ));
+            gc_round_log_configure(log_path.to_str().unwrap());
+
+            let mut rooted = Vec::new();
+            // Build 200 live 3-cycles (600 objects) + 3,000 dead self-cycles -> triggers at 1200, 2400, 3600!
+            for _ in 0..200 {
+                let a = talqor_obj_alloc_meta(node_meta_ptr);
+                let b = talqor_obj_alloc_meta(node_meta_ptr);
+                let c = talqor_obj_alloc_meta(node_meta_ptr);
+                talqor_intrinsic_obj_store_ptr(a, 24, TAG_OBJECT, b, ARC_STORE_FLAG_RETAIN_NEW, 1);
+                talqor_sscc_record_witness(TAG_OBJECT, a);
+                talqor_intrinsic_obj_store_ptr(b, 24, TAG_OBJECT, c, ARC_STORE_FLAG_RETAIN_NEW, 1);
+                talqor_sscc_record_witness(TAG_OBJECT, b);
+                talqor_intrinsic_obj_store_ptr(c, 24, TAG_OBJECT, a, ARC_STORE_FLAG_RETAIN_NEW, 1);
+                talqor_sscc_record_witness(TAG_OBJECT, c);
+                talqor_arc_release(TAG_OBJECT, b);
+                talqor_arc_release(TAG_OBJECT, c);
+                rooted.push(a);
+            }
+            for _ in 0..3000 {
+                let g = talqor_obj_alloc_meta(node_meta_ptr);
+                talqor_intrinsic_obj_store_ptr(g, 24, TAG_OBJECT, g, 0, 1);
+                talqor_sscc_record_witness(TAG_OBJECT, g);
+            }
+            for r in rooted {
+                talqor_arc_release(TAG_OBJECT, r);
+            }
+            let _ = talqor_gc_collect();
+            gc_round_log_disable();
+
+            let snap = runtime_counters_snapshot();
+            runtime_counters_set_enabled(false);
+            assert_eq!(snap.purple_enqueued, 0, "{snap:?}");
+            assert_eq!(snap.allocation_count, snap.arc_deallocations, "{snap:?}");
+            assert!(snap.gc_reclaimed_bytes > 0, "expected reclaimed bytes > 0: {snap:?}");
+            s_old_peak_by_mode[mi] = snap.sscc_s_old_peak;
+
+            let text = std::fs::read_to_string(&log_path).expect("read round log");
+            let _ = std::fs::remove_file(&log_path);
+            for line in text.lines() {
+                if line.contains("\"kind\":\"major\"") {
+                    let marker = "\"alloc_idx\":";
+                    let start = line.find(marker).expect("alloc_idx") + marker.len();
+                    let end = line[start..].find(',').expect("comma") + start;
+                    let idx: u64 = line[start..end].parse().expect("parse alloc_idx");
+                    alloc_indices_by_mode[mi].push(idx);
+                }
+            }
+        }
+        assert!(
+            alloc_indices_by_mode[0].len() >= 3,
+            "expected >=3 aligned major rounds, got {:?}",
+            alloc_indices_by_mode[0]
+        );
+        assert_eq!(
+            alloc_indices_by_mode[0], alloc_indices_by_mode[1],
+            "fixed-alloc-index Major alignment must match exactly between Base and DFS-FVS"
+        );
+        assert!(
+            s_old_peak_by_mode[1] < s_old_peak_by_mode[0],
+            "DFS-FVS must compress S_old peak vs Base under identical fixed alignment: {:?}",
+            s_old_peak_by_mode
+        );
+
+        // 2. `--sscc-minor-backoff`: doubles minor threshold on empty acyclic minor collects,
+        //    reducing minor GC count vs default while keeping default Theorem 3B untouched.
+        let mut minor_counts = [0u64; 2];
+        let mut doublings = [0u64; 2];
+        let mut peak_thr = [0u64; 2];
+        for (bi, enable_backoff) in [0i64, 1i64].into_iter().enumerate() {
+            let _cfg = TestRuntimeConfigGuard::set(
+                CYCLE_COLLECTOR_SSCC,
+                ALLOCATOR_SLAB,
+                COMPACT_LIST_ON,
+            );
+            runtime_counters_reset();
+            runtime_counters_set_enabled(true);
+            talqor_rt_configure_sscc(0, 0);
+            talqor_rt_configure_sscc_ext(0, GC_ADJ_CSR);
+            talqor_rt_configure_sscc_schedule(SSCC_MAJOR_BUDGET_COUPLED, 0, enable_backoff);
+
+            // Push 40,000 live acyclic witnesses in waves of 4,100 (all rescued/acyclic -> 0 reclaimed!).
+            let mut roots = Vec::with_capacity(4100);
+            for _wave in 0..8 {
+                for _ in 0..4100 {
+                    let obj = talqor_obj_alloc_meta(node_meta_ptr);
+                    talqor_sscc_record_witness(TAG_OBJECT, obj);
+                    roots.push(obj);
+                }
+                for obj in roots.drain(..) {
+                    talqor_arc_release(TAG_OBJECT, obj);
+                }
+            }
+            let snap = runtime_counters_snapshot();
+            runtime_counters_set_enabled(false);
+            assert_eq!(snap.purple_enqueued, 0);
+            assert_eq!(snap.allocation_count, snap.arc_deallocations);
+            minor_counts[bi] = snap.sscc_minor_collects;
+            doublings[bi] = snap.sscc_minor_backoff_doublings;
+            peak_thr[bi] = snap.sscc_minor_threshold_peak;
+        }
+        assert_eq!(doublings[0], 0, "default mode must never double minor threshold");
+        assert!(doublings[1] >= 1, "minor-backoff must double on empty minor collects");
+        assert!(peak_thr[1] > SSCC_MIN_THRESHOLD as u64);
+        assert!(
+            minor_counts[1] < minor_counts[0],
+            "minor-backoff must execute fewer empty minor GCs: default={} backoff={}",
+            minor_counts[0],
+            minor_counts[1]
+        );
     }
 
     #[cfg(feature = "python")]

@@ -97,14 +97,19 @@ impl LowModule {
     }
 }
 
-/// Compile-time SSCC write-barrier elision policy (`--sscc-elision=full|type-scc|none`).
+/// Compile-time SSCC write-barrier elision policy
+/// (`--sscc-elision=full|type-scc-leaf-fresh|type-scc-leaf|type-scc|none`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SsccElisionMode {
     /// Default: all 4 rules (`LeafVal > DiffScc > FreshDisjoint > UniqueOwnedDisjoint`).
     #[default]
     Full,
-    /// Ablation Config G: rule 2 (`DiffScc` type-SCC elision) only; skips `LeafVal`,
-    /// `TagCommit` leaf check, `FreshDisjoint`, and `UniqueOwnedDisjoint`.
+    /// Phase 5B tier 4: `DiffScc + LeafVal + FreshDisjoint` (omits `UniqueOwnedDisjoint`).
+    TypeSccLeafFresh,
+    /// Phase 5B tier 3: `DiffScc + LeafVal` (pure type layer; omits ownership rules).
+    TypeSccLeaf,
+    /// Ablation Config G / Phase 5B tier 2: rule 2 (`DiffScc` type-SCC elision) only;
+    /// skips `LeafVal`, `TagCommit` leaf check, `FreshDisjoint`, and `UniqueOwnedDisjoint`.
     TypeSccOnly,
     /// Ablation Config F (`--no-sscc-elision` / `--sscc-elision=none`): emit 0 proofs.
     Off,
@@ -114,6 +119,8 @@ impl SsccElisionMode {
     pub const fn as_cli_value(self) -> &'static str {
         match self {
             Self::Full => "full",
+            Self::TypeSccLeafFresh => "type-scc-leaf-fresh",
+            Self::TypeSccLeaf => "type-scc-leaf",
             Self::TypeSccOnly => "type-scc",
             Self::Off => "none",
         }
@@ -122,6 +129,8 @@ impl SsccElisionMode {
     pub fn from_cli_value(value: &str) -> Option<Self> {
         match value {
             "full" => Some(Self::Full),
+            "type-scc-leaf-fresh" => Some(Self::TypeSccLeafFresh),
+            "type-scc-leaf" => Some(Self::TypeSccLeaf),
             "type-scc" => Some(Self::TypeSccOnly),
             "none" => Some(Self::Off),
             _ => None,
@@ -130,6 +139,18 @@ impl SsccElisionMode {
 
     pub const fn is_enabled(self) -> bool {
         !matches!(self, Self::Off)
+    }
+
+    pub const fn allows_leaf(self) -> bool {
+        matches!(self, Self::Full | Self::TypeSccLeafFresh | Self::TypeSccLeaf)
+    }
+
+    pub const fn allows_fresh(self) -> bool {
+        matches!(self, Self::Full | Self::TypeSccLeafFresh)
+    }
+
+    pub const fn allows_unique(self) -> bool {
+        matches!(self, Self::Full)
     }
 }
 

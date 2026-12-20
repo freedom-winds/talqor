@@ -213,6 +213,41 @@ impl GcAdjMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SsccMajorBudgetMode {
+    #[default]
+    Coupled,
+    Decoupled,
+    Fixed,
+}
+
+impl SsccMajorBudgetMode {
+    pub const fn as_cli_value(self) -> &'static str {
+        match self {
+            Self::Coupled => "coupled",
+            Self::Decoupled => "decoupled",
+            Self::Fixed => "fixed",
+        }
+    }
+
+    pub fn from_cli_value(value: &str) -> Option<Self> {
+        match value {
+            "coupled" => Some(Self::Coupled),
+            "decoupled" => Some(Self::Decoupled),
+            "fixed" => Some(Self::Fixed),
+            _ => None,
+        }
+    }
+
+    pub const fn as_abi_i64(self) -> i64 {
+        match self {
+            Self::Coupled => runtime::SSCC_MAJOR_BUDGET_COUPLED,
+            Self::Decoupled => runtime::SSCC_MAJOR_BUDGET_DECOUPLED,
+            Self::Fixed => runtime::SSCC_MAJOR_BUDGET_FIXED,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RuntimeConfigOptions {
     pub cycle_collector: CycleCollectorMode,
@@ -223,6 +258,9 @@ pub struct RuntimeConfigOptions {
     pub sscc_diag_cycles: bool,
     pub sscc_compress_fvs: bool,
     pub gc_adj_mode: GcAdjMode,
+    pub sscc_major_budget: SsccMajorBudgetMode,
+    pub sscc_major_fixed_interval: u64,
+    pub sscc_minor_backoff: bool,
 }
 
 impl Default for RuntimeConfigOptions {
@@ -236,6 +274,9 @@ impl Default for RuntimeConfigOptions {
             sscc_diag_cycles: false,
             sscc_compress_fvs: false,
             gc_adj_mode: GcAdjMode::Csr,
+            sscc_major_budget: SsccMajorBudgetMode::Coupled,
+            sscc_major_fixed_interval: 0,
+            sscc_minor_backoff: false,
         }
     }
 }
@@ -275,6 +316,26 @@ impl RuntimeConfigOptions {
 
     pub const fn gc_adj_mode_abi_i64(self) -> i64 {
         self.gc_adj_mode.as_abi_i64()
+    }
+
+    pub const fn sscc_major_budget_abi_i64(self) -> i64 {
+        self.sscc_major_budget.as_abi_i64()
+    }
+
+    pub const fn sscc_major_fixed_interval_abi_i64(self) -> i64 {
+        if self.sscc_major_fixed_interval > i64::MAX as u64 {
+            i64::MAX
+        } else {
+            self.sscc_major_fixed_interval as i64
+        }
+    }
+
+    pub const fn sscc_minor_backoff_abi_i64(self) -> i64 {
+        if self.sscc_minor_backoff {
+            1
+        } else {
+            0
+        }
     }
 }
 
@@ -697,6 +758,11 @@ impl Drop for RuntimeConfigResetGuard {
             defaults.sscc_compress_fvs_abi_i64(),
             defaults.gc_adj_mode_abi_i64(),
         );
+        runtime::talqor_rt_configure_sscc_schedule(
+            defaults.sscc_major_budget_abi_i64(),
+            defaults.sscc_major_fixed_interval_abi_i64(),
+            defaults.sscc_minor_backoff_abi_i64(),
+        );
         runtime::talqor_sscc_register_witness_sites(0, 0);
     }
 }
@@ -740,6 +806,11 @@ fn run_source_with_path_and_context(
     runtime::talqor_rt_configure_sscc_ext(
         runtime_cfg.sscc_compress_fvs_abi_i64(),
         runtime_cfg.gc_adj_mode_abi_i64(),
+    );
+    runtime::talqor_rt_configure_sscc_schedule(
+        runtime_cfg.sscc_major_budget_abi_i64(),
+        runtime_cfg.sscc_major_fixed_interval_abi_i64(),
+        runtime_cfg.sscc_minor_backoff_abi_i64(),
     );
     runtime::sscc_ext_apply_env_overrides();
     runtime::oracle_configure_log_from_env();

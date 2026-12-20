@@ -1,0 +1,103 @@
+// Linux Nim-parity Talqor AcyclicBTree benchmark (matches bench/scale/talqor/acyclic_btree.tq).
+// Explicit reclamation endpoint parity: calls `gc_collect()` before drop timer stop.
+from time import now_ns
+from harness import arg_or_default, report_phase_sample, report_result
+
+class TreeNode {
+    val: int
+    left: TreeNode? = none
+    right: TreeNode? = none
+
+    fn _init(val: int, left: TreeNode?, right: TreeNode?) {
+        self.val = val
+        self.left = left
+        self.right = right
+    }
+}
+
+fn build_tree(lo: int, hi: int) -> TreeNode? {
+    if lo > hi {
+        return none
+    }
+    let mid = lo + (hi - lo) / 2
+    let left = build_tree(lo, mid - 1)
+    let right = build_tree(mid + 1, hi)
+    return TreeNode(mid, left, right)
+}
+
+fn sum_tree(root: TreeNode?) -> int {
+    if root == none {
+        return 0
+    }
+    let stack: list[TreeNode?] = [none; 64]
+    stack[0] = root
+    let sp = 1
+    let total = 0
+
+    while sp > 0 {
+        sp -= 1
+        let node = stack[sp]
+        stack[sp] = none
+        if node != none {
+            total += node.val
+            let r = node.right
+            if r != none {
+                stack[sp] = r
+                sp += 1
+            }
+            let l = node.left
+            if l != none {
+                stack[sp] = l
+                sp += 1
+            }
+        }
+    }
+    return total
+}
+
+fn run_once(n: int, traversals: int, expected: int) {
+    let root = build_tree(1, n)
+    for r in 0..traversals {
+        let got = sum_tree(root)
+        if got != expected {
+            giveup "Checksum mismatch in AcyclicBTree"
+        }
+    }
+    root = none
+    let _r = gc_collect()
+}
+
+fn run_main() {
+    let samples = arg_or_default(1, 5)
+    let warmup = arg_or_default(2, 1)
+    let n = arg_or_default(3, 65535)
+    let traversals = arg_or_default(4, 4)
+    let expected = (n * (n + 1)) / 2
+
+    for w in 0..warmup {
+        run_once(n, traversals, expected)
+    }
+
+    for s in 0..samples {
+        let t0 = now_ns()
+        let root = build_tree(1, n)
+        let t1 = now_ns()
+
+        for r in 0..traversals {
+            let got = sum_tree(root)
+            if got != expected {
+                giveup "Checksum mismatch in AcyclicBTree"
+            }
+        }
+        let t2 = now_ns()
+
+        root = none
+        let _r = gc_collect()
+        let t3 = now_ns()
+
+        report_phase_sample(t1 - t0, t2 - t1, t3 - t2)
+    }
+    report_result(samples, n, traversals, expected)
+}
+
+run_main()

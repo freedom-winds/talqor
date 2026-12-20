@@ -1,0 +1,63 @@
+// Linux Nim-parity Talqor Storage benchmark (depth = 7, checksum = 5461).
+// Exact explicit reclamation endpoint parity: calls `gc_collect()` before timer stop.
+from som.random import Random
+from time import now_ns
+from harness import arg_or_default, report_sample, report_result
+
+class Storage {
+    count = 0
+
+    fn benchmark() {
+        let random = Random()
+        self.count = 0
+        self.build_tree_depth(7, random)
+        return self.count
+    }
+
+    fn build_tree_depth(depth: int, random: Random) -> list {
+        self.count += 1
+        if depth == 1 {
+            return [none; random.next() % 10 + 1]
+        }
+        let arr: list = [none; 4]
+        for i in 0..4 {
+            arr[i] = self.build_tree_depth(depth - 1, random)
+        }
+        return arr
+    }
+}
+
+fn run_main() {
+    let samples = arg_or_default(1, 5)
+    let warmup = arg_or_default(2, 1)
+    let batch = arg_or_default(3, 50)
+    let bench = Storage()
+    let last = 0
+
+    for w in 0..warmup {
+        for b in 0..batch {
+            let res = bench.benchmark()
+            if res != 5461 {
+                giveup "Checksum mismatch during warmup in Storage"
+            }
+        }
+        let _r = gc_collect()
+    }
+
+    for s in 0..samples {
+        let t0 = now_ns()
+        for b in 0..batch {
+            let res = bench.benchmark()
+            if res != 5461 {
+                giveup "Checksum mismatch in Storage"
+            }
+            last = res
+        }
+        let _r = gc_collect()
+        let t1 = now_ns()
+        report_sample(t1 - t0, batch)
+    }
+    report_result(samples, batch, 1, last)
+}
+
+run_main()
