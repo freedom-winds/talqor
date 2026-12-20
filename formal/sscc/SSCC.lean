@@ -7,3 +7,7 @@ import SSCC.Soundness
 import SSCC.Termination
 import SSCC.Completeness
 import SSCC.Compression
+import SSCC.CoreIR
+import SSCC.VerifierSoundness
+import SSCC.ObsEquiv
+import SSCC.CoreIRTests

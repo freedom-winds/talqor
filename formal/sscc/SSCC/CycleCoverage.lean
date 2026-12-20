@@ -2503,4 +2503,710 @@ theorem ex5_strict_gap : card ex5_G ex5_W < tauDFVS ex5_G := by
 
 end Counterexamples
 
+/-! ## 3.7 General Mixed Mutable/Immutable Coverage Without `IsDAG(I)` (Direction 4A) -/
+
+section GeneralMixedBoundary
+
+variable {α ι : Type} [DecidableEq α] [DecidableEq ι]
+
+/-- General closed-form ARC-resistant mixed coverage criterion (no `IsDAG I` assumption):
+    `∀ simple cycle C of G, W ∩ (Reach_I(V(C)) ∪ CycleReach(I)) ∩ Pred_I(V(C)) ≠ ∅`. -/
+def MixedGeneralARC (G I : MultiGraph α ι) (W : α → Prop) : Prop :=
+  ∀ C : SimpleCycle G,
+    ∃ w, W w ∧
+      (ReachSet I (fun v => v ∈ C.verts) w ∨ CycleReach I w) ∧
+      PredSet I (fun v => v ∈ C.verts) w
+
+/-- General closed-form ARC+Tarjan-resistant mixed coverage criterion (no `IsDAG I` assumption):
+    `∀ simple cycle C of G, W ∩ (Reach_I(V(C)) ∪ Cyclic(I)) ∩ Pred_I(V(C)) ≠ ∅`. -/
+def MixedGeneralCyclic (G I : MultiGraph α ι) (W : α → Prop) : Prop :=
+  ∀ C : SimpleCycle G,
+    ∃ w, W w ∧
+      (ReachSet I (fun v => v ∈ C.verts) w ∨ Cyclic I w) ∧
+      PredSet I (fun v => v ∈ C.verts) w
+
+/-- Vertex `u` lies in a **source non-trivial SCC** of `I`: `u` is cyclic in `I` and no cyclic
+    vertex of a strictly upstream SCC of `I` reaches `u`. -/
+def IsSourceCyclic (I : MultiGraph α ι) (u : α) : Prop :=
+  Cyclic I u ∧ ∀ y, Cyclic I y → Reach I y u → Reach I u y
+
+/-- Residual graph `G_dag = G[V \ CycleReach(I)]` after peeling away all vertices reachable
+    in `I` from immutable cycles. -/
+def residualDAGGraph (G I : MultiGraph α ι) [DecidablePred (CycleReach I)] : MultiGraph α ι :=
+  inducedSubgraph G (fun v => ¬ CycleReach I v)
+
+/-- Residual immutable subgraph `I_dag = I[V \ CycleReach(I)]` (always a DAG). -/
+def residualImmDAG (I : MultiGraph α ι) [DecidablePred (CycleReach I)] : MultiGraph α ι :=
+  inducedSubgraph I (fun v => ¬ CycleReach I v)
+
+/-! ### Local Self-Contained Helpers (Zero Clash When Spliced Into `CycleCoverage.lean`) -/
+
+private theorem dir4a_reach_I_or_from_C {G I : MultiGraph α ι}
+    (hIG : IsSpanningSubgraph I G) (C : SimpleCycle G)
+    {x w : α} (hr : Reach (minimalCycleGraph G I hIG C) x w) :
+    Reach I x w ∨ ∃ u ∈ C.verts, Reach I u w := by
+  induction hr with
+  | refl a => exact Or.inl (Reach.refl a)
+  | step hadj _ ih =>
+    cases ih with
+    | inr h => exact Or.inr h
+    | inl hbc =>
+      obtain ⟨e, he, hsrc, hdst⟩ := hadj
+      cases mem_unionEdges_edges.mp he with
+      | inl hI => exact Or.inl (Reach.step ⟨e, hI, hsrc, hdst⟩ hbc)
+      | inr hC => exact Or.inr ⟨_, hdst ▸ (C.edges_endpoints_mem hC).2, hbc⟩
+
+private theorem dir4a_reach_I_from_C {G I : MultiGraph α ι}
+    (hIG : IsSpanningSubgraph I G) (C : SimpleCycle G)
+    {x w : α} (hr : Reach (minimalCycleGraph G I hIG C) x w) (hx : x ∈ C.verts) :
+    ∃ u ∈ C.verts, Reach I u w := by
+  cases dir4a_reach_I_or_from_C hIG C hr with
+  | inl hI => exact ⟨x, hx, hI⟩
+  | inr h => exact h
+
+private theorem dir4a_reach_I_to_C {G I : MultiGraph α ι}
+    (hIG : IsSpanningSubgraph I G) (C : SimpleCycle G)
+    {w v : α} (hr : Reach (minimalCycleGraph G I hIG C) w v) (hv : v ∈ C.verts) :
+    ∃ v' ∈ C.verts, Reach I w v' := by
+  induction hr with
+  | refl a => exact ⟨a, hv, Reach.refl a⟩
+  | step hadj _ ih =>
+    obtain ⟨e, he, hsrc, hdst⟩ := hadj
+    cases mem_unionEdges_edges.mp he with
+    | inr hC => exact ⟨_, hsrc ▸ (C.edges_endpoints_mem hC).1, Reach.refl _⟩
+    | inl hI =>
+      obtain ⟨v', hv', hbv'⟩ := ih hv
+      exact ⟨v', hv', Reach.step ⟨e, hI, hsrc, hdst⟩ hbv'⟩
+
+private theorem dir4a_list_exists_max {β : Type} (xs : List β) (hne : xs ≠ []) (f : β → Nat) :
+    ∃ x ∈ xs, ∀ y ∈ xs, f y ≤ f x := by
+  induction xs with
+  | nil => exact absurd rfl hne
+  | cons a t ih =>
+    cases t with
+    | nil =>
+      refine ⟨a, List.mem_cons_self .., fun y hy => ?_⟩
+      cases List.mem_cons.mp hy with
+      | inl h => subst h; exact Nat.le_refl _
+      | inr h => cases h
+    | cons b t' =>
+      obtain ⟨m, hm, hmax⟩ := ih (List.cons_ne_nil b t')
+      by_cases hle : f m ≤ f a
+      · refine ⟨a, List.mem_cons_self .., fun y hy => ?_⟩
+        cases List.mem_cons.mp hy with
+        | inl h => subst h; exact Nat.le_refl _
+        | inr h => exact Nat.le_trans (hmax y h) hle
+      · refine ⟨m, List.mem_cons_of_mem a hm, fun y hy => ?_⟩
+        cases List.mem_cons.mp hy with
+        | inl h => subst h; omega
+        | inr h => exact hmax y h
+
+private theorem dir4a_cycleReach_mem_verts {G : MultiGraph α ι} {w : α}
+    (hcr : CycleReach G w) : w ∈ G.verts := by
+  obtain ⟨x, hcyc, hr⟩ := hcr
+  cases hr with
+  | refl => exact hcyc.src_mem
+  | step hadj hr' =>
+    cases hr' with
+    | refl => exact hadj.dst_mem
+    | step hadj2 hr2 => exact (ReachPlus.of_adj_reach hadj2 hr2).dst_mem
+
+private theorem dir4a_cycleReach_closed {G : MultiGraph α ι} {u v : α}
+    (hu : CycleReach G u) (hr : Reach G u v) : CycleReach G v := by
+  obtain ⟨x, hx, hxu⟩ := hu
+  exact ⟨x, hx, hxu.trans hr⟩
+
+private theorem dir4a_forall_imp_of_cardIn_le {V : List α} (hnd : V.Nodup)
+    {P Q : α → Prop} [DecidablePred P] [DecidablePred Q]
+    (hsub : ∀ x ∈ V, P x → Q x) (hle : cardIn V Q ≤ cardIn V P) :
+    ∀ x ∈ V, Q x → P x := by
+  intro x hx hQx
+  by_cases hPx : P x
+  · exact hPx
+  · exfalso
+    have hx1 : cardIn V (fun z => z = x) = 1 := cardIn_singleton hnd hx
+    have hunion : cardIn V (fun z => P z ∨ z = x) =
+        cardIn V P + cardIn V (fun z => z = x) :=
+      cardIn_union_disjoint (fun z _ ⟨hPz, hzx⟩ => hPx (hzx ▸ hPz))
+    have hmono : cardIn V (fun z => P z ∨ z = x) ≤ cardIn V Q :=
+      cardIn_mono (fun z hz h => h.elim (hsub z hz) (fun hzx => hzx ▸ hQx))
+    omega
+
+/-- Every cyclic vertex `x` of a finite graph `I` is reached in `I` by at least one
+    source cyclic vertex `u` (`IsSourceCyclic I u`). -/
+theorem exists_source_cyclic_reaching {I : MultiGraph α ι} {x : α} (hcyc : Cyclic I x) :
+    ∃ u, IsSourceCyclic I u ∧ Reach I u x := by
+  classical
+  let S : List α := I.verts.filter (fun y => decide (Cyclic I y ∧ Reach I y x))
+  have hxS : x ∈ S := by
+    simp only [S, List.mem_filter, decide_eq_true_eq]
+    exact ⟨hcyc.src_mem, hcyc, Reach.refl x⟩
+  have hS_ne : S ≠ [] := by
+    intro hnil; rw [hnil] at hxS; cases hxS
+  let f : α → Nat := fun y => cardIn I.verts (fun z => Reach I y z)
+  obtain ⟨u, huS, humax⟩ := dir4a_list_exists_max S hS_ne f
+  have hu_spec : u ∈ I.verts ∧ Cyclic I u ∧ Reach I u x := by
+    simp only [S, List.mem_filter, decide_eq_true_eq] at huS
+    exact huS
+  refine ⟨u, ⟨hu_spec.2.1, ?_⟩, hu_spec.2.2⟩
+  intro y hy_cyc hr_yu
+  have hyS : y ∈ S := by
+    simp only [S, List.mem_filter, decide_eq_true_eq]
+    exact ⟨hy_cyc.src_mem, hy_cyc, hr_yu.trans hu_spec.2.2⟩
+  have hle : cardIn I.verts (fun z => Reach I y z) ≤ cardIn I.verts (fun z => Reach I u z) :=
+    humax y hyS
+  have hsub : ∀ z ∈ I.verts, Reach I u z → Reach I y z :=
+    fun _ _ h => hr_yu.trans h
+  exact dir4a_forall_imp_of_cardIn_le I.verts_nodup hsub hle y hy_cyc.src_mem (Reach.refl y)
+
+/-! ### 3.7.1 Exact Per-Cycle Characterizations Without `IsDAG(I)` -/
+
+/-- Exact vertex-level equivalence for cycle-surviving coverage on `G_C = (V, E_imm ∪ E(C))`
+    for **arbitrary** immutable subgraph `I` (no `IsDAG I` assumption). -/
+theorem general_cyclic_vertex_equiv {G I : MultiGraph α ι}
+    (hIG : IsSpanningSubgraph I G) (C : SimpleCycle G) (w : α) :
+    (Cyclic (minimalCycleGraph G I hIG C) w ∧ ∃ v ∈ C.verts, Reach (minimalCycleGraph G I hIG C) w v) ↔
+    ((ReachSet I (fun v => v ∈ C.verts) w ∨ Cyclic I w) ∧ PredSet I (fun v => v ∈ C.verts) w) := by
+  constructor
+  · rintro ⟨hcyc, v, hv, hr_wv⟩
+    have hw_in_I : w ∈ I.verts := hcyc.src_mem
+    obtain ⟨v', hv'C, hr_wv'_I⟩ := dir4a_reach_I_to_C hIG C hr_wv hv
+    refine ⟨?_, ⟨hw_in_I, v', hv'C, hr_wv'_I⟩⟩
+    obtain ⟨D, hwD⟩ := exists_simpleCycle_through_of_cyclic hcyc
+    by_cases hex : ∃ e ∈ D.edges, e ∈ C.edges
+    · obtain ⟨e, heD, heC⟩ := hex
+      have hu0D : e.src ∈ D.verts := (D.edges_endpoints_mem heD).1
+      have hu0C : e.src ∈ C.verts := (C.edges_endpoints_mem heC).1
+      have hr_u0w : Reach (minimalCycleGraph G I hIG C) e.src w := (D.reachPlus_all hu0D hwD).toReach
+      obtain ⟨u, huC, hr_uw_I⟩ := dir4a_reach_I_from_C hIG C hr_u0w hu0C
+      exact Or.inl ⟨hw_in_I, u, huC, hr_uw_I⟩
+    · have hall_I : ∀ e ∈ D.edges, e ∈ I.edges := by
+        intro e he
+        cases mem_unionEdges_edges.mp (D.edges_in e he) with
+        | inl hI => exact hI
+        | inr hC => exact absurd ⟨e, he, hC⟩ hex
+      let D_I : SimpleCycle I := {
+        verts := D.verts
+        edges := D.edges
+        nonempty := D.nonempty
+        verts_nodup := D.verts_nodup
+        len_eq := D.len_eq
+        edges_in := hall_I
+        edges_chain := D.edges_chain
+      }
+      exact Or.inr (D_I.all_cyclic hwD)
+  · rintro ⟨hleft, ⟨_, v, hvC, hr_wv_I⟩⟩
+    have hI_in : ∀ e ∈ I.edges, e ∈ (minimalCycleGraph G I hIG C).edges :=
+      fun e he => mem_unionEdges_edges.mpr (Or.inl he)
+    have hr_wv : Reach (minimalCycleGraph G I hIG C) w v := hr_wv_I.mono hI_in
+    cases hleft with
+    | inl hreach =>
+      obtain ⟨_, u, huC, hr_uw_I⟩ := hreach
+      have hr_uw : Reach (minimalCycleGraph G I hIG C) u w := hr_uw_I.mono hI_in
+      have hC_vu : ReachPlus (minimalCycleGraph G I hIG C) v u :=
+        (cycleInMinimalGraph G I hIG C).reachPlus_all hvC huC
+      exact ⟨hr_wv.trans_reachPlus (hC_vu.trans_reach hr_uw), v, hvC, hr_wv⟩
+    | inr hcyc_I =>
+      exact ⟨hcyc_I.mono hI_in, v, hvC, hr_wv⟩
+
+/-- Exact vertex-level equivalence for ARC-resistant coverage on `G_C = (V, E_imm ∪ E(C))`
+    for **arbitrary** immutable subgraph `I` (no `IsDAG I` assumption). -/
+theorem general_arc_vertex_equiv {G I : MultiGraph α ι}
+    (hIG : IsSpanningSubgraph I G) (C : SimpleCycle G) (w : α) :
+    (CycleReach (minimalCycleGraph G I hIG C) w ∧ ∃ v ∈ C.verts, Reach (minimalCycleGraph G I hIG C) w v) ↔
+    ((ReachSet I (fun v => v ∈ C.verts) w ∨ CycleReach I w) ∧ PredSet I (fun v => v ∈ C.verts) w) := by
+  constructor
+  · rintro ⟨hcr, v, hv, hr_wv⟩
+    have hw_in_I : w ∈ I.verts :=
+      ((minimalCycleGraph_legal G I hIG C).1.1 w).mpr (dir4a_cycleReach_mem_verts hcr)
+    obtain ⟨v', hv'C, hr_wv'_I⟩ := dir4a_reach_I_to_C hIG C hr_wv hv
+    refine ⟨?_, ⟨hw_in_I, v', hv'C, hr_wv'_I⟩⟩
+    obtain ⟨x, hcyc_x, hr_xw⟩ := hcr
+    obtain ⟨D, hxD⟩ := exists_simpleCycle_through_of_cyclic hcyc_x
+    by_cases hex : ∃ e ∈ D.edges, e ∈ C.edges
+    · obtain ⟨e, heD, heC⟩ := hex
+      have hu0D : e.src ∈ D.verts := (D.edges_endpoints_mem heD).1
+      have hu0C : e.src ∈ C.verts := (C.edges_endpoints_mem heC).1
+      have hr_u0w : Reach (minimalCycleGraph G I hIG C) e.src w :=
+        (D.reachPlus_all hu0D hxD).toReach.trans hr_xw
+      obtain ⟨u, huC, hr_uw_I⟩ := dir4a_reach_I_from_C hIG C hr_u0w hu0C
+      exact Or.inl ⟨hw_in_I, u, huC, hr_uw_I⟩
+    · have hall_I : ∀ e ∈ D.edges, e ∈ I.edges := by
+        intro e he
+        cases mem_unionEdges_edges.mp (D.edges_in e he) with
+        | inl hI => exact hI
+        | inr hC => exact absurd ⟨e, he, hC⟩ hex
+      let D_I : SimpleCycle I := {
+        verts := D.verts
+        edges := D.edges
+        nonempty := D.nonempty
+        verts_nodup := D.verts_nodup
+        len_eq := D.len_eq
+        edges_in := hall_I
+        edges_chain := D.edges_chain
+      }
+      have hcyc_x_I : Cyclic I x := D_I.all_cyclic hxD
+      cases dir4a_reach_I_or_from_C hIG C hr_xw with
+      | inl hr_xw_I => exact Or.inr ⟨x, hcyc_x_I, hr_xw_I⟩
+      | inr hfrom =>
+        obtain ⟨u, huC, hr_uw_I⟩ := hfrom
+        exact Or.inl ⟨hw_in_I, u, huC, hr_uw_I⟩
+  · rintro ⟨hleft, hpred⟩
+    have hI_in : ∀ e ∈ I.edges, e ∈ (minimalCycleGraph G I hIG C).edges :=
+      fun e he => mem_unionEdges_edges.mpr (Or.inl he)
+    cases hleft with
+    | inl hreach =>
+      obtain ⟨hcyc, hreach_C⟩ := (general_cyclic_vertex_equiv hIG C w).mpr ⟨Or.inl hreach, hpred⟩
+      exact ⟨hcyc.toCycleReach, hreach_C⟩
+    | inr hcr_I =>
+      obtain ⟨_, v, hvC, hr_wv_I⟩ := hpred
+      exact ⟨hcr_I.mono hI_in, v, hvC, hr_wv_I.mono hI_in⟩
+
+/-- **Theorem 4A.1a (General Mixed Cyclic Coverage Characterization — No `IsDAG I`)**:
+    For every mixed multigraph `(G, I)`, `MixedCyclicCoverage G I W ↔ MixedGeneralCyclic G I W`. -/
+theorem theorem_4A_general_mixed_cyclic_iff {G I : MultiGraph α ι}
+    (hIG : IsSpanningSubgraph I G) (W : α → Prop) :
+    MixedCyclicCoverage G I W ↔ MixedGeneralCyclic G I W := by
+  rw [corollary_4_2_cyclic_minimal hIG]
+  unfold MixedGeneralCyclic
+  constructor
+  · intro h C
+    obtain ⟨w, hWw, hcyc, hreach⟩ := h C
+    exact ⟨w, hWw, (general_cyclic_vertex_equiv hIG C w).mp ⟨hcyc, hreach⟩⟩
+  · intro h C
+    obtain ⟨w, hWw, hgen⟩ := h C
+    obtain ⟨hcyc, hreach⟩ := (general_cyclic_vertex_equiv hIG C w).mpr hgen
+    exact ⟨w, hWw, hcyc, hreach⟩
+
+/-- **Theorem 4A.1b (General Mixed ARC Coverage Characterization — No `IsDAG I`)**:
+    For every mixed multigraph `(G, I)`, `MixedARCCoverage G I W ↔ MixedGeneralARC G I W`. -/
+theorem theorem_4A_general_mixed_arc_iff {G I : MultiGraph α ι}
+    (hIG : IsSpanningSubgraph I G) (W : α → Prop) :
+    MixedARCCoverage G I W ↔ MixedGeneralARC G I W := by
+  rw [corollary_4_2_arc_minimal hIG]
+  unfold MixedGeneralARC
+  constructor
+  · intro h C
+    obtain ⟨w, hWw, hcr, hreach⟩ := h C
+    exact ⟨w, hWw, (general_arc_vertex_equiv hIG C w).mp ⟨hcr, hreach⟩⟩
+  · intro h C
+    obtain ⟨w, hWw, hgen⟩ := h C
+    obtain ⟨hcr, hreach⟩ := (general_arc_vertex_equiv hIG C w).mpr hgen
+    exact ⟨w, hWw, hcr, hreach⟩
+
+/-! ### 3.7.2 Global Collapse (`MixedARCCoverage ↔ MixedCyclicCoverage`, No `IsDAG I`) -/
+
+/-- Every source non-trivial SCC of `I` must contain a witness `w ∈ W` under `MixedGeneralARC`. -/
+theorem source_cyclic_hit_of_general_arc {G I : MultiGraph α ι}
+    (hIG : IsSpanningSubgraph I G) {W : α → Prop}
+    (hga : MixedGeneralARC G I W) {u : α} (hsrc : IsSourceCyclic I u) :
+    ∃ w, W w ∧ SameSCC I u w ∧ Cyclic I w := by
+  obtain ⟨D0, huD0⟩ := exists_simpleCycle_through_of_cyclic hsrc.1
+  let D0_G : SimpleCycle G := D0.mapSubgraph hIG.2
+  obtain ⟨w, hWw, hleft, ⟨_, v0, hv0D, hr_wv0⟩⟩ := hga D0_G
+  have hv0D0 : v0 ∈ D0.verts := hv0D
+  have hr_wu : Reach I w u := hr_wv0.trans (D0.reachPlus_all hv0D0 huD0).toReach
+  have hr_uw : Reach I u w := by
+    cases hleft with
+    | inl hreach =>
+      obtain ⟨_, u1, hu1D, hr_u1w⟩ := hreach
+      have hu1D0 : u1 ∈ D0.verts := hu1D
+      exact (D0.reachPlus_all huD0 hu1D0).toReach.trans hr_u1w
+    | inr hcr =>
+      obtain ⟨y, hcyc_y, hr_yw⟩ := hcr
+      have hr_yu : Reach I y u := hr_yw.trans hr_wu
+      have hr_uy : Reach I u y := hsrc.2 y hcyc_y hr_yu
+      exact hr_uy.trans hr_yw
+  have hsame : SameSCC I u w := ⟨hr_uw, hr_wu⟩
+  exact ⟨w, hWw, hsame, hsrc.1.of_sameSCC hsame⟩
+
+/-- **Theorem 4A.2 (Unconditional Global Collapse of ARC & Tarjan-Resistant Mixed Coverage)**:
+    Although per-cycle ARC-resistant and cycle-surviving survival genuinely differ on a single
+    fixed cycle when `¬ IsDAG I` (see `ex3PerCycleSep_*` below), **globally over all cycles of `G`**
+    `MixedARCCoverage G I W` and `MixedCyclicCoverage G I W` coincide on EVERY finite mixed graph
+    `(G, I)` without requiring `IsDAG I`. -/
+theorem theorem_4A_global_arc_iff_cyclic {G I : MultiGraph α ι}
+    (hIG : IsSpanningSubgraph I G) (W : α → Prop) :
+    MixedARCCoverage G I W ↔ MixedCyclicCoverage G I W := by
+  constructor
+  · intro harc
+    have hga : MixedGeneralARC G I W := (theorem_4A_general_mixed_arc_iff hIG W).mp harc
+    rw [theorem_4A_general_mixed_cyclic_iff hIG W]
+    intro C
+    obtain ⟨w, hWw, hleft, ⟨hwI, vC, hvC, hr_wvC⟩⟩ := hga C
+    cases hleft with
+    | inl hreachC =>
+      exact ⟨w, hWw, Or.inl hreachC, ⟨hwI, vC, hvC, hr_wvC⟩⟩
+    | inr hcr_I =>
+      obtain ⟨x0, hcyc_x0, hr_x0w⟩ := hcr_I
+      obtain ⟨u, hsrc_u, hr_ux0⟩ := exists_source_cyclic_reaching hcyc_x0
+      obtain ⟨w0, hWw0, hsame, hcyc_w0⟩ := source_cyclic_hit_of_general_arc hIG hga hsrc_u
+      have hr_w0_vC : Reach I w0 vC := hsame.2.trans (hr_ux0.trans (hr_x0w.trans hr_wvC))
+      exact ⟨w0, hWw0, Or.inr hcyc_w0, ⟨hcyc_w0.src_mem, vC, hvC, hr_w0_vC⟩⟩
+  · intro hcyc G' hleg C
+    obtain ⟨w, hWw, hw_cyc, v, hvC, hr⟩ := hcyc G' hleg C
+    exact ⟨w, hWw, hw_cyc.toCycleReach, v, hvC, hr⟩
+
+/-! ### 3.7.3 Exact Source-SCC Decomposition to Residual Immutable DAG -/
+
+theorem residualImmDAG_spanning {G I : MultiGraph α ι}
+    (hIG : IsSpanningSubgraph I G) [DecidablePred (CycleReach I)] :
+    IsSpanningSubgraph (residualImmDAG I) (residualDAGGraph G I) := by
+  constructor
+  · intro v
+    simp only [residualImmDAG, residualDAGGraph, mem_inducedSubgraph_verts, hIG.1 v]
+  · intro e he
+    have ⟨hI, hsrc, hdst⟩ := mem_inducedSubgraph_edges.mp he
+    exact mem_inducedSubgraph_edges.mpr ⟨hIG.2 e hI, hsrc, hdst⟩
+
+/-- Peeling off `CycleReach(I)` unconditionally leaves an acyclic immutable residual `I_dag`. -/
+theorem residualImmDAG_isDAG (I : MultiGraph α ι) [DecidablePred (CycleReach I)] :
+    IsDAG (residualImmDAG I) := by
+  intro v hcyc
+  have hv_mem : v ∈ (residualImmDAG I).verts := hcyc.src_mem
+  have hnot_cr : ¬ CycleReach I v := (mem_inducedSubgraph_verts.mp hv_mem).2
+  have hcyc_I : Cyclic I v := hcyc.mono (inducedSubgraph_isSubgraph I _).2
+  exact hnot_cr hcyc_I.toCycleReach
+
+private theorem dir4a_reach_to_residualImmDAG {I : MultiGraph α ι} [DecidablePred (CycleReach I)]
+    {u v : α} (hr : Reach I u v) (hv : ¬ CycleReach I v) :
+    Reach (residualImmDAG I) u v := by
+  induction hr with
+  | refl a => exact Reach.refl a
+  | step hadj hr' ih =>
+    rename_i a b c
+    have hnot_b : ¬ CycleReach I b := fun hcb => hv (dir4a_cycleReach_closed hcb hr')
+    have hnot_a : ¬ CycleReach I a := fun hca => hnot_b (dir4a_cycleReach_closed hca (Reach.single hadj))
+    obtain ⟨e, he, hsrc, hdst⟩ := hadj
+    have he_dag : e ∈ (residualImmDAG I).edges :=
+      mem_inducedSubgraph_edges.mpr ⟨he, hsrc ▸ hnot_a, hdst ▸ hnot_b⟩
+    exact Reach.step ⟨e, he_dag, hsrc, hdst⟩ (ih hv)
+
+/-- **Theorem 4A.3 (Exact Source-SCC Decomposition to Residual Immutable DAG)**:
+    For every mixed multigraph `(G, I)`, peeling off `CycleReach(I)` leaves a canonical
+    immutable-DAG residual `(G_dag, I_dag)` independent of `W`, and both `MixedARCCoverage` and
+    `MixedCyclicCoverage` factor cleanly into:
+    1. hitting every source non-trivial SCC of `I` (inside `CycleReach(I)`), AND
+    2. satisfying the immutable-DAG sandwich criterion `MixedSandwich` on `(G_dag, I_dag)`. -/
+theorem theorem_4A_exact_decomposition {G I : MultiGraph α ι}
+    (hIG : IsSpanningSubgraph I G) [DecidablePred (CycleReach I)]
+    (W : α → Prop) :
+    MixedARCCoverage G I W ↔
+      (∀ u, IsSourceCyclic I u → ∃ w, W w ∧ SameSCC I u w) ∧
+      MixedSandwich (residualDAGGraph G I) (residualImmDAG I) W := by
+  constructor
+  · intro harc
+    have hga : MixedGeneralARC G I W := (theorem_4A_general_mixed_arc_iff hIG W).mp harc
+    have hgc : MixedGeneralCyclic G I W :=
+      (theorem_4A_general_mixed_cyclic_iff hIG W).mp ((theorem_4A_global_arc_iff_cyclic hIG W).mp harc)
+    constructor
+    · intro u hu
+      obtain ⟨w, hWw, hsame, _⟩ := source_cyclic_hit_of_general_arc hIG hga hu
+      exact ⟨w, hWw, hsame⟩
+    · intro C_dag
+      let C : SimpleCycle G := C_dag.mapSubgraph (inducedSubgraph_isSubgraph G _).2
+      obtain ⟨w, hWw, hleft, ⟨hwI, v, hvC, hr_wv⟩⟩ := hgc C
+      have hv_dag : v ∈ (residualDAGGraph G I).verts := C_dag.verts_mem_graph hvC
+      have hnot_cr_v : ¬ CycleReach I v := (mem_inducedSubgraph_verts.mp hv_dag).2
+      have hnot_cr_w : ¬ CycleReach I w := fun hcw => hnot_cr_v (dir4a_cycleReach_closed hcw hr_wv)
+      have hw_Idag : w ∈ (residualImmDAG I).verts :=
+        mem_inducedSubgraph_verts.mpr ⟨hwI, hnot_cr_w⟩
+      cases hleft with
+      | inr hcyc_w => exact absurd hcyc_w.toCycleReach hnot_cr_w
+      | inl hreach =>
+        obtain ⟨_, u, huC, hr_uw⟩ := hreach
+        exact ⟨w, hWw,
+          ⟨hw_Idag, u, huC, dir4a_reach_to_residualImmDAG hr_uw hnot_cr_w⟩,
+          ⟨hw_Idag, v, hvC, dir4a_reach_to_residualImmDAG hr_wv hnot_cr_v⟩⟩
+  · rintro ⟨hsrc, hsand_dag⟩
+    rw [theorem_4A_global_arc_iff_cyclic hIG W, theorem_4A_general_mixed_cyclic_iff hIG W]
+    intro C
+    by_cases hex : ∃ v ∈ C.verts, CycleReach I v
+    · obtain ⟨v, hvC, x, hcyc_x, hr_xv⟩ := hex
+      obtain ⟨u, hsrc_u, hr_ux⟩ := exists_source_cyclic_reaching hcyc_x
+      obtain ⟨w, hWw, hsame⟩ := hsrc u hsrc_u
+      have hcyc_w : Cyclic I w := hsrc_u.1.of_sameSCC hsame
+      have hr_wv : Reach I w v := hsame.2.trans (hr_ux.trans hr_xv)
+      exact ⟨w, hWw, Or.inr hcyc_w, ⟨hcyc_w.src_mem, v, hvC, hr_wv⟩⟩
+    · have hall_not : ∀ v ∈ C.verts, ¬ CycleReach I v := fun v hv hcr => hex ⟨v, hv, hcr⟩
+      let C_dag : SimpleCycle (residualDAGGraph G I) := C.toInduced hall_not
+      obtain ⟨w, hWw, ⟨hw_Idag, u, huC, hr_uw_dag⟩, ⟨_, v, hvC, hr_wv_dag⟩⟩ := hsand_dag C_dag
+      have hwI : w ∈ I.verts := (mem_inducedSubgraph_verts.mp hw_Idag).1
+      have hsubI : ∀ e ∈ (residualImmDAG I).edges, e ∈ I.edges :=
+        (inducedSubgraph_isSubgraph I _).2
+      exact ⟨w, hWw,
+        Or.inl ⟨hwI, u, huC, hr_uw_dag.mono hsubI⟩,
+        ⟨hwI, v, hvC, hr_wv_dag.mono hsubI⟩⟩
+
+/-- **Corollary 4A.4 (Pure-Immutable / Verona Endpoint — Tightened to Source Non-Trivial SCCs)**:
+    When `E_mut = ∅` (`I = G`), `G_dag = I_dag` is a DAG so the residual sandwich holds vacuously;
+    deletion-robust coverage holds iff `W` hits every **source** non-trivial SCC of `G`. -/
+theorem theorem_4A_pure_immutable_source_sccs (G : MultiGraph α ι) (W : α → Prop) :
+    MixedARCCoverage G G W ↔ ∀ u, IsSourceCyclic G u → ∃ w, W w ∧ SameSCC G u w := by
+  classical
+  have hGG : IsSpanningSubgraph G G := ⟨fun _ => Iff.rfl, fun _ h => h⟩
+  rw [theorem_4A_exact_decomposition hGG W]
+  constructor
+  · exact fun h => h.1
+  · intro hsrc
+    refine ⟨hsrc, fun C_dag => ?_⟩
+    exact False.elim ((isDAG_iff_no_simpleCycle (residualImmDAG G)).mp (residualImmDAG_isDAG G) C_dag)
+
+/-! ### 3.7.4 Sharp 1-Vertex Impossibility Without `IsDAG(I)` -/
+
+/-- **1-Vertex Impossibility Theorem (Without `IsDAG I`)**:
+    Even when `I` may contain cycles, on at most 1 vertex (`|V| ≤ 1`) every ARC-resistant or
+    cycle-surviving witness set `W` is already a DFVS of `G`, so no `W` satisfies `|W| < τ_DFVS(G)`. -/
+theorem theorem_one_vertex_impossibility_general {G I : MultiGraph α ι}
+    (hIG : IsSpanningSubgraph I G) (hle1 : G.verts.length ≤ 1)
+    (W : α → Prop) [DecidablePred W] :
+    (MixedARCCoverage G I W ↔ IsDFVS G W) ∧
+    (MixedCyclicCoverage G I W ↔ IsDFVS G W) ∧
+    (MixedARCCoverage G I W → tauDFVS G ≤ card G W) := by
+  have hiff : MixedARCCoverage G I W ↔ IsDFVS G W := by
+    rw [theorem_4A_general_mixed_arc_iff hIG W, isDFVS_iff_hits_all_simpleCycles]
+    constructor
+    · intro hga C
+      obtain ⟨w, hWw, _, ⟨hwI, v, hvC, _⟩⟩ := hga C
+      have hwG : w ∈ G.verts := (hIG.1 w).mp hwI
+      have hvG : v ∈ G.verts := C.verts_mem_graph hvC
+      have hwv : w = v := by
+        by_cases heq : w = v
+        · exact heq
+        · exfalso
+          have h1 : cardIn G.verts (fun x => x = w) = 1 := cardIn_singleton G.verts_nodup hwG
+          have h2 : cardIn G.verts (fun x => x = v) = 1 := cardIn_singleton G.verts_nodup hvG
+          have hu : cardIn G.verts (fun x => x = w ∨ x = v) =
+              cardIn G.verts (fun x => x = w) + cardIn G.verts (fun x => x = v) :=
+            cardIn_union_disjoint (fun _ _ ⟨a, b⟩ => heq (a.symm.trans b))
+          have hle := cardIn_le_length G.verts (fun x => x = w ∨ x = v)
+          omega
+      exact ⟨w, hwv ▸ hvC, hWw⟩
+    · intro hdfvs C
+      obtain ⟨w, hwC, hWw⟩ := hdfvs C
+      have hwI : w ∈ I.verts := (hIG.1 w).mpr (C.verts_mem_graph hwC)
+      exact ⟨w, hWw, Or.inl ⟨hwI, w, hwC, Reach.refl w⟩, ⟨hwI, w, hwC, Reach.refl w⟩⟩
+  refine ⟨hiff, (theorem_4A_global_arc_iff_cyclic hIG W).symm.trans hiff, fun h => tauDFVS_le (hiff.mp h)⟩
+
+theorem theorem_one_vertex_no_strict_gap_general {G I : MultiGraph α ι}
+    (hIG : IsSpanningSubgraph I G) (hle1 : G.verts.length ≤ 1) :
+    ¬ ∃ (W : α → Prop) (_ : DecidablePred W), card G W < tauDFVS G ∧ MixedARCCoverage G I W := by
+  rintro ⟨W, hdec, hlt, harc⟩
+  have hge := (theorem_one_vertex_impossibility_general hIG hle1 W).2.2 harc
+  omega
+
+end GeneralMixedBoundary
+
+/-! ## 3.8 Machine-Checked Witnesses for Direction 4A (2-Vertex Non-DAG & 3-Vertex Per-Cycle Separation) -/
+
+section Direction4AWitnesses
+
+/-! ### 3.8.1 Minimal 2-Vertex Separation When `IsDAG(I)` Is Dropped
+    `V = {0, 1}` (`Fin 2`), `I = {0 -> 0, 0 -> 1}` (`¬ IsDAG I`), `E_mut = {1 -> 1}`,
+    `τ_DFVS(G) = 2`, `W = {0}` (`|W| = 1 < 2`). Proves `|V| = 2` is sharp without `IsDAG I`
+    (and confirms `IsDAG I` is strictly necessary for the 2-vertex impossibility theorem). -/
+
+private def mkEdge2NonDAG (u v : Fin 2) : Edge (Fin 2) Unit := ⟨u, (), v⟩
+
+def ex2NonDAGVerts : List (Fin 2) := [0, 1]
+def ex2NonDAGImmEdges : List (Edge (Fin 2) Unit) := [mkEdge2NonDAG 0 0, mkEdge2NonDAG 0 1]
+def ex2NonDAGMutEdges : List (Edge (Fin 2) Unit) := [mkEdge2NonDAG 1 1]
+def ex2NonDAGAllEdges : List (Edge (Fin 2) Unit) := ex2NonDAGImmEdges ++ ex2NonDAGMutEdges
+
+def ex2NonDAG_I : MultiGraph (Fin 2) Unit where
+  verts := ex2NonDAGVerts
+  edges := ex2NonDAGImmEdges
+  verts_nodup := by decide
+  edges_nodup := by decide
+  edges_valid := by decide
+
+def ex2NonDAG_G : MultiGraph (Fin 2) Unit where
+  verts := ex2NonDAGVerts
+  edges := ex2NonDAGAllEdges
+  verts_nodup := by decide
+  edges_nodup := by decide
+  edges_valid := by decide
+
+theorem ex2NonDAG_I_spanning : IsSpanningSubgraph ex2NonDAG_I ex2NonDAG_G := by
+  constructor
+  · intro _; exact Iff.rfl
+  · intro e he; exact List.mem_append_left _ he
+
+theorem ex2NonDAG_verts_card : ex2NonDAG_G.verts.length = 2 := rfl
+
+/-- `I` contains immutable self-loop `0 -> 0`, so `¬ IsDAG ex2NonDAG_I`. -/
+theorem ex2NonDAG_I_not_dag : ¬ IsDAG ex2NonDAG_I := by
+  intro hdag
+  exact hdag 0 (ReachPlus.single ⟨mkEdge2NonDAG 0 0, by decide, rfl, rfl⟩)
+
+def ex2NonDAG_W (v : Fin 2) : Prop := v = 0
+
+instance : DecidablePred ex2NonDAG_W := fun v => inferInstanceAs (Decidable (v = 0))
+
+def ex2NonDAG_cycle_0 : SimpleCycle ex2NonDAG_G where
+  verts := [0]
+  edges := [mkEdge2NonDAG 0 0]
+  nonempty := by decide
+  verts_nodup := by decide
+  len_eq := rfl
+  edges_in := by decide
+  edges_chain := by intro i hi; match i with | 0 => exact ⟨rfl, rfl⟩
+
+def ex2NonDAG_cycle_1 : SimpleCycle ex2NonDAG_G where
+  verts := [1]
+  edges := [mkEdge2NonDAG 1 1]
+  nonempty := by decide
+  verts_nodup := by decide
+  len_eq := rfl
+  edges_in := by decide
+  edges_chain := by intro i hi; match i with | 0 => exact ⟨rfl, rfl⟩
+
+theorem ex2NonDAG_W_card : card ex2NonDAG_G ex2NonDAG_W = 1 := by decide
+
+theorem ex2NonDAG_W_not_dfvs : ¬ IsDFVS ex2NonDAG_G ex2NonDAG_W := by
+  rw [isDFVS_iff_hits_all_simpleCycles]
+  intro h
+  obtain ⟨v, hv, hvw⟩ := h ex2NonDAG_cycle_1
+  simp [ex2NonDAG_cycle_1, ex2NonDAG_W] at hv hvw
+  subst hv
+  cases hvw
+
+theorem ex2NonDAG_dfvs_ge_two (W : Fin 2 → Prop) [DecidablePred W] (h : IsDFVS ex2NonDAG_G W) :
+    2 ≤ card ex2NonDAG_G W := by
+  rw [isDFVS_iff_hits_all_simpleCycles] at h
+  obtain ⟨x, hxC, hWx⟩ := h ex2NonDAG_cycle_0
+  obtain ⟨y, hyC, hWy⟩ := h ex2NonDAG_cycle_1
+  exact cardIn_ge_two_of_disjoint_hits
+    (P₁ := fun v => v ∈ ex2NonDAG_cycle_0.verts)
+    (P₂ := fun v => v ∈ ex2NonDAG_cycle_1.verts)
+    (fun v _ ⟨h1, h2⟩ => by
+      simp [ex2NonDAG_cycle_0, ex2NonDAG_cycle_1] at h1 h2
+      subst h1; cases h2)
+    ⟨x, ex2NonDAG_cycle_0.verts_mem_graph hxC, hxC, hWx⟩
+    ⟨y, ex2NonDAG_cycle_1.verts_mem_graph hyC, hyC, hWy⟩
+
+theorem ex2NonDAG_tau_eq_two : tauDFVS ex2NonDAG_G = 2 :=
+  tauDFVS_eq_of_bounds ex2NonDAG_dfvs_ge_two
+    ⟨fun v => v ∈ ex2NonDAG_G.verts, inferInstance, isDFVS_all_verts ex2NonDAG_G, by decide⟩
+
+theorem ex2NonDAG_W_covers_cyclic : MixedCyclicCoverage ex2NonDAG_G ex2NonDAG_I ex2NonDAG_W := by
+  rw [theorem_4A_general_mixed_cyclic_iff ex2NonDAG_I_spanning]
+  intro C
+  have h00 : Adj ex2NonDAG_I 0 0 := ⟨mkEdge2NonDAG 0 0, by decide, rfl, rfl⟩
+  have h01 : Adj ex2NonDAG_I 0 1 := ⟨mkEdge2NonDAG 0 1, by decide, rfl, rfl⟩
+  have h0_mem : (0 : Fin 2) ∈ ex2NonDAG_I.verts := by decide
+  obtain ⟨v0, hv0⟩ : ∃ v0 : Fin 2, v0 ∈ C.verts := ⟨_, List.getElem_mem C.length_pos⟩
+  have hr0 : Reach ex2NonDAG_I 0 v0 := by
+    rcases v0 with ⟨val, hlt⟩
+    match val, hlt with
+    | 0, _ => exact Reach.refl 0
+    | 1, _ => exact Reach.single h01
+  exact ⟨0, rfl, Or.inr (ReachPlus.single h00), ⟨h0_mem, v0, hv0, hr0⟩⟩
+
+theorem ex2NonDAG_W_covers_arc : MixedARCCoverage ex2NonDAG_G ex2NonDAG_I ex2NonDAG_W :=
+  (theorem_4A_global_arc_iff_cyclic ex2NonDAG_I_spanning ex2NonDAG_W).mpr ex2NonDAG_W_covers_cyclic
+
+theorem ex2NonDAG_strict_gap : card ex2NonDAG_G ex2NonDAG_W < tauDFVS ex2NonDAG_G := by
+  rw [ex2NonDAG_W_card, ex2NonDAG_tau_eq_two]
+  omega
+
+/-- **Sharp 2-Vertex Minimality Without `IsDAG(I)`**:
+    Dropping `IsDAG(I)` lowers the exact minimum vertex threshold for `|W| < τ_DFVS(G)` from `3`
+    down to `2`: impossible on `|V| ≤ 1`, and realized on `|V| = 2` by `ex2NonDAG_G`. -/
+theorem theorem_4A_sharp_two_vertex_non_dag :
+    (∀ {α ι : Type} [DecidableEq α] [DecidableEq ι] (G I : MultiGraph α ι),
+      IsSpanningSubgraph I G → G.verts.length ≤ 1 →
+      ¬ ∃ (W : α → Prop) (_ : DecidablePred W), card G W < tauDFVS G ∧ MixedARCCoverage G I W) ∧
+    (ex2NonDAG_G.verts.length = 2 ∧ ¬ IsDAG ex2NonDAG_I ∧
+      card ex2NonDAG_G ex2NonDAG_W < tauDFVS ex2NonDAG_G ∧
+      MixedARCCoverage ex2NonDAG_G ex2NonDAG_I ex2NonDAG_W ∧
+      MixedCyclicCoverage ex2NonDAG_G ex2NonDAG_I ex2NonDAG_W) :=
+  ⟨fun _G _I hIG hle1 => theorem_one_vertex_no_strict_gap_general hIG hle1,
+   ⟨ex2NonDAG_verts_card, ex2NonDAG_I_not_dag, ex2NonDAG_strict_gap,
+    ex2NonDAG_W_covers_arc, ex2NonDAG_W_covers_cyclic⟩⟩
+
+/-! ### 3.8.2 3-Vertex Per-Cycle Separation Between ARC-Resistant and Cyclic Survival (`¬ IsDAG I`)
+    `V = {a=0, w=1, b=2}`, `I = {a -> a, a -> w, w -> b}`, `E_mut = {b -> b}`, `C = (b -> b)`:
+    In `G_C`, vertex `w = 1` satisfies `CycleReach G_C 1 ∧ Reach G_C 1 b`, YET `¬ Cyclic G_C 1`!
+    This proves `theorem_4A_global_arc_iff_cyclic` is genuinely global (not a per-witness identity). -/
+
+private def mkEdge3Sep (u v : Fin 3) : Edge (Fin 3) Unit := ⟨u, (), v⟩
+
+def ex3SepImmEdges : List (Edge (Fin 3) Unit) :=
+  [mkEdge3Sep 0 0, mkEdge3Sep 0 1, mkEdge3Sep 1 2]
+def ex3SepAllEdges : List (Edge (Fin 3) Unit) :=
+  ex3SepImmEdges ++ [mkEdge3Sep 2 2]
+
+def ex3Sep_I : MultiGraph (Fin 3) Unit where
+  verts := [0, 1, 2]
+  edges := ex3SepImmEdges
+  verts_nodup := by decide
+  edges_nodup := by decide
+  edges_valid := by decide
+
+def ex3Sep_G : MultiGraph (Fin 3) Unit where
+  verts := [0, 1, 2]
+  edges := ex3SepAllEdges
+  verts_nodup := by decide
+  edges_nodup := by decide
+  edges_valid := by decide
+
+theorem ex3Sep_I_spanning : IsSpanningSubgraph ex3Sep_I ex3Sep_G := by
+  constructor
+  · intro _; exact Iff.rfl
+  · intro e he; exact List.mem_append_left _ he
+
+def ex3Sep_cycle_b : SimpleCycle ex3Sep_G where
+  verts := [2]
+  edges := [mkEdge3Sep 2 2]
+  nonempty := by decide
+  verts_nodup := by decide
+  len_eq := rfl
+  edges_in := by decide
+  edges_chain := by intro i hi; match i with | 0 => exact ⟨rfl, rfl⟩
+
+private theorem ex3Sep_GC_adj_monotone {u v : Fin 3}
+    (h : Adj (minimalCycleGraph ex3Sep_G ex3Sep_I ex3Sep_I_spanning ex3Sep_cycle_b) u v) :
+    u.val ≤ v.val ∧ (u = 1 → v = 2) := by
+  obtain ⟨e, he, hsrc, hdst⟩ := h
+  have hmem := mem_unionEdges_edges.mp he
+  simp only [ex3Sep_I, ex3SepImmEdges, ex3Sep_cycle_b, mkEdge3Sep,
+    List.mem_cons, List.not_mem_nil, or_false] at hmem
+  rcases hmem with (rfl | rfl | rfl) | rfl <;> (subst hsrc; subst hdst; decide)
+
+private theorem ex3Sep_GC_reach_le {u v : Fin 3}
+    (h : Reach (minimalCycleGraph ex3Sep_G ex3Sep_I ex3Sep_I_spanning ex3Sep_cycle_b) u v) :
+    u.val ≤ v.val := by
+  induction h with
+  | refl => exact Nat.le_refl _
+  | step hadj _ ih => exact Nat.le_trans (ex3Sep_GC_adj_monotone hadj).1 ih
+
+/-- Per-cycle separation witness: in `G_C`, `w = 1` satisfies ARC-resistant cycle reachability +
+    reaches `C = (b -> b)`, yet does NOT lie on any cycle of `G_C`. -/
+theorem ex3Sep_per_cycle_arc_not_cyclic :
+    let G_C := minimalCycleGraph ex3Sep_G ex3Sep_I ex3Sep_I_spanning ex3Sep_cycle_b
+    CycleReach G_C 1 ∧
+    (∃ v ∈ ex3Sep_cycle_b.verts, Reach G_C 1 v) ∧
+    ¬ Cyclic G_C 1 := by
+  intro G_C
+  have hI_in : ∀ e ∈ ex3Sep_I.edges, e ∈ G_C.edges :=
+    fun e he => mem_unionEdges_edges.mpr (Or.inl he)
+  have h00 : Adj G_C 0 0 := ⟨mkEdge3Sep 0 0, hI_in _ (by decide), rfl, rfl⟩
+  have h01 : Adj G_C 0 1 := ⟨mkEdge3Sep 0 1, hI_in _ (by decide), rfl, rfl⟩
+  have h12 : Adj G_C 1 2 := ⟨mkEdge3Sep 1 2, hI_in _ (by decide), rfl, rfl⟩
+  refine ⟨⟨0, ReachPlus.single h00, Reach.single h01⟩, ⟨2, by decide, Reach.single h12⟩, ?_⟩
+  intro hcyc
+  cases hcyc with
+  | single hadj =>
+    have h2 := (ex3Sep_GC_adj_monotone hadj).2 rfl
+    cases h2
+  | step hadj hrest =>
+    have h2 := (ex3Sep_GC_adj_monotone hadj).2 rfl
+    subst h2
+    have hle := ex3Sep_GC_reach_le hrest.toReach
+    have hcontra : (2 : Nat) ≤ 1 := hle
+    omega
+
+end Direction4AWitnesses
+
 end SSCC

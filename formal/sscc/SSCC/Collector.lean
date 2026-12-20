@@ -17,6 +17,9 @@ Mechanizes `formal/sscc/SPEC.md` §5.1–§5.2 (`runtime.rs:7310-7815`, `runtime
   producing dirty seeds `P_next`).
 - **Collection Modes**: `minorGC`, naive full-drain `majorGC` (`majorGCFuel`), and 2-tier
   Dirty-Seed CSR `dirtySeedMajorGC` (`dirtySeedMajorGCFuel` / `dirtySeedRoundsFuel`).
+  (See `SSCC.Completeness` §5.7 for the Phase 6B Direction 4B cascade-only narrow dirty-seed
+  refinement `cascadeReleaseNarrow`, `collectRoundNarrow`, `dirtySeedMajorGCNarrow`,
+  `theorem_4B_narrowDirtySeedMajorGC_refinement`, and its sharpness boundary counterexamples.)
 - **Lemma 2.5 (1)–(5)**:
   1. Out-closure of `M` in `G_cyc(σ)`;
   2. Out-closure of `D` in `G_cyc(σ)`;
