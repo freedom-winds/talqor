@@ -793,7 +793,7 @@ dependencies = [
 
 [[package]]
 name = "talqor"
-version = "1.8.0-dev"
+version = "1.8.0"
 dependencies = [
  "cc",
  "cranelift-codegen",
@@ -814,7 +814,7 @@ dependencies = [
 
 [[package]]
 name = "talqor-cli"
-version = "1.8.0-dev"
+version = "1.8.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -826,7 +826,7 @@ dependencies = [
 
 [[package]]
 name = "talqor-rt"
-version = "1.8.0-dev"
+version = "1.8.0"
 dependencies = [
  "talqor",
 ]
