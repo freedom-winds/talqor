@@ -8,7 +8,7 @@
 //!    `--sscc-compress-scc` selects a single representative preferring existing `S_OLD`);
 //! 3. Diagnostic missing-`weak` witness site registry & non-blocking formatter (`--sscc-diag-cycles`).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 
 // ---------------------------------------------------------------------------
@@ -1026,6 +1026,114 @@ pub fn classify_live_sccs_csr(
 }
 
 // ---------------------------------------------------------------------------
+// Independent Non-Mutating Major-GC Full-Rescan Verifier (`TALQOR_SSCC_VERIFY_FULL_RESCAN`)
+// ---------------------------------------------------------------------------
+
+/// Result of an independent, non-mutating full rescan seeded from `S_new ∪ S_old`
+/// at the end of a Major GC (Phase 5A Dirty-Seed Major GC Refinement assertion).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct FullRescanVerifyResult {
+    pub nodes_visited: usize,
+    pub live_count: usize,
+    /// Surviving white (unreachable cyclic) nodes discovered by the independent full rescan.
+    /// Must be empty (`reclaimed_extra == 0`) after every completed Major GC.
+    pub white_nodes: Vec<(i64, usize)>,
+    /// Any witness present in `S_new ∪ S_old` whose `rc <= 0` (must be empty).
+    pub dangling_witnesses: Vec<(i64, usize)>,
+    /// Any visited node whose `trial_rc < 0` (ARC accounting underflow; must be empty).
+    pub underflow_nodes: Vec<((i64, usize), i64)>,
+}
+
+/// Independent non-mutating Phase 1 (Mark Gray / trial-RC) + Phase 2 (Scan & Rescue Black)
+/// verification pass seeded from ALL surviving witnesses `S_new ∪ S_old`.
+///
+/// Deliberately avoids `GcSubgraphCsr` and `DIRTY_CASCADE_SEEDS`, using a fresh hash map and
+/// `VecDeque` BFS so it cross-checks the dirty-seed CSR Major GC without mutating any witness
+/// set, object header bit, or heap slot.
+pub fn verify_full_rescan_independent<FRc, FCyc, FEdge>(
+    all_witnesses: &[(i64, usize)],
+    mut rc_of: FRc,
+    mut is_cycle_capable: FCyc,
+    mut for_each_edge: FEdge,
+) -> FullRescanVerifyResult
+where
+    FRc: FnMut((i64, usize)) -> i64,
+    FCyc: FnMut((i64, usize)) -> bool,
+    FEdge: FnMut((i64, usize), &mut dyn FnMut((i64, usize))),
+{
+    let mut out = FullRescanVerifyResult::default();
+    if all_witnesses.is_empty() {
+        return out;
+    }
+
+    let mut visited: SsccKeyMap<i64> = SsccKeyMap::with_capacity_and_hasher(
+        all_witnesses.len().saturating_mul(2),
+        BuildHasherDefault::default(),
+    );
+    let mut bfs_queue: VecDeque<(i64, usize)> =
+        VecDeque::with_capacity(all_witnesses.len().saturating_mul(2));
+
+    for &w in all_witnesses {
+        if visited.contains_key(&w) {
+            continue;
+        }
+        let rc = rc_of(w);
+        if rc <= 0 {
+            out.dangling_witnesses.push(w);
+            continue;
+        }
+        if is_cycle_capable(w) {
+            visited.insert(w, rc);
+            bfs_queue.push_back(w);
+        }
+    }
+
+    while let Some(u) = bfs_queue.pop_front() {
+        for_each_edge(u, &mut |target| {
+            let entry = visited.entry(target).or_insert_with(|| {
+                bfs_queue.push_back(target);
+                rc_of(target)
+            });
+            *entry -= 1;
+        });
+    }
+
+    out.nodes_visited = visited.len();
+    if visited.is_empty() {
+        return out;
+    }
+
+    let mut live_set: SsccKeySet = SsccKeySet::default();
+    let mut rescue_queue: VecDeque<(i64, usize)> = VecDeque::new();
+    for (&node, &trial_rc) in &visited {
+        if trial_rc < 0 {
+            out.underflow_nodes.push((node, trial_rc));
+        } else if trial_rc > 0 && live_set.insert(node) {
+            rescue_queue.push_back(node);
+        }
+    }
+
+    while let Some(u) = rescue_queue.pop_front() {
+        for_each_edge(u, &mut |target| {
+            if visited.contains_key(&target) && live_set.insert(target) {
+                rescue_queue.push_back(target);
+            }
+        });
+    }
+
+    out.live_count = live_set.len();
+    for &node in visited.keys() {
+        if !live_set.contains(&node) {
+            out.white_nodes.push(node);
+        }
+    }
+    out.white_nodes.sort_unstable();
+    out.dangling_witnesses.sort_unstable();
+    out.underflow_nodes.sort_unstable_by_key(|&(k, _)| k);
+    out
+}
+
+// ---------------------------------------------------------------------------
 // Diagnostic missing-`weak` witness registry (`--sscc-diag-cycles`)
 // ---------------------------------------------------------------------------
 
@@ -1737,5 +1845,57 @@ mod tests {
         assert_eq!(cls2_b.promote_to_old, vec![n2[0]], "starting at B compresses 2 -> 1: {cls2_b:?}");
         assert!(is_dag_without(2, &e2_b, &[0]));
         assert!(is_dag_without(2, &[(1, 0), (0, 0)], &[0]));
+    }
+
+    #[test]
+    fn verify_full_rescan_independent_passes_on_live_and_catches_missed_white_cycle() {
+        let a = (5, 0x100);
+        let b = (5, 0x108);
+        let c = (5, 0x200);
+        let d = (5, 0x208);
+
+        // 1. Live anchored 2-cycle {a <-> b} with external root on `a` (rc(a)=2, rc(b)=1):
+        //    independent full rescan must report 0 white nodes, 0 dangling, 0 underflow.
+        let ok = verify_full_rescan_independent(
+            &[a, b],
+            |k| if k == a { 2 } else { 1 },
+            |_| true,
+            |u, visit| {
+                if u == a {
+                    visit(b);
+                } else if u == b {
+                    visit(a);
+                }
+            },
+        );
+        assert_eq!(ok.nodes_visited, 2);
+        assert_eq!(ok.live_count, 2);
+        assert!(ok.white_nodes.is_empty());
+        assert!(ok.dangling_witnesses.is_empty());
+        assert!(ok.underflow_nodes.is_empty());
+
+        // 2. Uncollected unreachable 2-cycle {c <-> d} (rc(c)=1, rc(d)=1, 0 external roots)
+        //    coexisting with live {a <-> b}: verifier MUST detect white_nodes == [c, d]!
+        let leaked = verify_full_rescan_independent(
+            &[a, c],
+            |k| if k == a { 2 } else { 1 },
+            |_| true,
+            |u, visit| match u {
+                x if x == a => visit(b),
+                x if x == b => visit(a),
+                x if x == c => visit(d),
+                x if x == d => visit(c),
+                _ => {}
+            },
+        );
+        assert_eq!(leaked.nodes_visited, 4);
+        assert_eq!(leaked.live_count, 2);
+        assert_eq!(leaked.white_nodes, vec![c, d]);
+        assert!(leaked.dangling_witnesses.is_empty());
+        assert!(leaked.underflow_nodes.is_empty());
+
+        // 3. Dangling witness (rc == 0) is explicitly flagged.
+        let dangling = verify_full_rescan_independent(&[c], |_| 0, |_| true, |_, _| {});
+        assert_eq!(dangling.dangling_witnesses, vec![c]);
     }
 }

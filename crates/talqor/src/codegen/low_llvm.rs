@@ -1948,21 +1948,19 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
             .filter(|bs| !bs.is_empty());
 
         if let Some(barriers) = inline_barriers {
-            if self.sscc_flags.compress_scc {
-                for b in barriers {
-                    let root_op = LowOperand {
-                        ty: LowType::Pointer(crate::mir::low::LowPointerKind::Object),
-                        kind: LowOperandKind::Value(b.root),
-                    };
-                    let root_val = self.load_operand_as(func, &root_op, values, i64t.into());
-                    let slot_off = i64t.const_int(u64::from(b.slot_offset), false);
-                    let num_slots = i64t.const_int(u64::from(b.num_slots), false);
-                    self.call_rt(
-                        "talqor_sscc_enter_inline_mut",
-                        &[root_val.into(), slot_off.into(), num_slots.into()],
-                        true,
-                    );
-                }
+            for b in barriers {
+                let root_op = LowOperand {
+                    ty: LowType::Pointer(crate::mir::low::LowPointerKind::Object),
+                    kind: LowOperandKind::Value(b.root),
+                };
+                let root_val = self.load_operand_as(func, &root_op, values, i64t.into());
+                let slot_off = i64t.const_int(u64::from(b.slot_offset), false);
+                let num_slots = i64t.const_int(u64::from(b.num_slots), false);
+                self.call_rt(
+                    "talqor_sscc_enter_inline_mut",
+                    &[root_val.into(), slot_off.into(), num_slots.into()],
+                    true,
+                );
             }
         }
 
@@ -2283,10 +2281,8 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
         };
 
         if let Some(barriers) = inline_barriers {
-            if self.sscc_flags.compress_scc {
-                for _ in barriers {
-                    self.call_rt("talqor_sscc_exit_inline_mut", &[], true);
-                }
+            for _ in barriers {
+                self.call_rt("talqor_sscc_exit_inline_mut", &[], true);
             }
             let mut seen_roots: Vec<LowValueId> = Vec::with_capacity(barriers.len());
             for b in barriers {
@@ -5025,7 +5021,7 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
             );
         } else {
             self.call_rt(
-                "talqor_sscc_record_witness",
+                "talqor_sscc_record_witness_deferred",
                 &[old_tag_v.into(), old_val.into()],
                 true,
             );
@@ -5769,7 +5765,8 @@ fn low_op_preserves_tlist_layout(op: &LowOp, preserving_funcs: &HashSet<String>)
             | "talqor_clear_exception"
             | "talqor_null_obj_error"
             | "talqor_sscc_record_witness"
-            | "talqor_sscc_record_witness_site" => true,
+            | "talqor_sscc_record_witness_site"
+            | "talqor_sscc_record_witness_deferred" => true,
             "talqor_arc_release" => args
                 .first()
                 .and_then(const_int_low)

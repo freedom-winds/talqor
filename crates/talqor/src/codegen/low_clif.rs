@@ -1296,25 +1296,23 @@ impl<'a, M: Module> LowClifEnv<'a, M> {
             .filter(|bs| !bs.is_empty());
 
         if let Some(barriers) = inline_barriers {
-            if self.sscc_flags.compress_scc {
-                let enter_ref = *self.func_refs.get("talqor_sscc_enter_inline_mut").ok_or_else(
-                    || {
-                        "low_clif: missing required runtime hook 'talqor_sscc_enter_inline_mut'"
-                            .to_string()
-                    },
-                )?;
-                for b in barriers {
-                    let root_op = LowOperand {
-                        ty: LowType::Pointer(LowPointerKind::Object),
-                        kind: LowOperandKind::Value(b.root),
-                    };
-                    let root_val = self.load_operand_as(builder, &root_op, I64);
-                    let slot_off = builder.ins().iconst(I64, i64::from(b.slot_offset));
-                    let num_slots = builder.ins().iconst(I64, i64::from(b.num_slots));
-                    builder
-                        .ins()
-                        .call(enter_ref, &[root_val, slot_off, num_slots]);
-                }
+            let enter_ref = *self.func_refs.get("talqor_sscc_enter_inline_mut").ok_or_else(
+                || {
+                    "low_clif: missing required runtime hook 'talqor_sscc_enter_inline_mut'"
+                        .to_string()
+                },
+            )?;
+            for b in barriers {
+                let root_op = LowOperand {
+                    ty: LowType::Pointer(LowPointerKind::Object),
+                    kind: LowOperandKind::Value(b.root),
+                };
+                let root_val = self.load_operand_as(builder, &root_op, I64);
+                let slot_off = builder.ins().iconst(I64, i64::from(b.slot_offset));
+                let num_slots = builder.ins().iconst(I64, i64::from(b.num_slots));
+                builder
+                    .ins()
+                    .call(enter_ref, &[root_val, slot_off, num_slots]);
             }
         }
 
@@ -1525,16 +1523,14 @@ impl<'a, M: Module> LowClifEnv<'a, M> {
         };
 
         if let Some(barriers) = inline_barriers {
-            if self.sscc_flags.compress_scc {
-                let exit_ref = *self.func_refs.get("talqor_sscc_exit_inline_mut").ok_or_else(
-                    || {
-                        "low_clif: missing required runtime hook 'talqor_sscc_exit_inline_mut'"
-                            .to_string()
-                    },
-                )?;
-                for _ in barriers {
-                    builder.ins().call(exit_ref, &[]);
-                }
+            let exit_ref = *self.func_refs.get("talqor_sscc_exit_inline_mut").ok_or_else(
+                || {
+                    "low_clif: missing required runtime hook 'talqor_sscc_exit_inline_mut'"
+                        .to_string()
+                },
+            )?;
+            for _ in barriers {
+                builder.ins().call(exit_ref, &[]);
             }
             let mut seen_roots: Vec<LowValueId> = Vec::with_capacity(barriers.len());
             for b in barriers {
@@ -2844,6 +2840,10 @@ fn emit_low_clif_compressed_scc_old_guard(
 
     builder.switch_to_block(witness_old_bb);
     let old_tag_v = builder.ins().iconst(I64, old_tag);
+    let deferred_ref = func_refs
+        .get("talqor_sscc_record_witness_deferred")
+        .copied()
+        .unwrap_or(func_refs["talqor_sscc_record_witness"]);
     if should_release_old {
         if let Some(&guard_ref) = func_refs.get("talqor_sscc_release_and_guard_compressed") {
             let rx_tag_v = builder.ins().iconst(I64, rx_tag);
@@ -2852,16 +2852,13 @@ fn emit_low_clif_compressed_scc_old_guard(
                 .call(guard_ref, &[rx_tag_v, rx_val, old_tag_v, old_val]);
             builder.ins().jump(done_bb, &[]);
         } else {
-            builder
-                .ins()
-                .call(func_refs["talqor_sscc_record_witness"], &[old_tag_v, old_val]);
+            builder.ins().call(deferred_ref, &[old_tag_v, old_val]);
             builder.ins().jump(normal_bb, &[]);
         }
     } else {
-        // `SKIP_RELEASE_OLD` path: old value was moved elsewhere, still witness it in `S_NEW`.
-        builder
-            .ins()
-            .call(func_refs["talqor_sscc_record_witness"], &[old_tag_v, old_val]);
+        // `SKIP_RELEASE_OLD` path: old value was moved elsewhere, still witness it in `S_NEW`
+        // (deferred so GC cannot flush before mu_5 witnesses the receiver).
+        builder.ins().call(deferred_ref, &[old_tag_v, old_val]);
         builder.ins().jump(done_bb, &[]);
     }
 

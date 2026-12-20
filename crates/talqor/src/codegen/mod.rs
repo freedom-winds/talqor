@@ -584,6 +584,7 @@ impl<M: Module> CraneliftCompiler<M> {
             ("talqor_sscc_register_witness_sites", &[I64, I64], None),
             ("talqor_sscc_record_witness", &[I64, I64], None),
             ("talqor_sscc_record_witness_site", &[I64, I64, I64], None),
+            ("talqor_sscc_record_witness_deferred", &[I64, I64], None),
             (
                 "talqor_sscc_release_and_guard_compressed",
                 &[I64, I64, I64, I64],
@@ -1557,6 +1558,10 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
     jit_builder.symbol(
         "talqor_sscc_record_witness_site",
         runtime::talqor_sscc_record_witness_site as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_sscc_record_witness_deferred",
+        runtime::talqor_sscc_record_witness_deferred as *const u8,
     );
     jit_builder.symbol(
         "talqor_sscc_release_and_guard_compressed",

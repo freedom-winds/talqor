@@ -805,6 +805,11 @@ pub(super) fn declare_standard_runtime_functions<'ctx>(
             None,
         ),
         (
+            "talqor_sscc_record_witness_deferred",
+            &[RtTy::I64, RtTy::I64],
+            None,
+        ),
+        (
             "talqor_sscc_release_and_guard_compressed",
             &[RtTy::I64, RtTy::I64, RtTy::I64, RtTy::I64],
             None,
@@ -1252,6 +1257,7 @@ pub(super) fn declare_standard_runtime_functions<'ctx>(
             name,
             "talqor_sscc_record_witness"
                 | "talqor_sscc_record_witness_site"
+                | "talqor_sscc_record_witness_deferred"
                 | "talqor_arc_release"
                 | "talqor_raise"
                 | "talqor_giveup"
@@ -4921,6 +4927,11 @@ class WeakHolder {
                     name: "void_tmp".into(),
                     ty: TyKind::Void,
                 },
+                MirLocal {
+                    id: 8,
+                    name: "fresh_ret".into(),
+                    ty: TyKind::Class("Node".into()),
+                },
             ],
             blocks: vec![MirBlock {
                 id: 0,
@@ -5014,10 +5025,19 @@ class WeakHolder {
                             ret_ty: TyKind::Float64,
                         },
                     ),
+                    MirStmt::Assign(
+                        8,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_obj_new".into(),
+                            args: vec![MirOperand::ConstInt(1), MirOperand::ConstInt(3)],
+                            arg_types: vec![TyKind::Int64, TyKind::Int64],
+                            ret_ty: TyKind::Class("Node".into()),
+                        },
+                    ),
                 ],
-                terminator: Some(MirTerminator::Return(MirOperand::Local(1))),
+                terminator: Some(MirTerminator::Return(MirOperand::Local(8))),
             }],
-            moved_locals: HashSet::from([0, 1, 2, 3]),
+            moved_locals: HashSet::from([0, 1, 2, 3, 8]),
             is_closure_body: false,
             is_async_resume: false,
         };

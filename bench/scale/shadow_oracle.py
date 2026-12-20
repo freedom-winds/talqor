@@ -30,6 +30,7 @@ from collections import Counter, deque
 from dataclasses import dataclass, field
 import hashlib
 import json
+import os
 from pathlib import Path
 import platform
 import random
@@ -68,8 +69,15 @@ COLLECTOR_CONFIGS: Dict[str, Tuple[str, ...]] = {
     "br_adaptive": ("--cycle-collector=br-adaptive",),
     "sscc_raw": ("--cycle-collector=sscc", "--no-sscc-elision"),
     "sscc": ("--cycle-collector=sscc",),
+    "sscc_fvs": ("--cycle-collector=sscc", "--sscc-compress-fvs"),
     "sscc_comp": ("--cycle-collector=sscc", "--sscc-compress-scc"),
 }
+
+FVS_DAG_CONFIGS: Tuple[str, ...] = ("sscc", "sscc_raw", "sscc_fvs")
+COMPRESS_SCC_OVERRIDE_NOTE = (
+    "sscc_compress_scc_overrides_compress_fvs "
+    "(crates/talqor/src/runtime_sscc.rs:804: use_fvs = compress_fvs && is_major && !compress_scc)"
+)
 
 TAG_OBJECT = 5
 TAG_LIST = 6
@@ -2442,6 +2450,7 @@ def _execute_live_trace(
     enable_oracle_hooks: bool,
     max_static_residual: int,
     timeout_sec: float,
+    verify_full_rescan: bool = False,
 ) -> Optional[OracleFailure]:
     run_awfy, check_counters = _import_awfy_helpers()
     parse_counters_output = check_counters.parse_counters_output
@@ -2485,6 +2494,8 @@ def _execute_live_trace(
     run_env = dict(msvc_llvm_env)
     if enable_oracle_hooks:
         run_env["TALQOR_SSCC_ORACLE_LOG"] = str(log_path)
+    if verify_full_rescan:
+        run_env["TALQOR_SSCC_VERIFY_FULL_RESCAN"] = "1"
 
     try:
         stdout, stderr, _ = run_checked([str(exe_path)], cwd=build_dir, env=run_env, timeout_sec=timeout_sec, label=f"Run {stem.name}")
@@ -2523,11 +2534,92 @@ def _execute_live_trace(
             trace,
             log_path,
             is_sscc=is_sscc,
-            check_fvs_dag=(config_name in ("sscc", "sscc_raw")),
+            check_fvs_dag=(config_name in FVS_DAG_CONFIGS),
             check_bound_edges=True,
             check_strict_rc=False,
         )
     return None
+
+
+def canonical_effective_collector_flags(
+    config_name: str, extra_flags: Sequence[str] = ()
+) -> Tuple[Tuple[str, ...], Tuple[str, ...], Optional[str]]:
+    """Return `(raw_flags, effective_collector_flags, override_note)`.
+
+    Preserves deterministic flag ordering, deduplicates repeated flags, and
+    collapses `--sscc-compress-fvs` when `--sscc-compress-scc` is active
+    (matching `crates/talqor/src/runtime_sscc.rs:804`).
+    """
+    raw_flags: List[str] = list(COLLECTOR_CONFIGS[config_name])
+    for fl in extra_flags:
+        if fl not in raw_flags:
+            raw_flags.append(fl)
+
+    # Canonicalize collector-semantic flags only (order-stable).
+    eff: List[str] = list(raw_flags)
+    override_note: Optional[str] = None
+    if "--sscc-compress-scc" in eff and "--sscc-compress-fvs" in eff:
+        eff = [fl for fl in eff if fl != "--sscc-compress-fvs"]
+        override_note = COMPRESS_SCC_OVERRIDE_NOTE
+    return tuple(raw_flags), tuple(eff), override_note
+
+
+def build_unique_checks_manifest(
+    raw_records: Sequence[Mapping[str, Any]],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Deduplicate raw oracle records by `(kind, case_or_seed_profile, backend, effective_collector_flags)`.
+
+    Returns `(unique_checks_manifest, duplicate_records)`.
+    """
+    by_key: Dict[Tuple[str, str, str, Tuple[str, ...]], Dict[str, Any]] = {}
+    unique_manifest: List[Dict[str, Any]] = []
+    duplicates: List[Dict[str, Any]] = []
+
+    for rec in raw_records:
+        kind = str(rec["kind"])
+        case_key = str(rec["case_or_seed_profile"])
+        backend = str(rec["backend"])
+        eff_flags = tuple(str(f) for f in rec["effective_collector_flags"])
+        dedup_key = (kind, case_key, backend, eff_flags)
+        if dedup_key not in by_key:
+            entry = {
+                "check_id": str(rec["check_id"]),
+                "dedup_key": [kind, case_key, backend, list(eff_flags)],
+                "kind": kind,
+                "case_or_seed_profile": case_key,
+                "backend": backend,
+                "config_label": str(rec["config_label"]),
+                "raw_flags": list(rec["raw_flags"]),
+                "effective_collector_flags": list(eff_flags),
+                "check_fvs_dag": bool(rec.get("check_fvs_dag", False)),
+                "verify_full_rescan": bool(rec.get("verify_full_rescan", False)),
+                "status": str(rec["status"]),
+                "purple_enqueued": rec.get("purple_enqueued"),
+                "static_residual": rec.get("static_residual"),
+                "failure": rec.get("failure"),
+                "duplicates_collapsed": 0,
+            }
+            by_key[dedup_key] = entry
+            unique_manifest.append(entry)
+        else:
+            canon = by_key[dedup_key]
+            canon["duplicates_collapsed"] = int(canon["duplicates_collapsed"]) + 1
+            duplicates.append(
+                {
+                    "check_id": str(rec["check_id"]),
+                    "duplicate_of": canon["check_id"],
+                    "dedup_key": [kind, case_key, backend, list(eff_flags)],
+                    "kind": kind,
+                    "case_or_seed_profile": case_key,
+                    "backend": backend,
+                    "config_label": str(rec["config_label"]),
+                    "raw_flags": list(rec["raw_flags"]),
+                    "effective_collector_flags": list(eff_flags),
+                    "reason": rec.get("override_note") or "identical_effective_collector_flags",
+                    "raw_status": str(rec["status"]),
+                }
+            )
+    return unique_manifest, duplicates
 
 
 # ---------------------------------------------------------------------------
@@ -2820,9 +2912,65 @@ def run_self_test() -> int:
     rt_json = json.loads(json.dumps(t2_min.to_dict()))
     assert Trace.from_dict(rt_json).canonical_hash() == t2_min.canonical_hash()
 
+    # 7. Deduplicated 92-unique manifest accounting test (80 fuzz + 16 raw -> 12 unique regressions).
+    synth_raw: List[Dict[str, Any]] = []
+    for off in range(10):
+        s = 5000 + off
+        p = PROFILES[off % len(PROFILES)]
+        for be in ("llvm", "cranelift"):
+            for cfg in ("br_fixed", "br_adaptive", "sscc", "sscc_fvs"):
+                raw_f, eff_f, note = canonical_effective_collector_flags(cfg, ())
+                synth_raw.append(
+                    {
+                        "check_id": f"fuzz:{s}:{p}:{be}:{cfg}",
+                        "kind": "fuzz",
+                        "case_or_seed_profile": f"seed={s},profile={p}",
+                        "backend": be,
+                        "config_label": cfg,
+                        "raw_flags": list(raw_f),
+                        "effective_collector_flags": list(eff_f),
+                        "override_note": note,
+                        "check_fvs_dag": cfg in FVS_DAG_CONFIGS,
+                        "verify_full_rescan": True,
+                        "status": "PASS",
+                    }
+                )
+    for case in ("4node_asym_split", "2node_selfloop"):
+        for be in ("llvm", "cranelift"):
+            for cfg, xflags, label in (
+                ("sscc", (), "sscc"),
+                ("sscc_comp", (), "sscc_comp"),
+                ("sscc", ("--sscc-compress-fvs",), "sscc+fvs"),
+                ("sscc_comp", ("--sscc-compress-fvs",), "sscc_comp+fvs"),
+            ):
+                raw_f, eff_f, note = canonical_effective_collector_flags(cfg, xflags)
+                synth_raw.append(
+                    {
+                        "check_id": f"reg:{case}:{be}:{label}",
+                        "kind": "regression",
+                        "case_or_seed_profile": case,
+                        "backend": be,
+                        "config_label": label,
+                        "raw_flags": list(raw_f),
+                        "effective_collector_flags": list(eff_f),
+                        "override_note": note,
+                        "check_fvs_dag": (cfg in FVS_DAG_CONFIGS),
+                        "verify_full_rescan": True,
+                        "status": "PASS",
+                    }
+                )
+    u_man, dups = build_unique_checks_manifest(synth_raw)
+    assert len(synth_raw) == 96, f"Expected 96 raw synthetic records, got {len(synth_raw)}"
+    assert len(u_man) == 92, f"Expected 92 unique synthetic records, got {len(u_man)}"
+    assert len(dups) == 4, f"Expected 4 duplicate synthetic records, got {len(dups)}"
+    assert sum(1 for r in u_man if r["kind"] == "fuzz") == 80
+    assert sum(1 for r in u_man if r["kind"] == "regression") == 12
+    assert all("compress_scc_overrides_compress_fvs" in d["reason"] for d in dups)
+
     print(
         f"[shadow_oracle] SELF_TEST_OK "
         f"(profiles={len(PROFILES)}, faults={len(expected_faults)}, "
+        f"manifest_dedup=96->92 [80 fuzz + 12 unique reg, 4 collapsed], "
         f"shrink_4node={len(t4_noisy.ops)}->{len(t4_min.ops)} ops [{e4} evals], "
         f"shrink_2node={len(t2_noisy.ops)}->{len(t2_min.ops)} ops [{e2} evals])"
     )
@@ -2848,6 +2996,15 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--self-test", action="store_true", help="Run pure-Python oracle & shrinker self-tests.")
     parser.add_argument("--regression-suite", action="store_true", help="Run 4-node split & 2-node self-loop regressions.")
+    parser.add_argument(
+        "--full-92-suite",
+        action="store_true",
+        help=(
+            "Run the complete 92-unique (96 raw) live Shadow Oracle suite: "
+            "80 fuzz checks (10 paired seed/profile x 2 backends x 4 configs incl. sscc_fvs) "
+            "+ 16 raw regression runs (12 unique + 4 sscc_comp+fvs duplicates collapsed)."
+        ),
+    )
     parser.add_argument("--no-binary", action="store_true", help="Run --regression-suite on the Python model only.")
     parser.add_argument("--replay", default="", help="Deterministically replay a saved Trace JSON file.")
     parser.add_argument("--sim-mode", choices=("", "base_sscc", "compress_buggy", "compress_fallback"), default="")
@@ -2859,6 +3016,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--backends", default="llvm,cranelift")
     parser.add_argument("--configs", default="br_adaptive,sscc")
     parser.add_argument("--oracle-hooks", action="store_true", help="Emit oracle_bind/oracle_snapshot & read TALQOR_SSCC_ORACLE_LOG.")
+    parser.add_argument(
+        "--verify-full-rescan",
+        action="store_true",
+        help="Set TALQOR_SSCC_VERIFY_FULL_RESCAN=1 for live oracle binaries.",
+    )
+    parser.add_argument("--json-out", default="", help="Optional output path for structured JSON manifest.")
     parser.add_argument("--shrink", action="store_true", default=True, help="Shrink failing traces via ddmin (default: on).")
     parser.add_argument("--no-shrink", dest="shrink", action="store_false")
     parser.add_argument("--max-shrink-evals", type=int, default=80)
@@ -2899,10 +3062,177 @@ def _load_live_env(args: argparse.Namespace) -> Tuple[Path, Dict[str, str], List
     return bin_path, env, extra
 
 
+def _run_live_regressions(
+    *,
+    talqor_bin: Path,
+    env: Mapping[str, str],
+    build_dir: Path,
+    reg_backends: Sequence[str],
+    base_extra: Sequence[str],
+    passes: Sequence[Tuple[str, Tuple[str, ...]]],
+    max_static_residual: int,
+    timeout_sec: float,
+    verify_full_rescan: bool,
+) -> Tuple[List[Dict[str, Any]], int]:
+    from check_counters import parse_counters_output, summarize_counters
+    from run_awfy import run_checked
+
+    build_dir.mkdir(parents=True, exist_ok=True)
+    exe_suffix = ".exe" if platform.system() == "Windows" else ""
+    archived = [
+        ("4node_asym_split", ARCHIVED_FAILURES_DIR / "compress_scc_4node_asymmetric_split.tq"),
+        ("2node_selfloop", ARCHIVED_FAILURES_DIR / "compress_scc_2node_selfloop.tq"),
+    ]
+    records: List[Dict[str, Any]] = []
+    failed = 0
+    for pass_label, pass_flags in passes:
+        merged_extra = list(base_extra) + [fl for fl in pass_flags if fl not in base_extra]
+        for label, tq_path in archived:
+            if not tq_path.exists():
+                print(f"[regression:live] SKIP missing archived file: {tq_path}")
+                failed += 1
+                continue
+            for be in reg_backends:
+                for cfg in ("sscc", "sscc_comp"):
+                    cfg_tag = f"{cfg}_{pass_label}" if pass_label else cfg
+                    stem = build_dir / f"reg_{label}_{be}_{cfg_tag}"
+                    exe = stem.with_suffix(exe_suffix)
+                    raw_f, eff_f, note = canonical_effective_collector_flags(cfg, merged_extra)
+                    cmd = [
+                        str(talqor_bin),
+                        "build",
+                        str(tq_path),
+                        "-O2",
+                        f"--backend={be}",
+                        "--runtime-counters-json",
+                    ]
+                    if be == "llvm":
+                        cmd.append("--llvm-opt=O2")
+                    cmd.extend(raw_f)
+                    cmd.extend(["-o", str(stem)])
+                    run_env = dict(env)
+                    if verify_full_rescan:
+                        run_env["TALQOR_SSCC_VERIFY_FULL_RESCAN"] = "1"
+                    failure_msg: Optional[str] = None
+                    residual: Optional[int] = None
+                    purple: Optional[int] = None
+                    status = "FAIL"
+                    try:
+                        run_checked(cmd, cwd=build_dir, env=dict(env), timeout_sec=180.0, label=f"Build {stem.name}")
+                        _, stderr, _ = run_checked(
+                            [str(exe)], cwd=build_dir, env=run_env, timeout_sec=timeout_sec, label=f"Run {stem.name}"
+                        )
+                        cnt = summarize_counters(parse_counters_output("RESULT verified=true\n", stderr, stem.name))
+                        residual = int(cnt["static_residual"])
+                        purple = int(cnt["purple_enqueued"])
+                        status = "PASS" if (0 <= residual <= max_static_residual and purple == 0) else "FAIL"
+                        if status == "FAIL":
+                            failure_msg = f"residual={residual}, purple={purple}"
+                    except Exception as exc:
+                        failure_msg = str(exc)
+                    print(
+                        f"[regression:live] {label} [{be}:{cfg_tag}] -> {status} "
+                        f"(residual={residual}, purple={purple})"
+                    )
+                    if status == "FAIL":
+                        failed += 1
+                    records.append(
+                        {
+                            "check_id": f"reg:{label}:{be}:{cfg_tag}",
+                            "kind": "regression",
+                            "case_or_seed_profile": label,
+                            "backend": be,
+                            "config_label": cfg_tag,
+                            "raw_flags": list(raw_f),
+                            "effective_collector_flags": list(eff_f),
+                            "override_note": note,
+                            "check_fvs_dag": False,
+                            "verify_full_rescan": verify_full_rescan,
+                            "status": status,
+                            "residual": residual,
+                            "static_residual": residual,
+                            "purple_enqueued": purple,
+                            "failure": failure_msg,
+                        }
+                    )
+    return records, failed
+
+
+def _write_oracle_json_manifest(
+    json_out: Path,
+    *,
+    mode: str,
+    raw_records: Sequence[Mapping[str, Any]],
+    model_notes: Sequence[str],
+    model_ok: bool,
+    talqor_bin: Optional[Path],
+    verify_full_rescan: bool,
+    oracle_hooks: bool,
+    seed_start: int,
+    seeds: int,
+    backends: Sequence[str],
+    configs: Sequence[str],
+) -> Dict[str, Any]:
+    from datetime import datetime, timezone
+
+    unique_manifest, duplicates = build_unique_checks_manifest(raw_records)
+    raw_failed = sum(1 for r in raw_records if r["status"] != "PASS")
+    unique_failed = sum(1 for r in unique_manifest if r["status"] != "PASS")
+    fuzz_unique = sum(1 for r in unique_manifest if r["kind"] == "fuzz")
+    reg_unique = sum(1 for r in unique_manifest if r["kind"] == "regression")
+    reg_raw = sum(1 for r in raw_records if r["kind"] == "regression")
+    fvs_dag_checked = sum(1 for r in unique_manifest if r["check_fvs_dag"])
+    all_passed = bool(model_ok and raw_failed == 0 and unique_failed == 0)
+    summary = (
+        f"raw={len(raw_records)} unique={len(unique_manifest)} "
+        f"(fuzz={fuzz_unique}, regression_unique={reg_unique}/{reg_raw} raw, "
+        f"duplicates_collapsed={len(duplicates)}), "
+        f"fvs_dag_checked={fvs_dag_checked}, verify_full_rescan={verify_full_rescan}, "
+        f"failed={raw_failed}"
+    )
+    payload: Dict[str, Any] = {
+        "schema_version": 2,
+        "generated_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "mode": mode,
+        "command": list(sys.argv),
+        "talqor_bin": str(talqor_bin) if talqor_bin else None,
+        "oracle_hooks": oracle_hooks,
+        "verify_full_rescan": verify_full_rescan,
+        "check_fvs_dag": (fvs_dag_checked > 0),
+        "seed_start": seed_start,
+        "seeds": seeds,
+        "backends": list(backends),
+        "configs": list(configs),
+        "model_regressions_ok": model_ok,
+        "model_regressions": list(model_notes),
+        "raw_total": len(raw_records),
+        "raw_failed": raw_failed,
+        "unique_checks_count": len(unique_manifest),
+        "unique_fuzz_count": fuzz_unique,
+        "unique_regression_count": reg_unique,
+        "raw_regression_count": reg_raw,
+        "duplicates_collapsed_count": len(duplicates),
+        "fvs_dag_checked_count": fvs_dag_checked,
+        "failed": raw_failed,
+        "all_passed": all_passed,
+        "summary": summary,
+        "dedup_key_schema": ["kind", "case_or_seed_profile", "backend", "effective_collector_flags"],
+        "duplicates_collapsed": duplicates,
+        "unique_checks_manifest": unique_manifest,
+        "raw_checks": list(raw_records),
+    }
+    json_out.parent.mkdir(parents=True, exist_ok=True)
+    json_out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8", newline="\n")
+    print(f"[oracle] Wrote manifest: {json_out} ({summary})")
+    return payload
+
+
 def main() -> int:
     args = parse_args()
     if args.self_test:
         return run_self_test()
+
+    verify_full_rescan = bool(args.verify_full_rescan or os.environ.get("TALQOR_SSCC_VERIFY_FULL_RESCAN") == "1")
 
     if args.replay:
         raw = json.loads(Path(args.replay).read_text(encoding="utf-8"))
@@ -2928,6 +3258,7 @@ def main() -> int:
             enable_oracle_hooks=args.oracle_hooks,
             max_static_residual=args.max_static_residual,
             timeout_sec=args.timeout,
+            verify_full_rescan=verify_full_rescan,
         )
         if res is None:
             print(f"[replay] PASS {backend}:{cfg} trace={args.replay}")
@@ -2935,7 +3266,7 @@ def main() -> int:
         print(f"[replay] FAIL {backend}:{cfg}: {res}", file=sys.stderr)
         return 1
 
-    if args.regression_suite:
+    if args.regression_suite and not args.full_92_suite:
         ok, notes = run_exhaustive_model_regressions()
         for note in notes:
             print(f"[regression:model] {note}")
@@ -2945,57 +3276,75 @@ def main() -> int:
             print("[regression] MODEL_ONLY_OK")
             return 0
         talqor_bin, env, extra = _load_live_env(args)
-        from check_counters import parse_counters_output, summarize_counters
-        from run_awfy import run_checked
-
-        build_dir = Path(args.build_dir)
-        build_dir.mkdir(parents=True, exist_ok=True)
-        exe_suffix = ".exe" if platform.system() == "Windows" else ""
-        archived = [
-            ("4node_asym_split", ARCHIVED_FAILURES_DIR / "compress_scc_4node_asymmetric_split.tq"),
-            ("2node_selfloop", ARCHIVED_FAILURES_DIR / "compress_scc_2node_selfloop.tq"),
-        ]
         reg_backends = [b.strip() for b in args.backends.split(",") if b.strip()]
-        failed = 0
-        for label, tq_path in archived:
-            if not tq_path.exists():
-                print(f"[regression:live] SKIP missing archived file: {tq_path}")
-                continue
-            for be in reg_backends:
-                for cfg in ("sscc", "sscc_comp"):
-                    stem = build_dir / f"reg_{label}_{be}_{cfg}"
-                    exe = stem.with_suffix(exe_suffix)
-                    cmd = [str(talqor_bin), "build", str(tq_path), "-O2", f"--backend={be}", "--runtime-counters-json"]
-                    if be == "llvm":
-                        cmd.append("--llvm-opt=O2")
-                    cmd.extend(COLLECTOR_CONFIGS[cfg])
-                    cmd.extend(extra)
-                    cmd.extend(["-o", str(stem)])
-                    run_checked(cmd, cwd=build_dir, env=env, timeout_sec=180.0, label=f"Build {stem.name}")
-                    stdout, stderr, _ = run_checked([str(exe)], cwd=build_dir, env=env, timeout_sec=args.timeout, label=f"Run {stem.name}")
-                    cnt = summarize_counters(parse_counters_output("RESULT verified=true\n", stderr, stem.name))
-                    residual = int(cnt["static_residual"])
-                    purple = int(cnt["purple_enqueued"])
-                    status = "PASS" if (0 <= residual <= args.max_static_residual and purple == 0) else "FAIL"
-                    print(f"[regression:live] {label} [{be}:{cfg}] -> {status} (residual={residual}, purple={purple})")
-                    if status == "FAIL":
-                        failed += 1
+        reg_records, failed = _run_live_regressions(
+            talqor_bin=talqor_bin,
+            env=env,
+            build_dir=Path(args.build_dir),
+            reg_backends=reg_backends,
+            base_extra=extra,
+            passes=(("", ()),),
+            max_static_residual=args.max_static_residual,
+            timeout_sec=args.timeout,
+            verify_full_rescan=verify_full_rescan,
+        )
+        if args.json_out:
+            _write_oracle_json_manifest(
+                Path(args.json_out),
+                mode="regression_suite",
+                raw_records=reg_records,
+                model_notes=notes,
+                model_ok=ok,
+                talqor_bin=talqor_bin,
+                verify_full_rescan=verify_full_rescan,
+                oracle_hooks=False,
+                seed_start=args.seed_start,
+                seeds=0,
+                backends=reg_backends,
+                configs=("sscc", "sscc_comp"),
+            )
         return 1 if failed else 0
 
-    # Default live oracle fuzzing mode.
+    # Live oracle fuzzing mode (or combined `--full-92-suite`).
     talqor_bin, env, extra = _load_live_env(args)
-    backends = [b.strip() for b in args.backends.split(",") if b.strip()]
-    configs = [c.strip() for c in args.configs.split(",") if c.strip()]
+    if args.full_92_suite:
+        backends = ["llvm", "cranelift"]
+        configs = ["br_fixed", "br_adaptive", "sscc", "sscc_fvs"]
+        seeds = 10
+        seed_start = 5000
+        profile = "all"
+        enable_hooks = True
+        verify_full_rescan = True
+    else:
+        backends = [b.strip() for b in args.backends.split(",") if b.strip()]
+        configs = [c.strip() for c in args.configs.split(",") if c.strip()]
+        seeds = args.seeds
+        seed_start = args.seed_start
+        profile = args.profile
+        enable_hooks = bool(args.oracle_hooks)
+
     fail_dir = Path(args.fail_dir)
     build_dir = Path(args.build_dir)
     failures = 0
+    raw_records: List[Dict[str, Any]] = []
+    model_ok = True
+    model_notes: List[str] = []
 
-    for off in range(args.seeds):
-        seed = args.seed_start + off
-        prof = PROFILES[off % len(PROFILES)] if args.profile == "all" else args.profile
+    if args.full_92_suite:
+        model_ok, model_notes = run_exhaustive_model_regressions()
+        for note in model_notes:
+            print(f"[regression:model] {note}")
+        if not model_ok:
+            failures += 1
+
+    for off in range(seeds):
+        seed = seed_start + off
+        prof = PROFILES[off % len(PROFILES)] if profile == "all" else profile
         trace = generate_trace(seed, profile=prof, nodes=args.nodes, ops=args.ops)
         for be in backends:
             for cfg in configs:
+                raw_f, eff_f, note = canonical_effective_collector_flags(cfg, extra)
+
                 def runner(cand: Trace) -> Optional[OracleFailure]:
                     return _execute_live_trace(
                         cand,
@@ -3005,12 +3354,14 @@ def main() -> int:
                         msvc_llvm_env=env,
                         build_dir=build_dir,
                         extra_flags=extra,
-                        enable_oracle_hooks=args.oracle_hooks,
+                        enable_oracle_hooks=enable_hooks,
                         max_static_residual=args.max_static_residual,
                         timeout_sec=args.timeout,
+                        verify_full_rescan=verify_full_rescan,
                     )
 
                 fail = runner(trace)
+                check_fvs_dag = bool(enable_hooks and cfg in FVS_DAG_CONFIGS)
                 if fail is not None:
                     failures += 1
                     print(f"[FAIL] seed={seed} profile={prof} [{be}:{cfg}] {fail}", file=sys.stderr)
@@ -3024,8 +3375,76 @@ def main() -> int:
                         print(f"  -> shrunk {len(trace.ops)} -> {len(min_tr.ops)} ops ({evals} evals): {jp}, {tp}", file=sys.stderr)
                     else:
                         _save_failure_artifact(fail_dir, trace, fail, label=f"raw_{be}_{cfg}")
+                    raw_records.append(
+                        {
+                            "check_id": f"fuzz:{seed}:{prof}:{be}:{cfg}",
+                            "kind": "fuzz",
+                            "case_or_seed_profile": f"seed={seed},profile={prof}",
+                            "backend": be,
+                            "config_label": cfg,
+                            "raw_flags": list(raw_f),
+                            "effective_collector_flags": list(eff_f),
+                            "override_note": note,
+                            "check_fvs_dag": check_fvs_dag,
+                            "verify_full_rescan": verify_full_rescan,
+                            "status": "FAIL",
+                            "purple_enqueued": None,
+                            "static_residual": None,
+                            "failure": str(fail),
+                        }
+                    )
                 else:
                     print(f"[oracle] seed={seed} profile={prof:18s} [{be}:{cfg}] PASS")
+                    raw_records.append(
+                        {
+                            "check_id": f"fuzz:{seed}:{prof}:{be}:{cfg}",
+                            "kind": "fuzz",
+                            "case_or_seed_profile": f"seed={seed},profile={prof}",
+                            "backend": be,
+                            "config_label": cfg,
+                            "raw_flags": list(raw_f),
+                            "effective_collector_flags": list(eff_f),
+                            "override_note": note,
+                            "check_fvs_dag": check_fvs_dag,
+                            "verify_full_rescan": verify_full_rescan,
+                            "status": "PASS",
+                            "purple_enqueued": 0 if cfg.startswith("sscc") else None,
+                            "static_residual": None,
+                            "failure": None,
+                        }
+                    )
+
+    if args.full_92_suite:
+        # Pass 1: base sscc + sscc_comp (8 unique). Pass 2: + --sscc-compress-fvs (4 new unique + 4 sscc_comp overrides).
+        reg_records, reg_failed = _run_live_regressions(
+            talqor_bin=talqor_bin,
+            env=env,
+            build_dir=build_dir,
+            reg_backends=backends,
+            base_extra=extra,
+            passes=(("base", ()), ("fvs", ("--sscc-compress-fvs",))),
+            max_static_residual=args.max_static_residual,
+            timeout_sec=args.timeout,
+            verify_full_rescan=verify_full_rescan,
+        )
+        raw_records.extend(reg_records)
+        failures += reg_failed
+
+    if args.json_out:
+        _write_oracle_json_manifest(
+            Path(args.json_out),
+            mode=("full_92_suite" if args.full_92_suite else "fuzz"),
+            raw_records=raw_records,
+            model_notes=model_notes,
+            model_ok=model_ok,
+            talqor_bin=talqor_bin,
+            verify_full_rescan=verify_full_rescan,
+            oracle_hooks=enable_hooks,
+            seed_start=seed_start,
+            seeds=seeds,
+            backends=backends,
+            configs=configs,
+        )
 
     return 1 if failures else 0
 

@@ -1,0 +1,6 @@
+.lake/
+build/
+lake-manifest.json
+*.olean
+*.ilean
+*.trace

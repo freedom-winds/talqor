@@ -1,0 +1,6 @@
+name = "sscc"
+version = "0.1.0"
+defaultTargets = ["SSCC"]
+
+[[lean_lib]]
+name = "SSCC"

@@ -110,6 +110,10 @@ static RT_SSCC_COMPRESS_FVS: AtomicBool = AtomicBool::new(false);
 static RT_GC_ADJ_MODE: AtomicI64 = AtomicI64::new(GC_ADJ_CSR);
 #[cfg(not(test))]
 static RT_ORACLE_ENABLED: AtomicBool = AtomicBool::new(false);
+#[cfg(not(test))]
+static RT_SSCC_VERIFY_FULL_RESCAN: AtomicBool = AtomicBool::new(false);
+#[cfg(not(test))]
+static SSCC_VERIFY_FULL_RESCAN_RUNS: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
 std::thread_local! {
@@ -124,6 +128,8 @@ std::thread_local! {
     static TEST_RT_SSCC_COMPRESS_FVS: Cell<bool> = const { Cell::new(false) };
     static TEST_RT_GC_ADJ_MODE: Cell<i64> = const { Cell::new(GC_ADJ_CSR) };
     static TEST_RT_ORACLE_ENABLED: Cell<bool> = const { Cell::new(false) };
+    static TEST_RT_SSCC_VERIFY_FULL_RESCAN: Cell<bool> = const { Cell::new(false) };
+    static TEST_SSCC_VERIFY_FULL_RESCAN_RUNS: Cell<u64> = const { Cell::new(0) };
 }
 
 #[inline(always)]
@@ -287,6 +293,56 @@ pub fn runtime_get_sscc_ext_config() -> (bool, i64) {
     (runtime_sscc_compress_fvs(), runtime_gc_adj_mode())
 }
 
+#[inline(always)]
+pub fn runtime_sscc_verify_full_rescan() -> bool {
+    #[cfg(test)]
+    {
+        TEST_RT_SSCC_VERIFY_FULL_RESCAN.with(Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        RT_SSCC_VERIFY_FULL_RESCAN.load(Ordering::Relaxed)
+    }
+}
+
+pub fn runtime_set_sscc_verify_full_rescan(enabled: bool) {
+    #[cfg(not(test))]
+    RT_SSCC_VERIFY_FULL_RESCAN.store(enabled, Ordering::Relaxed);
+    #[cfg(test)]
+    TEST_RT_SSCC_VERIFY_FULL_RESCAN.with(|c| c.set(enabled));
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_rt_set_sscc_verify_full_rescan(enabled: i64) {
+    runtime_set_sscc_verify_full_rescan(enabled != 0);
+}
+
+#[inline(always)]
+fn note_sscc_verify_full_rescan_run() {
+    #[cfg(test)]
+    TEST_SSCC_VERIFY_FULL_RESCAN_RUNS.with(|c| c.set(c.get().saturating_add(1)));
+    #[cfg(not(test))]
+    SSCC_VERIFY_FULL_RESCAN_RUNS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn runtime_sscc_verify_full_rescan_runs() -> u64 {
+    #[cfg(test)]
+    {
+        TEST_SSCC_VERIFY_FULL_RESCAN_RUNS.with(Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        SSCC_VERIFY_FULL_RESCAN_RUNS.load(Ordering::Relaxed)
+    }
+}
+
+pub fn runtime_reset_sscc_verify_full_rescan_runs() {
+    #[cfg(test)]
+    TEST_SSCC_VERIFY_FULL_RESCAN_RUNS.with(|c| c.set(0));
+    #[cfg(not(test))]
+    SSCC_VERIFY_FULL_RESCAN_RUNS.store(0, Ordering::Relaxed);
+}
+
 /// Additive Milestone 4.0e SSCC / GC subgraph configuration setter (preserves 2-arg
 /// `talqor_rt_configure_sscc` ABI).
 #[no_mangle]
@@ -352,6 +408,18 @@ pub fn sscc_ext_apply_env_overrides() {
         }
     }
     talqor_rt_configure_sscc_ext(i64::from(fvs), adj);
+    if let Ok(val) = std::env::var("TALQOR_SSCC_VERIFY_FULL_RESCAN") {
+        match val.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" => runtime_set_sscc_verify_full_rescan(false),
+            "1" | "on" | "true" => runtime_set_sscc_verify_full_rescan(true),
+            other => {
+                eprintln!(
+                    "warning: ignoring unknown TALQOR_SSCC_VERIFY_FULL_RESCAN='{}' (expected 0|1|off|on|false|true)",
+                    other
+                );
+            }
+        }
+    }
 }
 
 /// Pure SSCC sub-mode configuration setter (NO environment variable reads).
@@ -1998,8 +2066,8 @@ pub extern "C" fn talqor_obj_alloc_meta(meta_ptr: i64) -> i64 {
         (*header).vtable_ptr = initial_header_vtable_ptr(meta as *const TalqorTypeMeta);
     }
     if (meta.flags & (META_MAY_CYCLE | META_HAS_DYNAMIC_TAGS)) != 0 {
-        inc_live_cycle_capable();
         oracle_note_node_alloc(TAG_OBJECT, raw as usize);
+        inc_live_cycle_capable();
     }
     raw as i64
 }
@@ -2028,8 +2096,8 @@ fn alloc_dynamic_tagged_object(class_id: i64, num_fields: i64, is_structure: boo
             std::slice::from_raw_parts_mut(tags_ptr, num_slots).fill(TAG_NONE);
         }
     }
-    inc_live_cycle_capable();
     oracle_note_node_alloc(TAG_OBJECT, raw as usize);
+    inc_live_cycle_capable();
     raw as i64
 }
 
@@ -2045,6 +2113,7 @@ pub extern "C" fn talqor_struct_new(class_id: i64, num_fields: i64) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn talqor_struct_box_meta(src_stack_ptr: i64, meta_ptr: i64) -> i64 {
+    let _defer = GcDeferGuard::enter();
     let clean_meta_ptr = header_meta_ptr(meta_ptr);
     if src_stack_ptr == 0 || clean_meta_ptr.is_null() {
         raise_runtime_error("null struct dereference");
@@ -2085,6 +2154,7 @@ pub extern "C" fn talqor_struct_box_meta(src_stack_ptr: i64, meta_ptr: i64) -> i
 
 #[no_mangle]
 pub extern "C" fn talqor_struct_unbox_meta(dst_stack_ptr: i64, box_ptr: i64, meta_ptr: i64) {
+    let _defer = GcDeferGuard::enter();
     let clean_meta_ptr = header_meta_ptr(meta_ptr);
     if dst_stack_ptr == 0 || box_ptr == 0 || clean_meta_ptr.is_null() {
         raise_runtime_error("null struct dereference");
@@ -2213,6 +2283,8 @@ pub extern "C" fn talqor_obj_get_tag(ptr: i64, idx: i64) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn talqor_obj_set(ptr: i64, idx: i64, val: i64) {
+    // Split-store payload write preceding `talqor_obj_set_tag` + mu_5: never flush GC mid-split.
+    let _defer = GcStoreDeferGuard::enter(false);
     if ptr == 0 {
         raise_runtime_error("null object dereference");
         return;
@@ -2249,6 +2321,7 @@ pub extern "C" fn talqor_obj_set(ptr: i64, idx: i64, val: i64) {
 
 #[no_mangle]
 pub extern "C" fn talqor_obj_set_f64(ptr: i64, idx: i64, val: f64) {
+    let _defer = GcStoreDeferGuard::enter(true);
     if ptr == 0 {
         raise_runtime_error("null object dereference");
         return;
@@ -2324,6 +2397,7 @@ pub extern "C" fn talqor_obj_clone(ptr: i64) -> i64 {
     if ptr == 0 {
         return 0;
     }
+    let _defer = GcDeferGuard::enter();
     unsafe {
         // R3/T2: Extract scalar metadata and drop `&TalqorObjectHeader` before retaining slots
         // (self-referential object slots call `talqor_arc_retain(TAG_OBJECT, ptr)`) or allocating.
@@ -2520,6 +2594,12 @@ pub extern "C" fn talqor_intrinsic_obj_store_ptr(
     let should_release_old = (store_flags & ARC_STORE_FLAG_SKIP_RELEASE_OLD) == 0;
     let is_non_heap_base = (store_flags & ARC_STORE_FLAG_NON_HEAP_BASE) != 0
         || byte_offset < (TALQOR_OBJ_HEADER_BYTES as i64);
+    let flush_on_exit = runtime_cycle_collector_mode() != CYCLE_COLLECTOR_SSCC
+        || base_ptr == 0
+        || new_ptr == 0
+        || is_non_heap_base
+        || !is_cycle_capable_elem_tag(tag);
+    let _defer = GcStoreDeferGuard::enter(flush_on_exit);
     if base_ptr == 0 {
         if !should_retain_new && new_ptr != 0 && is_arc_tag(tag) {
             talqor_arc_release(tag, new_ptr);
@@ -2543,7 +2623,7 @@ pub extern "C" fn talqor_intrinsic_obj_store_ptr(
             if should_release_old {
                 sscc_release_old_from_container(was_compressed, tag, old);
             } else if was_compressed && is_cycle_capable_elem_tag(tag) {
-                talqor_sscc_record_witness(tag, old);
+                talqor_sscc_record_witness_deferred(tag, old);
             }
         }
     }
@@ -2565,6 +2645,12 @@ pub extern "C" fn talqor_intrinsic_obj_store_any(
     let should_release_old = (store_flags & ARC_STORE_FLAG_SKIP_RELEASE_OLD) == 0;
     let is_non_heap_base = (store_flags & ARC_STORE_FLAG_NON_HEAP_BASE) != 0
         || byte_offset < (TALQOR_OBJ_HEADER_BYTES as i64);
+    let flush_on_exit = runtime_cycle_collector_mode() != CYCLE_COLLECTOR_SSCC
+        || base_ptr == 0
+        || new_val == 0
+        || is_non_heap_base
+        || !is_cycle_capable_elem_tag(new_tag);
+    let _defer = GcStoreDeferGuard::enter(flush_on_exit);
     if base_ptr == 0 {
         if !should_retain_new && new_val != 0 && is_arc_tag(new_tag) {
             talqor_arc_release(new_tag, new_val);
@@ -2593,7 +2679,7 @@ pub extern "C" fn talqor_intrinsic_obj_store_any(
             if should_release_old {
                 sscc_release_old_from_container(was_compressed, old_tag, old_val);
             } else if was_compressed && is_cycle_capable_elem_tag(old_tag) {
-                talqor_sscc_record_witness(old_tag, old_val);
+                talqor_sscc_record_witness_deferred(old_tag, old_val);
             }
         }
     }
@@ -2864,7 +2950,6 @@ fn alloc_talqor_list(
         flags |= LIST_FLAG_ACYCLIC;
     } else {
         flags |= LIST_FLAG_CYCLE_TRACKED;
-        inc_live_cycle_capable();
     }
 
     note_allocation(if use_inline {
@@ -2889,6 +2974,7 @@ fn alloc_talqor_list(
     register_live_list(ptr as i64);
     if !is_acyclic {
         oracle_note_node_alloc(TAG_LIST, ptr as usize);
+        inc_live_cycle_capable();
     }
     ptr
 }
@@ -2898,6 +2984,7 @@ pub(crate) fn alloc_talqor_list_from_i64_slice(
     values: &[i64],
     is_static_typed: bool,
 ) -> i64 {
+    let _defer = GcDeferGuard::enter();
     let n = values.len();
     let ptr = alloc_talqor_list(n, elem_tag, is_static_typed, false, false);
     unsafe {
@@ -3231,6 +3318,10 @@ pub extern "C" fn talqor_list_set(ptr: i64, idx: i64, tag: i64, data: i64) {
     if ptr == 0 {
         return;
     }
+    let flush_on_exit = runtime_cycle_collector_mode() != CYCLE_COLLECTOR_SSCC
+        || data == 0
+        || !is_cycle_capable_elem_tag(tag);
+    let _defer = GcStoreDeferGuard::enter(flush_on_exit);
     if !is_live_list_ptr(ptr) {
         raise_runtime_error("index assignment expects a list");
         return;
@@ -3289,6 +3380,7 @@ pub extern "C" fn talqor_list_slice(ptr: i64, start: i64, end: i64) -> i64 {
     if ptr == 0 {
         return talqor_list_new();
     }
+    let _defer = GcDeferGuard::enter();
     if !is_live_list_ptr(ptr) {
         raise_runtime_error("slice expects a list");
         return talqor_list_new();
@@ -3366,6 +3458,7 @@ pub extern "C" fn talqor_typed_list_with_capacity(elem_tag: i64, capacity: i64) 
 }
 
 fn alloc_list_fill_i64(elem_tag: i64, val: i64, count: i64, is_static_typed: bool) -> i64 {
+    let _defer = GcDeferGuard::enter();
     if count < 0 {
         raise_runtime_error("list repeat count cannot be negative");
         return if is_static_typed {
@@ -3459,6 +3552,11 @@ pub extern "C" fn talqor_typed_list_push_f64(ptr: i64, val: f64) {
 #[no_mangle]
 pub extern "C" fn talqor_typed_list_push_ptr(ptr: i64, tag: i64, val: i64, retain_new: i64) {
     let should_retain_new = (retain_new & ARC_STORE_FLAG_RETAIN_NEW) != 0;
+    let flush_on_exit = runtime_cycle_collector_mode() != CYCLE_COLLECTOR_SSCC
+        || ptr == 0
+        || val == 0
+        || !is_cycle_capable_elem_tag(tag);
+    let _defer = GcStoreDeferGuard::enter(flush_on_exit);
     if ptr == 0 {
         if !should_retain_new && val != 0 && is_arc_tag(tag) {
             talqor_arc_release(tag, val);
@@ -3492,6 +3590,7 @@ pub extern "C" fn talqor_list_clone_to_dynamic(ptr: i64) -> i64 {
     if ptr == 0 {
         return 0;
     }
+    let _defer = GcDeferGuard::enter();
     if !is_live_list_ptr(ptr) {
         raise_runtime_error("cannot convert non-list value to list");
         return talqor_list_new();
@@ -3530,6 +3629,7 @@ pub extern "C" fn talqor_list_clone_to_typed(ptr: i64, elem_spec: i64) -> i64 {
     if ptr == 0 {
         return 0;
     }
+    let _defer = GcDeferGuard::enter();
     if elem_spec < 0 {
         return talqor_list_clone_to_dynamic(ptr);
     }
@@ -3790,6 +3890,7 @@ pub extern "C" fn talqor_intrinsic_typed_list_store_i64(
     if list_ptr == 0 {
         return;
     }
+    let _defer = GcStoreDeferGuard::enter(true);
     let old_slot = {
         let list = unsafe { &mut *(list_ptr as *mut TalqorList) };
         let len = (list.len.max(0) as usize).min(list.cap.max(0) as usize) as i64;
@@ -3842,6 +3943,7 @@ pub extern "C" fn talqor_intrinsic_typed_list_store_f64(
     if list_ptr == 0 {
         return;
     }
+    let _defer = GcStoreDeferGuard::enter(true);
     let old_slot = {
         let list = unsafe { &mut *(list_ptr as *mut TalqorList) };
         let len = (list.len.max(0) as usize).min(list.cap.max(0) as usize) as i64;
@@ -3891,6 +3993,11 @@ pub extern "C" fn talqor_intrinsic_typed_list_store_ptr(
     counter_inc(&RUNTIME_INTRINSIC_CALLS);
     let should_retain_new = (store_flags & ARC_STORE_FLAG_RETAIN_NEW) != 0;
     let should_release_old = (store_flags & ARC_STORE_FLAG_SKIP_RELEASE_OLD) == 0;
+    let flush_on_exit = runtime_cycle_collector_mode() != CYCLE_COLLECTOR_SSCC
+        || list_ptr == 0
+        || new_ptr == 0
+        || !is_cycle_capable_elem_tag(elem_tag);
+    let mut defer = GcStoreDeferGuard::enter(flush_on_exit);
     if list_ptr == 0 {
         if !should_retain_new && new_ptr != 0 && is_arc_tag(elem_tag) {
             talqor_arc_release(elem_tag, new_ptr);
@@ -3913,6 +4020,7 @@ pub extern "C" fn talqor_intrinsic_typed_list_store_ptr(
         }
     };
     let Some(i) = target_idx else {
+        defer.allow_flush();
         if !should_retain_new && new_ptr != 0 && is_arc_tag(elem_tag) {
             talqor_arc_release(elem_tag, new_ptr);
         }
@@ -3951,7 +4059,7 @@ pub extern "C" fn talqor_intrinsic_typed_list_store_ptr(
                 sscc_release_old_from_container(was_compressed, old_tag, old_ptr);
             }
         } else if was_compressed && is_cycle_capable_elem_tag(old_tag) {
-            talqor_sscc_record_witness(old_tag, old_ptr);
+            talqor_sscc_record_witness_deferred(old_tag, old_ptr);
         }
     }
 }
@@ -3982,7 +4090,6 @@ impl Drop for TalqorTuple {
 pub extern "C" fn talqor_tuple_new(size: i64) -> i64 {
     let len = size.max(0) as usize;
     note_allocation(size_of::<TalqorTuple>() + len * size_of::<i64>() * 2);
-    inc_live_cycle_capable();
     let tup = Box::new(TalqorTuple {
         ref_count: 1,
         tags: vec![TAG_NONE; len],
@@ -3992,6 +4099,7 @@ pub extern "C" fn talqor_tuple_new(size: i64) -> i64 {
     });
     let raw = Box::into_raw(tup) as usize;
     oracle_note_node_alloc(TAG_TUPLE, raw);
+    inc_live_cycle_capable();
     raw as i64
 }
 
@@ -4000,6 +4108,10 @@ pub extern "C" fn talqor_tuple_set(ptr: i64, idx: i64, tag: i64, data: i64) {
     if ptr == 0 {
         return;
     }
+    let flush_on_exit = runtime_cycle_collector_mode() != CYCLE_COLLECTOR_SSCC
+        || data == 0
+        || !is_cycle_capable_elem_tag(tag);
+    let _defer = GcStoreDeferGuard::enter(flush_on_exit);
     let i = idx as usize;
     // T2: Check bounds and retain before taking `&mut TalqorTuple` (avoids self-store aliasing).
     let in_bounds = unsafe { i < (*(ptr as *const TalqorTuple)).data.len() };
@@ -4028,6 +4140,7 @@ pub extern "C" fn talqor_tuple_set_f64(ptr: i64, idx: i64, val: f64) {
     if ptr == 0 {
         return;
     }
+    let _defer = GcStoreDeferGuard::enter(true);
     let old_slot = {
         let tup = unsafe { &mut *(ptr as *mut TalqorTuple) };
         let i = idx as usize;
@@ -4130,7 +4243,6 @@ impl Drop for TalqorDict {
 #[no_mangle]
 pub extern "C" fn talqor_dict_new() -> i64 {
     note_allocation(size_of::<TalqorDict>());
-    inc_live_cycle_capable();
     let dict = Box::new(TalqorDict {
         ref_count: 1,
         keys: Vec::new(),
@@ -4141,6 +4253,7 @@ pub extern "C" fn talqor_dict_new() -> i64 {
     });
     let raw = Box::into_raw(dict) as usize;
     oracle_note_node_alloc(TAG_DICT, raw);
+    inc_live_cycle_capable();
     raw as i64
 }
 
@@ -4149,6 +4262,10 @@ pub extern "C" fn talqor_dict_set(ptr: i64, key_ptr: i64, tag: i64, data: i64) {
     if ptr == 0 {
         return;
     }
+    let flush_on_exit = runtime_cycle_collector_mode() != CYCLE_COLLECTOR_SSCC
+        || data == 0
+        || !is_cycle_capable_elem_tag(tag);
+    let _defer = GcStoreDeferGuard::enter(flush_on_exit);
     let key = if key_ptr == 0 {
         String::new()
     } else {
@@ -4374,7 +4491,6 @@ impl Drop for TalqorClosure {
 pub extern "C" fn talqor_closure_new(func_ptr: i64, num_captures: i64) -> i64 {
     let captures = num_captures.max(0) as usize;
     note_allocation(size_of::<TalqorClosure>() + captures * size_of::<i64>() * 2);
-    inc_live_cycle_capable();
     let c = Box::new(TalqorClosure {
         ref_count: 1,
         func_ptr,
@@ -4385,6 +4501,7 @@ pub extern "C" fn talqor_closure_new(func_ptr: i64, num_captures: i64) -> i64 {
     });
     let raw = Box::into_raw(c) as usize;
     oracle_note_node_alloc(TAG_CLOSURE, raw);
+    inc_live_cycle_capable();
     raw as i64
 }
 
@@ -4415,6 +4532,8 @@ pub extern "C" fn talqor_closure_get_env(ptr: i64, idx: i64) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn talqor_closure_set_env(ptr: i64, idx: i64, val: i64) {
+    // Split-store payload write preceding `talqor_closure_set_env_tag` + mu_5: never flush mid-split.
+    let _defer = GcStoreDeferGuard::enter(false);
     if ptr == 0 {
         return;
     }
@@ -4509,42 +4628,41 @@ pub extern "C" fn talqor_iter_yield_f64(val: f64) {
 
 #[no_mangle]
 pub extern "C" fn talqor_iter_end() -> i64 {
-    ITER_RESULT.with(|r| {
-        if let Some((tags, data)) = r.borrow_mut().take() {
-            let len = data.len().min(tags.len());
-            let list = alloc_talqor_list(len, LIST_ELEM_DYNAMIC, false, true, false);
-            unsafe {
-                if len > 0 {
-                    std::ptr::copy_nonoverlapping(data.as_ptr(), (*list).data_ptr, len);
-                    for i in 0..len {
-                        list_write_tag(&mut *list, i, tags[i]);
-                    }
-                    (*list).len = len as i64;
+    let taken = ITER_RESULT.with(|r| r.borrow_mut().take());
+    if let Some((tags, data)) = taken {
+        let _defer = GcDeferGuard::enter();
+        let len = data.len().min(tags.len());
+        let list = alloc_talqor_list(len, LIST_ELEM_DYNAMIC, false, true, false);
+        unsafe {
+            if len > 0 {
+                std::ptr::copy_nonoverlapping(data.as_ptr(), (*list).data_ptr, len);
+                for i in 0..len {
+                    list_write_tag(&mut *list, i, tags[i]);
                 }
+                (*list).len = len as i64;
             }
-            let list_ptr = list as i64;
-            note_allocation(size_of::<TalqorIterator>());
-            inc_live_cycle_capable();
-            let iter = Box::new(TalqorIterator {
-                ref_count: 1,
-                list_ptr,
-                index: 0,
-                gc_flags: 0,
-                gc_buf_slot: 0,
-            });
-            let raw = Box::into_raw(iter) as usize;
-            oracle_note_node_alloc(TAG_ITERATOR, raw);
-            raw as i64
-        } else {
-            0
         }
-    })
+        let list_ptr = list as i64;
+        note_allocation(size_of::<TalqorIterator>());
+        let iter = Box::new(TalqorIterator {
+            ref_count: 1,
+            list_ptr,
+            index: 0,
+            gc_flags: 0,
+            gc_buf_slot: 0,
+        });
+        let raw = Box::into_raw(iter) as usize;
+        oracle_note_node_alloc(TAG_ITERATOR, raw);
+        inc_live_cycle_capable();
+        raw as i64
+    } else {
+        0
+    }
 }
 
 #[no_mangle]
 pub extern "C" fn talqor_iter_from_list(list_ptr: i64) -> i64 {
     note_allocation(size_of::<TalqorIterator>());
-    inc_live_cycle_capable();
     let iter = Box::new(TalqorIterator {
         ref_count: 1,
         list_ptr,
@@ -4554,11 +4672,13 @@ pub extern "C" fn talqor_iter_from_list(list_ptr: i64) -> i64 {
     });
     let raw = Box::into_raw(iter) as usize;
     oracle_note_node_alloc(TAG_ITERATOR, raw);
+    inc_live_cycle_capable();
     raw as i64
 }
 
 #[no_mangle]
 pub extern "C" fn talqor_iter_from_range(start: i64, stop: i64, step: i64) -> i64 {
+    let _defer = GcDeferGuard::enter();
     let mut data = Vec::new();
     let mut i = start;
     if step > 0 {
@@ -4580,7 +4700,6 @@ pub extern "C" fn talqor_iter_from_range(start: i64, stop: i64, step: i64) -> i6
     }
     let list_ptr = alloc_talqor_list_from_i64_slice(TAG_INT, &data, false);
     note_allocation(size_of::<TalqorIterator>());
-    inc_live_cycle_capable();
     let iter = Box::new(TalqorIterator {
         ref_count: 1,
         list_ptr,
@@ -4590,6 +4709,7 @@ pub extern "C" fn talqor_iter_from_range(start: i64, stop: i64, step: i64) -> i6
     });
     let raw = Box::into_raw(iter) as usize;
     oracle_note_node_alloc(TAG_ITERATOR, raw);
+    inc_live_cycle_capable();
     raw as i64
 }
 
@@ -5148,6 +5268,7 @@ fn module_consts_store() -> &'static RwLock<HashMap<i64, (i64, i64)>> {
 
 #[no_mangle]
 pub extern "C" fn talqor_module_const_set(slot_key: i64, tag: i64, val: i64) {
+    let _defer = GcDeferGuard::enter();
     let stored_val = if tag == TAG_BOOL {
         i64::from(val != 0)
     } else {
@@ -5981,7 +6102,154 @@ thread_local! {
     static LIVE_CYCLE_CAPABLE_OBJECTS: Cell<usize> = const { Cell::new(0) };
     static ADAPTIVE_PURPLE_THRESHOLD: Cell<usize> = const { Cell::new(GC_PURPLE_THRESHOLD) };
     static ARC_RELEASE_DEPTH: Cell<u32> = const { Cell::new(0) };
+    // Phase 5A Axiom A1 deferred GC gate: forbids GC entry during any composite heap write
+    // (spanning mu_1..mu_5), container mutation, clone, or cascade release (`GC_DEFER_DEPTH > 0`
+    // or `ARC_RELEASE_DEPTH > 0`), latching `PENDING_GC_KIND` (`Major` dominates `Minor`) and
+    // flushing strictly at outermost safe points after `WF(sigma')` restoration.
+    static GC_DEFER_DEPTH: Cell<u32> = const { Cell::new(0) };
+    static PENDING_GC_KIND: Cell<PendingGcKind> = const { Cell::new(PendingGcKind::None) };
+    // Live outer `TAG_OBJECT` roots currently executing an embedded-`InlineStruct` mutating call;
+    // re-witnessed into `S_NEW` if a nested GC discards them before a later interior store.
+    static INLINE_MUT_PINNED_ROOTS: RefCell<Vec<i64>> = const { RefCell::new(Vec::new()) };
     static IN_GC: Cell<bool> = const { Cell::new(false) };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum PendingGcKind {
+    None = 0,
+    Minor = 1,
+    Major = 2,
+}
+
+#[inline(always)]
+fn record_pending_gc(kind: PendingGcKind) {
+    if kind == PendingGcKind::None {
+        return;
+    }
+    let _ = PENDING_GC_KIND.try_with(|p| {
+        let cur = p.get();
+        if (kind as u8) > (cur as u8) {
+            p.set(kind);
+        }
+    });
+}
+
+#[inline(always)]
+fn can_run_gc_now() -> bool {
+    GC_DEFER_DEPTH.try_with(Cell::get).unwrap_or(1) == 0
+        && ARC_RELEASE_DEPTH.try_with(Cell::get).unwrap_or(1) == 0
+        && !IN_GC.try_with(Cell::get).unwrap_or(true)
+}
+
+#[inline(always)]
+fn has_pending_gc() -> bool {
+    PENDING_GC_KIND
+        .try_with(Cell::get)
+        .unwrap_or(PendingGcKind::None)
+        != PendingGcKind::None
+}
+
+#[cold]
+#[inline(never)]
+fn flush_pending_gc_slow() -> i64 {
+    if !can_run_gc_now() {
+        return 0;
+    }
+    let pending = PENDING_GC_KIND
+        .try_with(|p| p.replace(PendingGcKind::None))
+        .unwrap_or(PendingGcKind::None);
+    if pending == PendingGcKind::None {
+        return 0;
+    }
+    if runtime_cycle_collector_mode() == CYCLE_COLLECTOR_SSCC {
+        run_sscc_collect(pending == PendingGcKind::Major)
+    } else {
+        talqor_gc_collect()
+    }
+}
+
+#[inline(always)]
+fn flush_pending_gc() -> i64 {
+    if has_pending_gc() {
+        flush_pending_gc_slow()
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn request_auto_gc(kind: PendingGcKind) {
+    if kind == PendingGcKind::None || IN_GC.try_with(Cell::get).unwrap_or(true) {
+        return;
+    }
+    record_pending_gc(kind);
+    let _ = flush_pending_gc();
+}
+
+/// RAII Axiom A1 safe-point deferral guard for self-contained composite runtime macro-steps
+/// (object/list clones, struct boxing/unboxing, multi-slot updates, iterator/task construction).
+/// Strictly forbids GC entry while active and flushes `PENDING_GC_KIND` on outermost exit.
+struct GcDeferGuard;
+
+impl GcDeferGuard {
+    #[inline(always)]
+    fn enter() -> Self {
+        let _ = GC_DEFER_DEPTH.try_with(|d| d.set(d.get().saturating_add(1)));
+        Self
+    }
+}
+
+impl Drop for GcDeferGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        let remaining = GC_DEFER_DEPTH
+            .try_with(|d| {
+                let next = d.get().saturating_sub(1);
+                d.set(next);
+                next
+            })
+            .unwrap_or(1);
+        if remaining == 0 {
+            let _ = flush_pending_gc();
+        }
+    }
+}
+
+/// RAII Axiom A1 deferral guard for runtime heap-store helpers whose mu_5 witness barrier
+/// (`talqor_sscc_record_witness`) executes in compiled codegen *after* the helper returns.
+/// When `flush_on_drop == false`, exits without flushing so GC cannot fire between mu_4 and mu_5.
+struct GcStoreDeferGuard {
+    flush_on_drop: bool,
+}
+
+impl GcStoreDeferGuard {
+    #[inline(always)]
+    fn enter(flush_on_drop: bool) -> Self {
+        let _ = GC_DEFER_DEPTH.try_with(|d| d.set(d.get().saturating_add(1)));
+        Self { flush_on_drop }
+    }
+
+    #[inline(always)]
+    fn allow_flush(&mut self) {
+        self.flush_on_drop = true;
+    }
+}
+
+impl Drop for GcStoreDeferGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        let remaining = GC_DEFER_DEPTH
+            .try_with(|d| {
+                let next = d.get().saturating_sub(1);
+                d.set(next);
+                next
+            })
+            .unwrap_or(1);
+        if remaining == 0 && self.flush_on_drop {
+            let _ = flush_pending_gc();
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -6047,6 +6315,7 @@ pub fn oracle_configure_log_from_env() {
 
 pub fn oracle_reset_and_disable() {
     oracle_set_enabled(false);
+    runtime_set_sscc_verify_full_rescan(false);
     let _ = ORACLE_LOG_SINK.try_with(|s| *s.borrow_mut() = OracleLogSink::Disabled);
     let _ = ORACLE_LIVE_NODES.try_with(|m| m.borrow_mut().clear());
     let _ = ORACLE_NEXT_EPOCH.try_with(|c| c.set(0));
@@ -6295,12 +6564,10 @@ fn inc_live_cycle_capable() {
         let needs_major = SSCC_STATE
             .try_with(|s| s.borrow_mut().note_cycle_alloc_needs_major(live))
             .unwrap_or(false);
-        if needs_major
-            && ARC_RELEASE_DEPTH.try_with(Cell::get).unwrap_or(1) == 0
-            && !IN_GC.try_with(Cell::get).unwrap_or(true)
-        {
-            let _ = run_sscc_collect(true);
+        if needs_major && !IN_GC.try_with(Cell::get).unwrap_or(true) {
+            record_pending_gc(PendingGcKind::Major);
         }
+        let _ = flush_pending_gc();
     }
 }
 
@@ -6348,19 +6615,28 @@ unsafe fn record_witness_no_gc(tag: i64, ptr: i64) {
 }
 
 #[inline]
-unsafe fn record_witness_inner(tag: i64, ptr: i64, site_id: Option<u32>) {
-    if ptr == 0 || !is_cycle_capable_elem_tag(tag) {
-        return;
-    }
+unsafe fn record_witness_inner(tag: i64, ptr: i64, site_id: Option<u32>, allow_flush: bool) {
     if runtime_cycle_collector_mode() != CYCLE_COLLECTOR_SSCC {
         return;
     }
+    if ptr == 0 || !is_cycle_capable_elem_tag(tag) {
+        if allow_flush {
+            let _ = flush_pending_gc();
+        }
+        return;
+    }
     if tag == TAG_LIST && !is_live_list_ptr(ptr) {
+        if allow_flush {
+            let _ = flush_pending_gc();
+        }
         return;
     }
     counter_inc(&SSCC_DYN_BARRIERS_EXECUTED);
     counter_inc(&WITNESS_CHECKS);
     if is_node_gc_buffered(tag, ptr) || !is_cycle_capable_node(tag, ptr) {
+        if allow_flush {
+            let _ = flush_pending_gc();
+        }
         return;
     }
     set_node_gc_buffered(tag, ptr, true);
@@ -6382,11 +6658,11 @@ unsafe fn record_witness_inner(tag: i64, ptr: i64, site_id: Option<u32>) {
             }
         }
     }
-    if needs_minor
-        && ARC_RELEASE_DEPTH.try_with(Cell::get).unwrap_or(1) == 0
-        && !IN_GC.try_with(Cell::get).unwrap_or(true)
-    {
-        let _ = run_sscc_collect(false);
+    if needs_minor && !IN_GC.try_with(Cell::get).unwrap_or(true) {
+        record_pending_gc(PendingGcKind::Minor);
+    }
+    if allow_flush {
+        let _ = flush_pending_gc();
     }
 }
 
@@ -6400,11 +6676,11 @@ pub extern "C" fn talqor_sscc_register_witness_sites(ptr: i64, count: i64) {
     });
 }
 
-/// SSCC store-barrier witness hook (`S_NEW` insertion + amortized minor trigger).
+/// SSCC store-barrier witness hook (`S_NEW` insertion + amortized safe-point flush after mu_5).
 #[no_mangle]
 pub extern "C" fn talqor_sscc_record_witness(tag: i64, ptr: i64) {
     unsafe {
-        record_witness_inner(tag, ptr, None);
+        record_witness_inner(tag, ptr, None, true);
     }
 }
 
@@ -6417,12 +6693,23 @@ pub extern "C" fn talqor_sscc_record_witness_site(tag: i64, ptr: i64, site_id: i
         None
     };
     unsafe {
-        record_witness_inner(tag, ptr, sid);
+        record_witness_inner(tag, ptr, sid, true);
+    }
+}
+
+/// Deferred SSCC witness insertion for mid-store mu_4 compressed-SCC old-value guards
+/// (`SKIP_RELEASE_OLD` / `release_and_guard_compressed`): records into `S_NEW` and latches
+/// `PendingGcKind::Minor` if needed, NEVER triggering GC before codegen executes mu_5.
+#[no_mangle]
+pub extern "C" fn talqor_sscc_record_witness_deferred(tag: i64, ptr: i64) {
+    unsafe {
+        record_witness_inner(tag, ptr, None, false);
     }
 }
 
 /// Survival-ordered Guardrail C old-value release + witness guard under `--sscc-compress-scc`.
 /// Reads `rc_before` before `talqor_arc_release` so a freed `1 -> 0` target is never dereferenced.
+/// Defers any triggered GC until after mu_5 (`talqor_sscc_record_witness` on the receiver).
 #[no_mangle]
 pub extern "C" fn talqor_sscc_release_and_guard_compressed(
     _rx_tag: i64,
@@ -6430,6 +6717,7 @@ pub extern "C" fn talqor_sscc_release_and_guard_compressed(
     old_tag: i64,
     old_val: i64,
 ) {
+    let _defer = GcStoreDeferGuard::enter(false);
     if old_val == 0 || !is_arc_tag(old_tag) {
         return;
     }
@@ -6440,7 +6728,7 @@ pub extern "C" fn talqor_sscc_release_and_guard_compressed(
     let rc_before = unsafe { current_strong_ref_count(old_tag, old_val as usize) };
     talqor_arc_release(old_tag, old_val);
     if rc_before > 1 {
-        talqor_sscc_record_witness(old_tag, old_val);
+        talqor_sscc_record_witness_deferred(old_tag, old_val);
     }
 }
 
@@ -6455,21 +6743,25 @@ unsafe fn sscc_release_old_from_container(was_compressed: bool, old_tag: i64, ol
 }
 
 /// Pre-call guard for mutating methods on an embedded `InlineStruct` inside a heap `class`
-/// under `--sscc-compress-scc` (`#120` item 4, `#126` A3, `#134` L2).
+/// (`#120` item 4, `#126` A3, `#134` L2, Phase 5A Axiom A1).
+/// Always pre-witnesses and pins `root` into `S_NEW` (zero GC triggered) across Base SSCC,
+/// DFS-FVS, and `--sscc-compress-scc` so any cycle-closing interior store maintains (I5) DFVS
+/// even if a GC executes inside the callee before returning to the caller.
 #[no_mangle]
 pub extern "C" fn talqor_sscc_enter_inline_mut(root: i64, slot_offset: i64, num_slots: i64) {
     if runtime_cycle_collector_mode() != CYCLE_COLLECTOR_SSCC {
         return;
     }
     let _ = SSCC_STATE.try_with(|s| s.borrow_mut().enter_inline_mut());
+    let _ = INLINE_MUT_PINNED_ROOTS.try_with(|v| v.borrow_mut().push(root));
     if root == 0 {
         return;
     }
     unsafe {
+        record_witness_no_gc(TAG_OBJECT, root);
         if !is_node_in_compressed_scc(TAG_OBJECT, root) {
             return;
         }
-        record_witness_no_gc(TAG_OBJECT, root);
         let header = &*(root as *const TalqorObjectHeader);
         let meta_ptr = header_meta_ptr(header.vtable_ptr);
         if meta_ptr.is_null() {
@@ -6523,12 +6815,15 @@ pub extern "C" fn talqor_sscc_enter_inline_mut(root: i64, slot_offset: i64, num_
     }
 }
 
-/// Post-call companion to `talqor_sscc_enter_inline_mut` (re-enables `--sscc-compress-scc`).
+/// Post-call companion to `talqor_sscc_enter_inline_mut` (unpins root & re-enables `--sscc-compress-scc`).
 #[no_mangle]
 pub extern "C" fn talqor_sscc_exit_inline_mut() {
     if runtime_cycle_collector_mode() != CYCLE_COLLECTOR_SSCC {
         return;
     }
+    let _ = INLINE_MUT_PINNED_ROOTS.try_with(|v| {
+        let _ = v.borrow_mut().pop();
+    });
     let _ = SSCC_STATE.try_with(|s| s.borrow_mut().exit_inline_mut());
 }
 
@@ -6646,6 +6941,7 @@ pub extern "C" fn talqor_obj_store_weak(
     target_ptr: i64,
     check_null: i64,
 ) {
+    let _defer = GcDeferGuard::enter();
     if obj_ptr == 0 {
         if check_null != 0 {
             talqor_null_obj_error();
@@ -6920,11 +7216,8 @@ fn insert_purple_root_and_maybe_collect(key: (i64, usize)) {
         counter_inc(&PURPLE_ENQUEUED);
         counter_inc(&WITNESS_INSERTIONS);
     }
-    if new_len >= effective_gc_purple_threshold()
-        && ARC_RELEASE_DEPTH.try_with(Cell::get).unwrap_or(1) == 0
-        && !IN_GC.try_with(Cell::get).unwrap_or(true)
-    {
-        let _ = talqor_gc_collect();
+    if new_len >= effective_gc_purple_threshold() {
+        request_auto_gc(PendingGcKind::Major);
     }
 }
 
@@ -7435,11 +7728,81 @@ fn rescue_black_csr(csr: &mut GcSubgraphCsr, profiling: bool) -> (usize, u64, Ve
     (live_count, rescue_edges, rescue_queue)
 }
 
+/// Independent non-mutating full-rescan postcondition verifier for Major GC
+/// (`TALQOR_SSCC_VERIFY_FULL_RESCAN`). Seeds from ALL surviving witnesses `S_new ∪ S_old`,
+/// executes independent Phases 1 + 2 (trial-RC & rescue) without mutating any witness buffer
+/// or header bit, and asserts `reclaimed_extra == 0` (zero unreachable white cyclic nodes remain).
+fn verify_sscc_major_full_rescan() {
+    let (all_witnesses, s_new_len, s_old_len) = SSCC_STATE
+        .try_with(|s| {
+            let st = s.borrow();
+            let sn = st.s_new.as_slice();
+            let so = st.s_old.as_slice();
+            let mut combined = Vec::with_capacity(sn.len() + so.len());
+            combined.extend_from_slice(sn);
+            combined.extend_from_slice(so);
+            (combined, sn.len(), so.len())
+        })
+        .unwrap_or_default();
+    let res = verify_full_rescan_independent(
+        &all_witnesses,
+        |(tag, ptr)| unsafe { current_strong_ref_count(tag, ptr) },
+        |(tag, ptr)| unsafe { is_cycle_capable_node(tag, ptr as i64) },
+        |(tag, ptr), visit| unsafe {
+            for_each_strong_cycle_edge(tag, ptr, |wt, wp| visit((wt, wp)));
+        },
+    );
+    note_sscc_verify_full_rescan_run();
+    assert!(
+        res.dangling_witnesses.is_empty(),
+        "TALQOR_SSCC_VERIFY_FULL_RESCAN failed: {} dangling witness(es) with rc <= 0 after Major GC (sample={:?}, s_new={}, s_old={})",
+        res.dangling_witnesses.len(),
+        &res.dangling_witnesses[..res.dangling_witnesses.len().min(8)],
+        s_new_len,
+        s_old_len,
+    );
+    assert!(
+        res.underflow_nodes.is_empty(),
+        "TALQOR_SSCC_VERIFY_FULL_RESCAN failed: {} node(s) had trial_rc < 0 after Major GC (sample={:?}, s_new={}, s_old={})",
+        res.underflow_nodes.len(),
+        &res.underflow_nodes[..res.underflow_nodes.len().min(8)],
+        s_new_len,
+        s_old_len,
+    );
+    let reclaimed_extra = res.white_nodes.len();
+    assert_eq!(
+        reclaimed_extra,
+        0,
+        "TALQOR_SSCC_VERIFY_FULL_RESCAN failed: {} unreachable white cyclic node(s) remained after Major GC (visited={}, live={}, s_new={}, s_old={}, sample={:?})",
+        reclaimed_extra,
+        res.nodes_visited,
+        res.live_count,
+        s_new_len,
+        s_old_len,
+        &res.white_nodes[..res.white_nodes.len().min(8)],
+    );
+}
+
 fn run_sscc_collect(is_major: bool) -> i64 {
     let already_in_gc = IN_GC.try_with(Cell::get).unwrap_or(true);
     if already_in_gc {
         return 0;
     }
+    if GC_DEFER_DEPTH.try_with(Cell::get).unwrap_or(1) > 0
+        || ARC_RELEASE_DEPTH.try_with(Cell::get).unwrap_or(1) > 0
+    {
+        record_pending_gc(if is_major {
+            PendingGcKind::Major
+        } else {
+            PendingGcKind::Minor
+        });
+        return 0;
+    }
+    let _ = PENDING_GC_KIND.try_with(|p| {
+        if is_major || p.get() == PendingGcKind::Minor {
+            p.set(PendingGcKind::None);
+        }
+    });
     let has_work = SSCC_STATE
         .try_with(|s| {
             let st = s.borrow();
@@ -7451,6 +7814,9 @@ fn run_sscc_collect(is_major: bool) -> i64 {
         })
         .unwrap_or(false);
     if !has_work {
+        if is_major && runtime_sscc_verify_full_rescan() {
+            verify_sscc_major_full_rescan();
+        }
         return 0;
     }
 
@@ -7495,6 +7861,21 @@ fn run_sscc_collect(is_major: bool) -> i64 {
         run_sscc_collect_legacy_rounds(is_major, profiling)
     };
 
+    // Re-pin any active embedded-InlineStruct mutation host roots in `S_NEW` so subsequent
+    // interior writes inside the callee continue to uphold (I5) DFVS without triggering GC.
+    let _ = INLINE_MUT_PINNED_ROOTS.try_with(|roots| {
+        let guard = roots.borrow();
+        if !guard.is_empty() {
+            for &root_ptr in guard.iter() {
+                if root_ptr != 0 {
+                    unsafe {
+                        record_witness_no_gc(TAG_OBJECT, root_ptr);
+                    }
+                }
+            }
+        }
+    });
+
     if total_collected > 0 {
         counter_add(&GC_CYCLES_RECLAIMED, total_collected as u64);
     }
@@ -7502,6 +7883,9 @@ fn run_sscc_collect(is_major: bool) -> i64 {
         let elapsed_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         counter_add(&GC_TIME_NS, elapsed_ns);
         counter_max(&GC_MAX_PAUSE_NS, elapsed_ns);
+    }
+    if is_major && runtime_sscc_verify_full_rescan() {
+        verify_sscc_major_full_rescan();
     }
     if oracle_enabled() {
         let step_id = ORACLE_LAST_STEP_ID.try_with(Cell::get).unwrap_or(0);
@@ -8293,8 +8677,18 @@ pub extern "C" fn talqor_gc_collect() -> i64 {
         return run_sscc_collect(true);
     }
     let already_in_gc = IN_GC.try_with(Cell::get).unwrap_or(true);
+    if already_in_gc {
+        return 0;
+    }
+    if GC_DEFER_DEPTH.try_with(Cell::get).unwrap_or(1) > 0
+        || ARC_RELEASE_DEPTH.try_with(Cell::get).unwrap_or(1) > 0
+    {
+        record_pending_gc(PendingGcKind::Major);
+        return 0;
+    }
+    let _ = PENDING_GC_KIND.try_with(|p| p.set(PendingGcKind::None));
     let initial_count = PURPLE_COUNT.try_with(Cell::get).unwrap_or(0);
-    if already_in_gc || initial_count == 0 {
+    if initial_count == 0 {
         return 0;
     }
 
@@ -8722,6 +9116,10 @@ fn run_under_release_depth_guard(f: impl FnOnce()) {
     }
     if depth_on_entry == 0 && !IN_GC.try_with(Cell::get).unwrap_or(true) {
         if runtime_cycle_collector_mode() == CYCLE_COLLECTOR_SSCC {
+            // Axiom A1: `drain_released_worklist` may execute inside mu_4 of a heap store
+            // BEFORE mu_5 (`talqor_sscc_record_witness`) restores (I5) DFVS. Strictly forbid
+            // direct GC invocation here; latch `PENDING_GC_KIND` (`Major` dominates `Minor`)
+            // so the next safe point strictly after mu_5 flushes once `WF(sigma')` holds.
             let live = LIVE_CYCLE_CAPABLE_OBJECTS.try_with(Cell::get).unwrap_or(0);
             let (needs_major, needs_minor) = SSCC_STATE
                 .try_with(|s| {
@@ -8730,12 +9128,12 @@ fn run_under_release_depth_guard(f: impl FnOnce()) {
                 })
                 .unwrap_or((false, false));
             if needs_major {
-                let _ = run_sscc_collect(true);
+                record_pending_gc(PendingGcKind::Major);
             } else if needs_minor {
-                let _ = run_sscc_collect(false);
+                record_pending_gc(PendingGcKind::Minor);
             }
         } else if PURPLE_COUNT.try_with(Cell::get).unwrap_or(0) >= effective_gc_purple_threshold() {
-            let _ = talqor_gc_collect();
+            request_auto_gc(PendingGcKind::Major);
         }
     }
 }
@@ -8785,7 +9183,7 @@ unsafe fn release_edge_or_enqueue(
                 note_cascade_surviving_dec(TAG_OBJECT, ptr);
                 if is_sscc {
                     if parent_was_compressed {
-                        talqor_sscc_record_witness(TAG_OBJECT, ptr);
+                        talqor_sscc_record_witness_deferred(TAG_OBJECT, ptr);
                     }
                 } else if (vtable_ptr & HDR_VTABLE_FAST_DEC_MASK) == 0 {
                     buffer_object_purple_or_mark_acyclic(ptr);
@@ -8815,7 +9213,7 @@ unsafe fn release_edge_or_enqueue(
                 note_cascade_surviving_dec(TAG_LIST, ptr);
                 if is_sscc {
                     if parent_was_compressed {
-                        talqor_sscc_record_witness(TAG_LIST, ptr);
+                        talqor_sscc_record_witness_deferred(TAG_LIST, ptr);
                     }
                 } else if !skip_purple {
                     buffer_list_purple(ptr);
@@ -8843,7 +9241,7 @@ unsafe fn release_edge_or_enqueue(
                 note_cascade_surviving_dec(TAG_TUPLE, ptr);
                 if is_sscc {
                     if parent_was_compressed {
-                        talqor_sscc_record_witness(TAG_TUPLE, ptr);
+                        talqor_sscc_record_witness_deferred(TAG_TUPLE, ptr);
                     }
                 } else if !already_buffered {
                     maybe_buffer_purple_candidate(TAG_TUPLE, ptr);
@@ -8871,7 +9269,7 @@ unsafe fn release_edge_or_enqueue(
                 note_cascade_surviving_dec(TAG_DICT, ptr);
                 if is_sscc {
                     if parent_was_compressed {
-                        talqor_sscc_record_witness(TAG_DICT, ptr);
+                        talqor_sscc_record_witness_deferred(TAG_DICT, ptr);
                     }
                 } else if !already_buffered {
                     maybe_buffer_purple_candidate(TAG_DICT, ptr);
@@ -8902,7 +9300,7 @@ unsafe fn release_edge_or_enqueue(
                 note_cascade_surviving_dec(TAG_CLOSURE, ptr);
                 if is_sscc {
                     if parent_was_compressed {
-                        talqor_sscc_record_witness(TAG_CLOSURE, ptr);
+                        talqor_sscc_record_witness_deferred(TAG_CLOSURE, ptr);
                     }
                 } else if !skip_purple {
                     maybe_buffer_purple_candidate(TAG_CLOSURE, ptr);
@@ -8933,7 +9331,7 @@ unsafe fn release_edge_or_enqueue(
                 note_cascade_surviving_dec(TAG_ITERATOR, ptr);
                 if is_sscc {
                     if parent_was_compressed {
-                        talqor_sscc_record_witness(TAG_ITERATOR, ptr);
+                        talqor_sscc_record_witness_deferred(TAG_ITERATOR, ptr);
                     }
                 } else if !skip_purple {
                     maybe_buffer_purple_candidate(TAG_ITERATOR, ptr);
@@ -8961,7 +9359,7 @@ unsafe fn release_edge_or_enqueue(
                 note_cascade_surviving_dec(TAG_TASK, ptr);
                 if is_sscc {
                     if parent_was_compressed {
-                        talqor_sscc_record_witness(TAG_TASK, ptr);
+                        talqor_sscc_record_witness_deferred(TAG_TASK, ptr);
                     }
                 } else if !already_buffered {
                     maybe_buffer_purple_candidate(TAG_TASK, ptr);
@@ -9990,6 +10388,7 @@ pub extern "C" fn talqor_io_file_exists(path_ptr: i64) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn talqor_json_loads_object(src_ptr: i64) -> i64 {
+    let _defer = GcDeferGuard::enter();
     let source = clone_string(src_ptr);
     match serde_json::from_str::<serde_json::Value>(&source) {
         Ok(serde_json::Value::Object(map)) => {
@@ -10010,6 +10409,7 @@ pub extern "C" fn talqor_json_loads_object(src_ptr: i64) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn talqor_json_loads_array(src_ptr: i64) -> i64 {
+    let _defer = GcDeferGuard::enter();
     let source = clone_string(src_ptr);
     match serde_json::from_str::<serde_json::Value>(&source) {
         Ok(serde_json::Value::Array(items)) => {
@@ -10725,7 +11125,6 @@ fn talqor_task_object(
     timer_deadline_ms: i64,
     io_state: i64,
 ) -> TalqorTask {
-    inc_live_cycle_capable();
     TalqorTask {
         ref_count: 1,
         kind,
@@ -10752,6 +11151,14 @@ fn talqor_task_object(
     }
 }
 
+#[inline]
+fn finalize_task_alloc(task: TalqorTask) -> i64 {
+    let raw = Box::into_raw(Box::new(task)) as usize;
+    oracle_note_node_alloc(TAG_TASK, raw);
+    inc_live_cycle_capable();
+    raw as i64
+}
+
 fn now_ms() -> i64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
@@ -10767,7 +11174,7 @@ pub extern "C" fn talqor_task_new(resume_fn: i64, num_i64_slots: i64, num_f64_sl
     let i64_slots = num_i64_slots.max(0) as usize;
     let f64_slots = num_f64_slots.max(0) as usize;
     note_task_allocation(task_allocation_bytes(i64_slots, f64_slots));
-    let task = Box::new(talqor_task_object(
+    finalize_task_alloc(talqor_task_object(
         TASK_KIND_USER,
         TASK_PENDING,
         TAG_NONE,
@@ -10777,10 +11184,7 @@ pub extern "C" fn talqor_task_new(resume_fn: i64, num_i64_slots: i64, num_f64_sl
         f64_slots,
         0,
         0,
-    ));
-    let raw = Box::into_raw(task) as usize;
-    oracle_note_node_alloc(TAG_TASK, raw);
-    raw as i64
+    ))
 }
 
 /// Allocate a task with tagged, owning pointer spill slots. Kept separate
@@ -10812,9 +11216,7 @@ pub extern "C" fn talqor_task_new_with_ptrs(
     );
     task.local_ptr_tags = vec![TAG_NONE; ptr_slots];
     task.local_ptr_values = vec![0; ptr_slots];
-    let raw = Box::into_raw(Box::new(task)) as usize;
-    oracle_note_node_alloc(TAG_TASK, raw);
-    raw as i64
+    finalize_task_alloc(task)
 }
 
 /// Construct a timer task that becomes READY after `ms` milliseconds.
@@ -10822,7 +11224,7 @@ pub extern "C" fn talqor_task_new_with_ptrs(
 pub extern "C" fn talqor_timer_new(ms: i64) -> i64 {
     if ms <= 0 {
         note_task_allocation(task_allocation_bytes(0, 0));
-        let task = Box::new(talqor_task_object(
+        return finalize_task_alloc(talqor_task_object(
             TASK_KIND_READY,
             TASK_READY,
             TAG_NONE,
@@ -10833,14 +11235,11 @@ pub extern "C" fn talqor_timer_new(ms: i64) -> i64 {
             0,
             0,
         ));
-        let raw = Box::into_raw(task) as usize;
-        oracle_note_node_alloc(TAG_TASK, raw);
-        return raw as i64;
     }
 
     let deadline = now_ms().saturating_add(ms.max(0));
     note_task_allocation(task_allocation_bytes(0, 0));
-    let task = Box::new(talqor_task_object(
+    finalize_task_alloc(talqor_task_object(
         TASK_KIND_TIMER,
         TASK_PENDING,
         TAG_NONE,
@@ -10850,10 +11249,7 @@ pub extern "C" fn talqor_timer_new(ms: i64) -> i64 {
         0,
         deadline,
         0,
-    ));
-    let raw = Box::into_raw(task) as usize;
-    oracle_note_node_alloc(TAG_TASK, raw);
-    raw as i64
+    ))
 }
 
 /// Construct an async stdin-line task. The blocking host read runs on a
@@ -10892,7 +11288,7 @@ pub extern "C" fn talqor_io_read_line_async() -> i64 {
         task_allocation_bytes(0, 0)
             + size_of::<std::sync::Arc<std::sync::Mutex<TalqorIoReadLineState>>>(),
     );
-    let task = Box::new(talqor_task_object(
+    finalize_task_alloc(talqor_task_object(
         TASK_KIND_IO_READ_LINE,
         TASK_PENDING,
         TAG_NONE,
@@ -10902,10 +11298,7 @@ pub extern "C" fn talqor_io_read_line_async() -> i64 {
         0,
         0,
         Box::into_raw(Box::new(shared)) as i64,
-    ));
-    let raw = Box::into_raw(task) as usize;
-    oracle_note_node_alloc(TAG_TASK, raw);
-    raw as i64
+    ))
 }
 
 // ---- state-machine helpers called from compiler-generated code ----
@@ -10970,6 +11363,10 @@ pub extern "C" fn talqor_task_set_local_ptr(task_ptr: i64, slot: i64, tag: i64, 
     if task_ptr == 0 || slot < 0 {
         return;
     }
+    let flush_on_exit = runtime_cycle_collector_mode() != CYCLE_COLLECTOR_SSCC
+        || value == 0
+        || !is_cycle_capable_elem_tag(tag);
+    let _defer = GcStoreDeferGuard::enter(flush_on_exit);
     let index = slot as usize;
     // T2: Check bounds and retain before taking `&mut TalqorTask` (avoids self-store aliasing).
     let in_bounds = unsafe { index < (*(task_ptr as *const TalqorTask)).local_ptr_values.len() };
@@ -11014,6 +11411,8 @@ pub extern "C" fn talqor_task_set_awaiting(task_ptr: i64, child: i64) {
     if task_ptr == 0 {
         return;
     }
+    let flush_on_exit = runtime_cycle_collector_mode() != CYCLE_COLLECTOR_SSCC || child == 0;
+    let _defer = GcStoreDeferGuard::enter(flush_on_exit);
     let (was_compressed, prev) = {
         let task = unsafe { &mut *(task_ptr as *mut TalqorTask) };
         let was_compressed = (task.gc_flags & GC_FLAG_IN_COMPRESSED_SCC) != 0;
@@ -11046,6 +11445,7 @@ pub extern "C" fn talqor_task_propagate_error(task_ptr: i64) {
     if task_ptr == 0 {
         return;
     }
+    let _defer = GcDeferGuard::enter();
     // T1: Read `child_ptr` and child error payload before taking `&mut TalqorTask`
     // so self-awaiting tasks (`child_ptr == task_ptr`) never create overlapping `&mut`/`&`.
     let child_ptr = unsafe { (*(task_ptr as *const TalqorTask)).awaiting };
@@ -11104,6 +11504,7 @@ pub extern "C" fn talqor_task_await_result(task_ptr: i64, out_i64: i64) -> i64 {
         talqor_task_note_await_pending();
         TASK_PENDING
     } else if child_status == TASK_READY {
+        let _defer = GcDeferGuard::enter();
         counter_inc(&READY_AWAIT_FAST_PATH_HITS);
         talqor_task_note_await_ready();
         // T1: Read `prev` and child result before taking `&mut TalqorTask` (safe if `prev == task_ptr`).
@@ -11131,6 +11532,7 @@ pub extern "C" fn talqor_task_await_result(task_ptr: i64, out_i64: i64) -> i64 {
         }
         TASK_READY
     } else {
+        let _defer = GcDeferGuard::enter();
         talqor_task_note_await_error();
         // T1: Read `prev` and child error before taking `&mut TalqorTask` (safe if `prev == task_ptr`).
         let prev = unsafe { (*(task_ptr as *const TalqorTask)).awaiting };
@@ -11176,6 +11578,10 @@ pub extern "C" fn talqor_task_set_result_i64(task_ptr: i64, tag: i64, value: i64
     if task_ptr == 0 {
         return;
     }
+    let flush_on_exit = runtime_cycle_collector_mode() != CYCLE_COLLECTOR_SSCC
+        || value == 0
+        || !is_cycle_capable_elem_tag(tag);
+    let _defer = GcStoreDeferGuard::enter(flush_on_exit);
     // T2: Retain before taking `&mut TalqorTask` (avoids aliasing when `value == task_ptr`).
     talqor_arc_retain(tag, value);
     let (was_compressed, old_tag, old_val) = {
@@ -11200,6 +11606,7 @@ pub extern "C" fn talqor_task_set_result_f64(task_ptr: i64, value: f64) {
     if task_ptr == 0 {
         return;
     }
+    let _defer = GcStoreDeferGuard::enter(true);
     let (was_compressed, old_tag, old_val) = {
         let task = unsafe { &mut *(task_ptr as *mut TalqorTask) };
         let was_compressed = (task.gc_flags & GC_FLAG_IN_COMPRESSED_SCC) != 0;
@@ -11255,6 +11662,7 @@ pub extern "C" fn talqor_task_cancel(task_ptr: i64) -> i64 {
     if task_ptr == 0 {
         return TASK_ERROR;
     }
+    let _defer = GcDeferGuard::enter();
     // R3: Mark `TASK_ERROR` and detach all owned slots before dropping `&mut TalqorTask`
     // so recursive cancellation on task cycles terminates immediately and never aliases.
     let (was_compressed, child, local_tags, local_vals, res_tag, res_val, err_tag, err_val) = {
@@ -15883,6 +16291,624 @@ if last != 249999 {
         assert_eq!(snap.purple_enqueued, 0, "{snap:?}");
         assert!(snap.allocation_count >= 250_000, "{snap:?}");
         assert_eq!(snap.allocation_count, snap.arc_deallocations, "{snap:?}");
+    }
+
+    struct TestVerifyFullRescanGuard {
+        prev: bool,
+    }
+
+    impl TestVerifyFullRescanGuard {
+        fn enable() -> Self {
+            let prev = runtime_sscc_verify_full_rescan();
+            runtime_set_sscc_verify_full_rescan(true);
+            runtime_reset_sscc_verify_full_rescan_runs();
+            Self { prev }
+        }
+    }
+
+    impl Drop for TestVerifyFullRescanGuard {
+        fn drop(&mut self) {
+            runtime_set_sscc_verify_full_rescan(self.prev);
+        }
+    }
+
+    fn alloc_object_chain(meta_ptr: i64, len: usize) -> i64 {
+        let mut head: i64 = 0;
+        for _ in 0..len {
+            let n = talqor_obj_alloc_meta(meta_ptr);
+            if head != 0 {
+                talqor_intrinsic_obj_store_ptr(n, 24, TAG_OBJECT, head, 0, 1);
+            }
+            head = n;
+        }
+        head
+    }
+
+    #[test]
+    fn phase5a_a1_defer_gate_precedence_and_nesting() {
+        let _lock = runtime_counter_test_lock();
+        let node_meta: [i64; 5] = [801, 1, META_MAY_CYCLE, 0, TAG_OBJECT];
+        let node_meta_ptr = node_meta.as_ptr() as i64;
+
+        for compress_fvs in [0i64, 1i64] {
+            let _cfg = TestRuntimeConfigGuard::set(
+                CYCLE_COLLECTOR_SSCC,
+                ALLOCATOR_SLAB,
+                COMPACT_LIST_ON,
+            );
+            let _verify = TestVerifyFullRescanGuard::enable();
+            runtime_counters_reset();
+            runtime_counters_set_enabled(true);
+            talqor_rt_configure_sscc(0, 0);
+            talqor_rt_configure_sscc_ext(compress_fvs, GC_ADJ_CSR);
+
+            // Live 2-cycle promoted to S_OLD, then unrooted (unreachable old garbage).
+            let x = talqor_obj_alloc_meta(node_meta_ptr);
+            let y = talqor_obj_alloc_meta(node_meta_ptr);
+            talqor_intrinsic_obj_store_ptr(x, 24, TAG_OBJECT, y, ARC_STORE_FLAG_RETAIN_NEW, 1);
+            talqor_sscc_record_witness(TAG_OBJECT, x);
+            talqor_intrinsic_obj_store_ptr(y, 24, TAG_OBJECT, x, ARC_STORE_FLAG_RETAIN_NEW, 1);
+            talqor_sscc_record_witness(TAG_OBJECT, y);
+            assert_eq!(talqor_gc_collect(), 0);
+            talqor_arc_release(TAG_OBJECT, x);
+            talqor_arc_release(TAG_OBJECT, y);
+
+            // Unreachable self-cycle in S_NEW.
+            let u = talqor_obj_alloc_meta(node_meta_ptr);
+            talqor_intrinsic_obj_store_ptr(u, 24, TAG_OBJECT, u, 0, 1);
+            talqor_sscc_record_witness(TAG_OBJECT, u);
+
+            let majors_before = SSCC_MAJOR_COLLECTS.load(Ordering::Relaxed);
+            let minors_before = SSCC_MINOR_COLLECTS.load(Ordering::Relaxed);
+            let runs_before = runtime_sscc_verify_full_rescan_runs();
+
+            {
+                let _outer = GcDeferGuard::enter();
+                assert_eq!(GC_DEFER_DEPTH.with(Cell::get), 1);
+                assert!(!can_run_gc_now());
+
+                request_auto_gc(PendingGcKind::Minor);
+                assert_eq!(PENDING_GC_KIND.with(Cell::get), PendingGcKind::Minor);
+                assert_eq!(SSCC_MINOR_COLLECTS.load(Ordering::Relaxed), minors_before);
+
+                {
+                    let _inner = GcDeferGuard::enter();
+                    assert_eq!(GC_DEFER_DEPTH.with(Cell::get), 2);
+                    // Explicit Major GC while deferred must return 0 and upgrade pending Minor -> Major.
+                    assert_eq!(talqor_gc_collect(), 0);
+                    assert_eq!(PENDING_GC_KIND.with(Cell::get), PendingGcKind::Major);
+                    // Subsequent Minor request must NEVER downgrade Major.
+                    request_auto_gc(PendingGcKind::Minor);
+                    assert_eq!(PENDING_GC_KIND.with(Cell::get), PendingGcKind::Major);
+                    assert_eq!(SSCC_MAJOR_COLLECTS.load(Ordering::Relaxed), majors_before);
+                    assert_eq!(SSCC_MINOR_COLLECTS.load(Ordering::Relaxed), minors_before);
+                }
+
+                // Inner exit must NOT flush while outer guard is still active.
+                assert_eq!(GC_DEFER_DEPTH.with(Cell::get), 1);
+                assert_eq!(PENDING_GC_KIND.with(Cell::get), PendingGcKind::Major);
+                assert_eq!(SSCC_MAJOR_COLLECTS.load(Ordering::Relaxed), majors_before);
+            }
+
+            // Outermost exit flushes Major GC once and verifies full rescan.
+            assert_eq!(GC_DEFER_DEPTH.with(Cell::get), 0);
+            assert_eq!(PENDING_GC_KIND.with(Cell::get), PendingGcKind::None);
+            assert_eq!(SSCC_MAJOR_COLLECTS.load(Ordering::Relaxed), majors_before + 1);
+            assert_eq!(SSCC_MINOR_COLLECTS.load(Ordering::Relaxed), minors_before);
+            assert_eq!(runtime_sscc_verify_full_rescan_runs(), runs_before + 1);
+            assert_eq!(LIVE_CYCLE_CAPABLE_OBJECTS.with(Cell::get), 0);
+
+            let snap = runtime_counters_snapshot();
+            runtime_counters_set_enabled(false);
+            assert_eq!(snap.gc_cycles_reclaimed, 3, "compress_fvs={compress_fvs}: {snap:?}");
+            assert_eq!(snap.purple_enqueued, 0, "{snap:?}");
+            assert_eq!(snap.allocation_count, snap.arc_deallocations, "{snap:?}");
+        }
+    }
+
+    #[test]
+    fn phase5a_a1_forced_threshold_mid_store_shrinking_l_and_composites() {
+        let _lock = runtime_counter_test_lock();
+        let node_meta: [i64; 5] = [802, 1, META_MAY_CYCLE, 0, TAG_OBJECT];
+        let node_meta_ptr = node_meta.as_ptr() as i64;
+        let struct_meta: [i64; 5] = [803, 1, META_IS_STRUCTURE | META_MAY_CYCLE, 0, TAG_OBJECT];
+        let struct_meta_ptr = struct_meta.as_ptr() as i64;
+
+        for compress_fvs in [0i64, 1i64] {
+            let _cfg = TestRuntimeConfigGuard::set(
+                CYCLE_COLLECTOR_SSCC,
+                ALLOCATOR_SLAB,
+                COMPACT_LIST_ON,
+            );
+            let _verify = TestVerifyFullRescanGuard::enable();
+            runtime_counters_reset();
+            runtime_counters_set_enabled(true);
+            talqor_rt_configure_sscc(0, 0);
+            talqor_rt_configure_sscc_ext(compress_fvs, GC_ADJ_CSR);
+
+            // (a) Cycle-closing StoreMove (`u.s = move(u)`) hitting exact Minor threshold 4095 -> 4096.
+            let mut dummies = Vec::with_capacity(SSCC_MIN_THRESHOLD - 1);
+            for _ in 0..(SSCC_MIN_THRESHOLD - 1) {
+                let d = talqor_obj_alloc_meta(node_meta_ptr);
+                talqor_sscc_record_witness(TAG_OBJECT, d);
+                dummies.push(d);
+            }
+            assert_eq!(SSCC_MINOR_COLLECTS.load(Ordering::Relaxed), 0);
+            let u_minor = talqor_obj_alloc_meta(node_meta_ptr);
+            talqor_intrinsic_obj_store_ptr(u_minor, 24, TAG_OBJECT, u_minor, 0, 1);
+            assert_eq!(SSCC_MINOR_COLLECTS.load(Ordering::Relaxed), 0);
+            talqor_sscc_record_witness(TAG_OBJECT, u_minor);
+            assert_eq!(SSCC_MINOR_COLLECTS.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                LIVE_CYCLE_CAPABLE_OBJECTS.with(Cell::get),
+                SSCC_MIN_THRESHOLD - 1,
+                "u_minor self-cycle must be reclaimed by Minor GC triggered after mu_5 (compress_fvs={compress_fvs})"
+            );
+            for d in dummies {
+                talqor_arc_release(TAG_OBJECT, d);
+            }
+            assert_eq!(LIVE_CYCLE_CAPABLE_OBJECTS.with(Cell::get), 0);
+
+            // (b) & (c) Overwriting old 4,500-node chain via StoreMove (`u.s = move(u)`) shrinks `L`
+            //     mid-mu_4 so `needs_major` flips false -> true BEFORE mu_5 records `u`.
+            let anchor = talqor_obj_alloc_meta(node_meta_ptr);
+            talqor_intrinsic_obj_store_ptr(anchor, 24, TAG_OBJECT, anchor, ARC_STORE_FLAG_RETAIN_NEW, 1);
+            talqor_sscc_record_witness(TAG_OBJECT, anchor);
+            assert_eq!(talqor_gc_collect(), 0); // anchor promoted to S_OLD
+
+            let mut pad = Vec::with_capacity(6500);
+            for _ in 0..6500 {
+                pad.push(talqor_obj_alloc_meta(node_meta_ptr));
+            }
+            let old_chain = alloc_object_chain(node_meta_ptr, 4500);
+            let u = talqor_obj_alloc_meta(node_meta_ptr);
+            // Move old_chain into u.slot[0] (does NOT witness u; u stays unbuffered).
+            talqor_intrinsic_obj_store_ptr(u, 24, TAG_OBJECT, old_chain, 0, 1);
+            assert_eq!(LIVE_CYCLE_CAPABLE_OBJECTS.with(Cell::get), 1 + 6500 + 4500 + 1);
+            // T_major(1, 11002) = 5501 > 4500 >= T_major(1, 6502) = 4096.
+            SSCC_STATE.with(|s| s.borrow_mut().cycle_allocs_since_major = 4500);
+            assert!(!SSCC_STATE.with(|s| s.borrow().needs_major(11002)));
+            assert!(SSCC_STATE.with(|s| s.borrow().needs_major(6502)));
+
+            let majors_before = SSCC_MAJOR_COLLECTS.load(Ordering::Relaxed);
+            let runs_before = runtime_sscc_verify_full_rescan_runs();
+            // StoreMove `u.s = move(u)`: mu_4 frees 4,500-node `old_chain`, shrinking L to 6,502!
+            talqor_intrinsic_obj_store_ptr(u, 24, TAG_OBJECT, u, 0, 1);
+            assert_eq!(
+                SSCC_MAJOR_COLLECTS.load(Ordering::Relaxed),
+                majors_before,
+                "Axiom A1 violation: Major GC fired before mu_5! (compress_fvs={compress_fvs})"
+            );
+            assert_eq!(PENDING_GC_KIND.with(Cell::get), PendingGcKind::Major);
+            assert_eq!(GC_DEFER_DEPTH.with(Cell::get), 0);
+            assert_eq!(ARC_RELEASE_DEPTH.with(Cell::get), 0);
+            unsafe {
+                assert_eq!((*(u as *const TalqorObjectHeader)).ref_count, 1);
+            }
+            // mu_5: witness `u`, then flush pending Major GC strictly after WF(sigma') holds!
+            talqor_sscc_record_witness(TAG_OBJECT, u);
+            assert_eq!(PENDING_GC_KIND.with(Cell::get), PendingGcKind::None);
+            assert_eq!(SSCC_MAJOR_COLLECTS.load(Ordering::Relaxed), majors_before + 1);
+            assert_eq!(runtime_sscc_verify_full_rescan_runs(), runs_before + 1);
+            assert_eq!(
+                LIVE_CYCLE_CAPABLE_OBJECTS.with(Cell::get),
+                6501,
+                "u self-cycle must be reclaimed after mu_5 flush (compress_fvs={compress_fvs})"
+            );
+
+            // (b2) Same shrinking-L trap crossing `needs_minor` mid-mu_4 before mu_5.
+            let old_chain2 = alloc_object_chain(node_meta_ptr, 4500);
+            let u2 = talqor_obj_alloc_meta(node_meta_ptr);
+            talqor_intrinsic_obj_store_ptr(u2, 24, TAG_OBJECT, old_chain2, 0, 1);
+            for &p in &pad[..4500] {
+                talqor_sscc_record_witness(TAG_OBJECT, p);
+            }
+            SSCC_STATE.with(|s| s.borrow_mut().cycle_allocs_since_major = 0);
+            let minors_before = SSCC_MINOR_COLLECTS.load(Ordering::Relaxed);
+            talqor_intrinsic_obj_store_ptr(u2, 24, TAG_OBJECT, u2, 0, 1);
+            assert_eq!(
+                SSCC_MINOR_COLLECTS.load(Ordering::Relaxed),
+                minors_before,
+                "Axiom A1 violation: Minor GC fired before mu_5! (compress_fvs={compress_fvs})"
+            );
+            assert_eq!(PENDING_GC_KIND.with(Cell::get), PendingGcKind::Minor);
+            talqor_sscc_record_witness(TAG_OBJECT, u2);
+            assert_eq!(PENDING_GC_KIND.with(Cell::get), PendingGcKind::None);
+            assert_eq!(SSCC_MINOR_COLLECTS.load(Ordering::Relaxed), minors_before + 1);
+            assert_eq!(LIVE_CYCLE_CAPABLE_OBJECTS.with(Cell::get), 6501);
+
+            for p in pad {
+                talqor_arc_release(TAG_OBJECT, p);
+            }
+
+            // (c2) Composite allocation/clone helpers crossing exact Major threshold mid-macro-step:
+            //      `talqor_obj_clone`, `talqor_list_clone_to_dynamic`, `talqor_list_clone_to_typed`,
+            //      `talqor_list_slice`, `talqor_struct_box_meta`, `talqor_iter_end`.
+            let src_obj = talqor_obj_alloc_meta(node_meta_ptr);
+            let child_obj = talqor_obj_alloc_meta(node_meta_ptr);
+            talqor_intrinsic_obj_store_ptr(src_obj, 24, TAG_OBJECT, child_obj, ARC_STORE_FLAG_RETAIN_NEW, 1);
+            let dyn_list = talqor_list_new();
+            talqor_list_push(dyn_list, TAG_OBJECT, child_obj);
+            let nested_inner = talqor_list_new();
+            talqor_list_push(nested_inner, TAG_OBJECT, child_obj);
+            let nested_outer = talqor_list_new();
+            talqor_list_push(nested_outer, TAG_LIST, nested_inner);
+            talqor_arc_release(TAG_LIST, nested_inner);
+
+            let set_major_minus_one = || {
+                let live = LIVE_CYCLE_CAPABLE_OBJECTS.with(Cell::get);
+                let s_old = SSCC_STATE.with(|s| s.borrow().s_old.len());
+                let thresh = sscc_major_threshold(s_old, live + 1);
+                SSCC_STATE.with(|s| s.borrow_mut().cycle_allocs_since_major = thresh - 1);
+            };
+
+            let spawn_old_garbage = || {
+                let g = talqor_obj_alloc_meta(node_meta_ptr);
+                talqor_intrinsic_obj_store_ptr(g, 24, TAG_OBJECT, g, ARC_STORE_FLAG_RETAIN_NEW, 1);
+                talqor_sscc_record_witness(TAG_OBJECT, g);
+                assert_eq!(talqor_gc_collect(), 0);
+                talqor_arc_release(TAG_OBJECT, g);
+            };
+
+            // 1. talqor_obj_clone at T_major - 1
+            spawn_old_garbage();
+            set_major_minus_one();
+            let mb = SSCC_MAJOR_COLLECTS.load(Ordering::Relaxed);
+            let cloned_obj = talqor_obj_clone(src_obj);
+            assert_eq!(SSCC_MAJOR_COLLECTS.load(Ordering::Relaxed), mb + 1);
+            assert_eq!(GC_DEFER_DEPTH.with(Cell::get), 0);
+            talqor_arc_release(TAG_OBJECT, cloned_obj);
+
+            // 2. talqor_list_clone_to_typed at T_major - 1
+            spawn_old_garbage();
+            set_major_minus_one();
+            let mb = SSCC_MAJOR_COLLECTS.load(Ordering::Relaxed);
+            let cloned_typed = talqor_list_clone_to_typed(
+                dyn_list,
+                pack_typed_list_elem_spec(TAG_OBJECT, false, 802),
+            );
+            assert_eq!(SSCC_MAJOR_COLLECTS.load(Ordering::Relaxed), mb + 1);
+            talqor_arc_release(TAG_LIST, cloned_typed);
+
+            // 3. talqor_list_clone_to_dynamic (nested list!) at T_major - 1
+            spawn_old_garbage();
+            set_major_minus_one();
+            let mb = SSCC_MAJOR_COLLECTS.load(Ordering::Relaxed);
+            let cloned_dyn = talqor_list_clone_to_dynamic(nested_outer);
+            assert_eq!(SSCC_MAJOR_COLLECTS.load(Ordering::Relaxed), mb + 1);
+            talqor_arc_release(TAG_LIST, cloned_dyn);
+
+            // 4. talqor_list_slice at T_major - 1
+            spawn_old_garbage();
+            set_major_minus_one();
+            let mb = SSCC_MAJOR_COLLECTS.load(Ordering::Relaxed);
+            let sliced = talqor_list_slice(dyn_list, 0, 1);
+            assert_eq!(SSCC_MAJOR_COLLECTS.load(Ordering::Relaxed), mb + 1);
+            talqor_arc_release(TAG_LIST, sliced);
+
+            // 5. talqor_struct_box_meta at T_major - 1
+            spawn_old_garbage();
+            set_major_minus_one();
+            let mb = SSCC_MAJOR_COLLECTS.load(Ordering::Relaxed);
+            let stack_struct: [i64; 1] = [child_obj];
+            let boxed = talqor_struct_box_meta(stack_struct.as_ptr() as i64, struct_meta_ptr);
+            assert_eq!(SSCC_MAJOR_COLLECTS.load(Ordering::Relaxed), mb + 1);
+            talqor_arc_release(TAG_OBJECT, boxed);
+
+            // 6. talqor_iter_end at T_major - 1
+            spawn_old_garbage();
+            set_major_minus_one();
+            let mb = SSCC_MAJOR_COLLECTS.load(Ordering::Relaxed);
+            talqor_iter_begin();
+            talqor_arc_retain(TAG_OBJECT, child_obj);
+            talqor_iter_yield(TAG_OBJECT, child_obj);
+            let it = talqor_iter_end();
+            assert_eq!(SSCC_MAJOR_COLLECTS.load(Ordering::Relaxed), mb + 1);
+            talqor_arc_release(TAG_ITERATOR, it);
+
+            talqor_arc_release(TAG_LIST, nested_outer);
+            talqor_arc_release(TAG_LIST, dyn_list);
+            talqor_arc_release(TAG_OBJECT, src_obj);
+            talqor_arc_release(TAG_OBJECT, child_obj);
+            talqor_arc_release(TAG_OBJECT, anchor);
+            assert_eq!(talqor_gc_collect(), 1); // reclaims anchor
+            assert_eq!(LIVE_CYCLE_CAPABLE_OBJECTS.with(Cell::get), 0);
+
+            let snap = runtime_counters_snapshot();
+            runtime_counters_set_enabled(false);
+            assert_eq!(snap.purple_enqueued, 0, "{snap:?}");
+            assert_eq!(
+                snap.allocation_count, snap.arc_deallocations,
+                "compress_fvs={compress_fvs}: {snap:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn phase5a_a1_weak_containers_inline_mut_and_task_at_threshold() {
+        let _lock = runtime_counter_test_lock();
+        let node_meta: [i64; 5] = [804, 1, META_MAY_CYCLE, 0, TAG_OBJECT];
+        let node_meta_ptr = node_meta.as_ptr() as i64;
+        let weak_holder_meta: [i64; 5] = [805, 1, 0, 0, SLOT_TAG_WEAK];
+        let weak_holder_meta_ptr = weak_holder_meta.as_ptr() as i64;
+
+        for compress_fvs in [0i64, 1i64] {
+            let _cfg = TestRuntimeConfigGuard::set(
+                CYCLE_COLLECTOR_SSCC,
+                ALLOCATOR_SLAB,
+                COMPACT_LIST_ON,
+            );
+            let _verify = TestVerifyFullRescanGuard::enable();
+            runtime_counters_reset();
+            runtime_counters_set_enabled(true);
+            talqor_rt_configure_sscc(0, 0);
+            talqor_rt_configure_sscc_ext(compress_fvs, GC_ADJ_CSR);
+
+            // (d) WeakDowngrade / WeakUpgrade / talqor_obj_store_weak around automatic Major threshold.
+            let x = talqor_obj_alloc_meta(node_meta_ptr);
+            let y = talqor_obj_alloc_meta(node_meta_ptr);
+            talqor_intrinsic_obj_store_ptr(x, 24, TAG_OBJECT, y, ARC_STORE_FLAG_RETAIN_NEW, 1);
+            talqor_sscc_record_witness(TAG_OBJECT, x);
+            talqor_intrinsic_obj_store_ptr(y, 24, TAG_OBJECT, x, ARC_STORE_FLAG_RETAIN_NEW, 1);
+            talqor_sscc_record_witness(TAG_OBJECT, y);
+            assert_eq!(talqor_gc_collect(), 0); // promoted to S_OLD
+
+            let holder = talqor_obj_alloc_meta(weak_holder_meta_ptr);
+            talqor_obj_store_weak(holder, 24, x, 1);
+            let w_x = talqor_weak_downgrade(x);
+            talqor_arc_release(TAG_OBJECT, x);
+            talqor_arc_release(TAG_OBJECT, y);
+
+            // Upgrade right before crossing Major threshold -> rescues {x, y} across automatic Major GC!
+            let rescued = talqor_weak_load(w_x);
+            assert_eq!(rescued, x);
+            let live = LIVE_CYCLE_CAPABLE_OBJECTS.with(Cell::get);
+            let s_old = SSCC_STATE.with(|s| s.borrow().s_old.len());
+            SSCC_STATE.with(|s| {
+                s.borrow_mut().cycle_allocs_since_major = sscc_major_threshold(s_old, live + 1) - 1;
+            });
+            let mb = SSCC_MAJOR_COLLECTS.load(Ordering::Relaxed);
+            let trigger1 = talqor_obj_alloc_meta(node_meta_ptr);
+            assert_eq!(SSCC_MAJOR_COLLECTS.load(Ordering::Relaxed), mb + 1);
+            talqor_arc_release(TAG_OBJECT, trigger1);
+            let check_alive = talqor_obj_load_weak(holder, 24, 1);
+            assert_eq!(check_alive, x);
+            talqor_arc_release(TAG_OBJECT, check_alive);
+
+            // Drop rescued strong ref, cross Major threshold -> {x, y} reclaimed and weak CB invalidated!
+            talqor_arc_release(TAG_OBJECT, rescued);
+            let live2 = LIVE_CYCLE_CAPABLE_OBJECTS.with(Cell::get);
+            let s_old2 = SSCC_STATE.with(|s| s.borrow().s_old.len());
+            SSCC_STATE.with(|s| {
+                s.borrow_mut().cycle_allocs_since_major = sscc_major_threshold(s_old2, live2 + 1) - 1;
+            });
+            let mb2 = SSCC_MAJOR_COLLECTS.load(Ordering::Relaxed);
+            let trigger2 = talqor_obj_alloc_meta(node_meta_ptr);
+            assert_eq!(SSCC_MAJOR_COLLECTS.load(Ordering::Relaxed), mb2 + 1);
+            talqor_arc_release(TAG_OBJECT, trigger2);
+            assert_eq!(talqor_weak_load(w_x), 0);
+            assert_eq!(talqor_obj_load_weak(holder, 24, 1), 0);
+            talqor_obj_store_weak(holder, 24, 0, 1);
+            talqor_arc_release(TAG_WEAK, w_x);
+            talqor_arc_release(TAG_OBJECT, holder);
+
+            // (e) List, TypedList (StoreMove), and Dict cycle-closing writes at shrinking-L Major threshold.
+            let anchor = talqor_obj_alloc_meta(node_meta_ptr);
+            talqor_intrinsic_obj_store_ptr(anchor, 24, TAG_OBJECT, anchor, ARC_STORE_FLAG_RETAIN_NEW, 1);
+            talqor_sscc_record_witness(TAG_OBJECT, anchor);
+            assert_eq!(talqor_gc_collect(), 0); // anchor in S_OLD
+
+            let mut pad = Vec::with_capacity(6500);
+            for _ in 0..6500 {
+                pad.push(talqor_obj_alloc_meta(node_meta_ptr));
+            }
+
+            // (e1) Dynamic List (`talqor_list_set`)
+            {
+                let old_chain = alloc_object_chain(node_meta_ptr, 4500);
+                let lst = talqor_list_new();
+                talqor_list_push(lst, TAG_OBJECT, old_chain);
+                talqor_arc_release(TAG_OBJECT, old_chain);
+                SSCC_STATE.with(|s| s.borrow_mut().cycle_allocs_since_major = 4500);
+                let mb = SSCC_MAJOR_COLLECTS.load(Ordering::Relaxed);
+                talqor_list_set(lst, 0, TAG_LIST, lst);
+                assert_eq!(SSCC_MAJOR_COLLECTS.load(Ordering::Relaxed), mb);
+                assert_eq!(PENDING_GC_KIND.with(Cell::get), PendingGcKind::Major);
+                talqor_sscc_record_witness(TAG_LIST, lst);
+                assert_eq!(PENDING_GC_KIND.with(Cell::get), PendingGcKind::None);
+                assert_eq!(SSCC_MAJOR_COLLECTS.load(Ordering::Relaxed), mb + 1);
+                assert!(SSCC_STATE.with(|s| s.borrow().s_old.contains((TAG_LIST, lst as usize))));
+                talqor_arc_release(TAG_LIST, lst);
+                assert_eq!(talqor_gc_collect(), 1);
+            }
+
+            // (e2) TypedList (`talqor_intrinsic_typed_list_store_ptr` with StoreMove `tlist[0] = move(tlist)`)
+            {
+                SSCC_STATE.with(|s| s.borrow_mut().cycle_allocs_since_major = 0);
+                let tlist = talqor_typed_list_with_capacity(TAG_LIST, 1);
+                let mut lchain = talqor_typed_list_with_capacity(TAG_LIST, 1);
+                for _ in 1..4500 {
+                    let outer = talqor_typed_list_with_capacity(TAG_LIST, 1);
+                    talqor_typed_list_push_ptr(outer, TAG_LIST, lchain, 0);
+                    lchain = outer;
+                }
+                talqor_typed_list_push_ptr(tlist, TAG_LIST, lchain, 0);
+                SSCC_STATE.with(|s| s.borrow_mut().cycle_allocs_since_major = 4500);
+                let mb = SSCC_MAJOR_COLLECTS.load(Ordering::Relaxed);
+                // StoreMove `tlist[0] = move(tlist)`: drops 4,500-node `lchain`, makes `tlist` unrooted!
+                talqor_intrinsic_typed_list_store_ptr(tlist, 0, TAG_LIST, tlist, 0, 1);
+                assert_eq!(SSCC_MAJOR_COLLECTS.load(Ordering::Relaxed), mb);
+                assert_eq!(PENDING_GC_KIND.with(Cell::get), PendingGcKind::Major);
+                talqor_sscc_record_witness(TAG_LIST, tlist);
+                assert_eq!(PENDING_GC_KIND.with(Cell::get), PendingGcKind::None);
+                assert_eq!(SSCC_MAJOR_COLLECTS.load(Ordering::Relaxed), mb + 1);
+                assert_eq!(LIVE_CYCLE_CAPABLE_OBJECTS.with(Cell::get), 6501);
+            }
+
+            // (e3) Dict (`talqor_dict_set`)
+            {
+                let key = string_ptr("self");
+                let old_chain = alloc_object_chain(node_meta_ptr, 4500);
+                let dict = talqor_dict_new();
+                talqor_dict_set(dict, key, TAG_OBJECT, old_chain);
+                talqor_arc_release(TAG_OBJECT, old_chain);
+                SSCC_STATE.with(|s| s.borrow_mut().cycle_allocs_since_major = 4500);
+                let mb = SSCC_MAJOR_COLLECTS.load(Ordering::Relaxed);
+                talqor_dict_set(dict, key, TAG_DICT, dict);
+                assert_eq!(SSCC_MAJOR_COLLECTS.load(Ordering::Relaxed), mb);
+                assert_eq!(PENDING_GC_KIND.with(Cell::get), PendingGcKind::Major);
+                talqor_sscc_record_witness(TAG_DICT, dict);
+                assert_eq!(PENDING_GC_KIND.with(Cell::get), PendingGcKind::None);
+                assert_eq!(SSCC_MAJOR_COLLECTS.load(Ordering::Relaxed), mb + 1);
+                assert!(SSCC_STATE.with(|s| s.borrow().s_old.contains((TAG_DICT, dict as usize))));
+                talqor_arc_release(TAG_STRING, key);
+                talqor_arc_release(TAG_DICT, dict);
+                assert_eq!(talqor_gc_collect(), 1);
+            }
+
+            // (f) `talqor_task_propagate_error` A1 deferral on shrinking-L Major threshold.
+            {
+                let old_chain = alloc_object_chain(node_meta_ptr, 4500);
+                let parent = talqor_task_new(0, 0, 0);
+                let child = talqor_task_new(0, 0, 0);
+                unsafe {
+                    let pt = &mut *(parent as *mut TalqorTask);
+                    pt.error_tag = TAG_OBJECT;
+                    pt.error_val = old_chain;
+                    let ct = &mut *(child as *mut TalqorTask);
+                    ct.status = TASK_ERROR;
+                    ct.error_tag = TAG_TASK;
+                    ct.error_val = parent;
+                    talqor_arc_retain(TAG_TASK, parent);
+                }
+                talqor_task_set_awaiting(parent, child); // transfers `child` ref to `parent.awaiting`
+                SSCC_STATE.with(|s| s.borrow_mut().cycle_allocs_since_major = 4500);
+                let mb = SSCC_MAJOR_COLLECTS.load(Ordering::Relaxed);
+                talqor_task_propagate_error(parent);
+                assert_eq!(PENDING_GC_KIND.with(Cell::get), PendingGcKind::None);
+                assert_eq!(SSCC_MAJOR_COLLECTS.load(Ordering::Relaxed), mb + 1);
+                assert!(SSCC_STATE.with(|s| s.borrow().s_old.contains((TAG_TASK, parent as usize))));
+                talqor_arc_release(TAG_TASK, parent);
+                assert_eq!(talqor_gc_collect(), 1);
+            }
+
+            // (g) `talqor_sscc_enter_inline_mut` pins host root across nested GC in Base SSCC & DFS-FVS.
+            {
+                let host = talqor_obj_alloc_meta(node_meta_ptr);
+                talqor_sscc_enter_inline_mut(host, 0, 1);
+                // Nested Major GC while `host` is still acyclic must re-pin `host` in S_NEW!
+                assert_eq!(talqor_gc_collect(), 0);
+                assert!(SSCC_STATE.with(|s| s.borrow().contains_any((TAG_OBJECT, host as usize))));
+                // Interior store closes self-cycle without a separate post-store witness call.
+                talqor_intrinsic_obj_store_ptr(
+                    host,
+                    24,
+                    TAG_OBJECT,
+                    host,
+                    ARC_STORE_FLAG_NON_HEAP_BASE,
+                    1,
+                );
+                talqor_sscc_exit_inline_mut();
+                assert_eq!(talqor_gc_collect(), 1);
+            }
+
+            for p in pad {
+                talqor_arc_release(TAG_OBJECT, p);
+            }
+            talqor_arc_release(TAG_OBJECT, anchor);
+            assert_eq!(talqor_gc_collect(), 1);
+            assert_eq!(LIVE_CYCLE_CAPABLE_OBJECTS.with(Cell::get), 0);
+
+            let snap = runtime_counters_snapshot();
+            runtime_counters_set_enabled(false);
+            assert_eq!(snap.purple_enqueued, 0, "{snap:?}");
+            assert_eq!(
+                snap.allocation_count, snap.arc_deallocations,
+                "compress_fvs={compress_fvs}: {snap:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn phase5a_verify_full_rescan_is_strictly_non_mutating() {
+        let _lock = runtime_counter_test_lock();
+        let node_meta: [i64; 5] = [806, 1, META_MAY_CYCLE, 0, TAG_OBJECT];
+        let node_meta_ptr = node_meta.as_ptr() as i64;
+
+        for compress_fvs in [0i64, 1i64] {
+            let _cfg = TestRuntimeConfigGuard::set(
+                CYCLE_COLLECTOR_SSCC,
+                ALLOCATOR_SLAB,
+                COMPACT_LIST_ON,
+            );
+            runtime_counters_reset();
+            runtime_counters_set_enabled(true);
+            talqor_rt_configure_sscc(0, 0);
+            talqor_rt_configure_sscc_ext(compress_fvs, GC_ADJ_CSR);
+
+            // Live 3-cycle in S_OLD + live 2-cycle in S_NEW + acyclic object.
+            let c0 = talqor_obj_alloc_meta(node_meta_ptr);
+            let c1 = talqor_obj_alloc_meta(node_meta_ptr);
+            let c2 = talqor_obj_alloc_meta(node_meta_ptr);
+            talqor_intrinsic_obj_store_ptr(c0, 24, TAG_OBJECT, c1, ARC_STORE_FLAG_RETAIN_NEW, 1);
+            talqor_sscc_record_witness(TAG_OBJECT, c0);
+            talqor_intrinsic_obj_store_ptr(c1, 24, TAG_OBJECT, c2, ARC_STORE_FLAG_RETAIN_NEW, 1);
+            talqor_sscc_record_witness(TAG_OBJECT, c1);
+            talqor_intrinsic_obj_store_ptr(c2, 24, TAG_OBJECT, c0, ARC_STORE_FLAG_RETAIN_NEW, 1);
+            talqor_sscc_record_witness(TAG_OBJECT, c2);
+            assert_eq!(talqor_gc_collect(), 0); // promoted to S_OLD
+
+            let n0 = talqor_obj_alloc_meta(node_meta_ptr);
+            let n1 = talqor_obj_alloc_meta(node_meta_ptr);
+            talqor_intrinsic_obj_store_ptr(n0, 24, TAG_OBJECT, n1, ARC_STORE_FLAG_RETAIN_NEW, 1);
+            talqor_sscc_record_witness(TAG_OBJECT, n0);
+            talqor_intrinsic_obj_store_ptr(n1, 24, TAG_OBJECT, n0, ARC_STORE_FLAG_RETAIN_NEW, 1);
+            talqor_sscc_record_witness(TAG_OBJECT, n1);
+            let acyc = talqor_obj_alloc_meta(node_meta_ptr);
+
+            let all_nodes = [c0, c1, c2, n0, n1, acyc];
+            let snap_headers = || -> Vec<(i64, u32, i64)> {
+                all_nodes
+                    .iter()
+                    .map(|&p| unsafe {
+                        let h = &*(p as *const TalqorObjectHeader);
+                        (h.ref_count, h.gc_buf_slot, h.vtable_ptr)
+                    })
+                    .collect()
+            };
+            let snap_state = || {
+                SSCC_STATE.with(|s| {
+                    let st = s.borrow();
+                    (
+                        st.s_new.as_slice().to_vec(),
+                        st.s_old.as_slice().to_vec(),
+                        st.cycle_allocs_since_major,
+                        st.s_old_peak,
+                    )
+                })
+            };
+
+            let hdrs_before = snap_headers();
+            let state_before = snap_state();
+            let runs_before = runtime_sscc_verify_full_rescan_runs();
+
+            verify_sscc_major_full_rescan();
+
+            assert_eq!(runtime_sscc_verify_full_rescan_runs(), runs_before + 1);
+            assert_eq!(snap_headers(), hdrs_before);
+            assert_eq!(snap_state(), state_before);
+
+            for p in all_nodes {
+                talqor_arc_release(TAG_OBJECT, p);
+            }
+            assert_eq!(talqor_gc_collect(), 5);
+            assert_eq!(LIVE_CYCLE_CAPABLE_OBJECTS.with(Cell::get), 0);
+
+            let snap = runtime_counters_snapshot();
+            runtime_counters_set_enabled(false);
+            assert_eq!(snap.purple_enqueued, 0, "{snap:?}");
+            assert_eq!(snap.allocation_count, snap.arc_deallocations, "{snap:?}");
+        }
     }
 
     #[cfg(feature = "python")]

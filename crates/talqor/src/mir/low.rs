@@ -2304,6 +2304,7 @@ impl<'a> LowVerifier<'a> {
         self.verify_effect_edges()?;
         self.verify_stack_slots_and_barriers()?;
         self.verify_r8_ownership_linearity()?;
+        self.verify_fresh_return()?;
         Ok(())
     }
 
@@ -3095,6 +3096,16 @@ impl<'a> LowVerifier<'a> {
                     return self.fail(format!(
                         "borrowed runtime getter cannot declare {:?} return ownership at {}",
                         abi.return_ownership,
+                        site.display()
+                    ));
+                }
+                if (matches!(callee, LowCallee::Runtime(name) if !is_known_fresh_runtime(name))
+                    || matches!(callee, LowCallee::Closure(_)))
+                    && (abi.returns_fresh
+                        || matches!(abi.return_ownership, ReturnOwnership::Fresh))
+                {
+                    return self.fail(format!(
+                        "non-fresh runtime or closure call cannot declare Fresh return ownership at {}",
                         site.display()
                     ));
                 }
@@ -5386,6 +5397,20 @@ impl<'a> LowVerifier<'a> {
                     };
                     let root = self.strip_copy_aliases(id);
                     if !self.is_linear_tracked_root(root) {
+                        if check_errors
+                            && *own == ParamOwnership::MoveUnique
+                            && self.inst_defining_stripped(root).is_some_and(|def_inst| {
+                                matches!(def_inst.op, LowOp::ImmortalStringLiteral(_))
+                            })
+                        {
+                            return Err(Self::error(
+                                self.function,
+                                format!(
+                                    "R8 MoveUnique rejects immortal value v{id} (root v{root}) at b{}:{}",
+                                    loc.0, loc.1
+                                ),
+                            ));
+                        }
                         continue;
                     }
                     let cur = *state.get(&root).unwrap_or(&self.initial_lin_state(root));
@@ -5418,6 +5443,48 @@ impl<'a> LowVerifier<'a> {
                             other
                         }
                     };
+                    if check_errors && *own == ParamOwnership::MoveUnique {
+                        if !matches!(cur, LinState::Owned(1)) {
+                            return Err(Self::error(
+                                self.function,
+                                format!(
+                                    "R8 MoveUnique argument v{id} (root v{root}) must be uniquely owned (Owned(1)), got {cur:?} at b{}:{}",
+                                    loc.0, loc.1
+                                ),
+                            ));
+                        }
+                        let val = self.value(root)?;
+                        if !matches!(val.definition, LowValueDefinition::ZeroInit) {
+                            let (unique_def, def_start) = match val.definition {
+                                LowValueDefinition::Parameter { index } => (
+                                    self.function.signature.param_ownership.get(index).copied()
+                                        == Some(ParamOwnership::MoveUnique),
+                                    None,
+                                ),
+                                LowValueDefinition::Instruction { block, index } => (
+                                    self.function
+                                        .blocks
+                                        .get(block as usize)
+                                        .and_then(|b| b.instructions.get(index))
+                                        .is_some_and(is_fresh_alloc_instruction),
+                                    Some((block, index)),
+                                ),
+                                LowValueDefinition::ZeroInit => (true, None),
+                                LowValueDefinition::BlockParam { .. } => (false, None),
+                            };
+                            if !unique_def
+                                || !self.value_unescaped_between(root, def_start, loc.0, loc.1, true)
+                            {
+                                return Err(Self::error(
+                                    self.function,
+                                    format!(
+                                        "R8 MoveUnique rejects non-unique, Shared, or escaped argument v{id} (root v{root}) at b{}:{}",
+                                        loc.0, loc.1
+                                    ),
+                                ));
+                            }
+                        }
+                    }
                     state.insert(root, next);
                     if check_errors
                         && (*own == ParamOwnership::MoveUnique || next == LinState::Consumed)
@@ -5964,6 +6031,175 @@ impl<'a> LowVerifier<'a> {
         Ok(())
     }
 
+    /// Machine-check that every `LowTerminator::Return(op)` in a function declaring
+    /// `ReturnOwnership::Fresh` produces a provably fresh (or null/`ZeroInit`) value
+    /// that does not escape, get retained, weak-downgraded, self-stored, or released
+    /// before returning (closing the blind-TCB `returns_fresh` summary gap).
+    fn verify_fresh_return(&self) -> Result<(), String> {
+        if self.function.signature.return_ownership != ReturnOwnership::Fresh {
+            return Ok(());
+        }
+        let ret_ty = self.function.signature.return_ty;
+        let ptr_ret = matches!(ret_ty, LowType::Pointer(k) if k != LowPointerKind::StructSlot)
+            || (ret_ty == LowType::I64 && self.function.source_sig.return_ty.is_pointer());
+        if !ptr_ret {
+            return self.fail(format!(
+                "R8 ReturnOwnership::Fresh requires a heap pointer return type, got {ret_ty:?} (source {:?})",
+                self.function.source_sig.return_ty
+            ));
+        }
+        for block in &self.function.blocks {
+            let LowTerminator::Return(op) = &block.terminator else {
+                continue;
+            };
+            if self.is_null_operand(op) {
+                continue;
+            }
+            let LowOperandKind::Value(raw_id) = op.kind else {
+                return self.fail(format!(
+                    "R8 ReturnOwnership::Fresh rejects non-pointer constant return at b{}",
+                    block.id
+                ));
+            };
+            let mut seen_phis: HashSet<LowValueId> = HashSet::new();
+            let mut saw_concrete = false;
+            self.verify_value_is_fresh_at(
+                raw_id,
+                block.id,
+                block.instructions.len(),
+                &mut seen_phis,
+                &mut saw_concrete,
+                block.id,
+            )?;
+            if !saw_concrete {
+                return self.fail(format!(
+                    "R8 ReturnOwnership::Fresh at b{} has no concrete fresh producer",
+                    block.id
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_value_is_fresh_at(
+        &self,
+        raw_id: LowValueId,
+        use_block: BlockId,
+        use_index: usize,
+        seen_phis: &mut HashSet<LowValueId>,
+        saw_concrete: &mut bool,
+        ret_block: BlockId,
+    ) -> Result<(), String> {
+        let root = self.strip_copy_aliases(raw_id);
+        let val = self.value(root)?;
+        match val.definition {
+            LowValueDefinition::ZeroInit => {
+                *saw_concrete = true;
+                Ok(())
+            }
+            LowValueDefinition::Parameter { index } => self.fail(format!(
+                "R8 ReturnOwnership::Fresh cannot return parameter v{root} (index {index}) at b{ret_block}"
+            )),
+            LowValueDefinition::Instruction { block, index } => {
+                let inst = self
+                    .function
+                    .blocks
+                    .get(block as usize)
+                    .and_then(|b| b.instructions.get(index))
+                    .ok_or_else(|| {
+                        Self::error(
+                            self.function,
+                            format!("R8 ReturnOwnership::Fresh missing defining instruction for v{root}"),
+                        )
+                    })?;
+                if let LowOp::Copy(src) = &inst.op {
+                    if self.is_null_operand(src) {
+                        *saw_concrete = true;
+                        return Ok(());
+                    }
+                }
+                if !is_fresh_alloc_instruction(inst) {
+                    return self.fail(format!(
+                        "R8 ReturnOwnership::Fresh rejects non-fresh return value v{root} (defined at b{block}:{index}) at b{ret_block}"
+                    ));
+                }
+                if !self.value_unescaped_from_point(
+                    root,
+                    block,
+                    index + 1,
+                    use_block,
+                    use_index,
+                    true,
+                    true,
+                ) {
+                    return self.fail(format!(
+                        "R8 ReturnOwnership::Fresh value v{root} may escape, be retained, weak-downgraded, or released before return at b{ret_block}"
+                    ));
+                }
+                *saw_concrete = true;
+                Ok(())
+            }
+            LowValueDefinition::BlockParam { block } => {
+                if !seen_phis.insert(root) {
+                    return Ok(());
+                }
+                if !self.value_unescaped_from_point(
+                    root,
+                    block,
+                    0,
+                    use_block,
+                    use_index,
+                    true,
+                    true,
+                ) {
+                    return self.fail(format!(
+                        "R8 ReturnOwnership::Fresh phi v{root} may escape, be retained, weak-downgraded, or released before return at b{ret_block}"
+                    ));
+                }
+                let Some(param) = self
+                    .function
+                    .blocks
+                    .get(block as usize)
+                    .and_then(|b| b.params.iter().find(|p| p.value == root))
+                else {
+                    return self.fail(format!(
+                        "R8 ReturnOwnership::Fresh missing block param metadata for v{root}"
+                    ));
+                };
+                if param.incoming.is_empty() {
+                    return self.fail(format!(
+                        "R8 ReturnOwnership::Fresh phi v{root} has no incoming edges"
+                    ));
+                }
+                for (pred, inc_op) in &param.incoming {
+                    if self.is_null_operand(inc_op) {
+                        *saw_concrete = true;
+                        continue;
+                    }
+                    let LowOperandKind::Value(inc_id) = inc_op.kind else {
+                        return self.fail(format!(
+                            "R8 ReturnOwnership::Fresh phi v{root} has non-pointer constant incoming edge from b{pred}"
+                        ));
+                    };
+                    let pred_end = self
+                        .function
+                        .blocks
+                        .get(*pred as usize)
+                        .map_or(0, |b| b.instructions.len());
+                    self.verify_value_is_fresh_at(
+                        inc_id,
+                        *pred,
+                        pred_end,
+                        seen_phis,
+                        saw_concrete,
+                        ret_block,
+                    )?;
+                }
+                Ok(())
+            }
+        }
+    }
+
     /// Mirrors `acyclic_witness.rs::value_unconsumed_between` (`#81` Must-Fix #5):
     /// rejects any runtime consumer (`talqor_arc_release`, `talqor_task_set_awaiting`,
     /// `talqor_iter_from_list`, move-storing `ObjStorePtr`/`TypedListStorePtr`/`TypedListPushPtr`
@@ -6278,20 +6514,44 @@ impl<'a> LowVerifier<'a> {
         end_index: usize,
         allow_write_in_place: bool,
     ) -> bool {
-        let aliases = self.copy_alias_set(root);
         let (sb, start_idx) = match start {
             Some((block, index)) => (block, index + 1),
             None => (0, 0),
+        };
+        self.value_unescaped_from_point(
+            root,
+            sb,
+            start_idx,
+            end_block,
+            end_index,
+            allow_write_in_place,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn value_unescaped_from_point(
+        &self,
+        root: LowValueId,
+        sb: BlockId,
+        start_idx: usize,
+        end_block: BlockId,
+        end_index: usize,
+        allow_write_in_place: bool,
+        allow_fresh_return_helpers: bool,
+    ) -> bool {
+        let aliases = self.copy_alias_set(root);
+        let inst_escapes = |inst: &LowInstruction| -> bool {
+            if allow_fresh_return_helpers && is_non_escaping_fresh_return_use(inst, &aliases) {
+                return false;
+            }
+            inst_may_escape_or_alias_or_retain(inst, &aliases, allow_write_in_place)
         };
         if sb == end_block {
             return self.function.blocks[sb as usize]
                 .instructions
                 .get(start_idx..end_index)
-                .is_some_and(|slice| {
-                    !slice.iter().any(|inst| {
-                        inst_may_escape_or_alias_or_retain(inst, &aliases, allow_write_in_place)
-                    })
-                });
+                .is_some_and(|slice| !slice.iter().any(inst_escapes));
         }
 
         let mut forward = HashSet::new();
@@ -6333,7 +6593,7 @@ impl<'a> LowVerifier<'a> {
 
         if self.function.blocks[sb as usize].instructions[start_idx..]
             .iter()
-            .any(|inst| inst_may_escape_or_alias_or_retain(inst, &aliases, allow_write_in_place))
+            .any(inst_escapes)
         {
             return false;
         }
@@ -6341,25 +6601,22 @@ impl<'a> LowVerifier<'a> {
             if self.function.blocks[b as usize]
                 .instructions
                 .iter()
-                .any(|inst| {
-                    inst_may_escape_or_alias_or_retain(inst, &aliases, allow_write_in_place)
-                })
+                .any(inst_escapes)
             {
                 return false;
             }
         }
         let end_insts = &self.function.blocks[end_block as usize].instructions;
         let end_limit = if eb_loops { end_insts.len() } else { end_index };
-        if end_insts[..end_limit]
-            .iter()
-            .any(|inst| inst_may_escape_or_alias_or_retain(inst, &aliases, allow_write_in_place))
-        {
+        if end_insts[..end_limit].iter().any(inst_escapes) {
             return false;
         }
         for target in between.iter().copied().chain(std::iter::once(end_block)) {
             for param in &self.function.blocks[target as usize].params {
                 for (pred, operand) in &param.incoming {
-                    if (*pred == sb || between.contains(pred) || (eb_loops && *pred == end_block))
+                    if (*pred == sb
+                        || between.contains(pred)
+                        || (eb_loops && *pred == end_block))
                         && operand_in_aliases(operand, &aliases)
                     {
                         return false;
@@ -6613,24 +6870,68 @@ fn is_known_allocator_runtime(name: &str) -> bool {
     )
 }
 
+fn is_known_fresh_runtime(name: &str) -> bool {
+    is_known_allocator_runtime(name)
+        || matches!(
+            name,
+            "talqor_vec_new"
+                | "talqor_list_clone_to_dynamic"
+                | "talqor_list_clone_to_typed"
+                | "talqor_str_byte_slice"
+                | "talqor_str_byte_slice_checked"
+                | "talqor_str_char_at"
+        )
+}
+
+fn is_non_escaping_fresh_return_use(
+    instruction: &LowInstruction,
+    aliases: &HashSet<LowValueId>,
+) -> bool {
+    let LowOp::Call {
+        callee: LowCallee::Runtime(name),
+        args,
+        ..
+    } = &instruction.op
+    else {
+        return false;
+    };
+    let sole_recv = args
+        .first()
+        .is_some_and(|arg| operand_in_aliases(arg, aliases))
+        && !args[1..].iter().any(|arg| operand_in_aliases(arg, aliases));
+    sole_recv
+        && matches!(
+            name.as_str(),
+            "talqor_typed_list_push_i64"
+                | "talqor_typed_list_push_f64"
+                | "talqor_typed_list_push_ptr"
+                | "talqor_list_set"
+                | "talqor_list_set_f64"
+                | "talqor_append"
+                | "talqor_intrinsic_list_len_known"
+                | "talqor_list_len"
+        )
+}
+
 fn is_fresh_alloc_instruction(instruction: &LowInstruction) -> bool {
     if matches!(instruction.op, LowOp::ImmortalStringLiteral(_)) {
         return false;
     }
-    matches!(instruction.effect, LowEffectKind::Allocate)
-        || matches!(
-            &instruction.op,
-            LowOp::Call { callee, abi, .. }
-                if !matches!(
-                    callee,
-                    LowCallee::Runtime(name) if is_borrowed_runtime_getter(name)
-                ) && ((abi.returns_fresh
-                    && matches!(abi.return_ownership, ReturnOwnership::Fresh))
-                    || matches!(
-                        callee,
-                        LowCallee::Runtime(name) if is_known_allocator_runtime(name)
-                    ))
-        )
+    if matches!(instruction.effect, LowEffectKind::Allocate) {
+        return true;
+    }
+    match &instruction.op {
+        LowOp::Call { callee, abi, .. } => match callee {
+            LowCallee::Runtime(name) => {
+                !is_borrowed_runtime_getter(name) && is_known_fresh_runtime(name)
+            }
+            LowCallee::Direct(_) | LowCallee::Virtual { .. } => {
+                abi.returns_fresh && matches!(abi.return_ownership, ReturnOwnership::Fresh)
+            }
+            LowCallee::Closure(_) => false,
+        },
+        _ => false,
+    }
 }
 
 fn inst_may_consume_aliases(instruction: &LowInstruction, aliases: &HashSet<LowValueId>) -> bool {
@@ -7243,6 +7544,206 @@ fn concrete_types_disjoint(
         (TyKind::Enum(na), TyKind::Enum(nb)) => na != nb,
         (TyKind::List(ea), TyKind::List(eb)) => concrete_types_disjoint(ea, eb, layouts),
         _ => false,
+    }
+}
+
+/// Verify every function in a [`LowModule`] together with cross-function `CallAbi`
+/// and canonical vtable-slot ownership invariants (ADR 0014 §4.2, ADR 0015 §3.4).
+pub fn verify_low_module(module: &LowModule) -> Result<(), String> {
+    if !module.type_layouts.is_empty() {
+        verify_type_layouts(&module.type_layouts)
+            .map_err(|err| format!("LowMIR module type layouts: {err}"))?;
+    }
+    let mut fn_sigs: HashMap<&str, &LowSignature> = HashMap::with_capacity(module.functions.len());
+    for func in &module.functions {
+        func.verify()?;
+        if let Some(summary) = module.call_abis.get(&func.name) {
+            if summary.param_ownership != func.signature.param_ownership
+                || summary.return_ownership != func.signature.return_ownership
+            {
+                return Err(format!(
+                    "LowMIR verify module '{}': function signature ownership ({:?} -> {:?}) disagrees with call_abis summary ({:?} -> {:?})",
+                    func.name,
+                    func.signature.param_ownership,
+                    func.signature.return_ownership,
+                    summary.param_ownership,
+                    summary.return_ownership,
+                ));
+            }
+        }
+        fn_sigs.insert(func.name.as_str(), &func.signature);
+    }
+    let extern_names: HashSet<&str> = module.externs.iter().map(|e| e.name.as_str()).collect();
+
+    let mut slot_groups: BTreeMap<(&str, usize), BTreeSet<&str>> = BTreeMap::new();
+    for layout in module.type_layouts.values() {
+        if layout.is_structure {
+            continue;
+        }
+        for slot in &layout.vtable_slots {
+            slot_groups
+                .entry((slot.declaring_class.as_str(), slot.slot_idx))
+                .or_default()
+                .insert(slot.target_func.as_str());
+        }
+    }
+    for ((declaring_class, slot_idx), targets) in &slot_groups {
+        let mut canonical: Option<(&str, &[ParamOwnership], ReturnOwnership)> = None;
+        let mut any_missing = false;
+        for &target in targets {
+            let Some(sig) = fn_sigs.get(target).copied() else {
+                any_missing = true;
+                continue;
+            };
+            if sig
+                .param_ownership
+                .iter()
+                .any(|o| matches!(o, ParamOwnership::Move | ParamOwnership::MoveUnique))
+            {
+                return Err(format!(
+                    "LowMIR verify module vtable slot {declaring_class}[{slot_idx}]: override '{target}' cannot use Move/MoveUnique parameter ownership"
+                ));
+            }
+            if let Some((first_target, exp_params, exp_ret)) = canonical {
+                if sig.param_ownership.as_slice() != exp_params || sig.return_ownership != exp_ret {
+                    return Err(format!(
+                        "LowMIR verify module vtable slot {declaring_class}[{slot_idx}]: override '{target}' ABI ({:?} -> {:?}) disagrees with canonical override '{first_target}' ({exp_params:?} -> {exp_ret:?})",
+                        sig.param_ownership, sig.return_ownership
+                    ));
+                }
+            } else {
+                canonical = Some((target, sig.param_ownership.as_slice(), sig.return_ownership));
+            }
+        }
+        if any_missing {
+            if let Some((first_target, _, exp_ret)) = canonical {
+                if exp_ret == ReturnOwnership::Fresh {
+                    return Err(format!(
+                        "LowMIR verify module vtable slot {declaring_class}[{slot_idx}]: override '{first_target}' cannot claim ReturnOwnership::Fresh when another override is missing"
+                    ));
+                }
+            }
+        }
+    }
+
+    for func in &module.functions {
+        for block in &func.blocks {
+            for (inst_idx, inst) in block.instructions.iter().enumerate() {
+                let LowOp::Call { callee, abi, .. } = &inst.op else {
+                    continue;
+                };
+                match callee {
+                    LowCallee::Direct(name) => {
+                        if let Some(callee_sig) = fn_sigs.get(name.as_str()).copied() {
+                            if abi.param_ownership != callee_sig.param_ownership
+                                || abi.return_ownership != callee_sig.return_ownership
+                                || abi.returns_fresh
+                                    != matches!(callee_sig.return_ownership, ReturnOwnership::Fresh)
+                            {
+                                return Err(format!(
+                                    "LowMIR verify '{}': call to '{name}' at b{}:{inst_idx} ABI ({:?} -> {:?}, returns_fresh={}) disagrees with callee signature ({:?} -> {:?})",
+                                    func.name,
+                                    block.id,
+                                    abi.param_ownership,
+                                    abi.return_ownership,
+                                    abi.returns_fresh,
+                                    callee_sig.param_ownership,
+                                    callee_sig.return_ownership,
+                                ));
+                            }
+                        } else if let Some(summary) = module.call_abis.get(name) {
+                            if abi.param_ownership != summary.param_ownership
+                                || abi.return_ownership != summary.return_ownership
+                                || abi.returns_fresh
+                                    != matches!(summary.return_ownership, ReturnOwnership::Fresh)
+                            {
+                                return Err(format!(
+                                    "LowMIR verify '{}': call to '{name}' at b{}:{inst_idx} ABI ({:?} -> {:?}, returns_fresh={}) disagrees with call_abis summary ({:?} -> {:?})",
+                                    func.name,
+                                    block.id,
+                                    abi.param_ownership,
+                                    abi.return_ownership,
+                                    abi.returns_fresh,
+                                    summary.param_ownership,
+                                    summary.return_ownership,
+                                ));
+                            }
+                        } else if extern_names.contains(name.as_str())
+                            && (abi.returns_fresh
+                                || abi.return_ownership == ReturnOwnership::Fresh
+                                || abi.param_ownership.iter().any(|o| {
+                                    matches!(o, ParamOwnership::Move | ParamOwnership::MoveUnique)
+                                }))
+                        {
+                            return Err(format!(
+                                "LowMIR verify '{}': extern call '{name}' at b{}:{inst_idx} cannot claim Fresh return or Move/MoveUnique parameter ownership",
+                                func.name, block.id
+                            ));
+                        }
+                    }
+                    LowCallee::Virtual {
+                        base_class,
+                        vtable_slot,
+                        ..
+                    } => {
+                        let slot = module
+                            .type_layouts
+                            .get(base_class)
+                            .and_then(|l| l.vtable_slots.get(*vtable_slot))
+                            .ok_or_else(|| {
+                                format!(
+                                    "LowMIR verify '{}': virtual call {base_class}[{vtable_slot}] at b{}:{inst_idx} missing slot metadata",
+                                    func.name, block.id
+                                )
+                            })?;
+                        if let Some(targets) =
+                            slot_groups.get(&(slot.declaring_class.as_str(), slot.slot_idx))
+                        {
+                            let mut any_missing = false;
+                            for &target in targets {
+                                let Some(sig) = fn_sigs.get(target).copied() else {
+                                    any_missing = true;
+                                    continue;
+                                };
+                                if abi.param_ownership != sig.param_ownership
+                                    || abi.return_ownership != sig.return_ownership
+                                    || abi.returns_fresh
+                                        != matches!(sig.return_ownership, ReturnOwnership::Fresh)
+                                {
+                                    return Err(format!(
+                                        "LowMIR verify '{}': virtual call {base_class}[{vtable_slot}] at b{}:{inst_idx} ABI ({:?} -> {:?}, returns_fresh={}) disagrees with override '{target}' ({:?} -> {:?})",
+                                        func.name,
+                                        block.id,
+                                        abi.param_ownership,
+                                        abi.return_ownership,
+                                        abi.returns_fresh,
+                                        sig.param_ownership,
+                                        sig.return_ownership,
+                                    ));
+                                }
+                            }
+                            if any_missing
+                                && (abi.returns_fresh
+                                    || abi.return_ownership == ReturnOwnership::Fresh)
+                            {
+                                return Err(format!(
+                                    "LowMIR verify '{}': virtual call {base_class}[{vtable_slot}] at b{}:{inst_idx} cannot claim ReturnOwnership::Fresh when an override is missing",
+                                    func.name, block.id
+                                ));
+                            }
+                        }
+                    }
+                    LowCallee::Closure(_) | LowCallee::Runtime(_) => {}
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+impl LowModule {
+    pub fn verify(&self) -> Result<(), String> {
+        verify_low_module(self)
     }
 }
 
@@ -10752,3 +11253,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "low_verifier_neg_tests.rs"]
+mod low_verifier_neg_tests;
