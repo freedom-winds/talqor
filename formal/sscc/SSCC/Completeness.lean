@@ -28,12 +28,14 @@ Mechanizes `formal/sscc/SPEC.md` §5.5, §5.6, and §6.1 uniform instantiation:
 - **Uniform Instantiation Corollaries** (`dfsFvsSurvivorOp`, `uniform_instantiation_base_sscc`,
   `uniform_instantiation_dfs_fvs`): Instantiates Theorems 2, 3A, 3C, and 5 uniformly for BOTH
   Base SSCC and Major-GC DFS-FVS (`Compression.dfsFvsSurvivors`).
-- **Theorem 3B** (`theorem_3B_automatic_liveness`, `theorem_3B_reclaimed_or_weak_resurrected`):
+- **Theorem 3B** (`theorem_3B_automatic_liveness`, `theorem_3B_reclaimed_or_weak_resurrected`,
+  `theorem_3B_quiescence_explicit_majorGC_fallback`, `theorem_3B_trace_explicit_majorGC_fallback`):
   Exact `T_minor = max(4096, L/2)` and `T_major = max(4096, 2*|S_old|, L/2)` inclusive `>=`
   trigger arithmetic over strictly cycle-capable allocations `k`, initial empty-`S_old` suppression,
-  first promotion, reset-to-0 rules, `PersistentlyStronglyUnreachable`, fairness `(F1, F2, F3)`,
-  explicit `k*` threshold crossing proof, plus all **4 non-liveness boundary counterexamples**
-  (`boundary_1`..`boundary_4`).
+  first promotion, reset-to-0 rules, `PersistentlyStronglyUnreachable`, purely automatic fairness
+  `(F1, F2, F3)` (ZERO explicit-`MajorGC` disjunct in `(F3)`), explicit `k*` threshold crossing
+  proof, separate quiescence explicit-`MajorGC` fallback corollaries via Theorems 3A / 3C, plus all
+  **4 non-liveness boundary counterexamples** (`boundary_1`..`boundary_4`).
 
 Kernel-verified using only standard Lean 4 core logic (no holes or extra assumptions).
 -/
@@ -979,6 +981,11 @@ structure GenTrace (TG : TypeGraph) where
     (state t).sOld ≠ [] → (state (t + 1)).sOld ≠ [] →
     (state (t + 1)).allocCtr ≥ T_major (state (t + 1)).sOld.length (liveCycCount TG (state (t + 1))) →
     isMajor (t + 1) = true
+  /-- Inclusive `>=` automatic Minor GC trigger (`SPEC.md` §5.6, `runtime_sscc.rs`):
+      whenever `|S_new| ≥ T_minor(L)` at a non-Major safe point `t`, automatic `MinorGC` fires. -/
+  minor_trigger : ∀ t, isMajor t = false →
+    (state t).sNew.length ≥ T_minor (liveCycCount TG (state t)) →
+    isMinor t = true
   /-- A `MinorGC` drains `S_new` (`(state (t + 1)).sNew = []`), promoting surviving cyclic witnesses into `S_old`. -/
   minor_drains_sNew : ∀ t, isMinor t = true → (state (t + 1)).sNew = []
   /-- Any persistently strongly unreachable object `o` that is never reclaimed eventually reaches a
@@ -1018,11 +1025,14 @@ def FairF2 {TG : TypeGraph} (tr : GenTrace TG) (t0 : Nat) : Prop :=
   ∀ t1 ≥ t0, (∀ m, tr.isMajor (t1 + m) = false ∧ (tr.state (t1 + m)).sOld ≠ []) →
     ∀ k ≥ 1, ∃ m, tr.isCycAlloc (t1 + m) = true ∧ cycAllocCount tr t1 (m + 1) = k
 
-/-- **(F3 — Small-`S_new` Promotion Fairness)** (`SPEC.md` §5.6):
-    Whenever `S_old = []` and `S_new ≠ []`, eventually either `MinorGC` or `MajorGC` executes. -/
+/-- **(F3 — Pure Automatic Small-`S_new` Promotion Fairness)** (`SPEC.md` §5.6, Phase 6A E6):
+    Whenever `S_old = []` and `S_new ≠ []`, eventually `|S_new|` reaches the automatic Minor-GC
+    threshold `T_minor(L)` (triggering automatic `MinorGC` via `GenTrace.minor_trigger` and
+    promoting surviving cyclic witnesses into `S_old`). Strictly no explicit `MajorGC` disjunct
+    is permitted in `(F3)`. -/
 def FairF3 {TG : TypeGraph} (tr : GenTrace TG) (t0 : Nat) : Prop :=
   ∀ t ≥ t0, (tr.state t).sOld = [] → (tr.state t).sNew ≠ [] →
-    ∃ t' ≥ t, tr.isMinor t' = true ∨ tr.isMajor t' = true
+    ∃ t' ≥ t, (tr.state t').sNew.length ≥ T_minor (liveCycCount TG (tr.state t'))
 
 /-- Helper: across a Major-GC-free, non-empty-`S_old` suffix `[t1, t1 + m]`, exact counter value
     `allocCtr(t1 + m) = allocCtr(t1) + cycAllocCount(t1, m)` and `liveCyc(t1 + m) ≤ liveCyc(t1) + cycAllocCount(t1, m)`. -/
@@ -1081,12 +1091,12 @@ theorem theorem_3B_automatic_liveness {TG : TypeGraph} (tr : GenTrace TG)
           rcases hW_ne t' ht' with hn | ho'
           · exact hn
           · exact absurd hsOld_nil ho'
-        obtain ⟨t_min, ht_min, hmin_or_maj⟩ := hF3 t' (by omega) hsOld_nil hsNew_ne
-        rcases hmin_or_maj with hmin | hmaj
-        · refine ⟨t_min + 1, by omega, fun m => ⟨hno_major _ (by omega), ?_⟩⟩
-          exact hsticky t_min (by omega) hmin (t_min + 1 + m) (by omega)
-            (fun j hj _ => hno_major j (by omega))
-        · exact absurd hmaj (by rw [hno_major t_min (by omega)]; decide)
+        obtain ⟨t_min, ht_min, hge_minor⟩ := hF3 t' (by omega) hsOld_nil hsNew_ne
+        have hmin : tr.isMinor t_min = true :=
+          tr.minor_trigger t_min (hno_major t_min (by omega)) hge_minor
+        refine ⟨t_min + 1, by omega, fun m => ⟨hno_major _ (by omega), ?_⟩⟩
+        exact hsticky t_min (by omega) hmin (t_min + 1 + m) (by omega)
+          (fun j hj _ => hno_major j (by omega))
     obtain ⟨t1, ht1, hpers_old⟩ := hex_t1
     -- Step 2: Apply explicit `k*` threshold lemma + (F1) + (F2) to force `isMajor` -> contradiction!
     obtain ⟨M_old, p, q, hq, hrho, hF1_bound⟩ := hF1
@@ -1128,6 +1138,45 @@ theorem theorem_3B_reclaimed_or_weak_resurrected {TG : TypeGraph} (tr : GenTrace
       ⟨ho_arc t ht hlive, fun hr => hres ⟨t, ht, hlive, hr⟩⟩
     obtain ⟨t2, ht2, hrecl⟩ := theorem_3B_automatic_liveness tr hpers hF1 hF2 hF3
     exact ⟨t2, ht2, Or.inl hrecl⟩
+
+/-- **Quiescence Fallback Corollary (Explicit `MajorGC` Without Automatic Fairness)**
+    (`SPEC.md` §5.6 Remark, Phase 6A E6):
+    If a program enters quiescence (so automatic fairness `(F1)`/`(F2)`/`(F3)` ceases, as in
+    Boundaries 1–3), invoking an explicit `MajorGC` — either full-drain `majorGC` (Theorem 3A) or
+    2-tier Dirty-Seed CSR `dirtySeedMajorGC` (Theorem 3C) — on any well-formed state `σ`
+    deterministically and immediately reclaims every unreachable object `o ∈ U(σ)`, restoring
+    `WF TG σ*` with `U(σ*) = ∅`. -/
+theorem theorem_3B_quiescence_explicit_majorGC_fallback {TG : TypeGraph} (U : SurvivorOperator TG)
+    {σ : SafeState} (hwf : WF TG σ) :
+    let σ_full := (majorGC TG U σ).1
+    let σ_csr := (dirtySeedMajorGC TG U σ).1
+    WF TG σ_full ∧
+    (∀ o, SafeState.Unreachable TG σ o → o ∉ σ_full.liveIds) ∧
+    (∀ o, ¬ SafeState.Unreachable TG σ_full o) ∧
+    WF TG σ_csr ∧
+    (∀ o, SafeState.Unreachable TG σ o → o ∉ σ_csr.liveIds) ∧
+    (∀ o, ¬ SafeState.Unreachable TG σ_csr o) := by
+  intro σ_full σ_csr
+  have hs_full := theorem_2_majorGC_sound U hwf
+  have ⟨hwf_full, hU_full, _⟩ := theorem_3A_majorGC_complete U hwf
+  have hs_csr := theorem_2_dirtySeedMajorGC_sound U hwf
+  have ⟨hwf_csr, hU_csr, _⟩ := theorem_3C_dirtySeedMajorGC_refinement U hwf
+  refine ⟨hwf_full, ?_, hU_full, hwf_csr, ?_, hU_csr⟩
+  · intro o ho hmem
+    exact hU_full o ((hs_full.unreach_iff o).mpr ⟨ho, hmem⟩)
+  · intro o ho hmem
+    exact hU_csr o ((hs_csr.unreach_iff o).mpr ⟨ho, hmem⟩)
+
+/-- **Trace-Level Quiescence Fallback Lemma (`SPEC.md` §5.6 Remark, Phase 6A E6)**:
+    Without any automatic fairness `(F1)`/`(F2)`/`(F3)`, if an explicit `MajorGC` executes at any
+    step `t ≥ t0` of `tr` (`tr.isMajor t = true`), then every persistently strongly unreachable
+    object `o` is reclaimed at `t + 1` (`o ∉ (tr.state (t + 1)).liveIds`). -/
+theorem theorem_3B_trace_explicit_majorGC_fallback {TG : TypeGraph} (tr : GenTrace TG)
+    {t0 t : Nat} {o : ObjId} (ht : t ≥ t0) (hmaj : tr.isMajor t = true)
+    (hpers : PersistentlyStronglyUnreachable tr t0 o) :
+    o ∉ (tr.state (t + 1)).liveIds := by
+  intro hlive
+  exact tr.major_reclaims_all t hmaj o (hpers (t + 1) (by omega) hlive)
 
 /-! ### 5.6.1 Formal Mechanization of All Four Non-Liveness Boundary Counterexamples (`SPEC.md` §5.6) -/
 

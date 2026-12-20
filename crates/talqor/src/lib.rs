@@ -743,7 +743,7 @@ impl Drop for RuntimeConfigResetGuard {
         runtime::oracle_reset_and_disable();
         // Reclaim any cycles buffered under the active collector mode (e.g. SSCC `S_NEW`/`S_OLD`)
         // before resetting global collector configuration and unregistering witness sites.
-        let _ = runtime::talqor_gc_collect();
+        let _ = runtime::talqor_gc_collect_exit_cleanup();
         let defaults = RuntimeConfigOptions::default();
         runtime::talqor_rt_configure(
             defaults.cycle_collector.as_abi_i64(),

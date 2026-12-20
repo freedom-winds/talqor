@@ -4,9 +4,11 @@ import SSCC.Heap
 # SSCC.CycleCoverage — Cycles, DFVS, Last-Written-Edge, Deletion-Robust Witness Coverage,
   and the Mixed Mutable/Immutable Boundary
 
-Mechanizes `formal/sscc/SPEC.md` §3, ADR 0015 §5.1 (subtype-quantified `DiffScc`), and the
-Phase 4/5A independent review Corollary 4.2 Immutable-DAG Sandwich simplification plus the
-machine-checked 4-vertex primary and 5-vertex remark counterexamples (`talqor_phase4_check.py`).
+Mechanizes `formal/sscc/SPEC.md` §3, ADR 0015 §5.1 (subtype-quantified `DiffScc`), the
+Corollary 4.2 Immutable-DAG Sandwich simplification, the sharp 3-vertex minimality boundary
+(general 2-vertex impossibility theorem under `IsDAG I`, minimal 3-vertex self-loop sparsest
+counterexample, and minimal 3-vertex loop-free `K_3` counterexample), plus the retained
+4-vertex and 5-vertex structural separation remarks.
 
 Kernel-verified using only standard Lean 4 core logic (no holes or extra assumptions).
 -/
@@ -1441,13 +1443,612 @@ theorem corollary_4_2_dag_sandwich_arc {G I : MultiGraph α ι}
     obtain ⟨hcr, hreach⟩ := (dag_sandwich_vertex_equiv_arc hIG hdagI C w).mpr hsand
     exact ⟨w, hw, hcr, hreach⟩
 
+/-! ### Explicit Mutable-Edge Deletion Subgraphs & Loop-Freeness -/
+
+/-- A directed multigraph is loop-free iff it contains no self-loop edge `(v, s, v)`. -/
+def IsLoopFree (G : MultiGraph α ι) : Prop :=
+  ∀ e ∈ G.edges, e.src ≠ e.dst
+
+/-- Spanning subgraph obtained by deleting an arbitrary subset `E_del` of mutable edges
+    while preserving every immutable edge in `I`. -/
+def deleteMutableEdges (G I : MultiGraph α ι) (E_del : List (Edge α ι)) : MultiGraph α ι where
+  verts := G.verts
+  edges := G.edges.filter (fun e => decide (e ∈ I.edges ∨ e ∉ E_del))
+  verts_nodup := G.verts_nodup
+  edges_nodup := list_nodup_filter G.edges_nodup _
+  edges_valid := fun e he => G.edges_valid e (List.mem_filter.mp he).1
+
+theorem deleteMutableEdges_legal (G I : MultiGraph α ι) (hIG : IsSpanningSubgraph I G)
+    (E_del : List (Edge α ι)) :
+    IsLegalMixedSubgraph G I (deleteMutableEdges G I E_del) := by
+  constructor
+  · refine ⟨hIG.1, fun e he => ?_⟩
+    exact List.mem_filter.mpr ⟨hIG.2 e he, decide_eq_true_eq.mpr (Or.inl he)⟩
+  · exact ⟨fun _ => Iff.rfl, fun e he => (List.mem_filter.mp he).1⟩
+
+/-! ### 2-Vertex Impossibility Theorem Under `IsDAG I` (`|V| ≤ 2`) -/
+
+private theorem reachPlus_of_reach_ne {G : MultiGraph α ι} {u v : α}
+    (hr : Reach G u v) (hne : u ≠ v) : ReachPlus G u v := by
+  cases hr with
+  | refl => exact absurd rfl hne
+  | step hadj hr' => exact ReachPlus.of_adj_reach hadj hr'
+
+private theorem length_ge_three_of_three_distinct {V : List α} (hnd : V.Nodup)
+    {u v w : α} (hu : u ∈ V) (hv : v ∈ V) (hw : w ∈ V)
+    (huv : u ≠ v) (huw : u ≠ w) (hvw : v ≠ w) : 3 ≤ V.length := by
+  have h_u : cardIn V (fun x => x = u) = 1 := cardIn_singleton hnd hu
+  have h_v : cardIn V (fun x => x = v) = 1 := cardIn_singleton hnd hv
+  have h_w : cardIn V (fun x => x = w) = 1 := cardIn_singleton hnd hw
+  have h_uv : cardIn V (fun x => x = u ∨ x = v) =
+      cardIn V (fun x => x = u) + cardIn V (fun x => x = v) :=
+    cardIn_union_disjoint (fun _ _ ⟨h1, h2⟩ => huv (h1.symm.trans h2))
+  have h_uvw : cardIn V (fun x => (x = u ∨ x = v) ∨ x = w) =
+      cardIn V (fun x => x = u ∨ x = v) + cardIn V (fun x => x = w) :=
+    cardIn_union_disjoint (fun _ _ ⟨h1, h2⟩ =>
+      h1.elim (fun hx => huw (hx.symm.trans h2)) (fun hx => hvw (hx.symm.trans h2)))
+  have h_le : cardIn V (fun x => (x = u ∨ x = v) ∨ x = w) ≤ V.length :=
+    cardIn_le_length V _
+  omega
+
+/-- Every DFVS of `G` satisfies the immutable sandwich criterion trivially (0-step paths in `I`). -/
+theorem isDFVS_implies_mixedSandwich {G I : MultiGraph α ι}
+    (hIG : IsSpanningSubgraph I G) {W : α → Prop} [DecidablePred W]
+    (hdfvs : IsDFVS G W) : MixedSandwich G I W := by
+  intro C
+  obtain ⟨w, hwC, hWw⟩ := (isDFVS_iff_hits_all_simpleCycles G W).mp hdfvs C
+  have hwI : w ∈ I.verts := (hIG.1 w).mpr (C.verts_mem_graph hwC)
+  exact ⟨w, hWw, ⟨hwI, w, hwC, Reach.refl w⟩, ⟨hwI, w, hwC, Reach.refl w⟩⟩
+
+/-- **2-Vertex Impossibility Theorem (Core Collapse to DFVS)**:
+    For ANY mixed mutable/immutable multigraph `G` on at most 2 vertices (`|V| ≤ 2`) whose
+    immutable subgraph `I` is a DAG (`IsDAG I`), no vertex outside a simple cycle `C` can be
+    sandwiched in `I` between vertices of `C` (either endpoints coincide, forming an immutable
+    cycle contradicting `IsDAG I`, or `u, v, w` are 3 distinct vertices contradicting `|V| ≤ 2`).
+    Hence every sandwich-covering witness set `W` is already a DFVS of `G`. -/
+theorem two_vertex_sandwich_implies_dfvs {G I : MultiGraph α ι}
+    (hIG : IsSpanningSubgraph I G) (hdagI : IsDAG I)
+    (hle2 : G.verts.length ≤ 2)
+    {W : α → Prop} [DecidablePred W]
+    (hsand : MixedSandwich G I W) : IsDFVS G W := by
+  rw [isDFVS_iff_hits_all_simpleCycles]
+  intro C
+  obtain ⟨w, hWw, ⟨hwI, u, huC, hr_uw⟩, ⟨_, v, hvC, hr_wv⟩⟩ := hsand C
+  by_cases hwC : w ∈ C.verts
+  · exact ⟨w, hwC, hWw⟩
+  · exfalso
+    have huw : u ≠ w := fun h => hwC (h ▸ huC)
+    have hvw : v ≠ w := fun h => hwC (h ▸ hvC)
+    by_cases huv : u = v
+    · subst huv
+      have hr1 : ReachPlus I u w := reachPlus_of_reach_ne hr_uw huw
+      have hr2 : ReachPlus I w u := reachPlus_of_reach_ne hr_wv (Ne.symm huw)
+      exact hdagI u (hr1.trans hr2)
+    · have huG : u ∈ G.verts := C.verts_mem_graph huC
+      have hvG : v ∈ G.verts := C.verts_mem_graph hvC
+      have hwG : w ∈ G.verts := (hIG.1 w).mp hwI
+      have hge3 : 3 ≤ G.verts.length :=
+        length_ge_three_of_three_distinct G.verts_nodup huG hvG hwG huv huw hvw
+      omega
+
+/-- Exact collapse `MixedSandwich G I W ↔ IsDFVS G W` for all graphs with `|V| ≤ 2` and `IsDAG I`. -/
+theorem theorem_two_vertex_sandwich_iff_dfvs {G I : MultiGraph α ι}
+    (hIG : IsSpanningSubgraph I G) (hdagI : IsDAG I)
+    (hle2 : G.verts.length ≤ 2)
+    (W : α → Prop) [DecidablePred W] :
+    MixedSandwich G I W ↔ IsDFVS G W :=
+  ⟨two_vertex_sandwich_implies_dfvs hIG hdagI hle2, isDFVS_implies_mixedSandwich hIG⟩
+
+/-- Exact collapse `MixedARCCoverage G I W ↔ IsDFVS G W` for all graphs with `|V| ≤ 2` and `IsDAG I`. -/
+theorem theorem_two_vertex_arc_iff_dfvs {G I : MultiGraph α ι}
+    (hIG : IsSpanningSubgraph I G) (hdagI : IsDAG I)
+    (hle2 : G.verts.length ≤ 2)
+    (W : α → Prop) [DecidablePred W] :
+    MixedARCCoverage G I W ↔ IsDFVS G W :=
+  (corollary_4_2_dag_sandwich_arc hIG hdagI W).trans
+    (theorem_two_vertex_sandwich_iff_dfvs hIG hdagI hle2 W)
+
+/-- Exact collapse `MixedCyclicCoverage G I W ↔ IsDFVS G W` for all graphs with `|V| ≤ 2` and `IsDAG I`. -/
+theorem theorem_two_vertex_cyclic_iff_dfvs {G I : MultiGraph α ι}
+    (hIG : IsSpanningSubgraph I G) (hdagI : IsDAG I)
+    (hle2 : G.verts.length ≤ 2)
+    (W : α → Prop) [DecidablePred W] :
+    MixedCyclicCoverage G I W ↔ IsDFVS G W :=
+  (corollary_4_2_dag_sandwich_cyclic hIG hdagI W).trans
+    (theorem_two_vertex_sandwich_iff_dfvs hIG hdagI hle2 W)
+
+/-- **2-Vertex Impossibility Theorem (Lower-Bound Form)**:
+    For any mixed graph on `|V| ≤ 2` vertices with acyclic immutable subgraph `I`, every
+    sandwich / ARC-resistant / cycle-surviving deletion-robust witness set `W` is a DFVS of `G`
+    and satisfies `|W| ≥ τ_DFVS(G)`. -/
+theorem theorem_two_vertex_impossibility {G I : MultiGraph α ι}
+    (hIG : IsSpanningSubgraph I G) (hdagI : IsDAG I)
+    (hle2 : G.verts.length ≤ 2)
+    (W : α → Prop) [DecidablePred W] :
+    (MixedSandwich G I W → IsDFVS G W ∧ tauDFVS G ≤ card G W) ∧
+    (MixedARCCoverage G I W → IsDFVS G W ∧ tauDFVS G ≤ card G W) ∧
+    (MixedCyclicCoverage G I W → IsDFVS G W ∧ tauDFVS G ≤ card G W) := by
+  refine ⟨fun h => ?_, fun h => ?_, fun h => ?_⟩
+  · have hdfvs := two_vertex_sandwich_implies_dfvs hIG hdagI hle2 h
+    exact ⟨hdfvs, tauDFVS_le hdfvs⟩
+  · have hdfvs := (theorem_two_vertex_arc_iff_dfvs hIG hdagI hle2 W).mp h
+    exact ⟨hdfvs, tauDFVS_le hdfvs⟩
+  · have hdfvs := (theorem_two_vertex_cyclic_iff_dfvs hIG hdagI hle2 W).mp h
+    exact ⟨hdfvs, tauDFVS_le hdfvs⟩
+
+/-- **2-Vertex Impossibility Theorem (No Strict Gap `< τ_DFVS(G)`)**:
+    No witness subset `W` with `|W| < τ_DFVS(G)` can satisfy the immutable-DAG sandwich,
+    ARC-resistant, or cycle-surviving deletion-robust coverage criterion on `|V| ≤ 2` vertices
+    when `IsDAG I`. Together with the 3-vertex counterexamples below, `|V| = 3` is sharp. -/
+theorem theorem_two_vertex_no_strict_gap {G I : MultiGraph α ι}
+    (hIG : IsSpanningSubgraph I G) (hdagI : IsDAG I)
+    (hle2 : G.verts.length ≤ 2) :
+    (¬ ∃ (W : α → Prop) (_ : DecidablePred W), card G W < tauDFVS G ∧ MixedSandwich G I W) ∧
+    (¬ ∃ (W : α → Prop) (_ : DecidablePred W), card G W < tauDFVS G ∧ MixedARCCoverage G I W) ∧
+    (¬ ∃ (W : α → Prop) (_ : DecidablePred W), card G W < tauDFVS G ∧ MixedCyclicCoverage G I W) := by
+  refine ⟨?_, ?_, ?_⟩
+  · rintro ⟨W, hdec, hlt, hcov⟩
+    have hge := (theorem_two_vertex_impossibility hIG hdagI hle2 W).1 hcov |>.2
+    omega
+  · rintro ⟨W, hdec, hlt, hcov⟩
+    have hge := (theorem_two_vertex_impossibility hIG hdagI hle2 W).2.1 hcov |>.2
+    omega
+  · rintro ⟨W, hdec, hlt, hcov⟩
+    have hge := (theorem_two_vertex_impossibility hIG hdagI hle2 W).2.2 hcov |>.2
+    omega
+
 end MixedBoundary
 
-/-! ## 3.6 Machine-Checked Counterexamples for Corollary 4.2 (`talqor_phase4_check.py`) -/
+/-! ## 3.6 Machine-Checked Counterexamples for Corollary 4.2 (Minimal 3-Vertex + Structural Remarks) -/
 
 section Counterexamples
 
-/-! ### 3.6.1 Primary 4-Vertex Counterexample (`V = {w, a, b, c}`, `I = {b -> w, w -> c}`, `M = {w <-> a, b <-> c}`) -/
+/-! ### 3.6.1 Minimal 3-Vertex Counterexample (With Self-Loop, Sparsest)
+    `V = {w, b, c}` (`0=w, 1=b, 2=c`), `I = {b -> w, w -> c}` (`IsDAG I`),
+    `E_mut = {w -> w, b -> c, c -> b}` (`2^3 = 8` mutable deletion subsets), `τ_DFVS(G) = 2`,
+    `W = {w}` (`|W| = 1 < 2`). -/
+
+private def mkEdge3 (u v : Fin 3) : Edge (Fin 3) Unit := ⟨u, (), v⟩
+
+def ex3Verts : List (Fin 3) := [0, 1, 2]
+def ex3ImmEdges : List (Edge (Fin 3) Unit) := [mkEdge3 1 0, mkEdge3 0 2]
+def ex3LoopMutEdges : List (Edge (Fin 3) Unit) := [mkEdge3 0 0, mkEdge3 1 2, mkEdge3 2 1]
+def ex3LoopAllEdges : List (Edge (Fin 3) Unit) := ex3ImmEdges ++ ex3LoopMutEdges
+
+/-- Shared immutable DAG `I_3 = ({w, b, c}, {b -> w, w -> c})` with `0=w, 1=b, 2=c`. -/
+def ex3_I : MultiGraph (Fin 3) Unit where
+  verts := ex3Verts
+  edges := ex3ImmEdges
+  verts_nodup := by decide
+  edges_nodup := by decide
+  edges_valid := by decide
+
+/-- Sparsest 3-vertex mixed graph `G_3^{loop} = ({w, b, c}, I_3 ∪ {w -> w, b <-> c})`. -/
+def ex3Loop_G : MultiGraph (Fin 3) Unit where
+  verts := ex3Verts
+  edges := ex3LoopAllEdges
+  verts_nodup := by decide
+  edges_nodup := by decide
+  edges_valid := by decide
+
+theorem ex3Loop_I_spanning : IsSpanningSubgraph ex3_I ex3Loop_G := by
+  constructor
+  · intro _; exact Iff.rfl
+  · intro e he
+    exact List.mem_append_left _ he
+
+theorem ex3Loop_verts_card : ex3Loop_G.verts.length = 3 := rfl
+theorem ex3Loop_imm_mut_disjoint : ∀ e ∈ ex3ImmEdges, e ∉ ex3LoopMutEdges := by decide
+theorem ex3Loop_mut_card : ex3LoopMutEdges.length = 3 := rfl
+theorem ex3Loop_mut_subsets_count : 2 ^ ex3LoopMutEdges.length = 8 := rfl
+
+/-- Candidate singleton witness set `W_3 = {w}` (`w = 0`, cardinality `1 < 2 = τ_DFVS`). -/
+def ex3_W (v : Fin 3) : Prop := v = 0
+
+instance : DecidablePred ex3_W := fun v => inferInstanceAs (Decidable (v = 0))
+
+private def ex3Rank : Fin 3 → Nat
+  | ⟨1, _⟩ => 0
+  | ⟨0, _⟩ => 1
+  | ⟨2, _⟩ => 2
+
+private theorem ex3_I_adj_rank {u v : Fin 3} (h : Adj ex3_I u v) : ex3Rank u < ex3Rank v := by
+  obtain ⟨e, he, hsrc, hdst⟩ := h
+  simp only [ex3_I, ex3ImmEdges, List.mem_cons, List.not_mem_nil, or_false] at he
+  rcases he with rfl | rfl <;> (subst hsrc; subst hdst; decide)
+
+private theorem ex3_I_reachPlus_rank {u v : Fin 3} (h : ReachPlus ex3_I u v) :
+    ex3Rank u < ex3Rank v := by
+  induction h with
+  | single hadj => exact ex3_I_adj_rank hadj
+  | step hadj _ ih => exact Nat.lt_trans (ex3_I_adj_rank hadj) ih
+
+/-- Machine-checked proof that `I_3 = ({w, b, c}, {b -> w, w -> c})` is a DAG. -/
+theorem ex3_I_isDAG : IsDAG ex3_I := fun _v hcyc =>
+  Nat.lt_irrefl _ (ex3_I_reachPlus_rank hcyc)
+
+/-- Explicit mutable self-loop `w -> w` (`0 -> 0`) in `G_3^{loop}`. -/
+def ex3Loop_cycle_ww : SimpleCycle ex3Loop_G where
+  verts := [0]
+  edges := [mkEdge3 0 0]
+  nonempty := by decide
+  verts_nodup := by decide
+  len_eq := rfl
+  edges_in := by decide
+  edges_chain := by
+    intro i hi
+    match i with
+    | 0 => exact ⟨rfl, rfl⟩
+
+/-- Explicit mutable 2-cycle `b <-> c` (`1 <-> 2`) in `G_3^{loop}`. -/
+def ex3Loop_cycle_bc : SimpleCycle ex3Loop_G where
+  verts := [1, 2]
+  edges := [mkEdge3 1 2, mkEdge3 2 1]
+  nonempty := by decide
+  verts_nodup := by decide
+  len_eq := rfl
+  edges_in := by decide
+  edges_chain := by
+    intro i hi
+    match i with
+    | 0 => exact ⟨rfl, rfl⟩
+    | 1 => exact ⟨rfl, rfl⟩
+
+/-- `W_3 = {w}` is NOT a DFVS of `G_3^{loop}` (misses cycle `b <-> c`). -/
+theorem ex3Loop_W_not_dfvs : ¬ IsDFVS ex3Loop_G ex3_W := by
+  rw [isDFVS_iff_hits_all_simpleCycles]
+  intro h
+  obtain ⟨v, hv, hvw⟩ := h ex3Loop_cycle_bc
+  simp [ex3Loop_cycle_bc, ex3_W] at hv hvw
+  rcases hv with rfl | rfl <;> cases hvw
+
+theorem ex3Loop_W_card : card ex3Loop_G ex3_W = 1 := by decide
+
+/-- Every DFVS of `G_3^{loop}` has cardinality `≥ 2` (must hit disjoint cycles `{w}` and `{b, c}`). -/
+theorem ex3Loop_dfvs_ge_two (W : Fin 3 → Prop) [DecidablePred W] (h : IsDFVS ex3Loop_G W) :
+    2 ≤ card ex3Loop_G W := by
+  rw [isDFVS_iff_hits_all_simpleCycles] at h
+  obtain ⟨x, hxC, hWx⟩ := h ex3Loop_cycle_ww
+  obtain ⟨y, hyC, hWy⟩ := h ex3Loop_cycle_bc
+  exact cardIn_ge_two_of_disjoint_hits
+    (P₁ := fun v => v ∈ ex3Loop_cycle_ww.verts)
+    (P₂ := fun v => v ∈ ex3Loop_cycle_bc.verts)
+    (fun v _ ⟨h1, h2⟩ => by
+      simp [ex3Loop_cycle_ww, ex3Loop_cycle_bc] at h1 h2
+      subst h1
+      rcases h2 with h | h <;> cases h)
+    ⟨x, ex3Loop_cycle_ww.verts_mem_graph hxC, hxC, hWx⟩
+    ⟨y, ex3Loop_cycle_bc.verts_mem_graph hyC, hyC, hWy⟩
+
+/-- Witness of a 2-element DFVS `{w, b}` (`{0, 1}`) for `G_3^{loop}`. -/
+def ex3Loop_optDFVS (v : Fin 3) : Prop := v = 0 ∨ v = 1
+
+instance : DecidablePred ex3Loop_optDFVS := fun v => inferInstanceAs (Decidable (v = 0 ∨ v = 1))
+
+theorem ex3Loop_optDFVS_isDFVS : IsDFVS ex3Loop_G ex3Loop_optDFVS := by
+  intro v hcyc
+  cases hcyc with
+  | single hadj =>
+    obtain ⟨e, he, _, _⟩ := hadj
+    have hmem := mem_inducedSubgraph_edges.mp he
+    simp only [ex3Loop_G, ex3LoopAllEdges, ex3ImmEdges, ex3LoopMutEdges, ex3Loop_optDFVS, mkEdge3,
+      List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil, or_false] at hmem
+    rcases hmem.1 with rfl | rfl | rfl | rfl | rfl <;> simp at hmem
+  | step hadj _ =>
+    obtain ⟨e, he, _, _⟩ := hadj
+    have hmem := mem_inducedSubgraph_edges.mp he
+    simp only [ex3Loop_G, ex3LoopAllEdges, ex3ImmEdges, ex3LoopMutEdges, ex3Loop_optDFVS, mkEdge3,
+      List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil, or_false] at hmem
+    rcases hmem.1 with rfl | rfl | rfl | rfl | rfl <;> simp at hmem
+
+/-- Machine-checked proof that `τ_DFVS(G_3^{loop}) = 2`. -/
+theorem ex3Loop_tau_eq_two : tauDFVS ex3Loop_G = 2 :=
+  tauDFVS_eq_of_bounds ex3Loop_dfvs_ge_two ⟨ex3Loop_optDFVS, inferInstance, ex3Loop_optDFVS_isDFVS, by decide⟩
+
+private theorem ex3Loop_G_adj_cases {u v : Fin 3} (h : Adj ex3Loop_G u v) :
+    (u = 1 ∧ v = 0) ∨ (u = 0 ∧ v = 2) ∨ (u = 0 ∧ v = 0) ∨
+    (u = 1 ∧ v = 2) ∨ (u = 2 ∧ v = 1) := by
+  obtain ⟨e, he, hsrc, hdst⟩ := h
+  simp only [ex3Loop_G, ex3LoopAllEdges, ex3ImmEdges, ex3LoopMutEdges, mkEdge3,
+    List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil, or_false] at he
+  rcases he with rfl | rfl | rfl | rfl | rfl <;> (subst hsrc; subst hdst; simp)
+
+private theorem ex3Loop_cycle_next_mem {C : SimpleCycle ex3Loop_G} {u : Fin 3} (hu : u ∈ C.verts) :
+    ∃ v ∈ C.verts, Adj ex3Loop_G u v := by
+  obtain ⟨i, hi, rfl⟩ := List.mem_iff_getElem.mp hu
+  have hi' : i < C.edges.length := by rw [C.len_eq]; exact hi
+  have ⟨hsrc, hdst⟩ := C.edges_chain i hi'
+  exact ⟨_, List.getElem_mem _, C.edges[i], C.edges_in _ (List.getElem_mem hi'), hsrc, hdst⟩
+
+theorem ex3Loop_W_sandwich : MixedSandwich ex3Loop_G ex3_I ex3_W := by
+  intro C
+  have h10 : Adj ex3_I 1 0 := ⟨mkEdge3 1 0, by decide, rfl, rfl⟩
+  have h02 : Adj ex3_I 0 2 := ⟨mkEdge3 0 2, by decide, rfl, rfl⟩
+  have h0_mem : (0 : Fin 3) ∈ ex3_I.verts := by decide
+  refine ⟨0, rfl, ?_⟩
+  let v0 : Fin 3 := C.verts[0]'C.length_pos
+  have hv0 : v0 ∈ C.verts := List.getElem_mem C.length_pos
+  have hv0_cases : v0 = 0 ∨ v0 = 1 ∨ v0 = 2 := by
+    rcases v0 with ⟨val, hlt⟩
+    match val, hlt with
+    | 0, _ => exact Or.inl rfl
+    | 1, _ => exact Or.inr (Or.inl rfl)
+    | 2, _ => exact Or.inr (Or.inr rfl)
+  rcases hv0_cases with h0 | h1 | h2
+  · have hv0' : (0 : Fin 3) ∈ C.verts := h0 ▸ hv0
+    exact ⟨⟨h0_mem, 0, hv0', Reach.refl 0⟩, ⟨h0_mem, 0, hv0', Reach.refl 0⟩⟩
+  · have hv0' : (1 : Fin 3) ∈ C.verts := h1 ▸ hv0
+    obtain ⟨v1, hv1, hadj⟩ := ex3Loop_cycle_next_mem hv0'
+    rcases ex3Loop_G_adj_cases hadj with ⟨_, rfl⟩ | ⟨h, _⟩ | ⟨h, _⟩ | ⟨_, rfl⟩ | ⟨h, _⟩
+    · exact ⟨⟨h0_mem, 0, hv1, Reach.refl 0⟩, ⟨h0_mem, 0, hv1, Reach.refl 0⟩⟩
+    · cases h
+    · cases h
+    · exact ⟨⟨h0_mem, 1, hv0', Reach.single h10⟩, ⟨h0_mem, 2, hv1, Reach.single h02⟩⟩
+    · cases h
+  · have hv0' : (2 : Fin 3) ∈ C.verts := h2 ▸ hv0
+    obtain ⟨v1, hv1, hadj⟩ := ex3Loop_cycle_next_mem hv0'
+    have hv1_eq : v1 = 1 := by
+      rcases ex3Loop_G_adj_cases hadj with h | h | h | h | h
+      all_goals first | exact h.2 | (cases h.1)
+    subst hv1_eq
+    exact ⟨⟨h0_mem, 1, hv1, Reach.single h10⟩, ⟨h0_mem, 2, hv0', Reach.single h02⟩⟩
+
+/-- **Minimal 3-Vertex Counterexample (With Self-Loop, Sparsest)**:
+    `W_3 = {w}` (`|W_3| = 1 < 2 = τ_DFVS(G_3^{loop})`) satisfies full cycle-surviving AND
+    ARC-resistant deletion-robust coverage over ALL legal mutable deletions (`2^3 = 8` subsets). -/
+theorem ex3Loop_W_covers_cyclic : MixedCyclicCoverage ex3Loop_G ex3_I ex3_W :=
+  (corollary_4_2_dag_sandwich_cyclic ex3Loop_I_spanning ex3_I_isDAG ex3_W).mpr ex3Loop_W_sandwich
+
+theorem ex3Loop_W_covers_arc : MixedARCCoverage ex3Loop_G ex3_I ex3_W :=
+  (corollary_4_2_dag_sandwich_arc ex3Loop_I_spanning ex3_I_isDAG ex3_W).mpr ex3Loop_W_sandwich
+
+theorem ex3Loop_W_covers_all_deletions (E_del : List (Edge (Fin 3) Unit))
+    (C : SimpleCycle (deleteMutableEdges ex3Loop_G ex3_I E_del)) :
+    ∃ w, ex3_W w ∧
+      Cyclic (deleteMutableEdges ex3Loop_G ex3_I E_del) w ∧
+      ∃ v ∈ C.verts, Reach (deleteMutableEdges ex3Loop_G ex3_I E_del) w v :=
+  ex3Loop_W_covers_cyclic _ (deleteMutableEdges_legal ex3Loop_G ex3_I ex3Loop_I_spanning E_del) C
+
+theorem ex3Loop_strict_gap : card ex3Loop_G ex3_W < tauDFVS ex3Loop_G := by
+  rw [ex3Loop_W_card, ex3Loop_tau_eq_two]
+  omega
+
+/-! ### 3.6.2 Minimal 3-Vertex Counterexample (Loop-Free Complete Directed Graph `K_3`)
+    `V = {w, b, c}` (`0=w, 1=b, 2=c`), `I = {b -> w, w -> c}` (`IsDAG I`),
+    `E_mut = {b -> c, c -> b, w -> b, c -> w}` (zero self-loops, `2^4 = 16` mutable deletion
+    subsets), `τ_DFVS(G) = 2` (every singleton misses a 2-cycle), `W = {w}` (`|W| = 1 < 2`). -/
+
+def ex3K3MutEdges : List (Edge (Fin 3) Unit) :=
+  [mkEdge3 1 2, mkEdge3 2 1, mkEdge3 0 1, mkEdge3 2 0]
+def ex3K3AllEdges : List (Edge (Fin 3) Unit) := ex3ImmEdges ++ ex3K3MutEdges
+
+/-- Loop-free complete 3-vertex mixed graph `K_3 = ({w, b, c}, I_3 ∪ {b <-> c, w -> b, c -> w})`. -/
+def ex3K3_G : MultiGraph (Fin 3) Unit where
+  verts := ex3Verts
+  edges := ex3K3AllEdges
+  verts_nodup := by decide
+  edges_nodup := by decide
+  edges_valid := by decide
+
+theorem ex3K3_I_spanning : IsSpanningSubgraph ex3_I ex3K3_G := by
+  constructor
+  · intro _; exact Iff.rfl
+  · intro e he
+    exact List.mem_append_left _ he
+
+theorem ex3K3_verts_card : ex3K3_G.verts.length = 3 := rfl
+theorem ex3K3_imm_mut_disjoint : ∀ e ∈ ex3ImmEdges, e ∉ ex3K3MutEdges := by decide
+theorem ex3K3_mut_card : ex3K3MutEdges.length = 4 := rfl
+theorem ex3K3_mut_subsets_count : 2 ^ ex3K3MutEdges.length = 16 := rfl
+
+/-- Machine-checked proof that `K_3` contains zero self-loops. -/
+theorem ex3K3_loop_free : IsLoopFree ex3K3_G := by
+  unfold IsLoopFree
+  decide
+
+/-- Explicit 2-cycle `b <-> c` (`1 <-> 2`) avoiding `w = 0` in `K_3`. -/
+def ex3K3_cycle_bc : SimpleCycle ex3K3_G where
+  verts := [1, 2]
+  edges := [mkEdge3 1 2, mkEdge3 2 1]
+  nonempty := by decide
+  verts_nodup := by decide
+  len_eq := rfl
+  edges_in := by decide
+  edges_chain := by
+    intro i hi
+    match i with
+    | 0 => exact ⟨rfl, rfl⟩
+    | 1 => exact ⟨rfl, rfl⟩
+
+/-- Explicit 2-cycle `w <-> c` (`0 <-> 2`) avoiding `b = 1` in `K_3`. -/
+def ex3K3_cycle_wc : SimpleCycle ex3K3_G where
+  verts := [0, 2]
+  edges := [mkEdge3 0 2, mkEdge3 2 0]
+  nonempty := by decide
+  verts_nodup := by decide
+  len_eq := rfl
+  edges_in := by decide
+  edges_chain := by
+    intro i hi
+    match i with
+    | 0 => exact ⟨rfl, rfl⟩
+    | 1 => exact ⟨rfl, rfl⟩
+
+/-- Explicit 2-cycle `w <-> b` (`0 <-> 1`) avoiding `c = 2` in `K_3`. -/
+def ex3K3_cycle_wb : SimpleCycle ex3K3_G where
+  verts := [0, 1]
+  edges := [mkEdge3 0 1, mkEdge3 1 0]
+  nonempty := by decide
+  verts_nodup := by decide
+  len_eq := rfl
+  edges_in := by decide
+  edges_chain := by
+    intro i hi
+    match i with
+    | 0 => exact ⟨rfl, rfl⟩
+    | 1 => exact ⟨rfl, rfl⟩
+
+/-- Every singleton `{x}` misses a 2-cycle among the remaining two vertices in `K_3`. -/
+theorem ex3K3_no_singleton_dfvs (x : Fin 3) : ¬ IsDFVS ex3K3_G (fun v => v = x) := by
+  rw [isDFVS_iff_hits_all_simpleCycles]
+  intro h
+  rcases x with ⟨val, hlt⟩
+  match val, hlt with
+  | 0, _ =>
+    obtain ⟨v, hv, hvx⟩ := h ex3K3_cycle_bc
+    simp [ex3K3_cycle_bc] at hv
+    rcases hv with rfl | rfl <;> cases hvx
+  | 1, _ =>
+    obtain ⟨v, hv, hvx⟩ := h ex3K3_cycle_wc
+    simp [ex3K3_cycle_wc] at hv
+    rcases hv with rfl | rfl <;> cases hvx
+  | 2, _ =>
+    obtain ⟨v, hv, hvx⟩ := h ex3K3_cycle_wb
+    simp [ex3K3_cycle_wb] at hv
+    rcases hv with rfl | rfl <;> cases hvx
+
+/-- `W_3 = {w}` is NOT a DFVS of `K_3` (misses cycle `b <-> c`). -/
+theorem ex3K3_W_not_dfvs : ¬ IsDFVS ex3K3_G ex3_W := ex3K3_no_singleton_dfvs 0
+
+theorem ex3K3_W_card : card ex3K3_G ex3_W = 1 := by decide
+
+/-- Every DFVS of `K_3` has cardinality `≥ 2` (must hit all three 2-cycles `{b,c}`, `{w,c}`, `{w,b}`). -/
+theorem ex3K3_dfvs_ge_two (W : Fin 3 → Prop) [DecidablePred W] (h : IsDFVS ex3K3_G W) :
+    2 ≤ card ex3K3_G W := by
+  rw [isDFVS_iff_hits_all_simpleCycles] at h
+  have hbc : W 1 ∨ W 2 := by
+    obtain ⟨v, hv, hWv⟩ := h ex3K3_cycle_bc
+    simp [ex3K3_cycle_bc] at hv
+    rcases hv with rfl | rfl
+    · exact Or.inl hWv
+    · exact Or.inr hWv
+  have hwc : W 0 ∨ W 2 := by
+    obtain ⟨v, hv, hWv⟩ := h ex3K3_cycle_wc
+    simp [ex3K3_cycle_wc] at hv
+    rcases hv with rfl | rfl
+    · exact Or.inl hWv
+    · exact Or.inr hWv
+  have hwb : W 0 ∨ W 1 := by
+    obtain ⟨v, hv, hWv⟩ := h ex3K3_cycle_wb
+    simp [ex3K3_cycle_wb] at hv
+    rcases hv with rfl | rfl
+    · exact Or.inl hWv
+    · exact Or.inr hWv
+  unfold card cardIn
+  simp only [ex3K3_G, ex3Verts, List.filter_cons, List.filter_nil]
+  by_cases h0 : W 0 <;> by_cases h1 : W 1 <;> by_cases h2 : W 2 <;>
+    simp_all
+
+/-- Witness of a 2-element DFVS `{w, b}` (`{0, 1}`) for `K_3`. -/
+def ex3K3_optDFVS (v : Fin 3) : Prop := v = 0 ∨ v = 1
+
+instance : DecidablePred ex3K3_optDFVS := fun v => inferInstanceAs (Decidable (v = 0 ∨ v = 1))
+
+theorem ex3K3_optDFVS_isDFVS : IsDFVS ex3K3_G ex3K3_optDFVS := by
+  intro v hcyc
+  cases hcyc with
+  | single hadj =>
+    obtain ⟨e, he, _, _⟩ := hadj
+    have hmem := mem_inducedSubgraph_edges.mp he
+    simp only [ex3K3_G, ex3K3AllEdges, ex3ImmEdges, ex3K3MutEdges, ex3K3_optDFVS, mkEdge3,
+      List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil, or_false] at hmem
+    rcases hmem.1 with rfl | rfl | rfl | rfl | rfl | rfl <;> simp at hmem
+  | step hadj _ =>
+    obtain ⟨e, he, _, _⟩ := hadj
+    have hmem := mem_inducedSubgraph_edges.mp he
+    simp only [ex3K3_G, ex3K3AllEdges, ex3ImmEdges, ex3K3MutEdges, ex3K3_optDFVS, mkEdge3,
+      List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil, or_false] at hmem
+    rcases hmem.1 with rfl | rfl | rfl | rfl | rfl | rfl <;> simp at hmem
+
+/-- Machine-checked proof that `τ_DFVS(K_3) = 2`. -/
+theorem ex3K3_tau_eq_two : tauDFVS ex3K3_G = 2 :=
+  tauDFVS_eq_of_bounds ex3K3_dfvs_ge_two ⟨ex3K3_optDFVS, inferInstance, ex3K3_optDFVS_isDFVS, by decide⟩
+
+private theorem ex3K3_cycle_next_mem {C : SimpleCycle ex3K3_G} {u : Fin 3} (hu : u ∈ C.verts) :
+    ∃ v ∈ C.verts, Adj ex3K3_G u v := by
+  obtain ⟨i, hi, rfl⟩ := List.mem_iff_getElem.mp hu
+  have hi' : i < C.edges.length := by rw [C.len_eq]; exact hi
+  have ⟨hsrc, hdst⟩ := C.edges_chain i hi'
+  exact ⟨_, List.getElem_mem _, C.edges[i], C.edges_in _ (List.getElem_mem hi'), hsrc, hdst⟩
+
+theorem ex3K3_W_sandwich : MixedSandwich ex3K3_G ex3_I ex3_W := by
+  intro C
+  have h10 : Adj ex3_I 1 0 := ⟨mkEdge3 1 0, by decide, rfl, rfl⟩
+  have h02 : Adj ex3_I 0 2 := ⟨mkEdge3 0 2, by decide, rfl, rfl⟩
+  have h0_mem : (0 : Fin 3) ∈ ex3_I.verts := by decide
+  refine ⟨0, rfl, ?_⟩
+  by_cases h0C : (0 : Fin 3) ∈ C.verts
+  · exact ⟨⟨h0_mem, 0, h0C, Reach.refl 0⟩, ⟨h0_mem, 0, h0C, Reach.refl 0⟩⟩
+  · obtain ⟨v0, hv0⟩ : ∃ v0 : Fin 3, v0 ∈ C.verts := ⟨_, List.getElem_mem C.length_pos⟩
+    obtain ⟨v1, hv1, hadj⟩ := ex3K3_cycle_next_mem hv0
+    obtain ⟨e, he, hsrc, hdst⟩ := hadj
+    have hne : v0 ≠ v1 := by
+      rw [← hsrc, ← hdst]
+      exact ex3K3_loop_free e he
+    have hv0_ne0 : v0 ≠ 0 := fun h => h0C (h ▸ hv0)
+    have hv1_ne0 : v1 ≠ 0 := fun h => h0C (h ▸ hv1)
+    have hfin3 : ∀ x : Fin 3, x = 0 ∨ x = 1 ∨ x = 2 := fun ⟨val, hlt⟩ =>
+      match val, hlt with
+      | 0, _ => Or.inl rfl
+      | 1, _ => Or.inr (Or.inl rfl)
+      | 2, _ => Or.inr (Or.inr rfl)
+    rcases hfin3 v0 with rfl | rfl | rfl
+    · exact absurd rfl hv0_ne0
+    · rcases hfin3 v1 with rfl | rfl | rfl
+      · exact absurd rfl hv1_ne0
+      · exact absurd rfl hne
+      · exact ⟨⟨h0_mem, 1, hv0, Reach.single h10⟩, ⟨h0_mem, 2, hv1, Reach.single h02⟩⟩
+    · rcases hfin3 v1 with rfl | rfl | rfl
+      · exact absurd rfl hv1_ne0
+      · exact ⟨⟨h0_mem, 1, hv1, Reach.single h10⟩, ⟨h0_mem, 2, hv0, Reach.single h02⟩⟩
+      · exact absurd rfl hne
+
+/-- **Minimal 3-Vertex Counterexample (Loop-Free `K_3`)**:
+    `W_3 = {w}` (`|W_3| = 1 < 2 = τ_DFVS(K_3)`) satisfies full cycle-surviving AND
+    ARC-resistant deletion-robust coverage over ALL legal mutable deletions (`2^4 = 16` subsets)
+    with zero self-loops. -/
+theorem ex3K3_W_covers_cyclic : MixedCyclicCoverage ex3K3_G ex3_I ex3_W :=
+  (corollary_4_2_dag_sandwich_cyclic ex3K3_I_spanning ex3_I_isDAG ex3_W).mpr ex3K3_W_sandwich
+
+theorem ex3K3_W_covers_arc : MixedARCCoverage ex3K3_G ex3_I ex3_W :=
+  (corollary_4_2_dag_sandwich_arc ex3K3_I_spanning ex3_I_isDAG ex3_W).mpr ex3K3_W_sandwich
+
+theorem ex3K3_W_covers_all_deletions (E_del : List (Edge (Fin 3) Unit))
+    (C : SimpleCycle (deleteMutableEdges ex3K3_G ex3_I E_del)) :
+    ∃ w, ex3_W w ∧
+      Cyclic (deleteMutableEdges ex3K3_G ex3_I E_del) w ∧
+      ∃ v ∈ C.verts, Reach (deleteMutableEdges ex3K3_G ex3_I E_del) w v :=
+  ex3K3_W_covers_cyclic _ (deleteMutableEdges_legal ex3K3_G ex3_I ex3K3_I_spanning E_del) C
+
+theorem ex3K3_strict_gap : card ex3K3_G ex3_W < tauDFVS ex3K3_G := by
+  rw [ex3K3_W_card, ex3K3_tau_eq_two]
+  omega
+
+/-- **Sharp 3-Vertex Minimality Theorem for Corollary 4.2**:
+    Under `IsDAG I`, `|V| = 3` is the exact minimum vertex count permitting `|W| < τ_DFVS(G)` —
+    impossible on `|V| ≤ 2` vertices, and realized on `|V| = 3` both with a self-loop
+    (`ex3Loop_G`, 5 edges / `2^3 = 8` mutable deletions) and loop-free (`ex3K3_G`, `K_3` / `2^4 = 16`
+    mutable deletions). -/
+theorem corollary_4_2_sharp_three_vertex_minimality :
+    (∀ {α ι : Type} [DecidableEq α] [DecidableEq ι] (G I : MultiGraph α ι),
+      IsSpanningSubgraph I G → IsDAG I → G.verts.length ≤ 2 →
+      ¬ ∃ (W : α → Prop) (_ : DecidablePred W), card G W < tauDFVS G ∧ MixedARCCoverage G I W) ∧
+    (ex3Loop_G.verts.length = 3 ∧ IsDAG ex3_I ∧
+      card ex3Loop_G ex3_W < tauDFVS ex3Loop_G ∧
+      MixedARCCoverage ex3Loop_G ex3_I ex3_W ∧
+      MixedCyclicCoverage ex3Loop_G ex3_I ex3_W) ∧
+    (ex3K3_G.verts.length = 3 ∧ IsLoopFree ex3K3_G ∧ IsDAG ex3_I ∧
+      card ex3K3_G ex3_W < tauDFVS ex3K3_G ∧
+      MixedARCCoverage ex3K3_G ex3_I ex3_W ∧
+      MixedCyclicCoverage ex3K3_G ex3_I ex3_W) :=
+  ⟨fun _G _I hIG hdag hle2 => (theorem_two_vertex_no_strict_gap hIG hdag hle2).2.1,
+   ⟨ex3Loop_verts_card, ex3_I_isDAG, ex3Loop_strict_gap, ex3Loop_W_covers_arc, ex3Loop_W_covers_cyclic⟩,
+   ⟨ex3K3_verts_card, ex3K3_loop_free, ex3_I_isDAG, ex3K3_strict_gap, ex3K3_W_covers_arc, ex3K3_W_covers_cyclic⟩⟩
+
+/-! ### 3.6.3 Structural Remark: 4-Vertex Disjoint-2-Cycles Separation Example
+    (Not minimal — 3 vertices is sharp by `corollary_4_2_sharp_three_vertex_minimality`;
+     retained as a loop-free structural remark with two vertex-disjoint mutable 2-cycles:
+     `V = {w, a, b, c}`, `I = {b -> w, w -> c}`, `M = {w <-> a, b <-> c}`.) -/
 
 private def mkEdge4 (u v : Fin 4) : Edge (Fin 4) Unit := ⟨u, (), v⟩
 
@@ -1637,9 +2238,9 @@ theorem ex4_W_sandwich : MixedSandwich ex4_G ex4_I ex4_W := by
     subst hv1_eq
     exact ⟨⟨h0_mem, 2, hv1, Reach.single h20⟩, ⟨h0_mem, 3, hv0', Reach.single h03⟩⟩
 
-/-- **4-Vertex Counterexample Main Theorem**: `W_4 = {w}` (`|W_4| = 1 < 2 = τ_DFVS(G_4)`)
-    satisfies full cycle-surviving AND ARC-resistant deletion-robust coverage over ALL
-    mutable-edge deletions of `G_4`. -/
+/-- **4-Vertex Structural Remark Main Theorem** (non-minimal; loop-free with two vertex-disjoint
+    mutable 2-cycles): `W_4 = {w}` (`|W_4| = 1 < 2 = τ_DFVS(G_4)`) satisfies full cycle-surviving
+    AND ARC-resistant deletion-robust coverage over ALL mutable-edge deletions of `G_4`. -/
 theorem ex4_W_covers_cyclic : MixedCyclicCoverage ex4_G ex4_I ex4_W :=
   (corollary_4_2_dag_sandwich_cyclic ex4_I_spanning ex4_I_isDAG ex4_W).mpr ex4_W_sandwich
 
@@ -1650,7 +2251,9 @@ theorem ex4_strict_gap : card ex4_G ex4_W < tauDFVS ex4_G := by
   rw [ex4_W_card, ex4_tau_eq_two]
   omega
 
-/-! ### 3.6.2 Remark 5-Vertex Counterexample (`V = {a1, b1, a2, b2, w}`, `w` outside all pure-mutable cycles) -/
+/-! ### 3.6.4 Structural Remark: 5-Vertex Example (`V = {a1, b1, a2, b2, w}`, `w` outside all pure-mutable cycles)
+    (Not minimal in vertex count; retained as a structural remark showing a valid singleton witness
+     can have zero incident mutable edges and lie outside all pure-mutable cycles.) -/
 
 private def mkEdge5 (u v : Fin 5) : Edge (Fin 5) Unit := ⟨u, (), v⟩
 

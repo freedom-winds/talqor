@@ -14,8 +14,10 @@ Mechanizes `formal/sscc/SPEC.md` §2:
 - Complete safe-point mutator transition rules (`Alloc`, `AddRoot`, `DropRoot`, `StoreCopy`,
   `StoreMove`, `StoreMoveNullOrOOB`, `ClearSlot`, `WeakDowngrade`, `WeakUpgrade`, `WeakRelease`),
 - **Theorem 1** (conservation of ARC accounting and structural invariants I1–I4, I6 across all
-  aliasing configurations of `StoreCopy` and `StoreMove`, plus full `WF` restoration on
-  `Barrier` stores).
+  aliasing configurations of `StoreCopy` and `StoreMove`, with explicit machine-checked
+  external-root receiver anchoring preconditions proving `u ∈ V(σ_4)` and `u ∈ V(σ')` across `μ_4`,
+  plus a concrete necessity counterexample `e4_unanchored_receiver_freed_in_micro4` and full `WF`
+  restoration on `Barrier` stores).
 
 Kernel-verified using only standard Lean 4 core logic (no holes or extra assumptions).
 -/
@@ -1392,6 +1394,66 @@ def StoreTypeCompat (TG : TypeGraph) (σ : SafeState) (u : ObjId) (y : Val) : Pr
         Adj TG.graph (TG.alpha ru.ty) b_s ∧
         TG.SimulatedBy (TG.alpha rv.ty) b_s)
 
+/-- Graph obtained from `G` by deleting all edges originating at slot `(u, s)`
+    (used to formalize external-root receiver anchoring independent of the overwritten slot `(u, s)`). -/
+def graphWithoutSlot (G : MultiGraph ObjId SlotId) (u : ObjId) (s : SlotId) : MultiGraph ObjId SlotId where
+  verts := G.verts
+  edges := G.edges.filter (fun e => decide (¬ (e.src = u ∧ e.slot = s)))
+  verts_nodup := G.verts_nodup
+  edges_nodup := list_nodup_filter G.edges_nodup _
+  edges_valid := fun e he => G.edges_valid e (List.mem_filter.mp he).1
+
+theorem mem_graphWithoutSlot_edges {G : MultiGraph ObjId SlotId} {u : ObjId} {s : SlotId}
+    {e : Edge ObjId SlotId} :
+    e ∈ (graphWithoutSlot G u s).edges ↔ e ∈ G.edges ∧ ¬ (e.src = u ∧ e.slot = s) := by
+  simp only [graphWithoutSlot, List.mem_filter, decide_eq_true_eq]
+
+/-- Any path `a ->*_G u` in `G` admits a first-hit prefix to `u` that never exits `u`,
+    and therefore never traverses the overwritten slot `(u, s)`. -/
+theorem reach_avoiding_target_slot {G : MultiGraph ObjId SlotId} {u : ObjId} {s : SlotId} :
+    ∀ {a : ObjId}, Reach G a u → Reach (graphWithoutSlot G u s) a u := by
+  have haux : ∀ {a b : ObjId}, Reach G a b → b = u → Reach (graphWithoutSlot G u s) a u := by
+    intro a b h
+    induction h with
+    | refl => intro hbu; subst hbu; exact Reach.refl _
+    | @step x y _ hadj _ ih =>
+      intro hwu
+      by_cases hxu : x = u
+      · subst hxu; exact Reach.refl x
+      · obtain ⟨e, he, hsrc, hdst⟩ := hadj
+        have he' : e ∈ (graphWithoutSlot G u s).edges :=
+          mem_graphWithoutSlot_edges.mpr ⟨he, fun h => hxu (hsrc ▸ h.1)⟩
+        exact Reach.step ⟨e, he', hsrc, hdst⟩ (ih hwu)
+  intro a h
+  exact haux h rfl
+
+/-- **External-Root Receiver Anchor (`StoreCopy` / `ClearSlot`)** (`SPEC.md` §2.3–§2.4, E4):
+    Receiver `u` is live and reachable in `G_heap(σ)` from an owning external root `r ∈ supp(R)`
+    along a directed path completely independent of the overwritten slot `(u, s)`.
+    Corresponds at runtime to caller root retention, R8c borrow anchoring, and
+    `INLINE_MUT_PINNED_ROOTS`. -/
+def ReceiverExternalRootAnchor (TG : TypeGraph) (σ : SafeState) (u : ObjId) (s : SlotId) : Prop :=
+  u ∈ σ.liveIds ∧
+  ∃ r, σ.rootSupp r ∧ Reach (graphWithoutSlot (σ.G_heap TG) u s) r u
+
+/-- Characterization: `ReceiverExternalRootAnchor TG σ u s ↔ SafeState.Reach_heap TG σ u`
+    (any external root path to `u` truncates at first hit of `u`, avoiding slot `(u, s)`). -/
+theorem receiverExternalRootAnchor_iff_reach_heap {TG : TypeGraph} {σ : SafeState}
+    {u : ObjId} {s : SlotId} :
+    ReceiverExternalRootAnchor TG σ u s ↔ SafeState.Reach_heap TG σ u := by
+  constructor
+  · rintro ⟨hu_live, r, hr, hreach⟩
+    exact ⟨hu_live, r, hr, hreach.mono fun e he => (List.mem_filter.mp he).1⟩
+  · rintro ⟨hu_live, r, hr, hreach⟩
+    exact ⟨hu_live, r, hr, reach_avoiding_target_slot hreach⟩
+
+/-- Direct owning root retention (`σ.roots u ≥ 1`, e.g. caller root or `INLINE_MUT_PINNED_ROOTS`)
+    immediately establishes `ReceiverExternalRootAnchor`. -/
+theorem receiverExternalRootAnchor_of_direct_root {TG : TypeGraph} {σ : SafeState}
+    {u : ObjId} {s : SlotId} (hu_live : u ∈ σ.liveIds) (hroot : σ.roots u ≥ 1) :
+    ReceiverExternalRootAnchor TG σ u s :=
+  ⟨hu_live, u, hroot, Reach.refl u⟩
+
 /-! ### Explicit Micro-Steps `μ_1 .. μ_5` (`SPEC.md` §2.1 & §2.3) -/
 
 /-- `μ_1` for `StoreCopy` (`retain_new = 1`): retain `y` if non-immortal `ptr(v)`. -/
@@ -1408,6 +1470,78 @@ def micro1_move (σ : SafeState) (y : Val) : SafeState :=
   match y with
   | Val.ptr v => σ.decRoot v
   | _ => σ
+
+/-- **Receiver Liveness Anchor for `StoreMove(u, s, y)`** (`SPEC.md` §2.3–§2.4, E4):
+    Either:
+    1. *(External-root anchor in `R'` independent of slot `(u, s)`)*: `u` is live and reachable in
+       `G_heap(σ)` along a path avoiding the overwritten slot `(u, s)` from an owning root
+       `r ∈ supp(R')` surviving `μ_1`'s linear consumption of `y` (caller root retention / R8c
+       borrow anchoring distinct from the moved root / `INLINE_MUT_PINNED_ROOTS`); OR
+    2. *(Self-move anchor)*: `y = Val.ptr u` (`StoreMove(u, s, u)`), where `μ_3` writes the new
+       self-edge `(u, s, u)` into `G_3`, keeping `inDeg(G_3, u) ≥ 1` so `u` survives `μ_4`. -/
+def ReceiverMoveAnchor (TG : TypeGraph) (σ : SafeState) (u : ObjId) (s : SlotId) (y : Val) : Prop :=
+  (u ∈ σ.liveIds ∧
+    ∃ r, (micro1_move σ y).rootSupp r ∧ Reach (graphWithoutSlot (σ.G_heap TG) u s) r u) ∨
+  (y = Val.ptr u ∧ u ∈ σ.liveIds)
+
+/-- Constructing `ReceiverMoveAnchor` from any root `r ∈ supp(R')` reaching `u` in `G_heap(σ)`. -/
+theorem receiverMoveAnchor_of_post_consume_root {TG : TypeGraph} {σ : SafeState}
+    {u r : ObjId} {s : SlotId} {y : Val}
+    (hu_live : u ∈ σ.liveIds) (hr1 : (micro1_move σ y).rootSupp r)
+    (hreach : Reach (σ.G_heap TG) r u) :
+    ReceiverMoveAnchor TG σ u s y :=
+  Or.inl ⟨hu_live, r, hr1, reach_avoiding_target_slot hreach⟩
+
+/-- Constructing `ReceiverMoveAnchor` from an owning root `r` distinct from the moved value
+    (or held with multiplicity `≥ 2` in `R`). -/
+theorem receiverMoveAnchor_of_distinct_root {TG : TypeGraph} {σ : SafeState}
+    {u r : ObjId} {s : SlotId} {y : Val}
+    (hu_live : u ∈ σ.liveIds) (hr : σ.roots r ≥ 1)
+    (hsurv : ∀ v, y = Val.ptr v → r ≠ v ∨ σ.roots v ≥ 2)
+    (hreach : Reach (σ.G_heap TG) r u) :
+    ReceiverMoveAnchor TG σ u s y := by
+  refine receiverMoveAnchor_of_post_consume_root hu_live ?_ hreach
+  unfold SafeState.rootSupp micro1_move SafeState.decRoot
+  cases y with
+  | null => exact hr
+  | scalar => exact hr
+  | ptr v =>
+    dsimp only
+    by_cases hrv : r = v
+    · subst hrv
+      simp only [ite_true]
+      rcases hsurv r rfl with hne | hge2
+      · exact absurd rfl hne
+      · omega
+    · simp only [hrv, ite_false]; exact hr
+
+/-- Constructing `ReceiverMoveAnchor` for self-move `StoreMove(u, s, u)` (`y = Val.ptr u`). -/
+theorem receiverMoveAnchor_of_self_move {TG : TypeGraph} {σ : SafeState}
+    {u : ObjId} {s : SlotId} {y : Val}
+    (hy : y = Val.ptr u) (hu_live : u ∈ σ.liveIds) :
+    ReceiverMoveAnchor TG σ u s y :=
+  Or.inr ⟨hy, hu_live⟩
+
+/-- Under `StoreMove`'s root precondition `hy_root`, `ReceiverMoveAnchor` always implies
+    pre-store external-root reachability `SafeState.Reach_heap TG σ u`. -/
+theorem receiverMoveAnchor_implies_pre_reach {TG : TypeGraph} {σ : SafeState}
+    {u : ObjId} {s : SlotId} {y : Val}
+    (hy_root : ∀ v, y = Val.ptr v → σ.roots v ≥ 1)
+    (hanchor : ReceiverMoveAnchor TG σ u s y) :
+    SafeState.Reach_heap TG σ u := by
+  rcases hanchor with ⟨hu_live, r, hr1, hreach⟩ | ⟨hy_eq, hu_live⟩
+  · refine ⟨hu_live, r, ?_, hreach.mono fun e he => (List.mem_filter.mp he).1⟩
+    unfold SafeState.rootSupp at hr1 ⊢
+    unfold micro1_move SafeState.decRoot at hr1
+    cases y with
+    | null => exact hr1
+    | scalar => exact hr1
+    | ptr v =>
+      dsimp only at hr1
+      by_cases hrv : r = v
+      · subst hrv; simp only [ite_true] at hr1; omega
+      · simp only [hrv, ite_false] at hr1; exact hr1
+  · exact ⟨hu_live, u, hy_root u hy_eq, Reach.refl u⟩
 
 /-- `μ_2`: pure load of the overwritten old slot value `z_old := H(u).slots(s)`. -/
 def micro2_loadOld (σ : SafeState) (u : ObjId) (s : SlotId) : Option Val :=
@@ -1582,8 +1716,7 @@ inductive MutatorStep (TG : TypeGraph) : SafeState → SafeState → Prop where
       (hs : s ∈ TG.strongSlots ru.ty)
       (hy : ∀ v, y = Val.ptr v → v ∈ σ.liveIds)
       (hty : StoreTypeCompat TG σ u y)
-      (hlive : SafeState.Reach_heap TG (micro3_overwrite (micro1_copy σ y) u s y) u ∨
-               Adj ((micro3_overwrite (micro1_copy σ y) u s y).G_heap TG) u u) :
+      (hanchor : ReceiverExternalRootAnchor TG σ u s) :
       MutatorStep TG σ (execStoreCopy TG σ u s y π)
   | storeMove {σ : SafeState} {u : ObjId} {ru : ObjRecord} {s : SlotId} {y : Val}
       (π : StoreBarrierPolicy)
@@ -1591,8 +1724,7 @@ inductive MutatorStep (TG : TypeGraph) : SafeState → SafeState → Prop where
       (hs : s ∈ TG.strongSlots ru.ty)
       (hy_root : ∀ v, y = Val.ptr v → σ.roots v ≥ 1)
       (hty : StoreTypeCompat TG σ u y)
-      (hlive : SafeState.Reach_heap TG (micro3_overwrite (micro1_move σ y) u s y) u ∨
-               Adj ((micro3_overwrite (micro1_move σ y) u s y).G_heap TG) u u) :
+      (hanchor : ReceiverMoveAnchor TG σ u s y) :
       MutatorStep TG σ (execStoreMove TG σ u s y π)
   | storeMoveNullOrOOB {σ : SafeState} {y : Val}
       (hy_root : ∀ v, y = Val.ptr v → σ.roots v ≥ 1) :
@@ -1600,8 +1732,7 @@ inductive MutatorStep (TG : TypeGraph) : SafeState → SafeState → Prop where
   | clearSlot {σ : SafeState} {u : ObjId} {ru : ObjRecord} {s : SlotId}
       (hu : σ.heap u = some ru) (harc : ru.immortal = false)
       (hs : s ∈ TG.strongSlots ru.ty)
-      (hlive : SafeState.Reach_heap TG (micro3_overwrite σ u s Val.null) u ∨
-               Adj ((micro3_overwrite σ u s Val.null).G_heap TG) u u) :
+      (hanchor : ReceiverExternalRootAnchor TG σ u s) :
       MutatorStep TG σ (execClearSlot TG σ u s)
   | weakDowngrade {σ : SafeState} {o : ObjId} {cbFresh : WeakId}
       (ho_arc : σ.isArc o = true) (hfresh : cbFresh ∉ σ.weakIds) :
@@ -2996,49 +3127,6 @@ private theorem weakRelease_preserves_structural {TG : TypeGraph} {σ : SafeStat
               exact hs.i6_type_graph e he0 ru0 rv0 hru0 hrv0 hnp
           }
 
-/-- **Theorem 1 (Conservation of ARC Accounting & Structural Preservation)** (`SPEC.md` §2.4):
-    For every well-formed state `σ` satisfying `WF TG σ` (indeed even `StructuralWF TG σ`) and
-    every mutator transition `σ -> σ'` in §2.3 — exhaustively covering `Alloc`, `AddRoot`,
-    `DropRoot`, `StoreCopy` (Parts A1–A3), `StoreMove` (Parts B0–B3 including self-overwrite
-    and `u.s = move(u)`), `ClearSlot`, `WeakDowngrade`, `WeakUpgrade`, and `WeakRelease` —
-    the post-state `σ'` satisfies all structural invariants **(I1), (I2), (I3), (I4), and (I6)**. -/
-theorem theorem_1_arc_preservation {TG : TypeGraph} {σ σ' : SafeState}
-    (hs : StructuralWF TG σ) (hstep : MutatorStep TG σ σ') :
-    StructuralWF TG σ' := by
-  cases hstep with
-  | alloc hfresh t => exact alloc_preserves_structural hs hfresh t
-  | addRoot ho => exact addRoot_preserves_structural hs ho
-  | dropRoot hroot => exact dropRoot_preserves_structural hs hroot
-  | storeCopy π hu _ hslot hy hty _ =>
-    exact micro4_5_preserves_structural π (storeCopy_preRelease hs hu hslot hy hty)
-  | storeMove π hu _ hslot hy_root hty _ =>
-    exact micro4_5_preserves_structural π (storeMove_preRelease hs hu hslot hy_root hty)
-  | @storeMoveNullOrOOB y hy_root =>
-    unfold execStoreMoveNullOrOOB
-    cases y with
-    | null => exact hs
-    | scalar => exact hs
-    | ptr v => exact dropRoot_preserves_structural hs (hy_root v rfl)
-  | @clearSlot u _ _ hu _ hslot _ =>
-    exact micro4_5_preserves_structural (u := u) (y := Val.null) .elide
-      (storeCopy_preRelease hs hu hslot (fun _ h => by cases h) (fun _ _ _ _ h => by cases h))
-  | weakDowngrade ho_arc hfresh =>
-    exact weakDowngrade_preserves_structural hs ho_arc hfresh
-  | @weakUpgrade cb hcb =>
-    unfold execWeakUpgrade
-    cases hwr : σ.weakCB cb with
-    | none => exact hs
-    | some wr =>
-      cases wr with
-      | mk tar cnt =>
-        cases tar with
-        | none => exact hs
-        | some o =>
-          have ho_arc := (hs.i3_weak_closure cb ⟨some o, cnt⟩ hwr).2 o rfl
-          exact addRoot_preserves_structural hs (SafeState.isArc_mem_liveIds ho_arc)
-  | weakRelease hcb hflag =>
-    exact weakRelease_preserves_structural hs hcb hflag
-
 /-- Receiver survival across `μ_4`: whenever receiver `u` is reachable from `R'` or self-anchored
     at `σ_3`, `u` survives `CascadeRelease` in `μ_4` (so `μ_5` never writes a dangling witness). -/
 theorem micro4_receiver_survives {TG : TypeGraph} {σ3 : SafeState} {u : ObjId} {zOld : Option Val}
@@ -3060,6 +3148,262 @@ theorem micro4_receiver_survives {TG : TypeGraph} {σ3 : SafeState} {u : ObjId} 
         have hlem := lemma_1_1_cascadeRelease hpre
         exact hlive.elim (hlem.2.2.2.2.2.2.2.2.2.1 u) (hlem.2.2.2.2.2.2.2.2.2.2.1 u)
       · simp only [hz]; exact hu3
+
+/-- `μ_5` (`micro5_witnessBarrier`) never modifies `liveIds`. -/
+theorem micro5_preserves_liveIds (TG : TypeGraph) (σ4 : SafeState) (u : ObjId) (y : Val)
+    (π : StoreBarrierPolicy) :
+    (micro5_witnessBarrier TG σ4 u y π).liveIds = σ4.liveIds := by
+  unfold micro5_witnessBarrier
+  cases π with
+  | elide => rfl
+  | barrier =>
+    cases y with
+    | null => rfl
+    | scalar => rfl
+    | ptr _ =>
+      dsimp only
+      by_cases hcyc : σ4.isCycObj TG u = true
+      · simp only [hcyc, ite_true]
+        unfold SafeState.recordWitness
+        by_cases hw : u ∈ σ4.sNew ∨ u ∈ σ4.sOld
+        · simp [hw]
+        · simp [hw, SafeState.updateObj]
+      · simp [hcyc]
+
+/-- Basic structural preservation facts for `micro1_copy`. -/
+private theorem micro1_copy_basic (TG : TypeGraph) (σ : SafeState) (y : Val) :
+    (micro1_copy σ y).liveIds = σ.liveIds ∧
+    (micro1_copy σ y).roots = σ.roots ∧
+    (∀ e, e ∈ ((micro1_copy σ y).G_heap TG).edges ↔ e ∈ (σ.G_heap TG).edges) ∧
+    (∀ o, (micro1_copy σ y).witnesses o ↔ σ.witnesses o) ∧
+    (∀ o r, σ.heap o = some r → ∃ r1, (micro1_copy σ y).heap o = some r1 ∧ r1.ty = r.ty) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · unfold micro1_copy
+    cases y with
+    | null => rfl | scalar => rfl
+    | ptr v =>
+      dsimp only
+      cases σ.heap v with
+      | none => rfl
+      | some rv => cases h : rv.immortal <;> simp [h, SafeState.setRc, SafeState.updateObj]
+  · unfold micro1_copy
+    cases y with
+    | null => rfl | scalar => rfl
+    | ptr v =>
+      dsimp only
+      cases σ.heap v with
+      | none => rfl
+      | some rv => cases h : rv.immortal <;> simp [h, SafeState.setRc, SafeState.updateObj]
+  · intro e; unfold micro1_copy
+    cases y with
+    | null => exact Iff.rfl | scalar => exact Iff.rfl
+    | ptr v =>
+      dsimp only
+      cases σ.heap v with
+      | none => exact Iff.rfl
+      | some rv =>
+        cases h : rv.immortal with
+        | false => simp only [h, Bool.false_eq_true, ite_false]; exact SafeState.setRc_G_heap_edges TG σ v (rv.rc + 1) e
+        | true => simp only [h, ite_true]
+  · intro o; unfold micro1_copy SafeState.witnesses
+    cases y with
+    | null => exact Iff.rfl | scalar => exact Iff.rfl
+    | ptr v =>
+      dsimp only
+      cases σ.heap v with
+      | none => exact Iff.rfl
+      | some rv => cases h : rv.immortal <;> simp [h, SafeState.setRc, SafeState.updateObj]
+  · intro o r hr; unfold micro1_copy
+    cases y with
+    | null => exact ⟨r, hr, rfl⟩
+    | scalar => exact ⟨r, hr, rfl⟩
+    | ptr v =>
+      dsimp only
+      cases hv : σ.heap v with
+      | none => exact ⟨r, hr, rfl⟩
+      | some rv =>
+        cases h : rv.immortal with
+        | true => simp only [h, ite_true]; exact ⟨r, hr, rfl⟩
+        | false =>
+          simp only [h, Bool.false_eq_true, ite_false, SafeState.setRc, SafeState.updateObj]
+          by_cases hov : o = v
+          · subst hov; simp only [ite_true, hr, Option.map_some]; exact ⟨_, rfl, rfl⟩
+          · simp only [hov, ite_false]; exact ⟨r, hr, rfl⟩
+
+/-- **E4 Bridge (`StoreCopy` / `ClearSlot`)**: External-root anchoring independent of slot `(u, s)`
+    in pre-store state `σ` implies external-root reachability `u ∈ Reach(σ_3)` right before `μ_4`! -/
+theorem receiverExternalRootAnchor_implies_sigma3_copy {TG : TypeGraph} {σ : SafeState}
+    {u : ObjId} {ru : ObjRecord} (hu : σ.heap u = some ru)
+    {s : SlotId} (hslot : s ∈ TG.strongSlots ru.ty) (y : Val)
+    (hanchor : ReceiverExternalRootAnchor TG σ u s) :
+    SafeState.Reach_heap TG (micro3_overwrite (micro1_copy σ y) u s y) u := by
+  obtain ⟨hu_live, r, hr, hreach⟩ := hanchor
+  obtain ⟨h1_live, h1_roots, h1_edges, _, h1_heap⟩ := micro1_copy_basic TG σ y
+  obtain ⟨ru1, hru1, hty1⟩ := h1_heap u ru hu
+  have hslot1 : s ∈ TG.strongSlots ru1.ty := hty1 ▸ hslot
+  refine ⟨?_, r, ?_, ?_⟩
+  · simpa [SafeState.G_heap, micro3_overwrite, SafeState.setSlot, SafeState.updateObj, h1_live] using hu_live
+  · unfold SafeState.rootSupp at hr ⊢
+    simpa [micro3_overwrite, SafeState.setSlot, SafeState.updateObj, h1_roots] using hr
+  · refine hreach.mono fun e he => ?_
+    have ⟨he0, hnot⟩ := mem_graphWithoutSlot_edges.mp he
+    exact (SafeState.setSlot_G_heap_edges TG (micro1_copy σ y) hru1 hslot1 y e).mpr
+      (Or.inr ⟨(h1_edges e).mpr he0, hnot⟩)
+
+/-- **E4 Bridge (`StoreMove`)**: Pre-store `ReceiverMoveAnchor TG σ u s y` implies receiver `u`
+    is either root-reachable in `σ_3` from `supp(R')` OR self-anchored by the new self-edge
+    `(u, s, u)` in `G_3` right before `μ_4`! -/
+theorem receiverMoveAnchor_implies_sigma3_move {TG : TypeGraph} {σ : SafeState}
+    {u : ObjId} {ru : ObjRecord} (hu : σ.heap u = some ru)
+    {s : SlotId} (hslot : s ∈ TG.strongSlots ru.ty) {y : Val}
+    (hanchor : ReceiverMoveAnchor TG σ u s y) :
+    SafeState.Reach_heap TG (micro3_overwrite (micro1_move σ y) u s y) u ∨
+    Adj ((micro3_overwrite (micro1_move σ y) u s y).G_heap TG) u u := by
+  let σ1 := micro1_move σ y
+  have h1_live : σ1.liveIds = σ.liveIds := by unfold σ1 micro1_move; cases y <;> rfl
+  have h1_heap : σ1.heap = σ.heap := by unfold σ1 micro1_move; cases y <;> rfl
+  have h1_edges : ∀ e, e ∈ (σ1.G_heap TG).edges ↔ e ∈ (σ.G_heap TG).edges := by
+    intro e; unfold σ1 micro1_move; cases y <;> exact Iff.rfl
+  have hu1 : σ1.heap u = some ru := h1_heap ▸ hu
+  rcases hanchor with ⟨hu_live, r, hr1, hreach⟩ | ⟨hy_eq, hu_live⟩
+  · apply Or.inl
+    refine ⟨?_, r, ?_, ?_⟩
+    · change u ∈ σ1.liveIds; rw [h1_live]; exact hu_live
+    · simpa [SafeState.rootSupp, micro3_overwrite, SafeState.setSlot, SafeState.updateObj] using hr1
+    · refine hreach.mono fun e he => ?_
+      have ⟨he0, hnot⟩ := mem_graphWithoutSlot_edges.mp he
+      exact (SafeState.setSlot_G_heap_edges TG σ1 hu1 hslot y e).mpr
+        (Or.inr ⟨(h1_edges e).mpr he0, hnot⟩)
+  · apply Or.inr
+    refine ⟨⟨u, s, u⟩, ?_, rfl, rfl⟩
+    exact (SafeState.setSlot_G_heap_edges TG σ1 hu1 hslot y ⟨u, s, u⟩).mpr
+      (Or.inl ⟨rfl, rfl, hy_eq, h1_live ▸ hu_live⟩)
+
+/-- **Theorem 1 (`StoreCopy` Accounting & Explicit Receiver Survival Across `μ_4`)** (`SPEC.md` §2.4, E4):
+    Under `StructuralWF TG σ` and the explicit external-root receiver anchoring precondition
+    `ReceiverExternalRootAnchor TG σ u s`, `StoreCopy` guarantees:
+    1. `StructuralWF TG σ'` (I1–I4, I6);
+    2. `u ∈ Reach(σ_3)` right before `μ_4`;
+    3. `u ∈ V(σ_4)` immediately after `CascadeRelease` in `μ_4` (preventing `z_old` freeing `u` before `μ_5`);
+    4. `u ∈ V(σ')` after `μ_5`. -/
+theorem theorem_1_storeCopy_preservation {TG : TypeGraph} {σ : SafeState}
+    (hs : StructuralWF TG σ)
+    {u : ObjId} {ru : ObjRecord} {s : SlotId} {y : Val} (π : StoreBarrierPolicy)
+    (hu : σ.heap u = some ru) (hslot : s ∈ TG.strongSlots ru.ty)
+    (hy : ∀ v, y = Val.ptr v → v ∈ σ.liveIds)
+    (hty : StoreTypeCompat TG σ u y)
+    (hanchor : ReceiverExternalRootAnchor TG σ u s) :
+    let σ1 := micro1_copy σ y
+    let zOld := micro2_loadOld σ1 u s
+    let σ3 := micro3_overwrite σ1 u s y
+    let σ4 := micro4_releaseOld TG σ3 zOld
+    let σ' := execStoreCopy TG σ u s y π
+    StructuralWF TG σ' ∧
+    SafeState.Reach_heap TG σ3 u ∧
+    u ∈ σ4.liveIds ∧
+    u ∈ σ'.liveIds := by
+  intro σ1 zOld σ3 σ4 σ'
+  have hpre := storeCopy_preRelease hs hu hslot hy hty
+  have hsw : StructuralWF TG σ' := micro4_5_preserves_structural (u := u) (y := y) π hpre
+  have hreach3 : SafeState.Reach_heap TG σ3 u :=
+    receiverExternalRootAnchor_implies_sigma3_copy hu hslot y hanchor
+  have hu4 : u ∈ σ4.liveIds := micro4_receiver_survives hpre (Or.inl hreach3)
+  have hu5 : u ∈ σ'.liveIds := by
+    change u ∈ (micro5_witnessBarrier TG σ4 u y π).liveIds
+    rw [micro5_preserves_liveIds]
+    exact hu4
+  exact ⟨hsw, hreach3, hu4, hu5⟩
+
+/-- **Theorem 1 (`StoreMove` Accounting & Explicit Receiver Survival Across `μ_4`)** (`SPEC.md` §2.4, E4):
+    Under `StructuralWF TG σ` and the explicit receiver anchor `ReceiverMoveAnchor TG σ u s y`
+    (external root path in `R'` independent of `(u, s)` OR self-move `y = Val.ptr u`), `StoreMove`
+    guarantees `StructuralWF TG σ'`, `u` anchored in `σ_3`, `u ∈ V(σ_4)` after `μ_4`, and `u ∈ V(σ')`. -/
+theorem theorem_1_storeMove_preservation {TG : TypeGraph} {σ : SafeState}
+    (hs : StructuralWF TG σ)
+    {u : ObjId} {ru : ObjRecord} {s : SlotId} {y : Val} (π : StoreBarrierPolicy)
+    (hu : σ.heap u = some ru) (hslot : s ∈ TG.strongSlots ru.ty)
+    (hy_root : ∀ v, y = Val.ptr v → σ.roots v ≥ 1)
+    (hty : StoreTypeCompat TG σ u y)
+    (hanchor : ReceiverMoveAnchor TG σ u s y) :
+    let σ1 := micro1_move σ y
+    let zOld := micro2_loadOld σ1 u s
+    let σ3 := micro3_overwrite σ1 u s y
+    let σ4 := micro4_releaseOld TG σ3 zOld
+    let σ' := execStoreMove TG σ u s y π
+    StructuralWF TG σ' ∧
+    (SafeState.Reach_heap TG σ3 u ∨ Adj (σ3.G_heap TG) u u) ∧
+    u ∈ σ4.liveIds ∧
+    u ∈ σ'.liveIds := by
+  intro σ1 zOld σ3 σ4 σ'
+  have hpre := storeMove_preRelease hs hu hslot hy_root hty
+  have hsw : StructuralWF TG σ' := micro4_5_preserves_structural (u := u) (y := y) π hpre
+  have hlive3 := receiverMoveAnchor_implies_sigma3_move hu hslot hanchor
+  have hu4 : u ∈ σ4.liveIds := micro4_receiver_survives hpre hlive3
+  have hu5 : u ∈ σ'.liveIds := by
+    change u ∈ (micro5_witnessBarrier TG σ4 u y π).liveIds
+    rw [micro5_preserves_liveIds]
+    exact hu4
+  exact ⟨hsw, hlive3, hu4, hu5⟩
+
+/-- **Theorem 1 (`ClearSlot` Accounting & Explicit Receiver Survival Across `μ_4`)** (`SPEC.md` §2.4, E4). -/
+theorem theorem_1_clearSlot_preservation {TG : TypeGraph} {σ : SafeState}
+    (hs : StructuralWF TG σ)
+    {u : ObjId} {ru : ObjRecord} {s : SlotId}
+    (hu : σ.heap u = some ru) (hslot : s ∈ TG.strongSlots ru.ty)
+    (hanchor : ReceiverExternalRootAnchor TG σ u s) :
+    let σ3 := micro3_overwrite σ u s Val.null
+    let σ4 := micro4_releaseOld TG σ3 (micro2_loadOld σ u s)
+    let σ' := execClearSlot TG σ u s
+    StructuralWF TG σ' ∧
+    SafeState.Reach_heap TG σ3 u ∧
+    u ∈ σ4.liveIds ∧
+    u ∈ σ'.liveIds :=
+  theorem_1_storeCopy_preservation hs .elide hu hslot
+    (fun _ h => by cases h) (fun _ _ _ _ h => by cases h) hanchor
+
+/-- **Theorem 1 (Conservation of ARC Accounting & Structural Preservation)** (`SPEC.md` §2.4):
+    For every well-formed state `σ` satisfying `WF TG σ` (indeed even `StructuralWF TG σ`) and
+    every mutator transition `σ -> σ'` in §2.3 — exhaustively covering `Alloc`, `AddRoot`,
+    `DropRoot`, `StoreCopy` (Parts A1–A3, with explicit `ReceiverExternalRootAnchor`), `StoreMove`
+    (Parts B0–B3 including self-overwrite and `u.s = move(u)`, with explicit `ReceiverMoveAnchor`),
+    `ClearSlot`, `WeakDowngrade`, `WeakUpgrade`, and `WeakRelease` — the post-state `σ'` satisfies
+    all structural invariants **(I1), (I2), (I3), (I4), and (I6)** (and for every store/clearSlot,
+    receiver `u` provably survives `μ_4` and `μ_5`). -/
+theorem theorem_1_arc_preservation {TG : TypeGraph} {σ σ' : SafeState}
+    (hs : StructuralWF TG σ) (hstep : MutatorStep TG σ σ') :
+    StructuralWF TG σ' := by
+  cases hstep with
+  | alloc hfresh t => exact alloc_preserves_structural hs hfresh t
+  | addRoot ho => exact addRoot_preserves_structural hs ho
+  | dropRoot hroot => exact dropRoot_preserves_structural hs hroot
+  | storeCopy π hu _ hslot hy hty hanchor =>
+    exact (theorem_1_storeCopy_preservation hs π hu hslot hy hty hanchor).1
+  | storeMove π hu _ hslot hy_root hty hanchor =>
+    exact (theorem_1_storeMove_preservation hs π hu hslot hy_root hty hanchor).1
+  | @storeMoveNullOrOOB y hy_root =>
+    unfold execStoreMoveNullOrOOB
+    cases y with
+    | null => exact hs
+    | scalar => exact hs
+    | ptr v => exact dropRoot_preserves_structural hs (hy_root v rfl)
+  | @clearSlot u _ _ hu _ hslot hanchor =>
+    exact (theorem_1_clearSlot_preservation hs hu hslot hanchor).1
+  | weakDowngrade ho_arc hfresh =>
+    exact weakDowngrade_preserves_structural hs ho_arc hfresh
+  | @weakUpgrade cb hcb =>
+    unfold execWeakUpgrade
+    cases hwr : σ.weakCB cb with
+    | none => exact hs
+    | some wr =>
+      cases wr with
+      | mk tar cnt =>
+        cases tar with
+        | none => exact hs
+        | some o =>
+          have ho_arc := (hs.i3_weak_closure cb ⟨some o, cnt⟩ hwr).2 o rfl
+          exact addRoot_preserves_structural hs (SafeState.isArc_mem_liveIds ho_arc)
+  | weakRelease hcb hflag =>
+    exact weakRelease_preserves_structural hs hcb hflag
 
 /-- **DFVS Preservation Across `μ_1 .. μ_5` for Any Barrier Store** (`SPEC.md` §2.4 closing note):
     Whenever `σ` satisfies `WF TG σ` and a `StoreCopy` or `StoreMove` runs with `π = .barrier`
@@ -3215,6 +3559,340 @@ theorem store_barrier_preserves_wf {TG : TypeGraph} {σ σ1 σ3 : SafeState}
         · exact hnd ((hW5 e.dst).mpr (Or.inl hw))
         · exact hnd ((hW5 e.dst).mpr (Or.inr heq))
     exact h4_dfvs_and_w.1 v (hcyc.mono hE)
+
+/-- **Full `WF` Preservation + Receiver Survival for Barrier `StoreCopy`** (`SPEC.md` §2.4, E4):
+    Directly takes the pre-store `ReceiverExternalRootAnchor TG σ u s` precondition, proving full
+    `WF TG σ'` (including `(I5)` `IsDFVS`) and explicit survival `u ∈ V(σ_4) ∧ u ∈ V(σ')`. -/
+theorem storeCopy_barrier_preserves_wf {TG : TypeGraph} {σ : SafeState}
+    (hwf : WF TG σ) {u : ObjId} {ru : ObjRecord} {s : SlotId} {y : Val}
+    (hu : σ.heap u = some ru) (hslot : s ∈ TG.strongSlots ru.ty)
+    (hy : ∀ v, y = Val.ptr v → v ∈ σ.liveIds)
+    (hty : StoreTypeCompat TG σ u y)
+    (hanchor : ReceiverExternalRootAnchor TG σ u s)
+    (hcyc_if_ptr : ∀ v, y = Val.ptr v → σ.isCycObj TG u = true) :
+    let σ1 := micro1_copy σ y
+    let zOld := micro2_loadOld σ1 u s
+    let σ3 := micro3_overwrite σ1 u s y
+    let σ4 := micro4_releaseOld TG σ3 zOld
+    let σ' := execStoreCopy TG σ u s y .barrier
+    WF TG σ' ∧ u ∈ σ4.liveIds ∧ u ∈ σ'.liveIds := by
+  intro σ1 zOld σ3 σ4 σ'
+  obtain ⟨h1_live, _, h1_edges, h1_w, h1_heap⟩ := micro1_copy_basic TG σ y
+  have hpre := storeCopy_preRelease hwf.toStructural hu hslot hy hty
+  have hlive3 : SafeState.Reach_heap TG σ3 u ∨ Adj (σ3.G_heap TG) u u :=
+    Or.inl (receiverExternalRootAnchor_implies_sigma3_copy hu hslot y hanchor)
+  have hwf' : WF TG σ' :=
+    store_barrier_preserves_wf hwf hu hslot h1_edges h1_live h1_w (h1_heap u ru hu) rfl zOld hpre hlive3 hcyc_if_ptr
+  have ⟨_, _, hu4, hu5⟩ := theorem_1_storeCopy_preservation hwf.toStructural .barrier hu hslot hy hty hanchor
+  exact ⟨hwf', hu4, hu5⟩
+
+/-- **Full `WF` Preservation + Receiver Survival for Barrier `StoreMove`** (`SPEC.md` §2.4, E4):
+    Directly takes the pre-store `ReceiverMoveAnchor TG σ u s y` precondition (external root in `R'`
+    independent of `(u, s)` OR self-move `y = Val.ptr u`), proving full `WF TG σ'` (including `(I5)`)
+    and explicit survival `u ∈ V(σ_4) ∧ u ∈ V(σ')`. -/
+theorem storeMove_barrier_preserves_wf {TG : TypeGraph} {σ : SafeState}
+    (hwf : WF TG σ) {u : ObjId} {ru : ObjRecord} {s : SlotId} {y : Val}
+    (hu : σ.heap u = some ru) (hslot : s ∈ TG.strongSlots ru.ty)
+    (hy_root : ∀ v, y = Val.ptr v → σ.roots v ≥ 1)
+    (hty : StoreTypeCompat TG σ u y)
+    (hanchor : ReceiverMoveAnchor TG σ u s y)
+    (hcyc_if_ptr : ∀ v, y = Val.ptr v → σ.isCycObj TG u = true) :
+    let σ1 := micro1_move σ y
+    let zOld := micro2_loadOld σ1 u s
+    let σ3 := micro3_overwrite σ1 u s y
+    let σ4 := micro4_releaseOld TG σ3 zOld
+    let σ' := execStoreMove TG σ u s y .barrier
+    WF TG σ' ∧ u ∈ σ4.liveIds ∧ u ∈ σ'.liveIds := by
+  intro σ1 zOld σ3 σ4 σ'
+  have h1_live : σ1.liveIds = σ.liveIds := by unfold σ1 micro1_move; cases y <;> rfl
+  have h1_heap : σ1.heap = σ.heap := by unfold σ1 micro1_move; cases y <;> rfl
+  have h1_edges : ∀ e, e ∈ (σ1.G_heap TG).edges ↔ e ∈ (σ.G_heap TG).edges := by
+    intro e; unfold σ1 micro1_move; cases y <;> exact Iff.rfl
+  have h1_w : ∀ o, σ1.witnesses o ↔ σ.witnesses o := by
+    intro o; unfold σ1 micro1_move SafeState.witnesses; cases y <;> exact Iff.rfl
+  have hpre := storeMove_preRelease hwf.toStructural hu hslot hy_root hty
+  have hlive3 := receiverMoveAnchor_implies_sigma3_move hu hslot hanchor
+  have hwf' : WF TG σ' :=
+    store_barrier_preserves_wf hwf hu hslot h1_edges h1_live h1_w ⟨ru, h1_heap ▸ hu, rfl⟩ rfl zOld hpre hlive3 hcyc_if_ptr
+  have ⟨_, _, hu4, hu5⟩ := theorem_1_storeMove_preservation hwf.toStructural .barrier hu hslot hy_root hty hanchor
+  exact ⟨hwf', hu4, hu5⟩
+
+/-! ### 2.7.1 Machine-Checked Necessity Counterexample for E4 Receiver Anchoring -/
+
+section E4NecessityCounterexample
+
+/-- Minimal 1-class cyclic type graph (`Node = 0`, `vTop = 1`, single strong slot `0`) for E4. -/
+private def e4NodeGraph : MultiGraph TypeId Unit where
+  verts := [0, 1]
+  edges := [⟨0, (), 0⟩, ⟨1, (), 0⟩, ⟨1, (), 1⟩]
+  verts_nodup := by decide
+  edges_nodup := by decide
+  edges_valid := by decide
+
+private theorem e4NodeGraph_reach_zero : ∀ w, Reach e4NodeGraph 0 w → w = 0 := by
+  have haux : ∀ a w, Reach e4NodeGraph a w → a = 0 → w = 0 := by
+    intro a w hr
+    induction hr with
+    | refl => exact id
+    | step hadj _ ih =>
+      intro ha; subst ha
+      obtain ⟨e, he, hsrc, hdst⟩ := hadj
+      simp only [e4NodeGraph, List.mem_cons, List.not_mem_nil, or_false] at he
+      rcases he with rfl | rfl | rfl
+      · exact ih hdst.symm
+      · simp at hsrc
+      · simp at hsrc
+  intro w hr; exact haux 0 w hr rfl
+
+private def e4NodeTG : TypeGraph where
+  graph := e4NodeGraph
+  vTop := 1
+  vTop_mem := by decide
+  universal_fanout := by
+    intro v hv
+    simp only [e4NodeGraph, List.mem_cons, List.not_mem_nil, or_false] at hv
+    rcases hv with rfl | rfl
+    · exact ⟨⟨1, (), 0⟩, by decide, rfl, rfl⟩
+    · exact ⟨⟨1, (), 1⟩, by decide, rfl, rfl⟩
+  isPrimLeaf := fun t => decide (t ≥ 2)
+  primDepth := fun _ => 0
+  isLeaf := fun t => decide (t ≥ 2)
+  strongSlots := fun t => if t = 0 then [0] else []
+  strongSlots_nodup := fun t => by by_cases h : t = 0 <;> simp [h]
+  prim_zero_no_slots := fun t hprim _ => by
+    have hne : t ≠ 0 := fun h0 => by subst h0; simp at hprim
+    simp [hne]
+  alpha := fun t => if t = 0 then 0 else 1
+  alpha_mem := fun t _ => by by_cases h : t = 0 <;> simp [e4NodeGraph, h]
+  alpha_vTop := by decide
+  superClass := fun _ => none
+  superClass_non_prim := fun _ _ h => by cases h
+  subtype_edge := fun _ _ h => by cases h
+  sccId := fun v => if v = 0 then 1 else 0
+  isCyclicScc := fun _ => true
+  scc_universal := by decide
+  isCyclic_universal := rfl
+  scc_spec := by
+    intro u hu v hv
+    simp only [e4NodeGraph, List.mem_cons, List.not_mem_nil, or_false] at hu hv
+    rcases hu with rfl | rfl <;> rcases hv with rfl | rfl
+    · simp; exact ⟨Reach.refl _, Reach.refl _⟩
+    · simp only [ite_true, show (1 : TypeId) ≠ 0 by decide, ite_false]
+      exact ⟨(fun h => by cases h), (fun ⟨h01, _⟩ => by cases e4NodeGraph_reach_zero 1 h01)⟩
+    · simp only [show (1 : TypeId) ≠ 0 by decide, ite_false, ite_true]
+      exact ⟨(fun h => by cases h), (fun ⟨_, h01⟩ => by cases e4NodeGraph_reach_zero 1 h01)⟩
+    · simp; exact ⟨Reach.refl _, Reach.refl _⟩
+  isCyclic_spec := by
+    intro u hu
+    simp only [e4NodeGraph, List.mem_cons, List.not_mem_nil, or_false] at hu
+    rcases hu with rfl | rfl
+    · simp only [true_iff]; exact ReachPlus.single ⟨⟨0, (), 0⟩, by decide, rfl, rfl⟩
+    · simp only [true_iff]; exact ReachPlus.single ⟨⟨1, (), 1⟩, by decide, rfl, rfl⟩
+  prim_implies_leaf := fun _ h => h
+  leaf_no_cyclic_reach := fun t hl hnp => by rw [hl] at hnp; cases hnp
+  leaf_reach_closed := fun t₁ _ hl hnp => by rw [hl] at hnp; cases hnp
+
+/-- Concrete well-formed state demonstrating E4 necessity:
+    - `u = 0` and `z_old = 1` form a 2-cycle `0 -> 1 -> 0` (`rc = 1` each, `W = {0}`, ZERO external roots);
+    - `y = 2` is a separate rooted object (`roots 2 = 1`, `rc 2 = 1`, null slot).
+    Because `u = 0` is anchored ONLY via `z_old = 1`, overwriting `0.slots[0] ← ptr 2` lets `μ_4`
+    (`CascadeRelease([1])`) free `1` and then transitively free `u = 0` BEFORE `μ_5`! -/
+def e4_unanchoredState : SafeState where
+  liveIds := [0, 1, 2]
+  liveIds_nodup := by decide
+  heap := fun o =>
+    if o = 0 then some ⟨0, 1, false, fun s => if s = 0 then some (Val.ptr 1) else none, false, true⟩
+    else if o = 1 then some ⟨0, 1, false, fun s => if s = 0 then some (Val.ptr 0) else none, false, false⟩
+    else if o = 2 then some ⟨0, 1, false, fun s => if s = 0 then some Val.null else none, false, false⟩
+    else none
+  heap_dom := fun o => by
+    by_cases h0 : o = 0
+    · subst h0; simp
+    · by_cases h1 : o = 1
+      · subst h1; simp
+      · by_cases h2 : o = 2
+        · subst h2; simp
+        · simp [h0, h1, h2]
+  roots := fun o => if o = 2 then 1 else 0
+  weakIds := []
+  weakIds_nodup := by decide
+  weakCB := fun _ => none
+  weakCB_dom := fun _ => by simp
+  sNew := [0]
+  sNew_nodup := by decide
+  sOld := []
+  sOld_nodup := by decide
+  allocCtr := 0
+
+private theorem e4_unanchoredState_edges :
+    (e4_unanchoredState.G_heap e4NodeTG).edges = [⟨0, 0, 1⟩, ⟨1, 0, 0⟩] := by
+  decide
+
+/-- **E4 Necessity Theorem (`e4_unanchored_receiver_freed_in_micro4`)**:
+    `e4_unanchoredState` satisfies full `WF e4NodeTG e4_unanchoredState`, yet lacks
+    `ReceiverExternalRootAnchor` for receiver `u = 0`. Executing `StoreCopy(0, 0, ptr 2, .barrier)`
+    without that precondition causes `μ_4` (`CascadeRelease([1])`) to transitively deallocate `u = 0`
+    (`0 ∉ σ_4.liveIds` and `0 ∉ σ'.liveIds`) BEFORE `μ_5` executes! -/
+theorem e4_unanchored_receiver_freed_in_micro4 :
+    let σ1 := micro1_copy e4_unanchoredState (Val.ptr 2)
+    let zOld := micro2_loadOld σ1 0 0
+    let σ3 := micro3_overwrite σ1 0 0 (Val.ptr 2)
+    let σ4 := micro4_releaseOld e4NodeTG σ3 zOld
+    let σ' := execStoreCopy e4NodeTG e4_unanchoredState 0 0 (Val.ptr 2) .barrier
+    WF e4NodeTG e4_unanchoredState ∧
+    ¬ ReceiverExternalRootAnchor e4NodeTG e4_unanchoredState 0 0 ∧
+    0 ∈ e4_unanchoredState.liveIds ∧
+    0 ∉ σ4.liveIds ∧
+    0 ∉ σ'.liveIds := by
+  intro σ1 zOld σ3 σ4 σ'
+  have hin0 : inDeg (e4_unanchoredState.G_heap e4NodeTG) 0 = 1 := by
+    unfold inDeg; rw [e4_unanchoredState_edges]; decide
+  have hin1 : inDeg (e4_unanchoredState.G_heap e4NodeTG) 1 = 1 := by
+    unfold inDeg; rw [e4_unanchoredState_edges]; decide
+  have hin2 : inDeg (e4_unanchoredState.G_heap e4NodeTG) 2 = 0 := by
+    unfold inDeg; rw [e4_unanchoredState_edges]; decide
+  have hwf : WF e4NodeTG e4_unanchoredState := {
+    slots_dom := fun o r hr s => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [e4_unanchoredState, ite_true, Option.some.injEq] at hr; subst hr
+        by_cases hs : s = 0 <;> simp [e4NodeTG, hs]
+      · by_cases h1 : o = 1
+        · subst h1; simp only [e4_unanchoredState, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hr
+          subst hr; by_cases hs : s = 0 <;> simp [e4NodeTG, hs]
+        · by_cases h2 : o = 2
+          · subst h2; simp only [e4_unanchoredState, show (2 : ObjId) ≠ 0 by decide, show (2 : ObjId) ≠ 1 by decide, ite_false, ite_true, Option.some.injEq] at hr
+            subst hr; by_cases hs : s = 0 <;> simp [e4NodeTG, hs]
+          · simp [e4_unanchoredState, h0, h1, h2] at hr
+    i1_arc_accounting := fun o r hr _ => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [e4_unanchoredState, ite_true, Option.some.injEq] at hr; subst hr
+        change 1 = inDeg (e4_unanchoredState.G_heap e4NodeTG) 0 + 0; omega
+      · by_cases h1 : o = 1
+        · subst h1; simp only [e4_unanchoredState, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hr
+          subst hr; change 1 = inDeg (e4_unanchoredState.G_heap e4NodeTG) 1 + 0; omega
+        · by_cases h2 : o = 2
+          · subst h2; simp only [e4_unanchoredState, show (2 : ObjId) ≠ 0 by decide, show (2 : ObjId) ≠ 1 by decide, ite_false, ite_true, Option.some.injEq] at hr
+            subst hr; change 1 = inDeg (e4_unanchoredState.G_heap e4NodeTG) 2 + 1; omega
+          · simp [e4_unanchoredState, h0, h1, h2] at hr
+    i1_immortal := fun o r hr himm => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [e4_unanchoredState, ite_true, Option.some.injEq] at hr; subst hr; cases himm
+      · by_cases h1 : o = 1
+        · subst h1; simp only [e4_unanchoredState, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hr
+          subst hr; cases himm
+        · by_cases h2 : o = 2
+          · subst h2; simp only [e4_unanchoredState, show (2 : ObjId) ≠ 0 by decide, show (2 : ObjId) ≠ 1 by decide, ite_false, ite_true, Option.some.injEq] at hr
+            subst hr; cases himm
+          · simp [e4_unanchoredState, h0, h1, h2] at hr
+    i2_live_pos := fun o r hr => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [e4_unanchoredState, ite_true, Option.some.injEq] at hr; subst hr; decide
+      · by_cases h1 : o = 1
+        · subst h1; simp only [e4_unanchoredState, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hr
+          subst hr; decide
+        · by_cases h2 : o = 2
+          · subst h2; simp only [e4_unanchoredState, show (2 : ObjId) ≠ 0 by decide, show (2 : ObjId) ≠ 1 by decide, ite_false, ite_true, Option.some.injEq] at hr
+            subst hr; decide
+          · simp [e4_unanchoredState, h0, h1, h2] at hr
+    i3_root_closure := fun o ho => by
+      by_cases h2 : o = 2
+      · subst h2; decide
+      · simp [e4_unanchoredState, h2] at ho
+    i3_heap_closure := fun o r s v hr _ hval => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [e4_unanchoredState, ite_true, Option.some.injEq] at hr; subst hr
+        by_cases hs : s = 0
+        · subst hs; simp only [ite_true, Option.some.injEq, Val.ptr.injEq] at hval; subst hval; decide
+        · simp [hs] at hval
+      · by_cases h1 : o = 1
+        · subst h1; simp only [e4_unanchoredState, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hr
+          subst hr
+          by_cases hs : s = 0
+          · subst hs; simp only [ite_true, Option.some.injEq, Val.ptr.injEq] at hval; subst hval; decide
+          · simp [hs] at hval
+        · by_cases h2 : o = 2
+          · subst h2; simp only [e4_unanchoredState, show (2 : ObjId) ≠ 0 by decide, show (2 : ObjId) ≠ 1 by decide, ite_false, ite_true, Option.some.injEq] at hr
+            subst hr; by_cases hs : s = 0 <;> simp [hs] at hval
+          · simp [e4_unanchoredState, h0, h1, h2] at hr
+    i3_weak_closure := fun _ _ h => by simp [e4_unanchoredState] at h
+    i3_weak_unique := fun o r hr => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [e4_unanchoredState, ite_true, Option.some.injEq] at hr; subst hr
+        simp only [Bool.false_eq_true, false_iff]; rintro ⟨_, _, h, _, _⟩; cases h
+      · by_cases h1 : o = 1
+        · subst h1; simp only [e4_unanchoredState, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hr
+          subst hr; simp only [Bool.false_eq_true, false_iff]; rintro ⟨_, _, h, _, _⟩; cases h
+        · by_cases h2 : o = 2
+          · subst h2; simp only [e4_unanchoredState, show (2 : ObjId) ≠ 0 by decide, show (2 : ObjId) ≠ 1 by decide, ite_false, ite_true, Option.some.injEq] at hr
+            subst hr; simp only [Bool.false_eq_true, false_iff]; rintro ⟨_, _, h, _, _⟩; cases h
+          · simp [e4_unanchoredState, h0, h1, h2] at hr
+    i4_disjoint := fun _ ⟨_, h⟩ => by cases h
+    i4_subset_cyc := fun o hw => by
+      rcases hw with h | h
+      · simp only [e4_unanchoredState, List.mem_cons, List.not_mem_nil, or_false] at h
+        subst h; decide
+      · cases h
+    i4_header_bit := fun o r hr => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [e4_unanchoredState, ite_true, Option.some.injEq] at hr; subst hr
+        simp [SafeState.witnesses, e4_unanchoredState]
+      · by_cases h1 : o = 1
+        · subst h1; simp only [e4_unanchoredState, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hr
+          subst hr; simp [SafeState.witnesses, e4_unanchoredState]
+        · by_cases h2 : o = 2
+          · subst h2; simp only [e4_unanchoredState, show (2 : ObjId) ≠ 0 by decide, show (2 : ObjId) ≠ 1 by decide, ite_false, ite_true, Option.some.injEq] at hr
+            subst hr; simp [SafeState.witnesses, e4_unanchoredState]
+          · simp [e4_unanchoredState, h0, h1, h2] at hr
+    i5_dfvs := fun v hcyc => by
+      have hno_edges : (inducedSubgraph (e4_unanchoredState.G_heap e4NodeTG)
+          (fun x => ¬ e4_unanchoredState.witnesses x)).edges = [] := by
+        decide
+      cases hcyc with
+      | single hadj => obtain ⟨e, he, _, _⟩ := hadj; rw [hno_edges] at he; cases he
+      | step hadj _ => obtain ⟨e, he, _, _⟩ := hadj; rw [hno_edges] at he; cases he
+    i6_prim_leaf_closure := fun e he ru _ hru _ hprim => by
+      rw [e4_unanchoredState_edges] at he
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at he
+      rcases he with rfl | rfl
+      · simp only [e4_unanchoredState, ite_true, Option.some.injEq] at hru; subst hru
+        simp [e4NodeTG] at hprim
+      · simp only [e4_unanchoredState, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hru; subst hru
+        simp [e4NodeTG] at hprim
+    i6_type_graph := fun e he ru rv hru hrv _ => by
+      rw [e4_unanchoredState_edges] at he
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at he
+      rcases he with rfl | rfl
+      · simp only [e4_unanchoredState, ite_true, Option.some.injEq] at hru; subst hru
+        simp only [e4_unanchoredState, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hrv; subst hrv
+        exact ⟨by decide, 0, by decide, ⟨⟨0, (), 0⟩, by decide, rfl, rfl⟩, Or.inr (Or.inl rfl)⟩
+      · simp only [e4_unanchoredState, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hru; subst hru
+        simp only [e4_unanchoredState, ite_true, Option.some.injEq] at hrv; subst hrv
+        exact ⟨by decide, 0, by decide, ⟨⟨0, (), 0⟩, by decide, rfl, rfl⟩, Or.inr (Or.inl rfl)⟩
+  }
+  have hnot_anchor : ¬ ReceiverExternalRootAnchor e4NodeTG e4_unanchoredState 0 0 := by
+    rintro ⟨_, r, hr, hreach⟩
+    have hr2 : r = 2 := by
+      unfold SafeState.rootSupp at hr
+      by_cases h2 : r = 2
+      · exact h2
+      · simp [e4_unanchoredState, h2] at hr
+    subst hr2
+    have hreach_full : Reach (e4_unanchoredState.G_heap e4NodeTG) 2 0 :=
+      hreach.mono fun e he => (mem_graphWithoutSlot_edges.mp he).1
+    cases hreach_full with
+    | step hadj _ =>
+      obtain ⟨e, he, hsrc, _⟩ := hadj
+      rw [e4_unanchoredState_edges] at he
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at he
+      rcases he with rfl | rfl <;> simp at hsrc
+  have hdead4 : 0 ∉ σ4.liveIds := by decide
+  have hdead5 : 0 ∉ σ'.liveIds := by
+    change 0 ∉ (micro5_witnessBarrier e4NodeTG σ4 0 (Val.ptr 2) .barrier).liveIds
+    rw [micro5_preserves_liveIds]
+    exact hdead4
+  exact ⟨hwf, hnot_anchor, by decide, hdead4, hdead5⟩
+
+end E4NecessityCounterexample
 
 end MutatorTransitions
 

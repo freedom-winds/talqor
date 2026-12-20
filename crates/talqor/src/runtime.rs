@@ -1238,6 +1238,68 @@ pub struct RuntimeCounters {
     pub gc_reclaimed_bytes: u64,
     pub sscc_minor_backoff_doublings: u64,
     pub sscc_minor_threshold_peak: u64,
+    // Phase 6A.7 Direction 1 (cost model) & Direction 2 (mid-run vs exit-cleanup split) counters:
+    // 1. D_nz: non-zero reference decrements (`rc_before > 1 -> rc_after >= 1`)
+    pub arc_decref_nonzero: u64,
+    pub decref_nonzero_cycle_capable: u64,
+    pub decref_nonzero_acyclic: u64,
+    // 2. P_enq: purple buffer deduplicated skips & unbufferings on ARC free
+    pub purple_already_buffered: u64,
+    pub purple_unbuffered_on_free: u64,
+    // 3. (1-e)S / I_W: already-witnessed & acyclic dynamic barrier skips
+    pub sscc_witness_already_set: u64,
+    pub sscc_witness_acyclic_skipped: u64,
+    // 4. W & M_W: per-collection entry/exit witness sizes & maintenance ops
+    pub sscc_s_new_entry_sum: u64,
+    pub sscc_s_old_entry_sum: u64,
+    pub sscc_s_new_exit_sum: u64,
+    pub sscc_s_old_exit_sum: u64,
+    pub sscc_witness_promotions: u64,
+    pub sscc_witness_acyclic_discards: u64,
+    pub sscc_witness_compressed_discards: u64,
+    pub sscc_witness_removed_from_old: u64,
+    pub sscc_fvs_sccs_replaced: u64,
+    pub sscc_fvs_witnesses_saved: u64,
+    pub sscc_witness_unbuffered_on_arc_free: u64,
+    pub sscc_witness_unbuffered_on_white_free: u64,
+    // 5. V_scan & E_scan (W_scan): per-phase node & edge counts (BR & SSCC)
+    pub phase1_nodes_visited: u64,
+    pub phase1_edges_visited: u64,
+    pub phase2_nodes_visited: u64,
+    pub phase2_edges_visited: u64,
+    pub phase2b_nodes_visited: u64,
+    pub phase2b_edges_visited: u64,
+    pub phase3_white_nodes: u64,
+    pub phase3_external_releases: u64,
+    // 6. Pause quantiles (ns) across all, mid-run, and exit-cleanup collections
+    pub gc_pause_p50_ns: u64,
+    pub gc_pause_p95_ns: u64,
+    pub gc_pause_p99_ns: u64,
+    pub gc_midrun_pause_p50_ns: u64,
+    pub gc_midrun_pause_p95_ns: u64,
+    pub gc_midrun_pause_p99_ns: u64,
+    pub gc_exit_cleanup_pause_p50_ns: u64,
+    pub gc_exit_cleanup_pause_p95_ns: u64,
+    pub gc_exit_cleanup_pause_p99_ns: u64,
+    // 7. Mid-run automatic vs. final exit-cleanup split (BR & SSCC)
+    pub gc_midrun_collects: u64,
+    pub gc_midrun_minor_collects: u64,
+    pub gc_midrun_major_collects: u64,
+    pub gc_midrun_time_ns: u64,
+    pub gc_midrun_max_pause_ns: u64,
+    pub gc_midrun_nodes_visited: u64,
+    pub gc_midrun_edges_visited: u64,
+    pub gc_midrun_cycles_reclaimed: u64,
+    pub gc_midrun_reclaimed_bytes: u64,
+    pub gc_exit_cleanup_collects: u64,
+    pub gc_exit_cleanup_minor_collects: u64,
+    pub gc_exit_cleanup_major_collects: u64,
+    pub gc_exit_cleanup_time_ns: u64,
+    pub gc_exit_cleanup_max_pause_ns: u64,
+    pub gc_exit_cleanup_nodes_visited: u64,
+    pub gc_exit_cleanup_edges_visited: u64,
+    pub gc_exit_cleanup_cycles_reclaimed: u64,
+    pub gc_exit_cleanup_reclaimed_bytes: u64,
 }
 
 static RUNTIME_COUNTERS_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -1329,6 +1391,51 @@ static LIVE_CYCLE_CAPABLE_PEAK: AtomicU64 = AtomicU64::new(0);
 static GC_RECLAIMED_BYTES: AtomicU64 = AtomicU64::new(0);
 static SSCC_MINOR_BACKOFF_DOUBLINGS: AtomicU64 = AtomicU64::new(0);
 static SSCC_MINOR_THRESHOLD_PEAK: AtomicU64 = AtomicU64::new(0);
+static ARC_DECREF_NONZERO: AtomicU64 = AtomicU64::new(0);
+static DECREF_NONZERO_CYCLE_CAPABLE: AtomicU64 = AtomicU64::new(0);
+static DECREF_NONZERO_ACYCLIC: AtomicU64 = AtomicU64::new(0);
+static PURPLE_ALREADY_BUFFERED: AtomicU64 = AtomicU64::new(0);
+static PURPLE_UNBUFFERED_ON_FREE: AtomicU64 = AtomicU64::new(0);
+static SSCC_WITNESS_ALREADY_SET: AtomicU64 = AtomicU64::new(0);
+static SSCC_WITNESS_ACYCLIC_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static SSCC_S_NEW_ENTRY_SUM: AtomicU64 = AtomicU64::new(0);
+static SSCC_S_OLD_ENTRY_SUM: AtomicU64 = AtomicU64::new(0);
+static SSCC_S_NEW_EXIT_SUM: AtomicU64 = AtomicU64::new(0);
+static SSCC_S_OLD_EXIT_SUM: AtomicU64 = AtomicU64::new(0);
+static SSCC_WITNESS_PROMOTIONS: AtomicU64 = AtomicU64::new(0);
+static SSCC_WITNESS_ACYCLIC_DISCARDS: AtomicU64 = AtomicU64::new(0);
+static SSCC_WITNESS_COMPRESSED_DISCARDS: AtomicU64 = AtomicU64::new(0);
+static SSCC_WITNESS_REMOVED_FROM_OLD: AtomicU64 = AtomicU64::new(0);
+static SSCC_FVS_SCCS_REPLACED: AtomicU64 = AtomicU64::new(0);
+static SSCC_FVS_WITNESSES_SAVED: AtomicU64 = AtomicU64::new(0);
+static SSCC_WITNESS_UNBUFFERED_ON_ARC_FREE: AtomicU64 = AtomicU64::new(0);
+static SSCC_WITNESS_UNBUFFERED_ON_WHITE_FREE: AtomicU64 = AtomicU64::new(0);
+static PHASE1_NODES_VISITED: AtomicU64 = AtomicU64::new(0);
+static PHASE1_EDGES_VISITED: AtomicU64 = AtomicU64::new(0);
+static PHASE2_NODES_VISITED: AtomicU64 = AtomicU64::new(0);
+static PHASE2_EDGES_VISITED: AtomicU64 = AtomicU64::new(0);
+static PHASE2B_NODES_VISITED: AtomicU64 = AtomicU64::new(0);
+static PHASE2B_EDGES_VISITED: AtomicU64 = AtomicU64::new(0);
+static PHASE3_WHITE_NODES: AtomicU64 = AtomicU64::new(0);
+static PHASE3_EXTERNAL_RELEASES: AtomicU64 = AtomicU64::new(0);
+static GC_MIDRUN_COLLECTS: AtomicU64 = AtomicU64::new(0);
+static GC_MIDRUN_MINOR_COLLECTS: AtomicU64 = AtomicU64::new(0);
+static GC_MIDRUN_MAJOR_COLLECTS: AtomicU64 = AtomicU64::new(0);
+static GC_MIDRUN_TIME_NS: AtomicU64 = AtomicU64::new(0);
+static GC_MIDRUN_MAX_PAUSE_NS: AtomicU64 = AtomicU64::new(0);
+static GC_MIDRUN_NODES_VISITED: AtomicU64 = AtomicU64::new(0);
+static GC_MIDRUN_EDGES_VISITED: AtomicU64 = AtomicU64::new(0);
+static GC_MIDRUN_CYCLES_RECLAIMED: AtomicU64 = AtomicU64::new(0);
+static GC_MIDRUN_RECLAIMED_BYTES: AtomicU64 = AtomicU64::new(0);
+static GC_EXIT_CLEANUP_COLLECTS: AtomicU64 = AtomicU64::new(0);
+static GC_EXIT_CLEANUP_MINOR_COLLECTS: AtomicU64 = AtomicU64::new(0);
+static GC_EXIT_CLEANUP_MAJOR_COLLECTS: AtomicU64 = AtomicU64::new(0);
+static GC_EXIT_CLEANUP_TIME_NS: AtomicU64 = AtomicU64::new(0);
+static GC_EXIT_CLEANUP_MAX_PAUSE_NS: AtomicU64 = AtomicU64::new(0);
+static GC_EXIT_CLEANUP_NODES_VISITED: AtomicU64 = AtomicU64::new(0);
+static GC_EXIT_CLEANUP_EDGES_VISITED: AtomicU64 = AtomicU64::new(0);
+static GC_EXIT_CLEANUP_CYCLES_RECLAIMED: AtomicU64 = AtomicU64::new(0);
+static GC_EXIT_CLEANUP_RECLAIMED_BYTES: AtomicU64 = AtomicU64::new(0);
 
 pub fn runtime_counters_set_enabled(enabled: bool) {
     RUNTIME_COUNTERS_ENABLED.store(enabled, Ordering::Relaxed);
@@ -1348,7 +1455,7 @@ pub fn runtime_counters_enabled() -> bool {
 }
 
 pub fn runtime_counters_reset() {
-    let _ = talqor_gc_collect();
+    let _ = talqor_gc_collect_exit_cleanup();
     slab_drain_idle();
     let _ = ADAPTIVE_PURPLE_THRESHOLD.try_with(|t| t.set(GC_PURPLE_THRESHOLD));
     // R4/T3: Preserve live `S_OLD` witnesses across counter resets and sync `SSCC_S_OLD_PEAK`.
@@ -1436,11 +1543,109 @@ pub fn runtime_counters_reset() {
     GC_RECLAIMED_BYTES.store(0, Ordering::Relaxed);
     SSCC_MINOR_BACKOFF_DOUBLINGS.store(0, Ordering::Relaxed);
     SSCC_MINOR_THRESHOLD_PEAK.store(0, Ordering::Relaxed);
+    ARC_DECREF_NONZERO.store(0, Ordering::Relaxed);
+    DECREF_NONZERO_CYCLE_CAPABLE.store(0, Ordering::Relaxed);
+    DECREF_NONZERO_ACYCLIC.store(0, Ordering::Relaxed);
+    PURPLE_ALREADY_BUFFERED.store(0, Ordering::Relaxed);
+    PURPLE_UNBUFFERED_ON_FREE.store(0, Ordering::Relaxed);
+    SSCC_WITNESS_ALREADY_SET.store(0, Ordering::Relaxed);
+    SSCC_WITNESS_ACYCLIC_SKIPPED.store(0, Ordering::Relaxed);
+    SSCC_S_NEW_ENTRY_SUM.store(0, Ordering::Relaxed);
+    SSCC_S_OLD_ENTRY_SUM.store(0, Ordering::Relaxed);
+    SSCC_S_NEW_EXIT_SUM.store(0, Ordering::Relaxed);
+    SSCC_S_OLD_EXIT_SUM.store(0, Ordering::Relaxed);
+    SSCC_WITNESS_PROMOTIONS.store(0, Ordering::Relaxed);
+    SSCC_WITNESS_ACYCLIC_DISCARDS.store(0, Ordering::Relaxed);
+    SSCC_WITNESS_COMPRESSED_DISCARDS.store(0, Ordering::Relaxed);
+    SSCC_WITNESS_REMOVED_FROM_OLD.store(0, Ordering::Relaxed);
+    SSCC_FVS_SCCS_REPLACED.store(0, Ordering::Relaxed);
+    SSCC_FVS_WITNESSES_SAVED.store(0, Ordering::Relaxed);
+    SSCC_WITNESS_UNBUFFERED_ON_ARC_FREE.store(0, Ordering::Relaxed);
+    SSCC_WITNESS_UNBUFFERED_ON_WHITE_FREE.store(0, Ordering::Relaxed);
+    PHASE1_NODES_VISITED.store(0, Ordering::Relaxed);
+    PHASE1_EDGES_VISITED.store(0, Ordering::Relaxed);
+    PHASE2_NODES_VISITED.store(0, Ordering::Relaxed);
+    PHASE2_EDGES_VISITED.store(0, Ordering::Relaxed);
+    PHASE2B_NODES_VISITED.store(0, Ordering::Relaxed);
+    PHASE2B_EDGES_VISITED.store(0, Ordering::Relaxed);
+    PHASE3_WHITE_NODES.store(0, Ordering::Relaxed);
+    PHASE3_EXTERNAL_RELEASES.store(0, Ordering::Relaxed);
+    GC_MIDRUN_COLLECTS.store(0, Ordering::Relaxed);
+    GC_MIDRUN_MINOR_COLLECTS.store(0, Ordering::Relaxed);
+    GC_MIDRUN_MAJOR_COLLECTS.store(0, Ordering::Relaxed);
+    GC_MIDRUN_TIME_NS.store(0, Ordering::Relaxed);
+    GC_MIDRUN_MAX_PAUSE_NS.store(0, Ordering::Relaxed);
+    GC_MIDRUN_NODES_VISITED.store(0, Ordering::Relaxed);
+    GC_MIDRUN_EDGES_VISITED.store(0, Ordering::Relaxed);
+    GC_MIDRUN_CYCLES_RECLAIMED.store(0, Ordering::Relaxed);
+    GC_MIDRUN_RECLAIMED_BYTES.store(0, Ordering::Relaxed);
+    GC_EXIT_CLEANUP_COLLECTS.store(0, Ordering::Relaxed);
+    GC_EXIT_CLEANUP_MINOR_COLLECTS.store(0, Ordering::Relaxed);
+    GC_EXIT_CLEANUP_MAJOR_COLLECTS.store(0, Ordering::Relaxed);
+    GC_EXIT_CLEANUP_TIME_NS.store(0, Ordering::Relaxed);
+    GC_EXIT_CLEANUP_MAX_PAUSE_NS.store(0, Ordering::Relaxed);
+    GC_EXIT_CLEANUP_NODES_VISITED.store(0, Ordering::Relaxed);
+    GC_EXIT_CLEANUP_EDGES_VISITED.store(0, Ordering::Relaxed);
+    GC_EXIT_CLEANUP_CYCLES_RECLAIMED.store(0, Ordering::Relaxed);
+    GC_EXIT_CLEANUP_RECLAIMED_BYTES.store(0, Ordering::Relaxed);
+    let _ = GC_PAUSE_SAMPLES_NS.try_with(|v| v.borrow_mut().clear());
+    let _ = GC_MIDRUN_PAUSE_SAMPLES_NS.try_with(|v| v.borrow_mut().clear());
+    let _ = GC_EXIT_CLEANUP_PAUSE_SAMPLES_NS.try_with(|v| v.borrow_mut().clear());
     let _ = GC_ROUND_LOG_SEQ.try_with(|c| c.set(0));
     let _ = GC_SEEN_NODES.try_with(|s| s.borrow_mut().clear());
 }
 
+fn compute_pause_quantiles_ns(samples: &[u64]) -> (u64, u64, u64) {
+    if samples.is_empty() {
+        return (0, 0, 0);
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable();
+    let n = sorted.len();
+    let pick = |pct: usize| -> u64 {
+        let idx = ((pct.saturating_mul(n)).saturating_add(99) / 100)
+            .saturating_sub(1)
+            .min(n - 1);
+        sorted[idx]
+    };
+    (pick(50), pick(95), pick(99))
+}
+
+/// Snapshot raw per-round GC pause durations in nanoseconds: `(all, midrun, exit_cleanup)`.
+pub fn runtime_gc_pause_samples_ns() -> (Vec<u64>, Vec<u64>, Vec<u64>) {
+    let all = GC_PAUSE_SAMPLES_NS
+        .try_with(|v| v.borrow().clone())
+        .unwrap_or_default();
+    let midrun = GC_MIDRUN_PAUSE_SAMPLES_NS
+        .try_with(|v| v.borrow().clone())
+        .unwrap_or_default();
+    let exit_cleanup = GC_EXIT_CLEANUP_PAUSE_SAMPLES_NS
+        .try_with(|v| v.borrow().clone())
+        .unwrap_or_default();
+    (all, midrun, exit_cleanup)
+}
+
+#[inline]
+fn record_gc_pause_ns(ns: u64, is_midrun: bool) {
+    let _ = GC_PAUSE_SAMPLES_NS.try_with(|v| v.borrow_mut().push(ns));
+    if is_midrun {
+        let _ = GC_MIDRUN_PAUSE_SAMPLES_NS.try_with(|v| v.borrow_mut().push(ns));
+    } else {
+        let _ = GC_EXIT_CLEANUP_PAUSE_SAMPLES_NS.try_with(|v| v.borrow_mut().push(ns));
+    }
+}
+
 pub fn runtime_counters_snapshot() -> RuntimeCounters {
+    let (all_pauses, midrun_pauses, exit_pauses) = runtime_gc_pause_samples_ns();
+    let (gc_pause_p50_ns, gc_pause_p95_ns, gc_pause_p99_ns) =
+        compute_pause_quantiles_ns(&all_pauses);
+    let (gc_midrun_pause_p50_ns, gc_midrun_pause_p95_ns, gc_midrun_pause_p99_ns) =
+        compute_pause_quantiles_ns(&midrun_pauses);
+    let (
+        gc_exit_cleanup_pause_p50_ns,
+        gc_exit_cleanup_pause_p95_ns,
+        gc_exit_cleanup_pause_p99_ns,
+    ) = compute_pause_quantiles_ns(&exit_pauses);
     RuntimeCounters {
         allocation_count: ALLOCATION_COUNT.load(Ordering::Relaxed),
         allocation_bytes: ALLOCATION_BYTES.load(Ordering::Relaxed),
@@ -1512,14 +1717,103 @@ pub fn runtime_counters_snapshot() -> RuntimeCounters {
         gc_reclaimed_bytes: GC_RECLAIMED_BYTES.load(Ordering::Relaxed),
         sscc_minor_backoff_doublings: SSCC_MINOR_BACKOFF_DOUBLINGS.load(Ordering::Relaxed),
         sscc_minor_threshold_peak: SSCC_MINOR_THRESHOLD_PEAK.load(Ordering::Relaxed),
+        arc_decref_nonzero: ARC_DECREF_NONZERO.load(Ordering::Relaxed),
+        decref_nonzero_cycle_capable: DECREF_NONZERO_CYCLE_CAPABLE.load(Ordering::Relaxed),
+        decref_nonzero_acyclic: DECREF_NONZERO_ACYCLIC.load(Ordering::Relaxed),
+        purple_already_buffered: PURPLE_ALREADY_BUFFERED.load(Ordering::Relaxed),
+        purple_unbuffered_on_free: PURPLE_UNBUFFERED_ON_FREE.load(Ordering::Relaxed),
+        sscc_witness_already_set: SSCC_WITNESS_ALREADY_SET.load(Ordering::Relaxed),
+        sscc_witness_acyclic_skipped: SSCC_WITNESS_ACYCLIC_SKIPPED.load(Ordering::Relaxed),
+        sscc_s_new_entry_sum: SSCC_S_NEW_ENTRY_SUM.load(Ordering::Relaxed),
+        sscc_s_old_entry_sum: SSCC_S_OLD_ENTRY_SUM.load(Ordering::Relaxed),
+        sscc_s_new_exit_sum: SSCC_S_NEW_EXIT_SUM.load(Ordering::Relaxed),
+        sscc_s_old_exit_sum: SSCC_S_OLD_EXIT_SUM.load(Ordering::Relaxed),
+        sscc_witness_promotions: SSCC_WITNESS_PROMOTIONS.load(Ordering::Relaxed),
+        sscc_witness_acyclic_discards: SSCC_WITNESS_ACYCLIC_DISCARDS.load(Ordering::Relaxed),
+        sscc_witness_compressed_discards: SSCC_WITNESS_COMPRESSED_DISCARDS.load(Ordering::Relaxed),
+        sscc_witness_removed_from_old: SSCC_WITNESS_REMOVED_FROM_OLD.load(Ordering::Relaxed),
+        sscc_fvs_sccs_replaced: SSCC_FVS_SCCS_REPLACED.load(Ordering::Relaxed),
+        sscc_fvs_witnesses_saved: SSCC_FVS_WITNESSES_SAVED.load(Ordering::Relaxed),
+        sscc_witness_unbuffered_on_arc_free: SSCC_WITNESS_UNBUFFERED_ON_ARC_FREE
+            .load(Ordering::Relaxed),
+        sscc_witness_unbuffered_on_white_free: SSCC_WITNESS_UNBUFFERED_ON_WHITE_FREE
+            .load(Ordering::Relaxed),
+        phase1_nodes_visited: PHASE1_NODES_VISITED.load(Ordering::Relaxed),
+        phase1_edges_visited: PHASE1_EDGES_VISITED.load(Ordering::Relaxed),
+        phase2_nodes_visited: PHASE2_NODES_VISITED.load(Ordering::Relaxed),
+        phase2_edges_visited: PHASE2_EDGES_VISITED.load(Ordering::Relaxed),
+        phase2b_nodes_visited: PHASE2B_NODES_VISITED.load(Ordering::Relaxed),
+        phase2b_edges_visited: PHASE2B_EDGES_VISITED.load(Ordering::Relaxed),
+        phase3_white_nodes: PHASE3_WHITE_NODES.load(Ordering::Relaxed),
+        phase3_external_releases: PHASE3_EXTERNAL_RELEASES.load(Ordering::Relaxed),
+        gc_pause_p50_ns,
+        gc_pause_p95_ns,
+        gc_pause_p99_ns,
+        gc_midrun_pause_p50_ns,
+        gc_midrun_pause_p95_ns,
+        gc_midrun_pause_p99_ns,
+        gc_exit_cleanup_pause_p50_ns,
+        gc_exit_cleanup_pause_p95_ns,
+        gc_exit_cleanup_pause_p99_ns,
+        gc_midrun_collects: GC_MIDRUN_COLLECTS.load(Ordering::Relaxed),
+        gc_midrun_minor_collects: GC_MIDRUN_MINOR_COLLECTS.load(Ordering::Relaxed),
+        gc_midrun_major_collects: GC_MIDRUN_MAJOR_COLLECTS.load(Ordering::Relaxed),
+        gc_midrun_time_ns: GC_MIDRUN_TIME_NS.load(Ordering::Relaxed),
+        gc_midrun_max_pause_ns: GC_MIDRUN_MAX_PAUSE_NS.load(Ordering::Relaxed),
+        gc_midrun_nodes_visited: GC_MIDRUN_NODES_VISITED.load(Ordering::Relaxed),
+        gc_midrun_edges_visited: GC_MIDRUN_EDGES_VISITED.load(Ordering::Relaxed),
+        gc_midrun_cycles_reclaimed: GC_MIDRUN_CYCLES_RECLAIMED.load(Ordering::Relaxed),
+        gc_midrun_reclaimed_bytes: GC_MIDRUN_RECLAIMED_BYTES.load(Ordering::Relaxed),
+        gc_exit_cleanup_collects: GC_EXIT_CLEANUP_COLLECTS.load(Ordering::Relaxed),
+        gc_exit_cleanup_minor_collects: GC_EXIT_CLEANUP_MINOR_COLLECTS.load(Ordering::Relaxed),
+        gc_exit_cleanup_major_collects: GC_EXIT_CLEANUP_MAJOR_COLLECTS.load(Ordering::Relaxed),
+        gc_exit_cleanup_time_ns: GC_EXIT_CLEANUP_TIME_NS.load(Ordering::Relaxed),
+        gc_exit_cleanup_max_pause_ns: GC_EXIT_CLEANUP_MAX_PAUSE_NS.load(Ordering::Relaxed),
+        gc_exit_cleanup_nodes_visited: GC_EXIT_CLEANUP_NODES_VISITED.load(Ordering::Relaxed),
+        gc_exit_cleanup_edges_visited: GC_EXIT_CLEANUP_EDGES_VISITED.load(Ordering::Relaxed),
+        gc_exit_cleanup_cycles_reclaimed: GC_EXIT_CLEANUP_CYCLES_RECLAIMED.load(Ordering::Relaxed),
+        gc_exit_cleanup_reclaimed_bytes: GC_EXIT_CLEANUP_RECLAIMED_BYTES.load(Ordering::Relaxed),
     }
 }
 
-fn format_runtime_counters_json(c: &RuntimeCounters) -> String {
+fn push_u64_json_array(out: &mut String, values: &[u64]) {
+    out.push('[');
+    for (i, &v) in values.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{}", v);
+    }
+    out.push(']');
+}
+
+fn format_runtime_counters_json(
+    c: &RuntimeCounters,
+    all_pauses: &[u64],
+    midrun_pauses: &[u64],
+    exit_pauses: &[u64],
+) -> String {
     let runtime_element_load_fallbacks = c
         .runtime_intrinsic_calls
         .saturating_sub(c.borrowed_slice_hits + c.fused_element_loads);
-    let mut out = String::with_capacity(3072);
+    let sscc_barriers_eliminated_total = c
+        .sscc_barriers_eliminated_diffscc
+        .saturating_add(c.sscc_barriers_eliminated_fresh)
+        .saturating_add(c.sscc_barriers_eliminated_unique)
+        .saturating_add(c.sscc_barriers_eliminated_leaf);
+    let sscc_barriers_total = c
+        .sscc_barriers_emitted
+        .saturating_add(sscc_barriers_eliminated_total);
+    let sscc_witness_maint_ops = c
+        .sscc_witness_promotions
+        .saturating_add(c.sscc_witness_acyclic_discards)
+        .saturating_add(c.sscc_witness_compressed_discards)
+        .saturating_add(c.sscc_witness_removed_from_old)
+        .saturating_add(c.sscc_witness_unbuffered_on_arc_free)
+        .saturating_add(c.sscc_witness_unbuffered_on_white_free);
+    let mut out = String::with_capacity(
+        4608 + (all_pauses.len() + midrun_pauses.len() + exit_pauses.len()) * 10,
+    );
     let _ = write!(
         out,
         "{{\
@@ -1607,8 +1901,65 @@ fn format_runtime_counters_json(c: &RuntimeCounters) -> String {
         \"live_cycle_capable_peak\":{},\
         \"gc_reclaimed_bytes\":{},\
         \"sscc_minor_backoff_doublings\":{},\
-        \"sscc_minor_threshold_peak\":{}\
-        }}",
+        \"sscc_minor_threshold_peak\":{},\
+        \"arc_decref_nonzero\":{},\
+        \"decref_nonzero_cycle_capable\":{},\
+        \"decref_nonzero_acyclic\":{},\
+        \"purple_already_buffered\":{},\
+        \"purple_unbuffered_on_free\":{},\
+        \"sscc_barriers_eliminated_total\":{},\
+        \"sscc_barriers_total\":{},\
+        \"sscc_witness_inserted\":{},\
+        \"sscc_witness_already_set\":{},\
+        \"sscc_witness_acyclic_skipped\":{},\
+        \"sscc_s_new_entry_sum\":{},\
+        \"sscc_s_old_entry_sum\":{},\
+        \"sscc_s_new_exit_sum\":{},\
+        \"sscc_s_old_exit_sum\":{},\
+        \"sscc_witness_promotions\":{},\
+        \"sscc_witness_acyclic_discards\":{},\
+        \"sscc_witness_compressed_discards\":{},\
+        \"sscc_witness_removed_from_old\":{},\
+        \"sscc_fvs_sccs_replaced\":{},\
+        \"sscc_fvs_witnesses_saved\":{},\
+        \"sscc_witness_unbuffered_on_arc_free\":{},\
+        \"sscc_witness_unbuffered_on_white_free\":{},\
+        \"sscc_witness_maint_ops\":{},\
+        \"phase1_nodes_visited\":{},\
+        \"phase1_edges_visited\":{},\
+        \"phase2_nodes_visited\":{},\
+        \"phase2_edges_visited\":{},\
+        \"phase2b_nodes_visited\":{},\
+        \"phase2b_edges_visited\":{},\
+        \"phase3_white_nodes\":{},\
+        \"phase3_external_releases\":{},\
+        \"gc_pause_p50_ns\":{},\
+        \"gc_pause_p95_ns\":{},\
+        \"gc_pause_p99_ns\":{},\
+        \"gc_midrun_pause_p50_ns\":{},\
+        \"gc_midrun_pause_p95_ns\":{},\
+        \"gc_midrun_pause_p99_ns\":{},\
+        \"gc_exit_cleanup_pause_p50_ns\":{},\
+        \"gc_exit_cleanup_pause_p95_ns\":{},\
+        \"gc_exit_cleanup_pause_p99_ns\":{},\
+        \"gc_midrun_collects\":{},\
+        \"gc_midrun_minor_collects\":{},\
+        \"gc_midrun_major_collects\":{},\
+        \"gc_midrun_time_ns\":{},\
+        \"gc_midrun_max_pause_ns\":{},\
+        \"gc_midrun_nodes_visited\":{},\
+        \"gc_midrun_edges_visited\":{},\
+        \"gc_midrun_cycles_reclaimed\":{},\
+        \"gc_midrun_reclaimed_bytes\":{},\
+        \"gc_exit_cleanup_collects\":{},\
+        \"gc_exit_cleanup_minor_collects\":{},\
+        \"gc_exit_cleanup_major_collects\":{},\
+        \"gc_exit_cleanup_time_ns\":{},\
+        \"gc_exit_cleanup_max_pause_ns\":{},\
+        \"gc_exit_cleanup_nodes_visited\":{},\
+        \"gc_exit_cleanup_edges_visited\":{},\
+        \"gc_exit_cleanup_cycles_reclaimed\":{},\
+        \"gc_exit_cleanup_reclaimed_bytes\":{}",
         c.allocation_count,
         c.allocation_bytes,
         c.list_capacity_grows,
@@ -1694,12 +2045,79 @@ fn format_runtime_counters_json(c: &RuntimeCounters) -> String {
         c.gc_reclaimed_bytes,
         c.sscc_minor_backoff_doublings,
         c.sscc_minor_threshold_peak,
+        c.arc_decref_nonzero,
+        c.decref_nonzero_cycle_capable,
+        c.decref_nonzero_acyclic,
+        c.purple_already_buffered,
+        c.purple_unbuffered_on_free,
+        sscc_barriers_eliminated_total,
+        sscc_barriers_total,
+        c.sscc_witnesses_inserted,
+        c.sscc_witness_already_set,
+        c.sscc_witness_acyclic_skipped,
+        c.sscc_s_new_entry_sum,
+        c.sscc_s_old_entry_sum,
+        c.sscc_s_new_exit_sum,
+        c.sscc_s_old_exit_sum,
+        c.sscc_witness_promotions,
+        c.sscc_witness_acyclic_discards,
+        c.sscc_witness_compressed_discards,
+        c.sscc_witness_removed_from_old,
+        c.sscc_fvs_sccs_replaced,
+        c.sscc_fvs_witnesses_saved,
+        c.sscc_witness_unbuffered_on_arc_free,
+        c.sscc_witness_unbuffered_on_white_free,
+        sscc_witness_maint_ops,
+        c.phase1_nodes_visited,
+        c.phase1_edges_visited,
+        c.phase2_nodes_visited,
+        c.phase2_edges_visited,
+        c.phase2b_nodes_visited,
+        c.phase2b_edges_visited,
+        c.phase3_white_nodes,
+        c.phase3_external_releases,
+        c.gc_pause_p50_ns,
+        c.gc_pause_p95_ns,
+        c.gc_pause_p99_ns,
+        c.gc_midrun_pause_p50_ns,
+        c.gc_midrun_pause_p95_ns,
+        c.gc_midrun_pause_p99_ns,
+        c.gc_exit_cleanup_pause_p50_ns,
+        c.gc_exit_cleanup_pause_p95_ns,
+        c.gc_exit_cleanup_pause_p99_ns,
+        c.gc_midrun_collects,
+        c.gc_midrun_minor_collects,
+        c.gc_midrun_major_collects,
+        c.gc_midrun_time_ns,
+        c.gc_midrun_max_pause_ns,
+        c.gc_midrun_nodes_visited,
+        c.gc_midrun_edges_visited,
+        c.gc_midrun_cycles_reclaimed,
+        c.gc_midrun_reclaimed_bytes,
+        c.gc_exit_cleanup_collects,
+        c.gc_exit_cleanup_minor_collects,
+        c.gc_exit_cleanup_major_collects,
+        c.gc_exit_cleanup_time_ns,
+        c.gc_exit_cleanup_max_pause_ns,
+        c.gc_exit_cleanup_nodes_visited,
+        c.gc_exit_cleanup_edges_visited,
+        c.gc_exit_cleanup_cycles_reclaimed,
+        c.gc_exit_cleanup_reclaimed_bytes,
     );
+    out.push_str(",\"gc_pause_ns_samples\":");
+    push_u64_json_array(&mut out, all_pauses);
+    out.push_str(",\"gc_midrun_pause_ns_samples\":");
+    push_u64_json_array(&mut out, midrun_pauses);
+    out.push_str(",\"gc_exit_cleanup_pause_ns_samples\":");
+    push_u64_json_array(&mut out, exit_pauses);
+    out.push('}');
     out
 }
 
 pub fn runtime_counters_json() -> String {
-    format_runtime_counters_json(&runtime_counters_snapshot())
+    let (all_pauses, midrun_pauses, exit_pauses) = runtime_gc_pause_samples_ns();
+    let snap = runtime_counters_snapshot();
+    format_runtime_counters_json(&snap, &all_pauses, &midrun_pauses, &exit_pauses)
 }
 
 #[no_mangle]
@@ -1756,6 +2174,23 @@ fn counter_inc(counter: &AtomicU64) {
 fn counter_max(counter: &AtomicU64, value: u64) {
     if runtime_counters_enabled() {
         counter.fetch_max(value, Ordering::Relaxed);
+    }
+}
+
+#[inline(always)]
+fn note_decref_nonzero_enabled(cycle_capable: bool) {
+    ARC_DECREF_NONZERO.fetch_add(1, Ordering::Relaxed);
+    if cycle_capable {
+        DECREF_NONZERO_CYCLE_CAPABLE.fetch_add(1, Ordering::Relaxed);
+    } else {
+        DECREF_NONZERO_ACYCLIC.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[inline(always)]
+fn note_decref_nonzero(cycle_capable: bool) {
+    if runtime_counters_enabled() {
+        note_decref_nonzero_enabled(cycle_capable);
     }
 }
 
@@ -6274,6 +6709,10 @@ thread_local! {
         RefCell::new(WitnessDiagRegistry::default());
     // Counter-only live-node set for slab-reuse-safe `repeated_node_visits` tracking.
     static GC_SEEN_NODES: RefCell<SsccKeySet> = RefCell::new(SsccKeySet::default());
+    // Counter-only per-round pause duration samples (ns), split into all / mid-run / exit-cleanup.
+    static GC_PAUSE_SAMPLES_NS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    static GC_MIDRUN_PAUSE_SAMPLES_NS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    static GC_EXIT_CLEANUP_PAUSE_SAMPLES_NS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
     // Step 3d dirty-seed tracking for component-scoped Major GC cascades (zero cost outside Step 3d).
     static TRACKING_CASCADE_RELEASES: Cell<bool> = const { Cell::new(false) };
     static DIRTY_CASCADE_SEEDS: RefCell<SsccKeySet> = RefCell::new(SsccKeySet::default());
@@ -6308,6 +6747,29 @@ pub(crate) enum PendingGcKind {
     None = 0,
     Minor = 1,
     Major = 2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GcTriggerKind {
+    AutoMidRun,
+    Explicit,
+    ExitCleanup,
+}
+
+impl GcTriggerKind {
+    #[inline(always)]
+    const fn is_midrun(self) -> bool {
+        matches!(self, Self::AutoMidRun)
+    }
+
+    #[inline(always)]
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::AutoMidRun => "auto",
+            Self::Explicit => "explicit",
+            Self::ExitCleanup => "exit",
+        }
+    }
 }
 
 #[inline(always)]
@@ -6351,9 +6813,9 @@ fn flush_pending_gc_slow() -> i64 {
         return 0;
     }
     if runtime_cycle_collector_mode() == CYCLE_COLLECTOR_SSCC {
-        run_sscc_collect(pending == PendingGcKind::Major)
+        run_sscc_collect_with_trigger(pending == PendingGcKind::Major, GcTriggerKind::AutoMidRun)
     } else {
-        talqor_gc_collect()
+        run_br_collect_with_trigger(GcTriggerKind::AutoMidRun)
     }
 }
 
@@ -6566,10 +7028,12 @@ struct GcCollectOutcome {
 #[allow(clippy::too_many_arguments)]
 fn gc_round_log_emit(
     kind: &str,
+    trigger: GcTriggerKind,
     alloc_idx: u64,
     live_before: usize,
     s_new_before: usize,
     s_old_before: usize,
+    s_new_after: usize,
     s_old_after: usize,
     outcome: GcCollectOutcome,
     pause_ns: u64,
@@ -6585,16 +7049,18 @@ fn gc_round_log_emit(
             next
         })
         .unwrap_or(0);
-    let mut line = String::with_capacity(256);
+    let mut line = String::with_capacity(288);
     let _ = write!(
         line,
-        "{{\"gc_seq\":{},\"kind\":\"{}\",\"alloc_idx\":{},\"live_before\":{},\"s_new_before\":{},\"s_old_before\":{},\"s_old_after\":{},\"nodes_visited\":{},\"edges_visited\":{},\"repeated_node_visits\":{},\"reclaimed_nodes\":{},\"reclaimed_bytes\":{},\"cascade_rounds\":{},\"pause_ns\":{},\"minor_threshold_after\":{}}}",
+        "{{\"gc_seq\":{},\"kind\":\"{}\",\"trigger\":\"{}\",\"alloc_idx\":{},\"live_before\":{},\"s_new_before\":{},\"s_old_before\":{},\"s_new_after\":{},\"s_old_after\":{},\"nodes_visited\":{},\"edges_visited\":{},\"repeated_node_visits\":{},\"reclaimed_nodes\":{},\"reclaimed_bytes\":{},\"cascade_rounds\":{},\"pause_ns\":{},\"minor_threshold_after\":{}}}",
         seq,
         kind,
+        trigger.as_str(),
         alloc_idx,
         live_before,
         s_new_before,
         s_old_before,
+        s_new_after,
         s_old_after,
         outcome.nodes_visited,
         outcome.edges_visited,
@@ -6912,12 +7378,17 @@ unsafe fn record_witness_no_gc(tag: i64, ptr: i64) {
         return;
     }
     set_node_gc_buffered(tag, ptr, true);
-    let inserted = SSCC_STATE
-        .try_with(|s| s.borrow_mut().insert_new((tag, ptr as usize)))
-        .unwrap_or(false);
+    let (inserted, s_new_peak) = SSCC_STATE
+        .try_with(|s| {
+            let mut st = s.borrow_mut();
+            let ins = st.insert_new((tag, ptr as usize));
+            (ins, st.s_new_peak as u64)
+        })
+        .unwrap_or((false, 0));
     if inserted {
         counter_inc(&SSCC_WITNESSES_INSERTED);
         counter_inc(&WITNESS_INSERTIONS);
+        counter_max(&SSCC_S_NEW_PEAK, s_new_peak);
     }
 }
 
@@ -6940,7 +7411,15 @@ unsafe fn record_witness_inner(tag: i64, ptr: i64, site_id: Option<u32>, allow_f
     }
     counter_inc(&SSCC_DYN_BARRIERS_EXECUTED);
     counter_inc(&WITNESS_CHECKS);
-    if is_node_gc_buffered(tag, ptr) || !is_cycle_capable_node(tag, ptr) {
+    if is_node_gc_buffered(tag, ptr) {
+        counter_inc(&SSCC_WITNESS_ALREADY_SET);
+        if allow_flush {
+            let _ = flush_pending_gc();
+        }
+        return;
+    }
+    if !is_cycle_capable_node(tag, ptr) {
+        counter_inc(&SSCC_WITNESS_ACYCLIC_SKIPPED);
         if allow_flush {
             let _ = flush_pending_gc();
         }
@@ -6970,6 +7449,8 @@ unsafe fn record_witness_inner(tag: i64, ptr: i64, site_id: Option<u32>, allow_f
                 let _ = SSCC_DIAG.try_with(|d| d.borrow_mut().record_witness_site(key, sid));
             }
         }
+    } else {
+        counter_inc(&SSCC_WITNESS_ALREADY_SET);
     }
     if needs_minor && !IN_GC.try_with(Cell::get).unwrap_or(true) {
         record_pending_gc(PendingGcKind::Minor);
@@ -7142,18 +7623,27 @@ pub extern "C" fn talqor_sscc_exit_inline_mut() {
 
 #[inline]
 fn remove_purple_key(key: (i64, usize)) {
-    let _ = PURPLE_ROOTS.try_with(|buf| {
-        let (new_len, _) = buf.borrow_mut().remove(key);
-        let _ = PURPLE_COUNT.try_with(|c| c.set(new_len));
-    });
+    let removed = PURPLE_ROOTS
+        .try_with(|buf| {
+            let (new_len, rem) = buf.borrow_mut().remove(key);
+            let _ = PURPLE_COUNT.try_with(|c| c.set(new_len));
+            rem
+        })
+        .unwrap_or(false);
+    if removed {
+        counter_inc(&PURPLE_UNBUFFERED_ON_FREE);
+    }
 }
 
 #[inline]
 fn remove_gc_root_key_on_drop(key: (i64, usize)) {
     if runtime_cycle_collector_mode() == CYCLE_COLLECTOR_SSCC {
-        let _ = SSCC_STATE.try_with(|s| {
-            let _ = s.borrow_mut().remove_any(key);
-        });
+        let removed = SSCC_STATE
+            .try_with(|s| s.borrow_mut().remove_any(key))
+            .unwrap_or(false);
+        if removed {
+            counter_inc(&SSCC_WITNESS_UNBUFFERED_ON_ARC_FREE);
+        }
         if runtime_sscc_diag_cycles() {
             let _ = SSCC_DIAG.try_with(|d| d.borrow_mut().remove_witness(key));
         }
@@ -7538,6 +8028,7 @@ fn insert_purple_root_and_maybe_collect(key: (i64, usize)) {
 unsafe fn maybe_buffer_purple_candidate(tag: i64, ptr: i64) {
     counter_inc(&WITNESS_CHECKS);
     if is_node_gc_buffered(tag, ptr) {
+        counter_inc(&PURPLE_ALREADY_BUFFERED);
         return;
     }
     if !is_cycle_capable_node(tag, ptr) {
@@ -8126,7 +8617,12 @@ fn verify_sscc_major_full_rescan() {
     );
 }
 
+#[cfg(test)]
 fn run_sscc_collect(is_major: bool) -> i64 {
+    run_sscc_collect_with_trigger(is_major, GcTriggerKind::AutoMidRun)
+}
+
+fn run_sscc_collect_with_trigger(is_major: bool, trigger: GcTriggerKind) -> i64 {
     let already_in_gc = IN_GC.try_with(Cell::get).unwrap_or(true);
     if already_in_gc {
         return 0;
@@ -8180,8 +8676,12 @@ fn run_sscc_collect(is_major: bool) -> i64 {
     } else {
         None
     };
-    let (alloc_idx_before, live_before, s_new_before, s_old_before) = if round_log {
-        let live = LIVE_CYCLE_CAPABLE_OBJECTS.try_with(Cell::get).unwrap_or(0);
+    let (alloc_idx_before, live_before, s_new_before, s_old_before) = if track_stats {
+        let live = if round_log {
+            LIVE_CYCLE_CAPABLE_OBJECTS.try_with(Cell::get).unwrap_or(0)
+        } else {
+            0
+        };
         let (ai, sn, so) = SSCC_STATE
             .try_with(|s| {
                 let st = s.borrow();
@@ -8192,11 +8692,30 @@ fn run_sscc_collect(is_major: bool) -> i64 {
     } else {
         (0, 0, 0, 0)
     };
-    counter_inc(&GC_COLLECTS);
-    if is_major {
-        counter_inc(&SSCC_MAJOR_COLLECTS);
-    } else {
-        counter_inc(&SSCC_MINOR_COLLECTS);
+    if profiling {
+        GC_COLLECTS.fetch_add(1, Ordering::Relaxed);
+        if is_major {
+            SSCC_MAJOR_COLLECTS.fetch_add(1, Ordering::Relaxed);
+        } else {
+            SSCC_MINOR_COLLECTS.fetch_add(1, Ordering::Relaxed);
+        }
+        SSCC_S_NEW_ENTRY_SUM.fetch_add(s_new_before as u64, Ordering::Relaxed);
+        SSCC_S_OLD_ENTRY_SUM.fetch_add(s_old_before as u64, Ordering::Relaxed);
+        if trigger.is_midrun() {
+            GC_MIDRUN_COLLECTS.fetch_add(1, Ordering::Relaxed);
+            if is_major {
+                GC_MIDRUN_MAJOR_COLLECTS.fetch_add(1, Ordering::Relaxed);
+            } else {
+                GC_MIDRUN_MINOR_COLLECTS.fetch_add(1, Ordering::Relaxed);
+            }
+        } else {
+            GC_EXIT_CLEANUP_COLLECTS.fetch_add(1, Ordering::Relaxed);
+            if is_major {
+                GC_EXIT_CLEANUP_MAJOR_COLLECTS.fetch_add(1, Ordering::Relaxed);
+            } else {
+                GC_EXIT_CLEANUP_MINOR_COLLECTS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 
     if oracle_enabled() {
@@ -8260,31 +8779,67 @@ fn run_sscc_collect(is_major: bool) -> i64 {
     let elapsed_ns = if let Some(start) = gc_start {
         let ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         if profiling {
-            counter_add(&GC_TIME_NS, ns);
-            counter_max(&GC_MAX_PAUSE_NS, ns);
+            GC_TIME_NS.fetch_add(ns, Ordering::Relaxed);
+            GC_MAX_PAUSE_NS.fetch_max(ns, Ordering::Relaxed);
+            record_gc_pause_ns(ns, trigger.is_midrun());
         }
         ns
     } else {
         0
     };
-    if round_log {
-        let live_after = LIVE_CYCLE_CAPABLE_OBJECTS.try_with(Cell::get).unwrap_or(0);
+    let (s_new_after, s_old_after, minor_thr_after) = if track_stats {
+        let live_after = if round_log {
+            LIVE_CYCLE_CAPABLE_OBJECTS.try_with(Cell::get).unwrap_or(0)
+        } else {
+            0
+        };
         let minor_backoff = runtime_sscc_minor_backoff();
-        let (s_old_after, minor_thr_after) = SSCC_STATE
+        SSCC_STATE
             .try_with(|s| {
                 let st = s.borrow();
                 (
+                    st.s_new.len(),
                     st.s_old.len(),
-                    st.effective_minor_threshold(live_after, minor_backoff),
+                    if round_log {
+                        st.effective_minor_threshold(live_after, minor_backoff)
+                    } else {
+                        SSCC_MIN_THRESHOLD
+                    },
                 )
             })
-            .unwrap_or((0, SSCC_MIN_THRESHOLD));
+            .unwrap_or((0, 0, SSCC_MIN_THRESHOLD))
+    } else {
+        (0, 0, SSCC_MIN_THRESHOLD)
+    };
+    if profiling {
+        SSCC_S_NEW_EXIT_SUM.fetch_add(s_new_after as u64, Ordering::Relaxed);
+        SSCC_S_OLD_EXIT_SUM.fetch_add(s_old_after as u64, Ordering::Relaxed);
+        let reclaimed_u64 = total_collected.max(0) as u64;
+        if trigger.is_midrun() {
+            GC_MIDRUN_TIME_NS.fetch_add(elapsed_ns, Ordering::Relaxed);
+            GC_MIDRUN_MAX_PAUSE_NS.fetch_max(elapsed_ns, Ordering::Relaxed);
+            GC_MIDRUN_NODES_VISITED.fetch_add(outcome.nodes_visited, Ordering::Relaxed);
+            GC_MIDRUN_EDGES_VISITED.fetch_add(outcome.edges_visited, Ordering::Relaxed);
+            GC_MIDRUN_CYCLES_RECLAIMED.fetch_add(reclaimed_u64, Ordering::Relaxed);
+            GC_MIDRUN_RECLAIMED_BYTES.fetch_add(outcome.reclaimed_bytes, Ordering::Relaxed);
+        } else {
+            GC_EXIT_CLEANUP_TIME_NS.fetch_add(elapsed_ns, Ordering::Relaxed);
+            GC_EXIT_CLEANUP_MAX_PAUSE_NS.fetch_max(elapsed_ns, Ordering::Relaxed);
+            GC_EXIT_CLEANUP_NODES_VISITED.fetch_add(outcome.nodes_visited, Ordering::Relaxed);
+            GC_EXIT_CLEANUP_EDGES_VISITED.fetch_add(outcome.edges_visited, Ordering::Relaxed);
+            GC_EXIT_CLEANUP_CYCLES_RECLAIMED.fetch_add(reclaimed_u64, Ordering::Relaxed);
+            GC_EXIT_CLEANUP_RECLAIMED_BYTES.fetch_add(outcome.reclaimed_bytes, Ordering::Relaxed);
+        }
+    }
+    if round_log {
         gc_round_log_emit(
             if is_major { "major" } else { "minor" },
+            trigger,
             alloc_idx_before,
             live_before,
             s_new_before,
             s_old_before,
+            s_new_after,
             s_old_after,
             outcome,
             elapsed_ns,
@@ -8357,6 +8912,12 @@ fn run_sscc_collect_csr_rounds(
 
         let mut round_nodes: u64 = 0;
         let mut round_edges: u64 = 0;
+        let mut p1_nodes: u64 = 0;
+        let mut p1_edges: u64 = 0;
+        let mut p2_nodes: u64 = 0;
+        let mut p2_edges: u64 = 0;
+        let mut p2b_nodes: u64 = 0;
+        let mut p2b_edges: u64 = 0;
         let mut round_repeated: u64 = 0;
         let mut round_temp_allocs: u64 = 0;
         let mut round_temp_bytes: u64 = 0;
@@ -8384,8 +8945,11 @@ fn run_sscc_collect_csr_rounds(
 
         if track_stats {
             let vlen = csr.nodes.len() as u64;
+            let elen = csr.edges.len() as u64;
+            p1_nodes = vlen;
+            p1_edges = elen;
             round_nodes = round_nodes.saturating_add(vlen);
-            round_edges = round_edges.saturating_add(csr.edges.len() as u64);
+            round_edges = round_edges.saturating_add(elen);
             if profiling {
                 MAX_SCAN_NODES.fetch_max(vlen, Ordering::Relaxed);
             }
@@ -8407,8 +8971,10 @@ fn run_sscc_collect_csr_rounds(
             if let Some(t0) = rescue_t0 {
                 RESCUE_TIME_NS.fetch_add(elapsed_ns_u64(t0), Ordering::Relaxed);
             }
-            round_nodes = round_nodes.saturating_add(live_count as u64);
-            round_edges = round_edges.saturating_add(rescue_edges);
+            p2_nodes = live_count as u64;
+            p2_edges = rescue_edges;
+            round_nodes = round_nodes.saturating_add(p2_nodes);
+            round_edges = round_edges.saturating_add(p2_edges);
             if profiling {
                 gc_temp_vec_cap(&rescue_queue, &mut round_temp_allocs, &mut round_temp_bytes);
             }
@@ -8432,13 +8998,29 @@ fn run_sscc_collect_csr_rounds(
 
             if track_stats {
                 if profiling {
-                    WITNESS_RETAINED.fetch_add(cls.promote_to_old.len() as u64, Ordering::Relaxed);
+                    let promos = cls.promote_to_old.len() as u64;
+                    WITNESS_RETAINED.fetch_add(promos, Ordering::Relaxed);
+                    SSCC_WITNESS_PROMOTIONS.fetch_add(promos, Ordering::Relaxed);
+                    SSCC_WITNESS_ACYCLIC_DISCARDS
+                        .fetch_add(cls.acyclic_discard.len() as u64, Ordering::Relaxed);
+                    SSCC_WITNESS_COMPRESSED_DISCARDS
+                        .fetch_add(cls.compressed_discard.len() as u64, Ordering::Relaxed);
+                    SSCC_WITNESS_REMOVED_FROM_OLD
+                        .fetch_add(cls.remove_from_old.len() as u64, Ordering::Relaxed);
+                    if tarjan_stats.fvs_sccs_replaced > 0 {
+                        SSCC_FVS_SCCS_REPLACED
+                            .fetch_add(tarjan_stats.fvs_sccs_replaced, Ordering::Relaxed);
+                        SSCC_FVS_WITNESSES_SAVED
+                            .fetch_add(tarjan_stats.fvs_witnesses_saved, Ordering::Relaxed);
+                    }
                     round_temp_allocs =
                         round_temp_allocs.saturating_add(tarjan_stats.temp_allocations);
                     round_temp_bytes = round_temp_bytes.saturating_add(tarjan_stats.temp_bytes);
                 }
-                round_nodes = round_nodes.saturating_add(tarjan_stats.nodes_visited);
-                round_edges = round_edges.saturating_add(tarjan_stats.edges_visited);
+                p2b_nodes = tarjan_stats.nodes_visited;
+                p2b_edges = tarjan_stats.edges_visited;
+                round_nodes = round_nodes.saturating_add(p2b_nodes);
+                round_edges = round_edges.saturating_add(p2b_edges);
             }
 
             let peak = SSCC_STATE.with(|s| {
@@ -8519,6 +9101,12 @@ fn run_sscc_collect_csr_rounds(
                 gc_temp_vec_cap(&white_nodes, &mut round_temp_allocs, &mut round_temp_bytes);
                 TOTAL_NODES_VISITED.fetch_add(round_nodes, Ordering::Relaxed);
                 TOTAL_EDGES_VISITED.fetch_add(round_edges, Ordering::Relaxed);
+                PHASE1_NODES_VISITED.fetch_add(p1_nodes, Ordering::Relaxed);
+                PHASE1_EDGES_VISITED.fetch_add(p1_edges, Ordering::Relaxed);
+                PHASE2_NODES_VISITED.fetch_add(p2_nodes, Ordering::Relaxed);
+                PHASE2_EDGES_VISITED.fetch_add(p2_edges, Ordering::Relaxed);
+                PHASE2B_NODES_VISITED.fetch_add(p2b_nodes, Ordering::Relaxed);
+                PHASE2B_EDGES_VISITED.fetch_add(p2b_edges, Ordering::Relaxed);
                 REPEATED_NODE_VISITS.fetch_add(round_repeated, Ordering::Relaxed);
                 GC_TEMP_ALLOCATIONS.fetch_add(round_temp_allocs, Ordering::Relaxed);
                 GC_TEMP_BYTES.fetch_add(round_temp_bytes, Ordering::Relaxed);
@@ -8527,16 +9115,22 @@ fn run_sscc_collect_csr_rounds(
         }
 
         // Minor/dirty-seed safety (T6): unlink white nodes from `S_OLD` and clear header bits before freeing.
+        let mut white_unbuffered: u64 = 0;
         SSCC_STATE.with(|s| {
             let mut st = s.borrow_mut();
             for &w in &white_nodes {
-                let _ = st.remove_any(w);
+                if st.remove_any(w) {
+                    white_unbuffered = white_unbuffered.saturating_add(1);
+                }
                 unsafe {
                     set_node_gc_buffered(w.0, w.1 as i64, false);
                     set_node_in_old(w.0, w.1 as i64, false);
                 }
             }
         });
+        if profiling && white_unbuffered > 0 {
+            SSCC_WITNESS_UNBUFFERED_ON_WHITE_FREE.fetch_add(white_unbuffered, Ordering::Relaxed);
+        }
 
         if runtime_sscc_diag_cycles() {
             let diag_lines = SSCC_DIAG
@@ -8616,6 +9210,14 @@ fn run_sscc_collect_csr_rounds(
             );
             TOTAL_NODES_VISITED.fetch_add(round_nodes, Ordering::Relaxed);
             TOTAL_EDGES_VISITED.fetch_add(round_edges, Ordering::Relaxed);
+            PHASE1_NODES_VISITED.fetch_add(p1_nodes, Ordering::Relaxed);
+            PHASE1_EDGES_VISITED.fetch_add(p1_edges, Ordering::Relaxed);
+            PHASE2_NODES_VISITED.fetch_add(p2_nodes, Ordering::Relaxed);
+            PHASE2_EDGES_VISITED.fetch_add(p2_edges, Ordering::Relaxed);
+            PHASE2B_NODES_VISITED.fetch_add(p2b_nodes, Ordering::Relaxed);
+            PHASE2B_EDGES_VISITED.fetch_add(p2b_edges, Ordering::Relaxed);
+            PHASE3_WHITE_NODES.fetch_add(white_nodes.len() as u64, Ordering::Relaxed);
+            PHASE3_EXTERNAL_RELEASES.fetch_add(external_releases.len() as u64, Ordering::Relaxed);
             REPEATED_NODE_VISITS.fetch_add(round_repeated, Ordering::Relaxed);
             GC_TEMP_ALLOCATIONS.fetch_add(round_temp_allocs, Ordering::Relaxed);
             GC_TEMP_BYTES.fetch_add(round_temp_bytes, Ordering::Relaxed);
@@ -8668,6 +9270,12 @@ fn run_sscc_collect_legacy_rounds(
 
         let mut round_nodes: u64 = 0;
         let mut round_edges: u64 = 0;
+        let mut p1_nodes: u64 = 0;
+        let mut p1_edges: u64 = 0;
+        let mut p2_nodes: u64 = 0;
+        let mut p2_edges: u64 = 0;
+        let mut p2b_nodes: u64 = 0;
+        let mut p2b_edges: u64 = 0;
         let mut round_repeated: u64 = 0;
         let mut round_temp_allocs: u64 = 0;
         let mut round_temp_bytes: u64 = 0;
@@ -8692,8 +9300,8 @@ fn run_sscc_collect_legacy_rounds(
         while let Some((utag, uptr)) = bfs_queue.pop_front() {
             unsafe {
                 for_each_strong_cycle_edge(utag, uptr, |wtag, wptr| {
-                    if profiling {
-                        round_edges = round_edges.saturating_add(1);
+                    if track_stats {
+                        p1_edges = p1_edges.saturating_add(1);
                     }
                     let key = (wtag, wptr);
                     let entry = visited.entry(key).or_insert_with(|| {
@@ -8713,7 +9321,8 @@ fn run_sscc_collect_legacy_rounds(
             if profiling {
                 gc_temp_map_cap(&visited, &mut round_temp_allocs, &mut round_temp_bytes);
                 gc_temp_deque_cap(&bfs_queue, &mut round_temp_allocs, &mut round_temp_bytes);
-                TOTAL_EDGES_VISITED.fetch_add(round_edges, Ordering::Relaxed);
+                TOTAL_EDGES_VISITED.fetch_add(p1_edges, Ordering::Relaxed);
+                PHASE1_EDGES_VISITED.fetch_add(p1_edges, Ordering::Relaxed);
                 GC_TEMP_ALLOCATIONS.fetch_add(round_temp_allocs, Ordering::Relaxed);
                 GC_TEMP_BYTES.fetch_add(round_temp_bytes, Ordering::Relaxed);
             }
@@ -8724,7 +9333,9 @@ fn run_sscc_collect_legacy_rounds(
 
         if track_stats {
             let vlen = visited.len() as u64;
+            p1_nodes = vlen;
             round_nodes = round_nodes.saturating_add(vlen);
+            round_edges = round_edges.saturating_add(p1_edges);
             if profiling {
                 MAX_SCAN_NODES.fetch_max(vlen, Ordering::Relaxed);
                 gc_temp_deque_cap(&bfs_queue, &mut round_temp_allocs, &mut round_temp_bytes);
@@ -8758,8 +9369,8 @@ fn run_sscc_collect_legacy_rounds(
         while let Some((utag, uptr)) = rescue_queue.pop_front() {
             unsafe {
                 for_each_strong_cycle_edge(utag, uptr, |wtag, wptr| {
-                    if profiling {
-                        round_edges = round_edges.saturating_add(1);
+                    if track_stats {
+                        p2_edges = p2_edges.saturating_add(1);
                     }
                     let key = (wtag, wptr);
                     if visited.contains_key(&key) && live_set.insert(key) {
@@ -8769,10 +9380,16 @@ fn run_sscc_collect_legacy_rounds(
             }
         }
 
-        if let Some(t0) = rescue_t0 {
-            RESCUE_TIME_NS.fetch_add(elapsed_ns_u64(t0), Ordering::Relaxed);
-            round_nodes = round_nodes.saturating_add(live_set.len() as u64);
-            gc_temp_deque_cap(&rescue_queue, &mut round_temp_allocs, &mut round_temp_bytes);
+        if track_stats {
+            if let Some(t0) = rescue_t0 {
+                RESCUE_TIME_NS.fetch_add(elapsed_ns_u64(t0), Ordering::Relaxed);
+            }
+            p2_nodes = live_set.len() as u64;
+            round_nodes = round_nodes.saturating_add(p2_nodes);
+            round_edges = round_edges.saturating_add(p2_edges);
+            if profiling {
+                gc_temp_deque_cap(&rescue_queue, &mut round_temp_allocs, &mut round_temp_bytes);
+            }
         }
 
         // Phase 2b: Iterative Tarjan SCC survivor classification (Guardrail C).
@@ -8790,20 +9407,32 @@ fn run_sscc_collect_legacy_rounds(
                 },
                 effective_compress,
                 is_major,
-                if profiling {
+                if track_stats {
                     Some(&mut tarjan_stats)
                 } else {
                     None
                 },
             );
 
-            if profiling {
-                WITNESS_RETAINED.fetch_add(cls.promote_to_old.len() as u64, Ordering::Relaxed);
-                round_nodes = round_nodes.saturating_add(tarjan_stats.nodes_visited);
-                round_edges = round_edges.saturating_add(tarjan_stats.edges_visited);
-                round_temp_allocs =
-                    round_temp_allocs.saturating_add(tarjan_stats.temp_allocations);
-                round_temp_bytes = round_temp_bytes.saturating_add(tarjan_stats.temp_bytes);
+            if track_stats {
+                if profiling {
+                    let promos = cls.promote_to_old.len() as u64;
+                    WITNESS_RETAINED.fetch_add(promos, Ordering::Relaxed);
+                    SSCC_WITNESS_PROMOTIONS.fetch_add(promos, Ordering::Relaxed);
+                    SSCC_WITNESS_ACYCLIC_DISCARDS
+                        .fetch_add(cls.acyclic_discard.len() as u64, Ordering::Relaxed);
+                    SSCC_WITNESS_COMPRESSED_DISCARDS
+                        .fetch_add(cls.compressed_discard.len() as u64, Ordering::Relaxed);
+                    SSCC_WITNESS_REMOVED_FROM_OLD
+                        .fetch_add(cls.remove_from_old.len() as u64, Ordering::Relaxed);
+                    round_temp_allocs =
+                        round_temp_allocs.saturating_add(tarjan_stats.temp_allocations);
+                    round_temp_bytes = round_temp_bytes.saturating_add(tarjan_stats.temp_bytes);
+                }
+                p2b_nodes = tarjan_stats.nodes_visited;
+                p2b_edges = tarjan_stats.edges_visited;
+                round_nodes = round_nodes.saturating_add(p2b_nodes);
+                round_edges = round_edges.saturating_add(p2b_edges);
             }
 
             let peak = SSCC_STATE.with(|s| {
@@ -8884,6 +9513,12 @@ fn run_sscc_collect_legacy_rounds(
                 gc_temp_set_cap(&white_set, &mut round_temp_allocs, &mut round_temp_bytes);
                 TOTAL_NODES_VISITED.fetch_add(round_nodes, Ordering::Relaxed);
                 TOTAL_EDGES_VISITED.fetch_add(round_edges, Ordering::Relaxed);
+                PHASE1_NODES_VISITED.fetch_add(p1_nodes, Ordering::Relaxed);
+                PHASE1_EDGES_VISITED.fetch_add(p1_edges, Ordering::Relaxed);
+                PHASE2_NODES_VISITED.fetch_add(p2_nodes, Ordering::Relaxed);
+                PHASE2_EDGES_VISITED.fetch_add(p2_edges, Ordering::Relaxed);
+                PHASE2B_NODES_VISITED.fetch_add(p2b_nodes, Ordering::Relaxed);
+                PHASE2B_EDGES_VISITED.fetch_add(p2b_edges, Ordering::Relaxed);
                 REPEATED_NODE_VISITS.fetch_add(round_repeated, Ordering::Relaxed);
                 GC_TEMP_ALLOCATIONS.fetch_add(round_temp_allocs, Ordering::Relaxed);
                 GC_TEMP_BYTES.fetch_add(round_temp_bytes, Ordering::Relaxed);
@@ -8892,16 +9527,22 @@ fn run_sscc_collect_legacy_rounds(
         }
 
         // Minor-scan safety (T6): unlink white nodes from `S_OLD` and clear header bits before freeing.
+        let mut white_unbuffered: u64 = 0;
         SSCC_STATE.with(|s| {
             let mut st = s.borrow_mut();
             for &w in &white_nodes {
-                let _ = st.remove_any(w);
+                if st.remove_any(w) {
+                    white_unbuffered = white_unbuffered.saturating_add(1);
+                }
                 unsafe {
                     set_node_gc_buffered(w.0, w.1 as i64, false);
                     set_node_in_old(w.0, w.1 as i64, false);
                 }
             }
         });
+        if profiling && white_unbuffered > 0 {
+            SSCC_WITNESS_UNBUFFERED_ON_WHITE_FREE.fetch_add(white_unbuffered, Ordering::Relaxed);
+        }
 
         if runtime_sscc_diag_cycles() {
             let diag_lines = SSCC_DIAG
@@ -8968,6 +9609,14 @@ fn run_sscc_collect_legacy_rounds(
             );
             TOTAL_NODES_VISITED.fetch_add(round_nodes, Ordering::Relaxed);
             TOTAL_EDGES_VISITED.fetch_add(round_edges, Ordering::Relaxed);
+            PHASE1_NODES_VISITED.fetch_add(p1_nodes, Ordering::Relaxed);
+            PHASE1_EDGES_VISITED.fetch_add(p1_edges, Ordering::Relaxed);
+            PHASE2_NODES_VISITED.fetch_add(p2_nodes, Ordering::Relaxed);
+            PHASE2_EDGES_VISITED.fetch_add(p2_edges, Ordering::Relaxed);
+            PHASE2B_NODES_VISITED.fetch_add(p2b_nodes, Ordering::Relaxed);
+            PHASE2B_EDGES_VISITED.fetch_add(p2b_edges, Ordering::Relaxed);
+            PHASE3_WHITE_NODES.fetch_add(white_nodes.len() as u64, Ordering::Relaxed);
+            PHASE3_EXTERNAL_RELEASES.fetch_add(external_releases.len() as u64, Ordering::Relaxed);
             REPEATED_NODE_VISITS.fetch_add(round_repeated, Ordering::Relaxed);
             GC_TEMP_ALLOCATIONS.fetch_add(round_temp_allocs, Ordering::Relaxed);
             GC_TEMP_BYTES.fetch_add(round_temp_bytes, Ordering::Relaxed);
@@ -8999,6 +9648,10 @@ fn run_br_collect_csr_rounds(profiling: bool, round_log: bool) -> GcCollectOutco
 
         let mut round_nodes: u64 = 0;
         let mut round_edges: u64 = 0;
+        let mut p1_nodes: u64 = 0;
+        let mut p1_edges: u64 = 0;
+        let mut p2_nodes: u64 = 0;
+        let mut p2_edges: u64 = 0;
         let mut round_repeated: u64 = 0;
         let mut round_temp_allocs: u64 = 0;
         let mut round_temp_bytes: u64 = 0;
@@ -9025,8 +9678,11 @@ fn run_br_collect_csr_rounds(profiling: bool, round_log: bool) -> GcCollectOutco
 
         if track_stats {
             let vlen = csr.nodes.len() as u64;
+            let elen = csr.edges.len() as u64;
+            p1_nodes = vlen;
+            p1_edges = elen;
             round_nodes = round_nodes.saturating_add(vlen);
-            round_edges = round_edges.saturating_add(csr.edges.len() as u64);
+            round_edges = round_edges.saturating_add(elen);
             if profiling {
                 MAX_SCAN_NODES.fetch_max(vlen, Ordering::Relaxed);
             }
@@ -9048,8 +9704,10 @@ fn run_br_collect_csr_rounds(profiling: bool, round_log: bool) -> GcCollectOutco
             if let Some(t0) = rescue_t0 {
                 RESCUE_TIME_NS.fetch_add(elapsed_ns_u64(t0), Ordering::Relaxed);
             }
-            round_nodes = round_nodes.saturating_add(live_count as u64);
-            round_edges = round_edges.saturating_add(rescue_edges);
+            p2_nodes = live_count as u64;
+            p2_edges = rescue_edges;
+            round_nodes = round_nodes.saturating_add(p2_nodes);
+            round_edges = round_edges.saturating_add(p2_edges);
             if profiling {
                 gc_temp_vec_cap(&rescue_queue, &mut round_temp_allocs, &mut round_temp_bytes);
             }
@@ -9081,6 +9739,10 @@ fn run_br_collect_csr_rounds(profiling: bool, round_log: bool) -> GcCollectOutco
                 gc_temp_vec_cap(&white_nodes, &mut round_temp_allocs, &mut round_temp_bytes);
                 TOTAL_NODES_VISITED.fetch_add(round_nodes, Ordering::Relaxed);
                 TOTAL_EDGES_VISITED.fetch_add(round_edges, Ordering::Relaxed);
+                PHASE1_NODES_VISITED.fetch_add(p1_nodes, Ordering::Relaxed);
+                PHASE1_EDGES_VISITED.fetch_add(p1_edges, Ordering::Relaxed);
+                PHASE2_NODES_VISITED.fetch_add(p2_nodes, Ordering::Relaxed);
+                PHASE2_EDGES_VISITED.fetch_add(p2_edges, Ordering::Relaxed);
                 REPEATED_NODE_VISITS.fetch_add(round_repeated, Ordering::Relaxed);
                 GC_TEMP_ALLOCATIONS.fetch_add(round_temp_allocs, Ordering::Relaxed);
                 GC_TEMP_BYTES.fetch_add(round_temp_bytes, Ordering::Relaxed);
@@ -9141,6 +9803,12 @@ fn run_br_collect_csr_rounds(profiling: bool, round_log: bool) -> GcCollectOutco
             );
             TOTAL_NODES_VISITED.fetch_add(round_nodes, Ordering::Relaxed);
             TOTAL_EDGES_VISITED.fetch_add(round_edges, Ordering::Relaxed);
+            PHASE1_NODES_VISITED.fetch_add(p1_nodes, Ordering::Relaxed);
+            PHASE1_EDGES_VISITED.fetch_add(p1_edges, Ordering::Relaxed);
+            PHASE2_NODES_VISITED.fetch_add(p2_nodes, Ordering::Relaxed);
+            PHASE2_EDGES_VISITED.fetch_add(p2_edges, Ordering::Relaxed);
+            PHASE3_WHITE_NODES.fetch_add(white_nodes.len() as u64, Ordering::Relaxed);
+            PHASE3_EXTERNAL_RELEASES.fetch_add(external_releases.len() as u64, Ordering::Relaxed);
             REPEATED_NODE_VISITS.fetch_add(round_repeated, Ordering::Relaxed);
             GC_TEMP_ALLOCATIONS.fetch_add(round_temp_allocs, Ordering::Relaxed);
             GC_TEMP_BYTES.fetch_add(round_temp_bytes, Ordering::Relaxed);
@@ -9150,12 +9818,7 @@ fn run_br_collect_csr_rounds(profiling: bool, round_log: bool) -> GcCollectOutco
     outcome
 }
 
-#[no_mangle]
-pub extern "C" fn talqor_gc_collect() -> i64 {
-    // R5: Dispatch SSCC before checking `PURPLE_COUNT` (always 0 under SSCC).
-    if runtime_cycle_collector_mode() == CYCLE_COLLECTOR_SSCC {
-        return run_sscc_collect(true);
-    }
+fn run_br_collect_with_trigger(trigger: GcTriggerKind) -> i64 {
     let already_in_gc = IN_GC.try_with(Cell::get).unwrap_or(true);
     if already_in_gc {
         return 0;
@@ -9193,7 +9856,14 @@ pub extern "C" fn talqor_gc_collect() -> i64 {
     } else {
         0
     };
-    counter_inc(&GC_COLLECTS);
+    if profiling {
+        GC_COLLECTS.fetch_add(1, Ordering::Relaxed);
+        if trigger.is_midrun() {
+            GC_MIDRUN_COLLECTS.fetch_add(1, Ordering::Relaxed);
+        } else {
+            GC_EXIT_CLEANUP_COLLECTS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 
     let outcome = if runtime_gc_adj_csr() {
         run_br_collect_csr_rounds(profiling, round_log)
@@ -9212,13 +9882,32 @@ pub extern "C" fn talqor_gc_collect() -> i64 {
     let elapsed_ns = if let Some(start) = gc_start {
         let ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         if profiling {
-            counter_add(&GC_TIME_NS, ns);
-            counter_max(&GC_MAX_PAUSE_NS, ns);
+            GC_TIME_NS.fetch_add(ns, Ordering::Relaxed);
+            GC_MAX_PAUSE_NS.fetch_max(ns, Ordering::Relaxed);
+            record_gc_pause_ns(ns, trigger.is_midrun());
         }
         ns
     } else {
         0
     };
+    if profiling {
+        let reclaimed_u64 = total_collected.max(0) as u64;
+        if trigger.is_midrun() {
+            GC_MIDRUN_TIME_NS.fetch_add(elapsed_ns, Ordering::Relaxed);
+            GC_MIDRUN_MAX_PAUSE_NS.fetch_max(elapsed_ns, Ordering::Relaxed);
+            GC_MIDRUN_NODES_VISITED.fetch_add(outcome.nodes_visited, Ordering::Relaxed);
+            GC_MIDRUN_EDGES_VISITED.fetch_add(outcome.edges_visited, Ordering::Relaxed);
+            GC_MIDRUN_CYCLES_RECLAIMED.fetch_add(reclaimed_u64, Ordering::Relaxed);
+            GC_MIDRUN_RECLAIMED_BYTES.fetch_add(outcome.reclaimed_bytes, Ordering::Relaxed);
+        } else {
+            GC_EXIT_CLEANUP_TIME_NS.fetch_add(elapsed_ns, Ordering::Relaxed);
+            GC_EXIT_CLEANUP_MAX_PAUSE_NS.fetch_max(elapsed_ns, Ordering::Relaxed);
+            GC_EXIT_CLEANUP_NODES_VISITED.fetch_add(outcome.nodes_visited, Ordering::Relaxed);
+            GC_EXIT_CLEANUP_EDGES_VISITED.fetch_add(outcome.edges_visited, Ordering::Relaxed);
+            GC_EXIT_CLEANUP_CYCLES_RECLAIMED.fetch_add(reclaimed_u64, Ordering::Relaxed);
+            GC_EXIT_CLEANUP_RECLAIMED_BYTES.fetch_add(outcome.reclaimed_bytes, Ordering::Relaxed);
+        }
+    }
     if runtime_cycle_collector_mode() == CYCLE_COLLECTOR_BR_ADAPTIVE {
         let live = LIVE_CYCLE_CAPABLE_OBJECTS.try_with(Cell::get).unwrap_or(0);
         let live_scaled = (live / 2).max(GC_PURPLE_THRESHOLD);
@@ -9244,9 +9933,11 @@ pub extern "C" fn talqor_gc_collect() -> i64 {
         let thr_after = effective_gc_purple_threshold();
         gc_round_log_emit(
             "br",
+            trigger,
             0,
             live_before,
             initial_count,
+            0,
             0,
             0,
             outcome,
@@ -9256,6 +9947,25 @@ pub extern "C" fn talqor_gc_collect() -> i64 {
     }
 
     total_collected
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_gc_collect() -> i64 {
+    // R5: Dispatch SSCC before checking `PURPLE_COUNT` (always 0 under SSCC).
+    if runtime_cycle_collector_mode() == CYCLE_COLLECTOR_SSCC {
+        return run_sscc_collect_with_trigger(true, GcTriggerKind::Explicit);
+    }
+    run_br_collect_with_trigger(GcTriggerKind::Explicit)
+}
+
+/// Process-exit / shutdown final cleanup cycle collection entrypoint.
+/// Categorized cleanly into `gc_exit_cleanup_*` counters and `"trigger":"exit"` round logs.
+#[no_mangle]
+pub extern "C" fn talqor_gc_collect_exit_cleanup() -> i64 {
+    if runtime_cycle_collector_mode() == CYCLE_COLLECTOR_SSCC {
+        return run_sscc_collect_with_trigger(true, GcTriggerKind::ExitCleanup);
+    }
+    run_br_collect_with_trigger(GcTriggerKind::ExitCleanup)
 }
 
 fn run_br_collect_legacy_rounds(profiling: bool, round_log: bool) -> GcCollectOutcome {
@@ -9280,6 +9990,10 @@ fn run_br_collect_legacy_rounds(profiling: bool, round_log: bool) -> GcCollectOu
 
         let mut round_nodes: u64 = 0;
         let mut round_edges: u64 = 0;
+        let mut p1_nodes: u64 = 0;
+        let mut p1_edges: u64 = 0;
+        let mut p2_nodes: u64 = 0;
+        let mut p2_edges: u64 = 0;
         let mut round_repeated: u64 = 0;
         let mut round_temp_allocs: u64 = 0;
         let mut round_temp_bytes: u64 = 0;
@@ -9304,8 +10018,8 @@ fn run_br_collect_legacy_rounds(profiling: bool, round_log: bool) -> GcCollectOu
         while let Some((utag, uptr)) = bfs_queue.pop_front() {
             unsafe {
                 for_each_strong_cycle_edge(utag, uptr, |wtag, wptr| {
-                    if profiling {
-                        round_edges = round_edges.saturating_add(1);
+                    if track_stats {
+                        p1_edges = p1_edges.saturating_add(1);
                     }
                     let key = (wtag, wptr);
                     let entry = visited.entry(key).or_insert_with(|| {
@@ -9325,7 +10039,8 @@ fn run_br_collect_legacy_rounds(profiling: bool, round_log: bool) -> GcCollectOu
             if profiling {
                 gc_temp_map_cap(&visited, &mut round_temp_allocs, &mut round_temp_bytes);
                 gc_temp_deque_cap(&bfs_queue, &mut round_temp_allocs, &mut round_temp_bytes);
-                TOTAL_EDGES_VISITED.fetch_add(round_edges, Ordering::Relaxed);
+                TOTAL_EDGES_VISITED.fetch_add(p1_edges, Ordering::Relaxed);
+                PHASE1_EDGES_VISITED.fetch_add(p1_edges, Ordering::Relaxed);
                 GC_TEMP_ALLOCATIONS.fetch_add(round_temp_allocs, Ordering::Relaxed);
                 GC_TEMP_BYTES.fetch_add(round_temp_bytes, Ordering::Relaxed);
             }
@@ -9336,7 +10051,9 @@ fn run_br_collect_legacy_rounds(profiling: bool, round_log: bool) -> GcCollectOu
 
         if track_stats {
             let vlen = visited.len() as u64;
+            p1_nodes = vlen;
             round_nodes = round_nodes.saturating_add(vlen);
+            round_edges = round_edges.saturating_add(p1_edges);
             if profiling {
                 MAX_SCAN_NODES.fetch_max(vlen, Ordering::Relaxed);
                 gc_temp_deque_cap(&bfs_queue, &mut round_temp_allocs, &mut round_temp_bytes);
@@ -9370,8 +10087,8 @@ fn run_br_collect_legacy_rounds(profiling: bool, round_log: bool) -> GcCollectOu
         while let Some((utag, uptr)) = rescue_queue.pop_front() {
             unsafe {
                 for_each_strong_cycle_edge(utag, uptr, |wtag, wptr| {
-                    if profiling {
-                        round_edges = round_edges.saturating_add(1);
+                    if track_stats {
+                        p2_edges = p2_edges.saturating_add(1);
                     }
                     let key = (wtag, wptr);
                     if visited.contains_key(&key) && live_set.insert(key) {
@@ -9381,10 +10098,16 @@ fn run_br_collect_legacy_rounds(profiling: bool, round_log: bool) -> GcCollectOu
             }
         }
 
-        if let Some(t0) = rescue_t0 {
-            RESCUE_TIME_NS.fetch_add(elapsed_ns_u64(t0), Ordering::Relaxed);
-            round_nodes = round_nodes.saturating_add(live_set.len() as u64);
-            gc_temp_deque_cap(&rescue_queue, &mut round_temp_allocs, &mut round_temp_bytes);
+        if track_stats {
+            if let Some(t0) = rescue_t0 {
+                RESCUE_TIME_NS.fetch_add(elapsed_ns_u64(t0), Ordering::Relaxed);
+            }
+            p2_nodes = live_set.len() as u64;
+            round_nodes = round_nodes.saturating_add(p2_nodes);
+            round_edges = round_edges.saturating_add(p2_edges);
+            if profiling {
+                gc_temp_deque_cap(&rescue_queue, &mut round_temp_allocs, &mut round_temp_bytes);
+            }
         }
 
         // Phase 3: Collect White — unreachable closed garbage cycle(s).
@@ -9413,6 +10136,10 @@ fn run_br_collect_legacy_rounds(profiling: bool, round_log: bool) -> GcCollectOu
                 gc_temp_set_cap(&white_set, &mut round_temp_allocs, &mut round_temp_bytes);
                 TOTAL_NODES_VISITED.fetch_add(round_nodes, Ordering::Relaxed);
                 TOTAL_EDGES_VISITED.fetch_add(round_edges, Ordering::Relaxed);
+                PHASE1_NODES_VISITED.fetch_add(p1_nodes, Ordering::Relaxed);
+                PHASE1_EDGES_VISITED.fetch_add(p1_edges, Ordering::Relaxed);
+                PHASE2_NODES_VISITED.fetch_add(p2_nodes, Ordering::Relaxed);
+                PHASE2_EDGES_VISITED.fetch_add(p2_edges, Ordering::Relaxed);
                 REPEATED_NODE_VISITS.fetch_add(round_repeated, Ordering::Relaxed);
                 GC_TEMP_ALLOCATIONS.fetch_add(round_temp_allocs, Ordering::Relaxed);
                 GC_TEMP_BYTES.fetch_add(round_temp_bytes, Ordering::Relaxed);
@@ -9477,6 +10204,12 @@ fn run_br_collect_legacy_rounds(profiling: bool, round_log: bool) -> GcCollectOu
             );
             TOTAL_NODES_VISITED.fetch_add(round_nodes, Ordering::Relaxed);
             TOTAL_EDGES_VISITED.fetch_add(round_edges, Ordering::Relaxed);
+            PHASE1_NODES_VISITED.fetch_add(p1_nodes, Ordering::Relaxed);
+            PHASE1_EDGES_VISITED.fetch_add(p1_edges, Ordering::Relaxed);
+            PHASE2_NODES_VISITED.fetch_add(p2_nodes, Ordering::Relaxed);
+            PHASE2_EDGES_VISITED.fetch_add(p2_edges, Ordering::Relaxed);
+            PHASE3_WHITE_NODES.fetch_add(white_nodes.len() as u64, Ordering::Relaxed);
+            PHASE3_EXTERNAL_RELEASES.fetch_add(external_releases.len() as u64, Ordering::Relaxed);
             REPEATED_NODE_VISITS.fetch_add(round_repeated, Ordering::Relaxed);
             GC_TEMP_ALLOCATIONS.fetch_add(round_temp_allocs, Ordering::Relaxed);
             GC_TEMP_BYTES.fetch_add(round_temp_bytes, Ordering::Relaxed);
@@ -9712,6 +10445,12 @@ unsafe fn release_edge_or_enqueue(
                 (header.ref_count, header.vtable_ptr)
             };
             if rc_after > 0 {
+                if runtime_counters_enabled() {
+                    note_decref_nonzero_enabled(is_cycle_capable_node(TAG_OBJECT, ptr));
+                    if !is_sscc && (vtable_ptr & HDR_VTABLE_FLAG_PURPLE) != 0 {
+                        PURPLE_ALREADY_BUFFERED.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 note_cascade_surviving_dec(TAG_OBJECT, ptr);
                 if is_sscc {
                     if parent_was_compressed {
@@ -9725,7 +10464,7 @@ unsafe fn release_edge_or_enqueue(
             worklist.push((TAG_OBJECT, ptr));
         }
         TAG_LIST => {
-            let (rc_after, skip_purple) = {
+            let (rc_after, list_flags, skip_purple) = {
                 let list = &mut *(ptr as *mut TalqorList);
                 debug_assert!(
                     list.ref_count > 0,
@@ -9739,9 +10478,15 @@ unsafe fn release_edge_or_enqueue(
                 list.ref_count -= 1;
                 let skip = (list.flags & LIST_FLAG_FAST_DEC_MASK) != 0
                     || (!list.has_tags() && !is_cycle_capable_elem_tag(list.elem_tag));
-                (list.ref_count, skip)
+                (list.ref_count, list.flags, skip)
             };
             if rc_after > 0 {
+                if runtime_counters_enabled() {
+                    note_decref_nonzero_enabled(is_cycle_capable_node(TAG_LIST, ptr));
+                    if !is_sscc && (list_flags & LIST_FLAG_GC_BUFFERED) != 0 {
+                        PURPLE_ALREADY_BUFFERED.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 note_cascade_surviving_dec(TAG_LIST, ptr);
                 if is_sscc {
                     if parent_was_compressed {
@@ -9770,6 +10515,12 @@ unsafe fn release_edge_or_enqueue(
                 (tup.ref_count, (tup.gc_flags & GC_FLAG_BUFFERED) != 0)
             };
             if rc_after > 0 {
+                if runtime_counters_enabled() {
+                    note_decref_nonzero_enabled(true);
+                    if !is_sscc && already_buffered {
+                        PURPLE_ALREADY_BUFFERED.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 note_cascade_surviving_dec(TAG_TUPLE, ptr);
                 if is_sscc {
                     if parent_was_compressed {
@@ -9798,6 +10549,12 @@ unsafe fn release_edge_or_enqueue(
                 (dict.ref_count, (dict.gc_flags & GC_FLAG_BUFFERED) != 0)
             };
             if rc_after > 0 {
+                if runtime_counters_enabled() {
+                    note_decref_nonzero_enabled(true);
+                    if !is_sscc && already_buffered {
+                        PURPLE_ALREADY_BUFFERED.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 note_cascade_surviving_dec(TAG_DICT, ptr);
                 if is_sscc {
                     if parent_was_compressed {
@@ -9811,7 +10568,7 @@ unsafe fn release_edge_or_enqueue(
             worklist.push((TAG_DICT, ptr));
         }
         TAG_CLOSURE => {
-            let (rc_after, skip_purple) = {
+            let (rc_after, already_buffered, has_captures) = {
                 let c = &mut *(ptr as *mut TalqorClosure);
                 debug_assert!(
                     c.ref_count > 0,
@@ -9825,16 +10582,23 @@ unsafe fn release_edge_or_enqueue(
                 c.ref_count -= 1;
                 (
                     c.ref_count,
-                    (c.gc_flags & GC_FLAG_BUFFERED) != 0 || c.captures.is_empty(),
+                    (c.gc_flags & GC_FLAG_BUFFERED) != 0,
+                    !c.captures.is_empty(),
                 )
             };
             if rc_after > 0 {
+                if runtime_counters_enabled() {
+                    note_decref_nonzero_enabled(has_captures);
+                    if !is_sscc && already_buffered {
+                        PURPLE_ALREADY_BUFFERED.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 note_cascade_surviving_dec(TAG_CLOSURE, ptr);
                 if is_sscc {
                     if parent_was_compressed {
                         talqor_sscc_record_witness_deferred(TAG_CLOSURE, ptr);
                     }
-                } else if !skip_purple {
+                } else if !already_buffered && has_captures {
                     maybe_buffer_purple_candidate(TAG_CLOSURE, ptr);
                 }
                 return;
@@ -9842,7 +10606,7 @@ unsafe fn release_edge_or_enqueue(
             worklist.push((TAG_CLOSURE, ptr));
         }
         TAG_ITERATOR => {
-            let (rc_after, skip_purple) = {
+            let (rc_after, already_buffered, has_list) = {
                 let iter = &mut *(ptr as *mut TalqorIterator);
                 debug_assert!(
                     iter.ref_count > 0,
@@ -9856,16 +10620,23 @@ unsafe fn release_edge_or_enqueue(
                 iter.ref_count -= 1;
                 (
                     iter.ref_count,
-                    (iter.gc_flags & GC_FLAG_BUFFERED) != 0 || iter.list_ptr == 0,
+                    (iter.gc_flags & GC_FLAG_BUFFERED) != 0,
+                    iter.list_ptr != 0,
                 )
             };
             if rc_after > 0 {
+                if runtime_counters_enabled() {
+                    note_decref_nonzero_enabled(has_list);
+                    if !is_sscc && already_buffered {
+                        PURPLE_ALREADY_BUFFERED.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 note_cascade_surviving_dec(TAG_ITERATOR, ptr);
                 if is_sscc {
                     if parent_was_compressed {
                         talqor_sscc_record_witness_deferred(TAG_ITERATOR, ptr);
                     }
-                } else if !skip_purple {
+                } else if !already_buffered && has_list {
                     maybe_buffer_purple_candidate(TAG_ITERATOR, ptr);
                 }
                 return;
@@ -9888,6 +10659,12 @@ unsafe fn release_edge_or_enqueue(
                 (task.ref_count, (task.gc_flags & GC_FLAG_BUFFERED) != 0)
             };
             if rc_after > 0 {
+                if runtime_counters_enabled() {
+                    note_decref_nonzero_enabled(true);
+                    if !is_sscc && already_buffered {
+                        PURPLE_ALREADY_BUFFERED.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 note_cascade_surviving_dec(TAG_TASK, ptr);
                 if is_sscc {
                     if parent_was_compressed {
@@ -9918,7 +10695,9 @@ unsafe fn release_edge_or_enqueue(
                 string.ref_count -= 1;
                 string.ref_count
             };
-            if rc_after <= 0 {
+            if rc_after > 0 {
+                note_decref_nonzero(false);
+            } else {
                 destroy_released_string(ptr);
             }
         }
@@ -9937,7 +10716,9 @@ unsafe fn release_edge_or_enqueue(
                 cb.weak_count -= 1;
                 cb.weak_count
             };
-            if wc_after <= 0 {
+            if wc_after > 0 {
+                note_decref_nonzero(false);
+            } else {
                 destroy_released_weak(ptr);
             }
         }
@@ -9956,7 +10737,9 @@ unsafe fn release_edge_or_enqueue(
                 vec.ref_count -= 1;
                 vec.ref_count
             };
-            if rc_after <= 0 {
+            if rc_after > 0 {
+                note_decref_nonzero(false);
+            } else {
                 note_arc_deallocation();
                 drop(Box::from_raw(ptr as *mut TalqorVector));
             }
@@ -9972,13 +10755,19 @@ unsafe fn release_edge_or_enqueue(
                     obj.ref_count -= 1;
                     obj.ref_count
                 };
-                if rc_after <= 0 {
+                if rc_after > 0 {
+                    note_decref_nonzero(false);
+                } else {
                     note_arc_deallocation();
                     drop(Box::from_raw(ptr as *mut TalqorPyObject));
                 }
             }
         }
         TAG_TENSOR => {
+            if runtime_counters_enabled() && ptr != 0 && (*(ptr as *const TalqorTensor)).ref_count > 1
+            {
+                note_decref_nonzero_enabled(false);
+            }
             talqor_tensor_release_internal(ptr);
         }
         _ => {}
@@ -10303,6 +11092,12 @@ fn release_other_arc_tag(tag: i64, ptr: i64) {
                 (tup.ref_count, (tup.gc_flags & GC_FLAG_BUFFERED) != 0)
             };
             if rc_after > 0 {
+                if runtime_counters_enabled() {
+                    note_decref_nonzero_enabled(true);
+                    if !is_sscc && already_buffered {
+                        PURPLE_ALREADY_BUFFERED.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 unsafe {
                     note_cascade_surviving_dec(TAG_TUPLE, ptr);
                 }
@@ -10333,6 +11128,12 @@ fn release_other_arc_tag(tag: i64, ptr: i64) {
                 (dict.ref_count, (dict.gc_flags & GC_FLAG_BUFFERED) != 0)
             };
             if rc_after > 0 {
+                if runtime_counters_enabled() {
+                    note_decref_nonzero_enabled(true);
+                    if !is_sscc && already_buffered {
+                        PURPLE_ALREADY_BUFFERED.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 unsafe {
                     note_cascade_surviving_dec(TAG_DICT, ptr);
                 }
@@ -10362,7 +11163,9 @@ fn release_other_arc_tag(tag: i64, ptr: i64) {
                 vec.ref_count -= 1;
                 vec.ref_count
             };
-            if rc_after <= 0 {
+            if rc_after > 0 {
+                note_decref_nonzero(false);
+            } else {
                 note_arc_deallocation();
                 unsafe {
                     drop(Box::from_raw(ptr as *mut TalqorVector));
@@ -10370,7 +11173,7 @@ fn release_other_arc_tag(tag: i64, ptr: i64) {
             }
         }
         TAG_CLOSURE => {
-            let (rc_after, skip_purple) = unsafe {
+            let (rc_after, already_buffered, has_captures) = unsafe {
                 let c = &mut *(ptr as *mut TalqorClosure);
                 debug_assert!(
                     c.ref_count > 0,
@@ -10384,14 +11187,21 @@ fn release_other_arc_tag(tag: i64, ptr: i64) {
                 c.ref_count -= 1;
                 (
                     c.ref_count,
-                    (c.gc_flags & GC_FLAG_BUFFERED) != 0 || c.captures.is_empty(),
+                    (c.gc_flags & GC_FLAG_BUFFERED) != 0,
+                    !c.captures.is_empty(),
                 )
             };
             if rc_after > 0 {
+                if runtime_counters_enabled() {
+                    note_decref_nonzero_enabled(has_captures);
+                    if !is_sscc && already_buffered {
+                        PURPLE_ALREADY_BUFFERED.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 unsafe {
                     note_cascade_surviving_dec(TAG_CLOSURE, ptr);
                 }
-                if !is_sscc && !skip_purple {
+                if !is_sscc && !already_buffered && has_captures {
                     unsafe {
                         maybe_buffer_purple_candidate(TAG_CLOSURE, ptr);
                     }
@@ -10403,7 +11213,7 @@ fn release_other_arc_tag(tag: i64, ptr: i64) {
             }
         }
         TAG_ITERATOR => {
-            let (rc_after, skip_purple) = unsafe {
+            let (rc_after, already_buffered, has_list) = unsafe {
                 let iter = &mut *(ptr as *mut TalqorIterator);
                 debug_assert!(
                     iter.ref_count > 0,
@@ -10417,14 +11227,21 @@ fn release_other_arc_tag(tag: i64, ptr: i64) {
                 iter.ref_count -= 1;
                 (
                     iter.ref_count,
-                    (iter.gc_flags & GC_FLAG_BUFFERED) != 0 || iter.list_ptr == 0,
+                    (iter.gc_flags & GC_FLAG_BUFFERED) != 0,
+                    iter.list_ptr != 0,
                 )
             };
             if rc_after > 0 {
+                if runtime_counters_enabled() {
+                    note_decref_nonzero_enabled(has_list);
+                    if !is_sscc && already_buffered {
+                        PURPLE_ALREADY_BUFFERED.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 unsafe {
                     note_cascade_surviving_dec(TAG_ITERATOR, ptr);
                 }
-                if !is_sscc && !skip_purple {
+                if !is_sscc && !already_buffered && has_list {
                     unsafe {
                         maybe_buffer_purple_candidate(TAG_ITERATOR, ptr);
                     }
@@ -10451,6 +11268,12 @@ fn release_other_arc_tag(tag: i64, ptr: i64) {
                 (task.ref_count, (task.gc_flags & GC_FLAG_BUFFERED) != 0)
             };
             if rc_after > 0 {
+                if runtime_counters_enabled() {
+                    note_decref_nonzero_enabled(true);
+                    if !is_sscc && already_buffered {
+                        PURPLE_ALREADY_BUFFERED.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 unsafe {
                     note_cascade_surviving_dec(TAG_TASK, ptr);
                 }
@@ -10476,7 +11299,9 @@ fn release_other_arc_tag(tag: i64, ptr: i64) {
                     obj.ref_count -= 1;
                     obj.ref_count
                 };
-                if rc_after <= 0 {
+                if rc_after > 0 {
+                    note_decref_nonzero(false);
+                } else {
                     note_arc_deallocation();
                     unsafe {
                         drop(Box::from_raw(ptr as *mut TalqorPyObject));
@@ -10485,6 +11310,12 @@ fn release_other_arc_tag(tag: i64, ptr: i64) {
             }
         }
         TAG_TENSOR => {
+            if runtime_counters_enabled()
+                && ptr != 0
+                && unsafe { (*(ptr as *const TalqorTensor)).ref_count > 1 }
+            {
+                note_decref_nonzero_enabled(false);
+            }
             talqor_tensor_release_internal(ptr);
         }
         _ => {}
@@ -10515,12 +11346,17 @@ pub extern "C" fn talqor_arc_release(tag: i64, ptr: i64) {
                 (header.ref_count, header.vtable_ptr)
             };
             if rc_after > 0 {
+                let is_sscc = runtime_cycle_collector_mode() == CYCLE_COLLECTOR_SSCC;
+                if runtime_counters_enabled() {
+                    note_decref_nonzero_enabled(unsafe { is_cycle_capable_node(TAG_OBJECT, ptr) });
+                    if !is_sscc && (vtable_ptr & HDR_VTABLE_FLAG_PURPLE) != 0 {
+                        PURPLE_ALREADY_BUFFERED.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 unsafe {
                     note_cascade_surviving_dec(TAG_OBJECT, ptr);
                 }
-                if runtime_cycle_collector_mode() == CYCLE_COLLECTOR_SSCC
-                    || (vtable_ptr & HDR_VTABLE_FAST_DEC_MASK) != 0
-                {
+                if is_sscc || (vtable_ptr & HDR_VTABLE_FAST_DEC_MASK) != 0 {
                     return;
                 }
                 unsafe {
@@ -10533,7 +11369,7 @@ pub extern "C" fn talqor_arc_release(tag: i64, ptr: i64) {
             }
         }
         TAG_LIST => {
-            let (rc_after, skip_purple) = unsafe {
+            let (rc_after, list_flags, skip_purple) = unsafe {
                 let list = &mut *(ptr as *mut TalqorList);
                 debug_assert!(
                     list.ref_count > 0,
@@ -10547,13 +11383,20 @@ pub extern "C" fn talqor_arc_release(tag: i64, ptr: i64) {
                 list.ref_count -= 1;
                 let skip = (list.flags & LIST_FLAG_FAST_DEC_MASK) != 0
                     || (!list.has_tags() && !is_cycle_capable_elem_tag(list.elem_tag));
-                (list.ref_count, skip)
+                (list.ref_count, list.flags, skip)
             };
             if rc_after > 0 {
+                let is_sscc = runtime_cycle_collector_mode() == CYCLE_COLLECTOR_SSCC;
+                if runtime_counters_enabled() {
+                    note_decref_nonzero_enabled(unsafe { is_cycle_capable_node(TAG_LIST, ptr) });
+                    if !is_sscc && (list_flags & LIST_FLAG_GC_BUFFERED) != 0 {
+                        PURPLE_ALREADY_BUFFERED.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 unsafe {
                     note_cascade_surviving_dec(TAG_LIST, ptr);
                 }
-                if runtime_cycle_collector_mode() == CYCLE_COLLECTOR_SSCC || skip_purple {
+                if is_sscc || skip_purple {
                     return;
                 }
                 unsafe {
@@ -10583,7 +11426,9 @@ pub extern "C" fn talqor_arc_release(tag: i64, ptr: i64) {
                 string.ref_count -= 1;
                 string.ref_count
             };
-            if rc_after <= 0 {
+            if rc_after > 0 {
+                note_decref_nonzero(false);
+            } else {
                 unsafe {
                     destroy_released_string(ptr);
                 }
@@ -10604,7 +11449,9 @@ pub extern "C" fn talqor_arc_release(tag: i64, ptr: i64) {
                 cb.weak_count -= 1;
                 cb.weak_count
             };
-            if wc_after <= 0 {
+            if wc_after > 0 {
+                note_decref_nonzero(false);
+            } else {
                 unsafe {
                     destroy_released_weak(ptr);
                 }
@@ -17612,6 +18459,531 @@ if last != 249999 {
         talqor_arc_release(TAG_LIST, args);
         talqor_arc_release(TAG_STRING, method_name);
         talqor_arc_release(TAG_STRING, module_name);
+    }
+
+    #[test]
+    fn phase6a7_pause_quantile_helper_exact_nearest_rank() {
+        assert_eq!(compute_pause_quantiles_ns(&[]), (0, 0, 0));
+        assert_eq!(compute_pause_quantiles_ns(&[42]), (42, 42, 42));
+        let samples: Vec<u64> = (1..=100).rev().collect();
+        assert_eq!(compute_pause_quantiles_ns(&samples), (50, 95, 99));
+    }
+
+    #[test]
+    fn phase6a7_decref_nonzero_and_purple_accounting_br_vs_sscc() {
+        let _lock = runtime_counter_test_lock();
+        let _cfg = TestRuntimeConfigGuard::set(
+            CYCLE_COLLECTOR_BR_FIXED,
+            ALLOCATOR_SLAB,
+            COMPACT_LIST_ON,
+        );
+
+        let cyc_meta: [i64; 5] = [9601, 1, META_MAY_CYCLE, 0, TAG_OBJECT];
+        let acyc_meta: [i64; 5] = [9602, 1, META_NO_ARC_SLOTS, 0, TAG_INT];
+        let cyc_meta_ptr = cyc_meta.as_ptr() as i64;
+        let acyc_meta_ptr = acyc_meta.as_ptr() as i64;
+
+        // 0. Zero accounting when counters are disabled.
+        runtime_counters_set_enabled(false);
+        runtime_counters_reset();
+        let disabled_obj = talqor_obj_alloc_meta(cyc_meta_ptr);
+        talqor_arc_retain(TAG_OBJECT, disabled_obj);
+        talqor_arc_release(TAG_OBJECT, disabled_obj);
+        talqor_arc_release(TAG_OBJECT, disabled_obj);
+        assert_eq!(runtime_counters_snapshot(), RuntimeCounters::default());
+        let (all_p, mid_p, exit_p) = runtime_gc_pause_samples_ns();
+        assert!(all_p.is_empty() && mid_p.is_empty() && exit_p.is_empty());
+
+        // 1. BR (`br-fixed`): verify D_nz split + P_enq (enqueued, already_buffered, unbuffered_on_free).
+        talqor_rt_configure(CYCLE_COLLECTOR_BR_FIXED, ALLOCATOR_SLAB, COMPACT_LIST_ON);
+        runtime_counters_reset();
+        runtime_counters_set_enabled(true);
+
+        // Cycle-capable object: 3 non-zero decrefs -> 1 purple_enqueued + 2 purple_already_buffered,
+        // then final drop rc 1->0 -> 1 purple_unbuffered_on_free.
+        let c_obj = talqor_obj_alloc_meta(cyc_meta_ptr);
+        talqor_arc_retain(TAG_OBJECT, c_obj);
+        talqor_arc_retain(TAG_OBJECT, c_obj);
+        talqor_arc_retain(TAG_OBJECT, c_obj);
+        talqor_arc_release(TAG_OBJECT, c_obj); // 4 -> 3 (enqueued)
+        talqor_arc_release(TAG_OBJECT, c_obj); // 3 -> 2 (already buffered)
+        talqor_arc_release(TAG_OBJECT, c_obj); // 2 -> 1 (already buffered)
+        talqor_arc_release(TAG_OBJECT, c_obj); // 1 -> 0 (unbuffered on free)
+
+        // Acyclic object: 2 non-zero decrefs -> 2 decref_nonzero_acyclic, 0 purple.
+        let a_obj = talqor_obj_alloc_meta(acyc_meta_ptr);
+        talqor_arc_retain(TAG_OBJECT, a_obj);
+        talqor_arc_retain(TAG_OBJECT, a_obj);
+        talqor_arc_release(TAG_OBJECT, a_obj); // 3 -> 2
+        talqor_arc_release(TAG_OBJECT, a_obj); // 2 -> 1
+        talqor_arc_release(TAG_OBJECT, a_obj); // 1 -> 0
+
+        // Cycle-capable list (`talqor_list_new` has tags): 2 non-zero decrefs -> 1 enq + 1 already, then free -> unbuf.
+        let c_list = talqor_list_new();
+        talqor_arc_retain(TAG_LIST, c_list);
+        talqor_arc_retain(TAG_LIST, c_list);
+        talqor_arc_release(TAG_LIST, c_list); // 3 -> 2 (enqueued)
+        talqor_arc_release(TAG_LIST, c_list); // 2 -> 1 (already buffered)
+        talqor_arc_release(TAG_LIST, c_list); // 1 -> 0 (unbuffered on free)
+
+        // Acyclic scalar list: 1 non-zero decref -> acyclic.
+        let a_list = talqor_intrinsic_buffer_i64_new(4);
+        talqor_arc_retain(TAG_LIST, a_list);
+        talqor_arc_release(TAG_LIST, a_list); // 2 -> 1
+        talqor_arc_release(TAG_LIST, a_list); // 1 -> 0
+
+        // Heap string: 1 non-zero decref -> acyclic.
+        let s_heap = string_ptr("phase6a7");
+        talqor_arc_retain(TAG_STRING, s_heap);
+        talqor_arc_release(TAG_STRING, s_heap); // 2 -> 1
+        talqor_arc_release(TAG_STRING, s_heap); // 1 -> 0
+
+        // Cycle-capable tuple: 2 non-zero decrefs -> 1 enq + 1 already, then free -> unbuf.
+        let tup = talqor_tuple_new(1);
+        talqor_arc_retain(TAG_TUPLE, tup);
+        talqor_arc_retain(TAG_TUPLE, tup);
+        talqor_arc_release(TAG_TUPLE, tup); // 3 -> 2
+        talqor_arc_release(TAG_TUPLE, tup); // 2 -> 1
+        talqor_arc_release(TAG_TUPLE, tup); // 1 -> 0
+
+        let br_snap = runtime_counters_snapshot();
+        runtime_counters_set_enabled(false);
+
+        assert_eq!(
+            br_snap.arc_decref_nonzero,
+            br_snap.decref_nonzero_cycle_capable + br_snap.decref_nonzero_acyclic,
+            "{br_snap:?}"
+        );
+        assert_eq!(br_snap.decref_nonzero_cycle_capable, 7, "{br_snap:?}");
+        assert_eq!(br_snap.decref_nonzero_acyclic, 4, "{br_snap:?}");
+        assert_eq!(br_snap.purple_enqueued, 3, "{br_snap:?}");
+        assert_eq!(br_snap.purple_already_buffered, 4, "{br_snap:?}");
+        assert_eq!(
+            br_snap.decref_nonzero_cycle_capable,
+            br_snap.purple_enqueued + br_snap.purple_already_buffered,
+            "{br_snap:?}"
+        );
+        assert_eq!(br_snap.purple_unbuffered_on_free, 3, "{br_snap:?}");
+
+        // 2. SSCC: same non-zero decref counts, strictly 0 purple activity!
+        talqor_rt_configure(CYCLE_COLLECTOR_SSCC, ALLOCATOR_SLAB, COMPACT_LIST_ON);
+        talqor_rt_configure_sscc(0, 0);
+        runtime_counters_reset();
+        runtime_counters_set_enabled(true);
+
+        let sc_obj = talqor_obj_alloc_meta(cyc_meta_ptr);
+        talqor_arc_retain(TAG_OBJECT, sc_obj);
+        talqor_arc_retain(TAG_OBJECT, sc_obj);
+        talqor_arc_release(TAG_OBJECT, sc_obj);
+        talqor_arc_release(TAG_OBJECT, sc_obj);
+        talqor_arc_release(TAG_OBJECT, sc_obj);
+
+        let sa_obj = talqor_obj_alloc_meta(acyc_meta_ptr);
+        talqor_arc_retain(TAG_OBJECT, sa_obj);
+        talqor_arc_release(TAG_OBJECT, sa_obj);
+        talqor_arc_release(TAG_OBJECT, sa_obj);
+
+        let sscc_snap = runtime_counters_snapshot();
+        runtime_counters_set_enabled(false);
+
+        assert_eq!(sscc_snap.decref_nonzero_cycle_capable, 2, "{sscc_snap:?}");
+        assert_eq!(sscc_snap.decref_nonzero_acyclic, 1, "{sscc_snap:?}");
+        assert_eq!(sscc_snap.arc_decref_nonzero, 3, "{sscc_snap:?}");
+        assert_eq!(sscc_snap.purple_enqueued, 0, "{sscc_snap:?}");
+        assert_eq!(sscc_snap.purple_already_buffered, 0, "{sscc_snap:?}");
+        assert_eq!(sscc_snap.purple_unbuffered_on_free, 0, "{sscc_snap:?}");
+    }
+
+    #[test]
+    fn phase6a7_sscc_witness_barriers_maint_fvs_and_per_phase_scan_counts() {
+        let _lock = runtime_counter_test_lock();
+        let _cfg = TestRuntimeConfigGuard::set(
+            CYCLE_COLLECTOR_SSCC,
+            ALLOCATOR_SLAB,
+            COMPACT_LIST_ON,
+        );
+        talqor_rt_configure_sscc(0, 0);
+        talqor_rt_configure_sscc_ext(1, GC_ADJ_CSR); // enable DFS-FVS on Major GC
+        runtime_counters_reset();
+        runtime_counters_set_enabled(true);
+
+        let cyc_meta: [i64; 5] = [9610, 2, META_MAY_CYCLE, 0, TAG_OBJECT];
+        let cyc2_meta: [i64; 6] = [9611, 2, META_MAY_CYCLE, 0, TAG_OBJECT, TAG_OBJECT];
+        let acyc_meta: [i64; 5] = [9612, 1, META_NO_ARC_SLOTS, 0, TAG_INT];
+        let cyc_meta_ptr = cyc_meta.as_ptr() as i64;
+        let cyc2_meta_ptr = cyc2_meta.as_ptr() as i64;
+        let acyc_meta_ptr = acyc_meta.as_ptr() as i64;
+
+        // A. Dynamic barrier accounting: 1 insertion + 2 already_set + 1 acyclic_skipped.
+        let acyc = talqor_obj_alloc_meta(acyc_meta_ptr);
+        talqor_sscc_record_witness(TAG_OBJECT, acyc); // acyclic skipped
+        talqor_arc_release(TAG_OBJECT, acyc);
+
+        // B. Witness unbuffered on ARC free (`rc -> 0`).
+        let arc_freed = talqor_obj_alloc_meta(cyc_meta_ptr);
+        talqor_sscc_record_witness(TAG_OBJECT, arc_freed); // inserted
+        talqor_sscc_record_witness(TAG_OBJECT, arc_freed); // already set
+        talqor_arc_release(TAG_OBJECT, arc_freed); // frees and unbuffers from S_new
+
+        // C. Live trivial (acyclic) witnessed node -> discarded in Phase 2b (`acyclic_discards`).
+        let triv = talqor_obj_alloc_meta(cyc_meta_ptr);
+        talqor_sscc_record_witness(TAG_OBJECT, triv);
+
+        // D. Live 3-cycle (`c0 -> c1 -> c2 -> c0`) with ALL 3 nodes witnessed -> DFS-FVS compresses 3 -> 1!
+        let c0 = talqor_obj_alloc_meta(cyc2_meta_ptr);
+        let c1 = talqor_obj_alloc_meta(cyc2_meta_ptr);
+        let c2 = talqor_obj_alloc_meta(cyc2_meta_ptr);
+        talqor_intrinsic_obj_store_ptr(c0, 24, TAG_OBJECT, c1, 1, 1);
+        talqor_sscc_record_witness(TAG_OBJECT, c0);
+        talqor_intrinsic_obj_store_ptr(c1, 24, TAG_OBJECT, c2, 1, 1);
+        talqor_sscc_record_witness(TAG_OBJECT, c1);
+        talqor_intrinsic_obj_store_ptr(c2, 24, TAG_OBJECT, c0, 1, 1);
+        talqor_sscc_record_witness(TAG_OBJECT, c2);
+        talqor_sscc_record_witness(TAG_OBJECT, c2); // already set
+
+        // E. Dead 2-cycle (`d0 <-> d1`) pointing to external live node (`ext`) -> Phase 3 white + external release.
+        let ext = talqor_obj_alloc_meta(acyc_meta_ptr);
+        let d0 = talqor_obj_alloc_meta(cyc2_meta_ptr);
+        let d1 = talqor_obj_alloc_meta(cyc2_meta_ptr);
+        talqor_intrinsic_obj_store_ptr(d0, 24, TAG_OBJECT, d1, 1, 1);
+        talqor_intrinsic_obj_store_ptr(d0, 32, TAG_OBJECT, ext, 1, 1);
+        talqor_sscc_record_witness(TAG_OBJECT, d0);
+        talqor_intrinsic_obj_store_ptr(d1, 24, TAG_OBJECT, d0, 1, 1);
+        talqor_sscc_record_witness(TAG_OBJECT, d1);
+        talqor_arc_release(TAG_OBJECT, d0);
+        talqor_arc_release(TAG_OBJECT, d1);
+
+        // Run explicit Major GC: reclaims {d0, d1}, discards `triv`, compresses {c0,c1,c2} 3 -> 1 via DFS-FVS!
+        assert_eq!(talqor_gc_collect(), 2);
+
+        // Release remaining live roots and run exit cleanup to reclaim {c0, c1, c2}.
+        talqor_arc_release(TAG_OBJECT, triv);
+        talqor_arc_release(TAG_OBJECT, ext);
+        talqor_arc_release(TAG_OBJECT, c0);
+        talqor_arc_release(TAG_OBJECT, c1);
+        talqor_arc_release(TAG_OBJECT, c2);
+        assert_eq!(talqor_gc_collect_exit_cleanup(), 3);
+
+        talqor_rt_record_sscc_compile_stats(5, 2, 3, 4, 6);
+
+        let snap = runtime_counters_snapshot();
+        let json_str = runtime_counters_json();
+        runtime_counters_set_enabled(false);
+        talqor_rt_configure_sscc_ext(0, GC_ADJ_CSR);
+
+        // Barrier decomposition identity: (1-e)S == I_W + already_set + acyclic_skipped.
+        assert_eq!(snap.sscc_witnesses_inserted, 7, "{snap:?}");
+        assert_eq!(snap.sscc_witness_already_set, 2, "{snap:?}");
+        assert_eq!(snap.sscc_witness_acyclic_skipped, 1, "{snap:?}");
+        assert_eq!(
+            snap.sscc_dyn_barriers_executed,
+            snap.sscc_witnesses_inserted
+                + snap.sscc_witness_already_set
+                + snap.sscc_witness_acyclic_skipped,
+            "{snap:?}"
+        );
+
+        // Witness maintenance & DFS-FVS checks.
+        assert_eq!(snap.sscc_witness_unbuffered_on_arc_free, 1, "{snap:?}");
+        assert_eq!(snap.sscc_witness_acyclic_discards, 1, "{snap:?}");
+        assert_eq!(snap.sscc_fvs_sccs_replaced, 1, "{snap:?}");
+        assert_eq!(snap.sscc_fvs_witnesses_saved, 2, "{snap:?}");
+        assert_eq!(snap.sscc_witness_promotions, 1, "{snap:?}");
+        assert_eq!(snap.sscc_witness_compressed_discards, 2, "{snap:?}");
+        assert!(snap.sscc_s_new_entry_sum >= 6, "{snap:?}");
+        assert_eq!(snap.sscc_s_old_exit_sum, 1, "{snap:?}");
+
+        // Per-phase scan conservation invariants.
+        assert_eq!(
+            snap.total_nodes_visited,
+            snap.phase1_nodes_visited + snap.phase2_nodes_visited + snap.phase2b_nodes_visited,
+            "{snap:?}"
+        );
+        assert_eq!(
+            snap.total_edges_visited,
+            snap.phase1_edges_visited + snap.phase2_edges_visited + snap.phase2b_edges_visited,
+            "{snap:?}"
+        );
+        assert!(snap.phase1_nodes_visited > 0 && snap.phase2_nodes_visited > 0);
+        assert!(snap.phase2b_nodes_visited > 0);
+        assert_eq!(snap.phase3_white_nodes, 5, "{snap:?}");
+        assert_eq!(snap.gc_cycles_reclaimed, snap.phase3_white_nodes, "{snap:?}");
+        assert_eq!(snap.phase3_external_releases, 1, "{snap:?}");
+
+        let parsed: serde_json::Value =
+            serde_json::from_str(&json_str).expect("valid JSON output");
+        assert_eq!(parsed["sscc_barriers_eliminated_total"], 15);
+        assert_eq!(parsed["sscc_barriers_total"], 20);
+        assert_eq!(parsed["sscc_witness_inserted"], 7);
+        assert_eq!(parsed["sscc_witnesses_inserted"], 7);
+        assert_eq!(parsed["sscc_fvs_sccs_replaced"], 1);
+        assert_eq!(parsed["sscc_fvs_witnesses_saved"], 2);
+        assert_eq!(parsed["sscc_witness_maint_ops"], 5);
+    }
+
+    #[test]
+    fn phase6a7_midrun_vs_exit_cleanup_split_and_pause_quantiles_br_and_sscc() {
+        let _lock = runtime_counter_test_lock();
+        let _cfg = TestRuntimeConfigGuard::set(
+            CYCLE_COLLECTOR_BR_FIXED,
+            ALLOCATOR_SLAB,
+            COMPACT_LIST_ON,
+        );
+
+        let cyc_meta: [i64; 5] = [9620, 1, META_MAY_CYCLE, 0, TAG_OBJECT];
+        let cyc_meta_ptr = cyc_meta.as_ptr() as i64;
+
+        // 1. Bacon-Rajan (`br-fixed`): trigger >=1 automatic mid-run collection, then final exit cleanup.
+        talqor_rt_configure(CYCLE_COLLECTOR_BR_FIXED, ALLOCATOR_SLAB, COMPACT_LIST_ON);
+        runtime_counters_reset();
+        runtime_counters_set_enabled(true);
+
+        // Create 4,100 live nodes with transient rc 2->1 to trigger an automatic mid-run BR collect at 4096.
+        let mut live_nodes = Vec::with_capacity(4_100);
+        for _ in 0..4_100 {
+            let n = talqor_obj_alloc_meta(cyc_meta_ptr);
+            talqor_arc_retain(TAG_OBJECT, n);
+            talqor_arc_release(TAG_OBJECT, n);
+            live_nodes.push(n);
+        }
+        // Create 1 dead self-cycle for final exit-cleanup collection.
+        let dead = talqor_obj_alloc_meta(cyc_meta_ptr);
+        talqor_intrinsic_obj_store_ptr(dead, 24, TAG_OBJECT, dead, 1, 1);
+        talqor_arc_release(TAG_OBJECT, dead);
+        assert_eq!(talqor_gc_collect_exit_cleanup(), 1);
+
+        for n in live_nodes {
+            talqor_arc_release(TAG_OBJECT, n);
+        }
+        let br_snap = runtime_counters_snapshot();
+        let br_json_str = runtime_counters_json();
+        runtime_counters_set_enabled(false);
+
+        assert!(br_snap.gc_midrun_collects >= 1, "{br_snap:?}");
+        assert_eq!(br_snap.gc_exit_cleanup_collects, 1, "{br_snap:?}");
+        assert_eq!(
+            br_snap.gc_collects,
+            br_snap.gc_midrun_collects + br_snap.gc_exit_cleanup_collects
+        );
+        assert_eq!(
+            br_snap.gc_time_ns,
+            br_snap.gc_midrun_time_ns + br_snap.gc_exit_cleanup_time_ns
+        );
+        assert_eq!(
+            br_snap.total_nodes_visited,
+            br_snap.gc_midrun_nodes_visited + br_snap.gc_exit_cleanup_nodes_visited
+        );
+        assert_eq!(
+            br_snap.total_edges_visited,
+            br_snap.gc_midrun_edges_visited + br_snap.gc_exit_cleanup_edges_visited
+        );
+        assert_eq!(
+            br_snap.gc_cycles_reclaimed,
+            br_snap.gc_midrun_cycles_reclaimed + br_snap.gc_exit_cleanup_cycles_reclaimed
+        );
+        assert_eq!(
+            br_snap.gc_reclaimed_bytes,
+            br_snap.gc_midrun_reclaimed_bytes + br_snap.gc_exit_cleanup_reclaimed_bytes
+        );
+        assert_eq!(br_snap.gc_midrun_cycles_reclaimed, 0);
+        assert_eq!(br_snap.gc_exit_cleanup_cycles_reclaimed, 1);
+        assert_eq!(
+            br_snap.gc_max_pause_ns,
+            br_snap.gc_midrun_max_pause_ns.max(br_snap.gc_exit_cleanup_max_pause_ns)
+        );
+        assert!(br_snap.gc_pause_p50_ns <= br_snap.gc_pause_p95_ns);
+        assert!(br_snap.gc_pause_p95_ns <= br_snap.gc_pause_p99_ns);
+        assert!(br_snap.gc_pause_p99_ns <= br_snap.gc_max_pause_ns);
+        assert_eq!(br_snap.phase2b_nodes_visited, 0);
+        assert_eq!(br_snap.phase2b_edges_visited, 0);
+        assert_eq!(
+            br_snap.total_nodes_visited,
+            br_snap.phase1_nodes_visited + br_snap.phase2_nodes_visited
+        );
+        let br_json: serde_json::Value = serde_json::from_str(&br_json_str).expect("valid BR JSON");
+        assert_eq!(
+            br_json["gc_pause_ns_samples"].as_array().unwrap().len() as u64,
+            br_snap.gc_collects
+        );
+        assert_eq!(
+            br_json["gc_midrun_pause_ns_samples"].as_array().unwrap().len() as u64,
+            br_snap.gc_midrun_collects
+        );
+        assert_eq!(
+            br_json["gc_exit_cleanup_pause_ns_samples"].as_array().unwrap().len() as u64,
+            br_snap.gc_exit_cleanup_collects
+        );
+
+        // 2. SSCC: trigger automatic mid-run Minor GC (|S_new| >= 4096), then explicit exit cleanup Major GC.
+        talqor_rt_configure(CYCLE_COLLECTOR_SSCC, ALLOCATOR_SLAB, COMPACT_LIST_ON);
+        talqor_rt_configure_sscc(0, 0);
+        talqor_rt_configure_sscc_ext(0, GC_ADJ_CSR);
+        runtime_counters_reset();
+        runtime_counters_set_enabled(true);
+
+        // Witness 4,100 short-lived nodes (4,096 triggers auto mid-run Minor GC!).
+        let mut sscc_nodes = Vec::with_capacity(4_100);
+        for _ in 0..4_100 {
+            let n = talqor_obj_alloc_meta(cyc_meta_ptr);
+            talqor_sscc_record_witness(TAG_OBJECT, n);
+            sscc_nodes.push(n);
+        }
+        // Plus 1 dead self-cycle collected by final `talqor_gc_collect()`.
+        let dead_sscc = talqor_obj_alloc_meta(cyc_meta_ptr);
+        talqor_intrinsic_obj_store_ptr(dead_sscc, 24, TAG_OBJECT, dead_sscc, 1, 1);
+        talqor_sscc_record_witness(TAG_OBJECT, dead_sscc);
+        talqor_arc_release(TAG_OBJECT, dead_sscc);
+        assert_eq!(talqor_gc_collect(), 1);
+
+        for n in sscc_nodes {
+            talqor_arc_release(TAG_OBJECT, n);
+        }
+        let s_snap = runtime_counters_snapshot();
+        let s_json_str = runtime_counters_json();
+        runtime_counters_set_enabled(false);
+
+        assert!(s_snap.gc_midrun_collects >= 1, "{s_snap:?}");
+        assert!(s_snap.gc_midrun_minor_collects >= 1, "{s_snap:?}");
+        assert_eq!(s_snap.gc_exit_cleanup_collects, 1, "{s_snap:?}");
+        assert_eq!(s_snap.gc_exit_cleanup_major_collects, 1, "{s_snap:?}");
+        assert_eq!(s_snap.gc_exit_cleanup_minor_collects, 0, "{s_snap:?}");
+        assert_eq!(
+            s_snap.gc_collects,
+            s_snap.gc_midrun_collects + s_snap.gc_exit_cleanup_collects
+        );
+        assert_eq!(
+            s_snap.sscc_minor_collects,
+            s_snap.gc_midrun_minor_collects + s_snap.gc_exit_cleanup_minor_collects
+        );
+        assert_eq!(
+            s_snap.sscc_major_collects,
+            s_snap.gc_midrun_major_collects + s_snap.gc_exit_cleanup_major_collects
+        );
+        assert_eq!(
+            s_snap.gc_time_ns,
+            s_snap.gc_midrun_time_ns + s_snap.gc_exit_cleanup_time_ns
+        );
+        assert_eq!(
+            s_snap.total_nodes_visited,
+            s_snap.gc_midrun_nodes_visited + s_snap.gc_exit_cleanup_nodes_visited
+        );
+        assert_eq!(
+            s_snap.total_edges_visited,
+            s_snap.gc_midrun_edges_visited + s_snap.gc_exit_cleanup_edges_visited
+        );
+        assert_eq!(
+            s_snap.gc_cycles_reclaimed,
+            s_snap.gc_midrun_cycles_reclaimed + s_snap.gc_exit_cleanup_cycles_reclaimed
+        );
+        assert_eq!(
+            s_snap.gc_reclaimed_bytes,
+            s_snap.gc_midrun_reclaimed_bytes + s_snap.gc_exit_cleanup_reclaimed_bytes
+        );
+        assert_eq!(s_snap.gc_midrun_cycles_reclaimed, 0);
+        assert_eq!(s_snap.gc_exit_cleanup_cycles_reclaimed, 1);
+        assert_eq!(s_snap.purple_enqueued, 0);
+        assert_eq!(s_snap.purple_already_buffered, 0);
+
+        let s_json: serde_json::Value = serde_json::from_str(&s_json_str).expect("valid SSCC JSON");
+        assert_eq!(
+            s_json["gc_pause_ns_samples"].as_array().unwrap().len() as u64,
+            s_snap.gc_collects
+        );
+        assert_eq!(
+            s_json["gc_midrun_pause_ns_samples"].as_array().unwrap().len() as u64,
+            s_snap.gc_midrun_collects
+        );
+        assert_eq!(
+            s_json["gc_exit_cleanup_pause_ns_samples"].as_array().unwrap().len() as u64,
+            s_snap.gc_exit_cleanup_collects
+        );
+    }
+
+    #[test]
+    fn phase6a7_legacy_adj_per_phase_and_white_unbuffer_accounting() {
+        let _lock = runtime_counter_test_lock();
+        let _cfg = TestRuntimeConfigGuard::set(
+            CYCLE_COLLECTOR_SSCC,
+            ALLOCATOR_SLAB,
+            COMPACT_LIST_ON,
+        );
+        talqor_rt_configure_sscc(0, 0);
+        talqor_rt_configure_sscc_ext(0, GC_ADJ_LEGACY);
+        runtime_counters_reset();
+        runtime_counters_set_enabled(true);
+
+        let cyc_meta: [i64; 6] = [9630, 2, META_MAY_CYCLE, 0, TAG_OBJECT, TAG_OBJECT];
+        let cyc_meta_ptr = cyc_meta.as_ptr() as i64;
+
+        // 1. Live self-cycle `a -> a` promoted to `S_old` via Major GC (legacy adj).
+        let a = talqor_obj_alloc_meta(cyc_meta_ptr);
+        talqor_intrinsic_obj_store_ptr(a, 24, TAG_OBJECT, a, 1, 1);
+        talqor_sscc_record_witness(TAG_OBJECT, a);
+        assert_eq!(talqor_gc_collect(), 0); // promotes `a` into S_old
+
+        // 2. Attach dead self-cycle `b -> b` (slot 0) with edge `b -> a` (slot 1) in `S_new`,
+        //    drop both external roots, and run Minor GC:
+        //    `b` is drained from `S_new`, reaches `a` (still in `S_old`), both turn white,
+        //    so Phase 3 unbuffers `a` from `S_old` -> `sscc_witness_unbuffered_on_white_free == 1`.
+        let b = talqor_obj_alloc_meta(cyc_meta_ptr);
+        talqor_intrinsic_obj_store_ptr(b, 24, TAG_OBJECT, b, 1, 1);
+        talqor_intrinsic_obj_store_ptr(b, 32, TAG_OBJECT, a, 1, 1);
+        talqor_sscc_record_witness(TAG_OBJECT, b);
+        talqor_arc_release(TAG_OBJECT, b);
+        talqor_arc_release(TAG_OBJECT, a);
+        assert_eq!(run_sscc_collect(false), 2);
+
+        let s_snap = runtime_counters_snapshot();
+        runtime_counters_set_enabled(false);
+        assert_eq!(s_snap.sscc_witness_unbuffered_on_white_free, 1, "{s_snap:?}");
+        assert_eq!(s_snap.phase3_white_nodes, 2, "{s_snap:?}");
+        assert_eq!(
+            s_snap.total_nodes_visited,
+            s_snap.phase1_nodes_visited
+                + s_snap.phase2_nodes_visited
+                + s_snap.phase2b_nodes_visited,
+            "{s_snap:?}"
+        );
+        assert_eq!(
+            s_snap.total_edges_visited,
+            s_snap.phase1_edges_visited
+                + s_snap.phase2_edges_visited
+                + s_snap.phase2b_edges_visited,
+            "{s_snap:?}"
+        );
+
+        // 3. BR legacy adj per-phase invariants.
+        talqor_rt_configure(CYCLE_COLLECTOR_BR_ADAPTIVE, ALLOCATOR_SLAB, COMPACT_LIST_ON);
+        talqor_rt_configure_sscc_ext(0, GC_ADJ_LEGACY);
+        runtime_counters_reset();
+        runtime_counters_set_enabled(true);
+
+        let live_cyc = talqor_obj_alloc_meta(cyc_meta_ptr);
+        talqor_intrinsic_obj_store_ptr(live_cyc, 24, TAG_OBJECT, live_cyc, 1, 1);
+        talqor_arc_retain(TAG_OBJECT, live_cyc);
+        talqor_arc_release(TAG_OBJECT, live_cyc); // buffers purple
+        assert_eq!(talqor_gc_collect(), 0); // Phase 1 + Phase 2 live rescue
+
+        talqor_arc_release(TAG_OBJECT, live_cyc); // drops external root -> rc 2->1 -> buffers purple
+        assert_eq!(talqor_gc_collect_exit_cleanup(), 1); // Phase 1 + Phase 3 white free
+
+        let b_snap = runtime_counters_snapshot();
+        runtime_counters_set_enabled(false);
+        talqor_rt_configure_sscc_ext(0, GC_ADJ_CSR);
+
+        assert_eq!(b_snap.phase2b_nodes_visited, 0);
+        assert_eq!(b_snap.phase2b_edges_visited, 0);
+        assert_eq!(b_snap.phase3_white_nodes, 1);
+        assert_eq!(
+            b_snap.total_nodes_visited,
+            b_snap.phase1_nodes_visited + b_snap.phase2_nodes_visited,
+            "{b_snap:?}"
+        );
+        assert_eq!(
+            b_snap.total_edges_visited,
+            b_snap.phase1_edges_visited + b_snap.phase2_edges_visited,
+            "{b_snap:?}"
+        );
     }
 
     #[cfg(feature = "python")]

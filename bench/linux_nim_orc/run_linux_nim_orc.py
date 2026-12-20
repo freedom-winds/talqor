@@ -48,6 +48,8 @@ REPO_ROOT = THIS_DIR.parent.parent
 NIM_DIR = THIS_DIR / "nim"
 TALQOR_DIR = THIS_DIR / "talqor"
 RESULTS_DIR = THIS_DIR / "results"
+RSS_WRAPPER_SRC = THIS_DIR / "measure_rss_exec.c"
+RSS_WRAPPER_MAX_FLOOR_KB = 2560
 DEFAULT_BUILD_ROOT = Path.home() / ".cache" / "talqor_linux_nim_orc_build"
 DEFAULT_TALQOR_BIN = Path.home() / ".cache" / "talqor_linux_target" / "release" / "talqor"
 
@@ -500,24 +502,145 @@ def build_talqor_binary(
 # Process execution & parsing
 # ---------------------------------------------------------------------------
 
+def _select_c_compiler(env: Mapping[str, str]) -> str:
+    path_arg = env.get("PATH")
+    for cc in ("clang", "cc", "gcc"):
+        resolved = shutil.which(cc, path=path_arg)
+        if resolved is not None:
+            return resolved
+    raise RuntimeError(
+        "No C compiler (clang/cc/gcc) found in PATH to compile measure_rss_exec.c"
+    )
+
+
+def _run_rss_wrapper_self_test(wrapper_bin: Path, env: Mapping[str, str]) -> Dict[str, object]:
+    """Verify measure_rss_exec reports < 2.5 MB RSS for a trivial child process."""
+    cp = run_cmd([str(wrapper_bin), "--self-test"], env=env)
+    stdout_line = cp.stdout.strip().splitlines()[-1] if cp.stdout.strip() else ""
+    if cp.returncode != 0:
+        raise RuntimeError(
+            f"measure_rss_exec self-test failed (rc={cp.returncode}):\n"
+            f"STDOUT:\n{cp.stdout}\nSTDERR:\n{cp.stderr}"
+        )
+    try:
+        meta = json.loads(stdout_line)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(
+            f"measure_rss_exec self-test emitted invalid JSON: {stdout_line!r}"
+        ) from exc
+    rss_kb = int(meta.get("ru_maxrss_kb", -1))
+    if not (0 < rss_kb < RSS_WRAPPER_MAX_FLOOR_KB):
+        raise RuntimeError(
+            f"measure_rss_exec self-test RSS floor out of bounds: {rss_kb} KB "
+            f"(expected 1..{RSS_WRAPPER_MAX_FLOOR_KB - 1} KB)"
+        )
+    return meta
+
+
+def build_rss_wrapper(
+    build_root: Path,
+    env: Mapping[str, str],
+    *,
+    prebuilt_bin: Optional[Path] = None,
+    verify_self_test: bool = True,
+) -> Tuple[Path, Dict[str, object]]:
+    """Build (or reuse) the low-footprint C99 `measure_rss_exec` helper binary."""
+    if prebuilt_bin is not None:
+        wrapper_bin = prebuilt_bin
+        if not wrapper_bin.is_file():
+            raise RuntimeError(f"--rss-wrapper-bin not found: {wrapper_bin}")
+    else:
+        if not RSS_WRAPPER_SRC.is_file():
+            raise RuntimeError(f"Missing RSS wrapper source: {RSS_WRAPPER_SRC}")
+        build_root.mkdir(parents=True, exist_ok=True)
+        wrapper_bin = build_root / "measure_rss_exec"
+        needs_build = (
+            not wrapper_bin.is_file()
+            or wrapper_bin.stat().st_mtime < RSS_WRAPPER_SRC.stat().st_mtime
+        )
+        if needs_build:
+            cc = _select_c_compiler(env)
+            cmd = [
+                cc, "-std=c99", "-O2", "-Wall", "-Wextra", "-Wpedantic",
+                "-o", str(wrapper_bin), str(RSS_WRAPPER_SRC),
+            ]
+            cp = run_cmd(cmd, env=env)
+            if cp.returncode != 0:
+                raise RuntimeError(
+                    f"Failed to compile {RSS_WRAPPER_SRC} with {cc}:\n"
+                    f"STDOUT:\n{cp.stdout}\nSTDERR:\n{cp.stderr}"
+                )
+    meta: Dict[str, object] = {}
+    if verify_self_test:
+        meta = _run_rss_wrapper_self_test(wrapper_bin, env)
+    return wrapper_bin, meta
+
+
 def run_timed_process(
     bin_path: Path,
     wl: WorkloadSpec,
     core: int,
     env: Mapping[str, str],
+    *,
+    rss_wrapper: Optional[Path] = None,
 ) -> Dict[str, object]:
-    """Run one independent pinned process and capture exact child peak RSS via `os.wait4`."""
-    cmd = ["taskset", "-c", str(core), str(bin_path),
-           str(wl.samples), str(wl.warmup), str(wl.p1), str(wl.p2)]
+    """Run one independent pinned process and capture exact child peak RSS.
+
+    When `rss_wrapper` (`measure_rss_exec`) is supplied (default in `main()`),
+    `fork() + execvp() + wait4()` runs inside a ~1.1 MB C99 helper rather than
+    Python 3.12 (~20-22 MB), avoiding Linux's `fork()` `mm->hiwater_rss` floor.
+    """
+    target_args = [str(bin_path), str(wl.samples), str(wl.warmup), str(wl.p1), str(wl.p2)]
+    rss_meta: Dict[str, object] = {}
+    rss_source = "python_os_wait4_fallback"
+    wall_ns: Optional[int] = None
+    at_wrapper_floor = False
+    wrapper_vmhwm_kb = -1
+
     with tempfile.TemporaryFile(mode="w+b") as out_f, tempfile.TemporaryFile(mode="w+b") as err_f:
-        proc = subprocess.Popen(
-            cmd,
-            env=dict(env),
-            stdout=out_f,
-            stderr=err_f,
-        )
-        _, status, rusage = os.wait4(proc.pid, 0)
-        rc = os.waitstatus_to_exitcode(status)
+        if rss_wrapper is not None:
+            rss_source = "measure_rss_exec"
+            with tempfile.TemporaryDirectory(prefix="talqor_rss_") as meta_dir:
+                meta_path = Path(meta_dir) / "meta.json"
+                cmd = [
+                    str(rss_wrapper),
+                    "--meta-file", str(meta_path),
+                    "--core", str(core),
+                    "--",
+                    *target_args,
+                ]
+                proc = subprocess.run(
+                    cmd,
+                    env=dict(env),
+                    stdout=out_f,
+                    stderr=err_f,
+                    check=False,
+                )
+                if not meta_path.is_file():
+                    err_f.seek(0)
+                    err_txt = err_f.read().decode("utf-8", errors="replace")
+                    raise RuntimeError(
+                        f"measure_rss_exec produced no metadata for {bin_path} "
+                        f"(rc={proc.returncode}):\n{err_txt}"
+                    )
+                rss_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                rc = int(rss_meta.get("exit_code", proc.returncode))
+                peak_rss_kb = int(rss_meta.get("ru_maxrss_kb", -1))
+                wall_ns = int(rss_meta["wall_ns"]) if "wall_ns" in rss_meta else None
+                at_wrapper_floor = bool(rss_meta.get("at_wrapper_floor", False))
+                wrapper_vmhwm_kb = int(rss_meta.get("wrapper_vmhwm_kb", -1))
+        else:
+            cmd = ["taskset", "-c", str(core), *target_args]
+            proc = subprocess.Popen(
+                cmd,
+                env=dict(env),
+                stdout=out_f,
+                stderr=err_f,
+            )
+            _, status, rusage = os.wait4(proc.pid, 0)
+            rc = os.waitstatus_to_exitcode(status)
+            # On Linux, rusage.ru_maxrss is reported in kilobytes (same counter as `/usr/bin/time -v`).
+            peak_rss_kb = int(rusage.ru_maxrss) if rusage.ru_maxrss > 0 else -1
         out_f.seek(0)
         err_f.seek(0)
         stdout_text = out_f.read().decode("utf-8", errors="replace")
@@ -548,14 +671,21 @@ def run_timed_process(
         raise RuntimeError(f"Malformed output from {bin_path}:\n{stdout_text}")
     if wl.expected_checksum is not None and checksum != wl.expected_checksum:
         raise RuntimeError(f"Checksum mismatch for {bin_path}: got {checksum}, expected {wl.expected_checksum}")
-    # On Linux, rusage.ru_maxrss is reported in kilobytes (same kernel counter as `/usr/bin/time -v`).
-    peak_rss_kb = int(rusage.ru_maxrss) if rusage.ru_maxrss > 0 else -1
     out: Dict[str, object] = {
         "samples_us": samples_us,
         "median_us": statistics.median(samples_us),
         "checksum": checksum,
         "peak_rss_kb": peak_rss_kb,
+        "rss_source": rss_source,
     }
+    if rss_source == "measure_rss_exec":
+        out["rss_at_wrapper_floor"] = at_wrapper_floor
+        out["wrapper_vmhwm_kb"] = wrapper_vmhwm_kb
+        if wall_ns is not None:
+            out["wall_ns"] = wall_ns
+        for k in ("ru_utime_us", "ru_stime_us", "ru_minflt", "ru_majflt"):
+            if k in rss_meta:
+                out[k] = int(rss_meta[k])
     if phases:
         out["phase_median_us"] = {
             k: statistics.median([p[k] for p in phases])
@@ -699,9 +829,19 @@ def render_markdown(report: Dict[str, object]) -> str:
         "",
         "### Median Peak RSS (MB) & Stripped Binary Size (KB)",
         "",
-        "> **Measurement Caveat (Peak RSS)**: Remote container lacked `/usr/bin/time`, so child RSS was sampled via Python 3.12 `os.wait4(pid, 0)` (`ru_maxrss`). On Linux, `fork()` inherits the parent Python process's `mm->hiwater_rss` (~`20.28 MB` rising to ~`21.70 MB` across loop iterations); therefore **only `Havlak` (`talqor_llvm_sscc 23.10 MB` vs `talqor_llvm_br_adaptive 32.74 MB`) rose above the Python-fork floor**. All other RSS cells reflect the Python parent floor rather than the native binary's true peak RSS. Stripped binary sizes are exact ELF sizes via `strip`.",
-        "",
     ])
+    if report.get("rss_method") == "measure_rss_exec":
+        st_info = report.get("rss_wrapper_self_test") or {}
+        floor_kb = st_info.get("ru_maxrss_kb", -1)
+        floor_str = f"{float(floor_kb) / 1024.0:.2f} MB ({floor_kb} KB)" if isinstance(floor_kb, (int, float)) and floor_kb > 0 else "measured at runtime"
+        lines.append(
+            f"> **Peak RSS Measurement (`measure_rss_exec`)**: Peak RSS is captured via a low-footprint C99 `fork() + execvp() + wait4()` wrapper (self-test floor `{floor_str}`), eliminating Python 3.12's ~20.3–21.7 MB `fork()` `mm->hiwater_rss` inheritance floor. Cells marked `<=floor` did not exceed the wrapper's tiny pre-`fork` RSS; all other cells reflect true native peak RSS. Stripped binary sizes are exact ELF sizes via `strip`."
+        )
+    else:
+        lines.append(
+            "> **Measurement Caveat (Peak RSS)**: Legacy report captured child RSS via Python 3.12 `os.wait4(pid, 0)` (`ru_maxrss`). On Linux, `fork()` inherits the parent Python process's `mm->hiwater_rss` (~`20.28 MB` rising to ~`21.70 MB` across loop iterations); therefore **only `Havlak` (`talqor_llvm_sscc 23.10 MB` vs `talqor_llvm_br_adaptive 32.74 MB`) rose above the Python-fork floor**. Re-run with `measure_rss_exec` (default in this runner) for exact native peak RSS. Stripped binary sizes are exact ELF sizes via `strip`."
+        )
+    lines.append("")
     rhead = ["Workload"] + [f"{ln} (RSS / KB)" for ln in lane_names]
     lines.append("| " + " | ".join(rhead) + " |")
     lines.append("|" + "|".join(["---"] * len(rhead)) + "|")
@@ -714,7 +854,10 @@ def render_markdown(report: Dict[str, object]) -> str:
             else:
                 rss_mb = meta["median_peak_rss_kb"] / 1024.0 if meta["median_peak_rss_kb"] > 0 else float("nan")
                 stripped_kb = meta.get("stripped_bin_bytes", meta["bin_bytes"]) / 1024.0
-                row.append(f"{rss_mb:.2f} MB / {stripped_kb:.1f} KB")
+                floor_cnt = int(meta.get("rss_at_wrapper_floor_count", 0))
+                n_runs = int(wl["lane_stats"].get(ln, {}).get("n", 0))
+                floor_tag = " <=floor" if (n_runs > 0 and floor_cnt == n_runs) else ""
+                row.append(f"{rss_mb:.2f} MB{floor_tag} / {stripped_kb:.1f} KB")
         lines.append("| " + " | ".join(row) + " |")
 
     lines.extend(["", "### Scale Phase Breakdown (Median build / work / drop+collect ms)", ""])
@@ -765,10 +908,119 @@ def render_markdown(report: Dict[str, object]) -> str:
     return "\n".join(lines)
 
 
+def run_self_test() -> int:
+    """Cross-platform self-test for statistics, markdown rendering, and RSS wrapper."""
+    # 1. Check helper source encoding (UTF-8 no-BOM + LF)
+    assert RSS_WRAPPER_SRC.is_file(), f"Missing {RSS_WRAPPER_SRC}"
+    raw_c = RSS_WRAPPER_SRC.read_bytes()
+    assert not raw_c.startswith(b"\xef\xbb\xbf"), "measure_rss_exec.c must not have UTF-8 BOM"
+    assert b"\r\n" not in raw_c, "measure_rss_exec.c must use LF line endings"
+    c_text = raw_c.decode("utf-8")
+    assert "wait4(" in c_text and "execvp(" in c_text and "sched_setaffinity" in c_text
+
+    # 2. Pure-stdlib stats sanity checks
+    gm = geomean([2.0, 8.0])
+    assert abs(gm - 4.0) < 1e-12, f"Unexpected geomean: {gm}"
+    pr = paired_ratio_stats([2.0, 4.0, 8.0, 4.0], [1.0, 2.0, 4.0, 2.0], resamples=500, seed=42)
+    assert abs(pr["geomean_ratio"] - 2.0) < 1e-12, f"Unexpected paired ratio: {pr}"
+
+    # 3. Markdown renderer check for measure_rss_exec metadata
+    mock_report: Dict[str, object] = {
+        "env": {
+            "platform": "Native-Linux",
+            "cpu_model": "mock",
+            "logical_cpus": 2,
+            "os_release": "mock",
+            "uname": "Linux",
+            "versions": {"python3": "Python 3.12"},
+        },
+        "core": 0,
+        "core_idle_pre": {"idle_pct": 100.0},
+        "core_idle_post": {"idle_pct": 100.0},
+        "repeats": 10,
+        "rss_method": "measure_rss_exec",
+        "rss_wrapper_self_test": {"ru_maxrss_kb": 1152},
+        "lanes": [{"name": "nim_orc_clang"}, {"name": "talqor_llvm_sscc"}],
+        "pair_keys": ["nim_orc_clang__vs__talqor_llvm_sscc"],
+        "suite_geomeans": {"all_workloads": {"nim_orc_clang__vs__talqor_llvm_sscc": 1.0}},
+        "workloads": [{
+            "name": "List",
+            "category": "awfy_acyclic",
+            "lane_stats": {
+                "nim_orc_clang": {"n": 10, "median": 20.0, "cv_pct": 1.0},
+                "talqor_llvm_sscc": {"n": 10, "median": 10.0, "cv_pct": 1.0},
+            },
+            "paired_ratios": {
+                "nim_orc_clang__vs__talqor_llvm_sscc": {
+                    "geomean_ratio": 2.0, "boot_bca_ci95_lo": 1.9, "boot_bca_ci95_hi": 2.1,
+                }
+            },
+            "lane_meta": {
+                "nim_orc_clang": {"median_peak_rss_kb": 1152, "bin_bytes": 72000, "stripped_bin_bytes": 68400, "rss_at_wrapper_floor_count": 10},
+                "talqor_llvm_sscc": {"median_peak_rss_kb": 3072, "bin_bytes": 1024000, "stripped_bin_bytes": 988000, "rss_at_wrapper_floor_count": 0},
+            },
+            "phase_medians_us": {},
+            "nim_c_audit": {},
+            "talqor_counters": {},
+        }],
+    }
+    md = render_markdown(mock_report)
+    assert "Peak RSS Measurement (`measure_rss_exec`)" in md
+    assert "1.12 MB <=floor" in md
+    assert "3.00 MB /" in md
+    legacy_report = dict(mock_report)
+    legacy_report.pop("rss_method", None)
+    md_legacy = render_markdown(legacy_report)
+    assert "Measurement Caveat (Peak RSS)" in md_legacy
+
+    # 4. On Linux, also compile & run measure_rss_exec --self-test (+ 8 MB RSS check)
+    if sys.platform.startswith("linux"):
+        env = dict(os.environ)
+        with tempfile.TemporaryDirectory(prefix="talqor_rss_selftest_") as td:
+            wrapper_bin, st_meta = build_rss_wrapper(Path(td), env, verify_self_test=True)
+            alloc_src = Path(td) / "alloc8.c"
+            alloc_bin = Path(td) / "alloc8"
+            alloc_meta = Path(td) / "alloc8_meta.json"
+            alloc_src.write_text(
+                "#include <stdlib.h>\n"
+                "#include <string.h>\n"
+                "int main(void) {\n"
+                "    size_t n = 8u * 1024u * 1024u;\n"
+                "    unsigned char *p = (unsigned char *)malloc(n);\n"
+                "    if (!p) return 1;\n"
+                "    memset(p, 42, n);\n"
+                "    volatile unsigned long s = 0;\n"
+                "    for (size_t i = 0; i < n; i += 4096) s += p[i];\n"
+                "    free(p);\n"
+                "    return s == 0 ? 2 : 0;\n"
+                "}\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            cc = _select_c_compiler(env)
+            cp = run_cmd([cc, "-O2", "-o", str(alloc_bin), str(alloc_src)], env=env)
+            if cp.returncode != 0:
+                raise RuntimeError(f"alloc8 compile failed:\n{cp.stdout}\n{cp.stderr}")
+            cp2 = run_cmd([str(wrapper_bin), "--meta-file", str(alloc_meta), "--", str(alloc_bin)], env=env)
+            if cp2.returncode != 0:
+                raise RuntimeError(f"alloc8 run failed:\n{cp2.stdout}\n{cp2.stderr}")
+            m8 = json.loads(alloc_meta.read_text(encoding="utf-8"))
+            assert int(m8["ru_maxrss_kb"]) >= 8192, f"Expected >= 8192 KB for alloc8, got {m8}"
+            assert not bool(m8["at_wrapper_floor"]), f"alloc8 unexpectedly flagged at_wrapper_floor: {m8}"
+            print(
+                f"SELF_TEST_OK (linux): wrapper_floor={st_meta['ru_maxrss_kb']} KB, "
+                f"alloc8={m8['ru_maxrss_kb']} KB"
+            )
+    else:
+        print(f"SELF_TEST_OK ({sys.platform}): stats, markdown, and measure_rss_exec.c encoding checks passed")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Linux same-machine Nim ORC vs Talqor paired benchmark runner")
     ap.add_argument("--talqor-bin", type=Path, default=DEFAULT_TALQOR_BIN)
     ap.add_argument("--build-root", type=Path, default=DEFAULT_BUILD_ROOT)
+    ap.add_argument("--rss-wrapper-bin", type=Path, default=None, help="Optional prebuilt measure_rss_exec binary")
     ap.add_argument("--llvm-prefix", type=str, default="", help="Optional LLVM 18 install prefix (adds bin/ to PATH & lib/ to LD_LIBRARY_PATH)")
     ap.add_argument("--lanes", type=str, default="")
     ap.add_argument("--workloads", type=str, default="")
@@ -776,9 +1028,13 @@ def main() -> int:
     ap.add_argument("--core", type=int, default=4, help="Linux logical CPU core for taskset pinning (default: 4)")
     ap.add_argument("--build-jobs", type=int, default=4, help="Parallel build workers during un-timed compile phase")
     ap.add_argument("--verify-only", action="store_true", help="Single-process compile + checksum check only")
+    ap.add_argument("--self-test", action="store_true", help="Run cross-platform self-test (and Linux RSS wrapper check)")
     ap.add_argument("--skip-counters", action="store_true")
     ap.add_argument("--output-prefix", type=str, default="linux_nim_orc_latest")
     args = ap.parse_args()
+
+    if args.self_test:
+        return run_self_test()
 
     if not args.verify_only and args.repeats < 10:
         raise SystemExit("ERROR: paired benchmark runs require --repeats >= 10 (use --verify-only for smoke checks)")
@@ -813,6 +1069,18 @@ def main() -> int:
     print("ENV:", json.dumps(env_info["versions"], indent=2), flush=True)
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     args.build_root.mkdir(parents=True, exist_ok=True)
+
+    rss_wrapper_bin, rss_wrapper_self_test = build_rss_wrapper(
+        args.build_root,
+        env,
+        prebuilt_bin=args.rss_wrapper_bin,
+        verify_self_test=True,
+    )
+    print(
+        f"RSS wrapper ready: {rss_wrapper_bin} "
+        f"(self-test floor: {rss_wrapper_self_test.get('ru_maxrss_kb')} KB)",
+        flush=True,
+    )
 
     core_idle_pre = sample_core_idle_pct(args.core, 0.5) if not args.verify_only else {}
     if not args.verify_only:
@@ -863,7 +1131,7 @@ def main() -> int:
                 rotated = list(reversed(rotated))
             for lane in rotated:
                 bp = built[lane.name][0]
-                res = run_timed_process(bp, wl, args.core, env)
+                res = run_timed_process(bp, wl, args.core, env, rss_wrapper=rss_wrapper_bin)
                 raw_runs[lane.name].append(res)
                 if args.verify_only:
                     print(f"  verify {lane.name}: median={res['median_us']:.2f} us checksum={res['checksum']} rss={res['peak_rss_kb']} KB", flush=True)
@@ -893,8 +1161,13 @@ def main() -> int:
                 "bin_bytes": built[lane.name][2],
                 "stripped_bin_bytes": measure_stripped_bytes(built[lane.name][0], env),
                 "median_peak_rss_kb": statistics.median([int(r["peak_rss_kb"]) for r in raw_runs[lane.name]]),
+                "rss_source": "measure_rss_exec",
+                "rss_at_wrapper_floor_count": sum(1 for r in raw_runs[lane.name] if r.get("rss_at_wrapper_floor")),
                 "checksum": checksums[lane.name],
             }
+            vmhwm_vals = [int(r["wrapper_vmhwm_kb"]) for r in raw_runs[lane.name] if int(r.get("wrapper_vmhwm_kb", -1)) > 0]
+            if vmhwm_vals:
+                lane_meta[lane.name]["median_wrapper_vmhwm_kb"] = statistics.median(vmhwm_vals)
 
         paired_ratios: Dict[str, Dict[str, float]] = {}
         if not args.verify_only:
@@ -959,9 +1232,11 @@ def main() -> int:
         print(f"Core {args.core} post-run idle: {core_idle_post['idle_pct']:.1f}%", flush=True)
 
     report: Dict[str, object] = {
-        "schema_version": 1,
+        "schema_version": 2,
         "standalone_linux_cross_platform": True,
         "must_not_merge_with_windows_table": True,
+        "rss_method": "measure_rss_exec",
+        "rss_wrapper_self_test": rss_wrapper_self_test,
         "env": env_info,
         "core": args.core,
         "core_idle_pre": core_idle_pre,

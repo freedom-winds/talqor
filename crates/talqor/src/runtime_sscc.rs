@@ -577,6 +577,8 @@ pub struct GcScanStats {
     pub edges_visited: u64,
     pub temp_allocations: u64,
     pub temp_bytes: u64,
+    pub fvs_sccs_replaced: u64,
+    pub fvs_witnesses_saved: u64,
 }
 
 #[inline(always)]
@@ -982,6 +984,8 @@ pub fn classify_live_sccs_csr(
 
     let mut dfs_nodes: u64 = 0;
     let mut dfs_edges: u64 = 0;
+    let mut fvs_sccs_replaced: u64 = 0;
+    let mut fvs_witnesses_saved: u64 = 0;
     let track_dfs = stats.is_some();
 
     for start in 0..n {
@@ -1086,6 +1090,11 @@ pub fn classify_live_sccs_csr(
                             "DFS-FVS invariant violated: cyclic SCC had 0 active-stack back edges"
                         );
                         if w_count > 0 && f_count < w_count {
+                            if track_dfs {
+                                fvs_sccs_replaced = fvs_sccs_replaced.saturating_add(1);
+                                fvs_witnesses_saved = fvs_witnesses_saved
+                                    .saturating_add((w_count - f_count) as u64);
+                            }
                             for &m in &scc_members {
                                 let mi = m as usize;
                                 let node_m = csr.nodes[mi];
@@ -1168,6 +1177,8 @@ pub fn classify_live_sccs_csr(
     if let Some(st) = stats.as_deref_mut() {
         st.nodes_visited = st.nodes_visited.saturating_add(dfs_nodes);
         st.edges_visited = st.edges_visited.saturating_add(dfs_edges);
+        st.fvs_sccs_replaced = st.fvs_sccs_replaced.saturating_add(fvs_sccs_replaced);
+        st.fvs_witnesses_saved = st.fvs_witnesses_saved.saturating_add(fvs_witnesses_saved);
         record_vec_cap(&index, st);
         record_vec_cap(&lowlink, st);
         record_vec_cap(&on_stack, st);
