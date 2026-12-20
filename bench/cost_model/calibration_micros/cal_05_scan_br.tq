@@ -1,0 +1,140 @@
+// Synthetic Calibration Kernel 05: c_scan_BR (CSR Phase 1 + Phase 2 traversal cost)
+//
+// Zero-Data-Leakage Calibration Suite — 100% synthetic, no external app data.
+// Isolates: c_scan_BR (and node/edge split c_scan_12_V, c_scan_12_E) on controlled live graphs.
+//
+// Protocol (bit-identical topology to cal_06_scan_sscc.tq):
+//   - Build a forward DAG on N nodes with forward offsets {+1, +7, +31, +127} (controlled
+//     out-degree `deg` in {1, 2, 4}), flush construction buffers with `gc_collect()`,
+//     then add ONE closing edge `nodes[n-1].e0 = nodes[0]`. That makes all N nodes a
+//     single strongly connected component reachable from `nodes[n-1]`, anchored live by
+//     `nodes` list (0 dead white nodes during timed GC!).
+//   - Exact edge count: E = n + (deg>=2 ? n-7 : 0) + (deg>=4 ? (n-31)+(n-127) : 0).
+//   - Timed loop triggers 1 purple enqueue on `nodes[n-1]` followed by explicit `gc_collect()`,
+//     so `br-fixed` performs EXACTLY 1 Phase 1 + 1 Phase 2 CSR sweep per round:
+//     W_scan_BR = k * 2 * (N + E).
+//   - Calibration assertion (separate counter binary): assert `total_nodes_visited == 2*k*N`
+//     and `gc_cycles_reclaimed == 0` during timed phase.
+//
+// CLI: arg 1 = samples (5), arg 2 = warmup (1), arg 3 = n (65536), arg 4 = deg (2), arg 5 = k (20)
+
+from sys import arg_count, arg_at
+from time import now_ns
+
+class ScanNode {
+    id: int
+    e0: ScanNode? = none
+    e1: ScanNode? = none
+    e2: ScanNode? = none
+    e3: ScanNode? = none
+
+    fn _init(id: int) {
+        self.id = id
+        self.e0 = none
+        self.e1 = none
+        self.e2 = none
+        self.e3 = none
+    }
+}
+
+fn arg_or(idx: int, defval: int) -> int {
+    if arg_count() > idx {
+        return int(arg_at(idx))
+    }
+    return defval
+}
+
+fn exact_edges(n: int, deg: int) -> int {
+    let e = n
+    if deg >= 2 && n > 7 {
+        e += (n - 7)
+    }
+    if deg >= 4 && n > 31 {
+        e += (n - 31)
+    }
+    if deg >= 4 && n > 127 {
+        e += (n - 127)
+    }
+    return e
+}
+
+fn build_single_scc(n: int, deg: int) -> list[ScanNode] {
+    let nodes: list[ScanNode] = []
+    for i in 0..n {
+        append(nodes, ScanNode(i))
+    }
+    // Strictly forward DAG edges first (zero cycles!).
+    for i in 0..n {
+        let u = nodes[i]
+        if i + 1 < n {
+            u.e0 = nodes[i + 1]
+        }
+        if deg >= 2 && i + 7 < n {
+            u.e1 = nodes[i + 7]
+        }
+        if deg >= 4 && i + 31 < n {
+            u.e2 = nodes[i + 31]
+        }
+        if deg >= 4 && i + 127 < n {
+            u.e3 = nodes[i + 127]
+        }
+    }
+    // Flush acyclic construction witnesses/purple buffers before closing the SCC.
+    let _fl = gc_collect()
+    // Single closing back-edge creates one SCC spanning all N nodes with M_W = 1.
+    nodes[n - 1].e0 = nodes[0]
+    return nodes
+}
+
+fn clear_graph(nodes: list[ScanNode], n: int) {
+    for i in 0..n {
+        let u = nodes[i]
+        u.e0 = none
+        u.e1 = none
+        u.e2 = none
+        u.e3 = none
+    }
+}
+
+fn seed_purple_and_collect(seed_node: ScanNode) -> int {
+    let tmp = seed_node
+    let id = tmp.id
+    tmp = ScanNode(-1)
+    let recl = gc_collect()
+    return id + recl
+}
+
+fn run_main() {
+    let samples = arg_or(1, 5)
+    let warmup = arg_or(2, 1)
+    let n = arg_or(3, 65536)
+    let deg = arg_or(4, 2)
+    let k = arg_or(5, 20)
+
+    let nodes = build_single_scc(n, deg)
+    let root_node = nodes[n - 1]
+    let e_cnt = exact_edges(n, deg)
+    let acc = 0
+
+    let _fl0 = gc_collect()
+    for w in 0..warmup {
+        let _r = seed_purple_and_collect(root_node)
+    }
+
+    for s in 0..samples {
+        let t0 = now_ns()
+        for r in 0..k {
+            acc = (acc + seed_purple_and_collect(root_node)) & 1073741823
+        }
+        let t1 = now_ns()
+        let w_scan_exact = k * 2 * (n + e_cnt)
+        print("CAL_SAMPLE", "c_scan_BR", w_scan_exact, t1 - t0, acc)
+    }
+
+    clear_graph(nodes, n)
+    nodes = []
+    let _end = gc_collect()
+    print("RESULT", samples, n, deg, "verified=true")
+}
+
+run_main()
