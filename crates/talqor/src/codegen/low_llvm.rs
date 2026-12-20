@@ -4901,7 +4901,7 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
             );
         };
 
-        let inline_bit = if !allow_inline {
+        let inline_bit = if !(allow_inline && self.codegen_cfg.inline_arc_fast_paths) {
             None
         } else if rx_tag == runtime::TAG_OBJECT {
             Some((

@@ -62,15 +62,22 @@ fn eliminate_dead_assignments(
         let mut defined_later_in_block = HashSet::new();
         let mut kept = Vec::with_capacity(block.stmts.len());
 
-        for stmt in block.stmts.iter().rev() {
+        for (stmt_idx, stmt) in block.stmts.iter().enumerate().rev() {
             match stmt {
                 MirStmt::Assign(dst, rvalue) => {
+                    let prev_retains_src = stmt_idx > 0
+                        && matches!(
+                            rvalue,
+                            MirRValue::Use(MirOperand::Local(src))
+                                if is_arc_retain_of(&block.stmts[stmt_idx - 1], *src)
+                        );
                     let keep_for_arc_cleanup = arc_cleaned_locals.contains(dst)
                         && !defined_later_in_block.contains(dst)
                         && matches!(
                             rvalue,
                             MirRValue::Use(op)
                                 if released_locals.contains(dst)
+                                    || prev_retains_src
                                     || matches!(op, MirOperand::Local(src) if moved_locals.contains(src))
                         );
                     if !live.contains(dst)
@@ -143,6 +150,15 @@ fn explicitly_released_locals(func: &MirFunction) -> HashSet<LocalId> {
         }
     }
     released
+}
+
+fn is_arc_retain_of(stmt: &MirStmt, local: LocalId) -> bool {
+    matches!(
+        stmt,
+        MirStmt::Assign(_, MirRValue::RuntimeCall { func, args, .. })
+            if func == "talqor_arc_retain"
+                && matches!(args.get(1), Some(MirOperand::Local(arg)) if *arg == local)
+    )
 }
 
 fn apply_liveness_transfer(dst: LocalId, rvalue: &MirRValue, live: &mut HashSet<LocalId>) {
@@ -1404,5 +1420,52 @@ mod tests {
         let result = DeadAssignElimPass.run(&mut module, &mut PassContext::new(OptLevel::O1));
         assert!(result.changed);
         assert_eq!(module.functions[0].blocks[0].stmts.len(), 6);
+    }
+
+    #[test]
+    fn dce_keeps_unused_owned_arc_copy_immediately_after_retain() {
+        let node_ty = TyKind::Nullable(Box::new(TyKind::Class("City".to_string())));
+        let mut module = MirModule {
+            externs: vec![],
+            type_layouts: Default::default(),
+            functions: vec![MirFunction {
+                name: "unused_retained_alias".to_string(),
+                sig: MirFuncSig {
+                    params: vec![node_ty.clone()],
+                    return_ty: TyKind::Void,
+                },
+                locals: vec![
+                    MirLocal { id: 0, name: "node".to_string(), ty: node_ty.clone() },
+                    MirLocal { id: 1, name: "_ret".to_string(), ty: TyKind::Void },
+                    MirLocal { id: 2, name: "cur".to_string(), ty: node_ty },
+                ],
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![
+                        MirStmt::Assign(
+                            1,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_arc_retain".to_string(),
+                                args: vec![
+                                    MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
+                                    MirOperand::Local(0),
+                                ],
+                                arg_types: vec![TyKind::Int64, TyKind::Int64],
+                                ret_ty: TyKind::Void,
+                            },
+                        ),
+                        MirStmt::Assign(2, MirRValue::Use(MirOperand::Local(0))),
+                    ],
+                    terminator: Some(MirTerminator::ReturnVoid),
+                }],
+                is_closure_body: false,
+                is_async_resume: false,
+                moved_locals: HashSet::new(),
+            }],
+        };
+
+        let result = DeadAssignElimPass.run(&mut module, &mut PassContext::new(OptLevel::O1));
+        assert!(!result.changed);
+        assert_eq!(module.functions[0].blocks[0].stmts.len(), 2);
     }
 }

@@ -219,6 +219,7 @@ pub enum SsccMajorBudgetMode {
     Coupled,
     Decoupled,
     Fixed,
+    AntiInversion,
 }
 
 impl SsccMajorBudgetMode {
@@ -227,6 +228,7 @@ impl SsccMajorBudgetMode {
             Self::Coupled => "coupled",
             Self::Decoupled => "decoupled",
             Self::Fixed => "fixed",
+            Self::AntiInversion => "anti-inversion",
         }
     }
 
@@ -235,6 +237,7 @@ impl SsccMajorBudgetMode {
             "coupled" => Some(Self::Coupled),
             "decoupled" => Some(Self::Decoupled),
             "fixed" => Some(Self::Fixed),
+            "anti-inversion" | "anti_inversion" => Some(Self::AntiInversion),
             _ => None,
         }
     }
@@ -244,6 +247,38 @@ impl SsccMajorBudgetMode {
             Self::Coupled => runtime::SSCC_MAJOR_BUDGET_COUPLED,
             Self::Decoupled => runtime::SSCC_MAJOR_BUDGET_DECOUPLED,
             Self::Fixed => runtime::SSCC_MAJOR_BUDGET_FIXED,
+            Self::AntiInversion => runtime::SSCC_MAJOR_BUDGET_ANTI_INVERSION,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SsccCascadeMode {
+    #[default]
+    DirtySeed,
+    FullDrain,
+}
+
+impl SsccCascadeMode {
+    pub const fn as_cli_value(self) -> &'static str {
+        match self {
+            Self::DirtySeed => "dirty-seed",
+            Self::FullDrain => "full-drain",
+        }
+    }
+
+    pub fn from_cli_value(value: &str) -> Option<Self> {
+        match value {
+            "dirty-seed" | "dirty_seed" => Some(Self::DirtySeed),
+            "full-drain" | "full_drain" => Some(Self::FullDrain),
+            _ => None,
+        }
+    }
+
+    pub const fn as_abi_i64(self) -> i64 {
+        match self {
+            Self::DirtySeed => runtime::SSCC_CASCADE_DIRTY_SEED,
+            Self::FullDrain => runtime::SSCC_CASCADE_FULL_DRAIN,
         }
     }
 }
@@ -261,6 +296,9 @@ pub struct RuntimeConfigOptions {
     pub sscc_major_budget: SsccMajorBudgetMode,
     pub sscc_major_fixed_interval: u64,
     pub sscc_minor_backoff: bool,
+    pub gc_budget_objects: u64,
+    pub gc_budget_bytes: u64,
+    pub sscc_cascade: SsccCascadeMode,
 }
 
 impl Default for RuntimeConfigOptions {
@@ -277,6 +315,9 @@ impl Default for RuntimeConfigOptions {
             sscc_major_budget: SsccMajorBudgetMode::Coupled,
             sscc_major_fixed_interval: 0,
             sscc_minor_backoff: false,
+            gc_budget_objects: 0,
+            gc_budget_bytes: 0,
+            sscc_cascade: SsccCascadeMode::DirtySeed,
         }
     }
 }
@@ -336,6 +377,26 @@ impl RuntimeConfigOptions {
         } else {
             0
         }
+    }
+
+    pub const fn gc_budget_objects_abi_i64(self) -> i64 {
+        if self.gc_budget_objects > i64::MAX as u64 {
+            i64::MAX
+        } else {
+            self.gc_budget_objects as i64
+        }
+    }
+
+    pub const fn gc_budget_bytes_abi_i64(self) -> i64 {
+        if self.gc_budget_bytes > i64::MAX as u64 {
+            i64::MAX
+        } else {
+            self.gc_budget_bytes as i64
+        }
+    }
+
+    pub const fn sscc_cascade_abi_i64(self) -> i64 {
+        self.sscc_cascade.as_abi_i64()
     }
 }
 
@@ -763,6 +824,11 @@ impl Drop for RuntimeConfigResetGuard {
             defaults.sscc_major_fixed_interval_abi_i64(),
             defaults.sscc_minor_backoff_abi_i64(),
         );
+        runtime::talqor_rt_configure_gc_budget(
+            defaults.gc_budget_objects_abi_i64(),
+            defaults.gc_budget_bytes_abi_i64(),
+            defaults.sscc_cascade_abi_i64(),
+        );
         runtime::talqor_sscc_register_witness_sites(0, 0);
     }
 }
@@ -811,6 +877,11 @@ fn run_source_with_path_and_context(
         runtime_cfg.sscc_major_budget_abi_i64(),
         runtime_cfg.sscc_major_fixed_interval_abi_i64(),
         runtime_cfg.sscc_minor_backoff_abi_i64(),
+    );
+    runtime::talqor_rt_configure_gc_budget(
+        runtime_cfg.gc_budget_objects_abi_i64(),
+        runtime_cfg.gc_budget_bytes_abi_i64(),
+        runtime_cfg.sscc_cascade_abi_i64(),
     );
     runtime::sscc_ext_apply_env_overrides();
     runtime::oracle_configure_log_from_env();

@@ -1,0 +1,808 @@
+// External Benchmark (Group A-1): Olden / JOlden `MST` (Minimum Spanning Tree)
+//
+// External provenance:
+//   - Anne Rogers, Martin C. Carlisle, John Reppy, and Laurie Hendren,
+//     "Supporting Dynamic Data Structures on Distributed-Memory Machines,"
+//     ACM Transactions on Programming Languages and Systems (TOPLAS),
+//     17(2):233-263, March 1995. (Original Olden `mst` benchmark.)
+//   - Brendon Cahoon and Kathryn S. McKinley, "Data Flow Analysis for Software
+//     Prefetching Linked Data Structures in Java," Proc. PACT '01, pp. 280-291,
+//     2001. DOI: 10.1109/PACT.2001.953309. (JOlden `MST` object-oriented port.)
+//
+// Object-graph structure (genuine strong cyclic references):
+//   - Each `Vertex` owns a per-vertex chained `HashTable` (`HashBucket` ->
+//     `HashEntry` chain) mapping adjacent `Vertex` objects to directed `EdgeNode`
+//     records.
+//   - Every undirected edge allocates twin `EdgeNode` objects linked in a strong
+//     mutual 2-cycle (`e_uv.rev = e_vu`, `e_vu.rev = e_uv`), with both records
+//     holding strong refs to endpoints `u` and `v`.
+//   - `compute_mst` implements Bentley/Blue's rule over a circular doubly-linked
+//     unvisited `Vertex` ring (`next`/`prev`), setting cyclic `mst_parent` links.
+//   - Multi-epoch dynamic edge reweighting and contiguous subgraph rebuilds
+//     detach replaced vertices from surviving neighbors' hash tables without
+//     breaking the detached vertices' internal `Vertex <-> HashEntry <-> EdgeNode
+//     <-> EdgeNode` cycles, producing authentic unreachable cyclic garbage.
+//
+// Exact 64-bit integer arithmetic:
+//   - Park-Miller Lehmer PRNG (Schrage's method: IA=16807, IM=2147483647,
+//     IQ=127773, IR=2836), positive integer weights in [1, 10000].
+//   - Bit-for-bit parity with `jolden_mst.cpp`.
+//
+// CLI arguments:
+//   arg 1: samples     (default 3)
+//   arg 2: warmup      (default 1)
+//   arg 3: num_verts   (default 256)
+//   arg 4: avg_degree  (default 64; capped at num_verts - 1)
+//   arg 5: epochs      (default 6)
+//   arg 6: seed        (default 19950302)
+
+from sys import arg_count, arg_at
+from time import now_ns
+
+const MASK30 = 1073741823
+const PM_IA = 16807
+const PM_IM = 2147483647
+const PM_IQ = 127773
+const PM_IR = 2836
+const WEIGHT_MAX = 10000
+const INF_DIST = 1000000000
+
+fn bit_xor(a: int, b: int) -> int {
+    return (a | b) - (a & b)
+}
+
+fn mix_hash(acc: int, val: int) -> int {
+    let v = val & MASK30
+    let h = (bit_xor(acc, v) * 265443576) & MASK30
+    h = (bit_xor(h, h >> 11) + v + 1315423911) & MASK30
+    return h
+}
+
+fn clamp_int(v: int, lo: int, hi: int) -> int {
+    if v < lo {
+        return lo
+    }
+    if v > hi {
+        return hi
+    }
+    return v
+}
+
+class LehmerRng {
+    seed: int
+
+    fn _init(seed: int) {
+        let s = seed % PM_IM
+        if s <= 0 {
+            s = 123456789
+        }
+        self.seed = s
+    }
+
+    fn next_int() -> int {
+        let k = self.seed / PM_IQ
+        let s = PM_IA * (self.seed - k * PM_IQ) - PM_IR * k
+        if s < 0 {
+            s = s + PM_IM
+        }
+        self.seed = s
+        return s
+    }
+
+    fn next_mod(m: int) -> int {
+        if m <= 1 {
+            return 0
+        }
+        return self.next_int() % m
+    }
+}
+
+class EdgeNode {
+    u: Vertex
+    v: Vertex
+    weight: int
+    rev: EdgeNode? = none
+
+    fn _init(u: Vertex, v: Vertex, weight: int) {
+        self.u = u
+        self.v = v
+        self.weight = weight
+        self.rev = none
+    }
+}
+
+class HashEntry {
+    key: Vertex
+    edge: EdgeNode
+    next: HashEntry? = none
+
+    fn _init(key: Vertex, edge: EdgeNode, next: HashEntry?) {
+        self.key = key
+        self.edge = edge
+        self.next = next
+    }
+}
+
+class HashBucket {
+    head: HashEntry? = none
+
+    fn _init() {
+        self.head = none
+    }
+}
+
+class HashTable {
+    mask: int
+    count: int
+    buckets: list[HashBucket]
+
+    fn _init(bucket_pow2: int) {
+        let size = 1 << bucket_pow2
+        self.mask = size - 1
+        self.count = 0
+        let bs: list[HashBucket] = []
+        for _i in 0..size {
+            append(bs, HashBucket())
+        }
+        self.buckets = bs
+    }
+
+    fn bucket_index(key_id: int) -> int {
+        let h = ((key_id & MASK30) * 265443576) & MASK30
+        return h & self.mask
+    }
+
+    fn lookup(key: Vertex) -> EdgeNode? {
+        let idx = self.bucket_index(key.id)
+        let cur = self.buckets[idx].head
+        while cur != none {
+            let e = req_entry(cur)
+            if e.key == key {
+                return e.edge
+            }
+            cur = e.next
+        }
+        return none
+    }
+
+    fn put(key: Vertex, edge: EdgeNode) {
+        let idx = self.bucket_index(key.id)
+        let b = self.buckets[idx]
+        let cur = b.head
+        while cur != none {
+            let e = req_entry(cur)
+            if e.key == key {
+                e.edge = edge
+                return
+            }
+            cur = e.next
+        }
+        b.head = HashEntry(key, edge, b.head)
+        self.count += 1
+    }
+
+    fn remove(key: Vertex) -> bool {
+        let idx = self.bucket_index(key.id)
+        let b = self.buckets[idx]
+        let prev: HashEntry? = none
+        let cur = b.head
+        while cur != none {
+            let e = req_entry(cur)
+            if e.key == key {
+                if prev == none {
+                    b.head = e.next
+                } else {
+                    req_entry(prev).next = e.next
+                }
+                self.count -= 1
+                return true
+            }
+            prev = e
+            cur = e.next
+        }
+        return false
+    }
+}
+
+class Vertex {
+    id: int
+    slot: int
+    epoch: int
+    mindist: int
+    in_mst: bool
+    replaced: bool
+    next: Vertex? = none
+    prev: Vertex? = none
+    mst_parent: Vertex? = none
+    neighbors: HashTable
+
+    fn _init(id: int, slot: int, epoch: int, bucket_pow2: int) {
+        self.id = id
+        self.slot = slot
+        self.epoch = epoch
+        self.mindist = INF_DIST
+        self.in_mst = false
+        self.replaced = false
+        self.next = none
+        self.prev = none
+        self.mst_parent = none
+        self.neighbors = HashTable(bucket_pow2)
+    }
+}
+
+class MstStats {
+    edges_created: int
+    edges_removed: int
+    edges_reweighted: int
+    verts_rebuilt: int
+    hash_hits: int
+    hash_misses: int
+    relax_updates: int
+    mst_edges_total: int
+    last_mst_cost: int
+
+    fn _init() {
+        self.edges_created = 0
+        self.edges_removed = 0
+        self.edges_reweighted = 0
+        self.verts_rebuilt = 0
+        self.hash_hits = 0
+        self.hash_misses = 0
+        self.relax_updates = 0
+        self.mst_edges_total = 0
+        self.last_mst_cost = 0
+    }
+}
+
+class Graph {
+    verts: list[Vertex]
+    num_verts: int
+    avg_degree: int
+    bucket_pow2: int
+    next_vid: int
+    head: Vertex? = none
+
+    fn _init(num_verts: int, avg_degree: int, bucket_pow2: int) {
+        self.verts = []
+        self.num_verts = num_verts
+        self.avg_degree = avg_degree
+        self.bucket_pow2 = bucket_pow2
+        self.next_vid = 0
+        self.head = none
+    }
+}
+
+fn req_entry(e: HashEntry?) -> HashEntry {
+    if e != none {
+        return e
+    }
+    giveup "Unexpected null HashEntry pointer"
+}
+
+fn req_edge(e: EdgeNode?) -> EdgeNode {
+    if e != none {
+        return e
+    }
+    giveup "Unexpected null EdgeNode pointer"
+}
+
+fn req_vert(v: Vertex?) -> Vertex {
+    if v != none {
+        return v
+    }
+    giveup "Unexpected null Vertex pointer"
+}
+
+fn choose_bucket_pow2(deg: int) -> int {
+    let target = deg * 2
+    if target < 8 {
+        target = 8
+    }
+    let p = 3
+    let sz = 8
+    while sz < target && p < 12 {
+        sz = sz * 2
+        p += 1
+    }
+    return p
+}
+
+fn add_undirected_edge(u: Vertex, v: Vertex, weight: int, stats: MstStats) -> bool {
+    if u == v {
+        return false
+    }
+    if u.neighbors.lookup(v) != none {
+        return false
+    }
+    let e_uv = EdgeNode(u, v, weight)
+    let e_vu = EdgeNode(v, u, weight)
+    e_uv.rev = e_vu
+    e_vu.rev = e_uv
+    u.neighbors.put(v, e_uv)
+    v.neighbors.put(u, e_vu)
+    stats.edges_created += 1
+    return true
+}
+
+fn build_graph(num_verts: int, avg_degree: int, rng: LehmerRng, stats: MstStats) -> Graph {
+    let deg = clamp_int(avg_degree, 2, num_verts - 1)
+    let bpow = choose_bucket_pow2(deg)
+    let g = Graph(num_verts, deg, bpow)
+    let vs: list[Vertex] = []
+    for i in 0..num_verts {
+        let vid = g.next_vid
+        g.next_vid += 1
+        append(vs, Vertex(vid, i, 0, bpow))
+    }
+    g.verts = vs
+
+    // Connected Hamiltonian ring backbone guarantees graph connectivity in every epoch.
+    for i in 0..num_verts {
+        let j = (i + 1) % num_verts
+        let w = 1 + rng.next_mod(WEIGHT_MAX)
+        let _ok = add_undirected_edge(g.verts[i], g.verts[j], w, stats)
+    }
+
+    // Complete-graph mode matches classic Olden MST directly when deg == num_verts - 1.
+    if deg >= num_verts - 1 {
+        for i in 0..num_verts {
+            for j in (i + 1)..num_verts {
+                let w = 1 + rng.next_mod(WEIGHT_MAX)
+                let _ok = add_undirected_edge(g.verts[i], g.verts[j], w, stats)
+            }
+        }
+    } else {
+        let extra = deg - 2
+        let per_v = extra / 2
+        if per_v < 1 && extra > 0 {
+            per_v = 1
+        }
+        for i in 0..num_verts {
+            let u = g.verts[i]
+            let tries = 0
+            let added = 0
+            let max_tries = per_v * 4 + 4
+            while added < per_v && tries < max_tries {
+                tries += 1
+                let j = rng.next_mod(num_verts)
+                if j == i {
+                    continue
+                }
+                let w = 1 + rng.next_mod(WEIGHT_MAX)
+                if add_undirected_edge(u, g.verts[j], w, stats) {
+                    added += 1
+                }
+            }
+        }
+    }
+
+    g.head = g.verts[0]
+    return g
+}
+
+// Re-links all vertices into a circular doubly-linked unvisited ring and runs
+// Bentley/Blue's rule using per-vertex HashTable lookups.
+fn compute_mst(g: Graph, stats: MstStats) -> int {
+    let n = g.num_verts
+    let root = g.verts[0]
+    root.in_mst = true
+    root.mindist = 0
+    root.mst_parent = none
+    root.next = none
+    root.prev = none
+
+    // Build circular doubly-linked ring of unvisited vertices [1..n-1].
+    let sentinel = g.verts[1]
+    sentinel.in_mst = false
+    sentinel.mindist = INF_DIST
+    sentinel.mst_parent = none
+    let prev = sentinel
+    for i in 2..n {
+        let v = g.verts[i]
+        v.in_mst = false
+        v.mindist = INF_DIST
+        v.mst_parent = none
+        prev.next = v
+        v.prev = prev
+        prev = v
+    }
+    prev.next = sentinel
+    sentinel.prev = prev
+
+    let unvisited_head: Vertex? = sentinel
+    let unvisited_count = n - 1
+    let inserted = root
+    let total_cost = 0
+    let mst_edges = 0
+    let tree_hash = 19
+
+    while unvisited_count > 0 {
+        let cur_head = req_vert(unvisited_head)
+        let cur = cur_head
+        let best: Vertex? = none
+        let best_dist = INF_DIST
+        let best_id = 1000000000
+
+        let scanned = 0
+        while scanned < unvisited_count {
+            let nxt = req_vert(cur.next)
+            // Classic Olden BlueRule: probe inserted vertex's HashTable for `cur`.
+            let edge_opt = inserted.neighbors.lookup(cur)
+            if edge_opt != none {
+                stats.hash_hits += 1
+                let e = req_edge(edge_opt)
+                if e.weight < cur.mindist {
+                    cur.mindist = e.weight
+                    cur.mst_parent = inserted
+                    stats.relax_updates += 1
+                }
+            } else {
+                stats.hash_misses += 1
+            }
+
+            if cur.mindist < best_dist || (cur.mindist == best_dist && cur.id < best_id) {
+                best = cur
+                best_dist = cur.mindist
+                best_id = cur.id
+            }
+            cur = nxt
+            scanned += 1
+        }
+
+        if best == none || best_dist >= INF_DIST {
+            giveup "Disconnected graph encountered in jolden_mst"
+        }
+
+        let bv = req_vert(best)
+        // Unlink `bv` from the circular doubly-linked unvisited ring.
+        if unvisited_count == 1 {
+            unvisited_head = none
+            bv.next = none
+            bv.prev = none
+        } else {
+            let bp = req_vert(bv.prev)
+            let bn = req_vert(bv.next)
+            bp.next = bn
+            bn.prev = bp
+            if cur_head == bv {
+                unvisited_head = bn
+            }
+            bv.next = none
+            bv.prev = none
+        }
+        unvisited_count -= 1
+
+        bv.in_mst = true
+        total_cost += best_dist
+        mst_edges += 1
+        let par = req_vert(bv.mst_parent)
+        if not par.in_mst {
+            giveup "MST parent invariant violated in jolden_mst"
+        }
+        tree_hash = mix_hash(tree_hash, bv.slot)
+        tree_hash = mix_hash(tree_hash, par.slot)
+        tree_hash = mix_hash(tree_hash, best_dist)
+        inserted = bv
+    }
+
+    if mst_edges != n - 1 {
+        giveup "MST edge count != num_verts - 1 in jolden_mst"
+    }
+    stats.mst_edges_total += mst_edges
+    stats.last_mst_cost = total_cost
+    return mix_hash(tree_hash, total_cost)
+}
+
+fn reweight_epoch(g: Graph, ep: int, rng: LehmerRng, stats: MstStats) {
+    let n = g.num_verts
+    let step = 4
+    let start = ep % step
+    let i = start
+    while i < n {
+        let u = g.verts[i]
+        let bcount = len(u.neighbors.buckets)
+        for bi in 0..bcount {
+            let cur = u.neighbors.buckets[bi].head
+            while cur != none {
+                let he = req_entry(cur)
+                let e = he.edge
+                if u.id < e.v.id {
+                    let nw = 1 + rng.next_mod(WEIGHT_MAX)
+                    e.weight = nw
+                    let rev = req_edge(e.rev)
+                    rev.weight = nw
+                    stats.edges_reweighted += 1
+                }
+                cur = he.next
+            }
+        }
+        i += step
+    }
+}
+
+// Detaches a contiguous window of vertices from surviving neighbors' hash tables
+// without breaking the detached subgraph's internal cyclic references, then wires
+// fresh replacement vertices back into the graph and preserves the ring backbone.
+fn rebuild_subgraph_epoch(g: Graph, ep: int, rng: LehmerRng, stats: MstStats) {
+    let n = g.num_verts
+    let window = n / 8
+    if window < 4 {
+        window = 4
+    }
+    if window > n / 2 {
+        window = n / 2
+    }
+    let start = (ep * window) % n
+
+    let old_list: list[Vertex] = []
+    let slots: list[int] = []
+    for k in 0..window {
+        let s = (start + k) % n
+        let old_v = g.verts[s]
+        old_v.replaced = true
+        old_v.mst_parent = none
+        append(old_list, old_v)
+        append(slots, s)
+    }
+
+    // Remove references to replaced vertices from surviving neighbors only;
+    // leave internal cycles among old vertices and twin EdgeNodes intact so
+    // Talqor's cycle collector reclaims the unreachable cyclic subgraph.
+    for k in 0..window {
+        let old_v = old_list[k]
+        let bcount = len(old_v.neighbors.buckets)
+        for bi in 0..bcount {
+            let cur = old_v.neighbors.buckets[bi].head
+            while cur != none {
+                let he = req_entry(cur)
+                let nbr = he.edge.v
+                if not nbr.replaced {
+                    if nbr.neighbors.remove(old_v) {
+                        stats.edges_removed += 1
+                    }
+                }
+                cur = he.next
+            }
+        }
+    }
+
+    // Clear mst_parent across all vertices before replacing slots.
+    for i in 0..n {
+        g.verts[i].mst_parent = none
+    }
+
+    // Allocate fresh replacement vertices in the same slots.
+    for k in 0..window {
+        let s = slots[k]
+        let vid = g.next_vid
+        g.next_vid += 1
+        let nv = Vertex(vid, s, ep, g.bucket_pow2)
+        g.verts[s] = nv
+        stats.verts_rebuilt += 1
+    }
+
+    // Restore ring edges for every replaced slot so connectivity is guaranteed.
+    for k in 0..window {
+        let s = slots[k]
+        let u = g.verts[s]
+        let right = g.verts[(s + 1) % n]
+        let left = g.verts[(s + n - 1) % n]
+        let w1 = 1 + rng.next_mod(WEIGHT_MAX)
+        let _ok1 = add_undirected_edge(u, right, w1, stats)
+        let w2 = 1 + rng.next_mod(WEIGHT_MAX)
+        let _ok2 = add_undirected_edge(u, left, w2, stats)
+    }
+
+    // Re-wire random/complete incident edges for the fresh vertices.
+    if g.avg_degree >= n - 1 {
+        for k in 0..window {
+            let u = g.verts[slots[k]]
+            for j in 0..n {
+                if u != g.verts[j] {
+                    let w = 1 + rng.next_mod(WEIGHT_MAX)
+                    let _ok = add_undirected_edge(u, g.verts[j], w, stats)
+                }
+            }
+        }
+    } else {
+        let per_v = g.avg_degree - 2
+        if per_v < 1 {
+            per_v = 1
+        }
+        for k in 0..window {
+            let s = slots[k]
+            let u = g.verts[s]
+            let tries = 0
+            let added = 0
+            let max_tries = per_v * 4 + 4
+            while added < per_v && tries < max_tries {
+                tries += 1
+                let j = rng.next_mod(n)
+                if j == s {
+                    continue
+                }
+                let w = 1 + rng.next_mod(WEIGHT_MAX)
+                if add_undirected_edge(u, g.verts[j], w, stats) {
+                    added += 1
+                }
+            }
+        }
+    }
+
+    g.head = g.verts[0]
+}
+
+fn verify_graph_symmetry(g: Graph) -> int {
+    let total_entries = 0
+    for i in 0..g.num_verts {
+        let u = g.verts[i]
+        let bcount = len(u.neighbors.buckets)
+        let found = 0
+        for bi in 0..bcount {
+            let cur = u.neighbors.buckets[bi].head
+            while cur != none {
+                let he = req_entry(cur)
+                let e = he.edge
+                let rev = req_edge(e.rev)
+                if e.u != u || rev.u != e.v || rev.v != u || rev.weight != e.weight {
+                    giveup "EdgeNode rev symmetry violated in jolden_mst"
+                }
+                if e.v.replaced {
+                    giveup "Live edge points to replaced vertex in jolden_mst"
+                }
+                found += 1
+                cur = he.next
+            }
+        }
+        if found != u.neighbors.count {
+            giveup "HashTable count mismatch in jolden_mst"
+        }
+        total_entries += found
+    }
+    return total_entries
+}
+
+fn run_once_body(
+    num_verts: int,
+    avg_degree: int,
+    epochs: int,
+    seed: int,
+    out_times: list[int],
+    out_stats: list[int],
+) -> int {
+    let t0 = now_ns()
+    let rng = LehmerRng(seed)
+    let stats = MstStats()
+    let g = build_graph(num_verts, avg_degree, rng, stats)
+    let t1 = now_ns()
+
+    let chk = 41
+    let init_hash = compute_mst(g, stats)
+    chk = mix_hash(chk, init_hash)
+    chk = mix_hash(chk, stats.last_mst_cost)
+
+    for ep in 1..(epochs + 1) {
+        reweight_epoch(g, ep, rng, stats)
+        rebuild_subgraph_epoch(g, ep, rng, stats)
+        let ep_hash = compute_mst(g, stats)
+        chk = mix_hash(chk, ep_hash)
+        chk = mix_hash(chk, stats.last_mst_cost)
+    }
+
+    let live_directed_edges = verify_graph_symmetry(g)
+    chk = mix_hash(chk, live_directed_edges)
+    chk = mix_hash(chk, stats.edges_created)
+    chk = mix_hash(chk, stats.edges_removed)
+    chk = mix_hash(chk, stats.edges_reweighted)
+    chk = mix_hash(chk, stats.verts_rebuilt)
+    chk = mix_hash(chk, stats.hash_hits)
+    chk = mix_hash(chk, stats.hash_misses)
+    chk = mix_hash(chk, stats.relax_updates)
+    chk = mix_hash(chk, stats.mst_edges_total)
+    chk = mix_hash(chk, stats.last_mst_cost)
+    let t2 = now_ns()
+
+    out_times[0] = t0
+    out_times[1] = t1
+    out_times[2] = t2
+    out_stats[0] = live_directed_edges
+    out_stats[1] = stats.edges_created
+    out_stats[2] = stats.edges_removed
+    out_stats[3] = stats.edges_reweighted
+    out_stats[4] = stats.verts_rebuilt
+    out_stats[5] = stats.hash_hits
+    out_stats[6] = stats.hash_misses
+    out_stats[7] = stats.relax_updates
+    out_stats[8] = stats.mst_edges_total
+    out_stats[9] = stats.last_mst_cost
+
+    // Drop roots so caller's `gc_collect()` reclaims the entire cyclic graph.
+    g.verts = []
+    g.head = none
+    return chk
+}
+
+fn run_once(
+    num_verts: int,
+    avg_degree: int,
+    epochs: int,
+    seed: int,
+    do_report: bool,
+) -> int {
+    let out_times: list[int] = [0; 3]
+    let out_stats: list[int] = [0; 10]
+    let chk = run_once_body(num_verts, avg_degree, epochs, seed, out_times, out_stats)
+    let _reclaimed = gc_collect()
+    let t3 = now_ns()
+
+    if do_report {
+        let build_us = float(out_times[1] - out_times[0]) / 1000.0
+        let work_us = float(out_times[2] - out_times[1]) / 1000.0
+        let drop_us = float(t3 - out_times[2]) / 1000.0
+        let total_us = float(t3 - out_times[0]) / 1000.0
+        print("PHASE_US", build_us, work_us, drop_us, total_us)
+        print(
+            "STATS",
+            out_stats[0],
+            out_stats[1],
+            out_stats[2],
+            out_stats[3],
+            out_stats[4],
+            out_stats[5],
+            out_stats[6],
+            out_stats[7],
+            out_stats[8],
+            out_stats[9],
+        )
+    }
+    return chk
+}
+
+fn arg_or_default(idx: int, default_val: int) -> int {
+    if arg_count() > idx {
+        return int(arg_at(idx))
+    }
+    return default_val
+}
+
+fn run_main() {
+    let samples = clamp_int(arg_or_default(1, 3), 1, 50)
+    let warmup = clamp_int(arg_or_default(2, 1), 0, 10)
+    let num_verts = clamp_int(arg_or_default(3, 256), 8, 4096)
+    let avg_degree = clamp_int(arg_or_default(4, 64), 2, num_verts - 1)
+    let epochs = clamp_int(arg_or_default(5, 6), 1, 50)
+    let seed = arg_or_default(6, 19950302)
+
+    let ref_chk = -1
+    for _w in 0..warmup {
+        let c = run_once(num_verts, avg_degree, epochs, seed, false)
+        if ref_chk < 0 {
+            ref_chk = c
+        } elif c != ref_chk {
+            giveup "Non-deterministic checksum during warmup in jolden_mst"
+        }
+    }
+
+    for _s in 0..samples {
+        let c = run_once(num_verts, avg_degree, epochs, seed, true)
+        if ref_chk < 0 {
+            ref_chk = c
+        } elif c != ref_chk {
+            giveup "Non-deterministic checksum during sample in jolden_mst"
+        }
+    }
+
+    print("CHECKSUM", ref_chk)
+    print(
+        "RESULT",
+        samples,
+        num_verts,
+        avg_degree,
+        epochs,
+        seed,
+        ref_chk,
+        "verified=true",
+    )
+}
+
+run_main()

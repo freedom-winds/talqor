@@ -88,6 +88,9 @@ pub const COMPACT_LIST_ON: i64 = 1;
 pub const GC_ADJ_LEGACY: i64 = 0;
 pub const GC_ADJ_CSR: i64 = 1;
 
+pub const SSCC_CASCADE_DIRTY_SEED: i64 = 0;
+pub const SSCC_CASCADE_FULL_DRAIN: i64 = 1;
+
 #[cfg(not(test))]
 static RT_CYCLE_COLLECTOR_MODE: AtomicI64 = AtomicI64::new(CYCLE_COLLECTOR_BR_FIXED);
 #[cfg(not(test))]
@@ -121,6 +124,12 @@ static RT_SSCC_MAJOR_FIXED_ALLOC_INTERVAL: AtomicU64 = AtomicU64::new(0);
 #[cfg(not(test))]
 static RT_SSCC_MINOR_BACKOFF: AtomicBool = AtomicBool::new(false);
 #[cfg(not(test))]
+static RT_GC_BUDGET_OBJECTS: AtomicU64 = AtomicU64::new(0);
+#[cfg(not(test))]
+static RT_GC_BUDGET_BYTES: AtomicU64 = AtomicU64::new(0);
+#[cfg(not(test))]
+static RT_SSCC_CASCADE_MODE: AtomicI64 = AtomicI64::new(SSCC_CASCADE_DIRTY_SEED);
+#[cfg(not(test))]
 static RT_GC_ROUND_LOG_ENABLED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(test)]
@@ -141,6 +150,9 @@ std::thread_local! {
     static TEST_RT_SSCC_MAJOR_BUDGET_MODE: Cell<i64> = const { Cell::new(SSCC_MAJOR_BUDGET_COUPLED) };
     static TEST_RT_SSCC_MAJOR_FIXED_ALLOC_INTERVAL: Cell<u64> = const { Cell::new(0) };
     static TEST_RT_SSCC_MINOR_BACKOFF: Cell<bool> = const { Cell::new(false) };
+    static TEST_RT_GC_BUDGET_OBJECTS: Cell<u64> = const { Cell::new(0) };
+    static TEST_RT_GC_BUDGET_BYTES: Cell<u64> = const { Cell::new(0) };
+    static TEST_RT_SSCC_CASCADE_MODE: Cell<i64> = const { Cell::new(SSCC_CASCADE_DIRTY_SEED) };
     static TEST_RT_GC_ROUND_LOG_ENABLED: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -400,6 +412,90 @@ pub fn runtime_get_sscc_schedule_config() -> (i64, u64, bool) {
 }
 
 #[inline(always)]
+pub fn runtime_gc_budget_objects() -> u64 {
+    #[cfg(test)]
+    {
+        TEST_RT_GC_BUDGET_OBJECTS.with(Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        RT_GC_BUDGET_OBJECTS.load(Ordering::Relaxed)
+    }
+}
+
+#[inline(always)]
+pub fn runtime_gc_budget_bytes() -> u64 {
+    #[cfg(test)]
+    {
+        TEST_RT_GC_BUDGET_BYTES.with(Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        RT_GC_BUDGET_BYTES.load(Ordering::Relaxed)
+    }
+}
+
+#[inline(always)]
+pub fn runtime_sscc_cascade_mode() -> i64 {
+    #[cfg(test)]
+    {
+        TEST_RT_SSCC_CASCADE_MODE.with(Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        RT_SSCC_CASCADE_MODE.load(Ordering::Relaxed)
+    }
+}
+
+#[inline(always)]
+pub fn runtime_sscc_cascade_full_drain() -> bool {
+    runtime_sscc_cascade_mode() == SSCC_CASCADE_FULL_DRAIN
+}
+
+#[inline(always)]
+pub fn unified_gc_budget_active() -> bool {
+    runtime_gc_budget_objects() > 0 || runtime_gc_budget_bytes() > 0
+}
+
+pub fn runtime_get_gc_budget_config() -> (u64, u64, i64) {
+    (
+        runtime_gc_budget_objects(),
+        runtime_gc_budget_bytes(),
+        runtime_sscc_cascade_mode(),
+    )
+}
+
+/// Phase 6C Direction 2 additive C ABI setter for unified memory-budget evaluation
+/// (`--gc-budget-objects`, `--gc-budget-bytes`) and CSR cascade ablation
+/// (`--sscc-cascade=dirty-seed|full-drain`). Defaults (`0, 0, 0`) preserve existing behavior.
+#[no_mangle]
+pub extern "C" fn talqor_rt_configure_gc_budget(
+    budget_objects: i64,
+    budget_bytes: i64,
+    sscc_cascade_mode: i64,
+) {
+    let objs = budget_objects.max(0) as u64;
+    let bytes = budget_bytes.max(0) as u64;
+    let cascade = if sscc_cascade_mode == SSCC_CASCADE_FULL_DRAIN {
+        SSCC_CASCADE_FULL_DRAIN
+    } else {
+        SSCC_CASCADE_DIRTY_SEED
+    };
+    #[cfg(not(test))]
+    {
+        RT_GC_BUDGET_OBJECTS.store(objs, Ordering::Relaxed);
+        RT_GC_BUDGET_BYTES.store(bytes, Ordering::Relaxed);
+        RT_SSCC_CASCADE_MODE.store(cascade, Ordering::Relaxed);
+    }
+    #[cfg(test)]
+    {
+        TEST_RT_GC_BUDGET_OBJECTS.with(|c| c.set(objs));
+        TEST_RT_GC_BUDGET_BYTES.with(|c| c.set(bytes));
+        TEST_RT_SSCC_CASCADE_MODE.with(|c| c.set(cascade));
+    }
+}
+
+#[inline(always)]
 pub fn gc_round_log_enabled() -> bool {
     #[cfg(test)]
     {
@@ -427,7 +523,9 @@ pub extern "C" fn talqor_rt_configure_sscc_schedule(
     minor_backoff: i64,
 ) {
     let mode = match major_budget_mode {
-        SSCC_MAJOR_BUDGET_DECOUPLED | SSCC_MAJOR_BUDGET_FIXED => major_budget_mode,
+        SSCC_MAJOR_BUDGET_DECOUPLED
+        | SSCC_MAJOR_BUDGET_FIXED
+        | SSCC_MAJOR_BUDGET_ANTI_INVERSION => major_budget_mode,
         _ => SSCC_MAJOR_BUDGET_COUPLED,
     };
     let fixed = fixed_alloc_interval.max(0) as u64;
@@ -529,9 +627,12 @@ pub fn sscc_ext_apply_env_overrides() {
             "coupled" | "0" => sched_mode = SSCC_MAJOR_BUDGET_COUPLED,
             "decoupled" | "1" => sched_mode = SSCC_MAJOR_BUDGET_DECOUPLED,
             "fixed" | "2" => sched_mode = SSCC_MAJOR_BUDGET_FIXED,
+            "anti-inversion" | "anti_inversion" | "3" => {
+                sched_mode = SSCC_MAJOR_BUDGET_ANTI_INVERSION
+            }
             other => {
                 eprintln!(
-                    "warning: ignoring unknown TALQOR_SSCC_MAJOR_BUDGET_MODE='{}' (expected coupled|decoupled|fixed)",
+                    "warning: ignoring unknown TALQOR_SSCC_MAJOR_BUDGET_MODE='{}' (expected coupled|decoupled|fixed|anti-inversion)",
                     other
                 );
             }
@@ -564,6 +665,46 @@ pub fn sscc_ext_apply_env_overrides() {
         sched_mode,
         fixed_interval.min(i64::MAX as u64) as i64,
         i64::from(minor_backoff),
+    );
+    let (mut budget_objs, mut budget_bytes, mut cascade_mode) = runtime_get_gc_budget_config();
+    if let Ok(val) = std::env::var("TALQOR_GC_BUDGET_OBJECTS") {
+        match val.trim().parse::<u64>() {
+            Ok(v) => budget_objs = v,
+            Err(_) => {
+                eprintln!(
+                    "warning: ignoring invalid TALQOR_GC_BUDGET_OBJECTS='{}' (expected u64)",
+                    val.trim()
+                );
+            }
+        }
+    }
+    if let Ok(val) = std::env::var("TALQOR_GC_BUDGET_BYTES") {
+        match val.trim().parse::<u64>() {
+            Ok(v) => budget_bytes = v,
+            Err(_) => {
+                eprintln!(
+                    "warning: ignoring invalid TALQOR_GC_BUDGET_BYTES='{}' (expected u64)",
+                    val.trim()
+                );
+            }
+        }
+    }
+    if let Ok(val) = std::env::var("TALQOR_SSCC_CASCADE") {
+        match val.trim().to_ascii_lowercase().as_str() {
+            "dirty-seed" | "dirty_seed" | "0" => cascade_mode = SSCC_CASCADE_DIRTY_SEED,
+            "full-drain" | "full_drain" | "1" => cascade_mode = SSCC_CASCADE_FULL_DRAIN,
+            other => {
+                eprintln!(
+                    "warning: ignoring unknown TALQOR_SSCC_CASCADE='{}' (expected dirty-seed|full-drain)",
+                    other
+                );
+            }
+        }
+    }
+    talqor_rt_configure_gc_budget(
+        budget_objs.min(i64::MAX as u64) as i64,
+        budget_bytes.min(i64::MAX as u64) as i64,
+        cascade_mode,
     );
     gc_round_log_configure_from_env();
 }
@@ -1465,6 +1606,10 @@ pub fn runtime_counters_reset() {
             st.cycle_allocs_since_major = 0;
             st.total_cycle_allocs = 0;
             st.adaptive_minor_threshold = 0;
+            st.major_epoch_live_base = 0;
+            st.adaptive_major_threshold = 0;
+            st.w_only_allocs_since_gc = 0;
+            st.w_only_live_base = 0;
             let nlen = st.s_new.len();
             let olen = st.s_old.len();
             st.s_new_peak = nlen;
@@ -1472,6 +1617,9 @@ pub fn runtime_counters_reset() {
             (nlen, olen)
         })
         .unwrap_or((0, 0));
+    let _ = TOTAL_CYCLE_CAPABLE_ALLOCS.try_with(|c| c.set(0));
+    let _ = BUDGET_CYCLE_ALLOCS_SINCE_GC.try_with(|c| c.set(0));
+    let _ = BUDGET_CYCLE_BYTES_SINCE_GC.try_with(|c| c.set(0));
     let cur_live = LIVE_CYCLE_CAPABLE_OBJECTS.try_with(Cell::get).unwrap_or(0);
     ALLOCATION_COUNT.store(0, Ordering::Relaxed);
     ALLOCATION_BYTES.store(0, Ordering::Relaxed);
@@ -2684,7 +2832,7 @@ pub extern "C" fn talqor_obj_alloc_meta(meta_ptr: i64) -> i64 {
     }
     if (meta.flags & (META_MAY_CYCLE | META_HAS_DYNAMIC_TAGS)) != 0 {
         oracle_note_node_alloc(TAG_OBJECT, raw as usize);
-        inc_live_cycle_capable();
+        inc_live_cycle_capable_bytes(layout.size());
     }
     raw as i64
 }
@@ -2714,7 +2862,7 @@ fn alloc_dynamic_tagged_object(class_id: i64, num_fields: i64, is_structure: boo
         }
     }
     oracle_note_node_alloc(TAG_OBJECT, raw as usize);
-    inc_live_cycle_capable();
+    inc_live_cycle_capable_bytes(layout.size());
     raw as i64
 }
 
@@ -3569,11 +3717,12 @@ fn alloc_talqor_list(
         flags |= LIST_FLAG_CYCLE_TRACKED;
     }
 
-    note_allocation(if use_inline {
+    let alloc_bytes = if use_inline {
         header_bytes
     } else {
         header_bytes + payload_bytes
-    });
+    };
+    note_allocation(alloc_bytes);
 
     let ptr = hdr_raw as *mut TalqorList;
     unsafe {
@@ -3591,7 +3740,7 @@ fn alloc_talqor_list(
     register_live_list(ptr as i64);
     if !is_acyclic {
         oracle_note_node_alloc(TAG_LIST, ptr as usize);
-        inc_live_cycle_capable();
+        inc_live_cycle_capable_bytes(alloc_bytes);
     }
     ptr
 }
@@ -4709,7 +4858,8 @@ impl Drop for TalqorTuple {
 #[no_mangle]
 pub extern "C" fn talqor_tuple_new(size: i64) -> i64 {
     let len = size.max(0) as usize;
-    note_allocation(size_of::<TalqorTuple>() + len * size_of::<i64>() * 2);
+    let alloc_bytes = size_of::<TalqorTuple>() + len * size_of::<i64>() * 2;
+    note_allocation(alloc_bytes);
     let tup = Box::new(TalqorTuple {
         ref_count: 1,
         tags: vec![TAG_NONE; len],
@@ -4719,7 +4869,7 @@ pub extern "C" fn talqor_tuple_new(size: i64) -> i64 {
     });
     let raw = Box::into_raw(tup) as usize;
     oracle_note_node_alloc(TAG_TUPLE, raw);
-    inc_live_cycle_capable();
+    inc_live_cycle_capable_bytes(alloc_bytes);
     raw as i64
 }
 
@@ -4873,7 +5023,7 @@ pub extern "C" fn talqor_dict_new() -> i64 {
     });
     let raw = Box::into_raw(dict) as usize;
     oracle_note_node_alloc(TAG_DICT, raw);
-    inc_live_cycle_capable();
+    inc_live_cycle_capable_bytes(size_of::<TalqorDict>());
     raw as i64
 }
 
@@ -5110,7 +5260,8 @@ impl Drop for TalqorClosure {
 #[no_mangle]
 pub extern "C" fn talqor_closure_new(func_ptr: i64, num_captures: i64) -> i64 {
     let captures = num_captures.max(0) as usize;
-    note_allocation(size_of::<TalqorClosure>() + captures * size_of::<i64>() * 2);
+    let alloc_bytes = size_of::<TalqorClosure>() + captures * size_of::<i64>() * 2;
+    note_allocation(alloc_bytes);
     let c = Box::new(TalqorClosure {
         ref_count: 1,
         func_ptr,
@@ -5121,7 +5272,7 @@ pub extern "C" fn talqor_closure_new(func_ptr: i64, num_captures: i64) -> i64 {
     });
     let raw = Box::into_raw(c) as usize;
     oracle_note_node_alloc(TAG_CLOSURE, raw);
-    inc_live_cycle_capable();
+    inc_live_cycle_capable_bytes(alloc_bytes);
     raw as i64
 }
 
@@ -5273,7 +5424,7 @@ pub extern "C" fn talqor_iter_end() -> i64 {
         });
         let raw = Box::into_raw(iter) as usize;
         oracle_note_node_alloc(TAG_ITERATOR, raw);
-        inc_live_cycle_capable();
+        inc_live_cycle_capable_bytes(size_of::<TalqorIterator>());
         raw as i64
     } else {
         0
@@ -5292,7 +5443,7 @@ pub extern "C" fn talqor_iter_from_list(list_ptr: i64) -> i64 {
     });
     let raw = Box::into_raw(iter) as usize;
     oracle_note_node_alloc(TAG_ITERATOR, raw);
-    inc_live_cycle_capable();
+    inc_live_cycle_capable_bytes(size_of::<TalqorIterator>());
     raw as i64
 }
 
@@ -5329,7 +5480,7 @@ pub extern "C" fn talqor_iter_from_range(start: i64, stop: i64, step: i64) -> i6
     });
     let raw = Box::into_raw(iter) as usize;
     oracle_note_node_alloc(TAG_ITERATOR, raw);
-    inc_live_cycle_capable();
+    inc_live_cycle_capable_bytes(size_of::<TalqorIterator>());
     raw as i64
 }
 
@@ -6727,6 +6878,9 @@ thread_local! {
     static GC_ROUND_LOG_SEQ: Cell<u64> = const { Cell::new(0) };
     static GC_ROUND_LOG_SINK: RefCell<OracleLogSink> = const { RefCell::new(OracleLogSink::Disabled) };
     static LIVE_CYCLE_CAPABLE_OBJECTS: Cell<usize> = const { Cell::new(0) };
+    static TOTAL_CYCLE_CAPABLE_ALLOCS: Cell<u64> = const { Cell::new(0) };
+    static BUDGET_CYCLE_ALLOCS_SINCE_GC: Cell<u64> = const { Cell::new(0) };
+    static BUDGET_CYCLE_BYTES_SINCE_GC: Cell<u64> = const { Cell::new(0) };
     static ADAPTIVE_PURPLE_THRESHOLD: Cell<usize> = const { Cell::new(GC_PURPLE_THRESHOLD) };
     static ARC_RELEASE_DEPTH: Cell<u32> = const { Cell::new(0) };
     // Phase 5A Axiom A1 deferred GC gate: forbids GC entry during any composite heap write
@@ -7323,8 +7477,57 @@ fn inc_live_cycle_capable_no_gc() -> usize {
 }
 
 #[inline(always)]
-fn inc_live_cycle_capable() {
+fn inc_live_cycle_capable_bytes(alloc_bytes: usize) {
     let live = inc_live_cycle_capable_no_gc();
+    let _ = TOTAL_CYCLE_CAPABLE_ALLOCS.try_with(|c| c.set(c.get().saturating_add(1)));
+    let budget_objs = runtime_gc_budget_objects();
+    let budget_bytes = runtime_gc_budget_bytes();
+    if budget_objs > 0 || budget_bytes > 0 {
+        let hit_objs = if budget_objs > 0 {
+            BUDGET_CYCLE_ALLOCS_SINCE_GC
+                .try_with(|c| {
+                    let next = c.get().saturating_add(1);
+                    c.set(next);
+                    next >= budget_objs
+                })
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        let hit_bytes = if budget_bytes > 0 {
+            BUDGET_CYCLE_BYTES_SINCE_GC
+                .try_with(|c| {
+                    let next = c.get().saturating_add(alloc_bytes as u64);
+                    c.set(next);
+                    next >= budget_bytes
+                })
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        if runtime_cycle_collector_mode() == CYCLE_COLLECTOR_SSCC {
+            let _ = SSCC_STATE.try_with(|s| {
+                let mut st = s.borrow_mut();
+                st.total_cycle_allocs = st.total_cycle_allocs.saturating_add(1);
+            });
+        }
+        if (hit_objs || hit_bytes) && !IN_GC.try_with(Cell::get).unwrap_or(true) {
+            let _ = BUDGET_CYCLE_ALLOCS_SINCE_GC.try_with(|c| c.set(0));
+            let _ = BUDGET_CYCLE_BYTES_SINCE_GC.try_with(|c| c.set(0));
+            let has_candidates = if runtime_cycle_collector_mode() == CYCLE_COLLECTOR_SSCC {
+                SSCC_STATE
+                    .try_with(|s| s.borrow().total_len() > 0)
+                    .unwrap_or(false)
+            } else {
+                PURPLE_COUNT.try_with(Cell::get).unwrap_or(0) > 0
+            };
+            if has_candidates {
+                record_pending_gc(PendingGcKind::Major);
+            }
+        }
+        let _ = flush_pending_gc();
+        return;
+    }
     if runtime_cycle_collector_mode() == CYCLE_COLLECTOR_SSCC {
         let sched_mode = runtime_sscc_major_budget_mode();
         let fixed_interval = runtime_sscc_major_fixed_alloc_interval();
@@ -7452,7 +7655,7 @@ unsafe fn record_witness_inner(tag: i64, ptr: i64, site_id: Option<u32>, allow_f
     } else {
         counter_inc(&SSCC_WITNESS_ALREADY_SET);
     }
-    if needs_minor && !IN_GC.try_with(Cell::get).unwrap_or(true) {
+    if !unified_gc_budget_active() && needs_minor && !IN_GC.try_with(Cell::get).unwrap_or(true) {
         record_pending_gc(PendingGcKind::Minor);
     }
     if allow_flush {
@@ -8019,7 +8222,7 @@ fn insert_purple_root_and_maybe_collect(key: (i64, usize)) {
         counter_inc(&PURPLE_ENQUEUED);
         counter_inc(&WITNESS_INSERTIONS);
     }
-    if new_len >= effective_gc_purple_threshold() {
+    if !unified_gc_budget_active() && new_len >= effective_gc_purple_threshold() {
         request_auto_gc(PendingGcKind::Major);
     }
 }
@@ -8730,6 +8933,9 @@ fn run_sscc_collect_with_trigger(is_major: bool, trigger: GcTriggerKind) -> i64 
         );
     }
 
+    let s_old_was_empty = SSCC_STATE
+        .try_with(|s| s.borrow().s_old.is_empty())
+        .unwrap_or(true);
     let use_csr = runtime_gc_adj_csr() || runtime_sscc_compress_fvs();
     let outcome = if use_csr {
         run_sscc_collect_csr_rounds(is_major, profiling, round_log)
@@ -8753,21 +8959,37 @@ fn run_sscc_collect_with_trigger(is_major: bool, trigger: GcTriggerKind) -> i64 
         }
     });
 
-    if !is_major && runtime_sscc_minor_backoff() {
-        let live_after = LIVE_CYCLE_CAPABLE_OBJECTS.try_with(Cell::get).unwrap_or(0);
-        let (next_thr, doubled) = SSCC_STATE
-            .try_with(|s| {
-                s.borrow_mut().update_minor_backoff_after_collect(
-                    live_after,
+    let live_after_collect = LIVE_CYCLE_CAPABLE_OBJECTS.try_with(Cell::get).unwrap_or(0);
+    if is_major {
+        if runtime_sscc_major_budget_mode() == SSCC_MAJOR_BUDGET_ANTI_INVERSION {
+            let _ = SSCC_STATE.try_with(|s| {
+                s.borrow_mut().update_major_backoff_after_collect(
+                    live_after_collect,
                     total_collected.max(0) as usize,
                     outcome.total_visited,
                 )
-            })
-            .unwrap_or((SSCC_MIN_THRESHOLD, false));
-        if doubled {
-            counter_inc(&SSCC_MINOR_BACKOFF_DOUBLINGS);
+            });
         }
-        counter_max(&SSCC_MINOR_THRESHOLD_PEAK, next_thr as u64);
+    } else {
+        let _ = SSCC_STATE.try_with(|s| {
+            s.borrow_mut()
+                .on_minor_collect_completed(live_after_collect, s_old_was_empty);
+        });
+        if runtime_sscc_minor_backoff() {
+            let (next_thr, doubled) = SSCC_STATE
+                .try_with(|s| {
+                    s.borrow_mut().update_minor_backoff_after_collect(
+                        live_after_collect,
+                        total_collected.max(0) as usize,
+                        outcome.total_visited,
+                    )
+                })
+                .unwrap_or((SSCC_MIN_THRESHOLD, false));
+            if doubled {
+                counter_inc(&SSCC_MINOR_BACKOFF_DOUBLINGS);
+            }
+            counter_max(&SSCC_MINOR_THRESHOLD_PEAK, next_thr as u64);
+        }
     }
 
     if total_collected > 0 {
@@ -8882,11 +9104,13 @@ fn run_sscc_collect_csr_rounds(
     let mut round_idx: usize = 0;
     let mut pending_dirty_seeds: Vec<(i64, usize)> = Vec::new();
     let compress_fvs = runtime_sscc_compress_fvs();
+    let cascade_full_drain = runtime_sscc_cascade_full_drain();
 
     loop {
         let effective_compress = SSCC_STATE
             .with(|s| s.borrow().effective_compress_scc(runtime_sscc_compress_scc()));
-        let full_major_drain = is_major && (round_idx == 0 || effective_compress);
+        let full_major_drain =
+            is_major && (round_idx == 0 || effective_compress || cascade_full_drain);
         let drained = SSCC_STATE.with(|s| {
             let mut st = s.borrow_mut();
             if full_major_drain {
@@ -9169,8 +9393,9 @@ fn run_sscc_collect_csr_rounds(
         outcome.reclaimed_bytes = outcome.reclaimed_bytes.saturating_add(freed_bytes);
 
         // Step 3d: Release outgoing references to black / acyclic external allocations, tracking
-        // surviving cycle-capable decrements for O(k) component-scoped Major GC cascades.
-        if is_major && !external_releases.is_empty() {
+        // surviving cycle-capable decrements for O(k) component-scoped Major GC cascades
+        // (disabled under `--sscc-cascade=full-drain` ablation).
+        if is_major && !cascade_full_drain && !external_releases.is_empty() {
             let _track_guard = CascadeTrackGuard;
             DIRTY_CASCADE_SEEDS.with(|s| s.borrow_mut().clear());
             TRACKING_CASCADE_RELEASES.with(|c| c.set(true));
@@ -9225,10 +9450,14 @@ fn run_sscc_collect_csr_rounds(
 
         round_idx += 1;
 
-        // Tier-1 short-circuit: if Step 3d caused zero surviving cycle-capable decrements and
-        // added zero new witnesses to `S_NEW`, no remaining survivor can turn white -> break!
-        let s_new_empty = SSCC_STATE.with(|s| s.borrow().s_new.is_empty());
-        if pending_dirty_seeds.is_empty() && s_new_empty {
+        // Tier-1 short-circuit (dirty-seed default) vs naive full-drain ablation:
+        let keep_cascading = if is_major && cascade_full_drain {
+            SSCC_STATE.with(|s| s.borrow().total_len() > 0)
+        } else {
+            let s_new_empty = SSCC_STATE.with(|s| s.borrow().s_new.is_empty());
+            !(pending_dirty_seeds.is_empty() && s_new_empty)
+        };
+        if !keep_cascading {
             break;
         }
     }
@@ -9851,10 +10080,13 @@ fn run_br_collect_with_trigger(trigger: GcTriggerKind) -> i64 {
     } else {
         None
     };
-    let live_before = if round_log {
-        LIVE_CYCLE_CAPABLE_OBJECTS.try_with(Cell::get).unwrap_or(0)
+    let (alloc_idx_before, live_before) = if round_log {
+        (
+            TOTAL_CYCLE_CAPABLE_ALLOCS.try_with(Cell::get).unwrap_or(0),
+            LIVE_CYCLE_CAPABLE_OBJECTS.try_with(Cell::get).unwrap_or(0),
+        )
     } else {
-        0
+        (0, 0)
     };
     if profiling {
         GC_COLLECTS.fetch_add(1, Ordering::Relaxed);
@@ -9934,7 +10166,7 @@ fn run_br_collect_with_trigger(trigger: GcTriggerKind) -> i64 {
         gc_round_log_emit(
             "br",
             trigger,
-            0,
+            alloc_idx_before,
             live_before,
             initial_count,
             0,
@@ -10374,7 +10606,10 @@ fn run_under_release_depth_guard(f: impl FnOnce()) {
         let _guard = ReleaseDepthGuard;
         f();
     }
-    if depth_on_entry == 0 && !IN_GC.try_with(Cell::get).unwrap_or(true) {
+    if depth_on_entry == 0
+        && !unified_gc_budget_active()
+        && !IN_GC.try_with(Cell::get).unwrap_or(true)
+    {
         if runtime_cycle_collector_mode() == CYCLE_COLLECTOR_SSCC {
             // Axiom A1: `drain_released_worklist` may execute inside mu_4 of a heap store
             // BEFORE mu_5 (`talqor_sscc_record_witness`) restores (I5) DFVS. Strictly forbid
@@ -12532,9 +12767,10 @@ fn talqor_task_object(
 
 #[inline]
 fn finalize_task_alloc(task: TalqorTask) -> i64 {
+    let alloc_bytes = task_allocation_bytes(task.local_i64_len, task.local_f64_len);
     let raw = Box::into_raw(Box::new(task)) as usize;
     oracle_note_node_alloc(TAG_TASK, raw);
-    inc_live_cycle_capable();
+    inc_live_cycle_capable_bytes(alloc_bytes);
     raw as i64
 }
 
@@ -16313,6 +16549,7 @@ mod tests {
             talqor_rt_configure_sscc(0, 0);
             talqor_rt_configure_sscc_ext(0, GC_ADJ_CSR);
             talqor_rt_configure_sscc_schedule(SSCC_MAJOR_BUDGET_COUPLED, 0, 0);
+            talqor_rt_configure_gc_budget(0, 0, SSCC_CASCADE_DIRTY_SEED);
             Self {
                 prev,
                 prev_sscc,
@@ -16334,6 +16571,8 @@ mod tests {
                 self.prev_sscc_sched.1.min(i64::MAX as u64) as i64,
                 i64::from(self.prev_sscc_sched.2),
             );
+            talqor_rt_configure_gc_budget(0, 0, SSCC_CASCADE_DIRTY_SEED);
+            runtime_counters_set_enabled(false);
         }
     }
 
@@ -18984,6 +19223,97 @@ if last != 249999 {
             b_snap.phase1_edges_visited + b_snap.phase2_edges_visited,
             "{b_snap:?}"
         );
+    }
+
+    #[test]
+    fn phase6c_unified_gc_budget_and_csr_full_drain_ablation() {
+        let _lock = runtime_counter_test_lock();
+        let _cfg = TestRuntimeConfigGuard::set(
+            CYCLE_COLLECTOR_BR_ADAPTIVE,
+            ALLOCATOR_SLAB,
+            COMPACT_LIST_ON,
+        );
+        let cyc_meta: [i64; 6] = [9601, 2, META_MAY_CYCLE, 0, TAG_OBJECT, TAG_OBJECT];
+        let cyc_meta_ptr = cyc_meta.as_ptr() as i64;
+
+        // 1. Unified budget triggers mid-run collection symmetrically across BR and SSCC.
+        for &cc_mode in &[CYCLE_COLLECTOR_BR_ADAPTIVE, CYCLE_COLLECTOR_SSCC] {
+            talqor_rt_configure(cc_mode, ALLOCATOR_SLAB, COMPACT_LIST_ON);
+            talqor_rt_configure_sscc(0, 0);
+            talqor_rt_configure_sscc_ext(0, GC_ADJ_CSR);
+            talqor_rt_configure_sscc_schedule(SSCC_MAJOR_BUDGET_COUPLED, 0, 0);
+            talqor_rt_configure_gc_budget(20, 0, SSCC_CASCADE_DIRTY_SEED);
+            runtime_counters_reset();
+            runtime_counters_set_enabled(true);
+
+            // Allocate 30 dead 2-node cycles (60 cycle-capable objects) -> 3 unified budget triggers.
+            for _ in 0..30 {
+                let a = talqor_obj_alloc_meta(cyc_meta_ptr);
+                let b = talqor_obj_alloc_meta(cyc_meta_ptr);
+                talqor_intrinsic_obj_store_ptr(a, 24, TAG_OBJECT, b, 1, 1);
+                talqor_intrinsic_obj_store_ptr(b, 24, TAG_OBJECT, a, 1, 1);
+                if cc_mode == CYCLE_COLLECTOR_SSCC {
+                    talqor_sscc_record_witness(TAG_OBJECT, a);
+                    talqor_sscc_record_witness(TAG_OBJECT, b);
+                }
+                talqor_arc_release(TAG_OBJECT, a);
+                talqor_arc_release(TAG_OBJECT, b);
+            }
+            let mid_snap = runtime_counters_snapshot();
+            assert!(
+                mid_snap.gc_midrun_collects >= 2,
+                "mode={cc_mode} expected >=2 unified midrun collects, got {mid_snap:?}"
+            );
+            assert!(
+                mid_snap.gc_midrun_cycles_reclaimed >= 38,
+                "mode={cc_mode} expected midrun reclamation under unified budget, got {mid_snap:?}"
+            );
+            let _ = talqor_gc_collect_exit_cleanup();
+            let final_snap = runtime_counters_snapshot();
+            runtime_counters_set_enabled(false);
+            assert_eq!(
+                final_snap.gc_cycles_reclaimed, 60,
+                "mode={cc_mode} must reclaim all 60 cyclic nodes"
+            );
+        }
+
+        // 2. CSR full-drain vs dirty-seed cascade produces exact same reclamation on 3-stage cascade.
+        for &cascade in &[SSCC_CASCADE_DIRTY_SEED, SSCC_CASCADE_FULL_DRAIN] {
+            talqor_rt_configure(CYCLE_COLLECTOR_SSCC, ALLOCATOR_SLAB, COMPACT_LIST_ON);
+            talqor_rt_configure_sscc(0, 0);
+            talqor_rt_configure_sscc_ext(0, GC_ADJ_CSR);
+            talqor_rt_configure_sscc_schedule(SSCC_MAJOR_BUDGET_COUPLED, 0, 0);
+            talqor_rt_configure_gc_budget(0, 0, cascade);
+            runtime_counters_reset();
+
+            // Two-stage cascade: dead self-cycle c1 -> c2 (self-cycle), plus live anchored c_live.
+            let c_live = talqor_obj_alloc_meta(cyc_meta_ptr);
+            talqor_intrinsic_obj_store_ptr(c_live, 24, TAG_OBJECT, c_live, 1, 1);
+            talqor_sscc_record_witness(TAG_OBJECT, c_live);
+
+            let c2 = talqor_obj_alloc_meta(cyc_meta_ptr);
+            talqor_intrinsic_obj_store_ptr(c2, 24, TAG_OBJECT, c2, 1, 1);
+            talqor_sscc_record_witness(TAG_OBJECT, c2);
+
+            let c1 = talqor_obj_alloc_meta(cyc_meta_ptr);
+            talqor_intrinsic_obj_store_ptr(c1, 24, TAG_OBJECT, c1, 1, 1);
+            talqor_intrinsic_obj_store_ptr(c1, 32, TAG_OBJECT, c2, 1, 1);
+            talqor_sscc_record_witness(TAG_OBJECT, c1);
+
+            talqor_arc_release(TAG_OBJECT, c1);
+            talqor_arc_release(TAG_OBJECT, c2);
+            assert_eq!(
+                talqor_gc_collect(),
+                2,
+                "cascade={cascade} must reclaim both c1 and c2 in one major GC"
+            );
+            talqor_arc_release(TAG_OBJECT, c_live);
+            assert_eq!(talqor_gc_collect_exit_cleanup(), 1);
+        }
+
+        // Reset defaults cleanly for subsequent tests.
+        talqor_rt_configure_gc_budget(0, 0, SSCC_CASCADE_DIRTY_SEED);
+        talqor_rt_configure(CYCLE_COLLECTOR_BR_FIXED, ALLOCATOR_SLAB, COMPACT_LIST_ON);
     }
 
     #[cfg(feature = "python")]

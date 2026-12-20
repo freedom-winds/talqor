@@ -1709,6 +1709,7 @@ def _simulated_sscc_collect_snapshots(
     for idx, step in enumerate(trace.ops, start=1):
         # Track edge changes to update simulated witnesses accurately.
         prev_edges: Dict[Tuple[int, str], Optional[int]] = {}
+        sever_old_edges: List[Tuple[int, Optional[int]]] = []
         if step.op in ("store_copy", "clear_edge"):
             u = shadow.root_slots[int(step.args["u"]) % shadow.num_slots]
             if u is not None:
@@ -1719,6 +1720,19 @@ def _simulated_sscc_collect_snapshots(
             if u is not None:
                 f = str(step.args["field"])
                 prev_edges[(u, f)] = shadow.objs[u].strong_fields.get(f)
+        elif step.op == "sever_figure8":
+            sl = int(step.args["slot_l"]) % shadow.num_slots
+            sr = int(step.args["slot_r"]) % shadow.num_slots
+            if sl == sr:
+                sr = (sl + 1) % shadow.num_slots
+            lr = shadow.root_slots[sl]
+            if lr is not None:
+                fb = shadow.objs[lr].strong_fields.get("a")
+                if fb is not None:
+                    fd = shadow.objs[fb].strong_fields.get("b")
+                    if fd is not None:
+                        sever_old_edges.append((fd, shadow.objs[fd].strong_fields.get("b")))
+                    sever_old_edges.append((fb, shadow.objs[fb].strong_fields.get("b")))
 
         prev_alive = shadow.alive_ids()
         ev = shadow.apply_op(step)
@@ -1740,9 +1754,16 @@ def _simulated_sscc_collect_snapshots(
                     if v is not None:
                         insert_new(v)
             elif step.op == "sever_figure8":
-                for oid in shadow.alive_ids(cycle_capable_only=True):
-                    if mode == "base_sscc":
+                if mode == "base_sscc":
+                    for oid in shadow.alive_ids(cycle_capable_only=True):
                         insert_new(oid)
+                else:
+                    # Mirror `talqor_sscc_release_and_guard_compressed` on severed bridge edges.
+                    for u_sev, old_v_sev in sever_old_edges:
+                        if u_sev in compressed and old_v_sev is not None:
+                            obj_old = shadow.objs.get(old_v_sev)
+                            if obj_old is not None and obj_old.alive:
+                                insert_new(old_v_sev)
             elif step.op in ("append_kid",):
                 v = shadow.root_slots[int(step.args["v"]) % shadow.num_slots]
                 if v is not None:

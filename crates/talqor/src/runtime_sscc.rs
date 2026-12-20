@@ -76,12 +76,16 @@ pub const GC_FLAG_IN_COMPRESSED_SCC: u8 = 1 << 2;
 pub const GC_BUF_SLOT_OLD_BIT: u32 = 1 << 31;
 pub const GC_BUF_SLOT_INDEX_MASK: u32 = !GC_BUF_SLOT_OLD_BIT;
 
-/// Phase 5B Deliverable 2 scheduling budget modes (default = `COUPLED`, preserving Theorem 3B).
+/// Phase 5B/6C scheduling budget modes (default = `COUPLED`, preserving Theorem 3B).
 pub const SSCC_MAJOR_BUDGET_COUPLED: i64 = 0;
 pub const SSCC_MAJOR_BUDGET_DECOUPLED: i64 = 1;
 pub const SSCC_MAJOR_BUDGET_FIXED: i64 = 2;
+/// Phase 6C Direction 2: anti-inversion decoupled major threshold (`T_major_AI`) + `W`-nonempty backstop.
+pub const SSCC_MAJOR_BUDGET_ANTI_INVERSION: i64 = 3;
 /// Exponential minor-backoff upper cap (exact symmetric mirror of `GC_ADAPTIVE_MAX_THRESHOLD`).
 pub const SSCC_MINOR_BACKOFF_MAX: usize = 1 << 20;
+/// Exponential major-backoff upper cap for anti-inversion mode (preserves Theorem 3B-AI liveness).
+pub const SSCC_MAJOR_BACKOFF_MAX: usize = 1 << 20;
 
 #[inline(always)]
 pub const fn sscc_minor_threshold(live_cycle_capable: usize) -> usize {
@@ -122,6 +126,46 @@ pub const fn sscc_major_threshold_decoupled(live_cycle_capable: usize) -> usize 
         half_live
     } else {
         SSCC_MIN_THRESHOLD
+    }
+}
+
+/// Phase 6C Direction 2 anti-inversion Major GC threshold (Theorem 3B-AI):
+/// `T_major_AI(L_base, L, b_maj) = max(4096, min(b_maj, 1<<20), L_base, floor(2*L/3))`.
+/// Strictly independent of compressed witness cardinality `|S_old|`.
+#[inline(always)]
+pub const fn sscc_major_threshold_anti_inversion(
+    epoch_live_base: usize,
+    live_cycle_capable: usize,
+    adaptive_major_threshold: usize,
+) -> usize {
+    let mut m = SSCC_MIN_THRESHOLD;
+    let clamped_backoff = if adaptive_major_threshold > SSCC_MAJOR_BACKOFF_MAX {
+        SSCC_MAJOR_BACKOFF_MAX
+    } else {
+        adaptive_major_threshold
+    };
+    if clamped_backoff > m {
+        m = clamped_backoff;
+    }
+    if epoch_live_base > m {
+        m = epoch_live_base;
+    }
+    let two_thirds_live = ((live_cycle_capable as u128).saturating_mul(2) / 3) as usize;
+    if two_thirds_live > m {
+        m = two_thirds_live;
+    }
+    m
+}
+
+/// Theorem 3B-AI `W`-nonempty liveness backstop when `S_old = ∅` and `S_new ≠ ∅`:
+/// guarantees automatic collection within `max(B_max, L_w_base)` cycle-capable allocations
+/// even when adaptive minor backoff keeps `|S_new| < T_minor`.
+#[inline(always)]
+pub const fn sscc_w_liveness_backstop(w_only_live_base: usize) -> usize {
+    if w_only_live_base > SSCC_MINOR_BACKOFF_MAX {
+        w_only_live_base
+    } else {
+        SSCC_MINOR_BACKOFF_MAX
     }
 }
 
@@ -295,6 +339,14 @@ pub struct GenerationalWitnessState<S: GcSlotStore = MapSlotStore> {
     pub s_old_peak: usize,
     /// Opt-in `--sscc-minor-backoff` adaptive threshold (`0` means initial `SSCC_MIN_THRESHOLD`).
     pub adaptive_minor_threshold: usize,
+    /// Phase 6C anti-inversion Major epoch live-cycle-capable snapshot `L_base`.
+    pub major_epoch_live_base: usize,
+    /// Phase 6C anti-inversion adaptive Major backoff floor `b_maj` (clamped to `SSCC_MAJOR_BACKOFF_MAX`).
+    pub adaptive_major_threshold: usize,
+    /// Phase 6C Theorem 3B-AI `W`-nonempty backstop allocation counter while `S_old = ∅, S_new ≠ ∅`.
+    pub w_only_allocs_since_gc: usize,
+    /// Phase 6C Theorem 3B-AI live snapshot frozen when `W` transitions empty -> non-empty with `S_old = ∅`.
+    pub w_only_live_base: usize,
     /// Active nesting depth of embedded-`InlineStruct` mutating method calls (`#120` item 4).
     /// While `> 0`, `--sscc-compress-scc` compression is suppressed during GC so pre-witnessed
     /// children cannot be `compressed_discard`ed and uncompressed roots cannot be newly compressed.
@@ -349,11 +401,20 @@ impl<S: GcSlotStore> GenerationalWitnessState<S> {
     pub fn remove_any(&mut self, key: (i64, usize)) -> bool {
         let (_, removed_new) = self.s_new.remove(key);
         if removed_new {
+            if self.total_len() == 0 {
+                self.w_only_allocs_since_gc = 0;
+                self.w_only_live_base = 0;
+            }
             return true;
         }
         let (old_len, removed_old) = self.s_old.remove(key);
         if removed_old && old_len == 0 {
             self.cycle_allocs_since_major = 0;
+            self.major_epoch_live_base = 0;
+        }
+        if removed_old && self.total_len() == 0 {
+            self.w_only_allocs_since_gc = 0;
+            self.w_only_live_base = 0;
         }
         removed_old
     }
@@ -361,12 +422,17 @@ impl<S: GcSlotStore> GenerationalWitnessState<S> {
     /// Drain `S_NEW` only for a minor collection (`S_OLD` stays intact with `IN_WITNESS = 1`).
     #[inline]
     pub fn drain_minor(&mut self) -> Vec<(i64, usize)> {
+        self.w_only_allocs_since_gc = 0;
+        self.w_only_live_base = 0;
         self.s_new.drain_all()
     }
 
     /// Drain both `S_NEW` and `S_OLD` for a major collection and reset `cycle_allocs_since_major`.
     pub fn drain_major(&mut self) -> Vec<(i64, usize)> {
         self.cycle_allocs_since_major = 0;
+        self.major_epoch_live_base = 0;
+        self.w_only_allocs_since_gc = 0;
+        self.w_only_live_base = 0;
         let mut combined = self.s_new.drain_all();
         let old = self.s_old.drain_all();
         if combined.is_empty() {
@@ -416,6 +482,33 @@ impl<S: GcSlotStore> GenerationalWitnessState<S> {
                 }
                 self.cycle_allocs_since_major = self.cycle_allocs_since_major.saturating_add(1);
                 self.cycle_allocs_since_major >= sscc_major_threshold_decoupled(live_cycle_capable)
+            }
+            SSCC_MAJOR_BUDGET_ANTI_INVERSION => {
+                if !self.s_old.is_empty() {
+                    self.w_only_allocs_since_gc = 0;
+                    self.w_only_live_base = 0;
+                    if self.major_epoch_live_base == 0 {
+                        self.major_epoch_live_base = live_cycle_capable;
+                    }
+                    self.cycle_allocs_since_major =
+                        self.cycle_allocs_since_major.saturating_add(1);
+                    self.cycle_allocs_since_major
+                        >= sscc_major_threshold_anti_inversion(
+                            self.major_epoch_live_base,
+                            live_cycle_capable,
+                            self.adaptive_major_threshold,
+                        )
+                } else if !self.s_new.is_empty() {
+                    if self.w_only_live_base == 0 {
+                        self.w_only_live_base = live_cycle_capable;
+                    }
+                    self.w_only_allocs_since_gc = self.w_only_allocs_since_gc.saturating_add(1);
+                    self.w_only_allocs_since_gc >= sscc_w_liveness_backstop(self.w_only_live_base)
+                } else {
+                    self.w_only_allocs_since_gc = 0;
+                    self.w_only_live_base = 0;
+                    false
+                }
             }
             _ => {
                 if self.s_old.is_empty() {
@@ -511,8 +604,86 @@ impl<S: GcSlotStore> GenerationalWitnessState<S> {
                     && self.cycle_allocs_since_major
                         >= sscc_major_threshold_decoupled(live_cycle_capable)
             }
+            SSCC_MAJOR_BUDGET_ANTI_INVERSION => {
+                if !self.s_old.is_empty() {
+                    let base = if self.major_epoch_live_base == 0 {
+                        live_cycle_capable
+                    } else {
+                        self.major_epoch_live_base
+                    };
+                    self.cycle_allocs_since_major
+                        >= sscc_major_threshold_anti_inversion(
+                            base,
+                            live_cycle_capable,
+                            self.adaptive_major_threshold,
+                        )
+                } else if !self.s_new.is_empty() {
+                    let base = if self.w_only_live_base == 0 {
+                        live_cycle_capable
+                    } else {
+                        self.w_only_live_base
+                    };
+                    self.w_only_allocs_since_gc >= sscc_w_liveness_backstop(base)
+                } else {
+                    false
+                }
+            }
             _ => self.needs_major(live_cycle_capable),
         }
+    }
+
+    /// Latch epoch live snapshot after a Minor GC completes (used by anti-inversion mode).
+    #[inline]
+    pub fn on_minor_collect_completed(&mut self, live_after: usize, s_old_was_empty: bool) {
+        if s_old_was_empty && !self.s_old.is_empty() {
+            self.major_epoch_live_base = live_after;
+        } else if self.s_old.is_empty() {
+            self.major_epoch_live_base = 0;
+        }
+        self.w_only_allocs_since_gc = 0;
+        self.w_only_live_base = if self.s_old.is_empty() && !self.s_new.is_empty() {
+            live_after
+        } else {
+            0
+        };
+    }
+
+    /// Update anti-inversion Major epoch live snapshot and bounded adaptive Major backoff floor.
+    /// Returns `(next_major_backoff, doubled)`.
+    #[inline]
+    pub fn update_major_backoff_after_collect(
+        &mut self,
+        live_after: usize,
+        reclaimed: usize,
+        total_visited: usize,
+    ) -> (usize, bool) {
+        self.major_epoch_live_base = if self.s_old.is_empty() {
+            0
+        } else {
+            live_after
+        };
+        self.w_only_allocs_since_gc = 0;
+        self.w_only_live_base = if self.s_old.is_empty() && !self.s_new.is_empty() {
+            live_after
+        } else {
+            0
+        };
+        let cur = self.adaptive_major_threshold.max(SSCC_MIN_THRESHOLD);
+        let (next, doubled) = if reclaimed == 0 {
+            let n = cur.saturating_mul(2).min(SSCC_MAJOR_BACKOFF_MAX);
+            (n, n > cur)
+        } else if reclaimed.saturating_mul(4) >= total_visited {
+            let n = (cur / 2)
+                .max(live_after / 2)
+                .max(SSCC_MIN_THRESHOLD)
+                .min(SSCC_MAJOR_BACKOFF_MAX);
+            (n, false)
+        } else {
+            let n = cur.min(SSCC_MAJOR_BACKOFF_MAX);
+            (n, false)
+        };
+        self.adaptive_major_threshold = next;
+        (next, doubled)
     }
 
     #[inline]
@@ -539,6 +710,10 @@ impl<S: GcSlotStore> GenerationalWitnessState<S> {
         self.s_new_peak = 0;
         self.s_old_peak = 0;
         self.adaptive_minor_threshold = 0;
+        self.major_epoch_live_base = 0;
+        self.adaptive_major_threshold = 0;
+        self.w_only_allocs_since_gc = 0;
+        self.w_only_live_base = 0;
         self.compress_suppress_depth = 0;
     }
 }
@@ -2146,5 +2321,70 @@ mod tests {
         assert_eq!((t2, d2), (16384, true));
         let (t3, d3) = st_bo.update_minor_backoff_after_collect(100, 5000, 16384);
         assert_eq!((t3, d3), (8192, false));
+    }
+
+    #[test]
+    fn phase6c_anti_inversion_eliminates_fvs_trigger_inversion_and_preserves_w_backstop() {
+        // 1. Cardinality invariance: Base SSCC (|S_old|=20_000) and DFS-FVS (|S_old|=500)
+        //    under identical live heap L=20_000 fire Major GC at the EXACT same alloc index.
+        let mut st_base: GenerationalWitnessState = GenerationalWitnessState::new();
+        let mut st_fvs: GenerationalWitnessState = GenerationalWitnessState::new();
+        for i in 1..=20_000usize {
+            st_base.promote_to_old((5, i * 8));
+        }
+        for i in 1..=500usize {
+            st_fvs.promote_to_old((5, i * 8));
+        }
+        st_base.on_minor_collect_completed(20_000, true);
+        st_fvs.on_minor_collect_completed(20_000, true);
+
+        let mut hit_base = None;
+        let mut hit_fvs = None;
+        for step in 1..=30_000usize {
+            if hit_base.is_none()
+                && st_base.note_cycle_alloc_needs_major_with_policy(
+                    20_000,
+                    SSCC_MAJOR_BUDGET_ANTI_INVERSION,
+                    0,
+                )
+            {
+                hit_base = Some(step);
+            }
+            if hit_fvs.is_none()
+                && st_fvs.note_cycle_alloc_needs_major_with_policy(
+                    20_000,
+                    SSCC_MAJOR_BUDGET_ANTI_INVERSION,
+                    0,
+                )
+            {
+                hit_fvs = Some(step);
+            }
+        }
+        // T_major_AI(L_base=20_000, L=20_000, b_maj=0) = max(4096, 0, 20_000, 13_333) = 20_000.
+        assert_eq!(hit_base, Some(20_000));
+        assert_eq!(hit_fvs, Some(20_000));
+
+        // 2. Adaptive Major backoff doubles on empty Major GC (capped at SSCC_MAJOR_BACKOFF_MAX)
+        //    and halves when yield >= 25%.
+        let (b1, d1) = st_fvs.update_major_backoff_after_collect(20_000, 0, 10_000);
+        assert_eq!((b1, d1), (8192, true));
+        let (b2, d2) = st_fvs.update_major_backoff_after_collect(20_000, 5000, 10_000);
+        assert_eq!((b2, d2), (10_000, false)); // floor = max(cur/2, live_after/2, 4096) = 10_000
+
+        // 3. Theorem 3B-AI W-nonempty backstop fires when S_old is empty and S_new is non-empty.
+        let mut st_w: GenerationalWitnessState = GenerationalWitnessState::new();
+        st_w.insert_new((5, 0x1000));
+        let mut fired_at = None;
+        for step in 1..=(SSCC_MINOR_BACKOFF_MAX + 5) {
+            if st_w.note_cycle_alloc_needs_major_with_policy(
+                1000,
+                SSCC_MAJOR_BUDGET_ANTI_INVERSION,
+                0,
+            ) {
+                fired_at = Some(step);
+                break;
+            }
+        }
+        assert_eq!(fired_at, Some(SSCC_MINOR_BACKOFF_MAX));
     }
 }

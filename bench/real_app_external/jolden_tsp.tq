@@ -1,0 +1,683 @@
+// External Benchmark (Group B.1): Olden / JOlden `TSP` Divide-and-Conquer Tour Solver
+//
+// External provenance:
+//   - Martin C. Carlisle and Anne Rogers, "Software Caching and Computation Migration
+//     in Olden," Proc. 5th ACM SIGPLAN PPoPP '95, pp. 29-38, 1995.
+//     DOI: 10.1145/209936.209941.
+//   - Anne Rogers, Martin C. Carlisle, John Reppy, and Laurie Hendren,
+//     "Supporting Dynamic Data Structures on Distributed-Memory Machines,"
+//     ACM TOPLAS 17(2):233-263, March 1995.
+//   - Brendon Cahoon and Kathryn S. McKinley, "Data Flow Analysis for Software
+//     Prefetching Linked Data Structures in Java," Proc. PACT '01, pp. 280-291, 2001.
+//     DOI: 10.1109/PACT.2001.953309. (JOlden `TSP` port.)
+//
+// Object-graph structure (acyclic tree build -> cyclic ring mutation + garbage):
+//   - Phase 1 builds a balanced spatial binary tree (`City.left`, `City.right`)
+//     over integer coordinates in [0, 16383] x [0, 16383].
+//   - Divide-and-conquer `tsp()` clears tree links and merges subtrees into strong
+//     doubly-linked circular tour rings (`City.prev`, `City.next`).
+//   - Dynamic epochs perform bounded-window 2-opt segment reversals in place and
+//     splice out expiring sub-tours as detached cyclic rings (leaving internal
+//     `prev`/`next` cycles intact as authentic unreachable cyclic garbage),
+//     replacing each with a freshly built spatial subtree merged via `tsp()`.
+//
+// Exact 64-bit integer arithmetic:
+//   - Scaled floor Euclidean distance: `isqrt64((dx*dx + dy*dy) * 256)`.
+//   - Max `(dx*dx + dy*dy) * 256 <= 2 * 16383^2 * 256 ~ 1.37e11 << 2^63 - 1`.
+//   - Park-Miller Lehmer PRNG (Schrage's method) for bit-for-bit C++17 parity.
+//
+// CLI arguments:
+//   arg 1: samples        (default 3)
+//   arg 2: warmup         (default 1)
+//   arg 3: num_cities     (default 2047; balanced binary tree nodes)
+//   arg 4: epochs         (default 6; 2-opt + sub-tour rebuild epochs)
+//   arg 5: two_opt_passes (default 2; bounded-window 2-opt passes per epoch)
+//   arg 6: seed           (default 19950701)
+
+from sys import arg_count, arg_at
+from time import now_ns
+
+const MASK30 = 1073741823
+const COORD_MAX = 16383
+const DIST_SCALE = 256
+const CONQUER_SIZE = 24
+const TWO_OPT_WIN = 20
+
+const PM_IA = 16807
+const PM_IM = 2147483647
+const PM_IQ = 127773
+const PM_IR = 2836
+
+fn bit_xor(a: int, b: int) -> int {
+    return (a | b) - (a & b)
+}
+
+fn mix_hash(acc: int, val: int) -> int {
+    let v = val & MASK30
+    let h = (bit_xor(acc, v) * 265443576) & MASK30
+    h = (bit_xor(h, h >> 11) + v + 1315423911) & MASK30
+    return h
+}
+
+fn clamp_int(v: int, lo: int, hi: int) -> int {
+    if v < lo {
+        return lo
+    }
+    if v > hi {
+        return hi
+    }
+    return v
+}
+
+fn min_int(a: int, b: int) -> int {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+fn isqrt64(n: int) -> int {
+    if n <= 0 {
+        return 0
+    }
+    if n < 4 {
+        return 1
+    }
+    let x = n
+    let y = (x + 1) / 2
+    while y < x {
+        x = y
+        y = (x + n / x) / 2
+    }
+    return x
+}
+
+class LehmerRng {
+    seed: int
+
+    fn _init(seed: int) {
+        let s = seed % PM_IM
+        if s <= 0 {
+            s = 123456789
+        }
+        self.seed = s
+    }
+
+    fn next_int() -> int {
+        let k = self.seed / PM_IQ
+        let s = PM_IA * (self.seed - k * PM_IQ) - PM_IR * k
+        if s < 0 {
+            s = s + PM_IM
+        }
+        self.seed = s
+        return s
+    }
+
+    fn next_mod(m: int) -> int {
+        if m <= 1 {
+            return 0
+        }
+        return self.next_int() % m
+    }
+}
+
+class City {
+    id: int
+    x: int
+    y: int
+    sz: int
+    left: City? = none
+    right: City? = none
+    next: City? = none
+    prev: City? = none
+
+    fn _init(id: int, x: int, y: int, sz: int) {
+        self.id = id
+        self.x = x
+        self.y = y
+        self.sz = sz
+        self.left = none
+        self.right = none
+        self.next = none
+        self.prev = none
+    }
+}
+
+class TspStats {
+    next_city_id: int
+    cities_built: int
+    cities_evicted: int
+    conquer_calls: int
+    merge_calls: int
+    two_opt_swaps: int
+    subtour_rebuilds: int
+    tour_len_final: int
+
+    fn _init() {
+        self.next_city_id = 1
+        self.cities_built = 0
+        self.cities_evicted = 0
+        self.conquer_calls = 0
+        self.merge_calls = 0
+        self.two_opt_swaps = 0
+        self.subtour_rebuilds = 0
+        self.tour_len_final = 0
+    }
+}
+
+fn req_city(c: City?) -> City {
+    if c != none {
+        return c
+    }
+    giveup "Unexpected null City pointer"
+}
+
+fn dist_fp(a: City, b: City) -> int {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    return isqrt64((dx * dx + dy * dy) * DIST_SCALE)
+}
+
+fn median_coord(lo: int, hi: int, rng: LehmerRng) -> int {
+    if hi <= lo {
+        return lo
+    }
+    let span = hi - lo
+    let quarter = span / 4
+    let mid = lo + span / 2
+    let jitter = rng.next_mod(2 * quarter + 1) - quarter
+    return clamp_int(mid + jitter, lo, hi)
+}
+
+fn build_tree(
+    n: int,
+    dir: int,
+    min_x: int,
+    max_x: int,
+    min_y: int,
+    max_y: int,
+    rng: LehmerRng,
+    stats: TspStats,
+) -> City? {
+    if n <= 0 {
+        return none
+    }
+    let left_n = (n - 1) / 2
+    let right_n = (n - 1) - left_n
+    let cx = 0
+    let cy = 0
+    let left_c: City? = none
+    let right_c: City? = none
+    if dir == 0 {
+        let med = median_coord(min_x, max_x, rng)
+        cx = med
+        cy = min_y + rng.next_mod(max_y - min_y + 1)
+        left_c = build_tree(left_n, 1, min_x, med, min_y, max_y, rng, stats)
+        right_c = build_tree(right_n, 1, med, max_x, min_y, max_y, rng, stats)
+    } else {
+        let med = median_coord(min_y, max_y, rng)
+        cx = min_x + rng.next_mod(max_x - min_x + 1)
+        cy = med
+        left_c = build_tree(left_n, 0, min_x, max_x, min_y, med, rng, stats)
+        right_c = build_tree(right_n, 0, min_x, max_x, med, max_y, rng, stats)
+    }
+    let cid = stats.next_city_id
+    stats.next_city_id += 1
+    stats.cities_built += 1
+    let node = City(cid, cx, cy, n)
+    node.left = left_c
+    node.right = right_c
+    return node
+}
+
+fn collect_and_detach_subtree(root: City, out_nodes: list[City]) {
+    append(out_nodes, root)
+    let qi = 0
+    while qi < len(out_nodes) {
+        let cur = out_nodes[qi]
+        qi += 1
+        let lc = cur.left
+        let rc = cur.right
+        cur.left = none
+        cur.right = none
+        if lc != none {
+            append(out_nodes, req_city(lc))
+        }
+        if rc != none {
+            append(out_nodes, req_city(rc))
+        }
+    }
+}
+
+fn conquer_subtree(root: City, stats: TspStats) -> City {
+    stats.conquer_calls += 1
+    let nodes: list[City] = []
+    collect_and_detach_subtree(root, nodes)
+
+    let head = nodes[0]
+    head.next = head
+    head.prev = head
+
+    let n = len(nodes)
+    for i in 1..n {
+        let c = nodes[i]
+        let best_p = head
+        let best_inc = dist_fp(head, c) + dist_fp(c, req_city(head.next)) - dist_fp(head, req_city(head.next))
+        let cur = req_city(head.next)
+        while cur != head {
+            let nxt = req_city(cur.next)
+            let inc = dist_fp(cur, c) + dist_fp(c, nxt) - dist_fp(cur, nxt)
+            if inc < best_inc || (inc == best_inc && cur.id < best_p.id) {
+                best_inc = inc
+                best_p = cur
+            }
+            cur = nxt
+        }
+        let after = req_city(best_p.next)
+        c.prev = best_p
+        c.next = after
+        best_p.next = c
+        after.prev = c
+    }
+    return head
+}
+
+fn closest_in_ring(ring: City, target: City) -> City {
+    let best = ring
+    let best_d = dist_fp(ring, target)
+    let cur = req_city(ring.next)
+    while cur != ring {
+        let d = dist_fp(cur, target)
+        if d < best_d || (d == best_d && cur.id < best.id) {
+            best_d = d
+            best = cur
+        }
+        cur = req_city(cur.next)
+    }
+    return best
+}
+
+fn reverse_ring(head: City) {
+    let cur = head
+    while true {
+        let old_next = req_city(cur.next)
+        let old_prev = req_city(cur.prev)
+        cur.next = old_prev
+        cur.prev = old_next
+        cur = old_next
+        if cur == head {
+            break
+        }
+    }
+}
+
+fn merge_rings(pivot: City, ring_a: City, ring_b: City, stats: TspStats) -> City {
+    stats.merge_calls += 1
+    pivot.left = none
+    pivot.right = none
+
+    let p = closest_in_ring(ring_a, pivot)
+    let q = closest_in_ring(ring_b, pivot)
+
+    let pa = req_city(p.prev)
+    let pn = req_city(p.next)
+    let qa = req_city(q.prev)
+    let qn = req_city(q.next)
+
+    let d_p_pn = dist_fp(p, pn)
+    let d_pa_p = dist_fp(pa, p)
+    let d_q_qn = dist_fp(q, qn)
+    let d_qa_q = dist_fp(qa, q)
+    let d_p_piv = dist_fp(p, pivot)
+    let d_pa_piv = dist_fp(pa, pivot)
+    let d_q_piv = dist_fp(q, pivot)
+    let d_qa_piv = dist_fp(qa, pivot)
+    let d_qn_piv = dist_fp(qn, pivot)
+
+    // 4 classic Olden reconnection orientations inserting `pivot` between rings a and b.
+    let c0 = d_p_piv + d_qn_piv + dist_fp(q, pn) - d_p_pn - d_q_qn
+    let c1 = d_pa_piv + d_q_piv + dist_fp(qa, p) - d_pa_p - d_qa_q
+    let c2 = d_p_piv + d_q_piv + dist_fp(qn, pn) - d_p_pn - d_q_qn
+    let c3 = d_pa_piv + d_qa_piv + dist_fp(q, p) - d_pa_p - d_qa_q
+
+    let best_mode = 0
+    let best_cost = c0
+    if c1 < best_cost {
+        best_cost = c1
+        best_mode = 1
+    }
+    if c2 < best_cost {
+        best_cost = c2
+        best_mode = 2
+    }
+    if c3 < best_cost {
+        best_cost = c3
+        best_mode = 3
+    }
+
+    let a_end = p
+    let a_start = pn
+    let b_start = qn
+    let b_end = q
+
+    if best_mode == 1 {
+        a_end = pa
+        a_start = p
+        b_start = q
+        b_end = qa
+    } elif best_mode == 2 {
+        reverse_ring(ring_b)
+        a_end = p
+        a_start = pn
+        b_start = q
+        b_end = qn
+    } elif best_mode == 3 {
+        reverse_ring(ring_b)
+        a_end = pa
+        a_start = p
+        b_start = qa
+        b_end = q
+    }
+
+    a_end.next = pivot
+    pivot.prev = a_end
+    pivot.next = b_start
+    b_start.prev = pivot
+    b_end.next = a_start
+    a_start.prev = b_end
+    return pivot
+}
+
+fn solve_tsp(node: City, stats: TspStats) -> City {
+    if node.sz <= CONQUER_SIZE || node.left == none || node.right == none {
+        return conquer_subtree(node, stats)
+    }
+    let lc = req_city(node.left)
+    let rc = req_city(node.right)
+    node.left = none
+    node.right = none
+    let ring_a = solve_tsp(lc, stats)
+    let ring_b = solve_tsp(rc, stats)
+    return merge_rings(node, ring_a, ring_b, stats)
+}
+
+fn reverse_subchain(b: City, c: City) {
+    let cur = b
+    while true {
+        let old_next = req_city(cur.next)
+        let old_prev = req_city(cur.prev)
+        cur.next = old_prev
+        cur.prev = old_next
+        if cur == c {
+            break
+        }
+        cur = old_next
+    }
+}
+
+fn two_opt_pass(head: City, n_cities: int, win: int, stats: TspStats) {
+    if n_cities < 6 {
+        return
+    }
+    let eff_win = min_int(win, n_cities - 4)
+    let a = head
+    for _step in 0..n_cities {
+        let b = req_city(a.next)
+        let dab = dist_fp(a, b)
+        let best_c = b
+        let best_gain = 0
+        let c = req_city(b.next)
+        for _k in 1..(eff_win + 1) {
+            let d = req_city(c.next)
+            if d == a {
+                break
+            }
+            let gain = (dab + dist_fp(c, d)) - (dist_fp(a, c) + dist_fp(b, d))
+            if gain > best_gain {
+                best_gain = gain
+                best_c = c
+            }
+            c = d
+        }
+        if best_gain > 0 {
+            let d = req_city(best_c.next)
+            reverse_subchain(b, best_c)
+            a.next = best_c
+            best_c.prev = a
+            b.next = d
+            d.prev = b
+            stats.two_opt_swaps += 1
+        }
+        a = req_city(a.next)
+    }
+}
+
+fn replace_subtour_epoch(
+    head: City,
+    n_cities: int,
+    rng: LehmerRng,
+    stats: TspStats,
+) -> City {
+    let sub_len = clamp_int(n_cities / 10, 8, 128)
+    if n_cities < sub_len + 8 {
+        return head
+    }
+
+    let offset = rng.next_mod(n_cities)
+    let before = head
+    for _i in 0..offset {
+        before = req_city(before.next)
+    }
+    let old_start = req_city(before.next)
+    let old_end = old_start
+    let sum_x = old_start.x
+    let sum_y = old_start.y
+    for _j in 1..sub_len {
+        old_end = req_city(old_end.next)
+        sum_x += old_end.x
+        sum_y += old_end.y
+    }
+    let after = req_city(old_end.next)
+
+    // Detach old sub-tour as a self-contained cyclic ring without breaking its
+    // internal `prev`/`next` pointers (genuine unreachable cyclic garbage).
+    old_end.next = old_start
+    old_start.prev = old_end
+    stats.cities_evicted += sub_len
+
+    let cx = sum_x / sub_len
+    let cy = sum_y / sub_len
+    let half_box = 1024 + rng.next_mod(2048)
+    let min_x = clamp_int(cx - half_box, 0, COORD_MAX - 1)
+    let max_x = clamp_int(cx + half_box, min_x + 1, COORD_MAX)
+    let min_y = clamp_int(cy - half_box, 0, COORD_MAX - 1)
+    let max_y = clamp_int(cy + half_box, min_y + 1, COORD_MAX)
+
+    let new_tree = req_city(build_tree(sub_len, offset & 1, min_x, max_x, min_y, max_y, rng, stats))
+    let new_ring = solve_tsp(new_tree, stats)
+    let new_tail = req_city(new_ring.prev)
+
+    before.next = new_ring
+    new_ring.prev = before
+    new_tail.next = after
+    after.prev = new_tail
+    stats.subtour_rebuilds += 1
+    return new_ring
+}
+
+fn verify_and_hash_ring(head: City, expected_n: int, out_len: list[int]) -> int {
+    let fwd_count = 0
+    let fwd_len = 0
+    let chk = 71
+    let cur = head
+    while true {
+        let nxt = req_city(cur.next)
+        if req_city(nxt.prev) != cur {
+            giveup "Tour ring prev/next mismatch (forward) in jolden_tsp"
+        }
+        if cur.left != none || cur.right != none {
+            giveup "Stale tree pointer remaining in tour ring in jolden_tsp"
+        }
+        fwd_len += dist_fp(cur, nxt)
+        fwd_count += 1
+        chk = mix_hash(chk, cur.id)
+        chk = mix_hash(chk, cur.x)
+        chk = mix_hash(chk, cur.y)
+        cur = nxt
+        if cur == head || fwd_count > expected_n + 2 {
+            break
+        }
+    }
+
+    let bwd_count = 0
+    let bwd_len = 0
+    cur = head
+    while true {
+        let prv = req_city(cur.prev)
+        if req_city(prv.next) != cur {
+            giveup "Tour ring next/prev mismatch (backward) in jolden_tsp"
+        }
+        bwd_len += dist_fp(cur, prv)
+        bwd_count += 1
+        cur = prv
+        if cur == head || bwd_count > expected_n + 2 {
+            break
+        }
+    }
+
+    if fwd_count != expected_n || bwd_count != expected_n {
+        giveup "Tour ring node count conservation violated in jolden_tsp"
+    }
+    if fwd_len != bwd_len {
+        giveup "Tour ring forward/backward length mismatch in jolden_tsp"
+    }
+    out_len[0] = fwd_len
+    return chk
+}
+
+fn run_once_body(
+    num_cities: int,
+    epochs: int,
+    two_opt_passes: int,
+    seed: int,
+    out_times: list[int],
+    out_stats: list[int],
+) -> int {
+    let t0 = now_ns()
+    let rng = LehmerRng(seed)
+    let stats = TspStats()
+    let tree_opt = build_tree(num_cities, 0, 0, COORD_MAX, 0, COORD_MAX, rng, stats)
+    let tree = req_city(tree_opt)
+    let t1 = now_ns()
+
+    let tour = solve_tsp(tree, stats)
+    tree_opt = none
+    tree = tour
+
+    for _ep in 0..epochs {
+        for _p in 0..two_opt_passes {
+            two_opt_pass(tour, num_cities, TWO_OPT_WIN, stats)
+        }
+        tour = replace_subtour_epoch(tour, num_cities, rng, stats)
+    }
+
+    let len_box: list[int] = [0]
+    let chk = verify_and_hash_ring(tour, num_cities, len_box)
+    stats.tour_len_final = len_box[0]
+
+    chk = mix_hash(chk, stats.cities_built)
+    chk = mix_hash(chk, stats.cities_evicted)
+    chk = mix_hash(chk, stats.conquer_calls)
+    chk = mix_hash(chk, stats.merge_calls)
+    chk = mix_hash(chk, stats.two_opt_swaps)
+    chk = mix_hash(chk, stats.subtour_rebuilds)
+    chk = mix_hash(chk, stats.tour_len_final)
+    let t2 = now_ns()
+
+    out_times[0] = t0
+    out_times[1] = t1
+    out_times[2] = t2
+    out_stats[0] = num_cities
+    out_stats[1] = stats.cities_built
+    out_stats[2] = stats.cities_evicted
+    out_stats[3] = stats.conquer_calls
+    out_stats[4] = stats.merge_calls
+    out_stats[5] = stats.two_opt_swaps
+    out_stats[6] = stats.subtour_rebuilds
+    out_stats[7] = stats.tour_len_final
+    return chk
+}
+
+fn run_once(
+    num_cities: int,
+    epochs: int,
+    two_opt_passes: int,
+    seed: int,
+    do_report: bool,
+) -> int {
+    let out_times: list[int] = [0; 3]
+    let out_stats: list[int] = [0; 8]
+    let chk = run_once_body(num_cities, epochs, two_opt_passes, seed, out_times, out_stats)
+    let _reclaimed = gc_collect()
+    let t3 = now_ns()
+
+    if do_report {
+        let build_us = float(out_times[1] - out_times[0]) / 1000.0
+        let work_us = float(out_times[2] - out_times[1]) / 1000.0
+        let drop_us = float(t3 - out_times[2]) / 1000.0
+        let total_us = float(t3 - out_times[0]) / 1000.0
+        print("PHASE_US", build_us, work_us, drop_us, total_us)
+        print(
+            "STATS",
+            out_stats[0],
+            out_stats[1],
+            out_stats[2],
+            out_stats[3],
+            out_stats[4],
+            out_stats[5],
+            out_stats[6],
+            out_stats[7],
+        )
+    }
+    return chk
+}
+
+fn arg_or_default(idx: int, default_val: int) -> int {
+    if arg_count() > idx {
+        return int(arg_at(idx))
+    }
+    return default_val
+}
+
+fn run_main() {
+    let samples = clamp_int(arg_or_default(1, 3), 1, 50)
+    let warmup = clamp_int(arg_or_default(2, 1), 0, 10)
+    let num_cities = clamp_int(arg_or_default(3, 2047), 16, 65535)
+    let epochs = clamp_int(arg_or_default(4, 6), 0, 50)
+    let two_opt_passes = clamp_int(arg_or_default(5, 2), 0, 20)
+    let seed = arg_or_default(6, 19950701)
+
+    let ref_chk = -1
+    for _w in 0..warmup {
+        let c = run_once(num_cities, epochs, two_opt_passes, seed, false)
+        if ref_chk < 0 {
+            ref_chk = c
+        } elif c != ref_chk {
+            giveup "Non-deterministic checksum during warmup in jolden_tsp"
+        }
+    }
+
+    for _s in 0..samples {
+        let c = run_once(num_cities, epochs, two_opt_passes, seed, true)
+        if ref_chk < 0 {
+            ref_chk = c
+        } elif c != ref_chk {
+            giveup "Non-deterministic checksum during sample in jolden_tsp"
+        }
+    }
+
+    print("CHECKSUM", ref_chk)
+    print("RESULT", samples, num_cities, epochs, two_opt_passes, seed, ref_chk, "verified=true")
+}
+
+run_main()

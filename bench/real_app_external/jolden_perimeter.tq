@@ -1,0 +1,750 @@
+// External Benchmark (Group A-2): Olden / JOlden `Perimeter` (QuadTree Image Perimeter)
+//
+// External provenance:
+//   - Anne Rogers, Martin C. Carlisle, John Reppy, and Laurie Hendren,
+//     "Supporting Dynamic Data Structures on Distributed-Memory Machines,"
+//     ACM Transactions on Programming Languages and Systems (TOPLAS),
+//     17(2):233-263, March 1995. (Original Olden `perimeter` benchmark.)
+//   - Brendon Cahoon and Kathryn S. McKinley, "Data Flow Analysis for Software
+//     Prefetching Linked Data Structures in Java," Proc. PACT '01, pp. 280-291,
+//     2001. DOI: 10.1109/PACT.2001.953309. (JOlden `Perimeter` object-oriented port.)
+//   - Hanan Samet, "Neighbor Finding Techniques for Images Represented by Quadtrees,"
+//     Computer Graphics and Image Processing, 18(1):37-57, 1982.
+//
+// Object-graph structure (genuine strong cyclic references):
+//   - Every internal GREY `QuadTreeNode` holds 4 strong child pointers (`nw`, `ne`,
+//     `sw`, `se`), and every child holds a strong cyclic `parent` pointer back to
+//     its parent node (strong 2-cycles on every tree edge).
+//   - `gt_equal_adj_neighbor` and `sum_adjacent` perform classic Samet recursive
+//     ascent/descent neighbor-finding walks over `parent` and child pointers.
+//   - Multi-epoch moving-disk refinement/coarsening updates replace previously GREY
+//     subtrees with uniform BLACK/WHITE leaves without breaking the detached
+//     subtrees' internal `parent <-> child` 2-cycles, creating genuine unreachable
+//     cyclic garbage alongside long-lived surviving quadtree regions.
+//
+// Exact 64-bit integer arithmetic:
+//   - Pure integer box-vs-disk intersection tests (no floating point).
+//   - Bit-for-bit parity with `jolden_perimeter.cpp`.
+//
+// CLI arguments:
+//   arg 1: samples    (default 3)
+//   arg 2: warmup     (default 1)
+//   arg 3: max_level  (default 10 -> 1024x1024 image)
+//   arg 4: num_shapes (default 4 -> moving overlapping disks)
+//   arg 5: epochs     (default 10)
+//   arg 6: seed       (default 19950303)
+
+from sys import arg_count, arg_at
+from time import now_ns
+
+const MASK30 = 1073741823
+const PM_IA = 16807
+const PM_IM = 2147483647
+const PM_IQ = 127773
+const PM_IR = 2836
+
+const COLOR_WHITE = 0
+const COLOR_BLACK = 1
+const COLOR_GREY = 2
+
+const DIR_NORTH = 0
+const DIR_EAST = 1
+const DIR_SOUTH = 2
+const DIR_WEST = 3
+
+const Q_NW = 0
+const Q_NE = 1
+const Q_SW = 2
+const Q_SE = 3
+const Q_ROOT = 4
+
+fn bit_xor(a: int, b: int) -> int {
+    return (a | b) - (a & b)
+}
+
+fn mix_hash(acc: int, val: int) -> int {
+    let v = val & MASK30
+    let h = (bit_xor(acc, v) * 265443576) & MASK30
+    h = (bit_xor(h, h >> 11) + v + 1315423911) & MASK30
+    return h
+}
+
+fn clamp_int(v: int, lo: int, hi: int) -> int {
+    if v < lo {
+        return lo
+    }
+    if v > hi {
+        return hi
+    }
+    return v
+}
+
+class LehmerRng {
+    seed: int
+
+    fn _init(seed: int) {
+        let s = seed % PM_IM
+        if s <= 0 {
+            s = 123456789
+        }
+        self.seed = s
+    }
+
+    fn next_int() -> int {
+        let k = self.seed / PM_IQ
+        let s = PM_IA * (self.seed - k * PM_IQ) - PM_IR * k
+        if s < 0 {
+            s = s + PM_IM
+        }
+        self.seed = s
+        return s
+    }
+
+    fn next_mod(m: int) -> int {
+        if m <= 1 {
+            return 0
+        }
+        return self.next_int() % m
+    }
+}
+
+class Disk {
+    cx: int
+    cy: int
+    vx: int
+    vy: int
+    radius: int
+
+    fn _init(cx: int, cy: int, vx: int, vy: int, radius: int) {
+        self.cx = cx
+        self.cy = cy
+        self.vx = vx
+        self.vy = vy
+        self.radius = radius
+    }
+}
+
+class QuadTreeNode {
+    color: int
+    parent_type: int
+    level: int
+    x0: int
+    y0: int
+    parent: QuadTreeNode? = none
+    nw: QuadTreeNode? = none
+    ne: QuadTreeNode? = none
+    sw: QuadTreeNode? = none
+    se: QuadTreeNode? = none
+
+    fn _init(color: int, parent_type: int, parent: QuadTreeNode?, level: int, x0: int, y0: int) {
+        self.color = color
+        self.parent_type = parent_type
+        self.level = level
+        self.x0 = x0
+        self.y0 = y0
+        self.parent = parent
+        self.nw = none
+        self.ne = none
+        self.sw = none
+        self.se = none
+    }
+}
+
+class PerimStats {
+    nodes_created: int
+    nodes_refined: int
+    nodes_coarsened: int
+    pixels_flipped: int
+    neighbor_steps: int
+    black_leaves: int
+    white_leaves: int
+    grey_nodes: int
+    last_perimeter: int
+    black_area: int
+    white_area: int
+
+    fn _init() {
+        self.nodes_created = 0
+        self.nodes_refined = 0
+        self.nodes_coarsened = 0
+        self.pixels_flipped = 0
+        self.neighbor_steps = 0
+        self.black_leaves = 0
+        self.white_leaves = 0
+        self.grey_nodes = 0
+        self.last_perimeter = 0
+        self.black_area = 0
+        self.white_area = 0
+    }
+}
+
+fn req_node(n: QuadTreeNode?) -> QuadTreeNode {
+    if n != none {
+        return n
+    }
+    giveup "Unexpected null QuadTreeNode pointer"
+}
+
+fn get_child(n: QuadTreeNode, q: int) -> QuadTreeNode {
+    if q == Q_NW {
+        return req_node(n.nw)
+    } elif q == Q_NE {
+        return req_node(n.ne)
+    } elif q == Q_SW {
+        return req_node(n.sw)
+    } else {
+        return req_node(n.se)
+    }
+}
+
+fn is_adj(dir: int, q: int) -> bool {
+    if dir == DIR_NORTH {
+        return q == Q_NW || q == Q_NE
+    } elif dir == DIR_EAST {
+        return q == Q_NE || q == Q_SE
+    } elif dir == DIR_SOUTH {
+        return q == Q_SW || q == Q_SE
+    } else {
+        return q == Q_NW || q == Q_SW
+    }
+}
+
+fn reflect_quad(dir: int, q: int) -> int {
+    if dir == DIR_NORTH || dir == DIR_SOUTH {
+        if q == Q_NW {
+            return Q_SW
+        } elif q == Q_NE {
+            return Q_SE
+        } elif q == Q_SW {
+            return Q_NW
+        } else {
+            return Q_NE
+        }
+    } else {
+        if q == Q_NW {
+            return Q_NE
+        } elif q == Q_NE {
+            return Q_NW
+        } elif q == Q_SW {
+            return Q_SE
+        } else {
+            return Q_SW
+        }
+    }
+}
+
+fn disk_box_intersect(x0: int, y0: int, size: int, d: Disk) -> int {
+    let x1 = x0 + size
+    let y1 = y0 + size
+
+    let dx_min = 0
+    if d.cx < x0 {
+        dx_min = x0 - d.cx
+    } elif d.cx > x1 {
+        dx_min = d.cx - x1
+    }
+
+    let dy_min = 0
+    if d.cy < y0 {
+        dy_min = y0 - d.cy
+    } elif d.cy > y1 {
+        dy_min = d.cy - y1
+    }
+
+    let r2 = d.radius * d.radius
+    if dx_min * dx_min + dy_min * dy_min > r2 {
+        return 0
+    }
+
+    let dx0 = d.cx - x0
+    if dx0 < 0 {
+        dx0 = -dx0
+    }
+    let dx1 = d.cx - x1
+    if dx1 < 0 {
+        dx1 = -dx1
+    }
+    let dx_max = dx0
+    if dx1 > dx_max {
+        dx_max = dx1
+    }
+
+    let dy0 = d.cy - y0
+    if dy0 < 0 {
+        dy0 = -dy0
+    }
+    let dy1 = d.cy - y1
+    if dy1 < 0 {
+        dy1 = -dy1
+    }
+    let dy_max = dy0
+    if dy1 > dy_max {
+        dy_max = dy1
+    }
+
+    if dx_max * dx_max + dy_max * dy_max <= r2 {
+        return 2
+    }
+    return 1
+}
+
+fn check_union_box(x0: int, y0: int, size: int, disks: list[Disk]) -> int {
+    let any_partial = false
+    let n = len(disks)
+    for i in 0..n {
+        let r = disk_box_intersect(x0, y0, size, disks[i])
+        if r == 2 {
+            return 2
+        } elif r == 1 {
+            any_partial = true
+        }
+    }
+    if any_partial {
+        return 1
+    }
+    return 0
+}
+
+fn check_union_pixel(x0: int, y0: int, disks: list[Disk]) -> int {
+    let px2 = x0 * 2 + 1
+    let py2 = y0 * 2 + 1
+    let n = len(disks)
+    for i in 0..n {
+        let d = disks[i]
+        let dx = px2 - d.cx * 2
+        let dy = py2 - d.cy * 2
+        let r2 = d.radius * 2
+        if dx * dx + dy * dy <= r2 * r2 {
+            return COLOR_BLACK
+        }
+    }
+    return COLOR_WHITE
+}
+
+fn make_node(
+    color: int,
+    parent_type: int,
+    parent: QuadTreeNode?,
+    level: int,
+    x0: int,
+    y0: int,
+    stats: PerimStats,
+) -> QuadTreeNode {
+    stats.nodes_created += 1
+    return QuadTreeNode(color, parent_type, parent, level, x0, y0)
+}
+
+fn build_subtree(
+    level: int,
+    parent_type: int,
+    parent: QuadTreeNode?,
+    x0: int,
+    y0: int,
+    disks: list[Disk],
+    stats: PerimStats,
+) -> QuadTreeNode {
+    let size = 1 << level
+    if level == 0 {
+        let c = check_union_pixel(x0, y0, disks)
+        return make_node(c, parent_type, parent, 0, x0, y0, stats)
+    }
+
+    let inter = check_union_box(x0, y0, size, disks)
+    if inter == 2 {
+        return make_node(COLOR_BLACK, parent_type, parent, level, x0, y0, stats)
+    } elif inter == 0 {
+        return make_node(COLOR_WHITE, parent_type, parent, level, x0, y0, stats)
+    }
+
+    let node = make_node(COLOR_GREY, parent_type, parent, level, x0, y0, stats)
+    let half = size / 2
+    node.nw = build_subtree(level - 1, Q_NW, node, x0, y0, disks, stats)
+    node.ne = build_subtree(level - 1, Q_NE, node, x0 + half, y0, disks, stats)
+    node.sw = build_subtree(level - 1, Q_SW, node, x0, y0 + half, disks, stats)
+    node.se = build_subtree(level - 1, Q_SE, node, x0 + half, y0 + half, disks, stats)
+    return node
+}
+
+// Incremental refinement/coarsening. Coarsening replaces a GREY subtree with a
+// fresh leaf without breaking the detached subtree's internal parent <-> child
+// 2-cycles so Talqor's cycle collector reclaims the unreachable cyclic subtree.
+fn update_subtree(
+    node: QuadTreeNode,
+    disks: list[Disk],
+    stats: PerimStats,
+) -> QuadTreeNode {
+    let size = 1 << node.level
+    if node.color == COLOR_GREY {
+        let inter = check_union_box(node.x0, node.y0, size, disks)
+        if inter == 2 {
+            stats.nodes_coarsened += 1
+            return make_node(COLOR_BLACK, node.parent_type, node.parent, node.level, node.x0, node.y0, stats)
+        } elif inter == 0 {
+            stats.nodes_coarsened += 1
+            return make_node(COLOR_WHITE, node.parent_type, node.parent, node.level, node.x0, node.y0, stats)
+        }
+        node.nw = update_subtree(req_node(node.nw), disks, stats)
+        node.ne = update_subtree(req_node(node.ne), disks, stats)
+        node.sw = update_subtree(req_node(node.sw), disks, stats)
+        node.se = update_subtree(req_node(node.se), disks, stats)
+        return node
+    }
+
+    if node.level == 0 {
+        let nc = check_union_pixel(node.x0, node.y0, disks)
+        if nc != node.color {
+            node.color = nc
+            stats.pixels_flipped += 1
+        }
+        return node
+    }
+
+    let inter = check_union_box(node.x0, node.y0, size, disks)
+    if inter == 2 {
+        if node.color != COLOR_BLACK {
+            node.color = COLOR_BLACK
+            stats.pixels_flipped += 1
+        }
+        return node
+    } elif inter == 0 {
+        if node.color != COLOR_WHITE {
+            node.color = COLOR_WHITE
+            stats.pixels_flipped += 1
+        }
+        return node
+    }
+
+    stats.nodes_refined += 1
+    return build_subtree(node.level, node.parent_type, node.parent, node.x0, node.y0, disks, stats)
+}
+
+fn gt_equal_adj_neighbor(node: QuadTreeNode, dir: int, stats: PerimStats) -> QuadTreeNode? {
+    let q: QuadTreeNode? = none
+    if node.parent != none {
+        stats.neighbor_steps += 1
+        let par = req_node(node.parent)
+        if is_adj(dir, node.parent_type) {
+            q = gt_equal_adj_neighbor(par, dir, stats)
+        } else {
+            q = par
+        }
+    }
+    if q != none {
+        let qn = req_node(q)
+        if qn.color == COLOR_GREY {
+            stats.neighbor_steps += 1
+            return get_child(qn, reflect_quad(dir, node.parent_type))
+        }
+        return qn
+    }
+    return none
+}
+
+fn sum_adjacent(p: QuadTreeNode, q1: int, q2: int, size: int, stats: PerimStats) -> int {
+    if p.color == COLOR_GREY {
+        stats.neighbor_steps += 2
+        let half = size / 2
+        let s1 = sum_adjacent(get_child(p, q1), q1, q2, half, stats)
+        let s2 = sum_adjacent(get_child(p, q2), q1, q2, half, stats)
+        return s1 + s2
+    } elif p.color == COLOR_WHITE {
+        return size
+    }
+    return 0
+}
+
+fn count_edge_contrib(node: QuadTreeNode, dir: int, q1: int, q2: int, size: int, stats: PerimStats) -> int {
+    let nbr = gt_equal_adj_neighbor(node, dir, stats)
+    if nbr == none {
+        return size
+    }
+    let nn = req_node(nbr)
+    if nn.color == COLOR_WHITE {
+        return size
+    } elif nn.color == COLOR_GREY {
+        return sum_adjacent(nn, q1, q2, size, stats)
+    }
+    return 0
+}
+
+fn compute_perimeter(node: QuadTreeNode, stats: PerimStats) -> int {
+    let size = 1 << node.level
+    if node.color == COLOR_GREY {
+        stats.grey_nodes += 1
+        let p = compute_perimeter(req_node(node.nw), stats)
+        p += compute_perimeter(req_node(node.ne), stats)
+        p += compute_perimeter(req_node(node.sw), stats)
+        p += compute_perimeter(req_node(node.se), stats)
+        return p
+    } elif node.color == COLOR_WHITE {
+        stats.white_leaves += 1
+        stats.white_area += size * size
+        return 0
+    }
+
+    stats.black_leaves += 1
+    stats.black_area += size * size
+    let total = count_edge_contrib(node, DIR_NORTH, Q_SW, Q_SE, size, stats)
+    total += count_edge_contrib(node, DIR_EAST, Q_NW, Q_SW, size, stats)
+    total += count_edge_contrib(node, DIR_SOUTH, Q_NW, Q_NE, size, stats)
+    total += count_edge_contrib(node, DIR_WEST, Q_NE, Q_SE, size, stats)
+    return total
+}
+
+fn verify_tree_links(node: QuadTreeNode, expected_parent: QuadTreeNode?, expected_q: int, expected_level: int) -> int {
+    if node.parent != expected_parent || node.parent_type != expected_q || node.level != expected_level {
+        giveup "QuadTree parent/child symmetry violated in jolden_perimeter"
+    }
+    if node.color == COLOR_GREY {
+        if node.level <= 0 {
+            giveup "GREY node at level 0 in jolden_perimeter"
+        }
+        let c = 1
+        c += verify_tree_links(req_node(node.nw), node, Q_NW, expected_level - 1)
+        c += verify_tree_links(req_node(node.ne), node, Q_NE, expected_level - 1)
+        c += verify_tree_links(req_node(node.sw), node, Q_SW, expected_level - 1)
+        c += verify_tree_links(req_node(node.se), node, Q_SE, expected_level - 1)
+        return c
+    }
+    return 1
+}
+
+fn init_disks(num_shapes: int, side: int, rng: LehmerRng) -> list[Disk] {
+    let disks: list[Disk] = []
+    let min_r = side / 12
+    if min_r < 2 {
+        min_r = 2
+    }
+    let span_r = side / 6
+    if span_r < 2 {
+        span_r = 2
+    }
+    let step_max = side / 10
+    if step_max < 2 {
+        step_max = 2
+    }
+    for _i in 0..num_shapes {
+        let rad = min_r + rng.next_mod(span_r)
+        let pad = rad
+        let range = side - 2 * pad
+        if range < 2 {
+            pad = 0
+            range = side
+        }
+        let cx = pad + rng.next_mod(range)
+        let cy = pad + rng.next_mod(range)
+        let vx = rng.next_mod(step_max * 2 + 1) - step_max
+        let vy = rng.next_mod(step_max * 2 + 1) - step_max
+        if vx == 0 && vy == 0 {
+            vx = 1
+        }
+        append(disks, Disk(cx, cy, vx, vy, rad))
+    }
+    return disks
+}
+
+fn advance_disks(disks: list[Disk], side: int) {
+    let n = len(disks)
+    for i in 0..n {
+        let d = disks[i]
+        let nx = d.cx + d.vx
+        let ny = d.cy + d.vy
+        if nx < d.radius {
+            nx = d.radius
+            d.vx = -d.vx
+        } elif nx > side - d.radius {
+            nx = side - d.radius
+            d.vx = -d.vx
+        }
+        if ny < d.radius {
+            ny = d.radius
+            d.vy = -d.vy
+        } elif ny > side - d.radius {
+            ny = side - d.radius
+            d.vy = -d.vy
+        }
+        d.cx = nx
+        d.cy = ny
+    }
+}
+
+fn run_once_body(
+    max_level: int,
+    num_shapes: int,
+    epochs: int,
+    seed: int,
+    out_times: list[int],
+    out_stats: list[int],
+) -> int {
+    let t0 = now_ns()
+    let side = 1 << max_level
+    let rng = LehmerRng(seed)
+    let stats = PerimStats()
+    let disks = init_disks(num_shapes, side, rng)
+    let root = build_subtree(max_level, Q_ROOT, none, 0, 0, disks, stats)
+    let t1 = now_ns()
+
+    let chk = 53
+    let total_area = side * side
+
+    for _ep in 0..epochs {
+        stats.black_leaves = 0
+        stats.white_leaves = 0
+        stats.grey_nodes = 0
+        stats.black_area = 0
+        stats.white_area = 0
+
+        let perim = compute_perimeter(root, stats)
+        stats.last_perimeter = perim
+
+        if perim < 0 || (perim % 2) != 0 {
+            giveup "Invalid perimeter parity in jolden_perimeter"
+        }
+        if stats.black_area + stats.white_area != total_area {
+            giveup "Area conservation violated in jolden_perimeter"
+        }
+        if perim > 4 * stats.black_area {
+            giveup "Perimeter exceeded 4 * black_area in jolden_perimeter"
+        }
+
+        chk = mix_hash(chk, perim)
+        chk = mix_hash(chk, stats.black_leaves)
+        chk = mix_hash(chk, stats.white_leaves)
+        chk = mix_hash(chk, stats.grey_nodes)
+        chk = mix_hash(chk, stats.neighbor_steps)
+
+        advance_disks(disks, side)
+        root = update_subtree(root, disks, stats)
+    }
+
+    let final_nodes = verify_tree_links(root, none, Q_ROOT, max_level)
+    stats.black_leaves = 0
+    stats.white_leaves = 0
+    stats.grey_nodes = 0
+    stats.black_area = 0
+    stats.white_area = 0
+    let final_perim = compute_perimeter(root, stats)
+    stats.last_perimeter = final_perim
+    if final_nodes != stats.black_leaves + stats.white_leaves + stats.grey_nodes {
+        giveup "Node count mismatch in jolden_perimeter"
+    }
+    if stats.black_area + stats.white_area != total_area {
+        giveup "Final area conservation violated in jolden_perimeter"
+    }
+    if final_perim < 0 || (final_perim % 2) != 0 || final_perim > 4 * stats.black_area {
+        giveup "Final perimeter invariant violated in jolden_perimeter"
+    }
+
+    chk = mix_hash(chk, final_perim)
+    chk = mix_hash(chk, final_nodes)
+    chk = mix_hash(chk, stats.nodes_created)
+    chk = mix_hash(chk, stats.nodes_refined)
+    chk = mix_hash(chk, stats.nodes_coarsened)
+    chk = mix_hash(chk, stats.pixels_flipped)
+    chk = mix_hash(chk, stats.neighbor_steps)
+    chk = mix_hash(chk, stats.black_area)
+    let t2 = now_ns()
+
+    out_times[0] = t0
+    out_times[1] = t1
+    out_times[2] = t2
+    out_stats[0] = final_nodes
+    out_stats[1] = final_perim
+    out_stats[2] = stats.nodes_created
+    out_stats[3] = stats.nodes_refined
+    out_stats[4] = stats.nodes_coarsened
+    out_stats[5] = stats.pixels_flipped
+    out_stats[6] = stats.neighbor_steps
+    out_stats[7] = stats.black_leaves
+    out_stats[8] = stats.grey_nodes
+    out_stats[9] = stats.black_area
+
+    // Root goes out of scope on return; Talqor's cycle collector automatically
+    // reclaims the cyclic parent <-> child quadtree.
+    return chk
+}
+
+fn run_once(
+    max_level: int,
+    num_shapes: int,
+    epochs: int,
+    seed: int,
+    do_report: bool,
+) -> int {
+    let out_times: list[int] = [0; 3]
+    let out_stats: list[int] = [0; 10]
+    let chk = run_once_body(max_level, num_shapes, epochs, seed, out_times, out_stats)
+    let _reclaimed = gc_collect()
+    let t3 = now_ns()
+
+    if do_report {
+        let build_us = float(out_times[1] - out_times[0]) / 1000.0
+        let work_us = float(out_times[2] - out_times[1]) / 1000.0
+        let drop_us = float(t3 - out_times[2]) / 1000.0
+        let total_us = float(t3 - out_times[0]) / 1000.0
+        print("PHASE_US", build_us, work_us, drop_us, total_us)
+        print(
+            "STATS",
+            out_stats[0],
+            out_stats[1],
+            out_stats[2],
+            out_stats[3],
+            out_stats[4],
+            out_stats[5],
+            out_stats[6],
+            out_stats[7],
+            out_stats[8],
+            out_stats[9],
+        )
+    }
+    return chk
+}
+
+fn arg_or_default(idx: int, default_val: int) -> int {
+    if arg_count() > idx {
+        return int(arg_at(idx))
+    }
+    return default_val
+}
+
+fn run_main() {
+    let samples = clamp_int(arg_or_default(1, 3), 1, 50)
+    let warmup = clamp_int(arg_or_default(2, 1), 0, 10)
+    let max_level = clamp_int(arg_or_default(3, 10), 4, 14)
+    let num_shapes = clamp_int(arg_or_default(4, 4), 1, 16)
+    let epochs = clamp_int(arg_or_default(5, 10), 1, 100)
+    let seed = arg_or_default(6, 19950303)
+
+    let ref_chk = -1
+    for _w in 0..warmup {
+        let c = run_once(max_level, num_shapes, epochs, seed, false)
+        if ref_chk < 0 {
+            ref_chk = c
+        } elif c != ref_chk {
+            giveup "Non-deterministic checksum during warmup in jolden_perimeter"
+        }
+    }
+
+    for _s in 0..samples {
+        let c = run_once(max_level, num_shapes, epochs, seed, true)
+        if ref_chk < 0 {
+            ref_chk = c
+        } elif c != ref_chk {
+            giveup "Non-deterministic checksum during sample in jolden_perimeter"
+        }
+    }
+
+    print("CHECKSUM", ref_chk)
+    print(
+        "RESULT",
+        samples,
+        max_level,
+        num_shapes,
+        epochs,
+        seed,
+        ref_chk,
+        "verified=true",
+    )
+}
+
+run_main()

@@ -1,0 +1,721 @@
+// External Benchmark (Group B.3): Dynamic Preferential-Attachment PageRank
+//
+// External provenance:
+//   - Lawrence Page, Sergey Brin, Rajeev Motwani, and Terry Winograd,
+//     "The PageRank Citation Ranking: Bringing Order to the Web,"
+//     Stanford InfoLab Technical Report 1999-66, November 1999.
+//   - Albert-Laszlo Barabasi and Reka Albert, "Emergence of Scaling in Random
+//     Networks," Science, 286(5439):509-512, October 1999.
+//
+// Object-graph structure (genuine strong bidirectional cyclic directed graph):
+//   - Every directed edge creates a `LinkEdge` referenced by both `src.out_edges`
+//     and `dst.in_edges`, with strong back-pointers `edge.src` and `edge.dst`
+//     forming 2-cycles on every node-edge pair plus optional reciprocal citation
+//     pointers `edge.rev_edge` and multi-node directed SCC citation cycles.
+//   - Across dynamic epochs, preferential-attachment insertions add new pages and
+//     links (biased by community and live degree wheel), community/cohort evictions
+//     splice cross-boundary edges out of survivors while leaving internal evicted
+//     SCC cycles intact (genuine unreachable cyclic garbage mid-run), and
+//     deterministic 64-bit fixed-point iterative PageRank recomputes ranks.
+//
+// Exact 64-bit integer arithmetic:
+//   - Fixed total probability mass `TOTAL_RANK = 1_000_000_000_000` (1e12).
+//   - Damping factor `85 / 100`; max weighted numerator `u.rank * 85 * 4 <= 3.4e14 << 2^63 - 1`.
+//   - Park-Miller Lehmer PRNG (Schrage's method) for bit-for-bit C++17 parity.
+//
+// CLI arguments:
+//   arg 1: samples     (default 3)
+//   arg 2: warmup      (default 1)
+//   arg 3: init_nodes  (default 1200)
+//   arg 4: batch_nodes (default 250)
+//   arg 5: epochs      (default 6)
+//   arg 6: evict_pct   (0..100, default 60; target evicted cohort % of batch_nodes)
+//   arg 7: pr_iters    (default 12; fixed-point PageRank iterations per epoch)
+//   arg 8: seed        (default 19991101)
+
+from sys import arg_count, arg_at
+from time import now_ns
+
+const MASK30 = 1073741823
+const NUM_COMMUNITIES = 8
+const EDGES_PER_NODE = 4
+const TOTAL_RANK = 1000000000000
+const DAMP_NUM = 85
+const TELEPORT_NUM = 15
+const DAMP_DEN = 100
+
+const PM_IA = 16807
+const PM_IM = 2147483647
+const PM_IQ = 127773
+const PM_IR = 2836
+
+fn bit_xor(a: int, b: int) -> int {
+    return (a | b) - (a & b)
+}
+
+fn mix_hash(acc: int, val: int) -> int {
+    let v = val & MASK30
+    let h = (bit_xor(acc, v) * 265443576) & MASK30
+    h = (bit_xor(h, h >> 11) + v + 1315423911) & MASK30
+    return h
+}
+
+fn clamp_int(v: int, lo: int, hi: int) -> int {
+    if v < lo {
+        return lo
+    }
+    if v > hi {
+        return hi
+    }
+    return v
+}
+
+fn abs_int(v: int) -> int {
+    if v < 0 {
+        return -v
+    }
+    return v
+}
+
+class LehmerRng {
+    seed: int
+
+    fn _init(seed: int) {
+        let s = seed % PM_IM
+        if s <= 0 {
+            s = 123456789
+        }
+        self.seed = s
+    }
+
+    fn next_int() -> int {
+        let k = self.seed / PM_IQ
+        let s = PM_IA * (self.seed - k * PM_IQ) - PM_IR * k
+        if s < 0 {
+            s = s + PM_IM
+        }
+        self.seed = s
+        return s
+    }
+
+    fn next_mod(m: int) -> int {
+        if m <= 1 {
+            return 0
+        }
+        return self.next_int() % m
+    }
+}
+
+class LinkEdge {
+    id: int
+    src: PageNode
+    dst: PageNode
+    weight: int
+    alive: bool
+    rev_edge: LinkEdge? = none
+
+    fn _init(id: int, src: PageNode, dst: PageNode, weight: int) {
+        self.id = id
+        self.src = src
+        self.dst = dst
+        self.weight = weight
+        self.alive = true
+        self.rev_edge = none
+    }
+}
+
+class PageNode {
+    id: int
+    community: int
+    born_epoch: int
+    alive: bool
+    rank: int
+    next_rank: int
+    out_weight_sum: int
+    in_edges: list[LinkEdge]
+    out_edges: list[LinkEdge]
+
+    fn _init(id: int, community: int, born_epoch: int, init_rank: int) {
+        self.id = id
+        self.community = community
+        self.born_epoch = born_epoch
+        self.alive = true
+        self.rank = init_rank
+        self.next_rank = 0
+        self.out_weight_sum = 0
+        self.in_edges = []
+        self.out_edges = []
+    }
+}
+
+class GraphStats {
+    next_node_id: int
+    next_edge_id: int
+    nodes_created: int
+    nodes_evicted: int
+    edges_created: int
+    edges_reciprocal: int
+    edges_cut: int
+    pr_sweeps: int
+    last_l1_residual: int
+    top_node_id: int
+    top_node_rank: int
+
+    fn _init() {
+        self.next_node_id = 1
+        self.next_edge_id = 1
+        self.nodes_created = 0
+        self.nodes_evicted = 0
+        self.edges_created = 0
+        self.edges_reciprocal = 0
+        self.edges_cut = 0
+        self.pr_sweeps = 0
+        self.last_l1_residual = 0
+        self.top_node_id = 0
+        self.top_node_rank = 0
+    }
+}
+
+fn find_edge(src: PageNode, dst: PageNode) -> LinkEdge? {
+    let n = len(src.out_edges)
+    for i in 0..n {
+        let e = src.out_edges[i]
+        if e.alive && e.dst == dst {
+            return e
+        }
+    }
+    return none
+}
+
+fn add_directed_edge(
+    src: PageNode,
+    dst: PageNode,
+    weight: int,
+    wheel: list[PageNode],
+    stats: GraphStats,
+) -> LinkEdge? {
+    if src == dst || not src.alive || not dst.alive {
+        return none
+    }
+    let existing = find_edge(src, dst)
+    if existing != none {
+        return none
+    }
+    let eid = stats.next_edge_id
+    stats.next_edge_id += 1
+    let edge = LinkEdge(eid, src, dst, weight)
+    append(src.out_edges, edge)
+    append(dst.in_edges, edge)
+    src.out_weight_sum += weight
+    stats.edges_created += 1
+
+    let rev = find_edge(dst, src)
+    if rev != none {
+        edge.rev_edge = rev
+        rev.rev_edge = edge
+        stats.edges_reciprocal += 1
+    }
+
+    append(wheel, dst)
+    append(wheel, src)
+    return edge
+}
+
+fn attach_new_node(
+    node: PageNode,
+    live_nodes: list[PageNode],
+    wheel: list[PageNode],
+    rng: LehmerRng,
+    stats: GraphStats,
+) {
+    let n_live = len(live_nodes)
+    if n_live == 0 {
+        return
+    }
+    let target_k = EDGES_PER_NODE
+    let added = 0
+    let attempts = 0
+    let max_attempts = EDGES_PER_NODE * 6
+
+    while added < target_k && attempts < max_attempts {
+        attempts += 1
+        let use_wheel = (len(wheel) > 0) && (rng.next_mod(100) < 70)
+        let cand = live_nodes[0]
+        if use_wheel {
+            cand = wheel[rng.next_mod(len(wheel))]
+        } else {
+            cand = live_nodes[rng.next_mod(n_live)]
+        }
+        if not cand.alive || cand == node {
+            continue
+        }
+        // Bias toward same community (accept cross-community with 35% chance).
+        if cand.community != node.community && rng.next_mod(100) >= 35 {
+            continue
+        }
+        let w = 1 + rng.next_mod(4)
+        let e = add_directed_edge(node, cand, w, wheel, stats)
+        if e != none {
+            added += 1
+            // 30% chance to add a reciprocal citation edge creating an immediate 2-node SCC.
+            if rng.next_mod(100) < 30 {
+                let rw = 1 + rng.next_mod(4)
+                let _re = add_directed_edge(cand, node, rw, wheel, stats)
+            }
+        }
+    }
+
+    // Fallback linear attachment ensures sparse isolated nodes still link into the graph.
+    if added == 0 {
+        let pick = live_nodes[rng.next_mod(n_live)]
+        let _e = add_directed_edge(node, pick, 1, wheel, stats)
+    }
+}
+
+fn build_initial_graph(
+    init_nodes: int,
+    live_nodes: list[PageNode],
+    wheel: list[PageNode],
+    rng: LehmerRng,
+    stats: GraphStats,
+) {
+    let init_rank = TOTAL_RANK / init_nodes
+    for i in 0..init_nodes {
+        let nid = stats.next_node_id
+        stats.next_node_id += 1
+        let comm = i % NUM_COMMUNITIES
+        let node = PageNode(nid, comm, 0, init_rank)
+        stats.nodes_created += 1
+        attach_new_node(node, live_nodes, wheel, rng, stats)
+        append(live_nodes, node)
+        append(wheel, node)
+    }
+
+    // Seed community ring backbone so every community forms a strong cyclic SCC.
+    let comm_heads: list[PageNode] = []
+    let comm_tails: list[PageNode] = []
+    let comm_has: list[bool] = []
+    let dummy = live_nodes[0]
+    for _c in 0..NUM_COMMUNITIES {
+        append(comm_heads, dummy)
+        append(comm_tails, dummy)
+        append(comm_has, false)
+    }
+    for i in 0..len(live_nodes) {
+        let u = live_nodes[i]
+        let c = u.community
+        if not comm_has[c] {
+            comm_heads[c] = u
+            comm_tails[c] = u
+            comm_has[c] = true
+        } else {
+            let prev = comm_tails[c]
+            let _e = add_directed_edge(prev, u, 1 + (u.id & 3), wheel, stats)
+            comm_tails[c] = u
+        }
+    }
+    for c in 0..NUM_COMMUNITIES {
+        if comm_has[c] && comm_tails[c] != comm_heads[c] {
+            let _e = add_directed_edge(comm_tails[c], comm_heads[c], 2, wheel, stats)
+        }
+    }
+}
+
+fn req_edge(e: LinkEdge?) -> LinkEdge {
+    if e != none {
+        return e
+    }
+    giveup "Unexpected null LinkEdge pointer in dynamic_pagerank"
+}
+
+fn compact_survivor_edges(node: PageNode, stats: GraphStats) {
+    let new_out: list[LinkEdge] = []
+    let new_wsum = 0
+    for i in 0..len(node.out_edges) {
+        let e = node.out_edges[i]
+        if e.alive && e.dst.alive {
+            append(new_out, e)
+            new_wsum += e.weight
+        } else {
+            if e.alive {
+                e.alive = false
+                stats.edges_cut += 1
+            }
+            if e.rev_edge != none {
+                let rev = req_edge(e.rev_edge)
+                if not rev.src.alive || not rev.dst.alive {
+                    e.rev_edge = none
+                }
+            }
+        }
+    }
+    node.out_edges = new_out
+    node.out_weight_sum = new_wsum
+
+    let new_in: list[LinkEdge] = []
+    for i in 0..len(node.in_edges) {
+        let e = node.in_edges[i]
+        if e.alive && e.src.alive {
+            append(new_in, e)
+        } else {
+            if e.alive {
+                e.alive = false
+                stats.edges_cut += 1
+            }
+            if e.rev_edge != none {
+                let rev = req_edge(e.rev_edge)
+                if not rev.src.alive || not rev.dst.alive {
+                    e.rev_edge = none
+                }
+            }
+        }
+    }
+    node.in_edges = new_in
+}
+
+fn evict_community_cohort(
+    target_comm: int,
+    evict_target: int,
+    live_nodes: list[PageNode],
+    stats: GraphStats,
+) -> list[PageNode] {
+    let n_live = len(live_nodes)
+    let cap = n_live - 16
+    if cap <= 0 || evict_target <= 0 {
+        return live_nodes
+    }
+    let to_evict = evict_target
+    if to_evict > cap {
+        to_evict = cap
+    }
+
+    let evicted = 0
+    for off in 0..NUM_COMMUNITIES {
+        if evicted >= to_evict {
+            break
+        }
+        let comm = (target_comm + off) % NUM_COMMUNITIES
+        for i in 0..n_live {
+            if evicted >= to_evict {
+                break
+            }
+            let u = live_nodes[i]
+            if u.alive && u.community == comm {
+                u.alive = false
+                evicted += 1
+                stats.nodes_evicted += 1
+            }
+        }
+    }
+
+    // Splice cross-boundary edges out of survivors while intentionally keeping
+    // internal evicted-to-evicted edges intact (authentic detached cyclic SCC garbage).
+    let survivors: list[PageNode] = []
+    for i in 0..n_live {
+        let u = live_nodes[i]
+        if u.alive {
+            compact_survivor_edges(u, stats)
+            append(survivors, u)
+        }
+    }
+    return survivors
+}
+
+fn rebuild_wheel(live_nodes: list[PageNode]) -> list[PageNode] {
+    let wheel: list[PageNode] = []
+    for i in 0..len(live_nodes) {
+        let u = live_nodes[i]
+        append(wheel, u)
+        let deg = len(u.in_edges)
+        let reps = deg
+        if reps > 6 {
+            reps = 6
+        }
+        for _r in 0..reps {
+            append(wheel, u)
+        }
+    }
+    return wheel
+}
+
+fn run_pagerank_iters(live_nodes: list[PageNode], pr_iters: int, stats: GraphStats) {
+    let n_live = len(live_nodes)
+    if n_live == 0 {
+        return
+    }
+    // Renormalize total mass deterministically after membership churn.
+    let mass_sum = 0
+    for i in 0..n_live {
+        mass_sum += live_nodes[i].rank
+    }
+    if mass_sum <= 0 {
+        let eq = TOTAL_RANK / n_live
+        for i in 0..n_live {
+            live_nodes[i].rank = eq
+        }
+    }
+
+    let last_l1 = 0
+    for _it in 0..pr_iters {
+        let dangling = 0
+        for i in 0..n_live {
+            let u = live_nodes[i]
+            u.next_rank = 0
+            if u.out_weight_sum == 0 {
+                dangling += u.rank
+            }
+        }
+        let base_share = (TOTAL_RANK * TELEPORT_NUM) / (DAMP_DEN * n_live) + (dangling * DAMP_NUM) / (DAMP_DEN * n_live)
+        for i in 0..n_live {
+            live_nodes[i].next_rank += base_share
+        }
+
+        for i in 0..n_live {
+            let u = live_nodes[i]
+            let wsum = u.out_weight_sum
+            if wsum > 0 {
+                let numer_base = u.rank * DAMP_NUM
+                let denom = DAMP_DEN * wsum
+                let out_n = len(u.out_edges)
+                for j in 0..out_n {
+                    let e = u.out_edges[j]
+                    let contrib = (numer_base * e.weight) / denom
+                    e.dst.next_rank += contrib
+                }
+            }
+        }
+
+        let l1 = 0
+        for i in 0..n_live {
+            let u = live_nodes[i]
+            l1 += abs_int(u.next_rank - u.rank)
+            u.rank = u.next_rank
+        }
+        last_l1 = l1
+        stats.pr_sweeps += 1
+    }
+    stats.last_l1_residual = last_l1
+}
+
+fn verify_and_hash_graph(live_nodes: list[PageNode], stats: GraphStats, out_counts: list[int]) -> int {
+    let n_live = len(live_nodes)
+    let out_total = 0
+    let in_total = 0
+    let mass_total = 0
+    let top_id = 0
+    let top_rank = -1
+    let chk = 101
+
+    for i in 0..n_live {
+        let u = live_nodes[i]
+        if not u.alive {
+            giveup "Dead node found in live_nodes in dynamic_pagerank"
+        }
+        let wsum = 0
+        for j in 0..len(u.out_edges) {
+            let e = u.out_edges[j]
+            if not e.alive || e.src != u || not e.dst.alive {
+                giveup "Corrupt outgoing edge invariant in dynamic_pagerank"
+            }
+            wsum += e.weight
+            out_total += 1
+        }
+        if wsum != u.out_weight_sum {
+            giveup "out_weight_sum mismatch in dynamic_pagerank"
+        }
+        for j in 0..len(u.in_edges) {
+            let e = u.in_edges[j]
+            if not e.alive || e.dst != u || not e.src.alive {
+                giveup "Corrupt incoming edge invariant in dynamic_pagerank"
+            }
+            in_total += 1
+        }
+        mass_total += u.rank
+        if u.rank > top_rank || (u.rank == top_rank && u.id < top_id) {
+            top_rank = u.rank
+            top_id = u.id
+        }
+        chk = mix_hash(chk, u.id)
+        chk = mix_hash(chk, u.rank)
+        chk = mix_hash(chk, len(u.out_edges))
+        chk = mix_hash(chk, len(u.in_edges))
+    }
+
+    if out_total != in_total {
+        giveup "Edge conservation violated (out_total != in_total) in dynamic_pagerank"
+    }
+    stats.top_node_id = top_id
+    stats.top_node_rank = top_rank
+    out_counts[0] = n_live
+    out_counts[1] = out_total
+    out_counts[2] = mass_total
+    return chk
+}
+
+fn run_once_body(
+    init_nodes: int,
+    batch_nodes: int,
+    epochs: int,
+    evict_pct: int,
+    pr_iters: int,
+    seed: int,
+    out_times: list[int],
+    out_stats: list[int],
+) -> int {
+    let t0 = now_ns()
+    let rng = LehmerRng(seed)
+    let stats = GraphStats()
+    let live_nodes: list[PageNode] = []
+    let wheel: list[PageNode] = []
+    build_initial_graph(init_nodes, live_nodes, wheel, rng, stats)
+    let t1 = now_ns()
+
+    for ep in 1..(epochs + 1) {
+        let evict_target = (batch_nodes * evict_pct) / 100
+        let target_comm = (ep - 1) % NUM_COMMUNITIES
+        live_nodes = evict_community_cohort(target_comm, evict_target, live_nodes, stats)
+        wheel = rebuild_wheel(live_nodes)
+
+        let n_live_before = len(live_nodes)
+        let init_rank = TOTAL_RANK / n_live_before
+        for _k in 0..batch_nodes {
+            let nid = stats.next_node_id
+            stats.next_node_id += 1
+            let comm = (target_comm + rng.next_mod(NUM_COMMUNITIES)) % NUM_COMMUNITIES
+            let node = PageNode(nid, comm, ep, init_rank)
+            stats.nodes_created += 1
+            attach_new_node(node, live_nodes, wheel, rng, stats)
+            append(live_nodes, node)
+            append(wheel, node)
+        }
+
+        run_pagerank_iters(live_nodes, pr_iters, stats)
+    }
+
+    let counts: list[int] = [0; 3]
+    let chk = verify_and_hash_graph(live_nodes, stats, counts)
+    chk = mix_hash(chk, counts[0])
+    chk = mix_hash(chk, counts[1])
+    chk = mix_hash(chk, counts[2])
+    chk = mix_hash(chk, stats.nodes_created)
+    chk = mix_hash(chk, stats.nodes_evicted)
+    chk = mix_hash(chk, stats.edges_created)
+    chk = mix_hash(chk, stats.edges_reciprocal)
+    chk = mix_hash(chk, stats.edges_cut)
+    chk = mix_hash(chk, stats.pr_sweeps)
+    chk = mix_hash(chk, stats.last_l1_residual)
+    chk = mix_hash(chk, stats.top_node_id)
+    chk = mix_hash(chk, stats.top_node_rank)
+    let t2 = now_ns()
+
+    out_times[0] = t0
+    out_times[1] = t1
+    out_times[2] = t2
+    out_stats[0] = counts[0]
+    out_stats[1] = counts[1]
+    out_stats[2] = stats.nodes_created
+    out_stats[3] = stats.nodes_evicted
+    out_stats[4] = stats.edges_created
+    out_stats[5] = stats.edges_reciprocal
+    out_stats[6] = stats.edges_cut
+    out_stats[7] = stats.pr_sweeps
+    out_stats[8] = stats.last_l1_residual
+    out_stats[9] = stats.top_node_id
+    out_stats[10] = stats.top_node_rank
+
+    live_nodes = []
+    wheel = []
+    return chk
+}
+
+fn run_once(
+    init_nodes: int,
+    batch_nodes: int,
+    epochs: int,
+    evict_pct: int,
+    pr_iters: int,
+    seed: int,
+    do_report: bool,
+) -> int {
+    let out_times: list[int] = [0; 3]
+    let out_stats: list[int] = [0; 11]
+    let chk = run_once_body(init_nodes, batch_nodes, epochs, evict_pct, pr_iters, seed, out_times, out_stats)
+    let _reclaimed = gc_collect()
+    let t3 = now_ns()
+
+    if do_report {
+        let build_us = float(out_times[1] - out_times[0]) / 1000.0
+        let work_us = float(out_times[2] - out_times[1]) / 1000.0
+        let drop_us = float(t3 - out_times[2]) / 1000.0
+        let total_us = float(t3 - out_times[0]) / 1000.0
+        print("PHASE_US", build_us, work_us, drop_us, total_us)
+        print(
+            "STATS",
+            out_stats[0],
+            out_stats[1],
+            out_stats[2],
+            out_stats[3],
+            out_stats[4],
+            out_stats[5],
+            out_stats[6],
+            out_stats[7],
+            out_stats[8],
+            out_stats[9],
+            out_stats[10],
+        )
+    }
+    return chk
+}
+
+fn arg_or_default(idx: int, default_val: int) -> int {
+    if arg_count() > idx {
+        return int(arg_at(idx))
+    }
+    return default_val
+}
+
+fn run_main() {
+    let samples = clamp_int(arg_or_default(1, 3), 1, 50)
+    let warmup = clamp_int(arg_or_default(2, 1), 0, 10)
+    let init_nodes = clamp_int(arg_or_default(3, 1200), 32, 50000)
+    let batch_nodes = clamp_int(arg_or_default(4, 250), 0, 20000)
+    let epochs = clamp_int(arg_or_default(5, 6), 1, 50)
+    let evict_pct = clamp_int(arg_or_default(6, 60), 0, 100)
+    let pr_iters = clamp_int(arg_or_default(7, 12), 1, 100)
+    let seed = arg_or_default(8, 19991101)
+
+    let ref_chk = -1
+    for _w in 0..warmup {
+        let c = run_once(init_nodes, batch_nodes, epochs, evict_pct, pr_iters, seed, false)
+        if ref_chk < 0 {
+            ref_chk = c
+        } elif c != ref_chk {
+            giveup "Non-deterministic checksum during warmup in dynamic_pagerank"
+        }
+    }
+
+    for _s in 0..samples {
+        let c = run_once(init_nodes, batch_nodes, epochs, evict_pct, pr_iters, seed, true)
+        if ref_chk < 0 {
+            ref_chk = c
+        } elif c != ref_chk {
+            giveup "Non-deterministic checksum during sample in dynamic_pagerank"
+        }
+    }
+
+    print("CHECKSUM", ref_chk)
+    print(
+        "RESULT",
+        samples,
+        init_nodes,
+        batch_nodes,
+        epochs,
+        evict_pct,
+        pr_iters,
+        seed,
+        ref_chk,
+        "verified=true",
+    )
+}
+
+run_main()

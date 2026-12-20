@@ -162,11 +162,15 @@ Options for build:
   --sscc-compress-scc       Opt-in SSCC mode: retain one representative per surviving cyclic SCC in S_old
   --sscc-compress-fvs       Opt-in SSCC mode (Major GC only): 3-color DFS-FVS safe witness compression (default: off)
   --sscc-adj=<legacy|csr>   Ablation: select GC subgraph adjacency representation (default: csr)
-  --sscc-major-budget=<coupled|decoupled|fixed>
+  --sscc-major-budget=<coupled|decoupled|fixed|anti-inversion>
                             Opt-in SSCC scheduling ablation: Major GC budget mode (default: coupled)
   --sscc-major-fixed-interval=<N>
                             Opt-in SSCC scheduling ablation: cycle-capable alloc interval for fixed Major (default: 0)
   --sscc-minor-backoff      Opt-in SSCC scheduling ablation: enable Minor empty-collection backoff (default: off)
+  --gc-budget-objects=<N>   Unified fixed memory-budget trigger: cycle-capable objects allocated (default: 0 = off)
+  --gc-budget-bytes=<N>     Unified fixed memory-budget trigger: cycle-capable bytes allocated (default: 0 = off)
+  --sscc-cascade=<dirty-seed|full-drain>
+                            SSCC Major GC cascade mode: O(k) dirty-seed (default) or naive full-drain ablation
   --sscc-diag-cycles        Opt-in SSCC mode: emit witness-site diagnostics when cycles are collected
   --no-scalar-ssa           Deprecated no-op (legacy scalar SSA pass removed; use --no-mid-opt)
   --no-inlining             Disable O2 helper inlining
@@ -594,7 +598,7 @@ fn apply_compile_flag(arg: &str, options: &mut talqor::CompilationOptions) -> bo
             Some(mode) => mode,
             None => {
                 eprintln!(
-                    "error: unknown --sscc-major-budget '{}' (expected coupled|decoupled|fixed)",
+                    "error: unknown --sscc-major-budget '{}' (expected coupled|decoupled|fixed|anti-inversion)",
                     value
                 );
                 process::exit(1);
@@ -609,6 +613,48 @@ fn apply_compile_flag(arg: &str, options: &mut talqor::CompilationOptions) -> bo
             Err(_) => {
                 eprintln!(
                     "error: invalid --sscc-major-fixed-interval '{}' (expected non-negative integer)",
+                    value
+                );
+                process::exit(1);
+            }
+        };
+        return true;
+    }
+
+    if let Some(value) = arg.strip_prefix("--gc-budget-objects=") {
+        options.runtime.gc_budget_objects = match value.parse::<u64>() {
+            Ok(n) => n,
+            Err(_) => {
+                eprintln!(
+                    "error: invalid --gc-budget-objects '{}' (expected non-negative integer)",
+                    value
+                );
+                process::exit(1);
+            }
+        };
+        return true;
+    }
+
+    if let Some(value) = arg.strip_prefix("--gc-budget-bytes=") {
+        options.runtime.gc_budget_bytes = match value.parse::<u64>() {
+            Ok(n) => n,
+            Err(_) => {
+                eprintln!(
+                    "error: invalid --gc-budget-bytes '{}' (expected non-negative integer)",
+                    value
+                );
+                process::exit(1);
+            }
+        };
+        return true;
+    }
+
+    if let Some(value) = arg.strip_prefix("--sscc-cascade=") {
+        options.runtime.sscc_cascade = match talqor::SsccCascadeMode::from_cli_value(value) {
+            Some(mode) => mode,
+            None => {
+                eprintln!(
+                    "error: unknown --sscc-cascade '{}' (expected dirty-seed|full-drain)",
                     value
                 );
                 process::exit(1);
@@ -1185,6 +1231,9 @@ fn aot_wrapper_source(options: &talqor::CompilationOptions) -> String {
     let sscc_major_budget = options.runtime.sscc_major_budget_abi_i64();
     let sscc_major_fixed = options.runtime.sscc_major_fixed_interval_abi_i64();
     let sscc_minor_backoff = options.runtime.sscc_minor_backoff_abi_i64();
+    let gc_budget_objects = options.runtime.gc_budget_objects_abi_i64();
+    let gc_budget_bytes = options.runtime.gc_budget_bytes_abi_i64();
+    let sscc_cascade = options.runtime.sscc_cascade_abi_i64();
     if matches!(options.runtime_counters, talqor::RuntimeCountersOutput::Json) {
         format!(
             "extern \"C\" {{\n\
@@ -1192,6 +1241,7 @@ fn aot_wrapper_source(options: &talqor::CompilationOptions) -> String {
              \x20   fn talqor_rt_configure_sscc(compress_scc: i64, diag_cycles: i64);\n\
              \x20   fn talqor_rt_configure_sscc_ext(compress_fvs: i64, adj_mode: i64);\n\
              \x20   fn talqor_rt_configure_sscc_schedule(major_budget_mode: i64, fixed_alloc_interval: i64, minor_backoff: i64);\n\
+             \x20   fn talqor_rt_configure_gc_budget(budget_objects: i64, budget_bytes: i64, sscc_cascade_mode: i64);\n\
              \x20   fn talqor_rt_apply_env_overrides();\n\
              \x20   fn talqor_runtime_counters_reset();\n\
              \x20   fn talqor_runtime_counters_enable(enabled: i64);\n\
@@ -1204,6 +1254,7 @@ fn aot_wrapper_source(options: &talqor::CompilationOptions) -> String {
              \x20       talqor_rt_configure_sscc({sscc_compress}, {sscc_diag});\n\
              \x20       talqor_rt_configure_sscc_ext({sscc_fvs}, {gc_adj});\n\
              \x20       talqor_rt_configure_sscc_schedule({sscc_major_budget}, {sscc_major_fixed}, {sscc_minor_backoff});\n\
+             \x20       talqor_rt_configure_gc_budget({gc_budget_objects}, {gc_budget_bytes}, {sscc_cascade});\n\
              \x20       talqor_rt_apply_env_overrides();\n\
              \x20       talqor_runtime_counters_reset();\n\
              \x20       talqor_runtime_counters_enable(1);\n\
@@ -1220,6 +1271,7 @@ fn aot_wrapper_source(options: &talqor::CompilationOptions) -> String {
              \x20   fn talqor_rt_configure_sscc(compress_scc: i64, diag_cycles: i64);\n\
              \x20   fn talqor_rt_configure_sscc_ext(compress_fvs: i64, adj_mode: i64);\n\
              \x20   fn talqor_rt_configure_sscc_schedule(major_budget_mode: i64, fixed_alloc_interval: i64, minor_backoff: i64);\n\
+             \x20   fn talqor_rt_configure_gc_budget(budget_objects: i64, budget_bytes: i64, sscc_cascade_mode: i64);\n\
              \x20   fn talqor_rt_apply_env_overrides();\n\
              \x20   fn __talqor_main();\n\
              }}\n\
@@ -1229,6 +1281,7 @@ fn aot_wrapper_source(options: &talqor::CompilationOptions) -> String {
              \x20       talqor_rt_configure_sscc({sscc_compress}, {sscc_diag});\n\
              \x20       talqor_rt_configure_sscc_ext({sscc_fvs}, {gc_adj});\n\
              \x20       talqor_rt_configure_sscc_schedule({sscc_major_budget}, {sscc_major_fixed}, {sscc_minor_backoff});\n\
+             \x20       talqor_rt_configure_gc_budget({gc_budget_objects}, {gc_budget_bytes}, {sscc_cascade});\n\
              \x20       talqor_rt_apply_env_overrides();\n\
              \x20       __talqor_main();\n\
              \x20   }}\n\
@@ -1661,5 +1714,21 @@ mod runtime_lto_tests {
         assert!(layer2_off.runtime.sscc_minor_backoff);
         let sched_wrapper = aot_wrapper_source(&layer2_off);
         assert!(sched_wrapper.contains("talqor_rt_configure_sscc_schedule(2, 4096, 1);"));
+        assert!(sched_wrapper.contains("talqor_rt_configure_gc_budget(0, 0, 0);"));
+
+        assert!(apply_compile_flag("--sscc-major-budget=anti-inversion", &mut layer2_off));
+        assert!(apply_compile_flag("--gc-budget-objects=50000", &mut layer2_off));
+        assert!(apply_compile_flag("--gc-budget-bytes=2097152", &mut layer2_off));
+        assert!(apply_compile_flag("--sscc-cascade=full-drain", &mut layer2_off));
+        assert_eq!(
+            layer2_off.runtime.sscc_major_budget,
+            talqor::SsccMajorBudgetMode::AntiInversion
+        );
+        assert_eq!(layer2_off.runtime.gc_budget_objects, 50000);
+        assert_eq!(layer2_off.runtime.gc_budget_bytes, 2097152);
+        assert_eq!(layer2_off.runtime.sscc_cascade, talqor::SsccCascadeMode::FullDrain);
+        let budget_wrapper = aot_wrapper_source(&layer2_off);
+        assert!(budget_wrapper.contains("talqor_rt_configure_sscc_schedule(3, 4096, 1);"));
+        assert!(budget_wrapper.contains("talqor_rt_configure_gc_budget(50000, 2097152, 1);"));
     }
 }

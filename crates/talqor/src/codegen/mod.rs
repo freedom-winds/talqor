@@ -578,6 +578,7 @@ impl<M: Module> CraneliftCompiler<M> {
             ("talqor_rt_configure_sscc", &[I64, I64], None),
             ("talqor_rt_configure_sscc_ext", &[I64, I64], None),
             ("talqor_rt_configure_sscc_schedule", &[I64, I64, I64], None),
+            ("talqor_rt_configure_gc_budget", &[I64, I64, I64], None),
             ("talqor_rt_apply_env_overrides", &[], None),
             ("talqor_runtime_counters_enable", &[I64], None),
             ("talqor_runtime_counters_reset", &[], None),
@@ -1535,6 +1536,10 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
     jit_builder.symbol(
         "talqor_rt_configure_sscc_schedule",
         runtime::talqor_rt_configure_sscc_schedule as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_rt_configure_gc_budget",
+        runtime::talqor_rt_configure_gc_budget as *const u8,
     );
     jit_builder.symbol(
         "talqor_rt_apply_env_overrides",

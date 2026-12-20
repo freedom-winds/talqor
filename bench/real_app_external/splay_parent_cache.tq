@@ -1,0 +1,682 @@
+// External Benchmark (Group A-3): Sleator-Tarjan Splay Tree LRU Key-Value Cache
+//
+// External provenance:
+//   - Daniel Dominic Sleator and Robert Endre Tarjan,
+//     "Self-Adjusting Binary Search Trees," Journal of the ACM (JACM),
+//     32(3):652-686, July 1985. DOI: 10.1145/3828.3835.
+//
+// Object-graph structure (genuine strong cyclic references):
+//   - Every `SplayNode` maintains bidirectional strong tree links (`left`, `right`,
+//     `parent` forming parent-child 2-cycles on every tree edge), circular
+//     doubly-linked LRU sentinel ring links (`lru_prev`, `lru_next`), and a
+//     strong 2-cycle to its payload descriptor (`SplayNode.entry <-> CacheEntry.owner`).
+//   - Every `get`, `put`, and `erase` performs bottom-up Sleator-Tarjan splaying
+//     (`zig`, `zig-zig`, `zig-zag`), generating intense pointer-overwrite and
+//     parent-child 2-cycle mutation churn.
+//   - LRU eviction and explicit `erase` unlink the victim from the tree and LRU
+//     ring without breaking `victim <-> victim.entry`, producing genuine
+//     unreachable cyclic garbage continuously throughout steady state.
+//
+// Exact 64-bit integer arithmetic:
+//   - Park-Miller Lehmer PRNG with drifting 80/20 hot/cold workload phases.
+//   - Bit-for-bit parity with `splay_parent_cache.cpp`.
+//
+// CLI arguments:
+//   arg 1: samples   (default 3)
+//   arg 2: warmup    (default 1)
+//   arg 3: capacity  (default 4096)
+//   arg 4: key_space (default 16384)
+//   arg 5: ops       (default 120000)
+//   arg 6: seed      (default 19850701)
+
+from sys import arg_count, arg_at
+from time import now_ns
+
+const MASK30 = 1073741823
+const PM_IA = 16807
+const PM_IM = 2147483647
+const PM_IQ = 127773
+const PM_IR = 2836
+
+fn bit_xor(a: int, b: int) -> int {
+    return (a | b) - (a & b)
+}
+
+fn mix_hash(acc: int, val: int) -> int {
+    let v = val & MASK30
+    let h = (bit_xor(acc, v) * 265443576) & MASK30
+    h = (bit_xor(h, h >> 11) + v + 1315423911) & MASK30
+    return h
+}
+
+fn clamp_int(v: int, lo: int, hi: int) -> int {
+    if v < lo {
+        return lo
+    }
+    if v > hi {
+        return hi
+    }
+    return v
+}
+
+class LehmerRng {
+    seed: int
+
+    fn _init(seed: int) {
+        let s = seed % PM_IM
+        if s <= 0 {
+            s = 123456789
+        }
+        self.seed = s
+    }
+
+    fn next_int() -> int {
+        let k = self.seed / PM_IQ
+        let s = PM_IA * (self.seed - k * PM_IQ) - PM_IR * k
+        if s < 0 {
+            s = s + PM_IM
+        }
+        self.seed = s
+        return s
+    }
+
+    fn next_mod(m: int) -> int {
+        if m <= 1 {
+            return 0
+        }
+        return self.next_int() % m
+    }
+}
+
+class CacheEntry {
+    value: int
+    version: int
+    owner: SplayNode? = none
+
+    fn _init(value: int, version: int) {
+        self.value = value
+        self.version = version
+        self.owner = none
+    }
+}
+
+class SplayNode {
+    key: int
+    left: SplayNode? = none
+    right: SplayNode? = none
+    parent: SplayNode? = none
+    lru_prev: SplayNode? = none
+    lru_next: SplayNode? = none
+    entry: CacheEntry
+
+    fn _init(key: int, entry: CacheEntry) {
+        self.key = key
+        self.left = none
+        self.right = none
+        self.parent = none
+        self.lru_prev = none
+        self.lru_next = none
+        self.entry = entry
+    }
+}
+
+class CacheStats {
+    hits: int
+    misses: int
+    puts: int
+    updates: int
+    evictions: int
+    erases: int
+    erase_misses: int
+    rotations: int
+    zigs: int
+    zig_zigs: int
+    zig_zags: int
+    value_sum: int
+
+    fn _init() {
+        self.hits = 0
+        self.misses = 0
+        self.puts = 0
+        self.updates = 0
+        self.evictions = 0
+        self.erases = 0
+        self.erase_misses = 0
+        self.rotations = 0
+        self.zigs = 0
+        self.zig_zags = 0
+        self.zig_zigs = 0
+        self.value_sum = 0
+    }
+}
+
+fn req_node(n: SplayNode?) -> SplayNode {
+    if n != none {
+        return n
+    }
+    giveup "Unexpected null SplayNode pointer"
+}
+
+class SplayCache {
+    root: SplayNode? = none
+    lru_head: SplayNode
+    capacity: int
+    size: int
+    next_version: int
+    stats: CacheStats
+
+    fn _init(capacity: int, stats: CacheStats) {
+        let sentinel_entry = CacheEntry(0, 0)
+        let sentinel = SplayNode(-1, sentinel_entry)
+        sentinel_entry.owner = sentinel
+        sentinel.lru_prev = sentinel
+        sentinel.lru_next = sentinel
+        self.root = none
+        self.lru_head = sentinel
+        self.capacity = capacity
+        self.size = 0
+        self.next_version = 1
+        self.stats = stats
+    }
+
+    fn lru_push_front(node: SplayNode) {
+        let first = req_node(self.lru_head.lru_next)
+        node.lru_prev = self.lru_head
+        node.lru_next = first
+        first.lru_prev = node
+        self.lru_head.lru_next = node
+    }
+
+    fn lru_unlink(node: SplayNode) {
+        let p = req_node(node.lru_prev)
+        let n = req_node(node.lru_next)
+        p.lru_next = n
+        n.lru_prev = p
+        node.lru_prev = none
+        node.lru_next = none
+    }
+
+    fn lru_move_front(node: SplayNode) {
+        if req_node(self.lru_head.lru_next) == node {
+            return
+        }
+        self.lru_unlink(node)
+        self.lru_push_front(node)
+    }
+
+    fn rotate_up(x: SplayNode) {
+        let p = req_node(x.parent)
+        let g = p.parent
+        if p.left == x {
+            let b = x.right
+            x.right = p
+            p.left = b
+            if b != none {
+                req_node(b).parent = p
+            }
+        } else {
+            let b = x.left
+            x.left = p
+            p.right = b
+            if b != none {
+                req_node(b).parent = p
+            }
+        }
+        x.parent = g
+        p.parent = x
+        if g == none {
+            self.root = x
+        } else {
+            let gn = req_node(g)
+            if gn.left == p {
+                gn.left = x
+            } else {
+                gn.right = x
+            }
+        }
+        self.stats.rotations += 1
+    }
+
+    fn splay(x: SplayNode) {
+        while x.parent != none {
+            let p = req_node(x.parent)
+            let g = p.parent
+            if g == none {
+                self.stats.zigs += 1
+                self.rotate_up(x)
+            } else {
+                let gn = req_node(g)
+                if (gn.left == p && p.left == x) || (gn.right == p && p.right == x) {
+                    self.stats.zig_zigs += 1
+                    self.rotate_up(p)
+                    self.rotate_up(x)
+                } else {
+                    self.stats.zig_zags += 1
+                    self.rotate_up(x)
+                    self.rotate_up(x)
+                }
+            }
+        }
+    }
+
+    fn find_and_splay(key: int) -> SplayNode? {
+        let cur = self.root
+        let last: SplayNode? = none
+        while cur != none {
+            let cn = req_node(cur)
+            last = cn
+            if key == cn.key {
+                self.splay(cn)
+                return cn
+            } elif key < cn.key {
+                cur = cn.left
+            } else {
+                cur = cn.right
+            }
+        }
+        if last != none {
+            self.splay(req_node(last))
+        }
+        return none
+    }
+
+    fn detach_node(victim: SplayNode) {
+        self.splay(victim)
+        let left_sub = victim.left
+        let right_sub = victim.right
+        victim.left = none
+        victim.right = none
+        victim.parent = none
+
+        if left_sub == none {
+            self.root = right_sub
+            if right_sub != none {
+                req_node(right_sub).parent = none
+            }
+        } elif right_sub == none {
+            let ln = req_node(left_sub)
+            self.root = ln
+            ln.parent = none
+        } else {
+            let ln = req_node(left_sub)
+            let rn = req_node(right_sub)
+            ln.parent = none
+            rn.parent = none
+            self.root = ln
+            let max_left = ln
+            while max_left.right != none {
+                max_left = req_node(max_left.right)
+            }
+            self.splay(max_left)
+            max_left.right = rn
+            rn.parent = max_left
+        }
+        self.lru_unlink(victim)
+        self.size -= 1
+        // `victim.entry.owner` intentionally remains pointing to `victim` so
+        // Talqor's cycle collector reclaims the detached 2-cycle automatically.
+    }
+
+    fn get(key: int) -> int {
+        let found = self.find_and_splay(key)
+        if found == none {
+            self.stats.misses += 1
+            return -1
+        }
+        let n = req_node(found)
+        self.lru_move_front(n)
+        self.stats.hits += 1
+        let val = n.entry.value
+        self.stats.value_sum = (self.stats.value_sum + val) & MASK30
+        return val
+    }
+
+    fn put(key: int, val: int) {
+        let ver = self.next_version
+        self.next_version += 1
+
+        if self.root == none {
+            let ent = CacheEntry(val, ver)
+            let n = SplayNode(key, ent)
+            ent.owner = n
+            self.root = n
+            self.lru_push_front(n)
+            self.size = 1
+            self.stats.puts += 1
+            return
+        }
+
+        let found = self.find_and_splay(key)
+        if found != none {
+            let n = req_node(found)
+            n.entry.value = val
+            n.entry.version = ver
+            self.lru_move_front(n)
+            self.stats.updates += 1
+            return
+        }
+
+        // `find_and_splay` left the closest key splayed at `self.root`.
+        let r = req_node(self.root)
+        let ent = CacheEntry(val, ver)
+        let n = SplayNode(key, ent)
+        ent.owner = n
+        if key < r.key {
+            n.left = r.left
+            if n.left != none {
+                req_node(n.left).parent = n
+            }
+            n.right = r
+            r.left = none
+            r.parent = n
+        } else {
+            n.right = r.right
+            if n.right != none {
+                req_node(n.right).parent = n
+            }
+            n.left = r
+            r.right = none
+            r.parent = n
+        }
+        self.root = n
+        self.lru_push_front(n)
+        self.size += 1
+        self.stats.puts += 1
+
+        if self.size > self.capacity {
+            let victim = req_node(self.lru_head.lru_prev)
+            self.detach_node(victim)
+            self.stats.evictions += 1
+        }
+    }
+
+    fn erase(key: int) -> bool {
+        let found = self.find_and_splay(key)
+        if found == none {
+            self.stats.erase_misses += 1
+            return false
+        }
+        self.detach_node(req_node(found))
+        self.stats.erases += 1
+        return true
+    }
+}
+
+fn verify_cache(cache: SplayCache) -> int {
+    if cache.size > cache.capacity || cache.size < 0 {
+        giveup "Cache size out of bounds in splay_parent_cache"
+    }
+    if cache.root != none && req_node(cache.root).parent != none {
+        giveup "Splay root has non-null parent in splay_parent_cache"
+    }
+
+    // Iterative in-order traversal checking BST ordering, parent symmetry, and owner 2-cycles.
+    let stack: list[SplayNode] = []
+    let sp = 0
+    let cur = cache.root
+    let prev_key = -1
+    let have_prev = false
+    let tree_count = 0
+    let h = 23
+
+    while cur != none || sp > 0 {
+        while cur != none {
+            let cn = req_node(cur)
+            if sp < len(stack) {
+                stack[sp] = cn
+            } else {
+                append(stack, cn)
+            }
+            sp += 1
+            if cn.left != none {
+                let ln = req_node(cn.left)
+                if ln.parent != cn {
+                    giveup "Left child parent symmetry violated in splay_parent_cache"
+                }
+            }
+            if cn.right != none {
+                let rn = req_node(cn.right)
+                if rn.parent != cn {
+                    giveup "Right child parent symmetry violated in splay_parent_cache"
+                }
+            }
+            if cn.entry.owner != cn {
+                giveup "CacheEntry owner symmetry violated in splay_parent_cache"
+            }
+            cur = cn.left
+        }
+        sp -= 1
+        let node = stack[sp]
+        if have_prev && node.key <= prev_key {
+            giveup "BST strict ordering violated in splay_parent_cache"
+        }
+        prev_key = node.key
+        have_prev = true
+        tree_count += 1
+        h = mix_hash(h, node.key)
+        h = mix_hash(h, node.entry.value)
+        cur = node.right
+    }
+
+    if tree_count != cache.size {
+        giveup "Tree node count != cache.size in splay_parent_cache"
+    }
+
+    // Verify circular doubly-linked LRU sentinel ring invariants.
+    let lru_count = 0
+    let lcur = req_node(cache.lru_head.lru_next)
+    let prev_l = cache.lru_head
+    while lcur != cache.lru_head {
+        if lcur.lru_prev != prev_l {
+            giveup "LRU prev link symmetry violated in splay_parent_cache"
+        }
+        lru_count += 1
+        if lru_count > cache.size {
+            giveup "LRU ring exceeded cache.size in splay_parent_cache"
+        }
+        if lru_count <= 16 || (lru_count % 64) == 0 {
+            h = mix_hash(h, lcur.key)
+        }
+        prev_l = lcur
+        lcur = req_node(lcur.lru_next)
+    }
+    if cache.lru_head.lru_prev != prev_l {
+        giveup "LRU sentinel prev link mismatch in splay_parent_cache"
+    }
+    if lru_count != cache.size {
+        giveup "LRU node count != cache.size in splay_parent_cache"
+    }
+
+    return h
+}
+
+fn draw_key(rng: LehmerRng, key_space: int, hot_base: int, hot_span: int) -> int {
+    let pick = rng.next_mod(100)
+    if pick < 80 {
+        return (hot_base + rng.next_mod(hot_span)) % key_space
+    }
+    return rng.next_mod(key_space)
+}
+
+fn run_once_body(
+    capacity: int,
+    key_space: int,
+    ops: int,
+    seed: int,
+    out_times: list[int],
+    out_stats: list[int],
+) -> int {
+    let t0 = now_ns()
+    let rng = LehmerRng(seed)
+    let stats = CacheStats()
+    let cache = SplayCache(capacity, stats)
+
+    // Pre-populate half of cache capacity during build phase.
+    let init_fill = capacity / 2
+    for i in 0..init_fill {
+        let k = rng.next_mod(key_space)
+        cache.put(k, (k * 37 + i + 11) & MASK30)
+    }
+    let t1 = now_ns()
+
+    let hot_span = capacity / 4
+    if hot_span < 8 {
+        hot_span = 8
+    }
+    if hot_span > key_space {
+        hot_span = key_space
+    }
+    let phase_len = ops / 4
+    if phase_len < 1 {
+        phase_len = 1
+    }
+    let hot_base = 0
+    let shift_step = key_space / 3
+    if shift_step < 1 {
+        shift_step = 1
+    }
+
+    let chk = 67
+    for step in 0..ops {
+        if step > 0 && (step % phase_len) == 0 {
+            hot_base = (hot_base + shift_step) % key_space
+            chk = mix_hash(chk, cache.size)
+            chk = mix_hash(chk, stats.evictions)
+        }
+        let op_roll = rng.next_mod(100)
+        let k = draw_key(rng, key_space, hot_base, hot_span)
+        if op_roll < 60 {
+            let v = cache.get(k)
+            if v >= 0 && (step % 32) == 0 {
+                chk = mix_hash(chk, v)
+            }
+        } elif op_roll < 90 {
+            let v = (k * 131 + step * 17 + 7) & MASK30
+            cache.put(k, v)
+        } else {
+            let _ok = cache.erase(k)
+        }
+    }
+
+    let tree_hash = verify_cache(cache)
+    chk = mix_hash(chk, tree_hash)
+    chk = mix_hash(chk, cache.size)
+    chk = mix_hash(chk, stats.hits)
+    chk = mix_hash(chk, stats.misses)
+    chk = mix_hash(chk, stats.puts)
+    chk = mix_hash(chk, stats.updates)
+    chk = mix_hash(chk, stats.evictions)
+    chk = mix_hash(chk, stats.erases)
+    chk = mix_hash(chk, stats.rotations)
+    chk = mix_hash(chk, stats.zigs)
+    chk = mix_hash(chk, stats.zig_zigs)
+    chk = mix_hash(chk, stats.zig_zags)
+    chk = mix_hash(chk, stats.value_sum)
+    let t2 = now_ns()
+
+    out_times[0] = t0
+    out_times[1] = t1
+    out_times[2] = t2
+    out_stats[0] = cache.size
+    out_stats[1] = stats.hits
+    out_stats[2] = stats.misses
+    out_stats[3] = stats.puts
+    out_stats[4] = stats.updates
+    out_stats[5] = stats.evictions
+    out_stats[6] = stats.erases
+    out_stats[7] = stats.rotations
+    out_stats[8] = stats.zig_zigs
+    out_stats[9] = stats.zig_zags
+    out_stats[10] = stats.value_sum
+
+    // Drop root and LRU sentinel ring; Talqor's cycle collector automatically
+    // reclaims all bidirectional tree, LRU, and owner 2-cycles.
+    cache.root = none
+    return chk
+}
+
+fn run_once(
+    capacity: int,
+    key_space: int,
+    ops: int,
+    seed: int,
+    do_report: bool,
+) -> int {
+    let out_times: list[int] = [0; 3]
+    let out_stats: list[int] = [0; 11]
+    let chk = run_once_body(capacity, key_space, ops, seed, out_times, out_stats)
+    let _reclaimed = gc_collect()
+    let t3 = now_ns()
+
+    if do_report {
+        let build_us = float(out_times[1] - out_times[0]) / 1000.0
+        let work_us = float(out_times[2] - out_times[1]) / 1000.0
+        let drop_us = float(t3 - out_times[2]) / 1000.0
+        let total_us = float(t3 - out_times[0]) / 1000.0
+        print("PHASE_US", build_us, work_us, drop_us, total_us)
+        print(
+            "STATS",
+            out_stats[0],
+            out_stats[1],
+            out_stats[2],
+            out_stats[3],
+            out_stats[4],
+            out_stats[5],
+            out_stats[6],
+            out_stats[7],
+            out_stats[8],
+            out_stats[9],
+            out_stats[10],
+        )
+    }
+    return chk
+}
+
+fn arg_or_default(idx: int, default_val: int) -> int {
+    if arg_count() > idx {
+        return int(arg_at(idx))
+    }
+    return default_val
+}
+
+fn run_main() {
+    let samples = clamp_int(arg_or_default(1, 3), 1, 50)
+    let warmup = clamp_int(arg_or_default(2, 1), 0, 10)
+    let capacity = clamp_int(arg_or_default(3, 4096), 16, 200000)
+    let key_space = clamp_int(arg_or_default(4, 16384), 16, 1000000)
+    let ops = clamp_int(arg_or_default(5, 120000), 100, 2000000)
+    let seed = arg_or_default(6, 19850701)
+
+    let ref_chk = -1
+    for _w in 0..warmup {
+        let c = run_once(capacity, key_space, ops, seed, false)
+        if ref_chk < 0 {
+            ref_chk = c
+        } elif c != ref_chk {
+            giveup "Non-deterministic checksum during warmup in splay_parent_cache"
+        }
+    }
+
+    for _s in 0..samples {
+        let c = run_once(capacity, key_space, ops, seed, true)
+        if ref_chk < 0 {
+            ref_chk = c
+        } elif c != ref_chk {
+            giveup "Non-deterministic checksum during sample in splay_parent_cache"
+        }
+    }
+
+    print("CHECKSUM", ref_chk)
+    print(
+        "RESULT",
+        samples,
+        capacity,
+        key_space,
+        ops,
+        seed,
+        ref_chk,
+        "verified=true",
+    )
+}
+
+run_main()

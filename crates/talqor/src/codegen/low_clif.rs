@@ -1550,7 +1550,7 @@ impl<'a, M: Module> LowClifEnv<'a, M> {
                     root_val,
                     b.site_id,
                     self.sscc_flags.diag_cycles,
-                    true,
+                    self.codegen_cfg.inline_arc_fast_paths,
                 );
             }
         }
@@ -1631,7 +1631,7 @@ impl<'a, M: Module> LowClifEnv<'a, M> {
                 rx_val,
                 site_id,
                 self.sscc_flags.diag_cycles,
-                allow_inline,
+                allow_inline && self.codegen_cfg.inline_arc_fast_paths,
             );
         }
     }
@@ -2168,7 +2168,7 @@ impl<'a, M: Module> LowClifEnv<'a, M> {
                     base_val,
                     site_id,
                     self.sscc_flags.diag_cycles,
-                    true,
+                    self.codegen_cfg.inline_arc_fast_paths,
                 );
             }
         };
@@ -2542,7 +2542,7 @@ impl<'a, M: Module> LowClifEnv<'a, M> {
                     list_val,
                     site_id,
                     self.sscc_flags.diag_cycles,
-                    true,
+                    self.codegen_cfg.inline_arc_fast_paths,
                 );
             }
         };

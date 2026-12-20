@@ -81,6 +81,16 @@ fn propagate_function(
                     }
 
                     kill_local_and_dependents(&mut env, *dst);
+                    if let MirRValue::RuntimeCall {
+                        func: callee, args, ..
+                    } = &rewritten
+                    {
+                        if callee == "talqor_arc_release" {
+                            if let Some(MirOperand::Local(released)) = args.get(1) {
+                                kill_local_and_dependents(&mut env, *released);
+                            }
+                        }
+                    }
                     record_known_value(
                         &mut env,
                         *dst,
@@ -295,7 +305,9 @@ fn record_known_value(
         MirRValue::Use(MirOperand::Local(src)) if *src != dst => {
             let involves_arc_ptr =
                 arc_managed_locals.contains(&dst) || arc_managed_locals.contains(src);
-            if involves_arc_ptr && moved_locals.contains(src) != moved_locals.contains(&dst) {
+            if involves_arc_ptr
+                && (!moved_locals.contains(&dst) || !moved_locals.contains(src))
+            {
                 None
             } else {
                 Some(KnownValue::Copy(*src))
@@ -545,7 +557,7 @@ fn fold_pow_float(left: &MirOperand, right: &MirOperand) -> Option<MirRValue> {
 #[cfg(test)]
 mod tests {
     use crate::hir::ModuleResolutionContext;
-    use crate::mir::MirBuilder;
+    use crate::mir::{MirBlock, MirBuilder};
 
     use super::*;
     use crate::mir::opt::{optimize_module, verify_module, OptLevel, OptimizeOptions};
@@ -802,6 +814,109 @@ mod tests {
             externs: vec![],
             type_layouts: Default::default(),
         };
+        let mut ctx = PassContext::new(OptLevel::O1);
+        assert!(!LocalConstCopyPropPass.run(&mut module, &mut ctx).changed);
+    }
+
+    #[test]
+    fn const_prop_does_not_alias_owning_arc_copy_or_survive_release() {
+        let node_ty = TyKind::Nullable(Box::new(TyKind::Class("City".to_string())));
+        let mut module = crate::mir::MirModule {
+            functions: vec![MirFunction {
+                name: "owning_alias".to_string(),
+                sig: crate::mir::MirFuncSig {
+                    params: vec![node_ty.clone()],
+                    return_ty: TyKind::Void,
+                },
+                locals: vec![
+                    crate::mir::MirLocal { id: 0, name: "node".to_string(), ty: node_ty.clone() },
+                    crate::mir::MirLocal { id: 1, name: "_ret".to_string(), ty: TyKind::Void },
+                    crate::mir::MirLocal { id: 2, name: "cur".to_string(), ty: node_ty.clone() },
+                    crate::mir::MirLocal { id: 3, name: "_rel".to_string(), ty: TyKind::Void },
+                    crate::mir::MirLocal { id: 4, name: "_use".to_string(), ty: TyKind::Int64 },
+                    crate::mir::MirLocal { id: 5, name: "b_src".to_string(), ty: node_ty.clone() },
+                    crate::mir::MirLocal { id: 6, name: "b_dst".to_string(), ty: node_ty },
+                    crate::mir::MirLocal { id: 7, name: "_rel_b".to_string(), ty: TyKind::Void },
+                    crate::mir::MirLocal { id: 8, name: "_use_b".to_string(), ty: TyKind::Int64 },
+                ],
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![
+                        MirStmt::Assign(
+                            1,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_arc_retain".to_string(),
+                                args: vec![
+                                    MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
+                                    MirOperand::Local(0),
+                                ],
+                                arg_types: vec![TyKind::Int64, TyKind::Int64],
+                                ret_ty: TyKind::Void,
+                            },
+                        ),
+                        MirStmt::Assign(2, MirRValue::Use(MirOperand::Local(0))),
+                        MirStmt::Assign(
+                            3,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_arc_release".to_string(),
+                                args: vec![
+                                    MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
+                                    MirOperand::Local(0),
+                                ],
+                                arg_types: vec![TyKind::Int64, TyKind::Int64],
+                                ret_ty: TyKind::Void,
+                            },
+                        ),
+                        MirStmt::Assign(
+                            4,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_intrinsic_mem_load_i64".to_string(),
+                                args: vec![
+                                    MirOperand::Local(2),
+                                    MirOperand::ConstInt(24),
+                                    MirOperand::ConstInt(1),
+                                ],
+                                arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                                ret_ty: TyKind::Int64,
+                            },
+                        ),
+                        MirStmt::Assign(6, MirRValue::Use(MirOperand::Local(5))),
+                        MirStmt::Assign(
+                            7,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_arc_release".to_string(),
+                                args: vec![
+                                    MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
+                                    MirOperand::Local(5),
+                                ],
+                                arg_types: vec![TyKind::Int64, TyKind::Int64],
+                                ret_ty: TyKind::Void,
+                            },
+                        ),
+                        MirStmt::Assign(
+                            8,
+                            MirRValue::RuntimeCall {
+                                func: "talqor_intrinsic_mem_load_i64".to_string(),
+                                args: vec![
+                                    MirOperand::Local(6),
+                                    MirOperand::ConstInt(24),
+                                    MirOperand::ConstInt(1),
+                                ],
+                                arg_types: vec![TyKind::Int64, TyKind::Int64, TyKind::Int64],
+                                ret_ty: TyKind::Int64,
+                            },
+                        ),
+                    ],
+                    terminator: Some(MirTerminator::ReturnVoid),
+                }],
+                is_closure_body: false,
+                is_async_resume: false,
+                moved_locals: HashSet::from([5, 6]),
+            }],
+            externs: vec![],
+            type_layouts: Default::default(),
+        };
+
         let mut ctx = PassContext::new(OptLevel::O1);
         assert!(!LocalConstCopyPropPass.run(&mut module, &mut ctx).changed);
     }

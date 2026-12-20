@@ -1,0 +1,1056 @@
+// External Benchmark (Group B.2): Chaff-Style 2-Watched-Literal CDCL SAT Solver
+//
+// External provenance:
+//   - Matthew W. Moskewicz, Conor F. Madigan, Ying Zhao, Lintao Zhang, and
+//     Sharad Malik, "Chaff: Engineering an Efficient SAT Solver,"
+//     Proc. 38th ACM/IEEE Design Automation Conference (DAC '01), pp. 530-535, 2001.
+//     DOI: 10.1145/378239.379017.
+//   - Joao P. Marques-Silva and Karem A. Sakallah, "GRASP: A Search Algorithm for
+//     Propositional Satisfiability," IEEE Trans. Computers, 48(5):506-521, May 1999.
+//
+// Object-graph structure (genuine strong bidirectional cyclic watch graph):
+//   - Every `VarNode` owns two circular doubly-linked sentinel watch rings
+//     (`watch_pos`, `watch_neg`) of `WatchNode` objects.
+//   - Every `Clause` (length >= 2) holds strong pointers `w0`, `w1` to its two
+//     `WatchNode`s, while each `WatchNode` holds strong back-pointers `clause`
+//     (2-cycle) and `owner` (3-cycle through `VarNode -> WatchList -> WatchNode -> VarNode`).
+//   - Trail assignments hold `VarNode.reason -> Clause` (implication-graph cycles).
+//   - Periodic `reduce_db()` evicts unlocked low-activity / high-LBD learned
+//     clauses by splicing `w0`/`w1` out of the variable watch rings while leaving
+//     their internal `Clause <-> WatchNode` 2-cycles intact (genuine unreachable
+//     cyclic garbage reclaimed mid-run).
+//
+// Deterministic CNF workload suite (no floating point; bit-exact C++17 parity):
+//   - Cycles across: (0) Pigeonhole Principle PHP(p, p-1) [UNSAT],
+//     (1) Graph 3-Coloring [SAT planted & UNSAT 4-clique-augmented],
+//     (2) Near-threshold Random 3-SAT (ratio 4.25).
+//   - Verifies every SAT model against all original clauses and verifies UNSAT
+//     derives a level-0 contradiction.
+//
+// CLI arguments:
+//   arg 1: samples       (default 3)
+//   arg 2: warmup        (default 1)
+//   arg 3: num_instances (default 15)
+//   arg 4: sat_vars      (default 60; variables per random 3-SAT instance)
+//   arg 5: php_holes     (default 6; PHP(p, p-1) -> p*(p-1) variables)
+//   arg 6: seed          (default 20010618)
+
+from sys import arg_count, arg_at
+from time import now_ns
+
+const MASK30 = 1073741823
+const ACTIVITY_RESCALE_LIMIT = 1000000000
+const INITIAL_VAR_INC = 1024
+const INITIAL_CLAUSE_INC = 1024
+
+const PM_IA = 16807
+const PM_IM = 2147483647
+const PM_IQ = 127773
+const PM_IR = 2836
+
+fn bit_xor(a: int, b: int) -> int {
+    return (a | b) - (a & b)
+}
+
+fn mix_hash(acc: int, val: int) -> int {
+    let v = val & MASK30
+    let h = (bit_xor(acc, v) * 265443576) & MASK30
+    h = (bit_xor(h, h >> 11) + v + 1315423911) & MASK30
+    return h
+}
+
+fn clamp_int(v: int, lo: int, hi: int) -> int {
+    if v < lo {
+        return lo
+    }
+    if v > hi {
+        return hi
+    }
+    return v
+}
+
+fn lit_pos(v: int) -> int {
+    return v * 2
+}
+
+fn lit_neg_var(v: int) -> int {
+    return v * 2 + 1
+}
+
+fn lit_var(lit: int) -> int {
+    return lit >> 1
+}
+
+fn lit_sign(lit: int) -> int {
+    return lit & 1
+}
+
+fn lit_neg(lit: int) -> int {
+    return bit_xor(lit, 1)
+}
+
+fn luby(y: int) -> int {
+    let size = 1
+    let seq = 0
+    while size < y + 1 {
+        seq += 1
+        size = 2 * size + 1
+    }
+    let cur = y
+    while size - 1 != cur {
+        size = (size - 1) >> 1
+        seq -= 1
+        cur = cur % size
+    }
+    return 1 << seq
+}
+
+class LehmerRng {
+    seed: int
+
+    fn _init(seed: int) {
+        let s = seed % PM_IM
+        if s <= 0 {
+            s = 123456789
+        }
+        self.seed = s
+    }
+
+    fn next_int() -> int {
+        let k = self.seed / PM_IQ
+        let s = PM_IA * (self.seed - k * PM_IQ) - PM_IR * k
+        if s < 0 {
+            s = s + PM_IM
+        }
+        self.seed = s
+        return s
+    }
+
+    fn next_mod(m: int) -> int {
+        if m <= 1 {
+            return 0
+        }
+        return self.next_int() % m
+    }
+}
+
+class WatchNode {
+    clause: Clause? = none
+    owner: VarNode? = none
+    lit: int
+    slot: int
+    prev: WatchNode? = none
+    next: WatchNode? = none
+
+    fn _init(clause: Clause?, owner: VarNode?, lit: int, slot: int) {
+        self.clause = clause
+        self.owner = owner
+        self.lit = lit
+        self.slot = slot
+        self.prev = none
+        self.next = none
+    }
+}
+
+class WatchList {
+    head: WatchNode
+    count: int
+
+    fn _init() {
+        let sentinel = WatchNode(none, none, -1, -1)
+        sentinel.prev = sentinel
+        sentinel.next = sentinel
+        self.head = sentinel
+        self.count = 0
+    }
+
+    fn push_back(node: WatchNode) {
+        let tail = req_wnode(self.head.prev)
+        node.prev = tail
+        node.next = self.head
+        tail.next = node
+        self.head.prev = node
+        self.count += 1
+    }
+
+    fn unlink(node: WatchNode) {
+        let p = req_wnode(node.prev)
+        let n = req_wnode(node.next)
+        p.next = n
+        n.prev = p
+        node.prev = none
+        node.next = none
+        self.count -= 1
+    }
+}
+
+class Clause {
+    id: int
+    lits: list[int]
+    w0: WatchNode? = none
+    w1: WatchNode? = none
+    is_learned: bool
+    lbd: int
+    activity: int
+    locked: int
+    alive: bool
+
+    fn _init(id: int, lits: list[int], is_learned: bool, lbd: int) {
+        self.id = id
+        self.lits = lits
+        self.w0 = none
+        self.w1 = none
+        self.is_learned = is_learned
+        self.lbd = lbd
+        self.activity = 0
+        self.locked = 0
+        self.alive = true
+    }
+}
+
+class VarNode {
+    id: int
+    value: int
+    level: int
+    reason: Clause? = none
+    activity: int
+    phase: int
+    watch_pos: WatchList
+    watch_neg: WatchList
+
+    fn _init(id: int) {
+        self.id = id
+        self.value = -1
+        self.level = -1
+        self.reason = none
+        self.activity = 0
+        self.phase = 0
+        self.watch_pos = WatchList()
+        self.watch_neg = WatchList()
+    }
+}
+
+class SatStats {
+    sat_count: int
+    unsat_count: int
+    decisions: int
+    propagations: int
+    conflicts: int
+    learned_total: int
+    clauses_deleted: int
+    reduce_runs: int
+    restarts: int
+    watches_visited: int
+
+    fn _init() {
+        self.sat_count = 0
+        self.unsat_count = 0
+        self.decisions = 0
+        self.propagations = 0
+        self.conflicts = 0
+        self.learned_total = 0
+        self.clauses_deleted = 0
+        self.reduce_runs = 0
+        self.restarts = 0
+        self.watches_visited = 0
+    }
+}
+
+class Solver {
+    n_vars: int
+    vars: list[VarNode]
+    orig_clauses: list[Clause]
+    learned_clauses: list[Clause]
+    trail: list[int]
+    trail_len: int
+    qhead: int
+    decision_level: int
+    next_clause_id: int
+    var_inc: int
+    clause_inc: int
+    seen: list[bool]
+    level_stamp: list[int]
+    stamp_tick: int
+    reduce_limit: int
+    ok: bool
+    stats: SatStats
+
+    fn _init(n_vars: int, stats: SatStats) {
+        self.n_vars = n_vars
+        self.vars = []
+        for i in 0..n_vars {
+            append(self.vars, VarNode(i))
+        }
+        self.orig_clauses = []
+        self.learned_clauses = []
+        self.trail = [0; n_vars + 4]
+        self.trail_len = 0
+        self.qhead = 0
+        self.decision_level = 0
+        self.next_clause_id = 1
+        self.var_inc = INITIAL_VAR_INC
+        self.clause_inc = INITIAL_CLAUSE_INC
+        self.seen = [false; n_vars]
+        self.level_stamp = [0; n_vars + 4]
+        self.stamp_tick = 1
+        self.reduce_limit = 64
+        self.ok = true
+        self.stats = stats
+    }
+}
+
+fn req_wnode(w: WatchNode?) -> WatchNode {
+    if w != none {
+        return w
+    }
+    giveup "Unexpected null WatchNode pointer in cdcl_watched_sat"
+}
+
+fn req_clause(c: Clause?) -> Clause {
+    if c != none {
+        return c
+    }
+    giveup "Unexpected null Clause pointer in cdcl_watched_sat"
+}
+
+fn req_var(v: VarNode?) -> VarNode {
+    if v != none {
+        return v
+    }
+    giveup "Unexpected null VarNode pointer in cdcl_watched_sat"
+}
+
+fn lit_value(vars: list[VarNode], lit: int) -> int {
+    let val = vars[lit_var(lit)].value
+    if val < 0 {
+        return -1
+    }
+    if lit_sign(lit) == 0 {
+        return val
+    }
+    return 1 - val
+}
+
+fn get_watch_list(v: VarNode, sign: int) -> WatchList {
+    if sign == 0 {
+        return v.watch_pos
+    }
+    return v.watch_neg
+}
+
+fn attach_clause_watches(solver: Solver, c: Clause) {
+    let l0 = c.lits[0]
+    let l1 = c.lits[1]
+    let v0 = solver.vars[lit_var(l0)]
+    let v1 = solver.vars[lit_var(l1)]
+    let w0 = WatchNode(c, v0, l0, 0)
+    let w1 = WatchNode(c, v1, l1, 1)
+    c.w0 = w0
+    c.w1 = w1
+    get_watch_list(v0, lit_sign(l0)).push_back(w0)
+    get_watch_list(v1, lit_sign(l1)).push_back(w1)
+}
+
+fn enqueue_lit(solver: Solver, lit: int, reason: Clause?) -> bool {
+    let v = solver.vars[lit_var(lit)]
+    let target = 1 - lit_sign(lit)
+    if v.value >= 0 {
+        return v.value == target
+    }
+    v.value = target
+    v.level = solver.decision_level
+    v.reason = reason
+    if reason != none {
+        let rc = req_clause(reason)
+        rc.locked += 1
+    }
+    solver.trail[solver.trail_len] = lit
+    solver.trail_len += 1
+    return true
+}
+
+fn add_original_clause(solver: Solver, lits: list[int]) {
+    if not solver.ok {
+        return
+    }
+    if len(lits) == 0 {
+        solver.ok = false
+        return
+    }
+    let cid = solver.next_clause_id
+    solver.next_clause_id += 1
+    let c = Clause(cid, lits, false, 0)
+    append(solver.orig_clauses, c)
+    if len(lits) == 1 {
+        if not enqueue_lit(solver, lits[0], none) {
+            solver.ok = false
+        }
+    } else {
+        attach_clause_watches(solver, c)
+    }
+}
+
+fn bump_var_activity(solver: Solver, v: VarNode) {
+    v.activity += solver.var_inc
+    if v.activity > ACTIVITY_RESCALE_LIMIT {
+        for i in 0..solver.n_vars {
+            solver.vars[i].activity = solver.vars[i].activity >> 10
+        }
+        solver.var_inc = solver.var_inc >> 10
+        if solver.var_inc < 1 {
+            solver.var_inc = 1
+        }
+    }
+}
+
+fn bump_clause_activity(solver: Solver, c: Clause) {
+    if not c.is_learned {
+        return
+    }
+    c.activity += solver.clause_inc
+    if c.activity > ACTIVITY_RESCALE_LIMIT {
+        for i in 0..len(solver.learned_clauses) {
+            solver.learned_clauses[i].activity = solver.learned_clauses[i].activity >> 10
+        }
+        solver.clause_inc = solver.clause_inc >> 10
+        if solver.clause_inc < 1 {
+            solver.clause_inc = 1
+        }
+    }
+}
+
+fn decay_activities(solver: Solver) {
+    solver.var_inc = (solver.var_inc * 105) / 100
+    if solver.var_inc > ACTIVITY_RESCALE_LIMIT / 64 {
+        for i in 0..solver.n_vars {
+            solver.vars[i].activity = solver.vars[i].activity >> 10
+        }
+        solver.var_inc = solver.var_inc >> 10
+        if solver.var_inc < 1 {
+            solver.var_inc = 1
+        }
+    }
+    solver.clause_inc = (solver.clause_inc * 102) / 100
+    if solver.clause_inc > ACTIVITY_RESCALE_LIMIT / 64 {
+        for i in 0..len(solver.learned_clauses) {
+            solver.learned_clauses[i].activity = solver.learned_clauses[i].activity >> 10
+        }
+        solver.clause_inc = solver.clause_inc >> 10
+        if solver.clause_inc < 1 {
+            solver.clause_inc = 1
+        }
+    }
+}
+
+fn propagate(solver: Solver) -> Clause? {
+    while solver.qhead < solver.trail_len {
+        let p = solver.trail[solver.qhead]
+        solver.qhead += 1
+        let false_lit = lit_neg(p)
+        let fv = solver.vars[lit_var(false_lit)]
+        let wl = get_watch_list(fv, lit_sign(false_lit))
+
+        let cur = req_wnode(wl.head.next)
+        while cur != wl.head {
+            let nxt = req_wnode(cur.next)
+            let c = req_clause(cur.clause)
+            solver.stats.watches_visited += 1
+
+            // Ensure `false_lit` sits in slot 1 (and `cur` is `c.w1`).
+            if c.lits[0] == false_lit {
+                let tmp_l = c.lits[0]
+                c.lits[0] = c.lits[1]
+                c.lits[1] = tmp_l
+                let tw0 = c.w0
+                let tw1 = c.w1
+                c.w0 = tw1
+                c.w1 = tw0
+                if c.w0 != none {
+                    req_wnode(c.w0).slot = 0
+                }
+                if c.w1 != none {
+                    req_wnode(c.w1).slot = 1
+                }
+            }
+
+            let first = c.lits[0]
+            if lit_value(solver.vars, first) == 1 {
+                cur = nxt
+                continue
+            }
+
+            let found_rep = false
+            let clen = len(c.lits)
+            for k in 2..clen {
+                if lit_value(solver.vars, c.lits[k]) != 0 {
+                    let rep = c.lits[k]
+                    c.lits[k] = c.lits[1]
+                    c.lits[1] = rep
+                    wl.unlink(cur)
+                    let rv = solver.vars[lit_var(rep)]
+                    cur.lit = rep
+                    cur.owner = rv
+                    get_watch_list(rv, lit_sign(rep)).push_back(cur)
+                    found_rep = true
+                    break
+                }
+            }
+
+            if not found_rep {
+                let first_val = lit_value(solver.vars, first)
+                if first_val == 0 {
+                    return c
+                }
+                let _ok = enqueue_lit(solver, first, c)
+                solver.stats.propagations += 1
+            }
+            cur = nxt
+        }
+    }
+    return none
+}
+
+fn backtrack_to(solver: Solver, target_level: int) {
+    while solver.trail_len > 0 {
+        let lit = solver.trail[solver.trail_len - 1]
+        let v = solver.vars[lit_var(lit)]
+        if v.level <= target_level {
+            break
+        }
+        solver.trail_len -= 1
+        if v.reason != none {
+            let rc = req_clause(v.reason)
+            rc.locked -= 1
+            v.reason = none
+        }
+        v.phase = v.value
+        v.value = -1
+        v.level = -1
+    }
+    solver.qhead = solver.trail_len
+    solver.decision_level = target_level
+}
+
+fn analyze_conflict(
+    solver: Solver,
+    initial_confl: Clause,
+    out_learned: list[int],
+    out_meta: list[int],
+) {
+    let counter = 0
+    let p_var = -1
+    let p_lit = -1
+    let idx = solver.trail_len - 1
+    let confl: Clause? = initial_confl
+
+    append(out_learned, 0)
+
+    while true {
+        if confl != none {
+            let c = req_clause(confl)
+            bump_clause_activity(solver, c)
+            let clen = len(c.lits)
+            for j in 0..clen {
+                let q = c.lits[j]
+                let qv = lit_var(q)
+                if qv == p_var {
+                    continue
+                }
+                let v = solver.vars[qv]
+                if not solver.seen[qv] && v.level > 0 {
+                    bump_var_activity(solver, v)
+                    solver.seen[qv] = true
+                    if v.level >= solver.decision_level {
+                        counter += 1
+                    } else {
+                        append(out_learned, q)
+                    }
+                }
+            }
+        }
+
+        while not solver.seen[lit_var(solver.trail[idx])] {
+            idx -= 1
+        }
+        p_lit = solver.trail[idx]
+        p_var = lit_var(p_lit)
+        idx -= 1
+        confl = solver.vars[p_var].reason
+        solver.seen[p_var] = false
+        counter -= 1
+        if counter <= 0 {
+            break
+        }
+    }
+
+    out_learned[0] = lit_neg(p_lit)
+
+    let bt_level = 0
+    let learned_len = len(out_learned)
+    if learned_len > 1 {
+        let max_i = 1
+        bt_level = solver.vars[lit_var(out_learned[1])].level
+        for i in 2..learned_len {
+            let lv = solver.vars[lit_var(out_learned[i])].level
+            if lv > bt_level {
+                bt_level = lv
+                max_i = i
+            }
+        }
+        let tmp = out_learned[1]
+        out_learned[1] = out_learned[max_i]
+        out_learned[max_i] = tmp
+    }
+
+    // Compute LBD (distinct decision levels in learned clause).
+    solver.stamp_tick += 1
+    let tick = solver.stamp_tick
+    let lbd = 0
+    for i in 0..learned_len {
+        let lv = solver.vars[lit_var(out_learned[i])].level
+        if solver.level_stamp[lv] != tick {
+            solver.level_stamp[lv] = tick
+            lbd += 1
+        }
+        solver.seen[lit_var(out_learned[i])] = false
+    }
+
+    out_meta[0] = bt_level
+    out_meta[1] = lbd
+}
+
+fn reduce_learned_db(solver: Solver) {
+    solver.stats.reduce_runs += 1
+    let n = len(solver.learned_clauses)
+    if n < 8 {
+        return
+    }
+
+    // Deterministic threshold eviction: compute mean activity of unlocked clauses >= 3 lits.
+    let sum_act = 0
+    let eligible = 0
+    for i in 0..n {
+        let c = solver.learned_clauses[i]
+        if c.locked == 0 && len(c.lits) > 2 && c.lbd > 2 {
+            sum_act += c.activity
+            eligible += 1
+        }
+    }
+    if eligible < 4 {
+        solver.reduce_limit += 24
+        return
+    }
+    let avg_act = sum_act / eligible
+
+    let kept: list[Clause] = []
+    let deleted_now = 0
+    let target_del = eligible / 2
+    for i in 0..n {
+        let c = solver.learned_clauses[i]
+        let can_del = c.locked == 0 && len(c.lits) > 2 && c.lbd > 2
+        if can_del && (deleted_now < target_del || c.activity < avg_act) && (c.activity <= avg_act || (i & 1) == 0) {
+            // Splice watch nodes out of variable watch rings while leaving
+            // internal Clause <-> WatchNode 2-cycles intact (genuine cyclic garbage).
+            c.alive = false
+            if c.w0 != none {
+                let w0 = req_wnode(c.w0)
+                let o0 = req_var(w0.owner)
+                get_watch_list(o0, lit_sign(w0.lit)).unlink(w0)
+            }
+            if c.w1 != none {
+                let w1 = req_wnode(c.w1)
+                let o1 = req_var(w1.owner)
+                get_watch_list(o1, lit_sign(w1.lit)).unlink(w1)
+            }
+            deleted_now += 1
+            solver.stats.clauses_deleted += 1
+        } else {
+            append(kept, c)
+        }
+    }
+    solver.learned_clauses = kept
+    solver.reduce_limit = len(kept) + 48
+}
+
+fn pick_decision_var(solver: Solver) -> int {
+    let best = -1
+    let best_act = -1
+    for i in 0..solver.n_vars {
+        let v = solver.vars[i]
+        if v.value < 0 {
+            if best < 0 || v.activity > best_act {
+                best = i
+                best_act = v.activity
+            }
+        }
+    }
+    return best
+}
+
+fn solve_instance(solver: Solver) -> bool {
+    if not solver.ok {
+        return false
+    }
+    let restart_idx = 0
+    let conflicts_since_restart = 0
+    let restart_bound = 32 * luby(restart_idx)
+    let meta: list[int] = [0; 2]
+
+    while true {
+        let confl = propagate(solver)
+        if confl != none {
+            solver.stats.conflicts += 1
+            conflicts_since_restart += 1
+            if solver.decision_level == 0 {
+                solver.ok = false
+                return false
+            }
+
+            let learned: list[int] = []
+            analyze_conflict(solver, req_clause(confl), learned, meta)
+            let bt_level = meta[0]
+            let lbd = meta[1]
+            backtrack_to(solver, bt_level)
+
+            if len(learned) == 1 {
+                if not enqueue_lit(solver, learned[0], none) {
+                    solver.ok = false
+                    return false
+                }
+            } else {
+                let cid = solver.next_clause_id
+                solver.next_clause_id += 1
+                let nc = Clause(cid, learned, true, lbd)
+                nc.activity = solver.clause_inc
+                append(solver.learned_clauses, nc)
+                solver.stats.learned_total += 1
+                attach_clause_watches(solver, nc)
+                let _ok = enqueue_lit(solver, learned[0], nc)
+            }
+            decay_activities(solver)
+        } else {
+            if len(solver.learned_clauses) >= solver.reduce_limit {
+                reduce_learned_db(solver)
+            }
+            if conflicts_since_restart >= restart_bound {
+                solver.stats.restarts += 1
+                restart_idx += 1
+                conflicts_since_restart = 0
+                restart_bound = 32 * luby(restart_idx)
+                backtrack_to(solver, 0)
+                continue
+            }
+
+            let dec_v = pick_decision_var(solver)
+            if dec_v < 0 {
+                return true
+            }
+            solver.stats.decisions += 1
+            solver.decision_level += 1
+            let ph = solver.vars[dec_v].phase
+            let dec_lit = lit_pos(dec_v)
+            if ph == 0 {
+                dec_lit = lit_neg_var(dec_v)
+            }
+            let _ok = enqueue_lit(solver, dec_lit, none)
+        }
+    }
+    return false
+}
+
+fn verify_model(solver: Solver) {
+    for i in 0..solver.n_vars {
+        if solver.vars[i].value < 0 {
+            giveup "Unassigned variable in SAT model in cdcl_watched_sat"
+        }
+    }
+    for i in 0..len(solver.orig_clauses) {
+        let c = solver.orig_clauses[i]
+        let sat = false
+        for j in 0..len(c.lits) {
+            if lit_value(solver.vars, c.lits[j]) == 1 {
+                sat = true
+                break
+            }
+        }
+        if not sat {
+            giveup "SAT model falsifies an original clause in cdcl_watched_sat"
+        }
+    }
+}
+
+fn build_php(pigeons: int, holes: int, stats: SatStats) -> Solver {
+    let n_vars = pigeons * holes
+    let solver = Solver(n_vars, stats)
+    // At-least-one hole per pigeon.
+    for i in 0..pigeons {
+        let cls: list[int] = []
+        for j in 0..holes {
+            append(cls, lit_pos(i * holes + j))
+        }
+        add_original_clause(solver, cls)
+    }
+    // At-most-one pigeon per hole.
+    for j in 0..holes {
+        for i1 in 0..pigeons {
+            for i2 in (i1 + 1)..pigeons {
+                let cls: list[int] = [lit_neg_var(i1 * holes + j), lit_neg_var(i2 * holes + j)]
+                add_original_clause(solver, cls)
+            }
+        }
+    }
+    return solver
+}
+
+fn build_graph_3col(n_nodes: int, force_unsat: bool, rng: LehmerRng, stats: SatStats) -> Solver {
+    let n_vars = n_nodes * 3
+    let solver = Solver(n_vars, stats)
+    let planted: list[int] = [0; n_nodes]
+    for u in 0..n_nodes {
+        planted[u] = rng.next_mod(3)
+        // At least one color and at most one color per vertex.
+        let alo: list[int] = [lit_pos(u * 3), lit_pos(u * 3 + 1), lit_pos(u * 3 + 2)]
+        add_original_clause(solver, alo)
+        let a01: list[int] = [lit_neg_var(u * 3), lit_neg_var(u * 3 + 1)]
+        let a02: list[int] = [lit_neg_var(u * 3), lit_neg_var(u * 3 + 2)]
+        let a12: list[int] = [lit_neg_var(u * 3 + 1), lit_neg_var(u * 3 + 2)]
+        add_original_clause(solver, a01)
+        add_original_clause(solver, a02)
+        add_original_clause(solver, a12)
+    }
+
+    let edge_count = n_nodes * 3
+    for _e in 0..edge_count {
+        let u = rng.next_mod(n_nodes)
+        let v = rng.next_mod(n_nodes)
+        if u == v {
+            continue
+        }
+        if not force_unsat && planted[u] == planted[v] {
+            continue
+        }
+        for c in 0..3 {
+            let cls: list[int] = [lit_neg_var(u * 3 + c), lit_neg_var(v * 3 + c)]
+            add_original_clause(solver, cls)
+        }
+    }
+    if force_unsat && n_nodes >= 4 {
+        // Guarantee a K_4 subgraph so 3-coloring is strictly UNSAT.
+        for i in 0..4 {
+            for j in (i + 1)..4 {
+                for c in 0..3 {
+                    let cls: list[int] = [lit_neg_var(i * 3 + c), lit_neg_var(j * 3 + c)]
+                    add_original_clause(solver, cls)
+                }
+            }
+        }
+    }
+    return solver
+}
+
+fn build_random_3sat(n_vars: int, rng: LehmerRng, stats: SatStats) -> Solver {
+    let solver = Solver(n_vars, stats)
+    let n_clauses = (n_vars * 425) / 100
+    for _c in 0..n_clauses {
+        let v0 = rng.next_mod(n_vars)
+        let v1 = rng.next_mod(n_vars)
+        while v1 == v0 {
+            v1 = rng.next_mod(n_vars)
+        }
+        let v2 = rng.next_mod(n_vars)
+        while v2 == v0 || v2 == v1 {
+            v2 = rng.next_mod(n_vars)
+        }
+        let l0 = v0 * 2 + rng.next_mod(2)
+        let l1 = v1 * 2 + rng.next_mod(2)
+        let l2 = v2 * 2 + rng.next_mod(2)
+        let cls: list[int] = [l0, l1, l2]
+        add_original_clause(solver, cls)
+    }
+    return solver
+}
+
+fn run_single_instance(
+    idx: int,
+    sat_vars: int,
+    php_holes: int,
+    rng: LehmerRng,
+    stats: SatStats,
+) -> int {
+    let kind = idx % 3
+    let solver: Solver? = none
+    if kind == 0 {
+        solver = build_php(php_holes, php_holes - 1, stats)
+    } elif kind == 1 {
+        let force_unsat = ((idx / 3) & 1) == 1
+        solver = build_graph_3col(18, force_unsat, rng, stats)
+    } else {
+        solver = build_random_3sat(sat_vars, rng, stats)
+    }
+    let s = solver
+    if s == none {
+        giveup "Solver unexpectedly null"
+    }
+    let is_sat = solve_instance(s)
+    if is_sat {
+        if kind == 0 {
+            giveup "PHP(p, p-1) erroneously reported SAT in cdcl_watched_sat"
+        }
+        if kind == 1 && ((idx / 3) & 1) == 1 {
+            giveup "K4-augmented 3-coloring erroneously reported SAT in cdcl_watched_sat"
+        }
+        verify_model(s)
+        stats.sat_count += 1
+    } else {
+        if kind == 1 && ((idx / 3) & 1) == 0 {
+            giveup "Planted 3-coloring erroneously reported UNSAT in cdcl_watched_sat"
+        }
+        stats.unsat_count += 1
+    }
+
+    let inst_chk = 19
+    if is_sat {
+        inst_chk = mix_hash(inst_chk, 1)
+        for v in 0..s.n_vars {
+            inst_chk = mix_hash(inst_chk, s.vars[v].value)
+        }
+    } else {
+        inst_chk = mix_hash(inst_chk, 0)
+    }
+    inst_chk = mix_hash(inst_chk, len(s.learned_clauses))
+    // Drop solver root; cycle collector automatically reclaims VarNode <-> WatchNode <-> Clause graph.
+    solver = none
+    return inst_chk
+}
+
+fn run_once_body(
+    num_instances: int,
+    sat_vars: int,
+    php_holes: int,
+    seed: int,
+    out_times: list[int],
+    out_stats: list[int],
+) -> int {
+    let t0 = now_ns()
+    let rng = LehmerRng(seed)
+    let stats = SatStats()
+    let t1 = now_ns()
+
+    let chk = 137
+    for idx in 0..num_instances {
+        let ic = run_single_instance(idx, sat_vars, php_holes, rng, stats)
+        chk = mix_hash(chk, ic)
+    }
+
+    chk = mix_hash(chk, stats.sat_count)
+    chk = mix_hash(chk, stats.unsat_count)
+    chk = mix_hash(chk, stats.decisions)
+    chk = mix_hash(chk, stats.propagations)
+    chk = mix_hash(chk, stats.conflicts)
+    chk = mix_hash(chk, stats.learned_total)
+    chk = mix_hash(chk, stats.clauses_deleted)
+    chk = mix_hash(chk, stats.reduce_runs)
+    chk = mix_hash(chk, stats.restarts)
+    chk = mix_hash(chk, stats.watches_visited)
+    let t2 = now_ns()
+
+    out_times[0] = t0
+    out_times[1] = t1
+    out_times[2] = t2
+    out_stats[0] = stats.sat_count
+    out_stats[1] = stats.unsat_count
+    out_stats[2] = stats.decisions
+    out_stats[3] = stats.propagations
+    out_stats[4] = stats.conflicts
+    out_stats[5] = stats.learned_total
+    out_stats[6] = stats.clauses_deleted
+    out_stats[7] = stats.reduce_runs
+    out_stats[8] = stats.restarts
+    out_stats[9] = stats.watches_visited
+    return chk
+}
+
+fn run_once(
+    num_instances: int,
+    sat_vars: int,
+    php_holes: int,
+    seed: int,
+    do_report: bool,
+) -> int {
+    let out_times: list[int] = [0; 3]
+    let out_stats: list[int] = [0; 10]
+    let chk = run_once_body(num_instances, sat_vars, php_holes, seed, out_times, out_stats)
+    let _reclaimed = gc_collect()
+    let t3 = now_ns()
+
+    if do_report {
+        let build_us = float(out_times[1] - out_times[0]) / 1000.0
+        let work_us = float(out_times[2] - out_times[1]) / 1000.0
+        let drop_us = float(t3 - out_times[2]) / 1000.0
+        let total_us = float(t3 - out_times[0]) / 1000.0
+        print("PHASE_US", build_us, work_us, drop_us, total_us)
+        print(
+            "STATS",
+            out_stats[0],
+            out_stats[1],
+            out_stats[2],
+            out_stats[3],
+            out_stats[4],
+            out_stats[5],
+            out_stats[6],
+            out_stats[7],
+            out_stats[8],
+            out_stats[9],
+        )
+    }
+    return chk
+}
+
+fn arg_or_default(idx: int, default_val: int) -> int {
+    if arg_count() > idx {
+        return int(arg_at(idx))
+    }
+    return default_val
+}
+
+fn run_main() {
+    let samples = clamp_int(arg_or_default(1, 3), 1, 50)
+    let warmup = clamp_int(arg_or_default(2, 1), 0, 10)
+    let num_instances = clamp_int(arg_or_default(3, 15), 1, 100)
+    let sat_vars = clamp_int(arg_or_default(4, 60), 12, 120)
+    let php_holes = clamp_int(arg_or_default(5, 6), 3, 8)
+    let seed = arg_or_default(6, 20010618)
+
+    let ref_chk = -1
+    for _w in 0..warmup {
+        let c = run_once(num_instances, sat_vars, php_holes, seed, false)
+        if ref_chk < 0 {
+            ref_chk = c
+        } elif c != ref_chk {
+            giveup "Non-deterministic checksum during warmup in cdcl_watched_sat"
+        }
+    }
+
+    for _s in 0..samples {
+        let c = run_once(num_instances, sat_vars, php_holes, seed, true)
+        if ref_chk < 0 {
+            ref_chk = c
+        } elif c != ref_chk {
+            giveup "Non-deterministic checksum during sample in cdcl_watched_sat"
+        }
+    }
+
+    print("CHECKSUM", ref_chk)
+    print(
+        "RESULT",
+        samples,
+        num_instances,
+        sat_vars,
+        php_holes,
+        seed,
+        ref_chk,
+        "verified=true",
+    )
+}
+
+run_main()
