@@ -906,6 +906,208 @@ end UniformInstantiation
 
 section Theorem3B
 
+/-- **Theorem 5.9 / 5.3 Refinement (`minorGC_reclaims_sNew_seeded_sourceSCC`)**:
+    In any well-formed state `σ`, if a source SCC `K` of `U(σ)` intersects `σ.sNew`, then
+    `minorGC TG U σ` (`fullDrain = false`, `P_extra = ∅`) directly reclaims every vertex of `K`
+    (`K ⊆ Γ`, so `∀ x ∈ K, x ∉ (minorGC TG U σ).1.liveIds` and `k = |Γ| > 0`), rather than
+    promoting `K` into `S_old`. -/
+theorem minorGC_reclaims_sNew_seeded_sourceSCC {TG : TypeGraph} (U : SurvivorOperator TG)
+    {σ : SafeState} (hwf : WF TG σ) {s : ObjId}
+    (hs : letI : DecidablePred (SafeState.Unreachable TG σ) := decPred _
+          InSourceSCC (σ.G_heap TG) (SafeState.Unreachable TG σ) s)
+    (hseeded : letI : DecidablePred (SafeState.Unreachable TG σ) := decPred _
+               ∃ u, SameSCC (inducedSubgraph (σ.G_heap TG) (SafeState.Unreachable TG σ)) s u ∧
+                 u ∈ σ.sNew) :
+    let res := minorGC TG U σ
+    letI : DecidablePred (SafeState.Unreachable TG σ) := decPred _
+    (∀ x, SameSCC (inducedSubgraph (σ.G_heap TG) (SafeState.Unreachable TG σ)) s x →
+      x ∉ res.1.liveIds) ∧
+    res.2.1 > 0 := by
+  letI : DecidablePred (SafeState.Unreachable TG σ) := decPred _
+  let Seeds := roundSeeds TG σ false (fun _ => False)
+  letI dM : DecidablePred (markGrayM TG σ Seeds) := decPred _
+  have hr := theorem_2_collectRound_sound U hwf false (fun _ => False)
+  obtain ⟨u, hKu, hu_new⟩ := hseeded
+  have hprog := lemma_3_2_seeded_sourceSCC_progress (Seeds := Seeds) hwf hs ⟨u, hKu, Or.inl hu_new⟩
+  refine ⟨fun x hKx => hr.gamma_freed x (hprog x hKx).2.2.2, ?_⟩
+  exact hr.k_pos_iff.mpr ⟨dM, s, (mem_inducedSubgraph_verts.mp hs.1).1,
+    (hprog s ⟨Reach.refl s, Reach.refl s⟩).2.2.2⟩
+
+/-- **Corollary (`minorGC_sOld_empty_reclaims_all_sources`)**:
+    When `WF TG σ` and `σ.sOld = []`, every source SCC `K` of `U(σ)` necessarily intersects
+    `σ.sNew` (by Lemma 3.1(3)), so `minorGC TG U σ` directly deletes every source SCC of `U(σ)`
+    instead of promoting it into `S_old`. -/
+theorem minorGC_sOld_empty_reclaims_all_sources {TG : TypeGraph} (U : SurvivorOperator TG)
+    {σ : SafeState} (hwf : WF TG σ) (hsOld : σ.sOld = []) :
+    let res := minorGC TG U σ
+    letI : DecidablePred (SafeState.Unreachable TG σ) := decPred _
+    (∀ s, InSourceSCC (σ.G_heap TG) (SafeState.Unreachable TG σ) s →
+      ∀ x, SameSCC (inducedSubgraph (σ.G_heap TG) (SafeState.Unreachable TG σ)) s x →
+        x ∉ res.1.liveIds) ∧
+    ((∃ u, SafeState.Unreachable TG σ u) → res.2.1 > 0) := by
+  letI : DecidablePred (SafeState.Unreachable TG σ) := decPred _
+  have hsrc : ∀ s, InSourceSCC (σ.G_heap TG) (SafeState.Unreachable TG σ) s →
+      ∃ u, SameSCC (inducedSubgraph (σ.G_heap TG) (SafeState.Unreachable TG σ)) s u ∧ u ∈ σ.sNew := by
+    intro s hs
+    obtain ⟨_, _, _, w, hKw, hwW⟩ := lemma_3_1_sourceSCC_props hwf hs
+    rcases hwW with hsn | hso
+    · exact ⟨w, hKw, hsn⟩
+    · rw [hsOld] at hso; cases hso
+  refine ⟨fun s hs x hKx => (minorGC_reclaims_sNew_seeded_sourceSCC U hwf hs (hsrc s hs)).1 x hKx,
+    fun ⟨u, hu⟩ => ?_⟩
+  obtain ⟨s, hs⟩ := lemma_3_1_exists_sourceSCC hu
+  exact (minorGC_reclaims_sNew_seeded_sourceSCC U hwf hs (hsrc s hs)).2
+
+/-- Helper: `execAddRoot` preserves `liveIds`, `G_heap` edges, and increments `roots` only on `x`. -/
+private theorem execAddRoot_basic (TG : TypeGraph) (σ : SafeState) (x : ObjId) :
+    (execAddRoot σ x).liveIds = σ.liveIds ∧
+    (∀ r, (execAddRoot σ x).roots r = if r = x then σ.roots x + 1 else σ.roots r) ∧
+    (∀ e, e ∈ ((execAddRoot σ x).G_heap TG).edges ↔ e ∈ (σ.G_heap TG).edges) := by
+  unfold execAddRoot
+  cases hx : σ.heap x with
+  | none =>
+    refine ⟨rfl, fun _ => rfl, fun e => ?_⟩
+    simp [SafeState.G_heap, SafeState.mem_heapEdges_iff, SafeState.incRoot]
+  | some rx =>
+    cases himm : rx.immortal with
+    | true =>
+      refine ⟨by simp [himm, SafeState.incRoot], fun r => by simp [himm, SafeState.incRoot], fun e => ?_⟩
+      simp [himm, SafeState.G_heap, SafeState.mem_heapEdges_iff, SafeState.incRoot]
+    | false =>
+      refine ⟨by simp [himm, SafeState.setRc, SafeState.updateObj, SafeState.incRoot],
+        fun r => by simp [himm, SafeState.setRc, SafeState.updateObj, SafeState.incRoot],
+        fun e => ?_⟩
+      simp only [himm, Bool.false_eq_true, ite_false]
+      have h1 := SafeState.setRc_G_heap_edges TG (σ.incRoot x) x (rx.rc + 1) e
+      simpa [SafeState.G_heap, SafeState.mem_heapEdges_iff, SafeState.incRoot] using h1
+
+/-- Single-step weak-reference resurrection of an initially unreachable object `o ∈ U(σ)` via
+    `WeakUpgrade` on a live weak control block targeting an unreachable ancestor `x ∈ U_o(σ)`
+    (covering both direct upgrade `x = o` and ancestor upgrade `x →* o` where `o` itself carries
+    no weak handle). -/
+def WeakUpgradeAncestorStep (TG : TypeGraph) (σ σ' : SafeState) (o : ObjId) : Prop :=
+  SafeState.Unreachable TG σ o ∧
+  ∃ cb ∈ σ.weakIds, ∃ x cnt,
+    σ.weakCB cb = some ⟨some x, cnt⟩ ∧
+    SafeState.Unreachable TG σ x ∧
+    Reach (σ.G_heap TG) x o ∧
+    σ' = execWeakUpgrade σ cb
+
+/-- Any `WeakUpgradeAncestorStep` places `o` (as well as its upgraded ancestor `x`) into `Reach_heap`. -/
+theorem weakUpgradeAncestorStep_implies_reach {TG : TypeGraph} {σ σ' : SafeState} {o : ObjId}
+    (hstep : WeakUpgradeAncestorStep TG σ σ' o) :
+    SafeState.Reach_heap TG σ' o := by
+  obtain ⟨hUo, cb, _, x, cnt, hwr, _, hreach_xo, rfl⟩ := hstep
+  have hup : execWeakUpgrade σ cb = execAddRoot σ x := by
+    unfold execWeakUpgrade; simp [hwr]
+  rw [hup]
+  obtain ⟨hlive, hroots, hedges⟩ := execAddRoot_basic TG σ x
+  refine ⟨?_, x, ?_, hreach_xo.mono fun e he => (hedges e).mpr he⟩
+  · change o ∈ (execAddRoot σ x).liveIds
+    rw [hlive]
+    exact SafeState.isArc_mem_liveIds hUo.1
+  · unfold SafeState.rootSupp
+    rw [hroots x]
+    simp
+
+/-- Exact characterization of `WeakUpgrade` re-entry: under `WF TG σ`, an unreachable object
+    `o ∈ U(σ)` enters `Reach_heap TG (execWeakUpgrade σ cb)` iff `cb` targets an unreachable
+    ancestor `x ∈ U_o(σ)` (`WeakUpgradeAncestorStep TG σ (execWeakUpgrade σ cb) o`). -/
+theorem execWeakUpgrade_reentry_iff_ancestor {TG : TypeGraph} {σ : SafeState} (hwf : WF TG σ)
+    {cb : WeakId} (hcb : cb ∈ σ.weakIds) {o : ObjId} (hU : SafeState.Unreachable TG σ o) :
+    SafeState.Reach_heap TG (execWeakUpgrade σ cb) o ↔
+      WeakUpgradeAncestorStep TG σ (execWeakUpgrade σ cb) o := by
+  constructor
+  · intro hreach'
+    cases hwr : σ.weakCB cb with
+    | none =>
+      have hup : execWeakUpgrade σ cb = σ := by unfold execWeakUpgrade; simp [hwr]
+      rw [hup] at hreach'
+      exact absurd hreach' hU.2
+    | some wr =>
+      cases wr with
+      | mk tar cnt =>
+        cases tar with
+        | none =>
+          have hup : execWeakUpgrade σ cb = σ := by unfold execWeakUpgrade; simp [hwr]
+          rw [hup] at hreach'
+          exact absurd hreach' hU.2
+        | some x =>
+          have hup : execWeakUpgrade σ cb = execAddRoot σ x := by unfold execWeakUpgrade; simp [hwr]
+          rw [hup] at hreach'
+          obtain ⟨_, hroots, hedges⟩ := execAddRoot_basic TG σ x
+          obtain ⟨_, r0, hr0', hwalk'⟩ := hreach'
+          have hwalk0 : Reach (σ.G_heap TG) r0 o := hwalk'.mono fun e he => (hedges e).mp he
+          have hr0_eq_x : r0 = x := Classical.byContradiction fun hne => by
+            have hr0 : σ.rootSupp r0 := by
+              unfold SafeState.rootSupp at hr0' ⊢
+              rw [hroots r0] at hr0'
+              simp only [hne, ite_false] at hr0'
+              exact hr0'
+            exact hU.2 ⟨SafeState.isArc_mem_liveIds hU.1, r0, hr0, hwalk0⟩
+          subst hr0_eq_x
+          have hx_arc : σ.isArc r0 = true := (hwf.i3_weak_closure cb ⟨some r0, cnt⟩ hwr).2 r0 rfl
+          have hx_not_reach : ¬ SafeState.Reach_heap TG σ r0 := fun ⟨_, r1, hr1, h1⟩ =>
+            hU.2 ⟨SafeState.isArc_mem_liveIds hU.1, r1, hr1, h1.trans hwalk0⟩
+          exact ⟨hU, cb, hcb, r0, cnt, hwr, ⟨hx_arc, hx_not_reach⟩, hwalk0, rfl⟩
+  · exact weakUpgradeAncestorStep_implies_reach
+
+/-- No collection round (any admissible `U`, `fullDrain`, `P_extra`) can ever resurrect an
+    unreachable object into `Reach_heap`. -/
+theorem collectRound_preserves_unreachable {TG : TypeGraph} (U : SurvivorOperator TG)
+    {σ : SafeState} (hwf : WF TG σ) (fullDrain : Bool) (P_extra : ObjId → Prop) {o : ObjId}
+    (hU : SafeState.Unreachable TG σ o) :
+    ¬ SafeState.Reach_heap TG (collectRound TG U σ fullDrain P_extra).1 o := by
+  have hr := theorem_2_collectRound_sound U hwf fullDrain P_extra
+  intro hreach'
+  exact hU.2 ((hr.reach_iff o).mp hreach')
+
+/-- **Explicit Weak-Resurrection Predicate (`WeakResurrected`, Theorem 5.12 / Audit A2)**:
+    Starting from an initially strongly unreachable object `o ∈ U(state t0)`, `o` is weakly
+    resurrected by step `t2 ≥ t0` iff there exists an ancestor-upgrade transition `t1 → t1 + 1`
+    (`t0 ≤ t1`, `t1 + 1 ≤ t2`) satisfying `WeakUpgradeAncestorStep TG (state t1) (state (t1 + 1)) o`
+    (covering both direct `WeakUpgrade` of `o` and upgrading an unreachable ancestor `x ∈ U_o`)
+    with `SafeState.Reach_heap TG (state t2) o`. -/
+def WeakResurrected (TG : TypeGraph) (state : Nat → SafeState) (t0 t2 : Nat) (o : ObjId) : Prop :=
+  SafeState.Unreachable TG (state t0) o ∧
+  ∃ t1, t0 ≤ t1 ∧ t1 + 1 ≤ t2 ∧
+    WeakUpgradeAncestorStep TG (state t1) (state (t1 + 1)) o ∧
+    SafeState.Reach_heap TG (state t2) o
+
+/-- Helper: if `o ∈ U(state t0)` becomes strongly reachable at some `t ≥ t0`, then either `o` was
+    already reclaimed at an intermediate step `t2 ∈ [t0, t)` OR there is a first crossing `t1 → t1 + 1`
+    yielding `WeakResurrected TG state t0 (t1 + 1) o`. -/
+private theorem exists_reclaimed_or_first_weak_resurrection {TG : TypeGraph}
+    (state : Nat → SafeState) {t0 t : Nat} {o : ObjId}
+    (hU0 : SafeState.Unreachable TG (state t0) o)
+    (ho_arc : ∀ j ≥ t0, o ∈ (state j).liveIds → (state j).isArc o = true)
+    (hreentry : ∀ j o', SafeState.Unreachable TG (state j) o' →
+      SafeState.Reach_heap TG (state (j + 1)) o' →
+      WeakUpgradeAncestorStep TG (state j) (state (j + 1)) o')
+    (ht : t ≥ t0) (hreach : SafeState.Reach_heap TG (state t) o) :
+    ∃ t2 ≥ t0, o ∉ (state t2).liveIds ∨ WeakResurrected TG state t0 t2 o := by
+  have haux : ∀ d, SafeState.Reach_heap TG (state (t0 + d)) o →
+      ∃ t2 ≥ t0, o ∉ (state t2).liveIds ∨ WeakResurrected TG state t0 t2 o := by
+    intro d
+    induction d with
+    | zero =>
+      intro hr0
+      exact absurd (by simpa using hr0) hU0.2
+    | succ d ih =>
+      intro hr_succ
+      by_cases hlive : o ∈ (state (t0 + d)).liveIds
+      · by_cases hr_d : SafeState.Reach_heap TG (state (t0 + d)) o
+        · exact ih hr_d
+        · have hUd : SafeState.Unreachable TG (state (t0 + d)) o :=
+            ⟨ho_arc (t0 + d) (by omega) hlive, hr_d⟩
+          have hr_next : SafeState.Reach_heap TG (state (t0 + d + 1)) o := by
+            simpa [Nat.add_assoc] using hr_succ
+          have hstep := hreentry (t0 + d) o hUd hr_next
+          exact ⟨t0 + d + 1, by omega, Or.inr ⟨hU0, t0 + d, by omega, Nat.le_refl _, hstep, hr_next⟩⟩
+      · exact ⟨t0 + d, by omega, Or.inl hlive⟩
+  have heq : t0 + (t - t0) = t := by omega
+  exact haux (t - t0) (by rwa [heq])
+
 /-- Minimum threshold floor `T_min = 4096` (`runtime_sscc.rs:57`). -/
 def T_min : Nat := 4096
 
@@ -1002,9 +1204,11 @@ structure GenTrace (TG : TypeGraph) where
   /-- A `MinorGC` drains `S_new` (`(state (t + 1)).sNew = []`), promoting surviving cyclic witnesses into `S_old`. -/
   minor_drains_sNew : ∀ t, isMinor t = true → (state (t + 1)).sNew = []
   /-- Any persistently strongly unreachable object `o` that is never reclaimed eventually reaches a
-      stabilization point `t* ≥ t0` after which if `S_old` is non-empty after a `MinorGC` (or never
-      empties), it stays non-empty continuously until `MajorGC` fires (the surviving source SCC `K`
-      of `U_o` cannot be mutated, ARC-freed, or reclaimed once `U_o` stabilizes; `SPEC.md` §5.6 Step 1). -/
+      stabilization point `t* ≥ t0` of its finite ancestor set `U_o`: before stabilization, any
+      `MinorGC` encountering a source SCC `K` with `K ∩ S_new ≠ ∅` directly reclaims `K` (by
+      `minorGC_reclaims_sNew_seeded_sourceSCC`, shrinking `U_o` or reclaiming `o` itself); once `U_o`
+      stabilizes at `t*`, no further `MinorGC` reclaims any vertex of `U_o`, so any `MinorGC` at
+      `t ≥ t*` leaves `S_old ≠ []` continuously until `MajorGC` fires (`SPEC.md` §5.6 Step 1). -/
   persistent_sOld_sticky : ∀ t0 o,
     (∀ t ≥ t0, o ∈ (state t).liveIds → SafeState.Unreachable TG (state t) o) →
     (∀ t ≥ t0, o ∈ (state t).liveIds) →
@@ -1012,6 +1216,13 @@ structure GenTrace (TG : TypeGraph) where
       (∀ t ≥ t_star, (state t).sNew ≠ [] ∨ (state t).sOld ≠ []) ∧
       (∀ t ≥ t_star, isMinor t = true →
         ∀ t' ≥ t + 1, (∀ j, t + 1 ≤ j → j < t' → isMajor j = false) → (state t').sOld ≠ [])
+  /-- Strong-reachability closure without `WeakUpgrade`: an unreachable object `o ∈ U(state t)`
+      can enter `Reach_heap (state (t + 1))` ONLY via `WeakUpgrade` targeting an unreachable
+      ancestor `x ∈ U_o(state t)` (including `x = o`). -/
+  reentry_only_via_weakUpgrade : ∀ t o,
+    SafeState.Unreachable TG (state t) o →
+    SafeState.Reach_heap TG (state (t + 1)) o →
+    WeakUpgradeAncestorStep TG (state t) (state (t + 1)) o
 
 /-- Exact count of strictly cycle-capable allocation events (`isCycAlloc = true`) in `[t1, t1 + m)`. -/
 def cycAllocCount {TG : TypeGraph} (tr : GenTrace TG) (t1 : Nat) : Nat → Nat
@@ -1137,16 +1348,21 @@ theorem theorem_3B_automatic_liveness {TG : TypeGraph} (tr : GenTrace TG)
     rw [hmaj_false] at hmaj_fires; cases hmaj_fires
 
 /-- **Theorem 3B Equivalent Form (`Unreachable → ◇(Reclaimed ∨ WeakResurrected)`)** (`SPEC.md` §5.6):
-    Dropping the persistence premise yields the exact disjunction: under `(F1, F2, F3)`, any object
-    `o` is eventually either reclaimed (`o ∉ liveIds`) or resurrected into `Reach_heap` (possible
-    only via `WeakUpgrade`!). -/
+    Dropping the persistence premise — while keeping the initial strong-unreachability premise
+    `SafeState.Unreachable TG (tr.state t0) o` (`o ∈ U(σ_{t_0})`) — yields the exact disjunction:
+    under `(F1, F2, F3)`, any initially unreachable ARC object `o ∈ U(σ_{t_0})` is eventually either
+    reclaimed (`o ∉ liveIds`) or weakly resurrected (`WeakResurrected`, re-entering `Reach_heap`
+    via `WeakUpgrade` of an unreachable ancestor in `U_o`). -/
 theorem theorem_3B_reclaimed_or_weak_resurrected {TG : TypeGraph} (tr : GenTrace TG)
-    {t0 : Nat} {o : ObjId} (ho_arc : ∀ t ≥ t0, o ∈ (tr.state t).liveIds → (tr.state t).isArc o = true)
+    {t0 : Nat} {o : ObjId}
+    (hU0 : SafeState.Unreachable TG (tr.state t0) o)
+    (ho_arc : ∀ t ≥ t0, o ∈ (tr.state t).liveIds → (tr.state t).isArc o = true)
     (hF1 : FairF1 tr t0) (hF2 : FairF2 tr t0) (hF3 : FairF3 tr t0) :
-    ∃ t2 ≥ t0, o ∉ (tr.state t2).liveIds ∨ SafeState.Reach_heap TG (tr.state t2) o := by
+    ∃ t2 ≥ t0, o ∉ (tr.state t2).liveIds ∨ WeakResurrected TG tr.state t0 t2 o := by
   by_cases hres : ∃ t ≥ t0, o ∈ (tr.state t).liveIds ∧ SafeState.Reach_heap TG (tr.state t) o
   · obtain ⟨t, ht, _, hr⟩ := hres
-    exact ⟨t, ht, Or.inr hr⟩
+    exact exists_reclaimed_or_first_weak_resurrection tr.state hU0 ho_arc
+      tr.reentry_only_via_weakUpgrade ht hr
   · have hpers : PersistentlyStronglyUnreachable tr t0 o := fun t ht hlive =>
       ⟨ho_arc t ht hlive, fun hr => hres ⟨t, ht, hlive, hr⟩⟩
     obtain ⟨t2, ht2, hrecl⟩ := theorem_3B_automatic_liveness tr hpers hF1 hF2 hF3
@@ -2472,6 +2688,545 @@ theorem uniform_instantiation_narrow_dfs_fvs {TG : TypeGraph} (oracle : DfsFvsOr
   have h := theorem_4B_narrowDirtySeedMajorGC_refinement (dfsFvsSurvivorOp TG oracle) filterCycOut hwf
   exact ⟨h.1, h.2.1, h.2.2.1, theorem_4B_verify_full_rescan_zero (dfsFvsSurvivorOp TG oracle) filterCycOut hwf⟩
 
+/-! ### 4B.3.1 Exact Per-Round White-Set Formula `Γ = V_cyc \ Reach_{G_cyc}(A_0)` & `HeapCoreEquiv` (Audit A4 / Theorem 5.7) -/
+
+/-- Externally anchored cycle-capable frontier `A_0 := {v ∈ V_cyc(σ) | roots(v) ≥ 1 ∨ inDegIn (V \ V_cyc) v ≥ 1}`
+    (Audit p. 7: cycle-capable vertices anchored directly by a root or an incoming edge from outside `V_cyc`). -/
+def cycExternalAnchors (TG : TypeGraph) (σ : SafeState) (v : ObjId) : Prop :=
+  σ.isCycObj TG v = true ∧
+  (σ.roots v ≥ 1 ∨ ∃ e ∈ (σ.G_heap TG).edges, σ.isCycObj TG e.src = false ∧ e.dst = v)
+
+/-- Protected cycle-capable region `Reach_{G_cyc(σ)}(A_0)`. -/
+def cycProtected (TG : TypeGraph) (σ : SafeState) (v : ObjId) : Prop :=
+  ∃ a, cycExternalAnchors TG σ a ∧ Reach (σ.G_cyc TG) a v
+
+/-- Seed-independent exact per-round white set `V_cyc(σ) \ Reach_{G_cyc(σ)}(A_0)` (Audit p. 7). -/
+def exactSourceGamma (TG : TypeGraph) (σ : SafeState) (v : ObjId) : Prop :=
+  σ.isCycObj TG v = true ∧ ¬ cycProtected TG σ v
+
+private theorem reach_into_M_enters_D_local {TG : TypeGraph} {σ : SafeState} (hwf : WF TG σ)
+    {Seeds : ObjId → Prop} [DecidablePred (markGrayM TG σ Seeds)]
+    {a b : ObjId} (hr : Reach (σ.G_heap TG) a b) :
+    (rescueD TG σ (markGrayM TG σ Seeds) a ∨ ¬ markGrayM TG σ Seeds a) →
+    markGrayM TG σ Seeds b →
+    rescueD TG σ (markGrayM TG σ Seeds) b := by
+  induction hr with
+  | refl =>
+    intro hstart hM
+    exact hstart.elim id (fun hnot => absurd hM hnot)
+  | @step x y z hadj _ ih =>
+    intro hstart hMz
+    apply ih _ hMz
+    by_cases hMy : markGrayM TG σ Seeds y
+    · apply Or.inl
+      rcases hstart with hDx | hNotMx
+      · exact lemma_2_5_D_out_closed hDx hadj (markGrayM_subset_cyc hMy)
+      · have hin_pos : inDegIn (σ.G_heap TG) (fun u => ¬ markGrayM TG σ Seeds u) y ≥ 1 := by
+          obtain ⟨e, he, hsrc, hdst⟩ := hadj
+          exact (inDegIn_pos_iff (σ.G_heap TG) (fun u => ¬ markGrayM TG σ Seeds u) y).mpr
+            ⟨e, he, hsrc ▸ hNotMx, hdst⟩
+        have htpos : trialRc TG σ (markGrayM TG σ Seeds) y > 0 :=
+          (lemma_2_5_trialRc_pos_iff hwf hMy).mpr (Or.inr hin_pos)
+        exact rescueD0_subset_rescueD ⟨hMy, htpos⟩
+    · exact Or.inr hMy
+
+/-- For ANY seed set `Seeds` (even without source-SCC coverage), `Γ ⊆ V_cyc(σ) \ Reach_{G_cyc(σ)}(A_0)`. -/
+theorem whiteGamma_subset_exactSourceGamma {TG : TypeGraph} {σ : SafeState} (hwf : WF TG σ)
+    {Seeds : ObjId → Prop} [DecidablePred (markGrayM TG σ Seeds)]
+    {v : ObjId} (hg : whiteGamma TG σ (markGrayM TG σ Seeds) v) :
+    exactSourceGamma TG σ v := by
+  refine ⟨markGrayM_subset_cyc hg.1, fun ⟨a, ⟨_, hanch⟩, hreach_cyc⟩ => ?_⟩
+  have hstart : rescueD TG σ (markGrayM TG σ Seeds) a ∨ ¬ markGrayM TG σ Seeds a := by
+    by_cases hMa : markGrayM TG σ Seeds a
+    · apply Or.inl
+      rcases hanch with hroot | ⟨e, he, hsrc_f, hdst⟩
+      · exact rescueD0_subset_rescueD ⟨hMa, (lemma_2_5_trialRc_pos_iff hwf hMa).mpr (Or.inl hroot)⟩
+      · have hnotM : ¬ markGrayM TG σ Seeds e.src := fun hM => by
+          have ht := markGrayM_subset_cyc hM
+          rw [hsrc_f] at ht; cases ht
+        have hin : inDegIn (σ.G_heap TG) (fun u => ¬ markGrayM TG σ Seeds u) a ≥ 1 :=
+          (inDegIn_pos_iff (σ.G_heap TG) (fun u => ¬ markGrayM TG σ Seeds u) a).mpr ⟨e, he, hnotM, hdst⟩
+        exact rescueD0_subset_rescueD ⟨hMa, (lemma_2_5_trialRc_pos_iff hwf hMa).mpr (Or.inr hin)⟩
+    · exact Or.inr hMa
+  have hreach_heap : Reach (σ.G_heap TG) a v :=
+    hreach_cyc.mono fun e he => (mem_G_cyc_edges_iff.mp he).1
+  exact hg.2 (reach_into_M_enters_D_local hwf hreach_heap hstart hg.1)
+
+/-- Closure properties of `exactSourceGamma TG σ`: zero roots, closed under all incoming edges
+    in `G_heap(σ)`, and contained in `Unreachable TG σ`. -/
+private theorem exactSourceGamma_closed_in {TG : TypeGraph} {σ : SafeState} (hwf : WF TG σ)
+    {x : ObjId} (hx : exactSourceGamma TG σ x) :
+    σ.roots x = 0 ∧
+    (∀ e ∈ (σ.G_heap TG).edges, e.dst = x → exactSourceGamma TG σ e.src) ∧
+    SafeState.Unreachable TG σ x := by
+  have hroot0 : ∀ y, exactSourceGamma TG σ y → σ.roots y = 0 := fun y hy =>
+    Classical.byContradiction fun hne =>
+      hy.2 ⟨y, ⟨hy.1, Or.inl (Nat.pos_of_ne_zero hne)⟩, Reach.refl y⟩
+  have hin : ∀ y, exactSourceGamma TG σ y →
+      ∀ e ∈ (σ.G_heap TG).edges, e.dst = y → exactSourceGamma TG σ e.src := by
+    intro y hy e he hdst
+    have hsrc_cyc : σ.isCycObj TG e.src = true := by
+      cases hc : σ.isCycObj TG e.src with
+      | true => rfl
+      | false =>
+        exfalso
+        exact hy.2 ⟨y, ⟨hy.1, Or.inr ⟨e, he, hc, hdst⟩⟩, Reach.refl y⟩
+    refine ⟨hsrc_cyc, fun ⟨a, ha, hr⟩ => ?_⟩
+    have he_cyc : e ∈ (σ.G_cyc TG).edges :=
+      mem_G_cyc_edges_iff.mpr ⟨he, hsrc_cyc, hdst ▸ hy.1⟩
+    exact hy.2 ⟨a, ha, hr.trans (Reach.single ⟨e, he_cyc, rfl, hdst⟩)⟩
+  have hback : ∀ a b, Reach (σ.G_heap TG) a b → exactSourceGamma TG σ b → exactSourceGamma TG σ a := by
+    intro a b hr
+    induction hr with
+    | refl => exact id
+    | step hadj _ ih =>
+      intro hb
+      obtain ⟨e, he, hsrc, hdst⟩ := hadj
+      exact hsrc ▸ hin _ (ih hb) e he hdst
+  refine ⟨hroot0 x hx, hin x hx, hwf.isCycObj_isArc hx.1, fun ⟨_, r0, hr0, hwalk⟩ => ?_⟩
+  have h0 := hroot0 r0 (hback r0 x hwalk hx)
+  unfold SafeState.rootSupp at hr0
+  omega
+
+/-- **Theorem 5.7 Exact Per-Round White-Set Formula (`theorem_5_7_exact_whiteGamma_formula`)**
+    (Audit A4 / p. 7): Whenever `Seeds` hits every source SCC of `G_heap(σ)[U(σ)]`, the round's
+    white set `Γ = M \ D` equals **EXACTLY** the seed-independent set
+    `V_cyc(σ) \ Reach_{G_cyc(σ)}(A_0)` (`exactSourceGamma TG σ`), where `A_0` consists of all
+    cycle-capable vertices with a root or an incoming edge from outside `V_cyc(σ)`. -/
+theorem theorem_5_7_exact_whiteGamma_formula {TG : TypeGraph} {σ : SafeState} (hwf : WF TG σ)
+    {Seeds : ObjId → Prop} [DecidablePred (markGrayM TG σ Seeds)]
+    (hcover : letI : DecidablePred (SafeState.Unreachable TG σ) := decPred _
+      ∀ s, InSourceSCC (σ.G_heap TG) (SafeState.Unreachable TG σ) s →
+        ∃ u, SameSCC (inducedSubgraph (σ.G_heap TG) (SafeState.Unreachable TG σ)) s u ∧ Seeds u) :
+    ∀ v, whiteGamma TG σ (markGrayM TG σ Seeds) v ↔ exactSourceGamma TG σ v := by
+  letI : DecidablePred (SafeState.Unreachable TG σ) := decPred _
+  let M := markGrayM TG σ Seeds
+  have hsub_M : ∀ y, exactSourceGamma TG σ y → M y := by
+    intro y hy
+    have hyU : SafeState.Unreachable TG σ y := (exactSourceGamma_closed_in hwf hy).2.2
+    have hy_mem : y ∈ (inducedSubgraph (σ.G_heap TG) (SafeState.Unreachable TG σ)).verts :=
+      mem_inducedSubgraph_verts.mpr ⟨SafeState.isArc_mem_liveIds hyU.1, hyU⟩
+    obtain ⟨s, hs, hreach_sv, _⟩ := exists_sourceSCC_reaching hy_mem
+    have hlift : ∀ a b, Reach (inducedSubgraph (σ.G_heap TG) (SafeState.Unreachable TG σ)) a b →
+        exactSourceGamma TG σ b → exactSourceGamma TG σ a ∧ Reach (σ.G_cyc TG) a b := by
+      intro a b hr
+      induction hr with
+      | refl => intro hb; exact ⟨hb, Reach.refl _⟩
+      | @step p q w hadj _ ih =>
+        intro hw
+        have ⟨hqX, hqw⟩ := ih hw
+        obtain ⟨e, he, hsrc, hdst⟩ := hadj
+        have he0 := (mem_inducedSubgraph_edges.mp he).1
+        have hpX : exactSourceGamma TG σ p := hsrc ▸ (exactSourceGamma_closed_in hwf hqX).2.1 e he0 hdst
+        have he_cyc : e ∈ (σ.G_cyc TG).edges :=
+          mem_G_cyc_edges_iff.mpr ⟨he0, hsrc ▸ hpX.1, hdst ▸ hqX.1⟩
+        exact ⟨hpX, Reach.step ⟨e, he_cyc, hsrc, hdst⟩ hqw⟩
+    have ⟨_, hreach_cyc⟩ := hlift s y hreach_sv hy
+    obtain ⟨u, hKu, hu_seed⟩ := hcover s hs
+    have hMs : M s :=
+      (lemma_3_2_seeded_sourceSCC_progress hwf hs ⟨u, hKu, hu_seed⟩ s ⟨Reach.refl s, Reach.refl s⟩).1
+    have hM_walk : ∀ a b, Reach (σ.G_cyc TG) a b → M a → M b := by
+      intro a b hr
+      induction hr with
+      | refl => exact id
+      | step hadj _ ih =>
+        intro hMa
+        obtain ⟨e, he, hsrc, hdst⟩ := hadj
+        have ⟨he0, _, hdst_cyc⟩ := mem_G_cyc_edges_iff.mp he
+        exact ih (lemma_2_5_M_out_closed hMa ⟨e, he0, hsrc, hdst⟩ (hdst ▸ hdst_cyc))
+    exact hM_walk s y hreach_cyc hMs
+  intro v
+  constructor
+  · exact whiteGamma_subset_exactSourceGamma hwf
+  · intro hvX
+    refine ⟨hsub_M v hvX, fun ⟨d, hd0, hreach_dv⟩ => ?_⟩
+    have hback_X : ∀ a b, Reach (inducedSubgraph (σ.G_cyc TG) M) a b →
+        exactSourceGamma TG σ b → exactSourceGamma TG σ a := by
+      intro a b hr
+      induction hr with
+      | refl => exact id
+      | step hadj _ ih =>
+        intro hb
+        obtain ⟨e, he, hsrc, hdst⟩ := hadj
+        have he0 := (mem_G_cyc_edges_iff.mp (mem_inducedSubgraph_edges.mp he).1).1
+        exact hsrc ▸ (exactSourceGamma_closed_in hwf (ih hb)).2.1 e he0 hdst
+    have hdX : exactSourceGamma TG σ d := hback_X d v hreach_dv hvX
+    have ⟨hd_root0, hd_in, _⟩ := exactSourceGamma_closed_in hwf hdX
+    have hnotM_in0 : inDegIn (σ.G_heap TG) (fun u => ¬ M u) d = 0 :=
+      cardIn_eq_zero_iff.mpr fun e he ⟨hnotM, hdst⟩ =>
+        hnotM (hsub_M e.src (hd_in e he hdst))
+    have htr0 : trialRc TG σ M d = 0 := by
+      rw [lemma_2_5_trialRc_exact hwf hd0.1, hd_root0, hnotM_in0]
+    exact absurd htr0 (Nat.ne_of_gt hd0.2)
+
+/-- Specialization of `theorem_5_7_exact_whiteGamma_formula` to Round 0 (`fullDrain = true`). -/
+theorem theorem_5_7_round0_exact_whiteGamma {TG : TypeGraph} {σ : SafeState} (hwf : WF TG σ)
+    (P_extra : ObjId → Prop)
+    [DecidablePred (markGrayM TG σ (roundSeeds TG σ true P_extra))] :
+    ∀ v, whiteGamma TG σ (markGrayM TG σ (roundSeeds TG σ true P_extra)) v ↔
+      exactSourceGamma TG σ v := by
+  apply theorem_5_7_exact_whiteGamma_formula hwf
+  intro s hs
+  obtain ⟨_, _, _, w, hKw, hwW⟩ := lemma_3_1_sourceSCC_props hwf hs
+  exact ⟨w, hKw, Or.inl hwW⟩
+
+/-- Specialization of `theorem_5_7_exact_whiteGamma_formula` to any Dirty-Seed round `r ≥ 1`
+    satisfying `DirtySeedInvariant TG σ P` (covering wide `P_r`, `P_r^{casc}`, and `P_r^{casc+}`). -/
+theorem theorem_5_7_dirtySeed_round_exact_whiteGamma {TG : TypeGraph} {σ : SafeState} (hwf : WF TG σ)
+    {P : List ObjId} (hIH : DirtySeedInvariant TG σ P)
+    [DecidablePred (markGrayM TG σ (roundSeeds TG σ false (fun v => v ∈ P)))] :
+    ∀ v, whiteGamma TG σ (markGrayM TG σ (roundSeeds TG σ false (fun v => v ∈ P))) v ↔
+      exactSourceGamma TG σ v := by
+  apply theorem_5_7_exact_whiteGamma_formula hwf
+  intro s hs
+  obtain ⟨u, huP, hKu⟩ := hIH s hs
+  obtain ⟨_, _, h3_cyc, _⟩ := lemma_3_1_sourceSCC_props hwf hs
+  exact ⟨u, hKu, Or.inr ⟨huP, h3_cyc u hKu⟩⟩
+
+/-- Surviving-heap equivalence modulo witness metadata (`sNew`, `sOld`, `inWitness`, `allocCtr`),
+    matching Audit p. 7 (identical heap domain, graph, roots, reference counts, slots, and weak CBs,
+    while allowing `W` metadata and trailing empty-scan counts to differ). -/
+structure HeapCoreEquiv (σ₁ σ₂ : SafeState) : Prop where
+  liveIds_eq : σ₁.liveIds = σ₂.liveIds
+  roots_eq : σ₁.roots = σ₂.roots
+  weakIds_eq : σ₁.weakIds = σ₂.weakIds
+  weakCB_eq : σ₁.weakCB = σ₂.weakCB
+  heap_core_eq : ∀ o,
+    (σ₁.heap o).map (fun r => (r.ty, r.rc, r.immortal, r.slots, r.hasWeak)) =
+    (σ₂.heap o).map (fun r => (r.ty, r.rc, r.immortal, r.slots, r.hasWeak))
+
+theorem HeapCoreEquiv.refl (σ : SafeState) : HeapCoreEquiv σ σ :=
+  ⟨rfl, rfl, rfl, rfl, fun _ => rfl⟩
+
+theorem HeapCoreEquiv.symm {σ₁ σ₂ : SafeState} (h : HeapCoreEquiv σ₁ σ₂) : HeapCoreEquiv σ₂ σ₁ :=
+  ⟨h.liveIds_eq.symm, h.roots_eq.symm, h.weakIds_eq.symm, h.weakCB_eq.symm, fun o => (h.heap_core_eq o).symm⟩
+
+theorem HeapCoreEquiv.trans {σ₁ σ₂ σ₃ : SafeState}
+    (h1 : HeapCoreEquiv σ₁ σ₂) (h2 : HeapCoreEquiv σ₂ σ₃) : HeapCoreEquiv σ₁ σ₃ :=
+  ⟨h1.liveIds_eq.trans h2.liveIds_eq, h1.roots_eq.trans h2.roots_eq,
+   h1.weakIds_eq.trans h2.weakIds_eq, h1.weakCB_eq.trans h2.weakCB_eq,
+   fun o => (h1.heap_core_eq o).trans (h2.heap_core_eq o)⟩
+
+private theorem HeapCoreEquiv.heap_some_iff {σ₁ σ₂ : SafeState} (h : HeapCoreEquiv σ₁ σ₂)
+    {o : ObjId} {r₁ : ObjRecord} (hr₁ : σ₁.heap o = some r₁) :
+    ∃ r₂, σ₂.heap o = some r₂ ∧
+      r₁.ty = r₂.ty ∧ r₁.rc = r₂.rc ∧ r₁.immortal = r₂.immortal ∧
+      r₁.slots = r₂.slots ∧ r₁.hasWeak = r₂.hasWeak := by
+  have heq := h.heap_core_eq o
+  rw [hr₁] at heq
+  cases hr₂ : σ₂.heap o with
+  | none => simp [hr₂] at heq
+  | some r₂ =>
+    simp only [hr₂, Option.map_some, Option.some.injEq, Prod.mk.injEq] at heq
+    exact ⟨r₂, rfl, heq.1, heq.2.1, heq.2.2.1, heq.2.2.2.1, heq.2.2.2.2⟩
+
+private theorem HeapCoreEquiv.isArc_eq {σ₁ σ₂ : SafeState} (h : HeapCoreEquiv σ₁ σ₂) (o : ObjId) :
+    σ₁.isArc o = σ₂.isArc o := by
+  unfold SafeState.isArc
+  cases hr₁ : σ₁.heap o with
+  | none =>
+    have heq := h.heap_core_eq o
+    rw [hr₁] at heq
+    cases hr₂ : σ₂.heap o with
+    | none => rfl
+    | some _ => simp [hr₂] at heq
+  | some r₁ =>
+    obtain ⟨r₂, hr₂, _, _, himm, _, _⟩ := h.heap_some_iff hr₁
+    simp [hr₂, himm]
+
+private theorem HeapCoreEquiv.isCycObj_eq {TG : TypeGraph} {σ₁ σ₂ : SafeState}
+    (h : HeapCoreEquiv σ₁ σ₂) (o : ObjId) :
+    σ₁.isCycObj TG o = σ₂.isCycObj TG o := by
+  unfold SafeState.isCycObj
+  cases hr₁ : σ₁.heap o with
+  | none =>
+    have heq := h.heap_core_eq o
+    rw [hr₁] at heq
+    cases hr₂ : σ₂.heap o with
+    | none => rfl
+    | some _ => simp [hr₂] at heq
+  | some r₁ =>
+    obtain ⟨r₂, hr₂, hty, _, _, _, _⟩ := h.heap_some_iff hr₁
+    simp [hr₂, hty]
+
+private theorem HeapCoreEquiv.objStrongEdges_eq {TG : TypeGraph} {σ₁ σ₂ : SafeState}
+    (h : HeapCoreEquiv σ₁ σ₂) (u : ObjId) :
+    σ₁.objStrongEdges TG u = σ₂.objStrongEdges TG u := by
+  unfold SafeState.objStrongEdges
+  cases hr₁ : σ₁.heap u with
+  | none =>
+    have heq := h.heap_core_eq u
+    rw [hr₁] at heq
+    cases hr₂ : σ₂.heap u with
+    | none => rfl
+    | some _ => simp [hr₂] at heq
+  | some r₁ =>
+    obtain ⟨r₂, hr₂, hty, _, _, hsl, _⟩ := h.heap_some_iff hr₁
+    simp [hr₂, hty, hsl, h.liveIds_eq]
+
+private theorem HeapCoreEquiv.G_heap_edges_eq {TG : TypeGraph} {σ₁ σ₂ : SafeState}
+    (h : HeapCoreEquiv σ₁ σ₂) :
+    (σ₁.G_heap TG).edges = (σ₂.G_heap TG).edges := by
+  change σ₁.heapEdges TG = σ₂.heapEdges TG
+  unfold SafeState.heapEdges
+  rw [h.liveIds_eq]
+  congr 1
+  funext u
+  exact h.objStrongEdges_eq u
+
+private theorem HeapCoreEquiv.arcChildren_eq {TG : TypeGraph} {σ₁ σ₂ : SafeState}
+    (h : HeapCoreEquiv σ₁ σ₂) (z : ObjId) :
+    σ₁.arcChildren TG z = σ₂.arcChildren TG z := by
+  unfold SafeState.arcChildren
+  rw [h.objStrongEdges_eq z]
+  congr 1
+  apply List.filter_congr
+  intro e _
+  exact h.isArc_eq e.dst
+
+private theorem HeapCoreEquiv.exactSourceGamma_iff {TG : TypeGraph} {σ₁ σ₂ : SafeState}
+    (h : HeapCoreEquiv σ₁ σ₂) (v : ObjId) :
+    exactSourceGamma TG σ₁ v ↔ exactSourceGamma TG σ₂ v := by
+  have hGcyc_edges : ∀ e, e ∈ (σ₁.G_cyc TG).edges ↔ e ∈ (σ₂.G_cyc TG).edges := by
+    intro e
+    simp only [mem_G_cyc_edges_iff, h.G_heap_edges_eq, h.isCycObj_eq]
+  have hA0 : ∀ a, cycExternalAnchors TG σ₁ a ↔ cycExternalAnchors TG σ₂ a := by
+    intro a
+    unfold cycExternalAnchors
+    rw [h.isCycObj_eq, h.roots_eq, h.G_heap_edges_eq]
+    constructor
+    · rintro ⟨hc, hr | ⟨e, he, hf, hd⟩⟩
+      · exact ⟨hc, Or.inl hr⟩
+      · exact ⟨hc, Or.inr ⟨e, he, (h.isCycObj_eq e.src).symm.trans hf, hd⟩⟩
+    · rintro ⟨hc, hr | ⟨e, he, hf, hd⟩⟩
+      · exact ⟨hc, Or.inl hr⟩
+      · exact ⟨hc, Or.inr ⟨e, he, (h.isCycObj_eq e.src).trans hf, hd⟩⟩
+  unfold exactSourceGamma cycProtected
+  rw [h.isCycObj_eq]
+  constructor
+  · rintro ⟨hc, hnp⟩
+    refine ⟨hc, fun ⟨a, ha, hr⟩ => hnp ⟨a, (hA0 a).mpr ha, hr.mono fun e he => (hGcyc_edges e).mpr he⟩⟩
+  · rintro ⟨hc, hnp⟩
+    refine ⟨hc, fun ⟨a, ha, hr⟩ => hnp ⟨a, (hA0 a).mp ha, hr.mono fun e he => (hGcyc_edges e).mp he⟩⟩
+
+private theorem HeapCoreEquiv.cascadeStep_preserves (TG : TypeGraph) {σ₁ σ₂ : SafeState}
+    (z : ObjId) (rest : List ObjId) (h : HeapCoreEquiv σ₁ σ₂) :
+    HeapCoreEquiv (cascadeStep TG σ₁ z rest).1 (cascadeStep TG σ₂ z rest).1 ∧
+    (cascadeStep TG σ₁ z rest).2.1 = (cascadeStep TG σ₂ z rest).2.1 := by
+  unfold cascadeStep
+  have hsplit : σ₁.heap z = none ∨ ∃ r₁, σ₁.heap z = some r₁ := by
+    cases σ₁.heap z with
+    | none => exact Or.inl rfl
+    | some r₁ => exact Or.inr ⟨r₁, rfl⟩
+  rcases hsplit with hnone | ⟨r₁, hz₁⟩
+  · have hz₂ : σ₂.heap z = none := by
+      have heq := h.heap_core_eq z
+      rw [hnone] at heq
+      cases h2 : σ₂.heap z with
+      | none => rfl
+      | some _ => simp [h2] at heq
+    simp only [hnone, hz₂]
+    exact ⟨h, trivial⟩
+  · obtain ⟨r₂, hz₂, hty, hrc, himm, hsl, hhw⟩ := h.heap_some_iff hz₁
+    simp only [hz₁, hz₂, hrc]
+    by_cases hgt : r₂.rc > 1
+    · simp only [hgt, ite_true]
+      refine ⟨⟨h.liveIds_eq, h.roots_eq, h.weakIds_eq, h.weakCB_eq, fun o => ?_⟩, trivial⟩
+      unfold SafeState.setRc SafeState.updateObj
+      by_cases hoz : o = z
+      · subst hoz
+        simp [hz₁, hz₂, hty, himm, hsl, hhw]
+      · simp only [hoz, ite_false]; exact h.heap_core_eq o
+    · simp only [hgt, ite_false]
+      refine ⟨⟨by simp [SafeState.deleteObj, h.liveIds_eq], h.roots_eq, h.weakIds_eq, ?_, fun o => ?_⟩,
+        by rw [h.arcChildren_eq z]⟩
+      · funext cb; simp [SafeState.deleteObj, h.weakCB_eq]
+      · unfold SafeState.deleteObj
+        by_cases hoz : o = z
+        · subst hoz; simp
+        · simp only [hoz, ite_false]; exact h.heap_core_eq o
+
+private theorem HeapCoreEquiv.cascadeReleaseFuel_preserves (TG : TypeGraph) :
+    ∀ fuel {σ₁ σ₂ : SafeState} (Q : List ObjId) p1 p2 pp1 pp2 fr1 fr2,
+      HeapCoreEquiv σ₁ σ₂ →
+      HeapCoreEquiv
+        (cascadeReleaseFuel TG fuel σ₁ Q p1 pp1 fr1).1
+        (cascadeReleaseFuel TG fuel σ₂ Q p2 pp2 fr2).1 := by
+  intro fuel
+  induction fuel with
+  | zero => intros _ _ _ _ _ _ _ _ _ h; exact h
+  | succ fuel ih =>
+    intro σ₁ σ₂ Q p1 p2 pp1 pp2 fr1 fr2 h
+    cases Q with
+    | nil => exact h
+    | cons z rest =>
+      dsimp only [cascadeReleaseFuel]
+      have ⟨hstep, hQ⟩ := HeapCoreEquiv.cascadeStep_preserves TG z rest h
+      rw [hQ]
+      exact ih _ _ _ _ _ _ _ hstep
+
+private theorem HeapCoreEquiv.cascadeRelease_preserves (TG : TypeGraph) {σ₁ σ₂ : SafeState}
+    (Q : List ObjId) (h : HeapCoreEquiv σ₁ σ₂) :
+    HeapCoreEquiv (cascadeRelease TG σ₁ Q).1 (cascadeRelease TG σ₂ Q).1 := by
+  unfold cascadeRelease
+  rw [h.G_heap_edges_eq]
+  exact HeapCoreEquiv.cascadeReleaseFuel_preserves TG _ Q [] [] 0 0 0 0 h
+
+/-- **Theorem 5.7 Per-Round Equivalence (`theorem_5_7_per_round_same_white_and_survivors`)**
+    (Audit A4 / p. 7): Starting from any two well-formed states with identical surviving heap
+    (`HeapCoreEquiv σ₁ σ₂`, possibly differing in `W` metadata), ANY two admissible operators
+    `U₁, U₂` and ANY two seed configurations covering all source SCCs of `U` (e.g., full-`W`,
+    wide `P_r`, narrow `P_r^{casc}`, and narrow `P_r^{casc+}`) compute:
+    1. the **EXACT same white set** `Γ = V_cyc \ Reach_{G_cyc}(A_0)`,
+    2. the **EXACT same reclaimed white count** `k₁ = k₂`, and
+    3. **identical post-round surviving heap** (`HeapCoreEquiv σ₁' σ₂'`), while allowing witness
+       metadata (`sOld`, `inWitness`) and trailing empty-scan counts to differ! -/
+theorem theorem_5_7_per_round_same_white_and_survivors {TG : TypeGraph}
+    (U₁ U₂ : SurvivorOperator TG) {σ₁ σ₂ : SafeState}
+    (hwf₁ : WF TG σ₁) (hwf₂ : WF TG σ₂) (heq : HeapCoreEquiv σ₁ σ₂)
+    (full₁ full₂ : Bool) (P₁ P₂ : ObjId → Prop)
+    (hcov₁ : letI : DecidablePred (SafeState.Unreachable TG σ₁) := decPred _
+      ∀ s, InSourceSCC (σ₁.G_heap TG) (SafeState.Unreachable TG σ₁) s →
+        ∃ u, SameSCC (inducedSubgraph (σ₁.G_heap TG) (SafeState.Unreachable TG σ₁)) s u ∧
+          roundSeeds TG σ₁ full₁ P₁ u)
+    (hcov₂ : letI : DecidablePred (SafeState.Unreachable TG σ₂) := decPred _
+      ∀ s, InSourceSCC (σ₂.G_heap TG) (SafeState.Unreachable TG σ₂) s →
+        ∃ u, SameSCC (inducedSubgraph (σ₂.G_heap TG) (SafeState.Unreachable TG σ₂)) s u ∧
+          roundSeeds TG σ₂ full₂ P₂ u) :
+    let res₁ := collectRound TG U₁ σ₁ full₁ P₁
+    let res₂ := collectRound TG U₂ σ₂ full₂ P₂
+    letI : DecidablePred (markGrayM TG σ₁ (roundSeeds TG σ₁ full₁ P₁)) := decPred _
+    letI : DecidablePred (markGrayM TG σ₂ (roundSeeds TG σ₂ full₂ P₂)) := decPred _
+    (∀ v, whiteGamma TG σ₁ (markGrayM TG σ₁ (roundSeeds TG σ₁ full₁ P₁)) v ↔
+      exactSourceGamma TG σ₁ v) ∧
+    (∀ v, whiteGamma TG σ₁ (markGrayM TG σ₁ (roundSeeds TG σ₁ full₁ P₁)) v ↔
+      whiteGamma TG σ₂ (markGrayM TG σ₂ (roundSeeds TG σ₂ full₂ P₂)) v) ∧
+    res₁.2.1 = res₂.2.1 ∧
+    HeapCoreEquiv res₁.1 res₂.1 := by
+  let Seeds₁ := roundSeeds TG σ₁ full₁ P₁
+  let Seeds₂ := roundSeeds TG σ₂ full₂ P₂
+  let M₁ := markGrayM TG σ₁ Seeds₁
+  let M₂ := markGrayM TG σ₂ Seeds₂
+  letI dM₁ : DecidablePred M₁ := decPred M₁
+  letI dM₂ : DecidablePred M₂ := decPred M₂
+  let G₁ := whiteGamma TG σ₁ M₁
+  let G₂ := whiteGamma TG σ₂ M₂
+  letI dG₁ : DecidablePred G₁ := decPred G₁
+  letI dG₂ : DecidablePred G₂ := decPred G₂
+  have hG₁_ex : ∀ v, G₁ v ↔ exactSourceGamma TG σ₁ v :=
+    theorem_5_7_exact_whiteGamma_formula hwf₁ hcov₁
+  have hG₂_ex : ∀ v, G₂ v ↔ exactSourceGamma TG σ₂ v :=
+    theorem_5_7_exact_whiteGamma_formula hwf₂ hcov₂
+  have hG_iff : ∀ v, G₁ v ↔ G₂ v := fun v =>
+    (hG₁_ex v).trans ((heq.exactSourceGamma_iff v).trans (hG₂_ex v).symm)
+  have hcard_eq : card (σ₁.G_heap TG) G₁ = card (σ₂.G_heap TG) G₂ := by
+    unfold card SafeState.G_heap
+    dsimp only
+    rw [heq.liveIds_eq]
+    exact cardIn_congr fun v _ => hG_iff v
+  have hphase2b_core : ∀ (σ : SafeState) (f : Bool) (S : ObjId → Prop) [DecidablePred S],
+      HeapCoreEquiv σ (phase2bState σ f S) := fun σ f S _ =>
+    ⟨rfl, rfl, rfl, rfl, fun o => by
+      simp only [phase2bState]
+      cases σ.heap o <;> simp⟩
+  have hphase3_core : ∀ (S₁ S₂ : ObjId → Prop) [DecidablePred S₁] [DecidablePred S₂],
+      HeapCoreEquiv (phase3WhiteState σ₁ full₁ S₁ G₁) (phase3WhiteState σ₂ full₂ S₂ G₂) := by
+    intro S₁ S₂ _ _
+    have hflt : σ₁.liveIds.filter (fun o => decide (¬ G₁ o)) =
+        σ₂.liveIds.filter (fun o => decide (¬ G₂ o)) := by
+      rw [heq.liveIds_eq]
+      apply List.filter_congr
+      intro o _
+      simp only [decide_eq_decide]
+      exact not_congr (hG_iff o)
+    refine ⟨hflt, heq.roots_eq, heq.weakIds_eq, ?_, fun o => ?_⟩
+    · funext cb
+      simp only [phase3WhiteState, heq.weakCB_eq]
+      cases σ₂.weakCB cb with
+      | none => rfl
+      | some wr =>
+        simp only [Option.map_some, Option.some.injEq]
+        cases wr.target with
+        | none => rfl
+        | some x =>
+          by_cases hx : G₁ x
+          · have hx2 : G₂ x := (hG_iff x).mp hx
+            simp [hx, hx2]
+          · have hx2 : ¬ G₂ x := fun h => hx ((hG_iff x).mpr h)
+            simp [hx, hx2]
+    · simp only [phase3WhiteState]
+      by_cases ho : G₁ o
+      · have ho2 : G₂ o := (hG_iff o).mp ho
+        simp [ho, ho2]
+      · have ho2 : ¬ G₂ o := fun h => ho ((hG_iff o).mpr h)
+        simp only [ho, ho2, ite_false]
+        cases hr₁ : σ₁.heap o with
+        | none =>
+          have h0 := heq.heap_core_eq o
+          rw [hr₁] at h0
+          cases hr₂ : σ₂.heap o with
+          | none => simp
+          | some _ => simp [hr₂] at h0
+        | some r₁ =>
+          obtain ⟨r₂, hr₂, hty, hrc, himm, hsl, hhw⟩ := heq.heap_some_iff hr₁
+          simp [hr₂, hty, hrc, himm, hsl, hhw]
+  have hQ_eq : phase3QExt TG σ₁ G₁ = phase3QExt TG σ₂ G₂ := by
+    unfold phase3QExt
+    rw [heq.G_heap_edges_eq]
+    congr 1
+    apply List.filter_congr
+    intro e _
+    simp only [decide_eq_decide, heq.isArc_eq]
+    exact and_congr (hG_iff e.src) (and_congr (not_congr (hG_iff e.dst)) Iff.rfl)
+  refine ⟨hG₁_ex, hG_iff, ?_⟩
+  -- Unfold both `collectRound` calls and check all empty/zero/nonzero branches cleanly!
+  have h_round_case : ∀ (U : SurvivorOperator TG) (σ : SafeState) (hwf : WF TG σ)
+      (f : Bool) (P : ObjId → Prop)
+      [DecidablePred (markGrayM TG σ (roundSeeds TG σ f P))]
+      [DecidablePred (whiteGamma TG σ (markGrayM TG σ (roundSeeds TG σ f P)))],
+      let res := collectRound TG U σ f P
+      let G := whiteGamma TG σ (markGrayM TG σ (roundSeeds TG σ f P))
+      res.2.1 = card (σ.G_heap TG) G ∧
+      (card (σ.G_heap TG) G = 0 → HeapCoreEquiv σ res.1) ∧
+      (card (σ.G_heap TG) G ≠ 0 →
+        ∃ (S3 : ObjId → Prop) (_ : DecidablePred S3),
+          res.1 = (cascadeRelease TG (phase3WhiteState σ f S3 G) (phase3QExt TG σ G)).1) := by
+    intro U σ hwf f P dM dG
+    have hdM_eq : dM = decPred _ := Subsingleton.elim _ _
+    have hdG_eq : dG = decPred _ := Subsingleton.elim _ _
+    subst hdM_eq; subst hdG_eq
+    letI : DecidablePred (markGrayM TG σ (roundSeeds TG σ f P)) := decPred _
+    letI : DecidablePred (whiteGamma TG σ (markGrayM TG σ (roundSeeds TG σ f P))) := decPred _
+    unfold collectRound
+    dsimp only
+    split
+    · next hempty =>
+      have hG0 : card (σ.G_heap TG) (whiteGamma TG σ (markGrayM TG σ (roundSeeds TG σ f P))) = 0 :=
+        cardIn_eq_zero_iff.mpr fun v _ hg => by
+          obtain ⟨s, hs, hscyc, _⟩ := hg.1
+          exact hempty s (SafeState.isCycObj_mem_liveIds hscyc) hs
+      refine ⟨hG0.symm, fun _ => ⟨rfl, rfl, rfl, rfl, fun _ => rfl⟩, fun hne => absurd hG0 hne⟩
+    · next hne_seeds =>
+      split
+      · next hgc0 =>
+        letI : DecidablePred (fun v =>
+          (roundSOld1 σ f v ∧ ¬ rescueD TG σ (markGrayM TG σ (roundSeeds TG σ f P)) v) ∨
+          U.select σ (roundW0 σ f) (rescueD TG σ (markGrayM TG σ (roundSeeds TG σ f P))) (roundSOld1 σ f) v) := decPred _
+        refine ⟨hgc0.symm, fun _ => hphase2b_core σ f _, fun hne => absurd hgc0 hne⟩
+      · next hgc_pos =>
+        exact ⟨rfl, fun h0 => absurd h0 hgc_pos, fun _ => ⟨_, _, rfl⟩⟩
+  obtain ⟨hk₁, hz₁, hnz₁⟩ := h_round_case U₁ σ₁ hwf₁ full₁ P₁
+  obtain ⟨hk₂, hz₂, hnz₂⟩ := h_round_case U₂ σ₂ hwf₂ full₂ P₂
+  refine ⟨hk₁.trans (hcard_eq.trans hk₂.symm), ?_⟩
+  by_cases h0 : card (σ₁.G_heap TG) G₁ = 0
+  · have h0₂ : card (σ₂.G_heap TG) G₂ = 0 := hcard_eq.symm.trans h0
+    exact (hz₁ h0).symm.trans (heq.trans (hz₂ h0₂))
+  · have h0₂ : card (σ₂.G_heap TG) G₂ ≠ 0 := fun h => h0 (hcard_eq.trans h)
+    obtain ⟨S₁, _, heq₁⟩ := hnz₁ h0
+    obtain ⟨S₂, _, heq₂⟩ := hnz₂ h0₂
+    rw [heq₁, heq₂, hQ_eq]
+    exact HeapCoreEquiv.cascadeRelease_preserves TG _ (hphase3_core S₁ S₂)
+
 end NarrowRefinement
 
 /-! ## 4B.4 Strict Separation & Two Machine-Checked Sharpness Boundary Counterexamples -/
@@ -2910,6 +3665,19 @@ theorem sharpness_ce1_witness_only_filter_incomplete :
     rw [hPw] at huP; cases huP
   exact ⟨ce4b1_wf, hP, hPw, hsNew, hU2, hU3, hnotIH⟩
 
+/-- **Prop 5.8 CE1 Complete Audit Verification (`ce4b1_audit_props`)** (Audit A4 / p. 7):
+    Explicitly confirms all 5 structural requirements on `ce4b1_state`:
+    (1) full `WF` (`I1`–`I6`), (2) `0 -> 0` self-loop in `G_heap`, (3) zero external roots,
+    (4) non-`MayCycle` `Box` bridge `1`, and (5) initial witnesses `sNew = [0], sOld = [3]`. -/
+theorem ce4b1_audit_props :
+    WF dir4bTG ce4b1_state ∧
+    ⟨0, 0, 0⟩ ∈ (ce4b1_state.G_heap dir4bTG).edges ∧
+    (∀ o, ce4b1_state.roots o = 0) ∧
+    ce4b1_state.isCycObj dir4bTG 1 = false ∧
+    ce4b1_state.sNew = [0] ∧
+    ce4b1_state.sOld = [3] :=
+  ⟨ce4b1_wf, by rw [ce4b1_edges]; decide, fun _ => rfl, by decide, rfl, rfl⟩
+
 /-! ### 4B.4.3 Sharpness Counterexample 2: Cannot Restrict Freed Cascade Parents to `Δ_casc \ V_cyc` -/
 
 /-- Instrumented cascade tracker that records ONLY children of freed **non-`V_cyc`** cascade nodes
@@ -3221,6 +3989,1270 @@ theorem sharpness_ce2_noncyc_cascade_parent_only_incomplete :
     rw [hPbad] at huP; cases huP
   exact ⟨ce4b2_wf, hP, hPbad, hsNew, hU3, hU4, hnotIH⟩
 
+/-! ### 4B.4.4 Theorem 5.7 Counterexamples: 4-Node `{A, B, X, Q}` Metadata Divergence & Trailing Empty Scans -/
+
+private theorem collectRound_eval_nonzero {TG : TypeGraph} (U : SurvivorOperator TG)
+    {σ : SafeState} (fullDrain : Bool) (P_extra : ObjId → Prop)
+    (P_G P_S3 : ObjId → Prop) [dPG : DecidablePred P_G] [dPS3 : DecidablePred P_S3]
+    (hseed_ne : ∃ v ∈ σ.liveIds, roundSeeds TG σ fullDrain P_extra v)
+    (hG : letI : DecidablePred (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra)) := decPred _
+          ∀ v, whiteGamma TG σ (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra)) v ↔ P_G v)
+    (hS3 : letI : DecidablePred (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra)) := decPred _
+           let M := markGrayM TG σ (roundSeeds TG σ fullDrain P_extra)
+           let D := rescueD TG σ M
+           let W' := U.select σ (roundW0 σ fullDrain) D (roundSOld1 σ fullDrain)
+           ∀ v, (((roundSOld1 σ fullDrain v ∧ ¬ D v) ∨ W' v) ∧ ¬ P_G v) ↔ P_S3 v)
+    (hcard_nz : card (σ.G_heap TG) P_G ≠ 0) :
+    collectRound TG U σ fullDrain P_extra =
+      let σw := phase3WhiteState σ fullDrain P_S3 P_G
+      let Q := phase3QExt TG σ P_G
+      let res := cascadeRelease TG σw Q
+      (res.1, card (σ.G_heap TG) P_G, res.2.1) := by
+  unfold collectRound
+  dsimp only
+  split
+  · next hempty =>
+    obtain ⟨v, hv, hs⟩ := hseed_ne
+    exact absurd hs (hempty v hv)
+  · next _ =>
+    letI dM : DecidablePred (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra)) := decPred _
+    letI dG : DecidablePred (whiteGamma TG σ (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra))) := decPred _
+    have hG_eq : whiteGamma TG σ (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra)) = P_G :=
+      funext fun v => propext (hG v)
+    have hS3_eq :
+        (fun v => ((roundSOld1 σ fullDrain v ∧ ¬ rescueD TG σ (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra)) v) ∨
+          U.select σ (roundW0 σ fullDrain) (rescueD TG σ (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra)))
+            (roundSOld1 σ fullDrain) v) ∧
+          ¬ whiteGamma TG σ (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra)) v) = P_S3 := by
+      funext v
+      rw [hG_eq]
+      exact propext (hS3 v)
+    have hcard_eq :
+        @card ObjId SlotId _ _ (σ.G_heap TG)
+          (whiteGamma TG σ (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra))) (decPred _) =
+        @card ObjId SlotId _ _ (σ.G_heap TG) P_G dPG := by
+      unfold card
+      exact cardIn_congr fun v _ => hG v
+    split
+    · next h0 => exact absurd (hcard_eq.symm.trans h0) hcard_nz
+    · next _ =>
+      have hpw :
+          @phase3WhiteState σ fullDrain
+            (fun v => ((roundSOld1 σ fullDrain v ∧ ¬ rescueD TG σ (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra)) v) ∨
+              U.select σ (roundW0 σ fullDrain) (rescueD TG σ (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra)))
+                (roundSOld1 σ fullDrain) v) ∧
+              ¬ whiteGamma TG σ (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra)) v)
+            (whiteGamma TG σ (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra)))
+            (decPred _) (decPred _) =
+          @phase3WhiteState σ fullDrain P_S3 P_G dPS3 dPG := by
+        cases hG_eq
+        cases hS3_eq
+        congr 1
+      have hq :
+          @phase3QExt TG σ
+            (whiteGamma TG σ (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra))) (decPred _) =
+          @phase3QExt TG σ P_G dPG := by
+        cases hG_eq
+        congr 1
+      rw [hpw, hq, hcard_eq]
+
+private theorem collectRoundNarrow_eval_nonzero {TG : TypeGraph} (U : SurvivorOperator TG)
+    {σ : SafeState} (fullDrain : Bool) (P_extra : ObjId → Prop) (filterCycOut : Bool)
+    (P_G P_S3 : ObjId → Prop) [dPG : DecidablePred P_G] [dPS3 : DecidablePred P_S3]
+    (hseed_ne : ∃ v ∈ σ.liveIds, roundSeeds TG σ fullDrain P_extra v)
+    (hG : letI : DecidablePred (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra)) := decPred _
+          ∀ v, whiteGamma TG σ (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra)) v ↔ P_G v)
+    (hS3 : letI : DecidablePred (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra)) := decPred _
+           let M := markGrayM TG σ (roundSeeds TG σ fullDrain P_extra)
+           let D := rescueD TG σ M
+           let W' := U.select σ (roundW0 σ fullDrain) D (roundSOld1 σ fullDrain)
+           ∀ v, (((roundSOld1 σ fullDrain v ∧ ¬ D v) ∨ W' v) ∧ ¬ P_G v) ↔ P_S3 v)
+    (hcard_nz : card (σ.G_heap TG) P_G ≠ 0) :
+    collectRoundNarrow TG U σ fullDrain P_extra filterCycOut =
+      let σw := phase3WhiteState σ fullDrain P_S3 P_G
+      let Q := phase3QExt TG σ P_G
+      let res := cascadeReleaseNarrow TG σw Q filterCycOut
+      (res.1, card (σ.G_heap TG) P_G, res.2) := by
+  unfold collectRoundNarrow
+  dsimp only
+  split
+  · next hempty =>
+    obtain ⟨v, hv, hs⟩ := hseed_ne
+    exact absurd hs (hempty v hv)
+  · next _ =>
+    letI dM : DecidablePred (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra)) := decPred _
+    letI dG : DecidablePred (whiteGamma TG σ (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra))) := decPred _
+    have hG_eq : whiteGamma TG σ (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra)) = P_G :=
+      funext fun v => propext (hG v)
+    have hS3_eq :
+        (fun v => ((roundSOld1 σ fullDrain v ∧ ¬ rescueD TG σ (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra)) v) ∨
+          U.select σ (roundW0 σ fullDrain) (rescueD TG σ (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra)))
+            (roundSOld1 σ fullDrain) v) ∧
+          ¬ whiteGamma TG σ (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra)) v) = P_S3 := by
+      funext v
+      rw [hG_eq]
+      exact propext (hS3 v)
+    have hcard_eq :
+        @card ObjId SlotId _ _ (σ.G_heap TG)
+          (whiteGamma TG σ (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra))) (decPred _) =
+        @card ObjId SlotId _ _ (σ.G_heap TG) P_G dPG := by
+      unfold card
+      exact cardIn_congr fun v _ => hG v
+    split
+    · next h0 => exact absurd (hcard_eq.symm.trans h0) hcard_nz
+    · next _ =>
+      have hpw :
+          @phase3WhiteState σ fullDrain
+            (fun v => ((roundSOld1 σ fullDrain v ∧ ¬ rescueD TG σ (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra)) v) ∨
+              U.select σ (roundW0 σ fullDrain) (rescueD TG σ (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra)))
+                (roundSOld1 σ fullDrain) v) ∧
+              ¬ whiteGamma TG σ (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra)) v)
+            (whiteGamma TG σ (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra)))
+            (decPred _) (decPred _) =
+          @phase3WhiteState σ fullDrain P_S3 P_G dPS3 dPG := by
+        cases hG_eq
+        cases hS3_eq
+        congr 1
+      have hq :
+          @phase3QExt TG σ
+            (whiteGamma TG σ (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra))) (decPred _) =
+          @phase3QExt TG σ P_G dPG := by
+        cases hG_eq
+        congr 1
+      rw [hpw, hq, hcard_eq]
+
+private theorem collectRound_eval_zero {TG : TypeGraph} (U : SurvivorOperator TG)
+    {σ : SafeState} (fullDrain : Bool) (P_extra : ObjId → Prop)
+    (P_S2 : ObjId → Prop) [dPS2 : DecidablePred P_S2]
+    (hseed_ne : ∃ v ∈ σ.liveIds, roundSeeds TG σ fullDrain P_extra v)
+    (hG_empty : letI : DecidablePred (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra)) := decPred _
+          ∀ v ∈ σ.liveIds, ¬ whiteGamma TG σ (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra)) v)
+    (hS2 : letI : DecidablePred (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra)) := decPred _
+           let M := markGrayM TG σ (roundSeeds TG σ fullDrain P_extra)
+           let D := rescueD TG σ M
+           let W' := U.select σ (roundW0 σ fullDrain) D (roundSOld1 σ fullDrain)
+           ∀ v, ((roundSOld1 σ fullDrain v ∧ ¬ D v) ∨ W' v) ↔ P_S2 v) :
+    collectRound TG U σ fullDrain P_extra = (phase2bState σ fullDrain P_S2, 0, []) := by
+  unfold collectRound
+  dsimp only
+  split
+  · next hempty =>
+    obtain ⟨v, hv, hs⟩ := hseed_ne
+    exact absurd hs (hempty v hv)
+  · next _ =>
+    letI dM : DecidablePred (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra)) := decPred _
+    letI dG : DecidablePred (whiteGamma TG σ (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra))) := decPred _
+    have hcard0 :
+        @card ObjId SlotId _ _ (σ.G_heap TG)
+          (whiteGamma TG σ (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra))) (decPred _) = 0 :=
+      cardIn_eq_zero_iff.mpr hG_empty
+    have hS2_eq :
+        (fun v => (roundSOld1 σ fullDrain v ∧ ¬ rescueD TG σ (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra)) v) ∨
+          U.select σ (roundW0 σ fullDrain) (rescueD TG σ (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra)))
+            (roundSOld1 σ fullDrain) v) = P_S2 :=
+      funext fun v => propext (hS2 v)
+    split
+    · next _ =>
+      have hp2 :
+          @phase2bState σ fullDrain
+            (fun v => (roundSOld1 σ fullDrain v ∧ ¬ rescueD TG σ (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra)) v) ∨
+              U.select σ (roundW0 σ fullDrain) (rescueD TG σ (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra)))
+                (roundSOld1 σ fullDrain) v) (decPred _) =
+          @phase2bState σ fullDrain P_S2 dPS2 := by
+        cases hS2_eq
+        congr 1
+      rw [hp2]
+    · next hne => exact absurd hcard0 hne
+
+/-- Type graph for the 4-node `{A, Q, B, X}` counterexample (`kit/traces.py:33-41`):
+    same 4-type graph as `dir4bBridgeGraph`, giving `NodeA = 0` three strong slots `[0, 1, 2]`
+    (for `A -> A`, `A -> X`, `A -> Q`), `Box = 1` non-`MayCycle` slot `[0]` (`Q -> B`),
+    and `NodeB = 2` cyclic slot `[0, 1]` (`B -> B`). -/
+def ce57TG : TypeGraph where
+  graph := dir4bBridgeGraph
+  vTop := 3
+  vTop_mem := dir4bTG.vTop_mem
+  universal_fanout := dir4bTG.universal_fanout
+  isPrimLeaf := dir4bTG.isPrimLeaf
+  primDepth := dir4bTG.primDepth
+  isLeaf := dir4bTG.isLeaf
+  strongSlots := fun t => if t = 0 then [0, 1, 2] else if t = 1 then [0] else if t = 2 then [0, 1] else []
+  strongSlots_nodup := fun t => by
+    by_cases h0 : t = 0
+    · simp [h0]
+    · by_cases h1 : t = 1
+      · simp [h1]
+      · by_cases h2 : t = 2 <;> simp [h0, h1, h2]
+  prim_zero_no_slots := fun t hprim _ => by
+    have h0 : t ≠ 0 := by rintro rfl; simp [dir4bTG] at hprim
+    have h1 : t ≠ 1 := by rintro rfl; simp [dir4bTG] at hprim
+    have h2 : t ≠ 2 := by rintro rfl; simp [dir4bTG] at hprim
+    simp [h0, h1, h2]
+  alpha := dir4bTG.alpha
+  alpha_mem := dir4bTG.alpha_mem
+  alpha_vTop := dir4bTG.alpha_vTop
+  superClass := dir4bTG.superClass
+  superClass_non_prim := dir4bTG.superClass_non_prim
+  subtype_edge := dir4bTG.subtype_edge
+  sccId := dir4bTG.sccId
+  isCyclicScc := dir4bTG.isCyclicScc
+  scc_universal := dir4bTG.scc_universal
+  isCyclic_universal := dir4bTG.isCyclic_universal
+  scc_spec := dir4bTG.scc_spec
+  isCyclic_spec := dir4bTG.isCyclic_spec
+  prim_implies_leaf := dir4bTG.prim_implies_leaf
+  leaf_no_cyclic_reach := dir4bTG.leaf_no_cyclic_reach
+  leaf_reach_closed := dir4bTG.leaf_reach_closed
+
+/-- Deterministic admissible survivor operator from Audit p. 7 & `kit/traces.py:33`:
+    retains all of `D` when the drained witness set `W_0` is non-empty on `liveIds`, and retains
+    only cyclic vertices of `G_cyc(σ)[D]` when `W_0` is empty. Both branches satisfy `W' ⊆ D`
+    and `IsDFVS (G_heap(σ)[D]) W'`. -/
+noncomputable def ce57CustomSurvivorOp (TG : TypeGraph) : SurvivorOperator TG where
+  select σ W0 D _ :=
+    letI : DecidablePred D := decPred D
+    letI : Decidable (∃ w ∈ σ.liveIds, W0 w) := Classical.propDecidable _
+    if ∃ w ∈ σ.liveIds, W0 w then D
+    else fun v => D v ∧ Cyclic (inducedSubgraph (σ.G_cyc TG) D) v
+  subset_D := by
+    intro σ W0 D _ _ _ v hv
+    split at hv
+    · exact hv
+    · exact hv.1
+  dfvs_D := by
+    intro σ W0 D _ hdecD _ _ _ hD_cyc
+    have heqD : hdecD = decPred D := Subsingleton.elim _ _
+    subst heqD
+    letI : DecidablePred D := decPred D
+    rw [isDFVS_iff_hits_all_simpleCycles]
+    intro C
+    let v0 := C.verts[0]'C.length_pos
+    have hv0C : v0 ∈ C.verts := List.getElem_mem C.length_pos
+    have hv0D : D v0 := (mem_inducedSubgraph_verts.mp (C.verts_mem_graph hv0C)).2
+    have hcyc_h : Cyclic (inducedSubgraph (σ.G_heap TG) D) v0 := C.all_cyclic hv0C
+    refine ⟨v0, hv0C, ?_⟩
+    by_cases hW : ∃ w ∈ σ.liveIds, W0 w
+    · simp only [hW, ite_true]; exact hv0D
+    · simp only [hW, ite_false]; exact ⟨hv0D, (cyclic_inducedSubgraph_G_cyc_iff_G_heap hD_cyc v0).mpr hcyc_h⟩
+
+/-- Concrete 4-node `{A=0, Q=1, B=2, X=3}` state (`kit/traces.py:34-35`, Audit p. 7):
+    edges `A->A, A->X, A->Q, Q->B, B->B`, root `R = {X}`, `V_cyc = {A, B, X}`, `Q` non-`MayCycle`,
+    initial `sNew = [0, 2]`, `sOld = []`. -/
+def ce57_state : SafeState where
+  liveIds := [0, 1, 2, 3]
+  liveIds_nodup := by decide
+  heap := fun o =>
+    if o = 0 then some ⟨0, 1, false,
+      fun s => if s = 0 then some (Val.ptr 0) else if s = 1 then some (Val.ptr 3) else if s = 2 then some (Val.ptr 1) else none,
+      false, true⟩
+    else if o = 1 then some ⟨1, 1, false, fun s => if s = 0 then some (Val.ptr 2) else none, false, false⟩
+    else if o = 2 then some ⟨2, 2, false, fun s => if s = 0 then some (Val.ptr 2) else if s = 1 then some Val.null else none, false, true⟩
+    else if o = 3 then some ⟨0, 2, false,
+      fun s => if s = 0 ∨ s = 1 ∨ s = 2 then some Val.null else none,
+      false, false⟩
+    else none
+  heap_dom := fun o => by
+    by_cases h0 : o = 0
+    · subst h0; simp
+    · by_cases h1 : o = 1
+      · subst h1; simp
+      · by_cases h2 : o = 2
+        · subst h2; simp
+        · by_cases h3 : o = 3
+          · subst h3; simp
+          · simp [h0, h1, h2, h3]
+  roots := fun o => if o = 3 then 1 else 0
+  weakIds := []
+  weakIds_nodup := by decide
+  weakCB := fun _ => none
+  weakCB_dom := fun _ => by simp
+  sNew := [0, 2]
+  sNew_nodup := by decide
+  sOld := []
+  sOld_nodup := by decide
+  allocCtr := 0
+
+private theorem ce57_edges :
+    (ce57_state.G_heap ce57TG).edges = [⟨0, 0, 0⟩, ⟨0, 1, 3⟩, ⟨0, 2, 1⟩, ⟨1, 0, 2⟩, ⟨2, 0, 2⟩] := by
+  decide
+
+theorem ce57_wf : WF ce57TG ce57_state := by
+  have hin0 : inDeg (ce57_state.G_heap ce57TG) 0 = 1 := by unfold inDeg; rw [ce57_edges]; decide
+  have hin1 : inDeg (ce57_state.G_heap ce57TG) 1 = 1 := by unfold inDeg; rw [ce57_edges]; decide
+  have hin2 : inDeg (ce57_state.G_heap ce57TG) 2 = 2 := by unfold inDeg; rw [ce57_edges]; decide
+  have hin3 : inDeg (ce57_state.G_heap ce57TG) 3 = 1 := by unfold inDeg; rw [ce57_edges]; decide
+  exact {
+    slots_dom := fun o r hr s => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [ce57_state, ite_true, Option.some.injEq] at hr; subst hr
+        by_cases hs0 : s = 0
+        · subst hs0; simp [ce57TG]
+        · by_cases hs1 : s = 1
+          · subst hs1; simp [ce57TG]
+          · by_cases hs2 : s = 2 <;> simp [ce57TG, hs0, hs1, hs2]
+      · by_cases h1 : o = 1
+        · subst h1; simp only [ce57_state, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hr; subst hr
+          by_cases hs0 : s = 0 <;> simp [ce57TG, hs0]
+        · by_cases h2 : o = 2
+          · subst h2; simp only [ce57_state, show (2 : ObjId) ≠ 0 by decide, show (2 : ObjId) ≠ 1 by decide, ite_false, ite_true, Option.some.injEq] at hr; subst hr
+            by_cases hs0 : s = 0
+            · subst hs0; simp [ce57TG]
+            · by_cases hs1 : s = 1 <;> simp [ce57TG, hs0, hs1]
+          · by_cases h3 : o = 3
+            · subst h3; simp only [ce57_state, show (3 : ObjId) ≠ 0 by decide, show (3 : ObjId) ≠ 1 by decide, show (3 : ObjId) ≠ 2 by decide, ite_false, ite_true, Option.some.injEq] at hr; subst hr
+              by_cases hs : s = 0 ∨ s = 1 ∨ s = 2 <;> simp [ce57TG, hs]
+            · simp [ce57_state, h0, h1, h2, h3] at hr
+    i1_arc_accounting := fun o r hr _ => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [ce57_state, ite_true, Option.some.injEq] at hr; subst hr; change 1 = inDeg _ 0 + 0; omega
+      · by_cases h1 : o = 1
+        · subst h1; simp only [ce57_state, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hr; subst hr; change 1 = inDeg _ 1 + 0; omega
+        · by_cases h2 : o = 2
+          · subst h2; simp only [ce57_state, show (2 : ObjId) ≠ 0 by decide, show (2 : ObjId) ≠ 1 by decide, ite_false, ite_true, Option.some.injEq] at hr; subst hr; change 2 = inDeg _ 2 + 0; omega
+          · by_cases h3 : o = 3
+            · subst h3; simp only [ce57_state, show (3 : ObjId) ≠ 0 by decide, show (3 : ObjId) ≠ 1 by decide, show (3 : ObjId) ≠ 2 by decide, ite_false, ite_true, Option.some.injEq] at hr; subst hr; change 2 = inDeg _ 3 + 1; omega
+            · simp [ce57_state, h0, h1, h2, h3] at hr
+    i1_immortal := fun o r hr himm => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [ce57_state, ite_true, Option.some.injEq] at hr; subst hr; cases himm
+      · by_cases h1 : o = 1
+        · subst h1; simp only [ce57_state, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hr; subst hr; cases himm
+        · by_cases h2 : o = 2
+          · subst h2; simp only [ce57_state, show (2 : ObjId) ≠ 0 by decide, show (2 : ObjId) ≠ 1 by decide, ite_false, ite_true, Option.some.injEq] at hr; subst hr; cases himm
+          · by_cases h3 : o = 3
+            · subst h3; simp only [ce57_state, show (3 : ObjId) ≠ 0 by decide, show (3 : ObjId) ≠ 1 by decide, show (3 : ObjId) ≠ 2 by decide, ite_false, ite_true, Option.some.injEq] at hr; subst hr; cases himm
+            · simp [ce57_state, h0, h1, h2, h3] at hr
+    i2_live_pos := fun o r hr => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [ce57_state, ite_true, Option.some.injEq] at hr; subst hr; decide
+      · by_cases h1 : o = 1
+        · subst h1; simp only [ce57_state, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hr; subst hr; decide
+        · by_cases h2 : o = 2
+          · subst h2; simp only [ce57_state, show (2 : ObjId) ≠ 0 by decide, show (2 : ObjId) ≠ 1 by decide, ite_false, ite_true, Option.some.injEq] at hr; subst hr; decide
+          · by_cases h3 : o = 3
+            · subst h3; simp only [ce57_state, show (3 : ObjId) ≠ 0 by decide, show (3 : ObjId) ≠ 1 by decide, show (3 : ObjId) ≠ 2 by decide, ite_false, ite_true, Option.some.injEq] at hr; subst hr; decide
+            · simp [ce57_state, h0, h1, h2, h3] at hr
+    i3_root_closure := fun o ho => by
+      by_cases h3 : o = 3
+      · subst h3; decide
+      · simp [ce57_state, h3] at ho
+    i3_heap_closure := fun o r s v hr _ hval => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [ce57_state, ite_true, Option.some.injEq] at hr; subst hr
+        by_cases hs0 : s = 0
+        · subst hs0; simp only [ite_true, Option.some.injEq, Val.ptr.injEq] at hval; subst hval; decide
+        · by_cases hs1 : s = 1
+          · subst hs1; simp only [show (1 : SlotId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq, Val.ptr.injEq] at hval; subst hval; decide
+          · by_cases hs2 : s = 2
+            · subst hs2; simp only [show (2 : SlotId) ≠ 0 by decide, show (2 : SlotId) ≠ 1 by decide, ite_false, ite_true, Option.some.injEq, Val.ptr.injEq] at hval; subst hval; decide
+            · simp [hs0, hs1, hs2] at hval
+      · by_cases h1 : o = 1
+        · subst h1; simp only [ce57_state, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hr; subst hr
+          by_cases hs0 : s = 0
+          · subst hs0; simp only [ite_true, Option.some.injEq, Val.ptr.injEq] at hval; subst hval; decide
+          · simp [hs0] at hval
+        · by_cases h2 : o = 2
+          · subst h2; simp only [ce57_state, show (2 : ObjId) ≠ 0 by decide, show (2 : ObjId) ≠ 1 by decide, ite_false, ite_true, Option.some.injEq] at hr; subst hr
+            by_cases hs0 : s = 0
+            · subst hs0; simp only [ite_true, Option.some.injEq, Val.ptr.injEq] at hval; subst hval; decide
+            · by_cases hs1 : s = 1 <;> simp [hs0, hs1] at hval
+          · by_cases h3 : o = 3
+            · subst h3; simp only [ce57_state, show (3 : ObjId) ≠ 0 by decide, show (3 : ObjId) ≠ 1 by decide, show (3 : ObjId) ≠ 2 by decide, ite_false, ite_true, Option.some.injEq] at hr; subst hr
+              by_cases hs : s = 0 ∨ s = 1 ∨ s = 2 <;> simp [hs] at hval
+            · simp [ce57_state, h0, h1, h2, h3] at hr
+    i3_weak_closure := fun _ _ h => by simp [ce57_state] at h
+    i3_weak_unique := fun o r hr => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [ce57_state, ite_true, Option.some.injEq] at hr; subst hr; simp only [Bool.false_eq_true, false_iff]; rintro ⟨_, _, h, _, _⟩; cases h
+      · by_cases h1 : o = 1
+        · subst h1; simp only [ce57_state, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hr; subst hr; simp only [Bool.false_eq_true, false_iff]; rintro ⟨_, _, h, _, _⟩; cases h
+        · by_cases h2 : o = 2
+          · subst h2; simp only [ce57_state, show (2 : ObjId) ≠ 0 by decide, show (2 : ObjId) ≠ 1 by decide, ite_false, ite_true, Option.some.injEq] at hr; subst hr; simp only [Bool.false_eq_true, false_iff]; rintro ⟨_, _, h, _, _⟩; cases h
+          · by_cases h3 : o = 3
+            · subst h3; simp only [ce57_state, show (3 : ObjId) ≠ 0 by decide, show (3 : ObjId) ≠ 1 by decide, show (3 : ObjId) ≠ 2 by decide, ite_false, ite_true, Option.some.injEq] at hr; subst hr; simp only [Bool.false_eq_true, false_iff]; rintro ⟨_, _, h, _, _⟩; cases h
+            · simp [ce57_state, h0, h1, h2, h3] at hr
+    i4_disjoint := fun _ ⟨_, h⟩ => by cases h
+    i4_subset_cyc := fun o hw => by
+      rcases hw with h | h
+      · simp only [ce57_state, List.mem_cons, List.not_mem_nil, or_false] at h
+        rcases h with rfl | rfl <;> decide
+      · cases h
+    i4_header_bit := fun o r hr => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [ce57_state, ite_true, Option.some.injEq] at hr; subst hr; simp [SafeState.witnesses, ce57_state]
+      · by_cases h1 : o = 1
+        · subst h1; simp only [ce57_state, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hr; subst hr; simp [SafeState.witnesses, ce57_state]
+        · by_cases h2 : o = 2
+          · subst h2; simp only [ce57_state, show (2 : ObjId) ≠ 0 by decide, show (2 : ObjId) ≠ 1 by decide, ite_false, ite_true, Option.some.injEq] at hr; subst hr; simp [SafeState.witnesses, ce57_state]
+          · by_cases h3 : o = 3
+            · subst h3; simp only [ce57_state, show (3 : ObjId) ≠ 0 by decide, show (3 : ObjId) ≠ 1 by decide, show (3 : ObjId) ≠ 2 by decide, ite_false, ite_true, Option.some.injEq] at hr; subst hr; simp [SafeState.witnesses, ce57_state]
+            · simp [ce57_state, h0, h1, h2, h3] at hr
+    i5_dfvs := fun v hcyc => by
+      have hE : (inducedSubgraph (ce57_state.G_heap ce57TG) (fun x => ¬ ce57_state.witnesses x)).edges = [] := by decide
+      cases hcyc with
+      | single hadj => obtain ⟨e, he, _, _⟩ := hadj; rw [hE] at he; cases he
+      | step hadj _ => obtain ⟨e, he, _, _⟩ := hadj; rw [hE] at he; cases he
+    i6_prim_leaf_closure := fun e he ru _ hru _ hprim => by
+      rw [ce57_edges] at he; simp only [List.mem_cons, List.not_mem_nil, or_false] at he
+      rcases he with rfl | rfl | rfl | rfl | rfl
+      · simp only [ce57_state, ite_true, Option.some.injEq] at hru; subst hru; simp [ce57TG, dir4bTG] at hprim
+      · simp only [ce57_state, ite_true, Option.some.injEq] at hru; subst hru; simp [ce57TG, dir4bTG] at hprim
+      · simp only [ce57_state, ite_true, Option.some.injEq] at hru; subst hru; simp [ce57TG, dir4bTG] at hprim
+      · simp only [ce57_state, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hru; subst hru; simp [ce57TG, dir4bTG] at hprim
+      · simp only [ce57_state, show (2 : ObjId) ≠ 0 by decide, show (2 : ObjId) ≠ 1 by decide, ite_false, ite_true, Option.some.injEq] at hru; subst hru; simp [ce57TG, dir4bTG] at hprim
+    i6_type_graph := fun e he ru rv hru hrv _ => by
+      rw [ce57_edges] at he; simp only [List.mem_cons, List.not_mem_nil, or_false] at he
+      rcases he with rfl | rfl | rfl | rfl | rfl
+      · simp only [ce57_state, ite_true, Option.some.injEq] at hru hrv; subst hru; subst hrv
+        exact ⟨by decide, 0, by decide, ⟨⟨0, (), 0⟩, by decide, rfl, rfl⟩, Or.inr (Or.inl rfl)⟩
+      · simp only [ce57_state, ite_true, show (3 : ObjId) ≠ 0 by decide, show (3 : ObjId) ≠ 1 by decide, show (3 : ObjId) ≠ 2 by decide, ite_false, Option.some.injEq] at hru hrv; subst hru; subst hrv
+        exact ⟨by decide, 0, by decide, ⟨⟨0, (), 0⟩, by decide, rfl, rfl⟩, Or.inr (Or.inl rfl)⟩
+      · simp only [ce57_state, ite_true, show (1 : ObjId) ≠ 0 by decide, ite_false, Option.some.injEq] at hru hrv; subst hru; subst hrv
+        exact ⟨by decide, 1, by decide, ⟨⟨0, (), 1⟩, by decide, rfl, rfl⟩, Or.inr (Or.inl rfl)⟩
+      · simp only [ce57_state, show (1 : ObjId) ≠ 0 by decide, show (2 : ObjId) ≠ 0 by decide, show (2 : ObjId) ≠ 1 by decide, ite_false, ite_true, Option.some.injEq] at hru hrv; subst hru; subst hrv
+        exact ⟨by decide, 2, by decide, ⟨⟨1, (), 2⟩, by decide, rfl, rfl⟩, Or.inr (Or.inl rfl)⟩
+      · simp only [ce57_state, show (2 : ObjId) ≠ 0 by decide, show (2 : ObjId) ≠ 1 by decide, ite_false, ite_true, Option.some.injEq] at hru hrv; subst hru; subst hrv
+        exact ⟨by decide, 2, by decide, ⟨⟨2, (), 2⟩, by decide, rfl, rfl⟩, Or.inr (Or.inl rfl)⟩
+  }
+
+private theorem cascadeReleaseFuel_nil (TG : TypeGraph) (fuel : Nat) (σ : SafeState) :
+    cascadeReleaseFuel TG fuel σ [] [] 0 0 = (σ, [], [], 0, 0) := by
+  cases fuel <;> rfl
+
+private theorem cascadeReleaseNarrowFuel_nil (TG : TypeGraph) (fuel : Nat) (σ : SafeState) :
+    cascadeReleaseNarrowFuel TG fuel σ [] [] = (σ, []) := by
+  cases fuel <;> rfl
+
+private theorem cascadeRelease_nil (TG : TypeGraph) (σ : SafeState) :
+    (cascadeRelease TG σ []).1 = σ ∧ (cascadeRelease TG σ []).2.1 = [] := by
+  unfold cascadeRelease; dsimp only
+  rw [cascadeReleaseFuel_nil]
+  exact ⟨rfl, rfl⟩
+
+private theorem cascadeReleaseNarrow_nil (TG : TypeGraph) (σ : SafeState) (f : Bool) :
+    (cascadeReleaseNarrow TG σ [] f).1 = σ ∧ (cascadeReleaseNarrow TG σ [] f).2 = [] := by
+  unfold cascadeReleaseNarrow; dsimp only
+  rw [cascadeReleaseNarrowFuel_nil]
+  cases f <;> exact ⟨rfl, rfl⟩
+
+/-- **Theorem 5.7 4-Node `{A, B, X, Q}` Counterexample (`ce57_wide_vs_narrow_metadata_divergence`)**
+    (Audit A4 / p. 7 / `kit/traces.py:33-41`):
+    On `ce57_state` (`WF`) with deterministic admissible operator `ce57CustomSurvivorOp`:
+    1. Wide Dirty-Seed (`dirtySeedMajorGC`), Narrow Dirty-Seed (`dirtySeedMajorGCNarrow` for both
+       `P_r^{casc}` and `P_r^{casc+}`), and Full-Drain (`majorGC`) ALL produce the **exact same
+       final surviving heap `{X}`** (`liveIds = [3]`, `HeapCoreEquiv` holds across all pairs);
+    2. **Witness metadata diverges**: Wide ends with `sOld = []` (`∅`) whereas Narrow (both `false`
+       and `true`) and Full-Drain end with `sOld = [3]` (`{X}`);
+    3. **Round count / trailing empty scan diverges**: Full-Drain executes `3` rounds (a trailing
+       empty scan Round 2 on `{X}`) whereas Wide and Narrow CSR finish in `2` rounds! -/
+theorem ce57_wide_vs_narrow_metadata_divergence (filterCycOut : Bool) :
+    let U := ce57CustomSurvivorOp ce57TG
+    let rWide := dirtySeedMajorGC ce57TG U ce57_state
+    let rNar := dirtySeedMajorGCNarrow ce57TG U filterCycOut ce57_state
+    let rFull := majorGC ce57TG U ce57_state
+    WF ce57TG ce57_state ∧
+    rWide.1.liveIds = [3] ∧
+    rNar.1.liveIds = [3] ∧
+    rFull.1.liveIds = [3] ∧
+    HeapCoreEquiv rWide.1 rNar.1 ∧
+    HeapCoreEquiv rWide.1 rFull.1 ∧
+    rWide.1.sOld = [] ∧
+    rNar.1.sOld = [3] ∧
+    rFull.1.sOld = [3] ∧
+    rWide.2 = 2 ∧
+    rNar.2 = 2 ∧
+    rFull.2 = 3 := by
+  intro U rWide rNar rFull
+  -- Helper: evaluate Round 0 on `ce57_state`
+  have hGcyc0_edges : (ce57_state.G_cyc ce57TG).edges = [⟨0, 0, 0⟩, ⟨0, 1, 3⟩, ⟨2, 0, 2⟩] := by decide
+  have hM0_iff : ∀ v, markGrayM ce57TG ce57_state (roundSeeds ce57TG ce57_state true (fun _ => False)) v ↔
+      (v = 0 ∨ v = 2 ∨ v = 3) := by
+    intro v
+    constructor
+    · rintro ⟨s, hs, hscyc, hreach⟩
+      have hs02 : s = 0 ∨ s = 2 := by
+        rcases hs with (hsn | hso) | ⟨hF, _⟩
+        · simp only [ce57_state, List.mem_cons, List.not_mem_nil, or_false] at hsn; exact hsn
+        · cases hso
+        · cases hF
+      have hwalk : ∀ a b, Reach (ce57_state.G_cyc ce57TG) a b → (a = 0 ∨ a = 2 ∨ a = 3) → (b = 0 ∨ b = 2 ∨ b = 3) := by
+        intro a b hr
+        induction hr with
+        | refl => exact id
+        | step hadj _ ih =>
+          intro _
+          obtain ⟨e, he, _, hdst⟩ := hadj
+          rw [hGcyc0_edges] at he
+          simp only [List.mem_cons, List.not_mem_nil, or_false] at he
+          rcases he with rfl | rfl | rfl <;> apply ih <;> simp [hdst.symm]
+      exact hwalk s v hreach (hs02.elim Or.inl (fun h => Or.inr (Or.inl h)))
+    · rintro (rfl | rfl | rfl)
+      · exact ⟨0, Or.inl (Or.inl (by decide)), by decide, Reach.refl 0⟩
+      · exact ⟨2, Or.inl (Or.inl (by decide)), by decide, Reach.refl 2⟩
+      · exact ⟨0, Or.inl (Or.inl (by decide)), by decide,
+          Reach.single ⟨⟨0, 1, 3⟩, by rw [hGcyc0_edges]; decide, rfl, rfl⟩⟩
+  letI dM0 : DecidablePred (markGrayM ce57TG ce57_state (roundSeeds ce57TG ce57_state true (fun _ => False))) := decPred _
+  have hM0_eq : markGrayM ce57TG ce57_state (roundSeeds ce57TG ce57_state true (fun _ => False)) = (fun v => v = 0 ∨ v = 2 ∨ v = 3) :=
+    funext fun v => propext (hM0_iff v)
+  have htr0 : trialRc ce57TG ce57_state (markGrayM ce57TG ce57_state (roundSeeds ce57TG ce57_state true (fun _ => False))) 0 = 0 := by
+    rw [lemma_2_5_trialRc_exact ce57_wf ((hM0_iff 0).mpr (Or.inl rfl))]
+    have h1 : inDegIn (ce57_state.G_heap ce57TG) (fun u => ¬ markGrayM ce57TG ce57_state (roundSeeds ce57TG ce57_state true (fun _ => False)) u) 0 =
+        inDegIn (ce57_state.G_heap ce57TG) (fun u => ¬ (u = 0 ∨ u = 2 ∨ u = 3)) 0 := by
+      unfold inDegIn; apply cardIn_congr; intro e _; rw [hM0_eq]
+    rw [h1]; decide
+  have htr2 : trialRc ce57TG ce57_state (markGrayM ce57TG ce57_state (roundSeeds ce57TG ce57_state true (fun _ => False))) 2 = 1 := by
+    rw [lemma_2_5_trialRc_exact ce57_wf ((hM0_iff 2).mpr (Or.inr (Or.inl rfl)))]
+    have h1 : inDegIn (ce57_state.G_heap ce57TG) (fun u => ¬ markGrayM ce57TG ce57_state (roundSeeds ce57TG ce57_state true (fun _ => False)) u) 2 =
+        inDegIn (ce57_state.G_heap ce57TG) (fun u => ¬ (u = 0 ∨ u = 2 ∨ u = 3)) 2 := by
+      unfold inDegIn; apply cardIn_congr; intro e _; rw [hM0_eq]
+    rw [h1]; decide
+  have htr3 : trialRc ce57TG ce57_state (markGrayM ce57TG ce57_state (roundSeeds ce57TG ce57_state true (fun _ => False))) 3 = 1 := by
+    rw [lemma_2_5_trialRc_exact ce57_wf ((hM0_iff 3).mpr (Or.inr (Or.inr rfl)))]
+    have h1 : inDegIn (ce57_state.G_heap ce57TG) (fun u => ¬ markGrayM ce57TG ce57_state (roundSeeds ce57TG ce57_state true (fun _ => False)) u) 3 =
+        inDegIn (ce57_state.G_heap ce57TG) (fun u => ¬ (u = 0 ∨ u = 2 ∨ u = 3)) 3 := by
+      unfold inDegIn; apply cardIn_congr; intro e _; rw [hM0_eq]
+    rw [h1]; decide
+  have hD0_iff : ∀ v, rescueD ce57TG ce57_state (markGrayM ce57TG ce57_state (roundSeeds ce57TG ce57_state true (fun _ => False))) v ↔
+      (v = 2 ∨ v = 3) := by
+    intro v
+    constructor
+    · rintro ⟨d, hd0, hreach⟩
+      have hd23 : d = 2 ∨ d = 3 := by
+        rcases (hM0_iff d).mp hd0.1 with rfl | rfl | rfl
+        · have := hd0.2; omega
+        · exact Or.inl rfl
+        · exact Or.inr rfl
+      have hwalk : ∀ a b, Reach (inducedSubgraph (ce57_state.G_cyc ce57TG)
+          (markGrayM ce57TG ce57_state (roundSeeds ce57TG ce57_state true (fun _ => False)))) a b →
+          (a = 2 ∨ a = 3) → (b = 2 ∨ b = 3) := by
+        intro a b hr
+        induction hr with
+        | refl => exact id
+        | step hadj _ ih =>
+          intro ha
+          obtain ⟨e, he, hsrc, hdst⟩ := hadj
+          have hec := (mem_inducedSubgraph_edges.mp he).1
+          rw [hGcyc0_edges] at hec
+          simp only [List.mem_cons, List.not_mem_nil, or_false] at hec
+          rcases hec with rfl | rfl | rfl
+          · rcases ha with h | h <;> simp [h] at hsrc
+          · rcases ha with h | h <;> simp [h] at hsrc
+          · exact ih (Or.inl hdst.symm)
+      exact hwalk d v hreach hd23
+    · rintro (rfl | rfl)
+      · exact rescueD0_subset_rescueD ⟨(hM0_iff 2).mpr (Or.inr (Or.inl rfl)), by omega⟩
+      · exact rescueD0_subset_rescueD ⟨(hM0_iff 3).mpr (Or.inr (Or.inr rfl)), by omega⟩
+  have hG0_iff : ∀ v, whiteGamma ce57TG ce57_state (markGrayM ce57TG ce57_state (roundSeeds ce57TG ce57_state true (fun _ => False))) v ↔ v = 0 := by
+    intro v; unfold whiteGamma; rw [hM0_iff v, hD0_iff v]
+    constructor
+    · rintro ⟨h | h | h, hnd⟩
+      · exact h
+      · exact absurd (Or.inl h) hnd
+      · exact absurd (Or.inr h) hnd
+    · rintro rfl; exact ⟨Or.inl rfl, by rintro (h | h) <;> cases h⟩
+  have hS3_0_iff : ∀ v,
+      (((roundSOld1 ce57_state true v ∧ ¬ rescueD ce57TG ce57_state (markGrayM ce57TG ce57_state (roundSeeds ce57TG ce57_state true (fun _ => False))) v) ∨
+        U.select ce57_state (roundW0 ce57_state true)
+          (rescueD ce57TG ce57_state (markGrayM ce57TG ce57_state (roundSeeds ce57TG ce57_state true (fun _ => False))))
+          (roundSOld1 ce57_state true) v) ∧ ¬ (v = 0)) ↔ (v = 2 ∨ v = 3) := by
+    intro v
+    have hw0_ne : ∃ w ∈ ce57_state.liveIds, roundW0 ce57_state true w :=
+      ⟨0, by decide, Or.inl (by decide)⟩
+    have hsel : U.select ce57_state (roundW0 ce57_state true)
+        (rescueD ce57TG ce57_state (markGrayM ce57TG ce57_state (roundSeeds ce57TG ce57_state true (fun _ => False))))
+        (roundSOld1 ce57_state true) v ↔ (v = 2 ∨ v = 3) := by
+      dsimp only [U, ce57CustomSurvivorOp]
+      simp only [hw0_ne, ite_true]
+      exact hD0_iff v
+    simp only [roundSOld1, ite_true, false_and, false_or, hsel]
+    constructor
+    · exact fun h => h.1
+    · rintro (rfl | rfl) <;> exact ⟨by simp, by decide⟩
+  let σw0 := phase3WhiteState ce57_state true (fun v => v = 2 ∨ v = 3) (fun v => v = 0)
+  let Q0 := phase3QExt ce57TG ce57_state (fun v => v = 0)
+  let σ1 := (cascadeRelease ce57TG σw0 Q0).1
+  have hr0_wide : collectRound ce57TG U ce57_state true (fun _ => False) =
+      (σ1, 1, (cascadeRelease ce57TG σw0 Q0).2.1) := by
+    have he := collectRound_eval_nonzero U true (fun _ => False) (fun v => v = 0) (fun v => v = 2 ∨ v = 3)
+      ⟨0, by decide, Or.inl (Or.inl (by decide))⟩ hG0_iff hS3_0_iff (by decide)
+    simpa [σw0, Q0, σ1, show card (ce57_state.G_heap ce57TG) (fun v => v = 0) = 1 by decide] using he
+  have hr0_nar : collectRoundNarrow ce57TG U ce57_state true (fun _ => False) filterCycOut =
+      (σ1, 1, (cascadeReleaseNarrow ce57TG σw0 Q0 filterCycOut).2) := by
+    have he := collectRoundNarrow_eval_nonzero U true (fun _ => False) filterCycOut
+      (fun v => v = 0) (fun v => v = 2 ∨ v = 3)
+      ⟨0, by decide, Or.inl (Or.inl (by decide))⟩ hG0_iff hS3_0_iff (by decide)
+    have hst : (cascadeReleaseNarrow ce57TG σw0 Q0 filterCycOut).1 = σ1 :=
+      cascadeReleaseNarrow_state_eq ce57TG σw0 Q0 filterCycOut
+    simpa [σw0, Q0, σ1, hst, show card (ce57_state.G_heap ce57TG) (fun v => v = 0) = 1 by decide] using he
+  have hP1_wide : (cascadeRelease ce57TG σw0 Q0).2.1 = [2, 3] := by decide
+  have hP1_nar : (cascadeReleaseNarrow ce57TG σw0 Q0 filterCycOut).2 = [2] := by
+    cases filterCycOut <;> decide
+  have hσ1_live : σ1.liveIds = [2, 3] := by decide
+  have hσ1_sNew : σ1.sNew = [] := by decide
+  have hσ1_sOld : σ1.sOld = [2, 3] := by decide
+  have hσ1_wf : WF ce57TG σ1 := by
+    have h := (theorem_2_collectRound_sound U ce57_wf true (fun _ => False)).wf'
+    rwa [hr0_wide] at h
+  have hσ1_Gcyc_edges : (σ1.G_cyc ce57TG).edges = [⟨2, 0, 2⟩] := by decide
+  have hσ1_Gheap_edges : (σ1.G_heap ce57TG).edges = [⟨2, 0, 2⟩] := by decide
+  -- Helper: `σ1.roots = ce57_state.roots`
+  have hσ1_roots : σ1.roots = ce57_state.roots := by
+    have h := (theorem_2_collectRound_sound U ce57_wf true (fun _ => False)).roots_eq
+    rwa [hr0_wide] at h
+  -- Round 1 WIDE (`fullDrain = false`, `P_extra = fun v => v ∈ [2, 3]`)
+  have hM1w_iff : ∀ v, markGrayM ce57TG σ1 (roundSeeds ce57TG σ1 false (fun x => x ∈ ([2, 3] : List ObjId))) v ↔
+      (v = 2 ∨ v = 3) := by
+    intro v
+    constructor
+    · rintro ⟨s, hs, _, hr⟩
+      have hs23 : s = 2 ∨ s = 3 := by
+        rcases hs with hsn | ⟨hmem, _⟩
+        · simp only [roundW0, Bool.false_eq_true, ite_false, hσ1_sNew] at hsn; cases hsn
+        · simp only [List.mem_cons, List.not_mem_nil, or_false] at hmem; exact hmem
+      have hwalk : ∀ a b, Reach (σ1.G_cyc ce57TG) a b → (a = 2 ∨ a = 3) → (b = 2 ∨ b = 3) := by
+        intro a b h
+        induction h with
+        | refl => exact id
+        | step hadj _ ih =>
+          intro _; obtain ⟨e, he, _, hd⟩ := hadj; rw [hσ1_Gcyc_edges] at he
+          simp only [List.mem_cons, List.not_mem_nil, or_false] at he; subst he; exact ih (Or.inl hd.symm)
+      exact hwalk s v hr hs23
+    · rintro (rfl | rfl)
+      · exact ⟨2, Or.inr ⟨by decide, by decide⟩, by decide, Reach.refl 2⟩
+      · exact ⟨3, Or.inr ⟨by decide, by decide⟩, by decide, Reach.refl 3⟩
+  letI dM1w : DecidablePred (markGrayM ce57TG σ1 (roundSeeds ce57TG σ1 false (fun x => x ∈ ([2, 3] : List ObjId)))) := decPred _
+  have hM1w_eq : markGrayM ce57TG σ1 (roundSeeds ce57TG σ1 false (fun x => x ∈ ([2, 3] : List ObjId))) = (fun v => v = 2 ∨ v = 3) :=
+    funext fun v => propext (hM1w_iff v)
+  have htr1w_2 : trialRc ce57TG σ1 (markGrayM ce57TG σ1 (roundSeeds ce57TG σ1 false (fun x => x ∈ ([2, 3] : List ObjId)))) 2 = 0 := by
+    rw [lemma_2_5_trialRc_exact hσ1_wf ((hM1w_iff 2).mpr (Or.inl rfl)), hσ1_roots]
+    have h1 : inDegIn (σ1.G_heap ce57TG) (fun u => ¬ markGrayM ce57TG σ1 (roundSeeds ce57TG σ1 false (fun x => x ∈ ([2, 3] : List ObjId))) u) 2 =
+        inDegIn (σ1.G_heap ce57TG) (fun u => ¬ (u = 2 ∨ u = 3)) 2 := by
+      unfold inDegIn; apply cardIn_congr; intro e _; rw [hM1w_eq]
+    rw [h1]; decide
+  have htr1w_3 : trialRc ce57TG σ1 (markGrayM ce57TG σ1 (roundSeeds ce57TG σ1 false (fun x => x ∈ ([2, 3] : List ObjId)))) 3 = 1 := by
+    rw [lemma_2_5_trialRc_exact hσ1_wf ((hM1w_iff 3).mpr (Or.inr rfl)), hσ1_roots]
+    have h1 : inDegIn (σ1.G_heap ce57TG) (fun u => ¬ markGrayM ce57TG σ1 (roundSeeds ce57TG σ1 false (fun x => x ∈ ([2, 3] : List ObjId))) u) 3 =
+        inDegIn (σ1.G_heap ce57TG) (fun u => ¬ (u = 2 ∨ u = 3)) 3 := by
+      unfold inDegIn; apply cardIn_congr; intro e _; rw [hM1w_eq]
+    rw [h1]; decide
+  have hD1w_iff : ∀ v, rescueD ce57TG σ1 (markGrayM ce57TG σ1 (roundSeeds ce57TG σ1 false (fun x => x ∈ ([2, 3] : List ObjId)))) v ↔ v = 3 := by
+    intro v
+    constructor
+    · rintro ⟨d, hd0, hr⟩
+      have hd3 : d = 3 := by
+        rcases (hM1w_iff d).mp hd0.1 with rfl | rfl
+        · have := hd0.2; omega
+        · rfl
+      subst hd3
+      cases hr with
+      | refl => rfl
+      | step hadj _ =>
+        obtain ⟨e, he, hs, _⟩ := hadj
+        have hec := (mem_inducedSubgraph_edges.mp he).1
+        rw [hσ1_Gcyc_edges] at hec; simp only [List.mem_cons, List.not_mem_nil, or_false] at hec; subst hec; simp at hs
+    · rintro rfl; exact rescueD0_subset_rescueD ⟨(hM1w_iff 3).mpr (Or.inr rfl), by omega⟩
+  have hG1w_iff : ∀ v, whiteGamma ce57TG σ1 (markGrayM ce57TG σ1 (roundSeeds ce57TG σ1 false (fun x => x ∈ ([2, 3] : List ObjId)))) v ↔ v = 2 := by
+    intro v; unfold whiteGamma; rw [hM1w_iff v, hD1w_iff v]
+    constructor
+    · rintro ⟨h | h, hnd⟩
+      · exact h
+      · exact absurd h hnd
+    · rintro rfl; exact ⟨Or.inl rfl, by decide⟩
+  have hS3_1w_iff : ∀ v,
+      (((roundSOld1 σ1 false v ∧ ¬ rescueD ce57TG σ1 (markGrayM ce57TG σ1 (roundSeeds ce57TG σ1 false (fun x => x ∈ ([2, 3] : List ObjId)))) v) ∨
+        U.select σ1 (roundW0 σ1 false)
+          (rescueD ce57TG σ1 (markGrayM ce57TG σ1 (roundSeeds ce57TG σ1 false (fun x => x ∈ ([2, 3] : List ObjId)))))
+          (roundSOld1 σ1 false) v) ∧ ¬ (v = 2)) ↔ False := by
+    intro v
+    have hw0_emp : ¬ ∃ w ∈ σ1.liveIds, roundW0 σ1 false w := by
+      rintro ⟨w, _, hw⟩; simp [roundW0, hσ1_sNew] at hw
+    have hsel_false : ¬ U.select σ1 (roundW0 σ1 false)
+        (rescueD ce57TG σ1 (markGrayM ce57TG σ1 (roundSeeds ce57TG σ1 false (fun x => x ∈ ([2, 3] : List ObjId)))))
+        (roundSOld1 σ1 false) v := by
+      dsimp only [U, ce57CustomSurvivorOp]
+      simp only [hw0_emp, ite_false]
+      letI : DecidablePred (rescueD ce57TG σ1 (markGrayM ce57TG σ1 (roundSeeds ce57TG σ1 false (fun x => x ∈ ([2, 3] : List ObjId))))) := decPred _
+      rintro ⟨hvD, hcyc⟩
+      have hv3 : v = 3 := (hD1w_iff v).mp hvD
+      subst hv3
+      cases hcyc with
+      | single hadj =>
+        obtain ⟨e, he, hs, _⟩ := hadj
+        have hec := (mem_inducedSubgraph_edges.mp he).1
+        rw [hσ1_Gcyc_edges] at hec; simp only [List.mem_cons, List.not_mem_nil, or_false] at hec; subst hec; simp at hs
+      | step hadj _ =>
+        obtain ⟨e, he, hs, _⟩ := hadj
+        have hec := (mem_inducedSubgraph_edges.mp he).1
+        rw [hσ1_Gcyc_edges] at hec; simp only [List.mem_cons, List.not_mem_nil, or_false] at hec; subst hec; simp at hs
+    simp only [hD1w_iff, hsel_false, or_false, roundSOld1, Bool.false_eq_true, ite_false, hσ1_sOld,
+      List.mem_cons, List.not_mem_nil, or_false, iff_false, not_and]
+    rintro ⟨rfl | rfl, hne3⟩ hne2
+    · exact hne2 rfl
+    · exact hne3 rfl
+  let σw1w := phase3WhiteState σ1 false (fun _ => False) (fun v => v = 2)
+  let Q1 := phase3QExt ce57TG σ1 (fun v => v = 2)
+  have hQ1_nil : Q1 = [] := by decide
+  have hr1_wide : collectRound ce57TG U σ1 false (fun x => x ∈ ([2, 3] : List ObjId)) =
+      (σw1w, 1, []) := by
+    have he := collectRound_eval_nonzero U false (fun x => x ∈ ([2, 3] : List ObjId))
+      (fun v => v = 2) (fun _ => False)
+      ⟨2, by rw [hσ1_live]; decide, Or.inr ⟨by decide, by decide⟩⟩ hG1w_iff hS3_1w_iff (by decide)
+    have ⟨hc1, hc2⟩ := cascadeRelease_nil ce57TG σw1w
+    simpa [σw1w, Q1, hQ1_nil, hc1, hc2, show card (σ1.G_heap ce57TG) (fun v => v = 2) = 1 by decide] using he
+  -- Round 1 NARROW (`fullDrain = false`, `P_extra = fun v => v ∈ [2]`)
+  have hM1n_iff : ∀ v, markGrayM ce57TG σ1 (roundSeeds ce57TG σ1 false (fun x => x ∈ ([2] : List ObjId))) v ↔ v = 2 := by
+    intro v
+    constructor
+    · rintro ⟨s, hs, _, hr⟩
+      have hs2 : s = 2 := by
+        rcases hs with hsn | ⟨hmem, _⟩
+        · simp only [roundW0, Bool.false_eq_true, ite_false, hσ1_sNew] at hsn; cases hsn
+        · simp only [List.mem_cons, List.not_mem_nil, or_false] at hmem; exact hmem
+      have hwalk : ∀ a b, Reach (σ1.G_cyc ce57TG) a b → a = 2 → b = 2 := by
+        intro a b h
+        induction h with
+        | refl => exact id
+        | step hadj _ ih =>
+          intro _; obtain ⟨e, he, _, hd⟩ := hadj; rw [hσ1_Gcyc_edges] at he
+          simp only [List.mem_cons, List.not_mem_nil, or_false] at he; subst he; exact ih hd.symm
+      exact hwalk s v hr hs2
+    · rintro rfl; exact ⟨2, Or.inr ⟨by decide, by decide⟩, by decide, Reach.refl 2⟩
+  letI dM1n : DecidablePred (markGrayM ce57TG σ1 (roundSeeds ce57TG σ1 false (fun x => x ∈ ([2] : List ObjId)))) := decPred _
+  have hM1n_eq : markGrayM ce57TG σ1 (roundSeeds ce57TG σ1 false (fun x => x ∈ ([2] : List ObjId))) = (fun v => v = 2) :=
+    funext fun v => propext (hM1n_iff v)
+  have htr1n_2 : trialRc ce57TG σ1 (markGrayM ce57TG σ1 (roundSeeds ce57TG σ1 false (fun x => x ∈ ([2] : List ObjId)))) 2 = 0 := by
+    rw [lemma_2_5_trialRc_exact hσ1_wf ((hM1n_iff 2).mpr rfl), hσ1_roots]
+    have h1 : inDegIn (σ1.G_heap ce57TG) (fun u => ¬ markGrayM ce57TG σ1 (roundSeeds ce57TG σ1 false (fun x => x ∈ ([2] : List ObjId))) u) 2 =
+        inDegIn (σ1.G_heap ce57TG) (fun u => ¬ (u = 2)) 2 := by
+      unfold inDegIn; apply cardIn_congr; intro e _; rw [hM1n_eq]
+    rw [h1]; decide
+  have hD1n_iff : ∀ v, rescueD ce57TG σ1 (markGrayM ce57TG σ1 (roundSeeds ce57TG σ1 false (fun x => x ∈ ([2] : List ObjId)))) v ↔ False := by
+    intro v
+    constructor
+    · rintro ⟨d, hd0, _⟩
+      have hd2 : d = 2 := (hM1n_iff d).mp hd0.1
+      subst hd2; have := hd0.2; omega
+    · intro h; cases h
+  have hG1n_iff : ∀ v, whiteGamma ce57TG σ1 (markGrayM ce57TG σ1 (roundSeeds ce57TG σ1 false (fun x => x ∈ ([2] : List ObjId)))) v ↔ v = 2 := by
+    intro v; unfold whiteGamma; rw [hM1n_iff v, hD1n_iff v]; simp
+  have hS3_1n_iff : ∀ v,
+      (((roundSOld1 σ1 false v ∧ ¬ rescueD ce57TG σ1 (markGrayM ce57TG σ1 (roundSeeds ce57TG σ1 false (fun x => x ∈ ([2] : List ObjId)))) v) ∨
+        U.select σ1 (roundW0 σ1 false)
+          (rescueD ce57TG σ1 (markGrayM ce57TG σ1 (roundSeeds ce57TG σ1 false (fun x => x ∈ ([2] : List ObjId)))))
+          (roundSOld1 σ1 false) v) ∧ ¬ (v = 2)) ↔ v = 3 := by
+    intro v
+    have hsel_false : ¬ U.select σ1 (roundW0 σ1 false)
+        (rescueD ce57TG σ1 (markGrayM ce57TG σ1 (roundSeeds ce57TG σ1 false (fun x => x ∈ ([2] : List ObjId)))))
+        (roundSOld1 σ1 false) v := fun h =>
+      (hD1n_iff v).mp (U.subset_D σ1 _ _ _ hσ1_wf (fun x hx => absurd ((hD1n_iff x).mp hx) False.elim) v h)
+    simp only [hD1n_iff, not_false_eq_true, and_true, hsel_false, or_false, roundSOld1,
+      Bool.false_eq_true, ite_false, hσ1_sOld, List.mem_cons, List.not_mem_nil, or_false]
+    constructor
+    · rintro ⟨rfl | rfl, hne2⟩
+      · exact absurd rfl hne2
+      · rfl
+    · rintro rfl; exact ⟨Or.inr rfl, by decide⟩
+  let σw1n := phase3WhiteState σ1 false (fun v => v = 3) (fun v => v = 2)
+  have hr1_nar : collectRoundNarrow ce57TG U σ1 false (fun x => x ∈ ([2] : List ObjId)) filterCycOut =
+      (σw1n, 1, []) := by
+    have he := collectRoundNarrow_eval_nonzero U false (fun x => x ∈ ([2] : List ObjId)) filterCycOut
+      (fun v => v = 2) (fun v => v = 3)
+      ⟨2, by rw [hσ1_live]; decide, Or.inr ⟨by decide, by decide⟩⟩ hG1n_iff hS3_1n_iff (by decide)
+    have ⟨hc1, hc2⟩ := cascadeReleaseNarrow_nil ce57TG σw1n filterCycOut
+    simpa [σw1n, Q1, hQ1_nil, hc1, hc2, show card (σ1.G_heap ce57TG) (fun v => v = 2) = 1 by decide] using he
+  -- Round 1 FULL-DRAIN (`fullDrain = true`, `W_0 = {2, 3} ≠ ∅`, so `U` retains `D = {3}`!)
+  have hSeeds1f_eq : roundSeeds ce57TG σ1 true (fun _ => False) =
+      roundSeeds ce57TG σ1 false (fun x => x ∈ ([2, 3] : List ObjId)) := by
+    funext v; apply propext
+    simp only [roundSeeds, roundW0, ite_true, Bool.false_eq_true, ite_false,
+      SafeState.witnesses, hσ1_sNew, hσ1_sOld, List.not_mem_nil, false_or, false_and, or_false]
+    constructor
+    · intro h
+      have hc : σ1.isCycObj ce57TG v = true := by
+        simp only [List.mem_cons, List.not_mem_nil, or_false] at h
+        rcases h with rfl | rfl <;> decide
+      exact ⟨h, hc⟩
+    · exact fun h => h.1
+  letI dM1f : DecidablePred (markGrayM ce57TG σ1 (roundSeeds ce57TG σ1 true (fun _ => False))) := decPred _
+  have hD1f_iff : ∀ v, rescueD ce57TG σ1 (markGrayM ce57TG σ1 (roundSeeds ce57TG σ1 true (fun _ => False))) v ↔ v = 3 := by
+    intro v
+    have hM1f_eq : markGrayM ce57TG σ1 (roundSeeds ce57TG σ1 true (fun _ => False)) =
+        markGrayM ce57TG σ1 (roundSeeds ce57TG σ1 false (fun x => x ∈ ([2, 3] : List ObjId))) := by
+      rw [hSeeds1f_eq]
+    have haux : ∀ (p q : ObjId → Prop) (dp : DecidablePred p) (dq : DecidablePred q), p = q →
+        (@rescueD ce57TG σ1 p dp v ↔ @rescueD ce57TG σ1 q dq v) := by
+      intro p q dp dq heq; subst heq; have : dp = dq := Subsingleton.elim _ _; subst this; exact Iff.rfl
+    exact (haux _ _ dM1f dM1w hM1f_eq).trans (hD1w_iff v)
+  have hG1f_iff : ∀ v, whiteGamma ce57TG σ1 (markGrayM ce57TG σ1 (roundSeeds ce57TG σ1 true (fun _ => False))) v ↔ v = 2 := by
+    intro v
+    have hM1f_eq : markGrayM ce57TG σ1 (roundSeeds ce57TG σ1 true (fun _ => False)) =
+        markGrayM ce57TG σ1 (roundSeeds ce57TG σ1 false (fun x => x ∈ ([2, 3] : List ObjId))) := by
+      rw [hSeeds1f_eq]
+    unfold whiteGamma
+    rw [hD1f_iff v, hM1f_eq, hM1w_iff v]
+    constructor
+    · rintro ⟨h | h, hne⟩
+      · exact h
+      · exact absurd h hne
+    · rintro rfl; exact ⟨Or.inl rfl, by decide⟩
+  have hS3_1f_iff : ∀ v,
+      (((roundSOld1 σ1 true v ∧ ¬ rescueD ce57TG σ1 (markGrayM ce57TG σ1 (roundSeeds ce57TG σ1 true (fun _ => False))) v) ∨
+        U.select σ1 (roundW0 σ1 true)
+          (rescueD ce57TG σ1 (markGrayM ce57TG σ1 (roundSeeds ce57TG σ1 true (fun _ => False))))
+          (roundSOld1 σ1 true) v) ∧ ¬ (v = 2)) ↔ v = 3 := by
+    intro v
+    have hw0_ne : ∃ w ∈ σ1.liveIds, roundW0 σ1 true w :=
+      ⟨2, by rw [hσ1_live]; decide, Or.inr (by rw [hσ1_sOld]; decide)⟩
+    have hsel : U.select σ1 (roundW0 σ1 true)
+        (rescueD ce57TG σ1 (markGrayM ce57TG σ1 (roundSeeds ce57TG σ1 true (fun _ => False))))
+        (roundSOld1 σ1 true) v ↔ v = 3 := by
+      dsimp only [U, ce57CustomSurvivorOp]
+      simp only [hw0_ne, ite_true]
+      exact hD1f_iff v
+    simp only [roundSOld1, ite_true, false_and, false_or, hsel]
+    constructor
+    · exact fun h => h.1
+    · rintro rfl; exact ⟨rfl, by decide⟩
+  let σw1f := phase3WhiteState σ1 true (fun v => v = 3) (fun v => v = 2)
+  have hr1_full : collectRound ce57TG U σ1 true (fun _ => False) = (σw1f, 1, []) := by
+    have he := collectRound_eval_nonzero U true (fun _ => False) (fun v => v = 2) (fun v => v = 3)
+      ⟨2, by rw [hσ1_live]; decide, Or.inl (Or.inr (by rw [hσ1_sOld]; decide))⟩ hG1f_iff hS3_1f_iff (by decide)
+    have ⟨hc1, hc2⟩ := cascadeRelease_nil ce57TG σw1f
+    simpa [σw1f, Q1, hQ1_nil, hc1, hc2, show card (σ1.G_heap ce57TG) (fun v => v = 2) = 1 by decide] using he
+  -- Round 2 FULL-DRAIN (trailing empty scan on `{3}`!)
+  have hσ2f_live : σw1f.liveIds = [3] := by
+    dsimp only [σw1f, phase3WhiteState]; rw [hσ1_live]; decide
+  have hσ2f_sNew : σw1f.sNew = [] := rfl
+  have hσ2f_sOld : σw1f.sOld = [3] := by
+    dsimp only [σw1f, phase3WhiteState]; rw [hσ1_live]; decide
+  have hσ2f_wf : WF ce57TG σw1f := by
+    have h := (theorem_2_collectRound_sound U hσ1_wf true (fun _ => False)).wf'
+    rw [hr1_full] at h
+    exact h
+  have hσ2f_cyc3 : σw1f.isCycObj ce57TG 3 = true := by
+    have hc3 : σ1.isCycObj ce57TG 3 = true := by decide
+    unfold SafeState.isCycObj at hc3 ⊢
+    dsimp only [σw1f, phase3WhiteState]
+    simp only [show (3 : ObjId) ≠ 2 by decide, ite_false]
+    cases h3 : σ1.heap 3 with
+    | none => simp [h3] at hc3
+    | some r3 => simp [h3] at hc3 ⊢; exact hc3
+  have hσ2f_no_Gcyc_edges : ∀ e, e ∉ (σw1f.G_cyc ce57TG).edges := by
+    intro e he
+    have ⟨he_h, _, _⟩ := mem_G_cyc_edges_iff.mp he
+    have ⟨r, hr, hs_slot, hval⟩ := SafeState.mem_heapEdges_iff.mp he_h
+    have hsrc_mem : e.src ∈ σw1f.liveIds := (σw1f.heap_dom e.src).mp (by simp [hr])
+    rw [hσ2f_live] at hsrc_mem
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at hsrc_mem
+    dsimp only [σw1f, phase3WhiteState] at hr
+    rw [hsrc_mem] at hr
+    simp only [show (3 : ObjId) ≠ 2 by decide, ite_false] at hr
+    cases h13 : σ1.heap 3 with
+    | none => simp [h13] at hr
+    | some r13 =>
+      simp only [h13, Option.map_some, Option.some.injEq] at hr
+      subst hr
+      have he1 : e ∈ (σ1.G_heap ce57TG).edges :=
+        SafeState.mem_heapEdges_iff.mpr ⟨r13, hsrc_mem ▸ h13, hs_slot, hval.1,
+          by have hm := hval.2; dsimp only [σw1f, phase3WhiteState] at hm; exact (List.mem_filter.mp hm).1⟩
+      rw [hσ1_Gheap_edges] at he1
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at he1
+      rw [he1] at hsrc_mem; cases hsrc_mem
+  have hσ2f_roots : σw1f.roots = ce57_state.roots := hσ1_roots
+  have hM2f_iff : ∀ v, markGrayM ce57TG σw1f (roundSeeds ce57TG σw1f true (fun _ => False)) v ↔ v = 3 := by
+    intro v
+    constructor
+    · rintro ⟨s, hs, _, hr⟩
+      have hs3 : s = 3 := by
+        rcases hs with (hsn | hso) | ⟨hF, _⟩
+        · rw [hσ2f_sNew] at hsn; cases hsn
+        · rw [hσ2f_sOld] at hso; simp only [List.mem_cons, List.not_mem_nil, or_false] at hso; exact hso
+        · cases hF
+      subst hs3
+      cases hr with
+      | refl => rfl
+      | step hadj _ => obtain ⟨e, he, _, _⟩ := hadj; exact absurd he (hσ2f_no_Gcyc_edges e)
+    · rintro rfl; exact ⟨3, Or.inl (Or.inr (by rw [hσ2f_sOld]; decide)), hσ2f_cyc3, Reach.refl 3⟩
+  letI dM2f : DecidablePred (markGrayM ce57TG σw1f (roundSeeds ce57TG σw1f true (fun _ => False))) := decPred _
+  have hD2f_iff : ∀ v, rescueD ce57TG σw1f (markGrayM ce57TG σw1f (roundSeeds ce57TG σw1f true (fun _ => False))) v ↔ v = 3 := by
+    intro v
+    constructor
+    · intro hD; exact (hM2f_iff v).mp (rescueD_subset_M hD)
+    · rintro rfl
+      have htr : trialRc ce57TG σw1f (markGrayM ce57TG σw1f (roundSeeds ce57TG σw1f true (fun _ => False))) 3 > 0 := by
+        rw [lemma_2_5_trialRc_exact hσ2f_wf ((hM2f_iff 3).mpr rfl), hσ2f_roots]
+        simp only [ce57_state, ite_true]
+        omega
+      exact rescueD0_subset_rescueD ⟨(hM2f_iff 3).mpr rfl, htr⟩
+  have hG2f_emp : ∀ v ∈ σw1f.liveIds, ¬ whiteGamma ce57TG σw1f (markGrayM ce57TG σw1f (roundSeeds ce57TG σw1f true (fun _ => False))) v := by
+    intro v _ ⟨hM, hnotD⟩
+    exact hnotD ((hD2f_iff v).mpr ((hM2f_iff v).mp hM))
+  have hS2_2f_iff : ∀ v,
+      ((roundSOld1 σw1f true v ∧ ¬ rescueD ce57TG σw1f (markGrayM ce57TG σw1f (roundSeeds ce57TG σw1f true (fun _ => False))) v) ∨
+        U.select σw1f (roundW0 σw1f true)
+          (rescueD ce57TG σw1f (markGrayM ce57TG σw1f (roundSeeds ce57TG σw1f true (fun _ => False))))
+          (roundSOld1 σw1f true) v) ↔ v = 3 := by
+    intro v
+    have hw0_ne : ∃ w ∈ σw1f.liveIds, roundW0 σw1f true w :=
+      ⟨3, by rw [hσ2f_live]; decide, Or.inr (by rw [hσ2f_sOld]; decide)⟩
+    have hsel : U.select σw1f (roundW0 σw1f true)
+        (rescueD ce57TG σw1f (markGrayM ce57TG σw1f (roundSeeds ce57TG σw1f true (fun _ => False))))
+        (roundSOld1 σw1f true) v ↔ v = 3 := by
+      dsimp only [U, ce57CustomSurvivorOp]
+      simp only [hw0_ne, ite_true]
+      exact hD2f_iff v
+    simp only [roundSOld1, ite_true, false_and, false_or, hsel]
+  have hr2_full : collectRound ce57TG U σw1f true (fun _ => False) = (phase2bState σw1f true (fun v => v = 3), 0, []) :=
+    collectRound_eval_zero U true (fun _ => False) (fun v => v = 3)
+      ⟨3, by rw [hσ2f_live]; decide, Or.inl (Or.inr (by rw [hσ2f_sOld]; decide))⟩ hG2f_emp hS2_2f_iff
+  -- Assemble final outputs of `rWide`, `rNar`, and `rFull`!
+  have hWide_eq : rWide = (σw1w, 2) := by
+    change dirtySeedMajorGCFuel ce57TG U 5 ce57_state = _
+    unfold dirtySeedMajorGCFuel
+    simp only [show ¬ (ce57_state.sNew = [] ∧ ce57_state.sOld = []) by decide, ite_false, hr0_wide,
+      show (1 : Nat) ≠ 0 by decide, hP1_wide]
+    unfold dirtySeedRoundsFuel
+    simp only [show ¬ ([2, 3] = ([] : List ObjId) ∧ σ1.sNew = []) by simp, ite_false, hr1_wide,
+      show (1 : Nat) ≠ 0 by decide]
+    unfold dirtySeedRoundsFuel
+    simp only [σw1w, phase3WhiteState, and_self, ite_true]
+  have hNar_eq : rNar = (σw1n, 2) := by
+    change dirtySeedMajorGCNarrowFuel ce57TG U filterCycOut 5 ce57_state = _
+    unfold dirtySeedMajorGCNarrowFuel
+    simp only [show ¬ (ce57_state.sNew = [] ∧ ce57_state.sOld = []) by decide, ite_false, hr0_nar,
+      show (1 : Nat) ≠ 0 by decide, hP1_nar]
+    unfold dirtySeedNarrowRoundsFuel
+    simp only [show ¬ ([2] = ([] : List ObjId) ∧ σ1.sNew = []) by simp, ite_false, hr1_nar,
+      show (1 : Nat) ≠ 0 by decide]
+    unfold dirtySeedNarrowRoundsFuel
+    simp only [σw1n, phase3WhiteState, and_self, ite_true]
+  have hFull_eq : rFull = (phase2bState σw1f true (fun v => v = 3), 3) := by
+    change majorGCFuel ce57TG U 5 ce57_state = _
+    unfold majorGCFuel
+    simp only [show ¬ (ce57_state.sNew = [] ∧ ce57_state.sOld = []) by decide, ite_false, hr0_wide,
+      show (1 : Nat) ≠ 0 by decide]
+    unfold majorGCFuel
+    simp only [show ¬ (σ1.sNew = [] ∧ σ1.sOld = []) by simp [hσ1_sOld], ite_false, hr1_full,
+      show (1 : Nat) ≠ 0 by decide]
+    unfold majorGCFuel
+    simp only [show ¬ (σw1f.sNew = [] ∧ σw1f.sOld = []) by simp [hσ2f_sOld], ite_false, hr2_full, ite_true]
+  have hWide_core_Nar : HeapCoreEquiv rWide.1 rNar.1 := by
+    rw [hWide_eq, hNar_eq]
+    refine ⟨rfl, rfl, rfl, rfl, fun o => ?_⟩
+    dsimp only [σw1w, σw1n, phase3WhiteState]
+    by_cases h2 : o = 2
+    · subst h2; simp
+    · simp only [h2, ite_false]
+      cases σ1.heap o <;> simp
+  have hWide_core_Full : HeapCoreEquiv rWide.1 rFull.1 := by
+    rw [hWide_eq, hFull_eq]
+    refine ⟨rfl, rfl, rfl, rfl, fun o => ?_⟩
+    dsimp only [phase2bState, σw1w, σw1f, phase3WhiteState]
+    by_cases h2 : o = 2
+    · subst h2; simp
+    · simp only [h2, ite_false]
+      cases σ1.heap o <;> simp
+  refine ⟨ce57_wf, ?_, ?_, ?_, hWide_core_Nar, hWide_core_Full, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · rw [hWide_eq]; dsimp only [σw1w, phase3WhiteState]; rw [hσ1_live]; decide
+  · rw [hNar_eq]; dsimp only [σw1n, phase3WhiteState]; rw [hσ1_live]; decide
+  · rw [hFull_eq]; dsimp only [phase2bState]; exact hσ2f_live
+  · rw [hWide_eq]; dsimp only [σw1w, phase3WhiteState]; rw [hσ1_live]; decide
+  · rw [hNar_eq]; dsimp only [σw1n, phase3WhiteState]; rw [hσ1_live]; decide
+  · rw [hFull_eq]; dsimp only [phase2bState]; rw [hσ2f_live]; decide
+  · rw [hWide_eq]
+  · rw [hNar_eq]
+  · rw [hFull_eq]
+
+private theorem sepLiveTargetState_edges :
+    (sepLiveTargetState.G_heap dir4bTG).edges = [⟨0, 0, 0⟩, ⟨0, 1, 1⟩, ⟨1, 0, 1⟩] := by
+  decide
+
+theorem sepLiveTargetState_wf : WF dir4bTG sepLiveTargetState := by
+  have hin0 : inDeg (sepLiveTargetState.G_heap dir4bTG) 0 = 1 := by unfold inDeg; rw [sepLiveTargetState_edges]; decide
+  have hin1 : inDeg (sepLiveTargetState.G_heap dir4bTG) 1 = 2 := by unfold inDeg; rw [sepLiveTargetState_edges]; decide
+  exact {
+    slots_dom := fun o r hr s => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [sepLiveTargetState, ite_true, Option.some.injEq] at hr; subst hr
+        by_cases hs0 : s = 0
+        · subst hs0; simp [dir4bTG]
+        · by_cases hs1 : s = 1 <;> simp [dir4bTG, hs0, hs1]
+      · by_cases h1 : o = 1
+        · subst h1; simp only [sepLiveTargetState, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hr; subst hr
+          by_cases hs0 : s = 0
+          · subst hs0; simp [dir4bTG]
+          · by_cases hs1 : s = 1 <;> simp [dir4bTG, hs0, hs1]
+        · simp [sepLiveTargetState, h0, h1] at hr
+    i1_arc_accounting := fun o r hr _ => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [sepLiveTargetState, ite_true, Option.some.injEq] at hr; subst hr; change 1 = inDeg _ 0 + 0; omega
+      · by_cases h1 : o = 1
+        · subst h1; simp only [sepLiveTargetState, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hr; subst hr; change 3 = inDeg _ 1 + 1; omega
+        · simp [sepLiveTargetState, h0, h1] at hr
+    i1_immortal := fun o r hr himm => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [sepLiveTargetState, ite_true, Option.some.injEq] at hr; subst hr; cases himm
+      · by_cases h1 : o = 1
+        · subst h1; simp only [sepLiveTargetState, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hr; subst hr; cases himm
+        · simp [sepLiveTargetState, h0, h1] at hr
+    i2_live_pos := fun o r hr => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [sepLiveTargetState, ite_true, Option.some.injEq] at hr; subst hr; decide
+      · by_cases h1 : o = 1
+        · subst h1; simp only [sepLiveTargetState, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hr; subst hr; decide
+        · simp [sepLiveTargetState, h0, h1] at hr
+    i3_root_closure := fun o ho => by
+      by_cases h1 : o = 1
+      · subst h1; decide
+      · simp [sepLiveTargetState, h1] at ho
+    i3_heap_closure := fun o r s v hr _ hval => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [sepLiveTargetState, ite_true, Option.some.injEq] at hr; subst hr
+        by_cases hs0 : s = 0
+        · subst hs0; simp only [ite_true, Option.some.injEq, Val.ptr.injEq] at hval; subst hval; decide
+        · by_cases hs1 : s = 1
+          · subst hs1; simp only [show (1 : SlotId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq, Val.ptr.injEq] at hval; subst hval; decide
+          · simp [hs0, hs1] at hval
+      · by_cases h1 : o = 1
+        · subst h1; simp only [sepLiveTargetState, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hr; subst hr
+          by_cases hs0 : s = 0
+          · subst hs0; simp only [ite_true, Option.some.injEq, Val.ptr.injEq] at hval; subst hval; decide
+          · by_cases hs1 : s = 1 <;> simp [hs0, hs1] at hval
+        · simp [sepLiveTargetState, h0, h1] at hr
+    i3_weak_closure := fun _ _ h => by simp [sepLiveTargetState] at h
+    i3_weak_unique := fun o r hr => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [sepLiveTargetState, ite_true, Option.some.injEq] at hr; subst hr; simp only [Bool.false_eq_true, false_iff]; rintro ⟨_, _, h, _, _⟩; cases h
+      · by_cases h1 : o = 1
+        · subst h1; simp only [sepLiveTargetState, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hr; subst hr; simp only [Bool.false_eq_true, false_iff]; rintro ⟨_, _, h, _, _⟩; cases h
+        · simp [sepLiveTargetState, h0, h1] at hr
+    i4_disjoint := fun o ⟨h1, h2⟩ => by
+      simp only [sepLiveTargetState, List.mem_cons, List.not_mem_nil, or_false] at h1 h2; subst h1; cases h2
+    i4_subset_cyc := fun o hw => by
+      rcases hw with h | h <;> simp only [sepLiveTargetState, List.mem_cons, List.not_mem_nil, or_false] at h <;> subst h <;> decide
+    i4_header_bit := fun o r hr => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [sepLiveTargetState, ite_true, Option.some.injEq] at hr; subst hr; simp [SafeState.witnesses, sepLiveTargetState]
+      · by_cases h1 : o = 1
+        · subst h1; simp only [sepLiveTargetState, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hr; subst hr; simp [SafeState.witnesses, sepLiveTargetState]
+        · simp [sepLiveTargetState, h0, h1] at hr
+    i5_dfvs := fun v hcyc => by
+      have hE : (inducedSubgraph (sepLiveTargetState.G_heap dir4bTG) (fun x => ¬ sepLiveTargetState.witnesses x)).edges = [] := by decide
+      cases hcyc with
+      | single hadj => obtain ⟨e, he, _, _⟩ := hadj; rw [hE] at he; cases he
+      | step hadj _ => obtain ⟨e, he, _, _⟩ := hadj; rw [hE] at he; cases he
+    i6_prim_leaf_closure := fun e he ru _ hru _ hprim => by
+      rw [sepLiveTargetState_edges] at he; simp only [List.mem_cons, List.not_mem_nil, or_false] at he
+      rcases he with rfl | rfl | rfl
+      · simp only [sepLiveTargetState, ite_true, Option.some.injEq] at hru; subst hru; simp [dir4bTG] at hprim
+      · simp only [sepLiveTargetState, ite_true, Option.some.injEq] at hru; subst hru; simp [dir4bTG] at hprim
+      · simp only [sepLiveTargetState, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hru; subst hru; simp [dir4bTG] at hprim
+    i6_type_graph := fun e he ru rv hru hrv _ => by
+      rw [sepLiveTargetState_edges] at he; simp only [List.mem_cons, List.not_mem_nil, or_false] at he
+      rcases he with rfl | rfl | rfl
+      · simp only [sepLiveTargetState, ite_true, Option.some.injEq] at hru hrv; subst hru; subst hrv
+        exact ⟨by decide, 0, by decide, ⟨⟨0, (), 0⟩, by decide, rfl, rfl⟩, Or.inr (Or.inl rfl)⟩
+      · simp only [sepLiveTargetState, ite_true, show (1 : ObjId) ≠ 0 by decide, ite_false, Option.some.injEq] at hru hrv; subst hru; subst hrv
+        exact ⟨by decide, 0, by decide, ⟨⟨0, (), 0⟩, by decide, rfl, rfl⟩, Or.inr (Or.inl rfl)⟩
+      · simp only [sepLiveTargetState, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hru hrv; subst hru; subst hrv
+        exact ⟨by decide, 0, by decide, ⟨⟨0, (), 0⟩, by decide, rfl, rfl⟩, Or.inr (Or.inl rfl)⟩
+  }
+
+/-- **Theorem 5.7 Trailing Empty-Scan Round-Count Divergence (`ce57_wide_vs_narrow_trailing_empty_scan_divergence`)**:
+    On `sepLiveTargetState` (full `WF`) with Base SSCC (`baseSurvivorOp dir4bTG`):
+    - Wide `dirtySeedMajorGC` and Narrow `dirtySeedMajorGCNarrow` yield the exact same final surviving
+      heap `{1}` (`liveIds = [1]`),
+    - YET Wide performs **2 rounds** (executing a trailing empty scan Round 1 on live `1`), while
+      Narrow short-circuits in **1 round** (`rNar.2 = 1 < 2 = rWide.2`)! -/
+theorem ce57_wide_vs_narrow_trailing_empty_scan_divergence (filterCycOut : Bool) :
+    let U := baseSurvivorOp dir4bTG
+    let rWide := dirtySeedMajorGC dir4bTG U sepLiveTargetState
+    let rNar := dirtySeedMajorGCNarrow dir4bTG U filterCycOut sepLiveTargetState
+    WF dir4bTG sepLiveTargetState ∧
+    rWide.1.liveIds = [1] ∧
+    rNar.1.liveIds = [1] ∧
+    rWide.2 = 2 ∧
+    rNar.2 = 1 := by
+  intro U rWide rNar
+  have hGcyc_edges : (sepLiveTargetState.G_cyc dir4bTG).edges = [⟨0, 0, 0⟩, ⟨0, 1, 1⟩, ⟨1, 0, 1⟩] := by decide
+  have hM0_iff : ∀ v, markGrayM dir4bTG sepLiveTargetState (roundSeeds dir4bTG sepLiveTargetState true (fun _ => False)) v ↔
+      (v = 0 ∨ v = 1) := by
+    intro v
+    constructor
+    · rintro ⟨s, hs, _, hr⟩
+      have hs01 : s = 0 ∨ s = 1 := by
+        rcases hs with (hsn | hso) | ⟨hF, _⟩
+        · simp only [sepLiveTargetState, List.mem_cons, List.not_mem_nil, or_false] at hsn; exact Or.inl hsn
+        · simp only [sepLiveTargetState, List.mem_cons, List.not_mem_nil, or_false] at hso; exact Or.inr hso
+        · cases hF
+      have hwalk : ∀ a b, Reach (sepLiveTargetState.G_cyc dir4bTG) a b → (a = 0 ∨ a = 1) → (b = 0 ∨ b = 1) := by
+        intro a b h
+        induction h with
+        | refl => exact id
+        | step hadj _ ih =>
+          intro _; obtain ⟨e, he, _, hd⟩ := hadj; rw [hGcyc_edges] at he
+          simp only [List.mem_cons, List.not_mem_nil, or_false] at he
+          rcases he with rfl | rfl | rfl <;> apply ih <;> simp [hd.symm]
+      exact hwalk s v hr hs01
+    · rintro (rfl | rfl)
+      · exact ⟨0, Or.inl (Or.inl (by decide)), by decide, Reach.refl 0⟩
+      · exact ⟨1, Or.inl (Or.inr (by decide)), by decide, Reach.refl 1⟩
+  letI dM0 : DecidablePred (markGrayM dir4bTG sepLiveTargetState (roundSeeds dir4bTG sepLiveTargetState true (fun _ => False))) := decPred _
+  have hM0_eq : markGrayM dir4bTG sepLiveTargetState (roundSeeds dir4bTG sepLiveTargetState true (fun _ => False)) = (fun v => v = 0 ∨ v = 1) :=
+    funext fun v => propext (hM0_iff v)
+  have htr0 : trialRc dir4bTG sepLiveTargetState (markGrayM dir4bTG sepLiveTargetState (roundSeeds dir4bTG sepLiveTargetState true (fun _ => False))) 0 = 0 := by
+    rw [lemma_2_5_trialRc_exact sepLiveTargetState_wf ((hM0_iff 0).mpr (Or.inl rfl))]
+    have h1 : inDegIn (sepLiveTargetState.G_heap dir4bTG) (fun u => ¬ markGrayM dir4bTG sepLiveTargetState (roundSeeds dir4bTG sepLiveTargetState true (fun _ => False)) u) 0 =
+        inDegIn (sepLiveTargetState.G_heap dir4bTG) (fun u => ¬ (u = 0 ∨ u = 1)) 0 := by
+      unfold inDegIn; apply cardIn_congr; intro e _; rw [hM0_eq]
+    rw [h1]; decide
+  have htr1 : trialRc dir4bTG sepLiveTargetState (markGrayM dir4bTG sepLiveTargetState (roundSeeds dir4bTG sepLiveTargetState true (fun _ => False))) 1 = 1 := by
+    rw [lemma_2_5_trialRc_exact sepLiveTargetState_wf ((hM0_iff 1).mpr (Or.inr rfl))]
+    have h1 : inDegIn (sepLiveTargetState.G_heap dir4bTG) (fun u => ¬ markGrayM dir4bTG sepLiveTargetState (roundSeeds dir4bTG sepLiveTargetState true (fun _ => False)) u) 1 =
+        inDegIn (sepLiveTargetState.G_heap dir4bTG) (fun u => ¬ (u = 0 ∨ u = 1)) 1 := by
+      unfold inDegIn; apply cardIn_congr; intro e _; rw [hM0_eq]
+    rw [h1]; decide
+  have hD0_iff : ∀ v, rescueD dir4bTG sepLiveTargetState (markGrayM dir4bTG sepLiveTargetState (roundSeeds dir4bTG sepLiveTargetState true (fun _ => False))) v ↔ v = 1 := by
+    intro v
+    constructor
+    · rintro ⟨d, hd0, hr⟩
+      have hd1 : d = 1 := by
+        rcases (hM0_iff d).mp hd0.1 with rfl | rfl
+        · have := hd0.2; omega
+        · rfl
+      have hwalk : ∀ a b, Reach (inducedSubgraph (sepLiveTargetState.G_cyc dir4bTG)
+          (markGrayM dir4bTG sepLiveTargetState (roundSeeds dir4bTG sepLiveTargetState true (fun _ => False)))) a b → a = 1 → b = 1 := by
+        intro a b h
+        induction h with
+        | refl => exact id
+        | step hadj _ ih =>
+          intro ha; subst ha
+          obtain ⟨e, he, hs, hd⟩ := hadj
+          have hec := (mem_inducedSubgraph_edges.mp he).1
+          rw [hGcyc_edges] at hec; simp only [List.mem_cons, List.not_mem_nil, or_false] at hec
+          rcases hec with rfl | rfl | rfl
+          · simp at hs
+          · simp at hs
+          · exact ih hd.symm
+      exact hwalk d v hr hd1
+    · rintro rfl; exact rescueD0_subset_rescueD ⟨(hM0_iff 1).mpr (Or.inr rfl), by omega⟩
+  have hG0_iff : ∀ v, whiteGamma dir4bTG sepLiveTargetState (markGrayM dir4bTG sepLiveTargetState (roundSeeds dir4bTG sepLiveTargetState true (fun _ => False))) v ↔ v = 0 := by
+    intro v; unfold whiteGamma; rw [hM0_iff v, hD0_iff v]
+    constructor
+    · rintro ⟨h | h, hnd⟩
+      · exact h
+      · exact absurd h hnd
+    · rintro rfl; exact ⟨Or.inl rfl, by decide⟩
+  letI : DecidablePred (rescueD dir4bTG sepLiveTargetState (markGrayM dir4bTG sepLiveTargetState (roundSeeds dir4bTG sepLiveTargetState true (fun _ => False)))) := decPred _
+  have hS3_0_iff : ∀ v,
+      (((roundSOld1 sepLiveTargetState true v ∧ ¬ rescueD dir4bTG sepLiveTargetState (markGrayM dir4bTG sepLiveTargetState (roundSeeds dir4bTG sepLiveTargetState true (fun _ => False))) v) ∨
+        U.select sepLiveTargetState (roundW0 sepLiveTargetState true)
+          (rescueD dir4bTG sepLiveTargetState (markGrayM dir4bTG sepLiveTargetState (roundSeeds dir4bTG sepLiveTargetState true (fun _ => False))))
+          (roundSOld1 sepLiveTargetState true) v) ∧ ¬ (v = 0)) ↔ v = 1 := by
+    intro v
+    simp only [roundSOld1, ite_true, false_and, false_or, U, baseSurvivorOp, baseSurvivorSelect, hD0_iff]
+    constructor
+    · rintro ⟨⟨_, rfl, _⟩, _⟩; rfl
+    · rintro rfl
+      refine ⟨⟨Or.inr (by decide), rfl, ?_⟩, by decide⟩
+      refine ReachPlus.single ⟨⟨1, 0, 1⟩, ?_, rfl, rfl⟩
+      exact mem_inducedSubgraph_edges.mpr ⟨by rw [hGcyc_edges]; decide, (hD0_iff 1).mpr rfl, (hD0_iff 1).mpr rfl⟩
+  let σw0 := phase3WhiteState sepLiveTargetState true (fun v => v = 1) (fun v => v = 0)
+  let Q0 := phase3QExt dir4bTG sepLiveTargetState (fun v => v = 0)
+  let σ1 := (cascadeRelease dir4bTG σw0 Q0).1
+  have hr0_wide : collectRound dir4bTG U sepLiveTargetState true (fun _ => False) =
+      (σ1, 1, (cascadeRelease dir4bTG σw0 Q0).2.1) := by
+    have he := collectRound_eval_nonzero U true (fun _ => False) (fun v => v = 0) (fun v => v = 1)
+      ⟨0, by decide, Or.inl (Or.inl (by decide))⟩ hG0_iff hS3_0_iff (by decide)
+    simpa [σw0, Q0, σ1, show card (sepLiveTargetState.G_heap dir4bTG) (fun v => v = 0) = 1 by decide] using he
+  have hr0_nar : collectRoundNarrow dir4bTG U sepLiveTargetState true (fun _ => False) filterCycOut =
+      (σ1, 1, (cascadeReleaseNarrow dir4bTG σw0 Q0 filterCycOut).2) := by
+    have he := collectRoundNarrow_eval_nonzero U true (fun _ => False) filterCycOut (fun v => v = 0) (fun v => v = 1)
+      ⟨0, by decide, Or.inl (Or.inl (by decide))⟩ hG0_iff hS3_0_iff (by decide)
+    have hst : (cascadeReleaseNarrow dir4bTG σw0 Q0 filterCycOut).1 = σ1 :=
+      cascadeReleaseNarrow_state_eq dir4bTG σw0 Q0 filterCycOut
+    simpa [σw0, Q0, σ1, hst, show card (sepLiveTargetState.G_heap dir4bTG) (fun v => v = 0) = 1 by decide] using he
+  have hP1_wide : (cascadeRelease dir4bTG σw0 Q0).2.1 = [1] := by decide
+  have hP1_nar : (cascadeReleaseNarrow dir4bTG σw0 Q0 filterCycOut).2 = [] := by
+    cases filterCycOut <;> decide
+  have hσ1_live : σ1.liveIds = [1] := by decide
+  have hσ1_sNew : σ1.sNew = [] := by decide
+  have hσ1_sOld : σ1.sOld = [1] := by decide
+  have hσ1_wf : WF dir4bTG σ1 := by
+    have h := (theorem_2_collectRound_sound U sepLiveTargetState_wf true (fun _ => False)).wf'
+    rwa [hr0_wide] at h
+  have hσ1_roots : σ1.roots = sepLiveTargetState.roots := by
+    have h := (theorem_2_collectRound_sound U sepLiveTargetState_wf true (fun _ => False)).roots_eq
+    rwa [hr0_wide] at h
+  have hσ1_Gcyc : (σ1.G_cyc dir4bTG).edges = [⟨1, 0, 1⟩] := by decide
+  have hM1w_iff : ∀ v, markGrayM dir4bTG σ1 (roundSeeds dir4bTG σ1 false (fun x => x ∈ ([1] : List ObjId))) v ↔ v = 1 := by
+    intro v
+    constructor
+    · rintro ⟨s, hs, _, hr⟩
+      have hs1 : s = 1 := by
+        rcases hs with hsn | ⟨hmem, _⟩
+        · simp only [roundW0, Bool.false_eq_true, ite_false, hσ1_sNew] at hsn; cases hsn
+        · simp only [List.mem_cons, List.not_mem_nil, or_false] at hmem; exact hmem
+      have hwalk : ∀ a b, Reach (σ1.G_cyc dir4bTG) a b → a = 1 → b = 1 := by
+        intro a b h
+        induction h with
+        | refl => exact id
+        | step hadj _ ih =>
+          intro _; obtain ⟨e, he, _, hd⟩ := hadj; rw [hσ1_Gcyc] at he
+          simp only [List.mem_cons, List.not_mem_nil, or_false] at he; subst he; exact ih hd.symm
+      exact hwalk s v hr hs1
+    · rintro rfl; exact ⟨1, Or.inr ⟨by decide, by decide⟩, by decide, Reach.refl 1⟩
+  letI dM1w : DecidablePred (markGrayM dir4bTG σ1 (roundSeeds dir4bTG σ1 false (fun x => x ∈ ([1] : List ObjId)))) := decPred _
+  have hD1w_iff : ∀ v, rescueD dir4bTG σ1 (markGrayM dir4bTG σ1 (roundSeeds dir4bTG σ1 false (fun x => x ∈ ([1] : List ObjId)))) v ↔ v = 1 := by
+    intro v
+    constructor
+    · intro hD; exact (hM1w_iff v).mp (rescueD_subset_M hD)
+    · rintro rfl
+      have htr : trialRc dir4bTG σ1 (markGrayM dir4bTG σ1 (roundSeeds dir4bTG σ1 false (fun x => x ∈ ([1] : List ObjId)))) 1 > 0 := by
+        rw [lemma_2_5_trialRc_exact hσ1_wf ((hM1w_iff 1).mpr rfl), hσ1_roots]
+        simp only [sepLiveTargetState, ite_true]
+        omega
+      exact rescueD0_subset_rescueD ⟨(hM1w_iff 1).mpr rfl, htr⟩
+  have hG1w_emp : ∀ v ∈ σ1.liveIds, ¬ whiteGamma dir4bTG σ1 (markGrayM dir4bTG σ1 (roundSeeds dir4bTG σ1 false (fun x => x ∈ ([1] : List ObjId)))) v := by
+    intro v _ ⟨hM, hnotD⟩; exact hnotD ((hD1w_iff v).mpr ((hM1w_iff v).mp hM))
+  have hS2_1w_iff : ∀ v,
+      ((roundSOld1 σ1 false v ∧ ¬ rescueD dir4bTG σ1 (markGrayM dir4bTG σ1 (roundSeeds dir4bTG σ1 false (fun x => x ∈ ([1] : List ObjId)))) v) ∨
+        U.select σ1 (roundW0 σ1 false)
+          (rescueD dir4bTG σ1 (markGrayM dir4bTG σ1 (roundSeeds dir4bTG σ1 false (fun x => x ∈ ([1] : List ObjId)))))
+          (roundSOld1 σ1 false) v) ↔ v = 1 := by
+    intro v
+    simp only [roundSOld1, roundW0, Bool.false_eq_true, ite_false, hσ1_sNew, hσ1_sOld,
+      List.not_mem_nil, List.mem_cons, or_false, U, baseSurvivorOp, baseSurvivorSelect, hD1w_iff]
+    constructor
+    · rintro (⟨rfl, hne⟩ | ⟨rfl, _⟩ | ⟨hF, _⟩)
+      · exact absurd rfl hne
+      · rfl
+      · cases hF
+    · rintro rfl; exact Or.inr (Or.inl ⟨rfl, rfl⟩)
+  have hr1_wide : collectRound dir4bTG U σ1 false (fun x => x ∈ ([1] : List ObjId)) =
+      (phase2bState σ1 false (fun v => v = 1), 0, []) :=
+    collectRound_eval_zero U false (fun x => x ∈ ([1] : List ObjId)) (fun v => v = 1)
+      ⟨1, by rw [hσ1_live]; decide, Or.inr ⟨by decide, by decide⟩⟩ hG1w_emp hS2_1w_iff
+  have hWide_eq : rWide = (phase2bState σ1 false (fun v => v = 1), 2) := by
+    change dirtySeedMajorGCFuel dir4bTG U 3 sepLiveTargetState = _
+    unfold dirtySeedMajorGCFuel
+    simp only [show ¬ (sepLiveTargetState.sNew = [] ∧ sepLiveTargetState.sOld = []) by decide,
+      ite_false, hr0_wide, show (1 : Nat) ≠ 0 by decide, hP1_wide]
+    unfold dirtySeedRoundsFuel
+    simp only [show ¬ ([1] = ([] : List ObjId) ∧ σ1.sNew = []) by simp, ite_false, hr1_wide, ite_true]
+  have hNar_eq : rNar = (σ1, 1) := by
+    change dirtySeedMajorGCNarrowFuel dir4bTG U filterCycOut 3 sepLiveTargetState = _
+    unfold dirtySeedMajorGCNarrowFuel
+    simp only [show ¬ (sepLiveTargetState.sNew = [] ∧ sepLiveTargetState.sOld = []) by decide,
+      ite_false, hr0_nar, show (1 : Nat) ≠ 0 by decide, hP1_nar]
+    unfold dirtySeedNarrowRoundsFuel
+    simp only [hσ1_sNew, and_self, ite_true]
+  refine ⟨sepLiveTargetState_wf, ?_, ?_, ?_, ?_⟩
+  · rw [hWide_eq]; simp [phase2bState, hσ1_live]
+  · rw [hNar_eq]; exact hσ1_live
+  · rw [hWide_eq]
+  · rw [hNar_eq]
+
 end SharpnessAndSeparation
 
 /-! ## 5.8 Direction 2 — Strengthened Theorem 3B-AI (Anti-Inversion Decoupled Liveness) -/
@@ -3315,6 +5347,25 @@ theorem boundary_3_eliminated_under_AI :
   unfold T_major_AI T_min B_max
   decide
 
+/-- **Lemma 5.11 Exact Trajectory (`boundary_3_AI_exact_trajectory`, Audit A3 / p. 15)**:
+    Starting from explicit initial `(L_0 = 4096, L_base = 4096, b_maj = 4096, alloc_ctr_0 = 0)`
+    along the Boundary-3 trajectory `L(k) = 4096 + k`, `alloc_ctr(k) = k` (for ANY `|S_old(k)|`):
+    1. Under integer-floor `⌊2L/3⌋`, `k = 8190` is the exact FIRST trigger crossing
+       (`∀ k < 8190, k < T_major_AI`, and `T_major_AI 4096 (4096 + 8190) 4096 = 8190 ≤ 8190`);
+    2. At `k = 8192`, `k = T_major_AI 4096 (4096 + 8192) 4096 = 8192` is the exact rational `2L/3`
+       crossing (`3 * 8192 = 2 * (4096 + 8192)`, zero remainder), and `∀ k ≥ 8190, k ≥ T_major_AI`;
+    3. By contrast, the universal `b_maj`-independent upper bound in `explicit_k_star_crosses_T_major_AI`
+       evaluates to `B_max = 1,048,576` (`2^20`). -/
+theorem boundary_3_AI_exact_trajectory :
+    (∀ k < 8190, k < T_major_AI 4096 (4096 + k) 4096) ∧
+    T_major_AI 4096 (4096 + 8190) 4096 = 8190 ∧
+    (∀ k ≥ 8190, k ≥ T_major_AI 4096 (4096 + k) 4096) ∧
+    T_major_AI 4096 (4096 + 8192) 4096 = 8192 ∧
+    3 * 8192 = 2 * (4096 + 8192) ∧
+    max 1 (max (T_min - 0) (max (B_max - 0) (max (4096 - 0) (2 * 4096 + 1)))) = B_max := by
+  unfold T_major_AI T_min B_max
+  refine ⟨fun k hk => by omega, by omega, fun k hk => by omega, by omega, by omega, by omega⟩
+
 /-- Abstract generational trace for the Anti-Inversion Decoupled Scheduler
     (`SSCC_MAJOR_BUDGET_ANTI_INVERSION` + bounded adaptive Minor backoff + `W`-nonempty backstop). -/
 structure DecoupledGenTrace (TG : TypeGraph) where
@@ -3366,7 +5417,9 @@ structure DecoupledGenTrace (TG : TypeGraph) where
       runs at step `t`, then `S_old` stays `[]` at `t + 1`. -/
   sOld_empty_no_gc : ∀ t, isMajor t = false → isMinor t = false →
     (state t).sOld = [] → (state (t + 1)).sOld = []
-  /-- Same persistence stickiness as `GenTrace.persistent_sOld_sticky` (`Completeness.lean:995`). -/
+  /-- Same persistence stickiness as `GenTrace.persistent_sOld_sticky` (after `U_o` stabilizes at
+      `t*`, no `MinorGC` reclaims `U_o`; prior to stabilization, any `MinorGC` with `K ∩ S_new ≠ ∅`
+      directly reclaims `K` via `minorGC_reclaims_sNew_seeded_sourceSCC`). -/
   persistent_sOld_sticky : ∀ t0 o,
     (∀ t ≥ t0, o ∈ (state t).liveIds → SafeState.Unreachable TG (state t) o) →
     (∀ t ≥ t0, o ∈ (state t).liveIds) →
@@ -3374,6 +5427,13 @@ structure DecoupledGenTrace (TG : TypeGraph) where
       (∀ t ≥ t_star, (state t).sNew ≠ [] ∨ (state t).sOld ≠ []) ∧
       (∀ t ≥ t_star, isMinor t = true →
         ∀ t' ≥ t + 1, (∀ j, t + 1 ≤ j → j < t' → isMajor j = false) → (state t').sOld ≠ [])
+  /-- Strong-reachability closure without `WeakUpgrade`: an unreachable object `o ∈ U(state t)`
+      can enter `Reach_heap (state (t + 1))` ONLY via `WeakUpgrade` targeting an unreachable
+      ancestor `x ∈ U_o(state t)` (including `x = o`). -/
+  reentry_only_via_weakUpgrade : ∀ t o,
+    SafeState.Unreachable TG (state t) o →
+    SafeState.Reach_heap TG (state (t + 1)) o →
+    WeakUpgradeAncestorStep TG (state t) (state (t + 1)) o
 
 /-- Cycle-capable allocation count in `[t1, t1 + m)` for `DecoupledGenTrace`. -/
 def decCycAllocCount {TG : TypeGraph} (tr : DecoupledGenTrace TG) (t1 : Nat) : Nat → Nat
@@ -3529,22 +5589,1127 @@ theorem theorem_3B_AI_automatic_liveness {TG : TypeGraph} (tr : DecoupledGenTrac
     have hmaj_false : tr.isMajor (t1 + m + 1) = false := hno_major _ (by omega)
     rw [hmaj_false] at hmaj_fires; cases hmaj_fires
 
-/-- **Theorem 3B-AI Disjunctive Form (`Unreachable → ◇(Reclaimed ∨ WeakResurrected)`)**:
-    Under `FairF2_W` ALONE (zero `(F1)`, zero `(F3)`), any live ARC object `o` is eventually
-    either automatically reclaimed (`o ∉ liveIds`) or resurrected into `Reach_heap` (only possible
-    via `WeakUpgrade`). -/
+/-- **Theorem 3B-AI Disjunctive Form (`Unreachable → ◇(Reclaimed ∨ WeakResurrected)`, Audit A2 / 5.12)**:
+    Under `FairF2_W` ALONE (zero `(F1)`, zero `(F3)`), every **initially strongly unreachable** ARC
+    object `o ∈ U(σ_{t_0})` (`hU0 : SafeState.Unreachable TG (tr.state t0) o`) is eventually either
+    automatically reclaimed (`o ∉ liveIds`) or weakly resurrected (`WeakResurrected`, re-entering
+    `Reach_heap` via `WeakUpgrade` of an unreachable ancestor in `U_o`, including `x = o`). -/
 theorem theorem_3B_AI_reclaimed_or_weak_resurrected {TG : TypeGraph} (tr : DecoupledGenTrace TG)
     {t0 : Nat} {o : ObjId}
+    (hU0 : SafeState.Unreachable TG (tr.state t0) o)
     (ho_arc : ∀ t ≥ t0, o ∈ (tr.state t).liveIds → (tr.state t).isArc o = true)
     (hF2W : FairF2_W tr t0) :
-    ∃ t2 ≥ t0, o ∉ (tr.state t2).liveIds ∨ SafeState.Reach_heap TG (tr.state t2) o := by
+    ∃ t2 ≥ t0, o ∉ (tr.state t2).liveIds ∨ WeakResurrected TG tr.state t0 t2 o := by
   by_cases hres : ∃ t ≥ t0, o ∈ (tr.state t).liveIds ∧ SafeState.Reach_heap TG (tr.state t) o
   · obtain ⟨t, ht, _, hr⟩ := hres
-    exact ⟨t, ht, Or.inr hr⟩
+    exact exists_reclaimed_or_first_weak_resurrection tr.state hU0 ho_arc
+      tr.reentry_only_via_weakUpgrade ht hr
   · have hpers : ∀ t ≥ t0, o ∈ (tr.state t).liveIds → SafeState.Unreachable TG (tr.state t) o :=
       fun t ht hlive => ⟨ho_arc t ht hlive, fun hr => hres ⟨t, ht, hlive, hr⟩⟩
     obtain ⟨t2, ht2, hrecl⟩ := theorem_3B_AI_automatic_liveness tr hpers hF2W
     exact ⟨t2, ht2, Or.inl hrecl⟩
+
+/-! ### 5.8.1 Theorem 5.12 Counterexample Regressions (Permanent Root & Ancestor `WeakUpgrade`) -/
+
+/-- Permanently rooted single-object state (`r = 0`, `roots 0 = 1`, `W = ∅`, zero weak handles)
+    matching `kit/traces.py:61-63` and Audit p. 4. -/
+def ce512_rootedState : SafeState where
+  liveIds := [0]
+  liveIds_nodup := by decide
+  heap := fun o =>
+    if o = 0 then some ⟨0, 1, false, fun s => if s = 0 ∨ s = 1 then some Val.null else none, false, false⟩
+    else none
+  heap_dom := fun o => by by_cases h : o = 0 <;> simp [h]
+  roots := fun o => if o = 0 then 1 else 0
+  weakIds := []
+  weakIds_nodup := by decide
+  weakCB := fun _ => none
+  weakCB_dom := fun _ => by simp
+  sNew := []
+  sNew_nodup := by decide
+  sOld := []
+  sOld_nodup := by decide
+  allocCtr := 0
+
+private theorem ce512_rootedState_edges : (ce512_rootedState.G_heap dir4bTG).edges = [] := by
+  decide
+
+theorem ce512_rootedState_wf : WF dir4bTG ce512_rootedState := by
+  have hin0 : inDeg (ce512_rootedState.G_heap dir4bTG) 0 = 0 := by
+    unfold inDeg; rw [ce512_rootedState_edges]; decide
+  exact {
+    slots_dom := fun o r hr s => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [ce512_rootedState, ite_true, Option.some.injEq] at hr; subst hr
+        by_cases hs : s = 0 ∨ s = 1 <;> simp [dir4bTG, hs]
+      · simp [ce512_rootedState, h0] at hr
+    i1_arc_accounting := fun o r hr _ => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [ce512_rootedState, ite_true, Option.some.injEq] at hr; subst hr
+        change 1 = inDeg _ 0 + 1; omega
+      · simp [ce512_rootedState, h0] at hr
+    i1_immortal := fun o r hr himm => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [ce512_rootedState, ite_true, Option.some.injEq] at hr; subst hr; cases himm
+      · simp [ce512_rootedState, h0] at hr
+    i2_live_pos := fun o r hr => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [ce512_rootedState, ite_true, Option.some.injEq] at hr; subst hr; decide
+      · simp [ce512_rootedState, h0] at hr
+    i3_root_closure := fun o ho => by
+      by_cases h0 : o = 0
+      · subst h0; decide
+      · simp [ce512_rootedState, h0] at ho
+    i3_heap_closure := fun o r s v hr _ hval => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [ce512_rootedState, ite_true, Option.some.injEq] at hr; subst hr
+        by_cases hs : s = 0 ∨ s = 1 <;> simp [hs] at hval
+      · simp [ce512_rootedState, h0] at hr
+    i3_weak_closure := fun _ _ h => by simp [ce512_rootedState] at h
+    i3_weak_unique := fun o r hr => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [ce512_rootedState, ite_true, Option.some.injEq] at hr; subst hr
+        simp only [Bool.false_eq_true, false_iff]; rintro ⟨_, _, h, _, _⟩; cases h
+      · simp [ce512_rootedState, h0] at hr
+    i4_disjoint := fun _ ⟨h, _⟩ => by cases h
+    i4_subset_cyc := fun _ hw => by rcases hw with h | h <;> cases h
+    i4_header_bit := fun o r hr => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [ce512_rootedState, ite_true, Option.some.injEq] at hr; subst hr
+        simp [SafeState.witnesses, ce512_rootedState]
+      · simp [ce512_rootedState, h0] at hr
+    i5_dfvs := fun v hcyc => by
+      have hE : (inducedSubgraph (ce512_rootedState.G_heap dir4bTG)
+          (fun x => ¬ ce512_rootedState.witnesses x)).edges = [] := by decide
+      cases hcyc with
+      | single hadj => obtain ⟨e, he, _, _⟩ := hadj; rw [hE] at he; cases he
+      | step hadj _ => obtain ⟨e, he, _, _⟩ := hadj; rw [hE] at he; cases he
+    i6_prim_leaf_closure := fun e he => by rw [ce512_rootedState_edges] at he; cases he
+    i6_type_graph := fun e he => by rw [ce512_rootedState_edges] at he; cases he
+  }
+
+/-- Infinite scalar-stutter trace retaining rooted `r = 0` with `W = ∅` forever (`FairF2_W` vacuous). -/
+def ce512_rootedTrace : DecoupledGenTrace dir4bTG where
+  state := fun _ => ce512_rootedState
+  wf := fun _ => ce512_rootedState_wf
+  isCycAlloc := fun _ => false
+  isMajor := fun _ => false
+  isMinor := fun _ => false
+  majorLiveBase := fun _ => 1
+  majorBackoff := fun _ => T_min
+  wAllocCtr := fun _ => 0
+  wLiveBase := fun _ => 1
+  major_reclaims_all := fun _ hm => by cases hm
+  liveCyc_step := fun _ _ => by simp
+  major_epoch_step_nonempty := fun _ _ hne => absurd rfl hne
+  major_trigger_AI := fun _ _ hc => by cases hc
+  w_only_step := fun _ _ _ _ hne => absurd rfl hne
+  w_backstop_trigger := fun _ _ _ hc => by cases hc
+  sOld_empty_no_gc := fun _ _ _ _ => rfl
+  persistent_sOld_sticky := fun t0 o hpers halways => by
+    exfalso
+    have hU := hpers t0 (Nat.le_refl _) (halways t0 (Nat.le_refl _))
+    have ho0 : o = 0 := by
+      have hm := halways t0 (Nat.le_refl _)
+      simp only [ce512_rootedState, List.mem_cons, List.not_mem_nil, or_false] at hm
+      exact hm
+    subst ho0
+    exact hU.2 ⟨by decide, 0, by simp [SafeState.rootSupp, ce512_rootedState], Reach.refl 0⟩
+  reentry_only_via_weakUpgrade := fun _ o hU hreach => absurd hreach hU.2
+
+/-- **Theorem 5.12 Last-Clause Regression (`ce512_permanent_root_neither_reclaimed_nor_weak_resurrected`)**:
+    On `ce512_rootedTrace`, the permanently rooted ARC object `r = 0` satisfies `WF`, `ho_arc`,
+    `W = ∅`, and `FairF2_W` (vacuously), yet is NEVER reclaimed and NEVER weakly resurrected —
+    demonstrating sharpness of the added `SafeState.Unreachable TG (tr.state t0) o` premise! -/
+theorem ce512_permanent_root_neither_reclaimed_nor_weak_resurrected :
+    WF dir4bTG ce512_rootedState ∧
+    (∀ t, 0 ∈ (ce512_rootedTrace.state t).liveIds ∧ (ce512_rootedTrace.state t).isArc 0 = true) ∧
+    (∀ t, (ce512_rootedTrace.state t).sNew = [] ∧ (ce512_rootedTrace.state t).sOld = []) ∧
+    FairF2_W ce512_rootedTrace 0 ∧
+    ¬ SafeState.Unreachable dir4bTG (ce512_rootedTrace.state 0) 0 ∧
+    (∀ t2, 0 ∈ (ce512_rootedTrace.state t2).liveIds ∧
+      ¬ WeakResurrected dir4bTG ce512_rootedTrace.state 0 t2 0) := by
+  have hreach0 : SafeState.Reach_heap dir4bTG ce512_rootedState 0 :=
+    ⟨by decide, 0, by simp [SafeState.rootSupp, ce512_rootedState], Reach.refl 0⟩
+  have hnotU0 : ¬ SafeState.Unreachable dir4bTG ce512_rootedState 0 := fun hU => hU.2 hreach0
+  refine ⟨ce512_rootedState_wf,
+    fun _ => ⟨by simp [ce512_rootedTrace, ce512_rootedState], by simp [ce512_rootedTrace, ce512_rootedState, SafeState.isArc]⟩,
+    fun _ => ⟨rfl, rfl⟩,
+    ?_, hnotU0, fun _ => ⟨by simp [ce512_rootedTrace, ce512_rootedState], fun hwr => hnotU0 hwr.1⟩⟩
+  intro t1 _ hall
+  rcases (hall 0).2 with hne | hne <;> exact absurd rfl hne
+
+/-- Unreachable 2-node state `0 -> 0, 0 -> 1, 1 -> 1` where ONLY ancestor `0` has a weak handle
+    (`cb = 0`), while descendant `1` has `hasWeak = false` and zero weak control blocks targeting it. -/
+def ce512_ancestorWeakState : SafeState where
+  liveIds := [0, 1]
+  liveIds_nodup := by decide
+  heap := fun o =>
+    if o = 0 then some ⟨0, 1, false, fun s => if s = 0 then some (Val.ptr 0) else if s = 1 then some (Val.ptr 1) else none, true, true⟩
+    else if o = 1 then some ⟨0, 2, false, fun s => if s = 0 then some (Val.ptr 1) else if s = 1 then some Val.null else none, false, true⟩
+    else none
+  heap_dom := fun o => by
+    by_cases h0 : o = 0
+    · subst h0; simp
+    · by_cases h1 : o = 1
+      · subst h1; simp
+      · simp [h0, h1]
+  roots := fun _ => 0
+  weakIds := [0]
+  weakIds_nodup := by decide
+  weakCB := fun cb => if cb = 0 then some ⟨some 0, 1⟩ else none
+  weakCB_dom := fun cb => by by_cases h : cb = 0 <;> simp [h]
+  sNew := [0, 1]
+  sNew_nodup := by decide
+  sOld := []
+  sOld_nodup := by decide
+  allocCtr := 0
+
+private theorem ce512_ancestorWeakState_edges :
+    (ce512_ancestorWeakState.G_heap dir4bTG).edges = [⟨0, 0, 0⟩, ⟨0, 1, 1⟩, ⟨1, 0, 1⟩] := by
+  decide
+
+theorem ce512_ancestorWeakState_wf : WF dir4bTG ce512_ancestorWeakState := by
+  have hin0 : inDeg (ce512_ancestorWeakState.G_heap dir4bTG) 0 = 1 := by
+    unfold inDeg; rw [ce512_ancestorWeakState_edges]; decide
+  have hin1 : inDeg (ce512_ancestorWeakState.G_heap dir4bTG) 1 = 2 := by
+    unfold inDeg; rw [ce512_ancestorWeakState_edges]; decide
+  exact {
+    slots_dom := fun o r hr s => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [ce512_ancestorWeakState, ite_true, Option.some.injEq] at hr; subst hr
+        by_cases hs0 : s = 0
+        · subst hs0; simp [dir4bTG]
+        · by_cases hs1 : s = 1 <;> simp [dir4bTG, hs0, hs1]
+      · by_cases h1 : o = 1
+        · subst h1; simp only [ce512_ancestorWeakState, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hr; subst hr
+          by_cases hs0 : s = 0
+          · subst hs0; simp [dir4bTG]
+          · by_cases hs1 : s = 1 <;> simp [dir4bTG, hs0, hs1]
+        · simp [ce512_ancestorWeakState, h0, h1] at hr
+    i1_arc_accounting := fun o r hr _ => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [ce512_ancestorWeakState, ite_true, Option.some.injEq] at hr; subst hr
+        change 1 = inDeg _ 0 + 0; omega
+      · by_cases h1 : o = 1
+        · subst h1; simp only [ce512_ancestorWeakState, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hr; subst hr
+          change 2 = inDeg _ 1 + 0; omega
+        · simp [ce512_ancestorWeakState, h0, h1] at hr
+    i1_immortal := fun o r hr himm => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [ce512_ancestorWeakState, ite_true, Option.some.injEq] at hr; subst hr; cases himm
+      · by_cases h1 : o = 1
+        · subst h1; simp only [ce512_ancestorWeakState, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hr; subst hr; cases himm
+        · simp [ce512_ancestorWeakState, h0, h1] at hr
+    i2_live_pos := fun o r hr => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [ce512_ancestorWeakState, ite_true, Option.some.injEq] at hr; subst hr; decide
+      · by_cases h1 : o = 1
+        · subst h1; simp only [ce512_ancestorWeakState, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hr; subst hr; decide
+        · simp [ce512_ancestorWeakState, h0, h1] at hr
+    i3_root_closure := fun _ ho => by simp [ce512_ancestorWeakState] at ho
+    i3_heap_closure := fun o r s v hr _ hval => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [ce512_ancestorWeakState, ite_true, Option.some.injEq] at hr; subst hr
+        by_cases hs0 : s = 0
+        · subst hs0; simp only [ite_true, Option.some.injEq, Val.ptr.injEq] at hval; subst hval; decide
+        · by_cases hs1 : s = 1
+          · subst hs1; simp only [show (1 : SlotId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq, Val.ptr.injEq] at hval; subst hval; decide
+          · simp [hs0, hs1] at hval
+      · by_cases h1 : o = 1
+        · subst h1; simp only [ce512_ancestorWeakState, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hr; subst hr
+          by_cases hs0 : s = 0
+          · subst hs0; simp only [ite_true, Option.some.injEq, Val.ptr.injEq] at hval; subst hval; decide
+          · by_cases hs1 : s = 1 <;> simp [hs0, hs1] at hval
+        · simp [ce512_ancestorWeakState, h0, h1] at hr
+    i3_weak_closure := fun cb wr hcb => by
+      by_cases hc : cb = 0
+      · subst hc; simp only [ce512_ancestorWeakState, ite_true, Option.some.injEq] at hcb; subst hcb
+        refine ⟨by decide, fun o ho => ?_⟩
+        cases ho; decide
+      · simp [ce512_ancestorWeakState, hc] at hcb
+    i3_weak_unique := fun o r hr => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [ce512_ancestorWeakState, ite_true, Option.some.injEq] at hr; subst hr
+        simp only [true_iff]
+        refine ⟨0, ⟨some 0, 1⟩, rfl, rfl, fun c' wr' hc' _ => ?_⟩
+        by_cases h : c' = 0
+        · exact h
+        · simp [ce512_ancestorWeakState, h] at hc'
+      · by_cases h1 : o = 1
+        · subst h1; simp only [ce512_ancestorWeakState, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hr; subst hr
+          simp only [Bool.false_eq_true, false_iff]
+          rintro ⟨cb, wr, hcb, htar, _⟩
+          by_cases hc : cb = 0
+          · subst hc; simp only [ce512_ancestorWeakState, ite_true, Option.some.injEq] at hcb; subst hcb; cases htar
+          · simp [ce512_ancestorWeakState, hc] at hcb
+        · simp [ce512_ancestorWeakState, h0, h1] at hr
+    i4_disjoint := fun _ ⟨_, h⟩ => by cases h
+    i4_subset_cyc := fun o hw => by
+      rcases hw with h | h
+      · simp only [ce512_ancestorWeakState, List.mem_cons, List.not_mem_nil, or_false] at h
+        rcases h with rfl | rfl <;> decide
+      · cases h
+    i4_header_bit := fun o r hr => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [ce512_ancestorWeakState, ite_true, Option.some.injEq] at hr; subst hr
+        simp [SafeState.witnesses, ce512_ancestorWeakState]
+      · by_cases h1 : o = 1
+        · subst h1; simp only [ce512_ancestorWeakState, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hr; subst hr
+          simp [SafeState.witnesses, ce512_ancestorWeakState]
+        · simp [ce512_ancestorWeakState, h0, h1] at hr
+    i5_dfvs := fun v hcyc => by
+      have hE : (inducedSubgraph (ce512_ancestorWeakState.G_heap dir4bTG)
+          (fun x => ¬ ce512_ancestorWeakState.witnesses x)).edges = [] := by decide
+      cases hcyc with
+      | single hadj => obtain ⟨e, he, _, _⟩ := hadj; rw [hE] at he; cases he
+      | step hadj _ => obtain ⟨e, he, _, _⟩ := hadj; rw [hE] at he; cases he
+    i6_prim_leaf_closure := fun e he ru _ hru _ hprim => by
+      rw [ce512_ancestorWeakState_edges] at he
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at he
+      rcases he with rfl | rfl | rfl
+      · simp only [ce512_ancestorWeakState, ite_true, Option.some.injEq] at hru; subst hru; simp [dir4bTG] at hprim
+      · simp only [ce512_ancestorWeakState, ite_true, Option.some.injEq] at hru; subst hru; simp [dir4bTG] at hprim
+      · simp only [ce512_ancestorWeakState, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hru; subst hru; simp [dir4bTG] at hprim
+    i6_type_graph := fun e he ru rv hru hrv _ => by
+      rw [ce512_ancestorWeakState_edges] at he
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at he
+      rcases he with rfl | rfl | rfl
+      · simp only [ce512_ancestorWeakState, ite_true, Option.some.injEq] at hru hrv; subst hru; subst hrv
+        exact ⟨by decide, 0, by decide, ⟨⟨0, (), 0⟩, by decide, rfl, rfl⟩, Or.inr (Or.inl rfl)⟩
+      · simp only [ce512_ancestorWeakState, ite_true, show (1 : ObjId) ≠ 0 by decide, ite_false, Option.some.injEq] at hru hrv; subst hru; subst hrv
+        exact ⟨by decide, 0, by decide, ⟨⟨0, (), 0⟩, by decide, rfl, rfl⟩, Or.inr (Or.inl rfl)⟩
+      · simp only [ce512_ancestorWeakState, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hru hrv; subst hru; subst hrv
+        exact ⟨by decide, 0, by decide, ⟨⟨0, (), 0⟩, by decide, rfl, rfl⟩, Or.inr (Or.inl rfl)⟩
+  }
+
+/-- **Ancestor `WeakUpgrade` Regression (`ce512_ancestor_weakUpgrade_resurrects_descendant`)**:
+    Descendant `1` has NO weak handle (`∀ cb wr, weakCB cb = some wr → wr.target ≠ some 1`), yet
+    upgrading its unreachable ancestor `0 ∈ U_1` resurrects `1` into `Reach_heap` (`WeakUpgradeAncestorStep`). -/
+theorem ce512_ancestor_weakUpgrade_resurrects_descendant :
+    let σ' := execWeakUpgrade ce512_ancestorWeakState 0
+    WF dir4bTG ce512_ancestorWeakState ∧
+    SafeState.Unreachable dir4bTG ce512_ancestorWeakState 1 ∧
+    (∀ cb wr, ce512_ancestorWeakState.weakCB cb = some wr → wr.target ≠ some 1) ∧
+    WeakUpgradeAncestorStep dir4bTG ce512_ancestorWeakState σ' 1 ∧
+    SafeState.Reach_heap dir4bTG σ' 1 := by
+  intro σ'
+  have hU0 : SafeState.Unreachable dir4bTG ce512_ancestorWeakState 0 := by
+    refine ⟨by decide, fun ⟨_, r0, hr0, _⟩ => ?_⟩
+    simp [SafeState.rootSupp, ce512_ancestorWeakState] at hr0
+  have hU1 : SafeState.Unreachable dir4bTG ce512_ancestorWeakState 1 := by
+    refine ⟨by decide, fun ⟨_, r0, hr0, _⟩ => ?_⟩
+    simp [SafeState.rootSupp, ce512_ancestorWeakState] at hr0
+  have hno_wk1 : ∀ cb wr, ce512_ancestorWeakState.weakCB cb = some wr → wr.target ≠ some 1 := by
+    intro cb wr hcb
+    by_cases h : cb = 0
+    · subst h; simp only [ce512_ancestorWeakState, ite_true, Option.some.injEq] at hcb; subst hcb; decide
+    · simp [ce512_ancestorWeakState, h] at hcb
+  have hstep : WeakUpgradeAncestorStep dir4bTG ce512_ancestorWeakState σ' 1 := by
+    refine ⟨hU1, 0, by decide, 0, 1, rfl, hU0, ?_, rfl⟩
+    exact Reach.single ⟨⟨0, 1, 1⟩, by rw [ce512_ancestorWeakState_edges]; decide, rfl, rfl⟩
+  exact ⟨ce512_ancestorWeakState_wf, hU1, hno_wk1, hstep, weakUpgradeAncestorStep_implies_reach hstep⟩
+
+/-! ### 5.8.2 Tightened Theorem 5.10 (Direct `|S_old|` Independence, Trigger Equality, & `N = 2^20` Indirect Minor-Feedback Counterexample) -/
+
+/-- Boolean Major-GC trigger predicate under `T_major_AI`: depends ONLY on `sOld ≠ []`,
+    `allocCtr`, `L_base`, `L`, and `bMaj` — ZERO direct dependence on `|S_old|`. -/
+def aiMajorTriggerPred (sOldNonEmpty : Bool) (allocCtr L_base L bMaj : Nat) : Bool :=
+  sOldNonEmpty && decide (allocCtr ≥ T_major_AI L_base L bMaj)
+
+/-- **Theorem 5.10(1) (Zero Direct `|S_old|` Dependence of `T_major_AI`, Audit A3)**:
+    For fixed `(L_base, L, b_maj)` and `allocCtr`, `T_major_AI` has zero direct dependence on
+    `|S_old|`: any two states with equal `liveCycCount`, equal `allocCtr`, and matching non-emptiness
+    `sOld ≠ []` yield bit-identical Major-trigger decisions regardless of how much `|S_old|` shrinks. -/
+theorem theorem_5_10_T_major_AI_no_direct_sOld_dependence {TG : TypeGraph}
+    (σ₁ σ₂ : SafeState) (L_base bMaj : Nat)
+    (hL : liveCycCount TG σ₁ = liveCycCount TG σ₂)
+    (hctr : σ₁.allocCtr = σ₂.allocCtr)
+    (hne : σ₁.sOld ≠ [] ↔ σ₂.sOld ≠ []) :
+    aiMajorTriggerPred (!σ₁.sOld.isEmpty) σ₁.allocCtr L_base (liveCycCount TG σ₁) bMaj =
+    aiMajorTriggerPred (!σ₂.sOld.isEmpty) σ₂.allocCtr L_base (liveCycCount TG σ₂) bMaj := by
+  unfold aiMajorTriggerPred
+  have hemp : (!σ₁.sOld.isEmpty) = (!σ₂.sOld.isEmpty) := by
+    cases h1 : σ₁.sOld <;> cases h2 : σ₂.sOld <;> simp [h1, h2] at hne ⊢
+  rw [hemp, hL, hctr]
+
+private theorem liveCycCount_eq_of_sound_complete {TG : TypeGraph} {σ σ₁ σ₂ : SafeState}
+    (hs₁ : MultiRoundSoundSpec TG σ σ₁) (hs₂ : MultiRoundSoundSpec TG σ σ₂)
+    (hU₁ : ∀ o, ¬ SafeState.Unreachable TG σ₁ o) (hU₂ : ∀ o, ¬ SafeState.Unreachable TG σ₂ o) :
+    liveCycCount TG σ₁ = liveCycCount TG σ₂ := by
+  have hchar : ∀ (σ' : SafeState), MultiRoundSoundSpec TG σ σ' →
+      (∀ o, ¬ SafeState.Unreachable TG σ' o) →
+      ∀ o, o ∈ σ'.liveIds ↔ o ∈ σ.liveIds ∧ (SafeState.Reach_heap TG σ o ∨ σ.isArc o = false) := by
+    intro σ' hs' hU' o
+    constructor
+    · intro ho'
+      refine ⟨hs'.sub.1 o ho', ?_⟩
+      by_cases harc : σ.isArc o = true
+      · exact Or.inl (Classical.byContradiction fun hnr => hU' o ((hs'.unreach_iff o).mpr ⟨⟨harc, hnr⟩, ho'⟩))
+      · exact Or.inr (Bool.eq_false_iff.mpr harc)
+    · rintro ⟨ho0, hr | himm⟩
+      · exact hs'.reach_sub_live o hr
+      · exact hs'.immortal_survives o ho0 himm
+  have hlive : ∀ o, o ∈ σ₁.liveIds ↔ o ∈ σ₂.liveIds := fun o =>
+    (hchar σ₁ hs₁ hU₁ o).trans (hchar σ₂ hs₂ hU₂ o).symm
+  have hcyc : ∀ o, o ∈ σ₁.liveIds → σ₁.isCycObj TG o = σ₂.isCycObj TG o := by
+    intro o ho1
+    have ho2 : o ∈ σ₂.liveIds := (hlive o).mp ho1
+    have hs1 : (σ₁.heap o).isSome := (σ₁.heap_dom o).mpr ho1
+    have hs2 : (σ₂.heap o).isSome := (σ₂.heap_dom o).mpr ho2
+    cases hr1 : σ₁.heap o with
+    | none => simp [hr1] at hs1
+    | some r1 =>
+      cases hr2 : σ₂.heap o with
+      | none => simp [hr2] at hs2
+      | some r2 =>
+        obtain ⟨r0, hr0, hty1, _, _, _⟩ := hs₁.surv_pres o ho1 r1 hr1
+        obtain ⟨r0', hr0', hty2, _, _, _⟩ := hs₂.surv_pres o ho2 r2 hr2
+        rw [hr0] at hr0'; cases hr0'
+        simp [SafeState.isCycObj, hr1, hr2, hty1, hty2]
+  unfold liveCycCount
+  apply list_filter_length_eq_of_perm_mem
+    (list_nodup_filter σ₁.liveIds_nodup _)
+    (list_nodup_filter σ₂.liveIds_nodup _)
+  intro o
+  simp only [List.mem_filter]
+  constructor
+  · rintro ⟨h1, hc1⟩; exact ⟨(hlive o).mp h1, (hcyc o h1).symm.trans hc1⟩
+  · rintro ⟨h2, hc2⟩
+    have h1 : o ∈ σ₁.liveIds := (hlive o).mpr h2
+    exact ⟨h1, (hcyc o h1).trans hc2⟩
+
+/-- Across ANY two admissible survivor operators `U₁, U₂` (including Base SSCC vs Major-GC DFS-FVS),
+    full-drain, wide CSR, and narrow CSR Major GCs all produce identical surviving `liveCycCount` (`L_base`). -/
+theorem majorGC_same_liveCycCount_across_operators {TG : TypeGraph}
+    (U₁ U₂ : SurvivorOperator TG) (f₁ f₂ : Bool) {σ : SafeState} (hwf : WF TG σ) :
+    liveCycCount TG (majorGC TG U₁ σ).1 = liveCycCount TG (majorGC TG U₂ σ).1 ∧
+    liveCycCount TG (dirtySeedMajorGC TG U₁ σ).1 = liveCycCount TG (dirtySeedMajorGC TG U₂ σ).1 ∧
+    liveCycCount TG (dirtySeedMajorGCNarrow TG U₁ f₁ σ).1 =
+      liveCycCount TG (dirtySeedMajorGCNarrow TG U₂ f₂ σ).1 :=
+  ⟨liveCycCount_eq_of_sound_complete (theorem_2_majorGC_sound U₁ hwf) (theorem_2_majorGC_sound U₂ hwf)
+      (theorem_3A_majorGC_complete U₁ hwf).2.1 (theorem_3A_majorGC_complete U₂ hwf).2.1,
+   liveCycCount_eq_of_sound_complete (theorem_2_dirtySeedMajorGC_sound U₁ hwf) (theorem_2_dirtySeedMajorGC_sound U₂ hwf)
+      (theorem_3C_dirtySeedMajorGC_refinement U₁ hwf).2.1 (theorem_3C_dirtySeedMajorGC_refinement U₂ hwf).2.1,
+   liveCycCount_eq_of_sound_complete (theorem_4B_dirtySeedMajorGCNarrow_sound U₁ f₁ hwf)
+      (theorem_4B_dirtySeedMajorGCNarrow_sound U₂ f₂ hwf)
+      (theorem_4B_narrowDirtySeedMajorGC_refinement U₁ f₁ hwf).2.1
+      (theorem_4B_narrowDirtySeedMajorGC_refinement U₂ f₂ hwf).2.1⟩
+
+/-- Exact deterministic Major-trigger & allocation-counter transition contract for `DecoupledGenTrace`. -/
+structure ExactAIMajorSchedule {TG : TypeGraph} (tr : DecoupledGenTrace TG) : Prop where
+  allocCtr_zero_after_major : ∀ t, tr.isMajor t = true → (tr.state (t + 1)).allocCtr = 0
+  allocCtr_zero_when_sOld_empty : ∀ t, (tr.state t).sOld = [] → (tr.state t).allocCtr = 0
+  allocCtr_step_from_empty : ∀ t, tr.isMajor t = false →
+    (tr.state t).sOld = [] → (tr.state (t + 1)).sOld ≠ [] →
+    (tr.state (t + 1)).allocCtr = 0
+  major_iff : ∀ t, tr.isMajor (t + 1) = true ↔
+    tr.isMajor t = false ∧ tr.isCycAlloc t = true ∧
+    (tr.state t).sOld ≠ [] ∧ (tr.state (t + 1)).sOld ≠ [] ∧
+    (tr.state (t + 1)).allocCtr ≥
+      T_major_AI (tr.majorLiveBase (t + 1)) (liveCycCount TG (tr.state (t + 1))) (tr.majorBackoff (t + 1))
+
+private theorem decCycAllocCount_eq_of_same_allocs {TG : TypeGraph}
+    (tr₁ tr₂ : DecoupledGenTrace TG) (halloc : ∀ t, tr₁.isCycAlloc t = tr₂.isCycAlloc t) :
+    ∀ t1 m, decCycAllocCount tr₁ t1 m = decCycAllocCount tr₂ t1 m := by
+  intro t1 m
+  induction m with
+  | zero => rfl
+  | succ m ih =>
+    unfold decCycAllocCount
+    rw [ih, halloc (t1 + m)]
+
+/-- **Theorem 5.10(2) (Cross-Variant `alloc_idx` Equality Under Exogenous Unified Schedule OR
+    Identical Trigger-Input Trajectory, Audit A3)**:
+    Given two traces `tr₁, tr₂` (e.g., Base SSCC vs Major-GC DFS-FVS) sharing the same cycle-capable
+    allocation stream `∀ t, tr₁.isCycAlloc t = tr₂.isCycAlloc t`:
+    - **(Exogenous Unified Schedule)**: if `∀ t, tr₁.isMajor t = tr₂.isMajor t`, then every Major GC
+      fires at the exact same cumulative allocation index `decCycAllocCount tr₁ 0 t = decCycAllocCount tr₂ 0 t`;
+    - **(Identical Trigger-Input Trajectory)**: under `ExactAIMajorSchedule`, if `(L, L_base, b_maj)`
+      and `sOld ≠ []` agree at every step (with NO equality requirement on `|S_old|`) and initial
+      `(allocCtr 0, isMajor 0)` agree, then `allocCtr`, `isMajor`, and every Major GC's cumulative
+      `alloc_idx` are bit-identical across all `t`! -/
+theorem theorem_5_10_cross_variant_major_index_equality {TG : TypeGraph}
+    (tr₁ tr₂ : DecoupledGenTrace TG) (halloc : ∀ t, tr₁.isCycAlloc t = tr₂.isCycAlloc t) :
+    ((∀ t, tr₁.isMajor t = tr₂.isMajor t) →
+      ∀ t, tr₁.isMajor t = tr₂.isMajor t ∧ decCycAllocCount tr₁ 0 t = decCycAllocCount tr₂ 0 t) ∧
+    (ExactAIMajorSchedule tr₁ → ExactAIMajorSchedule tr₂ →
+      (tr₁.state 0).allocCtr = (tr₂.state 0).allocCtr →
+      tr₁.isMajor 0 = tr₂.isMajor 0 →
+      (∀ t, liveCycCount TG (tr₁.state t) = liveCycCount TG (tr₂.state t) ∧
+            tr₁.majorLiveBase t = tr₂.majorLiveBase t ∧
+            tr₁.majorBackoff t = tr₂.majorBackoff t ∧
+            ((tr₁.state t).sOld ≠ [] ↔ (tr₂.state t).sOld ≠ [])) →
+      ∀ t, (tr₁.state t).allocCtr = (tr₂.state t).allocCtr ∧
+           tr₁.isMajor t = tr₂.isMajor t ∧
+           decCycAllocCount tr₁ 0 t = decCycAllocCount tr₂ 0 t) := by
+  refine ⟨fun hmaj t => ⟨hmaj t, decCycAllocCount_eq_of_same_allocs tr₁ tr₂ halloc 0 t⟩, ?_⟩
+  intro hex₁ hex₂ hctr0 hmaj0 htraj
+  have hind : ∀ t, (tr₁.state t).allocCtr = (tr₂.state t).allocCtr ∧ tr₁.isMajor t = tr₂.isMajor t := by
+    intro t
+    induction t with
+    | zero => exact ⟨hctr0, hmaj0⟩
+    | succ t ih =>
+      have ⟨hctr_t, hmaj_t⟩ := ih
+      have hctr_next : (tr₁.state (t + 1)).allocCtr = (tr₂.state (t + 1)).allocCtr := by
+        cases hm : tr₁.isMajor t with
+        | true =>
+          have hm2 : tr₂.isMajor t = true := hmaj_t.symm.trans hm
+          rw [hex₁.allocCtr_zero_after_major t hm, hex₂.allocCtr_zero_after_major t hm2]
+        | false =>
+          have hm2 : tr₂.isMajor t = false := hmaj_t.symm.trans hm
+          by_cases hne_next : (tr₁.state (t + 1)).sOld = []
+          · have hne_next2 : (tr₂.state (t + 1)).sOld = [] :=
+              Classical.byContradiction fun h => ((htraj (t + 1)).2.2.2.mpr h) hne_next
+            rw [hex₁.allocCtr_zero_when_sOld_empty (t + 1) hne_next,
+                hex₂.allocCtr_zero_when_sOld_empty (t + 1) hne_next2]
+          · have hne_next2 : (tr₂.state (t + 1)).sOld ≠ [] := (htraj (t + 1)).2.2.2.mp hne_next
+            by_cases hne_cur : (tr₁.state t).sOld = []
+            · have hne_cur2 : (tr₂.state t).sOld = [] :=
+                Classical.byContradiction fun h => ((htraj t).2.2.2.mpr h) hne_cur
+              rw [hex₁.allocCtr_step_from_empty t hm hne_cur hne_next,
+                  hex₂.allocCtr_step_from_empty t hm2 hne_cur2 hne_next2]
+            · have hne_cur2 : (tr₂.state t).sOld ≠ [] := (htraj t).2.2.2.mp hne_cur
+              have h1 := (tr₁.major_epoch_step_nonempty t hm hne_cur hne_next).1
+              have h2 := (tr₂.major_epoch_step_nonempty t hm2 hne_cur2 hne_next2).1
+              rw [h1, h2, hctr_t, halloc t]
+      have hmaj_next : tr₁.isMajor (t + 1) = tr₂.isMajor (t + 1) := by
+        apply Bool.eq_iff_iff.mpr
+        rw [hex₁.major_iff t, hex₂.major_iff t, hmaj_t, halloc t, hctr_next,
+          (htraj (t + 1)).1, (htraj (t + 1)).2.1, (htraj (t + 1)).2.2.1]
+        exact and_congr Iff.rfl (and_congr Iff.rfl (and_congr (htraj t).2.2.2
+          (and_congr (htraj (t + 1)).2.2.2 Iff.rfl)))
+      exact ⟨hctr_next, hmaj_next⟩
+  intro t
+  exact ⟨(hind t).1, (hind t).2, decCycAllocCount_eq_of_same_allocs tr₁ tr₂ halloc 0 t⟩
+
+/-! #### Concrete 2-Cycle Pair Mechanism + `N = 2^20` Indirect Minor-Feedback Counterexample (`kit/traces.py:46-60`) -/
+
+/-- Single 2-cycle graph `0 <-> 1` (`slot 0`). -/
+def ce510_pairGraph : MultiGraph ObjId SlotId where
+  verts := [0, 1]
+  edges := [⟨0, 0, 1⟩, ⟨1, 0, 0⟩]
+  verts_nodup := by decide
+  edges_nodup := by decide
+  edges_valid := by decide
+
+/-- SCC decomposition of `ce510_pairGraph`: one non-trivial SCC `{0, 1}`. -/
+def ce510_pairSCC : SCCDecomp ce510_pairGraph where
+  sccId := fun _ => 0
+  isNonTrivial := fun _ => true
+  sccIds := [0]
+  sccIds_nodup := by decide
+  scc_mem_ids := fun _ _ => by decide
+  scc_spec := by
+    intro u hu v hv
+    have h01 : Adj ce510_pairGraph 0 1 := ⟨⟨0, 0, 1⟩, by decide, rfl, rfl⟩
+    have h10 : Adj ce510_pairGraph 1 0 := ⟨⟨1, 0, 0⟩, by decide, rfl, rfl⟩
+    simp only [ce510_pairGraph, List.mem_cons, List.not_mem_nil, or_false] at hu hv
+    rcases hu with rfl | rfl <;> rcases hv with rfl | rfl
+    · exact ⟨fun _ => ⟨Reach.refl 0, Reach.refl 0⟩, fun _ => rfl⟩
+    · exact ⟨fun _ => ⟨Reach.single h01, Reach.single h10⟩, fun _ => rfl⟩
+    · exact ⟨fun _ => ⟨Reach.single h10, Reach.single h01⟩, fun _ => rfl⟩
+    · exact ⟨fun _ => ⟨Reach.refl 1, Reach.refl 1⟩, fun _ => rfl⟩
+  nonTrivial_spec := by
+    intro v hv
+    have h01 : Adj ce510_pairGraph 0 1 := ⟨⟨0, 0, 1⟩, by decide, rfl, rfl⟩
+    have h10 : Adj ce510_pairGraph 1 0 := ⟨⟨1, 0, 0⟩, by decide, rfl, rfl⟩
+    simp only [ce510_pairGraph, List.mem_cons, List.not_mem_nil, or_false] at hv
+    rcases hv with rfl | rfl
+    · exact ⟨fun _ => ReachPlus.step h01 (ReachPlus.single h10), fun _ => rfl⟩
+    · exact ⟨fun _ => ReachPlus.step h10 (ReachPlus.single h01), fun _ => rfl⟩
+
+/-- 3-color DFS forest on `ce510_pairGraph` (start at `0`, tree edge `0 -> 1`, back-edge `1 -> 0`
+    targeting `0`, yielding `F_tgt = {0}`). -/
+def ce510_pairDFS : DFSForest ce510_pairGraph where
+  disc v := if v = 0 then 1 else 2
+  finish v := if v = 0 then 4 else 3
+  isBackEdge e := e = ⟨1, 0, 0⟩
+  decBackEdge e := inferInstanceAs (Decidable (e = ⟨1, 0, 0⟩))
+  valid_interval := by
+    intro v hv
+    simp only [ce510_pairGraph, List.mem_cons, List.not_mem_nil, or_false] at hv
+    rcases hv with rfl | rfl <;> decide
+  finish_inj := by
+    intro u hu v hv heq
+    simp only [ce510_pairGraph, List.mem_cons, List.not_mem_nil, or_false] at hu hv
+    rcases hu with rfl | rfl <;> rcases hv with rfl | rfl <;> simp at heq ⊢
+  backEdge_ancestor := by
+    intro e _ hback
+    subst hback
+    exact Reach.single ⟨⟨0, 0, 1⟩, by decide, rfl, rfl⟩
+  edge_color_trichotomy := by
+    intro e he
+    simp only [ce510_pairGraph, List.mem_cons, List.not_mem_nil, or_false] at he
+    rcases he with rfl | rfl
+    · exact Or.inl ⟨by decide, by decide, by decide⟩
+    · exact Or.inr (Or.inr ⟨by decide, by decide, rfl⟩)
+
+/-- Per-2-cycle post-Major witness count gap: Base retains `2` endpoints while DFS-FVS retains `1`. -/
+theorem ce510_pair_compression_gap :
+    let W_both : ObjId → Prop := fun v => v = 0 ∨ v = 1
+    card ce510_pairGraph (baseSurvivors ce510_pairSCC W_both) = 2 ∧
+    card ce510_pairGraph (dfsFvsSurvivors ce510_pairSCC ce510_pairDFS W_both) = 1 := by
+  intro W_both
+  have hbase : card ce510_pairGraph (baseSurvivors ce510_pairSCC W_both) =
+      card ce510_pairGraph (fun v => v = 0 ∨ v = 1) :=
+    cardIn_congr fun v hv => by
+      simp only [ce510_pairGraph, List.mem_cons, List.not_mem_nil, or_false] at hv
+      rcases hv with rfl | rfl <;> simp [baseSurvivors, ce510_pairSCC, ce510_pairGraph, W_both]
+  have hf_cnt : card ce510_pairGraph (fun v => ce510_pairSCC.sccId v = 0 ∧ ce510_pairDFS.backEdgeTargets v) = 1 := by
+    have hc : card ce510_pairGraph (fun v => ce510_pairSCC.sccId v = 0 ∧ ce510_pairDFS.backEdgeTargets v) =
+        card ce510_pairGraph (fun v => v = 0) :=
+      cardIn_congr fun v _ => by
+        constructor
+        · rintro ⟨_, e, _, rfl, rfl⟩; rfl
+        · rintro rfl; exact ⟨rfl, ⟨1, 0, 0⟩, by decide, rfl, rfl⟩
+    rw [hc]; decide
+  have hw_cnt : card ce510_pairGraph (fun v => ce510_pairSCC.sccId v = 0 ∧ W_both v) = 2 := by
+    have hc : card ce510_pairGraph (fun v => ce510_pairSCC.sccId v = 0 ∧ W_both v) =
+        card ce510_pairGraph (fun v => v = 0 ∨ v = 1) :=
+      cardIn_congr fun v _ => by simp [ce510_pairSCC, W_both]
+    rw [hc]; decide
+  have huse0 : useDfsOnScc ce510_pairSCC ce510_pairDFS W_both 0 = true := by
+    unfold useDfsOnScc; rw [hf_cnt, hw_cnt]; decide
+  have hfvs : card ce510_pairGraph (dfsFvsSurvivors ce510_pairSCC ce510_pairDFS W_both) =
+      card ce510_pairGraph (fun v => v = 0) :=
+    cardIn_congr fun v hv => by
+      unfold dfsFvsSurvivors
+      have hscc : ce510_pairSCC.sccId v = 0 := rfl
+      have hnt : ce510_pairSCC.isNonTrivial 0 = true := rfl
+      rw [hscc, hnt, huse0]
+      simp only [hv, true_and, ite_true]
+      constructor
+      · rintro ⟨e, _, rfl, rfl⟩; rfl
+      · rintro rfl; exact ⟨⟨1, 0, 0⟩, by decide, rfl, rfl⟩
+  rw [hbase, hfvs]
+  exact ⟨by decide, by decide⟩
+
+/-- Post-Major rooted 2-cycle pair under Base (`sOld = [0, 1]`) vs DFS-FVS (`sOld = [0]`). -/
+def ce510_postMajor_pair (fvsCompressed : Bool) : SafeState where
+  liveIds := [0, 1]
+  liveIds_nodup := by decide
+  heap := fun o =>
+    if o = 0 then some ⟨0, 2, false, fun s => if s = 0 then some (Val.ptr 1) else if s = 1 then some Val.null else none, false, true⟩
+    else if o = 1 then some ⟨0, 2, false, fun s => if s = 0 then some (Val.ptr 0) else if s = 1 then some Val.null else none, false, !fvsCompressed⟩
+    else none
+  heap_dom := fun o => by
+    by_cases h0 : o = 0
+    · subst h0; simp
+    · by_cases h1 : o = 1
+      · subst h1; simp
+      · simp [h0, h1]
+  roots := fun o => if o = 0 ∨ o = 1 then 1 else 0
+  weakIds := []
+  weakIds_nodup := by decide
+  weakCB := fun _ => none
+  weakCB_dom := fun _ => by simp
+  sNew := []
+  sNew_nodup := by decide
+  sOld := if fvsCompressed then [0] else [0, 1]
+  sOld_nodup := by cases fvsCompressed <;> decide
+  allocCtr := 0
+
+/-- Same parallel-slot barrier writes (`0.(1) ← 1`, `1.(1) ← 0`) + root drops (`drop 0`, `drop 1`)
+    applied identically to Base vs FVS post-Major pairs: Base accumulates `sNew = []` (`0` per pair)
+    while FVS accumulates `sNew = [1]` (`1` per pair), and `MinorGC` directly reclaims the unrooted
+    FVS pair (`0, 1 ∉ liveIds'`)! -/
+theorem ce510_pair_parallel_write_and_minor_divergence :
+    let stepPair := fun σ =>
+      let σ1 := execStoreCopy dir4bTG σ 0 1 (Val.ptr 1) .barrier
+      let σ2 := execStoreCopy dir4bTG σ1 1 1 (Val.ptr 0) .barrier
+      let σ3 := execDropRoot dir4bTG σ2 0
+      execDropRoot dir4bTG σ3 1
+    let σBase := stepPair (ce510_postMajor_pair false)
+    let σFvs := stepPair (ce510_postMajor_pair true)
+    σBase.sNew = [] ∧
+    σBase.sOld = [0, 1] ∧
+    σBase.liveIds = [0, 1] ∧
+    σFvs.sNew = [1] ∧
+    σFvs.sOld = [0] ∧
+    σFvs.liveIds = [0, 1] ∧
+    (∀ o, σFvs.roots o = 0) ∧
+    (0 ∉ (minorGC dir4bTG (baseSurvivorOp dir4bTG) σFvs).1.liveIds ∧
+     1 ∉ (minorGC dir4bTG (baseSurvivorOp dir4bTG) σFvs).1.liveIds) := by
+  intro stepPair σBase σFvs
+  have hB_sNew : σBase.sNew = [] := by decide
+  have hB_sOld : σBase.sOld = [0, 1] := by decide
+  have hB_live : σBase.liveIds = [0, 1] := by decide
+  have hF_sNew : σFvs.sNew = [1] := by decide
+  have hF_sOld : σFvs.sOld = [0] := by decide
+  have hF_live : σFvs.liveIds = [0, 1] := by decide
+  -- Verify `WF dir4bTG σFvs` by checking `ce510_postMajor_pair true` is `WF` and stepping through!
+  have hF_edges : (σFvs.G_heap dir4bTG).edges = [⟨0, 0, 1⟩, ⟨0, 1, 1⟩, ⟨1, 0, 0⟩, ⟨1, 1, 0⟩] := by decide
+  have hF_roots : ∀ o, σFvs.roots o = 0 := by
+    intro o
+    have hcr_roots : ∀ f s q p pp fr, (cascadeReleaseFuel dir4bTG f s q p pp fr).1.roots = s.roots := by
+      intro f; induction f with
+      | zero => intros; rfl
+      | succ f ih =>
+        intro s q p pp fr; cases q with
+        | nil => rfl
+        | cons z rest =>
+          dsimp only [cascadeReleaseFuel]; rw [ih]; unfold cascadeStep
+          cases s.heap z with
+          | none => rfl
+          | some rz => by_cases h : rz.rc > 1 <;> simp [h, SafeState.setRc, SafeState.updateObj, SafeState.deleteObj]
+    have hdrop : ∀ s z, (execDropRoot dir4bTG s z).roots = (s.decRoot z).roots := by
+      intro s z; unfold execDropRoot
+      by_cases ha : (s.decRoot z).isArc z = true
+      · simp only [ha, ite_true]; exact hcr_roots _ _ _ _ _ _
+      · simp only [ha, Bool.false_eq_true, ite_false]
+    have hcopy : ∀ s u sl y, (execStoreCopy dir4bTG s u sl y .barrier).roots = s.roots := by
+      intro s u sl y
+      have h5 : ∀ (s' : SafeState) u' y', (micro5_witnessBarrier dir4bTG s' u' y' .barrier).roots = s'.roots := by
+        intro s' u' y'; unfold micro5_witnessBarrier; cases y' with
+        | null => rfl | scalar => rfl
+        | ptr _ =>
+          dsimp only
+          by_cases hc : s'.isCycObj dir4bTG u' = true
+          · simp only [hc, ite_true]; unfold SafeState.recordWitness; split <;> rfl
+          · simp only [hc, Bool.false_eq_true, ite_false]
+      have h4 : ∀ (s' : SafeState) zo, (micro4_releaseOld dir4bTG s' zo).roots = s'.roots := by
+        intro s' zo; unfold micro4_releaseOld; cases zo with
+        | none => rfl
+        | some v =>
+          cases v with
+          | null => rfl | scalar => rfl
+          | ptr z =>
+            dsimp only
+            by_cases ha : s'.isArc z = true
+            · simp only [ha, ite_true]; exact hcr_roots _ _ _ _ _ _
+            · simp only [ha, Bool.false_eq_true, ite_false]
+      have h3 : ∀ (s' : SafeState) u' sl' y', (micro3_overwrite s' u' sl' y').roots = s'.roots := fun _ _ _ _ => rfl
+      have h1 : ∀ (s' : SafeState) y', (micro1_copy s' y').roots = s'.roots := by
+        intro s' y'; unfold micro1_copy; cases y' with
+        | null => rfl | scalar => rfl
+        | ptr v =>
+          dsimp only
+          cases s'.heap v with
+          | none => rfl
+          | some rv => dsimp only; cases rv.immortal <;> rfl
+      unfold execStoreCopy; dsimp only; rw [h5, h4, h3, h1]
+    dsimp only [σFvs, stepPair]
+    rw [hdrop, SafeState.decRoot, hdrop, SafeState.decRoot, hcopy, hcopy]
+    by_cases h1 : o = 1
+    · subst h1; simp [ce510_postMajor_pair]
+    · by_cases h0 : o = 0
+      · subst h0; simp [ce510_postMajor_pair]
+      · simp [ce510_postMajor_pair, h0, h1]
+  have hpm_edges : ((ce510_postMajor_pair true).G_heap dir4bTG).edges = [⟨0, 0, 1⟩, ⟨1, 0, 0⟩] := by decide
+  have hpm_wf : WF dir4bTG (ce510_postMajor_pair true) := by
+    have hin0 : inDeg ((ce510_postMajor_pair true).G_heap dir4bTG) 0 = 1 := by unfold inDeg; rw [hpm_edges]; decide
+    have hin1 : inDeg ((ce510_postMajor_pair true).G_heap dir4bTG) 1 = 1 := by unfold inDeg; rw [hpm_edges]; decide
+    exact {
+      slots_dom := fun o r hr s => by
+        by_cases h0 : o = 0
+        · subst h0; simp only [ce510_postMajor_pair, ite_true, Option.some.injEq] at hr; subst hr
+          by_cases hs0 : s = 0
+          · subst hs0; simp [dir4bTG]
+          · by_cases hs1 : s = 1 <;> simp [dir4bTG, hs0, hs1]
+        · by_cases h1 : o = 1
+          · subst h1; simp only [ce510_postMajor_pair, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hr; subst hr
+            by_cases hs0 : s = 0
+            · subst hs0; simp [dir4bTG]
+            · by_cases hs1 : s = 1 <;> simp [dir4bTG, hs0, hs1]
+          · simp [ce510_postMajor_pair, h0, h1] at hr
+      i1_arc_accounting := fun o r hr _ => by
+        by_cases h0 : o = 0
+        · subst h0; simp only [ce510_postMajor_pair, ite_true, Option.some.injEq] at hr; subst hr; change 2 = inDeg _ 0 + 1; omega
+        · by_cases h1 : o = 1
+          · subst h1; simp only [ce510_postMajor_pair, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hr; subst hr; change 2 = inDeg _ 1 + 1; omega
+          · simp [ce510_postMajor_pair, h0, h1] at hr
+      i1_immortal := fun o r hr himm => by
+        by_cases h0 : o = 0
+        · subst h0; simp only [ce510_postMajor_pair, ite_true, Option.some.injEq] at hr; subst hr; cases himm
+        · by_cases h1 : o = 1
+          · subst h1; simp only [ce510_postMajor_pair, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hr; subst hr; cases himm
+          · simp [ce510_postMajor_pair, h0, h1] at hr
+      i2_live_pos := fun o r hr => by
+        by_cases h0 : o = 0
+        · subst h0; simp only [ce510_postMajor_pair, ite_true, Option.some.injEq] at hr; subst hr; decide
+        · by_cases h1 : o = 1
+          · subst h1; simp only [ce510_postMajor_pair, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hr; subst hr; decide
+          · simp [ce510_postMajor_pair, h0, h1] at hr
+      i3_root_closure := fun o ho => by
+        by_cases h01 : o = 0 ∨ o = 1
+        · rcases h01 with rfl | rfl <;> decide
+        · simp [ce510_postMajor_pair, h01] at ho
+      i3_heap_closure := fun o r s v hr _ hval => by
+        by_cases h0 : o = 0
+        · subst h0; simp only [ce510_postMajor_pair, ite_true, Option.some.injEq] at hr; subst hr
+          by_cases hs0 : s = 0
+          · subst hs0; simp only [ite_true, Option.some.injEq, Val.ptr.injEq] at hval; subst hval; decide
+          · by_cases hs1 : s = 1 <;> simp [hs0, hs1] at hval
+        · by_cases h1 : o = 1
+          · subst h1; simp only [ce510_postMajor_pair, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hr; subst hr
+            by_cases hs0 : s = 0
+            · subst hs0; simp only [ite_true, Option.some.injEq, Val.ptr.injEq] at hval; subst hval; decide
+            · by_cases hs1 : s = 1 <;> simp [hs0, hs1] at hval
+          · simp [ce510_postMajor_pair, h0, h1] at hr
+      i3_weak_closure := fun _ _ h => by simp [ce510_postMajor_pair] at h
+      i3_weak_unique := fun o r hr => by
+        by_cases h0 : o = 0
+        · subst h0; simp only [ce510_postMajor_pair, ite_true, Option.some.injEq] at hr; subst hr; simp only [Bool.false_eq_true, false_iff]; rintro ⟨_, _, h, _, _⟩; cases h
+        · by_cases h1 : o = 1
+          · subst h1; simp only [ce510_postMajor_pair, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hr; subst hr; simp only [Bool.false_eq_true, false_iff]; rintro ⟨_, _, h, _, _⟩; cases h
+          · simp [ce510_postMajor_pair, h0, h1] at hr
+      i4_disjoint := fun _ ⟨h, _⟩ => by cases h
+      i4_subset_cyc := fun o hw => by
+        rcases hw with h | h
+        · cases h
+        · simp only [ce510_postMajor_pair, ite_true, List.mem_cons, List.not_mem_nil, or_false] at h; subst h; decide
+      i4_header_bit := fun o r hr => by
+        by_cases h0 : o = 0
+        · subst h0; simp only [ce510_postMajor_pair, ite_true, Option.some.injEq] at hr; subst hr; simp [SafeState.witnesses, ce510_postMajor_pair]
+        · by_cases h1 : o = 1
+          · subst h1; simp only [ce510_postMajor_pair, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hr; subst hr; simp [SafeState.witnesses, ce510_postMajor_pair]
+          · simp [ce510_postMajor_pair, h0, h1] at hr
+      i5_dfvs := fun v hcyc => by
+        have hE : (inducedSubgraph ((ce510_postMajor_pair true).G_heap dir4bTG)
+            (fun x => ¬ (ce510_postMajor_pair true).witnesses x)).edges = [] := by decide
+        cases hcyc with
+        | single hadj => obtain ⟨e, he, _, _⟩ := hadj; rw [hE] at he; cases he
+        | step hadj _ => obtain ⟨e, he, _, _⟩ := hadj; rw [hE] at he; cases he
+      i6_prim_leaf_closure := fun e he ru _ hru _ hprim => by
+        rw [hpm_edges] at he; simp only [List.mem_cons, List.not_mem_nil, or_false] at he
+        rcases he with rfl | rfl
+        · simp only [ce510_postMajor_pair, ite_true, Option.some.injEq] at hru; subst hru; simp [dir4bTG] at hprim
+        · simp only [ce510_postMajor_pair, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hru; subst hru; simp [dir4bTG] at hprim
+      i6_type_graph := fun e he ru rv hru hrv _ => by
+        rw [hpm_edges] at he; simp only [List.mem_cons, List.not_mem_nil, or_false] at he
+        rcases he with rfl | rfl
+        · simp only [ce510_postMajor_pair, ite_true, show (1 : ObjId) ≠ 0 by decide, ite_false, Option.some.injEq] at hru hrv; subst hru; subst hrv
+          exact ⟨by decide, 0, by decide, ⟨⟨0, (), 0⟩, by decide, rfl, rfl⟩, Or.inr (Or.inl rfl)⟩
+        · simp only [ce510_postMajor_pair, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hru hrv; subst hru; subst hrv
+          exact ⟨by decide, 0, by decide, ⟨⟨0, (), 0⟩, by decide, rfl, rfl⟩, Or.inr (Or.inl rfl)⟩
+    }
+  have ⟨r0_0, hr0_0⟩ : ∃ r, (ce510_postMajor_pair true).heap 0 = some r := by
+    cases h : (ce510_postMajor_pair true).heap 0 with
+    | none => simp [ce510_postMajor_pair] at h
+    | some r => exact ⟨r, rfl⟩
+  have hr0_ty : r0_0.ty = 0 := by
+    have h : ((ce510_postMajor_pair true).heap 0).map ObjRecord.ty = some 0 := by decide
+    rw [hr0_0] at h; simpa using h
+  let σ_s1 := execStoreCopy dir4bTG (ce510_postMajor_pair true) 0 1 (Val.ptr 1) .barrier
+  have hwf1 : WF dir4bTG σ_s1 :=
+    (storeCopy_barrier_preserves_wf hpm_wf (u := 0) (ru := r0_0) (s := 1) (y := Val.ptr 1)
+      hr0_0 (by rw [hr0_ty]; decide) (fun v hv => by cases hv; decide)
+      (fun ru v rv hru hv hrv => by
+        cases hv
+        simp only [ce510_postMajor_pair, ite_true, show (1 : ObjId) ≠ 0 by decide, ite_false, Option.some.injEq] at hru hrv
+        subst hru; subst hrv
+        exact ⟨fun hp => by simp [dir4bTG] at hp, fun _ => ⟨by decide, 0, by decide, ⟨⟨0, (), 0⟩, by decide, rfl, rfl⟩, Or.inr (Or.inl rfl)⟩⟩)
+      (receiverExternalRootAnchor_of_direct_root (by decide) (by decide))
+      (fun _ _ => by decide)).1
+  have ⟨r1_1, hr1_1⟩ : ∃ r, σ_s1.heap 1 = some r := by
+    have hne := (σ_s1.heap_dom 1).mpr (by decide)
+    cases h : σ_s1.heap 1 with
+    | none => simp [h] at hne
+    | some r => exact ⟨r, rfl⟩
+  have hr1_ty : r1_1.ty = 0 := by
+    have h : (σ_s1.heap 1).map ObjRecord.ty = some 0 := by decide
+    rw [hr1_1] at h; simpa using h
+  have hwf2 : WF dir4bTG (execStoreCopy dir4bTG σ_s1 1 1 (Val.ptr 0) .barrier) :=
+    (storeCopy_barrier_preserves_wf hwf1 (u := 1) (ru := r1_1) (s := 1) (y := Val.ptr 0)
+      hr1_1 (by rw [hr1_ty]; decide) (fun v hv => by cases hv; decide)
+      (fun ru v rv hru hv hrv => by
+        cases hv
+        have hty1 : ru.ty = 0 := by
+          have h : (σ_s1.heap 1).map ObjRecord.ty = some 0 := by decide
+          rw [hru] at h; simpa using h
+        have hty0 : rv.ty = 0 := by
+          have h : (σ_s1.heap 0).map ObjRecord.ty = some 0 := by decide
+          rw [hrv] at h; simpa using h
+        rw [hty1, hty0]
+        exact ⟨fun hp => by simp [dir4bTG] at hp, fun _ => ⟨by decide, 0, by decide, ⟨⟨0, (), 0⟩, by decide, rfl, rfl⟩, Or.inr (Or.inl rfl)⟩⟩)
+      (receiverExternalRootAnchor_of_direct_root (by decide) (by decide))
+      (fun _ _ => by decide)).1
+  have hwf3_s : StructuralWF dir4bTG (execDropRoot dir4bTG (execStoreCopy dir4bTG σ_s1 1 1 (Val.ptr 0) .barrier) 0) :=
+    theorem_1_arc_preservation hwf2.toStructural (MutatorStep.dropRoot (by decide))
+  have hF_s : StructuralWF dir4bTG σFvs :=
+    theorem_1_arc_preservation hwf3_s (MutatorStep.dropRoot (by decide))
+  have hF_dfvs : IsDFVS (σFvs.G_heap dir4bTG) σFvs.witnesses := by
+    intro v hcyc
+    have hE : (inducedSubgraph (σFvs.G_heap dir4bTG) (fun x => ¬ σFvs.witnesses x)).edges = [] := by decide
+    cases hcyc with
+    | single hadj => obtain ⟨e, he, _, _⟩ := hadj; rw [hE] at he; cases he
+    | step hadj _ => obtain ⟨e, he, _, _⟩ := hadj; rw [hE] at he; cases he
+  have hF_wf : WF dir4bTG σFvs := hF_s.toWF hF_dfvs
+  have hF_U0 : SafeState.Unreachable dir4bTG σFvs 0 :=
+    ⟨by decide, fun ⟨_, r0, hr0, _⟩ => by unfold SafeState.rootSupp at hr0; have := hF_roots r0; omega⟩
+  have hF_U1 : SafeState.Unreachable dir4bTG σFvs 1 :=
+    ⟨by decide, fun ⟨_, r0, hr0, _⟩ => by unfold SafeState.rootSupp at hr0; have := hF_roots r0; omega⟩
+  letI : DecidablePred (SafeState.Unreachable dir4bTG σFvs) := decPred _
+  have h01_GU : Adj (inducedSubgraph (σFvs.G_heap dir4bTG) (SafeState.Unreachable dir4bTG σFvs)) 0 1 :=
+    ⟨⟨0, 0, 1⟩, mem_inducedSubgraph_edges.mpr ⟨by rw [hF_edges]; decide, hF_U0, hF_U1⟩, rfl, rfl⟩
+  have h10_GU : Adj (inducedSubgraph (σFvs.G_heap dir4bTG) (SafeState.Unreachable dir4bTG σFvs)) 1 0 :=
+    ⟨⟨1, 0, 0⟩, mem_inducedSubgraph_edges.mpr ⟨by rw [hF_edges]; decide, hF_U1, hF_U0⟩, rfl, rfl⟩
+  have hsame01 : SameSCC (inducedSubgraph (σFvs.G_heap dir4bTG) (SafeState.Unreachable dir4bTG σFvs)) 0 1 :=
+    ⟨Reach.single h01_GU, Reach.single h10_GU⟩
+  have hsrc0 : InSourceSCC (σFvs.G_heap dir4bTG) (SafeState.Unreachable dir4bTG σFvs) 0 := by
+    refine ⟨mem_inducedSubgraph_verts.mpr ⟨by change 0 ∈ σFvs.liveIds; rw [hF_live]; decide, hF_U0⟩, fun x hx => ?_⟩
+    have hx01 : x = 0 ∨ x = 1 := by
+      cases hx with
+      | refl => exact Or.inl rfl
+      | step hadj _ =>
+        have hmem : x ∈ σFvs.liveIds := (mem_inducedSubgraph_verts.mp hadj.src_mem).1
+        rw [hF_live] at hmem; simp only [List.mem_cons, List.not_mem_nil, or_false] at hmem; exact hmem
+    rcases hx01 with rfl | rfl
+    · exact Reach.refl 0
+    · exact Reach.single h01_GU
+  have hrecl := (minorGC_reclaims_sNew_seeded_sourceSCC (baseSurvivorOp dir4bTG) hF_wf hsrc0
+    ⟨1, hsame01, by rw [hF_sNew]; decide⟩).1
+  exact ⟨hB_sNew, hB_sOld, hB_live, hF_sNew, hF_sOld, hF_live, hF_roots,
+    hrecl 0 ⟨Reach.refl 0, Reach.refl 0⟩, hrecl 1 hsame01⟩
+
+/-- **Theorem 5.10 Counterexample (`ce510_indirect_minor_feedback_divergence`, `kit/traces.py:46-60`)**:
+    With `N = B_max = 2^20 = 1,048,576` disconnected rooted 2-cycles (`L_base = 2N = 2,097,152`):
+    1. For EVERY `b_min : Nat`, `T_minor_AI (2 * N) b_min = N`; parallel unproved writes + root drops
+       on the first `N - 1` pairs yield `sNew_base = 0 < N ≤ N = sNew_fvs`, so ONLY FVS triggers
+       Minor GC, reclaiming `N - 1` unrooted pairs and dropping `L` from `2N` to `2` (keeping the
+       last rooted pair so `S_old ≠ []`);
+    2. Over subsequent rooted non-writing cycle-capable allocations `k` (for EVERY `b_maj : Nat`):
+       - FVS (`L(k) = 2 + k`) first crosses `T_major_AI` at **EXACTLY `k = 2N = 2,097,152`**;
+       - Base (`L(k) = 2N + k`) first crosses `T_major_AI` at **EXACTLY `k = 4N - 2 = 4,194,302`**! -/
+theorem ce510_indirect_minor_feedback_divergence (b_min b_maj : Nat) :
+    let N := B_max
+    let L_base := 2 * N
+    let sNew_base := 0
+    let sNew_fvs := N
+    let L_after_base := 2 * N
+    let L_after_fvs := 2
+    T_minor_AI (2 * N) b_min = N ∧
+    sNew_base < T_minor_AI (2 * N) b_min ∧
+    T_minor_AI (2 * N) b_min ≤ sNew_fvs ∧
+    (∀ k < 2 * N, k < T_major_AI L_base (L_after_fvs + k) b_maj) ∧
+    (2 * N ≥ T_major_AI L_base (L_after_fvs + 2 * N) b_maj) ∧
+    2 * N = 2097152 ∧
+    (∀ k < 4 * N - 2, k < T_major_AI L_base (L_after_base + k) b_maj) ∧
+    (4 * N - 2 ≥ T_major_AI L_base (L_after_base + (4 * N - 2)) b_maj) ∧
+    4 * N - 2 = 4194302 := by
+  unfold T_minor_AI T_major_AI T_min B_max
+  refine ⟨by omega, by omega, by omega,
+    fun k hk => by omega, by omega, by omega,
+    fun k hk => by omega, by omega, by omega⟩
+
+/-! ### 5.8.3 Explicit Theorem 5.13 DFS-FVS Full Uniform Instantiation (Incl. Refined 5.7 & 5.12) -/
+
+/-- Major-GC collection mode for DFS-FVS instantiation. -/
+inductive DfsFvsMajorMode where
+  | fullDrain
+  | dirtySeedWide
+  | dirtySeedNarrow (filterCycOut : Bool)
+
+/-- Execute Major GC with `dfsFvsSurvivorOp TG oracle` in the chosen mode. -/
+noncomputable def runDfsFvsMajor (TG : TypeGraph) (oracle : DfsFvsOracle)
+    (mode : DfsFvsMajorMode) (σ : SafeState) : SafeState × Nat :=
+  match mode with
+  | .fullDrain => majorGC TG (dfsFvsSurvivorOp TG oracle) σ
+  | .dirtySeedWide => dirtySeedMajorGC TG (dfsFvsSurvivorOp TG oracle) σ
+  | .dirtySeedNarrow f => dirtySeedMajorGCNarrow TG (dfsFvsSurvivorOp TG oracle) f σ
+
+/-- Soundness, completeness, height bound, and zero-extra-rescan for `runDfsFvsMajor` across all modes. -/
+theorem runDfsFvsMajor_complete_and_sound {TG : TypeGraph} (oracle : DfsFvsOracle)
+    (mode : DfsFvsMajorMode) {σ : SafeState} (hwf : WF TG σ) :
+    let res := runDfsFvsMajor TG oracle mode σ
+    let U := dfsFvsSurvivorOp TG oracle
+    WF TG res.1 ∧
+    (∀ o, ¬ SafeState.Unreachable TG res.1 o) ∧
+    (∀ o, o ∈ res.1.liveIds ↔ o ∈ (majorGC TG U σ).1.liveIds) ∧
+    (∀ h, (letI : DecidablePred (SafeState.Unreachable TG σ) := decPred _
+           CondHeightBounded (σ.G_heap TG) (SafeState.Unreachable TG σ) h) →
+      res.2 ≤ h + 1) ∧
+    verifyFullRescanGammaCount TG res.1 = 0 := by
+  let U := dfsFvsSurvivorOp TG oracle
+  cases mode with
+  | fullDrain =>
+    have h3a := theorem_3A_majorGC_complete U hwf
+    refine ⟨h3a.1, h3a.2.1, fun _ => Iff.rfl,
+      fun h hb => theorem_3A_majorGC_height_bound U h hwf hb (Nat.le_refl _), ?_⟩
+    unfold verifyFullRescanGammaCount
+    dsimp only [runDfsFvsMajor]
+    let σ' := (majorGC TG U σ).1
+    let M := markGrayM TG σ' σ'.witnesses
+    letI dM : DecidablePred M := decPred M
+    letI dG : DecidablePred (whiteGamma TG σ' M) := decPred _
+    exact cardIn_eq_zero_iff.mpr fun w _ hgw =>
+      h3a.2.1 w ⟨h3a.1.isCycObj_isArc (markGrayM_subset_cyc hgw.1),
+        fun hr => reach_disjoint_gamma h3a.1 hr hgw⟩
+  | dirtySeedWide =>
+    have h3c := theorem_3C_dirtySeedMajorGC_refinement U hwf
+    exact ⟨h3c.1, h3c.2.1, h3c.2.2.1, h3c.2.2.2.2.2.2.2.2, theorem_3C_verify_full_rescan_zero U hwf⟩
+  | dirtySeedNarrow f =>
+    have h4b := theorem_4B_narrowDirtySeedMajorGC_refinement U f hwf
+    exact ⟨h4b.1, h4b.2.1, h4b.2.2.1, h4b.2.2.2.2.2.2.2.2.2, theorem_4B_verify_full_rescan_zero U f hwf⟩
+
+/-- Concrete decoupled generational trace whose Major GC transitions explicitly execute
+    `runDfsFvsMajor TG oracle mode` (so `major_reclaims_all` is PROVED from Theorem 5.13 / 3A / 3C / 4B,
+    not assumed!). -/
+structure DfsFvsDecoupledTrace (TG : TypeGraph) (oracle : DfsFvsOracle) (mode : DfsFvsMajorMode) where
+  state : Nat → SafeState
+  wf : ∀ t, WF TG (state t)
+  isCycAlloc : Nat → Bool
+  isMajor : Nat → Bool
+  isMinor : Nat → Bool
+  majorLiveBase : Nat → Nat
+  majorBackoff : Nat → Nat
+  wAllocCtr : Nat → Nat
+  wLiveBase : Nat → Nat
+  /-- Every Major GC step explicitly executes `runDfsFvsMajor TG oracle mode`. -/
+  major_step_dfsFvs : ∀ t, isMajor t = true →
+    state (t + 1) = (runDfsFvsMajor TG oracle mode (state t)).1
+  liveCyc_step : ∀ t, isMajor t = false →
+    liveCycCount TG (state (t + 1)) ≤ liveCycCount TG (state t) + if isCycAlloc t then 1 else 0
+  major_epoch_step_nonempty : ∀ t, isMajor t = false →
+    (state t).sOld ≠ [] → (state (t + 1)).sOld ≠ [] →
+    (state (t + 1)).allocCtr = (state t).allocCtr + (if isCycAlloc t then 1 else 0) ∧
+    majorLiveBase (t + 1) = majorLiveBase t ∧
+    majorBackoff (t + 1) = majorBackoff t
+  major_trigger_AI : ∀ t, isMajor t = false → isCycAlloc t = true →
+    (state t).sOld ≠ [] → (state (t + 1)).sOld ≠ [] →
+    (state (t + 1)).allocCtr ≥
+      T_major_AI (majorLiveBase (t + 1)) (liveCycCount TG (state (t + 1))) (majorBackoff (t + 1)) →
+    isMajor (t + 1) = true
+  w_only_step : ∀ t, isMajor t = false → isMinor t = false →
+    (state t).sOld = [] → (state t).sNew ≠ [] →
+    (state (t + 1)).sOld = [] → (state (t + 1)).sNew ≠ [] →
+    wAllocCtr (t + 1) = wAllocCtr t + (if isCycAlloc t then 1 else 0) ∧
+    wLiveBase (t + 1) = wLiveBase t
+  w_backstop_trigger : ∀ t, isMajor t = false → isMinor t = false → isCycAlloc t = true →
+    (state t).sOld = [] → (state t).sNew ≠ [] →
+    (state (t + 1)).sOld = [] → (state (t + 1)).sNew ≠ [] →
+    wAllocCtr (t + 1) ≥ T_backstop (wLiveBase (t + 1)) →
+    isMinor (t + 1) = true ∨ isMajor (t + 1) = true
+  sOld_empty_no_gc : ∀ t, isMajor t = false → isMinor t = false →
+    (state t).sOld = [] → (state (t + 1)).sOld = []
+  persistent_sOld_sticky : ∀ t0 o,
+    (∀ t ≥ t0, o ∈ (state t).liveIds → SafeState.Unreachable TG (state t) o) →
+    (∀ t ≥ t0, o ∈ (state t).liveIds) →
+    ∃ t_star ≥ t0,
+      (∀ t ≥ t_star, (state t).sNew ≠ [] ∨ (state t).sOld ≠ []) ∧
+      (∀ t ≥ t_star, isMinor t = true →
+        ∀ t' ≥ t + 1, (∀ j, t + 1 ≤ j → j < t' → isMajor j = false) → (state t').sOld ≠ [])
+  reentry_only_via_weakUpgrade : ∀ t o,
+    SafeState.Unreachable TG (state t) o →
+    SafeState.Reach_heap TG (state (t + 1)) o →
+    WeakUpgradeAncestorStep TG (state t) (state (t + 1)) o
+
+/-- Lift any `DfsFvsDecoupledTrace` to `DecoupledGenTrace`, proving `major_reclaims_all` directly
+    from `runDfsFvsMajor_complete_and_sound`. -/
+def DfsFvsDecoupledTrace.toDecoupledGenTrace {TG : TypeGraph} {oracle : DfsFvsOracle}
+    {mode : DfsFvsMajorMode} (tr : DfsFvsDecoupledTrace TG oracle mode) : DecoupledGenTrace TG where
+  state := tr.state
+  wf := tr.wf
+  isCycAlloc := tr.isCycAlloc
+  isMajor := tr.isMajor
+  isMinor := tr.isMinor
+  majorLiveBase := tr.majorLiveBase
+  majorBackoff := tr.majorBackoff
+  wAllocCtr := tr.wAllocCtr
+  wLiveBase := tr.wLiveBase
+  major_reclaims_all := fun t hm o => by
+    rw [tr.major_step_dfsFvs t hm]
+    exact (runDfsFvsMajor_complete_and_sound oracle mode (tr.wf t)).2.1 o
+  liveCyc_step := tr.liveCyc_step
+  major_epoch_step_nonempty := tr.major_epoch_step_nonempty
+  major_trigger_AI := tr.major_trigger_AI
+  w_only_step := tr.w_only_step
+  w_backstop_trigger := tr.w_backstop_trigger
+  sOld_empty_no_gc := tr.sOld_empty_no_gc
+  persistent_sOld_sticky := tr.persistent_sOld_sticky
+  reentry_only_via_weakUpgrade := tr.reentry_only_via_weakUpgrade
+
+/-- **Theorem 5.13 Instantiation of Theorem 5.12 (`theorem_5_13_dfs_fvs_instantiates_5_12`)**:
+    For ANY `DfsFvsDecoupledTrace TG oracle mode` (full-drain, wide CSR, or narrow CSR `P_r^{casc}`/`P_r^{casc+}`),
+    under `FairF2_W` alone, BOTH clauses of Theorem 5.12 hold:
+    1. `theorem_3B_AI_automatic_liveness` for persistently strongly unreachable `o`;
+    2. Tightened `theorem_3B_AI_reclaimed_or_weak_resurrected` for any initially unreachable
+       `o ∈ U(tr.state t0)` (`Reclaimed ∨ WeakResurrected`). -/
+theorem theorem_5_13_dfs_fvs_instantiates_5_12 {TG : TypeGraph} {oracle : DfsFvsOracle}
+    {mode : DfsFvsMajorMode} (tr : DfsFvsDecoupledTrace TG oracle mode)
+    {t0 : Nat} {o : ObjId} (hF2W : FairF2_W tr.toDecoupledGenTrace t0) :
+    ((∀ t ≥ t0, o ∈ (tr.state t).liveIds → SafeState.Unreachable TG (tr.state t) o) →
+      ∃ t2 ≥ t0, o ∉ (tr.state t2).liveIds) ∧
+    (SafeState.Unreachable TG (tr.state t0) o →
+      (∀ t ≥ t0, o ∈ (tr.state t).liveIds → (tr.state t).isArc o = true) →
+      ∃ t2 ≥ t0, o ∉ (tr.state t2).liveIds ∨ WeakResurrected TG tr.state t0 t2 o) :=
+  ⟨fun hpers => theorem_3B_AI_automatic_liveness tr.toDecoupledGenTrace hpers hF2W,
+   fun hU0 ho_arc => theorem_3B_AI_reclaimed_or_weak_resurrected tr.toDecoupledGenTrace hU0 ho_arc hF2W⟩
+
+/-- **Theorem 5.13 Complete Explicit DFS-FVS Uniform Instantiation (`theorem_5_13_dfs_fvs_full_instantiation`)**
+    (Audit A3 / p. 5): Machine-proves Major-GC DFS-FVS (`dfsFvsSurvivorOp TG oracle`) instantiation of
+    ALL inherited Section 5 theorems:
+    - **5.2 (Soundness)**: `MultiRoundSoundSpec` across full-drain, wide CSR, and narrow CSR, plus `minorGC`;
+    - **5.4 (Completeness — 3A)**: `WF`, `U = ∅`, exact `V_arc = Reach ∩ V_arc`;
+    - **5.5 (Dirty-Seed Refinement — 3C)**: `WF`, `U = ∅`, surviving-heap equivalence, `verifyFullRescanGammaCount = 0`;
+    - **5.6 (Termination — 5)**: `≤ |V| + 1` and tight `≤ h + 1` height bound across all modes;
+    - **Refined 5.7 (Narrow Dirty-Seed — 4B)**: `WF`, `U = ∅`, surviving-heap equivalence, exact per-round
+      white-set formula `Γ = V_cyc \ Reach_{G_cyc}(A_0)`, `verifyFullRescanGammaCount = 0`;
+    - **5.9 (Coupled Liveness — 3B)** & **Refined 5.12 (Anti-Inversion Liveness — 3B-AI)**: both
+      `automatic_liveness` and tightened `reclaimed_or_weak_resurrected` (requiring `Unreachable (state t0) o`),
+      plus non-empty cyclic witness retention (`∃ w, dfsFvsSurvivorOp.select ... w` whenever `G[D]` has a cycle). -/
+theorem theorem_5_13_dfs_fvs_full_instantiation {TG : TypeGraph} (oracle : DfsFvsOracle)
+    (filterCycOut : Bool) {σ : SafeState} (hwf : WF TG σ) :
+    let U := dfsFvsSurvivorOp TG oracle
+    -- 5.2 Soundness
+    MultiRoundSoundSpec TG σ (majorGC TG U σ).1 ∧
+    MultiRoundSoundSpec TG σ (dirtySeedMajorGC TG U σ).1 ∧
+    MultiRoundSoundSpec TG σ (dirtySeedMajorGCNarrow TG U filterCycOut σ).1 ∧
+    -- 5.4 Completeness (3A) & 5.6 Termination (5)
+    (∀ o, ¬ SafeState.Unreachable TG (majorGC TG U σ).1 o) ∧
+    (majorGC TG U σ).2 ≤ σ.liveIds.length + 1 ∧
+    -- 5.5 Dirty-Seed Refinement (3C)
+    (∀ o, ¬ SafeState.Unreachable TG (dirtySeedMajorGC TG U σ).1 o) ∧
+    (∀ o, o ∈ (dirtySeedMajorGC TG U σ).1.liveIds ↔ o ∈ (majorGC TG U σ).1.liveIds) ∧
+    verifyFullRescanGammaCount TG (dirtySeedMajorGC TG U σ).1 = 0 ∧
+    -- Refined 5.7 Narrow Dirty-Seed Refinement (4B) + Exact White-Set Formula
+    WF TG (dirtySeedMajorGCNarrow TG U filterCycOut σ).1 ∧
+    (∀ o, ¬ SafeState.Unreachable TG (dirtySeedMajorGCNarrow TG U filterCycOut σ).1 o) ∧
+    (∀ o, o ∈ (dirtySeedMajorGCNarrow TG U filterCycOut σ).1.liveIds ↔ o ∈ (majorGC TG U σ).1.liveIds) ∧
+    verifyFullRescanGammaCount TG (dirtySeedMajorGCNarrow TG U filterCycOut σ).1 = 0 ∧
+    (letI : DecidablePred (markGrayM TG σ (roundSeeds TG σ true (fun _ => False))) := decPred _
+     ∀ v, whiteGamma TG σ (markGrayM TG σ (roundSeeds TG σ true (fun _ => False))) v ↔
+       exactSourceGamma TG σ v) ∧
+    -- Tight height bound across all modes (5.6 / 5.7)
+    (∀ mode h, (letI : DecidablePred (SafeState.Unreachable TG σ) := decPred _
+                CondHeightBounded (σ.G_heap TG) (SafeState.Unreachable TG σ) h) →
+      (runDfsFvsMajor TG oracle mode σ).2 ≤ h + 1) ∧
+    -- Non-empty cyclic witness preservation (supporting 5.12 `FairF2_W`)
+    (∀ (W0 D S_old1 : ObjId → Prop) [DecidablePred D],
+      (∀ v, σ.witnesses v ↔ W0 v ∨ S_old1 v) →
+      (∀ v, D v → σ.isCycObj TG v = true) →
+      ∀ u, Cyclic (inducedSubgraph (σ.G_heap TG) D) u →
+      ∃ w, D w ∧ U.select σ W0 D S_old1 w) ∧
+    -- Refined 5.12 (3B-AI) for any DFS-FVS decoupled trace
+    (∀ (mode : DfsFvsMajorMode) (tr : DfsFvsDecoupledTrace TG oracle mode) (t0 : Nat) (o : ObjId),
+      FairF2_W tr.toDecoupledGenTrace t0 →
+      ((∀ t ≥ t0, o ∈ (tr.state t).liveIds → SafeState.Unreachable TG (tr.state t) o) →
+        ∃ t2 ≥ t0, o ∉ (tr.state t2).liveIds) ∧
+      (SafeState.Unreachable TG (tr.state t0) o →
+        (∀ t ≥ t0, o ∈ (tr.state t).liveIds → (tr.state t).isArc o = true) →
+        ∃ t2 ≥ t0, o ∉ (tr.state t2).liveIds ∨ WeakResurrected TG tr.state t0 t2 o)) := by
+  let U := dfsFvsSurvivorOp TG oracle
+  have h2_full := theorem_2_majorGC_sound U hwf
+  have h2_csr := theorem_2_dirtySeedMajorGC_sound U hwf
+  have h2_nar := theorem_4B_dirtySeedMajorGCNarrow_sound U filterCycOut hwf
+  have h3a := theorem_3A_majorGC_complete U hwf
+  have h5a := theorem_5_3_majorGC_termination U hwf
+  have h3c := theorem_3C_dirtySeedMajorGC_refinement U hwf
+  have h4b := theorem_4B_narrowDirtySeedMajorGC_refinement U filterCycOut hwf
+  refine ⟨h2_full, h2_csr, h2_nar, h3a.2.1, h5a.1, h3c.2.1, h3c.2.2.1,
+    theorem_3C_verify_full_rescan_zero U hwf,
+    h4b.1, h4b.2.1, h4b.2.2.1, theorem_4B_verify_full_rescan_zero U filterCycOut hwf,
+    (by letI : DecidablePred (markGrayM TG σ (roundSeeds TG σ true (fun _ => False))) := decPred _
+        exact theorem_5_7_round0_exact_whiteGamma hwf (fun _ => False)),
+    fun mode h hb => (runDfsFvsMajor_complete_and_sound oracle mode hwf).2.2.2.1 h hb,
+    ?_, fun mode tr t0 o hF2W => theorem_5_13_dfs_fvs_instantiates_5_12 tr hF2W⟩
+  intro W0 D S_old1 _ hpart hD_cyc u hcyc
+  letI : DecidablePred (U.select σ W0 D S_old1) := decPred _
+  obtain ⟨C, _⟩ := exists_simpleCycle_through_of_cyclic hcyc
+  have hdfvs := U.dfvs_D σ W0 D S_old1 hwf hpart hD_cyc
+  obtain ⟨w, hwC, hwSel⟩ := (isDFVS_iff_hits_all_simpleCycles _ _).mp hdfvs C
+  exact ⟨w, (mem_inducedSubgraph_verts.mp (C.verts_mem_graph hwC)).2, hwSel⟩
 
 end Theorem3B_AntiInversion
 

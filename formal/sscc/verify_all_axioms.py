@@ -43,8 +43,8 @@ NAMESPACE_RE = re.compile(r"^\s*namespace\s+([A-Za-z_][A-Za-z0-9_'.]*)\s*$")
 SECTION_RE = re.compile(r"^\s*section(?:\s+([A-Za-z_][A-Za-z0-9_'.]*))?\s*$")
 END_RE = re.compile(r"^\s*end(?:\s+([A-Za-z_][A-Za-z0-9_'.]*))?\s*$")
 
-PRINT_AXIOMS_DEPS_RE = re.compile(r"^'([^']+)' depends on axioms: \[([^\]]*)\]\s*$")
-PRINT_AXIOMS_NONE_RE = re.compile(r"^'([^']+)' does not depend on any axioms\s*$")
+PRINT_AXIOMS_DEPS_RE = re.compile(r"^'(.+)' depends on axioms: \[([^\]]*)\]\s*$")
+PRINT_AXIOMS_NONE_RE = re.compile(r"^'(.+)' does not depend on any axioms\s*$")
 
 
 def count_lines_exact(text: str) -> int:
@@ -399,6 +399,10 @@ end SSCC
     expected_priv = ["SSCC.p_top"]
     assert pub_names == expected_pub, f"Expected {expected_pub}, got {pub_names}"
     assert priv_names == expected_priv, f"Expected {expected_priv}, got {priv_names}"
+    m_primed = PRINT_AXIOMS_DEPS_RE.match("'SSCC.CoreIR.renameVal_symm_cancel'' depends on axioms: [propext]")
+    assert m_primed and m_primed.group(1) == "SSCC.CoreIR.renameVal_symm_cancel'"
+    m_primed_none = PRINT_AXIOMS_NONE_RE.match("'SSCC.foo'' does not depend on any axioms")
+    assert m_primed_none and m_primed_none.group(1) == "SSCC.foo'"
     print(f"SELF_TEST_OK (pub={pub_names}, priv={priv_names})")
     return 0
 
@@ -584,6 +588,11 @@ def audit_sscc(
         "axiom_usage_histogram": histogram,
         "env_audit": env_info,
         "modules": module_reports,
+        "public_theorem_axioms": {
+            nm: sorted(set(axioms_map[nm]))
+            for nm in public_names
+            if nm in axioms_map
+        },
         "failures": {
             "rc_print": rc_print,
             "rc_env": rc_env,

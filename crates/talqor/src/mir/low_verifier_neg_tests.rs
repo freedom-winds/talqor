@@ -2276,3 +2276,984 @@ fn class_c_rejects_vtable_override_violating_canonical_slot_abi() {
         "err: {err_vcall}"
     );
 }
+
+// ============================================================================
+// Phase 7A — Mandatory Cross-Basic-Block R8c Verification Tests
+// ============================================================================
+
+fn parent_child_layouts() -> BTreeMap<String, MirTypeLayout> {
+    let hdr = crate::runtime::TALQOR_OBJ_HEADER_BYTES;
+    let child_ty = TyKind::Class("Child".into());
+    let mut layouts = cyclic_node_layouts();
+    layouts.insert(
+        "Child".into(),
+        MirTypeLayout {
+            super_class: None,
+            vtable_slots: Vec::new(),
+            name: "Child".into(),
+            type_id: 20,
+            is_structure: false,
+            header_bytes: hdr,
+            num_slots: 1,
+            byte_size: hdr + 8,
+            flags: crate::runtime::META_NO_ARC_SLOTS,
+            slot_tags: vec![crate::runtime::TAG_INT],
+            fields: vec![MirFieldLayout {
+                name: "val".into(),
+                ty: TyKind::Int64,
+                field_idx: 0,
+                slot_offset: 0,
+                num_slots: 1,
+                byte_offset: hdr as i64,
+                storage: MirFieldStorageKind::ScalarI64,
+            }],
+        },
+    );
+    layouts.insert(
+        "Parent".into(),
+        MirTypeLayout {
+            super_class: None,
+            vtable_slots: Vec::new(),
+            name: "Parent".into(),
+            type_id: 21,
+            is_structure: false,
+            header_bytes: hdr,
+            num_slots: 2,
+            byte_size: hdr + 16,
+            flags: 0,
+            slot_tags: vec![crate::runtime::TAG_OBJECT, crate::runtime::TAG_INT],
+            fields: vec![
+                MirFieldLayout {
+                    name: "child".into(),
+                    ty: TyKind::nullable(child_ty),
+                    field_idx: 0,
+                    slot_offset: 0,
+                    num_slots: 1,
+                    byte_offset: hdr as i64,
+                    storage: MirFieldStorageKind::ArcPtr {
+                        tag: crate::runtime::TAG_OBJECT,
+                    },
+                },
+                MirFieldLayout {
+                    name: "tag".into(),
+                    ty: TyKind::Int64,
+                    field_idx: 1,
+                    slot_offset: 1,
+                    num_slots: 1,
+                    byte_offset: (hdr + 8) as i64,
+                    storage: MirFieldStorageKind::ScalarI64,
+                },
+            ],
+        },
+    );
+    layouts
+}
+
+fn mem_load_ptr_stmt(dst: LocalId, obj: MirOperand, offset: i64, _ret_ty: TyKind) -> MirStmt {
+    MirStmt::Assign(
+        dst,
+        MirRValue::RuntimeCall {
+            func: "talqor_intrinsic_mem_load_i64".into(),
+            args: vec![obj, MirOperand::ConstInt(offset), MirOperand::ConstInt(1)],
+            arg_types: vec![TyKind::Int64; 3],
+            ret_ty: TyKind::Int64,
+        },
+    )
+}
+
+#[test]
+fn phase7a_r8c_cross_block_borrow_child_then_alias_clear_parent_slot() {
+    let layouts = parent_child_layouts();
+    let hdr = crate::runtime::TALQOR_OBJ_HEADER_BYTES as i64;
+    let parent_ty = TyKind::Class("Parent".into());
+    let child_ty = TyKind::Class("Child".into());
+    let leaf_ty = TyKind::Class("Leaf".into());
+
+    // 1a. Unretained slot borrow in bb0 (`child = mem_load_i64(parent, +24)`),
+    //     aliasing parent slot clear in bb1 (`alias.child = none`),
+    //     use of borrowed child in bb2 -> LowVerifier R8c MUST reject!
+    let bad_slot_borrow = mir_fn(
+        "r8c_alias_clear_mem_load",
+        vec![parent_ty.clone(), parent_ty.clone(), TyKind::Bool],
+        TyKind::Int64,
+        vec![
+            local(0, "parent", parent_ty.clone()),
+            local(1, "alias", parent_ty.clone()),
+            local(2, "cond", TyKind::Bool),
+            local(3, "child", child_ty.clone()),
+            local(4, "t_store", TyKind::Void),
+            local(5, "val", TyKind::Int64),
+        ],
+        vec![
+            mir_blk(
+                0,
+                vec![mem_load_ptr_stmt(3, MirOperand::Local(0), hdr, child_ty.clone())],
+                MirTerminator::Branch {
+                    cond: MirOperand::Local(2),
+                    then_block: 1,
+                    else_block: 2,
+                },
+            ),
+            mir_blk(
+                1,
+                vec![obj_store_stmt(
+                    4,
+                    MirOperand::Local(1),
+                    MirOperand::ConstInt(0),
+                    crate::runtime::ARC_STORE_FLAG_RETAIN_NEW,
+                )],
+                MirTerminator::Goto(2),
+            ),
+            mir_blk(
+                2,
+                vec![mem_load_ptr_stmt(5, MirOperand::Local(3), hdr, TyKind::Int64)],
+                MirTerminator::Return(MirOperand::Local(5)),
+            ),
+        ],
+    );
+    let err_1a = LowFunction::from_mid_with_layouts(
+        &MidFunction::from_mir(&bad_slot_borrow).unwrap(),
+        &layouts,
+    )
+    .expect_err("unretained cross-block child borrow severed by aliasing slot clear must fail R8c");
+    assert!(
+        err_1a.contains("R8c") && err_1a.contains("overwritten/severed"),
+        "unexpected err_1a: {err_1a}"
+    );
+
+    // 1b. Unretained `ReturnOwnership::Borrowed` getter across basic blocks:
+    //     bb0: `child = borrow_child(parent)`
+    //     bb1: `alias.child = none`
+    //     bb2: uses `child` -> LowVerifier R8c MUST reject!
+    let mut abis = ModuleCallAbiMap::new();
+    abis.insert(
+        "borrow_child".into(),
+        FunctionCallAbiSummary {
+            param_access: vec![ArgumentAccess::Read],
+            param_ownership: vec![ParamOwnership::Borrowed],
+            param_no_header_writes: vec![true],
+            return_ownership: ReturnOwnership::Borrowed {
+                param_index: Some(0),
+            },
+            is_internal_direct_only: true,
+        },
+    );
+    let bad_getter_borrow = mir_fn(
+        "r8c_alias_clear_getter",
+        vec![parent_ty.clone(), parent_ty.clone(), TyKind::Bool],
+        TyKind::Int64,
+        vec![
+            local(0, "parent", parent_ty.clone()),
+            local(1, "alias", parent_ty.clone()),
+            local(2, "cond", TyKind::Bool),
+            local(3, "child", child_ty.clone()),
+            local(4, "t_store", TyKind::Void),
+            local(5, "val", TyKind::Int64),
+        ],
+        vec![
+            mir_blk(
+                0,
+                vec![MirStmt::Assign(
+                    3,
+                    MirRValue::Call {
+                        func: "borrow_child".into(),
+                        args: vec![MirOperand::Local(0)],
+                        ret_ty: child_ty.clone(),
+                    },
+                )],
+                MirTerminator::Branch {
+                    cond: MirOperand::Local(2),
+                    then_block: 1,
+                    else_block: 2,
+                },
+            ),
+            mir_blk(
+                1,
+                vec![obj_store_stmt(
+                    4,
+                    MirOperand::Local(1),
+                    MirOperand::ConstInt(0),
+                    crate::runtime::ARC_STORE_FLAG_RETAIN_NEW,
+                )],
+                MirTerminator::Goto(2),
+            ),
+            mir_blk(
+                2,
+                vec![mem_load_ptr_stmt(5, MirOperand::Local(3), hdr, TyKind::Int64)],
+                MirTerminator::Return(MirOperand::Local(5)),
+            ),
+        ],
+    );
+    let err_1b = LowFunction::from_mid_with_abis(
+        &MidFunction::from_mir(&bad_getter_borrow).unwrap(),
+        &layouts,
+        Some(&abis),
+    )
+    .expect_err("unretained cross-block borrowed getter severed by aliasing slot clear must fail R8c");
+    assert!(
+        err_1b.contains("R8c") && err_1b.contains("overwritten/severed"),
+        "unexpected err_1b: {err_1b}"
+    );
+
+    // 1c. Positive companion: explicitly retain/anchor `child` in bb0 BEFORE bb1's
+    //     aliasing clear `alias.child = none` -> `Borrowed(1)` survives -> MUST pass!
+    let anchored_borrow = mir_fn(
+        "r8c_alias_clear_retained_anchor",
+        vec![parent_ty.clone(), parent_ty.clone(), TyKind::Bool],
+        TyKind::Int64,
+        vec![
+            local(0, "parent", parent_ty.clone()),
+            local(1, "alias", parent_ty.clone()),
+            local(2, "cond", TyKind::Bool),
+            local(3, "child", child_ty.clone()),
+            local(4, "t_ret", TyKind::Void),
+            local(5, "t_store", TyKind::Void),
+            local(6, "val", TyKind::Int64),
+        ],
+        vec![
+            mir_blk(
+                0,
+                vec![
+                    mem_load_ptr_stmt(3, MirOperand::Local(0), hdr, child_ty.clone()),
+                    MirStmt::Assign(
+                        4,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_arc_retain".into(),
+                            args: vec![
+                                MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
+                                MirOperand::Local(3),
+                            ],
+                            arg_types: vec![TyKind::Int64, child_ty.clone()],
+                            ret_ty: TyKind::Void,
+                        },
+                    ),
+                ],
+                MirTerminator::Branch {
+                    cond: MirOperand::Local(2),
+                    then_block: 1,
+                    else_block: 2,
+                },
+            ),
+            mir_blk(
+                1,
+                vec![obj_store_stmt(
+                    5,
+                    MirOperand::Local(1),
+                    MirOperand::ConstInt(0),
+                    crate::runtime::ARC_STORE_FLAG_RETAIN_NEW,
+                )],
+                MirTerminator::Goto(2),
+            ),
+            mir_blk(
+                2,
+                vec![mem_load_ptr_stmt(6, MirOperand::Local(3), hdr, TyKind::Int64)],
+                MirTerminator::Return(MirOperand::Local(6)),
+            ),
+        ],
+    );
+    LowFunction::from_mid_with_layouts(
+        &MidFunction::from_mir(&anchored_borrow).unwrap(),
+        &layouts,
+    )
+    .expect("explicitly retained child borrow before aliasing slot clear must pass R8c");
+
+    // 1d. Positive companion: non-aliasing write in bb1 (disjoint class `Leaf` or disjoint
+    //     offset `+32` on `Parent.tag`) does NOT sever `parent.child` at `+24` -> MUST pass!
+    let disjoint_write = mir_fn(
+        "r8c_disjoint_field_write",
+        vec![parent_ty.clone(), parent_ty.clone(), leaf_ty.clone()],
+        TyKind::Int64,
+        vec![
+            local(0, "parent", parent_ty.clone()),
+            local(1, "alias", parent_ty.clone()),
+            local(2, "leaf", leaf_ty.clone()),
+            local(3, "child", child_ty.clone()),
+            local(4, "t1", TyKind::Void),
+            local(5, "t2", TyKind::Void),
+            local(6, "val", TyKind::Int64),
+        ],
+        vec![
+            mir_blk(
+                0,
+                vec![mem_load_ptr_stmt(3, MirOperand::Local(0), hdr, child_ty.clone())],
+                MirTerminator::Goto(1),
+            ),
+            mir_blk(
+                1,
+                vec![
+                    // Disjoint offset (+32 vs +24) on aliasing Parent:
+                    MirStmt::Assign(
+                        4,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_intrinsic_mem_store_i64".into(),
+                            args: vec![
+                                MirOperand::Local(1),
+                                MirOperand::ConstInt(hdr + 8),
+                                MirOperand::ConstInt(99),
+                                MirOperand::ConstInt(1),
+                            ],
+                            arg_types: vec![TyKind::Int64; 4],
+                            ret_ty: TyKind::Void,
+                        },
+                    ),
+                    // Same offset (+24) on provably disjoint class `Leaf`:
+                    MirStmt::Assign(
+                        5,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_intrinsic_mem_store_i64".into(),
+                            args: vec![
+                                MirOperand::Local(2),
+                                MirOperand::ConstInt(hdr),
+                                MirOperand::ConstInt(7),
+                                MirOperand::ConstInt(1),
+                            ],
+                            arg_types: vec![TyKind::Int64; 4],
+                            ret_ty: TyKind::Void,
+                        },
+                    ),
+                ],
+                MirTerminator::Goto(2),
+            ),
+            mir_blk(
+                2,
+                vec![mem_load_ptr_stmt(6, MirOperand::Local(3), hdr, TyKind::Int64)],
+                MirTerminator::Return(MirOperand::Local(6)),
+            ),
+        ],
+    );
+    LowFunction::from_mid_with_layouts(
+        &MidFunction::from_mir(&disjoint_write).unwrap(),
+        &layouts,
+    )
+    .expect("disjoint field/class write in bb1 must not sever parent.child borrow");
+
+    // 1e. Fail-closed direct-call edge cases (verifier audit):
+    //   (i) Direct call with missing `argument_access` summary (`argument_access.len() < args.len()`)
+    //       on aliasing `Parent` must fail closed and sever unretained `parent.child`;
+    let mut missing_summary_low = LowFunction::from_mid_with_layouts(
+        &MidFunction::from_mir(&mir_fn(
+            "r8c_missing_access_summary",
+            vec![parent_ty.clone(), parent_ty.clone()],
+            TyKind::Int64,
+            vec![
+                local(0, "parent", parent_ty.clone()),
+                local(1, "alias", parent_ty.clone()),
+                local(2, "child", child_ty.clone()),
+                local(3, "t_call", TyKind::Void),
+                local(4, "val", TyKind::Int64),
+            ],
+            vec![
+                mir_blk(
+                    0,
+                    vec![mem_load_ptr_stmt(2, MirOperand::Local(0), hdr, child_ty.clone())],
+                    MirTerminator::Goto(1),
+                ),
+                mir_blk(
+                    1,
+                    vec![MirStmt::Assign(
+                        3,
+                        MirRValue::Call {
+                            func: "unknown_helper".into(),
+                            args: vec![MirOperand::Local(1)],
+                            ret_ty: TyKind::Void,
+                        },
+                    )],
+                    MirTerminator::Goto(2),
+                ),
+                mir_blk(
+                    2,
+                    vec![mem_load_ptr_stmt(4, MirOperand::Local(2), hdr, TyKind::Int64)],
+                    MirTerminator::Return(MirOperand::Local(4)),
+                ),
+            ],
+        ))
+        .unwrap(),
+        &layouts,
+    )
+    .expect_err("Direct call with default/missing summary on aliasing parent must fail R8c");
+    assert!(
+        missing_summary_low.contains("R8c") && missing_summary_low.contains("overwritten/severed"),
+        "unexpected err_1e_i: {missing_summary_low}"
+    );
+    // Explicitly test truncated `argument_access` (`len < args.len()`).
+    let mut trunc_low = LowFunction::from_mid_with_layouts(
+        &MidFunction::from_mir(&mir_fn(
+            "r8c_trunc_access",
+            vec![parent_ty.clone(), parent_ty.clone()],
+            TyKind::Int64,
+            vec![
+                local(0, "parent", parent_ty.clone()),
+                local(1, "alias", parent_ty.clone()),
+                local(2, "child", child_ty.clone()),
+                local(3, "t_call", TyKind::Void),
+                local(4, "val", TyKind::Int64),
+            ],
+            vec![
+                mir_blk(
+                    0,
+                    vec![mem_load_ptr_stmt(2, MirOperand::Local(0), hdr, child_ty.clone())],
+                    MirTerminator::Goto(1),
+                ),
+                mir_blk(
+                    1,
+                    vec![MirStmt::Assign(
+                        3,
+                        MirRValue::Call {
+                            func: "ro_helper".into(),
+                            args: vec![MirOperand::Local(1)],
+                            ret_ty: TyKind::Void,
+                        },
+                    )],
+                    MirTerminator::Goto(2),
+                ),
+                mir_blk(
+                    2,
+                    vec![mem_load_ptr_stmt(4, MirOperand::Local(2), hdr, TyKind::Int64)],
+                    MirTerminator::Return(MirOperand::Local(4)),
+                ),
+            ],
+        ))
+        .unwrap(),
+        &layouts,
+    )
+    .unwrap_or_else(|_| {
+        // Lower with explicit Read summary first, then truncate `argument_access` to test fail-closed.
+        let mut ro_abis = ModuleCallAbiMap::new();
+        ro_abis.insert(
+            "ro_helper".into(),
+            FunctionCallAbiSummary {
+                param_access: vec![ArgumentAccess::Read],
+                param_ownership: vec![ParamOwnership::Borrowed],
+                param_no_header_writes: vec![true],
+                return_ownership: ReturnOwnership::None,
+                is_internal_direct_only: true,
+            },
+        );
+        LowFunction::from_mid_with_abis(
+            &MidFunction::from_mir(&mir_fn(
+                "r8c_trunc_access",
+                vec![parent_ty.clone(), parent_ty.clone()],
+                TyKind::Int64,
+                vec![
+                    local(0, "parent", parent_ty.clone()),
+                    local(1, "alias", parent_ty.clone()),
+                    local(2, "child", child_ty.clone()),
+                    local(3, "t_call", TyKind::Void),
+                    local(4, "val", TyKind::Int64),
+                ],
+                vec![
+                    mir_blk(
+                        0,
+                        vec![mem_load_ptr_stmt(2, MirOperand::Local(0), hdr, child_ty.clone())],
+                        MirTerminator::Goto(1),
+                    ),
+                    mir_blk(
+                        1,
+                        vec![MirStmt::Assign(
+                            3,
+                            MirRValue::Call {
+                                func: "ro_helper".into(),
+                                args: vec![MirOperand::Local(1)],
+                                ret_ty: TyKind::Void,
+                            },
+                        )],
+                        MirTerminator::Goto(2),
+                    ),
+                    mir_blk(
+                        2,
+                        vec![mem_load_ptr_stmt(4, MirOperand::Local(2), hdr, TyKind::Int64)],
+                        MirTerminator::Return(MirOperand::Local(4)),
+                    ),
+                ],
+            ))
+            .unwrap(),
+            &layouts,
+            Some(&ro_abis),
+        )
+        .expect("ro_helper with ArgumentAccess::Read must pass initially")
+    });
+    if let LowOp::Call { abi, .. } = &mut trunc_low.blocks[1].instructions[0].op {
+        abi.argument_access.clear(); // len 0 < args.len() 1
+    }
+    let err_trunc = trunc_low
+        .verify()
+        .expect_err("truncated argument_access (< args.len()) must fail closed");
+    assert!(
+        err_trunc.contains("call ABI") || (err_trunc.contains("R8c") && err_trunc.contains("overwritten/severed")),
+        "unexpected err_trunc: {err_trunc}"
+    );
+
+    //   (ii) Direct call returning `Borrowed { param_index: Some(0) }` with `Capture` on
+    //        NON-returned arg 1 (`alias`) must fail closed and sever `parent.child`;
+    let mut mixed_ret_abis = ModuleCallAbiMap::new();
+    mixed_ret_abis.insert(
+        "borrow0_capture1".into(),
+        FunctionCallAbiSummary {
+            param_access: vec![ArgumentAccess::Read, ArgumentAccess::Capture],
+            param_ownership: vec![ParamOwnership::Borrowed, ParamOwnership::Borrowed],
+            param_no_header_writes: vec![true, false],
+            return_ownership: ReturnOwnership::Borrowed {
+                param_index: Some(0),
+            },
+            is_internal_direct_only: true,
+        },
+    );
+    let err_1e_ii = LowFunction::from_mid_with_abis(
+        &MidFunction::from_mir(&mir_fn(
+            "r8c_borrowed_ret_other_capture",
+            vec![leaf_ty.clone(), parent_ty.clone(), parent_ty.clone()],
+            TyKind::Int64,
+            vec![
+                local(0, "leaf", leaf_ty.clone()),
+                local(1, "parent", parent_ty.clone()),
+                local(2, "alias", parent_ty.clone()),
+                local(3, "child", child_ty.clone()),
+                local(4, "ret_leaf", leaf_ty),
+                local(5, "val", TyKind::Int64),
+            ],
+            vec![
+                mir_blk(
+                    0,
+                    vec![mem_load_ptr_stmt(3, MirOperand::Local(1), hdr, child_ty.clone())],
+                    MirTerminator::Goto(1),
+                ),
+                mir_blk(
+                    1,
+                    vec![MirStmt::Assign(
+                        4,
+                        MirRValue::Call {
+                            func: "borrow0_capture1".into(),
+                            args: vec![MirOperand::Local(0), MirOperand::Local(2)],
+                            ret_ty: TyKind::Class("Leaf".into()),
+                        },
+                    )],
+                    MirTerminator::Goto(2),
+                ),
+                mir_blk(
+                    2,
+                    vec![mem_load_ptr_stmt(5, MirOperand::Local(3), hdr, TyKind::Int64)],
+                    MirTerminator::Return(MirOperand::Local(5)),
+                ),
+            ],
+        ))
+        .unwrap(),
+        &layouts,
+        Some(&mixed_ret_abis),
+    )
+    .expect_err("Borrowed{Some(0)} with Capture on non-returned arg 1 must fail closed in R8c");
+    assert!(
+        err_1e_ii.contains("R8c") && err_1e_ii.contains("overwritten/severed"),
+        "unexpected err_1e_ii: {err_1e_ii}"
+    );
+
+    //   (iii) Borrowed task runtime getter (`talqor_task_get_local_ptr`) severed by a
+    //         Direct mutating call on an aliasing `Task` across basic blocks -> MUST reject!
+    let mut task_mut_abis = ModuleCallAbiMap::new();
+    task_mut_abis.insert(
+        "mutate_task".into(),
+        FunctionCallAbiSummary {
+            param_access: vec![ArgumentAccess::Write],
+            param_ownership: vec![ParamOwnership::Borrowed],
+            param_no_header_writes: vec![false],
+            return_ownership: ReturnOwnership::None,
+            is_internal_direct_only: true,
+        },
+    );
+    let err_1e_iii = LowFunction::from_mid_with_abis(
+        &MidFunction::from_mir(&mir_fn(
+            "r8c_task_getter_mut_call",
+            vec![TyKind::Task, TyKind::Task],
+            TyKind::Int64,
+            vec![
+                local(0, "t", TyKind::Task),
+                local(1, "t_alias", TyKind::Task),
+                local(2, "p", child_ty.clone()),
+                local(3, "tmp", TyKind::Void),
+                local(4, "val", TyKind::Int64),
+            ],
+            vec![
+                mir_blk(
+                    0,
+                    vec![MirStmt::Assign(
+                        2,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_task_get_local_ptr".into(),
+                            args: vec![MirOperand::Local(0), MirOperand::ConstInt(0)],
+                            arg_types: vec![TyKind::Int64, TyKind::Int64],
+                            ret_ty: child_ty,
+                        },
+                    )],
+                    MirTerminator::Goto(1),
+                ),
+                mir_blk(
+                    1,
+                    vec![MirStmt::Assign(
+                        3,
+                        MirRValue::Call {
+                            func: "mutate_task".into(),
+                            args: vec![MirOperand::Local(1)],
+                            ret_ty: TyKind::Void,
+                        },
+                    )],
+                    MirTerminator::Goto(2),
+                ),
+                mir_blk(
+                    2,
+                    vec![mem_load_ptr_stmt(4, MirOperand::Local(2), hdr, TyKind::Int64)],
+                    MirTerminator::Return(MirOperand::Local(4)),
+                ),
+            ],
+        ))
+        .unwrap(),
+        &layouts,
+        Some(&task_mut_abis),
+    )
+    .expect_err("Direct mutating call on aliasing Task must sever talqor_task_get_local_ptr");
+    assert!(
+        err_1e_iii.contains("R8c") && err_1e_iii.contains("overwritten/severed"),
+        "unexpected err_1e_iii: {err_1e_iii}"
+    );
+    let _ = &mut missing_summary_low;
+}
+
+#[test]
+fn phase7a_r8c_cross_block_move_unique_root_then_use_borrow() {
+    let layouts = parent_child_layouts();
+    let hdr = crate::runtime::TALQOR_OBJ_HEADER_BYTES as i64;
+    let parent_ty = TyKind::Class("Parent".into());
+    let child_ty = TyKind::Class("Child".into());
+
+    let mut abis = ModuleCallAbiMap::new();
+    abis.insert(
+        "borrow_child".into(),
+        FunctionCallAbiSummary {
+            param_access: vec![ArgumentAccess::Read],
+            param_ownership: vec![ParamOwnership::Borrowed],
+            param_no_header_writes: vec![true],
+            return_ownership: ReturnOwnership::Borrowed {
+                param_index: Some(0),
+            },
+            is_internal_direct_only: true,
+        },
+    );
+    abis.insert(
+        "consume_unique".into(),
+        FunctionCallAbiSummary {
+            param_access: vec![ArgumentAccess::Capture],
+            param_ownership: vec![ParamOwnership::Move],
+            param_no_header_writes: vec![false],
+            return_ownership: ReturnOwnership::None,
+            is_internal_direct_only: true,
+        },
+    );
+
+    // 2a. bb0 allocates unique owning root `u` and derives borrow `child = borrow_child(u)`;
+    //     bb1 moves `u` via `consume_unique(u)` (`ParamOwnership::Move`);
+    //     bb2 uses `child` with NO other live owning anchor -> MUST REJECT!
+    let bad_move_call = mir_fn(
+        "r8c_cross_block_move_call",
+        vec![],
+        TyKind::Int64,
+        vec![
+            local(0, "u", parent_ty.clone()),
+            local(1, "child", child_ty.clone()),
+            local(2, "t_consume", TyKind::Void),
+            local(3, "val", TyKind::Int64),
+        ],
+        vec![
+            mir_blk(
+                0,
+                vec![
+                    obj_alloc_stmt(0, 21, parent_ty.clone()),
+                    MirStmt::Assign(
+                        1,
+                        MirRValue::Call {
+                            func: "borrow_child".into(),
+                            args: vec![MirOperand::Local(0)],
+                            ret_ty: child_ty.clone(),
+                        },
+                    ),
+                ],
+                MirTerminator::Goto(1),
+            ),
+            mir_blk(
+                1,
+                vec![MirStmt::Assign(
+                    2,
+                    MirRValue::Call {
+                        func: "consume_unique".into(),
+                        args: vec![MirOperand::Local(0)],
+                        ret_ty: TyKind::Void,
+                    },
+                )],
+                MirTerminator::Goto(2),
+            ),
+            mir_blk(
+                2,
+                vec![mem_load_ptr_stmt(3, MirOperand::Local(1), hdr, TyKind::Int64)],
+                MirTerminator::Return(MirOperand::Local(3)),
+            ),
+        ],
+    );
+    let err_2a = LowFunction::from_mid_with_abis(
+        &MidFunction::from_mir(&bad_move_call).unwrap(),
+        &layouts,
+        Some(&abis),
+    )
+    .expect_err("cross-block use of borrow after Move on unique root must fail R8c");
+    assert!(
+        err_2a.contains("R8c") && err_2a.contains("after owner"),
+        "unexpected err_2a: {err_2a}"
+    );
+
+    // 2b. bb0 allocates unique owning root `u` and derives borrow `child = mem_load_i64(u, +24)`;
+    //     bb1 consumes `u` via `StoreMove` (`flags = 0`, `retain_new == 0`) into `sink` (disjoint class `Node`);
+    //     bb2 uses `child` with NO other live owning anchor -> MUST REJECT!
+    let bad_store_move = mir_fn(
+        "r8c_cross_block_store_move",
+        vec![node_ty()],
+        TyKind::Int64,
+        vec![
+            local(0, "sink", node_ty()),
+            local(1, "u", parent_ty.clone()),
+            local(2, "child", child_ty.clone()),
+            local(3, "t_store", TyKind::Void),
+            local(4, "val", TyKind::Int64),
+        ],
+        vec![
+            mir_blk(
+                0,
+                vec![
+                    obj_alloc_stmt(1, 21, parent_ty.clone()),
+                    mem_load_ptr_stmt(2, MirOperand::Local(1), hdr, child_ty.clone()),
+                ],
+                MirTerminator::Goto(1),
+            ),
+            mir_blk(
+                1,
+                vec![obj_store_stmt(
+                    3,
+                    MirOperand::Local(0),
+                    MirOperand::Local(1),
+                    0, // StoreMove: retain_new == 0 consumes unique root `u`
+                )],
+                MirTerminator::Goto(2),
+            ),
+            mir_blk(
+                2,
+                vec![mem_load_ptr_stmt(4, MirOperand::Local(2), hdr, TyKind::Int64)],
+                MirTerminator::Return(MirOperand::Local(4)),
+            ),
+        ],
+    );
+    let err_2b = LowFunction::from_mid_with_layouts(
+        &MidFunction::from_mir(&bad_store_move).unwrap(),
+        &layouts,
+    )
+    .expect_err("cross-block use of borrow after StoreMove on unique root must fail R8c");
+    assert!(
+        err_2b.contains("R8c") && err_2b.contains("after owner"),
+        "unexpected err_2b: {err_2b}"
+    );
+
+    // 2c. Negative dominance contrast: retaining a second owning handle on ONLY ONE
+    //     non-dominating branch (`bb1`) still fails at `bb3 -> bb4` because the join at
+    //     `bb3` yields `Owned(2).join(Owned(1)) == Owned(1)`, which `StoreMove` consumes!
+    let non_dom_anchor = mir_fn(
+        "r8c_cross_block_nondom_anchor",
+        vec![node_ty(), TyKind::Bool],
+        TyKind::Int64,
+        vec![
+            local(0, "sink", node_ty()),
+            local(1, "cond", TyKind::Bool),
+            local(2, "u", parent_ty.clone()),
+            local(3, "child", child_ty.clone()),
+            local(4, "t_ret", TyKind::Void),
+            local(5, "t_store", TyKind::Void),
+            local(6, "val", TyKind::Int64),
+        ],
+        vec![
+            mir_blk(
+                0,
+                vec![
+                    obj_alloc_stmt(2, 21, parent_ty.clone()),
+                    mem_load_ptr_stmt(3, MirOperand::Local(2), hdr, child_ty.clone()),
+                ],
+                MirTerminator::Branch {
+                    cond: MirOperand::Local(1),
+                    then_block: 1,
+                    else_block: 2,
+                },
+            ),
+            mir_blk(
+                1,
+                vec![MirStmt::Assign(
+                    4,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_arc_retain".into(),
+                        args: vec![
+                            MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
+                            MirOperand::Local(2),
+                        ],
+                        arg_types: vec![TyKind::Int64, parent_ty.clone()],
+                        ret_ty: TyKind::Void,
+                    },
+                )],
+                MirTerminator::Goto(3),
+            ),
+            mir_blk(2, vec![], MirTerminator::Goto(3)),
+            mir_blk(
+                3,
+                vec![obj_store_stmt(
+                    5,
+                    MirOperand::Local(0),
+                    MirOperand::Local(2),
+                    0, // StoreMove consumes the single guaranteed handle
+                )],
+                MirTerminator::Goto(4),
+            ),
+            mir_blk(
+                4,
+                vec![mem_load_ptr_stmt(6, MirOperand::Local(3), hdr, TyKind::Int64)],
+                MirTerminator::Return(MirOperand::Local(6)),
+            ),
+        ],
+    );
+    let err_2c = LowFunction::from_mid_with_layouts(
+        &MidFunction::from_mir(&non_dom_anchor).unwrap(),
+        &layouts,
+    )
+    .expect_err("non-dominating second owning handle must still fail R8c after StoreMove");
+    assert!(
+        err_2c.contains("R8c") && err_2c.contains("after owner"),
+        "unexpected err_2c: {err_2c}"
+    );
+
+    // 2d. Positive companion (i): a second valid DOMINATING live owning anchor handle
+    //     is acquired in bb0 (`talqor_arc_retain(u)` -> `Owned(2)`), bb1 consumes ONE handle
+    //     via `StoreMove` (`Owned(2) -> Owned(1)`), and bb2 uses `child` safely -> MUST ACCEPT!
+    let dom_root_anchor = mir_fn(
+        "r8c_cross_block_dom_root_anchor",
+        vec![node_ty()],
+        TyKind::Int64,
+        vec![
+            local(0, "sink", node_ty()),
+            local(1, "u", parent_ty.clone()),
+            local(2, "child", child_ty.clone()),
+            local(3, "t_ret", TyKind::Void),
+            local(4, "t_store", TyKind::Void),
+            local(5, "val", TyKind::Int64),
+        ],
+        vec![
+            mir_blk(
+                0,
+                vec![
+                    obj_alloc_stmt(1, 21, parent_ty.clone()),
+                    mem_load_ptr_stmt(2, MirOperand::Local(1), hdr, child_ty.clone()),
+                    // Second dominating owning anchor path on `u`: Owned(1) -> Owned(2).
+                    MirStmt::Assign(
+                        3,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_arc_retain".into(),
+                            args: vec![
+                                MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
+                                MirOperand::Local(1),
+                            ],
+                            arg_types: vec![TyKind::Int64, parent_ty.clone()],
+                            ret_ty: TyKind::Void,
+                        },
+                    ),
+                ],
+                MirTerminator::Goto(1),
+            ),
+            mir_blk(
+                1,
+                vec![obj_store_stmt(
+                    4,
+                    MirOperand::Local(0),
+                    MirOperand::Local(1),
+                    0, // StoreMove: Owned(2) -> Owned(1); second owning anchor still dominates bb2!
+                )],
+                MirTerminator::Goto(2),
+            ),
+            mir_blk(
+                2,
+                vec![mem_load_ptr_stmt(5, MirOperand::Local(2), hdr, TyKind::Int64)],
+                MirTerminator::Return(MirOperand::Local(5)),
+            ),
+        ],
+    );
+    LowFunction::from_mid_with_layouts(
+        &MidFunction::from_mir(&dom_root_anchor).unwrap(),
+        &layouts,
+    )
+    .expect("dominating second owning anchor on root across bb0->bb1->bb2 must pass R8c");
+
+    // 2e. Positive companion (ii): same dominating second owning anchor with `Move` call
+    //     AND direct dominating retain of `child` (`Borrowed(0) -> Borrowed(1)`) -> MUST ACCEPT!
+    let dom_child_anchor = mir_fn(
+        "r8c_cross_block_dom_child_anchor",
+        vec![],
+        TyKind::Int64,
+        vec![
+            local(0, "u", parent_ty.clone()),
+            local(1, "child", child_ty.clone()),
+            local(2, "t_ret", TyKind::Void),
+            local(3, "t_consume", TyKind::Void),
+            local(4, "val", TyKind::Int64),
+        ],
+        vec![
+            mir_blk(
+                0,
+                vec![
+                    obj_alloc_stmt(0, 21, parent_ty),
+                    MirStmt::Assign(
+                        1,
+                        MirRValue::Call {
+                            func: "borrow_child".into(),
+                            args: vec![MirOperand::Local(0)],
+                            ret_ty: child_ty.clone(),
+                        },
+                    ),
+                    // Dominating owning retain of `child` itself: Borrowed(0) -> Borrowed(1).
+                    MirStmt::Assign(
+                        2,
+                        MirRValue::RuntimeCall {
+                            func: "talqor_arc_retain".into(),
+                            args: vec![
+                                MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
+                                MirOperand::Local(1),
+                            ],
+                            arg_types: vec![TyKind::Int64, child_ty],
+                            ret_ty: TyKind::Void,
+                        },
+                    ),
+                ],
+                MirTerminator::Goto(1),
+            ),
+            mir_blk(
+                1,
+                vec![MirStmt::Assign(
+                    3,
+                    MirRValue::Call {
+                        func: "consume_unique".into(),
+                        args: vec![MirOperand::Local(0)],
+                        ret_ty: TyKind::Void,
+                    },
+                )],
+                MirTerminator::Goto(2),
+            ),
+            mir_blk(
+                2,
+                vec![mem_load_ptr_stmt(4, MirOperand::Local(1), hdr, TyKind::Int64)],
+                MirTerminator::Return(MirOperand::Local(4)),
+            ),
+        ],
+    );
+    LowFunction::from_mid_with_abis(
+        &MidFunction::from_mir(&dom_child_anchor).unwrap(),
+        &layouts,
+        Some(&abis),
+    )
+    .expect("dominating retained borrow anchor across bb0->bb1->bb2 Move must pass R8c");
+}

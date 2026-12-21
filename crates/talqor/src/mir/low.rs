@@ -4710,14 +4710,15 @@ impl<'a> LowVerifier<'a> {
     fn has_any_move_call(&self) -> bool {
         self.function.blocks.iter().any(|block| {
             block.instructions.iter().any(|inst| {
-                matches!(
-                    &inst.op,
-                    LowOp::Call { abi, .. }
-                        if abi
-                            .param_ownership
-                            .iter()
-                            .any(|o| matches!(o, ParamOwnership::Move | ParamOwnership::MoveUnique))
-                )
+                self.store_move_consumed_operand(inst).is_some()
+                    || matches!(
+                        &inst.op,
+                        LowOp::Call { abi, .. }
+                            if abi
+                                .param_ownership
+                                .iter()
+                                .any(|o| matches!(o, ParamOwnership::Move | ParamOwnership::MoveUnique))
+                    )
             })
         })
     }
@@ -4731,17 +4732,422 @@ impl<'a> LowVerifier<'a> {
         }
         self.function.blocks.iter().any(|block| {
             block.instructions.iter().any(|inst| {
-                matches!(
-                    &inst.op,
-                    LowOp::Call { callee, abi, .. }
-                        if matches!(abi.return_ownership, ReturnOwnership::Borrowed { .. })
-                            || matches!(
-                                callee,
-                                LowCallee::Runtime(name) if is_borrowed_runtime_getter(name)
-                            )
-                )
+                self.is_unretained_slot_borrow_inst(inst)
+                    || matches!(
+                        &inst.op,
+                        LowOp::Call { callee, abi, .. }
+                            if matches!(abi.return_ownership, ReturnOwnership::Borrowed { .. })
+                                || matches!(
+                                    callee,
+                                    LowCallee::Runtime(name) if is_borrowed_runtime_getter(name)
+                                )
+                    )
             })
         })
+    }
+
+    fn is_unretained_slot_borrow_inst(&self, inst: &LowInstruction) -> bool {
+        matches!(
+            &inst.op,
+            LowOp::Call {
+                callee: LowCallee::Runtime(name),
+                ..
+            } if matches!(
+                name.as_str(),
+                "talqor_intrinsic_mem_load_i64" | "talqor_intrinsic_typed_list_load_i64"
+            )
+        ) && self.is_linear_tracked_root(inst.result)
+    }
+
+    fn store_move_consumed_operand(&self, inst: &LowInstruction) -> Option<LowValueId> {
+        let LowOp::Call {
+            callee: LowCallee::Runtime(name),
+            args,
+            ..
+        } = &inst.op
+        else {
+            return None;
+        };
+        let (val_idx, flags_idx, tag_idx) = match name.as_str() {
+            "talqor_intrinsic_obj_store_ptr" | "talqor_intrinsic_typed_list_store_ptr" => {
+                (3usize, 4usize, Some(2usize))
+            }
+            "talqor_intrinsic_obj_store_any" => (2usize, 4usize, Some(3usize)),
+            "talqor_typed_list_push_ptr" => (2usize, 3usize, Some(1usize)),
+            _ => return None,
+        };
+        let flags = args
+            .get(flags_idx)
+            .and_then(|op| self.resolve_const_int(op))?;
+        if (flags & crate::runtime::ARC_STORE_FLAG_RETAIN_NEW) != 0 {
+            return None;
+        }
+        if let Some(ti) = tag_idx {
+            if let Some(tag) = args.get(ti).and_then(|op| self.resolve_const_int(op)) {
+                if !crate::runtime::is_arc_tag(tag) {
+                    return None;
+                }
+            }
+        }
+        match args.get(val_idx).map(|op| &op.kind) {
+            Some(LowOperandKind::Value(id)) => Some(*id),
+            _ => None,
+        }
+    }
+
+    fn values_may_alias_for_r8c(&self, a: LowValueId, b: LowValueId) -> bool {
+        let ra = self.strip_copy_aliases(a);
+        let rb = self.strip_copy_aliases(b);
+        if ra == rb {
+            return true;
+        }
+        let a_stack = self
+            .function
+            .values
+            .get(ra as usize)
+            .is_some_and(|v| v.ty == LowType::Pointer(LowPointerKind::StructSlot));
+        let b_stack = self
+            .function
+            .values
+            .get(rb as usize)
+            .is_some_and(|v| v.ty == LowType::Pointer(LowPointerKind::StructSlot));
+        if a_stack != b_stack {
+            return false;
+        }
+        let ta = self
+            .function
+            .source_value_types
+            .get(ra as usize)
+            .map(TyKind::non_null);
+        let tb = self
+            .function
+            .source_value_types
+            .get(rb as usize)
+            .map(TyKind::non_null);
+        match (ta, tb) {
+            (Some(TyKind::Class(ca)), Some(TyKind::Class(cb))) => {
+                classes_may_overlap(ca, cb, &self.function.type_layouts)
+            }
+            (Some(TyKind::Enum(ea)), Some(TyKind::Enum(eb))) => ea == eb,
+            (Some(TyKind::Class(_)), Some(TyKind::Enum(_)))
+            | (Some(TyKind::Enum(_)), Some(TyKind::Class(_)))
+            | (Some(TyKind::Class(_)), Some(TyKind::List(_)))
+            | (Some(TyKind::List(_)), Some(TyKind::Class(_)))
+            | (Some(TyKind::Class(_)), Some(TyKind::Task))
+            | (Some(TyKind::Task), Some(TyKind::Class(_))) => false,
+            _ => true,
+        }
+    }
+
+    fn sever_aliasing_slot_borrows(
+        &self,
+        inst: &LowInstruction,
+        state: &mut HashMap<LowValueId, LinState>,
+    ) {
+        enum WriteKind<'w> {
+            ObjField {
+                recv: Option<LowValueId>,
+                byte_offset: Option<i64>,
+            },
+            ListSlot {
+                list: Option<LowValueId>,
+            },
+            TaskSlot {
+                task: Option<LowValueId>,
+            },
+            MutatingCall {
+                args: &'w [LowOperand],
+                abi: &'w CallAbi,
+                unknown_callee: bool,
+            },
+        }
+
+        let arg_may_mutate = |call_abi: &CallAbi, idx: usize| -> bool {
+            match call_abi.argument_access.get(idx) {
+                Some(ArgumentAccess::None | ArgumentAccess::Read) => false,
+                Some(ArgumentAccess::Capture) => match call_abi.return_ownership {
+                    ReturnOwnership::Borrowed {
+                        param_index: Some(k),
+                    } => idx != k,
+                    ReturnOwnership::Borrowed { param_index: None } => {
+                        call_abi.param_ownership.get(idx) != Some(&ParamOwnership::Borrowed)
+                    }
+                    _ => true,
+                },
+                Some(ArgumentAccess::Write | ArgumentAccess::ReadWrite) | None => true,
+            }
+        };
+
+        let write_kind = match &inst.op {
+            LowOp::Call { callee, args, abi } => match callee {
+                LowCallee::Runtime(name) => match name.as_str() {
+                    "talqor_intrinsic_obj_store_ptr"
+                    | "talqor_intrinsic_obj_store_any"
+                    | "talqor_intrinsic_mem_store_i64" => {
+                        let recv = match args.first().map(|a| &a.kind) {
+                            Some(LowOperandKind::Value(id)) => Some(*id),
+                            _ => None,
+                        };
+                        let byte_offset = args.get(1).and_then(|op| self.resolve_const_int(op));
+                        Some(WriteKind::ObjField { recv, byte_offset })
+                    }
+                    "talqor_obj_set" => {
+                        let recv = match args.first().map(|a| &a.kind) {
+                            Some(LowOperandKind::Value(id)) => Some(*id),
+                            _ => None,
+                        };
+                        let byte_offset = args
+                            .get(1)
+                            .and_then(|op| self.resolve_const_int(op))
+                            .and_then(|slot| {
+                                (crate::runtime::TALQOR_OBJ_HEADER_BYTES as i64)
+                                    .checked_add(slot.checked_mul(8)?)
+                            });
+                        Some(WriteKind::ObjField { recv, byte_offset })
+                    }
+                    "talqor_intrinsic_typed_list_store_ptr"
+                    | "talqor_intrinsic_typed_list_store_i64"
+                    | "talqor_list_set"
+                    | "talqor_list_pop"
+                    | "talqor_list_clear" => {
+                        let list = match args.first().map(|a| &a.kind) {
+                            Some(LowOperandKind::Value(id)) => Some(*id),
+                            _ => None,
+                        };
+                        Some(WriteKind::ListSlot { list })
+                    }
+                    "talqor_task_set_local_ptr" | "talqor_task_set_awaiting" => {
+                        let task = match args.first().map(|a| &a.kind) {
+                            Some(LowOperandKind::Value(id)) => Some(*id),
+                            _ => None,
+                        };
+                        Some(WriteKind::TaskSlot { task })
+                    }
+                    _ => None,
+                },
+                LowCallee::Direct(_) => {
+                    let has_mutating_arg = (0..args.len()).any(|i| arg_may_mutate(abi, i));
+                    has_mutating_arg.then_some(WriteKind::MutatingCall {
+                        args,
+                        abi,
+                        unknown_callee: false,
+                    })
+                }
+                LowCallee::Virtual { .. } | LowCallee::Closure(_) => Some(WriteKind::MutatingCall {
+                    args,
+                    abi,
+                    unknown_callee: true,
+                }),
+            },
+            _ => None,
+        };
+
+        let Some(write_kind) = write_kind else {
+            return;
+        };
+
+        let mutating_call_aliases_any = |call_args: &[LowOperand],
+                                         call_abi: &CallAbi,
+                                         unknown_callee: bool,
+                                         owners: &[Option<LowValueId>]|
+         -> bool {
+            if unknown_callee {
+                return true;
+            }
+            for (idx, arg) in call_args.iter().enumerate() {
+                if !arg_may_mutate(call_abi, idx) {
+                    continue;
+                }
+                if let LowOperandKind::Value(aid) = arg.kind {
+                    if owners
+                        .iter()
+                        .any(|owner| owner.is_none_or(|p| self.values_may_alias_for_r8c(p, aid)))
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+
+        let mut to_sever: Vec<LowValueId> = Vec::new();
+        for (&val_id, &lin_state) in state.iter() {
+            if lin_state != LinState::Borrowed(0) {
+                continue;
+            }
+            let Some(def_inst) = self.inst_defining_stripped(val_id) else {
+                continue;
+            };
+            let LowOp::Call {
+                callee: def_callee,
+                args: def_args,
+                abi: def_abi,
+            } = &def_inst.op
+            else {
+                continue;
+            };
+
+            let mut severed = false;
+            match def_callee {
+                LowCallee::Runtime(name) if name == "talqor_intrinsic_mem_load_i64" => {
+                    let parent = match def_args.first().map(|a| &a.kind) {
+                        Some(LowOperandKind::Value(id)) => Some(*id),
+                        _ => None,
+                    };
+                    let load_off = def_args.get(1).and_then(|op| self.resolve_const_int(op));
+                    match &write_kind {
+                        WriteKind::ObjField { recv, byte_offset } => {
+                            let off_may_match = match (load_off, *byte_offset) {
+                                (Some(lo), Some(wo)) => lo == wo,
+                                _ => true,
+                            };
+                            let recv_may_alias = match (parent, *recv) {
+                                (Some(p), Some(r)) => self.values_may_alias_for_r8c(p, r),
+                                _ => true,
+                            };
+                            if off_may_match && recv_may_alias {
+                                severed = true;
+                            }
+                        }
+                        WriteKind::MutatingCall {
+                            args: call_args,
+                            abi: call_abi,
+                            unknown_callee,
+                        } => {
+                            if mutating_call_aliases_any(
+                                call_args,
+                                call_abi,
+                                *unknown_callee,
+                                &[parent],
+                            ) {
+                                severed = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                LowCallee::Runtime(name) if name == "talqor_intrinsic_typed_list_load_i64" => {
+                    let parent = match def_args.first().map(|a| &a.kind) {
+                        Some(LowOperandKind::Value(id)) => Some(*id),
+                        _ => None,
+                    };
+                    match &write_kind {
+                        WriteKind::ListSlot { list } => {
+                            if match (parent, *list) {
+                                (Some(p), Some(l)) => self.values_may_alias_for_r8c(p, l),
+                                _ => true,
+                            } {
+                                severed = true;
+                            }
+                        }
+                        WriteKind::MutatingCall {
+                            args: call_args,
+                            abi: call_abi,
+                            unknown_callee,
+                        } => {
+                            if mutating_call_aliases_any(
+                                call_args,
+                                call_abi,
+                                *unknown_callee,
+                                &[parent],
+                            ) {
+                                severed = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                LowCallee::Runtime(name) if is_borrowed_runtime_getter(name) => {
+                    let parent = match def_args.first().map(|a| &a.kind) {
+                        Some(LowOperandKind::Value(id)) => Some(*id),
+                        _ => None,
+                    };
+                    match &write_kind {
+                        WriteKind::TaskSlot { task } => {
+                            if match (parent, *task) {
+                                (Some(p), Some(t)) => self.values_may_alias_for_r8c(p, t),
+                                _ => true,
+                            } {
+                                severed = true;
+                            }
+                        }
+                        WriteKind::MutatingCall {
+                            args: call_args,
+                            abi: call_abi,
+                            unknown_callee,
+                        } => {
+                            if mutating_call_aliases_any(
+                                call_args,
+                                call_abi,
+                                *unknown_callee,
+                                &[parent],
+                            ) {
+                                severed = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ if matches!(def_abi.return_ownership, ReturnOwnership::Borrowed { .. }) => {
+                    let owners: Vec<Option<LowValueId>> = self
+                        .borrowed_roots_of(val_id)
+                        .into_iter()
+                        .map(Some)
+                        .collect();
+                    match &write_kind {
+                        WriteKind::ObjField { recv, .. } => {
+                            if recv.is_none_or(|r| {
+                                owners
+                                    .iter()
+                                    .any(|o| o.is_none_or(|p| self.values_may_alias_for_r8c(p, r)))
+                            }) {
+                                severed = true;
+                            }
+                        }
+                        WriteKind::ListSlot { list } => {
+                            if list.is_none_or(|l| {
+                                owners
+                                    .iter()
+                                    .any(|o| o.is_none_or(|p| self.values_may_alias_for_r8c(p, l)))
+                            }) {
+                                severed = true;
+                            }
+                        }
+                        WriteKind::TaskSlot { task } => {
+                            if task.is_none_or(|t| {
+                                owners
+                                    .iter()
+                                    .any(|o| o.is_none_or(|p| self.values_may_alias_for_r8c(p, t)))
+                            }) {
+                                severed = true;
+                            }
+                        }
+                        WriteKind::MutatingCall {
+                            args: call_args,
+                            abi: call_abi,
+                            unknown_callee,
+                        } => {
+                            if mutating_call_aliases_any(
+                                call_args,
+                                call_abi,
+                                *unknown_callee,
+                                &owners,
+                            ) {
+                                severed = true;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+
+            if severed {
+                to_sever.push(val_id);
+            }
+        }
+        for val_id in to_sever {
+            state.insert(val_id, LinState::Severed);
+        }
     }
 
     fn is_borrowed_call_result(&self, id: LowValueId) -> bool {
@@ -4766,10 +5172,16 @@ impl<'a> LowVerifier<'a> {
         out_states: &[Option<HashMap<LowValueId, LinState>>],
     ) -> Option<LowValueId> {
         let start = self.strip_copy_aliases(id);
-        let start_state = state
+        let mut start_state = state
             .get(&start)
             .copied()
             .unwrap_or_else(|| self.initial_lin_state(start));
+        // If `start` was also marked `Severed` by a move-call carrying `Capture`, still check
+        // whether its backing owner was `Consumed`/`MaybeConsumed` first for the most specific R8c error.
+        if start_state == LinState::Severed && self.initial_lin_state(start) == LinState::Borrowed(0)
+        {
+            start_state = LinState::Borrowed(0);
+        }
         if start_state != LinState::Borrowed(0) {
             return None;
         }
@@ -4783,7 +5195,7 @@ impl<'a> LowVerifier<'a> {
             for owner in self.borrowed_roots_of(root) {
                 if matches!(
                     state.get(&owner),
-                    Some(LinState::Consumed | LinState::MaybeConsumed)
+                    Some(LinState::Consumed | LinState::MaybeConsumed | LinState::Severed)
                 ) {
                     return Some(owner);
                 }
@@ -5157,9 +5569,22 @@ impl<'a> LowVerifier<'a> {
         else {
             return Vec::new();
         };
-        let LowOp::Call { args, abi, .. } = &inst.op else {
+        let LowOp::Call { callee, args, abi } = &inst.op else {
             return Vec::new();
         };
+        if matches!(
+            callee,
+            LowCallee::Runtime(name)
+                if matches!(
+                    name.as_str(),
+                    "talqor_intrinsic_mem_load_i64" | "talqor_intrinsic_typed_list_load_i64"
+                )
+        ) {
+            return match args.first().map(|a| &a.kind) {
+                Some(LowOperandKind::Value(arg_id)) => vec![self.strip_copy_aliases(*arg_id)],
+                _ => Vec::new(),
+            };
+        }
         match abi.return_ownership {
             ReturnOwnership::Borrowed {
                 param_index: Some(k),
@@ -5361,6 +5786,11 @@ impl<'a> LowVerifier<'a> {
                             "R8c dangling use of unretained borrowed value v{id} (root v{root}) after owner v{owner} was consumed at b{}:{}",
                             loc.0, loc.1
                         ));
+                    } else if matches!(state.get(&root), Some(LinState::Severed)) {
+                        err = Some(format!(
+                            "R8c dangling use of unretained borrowed value v{id} (root v{root}) after backing parent slot may have been overwritten/severed at b{}:{}",
+                            loc.0, loc.1
+                        ));
                     }
                 }
             });
@@ -5430,7 +5860,7 @@ impl<'a> LowVerifier<'a> {
                             }
                             LinState::Consumed
                         }
-                        other @ (LinState::Consumed | LinState::MaybeConsumed) => {
+                        other @ (LinState::Consumed | LinState::MaybeConsumed | LinState::Severed) => {
                             if check_errors {
                                 return Err(Self::error(
                                     self.function,
@@ -5511,8 +5941,35 @@ impl<'a> LowVerifier<'a> {
                         }
                     }
                 }
+                if let Some(moved_id) = self.store_move_consumed_operand(inst) {
+                    let root = self.strip_copy_aliases(moved_id);
+                    if self.is_linear_tracked_root(root) {
+                        let cur = *state.get(&root).unwrap_or(&self.initial_lin_state(root));
+                        let next = match cur {
+                            LinState::Owned(c) if c > 1 => LinState::Owned(c - 1),
+                            LinState::Owned(_) => LinState::Consumed,
+                            LinState::Borrowed(c) if c >= 1 => LinState::Borrowed(c - 1),
+                            LinState::Borrowed(_) => LinState::Consumed,
+                            other @ (LinState::Consumed | LinState::MaybeConsumed | LinState::Severed) => {
+                                if check_errors {
+                                    return Err(Self::error(
+                                        self.function,
+                                        format!(
+                                            "R8 double consumption via StoreMove of value v{moved_id} (root v{root}) at b{}:{}",
+                                            loc.0, loc.1
+                                        ),
+                                    ));
+                                }
+                                other
+                            }
+                        };
+                        state.insert(root, next);
+                    }
+                }
             }
         }
+
+        self.sever_aliasing_slot_borrows(inst, state);
 
         if self.strip_copy_aliases(inst.result) == inst.result
             && self.is_linear_tracked_root(inst.result)
@@ -5951,6 +6408,11 @@ impl<'a> LowVerifier<'a> {
                             "R8c dangling use of unretained borrowed value v{id} (root v{root}) after owner v{owner} was consumed at b{} terminator",
                             block.id
                         ));
+                    } else if matches!(state.get(&root), Some(LinState::Severed)) {
+                        err = Some(format!(
+                            "R8c dangling use of unretained borrowed value v{id} (root v{root}) after backing parent slot may have been overwritten/severed at b{} terminator",
+                            block.id
+                        ));
                     }
                 }
             });
@@ -6020,6 +6482,11 @@ impl<'a> LowVerifier<'a> {
                             {
                                 return self.fail(format!(
                                     "R8c dangling use of unretained borrowed value v{id} (root v{root}) after owner v{owner} was consumed on edge b{}->b{} phi v{}",
+                                    block.id, succ, param.value
+                                ));
+                            } else if matches!(state.get(&root), Some(LinState::Severed)) {
+                                return self.fail(format!(
+                                    "R8c dangling use of unretained borrowed value v{id} (root v{root}) after backing parent slot may have been overwritten/severed on edge b{}->b{} phi v{}",
                                     block.id, succ, param.value
                                 ));
                             }
@@ -7179,6 +7646,7 @@ fn ty_is_open_scc(ty: &TyKind, layouts: &BTreeMap<String, MirTypeLayout>) -> boo
 enum LinState {
     Owned(u16),
     Borrowed(u16),
+    Severed,
     Consumed,
     MaybeConsumed,
 }
@@ -7189,6 +7657,7 @@ impl LinState {
             (a, b) if a == b => a,
             (Self::Consumed | Self::MaybeConsumed, _)
             | (_, Self::Consumed | Self::MaybeConsumed) => Self::MaybeConsumed,
+            (Self::Severed, _) | (_, Self::Severed) => Self::Severed,
             (Self::Owned(a), Self::Owned(b)) => Self::Owned(a.min(b)),
             (Self::Borrowed(a), Self::Borrowed(b)) => Self::Borrowed(a.min(b)),
             (Self::Owned(a), Self::Borrowed(b)) | (Self::Borrowed(b), Self::Owned(a)) => {
@@ -11240,6 +11709,7 @@ mod tests {
             LinState::Borrowed(0),
             LinState::Borrowed(1),
             LinState::Borrowed(2),
+            LinState::Severed,
             LinState::Consumed,
             LinState::MaybeConsumed,
         ];

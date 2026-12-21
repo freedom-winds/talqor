@@ -437,6 +437,27 @@ theorem theorem_6_2_post_phase3_dfvs {G G' : MultiGraph α ι} {D W_live : α �
     IsDFVS G' (fun v => dfsFvsSurvivors S F W_live v ∧ v ∈ G'.verts) :=
   lemma_2_2_deletion_monotonicity_inter (theorem_6_2_dfsFvs_admissible S F hW_dfvs).2 hsub
 
+/-- **Theorem 6.2(4) (Non-Empty Witness Preservation on Any Cyclic Survivor)**:
+    Whenever `G[D]` contains any cyclic vertex `u` (e.g., a surviving live or unreachable cycle)
+    and `W_live` is a DFVS of `G[D]`, DFS-FVS compression retains at least one witness in
+    `u`'s non-trivial SCC (`1 ≤ |W'_surv,fvs|`), so compression never falsely empties `S_old`
+    when cyclic survivors remain (supporting Theorem 5.13 instantiation of 5.12 / `FairF2_W`). -/
+theorem theorem_6_2_dfsFvs_nonempty_of_cyclic {G : MultiGraph α ι} {D W_live : α → Prop}
+    [DecidablePred D] [DecidablePred W_live]
+    (S : SCCDecomp (inducedSubgraph G D))
+    (F : DFSForest (inducedSubgraph G D))
+    (hW_dfvs : IsDFVS (inducedSubgraph G D) W_live)
+    {u : α} (hcyc : Cyclic (inducedSubgraph G D) u) :
+    (∃ w ∈ (inducedSubgraph G D).verts, SameSCC (inducedSubgraph G D) u w ∧
+      dfsFvsSurvivors S F W_live w) ∧
+    1 ≤ card (inducedSubgraph G D) (dfsFvsSurvivors S F W_live) := by
+  have hadm := theorem_6_2_dfsFvs_admissible S F hW_dfvs
+  obtain ⟨C, huC⟩ := exists_simpleCycle_through_of_cyclic hcyc
+  obtain ⟨w, hwC, hwSel⟩ := (isDFVS_iff_hits_all_simpleCycles _ _).mp hadm.2 C
+  have hwV : w ∈ (inducedSubgraph G D).verts := C.verts_mem_graph hwC
+  refine ⟨⟨w, hwV, C.all_sameSCC huC hwC, hwSel⟩, ?_⟩
+  exact (cardIn_pos_iff (V := (inducedSubgraph G D).verts)).mpr ⟨w, hwV, hwSel⟩
+
 end MajorGcDfsFvs
 
 /-! ## 6.3 Mechanized Counterexamples for Experimental Single-Rep `--sscc-compress-scc` (`SPEC.md` §6.2) -/

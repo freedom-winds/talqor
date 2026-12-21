@@ -142,6 +142,349 @@ theorem gammaO_unique_inDeg_zero {TG : TypeGraph} {σ : SafeState} {u : ObjId}
       inDeg (σ.G_heap TG) u = 0 ∧ σ.roots u = 1 ∧ r.hasWeak = false := by
   rcases hst with rfl | rfl <;> exact h u rfl
 
+/-! ### 4.1.1 Ownership Lattice `join`, Order Laws, Height-6 Loop Fixpoint, and
+    Clean Separation of Value Concretization (`gammaO_val`) vs. Linear-Use Admissibility -/
+
+/-- Height rank of each element of `O_bot` (bounded above by `6`). -/
+def OwnershipState.rank : OwnershipState → Nat
+  | .bottom => 0
+  | .fresh => 1
+  | .immortal => 1
+  | .uniqueOwned => 2
+  | .owned => 3
+  | .shared => 4
+  | .borrowed => 5
+  | .consumed => 6
+
+/-- Exact least upper bound (`join`, `⊔`) on the height-6 ownership lattice `O_bot`.
+    Note `immortal ⊔ fresh = immortal ⊔ uniqueOwned = immortal ⊔ owned = shared`, while all
+    elements along the main chain `bottom ⊑ fresh ⊑ uniqueOwned ⊑ owned ⊑ shared ⊑ borrowed ⊑ consumed`
+    join to the higher element. -/
+def OwnershipState.join : OwnershipState → OwnershipState → OwnershipState
+  | .bottom, b => b
+  | a, .bottom => a
+  | .consumed, _ => .consumed
+  | _, .consumed => .consumed
+  | .borrowed, _ => .borrowed
+  | _, .borrowed => .borrowed
+  | .shared, _ => .shared
+  | _, .shared => .shared
+  | .immortal, .immortal => .immortal
+  | .immortal, _ => .shared
+  | _, .immortal => .shared
+  | .owned, _ => .owned
+  | _, .owned => .owned
+  | .uniqueOwned, _ => .uniqueOwned
+  | _, .uniqueOwned => .uniqueOwned
+  | .fresh, .fresh => .fresh
+
+theorem OwnershipState.le_refl (a : OwnershipState) : a.le a := by
+  cases a <;> trivial
+
+theorem OwnershipState.le_antisymm {a b : OwnershipState} (h1 : a.le b) (h2 : b.le a) : a = b := by
+  cases a <;> cases b <;> simp only [OwnershipState.le] at h1 h2 <;> first | rfl | exact False.elim h1 | exact False.elim h2
+
+theorem OwnershipState.le_trans {a b c : OwnershipState} (h1 : a.le b) (h2 : b.le c) : a.le c := by
+  cases a <;> cases b <;> cases c <;> simp only [OwnershipState.le] at h1 h2 ⊢ <;>
+    first | trivial | exact False.elim h1 | exact False.elim h2
+
+theorem OwnershipState.le_join_left (a b : OwnershipState) : a.le (a.join b) := by
+  cases a <;> cases b <;> trivial
+
+theorem OwnershipState.le_join_right (a b : OwnershipState) : b.le (a.join b) := by
+  cases a <;> cases b <;> trivial
+
+theorem OwnershipState.join_le {a b c : OwnershipState} (ha : a.le c) (hb : b.le c) :
+    (a.join b).le c := by
+  cases a <;> cases b <;> cases c <;> simp only [OwnershipState.le, OwnershipState.join] at ha hb ⊢ <;>
+    first | trivial | exact False.elim ha | exact False.elim hb
+
+theorem OwnershipState.join_comm (a b : OwnershipState) : a.join b = b.join a := by
+  cases a <;> cases b <;> rfl
+
+theorem OwnershipState.join_assoc (a b c : OwnershipState) : (a.join b).join c = a.join (b.join c) := by
+  cases a <;> cases b <;> cases c <;> rfl
+
+theorem OwnershipState.join_idem (a : OwnershipState) : a.join a = a := by
+  cases a <;> rfl
+
+theorem OwnershipState.rank_le_six (a : OwnershipState) : a.rank ≤ 6 := by
+  cases a <;> decide
+
+theorem OwnershipState.rank_le_of_le {a b : OwnershipState} (h : a.le b) : a.rank ≤ b.rank := by
+  cases a <;> cases b <;> simp only [OwnershipState.le] at h <;> first | decide | exact False.elim h
+
+theorem OwnershipState.rank_lt_of_le_ne {a b : OwnershipState} (h : a.le b) (hne : a ≠ b) :
+    a.rank < b.rank := by
+  cases a <;> cases b <;> simp only [OwnershipState.le] at h <;>
+    first | exact absurd rfl hne | decide | exact False.elim h
+
+/-- Abstract ownership environment mapping `n` SSA registers to `OwnershipState`. -/
+abbrev OwnershipEnv (n : Nat) := Fin n → OwnershipState
+
+def OwnershipEnv.bot (n : Nat) : OwnershipEnv n := fun _ => .bottom
+
+def OwnershipEnv.le {n : Nat} (e₁ e₂ : OwnershipEnv n) : Prop :=
+  ∀ i : Fin n, (e₁ i).le (e₂ i)
+
+def OwnershipEnv.join {n : Nat} (e₁ e₂ : OwnershipEnv n) : OwnershipEnv n :=
+  fun i => (e₁ i).join (e₂ i)
+
+def OwnershipEnv.sumFin : {n : Nat} → (Fin n → Nat) → Nat
+  | 0, _ => 0
+  | _ + 1, f => f ⟨0, Nat.zero_lt_succ _⟩ + sumFin (fun i => f i.succ)
+
+/-- Sum of lattice heights across all `n` registers (`≤ 6 * n`). -/
+def OwnershipEnv.totalRank {n : Nat} (e : OwnershipEnv n) : Nat :=
+  OwnershipEnv.sumFin (fun i => (e i).rank)
+
+private theorem sumFin_le : ∀ {n : Nat} {f g : Fin n → Nat},
+    (∀ i, f i ≤ g i) → OwnershipEnv.sumFin f ≤ OwnershipEnv.sumFin g
+  | 0, _, _, _ => Nat.le_refl 0
+  | _ + 1, _, _, h =>
+    Nat.add_le_add (h ⟨0, Nat.zero_lt_succ _⟩) (sumFin_le (fun i => h i.succ))
+
+private theorem sumFin_lt_of_le_of_lt : ∀ {n : Nat} {f g : Fin n → Nat},
+    (∀ i, f i ≤ g i) → (∃ i, f i < g i) → OwnershipEnv.sumFin f < OwnershipEnv.sumFin g
+  | 0, _, _, _, ⟨i, _⟩ => Fin.elim0 i
+  | _ + 1, f, g, hle, ⟨i, hilt⟩ => by
+    refine Fin.cases ?_ ?_ i hilt
+    · intro h0
+      have h0' : f ⟨0, Nat.zero_lt_succ _⟩ < g ⟨0, Nat.zero_lt_succ _⟩ := h0
+      have hrest := sumFin_le (f := fun j => f j.succ) (g := fun j => g j.succ) (fun j => hle j.succ)
+      change f ⟨0, _⟩ + OwnershipEnv.sumFin (fun j => f j.succ) < g ⟨0, _⟩ + OwnershipEnv.sumFin (fun j => g j.succ)
+      omega
+    · intro j hj
+      have h0 := hle ⟨0, Nat.zero_lt_succ _⟩
+      have hrest := sumFin_lt_of_le_of_lt (f := fun k => f k.succ) (g := fun k => g k.succ)
+        (fun k => hle k.succ) ⟨j, hj⟩
+      change f ⟨0, _⟩ + OwnershipEnv.sumFin (fun k => f k.succ) < g ⟨0, _⟩ + OwnershipEnv.sumFin (fun k => g k.succ)
+      omega
+
+private theorem sumFin_le_mul : ∀ {n : Nat} {f : Fin n → Nat} {c : Nat},
+    (∀ i, f i ≤ c) → OwnershipEnv.sumFin f ≤ c * n
+  | 0, _, _, _ => Nat.le_refl 0
+  | n + 1, f, c, h => by
+    have h0 := h ⟨0, Nat.zero_lt_succ n⟩
+    have hr := sumFin_le_mul (f := fun i : Fin n => f i.succ) (c := c) (fun i => h i.succ)
+    change f ⟨0, _⟩ + OwnershipEnv.sumFin (fun i : Fin n => f i.succ) ≤ c * (n + 1)
+    rw [Nat.mul_succ]
+    omega
+
+theorem OwnershipEnv.totalRank_le {n : Nat} (e : OwnershipEnv n) : e.totalRank ≤ 6 * n :=
+  sumFin_le_mul (fun i => (e i).rank_le_six)
+
+theorem OwnershipEnv.totalRank_lt_of_le_ne {n : Nat} {e₁ e₂ : OwnershipEnv n}
+    (hle : OwnershipEnv.le e₁ e₂) (hne : e₁ ≠ e₂) : e₁.totalRank < e₂.totalRank := by
+  have hex : ∃ i : Fin n, e₁ i ≠ e₂ i :=
+    Classical.byContradiction fun hno => hne (funext fun i =>
+      Classical.byContradiction fun hne_i => hno ⟨i, hne_i⟩)
+  obtain ⟨i, hi⟩ := hex
+  exact sumFin_lt_of_le_of_lt
+    (fun j => OwnershipState.rank_le_of_le (hle j))
+    ⟨i, OwnershipState.rank_lt_of_le_ne (hle i) hi⟩
+
+/-- Kleene iteration for loop fixpoint computation on `OwnershipEnv n`. -/
+def ownershipIter {n : Nat} (F : OwnershipEnv n → OwnershipEnv n) : Nat → OwnershipEnv n → OwnershipEnv n
+  | 0, e => e
+  | k + 1, e => F (ownershipIter F k e)
+
+/-- Canonical least-fixpoint operator for finite-register ownership dataflow loops
+    (guaranteed to converge in at most `6 * n` iterations). -/
+def ownershipLoopFixpoint {n : Nat} (F : OwnershipEnv n → OwnershipEnv n) : OwnershipEnv n :=
+  ownershipIter F (6 * n) (OwnershipEnv.bot n)
+
+theorem ownershipIter_ascending {n : Nat} {F : OwnershipEnv n → OwnershipEnv n}
+    (hmono : ∀ e₁ e₂, OwnershipEnv.le e₁ e₂ → OwnershipEnv.le (F e₁) (F e₂)) :
+    ∀ k, OwnershipEnv.le (ownershipIter F k (OwnershipEnv.bot n))
+                         (ownershipIter F (k + 1) (OwnershipEnv.bot n))
+  | 0 => fun _ => trivial
+  | k + 1 => hmono _ _ (ownershipIter_ascending hmono k)
+
+theorem ownershipIter_stable_of_eq {n : Nat} {F : OwnershipEnv n → OwnershipEnv n}
+    {k : Nat} (heq : ownershipIter F k (OwnershipEnv.bot n) = ownershipIter F (k + 1) (OwnershipEnv.bot n)) :
+    ∀ d, ownershipIter F (k + d) (OwnershipEnv.bot n) = ownershipIter F k (OwnershipEnv.bot n)
+  | 0 => rfl
+  | d + 1 => by
+    change F (ownershipIter F (k + d) (OwnershipEnv.bot n)) = ownershipIter F k (OwnershipEnv.bot n)
+    rw [ownershipIter_stable_of_eq heq d]
+    exact heq.symm
+
+private theorem ownershipIter_rank_ge_of_strict {n : Nat} {F : OwnershipEnv n → OwnershipEnv n}
+    (hmono : ∀ e₁ e₂, OwnershipEnv.le e₁ e₂ → OwnershipEnv.le (F e₁) (F e₂)) :
+    ∀ k, (∀ j < k, ownershipIter F j (OwnershipEnv.bot n) ≠ ownershipIter F (j + 1) (OwnershipEnv.bot n)) →
+      k ≤ (ownershipIter F k (OwnershipEnv.bot n)).totalRank
+  | 0, _ => Nat.zero_le _
+  | k + 1, hstrict => by
+    have hprev := ownershipIter_rank_ge_of_strict hmono k (fun j hj => hstrict j (Nat.lt_succ_of_lt hj))
+    have hlt := OwnershipEnv.totalRank_lt_of_le_ne (ownershipIter_ascending hmono k) (hstrict k (Nat.lt_succ_self k))
+    omega
+
+/-- **Ownership Loop-Fixpoint Convergence & Least-Fixpoint Soundness**:
+    For every monotone dataflow transfer `F : OwnershipEnv n → OwnershipEnv n` over `O_bot^n`
+    (combining transfer rules with `OwnershipEnv.join` at loop headers), Kleene iteration from
+    `OwnershipEnv.bot n` stabilizes to the exact least fixpoint in at most `6 * n` steps. -/
+theorem ownership_loop_fixpoint_sound {n : Nat} {F : OwnershipEnv n → OwnershipEnv n}
+    (hmono : ∀ e₁ e₂, OwnershipEnv.le e₁ e₂ → OwnershipEnv.le (F e₁) (F e₂)) :
+    F (ownershipLoopFixpoint F) = ownershipLoopFixpoint F ∧
+    ∀ x : OwnershipEnv n, OwnershipEnv.le (F x) x → OwnershipEnv.le (ownershipLoopFixpoint F) x := by
+  have hex_eq : ∃ j ≤ 6 * n,
+      ownershipIter F j (OwnershipEnv.bot n) = ownershipIter F (j + 1) (OwnershipEnv.bot n) := by
+    refine Classical.byContradiction fun hno => ?_
+    have hstrict : ∀ j < 6 * n + 1,
+        ownershipIter F j (OwnershipEnv.bot n) ≠ ownershipIter F (j + 1) (OwnershipEnv.bot n) :=
+      fun j hj heq => hno ⟨j, Nat.le_of_lt_succ hj, heq⟩
+    have hge := ownershipIter_rank_ge_of_strict hmono (6 * n + 1) hstrict
+    have hle := OwnershipEnv.totalRank_le (ownershipIter F (6 * n + 1) (OwnershipEnv.bot n))
+    omega
+  obtain ⟨j, hj_le, hj_eq⟩ := hex_eq
+  have hfix : F (ownershipLoopFixpoint F) = ownershipLoopFixpoint F := by
+    have h1 := ownershipIter_stable_of_eq hj_eq (6 * n - j)
+    have h2 := ownershipIter_stable_of_eq hj_eq (6 * n - j + 1)
+    have heq1 : j + (6 * n - j) = 6 * n := by omega
+    have heq2 : j + (6 * n - j + 1) = 6 * n + 1 := by omega
+    rw [heq1] at h1
+    rw [heq2] at h2
+    exact h2.trans h1.symm
+  have hleast : ∀ x : OwnershipEnv n, OwnershipEnv.le (F x) x →
+      ∀ k, OwnershipEnv.le (ownershipIter F k (OwnershipEnv.bot n)) x := by
+    intro x hpost k
+    induction k with
+    | zero => exact fun _ => trivial
+    | succ k ih =>
+      intro i
+      exact OwnershipState.le_trans (hmono _ _ ih i) (hpost i)
+  exact ⟨hfix, fun x hpost => hleast x hpost (6 * n)⟩
+
+/-- **Monotone Value Concretization `gammaO_val`** (cleanly separated from linear-use admissibility):
+    Maps every `OwnershipState` — INCLUDING `.consumed` as the unconstrained top (`True`) — to its
+    runtime heap-invariant predicate, making `gammaO_val` unconditionally monotone over all of `O_bot`:
+    - `bottom`: uninhabited (`False`);
+    - `fresh` / `uniqueOwned`: ARC object with `rc = 1, inDeg = 0, roots = 1, hasWeak = false`;
+    - `owned`: ARC object with `inDeg = 0, roots ≥ 1, hasWeak = false`;
+    - `shared`: live heap object with `rc ≥ 1` (arbitrary `inDeg`, `roots`, `hasWeak`);
+    - `immortal`: static immortal leaf literal with zero strong slots;
+    - `borrowed`: live heap object `o ∈ σ.liveIds` (no constraint on `inDeg` or `roots`);
+    - `consumed`: `True` (all heap/ownership guarantees lost after linear consumption). -/
+def gammaO_val (TG : TypeGraph) (σ : SafeState) (v : Val) : OwnershipState → Prop
+  | .bottom => False
+  | .fresh =>
+      ∀ o, v = Val.ptr o →
+        ∃ r, σ.heap o = some r ∧ r.immortal = false ∧ r.rc = 1 ∧
+          inDeg (σ.G_heap TG) o = 0 ∧ σ.roots o = 1 ∧ r.hasWeak = false
+  | .uniqueOwned =>
+      ∀ o, v = Val.ptr o →
+        ∃ r, σ.heap o = some r ∧ r.immortal = false ∧ r.rc = 1 ∧
+          inDeg (σ.G_heap TG) o = 0 ∧ σ.roots o = 1 ∧ r.hasWeak = false
+  | .owned =>
+      ∀ o, v = Val.ptr o →
+        ∃ r, σ.heap o = some r ∧ r.immortal = false ∧
+          inDeg (σ.G_heap TG) o = 0 ∧ σ.roots o ≥ 1 ∧ r.hasWeak = false
+  | .shared =>
+      ∀ o, v = Val.ptr o →
+        ∃ r, σ.heap o = some r ∧ r.rc ≥ 1
+  | .immortal =>
+      ∀ o, v = Val.ptr o →
+        ∃ r, σ.heap o = some r ∧ r.immortal = true ∧
+          TG.isLeaf r.ty = true ∧ TG.strongSlots r.ty = []
+  | .borrowed =>
+      ∀ o, v = Val.ptr o → o ∈ σ.liveIds
+  | .consumed => True
+
+/-- **Unconditional Monotonicity of `gammaO_val`** across the ENTIRE ownership lattice `O_bot`
+    (including `Borrowed ⊑ Consumed` without side conditions). -/
+theorem gammaO_val_mono {TG : TypeGraph} {σ : SafeState} (hwf : WF TG σ) {v : Val}
+    {st1 st2 : OwnershipState} (hle : st1.le st2) (h1 : gammaO_val TG σ v st1) :
+    gammaO_val TG σ v st2 := by
+  cases st1 <;> cases st2 <;> simp only [OwnershipState.le] at hle
+  all_goals first
+    | exact False.elim hle
+    | exact False.elim h1
+    | trivial
+    | exact h1
+    | (intro o ho
+       obtain ⟨r, hr, hrest⟩ := h1 o ho
+       first
+         | exact ⟨r, hr, hrest.1, hrest.2.2.1, by omega, hrest.2.2.2.2⟩
+         | exact ⟨r, hr, hwf.i2_live_pos o r hr⟩
+         | exact (σ.heap_dom o).mp (by simp [hr]))
+
+/-- `gammaO_val` agrees identically with `gammaO` on all non-`consumed` states. -/
+theorem gammaO_val_iff_gammaO_of_ne_consumed {TG : TypeGraph} {σ : SafeState} {v : Val}
+    {st : OwnershipState} (hne : st ≠ .consumed) :
+    gammaO_val TG σ v st ↔ gammaO TG σ v st := by
+  cases st with
+  | consumed => exact absurd rfl hne
+  | bottom | fresh | uniqueOwned | owned | shared | immortal | borrowed => exact Iff.rfl
+
+/-- Join soundness for `gammaO_val`: merging two control-flow paths preserves value concretization. -/
+theorem gammaO_val_join_sound {TG : TypeGraph} {σ : SafeState} (hwf : WF TG σ) {v : Val}
+    {st1 st2 : OwnershipState} (h : gammaO_val TG σ v st1 ∨ gammaO_val TG σ v st2) :
+    gammaO_val TG σ v (st1.join st2) :=
+  h.elim
+    (fun h1 => gammaO_val_mono hwf (OwnershipState.le_join_left st1 st2) h1)
+    (fun h2 => gammaO_val_mono hwf (OwnershipState.le_join_right st1 st2) h2)
+
+/-- **Separate Linear-Use Admissibility Judgment (`LinearUseAdmissible`)**:
+    Cleanly orthogonal to the lattice value concretization `gammaO_val`. Governs whether an SSA
+    operand `v` in ownership state `st` may legally be read/used at safe point `σ`:
+    - `consumed`: **unconditionally prohibited** (`False`), resolving the `Borrowed ⊑ Consumed` tension;
+    - `borrowed`: **explicitly requires a live anchor** `hasLiveAnchor` (e.g., R8c dominating owning
+      path `SafeState.Reach_heap TG σ o`) in addition to liveness `o ∈ σ.liveIds`;
+    - `fresh` / `uniqueOwned` / `owned`: self-anchored by a live owning root (`σ.roots o ≥ 1`);
+    - `shared`: live heap object with `rc ≥ 1`;
+    - `immortal`: live immortal literal (`r.immortal = true`). -/
+def LinearUseAdmissible (_TG : TypeGraph) (σ : SafeState) (v : Val)
+    (st : OwnershipState) (hasLiveAnchor : Prop) : Prop :=
+  match st with
+  | .bottom => False
+  | .fresh | .uniqueOwned | .owned => ∀ o, v = Val.ptr o → σ.roots o ≥ 1
+  | .shared => ∀ o, v = Val.ptr o → ∃ r, σ.heap o = some r ∧ r.rc ≥ 1
+  | .immortal => ∀ o, v = Val.ptr o → ∃ r, σ.heap o = some r ∧ r.immortal = true
+  | .borrowed => hasLiveAnchor ∧ (∀ o, v = Val.ptr o → o ∈ σ.liveIds)
+  | .consumed => False
+
+theorem linearUseAdmissible_consumed_prohibited {TG : TypeGraph} {σ : SafeState} {v : Val}
+    {hasLiveAnchor : Prop} :
+    ¬ LinearUseAdmissible TG σ v .consumed hasLiveAnchor :=
+  id
+
+theorem linearUseAdmissible_borrowed_requires_anchor {TG : TypeGraph} {σ : SafeState} {v : Val}
+    {hasLiveAnchor : Prop} :
+    LinearUseAdmissible TG σ v .borrowed hasLiveAnchor ↔
+      hasLiveAnchor ∧ (∀ o, v = Val.ptr o → o ∈ σ.liveIds) :=
+  Iff.rfl
+
+/-- Every owning/shared/immortal state satisfying `gammaO_val` is directly linear-use admissible
+    without an external anchor; `borrowed` additionally requires `hasLiveAnchor`; `consumed` is
+    never admissible. -/
+theorem gammaO_val_implies_admissible_nonBorrowed {TG : TypeGraph} {σ : SafeState} {v : Val}
+    {st : OwnershipState}
+    (hne_b : st ≠ .borrowed) (hne_c : st ≠ .consumed)
+    (hval : gammaO_val TG σ v st) :
+    LinearUseAdmissible TG σ v st True := by
+  cases st with
+  | bottom => exact False.elim hval
+  | fresh =>
+    intro o ho
+    obtain ⟨_, _, _, _, _, hroot, _⟩ := hval o ho
+    omega
+  | uniqueOwned =>
+    intro o ho
+    obtain ⟨_, _, _, _, _, hroot, _⟩ := hval o ho
+    omega
+  | owned =>
+    intro o ho
+    obtain ⟨_, _, _, _, hroot, _⟩ := hval o ho
+    exact hroot
+  | shared => exact hval
+  | immortal =>
+    intro o ho
+    obtain ⟨r, hr, himm, _, _⟩ := hval o ho
+    exact ⟨r, hr, himm⟩
+  | borrowed => exact absurd rfl hne_b
+  | consumed => exact absurd rfl hne_c
+
 end LatticeAndConcretization
 
 /-! ## 4.2 Lemma 2.4 — Soundness of All Four `MayNotAlias` Proof Rules (Guardrail B) -/
@@ -629,6 +972,175 @@ theorem theorem_2_3_storeMove_elide_preserves_wf {TG : TypeGraph} {σ : SafeStat
     unfold micro1_move; cases y <;> exact ⟨ru, hu, rfl⟩
   exact elided_store_core_preserves_wf hwf hu hslot hy_live hcompat hev
     h1_edges h1_w hu1 rfl _ hpre
+
+/-! ### 4.3.1 Explicit Theorem 4.13 Direct Rule Formulations (`LeafVal`, `DiffScc` via `b_s`,
+    `FreshDisjoint`, and `UniqueOwnedDisjoint`) -/
+
+/-- **Theorem 4.13 (`LeafVal` Direct via Lemma 4.1 / Lemma 2.0)**:
+    Directly invokes `lemma_2_0_cycle_homogeneity_graph` on any simple cycle `C` containing the
+    newly added edge `(u, s, v)` — covering BOTH `u = v` (self-loop, where (C3)'s first disjunct
+    `u = y` would hold vacuously) and `u ≠ v` uniformly! -/
+theorem theorem_4_13_leafVal_direct {TG : TypeGraph} {σ : SafeState} (hwf : WF TG σ)
+    {u v : ObjId} {ru rv : ObjRecord} {s : SlotId}
+    (hu : σ.heap u = some ru) (hv : σ.heap v = some rv)
+    (hcompat : StoreTypeCompat TG σ u (Val.ptr v))
+    (hleaf : gammaR TG σ (Val.ptr v) .leaf) :
+    let hu_mem : u ∈ (σ.G_heap TG).verts := (σ.heap_dom u).mp (by simp [hu])
+    let hv_mem : v ∈ (σ.G_heap TG).verts := (σ.heap_dom v).mp (by simp [hv])
+    IsDFVS (addEdge (σ.G_heap TG) ⟨u, s, v⟩ hu_mem hv_mem) σ.witnesses := by
+  intro hu_mem hv_mem
+  let G' := addEdge (σ.G_heap TG) ⟨u, s, v⟩ hu_mem hv_mem
+  let tyOf : ObjId → TypeId := fun o => match σ.heap o with | some r => r.ty | none => TG.vTop
+  have hsound0 : TypeGraphSound TG (σ.G_heap TG) tyOf := hwf.toTypeGraphSound
+  have hsound' : TypeGraphSound TG G' tyOf := by
+    constructor
+    · intro e he hprim
+      cases mem_addEdge_edges.mp he with
+      | inl heq => subst heq; simp only [tyOf, hu, hv] at hprim ⊢; exact (hcompat ru v rv hu rfl hv).1 hprim
+      | inr hin => exact hsound0.1 e hin hprim
+    · intro e he hnp
+      cases mem_addEdge_edges.mp he with
+      | inl heq => subst heq; simp only [tyOf, hu, hv] at hnp ⊢; exact (hcompat ru v rv hu rfl hv).2 hnp
+      | inr hin => exact hsound0.2 e hin hnp
+  obtain ⟨rv', hrv', hl_or_imm⟩ := hleaf v rfl
+  rw [hv] at hrv'; cases hrv'
+  have hleaf_v : TG.isLeaf rv.ty = true :=
+    hl_or_imm.elim id (fun himm => (hwf.i1_immortal v rv hv himm).1)
+  rw [isDFVS_iff_hits_all_simpleCycles]
+  intro C
+  by_cases he_in : ⟨u, s, v⟩ ∈ C.edges
+  · -- Direct contradiction via Lemma 2.0 (Paper Lemma 4.1) on `v ∈ C.verts` (works even if `u = v`)!
+    exfalso
+    have hv_in_C : v ∈ C.verts := (C.edges_endpoints_mem he_in).2
+    have hv_nl := ((lemma_2_0_cycle_homogeneity_graph hsound' C).1 v hv_in_C).2.1
+    simp only [tyOf, hv] at hv_nl
+    rw [hleaf_v] at hv_nl
+    cases hv_nl
+  · have hsub : ∀ e' ∈ C.edges, e' ∈ (σ.G_heap TG).edges := by
+      intro e' he'
+      cases mem_addEdge_edges.mp (C.edges_in e' he') with
+      | inl heq => exact absurd (heq ▸ he') he_in
+      | inr hin => exact hin
+    let C_old : SimpleCycle (σ.G_heap TG) := {
+      verts := C.verts
+      edges := C.edges
+      nonempty := C.nonempty
+      verts_nodup := C.verts_nodup
+      len_eq := C.len_eq
+      edges_in := hsub
+      edges_chain := C.edges_chain
+    }
+    exact (isDFVS_iff_hits_all_simpleCycles (σ.G_heap TG) σ.witnesses).mp hwf.i5_dfvs C_old
+
+/-- Explicit intermediate declared field type vertex `b_s` witness for `DiffScc`:
+    captures the exact 3-segment path `α_dyn(R') -> b_s ->* α(T_val) ->* α_dyn(V')` in `G_T`
+    (whereas `(I6)` alone only guarantees `b_s ->* α_dyn(V')` without routing through `α(T_val)`). -/
+def DeclaredFieldTypePath (TG : TypeGraph) (R' T_val V' : TypeId) : Prop :=
+  ∃ b_s ∈ TG.graph.verts,
+    Adj TG.graph (TG.alpha R') b_s ∧
+    TG.SimulatedBy (TG.alpha T_val) b_s ∧
+    TG.IsSubtype V' T_val
+
+/-- Subclass inherited-field expansion for receiver static type `T_rx` and value static type `T_val`:
+    every non-primitive concrete subtype `R' <: T_rx` inherits slot `s` with declared field type
+    vertex `b_s ∈ V_T` satisfying `(α_dyn(R'), b_s) ∈ E_T` and `α(T_val) ≼_T b_s`. -/
+def SubclassInheritedFieldExpansion (TG : TypeGraph) (T_rx T_val : TypeId) : Prop :=
+  ∀ R', TG.IsSubtype R' T_rx → TG.isPrimLeaf R' = false →
+    ∃ b_s ∈ TG.graph.verts,
+      Adj TG.graph (TG.alpha R') b_s ∧
+      TG.SimulatedBy (TG.alpha T_val) b_s
+
+/-- Explicit 3-segment path decomposition `α_dyn(R') -> b_s ->* α(T_val) ->* α_dyn(V')`
+    (plus universal collapse `b_s = v_top → sccId(α_dyn(R')) = SCC_ID_UNIVERSAL`). -/
+theorem declaredFieldTypePath_explicit_chain {TG : TypeGraph} {R' T_val V' : TypeId}
+    (hnp_R : TG.isPrimLeaf R' = false) (hnp_val : TG.isPrimLeaf T_val = false)
+    (hpath : DeclaredFieldTypePath TG R' T_val V') :
+    (∃ b_s ∈ TG.graph.verts,
+      Adj TG.graph (TG.alpha R') b_s ∧
+      Reach TG.graph b_s (TG.alpha T_val) ∧
+      Reach TG.graph (TG.alpha T_val) (TG.alpha V') ∧
+      (b_s = TG.vTop → TG.sccId (TG.alpha R') = SCC_ID_UNIVERSAL)) ∧
+    ReachPlus TG.graph (TG.alpha R') (TG.alpha T_val) := by
+  obtain ⟨b_s, hbs_mem, hadj, hsim_val, hsub_V⟩ := hpath
+  have h_bs_val : Reach TG.graph b_s (TG.alpha T_val) :=
+    TG.sim1_subtype_universal_path hsim_val (TG.alpha_mem T_val hnp_val)
+  have h_val_V : Reach TG.graph (TG.alpha T_val) (TG.alpha V') :=
+    TG.subtype_reach hsub_V
+  have h_univ : b_s = TG.vTop → TG.sccId (TG.alpha R') = SCC_ID_UNIVERSAL := by
+    intro htop
+    subst htop
+    exact (TG.sim2_universal_collapse (TG.alpha_mem R' hnp_R)).1.mp (Reach.single hadj)
+  exact ⟨⟨b_s, hbs_mem, hadj, h_bs_val, h_val_V, h_univ⟩, ReachPlus.of_adj_reach hadj h_bs_val⟩
+
+/-- **Theorem 4.13 (`DiffScc` via Explicit Declared Field Vertex `b_s` & Subclass Inherited-Field Expansion)**:
+    Constructs `AcyclicWitnessEvidence.diffScc` and proves `IsDFVS` preservation directly from
+    `SubclassInheritedFieldExpansion TG T_rx T_val` (`α_dyn(R') -> b_s ->* α(T_val) ->* α_dyn(V')`)
+    and subtype-quantified `DiffScc`. -/
+theorem theorem_4_13_diffScc_via_declared_field {TG : TypeGraph} {σ : SafeState} (hwf : WF TG σ)
+    {u v : ObjId} {ru rv : ObjRecord} {s : SlotId} {T_rx T_val : TypeId}
+    (hu : σ.heap u = some ru) (hv : σ.heap v = some rv)
+    (hcompat : StoreTypeCompat TG σ u (Val.ptr v))
+    (hsub_u : TG.IsSubtype ru.ty T_rx)
+    (hsub_v : TG.IsSubtype rv.ty T_val)
+    (hnp_val : TG.isPrimLeaf T_val = false)
+    (hval_ne_univ : TG.sccId (TG.alpha T_val) ≠ SCC_ID_UNIVERSAL)
+    (hinherit : SubclassInheritedFieldExpansion TG T_rx T_val)
+    (hdiff : ∀ R', TG.IsSubtype R' T_rx → TG.isPrimLeaf R' = false →
+      TG.sccId (TG.alpha R') ≠ SCC_ID_UNIVERSAL ∧
+      ¬ (TG.isCyclicScc (TG.sccId (TG.alpha R')) = true ∧
+         TG.isCyclicScc (TG.sccId (TG.alpha T_val)) = true ∧
+         TG.sccId (TG.alpha R') = TG.sccId (TG.alpha T_val))) :
+    let hu_mem : u ∈ (σ.G_heap TG).verts := (σ.heap_dom u).mp (by simp [hu])
+    let hv_mem : v ∈ (σ.G_heap TG).verts := (σ.heap_dom v).mp (by simp [hv])
+    (TG.isPrimLeaf ru.ty = false → DeclaredFieldTypePath TG ru.ty T_val rv.ty) ∧
+    IsDFVS (addEdge (σ.G_heap TG) ⟨u, s, v⟩ hu_mem hv_mem) σ.witnesses := by
+  have hdecl : TG.isPrimLeaf ru.ty = false → DeclaredFieldTypePath TG ru.ty T_val rv.ty := by
+    intro hnp_u
+    obtain ⟨b_s, hbs_mem, hadj, hsim⟩ := hinherit ru.ty hsub_u hnp_u
+    exact ⟨b_s, hbs_mem, hadj, hsim, hsub_v⟩
+  have hev : AcyclicWitnessEvidence TG σ u s (Val.ptr v) := by
+    refine AcyclicWitnessEvidence.diffScc T_rx T_val ru hu hsub_u hnp_val hval_ne_univ ?_ hdiff
+    intro v' hv'
+    cases hv'
+    refine ⟨rv, hv, hsub_v, fun hnp_u => ?_⟩
+    exact (declaredFieldTypePath_explicit_chain hnp_u hnp_val (hdecl hnp_u)).2
+  exact ⟨hdecl, elided_edge_preserves_dfvs hwf hu hv hcompat hev⟩
+
+/-- **Theorem 4.13 (`FreshDisjoint` & `UniqueOwnedDisjoint` Explicit Disjointness Summary)**:
+    1. For `FreshDisjoint`: zero heap in-degree (`inDeg = 0` from `gammaO ... .fresh`) combined with
+       same-dynamic-allocation dominance (`∃ σ_prev, u ∉ σ_prev.liveIds ∧ v ∈ σ_prev.liveIds`,
+       established across loop back-edges, block-params, and zero-cost `Copy` in `VerifierSoundness.lean`
+       via `strictlyDominates_last_exec`, `reg_unchanged_after_inst_last_exec`,
+       `defined_strictly_before_no_redef`, `trace_copy_alias_eq`, and `uniqueAt_trace_induction`)
+       guarantees `u ≠ v` and preserves `IsDFVS`.
+    2. For `UniqueOwnedDisjoint`: `gammaO ... .uniqueOwned` combined with two distinct owning root
+       multiset slots (`DistinctOwningRootSlots σ u v`, constructed from distinct canonical
+       non-`Copy`-aliased owning registers in `VerifierSoundness.lean` via
+       `regRootCount_distinct_rootSlots`) guarantees `u ≠ v` by Pigeonhole and preserves `IsDFVS`. -/
+theorem theorem_4_13_fresh_and_uniqueOwned_explicit {TG : TypeGraph} {σ : SafeState} (hwf : WF TG σ)
+    {u v : ObjId} {ru rv : ObjRecord} {s : SlotId}
+    (hu : σ.heap u = some ru) (hv : σ.heap v = some rv)
+    (hcompat : StoreTypeCompat TG σ u (Val.ptr v)) :
+    let hu_mem : u ∈ (σ.G_heap TG).verts := (σ.heap_dom u).mp (by simp [hu])
+    let hv_mem : v ∈ (σ.G_heap TG).verts := (σ.heap_dom v).mp (by simp [hv])
+    (gammaO TG σ (Val.ptr u) .fresh →
+      (∃ σ_prev : SafeState, u ∉ σ_prev.liveIds ∧ v ∈ σ_prev.liveIds) →
+      u ≠ v ∧ IsDFVS (addEdge (σ.G_heap TG) ⟨u, s, v⟩ hu_mem hv_mem) σ.witnesses) ∧
+    (gammaO TG σ (Val.ptr u) .uniqueOwned →
+      DistinctOwningRootSlots σ u v →
+      u ≠ v ∧ IsDFVS (addEdge (σ.G_heap TG) ⟨u, s, v⟩ hu_mem hv_mem) σ.witnesses) := by
+  intro hu_mem hv_mem
+  constructor
+  · intro hfresh ⟨σ_prev, hu_new, hv_old⟩
+    have hna : MayNotAliasEvidence TG σ u (Val.ptr v) :=
+      MayNotAliasEvidence.receiverFreshAfterValue ⟨σ_prev, hu_new, fun v' hv' => by cases hv'; exact hv_old⟩
+    exact ⟨lemma_2_4_mayNotAlias hwf hna v rfl,
+      elided_edge_preserves_dfvs hwf hu hv hcompat (AcyclicWitnessEvidence.freshDisjoint hfresh hna)⟩
+  · intro huniq hslots
+    have hna : MayNotAliasEvidence TG σ u (Val.ptr v) :=
+      MayNotAliasEvidence.uniqueReceiverDistinctOwner huniq (fun v' hv' => by cases hv'; exact hslots)
+    exact ⟨lemma_2_4_mayNotAlias hwf hna v rfl,
+      elided_edge_preserves_dfvs hwf hu hv hcompat (AcyclicWitnessEvidence.uniqueOwnedDisjoint huniq hna)⟩
 
 end BarrierEliminationSoundness
 

@@ -3209,4 +3209,1270 @@ theorem ex3Sep_per_cycle_arc_not_cyclic :
 
 end Direction4AWitnesses
 
+/-! ## 3.9 Phase 7A Extensions: Theorem 4.10 Residual Witness Set `W \ Z`, Upstream Acyclic Note,
+    2-Node Immutable Self-Loop Warning, and General `4n + 8m` 3-SAT `coNP`-Completeness Reduction -/
+
+section Theorem410RefinementsAndWarning
+
+variable {α ι : Type} [DecidableEq α] [DecidableEq ι]
+
+/-- **Theorem 4.10 (Exact Source-SCC Residual-DAG Decomposition with Explicit `W \ Z`)**:
+    Letting `Z := CycleReach I`, `MixedARCCoverage G I W` decomposes cleanly over TWO DISJOINT
+    witness slices:
+    1. `W ∩ Z` hits every source non-trivial SCC of `I` (where `IsSourceCyclic I u` allows
+       upstream acyclic vertices in `I` reaching `u`); AND
+    2. the residual witness set `W \ Z` (`fun w => W w ∧ ¬ CycleReach I w`) satisfies
+       `MixedSandwich` on `(G_dag, I_dag) = (G[V \ Z], I[V \ Z])`. -/
+theorem theorem_4_10_exact_decomposition_residual_diff {G I : MultiGraph α ι}
+    (hIG : IsSpanningSubgraph I G) [DecidablePred (CycleReach I)]
+    (W : α → Prop) :
+    MixedARCCoverage G I W ↔
+      (∀ u, IsSourceCyclic I u → ∃ w, (W w ∧ CycleReach I w) ∧ SameSCC I u w) ∧
+      MixedSandwich (residualDAGGraph G I) (residualImmDAG I) (fun w => W w ∧ ¬ CycleReach I w) := by
+  rw [theorem_4A_exact_decomposition hIG W]
+  constructor
+  · rintro ⟨hsrc, hsand⟩
+    refine ⟨?_, ?_⟩
+    · intro u hu
+      obtain ⟨w, hWw, hsame⟩ := hsrc u hu
+      exact ⟨w, ⟨hWw, (hu.1.of_sameSCC hsame).toCycleReach⟩, hsame⟩
+    · intro C_dag
+      obtain ⟨w, hWw, hreach, hpred⟩ := hsand C_dag
+      have hnot_cr : ¬ CycleReach I w := (mem_inducedSubgraph_verts.mp hreach.1).2
+      exact ⟨w, ⟨hWw, hnot_cr⟩, hreach, hpred⟩
+  · rintro ⟨hsrc, hsand⟩
+    refine ⟨?_, ?_⟩
+    · intro u hu
+      obtain ⟨w, ⟨hWw, _⟩, hsame⟩ := hsrc u hu
+      exact ⟨w, hWw, hsame⟩
+    · intro C_dag
+      obtain ⟨w, ⟨hWw, _⟩, hreach, hpred⟩ := hsand C_dag
+      exact ⟨w, hWw, hreach, hpred⟩
+
+/-- Symmetric `MixedCyclicCoverage` form of Theorem 4.10 with explicit residual witness set `W \ Z`. -/
+theorem theorem_4_10_exact_decomposition_cyclic_residual_diff {G I : MultiGraph α ι}
+    (hIG : IsSpanningSubgraph I G) [DecidablePred (CycleReach I)]
+    (W : α → Prop) :
+    MixedCyclicCoverage G I W ↔
+      (∀ u, IsSourceCyclic I u → ∃ w, (W w ∧ CycleReach I w) ∧ SameSCC I u w) ∧
+      MixedSandwich (residualDAGGraph G I) (residualImmDAG I) (fun w => W w ∧ ¬ CycleReach I w) :=
+  (theorem_4A_global_arc_iff_cyclic hIG W).symm.trans
+    (theorem_4_10_exact_decomposition_residual_diff hIG W)
+
+/-- **Upstream Acyclic Vertex Note for Source Cyclic SCCs**:
+    In `I = ({0, 1}, {0 -> 1, 1 -> 1})`, vertex `0` is acyclic and has an immutable edge `0 -> 1`,
+    yet `1` is still a source cyclic vertex (`IsSourceCyclic I 1`) because `IsSourceCyclic` only
+    forbids strictly upstream *cyclic* SCCs, allowing upstream acyclic vertices in `I`. -/
+theorem isSourceCyclic_allows_upstream_acyclic :
+    let I : MultiGraph (Fin 2) Unit := {
+      verts := [0, 1]
+      edges := [⟨0, (), 1⟩, ⟨1, (), 1⟩]
+      verts_nodup := by decide
+      edges_nodup := by decide
+      edges_valid := by decide
+    }
+    ¬ Cyclic I 0 ∧ Adj I 0 1 ∧ IsSourceCyclic I 1 := by
+  intro I
+  have h1_only : ∀ w, Reach I 1 w → w = 1 := by
+    have haux : ∀ a w, Reach I a w → a = 1 → w = 1 := by
+      intro a w hr
+      induction hr with
+      | refl => exact id
+      | step hadj _ ih =>
+        intro ha; subst ha
+        obtain ⟨e, he, hsrc, hdst⟩ := hadj
+        simp only [I, List.mem_cons, List.not_mem_nil, or_false] at he
+        rcases he with rfl | rfl
+        · simp at hsrc
+        · exact ih hdst.symm
+    intro w hr; exact haux 1 w hr rfl
+  have hnot0 : ¬ Cyclic I 0 := by
+    intro hcyc
+    cases hcyc with
+    | single hadj =>
+      obtain ⟨e, he, hsrc, hdst⟩ := hadj
+      simp only [I, List.mem_cons, List.not_mem_nil, or_false] at he
+      rcases he with rfl | rfl <;> simp at hsrc hdst
+    | step hadj hr =>
+      obtain ⟨e, he, hsrc, hdst⟩ := hadj
+      simp only [I, List.mem_cons, List.not_mem_nil, or_false] at he
+      rcases he with rfl | rfl
+      · cases hdst; cases h1_only 0 hr.toReach
+      · simp at hsrc
+  have h01 : Adj I 0 1 := ⟨⟨0, (), 1⟩, by decide, rfl, rfl⟩
+  have h11 : Cyclic I 1 := ReachPlus.single ⟨⟨1, (), 1⟩, by decide, rfl, rfl⟩
+  refine ⟨hnot0, h01, h11, ?_⟩
+  intro y hy_cyc _
+  rcases y with ⟨val, hlt⟩
+  match val, hlt with
+  | 0, _ => exact absurd hy_cyc hnot0
+  | 1, _ => exact Reach.refl 1
+
+/-! ### 3.9.1 2-Node Immutable Self-Loop Warning (`A -> A, B -> B, A -> B`) -/
+
+private def mkEdge2Imm (u v : Fin 2) : Edge (Fin 2) Unit := ⟨u, (), v⟩
+
+/-- Pure-immutable 2-node graph `A -> A, B -> B, A -> B` (`0 = A`, `1 = B`). -/
+def immSelfLoop2_G : MultiGraph (Fin 2) Unit where
+  verts := [0, 1]
+  edges := [mkEdge2Imm 0 0, mkEdge2Imm 1 1, mkEdge2Imm 0 1]
+  verts_nodup := by decide
+  edges_nodup := by decide
+  edges_valid := by decide
+
+/-- Witness set `W = {A}` (`0`) covering the unique source non-trivial SCC `{A}` of `immSelfLoop2_G`. -/
+def immSelfLoop2_W (v : Fin 2) : Prop := v = 0
+
+instance : DecidablePred immSelfLoop2_W := fun v => inferInstanceAs (Decidable (v = 0))
+
+/-- Post-reclamation surviving graph after GC reclaims unreachable `A = 0` while `B = 1` stays rooted. -/
+def immSelfLoop2_afterReclaimA : MultiGraph (Fin 2) Unit :=
+  inducedSubgraph immSelfLoop2_G (fun v => v ≠ 0)
+
+/-- Surviving witness set `W' = W ∩ V(afterReclaimA)` without witness re-election (`W' = ∅`). -/
+def immSelfLoop2_W_afterReclaimA (v : Fin 2) : Prop :=
+  immSelfLoop2_W v ∧ v ∈ immSelfLoop2_afterReclaimA.verts
+
+instance : DecidablePred immSelfLoop2_W_afterReclaimA :=
+  fun v => inferInstanceAs (Decidable (immSelfLoop2_W v ∧ v ∈ immSelfLoop2_afterReclaimA.verts))
+
+private theorem immSelfLoop2_reach_from_1 : ∀ w, Reach immSelfLoop2_G 1 w → w = 1 := by
+  have haux : ∀ a w, Reach immSelfLoop2_G a w → a = 1 → w = 1 := by
+    intro a w hr
+    induction hr with
+    | refl => exact id
+    | step hadj _ ih =>
+      intro ha; subst ha
+      obtain ⟨e, he, hsrc, hdst⟩ := hadj
+      simp only [immSelfLoop2_G, mkEdge2Imm, List.mem_cons, List.not_mem_nil, or_false] at he
+      rcases he with rfl | rfl | rfl
+      · simp at hsrc
+      · exact ih hdst.symm
+      · simp at hsrc
+  intro w hr; exact haux 1 w hr rfl
+
+/-- **2-Node Immutable Self-Loop Warning (`A -> A, B -> B, A -> B`, all immutable)**:
+    Demonstrates why Theorem 4.10's static source-SCC coverage cannot directly replace `(I5)` DFVS
+    across incremental reclamation without witness re-election:
+    1. `W = {A}` satisfies static source-SCC coverage (`MixedARCCoverage` & `MixedCyclicCoverage`)
+       of `immSelfLoop2_G` (`I = G`);
+    2. When only `B = 1` is rooted, `A = 0` is unreachable from `B` (`¬ Reach G 1 0`), so GC may
+       reclaim `A` while leaving `B -> B` alive;
+    3. Reclaiming `A` without re-electing a witness leaves `W' = ∅` while `B -> B` remains cyclic,
+       breaking both `MixedARCCoverage` and `IsDFVS` (leaking `B` upon later root drop);
+    4. By contrast, default DFVS (`I5`) requires `tauDFVS = 2` (covering both `A` and `B`), so
+       reclaiming `A` preserves `IsDFVS` automatically via Lemma 2.2! -/
+theorem theorem_2node_immutable_self_loop_warning :
+    MixedARCCoverage immSelfLoop2_G immSelfLoop2_G immSelfLoop2_W ∧
+    MixedCyclicCoverage immSelfLoop2_G immSelfLoop2_G immSelfLoop2_W ∧
+    ¬ IsDFVS immSelfLoop2_G immSelfLoop2_W ∧
+    ¬ Reach immSelfLoop2_G 1 0 ∧
+    (∀ v, ¬ immSelfLoop2_W_afterReclaimA v) ∧
+    Cyclic immSelfLoop2_afterReclaimA 1 ∧
+    ¬ MixedARCCoverage immSelfLoop2_afterReclaimA immSelfLoop2_afterReclaimA immSelfLoop2_W_afterReclaimA ∧
+    ¬ IsDFVS immSelfLoop2_afterReclaimA immSelfLoop2_W_afterReclaimA ∧
+    tauDFVS immSelfLoop2_G = 2 ∧
+    (∀ (W_dfvs : Fin 2 → Prop) [DecidablePred W_dfvs], IsDFVS immSelfLoop2_G W_dfvs →
+      IsDFVS immSelfLoop2_afterReclaimA (fun v => W_dfvs v ∧ v ∈ immSelfLoop2_afterReclaimA.verts)) := by
+  have h00 : Adj immSelfLoop2_G 0 0 := ⟨mkEdge2Imm 0 0, by decide, rfl, rfl⟩
+  have h11 : Adj immSelfLoop2_G 1 1 := ⟨mkEdge2Imm 1 1, by decide, rfl, rfl⟩
+  have h01 : Adj immSelfLoop2_G 0 1 := ⟨mkEdge2Imm 0 1, by decide, rfl, rfl⟩
+  have hno10 : ¬ Reach immSelfLoop2_G 1 0 := fun h => by cases immSelfLoop2_reach_from_1 0 h
+  have harc : MixedARCCoverage immSelfLoop2_G immSelfLoop2_G immSelfLoop2_W := by
+    rw [theorem_4A_pure_immutable_source_sccs]
+    intro u hu
+    rcases u with ⟨val, hlt⟩
+    match val, hlt with
+    | 0, _ => exact ⟨0, rfl, SameSCC.refl _ 0⟩
+    | 1, _ =>
+      have h10 := hu.2 0 (ReachPlus.single h00) (Reach.single h01)
+      exact absurd h10 hno10
+  have hGG : IsSpanningSubgraph immSelfLoop2_G immSelfLoop2_G := ⟨fun _ => Iff.rfl, fun _ h => h⟩
+  have hcyc : MixedCyclicCoverage immSelfLoop2_G immSelfLoop2_G immSelfLoop2_W :=
+    (theorem_4A_global_arc_iff_cyclic hGG immSelfLoop2_W).mp harc
+  have hnot_dfvs : ¬ IsDFVS immSelfLoop2_G immSelfLoop2_W := by
+    intro hdfvs
+    have he11 : mkEdge2Imm 1 1 ∈ (inducedSubgraph immSelfLoop2_G (fun v => ¬ immSelfLoop2_W v)).edges :=
+      mem_inducedSubgraph_edges.mpr ⟨by decide, by decide, by decide⟩
+    exact hdfvs 1 (ReachPlus.single ⟨mkEdge2Imm 1 1, he11, rfl, rfl⟩)
+  have hW'_empty : ∀ v, ¬ immSelfLoop2_W_afterReclaimA v := by
+    intro v ⟨hv0, hv_mem⟩
+    subst hv0
+    have := (mem_inducedSubgraph_verts.mp hv_mem).2
+    exact this rfl
+  have hB_cyc : Cyclic immSelfLoop2_afterReclaimA 1 := by
+    have he11 : mkEdge2Imm 1 1 ∈ immSelfLoop2_afterReclaimA.edges :=
+      mem_inducedSubgraph_edges.mpr ⟨by decide, by decide, by decide⟩
+    exact ReachPlus.single ⟨mkEdge2Imm 1 1, he11, rfl, rfl⟩
+  have hB_not_arc : ¬ MixedARCCoverage immSelfLoop2_afterReclaimA immSelfLoop2_afterReclaimA immSelfLoop2_W_afterReclaimA := by
+    intro hcov
+    have hleg : IsLegalMixedSubgraph immSelfLoop2_afterReclaimA immSelfLoop2_afterReclaimA immSelfLoop2_afterReclaimA :=
+      ⟨⟨fun _ => Iff.rfl, fun _ h => h⟩, ⟨fun _ => Iff.rfl, fun _ h => h⟩⟩
+    obtain ⟨C, _⟩ := exists_simpleCycle_through_of_cyclic hB_cyc
+    obtain ⟨w, hWw, _, _, _, _⟩ := hcov immSelfLoop2_afterReclaimA hleg C
+    exact hW'_empty w hWw
+  have hB_not_dfvs : ¬ IsDFVS immSelfLoop2_afterReclaimA immSelfLoop2_W_afterReclaimA := by
+    intro hdfvs
+    have he11 : mkEdge2Imm 1 1 ∈ (inducedSubgraph immSelfLoop2_afterReclaimA (fun v => ¬ immSelfLoop2_W_afterReclaimA v)).edges :=
+      mem_inducedSubgraph_edges.mpr ⟨mem_inducedSubgraph_edges.mpr ⟨by decide, by decide, by decide⟩, hW'_empty 1, hW'_empty 1⟩
+    exact hdfvs 1 (ReachPlus.single ⟨mkEdge2Imm 1 1, he11, rfl, rfl⟩)
+  have htau2 : tauDFVS immSelfLoop2_G = 2 := by
+    apply tauDFVS_eq_of_bounds
+    · intro W _ hW
+      rw [isDFVS_iff_hits_all_simpleCycles] at hW
+      let C0 : SimpleCycle immSelfLoop2_G := {
+        verts := [0], edges := [mkEdge2Imm 0 0], nonempty := by decide, verts_nodup := by decide,
+        len_eq := rfl, edges_in := by decide, edges_chain := fun i _ => match i with | 0 => ⟨rfl, rfl⟩
+      }
+      let C1 : SimpleCycle immSelfLoop2_G := {
+        verts := [1], edges := [mkEdge2Imm 1 1], nonempty := by decide, verts_nodup := by decide,
+        len_eq := rfl, edges_in := by decide, edges_chain := fun i _ => match i with | 0 => ⟨rfl, rfl⟩
+      }
+      obtain ⟨x, hxC, hWx⟩ := hW C0
+      obtain ⟨y, hyC, hWy⟩ := hW C1
+      exact cardIn_ge_two_of_disjoint_hits
+        (P₁ := fun v => v ∈ C0.verts) (P₂ := fun v => v ∈ C1.verts)
+        (fun v _ ⟨h1, h2⟩ => by simp [C0, C1] at h1 h2; subst h1; cases h2)
+        ⟨x, C0.verts_mem_graph hxC, hxC, hWx⟩
+        ⟨y, C1.verts_mem_graph hyC, hyC, hWy⟩
+    · exact ⟨fun v => v ∈ immSelfLoop2_G.verts, inferInstance, isDFVS_all_verts immSelfLoop2_G, by decide⟩
+  have hdfvs_surv : ∀ (W_dfvs : Fin 2 → Prop) [DecidablePred W_dfvs], IsDFVS immSelfLoop2_G W_dfvs →
+      IsDFVS immSelfLoop2_afterReclaimA (fun v => W_dfvs v ∧ v ∈ immSelfLoop2_afterReclaimA.verts) :=
+    fun _ _ hW => lemma_2_2_deletion_monotonicity_inter hW (inducedSubgraph_isSubgraph immSelfLoop2_G _)
+  exact ⟨harc, hcyc, hnot_dfvs, hno10, hW'_empty, hB_cyc, hB_not_arc, hB_not_dfvs, htau2, hdfvs_surv⟩
+
+end Theorem410RefinementsAndWarning
+
+/-! ## 3.10 General `4n + 8m` 3-SAT `coNP`-Completeness Reduction of `MIXED-SANDWICH-VERIFY` -/
+
+section Sat3MixedSandwichReduction
+
+/-- A 3-SAT literal over `n` variables: `(var, polarity)` (`true` = positive `x_i`, `false` = `¬x_i`). -/
+abbrev Sat3Lit (n : Nat) := Fin n × Bool
+
+/-- A 3-CNF formula with `n` variables and `m` clauses (each clause has 3 literals). -/
+abbrev Sat3Formula (n m : Nat) := Fin m → Fin 3 → Sat3Lit n
+
+/-- Standard 3-SAT satisfiability. -/
+def Sat3Satisfiable {n m : Nat} (φ : Sat3Formula n m) : Prop :=
+  ∃ assign : Fin n → Bool, ∀ j : Fin m, ∃ h : Fin 3, assign (φ j h).1 = (φ j h).2
+
+/-- Vertices of the `4n + 8m` mixed-graph reduction for a 3-CNF formula on `n` variables and `m` clauses:
+    - `4n` variable-selector vertices: `varIn i`, `varOut i`, `varBranch i false`, `varBranch i true`;
+    - `5m` clause-selector vertices: `clIn j`, `clOut j`, `clBranch j h` (`h : Fin 3`);
+    - `3m` witness vertices: `clWit j h` (`h : Fin 3`). -/
+inductive Sat3Vert (n m : Nat) where
+  | varIn (i : Fin n)
+  | varOut (i : Fin n)
+  | varBranch (i : Fin n) (val : Bool)
+  | clIn (j : Fin m)
+  | clOut (j : Fin m)
+  | clBranch (j : Fin m) (h : Fin 3)
+  | clWit (j : Fin m) (h : Fin 3)
+  deriving DecidableEq
+
+/-- Duplicate-free enumeration of `Fin k` in pure Lean 4 core. -/
+def finList : (k : Nat) → List (Fin k)
+  | 0 => []
+  | k + 1 => ⟨0, Nat.zero_lt_succ k⟩ :: (finList k).map Fin.succ
+
+theorem length_finList : ∀ k, (finList k).length = k
+  | 0 => rfl
+  | k + 1 => by simp [finList, length_finList k]
+
+theorem mem_finList : ∀ {k : Nat} (i : Fin k), i ∈ finList k
+  | 0, i => Fin.elim0 i
+  | _ + 1, i =>
+    Fin.cases (List.mem_cons_self ..)
+      (fun j => List.mem_cons_of_mem _ (List.mem_map.mpr ⟨j, mem_finList j, rfl⟩)) i
+
+theorem nodup_map_inj {α β : Type} {f : α → β} (hinj : ∀ a b, f a = f b → a = b)
+    {xs : List α} (hnd : xs.Nodup) : (xs.map f).Nodup := by
+  induction xs with
+  | nil => exact List.nodup_nil
+  | cons a t ih =>
+    rw [List.nodup_cons] at hnd
+    rw [List.map_cons, List.nodup_cons]
+    refine ⟨?_, ih hnd.2⟩
+    intro hm
+    obtain ⟨b, hb, hfb⟩ := List.mem_map.mp hm
+    exact hnd.1 ((hinj b a hfb) ▸ hb)
+
+theorem nodup_finList : ∀ k, (finList k).Nodup
+  | 0 => List.nodup_nil
+  | k + 1 => by
+    rw [finList, List.nodup_cons]
+    refine ⟨?_, nodup_map_inj (fun a b h => Fin.ext (Nat.succ.inj (congrArg Fin.val h))) (nodup_finList k)⟩
+    intro hm
+    obtain ⟨b, _, hb⟩ := List.mem_map.mp hm
+    have := congrArg Fin.val hb
+    simp [Fin.succ] at this
+
+theorem getElem_finList : ∀ (k i : Nat) (hi : i < (finList k).length),
+    ((finList k)[i]'hi).val = i
+  | 0, _, hi => by simp [finList] at hi
+  | _ + 1, 0, _ => rfl
+  | k + 1, i + 1, hi => by
+    have hi' : i < (finList k).length := by simp [finList] at hi; omega
+    simp only [finList, List.getElem_cons_succ, List.getElem_map]
+    have hrec := getElem_finList k i hi'
+    simp [Fin.succ, hrec]
+
+theorem nodup_flatMap_disj {α β : Type} {xs : List α} {f : α → List β}
+    (hnd : xs.Nodup) (hfnd : ∀ x ∈ xs, (f x).Nodup)
+    (hdisj : ∀ x ∈ xs, ∀ y ∈ xs, x ≠ y → ∀ b, b ∈ f x → b ∉ f y) :
+    (xs.flatMap f).Nodup := by
+  induction xs with
+  | nil => exact List.nodup_nil
+  | cons a t ih =>
+    rw [List.nodup_cons] at hnd
+    rw [List.flatMap_cons, List.nodup_append]
+    refine ⟨hfnd a (List.mem_cons_self ..),
+      ih hnd.2 (fun x hx => hfnd x (List.mem_cons_of_mem a hx))
+        (fun x hx y hy hne => hdisj x (List.mem_cons_of_mem a hx) y (List.mem_cons_of_mem a hy) hne),
+      ?_⟩
+    intro b hb1 b' hb2 heq
+    subst heq
+    obtain ⟨y, hy, hby⟩ := List.mem_flatMap.mp hb2
+    have hne : a ≠ y := fun h => hnd.1 (h ▸ hy)
+    exact hdisj a (List.mem_cons_self ..) y (List.mem_cons_of_mem a hy) hne b hb1 hby
+
+private theorem nodup_append_of_disj {α : Type} {xs ys : List α}
+    (hx : xs.Nodup) (hy : ys.Nodup) (hdisj : ∀ a ∈ xs, a ∉ ys) : (xs ++ ys).Nodup :=
+  List.nodup_append.mpr ⟨hx, hy, fun a ha _ hb heq => hdisj a ha (heq ▸ hb)⟩
+
+/-- All `4n + 8m` vertices of the 3-SAT reduction graph. -/
+def sat3Verts (n m : Nat) : List (Sat3Vert n m) :=
+  (finList n).map .varIn ++
+  (finList n).map .varOut ++
+  (finList n).map (fun i => .varBranch i false) ++
+  (finList n).map (fun i => .varBranch i true) ++
+  (finList m).map .clIn ++
+  (finList m).map .clOut ++
+  (finList m).flatMap (fun j => (finList 3).map (.clBranch j)) ++
+  (finList m).flatMap (fun j => (finList 3).map (.clWit j))
+
+private theorem length_flatMap_const {α β : Type} (xs : List α) (f : α → List β) (c : Nat)
+    (h : ∀ x ∈ xs, (f x).length = c) : (xs.flatMap f).length = xs.length * c := by
+  induction xs with
+  | nil => simp
+  | cons a t ih =>
+    rw [List.flatMap_cons, List.length_append, h a (List.mem_cons_self ..),
+      ih (fun x hx => h x (List.mem_cons_of_mem a hx)), List.length_cons, Nat.succ_mul]
+    omega
+
+theorem sat3Verts_length (n m : Nat) : (sat3Verts n m).length = 4 * n + 8 * m := by
+  unfold sat3Verts
+  repeat rw [List.length_append]
+  simp only [List.length_map, length_finList]
+  have h1 : ((finList m).flatMap (fun j => (finList 3).map (Sat3Vert.clBranch (n := n) j))).length = m * 3 := by
+    rw [length_flatMap_const _ _ 3 (fun _ _ => by simp [length_finList]), length_finList]
+  have h2 : ((finList m).flatMap (fun j => (finList 3).map (Sat3Vert.clWit (n := n) j))).length = m * 3 := by
+    rw [length_flatMap_const _ _ 3 (fun _ _ => by simp [length_finList]), length_finList]
+  rw [h1, h2]
+  omega
+
+theorem mem_sat3Verts {n m : Nat} (v : Sat3Vert n m) : v ∈ sat3Verts n m := by
+  unfold sat3Verts
+  cases v with
+  | varIn i => simp [List.mem_append, mem_finList i]
+  | varOut i => simp [List.mem_append, mem_finList i]
+  | varBranch i b =>
+    cases b <;> simp [List.mem_append, mem_finList i]
+  | clIn j => simp [List.mem_append, mem_finList j]
+  | clOut j => simp [List.mem_append, mem_finList j]
+  | clBranch j h => simp [List.mem_append, mem_finList j, mem_finList h]
+  | clWit j h => simp [List.mem_append, mem_finList j, mem_finList h]
+
+theorem sat3Verts_nodup (n m : Nat) : (sat3Verts n m).Nodup := by
+  unfold sat3Verts
+  have hnd_vi : ((finList n).map (Sat3Vert.varIn (m := m))).Nodup :=
+    nodup_map_inj (fun _ _ h => by cases h; rfl) (nodup_finList n)
+  have hnd_vo : ((finList n).map (Sat3Vert.varOut (m := m))).Nodup :=
+    nodup_map_inj (fun _ _ h => by cases h; rfl) (nodup_finList n)
+  have hnd_vf : ((finList n).map (fun i => Sat3Vert.varBranch (m := m) i false)).Nodup :=
+    nodup_map_inj (fun _ _ h => by cases h; rfl) (nodup_finList n)
+  have hnd_vt : ((finList n).map (fun i => Sat3Vert.varBranch (m := m) i true)).Nodup :=
+    nodup_map_inj (fun _ _ h => by cases h; rfl) (nodup_finList n)
+  have hnd_ci : ((finList m).map (Sat3Vert.clIn (n := n))).Nodup :=
+    nodup_map_inj (fun _ _ h => by cases h; rfl) (nodup_finList m)
+  have hnd_co : ((finList m).map (Sat3Vert.clOut (n := n))).Nodup :=
+    nodup_map_inj (fun _ _ h => by cases h; rfl) (nodup_finList m)
+  have hnd_cb : ((finList m).flatMap (fun j => (finList 3).map (Sat3Vert.clBranch (n := n) j))).Nodup :=
+    nodup_flatMap_disj (nodup_finList m)
+      (fun _ _ => nodup_map_inj (fun _ _ h => by cases h; rfl) (nodup_finList 3))
+      (fun _ _ _ _ hne _ h1 h2 => by
+        obtain ⟨_, _, rfl⟩ := List.mem_map.mp h1
+        obtain ⟨_, _, heq⟩ := List.mem_map.mp h2
+        cases heq; exact hne rfl)
+  have hnd_cw : ((finList m).flatMap (fun j => (finList 3).map (Sat3Vert.clWit (n := n) j))).Nodup :=
+    nodup_flatMap_disj (nodup_finList m)
+      (fun _ _ => nodup_map_inj (fun _ _ h => by cases h; rfl) (nodup_finList 3))
+      (fun _ _ _ _ hne _ h1 h2 => by
+        obtain ⟨_, _, rfl⟩ := List.mem_map.mp h1
+        obtain ⟨_, _, heq⟩ := List.mem_map.mp h2
+        cases heq; exact hne rfl)
+  repeat apply nodup_append_of_disj
+  · exact hnd_vi
+  · exact hnd_vo
+  · intro a ha hb; obtain ⟨_, _, rfl⟩ := List.mem_map.mp ha; obtain ⟨_, _, h⟩ := List.mem_map.mp hb; cases h
+  · exact hnd_vf
+  · intro a ha hb; obtain ⟨_, _, rfl⟩ := List.mem_map.mp hb; simp only [List.mem_append, List.mem_map] at ha
+    rcases ha with ⟨_, _, h⟩ | ⟨_, _, h⟩ <;> cases h
+  · exact hnd_vt
+  · intro a ha hb; obtain ⟨_, _, rfl⟩ := List.mem_map.mp hb; simp only [List.mem_append, List.mem_map] at ha
+    rcases ha with (⟨_, _, h⟩ | ⟨_, _, h⟩) | ⟨_, _, h⟩ <;> cases h
+  · exact hnd_ci
+  · intro a ha hb; obtain ⟨_, _, rfl⟩ := List.mem_map.mp hb; simp only [List.mem_append, List.mem_map] at ha
+    rcases ha with ((⟨_, _, h⟩ | ⟨_, _, h⟩) | ⟨_, _, h⟩) | ⟨_, _, h⟩ <;> cases h
+  · exact hnd_co
+  · intro a ha hb; obtain ⟨_, _, rfl⟩ := List.mem_map.mp hb; simp only [List.mem_append, List.mem_map] at ha
+    rcases ha with (((⟨_, _, h⟩ | ⟨_, _, h⟩) | ⟨_, _, h⟩) | ⟨_, _, h⟩) | ⟨_, _, h⟩ <;> cases h
+  · exact hnd_cb
+  · intro a ha hb
+    obtain ⟨_, _, h1⟩ := List.mem_flatMap.mp hb
+    obtain ⟨_, _, rfl⟩ := List.mem_map.mp h1
+    simp only [List.mem_append, List.mem_map] at ha
+    rcases ha with ((((⟨_, _, h⟩ | ⟨_, _, h⟩) | ⟨_, _, h⟩) | ⟨_, _, h⟩) | ⟨_, _, h⟩) | ⟨_, _, h⟩ <;> cases h
+  · exact hnd_cw
+  · intro a ha hb
+    obtain ⟨_, _, h1⟩ := List.mem_flatMap.mp hb
+    obtain ⟨_, _, rfl⟩ := List.mem_map.mp h1
+    simp only [List.mem_append, List.mem_map, List.mem_flatMap] at ha
+    rcases ha with (((((⟨_, _, h⟩ | ⟨_, _, h⟩) | ⟨_, _, h⟩) | ⟨_, _, h⟩) | ⟨_, _, h⟩) | ⟨_, _, h⟩) | ⟨_, _, _, _, h⟩ <;> cases h
+
+/-- Depth-2 immutable edges `I`: for each clause `j` and literal `h` (`φ j h = (v, pol)`),
+    add `varBranch v (!pol) -> clWit j h` and `clWit j h -> clBranch j h`. -/
+def sat3ImmEdges {n m : Nat} (φ : Sat3Formula n m) : List (Edge (Sat3Vert n m) Unit) :=
+  (finList m).flatMap (fun j => (finList 3).map (fun h =>
+    Edge.mk (.varBranch (φ j h).1 (!(φ j h).2)) () (.clWit j h))) ++
+  (finList m).flatMap (fun j => (finList 3).map (fun h =>
+    Edge.mk (.clWit j h) () (.clBranch j h)))
+
+/-- Mutable selector-chain edges `M` (closed by the unique back-edge to `varIn 0`). -/
+def sat3MutEdges (n m : Nat) (hn : 0 < n) : List (Edge (Sat3Vert n m) Unit) :=
+  (finList n).map (fun i => Edge.mk (.varIn i) () (.varBranch i false)) ++
+  (finList n).map (fun i => Edge.mk (.varIn i) () (.varBranch i true)) ++
+  (finList n).map (fun i => Edge.mk (.varBranch i false) () (.varOut i)) ++
+  (finList n).map (fun i => Edge.mk (.varBranch i true) () (.varOut i)) ++
+  (finList n).map (fun i =>
+    if hlt : i.val + 1 < n then Edge.mk (.varOut i) () (.varIn ⟨i.val + 1, hlt⟩)
+    else if hm : 0 < m then Edge.mk (.varOut i) () (.clIn ⟨0, hm⟩)
+    else Edge.mk (.varOut i) () (.varIn ⟨0, hn⟩)) ++
+  (finList m).flatMap (fun j => (finList 3).map (fun h => Edge.mk (.clIn j) () (.clBranch j h))) ++
+  (finList m).flatMap (fun j => (finList 3).map (fun h => Edge.mk (.clBranch j h) () (.clOut j))) ++
+  (finList m).map (fun j =>
+    if hlt : j.val + 1 < m then Edge.mk (.clOut j) () (.clIn ⟨j.val + 1, hlt⟩)
+    else Edge.mk (.clOut j) () (.varIn ⟨0, hn⟩))
+
+theorem sat3ImmEdges_nodup {n m : Nat} (φ : Sat3Formula n m) : (sat3ImmEdges φ).Nodup := by
+  unfold sat3ImmEdges
+  apply nodup_append_of_disj
+  · exact nodup_flatMap_disj (nodup_finList m)
+      (fun _ _ => nodup_map_inj (fun _ _ h => by have hd := congrArg Edge.dst h; cases hd; rfl) (nodup_finList 3))
+      (fun _ _ _ _ hne _ h1 h2 => by
+        obtain ⟨_, _, rfl⟩ := List.mem_map.mp h1
+        obtain ⟨_, _, heq⟩ := List.mem_map.mp h2
+        have hd := congrArg Edge.dst heq; cases hd; exact hne rfl)
+  · exact nodup_flatMap_disj (nodup_finList m)
+      (fun _ _ => nodup_map_inj (fun _ _ h => by cases h; rfl) (nodup_finList 3))
+      (fun _ _ _ _ hne _ h1 h2 => by
+        obtain ⟨_, _, rfl⟩ := List.mem_map.mp h1
+        obtain ⟨_, _, heq⟩ := List.mem_map.mp h2
+        cases heq; exact hne rfl)
+  · intro e he1 he2
+    obtain ⟨_, _, hm1⟩ := List.mem_flatMap.mp he1
+    obtain ⟨_, _, rfl⟩ := List.mem_map.mp hm1
+    obtain ⟨_, _, hm2⟩ := List.mem_flatMap.mp he2
+    obtain ⟨_, _, heq⟩ := List.mem_map.mp hm2
+    cases heq
+
+theorem sat3MutEdges_nodup (n m : Nat) (hn : 0 < n) : (sat3MutEdges n m hn).Nodup := by
+  unfold sat3MutEdges
+  have h1 : ((finList n).map (fun i => Edge.mk (Sat3Vert.varIn (m := m) i) () (.varBranch i false))).Nodup :=
+    nodup_map_inj (fun _ _ h => by cases h; rfl) (nodup_finList n)
+  have h2 : ((finList n).map (fun i => Edge.mk (Sat3Vert.varIn (m := m) i) () (.varBranch i true))).Nodup :=
+    nodup_map_inj (fun _ _ h => by cases h; rfl) (nodup_finList n)
+  have h3 : ((finList n).map (fun i => Edge.mk (Sat3Vert.varBranch (m := m) i false) () (.varOut i))).Nodup :=
+    nodup_map_inj (fun _ _ h => by cases h; rfl) (nodup_finList n)
+  have h4 : ((finList n).map (fun i => Edge.mk (Sat3Vert.varBranch (m := m) i true) () (.varOut i))).Nodup :=
+    nodup_map_inj (fun _ _ h => by cases h; rfl) (nodup_finList n)
+  have h5 : ((finList n).map (fun i =>
+      if hlt : i.val + 1 < n then Edge.mk (Sat3Vert.varOut (m := m) i) () (.varIn ⟨i.val + 1, hlt⟩)
+      else if hm : 0 < m then Edge.mk (.varOut i) () (.clIn ⟨0, hm⟩)
+      else Edge.mk (.varOut i) () (.varIn ⟨0, hn⟩))).Nodup := by
+    apply nodup_map_inj _ (nodup_finList n)
+    intro a b heq
+    have hsrc : (Edge.src (if hlt : a.val + 1 < n then Edge.mk (Sat3Vert.varOut (m := m) a) () (.varIn ⟨a.val + 1, hlt⟩)
+        else if hm : 0 < m then Edge.mk (.varOut a) () (.clIn ⟨0, hm⟩)
+        else Edge.mk (.varOut a) () (.varIn ⟨0, hn⟩))) =
+      Edge.src (if hlt : b.val + 1 < n then Edge.mk (Sat3Vert.varOut (m := m) b) () (.varIn ⟨b.val + 1, hlt⟩)
+        else if hm : 0 < m then Edge.mk (.varOut b) () (.clIn ⟨0, hm⟩)
+        else Edge.mk (.varOut b) () (.varIn ⟨0, hn⟩)) := congrArg Edge.src heq
+    have hsA : ∀ x : Fin n, (if hlt : x.val + 1 < n then Edge.mk (Sat3Vert.varOut (m := m) x) () (.varIn ⟨x.val + 1, hlt⟩)
+        else if hm : 0 < m then Edge.mk (.varOut x) () (.clIn ⟨0, hm⟩)
+        else Edge.mk (.varOut x) () (.varIn ⟨0, hn⟩)).src = .varOut x := fun x => by
+      split
+      · rfl
+      · split <;> rfl
+    rw [hsA a, hsA b] at hsrc
+    cases hsrc; rfl
+  have h6 : ((finList m).flatMap (fun j => (finList 3).map (fun h => Edge.mk (Sat3Vert.clIn (n := n) j) () (.clBranch j h)))).Nodup :=
+    nodup_flatMap_disj (nodup_finList m)
+      (fun _ _ => nodup_map_inj (fun _ _ h => by cases h; rfl) (nodup_finList 3))
+      (fun _ _ _ _ hne _ ha hb => by
+        obtain ⟨_, _, rfl⟩ := List.mem_map.mp ha
+        obtain ⟨_, _, heq⟩ := List.mem_map.mp hb
+        cases heq; exact hne rfl)
+  have h7 : ((finList m).flatMap (fun j => (finList 3).map (fun h => Edge.mk (Sat3Vert.clBranch (n := n) j h) () (.clOut j)))).Nodup :=
+    nodup_flatMap_disj (nodup_finList m)
+      (fun _ _ => nodup_map_inj (fun _ _ h => by cases h; rfl) (nodup_finList 3))
+      (fun _ _ _ _ hne _ ha hb => by
+        obtain ⟨_, _, rfl⟩ := List.mem_map.mp ha
+        obtain ⟨_, _, heq⟩ := List.mem_map.mp hb
+        cases heq; exact hne rfl)
+  have h8 : ((finList m).map (fun j =>
+      if hlt : j.val + 1 < m then Edge.mk (Sat3Vert.clOut (n := n) j) () (.clIn ⟨j.val + 1, hlt⟩)
+      else Edge.mk (.clOut j) () (.varIn ⟨0, hn⟩))).Nodup := by
+    apply nodup_map_inj _ (nodup_finList m)
+    intro a b heq
+    have hsrc := congrArg Edge.src heq
+    have hsC : ∀ x : Fin m, (if hlt : x.val + 1 < m then Edge.mk (Sat3Vert.clOut (n := n) x) () (.clIn ⟨x.val + 1, hlt⟩)
+        else Edge.mk (.clOut x) () (.varIn ⟨0, hn⟩)).src = .clOut x := fun x => by split <;> rfl
+    rw [hsC a, hsC b] at hsrc
+    cases hsrc; rfl
+  have hsrc5 : ∀ x : Fin n, (if hlt : x.val + 1 < n then Edge.mk (Sat3Vert.varOut (m := m) x) () (.varIn ⟨x.val + 1, hlt⟩)
+      else if hm : 0 < m then Edge.mk (.varOut x) () (.clIn ⟨0, hm⟩)
+      else Edge.mk (.varOut x) () (.varIn ⟨0, hn⟩)).src = .varOut x := fun x => by
+    split
+    · rfl
+    · split <;> rfl
+  have hsrc8 : ∀ x : Fin m, (if hlt : x.val + 1 < m then Edge.mk (Sat3Vert.clOut (n := n) x) () (.clIn ⟨x.val + 1, hlt⟩)
+      else Edge.mk (.clOut x) () (.varIn ⟨0, hn⟩)).src = .clOut x := fun x => by split <;> rfl
+  repeat apply nodup_append_of_disj
+  · exact h1
+  · exact h2
+  · intro e ha hb; obtain ⟨_, _, rfl⟩ := List.mem_map.mp ha; obtain ⟨_, _, h⟩ := List.mem_map.mp hb; cases h
+  · exact h3
+  · intro e ha hb; obtain ⟨_, _, rfl⟩ := List.mem_map.mp hb; simp only [List.mem_append, List.mem_map] at ha
+    rcases ha with ⟨_, _, h⟩ | ⟨_, _, h⟩ <;> cases h
+  · exact h4
+  · intro e ha hb; obtain ⟨_, _, rfl⟩ := List.mem_map.mp hb; simp only [List.mem_append, List.mem_map] at ha
+    rcases ha with (⟨_, _, h⟩ | ⟨_, _, h⟩) | ⟨_, _, h⟩ <;> cases h
+  · exact h5
+  · intro e ha hb
+    obtain ⟨x, _, rfl⟩ := List.mem_map.mp hb
+    have hxs := hsrc5 x
+    simp only [List.mem_append, List.mem_map] at ha
+    rcases ha with ((⟨_, _, h⟩ | ⟨_, _, h⟩) | ⟨_, _, h⟩) | ⟨_, _, h⟩ <;>
+      (rw [← h] at hxs; cases hxs)
+  · exact h6
+  · intro e ha hb
+    obtain ⟨_, _, hm⟩ := List.mem_flatMap.mp hb
+    obtain ⟨_, _, rfl⟩ := List.mem_map.mp hm
+    simp only [List.mem_append, List.mem_map] at ha
+    rcases ha with (((⟨_, _, h⟩ | ⟨_, _, h⟩) | ⟨_, _, h⟩) | ⟨_, _, h⟩) | ⟨x, _, h⟩
+    · cases h
+    · cases h
+    · cases h
+    · cases h
+    · have hxs := hsrc5 x; rw [h] at hxs; cases hxs
+  · exact h7
+  · intro e ha hb
+    obtain ⟨_, _, hm⟩ := List.mem_flatMap.mp hb
+    obtain ⟨_, _, rfl⟩ := List.mem_map.mp hm
+    simp only [List.mem_append, List.mem_map, List.mem_flatMap] at ha
+    rcases ha with ((((⟨_, _, h⟩ | ⟨_, _, h⟩) | ⟨_, _, h⟩) | ⟨_, _, h⟩) | ⟨x, _, h⟩) | ⟨_, _, _, _, h⟩
+    · cases h
+    · cases h
+    · cases h
+    · cases h
+    · have hxs := hsrc5 x; rw [h] at hxs; cases hxs
+    · cases h
+  · exact h8
+  · intro e ha hb
+    obtain ⟨y, _, rfl⟩ := List.mem_map.mp hb
+    have hys := hsrc8 y
+    simp only [List.mem_append, List.mem_map, List.mem_flatMap] at ha
+    rcases ha with (((((⟨_, _, h⟩ | ⟨_, _, h⟩) | ⟨_, _, h⟩) | ⟨_, _, h⟩) | ⟨x, _, h⟩) | ⟨_, _, _, _, h⟩) | ⟨_, _, _, _, h⟩
+    · rw [← h] at hys; cases hys
+    · rw [← h] at hys; cases hys
+    · rw [← h] at hys; cases hys
+    · rw [← h] at hys; cases hys
+    · have hxs := hsrc5 x; rw [h] at hxs; rw [hxs] at hys; cases hys
+    · rw [← h] at hys; cases hys
+    · rw [← h] at hys; cases hys
+
+/-- Candidate witness set `W = { clWit j h | j : Fin m, h : Fin 3 }` (`|W| = 3m`). -/
+def sat3Witness {n m : Nat} : Sat3Vert n m → Prop
+  | .clWit _ _ => True
+  | _ => False
+
+instance {n m : Nat} : DecidablePred (sat3Witness (n := n) (m := m)) := fun v => by
+  cases v <;> unfold sat3Witness <;> infer_instance
+
+private theorem sat3ImmEdge_touches_wit {n m : Nat} {φ : Sat3Formula n m}
+    {e : Edge (Sat3Vert n m) Unit} (he : e ∈ sat3ImmEdges φ) :
+    sat3Witness e.src ∨ sat3Witness e.dst := by
+  unfold sat3ImmEdges at he
+  rcases List.mem_append.mp he with h1 | h2
+  · obtain ⟨_, _, hm⟩ := List.mem_flatMap.mp h1
+    obtain ⟨_, _, rfl⟩ := List.mem_map.mp hm
+    exact Or.inr trivial
+  · obtain ⟨_, _, hm⟩ := List.mem_flatMap.mp h2
+    obtain ⟨_, _, rfl⟩ := List.mem_map.mp hm
+    exact Or.inl trivial
+
+private theorem sat3MutEdge_no_wit {n m : Nat} {hn : 0 < n}
+    {e : Edge (Sat3Vert n m) Unit} (he : e ∈ sat3MutEdges n m hn) :
+    ¬ sat3Witness e.src ∧ ¬ sat3Witness e.dst := by
+  unfold sat3MutEdges at he
+  simp only [List.mem_append, List.mem_map, List.mem_flatMap] at he
+  rcases he with ((((((⟨_, _, rfl⟩ | ⟨_, _, rfl⟩) | ⟨_, _, rfl⟩) | ⟨_, _, rfl⟩) | ⟨x, _, rfl⟩) | ⟨_, _, _, _, rfl⟩) | ⟨_, _, _, _, rfl⟩) | ⟨y, _, rfl⟩
+  all_goals try exact ⟨id, id⟩
+  · split
+    · exact ⟨id, id⟩
+    · split <;> exact ⟨id, id⟩
+  · split <;> exact ⟨id, id⟩
+
+/-- Depth-2 immutable DAG `I_φ` of the `4n + 8m` 3-SAT reduction. -/
+def sat3ImmGraph {n m : Nat} (φ : Sat3Formula n m) : MultiGraph (Sat3Vert n m) Unit where
+  verts := sat3Verts n m
+  edges := sat3ImmEdges φ
+  verts_nodup := sat3Verts_nodup n m
+  edges_nodup := sat3ImmEdges_nodup φ
+  edges_valid := fun _ _ => ⟨mem_sat3Verts _, mem_sat3Verts _⟩
+
+/-- Full `4n + 8m` mixed graph `G_φ = (V, I_φ ∪ M)` of the 3-SAT reduction. -/
+def sat3Graph {n m : Nat} (hn : 0 < n) (φ : Sat3Formula n m) : MultiGraph (Sat3Vert n m) Unit where
+  verts := sat3Verts n m
+  edges := sat3ImmEdges φ ++ sat3MutEdges n m hn
+  verts_nodup := sat3Verts_nodup n m
+  edges_nodup := nodup_append_of_disj (sat3ImmEdges_nodup φ) (sat3MutEdges_nodup n m hn)
+    fun _ he1 he2 => (sat3ImmEdge_touches_wit he1).elim (sat3MutEdge_no_wit he2).1 (sat3MutEdge_no_wit he2).2
+  edges_valid := fun _ _ => ⟨mem_sat3Verts _, mem_sat3Verts _⟩
+
+theorem sat3ImmGraph_spanning {n m : Nat} (hn : 0 < n) (φ : Sat3Formula n m) :
+    IsSpanningSubgraph (sat3ImmGraph φ) (sat3Graph hn φ) :=
+  ⟨fun _ => Iff.rfl, fun _ he => List.mem_append_left _ he⟩
+
+theorem sat3Graph_verts_card {n m : Nat} (hn : 0 < n) (φ : Sat3Formula n m) :
+    (sat3Graph hn φ).verts.length = 4 * n + 8 * m :=
+  sat3Verts_length n m
+
+private def sat3ImmRank {n m : Nat} : Sat3Vert n m → Nat
+  | .varBranch _ _ => 0
+  | .clWit _ _ => 1
+  | .clBranch _ _ => 2
+  | _ => 3
+
+private theorem sat3Imm_adj_rank {n m : Nat} {φ : Sat3Formula n m} {u v : Sat3Vert n m}
+    (h : Adj (sat3ImmGraph φ) u v) : sat3ImmRank u + 1 = sat3ImmRank v ∧ sat3ImmRank v ≤ 2 := by
+  obtain ⟨e, he, hsrc, hdst⟩ := h
+  unfold sat3ImmGraph sat3ImmEdges at he
+  rcases List.mem_append.mp he with h1 | h2
+  · obtain ⟨_, _, hm⟩ := List.mem_flatMap.mp h1
+    obtain ⟨_, _, rfl⟩ := List.mem_map.mp hm
+    subst hsrc; subst hdst; exact ⟨rfl, Nat.le_succ _⟩
+  · obtain ⟨_, _, hm⟩ := List.mem_flatMap.mp h2
+    obtain ⟨_, _, rfl⟩ := List.mem_map.mp hm
+    subst hsrc; subst hdst; exact ⟨rfl, Nat.le_refl _⟩
+
+private theorem sat3Imm_reachPlus_rank {n m : Nat} {φ : Sat3Formula n m} {u v : Sat3Vert n m}
+    (h : ReachPlus (sat3ImmGraph φ) u v) : sat3ImmRank u < sat3ImmRank v := by
+  induction h with
+  | single hadj => have := (sat3Imm_adj_rank hadj).1; omega
+  | step hadj _ ih => have := (sat3Imm_adj_rank hadj).1; omega
+
+/-- `I_φ` is a DAG with maximum path length `≤ 2`. -/
+theorem sat3ImmGraph_isDAG {n m : Nat} (φ : Sat3Formula n m) : IsDAG (sat3ImmGraph φ) :=
+  fun _ hcyc => Nat.lt_irrefl _ (sat3Imm_reachPlus_rank hcyc)
+
+theorem sat3ImmGraph_max_path_len_two {n m : Nat} (φ : Sat3Formula n m)
+    {a b c d : Sat3Vert n m}
+    (h1 : Adj (sat3ImmGraph φ) a b) (h2 : Adj (sat3ImmGraph φ) b c) (h3 : Adj (sat3ImmGraph φ) c d) :
+    False := by
+  have r1 := sat3Imm_adj_rank h1
+  have r2 := sat3Imm_adj_rank h2
+  have r3 := sat3Imm_adj_rank h3
+  omega
+
+/-- Exact characterization of predecessors and successors of `clWit j h` in `I_φ`. -/
+private theorem sat3Imm_reach_to_wit {n m : Nat} {φ : Sat3Formula n m}
+    {u : Sat3Vert n m} {j : Fin m} {h : Fin 3}
+    (hr : Reach (sat3ImmGraph φ) u (.clWit j h)) :
+    u = .clWit j h ∨ u = .varBranch (φ j h).1 (!(φ j h).2) := by
+  cases hr with
+  | refl => exact Or.inl rfl
+  | step hadj hr' =>
+    rename_i mid
+    obtain ⟨e, he, hsrc, hdst⟩ := hadj
+    unfold sat3ImmGraph sat3ImmEdges at he
+    rcases List.mem_append.mp he with h1 | h2
+    · obtain ⟨j', _, hm⟩ := List.mem_flatMap.mp h1
+      obtain ⟨h', _, rfl⟩ := List.mem_map.mp hm
+      subst hsrc; subst hdst
+      cases hr' with
+      | refl => exact Or.inr rfl
+      | step hadj2 hr2 =>
+        have hlt := sat3Imm_reachPlus_rank (ReachPlus.of_adj_reach hadj2 hr2)
+        simp [sat3ImmRank] at hlt
+    · obtain ⟨j', _, hm⟩ := List.mem_flatMap.mp h2
+      obtain ⟨h', _, rfl⟩ := List.mem_map.mp hm
+      subst hsrc; subst hdst
+      cases hr' with
+      | step hadj2 hr2 =>
+        have hlt := sat3Imm_reachPlus_rank (ReachPlus.of_adj_reach hadj2 hr2)
+        simp [sat3ImmRank] at hlt
+
+private theorem sat3Imm_reach_from_wit {n m : Nat} {φ : Sat3Formula n m}
+    {v : Sat3Vert n m} {j : Fin m} {h : Fin 3}
+    (hr : Reach (sat3ImmGraph φ) (.clWit j h) v) :
+    v = .clWit j h ∨ v = .clBranch j h := by
+  cases hr with
+  | refl => exact Or.inl rfl
+  | step hadj hr' =>
+    obtain ⟨e, he, hsrc, hdst⟩ := hadj
+    unfold sat3ImmGraph sat3ImmEdges at he
+    rcases List.mem_append.mp he with h1 | h2
+    · obtain ⟨_, _, hm⟩ := List.mem_flatMap.mp h1
+      obtain ⟨_, _, rfl⟩ := List.mem_map.mp hm
+      cases hsrc
+    · obtain ⟨j', _, hm⟩ := List.mem_flatMap.mp h2
+      obtain ⟨h', _, rfl⟩ := List.mem_map.mp hm
+      cases hsrc; subst hdst
+      cases hr' with
+      | refl => exact Or.inr rfl
+      | step hadj2 _ =>
+        have r2 := sat3Imm_adj_rank hadj2
+        simp [sat3ImmRank] at r2
+        omega
+
+/-- Linear selector-chain position `0 .. 3*(n+m) - 1` on non-witness vertices. -/
+private def sat3Pos {n m : Nat} : Sat3Vert n m → Nat
+  | .varIn i => 3 * i.val
+  | .varBranch i _ => 3 * i.val + 1
+  | .varOut i => 3 * i.val + 2
+  | .clIn j => 3 * n + 3 * j.val
+  | .clBranch j _ => 3 * n + 3 * j.val + 1
+  | .clOut j => 3 * n + 3 * j.val + 2
+  | .clWit _ _ => 0
+
+private theorem sat3MutEdge_pos {n m : Nat} {hn : 0 < n}
+    {e : Edge (Sat3Vert n m) Unit} (he : e ∈ sat3MutEdges n m hn) :
+    (sat3Pos e.src + 1 = sat3Pos e.dst ∧ sat3Pos e.dst < 3 * (n + m)) ∨
+    (sat3Pos e.src + 1 = 3 * (n + m) ∧ e.dst = .varIn ⟨0, hn⟩) := by
+  unfold sat3MutEdges at he
+  simp only [List.mem_append, List.mem_map, List.mem_flatMap] at he
+  rcases he with ((((((⟨i, _, rfl⟩ | ⟨i, _, rfl⟩) | ⟨i, _, rfl⟩) | ⟨i, _, rfl⟩) | ⟨i, _, rfl⟩) | ⟨j, _, h, _, rfl⟩) | ⟨j, _, h, _, rfl⟩) | ⟨j, _, rfl⟩
+  · exact Or.inl ⟨by simp [sat3Pos], by simp [sat3Pos]; omega⟩
+  · exact Or.inl ⟨by simp [sat3Pos], by simp [sat3Pos]; omega⟩
+  · exact Or.inl ⟨by simp [sat3Pos], by simp [sat3Pos]; omega⟩
+  · exact Or.inl ⟨by simp [sat3Pos], by simp [sat3Pos]; omega⟩
+  · split
+    · next hlt => exact Or.inl ⟨by simp [sat3Pos]; omega, by simp [sat3Pos]; omega⟩
+    · next hnot =>
+      split
+      · next hm => exact Or.inl ⟨by simp [sat3Pos]; omega, by simp [sat3Pos]; omega⟩
+      · next hm0 => exact Or.inr ⟨by simp [sat3Pos]; omega, rfl⟩
+  · exact Or.inl ⟨by simp [sat3Pos], by simp [sat3Pos]; omega⟩
+  · exact Or.inl ⟨by simp [sat3Pos], by simp [sat3Pos]; omega⟩
+  · split
+    · next hlt => exact Or.inl ⟨by simp [sat3Pos]; omega, by simp [sat3Pos]; omega⟩
+    · next hnot => exact Or.inr ⟨by simp [sat3Pos]; omega, rfl⟩
+
+private theorem sat3MutEdge_varBranch_dst {n m : Nat} {hn : 0 < n}
+    {i : Fin n} {b : Bool} {e : Edge (Sat3Vert n m) Unit}
+    (he : e ∈ sat3MutEdges n m hn) (hsrc : e.src = .varBranch i b) :
+    e.dst = .varOut i := by
+  unfold sat3MutEdges at he
+  simp only [List.mem_append, List.mem_map, List.mem_flatMap] at he
+  rcases he with ((((((⟨i', _, rfl⟩ | ⟨i', _, rfl⟩) | ⟨i', _, rfl⟩) | ⟨i', _, rfl⟩) | ⟨x, _, rfl⟩) | ⟨_, _, _, _, rfl⟩) | ⟨_, _, _, _, rfl⟩) | ⟨y, _, rfl⟩
+  · cases hsrc
+  · cases hsrc
+  · cases hsrc; rfl
+  · cases hsrc; rfl
+  · split at hsrc
+    · cases hsrc
+    · split at hsrc <;> cases hsrc
+  · cases hsrc
+  · cases hsrc
+  · split at hsrc <;> cases hsrc
+
+/-- Vertex along the explicit satisfying-assignment cycle `C_assign` at index `k < 3 * (n + m)`. -/
+private def sat3CycleVert {n m : Nat} (assign : Fin n → Bool) (choiceH : Fin m → Fin 3)
+    (k : Fin (3 * (n + m))) : Sat3Vert n m :=
+  if hlt : k.val < 3 * n then
+    let i : Fin n := ⟨k.val / 3, by omega⟩
+    match k.val % 3 with
+    | 0 => .varIn i
+    | 1 => .varBranch i (assign i)
+    | _ => .varOut i
+  else
+    let j : Fin m := ⟨(k.val - 3 * n) / 3, by omega⟩
+    match (k.val - 3 * n) % 3 with
+    | 0 => .clIn j
+    | 1 => .clBranch j (choiceH j)
+    | _ => .clOut j
+
+private theorem sat3Pos_cycleVert {n m : Nat} (assign : Fin n → Bool) (choiceH : Fin m → Fin 3)
+    (k : Fin (3 * (n + m))) : sat3Pos (sat3CycleVert assign choiceH k) = k.val := by
+  unfold sat3CycleVert
+  split
+  · next hlt =>
+    match hm : k.val % 3 with
+    | 0 => simp [sat3Pos]; omega
+    | 1 => simp [sat3Pos]; omega
+    | r + 2 =>
+      have : k.val % 3 < 3 := Nat.mod_lt _ (by decide)
+      have h2 : k.val % 3 = 2 := by omega
+      simp [sat3Pos]; omega
+  · next hge =>
+    match hm : (k.val - 3 * n) % 3 with
+    | 0 => simp [sat3Pos]; omega
+    | 1 => simp [sat3Pos]; omega
+    | r + 2 =>
+      have : (k.val - 3 * n) % 3 < 3 := Nat.mod_lt _ (by decide)
+      have h2 : (k.val - 3 * n) % 3 = 2 := by omega
+      simp [sat3Pos]; omega
+
+private theorem sat3CycleVert_not_wit {n m : Nat} (assign : Fin n → Bool) (choiceH : Fin m → Fin 3)
+    (k : Fin (3 * (n + m))) : ¬ sat3Witness (sat3CycleVert assign choiceH k) := by
+  unfold sat3CycleVert
+  split
+  · match k.val % 3 with | 0 | 1 | _ + 2 => exact id
+  · match (k.val - 3 * n) % 3 with | 0 | 1 | _ + 2 => exact id
+
+private theorem sat3CycleVert_edge_mem_mut {n m : Nat} (hn : 0 < n)
+    (assign : Fin n → Bool) (choiceH : Fin m → Fin 3)
+    (k : Fin (3 * (n + m))) :
+    Edge.mk (sat3CycleVert assign choiceH k) ()
+      (sat3CycleVert assign choiceH ⟨(k.val + 1) % (3 * (n + m)), Nat.mod_lt _ (by omega)⟩) ∈
+      sat3MutEdges n m hn := by
+  unfold sat3MutEdges
+  have hpos_len : 0 < 3 * (n + m) := by omega
+  by_cases hlt : k.val < 3 * n
+  · have hmod_eq : k.val % 3 = 0 ∨ k.val % 3 = 1 ∨ k.val % 3 = 2 := by omega
+    rcases hmod_eq with hm0 | hm1 | hm2
+    · -- `varIn i -> varBranch i (assign i)`
+      have hsrc : sat3CycleVert assign choiceH k = .varIn ⟨k.val / 3, by omega⟩ := by
+        simp [sat3CycleVert, hlt, hm0]
+      have hnext_lt : (k.val + 1) % (3 * (n + m)) = k.val + 1 := Nat.mod_eq_of_lt (by omega)
+      have hdst : sat3CycleVert assign choiceH ⟨(k.val + 1) % (3 * (n + m)), Nat.mod_lt _ hpos_len⟩ =
+          .varBranch ⟨k.val / 3, by omega⟩ (assign ⟨k.val / 3, by omega⟩) := by
+        have hlt1 : (k.val + 1) % (3 * (n + m)) < 3 * n := by omega
+        have hdiv1 : (k.val + 1) % (3 * (n + m)) / 3 = k.val / 3 := by omega
+        have hmod1 : (k.val + 1) % (3 * (n + m)) % 3 = 1 := by omega
+        simp [sat3CycleVert, hlt1, hmod1, hdiv1]
+      rw [hsrc, hdst]
+      cases hb : assign ⟨k.val / 3, by omega⟩
+      · simp [List.mem_append, List.mem_map, mem_finList]
+      · simp [List.mem_append, List.mem_map, mem_finList]
+    · -- `varBranch i (assign i) -> varOut i`
+      have hsrc : sat3CycleVert assign choiceH k = .varBranch ⟨k.val / 3, by omega⟩ (assign ⟨k.val / 3, by omega⟩) := by
+        simp [sat3CycleVert, hlt, hm1]
+      have hnext_lt : (k.val + 1) % (3 * (n + m)) = k.val + 1 := Nat.mod_eq_of_lt (by omega)
+      have hdst : sat3CycleVert assign choiceH ⟨(k.val + 1) % (3 * (n + m)), Nat.mod_lt _ hpos_len⟩ =
+          .varOut ⟨k.val / 3, by omega⟩ := by
+        have hlt1 : (k.val + 1) % (3 * (n + m)) < 3 * n := by omega
+        have hdiv1 : (k.val + 1) % (3 * (n + m)) / 3 = k.val / 3 := by omega
+        have hmod1 : (k.val + 1) % (3 * (n + m)) % 3 = 2 := by omega
+        simp [sat3CycleVert, hlt1, hmod1, hdiv1]
+      rw [hsrc, hdst]
+      cases hb : assign ⟨k.val / 3, by omega⟩
+      · simp [List.mem_append, List.mem_map, mem_finList]
+      · simp [List.mem_append, List.mem_map, mem_finList]
+    · -- `varOut i -> next`
+      have hsrc : sat3CycleVert assign choiceH k = .varOut ⟨k.val / 3, by omega⟩ := by
+        simp [sat3CycleVert, hlt, hm2]
+      let i : Fin n := ⟨k.val / 3, by omega⟩
+      have hi_val : i.val = k.val / 3 := rfl
+      have hmem_map : (if hlti : i.val + 1 < n then Edge.mk (Sat3Vert.varOut (m := m) i) () (Sat3Vert.varIn ⟨i.val + 1, hlti⟩)
+          else if hm : 0 < m then Edge.mk (Sat3Vert.varOut i) () (Sat3Vert.clIn ⟨0, hm⟩)
+          else Edge.mk (Sat3Vert.varOut i) () (Sat3Vert.varIn ⟨0, hn⟩)) ∈
+          (finList n).map (fun i =>
+            if hlti : i.val + 1 < n then Edge.mk (Sat3Vert.varOut (m := m) i) () (Sat3Vert.varIn ⟨i.val + 1, hlti⟩)
+            else if hm : 0 < m then Edge.mk (Sat3Vert.varOut i) () (Sat3Vert.clIn ⟨0, hm⟩)
+            else Edge.mk (Sat3Vert.varOut i) () (Sat3Vert.varIn ⟨0, hn⟩)) :=
+        List.mem_map.mpr ⟨i, mem_finList i, rfl⟩
+      have hedge_eq : Edge.mk (sat3CycleVert assign choiceH k) ()
+            (sat3CycleVert assign choiceH ⟨(k.val + 1) % (3 * (n + m)), Nat.mod_lt _ hpos_len⟩) =
+          (if hlti : i.val + 1 < n then Edge.mk (.varOut i) () (.varIn ⟨i.val + 1, hlti⟩)
+           else if hm : 0 < m then Edge.mk (.varOut i) () (.clIn ⟨0, hm⟩)
+           else Edge.mk (.varOut i) () (.varIn ⟨0, hn⟩)) := by
+        rw [hsrc]
+        by_cases hlti : i.val + 1 < n
+        · simp only [hlti, dite_true]
+          have hnext : (k.val + 1) % (3 * (n + m)) = k.val + 1 := Nat.mod_eq_of_lt (by omega)
+          have hlt1 : (k.val + 1) % (3 * (n + m)) < 3 * n := by omega
+          have hdiv1 : (k.val + 1) % (3 * (n + m)) / 3 = i.val + 1 := by omega
+          have hmod1 : (k.val + 1) % (3 * (n + m)) % 3 = 0 := by omega
+          simp [i, sat3CycleVert, hlt1, hmod1, hdiv1]
+        · simp only [hlti, dite_false]
+          by_cases hm : 0 < m
+          · simp only [hm, dite_true]
+            have hnext : (k.val + 1) % (3 * (n + m)) = 3 * n := by
+              have : k.val + 1 = 3 * n := by omega
+              rw [this, Nat.mod_eq_of_lt (by omega)]
+            have hge1 : ¬ ((k.val + 1) % (3 * (n + m)) < 3 * n) := by omega
+            have hdiv1 : ((k.val + 1) % (3 * (n + m)) - 3 * n) / 3 = 0 := by omega
+            have hmod1 : ((k.val + 1) % (3 * (n + m)) - 3 * n) % 3 = 0 := by omega
+            simp [i, sat3CycleVert, hge1, hmod1, hdiv1]
+          · simp only [hm, dite_false]
+            have hnext : (k.val + 1) % (3 * (n + m)) = 0 := by
+              have : k.val + 1 = 3 * (n + m) := by omega
+              rw [this, Nat.mod_self]
+            have hlt1 : (k.val + 1) % (3 * (n + m)) < 3 * n := by omega
+            have hdiv1 : (k.val + 1) % (3 * (n + m)) / 3 = 0 := by omega
+            have hmod1 : (k.val + 1) % (3 * (n + m)) % 3 = 0 := by omega
+            simp [i, sat3CycleVert, hlt1, hmod1, hdiv1]
+      rw [hedge_eq]
+      simp [List.mem_append, hmem_map]
+  · -- Clause selector `k.val ≥ 3 * n`
+    have hmod_eq : (k.val - 3 * n) % 3 = 0 ∨ (k.val - 3 * n) % 3 = 1 ∨ (k.val - 3 * n) % 3 = 2 := by omega
+    rcases hmod_eq with hm0 | hm1 | hm2
+    · -- `clIn j -> clBranch j (choiceH j)`
+      have hsrc : sat3CycleVert assign choiceH k = .clIn ⟨(k.val - 3 * n) / 3, by omega⟩ := by
+        simp [sat3CycleVert, hlt, hm0]
+      have hnext : (k.val + 1) % (3 * (n + m)) = k.val + 1 := Nat.mod_eq_of_lt (by omega)
+      have hdst : sat3CycleVert assign choiceH ⟨(k.val + 1) % (3 * (n + m)), Nat.mod_lt _ hpos_len⟩ =
+          .clBranch ⟨(k.val - 3 * n) / 3, by omega⟩ (choiceH ⟨(k.val - 3 * n) / 3, by omega⟩) := by
+        have hge1 : ¬ ((k.val + 1) % (3 * (n + m)) < 3 * n) := by omega
+        have hdiv1 : ((k.val + 1) % (3 * (n + m)) - 3 * n) / 3 = (k.val - 3 * n) / 3 := by omega
+        have hmod1 : ((k.val + 1) % (3 * (n + m)) - 3 * n) % 3 = 1 := by omega
+        simp [sat3CycleVert, hge1, hmod1, hdiv1]
+      rw [hsrc, hdst]
+      simp [List.mem_append, List.mem_flatMap, List.mem_map, mem_finList]
+    · -- `clBranch j (choiceH j) -> clOut j`
+      have hsrc : sat3CycleVert assign choiceH k =
+          .clBranch ⟨(k.val - 3 * n) / 3, by omega⟩ (choiceH ⟨(k.val - 3 * n) / 3, by omega⟩) := by
+        simp [sat3CycleVert, hlt, hm1]
+      have hnext : (k.val + 1) % (3 * (n + m)) = k.val + 1 := Nat.mod_eq_of_lt (by omega)
+      have hdst : sat3CycleVert assign choiceH ⟨(k.val + 1) % (3 * (n + m)), Nat.mod_lt _ hpos_len⟩ =
+          .clOut ⟨(k.val - 3 * n) / 3, by omega⟩ := by
+        have hge1 : ¬ ((k.val + 1) % (3 * (n + m)) < 3 * n) := by omega
+        have hdiv1 : ((k.val + 1) % (3 * (n + m)) - 3 * n) / 3 = (k.val - 3 * n) / 3 := by omega
+        have hmod1 : ((k.val + 1) % (3 * (n + m)) - 3 * n) % 3 = 2 := by omega
+        simp [sat3CycleVert, hge1, hmod1, hdiv1]
+      rw [hsrc, hdst]
+      simp [List.mem_append, List.mem_flatMap, List.mem_map, mem_finList]
+    · -- `clOut j -> next`
+      have hsrc : sat3CycleVert assign choiceH k = .clOut ⟨(k.val - 3 * n) / 3, by omega⟩ := by
+        simp [sat3CycleVert, hlt, hm2]
+      let j : Fin m := ⟨(k.val - 3 * n) / 3, by omega⟩
+      have hj_val : j.val = (k.val - 3 * n) / 3 := rfl
+      have hmem_map : (if hltj : j.val + 1 < m then Edge.mk (Sat3Vert.clOut (n := n) j) () (Sat3Vert.clIn ⟨j.val + 1, hltj⟩)
+          else Edge.mk (Sat3Vert.clOut j) () (Sat3Vert.varIn ⟨0, hn⟩)) ∈
+          (finList m).map (fun j =>
+            if hltj : j.val + 1 < m then Edge.mk (Sat3Vert.clOut (n := n) j) () (Sat3Vert.clIn ⟨j.val + 1, hltj⟩)
+            else Edge.mk (Sat3Vert.clOut j) () (Sat3Vert.varIn ⟨0, hn⟩)) :=
+        List.mem_map.mpr ⟨j, mem_finList j, rfl⟩
+      have hedge_eq : Edge.mk (sat3CycleVert assign choiceH k) ()
+            (sat3CycleVert assign choiceH ⟨(k.val + 1) % (3 * (n + m)), Nat.mod_lt _ hpos_len⟩) =
+          (if hltj : j.val + 1 < m then Edge.mk (.clOut j) () (.clIn ⟨j.val + 1, hltj⟩)
+           else Edge.mk (.clOut j) () (.varIn ⟨0, hn⟩)) := by
+        rw [hsrc]
+        by_cases hltj : j.val + 1 < m
+        · simp only [hltj, dite_true]
+          have hnext : (k.val + 1) % (3 * (n + m)) = k.val + 1 := Nat.mod_eq_of_lt (by omega)
+          have hge1 : ¬ ((k.val + 1) % (3 * (n + m)) < 3 * n) := by omega
+          have hdiv1 : ((k.val + 1) % (3 * (n + m)) - 3 * n) / 3 = j.val + 1 := by omega
+          have hmod1 : ((k.val + 1) % (3 * (n + m)) - 3 * n) % 3 = 0 := by omega
+          simp [j, sat3CycleVert, hge1, hmod1, hdiv1]
+        · simp only [hltj, dite_false]
+          have hnext : (k.val + 1) % (3 * (n + m)) = 0 := by
+            have : k.val + 1 = 3 * (n + m) := by omega
+            rw [this, Nat.mod_self]
+          have hlt1 : (k.val + 1) % (3 * (n + m)) < 3 * n := by omega
+          have hdiv1 : (k.val + 1) % (3 * (n + m)) / 3 = 0 := by omega
+          have hmod1 : (k.val + 1) % (3 * (n + m)) % 3 = 0 := by omega
+          simp [j, sat3CycleVert, hlt1, hmod1, hdiv1]
+      rw [hedge_eq]
+      simp [List.mem_append, hmem_map]
+
+/-- Forward direction of the `4n + 8m` reduction: any satisfying assignment of `φ` induces an
+    explicit simple cycle of `sat3Graph hn φ` avoiding all witnesses and unsandwiched in `I_φ`. -/
+theorem sat3_satisfiable_implies_not_mixedSandwich {n m : Nat} (hn : 0 < n) (φ : Sat3Formula n m)
+    (hsat : Sat3Satisfiable φ) :
+    ¬ MixedSandwich (sat3Graph hn φ) (sat3ImmGraph φ) sat3Witness := by
+  obtain ⟨assign, hcl⟩ := hsat
+  let choiceH : Fin m → Fin 3 := fun j => Classical.choose (hcl j)
+  have hchoice : ∀ j : Fin m, assign (φ j (choiceH j)).1 = (φ j (choiceH j)).2 :=
+    fun j => Classical.choose_spec (hcl j)
+  have hlen_pos : 0 < 3 * (n + m) := by omega
+  let vs : List (Sat3Vert n m) := (finList (3 * (n + m))).map (sat3CycleVert assign choiceH)
+  let es : List (Edge (Sat3Vert n m) Unit) :=
+    (finList (3 * (n + m))).map fun k =>
+      Edge.mk (sat3CycleVert assign choiceH k) ()
+        (sat3CycleVert assign choiceH ⟨(k.val + 1) % (3 * (n + m)), Nat.mod_lt _ hlen_pos⟩)
+  have hvs_len : vs.length = 3 * (n + m) := by simp [vs, length_finList]
+  have hvs_ne : vs ≠ [] := by
+    intro hnil; have := congrArg List.length hnil; rw [hvs_len] at this; simp at this; omega
+  have hvs_nd : vs.Nodup :=
+    nodup_map_inj (fun a b h => Fin.ext (by
+      have := congrArg sat3Pos h
+      rw [sat3Pos_cycleVert, sat3Pos_cycleVert] at this
+      exact this)) (nodup_finList _)
+  let C : SimpleCycle (sat3Graph hn φ) := {
+    verts := vs
+    edges := es
+    nonempty := hvs_ne
+    verts_nodup := hvs_nd
+    len_eq := by simp [vs, es]
+    edges_in := fun e he => by
+      obtain ⟨k, _, rfl⟩ := List.mem_map.mp he
+      exact List.mem_append_right _ (sat3CycleVert_edge_mem_mut hn assign choiceH k)
+    edges_chain := fun i hi => by
+      have hi' : i < (finList (3 * (n + m))).length := by simp [es] at hi; exact hi
+      have hfl_len : (finList (3 * (n + m))).length = 3 * (n + m) := length_finList _
+      have hget_i : ((finList (3 * (n + m)))[i]'hi').val = i := getElem_finList _ i hi'
+      have hmod_lt : (i + 1) % (3 * (n + m)) < (finList (3 * (n + m))).length := by
+        rw [hfl_len]; exact Nat.mod_lt _ hlen_pos
+      have hget_next : ((finList (3 * (n + m)))[(i + 1) % (3 * (n + m))]'hmod_lt).val = (i + 1) % (3 * (n + m)) :=
+        getElem_finList _ _ hmod_lt
+      constructor
+      · simp [es, vs]
+      · simp only [es, vs, List.getElem_map, List.length_map, hfl_len]
+        congr 1
+        exact Fin.ext (by rw [hget_i, hget_next])
+  }
+  intro hsand
+  obtain ⟨w, hWw, ⟨_, u, huC, hr_uw⟩, ⟨_, v, hvC, hr_wv⟩⟩ := hsand C
+  cases w with
+  | varIn _ | varOut _ | varBranch _ _ | clIn _ | clOut _ | clBranch _ _ => cases hWw
+  | clWit j h =>
+    have hw_not_C : Sat3Vert.clWit j h ∉ C.verts := by
+      intro hm
+      obtain ⟨k, _, hk⟩ := List.mem_map.mp hm
+      exact sat3CycleVert_not_wit assign choiceH k (hk.symm ▸ trivial)
+    have hu_eq : u = .varBranch (φ j h).1 (!(φ j h).2) := by
+      rcases sat3Imm_reach_to_wit hr_uw with rfl | hEq
+      · exact absurd huC hw_not_C
+      · exact hEq
+    have hv_eq : v = .clBranch j h := by
+      rcases sat3Imm_reach_from_wit hr_wv with rfl | hEq
+      · exact absurd hvC hw_not_C
+      · exact hEq
+    -- Extract `assign (φ j h).1 = !(φ j h).2` from `u ∈ C.verts`
+    obtain ⟨ku, _, hku⟩ := List.mem_map.mp (hu_eq ▸ huC)
+    have hassign_u : assign (φ j h).1 = !(φ j h).2 := by
+      unfold sat3CycleVert at hku
+      split at hku
+      · match hm : ku.val % 3 with
+        | 0 => simp [hm] at hku
+        | 1 =>
+          simp only [hm] at hku
+          have ⟨h1, h2⟩ := Sat3Vert.varBranch.inj hku
+          rw [← h1]; exact h2
+        | _ + 2 => simp [hm] at hku
+      · match hm : (ku.val - 3 * n) % 3 with
+        | 0 | 1 | _ + 2 => simp [hm] at hku
+    -- Extract `h = choiceH j` from `v ∈ C.verts`
+    obtain ⟨kv, _, hkv⟩ := List.mem_map.mp (hv_eq ▸ hvC)
+    have hh_eq : choiceH j = h := by
+      unfold sat3CycleVert at hkv
+      split at hkv
+      · match hm : kv.val % 3 with
+        | 0 | 1 | _ + 2 => simp [hm] at hkv
+      · match hm : (kv.val - 3 * n) % 3 with
+        | 0 => simp [hm] at hkv
+        | 1 =>
+          simp only [hm] at hkv
+          cases hkv
+          rfl
+        | _ + 2 => simp [hm] at hkv
+    have hsat_j := hchoice j
+    rw [hh_eq] at hsat_j
+    rw [hsat_j] at hassign_u
+    cases hpol : (φ j h).2 <;> simp [hpol] at hassign_u
+
+/-- Backward direction of the `4n + 8m` reduction: any simple cycle avoiding the sandwich in `I_φ`
+    traverses the selector chain once, decoding a valid satisfying assignment of `φ`. -/
+theorem not_mixedSandwich_implies_sat3_satisfiable {n m : Nat} (hn : 0 < n) (φ : Sat3Formula n m)
+    (hnot : ¬ MixedSandwich (sat3Graph hn φ) (sat3ImmGraph φ) sat3Witness) :
+    Sat3Satisfiable φ := by
+  have hex : ∃ C : SimpleCycle (sat3Graph hn φ),
+      ∀ w, sat3Witness w → ¬ (ReachSet (sat3ImmGraph φ) (fun v => v ∈ C.verts) w ∧
+                              PredSet (sat3ImmGraph φ) (fun v => v ∈ C.verts) w) :=
+    Classical.byContradiction fun hno => hnot fun C =>
+      Classical.byContradiction fun hmiss =>
+        hno ⟨C, fun w hWw hs => hmiss ⟨w, hWw, hs⟩⟩
+  obtain ⟨C, hunsand⟩ := hex
+  -- 1. `C` contains no witness vertex `clWit`, so every edge of `C` is mutable!
+  have hno_wit : ∀ v ∈ C.verts, ¬ sat3Witness v := fun v hv hWv =>
+    hunsand v hWv ⟨⟨mem_sat3Verts v, v, hv, Reach.refl v⟩, ⟨mem_sat3Verts v, v, hv, Reach.refl v⟩⟩
+  have hall_mut : ∀ e ∈ C.edges, e ∈ sat3MutEdges n m hn := by
+    intro e he
+    rcases List.mem_append.mp (C.edges_in e he) with hImm | hMut
+    · exfalso
+      have ⟨hs, hd⟩ := C.edges_endpoints_mem he
+      exact (sat3ImmEdge_touches_wit hImm).elim (hno_wit _ hs) (hno_wit _ hd)
+    · exact hMut
+  -- Helper: every `u ∈ C.verts` has an outgoing edge in `C.edges`.
+  have hnext_edge : ∀ u ∈ C.verts, ∃ e ∈ C.edges, e.src = u ∧ e.dst ∈ C.verts := by
+    intro u hu
+    obtain ⟨idx, hidx, rfl⟩ := List.mem_iff_getElem.mp hu
+    have hidx' : idx < C.edges.length := by rw [C.len_eq]; exact hidx
+    have ⟨hsrc, hdst⟩ := C.edges_chain idx hidx'
+    exact ⟨C.edges[idx], List.getElem_mem hidx', hsrc, hdst ▸ List.getElem_mem _⟩
+  -- 2. `C` must use the unique back-edge to `varIn 0`, hence `varIn 0 ∈ C.verts`.
+  have h0_in_C : Sat3Vert.varIn ⟨0, hn⟩ ∈ C.verts := by
+    have hback : ∃ e ∈ C.edges, sat3Pos e.src + 1 = 3 * (n + m) ∧ e.dst = .varIn ⟨0, hn⟩ := by
+      refine Classical.byContradiction fun hno_back => ?_
+      have hinc : ∀ idx (hidx : idx < C.edges.length),
+          sat3Pos (C.verts[idx]'(by have := C.len_eq; omega)) <
+          sat3Pos (C.verts[(idx + 1) % C.verts.length]'(Nat.mod_lt _ C.length_pos)) := by
+        intro idx hidx
+        have he_mem := List.getElem_mem hidx
+        have ⟨hsrc, hdst⟩ := C.edges_chain idx hidx
+        rcases sat3MutEdge_pos (hall_mut _ he_mem) with ⟨hstep, _⟩ | hb
+        · rw [hsrc, hdst] at hstep; omega
+        · exact absurd ⟨_, he_mem, hb⟩ hno_back
+      have hwalk : ∀ k, 1 ≤ k →
+          sat3Pos (C.verts[0]'C.length_pos) <
+          sat3Pos (C.verts[k % C.verts.length]'(Nat.mod_lt _ C.length_pos)) := by
+        intro k
+        induction k with
+        | zero => intro h; omega
+        | succ k ih =>
+          intro _
+          cases k with
+          | zero =>
+            have h0lt : 0 < C.edges.length := C.edges_length_pos
+            simpa using hinc 0 h0lt
+          | succ k' =>
+            have hprev := ih (Nat.succ_pos _)
+            let cur := (k' + 1) % C.verts.length
+            have hcur_lt : cur < C.edges.length := by rw [C.len_eq]; exact Nat.mod_lt _ C.length_pos
+            have hstep := hinc cur hcur_lt
+            have hmod : (cur + 1) % C.verts.length = (k' + 1 + 1) % C.verts.length := by
+              show ((k' + 1) % C.verts.length + 1) % C.verts.length = _
+              rw [Nat.add_mod, Nat.mod_mod, ← Nat.add_mod]
+            have hstep' : sat3Pos (C.verts[cur]'(Nat.mod_lt _ C.length_pos)) <
+                sat3Pos (C.verts[(k' + 1 + 1) % C.verts.length]'(Nat.mod_lt _ C.length_pos)) := by
+              simpa [hmod] using hstep
+            exact Nat.lt_trans hprev hstep'
+      have hloop := hwalk C.verts.length C.length_pos
+      have hmod0 : C.verts.length % C.verts.length = 0 := Nat.mod_self _
+      simp only [hmod0] at hloop
+      exact Nat.lt_irrefl _ hloop
+    obtain ⟨e, he, _, hdst⟩ := hback
+    exact hdst ▸ (C.edges_endpoints_mem he).2
+  -- 3. `C` visits a vertex at EVERY position `p < 3 * (n + m)`!
+  have hall_pos : ∀ p < 3 * (n + m), ∃ v ∈ C.verts, sat3Pos v = p := by
+    intro p
+    induction p with
+    | zero => intro _; exact ⟨.varIn ⟨0, hn⟩, h0_in_C, rfl⟩
+    | succ p ih =>
+      intro hlt
+      obtain ⟨u, huC, hup⟩ := ih (by omega)
+      obtain ⟨e, heC, hsrc, hdstC⟩ := hnext_edge u huC
+      rcases sat3MutEdge_pos (hall_mut e heC) with ⟨hstep, _⟩ | ⟨hend, _⟩
+      · exact ⟨e.dst, hdstC, by rw [← hstep, hsrc, hup]⟩
+      · rw [hsrc, hup] at hend; omega
+  -- 4. Uniqueness of variable branch in `C`: both `varBranch i false` and `varBranch i true`
+  --    point uniquely to `varOut i`, impossible in a simple cycle with `verts.Nodup`!
+  have huniq_var : ∀ i : Fin n, ¬ (Sat3Vert.varBranch i false ∈ C.verts ∧ Sat3Vert.varBranch i true ∈ C.verts) := by
+    intro i ⟨hf, ht⟩
+    obtain ⟨idxF, hidxF, hgetF⟩ := List.mem_iff_getElem.mp hf
+    obtain ⟨idxT, hidxT, hgetT⟩ := List.mem_iff_getElem.mp ht
+    have hidxF' : idxF < C.edges.length := by rw [C.len_eq]; exact hidxF
+    have hidxT' : idxT < C.edges.length := by rw [C.len_eq]; exact hidxT
+    have ⟨hsF, hdF⟩ := C.edges_chain idxF hidxF'
+    have ⟨hsT, hdT⟩ := C.edges_chain idxT hidxT'
+    have hdstF := sat3MutEdge_varBranch_dst (hall_mut _ (List.getElem_mem hidxF')) (hsF.trans hgetF)
+    have hdstT := sat3MutEdge_varBranch_dst (hall_mut _ (List.getElem_mem hidxT')) (hsT.trans hgetT)
+    have hv_eq : C.verts[(idxF + 1) % C.verts.length]'(Nat.mod_lt _ C.length_pos) =
+                 C.verts[(idxT + 1) % C.verts.length]'(Nat.mod_lt _ C.length_pos) := by
+      rw [← hdF, ← hdT, hdstF, hdstT]
+    have hmod_eq : (idxF + 1) % C.verts.length = (idxT + 1) % C.verts.length :=
+      getElem_inj_of_nodup C.verts_nodup _ _ hv_eq
+    have hidx_eq : idxF = idxT := by
+      by_cases h1 : idxF + 1 < C.verts.length <;> by_cases h2 : idxT + 1 < C.verts.length
+      · rw [Nat.mod_eq_of_lt h1, Nat.mod_eq_of_lt h2] at hmod_eq; omega
+      · have : idxT + 1 = C.verts.length := by omega
+        rw [Nat.mod_eq_of_lt h1, this, Nat.mod_self] at hmod_eq; omega
+      · have : idxF + 1 = C.verts.length := by omega
+        rw [this, Nat.mod_self, Nat.mod_eq_of_lt h2] at hmod_eq; omega
+      · omega
+    subst hidx_eq
+    rw [hgetF] at hgetT; cases hgetT
+  -- 5. Decode satisfying assignment `assign i := decide (varBranch i true ∈ C.verts)`!
+  let assign : Fin n → Bool := fun i => decide (Sat3Vert.varBranch i true ∈ C.verts)
+  have hvar_in_C : ∀ i : Fin n, Sat3Vert.varBranch i (assign i) ∈ C.verts := by
+    intro i
+    obtain ⟨v, hvC, hvp⟩ := hall_pos (3 * i.val + 1) (by omega)
+    have hv_nw := hno_wit v hvC
+    cases v with
+    | varIn i' => simp [sat3Pos] at hvp; omega
+    | varOut i' => simp [sat3Pos] at hvp; omega
+    | clIn j' => simp [sat3Pos] at hvp; omega
+    | clOut j' => simp [sat3Pos] at hvp; omega
+    | clBranch j' _ => simp [sat3Pos] at hvp; omega
+    | clWit _ _ => exact absurd trivial hv_nw
+    | varBranch i' b =>
+      simp only [sat3Pos] at hvp
+      have hii' : i' = i := Fin.ext (by omega)
+      subst hii'
+      cases b with
+      | true =>
+        have ha : assign i' = true := decide_eq_true_eq.mpr hvC
+        rw [ha]; exact hvC
+      | false =>
+        have hnt : Sat3Vert.varBranch i' true ∉ C.verts := fun ht => huniq_var i' ⟨hvC, ht⟩
+        have ha : assign i' = false := decide_eq_false_iff_not.mpr hnt
+        rw [ha]; exact hvC
+  refine ⟨assign, fun j => ?_⟩
+  obtain ⟨v, hvC, hvp⟩ := hall_pos (3 * n + 3 * j.val + 1) (by omega)
+  have hv_nw := hno_wit v hvC
+  cases v with
+  | varIn i' => simp [sat3Pos] at hvp; omega
+  | varOut i' => simp [sat3Pos] at hvp; omega
+  | varBranch i' _ => simp [sat3Pos] at hvp; omega
+  | clIn j' => simp [sat3Pos] at hvp; omega
+  | clOut j' => simp [sat3Pos] at hvp; omega
+  | clWit _ _ => exact absurd trivial hv_nw
+  | clBranch j' h =>
+    simp only [sat3Pos] at hvp
+    have hjj' : j' = j := Fin.ext (by omega)
+    subst hjj'
+    refine ⟨h, Classical.byContradiction fun hneq => ?_⟩
+    have hflip : assign (φ j' h).1 = !(φ j' h).2 := by
+      cases ha : assign (φ j' h).1 <;> cases hp : (φ j' h).2 <;> simp_all
+    have hvb_in_C : Sat3Vert.varBranch (φ j' h).1 (!(φ j' h).2) ∈ C.verts :=
+      hflip ▸ hvar_in_C (φ j' h).1
+    have he1 : Edge.mk (.varBranch (φ j' h).1 (!(φ j' h).2)) () (.clWit j' h) ∈ (sat3ImmGraph φ).edges :=
+      List.mem_append_left _ (List.mem_flatMap.mpr ⟨j', mem_finList j', List.mem_map.mpr ⟨h, mem_finList h, rfl⟩⟩)
+    have he2 : Edge.mk (.clWit j' h) () (.clBranch j' h) ∈ (sat3ImmGraph φ).edges :=
+      List.mem_append_right _ (List.mem_flatMap.mpr ⟨j', mem_finList j', List.mem_map.mpr ⟨h, mem_finList h, rfl⟩⟩)
+    exact hunsand (.clWit j' h) trivial
+      ⟨⟨mem_sat3Verts _, _, hvb_in_C, Reach.single ⟨_, he1, rfl, rfl⟩⟩,
+       ⟨mem_sat3Verts _, _, hvC, Reach.single ⟨_, he2, rfl, rfl⟩⟩⟩
+
+/-- **Theorem 4.10 Complexity (`4n + 8m` 3-SAT `coNP`-Completeness Reduction of `MIXED-SANDWICH-VERIFY`)**:
+    For every 3-CNF formula `φ` with `n ≥ 1` variables and `m` clauses, the linear-size mixed graph
+    `(sat3Graph hn φ, sat3ImmGraph φ, sat3Witness)` satisfies:
+    1. Exact vertex count `|V| = 4n + 8m` (with `|W| = 3m` witnesses);
+    2. `I_φ` is a spanning immutable DAG of maximum path length `≤ 2`;
+    3. `φ` is satisfiable iff `W` FAILS `MixedSandwich(G_φ, I_φ, W)`;
+    4. Equivalently, `φ` is UNSATISFIABLE iff `MixedARCCoverage(G_φ, I_φ, W)` iff `MixedCyclicCoverage(G_φ, I_φ, W)`. -/
+theorem theorem_4_10_sat3_mixedSandwich_reduction {n m : Nat} (hn : 0 < n) (φ : Sat3Formula n m) :
+    (sat3Graph hn φ).verts.length = 4 * n + 8 * m ∧
+    IsSpanningSubgraph (sat3ImmGraph φ) (sat3Graph hn φ) ∧
+    IsDAG (sat3ImmGraph φ) ∧
+    (Sat3Satisfiable φ ↔ ¬ MixedSandwich (sat3Graph hn φ) (sat3ImmGraph φ) sat3Witness) ∧
+    (¬ Sat3Satisfiable φ ↔ MixedARCCoverage (sat3Graph hn φ) (sat3ImmGraph φ) sat3Witness) ∧
+    (¬ Sat3Satisfiable φ ↔ MixedCyclicCoverage (sat3Graph hn φ) (sat3ImmGraph φ) sat3Witness) := by
+  have hiff : Sat3Satisfiable φ ↔ ¬ MixedSandwich (sat3Graph hn φ) (sat3ImmGraph φ) sat3Witness :=
+    ⟨sat3_satisfiable_implies_not_mixedSandwich hn φ, not_mixedSandwich_implies_sat3_satisfiable hn φ⟩
+  have hunsat_sand : ¬ Sat3Satisfiable φ ↔ MixedSandwich (sat3Graph hn φ) (sat3ImmGraph φ) sat3Witness := by
+    rw [hiff, Classical.not_not]
+  have hspan := sat3ImmGraph_spanning hn φ
+  have hdag := sat3ImmGraph_isDAG φ
+  exact ⟨sat3Graph_verts_card hn φ, hspan, hdag, hiff,
+    hunsat_sand.trans (corollary_4_2_dag_sandwich_arc hspan hdag sat3Witness).symm,
+    hunsat_sand.trans (corollary_4_2_dag_sandwich_cyclic hspan hdag sat3Witness).symm⟩
+
+end Sat3MixedSandwichReduction
+
 end SSCC

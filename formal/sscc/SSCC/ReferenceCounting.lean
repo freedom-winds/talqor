@@ -1371,6 +1371,58 @@ theorem lemma_1_1_cascadeRelease {TG : TypeGraph} {σ : SafeState} {Q : List Obj
   · intro u hcyc hu_arc hex
     exact List.mem_filter.mpr ⟨hdirty u (SafeState.isCycObj_mem_liveIds hcyc) hu_arc hex, hcyc⟩
 
+/-- **Lemma 3.1 (Reachable Total In-Degree Positivity)**:
+    Every root-reachable live object `o ∈ Reach(σ)` satisfies `deg^-_root(o) + deg^-_heap(o) > 0`
+    (`0 < σ.roots o + inDeg (σ.G_heap TG) o`). Note that a rooted object itself may have
+    `inDeg (σ.G_heap TG) o = 0`, so positivity holds for the sum of root multiplicity and heap
+    in-degree rather than heap in-degree alone. -/
+theorem lemma_3_1_reachable_total_inDeg_pos {TG : TypeGraph} {σ : SafeState} {o : ObjId}
+    (hreach : SafeState.Reach_heap TG σ o) :
+    0 < σ.roots o + inDeg (σ.G_heap TG) o := by
+  obtain ⟨_, r0, hr0, hpath⟩ := hreach
+  cases hpath with
+  | refl =>
+    unfold SafeState.rootSupp at hr0
+    omega
+  | step hadj hr' =>
+    have hp : ReachPlus (σ.G_heap TG) r0 o := ReachPlus.of_adj_reach hadj hr'
+    have hin_pos : ∀ a b, ReachPlus (σ.G_heap TG) a b → 0 < inDeg (σ.G_heap TG) b := by
+      intro a b hrp
+      induction hrp with
+      | single ha =>
+        obtain ⟨e, he, _, rfl⟩ := ha
+        exact (inDeg_pos_iff _ _).mpr ⟨e, he, rfl⟩
+      | step _ _ ih => exact ih
+    have hpos_o := hin_pos r0 o hp
+    omega
+
+/-- **Lemma 3.1 (Reachable Non-Immortal Positivity under `StructuralWF`)**:
+    For every root-reachable non-immortal object `o` in a structurally well-formed state `σ`,
+    both `deg^-_root(o) + deg^-_heap(o) > 0` and `rc(o) > 0`. -/
+theorem lemma_3_1_reachable_nonimmortal_pos {TG : TypeGraph} {σ : SafeState}
+    (hs : StructuralWF TG σ) {o : ObjId} {r : ObjRecord}
+    (ho : σ.heap o = some r) (hnonimm : r.immortal = false)
+    (hreach : SafeState.Reach_heap TG σ o) :
+    0 < σ.roots o + inDeg (σ.G_heap TG) o ∧ 0 < r.rc := by
+  have hpos := lemma_3_1_reachable_total_inDeg_pos hreach
+  have hacc := hs.i1_arc_accounting o r ho hnonimm
+  exact ⟨hpos, by omega⟩
+
+/-- **Lemma 3.1 (Reachable Non-Immortal Positivity under `PreReleaseWF`)**:
+    In any pre-release state `(σ, Q)`, every root-reachable non-immortal object `o` satisfies
+    `0 < σ.roots o + inDeg (σ.G_heap TG) o` and `0 < r.rc`, and therefore survives `CascadeRelease(Q)`. -/
+theorem lemma_3_1_prerelease_reachable_pos {TG : TypeGraph} {σ : SafeState} {Q : List ObjId}
+    (hpre : PreReleaseWF TG σ Q) {o : ObjId} {r : ObjRecord}
+    (ho : σ.heap o = some r) (hnonimm : r.immortal = false)
+    (hreach : SafeState.Reach_heap TG σ o) :
+    0 < σ.roots o + inDeg (σ.G_heap TG) o ∧
+    0 < r.rc ∧
+    o ∈ (cascadeRelease TG σ Q).1.liveIds := by
+  have hpos := lemma_3_1_reachable_total_inDeg_pos hreach
+  have hacc := hpre.modified_accounting o r ho hnonimm
+  have hsurv := (lemma_1_1_cascadeRelease hpre).2.2.2.2.2.2.2.2.2.1 o hreach
+  exact ⟨hpos, by omega, hsurv⟩
+
 end CascadeReleaseSection
 
 /-! ## 2.6 Atomic Five-Micro-Step Decomposition (`μ_1 .. μ_5`) & Mutator Transitions (`SPEC.md` §2.3) -/
@@ -3893,6 +3945,186 @@ theorem e4_unanchored_receiver_freed_in_micro4 :
   exact ⟨hwf, hnot_anchor, by decide, hdead4, hdead5⟩
 
 end E4NecessityCounterexample
+
+/-! ### 2.7.2 Explicit Theorem 3.2 Split: Successful `StoreMove` vs. Failed/Invalid-Slot `StoreMoveNullOrOOB` -/
+
+section Theorem32ExplicitSplit
+
+/-- **Theorem 3.2 (Separate Failed/Invalid-Slot Discard Rule: `StoreMoveNullOrOOB`)**:
+    When a move-store targets a null receiver or an out-of-bounds/invalid slot, NO heap slot is
+    written and NO witness is inserted; only the consumed root occurrence (`hy_root`) is released
+    via `CascadeRelease`. This theorem establishes:
+    1. `StructuralWF TG σ'` (invariants I1–I4, I6);
+    2. Consumed root release: `σ'.roots = (micro1_move σ y).roots`;
+    3. Zero heap store: `IsSubgraph (σ'.G_heap TG) (σ.G_heap TG)` and every surviving object keeps
+       identical `ty`, `immortal`, and `slots`;
+    4. Zero witness insertion: `σ'.sNew ⊆ σ.sNew` and `σ'.sOld ⊆ σ.sOld`;
+    5. Full `WF TG σ'` preservation whenever `IsDFVS (σ.G_heap TG) σ.witnesses` holds — with NO
+       receiver-`u` survival claim (since no receiver slot is written). -/
+theorem theorem_3_2_storeMoveNullOrOOB_discard {TG : TypeGraph} {σ : SafeState}
+    (hs : StructuralWF TG σ) {y : Val}
+    (hy_root : ∀ v, y = Val.ptr v → σ.roots v ≥ 1) :
+    let σ' := execStoreMoveNullOrOOB TG σ y
+    StructuralWF TG σ' ∧
+    σ'.roots = (micro1_move σ y).roots ∧
+    IsSubgraph (σ'.G_heap TG) (σ.G_heap TG) ∧
+    (∀ o, o ∈ σ'.liveIds → ∀ r', σ'.heap o = some r' →
+      ∃ r, σ.heap o = some r ∧ r'.ty = r.ty ∧ r'.immortal = r.immortal ∧ r'.slots = r.slots) ∧
+    (∀ o, o ∈ σ'.sNew ↔ o ∈ σ.sNew ∧ o ∈ σ'.liveIds) ∧
+    (∀ o, o ∈ σ'.sOld ↔ o ∈ σ.sOld ∧ o ∈ σ'.liveIds) ∧
+    (IsDFVS (σ.G_heap TG) σ.witnesses → WF TG σ') := by
+  intro σ'
+  cases y with
+  | null =>
+    have hEq : σ' = σ := rfl
+    rw [hEq]
+    refine ⟨hs, rfl, ⟨fun _ h => h, fun _ h => h⟩,
+      fun _ _ r hr => ⟨r, hr, rfl, rfl, rfl⟩,
+      fun o => ⟨fun h => ⟨h, SafeState.isCycObj_mem_liveIds (hs.i4_subset_cyc o (Or.inl h))⟩, fun h => h.1⟩,
+      fun o => ⟨fun h => ⟨h, SafeState.isCycObj_mem_liveIds (hs.i4_subset_cyc o (Or.inr h))⟩, fun h => h.1⟩,
+      fun hdfvs => hs.toWF hdfvs⟩
+  | scalar =>
+    have hEq : σ' = σ := rfl
+    rw [hEq]
+    refine ⟨hs, rfl, ⟨fun _ h => h, fun _ h => h⟩,
+      fun _ _ r hr => ⟨r, hr, rfl, rfl, rfl⟩,
+      fun o => ⟨fun h => ⟨h, SafeState.isCycObj_mem_liveIds (hs.i4_subset_cyc o (Or.inl h))⟩, fun h => h.1⟩,
+      fun o => ⟨fun h => ⟨h, SafeState.isCycObj_mem_liveIds (hs.i4_subset_cyc o (Or.inr h))⟩, fun h => h.1⟩,
+      fun hdfvs => hs.toWF hdfvs⟩
+  | ptr v =>
+    have hv_root : σ.roots v ≥ 1 := hy_root v rfl
+    let σ1 := σ.decRoot v
+    have h1_edges : ∀ e, e ∈ (σ1.G_heap TG).edges ↔ e ∈ (σ.G_heap TG).edges := fun _ => Iff.rfl
+    have h1_inDeg : ∀ x, inDeg (σ1.G_heap TG) x = inDeg (σ.G_heap TG) x :=
+      fun x => inDeg_eq_of_same_edges h1_edges x
+    by_cases hv_arc : σ1.isArc v = true
+    · have hpre : PreReleaseWF TG σ1 [v] := {
+        slots_dom := hs.slots_dom
+        modified_accounting := fun x r hr himm => by
+          rw [h1_inDeg x]
+          have hacc := hs.i1_arc_accounting x r hr himm
+          by_cases hxv : x = v
+          · subst hxv
+            have hcnt : [x].count x = 1 := by simp
+            rw [hcnt]
+            change r.rc = inDeg (σ.G_heap TG) x + (if x = x then σ.roots x - 1 else σ.roots x) + 1
+            simp only [ite_true]; omega
+          · have hcnt : [v].count x = 0 := List.count_eq_zero.mpr (by simp [hxv])
+            rw [hcnt]; simp only [σ1, SafeState.decRoot, hxv, ite_false]; omega
+        i1_immortal := hs.i1_immortal
+        i2_live_pos := hs.i2_live_pos
+        i3_root_closure := fun x hx => by
+          apply hs.i3_root_closure x
+          by_cases hxv : x = v
+          · subst hxv; omega
+          · simp [σ1, SafeState.decRoot, hxv] at hx; exact hx
+        i3_heap_closure := hs.i3_heap_closure
+        i3_weak_closure := hs.i3_weak_closure
+        i3_weak_unique := hs.i3_weak_unique
+        i4_disjoint := hs.i4_disjoint
+        i4_subset_cyc := hs.i4_subset_cyc
+        i4_header_bit := hs.i4_header_bit
+        i6_prim_leaf_closure := hs.i6_prim_leaf_closure
+        i6_type_graph := hs.i6_type_graph
+        worklist_arc := fun z hz => by
+          simp only [List.mem_cons, List.not_mem_nil, or_false] at hz
+          subst hz; exact hv_arc
+      }
+      have hlem := lemma_1_1_cascadeRelease hpre
+      have hEq : σ' = (cascadeRelease TG σ1 [v]).1 := by
+        simp [σ', execStoreMoveNullOrOOB, σ1, hv_arc]
+      rw [hEq]
+      refine ⟨hlem.2.2.2.1, hlem.2.2.2.2.2.1, hlem.2.2.2.2.1,
+        hlem.2.2.2.2.2.2.1, hlem.2.2.2.2.2.2.2.1, hlem.2.2.2.2.2.2.2.2.1, ?_⟩
+      intro hdfvs
+      apply hlem.2.2.2.1.toWF
+      have hdfvs_c := hlem.2.2.2.2.2.2.2.2.2.2.2.1 σ.witnesses hdfvs
+      intro x hcyc
+      have hE : ∀ e ∈ (inducedSubgraph ((cascadeRelease TG σ1 [v]).1.G_heap TG)
+            (fun z => ¬ (cascadeRelease TG σ1 [v]).1.witnesses z)).edges,
+          e ∈ (inducedSubgraph ((cascadeRelease TG σ1 [v]).1.G_heap TG)
+            (fun z => ¬ (σ.witnesses z ∧ z ∈ (cascadeRelease TG σ1 [v]).1.liveIds))).edges := by
+        intro e he
+        have ⟨he', hns, hnd⟩ := mem_inducedSubgraph_edges.mp he
+        refine mem_inducedSubgraph_edges.mpr ⟨he', ?_, ?_⟩
+        · rintro ⟨hw, hl⟩
+          apply hns
+          rcases hw with hn | ho
+          · exact Or.inl ((hlem.2.2.2.2.2.2.2.1 _).mpr ⟨hn, hl⟩)
+          · exact Or.inr ((hlem.2.2.2.2.2.2.2.2.1 _).mpr ⟨ho, hl⟩)
+        · rintro ⟨hw, hl⟩
+          apply hnd
+          rcases hw with hn | ho
+          · exact Or.inl ((hlem.2.2.2.2.2.2.2.1 _).mpr ⟨hn, hl⟩)
+          · exact Or.inr ((hlem.2.2.2.2.2.2.2.2.1 _).mpr ⟨ho, hl⟩)
+      exact hdfvs_c x (hcyc.mono hE)
+    · have hEq : σ' = σ1 := by
+        simp [σ', execStoreMoveNullOrOOB, σ1, hv_arc]
+      have hsw1 : StructuralWF TG σ1 := by
+        simpa [execDropRoot, σ1, hv_arc] using dropRoot_preserves_structural hs hv_root
+      rw [hEq]
+      refine ⟨hsw1, rfl, ⟨fun _ h => h, fun _ h => h⟩,
+        fun _ _ r hr => ⟨r, hr, rfl, rfl, rfl⟩,
+        fun o => ⟨fun h => ⟨h, SafeState.isCycObj_mem_liveIds (hs.i4_subset_cyc o (Or.inl h))⟩, fun h => h.1⟩,
+        fun o => ⟨fun h => ⟨h, SafeState.isCycObj_mem_liveIds (hs.i4_subset_cyc o (Or.inr h))⟩, fun h => h.1⟩,
+        fun hdfvs => hsw1.toWF hdfvs⟩
+
+/-- **Theorem 3.2 (Separate Successful `StoreMove` Rule)**:
+    Explicit standalone preservation and `μ_4 → μ_5` receiver-survival theorem for a valid,
+    in-bounds `StoreMove(u, s, y, π)` — explicitly requiring non-null in-heap non-immortal receiver
+    `u`, valid field-schema slot `s ∈ TG.strongSlots ru.ty`, valid owning root `hy_root`,
+    `(I6)` type-compatibility `StoreTypeCompat`, and `ReceiverMoveAnchor`, and strictly separated
+    from the failed/invalid-slot discard rule `theorem_3_2_storeMoveNullOrOOB_discard`. -/
+theorem theorem_3_2_successful_storeMove {TG : TypeGraph} {σ : SafeState}
+    (hs : StructuralWF TG σ)
+    {u : ObjId} {ru : ObjRecord} {s : SlotId} {y : Val} (π : StoreBarrierPolicy)
+    (hu : σ.heap u = some ru) (_harc : ru.immortal = false)
+    (hslot : s ∈ TG.strongSlots ru.ty)
+    (hy_root : ∀ v, y = Val.ptr v → σ.roots v ≥ 1)
+    (hty : StoreTypeCompat TG σ u y)
+    (hanchor : ReceiverMoveAnchor TG σ u s y) :
+    let σ1 := micro1_move σ y
+    let zOld := micro2_loadOld σ1 u s
+    let σ3 := micro3_overwrite σ1 u s y
+    let σ4 := micro4_releaseOld TG σ3 zOld
+    let σ' := execStoreMove TG σ u s y π
+    (∀ v, y = Val.ptr v → v ∈ σ.liveIds) ∧
+    StructuralWF TG σ' ∧
+    (SafeState.Reach_heap TG σ3 u ∨ Adj (σ3.G_heap TG) u u) ∧
+    u ∈ σ4.liveIds ∧
+    u ∈ σ'.liveIds := by
+  have hy_live : ∀ v, y = Val.ptr v → v ∈ σ.liveIds := fun v hv =>
+    hs.i3_root_closure v (hy_root v hv)
+  have hpres := theorem_1_storeMove_preservation hs π hu hslot hy_root hty hanchor
+  exact ⟨hy_live, hpres⟩
+
+/-- **Lemma 3.1 Witness (Rooted Object May Have Zero Heap In-Degree)**:
+    A freshly allocated object `o` in `initState` is root-reachable with `inDeg = 0` and
+    `roots o = 1`, proving that Lemma 3.1 must assert `0 < deg^-_root(o) + deg^-_heap(o)` rather
+    than `0 < deg^-_heap(o)`. -/
+theorem lemma_3_1_root_zero_heap_inDeg_witness (TG : TypeGraph) (t : TypeId) :
+    let σ1 := execAlloc TG initState 0 (by simp [initState]) t
+    SafeState.Reach_heap TG σ1 0 ∧
+    inDeg (σ1.G_heap TG) 0 = 0 ∧
+    σ1.roots 0 = 1 ∧
+    0 < σ1.roots 0 + inDeg (σ1.G_heap TG) 0 := by
+  intro σ1
+  have hreach : SafeState.Reach_heap TG σ1 0 :=
+    ⟨by simp [SafeState.G_heap, σ1, execAlloc], 0, by simp [SafeState.rootSupp, σ1, execAlloc, initState], Reach.refl 0⟩
+  have hin0 : inDeg (σ1.G_heap TG) 0 = 0 := by
+    apply cardIn_eq_zero_iff.mpr
+    intro e he _
+    obtain ⟨r, hr, hs_slot, hval, _⟩ := SafeState.mem_heapEdges_iff.mp he
+    simp only [σ1, execAlloc, initState] at hr
+    by_cases h0 : e.src = 0
+    · simp only [h0, ite_true, Option.some.injEq] at hr
+      subst hr
+      simp [hs_slot] at hval
+    · simp [h0] at hr
+  have hr1 : σ1.roots 0 = 1 := by simp [σ1, execAlloc, initState]
+  exact ⟨hreach, hin0, hr1, by omega⟩
+
+end Theorem32ExplicitSplit
 
 end MutatorTransitions
 
