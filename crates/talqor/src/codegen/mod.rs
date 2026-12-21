@@ -134,7 +134,7 @@ impl<M: Module> CraneliftCompiler<M> {
             None,
             crate::mir::low::LowPrepareOptions {
                 sscc_elision_mode: metadata.effective_sscc_elision_mode(),
-                collect_all_witness_sites: false,
+                collect_all_witness_sites: self.codegen_cfg.sscc_site_profile,
                 attach_bce_proofs: true,
             },
         )?;
@@ -160,9 +160,15 @@ impl<M: Module> CraneliftCompiler<M> {
         let sscc_flags = low_clif::LowSsccCodegenFlags {
             compress_scc: self.codegen_cfg.sscc_compress_scc,
             diag_cycles: self.codegen_cfg.sscc_diag_cycles,
+            site_profile: self.codegen_cfg.sscc_site_profile,
         };
         let witness_site_table = if sscc_flags.diag_cycles {
             low_clif::declare_witness_site_table(&mut self.module, &low_mod.witness_sites)?
+        } else {
+            None
+        };
+        let site_profile_table = if sscc_flags.site_profile {
+            low_clif::declare_site_profile_table(&mut self.module, low_mod.witness_sites.len())?
         } else {
             None
         };
@@ -179,6 +185,7 @@ impl<M: Module> CraneliftCompiler<M> {
                 &self.type_meta,
                 &mut string_pool,
                 witness_site_table,
+                site_profile_table,
                 self.is_jit,
                 self.codegen_cfg,
                 sscc_flags,
@@ -584,6 +591,8 @@ impl<M: Module> CraneliftCompiler<M> {
             ("talqor_runtime_counters_reset", &[], None),
             ("talqor_runtime_counters_print_json", &[], None),
             ("talqor_sscc_register_witness_sites", &[I64, I64], None),
+            ("talqor_sscc_register_site_profile", &[I64, I64], None),
+            ("talqor_sscc_site_profile_dump", &[I64, I64], None),
             ("talqor_sscc_record_witness", &[I64, I64], None),
             ("talqor_sscc_record_witness_site", &[I64, I64, I64], None),
             ("talqor_sscc_record_witness_deferred", &[I64, I64], None),
@@ -1560,6 +1569,14 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
     jit_builder.symbol(
         "talqor_sscc_register_witness_sites",
         runtime::talqor_sscc_register_witness_sites as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_sscc_register_site_profile",
+        runtime::talqor_sscc_register_site_profile as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_sscc_site_profile_dump",
+        runtime::talqor_sscc_site_profile_dump as *const u8,
     );
     jit_builder.symbol(
         "talqor_sscc_record_witness",

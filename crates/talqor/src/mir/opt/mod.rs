@@ -41,7 +41,10 @@ pub(crate) mod type_scc;
 mod verify;
 
 pub use crate::mir::low::{FunctionCallAbiSummary, ModuleCallAbiMap, SsccCompileStats};
-pub use acyclic_witness::analyze_and_attach_witnesses;
+pub use acyclic_witness::{
+    analyze_and_attach_witnesses, audit_function_tcb, SiteTcbAudit, WitnessAssumptionMask,
+    RULE_BIT_DIFFSCC, RULE_BIT_FRESH, RULE_BIT_LEAF, RULE_BIT_UNIQUE,
+};
 
 pub use analysis::{
     analyze_control_flow, analyze_induction_variables, analyze_loops, compute_dominance_frontiers,
@@ -62,7 +65,7 @@ pub use call_graph::{
 };
 pub use call_summary::{
     analyze_function_summary, analyze_module_summaries, compute_module_call_abis, ArgSet,
-    CallSummary, EffectSummary, ReturnAlias,
+    CallSummary, EffectSummary, FieldWriteSummary, ReturnAlias,
 };
 pub use cfg::CfgSimplifyPass;
 pub use compact_locals::CompactLocalsPass;

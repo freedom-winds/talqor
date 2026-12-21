@@ -50,6 +50,7 @@ use super::{
 pub(super) struct LowSsccCodegenFlags {
     pub compress_scc: bool,
     pub diag_cycles: bool,
+    pub site_profile: bool,
 }
 
 /// Module-level deduplicated `.rodata` UTF-8 string bytes and writable 8-byte lazy caches
@@ -194,6 +195,27 @@ pub(super) fn declare_witness_site_table<M: Module>(
     Ok(Some((table_id, sites.len())))
 }
 
+/// Declare a writable zero-initialized `[N x u64]` per-site counter buffer for
+/// instrumentation-only `--sscc-site-profile`.
+pub(super) fn declare_site_profile_table<M: Module>(
+    module: &mut M,
+    site_count: usize,
+) -> Result<Option<(DataId, usize)>, String> {
+    if site_count == 0 {
+        return Ok(None);
+    }
+    let table_id = module
+        .declare_data("__talqor_sscc_site_counts", Linkage::Local, true, false)
+        .map_err(|e| format!("declare site profile table: {}", e))?;
+    let mut desc = DataDescription::new();
+    desc.set_align(8);
+    desc.define_zeroinit(site_count.saturating_mul(8));
+    module
+        .define_data(table_id, &desc)
+        .map_err(|e| format!("define site profile table: {}", e))?;
+    Ok(Some((table_id, site_count)))
+}
+
 /// Declare a user `LowFunction` in a Cranelift `Module`.
 pub(super) fn declare_low_function<M: Module>(
     module: &mut M,
@@ -229,6 +251,7 @@ pub(super) fn define_low_function<M: Module>(
     type_meta: &HashMap<i64, DataId>,
     string_pool: &mut LowClifStringPool,
     witness_site_table: Option<(DataId, usize)>,
+    site_profile_table: Option<(DataId, usize)>,
     is_jit: bool,
     codegen_cfg: crate::CodegenRuntimeConfig,
     sscc_flags: LowSsccCodegenFlags,
@@ -355,6 +378,9 @@ pub(super) fn define_low_function<M: Module>(
         type_meta_gvs.insert(type_id, module.declare_data_in_func(did, builder.func));
     }
 
+    let site_profile_gv: Option<(GlobalValue, usize)> = site_profile_table
+        .map(|(did, count)| (module.declare_data_in_func(did, builder.func), count));
+
     // `__talqor_main` startup hooks (after AOT wrapper/JIT enabled counters & configured RT).
     if func.name == "__talqor_main" {
         if sscc_flags.diag_cycles {
@@ -366,6 +392,18 @@ pub(super) fn define_low_function<M: Module>(
                     builder.ins().call(reg_ref, &[ptr, cnt]);
                 } else {
                     // Always clear any prior JIT module's witness-site table when `sites.is_empty()`.
+                    let zero = builder.ins().iconst(I64, 0);
+                    builder.ins().call(reg_ref, &[zero, zero]);
+                }
+            }
+        }
+        if sscc_flags.site_profile {
+            if let Some(&reg_ref) = func_refs.get("talqor_sscc_register_site_profile") {
+                if let Some((gv, site_count)) = site_profile_gv {
+                    let ptr = builder.ins().global_value(I64, gv);
+                    let cnt = builder.ins().iconst(I64, site_count as i64);
+                    builder.ins().call(reg_ref, &[ptr, cnt]);
+                } else {
                     let zero = builder.ins().iconst(I64, 0);
                     builder.ins().call(reg_ref, &[zero, zero]);
                 }
@@ -436,6 +474,7 @@ pub(super) fn define_low_function<M: Module>(
         is_jit,
         codegen_cfg,
         sscc_flags,
+        site_profile_gv,
     };
 
     for b_idx in rpo_indices {
@@ -536,6 +575,7 @@ struct LowClifEnv<'a, M: Module> {
     is_jit: bool,
     codegen_cfg: crate::CodegenRuntimeConfig,
     sscc_flags: LowSsccCodegenFlags,
+    site_profile_gv: Option<(GlobalValue, usize)>,
 }
 
 impl<'a, M: Module> LowClifEnv<'a, M> {
@@ -1263,6 +1303,7 @@ impl<'a, M: Module> LowClifEnv<'a, M> {
                                     site_id,
                                     self.sscc_flags.diag_cycles,
                                     false,
+                                    self.site_profile_gv,
                                 );
                             }
                         }
@@ -1551,6 +1592,7 @@ impl<'a, M: Module> LowClifEnv<'a, M> {
                     b.site_id,
                     self.sscc_flags.diag_cycles,
                     self.codegen_cfg.inline_arc_fast_paths,
+                    self.site_profile_gv,
                 );
             }
         }
@@ -1632,6 +1674,7 @@ impl<'a, M: Module> LowClifEnv<'a, M> {
                 site_id,
                 self.sscc_flags.diag_cycles,
                 allow_inline && self.codegen_cfg.inline_arc_fast_paths,
+                self.site_profile_gv,
             );
         }
     }
@@ -2169,6 +2212,7 @@ impl<'a, M: Module> LowClifEnv<'a, M> {
                     site_id,
                     self.sscc_flags.diag_cycles,
                     self.codegen_cfg.inline_arc_fast_paths,
+                    self.site_profile_gv,
                 );
             }
         };
@@ -2543,6 +2587,7 @@ impl<'a, M: Module> LowClifEnv<'a, M> {
                     site_id,
                     self.sscc_flags.diag_cycles,
                     self.codegen_cfg.inline_arc_fast_paths,
+                    self.site_profile_gv,
                 );
             }
         };
@@ -2709,6 +2754,7 @@ fn emit_low_clif_sscc_store_barrier_null_guarded(
     site_id: Option<u32>,
     diag_cycles: bool,
     allow_inline: bool,
+    site_profile_gv: Option<(GlobalValue, usize)>,
 ) {
     let zero = builder.ins().iconst(I64, 0);
     let is_nonnull = builder.ins().icmp(IntCC::NotEqual, rx_val, zero);
@@ -2727,6 +2773,7 @@ fn emit_low_clif_sscc_store_barrier_null_guarded(
         site_id,
         diag_cycles,
         allow_inline,
+        site_profile_gv,
     );
     builder.ins().jump(cont_bb, &[]);
 
@@ -2745,7 +2792,22 @@ fn emit_low_clif_sscc_store_barrier(
     site_id: Option<u32>,
     diag_cycles: bool,
     allow_inline: bool,
+    site_profile_gv: Option<(GlobalValue, usize)>,
 ) {
+    if let (Some((gv, site_count)), Some(sid_u32)) = (site_profile_gv, site_id) {
+        if (sid_u32 as usize) < site_count {
+            let base = builder.ins().global_value(I64, gv);
+            let byte_off = (sid_u32 as i64).saturating_mul(8);
+            let slot_addr = if byte_off == 0 {
+                base
+            } else {
+                builder.ins().iadd_imm(base, byte_off)
+            };
+            let cur = builder.ins().load(I64, MemFlags::new(), slot_addr, 0);
+            let next = builder.ins().iadd_imm(cur, 1);
+            builder.ins().store(MemFlags::new(), next, slot_addr, 0);
+        }
+    }
     let emit_call = |builder: &mut FunctionBuilder| {
         let tag_v = builder.ins().iconst(I64, rx_tag);
         if diag_cycles {

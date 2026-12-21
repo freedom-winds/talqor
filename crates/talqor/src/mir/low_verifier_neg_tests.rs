@@ -2436,6 +2436,7 @@ fn phase7a_r8c_cross_block_borrow_child_then_alias_clear_parent_slot() {
                 param_index: Some(0),
             },
             is_internal_direct_only: true,
+            field_writes: crate::mir::opt::FieldWriteSummary::UNANALYZED,
         },
     );
     let bad_getter_borrow = mir_fn(
@@ -2727,6 +2728,7 @@ fn phase7a_r8c_cross_block_borrow_child_then_alias_clear_parent_slot() {
                 param_no_header_writes: vec![true],
                 return_ownership: ReturnOwnership::None,
                 is_internal_direct_only: true,
+                field_writes: crate::mir::opt::FieldWriteSummary::UNANALYZED,
             },
         );
         LowFunction::from_mid_with_abis(
@@ -2796,6 +2798,7 @@ fn phase7a_r8c_cross_block_borrow_child_then_alias_clear_parent_slot() {
                 param_index: Some(0),
             },
             is_internal_direct_only: true,
+            field_writes: crate::mir::opt::FieldWriteSummary::UNANALYZED,
         },
     );
     let err_1e_ii = LowFunction::from_mid_with_abis(
@@ -2857,6 +2860,7 @@ fn phase7a_r8c_cross_block_borrow_child_then_alias_clear_parent_slot() {
             param_no_header_writes: vec![false],
             return_ownership: ReturnOwnership::None,
             is_internal_direct_only: true,
+            field_writes: crate::mir::opt::FieldWriteSummary::UNANALYZED,
         },
     );
     let err_1e_iii = LowFunction::from_mid_with_abis(
@@ -2934,6 +2938,7 @@ fn phase7a_r8c_cross_block_move_unique_root_then_use_borrow() {
                 param_index: Some(0),
             },
             is_internal_direct_only: true,
+            field_writes: crate::mir::opt::FieldWriteSummary::UNANALYZED,
         },
     );
     abis.insert(
@@ -2944,6 +2949,7 @@ fn phase7a_r8c_cross_block_move_unique_root_then_use_borrow() {
             param_no_header_writes: vec![false],
             return_ownership: ReturnOwnership::None,
             is_internal_direct_only: true,
+            field_writes: crate::mir::opt::FieldWriteSummary::UNANALYZED,
         },
     );
 
@@ -3256,4 +3262,144 @@ fn phase7a_r8c_cross_block_move_unique_root_then_use_borrow() {
         Some(&abis),
     )
     .expect("dominating retained borrow anchor across bb0->bb1->bb2 Move must pass R8c");
+}
+
+#[test]
+fn phase7b_r8c_skip_release_old_severs_opaque_borrow_and_promotes_same_slot() {
+    let layouts = parent_child_layouts();
+    let hdr = crate::runtime::TALQOR_OBJ_HEADER_BYTES as i64;
+    let parent_ty = TyKind::Class("Parent".into());
+    let child_ty = TyKind::Class("Child".into());
+    let skip_flags = crate::runtime::ARC_STORE_FLAG_SKIP_RELEASE_OLD as i64;
+
+    let mut abis = ModuleCallAbiMap::new();
+    abis.insert(
+        "borrow_child".into(),
+        FunctionCallAbiSummary {
+            param_access: vec![ArgumentAccess::Read],
+            param_ownership: vec![ParamOwnership::Borrowed],
+            param_no_header_writes: vec![true],
+            return_ownership: ReturnOwnership::Borrowed {
+                param_index: Some(0),
+            },
+            is_internal_direct_only: true,
+            field_writes: crate::mir::opt::FieldWriteSummary::UNANALYZED,
+        },
+    );
+
+    // 1. Opaque `ReturnOwnership::Borrowed` MUST be severed fail-closed across an aliasing
+    //    `ARC_STORE_FLAG_SKIP_RELEASE_OLD` overwrite (it cannot be matched to the exact slot
+    //    for T3 promotion, so once the taken value is dropped it would dangle).
+    let bad_opaque = mir_fn(
+        "r8c_skip_release_old_severs_opaque_borrowed_return",
+        vec![parent_ty.clone()],
+        TyKind::Int64,
+        vec![
+            local(0, "p", parent_ty.clone()),
+            local(1, "child", child_ty.clone()),
+            local(2, "t_store", TyKind::Void),
+            local(3, "val", TyKind::Int64),
+        ],
+        vec![mir_blk(
+            0,
+            vec![
+                MirStmt::Assign(
+                    1,
+                    MirRValue::Call {
+                        func: "borrow_child".into(),
+                        args: vec![MirOperand::Local(0)],
+                        ret_ty: child_ty.clone(),
+                    },
+                ),
+                obj_store_stmt(2, MirOperand::Local(0), MirOperand::ConstInt(0), skip_flags),
+                mem_load_ptr_stmt(3, MirOperand::Local(1), hdr, TyKind::Int64),
+            ],
+            MirTerminator::Return(MirOperand::Local(3)),
+        )],
+    );
+    let err_opaque = LowFunction::from_mid_with_abis(
+        &MidFunction::from_mir(&bad_opaque).unwrap(),
+        &layouts,
+        Some(&abis),
+    )
+    .expect_err("opaque ReturnOwnership::Borrowed must be severed even under SKIP_RELEASE_OLD");
+    assert!(
+        err_opaque.contains("R8c") && err_opaque.contains("overwritten/severed"),
+        "unexpected err_opaque: {err_opaque}"
+    );
+
+    // 2. Aliasing `mem_load_i64(q, hdr)` on a distinct-SSA may-alias receiver `q` MUST also
+    //    be severed fail-closed under `SKIP_RELEASE_OLD` on `p.hdr`.
+    let bad_alias_load = mir_fn(
+        "r8c_skip_release_old_severs_aliasing_receiver_load",
+        vec![parent_ty.clone(), parent_ty.clone()],
+        TyKind::Int64,
+        vec![
+            local(0, "p", parent_ty.clone()),
+            local(1, "q", parent_ty.clone()),
+            local(2, "child", child_ty.clone()),
+            local(3, "t_store", TyKind::Void),
+            local(4, "val", TyKind::Int64),
+        ],
+        vec![mir_blk(
+            0,
+            vec![
+                mem_load_ptr_stmt(2, MirOperand::Local(1), hdr, child_ty.clone()),
+                obj_store_stmt(3, MirOperand::Local(0), MirOperand::ConstInt(0), skip_flags),
+                mem_load_ptr_stmt(4, MirOperand::Local(2), hdr, TyKind::Int64),
+            ],
+            MirTerminator::Return(MirOperand::Local(4)),
+        )],
+    );
+    let err_alias = LowFunction::from_mid_with_layouts(
+        &MidFunction::from_mir(&bad_alias_load).unwrap(),
+        &layouts,
+    )
+    .expect_err("aliasing receiver load must be severed under SKIP_RELEASE_OLD on p");
+    assert!(
+        err_alias.contains("R8c") && err_alias.contains("overwritten/severed"),
+        "unexpected err_alias: {err_alias}"
+    );
+
+    // 3. Exact same-slot T3 destructive take (`mem_load_i64(p, hdr)` + `SKIP_RELEASE_OLD` store
+    //    to `(p, hdr)`) promotes `child` from `Borrowed(0)` to `Owned(1)`, so using `child`
+    //    and transferring/releasing it afterwards MUST pass R8c.
+    let ok_same_slot = mir_fn(
+        "r8c_skip_release_old_promotes_exact_same_slot",
+        vec![parent_ty.clone()],
+        TyKind::Int64,
+        vec![
+            local(0, "p", parent_ty),
+            local(1, "child", child_ty),
+            local(2, "t_store", TyKind::Void),
+            local(3, "val", TyKind::Int64),
+            local(4, "t_rel", TyKind::Void),
+        ],
+        vec![mir_blk(
+            0,
+            vec![
+                mem_load_ptr_stmt(1, MirOperand::Local(0), hdr, TyKind::Class("Child".into())),
+                obj_store_stmt(2, MirOperand::Local(0), MirOperand::ConstInt(0), skip_flags),
+                mem_load_ptr_stmt(3, MirOperand::Local(1), hdr, TyKind::Int64),
+                MirStmt::Assign(
+                    4,
+                    MirRValue::RuntimeCall {
+                        func: "talqor_arc_release".into(),
+                        args: vec![
+                            MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
+                            MirOperand::Local(1),
+                        ],
+                        arg_types: vec![TyKind::Int64, TyKind::Class("Child".into())],
+                        ret_ty: TyKind::Void,
+                    },
+                ),
+            ],
+            MirTerminator::Return(MirOperand::Local(3)),
+        )],
+    );
+    LowFunction::from_mid_with_layouts(
+        &MidFunction::from_mir(&ok_same_slot).unwrap(),
+        &layouts,
+    )
+    .expect("exact same-slot T3 SKIP_RELEASE_OLD promotion must pass R8c");
 }

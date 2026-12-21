@@ -13,6 +13,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
+use sha2::{Digest, Sha256};
+
 use crate::hir::{HirExternFunction, TyKind};
 use crate::mir::low::{
     verify_type_layouts, ArgumentAccess, BoundsUpperSource, CallConvention,
@@ -25,8 +27,9 @@ use crate::mir::low::{
 };
 use crate::mir::mid::{MidEffectId, MidFunction, MidOperandKind, MidValueDefinition, MidValueId};
 use crate::mir::opt::{
-    analyze_and_attach_witnesses, compute_type_sccs, MidBceProof, MidBoundsUpperSource,
-    TypeSccGraph,
+    analyze_and_attach_witnesses, audit_function_tcb, compute_type_sccs, MidBceProof,
+    MidBoundsUpperSource, SiteTcbAudit, TypeSccGraph, RULE_BIT_DIFFSCC, RULE_BIT_FRESH,
+    RULE_BIT_LEAF, RULE_BIT_UNIQUE,
 };
 use crate::mir::{
     BlockId, LocalId, MirBlock, MirFieldStorageKind, MirFunction, MirModule, MirOperand,
@@ -69,6 +72,9 @@ impl LowStackSlot {
 pub struct LowWitnessSiteDesc {
     pub site_id: u32,
     pub function: String,
+    pub block_id: BlockId,
+    pub inst_idx: usize,
+    pub is_inline_struct: bool,
     pub owner_type: Option<String>,
     pub field_or_op: String,
     pub file: String,
@@ -98,20 +104,25 @@ impl LowModule {
 }
 
 /// Compile-time SSCC write-barrier elision policy
-/// (`--sscc-elision=full|type-scc-leaf-fresh|type-scc-leaf|type-scc|none`).
+/// (`--sscc-elision=full|type-local-ownership|type-scc-leaf-fresh|type-scc-leaf|type-scc|none`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SsccElisionMode {
-    /// Default: all 4 rules (`LeafVal > DiffScc > FreshDisjoint > UniqueOwnedDisjoint`).
+    /// Default (Arm D): all 4 rules (`LeafVal > DiffScc > FreshDisjoint > UniqueOwnedDisjoint`)
+    /// with production inter-procedural call summaries.
     #[default]
     Full,
+    /// Phase 7B Arm C (`type_and_local_ownership`): `DiffScc + LeafVal` plus strictly
+    /// intra-procedural ownership proofs (masks inter-procedural `call_abis` summaries
+    /// conservatively: `ArgumentAccess -> Capture`, `returns_fresh -> false`).
+    TypeLocalOwnership,
     /// Phase 5B tier 4: `DiffScc + LeafVal + FreshDisjoint` (omits `UniqueOwnedDisjoint`).
     TypeSccLeafFresh,
-    /// Phase 5B tier 3: `DiffScc + LeafVal` (pure type layer; omits ownership rules).
+    /// Phase 5B tier 3 / Phase 7B Arm B (`type_only`): `DiffScc + LeafVal` (pure type layer; omits ownership rules).
     TypeSccLeaf,
     /// Ablation Config G / Phase 5B tier 2: rule 2 (`DiffScc` type-SCC elision) only;
     /// skips `LeafVal`, `TagCommit` leaf check, `FreshDisjoint`, and `UniqueOwnedDisjoint`.
     TypeSccOnly,
-    /// Ablation Config F (`--no-sscc-elision` / `--sscc-elision=none`): emit 0 proofs.
+    /// Ablation Config F / Phase 7B Arm A (`force_all`, `--no-sscc-elision` / `--sscc-elision=none`): emit 0 proofs.
     Off,
 }
 
@@ -119,6 +130,7 @@ impl SsccElisionMode {
     pub const fn as_cli_value(self) -> &'static str {
         match self {
             Self::Full => "full",
+            Self::TypeLocalOwnership => "type-local-ownership",
             Self::TypeSccLeafFresh => "type-scc-leaf-fresh",
             Self::TypeSccLeaf => "type-scc-leaf",
             Self::TypeSccOnly => "type-scc",
@@ -129,6 +141,7 @@ impl SsccElisionMode {
     pub fn from_cli_value(value: &str) -> Option<Self> {
         match value {
             "full" => Some(Self::Full),
+            "type-local-ownership" | "local-only" => Some(Self::TypeLocalOwnership),
             "type-scc-leaf-fresh" => Some(Self::TypeSccLeafFresh),
             "type-scc-leaf" => Some(Self::TypeSccLeaf),
             "type-scc" => Some(Self::TypeSccOnly),
@@ -142,15 +155,27 @@ impl SsccElisionMode {
     }
 
     pub const fn allows_leaf(self) -> bool {
-        matches!(self, Self::Full | Self::TypeSccLeafFresh | Self::TypeSccLeaf)
+        matches!(
+            self,
+            Self::Full | Self::TypeLocalOwnership | Self::TypeSccLeafFresh | Self::TypeSccLeaf
+        )
     }
 
     pub const fn allows_fresh(self) -> bool {
-        matches!(self, Self::Full | Self::TypeSccLeafFresh)
+        matches!(
+            self,
+            Self::Full | Self::TypeLocalOwnership | Self::TypeSccLeafFresh
+        )
     }
 
     pub const fn allows_unique(self) -> bool {
-        matches!(self, Self::Full)
+        matches!(self, Self::Full | Self::TypeLocalOwnership)
+    }
+
+    /// True when inter-procedural `call_abis` summaries (`ArgumentAccess` non-capture and
+    /// `returns_fresh`) may be consulted during witness proof admission.
+    pub const fn allows_interproc_call_summaries(self) -> bool {
+        !matches!(self, Self::TypeLocalOwnership)
     }
 }
 
@@ -243,7 +268,7 @@ pub fn prepare_low_module(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn prepare_single_function(
+fn lower_function_pre_witness(
     orig_func: &MirFunction,
     type_layouts: &BTreeMap<String, MirTypeLayout>,
     layout_by_id: &HashMap<i64, &MirTypeLayout>,
@@ -252,9 +277,8 @@ fn prepare_single_function(
     sccs: &TypeSccGraph,
     call_abis: Option<&ModuleCallAbiMap>,
     fn_bce: Option<&[MidBceProof]>,
-    options: LowPrepareOptions,
     witness_sites: &mut Vec<LowWitnessSiteDesc>,
-) -> Result<(LowFunction, SsccCompileStats), String> {
+) -> Result<(MidFunction, LowFunction, u64), String> {
     let (normalized, cfg_changed) = normalize_mir_cfg_for_low_with_flag(orig_func);
     let returned_source_locals = capture_returned_source_locals(&normalized);
 
@@ -297,7 +321,7 @@ fn prepare_single_function(
     // Populate `inline_struct_barriers` strictly *before* `attach_converted_bce_proofs`
     // and `analyze_and_attach_witnesses` so `LowVerifier` inside `attach_verified_proofs`
     // always observes the populated side-table (`#120` item 3).
-    populate_inline_struct_barriers(
+    let readonly_skipped = populate_inline_struct_barriers(
         &mut low,
         &ptr_offset_origins,
         type_layouts,
@@ -314,6 +338,34 @@ fn prepare_single_function(
             attach_converted_bce_proofs(&mut low, proofs);
         }
     }
+
+    Ok((mid, low, readonly_skipped))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_single_function(
+    orig_func: &MirFunction,
+    type_layouts: &BTreeMap<String, MirTypeLayout>,
+    layout_by_id: &HashMap<i64, &MirTypeLayout>,
+    extern_names: &HashSet<&str>,
+    func_param_tys: &HashMap<&str, &[TyKind]>,
+    sccs: &TypeSccGraph,
+    call_abis: Option<&ModuleCallAbiMap>,
+    fn_bce: Option<&[MidBceProof]>,
+    options: LowPrepareOptions,
+    witness_sites: &mut Vec<LowWitnessSiteDesc>,
+) -> Result<(LowFunction, SsccCompileStats), String> {
+    let (mid, mut low, _) = lower_function_pre_witness(
+        orig_func,
+        type_layouts,
+        layout_by_id,
+        extern_names,
+        func_param_tys,
+        sccs,
+        call_abis,
+        fn_bce,
+        witness_sites,
+    )?;
 
     let prev_proof_count = low.proofs.len();
     let mut stats = analyze_and_attach_witnesses(
@@ -338,6 +390,13 @@ fn prepare_single_function(
     // `#134` P4(a): account for inline-struct barrier sites in `stats.emitted` without
     // double-counting roots sharing a site_id or unfolded store sites already counted as
     // emitted by `analyze_and_attach_witnesses`.
+    let inline_emitted = count_extra_inline_struct_emitted(&low);
+    stats.emitted = stats.emitted.saturating_add(inline_emitted);
+
+    Ok((low, stats))
+}
+
+fn count_extra_inline_struct_emitted(low: &LowFunction) -> u64 {
     let mut inline_emitted: u64 = 0;
     for (&(bid, ii), barriers) in &low.inline_struct_barriers {
         let mut seen_sites: Vec<u32> = Vec::with_capacity(barriers.len());
@@ -354,14 +413,389 @@ fn prepare_single_function(
                 .blocks
                 .get(bid as usize)
                 .and_then(|blk| blk.instructions.get(ii))
-                .is_some_and(|inst| describe_acyclic_store_site(&low, inst).is_some());
+                .is_some_and(|inst| describe_acyclic_store_site(low, inst).is_some());
         let delta =
             (seen_sites.len() as u64).saturating_sub(u64::from(already_counted_as_emitted_store));
         inline_emitted = inline_emitted.saturating_add(delta);
     }
-    stats.emitted = stats.emitted.saturating_add(inline_emitted);
+    inline_emitted
+}
 
-    Ok((low, stats))
+fn rule_mask_label(mask: u8) -> String {
+    if mask == 0 {
+        return "none".to_string();
+    }
+    let mut parts: Vec<&'static str> = Vec::with_capacity(4);
+    if (mask & RULE_BIT_LEAF) != 0 {
+        parts.push("LeafVal");
+    }
+    if (mask & RULE_BIT_DIFFSCC) != 0 {
+        parts.push("DiffScc");
+    }
+    if (mask & RULE_BIT_FRESH) != 0 {
+        parts.push("FreshDisjoint");
+    }
+    if (mask & RULE_BIT_UNIQUE) != 0 {
+        parts.push("UniqueOwnedDisjoint");
+    }
+    parts.join("+")
+}
+
+fn tcb_mask_label(bits: usize) -> String {
+    if bits == 0 {
+        return "none".to_string();
+    }
+    let mut parts: Vec<&'static str> = Vec::with_capacity(3);
+    if (bits & 1) != 0 {
+        parts.push("ArgumentAccess");
+    }
+    if (bits & 2) != 0 {
+        parts.push("ReturnsFresh");
+    }
+    if (bits & 4) != 0 {
+        parts.push("AllocatorWhitelist");
+    }
+    parts.join("+")
+}
+
+/// Phase 7B opt-in TCB & 4-rule intersection audit (`--sscc-tcb-audit-json=<path>`).
+///
+/// Freezes the post-opt `MirModule` and `call_abis`, assigns deterministic `site_id`s
+/// with `collect_all_witness_sites = true` (identical across Arms A, B, C, and D),
+/// hashes the canonical witness-site table into `site_map_id`, and runs independent
+/// 4-rule + counterfactual TCB fallback re-verification (`classify` + `low.verify()`)
+/// across every store site.
+pub fn run_sscc_tcb_audit(
+    source: &MirModule,
+    call_abis: Option<&ModuleCallAbiMap>,
+    active_mode: SsccElisionMode,
+) -> Result<serde_json::Value, String> {
+    verify_type_layouts(&source.type_layouts)
+        .map_err(|err| format!("LowMIR type layout verification: {err}"))?;
+    let sccs = compute_type_sccs(&source.type_layouts);
+    let extern_names: HashSet<&str> = source.externs.iter().map(|e| e.name.as_str()).collect();
+    let func_param_tys: HashMap<&str, &[TyKind]> = source
+        .functions
+        .iter()
+        .map(|f| (f.name.as_str(), f.sig.params.as_slice()))
+        .collect();
+    let layout_by_id: HashMap<i64, &MirTypeLayout> = source
+        .type_layouts
+        .values()
+        .map(|layout| (layout.type_id, layout))
+        .collect();
+
+    let mut witness_sites: Vec<LowWitnessSiteDesc> = Vec::new();
+    let mut lowered_funcs: Vec<LowFunction> = Vec::with_capacity(source.functions.len());
+    let mut inline_struct_readonly_skipped: u64 = 0;
+    let mut inline_struct_extra_emitted: u64 = 0;
+
+    for orig_func in &source.functions {
+        let (_mid, mut low, ro_skipped) = lower_function_pre_witness(
+            orig_func,
+            &source.type_layouts,
+            &layout_by_id,
+            &extern_names,
+            &func_param_tys,
+            &sccs,
+            call_abis,
+            None,
+            &mut witness_sites,
+        )?;
+        inline_struct_readonly_skipped =
+            inline_struct_readonly_skipped.saturating_add(ro_skipped);
+        low.verify()
+            .map_err(|err| format!("LowMIR verification '{}': {err}", orig_func.name))?;
+        index_proofs_and_witness_sites(&mut low, &mut witness_sites, true);
+        inline_struct_extra_emitted =
+            inline_struct_extra_emitted.saturating_add(count_extra_inline_struct_emitted(&low));
+        lowered_funcs.push(low);
+    }
+
+    // Deterministic canonical SHA-256 fingerprint of the frozen site map.
+    let mut hasher = Sha256::new();
+    for site in &witness_sites {
+        let line = format!(
+            "{}|{}|{}|{}|{}|{}|{}\n",
+            site.site_id,
+            site.function,
+            site.block_id,
+            site.inst_idx,
+            site.owner_type.as_deref().unwrap_or(""),
+            site.field_or_op,
+            u8::from(site.is_inline_struct),
+        );
+        hasher.update(line.as_bytes());
+    }
+    let digest = hasher.finalize();
+    let site_map_sha256: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    let site_map_id = site_map_sha256[..16].to_string();
+
+    let mut site_audits: Vec<SiteTcbAudit> = Vec::new();
+    for low in &lowered_funcs {
+        audit_function_tcb(low, &sccs, call_abis, &witness_sites, &mut site_audits);
+    }
+
+    // Aggregate counts matching `SsccCompileStats` (store sites + extra inline-struct barriers).
+    let store_sites_total = site_audits.len() as u64;
+    let static_stores_total = store_sites_total.saturating_add(inline_struct_extra_emitted);
+
+    let mut rule_intersection_counts: BTreeMap<String, u64> = BTreeMap::new();
+    for m in 0u8..16u8 {
+        rule_intersection_counts.insert(rule_mask_label(m), 0);
+    }
+    let mut tcb_single_mask_intersection_counts: BTreeMap<String, u64> = BTreeMap::new();
+    let mut tcb_subset_retained_counts: BTreeMap<String, u64> = BTreeMap::new();
+    let mut tcb_subset_lost_counts: BTreeMap<String, u64> = BTreeMap::new();
+    for bits in 0usize..8usize {
+        tcb_single_mask_intersection_counts.insert(tcb_mask_label(bits), 0);
+        tcb_subset_retained_counts.insert(tcb_mask_label(bits), 0);
+        tcb_subset_lost_counts.insert(tcb_mask_label(bits), 0);
+    }
+
+    let mut arm_b_elided: u64 = 0;
+    let mut arm_b_leaf_first_leaf: u64 = 0;
+    let mut arm_b_leaf_first_diffscc: u64 = 0;
+    let mut arm_b_diffscc_first_diffscc: u64 = 0;
+    let mut arm_b_diffscc_first_leaf: u64 = 0;
+
+    let mut arm_c_elided: u64 = 0;
+    let mut arm_c_ownership_elided: u64 = 0;
+    let mut arm_c_fresh: u64 = 0;
+    let mut arm_c_unique: u64 = 0;
+
+    let mut arm_d_elided: u64 = 0;
+    let mut arm_d_leaf: u64 = 0;
+    let mut arm_d_diffscc: u64 = 0;
+    let mut arm_d_fresh: u64 = 0;
+    let mut arm_d_unique: u64 = 0;
+
+    let mut tier_diffscc_only_elided: u64 = 0;
+    let mut tier_type_scc_leaf_elided: u64 = 0;
+    let mut tier_type_scc_leaf_fresh_elided: u64 = 0;
+    let mut tier_full_elided: u64 = 0;
+
+    let mut argumentaccess_required_sites: u64 = 0;
+    let mut returns_fresh_required_sites: u64 = 0;
+    let mut allocator_whitelist_required_sites: u64 = 0;
+    let mut interproc_required_sites: u64 = 0;
+    let mut param_move_unique_required_sites: u64 = 0;
+
+    for s in &site_audits {
+        *rule_intersection_counts
+            .entry(rule_mask_label(s.rule_mask))
+            .or_insert(0) += 1;
+
+        if s.tier_diffscc_elided {
+            tier_diffscc_only_elided += 1;
+        }
+        if s.tier_leaf_elided {
+            tier_type_scc_leaf_elided += 1;
+        }
+        if s.tier_fresh_elided {
+            tier_type_scc_leaf_fresh_elided += 1;
+        }
+        if s.tier_full_elided {
+            tier_full_elided += 1;
+        }
+
+        match s.arm_b_rule {
+            "leaf" => {
+                arm_b_elided += 1;
+                arm_b_leaf_first_leaf += 1;
+            }
+            "diffscc" => {
+                arm_b_elided += 1;
+                arm_b_leaf_first_diffscc += 1;
+            }
+            _ => {}
+        }
+        match s.arm_b_rule_diffscc_first {
+            "diffscc" => arm_b_diffscc_first_diffscc += 1,
+            "leaf" => arm_b_diffscc_first_leaf += 1,
+            _ => {}
+        }
+
+        match s.arm_c_rule {
+            "leaf" | "diffscc" => arm_c_elided += 1,
+            "fresh" => {
+                arm_c_elided += 1;
+                arm_c_ownership_elided += 1;
+                arm_c_fresh += 1;
+            }
+            "unique" => {
+                arm_c_elided += 1;
+                arm_c_ownership_elided += 1;
+                arm_c_unique += 1;
+            }
+            _ => {}
+        }
+
+        match s.arm_d_rule {
+            "leaf" => {
+                arm_d_elided += 1;
+                arm_d_leaf += 1;
+            }
+            "diffscc" => {
+                arm_d_elided += 1;
+                arm_d_diffscc += 1;
+            }
+            "fresh" => {
+                arm_d_elided += 1;
+                arm_d_fresh += 1;
+            }
+            "unique" => {
+                arm_d_elided += 1;
+                arm_d_unique += 1;
+            }
+            _ => {}
+        }
+
+        if matches!(s.arm_d_rule, "fresh" | "unique") {
+            let mut single_bits: usize = 0;
+            if s.requires_argument_access {
+                argumentaccess_required_sites += 1;
+                single_bits |= 1;
+            }
+            if s.requires_returns_fresh {
+                returns_fresh_required_sites += 1;
+                single_bits |= 2;
+            }
+            if s.requires_allocator_whitelist {
+                allocator_whitelist_required_sites += 1;
+                single_bits |= 4;
+            }
+            if s.requires_interproc {
+                interproc_required_sites += 1;
+            }
+            if s.requires_param_move_unique {
+                param_move_unique_required_sites += 1;
+            }
+            *tcb_single_mask_intersection_counts
+                .entry(tcb_mask_label(single_bits))
+                .or_insert(0) += 1;
+            for bits in 0usize..8usize {
+                let lbl = tcb_mask_label(bits);
+                if s.tcb_mask_verified_rules[bits].is_some() {
+                    *tcb_subset_retained_counts.entry(lbl).or_insert(0) += 1;
+                } else {
+                    *tcb_subset_lost_counts.entry(lbl).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+
+    let arm_d_type_elided = arm_d_leaf + arm_d_diffscc;
+    let arm_d_ownership_elided = arm_d_fresh + arm_d_unique;
+
+    let sites_json: Vec<serde_json::Value> = site_audits
+        .iter()
+        .map(|s| {
+            serde_json::json!({
+                "site_id": s.site_id,
+                "function": s.function,
+                "block_id": s.block_id,
+                "inst_idx": s.inst_idx,
+                "owner_type": s.owner_type,
+                "field_or_op": s.field_or_op,
+                "is_inline_struct": s.is_inline_struct,
+                "eligible_for_proof": s.eligible_for_proof,
+                "rule_mask": s.rule_mask,
+                "rule_mask_label": rule_mask_label(s.rule_mask),
+                "arm_c_rule_mask": s.arm_c_rule_mask,
+                "arm_a_rule": s.arm_a_rule,
+                "arm_b_rule": s.arm_b_rule,
+                "arm_b_rule_diffscc_first": s.arm_b_rule_diffscc_first,
+                "arm_c_rule": s.arm_c_rule,
+                "arm_d_rule": s.arm_d_rule,
+                "arm_d_rule_diffscc_first": s.arm_d_rule_diffscc_first,
+                "tier_diffscc_elided": s.tier_diffscc_elided,
+                "tier_leaf_elided": s.tier_leaf_elided,
+                "tier_fresh_elided": s.tier_fresh_elided,
+                "tier_full_elided": s.tier_full_elided,
+                "requires_argument_access": s.requires_argument_access,
+                "requires_returns_fresh": s.requires_returns_fresh,
+                "requires_allocator_whitelist": s.requires_allocator_whitelist,
+                "requires_interproc": s.requires_interproc,
+                "requires_param_move_unique": s.requires_param_move_unique,
+                "fallback_without_argument_access": s.fallback_without_argument_access,
+                "fallback_without_returns_fresh": s.fallback_without_returns_fresh,
+                "fallback_without_allocator_whitelist": s.fallback_without_allocator_whitelist,
+                "fallback_without_interproc": s.fallback_without_interproc,
+                "fallback_without_param_move_unique": s.fallback_without_param_move_unique,
+                "tcb_mask_verified_rules": s.tcb_mask_verified_rules,
+            })
+        })
+        .collect();
+
+    let witness_table_json: Vec<serde_json::Value> = witness_sites
+        .iter()
+        .map(|w| {
+            serde_json::json!({
+                "site_id": w.site_id,
+                "function": w.function,
+                "block_id": w.block_id,
+                "inst_idx": w.inst_idx,
+                "is_inline_struct": w.is_inline_struct,
+                "owner_type": w.owner_type,
+                "field_or_op": w.field_or_op,
+            })
+        })
+        .collect();
+
+    Ok(serde_json::json!({
+        "schema_version": 1,
+        "active_elision_mode": active_mode.as_cli_value(),
+        "site_map_id": site_map_id,
+        "site_map_sha256": site_map_sha256,
+        "witness_site_count": witness_sites.len(),
+        "store_site_count": store_sites_total,
+        "inline_struct_barrier_sites": inline_struct_extra_emitted,
+        "inline_struct_readonly_skipped_by_argument_access": inline_struct_readonly_skipped,
+        "summary": {
+            "static_stores_total": static_stores_total,
+            "arm_a_emitted": static_stores_total,
+            "arm_a_elided": 0u64,
+            "arm_b_emitted": static_stores_total.saturating_sub(arm_b_elided),
+            "arm_b_elided": arm_b_elided,
+            "arm_b_leaf_first_leaf": arm_b_leaf_first_leaf,
+            "arm_b_leaf_first_diffscc": arm_b_leaf_first_diffscc,
+            "arm_b_diffscc_first_diffscc": arm_b_diffscc_first_diffscc,
+            "arm_b_diffscc_first_leaf": arm_b_diffscc_first_leaf,
+            "arm_c_emitted": static_stores_total.saturating_sub(arm_c_elided),
+            "arm_c_elided": arm_c_elided,
+            "arm_c_ownership_elided": arm_c_ownership_elided,
+            "arm_c_fresh": arm_c_fresh,
+            "arm_c_unique": arm_c_unique,
+            "arm_d_emitted": static_stores_total.saturating_sub(arm_d_elided),
+            "arm_d_elided": arm_d_elided,
+            "arm_d_type_elided": arm_d_type_elided,
+            "arm_d_ownership_elided": arm_d_ownership_elided,
+            "arm_d_leaf": arm_d_leaf,
+            "arm_d_diffscc": arm_d_diffscc,
+            "arm_d_fresh": arm_d_fresh,
+            "arm_d_unique": arm_d_unique,
+            "tier_diffscc_only_elided": tier_diffscc_only_elided,
+            "tier_type_scc_leaf_elided": tier_type_scc_leaf_elided,
+            "tier_type_scc_leaf_fresh_elided": tier_type_scc_leaf_fresh_elided,
+            "tier_full_elided": tier_full_elided,
+            "rule_intersection_counts": rule_intersection_counts,
+            "ownership_tcb": {
+                "ownership_elided_sites_arm_d": arm_d_ownership_elided,
+                "ownership_elided_sites_arm_c": arm_c_ownership_elided,
+                "argumentaccess_required_sites": argumentaccess_required_sites,
+                "returns_fresh_required_sites": returns_fresh_required_sites,
+                "allocator_whitelist_required_sites": allocator_whitelist_required_sites,
+                "interproc_required_sites": interproc_required_sites,
+                "param_move_unique_required_sites": param_move_unique_required_sites,
+                "tcb_single_mask_intersection_counts": tcb_single_mask_intersection_counts,
+                "tcb_subset_retained_counts": tcb_subset_retained_counts,
+                "tcb_subset_lost_counts": tcb_subset_lost_counts,
+            },
+        },
+        "witness_site_table": witness_table_json,
+        "sites": sites_json,
+    }))
 }
 
 /// Normalize a [`MirFunction`] CFG so [`MidFunction::from_mir`] accepts `-O0` and
@@ -1138,6 +1572,9 @@ fn index_proofs_and_witness_sites(
             witness_sites.push(LowWitnessSiteDesc {
                 site_id,
                 function: low.name.clone(),
+                block_id: block.id,
+                inst_idx,
+                is_inline_struct: false,
                 owner_type,
                 field_or_op,
                 file: String::new(),
@@ -1991,15 +2428,16 @@ fn populate_inline_struct_barriers(
     func_param_tys: &HashMap<&str, &[TyKind]>,
     call_abis: Option<&ModuleCallAbiMap>,
     witness_sites: &mut Vec<LowWitnessSiteDesc>,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     low.inline_struct_barriers.clear();
     if origins.is_empty() || low.blocks.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     let dominators = compute_low_dominators(low);
     let mut pending_barriers: Vec<((BlockId, usize), Vec<InlineStructMutationBarrier>)> =
         Vec::new();
     let mut access_upgrades: Vec<(usize, usize, usize)> = Vec::new();
+    let mut readonly_skipped_count: u64 = 0;
 
     for (bi, block) in low.blocks.iter().enumerate() {
         for (ii, inst) in block.instructions.iter().enumerate() {
@@ -2031,6 +2469,7 @@ fn populate_inline_struct_barriers(
                     _ => false,
                 };
                 if proven_readonly {
+                    readonly_skipped_count = readonly_skipped_count.saturating_add(1);
                     continue;
                 }
                 if abi
@@ -2169,6 +2608,9 @@ fn populate_inline_struct_barriers(
                             witness_sites.push(LowWitnessSiteDesc {
                                 site_id: sid,
                                 function: low.name.clone(),
+                                block_id: block.id,
+                                inst_idx: ii,
+                                is_inline_struct: true,
                                 owner_type,
                                 field_or_op,
                                 file: String::new(),
@@ -2204,7 +2646,7 @@ fn populate_inline_struct_barriers(
     for (site, entries) in pending_barriers {
         low.inline_struct_barriers.insert(site, entries);
     }
-    Ok(())
+    Ok(readonly_skipped_count)
 }
 
 fn receiver_class_name(low: &LowFunction, operand: &LowOperand) -> Option<String> {
@@ -3185,6 +3627,7 @@ mod tests {
                 param_no_header_writes: vec![false, false],
                 return_ownership: ReturnOwnership::None,
                 is_internal_direct_only: true,
+                field_writes: crate::mir::opt::FieldWriteSummary::UNANALYZED,
             },
         );
         abis.insert(
@@ -3195,6 +3638,7 @@ mod tests {
                 param_no_header_writes: vec![true],
                 return_ownership: ReturnOwnership::None,
                 is_internal_direct_only: true,
+                field_writes: crate::mir::opt::FieldWriteSummary::UNANALYZED,
             },
         );
         abis.insert(
@@ -3213,6 +3657,7 @@ mod tests {
                 param_no_header_writes: vec![false, false, false],
                 return_ownership: ReturnOwnership::None,
                 is_internal_direct_only: true,
+                field_writes: crate::mir::opt::FieldWriteSummary::UNANALYZED,
             },
         );
         abis.insert(
@@ -3223,6 +3668,7 @@ mod tests {
                 param_no_header_writes: vec![false],
                 return_ownership: ReturnOwnership::None,
                 is_internal_direct_only: true,
+                field_writes: crate::mir::opt::FieldWriteSummary::UNANALYZED,
             },
         );
 

@@ -7673,6 +7673,78 @@ pub extern "C" fn talqor_sscc_register_witness_sites(ptr: i64, count: i64) {
     });
 }
 
+static SSCC_SITE_PROFILE_PTR: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static SSCC_SITE_PROFILE_LEN: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Register module-emitted per-site `u64` execution counter buffer (`--sscc-site-profile`).
+/// Instrumentation-only; never called in wall-time binaries.
+#[no_mangle]
+pub extern "C" fn talqor_sscc_register_site_profile(counts_ptr: i64, site_count: i64) {
+    let ptr = counts_ptr.max(0) as usize;
+    let len = site_count.max(0) as usize;
+    SSCC_SITE_PROFILE_PTR.store(ptr, Ordering::Release);
+    SSCC_SITE_PROFILE_LEN.store(len, Ordering::Release);
+}
+
+/// Dump the registered per-site `u64` execution counter buffer as JSON (`--sscc-site-profile`).
+/// Honors `TALQOR_SSCC_SITE_PROFILE` environment override; falls back to `default_path`.
+/// If path is empty, `"-"`, or `"stderr"`, emits `SSCC_SITE_PROFILE_JSON <json>` on stderr.
+#[no_mangle]
+pub extern "C" fn talqor_sscc_site_profile_dump(default_path_ptr: i64, default_path_len: i64) {
+    let ptr = SSCC_SITE_PROFILE_PTR.load(Ordering::Acquire);
+    let len = SSCC_SITE_PROFILE_LEN.load(Ordering::Acquire);
+    let counts: Vec<u64> = if ptr != 0 && len > 0 {
+        unsafe { std::slice::from_raw_parts(ptr as *const u64, len).to_vec() }
+    } else {
+        Vec::new()
+    };
+    let total_hits: u64 = counts.iter().copied().sum();
+    let mut json = String::with_capacity(64 + counts.len() * 6);
+    use std::fmt::Write as _;
+    let _ = write!(
+        json,
+        "{{\"schema_version\":1,\"site_count\":{},\"total_hits\":{},\"site_counts\":",
+        counts.len(),
+        total_hits
+    );
+    push_u64_json_array(&mut json, &counts);
+    json.push('}');
+
+    let env_path = std::env::var("TALQOR_SSCC_SITE_PROFILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let default_path = if default_path_ptr > 0 && default_path_len > 0 {
+        let slice = unsafe {
+            std::slice::from_raw_parts(default_path_ptr as *const u8, default_path_len as usize)
+        };
+        std::str::from_utf8(slice).ok().map(str::to_string)
+    } else {
+        None
+    };
+    let target = env_path.or(default_path).unwrap_or_default();
+    if target.is_empty() || target == "-" || target == "stderr" {
+        eprintln!("SSCC_SITE_PROFILE_JSON {}", json);
+    } else {
+        let out_path = std::path::Path::new(&target);
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        let mut payload = json;
+        payload.push('\n');
+        if let Err(err) = std::fs::write(out_path, payload.as_bytes()) {
+            eprintln!(
+                "error: failed to write --sscc-site-profile '{}': {}",
+                out_path.display(),
+                err
+            );
+        }
+    }
+}
+
 /// SSCC store-barrier witness hook (`S_NEW` insertion + amortized safe-point flush after mu_5).
 #[no_mangle]
 pub extern "C" fn talqor_sscc_record_witness(tag: i64, ptr: i64) {

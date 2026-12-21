@@ -130,7 +130,7 @@ pub(super) fn lower_module_in_context_with_metadata<'ctx>(
         None,
         crate::mir::low::LowPrepareOptions {
             sscc_elision_mode: metadata.effective_sscc_elision_mode(),
-            collect_all_witness_sites: false,
+            collect_all_witness_sites: codegen_cfg.sscc_site_profile,
             attach_bce_proofs: true,
         },
     )?;
@@ -142,6 +142,7 @@ pub(super) fn lower_module_in_context_with_metadata<'ctx>(
     let sscc_flags = super::low_clif::LowSsccCodegenFlags {
         compress_scc: codegen_cfg.sscc_compress_scc,
         diag_cycles: codegen_cfg.sscc_diag_cycles,
+        site_profile: codegen_cfg.sscc_site_profile,
     };
     super::low_llvm::lower_low_module_in_context(context, &low_mod, codegen_cfg, sscc_flags)
 }
@@ -805,6 +806,16 @@ pub(super) fn declare_standard_runtime_functions<'ctx>(
         ("talqor_runtime_counters_print_json", &[], None),
         (
             "talqor_sscc_register_witness_sites",
+            &[RtTy::I64, RtTy::I64],
+            None,
+        ),
+        (
+            "talqor_sscc_register_site_profile",
+            &[RtTy::I64, RtTy::I64],
+            None,
+        ),
+        (
+            "talqor_sscc_site_profile_dump",
             &[RtTy::I64, RtTy::I64],
             None,
         ),
@@ -5141,6 +5152,7 @@ class WeakHolder {
                 param_no_header_writes: vec![true, false, false, true],
                 return_ownership: ReturnOwnership::Fresh,
                 is_internal_direct_only: true,
+                field_writes: crate::mir::opt::FieldWriteSummary::UNANALYZED,
             },
         );
         // Even if accidentally marked direct-only, FuncAddr target MUST NOT be promoted.
@@ -5152,6 +5164,7 @@ class WeakHolder {
                 param_no_header_writes: vec![true],
                 return_ownership: ReturnOwnership::Owned,
                 is_internal_direct_only: true,
+                field_writes: crate::mir::opt::FieldWriteSummary::UNANALYZED,
             },
         );
 
@@ -5427,6 +5440,7 @@ class WeakHolder {
                 stack_scalar_lists: true,
                 sscc_compress_scc: false,
                 sscc_diag_cycles: false,
+                sscc_site_profile: false,
             },
         )
         .expect("lower 3C base SSCC llvm ir")
@@ -5458,6 +5472,7 @@ class WeakHolder {
                 stack_scalar_lists: true,
                 sscc_compress_scc: true,
                 sscc_diag_cycles: true,
+                sscc_site_profile: false,
             },
         )
         .expect("lower 3C opt-in SSCC llvm ir")
@@ -5496,6 +5511,50 @@ class WeakHolder {
             guard_pos < barrier_pos,
             "Guardrail C requires compressed-SCC old_val guard BEFORE store barrier:\n{}",
             link_opt
+        );
+
+        // 2b. Phase 7B `--sscc-site-profile`: emits writable `@__talqor_sscc_site_counts`,
+        //     registers it in `__talqor_main`, and bumps the per-site counter BEFORE the
+        //     inline witness-bit short-circuit (`and i64 %sscc_hdr_val, 1`).
+        let ctx_prof = inkwell::context::Context::create();
+        let ir_prof = super::lower_module_in_context_with_config(
+            &ctx_prof,
+            &mir,
+            crate::CodegenRuntimeConfig {
+                cycle_collector: crate::CycleCollectorMode::Sscc,
+                inline_arc_fast_paths: true,
+                inline_list_release: true,
+                stack_scalar_lists: true,
+                sscc_compress_scc: false,
+                sscc_diag_cycles: false,
+                sscc_site_profile: true,
+            },
+        )
+        .expect("lower 7B site-profile llvm ir")
+        .print_to_string()
+        .to_string();
+        assert!(
+            ir_prof.contains("@__talqor_sscc_site_counts ="),
+            "expected site-profile global under --sscc-site-profile:\n{}",
+            ir_prof
+        );
+        let main_prof = extract_llvm_fn(&ir_prof, "__talqor_main");
+        assert!(
+            main_prof.contains("call void @talqor_sscc_register_site_profile("),
+            "expected __talqor_main to register site-profile buffer:\n{}",
+            main_prof
+        );
+        let link_prof = extract_llvm_fn(&ir_prof, "link_nodes");
+        let bump_pos = link_prof
+            .find("%sscc_site_cnt_next")
+            .unwrap_or_else(|| panic!("expected site-profile bump in link_nodes:\n{}", link_prof));
+        let bit_pos = link_prof
+            .find("and i64 %sscc_hdr_val, 1")
+            .unwrap_or_else(|| panic!("expected inline witness-bit check in link_nodes:\n{}", link_prof));
+        assert!(
+            bump_pos < bit_pos,
+            "Phase 7B site-profile bump MUST precede inline witness-bit short-circuit:\n{}",
+            link_prof
         );
 
         // 3. `#171` B1 regression: hidden `__sret` (param 0 of struct-returning functions)

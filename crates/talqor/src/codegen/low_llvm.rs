@@ -87,6 +87,7 @@ pub(super) fn lower_low_module_in_context<'ctx>(
     lowering.declare_user_functions(low_mod);
     lowering.declare_type_metadata(&low_mod.type_layouts);
     lowering.declare_witness_site_table(&low_mod.witness_sites);
+    lowering.declare_site_profile_table(low_mod.witness_sites.len());
 
     for func in &low_mod.functions {
         lowering.define_function(func, low_mod)?;
@@ -179,6 +180,7 @@ struct LowLlvmLowering<'ctx, 'a> {
     user_funcs: HashMap<String, FunctionValue<'ctx>>,
     type_meta: HashMap<i64, GlobalValue<'ctx>>,
     witness_site_table: Option<(GlobalValue<'ctx>, usize)>,
+    site_profile_counts: Option<(GlobalValue<'ctx>, usize)>,
     assumed_in_bb: RefCell<HashSet<(usize, usize, u64)>>,
     entry_dominator_bb: Cell<usize>,
     /// Dominator-scoped cache of already-checked `(list_val, idx_val, elem_bytes)` -> `elem_ptr`
@@ -233,6 +235,7 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
             user_funcs: HashMap::new(),
             type_meta: HashMap::new(),
             witness_site_table: None,
+            site_profile_counts: None,
             assumed_in_bb: RefCell::new(HashSet::new()),
             entry_dominator_bb: Cell::new(0),
             checked_tlist_slots: RefCell::new(HashMap::new()),
@@ -389,6 +392,24 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
         global.set_unnamed_addr(true);
         global.set_alignment(8);
         self.witness_site_table = Some((global, sites.len()));
+    }
+
+    /// Emit writable zero-initialized `[N x i64]` per-site counter buffer for
+    /// instrumentation-only `--sscc-site-profile`. Never emitted in wall-time binaries.
+    fn declare_site_profile_table(&mut self, site_count: usize) {
+        if !self.sscc_flags.site_profile || site_count == 0 {
+            return;
+        }
+        let i64t = self.ctx.i64_type();
+        let arr_ty = i64t.array_type(site_count as u32);
+        let global = self
+            .module
+            .add_global(arr_ty, None, "__talqor_sscc_site_counts");
+        global.set_linkage(Linkage::Internal);
+        global.set_initializer(&arr_ty.const_zero());
+        global.set_constant(false);
+        global.set_alignment(8);
+        self.site_profile_counts = Some((global, site_count));
     }
 
     fn declare_extern_functions(&mut self, externs: &[crate::hir::HirExternFunction]) {
@@ -672,6 +693,34 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
                     let zero = self.ctx.i64_type().const_zero();
                     self.call_rt(
                         "talqor_sscc_register_witness_sites",
+                        &[zero.into(), zero.into()],
+                        true,
+                    );
+                }
+            }
+            if self.sscc_flags.site_profile {
+                if let Some((counts_global, site_count)) = self.site_profile_counts {
+                    let ptr_i64 = self
+                        .builder
+                        .build_ptr_to_int(
+                            counts_global.as_pointer_value(),
+                            self.ctx.i64_type(),
+                            "sscc_site_prof_ptr",
+                        )
+                        .expect("sscc site profile ptrtoint");
+                    let cnt = self
+                        .ctx
+                        .i64_type()
+                        .const_int(site_count as u64, false);
+                    self.call_rt(
+                        "talqor_sscc_register_site_profile",
+                        &[ptr_i64.into(), cnt.into()],
+                        true,
+                    );
+                } else {
+                    let zero = self.ctx.i64_type().const_zero();
+                    self.call_rt(
+                        "talqor_sscc_register_site_profile",
                         &[zero.into(), zero.into()],
                         true,
                     );
@@ -4873,6 +4922,33 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
         self.builder.position_at_end(cont_bb);
     }
 
+    fn emit_low_llvm_site_profile_bump(&self, site_id: u32) {
+        let Some((counts_global, site_count)) = self.site_profile_counts else {
+            return;
+        };
+        if (site_id as usize) >= site_count {
+            return;
+        }
+        let i64t = self.ctx.i64_type();
+        let base_ptr = counts_global.as_pointer_value();
+        let byte_off = (site_id as i64).saturating_mul(8);
+        let slot_ptr = self.gep_i8(base_ptr, byte_off, "sscc_site_cnt_ptr");
+        let cur = self
+            .builder
+            .build_load(i64t, slot_ptr, "sscc_site_cnt")
+            .expect("load site count")
+            .into_int_value();
+        let next = self
+            .builder
+            .build_int_add(cur, i64t.const_int(1, false), "sscc_site_cnt_next")
+            .expect("inc site count");
+        let store = self
+            .builder
+            .build_store(slot_ptr, next)
+            .expect("store site count");
+        let _ = store.set_alignment(8);
+    }
+
     fn emit_low_llvm_sscc_store_barrier(
         &self,
         rx_tag: i64,
@@ -4880,6 +4956,13 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
         site_id: Option<u32>,
         allow_inline: bool,
     ) {
+        // Count every eligible dynamic barrier execution per frozen `site_id`
+        // strictly BEFORE the inline witness-bit short-circuit (`--sscc-site-profile`).
+        if self.sscc_flags.site_profile {
+            if let Some(sid_u32) = site_id {
+                self.emit_low_llvm_site_profile_bump(sid_u32);
+            }
+        }
         let i64t = self.ctx.i64_type();
         let emit_call = || {
             let tag_v = i64t.const_int(rx_tag as u64, true);

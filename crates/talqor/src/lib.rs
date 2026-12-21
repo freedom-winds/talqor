@@ -416,6 +416,9 @@ pub struct CodegenRuntimeConfig {
     pub sscc_compress_scc: bool,
     /// Opt-in Milestone 3C SSCC `.rodata` witness-site diagnostics (`--sscc-diag-cycles`).
     pub sscc_diag_cycles: bool,
+    /// Opt-in Phase 7B instrumentation-only per-site execution counter profiler (`--sscc-site-profile`).
+    /// Never enabled in wall-time binaries.
+    pub sscc_site_profile: bool,
 }
 
 impl Default for CodegenRuntimeConfig {
@@ -427,6 +430,7 @@ impl Default for CodegenRuntimeConfig {
             stack_scalar_lists: true,
             sscc_compress_scc: false,
             sscc_diag_cycles: false,
+            sscc_site_profile: false,
         }
     }
 }
@@ -447,6 +451,10 @@ pub struct CompilationOptions {
     pub llvm: LlvmCodegenOptions,
     pub talqor_profile_generate: Option<String>,
     pub talqor_profile_use: Option<String>,
+    /// Opt-in Phase 7B per-site TCB counterfactual audit JSON output path (`--sscc-tcb-audit-json=<path>`).
+    pub sscc_tcb_audit_json: Option<String>,
+    /// Opt-in Phase 7B instrumentation-only per-site dynamic profiler output path (`--sscc-site-profile=<path>`).
+    pub sscc_site_profile: Option<String>,
 }
 
 impl CompilationOptions {
@@ -460,6 +468,8 @@ impl CompilationOptions {
             llvm: LlvmCodegenOptions::default(),
             talqor_profile_generate: None,
             talqor_profile_use: None,
+            sscc_tcb_audit_json: None,
+            sscc_site_profile: None,
         }
     }
 
@@ -473,10 +483,12 @@ impl CompilationOptions {
             llvm: LlvmCodegenOptions::default(),
             talqor_profile_generate: None,
             talqor_profile_use: None,
+            sscc_tcb_audit_json: None,
+            sscc_site_profile: None,
         }
     }
 
-    pub const fn codegen_runtime_config(&self) -> CodegenRuntimeConfig {
+    pub fn codegen_runtime_config(&self) -> CodegenRuntimeConfig {
         let inline_arc_fast_paths = !matches!(self.runtime_counters, RuntimeCountersOutput::Json);
         let stack_scalar_lists = !matches!(self.optimize.opt_level, OptLevel::O0)
             && self.optimize.enable_mid_opt
@@ -488,6 +500,7 @@ impl CompilationOptions {
             stack_scalar_lists,
             sscc_compress_scc: self.runtime.sscc_compress_scc,
             sscc_diag_cycles: self.runtime.sscc_diag_cycles,
+            sscc_site_profile: self.sscc_site_profile.is_some(),
         }
     }
 }
@@ -830,6 +843,7 @@ impl Drop for RuntimeConfigResetGuard {
             defaults.sscc_cascade_abi_i64(),
         );
         runtime::talqor_sscc_register_witness_sites(0, 0);
+        runtime::talqor_sscc_register_site_profile(0, 0);
     }
 }
 
@@ -846,6 +860,7 @@ fn run_source_with_path_and_context(
     let runtime_cfg = options.runtime;
     let codegen_cfg = options.codegen_runtime_config();
     let sscc_elision_mode = options.optimize.effective_sscc_elision_mode();
+    let sscc_site_profile_path = options.sscc_site_profile.clone();
     let (mir_module, report) = lower_source_to_mir(source, file_path, module_context, options)?;
     if print_timings {
         report.print_timings();
@@ -891,6 +906,12 @@ fn run_source_with_path_and_context(
         runtime::runtime_counters_set_enabled(true);
     }
     let run_result = jit.compile_and_run_with_metadata(&mir_module, codegen_metadata);
+    if let Some(ref prof_path) = sscc_site_profile_path {
+        runtime::talqor_sscc_site_profile_dump(
+            prof_path.as_ptr() as i64,
+            prof_path.len() as i64,
+        );
+    }
     if collect_runtime_counters {
         runtime::runtime_counters_set_enabled(false);
         eprintln!("RUNTIME_COUNTERS_JSON {}", runtime::runtime_counters_json());
@@ -1114,6 +1135,37 @@ fn lower_source_to_mir(
     };
     if let Some(path) = options.talqor_profile_generate.as_deref() {
         report.write_talqor_profile(path, file_path, profile_use.as_ref())?;
+    }
+    if let Some(audit_path) = options.sscc_tcb_audit_json.as_deref() {
+        let call_abis_opt = (!report.optimization.call_abis.is_empty())
+            .then_some(&report.optimization.call_abis);
+        let audit_val = mir::low::low_prepare::run_sscc_tcb_audit(
+            &mir_module,
+            call_abis_opt,
+            options.optimize.effective_sscc_elision_mode(),
+        )?;
+        let out_path = Path::new(audit_path);
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|err| {
+                    format!(
+                        "cannot create parent directory for --sscc-tcb-audit-json '{}': {}",
+                        out_path.display(),
+                        err
+                    )
+                })?;
+            }
+        }
+        let mut serialized = serde_json::to_string_pretty(&audit_val)
+            .map_err(|err| format!("serialize --sscc-tcb-audit-json: {err}"))?;
+        serialized.push('\n');
+        std::fs::write(out_path, serialized.as_bytes()).map_err(|err| {
+            format!(
+                "cannot write --sscc-tcb-audit-json '{}': {}",
+                out_path.display(),
+                err
+            )
+        })?;
     }
 
     Ok((mir_module, report))

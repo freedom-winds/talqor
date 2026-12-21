@@ -36,6 +36,90 @@ use crate::runtime::{
 
 use super::type_scc::TypeSccGraph;
 
+/// Fine-grained assumption mask for Phase 7B TCB ablation (Arm C) and per-site
+/// counterfactual fallback re-verification (`--sscc-tcb-audit-json`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WitnessAssumptionMask {
+    /// Conservatively treat inter-procedural `ArgumentAccess` (`None`/`Read`/`Write`/`ReadWrite`)
+    /// on `Direct`/`Virtual`/`Closure` calls as `Capture`.
+    pub mask_argument_access: bool,
+    /// Conservatively treat `returns_fresh` / `ReturnOwnership::Fresh` on
+    /// `Direct`/`Virtual`/`Closure` calls as non-fresh (`ReturnOwnership::Owned`).
+    pub mask_returns_fresh: bool,
+    /// Disable the known runtime allocator whitelist (`is_known_allocator_runtime`).
+    pub mask_allocator_whitelist: bool,
+    /// Conservatively treat formal parameter `ParamOwnership::MoveUnique` as `Move`
+    /// (diagnostic sensitivity check only).
+    pub mask_param_move_unique: bool,
+}
+
+impl WitnessAssumptionMask {
+    pub const PRODUCTION: Self = Self {
+        mask_argument_access: false,
+        mask_returns_fresh: false,
+        mask_allocator_whitelist: false,
+        mask_param_move_unique: false,
+    };
+
+    /// Arm C (`type-local-ownership`): keep intra-procedural `param_ownership` and
+    /// local runtime allocators, but mask inter-procedural `call_abis` summaries
+    /// (`ArgumentAccess` -> `Capture`, `returns_fresh` -> `false`).
+    pub const LOCAL_ONLY: Self = Self {
+        mask_argument_access: true,
+        mask_returns_fresh: true,
+        mask_allocator_whitelist: false,
+        mask_param_move_unique: false,
+    };
+}
+
+/// Bitmask constants for the 4 independent SSCC elision rules (Table 4 deepening).
+pub const RULE_BIT_LEAF: u8 = 1 << 0;
+pub const RULE_BIT_DIFFSCC: u8 = 1 << 1;
+pub const RULE_BIT_FRESH: u8 = 1 << 2;
+pub const RULE_BIT_UNIQUE: u8 = 1 << 3;
+
+/// Per-site counterfactual TCB audit record produced by [`audit_function_tcb`].
+#[derive(Debug, Clone)]
+pub struct SiteTcbAudit {
+    pub site_id: Option<u32>,
+    pub function: String,
+    pub block_id: BlockId,
+    pub inst_idx: usize,
+    pub owner_type: Option<String>,
+    pub field_or_op: String,
+    pub is_inline_struct: bool,
+    pub eligible_for_proof: bool,
+    /// 4-bit mask of all rules that pass `classify` + `low.verify()` in Arm D (`full`).
+    pub rule_mask: u8,
+    /// 4-bit mask of all rules that pass `classify` + `low.verify()` in Arm C (`type-local-ownership`).
+    pub arm_c_rule_mask: u8,
+    pub arm_a_rule: &'static str,
+    pub arm_b_rule: &'static str,
+    pub arm_b_rule_diffscc_first: &'static str,
+    pub arm_c_rule: &'static str,
+    pub arm_d_rule: &'static str,
+    pub arm_d_rule_diffscc_first: &'static str,
+    pub tier_diffscc_elided: bool,
+    pub tier_leaf_elided: bool,
+    pub tier_fresh_elided: bool,
+    pub tier_full_elided: bool,
+    pub requires_argument_access: bool,
+    pub requires_returns_fresh: bool,
+    pub requires_allocator_whitelist: bool,
+    pub requires_interproc: bool,
+    pub requires_param_move_unique: bool,
+    pub fallback_without_argument_access: Option<&'static str>,
+    pub fallback_without_returns_fresh: Option<&'static str>,
+    pub fallback_without_allocator_whitelist: Option<&'static str>,
+    pub fallback_without_interproc: Option<&'static str>,
+    pub fallback_without_param_move_unique: Option<&'static str>,
+    /// For each 3-bit mask `m in 0..8` (`bit0 = mask_argument_access`,
+    /// `bit1 = mask_returns_fresh`, `bit2 = mask_allocator_whitelist`), the winning
+    /// verified rule (under `LeafVal > DiffScc > FreshDisjoint > UniqueOwnedDisjoint`),
+    /// or `None` if no valid verified proof survives under mask `m`.
+    pub tcb_mask_verified_rules: [Option<&'static str>; 8],
+}
+
 /// Analyzes every mutable strong heap store site in `low`, optionally attaches verified
 /// `AcyclicStoreWitness` proofs according to `mode`, and returns per-function
 /// `SsccCompileStats`.
@@ -54,6 +138,11 @@ pub fn analyze_and_attach_witnesses(
     let (predecessors, dominators) = compute_low_cfg_and_dom(low);
     let mut proofs: Vec<LowProof> = Vec::new();
     let emit_proofs = mode.is_enabled();
+    let mask = if mode.allows_interproc_call_summaries() {
+        WitnessAssumptionMask::PRODUCTION
+    } else {
+        WitnessAssumptionMask::LOCAL_ONLY
+    };
 
     for block in &low.blocks {
         for (inst_idx, instruction) in block.instructions.iter().enumerate() {
@@ -93,6 +182,7 @@ pub fn analyze_and_attach_witnesses(
                 inst_idx,
                 &site,
                 mode,
+                mask,
             );
 
             match classified {
@@ -409,25 +499,82 @@ fn classify_witness(
     site_index: usize,
     site: &StoreSiteInfo,
     mode: SsccElisionMode,
+    mask: WitnessAssumptionMask,
 ) -> Option<(AcyclicWitnessReason, LowOperand)> {
     let allow_leaf = mode.allows_leaf();
     let allow_fresh = mode.allows_fresh();
     let allow_unique = mode.allows_unique();
+    let candidates = classify_witness_all_rules(
+        low,
+        sccs,
+        call_abis,
+        predecessors,
+        dominators,
+        site_block,
+        site_index,
+        site,
+        mask,
+    );
+    if allow_leaf {
+        if let Some(hit) = candidates.leaf {
+            return Some(hit);
+        }
+    }
+    if let Some(hit) = candidates.diffscc {
+        return Some(hit);
+    }
+    if allow_fresh {
+        if let Some(hit) = candidates.fresh {
+            return Some(hit);
+        }
+    }
+    if allow_unique {
+        if let Some(hit) = candidates.unique {
+            return Some(hit);
+        }
+    }
+    None
+}
+
+struct AllRuleCandidates {
+    leaf: Option<(AcyclicWitnessReason, LowOperand)>,
+    diffscc: Option<(AcyclicWitnessReason, LowOperand)>,
+    fresh: Option<(AcyclicWitnessReason, LowOperand)>,
+    unique: Option<(AcyclicWitnessReason, LowOperand)>,
+}
+
+/// Evaluates all 4 SSCC witness rules independently (no priority short-circuit)
+/// under `mask`, enabling both exact rule-intersection attribution and
+/// priority-ordered selection via [`classify_witness`].
+#[allow(clippy::too_many_arguments)]
+fn classify_witness_all_rules(
+    low: &LowFunction,
+    sccs: &TypeSccGraph,
+    call_abis: Option<&ModuleCallAbiMap>,
+    predecessors: &[BTreeSet<BlockId>],
+    dominators: &[BTreeSet<BlockId>],
+    site_block: BlockId,
+    site_index: usize,
+    site: &StoreSiteInfo,
+    mask: WitnessAssumptionMask,
+) -> AllRuleCandidates {
+    let mut out = AllRuleCandidates {
+        leaf: None,
+        diffscc: None,
+        fresh: None,
+        unique: None,
+    };
     match &site.value {
         StoreValue::TagCommit(tag_op) => {
-            if !allow_leaf {
-                return None;
-            }
             let is_const_leaf = matches!(
                 tag_op.kind,
                 LowOperandKind::ConstInt(tag)
                     if !is_cycle_capable_elem_tag(tag) && is_known_leaf_runtime_tag(tag)
             );
             if is_const_leaf {
-                Some((AcyclicWitnessReason::LeafVal, tag_op.clone()))
-            } else {
-                None
+                out.leaf = Some((AcyclicWitnessReason::LeafVal, tag_op.clone()));
             }
+            out
         }
         StoreValue::Operand {
             value,
@@ -467,12 +614,11 @@ fn classify_witness(
                     }
                     None => true,
                 };
-            if allow_leaf
-                && tag_allows_leaf
+            if tag_allows_leaf
                 && (is_leaf_operand(low, sccs, value)
                     || (*const_leaf_tag_overrides_any && is_const_leaf_tag))
             {
-                return Some((AcyclicWitnessReason::LeafVal, value.clone()));
+                out.leaf = Some((AcyclicWitnessReason::LeafVal, value.clone()));
             }
 
             // `LowType::I64` paired with an untagged setter or a non-leaf/dynamic runtime tag
@@ -508,7 +654,7 @@ fn classify_witness(
                 let open_val_ok =
                     !is_open_scc_type(low, value) || (val_scc == SCC_ID_UNIVERSAL && val_cyc);
                 if open_rx_ok && open_val_ok {
-                    return Some((
+                    out.diffscc = Some((
                         AcyclicWitnessReason::DiffScc {
                             receiver_scc: rx_scc,
                             value_scc: val_scc,
@@ -520,84 +666,75 @@ fn classify_witness(
                 }
             }
 
-            // Under `--sscc-elision=type-scc` and `--sscc-elision=type-scc-leaf`, stop
-            // after the pure type layer (`DiffScc` / `LeafVal`).
-            if !allow_fresh && !allow_unique {
-                return None;
-            }
-
             // Fill-result receivers are defined at `site` itself; keep conservative for
             // FreshDisjoint / UniqueOwnedDisjoint unless strict dominance holds.
             if site.is_fill_result {
-                return None;
+                return out;
             }
 
             let LowOperandKind::Value(rx_raw) = site.receiver.kind else {
-                return None;
+                return out;
             };
             let rx = strip_copy_aliases(low, rx_raw);
-            let rx_val = low.values.get(rx as usize)?;
+            let Some(rx_val) = low.values.get(rx as usize) else {
+                return out;
+            };
 
             // 3. FreshDisjoint (falsifies Theorem 2.1(2); Guardrails A & B).
-            if allow_fresh {
-                if let LowValueDefinition::Instruction { block: ab, index: ai } = rx_val.definition
+            if let LowValueDefinition::Instruction { block: ab, index: ai } = rx_val.definition {
+                if let Some(alloc_inst) = low
+                    .blocks
+                    .get(ab as usize)
+                    .and_then(|b| b.instructions.get(ai))
                 {
-                    if let Some(alloc_inst) = low
-                        .blocks
-                        .get(ab as usize)
-                        .and_then(|b| b.instructions.get(ai))
+                    if is_fresh_alloc_instruction(alloc_inst, call_abis, mask)
+                        && strictly_dominates(dominators, ab, ai, site_block, site_index)
+                        && value_unescaped_between(
+                            low,
+                            predecessors,
+                            rx,
+                            Some((ab, ai)),
+                            site_block,
+                            site_index,
+                            false,
+                            mask,
+                        )
                     {
-                        if is_fresh_alloc_instruction(alloc_inst, call_abis)
-                            && strictly_dominates(dominators, ab, ai, site_block, site_index)
-                            && value_unescaped_between(
-                                low,
-                                predecessors,
-                                rx,
-                                Some((ab, ai)),
-                                site_block,
-                                site_index,
-                                false,
-                            )
-                        {
-                            if let Some(non_alias) = find_may_not_alias(
-                                low,
-                                call_abis,
-                                predecessors,
-                                dominators,
-                                rx,
-                                &site.receiver,
-                                value,
-                                erased_i64_payload,
-                                Some((ab, ai)),
-                                site_block,
-                                site_index,
-                            ) {
-                                return Some((
-                                    AcyclicWitnessReason::FreshDisjoint {
-                                        alloc_site: LowProofDefinition {
-                                            block: ab,
-                                            instruction: ai,
-                                        },
-                                        non_alias,
+                        if let Some(non_alias) = find_may_not_alias(
+                            low,
+                            call_abis,
+                            predecessors,
+                            dominators,
+                            rx,
+                            &site.receiver,
+                            value,
+                            erased_i64_payload,
+                            Some((ab, ai)),
+                            site_block,
+                            site_index,
+                            mask,
+                        ) {
+                            out.fresh = Some((
+                                AcyclicWitnessReason::FreshDisjoint {
+                                    alloc_site: LowProofDefinition {
+                                        block: ab,
+                                        instruction: ai,
                                     },
-                                    value.clone(),
-                                ));
-                            }
+                                    non_alias,
+                                },
+                                value.clone(),
+                            ));
                         }
                     }
                 }
             }
 
-            // Under `--sscc-elision=type-scc-leaf-fresh`, stop before `UniqueOwnedDisjoint`.
-            if !allow_unique {
-                return None;
-            }
-
             // 4. UniqueOwnedDisjoint (falsifies Theorem 2.1(2); Guardrails A & B).
             let (is_unique, rx_alloc) = match rx_val.definition {
                 LowValueDefinition::Parameter { index } => {
-                    let ok = low.signature.param_ownership.get(index).copied()
-                        == Some(ParamOwnership::MoveUnique)
+                    let ok = !mask.mask_param_move_unique
+                        && low.signature.param_ownership.get(index).copied()
+                            == Some(ParamOwnership::MoveUnique)
                         && value_unescaped_between(
                             low,
                             predecessors,
@@ -606,6 +743,7 @@ fn classify_witness(
                             site_block,
                             site_index,
                             true,
+                            mask,
                         );
                     (ok, None)
                 }
@@ -615,7 +753,7 @@ fn classify_witness(
                         .get(ab as usize)
                         .and_then(|b| b.instructions.get(ai))
                         .is_some_and(|inst| {
-                            is_fresh_alloc_instruction(inst, call_abis)
+                            is_fresh_alloc_instruction(inst, call_abis, mask)
                                 && strictly_dominates(dominators, ab, ai, site_block, site_index)
                                 && value_unescaped_between(
                                     low,
@@ -625,6 +763,7 @@ fn classify_witness(
                                     site_block,
                                     site_index,
                                     true,
+                                    mask,
                                 )
                         });
                     (ok, Some((ab, ai)))
@@ -647,15 +786,16 @@ fn classify_witness(
                     rx_alloc,
                     site_block,
                     site_index,
+                    mask,
                 ) {
-                    return Some((
+                    out.unique = Some((
                         AcyclicWitnessReason::UniqueOwnedDisjoint { non_alias },
                         value.clone(),
                     ));
                 }
             }
 
-            None
+            out
         }
     }
 }
@@ -971,6 +1111,7 @@ fn is_known_allocator_runtime(name: &str) -> bool {
 fn is_fresh_alloc_instruction(
     instruction: &LowInstruction,
     call_abis: Option<&ModuleCallAbiMap>,
+    mask: WitnessAssumptionMask,
 ) -> bool {
     if matches!(instruction.op, LowOp::ImmortalStringLiteral(_)) {
         return false;
@@ -982,10 +1123,15 @@ fn is_fresh_alloc_instruction(
         LowOp::Call { callee, abi, .. } => match callee {
             LowCallee::Runtime(name) => {
                 !is_borrowed_runtime_getter(name)
-                    && ((abi.returns_fresh && abi.return_ownership == ReturnOwnership::Fresh)
-                        || is_known_allocator_runtime(name))
+                    && ((!mask.mask_returns_fresh
+                        && abi.returns_fresh
+                        && abi.return_ownership == ReturnOwnership::Fresh)
+                        || (!mask.mask_allocator_whitelist && is_known_allocator_runtime(name)))
             }
             LowCallee::Direct(name) => {
+                if mask.mask_returns_fresh {
+                    return false;
+                }
                 // Require `abi` agreement so `LowVerifier` accepts without consulting the map.
                 abi.returns_fresh
                     && abi.return_ownership == ReturnOwnership::Fresh
@@ -994,7 +1140,9 @@ fn is_fresh_alloc_instruction(
                         .is_none_or(|s| s.return_ownership == ReturnOwnership::Fresh)
             }
             LowCallee::Closure(_) | LowCallee::Virtual { .. } => {
-                abi.returns_fresh && abi.return_ownership == ReturnOwnership::Fresh
+                !mask.mask_returns_fresh
+                    && abi.returns_fresh
+                    && abi.return_ownership == ReturnOwnership::Fresh
             }
         },
         _ => false,
@@ -1060,6 +1208,7 @@ fn inst_may_escape_or_alias_or_retain(
     instruction: &LowInstruction,
     aliases: &HashSet<LowValueId>,
     allow_write_in_place: bool,
+    mask: WitnessAssumptionMask,
 ) -> bool {
     match &instruction.op {
         LowOp::Copy(_)
@@ -1186,7 +1335,15 @@ fn inst_may_escape_or_alias_or_retain(
                 if returns_borrowed_alias {
                     return true;
                 }
-                let access = abi.argument_access.get(index).copied();
+                let access = if mask.mask_argument_access
+                    && matches!(
+                        callee,
+                        LowCallee::Direct(_) | LowCallee::Virtual { .. } | LowCallee::Closure(_)
+                    ) {
+                    Some(ArgumentAccess::Capture)
+                } else {
+                    abi.argument_access.get(index).copied()
+                };
                 let ownership = abi.param_ownership.get(index).copied();
                 let safe = match (ownership, access) {
                     (
@@ -1208,6 +1365,7 @@ fn inst_may_escape_or_alias_or_retain(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn value_unescaped_between(
     low: &LowFunction,
     predecessors: &[BTreeSet<BlockId>],
@@ -1216,6 +1374,7 @@ fn value_unescaped_between(
     end_block: BlockId,
     end_index: usize,
     allow_write_in_place: bool,
+    mask: WitnessAssumptionMask,
 ) -> bool {
     let aliases = copy_alias_set(low, root);
     let (sb, start_idx) = match start {
@@ -1228,7 +1387,7 @@ fn value_unescaped_between(
             .get(start_idx..end_index)
             .is_some_and(|slice| {
                 !slice.iter().any(|inst| {
-                    inst_may_escape_or_alias_or_retain(inst, &aliases, allow_write_in_place)
+                    inst_may_escape_or_alias_or_retain(inst, &aliases, allow_write_in_place, mask)
                 })
             });
     }
@@ -1272,7 +1431,7 @@ fn value_unescaped_between(
 
     if low.blocks[sb as usize].instructions[start_idx..]
         .iter()
-        .any(|inst| inst_may_escape_or_alias_or_retain(inst, &aliases, allow_write_in_place))
+        .any(|inst| inst_may_escape_or_alias_or_retain(inst, &aliases, allow_write_in_place, mask))
     {
         return false;
     }
@@ -1280,7 +1439,9 @@ fn value_unescaped_between(
         if low.blocks[b as usize]
             .instructions
             .iter()
-            .any(|inst| inst_may_escape_or_alias_or_retain(inst, &aliases, allow_write_in_place))
+            .any(|inst| {
+                inst_may_escape_or_alias_or_retain(inst, &aliases, allow_write_in_place, mask)
+            })
         {
             return false;
         }
@@ -1289,7 +1450,7 @@ fn value_unescaped_between(
     let end_limit = if eb_loops { end_insts.len() } else { end_index };
     if end_insts[..end_limit]
         .iter()
-        .any(|inst| inst_may_escape_or_alias_or_retain(inst, &aliases, allow_write_in_place))
+        .any(|inst| inst_may_escape_or_alias_or_retain(inst, &aliases, allow_write_in_place, mask))
     {
         return false;
     }
@@ -1523,6 +1684,7 @@ fn find_may_not_alias(
     rx_alloc: Option<(BlockId, usize)>,
     site_block: BlockId,
     site_index: usize,
+    mask: WitnessAssumptionMask,
 ) -> Option<MayNotAliasReason> {
     if may_copy_alias(low, receiver, value) {
         return None;
@@ -1549,8 +1711,16 @@ fn find_may_not_alias(
     // matching `low.rs:3508`: writing outgoing fields of a unique `rx` with `rc == 1,
     // in_deg_heap == 0, has_weak == 0` cannot change `rx`'s allocation identity).
     if let Some((ab, ai)) = rx_alloc {
-        if value_unescaped_between(low, predecessors, rx_id, Some((ab, ai)), site_block, site_index, true)
-            && operand_defined_strictly_before(low, dominators, value, ab, ai)
+        if value_unescaped_between(
+            low,
+            predecessors,
+            rx_id,
+            Some((ab, ai)),
+            site_block,
+            site_index,
+            true,
+            mask,
+        ) && operand_defined_strictly_before(low, dominators, value, ab, ai)
         {
             return Some(MayNotAliasReason::ReceiverFreshAfterValue);
         }
@@ -1566,7 +1736,7 @@ fn find_may_not_alias(
                     .get(vb as usize)
                     .and_then(|b| b.instructions.get(vi))
                 {
-                    if is_fresh_alloc_instruction(def_inst, call_abis)
+                    if is_fresh_alloc_instruction(def_inst, call_abis, mask)
                         && strictly_dominates(dominators, vb, vi, site_block, site_index)
                         && value_unescaped_between(
                             low,
@@ -1576,6 +1746,7 @@ fn find_may_not_alias(
                             site_block,
                             site_index,
                             false,
+                            mask,
                         )
                         && operand_defined_strictly_before(low, dominators, receiver, vb, vi)
                     {
@@ -1598,7 +1769,7 @@ fn find_may_not_alias(
                     .get(vb as usize)
                     .and_then(|b| b.instructions.get(vi))
                     .is_some_and(|def_inst| {
-                        is_fresh_alloc_instruction(def_inst, call_abis)
+                        is_fresh_alloc_instruction(def_inst, call_abis, mask)
                             || matches!(
                                 &def_inst.op,
                                 LowOp::Call { callee, abi, .. }
@@ -1623,6 +1794,482 @@ fn find_may_not_alias(
     }
 
     None
+}
+
+// ---------------------------------------------------------------------------
+// Phase 7B per-site TCB audit & fallback re-verification
+// ---------------------------------------------------------------------------
+
+fn clone_with_assumption_mask(base: &LowFunction, mask: WitnessAssumptionMask) -> LowFunction {
+    let mut cloned = base.clone();
+    if mask.mask_param_move_unique {
+        for own in &mut cloned.signature.param_ownership {
+            if *own == ParamOwnership::MoveUnique {
+                *own = ParamOwnership::Move;
+            }
+        }
+    }
+    if mask.mask_argument_access || mask.mask_returns_fresh {
+        for block in &mut cloned.blocks {
+            for inst in &mut block.instructions {
+                if let LowOp::Call { callee, abi, .. } = &mut inst.op {
+                    let is_interproc = matches!(
+                        callee,
+                        LowCallee::Direct(_) | LowCallee::Virtual { .. } | LowCallee::Closure(_)
+                    );
+                    if !is_interproc {
+                        continue;
+                    }
+                    if mask.mask_argument_access {
+                        for acc in &mut abi.argument_access {
+                            *acc = ArgumentAccess::Capture;
+                        }
+                    }
+                    if mask.mask_returns_fresh {
+                        abi.returns_fresh = false;
+                        if abi.return_ownership == ReturnOwnership::Fresh {
+                            abi.return_ownership = ReturnOwnership::Owned;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    cloned
+}
+
+fn verify_candidate_witness(
+    low: &mut LowFunction,
+    site_block: BlockId,
+    site_index: usize,
+    receiver: LowOperand,
+    value: LowOperand,
+    effect_token: crate::mir::mid::MidEffectId,
+    reason: AcyclicWitnessReason,
+) -> bool {
+    let orig_len = low.proofs.len();
+    let proof = LowProof {
+        id: 0 as LowProofId,
+        kind: LowProofKind::AcyclicStoreWitness {
+            receiver,
+            value,
+            effect_token,
+            reason,
+        },
+        definition: LowProofDefinition {
+            block: site_block,
+            instruction: site_index,
+        },
+    };
+    let ok = low.attach_verified_proofs(vec![proof]).is_ok();
+    low.proofs.truncate(orig_len);
+    ok
+}
+
+fn verified_rule_mask_for_site(
+    low_for_verify: &mut LowFunction,
+    sccs: &TypeSccGraph,
+    call_abis: Option<&ModuleCallAbiMap>,
+    predecessors: &[BTreeSet<BlockId>],
+    dominators: &[BTreeSet<BlockId>],
+    site_block: BlockId,
+    site_index: usize,
+    site: &StoreSiteInfo,
+    effect_token: crate::mir::mid::MidEffectId,
+    mask: WitnessAssumptionMask,
+) -> u8 {
+    let candidates = classify_witness_all_rules(
+        low_for_verify,
+        sccs,
+        call_abis,
+        predecessors,
+        dominators,
+        site_block,
+        site_index,
+        site,
+        mask,
+    );
+    let mut verified_mask: u8 = 0;
+    if let Some((reason, val)) = candidates.leaf {
+        if verify_candidate_witness(
+            low_for_verify,
+            site_block,
+            site_index,
+            site.receiver.clone(),
+            val,
+            effect_token,
+            reason,
+        ) {
+            verified_mask |= RULE_BIT_LEAF;
+        }
+    }
+    if let Some((reason, val)) = candidates.diffscc {
+        if verify_candidate_witness(
+            low_for_verify,
+            site_block,
+            site_index,
+            site.receiver.clone(),
+            val,
+            effect_token,
+            reason,
+        ) {
+            verified_mask |= RULE_BIT_DIFFSCC;
+        }
+    }
+    if let Some((reason, val)) = candidates.fresh {
+        if verify_candidate_witness(
+            low_for_verify,
+            site_block,
+            site_index,
+            site.receiver.clone(),
+            val,
+            effect_token,
+            reason,
+        ) {
+            verified_mask |= RULE_BIT_FRESH;
+        }
+    }
+    if let Some((reason, val)) = candidates.unique {
+        if verify_candidate_witness(
+            low_for_verify,
+            site_block,
+            site_index,
+            site.receiver.clone(),
+            val,
+            effect_token,
+            reason,
+        ) {
+            verified_mask |= RULE_BIT_UNIQUE;
+        }
+    }
+    verified_mask
+}
+
+fn winning_rule_leaf_first(rule_mask: u8) -> Option<&'static str> {
+    if (rule_mask & RULE_BIT_LEAF) != 0 {
+        Some("leaf")
+    } else if (rule_mask & RULE_BIT_DIFFSCC) != 0 {
+        Some("diffscc")
+    } else if (rule_mask & RULE_BIT_FRESH) != 0 {
+        Some("fresh")
+    } else if (rule_mask & RULE_BIT_UNIQUE) != 0 {
+        Some("unique")
+    } else {
+        None
+    }
+}
+
+fn winning_rule_diffscc_first(rule_mask: u8) -> Option<&'static str> {
+    if (rule_mask & RULE_BIT_DIFFSCC) != 0 {
+        Some("diffscc")
+    } else if (rule_mask & RULE_BIT_LEAF) != 0 {
+        Some("leaf")
+    } else if (rule_mask & RULE_BIT_FRESH) != 0 {
+        Some("fresh")
+    } else if (rule_mask & RULE_BIT_UNIQUE) != 0 {
+        Some("unique")
+    } else {
+        None
+    }
+}
+
+/// Runs the Phase 7B counterfactual TCB & 4-rule intersection audit over every
+/// mutable strong-reference store site in `base_low` (which must already have
+/// `site_id_by_inst` indexed with `collect_all = true` and zero witness proofs).
+pub fn audit_function_tcb(
+    base_low: &LowFunction,
+    sccs: &TypeSccGraph,
+    call_abis: Option<&ModuleCallAbiMap>,
+    witness_sites: &[crate::mir::low::LowWitnessSiteDesc],
+    out: &mut Vec<SiteTcbAudit>,
+) {
+    if base_low.blocks.is_empty() {
+        return;
+    }
+    let (predecessors, dominators) = compute_low_cfg_and_dom(base_low);
+
+    // Lazily constructed masked clones for `low.verify()` counterfactual checks.
+    let mut masked_lows: [Option<LowFunction>; 8] = Default::default();
+    let mut low_no_param_mu: Option<LowFunction> = None;
+
+    let mask_from_bits = |bits: usize| WitnessAssumptionMask {
+        mask_argument_access: (bits & 1) != 0,
+        mask_returns_fresh: (bits & 2) != 0,
+        mask_allocator_whitelist: (bits & 4) != 0,
+        mask_param_move_unique: false,
+    };
+
+    for block in &base_low.blocks {
+        for (inst_idx, instruction) in block.instructions.iter().enumerate() {
+            let Some(site) = classify_store_site(base_low, sccs, instruction) else {
+                continue;
+            };
+
+            let site_id = base_low
+                .site_id_by_inst
+                .get(&(block.id, inst_idx))
+                .copied()
+                .or_else(|| {
+                    base_low
+                        .inline_struct_barriers
+                        .get(&(block.id, inst_idx))
+                        .and_then(|bs| {
+                            bs.iter()
+                                .find(|b| b.arg_index == 0)
+                                .and_then(|b| b.site_id)
+                        })
+                });
+            let (owner_type, field_or_op, is_inline_struct) = site_id
+                .and_then(|sid| witness_sites.get(sid as usize))
+                .map(|d| (d.owner_type.clone(), d.field_or_op.clone(), d.is_inline_struct))
+                .unwrap_or_else(|| (None, format!("{:?}", instruction.op), false));
+
+            let eligible_receiver = site.receiver.ty != LowType::Void
+                && matches!(
+                    site.receiver.ty,
+                    LowType::Pointer(kind)
+                        if !matches!(kind, LowPointerKind::StructSlot | LowPointerKind::Weak)
+                );
+            let eligible_for_proof = eligible_receiver && instruction.effect_flow.is_some();
+
+            if !eligible_for_proof {
+                out.push(SiteTcbAudit {
+                    site_id,
+                    function: base_low.name.clone(),
+                    block_id: block.id,
+                    inst_idx,
+                    owner_type,
+                    field_or_op,
+                    is_inline_struct,
+                    eligible_for_proof: false,
+                    rule_mask: 0,
+                    arm_c_rule_mask: 0,
+                    arm_a_rule: "emitted",
+                    arm_b_rule: "emitted",
+                    arm_b_rule_diffscc_first: "emitted",
+                    arm_c_rule: "emitted",
+                    arm_d_rule: "emitted",
+                    arm_d_rule_diffscc_first: "emitted",
+                    tier_diffscc_elided: false,
+                    tier_leaf_elided: false,
+                    tier_fresh_elided: false,
+                    tier_full_elided: false,
+                    requires_argument_access: false,
+                    requires_returns_fresh: false,
+                    requires_allocator_whitelist: false,
+                    requires_interproc: false,
+                    requires_param_move_unique: false,
+                    fallback_without_argument_access: None,
+                    fallback_without_returns_fresh: None,
+                    fallback_without_allocator_whitelist: None,
+                    fallback_without_interproc: None,
+                    fallback_without_param_move_unique: None,
+                    tcb_mask_verified_rules: [None; 8],
+                });
+                continue;
+            }
+
+            let effect_token = instruction.effect_flow.unwrap().input;
+
+            // Mask 0: production Arm D (all assumptions active).
+            let low0 = masked_lows[0]
+                .get_or_insert_with(|| clone_with_assumption_mask(base_low, mask_from_bits(0)));
+            let rule_mask = verified_rule_mask_for_site(
+                low0,
+                sccs,
+                call_abis,
+                &predecessors,
+                &dominators,
+                block.id,
+                inst_idx,
+                &site,
+                effect_token,
+                mask_from_bits(0),
+            );
+
+            let type_mask = rule_mask & (RULE_BIT_LEAF | RULE_BIT_DIFFSCC);
+            let arm_b_rule = winning_rule_leaf_first(type_mask).unwrap_or("emitted");
+            let arm_b_rule_diffscc_first =
+                winning_rule_diffscc_first(type_mask).unwrap_or("emitted");
+            let arm_d_rule = winning_rule_leaf_first(rule_mask).unwrap_or("emitted");
+            let arm_d_rule_diffscc_first =
+                winning_rule_diffscc_first(rule_mask).unwrap_or("emitted");
+            let tier_diffscc_elided = (rule_mask & RULE_BIT_DIFFSCC) != 0;
+            let tier_leaf_elided = type_mask != 0;
+            let tier_fresh_elided = (rule_mask & (RULE_BIT_LEAF | RULE_BIT_DIFFSCC | RULE_BIT_FRESH)) != 0;
+            let tier_full_elided = rule_mask != 0;
+
+            // Arm C (`type-local-ownership`, mask bits = 0b011 = 3: arg_access + returns_fresh).
+            let arm_c_rule_mask = if type_mask != 0 || rule_mask == 0 {
+                // Pure-type proofs do not depend on inter-procedural call summaries, and
+                // un-elided sites in Arm D cannot gain proofs when masking summaries.
+                if rule_mask == 0 {
+                    0
+                } else {
+                    let low3 = masked_lows[3].get_or_insert_with(|| {
+                        clone_with_assumption_mask(base_low, mask_from_bits(3))
+                    });
+                    verified_rule_mask_for_site(
+                        low3,
+                        sccs,
+                        call_abis,
+                        &predecessors,
+                        &dominators,
+                        block.id,
+                        inst_idx,
+                        &site,
+                        effect_token,
+                        mask_from_bits(3),
+                    )
+                }
+            } else {
+                let low3 = masked_lows[3].get_or_insert_with(|| {
+                    clone_with_assumption_mask(base_low, mask_from_bits(3))
+                });
+                verified_rule_mask_for_site(
+                    low3,
+                    sccs,
+                    call_abis,
+                    &predecessors,
+                    &dominators,
+                    block.id,
+                    inst_idx,
+                    &site,
+                    effect_token,
+                    mask_from_bits(3),
+                )
+            };
+            let arm_c_rule = winning_rule_leaf_first(arm_c_rule_mask).unwrap_or("emitted");
+
+            let is_ownership_elided_d = matches!(arm_d_rule, "fresh" | "unique");
+            let mut tcb_mask_verified_rules = [None; 8];
+            tcb_mask_verified_rules[0] = winning_rule_leaf_first(rule_mask);
+            tcb_mask_verified_rules[3] = winning_rule_leaf_first(arm_c_rule_mask);
+
+            let (
+                fallback_without_argument_access,
+                fallback_without_returns_fresh,
+                fallback_without_allocator_whitelist,
+                fallback_without_interproc,
+                fallback_without_param_move_unique,
+                requires_argument_access,
+                requires_returns_fresh,
+                requires_allocator_whitelist,
+                requires_interproc,
+                requires_param_move_unique,
+            ) = if is_ownership_elided_d {
+                for bits in 1..8usize {
+                    if bits == 3 {
+                        continue;
+                    }
+                    let m = mask_from_bits(bits);
+                    let low_m = masked_lows[bits]
+                        .get_or_insert_with(|| clone_with_assumption_mask(base_low, m));
+                    let rm = verified_rule_mask_for_site(
+                        low_m,
+                        sccs,
+                        call_abis,
+                        &predecessors,
+                        &dominators,
+                        block.id,
+                        inst_idx,
+                        &site,
+                        effect_token,
+                        m,
+                    );
+                    tcb_mask_verified_rules[bits] = winning_rule_leaf_first(rm);
+                }
+                let pm_mask = WitnessAssumptionMask {
+                    mask_param_move_unique: true,
+                    ..WitnessAssumptionMask::PRODUCTION
+                };
+                let low_pm = low_no_param_mu
+                    .get_or_insert_with(|| clone_with_assumption_mask(base_low, pm_mask));
+                let pm_rm = verified_rule_mask_for_site(
+                    low_pm,
+                    sccs,
+                    call_abis,
+                    &predecessors,
+                    &dominators,
+                    block.id,
+                    inst_idx,
+                    &site,
+                    effect_token,
+                    pm_mask,
+                );
+                let fb_arg = tcb_mask_verified_rules[1];
+                let fb_fresh = tcb_mask_verified_rules[2];
+                let fb_interproc = tcb_mask_verified_rules[3];
+                let fb_alloc = tcb_mask_verified_rules[4];
+                let fb_pm = winning_rule_leaf_first(pm_rm);
+                (
+                    fb_arg,
+                    fb_fresh,
+                    fb_alloc,
+                    fb_interproc,
+                    fb_pm,
+                    fb_arg.is_none(),
+                    fb_fresh.is_none(),
+                    fb_alloc.is_none(),
+                    fb_interproc.is_none(),
+                    fb_pm.is_none(),
+                )
+            } else {
+                // Type-elided or emitted sites: type proofs survive all ownership masks;
+                // emitted sites remain emitted.
+                let fixed_rule = winning_rule_leaf_first(type_mask);
+                for slot in &mut tcb_mask_verified_rules {
+                    *slot = fixed_rule;
+                }
+                (
+                    fixed_rule,
+                    fixed_rule,
+                    fixed_rule,
+                    fixed_rule,
+                    fixed_rule,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                )
+            };
+
+            out.push(SiteTcbAudit {
+                site_id,
+                function: base_low.name.clone(),
+                block_id: block.id,
+                inst_idx,
+                owner_type,
+                field_or_op,
+                is_inline_struct,
+                eligible_for_proof: true,
+                rule_mask,
+                arm_c_rule_mask,
+                arm_a_rule: "emitted",
+                arm_b_rule,
+                arm_b_rule_diffscc_first,
+                arm_c_rule,
+                arm_d_rule,
+                arm_d_rule_diffscc_first,
+                tier_diffscc_elided,
+                tier_leaf_elided,
+                tier_fresh_elided,
+                tier_full_elided,
+                requires_argument_access,
+                requires_returns_fresh,
+                requires_allocator_whitelist,
+                requires_interproc,
+                requires_param_move_unique,
+                fallback_without_argument_access,
+                fallback_without_returns_fresh,
+                fallback_without_allocator_whitelist,
+                fallback_without_interproc,
+                fallback_without_param_move_unique,
+                tcb_mask_verified_rules,
+            });
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2257,6 +2904,7 @@ mod tests {
                 param_no_header_writes: vec![true],
                 return_ownership: ReturnOwnership::Fresh,
                 is_internal_direct_only: true,
+                field_writes: crate::mir::opt::FieldWriteSummary::UNANALYZED,
             },
         );
         let mut low_fresh =
@@ -2444,6 +3092,7 @@ mod tests {
                 param_no_header_writes: vec![true],
                 return_ownership: ReturnOwnership::Fresh,
                 is_internal_direct_only: true,
+                field_writes: crate::mir::opt::FieldWriteSummary::UNANALYZED,
             },
         );
         let mut low_fresh =

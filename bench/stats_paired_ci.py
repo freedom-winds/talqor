@@ -54,6 +54,8 @@ FORBIDDEN_TIMING_FLAGS: Tuple[str, ...] = (
     "--mir-stats",
     "--dump-mir",
     "--dump-mir-after-each-pass",
+    "--sscc-site-profile",
+    "--sscc-tcb-audit-json",
 )
 
 

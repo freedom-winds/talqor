@@ -371,6 +371,7 @@ pub struct CallAbi {
     pub effects: CallEffects,
     pub returns_fresh: bool,
     pub return_ownership: ReturnOwnership,
+    pub field_writes: crate::mir::opt::FieldWriteSummary,
 }
 
 /// Interprocedural ABI ownership & header-mutation summary for a Talqor function
@@ -389,6 +390,9 @@ pub struct FunctionCallAbiSummary {
     /// True iff internal, non-exported, not `extern "C"`, not `__talqor_main`,
     /// not referenced by `FuncAddr`, `!is_closure_body`, `!is_async_resume`, and not `sret`.
     pub is_internal_direct_only: bool,
+    /// Sound over-approximation of written nominal `(Class, byte_offset)` fields & list mutations
+    /// (`UNANALYZED` = fail-closed conservative top).
+    pub field_writes: crate::mir::opt::FieldWriteSummary,
 }
 
 pub type ModuleCallAbiMap = BTreeMap<String, FunctionCallAbiSummary>;
@@ -1155,6 +1159,7 @@ impl<'a> LowBuilder<'a> {
                         abi.return_ownership = summary.return_ownership;
                         abi.returns_fresh =
                             matches!(summary.return_ownership, ReturnOwnership::Fresh);
+                        abi.field_writes = summary.field_writes;
                     }
                 }
                 LowOp::Call {
@@ -1208,6 +1213,7 @@ impl<'a> LowBuilder<'a> {
                                 abi.return_ownership = summary.return_ownership;
                                 abi.returns_fresh =
                                     matches!(summary.return_ownership, ReturnOwnership::Fresh);
+                                abi.field_writes = summary.field_writes;
                             }
                         }
                     }
@@ -1567,6 +1573,7 @@ fn explicit_call_abi(
         },
         returns_fresh: false,
         return_ownership,
+        field_writes: crate::mir::opt::FieldWriteSummary::UNANALYZED,
     }
 }
 
@@ -4848,9 +4855,12 @@ impl<'a> LowVerifier<'a> {
             ObjField {
                 recv: Option<LowValueId>,
                 byte_offset: Option<i64>,
+                skip_release_old: bool,
             },
             ListSlot {
                 list: Option<LowValueId>,
+                index_op: Option<&'w LowOperand>,
+                skip_release_old: bool,
             },
             TaskSlot {
                 task: Option<LowValueId>,
@@ -4861,6 +4871,16 @@ impl<'a> LowVerifier<'a> {
                 unknown_callee: bool,
             },
         }
+
+        let same_index_operand = |a: Option<&LowOperand>, b: Option<&LowOperand>| -> bool {
+            match (a.map(|x| &x.kind), b.map(|x| &x.kind)) {
+                (Some(LowOperandKind::ConstInt(x)), Some(LowOperandKind::ConstInt(y))) => x == y,
+                (Some(LowOperandKind::Value(x)), Some(LowOperandKind::Value(y))) => {
+                    self.strip_copy_aliases(*x) == self.strip_copy_aliases(*y)
+                }
+                _ => false,
+            }
+        };
 
         let arg_may_mutate = |call_abi: &CallAbi, idx: usize| -> bool {
             match call_abi.argument_access.get(idx) {
@@ -4881,15 +4901,35 @@ impl<'a> LowVerifier<'a> {
         let write_kind = match &inst.op {
             LowOp::Call { callee, args, abi } => match callee {
                 LowCallee::Runtime(name) => match name.as_str() {
-                    "talqor_intrinsic_obj_store_ptr"
-                    | "talqor_intrinsic_obj_store_any"
-                    | "talqor_intrinsic_mem_store_i64" => {
+                    "talqor_intrinsic_obj_store_ptr" | "talqor_intrinsic_obj_store_any" => {
                         let recv = match args.first().map(|a| &a.kind) {
                             Some(LowOperandKind::Value(id)) => Some(*id),
                             _ => None,
                         };
                         let byte_offset = args.get(1).and_then(|op| self.resolve_const_int(op));
-                        Some(WriteKind::ObjField { recv, byte_offset })
+                        let skip_release_old = args
+                            .get(4)
+                            .and_then(|op| self.resolve_const_int(op))
+                            .is_some_and(|f| {
+                                (f & crate::runtime::ARC_STORE_FLAG_SKIP_RELEASE_OLD) != 0
+                            });
+                        Some(WriteKind::ObjField {
+                            recv,
+                            byte_offset,
+                            skip_release_old,
+                        })
+                    }
+                    "talqor_intrinsic_mem_store_i64" => {
+                        let recv = match args.first().map(|a| &a.kind) {
+                            Some(LowOperandKind::Value(id)) => Some(*id),
+                            _ => None,
+                        };
+                        let byte_offset = args.get(1).and_then(|op| self.resolve_const_int(op));
+                        Some(WriteKind::ObjField {
+                            recv,
+                            byte_offset,
+                            skip_release_old: false,
+                        })
                     }
                     "talqor_obj_set" => {
                         let recv = match args.first().map(|a| &a.kind) {
@@ -4903,10 +4943,30 @@ impl<'a> LowVerifier<'a> {
                                 (crate::runtime::TALQOR_OBJ_HEADER_BYTES as i64)
                                     .checked_add(slot.checked_mul(8)?)
                             });
-                        Some(WriteKind::ObjField { recv, byte_offset })
+                        Some(WriteKind::ObjField {
+                            recv,
+                            byte_offset,
+                            skip_release_old: false,
+                        })
                     }
-                    "talqor_intrinsic_typed_list_store_ptr"
-                    | "talqor_intrinsic_typed_list_store_i64"
+                    "talqor_intrinsic_typed_list_store_ptr" => {
+                        let list = match args.first().map(|a| &a.kind) {
+                            Some(LowOperandKind::Value(id)) => Some(*id),
+                            _ => None,
+                        };
+                        let skip_release_old = args
+                            .get(4)
+                            .and_then(|op| self.resolve_const_int(op))
+                            .is_some_and(|f| {
+                                (f & crate::runtime::ARC_STORE_FLAG_SKIP_RELEASE_OLD) != 0
+                            });
+                        Some(WriteKind::ListSlot {
+                            list,
+                            index_op: args.get(1),
+                            skip_release_old,
+                        })
+                    }
+                    "talqor_intrinsic_typed_list_store_i64"
                     | "talqor_list_set"
                     | "talqor_list_pop"
                     | "talqor_list_clear" => {
@@ -4914,7 +4974,11 @@ impl<'a> LowVerifier<'a> {
                             Some(LowOperandKind::Value(id)) => Some(*id),
                             _ => None,
                         };
-                        Some(WriteKind::ListSlot { list })
+                        Some(WriteKind::ListSlot {
+                            list,
+                            index_op: args.get(1),
+                            skip_release_old: false,
+                        })
                     }
                     "talqor_task_set_local_ptr" | "talqor_task_set_awaiting" => {
                         let task = match args.first().map(|a| &a.kind) {
@@ -4971,6 +5035,7 @@ impl<'a> LowVerifier<'a> {
         };
 
         let mut to_sever: Vec<LowValueId> = Vec::new();
+        let mut to_promote_owned: Vec<LowValueId> = Vec::new();
         for (&val_id, &lin_state) in state.iter() {
             if lin_state != LinState::Borrowed(0) {
                 continue;
@@ -4988,6 +5053,7 @@ impl<'a> LowVerifier<'a> {
             };
 
             let mut severed = false;
+            let mut promoted_owned = false;
             match def_callee {
                 LowCallee::Runtime(name) if name == "talqor_intrinsic_mem_load_i64" => {
                     let parent = match def_args.first().map(|a| &a.kind) {
@@ -4996,17 +5062,52 @@ impl<'a> LowVerifier<'a> {
                     };
                     let load_off = def_args.get(1).and_then(|op| self.resolve_const_int(op));
                     match &write_kind {
-                        WriteKind::ObjField { recv, byte_offset } => {
-                            let off_may_match = match (load_off, *byte_offset) {
-                                (Some(lo), Some(wo)) => lo == wo,
-                                _ => true,
-                            };
-                            let recv_may_alias = match (parent, *recv) {
-                                (Some(p), Some(r)) => self.values_may_alias_for_r8c(p, r),
-                                _ => true,
-                            };
-                            if off_may_match && recv_may_alias {
-                                severed = true;
+                        WriteKind::ObjField {
+                            recv,
+                            byte_offset,
+                            skip_release_old,
+                        } => {
+                            if *skip_release_old {
+                                // T3 destructive take: when overwriting the exact same
+                                // `(recv, byte_offset)`, the slot's +1 ownership transfers to
+                                // `val_id`. Any OTHER aliasing borrow whose exact slot cannot
+                                // be proved distinct is still severed fail-closed because the
+                                // overwritten slot no longer anchors it once the taken owner
+                                // is released.
+                                let same_slot = match (parent, *recv, load_off, *byte_offset) {
+                                    (Some(p), Some(r), Some(lo), Some(wo)) => {
+                                        self.strip_copy_aliases(p) == self.strip_copy_aliases(r)
+                                            && lo == wo
+                                    }
+                                    _ => false,
+                                };
+                                if same_slot {
+                                    promoted_owned = true;
+                                } else {
+                                    let off_may_match = match (load_off, *byte_offset) {
+                                        (Some(lo), Some(wo)) => lo == wo,
+                                        _ => true,
+                                    };
+                                    let recv_may_alias = match (parent, *recv) {
+                                        (Some(p), Some(r)) => self.values_may_alias_for_r8c(p, r),
+                                        _ => true,
+                                    };
+                                    if off_may_match && recv_may_alias {
+                                        severed = true;
+                                    }
+                                }
+                            } else {
+                                let off_may_match = match (load_off, *byte_offset) {
+                                    (Some(lo), Some(wo)) => lo == wo,
+                                    _ => true,
+                                };
+                                let recv_may_alias = match (parent, *recv) {
+                                    (Some(p), Some(r)) => self.values_may_alias_for_r8c(p, r),
+                                    _ => true,
+                                };
+                                if off_may_match && recv_may_alias {
+                                    severed = true;
+                                }
                             }
                         }
                         WriteKind::MutatingCall {
@@ -5014,12 +5115,38 @@ impl<'a> LowVerifier<'a> {
                             abi: call_abi,
                             unknown_callee,
                         } => {
-                            if mutating_call_aliases_any(
-                                call_args,
-                                call_abi,
-                                *unknown_callee,
-                                &[parent],
-                            ) {
+                            let field_disjoint = !*unknown_callee
+                                && call_abi.field_writes.precise
+                                && !call_abi.field_writes.writes_unknown_obj_field
+                                && match (parent, load_off) {
+                                    (Some(p), Some(off)) => {
+                                        let rp = self.strip_copy_aliases(p);
+                                        match self
+                                            .function
+                                            .source_value_types
+                                            .get(rp as usize)
+                                            .map(TyKind::non_null)
+                                        {
+                                            Some(TyKind::Class(cls)) => !call_abi
+                                                .field_writes
+                                                .may_write_obj_field_in_layouts(
+                                                    cls,
+                                                    off,
+                                                    &self.function.type_layouts,
+                                                ),
+                                            _ => false,
+                                        }
+                                    }
+                                    _ => false,
+                                };
+                            if !field_disjoint
+                                && mutating_call_aliases_any(
+                                    call_args,
+                                    call_abi,
+                                    *unknown_callee,
+                                    &[parent],
+                                )
+                            {
                                 severed = true;
                             }
                         }
@@ -5031,9 +5158,30 @@ impl<'a> LowVerifier<'a> {
                         Some(LowOperandKind::Value(id)) => Some(*id),
                         _ => None,
                     };
+                    let load_idx = def_args.get(1);
                     match &write_kind {
-                        WriteKind::ListSlot { list } => {
-                            if match (parent, *list) {
+                        WriteKind::ListSlot {
+                            list,
+                            index_op,
+                            skip_release_old,
+                        } => {
+                            if *skip_release_old {
+                                let same_slot = match (parent, *list) {
+                                    (Some(p), Some(l)) => {
+                                        self.strip_copy_aliases(p) == self.strip_copy_aliases(l)
+                                            && same_index_operand(load_idx, *index_op)
+                                    }
+                                    _ => false,
+                                };
+                                if same_slot {
+                                    promoted_owned = true;
+                                } else if match (parent, *list) {
+                                    (Some(p), Some(l)) => self.values_may_alias_for_r8c(p, l),
+                                    _ => true,
+                                } {
+                                    severed = true;
+                                }
+                            } else if match (parent, *list) {
                                 (Some(p), Some(l)) => self.values_may_alias_for_r8c(p, l),
                                 _ => true,
                             } {
@@ -5045,12 +5193,16 @@ impl<'a> LowVerifier<'a> {
                             abi: call_abi,
                             unknown_callee,
                         } => {
-                            if mutating_call_aliases_any(
-                                call_args,
-                                call_abi,
-                                *unknown_callee,
-                                &[parent],
-                            ) {
+                            let list_disjoint = !*unknown_callee
+                                && !call_abi.field_writes.may_write_list_mutation();
+                            if !list_disjoint
+                                && mutating_call_aliases_any(
+                                    call_args,
+                                    call_abi,
+                                    *unknown_callee,
+                                    &[parent],
+                                )
+                            {
                                 severed = true;
                             }
                         }
@@ -5096,19 +5248,23 @@ impl<'a> LowVerifier<'a> {
                         .collect();
                     match &write_kind {
                         WriteKind::ObjField { recv, .. } => {
+                            // Opaque `ReturnOwnership::Borrowed` results cannot be matched to a
+                            // single slot for T3 promotion, so any aliasing write (even with
+                            // `skip_release_old`) must sever fail-closed because the slot no
+                            // longer anchors the borrow once the taken owner is released.
                             if recv.is_none_or(|r| {
-                                owners
-                                    .iter()
-                                    .any(|o| o.is_none_or(|p| self.values_may_alias_for_r8c(p, r)))
+                                owners.iter().any(|o| {
+                                    o.is_none_or(|p| self.values_may_alias_for_r8c(p, r))
+                                })
                             }) {
                                 severed = true;
                             }
                         }
-                        WriteKind::ListSlot { list } => {
+                        WriteKind::ListSlot { list, .. } => {
                             if list.is_none_or(|l| {
-                                owners
-                                    .iter()
-                                    .any(|o| o.is_none_or(|p| self.values_may_alias_for_r8c(p, l)))
+                                owners.iter().any(|o| {
+                                    o.is_none_or(|p| self.values_may_alias_for_r8c(p, l))
+                                })
                             }) {
                                 severed = true;
                             }
@@ -5141,9 +5297,14 @@ impl<'a> LowVerifier<'a> {
                 _ => {}
             }
 
-            if severed {
+            if promoted_owned {
+                to_promote_owned.push(val_id);
+            } else if severed {
                 to_sever.push(val_id);
             }
+        }
+        for val_id in to_promote_owned {
+            state.insert(val_id, LinState::Owned(1));
         }
         for val_id in to_sever {
             state.insert(val_id, LinState::Severed);
@@ -5172,6 +5333,9 @@ impl<'a> LowVerifier<'a> {
         out_states: &[Option<HashMap<LowValueId, LinState>>],
     ) -> Option<LowValueId> {
         let start = self.strip_copy_aliases(id);
+        if !self.is_linear_tracked_root(start) {
+            return None;
+        }
         let mut start_state = state
             .get(&start)
             .copied()
@@ -10772,6 +10936,7 @@ mod tests {
                 param_no_header_writes: vec![false],
                 return_ownership: ReturnOwnership::None,
                 is_internal_direct_only: true,
+                field_writes: crate::mir::opt::FieldWriteSummary::UNANALYZED,
             },
         );
         let double_move = function(
@@ -10814,6 +10979,7 @@ mod tests {
                 param_no_header_writes: vec![false],
                 return_ownership: ReturnOwnership::None,
                 is_internal_direct_only: true,
+                field_writes: crate::mir::opt::FieldWriteSummary::UNANALYZED,
             },
         );
         assert!(LowFunction::from_mid_with_abis(
@@ -11309,6 +11475,7 @@ mod tests {
                 param_no_header_writes: vec![false],
                 return_ownership: ReturnOwnership::None,
                 is_internal_direct_only: true,
+                field_writes: crate::mir::opt::FieldWriteSummary::UNANALYZED,
             },
         );
         abis.insert(
@@ -11321,6 +11488,7 @@ mod tests {
                     param_index: Some(0),
                 },
                 is_internal_direct_only: true,
+                field_writes: crate::mir::opt::FieldWriteSummary::UNANALYZED,
             },
         );
         abis.insert(
@@ -11331,6 +11499,7 @@ mod tests {
                 param_no_header_writes: vec![false],
                 return_ownership: ReturnOwnership::None,
                 is_internal_direct_only: true,
+                field_writes: crate::mir::opt::FieldWriteSummary::UNANALYZED,
             },
         );
         let dangling_mir = function(
@@ -11396,6 +11565,7 @@ mod tests {
                     param_index: Some(0),
                 },
                 is_internal_direct_only: true,
+                field_writes: crate::mir::opt::FieldWriteSummary::UNANALYZED,
             },
         );
         let bad_anchor = function(
@@ -11578,6 +11748,7 @@ mod tests {
                 param_no_header_writes: vec![true, true],
                 return_ownership: ReturnOwnership::Borrowed { param_index: None },
                 is_internal_direct_only: true,
+                field_writes: crate::mir::opt::FieldWriteSummary::UNANALYZED,
             },
         );
         multi_abis.insert(
@@ -11588,6 +11759,7 @@ mod tests {
                 param_no_header_writes: vec![false],
                 return_ownership: ReturnOwnership::None,
                 is_internal_direct_only: true,
+                field_writes: crate::mir::opt::FieldWriteSummary::UNANALYZED,
             },
         );
         multi_abis.insert(
@@ -11598,6 +11770,7 @@ mod tests {
                 param_no_header_writes: vec![false, true],
                 return_ownership: ReturnOwnership::Owned,
                 is_internal_direct_only: true,
+                field_writes: crate::mir::opt::FieldWriteSummary::UNANALYZED,
             },
         );
         let multi_dangling = function(

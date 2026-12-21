@@ -200,6 +200,41 @@ impl FieldWriteSummary {
         self.writes_list_len_or_ptr |= other.writes_list_len_or_ptr;
         self.obj_field_bits |= other.obj_field_bits;
     }
+
+    /// Sound join across multiple candidate callees (e.g. virtual overrides): fails closed
+    /// to `UNANALYZED` if either side lacks a precise field-write summary.
+    pub fn join_conservative(self, other: Self) -> Self {
+        if !self.precise || !other.precise {
+            return Self::UNANALYZED;
+        }
+        let mut out = self;
+        out.union_assign(other);
+        out
+    }
+
+    /// Returns `true` if a call with this summary may write field `(class_name, byte_offset)`
+    /// (canonicalized to the root ancestor class in `layouts`). Fails closed when `!precise`.
+    pub fn may_write_obj_field_in_layouts(
+        &self,
+        class_name: &str,
+        byte_offset: i64,
+        layouts: &BTreeMap<String, MirTypeLayout>,
+    ) -> bool {
+        if !self.precise || self.writes_unknown_obj_field {
+            return true;
+        }
+        let root_cls = crate::mir::root_ancestor_class(class_name, layouts);
+        let mask = Self::field_mask(root_cls, byte_offset);
+        (self.obj_field_bits & mask) == mask
+    }
+
+    /// Returns `true` if a call with this summary may mutate any list/vector slot or length/buffer.
+    pub fn may_write_list_mutation(&self) -> bool {
+        if !self.precise {
+            return true;
+        }
+        self.writes_list_data || self.writes_list_len_or_ptr
+    }
 }
 
 /// Conservative effects visible at a call boundary.
@@ -2857,6 +2892,7 @@ pub fn compute_module_call_abis(module: &MirModule, sccs: &TypeSccGraph) -> Modu
                 param_no_header_writes,
                 return_ownership,
                 is_internal_direct_only,
+                field_writes: summary.effects.field_writes,
             },
         );
     }
@@ -2935,6 +2971,7 @@ pub fn compute_module_call_abis(module: &MirModule, sccs: &TypeSccGraph) -> Modu
                         }
                     }
                     acc.return_ownership = join_ret_own(acc.return_ownership, entry.return_ownership);
+                    acc.field_writes = acc.field_writes.join_conservative(entry.field_writes);
                     acc
                 }
             });
@@ -2950,6 +2987,7 @@ pub fn compute_module_call_abis(module: &MirModule, sccs: &TypeSccGraph) -> Modu
                 if !matches!(joined.return_ownership, ReturnOwnership::None) {
                     joined.return_ownership = ReturnOwnership::Owned;
                 }
+                joined.field_writes = FieldWriteSummary::UNANALYZED;
             }
             for target in targets {
                 if abi_map.contains_key(target) {

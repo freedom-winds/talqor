@@ -156,8 +156,12 @@ Options for build:
   --no-mid-opt              Ablation: disable Layer 2 MidMIR optimizer (SCCP/Inliner/GVN/LICM/BCE)
   --no-ownership-opt        Ablation: disable Layer 2 ownership/ARC transforms (Move ABI, forwarding, destructive take)
   --no-layer2               Ablation: disable all Layer 2 optimizations (--no-mid-opt + --no-ownership-opt)
-  --sscc-elision=<full|type-scc-leaf-fresh|type-scc-leaf|type-scc|none>
+  --sscc-elision=<full|type-local-ownership|type-scc-leaf-fresh|type-scc-leaf|type-scc|none>
                             Ablation: select compile-time SSCC witness elision mode (default: full)
+  --sscc-tcb-audit-json=<path>
+                            Phase 7B opt-in: write frozen site-map & per-site TCB counterfactual audit JSON
+  --sscc-site-profile=<path>
+                            Phase 7B opt-in (instrumentation-only): profile per-site eligible dynamic store counts to JSON
   --no-sscc-elision         Ablation: alias for --sscc-elision=none (emit all dynamic witnesses)
   --sscc-compress-scc       Opt-in SSCC mode: retain one representative per surviving cyclic SCC in S_old
   --sscc-compress-fvs       Opt-in SSCC mode (Major GC only): 3-color DFS-FVS safe witness compression (default: off)
@@ -668,7 +672,7 @@ fn apply_compile_flag(arg: &str, options: &mut talqor::CompilationOptions) -> bo
             Some(mode) => mode,
             None => {
                 eprintln!(
-                    "error: unknown --sscc-elision '{}' (expected full|type-scc-leaf-fresh|type-scc-leaf|type-scc|none)",
+                    "error: unknown --sscc-elision '{}' (expected full|type-local-ownership|type-scc-leaf-fresh|type-scc-leaf|type-scc|none)",
                     value
                 );
                 process::exit(1);
@@ -676,6 +680,16 @@ fn apply_compile_flag(arg: &str, options: &mut talqor::CompilationOptions) -> bo
         };
         options.optimize.sscc_elision_mode = mode;
         options.optimize.enable_sscc_elision = mode.is_enabled();
+        return true;
+    }
+
+    if let Some(value) = arg.strip_prefix("--sscc-tcb-audit-json=") {
+        options.sscc_tcb_audit_json = Some(value.to_string());
+        return true;
+    }
+
+    if let Some(value) = arg.strip_prefix("--sscc-site-profile=") {
+        options.sscc_site_profile = Some(value.to_string());
         return true;
     }
 
@@ -1234,6 +1248,20 @@ fn aot_wrapper_source(options: &talqor::CompilationOptions) -> String {
     let gc_budget_objects = options.runtime.gc_budget_objects_abi_i64();
     let gc_budget_bytes = options.runtime.gc_budget_bytes_abi_i64();
     let sscc_cascade = options.runtime.sscc_cascade_abi_i64();
+    let site_profile_decl = if options.sscc_site_profile.is_some() {
+        "    fn talqor_sscc_site_profile_dump(default_path_ptr: i64, default_path_len: i64);\n"
+    } else {
+        ""
+    };
+    let site_profile_call = if let Some(ref prof_path) = options.sscc_site_profile {
+        let escaped = format!("{:?}", prof_path);
+        format!(
+            "        let __sp: &str = {escaped};\n\
+             \x20       talqor_sscc_site_profile_dump(__sp.as_ptr() as i64, __sp.len() as i64);\n"
+        )
+    } else {
+        String::new()
+    };
     if matches!(options.runtime_counters, talqor::RuntimeCountersOutput::Json) {
         format!(
             "extern \"C\" {{\n\
@@ -1246,6 +1274,7 @@ fn aot_wrapper_source(options: &talqor::CompilationOptions) -> String {
              \x20   fn talqor_runtime_counters_reset();\n\
              \x20   fn talqor_runtime_counters_enable(enabled: i64);\n\
              \x20   fn talqor_runtime_counters_print_json();\n\
+             {site_profile_decl}\
              \x20   fn __talqor_main();\n\
              }}\n\
              fn main() {{\n\
@@ -1259,6 +1288,7 @@ fn aot_wrapper_source(options: &talqor::CompilationOptions) -> String {
              \x20       talqor_runtime_counters_reset();\n\
              \x20       talqor_runtime_counters_enable(1);\n\
              \x20       __talqor_main();\n\
+             {site_profile_call}\
              \x20       talqor_runtime_counters_enable(0);\n\
              \x20       talqor_runtime_counters_print_json();\n\
              \x20   }}\n\
@@ -1273,6 +1303,7 @@ fn aot_wrapper_source(options: &talqor::CompilationOptions) -> String {
              \x20   fn talqor_rt_configure_sscc_schedule(major_budget_mode: i64, fixed_alloc_interval: i64, minor_backoff: i64);\n\
              \x20   fn talqor_rt_configure_gc_budget(budget_objects: i64, budget_bytes: i64, sscc_cascade_mode: i64);\n\
              \x20   fn talqor_rt_apply_env_overrides();\n\
+             {site_profile_decl}\
              \x20   fn __talqor_main();\n\
              }}\n\
              fn main() {{\n\
@@ -1284,6 +1315,7 @@ fn aot_wrapper_source(options: &talqor::CompilationOptions) -> String {
              \x20       talqor_rt_configure_gc_budget({gc_budget_objects}, {gc_budget_bytes}, {sscc_cascade});\n\
              \x20       talqor_rt_apply_env_overrides();\n\
              \x20       __talqor_main();\n\
+             {site_profile_call}\
              \x20   }}\n\
              }}\n"
         )
