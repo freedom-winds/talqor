@@ -257,6 +257,8 @@ pub enum SsccCascadeMode {
     #[default]
     DirtySeed,
     FullDrain,
+    WideDirtySeed,
+    NarrowCasc,
 }
 
 impl SsccCascadeMode {
@@ -264,6 +266,8 @@ impl SsccCascadeMode {
         match self {
             Self::DirtySeed => "dirty-seed",
             Self::FullDrain => "full-drain",
+            Self::WideDirtySeed => "wide-dirty-seed",
+            Self::NarrowCasc => "narrow-casc",
         }
     }
 
@@ -271,6 +275,8 @@ impl SsccCascadeMode {
         match value {
             "dirty-seed" | "dirty_seed" => Some(Self::DirtySeed),
             "full-drain" | "full_drain" => Some(Self::FullDrain),
+            "wide-dirty-seed" | "wide_dirty_seed" => Some(Self::WideDirtySeed),
+            "narrow-casc" | "narrow_casc" => Some(Self::NarrowCasc),
             _ => None,
         }
     }
@@ -279,6 +285,8 @@ impl SsccCascadeMode {
         match self {
             Self::DirtySeed => runtime::SSCC_CASCADE_DIRTY_SEED,
             Self::FullDrain => runtime::SSCC_CASCADE_FULL_DRAIN,
+            Self::WideDirtySeed => runtime::SSCC_CASCADE_WIDE_DIRTY_SEED,
+            Self::NarrowCasc => runtime::SSCC_CASCADE_NARROW_CASC,
         }
     }
 }

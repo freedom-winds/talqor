@@ -90,6 +90,8 @@ pub const GC_ADJ_CSR: i64 = 1;
 
 pub const SSCC_CASCADE_DIRTY_SEED: i64 = 0;
 pub const SSCC_CASCADE_FULL_DRAIN: i64 = 1;
+pub const SSCC_CASCADE_WIDE_DIRTY_SEED: i64 = 2;
+pub const SSCC_CASCADE_NARROW_CASC: i64 = 3;
 
 #[cfg(not(test))]
 static RT_CYCLE_COLLECTOR_MODE: AtomicI64 = AtomicI64::new(CYCLE_COLLECTOR_BR_FIXED);
@@ -467,7 +469,9 @@ pub fn runtime_get_gc_budget_config() -> (u64, u64, i64) {
 
 /// Phase 6C Direction 2 additive C ABI setter for unified memory-budget evaluation
 /// (`--gc-budget-objects`, `--gc-budget-bytes`) and CSR cascade ablation
-/// (`--sscc-cascade=dirty-seed|full-drain`). Defaults (`0, 0, 0`) preserve existing behavior.
+/// (`--sscc-cascade=dirty-seed|full-drain|wide-dirty-seed|narrow-casc`).
+/// `0` = narrow `P_r^{casc+}` (Thm 4B), `1` = full-drain (Thm 3A),
+/// `2` = wide `P_r` (Thm 3C), `3` = narrow `P_r^{casc}` (Thm 4B, unfiltered).
 #[no_mangle]
 pub extern "C" fn talqor_rt_configure_gc_budget(
     budget_objects: i64,
@@ -476,10 +480,11 @@ pub extern "C" fn talqor_rt_configure_gc_budget(
 ) {
     let objs = budget_objects.max(0) as u64;
     let bytes = budget_bytes.max(0) as u64;
-    let cascade = if sscc_cascade_mode == SSCC_CASCADE_FULL_DRAIN {
-        SSCC_CASCADE_FULL_DRAIN
-    } else {
-        SSCC_CASCADE_DIRTY_SEED
+    let cascade = match sscc_cascade_mode {
+        SSCC_CASCADE_FULL_DRAIN => SSCC_CASCADE_FULL_DRAIN,
+        SSCC_CASCADE_WIDE_DIRTY_SEED => SSCC_CASCADE_WIDE_DIRTY_SEED,
+        SSCC_CASCADE_NARROW_CASC => SSCC_CASCADE_NARROW_CASC,
+        _ => SSCC_CASCADE_DIRTY_SEED,
     };
     #[cfg(not(test))]
     {
@@ -693,9 +698,15 @@ pub fn sscc_ext_apply_env_overrides() {
         match val.trim().to_ascii_lowercase().as_str() {
             "dirty-seed" | "dirty_seed" | "0" => cascade_mode = SSCC_CASCADE_DIRTY_SEED,
             "full-drain" | "full_drain" | "1" => cascade_mode = SSCC_CASCADE_FULL_DRAIN,
+            "wide-dirty-seed" | "wide_dirty_seed" | "2" => {
+                cascade_mode = SSCC_CASCADE_WIDE_DIRTY_SEED
+            }
+            "narrow-casc" | "narrow_casc" | "3" => {
+                cascade_mode = SSCC_CASCADE_NARROW_CASC
+            }
             other => {
                 eprintln!(
-                    "warning: ignoring unknown TALQOR_SSCC_CASCADE='{}' (expected dirty-seed|full-drain)",
+                    "warning: ignoring unknown TALQOR_SSCC_CASCADE='{}' (expected dirty-seed|full-drain|wide-dirty-seed|narrow-casc)",
                     other
                 );
             }
@@ -6866,6 +6877,7 @@ thread_local! {
     static GC_EXIT_CLEANUP_PAUSE_SAMPLES_NS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
     // Step 3d dirty-seed tracking for component-scoped Major GC cascades (zero cost outside Step 3d).
     static TRACKING_CASCADE_RELEASES: Cell<bool> = const { Cell::new(false) };
+    static IN_STEP3D_NARROW_CASCADE: Cell<bool> = const { Cell::new(false) };
     static DIRTY_CASCADE_SEEDS: RefCell<SsccKeySet> = RefCell::new(SsccKeySet::default());
     // Opt-in Shadow Graph Oracle live registry (`TALQOR_SSCC_ORACLE_LOG`, Milestone 4.0c).
     static ORACLE_LIVE_NODES: RefCell<FastKeyMap<OracleNodeEntry>> =
@@ -8466,6 +8478,17 @@ unsafe fn for_each_strong_cycle_edge(tag: i64, ptr: usize, mut visit: impl FnMut
     }
 }
 
+/// Returns `true` iff node `(tag, ptr)` has at least one outgoing strong edge into `V_cyc`
+/// (`deg^+_{G_cyc}(u) >= 1`), implementing the `P_r^{casc+}` filter of SPEC.md Theorem 4B.
+#[inline]
+unsafe fn has_strong_cycle_out_edge(tag: i64, ptr: usize) -> bool {
+    let mut found = false;
+    for_each_strong_cycle_edge(tag, ptr, |_, _| {
+        found = true;
+    });
+    found
+}
+
 unsafe fn unlink_white_node_slots(
     tag: i64,
     ptr: usize,
@@ -9167,6 +9190,7 @@ fn run_sscc_collect_csr_rounds(
     impl Drop for CascadeTrackGuard {
         fn drop(&mut self) {
             let _ = TRACKING_CASCADE_RELEASES.try_with(|c| c.set(false));
+            let _ = IN_STEP3D_NARROW_CASCADE.try_with(|c| c.set(false));
             let _ = DIRTY_CASCADE_SEEDS.try_with(|s| s.borrow_mut().clear());
         }
     }
@@ -9176,7 +9200,8 @@ fn run_sscc_collect_csr_rounds(
     let mut round_idx: usize = 0;
     let mut pending_dirty_seeds: Vec<(i64, usize)> = Vec::new();
     let compress_fvs = runtime_sscc_compress_fvs();
-    let cascade_full_drain = runtime_sscc_cascade_full_drain();
+    let cascade_mode = runtime_sscc_cascade_mode();
+    let cascade_full_drain = cascade_mode == SSCC_CASCADE_FULL_DRAIN;
 
     loop {
         let effective_compress = SSCC_STATE
@@ -9464,23 +9489,40 @@ fn run_sscc_collect_csr_rounds(
         outcome.reclaimed_nodes += white_nodes.len() as i64;
         outcome.reclaimed_bytes = outcome.reclaimed_bytes.saturating_add(freed_bytes);
 
-        // Step 3d: Release outgoing references to black / acyclic external allocations, tracking
-        // surviving cycle-capable decrements for O(k) component-scoped Major GC cascades
-        // (disabled under `--sscc-cascade=full-drain` ablation).
+        // Step 3d: Release outgoing references to black / acyclic external allocations.
+        // - `SSCC_CASCADE_WIDE_DIRTY_SEED` (2, Thm 3C `P_r`): track both direct `Q_ext`
+        //   surviving decrements and `Δ_casc` children.
+        // - `SSCC_CASCADE_DIRTY_SEED` (0, Thm 4B `P_r^{casc+}`) and
+        //   `SSCC_CASCADE_NARROW_CASC` (3, Thm 4B `P_r^{casc}`): track ONLY surviving
+        //   decrements emitted from freed `Δ_casc` parents inside `drain_released_worklist`.
+        // - `SSCC_CASCADE_FULL_DRAIN` (1, Thm 3A): no dirty-seed tracking; drain all `W`.
         if is_major && !cascade_full_drain && !external_releases.is_empty() {
             let _track_guard = CascadeTrackGuard;
             DIRTY_CASCADE_SEEDS.with(|s| s.borrow_mut().clear());
-            TRACKING_CASCADE_RELEASES.with(|c| c.set(true));
+            let wide_dirty = cascade_mode == SSCC_CASCADE_WIDE_DIRTY_SEED;
+            if wide_dirty {
+                IN_STEP3D_NARROW_CASCADE.with(|c| c.set(false));
+                TRACKING_CASCADE_RELEASES.with(|c| c.set(true));
+            } else {
+                TRACKING_CASCADE_RELEASES.with(|c| c.set(false));
+                IN_STEP3D_NARROW_CASCADE.with(|c| c.set(true));
+            }
             for &(ext_tag, ext_ptr) in &external_releases {
                 talqor_arc_release(ext_tag, ext_ptr);
             }
             TRACKING_CASCADE_RELEASES.with(|c| c.set(false));
+            IN_STEP3D_NARROW_CASCADE.with(|c| c.set(false));
             DIRTY_CASCADE_SEEDS.with(|s| {
                 let mut set = s.borrow_mut();
                 if !set.is_empty() {
                     pending_dirty_seeds = set.drain().collect();
                 }
             });
+            if cascade_mode == SSCC_CASCADE_DIRTY_SEED && !pending_dirty_seeds.is_empty() {
+                pending_dirty_seeds.retain(|&(tag, ptr)| unsafe {
+                    current_strong_ref_count(tag, ptr) > 0 && has_strong_cycle_out_edge(tag, ptr)
+                });
+            }
         } else {
             for &(ext_tag, ext_ptr) in &external_releases {
                 talqor_arc_release(ext_tag, ext_ptr);
@@ -11086,6 +11128,28 @@ unsafe fn release_edge_or_enqueue(
 #[cold]
 #[inline(never)]
 unsafe fn drain_released_worklist(initial_tag: i64, initial_ptr: i64) {
+    struct NarrowCascadeGuard {
+        prev: bool,
+        active: bool,
+    }
+    impl Drop for NarrowCascadeGuard {
+        #[inline(always)]
+        fn drop(&mut self) {
+            if self.active {
+                let prev = self.prev;
+                let _ = TRACKING_CASCADE_RELEASES.try_with(|c| c.set(prev));
+            }
+        }
+    }
+    let narrow_active = IN_STEP3D_NARROW_CASCADE.try_with(Cell::get).unwrap_or(false);
+    let prev_tracking = TRACKING_CASCADE_RELEASES.try_with(Cell::get).unwrap_or(false);
+    if narrow_active {
+        let _ = TRACKING_CASCADE_RELEASES.try_with(|c| c.set(true));
+    }
+    let _narrow_guard = NarrowCascadeGuard {
+        prev: prev_tracking,
+        active: narrow_active,
+    };
     let is_sscc = runtime_cycle_collector_mode() == CYCLE_COLLECTOR_SSCC;
     run_under_release_depth_guard(|| {
         let mut worklist: Vec<(i64, i64)> = Vec::new();
@@ -19349,8 +19413,13 @@ if last != 249999 {
             );
         }
 
-        // 2. CSR full-drain vs dirty-seed cascade produces exact same reclamation on 3-stage cascade.
-        for &cascade in &[SSCC_CASCADE_DIRTY_SEED, SSCC_CASCADE_FULL_DRAIN] {
+        // 2. CSR full-drain vs narrow/wide dirty-seed cascade produces exact same reclamation on 3-stage cascade.
+        for &cascade in &[
+            SSCC_CASCADE_DIRTY_SEED,
+            SSCC_CASCADE_FULL_DRAIN,
+            SSCC_CASCADE_WIDE_DIRTY_SEED,
+            SSCC_CASCADE_NARROW_CASC,
+        ] {
             talqor_rt_configure(CYCLE_COLLECTOR_SSCC, ALLOCATOR_SLAB, COMPACT_LIST_ON);
             talqor_rt_configure_sscc(0, 0);
             talqor_rt_configure_sscc_ext(0, GC_ADJ_CSR);
@@ -19384,6 +19453,145 @@ if last != 249999 {
         }
 
         // Reset defaults cleanly for subsequent tests.
+        talqor_rt_configure_gc_budget(0, 0, SSCC_CASCADE_DIRTY_SEED);
+        talqor_rt_configure(CYCLE_COLLECTOR_BR_FIXED, ALLOCATOR_SLAB, COMPACT_LIST_ON);
+    }
+
+    #[test]
+    fn test_sscc_cascade_wide_vs_narrow_modes_and_out_degree_filter() {
+        let _lock = runtime_counter_test_lock();
+        let _cfg = TestRuntimeConfigGuard::set(
+            CYCLE_COLLECTOR_SSCC,
+            ALLOCATOR_SLAB,
+            COMPACT_LIST_ON,
+        );
+        // Two-slot cycle-capable node (`META_MAY_CYCLE = 1`) and 1-slot non-MayCycle bridge.
+        let cyc_meta: [i64; 6] = [9701, 2, META_MAY_CYCLE, 0, TAG_OBJECT, TAG_OBJECT];
+        let cyc_meta_ptr = cyc_meta.as_ptr() as i64;
+        let bridge_meta: [i64; 5] = [9702, 1, 0, 0, TAG_OBJECT];
+        let bridge_meta_ptr = bridge_meta.as_ptr() as i64;
+
+        // 1. Direct Q_ext white-to-surviving-V_cyc separation (SPEC.md Theorem 4B
+        //    `narrow_eliminates_live_target_rescan`):
+        //    dead_cyc (self-loop, f2 -> live_cyc, no root) + live_cyc (self-loop, rooted).
+        let mut nodes_visited_by_mode = [0u64; 4];
+        for &mode in &[
+            SSCC_CASCADE_DIRTY_SEED,
+            SSCC_CASCADE_FULL_DRAIN,
+            SSCC_CASCADE_WIDE_DIRTY_SEED,
+            SSCC_CASCADE_NARROW_CASC,
+        ] {
+            talqor_rt_configure(CYCLE_COLLECTOR_SSCC, ALLOCATOR_SLAB, COMPACT_LIST_ON);
+            talqor_rt_configure_sscc(0, 0);
+            talqor_rt_configure_sscc_ext(0, GC_ADJ_CSR);
+            talqor_rt_configure_sscc_schedule(SSCC_MAJOR_BUDGET_COUPLED, 0, 0);
+            talqor_rt_configure_gc_budget(0, 0, mode);
+            runtime_counters_reset();
+            runtime_counters_set_enabled(true);
+
+            let live_cyc = talqor_obj_alloc_meta(cyc_meta_ptr);
+            talqor_intrinsic_obj_store_ptr(live_cyc, 24, TAG_OBJECT, live_cyc, 1, 1);
+            talqor_sscc_record_witness(TAG_OBJECT, live_cyc);
+
+            let dead_cyc = talqor_obj_alloc_meta(cyc_meta_ptr);
+            talqor_intrinsic_obj_store_ptr(dead_cyc, 24, TAG_OBJECT, dead_cyc, 1, 1);
+            talqor_intrinsic_obj_store_ptr(dead_cyc, 32, TAG_OBJECT, live_cyc, 1, 1);
+            talqor_sscc_record_witness(TAG_OBJECT, dead_cyc);
+
+            talqor_arc_release(TAG_OBJECT, dead_cyc);
+            assert_eq!(talqor_gc_collect(), 1, "mode={mode} reclaims dead_cyc only");
+            let snap = runtime_counters_snapshot();
+            nodes_visited_by_mode[mode as usize] = snap.total_nodes_visited;
+            assert_eq!(snap.purple_enqueued, 0, "mode={mode} purple_enqueued must be 0");
+
+            talqor_arc_release(TAG_OBJECT, live_cyc);
+            assert_eq!(talqor_gc_collect_exit_cleanup(), 1, "mode={mode} reclaims live_cyc");
+            runtime_counters_set_enabled(false);
+        }
+        // Narrow P_r^{casc+} (0) and P_r^{casc} (3) skip Round 1 rescan of `live_cyc`;
+        // Wide P_r (2) and Full-Drain (1) rescan `live_cyc` in Round 1.
+        assert!(
+            nodes_visited_by_mode[SSCC_CASCADE_DIRTY_SEED as usize]
+                < nodes_visited_by_mode[SSCC_CASCADE_WIDE_DIRTY_SEED as usize],
+            "narrow P_casc+ must visit strictly fewer nodes than wide P_r: {nodes_visited_by_mode:?}"
+        );
+        assert_eq!(
+            nodes_visited_by_mode[SSCC_CASCADE_DIRTY_SEED as usize],
+            nodes_visited_by_mode[SSCC_CASCADE_NARROW_CASC as usize]
+        );
+        assert_eq!(
+            nodes_visited_by_mode[SSCC_CASCADE_WIDE_DIRTY_SEED as usize],
+            nodes_visited_by_mode[SSCC_CASCADE_FULL_DRAIN as usize]
+        );
+
+        // 2. P_r^{casc+} vs P_r^{casc} out-degree filter separation:
+        //    dead_cyc -> bridge (non-MayCycle, rc=1) -> leaf_maycycle (rooted, 0 cycle out-edges).
+        let mut leaf_visited = [0u64; 4];
+        for &mode in &[SSCC_CASCADE_DIRTY_SEED, SSCC_CASCADE_NARROW_CASC] {
+            talqor_rt_configure(CYCLE_COLLECTOR_SSCC, ALLOCATOR_SLAB, COMPACT_LIST_ON);
+            talqor_rt_configure_sscc(0, 0);
+            talqor_rt_configure_sscc_ext(0, GC_ADJ_CSR);
+            talqor_rt_configure_sscc_schedule(SSCC_MAJOR_BUDGET_COUPLED, 0, 0);
+            talqor_rt_configure_gc_budget(0, 0, mode);
+            runtime_counters_reset();
+            runtime_counters_set_enabled(true);
+
+            let leaf = talqor_obj_alloc_meta(cyc_meta_ptr);
+            let br = talqor_obj_alloc_meta(bridge_meta_ptr);
+            talqor_intrinsic_obj_store_ptr(br, 24, TAG_OBJECT, leaf, 1, 1);
+
+            let dead_cyc = talqor_obj_alloc_meta(cyc_meta_ptr);
+            talqor_intrinsic_obj_store_ptr(dead_cyc, 24, TAG_OBJECT, dead_cyc, 1, 1);
+            talqor_intrinsic_obj_store_ptr(dead_cyc, 32, TAG_OBJECT, br, 1, 1);
+            talqor_sscc_record_witness(TAG_OBJECT, dead_cyc);
+
+            talqor_arc_release(TAG_OBJECT, br);
+            talqor_arc_release(TAG_OBJECT, dead_cyc);
+            assert_eq!(talqor_gc_collect(), 1, "mode={mode} reclaims dead_cyc only");
+            leaf_visited[mode as usize] = runtime_counters_snapshot().total_nodes_visited;
+
+            talqor_arc_release(TAG_OBJECT, leaf);
+            assert_eq!(talqor_gc_collect_exit_cleanup(), 0);
+            runtime_counters_set_enabled(false);
+        }
+        assert!(
+            leaf_visited[SSCC_CASCADE_DIRTY_SEED as usize]
+                < leaf_visited[SSCC_CASCADE_NARROW_CASC as usize],
+            "P_casc+ must skip zero-out-degree leaf_maycycle unlike P_casc: {leaf_visited:?}"
+        );
+
+        // 3. Completeness across all 4 modes on multi-stage bridged cascade K1 -> br -> K2.
+        for &mode in &[
+            SSCC_CASCADE_DIRTY_SEED,
+            SSCC_CASCADE_FULL_DRAIN,
+            SSCC_CASCADE_WIDE_DIRTY_SEED,
+            SSCC_CASCADE_NARROW_CASC,
+        ] {
+            talqor_rt_configure(CYCLE_COLLECTOR_SSCC, ALLOCATOR_SLAB, COMPACT_LIST_ON);
+            talqor_rt_configure_sscc(0, 0);
+            talqor_rt_configure_sscc_ext(0, GC_ADJ_CSR);
+            talqor_rt_configure_sscc_schedule(SSCC_MAJOR_BUDGET_COUPLED, 0, 0);
+            talqor_rt_configure_gc_budget(0, 0, mode);
+            runtime_counters_reset();
+
+            let k2 = talqor_obj_alloc_meta(cyc_meta_ptr);
+            talqor_intrinsic_obj_store_ptr(k2, 24, TAG_OBJECT, k2, 1, 1);
+            talqor_sscc_record_witness(TAG_OBJECT, k2);
+
+            let br = talqor_obj_alloc_meta(bridge_meta_ptr);
+            talqor_intrinsic_obj_store_ptr(br, 24, TAG_OBJECT, k2, 1, 1);
+
+            let k1 = talqor_obj_alloc_meta(cyc_meta_ptr);
+            talqor_intrinsic_obj_store_ptr(k1, 24, TAG_OBJECT, k1, 1, 1);
+            talqor_intrinsic_obj_store_ptr(k1, 32, TAG_OBJECT, br, 1, 1);
+            talqor_sscc_record_witness(TAG_OBJECT, k1);
+
+            talqor_arc_release(TAG_OBJECT, k2);
+            talqor_arc_release(TAG_OBJECT, br);
+            talqor_arc_release(TAG_OBJECT, k1);
+            assert_eq!(talqor_gc_collect(), 2, "mode={mode} must reclaim K1 and K2 in one GC");
+        }
+
         talqor_rt_configure_gc_budget(0, 0, SSCC_CASCADE_DIRTY_SEED);
         talqor_rt_configure(CYCLE_COLLECTOR_BR_FIXED, ALLOCATOR_SLAB, COMPACT_LIST_ON);
     }

@@ -173,8 +173,8 @@ Options for build:
   --sscc-minor-backoff      Opt-in SSCC scheduling ablation: enable Minor empty-collection backoff (default: off)
   --gc-budget-objects=<N>   Unified fixed memory-budget trigger: cycle-capable objects allocated (default: 0 = off)
   --gc-budget-bytes=<N>     Unified fixed memory-budget trigger: cycle-capable bytes allocated (default: 0 = off)
-  --sscc-cascade=<dirty-seed|full-drain>
-                            SSCC Major GC cascade mode: O(k) dirty-seed (default) or naive full-drain ablation
+  --sscc-cascade=<dirty-seed|full-drain|wide-dirty-seed|narrow-casc>
+                            SSCC Major GC cascade mode: narrow P_casc+ dirty-seed (default), full-drain, wide P_r, or narrow P_casc
   --sscc-diag-cycles        Opt-in SSCC mode: emit witness-site diagnostics when cycles are collected
   --no-scalar-ssa           Deprecated no-op (legacy scalar SSA pass removed; use --no-mid-opt)
   --no-inlining             Disable O2 helper inlining
@@ -658,7 +658,7 @@ fn apply_compile_flag(arg: &str, options: &mut talqor::CompilationOptions) -> bo
             Some(mode) => mode,
             None => {
                 eprintln!(
-                    "error: unknown --sscc-cascade '{}' (expected dirty-seed|full-drain)",
+                    "error: unknown --sscc-cascade '{}' (expected dirty-seed|full-drain|wide-dirty-seed|narrow-casc)",
                     value
                 );
                 process::exit(1);
@@ -1762,5 +1762,19 @@ mod runtime_lto_tests {
         let budget_wrapper = aot_wrapper_source(&layer2_off);
         assert!(budget_wrapper.contains("talqor_rt_configure_sscc_schedule(3, 4096, 1);"));
         assert!(budget_wrapper.contains("talqor_rt_configure_gc_budget(50000, 2097152, 1);"));
+
+        assert!(apply_compile_flag("--sscc-cascade=wide-dirty-seed", &mut layer2_off));
+        assert_eq!(
+            layer2_off.runtime.sscc_cascade,
+            talqor::SsccCascadeMode::WideDirtySeed
+        );
+        assert!(aot_wrapper_source(&layer2_off).contains("talqor_rt_configure_gc_budget(50000, 2097152, 2);"));
+
+        assert!(apply_compile_flag("--sscc-cascade=narrow-casc", &mut layer2_off));
+        assert_eq!(
+            layer2_off.runtime.sscc_cascade,
+            talqor::SsccCascadeMode::NarrowCasc
+        );
+        assert!(aot_wrapper_source(&layer2_off).contains("talqor_rt_configure_gc_budget(50000, 2097152, 3);"));
     }
 }
