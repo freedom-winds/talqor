@@ -1,0 +1,826 @@
+// Unseen External Benchmark (Phase 7D Stratum 3-A): Equality-Saturation E-Graph Congruence Closure
+//
+// External provenance:
+//   - Greg Nelson and Derek C. Oppen, "Fast Decision Procedures Based on
+//     Congruence Closure," Journal of the ACM, 27(2):356-364, April 1980.
+//     DOI: 10.1145/322186.322198.
+//   - Max Willsey, Chandrakana Nandi, Yisu Remy Wang, Oliver Flatt,
+//     Zachary Tatlock, and Pavel Panchekha, "egg: Fast and Extensible Equality
+//     Saturation," Proc. ACM Program. Lang. (POPL '21), 5:23:1-23:29, Jan 2021.
+//     DOI: 10.1145/3434304.
+//
+// Object-graph structure (Stratum 3: cyclic/mixed graph + heavy transient decref):
+//   - `EClass` owns `nodes: list[ENode]` and cyclic back-pointers
+//     `parents: list[ENode]`, while each `ENode` holds strong `owner: EClass?`
+//     and strong `args: list[EClass]` links, forming authentic 2-cycles and
+//     multi-node e-class cycles after algebraic merges (e.g., `x + 0 == x`).
+//   - `rebuild()` performs congruence closure merges and hashcons deduplication;
+//     superseded duplicate `ENode`s and retired merged `EClass`es remain linked
+//     in unreachable self-cycles reclaimed mid-run by the cycle collector.
+//   - Heavy equality-saturation probing, canonicalization, and parent walking
+//     allocate and drop short-lived `LookupHandle` wrappers holding owning
+//     references to cycle-capable `EClass`/`ENode` objects, producing high
+//     transient non-zero `decref` churn.
+//
+// Exact 64-bit integer arithmetic:
+//   - Park-Miller Lehmer PRNG (Schrage's method) for deterministic parity.
+//
+// CLI arguments:
+//   arg 1: samples            (default 3)
+//   arg 2: warmup             (default 1)
+//   arg 3: init_terms         (default 256)
+//   arg 4: epochs             (default 8)
+//   arg 5: rewrites_per_epoch (default 200)
+//   arg 6: probes_per_epoch   (default 2000)
+//   arg 7: seed               (default 20210101)
+
+from sys import arg_count, arg_at
+from time import now_ns
+
+const MASK30 = 1073741823
+const HASH_BUCKETS = 257
+const OP_CONST = 0
+const OP_VAR = 1
+const OP_NEG = 2
+const OP_ADD = 3
+const OP_SUB = 4
+const OP_MUL = 5
+
+const PM_IA = 16807
+const PM_IM = 2147483647
+const PM_IQ = 127773
+const PM_IR = 2836
+
+fn bit_xor(a: int, b: int) -> int {
+    return (a | b) - (a & b)
+}
+
+fn mix_hash(acc: int, val: int) -> int {
+    let v = val & MASK30
+    let h = (bit_xor(acc, v) * 265443576) & MASK30
+    h = (bit_xor(h, h >> 11) + v + 1315423911) & MASK30
+    return h
+}
+
+fn clamp_int(v: int, lo: int, hi: int) -> int {
+    if v < lo {
+        return lo
+    }
+    if v > hi {
+        return hi
+    }
+    return v
+}
+
+fn min_int(a: int, b: int) -> int {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+class LehmerRng {
+    seed: int
+
+    fn _init(seed: int) {
+        let s = seed % PM_IM
+        if s <= 0 {
+            s = 123456789
+        }
+        self.seed = s
+    }
+
+    fn next_int() -> int {
+        let k = self.seed / PM_IQ
+        let s = PM_IA * (self.seed - k * PM_IQ) - PM_IR * k
+        if s < 0 {
+            s = s + PM_IM
+        }
+        self.seed = s
+        return s
+    }
+
+    fn next_mod(m: int) -> int {
+        if m <= 1 {
+            return 0
+        }
+        return self.next_int() % m
+    }
+}
+
+class ENode {
+    id: int
+    op: int
+    imm: int
+    args: list[EClass]
+    owner: EClass? = none
+    key_hash: int
+
+    fn _init(id: int, op: int, imm: int, args: list[EClass], key_hash: int) {
+        self.id = id
+        self.op = op
+        self.imm = imm
+        self.args = args
+        self.owner = none
+        self.key_hash = key_hash
+    }
+}
+
+class EClass {
+    id: int
+    parent_uf: EClass? = none
+    alive: bool
+    nodes: list[ENode]
+    parents: list[ENode]
+    best_cost: int
+
+    fn _init(id: int) {
+        self.id = id
+        self.parent_uf = none
+        self.alive = true
+        self.nodes = []
+        self.parents = []
+        self.best_cost = 1000000
+    }
+}
+
+class LookupHandle {
+    cls: EClass
+    node: ENode
+    key: int
+    depth: int
+
+    fn _init(cls: EClass, node: ENode, key: int, depth: int) {
+        self.cls = cls
+        self.node = node
+        self.key = key
+        self.depth = depth
+    }
+}
+
+class EGraphStats {
+    next_cid: int
+    next_nid: int
+    nodes_created: int
+    nodes_deduped: int
+    merges: int
+    rebuilds: int
+    rewrites_applied: int
+    probes_done: int
+    probe_hits: int
+    probe_acc: int
+
+    fn _init() {
+        self.next_cid = 1
+        self.next_nid = 1
+        self.nodes_created = 0
+        self.nodes_deduped = 0
+        self.merges = 0
+        self.rebuilds = 0
+        self.rewrites_applied = 0
+        self.probes_done = 0
+        self.probe_hits = 0
+        self.probe_acc = 0
+    }
+}
+
+fn req_cls(c: EClass?) -> EClass {
+    if c != none {
+        return c
+    }
+    giveup "Unexpected null EClass pointer in egraph_congruence"
+}
+
+fn egraph_find(c: EClass) -> EClass {
+    let cur = c
+    while cur.parent_uf != none {
+        cur = req_cls(cur.parent_uf)
+    }
+    let root = cur
+    let p = c
+    while p != root {
+        let nxt = req_cls(p.parent_uf)
+        p.parent_uf = root
+        p = nxt
+    }
+    return root
+}
+
+fn compute_key(op: int, imm: int, a0: int, a1: int) -> int {
+    let h = mix_hash(17, op)
+    h = mix_hash(h, imm)
+    h = mix_hash(h, a0)
+    h = mix_hash(h, a1)
+    return h
+}
+
+fn enode_matches_key(n: ENode, op: int, imm: int, c_args: list[EClass]) -> bool {
+    if n.op != op || n.imm != imm || len(n.args) != len(c_args) {
+        return false
+    }
+    for i in 0..len(c_args) {
+        if egraph_find(n.args[i]) != c_args[i] {
+            return false
+        }
+    }
+    return true
+}
+
+fn enode_key_from_node(n: ENode) -> int {
+    let a0 = 0
+    let a1 = 0
+    if len(n.args) > 0 {
+        a0 = egraph_find(n.args[0]).id
+    }
+    if len(n.args) > 1 {
+        a1 = egraph_find(n.args[1]).id
+    }
+    return compute_key(n.op, n.imm, a0, a1)
+}
+
+fn make_empty_buckets() -> list[list[ENode]] {
+    let buckets: list[list[ENode]] = []
+    for _i in 0..HASH_BUCKETS {
+        append(buckets, [])
+    }
+    return buckets
+}
+
+class EGraph {
+    classes: list[EClass]
+    buckets: list[list[ENode]]
+    worklist: list[EClass]
+    stats: EGraphStats
+
+    fn _init(stats: EGraphStats) {
+        self.classes = []
+        self.buckets = make_empty_buckets()
+        self.worklist = []
+        self.stats = stats
+    }
+
+    fn probe_bucket(op: int, imm: int, c_args: list[EClass], key: int) -> LookupHandle? {
+        let bi = key % HASH_BUCKETS
+        let bucket = self.buckets[bi]
+        for i in 0..len(bucket) {
+            let n = bucket[i]
+            if n.key_hash == key && enode_matches_key(n, op, imm, c_args) {
+                let owner = egraph_find(req_cls(n.owner))
+                return LookupHandle(owner, n, key, i + 1)
+            }
+        }
+        return none
+    }
+
+    fn add_node(op: int, imm: int, raw_args: list[EClass]) -> EClass {
+        let c_args: list[EClass] = []
+        let a0 = 0
+        let a1 = 0
+        for i in 0..len(raw_args) {
+            let rc = egraph_find(raw_args[i])
+            append(c_args, rc)
+            if i == 0 {
+                a0 = rc.id
+            } elif i == 1 {
+                a1 = rc.id
+            }
+        }
+        let key = compute_key(op, imm, a0, a1)
+        let hit = self.probe_bucket(op, imm, c_args, key)
+        if hit != none {
+            return hit.cls
+        }
+
+        let cid = self.stats.next_cid
+        self.stats.next_cid += 1
+        let nid = self.stats.next_nid
+        self.stats.next_nid += 1
+
+        let cls = EClass(cid)
+        let node = ENode(nid, op, imm, c_args, key)
+        node.owner = cls
+        append(cls.nodes, node)
+        for i in 0..len(c_args) {
+            append(c_args[i].parents, node)
+        }
+        let bi = key % HASH_BUCKETS
+        append(self.buckets[bi], node)
+        append(self.classes, cls)
+        self.stats.nodes_created += 1
+        return cls
+    }
+
+    fn merge(a: EClass, b: EClass) -> EClass {
+        let ra = egraph_find(a)
+        let rb = egraph_find(b)
+        if ra == rb {
+            return ra
+        }
+        // Keep smaller id as canonical representative for determinism.
+        let keep = ra
+        let drop = rb
+        if rb.id < ra.id {
+            keep = rb
+            drop = ra
+        }
+        drop.parent_uf = keep
+        drop.alive = false
+        for i in 0..len(drop.nodes) {
+            append(keep.nodes, drop.nodes[i])
+        }
+        for i in 0..len(drop.parents) {
+            append(keep.parents, drop.parents[i])
+        }
+        append(self.worklist, keep)
+        self.stats.merges += 1
+        return keep
+    }
+
+    fn rebuild() {
+        self.stats.rebuilds += 1
+        // Propagate congruence closure along parent lists while worklist is non-empty.
+        let guard = 0
+        while len(self.worklist) > 0 && guard < 16 {
+            guard += 1
+            let pending = self.worklist
+            self.worklist = []
+            // Re-canonicalize hashcons table and detect congruent e-nodes.
+            let new_buckets = make_empty_buckets()
+            let pending_a: list[EClass] = []
+            let pending_b: list[EClass] = []
+
+            for i in 0..len(self.classes) {
+                let c = self.classes[i]
+                if not c.alive || egraph_find(c) != c {
+                    continue
+                }
+                let unique_nodes: list[ENode] = []
+                for j in 0..len(c.nodes) {
+                    let n = c.nodes[j]
+                    let canon_args: list[EClass] = []
+                    for k in 0..len(n.args) {
+                        append(canon_args, egraph_find(n.args[k]))
+                    }
+                    n.args = canon_args
+                    let key = enode_key_from_node(n)
+                    n.key_hash = key
+                    let bi = key % HASH_BUCKETS
+                    let bucket = new_buckets[bi]
+                    let matched: ENode? = none
+                    for b in 0..len(bucket) {
+                        let other = bucket[b]
+                        if other.key_hash == key && enode_matches_key(other, n.op, n.imm, canon_args) {
+                            matched = other
+                            break
+                        }
+                    }
+                    if matched != none {
+                        let prev_owner = egraph_find(req_cls(matched.owner))
+                        if prev_owner != c {
+                            append(pending_a, prev_owner)
+                            append(pending_b, c)
+                        }
+                        // Leave duplicate node unreferenced by `unique_nodes` while its
+                        // own `owner` cycle remains intact for automatic cycle collection.
+                        self.stats.nodes_deduped += 1
+                    } else {
+                        n.owner = c
+                        append(bucket, n)
+                        append(unique_nodes, n)
+                    }
+                }
+                c.nodes = unique_nodes
+            }
+            self.buckets = new_buckets
+
+            // Keep live canonical e-classes and compact parent back-pointer lists.
+            let live_classes: list[EClass] = []
+            for i in 0..len(self.classes) {
+                let c = self.classes[i]
+                if c.alive && egraph_find(c) == c {
+                    let next_parents: list[ENode] = []
+                    for j in 0..len(c.parents) {
+                        let pn = c.parents[j]
+                        if pn.owner != none && egraph_find(req_cls(pn.owner)).alive {
+                            append(next_parents, pn)
+                        }
+                    }
+                    c.parents = next_parents
+                    append(live_classes, c)
+                }
+            }
+            self.classes = live_classes
+
+            for i in 0..len(pending_a) {
+                let _m = self.merge(pending_a[i], pending_b[i])
+            }
+            if len(pending) == 0 {
+                break
+            }
+        }
+    }
+
+    fn compute_costs() -> int {
+        let n = len(self.classes)
+        for i in 0..n {
+            self.classes[i].best_cost = 1000000
+        }
+        for _pass in 0..8 {
+            let changed = false
+            for i in 0..n {
+                let c = self.classes[i]
+                for j in 0..len(c.nodes) {
+                    let node = c.nodes[j]
+                    let cost = 1
+                    if node.op == OP_MUL {
+                        cost = 3
+                    } elif node.op == OP_ADD || node.op == OP_SUB {
+                        cost = 2
+                    }
+                    for k in 0..len(node.args) {
+                        cost += egraph_find(node.args[k]).best_cost
+                    }
+                    if cost < c.best_cost {
+                        c.best_cost = cost
+                        changed = true
+                    }
+                }
+            }
+            if not changed {
+                break
+            }
+        }
+        let sum = 0
+        for i in 0..n {
+            let bc = self.classes[i].best_cost
+            if bc < 1000000 {
+                sum += bc
+            }
+        }
+        return sum
+    }
+}
+
+fn inspect_handle(h: LookupHandle) -> int {
+    let acc = h.key + h.depth + h.node.op + h.cls.id
+    if len(h.cls.parents) > 0 {
+        acc += h.cls.parents[0].id
+    }
+    return acc & MASK30
+}
+
+fn build_lookup_handle(c: EClass, n: ENode, depth: int) -> LookupHandle {
+    let k = enode_key_from_node(n)
+    return LookupHandle(c, n, k, depth)
+}
+
+fn build_initial_terms(eg: EGraph, init_terms: int, rng: LehmerRng) -> EClass {
+    let c_zero = eg.add_node(OP_CONST, 0, [])
+    let _c_one = eg.add_node(OP_CONST, 1, [])
+    let vars: list[EClass] = []
+    for v in 0..8 {
+        append(vars, eg.add_node(OP_VAR, v, []))
+    }
+    while len(eg.classes) < init_terms {
+        let pick = rng.next_mod(100)
+        let n_cls = len(eg.classes)
+        let a = eg.classes[rng.next_mod(n_cls)]
+        let b = eg.classes[rng.next_mod(n_cls)]
+        if pick < 30 {
+            let _x = eg.add_node(OP_ADD, 0, [a, b])
+        } elif pick < 55 {
+            let _x = eg.add_node(OP_MUL, 0, [a, b])
+        } elif pick < 75 {
+            let _x = eg.add_node(OP_SUB, 0, [a, b])
+        } elif pick < 90 {
+            let _x = eg.add_node(OP_NEG, 0, [a])
+        } else {
+            let k = rng.next_mod(4)
+            let _x = eg.add_node(OP_CONST, k, [])
+        }
+    }
+    return c_zero
+}
+
+fn apply_rewrites(eg: EGraph, c_zero: EClass, budget: int, rng: LehmerRng) {
+    let applied = 0
+    let tries = 0
+    let max_tries = budget * 3
+    let c_one = eg.add_node(OP_CONST, 1, [])
+    while applied < budget && tries < max_tries {
+        tries += 1
+        let n_cls = len(eg.classes)
+        if n_cls == 0 {
+            return
+        }
+        let c = eg.classes[rng.next_mod(n_cls)]
+        if not c.alive || len(c.nodes) == 0 {
+            continue
+        }
+        let node = c.nodes[rng.next_mod(len(c.nodes))]
+        if node.op == OP_ADD && len(node.args) == 2 {
+            let a = egraph_find(node.args[0])
+            let b = egraph_find(node.args[1])
+            if a == egraph_find(c_zero) {
+                let _m = eg.merge(c, b)
+                applied += 1
+            } elif b == egraph_find(c_zero) {
+                let _m = eg.merge(c, a)
+                applied += 1
+            } elif applied % 3 == 0 {
+                // Commutativity: a + b == b + a.
+                let rev = eg.add_node(OP_ADD, 0, [b, a])
+                if rev != c {
+                    let _m = eg.merge(c, rev)
+                    applied += 1
+                }
+            }
+        } elif node.op == OP_MUL && len(node.args) == 2 {
+            let a = egraph_find(node.args[0])
+            let b = egraph_find(node.args[1])
+            if a == egraph_find(c_one) {
+                let _m = eg.merge(c, b)
+                applied += 1
+            } elif b == egraph_find(c_one) {
+                let _m = eg.merge(c, a)
+                applied += 1
+            } elif a == egraph_find(c_zero) || b == egraph_find(c_zero) {
+                let _m = eg.merge(c, c_zero)
+                applied += 1
+            } else {
+                let rev = eg.add_node(OP_MUL, 0, [b, a])
+                if rev != c {
+                    let _m = eg.merge(c, rev)
+                    applied += 1
+                }
+            }
+        } elif node.op == OP_SUB && len(node.args) == 2 {
+            let a = egraph_find(node.args[0])
+            let b = egraph_find(node.args[1])
+            if a == b {
+                let _m = eg.merge(c, c_zero)
+                applied += 1
+            }
+        } elif node.op == OP_NEG && len(node.args) == 1 {
+            let inner = egraph_find(node.args[0])
+            for j in 0..len(inner.nodes) {
+                let in_n = inner.nodes[j]
+                if in_n.op == OP_NEG && len(in_n.args) == 1 {
+                    let _m = eg.merge(c, in_n.args[0])
+                    applied += 1
+                    break
+                }
+            }
+        } else {
+            // Identity introduction creates genuine self-referential e-class cycles after merge!
+            let id_term = eg.add_node(OP_ADD, 0, [c, c_zero])
+            let _m = eg.merge(c, id_term)
+            applied += 1
+        }
+    }
+    eg.stats.rewrites_applied += applied
+}
+
+fn run_lookup_probes(eg: EGraph, probes: int, rng: LehmerRng) -> int {
+    let n_cls = len(eg.classes)
+    if n_cls == 0 {
+        return 0
+    }
+    let acc = 19
+    for p in 0..probes {
+        let c = eg.classes[rng.next_mod(n_cls)]
+        if len(c.nodes) == 0 {
+            continue
+        }
+        let n = c.nodes[rng.next_mod(len(c.nodes))]
+        let h = build_lookup_handle(c, n, p & 31)
+        acc = mix_hash(acc, inspect_handle(h))
+        eg.stats.probes_done += 1
+
+        // Probe canonical lookup in hashcons bucket via transient LookupHandle.
+        let hit = eg.probe_bucket(n.op, n.imm, n.args, h.key)
+        if hit != none {
+            acc = mix_hash(acc, inspect_handle(hit))
+            eg.stats.probe_hits += 1
+        }
+        // Walk one cyclic parent back-pointer through a transient LookupHandle.
+        if len(c.parents) > 0 {
+            let pn = c.parents[rng.next_mod(len(c.parents))]
+            if pn.owner != none {
+                let po = egraph_find(req_cls(pn.owner))
+                let ph = build_lookup_handle(po, pn, (p + 1) & 31)
+                acc = mix_hash(acc, inspect_handle(ph))
+            }
+        }
+    }
+    eg.stats.probe_acc = (eg.stats.probe_acc + acc) & MASK30
+    return acc
+}
+
+fn verify_egraph(eg: EGraph, out_counts: list[int]) -> int {
+    let live_nodes = 0
+    let bucket_nodes = 0
+    let h = 131
+
+    for i in 0..len(eg.classes) {
+        let c = eg.classes[i]
+        if not c.alive || egraph_find(c) != c {
+            giveup "Non-canonical or dead EClass in live classes in egraph_congruence"
+        }
+        for j in 0..len(c.nodes) {
+            let n = c.nodes[j]
+            if n.owner == none || egraph_find(req_cls(n.owner)) != c {
+                giveup "ENode owner mismatch in egraph_congruence"
+            }
+            for k in 0..len(n.args) {
+                if not egraph_find(n.args[k]).alive {
+                    giveup "ENode references dead EClass arg in egraph_congruence"
+                }
+            }
+            live_nodes += 1
+            h = mix_hash(h, n.op * 64 + n.imm + len(n.args))
+        }
+        h = mix_hash(h, c.id)
+        h = mix_hash(h, len(c.nodes))
+    }
+    for bi in 0..len(eg.buckets) {
+        bucket_nodes += len(eg.buckets[bi])
+    }
+    if bucket_nodes != live_nodes {
+        giveup "Hashcons bucket count != live ENode count in egraph_congruence"
+    }
+    out_counts[0] = len(eg.classes)
+    out_counts[1] = live_nodes
+    return h
+}
+
+fn run_once_body(
+    init_terms: int,
+    epochs: int,
+    rewrites_per_epoch: int,
+    probes_per_epoch: int,
+    seed: int,
+    out_times: list[int],
+    out_stats: list[int],
+) -> int {
+    let t0 = now_ns()
+    let rng = LehmerRng(seed)
+    let stats = EGraphStats()
+    let eg = EGraph(stats)
+    let c_zero = build_initial_terms(eg, init_terms, rng)
+    eg.rebuild()
+    let t1 = now_ns()
+
+    let chk = 113
+    for ep in 0..epochs {
+        apply_rewrites(eg, c_zero, rewrites_per_epoch, rng)
+        eg.rebuild()
+        let p_hash = run_lookup_probes(eg, probes_per_epoch, rng)
+        let cost_sum = eg.compute_costs()
+        chk = mix_hash(chk, p_hash)
+        chk = mix_hash(chk, cost_sum + ep)
+        // Add a modest batch of fresh expressions each epoch so merges continue generating garbage.
+        let batch = min_int(16, init_terms / 4)
+        for _b in 0..batch {
+            let n_cls = len(eg.classes)
+            if n_cls > 0 {
+                let a = eg.classes[rng.next_mod(n_cls)]
+                let b = eg.classes[rng.next_mod(n_cls)]
+                let _x = eg.add_node(OP_SUB, 0, [a, b])
+            }
+        }
+    }
+    eg.rebuild()
+
+    let counts: list[int] = [0; 2]
+    let g_hash = verify_egraph(eg, counts)
+    chk = mix_hash(chk, g_hash)
+    chk = mix_hash(chk, counts[0])
+    chk = mix_hash(chk, counts[1])
+    chk = mix_hash(chk, stats.nodes_created)
+    chk = mix_hash(chk, stats.nodes_deduped)
+    chk = mix_hash(chk, stats.merges)
+    chk = mix_hash(chk, stats.rebuilds)
+    chk = mix_hash(chk, stats.rewrites_applied)
+    chk = mix_hash(chk, stats.probes_done)
+    chk = mix_hash(chk, stats.probe_hits)
+    chk = mix_hash(chk, stats.probe_acc)
+    let t2 = now_ns()
+
+    out_times[0] = t0
+    out_times[1] = t1
+    out_times[2] = t2
+    out_stats[0] = counts[0]
+    out_stats[1] = counts[1]
+    out_stats[2] = stats.nodes_created
+    out_stats[3] = stats.nodes_deduped
+    out_stats[4] = stats.merges
+    out_stats[5] = stats.rebuilds
+    out_stats[6] = stats.rewrites_applied
+    out_stats[7] = stats.probes_done
+    out_stats[8] = stats.probe_hits
+    out_stats[9] = stats.probe_acc
+    out_stats[10] = epochs
+
+    eg.classes = []
+    eg.buckets = []
+    eg.worklist = []
+    return chk
+}
+
+fn run_once(
+    init_terms: int,
+    epochs: int,
+    rewrites_per_epoch: int,
+    probes_per_epoch: int,
+    seed: int,
+    do_report: bool,
+) -> int {
+    let out_times: list[int] = [0; 3]
+    let out_stats: list[int] = [0; 11]
+    let chk = run_once_body(
+        init_terms,
+        epochs,
+        rewrites_per_epoch,
+        probes_per_epoch,
+        seed,
+        out_times,
+        out_stats,
+    )
+    let _reclaimed = gc_collect()
+    let t3 = now_ns()
+
+    if do_report {
+        let build_us = float(out_times[1] - out_times[0]) / 1000.0
+        let work_us = float(out_times[2] - out_times[1]) / 1000.0
+        let drop_us = float(t3 - out_times[2]) / 1000.0
+        let total_us = float(t3 - out_times[0]) / 1000.0
+        print("PHASE_US", build_us, work_us, drop_us, total_us)
+        print(
+            "STATS",
+            out_stats[0],
+            out_stats[1],
+            out_stats[2],
+            out_stats[3],
+            out_stats[4],
+            out_stats[5],
+            out_stats[6],
+            out_stats[7],
+            out_stats[8],
+            out_stats[9],
+            out_stats[10],
+        )
+    }
+    return chk
+}
+
+fn arg_or_default(idx: int, default_val: int) -> int {
+    if arg_count() > idx {
+        return int(arg_at(idx))
+    }
+    return default_val
+}
+
+fn run_main() {
+    let samples = clamp_int(arg_or_default(1, 3), 1, 50)
+    let warmup = clamp_int(arg_or_default(2, 1), 0, 10)
+    let init_terms = clamp_int(arg_or_default(3, 256), 8, 20000)
+    let epochs = clamp_int(arg_or_default(4, 8), 1, 100)
+    let rewrites_per_epoch = clamp_int(arg_or_default(5, 200), 4, 20000)
+    let probes_per_epoch = clamp_int(arg_or_default(6, 2000), 8, 500000)
+    let seed = arg_or_default(7, 20210101)
+
+    let ref_chk = -1
+    for _w in 0..warmup {
+        let c = run_once(init_terms, epochs, rewrites_per_epoch, probes_per_epoch, seed, false)
+        if ref_chk < 0 {
+            ref_chk = c
+        } elif c != ref_chk {
+            giveup "Non-deterministic checksum during warmup in egraph_congruence"
+        }
+    }
+
+    for _s in 0..samples {
+        let c = run_once(init_terms, epochs, rewrites_per_epoch, probes_per_epoch, seed, true)
+        if ref_chk < 0 {
+            ref_chk = c
+        } elif c != ref_chk {
+            giveup "Non-deterministic checksum during sample in egraph_congruence"
+        }
+    }
+
+    print("CHECKSUM", ref_chk)
+    print(
+        "RESULT",
+        samples,
+        init_terms,
+        epochs,
+        rewrites_per_epoch,
+        probes_per_epoch,
+        seed,
+        ref_chk,
+        "verified=true",
+    )
+}
+
+run_main()

@@ -1,0 +1,723 @@
+// Unseen External Benchmark (Phase 7D Stratum 3-B): Doubly-Linked Half-Edge Polygon Clipper
+//
+// External provenance:
+//   - Kevin Weiler, "Edge-Based Data Structures for Solid Modeling in
+//     Curved-Surface Environments," IEEE Computer Graphics and Applications,
+//     5(1):21-40, January 1985. DOI: 10.1109/MCG.1985.276271.
+//   - Ivan E. Sutherland and Gary W. Hodgman, "Reentrant Polygon Clipping,"
+//     Communications of the ACM, 17(1):32-42, January 1974.
+//     DOI: 10.1145/360767.360802.
+//
+// Object-graph structure (Stratum 3: cyclic DCEL face loops + heavy transient decref):
+//   - Distinct from Guibas-Stolfi `quad_edge_delaunay` (`rot` 4-cycles and
+//     Delaunay circumcircle flips), every polygon is a classic DCEL closed
+//     doubly-linked cyclic `HalfEdge` loop (`next` / `prev`), paired via strong
+//     `twin` 2-cycles to a companion exterior loop, with strong back-pointers
+//     from `HEVertex.edge` and `HEFace.outer`.
+//   - Iterative Sutherland-Hodgman half-plane boolean splits slice polygons
+//     through their integer centroid into two new DCEL loops and retire old
+//     faces without breaking their cyclic `HalfEdge` pointers (authentic
+//     unreachable cyclic garbage reclaimed mid-run).
+//   - Every epoch runs heavy transient `WalkHandle` perimeter walks, twin
+//     probes, and point-in-polygon cross-product tests allocating/dropping
+//     owning cursor wrappers over cycle-capable DCEL nodes.
+//
+// Exact 64-bit integer arithmetic:
+//   - Coordinates live strictly inside [0, 16384] x [0, 16384].
+//   - Normal components in [-16, 16]; max signed distance <= 524288;
+//     max intersection numerator <= 8.6e9 << 2^63 - 1.
+//   - Park-Miller Lehmer PRNG (Schrage's method) for deterministic parity.
+//
+// CLI arguments:
+//   arg 1: samples          (default 3)
+//   arg 2: warmup           (default 1)
+//   arg 3: init_polys       (default 128)
+//   arg 4: epochs           (default 12)
+//   arg 5: splits_per_epoch (default 48)
+//   arg 6: walks_per_epoch  (default 2000)
+//   arg 7: seed             (default 19740101)
+
+from sys import arg_count, arg_at
+from time import now_ns
+
+const MASK30 = 1073741823
+const COORD_MAX = 16384
+const MIN_AREA2 = 128
+
+const PM_IA = 16807
+const PM_IM = 2147483647
+const PM_IQ = 127773
+const PM_IR = 2836
+
+fn bit_xor(a: int, b: int) -> int {
+    return (a | b) - (a & b)
+}
+
+fn mix_hash(acc: int, val: int) -> int {
+    let v = val & MASK30
+    let h = (bit_xor(acc, v) * 265443576) & MASK30
+    h = (bit_xor(h, h >> 11) + v + 1315423911) & MASK30
+    return h
+}
+
+fn clamp_int(v: int, lo: int, hi: int) -> int {
+    if v < lo {
+        return lo
+    }
+    if v > hi {
+        return hi
+    }
+    return v
+}
+
+fn abs_int(v: int) -> int {
+    if v < 0 {
+        return -v
+    }
+    return v
+}
+
+class LehmerRng {
+    seed: int
+
+    fn _init(seed: int) {
+        let s = seed % PM_IM
+        if s <= 0 {
+            s = 123456789
+        }
+        self.seed = s
+    }
+
+    fn next_int() -> int {
+        let k = self.seed / PM_IQ
+        let s = PM_IA * (self.seed - k * PM_IQ) - PM_IR * k
+        if s < 0 {
+            s = s + PM_IM
+        }
+        self.seed = s
+        return s
+    }
+
+    fn next_mod(m: int) -> int {
+        if m <= 1 {
+            return 0
+        }
+        return self.next_int() % m
+    }
+}
+
+class HEVertex {
+    id: int
+    x: int
+    y: int
+    edge: HalfEdge? = none
+
+    fn _init(id: int, x: int, y: int) {
+        self.id = id
+        self.x = x
+        self.y = y
+        self.edge = none
+    }
+}
+
+class HEFace {
+    id: int
+    outer: HalfEdge? = none
+    area2: int
+    alive: bool
+    epoch_born: int
+
+    fn _init(id: int, area2: int, epoch_born: int) {
+        self.id = id
+        self.outer = none
+        self.area2 = area2
+        self.alive = true
+        self.epoch_born = epoch_born
+    }
+}
+
+class HalfEdge {
+    id: int
+    origin: HEVertex
+    face: HEFace
+    next: HalfEdge? = none
+    prev: HalfEdge? = none
+    twin: HalfEdge? = none
+
+    fn _init(id: int, origin: HEVertex, face: HEFace) {
+        self.id = id
+        self.origin = origin
+        self.face = face
+        self.next = none
+        self.prev = none
+        self.twin = none
+    }
+}
+
+class WalkHandle {
+    edge: HalfEdge
+    vert: HEVertex
+    face: HEFace
+    step: int
+
+    fn _init(edge: HalfEdge, vert: HEVertex, face: HEFace, step: int) {
+        self.edge = edge
+        self.vert = vert
+        self.face = face
+        self.step = step
+    }
+}
+
+class ClipStats {
+    next_vid: int
+    next_fid: int
+    next_eid: int
+    faces_created: int
+    faces_retired: int
+    splits_attempted: int
+    splits_succeeded: int
+    walks_done: int
+    edge_steps: int
+    pip_inside: int
+    walk_acc: int
+
+    fn _init() {
+        self.next_vid = 1
+        self.next_fid = 1
+        self.next_eid = 1
+        self.faces_created = 0
+        self.faces_retired = 0
+        self.splits_attempted = 0
+        self.splits_succeeded = 0
+        self.walks_done = 0
+        self.edge_steps = 0
+        self.pip_inside = 0
+        self.walk_acc = 0
+    }
+}
+
+fn req_he(e: HalfEdge?) -> HalfEdge {
+    if e != none {
+        return e
+    }
+    giveup "Unexpected null HalfEdge pointer in halfedge_poly_clip"
+}
+
+fn compute_area2(xs: list[int], ys: list[int]) -> int {
+    let n = len(xs)
+    if n < 3 {
+        return 0
+    }
+    let s = 0
+    for i in 0..n {
+        let j = (i + 1) % n
+        s += xs[i] * ys[j] - xs[j] * ys[i]
+    }
+    return s
+}
+
+fn build_dcel_polygon(
+    xs: list[int],
+    ys: list[int],
+    epoch: int,
+    stats: ClipStats,
+) -> HEFace? {
+    let n = len(xs)
+    if n < 3 {
+        return none
+    }
+    let area2 = compute_area2(xs, ys)
+    if area2 < MIN_AREA2 {
+        return none
+    }
+
+    let fid_in = stats.next_fid
+    stats.next_fid += 1
+    let fid_out = stats.next_fid
+    stats.next_fid += 1
+    let f_in = HEFace(fid_in, area2, epoch)
+    let f_out = HEFace(fid_out, -area2, epoch)
+
+    let verts: list[HEVertex] = []
+    let inner: list[HalfEdge] = []
+    let outer: list[HalfEdge] = []
+
+    for i in 0..n {
+        let vid = stats.next_vid
+        stats.next_vid += 1
+        append(verts, HEVertex(vid, xs[i], ys[i]))
+    }
+    for i in 0..n {
+        let next_i = (i + 1) % n
+        let e1_id = stats.next_eid
+        stats.next_eid += 1
+        let e2_id = stats.next_eid
+        stats.next_eid += 1
+        let e_in = HalfEdge(e1_id, verts[i], f_in)
+        let e_out = HalfEdge(e2_id, verts[next_i], f_out)
+        e_in.twin = e_out
+        e_out.twin = e_in
+        verts[i].edge = e_in
+        append(inner, e_in)
+        append(outer, e_out)
+    }
+    for i in 0..n {
+        let nxt = (i + 1) % n
+        let prv = (i + n - 1) % n
+        inner[i].next = inner[nxt]
+        inner[i].prev = inner[prv]
+        // Companion exterior cycle traverses opposite orientation.
+        outer[i].next = outer[prv]
+        outer[i].prev = outer[nxt]
+    }
+    f_in.outer = inner[0]
+    f_out.outer = outer[0]
+    stats.faces_created += 1
+    return f_in
+}
+
+fn append_unique_pt(out_x: list[int], out_y: list[int], x: int, y: int) {
+    let cx = clamp_int(x, 0, COORD_MAX)
+    let cy = clamp_int(y, 0, COORD_MAX)
+    let n = len(out_x)
+    if n > 0 && out_x[n - 1] == cx && out_y[n - 1] == cy {
+        return
+    }
+    append(out_x, cx)
+    append(out_y, cy)
+}
+
+fn clip_halfplane_clean(
+    xs: list[int],
+    ys: list[int],
+    nx: int,
+    ny: int,
+    c: int,
+) -> list[int] {
+    let raw_x: list[int] = []
+    let raw_y: list[int] = []
+    let n = len(xs)
+    for i in 0..n {
+        let j = (i + 1) % n
+        let x1 = xs[i]
+        let y1 = ys[i]
+        let x2 = xs[j]
+        let y2 = ys[j]
+        let d1 = nx * x1 + ny * y1 - c
+        let d2 = nx * x2 + ny * y2 - c
+        let in1 = d1 >= 0
+        let in2 = d2 >= 0
+
+        if in1 && in2 {
+            append_unique_pt(raw_x, raw_y, x2, y2)
+        } elif in1 && not in2 {
+            let denom = d1 - d2
+            let ix = x1 + ((x2 - x1) * d1) / denom
+            let iy = y1 + ((y2 - y1) * d1) / denom
+            append_unique_pt(raw_x, raw_y, ix, iy)
+        } elif not in1 && in2 {
+            let denom = d1 - d2
+            let ix = x1 + ((x2 - x1) * d1) / denom
+            let iy = y1 + ((y2 - y1) * d1) / denom
+            append_unique_pt(raw_x, raw_y, ix, iy)
+            append_unique_pt(raw_x, raw_y, x2, y2)
+        }
+    }
+    let m = len(raw_x)
+    if m > 1 && raw_x[0] == raw_x[m - 1] && raw_y[0] == raw_y[m - 1] {
+        m -= 1
+    }
+    // Pack interleaved [x0, y0, x1, y1, ...] into one list[int].
+    let packed: list[int] = []
+    for k in 0..m {
+        append(packed, raw_x[k])
+        append(packed, raw_y[k])
+    }
+    return packed
+}
+
+fn unpack_and_build(packed: list[int], epoch: int, stats: ClipStats) -> HEFace? {
+    let m = len(packed) / 2
+    if m < 3 {
+        return none
+    }
+    let xs: list[int] = []
+    let ys: list[int] = []
+    for i in 0..m {
+        append(xs, packed[i * 2])
+        append(ys, packed[i * 2 + 1])
+    }
+    return build_dcel_polygon(xs, ys, epoch, stats)
+}
+
+fn make_walk_handle(f: HEFace, e: HalfEdge, step: int) -> WalkHandle {
+    return WalkHandle(e, e.origin, f, step)
+}
+
+fn advance_walk_handle(h: WalkHandle) -> WalkHandle {
+    let ne = req_he(h.edge.next)
+    return WalkHandle(ne, ne.origin, h.face, h.step + 1)
+}
+
+fn extract_face_coords(f: HEFace, out_x: list[int], out_y: list[int]) {
+    let start = req_he(f.outer)
+    let h = make_walk_handle(f, start, 0)
+    let guard = 0
+    while guard < 128 {
+        append(out_x, h.vert.x)
+        append(out_y, h.vert.y)
+        h = advance_walk_handle(h)
+        guard += 1
+        if h.edge == start {
+            break
+        }
+    }
+}
+
+fn spawn_seed_polygon(rng: LehmerRng, epoch: int, stats: ClipStats) -> HEFace? {
+    let cx = 2048 + rng.next_mod(COORD_MAX - 4096)
+    let cy = 2048 + rng.next_mod(COORD_MAX - 4096)
+    let rx = 768 + rng.next_mod(1024)
+    let ry = 768 + rng.next_mod(1024)
+    let skew = rng.next_mod(256)
+    // CCW octagon-ish or hexagon-ish convex integer polygon.
+    let xs: list[int] = [
+        cx - rx,
+        cx - rx / 2,
+        cx + rx / 2,
+        cx + rx,
+        cx + rx / 2 - skew,
+        cx - rx / 2 + skew,
+    ]
+    let ys: list[int] = [
+        cy,
+        cy - ry,
+        cy - ry + skew,
+        cy,
+        cy + ry,
+        cy + ry - skew,
+    ]
+    return build_dcel_polygon(xs, ys, epoch, stats)
+}
+
+fn walk_probe_face(f: HEFace, px: int, py: int, stats: ClipStats) -> int {
+    let start = req_he(f.outer)
+    let h = make_walk_handle(f, start, 0)
+    let perim = 0
+    let inside = true
+    let acc = 23
+    let guard = 0
+
+    while guard < 128 {
+        let tw = req_he(h.edge.twin)
+        let h_twin = make_walk_handle(tw.face, tw, h.step)
+        let x1 = h.vert.x
+        let y1 = h.vert.y
+        let x2 = h_twin.vert.x
+        let y2 = h_twin.vert.y
+        perim += abs_int(x2 - x1) + abs_int(y2 - y1)
+        let cross = (x2 - x1) * (py - y1) - (y2 - y1) * (px - x1)
+        if cross < 0 {
+            inside = false
+        }
+        acc = mix_hash(acc, h.edge.id + h_twin.edge.id + abs_int(cross & 255))
+        h = advance_walk_handle(h)
+        stats.edge_steps += 1
+        guard += 1
+        if h.edge == start {
+            break
+        }
+    }
+    stats.walks_done += 1
+    if inside {
+        stats.pip_inside += 1
+    }
+    return mix_hash(acc, perim)
+}
+
+fn try_split_face(f: HEFace, rng: LehmerRng, epoch: int, stats: ClipStats, out_children: list[HEFace]) -> bool {
+    stats.splits_attempted += 1
+    let xs: list[int] = []
+    let ys: list[int] = []
+    extract_face_coords(f, xs, ys)
+    let n = len(xs)
+    if n < 3 {
+        return false
+    }
+    let sx = 0
+    let sy = 0
+    for i in 0..n {
+        sx += xs[i]
+        sy += ys[i]
+    }
+    let cx = sx / n
+    let cy = sy / n
+
+    let nx = rng.next_mod(17) - 8
+    let ny = rng.next_mod(17) - 8
+    if nx == 0 && ny == 0 {
+        nx = 1
+        ny = 1
+    }
+    let c = nx * cx + ny * cy
+    let p_pos = clip_halfplane_clean(xs, ys, nx, ny, c)
+    let p_neg = clip_halfplane_clean(xs, ys, -nx, -ny, -c)
+    let f1 = unpack_and_build(p_pos, epoch, stats)
+    let f2 = unpack_and_build(p_neg, epoch, stats)
+    if f1 == none || f2 == none {
+        return false
+    }
+    append(out_children, f1)
+    append(out_children, f2)
+    stats.splits_succeeded += 1
+    return true
+}
+
+fn verify_face_dcel(f: HEFace) -> int {
+    if not f.alive {
+        giveup "Dead HEFace in live_faces in halfedge_poly_clip"
+    }
+    let start = req_he(f.outer)
+    let cur = start
+    let steps = 0
+    let xs: list[int] = []
+    let ys: list[int] = []
+    let h = 139
+
+    while true {
+        steps += 1
+        if steps > 128 {
+            giveup "HalfEdge next cycle exceeded guard in halfedge_poly_clip"
+        }
+        let nxt = req_he(cur.next)
+        let prv = req_he(cur.prev)
+        let tw = req_he(cur.twin)
+        if nxt.prev != cur || prv.next != cur {
+            giveup "HalfEdge next/prev symmetry violated in halfedge_poly_clip"
+        }
+        if tw.twin != cur || tw.origin != nxt.origin {
+            giveup "HalfEdge twin symmetry violated in halfedge_poly_clip"
+        }
+        if cur.face != f || cur.origin.edge == none {
+            giveup "HalfEdge face/vertex back-pointer violated in halfedge_poly_clip"
+        }
+        append(xs, cur.origin.x)
+        append(ys, cur.origin.y)
+        h = mix_hash(h, cur.origin.x + cur.origin.y)
+        cur = nxt
+        if cur == start {
+            break
+        }
+    }
+    if steps < 3 {
+        giveup "Degenerate polygon (< 3 edges) in halfedge_poly_clip"
+    }
+    let area2 = compute_area2(xs, ys)
+    if area2 != f.area2 || area2 <= 0 {
+        giveup "HEFace area2 mismatch or non-positive in halfedge_poly_clip"
+    }
+    return mix_hash(h, area2)
+}
+
+fn run_once_body(
+    init_polys: int,
+    epochs: int,
+    splits_per_epoch: int,
+    walks_per_epoch: int,
+    seed: int,
+    out_times: list[int],
+    out_stats: list[int],
+) -> int {
+    let t0 = now_ns()
+    let rng = LehmerRng(seed)
+    let stats = ClipStats()
+    let live_faces: list[HEFace] = []
+    for _i in 0..init_polys {
+        let f = spawn_seed_polygon(rng, 0, stats)
+        if f != none {
+            append(live_faces, f)
+        }
+    }
+    let t1 = now_ns()
+
+    let chk = 149
+    for ep in 1..(epochs + 1) {
+        // Perform iterative half-plane boolean splits; retired faces keep their
+        // cyclic HalfEdge loops intact as genuine unreachable cyclic garbage.
+        for _s in 0..splits_per_epoch {
+            if len(live_faces) == 0 {
+                break
+            }
+            let idx = rng.next_mod(len(live_faces))
+            let target = live_faces[idx]
+            let children: list[HEFace] = []
+            if try_split_face(target, rng, ep, stats, children) {
+                target.alive = false
+                stats.faces_retired += 1
+                live_faces[idx] = children[0]
+                if len(live_faces) < init_polys {
+                    append(live_faces, children[1])
+                } else {
+                    // Replace a randomly chosen old/small face so pool stays bounded
+                    // and retired cyclic DCEL loops continuously feed the cycle collector.
+                    let drop_idx = rng.next_mod(len(live_faces))
+                    live_faces[drop_idx].alive = false
+                    stats.faces_retired += 1
+                    live_faces[drop_idx] = children[1]
+                }
+            } else {
+                // Respawn a fresh seed polygon if face shrunk below minimum split area.
+                let fresh = spawn_seed_polygon(rng, ep, stats)
+                if fresh != none {
+                    target.alive = false
+                    stats.faces_retired += 1
+                    live_faces[idx] = fresh
+                }
+            }
+        }
+
+        // Heavy transient WalkHandle cyclic traversal probes.
+        let n_live = len(live_faces)
+        let w_acc = 0
+        for _w in 0..walks_per_epoch {
+            let f = live_faces[rng.next_mod(n_live)]
+            let px = rng.next_mod(COORD_MAX)
+            let py = rng.next_mod(COORD_MAX)
+            w_acc = mix_hash(w_acc, walk_probe_face(f, px, py, stats))
+        }
+        stats.walk_acc = (stats.walk_acc + w_acc) & MASK30
+        chk = mix_hash(chk, w_acc + ep)
+    }
+
+    let total_area2 = 0
+    for i in 0..len(live_faces) {
+        let fh = verify_face_dcel(live_faces[i])
+        chk = mix_hash(chk, fh)
+        total_area2 += live_faces[i].area2
+    }
+    chk = mix_hash(chk, len(live_faces))
+    chk = mix_hash(chk, total_area2)
+    chk = mix_hash(chk, stats.faces_created)
+    chk = mix_hash(chk, stats.faces_retired)
+    chk = mix_hash(chk, stats.splits_succeeded)
+    chk = mix_hash(chk, stats.walks_done)
+    chk = mix_hash(chk, stats.edge_steps)
+    chk = mix_hash(chk, stats.pip_inside)
+    chk = mix_hash(chk, stats.walk_acc)
+    let t2 = now_ns()
+
+    out_times[0] = t0
+    out_times[1] = t1
+    out_times[2] = t2
+    out_stats[0] = len(live_faces)
+    out_stats[1] = stats.faces_created
+    out_stats[2] = stats.faces_retired
+    out_stats[3] = stats.splits_attempted
+    out_stats[4] = stats.splits_succeeded
+    out_stats[5] = stats.walks_done
+    out_stats[6] = stats.edge_steps
+    out_stats[7] = stats.pip_inside
+    out_stats[8] = stats.walk_acc
+    out_stats[9] = total_area2 & MASK30
+    out_stats[10] = epochs
+
+    live_faces = []
+    return chk
+}
+
+fn run_once(
+    init_polys: int,
+    epochs: int,
+    splits_per_epoch: int,
+    walks_per_epoch: int,
+    seed: int,
+    do_report: bool,
+) -> int {
+    let out_times: list[int] = [0; 3]
+    let out_stats: list[int] = [0; 11]
+    let chk = run_once_body(
+        init_polys,
+        epochs,
+        splits_per_epoch,
+        walks_per_epoch,
+        seed,
+        out_times,
+        out_stats,
+    )
+    let _reclaimed = gc_collect()
+    let t3 = now_ns()
+
+    if do_report {
+        let build_us = float(out_times[1] - out_times[0]) / 1000.0
+        let work_us = float(out_times[2] - out_times[1]) / 1000.0
+        let drop_us = float(t3 - out_times[2]) / 1000.0
+        let total_us = float(t3 - out_times[0]) / 1000.0
+        print("PHASE_US", build_us, work_us, drop_us, total_us)
+        print(
+            "STATS",
+            out_stats[0],
+            out_stats[1],
+            out_stats[2],
+            out_stats[3],
+            out_stats[4],
+            out_stats[5],
+            out_stats[6],
+            out_stats[7],
+            out_stats[8],
+            out_stats[9],
+            out_stats[10],
+        )
+    }
+    return chk
+}
+
+fn arg_or_default(idx: int, default_val: int) -> int {
+    if arg_count() > idx {
+        return int(arg_at(idx))
+    }
+    return default_val
+}
+
+fn run_main() {
+    let samples = clamp_int(arg_or_default(1, 3), 1, 50)
+    let warmup = clamp_int(arg_or_default(2, 1), 0, 10)
+    let init_polys = clamp_int(arg_or_default(3, 128), 4, 10000)
+    let epochs = clamp_int(arg_or_default(4, 12), 1, 200)
+    let splits_per_epoch = clamp_int(arg_or_default(5, 48), 1, 10000)
+    let walks_per_epoch = clamp_int(arg_or_default(6, 2000), 8, 500000)
+    let seed = arg_or_default(7, 19740101)
+
+    let ref_chk = -1
+    for _w in 0..warmup {
+        let c = run_once(init_polys, epochs, splits_per_epoch, walks_per_epoch, seed, false)
+        if ref_chk < 0 {
+            ref_chk = c
+        } elif c != ref_chk {
+            giveup "Non-deterministic checksum during warmup in halfedge_poly_clip"
+        }
+    }
+
+    for _s in 0..samples {
+        let c = run_once(init_polys, epochs, splits_per_epoch, walks_per_epoch, seed, true)
+        if ref_chk < 0 {
+            ref_chk = c
+        } elif c != ref_chk {
+            giveup "Non-deterministic checksum during sample in halfedge_poly_clip"
+        }
+    }
+
+    print("CHECKSUM", ref_chk)
+    print(
+        "RESULT",
+        samples,
+        init_polys,
+        epochs,
+        splits_per_epoch,
+        walks_per_epoch,
+        seed,
+        ref_chk,
+        "verified=true",
+    )
+}
+
+run_main()

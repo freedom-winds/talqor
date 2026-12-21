@@ -1,0 +1,683 @@
+// Unseen External Benchmark (Phase 7D Stratum 1-A): Parent-Pointer AVL Ordered Index
+//
+// External provenance:
+//   - G. M. Adelson-Velsky and E. M. Landis, "An Algorithm for the Organization
+//     of Information," Doklady Akademii Nauk SSSR, 146(2):263-266, 1962
+//     (English translation: Soviet Mathematics Doklady, 3:1259-1263, 1962).
+//
+// Object-graph structure (Stratum 1: parent-linked balanced tree, write-heavy / low read-decref):
+//   - Every `AvlNode` holds strong `left`, `right`, and `parent` links forming
+//     parent-child 2-cycles on every tree edge (no auxiliary LRU ring or payload
+//     2-cycle wrapper, distinguishing this from `splay_parent_cache`).
+//   - Bulk clustered/sequential insertions and sliding key-range deletions force
+//     sustained strict-height rebalancing rotations (heavy `left`/`right`/`parent`
+//     pointer overwrites).
+//   - Lookups are strictly read-only descents (no self-adjusting rotations on
+//     reads), keeping read-decref churn low relative to rotation write barriers.
+//   - Detached nodes clear their `left`/`right`/`parent` links on unlink so
+//     deleted ranges reclaim immediately while the live tree retains strong
+//     parent-child 2-cycles until teardown.
+//
+// Exact 64-bit integer arithmetic:
+//   - Park-Miller Lehmer PRNG (Schrage's method) for deterministic parity.
+//
+// CLI arguments:
+//   arg 1: samples           (default 3)
+//   arg 2: warmup            (default 1)
+//   arg 3: init_keys         (default 4096)
+//   arg 4: epochs            (default 16)
+//   arg 5: batch_inserts     (default 512)
+//   arg 6: range_width       (default 1024)
+//   arg 7: lookups_per_epoch (default 256)
+//   arg 8: seed              (default 19620101)
+
+from sys import arg_count, arg_at
+from time import now_ns
+
+const MASK30 = 1073741823
+const PM_IA = 16807
+const PM_IM = 2147483647
+const PM_IQ = 127773
+const PM_IR = 2836
+
+fn bit_xor(a: int, b: int) -> int {
+    return (a | b) - (a & b)
+}
+
+fn mix_hash(acc: int, val: int) -> int {
+    let v = val & MASK30
+    let h = (bit_xor(acc, v) * 265443576) & MASK30
+    h = (bit_xor(h, h >> 11) + v + 1315423911) & MASK30
+    return h
+}
+
+fn clamp_int(v: int, lo: int, hi: int) -> int {
+    if v < lo {
+        return lo
+    }
+    if v > hi {
+        return hi
+    }
+    return v
+}
+
+fn max_int(a: int, b: int) -> int {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+class LehmerRng {
+    seed: int
+
+    fn _init(seed: int) {
+        let s = seed % PM_IM
+        if s <= 0 {
+            s = 123456789
+        }
+        self.seed = s
+    }
+
+    fn next_int() -> int {
+        let k = self.seed / PM_IQ
+        let s = PM_IA * (self.seed - k * PM_IQ) - PM_IR * k
+        if s < 0 {
+            s = s + PM_IM
+        }
+        self.seed = s
+        return s
+    }
+
+    fn next_mod(m: int) -> int {
+        if m <= 1 {
+            return 0
+        }
+        return self.next_int() % m
+    }
+}
+
+class AvlNode {
+    key: int
+    val: int
+    height: int
+    left: AvlNode? = none
+    right: AvlNode? = none
+    parent: AvlNode? = none
+
+    fn _init(key: int, val: int) {
+        self.key = key
+        self.val = val
+        self.height = 1
+        self.left = none
+        self.right = none
+        self.parent = none
+    }
+}
+
+class AvlStats {
+    inserts: int
+    updates: int
+    deletes: int
+    range_ops: int
+    lookups: int
+    hits: int
+    rot_left: int
+    rot_right: int
+    rebalance_steps: int
+    val_sum: int
+
+    fn _init() {
+        self.inserts = 0
+        self.updates = 0
+        self.deletes = 0
+        self.range_ops = 0
+        self.lookups = 0
+        self.hits = 0
+        self.rot_left = 0
+        self.rot_right = 0
+        self.rebalance_steps = 0
+        self.val_sum = 0
+    }
+}
+
+fn req_node(n: AvlNode?) -> AvlNode {
+    if n != none {
+        return n
+    }
+    giveup "Unexpected null AvlNode pointer in avl_parent_index"
+}
+
+fn node_height(n: AvlNode?) -> int {
+    if n == none {
+        return 0
+    }
+    return req_node(n).height
+}
+
+fn refresh_height(n: AvlNode) {
+    n.height = 1 + max_int(node_height(n.left), node_height(n.right))
+}
+
+fn balance_factor(n: AvlNode) -> int {
+    return node_height(n.left) - node_height(n.right)
+}
+
+class AvlTree {
+    root: AvlNode? = none
+    size: int
+    stats: AvlStats
+
+    fn _init(stats: AvlStats) {
+        self.root = none
+        self.size = 0
+        self.stats = stats
+    }
+
+    fn replace_child_link(p: AvlNode?, old_child: AvlNode, new_child: AvlNode?) {
+        if p == none {
+            self.root = new_child
+        } else {
+            let pn = req_node(p)
+            if pn.left == old_child {
+                pn.left = new_child
+            } else {
+                pn.right = new_child
+            }
+        }
+        if new_child != none {
+            req_node(new_child).parent = p
+        }
+    }
+
+    fn rotate_left(x: AvlNode) -> AvlNode {
+        let y = req_node(x.right)
+        let b = y.left
+        let p = x.parent
+
+        y.left = x
+        x.right = b
+        if b != none {
+            req_node(b).parent = x
+        }
+        x.parent = y
+        self.replace_child_link(p, x, y)
+
+        refresh_height(x)
+        refresh_height(y)
+        self.stats.rot_left += 1
+        return y
+    }
+
+    fn rotate_right(y: AvlNode) -> AvlNode {
+        let x = req_node(y.left)
+        let b = x.right
+        let p = y.parent
+
+        x.right = y
+        y.left = b
+        if b != none {
+            req_node(b).parent = y
+        }
+        y.parent = x
+        self.replace_child_link(p, y, x)
+
+        refresh_height(y)
+        refresh_height(x)
+        self.stats.rot_right += 1
+        return x
+    }
+
+    fn rebalance_up(start: AvlNode?) {
+        let cur = start
+        while cur != none {
+            let cn = req_node(cur)
+            self.stats.rebalance_steps += 1
+            let old_h = cn.height
+            refresh_height(cn)
+            let bf = balance_factor(cn)
+            let next_up = cn.parent
+
+            if bf > 1 {
+                let lc = req_node(cn.left)
+                if balance_factor(lc) < 0 {
+                    let _tmp = self.rotate_left(lc)
+                }
+                let nr = self.rotate_right(cn)
+                next_up = nr.parent
+            } elif bf < -1 {
+                let rc = req_node(cn.right)
+                if balance_factor(rc) > 0 {
+                    let _tmp = self.rotate_right(rc)
+                }
+                let nr = self.rotate_left(cn)
+                next_up = nr.parent
+            } elif cn.height == old_h {
+                // Height unchanged and balanced; ancestors keep valid heights.
+                return
+            }
+            cur = next_up
+        }
+    }
+
+    fn insert(key: int, val: int) {
+        if self.root == none {
+            self.root = AvlNode(key, val)
+            self.size = 1
+            self.stats.inserts += 1
+            return
+        }
+
+        let cur = self.root
+        let parent: AvlNode? = none
+        while cur != none {
+            let cn = req_node(cur)
+            parent = cn
+            if key == cn.key {
+                cn.val = val
+                self.stats.updates += 1
+                return
+            } elif key < cn.key {
+                cur = cn.left
+            } else {
+                cur = cn.right
+            }
+        }
+
+        let pn = req_node(parent)
+        let n = AvlNode(key, val)
+        n.parent = pn
+        if key < pn.key {
+            pn.left = n
+        } else {
+            pn.right = n
+        }
+        self.size += 1
+        self.stats.inserts += 1
+        self.rebalance_up(pn)
+    }
+
+    fn find(key: int) -> int {
+        self.stats.lookups += 1
+        let cur = self.root
+        while cur != none {
+            let cn = req_node(cur)
+            if key == cn.key {
+                self.stats.hits += 1
+                self.stats.val_sum = (self.stats.val_sum + cn.val) & MASK30
+                return cn.val
+            } elif key < cn.key {
+                cur = cn.left
+            } else {
+                cur = cn.right
+            }
+        }
+        return -1
+    }
+
+    fn lower_bound(lo: int) -> AvlNode? {
+        let cur = self.root
+        let cand: AvlNode? = none
+        while cur != none {
+            let cn = req_node(cur)
+            if cn.key >= lo {
+                cand = cn
+                cur = cn.left
+            } else {
+                cur = cn.right
+            }
+        }
+        return cand
+    }
+
+    fn next_node(n: AvlNode) -> AvlNode? {
+        if n.right != none {
+            let cur = req_node(n.right)
+            while cur.left != none {
+                cur = req_node(cur.left)
+            }
+            return cur
+        }
+        let child = n
+        let p = n.parent
+        while p != none {
+            let pn = req_node(p)
+            if pn.left == child {
+                return pn
+            }
+            child = pn
+            p = pn.parent
+        }
+        return none
+    }
+
+    fn delete_node(target: AvlNode) {
+        let victim = target
+        if victim.left != none && victim.right != none {
+            let succ = req_node(victim.right)
+            while succ.left != none {
+                succ = req_node(succ.left)
+            }
+            victim.key = succ.key
+            victim.val = succ.val
+            victim = succ
+        }
+
+        let child = victim.left
+        if child == none {
+            child = victim.right
+        }
+        let p = victim.parent
+        self.replace_child_link(p, victim, child)
+        // Clear links on unlinked node so detached memory frees acyclically.
+        victim.left = none
+        victim.right = none
+        victim.parent = none
+        self.size -= 1
+        self.stats.deletes += 1
+        self.rebalance_up(p)
+    }
+
+    fn delete_range(lo: int, hi: int) -> int {
+        self.stats.range_ops += 1
+        let victim_keys: list[int] = []
+        let cur = self.lower_bound(lo)
+        while cur != none {
+            let cn = req_node(cur)
+            if cn.key > hi {
+                break
+            }
+            append(victim_keys, cn.key)
+            cur = self.next_node(cn)
+        }
+        let removed = 0
+        for i in 0..len(victim_keys) {
+            let found = self.find_node_exact(victim_keys[i])
+            if found != none {
+                self.delete_node(req_node(found))
+                removed += 1
+            }
+        }
+        return removed
+    }
+
+    fn find_node_exact(key: int) -> AvlNode? {
+        let cur = self.root
+        while cur != none {
+            let cn = req_node(cur)
+            if key == cn.key {
+                return cn
+            } elif key < cn.key {
+                cur = cn.left
+            } else {
+                cur = cn.right
+            }
+        }
+        return none
+    }
+}
+
+fn verify_avl_fast(tree: AvlTree) -> int {
+    if tree.root != none && req_node(tree.root).parent != none {
+        giveup "AVL root has non-null parent in avl_parent_index"
+    }
+    let stack: list[AvlNode] = []
+    let sp = 0
+    let cur = tree.root
+    let prev_key = -1
+    let have_prev = false
+    let count = 0
+    let h = 37
+
+    while cur != none || sp > 0 {
+        while cur != none {
+            let cn = req_node(cur)
+            if sp < len(stack) {
+                stack[sp] = cn
+            } else {
+                append(stack, cn)
+            }
+            sp += 1
+            if cn.left != none && req_node(cn.left).parent != cn {
+                giveup "Left child parent symmetry violated in avl_parent_index"
+            }
+            if cn.right != none && req_node(cn.right).parent != cn {
+                giveup "Right child parent symmetry violated in avl_parent_index"
+            }
+            let hl = node_height(cn.left)
+            let hr = node_height(cn.right)
+            let bf = hl - hr
+            if bf < -1 || bf > 1 {
+                giveup "AVL balance factor violated in avl_parent_index"
+            }
+            if cn.height != 1 + max_int(hl, hr) {
+                giveup "AVL stored height mismatch in avl_parent_index"
+            }
+            cur = cn.left
+        }
+        sp -= 1
+        let node = stack[sp]
+        if have_prev && node.key <= prev_key {
+            giveup "AVL BST strict ordering violated in avl_parent_index"
+        }
+        prev_key = node.key
+        have_prev = true
+        count += 1
+        h = mix_hash(h, node.key)
+        h = mix_hash(h, node.val)
+        cur = node.right
+    }
+
+    if count != tree.size {
+        giveup "AVL count != size in avl_parent_index"
+    }
+    return h
+}
+
+fn run_once_body(
+    init_keys: int,
+    epochs: int,
+    batch_inserts: int,
+    range_width: int,
+    lookups_per_epoch: int,
+    seed: int,
+    out_times: list[int],
+    out_stats: list[int],
+) -> int {
+    let t0 = now_ns()
+    let rng = LehmerRng(seed)
+    let stats = AvlStats()
+    let tree = AvlTree(stats)
+    let key_span = init_keys * 4
+    if key_span < 32 {
+        key_span = 32
+    }
+
+    // Bulk load with alternating sequential bursts (heavy rotations) and jitter.
+    let seq_cursor = 1
+    for i in 0..init_keys {
+        let k = 0
+        if (i % 5) == 0 {
+            k = rng.next_mod(key_span)
+        } else {
+            k = seq_cursor
+            seq_cursor += 3
+            if seq_cursor >= key_span {
+                seq_cursor = (seq_cursor % key_span) + 1
+            }
+        }
+        tree.insert(k, (k * 31 + i + 7) & MASK30)
+    }
+    let t1 = now_ns()
+
+    let chk = 53
+    let del_cursor = 0
+    let ins_cursor = init_keys * 3
+
+    for ep in 0..epochs {
+        // Monotonic burst insertions drive maximal AVL rotation pointer writes.
+        for j in 0..batch_inserts {
+            let k = 0
+            if (j % 4) == 0 {
+                k = rng.next_mod(key_span)
+            } else {
+                k = (ins_cursor + j * 2) % key_span
+            }
+            tree.insert(k, (k * 97 + ep * 13 + j + 3) & MASK30)
+        }
+        ins_cursor = (ins_cursor + batch_inserts * 3 + 17) % key_span
+
+        // Sliding key-range deletion unlinks nodes cleanly while rebalancing upward.
+        let lo = del_cursor
+        let hi = lo + range_width
+        if hi >= key_span {
+            hi = key_span - 1
+        }
+        let removed = tree.delete_range(lo, hi)
+        del_cursor = (del_cursor + range_width + 19) % key_span
+        chk = mix_hash(chk, removed)
+        chk = mix_hash(chk, tree.size)
+
+        // Low-rate read-only lookups (no rotation on read).
+        for _q in 0..lookups_per_epoch {
+            let qk = rng.next_mod(key_span)
+            let v = tree.find(qk)
+            if v >= 0 {
+                chk = mix_hash(chk, v)
+            }
+        }
+    }
+
+    let tree_hash = verify_avl_fast(tree)
+    chk = mix_hash(chk, tree_hash)
+    chk = mix_hash(chk, tree.size)
+    chk = mix_hash(chk, stats.inserts)
+    chk = mix_hash(chk, stats.updates)
+    chk = mix_hash(chk, stats.deletes)
+    chk = mix_hash(chk, stats.rot_left)
+    chk = mix_hash(chk, stats.rot_right)
+    chk = mix_hash(chk, stats.rebalance_steps)
+    chk = mix_hash(chk, stats.hits)
+    chk = mix_hash(chk, stats.val_sum)
+    let t2 = now_ns()
+
+    out_times[0] = t0
+    out_times[1] = t1
+    out_times[2] = t2
+    out_stats[0] = tree.size
+    out_stats[1] = node_height(tree.root)
+    out_stats[2] = stats.inserts
+    out_stats[3] = stats.updates
+    out_stats[4] = stats.deletes
+    out_stats[5] = stats.rot_left
+    out_stats[6] = stats.rot_right
+    out_stats[7] = stats.rebalance_steps
+    out_stats[8] = stats.lookups
+    out_stats[9] = stats.hits
+    out_stats[10] = stats.val_sum
+
+    // Drop root; cycle collector reclaims remaining parent-child 2-cycles cleanly.
+    tree.root = none
+    return chk
+}
+
+fn run_once(
+    init_keys: int,
+    epochs: int,
+    batch_inserts: int,
+    range_width: int,
+    lookups_per_epoch: int,
+    seed: int,
+    do_report: bool,
+) -> int {
+    let out_times: list[int] = [0; 3]
+    let out_stats: list[int] = [0; 11]
+    let chk = run_once_body(
+        init_keys,
+        epochs,
+        batch_inserts,
+        range_width,
+        lookups_per_epoch,
+        seed,
+        out_times,
+        out_stats,
+    )
+    let _reclaimed = gc_collect()
+    let t3 = now_ns()
+
+    if do_report {
+        let build_us = float(out_times[1] - out_times[0]) / 1000.0
+        let work_us = float(out_times[2] - out_times[1]) / 1000.0
+        let drop_us = float(t3 - out_times[2]) / 1000.0
+        let total_us = float(t3 - out_times[0]) / 1000.0
+        print("PHASE_US", build_us, work_us, drop_us, total_us)
+        print(
+            "STATS",
+            out_stats[0],
+            out_stats[1],
+            out_stats[2],
+            out_stats[3],
+            out_stats[4],
+            out_stats[5],
+            out_stats[6],
+            out_stats[7],
+            out_stats[8],
+            out_stats[9],
+            out_stats[10],
+        )
+    }
+    return chk
+}
+
+fn arg_or_default(idx: int, default_val: int) -> int {
+    if arg_count() > idx {
+        return int(arg_at(idx))
+    }
+    return default_val
+}
+
+fn run_main() {
+    let samples = clamp_int(arg_or_default(1, 3), 1, 50)
+    let warmup = clamp_int(arg_or_default(2, 1), 0, 10)
+    let init_keys = clamp_int(arg_or_default(3, 4096), 4, 200000)
+    let epochs = clamp_int(arg_or_default(4, 16), 1, 200)
+    let batch_inserts = clamp_int(arg_or_default(5, 512), 1, 50000)
+    let range_width = clamp_int(arg_or_default(6, 1024), 1, 200000)
+    let lookups_per_epoch = clamp_int(arg_or_default(7, 256), 0, 500000)
+    let seed = arg_or_default(8, 19620101)
+
+    let ref_chk = -1
+    for _w in 0..warmup {
+        let c = run_once(init_keys, epochs, batch_inserts, range_width, lookups_per_epoch, seed, false)
+        if ref_chk < 0 {
+            ref_chk = c
+        } elif c != ref_chk {
+            giveup "Non-deterministic checksum during warmup in avl_parent_index"
+        }
+    }
+
+    for _s in 0..samples {
+        let c = run_once(init_keys, epochs, batch_inserts, range_width, lookups_per_epoch, seed, true)
+        if ref_chk < 0 {
+            ref_chk = c
+        } elif c != ref_chk {
+            giveup "Non-deterministic checksum during sample in avl_parent_index"
+        }
+    }
+
+    print("CHECKSUM", ref_chk)
+    print(
+        "RESULT",
+        samples,
+        init_keys,
+        epochs,
+        batch_inserts,
+        range_width,
+        lookups_per_epoch,
+        seed,
+        ref_chk,
+        "verified=true",
+    )
+}
+
+run_main()

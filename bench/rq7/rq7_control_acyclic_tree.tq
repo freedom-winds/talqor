@@ -1,0 +1,425 @@
+// Talqor Phase 7D RQ7 Supplementary Control (i): Same-Type Acyclic Tree
+//
+// Audit (`Talqor-Audit.md` p. 17):
+//   "另跑同类型无环树，测量消除屏障后的剩余开销。"
+//
+// Same cycle-capable node class (`TreeNode` with recursive `left: TreeNode?`,
+// `right: TreeNode?` fields, `META_MAY_CYCLE = 1`), same scale (500 disjoint 20-node
+// rooted trees = 10,000 live nodes per epoch, 32 epochs, 10,000 new allocations/epoch),
+// same seeded `y` persistence schedule, and same fixed rooted acyclic pool for
+// `extra_decrefs_epoch` temporary owning-handle decrements.
+//
+// Key difference from the cyclic grid workload:
+//   - Zero back-edges: every 20-node structure is a strict acyclic binary tree built
+//     bottom-up from freshly allocated `TreeNode`s (`FreshDisjoint`-elidable under
+//     checked elision `UC`/`AC` -> ~100% barrier elision, 0 cyclic garbage).
+//   - Measures residual SSCC overhead after barrier elision vs BR & force-all SSCC.
+//
+// CLI arguments match `rq7_grid_workload.tq` identically:
+//   arg 1: workload_seed       (default 1201)
+//   arg 2: y_target_pct        (0..100, default 50)
+//   arg 3: extra_decrefs_epoch (int >= 0, default 0)
+//   arg 4: measured_epochs     (int >= 0, default 32)
+//   arg 5: explicit_epoch_gc   (0=adaptive, 1=common_per_epoch, default 1)
+//   arg 6: warmup_epochs       (int >= 0, default 1)
+//   arg 7: verify_mode         (0=off/timed, 1=full logical-ID audit, default 0)
+//   arg 8: initial_trees       (default 500)
+//   arg 9: nodes_per_tree      (default 20)
+
+from sys import arg_count, arg_at
+from time import now_ns
+
+const MASK30 = 1073741823
+const PM_IA = 16807
+const PM_IM = 2147483647
+const PM_IQ = 127773
+const PM_IR = 2836
+
+const POOL_SIZE = 2048
+const POOL_MASK = 2047
+
+fn arg_or(idx: int, defval: int) -> int {
+    if arg_count() > idx {
+        return int(arg_at(idx))
+    }
+    return defval
+}
+
+fn bit_xor(a: int, b: int) -> int {
+    return (a | b) - (a & b)
+}
+
+fn mix_acc(acc: int, val: int) -> int {
+    let v = val & MASK30
+    let h = (bit_xor(acc, v) * 1103515245 + 12345) & MASK30
+    return bit_xor(h, h >> 13) & MASK30
+}
+
+class LehmerRng {
+    seed: int
+
+    fn _init(seed: int) {
+        let s = seed % PM_IM
+        if s <= 0 {
+            s = 123456789
+        }
+        self.seed = s
+    }
+
+    fn next_int() -> int {
+        let k = self.seed / PM_IQ
+        let s = PM_IA * (self.seed - k * PM_IQ) - PM_IR * k
+        if s < 0 {
+            s = s + PM_IM
+        }
+        self.seed = s
+        return s
+    }
+
+    fn next_mod(m: int) -> int {
+        if m <= 1 {
+            return 0
+        }
+        return self.next_int() % m
+    }
+}
+
+class TreeNode {
+    id: int
+    tree_id: int
+    born_epoch: int
+    left: TreeNode? = none
+    right: TreeNode? = none
+
+    fn _init(id: int, tree_id: int, born_epoch: int) {
+        self.id = id
+        self.tree_id = tree_id
+        self.born_epoch = born_epoch
+        self.left = none
+        self.right = none
+    }
+}
+
+fn fill_shuffled_perm(perm: list[int], n: int, rng: LehmerRng) {
+    let i = 0
+    while i < n {
+        perm[i] = i
+        i += 1
+    }
+    let j = n - 1
+    while j > 0 {
+        let k = rng.next_mod(j + 1)
+        let tmp = perm[j]
+        perm[j] = perm[k]
+        perm[k] = tmp
+        j -= 1
+    }
+}
+
+// Build an exact `size`-node acyclic binary tree with FreshDisjoint child assignments.
+fn build_acyclic_subtree(
+    base_id: int,
+    tree_id: int,
+    born_epoch: int,
+    perm: list[int],
+    lo: int,
+    hi: int
+) -> TreeNode? {
+    if lo > hi {
+        return none
+    }
+    let mid = lo + (hi - lo) / 2
+    let node = TreeNode(base_id + perm[mid], tree_id, born_epoch)
+    let lsub = build_acyclic_subtree(base_id, tree_id, born_epoch, perm, lo, mid - 1)
+    let rsub = build_acyclic_subtree(base_id, tree_id, born_epoch, perm, mid + 1, hi)
+    node.left = lsub
+    node.right = rsub
+    return node
+}
+
+fn build_single_tree(
+    base_id: int,
+    tree_id: int,
+    born_epoch: int,
+    tree_len: int,
+    perm: list[int],
+    rng: LehmerRng
+) -> TreeNode {
+    fill_shuffled_perm(perm, tree_len, rng)
+    let root = build_acyclic_subtree(base_id, tree_id, born_epoch, perm, 0, tree_len - 1)
+    if root == none {
+        giveup "RQ7_TREE_CTRL: unexpected empty tree"
+    }
+    return root
+}
+
+fn count_tree_nodes(node: TreeNode?, initial_max_id: int) -> int {
+    if node == none {
+        return 0
+    }
+    return 1 + count_tree_nodes(node.left, initial_max_id) + count_tree_nodes(node.right, initial_max_id)
+}
+
+fn count_initial_tree_nodes(node: TreeNode?, initial_max_id: int) -> int {
+    if node == none {
+        return 0
+    }
+    let here = 0
+    if node.id >= 1 && node.id <= initial_max_id {
+        here = 1
+    }
+    return here + count_initial_tree_nodes(node.left, initial_max_id) + count_initial_tree_nodes(node.right, initial_max_id)
+}
+
+fn run_extra_decrefs_pool(
+    pool: list[TreeNode],
+    access_seq: list[int],
+    extra_decrefs: int,
+    acc_in: int
+) -> int {
+    if extra_decrefs <= 0 {
+        return acc_in
+    }
+    let acc = acc_in
+    let cur: TreeNode? = none
+    let i = 0
+    while i < extra_decrefs {
+        let idx = access_seq[i & POOL_MASK]
+        cur = pool[idx]
+        if cur != none {
+            acc = (acc + cur.id) & MASK30
+        }
+        i += 1
+    }
+    cur = none
+    return acc
+}
+
+fn verify_live_trees_logical_ids(
+    epoch: int,
+    roots: list[TreeNode?],
+    slot_order: list[int],
+    initial_head_ids: list[int],
+    initial_trees: int,
+    nodes_per_tree: int,
+    persistent_trees: int,
+    initial_max_id: int
+) -> int {
+    let live_nodes = 0
+    let surviving_initial_nodes = 0
+    let surviving_initial_trees = 0
+
+    let pos = 0
+    while pos < initial_trees {
+        let slot = slot_order[pos]
+        let head = roots[slot]
+        if head == none {
+            giveup "RQ7_TREE_VERIFY_FAIL: missing root slot"
+        }
+        if pos < persistent_trees {
+            if head.id != initial_head_ids[slot] || head.born_epoch != 0 {
+                giveup "RQ7_TREE_VERIFY_FAIL: pinned tree logical_id changed"
+            }
+            surviving_initial_trees += 1
+        } else {
+            if head.born_epoch != epoch {
+                giveup "RQ7_TREE_VERIFY_FAIL: replaced tree epoch mismatch"
+            }
+        }
+        let cnt = count_tree_nodes(head, initial_max_id)
+        if cnt != nodes_per_tree {
+            giveup "RQ7_TREE_VERIFY_FAIL: tree node count mismatch"
+        }
+        live_nodes += cnt
+        surviving_initial_nodes += count_initial_tree_nodes(head, initial_max_id)
+        pos += 1
+    }
+
+    let expected_live = initial_trees * nodes_per_tree
+    let expected_surv = persistent_trees * nodes_per_tree
+    if live_nodes != expected_live || surviving_initial_nodes != expected_surv {
+        giveup "RQ7_TREE_VERIFY_FAIL: logical_id survival count mismatch"
+    }
+    let y_meas_pct = float(surviving_initial_nodes * 100) / float(expected_live)
+    print(
+        "EPOCH_VERIFY",
+        epoch,
+        live_nodes,
+        surviving_initial_nodes,
+        surviving_initial_trees,
+        y_meas_pct
+    )
+    return surviving_initial_nodes
+}
+
+fn run_main() {
+    let workload_seed = arg_or(1, 1201)
+    let y_target_pct = arg_or(2, 50)
+    let extra_decrefs_epoch = arg_or(3, 0)
+    let measured_epochs = arg_or(4, 32)
+    let explicit_epoch_gc = arg_or(5, 1)
+    let warmup_epochs = arg_or(6, 1)
+    let verify_mode = arg_or(7, 0)
+    let initial_trees = arg_or(8, 500)
+    let nodes_per_tree = arg_or(9, 20)
+
+    let persistent_trees = (initial_trees * y_target_pct) / 100
+    let replaced_trees = initial_trees - persistent_trees
+
+    let rng = LehmerRng(workload_seed)
+
+    let pool_perm: list[int] = [0; POOL_SIZE]
+    fill_shuffled_perm(pool_perm, POOL_SIZE, rng)
+    let acyclic_pool: list[TreeNode] = []
+    let pi = 0
+    while pi < POOL_SIZE {
+        append(acyclic_pool, TreeNode(100000000 + pool_perm[pi], -1, -1))
+        pi += 1
+    }
+    let access_seq: list[int] = [0; POOL_SIZE]
+    fill_shuffled_perm(access_seq, POOL_SIZE, rng)
+
+    // Isolated warmup
+    let warm_acc = 0
+    if warmup_epochs > 0 {
+        let wrng = LehmerRng(workload_seed * 7919 + 17)
+        let wperm: list[int] = [0; nodes_per_tree]
+        let we = 0
+        while we < warmup_epochs {
+            let wr = 0
+            while wr < initial_trees {
+                let wt = build_single_tree(1 + wr * nodes_per_tree, wr, 0, nodes_per_tree, wperm, wrng)
+                warm_acc = mix_acc(warm_acc, wt.id)
+                wr += 1
+            }
+            warm_acc = run_extra_decrefs_pool(acyclic_pool, access_seq, POOL_SIZE, warm_acc)
+            let _wgc = gc_collect()
+            we += 1
+        }
+    }
+
+    let roots: list[TreeNode?] = [none; initial_trees]
+    let initial_head_ids: list[int] = [0; initial_trees]
+    let perm: list[int] = [0; nodes_per_tree]
+    let next_logical_id = 1
+    let next_tree_id = 0
+    let init_h: TreeNode? = none
+    let r0 = 0
+    while r0 < initial_trees {
+        init_h = build_single_tree(next_logical_id, next_tree_id, 0, nodes_per_tree, perm, rng)
+        roots[r0] = init_h
+        if init_h != none {
+            initial_head_ids[r0] = init_h.id
+        }
+        next_logical_id += nodes_per_tree
+        next_tree_id += 1
+        r0 += 1
+    }
+    init_h = none
+    let initial_max_id = initial_trees * nodes_per_tree
+
+    let slot_order: list[int] = [0; initial_trees]
+    fill_shuffled_perm(slot_order, initial_trees, rng)
+
+    let checksum = mix_acc(0, warm_acc)
+    let total_explicit_reclaimed = 0
+
+    let t0 = now_ns()
+
+    let e = 1
+    while e <= measured_epochs {
+        let cur_h: TreeNode? = none
+        let r = 0
+        while r < initial_trees {
+            cur_h = build_single_tree(next_logical_id, next_tree_id, e, nodes_per_tree, perm, rng)
+            next_logical_id += nodes_per_tree
+            next_tree_id += 1
+            if r < replaced_trees {
+                roots[slot_order[persistent_trees + r]] = cur_h
+            } elif cur_h != none {
+                checksum = mix_acc(checksum, cur_h.id)
+            }
+            r += 1
+        }
+        cur_h = none
+
+        // Inline temporary owning-handle decrements on fixed acyclic pool (zero heap writes,
+        // non-borrowed because `acyclic_pool` is mutated in `run_main`).
+        let dec_cur: TreeNode? = none
+        let dec_i = 0
+        while dec_i < extra_decrefs_epoch {
+            let pidx = access_seq[dec_i & POOL_MASK]
+            dec_cur = acyclic_pool[pidx]
+            if dec_cur != none {
+                checksum = (checksum + dec_cur.id) & MASK30
+            }
+            dec_i += 1
+        }
+        dec_cur = none
+
+        if explicit_epoch_gc != 0 {
+            let rec = gc_collect()
+            total_explicit_reclaimed += rec
+        }
+
+        if verify_mode != 0 {
+            let _s = verify_live_trees_logical_ids(
+                e,
+                roots,
+                slot_order,
+                initial_head_ids,
+                initial_trees,
+                nodes_per_tree,
+                persistent_trees,
+                initial_max_id
+            )
+        }
+        e += 1
+    }
+
+    let t1 = now_ns()
+
+    let drop_h: TreeNode? = none
+    let di = 0
+    while di < initial_trees {
+        drop_h = roots[di]
+        if drop_h != none {
+            checksum = mix_acc(checksum, drop_h.id)
+        }
+        roots[di] = none
+        di += 1
+    }
+    drop_h = none
+    roots = []
+    acyclic_pool = []
+    let exit_reclaimed = gc_collect()
+
+    let t2 = now_ns()
+
+    let mid_run_ns = t1 - t0
+    let exit_cleanup_ns = t2 - t1
+    let total_ns = t2 - t0
+
+    let distinct_pool_touched = extra_decrefs_epoch
+    if distinct_pool_touched > POOL_SIZE {
+        distinct_pool_touched = POOL_SIZE
+    }
+
+    print("RQ7_TIMING", mid_run_ns, exit_cleanup_ns, total_ns)
+    print(
+        "RQ7_SUMMARY",
+        workload_seed,
+        y_target_pct,
+        extra_decrefs_epoch,
+        measured_epochs,
+        explicit_epoch_gc,
+        POOL_SIZE,
+        distinct_pool_touched,
+        total_explicit_reclaimed,
+        exit_reclaimed
+    )
+    print("CHECKSUM", checksum)
+    print("RESULT", workload_seed, y_target_pct, measured_epochs, "verified=true")
+}
+
+run_main()

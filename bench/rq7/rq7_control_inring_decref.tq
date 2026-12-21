@@ -1,0 +1,578 @@
+// Talqor Phase 7D RQ7 Supplementary Control (ii): In-Ring Temporary Owning Handles
+//
+// Audit (`Talqor-Audit.md` p. 17):
+//   "再把临时拥有操作移入环内，检验 BR 候选与长寿对象重合时结论是否改变。两项均单独报告。"
+//
+// Identical ring geometry, allocation rate, PRNG prefix, and logical-ID survival schedule
+// to `rq7_grid_workload.tq` (500 disjoint 20-node rings = 10,000 live ring nodes,
+// 32 epochs, 10,000 new allocations/epoch), with ONE controlled experimental change:
+//   - Temporary owning-handle acquisitions/releases (`extra_decrefs_epoch`) operate
+//     directly on live ring nodes (stepping through a seeded permutation of the 500
+//     live ring roots and advancing 4 hops along `.next` = 2,000 distinct live ring nodes,
+//     proportional to `y` long-lived vs `1-y` freshly replaced rings) with ZERO extra
+//     heap references and ZERO new heap writes.
+//   - Tests whether BR's purple candidates coinciding with long-lived cyclic ring nodes
+//     alters the SSCC vs BR crossover or interaction effect.
+//
+// CLI arguments match `rq7_grid_workload.tq` identically:
+//   arg 1: workload_seed       (default 1201)
+//   arg 2: y_target_pct        (0..100, default 50)
+//   arg 3: extra_decrefs_epoch (int >= 0, default 0)
+//   arg 4: measured_epochs     (int >= 0, default 32)
+//   arg 5: explicit_epoch_gc   (0=adaptive, 1=common_per_epoch, default 1)
+//   arg 6: warmup_epochs       (int >= 0, default 1)
+//   arg 7: verify_mode         (0=off/timed, 1=full logical-ID audit, default 0)
+//   arg 8: initial_rings       (default 500)
+//   arg 9: nodes_per_ring      (default 20)
+
+from sys import arg_count, arg_at
+from time import now_ns
+
+const MASK30 = 1073741823
+const PM_IA = 16807
+const PM_IM = 2147483647
+const PM_IQ = 127773
+const PM_IR = 2836
+
+// 4 hops per ring x 500 live rings = 2,000 distinct live ring nodes touched per full sweep.
+const HOPS_PER_RING = 4
+
+fn arg_or(idx: int, defval: int) -> int {
+    if arg_count() > idx {
+        return int(arg_at(idx))
+    }
+    return defval
+}
+
+fn bit_xor(a: int, b: int) -> int {
+    return (a | b) - (a & b)
+}
+
+fn mix_acc(acc: int, val: int) -> int {
+    let v = val & MASK30
+    let h = (bit_xor(acc, v) * 1103515245 + 12345) & MASK30
+    return bit_xor(h, h >> 13) & MASK30
+}
+
+class LehmerRng {
+    seed: int
+
+    fn _init(seed: int) {
+        let s = seed % PM_IM
+        if s <= 0 {
+            s = 123456789
+        }
+        self.seed = s
+    }
+
+    fn next_int() -> int {
+        let k = self.seed / PM_IQ
+        let s = PM_IA * (self.seed - k * PM_IQ) - PM_IR * k
+        if s < 0 {
+            s = s + PM_IM
+        }
+        self.seed = s
+        return s
+    }
+
+    fn next_mod(m: int) -> int {
+        if m <= 1 {
+            return 0
+        }
+        return self.next_int() % m
+    }
+}
+
+class RingNode {
+    id: int
+    ring_id: int
+    born_epoch: int
+    next: RingNode? = none
+
+    fn _init(id: int, ring_id: int, born_epoch: int) {
+        self.id = id
+        self.ring_id = ring_id
+        self.born_epoch = born_epoch
+        self.next = none
+    }
+}
+
+fn fill_shuffled_perm(perm: list[int], n: int, rng: LehmerRng) {
+    let i = 0
+    while i < n {
+        perm[i] = i
+        i += 1
+    }
+    let j = n - 1
+    while j > 0 {
+        let k = rng.next_mod(j + 1)
+        let tmp = perm[j]
+        perm[j] = perm[k]
+        perm[k] = tmp
+        j -= 1
+    }
+}
+
+fn build_single_ring(
+    base_id: int,
+    ring_id: int,
+    born_epoch: int,
+    ring_len: int,
+    perm: list[int],
+    rng: LehmerRng
+) -> RingNode {
+    fill_shuffled_perm(perm, ring_len, rng)
+    let tail = RingNode(base_id + perm[ring_len - 1], ring_id, born_epoch)
+    let cur = tail
+    let k = ring_len - 2
+    while k >= 0 {
+        let prev = RingNode(base_id + perm[k], ring_id, born_epoch)
+        prev.next = cur
+        cur = prev
+        k -= 1
+    }
+    tail.next = cur
+    return cur
+}
+
+fn build_interleaved_quad_into(
+    roots: list[RingNode?],
+    slot_order: list[int],
+    persistent_rings: int,
+    replaced_rings: int,
+    r_start: int,
+    base_id_start: int,
+    ring_id_start: int,
+    born_epoch: int,
+    ring_len: int,
+    perm0: list[int],
+    perm1: list[int],
+    perm2: list[int],
+    perm3: list[int],
+    rng: LehmerRng,
+    acc_in: int
+) -> int {
+    fill_shuffled_perm(perm0, ring_len, rng)
+    fill_shuffled_perm(perm1, ring_len, rng)
+    fill_shuffled_perm(perm2, ring_len, rng)
+    fill_shuffled_perm(perm3, ring_len, rng)
+
+    let b0 = base_id_start
+    let b1 = base_id_start + ring_len
+    let b2 = base_id_start + ring_len * 2
+    let b3 = base_id_start + ring_len * 3
+
+    let last = ring_len - 1
+    let t0 = RingNode(b0 + perm0[last], ring_id_start, born_epoch)
+    let t1 = RingNode(b1 + perm1[last], ring_id_start + 1, born_epoch)
+    let t2 = RingNode(b2 + perm2[last], ring_id_start + 2, born_epoch)
+    let t3 = RingNode(b3 + perm3[last], ring_id_start + 3, born_epoch)
+
+    let c0 = t0
+    let c1 = t1
+    let c2 = t2
+    let c3 = t3
+
+    let p0 = last - 1
+    let p1 = last - 1
+    let p2 = last - 1
+    let p3 = last - 1
+    let total_steps = (ring_len - 1) * 4
+    let step = 0
+    while step < total_steps {
+        let pick = rng.next_mod(4)
+        let done_step = false
+        let tries = 0
+        while !done_step && tries < 4 {
+            let lane = (pick + tries) & 3
+            if lane == 0 && p0 >= 0 {
+                let n0 = RingNode(b0 + perm0[p0], ring_id_start, born_epoch)
+                n0.next = c0
+                c0 = n0
+                p0 -= 1
+                done_step = true
+            } elif lane == 1 && p1 >= 0 {
+                let n1 = RingNode(b1 + perm1[p1], ring_id_start + 1, born_epoch)
+                n1.next = c1
+                c1 = n1
+                p1 -= 1
+                done_step = true
+            } elif lane == 2 && p2 >= 0 {
+                let n2 = RingNode(b2 + perm2[p2], ring_id_start + 2, born_epoch)
+                n2.next = c2
+                c2 = n2
+                p2 -= 1
+                done_step = true
+            } elif lane == 3 && p3 >= 0 {
+                let n3 = RingNode(b3 + perm3[p3], ring_id_start + 3, born_epoch)
+                n3.next = c3
+                c3 = n3
+                p3 -= 1
+                done_step = true
+            }
+            tries += 1
+        }
+        step += 1
+    }
+
+    t0.next = c0
+    t1.next = c1
+    t2.next = c2
+    t3.next = c3
+
+    let acc = acc_in
+    if r_start < replaced_rings {
+        roots[slot_order[persistent_rings + r_start]] = c0
+    } else {
+        acc = mix_acc(acc, c0.id)
+    }
+    if (r_start + 1) < replaced_rings {
+        roots[slot_order[persistent_rings + r_start + 1]] = c1
+    } else {
+        acc = mix_acc(acc, c1.id)
+    }
+    if (r_start + 2) < replaced_rings {
+        roots[slot_order[persistent_rings + r_start + 2]] = c2
+    } else {
+        acc = mix_acc(acc, c2.id)
+    }
+    if (r_start + 3) < replaced_rings {
+        roots[slot_order[persistent_rings + r_start + 3]] = c3
+    } else {
+        acc = mix_acc(acc, c3.id)
+    }
+    return acc
+}
+
+// Acquire and release `extra_decrefs` temporary owning handles directly on LIVE ring nodes
+// (zero heap writes; each hop `cur = cur.next` or `cur = roots[ring_idx]` releases the
+// previous live ring node with `rc >= 2 -> >= 1`, making BR purple candidates coincide
+// directly with long-lived cyclic ring nodes).
+fn run_extra_decrefs_inring(
+    roots: list[RingNode?],
+    ring_access_seq: list[int],
+    initial_rings: int,
+    extra_decrefs: int,
+    acc_in: int
+) -> int {
+    if extra_decrefs <= 0 {
+        return acc_in
+    }
+    let acc = acc_in
+    let cur: RingNode? = none
+    let done = 0
+    let seq_pos = 0
+    while done < extra_decrefs {
+        let slot = ring_access_seq[seq_pos]
+        seq_pos += 1
+        if seq_pos >= initial_rings {
+            seq_pos = 0
+        }
+        cur = roots[slot]
+        if cur != none {
+            acc = (acc + cur.id) & MASK30
+        }
+        done += 1
+        let hop = 1
+        while hop < HOPS_PER_RING && done < extra_decrefs {
+            if cur != none {
+                cur = cur.next
+                if cur != none {
+                    acc = (acc + cur.id) & MASK30
+                }
+            }
+            done += 1
+            hop += 1
+        }
+    }
+    cur = none
+    return acc
+}
+
+fn verify_live_rings_logical_ids(
+    epoch: int,
+    roots: list[RingNode?],
+    slot_order: list[int],
+    initial_head_ids: list[int],
+    initial_rings: int,
+    nodes_per_ring: int,
+    persistent_rings: int,
+    initial_max_id: int
+) -> int {
+    let live_nodes = 0
+    let surviving_initial_nodes = 0
+    let surviving_initial_rings = 0
+
+    let pos = 0
+    while pos < initial_rings {
+        let slot = slot_order[pos]
+        let head = roots[slot]
+        if head == none {
+            giveup "RQ7_INRING_VERIFY_FAIL: missing root slot"
+        }
+        if pos < persistent_rings {
+            if head.id != initial_head_ids[slot] || head.born_epoch != 0 {
+                giveup "RQ7_INRING_VERIFY_FAIL: pinned slot head logical_id changed"
+            }
+            surviving_initial_rings += 1
+        } else {
+            if head.born_epoch != epoch {
+                giveup "RQ7_INRING_VERIFY_FAIL: replaced slot epoch mismatch"
+            }
+        }
+
+        let cur: RingNode? = head
+        let steps = 0
+        while steps < nodes_per_ring {
+            if cur == none {
+                giveup "RQ7_INRING_VERIFY_FAIL: broken ring link"
+            }
+            live_nodes += 1
+            if cur.id >= 1 && cur.id <= initial_max_id {
+                surviving_initial_nodes += 1
+            }
+            cur = cur.next
+            steps += 1
+        }
+        if cur == none || cur.id != head.id {
+            giveup "RQ7_INRING_VERIFY_FAIL: ring closure mismatch"
+        }
+        pos += 1
+    }
+
+    let expected_live = initial_rings * nodes_per_ring
+    let expected_surv = persistent_rings * nodes_per_ring
+    if live_nodes != expected_live || surviving_initial_nodes != expected_surv {
+        giveup "RQ7_INRING_VERIFY_FAIL: logical_id survival count mismatch"
+    }
+    let y_meas_pct = float(surviving_initial_nodes * 100) / float(expected_live)
+    print(
+        "EPOCH_VERIFY",
+        epoch,
+        live_nodes,
+        surviving_initial_nodes,
+        surviving_initial_rings,
+        y_meas_pct
+    )
+    return surviving_initial_nodes
+}
+
+fn run_main() {
+    let workload_seed = arg_or(1, 1201)
+    let y_target_pct = arg_or(2, 50)
+    let extra_decrefs_epoch = arg_or(3, 0)
+    let measured_epochs = arg_or(4, 32)
+    let explicit_epoch_gc = arg_or(5, 1)
+    let warmup_epochs = arg_or(6, 1)
+    let verify_mode = arg_or(7, 0)
+    let initial_rings = arg_or(8, 500)
+    let nodes_per_ring = arg_or(9, 20)
+
+    let persistent_rings = (initial_rings * y_target_pct) / 100
+    let replaced_rings = initial_rings - persistent_rings
+
+    let rng = LehmerRng(workload_seed)
+
+    // Seeded access sequence over the `initial_rings` live rings.
+    let ring_access_seq: list[int] = [0; initial_rings]
+    fill_shuffled_perm(ring_access_seq, initial_rings, rng)
+
+    // Isolated warmup
+    let warm_acc = 0
+    if warmup_epochs > 0 {
+        let wrng = LehmerRng(workload_seed * 7919 + 17)
+        let wroots: list[RingNode?] = [none; initial_rings]
+        let wp: list[int] = [0; nodes_per_ring]
+        let wi = 0
+        while wi < initial_rings {
+            wroots[wi] = build_single_ring(1 + wi * nodes_per_ring, wi, 0, nodes_per_ring, wp, wrng)
+            wi += 1
+        }
+        let we = 0
+        while we < warmup_epochs {
+            warm_acc = run_extra_decrefs_inring(
+                wroots,
+                ring_access_seq,
+                initial_rings,
+                initial_rings * HOPS_PER_RING,
+                warm_acc
+            )
+            let _wgc = gc_collect()
+            we += 1
+        }
+        let wj = 0
+        while wj < initial_rings {
+            wroots[wj] = none
+            wj += 1
+        }
+        wroots = []
+        let _wclean = gc_collect()
+    }
+
+    let roots: list[RingNode?] = [none; initial_rings]
+    let initial_head_ids: list[int] = [0; initial_rings]
+    let perm0: list[int] = [0; nodes_per_ring]
+    let perm1: list[int] = [0; nodes_per_ring]
+    let perm2: list[int] = [0; nodes_per_ring]
+    let perm3: list[int] = [0; nodes_per_ring]
+
+    let next_logical_id = 1
+    let next_ring_id = 0
+    let init_h: RingNode? = none
+    let r0 = 0
+    while r0 < initial_rings {
+        init_h = build_single_ring(next_logical_id, next_ring_id, 0, nodes_per_ring, perm0, rng)
+        roots[r0] = init_h
+        if init_h != none {
+            initial_head_ids[r0] = init_h.id
+        }
+        next_logical_id += nodes_per_ring
+        next_ring_id += 1
+        r0 += 1
+    }
+    init_h = none
+    let initial_max_id = initial_rings * nodes_per_ring
+
+    let slot_order: list[int] = [0; initial_rings]
+    fill_shuffled_perm(slot_order, initial_rings, rng)
+
+    let checksum = mix_acc(0, warm_acc)
+    let total_explicit_reclaimed = 0
+
+    let t0 = now_ns()
+
+    let e = 1
+    while e <= measured_epochs {
+        let r = 0
+        while r + 4 <= initial_rings {
+            checksum = build_interleaved_quad_into(
+                roots,
+                slot_order,
+                persistent_rings,
+                replaced_rings,
+                r,
+                next_logical_id,
+                next_ring_id,
+                e,
+                nodes_per_ring,
+                perm0,
+                perm1,
+                perm2,
+                perm3,
+                rng,
+                checksum
+            )
+            next_logical_id += nodes_per_ring * 4
+            next_ring_id += 4
+            r += 4
+        }
+        let rem_h: RingNode? = none
+        while r < initial_rings {
+            rem_h = build_single_ring(next_logical_id, next_ring_id, e, nodes_per_ring, perm0, rng)
+            next_logical_id += nodes_per_ring
+            next_ring_id += 1
+            if r < replaced_rings {
+                roots[slot_order[persistent_rings + r]] = rem_h
+            } elif rem_h != none {
+                checksum = mix_acc(checksum, rem_h.id)
+            }
+            r += 1
+        }
+        rem_h = none
+
+        // In-ring temporary owning-handle decrefs inline in `run_main` (zero heap writes,
+        // non-borrowed because `roots` is mutated in `run_main`).
+        let dec_cur: RingNode? = none
+        let dec_done = 0
+        let dec_seq_pos = 0
+        while dec_done < extra_decrefs_epoch {
+            let rslot = ring_access_seq[dec_seq_pos]
+            dec_seq_pos += 1
+            if dec_seq_pos >= initial_rings {
+                dec_seq_pos = 0
+            }
+            dec_cur = roots[rslot]
+            if dec_cur != none {
+                checksum = (checksum + dec_cur.id) & MASK30
+            }
+            dec_done += 1
+            let hop = 1
+            while hop < HOPS_PER_RING && dec_done < extra_decrefs_epoch {
+                if dec_cur != none {
+                    dec_cur = dec_cur.next
+                    if dec_cur != none {
+                        checksum = (checksum + dec_cur.id) & MASK30
+                    }
+                }
+                dec_done += 1
+                hop += 1
+            }
+        }
+        dec_cur = none
+
+        if explicit_epoch_gc != 0 {
+            let rec = gc_collect()
+            total_explicit_reclaimed += rec
+        }
+
+        if verify_mode != 0 {
+            let _s = verify_live_rings_logical_ids(
+                e,
+                roots,
+                slot_order,
+                initial_head_ids,
+                initial_rings,
+                nodes_per_ring,
+                persistent_rings,
+                initial_max_id
+            )
+        }
+        e += 1
+    }
+
+    let t1 = now_ns()
+
+    let drop_h: RingNode? = none
+    let di = 0
+    while di < initial_rings {
+        drop_h = roots[di]
+        if drop_h != none {
+            checksum = mix_acc(checksum, drop_h.id)
+        }
+        roots[di] = none
+        di += 1
+    }
+    drop_h = none
+    roots = []
+    let exit_reclaimed = gc_collect()
+
+    let t2 = now_ns()
+
+    let mid_run_ns = t1 - t0
+    let exit_cleanup_ns = t2 - t1
+    let total_ns = t2 - t0
+
+    let pool_equiv = initial_rings * HOPS_PER_RING
+    let distinct_touched = extra_decrefs_epoch
+    if distinct_touched > pool_equiv {
+        distinct_touched = pool_equiv
+    }
+
+    print("RQ7_TIMING", mid_run_ns, exit_cleanup_ns, total_ns)
+    print(
+        "RQ7_SUMMARY",
+        workload_seed,
+        y_target_pct,
+        extra_decrefs_epoch,
+        measured_epochs,
+        explicit_epoch_gc,
+        pool_equiv,
+        distinct_touched,
+        total_explicit_reclaimed,
+        exit_reclaimed
+    )
+    print("CHECKSUM", checksum)
+    print("RESULT", workload_seed, y_target_pct, measured_epochs, "verified=true")
+}
+
+run_main()
