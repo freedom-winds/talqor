@@ -581,7 +581,7 @@ All 37 existing `RuntimeCounters` fields (`crates/talqor/src/runtime.rs:31-69`, 
 | **3C** | Enforce `LowVerifier` rules R1–R10 (including critical-edge-safe `IndVarBounds` and `LowType` pointer tightening); native LowMIR direct emission in Cranelift and LLVM 18 (`LowMIR coverage = 100%`, `Semantic MIR fallback = 0`, delete `scalar_low_to_backend_mir`); activate full SSCC runtime (pure acyclic `decref`, all store-site barriers, fused `*_set_tagged`, `TAG_TASK` GC integration + `talqor_task_set_awaiting` self-assign fix, `S_new / S_old` with Tarjan survivor classification & fixed-point cascade, `--sscc-diag-cycles`, optional `--sscc-compress-scc`); run randomized cyclic/acyclic/figure-8/self-cycle/`weak` differential stress suite (`allocs == deallocs`, 0 UAF). |
 | **3D** | Retire `ScalarSsaFunction` production track (`0`) and legacy overfitting passes (`json_v15`, `text_len`, `container_v15`); execute full 3-layer ablation (`C0..C3`) on AWFY 9 + `bench/scale/` ($N = 10^3\text{--}10^6$ + `store-heavy` adversarial); verify Phase 3 Exit Gate (`<= 1.05x Clang -O2`, `<= 1.0 MB` binary, `<= 10 MB` `Storage x60` RSS). |
 | **4.0b** | Freeze normative small-step operational semantics and revised mathematical proofs in `formal/sscc/SPEC.md` (and sync ADR 0014): `StoreCopy`/`StoreMove` ARC accounting split, micro-step vs. safe-point atomicity, Theorem 3A ($W(\sigma^*) \subseteq D$ & $D = \emptyset$ branch) vs. Theorem 3B scheduling liveness separation, Deletion-Robust Witness Coverage Theorem ($|W| \ge \tau_{\text{DFVS}}(G)$ + static-immutability boundary), Major-GC `--sscc-compress-fvs` DFS-FVS soundness, and 2-node/4-node `--sscc-compress-scc` counterexample archive. |
-| **Phase 5** | Systematic literature review finalization (`docs/research/literature_review_sscc.md`); 9-module mechanized Lean 4 proof in `formal/sscc/` (`Heap`, `ReferenceCounting`, `CycleCoverage`, `BarrierElimination`, `Collector`, `Soundness`, `Completeness`, `Termination`, `Compression` — zero `sorry`, explicit 3-tier verification boundary) matching `formal/sscc/SPEC.md` 1-to-1; ISMM/OOPSLA manuscript & Zenodo Artifact. |
+| **Phase 5** | 9+ module mechanized Lean 4 proof in `formal/sscc/` (`Heap`, `ReferenceCounting`, `CycleCoverage`, `BarrierElimination`, `Collector`, `Soundness`, `Completeness`, `Termination`, `Compression`, plus Core-IR verifier soundness & observational equivalence — zero `sorry`, explicit 3-tier verification boundary) matching `formal/sscc/SPEC.md` 1-to-1. |
 
 ---
 
@@ -632,17 +632,10 @@ All 37 existing `RuntimeCounters` fields (`crates/talqor/src/runtime.rs:31-69`, 
 
 - `formal/sscc/SPEC.md` (normative **v1.3** small-step operational semantics: E4 receiver external-root anchoring, subtype-closed (I6) & $v_\top$ simulation, Producer–Checker–TCB table + **§4.5 Core-IR R1–R8 checker soundness, observational equivalence & `by decide` tests [E5]**, Unified Theorem 3A, Dirty-Seed Theorem 3C + **§5.5b Cascade-Only Narrow Dirty-Seed Theorem 4B & CE1/CE2 sharpness**, pure-automatic Theorem 3B + Remark 5.1 [E6] + **§5.7 Anti-Inversion Decoupled Theorem 3B-AI**, Deletion-Robust Witness Coverage Theorem + Corollary 4.2 [E1 2-v impossibility & minimal 3-v counterexamples] + **§3.5 General Mixed Coverage without `IsDAG(I)` [4A]**, Major-GC DFS-FVS, and **13-module Lean 4 map [`33,096` LOC, `703` theorems/lemmas (`612` pub, `91` priv), `5,321` audited constants, `C1`–`C14` = `14/14 PASS`]**)
 - `docs/adr/0015-single-inheritance-and-vtable-dispatch.md`
-- `docs/research/2026-12-19-sscc-review/independent_review_and_disposition.md`
-- `docs/research/2026-12-20-phase4-review/independent_review_and_disposition.md` & `talqor_phase4_check.py`
 - `docs/spec/semantics.md` (§1, §4, §7, §16)
 - `docs/adr/0011-owned-runtime-values.md`
 - `docs/adr/0012-ai-better-syntax-and-typed-hir.md`
 - `docs/adr/0013-fixed-object-layout-and-typed-arrays.md`
-- `docs/v18/AI_BETTER_PLAN.md`
-- `docs/v18/CURRENT_STATE.md`
-- `docs/research/2026-12-17-oopsla/core_innovation_research.md`
-- `docs/research/2026-12-17-oopsla/multilang_empirical_calibration.md`
-- `paper/talqor_advice.md` (#1–#6)
 - `crates/talqor/src/mir/mid.rs`, `crates/talqor/src/mir/low.rs`, `crates/talqor/src/mir/opt/ownership_ssa.rs`, `crates/talqor/src/runtime.rs`
 - D. F. Bacon and V. T. Rajan, *"Concurrent Cycle Collection in Reference Counted Systems,"* ECOOP 2001.
 - R. Bodík, R. Gupta, and V. Sarkar, *"ABCD: Eliminating Array Bounds Checks on Demand,"* PLDI 2000.

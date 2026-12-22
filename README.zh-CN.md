@@ -92,7 +92,7 @@ Talqor v1.8 在 [`bench/awfy/`](bench/awfy/README.md) 下提供了自动化、�
   - **Talqor Cranelift AOT**：`talqor build --backend=cranelift -O2`
   - **C++17 原生基线**：GCC 16.2（`-O2 -std=c++17`）与 Clang 18.1（`-O2 -std=c++17`）
   - **Python 基线**：CPython 3.10
-- **基准负载与校验机制**：9 项微基准（`Mandelbrot`、`NBody`、`Sieve`、`Permute`、`Queens`、`Towers`、`Bounce`、`List`、`Storage`），以及在 [`bench/awfy/suite.py`](bench/awfy/suite.py) 中预注册的 5 项 Phase 4 宏基准条目（`Json`、`Havlak`、`CD`、`Richards`、`DeltaBlue`）。每项基准在每次预热和正式计时迭代中均在进程内强校验官方 AWFY 校验和，不一致立即返回非零退出码。
+- **基准负载与校验机制**：全部 14 项 AWFY 基准——9 项微基准（`Mandelbrot`、`NBody`、`Sieve`、`Permute`、`Queens`、`Towers`、`Bounce`、`List`、`Storage`）与 5 项宏基准（`Json`、`Havlak`、`CD`、`Richards`、`DeltaBlue`），统一注册于 [`bench/awfy/suite.py`](bench/awfy/suite.py)。每项基准在每次预热和正式计时迭代中均在进程内强校验官方 AWFY 校验和，不一致立即返回非零退出码。
 - **公平的 LLM Token 统计（[`bench/awfy/tokens.py`](bench/awfy/tokens.py)）**：同时使用 `tiktoken` 的 `o200k_base` 与 `cl100k_base` 双分词器以及去空行/去注释净代码行数（LOC）度量核心算法源码，在 C++、Python 与 Talqor 间对称剔除共享计时框架与随机数模板，并按 v1.8 规范完整保留显式 `self.`。
 
 一键复现命令（需安装 `tiktoken` 与 `matplotlib` 的 Python 3.10+ 环境，例如 `bench/awfy/.venv`）：
@@ -110,7 +110,7 @@ Talqor v1.8 在 [`bench/awfy/`](bench/awfy/README.md) 下提供了自动化、�
   --output bench\awfy\results\pareto_latest.png
 ```
 
-有关 `--suite`、`--benchmarks`、`--lanes` 与自定义编译器路径参数的完整说明请参见 [`bench/awfy/README.md`](bench/awfy/README.md)；v1.2–v1.7 历史内部微基准套件保留在 [`bench/cross/README.md`](bench/cross/README.md)。
+有关 `--suite`、`--benchmarks`、`--lanes` 与自定义编译器路径参数的完整说明请参见 [`bench/awfy/README.md`](bench/awfy/README.md)。
 
 ## 快速上手与 CLI 工作流
 
@@ -260,29 +260,29 @@ stdlib/                   11 个编译期内嵌标准库源码模块（.tq）
 packages/                 10 个第一方 Talqor 原生科学计算与机器学习包
 examples/                 示例程序、语言冒烟测试（test_*.tq）与静态诊断负例（*_fail.tq）
 bench/
-  awfy/                   官方 v1.8 Are We Fast Yet?（性能 x LLM Token）跨语言自动化基准套件
-  cross/                  v1.2-v1.7 历史微基准与性能回归套件
+  awfy/                   Are We Fast Yet?（14 项跨语言）基准套件
+  scale/                  循环回收扩展性、对抗基准与独立影子图校验器
+  real_app/               SSA 编译器 IR 优化引擎基准应用
+  real_app_external/      外部可变对象图基准应用集
+  cost_model/             微观标定与解析成本模型评测脚本
+  rq7/                    减计数密度 × 环寿命二维机制网格评测脚本
+formal/
+  sscc/                   SSCC 形式化操作语义规约（`SPEC.md`）与 13 模块 Lean 4 机械化证明
 tools/
   tree-sitter-talqor/     面向编辑器生态的 Tree-sitter 语法定义与高亮查询（已同步 v1.8 语法）
-paper/                    学术论文与历史版本技术报告
-docs/                     语言规范、v1.8 规划与交接文档、ADR 决策记录、架构说明及历史归档
+docs/                     语言规范与架构决策记录（ADR 0001–0015）
 ```
 
 ## 文档导航
 
-### v1.8（AI-Better）架构与规划
-
-- [`docs/v18/README.md`](docs/v18/README.md) — v1.8 权威文档入口
-- [`docs/v18/PROJECT_OVERVIEW.md`](docs/v18/PROJECT_OVERVIEW.md) — 工作区全景结构、编译流水线、运行时机制与本机工具链说明
-- [`docs/v18/AI_BETTER_PLAN.md`](docs/v18/AI_BETTER_PLAN.md) — v1.8 北极星指标、锁定架构决策与 Phase 0–4 实施路线图
-- [`docs/v18/CURRENT_STATE.md`](docs/v18/CURRENT_STATE.md) — 基线审计、测试清单与 AWFY 实测记录
-
-### 语言规范
+### 语言规范与形式化语义
 
 - [`docs/spec/grammar.md`](docs/spec/grammar.md) — 词法与 EBNF 表层语法权威规范（涵盖 v1.0–v1.8）
 - [`docs/spec/semantics.md`](docs/spec/semantics.md) — 静态类型、所有权、类型推断与运行时冻结语义规范
+- [`formal/sscc/SPEC.md`](formal/sscc/SPEC.md) — 写点式循环回收（SSCC）形式化操作语义与证明规约
+- [`formal/sscc/SSCC.lean`](formal/sscc/SSCC.lean) — SSCC 与 Core-IR 验证器可靠性的 13 模块 Lean 4 机械化证明
 
-### 架构决策记录（ADR 0001–0012）
+### 架构决策记录（ADR 0001–0015）
 
 - [`docs/adr/0001-c-abi-extern-declarations.md`](docs/adr/0001-c-abi-extern-declarations.md)
 - [`docs/adr/0002-llvm-backend-strategy.md`](docs/adr/0002-llvm-backend-strategy.md)
@@ -296,21 +296,13 @@ docs/                     语言规范、v1.8 规划与交接文档、ADR 决策
 - [`docs/adr/0010-ecosystem-format-compatibility.md`](docs/adr/0010-ecosystem-format-compatibility.md)
 - [`docs/adr/0011-owned-runtime-values.md`](docs/adr/0011-owned-runtime-values.md)
 - [`docs/adr/0012-ai-better-syntax-and-typed-hir.md`](docs/adr/0012-ai-better-syntax-and-typed-hir.md)
-
-### 架构设计、生态与 2.0 长期路线
-
-- [`docs/tech/architecture.md`](docs/tech/architecture.md)
-- [`docs/tech/v1-boundary.md`](docs/tech/v1-boundary.md)
-- [`docs/tech/1.1-ecosystem.md`](docs/tech/1.1-ecosystem.md)
-- [`docs/tech/2.0-long-term-goal.md`](docs/tech/2.0-long-term-goal.md)
-- [`docs/tech/2.0-ai-roadmap.md`](docs/tech/2.0-ai-roadmap.md)
-- [`docs/tech/2.0-execution-plan.md`](docs/tech/2.0-execution-plan.md)
-- [`docs/archive/v1/README.md`](docs/archive/v1/README.md)
+- [`docs/adr/0013-fixed-object-layout-and-typed-arrays.md`](docs/adr/0013-fixed-object-layout-and-typed-arrays.md)
+- [`docs/adr/0014-unified-ownership-and-sscc.md`](docs/adr/0014-unified-ownership-and-sscc.md)
+- [`docs/adr/0015-single-inheritance-and-vtable-dispatch.md`](docs/adr/0015-single-inheritance-and-vtable-dispatch.md)
 
 ## 当前限制
 
 - `talqor fmt` 基于 AST 输出规范化 v1.8 代码风格，因尚未实现保留注释的 trivia 格式化，当前遇到含注释文件会拒绝改写。
-- `enum` 当前支持带整数判别值的无载荷（unit）变体；带载荷的标签联合变体（`Variant(T1, T2)`）与 `match` 已在 AST 中预留，计划于 v1.8 Phase 4 落地。
 - 内置参数化容器静态类型当前覆盖 `list[T]`（及可空类型 `T?`）；用户自定义泛型函数/类型以及参数化 `dict[K, V]` / `tuple[...]` 留待后续阶段扩展。
 - 1.x 的 `extern "C"` ABI 保持“仅导入、标量优先”边界，复杂 Talqor 堆容器尚不支持直接跨 C ABI 传递。
 - `brook` 目前为面向本地开发的轻量微框架，提供预声明静态响应路由，尚未开放动态回调 Handler。

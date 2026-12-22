@@ -1,5 +1,6 @@
 target/
 dist/
+.worktrees/
 
 # Build & link artifacts
 *.exe
@@ -11,12 +12,30 @@ dist/
 *.exp
 *.dll
 *.zip
+*.pdf
 *.profraw
 *.profdata
 
-# Benchmark temporary build & fuzz repro artifacts
+# Manuscripts, internal notes, and submission artifacts (local-only)
+paper/
+papers/
+artifact/
+docs/v18/
+docs/research/
+docs/archive/
+docs/tech/
+
+# Benchmark temporary builds, baselines, and result dumps
+bench/baselines/
+bench/cross/
+bench/results_*/
+bench/*/results/
 bench/scale/build/
-bench/scale/results/fuzz_failures/
+bench/scale/build_*/
+bench/cost_model/preregistration*
+bench/cost_model/calibration_micros/calibrated_constants_*.json
+bench/cost_model/calibration_micros/results_*.json
+bench/real_app_external/PREREGISTRATION_DESIGN.md
 
 # Python cache & virtual environments
 .venv/

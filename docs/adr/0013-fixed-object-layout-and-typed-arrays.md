@@ -264,4 +264,3 @@ When an LLM or user omits `weak` on a cyclic object/container graph, a lightweig
 - `docs/adr/0002-llvm-backend-strategy.md`
 - `docs/adr/0011-owned-runtime-values.md`
 - `docs/adr/0012-ai-better-syntax-and-typed-hir.md`
-- `docs/v18/AI_BETTER_PLAN.md`

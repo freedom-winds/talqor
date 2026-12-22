@@ -92,7 +92,7 @@ Talqor v1.8 includes an automated, reproducible **Performance × LLM Token Effic
   - **Talqor Cranelift AOT**: `talqor build --backend=cranelift -O2`
   - **C++17 Native Baselines**: GCC 16.2 (`-O2 -std=c++17`) and Clang 18.1 (`-O2 -std=c++17`)
   - **Python Baseline**: CPython 3.10
-- **Workloads & verification**: 9 microbenchmarks (`Mandelbrot`, `NBody`, `Sieve`, `Permute`, `Queens`, `Towers`, `Bounce`, `List`, `Storage`) plus 5 Phase-4 macrobenchmark entries (`Json`, `Havlak`, `CD`, `Richards`, `DeltaBlue`) declared in [`bench/awfy/suite.py`](bench/awfy/suite.py). Every benchmark verifies its official AWFY checksum in-process on every warmup and measured iteration.
+- **Workloads & verification**: All 14 AWFY benchmarks — 9 microbenchmarks (`Mandelbrot`, `NBody`, `Sieve`, `Permute`, `Queens`, `Towers`, `Bounce`, `List`, `Storage`) and 5 macrobenchmarks (`Json`, `Havlak`, `CD`, `Richards`, `DeltaBlue`) declared in [`bench/awfy/suite.py`](bench/awfy/suite.py). Every benchmark verifies its official AWFY checksum in-process on every warmup and measured iteration.
 - **Fair LLM token accounting ([`bench/awfy/tokens.py`](bench/awfy/tokens.py))**: Measures core algorithm source tokens under both `tiktoken` `o200k_base` and `cl100k_base` alongside stripped non-empty LOC, excluding shared harness and RNG boilerplate identically across C++, Python, and Talqor while preserving explicit `self.` intact.
 
 One-command reproduction (using a Python 3.10+ environment with `tiktoken` and `matplotlib`, such as `bench/awfy/.venv`):
@@ -110,7 +110,7 @@ One-command reproduction (using a Python 3.10+ environment with `tiktoken` and `
   --output bench\awfy\results\pareto_latest.png
 ```
 
-See [`bench/awfy/README.md`](bench/awfy/README.md) for `--suite`, `--benchmarks`, `--lanes`, and custom binary flags, and [`bench/cross/README.md`](bench/cross/README.md) for historical v1.2–v1.7 internal regression suites.
+See [`bench/awfy/README.md`](bench/awfy/README.md) for `--suite`, `--benchmarks`, `--lanes`, and custom binary flags.
 
 ## Getting Started & CLI Workflow
 
@@ -260,29 +260,29 @@ stdlib/                   11 compile-time embedded standard library modules (.tq
 packages/                 10 first-party Talqor-native scientific and ML packages
 examples/                 Example programs, language smoke tests (test_*.tq), and negative diagnostic fixtures (*_fail.tq)
 bench/
-  awfy/                   Official v1.8 Are We Fast Yet? (Performance x LLM Token) cross-language benchmark suite
-  cross/                  Historical v1.2-v1.7 microbenchmark and regression suites
+  awfy/                   Are We Fast Yet? (14-benchmark cross-language) suite
+  scale/                  Cycle-collection scaling, adversarial benchmarks, and shadow-graph oracle
+  real_app/               SSA compiler IR optimization engine benchmark
+  real_app_external/      External mutable-graph application workloads
+  cost_model/             Microbenchmark calibration and analytical cost-model harness
+  rq7/                    2D decrement-density x cycle-lifetime mechanism grid harness
+formal/
+  sscc/                   Operational semantics (`SPEC.md`) and 13-module Lean 4 SSCC mechanization
 tools/
   tree-sitter-talqor/     Tree-sitter grammar and syntax highlighting queries for Talqor (including v1.8 syntax)
-paper/                    Technical papers and release reports
-docs/                     Language specifications, v1.8 planning/handoff docs, ADRs, architecture notes, and historical archives
+docs/                     Language specifications and Architecture Decision Records (ADRs 0001–0015)
 ```
 
 ## Documentation Map
 
-### v1.8 (AI-Better) Architecture & Roadmap
-
-- [`docs/v18/README.md`](docs/v18/README.md) — v1.8 documentation entry point
-- [`docs/v18/PROJECT_OVERVIEW.md`](docs/v18/PROJECT_OVERVIEW.md) — full workspace map, compiler/runtime internals, and toolchain setup
-- [`docs/v18/AI_BETTER_PLAN.md`](docs/v18/AI_BETTER_PLAN.md) — v1.8 North Star metrics, locked architectural decisions, and Phase 0–4 roadmap
-- [`docs/v18/CURRENT_STATE.md`](docs/v18/CURRENT_STATE.md) — baseline audit, test inventory, and AWFY measurements
-
-### Language Specification
+### Language Specification & Formal Semantics
 
 - [`docs/spec/grammar.md`](docs/spec/grammar.md) — normative lexical and EBNF surface grammar (v1.0–v1.8)
 - [`docs/spec/semantics.md`](docs/spec/semantics.md) — frozen static typing, ownership, inference, and runtime semantic rules
+- [`formal/sscc/SPEC.md`](formal/sscc/SPEC.md) — formal operational semantics and proof specification for Store-Site Cycle Collection (SSCC)
+- [`formal/sscc/SSCC.lean`](formal/sscc/SSCC.lean) — mechanized 13-module Lean 4 formalization of SSCC and Core-IR verifier soundness
 
-### Architecture Decision Records (ADRs 0001–0012)
+### Architecture Decision Records (ADRs 0001–0015)
 
 - [`docs/adr/0001-c-abi-extern-declarations.md`](docs/adr/0001-c-abi-extern-declarations.md)
 - [`docs/adr/0002-llvm-backend-strategy.md`](docs/adr/0002-llvm-backend-strategy.md)
@@ -296,21 +296,13 @@ docs/                     Language specifications, v1.8 planning/handoff docs, A
 - [`docs/adr/0010-ecosystem-format-compatibility.md`](docs/adr/0010-ecosystem-format-compatibility.md)
 - [`docs/adr/0011-owned-runtime-values.md`](docs/adr/0011-owned-runtime-values.md)
 - [`docs/adr/0012-ai-better-syntax-and-typed-hir.md`](docs/adr/0012-ai-better-syntax-and-typed-hir.md)
-
-### Architecture, Ecosystem, & Long-Term 2.0 Notes
-
-- [`docs/tech/architecture.md`](docs/tech/architecture.md)
-- [`docs/tech/v1-boundary.md`](docs/tech/v1-boundary.md)
-- [`docs/tech/1.1-ecosystem.md`](docs/tech/1.1-ecosystem.md)
-- [`docs/tech/2.0-long-term-goal.md`](docs/tech/2.0-long-term-goal.md)
-- [`docs/tech/2.0-ai-roadmap.md`](docs/tech/2.0-ai-roadmap.md)
-- [`docs/tech/2.0-execution-plan.md`](docs/tech/2.0-execution-plan.md)
-- [`docs/archive/v1/README.md`](docs/archive/v1/README.md)
+- [`docs/adr/0013-fixed-object-layout-and-typed-arrays.md`](docs/adr/0013-fixed-object-layout-and-typed-arrays.md)
+- [`docs/adr/0014-unified-ownership-and-sscc.md`](docs/adr/0014-unified-ownership-and-sscc.md)
+- [`docs/adr/0015-single-inheritance-and-vtable-dispatch.md`](docs/adr/0015-single-inheritance-and-vtable-dispatch.md)
 
 ## Current Limitations
 
 - `talqor fmt` formats AST structure into canonical v1.8 syntax and currently refuses to rewrite files containing comments until comment-preserving trivia formatting is implemented.
-- `enum` declarations currently lower unit variants with integer discriminants; payload tagged-union variants (`Variant(T1, T2)`) and `match` are reserved in the AST for v1.8 Phase 4.
 - Built-in parameterized container typing currently covers `list[T]` (and nullable `T?`); user-defined generic functions/types and parameterized `dict[K, V]` / `tuple[...]` are deferred.
 - `extern "C"` in 1.x is import-only and scalar-first; complex Talqor heap containers do not cross the C ABI directly.
 - `brook` is a lightweight development helper serving predeclared static routes rather than dynamic callback handlers.

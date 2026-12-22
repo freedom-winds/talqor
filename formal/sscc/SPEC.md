@@ -7,9 +7,6 @@
 - **Companion Documents**:
   - `docs/adr/0014-unified-ownership-and-sscc.md` (architecture, MidMIR/LowMIR contract, Guardrails A/B/C)
   - `docs/adr/0015-single-inheritance-and-vtable-dispatch.md` (single inheritance, static vtable dispatch, §5 subtype-aware `G_T` & `DiffScc`)
-  - `docs/research/2026-12-19-sscc-review/independent_review_and_disposition.md` (first external review findings & v1.0 resolutions)
-  - `docs/research/2026-12-20-phase4-review/independent_review_and_disposition.md` & `talqor_phase4_check.py` (second external review R1–R13 & `1,206,040`-case finite graph check)
-  - `docs/v18/AI_BETTER_PLAN.md` (Phase 5A–5C roadmap & 9-module Lean 4 verification plan)
 
 ---
 
