@@ -131,7 +131,7 @@ static RT_GC_BUDGET_OBJECTS: AtomicU64 = AtomicU64::new(0);
 static RT_GC_BUDGET_BYTES: AtomicU64 = AtomicU64::new(0);
 #[cfg(not(test))]
 static RT_SSCC_CASCADE_MODE: AtomicI64 = AtomicI64::new(SSCC_CASCADE_DIRTY_SEED);
-#[cfg(not(test))]
+#[cfg(all(feature = "runtime-counters", not(test)))]
 static RT_GC_ROUND_LOG_ENABLED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(test)]
@@ -506,14 +506,19 @@ pub fn gc_round_log_enabled() -> bool {
     {
         TEST_RT_GC_ROUND_LOG_ENABLED.with(Cell::get)
     }
-    #[cfg(not(test))]
+    #[cfg(all(feature = "runtime-counters", not(test)))]
     {
         RT_GC_ROUND_LOG_ENABLED.load(Ordering::Relaxed)
     }
+    #[cfg(not(any(feature = "runtime-counters", test)))]
+    {
+        false
+    }
 }
 
+#[cfg(any(feature = "runtime-counters", test))]
 fn gc_round_log_set_enabled(enabled: bool) {
-    #[cfg(not(test))]
+    #[cfg(all(feature = "runtime-counters", not(test)))]
     RT_GC_ROUND_LOG_ENABLED.store(enabled, Ordering::Relaxed);
     #[cfg(test)]
     TEST_RT_GC_ROUND_LOG_ENABLED.with(|c| c.set(enabled));
@@ -1454,6 +1459,37 @@ pub struct RuntimeCounters {
     pub gc_exit_cleanup_reclaimed_bytes: u64,
 }
 
+#[cfg(any(feature = "runtime-counters", test))]
+type CounterAtomicU64 = AtomicU64;
+
+#[cfg(not(any(feature = "runtime-counters", test)))]
+struct StrippedCounter;
+
+#[cfg(not(any(feature = "runtime-counters", test)))]
+impl StrippedCounter {
+    const fn new(_: u64) -> Self {
+        Self
+    }
+    #[inline(always)]
+    fn load(&self, _: Ordering) -> u64 {
+        0
+    }
+    #[inline(always)]
+    fn store(&self, _: u64, _: Ordering) {}
+    #[inline(always)]
+    fn fetch_add(&self, _: u64, _: Ordering) -> u64 {
+        0
+    }
+    #[inline(always)]
+    fn fetch_max(&self, _: u64, _: Ordering) -> u64 {
+        0
+    }
+}
+
+#[cfg(not(any(feature = "runtime-counters", test)))]
+type CounterAtomicU64 = StrippedCounter;
+
+#[cfg(any(feature = "runtime-counters", test))]
 static RUNTIME_COUNTERS_ENABLED: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
 static RUNTIME_COUNTER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -1473,136 +1509,149 @@ std::thread_local! {
     // reset/snapshot lock. Production binaries retain the process-wide flag.
     static TEST_RUNTIME_COUNTERS_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
-static ALLOCATION_COUNT: AtomicU64 = AtomicU64::new(0);
-static ALLOCATION_BYTES: AtomicU64 = AtomicU64::new(0);
-static LIST_CAPACITY_GROWS: AtomicU64 = AtomicU64::new(0);
-static BOUNDS_CHECKS: AtomicU64 = AtomicU64::new(0);
-static RUNTIME_INTRINSIC_CALLS: AtomicU64 = AtomicU64::new(0);
-static ARC_RETAIN_CALLS: AtomicU64 = AtomicU64::new(0);
-static ARC_RELEASE_CALLS: AtomicU64 = AtomicU64::new(0);
-static ARC_DEALLOCATIONS: AtomicU64 = AtomicU64::new(0);
-static STRING_ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
-static STRING_BYTES_COPIED: AtomicU64 = AtomicU64::new(0);
-static TASK_ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
-static TASK_ALLOCATION_BYTES: AtomicU64 = AtomicU64::new(0);
-static TASK_POLLS: AtomicU64 = AtomicU64::new(0);
-static TASK_CANCELLATIONS: AtomicU64 = AtomicU64::new(0);
-static READY_AWAIT_FAST_PATH_HITS: AtomicU64 = AtomicU64::new(0);
-static AWAIT_READY_RESULTS: AtomicU64 = AtomicU64::new(0);
-static AWAIT_PENDING_RESULTS: AtomicU64 = AtomicU64::new(0);
-static AWAIT_ERROR_RESULTS: AtomicU64 = AtomicU64::new(0);
-static STRING_BUILDER_GROWS: AtomicU64 = AtomicU64::new(0);
-static TEXT_SINK_APPENDS: AtomicU64 = AtomicU64::new(0);
-static TEXT_SINK_LEN_READS: AtomicU64 = AtomicU64::new(0);
-static TEXT_SINK_CLEARS: AtomicU64 = AtomicU64::new(0);
-static TEXT_MATERIALIZATIONS: AtomicU64 = AtomicU64::new(0);
-static DIRECT_NUMERIC_APPENDS: AtomicU64 = AtomicU64::new(0);
-static STATIC_STRING_VIEW_HITS: AtomicU64 = AtomicU64::new(0);
-static BORROWED_SLICE_HITS: AtomicU64 = AtomicU64::new(0);
-static BORROWED_SLICE_INVALIDATIONS: AtomicU64 = AtomicU64::new(0);
-static TYPED_CONTAINER_HITS: AtomicU64 = AtomicU64::new(0);
-static TYPED_CONTAINER_MATERIALIZATIONS: AtomicU64 = AtomicU64::new(0);
-static FUSED_ELEMENT_LOADS: AtomicU64 = AtomicU64::new(0);
-static RESERVED_LIST_PUSHES: AtomicU64 = AtomicU64::new(0);
-static REGION_ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
-static REGION_ALLOCATION_BYTES: AtomicU64 = AtomicU64::new(0);
-static JSON_LITERAL_SPECIALIZATION_HITS: AtomicU64 = AtomicU64::new(0);
-static SYNC_SHADOW_CLONE_HITS: AtomicU64 = AtomicU64::new(0);
-static TASK_ELISIONS: AtomicU64 = AtomicU64::new(0);
-static NUMERIC_FORMAT_TEMP_STRINGS: AtomicU64 = AtomicU64::new(0);
-static GC_COLLECTS: AtomicU64 = AtomicU64::new(0);
-static GC_CYCLES_RECLAIMED: AtomicU64 = AtomicU64::new(0);
-static GC_TIME_NS: AtomicU64 = AtomicU64::new(0);
-static PURPLE_ENQUEUED: AtomicU64 = AtomicU64::new(0);
-static SSCC_WITNESSES_INSERTED: AtomicU64 = AtomicU64::new(0);
-static SSCC_BARRIERS_EMITTED: AtomicU64 = AtomicU64::new(0);
-static SSCC_BARRIERS_ELIMINATED_DIFFSCC: AtomicU64 = AtomicU64::new(0);
-static SSCC_BARRIERS_ELIMINATED_FRESH: AtomicU64 = AtomicU64::new(0);
-static SSCC_BARRIERS_ELIMINATED_UNIQUE: AtomicU64 = AtomicU64::new(0);
-static SSCC_BARRIERS_ELIMINATED_LEAF: AtomicU64 = AtomicU64::new(0);
-static SSCC_MINOR_COLLECTS: AtomicU64 = AtomicU64::new(0);
-static SSCC_MAJOR_COLLECTS: AtomicU64 = AtomicU64::new(0);
-static SSCC_S_OLD_PEAK: AtomicU64 = AtomicU64::new(0);
-static GC_MAX_PAUSE_NS: AtomicU64 = AtomicU64::new(0);
-static SSCC_DYN_BARRIERS_EXECUTED: AtomicU64 = AtomicU64::new(0);
-static TOTAL_NODES_VISITED: AtomicU64 = AtomicU64::new(0);
-static TOTAL_EDGES_VISITED: AtomicU64 = AtomicU64::new(0);
-static REPEATED_NODE_VISITS: AtomicU64 = AtomicU64::new(0);
-static MAX_SCAN_NODES: AtomicU64 = AtomicU64::new(0);
-static WITNESS_CHECKS: AtomicU64 = AtomicU64::new(0);
-static WITNESS_INSERTIONS: AtomicU64 = AtomicU64::new(0);
-static WITNESS_RETAINED: AtomicU64 = AtomicU64::new(0);
-static GC_TEMP_ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
-static GC_TEMP_BYTES: AtomicU64 = AtomicU64::new(0);
-static TRIAL_TIME_NS: AtomicU64 = AtomicU64::new(0);
-static RESCUE_TIME_NS: AtomicU64 = AtomicU64::new(0);
-static TARJAN_TIME_NS: AtomicU64 = AtomicU64::new(0);
-static CASCADE_FREE_TIME_NS: AtomicU64 = AtomicU64::new(0);
-static SSCC_S_NEW_PEAK: AtomicU64 = AtomicU64::new(0);
-static LIVE_CYCLE_CAPABLE_PEAK: AtomicU64 = AtomicU64::new(0);
-static GC_RECLAIMED_BYTES: AtomicU64 = AtomicU64::new(0);
-static SSCC_MINOR_BACKOFF_DOUBLINGS: AtomicU64 = AtomicU64::new(0);
-static SSCC_MINOR_THRESHOLD_PEAK: AtomicU64 = AtomicU64::new(0);
-static ARC_DECREF_NONZERO: AtomicU64 = AtomicU64::new(0);
-static DECREF_NONZERO_CYCLE_CAPABLE: AtomicU64 = AtomicU64::new(0);
-static DECREF_NONZERO_ACYCLIC: AtomicU64 = AtomicU64::new(0);
-static PURPLE_ALREADY_BUFFERED: AtomicU64 = AtomicU64::new(0);
-static PURPLE_UNBUFFERED_ON_FREE: AtomicU64 = AtomicU64::new(0);
-static SSCC_WITNESS_ALREADY_SET: AtomicU64 = AtomicU64::new(0);
-static SSCC_WITNESS_ACYCLIC_SKIPPED: AtomicU64 = AtomicU64::new(0);
-static SSCC_S_NEW_ENTRY_SUM: AtomicU64 = AtomicU64::new(0);
-static SSCC_S_OLD_ENTRY_SUM: AtomicU64 = AtomicU64::new(0);
-static SSCC_S_NEW_EXIT_SUM: AtomicU64 = AtomicU64::new(0);
-static SSCC_S_OLD_EXIT_SUM: AtomicU64 = AtomicU64::new(0);
-static SSCC_WITNESS_PROMOTIONS: AtomicU64 = AtomicU64::new(0);
-static SSCC_WITNESS_ACYCLIC_DISCARDS: AtomicU64 = AtomicU64::new(0);
-static SSCC_WITNESS_COMPRESSED_DISCARDS: AtomicU64 = AtomicU64::new(0);
-static SSCC_WITNESS_REMOVED_FROM_OLD: AtomicU64 = AtomicU64::new(0);
-static SSCC_FVS_SCCS_REPLACED: AtomicU64 = AtomicU64::new(0);
-static SSCC_FVS_WITNESSES_SAVED: AtomicU64 = AtomicU64::new(0);
-static SSCC_WITNESS_UNBUFFERED_ON_ARC_FREE: AtomicU64 = AtomicU64::new(0);
-static SSCC_WITNESS_UNBUFFERED_ON_WHITE_FREE: AtomicU64 = AtomicU64::new(0);
-static PHASE1_NODES_VISITED: AtomicU64 = AtomicU64::new(0);
-static PHASE1_EDGES_VISITED: AtomicU64 = AtomicU64::new(0);
-static PHASE2_NODES_VISITED: AtomicU64 = AtomicU64::new(0);
-static PHASE2_EDGES_VISITED: AtomicU64 = AtomicU64::new(0);
-static PHASE2B_NODES_VISITED: AtomicU64 = AtomicU64::new(0);
-static PHASE2B_EDGES_VISITED: AtomicU64 = AtomicU64::new(0);
-static PHASE3_WHITE_NODES: AtomicU64 = AtomicU64::new(0);
-static PHASE3_EXTERNAL_RELEASES: AtomicU64 = AtomicU64::new(0);
-static GC_MIDRUN_COLLECTS: AtomicU64 = AtomicU64::new(0);
-static GC_MIDRUN_MINOR_COLLECTS: AtomicU64 = AtomicU64::new(0);
-static GC_MIDRUN_MAJOR_COLLECTS: AtomicU64 = AtomicU64::new(0);
-static GC_MIDRUN_TIME_NS: AtomicU64 = AtomicU64::new(0);
-static GC_MIDRUN_MAX_PAUSE_NS: AtomicU64 = AtomicU64::new(0);
-static GC_MIDRUN_NODES_VISITED: AtomicU64 = AtomicU64::new(0);
-static GC_MIDRUN_EDGES_VISITED: AtomicU64 = AtomicU64::new(0);
-static GC_MIDRUN_CYCLES_RECLAIMED: AtomicU64 = AtomicU64::new(0);
-static GC_MIDRUN_RECLAIMED_BYTES: AtomicU64 = AtomicU64::new(0);
-static GC_EXIT_CLEANUP_COLLECTS: AtomicU64 = AtomicU64::new(0);
-static GC_EXIT_CLEANUP_MINOR_COLLECTS: AtomicU64 = AtomicU64::new(0);
-static GC_EXIT_CLEANUP_MAJOR_COLLECTS: AtomicU64 = AtomicU64::new(0);
-static GC_EXIT_CLEANUP_TIME_NS: AtomicU64 = AtomicU64::new(0);
-static GC_EXIT_CLEANUP_MAX_PAUSE_NS: AtomicU64 = AtomicU64::new(0);
-static GC_EXIT_CLEANUP_NODES_VISITED: AtomicU64 = AtomicU64::new(0);
-static GC_EXIT_CLEANUP_EDGES_VISITED: AtomicU64 = AtomicU64::new(0);
-static GC_EXIT_CLEANUP_CYCLES_RECLAIMED: AtomicU64 = AtomicU64::new(0);
-static GC_EXIT_CLEANUP_RECLAIMED_BYTES: AtomicU64 = AtomicU64::new(0);
+static ALLOCATION_COUNT: CounterAtomicU64 = CounterAtomicU64::new(0);
+static ALLOCATION_BYTES: CounterAtomicU64 = CounterAtomicU64::new(0);
+static LIST_CAPACITY_GROWS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static BOUNDS_CHECKS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static RUNTIME_INTRINSIC_CALLS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static ARC_RETAIN_CALLS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static ARC_RELEASE_CALLS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static ARC_DEALLOCATIONS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static STRING_ALLOCATIONS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static STRING_BYTES_COPIED: CounterAtomicU64 = CounterAtomicU64::new(0);
+static TASK_ALLOCATIONS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static TASK_ALLOCATION_BYTES: CounterAtomicU64 = CounterAtomicU64::new(0);
+static TASK_POLLS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static TASK_CANCELLATIONS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static READY_AWAIT_FAST_PATH_HITS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static AWAIT_READY_RESULTS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static AWAIT_PENDING_RESULTS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static AWAIT_ERROR_RESULTS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static STRING_BUILDER_GROWS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static TEXT_SINK_APPENDS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static TEXT_SINK_LEN_READS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static TEXT_SINK_CLEARS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static TEXT_MATERIALIZATIONS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static DIRECT_NUMERIC_APPENDS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static STATIC_STRING_VIEW_HITS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static BORROWED_SLICE_HITS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static BORROWED_SLICE_INVALIDATIONS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static TYPED_CONTAINER_HITS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static TYPED_CONTAINER_MATERIALIZATIONS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static FUSED_ELEMENT_LOADS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static RESERVED_LIST_PUSHES: CounterAtomicU64 = CounterAtomicU64::new(0);
+static REGION_ALLOCATIONS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static REGION_ALLOCATION_BYTES: CounterAtomicU64 = CounterAtomicU64::new(0);
+static JSON_LITERAL_SPECIALIZATION_HITS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static SYNC_SHADOW_CLONE_HITS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static TASK_ELISIONS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static NUMERIC_FORMAT_TEMP_STRINGS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static GC_COLLECTS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static GC_CYCLES_RECLAIMED: CounterAtomicU64 = CounterAtomicU64::new(0);
+static GC_TIME_NS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static PURPLE_ENQUEUED: CounterAtomicU64 = CounterAtomicU64::new(0);
+static SSCC_WITNESSES_INSERTED: CounterAtomicU64 = CounterAtomicU64::new(0);
+static SSCC_BARRIERS_EMITTED: CounterAtomicU64 = CounterAtomicU64::new(0);
+static SSCC_BARRIERS_ELIMINATED_DIFFSCC: CounterAtomicU64 = CounterAtomicU64::new(0);
+static SSCC_BARRIERS_ELIMINATED_FRESH: CounterAtomicU64 = CounterAtomicU64::new(0);
+static SSCC_BARRIERS_ELIMINATED_UNIQUE: CounterAtomicU64 = CounterAtomicU64::new(0);
+static SSCC_BARRIERS_ELIMINATED_LEAF: CounterAtomicU64 = CounterAtomicU64::new(0);
+static SSCC_MINOR_COLLECTS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static SSCC_MAJOR_COLLECTS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static SSCC_S_OLD_PEAK: CounterAtomicU64 = CounterAtomicU64::new(0);
+static GC_MAX_PAUSE_NS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static SSCC_DYN_BARRIERS_EXECUTED: CounterAtomicU64 = CounterAtomicU64::new(0);
+static TOTAL_NODES_VISITED: CounterAtomicU64 = CounterAtomicU64::new(0);
+static TOTAL_EDGES_VISITED: CounterAtomicU64 = CounterAtomicU64::new(0);
+static REPEATED_NODE_VISITS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static MAX_SCAN_NODES: CounterAtomicU64 = CounterAtomicU64::new(0);
+static WITNESS_CHECKS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static WITNESS_INSERTIONS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static WITNESS_RETAINED: CounterAtomicU64 = CounterAtomicU64::new(0);
+static GC_TEMP_ALLOCATIONS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static GC_TEMP_BYTES: CounterAtomicU64 = CounterAtomicU64::new(0);
+static TRIAL_TIME_NS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static RESCUE_TIME_NS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static TARJAN_TIME_NS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static CASCADE_FREE_TIME_NS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static SSCC_S_NEW_PEAK: CounterAtomicU64 = CounterAtomicU64::new(0);
+static LIVE_CYCLE_CAPABLE_PEAK: CounterAtomicU64 = CounterAtomicU64::new(0);
+static GC_RECLAIMED_BYTES: CounterAtomicU64 = CounterAtomicU64::new(0);
+static SSCC_MINOR_BACKOFF_DOUBLINGS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static SSCC_MINOR_THRESHOLD_PEAK: CounterAtomicU64 = CounterAtomicU64::new(0);
+static ARC_DECREF_NONZERO: CounterAtomicU64 = CounterAtomicU64::new(0);
+static DECREF_NONZERO_CYCLE_CAPABLE: CounterAtomicU64 = CounterAtomicU64::new(0);
+static DECREF_NONZERO_ACYCLIC: CounterAtomicU64 = CounterAtomicU64::new(0);
+static PURPLE_ALREADY_BUFFERED: CounterAtomicU64 = CounterAtomicU64::new(0);
+static PURPLE_UNBUFFERED_ON_FREE: CounterAtomicU64 = CounterAtomicU64::new(0);
+static SSCC_WITNESS_ALREADY_SET: CounterAtomicU64 = CounterAtomicU64::new(0);
+static SSCC_WITNESS_ACYCLIC_SKIPPED: CounterAtomicU64 = CounterAtomicU64::new(0);
+static SSCC_S_NEW_ENTRY_SUM: CounterAtomicU64 = CounterAtomicU64::new(0);
+static SSCC_S_OLD_ENTRY_SUM: CounterAtomicU64 = CounterAtomicU64::new(0);
+static SSCC_S_NEW_EXIT_SUM: CounterAtomicU64 = CounterAtomicU64::new(0);
+static SSCC_S_OLD_EXIT_SUM: CounterAtomicU64 = CounterAtomicU64::new(0);
+static SSCC_WITNESS_PROMOTIONS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static SSCC_WITNESS_ACYCLIC_DISCARDS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static SSCC_WITNESS_COMPRESSED_DISCARDS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static SSCC_WITNESS_REMOVED_FROM_OLD: CounterAtomicU64 = CounterAtomicU64::new(0);
+static SSCC_FVS_SCCS_REPLACED: CounterAtomicU64 = CounterAtomicU64::new(0);
+static SSCC_FVS_WITNESSES_SAVED: CounterAtomicU64 = CounterAtomicU64::new(0);
+static SSCC_WITNESS_UNBUFFERED_ON_ARC_FREE: CounterAtomicU64 = CounterAtomicU64::new(0);
+static SSCC_WITNESS_UNBUFFERED_ON_WHITE_FREE: CounterAtomicU64 = CounterAtomicU64::new(0);
+static PHASE1_NODES_VISITED: CounterAtomicU64 = CounterAtomicU64::new(0);
+static PHASE1_EDGES_VISITED: CounterAtomicU64 = CounterAtomicU64::new(0);
+static PHASE2_NODES_VISITED: CounterAtomicU64 = CounterAtomicU64::new(0);
+static PHASE2_EDGES_VISITED: CounterAtomicU64 = CounterAtomicU64::new(0);
+static PHASE2B_NODES_VISITED: CounterAtomicU64 = CounterAtomicU64::new(0);
+static PHASE2B_EDGES_VISITED: CounterAtomicU64 = CounterAtomicU64::new(0);
+static PHASE3_WHITE_NODES: CounterAtomicU64 = CounterAtomicU64::new(0);
+static PHASE3_EXTERNAL_RELEASES: CounterAtomicU64 = CounterAtomicU64::new(0);
+static GC_MIDRUN_COLLECTS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static GC_MIDRUN_MINOR_COLLECTS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static GC_MIDRUN_MAJOR_COLLECTS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static GC_MIDRUN_TIME_NS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static GC_MIDRUN_MAX_PAUSE_NS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static GC_MIDRUN_NODES_VISITED: CounterAtomicU64 = CounterAtomicU64::new(0);
+static GC_MIDRUN_EDGES_VISITED: CounterAtomicU64 = CounterAtomicU64::new(0);
+static GC_MIDRUN_CYCLES_RECLAIMED: CounterAtomicU64 = CounterAtomicU64::new(0);
+static GC_MIDRUN_RECLAIMED_BYTES: CounterAtomicU64 = CounterAtomicU64::new(0);
+static GC_EXIT_CLEANUP_COLLECTS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static GC_EXIT_CLEANUP_MINOR_COLLECTS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static GC_EXIT_CLEANUP_MAJOR_COLLECTS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static GC_EXIT_CLEANUP_TIME_NS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static GC_EXIT_CLEANUP_MAX_PAUSE_NS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static GC_EXIT_CLEANUP_NODES_VISITED: CounterAtomicU64 = CounterAtomicU64::new(0);
+static GC_EXIT_CLEANUP_EDGES_VISITED: CounterAtomicU64 = CounterAtomicU64::new(0);
+static GC_EXIT_CLEANUP_CYCLES_RECLAIMED: CounterAtomicU64 = CounterAtomicU64::new(0);
+static GC_EXIT_CLEANUP_RECLAIMED_BYTES: CounterAtomicU64 = CounterAtomicU64::new(0);
 
+#[inline(always)]
 pub fn runtime_counters_set_enabled(enabled: bool) {
-    RUNTIME_COUNTERS_ENABLED.store(enabled, Ordering::Relaxed);
-    #[cfg(test)]
-    TEST_RUNTIME_COUNTERS_ENABLED.with(|value| value.set(enabled));
+    #[cfg(any(feature = "runtime-counters", test))]
+    {
+        RUNTIME_COUNTERS_ENABLED.store(enabled, Ordering::Relaxed);
+        #[cfg(test)]
+        TEST_RUNTIME_COUNTERS_ENABLED.with(|value| value.set(enabled));
+    }
+    #[cfg(not(any(feature = "runtime-counters", test)))]
+    {
+        let _ = enabled;
+    }
 }
 
+#[inline(always)]
 pub fn runtime_counters_enabled() -> bool {
     #[cfg(test)]
     {
         return TEST_RUNTIME_COUNTERS_ENABLED.with(std::cell::Cell::get);
     }
-    #[cfg(not(test))]
+    #[cfg(all(feature = "runtime-counters", not(test)))]
     {
         RUNTIME_COUNTERS_ENABLED.load(Ordering::Relaxed)
+    }
+    #[cfg(not(any(feature = "runtime-counters", test)))]
+    {
+        false
     }
 }
 
@@ -1747,11 +1796,14 @@ pub fn runtime_counters_reset() {
     GC_EXIT_CLEANUP_EDGES_VISITED.store(0, Ordering::Relaxed);
     GC_EXIT_CLEANUP_CYCLES_RECLAIMED.store(0, Ordering::Relaxed);
     GC_EXIT_CLEANUP_RECLAIMED_BYTES.store(0, Ordering::Relaxed);
-    let _ = GC_PAUSE_SAMPLES_NS.try_with(|v| v.borrow_mut().clear());
-    let _ = GC_MIDRUN_PAUSE_SAMPLES_NS.try_with(|v| v.borrow_mut().clear());
-    let _ = GC_EXIT_CLEANUP_PAUSE_SAMPLES_NS.try_with(|v| v.borrow_mut().clear());
-    let _ = GC_ROUND_LOG_SEQ.try_with(|c| c.set(0));
-    let _ = GC_SEEN_NODES.try_with(|s| s.borrow_mut().clear());
+    #[cfg(any(feature = "runtime-counters", test))]
+    {
+        let _ = GC_PAUSE_SAMPLES_NS.try_with(|v| v.borrow_mut().clear());
+        let _ = GC_MIDRUN_PAUSE_SAMPLES_NS.try_with(|v| v.borrow_mut().clear());
+        let _ = GC_EXIT_CLEANUP_PAUSE_SAMPLES_NS.try_with(|v| v.borrow_mut().clear());
+        let _ = GC_ROUND_LOG_SEQ.try_with(|c| c.set(0));
+        let _ = GC_SEEN_NODES.try_with(|s| s.borrow_mut().clear());
+    }
 }
 
 fn compute_pause_quantiles_ns(samples: &[u64]) -> (u64, u64, u64) {
@@ -1772,25 +1824,39 @@ fn compute_pause_quantiles_ns(samples: &[u64]) -> (u64, u64, u64) {
 
 /// Snapshot raw per-round GC pause durations in nanoseconds: `(all, midrun, exit_cleanup)`.
 pub fn runtime_gc_pause_samples_ns() -> (Vec<u64>, Vec<u64>, Vec<u64>) {
-    let all = GC_PAUSE_SAMPLES_NS
-        .try_with(|v| v.borrow().clone())
-        .unwrap_or_default();
-    let midrun = GC_MIDRUN_PAUSE_SAMPLES_NS
-        .try_with(|v| v.borrow().clone())
-        .unwrap_or_default();
-    let exit_cleanup = GC_EXIT_CLEANUP_PAUSE_SAMPLES_NS
-        .try_with(|v| v.borrow().clone())
-        .unwrap_or_default();
-    (all, midrun, exit_cleanup)
+    #[cfg(any(feature = "runtime-counters", test))]
+    {
+        let all = GC_PAUSE_SAMPLES_NS
+            .try_with(|v| v.borrow().clone())
+            .unwrap_or_default();
+        let midrun = GC_MIDRUN_PAUSE_SAMPLES_NS
+            .try_with(|v| v.borrow().clone())
+            .unwrap_or_default();
+        let exit_cleanup = GC_EXIT_CLEANUP_PAUSE_SAMPLES_NS
+            .try_with(|v| v.borrow().clone())
+            .unwrap_or_default();
+        (all, midrun, exit_cleanup)
+    }
+    #[cfg(not(any(feature = "runtime-counters", test)))]
+    {
+        (Vec::new(), Vec::new(), Vec::new())
+    }
 }
 
-#[inline]
+#[inline(always)]
 fn record_gc_pause_ns(ns: u64, is_midrun: bool) {
-    let _ = GC_PAUSE_SAMPLES_NS.try_with(|v| v.borrow_mut().push(ns));
-    if is_midrun {
-        let _ = GC_MIDRUN_PAUSE_SAMPLES_NS.try_with(|v| v.borrow_mut().push(ns));
-    } else {
-        let _ = GC_EXIT_CLEANUP_PAUSE_SAMPLES_NS.try_with(|v| v.borrow_mut().push(ns));
+    #[cfg(any(feature = "runtime-counters", test))]
+    {
+        let _ = GC_PAUSE_SAMPLES_NS.try_with(|v| v.borrow_mut().push(ns));
+        if is_midrun {
+            let _ = GC_MIDRUN_PAUSE_SAMPLES_NS.try_with(|v| v.borrow_mut().push(ns));
+        } else {
+            let _ = GC_EXIT_CLEANUP_PAUSE_SAMPLES_NS.try_with(|v| v.borrow_mut().push(ns));
+        }
+    }
+    #[cfg(not(any(feature = "runtime-counters", test)))]
+    {
+        let _ = (ns, is_midrun);
     }
 }
 
@@ -2281,6 +2347,13 @@ pub fn runtime_counters_json() -> String {
 
 #[no_mangle]
 pub extern "C" fn talqor_runtime_counters_enable(enabled: i64) {
+    #[cfg(not(any(feature = "runtime-counters", test)))]
+    if enabled != 0 {
+        eprintln!(
+            "error: runtime counters are compiled out in this build; rebuild with --features runtime-counters"
+        );
+        std::process::exit(1);
+    }
     runtime_counters_set_enabled(enabled != 0);
 }
 
@@ -2320,41 +2393,67 @@ pub extern "C" fn talqor_rt_record_sscc_compile_stats(
     }
 }
 
-fn counter_add(counter: &AtomicU64, amount: u64) {
+#[inline(always)]
+fn counter_add(counter: &CounterAtomicU64, amount: u64) {
+    #[cfg(any(feature = "runtime-counters", test))]
     if runtime_counters_enabled() {
         counter.fetch_add(amount, Ordering::Relaxed);
     }
+    #[cfg(not(any(feature = "runtime-counters", test)))]
+    {
+        let _ = (counter, amount);
+    }
 }
 
-fn counter_inc(counter: &AtomicU64) {
+#[inline(always)]
+fn counter_inc(counter: &CounterAtomicU64) {
     counter_add(counter, 1);
 }
 
-fn counter_max(counter: &AtomicU64, value: u64) {
+#[inline(always)]
+fn counter_max(counter: &CounterAtomicU64, value: u64) {
+    #[cfg(any(feature = "runtime-counters", test))]
     if runtime_counters_enabled() {
         counter.fetch_max(value, Ordering::Relaxed);
+    }
+    #[cfg(not(any(feature = "runtime-counters", test)))]
+    {
+        let _ = (counter, value);
     }
 }
 
 #[inline(always)]
 fn note_decref_nonzero_enabled(cycle_capable: bool) {
-    ARC_DECREF_NONZERO.fetch_add(1, Ordering::Relaxed);
-    if cycle_capable {
-        DECREF_NONZERO_CYCLE_CAPABLE.fetch_add(1, Ordering::Relaxed);
-    } else {
-        DECREF_NONZERO_ACYCLIC.fetch_add(1, Ordering::Relaxed);
+    #[cfg(any(feature = "runtime-counters", test))]
+    {
+        ARC_DECREF_NONZERO.fetch_add(1, Ordering::Relaxed);
+        if cycle_capable {
+            DECREF_NONZERO_CYCLE_CAPABLE.fetch_add(1, Ordering::Relaxed);
+        } else {
+            DECREF_NONZERO_ACYCLIC.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    #[cfg(not(any(feature = "runtime-counters", test)))]
+    {
+        let _ = cycle_capable;
     }
 }
 
 #[inline(always)]
 fn note_decref_nonzero(cycle_capable: bool) {
+    #[cfg(any(feature = "runtime-counters", test))]
     if runtime_counters_enabled() {
         note_decref_nonzero_enabled(cycle_capable);
+    }
+    #[cfg(not(any(feature = "runtime-counters", test)))]
+    {
+        let _ = cycle_capable;
     }
 }
 
 #[inline(always)]
 fn gc_counters_note_node_freed(key: (i64, usize)) {
+    #[cfg(any(feature = "runtime-counters", test))]
     if runtime_counters_enabled() {
         let _ = GC_SEEN_NODES.try_with(|s| {
             let mut seen = s.borrow_mut();
@@ -2362,6 +2461,10 @@ fn gc_counters_note_node_freed(key: (i64, usize)) {
                 seen.remove(&key);
             }
         });
+    }
+    #[cfg(not(any(feature = "runtime-counters", test)))]
+    {
+        let _ = key;
     }
 }
 
@@ -2408,29 +2511,48 @@ fn elapsed_ns_u64(t0: Instant) -> u64 {
     t0.elapsed().as_nanos().min(u64::MAX as u128) as u64
 }
 
+#[inline(always)]
 fn note_arc_deallocation() {
     counter_inc(&ARC_DEALLOCATIONS);
 }
 
+#[inline(always)]
 fn note_allocation(bytes: usize) {
+    #[cfg(any(feature = "runtime-counters", test))]
     if runtime_counters_enabled() {
         ALLOCATION_COUNT.fetch_add(1, Ordering::Relaxed);
         ALLOCATION_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
     }
+    #[cfg(not(any(feature = "runtime-counters", test)))]
+    {
+        let _ = bytes;
+    }
 }
 
+#[inline(always)]
 fn note_string_allocation(bytes: usize) {
+    #[cfg(any(feature = "runtime-counters", test))]
     if runtime_counters_enabled() {
         STRING_ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
         note_allocation(size_of::<String>() + bytes);
     }
+    #[cfg(not(any(feature = "runtime-counters", test)))]
+    {
+        let _ = bytes;
+    }
 }
 
+#[inline(always)]
 fn note_task_allocation(bytes: usize) {
+    #[cfg(any(feature = "runtime-counters", test))]
     if runtime_counters_enabled() {
         TASK_ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
         TASK_ALLOCATION_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
         note_allocation(bytes);
+    }
+    #[cfg(not(any(feature = "runtime-counters", test)))]
+    {
+        let _ = bytes;
     }
 }
 
@@ -6382,16 +6504,26 @@ pub extern "C" fn talqor_intrinsic_string_builder_new(capacity: i64) -> i64 {
     })) as i64
 }
 
+#[cfg(any(feature = "runtime-counters", test))]
+#[inline(always)]
 fn note_builder_growth(before_capacity: usize, after_capacity: usize) {
     if after_capacity > before_capacity {
         counter_inc(&STRING_BUILDER_GROWS);
     }
 }
 
+#[inline(always)]
 fn note_builder_append(before_capacity: usize, after_capacity: usize, appended_bytes: usize) {
-    note_builder_growth(before_capacity, after_capacity);
-    counter_inc(&TEXT_SINK_APPENDS);
-    counter_add(&STRING_BYTES_COPIED, appended_bytes as u64);
+    #[cfg(any(feature = "runtime-counters", test))]
+    {
+        note_builder_growth(before_capacity, after_capacity);
+        counter_inc(&TEXT_SINK_APPENDS);
+        counter_add(&STRING_BYTES_COPIED, appended_bytes as u64);
+    }
+    #[cfg(not(any(feature = "runtime-counters", test)))]
+    {
+        let _ = (before_capacity, after_capacity, appended_bytes);
+    }
 }
 
 fn mutable_builder(builder: i64) -> i64 {
@@ -6870,10 +7002,14 @@ thread_local! {
     static SSCC_DIAG: RefCell<WitnessDiagRegistry> =
         RefCell::new(WitnessDiagRegistry::default());
     // Counter-only live-node set for slab-reuse-safe `repeated_node_visits` tracking.
+    #[cfg(any(feature = "runtime-counters", test))]
     static GC_SEEN_NODES: RefCell<SsccKeySet> = RefCell::new(SsccKeySet::default());
     // Counter-only per-round pause duration samples (ns), split into all / mid-run / exit-cleanup.
+    #[cfg(any(feature = "runtime-counters", test))]
     static GC_PAUSE_SAMPLES_NS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    #[cfg(any(feature = "runtime-counters", test))]
     static GC_MIDRUN_PAUSE_SAMPLES_NS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    #[cfg(any(feature = "runtime-counters", test))]
     static GC_EXIT_CLEANUP_PAUSE_SAMPLES_NS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
     // Step 3d dirty-seed tracking for component-scoped Major GC cascades (zero cost outside Step 3d).
     static TRACKING_CASCADE_RELEASES: Cell<bool> = const { Cell::new(false) };
@@ -6887,7 +7023,9 @@ thread_local! {
     static ORACLE_LAST_STEP_ID: Cell<i64> = const { Cell::new(0) };
     static ORACLE_LOG_SINK: RefCell<OracleLogSink> = const { RefCell::new(OracleLogSink::Disabled) };
     // Opt-in per-round GC telemetry log (`TALQOR_GC_ROUND_LOG=<path|stderr>`, Phase 5B-2).
+    #[cfg(any(feature = "runtime-counters", test))]
     static GC_ROUND_LOG_SEQ: Cell<u64> = const { Cell::new(0) };
+    #[cfg(any(feature = "runtime-counters", test))]
     static GC_ROUND_LOG_SINK: RefCell<OracleLogSink> = const { RefCell::new(OracleLogSink::Disabled) };
     static LIVE_CYCLE_CAPABLE_OBJECTS: Cell<usize> = const { Cell::new(0) };
     static TOTAL_CYCLE_CAPABLE_ALLOCS: Cell<u64> = const { Cell::new(0) };
@@ -6928,6 +7066,7 @@ impl GcTriggerKind {
         matches!(self, Self::AutoMidRun)
     }
 
+    #[cfg(any(feature = "runtime-counters", test))]
     #[inline(always)]
     const fn as_str(self) -> &'static str {
         match self {
@@ -7141,31 +7280,39 @@ pub fn oracle_reset_and_disable() {
 }
 
 pub fn gc_round_log_configure(target: &str) {
-    let sink = if target == "stderr" {
-        OracleLogSink::Stderr
-    } else {
-        match std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(target)
-        {
-            Ok(f) => OracleLogSink::File(f),
-            Err(err) => {
-                eprintln!(
-                    "warning: failed to open TALQOR_GC_ROUND_LOG='{}': {}",
-                    target, err
-                );
-                return;
+    #[cfg(any(feature = "runtime-counters", test))]
+    {
+        let sink = if target == "stderr" {
+            OracleLogSink::Stderr
+        } else {
+            match std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(target)
+            {
+                Ok(f) => OracleLogSink::File(f),
+                Err(err) => {
+                    eprintln!(
+                        "warning: failed to open TALQOR_GC_ROUND_LOG='{}': {}",
+                        target, err
+                    );
+                    return;
+                }
             }
-        }
-    };
-    let _ = GC_ROUND_LOG_SINK.try_with(|s| *s.borrow_mut() = sink);
-    let _ = GC_ROUND_LOG_SEQ.try_with(|c| c.set(0));
-    gc_round_log_set_enabled(true);
+        };
+        let _ = GC_ROUND_LOG_SINK.try_with(|s| *s.borrow_mut() = sink);
+        let _ = GC_ROUND_LOG_SEQ.try_with(|c| c.set(0));
+        gc_round_log_set_enabled(true);
+    }
+    #[cfg(not(any(feature = "runtime-counters", test)))]
+    {
+        let _ = target;
+    }
 }
 
 pub fn gc_round_log_configure_from_env() {
+    #[cfg(any(feature = "runtime-counters", test))]
     if let Ok(path) = std::env::var("TALQOR_GC_ROUND_LOG") {
         let trimmed = path.trim();
         if !trimmed.is_empty() {
@@ -7175,9 +7322,12 @@ pub fn gc_round_log_configure_from_env() {
 }
 
 pub fn gc_round_log_disable() {
-    gc_round_log_set_enabled(false);
-    let _ = GC_ROUND_LOG_SINK.try_with(|s| *s.borrow_mut() = OracleLogSink::Disabled);
-    let _ = GC_ROUND_LOG_SEQ.try_with(|c| c.set(0));
+    #[cfg(any(feature = "runtime-counters", test))]
+    {
+        gc_round_log_set_enabled(false);
+        let _ = GC_ROUND_LOG_SINK.try_with(|s| *s.borrow_mut() = OracleLogSink::Disabled);
+        let _ = GC_ROUND_LOG_SEQ.try_with(|c| c.set(0));
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -7192,6 +7342,7 @@ struct GcCollectOutcome {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline(always)]
 fn gc_round_log_emit(
     kind: &str,
     trigger: GcTriggerKind,
@@ -7205,51 +7356,70 @@ fn gc_round_log_emit(
     pause_ns: u64,
     minor_threshold_after: usize,
 ) {
-    if !gc_round_log_enabled() {
-        return;
-    }
-    let seq = GC_ROUND_LOG_SEQ
-        .try_with(|c| {
-            let next = c.get().saturating_add(1);
-            c.set(next);
-            next
-        })
-        .unwrap_or(0);
-    let mut line = String::with_capacity(288);
-    let _ = write!(
-        line,
-        "{{\"gc_seq\":{},\"kind\":\"{}\",\"trigger\":\"{}\",\"alloc_idx\":{},\"live_before\":{},\"s_new_before\":{},\"s_old_before\":{},\"s_new_after\":{},\"s_old_after\":{},\"nodes_visited\":{},\"edges_visited\":{},\"repeated_node_visits\":{},\"reclaimed_nodes\":{},\"reclaimed_bytes\":{},\"cascade_rounds\":{},\"pause_ns\":{},\"minor_threshold_after\":{}}}",
-        seq,
-        kind,
-        trigger.as_str(),
-        alloc_idx,
-        live_before,
-        s_new_before,
-        s_old_before,
-        s_new_after,
-        s_old_after,
-        outcome.nodes_visited,
-        outcome.edges_visited,
-        outcome.repeated_node_visits,
-        outcome.reclaimed_nodes,
-        outcome.reclaimed_bytes,
-        outcome.cascade_rounds,
-        pause_ns,
-        minor_threshold_after,
-    );
-    let _ = GC_ROUND_LOG_SINK.try_with(|s| {
-        use std::io::Write as _;
-        match &mut *s.borrow_mut() {
-            OracleLogSink::Disabled => {}
-            OracleLogSink::Stderr => {
-                eprintln!("{}", line);
-            }
-            OracleLogSink::File(f) => {
-                let _ = writeln!(f, "{}", line);
-                let _ = f.flush();
-            }
+    #[cfg(any(feature = "runtime-counters", test))]
+    {
+        if !gc_round_log_enabled() {
+            return;
         }
-    });
+        let seq = GC_ROUND_LOG_SEQ
+            .try_with(|c| {
+                let next = c.get().saturating_add(1);
+                c.set(next);
+                next
+            })
+            .unwrap_or(0);
+        let mut line = String::with_capacity(288);
+        let _ = write!(
+            line,
+            "{{\"gc_seq\":{},\"kind\":\"{}\",\"trigger\":\"{}\",\"alloc_idx\":{},\"live_before\":{},\"s_new_before\":{},\"s_old_before\":{},\"s_new_after\":{},\"s_old_after\":{},\"nodes_visited\":{},\"edges_visited\":{},\"repeated_node_visits\":{},\"reclaimed_nodes\":{},\"reclaimed_bytes\":{},\"cascade_rounds\":{},\"pause_ns\":{},\"minor_threshold_after\":{}}}",
+            seq,
+            kind,
+            trigger.as_str(),
+            alloc_idx,
+            live_before,
+            s_new_before,
+            s_old_before,
+            s_new_after,
+            s_old_after,
+            outcome.nodes_visited,
+            outcome.edges_visited,
+            outcome.repeated_node_visits,
+            outcome.reclaimed_nodes,
+            outcome.reclaimed_bytes,
+            outcome.cascade_rounds,
+            pause_ns,
+            minor_threshold_after,
+        );
+        let _ = GC_ROUND_LOG_SINK.try_with(|s| {
+            use std::io::Write as _;
+            match &mut *s.borrow_mut() {
+                OracleLogSink::Disabled => {}
+                OracleLogSink::Stderr => {
+                    eprintln!("{}", line);
+                }
+                OracleLogSink::File(f) => {
+                    let _ = writeln!(f, "{}", line);
+                    let _ = f.flush();
+                }
+            }
+        });
+    }
+    #[cfg(not(any(feature = "runtime-counters", test)))]
+    {
+        let _ = (
+            kind,
+            trigger,
+            alloc_idx,
+            live_before,
+            s_new_before,
+            s_old_before,
+            s_new_after,
+            s_old_after,
+            outcome,
+            pause_ns,
+            minor_threshold_after,
+        );
+    }
 }
 
 #[inline(always)]
@@ -8821,6 +8991,10 @@ fn build_gc_subgraph_csr(
 /// Phase 2 Rescue Black directly over contiguous `GcSubgraphCsr` (zero hash lookups, zero edge callbacks).
 /// Returns `(live_count, edges_traversed, rescue_queue)`.
 fn rescue_black_csr(csr: &mut GcSubgraphCsr, profiling: bool) -> (usize, u64, Vec<u32>) {
+    #[cfg(not(any(feature = "runtime-counters", test)))]
+    let _ = profiling;
+    #[cfg(not(any(feature = "runtime-counters", test)))]
+    let profiling = false;
     let n = csr.nodes.len();
     let mut rescue_queue: Vec<u32> = Vec::new();
     let mut live_count: usize = 0;
@@ -9186,6 +9360,10 @@ fn run_sscc_collect_csr_rounds(
     profiling: bool,
     round_log: bool,
 ) -> GcCollectOutcome {
+    #[cfg(not(any(feature = "runtime-counters", test)))]
+    let _ = (profiling, round_log);
+    #[cfg(not(any(feature = "runtime-counters", test)))]
+    let (profiling, round_log) = (false, false);
     struct CascadeTrackGuard;
     impl Drop for CascadeTrackGuard {
         fn drop(&mut self) {
@@ -9239,6 +9417,7 @@ fn run_sscc_collect_csr_rounds(
         let mut p2_edges: u64 = 0;
         let mut p2b_nodes: u64 = 0;
         let mut p2b_edges: u64 = 0;
+        #[allow(unused_mut)]
         let mut round_repeated: u64 = 0;
         let mut round_temp_allocs: u64 = 0;
         let mut round_temp_bytes: u64 = 0;
@@ -9274,6 +9453,7 @@ fn run_sscc_collect_csr_rounds(
             if profiling {
                 MAX_SCAN_NODES.fetch_max(vlen, Ordering::Relaxed);
             }
+            #[cfg(any(feature = "runtime-counters", test))]
             GC_SEEN_NODES.with(|s| {
                 let mut seen = s.borrow_mut();
                 for &node in &csr.nodes {
@@ -9584,6 +9764,10 @@ fn run_sscc_collect_legacy_rounds(
     profiling: bool,
     round_log: bool,
 ) -> GcCollectOutcome {
+    #[cfg(not(any(feature = "runtime-counters", test)))]
+    let _ = (profiling, round_log);
+    #[cfg(not(any(feature = "runtime-counters", test)))]
+    let (profiling, round_log) = (false, false);
     let mut outcome = GcCollectOutcome::default();
     let track_stats = profiling || round_log;
 
@@ -9619,6 +9803,7 @@ fn run_sscc_collect_legacy_rounds(
         let mut p2_edges: u64 = 0;
         let mut p2b_nodes: u64 = 0;
         let mut p2b_edges: u64 = 0;
+        #[allow(unused_mut)]
         let mut round_repeated: u64 = 0;
         let mut round_temp_allocs: u64 = 0;
         let mut round_temp_bytes: u64 = 0;
@@ -9683,6 +9868,7 @@ fn run_sscc_collect_legacy_rounds(
                 MAX_SCAN_NODES.fetch_max(vlen, Ordering::Relaxed);
                 gc_temp_deque_cap(&bfs_queue, &mut round_temp_allocs, &mut round_temp_bytes);
             }
+            #[cfg(any(feature = "runtime-counters", test))]
             GC_SEEN_NODES.with(|s| {
                 let mut seen = s.borrow_mut();
                 for &node in visited.keys() {
@@ -9970,6 +10156,10 @@ fn run_sscc_collect_legacy_rounds(
 }
 
 fn run_br_collect_csr_rounds(profiling: bool, round_log: bool) -> GcCollectOutcome {
+    #[cfg(not(any(feature = "runtime-counters", test)))]
+    let _ = (profiling, round_log);
+    #[cfg(not(any(feature = "runtime-counters", test)))]
+    let (profiling, round_log) = (false, false);
     let mut outcome = GcCollectOutcome::default();
     let track_stats = profiling || round_log;
 
@@ -9995,6 +10185,7 @@ fn run_br_collect_csr_rounds(profiling: bool, round_log: bool) -> GcCollectOutco
         let mut p1_edges: u64 = 0;
         let mut p2_nodes: u64 = 0;
         let mut p2_edges: u64 = 0;
+        #[allow(unused_mut)]
         let mut round_repeated: u64 = 0;
         let mut round_temp_allocs: u64 = 0;
         let mut round_temp_bytes: u64 = 0;
@@ -10029,6 +10220,7 @@ fn run_br_collect_csr_rounds(profiling: bool, round_log: bool) -> GcCollectOutco
             if profiling {
                 MAX_SCAN_NODES.fetch_max(vlen, Ordering::Relaxed);
             }
+            #[cfg(any(feature = "runtime-counters", test))]
             GC_SEEN_NODES.with(|s| {
                 let mut seen = s.borrow_mut();
                 for &node in &csr.nodes {
@@ -10315,6 +10507,10 @@ pub extern "C" fn talqor_gc_collect_exit_cleanup() -> i64 {
 }
 
 fn run_br_collect_legacy_rounds(profiling: bool, round_log: bool) -> GcCollectOutcome {
+    #[cfg(not(any(feature = "runtime-counters", test)))]
+    let _ = (profiling, round_log);
+    #[cfg(not(any(feature = "runtime-counters", test)))]
+    let (profiling, round_log) = (false, false);
     let mut outcome = GcCollectOutcome::default();
     let track_stats = profiling || round_log;
 
@@ -10340,6 +10536,7 @@ fn run_br_collect_legacy_rounds(profiling: bool, round_log: bool) -> GcCollectOu
         let mut p1_edges: u64 = 0;
         let mut p2_nodes: u64 = 0;
         let mut p2_edges: u64 = 0;
+        #[allow(unused_mut)]
         let mut round_repeated: u64 = 0;
         let mut round_temp_allocs: u64 = 0;
         let mut round_temp_bytes: u64 = 0;
@@ -10404,6 +10601,7 @@ fn run_br_collect_legacy_rounds(profiling: bool, round_log: bool) -> GcCollectOu
                 MAX_SCAN_NODES.fetch_max(vlen, Ordering::Relaxed);
                 gc_temp_deque_cap(&bfs_queue, &mut round_temp_allocs, &mut round_temp_bytes);
             }
+            #[cfg(any(feature = "runtime-counters", test))]
             GC_SEEN_NODES.with(|s| {
                 let mut seen = s.borrow_mut();
                 for &node in visited.keys() {

@@ -15,6 +15,8 @@ llvm = ["talqor/llvm"]
 # Forwards to `talqor/python` for embedded CPython bridge (ADR 0004).
 # Requires Python 3.8+ with development headers.
 python = ["talqor/python"]
+# Forwards to `talqor/runtime-counters` for `--runtime-counters-json` telemetry.
+runtime-counters = ["talqor/runtime-counters"]
 
 [dependencies]
 talqor = { path = "../talqor" }

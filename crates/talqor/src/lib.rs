@@ -909,6 +909,13 @@ fn run_source_with_path_and_context(
     runtime::sscc_ext_apply_env_overrides();
     runtime::oracle_configure_log_from_env();
     let collect_runtime_counters = matches!(runtime_counters, RuntimeCountersOutput::Json);
+    #[cfg(not(any(feature = "runtime-counters", test)))]
+    if collect_runtime_counters {
+        return Err(
+            "runtime counters are compiled out in this build; rebuild with --features runtime-counters to use --runtime-counters-json\n"
+                .to_string(),
+        );
+    }
     if collect_runtime_counters {
         runtime::runtime_counters_reset();
         runtime::runtime_counters_set_enabled(true);

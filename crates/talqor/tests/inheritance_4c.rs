@@ -348,19 +348,27 @@ main()
     runtime_counters_set_enabled(false);
     let snap = runtime_counters_snapshot();
 
-    assert_eq!(
-        snap.purple_enqueued, 0,
-        "SSCC must never enqueue into legacy purple queue: {snap:?}"
-    );
-    assert!(
-        snap.gc_cycles_reclaimed >= 20,
-        "expected >= 20 reclaimed polymorphic cycles under SSCC: {snap:?}"
-    );
-    assert_eq!(
-        snap.arc_deallocations, snap.allocation_count,
-        "polymorphic cyclic graph leaked memory under SSCC: alloc={} dealloc={}",
-        snap.allocation_count, snap.arc_deallocations
-    );
+    #[cfg(feature = "runtime-counters")]
+    {
+        assert_eq!(
+            snap.purple_enqueued, 0,
+            "SSCC must never enqueue into legacy purple queue: {snap:?}"
+        );
+        assert!(
+            snap.gc_cycles_reclaimed >= 20,
+            "expected >= 20 reclaimed polymorphic cycles under SSCC: {snap:?}"
+        );
+        assert_eq!(
+            snap.arc_deallocations, snap.allocation_count,
+            "polymorphic cyclic graph leaked memory under SSCC: alloc={} dealloc={}",
+            snap.allocation_count, snap.arc_deallocations
+        );
+    }
+    #[cfg(not(feature = "runtime-counters"))]
+    {
+        assert!(!talqor::runtime::runtime_counters_enabled());
+        assert_eq!(snap.gc_cycles_reclaimed, 0);
+    }
 }
 
 #[test]
@@ -417,16 +425,24 @@ main()
     runtime_counters_set_enabled(false);
     let snap = runtime_counters_snapshot();
 
-    assert_eq!(snap.purple_enqueued, 0, "SSCC purple_enqueued must stay 0");
-    assert!(
-        snap.gc_cycles_reclaimed >= 25,
-        "SSCC must reclaim all 25 self-cycles formed through `a: Base; a.next = b: Sub`: {snap:?}"
-    );
-    assert_eq!(
-        snap.arc_deallocations, snap.allocation_count,
-        "make_cycle(s, s) leaked under SSCC: alloc={} dealloc={}",
-        snap.allocation_count, snap.arc_deallocations
-    );
+    #[cfg(feature = "runtime-counters")]
+    {
+        assert_eq!(snap.purple_enqueued, 0, "SSCC purple_enqueued must stay 0");
+        assert!(
+            snap.gc_cycles_reclaimed >= 25,
+            "SSCC must reclaim all 25 self-cycles formed through `a: Base; a.next = b: Sub`: {snap:?}"
+        );
+        assert_eq!(
+            snap.arc_deallocations, snap.allocation_count,
+            "make_cycle(s, s) leaked under SSCC: alloc={} dealloc={}",
+            snap.allocation_count, snap.arc_deallocations
+        );
+    }
+    #[cfg(not(feature = "runtime-counters"))]
+    {
+        assert!(!talqor::runtime::runtime_counters_enabled());
+        assert_eq!(snap.gc_cycles_reclaimed, 0);
+    }
 }
 
 #[test]

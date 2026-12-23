@@ -756,6 +756,7 @@ pub struct GcScanStats {
     pub fvs_witnesses_saved: u64,
 }
 
+#[cfg(any(feature = "runtime-counters", test))]
 #[inline(always)]
 fn record_vec_cap<T>(v: &Vec<T>, stats: &mut GcScanStats) {
     let cap = v.capacity();
@@ -767,6 +768,7 @@ fn record_vec_cap<T>(v: &Vec<T>, stats: &mut GcScanStats) {
     }
 }
 
+#[cfg(any(feature = "runtime-counters", test))]
 #[inline(always)]
 fn record_map_cap<K, V, S>(m: &HashMap<K, V, S>, stats: &mut GcScanStats) {
     let cap = m.capacity();
@@ -857,16 +859,21 @@ where
         }
     }
 
+    #[cfg(not(any(feature = "runtime-counters", test)))]
+    let _ = &mut stats;
     // Build compact induced adjacency list over `live_set`.
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut has_self_loop = vec![false; n];
+    #[cfg(any(feature = "runtime-counters", test))]
     let mut build_edges: u64 = 0;
     for u in 0..n {
         let node = id_to_node[u];
         let neighbors = &mut adj[u];
         let self_loop = &mut has_self_loop[u];
+        #[cfg(any(feature = "runtime-counters", test))]
         let track_edges = stats.is_some();
         for_each_edge(node, &mut |target| {
+            #[cfg(any(feature = "runtime-counters", test))]
             if track_edges {
                 build_edges = build_edges.saturating_add(1);
             }
@@ -878,6 +885,7 @@ where
             }
         });
     }
+    #[cfg(any(feature = "runtime-counters", test))]
     if let Some(st) = stats.as_deref_mut() {
         st.nodes_visited = st.nodes_visited.saturating_add(n as u64);
         st.edges_visited = st.edges_visited.saturating_add(build_edges);
@@ -897,14 +905,18 @@ where
     let mut existing_old: Vec<(i64, usize)> = Vec::new();
     let mut drained_in_scc: Vec<(i64, usize)> = Vec::new();
 
+    #[cfg(any(feature = "runtime-counters", test))]
     let mut dfs_nodes: u64 = 0;
+    #[cfg(any(feature = "runtime-counters", test))]
     let mut dfs_edges: u64 = 0;
+    #[cfg(any(feature = "runtime-counters", test))]
     let track_dfs = stats.is_some();
 
     for start in 0..n {
         if index[start] != UNVISITED {
             continue;
         }
+        #[cfg(any(feature = "runtime-counters", test))]
         if track_dfs {
             dfs_nodes = dfs_nodes.saturating_add(1);
         }
@@ -917,12 +929,14 @@ where
 
         while let Some(&(u, edge_idx)) = call_stack.last() {
             if edge_idx < adj[u].len() {
+                #[cfg(any(feature = "runtime-counters", test))]
                 if track_dfs {
                     dfs_edges = dfs_edges.saturating_add(1);
                 }
                 let v = adj[u][edge_idx];
                 call_stack.last_mut().expect("call stack non-empty").1 = edge_idx + 1;
                 if index[v] == UNVISITED {
+                    #[cfg(any(feature = "runtime-counters", test))]
                     if track_dfs {
                         dfs_nodes = dfs_nodes.saturating_add(1);
                     }
@@ -1016,6 +1030,7 @@ where
         }
     }
 
+    #[cfg(any(feature = "runtime-counters", test))]
     if let Some(st) = stats.as_deref_mut() {
         st.nodes_visited = st.nodes_visited.saturating_add(dfs_nodes);
         st.edges_visited = st.edges_visited.saturating_add(dfs_edges);
@@ -1103,13 +1118,21 @@ impl GcSubgraphCsr {
             .is_some_and(|&id| (self.flags[id as usize] & CSR_FLAG_LIVE) == 0)
     }
 
+    #[inline(always)]
     pub fn record_temp_stats(&self, stats: &mut GcScanStats) {
-        record_vec_cap(&self.nodes, stats);
-        record_vec_cap(&self.trial_rc, stats);
-        record_map_cap(&self.node_to_id, stats);
-        record_vec_cap(&self.offsets, stats);
-        record_vec_cap(&self.edges, stats);
-        record_vec_cap(&self.flags, stats);
+        #[cfg(any(feature = "runtime-counters", test))]
+        {
+            record_vec_cap(&self.nodes, stats);
+            record_vec_cap(&self.trial_rc, stats);
+            record_map_cap(&self.node_to_id, stats);
+            record_vec_cap(&self.offsets, stats);
+            record_vec_cap(&self.edges, stats);
+            record_vec_cap(&self.flags, stats);
+        }
+        #[cfg(not(any(feature = "runtime-counters", test)))]
+        {
+            let _ = stats;
+        }
     }
 }
 
@@ -1157,16 +1180,24 @@ pub fn classify_live_sccs_csr(
     let mut existing_old: Vec<(i64, usize)> = Vec::new();
     let mut drained_in_scc: Vec<(i64, usize)> = Vec::new();
 
+    #[cfg(not(any(feature = "runtime-counters", test)))]
+    let _ = &mut stats;
+    #[cfg(any(feature = "runtime-counters", test))]
     let mut dfs_nodes: u64 = 0;
+    #[cfg(any(feature = "runtime-counters", test))]
     let mut dfs_edges: u64 = 0;
+    #[cfg(any(feature = "runtime-counters", test))]
     let mut fvs_sccs_replaced: u64 = 0;
+    #[cfg(any(feature = "runtime-counters", test))]
     let mut fvs_witnesses_saved: u64 = 0;
+    #[cfg(any(feature = "runtime-counters", test))]
     let track_dfs = stats.is_some();
 
     for start in 0..n {
         if (csr.flags[start] & CSR_FLAG_LIVE) == 0 || index[start] != UNVISITED {
             continue;
         }
+        #[cfg(any(feature = "runtime-counters", test))]
         if track_dfs {
             dfs_nodes = dfs_nodes.saturating_add(1);
         }
@@ -1184,6 +1215,7 @@ pub fn classify_live_sccs_csr(
             let u = u32_u as usize;
             let e_end = csr.offsets[u + 1];
             if e_idx < e_end {
+                #[cfg(any(feature = "runtime-counters", test))]
                 if track_dfs {
                     dfs_edges = dfs_edges.saturating_add(1);
                 }
@@ -1194,6 +1226,7 @@ pub fn classify_live_sccs_csr(
                     "live_set must be closed under outgoing strong edges"
                 );
                 if index[v] == UNVISITED {
+                    #[cfg(any(feature = "runtime-counters", test))]
                     if track_dfs {
                         dfs_nodes = dfs_nodes.saturating_add(1);
                     }
@@ -1265,6 +1298,7 @@ pub fn classify_live_sccs_csr(
                             "DFS-FVS invariant violated: cyclic SCC had 0 active-stack back edges"
                         );
                         if w_count > 0 && f_count < w_count {
+                            #[cfg(any(feature = "runtime-counters", test))]
                             if track_dfs {
                                 fvs_sccs_replaced = fvs_sccs_replaced.saturating_add(1);
                                 fvs_witnesses_saved = fvs_witnesses_saved
@@ -1349,6 +1383,7 @@ pub fn classify_live_sccs_csr(
         }
     }
 
+    #[cfg(any(feature = "runtime-counters", test))]
     if let Some(st) = stats.as_deref_mut() {
         st.nodes_visited = st.nodes_visited.saturating_add(dfs_nodes);
         st.edges_visited = st.edges_visited.saturating_add(dfs_edges);

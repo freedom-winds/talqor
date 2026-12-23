@@ -19,6 +19,10 @@ python = ["dep:pyo3"]
 # Ablation Config A/C toggle: use legacy FastKeyMap/SsccKeyMap side-index in
 # PurpleBuffer & WitnessSet instead of the symmetric intrusive `u32 gc_buf_slot`.
 legacy-gc-buffer = []
+# Diagnostic runtime counters & GC pause/scan telemetry (`--runtime-counters-json`).
+# Default OFF so timed release builds strip 100% of counter atomics, TLS accesses,
+# and conditional branches at compile time.
+runtime-counters = []
 
 [dependencies]
 cranelift-codegen = "0.130.0"

@@ -244,6 +244,12 @@ fn cmd_run(args: &[String]) {
         process::exit(1);
     };
 
+    #[cfg(not(feature = "runtime-counters"))]
+    if matches!(options.runtime_counters, talqor::RuntimeCountersOutput::Json) {
+        eprintln!("error: --runtime-counters-json requires a runtime-counters build (rebuild with --features runtime-counters)");
+        process::exit(1);
+    }
+
     if let Err(e) = package_tool::run_file_with_project_context_and_options(&input_path, options) {
         eprint!("{}", e);
         process::exit(1);
@@ -319,6 +325,12 @@ fn cmd_build(args: &[String]) {
         eprintln!("{}", build_usage());
         process::exit(1);
     };
+
+    #[cfg(not(feature = "runtime-counters"))]
+    if matches!(options.runtime_counters, talqor::RuntimeCountersOutput::Json) {
+        eprintln!("error: --runtime-counters-json requires a runtime-counters build (rebuild with --features runtime-counters)");
+        process::exit(1);
+    }
 
     if backend != Backend::Llvm && options.llvm.uses_llvm_only_build_flags() {
         eprintln!(
@@ -1201,6 +1213,12 @@ fn active_rustc_identity() -> Result<(String, String, String), String> {
 /// Use the LLD shipped with the active Rust toolchain so linker-plugin bitcode
 /// is consumed by an LLVM version compatible with the Rust runtime artifact.
 fn find_rust_lld_linker() -> Result<PathBuf, String> {
+    if let Ok(override_path) = env::var("TALQOR_LLD_PATH") {
+        let p = PathBuf::from(override_path);
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
     let output = process::Command::new("rustc")
         .args(["--print", "sysroot"])
         .output()
@@ -1213,17 +1231,17 @@ fn find_rust_lld_linker() -> Result<PathBuf, String> {
     }
     let sysroot = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
     let (host, _, _) = active_rustc_identity()?;
-    let driver = if cfg!(windows) {
-        "rust-lld.exe"
+    let bin_dir = sysroot.join("lib").join("rustlib").join(host).join("bin");
+    let candidate = if cfg!(windows) {
+        bin_dir.join("rust-lld.exe")
     } else {
-        "rust-lld"
+        let gcc_ld = bin_dir.join("gcc-ld").join("ld.lld");
+        if gcc_ld.is_file() {
+            gcc_ld
+        } else {
+            bin_dir.join("rust-lld")
+        }
     };
-    let candidate = sysroot
-        .join("lib")
-        .join("rustlib")
-        .join(host)
-        .join("bin")
-        .join(driver);
     if candidate.is_file() {
         Ok(candidate)
     } else {
@@ -1378,10 +1396,22 @@ fn link_executable(
                         .arg("-C")
                         .arg("link-arg=/opt:lldlto=2");
                 } else {
+                    let clang = env::var("TALQOR_CLANG_DRIVER").unwrap_or_else(|_| {
+                        ["clang-18", "clang", "cc"]
+                            .into_iter()
+                            .find(|c| process::Command::new(c).arg("--version").output().is_ok())
+                            .unwrap_or("clang-18")
+                            .to_string()
+                    });
                     cmd.arg("-C")
-                        .arg(format!("linker={}", find_rust_lld_linker()?.display()))
+                        .arg(format!("linker={clang}"))
                         .arg("-C")
-                        .arg("link-arg=--lto-O2");
+                        .arg(format!(
+                            "link-arg=--ld-path={}",
+                            find_rust_lld_linker()?.display()
+                        ))
+                        .arg("-C")
+                        .arg("link-arg=-Wl,--lto-O2");
                 }
             }
         }

@@ -2,7 +2,8 @@ param(
     [string]$OutputDirectory = "target/runtime-lto",
     [string]$Target = "",
     [string]$BuildDirectory = "",
-    [string]$Features = ""
+    [string]$Features = "",
+    [switch]$RuntimeCounters = $false
 )
 
 $ErrorActionPreference = "Stop"
@@ -29,6 +30,21 @@ try {
     else {
         [IO.Path]::GetFullPath((Join-Path $repoRoot $BuildDirectory))
     }
+    $featureList = [System.Collections.Generic.List[string]]::new()
+    if (-not [string]::IsNullOrWhiteSpace($Features)) {
+        foreach ($f in ($Features -split '[,\s]+')) {
+            $trimmed = $f.Trim()
+            if (-not [string]::IsNullOrWhiteSpace($trimmed) -and -not $featureList.Contains($trimmed)) {
+                $featureList.Add($trimmed)
+            }
+        }
+    }
+    if ($RuntimeCounters -and -not $featureList.Contains('runtime-counters')) {
+        $featureList.Add('runtime-counters')
+    }
+    $effectiveFeatures = ($featureList -join ',')
+    $hasRuntimeCounters = $featureList.Contains('runtime-counters')
+
     [Environment]::SetEnvironmentVariable(
         $rustflagsName,
         "-Clinker-plugin-lto -Cembed-bitcode=yes -Copt-level=2"
@@ -38,8 +54,8 @@ try {
         # An explicit --target keeps linker-plugin flags away from host build
         # scripts, which must remain ordinary native executables.
         $cargoArgs = @('build', '--locked', '-p', 'talqor-rt', '--release', '--target', $Target)
-        if (-not [string]::IsNullOrWhiteSpace($Features)) {
-            $cargoArgs += @('--features', $Features)
+        if (-not [string]::IsNullOrWhiteSpace($effectiveFeatures)) {
+            $cargoArgs += @('--features', $effectiveFeatures)
         }
         & cargo @cargoArgs
         if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
@@ -82,7 +98,8 @@ try {
         rustc_llvm_version = $rustcLlvm
         cargo_version = ((cargo -V) -join '').Trim()
         rustflags = @('-Clinker-plugin-lto', '-Cembed-bitcode=yes', '-Copt-level=2')
-        cargo_command = $(if ([string]::IsNullOrWhiteSpace($Features)) { "cargo build --locked -p talqor-rt --release --target $Target" } else { "cargo build --locked -p talqor-rt --release --target $Target --features $Features" })
+        runtime_counters = $hasRuntimeCounters
+        cargo_command = $(if ([string]::IsNullOrWhiteSpace($effectiveFeatures)) { "cargo build --locked -p talqor-rt --release --target $Target" } else { "cargo build --locked -p talqor-rt --release --target $Target --features $effectiveFeatures" })
         cargo_lock_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $repoRoot 'Cargo.lock')).Hash.ToLowerInvariant()
     }
     $manifestJson = $manifest | ConvertTo-Json -Depth 4
