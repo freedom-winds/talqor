@@ -21,10 +21,10 @@ use crate::mir::{BlockId, LocalId, MirFieldStorageKind, MirFuncSig, MirModule, M
 #[path = "low_prepare.rs"]
 pub mod low_prepare;
 pub use low_prepare::{
-    capture_returned_source_locals, compute_ptr_offset_origins, fold_heap_ptr_offset_stores,
-    inline_slice_may_close_cycle, materialize_exit_arc_cleanup, normalize_mir_cfg_for_low,
-    prepare_low_module, rebuild_low_effect_chain, LowModule, LowPrepareOptions, LowStackSlot,
-    LowWitnessSiteDesc,
+    apply_br_live_root_filter, capture_returned_source_locals, compute_ptr_offset_origins,
+    fold_heap_ptr_offset_stores, inline_slice_may_close_cycle, materialize_exit_arc_cleanup,
+    normalize_mir_cfg_for_low, prepare_low_module, prepare_low_module_with_br_filter,
+    rebuild_low_effect_chain, LowModule, LowPrepareOptions, LowStackSlot, LowWitnessSiteDesc,
 };
 
 pub type LowValueId = u32;
@@ -195,6 +195,9 @@ pub struct LowFunction {
     pub site_id_by_inst: BTreeMap<(BlockId, usize), u32>,
     pub bounds_proof_by_site: BTreeMap<(BlockId, usize), LowProofId>,
     pub inline_struct_barriers: BTreeMap<(BlockId, usize), Vec<InlineStructMutationBarrier>>,
+    /// Release sites `(block_id, inst_idx)` statically proved live-root anchored
+    /// (Joisha ISMM 2007 §3.4) for `--br-live-root-filter`. Empty when disabled.
+    pub br_live_root_filtered_releases: BTreeSet<(BlockId, usize)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -437,7 +440,7 @@ impl SsccCompileStats {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LowAliasClass {
     Unknown,
     Stack(LocalId),
@@ -995,6 +998,7 @@ impl<'a> LowBuilder<'a> {
             site_id_by_inst: BTreeMap::new(),
             bounds_proof_by_site: BTreeMap::new(),
             inline_struct_barriers: BTreeMap::new(),
+            br_live_root_filtered_releases: BTreeSet::new(),
         };
         function.verify()?;
         Ok(function)
@@ -6322,6 +6326,32 @@ impl<'a> LowVerifier<'a> {
                 ));
             }
             self.verify_unchecked_proof(proof_id, UseSite::Instruction(block, index))?;
+        }
+
+        // Rule (b2): validate every `br_live_root_filtered_releases` site (Joisha ISMM 2007 §3.4).
+        for &(block_id, inst_idx) in &self.function.br_live_root_filtered_releases {
+            let Some(inst) = self
+                .function
+                .blocks
+                .get(block_id as usize)
+                .and_then(|b| b.instructions.get(inst_idx))
+            else {
+                return self.fail(format!(
+                    "br_live_root_filtered_releases references out-of-bounds site b{block_id}:{inst_idx}"
+                ));
+            };
+            let Some((_, rel_op)) =
+                crate::mir::opt::br_live_root_filter::extract_arc_release_site(&inst.op)
+            else {
+                return self.fail(format!(
+                    "br_live_root_filtered_releases at b{block_id}:{inst_idx} is not an ArcRelease or talqor_arc_release call"
+                ));
+            };
+            if !matches!(rel_op.kind, LowOperandKind::Value(_)) {
+                return self.fail(format!(
+                    "br_live_root_filtered_releases at b{block_id}:{inst_idx} must release a Value operand"
+                ));
+            }
         }
 
         // Rule (c): validate every `inline_struct_barriers` entry unconditionally.

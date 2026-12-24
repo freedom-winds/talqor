@@ -719,13 +719,20 @@ impl<'a, M: Module> LowClifEnv<'a, M> {
             LowOp::ArcRelease { tag, value } => {
                 if !is_const_zero_low(value) && !self.stack_list_plan.is_stack_list_operand(value) {
                     let ptr = self.load_operand_as(builder, value, I64);
-                    emit_low_clif_release_if_nonnull(
+                    let skip_purple_on_br = self.codegen_cfg.br_live_root_filter
+                        && self.codegen_cfg.cycle_collector != crate::CycleCollectorMode::Sscc
+                        && self
+                            .func
+                            .br_live_root_filtered_releases
+                            .contains(&(block_id, inst_idx));
+                    emit_low_clif_release_if_nonnull_filtered(
                         builder,
                         self.func_refs,
                         *tag,
                         ptr,
                         self.is_jit,
                         self.codegen_cfg,
+                        skip_purple_on_br,
                     );
                 }
                 Ok(builder.ins().iconst(I64, 0))
@@ -1511,10 +1518,24 @@ impl<'a, M: Module> LowClifEnv<'a, M> {
                 {
                     val
                 } else {
+                    let resolved_name = if name == "talqor_arc_release"
+                        && self.codegen_cfg.br_live_root_filter
+                        && self.codegen_cfg.cycle_collector != crate::CycleCollectorMode::Sscc
+                        && self
+                            .func
+                            .br_live_root_filtered_releases
+                            .contains(&(block_id, inst_idx))
+                    {
+                        "talqor_arc_release_live_root_filtered"
+                    } else {
+                        name.as_str()
+                    };
                     let fref = *self
                         .func_refs
-                        .get(name.as_str())
-                        .ok_or_else(|| format!("low_clif: undefined runtime callee '{}'", name))?;
+                        .get(resolved_name)
+                        .ok_or_else(|| {
+                            format!("low_clif: undefined runtime callee '{}'", resolved_name)
+                        })?;
                     let mut call_args: Vec<Value> = args
                         .iter()
                         .enumerate()
@@ -2006,13 +2027,20 @@ impl<'a, M: Module> LowClifEnv<'a, M> {
                 let ptr_op = args.get(1)?;
                 if !is_const_zero_low(ptr_op) {
                     let val = self.load_operand_as(builder, ptr_op, I64);
-                    emit_low_clif_release_if_nonnull(
+                    let skip_purple_on_br = self.codegen_cfg.br_live_root_filter
+                        && self.codegen_cfg.cycle_collector != crate::CycleCollectorMode::Sscc
+                        && self
+                            .func
+                            .br_live_root_filtered_releases
+                            .contains(&(block_id, inst_idx));
+                    emit_low_clif_release_if_nonnull_filtered(
                         builder,
                         self.func_refs,
                         tag,
                         val,
                         false,
                         self.codegen_cfg,
+                        skip_purple_on_br,
                     );
                 }
                 Some(builder.ins().iconst(I64, 0))
@@ -2680,6 +2708,26 @@ fn emit_low_clif_release_if_nonnull(
     is_jit: bool,
     codegen_cfg: crate::CodegenRuntimeConfig,
 ) {
+    emit_low_clif_release_if_nonnull_filtered(
+        builder,
+        func_refs,
+        tag,
+        val,
+        is_jit,
+        codegen_cfg,
+        false,
+    );
+}
+
+fn emit_low_clif_release_if_nonnull_filtered(
+    builder: &mut FunctionBuilder,
+    func_refs: &HashMap<String, FuncRef>,
+    tag: i64,
+    val: Value,
+    is_jit: bool,
+    codegen_cfg: crate::CodegenRuntimeConfig,
+    skip_purple_on_br: bool,
+) {
     let zero = builder.ins().iconst(I64, 0);
     let is_nonnull = builder.ins().icmp(IntCC::NotEqual, val, zero);
     let release_bb = builder.create_block();
@@ -2687,6 +2735,13 @@ fn emit_low_clif_release_if_nonnull(
     builder.ins().brif(is_nonnull, release_bb, &[], cont_bb, &[]);
 
     builder.switch_to_block(release_bb);
+    let release_rt_fn = if skip_purple_on_br
+        && codegen_cfg.cycle_collector != crate::CycleCollectorMode::Sscc
+    {
+        "talqor_arc_release_live_root_filtered"
+    } else {
+        "talqor_arc_release"
+    };
     let eligible_tag = tag == runtime::TAG_OBJECT
         || (tag == runtime::TAG_LIST && codegen_cfg.inline_list_release);
     if !is_jit && codegen_cfg.inline_arc_fast_paths && eligible_tag {
@@ -2694,8 +2749,10 @@ fn emit_low_clif_release_if_nonnull(
         let one = builder.ins().iconst(I64, 1);
         let rc_gt_1 = builder.ins().icmp(IntCC::SignedGreaterThan, rc, one);
 
-        let can_fast_dec = if codegen_cfg.cycle_collector == crate::CycleCollectorMode::Sscc {
-            // SSCC never buffers purple on decrement: pure acyclic decref for rc > 1.
+        let skip_br_flags_check =
+            codegen_cfg.cycle_collector == crate::CycleCollectorMode::Sscc || skip_purple_on_br;
+        let can_fast_dec = if skip_br_flags_check {
+            // SSCC or Joisha live-root-filtered BR: skip flags check & purple enqueue for rc > 1.
             rc_gt_1
         } else {
             let (flags_off, fast_mask) = if tag == runtime::TAG_OBJECT {
@@ -2728,15 +2785,22 @@ fn emit_low_clif_release_if_nonnull(
 
         builder.switch_to_block(slow_rel_bb);
         let tag_val = builder.ins().iconst(I64, tag);
+        // When `skip_br_flags_check` is true, `slow_rel_bb` is reached ONLY on `rc <= 1`
+        // (destruction only), so call `talqor_arc_release` directly in timed builds.
+        let slow_rt_fn = if skip_br_flags_check {
+            "talqor_arc_release"
+        } else {
+            release_rt_fn
+        };
         builder
             .ins()
-            .call(func_refs["talqor_arc_release"], &[tag_val, val]);
+            .call(func_refs[slow_rt_fn], &[tag_val, val]);
         builder.ins().jump(cont_bb, &[]);
     } else {
         let tag_val = builder.ins().iconst(I64, tag);
         builder
             .ins()
-            .call(func_refs["talqor_arc_release"], &[tag_val, val]);
+            .call(func_refs[release_rt_fn], &[tag_val, val]);
         builder.ins().jump(cont_bb, &[]);
     }
 

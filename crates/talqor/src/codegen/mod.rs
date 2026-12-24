@@ -138,6 +138,12 @@ impl<M: Module> CraneliftCompiler<M> {
                 attach_bce_proofs: true,
             },
         )?;
+        if self.codegen_cfg.br_live_root_filter
+            && !matches!(self.codegen_cfg.cycle_collector, crate::CycleCollectorMode::Sscc)
+        {
+            let _ =
+                crate::mir::low::apply_br_live_root_filter(&mut low_mod, metadata.call_abis)?;
+        }
         if metadata.sscc_compile_stats.total() > 0 {
             low_mod.sscc_compile_stats = metadata.sscc_compile_stats;
         }
@@ -621,6 +627,7 @@ impl<M: Module> CraneliftCompiler<M> {
             ("talqor_append", &[I64, I64, I64], None),
             ("talqor_arc_retain", &[I64, I64], None),
             ("talqor_arc_release", &[I64, I64], None),
+            ("talqor_arc_release_live_root_filtered", &[I64, I64], None),
             ("talqor_flush", &[], None),
             // --- Stdlib: math ---
             ("talqor_math_sqrt", &[F64], Some(F64)),
@@ -1625,6 +1632,10 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
     jit_builder.symbol(
         "talqor_arc_release",
         runtime::talqor_arc_release as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_arc_release_live_root_filtered",
+        runtime::talqor_arc_release_live_root_filtered as *const u8,
     );
     jit_builder.symbol("talqor_flush", runtime::talqor_flush as *const u8);
 

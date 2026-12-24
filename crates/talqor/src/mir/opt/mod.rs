@@ -6,6 +6,7 @@ mod async_ready;
 mod async_shadow;
 mod async_spill;
 mod bounds;
+pub mod br_live_root_filter;
 mod call_graph;
 mod call_summary;
 mod cfg;
@@ -59,6 +60,7 @@ pub use async_spill::{
     AsyncFrameSlotKind, AsyncSpillNarrowingPass, AsyncSuspensionFrame,
 };
 pub use bounds::BoundsCheckHoistingPass;
+pub use br_live_root_filter::{analyze_br_live_root_filtered_releases, BrLiveRootFilterStats};
 pub use call_graph::{
     analyze_call_graph, CallGraph, CallsiteInfo, FunctionCallGraphInfo, FunctionEligibility,
     FunctionOptHints,

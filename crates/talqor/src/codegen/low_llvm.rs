@@ -1269,7 +1269,16 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
                     let ptr_val = self
                         .load_operand_as(func, value, values, i64t.into())
                         .into_int_value();
-                    self.emit_low_llvm_release_if_nonnull(*tag, ptr_val);
+                    let skip_purple_on_br = self.codegen_cfg.br_live_root_filter
+                        && self.codegen_cfg.cycle_collector != crate::CycleCollectorMode::Sscc
+                        && func
+                            .br_live_root_filtered_releases
+                            .contains(&(block_id, inst_idx));
+                    self.emit_low_llvm_release_if_nonnull_filtered(
+                        *tag,
+                        ptr_val,
+                        skip_purple_on_br,
+                    );
                 }
                 Ok(i64t.const_zero().as_basic_value_enum())
             }
@@ -2252,10 +2261,23 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
                 ) {
                     val
                 } else {
+                    let resolved_name = if name == "talqor_arc_release"
+                        && self.codegen_cfg.br_live_root_filter
+                        && self.codegen_cfg.cycle_collector != crate::CycleCollectorMode::Sscc
+                        && func
+                            .br_live_root_filtered_releases
+                            .contains(&(block_id, inst_idx))
+                    {
+                        "talqor_arc_release_live_root_filtered"
+                    } else {
+                        name.as_str()
+                    };
                     let fn_val = *self
                         .runtime_funcs
-                        .get(name.as_str())
-                        .ok_or_else(|| format!("low_llvm: undefined runtime callee '{}'", name))?;
+                        .get(resolved_name)
+                        .ok_or_else(|| {
+                            format!("low_llvm: undefined runtime callee '{}'", resolved_name)
+                        })?;
                     let param_tys: Vec<BasicTypeEnum<'ctx>> =
                         fn_val.get_type().get_param_types().into_iter().collect();
                     let mut call_args: Vec<BasicMetadataValueEnum<'ctx>> = args
@@ -2928,7 +2950,12 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
                     let val = self
                         .load_operand_as(func, ptr_op, values, i64t.into())
                         .into_int_value();
-                    self.emit_low_llvm_release_if_nonnull(tag, val);
+                    let skip_purple_on_br = self.codegen_cfg.br_live_root_filter
+                        && self.codegen_cfg.cycle_collector != crate::CycleCollectorMode::Sscc
+                        && func
+                            .br_live_root_filtered_releases
+                            .contains(&(block_id, inst_idx));
+                    self.emit_low_llvm_release_if_nonnull_filtered(tag, val, skip_purple_on_br);
                 }
                 Some(i64t.const_zero().as_basic_value_enum())
             }
@@ -4800,6 +4827,15 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
     /// `+16`/`+40` load, avoiding bit-4 `IN_COMPRESSED_SCC` aliasing); purple-safe fast-dec
     /// under `BrFixed`/`BrAdaptive`.
     fn emit_low_llvm_release_if_nonnull(&self, tag: i64, val: IntValue<'ctx>) {
+        self.emit_low_llvm_release_if_nonnull_filtered(tag, val, false);
+    }
+
+    fn emit_low_llvm_release_if_nonnull_filtered(
+        &self,
+        tag: i64,
+        val: IntValue<'ctx>,
+        skip_purple_on_br: bool,
+    ) {
         let function = self.current_function();
         let i64t = self.ctx.i64_type();
         let zero = i64t.const_zero();
@@ -4814,6 +4850,13 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
             .expect("br");
 
         self.builder.position_at_end(body_bb);
+        let release_rt_fn = if skip_purple_on_br
+            && self.codegen_cfg.cycle_collector != crate::CycleCollectorMode::Sscc
+        {
+            "talqor_arc_release_live_root_filtered"
+        } else {
+            "talqor_arc_release"
+        };
         let eligible_tag = tag == runtime::TAG_OBJECT
             || (tag == runtime::TAG_LIST && self.codegen_cfg.inline_list_release);
         if self.codegen_cfg.inline_arc_fast_paths && eligible_tag {
@@ -4827,44 +4870,46 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
                 .build_int_compare(IntPredicate::SGT, rc, one, "arc_rel_rc_gt_1")
                 .expect("sgt");
 
-            let can_fast_dec =
-                if self.codegen_cfg.cycle_collector == crate::CycleCollectorMode::Sscc {
-                    rc_gt_1
+            let skip_br_flags_check =
+                self.codegen_cfg.cycle_collector == crate::CycleCollectorMode::Sscc
+                    || skip_purple_on_br;
+            let can_fast_dec = if skip_br_flags_check {
+                rc_gt_1
+            } else {
+                let (flags_off, hdr_tbaa, fast_mask) = if tag == runtime::TAG_OBJECT {
+                    (
+                        i64::from(TALQOR_OBJ_VTABLE_PTR_OFFSET),
+                        self.tbaa.obj_hdr,
+                        runtime::HDR_VTABLE_FAST_DEC_MASK as u64,
+                    )
                 } else {
-                    let (flags_off, hdr_tbaa, fast_mask) = if tag == runtime::TAG_OBJECT {
-                        (
-                            i64::from(TALQOR_OBJ_VTABLE_PTR_OFFSET),
-                            self.tbaa.obj_hdr,
-                            runtime::HDR_VTABLE_FAST_DEC_MASK as u64,
-                        )
-                    } else {
-                        (
-                            i64::from(TALQOR_LIST_FLAGS_OFFSET),
-                            self.tbaa.list_hdr,
-                            runtime::LIST_FLAG_FAST_DEC_MASK as u64,
-                        )
-                    };
-                    let flags_ptr = self.gep_i8(hdr_ptr, flags_off, "arc_rel_flags_ptr");
-                    let flags_name = if tag == runtime::TAG_OBJECT {
-                        "arc_rel_vt"
-                    } else {
-                        "arc_rel_flags"
-                    };
-                    let flags_val = self
-                        .build_tbaa_load(i64t.into(), flags_ptr, hdr_tbaa, 8, flags_name)
-                        .into_int_value();
-                    let masked = self
-                        .builder
-                        .build_and(flags_val, i64t.const_int(fast_mask, false), "arc_rel_mask")
-                        .expect("and");
-                    let flag_ok = self
-                        .builder
-                        .build_int_compare(IntPredicate::NE, masked, zero, "arc_rel_flag_ok")
-                        .expect("ne");
-                    self.builder
-                        .build_and(rc_gt_1, flag_ok, "arc_rel_can_fast")
-                        .expect("and")
+                    (
+                        i64::from(TALQOR_LIST_FLAGS_OFFSET),
+                        self.tbaa.list_hdr,
+                        runtime::LIST_FLAG_FAST_DEC_MASK as u64,
+                    )
                 };
+                let flags_ptr = self.gep_i8(hdr_ptr, flags_off, "arc_rel_flags_ptr");
+                let flags_name = if tag == runtime::TAG_OBJECT {
+                    "arc_rel_vt"
+                } else {
+                    "arc_rel_flags"
+                };
+                let flags_val = self
+                    .build_tbaa_load(i64t.into(), flags_ptr, hdr_tbaa, 8, flags_name)
+                    .into_int_value();
+                let masked = self
+                    .builder
+                    .build_and(flags_val, i64t.const_int(fast_mask, false), "arc_rel_mask")
+                    .expect("and");
+                let flag_ok = self
+                    .builder
+                    .build_int_compare(IntPredicate::NE, masked, zero, "arc_rel_flag_ok")
+                    .expect("ne");
+                self.builder
+                    .build_and(rc_gt_1, flag_ok, "arc_rel_can_fast")
+                    .expect("and")
+            };
 
             let fast_bb = self.ctx.append_basic_block(function, "arc_rel_fast_dec");
             let slow_bb = self.ctx.append_basic_block(function, "arc_rel_slow");
@@ -4882,13 +4927,21 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
 
             self.builder.position_at_end(slow_bb);
             let tag_val = i64t.const_int(tag as u64, true);
-            self.call_rt("talqor_arc_release", &[tag_val.into(), val.into()], true);
+            // When `skip_br_flags_check` is true (`Sscc` or Joisha filtered BR), `slow_bb` is
+            // reached ONLY on `rc <= 1` (destruction only), so call `talqor_arc_release`
+            // directly — zero `talqor_arc_release_live_root_filtered` references in timed builds!
+            let slow_rt_fn = if skip_br_flags_check {
+                "talqor_arc_release"
+            } else {
+                release_rt_fn
+            };
+            self.call_rt(slow_rt_fn, &[tag_val.into(), val.into()], true);
             self.builder
                 .build_unconditional_branch(cont_bb)
                 .expect("br");
         } else {
             let tag_val = i64t.const_int(tag as u64, true);
-            self.call_rt("talqor_arc_release", &[tag_val.into(), val.into()], true);
+            self.call_rt(release_rt_fn, &[tag_val.into(), val.into()], true);
             self.builder
                 .build_unconditional_branch(cont_bb)
                 .expect("br");

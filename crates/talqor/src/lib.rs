@@ -307,6 +307,8 @@ pub struct RuntimeConfigOptions {
     pub gc_budget_objects: u64,
     pub gc_budget_bytes: u64,
     pub sscc_cascade: SsccCascadeMode,
+    /// Opt-in Joisha ISMM 2007 §3.4 conservative live-root filter (`--br-live-root-filter`).
+    pub br_live_root_filter: bool,
 }
 
 impl Default for RuntimeConfigOptions {
@@ -326,6 +328,7 @@ impl Default for RuntimeConfigOptions {
             gc_budget_objects: 0,
             gc_budget_bytes: 0,
             sscc_cascade: SsccCascadeMode::DirtySeed,
+            br_live_root_filter: false,
         }
     }
 }
@@ -427,6 +430,9 @@ pub struct CodegenRuntimeConfig {
     /// Opt-in Phase 7B instrumentation-only per-site execution counter profiler (`--sscc-site-profile`).
     /// Never enabled in wall-time binaries.
     pub sscc_site_profile: bool,
+    /// Opt-in Joisha ISMM 2007 §3.4 conservative live-root filter (`--br-live-root-filter`)
+    /// for `BrFixed`/`BrAdaptive` baselines.
+    pub br_live_root_filter: bool,
 }
 
 impl Default for CodegenRuntimeConfig {
@@ -439,6 +445,7 @@ impl Default for CodegenRuntimeConfig {
             sscc_compress_scc: false,
             sscc_diag_cycles: false,
             sscc_site_profile: false,
+            br_live_root_filter: false,
         }
     }
 }
@@ -509,6 +516,7 @@ impl CompilationOptions {
             sscc_compress_scc: self.runtime.sscc_compress_scc,
             sscc_diag_cycles: self.runtime.sscc_diag_cycles,
             sscc_site_profile: self.sscc_site_profile.is_some(),
+            br_live_root_filter: self.runtime.br_live_root_filter,
         }
     }
 }

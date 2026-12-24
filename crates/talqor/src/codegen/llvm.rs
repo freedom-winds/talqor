@@ -134,6 +134,11 @@ pub(super) fn lower_module_in_context_with_metadata<'ctx>(
             attach_bce_proofs: true,
         },
     )?;
+    if codegen_cfg.br_live_root_filter
+        && !matches!(codegen_cfg.cycle_collector, crate::CycleCollectorMode::Sscc)
+    {
+        let _ = crate::mir::low::apply_br_live_root_filter(&mut low_mod, metadata.call_abis)?;
+    }
     if metadata.sscc_compile_stats.total() > 0 {
         low_mod.sscc_compile_stats = metadata.sscc_compile_stats;
     }
@@ -867,6 +872,11 @@ pub(super) fn declare_standard_runtime_functions<'ctx>(
         ("talqor_append", &[RtTy::I64, RtTy::I64, RtTy::I64], None),
         ("talqor_arc_retain", &[RtTy::I64, RtTy::I64], None),
         ("talqor_arc_release", &[RtTy::I64, RtTy::I64], None),
+        (
+            "talqor_arc_release_live_root_filtered",
+            &[RtTy::I64, RtTy::I64],
+            None,
+        ),
         ("talqor_flush", &[], None),
         // Stdlib: math
         ("talqor_math_sqrt", &[RtTy::F64], Some(RtTy::F64)),
@@ -1280,6 +1290,7 @@ pub(super) fn declare_standard_runtime_functions<'ctx>(
                 | "talqor_sscc_record_witness_site"
                 | "talqor_sscc_record_witness_deferred"
                 | "talqor_arc_release"
+                | "talqor_arc_release_live_root_filtered"
                 | "talqor_raise"
                 | "talqor_giveup"
                 | "talqor_null_obj_error"
@@ -1394,7 +1405,19 @@ fn emit_object(
     ))
 }
 
+/// Resolve the `clang` executable used for LLVM ThinLTO / object linking, honoring
+/// the `TALQOR_LLVM_CLANG` override when set to an existing file.
+pub fn resolve_llvm_clang_path() -> Option<PathBuf> {
+    find_clang()
+}
+
 fn find_clang() -> Option<PathBuf> {
+    if let Some(override_clang) = env::var_os("TALQOR_LLVM_CLANG") {
+        let candidate = PathBuf::from(override_clang);
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
     let prefix = PathBuf::from(env!("TALQOR_LLVM_PREFIX"));
     let candidate = if cfg!(windows) {
         prefix.join("bin").join("clang.exe")
@@ -5441,6 +5464,7 @@ class WeakHolder {
                 sscc_compress_scc: false,
                 sscc_diag_cycles: false,
                 sscc_site_profile: false,
+                br_live_root_filter: false,
             },
         )
         .expect("lower 3C base SSCC llvm ir")
@@ -5473,6 +5497,7 @@ class WeakHolder {
                 sscc_compress_scc: true,
                 sscc_diag_cycles: true,
                 sscc_site_profile: false,
+                br_live_root_filter: false,
             },
         )
         .expect("lower 3C opt-in SSCC llvm ir")
@@ -5528,6 +5553,7 @@ class WeakHolder {
                 sscc_compress_scc: false,
                 sscc_diag_cycles: false,
                 sscc_site_profile: true,
+                br_live_root_filter: false,
             },
         )
         .expect("lower 7B site-profile llvm ir")

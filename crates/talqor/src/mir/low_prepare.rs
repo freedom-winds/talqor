@@ -27,9 +27,9 @@ use crate::mir::low::{
 };
 use crate::mir::mid::{MidEffectId, MidFunction, MidOperandKind, MidValueDefinition, MidValueId};
 use crate::mir::opt::{
-    analyze_and_attach_witnesses, audit_function_tcb, compute_type_sccs, MidBceProof,
-    MidBoundsUpperSource, SiteTcbAudit, TypeSccGraph, RULE_BIT_DIFFSCC, RULE_BIT_FRESH,
-    RULE_BIT_LEAF, RULE_BIT_UNIQUE,
+    analyze_and_attach_witnesses, analyze_br_live_root_filtered_releases, audit_function_tcb,
+    compute_type_sccs, BrLiveRootFilterStats, MidBceProof, MidBoundsUpperSource, SiteTcbAudit,
+    TypeSccGraph, RULE_BIT_DIFFSCC, RULE_BIT_FRESH, RULE_BIT_LEAF, RULE_BIT_UNIQUE,
 };
 use crate::mir::{
     BlockId, LocalId, MirBlock, MirFieldStorageKind, MirFunction, MirModule, MirOperand,
@@ -265,6 +265,39 @@ pub fn prepare_low_module(
         witness_sites,
         sscc_compile_stats,
     })
+}
+
+/// Apply Joisha ISMM 2007 §3.4 conservative live-root filtering (`--br-live-root-filter`)
+/// across all functions of a prepared [`LowModule`], re-verifying every modified function.
+pub fn apply_br_live_root_filter(
+    low_mod: &mut LowModule,
+    call_abis: Option<&ModuleCallAbiMap>,
+) -> Result<BrLiveRootFilterStats, String> {
+    let mut total = BrLiveRootFilterStats::ZERO;
+    let abis_ref = call_abis.unwrap_or(&low_mod.call_abis);
+    for func in &mut low_mod.functions {
+        let (filtered, stats) = analyze_br_live_root_filtered_releases(func, Some(abis_ref));
+        func.br_live_root_filtered_releases = filtered;
+        func.verify()
+            .map_err(|err| format!("LowMIR BR live-root filter verification '{}': {err}", func.name))?;
+        total.merge(stats);
+    }
+    Ok(total)
+}
+
+/// Convenience wrapper running [`prepare_low_module`] followed optionally by [`apply_br_live_root_filter`].
+pub fn prepare_low_module_with_br_filter(
+    source: &MirModule,
+    call_abis: Option<&ModuleCallAbiMap>,
+    bce_proofs: Option<&BTreeMap<String, Vec<MidBceProof>>>,
+    options: LowPrepareOptions,
+    enable_br_live_root_filter: bool,
+) -> Result<LowModule, String> {
+    let mut low_mod = prepare_low_module(source, call_abis, bce_proofs, options)?;
+    if enable_br_live_root_filter {
+        let _ = apply_br_live_root_filter(&mut low_mod, call_abis)?;
+    }
+    Ok(low_mod)
 }
 
 #[allow(clippy::too_many_arguments)]

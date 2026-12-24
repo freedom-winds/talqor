@@ -149,6 +149,7 @@ Options for build:
   --runtime-counters-json   Enable runtime counters for talqor run/build and emit one JSON line on stderr
   --cycle-collector=<br-fixed|br-adaptive|sscc>
                             Select ARC cycle collector mode (default: br-fixed)
+  --br-live-root-filter     Enable Joisha ISMM 2007 §3.4 conservative live-root filter on BR decrefs
   --allocator=<system|slab> Select small-object allocator mode (default: slab)
   --no-compact-list         Ablation: disable Layer 1 inline single-allocation TalqorList
   --no-inline-list-release  Ablation: disable Layer 1 inline TAG_LIST release fast-path
@@ -462,6 +463,7 @@ fn cmd_build(args: &[String]) {
                 },
                 "runtime": {
                     "cycle_collector": options.runtime.cycle_collector.as_cli_value(),
+                    "br_live_root_filter": options.runtime.br_live_root_filter,
                     "allocator": options.runtime.allocator.as_cli_value(),
                     "compact_list": options.runtime.compact_list,
                     "inline_list_release": options.runtime.inline_list_release,
@@ -777,6 +779,10 @@ fn apply_compile_flag(arg: &str, options: &mut talqor::CompilationOptions) -> bo
         "--no-sscc-elision" => {
             options.optimize.sscc_elision_mode = talqor::SsccElisionMode::Off;
             options.optimize.enable_sscc_elision = false;
+            true
+        }
+        "--br-live-root-filter" => {
+            options.runtime.br_live_root_filter = true;
             true
         }
         "--sscc-compress-scc" => {
@@ -1806,5 +1812,12 @@ mod runtime_lto_tests {
             talqor::SsccCascadeMode::NarrowCasc
         );
         assert!(aot_wrapper_source(&layer2_off).contains("talqor_rt_configure_gc_budget(50000, 2097152, 3);"));
+
+        let mut br_opts = talqor::CompilationOptions::build_defaults();
+        assert!(!br_opts.runtime.br_live_root_filter);
+        assert!(!br_opts.codegen_runtime_config().br_live_root_filter);
+        assert!(apply_compile_flag("--br-live-root-filter", &mut br_opts));
+        assert!(br_opts.runtime.br_live_root_filter);
+        assert!(br_opts.codegen_runtime_config().br_live_root_filter);
     }
 }

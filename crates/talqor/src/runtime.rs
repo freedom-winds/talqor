@@ -1400,6 +1400,9 @@ pub struct RuntimeCounters {
     pub arc_decref_nonzero: u64,
     pub decref_nonzero_cycle_capable: u64,
     pub decref_nonzero_acyclic: u64,
+    // 1b. Joisha ISMM 2007 §3.4 BR live-root filtered non-zero decrements
+    pub br_live_root_filtered_decrefs: u64,
+    pub br_live_root_filtered_cycle_capable: u64,
     // 2. P_enq: purple buffer deduplicated skips & unbufferings on ARC free
     pub purple_already_buffered: u64,
     pub purple_unbuffered_on_free: u64,
@@ -1582,6 +1585,8 @@ static SSCC_MINOR_THRESHOLD_PEAK: CounterAtomicU64 = CounterAtomicU64::new(0);
 static ARC_DECREF_NONZERO: CounterAtomicU64 = CounterAtomicU64::new(0);
 static DECREF_NONZERO_CYCLE_CAPABLE: CounterAtomicU64 = CounterAtomicU64::new(0);
 static DECREF_NONZERO_ACYCLIC: CounterAtomicU64 = CounterAtomicU64::new(0);
+static BR_LIVE_ROOT_FILTERED_DECREFS: CounterAtomicU64 = CounterAtomicU64::new(0);
+static BR_LIVE_ROOT_FILTERED_CYCLE_CAPABLE: CounterAtomicU64 = CounterAtomicU64::new(0);
 static PURPLE_ALREADY_BUFFERED: CounterAtomicU64 = CounterAtomicU64::new(0);
 static PURPLE_UNBUFFERED_ON_FREE: CounterAtomicU64 = CounterAtomicU64::new(0);
 static SSCC_WITNESS_ALREADY_SET: CounterAtomicU64 = CounterAtomicU64::new(0);
@@ -1754,6 +1759,8 @@ pub fn runtime_counters_reset() {
     ARC_DECREF_NONZERO.store(0, Ordering::Relaxed);
     DECREF_NONZERO_CYCLE_CAPABLE.store(0, Ordering::Relaxed);
     DECREF_NONZERO_ACYCLIC.store(0, Ordering::Relaxed);
+    BR_LIVE_ROOT_FILTERED_DECREFS.store(0, Ordering::Relaxed);
+    BR_LIVE_ROOT_FILTERED_CYCLE_CAPABLE.store(0, Ordering::Relaxed);
     PURPLE_ALREADY_BUFFERED.store(0, Ordering::Relaxed);
     PURPLE_UNBUFFERED_ON_FREE.store(0, Ordering::Relaxed);
     SSCC_WITNESS_ALREADY_SET.store(0, Ordering::Relaxed);
@@ -1945,6 +1952,9 @@ pub fn runtime_counters_snapshot() -> RuntimeCounters {
         arc_decref_nonzero: ARC_DECREF_NONZERO.load(Ordering::Relaxed),
         decref_nonzero_cycle_capable: DECREF_NONZERO_CYCLE_CAPABLE.load(Ordering::Relaxed),
         decref_nonzero_acyclic: DECREF_NONZERO_ACYCLIC.load(Ordering::Relaxed),
+        br_live_root_filtered_decrefs: BR_LIVE_ROOT_FILTERED_DECREFS.load(Ordering::Relaxed),
+        br_live_root_filtered_cycle_capable: BR_LIVE_ROOT_FILTERED_CYCLE_CAPABLE
+            .load(Ordering::Relaxed),
         purple_already_buffered: PURPLE_ALREADY_BUFFERED.load(Ordering::Relaxed),
         purple_unbuffered_on_free: PURPLE_UNBUFFERED_ON_FREE.load(Ordering::Relaxed),
         sscc_witness_already_set: SSCC_WITNESS_ALREADY_SET.load(Ordering::Relaxed),
@@ -2130,6 +2140,8 @@ fn format_runtime_counters_json(
         \"arc_decref_nonzero\":{},\
         \"decref_nonzero_cycle_capable\":{},\
         \"decref_nonzero_acyclic\":{},\
+        \"br_live_root_filtered_decrefs\":{},\
+        \"br_live_root_filtered_cycle_capable\":{},\
         \"purple_already_buffered\":{},\
         \"purple_unbuffered_on_free\":{},\
         \"sscc_barriers_eliminated_total\":{},\
@@ -2273,6 +2285,8 @@ fn format_runtime_counters_json(
         c.arc_decref_nonzero,
         c.decref_nonzero_cycle_capable,
         c.decref_nonzero_acyclic,
+        c.br_live_root_filtered_decrefs,
+        c.br_live_root_filtered_cycle_capable,
         c.purple_already_buffered,
         c.purple_unbuffered_on_free,
         sscc_barriers_eliminated_total,
@@ -2444,6 +2458,21 @@ fn note_decref_nonzero(cycle_capable: bool) {
     #[cfg(any(feature = "runtime-counters", test))]
     if runtime_counters_enabled() {
         note_decref_nonzero_enabled(cycle_capable);
+    }
+    #[cfg(not(any(feature = "runtime-counters", test)))]
+    {
+        let _ = cycle_capable;
+    }
+}
+
+#[inline(always)]
+fn note_br_live_root_filtered_enabled(cycle_capable: bool) {
+    #[cfg(any(feature = "runtime-counters", test))]
+    {
+        BR_LIVE_ROOT_FILTERED_DECREFS.fetch_add(1, Ordering::Relaxed);
+        if cycle_capable {
+            BR_LIVE_ROOT_FILTERED_CYCLE_CAPABLE.fetch_add(1, Ordering::Relaxed);
+        }
     }
     #[cfg(not(any(feature = "runtime-counters", test)))]
     {
@@ -11642,7 +11671,7 @@ unsafe fn destroy_released_weak(ptr: i64) {
 
 #[cold]
 #[inline(never)]
-fn release_other_arc_tag(tag: i64, ptr: i64) {
+fn release_other_arc_tag(tag: i64, ptr: i64, skip_purple_on_br: bool) {
     let is_sscc = runtime_cycle_collector_mode() == CYCLE_COLLECTOR_SSCC;
     match tag {
         TAG_TUPLE => {
@@ -11663,14 +11692,16 @@ fn release_other_arc_tag(tag: i64, ptr: i64) {
             if rc_after > 0 {
                 if runtime_counters_enabled() {
                     note_decref_nonzero_enabled(true);
-                    if !is_sscc && already_buffered {
+                    if !is_sscc && skip_purple_on_br {
+                        note_br_live_root_filtered_enabled(true);
+                    } else if !is_sscc && already_buffered {
                         PURPLE_ALREADY_BUFFERED.fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 unsafe {
                     note_cascade_surviving_dec(TAG_TUPLE, ptr);
                 }
-                if !is_sscc && !already_buffered {
+                if !is_sscc && !skip_purple_on_br && !already_buffered {
                     unsafe {
                         maybe_buffer_purple_candidate(TAG_TUPLE, ptr);
                     }
@@ -11699,14 +11730,16 @@ fn release_other_arc_tag(tag: i64, ptr: i64) {
             if rc_after > 0 {
                 if runtime_counters_enabled() {
                     note_decref_nonzero_enabled(true);
-                    if !is_sscc && already_buffered {
+                    if !is_sscc && skip_purple_on_br {
+                        note_br_live_root_filtered_enabled(true);
+                    } else if !is_sscc && already_buffered {
                         PURPLE_ALREADY_BUFFERED.fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 unsafe {
                     note_cascade_surviving_dec(TAG_DICT, ptr);
                 }
-                if !is_sscc && !already_buffered {
+                if !is_sscc && !skip_purple_on_br && !already_buffered {
                     unsafe {
                         maybe_buffer_purple_candidate(TAG_DICT, ptr);
                     }
@@ -11763,14 +11796,16 @@ fn release_other_arc_tag(tag: i64, ptr: i64) {
             if rc_after > 0 {
                 if runtime_counters_enabled() {
                     note_decref_nonzero_enabled(has_captures);
-                    if !is_sscc && already_buffered {
+                    if !is_sscc && skip_purple_on_br {
+                        note_br_live_root_filtered_enabled(has_captures);
+                    } else if !is_sscc && already_buffered {
                         PURPLE_ALREADY_BUFFERED.fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 unsafe {
                     note_cascade_surviving_dec(TAG_CLOSURE, ptr);
                 }
-                if !is_sscc && !already_buffered && has_captures {
+                if !is_sscc && !skip_purple_on_br && !already_buffered && has_captures {
                     unsafe {
                         maybe_buffer_purple_candidate(TAG_CLOSURE, ptr);
                     }
@@ -11803,14 +11838,16 @@ fn release_other_arc_tag(tag: i64, ptr: i64) {
             if rc_after > 0 {
                 if runtime_counters_enabled() {
                     note_decref_nonzero_enabled(has_list);
-                    if !is_sscc && already_buffered {
+                    if !is_sscc && skip_purple_on_br {
+                        note_br_live_root_filtered_enabled(has_list);
+                    } else if !is_sscc && already_buffered {
                         PURPLE_ALREADY_BUFFERED.fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 unsafe {
                     note_cascade_surviving_dec(TAG_ITERATOR, ptr);
                 }
-                if !is_sscc && !already_buffered && has_list {
+                if !is_sscc && !skip_purple_on_br && !already_buffered && has_list {
                     unsafe {
                         maybe_buffer_purple_candidate(TAG_ITERATOR, ptr);
                     }
@@ -11839,14 +11876,16 @@ fn release_other_arc_tag(tag: i64, ptr: i64) {
             if rc_after > 0 {
                 if runtime_counters_enabled() {
                     note_decref_nonzero_enabled(true);
-                    if !is_sscc && already_buffered {
+                    if !is_sscc && skip_purple_on_br {
+                        note_br_live_root_filtered_enabled(true);
+                    } else if !is_sscc && already_buffered {
                         PURPLE_ALREADY_BUFFERED.fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 unsafe {
                     note_cascade_surviving_dec(TAG_TASK, ptr);
                 }
-                if !is_sscc && !already_buffered {
+                if !is_sscc && !skip_purple_on_br && !already_buffered {
                     unsafe {
                         maybe_buffer_purple_candidate(TAG_TASK, ptr);
                     }
@@ -11891,9 +11930,8 @@ fn release_other_arc_tag(tag: i64, ptr: i64) {
     }
 }
 
-/// Decrement the reference count and free if it reaches zero.
-#[no_mangle]
-pub extern "C" fn talqor_arc_release(tag: i64, ptr: i64) {
+#[inline(always)]
+fn talqor_arc_release_impl(tag: i64, ptr: i64, skip_purple_on_br: bool) {
     if ptr == 0 {
         return;
     }
@@ -11917,15 +11955,18 @@ pub extern "C" fn talqor_arc_release(tag: i64, ptr: i64) {
             if rc_after > 0 {
                 let is_sscc = runtime_cycle_collector_mode() == CYCLE_COLLECTOR_SSCC;
                 if runtime_counters_enabled() {
-                    note_decref_nonzero_enabled(unsafe { is_cycle_capable_node(TAG_OBJECT, ptr) });
-                    if !is_sscc && (vtable_ptr & HDR_VTABLE_FLAG_PURPLE) != 0 {
+                    let is_cc = unsafe { is_cycle_capable_node(TAG_OBJECT, ptr) };
+                    note_decref_nonzero_enabled(is_cc);
+                    if !is_sscc && skip_purple_on_br {
+                        note_br_live_root_filtered_enabled(is_cc);
+                    } else if !is_sscc && (vtable_ptr & HDR_VTABLE_FLAG_PURPLE) != 0 {
                         PURPLE_ALREADY_BUFFERED.fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 unsafe {
                     note_cascade_surviving_dec(TAG_OBJECT, ptr);
                 }
-                if is_sscc || (vtable_ptr & HDR_VTABLE_FAST_DEC_MASK) != 0 {
+                if is_sscc || skip_purple_on_br || (vtable_ptr & HDR_VTABLE_FAST_DEC_MASK) != 0 {
                     return;
                 }
                 unsafe {
@@ -11957,15 +11998,18 @@ pub extern "C" fn talqor_arc_release(tag: i64, ptr: i64) {
             if rc_after > 0 {
                 let is_sscc = runtime_cycle_collector_mode() == CYCLE_COLLECTOR_SSCC;
                 if runtime_counters_enabled() {
-                    note_decref_nonzero_enabled(unsafe { is_cycle_capable_node(TAG_LIST, ptr) });
-                    if !is_sscc && (list_flags & LIST_FLAG_GC_BUFFERED) != 0 {
+                    let is_cc = unsafe { is_cycle_capable_node(TAG_LIST, ptr) };
+                    note_decref_nonzero_enabled(is_cc);
+                    if !is_sscc && skip_purple_on_br {
+                        note_br_live_root_filtered_enabled(is_cc);
+                    } else if !is_sscc && (list_flags & LIST_FLAG_GC_BUFFERED) != 0 {
                         PURPLE_ALREADY_BUFFERED.fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 unsafe {
                     note_cascade_surviving_dec(TAG_LIST, ptr);
                 }
-                if is_sscc || skip_purple {
+                if is_sscc || skip_purple_on_br || skip_purple {
                     return;
                 }
                 unsafe {
@@ -12028,10 +12072,24 @@ pub extern "C" fn talqor_arc_release(tag: i64, ptr: i64) {
         }
         TAG_TUPLE | TAG_DICT | TAG_VECTOR | TAG_CLOSURE | TAG_ITERATOR | TAG_TASK
         | TAG_PYOBJECT | TAG_TENSOR => {
-            release_other_arc_tag(tag, ptr);
+            release_other_arc_tag(tag, ptr, skip_purple_on_br);
         }
         _ => {}
     }
+}
+
+/// Decrement the reference count and free if it reaches zero.
+#[no_mangle]
+pub extern "C" fn talqor_arc_release(tag: i64, ptr: i64) {
+    talqor_arc_release_impl(tag, ptr, false);
+}
+
+/// Joisha (ISMM 2007 §3.4) live-root-filtered ARC release entrypoint: skips Bacon–Rajan
+/// purple buffering on surviving (`rc_after > 0`) decrements because a distinct dominating
+/// post-live stack root provably keeps the referent strongly reachable.
+#[no_mangle]
+pub extern "C" fn talqor_arc_release_live_root_filtered(tag: i64, ptr: i64) {
+    talqor_arc_release_impl(tag, ptr, true);
 }
 
 /// Flush stdout (useful after write_* calls without newline)
