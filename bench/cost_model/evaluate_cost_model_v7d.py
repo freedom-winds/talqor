@@ -28,6 +28,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 DEFAULT_DELTA = 0.15
 DEFAULT_FLOOR = 1e-9
+DEFAULT_EPS_DEN = 1e-12
 FLOOR_SWEEP = (1e-9, 1e-3, 1e-2, 0.05, 0.10)
 DEFAULT_HORIZONS = (1, 10, 50, 100, 1000)
 # Pre-specified geometric midpoint of RQ7 grid {2,4,8,16,32,64,128}; zero peeking.
@@ -56,21 +57,44 @@ SHARED_TIME_ESTIMATOR_SPEC = {
     "formula": {
         "B_hat": "c_d_chk*D_nz + c_d_buf*P_enq + c_scan_BR*W_scan_BR",
         "S_hat": "c_s_chk*(1-e)*S + c_s_ins*I_W + c_maint*M_W + c_scan_SSCC*W_scan_SSCC",
+        "winning_rule_clamping_free": {
+            "pred_delta_T_ns": "S_hat - B_hat",
+            "pred_delta_ms": "(S_hat - B_hat) / 1e6",
+            "pred_sscc_wins": "S_hat < B_hat",
+            "depends_on_obs_T_BR": False,
+        },
         "C_raw": "obs_T_BR_ns - B_hat",
         "C_clamped": "max(0.0, C_raw)",
         "clamped": "C_raw < 0.0",
         "pred_ratio_unclamped": "(obs_T_BR_ns + (S_hat - B_hat)) / obs_T_BR_ns",
-        "pred_ratio": "max(floor, (C_clamped + S_hat) / obs_T_BR_ns)",
+        "pred_ratio_consistent": "max(floor, (C_clamped + S_hat) / max(eps_den, C_clamped + B_hat))",
+        "pred_ratio_over_obs_t_br": "max(floor, (C_clamped + S_hat) / obs_T_BR_ns)",
+        "pred_ratio": "max(floor, (C_clamped + S_hat) / obs_T_BR_ns)  # legacy alias for pred_ratio_over_obs_t_br",
     },
     "default_floor": DEFAULT_FLOOR,
+    "default_eps_den": DEFAULT_EPS_DEN,
+    "separation_note": (
+        "Three distinct quantities are strictly separated: "
+        "(a) the clamping-free difference winning rule (pred_delta_ms = (S_hat - B_hat)/1e6, "
+        "pred_sscc_wins = S_hat < B_hat), which is independent of obs_T_BR_ns and C_clamped; "
+        "(b) the sign-consistent reconstructed clamped ratio pred_ratio_consistent = "
+        "max(floor, (C_clamped + S_hat) / max(eps_den, C_clamped + B_hat)), which preserves "
+        "(pred_ratio_consistent < 1.0) == (S_hat < B_hat) for all C_clamped >= 0, B_hat > eps_den, "
+        "and 0 < floor < 1, and equals pred_ratio_unclamped whenever C_raw >= 0; and "
+        "(c) the conditional observed-denominator clamped ratio pred_ratio_over_obs_t_br = "
+        "max(floor, (C_clamped + S_hat) / obs_T_BR_ns) (legacy Eq. 8, conditional on observed T_BR), "
+        "which can flip sign across 1.0 relative to S_hat < B_hat when C_raw < 0 (e.g., "
+        "T_BR=9, B_hat=12, S_hat=10 gives pred_delta=-2 < 0 [SSCC] and pred_ratio_consistent=10/12=0.8333 < 1, "
+        "whereas pred_ratio_over_obs_t_br=10/9=1.1111 > 1)."
+    ),
     "note": (
         "Because C_base is unobservable directly without stripping all collector "
         "overhead, the evaluator estimates C_raw = T_BR_obs - B_hat and clamps "
         "at 0 to guard physical non-negativity. When C_raw < 0, clamping pushes "
         "pred_ratio upward relative to pred_ratio_unclamped. When S_hat = 0 "
         "(e.g., AcyclicBTree with W_scan_SSCC = 0 and S = 0) and C_raw <= 0, "
-        "pred_ratio hits the positive floor (default 1e-9), dominating log-RMSE "
-        "and log-R^2."
+        "both clamped ratios hit the positive floor (default 1e-9), dominating "
+        "log-RMSE and log-R^2."
     ),
     "c_sensitivity_illustration": {
         "fixed_B_hat": 10.0,
@@ -430,12 +454,81 @@ def verify_unit_coeff_counterexamples() -> List[Dict[str, Any]]:
     return out
 
 
+def compute_ratio_decomposition(
+    t_br: float,
+    b_hat: float,
+    s_hat: float,
+    *,
+    floor: float = DEFAULT_FLOOR,
+    eps_den: float = DEFAULT_EPS_DEN,
+) -> Dict[str, Any]:
+    """Separate clamping-free winning rule, sign-consistent ratio, and legacy obs-T_BR ratio.
+
+    All three timing inputs (t_br, b_hat, s_hat) must share the same unit (e.g., ns or ms).
+    """
+    t_br_f = float(t_br)
+    b_hat_f = float(b_hat)
+    s_hat_f = float(s_hat)
+    if t_br_f <= 0.0:
+        raise ValueError(f"t_br must be strictly positive, got {t_br_f}")
+    if floor <= 0.0:
+        raise ValueError(f"floor must be strictly positive, got {floor}")
+    if eps_den <= 0.0:
+        raise ValueError(f"eps_den must be strictly positive, got {eps_den}")
+
+    # (a) Clamping-free difference winning rule (independent of t_br and C_clamped).
+    pred_delta = s_hat_f - b_hat_f
+    pred_sscc_wins = s_hat_f < b_hat_f
+
+    c_raw = t_br_f - b_hat_f
+    clamped = c_raw < 0.0
+    c_clamped = max(0.0, c_raw)
+    pred_ratio_unclamped = (t_br_f + pred_delta) / t_br_f
+
+    # (b) Sign-consistent reconstructed clamped ratio.
+    denom_consistent = max(eps_den, c_clamped + b_hat_f)
+    pred_ratio_consistent_raw = (c_clamped + s_hat_f) / denom_consistent
+    pred_ratio_consistent = max(floor, pred_ratio_consistent_raw)
+    floor_hit_consistent = pred_ratio_consistent_raw < floor
+
+    # (c) Conditional observed-denominator clamped ratio (legacy Eq. 8).
+    pred_ratio_over_obs_t_br_raw = (c_clamped + s_hat_f) / t_br_f
+    pred_ratio_over_obs_t_br = max(floor, pred_ratio_over_obs_t_br_raw)
+    floor_hit_over_obs_t_br = pred_ratio_over_obs_t_br_raw < floor
+
+    consistent_matches_rule = (pred_ratio_consistent < 1.0) == pred_sscc_wins
+    over_obs_matches_rule = (pred_ratio_over_obs_t_br < 1.0) == pred_sscc_wins
+
+    return {
+        "pred_delta": pred_delta,
+        "pred_sscc_wins": pred_sscc_wins,
+        "c_raw": c_raw,
+        "c_clamped": c_clamped,
+        "clamped": clamped,
+        "pred_ratio_unclamped": pred_ratio_unclamped,
+        "denom_consistent": denom_consistent,
+        "pred_ratio_consistent_raw": pred_ratio_consistent_raw,
+        "pred_ratio_consistent": pred_ratio_consistent,
+        "floor_hit_consistent": floor_hit_consistent,
+        "pred_ratio_over_obs_t_br_raw": pred_ratio_over_obs_t_br_raw,
+        "pred_ratio_over_obs_t_br": pred_ratio_over_obs_t_br,
+        "floor_hit_over_obs_t_br": floor_hit_over_obs_t_br,
+        "winning_rule_consistent_with_ratio_consistent": consistent_matches_rule,
+        "winning_rule_consistent_with_over_obs": over_obs_matches_rule,
+        "sign_flip_over_obs_t_br": not over_obs_matches_rule,
+    }
+
+
 def score_tier(
     rows: Sequence[Mapping[str, Any]],
     *,
     tau_frac: float = 0.02,
     floor: float = DEFAULT_FLOOR,
+    eps_den: float = DEFAULT_EPS_DEN,
+    ratio_mode: str = "over_obs_t_br",
 ) -> Dict[str, Any]:
+    if ratio_mode not in ("over_obs_t_br", "consistent", "constant_1"):
+        raise ValueError(f"Unsupported ratio_mode: {ratio_mode!r}")
     if not rows:
         return {"count": 0, "status": "EMPTY"}
 
@@ -457,14 +550,29 @@ def score_tier(
     for r in rows:
         t_br = float(r["obs_T_BR_ns"])
         t_sscc = float(r["obs_T_SSCC_ns"])
-        d_pred = float(r["pred_delta_T_ns"])
+        b_hat = float(r["pred_br_modeled_ns"])
+        s_hat = float(r["pred_sscc_modeled_ns"])
+        d_pred = float(r.get("pred_delta_T_ns", s_hat - b_hat))
         d_obs = t_sscc - t_br
         r_obs = t_sscc / t_br
-        raw_ratio = r.get("pred_ratio_raw_clamped_C")
-        if raw_ratio is None:
-            c_clamped = max(0.0, t_br - float(r["pred_br_modeled_ns"]))
-            raw_ratio = (c_clamped + float(r["pred_sscc_modeled_ns"])) / t_br
-        r_pred = max(floor, float(raw_ratio))
+        if ratio_mode == "constant_1":
+            r_pred = 1.0
+        elif ratio_mode == "consistent":
+            raw_ratio = r.get("pred_ratio_consistent_raw")
+            if raw_ratio is None:
+                raw_ratio = compute_ratio_decomposition(
+                    t_br, b_hat, s_hat, floor=floor, eps_den=eps_den
+                )["pred_ratio_consistent_raw"]
+            r_pred = max(floor, float(raw_ratio))
+        else:
+            raw_ratio = r.get("pred_ratio_over_obs_t_br_raw")
+            if raw_ratio is None:
+                raw_ratio = r.get("pred_ratio_raw_clamped_C")
+            if raw_ratio is None:
+                raw_ratio = compute_ratio_decomposition(
+                    t_br, b_hat, s_hat, floor=floor, eps_den=eps_den
+                )["pred_ratio_over_obs_t_br_raw"]
+            r_pred = max(floor, float(raw_ratio))
 
         obs_ratios.append(r_obs)
         pred_ratios.append(r_pred)
@@ -515,6 +623,7 @@ def score_tier(
 
     return {
         "count": m,
+        "ratio_mode": ratio_mode,
         "floor_used": floor,
         "mape_ratio_pct": mape_ratio,
         "mape_delta_pct": mape_delta,
@@ -549,6 +658,7 @@ def enrich_record(
     *,
     delta: float = DEFAULT_DELTA,
     floor: float = DEFAULT_FLOOR,
+    eps_den: float = DEFAULT_EPS_DEN,
 ) -> Dict[str, Any]:
     feats = rec["features"]
     comp = predict_components_ns(feats, consts, delta=delta)
@@ -558,17 +668,25 @@ def enrich_record(
     s_hat = comp["pred_sscc_modeled_ns"]
     d_pred = comp["pred_delta_T_ns"]
 
-    c_raw = t_br - b_hat
-    clamped = c_raw < 0.0
-    c_clamped = max(0.0, c_raw)
-    pred_ratio_unclamped = (t_br + d_pred) / t_br
-    pred_ratio_raw_clamped_c = (c_clamped + s_hat) / t_br
-    pred_ratio = max(floor, pred_ratio_raw_clamped_c)
-    floor_hit = pred_ratio_raw_clamped_c < floor
+    decomp = compute_ratio_decomposition(t_br, b_hat, s_hat, floor=floor, eps_den=eps_den)
+    c_raw = decomp["c_raw"]
+    clamped = decomp["clamped"]
+    c_clamped = decomp["c_clamped"]
+    pred_ratio_unclamped = decomp["pred_ratio_unclamped"]
+    pred_ratio_consistent_raw = decomp["pred_ratio_consistent_raw"]
+    pred_ratio_consistent = decomp["pred_ratio_consistent"]
+    floor_hit_consistent = decomp["floor_hit_consistent"]
+    pred_ratio_over_obs_t_br_raw = decomp["pred_ratio_over_obs_t_br_raw"]
+    pred_ratio_over_obs_t_br = decomp["pred_ratio_over_obs_t_br"]
+    floor_hit = decomp["floor_hit_over_obs_t_br"]
+    # Backward-compatible legacy alias: pred_ratio == pred_ratio_over_obs_t_br.
+    pred_ratio_raw_clamped_c = pred_ratio_over_obs_t_br_raw
+    pred_ratio = pred_ratio_over_obs_t_br
     obs_ratio = t_sscc / t_br
 
     obs_sscc_wins = t_sscc < t_br
-    pred_sscc_wins = d_pred < 0.0
+    # Clamping-free difference winning rule (independent of T_BR and C_clamped).
+    pred_sscc_wins = decomp["pred_sscc_wins"]
     chosen_ns = t_sscc if pred_sscc_wins else t_br
     oracle_ns = min(t_br, t_sscc)
     regret_pct = 100.0 * (chosen_ns - oracle_ns) / oracle_ns
@@ -613,14 +731,24 @@ def enrich_record(
         "pred_br_modeled_ns": b_hat,
         "pred_sscc_modeled_ns": s_hat,
         "pred_delta_T_ns": d_pred,
+        "pred_delta_ms": d_pred / 1e6,
+        "pred_sscc_wins": pred_sscc_wins,
         "pred_B_minus_S_ns": comp["pred_B_minus_S_ns"],
         "C_raw_ns": c_raw,
         "C_clamped_ns": c_clamped,
         "clamped": clamped,
         "floor_hit": floor_hit,
+        "floor_hit_consistent": floor_hit_consistent,
         "pred_ratio_raw_clamped_C": pred_ratio_raw_clamped_c,
+        "pred_ratio_over_obs_t_br_raw": pred_ratio_over_obs_t_br_raw,
+        "pred_ratio_over_obs_t_br": pred_ratio_over_obs_t_br,
+        "pred_ratio_consistent_raw": pred_ratio_consistent_raw,
+        "pred_ratio_consistent": pred_ratio_consistent,
         "pred_ratio_unclamped": pred_ratio_unclamped,
         "pred_ratio": pred_ratio,
+        "winning_rule_consistent_with_ratio_consistent": decomp["winning_rule_consistent_with_ratio_consistent"],
+        "winning_rule_consistent_with_over_obs": decomp["winning_rule_consistent_with_over_obs"],
+        "sign_flip_over_obs_t_br": decomp["sign_flip_over_obs_t_br"],
         "obs_ratio": obs_ratio,
         "obs_ratio_ci95": rec.get("obs_ratio_ci95"),
         "obs_ratio_ci_spans_1": bool(rec.get("obs_ratio_ci_spans_1", False)),
@@ -956,7 +1084,15 @@ def analyze_platform(
         if t in ("HELD_OUT_BLIND", "EXTERNAL_REMAINING"):
             by_tier["ALL_EXTERNAL"].append(item)
 
-    tier_scores = {t: score_tier(rs, floor=DEFAULT_FLOOR) for t, rs in by_tier.items()}
+    tier_scores = {t: score_tier(rs, floor=DEFAULT_FLOOR, ratio_mode="over_obs_t_br") for t, rs in by_tier.items()}
+    tier_ratio_estimator_comparison = {
+        t: {
+            "over_obs_t_br": score_tier(rs, floor=DEFAULT_FLOOR, ratio_mode="over_obs_t_br"),
+            "consistent": score_tier(rs, floor=DEFAULT_FLOOR, ratio_mode="consistent"),
+            "constant_1": score_tier(rs, floor=DEFAULT_FLOOR, ratio_mode="constant_1"),
+        }
+        for t, rs in by_tier.items()
+    }
 
     # HELD_OUT_BLIND log-SSE breakdown.
     hb_rows = by_tier["HELD_OUT_BLIND"]
@@ -991,8 +1127,13 @@ def analyze_platform(
                 "pred_sscc_modeled_ms": r["pred_sscc_modeled_ns"] / 1e6,
                 "obs_ratio": r["obs_ratio"],
                 "pred_ratio_clamped": r["pred_ratio"],
+                "pred_ratio_over_obs_t_br": r["pred_ratio_over_obs_t_br"],
+                "pred_ratio_consistent": r["pred_ratio_consistent"],
                 "pred_ratio_unclamped": r["pred_ratio_unclamped"],
+                "pred_sscc_wins": r["pred_sscc_wins"],
+                "sign_flip_over_obs_t_br": r["sign_flip_over_obs_t_br"],
                 "floor_hit": r["floor_hit"],
+                "floor_hit_consistent": r["floor_hit_consistent"],
                 "log_sq_error": r["log_sq_error"],
                 "pct_of_tier_log_sse": (100.0 * r["log_sq_error"] / tier_sse) if tier_sse > 0.0 else 0.0,
             })
@@ -1009,7 +1150,11 @@ def analyze_platform(
             "pred_sscc_modeled_ms": mst128["pred_sscc_modeled_ns"] / 1e6,
             "C_raw_ms": mst128["C_raw_ns"] / 1e6,
             "pred_ratio_clamped": mst128["pred_ratio"],
+            "pred_ratio_over_obs_t_br": mst128["pred_ratio_over_obs_t_br"],
+            "pred_ratio_consistent": mst128["pred_ratio_consistent"],
             "pred_ratio_unclamped": mst128["pred_ratio_unclamped"],
+            "pred_sscc_wins": mst128["pred_sscc_wins"],
+            "sign_flip_over_obs_t_br": mst128["sign_flip_over_obs_t_br"],
             "obs_ratio": mst128["obs_ratio"],
             "pct_of_held_out_log_sse": (100.0 * mst128["log_sq_error"] / hb_sse) if hb_sse > 0.0 else 0.0,
         }
@@ -1123,9 +1268,13 @@ def analyze_platform(
         "e", "e_source", "inline_fastpaths_exact", "I_W", "M_W", "W_scan_BR", "W_scan_SSCC",
         "alpha", "beta", "delta", "margin_m", "zone", "normalized_coords_defined",
         "obs_T_BR_ns", "obs_T_SSCC_ns", "pred_br_modeled_ns", "pred_sscc_modeled_ns",
-        "pred_delta_T_ns", "pred_B_minus_S_ns", "C_raw_ns", "C_clamped_ns", "clamped",
-        "floor_hit", "obs_ratio", "obs_ratio_ci95", "obs_ratio_ci_spans_1",
-        "pred_ratio", "pred_ratio_unclamped", "ratio_residual", "log_ratio_residual",
+        "pred_delta_T_ns", "pred_delta_ms", "pred_sscc_wins", "pred_B_minus_S_ns",
+        "C_raw_ns", "C_clamped_ns", "clamped",
+        "floor_hit", "floor_hit_consistent", "obs_ratio", "obs_ratio_ci95", "obs_ratio_ci_spans_1",
+        "pred_ratio", "pred_ratio_over_obs_t_br", "pred_ratio_consistent",
+        "pred_ratio_unclamped", "winning_rule_consistent_with_ratio_consistent",
+        "winning_rule_consistent_with_over_obs", "sign_flip_over_obs_t_br",
+        "ratio_residual", "log_ratio_residual",
         "log_sq_error", "ape_ratio_pct", "obs_winner", "pred_winner", "winner_match", "regret_pct",
     )
     per_config_table = [{k: r[k] for k in per_cfg_cols} for r in enriched]
@@ -1135,6 +1284,7 @@ def analyze_platform(
         "recomputation_max_rel_err_vs_historical": recomp_max_abs_err if historical_payload is not None else None,
         "instrumentation_and_fallback_scope": inst_scope,
         "tier_scores_historical_floor_1e9": tier_scores,
+        "tier_ratio_estimator_comparison": tier_ratio_estimator_comparison,
         "primary_blind_grades": primary_grades,
         "held_out_log_sse_breakdown": hb_breakdown,
         "clamping_diagnostics": {
