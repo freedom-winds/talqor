@@ -4126,6 +4126,628 @@ theorem lemma_3_1_root_zero_heap_inDeg_witness (TG : TypeGraph) (t : TypeId) :
 
 end Theorem32ExplicitSplit
 
+/-! ### 2.7.3 Explicit 5-Micro-Step Edge-Case Replays, `DeferGate`, & Standalone `WeakUpgrade` Theorem -/
+
+section EdgeCaseReplaysAndWeakUpgrade
+
+/-- Concrete well-formed self-loop state (`u = 0`, `0 -> 0`, `R(0) = 1`, `rc(0) = 2`, `W = {0}`)
+    used to replay self-overwrite aliasing for both `StoreCopy` and `StoreMove`. -/
+def a1SelfOverwriteState : SafeState where
+  liveIds := [0]
+  liveIds_nodup := by decide
+  heap := fun o =>
+    if o = 0 then some ⟨0, 2, false, fun s => if s = 0 then some (Val.ptr 0) else none, false, true⟩
+    else none
+  heap_dom := fun o => by by_cases h0 : o = 0 <;> simp [h0]
+  roots := fun o => if o = 0 then 1 else 0
+  weakIds := []
+  weakIds_nodup := by decide
+  weakCB := fun _ => none
+  weakCB_dom := fun _ => by simp
+  sNew := [0]
+  sNew_nodup := by decide
+  sOld := []
+  sOld_nodup := by decide
+  allocCtr := 0
+
+private theorem a1SelfOverwriteState_edges :
+    (a1SelfOverwriteState.G_heap e4NodeTG).edges = [⟨0, 0, 0⟩] := by
+  decide
+
+private theorem a1SelfOverwriteState_wf : WF e4NodeTG a1SelfOverwriteState := by
+  have hin0 : inDeg (a1SelfOverwriteState.G_heap e4NodeTG) 0 = 1 := by
+    unfold inDeg; rw [a1SelfOverwriteState_edges]; decide
+  exact {
+    slots_dom := fun o r hr s => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [a1SelfOverwriteState, ite_true, Option.some.injEq] at hr; subst hr
+        by_cases hs : s = 0 <;> simp [e4NodeTG, hs]
+      · simp [a1SelfOverwriteState, h0] at hr
+    i1_arc_accounting := fun o r hr _ => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [a1SelfOverwriteState, ite_true, Option.some.injEq] at hr; subst hr
+        change 2 = inDeg (a1SelfOverwriteState.G_heap e4NodeTG) 0 + 1; omega
+      · simp [a1SelfOverwriteState, h0] at hr
+    i1_immortal := fun o r hr himm => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [a1SelfOverwriteState, ite_true, Option.some.injEq] at hr; subst hr; cases himm
+      · simp [a1SelfOverwriteState, h0] at hr
+    i2_live_pos := fun o r hr => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [a1SelfOverwriteState, ite_true, Option.some.injEq] at hr; subst hr; decide
+      · simp [a1SelfOverwriteState, h0] at hr
+    i3_root_closure := fun o ho => by
+      by_cases h0 : o = 0
+      · subst h0; decide
+      · simp [a1SelfOverwriteState, h0] at ho
+    i3_heap_closure := fun o r s v hr _ hval => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [a1SelfOverwriteState, ite_true, Option.some.injEq] at hr; subst hr
+        by_cases hs : s = 0
+        · subst hs; simp only [ite_true, Option.some.injEq, Val.ptr.injEq] at hval; subst hval; decide
+        · simp [hs] at hval
+      · simp [a1SelfOverwriteState, h0] at hr
+    i3_weak_closure := fun _ _ h => by simp [a1SelfOverwriteState] at h
+    i3_weak_unique := fun o r hr => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [a1SelfOverwriteState, ite_true, Option.some.injEq] at hr; subst hr
+        simp only [Bool.false_eq_true, false_iff]; rintro ⟨_, _, h, _, _⟩; cases h
+      · simp [a1SelfOverwriteState, h0] at hr
+    i4_disjoint := fun _ ⟨_, h⟩ => by cases h
+    i4_subset_cyc := fun o hw => by
+      rcases hw with h | h
+      · simp only [a1SelfOverwriteState, List.mem_cons, List.not_mem_nil, or_false] at h
+        subst h; decide
+      · cases h
+    i4_header_bit := fun o r hr => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [a1SelfOverwriteState, ite_true, Option.some.injEq] at hr; subst hr
+        simp [SafeState.witnesses, a1SelfOverwriteState]
+      · simp [a1SelfOverwriteState, h0] at hr
+    i5_dfvs := fun v hcyc => by
+      have hno : (inducedSubgraph (a1SelfOverwriteState.G_heap e4NodeTG)
+          (fun x => ¬ a1SelfOverwriteState.witnesses x)).edges = [] := by decide
+      cases hcyc with
+      | single hadj => obtain ⟨e, he, _, _⟩ := hadj; rw [hno] at he; cases he
+      | step hadj _ => obtain ⟨e, he, _, _⟩ := hadj; rw [hno] at he; cases he
+    i6_prim_leaf_closure := fun e he ru _ hru _ hprim => by
+      rw [a1SelfOverwriteState_edges] at he
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at he; subst he
+      simp only [a1SelfOverwriteState, ite_true, Option.some.injEq] at hru; subst hru
+      simp [e4NodeTG] at hprim
+    i6_type_graph := fun e he ru rv hru hrv _ => by
+      rw [a1SelfOverwriteState_edges] at he
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at he; subst he
+      simp only [a1SelfOverwriteState, ite_true, Option.some.injEq] at hru hrv; subst hru; subst hrv
+      exact ⟨by decide, 0, by decide, ⟨⟨0, (), 0⟩, by decide, rfl, rfl⟩, Or.inr (Or.inl rfl)⟩
+  }
+
+/-- **A1.1 Replay 1 (`replay_storeCopy_selfOverwrite_alias`)**:
+    Concrete 5-micro-step replay of `StoreCopy(0, 0, ptr 0, π)` when `H(0).slots(0) = ptr 0`
+    and `R(0) = 1`: verifies exact intermediate reference counts `rc = 2 → 3 → 3 → 2 → 2` across
+    `μ_1 .. μ_5`, survival of `0` across `μ_4` and `μ_5`, and full `WF` preservation for any `π`. -/
+theorem replay_storeCopy_selfOverwrite_alias (π : StoreBarrierPolicy) :
+    let σ := a1SelfOverwriteState
+    let σ1 := micro1_copy σ (Val.ptr 0)
+    let zOld := micro2_loadOld σ1 0 0
+    let σ3 := micro3_overwrite σ1 0 0 (Val.ptr 0)
+    let σ4 := micro4_releaseOld e4NodeTG σ3 zOld
+    let σ' := execStoreCopy e4NodeTG σ 0 0 (Val.ptr 0) π
+    WF e4NodeTG σ ∧
+    (σ.heap 0).map ObjRecord.rc = some 2 ∧
+    (σ1.heap 0).map ObjRecord.rc = some 3 ∧
+    zOld = some (Val.ptr 0) ∧
+    (σ3.heap 0).map ObjRecord.rc = some 3 ∧
+    0 ∈ σ4.liveIds ∧
+    (σ4.heap 0).map ObjRecord.rc = some 2 ∧
+    0 ∈ σ'.liveIds ∧
+    (σ'.heap 0).map ObjRecord.rc = some 2 ∧
+    WF e4NodeTG σ' := by
+  intro σ σ1 zOld σ3 σ4 σ'
+  have hwf := a1SelfOverwriteState_wf
+  have hty : StoreTypeCompat e4NodeTG σ 0 (Val.ptr 0) := by
+    intro ru v rv hru hv hrv
+    cases hv
+    simp only [σ, a1SelfOverwriteState, ite_true, Option.some.injEq] at hru hrv
+    subst hru; subst hrv
+    exact ⟨fun hp => by simp [e4NodeTG] at hp,
+      fun _ => ⟨by decide, 0, by decide, ⟨⟨0, (), 0⟩, by decide, rfl, rfl⟩, Or.inr (Or.inl rfl)⟩⟩
+  have hsw' : StructuralWF e4NodeTG σ' :=
+    (theorem_1_storeCopy_preservation hwf.toStructural π (u := 0) (s := 0) (y := Val.ptr 0)
+      rfl (by decide) (fun v hv => by cases hv; decide) hty
+      (receiverExternalRootAnchor_of_direct_root (by decide) (by decide))).1
+  have hwf' : WF e4NodeTG σ' := by
+    apply hsw'.toWF
+    have hno : (inducedSubgraph (σ'.G_heap e4NodeTG) (fun x => ¬ σ'.witnesses x)).edges = [] := by
+      cases π <;> decide
+    intro v hcyc
+    cases hcyc with
+    | single hadj => obtain ⟨e, he, _, _⟩ := hadj; rw [hno] at he; cases he
+    | step hadj _ => obtain ⟨e, he, _, _⟩ := hadj; rw [hno] at he; cases he
+  refine ⟨hwf, by decide, by decide, by decide, by decide, by decide, by decide, ?_, ?_, hwf'⟩
+  · cases π <;> decide
+  · cases π <;> decide
+
+/-- **A1.1 Replay 2 (`replay_storeMove_selfOverwrite_alias`)**:
+    Concrete 5-micro-step replay of `StoreMove(0, 0, ptr 0, π)` when `R(0) = 1` and
+    `H(0).slots(0) = ptr 0`: verifies exact intermediate reference counts `rc = 2 → 2 → 2 → 1 → 1`
+    and root drop `R(0) = 1 → 0` across `μ_1 .. μ_5`, proving `0` is never prematurely freed in `μ_4`,
+    and preserving full `WF` for any `π`. -/
+theorem replay_storeMove_selfOverwrite_alias (π : StoreBarrierPolicy) :
+    let σ := a1SelfOverwriteState
+    let σ1 := micro1_move σ (Val.ptr 0)
+    let zOld := micro2_loadOld σ1 0 0
+    let σ3 := micro3_overwrite σ1 0 0 (Val.ptr 0)
+    let σ4 := micro4_releaseOld e4NodeTG σ3 zOld
+    let σ' := execStoreMove e4NodeTG σ 0 0 (Val.ptr 0) π
+    WF e4NodeTG σ ∧
+    σ.roots 0 = 1 ∧
+    (σ.heap 0).map ObjRecord.rc = some 2 ∧
+    σ1.roots 0 = 0 ∧
+    (σ1.heap 0).map ObjRecord.rc = some 2 ∧
+    zOld = some (Val.ptr 0) ∧
+    (σ3.heap 0).map ObjRecord.rc = some 2 ∧
+    0 ∈ σ4.liveIds ∧
+    (σ4.heap 0).map ObjRecord.rc = some 1 ∧
+    0 ∈ σ'.liveIds ∧
+    (σ'.heap 0).map ObjRecord.rc = some 1 ∧
+    σ'.roots 0 = 0 ∧
+    WF e4NodeTG σ' := by
+  intro σ σ1 zOld σ3 σ4 σ'
+  have hwf := a1SelfOverwriteState_wf
+  have hty : StoreTypeCompat e4NodeTG σ 0 (Val.ptr 0) := by
+    intro ru v rv hru hv hrv
+    cases hv
+    simp only [σ, a1SelfOverwriteState, ite_true, Option.some.injEq] at hru hrv
+    subst hru; subst hrv
+    exact ⟨fun hp => by simp [e4NodeTG] at hp,
+      fun _ => ⟨by decide, 0, by decide, ⟨⟨0, (), 0⟩, by decide, rfl, rfl⟩, Or.inr (Or.inl rfl)⟩⟩
+  have hsw' : StructuralWF e4NodeTG σ' :=
+    (theorem_1_storeMove_preservation hwf.toStructural π (u := 0) (s := 0) (y := Val.ptr 0)
+      rfl (by decide) (fun v hv => by cases hv; decide) hty
+      (receiverMoveAnchor_of_self_move rfl (by decide))).1
+  have hwf' : WF e4NodeTG σ' := by
+    apply hsw'.toWF
+    have hno : (inducedSubgraph (σ'.G_heap e4NodeTG) (fun x => ¬ σ'.witnesses x)).edges = [] := by
+      cases π <;> decide
+    intro v hcyc
+    cases hcyc with
+    | single hadj => obtain ⟨e, he, _, _⟩ := hadj; rw [hno] at he; cases he
+    | step hadj _ => obtain ⟨e, he, _, _⟩ := hadj; rw [hno] at he; cases he
+  refine ⟨hwf, by decide, by decide, by decide, by decide, by decide, by decide,
+    by decide, by decide, ?_, ?_, ?_, hwf'⟩
+  · cases π <;> decide
+  · cases π <;> decide
+  · cases π <;> decide
+
+/-- Concrete well-formed 2-cycle state (`0 -> 1 -> 0`, `R(0) = 1`, `R(1) = 0`, `rc(0) = 2`,
+    `rc(1) = 1`, `W = {1}` so `0` is NOT yet witnessed) for self-move overwriting `z = 1 ≠ 0`. -/
+def a1LastRootSelfMoveState : SafeState where
+  liveIds := [0, 1]
+  liveIds_nodup := by decide
+  heap := fun o =>
+    if o = 0 then some ⟨0, 2, false, fun s => if s = 0 then some (Val.ptr 1) else none, false, false⟩
+    else if o = 1 then some ⟨0, 1, false, fun s => if s = 0 then some (Val.ptr 0) else none, false, true⟩
+    else none
+  heap_dom := fun o => by
+    by_cases h0 : o = 0
+    · subst h0; simp
+    · by_cases h1 : o = 1
+      · subst h1; simp
+      · simp [h0, h1]
+  roots := fun o => if o = 0 then 1 else 0
+  weakIds := []
+  weakIds_nodup := by decide
+  weakCB := fun _ => none
+  weakCB_dom := fun _ => by simp
+  sNew := [1]
+  sNew_nodup := by decide
+  sOld := []
+  sOld_nodup := by decide
+  allocCtr := 0
+
+private theorem a1LastRootSelfMoveState_edges :
+    (a1LastRootSelfMoveState.G_heap e4NodeTG).edges = [⟨0, 0, 1⟩, ⟨1, 0, 0⟩] := by
+  decide
+
+private theorem a1LastRootSelfMoveState_wf : WF e4NodeTG a1LastRootSelfMoveState := by
+  have hin0 : inDeg (a1LastRootSelfMoveState.G_heap e4NodeTG) 0 = 1 := by
+    unfold inDeg; rw [a1LastRootSelfMoveState_edges]; decide
+  have hin1 : inDeg (a1LastRootSelfMoveState.G_heap e4NodeTG) 1 = 1 := by
+    unfold inDeg; rw [a1LastRootSelfMoveState_edges]; decide
+  exact {
+    slots_dom := fun o r hr s => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [a1LastRootSelfMoveState, ite_true, Option.some.injEq] at hr; subst hr
+        by_cases hs : s = 0 <;> simp [e4NodeTG, hs]
+      · by_cases h1 : o = 1
+        · subst h1; simp only [a1LastRootSelfMoveState, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hr
+          subst hr; by_cases hs : s = 0 <;> simp [e4NodeTG, hs]
+        · simp [a1LastRootSelfMoveState, h0, h1] at hr
+    i1_arc_accounting := fun o r hr _ => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [a1LastRootSelfMoveState, ite_true, Option.some.injEq] at hr; subst hr
+        change 2 = inDeg (a1LastRootSelfMoveState.G_heap e4NodeTG) 0 + 1; omega
+      · by_cases h1 : o = 1
+        · subst h1; simp only [a1LastRootSelfMoveState, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hr
+          subst hr; change 1 = inDeg (a1LastRootSelfMoveState.G_heap e4NodeTG) 1 + 0; omega
+        · simp [a1LastRootSelfMoveState, h0, h1] at hr
+    i1_immortal := fun o r hr himm => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [a1LastRootSelfMoveState, ite_true, Option.some.injEq] at hr; subst hr; cases himm
+      · by_cases h1 : o = 1
+        · subst h1; simp only [a1LastRootSelfMoveState, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hr
+          subst hr; cases himm
+        · simp [a1LastRootSelfMoveState, h0, h1] at hr
+    i2_live_pos := fun o r hr => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [a1LastRootSelfMoveState, ite_true, Option.some.injEq] at hr; subst hr; decide
+      · by_cases h1 : o = 1
+        · subst h1; simp only [a1LastRootSelfMoveState, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hr
+          subst hr; decide
+        · simp [a1LastRootSelfMoveState, h0, h1] at hr
+    i3_root_closure := fun o ho => by
+      by_cases h0 : o = 0
+      · subst h0; decide
+      · simp [a1LastRootSelfMoveState, h0] at ho
+    i3_heap_closure := fun o r s v hr _ hval => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [a1LastRootSelfMoveState, ite_true, Option.some.injEq] at hr; subst hr
+        by_cases hs : s = 0
+        · subst hs; simp only [ite_true, Option.some.injEq, Val.ptr.injEq] at hval; subst hval; decide
+        · simp [hs] at hval
+      · by_cases h1 : o = 1
+        · subst h1; simp only [a1LastRootSelfMoveState, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hr
+          subst hr
+          by_cases hs : s = 0
+          · subst hs; simp only [ite_true, Option.some.injEq, Val.ptr.injEq] at hval; subst hval; decide
+          · simp [hs] at hval
+        · simp [a1LastRootSelfMoveState, h0, h1] at hr
+    i3_weak_closure := fun _ _ h => by simp [a1LastRootSelfMoveState] at h
+    i3_weak_unique := fun o r hr => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [a1LastRootSelfMoveState, ite_true, Option.some.injEq] at hr; subst hr
+        simp only [Bool.false_eq_true, false_iff]; rintro ⟨_, _, h, _, _⟩; cases h
+      · by_cases h1 : o = 1
+        · subst h1; simp only [a1LastRootSelfMoveState, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hr
+          subst hr; simp only [Bool.false_eq_true, false_iff]; rintro ⟨_, _, h, _, _⟩; cases h
+        · simp [a1LastRootSelfMoveState, h0, h1] at hr
+    i4_disjoint := fun _ ⟨_, h⟩ => by cases h
+    i4_subset_cyc := fun o hw => by
+      rcases hw with h | h
+      · simp only [a1LastRootSelfMoveState, List.mem_cons, List.not_mem_nil, or_false] at h
+        subst h; decide
+      · cases h
+    i4_header_bit := fun o r hr => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [a1LastRootSelfMoveState, ite_true, Option.some.injEq] at hr; subst hr
+        simp [SafeState.witnesses, a1LastRootSelfMoveState]
+      · by_cases h1 : o = 1
+        · subst h1; simp only [a1LastRootSelfMoveState, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hr
+          subst hr; simp [SafeState.witnesses, a1LastRootSelfMoveState]
+        · simp [a1LastRootSelfMoveState, h0, h1] at hr
+    i5_dfvs := fun v hcyc => by
+      have hno : (inducedSubgraph (a1LastRootSelfMoveState.G_heap e4NodeTG)
+          (fun x => ¬ a1LastRootSelfMoveState.witnesses x)).edges = [] := by decide
+      cases hcyc with
+      | single hadj => obtain ⟨e, he, _, _⟩ := hadj; rw [hno] at he; cases he
+      | step hadj _ => obtain ⟨e, he, _, _⟩ := hadj; rw [hno] at he; cases he
+    i6_prim_leaf_closure := fun e he ru _ hru _ hprim => by
+      rw [a1LastRootSelfMoveState_edges] at he
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at he
+      rcases he with rfl | rfl
+      · simp only [a1LastRootSelfMoveState, ite_true, Option.some.injEq] at hru; subst hru
+        simp [e4NodeTG] at hprim
+      · simp only [a1LastRootSelfMoveState, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hru; subst hru
+        simp [e4NodeTG] at hprim
+    i6_type_graph := fun e he ru rv hru hrv _ => by
+      rw [a1LastRootSelfMoveState_edges] at he
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at he
+      rcases he with rfl | rfl
+      · simp only [a1LastRootSelfMoveState, ite_true, Option.some.injEq] at hru; subst hru
+        simp only [a1LastRootSelfMoveState, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hrv; subst hrv
+        exact ⟨by decide, 0, by decide, ⟨⟨0, (), 0⟩, by decide, rfl, rfl⟩, Or.inr (Or.inl rfl)⟩
+      · simp only [a1LastRootSelfMoveState, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hru; subst hru
+        simp only [a1LastRootSelfMoveState, ite_true, Option.some.injEq] at hrv; subst hrv
+        exact ⟨by decide, 0, by decide, ⟨⟨0, (), 0⟩, by decide, rfl, rfl⟩, Or.inr (Or.inl rfl)⟩
+  }
+
+/-- **A1.1 Replay 3 (`replay_storeMove_lastExternalRoot_selfMove`)**:
+    Concrete 5-micro-step replay of `StoreMove(0, 0, ptr 0, .barrier)` overwriting `z = 1 ≠ 0`
+    when `R(0) = 1`: the last external root of `0` is consumed in `μ_1` (`R'(0) = 0`), yet the new
+    self-edge `(0, 0, 0)` installed in `μ_3` anchors `0` across `μ_4`'s `CascadeRelease([1])`
+    (which frees `1` and decrements `0` from `rc = 2` to `1`), `0` is newly witnessed in `μ_5`,
+    and full `WF` is preserved. -/
+theorem replay_storeMove_lastExternalRoot_selfMove :
+    let σ := a1LastRootSelfMoveState
+    let σ1 := micro1_move σ (Val.ptr 0)
+    let zOld := micro2_loadOld σ1 0 0
+    let σ3 := micro3_overwrite σ1 0 0 (Val.ptr 0)
+    let σ4 := micro4_releaseOld e4NodeTG σ3 zOld
+    let σ' := execStoreMove e4NodeTG σ 0 0 (Val.ptr 0) .barrier
+    WF e4NodeTG σ ∧
+    σ.roots 0 = 1 ∧
+    σ1.roots 0 = 0 ∧
+    zOld = some (Val.ptr 1) ∧
+    Adj (σ3.G_heap e4NodeTG) 0 0 ∧
+    1 ∉ σ4.liveIds ∧
+    0 ∈ σ4.liveIds ∧
+    (σ4.heap 0).map ObjRecord.rc = some 1 ∧
+    σ4.sNew = [] ∧
+    0 ∈ σ'.liveIds ∧
+    1 ∉ σ'.liveIds ∧
+    σ'.sNew = [0] ∧
+    σ'.witnesses 0 ∧
+    WF e4NodeTG σ' := by
+  intro σ σ1 zOld σ3 σ4 σ'
+  have hwf := a1LastRootSelfMoveState_wf
+  have hty : StoreTypeCompat e4NodeTG σ 0 (Val.ptr 0) := by
+    intro ru v rv hru hv hrv
+    cases hv
+    simp only [σ, a1LastRootSelfMoveState, ite_true, Option.some.injEq] at hru hrv
+    subst hru; subst hrv
+    exact ⟨fun hp => by simp [e4NodeTG] at hp,
+      fun _ => ⟨by decide, 0, by decide, ⟨⟨0, (), 0⟩, by decide, rfl, rfl⟩, Or.inr (Or.inl rfl)⟩⟩
+  have hwf' : WF e4NodeTG σ' :=
+    (storeMove_barrier_preserves_wf hwf (u := 0) (s := 0) (y := Val.ptr 0)
+      rfl (by decide) (fun v hv => by cases hv; decide) hty
+      (receiverMoveAnchor_of_self_move rfl (by decide))
+      (fun _ _ => by decide)).1
+  have hadj3 : Adj (σ3.G_heap e4NodeTG) 0 0 :=
+    ⟨⟨0, 0, 0⟩, by decide, rfl, rfl⟩
+  refine ⟨hwf, by decide, by decide, by decide, hadj3, by decide, by decide,
+    by decide, by decide, by decide, by decide, by decide, Or.inl (by decide), hwf'⟩
+
+/-- Concrete well-formed 2-object state (`0` and `v = 1` rooted with null slots, `R(1) = 1`, `W = ∅`)
+    used to replay `execStoreMoveNullOrOOB` discarding the last root of `v = 1`. -/
+def a1NullOrOOBState : SafeState where
+  liveIds := [0, 1]
+  liveIds_nodup := by decide
+  heap := fun o =>
+    if o = 0 then some ⟨0, 1, false, fun s => if s = 0 then some Val.null else none, false, false⟩
+    else if o = 1 then some ⟨0, 1, false, fun s => if s = 0 then some Val.null else none, false, false⟩
+    else none
+  heap_dom := fun o => by
+    by_cases h0 : o = 0
+    · subst h0; simp
+    · by_cases h1 : o = 1
+      · subst h1; simp
+      · simp [h0, h1]
+  roots := fun o => if o = 0 ∨ o = 1 then 1 else 0
+  weakIds := []
+  weakIds_nodup := by decide
+  weakCB := fun _ => none
+  weakCB_dom := fun _ => by simp
+  sNew := []
+  sNew_nodup := by decide
+  sOld := []
+  sOld_nodup := by decide
+  allocCtr := 0
+
+private theorem a1NullOrOOBState_edges :
+    (a1NullOrOOBState.G_heap e4NodeTG).edges = [] := by
+  decide
+
+private theorem a1NullOrOOBState_wf : WF e4NodeTG a1NullOrOOBState := by
+  have hin0 : inDeg (a1NullOrOOBState.G_heap e4NodeTG) 0 = 0 := by
+    unfold inDeg; rw [a1NullOrOOBState_edges]; decide
+  have hin1 : inDeg (a1NullOrOOBState.G_heap e4NodeTG) 1 = 0 := by
+    unfold inDeg; rw [a1NullOrOOBState_edges]; decide
+  exact {
+    slots_dom := fun o r hr s => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [a1NullOrOOBState, ite_true, Option.some.injEq] at hr; subst hr
+        by_cases hs : s = 0 <;> simp [e4NodeTG, hs]
+      · by_cases h1 : o = 1
+        · subst h1; simp only [a1NullOrOOBState, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hr
+          subst hr; by_cases hs : s = 0 <;> simp [e4NodeTG, hs]
+        · simp [a1NullOrOOBState, h0, h1] at hr
+    i1_arc_accounting := fun o r hr _ => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [a1NullOrOOBState, ite_true, Option.some.injEq] at hr; subst hr
+        change 1 = inDeg (a1NullOrOOBState.G_heap e4NodeTG) 0 + 1; omega
+      · by_cases h1 : o = 1
+        · subst h1; simp only [a1NullOrOOBState, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hr
+          subst hr; change 1 = inDeg (a1NullOrOOBState.G_heap e4NodeTG) 1 + 1; omega
+        · simp [a1NullOrOOBState, h0, h1] at hr
+    i1_immortal := fun o r hr himm => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [a1NullOrOOBState, ite_true, Option.some.injEq] at hr; subst hr; cases himm
+      · by_cases h1 : o = 1
+        · subst h1; simp only [a1NullOrOOBState, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hr
+          subst hr; cases himm
+        · simp [a1NullOrOOBState, h0, h1] at hr
+    i2_live_pos := fun o r hr => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [a1NullOrOOBState, ite_true, Option.some.injEq] at hr; subst hr; decide
+      · by_cases h1 : o = 1
+        · subst h1; simp only [a1NullOrOOBState, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hr
+          subst hr; decide
+        · simp [a1NullOrOOBState, h0, h1] at hr
+    i3_root_closure := fun o ho => by
+      by_cases h01 : o = 0 ∨ o = 1
+      · rcases h01 with rfl | rfl <;> decide
+      · simp [a1NullOrOOBState, h01] at ho
+    i3_heap_closure := fun o r s v hr _ hval => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [a1NullOrOOBState, ite_true, Option.some.injEq] at hr; subst hr
+        by_cases hs : s = 0 <;> simp [hs] at hval
+      · by_cases h1 : o = 1
+        · subst h1; simp only [a1NullOrOOBState, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hr
+          subst hr; by_cases hs : s = 0 <;> simp [hs] at hval
+        · simp [a1NullOrOOBState, h0, h1] at hr
+    i3_weak_closure := fun _ _ h => by simp [a1NullOrOOBState] at h
+    i3_weak_unique := fun o r hr => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [a1NullOrOOBState, ite_true, Option.some.injEq] at hr; subst hr
+        simp only [Bool.false_eq_true, false_iff]; rintro ⟨_, _, h, _, _⟩; cases h
+      · by_cases h1 : o = 1
+        · subst h1; simp only [a1NullOrOOBState, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hr
+          subst hr; simp only [Bool.false_eq_true, false_iff]; rintro ⟨_, _, h, _, _⟩; cases h
+        · simp [a1NullOrOOBState, h0, h1] at hr
+    i4_disjoint := fun _ ⟨h, _⟩ => by cases h
+    i4_subset_cyc := fun _ hw => by rcases hw with h | h <;> cases h
+    i4_header_bit := fun o r hr => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [a1NullOrOOBState, ite_true, Option.some.injEq] at hr; subst hr
+        simp [SafeState.witnesses, a1NullOrOOBState]
+      · by_cases h1 : o = 1
+        · subst h1; simp only [a1NullOrOOBState, show (1 : ObjId) ≠ 0 by decide, ite_false, ite_true, Option.some.injEq] at hr
+          subst hr; simp [SafeState.witnesses, a1NullOrOOBState]
+        · simp [a1NullOrOOBState, h0, h1] at hr
+    i5_dfvs := fun v hcyc => by
+      have hno : (inducedSubgraph (a1NullOrOOBState.G_heap e4NodeTG)
+          (fun x => ¬ a1NullOrOOBState.witnesses x)).edges = [] := by decide
+      cases hcyc with
+      | single hadj => obtain ⟨e, he, _, _⟩ := hadj; rw [hno] at he; cases he
+      | step hadj _ => obtain ⟨e, he, _, _⟩ := hadj; rw [hno] at he; cases he
+    i6_prim_leaf_closure := fun e he => by rw [a1NullOrOOBState_edges] at he; cases he
+    i6_type_graph := fun e he => by rw [a1NullOrOOBState_edges] at he; cases he
+  }
+
+/-- **A1.1 Replay 4 (`replay_storeMove_nullOrOOB_lastRoot`)**:
+    Concrete replay of `execStoreMoveNullOrOOB` on `y = ptr 1` with `R(1) = 1`: consumes the root
+    (`R'(1) = 0`), frees `1` (`1 ∉ liveIds'`), performs zero heap slot mutations on surviving
+    objects, inserts zero witnesses (`sNew' = [] ∧ sOld' = []`), and preserves full `WF`. -/
+theorem replay_storeMove_nullOrOOB_lastRoot :
+    let σ := a1NullOrOOBState
+    let σ' := execStoreMoveNullOrOOB e4NodeTG σ (Val.ptr 1)
+    WF e4NodeTG σ ∧
+    σ.roots 1 = 1 ∧
+    1 ∈ σ.liveIds ∧
+    σ'.roots 1 = 0 ∧
+    1 ∉ σ'.liveIds ∧
+    0 ∈ σ'.liveIds ∧
+    (∀ o, o ∈ σ'.liveIds → ∀ r', σ'.heap o = some r' →
+      ∃ r, σ.heap o = some r ∧ r'.slots = r.slots) ∧
+    σ'.sNew = [] ∧
+    σ'.sOld = [] ∧
+    WF e4NodeTG σ' := by
+  intro σ σ'
+  have hwf := a1NullOrOOBState_wf
+  have hdisc := theorem_3_2_storeMoveNullOrOOB_discard hwf.toStructural (y := Val.ptr 1)
+    (fun v hv => by cases hv; decide)
+  refine ⟨hwf, by decide, by decide, by decide, by decide, by decide, ?_, by decide, by decide,
+    hdisc.2.2.2.2.2.2 hwf.i5_dfvs⟩
+  intro o ho r' hr'
+  obtain ⟨r, hr, _, _, hsl⟩ := hdisc.2.2.2.1 o ho r' hr'
+  exact ⟨r, hr, hsl⟩
+
+/-- **A1.1 Standalone `WeakUpgrade` Theorem (`theorem_1_weakUpgrade_preservation`)**:
+    Complete case-by-case preservation theorem for `execWeakUpgrade σ cb` under `WF TG σ`:
+    1. `σ.weakCB cb = none` → state is unchanged (`σ' = σ`) and `WF TG σ'`;
+    2. `σ.weakCB cb = some ⟨none, cnt⟩` → state is unchanged (`σ' = σ`) and `WF TG σ'`;
+    3. `σ.weakCB cb = some ⟨some o, cnt⟩` → target `o` is ARC-managed (`σ.isArc o = true`),
+       `rc` increments by `+1`, `roots` increments by `+1` at `o` (unchanged elsewhere),
+       zero witness insertion (`sNew' = sNew ∧ sOld' = sOld`), and full `WF TG σ'` is preserved. -/
+theorem theorem_1_weakUpgrade_preservation {TG : TypeGraph} {σ : SafeState}
+    (hwf : WF TG σ) (cb : WeakId) :
+    let σ' := execWeakUpgrade σ cb
+    WF TG σ' ∧
+    σ'.sNew = σ.sNew ∧
+    σ'.sOld = σ.sOld ∧
+    (σ.weakCB cb = none → σ' = σ) ∧
+    (∀ cnt, σ.weakCB cb = some ⟨none, cnt⟩ → σ' = σ) ∧
+    (∀ o cnt, σ.weakCB cb = some ⟨some o, cnt⟩ →
+      σ.isArc o = true ∧
+      (∃ r r', σ.heap o = some r ∧ σ'.heap o = some r' ∧ r'.rc = r.rc + 1) ∧
+      σ'.roots o = σ.roots o + 1 ∧
+      (∀ x, x ≠ o → σ'.roots x = σ.roots x)) := by
+  intro σ'
+  cases hcb : σ.weakCB cb with
+  | none =>
+    have hEq : σ' = σ := by simp [σ', execWeakUpgrade, hcb]
+    rw [hEq]
+    refine ⟨hwf, rfl, rfl, fun _ => rfl, (fun _ h => by cases h),
+      (fun _ _ h => by cases h)⟩
+  | some wr =>
+    cases wr with
+    | mk tar cnt =>
+      cases tar with
+      | none =>
+        have hEq : σ' = σ := by simp [σ', execWeakUpgrade, hcb]
+        rw [hEq]
+        refine ⟨hwf, rfl, rfl, (fun h => by cases h), fun _ _ => rfl,
+          (fun _ _ h => by cases h)⟩
+      | some o =>
+        have hEq : σ' = execAddRoot σ o := by simp [σ', execWeakUpgrade, hcb]
+        have ho_arc : σ.isArc o = true := (hwf.i3_weak_closure cb ⟨some o, cnt⟩ hcb).2 o rfl
+        have ho_live : o ∈ σ.liveIds := SafeState.isArc_mem_liveIds ho_arc
+        have hsome : (σ.heap o).isSome := (σ.heap_dom o).mpr ho_live
+        cases hro : σ.heap o with
+        | none => simp [hro] at hsome
+        | some ro =>
+          have himm : ro.immortal = false := by
+            unfold SafeState.isArc at ho_arc; rw [hro] at ho_arc
+            cases h : ro.immortal <;> simp [h] at ho_arc ⊢
+          have hsw' : StructuralWF TG σ' := by
+            rw [hEq]; exact addRoot_preserves_structural hwf.toStructural ho_live
+          have hE : ∀ e, e ∈ (σ'.G_heap TG).edges ↔ e ∈ (σ.G_heap TG).edges := by
+            intro e
+            rw [hEq]
+            unfold execAddRoot
+            rw [hro]
+            simp only [himm, Bool.false_eq_true, ite_false]
+            exact SafeState.setRc_G_heap_edges TG (σ.incRoot o) o (ro.rc + 1) e
+          have hsNew' : σ'.sNew = σ.sNew := by
+            rw [hEq]; unfold execAddRoot; rw [hro]
+            simp [himm, SafeState.setRc, SafeState.updateObj, SafeState.incRoot]
+          have hsOld' : σ'.sOld = σ.sOld := by
+            rw [hEq]; unfold execAddRoot; rw [hro]
+            simp [himm, SafeState.setRc, SafeState.updateObj, SafeState.incRoot]
+          have hwf' : WF TG σ' := by
+            apply hsw'.toWF
+            intro v hcyc
+            have hsub : ∀ e ∈ (inducedSubgraph (σ'.G_heap TG) (fun x => ¬ σ'.witnesses x)).edges,
+                e ∈ (inducedSubgraph (σ.G_heap TG) (fun x => ¬ σ.witnesses x)).edges := by
+              intro e he
+              obtain ⟨he', hns, hnd⟩ := mem_inducedSubgraph_edges.mp he
+              refine mem_inducedSubgraph_edges.mpr ⟨(hE e).mp he', ?_, ?_⟩
+              · simpa [SafeState.witnesses, hsNew', hsOld'] using hns
+              · simpa [SafeState.witnesses, hsNew', hsOld'] using hnd
+            exact hwf.i5_dfvs v (hcyc.mono hsub)
+          refine ⟨hwf', hsNew', hsOld',
+            (fun h => by cases h),
+            (fun _ h => by cases h),
+            fun o' cnt' h => ?_⟩
+          cases h
+          refine ⟨ho_arc, ⟨ro, { ro with rc := ro.rc + 1 }, hro, ?_, rfl⟩, ?_, ?_⟩
+          · rw [hEq]; unfold execAddRoot; rw [hro]
+            simp [himm, SafeState.setRc, SafeState.updateObj, SafeState.incRoot, hro]
+          · rw [hEq]; unfold execAddRoot; rw [hro]
+            simp [himm, SafeState.setRc, SafeState.updateObj, SafeState.incRoot, hro]
+          · intro x hxo
+            rw [hEq]; unfold execAddRoot; rw [hro]
+            simp [himm, SafeState.setRc, SafeState.updateObj, SafeState.incRoot, hxo]
+
+/-- **A1.1 Replay 5 (`replay_deferGate_mu4_before_mu5`)**:
+    Concrete `DeferGate` sequence modeling Rule A1 deferral across a store macro-step:
+    `enterMacro` (`depth = 1`) → `requestGc .minor` (blocked, `.minor` latched) →
+    `requestGc .major` (blocked, `.major` dominates `.minor`, `canFlush = false` mid-store) →
+    outermost `exitMacro` after `μ_5` flushes `.major` and restores `canFlush = true`. -/
+theorem replay_deferGate_mu4_before_mu5 :
+    let g0 : DeferGate := ⟨0, 0, false, .none⟩
+    let g1 := g0.enterMacro
+    let r2 := g1.requestGc .minor
+    let r3 := r2.1.requestGc .major
+    let r4 := r3.1.exitMacro
+    g0.canFlush = true ∧
+    g1.gcDeferDepth = 1 ∧
+    g1.canFlush = false ∧
+    r2.2 = .none ∧
+    r2.1.pending = .minor ∧
+    r2.1.canFlush = false ∧
+    r3.2 = .none ∧
+    r3.1.pending = .major ∧
+    r3.1.canFlush = false ∧
+    r4.2 = .major ∧
+    r4.1.pending = .none ∧
+    r4.1.gcDeferDepth = 0 ∧
+    r4.1.canFlush = true := by
+  decide
+
+end EdgeCaseReplaysAndWeakUpgrade
+
 end MutatorTransitions
 
 end SSCC

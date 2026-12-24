@@ -1,4 +1,5 @@
 import SSCC.CoreIR
+import SSCC.VerifierSoundness
 
 /-!
 # SSCC.ObservationalEquivalence — Theorems 2A & 2B (Lockstep & Async-GC Bisimulation)
@@ -6316,5 +6317,10107 @@ theorem theorem_gc_no_finalizer_resurrection_vs_weak_upgrade_resurrection :
     exact ⟨hlive_add, 0, hroot_add, Reach.refl 0⟩
 
 end WeakSelfLoopSeparationSection
+
+/-! ## 9. Explicit `allocCtr = 0 vs 1` Divergence Regression Counterexample (Theorem 2A) -/
+
+section AllocCtrDivergenceRegressionSection
+
+/-- Helper: concrete evaluation of `collectRound` when `Seeds` is non-empty and `Gamma` is empty. -/
+private theorem obs_collectRound_eval_zero {TG : TypeGraph} (U : SurvivorOperator TG)
+    {σ : SafeState} (fullDrain : Bool) (P_extra : ObjId → Prop)
+    (S_old2' : ObjId → Prop) [dS2' : DecidablePred S_old2']
+    (hseed_ne : ∃ v ∈ σ.liveIds, roundSeeds TG σ fullDrain P_extra v)
+    (hG_emp : letI : DecidablePred (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra)) := decPred _
+              ∀ v ∈ σ.liveIds, ¬ whiteGamma TG σ (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra)) v)
+    (hS2_iff :
+      letI : DecidablePred (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra)) := decPred _
+      ∀ v, ((roundSOld1 σ fullDrain v ∧
+              ¬ rescueD TG σ (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra)) v) ∨
+            U.select σ (roundW0 σ fullDrain)
+              (rescueD TG σ (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra)))
+              (roundSOld1 σ fullDrain) v) ↔ S_old2' v) :
+    collectRound TG U σ fullDrain P_extra = (phase2bState σ fullDrain S_old2', 0, []) := by
+  unfold collectRound
+  dsimp only
+  split
+  · next hempty =>
+    obtain ⟨v, hv, hs⟩ := hseed_ne
+    exact absurd hs (hempty v hv)
+  · next _ =>
+    let M := markGrayM TG σ (roundSeeds TG σ fullDrain P_extra)
+    letI dM : DecidablePred M := decPred M
+    let Gamma := whiteGamma TG σ M
+    letI dG : DecidablePred Gamma := decPred Gamma
+    have hgc0 : @card ObjId SlotId _ _ (σ.G_heap TG) Gamma (decPred _) = 0 :=
+      cardIn_eq_zero_iff.mpr fun v hv hg => hG_emp v hv hg
+    split
+    · next _ =>
+      have hS2_eq :
+          (fun v => (roundSOld1 σ fullDrain v ∧ ¬ rescueD TG σ M v) ∨
+            U.select σ (roundW0 σ fullDrain) (rescueD TG σ M) (roundSOld1 σ fullDrain) v) = S_old2' :=
+        funext fun v => propext (hS2_iff v)
+      have hcong : ∀ (p q : ObjId → Prop) (dp : DecidablePred p) (dq : DecidablePred q), p = q →
+          @phase2bState σ fullDrain p dp = @phase2bState σ fullDrain q dq := by
+        intro p q dp dq hpq
+        subst hpq
+        have hdeq : dp = dq := Subsingleton.elim _ _
+        subst hdeq
+        rfl
+      exact Prod.ext (hcong _ _ _ dS2' hS2_eq) rfl
+    · next hne =>
+      exact absurd hgc0 hne
+
+/-- Helper: `weakLoopTG` store-type compatibility for two `Node` (`ty = 1`) objects. -/
+private theorem weakLoopTG_storeTypeCompat {σ : SafeState} {u : ObjId} {y : Val}
+    (hu_ty : (σ.heap u).map ObjRecord.ty = some 1)
+    (hy_ty : ∀ v, y = Val.ptr v → (σ.heap v).map ObjRecord.ty = some 1) :
+    StoreTypeCompat weakLoopTG σ u y := by
+  intro ru v rv hru hv hrv
+  have htu : ru.ty = 1 := by rw [hru] at hu_ty; exact Option.some.inj hu_ty
+  have htv : rv.ty = 1 := by have h := hy_ty v hv; rw [hrv] at h; exact Option.some.inj h
+  rw [htu, htv]
+  exact ⟨fun hp => by simp [weakLoopTG] at hp,
+    fun _ => ⟨rfl, 1, by decide, ⟨⟨1, (), 1⟩, by decide, rfl, rfl⟩, Or.inr (Or.inl rfl)⟩⟩
+
+/-- Helper: `initState` satisfies full `WF weakLoopTG initState`. -/
+private theorem initState_wf_weakLoopTG : WF weakLoopTG initState where
+  slots_dom := fun _ _ h => by cases h
+  i1_arc_accounting := fun _ _ h => by cases h
+  i1_immortal := fun _ _ h => by cases h
+  i2_live_pos := fun _ _ h => by cases h
+  i3_root_closure := fun _ h => by simp [initState] at h
+  i3_heap_closure := fun _ _ _ _ h => by cases h
+  i3_weak_closure := fun _ _ h => by cases h
+  i3_weak_unique := fun _ _ h => by cases h
+  i4_disjoint := fun _ ⟨h, _⟩ => by cases h
+  i4_subset_cyc := fun _ h => by rcases h with h | h <;> cases h
+  i4_header_bit := fun _ _ h => by cases h
+  i5_dfvs := fun _ hcyc => by
+    cases hcyc with
+    | single hadj => obtain ⟨e, he, _, _⟩ := hadj; have : (initState.G_heap weakLoopTG).edges = [] := by decide
+                     have h0 := (mem_inducedSubgraph_edges.mp he).1; rw [this] at h0; cases h0
+    | step hadj _ => obtain ⟨e, he, _, _⟩ := hadj; have : (initState.G_heap weakLoopTG).edges = [] := by decide
+                     have h0 := (mem_inducedSubgraph_edges.mp he).1; rw [this] at h0; cases h0
+  i6_prim_leaf_closure := fun _ _ _ _ h => by cases h
+  i6_type_graph := fun _ _ _ _ h => by cases h
+
+/-- Helper: `execAlloc` preserves full `WF` (adds zero heap edges and keeps `witnesses` fixed). -/
+private theorem obs_execAlloc_preserves_wf {TG : TypeGraph} {σ : SafeState}
+    (hwf : WF TG σ) {o : ObjId} (hfresh : o ∉ σ.liveIds) (t : TypeId) :
+    WF TG (execAlloc TG σ o hfresh t) := by
+  have hsw := theorem_1_arc_preservation hwf.toStructural (MutatorStep.alloc hfresh t)
+  apply hsw.toWF
+  intro v hcyc
+  have hE_sub : ∀ e ∈ (inducedSubgraph ((execAlloc TG σ o hfresh t).G_heap TG)
+        (fun x => ¬ (execAlloc TG σ o hfresh t).witnesses x)).edges,
+      e ∈ (inducedSubgraph (σ.G_heap TG) (fun x => ¬ σ.witnesses x)).edges := by
+    intro e he
+    obtain ⟨he', hns, hnd⟩ := mem_inducedSubgraph_edges.mp he
+    obtain ⟨r, hr, hs_slot, hval, _⟩ := SafeState.mem_heapEdges_iff.mp he'
+    simp only [execAlloc] at hr
+    by_cases hsrc : e.src = o
+    · subst hsrc; simp only [ite_true, Option.some.injEq] at hr; subst hr
+      simp [hs_slot] at hval
+    · simp only [hsrc, ite_false] at hr
+      have hdst_live : e.dst ∈ σ.liveIds := hwf.i3_heap_closure e.src r e.slot e.dst hr hs_slot hval
+      have he0 : e ∈ (σ.G_heap TG).edges := SafeState.mem_heapEdges_iff.mpr ⟨r, hr, hs_slot, hval, hdst_live⟩
+      exact mem_inducedSubgraph_edges.mpr ⟨he0, hns, hnd⟩
+  exact hwf.i5_dfvs v (hcyc.mono hE_sub)
+
+/-- **A1.2 Regression Counterexample (`theorem_2A_allocCtr_divergence_regression`)**:
+    Mechanizes the exact 6-step audit trace separating `allocCtr` across lockstep elided vs.
+    all-barrier executions while preserving `WF` and `HeapWitnessEquiv`:
+    1. Allocate cycle-capable `a = 0`, `b = 1` (`roots 0 = 1`, `roots 1 = 1`, `allocCtr = 0`);
+    2. Store `a.0 ← ptr b`: Side 1 elides (`sNew₁ = []`), Side 2 forces barrier (`sNew₂ = [0]`);
+    3. Store `b.0 ← ptr a` with `.barrier` on both (`sNew₁ = [1]`, `sNew₂ = [1, 0]`);
+    4. Run synchronized Base `MajorGC` (`baseSurvivorOp`): `sOld₁ = [1]` (`0 ∉ sOld₁`) vs.
+       `sOld₂ = [1, 0]` (`0 ∈ sOld₂ ∧ 1 ∈ sOld₂`), `allocCtr = 0` on both;
+    5. `execClearSlot` on `(0, 0)` and `execDropRoot` on `1` (freeing `1` and filtering `1` from
+       `sOld`): `sOld₁ = []` vs. `sOld₂ = [0]`, both `allocCtr = 0`;
+    6. Allocate cycle-capable `c = 2`: both sides satisfy `WF` and `HeapWitnessEquiv`, yet
+       `σ₁'.sOld = []`, `σ₂'.sOld = [0]`, and **`σ₁'.allocCtr = 0 ∧ σ₂'.allocCtr = 1`**
+       (`σ₁'.allocCtr ≠ σ₂'.allocCtr`)! -/
+theorem theorem_2A_allocCtr_divergence_regression :
+    let σ0 := execAlloc weakLoopTG initState 0 (by decide) 1
+    let σ1 := execAlloc weakLoopTG σ0 1 (by decide) 1
+    -- Step 2: Store `0.0 <- ptr 1` (Side 1 elides, Side 2 forces barrier)
+    let σ2_1 := execStoreCopy weakLoopTG σ1 0 0 (Val.ptr 1) .elide
+    let σ2_2 := execStoreCopy weakLoopTG σ1 0 0 (Val.ptr 1) .barrier
+    -- Step 3: Store `1.0 <- ptr 0` with `.barrier` on both
+    let σ3_1 := execStoreCopy weakLoopTG σ2_1 1 0 (Val.ptr 0) .barrier
+    let σ3_2 := execStoreCopy weakLoopTG σ2_2 1 0 (Val.ptr 0) .barrier
+    -- Step 4: Synchronized Base `MajorGC`
+    let σ4_1 := (majorGC weakLoopTG (baseSurvivorOp weakLoopTG) σ3_1).1
+    let σ4_2 := (majorGC weakLoopTG (baseSurvivorOp weakLoopTG) σ3_2).1
+    -- Step 5: Clear `0.0` and drop root `1` (freeing `1`)
+    let σ5_1 := execDropRoot weakLoopTG (execClearSlot weakLoopTG σ4_1 0 0) 1
+    let σ5_2 := execDropRoot weakLoopTG (execClearSlot weakLoopTG σ4_2 0 0) 1
+    -- Step 6: Allocate cycle-capable `2`
+    ∃ (hf1 : (2 : ObjId) ∉ σ5_1.liveIds) (hf2 : (2 : ObjId) ∉ σ5_2.liveIds),
+      let σ6_1 := execAlloc weakLoopTG σ5_1 2 hf1 1
+      let σ6_2 := execAlloc weakLoopTG σ5_2 2 hf2 1
+      -- Intermediate Step 2–5 observations
+      σ2_1.sNew = [] ∧
+      σ2_2.sNew = [0] ∧
+      σ3_1.sNew = [1] ∧
+      σ3_2.sNew = [1, 0] ∧
+      σ4_1.sOld = [1] ∧
+      0 ∉ σ4_1.sOld ∧
+      0 ∈ σ4_2.sOld ∧
+      1 ∈ σ4_2.sOld ∧
+      σ4_1.allocCtr = 0 ∧
+      σ4_2.allocCtr = 0 ∧
+      σ5_1.sOld = [] ∧
+      σ5_2.sOld = [0] ∧
+      σ5_1.allocCtr = 0 ∧
+      σ5_2.allocCtr = 0 ∧
+      -- Final Step 6 conclusions: `WF`, `HeapWitnessEquiv`, and `allocCtr = 0 vs 1`!
+      WF weakLoopTG σ6_1 ∧
+      WF weakLoopTG σ6_2 ∧
+      HeapWitnessEquiv weakLoopTG σ6_1 σ6_2 ∧
+      σ6_1.sOld = [] ∧
+      σ6_2.sOld = [0] ∧
+      σ6_1.allocCtr = 0 ∧
+      σ6_2.allocCtr = 1 ∧
+      σ6_1.allocCtr ≠ σ6_2.allocCtr := by
+  intro σ0 σ1 σ2_1 σ2_2 σ3_1 σ3_2 σ4_1 σ4_2 σ5_1 σ5_2
+  -- Step 1 `WF`
+  have hwf0 : WF weakLoopTG σ0 := obs_execAlloc_preserves_wf initState_wf_weakLoopTG (by decide) 1
+  have hwf1 : WF weakLoopTG σ1 := obs_execAlloc_preserves_wf hwf0 (by decide) 1
+  -- Step 2 `WF`
+  have ⟨r1_0, hr1_0⟩ : ∃ r, σ1.heap 0 = some r := by
+    have hs := (σ1.heap_dom 0).mpr (by decide)
+    cases h : σ1.heap 0 with
+    | none => simp [h] at hs
+    | some r => exact ⟨r, rfl⟩
+  have hr1_0_ty : r1_0.ty = 1 := by
+    have h : (σ1.heap 0).map ObjRecord.ty = some 1 := by decide
+    rw [hr1_0] at h; exact Option.some.inj h
+  have hwf2_1 : WF weakLoopTG σ2_1 := by
+    have hsw := (theorem_1_storeCopy_preservation hwf1.toStructural .elide (u := 0) (s := 0) (y := Val.ptr 1)
+      hr1_0 (by rw [hr1_0_ty]; decide) (fun v hv => by cases hv; decide)
+      (weakLoopTG_storeTypeCompat (by decide) (fun v hv => by cases hv; decide))
+      (receiverExternalRootAnchor_of_direct_root (by decide) (by decide))).1
+    apply hsw.toWF
+    have hE : (σ2_1.G_heap weakLoopTG).edges = [⟨0, 0, 1⟩] := by decide
+    intro v hcyc
+    have hstep : ∀ a b, ReachPlus (σ2_1.G_heap weakLoopTG) a b → a = 0 ∧ b = 1 := by
+      intro a b hp
+      cases hp with
+      | single hadj =>
+        obtain ⟨e, he, hs, hd⟩ := hadj; rw [hE] at he
+        simp only [List.mem_cons, List.not_mem_nil, or_false] at he; subst he
+        exact ⟨hs.symm, hd.symm⟩
+      | step hadj hp2 =>
+        obtain ⟨e1, he1, _, hd1⟩ := hadj; rw [hE] at he1
+        simp only [List.mem_cons, List.not_mem_nil, or_false] at he1; subst he1
+        cases hp2 with
+        | single hadj2 =>
+          obtain ⟨e2, he2, hs2, _⟩ := hadj2; rw [hE] at he2
+          simp only [List.mem_cons, List.not_mem_nil, or_false] at he2; subst he2
+          have : (0 : ObjId) = 1 := hs2.trans hd1.symm; cases this
+        | step hadj2 _ =>
+          obtain ⟨e2, he2, hs2, _⟩ := hadj2; rw [hE] at he2
+          simp only [List.mem_cons, List.not_mem_nil, or_false] at he2; subst he2
+          have : (0 : ObjId) = 1 := hs2.trans hd1.symm; cases this
+    have hcyc_full : ReachPlus (σ2_1.G_heap weakLoopTG) v v :=
+      hcyc.mono fun e he => (mem_inducedSubgraph_edges.mp he).1
+    have ⟨h0, h1⟩ := hstep v v hcyc_full
+    rw [h0] at h1; cases h1
+  have hwf2_2 : WF weakLoopTG σ2_2 :=
+    (storeCopy_barrier_preserves_wf hwf1 (u := 0) (s := 0) (y := Val.ptr 1)
+      hr1_0 (by rw [hr1_0_ty]; decide) (fun v hv => by cases hv; decide)
+      (weakLoopTG_storeTypeCompat (by decide) (fun v hv => by cases hv; decide))
+      (receiverExternalRootAnchor_of_direct_root (by decide) (by decide))
+      (fun _ _ => by decide)).1
+  -- Step 3 `WF`
+  have ⟨r2_1_1, hr2_1_1⟩ : ∃ r, σ2_1.heap 1 = some r := by
+    have hs := (σ2_1.heap_dom 1).mpr (by decide)
+    cases h : σ2_1.heap 1 with
+    | none => simp [h] at hs
+    | some r => exact ⟨r, rfl⟩
+  have hr2_1_1_ty : r2_1_1.ty = 1 := by
+    have h : (σ2_1.heap 1).map ObjRecord.ty = some 1 := by decide
+    rw [hr2_1_1] at h; exact Option.some.inj h
+  have hwf3_1 : WF weakLoopTG σ3_1 :=
+    (storeCopy_barrier_preserves_wf hwf2_1 (u := 1) (s := 0) (y := Val.ptr 0)
+      hr2_1_1 (by rw [hr2_1_1_ty]; decide) (fun v hv => by cases hv; decide)
+      (weakLoopTG_storeTypeCompat (by decide) (fun v hv => by cases hv; decide))
+      (receiverExternalRootAnchor_of_direct_root (by decide) (by decide))
+      (fun _ _ => by decide)).1
+  have ⟨r2_2_1, hr2_2_1⟩ : ∃ r, σ2_2.heap 1 = some r := by
+    have hs := (σ2_2.heap_dom 1).mpr (by decide)
+    cases h : σ2_2.heap 1 with
+    | none => simp [h] at hs
+    | some r => exact ⟨r, rfl⟩
+  have hr2_2_1_ty : r2_2_1.ty = 1 := by
+    have h : (σ2_2.heap 1).map ObjRecord.ty = some 1 := by decide
+    rw [hr2_2_1] at h; exact Option.some.inj h
+  have hwf3_2 : WF weakLoopTG σ3_2 :=
+    (storeCopy_barrier_preserves_wf hwf2_2 (u := 1) (s := 0) (y := Val.ptr 0)
+      hr2_2_1 (by rw [hr2_2_1_ty]; decide) (fun v hv => by cases hv; decide)
+      (weakLoopTG_storeTypeCompat (by decide) (fun v hv => by cases hv; decide))
+      (receiverExternalRootAnchor_of_direct_root (by decide) (by decide))
+      (fun _ _ => by decide)).1
+  -- Step 2 & 3 `HeapWitnessEquiv`
+  have heq2 : HeapWitnessEquiv weakLoopTG σ2_1 σ2_2 :=
+    execStoreCopy_heapWitnessEquiv (HeapWitnessEquiv.refl weakLoopTG σ1) 0 0 (Val.ptr 1) .elide .barrier
+  have heq3 : HeapWitnessEquiv weakLoopTG σ3_1 σ3_2 :=
+    execStoreCopy_heapWitnessEquiv heq2 1 0 (Val.ptr 0) .barrier .barrier
+  -- Step 4: Explicitly evaluate Base `majorGC` on `σ3_1` and `σ3_2` via `obs_collectRound_eval_zero`!
+  have h3_1_Gcyc : (σ3_1.G_cyc weakLoopTG).edges = [⟨1, 0, 0⟩, ⟨0, 0, 1⟩] := by decide
+  have h3_2_Gcyc : (σ3_2.G_cyc weakLoopTG).edges = [⟨1, 0, 0⟩, ⟨0, 0, 1⟩] := by decide
+  have h3_1_sNew : σ3_1.sNew = [1] := by decide
+  have h3_1_sOld : σ3_1.sOld = [] := by decide
+  have h3_2_sNew : σ3_2.sNew = [1, 0] := by decide
+  have h3_2_sOld : σ3_2.sOld = [] := by decide
+  -- Side 1 Base MajorGC evaluation: `σ4_1 = phase2bState σ3_1 true (fun v => v = 1)`
+  have hM3_1 : ∀ v, markGrayM weakLoopTG σ3_1 (roundSeeds weakLoopTG σ3_1 true (fun _ => False)) v ↔
+      (v = 0 ∨ v = 1) := by
+    intro v
+    constructor
+    · rintro ⟨s, hs, _, hreach⟩
+      have hs1 : s = 1 := by
+        rcases hs with (hsn | hso) | ⟨hF, _⟩
+        · rw [h3_1_sNew] at hsn; simp only [List.mem_cons, List.not_mem_nil, or_false] at hsn; exact hsn
+        · rw [h3_1_sOld] at hso; cases hso
+        · cases hF
+      have hwalk : ∀ a b, Reach (σ3_1.G_cyc weakLoopTG) a b → (a = 0 ∨ a = 1) → (b = 0 ∨ b = 1) := by
+        intro a b hr
+        induction hr with
+        | refl => exact id
+        | step hadj _ ih =>
+          intro _; obtain ⟨e, he, _, hd⟩ := hadj; rw [h3_1_Gcyc] at he
+          simp only [List.mem_cons, List.not_mem_nil, or_false] at he
+          rcases he with rfl | rfl <;> apply ih <;> simp [hd.symm]
+      exact hwalk s v hreach (Or.inr hs1)
+    · rintro (rfl | rfl)
+      · exact ⟨1, Or.inl (Or.inl (by rw [h3_1_sNew]; decide)), by decide,
+          Reach.single ⟨⟨1, 0, 0⟩, by rw [h3_1_Gcyc]; decide, rfl, rfl⟩⟩
+      · exact ⟨1, Or.inl (Or.inl (by rw [h3_1_sNew]; decide)), by decide, Reach.refl 1⟩
+  letI dM3_1 : DecidablePred (markGrayM weakLoopTG σ3_1 (roundSeeds weakLoopTG σ3_1 true (fun _ => False))) := decPred _
+  have hD3_1 : ∀ v, rescueD weakLoopTG σ3_1 (markGrayM weakLoopTG σ3_1 (roundSeeds weakLoopTG σ3_1 true (fun _ => False))) v ↔
+      (v = 0 ∨ v = 1) := by
+    intro v
+    constructor
+    · intro hD; exact (hM3_1 v).mp (rescueD_subset_M hD)
+    · rintro (rfl | rfl)
+      · have htr : trialRc weakLoopTG σ3_1 (markGrayM weakLoopTG σ3_1 (roundSeeds weakLoopTG σ3_1 true (fun _ => False))) 0 > 0 := by
+          rw [lemma_2_5_trialRc_exact hwf3_1 ((hM3_1 0).mpr (Or.inl rfl))]
+          have : σ3_1.roots 0 = 1 := by decide
+          omega
+        exact rescueD0_subset_rescueD ⟨(hM3_1 0).mpr (Or.inl rfl), htr⟩
+      · have htr : trialRc weakLoopTG σ3_1 (markGrayM weakLoopTG σ3_1 (roundSeeds weakLoopTG σ3_1 true (fun _ => False))) 1 > 0 := by
+          rw [lemma_2_5_trialRc_exact hwf3_1 ((hM3_1 1).mpr (Or.inr rfl))]
+          have : σ3_1.roots 1 = 1 := by decide
+          omega
+        exact rescueD0_subset_rescueD ⟨(hM3_1 1).mpr (Or.inr rfl), htr⟩
+  have hG3_1_emp : ∀ v ∈ σ3_1.liveIds, ¬ whiteGamma weakLoopTG σ3_1
+      (markGrayM weakLoopTG σ3_1 (roundSeeds weakLoopTG σ3_1 true (fun _ => False))) v :=
+    fun v _ ⟨hM, hnotD⟩ => hnotD ((hD3_1 v).mpr ((hM3_1 v).mp hM))
+  have hS3_1_iff : ∀ v,
+      ((roundSOld1 σ3_1 true v ∧ ¬ rescueD weakLoopTG σ3_1 (markGrayM weakLoopTG σ3_1 (roundSeeds weakLoopTG σ3_1 true (fun _ => False))) v) ∨
+        (baseSurvivorOp weakLoopTG).select σ3_1 (roundW0 σ3_1 true)
+          (rescueD weakLoopTG σ3_1 (markGrayM weakLoopTG σ3_1 (roundSeeds weakLoopTG σ3_1 true (fun _ => False))))
+          (roundSOld1 σ3_1 true) v) ↔ v = 1 := by
+    intro v
+    simp only [roundSOld1, ite_true, false_and, false_or, baseSurvivorOp, baseSurvivorSelect, roundW0,
+      SafeState.witnesses, h3_1_sNew, h3_1_sOld, List.not_mem_nil, or_false, List.mem_cons]
+    constructor
+    · rintro ⟨rfl, _, _⟩; rfl
+    · rintro rfl
+      refine ⟨rfl, (hD3_1 1).mpr (Or.inr rfl), ?_⟩
+      letI : DecidablePred (rescueD weakLoopTG σ3_1 (markGrayM weakLoopTG σ3_1 (roundSeeds weakLoopTG σ3_1 true (fun _ => False)))) := decPred _
+      have he10 : ⟨1, 0, 0⟩ ∈ (inducedSubgraph (σ3_1.G_cyc weakLoopTG)
+          (rescueD weakLoopTG σ3_1 (markGrayM weakLoopTG σ3_1 (roundSeeds weakLoopTG σ3_1 true (fun _ => False))))).edges :=
+        mem_inducedSubgraph_edges.mpr ⟨by rw [h3_1_Gcyc]; decide, (hD3_1 1).mpr (Or.inr rfl), (hD3_1 0).mpr (Or.inl rfl)⟩
+      have he01 : ⟨0, 0, 1⟩ ∈ (inducedSubgraph (σ3_1.G_cyc weakLoopTG)
+          (rescueD weakLoopTG σ3_1 (markGrayM weakLoopTG σ3_1 (roundSeeds weakLoopTG σ3_1 true (fun _ => False))))).edges :=
+        mem_inducedSubgraph_edges.mpr ⟨by rw [h3_1_Gcyc]; decide, (hD3_1 0).mpr (Or.inl rfl), (hD3_1 1).mpr (Or.inr rfl)⟩
+      exact ReachPlus.step ⟨⟨1, 0, 0⟩, he10, rfl, rfl⟩ (ReachPlus.single ⟨⟨0, 0, 1⟩, he01, rfl, rfl⟩)
+  have hr4_1 : collectRound weakLoopTG (baseSurvivorOp weakLoopTG) σ3_1 true (fun _ => False) =
+      (phase2bState σ3_1 true (fun v => v = 1), 0, []) :=
+    obs_collectRound_eval_zero (baseSurvivorOp weakLoopTG) true (fun _ => False) (fun v => v = 1)
+      ⟨1, by decide, Or.inl (Or.inl (by rw [h3_1_sNew]; decide))⟩ hG3_1_emp hS3_1_iff
+  have hσ4_1_eq : σ4_1 = phase2bState σ3_1 true (fun v => v = 1) := by
+    have hlen : σ3_1.liveIds.length + 1 = 3 := by decide
+    change (majorGCFuel weakLoopTG (baseSurvivorOp weakLoopTG) (σ3_1.liveIds.length + 1) σ3_1).1 = _
+    rw [hlen]
+    unfold majorGCFuel
+    simp only [show ¬ (σ3_1.sNew = [] ∧ σ3_1.sOld = []) by simp [h3_1_sNew], ite_false, hr4_1, ite_true]
+  -- Side 2 Base MajorGC evaluation: `σ4_2 = phase2bState σ3_2 true (fun v => v = 0 ∨ v = 1)`
+  have hM3_2 : ∀ v, markGrayM weakLoopTG σ3_2 (roundSeeds weakLoopTG σ3_2 true (fun _ => False)) v ↔
+      (v = 0 ∨ v = 1) := by
+    intro v
+    constructor
+    · rintro ⟨s, hs, _, hreach⟩
+      have hs01 : s = 0 ∨ s = 1 := by
+        rcases hs with (hsn | hso) | ⟨hF, _⟩
+        · rw [h3_2_sNew] at hsn; simp only [List.mem_cons, List.not_mem_nil, or_false] at hsn
+          exact hsn.elim Or.inr Or.inl
+        · rw [h3_2_sOld] at hso; cases hso
+        · cases hF
+      have hwalk : ∀ a b, Reach (σ3_2.G_cyc weakLoopTG) a b → (a = 0 ∨ a = 1) → (b = 0 ∨ b = 1) := by
+        intro a b hr
+        induction hr with
+        | refl => exact id
+        | step hadj _ ih =>
+          intro _; obtain ⟨e, he, _, hd⟩ := hadj; rw [h3_2_Gcyc] at he
+          simp only [List.mem_cons, List.not_mem_nil, or_false] at he
+          rcases he with rfl | rfl <;> apply ih <;> simp [hd.symm]
+      exact hwalk s v hreach hs01
+    · rintro (rfl | rfl)
+      · exact ⟨0, Or.inl (Or.inl (by rw [h3_2_sNew]; decide)), by decide, Reach.refl 0⟩
+      · exact ⟨1, Or.inl (Or.inl (by rw [h3_2_sNew]; decide)), by decide, Reach.refl 1⟩
+  letI dM3_2 : DecidablePred (markGrayM weakLoopTG σ3_2 (roundSeeds weakLoopTG σ3_2 true (fun _ => False))) := decPred _
+  have hD3_2 : ∀ v, rescueD weakLoopTG σ3_2 (markGrayM weakLoopTG σ3_2 (roundSeeds weakLoopTG σ3_2 true (fun _ => False))) v ↔
+      (v = 0 ∨ v = 1) := by
+    intro v
+    constructor
+    · intro hD; exact (hM3_2 v).mp (rescueD_subset_M hD)
+    · rintro (rfl | rfl)
+      · have htr : trialRc weakLoopTG σ3_2 (markGrayM weakLoopTG σ3_2 (roundSeeds weakLoopTG σ3_2 true (fun _ => False))) 0 > 0 := by
+          rw [lemma_2_5_trialRc_exact hwf3_2 ((hM3_2 0).mpr (Or.inl rfl))]
+          have : σ3_2.roots 0 = 1 := by decide
+          omega
+        exact rescueD0_subset_rescueD ⟨(hM3_2 0).mpr (Or.inl rfl), htr⟩
+      · have htr : trialRc weakLoopTG σ3_2 (markGrayM weakLoopTG σ3_2 (roundSeeds weakLoopTG σ3_2 true (fun _ => False))) 1 > 0 := by
+          rw [lemma_2_5_trialRc_exact hwf3_2 ((hM3_2 1).mpr (Or.inr rfl))]
+          have : σ3_2.roots 1 = 1 := by decide
+          omega
+        exact rescueD0_subset_rescueD ⟨(hM3_2 1).mpr (Or.inr rfl), htr⟩
+  have hG3_2_emp : ∀ v ∈ σ3_2.liveIds, ¬ whiteGamma weakLoopTG σ3_2
+      (markGrayM weakLoopTG σ3_2 (roundSeeds weakLoopTG σ3_2 true (fun _ => False))) v :=
+    fun v _ ⟨hM, hnotD⟩ => hnotD ((hD3_2 v).mpr ((hM3_2 v).mp hM))
+  have hS3_2_iff : ∀ v,
+      ((roundSOld1 σ3_2 true v ∧ ¬ rescueD weakLoopTG σ3_2 (markGrayM weakLoopTG σ3_2 (roundSeeds weakLoopTG σ3_2 true (fun _ => False))) v) ∨
+        (baseSurvivorOp weakLoopTG).select σ3_2 (roundW0 σ3_2 true)
+          (rescueD weakLoopTG σ3_2 (markGrayM weakLoopTG σ3_2 (roundSeeds weakLoopTG σ3_2 true (fun _ => False))))
+          (roundSOld1 σ3_2 true) v) ↔ (v = 0 ∨ v = 1) := by
+    intro v
+    simp only [roundSOld1, ite_true, false_and, false_or, baseSurvivorOp, baseSurvivorSelect, roundW0,
+      SafeState.witnesses, h3_2_sNew, h3_2_sOld, List.not_mem_nil, or_false, List.mem_cons]
+    letI : DecidablePred (rescueD weakLoopTG σ3_2 (markGrayM weakLoopTG σ3_2 (roundSeeds weakLoopTG σ3_2 true (fun _ => False)))) := decPred _
+    have he10 : ⟨1, 0, 0⟩ ∈ (inducedSubgraph (σ3_2.G_cyc weakLoopTG)
+        (rescueD weakLoopTG σ3_2 (markGrayM weakLoopTG σ3_2 (roundSeeds weakLoopTG σ3_2 true (fun _ => False))))).edges :=
+      mem_inducedSubgraph_edges.mpr ⟨by rw [h3_2_Gcyc]; decide, (hD3_2 1).mpr (Or.inr rfl), (hD3_2 0).mpr (Or.inl rfl)⟩
+    have he01 : ⟨0, 0, 1⟩ ∈ (inducedSubgraph (σ3_2.G_cyc weakLoopTG)
+        (rescueD weakLoopTG σ3_2 (markGrayM weakLoopTG σ3_2 (roundSeeds weakLoopTG σ3_2 true (fun _ => False))))).edges :=
+      mem_inducedSubgraph_edges.mpr ⟨by rw [h3_2_Gcyc]; decide, (hD3_2 0).mpr (Or.inl rfl), (hD3_2 1).mpr (Or.inr rfl)⟩
+    constructor
+    · rintro ⟨h10, _, _⟩; exact h10.elim Or.inr Or.inl
+    · rintro (rfl | rfl)
+      · exact ⟨Or.inr rfl, (hD3_2 0).mpr (Or.inl rfl),
+          ReachPlus.step ⟨⟨0, 0, 1⟩, he01, rfl, rfl⟩ (ReachPlus.single ⟨⟨1, 0, 0⟩, he10, rfl, rfl⟩)⟩
+      · exact ⟨Or.inl rfl, (hD3_2 1).mpr (Or.inr rfl),
+          ReachPlus.step ⟨⟨1, 0, 0⟩, he10, rfl, rfl⟩ (ReachPlus.single ⟨⟨0, 0, 1⟩, he01, rfl, rfl⟩)⟩
+  have hr4_2 : collectRound weakLoopTG (baseSurvivorOp weakLoopTG) σ3_2 true (fun _ => False) =
+      (phase2bState σ3_2 true (fun v => v = 0 ∨ v = 1), 0, []) :=
+    obs_collectRound_eval_zero (baseSurvivorOp weakLoopTG) true (fun _ => False) (fun v => v = 0 ∨ v = 1)
+      ⟨1, by decide, Or.inl (Or.inl (by rw [h3_2_sNew]; decide))⟩ hG3_2_emp hS3_2_iff
+  have hσ4_2_eq : σ4_2 = phase2bState σ3_2 true (fun v => v = 0 ∨ v = 1) := by
+    have hlen : σ3_2.liveIds.length + 1 = 3 := by decide
+    change (majorGCFuel weakLoopTG (baseSurvivorOp weakLoopTG) (σ3_2.liveIds.length + 1) σ3_2).1 = _
+    rw [hlen]
+    unfold majorGCFuel
+    simp only [show ¬ (σ3_2.sNew = [] ∧ σ3_2.sOld = []) by simp [h3_2_sNew], ite_false, hr4_2, ite_true]
+  -- Step 4 `WF` & `HeapWitnessEquiv`
+  have hwf4_1 : WF weakLoopTG σ4_1 := (theorem_2_majorGC_sound (baseSurvivorOp weakLoopTG) hwf3_1).wf'
+  have hwf4_2 : WF weakLoopTG σ4_2 := (theorem_2_majorGC_sound (baseSurvivorOp weakLoopTG) hwf3_2).wf'
+  have heq4 : HeapWitnessEquiv weakLoopTG σ4_1 σ4_2 :=
+    majorGC_heapWitnessEquiv (baseSurvivorOp weakLoopTG) (baseSurvivorOp weakLoopTG) hwf3_1 hwf3_2 heq3
+  -- Concrete Step 4 & Step 5 states using `hσ4_1_eq` and `hσ4_2_eq`!
+  let c4_1 := phase2bState σ3_1 true (fun v => v = 1)
+  let c4_2 := phase2bState σ3_2 true (fun v => v = 0 ∨ v = 1)
+  let c5_1 := execDropRoot weakLoopTG (execClearSlot weakLoopTG c4_1 0 0) 1
+  let c5_2 := execDropRoot weakLoopTG (execClearSlot weakLoopTG c4_2 0 0) 1
+  have hσ5_1_eq : σ5_1 = c5_1 := by simp only [σ5_1, c5_1, c4_1, hσ4_1_eq]
+  have hσ5_2_eq : σ5_2 = c5_2 := by simp only [σ5_2, c5_2, c4_2, hσ4_2_eq]
+  have hf1 : (2 : ObjId) ∉ σ5_1.liveIds := by rw [hσ5_1_eq]; decide
+  have hf2 : (2 : ObjId) ∉ σ5_2.liveIds := by rw [hσ5_2_eq]; decide
+  -- Step 5 `WF` & `HeapWitnessEquiv`
+  have hwf5_1 : WF weakLoopTG σ5_1 := by
+    have ⟨r4, hr4⟩ : ∃ r, σ4_1.heap 0 = some r := by
+      have hs := (σ4_1.heap_dom 0).mpr (by rw [hσ4_1_eq]; decide)
+      cases h : σ4_1.heap 0 with
+      | none => simp [h] at hs
+      | some r => exact ⟨r, rfl⟩
+    have hr4_ty : r4.ty = 1 := by
+      have h : (σ4_1.heap 0).map ObjRecord.ty = some 1 := by rw [hσ4_1_eq]; decide
+      rw [hr4] at h; exact Option.some.inj h
+    have hsw5a := (theorem_1_clearSlot_preservation hwf4_1.toStructural (u := 0) (s := 0) hr4
+      (by rw [hr4_ty]; decide)
+      (receiverExternalRootAnchor_of_direct_root (by rw [hσ4_1_eq]; decide) (by rw [hσ4_1_eq]; decide))).1
+    have hsw5 := theorem_1_arc_preservation hsw5a
+      (MutatorStep.dropRoot (o := 1) (by rw [hσ4_1_eq]; decide))
+    apply hsw5.toWF
+    have hE0 : (σ5_1.G_heap weakLoopTG).edges = [] := by rw [hσ5_1_eq]; decide
+    intro v hcyc
+    cases hcyc with
+    | single hadj => obtain ⟨e, he, _, _⟩ := hadj; have h0 := (mem_inducedSubgraph_edges.mp he).1; rw [hE0] at h0; cases h0
+    | step hadj _ => obtain ⟨e, he, _, _⟩ := hadj; have h0 := (mem_inducedSubgraph_edges.mp he).1; rw [hE0] at h0; cases h0
+  have hwf5_2 : WF weakLoopTG σ5_2 := by
+    have ⟨r4, hr4⟩ : ∃ r, σ4_2.heap 0 = some r := by
+      have hs := (σ4_2.heap_dom 0).mpr (by rw [hσ4_2_eq]; decide)
+      cases h : σ4_2.heap 0 with
+      | none => simp [h] at hs
+      | some r => exact ⟨r, rfl⟩
+    have hr4_ty : r4.ty = 1 := by
+      have h : (σ4_2.heap 0).map ObjRecord.ty = some 1 := by rw [hσ4_2_eq]; decide
+      rw [hr4] at h; exact Option.some.inj h
+    have hsw5a := (theorem_1_clearSlot_preservation hwf4_2.toStructural (u := 0) (s := 0) hr4
+      (by rw [hr4_ty]; decide)
+      (receiverExternalRootAnchor_of_direct_root (by rw [hσ4_2_eq]; decide) (by rw [hσ4_2_eq]; decide))).1
+    have hsw5 := theorem_1_arc_preservation hsw5a
+      (MutatorStep.dropRoot (o := 1) (by rw [hσ4_2_eq]; decide))
+    apply hsw5.toWF
+    have hE0 : (σ5_2.G_heap weakLoopTG).edges = [] := by rw [hσ5_2_eq]; decide
+    intro v hcyc
+    cases hcyc with
+    | single hadj => obtain ⟨e, he, _, _⟩ := hadj; have h0 := (mem_inducedSubgraph_edges.mp he).1; rw [hE0] at h0; cases h0
+    | step hadj _ => obtain ⟨e, he, _, _⟩ := hadj; have h0 := (mem_inducedSubgraph_edges.mp he).1; rw [hE0] at h0; cases h0
+  have heq5 : HeapWitnessEquiv weakLoopTG σ5_1 σ5_2 :=
+    execDropRoot_heapWitnessEquiv (execClearSlot_heapWitnessEquiv heq4 0 0) 1
+  -- Step 6 `WF`, `HeapWitnessEquiv`, and `allocCtr = 0 vs 1`!
+  have hwf6_1 : WF weakLoopTG (execAlloc weakLoopTG σ5_1 2 hf1 1) :=
+    obs_execAlloc_preserves_wf hwf5_1 hf1 1
+  have hwf6_2 : WF weakLoopTG (execAlloc weakLoopTG σ5_2 2 hf2 1) :=
+    obs_execAlloc_preserves_wf hwf5_2 hf2 1
+  have heq6 : HeapWitnessEquiv weakLoopTG
+      (execAlloc weakLoopTG σ5_1 2 hf1 1) (execAlloc weakLoopTG σ5_2 2 hf2 1) :=
+    execAlloc_heapWitnessEquiv heq5 hf1 hf2 1
+  have hsOld5_1 : σ5_1.sOld = [] := by rw [hσ5_1_eq]; decide
+  have hsOld5_2 : σ5_2.sOld = [0] := by rw [hσ5_2_eq]; decide
+  have hctr5_1 : σ5_1.allocCtr = 0 := by rw [hσ5_1_eq]; decide
+  have hctr5_2 : σ5_2.allocCtr = 0 := by rw [hσ5_2_eq]; decide
+  have hmay1 : weakLoopTG.MayCycle 1 = true := by decide
+  have hctr6_1 : (execAlloc weakLoopTG σ5_1 2 hf1 1).allocCtr = 0 := by
+    simp [execAlloc, hsOld5_1, hctr5_1]
+  have hctr6_2 : (execAlloc weakLoopTG σ5_2 2 hf2 1).allocCtr = 1 := by
+    simp [execAlloc, hmay1, hsOld5_2, hctr5_2]
+  refine ⟨hf1, hf2,
+    by decide, by decide, h3_1_sNew, h3_2_sNew,
+    by rw [hσ4_1_eq]; decide, by rw [hσ4_1_eq]; decide,
+    by rw [hσ4_2_eq]; decide, by rw [hσ4_2_eq]; decide,
+    by rw [hσ4_1_eq]; decide, by rw [hσ4_2_eq]; decide,
+    hsOld5_1, hsOld5_2, hctr5_1, hctr5_2,
+    hwf6_1, hwf6_2, heq6,
+    by simp [execAlloc, hsOld5_1], by simp [execAlloc, hsOld5_2],
+    hctr6_1, hctr6_2, by omega⟩
+
+end AllocCtrDivergenceRegressionSection
+
+/-! ## 10. Two-Object Synchronized `MinorGC` Weak-Upgrade Regression & Automatic-Threshold Padding Variant -/
+
+section TwoObjSyncMinorWeakRegressionSection
+
+/-! ### 10.1 Two-Slot Cyclic `TypeGraph` & `FieldSchema` (`twoSlotTG`, `twoSlotFS`) -/
+
+/-- Closed-world `TypeGraph` with universal `vTop = 0` (`SCC_ID_UNIVERSAL`) and cyclic `Node = 1`
+    having two distinct strong slots `f = 0` and `g = 1` (enabling parallel edges `a.f = b`, `a.g = b`). -/
+def twoSlotTG : TypeGraph where
+  graph := weakLoopGraph
+  vTop := 0
+  vTop_mem := by decide
+  universal_fanout := weakLoopTG.universal_fanout
+  isPrimLeaf := fun _ => false
+  primDepth := fun _ => 0
+  isLeaf := fun _ => false
+  strongSlots := fun t => if t == 1 then [0, 1] else []
+  strongSlots_nodup := fun t => by cases (t == 1) <;> decide
+  prim_zero_no_slots := fun _ h _ => by cases h
+  alpha := fun t => if t == 1 then 1 else 0
+  alpha_mem := fun t _ => by cases (t == 1) <;> simp [weakLoopGraph]
+  alpha_vTop := by decide
+  superClass := fun _ => none
+  superClass_non_prim := fun _ _ h => by cases h
+  subtype_edge := fun _ _ h => by cases h
+  sccId := fun v => if v == 1 then 1 else 0
+  isCyclicScc := fun _ => true
+  scc_universal := by decide
+  isCyclic_universal := rfl
+  scc_spec := weakLoopTG.scc_spec
+  isCyclic_spec := weakLoopTG.isCyclic_spec
+  prim_implies_leaf := fun _ h => h
+  leaf_no_cyclic_reach := fun _ h => by cases h
+  leaf_reach_closed := fun _ _ h => by cases h
+
+private theorem twoSlotTG_isSubtype_eq {sub base : TypeId} (h : twoSlotTG.IsSubtype sub base) :
+    sub = base := by
+  cases h with
+  | refl => rfl
+  | step hsup _ => simp [twoSlotTG] at hsup
+
+/-- Closed-world `FieldSchema twoSlotTG` declaring `Node = 1` with two strong slots `0, 1 : Node`. -/
+def twoSlotFS : FieldSchema twoSlotTG where
+  allNominalTypes := [1]
+  maxSubDepth := 1
+  subtype_complete := fun sub base h => by
+    have heq := twoSlotTG_isSubtype_eq h
+    subst heq; simp [isSubtypeBool]
+  closed_subtypes_mem := fun R' T_rx hmem hsub _ => by
+    rw [twoSlotTG_isSubtype_eq hsub]; exact hmem
+  slotTy := fun t s => if t == 1 && (s == 0 || s == 1) then some (.nominal 1) else none
+  slotTy_dom := fun t s => by
+    by_cases ht : t = 1
+    · subst ht
+      by_cases hs0 : s = 0
+      · subst hs0; simp [twoSlotTG]
+      · by_cases hs1 : s = 1
+        · subst hs1; simp [twoSlotTG]
+        · simp [twoSlotTG, hs0, hs1]
+    · simp [twoSlotTG, ht]
+  slotTy_inherit := fun sub base s T hsub hsl => by
+    rw [twoSlotTG_isSubtype_eq hsub]; exact hsl
+  prim_slot_depth := fun _ _ _ h => by simp [twoSlotTG] at h
+  prim_no_open_slot := fun _ _ h => by simp [twoSlotTG] at h
+  nonprim_slot_edge := fun t s T_slot _ hsl _ => by
+    by_cases ht : t = 1
+    · subst ht
+      by_cases hs : s == 0 || s == 1
+      · simp only [beq_self_eq_true, hs, Bool.and_self, ite_true, Option.some.injEq, StaticTy.nominal.injEq] at hsl
+        subst hsl
+        exact ⟨⟨1, (), 1⟩, by decide, rfl, rfl⟩
+      · simp [hs] at hsl
+    · simp [ht] at hsl
+  open_slot_edge := fun t s _ hsl => by
+    by_cases ht : t = 1
+    · subst ht
+      by_cases hs : s == 0 || s == 1 <;> simp [hs] at hsl
+    · simp [ht] at hsl
+  nonprim_slot_src_nonprim := fun _ _ _ _ _ => rfl
+  prim_subtype_eq := fun _ _ h => by simp [twoSlotTG] at h
+
+private theorem twoSlotTG_storeTypeCompat {σ : SafeState} {u : ObjId} {y : Val}
+    (hu_ty : (σ.heap u).map ObjRecord.ty = some 1)
+    (hy_ty : ∀ v, y = Val.ptr v → (σ.heap v).map ObjRecord.ty = some 1) :
+    StoreTypeCompat twoSlotTG σ u y := by
+  intro ru v rv hru hv hrv
+  have htu : ru.ty = 1 := by rw [hru] at hu_ty; exact Option.some.inj hu_ty
+  have htv : rv.ty = 1 := by have h := hy_ty v hv; rw [hrv] at h; exact Option.some.inj h
+  rw [htu, htv]
+  exact ⟨fun hp => by simp [twoSlotTG] at hp,
+    fun _ => ⟨rfl, 1, by decide, ⟨⟨1, (), 1⟩, by decide, rfl, rfl⟩, Or.inr (Or.inl rfl)⟩⟩
+
+private theorem initState_wf_twoSlotTG : WF twoSlotTG initState where
+  slots_dom := fun _ _ h => by cases h
+  i1_arc_accounting := fun _ _ h => by cases h
+  i1_immortal := fun _ _ h => by cases h
+  i2_live_pos := fun _ _ h => by cases h
+  i3_root_closure := fun _ h => by simp [initState] at h
+  i3_heap_closure := fun _ _ _ _ h => by cases h
+  i3_weak_closure := fun _ _ h => by cases h
+  i3_weak_unique := fun _ _ h => by cases h
+  i4_disjoint := fun _ ⟨h, _⟩ => by cases h
+  i4_subset_cyc := fun _ h => by rcases h with h | h <;> cases h
+  i4_header_bit := fun _ _ h => by cases h
+  i5_dfvs := fun _ hcyc => by
+    cases hcyc with
+    | single hadj => obtain ⟨e, he, _, _⟩ := hadj; have : (initState.G_heap twoSlotTG).edges = [] := by decide
+                     have h0 := (mem_inducedSubgraph_edges.mp he).1; rw [this] at h0; cases h0
+    | step hadj _ => obtain ⟨e, he, _, _⟩ := hadj; have : (initState.G_heap twoSlotTG).edges = [] := by decide
+                     have h0 := (mem_inducedSubgraph_edges.mp he).1; rw [this] at h0; cases h0
+  i6_prim_leaf_closure := fun _ _ _ _ h => by cases h
+  i6_type_graph := fun _ _ _ _ h => by cases h
+
+/-! ### 10.2 Generic `collectRound` Evaluation Helpers (Empty Seeds & Positive-White Closed Subgraph) -/
+
+private theorem obs_collectRound_eval_empty {TG : TypeGraph} (U : SurvivorOperator TG)
+    {σ : SafeState} (fullDrain : Bool) (P_extra : ObjId → Prop)
+    (hseed_empty : ∀ v ∈ σ.liveIds, ¬ roundSeeds TG σ fullDrain P_extra v) :
+    collectRound TG U σ fullDrain P_extra =
+      ({ σ with allocCtr := if fullDrain then 0 else σ.allocCtr }, 0, []) := by
+  unfold collectRound
+  dsimp only
+  split
+  · rfl
+  · next hne => exact absurd hseed_empty hne
+
+private theorem cascadeRelease_nil (TG : TypeGraph) (σ : SafeState) :
+    cascadeRelease TG σ [] = (σ, [], 0, 0) := by
+  unfold cascadeRelease
+  dsimp only
+  cases h : 0 + (σ.G_heap TG).edges.length <;> simp [cascadeReleaseFuel]
+
+private theorem obs_collectRound_eval_pos_no_ext {TG : TypeGraph} (U : SurvivorOperator TG)
+    {σ : SafeState} (fullDrain : Bool) (P_extra : ObjId → Prop)
+    (Gamma' S_old3' : ObjId → Prop) [dG' : DecidablePred Gamma'] [dS3' : DecidablePred S_old3']
+    (hseed_ne : ∃ v ∈ σ.liveIds, roundSeeds TG σ fullDrain P_extra v)
+    (hG_iff : letI : DecidablePred (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra)) := decPred _
+              ∀ v, whiteGamma TG σ (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra)) v ↔ Gamma' v)
+    (hG_ne : ∃ v ∈ σ.liveIds, Gamma' v)
+    (hS3_iff :
+      letI : DecidablePred (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra)) := decPred _
+      ∀ v, (((roundSOld1 σ fullDrain v ∧
+                ¬ rescueD TG σ (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra)) v) ∨
+              U.select σ (roundW0 σ fullDrain)
+                (rescueD TG σ (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra)))
+                (roundSOld1 σ fullDrain) v) ∧
+            ¬ whiteGamma TG σ (markGrayM TG σ (roundSeeds TG σ fullDrain P_extra)) v) ↔ S_old3' v)
+    (hQext_empty : ∀ e ∈ (σ.G_heap TG).edges, Gamma' e.src → Gamma' e.dst) :
+    collectRound TG U σ fullDrain P_extra =
+      (phase3WhiteState σ fullDrain S_old3' Gamma', card (σ.G_heap TG) Gamma', []) := by
+  unfold collectRound
+  dsimp only
+  split
+  · next hempty =>
+    obtain ⟨v, hv, hs⟩ := hseed_ne
+    exact absurd hs (hempty v hv)
+  · next _ =>
+    let M := markGrayM TG σ (roundSeeds TG σ fullDrain P_extra)
+    letI dM : DecidablePred M := decPred M
+    let Gamma := whiteGamma TG σ M
+    letI dG : DecidablePred Gamma := decPred Gamma
+    have hG_eq : Gamma = Gamma' := funext fun v => propext (hG_iff v)
+    have hcard_eq : @card ObjId SlotId _ _ (σ.G_heap TG) Gamma dG = @card ObjId SlotId _ _ (σ.G_heap TG) Gamma' dG' := by
+      have hcong : ∀ (p q : ObjId → Prop) (dp : DecidablePred p) (dq : DecidablePred q), p = q →
+          @card ObjId SlotId _ _ (σ.G_heap TG) p dp = @card ObjId SlotId _ _ (σ.G_heap TG) q dq := by
+        intro p q dp dq hpq; subst hpq; rw [Subsingleton.elim dp dq]
+      exact hcong Gamma Gamma' dG dG' hG_eq
+    have hcard_ne0 : @card ObjId SlotId _ _ (σ.G_heap TG) Gamma dG ≠ 0 := by
+      rw [hcard_eq]
+      obtain ⟨v, hv, hgv⟩ := hG_ne
+      unfold card cardIn
+      intro hlen
+      have hnil := List.eq_nil_of_length_eq_zero hlen
+      have hmem : v ∈ (σ.G_heap TG).verts.filter (fun x => decide (Gamma' x)) :=
+        List.mem_filter.mpr ⟨hv, decide_eq_true_eq.mpr hgv⟩
+      rw [hnil] at hmem; cases hmem
+    split
+    · next h0 => exact absurd h0 hcard_ne0
+    · next _ =>
+      let S_old2 := fun v => (roundSOld1 σ fullDrain v ∧ ¬ rescueD TG σ M v) ∨
+        U.select σ (roundW0 σ fullDrain) (rescueD TG σ M) (roundSOld1 σ fullDrain) v
+      let S_old3 := fun v => S_old2 v ∧ ¬ Gamma v
+      letI dS3 : DecidablePred S_old3 := decPred S_old3
+      have hS3_eq : S_old3 = S_old3' := funext fun v => propext (hS3_iff v)
+      have hq_nil : @phase3QExt TG σ Gamma dG = [] := by
+        unfold phase3QExt
+        apply List.map_eq_nil_iff.mpr
+        apply List.filter_eq_nil_iff.mpr
+        intro e he
+        simp only [decide_eq_true_eq, not_and]
+        intro hsrc hnotdst _
+        exact hnotdst ((hG_iff e.dst).mpr (hQext_empty e he ((hG_iff e.src).mp hsrc)))
+      rw [hq_nil, cascadeRelease_nil]
+      have hstate_eq : @phase3WhiteState σ fullDrain S_old3 Gamma dS3 dG =
+          @phase3WhiteState σ fullDrain S_old3' Gamma' dS3' dG' := by
+        have hcong : ∀ (s1 s2 g1 g2 : ObjId → Prop)
+            (ds1 : DecidablePred s1) (ds2 : DecidablePred s2)
+            (dg1 : DecidablePred g1) (dg2 : DecidablePred g2),
+            s1 = s2 → g1 = g2 →
+            @phase3WhiteState σ fullDrain s1 g1 ds1 dg1 =
+            @phase3WhiteState σ fullDrain s2 g2 ds2 dg2 := by
+          intro s1 s2 g1 g2 ds1 ds2 dg1 dg2 hs hg
+          subst hs; subst hg
+          rw [Subsingleton.elim ds1 ds2, Subsingleton.elim dg1 dg2]
+        exact hcong S_old3 S_old3' Gamma Gamma' dS3 dS3' dG dG' hS3_eq hG_eq
+      exact Prod.ext hstate_eq (Prod.ext hcard_eq rfl)
+
+/-! ### 10.3 Two-Object Synchronized `MinorGC` Weak-Upgrade Core-IR Regression -/
+
+/-- **Two-Object Synchronized `MinorGC` Weak-Upgrade Core-IR Function (`twoObjWeakMinorFn`)**:
+    ```
+    0: r0 = alloc(Node)                                                -- a = alloc()
+    1: r1 = alloc(Node)                                                -- b = alloc()
+    2: r0.0 = r1 [copy, elide (freshDisjoint ⟨0,0⟩ valueFreshAfterReceiver)]  -- ① a.f = b (CHECKED ELISION!)
+    3: r1.0 = r0 [copy, barrier]                                       -- ① b.f = a (barrier on both)
+       -- ② Synchronized Base MajorGC at idx = 4 (while rooted) --
+    4: r2 = weak_downgrade(r0)                                         -- ② w = weak(a)
+    5: r0.1 = r1 [copy, barrier]                                       -- ③ unelided parallel write a.g = b
+    6: release(r0)                                                     -- ③ drop external root a
+    7: release(r1)                                                     -- ③ drop external root b
+       -- ④ Synchronized Base MinorGC at idx = 8 (seeding S_new only) --
+    8: r3 = weak_upgrade(r2)                                           -- ⑤ weak_upgrade(w)
+    T: ret r3                                                          -- ⑤ null (false) vs ptr 0 (true)
+    ``` -/
+def twoObjWeakMinorFn : CoreFunction where
+  params := []
+  retTy := .nominal 1
+  retOwn := .owned
+  blocks := [
+    { params := []
+      insts := [
+        ⟨some 0, .nominal 1, .alloc 1, 0, 1⟩,
+        ⟨some 1, .nominal 1, .alloc 1, 1, 2⟩,
+        ⟨none, .scalar, .fieldStore (.reg 0) 0 (.reg 1) .copy
+          (.elide ⟨.reg 0, .reg 1, 2, .freshDisjoint ⟨0, 0⟩ .valueFreshAfterReceiver⟩), 2, 3⟩,
+        ⟨none, .scalar, .fieldStore (.reg 1) 0 (.reg 0) .copy .barrier, 3, 4⟩,
+        ⟨some 2, .weak (some 1), .weakDowngrade (.reg 0), 4, 5⟩,
+        ⟨none, .scalar, .fieldStore (.reg 0) 1 (.reg 1) .copy .barrier, 5, 6⟩,
+        ⟨none, .scalar, .release (.reg 0), 6, 7⟩,
+        ⟨none, .scalar, .release (.reg 1), 7, 8⟩,
+        ⟨some 3, .nominal 1, .weakUpgrade (.reg 2), 8, 9⟩
+      ]
+      term := .ret (.reg 3) }
+  ]
+  numRegs := 4
+  regTy := fun r => if r == 2 then .weak (some 1) else .nominal 1
+  regDef := fun r =>
+    if r == 0 then some (.inst ⟨0, 0⟩)
+    else if r == 1 then some (.inst ⟨0, 1⟩)
+    else if r == 2 then some (.inst ⟨0, 4⟩)
+    else if r == 3 then some (.inst ⟨0, 8⟩)
+    else none
+  dom := fun b => if b == 0 then [0] else []
+  linIn := fun _ _ => .uninit
+
+/-- `twoObjWeakMinorFn` passes the full Core-IR static checker `checkFunction` (R1–R8),
+    certifying that barrier elimination on ① `a.f = b` (`FreshDisjoint`) is 100% valid! -/
+theorem twoObjWeakMinorFn_checked :
+    checkFunction twoSlotTG twoSlotFS twoObjWeakMinorFn = true := by
+  decide
+
+/-- Concrete states for the 2-object synchronized `MinorGC` weak-upgrade trace. -/
+private def twoObjInitExec : ExecState where
+  blk := 0
+  idx := 0
+  regs := fun _ => none
+  ownedMult := fun _ => 0
+  extRoots := fun _ => 0
+  weakTys := fun _ => none
+  heap := initState
+  nextObj := 0
+  nextWeak := 0
+  returned := none
+
+private def twoObjHeap0 : SafeState := execAlloc twoSlotTG initState 0 (by decide) 1
+private def twoObjHeap1 : SafeState := execAlloc twoSlotTG twoObjHeap0 1 (by decide) 1
+-- Step ①: `a.f = b` (elided on checked vs barrier on forced), then `b.f = a` (barrier on both).
+private def twoObjHeap2_chk : SafeState := execStoreCopy twoSlotTG twoObjHeap1 0 0 (Val.ptr 1) .elide
+private def twoObjHeap2_frc : SafeState := execStoreCopy twoSlotTG twoObjHeap1 0 0 (Val.ptr 1) .barrier
+private def twoObjHeap3_chk : SafeState := execStoreCopy twoSlotTG twoObjHeap2_chk 1 0 (Val.ptr 0) .barrier
+private def twoObjHeap3_frc : SafeState := execStoreCopy twoSlotTG twoObjHeap2_frc 1 0 (Val.ptr 0) .barrier
+-- Step ② (concrete post-MajorGC heaps): `S_old = {b}` vs `{a, b}`, `S_new = ∅`.
+private def twoObjHeap4_chk : SafeState := phase2bState twoObjHeap3_chk true (fun v => v = 1)
+private def twoObjHeap4_frc : SafeState := phase2bState twoObjHeap3_frc true (fun v => v = 0 ∨ v = 1)
+
+private theorem twoObjHeap4_chk_isArc0 : twoObjHeap4_chk.isArc 0 = true := by decide
+private theorem twoObjHeap4_frc_isArc0 : twoObjHeap4_frc.isArc 0 = true := by decide
+private theorem twoObjHeap4_chk_freshW0 : (0 : WeakId) ∉ twoObjHeap4_chk.weakIds := by decide
+private theorem twoObjHeap4_frc_freshW0 : (0 : WeakId) ∉ twoObjHeap4_frc.weakIds := by decide
+
+-- Step ②b: `w = weak(a)`.
+private def twoObjHeap5_chk : SafeState :=
+  (execWeakDowngradeCore twoObjHeap4_chk 0 0 twoObjHeap4_chk_freshW0 (some 1) (fun _ => none) 0).1
+private def twoObjHeap5_frc : SafeState :=
+  (execWeakDowngradeCore twoObjHeap4_frc 0 0 twoObjHeap4_frc_freshW0 (some 1) (fun _ => none) 0).1
+-- Step ③: unelided parallel write `a.g = b`, then drop external roots of `a` and `b`.
+private def twoObjHeap6_chk : SafeState := execStoreCopy twoSlotTG twoObjHeap5_chk 0 1 (Val.ptr 1) .barrier
+private def twoObjHeap6_frc : SafeState := execStoreCopy twoSlotTG twoObjHeap5_frc 0 1 (Val.ptr 1) .barrier
+private def twoObjHeap7_chk : SafeState := execDropRoot twoSlotTG twoObjHeap6_chk 0
+private def twoObjHeap7_frc : SafeState := execDropRoot twoSlotTG twoObjHeap6_frc 0
+private def twoObjHeap8_chk : SafeState := execDropRoot twoSlotTG twoObjHeap7_chk 1
+private def twoObjHeap8_frc : SafeState := execDropRoot twoSlotTG twoObjHeap7_frc 1
+-- Step ④ (concrete post-MinorGC heap for checked): `{a, b}` reclaimed, `w` invalidated.
+private def twoObjHeap9_chk : SafeState :=
+  phase3WhiteState twoObjHeap8_chk false (fun _ => False) (fun v => v = 0 ∨ v = 1)
+
+private theorem twoObjHeap3_wf_and_majorGC :
+    WF twoSlotTG twoObjHeap3_chk ∧
+    WF twoSlotTG twoObjHeap3_frc ∧
+    (majorGC twoSlotTG (baseSurvivorOp twoSlotTG) twoObjHeap3_chk).1 = twoObjHeap4_chk ∧
+    (majorGC twoSlotTG (baseSurvivorOp twoSlotTG) twoObjHeap3_frc).1 = twoObjHeap4_frc := by
+  have hwf0 : WF twoSlotTG twoObjHeap0 := obs_execAlloc_preserves_wf initState_wf_twoSlotTG (by decide) 1
+  have hwf1 : WF twoSlotTG twoObjHeap1 := obs_execAlloc_preserves_wf hwf0 (by decide) 1
+  have ⟨r1_0, hr1_0⟩ : ∃ r, twoObjHeap1.heap 0 = some r := by
+    have hs := (twoObjHeap1.heap_dom 0).mpr (by decide)
+    cases h : twoObjHeap1.heap 0 with
+    | none => simp [h] at hs
+    | some r => exact ⟨r, rfl⟩
+  have hr1_0_ty : r1_0.ty = 1 := by
+    have h : (twoObjHeap1.heap 0).map ObjRecord.ty = some 1 := by decide
+    rw [hr1_0] at h; exact Option.some.inj h
+  have hwf2_chk : WF twoSlotTG twoObjHeap2_chk := by
+    have hsw := (theorem_1_storeCopy_preservation hwf1.toStructural .elide (u := 0) (s := 0) (y := Val.ptr 1)
+      hr1_0 (by rw [hr1_0_ty]; decide) (fun v hv => by cases hv; decide)
+      (twoSlotTG_storeTypeCompat (by decide) (fun v hv => by cases hv; decide))
+      (receiverExternalRootAnchor_of_direct_root (by decide) (by decide))).1
+    apply hsw.toWF
+    have hE : (twoObjHeap2_chk.G_heap twoSlotTG).edges = [⟨0, 0, 1⟩] := by decide
+    intro v hcyc
+    have hstep : ∀ a b, ReachPlus (twoObjHeap2_chk.G_heap twoSlotTG) a b → a = 0 ∧ b = 1 := by
+      intro a b hp
+      cases hp with
+      | single hadj =>
+        obtain ⟨e, he, hs, hd⟩ := hadj; rw [hE] at he
+        simp only [List.mem_cons, List.not_mem_nil, or_false] at he; subst he
+        exact ⟨hs.symm, hd.symm⟩
+      | step hadj hp2 =>
+        obtain ⟨e1, he1, _, hd1⟩ := hadj; rw [hE] at he1
+        simp only [List.mem_cons, List.not_mem_nil, or_false] at he1; subst he1
+        cases hp2 with
+        | single hadj2 =>
+          obtain ⟨e2, he2, hs2, _⟩ := hadj2; rw [hE] at he2
+          simp only [List.mem_cons, List.not_mem_nil, or_false] at he2; subst he2
+          have : (0 : ObjId) = 1 := hs2.trans hd1.symm; cases this
+        | step hadj2 _ =>
+          obtain ⟨e2, he2, hs2, _⟩ := hadj2; rw [hE] at he2
+          simp only [List.mem_cons, List.not_mem_nil, or_false] at he2; subst he2
+          have : (0 : ObjId) = 1 := hs2.trans hd1.symm; cases this
+    have ⟨h0, h1⟩ := hstep v v (hcyc.mono fun e he => (mem_inducedSubgraph_edges.mp he).1)
+    rw [h0] at h1; cases h1
+  have hwf2_frc : WF twoSlotTG twoObjHeap2_frc :=
+    (storeCopy_barrier_preserves_wf hwf1 (u := 0) (s := 0) (y := Val.ptr 1)
+      hr1_0 (by rw [hr1_0_ty]; decide) (fun v hv => by cases hv; decide)
+      (twoSlotTG_storeTypeCompat (by decide) (fun v hv => by cases hv; decide))
+      (receiverExternalRootAnchor_of_direct_root (by decide) (by decide))
+      (fun _ _ => by decide)).1
+  have ⟨r2_chk_1, hr2_chk_1⟩ : ∃ r, twoObjHeap2_chk.heap 1 = some r := by
+    have hs := (twoObjHeap2_chk.heap_dom 1).mpr (by decide)
+    cases h : twoObjHeap2_chk.heap 1 with
+    | none => simp [h] at hs
+    | some r => exact ⟨r, rfl⟩
+  have hr2_chk_1_ty : r2_chk_1.ty = 1 := by
+    have h : (twoObjHeap2_chk.heap 1).map ObjRecord.ty = some 1 := by decide
+    rw [hr2_chk_1] at h; exact Option.some.inj h
+  have hwf3_chk : WF twoSlotTG twoObjHeap3_chk :=
+    (storeCopy_barrier_preserves_wf hwf2_chk (u := 1) (s := 0) (y := Val.ptr 0)
+      hr2_chk_1 (by rw [hr2_chk_1_ty]; decide) (fun v hv => by cases hv; decide)
+      (twoSlotTG_storeTypeCompat (by decide) (fun v hv => by cases hv; decide))
+      (receiverExternalRootAnchor_of_direct_root (by decide) (by decide))
+      (fun _ _ => by decide)).1
+  have ⟨r2_frc_1, hr2_frc_1⟩ : ∃ r, twoObjHeap2_frc.heap 1 = some r := by
+    have hs := (twoObjHeap2_frc.heap_dom 1).mpr (by decide)
+    cases h : twoObjHeap2_frc.heap 1 with
+    | none => simp [h] at hs
+    | some r => exact ⟨r, rfl⟩
+  have hr2_frc_1_ty : r2_frc_1.ty = 1 := by
+    have h : (twoObjHeap2_frc.heap 1).map ObjRecord.ty = some 1 := by decide
+    rw [hr2_frc_1] at h; exact Option.some.inj h
+  have hwf3_frc : WF twoSlotTG twoObjHeap3_frc :=
+    (storeCopy_barrier_preserves_wf hwf2_frc (u := 1) (s := 0) (y := Val.ptr 0)
+      hr2_frc_1 (by rw [hr2_frc_1_ty]; decide) (fun v hv => by cases hv; decide)
+      (twoSlotTG_storeTypeCompat (by decide) (fun v hv => by cases hv; decide))
+      (receiverExternalRootAnchor_of_direct_root (by decide) (by decide))
+      (fun _ _ => by decide)).1
+  have h3_chk_Gcyc : (twoObjHeap3_chk.G_cyc twoSlotTG).edges = [⟨1, 0, 0⟩, ⟨0, 0, 1⟩] := by decide
+  have h3_frc_Gcyc : (twoObjHeap3_frc.G_cyc twoSlotTG).edges = [⟨1, 0, 0⟩, ⟨0, 0, 1⟩] := by decide
+  have h3_chk_sNew : twoObjHeap3_chk.sNew = [1] := by decide
+  have h3_chk_sOld : twoObjHeap3_chk.sOld = [] := by decide
+  have h3_frc_sNew : twoObjHeap3_frc.sNew = [1, 0] := by decide
+  have h3_frc_sOld : twoObjHeap3_frc.sOld = [] := by decide
+  -- Evaluate checked MajorGC -> `twoObjHeap4_chk` (`sOld = [1]`, `sNew = []`).
+  have hM_chk : ∀ v, markGrayM twoSlotTG twoObjHeap3_chk
+      (roundSeeds twoSlotTG twoObjHeap3_chk true (fun _ => False)) v ↔ (v = 0 ∨ v = 1) := by
+    intro v
+    constructor
+    · rintro ⟨s, hs, _, hreach⟩
+      have hs1 : s = 1 := by
+        rcases hs with (hsn | hso) | ⟨hF, _⟩
+        · rw [h3_chk_sNew] at hsn; simp only [List.mem_cons, List.not_mem_nil, or_false] at hsn; exact hsn
+        · rw [h3_chk_sOld] at hso; cases hso
+        · cases hF
+      have hwalk : ∀ a b, Reach (twoObjHeap3_chk.G_cyc twoSlotTG) a b → (a = 0 ∨ a = 1) → (b = 0 ∨ b = 1) := by
+        intro a b hr
+        induction hr with
+        | refl => exact id
+        | step hadj _ ih =>
+          intro _; obtain ⟨e, he, _, hd⟩ := hadj; rw [h3_chk_Gcyc] at he
+          simp only [List.mem_cons, List.not_mem_nil, or_false] at he
+          rcases he with rfl | rfl <;> apply ih <;> simp [hd.symm]
+      exact hwalk s v hreach (Or.inr hs1)
+    · rintro (rfl | rfl)
+      · exact ⟨1, Or.inl (Or.inl (by rw [h3_chk_sNew]; decide)), by decide,
+          Reach.single ⟨⟨1, 0, 0⟩, by rw [h3_chk_Gcyc]; decide, rfl, rfl⟩⟩
+      · exact ⟨1, Or.inl (Or.inl (by rw [h3_chk_sNew]; decide)), by decide, Reach.refl 1⟩
+  letI dM_chk : DecidablePred (markGrayM twoSlotTG twoObjHeap3_chk
+      (roundSeeds twoSlotTG twoObjHeap3_chk true (fun _ => False))) := decPred _
+  have hD_chk : ∀ v, rescueD twoSlotTG twoObjHeap3_chk
+      (markGrayM twoSlotTG twoObjHeap3_chk (roundSeeds twoSlotTG twoObjHeap3_chk true (fun _ => False))) v ↔
+      (v = 0 ∨ v = 1) := by
+    intro v
+    constructor
+    · intro hD; exact (hM_chk v).mp (rescueD_subset_M hD)
+    · rintro (rfl | rfl)
+      · have htr : trialRc twoSlotTG twoObjHeap3_chk
+            (markGrayM twoSlotTG twoObjHeap3_chk (roundSeeds twoSlotTG twoObjHeap3_chk true (fun _ => False))) 0 > 0 := by
+          rw [lemma_2_5_trialRc_exact hwf3_chk ((hM_chk 0).mpr (Or.inl rfl))]
+          have : twoObjHeap3_chk.roots 0 = 1 := by decide
+          omega
+        exact rescueD0_subset_rescueD ⟨(hM_chk 0).mpr (Or.inl rfl), htr⟩
+      · have htr : trialRc twoSlotTG twoObjHeap3_chk
+            (markGrayM twoSlotTG twoObjHeap3_chk (roundSeeds twoSlotTG twoObjHeap3_chk true (fun _ => False))) 1 > 0 := by
+          rw [lemma_2_5_trialRc_exact hwf3_chk ((hM_chk 1).mpr (Or.inr rfl))]
+          have : twoObjHeap3_chk.roots 1 = 1 := by decide
+          omega
+        exact rescueD0_subset_rescueD ⟨(hM_chk 1).mpr (Or.inr rfl), htr⟩
+  have hG_chk_emp : ∀ v ∈ twoObjHeap3_chk.liveIds, ¬ whiteGamma twoSlotTG twoObjHeap3_chk
+      (markGrayM twoSlotTG twoObjHeap3_chk (roundSeeds twoSlotTG twoObjHeap3_chk true (fun _ => False))) v :=
+    fun v _ ⟨hM, hnotD⟩ => hnotD ((hD_chk v).mpr ((hM_chk v).mp hM))
+  have hS_chk_iff : ∀ v,
+      ((roundSOld1 twoObjHeap3_chk true v ∧ ¬ rescueD twoSlotTG twoObjHeap3_chk
+          (markGrayM twoSlotTG twoObjHeap3_chk (roundSeeds twoSlotTG twoObjHeap3_chk true (fun _ => False))) v) ∨
+        (baseSurvivorOp twoSlotTG).select twoObjHeap3_chk (roundW0 twoObjHeap3_chk true)
+          (rescueD twoSlotTG twoObjHeap3_chk (markGrayM twoSlotTG twoObjHeap3_chk
+            (roundSeeds twoSlotTG twoObjHeap3_chk true (fun _ => False))))
+          (roundSOld1 twoObjHeap3_chk true) v) ↔ v = 1 := by
+    intro v
+    simp only [roundSOld1, ite_true, false_and, false_or, baseSurvivorOp, baseSurvivorSelect, roundW0,
+      SafeState.witnesses, h3_chk_sNew, h3_chk_sOld, List.not_mem_nil, or_false, List.mem_cons]
+    constructor
+    · rintro ⟨rfl, _, _⟩; rfl
+    · rintro rfl
+      refine ⟨rfl, (hD_chk 1).mpr (Or.inr rfl), ?_⟩
+      letI : DecidablePred (rescueD twoSlotTG twoObjHeap3_chk
+          (markGrayM twoSlotTG twoObjHeap3_chk (roundSeeds twoSlotTG twoObjHeap3_chk true (fun _ => False)))) := decPred _
+      have he10 : ⟨1, 0, 0⟩ ∈ (inducedSubgraph (twoObjHeap3_chk.G_cyc twoSlotTG)
+          (rescueD twoSlotTG twoObjHeap3_chk (markGrayM twoSlotTG twoObjHeap3_chk
+            (roundSeeds twoSlotTG twoObjHeap3_chk true (fun _ => False))))).edges :=
+        mem_inducedSubgraph_edges.mpr ⟨by rw [h3_chk_Gcyc]; decide, (hD_chk 1).mpr (Or.inr rfl), (hD_chk 0).mpr (Or.inl rfl)⟩
+      have he01 : ⟨0, 0, 1⟩ ∈ (inducedSubgraph (twoObjHeap3_chk.G_cyc twoSlotTG)
+          (rescueD twoSlotTG twoObjHeap3_chk (markGrayM twoSlotTG twoObjHeap3_chk
+            (roundSeeds twoSlotTG twoObjHeap3_chk true (fun _ => False))))).edges :=
+        mem_inducedSubgraph_edges.mpr ⟨by rw [h3_chk_Gcyc]; decide, (hD_chk 0).mpr (Or.inl rfl), (hD_chk 1).mpr (Or.inr rfl)⟩
+      exact ReachPlus.step ⟨⟨1, 0, 0⟩, he10, rfl, rfl⟩ (ReachPlus.single ⟨⟨0, 0, 1⟩, he01, rfl, rfl⟩)
+  have hr4_chk : collectRound twoSlotTG (baseSurvivorOp twoSlotTG) twoObjHeap3_chk true (fun _ => False) =
+      (twoObjHeap4_chk, 0, []) :=
+    obs_collectRound_eval_zero (baseSurvivorOp twoSlotTG) true (fun _ => False) (fun v => v = 1)
+      ⟨1, by decide, Or.inl (Or.inl (by rw [h3_chk_sNew]; decide))⟩ hG_chk_emp hS_chk_iff
+  have hmaj_chk : (majorGC twoSlotTG (baseSurvivorOp twoSlotTG) twoObjHeap3_chk).1 = twoObjHeap4_chk := by
+    have hlen : twoObjHeap3_chk.liveIds.length + 1 = 3 := by decide
+    change (majorGCFuel twoSlotTG (baseSurvivorOp twoSlotTG) (twoObjHeap3_chk.liveIds.length + 1) twoObjHeap3_chk).1 = _
+    rw [hlen]; unfold majorGCFuel
+    simp only [show ¬ (twoObjHeap3_chk.sNew = [] ∧ twoObjHeap3_chk.sOld = []) by simp [h3_chk_sNew],
+      ite_false, hr4_chk, ite_true]
+  -- Evaluate forced MajorGC -> `twoObjHeap4_frc` (`sOld = [1, 0]`, `sNew = []`).
+  have hM_frc : ∀ v, markGrayM twoSlotTG twoObjHeap3_frc
+      (roundSeeds twoSlotTG twoObjHeap3_frc true (fun _ => False)) v ↔ (v = 0 ∨ v = 1) := by
+    intro v
+    constructor
+    · rintro ⟨s, hs, _, hreach⟩
+      have hs01 : s = 0 ∨ s = 1 := by
+        rcases hs with (hsn | hso) | ⟨hF, _⟩
+        · rw [h3_frc_sNew] at hsn; simp only [List.mem_cons, List.not_mem_nil, or_false] at hsn
+          exact hsn.elim Or.inr Or.inl
+        · rw [h3_frc_sOld] at hso; cases hso
+        · cases hF
+      have hwalk : ∀ a b, Reach (twoObjHeap3_frc.G_cyc twoSlotTG) a b → (a = 0 ∨ a = 1) → (b = 0 ∨ b = 1) := by
+        intro a b hr
+        induction hr with
+        | refl => exact id
+        | step hadj _ ih =>
+          intro _; obtain ⟨e, he, _, hd⟩ := hadj; rw [h3_frc_Gcyc] at he
+          simp only [List.mem_cons, List.not_mem_nil, or_false] at he
+          rcases he with rfl | rfl <;> apply ih <;> simp [hd.symm]
+      exact hwalk s v hreach hs01
+    · rintro (rfl | rfl)
+      · exact ⟨0, Or.inl (Or.inl (by rw [h3_frc_sNew]; decide)), by decide, Reach.refl 0⟩
+      · exact ⟨1, Or.inl (Or.inl (by rw [h3_frc_sNew]; decide)), by decide, Reach.refl 1⟩
+  letI dM_frc : DecidablePred (markGrayM twoSlotTG twoObjHeap3_frc
+      (roundSeeds twoSlotTG twoObjHeap3_frc true (fun _ => False))) := decPred _
+  have hD_frc : ∀ v, rescueD twoSlotTG twoObjHeap3_frc
+      (markGrayM twoSlotTG twoObjHeap3_frc (roundSeeds twoSlotTG twoObjHeap3_frc true (fun _ => False))) v ↔
+      (v = 0 ∨ v = 1) := by
+    intro v
+    constructor
+    · intro hD; exact (hM_frc v).mp (rescueD_subset_M hD)
+    · rintro (rfl | rfl)
+      · have htr : trialRc twoSlotTG twoObjHeap3_frc
+            (markGrayM twoSlotTG twoObjHeap3_frc (roundSeeds twoSlotTG twoObjHeap3_frc true (fun _ => False))) 0 > 0 := by
+          rw [lemma_2_5_trialRc_exact hwf3_frc ((hM_frc 0).mpr (Or.inl rfl))]
+          have : twoObjHeap3_frc.roots 0 = 1 := by decide
+          omega
+        exact rescueD0_subset_rescueD ⟨(hM_frc 0).mpr (Or.inl rfl), htr⟩
+      · have htr : trialRc twoSlotTG twoObjHeap3_frc
+            (markGrayM twoSlotTG twoObjHeap3_frc (roundSeeds twoSlotTG twoObjHeap3_frc true (fun _ => False))) 1 > 0 := by
+          rw [lemma_2_5_trialRc_exact hwf3_frc ((hM_frc 1).mpr (Or.inr rfl))]
+          have : twoObjHeap3_frc.roots 1 = 1 := by decide
+          omega
+        exact rescueD0_subset_rescueD ⟨(hM_frc 1).mpr (Or.inr rfl), htr⟩
+  have hG_frc_emp : ∀ v ∈ twoObjHeap3_frc.liveIds, ¬ whiteGamma twoSlotTG twoObjHeap3_frc
+      (markGrayM twoSlotTG twoObjHeap3_frc (roundSeeds twoSlotTG twoObjHeap3_frc true (fun _ => False))) v :=
+    fun v _ ⟨hM, hnotD⟩ => hnotD ((hD_frc v).mpr ((hM_frc v).mp hM))
+  have hS_frc_iff : ∀ v,
+      ((roundSOld1 twoObjHeap3_frc true v ∧ ¬ rescueD twoSlotTG twoObjHeap3_frc
+          (markGrayM twoSlotTG twoObjHeap3_frc (roundSeeds twoSlotTG twoObjHeap3_frc true (fun _ => False))) v) ∨
+        (baseSurvivorOp twoSlotTG).select twoObjHeap3_frc (roundW0 twoObjHeap3_frc true)
+          (rescueD twoSlotTG twoObjHeap3_frc (markGrayM twoSlotTG twoObjHeap3_frc
+            (roundSeeds twoSlotTG twoObjHeap3_frc true (fun _ => False))))
+          (roundSOld1 twoObjHeap3_frc true) v) ↔ (v = 0 ∨ v = 1) := by
+    intro v
+    simp only [roundSOld1, ite_true, false_and, false_or, baseSurvivorOp, baseSurvivorSelect, roundW0,
+      SafeState.witnesses, h3_frc_sNew, h3_frc_sOld, List.not_mem_nil, or_false, List.mem_cons]
+    letI : DecidablePred (rescueD twoSlotTG twoObjHeap3_frc
+        (markGrayM twoSlotTG twoObjHeap3_frc (roundSeeds twoSlotTG twoObjHeap3_frc true (fun _ => False)))) := decPred _
+    have he10 : ⟨1, 0, 0⟩ ∈ (inducedSubgraph (twoObjHeap3_frc.G_cyc twoSlotTG)
+        (rescueD twoSlotTG twoObjHeap3_frc (markGrayM twoSlotTG twoObjHeap3_frc
+          (roundSeeds twoSlotTG twoObjHeap3_frc true (fun _ => False))))).edges :=
+      mem_inducedSubgraph_edges.mpr ⟨by rw [h3_frc_Gcyc]; decide, (hD_frc 1).mpr (Or.inr rfl), (hD_frc 0).mpr (Or.inl rfl)⟩
+    have he01 : ⟨0, 0, 1⟩ ∈ (inducedSubgraph (twoObjHeap3_frc.G_cyc twoSlotTG)
+        (rescueD twoSlotTG twoObjHeap3_frc (markGrayM twoSlotTG twoObjHeap3_frc
+          (roundSeeds twoSlotTG twoObjHeap3_frc true (fun _ => False))))).edges :=
+      mem_inducedSubgraph_edges.mpr ⟨by rw [h3_frc_Gcyc]; decide, (hD_frc 0).mpr (Or.inl rfl), (hD_frc 1).mpr (Or.inr rfl)⟩
+    constructor
+    · rintro ⟨h10, _, _⟩; exact h10.elim Or.inr Or.inl
+    · rintro (rfl | rfl)
+      · exact ⟨Or.inr rfl, (hD_frc 0).mpr (Or.inl rfl),
+          ReachPlus.step ⟨⟨0, 0, 1⟩, he01, rfl, rfl⟩ (ReachPlus.single ⟨⟨1, 0, 0⟩, he10, rfl, rfl⟩)⟩
+      · exact ⟨Or.inl rfl, (hD_frc 1).mpr (Or.inr rfl),
+          ReachPlus.step ⟨⟨1, 0, 0⟩, he10, rfl, rfl⟩ (ReachPlus.single ⟨⟨0, 0, 1⟩, he01, rfl, rfl⟩)⟩
+  have hr4_frc : collectRound twoSlotTG (baseSurvivorOp twoSlotTG) twoObjHeap3_frc true (fun _ => False) =
+      (twoObjHeap4_frc, 0, []) :=
+    obs_collectRound_eval_zero (baseSurvivorOp twoSlotTG) true (fun _ => False) (fun v => v = 0 ∨ v = 1)
+      ⟨1, by decide, Or.inl (Or.inl (by rw [h3_frc_sNew]; decide))⟩ hG_frc_emp hS_frc_iff
+  have hmaj_frc : (majorGC twoSlotTG (baseSurvivorOp twoSlotTG) twoObjHeap3_frc).1 = twoObjHeap4_frc := by
+    have hlen : twoObjHeap3_frc.liveIds.length + 1 = 3 := by decide
+    change (majorGCFuel twoSlotTG (baseSurvivorOp twoSlotTG) (twoObjHeap3_frc.liveIds.length + 1) twoObjHeap3_frc).1 = _
+    rw [hlen]; unfold majorGCFuel
+    simp only [show ¬ (twoObjHeap3_frc.sNew = [] ∧ twoObjHeap3_frc.sOld = []) by simp [h3_frc_sNew],
+      ite_false, hr4_frc, ite_true]
+  exact ⟨hwf3_chk, hwf3_frc, hmaj_chk, hmaj_frc⟩
+
+private theorem twoObjHeap8_wf_and_minorGC :
+    WF twoSlotTG twoObjHeap8_chk ∧
+    WF twoSlotTG twoObjHeap8_frc ∧
+    (minorGC twoSlotTG (baseSurvivorOp twoSlotTG) twoObjHeap8_chk).1 = twoObjHeap9_chk ∧
+    (minorGC twoSlotTG (baseSurvivorOp twoSlotTG) twoObjHeap8_frc).1 = twoObjHeap8_frc := by
+  obtain ⟨hwf3_chk, hwf3_frc, hmaj_chk, hmaj_frc⟩ := twoObjHeap3_wf_and_majorGC
+  have hwf4_chk : WF twoSlotTG twoObjHeap4_chk := by
+    rw [← hmaj_chk]; exact (theorem_2_majorGC_sound (baseSurvivorOp twoSlotTG) hwf3_chk).wf'
+  have hwf4_frc : WF twoSlotTG twoObjHeap4_frc := by
+    rw [← hmaj_frc]; exact (theorem_2_majorGC_sound (baseSurvivorOp twoSlotTG) hwf3_frc).wf'
+  -- Step ②b `WF` via `execWeakDowngrade`
+  have hwf5_chk : WF twoSlotTG twoObjHeap5_chk := by
+    have hsw := theorem_1_arc_preservation hwf4_chk.toStructural
+      (MutatorStep.weakDowngrade (o := 0) (cbFresh := 0) twoObjHeap4_chk_isArc0 twoObjHeap4_chk_freshW0)
+    have h5eq : twoObjHeap5_chk = execWeakDowngrade twoObjHeap4_chk 0 0 twoObjHeap4_chk_freshW0 := by
+      unfold twoObjHeap5_chk execWeakDowngradeCore; split <;> rfl
+    rw [h5eq]
+    apply hsw.toWF
+    intro v hcyc
+    have hsub : ∀ e ∈ (inducedSubgraph ((execWeakDowngrade twoObjHeap4_chk 0 0 twoObjHeap4_chk_freshW0).G_heap twoSlotTG)
+          (fun x => ¬ (execWeakDowngrade twoObjHeap4_chk 0 0 twoObjHeap4_chk_freshW0).witnesses x)).edges,
+        e ∈ (inducedSubgraph (twoObjHeap4_chk.G_heap twoSlotTG) (fun x => ¬ twoObjHeap4_chk.witnesses x)).edges := by
+      intro e he
+      have hE : ((execWeakDowngrade twoObjHeap4_chk 0 0 twoObjHeap4_chk_freshW0).G_heap twoSlotTG).edges =
+          (twoObjHeap4_chk.G_heap twoSlotTG).edges := by decide
+      have hW : ∀ x, (execWeakDowngrade twoObjHeap4_chk 0 0 twoObjHeap4_chk_freshW0).witnesses x ↔
+          twoObjHeap4_chk.witnesses x := by
+        intro x; unfold SafeState.witnesses
+        have hsn1 : (execWeakDowngrade twoObjHeap4_chk 0 0 twoObjHeap4_chk_freshW0).sNew = [] := by decide
+        have hsn2 : twoObjHeap4_chk.sNew = [] := by decide
+        have hso1 : (execWeakDowngrade twoObjHeap4_chk 0 0 twoObjHeap4_chk_freshW0).sOld = [1] := by decide
+        have hso2 : twoObjHeap4_chk.sOld = [1] := by decide
+        rw [hsn1, hsn2, hso1, hso2]
+      obtain ⟨he0, hns, hnd⟩ := mem_inducedSubgraph_edges.mp he
+      rw [hE] at he0
+      exact mem_inducedSubgraph_edges.mpr ⟨he0, fun h => hns ((hW _).mpr h), fun h => hnd ((hW _).mpr h)⟩
+    exact hwf4_chk.i5_dfvs v (hcyc.mono hsub)
+  have hwf5_frc : WF twoSlotTG twoObjHeap5_frc := by
+    have hsw := theorem_1_arc_preservation hwf4_frc.toStructural
+      (MutatorStep.weakDowngrade (o := 0) (cbFresh := 0) twoObjHeap4_frc_isArc0 twoObjHeap4_frc_freshW0)
+    have h5eq : twoObjHeap5_frc = execWeakDowngrade twoObjHeap4_frc 0 0 twoObjHeap4_frc_freshW0 := by
+      unfold twoObjHeap5_frc execWeakDowngradeCore; split <;> rfl
+    rw [h5eq]
+    apply hsw.toWF
+    intro v hcyc
+    have hE0 : (inducedSubgraph ((execWeakDowngrade twoObjHeap4_frc 0 0 twoObjHeap4_frc_freshW0).G_heap twoSlotTG)
+        (fun x => ¬ (execWeakDowngrade twoObjHeap4_frc 0 0 twoObjHeap4_frc_freshW0).witnesses x)).edges = [] := by
+      apply List.filter_eq_nil_iff.mpr
+      intro e he
+      have hall : ((execWeakDowngrade twoObjHeap4_frc 0 0 twoObjHeap4_frc_freshW0).G_heap twoSlotTG).edges =
+          [⟨1, 0, 0⟩, ⟨0, 0, 1⟩] := by decide
+      rw [hall] at he
+      have hso : (execWeakDowngrade twoObjHeap4_frc 0 0 twoObjHeap4_frc_freshW0).sOld = [1, 0] := by decide
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at he
+      rcases he with rfl | rfl <;>
+        simp [SafeState.witnesses, hso]
+    cases hcyc with
+    | single hadj => obtain ⟨e, he, _, _⟩ := hadj; rw [hE0] at he; cases he
+    | step hadj _ => obtain ⟨e, he, _, _⟩ := hadj; rw [hE0] at he; cases he
+  -- Step ③a: parallel write `a.g = b` (slot 1, `.barrier` on both) preserves `WF`.
+  have ⟨r5_chk_0, hr5_chk_0⟩ : ∃ r, twoObjHeap5_chk.heap 0 = some r := by
+    have hs := (twoObjHeap5_chk.heap_dom 0).mpr (by decide)
+    cases h : twoObjHeap5_chk.heap 0 with | none => simp [h] at hs | some r => exact ⟨r, rfl⟩
+  have hr5_chk_0_ty : r5_chk_0.ty = 1 := by
+    have h : (twoObjHeap5_chk.heap 0).map ObjRecord.ty = some 1 := by decide
+    rw [hr5_chk_0] at h; exact Option.some.inj h
+  have hwf6_chk : WF twoSlotTG twoObjHeap6_chk :=
+    (storeCopy_barrier_preserves_wf hwf5_chk (u := 0) (s := 1) (y := Val.ptr 1)
+      hr5_chk_0 (by rw [hr5_chk_0_ty]; decide) (fun v hv => by cases hv; decide)
+      (twoSlotTG_storeTypeCompat (by decide) (fun v hv => by cases hv; decide))
+      (receiverExternalRootAnchor_of_direct_root (by decide) (by decide))
+      (fun _ _ => by decide)).1
+  have ⟨r5_frc_0, hr5_frc_0⟩ : ∃ r, twoObjHeap5_frc.heap 0 = some r := by
+    have hs := (twoObjHeap5_frc.heap_dom 0).mpr (by decide)
+    cases h : twoObjHeap5_frc.heap 0 with | none => simp [h] at hs | some r => exact ⟨r, rfl⟩
+  have hr5_frc_0_ty : r5_frc_0.ty = 1 := by
+    have h : (twoObjHeap5_frc.heap 0).map ObjRecord.ty = some 1 := by decide
+    rw [hr5_frc_0] at h; exact Option.some.inj h
+  have hwf6_frc : WF twoSlotTG twoObjHeap6_frc :=
+    (storeCopy_barrier_preserves_wf hwf5_frc (u := 0) (s := 1) (y := Val.ptr 1)
+      hr5_frc_0 (by rw [hr5_frc_0_ty]; decide) (fun v hv => by cases hv; decide)
+      (twoSlotTG_storeTypeCompat (by decide) (fun v hv => by cases hv; decide))
+      (receiverExternalRootAnchor_of_direct_root (by decide) (by decide))
+      (fun _ _ => by decide)).1
+  -- Step ③b: `dropRoot 0`, `dropRoot 1` preserve `WF` (since `witnesses` covers both `0` and `1` on both sides!).
+  have hdrop_wf : ∀ (σ : SafeState) (o : ObjId), WF twoSlotTG σ → σ.roots o ≥ 1 →
+      (∀ e ∈ (execDropRoot twoSlotTG σ o).G_heap twoSlotTG |>.edges,
+        (execDropRoot twoSlotTG σ o).witnesses e.src) →
+      WF twoSlotTG (execDropRoot twoSlotTG σ o) := by
+    intro σ o hwf hroot hcov
+    have hsw := theorem_1_arc_preservation hwf.toStructural (MutatorStep.dropRoot hroot)
+    apply hsw.toWF
+    intro v hcyc
+    cases hcyc with
+    | single hadj =>
+      obtain ⟨e, he, _, _⟩ := hadj
+      obtain ⟨he0, hns, _⟩ := mem_inducedSubgraph_edges.mp he
+      exact hns (hcov e he0)
+    | step hadj _ =>
+      obtain ⟨e, he, _, _⟩ := hadj
+      obtain ⟨he0, hns, _⟩ := mem_inducedSubgraph_edges.mp he
+      exact hns (hcov e he0)
+  have hwf7_chk : WF twoSlotTG twoObjHeap7_chk :=
+    hdrop_wf twoObjHeap6_chk 0 hwf6_chk (by decide) (by
+      have hE : (twoObjHeap7_chk.G_heap twoSlotTG).edges = [⟨1, 0, 0⟩, ⟨0, 0, 1⟩, ⟨0, 1, 1⟩] := by decide
+      have hsn : twoObjHeap7_chk.sNew = [0] := by decide
+      have hso : twoObjHeap7_chk.sOld = [1] := by decide
+      intro e he
+      change e ∈ (twoObjHeap7_chk.G_heap twoSlotTG).edges at he
+      change twoObjHeap7_chk.witnesses e.src
+      rw [hE] at he; simp only [List.mem_cons, List.not_mem_nil, or_false] at he
+      rcases he with rfl | rfl | rfl <;> simp [SafeState.witnesses, hsn, hso])
+  have hwf8_chk : WF twoSlotTG twoObjHeap8_chk :=
+    hdrop_wf twoObjHeap7_chk 1 hwf7_chk (by decide) (by
+      have hE : (twoObjHeap8_chk.G_heap twoSlotTG).edges = [⟨1, 0, 0⟩, ⟨0, 0, 1⟩, ⟨0, 1, 1⟩] := by decide
+      have hsn : twoObjHeap8_chk.sNew = [0] := by decide
+      have hso : twoObjHeap8_chk.sOld = [1] := by decide
+      intro e he
+      change e ∈ (twoObjHeap8_chk.G_heap twoSlotTG).edges at he
+      change twoObjHeap8_chk.witnesses e.src
+      rw [hE] at he; simp only [List.mem_cons, List.not_mem_nil, or_false] at he
+      rcases he with rfl | rfl | rfl <;> simp [SafeState.witnesses, hsn, hso])
+  have hwf7_frc : WF twoSlotTG twoObjHeap7_frc :=
+    hdrop_wf twoObjHeap6_frc 0 hwf6_frc (by decide) (by
+      have hE : (twoObjHeap7_frc.G_heap twoSlotTG).edges = [⟨1, 0, 0⟩, ⟨0, 0, 1⟩, ⟨0, 1, 1⟩] := by decide
+      have hsn : twoObjHeap7_frc.sNew = [] := by decide
+      have hso : twoObjHeap7_frc.sOld = [1, 0] := by decide
+      intro e he
+      change e ∈ (twoObjHeap7_frc.G_heap twoSlotTG).edges at he
+      change twoObjHeap7_frc.witnesses e.src
+      rw [hE] at he; simp only [List.mem_cons, List.not_mem_nil, or_false] at he
+      rcases he with rfl | rfl | rfl <;> simp [SafeState.witnesses, hsn, hso])
+  have hwf8_frc : WF twoSlotTG twoObjHeap8_frc :=
+    hdrop_wf twoObjHeap7_frc 1 hwf7_frc (by decide) (by
+      have hE : (twoObjHeap8_frc.G_heap twoSlotTG).edges = [⟨1, 0, 0⟩, ⟨0, 0, 1⟩, ⟨0, 1, 1⟩] := by decide
+      have hsn : twoObjHeap8_frc.sNew = [] := by decide
+      have hso : twoObjHeap8_frc.sOld = [1, 0] := by decide
+      intro e he
+      change e ∈ (twoObjHeap8_frc.G_heap twoSlotTG).edges at he
+      change twoObjHeap8_frc.witnesses e.src
+      rw [hE] at he; simp only [List.mem_cons, List.not_mem_nil, or_false] at he
+      rcases he with rfl | rfl | rfl <;> simp [SafeState.witnesses, hsn, hso])
+  -- Step ④: Evaluate checked `minorGC` -> `twoObjHeap9_chk` (reclaims BOTH `0` and `1`!).
+  have h8_chk_sNew : twoObjHeap8_chk.sNew = [0] := by decide
+  have h8_chk_Gheap : (twoObjHeap8_chk.G_heap twoSlotTG).edges = [⟨1, 0, 0⟩, ⟨0, 0, 1⟩, ⟨0, 1, 1⟩] := by decide
+  have h8_chk_Gcyc : (twoObjHeap8_chk.G_cyc twoSlotTG).edges = [⟨1, 0, 0⟩, ⟨0, 0, 1⟩, ⟨0, 1, 1⟩] := by decide
+  have hM8_chk : ∀ v, markGrayM twoSlotTG twoObjHeap8_chk
+      (roundSeeds twoSlotTG twoObjHeap8_chk false (fun _ => False)) v ↔ (v = 0 ∨ v = 1) := by
+    intro v
+    constructor
+    · rintro ⟨s, hs, _, hreach⟩
+      have hs0 : s = 0 := by
+        rcases hs with hsn | ⟨hF, _⟩
+        · simp only [roundW0, Bool.false_eq_true, ite_false, h8_chk_sNew, List.mem_cons, List.not_mem_nil,
+            or_false] at hsn; exact hsn
+        · cases hF
+      have hwalk : ∀ a b, Reach (twoObjHeap8_chk.G_cyc twoSlotTG) a b → (a = 0 ∨ a = 1) → (b = 0 ∨ b = 1) := by
+        intro a b hr
+        induction hr with
+        | refl => exact id
+        | step hadj _ ih =>
+          intro _; obtain ⟨e, he, _, hd⟩ := hadj; rw [h8_chk_Gcyc] at he
+          simp only [List.mem_cons, List.not_mem_nil, or_false] at he
+          rcases he with rfl | rfl | rfl <;> apply ih <;> simp [hd.symm]
+      exact hwalk s v hreach (Or.inl hs0)
+    · rintro (rfl | rfl)
+      · exact ⟨0, Or.inl (by simp [roundW0, h8_chk_sNew]), by decide, Reach.refl 0⟩
+      · exact ⟨0, Or.inl (by simp [roundW0, h8_chk_sNew]), by decide,
+          Reach.single ⟨⟨0, 0, 1⟩, by rw [h8_chk_Gcyc]; decide, rfl, rfl⟩⟩
+  letI dM8_chk : DecidablePred (markGrayM twoSlotTG twoObjHeap8_chk
+      (roundSeeds twoSlotTG twoObjHeap8_chk false (fun _ => False))) := decPred _
+  have hD8_chk_emp : ∀ v, ¬ rescueD twoSlotTG twoObjHeap8_chk
+      (markGrayM twoSlotTG twoObjHeap8_chk (roundSeeds twoSlotTG twoObjHeap8_chk false (fun _ => False))) v := by
+    intro v ⟨d, ⟨hdM, hd_tr⟩, _⟩
+    rw [lemma_2_5_trialRc_exact hwf8_chk hdM] at hd_tr
+    have hno_ext : inDegIn (twoObjHeap8_chk.G_heap twoSlotTG)
+        (fun u => ¬ markGrayM twoSlotTG twoObjHeap8_chk
+          (roundSeeds twoSlotTG twoObjHeap8_chk false (fun _ => False)) u) d = 0 := by
+      unfold inDegIn
+      have hnil : (twoObjHeap8_chk.G_heap twoSlotTG).edges.filter (fun e => decide
+          (¬ markGrayM twoSlotTG twoObjHeap8_chk
+            (roundSeeds twoSlotTG twoObjHeap8_chk false (fun _ => False)) e.src ∧ e.dst = d)) = [] := by
+        apply List.filter_eq_nil_iff.mpr
+        intro e he; rw [h8_chk_Gheap] at he
+        simp only [List.mem_cons, List.not_mem_nil, or_false] at he
+        simp only [decide_eq_true_eq, not_and]
+        intro hnotM _
+        rcases he with rfl | rfl | rfl
+        · exact hnotM ((hM8_chk 1).mpr (Or.inr rfl))
+        · exact hnotM ((hM8_chk 0).mpr (Or.inl rfl))
+        · exact hnotM ((hM8_chk 0).mpr (Or.inl rfl))
+      rw [hnil]; rfl
+    have hrt0 : twoObjHeap8_chk.roots d = 0 := by
+      rcases (hM8_chk d).mp hdM with rfl | rfl <;> decide
+    omega
+  have hG8_chk_iff : ∀ v, whiteGamma twoSlotTG twoObjHeap8_chk
+      (markGrayM twoSlotTG twoObjHeap8_chk (roundSeeds twoSlotTG twoObjHeap8_chk false (fun _ => False))) v ↔
+      (v = 0 ∨ v = 1) := by
+    intro v; constructor
+    · intro ⟨hM, _⟩; exact (hM8_chk v).mp hM
+    · intro hv; exact ⟨(hM8_chk v).mpr hv, hD8_chk_emp v⟩
+  have hS3_8_chk_iff : ∀ v,
+      (((roundSOld1 twoObjHeap8_chk false v ∧ ¬ rescueD twoSlotTG twoObjHeap8_chk
+            (markGrayM twoSlotTG twoObjHeap8_chk (roundSeeds twoSlotTG twoObjHeap8_chk false (fun _ => False))) v) ∨
+          (baseSurvivorOp twoSlotTG).select twoObjHeap8_chk (roundW0 twoObjHeap8_chk false)
+            (rescueD twoSlotTG twoObjHeap8_chk (markGrayM twoSlotTG twoObjHeap8_chk
+              (roundSeeds twoSlotTG twoObjHeap8_chk false (fun _ => False))))
+            (roundSOld1 twoObjHeap8_chk false) v) ∧
+        ¬ whiteGamma twoSlotTG twoObjHeap8_chk
+            (markGrayM twoSlotTG twoObjHeap8_chk (roundSeeds twoSlotTG twoObjHeap8_chk false (fun _ => False))) v) ↔
+      False := by
+    intro v; constructor
+    · rintro ⟨h1 | h2, hnotG⟩
+      · have hv1 : v = 1 := by
+          have hso : twoObjHeap8_chk.sOld = [1] := by decide
+          have := h1.1
+          simp only [roundSOld1, Bool.false_eq_true, ite_false, hso, List.mem_cons, List.not_mem_nil,
+            or_false] at this
+          exact this
+        exact hnotG ((hG8_chk_iff v).mpr (Or.inr hv1))
+      · exact hD8_chk_emp v ((baseSurvivorOp twoSlotTG).subset_D _ _ _ _ hwf8_chk
+          (fun x hx => markGrayM_subset_cyc (rescueD_subset_M hx)) v h2)
+    · intro h; cases h
+  have hQext_8 : ∀ e ∈ (twoObjHeap8_chk.G_heap twoSlotTG).edges, (e.src = 0 ∨ e.src = 1) → (e.dst = 0 ∨ e.dst = 1) := by
+    intro e he _
+    rw [h8_chk_Gheap] at he
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at he
+    rcases he with rfl | rfl | rfl <;> simp
+  have hmin_chk : (minorGC twoSlotTG (baseSurvivorOp twoSlotTG) twoObjHeap8_chk).1 = twoObjHeap9_chk := by
+    unfold minorGC
+    have h := obs_collectRound_eval_pos_no_ext (baseSurvivorOp twoSlotTG) false (fun _ => False)
+      (fun v => v = 0 ∨ v = 1) (fun _ => False)
+      ⟨0, by decide, Or.inl (by simp [roundW0, h8_chk_sNew])⟩
+      hG8_chk_iff ⟨0, by decide, Or.inl rfl⟩ hS3_8_chk_iff hQext_8
+    exact congrArg Prod.fst h
+  -- Step ④: Evaluate forced `minorGC` -> empty seeds (`sNew = []`), heap completely unchanged!
+  have h8_frc_sNew : twoObjHeap8_frc.sNew = [] := by decide
+  have hmin_frc : (minorGC twoSlotTG (baseSurvivorOp twoSlotTG) twoObjHeap8_frc).1 = twoObjHeap8_frc := by
+    unfold minorGC
+    have hemp : ∀ v ∈ twoObjHeap8_frc.liveIds, ¬ roundSeeds twoSlotTG twoObjHeap8_frc false (fun _ => False) v := by
+      intro v _ hs
+      rcases hs with hsn | ⟨hF, _⟩
+      · simp [roundW0, h8_frc_sNew] at hsn
+      · cases hF
+    rw [obs_collectRound_eval_empty (baseSurvivorOp twoSlotTG) false (fun _ => False) hemp]
+    rfl
+  exact ⟨hwf8_chk, hwf8_frc, hmin_chk, hmin_frc⟩
+
+/-- **Theorem — Two-Object Synchronized `MinorGC` Weak-Upgrade Regression**:
+    For `twoObjWeakMinorFn` (accepted by `checkFunction twoSlotTG twoSlotFS = true` with a single
+    valid checked `FreshDisjoint` barrier elision on ① `a.f = b`), running **Base SSCC**
+    (`baseSurvivorOp twoSlotTG`) under `elideMode = true` (checked) vs. `elideMode = false` (forced)
+    with the **EXACT SAME explicit GC schedule** (`MajorGC` at `idx = 4`, `MinorGC` at `idx = 8`):
+    1. Step ① (`a.f = b` elided vs. barrier; `b.f = a` barrier): `sNew = [1]` vs. `[1, 0]`;
+    2. Step ② (synchronized `MajorGC` while rooted, then `w = weak(a)`): `sOld = [1]` vs. `[1, 0]`,
+       `sNew = []` on both, `weakCB 0 = some ⟨some 0, 1⟩`;
+    3. Step ③ (unelided parallel write `a.g = b`, drop roots `a, b`): `sNew = [0]` vs. `[]`,
+       `sOld = [1]` vs. `[1, 0]`, parallel edges `rc(1) = 2`, `rc(0) = 1`, `roots = 0`, while
+       `ExecWitnessEquiv` STILL holds immediately before Step ④;
+    4. Step ④ (synchronized `MinorGC` seeding from `S_new` only):
+       - Checked scans `{a, b}`, computes `trial_rc(a) = 0, trial_rc(b) = 0`, reclaims BOTH
+         (`liveIds = []`), and invalidates `weakCB 0 = some ⟨none, 1⟩`;
+       - Forced has empty seeds (`S_new = ∅`), leaving `{a, b}` allocated (`0 ∈ liveIds ∧ 1 ∈ liveIds`)
+         and `weakCB 0 = some ⟨some 0, 1⟩`;
+    5. Step ⑤ (`weak_upgrade(w) != null` / `Ret`):
+       - Checked returns `some .null` (`(returned != some .null) = false`, `Reach = ∅`);
+       - Forced resurrects `a = 0` and returns `some (.ptr 0)` (`(returned != some .null) = true`,
+         `Reach_heap 0 ∧ Reach_heap 1`);
+       - Irreconcilable observational divergence (`returned` unequal, `¬ ExecWitnessEquiv`,
+         `¬ ExecReachObsEquiv`, and `∀ ρ : ObjRenaming, ¬ ExecReachObsIso`), proving Theorem 2A
+         cannot be extended from synchronized `MajorGC` to synchronized `MinorGC` under `weak`! -/
+theorem theorem_2A_twoObj_sync_minorGC_weak_divergence (oracle : CallOracle) :
+    checkFunction twoSlotTG twoSlotFS twoObjWeakMinorFn = true ∧
+    ∃ (tr_chk tr_frc : List ExecState)
+      (st_preMin_chk st_preMin_frc st_postMin_chk st_postMin_frc st_chk_final st_frc_final : ExecState),
+      CoreTrace twoSlotTG oracle true twoObjWeakMinorFn tr_chk ∧
+      CoreTrace twoSlotTG oracle false twoObjWeakMinorFn tr_frc ∧
+      tr_chk.length = tr_frc.length ∧
+      tr_chk.getLast? = some st_chk_final ∧
+      tr_frc.getLast? = some st_frc_final ∧
+      -- Exact Step ③ pre-MinorGC witness sets & equivalence
+      st_preMin_chk.heap.sNew = [0] ∧
+      st_preMin_chk.heap.sOld = [1] ∧
+      st_preMin_frc.heap.sNew = [] ∧
+      st_preMin_frc.heap.sOld = [1, 0] ∧
+      (st_preMin_chk.heap.heap 0).map ObjRecord.rc = some 1 ∧
+      (st_preMin_chk.heap.heap 1).map ObjRecord.rc = some 2 ∧
+      ExecWitnessEquiv twoSlotTG st_preMin_chk st_preMin_frc ∧
+      -- Exact Step ④ post-MinorGC separation
+      st_postMin_chk.heap.liveIds = [] ∧
+      st_postMin_chk.heap.weakCB 0 = some ⟨none, 1⟩ ∧
+      0 ∈ st_postMin_frc.heap.liveIds ∧
+      1 ∈ st_postMin_frc.heap.liveIds ∧
+      st_postMin_frc.heap.weakCB 0 = some ⟨some 0, 1⟩ ∧
+      -- Exact Step ⑤ `weak_upgrade(w) != null`: `false` (checked) vs `true` (forced)!
+      st_chk_final.returned = some .null ∧
+      (st_chk_final.returned != some .null) = false ∧
+      (∀ o, ¬ SafeState.Reach_heap twoSlotTG st_chk_final.heap o) ∧
+      st_frc_final.returned = some (.ptr 0) ∧
+      (st_frc_final.returned != some .null) = true ∧
+      SafeState.Reach_heap twoSlotTG st_frc_final.heap 0 ∧
+      SafeState.Reach_heap twoSlotTG st_frc_final.heap 1 ∧
+      -- Irreconcilable observational divergence
+      st_chk_final.returned ≠ st_frc_final.returned ∧
+      ¬ ExecWitnessEquiv twoSlotTG st_chk_final st_frc_final ∧
+      ¬ ExecReachObsEquiv twoSlotTG st_chk_final st_frc_final ∧
+      (∀ ρ : ObjRenaming, ¬ ExecReachObsIso twoSlotTG ρ st_chk_final st_frc_final) := by
+  refine ⟨twoObjWeakMinorFn_checked, ?_⟩
+  obtain ⟨hwf3_chk, hwf3_frc, hmaj_chk, hmaj_frc⟩ := twoObjHeap3_wf_and_majorGC
+  obtain ⟨hwf8_chk, hwf8_frc, hmin_chk, hmin_frc⟩ := twoObjHeap8_wf_and_minorGC
+  -- Construct exact execution states along both traces (`em = true` vs `em = false`).
+  let st0 := twoObjInitExec
+  let st1 : ExecState :=
+    { st0 with
+      idx := 1, regs := setReg st0.regs 0 (.ptr 0), ownedMult := setMult st0.ownedMult 0 1,
+      heap := twoObjHeap0, nextObj := 1 }
+  let st2 : ExecState :=
+    { st1 with
+      idx := 2, regs := setReg st1.regs 1 (.ptr 1), ownedMult := setMult st1.ownedMult 1 1,
+      heap := twoObjHeap1, nextObj := 2 }
+  let st3_chk : ExecState :=
+    { st2 with
+      idx := 3, ownedMult := stepFieldStoreMult twoObjWeakMinorFn st2.ownedMult (.reg 1) .copy,
+      heap := twoObjHeap2_chk }
+  let st3_frc : ExecState :=
+    { st2 with
+      idx := 3, ownedMult := stepFieldStoreMult twoObjWeakMinorFn st2.ownedMult (.reg 1) .copy,
+      heap := twoObjHeap2_frc }
+  let st4_chk : ExecState :=
+    { st3_chk with
+      idx := 4, ownedMult := stepFieldStoreMult twoObjWeakMinorFn st3_chk.ownedMult (.reg 0) .copy,
+      heap := twoObjHeap3_chk }
+  let st4_frc : ExecState :=
+    { st3_frc with
+      idx := 4, ownedMult := stepFieldStoreMult twoObjWeakMinorFn st3_frc.ownedMult (.reg 0) .copy,
+      heap := twoObjHeap3_frc }
+  -- Step ②: Synchronized Base MajorGC
+  let st4m_chk : ExecState := { st4_chk with heap := twoObjHeap4_chk }
+  let st4m_frc : ExecState := { st4_frc with heap := twoObjHeap4_frc }
+  -- Step ②b: `w = weak_downgrade(a)`
+  let wd_chk := execWeakDowngradeCore twoObjHeap4_chk 0 0 twoObjHeap4_chk_freshW0 (some 1) st4m_chk.weakTys 0
+  let wd_frc := execWeakDowngradeCore twoObjHeap4_frc 0 0 twoObjHeap4_frc_freshW0 (some 1) st4m_frc.weakTys 0
+  have hwd_chk_meta : wd_chk.2.1 = 0 ∧ wd_chk.2.2.2 = 1 := by decide
+  have hwd_frc_meta : wd_frc.2.1 = 0 ∧ wd_frc.2.2.2 = 1 := by decide
+  have hwd_wt_eq : wd_chk.2.2.1 = wd_frc.2.2.1 := by
+    funext c
+    have h1 : wd_chk.2.2.1 c = if (c == 0) then some 1 else none := by
+      unfold wd_chk execWeakDowngradeCore
+      have hw : twoObjHeap4_chk.weakIds = [] := by decide
+      simp [hw, st4m_chk, st4_chk, st3_chk, st2, st1, st0, twoObjInitExec]
+    have h2 : wd_frc.2.2.1 c = if (c == 0) then some 1 else none := by
+      unfold wd_frc execWeakDowngradeCore
+      have hw : twoObjHeap4_frc.weakIds = [] := by decide
+      simp [hw, st4m_frc, st4_frc, st3_frc, st2, st1, st0, twoObjInitExec]
+    rw [h1, h2]
+  let st5_chk : ExecState :=
+    { st4m_chk with
+      idx := 5, regs := setReg st4m_chk.regs 2 (.weak wd_chk.2.1),
+      ownedMult := setMult st4m_chk.ownedMult 2 0, weakTys := wd_chk.2.2.1,
+      heap := twoObjHeap5_chk, nextWeak := wd_chk.2.2.2 }
+  let st5_frc : ExecState :=
+    { st4m_frc with
+      idx := 5, regs := setReg st4m_frc.regs 2 (.weak wd_frc.2.1),
+      ownedMult := setMult st4m_frc.ownedMult 2 0, weakTys := wd_frc.2.2.1,
+      heap := twoObjHeap5_frc, nextWeak := wd_frc.2.2.2 }
+  -- Step ③: parallel write `a.g = b`, release `a`, release `b`
+  let st6_chk : ExecState :=
+    { st5_chk with
+      idx := 6, ownedMult := stepFieldStoreMult twoObjWeakMinorFn st5_chk.ownedMult (.reg 1) .copy,
+      heap := twoObjHeap6_chk }
+  let st6_frc : ExecState :=
+    { st5_frc with
+      idx := 6, ownedMult := stepFieldStoreMult twoObjWeakMinorFn st5_frc.ownedMult (.reg 1) .copy,
+      heap := twoObjHeap6_frc }
+  let st7_chk : ExecState :=
+    { st6_chk with
+      idx := 7, ownedMult := stepReleaseMult twoObjWeakMinorFn st6_chk.ownedMult (.reg 0),
+      heap := twoObjHeap7_chk }
+  let st7_frc : ExecState :=
+    { st6_frc with
+      idx := 7, ownedMult := stepReleaseMult twoObjWeakMinorFn st6_frc.ownedMult (.reg 0),
+      heap := twoObjHeap7_frc }
+  let st8_chk : ExecState :=
+    { st7_chk with
+      idx := 8, ownedMult := stepReleaseMult twoObjWeakMinorFn st7_chk.ownedMult (.reg 1),
+      heap := twoObjHeap8_chk }
+  let st8_frc : ExecState :=
+    { st7_frc with
+      idx := 8, ownedMult := stepReleaseMult twoObjWeakMinorFn st7_frc.ownedMult (.reg 1),
+      heap := twoObjHeap8_frc }
+  -- Step ④: Synchronized Base MinorGC
+  let st8m_chk : ExecState := { st8_chk with heap := twoObjHeap9_chk }
+  let st8m_frc : ExecState := { st8_frc with heap := twoObjHeap8_frc }
+  -- Step ⑤: `weak_upgrade(w)` then `ret`
+  let st9_chk : ExecState :=
+    { st8m_chk with
+      idx := 9, regs := setReg st8m_chk.regs 3 (stepWeakUpgradeVal twoObjHeap9_chk 0),
+      ownedMult := setMult st8m_chk.ownedMult 3 1, heap := execWeakUpgrade twoObjHeap9_chk 0 }
+  let st9_frc : ExecState :=
+    { st8m_frc with
+      idx := 9, regs := setReg st8m_frc.regs 3 (stepWeakUpgradeVal twoObjHeap8_frc 0),
+      ownedMult := setMult st8m_frc.ownedMult 3 1, heap := execWeakUpgrade twoObjHeap8_frc 0 }
+  let st10_chk : ExecState := { st9_chk with returned := some .null }
+  let st10_frc : ExecState := { st9_frc with returned := some (.ptr 0) }
+  -- Verify every `CoreStep` on the checked trace (`elideMode = true`).
+  have hs0_chk : CoreStep twoSlotTG oracle true twoObjWeakMinorFn st0 st1 :=
+    CoreStep.alloc rfl rfl rfl rfl rfl (by decide)
+  have hs1_chk : CoreStep twoSlotTG oracle true twoObjWeakMinorFn st1 st2 :=
+    CoreStep.alloc rfl rfl rfl rfl rfl (by decide)
+  have hs2_chk : CoreStep twoSlotTG oracle true twoObjWeakMinorFn st2 st3_chk :=
+    CoreStep.fieldStorePtr (TG := twoSlotTG) (oracle := oracle) (elideMode := true) (fn := twoObjWeakMinorFn) (st := st2) rfl rfl rfl rfl rfl rfl
+  have hs3_chk : CoreStep twoSlotTG oracle true twoObjWeakMinorFn st3_chk st4_chk :=
+    CoreStep.fieldStorePtr (TG := twoSlotTG) (oracle := oracle) (elideMode := true) (fn := twoObjWeakMinorFn) (st := st3_chk) rfl rfl rfl rfl rfl rfl
+  have hs4_chk : CoreStep twoSlotTG oracle true twoObjWeakMinorFn st4_chk st4m_chk := by
+    have h := CoreStep.majorGC (TG := twoSlotTG) (oracle := oracle) (elideMode := true)
+      (fn := twoObjWeakMinorFn) (st := st4_chk) (baseSurvivorOp twoSlotTG) rfl
+    have hheap : st4_chk.heap = twoObjHeap3_chk := rfl
+    rw [hheap, hmaj_chk] at h
+    exact h
+  have hs5_chk : CoreStep twoSlotTG oracle true twoObjWeakMinorFn st4m_chk st5_chk :=
+    CoreStep.weakDowngradePtr rfl rfl rfl rfl rfl rfl (by decide) twoObjHeap4_chk_isArc0 twoObjHeap4_chk_freshW0
+  have hsf : ∀ em σ u s v,
+      stepFieldStorePtrHeap twoSlotTG em σ u s (.ptr v) .copy .barrier =
+        execStoreCopy twoSlotTG σ u s (.ptr v) .barrier := by
+    intro em _ _ _ _; cases em <;> rfl
+  have hsr : ∀ σ o,
+      stepReleaseHeap twoSlotTG σ (.ptr o) = execDropRoot twoSlotTG σ o := fun _ _ => rfl
+  have hreg0_chk : evalOperand st5_chk.regs (.reg 0) = some (.ptr 0) := by
+    simp [st5_chk, st4m_chk, st4_chk, st3_chk, st2, st1, evalOperand, setReg]
+  have hreg1_chk : evalOperand st5_chk.regs (.reg 1) = some (.ptr 1) := by
+    simp [st5_chk, st4m_chk, st4_chk, st3_chk, st2, evalOperand, setReg]
+  have hs6_chk : CoreStep twoSlotTG oracle true twoObjWeakMinorFn st5_chk st6_chk := by
+    have h := CoreStep.fieldStorePtr (TG := twoSlotTG) (oracle := oracle) (elideMode := true)
+      (fn := twoObjWeakMinorFn) (st := st5_chk) rfl rfl rfl rfl hreg0_chk hreg1_chk
+    rw [hsf] at h
+    exact h
+  have hs7_chk : CoreStep twoSlotTG oracle true twoObjWeakMinorFn st6_chk st7_chk := by
+    have h := CoreStep.release (TG := twoSlotTG) (oracle := oracle) (elideMode := true)
+      (fn := twoObjWeakMinorFn) (st := st6_chk) rfl rfl rfl rfl hreg0_chk
+    rw [hsr] at h
+    exact h
+  have hs8_chk : CoreStep twoSlotTG oracle true twoObjWeakMinorFn st7_chk st8_chk := by
+    have h := CoreStep.release (TG := twoSlotTG) (oracle := oracle) (elideMode := true)
+      (fn := twoObjWeakMinorFn) (st := st7_chk) rfl rfl rfl rfl hreg1_chk
+    rw [hsr] at h
+    exact h
+  have hs9_chk : CoreStep twoSlotTG oracle true twoObjWeakMinorFn st8_chk st8m_chk := by
+    have h := CoreStep.minorGC (TG := twoSlotTG) (oracle := oracle) (elideMode := true)
+      (fn := twoObjWeakMinorFn) (st := st8_chk) (baseSurvivorOp twoSlotTG) rfl
+    have hheap : st8_chk.heap = twoObjHeap8_chk := rfl
+    rw [hheap, hmin_chk] at h
+    exact h
+  have hcb_chk : evalOperand st8m_chk.regs (.reg 2) = some (.weak 0) := by
+    simp [st8m_chk, st8_chk, st7_chk, st6_chk, st5_chk, evalOperand, setReg, hwd_chk_meta.1]
+  have hs10_chk : CoreStep twoSlotTG oracle true twoObjWeakMinorFn st8m_chk st9_chk := by
+    have h := CoreStep.weakUpgrade (TG := twoSlotTG) (oracle := oracle) (elideMode := true)
+      (fn := twoObjWeakMinorFn) (st := st8m_chk) rfl rfl rfl rfl rfl hcb_chk
+    have hty : (StaticTy.nominal 1).isStrongPtr = true := rfl
+    simpa [st9_chk, hty] using h
+  have hupg_chk_val : stepWeakUpgradeVal twoObjHeap9_chk 0 = .null := by decide
+  have hs11_chk : CoreStep twoSlotTG oracle true twoObjWeakMinorFn st9_chk st10_chk :=
+    CoreStep.ret rfl rfl rfl rfl (by simp [st9_chk, evalOperand, setReg, hupg_chk_val])
+  let tr_chk := [st0, st1, st2, st3_chk, st4_chk, st4m_chk, st5_chk, st6_chk, st7_chk, st8_chk,
+    st8m_chk, st9_chk, st10_chk]
+  have ht_chk : CoreTrace twoSlotTG oracle true twoObjWeakMinorFn tr_chk :=
+    CoreTrace.snoc (tr := [st0, st1, st2, st3_chk, st4_chk, st4m_chk, st5_chk, st6_chk, st7_chk, st8_chk, st8m_chk])
+      (CoreTrace.snoc (tr := [st0, st1, st2, st3_chk, st4_chk, st4m_chk, st5_chk, st6_chk, st7_chk, st8_chk])
+        (CoreTrace.snoc (tr := [st0, st1, st2, st3_chk, st4_chk, st4m_chk, st5_chk, st6_chk, st7_chk])
+          (CoreTrace.snoc (tr := [st0, st1, st2, st3_chk, st4_chk, st4m_chk, st5_chk, st6_chk])
+            (CoreTrace.snoc (tr := [st0, st1, st2, st3_chk, st4_chk, st4m_chk, st5_chk])
+              (CoreTrace.snoc (tr := [st0, st1, st2, st3_chk, st4_chk, st4m_chk])
+                (CoreTrace.snoc (tr := [st0, st1, st2, st3_chk, st4_chk])
+                  (CoreTrace.snoc (tr := [st0, st1, st2, st3_chk])
+                    (CoreTrace.snoc (tr := [st0, st1, st2])
+                      (CoreTrace.snoc (tr := [st0, st1])
+                        (CoreTrace.snoc (tr := [st0])
+                          (CoreTrace.snoc (tr := []) (CoreTrace.single st0) hs0_chk)
+                          hs1_chk) hs2_chk) hs3_chk) hs4_chk) hs5_chk) hs6_chk) hs7_chk) hs8_chk) hs9_chk) hs10_chk) hs11_chk
+  -- Verify every `CoreStep` on the forced trace (`elideMode = false`).
+  have hs0_frc : CoreStep twoSlotTG oracle false twoObjWeakMinorFn st0 st1 :=
+    CoreStep.alloc rfl rfl rfl rfl rfl (by decide)
+  have hs1_frc : CoreStep twoSlotTG oracle false twoObjWeakMinorFn st1 st2 :=
+    CoreStep.alloc rfl rfl rfl rfl rfl (by decide)
+  have hs2_frc : CoreStep twoSlotTG oracle false twoObjWeakMinorFn st2 st3_frc :=
+    CoreStep.fieldStorePtr (TG := twoSlotTG) (oracle := oracle) (elideMode := false) (fn := twoObjWeakMinorFn) (st := st2) rfl rfl rfl rfl rfl rfl
+  have hs3_frc : CoreStep twoSlotTG oracle false twoObjWeakMinorFn st3_frc st4_frc :=
+    CoreStep.fieldStorePtr (TG := twoSlotTG) (oracle := oracle) (elideMode := false) (fn := twoObjWeakMinorFn) (st := st3_frc) rfl rfl rfl rfl rfl rfl
+  have hs4_frc : CoreStep twoSlotTG oracle false twoObjWeakMinorFn st4_frc st4m_frc := by
+    have h := CoreStep.majorGC (TG := twoSlotTG) (oracle := oracle) (elideMode := false)
+      (fn := twoObjWeakMinorFn) (st := st4_frc) (baseSurvivorOp twoSlotTG) rfl
+    have hheap : st4_frc.heap = twoObjHeap3_frc := rfl
+    rw [hheap, hmaj_frc] at h
+    exact h
+  have hs5_frc : CoreStep twoSlotTG oracle false twoObjWeakMinorFn st4m_frc st5_frc :=
+    CoreStep.weakDowngradePtr rfl rfl rfl rfl rfl rfl (by decide) twoObjHeap4_frc_isArc0 twoObjHeap4_frc_freshW0
+  have hreg0_frc : evalOperand st5_frc.regs (.reg 0) = some (.ptr 0) := by
+    simp [st5_frc, st4m_frc, st4_frc, st3_frc, st2, st1, evalOperand, setReg]
+  have hreg1_frc : evalOperand st5_frc.regs (.reg 1) = some (.ptr 1) := by
+    simp [st5_frc, st4m_frc, st4_frc, st3_frc, st2, evalOperand, setReg]
+  have hs6_frc : CoreStep twoSlotTG oracle false twoObjWeakMinorFn st5_frc st6_frc := by
+    have h := CoreStep.fieldStorePtr (TG := twoSlotTG) (oracle := oracle) (elideMode := false)
+      (fn := twoObjWeakMinorFn) (st := st5_frc) rfl rfl rfl rfl hreg0_frc hreg1_frc
+    rw [hsf] at h
+    exact h
+  have hs7_frc : CoreStep twoSlotTG oracle false twoObjWeakMinorFn st6_frc st7_frc := by
+    have h := CoreStep.release (TG := twoSlotTG) (oracle := oracle) (elideMode := false)
+      (fn := twoObjWeakMinorFn) (st := st6_frc) rfl rfl rfl rfl hreg0_frc
+    rw [hsr] at h
+    exact h
+  have hs8_frc : CoreStep twoSlotTG oracle false twoObjWeakMinorFn st7_frc st8_frc := by
+    have h := CoreStep.release (TG := twoSlotTG) (oracle := oracle) (elideMode := false)
+      (fn := twoObjWeakMinorFn) (st := st7_frc) rfl rfl rfl rfl hreg1_frc
+    rw [hsr] at h
+    exact h
+  have hs9_frc : CoreStep twoSlotTG oracle false twoObjWeakMinorFn st8_frc st8m_frc := by
+    have h := CoreStep.minorGC (TG := twoSlotTG) (oracle := oracle) (elideMode := false)
+      (fn := twoObjWeakMinorFn) (st := st8_frc) (baseSurvivorOp twoSlotTG) rfl
+    have hheap : st8_frc.heap = twoObjHeap8_frc := rfl
+    rw [hheap, hmin_frc] at h
+    exact h
+  have hcb_frc : evalOperand st8m_frc.regs (.reg 2) = some (.weak 0) := by
+    simp [st8m_frc, st8_frc, st7_frc, st6_frc, st5_frc, evalOperand, setReg, hwd_frc_meta.1]
+  have hs10_frc : CoreStep twoSlotTG oracle false twoObjWeakMinorFn st8m_frc st9_frc := by
+    have h := CoreStep.weakUpgrade (TG := twoSlotTG) (oracle := oracle) (elideMode := false)
+      (fn := twoObjWeakMinorFn) (st := st8m_frc) rfl rfl rfl rfl rfl hcb_frc
+    have hty : (StaticTy.nominal 1).isStrongPtr = true := rfl
+    simpa [st9_frc, hty] using h
+  have hupg_frc_val : stepWeakUpgradeVal twoObjHeap8_frc 0 = .ptr 0 := by decide
+  have hs11_frc : CoreStep twoSlotTG oracle false twoObjWeakMinorFn st9_frc st10_frc :=
+    CoreStep.ret rfl rfl rfl rfl (by simp [st9_frc, evalOperand, setReg, hupg_frc_val])
+  let tr_frc := [st0, st1, st2, st3_frc, st4_frc, st4m_frc, st5_frc, st6_frc, st7_frc, st8_frc,
+    st8m_frc, st9_frc, st10_frc]
+  have ht_frc : CoreTrace twoSlotTG oracle false twoObjWeakMinorFn tr_frc :=
+    CoreTrace.snoc (tr := [st0, st1, st2, st3_frc, st4_frc, st4m_frc, st5_frc, st6_frc, st7_frc, st8_frc, st8m_frc])
+      (CoreTrace.snoc (tr := [st0, st1, st2, st3_frc, st4_frc, st4m_frc, st5_frc, st6_frc, st7_frc, st8_frc])
+        (CoreTrace.snoc (tr := [st0, st1, st2, st3_frc, st4_frc, st4m_frc, st5_frc, st6_frc, st7_frc])
+          (CoreTrace.snoc (tr := [st0, st1, st2, st3_frc, st4_frc, st4m_frc, st5_frc, st6_frc])
+            (CoreTrace.snoc (tr := [st0, st1, st2, st3_frc, st4_frc, st4m_frc, st5_frc])
+              (CoreTrace.snoc (tr := [st0, st1, st2, st3_frc, st4_frc, st4m_frc])
+                (CoreTrace.snoc (tr := [st0, st1, st2, st3_frc, st4_frc])
+                  (CoreTrace.snoc (tr := [st0, st1, st2, st3_frc])
+                    (CoreTrace.snoc (tr := [st0, st1, st2])
+                      (CoreTrace.snoc (tr := [st0, st1])
+                        (CoreTrace.snoc (tr := [st0])
+                          (CoreTrace.snoc (tr := []) (CoreTrace.single st0) hs0_frc)
+                          hs1_frc) hs2_frc) hs3_frc) hs4_frc) hs5_frc) hs6_frc) hs7_frc) hs8_frc) hs9_frc) hs10_frc) hs11_frc
+  -- Establish `ExecWitnessEquiv` immediately before Step ④ `MinorGC`!
+  have heq2 : HeapWitnessEquiv twoSlotTG twoObjHeap2_chk twoObjHeap2_frc :=
+    execStoreCopy_heapWitnessEquiv (HeapWitnessEquiv.refl twoSlotTG twoObjHeap1) 0 0 (Val.ptr 1) .elide .barrier
+  have heq3 : HeapWitnessEquiv twoSlotTG twoObjHeap3_chk twoObjHeap3_frc :=
+    execStoreCopy_heapWitnessEquiv heq2 1 0 (Val.ptr 0) .barrier .barrier
+  have heq4 : HeapWitnessEquiv twoSlotTG twoObjHeap4_chk twoObjHeap4_frc := by
+    rw [← hmaj_chk, ← hmaj_frc]
+    exact majorGC_heapWitnessEquiv (baseSurvivorOp twoSlotTG) (baseSurvivorOp twoSlotTG) hwf3_chk hwf3_frc heq3
+  have hwf4_chk : WF twoSlotTG twoObjHeap4_chk := by
+    rw [← hmaj_chk]; exact (theorem_2_majorGC_sound (baseSurvivorOp twoSlotTG) hwf3_chk).wf'
+  have hflag4_chk : ∀ c wr x r, twoObjHeap4_chk.weakCB c = some wr → wr.target = some x →
+      twoObjHeap4_chk.heap x = some r → r.hasWeak = true := by
+    intro c wr x r hcb _ _
+    have hc : c ∈ twoObjHeap4_chk.weakIds := (twoObjHeap4_chk.weakCB_dom c).mp (by simp [hcb])
+    have hw0 : twoObjHeap4_chk.weakIds = [] := by decide
+    rw [hw0] at hc; cases hc
+  have heq5 : HeapWitnessEquiv twoSlotTG twoObjHeap5_chk twoObjHeap5_frc :=
+    (execWeakDowngradeCore_heapWitnessEquiv hwf4_chk hflag4_chk heq4 0 0
+      twoObjHeap4_chk_freshW0 twoObjHeap4_frc_freshW0 (some 1) (fun _ => none) 0).1
+  have heq6 : HeapWitnessEquiv twoSlotTG twoObjHeap6_chk twoObjHeap6_frc :=
+    execStoreCopy_heapWitnessEquiv heq5 0 1 (Val.ptr 1) .barrier .barrier
+  have heq7 : HeapWitnessEquiv twoSlotTG twoObjHeap7_chk twoObjHeap7_frc :=
+    execDropRoot_heapWitnessEquiv heq6 0
+  have heq8 : HeapWitnessEquiv twoSlotTG twoObjHeap8_chk twoObjHeap8_frc :=
+    execDropRoot_heapWitnessEquiv heq7 1
+  have hpre_eq : ExecWitnessEquiv twoSlotTG st8_chk st8_frc := {
+    blk_eq := rfl
+    idx_eq := rfl
+    regs_eq := by
+      simp [st8_chk, st7_chk, st6_chk, st5_chk, st4m_chk, st4_chk, st3_chk,
+        st8_frc, st7_frc, st6_frc, st5_frc, st4m_frc, st4_frc, st3_frc,
+        hwd_chk_meta.1, hwd_frc_meta.1]
+    ownedMult_eq := rfl
+    extRoots_eq := rfl
+    weakTys_eq := hwd_wt_eq
+    nextObj_eq := rfl
+    nextWeak_eq := hwd_chk_meta.2.trans hwd_frc_meta.2.symm
+    returned_eq := rfl
+    heap_eq := heq8
+  }
+  -- Final reachability properties on checked (empty) vs forced (`0` and `1` both resurrected!).
+  have hno_reach_chk : ∀ o, ¬ SafeState.Reach_heap twoSlotTG st10_chk.heap o := by
+    intro o ho
+    have hlive_emp : st10_chk.heap.liveIds = [] := by decide
+    have hmem : o ∈ st10_chk.heap.liveIds := ho.1
+    rw [hlive_emp] at hmem; cases hmem
+  have hreach_frc_0 : SafeState.Reach_heap twoSlotTG st10_frc.heap 0 :=
+    ⟨by decide, 0, by unfold SafeState.rootSupp; decide, Reach.refl 0⟩
+  have hreach_frc_1 : SafeState.Reach_heap twoSlotTG st10_frc.heap 1 :=
+    ⟨by decide, 0, by unfold SafeState.rootSupp; decide,
+      Reach.single ⟨⟨0, 0, 1⟩, by decide, rfl, rfl⟩⟩
+  refine ⟨tr_chk, tr_frc, st8_chk, st8_frc, st8m_chk, st8m_frc, st10_chk, st10_frc,
+    ht_chk, ht_frc, rfl, rfl, rfl,
+    by decide, by decide, by decide, by decide, by decide, by decide, hpre_eq,
+    by decide, by decide, by decide, by decide, by decide,
+    rfl, rfl, hno_reach_chk, rfl, rfl, hreach_frc_0, hreach_frc_1,
+    (fun h => by cases h),
+    (fun h => by have := h.returned_eq; cases this),
+    (fun h => by have := h.returned_eq; cases this),
+    (fun ρ h => by have := (h.returned_null_iff).mp rfl; cases this)⟩
+
+/-! ### 10.4 Automatic-Threshold Padding Variant (`N - 1` Unelided Stores After Step ③) -/
+
+private theorem twoSlotTG_mayCycle1 : twoSlotTG.MayCycle 1 = true := by decide
+
+private theorem obs_rw_of_not_mem {σ : SafeState} {u : ObjId}
+    (hw : ¬ (u ∈ σ.sNew ∨ u ∈ σ.sOld)) :
+    σ.recordWitness u =
+      { σ.updateObj u (fun r => { r with inWitness := true }) with
+        sNew := u :: σ.sNew
+        sNew_nodup := List.nodup_cons.mpr ⟨fun h => hw (Or.inl h), σ.sNew_nodup⟩ } := by
+  unfold SafeState.recordWitness
+  simp [hw]
+
+private theorem obs_rw_liveIds (σ : SafeState) (u : ObjId) :
+    (σ.recordWitness u).liveIds = σ.liveIds := by
+  unfold SafeState.recordWitness; split <;> rfl
+
+private theorem obs_rw_roots (σ : SafeState) (u : ObjId) :
+    (σ.recordWitness u).roots = σ.roots := by
+  unfold SafeState.recordWitness; split <;> rfl
+
+private theorem obs_rw_weakIds (σ : SafeState) (u : ObjId) :
+    (σ.recordWitness u).weakIds = σ.weakIds := by
+  unfold SafeState.recordWitness; split <;> rfl
+
+private theorem obs_rw_weakCB (σ : SafeState) (u : ObjId) :
+    (σ.recordWitness u).weakCB = σ.weakCB := by
+  unfold SafeState.recordWitness; split <;> rfl
+
+private theorem obs_rw_sOld (σ : SafeState) (u : ObjId) :
+    (σ.recordWitness u).sOld = σ.sOld := by
+  unfold SafeState.recordWitness; split <;> rfl
+
+private theorem obs_rw_heap_ne (σ : SafeState) (u o : ObjId) (hne : o ≠ u) :
+    (σ.recordWitness u).heap o = σ.heap o := by
+  unfold SafeState.recordWitness; split
+  · rfl
+  · simp [SafeState.updateObj, hne]
+
+private theorem execWeakDowngrade_of_nil {σ : SafeState} {o : ObjId} {cb : WeakId}
+    (hnil : σ.weakIds = []) (hfresh : cb ∉ σ.weakIds) :
+    execWeakDowngrade σ o cb hfresh =
+      { σ.updateObj o (fun r => { r with hasWeak := true }) with
+        weakIds := [cb]
+        weakIds_nodup := List.nodup_cons.mpr ⟨by simp, List.nodup_nil⟩
+        weakCB := fun c => if c = cb then some ⟨some o, 1⟩ else σ.weakCB c
+        weakCB_dom := by
+          intro c; by_cases hc : c = cb
+          · subst hc; simp
+          · have hnone : (σ.weakCB c).isSome = false := by
+              cases h : (σ.weakCB c).isSome with
+              | false => rfl
+              | true => have := (σ.weakCB_dom c).mp h; rw [hnil] at this; cases this
+            simp [hc, hnone] } := by
+  cases σ with
+  | mk liveIds liveIds_nodup heap heap_dom roots weakIds weakIds_nodup weakCB weakCB_dom sNew sNew_nodup sOld sOld_nodup allocCtr =>
+    dsimp only at hnil
+    subst hnil
+    unfold execWeakDowngrade
+    rfl
+
+/-- Pre-allocates `k` fresh rooted cycle-capable `Node` padding objects with IDs
+    `start, start + 1, ..., start + k - 1` (given `∀ o : Nat, o ∈ σ.liveIds → o < start`). -/
+def allocPadObjs (TG : TypeGraph) : (start k : Nat) → (σ : SafeState) →
+    (∀ (o : Nat), o ∈ σ.liveIds → o < start) → SafeState
+  | _, 0, σ, _ => σ
+  | start, k + 1, σ, hlt =>
+    have hfresh : start ∉ σ.liveIds := fun hm => Nat.lt_irrefl start (hlt start hm)
+    let σ1 := execAlloc TG σ start hfresh 1
+    have hlt1 : ∀ (o : Nat), o ∈ σ1.liveIds → o < start + 1 := by
+      intro o ho
+      have ho' : o = start ∨ o ∈ σ.liveIds := List.mem_cons.mp ho
+      rcases ho' with rfl | hm
+      · exact Nat.lt_succ_self _
+      · exact Nat.lt_trans (hlt o hm) (Nat.lt_succ_self start)
+    allocPadObjs TG (start + 1) k σ1 hlt1
+
+/-- Executes `k` unelided distinct-receiver stores `p_i.f = target` (`p_i = start + i`) with
+    `.barrier`, with ZERO allocations. -/
+def padBarrierStores (TG : TypeGraph) (target : ObjId) : (start k : Nat) → SafeState → SafeState
+  | _, 0, σ => σ
+  | start, k + 1, σ =>
+    padBarrierStores TG target (start + 1) k (execStoreCopy TG σ start 0 (Val.ptr target) .barrier)
+
+/-- Helper: `execDropRoot` on a live non-immortal object with `r.rc > 1` simplifies to
+    decrementing `roots o` and `rc` by 1 without deleting anything. -/
+private theorem execDropRoot_rc_gt_one {TG : TypeGraph} {σ : SafeState} {o : ObjId} {r : ObjRecord}
+    (hr : σ.heap o = some r) (himm : r.immortal = false) (hrc : r.rc > 1) :
+    execDropRoot TG σ o = (σ.decRoot o).setRc o (r.rc - 1) := by
+  unfold execDropRoot
+  have harc : (σ.decRoot o).isArc o = true := by
+    simp [SafeState.isArc, SafeState.decRoot, hr, himm]
+  simp only [harc, ite_true]
+  unfold cascadeRelease
+  dsimp only
+  simp only [List.length_cons, List.length_nil, Nat.zero_add]
+  have hfuel : 1 + ((σ.decRoot o).G_heap TG).edges.length =
+      ((σ.decRoot o).G_heap TG).edges.length + 1 := Nat.add_comm 1 _
+  rw [hfuel]
+  unfold cascadeReleaseFuel cascadeStep
+  have hr' : (σ.decRoot o).heap o = some r := hr
+  simp only [hr', hrc, ite_true]
+  cases ((σ.decRoot o).G_heap TG).edges.length <;> rfl
+
+/-- Helper: `execStoreCopy` overwriting a `.null` slot simplifies cleanly without `cascadeRelease`. -/
+private theorem execStoreCopy_null_slot {TG : TypeGraph} {σ : SafeState}
+    {u v : ObjId} {s : SlotId} {ru rv : ObjRecord} {π : StoreBarrierPolicy}
+    (hru : σ.heap u = some ru) (hrv : σ.heap v = some rv) (himm : rv.immortal = false)
+    (hnull : ru.slots s = some .null) :
+    execStoreCopy TG σ u s (Val.ptr v) π =
+      micro5_witnessBarrier TG ((σ.setRc v (rv.rc + 1)).setSlot u s (Val.ptr v)) u (Val.ptr v) π := by
+  unfold execStoreCopy micro1_copy micro3_overwrite
+  simp only [hrv, himm, Bool.false_eq_true, ite_false]
+  have hz : micro2_loadOld (σ.setRc v (rv.rc + 1)) u s = some .null := by
+    unfold micro2_loadOld SafeState.setRc SafeState.updateObj
+    dsimp only
+    by_cases huv : u = v
+    · subst huv; simp [hru, hnull]
+    · simp [huv, hru, hnull]
+  rw [hz]
+  rfl
+
+/-- Structural invariant of `allocPadObjs` allocating `k` fresh rooted `Node`s `start .. start + k - 1`. -/
+private theorem allocPadObjs_spec :
+    ∀ (k start : Nat) (σ : SafeState) (hlt : ∀ (o : Nat), o ∈ σ.liveIds → o < start),
+      WF twoSlotTG σ →
+      let σ' := allocPadObjs twoSlotTG start k σ hlt
+      WF twoSlotTG σ' ∧
+      σ'.liveIds.length = σ.liveIds.length + k ∧
+      (∀ (o : Nat), o ∈ σ'.liveIds ↔ o ∈ σ.liveIds ∨ (start ≤ o ∧ o < start + k)) ∧
+      σ'.sNew = σ.sNew ∧ σ'.sOld = σ.sOld ∧
+      σ'.weakIds = σ.weakIds ∧ σ'.weakCB = σ.weakCB ∧
+      (∀ (o : Nat), o < start → σ'.heap o = σ.heap o ∧ σ'.roots o = σ.roots o) ∧
+      (∀ (o : Nat), start ≤ o → o < start + k →
+        σ'.roots o = 1 ∧
+        σ'.heap o = some ⟨1, 1, false, fun s => if s ∈ twoSlotTG.strongSlots 1 then some .null else none, false, false⟩) ∧
+      (∀ (o : Nat), start + k ≤ o → σ'.heap o = none ∧ σ'.roots o = 0) := by
+  intro k
+  induction k with
+  | zero =>
+    intro start σ hlt hwf
+    refine ⟨hwf, by simp [allocPadObjs], ?_,
+      rfl, rfl, rfl, rfl, fun _ _ => ⟨rfl, rfl⟩, fun o h1 h2 => by omega, ?_⟩
+    · intro o
+      change o ∈ σ.liveIds ↔ o ∈ σ.liveIds ∨ (start ≤ o ∧ o < start + 0)
+      constructor
+      · exact Or.inl
+      · rintro (h | ⟨h1, h2⟩)
+        · exact h
+        · omega
+    · intro o hge
+      have hnot : o ∉ σ.liveIds := fun hm => by have := hlt o hm; omega
+      have hnone : σ.heap o = none := by
+        cases hh : σ.heap o with
+        | none => rfl
+        | some r => exact absurd ((σ.heap_dom o).mp (by simp [hh])) hnot
+      have hrt0 : σ.roots o = 0 := by
+        by_cases hpos : σ.roots o ≥ 1
+        · exact absurd (hwf.i3_root_closure o hpos) hnot
+        · omega
+      exact ⟨hnone, hrt0⟩
+  | succ k ih =>
+    intro start σ hlt hwf
+    have hfresh : start ∉ σ.liveIds := fun hm => Nat.lt_irrefl start (hlt start hm)
+    let σ1 := execAlloc twoSlotTG σ start hfresh 1
+    have hlt1 : ∀ (o : Nat), o ∈ σ1.liveIds → o < start + 1 := by
+      intro o ho
+      have ho' : o = start ∨ o ∈ σ.liveIds := List.mem_cons.mp ho
+      rcases ho' with rfl | hm
+      · exact Nat.lt_succ_self _
+      · exact Nat.lt_trans (hlt o hm) (Nat.lt_succ_self start)
+    have hwf1 : WF twoSlotTG σ1 := obs_execAlloc_preserves_wf hwf hfresh 1
+    have hrec := ih (start + 1) σ1 hlt1 hwf1
+    obtain ⟨hwf', hlen', hlive', hsN', hsO', hwI', hwC', hbelow', hmid', habove'⟩ := hrec
+    have hrt_start : σ.roots start = 0 := by
+      by_cases hpos : σ.roots start ≥ 1
+      · exact absurd (hwf.i3_root_closure start hpos) hfresh
+      · omega
+    refine ⟨hwf', ?_, ?_, hsN', hsO', hwI', hwC', ?_, ?_, ?_⟩
+    · change (allocPadObjs twoSlotTG (start + 1) k σ1 hlt1).liveIds.length = σ.liveIds.length + (k + 1)
+      rw [hlen']
+      change (start :: σ.liveIds).length + k = σ.liveIds.length + (k + 1)
+      simp only [List.length_cons]
+      omega
+    · intro o
+      change o ∈ (allocPadObjs twoSlotTG (start + 1) k σ1 hlt1).liveIds ↔ _
+      rw [hlive' o]
+      have hσ1_mem : o ∈ σ1.liveIds ↔ o = start ∨ o ∈ σ.liveIds := List.mem_cons
+      rw [hσ1_mem]
+      constructor
+      · rintro ((rfl | hm) | ⟨h1, h2⟩)
+        · exact Or.inr ⟨Nat.le_refl _, by omega⟩
+        · exact Or.inl hm
+        · exact Or.inr ⟨by omega, by omega⟩
+      · rintro (hm | ⟨h1, h2⟩)
+        · exact Or.inl (Or.inr hm)
+        · by_cases heq : o = start
+          · exact Or.inl (Or.inl heq)
+          · exact Or.inr ⟨by omega, by omega⟩
+    · intro o ho
+      have ⟨hh, hr⟩ := hbelow' o (Nat.lt_trans ho (Nat.lt_succ_self start))
+      have hne : o ≠ start := Nat.ne_of_lt ho
+      have h1_heap : σ1.heap o = σ.heap o := by simp [σ1, execAlloc, hne]
+      have h1_root : σ1.roots o = σ.roots o := by simp [σ1, execAlloc, hne]
+      exact ⟨hh.trans h1_heap, hr.trans h1_root⟩
+    · intro o h1 h2
+      by_cases heq : o = start
+      · subst heq
+        have ⟨hh, hr⟩ := hbelow' o (Nat.lt_succ_self o)
+        have h1_heap : σ1.heap o =
+            some ⟨1, 1, false, fun s => if s ∈ twoSlotTG.strongSlots 1 then some .null else none, false, false⟩ := by
+          simp [σ1, execAlloc]
+        have h1_root : σ1.roots o = 1 := by simp [σ1, execAlloc, hrt_start]
+        exact ⟨hr.trans h1_root, hh.trans h1_heap⟩
+      · exact hmid' o (by omega) (by omega)
+    · intro o hge
+      exact habove' o (by omega)
+
+/-- Inductive invariant of `padBarrierStores twoSlotTG 2 start k`: executes `k` distinct-receiver
+    unelided stores `(start + i).0 = ptr 2` (`0 ≤ i < k`) with ZERO allocations, preserving `WF`,
+    `HeapWitnessEquiv`-relevant fields on `{0, 1}` and `weakCB`, and growing `sNew.length` by `+k`! -/
+private theorem padBarrierStores_spec :
+    ∀ (k start : Nat) (σ : SafeState),
+      3 ≤ start →
+      WF twoSlotTG σ →
+      (∀ (o : Nat), o ∈ σ.liveIds → o < start + k →
+        ∃ r, σ.heap o = some r ∧ r.ty = 1 ∧ r.immortal = false) →
+      2 ∈ σ.liveIds →
+      (∀ (o : Nat), start ≤ o → o < start + k →
+        σ.roots o = 1 ∧
+        σ.heap o = some ⟨1, 1, false, fun s => if s ∈ twoSlotTG.strongSlots 1 then some .null else none, false, false⟩) →
+      (∀ (o : Nat), start ≤ o → o < start + k → o ∉ σ.sNew ∧ o ∉ σ.sOld) →
+      (∀ (o : Nat), o < 2 → σ.roots o = 0) →
+      (∀ (o : Nat), o ≥ 2 → o ∈ σ.liveIds → σ.roots o = 1) →
+      (∀ e ∈ (σ.G_heap twoSlotTG).edges, (e.dst : Nat) < 2 → (e.src : Nat) < 2) →
+      let σ' := padBarrierStores twoSlotTG 2 start k σ
+      WF twoSlotTG σ' ∧
+      σ'.liveIds = σ.liveIds ∧
+      σ'.roots = σ.roots ∧
+      σ'.weakIds = σ.weakIds ∧
+      σ'.weakCB = σ.weakCB ∧
+      σ'.sOld = σ.sOld ∧
+      σ'.sNew.length = σ.sNew.length + k ∧
+      (∀ (o : Nat), o ∈ σ.sNew → o ∈ σ'.sNew) ∧
+      (∀ (o : Nat), o < 2 → σ'.heap o = σ.heap o) ∧
+      (∀ e ∈ (σ'.G_heap twoSlotTG).edges, (e.dst : Nat) < 2 → (e.src : Nat) < 2) ∧
+      (∀ e ∈ (σ.G_heap twoSlotTG).edges, (e.src : Nat) < 2 → e ∈ (σ'.G_heap twoSlotTG).edges) := by
+  intro k
+  induction k with
+  | zero =>
+    intro start σ _ hwf _ _ _ _ _ _ hedge
+    exact ⟨hwf, rfl, rfl, rfl, rfl, rfl, by simp [padBarrierStores], fun _ h => h,
+      fun _ _ => rfl, hedge, fun _ h _ => h⟩
+  | succ k ih =>
+    intro start σ hge3 hwf hall_ty h2_mem hpad hnotW hrt01 hrtge2 hedge
+    -- Analyze the single store `start.0 = ptr 2` with `.barrier`.
+    have ⟨hrt_st, hh_st⟩ := hpad start (Nat.le_refl _) (by omega)
+    obtain ⟨r2, hr2, hr2_ty, hr2_imm⟩ := hall_ty 2 h2_mem (by omega)
+    have hst_mem : start ∈ σ.liveIds := (σ.heap_dom start).mp (by simp [hh_st])
+    have hwf1 : WF twoSlotTG (execStoreCopy twoSlotTG σ start 0 (Val.ptr 2) .barrier) := by
+      refine (storeCopy_barrier_preserves_wf hwf (u := start) (s := 0) (y := Val.ptr 2)
+        hh_st (by decide) (fun v hv => by cases hv; exact h2_mem) ?_ ?_
+        (fun _ _ => by simp [SafeState.isCycObj, hh_st, twoSlotTG_mayCycle1])).1
+      · exact twoSlotTG_storeTypeCompat (by simp [hh_st]) (fun v hv => by cases hv; simp [hr2, hr2_ty])
+      · exact receiverExternalRootAnchor_of_direct_root hst_mem (by omega)
+    have hnull_st : (⟨1, 1, false, fun s => if s ∈ twoSlotTG.strongSlots 1 then some .null else none, false, false⟩ : ObjRecord).slots 0 = some .null := by
+      decide
+    let σ_mid := (σ.setRc 2 (r2.rc + 1)).setSlot start 0 (Val.ptr 2)
+    have hstep_eq : execStoreCopy twoSlotTG σ start 0 (Val.ptr 2) .barrier = σ_mid.recordWitness start := by
+      rw [execStoreCopy_null_slot hh_st hr2 hr2_imm hnull_st]
+      unfold micro5_witnessBarrier
+      have hne : start ≠ 2 := by omega
+      have hcyc : σ_mid.isCycObj twoSlotTG start = true := by
+        simp [σ_mid, SafeState.isCycObj, SafeState.setSlot, SafeState.setRc, SafeState.updateObj,
+          hne, hh_st, twoSlotTG_mayCycle1]
+      exact ite_eq_left_iff.mpr fun h => absurd hcyc h
+    have hnot_inW : ¬ (start ∈ σ_mid.sNew ∨ start ∈ σ_mid.sOld) := by
+      have ⟨hn1, hn2⟩ := hnotW start (Nat.le_refl _) (by omega)
+      exact fun h => h.elim hn1 hn2
+    have hrec_eq : σ_mid.recordWitness start =
+        { σ_mid.updateObj start (fun r => { r with inWitness := true }) with
+          sNew := start :: σ_mid.sNew
+          sNew_nodup := List.nodup_cons.mpr ⟨fun hm => hnot_inW (Or.inl hm), σ_mid.sNew_nodup⟩ } :=
+      obs_rw_of_not_mem hnot_inW
+    let σ1 := execStoreCopy twoSlotTG σ start 0 (Val.ptr 2) .barrier
+    have hσ1_live : σ1.liveIds = σ.liveIds := by
+      change (execStoreCopy twoSlotTG σ start 0 (Val.ptr 2) .barrier).liveIds = _
+      rw [hstep_eq, obs_rw_liveIds]; rfl
+    have hσ1_roots : σ1.roots = σ.roots := by
+      change (execStoreCopy twoSlotTG σ start 0 (Val.ptr 2) .barrier).roots = _
+      rw [hstep_eq, obs_rw_roots]; rfl
+    have hσ1_weakIds : σ1.weakIds = σ.weakIds := by
+      change (execStoreCopy twoSlotTG σ start 0 (Val.ptr 2) .barrier).weakIds = _
+      rw [hstep_eq, obs_rw_weakIds]; rfl
+    have hσ1_weakCB : σ1.weakCB = σ.weakCB := by
+      change (execStoreCopy twoSlotTG σ start 0 (Val.ptr 2) .barrier).weakCB = _
+      rw [hstep_eq, obs_rw_weakCB]; rfl
+    have hσ1_sOld : σ1.sOld = σ.sOld := by
+      change (execStoreCopy twoSlotTG σ start 0 (Val.ptr 2) .barrier).sOld = _
+      rw [hstep_eq, obs_rw_sOld]; rfl
+    have hσ1_sNew : σ1.sNew = start :: σ.sNew := by
+      change (execStoreCopy twoSlotTG σ start 0 (Val.ptr 2) .barrier).sNew = _
+      rw [hstep_eq, hrec_eq]; rfl
+    have hσ1_heap_other : ∀ (o : Nat), o ≠ start → o ≠ 2 → σ1.heap o = σ.heap o := by
+      intro o hns hn2
+      change (execStoreCopy twoSlotTG σ start 0 (Val.ptr 2) .barrier).heap o = _
+      rw [hstep_eq, obs_rw_heap_ne _ _ _ hns]
+      simp [σ_mid, SafeState.setSlot, SafeState.setRc, SafeState.updateObj, hns, hn2]
+    have hσ1_heap_start : σ1.heap start =
+        some ⟨1, 1, false,
+          fun s => if s = 0 then some (Val.ptr 2) else if s ∈ twoSlotTG.strongSlots 1 then some .null else none,
+          false, true⟩ := by
+      change (execStoreCopy twoSlotTG σ start 0 (Val.ptr 2) .barrier).heap start = _
+      rw [hstep_eq, hrec_eq]
+      have hne : start ≠ 2 := by omega
+      simp [σ_mid, SafeState.setSlot, SafeState.setRc, SafeState.updateObj, hne, hh_st]
+    have hσ1_heap_2 : σ1.heap 2 = some { r2 with rc := r2.rc + 1 } := by
+      change (execStoreCopy twoSlotTG σ start 0 (Val.ptr 2) .barrier).heap 2 = _
+      have hne : (2 : Nat) ≠ start := by omega
+      rw [hstep_eq, obs_rw_heap_ne _ _ _ hne]
+      simp [σ_mid, SafeState.setSlot, SafeState.setRc, SafeState.updateObj, hne, hr2]
+    have hσ1_edge_dst2 : ∀ e ∈ (σ1.G_heap twoSlotTG).edges, (e.dst : Nat) < 2 → (e.src : Nat) < 2 := by
+      intro e he hdst
+      cases e with | mk src slot dst =>
+      dsimp only at hdst ⊢
+      obtain ⟨r, hr, hs_slot, hval, hdl⟩ := SafeState.mem_heapEdges_iff.mp he
+      dsimp only at hr hs_slot hval hdl
+      by_cases hsrc_st : src = start
+      · subst hsrc_st
+        rw [hσ1_heap_start] at hr; cases hr
+        by_cases hs0 : slot = 0
+        · subst hs0; simp at hval; subst hval; exact absurd hdst (by decide)
+        · simp [hs0] at hval
+      · by_cases hsrc2 : src = 2
+        · subst hsrc2
+          rw [hσ1_heap_2] at hr; cases hr
+          have he0 : ⟨2, slot, dst⟩ ∈ (σ.G_heap twoSlotTG).edges :=
+            SafeState.mem_heapEdges_iff.mpr ⟨r2, hr2, hs_slot, hval, hσ1_live ▸ hdl⟩
+          exact hedge ⟨2, slot, dst⟩ he0 hdst
+        · rw [hσ1_heap_other src hsrc_st hsrc2] at hr
+          have he0 : ⟨src, slot, dst⟩ ∈ (σ.G_heap twoSlotTG).edges :=
+            SafeState.mem_heapEdges_iff.mpr ⟨r, hr, hs_slot, hval, hσ1_live ▸ hdl⟩
+          exact hedge ⟨src, slot, dst⟩ he0 hdst
+    have hσ1_edge_lt2 : ∀ e ∈ (σ.G_heap twoSlotTG).edges, (e.src : Nat) < 2 → e ∈ (σ1.G_heap twoSlotTG).edges := by
+      intro e he hsrc
+      obtain ⟨r, hr, hs_slot, hval, hdl⟩ := SafeState.mem_heapEdges_iff.mp he
+      have hne_st : (e.src : Nat) ≠ start := Nat.ne_of_lt (Nat.lt_of_lt_of_le hsrc (Nat.le_trans (by decide : 2 ≤ 3) hge3))
+      have hne_2 : (e.src : Nat) ≠ 2 := Nat.ne_of_lt hsrc
+      have hr1 : σ1.heap e.src = some r := by
+        rw [hσ1_heap_other e.src hne_st hne_2]; exact hr
+      exact SafeState.mem_heapEdges_iff.mpr ⟨r, hr1, hs_slot, hval, hσ1_live.symm ▸ hdl⟩
+    have hrec := ih (start + 1) σ1 (by omega) hwf1
+      (fun o ho hlt => by
+        rw [hσ1_live] at ho
+        obtain ⟨r, hr, hty, himm⟩ := hall_ty o ho (by omega)
+        by_cases hst : o = start
+        · subst hst; exact ⟨_, hσ1_heap_start, rfl, rfl⟩
+        · by_cases ho2 : o = 2
+          · subst ho2; exact ⟨_, hσ1_heap_2, hr2_ty, hr2_imm⟩
+          · exact ⟨r, (hσ1_heap_other o hst ho2).trans hr, hty, himm⟩)
+      (hσ1_live.symm ▸ h2_mem)
+      (fun o h1 h2 => by
+        have ⟨hrt, hh⟩ := hpad o (by omega) (by omega)
+        exact ⟨hσ1_roots ▸ hrt, (hσ1_heap_other o (by omega) (by omega)).trans hh⟩)
+      (fun o h1 h2 => by
+        have ⟨hn1, hn2⟩ := hnotW o (by omega) (by omega)
+        rw [hσ1_sNew, hσ1_sOld]
+        exact ⟨by simp [hn1, show o ≠ start by omega], hn2⟩)
+      (fun o ho => hσ1_roots ▸ hrt01 o ho)
+      (fun o ho hmem => hσ1_roots ▸ hrtge2 o ho (hσ1_live ▸ hmem))
+      hσ1_edge_dst2
+    obtain ⟨hwf', hlive', hroots', hwI', hwC', hsO', hsNlen', hsNsub', hlt2', hedst', hel2'⟩ := hrec
+    refine ⟨hwf', hlive'.trans hσ1_live, hroots'.trans hσ1_roots, hwI'.trans hσ1_weakIds,
+      hwC'.trans hσ1_weakCB, hsO'.trans hσ1_sOld, ?_, ?_, ?_, hedst', ?_⟩
+    · change (padBarrierStores twoSlotTG 2 (start + 1) k σ1).sNew.length = σ.sNew.length + (k + 1)
+      rw [hsNlen', hσ1_sNew, List.length_cons]; omega
+    · intro o ho; exact hsNsub' o (by rw [hσ1_sNew]; exact List.mem_cons_of_mem _ ho)
+    · intro o ho; exact (hlt2' o ho).trans (hσ1_heap_other o (by omega) (by omega))
+    · intro e he hsrc; exact hel2' e (hσ1_edge_lt2 e he hsrc) hsrc
+
+/-- Runtime Minor GC threshold formula (`runtime_sscc.rs:91`, `SSCC_MIN_THRESHOLD = 4096`):
+    `ssccMinorThreshold L := max 4096 (L / 2)`. -/
+def ssccMinorThreshold (L : Nat) : Nat := max 4096 (L / 2)
+
+/-- **Theorem — Automatic-Threshold Padding Variant (General `N ≥ 1`)**:
+    Pre-allocates `a = 0`, `b = 1`, rooted target `t = 2`, and `N - 1` distinct rooted padding
+    objects `p_0 = 3, ..., p_{N-2} = N + 1` (total live `L = N + 2`), then executes:
+    - ① `a.f = b` (elided vs. barrier), `b.f = a` (barrier on both);
+    - ② Synchronized Base `MajorGC` (`baseSurvivorOp`) while rooted, then `w = weak(a)`;
+    - ③ Unelided parallel write `a.g = b`, drop external roots `a, b`;
+    - ③b `N - 1` unelided distinct-receiver stores `p_i.f = t` (ZERO further allocations!).
+    Proves for EVERY `N ≥ 1` and ANY admissible `U : SurvivorOperator twoSlotTG` at Step ④:
+    1. Both sides satisfy `WF twoSlotTG` and `HeapWitnessEquiv twoSlotTG` with `L = N + 2` live
+       cycle-capable objects and `weakCB 0 = some ⟨some 0, 1⟩`;
+    2. **Checked (`elideMode = true`)**: `|S_new| = N ≥ N` — crosses threshold `N`, so automatic
+       `MinorGC_U` triggers, reclaims `{a, b}` (`0 ∉ liveIds' ∧ 1 ∉ liveIds'`), invalidates
+       `weakCB 0 = some ⟨none, 1⟩`, and **`(weak_upgrade(w) != null) = false`**;
+    3. **Forced (`elideMode = false`)**: `|S_new| = N - 1 < N` — stays strictly below threshold `N`,
+       so automatic `MinorGC` does NOT trigger, `{a, b}` remain live (`0 ∈ liveIds ∧ 1 ∈ liveIds`),
+       `weakCB 0 = some ⟨some 0, 1⟩`, and **`(weak_upgrade(w) != null) = true`**! -/
+theorem theorem_2A_twoObj_auto_minor_padding_divergence (N : Nat) (hN : N ≥ 1)
+    (U : SurvivorOperator twoSlotTG) :
+    let k := N - 1
+    let σ_pre := allocPadObjs twoSlotTG 2 N twoObjHeap1 (by
+      intro o ho; have h : twoObjHeap1.liveIds = [1, 0] := by decide
+      rw [h] at ho; simp only [List.mem_cons, List.not_mem_nil, or_false] at ho
+      rcases ho with rfl | rfl <;> decide)
+    -- Step ①: `a.f = b` (elided vs barrier), `b.f = a` (barrier on both)
+    let σ2_chk := execStoreCopy twoSlotTG σ_pre 0 0 (Val.ptr 1) .elide
+    let σ2_frc := execStoreCopy twoSlotTG σ_pre 0 0 (Val.ptr 1) .barrier
+    let σ3_chk := execStoreCopy twoSlotTG σ2_chk 1 0 (Val.ptr 0) .barrier
+    let σ3_frc := execStoreCopy twoSlotTG σ2_frc 1 0 (Val.ptr 0) .barrier
+    -- Step ②: Synchronized Base `MajorGC` while rooted, then `w = weak(a)`
+    let σ4_chk := (majorGC twoSlotTG (baseSurvivorOp twoSlotTG) σ3_chk).1
+    let σ4_frc := (majorGC twoSlotTG (baseSurvivorOp twoSlotTG) σ3_frc).1
+    ∃ (hfW_chk : (0 : WeakId) ∉ σ4_chk.weakIds) (hfW_frc : (0 : WeakId) ∉ σ4_frc.weakIds),
+      let σ5_chk := execWeakDowngrade σ4_chk 0 0 hfW_chk
+      let σ5_frc := execWeakDowngrade σ4_frc 0 0 hfW_frc
+      -- Step ③: Unelided parallel write `a.g = b`, drop external roots `a, b`
+      let σ6_chk := execStoreCopy twoSlotTG σ5_chk 0 1 (Val.ptr 1) .barrier
+      let σ6_frc := execStoreCopy twoSlotTG σ5_frc 0 1 (Val.ptr 1) .barrier
+      let σ8_chk := execDropRoot twoSlotTG (execDropRoot twoSlotTG σ6_chk 0) 1
+      let σ8_frc := execDropRoot twoSlotTG (execDropRoot twoSlotTG σ6_frc 0) 1
+      -- Step ③b: `N - 1` distinct-receiver unelided stores `p_i.f = t` (ZERO further allocations!)
+      let σ_pad_chk := padBarrierStores twoSlotTG 2 3 k σ8_chk
+      let σ_pad_frc := padBarrierStores twoSlotTG 2 3 k σ8_frc
+      -- Step ④: Automatic threshold check (`|S_new| ≥ N`) fires `MinorGC_U` ONLY on checked!
+      let σ_auto_chk := if σ_pad_chk.sNew.length ≥ N then (minorGC twoSlotTG U σ_pad_chk).1 else σ_pad_chk
+      let σ_auto_frc := if σ_pad_frc.sNew.length ≥ N then (minorGC twoSlotTG U σ_pad_frc).1 else σ_pad_frc
+      WF twoSlotTG σ_pad_chk ∧ WF twoSlotTG σ_pad_frc ∧
+      HeapWitnessEquiv twoSlotTG σ_pad_chk σ_pad_frc ∧
+      σ_pad_chk.liveIds.length = N + 2 ∧
+      σ_pad_frc.liveIds.length = N + 2 ∧
+      -- Threshold separation: Checked reaches `N`, Forced reaches `N - 1`!
+      σ_pad_chk.sNew.length = N ∧
+      σ_pad_frc.sNew.length = N - 1 ∧
+      σ_pad_chk.sNew.length ≥ N ∧
+      ¬ (σ_pad_frc.sNew.length ≥ N) ∧
+      -- Post-automatic-GC weak-upgrade divergence: `false` (checked) vs `true` (forced)!
+      0 ∉ σ_auto_chk.liveIds ∧
+      1 ∉ σ_auto_chk.liveIds ∧
+      σ_auto_chk.weakCB 0 = some ⟨none, 1⟩ ∧
+      stepWeakUpgradeVal σ_auto_chk 0 = .null ∧
+      (stepWeakUpgradeVal σ_auto_chk 0 != .null) = false ∧
+      0 ∈ σ_auto_frc.liveIds ∧
+      1 ∈ σ_auto_frc.liveIds ∧
+      σ_auto_frc.weakCB 0 = some ⟨some 0, 1⟩ ∧
+      stepWeakUpgradeVal σ_auto_frc 0 = .ptr 0 ∧
+      (stepWeakUpgradeVal σ_auto_frc 0 != .null) = true := by
+  intro k σ_pre σ2_chk σ2_frc σ3_chk σ3_frc σ4_chk σ4_frc
+  have hwf0 : WF twoSlotTG twoObjHeap0 := obs_execAlloc_preserves_wf initState_wf_twoSlotTG (by decide) 1
+  have hwf1 : WF twoSlotTG twoObjHeap1 := obs_execAlloc_preserves_wf hwf0 (by decide) 1
+  have hlt_init : ∀ (o : Nat), o ∈ twoObjHeap1.liveIds → o < 2 := by
+    intro o ho; have h : twoObjHeap1.liveIds = [1, 0] := by decide
+    rw [h] at ho; simp only [List.mem_cons, List.not_mem_nil, or_false] at ho
+    rcases ho with rfl | rfl <;> decide
+  obtain ⟨hwf_pre, hlen_pre, hlive_pre, hsN_pre, hsO_pre, hwI_pre, hwC_pre, hbelow_pre, hmid_pre, habove_pre⟩ :=
+    allocPadObjs_spec N 2 twoObjHeap1 hlt_init hwf1
+  have hpre_live_iff : ∀ (o : Nat), o ∈ σ_pre.liveIds ↔ o < N + 2 := by
+    intro o; rw [hlive_pre o]
+    have h : twoObjHeap1.liveIds = [1, 0] := by decide
+    rw [h]; simp only [List.mem_cons, List.not_mem_nil, or_false]
+    constructor
+    · rintro ((rfl | rfl) | ⟨h1, h2⟩) <;> omega
+    · intro ho
+      by_cases h0 : o = 0
+      · exact Or.inl (Or.inr h0)
+      · by_cases h1 : o = 1
+        · exact Or.inl (Or.inl h1)
+        · exact Or.inr ⟨by omega, by omega⟩
+  have hpre_len : σ_pre.liveIds.length = N + 2 := by
+    have h2 : twoObjHeap1.liveIds.length = 2 := by decide
+    rw [hlen_pre, h2]; omega
+  have hpre_sNew : σ_pre.sNew = [] := hsN_pre.trans (by decide)
+  have hpre_sOld : σ_pre.sOld = [] := hsO_pre.trans (by decide)
+  have hpre_wIds : σ_pre.weakIds = [] := hwI_pre.trans (by decide)
+  have hpre_wCB : ∀ cb, σ_pre.weakCB cb = none := fun cb => by rw [hwC_pre]; rfl
+  let emptyRec : ObjRecord := ⟨1, 1, false, fun s => if s ∈ twoSlotTG.strongSlots 1 then some .null else none, false, false⟩
+  have hpre_heap_lt : ∀ (o : Nat), o < N + 2 → σ_pre.heap o = some emptyRec ∧ σ_pre.roots o = 1 := by
+    intro o ho
+    by_cases h01 : o < 2
+    · have ⟨hh, hr⟩ := hbelow_pre o h01
+      have h0_or_1 : o = 0 ∨ o = 1 := by omega
+      rcases h0_or_1 with rfl | rfl
+      · refine ⟨hh.trans ?_, hr.trans (by decide)⟩
+        simp [twoObjHeap1, twoObjHeap0, execAlloc, initState, emptyRec]
+      · refine ⟨hh.trans ?_, hr.trans (by decide)⟩
+        simp [twoObjHeap1, twoObjHeap0, execAlloc, initState, emptyRec]
+    · have ⟨hr, hh⟩ := hmid_pre o (by omega) (by omega)
+      exact ⟨hh, hr⟩
+  have hnull_empty : emptyRec.slots 0 = some .null := by decide
+  have hnull_empty1 : emptyRec.slots 1 = some .null := by decide
+  -- Step ①: Evaluate `σ2_chk`, `σ2_frc`, `σ3_chk`, `σ3_frc` algebraically via `execStoreCopy_null_slot`.
+  have hσ2_chk_eq : σ2_chk = (σ_pre.setRc 1 2).setSlot 0 0 (Val.ptr 1) := by
+    change execStoreCopy twoSlotTG σ_pre 0 0 (Val.ptr 1) .elide = _
+    rw [execStoreCopy_null_slot (hpre_heap_lt 0 (by omega)).1 (hpre_heap_lt 1 (by omega)).1 rfl hnull_empty]
+    rfl
+  have hσ2_frc_eq : σ2_frc = ((σ_pre.setRc 1 2).setSlot 0 0 (Val.ptr 1)).recordWitness 0 := by
+    change execStoreCopy twoSlotTG σ_pre 0 0 (Val.ptr 1) .barrier = _
+    rw [execStoreCopy_null_slot (hpre_heap_lt 0 (by omega)).1 (hpre_heap_lt 1 (by omega)).1 rfl hnull_empty]
+    unfold micro5_witnessBarrier
+    have hcyc0 : ((σ_pre.setRc 1 2).setSlot 0 0 (Val.ptr 1)).isCycObj twoSlotTG 0 = true := by
+      simp [SafeState.isCycObj, SafeState.setSlot, SafeState.setRc, SafeState.updateObj,
+        (hpre_heap_lt 0 (by omega)).1, emptyRec, twoSlotTG_mayCycle1]
+    exact ite_eq_left_iff.mpr fun h => absurd hcyc0 h
+  have hσ2_chk_live : σ2_chk.liveIds = σ_pre.liveIds := by rw [hσ2_chk_eq]; rfl
+  have hσ2_frc_live : σ2_frc.liveIds = σ_pre.liveIds := by rw [hσ2_frc_eq, obs_rw_liveIds]; rfl
+  have hσ2_chk_roots : σ2_chk.roots = σ_pre.roots := by rw [hσ2_chk_eq]; rfl
+  have hσ2_frc_roots : σ2_frc.roots = σ_pre.roots := by rw [hσ2_frc_eq, obs_rw_roots]; rfl
+  have hσ2_chk_wIds : σ2_chk.weakIds = [] := (congrArg SafeState.weakIds hσ2_chk_eq).trans hpre_wIds
+  have hσ2_frc_wIds : σ2_frc.weakIds = [] := ((congrArg SafeState.weakIds hσ2_frc_eq).trans (obs_rw_weakIds _ _)).trans hpre_wIds
+  have hσ2_chk_sNew : σ2_chk.sNew = [] := (congrArg SafeState.sNew hσ2_chk_eq).trans hpre_sNew
+  have hσ2_chk_sOld : σ2_chk.sOld = [] := (congrArg SafeState.sOld hσ2_chk_eq).trans hpre_sOld
+  have hσ2_frc_notW0 : ¬ (0 ∈ ((σ_pre.setRc 1 2).setSlot 0 0 (Val.ptr 1)).sNew ∨
+      0 ∈ ((σ_pre.setRc 1 2).setSlot 0 0 (Val.ptr 1)).sOld) := by
+    change ¬ (0 ∈ σ_pre.sNew ∨ 0 ∈ σ_pre.sOld); simp [hpre_sNew, hpre_sOld]
+  have hσ2_frc_sNew : σ2_frc.sNew = [0] := by
+    rw [hσ2_frc_eq, obs_rw_of_not_mem hσ2_frc_notW0]; change 0 :: σ_pre.sNew = [0]; rw [hpre_sNew]
+  have hσ2_frc_sOld : σ2_frc.sOld = [] := ((congrArg SafeState.sOld hσ2_frc_eq).trans (obs_rw_sOld _ _)).trans hpre_sOld
+  -- `WF` for `σ2_chk` and `σ2_frc`
+  have hσ2_chk_edges : ∀ e ∈ (σ2_chk.G_heap twoSlotTG).edges, e = ⟨0, 0, 1⟩ := by
+    intro e he
+    cases e with | mk src slot dst =>
+    obtain ⟨r, hr, hs_slot, hval, _⟩ := SafeState.mem_heapEdges_iff.mp he
+    dsimp only at hr hs_slot hval ⊢
+    rw [hσ2_chk_eq] at hr
+    by_cases h0 : src = 0
+    · subst h0
+      simp only [SafeState.setSlot, SafeState.setRc, SafeState.updateObj, ite_true,
+        show (0 : Nat) ≠ 1 by decide, ite_false, (hpre_heap_lt 0 (by omega)).1, Option.map_some, Option.some.injEq] at hr
+      subst hr
+      by_cases hs0 : slot = 0
+      · subst hs0; simp at hval; subst hval; rfl
+      · simp [hs0, emptyRec] at hval
+    · by_cases h1 : src = 1
+      · subst h1
+        simp only [SafeState.setSlot, SafeState.setRc, SafeState.updateObj,
+          show (1 : Nat) ≠ 0 by decide, ite_false, ite_true, (hpre_heap_lt 1 (by omega)).1, Option.map_some, Option.some.injEq] at hr
+        subst hr; simp [emptyRec] at hval
+      · have hlt : (src : Nat) < N + 2 := (hpre_live_iff src).mp (hσ2_chk_live ▸ (σ2_chk.heap_dom src).mp (by rw [hσ2_chk_eq]; simp [hr]))
+        simp only [SafeState.setSlot, SafeState.setRc, SafeState.updateObj, h0, h1, ite_false,
+          (hpre_heap_lt src hlt).1, Option.some.injEq] at hr
+        subst hr; simp [emptyRec] at hval
+  have hwf2_chk : WF twoSlotTG σ2_chk := by
+    have hsw := (theorem_1_storeCopy_preservation hwf_pre.toStructural .elide (u := 0) (s := 0) (y := Val.ptr 1)
+      (hpre_heap_lt 0 (by omega)).1 (by decide) (fun v hv => by cases hv; exact (hpre_live_iff 1).mpr (by omega))
+      (twoSlotTG_storeTypeCompat (by rw [(hpre_heap_lt 0 (by omega)).1]; rfl)
+        (fun v hv => by cases hv; rw [(hpre_heap_lt 1 (by omega)).1]; rfl))
+      (receiverExternalRootAnchor_of_direct_root ((hpre_live_iff 0).mpr (by omega))
+        (by rw [(hpre_heap_lt 0 (by omega)).2]; exact Nat.le_refl 1))).1
+    apply hsw.toWF
+    intro v hcyc
+    have hstep : ∀ a b, ReachPlus (σ2_chk.G_heap twoSlotTG) a b → a = 0 ∧ b = 1 := by
+      intro a b hp
+      cases hp with
+      | single hadj =>
+        obtain ⟨e, he, hs, hd⟩ := hadj; have := hσ2_chk_edges e he; subst this; exact ⟨hs.symm, hd.symm⟩
+      | step hadj hp2 =>
+        obtain ⟨e1, he1, _, hd1⟩ := hadj; have := hσ2_chk_edges e1 he1; subst this
+        cases hp2 with
+        | single hadj2 =>
+          obtain ⟨e2, he2, hs2, _⟩ := hadj2; have := hσ2_chk_edges e2 he2; subst this
+          have : (0 : ObjId) = 1 := hs2.trans hd1.symm; cases this
+        | step hadj2 _ =>
+          obtain ⟨e2, he2, hs2, _⟩ := hadj2; have := hσ2_chk_edges e2 he2; subst this
+          have : (0 : ObjId) = 1 := hs2.trans hd1.symm; cases this
+    have ⟨h0, h1⟩ := hstep v v (hcyc.mono fun e he => (mem_inducedSubgraph_edges.mp he).1)
+    rw [h0] at h1; cases h1
+  have hwf2_frc : WF twoSlotTG σ2_frc :=
+    (storeCopy_barrier_preserves_wf hwf_pre (u := 0) (s := 0) (y := Val.ptr 1)
+      (hpre_heap_lt 0 (by omega)).1 (by decide) (fun v hv => by cases hv; exact (hpre_live_iff 1).mpr (by omega))
+      (twoSlotTG_storeTypeCompat (by rw [(hpre_heap_lt 0 (by omega)).1]; rfl)
+        (fun v hv => by cases hv; rw [(hpre_heap_lt 1 (by omega)).1]; rfl))
+      (receiverExternalRootAnchor_of_direct_root ((hpre_live_iff 0).mpr (by omega))
+        (by rw [(hpre_heap_lt 0 (by omega)).2]; exact Nat.le_refl 1))
+      (fun _ _ => by unfold SafeState.isCycObj; rw [(hpre_heap_lt 0 (by omega)).1]; exact twoSlotTG_mayCycle1)).1
+  -- Step ①b: `b.f = a` (`.barrier` on both)
+  have hσ2_chk_h1 : σ2_chk.heap 1 = some { emptyRec with rc := 2 } := by
+    rw [hσ2_chk_eq]
+    simp [SafeState.setSlot, SafeState.setRc, SafeState.updateObj, (hpre_heap_lt 1 (by omega)).1]
+  have hσ2_chk_h0 : σ2_chk.heap 0 = some { emptyRec with slots := fun s => if s = 0 then some (Val.ptr 1) else emptyRec.slots s } := by
+    rw [hσ2_chk_eq]
+    simp [SafeState.setSlot, SafeState.setRc, SafeState.updateObj, (hpre_heap_lt 0 (by omega)).1]
+  have hσ2_frc_h1 : σ2_frc.heap 1 = some { emptyRec with rc := 2 } := by
+    rw [hσ2_frc_eq, obs_rw_heap_ne _ _ _ (by decide)]
+    simp [SafeState.setSlot, SafeState.setRc, SafeState.updateObj, (hpre_heap_lt 1 (by omega)).1]
+  have hσ2_frc_h0 : σ2_frc.heap 0 =
+      some { emptyRec with slots := fun s => if s = 0 then some (Val.ptr 1) else emptyRec.slots s, inWitness := true } := by
+    rw [hσ2_frc_eq, obs_rw_of_not_mem hσ2_frc_notW0]
+    simp [SafeState.setSlot, SafeState.setRc, SafeState.updateObj, (hpre_heap_lt 0 (by omega)).1]
+  have hwf3_chk : WF twoSlotTG σ3_chk :=
+    (storeCopy_barrier_preserves_wf hwf2_chk (u := 1) (s := 0) (y := Val.ptr 0)
+      hσ2_chk_h1 (by decide) (fun v hv => by cases hv; rw [hσ2_chk_live]; exact (hpre_live_iff 0).mpr (by omega))
+      (twoSlotTG_storeTypeCompat (by rw [hσ2_chk_h1]; rfl)
+        (fun v hv => by cases hv; rw [hσ2_chk_h0]; rfl))
+      (receiverExternalRootAnchor_of_direct_root (hσ2_chk_live.symm ▸ (hpre_live_iff 1).mpr (by omega))
+        (by rw [hσ2_chk_roots, (hpre_heap_lt 1 (by omega)).2]; exact Nat.le_refl 1))
+      (fun _ _ => by unfold SafeState.isCycObj; rw [hσ2_chk_h1]; exact twoSlotTG_mayCycle1)).1
+  have hwf3_frc : WF twoSlotTG σ3_frc :=
+    (storeCopy_barrier_preserves_wf hwf2_frc (u := 1) (s := 0) (y := Val.ptr 0)
+      hσ2_frc_h1 (by decide) (fun v hv => by cases hv; rw [hσ2_frc_live]; exact (hpre_live_iff 0).mpr (by omega))
+      (twoSlotTG_storeTypeCompat (by rw [hσ2_frc_h1]; rfl)
+        (fun v hv => by cases hv; rw [hσ2_frc_h0]; rfl))
+      (receiverExternalRootAnchor_of_direct_root (hσ2_frc_live.symm ▸ (hpre_live_iff 1).mpr (by omega))
+        (by rw [hσ2_frc_roots, (hpre_heap_lt 1 (by omega)).2]; exact Nat.le_refl 1))
+      (fun _ _ => by unfold SafeState.isCycObj; rw [hσ2_frc_h1]; exact twoSlotTG_mayCycle1)).1
+  have hσ3_chk_eq : σ3_chk = ((σ2_chk.setRc 0 2).setSlot 1 0 (Val.ptr 0)).recordWitness 1 := by
+    change execStoreCopy twoSlotTG σ2_chk 1 0 (Val.ptr 0) .barrier = _
+    rw [execStoreCopy_null_slot hσ2_chk_h1 hσ2_chk_h0 rfl hnull_empty]
+    unfold micro5_witnessBarrier
+    have hcyc1 : ((σ2_chk.setRc 0 2).setSlot 1 0 (Val.ptr 0)).isCycObj twoSlotTG 1 = true := by
+      simp [SafeState.isCycObj, SafeState.setSlot, SafeState.setRc, SafeState.updateObj, hσ2_chk_h1, emptyRec, twoSlotTG_mayCycle1]
+    exact ite_eq_left_iff.mpr fun h => absurd hcyc1 h
+  have hσ3_frc_eq : σ3_frc = ((σ2_frc.setRc 0 2).setSlot 1 0 (Val.ptr 0)).recordWitness 1 := by
+    change execStoreCopy twoSlotTG σ2_frc 1 0 (Val.ptr 0) .barrier = _
+    rw [execStoreCopy_null_slot hσ2_frc_h1 hσ2_frc_h0 rfl hnull_empty]
+    unfold micro5_witnessBarrier
+    have hcyc1 : ((σ2_frc.setRc 0 2).setSlot 1 0 (Val.ptr 0)).isCycObj twoSlotTG 1 = true := by
+      simp [SafeState.isCycObj, SafeState.setSlot, SafeState.setRc, SafeState.updateObj, hσ2_frc_h1, emptyRec, twoSlotTG_mayCycle1]
+    exact ite_eq_left_iff.mpr fun h => absurd hcyc1 h
+  have hσ3_chk_notW1 : ¬ (1 ∈ ((σ2_chk.setRc 0 2).setSlot 1 0 (Val.ptr 0)).sNew ∨
+      1 ∈ ((σ2_chk.setRc 0 2).setSlot 1 0 (Val.ptr 0)).sOld) := by
+    change ¬ (1 ∈ σ2_chk.sNew ∨ 1 ∈ σ2_chk.sOld); simp [hσ2_chk_sNew, hσ2_chk_sOld]
+  have hσ3_frc_notW1 : ¬ (1 ∈ ((σ2_frc.setRc 0 2).setSlot 1 0 (Val.ptr 0)).sNew ∨
+      1 ∈ ((σ2_frc.setRc 0 2).setSlot 1 0 (Val.ptr 0)).sOld) := by
+    change ¬ (1 ∈ σ2_frc.sNew ∨ 1 ∈ σ2_frc.sOld); simp [hσ2_frc_sNew, hσ2_frc_sOld]
+  have hσ3_chk_sNew : σ3_chk.sNew = [1] := by
+    rw [hσ3_chk_eq, obs_rw_of_not_mem hσ3_chk_notW1]; change 1 :: σ2_chk.sNew = [1]; rw [hσ2_chk_sNew]
+  have hσ3_chk_sOld : σ3_chk.sOld = [] := ((congrArg SafeState.sOld hσ3_chk_eq).trans (obs_rw_sOld _ _)).trans hσ2_chk_sOld
+  have hσ3_frc_sNew : σ3_frc.sNew = [1, 0] := by
+    rw [hσ3_frc_eq, obs_rw_of_not_mem hσ3_frc_notW1]; change 1 :: σ2_frc.sNew = [1, 0]; rw [hσ2_frc_sNew]
+  have hσ3_frc_sOld : σ3_frc.sOld = [] := ((congrArg SafeState.sOld hσ3_frc_eq).trans (obs_rw_sOld _ _)).trans hσ2_frc_sOld
+  have hσ3_chk_live : σ3_chk.liveIds = σ_pre.liveIds := ((congrArg SafeState.liveIds hσ3_chk_eq).trans (obs_rw_liveIds _ _)).trans hσ2_chk_live
+  have hσ3_frc_live : σ3_frc.liveIds = σ_pre.liveIds := ((congrArg SafeState.liveIds hσ3_frc_eq).trans (obs_rw_liveIds _ _)).trans hσ2_frc_live
+  have hσ3_chk_roots : σ3_chk.roots = σ_pre.roots := ((congrArg SafeState.roots hσ3_chk_eq).trans (obs_rw_roots _ _)).trans hσ2_chk_roots
+  have hσ3_frc_roots : σ3_frc.roots = σ_pre.roots := ((congrArg SafeState.roots hσ3_frc_eq).trans (obs_rw_roots _ _)).trans hσ2_frc_roots
+  have hσ3_chk_wIds : σ3_chk.weakIds = [] := ((congrArg SafeState.weakIds hσ3_chk_eq).trans (obs_rw_weakIds _ _)).trans hσ2_chk_wIds
+  have hσ3_frc_wIds : σ3_frc.weakIds = [] := ((congrArg SafeState.weakIds hσ3_frc_eq).trans (obs_rw_weakIds _ _)).trans hσ2_frc_wIds
+  -- Exact heap descriptions at Step ①b (`σ3_chk` and `σ3_frc`)
+  have hσ3_chk_hge2 : ∀ (o : Nat), 2 ≤ o → o < N + 2 → σ3_chk.heap o = some emptyRec := by
+    intro o h1 h2
+    have hne1 : o ≠ 1 := by omega
+    have hne0 : o ≠ 0 := by omega
+    rw [hσ3_chk_eq, obs_rw_heap_ne _ _ _ hne1]
+    have h2o : σ2_chk.heap o = some emptyRec := by
+      rw [hσ2_chk_eq]
+      simp [SafeState.setSlot, SafeState.setRc, SafeState.updateObj, hne0, hne1, (hpre_heap_lt o h2).1]
+    simp [SafeState.setSlot, SafeState.setRc, SafeState.updateObj, hne1, hne0, h2o]
+  have hσ3_frc_hge2 : ∀ (o : Nat), 2 ≤ o → o < N + 2 → σ3_frc.heap o = some emptyRec := by
+    intro o h1 h2
+    have hne1 : o ≠ 1 := by omega
+    have hne0 : o ≠ 0 := by omega
+    rw [hσ3_frc_eq, obs_rw_heap_ne _ _ _ hne1]
+    have h2o : σ2_frc.heap o = some emptyRec := by
+      rw [hσ2_frc_eq, obs_rw_heap_ne _ _ _ hne0]
+      simp [SafeState.setSlot, SafeState.setRc, SafeState.updateObj, hne0, hne1, (hpre_heap_lt o h2).1]
+    simp [SafeState.setSlot, SafeState.setRc, SafeState.updateObj, hne1, hne0, h2o]
+  have hσ3_chk_h0 : σ3_chk.heap 0 =
+      some { emptyRec with rc := 2, slots := fun s => if s = 0 then some (Val.ptr 1) else emptyRec.slots s } := by
+    rw [hσ3_chk_eq, obs_rw_heap_ne _ _ _ (by decide)]
+    simp [SafeState.setSlot, SafeState.setRc, SafeState.updateObj, hσ2_chk_h0]
+  have hσ3_chk_h1 : σ3_chk.heap 1 =
+      some { emptyRec with rc := 2, slots := fun s => if s = 0 then some (Val.ptr 0) else emptyRec.slots s, inWitness := true } := by
+    rw [hσ3_chk_eq, obs_rw_of_not_mem hσ3_chk_notW1]
+    simp [SafeState.setSlot, SafeState.setRc, SafeState.updateObj, hσ2_chk_h1]
+  have hσ3_frc_h0 : σ3_frc.heap 0 =
+      some { emptyRec with rc := 2, slots := fun s => if s = 0 then some (Val.ptr 1) else emptyRec.slots s, inWitness := true } := by
+    rw [hσ3_frc_eq, obs_rw_heap_ne _ _ _ (by decide)]
+    simp [SafeState.setSlot, SafeState.setRc, SafeState.updateObj, hσ2_frc_h0]
+  have hσ3_frc_h1 : σ3_frc.heap 1 =
+      some { emptyRec with rc := 2, slots := fun s => if s = 0 then some (Val.ptr 0) else emptyRec.slots s, inWitness := true } := by
+    rw [hσ3_frc_eq, obs_rw_of_not_mem hσ3_frc_notW1]
+    simp [SafeState.setSlot, SafeState.setRc, SafeState.updateObj, hσ2_frc_h1]
+  -- Exact `G_cyc` edges of `σ3_chk` and `σ3_frc`: ONLY `⟨0, 0, 1⟩` and `⟨1, 0, 0⟩`!
+  have hslot0_mem : (0 : SlotId) ∈ twoSlotTG.strongSlots 1 := by decide
+  have hσ3_edges_char : ∀ (σ : SafeState),
+      σ.liveIds = σ_pre.liveIds →
+      (∃ iw0, σ.heap 0 = some { emptyRec with rc := 2, slots := fun s => if s = 0 then some (Val.ptr 1) else emptyRec.slots s, inWitness := iw0 }) →
+      (∃ iw1, σ.heap 1 = some { emptyRec with rc := 2, slots := fun s => if s = 0 then some (Val.ptr 0) else emptyRec.slots s, inWitness := iw1 }) →
+      (∀ (o : Nat), 2 ≤ o → o < N + 2 → σ.heap o = some emptyRec) →
+      ∀ e, e ∈ (σ.G_cyc twoSlotTG).edges ↔ (e = ⟨0, 0, 1⟩ ∨ e = ⟨1, 0, 0⟩) := by
+    intro σ hlive ⟨iw0, hh0⟩ ⟨iw1, hh1⟩ hge2 e
+    rw [mem_G_cyc_edges_iff]
+    change e ∈ σ.heapEdges twoSlotTG ∧ _ ↔ _
+    rw [SafeState.mem_heapEdges_iff]
+    constructor
+    · cases e with | mk src slot dst =>
+      rintro ⟨⟨r, hr, hs_slot, hval, _⟩, _, _⟩
+      dsimp only at hr hs_slot hval ⊢
+      by_cases h0 : src = 0
+      · subst h0; rw [hh0] at hr; cases hr
+        by_cases hs0 : slot = 0
+        · subst hs0; simp at hval; subst hval; exact Or.inl rfl
+        · simp [hs0, emptyRec] at hval
+      · by_cases h1 : src = 1
+        · subst h1; rw [hh1] at hr; cases hr
+          by_cases hs0 : slot = 0
+          · subst hs0; simp at hval; subst hval; exact Or.inr rfl
+          · simp [hs0, emptyRec] at hval
+        · have hlt : (src : Nat) < N + 2 := (hpre_live_iff src).mp (hlive ▸ (σ.heap_dom src).mp (by simp [hr]))
+          have hge2' : 2 ≤ (src : Nat) := by
+            cases hsrc : src with
+            | zero => exact absurd hsrc h0
+            | succ n =>
+              cases n with
+              | zero => exact absurd hsrc h1
+              | succ m => exact Nat.succ_le_succ (Nat.succ_le_succ (Nat.zero_le m))
+          rw [hge2 src hge2' hlt] at hr; cases hr
+          simp [emptyRec] at hval
+    · rintro (rfl | rfl)
+      · refine ⟨⟨_, hh0, hslot0_mem, by simp, hlive.symm ▸ (hpre_live_iff 1).mpr (by omega)⟩,
+          by simp [SafeState.isCycObj, hh0, emptyRec, twoSlotTG_mayCycle1],
+          by simp [SafeState.isCycObj, hh1, emptyRec, twoSlotTG_mayCycle1]⟩
+      · refine ⟨⟨_, hh1, hslot0_mem, by simp, hlive.symm ▸ (hpre_live_iff 0).mpr (by omega)⟩,
+          by simp [SafeState.isCycObj, hh1, emptyRec, twoSlotTG_mayCycle1],
+          by simp [SafeState.isCycObj, hh0, emptyRec, twoSlotTG_mayCycle1]⟩
+  have h3_chk_Gcyc := hσ3_edges_char σ3_chk hσ3_chk_live ⟨false, hσ3_chk_h0⟩ ⟨true, hσ3_chk_h1⟩ hσ3_chk_hge2
+  have h3_frc_Gcyc := hσ3_edges_char σ3_frc hσ3_frc_live ⟨true, hσ3_frc_h0⟩ ⟨true, hσ3_frc_h1⟩ hσ3_frc_hge2
+  -- Step ②: Evaluate synchronized Base `MajorGC` on `σ3_chk` and `σ3_frc`!
+  have hM3_chk : ∀ v, markGrayM twoSlotTG σ3_chk (roundSeeds twoSlotTG σ3_chk true (fun _ => False)) v ↔
+      (v = 0 ∨ v = 1) := by
+    intro v; constructor
+    · rintro ⟨s, hs, _, hreach⟩
+      have hs1 : s = 1 := by
+        rcases hs with (hsn | hso) | ⟨hF, _⟩
+        · rw [hσ3_chk_sNew] at hsn; simp at hsn; exact hsn
+        · rw [hσ3_chk_sOld] at hso; cases hso
+        · cases hF
+      have hwalk : ∀ a b, Reach (σ3_chk.G_cyc twoSlotTG) a b → (a = 0 ∨ a = 1) → (b = 0 ∨ b = 1) := by
+        intro a b hr; induction hr with
+        | refl => exact id
+        | step hadj _ ih =>
+          intro _; obtain ⟨e, he, _, hd⟩ := hadj
+          rcases (h3_chk_Gcyc e).mp he with rfl | rfl <;> apply ih <;> simp [hd.symm]
+      exact hwalk s v hreach (Or.inr hs1)
+    · rintro (rfl | rfl)
+      · exact ⟨1, Or.inl (Or.inl (by rw [hσ3_chk_sNew]; decide)),
+          by simp [SafeState.isCycObj, hσ3_chk_h1, emptyRec, twoSlotTG_mayCycle1],
+          Reach.single ⟨⟨1, 0, 0⟩, (h3_chk_Gcyc _).mpr (Or.inr rfl), rfl, rfl⟩⟩
+      · exact ⟨1, Or.inl (Or.inl (by rw [hσ3_chk_sNew]; decide)),
+          by simp [SafeState.isCycObj, hσ3_chk_h1, emptyRec, twoSlotTG_mayCycle1], Reach.refl 1⟩
+  letI dM3_chk : DecidablePred (markGrayM twoSlotTG σ3_chk (roundSeeds twoSlotTG σ3_chk true (fun _ => False))) := decPred _
+  have hD3_chk : ∀ v, rescueD twoSlotTG σ3_chk
+      (markGrayM twoSlotTG σ3_chk (roundSeeds twoSlotTG σ3_chk true (fun _ => False))) v ↔ (v = 0 ∨ v = 1) := by
+    intro v; constructor
+    · intro hD; exact (hM3_chk v).mp (rescueD_subset_M hD)
+    · rintro (rfl | rfl)
+      · have htr : trialRc twoSlotTG σ3_chk (markGrayM twoSlotTG σ3_chk (roundSeeds twoSlotTG σ3_chk true (fun _ => False))) 0 > 0 := by
+          rw [lemma_2_5_trialRc_exact hwf3_chk ((hM3_chk 0).mpr (Or.inl rfl)), hσ3_chk_roots, (hpre_heap_lt 0 (by omega)).2]; omega
+        exact rescueD0_subset_rescueD ⟨(hM3_chk 0).mpr (Or.inl rfl), htr⟩
+      · have htr : trialRc twoSlotTG σ3_chk (markGrayM twoSlotTG σ3_chk (roundSeeds twoSlotTG σ3_chk true (fun _ => False))) 1 > 0 := by
+          rw [lemma_2_5_trialRc_exact hwf3_chk ((hM3_chk 1).mpr (Or.inr rfl)), hσ3_chk_roots, (hpre_heap_lt 1 (by omega)).2]; omega
+        exact rescueD0_subset_rescueD ⟨(hM3_chk 1).mpr (Or.inr rfl), htr⟩
+  have hG3_chk_emp : ∀ v ∈ σ3_chk.liveIds, ¬ whiteGamma twoSlotTG σ3_chk
+      (markGrayM twoSlotTG σ3_chk (roundSeeds twoSlotTG σ3_chk true (fun _ => False))) v :=
+    fun v _ ⟨hM, hnotD⟩ => hnotD ((hD3_chk v).mpr ((hM3_chk v).mp hM))
+  have hS3_chk_iff : ∀ v,
+      ((roundSOld1 σ3_chk true v ∧ ¬ rescueD twoSlotTG σ3_chk (markGrayM twoSlotTG σ3_chk (roundSeeds twoSlotTG σ3_chk true (fun _ => False))) v) ∨
+        (baseSurvivorOp twoSlotTG).select σ3_chk (roundW0 σ3_chk true)
+          (rescueD twoSlotTG σ3_chk (markGrayM twoSlotTG σ3_chk (roundSeeds twoSlotTG σ3_chk true (fun _ => False))))
+          (roundSOld1 σ3_chk true) v) ↔ v = 1 := by
+    intro v
+    simp only [roundSOld1, ite_true, false_and, false_or, baseSurvivorOp, baseSurvivorSelect, roundW0,
+      SafeState.witnesses, hσ3_chk_sNew, hσ3_chk_sOld, List.not_mem_nil, or_false, List.mem_cons]
+    constructor
+    · rintro ⟨rfl, _, _⟩; rfl
+    · rintro rfl
+      refine ⟨rfl, (hD3_chk 1).mpr (Or.inr rfl), ?_⟩
+      letI : DecidablePred (rescueD twoSlotTG σ3_chk (markGrayM twoSlotTG σ3_chk (roundSeeds twoSlotTG σ3_chk true (fun _ => False)))) := decPred _
+      have he10 : ⟨1, 0, 0⟩ ∈ (inducedSubgraph (σ3_chk.G_cyc twoSlotTG)
+          (rescueD twoSlotTG σ3_chk (markGrayM twoSlotTG σ3_chk (roundSeeds twoSlotTG σ3_chk true (fun _ => False))))).edges :=
+        mem_inducedSubgraph_edges.mpr ⟨(h3_chk_Gcyc _).mpr (Or.inr rfl), (hD3_chk 1).mpr (Or.inr rfl), (hD3_chk 0).mpr (Or.inl rfl)⟩
+      have he01 : ⟨0, 0, 1⟩ ∈ (inducedSubgraph (σ3_chk.G_cyc twoSlotTG)
+          (rescueD twoSlotTG σ3_chk (markGrayM twoSlotTG σ3_chk (roundSeeds twoSlotTG σ3_chk true (fun _ => False))))).edges :=
+        mem_inducedSubgraph_edges.mpr ⟨(h3_chk_Gcyc _).mpr (Or.inl rfl), (hD3_chk 0).mpr (Or.inl rfl), (hD3_chk 1).mpr (Or.inr rfl)⟩
+      exact ReachPlus.step ⟨⟨1, 0, 0⟩, he10, rfl, rfl⟩ (ReachPlus.single ⟨⟨0, 0, 1⟩, he01, rfl, rfl⟩)
+  have hσ4_chk_eq : σ4_chk = phase2bState σ3_chk true (fun v => v = 1) := by
+    have hr := obs_collectRound_eval_zero (baseSurvivorOp twoSlotTG) true (fun _ => False) (fun v => v = 1)
+      ⟨1, hσ3_chk_live.symm ▸ (hpre_live_iff 1).mpr (by omega), Or.inl (Or.inl (by rw [hσ3_chk_sNew]; decide))⟩
+      hG3_chk_emp hS3_chk_iff
+    change (majorGCFuel twoSlotTG (baseSurvivorOp twoSlotTG) (σ3_chk.liveIds.length + 1) σ3_chk).1 = _
+    unfold majorGCFuel
+    simp only [show ¬ (σ3_chk.sNew = [] ∧ σ3_chk.sOld = []) by simp [hσ3_chk_sNew], ite_false, hr, ite_true]
+  -- Forced MajorGC
+  have hM3_frc : ∀ v, markGrayM twoSlotTG σ3_frc (roundSeeds twoSlotTG σ3_frc true (fun _ => False)) v ↔
+      (v = 0 ∨ v = 1) := by
+    intro v; constructor
+    · rintro ⟨s, hs, _, hreach⟩
+      have hs01 : s = 0 ∨ s = 1 := by
+        rcases hs with (hsn | hso) | ⟨hF, _⟩
+        · rw [hσ3_frc_sNew] at hsn; simp at hsn; exact hsn.elim Or.inr Or.inl
+        · rw [hσ3_frc_sOld] at hso; cases hso
+        · cases hF
+      have hwalk : ∀ a b, Reach (σ3_frc.G_cyc twoSlotTG) a b → (a = 0 ∨ a = 1) → (b = 0 ∨ b = 1) := by
+        intro a b hr; induction hr with
+        | refl => exact id
+        | step hadj _ ih =>
+          intro _; obtain ⟨e, he, _, hd⟩ := hadj
+          rcases (h3_frc_Gcyc e).mp he with rfl | rfl <;> apply ih <;> simp [hd.symm]
+      exact hwalk s v hreach hs01
+    · rintro (rfl | rfl)
+      · exact ⟨0, Or.inl (Or.inl (by rw [hσ3_frc_sNew]; decide)),
+          by simp [SafeState.isCycObj, hσ3_frc_h0, emptyRec, twoSlotTG_mayCycle1], Reach.refl 0⟩
+      · exact ⟨1, Or.inl (Or.inl (by rw [hσ3_frc_sNew]; decide)),
+          by simp [SafeState.isCycObj, hσ3_frc_h1, emptyRec, twoSlotTG_mayCycle1], Reach.refl 1⟩
+  letI dM3_frc : DecidablePred (markGrayM twoSlotTG σ3_frc (roundSeeds twoSlotTG σ3_frc true (fun _ => False))) := decPred _
+  have hD3_frc : ∀ v, rescueD twoSlotTG σ3_frc
+      (markGrayM twoSlotTG σ3_frc (roundSeeds twoSlotTG σ3_frc true (fun _ => False))) v ↔ (v = 0 ∨ v = 1) := by
+    intro v; constructor
+    · intro hD; exact (hM3_frc v).mp (rescueD_subset_M hD)
+    · rintro (rfl | rfl)
+      · have htr : trialRc twoSlotTG σ3_frc (markGrayM twoSlotTG σ3_frc (roundSeeds twoSlotTG σ3_frc true (fun _ => False))) 0 > 0 := by
+          rw [lemma_2_5_trialRc_exact hwf3_frc ((hM3_frc 0).mpr (Or.inl rfl)), hσ3_frc_roots, (hpre_heap_lt 0 (by omega)).2]; omega
+        exact rescueD0_subset_rescueD ⟨(hM3_frc 0).mpr (Or.inl rfl), htr⟩
+      · have htr : trialRc twoSlotTG σ3_frc (markGrayM twoSlotTG σ3_frc (roundSeeds twoSlotTG σ3_frc true (fun _ => False))) 1 > 0 := by
+          rw [lemma_2_5_trialRc_exact hwf3_frc ((hM3_frc 1).mpr (Or.inr rfl)), hσ3_frc_roots, (hpre_heap_lt 1 (by omega)).2]; omega
+        exact rescueD0_subset_rescueD ⟨(hM3_frc 1).mpr (Or.inr rfl), htr⟩
+  have hG3_frc_emp : ∀ v ∈ σ3_frc.liveIds, ¬ whiteGamma twoSlotTG σ3_frc
+      (markGrayM twoSlotTG σ3_frc (roundSeeds twoSlotTG σ3_frc true (fun _ => False))) v :=
+    fun v _ ⟨hM, hnotD⟩ => hnotD ((hD3_frc v).mpr ((hM3_frc v).mp hM))
+  have hS3_frc_iff : ∀ v,
+      ((roundSOld1 σ3_frc true v ∧ ¬ rescueD twoSlotTG σ3_frc (markGrayM twoSlotTG σ3_frc (roundSeeds twoSlotTG σ3_frc true (fun _ => False))) v) ∨
+        (baseSurvivorOp twoSlotTG).select σ3_frc (roundW0 σ3_frc true)
+          (rescueD twoSlotTG σ3_frc (markGrayM twoSlotTG σ3_frc (roundSeeds twoSlotTG σ3_frc true (fun _ => False))))
+          (roundSOld1 σ3_frc true) v) ↔ (v = 0 ∨ v = 1) := by
+    intro v
+    simp only [roundSOld1, ite_true, false_and, false_or, baseSurvivorOp, baseSurvivorSelect, roundW0,
+      SafeState.witnesses, hσ3_frc_sNew, hσ3_frc_sOld, List.not_mem_nil, or_false, List.mem_cons]
+    letI : DecidablePred (rescueD twoSlotTG σ3_frc (markGrayM twoSlotTG σ3_frc (roundSeeds twoSlotTG σ3_frc true (fun _ => False)))) := decPred _
+    have he10 : ⟨1, 0, 0⟩ ∈ (inducedSubgraph (σ3_frc.G_cyc twoSlotTG)
+        (rescueD twoSlotTG σ3_frc (markGrayM twoSlotTG σ3_frc (roundSeeds twoSlotTG σ3_frc true (fun _ => False))))).edges :=
+      mem_inducedSubgraph_edges.mpr ⟨(h3_frc_Gcyc _).mpr (Or.inr rfl), (hD3_frc 1).mpr (Or.inr rfl), (hD3_frc 0).mpr (Or.inl rfl)⟩
+    have he01 : ⟨0, 0, 1⟩ ∈ (inducedSubgraph (σ3_frc.G_cyc twoSlotTG)
+        (rescueD twoSlotTG σ3_frc (markGrayM twoSlotTG σ3_frc (roundSeeds twoSlotTG σ3_frc true (fun _ => False))))).edges :=
+      mem_inducedSubgraph_edges.mpr ⟨(h3_frc_Gcyc _).mpr (Or.inl rfl), (hD3_frc 0).mpr (Or.inl rfl), (hD3_frc 1).mpr (Or.inr rfl)⟩
+    constructor
+    · rintro ⟨h10, _, _⟩; exact h10.elim Or.inr Or.inl
+    · rintro (rfl | rfl)
+      · exact ⟨Or.inr rfl, (hD3_frc 0).mpr (Or.inl rfl),
+          ReachPlus.step ⟨⟨0, 0, 1⟩, he01, rfl, rfl⟩ (ReachPlus.single ⟨⟨1, 0, 0⟩, he10, rfl, rfl⟩)⟩
+      · exact ⟨Or.inl rfl, (hD3_frc 1).mpr (Or.inr rfl),
+          ReachPlus.step ⟨⟨1, 0, 0⟩, he10, rfl, rfl⟩ (ReachPlus.single ⟨⟨0, 0, 1⟩, he01, rfl, rfl⟩)⟩
+  have hσ4_frc_eq : σ4_frc = phase2bState σ3_frc true (fun v => v = 0 ∨ v = 1) := by
+    have hr := obs_collectRound_eval_zero (baseSurvivorOp twoSlotTG) true (fun _ => False) (fun v => v = 0 ∨ v = 1)
+      ⟨1, hσ3_frc_live.symm ▸ (hpre_live_iff 1).mpr (by omega), Or.inl (Or.inl (by rw [hσ3_frc_sNew]; decide))⟩
+      hG3_frc_emp hS3_frc_iff
+    change (majorGCFuel twoSlotTG (baseSurvivorOp twoSlotTG) (σ3_frc.liveIds.length + 1) σ3_frc).1 = _
+    unfold majorGCFuel
+    simp only [show ¬ (σ3_frc.sNew = [] ∧ σ3_frc.sOld = []) by simp [hσ3_frc_sNew], ite_false, hr, ite_true]
+  -- `WF` and `HeapWitnessEquiv` at Step ②
+  have hwf4_chk : WF twoSlotTG σ4_chk := (theorem_2_majorGC_sound (baseSurvivorOp twoSlotTG) hwf3_chk).wf'
+  have hwf4_frc : WF twoSlotTG σ4_frc := (theorem_2_majorGC_sound (baseSurvivorOp twoSlotTG) hwf3_frc).wf'
+  have heq3 : HeapWitnessEquiv twoSlotTG σ3_chk σ3_frc :=
+    execStoreCopy_heapWitnessEquiv
+      (execStoreCopy_heapWitnessEquiv (HeapWitnessEquiv.refl twoSlotTG σ_pre) 0 0 (Val.ptr 1) .elide .barrier)
+      1 0 (Val.ptr 0) .barrier .barrier
+  have heq4 : HeapWitnessEquiv twoSlotTG σ4_chk σ4_frc :=
+    majorGC_heapWitnessEquiv (baseSurvivorOp twoSlotTG) (baseSurvivorOp twoSlotTG) hwf3_chk hwf3_frc heq3
+  have hσ4_chk_wIds : σ4_chk.weakIds = [] := (congrArg SafeState.weakIds hσ4_chk_eq).trans hσ3_chk_wIds
+  have hσ4_frc_wIds : σ4_frc.weakIds = [] := (congrArg SafeState.weakIds hσ4_frc_eq).trans hσ3_frc_wIds
+  have hfW_chk : (0 : WeakId) ∉ σ4_chk.weakIds := by rw [hσ4_chk_wIds]; simp
+  have hfW_frc : (0 : WeakId) ∉ σ4_frc.weakIds := by rw [hσ4_frc_wIds]; simp
+  refine ⟨hfW_chk, hfW_frc, ?_⟩
+  -- Introduce Steps ②b, ③, ③b, ④
+  let σ5_chk := execWeakDowngrade σ4_chk 0 0 hfW_chk
+  let σ5_frc := execWeakDowngrade σ4_frc 0 0 hfW_frc
+  let σ6_chk := execStoreCopy twoSlotTG σ5_chk 0 1 (Val.ptr 1) .barrier
+  let σ6_frc := execStoreCopy twoSlotTG σ5_frc 0 1 (Val.ptr 1) .barrier
+  let σ7_chk := execDropRoot twoSlotTG σ6_chk 0
+  let σ7_frc := execDropRoot twoSlotTG σ6_frc 0
+  let σ8_chk := execDropRoot twoSlotTG σ7_chk 1
+  let σ8_frc := execDropRoot twoSlotTG σ7_frc 1
+  let σ_pad_chk := padBarrierStores twoSlotTG 2 3 k σ8_chk
+  let σ_pad_frc := padBarrierStores twoSlotTG 2 3 k σ8_frc
+  let σ_auto_chk := if σ_pad_chk.sNew.length ≥ N then (minorGC twoSlotTG U σ_pad_chk).1 else σ_pad_chk
+  let σ_auto_frc := if σ_pad_frc.sNew.length ≥ N then (minorGC twoSlotTG U σ_pad_frc).1 else σ_pad_frc
+  -- Establish exact properties at Step ② (`σ4_chk`, `σ4_frc`)
+  have hσ4_chk_sNew : σ4_chk.sNew = [] := congrArg SafeState.sNew hσ4_chk_eq
+  have hσ4_frc_sNew : σ4_frc.sNew = [] := congrArg SafeState.sNew hσ4_frc_eq
+  have hσ4_chk_sOld_iff : ∀ (o : Nat), o ∈ σ4_chk.sOld ↔ o = 1 := by
+    intro o; rw [hσ4_chk_eq]; simp only [phase2bState, List.mem_filter, decide_eq_true_eq, hσ3_chk_live, hpre_live_iff]
+    exact ⟨fun h => h.2, fun h => ⟨by omega, h⟩⟩
+  have hσ4_frc_sOld_iff : ∀ (o : Nat), o ∈ σ4_frc.sOld ↔ (o = 0 ∨ o = 1) := by
+    intro o; rw [hσ4_frc_eq]; simp only [phase2bState, List.mem_filter, decide_eq_true_eq, hσ3_frc_live, hpre_live_iff]
+    exact ⟨fun h => h.2, fun h => ⟨by omega, h⟩⟩
+  have hσ4_chk_live : σ4_chk.liveIds = σ_pre.liveIds := (congrArg SafeState.liveIds hσ4_chk_eq).trans hσ3_chk_live
+  have hσ4_frc_live : σ4_frc.liveIds = σ_pre.liveIds := (congrArg SafeState.liveIds hσ4_frc_eq).trans hσ3_frc_live
+  have hσ4_chk_roots : σ4_chk.roots = σ_pre.roots := (congrArg SafeState.roots hσ4_chk_eq).trans hσ3_chk_roots
+  have hσ4_frc_roots : σ4_frc.roots = σ_pre.roots := (congrArg SafeState.roots hσ4_frc_eq).trans hσ3_frc_roots
+  have hσ4_chk_h0 : σ4_chk.heap 0 =
+      some { emptyRec with rc := 2, slots := fun s => if s = 0 then some (Val.ptr 1) else emptyRec.slots s, inWitness := false } := by
+    rw [hσ4_chk_eq]; simp [phase2bState, hσ3_chk_h0]
+  have hσ4_chk_h1 : σ4_chk.heap 1 =
+      some { emptyRec with rc := 2, slots := fun s => if s = 0 then some (Val.ptr 0) else emptyRec.slots s, inWitness := true } := by
+    rw [hσ4_chk_eq]; simp [phase2bState, hσ3_chk_h1]
+  have hσ4_frc_h0 : σ4_frc.heap 0 =
+      some { emptyRec with rc := 2, slots := fun s => if s = 0 then some (Val.ptr 1) else emptyRec.slots s, inWitness := true } := by
+    rw [hσ4_frc_eq]; simp [phase2bState, hσ3_frc_h0]
+  have hσ4_frc_h1 : σ4_frc.heap 1 =
+      some { emptyRec with rc := 2, slots := fun s => if s = 0 then some (Val.ptr 0) else emptyRec.slots s, inWitness := true } := by
+    rw [hσ4_frc_eq]; simp [phase2bState, hσ3_frc_h1]
+  have hσ4_chk_hge2 : ∀ (o : Nat), 2 ≤ o → o < N + 2 → σ4_chk.heap o = some emptyRec := by
+    intro o h1 h2; rw [hσ4_chk_eq]; simp [phase2bState, hσ3_chk_hge2 o h1 h2, show o ≠ 1 by omega, emptyRec]
+  have hσ4_frc_hge2 : ∀ (o : Nat), 2 ≤ o → o < N + 2 → σ4_frc.heap o = some emptyRec := by
+    intro o h1 h2; rw [hσ4_frc_eq]; simp [phase2bState, hσ3_frc_hge2 o h1 h2, show o ≠ 0 by omega, show o ≠ 1 by omega, emptyRec]
+  -- Step ②b (`execWeakDowngrade`) simplifies via `execWeakDowngrade_of_nil`!
+  have hσ5_chk_eq := execWeakDowngrade_of_nil (o := 0) (cb := 0) hσ4_chk_wIds hfW_chk
+  have hσ5_frc_eq := execWeakDowngrade_of_nil (o := 0) (cb := 0) hσ4_frc_wIds hfW_frc
+  have hwf5_chk : WF twoSlotTG σ5_chk := by
+    have hsw := theorem_1_arc_preservation hwf4_chk.toStructural
+      (MutatorStep.weakDowngrade (o := 0) (cbFresh := 0)
+        (by simp [SafeState.isArc, hσ4_chk_h0, emptyRec]) hfW_chk)
+    apply hsw.toWF
+    intro v hcyc
+    have hsub : ∀ e ∈ (inducedSubgraph (σ5_chk.G_heap twoSlotTG) (fun x => ¬ σ5_chk.witnesses x)).edges,
+        e ∈ (inducedSubgraph (σ4_chk.G_heap twoSlotTG) (fun x => ¬ σ4_chk.witnesses x)).edges := by
+      intro e he
+      cases e with | mk src slot dst =>
+      obtain ⟨he0, hns, hnd⟩ := mem_inducedSubgraph_edges.mp he
+      obtain ⟨r, hr, hs_slot, hval, hdl⟩ := SafeState.mem_heapEdges_iff.mp he0
+      dsimp only at hr hs_slot hval hdl hns hnd ⊢
+      change (execWeakDowngrade σ4_chk 0 0 hfW_chk).heap src = some r at hr
+      change dst ∈ (execWeakDowngrade σ4_chk 0 0 hfW_chk).liveIds at hdl
+      change ¬ (execWeakDowngrade σ4_chk 0 0 hfW_chk).witnesses src at hns
+      change ¬ (execWeakDowngrade σ4_chk 0 0 hfW_chk).witnesses dst at hnd
+      rw [hσ5_chk_eq] at hr hdl hns hnd
+      have he4 : ⟨src, slot, dst⟩ ∈ (σ4_chk.G_heap twoSlotTG).edges := by
+        simp only [SafeState.updateObj] at hr
+        by_cases h0 : src = 0
+        · subst h0; simp only [ite_true, Option.map_eq_some_iff] at hr
+          obtain ⟨r0, hr0, rfl⟩ := hr
+          exact SafeState.mem_heapEdges_iff.mpr ⟨r0, hr0, hs_slot, hval, hdl⟩
+        · simp only [h0, ite_false] at hr
+          exact SafeState.mem_heapEdges_iff.mpr ⟨r, hr, hs_slot, hval, hdl⟩
+      exact mem_inducedSubgraph_edges.mpr ⟨he4, hns, hnd⟩
+    exact hwf4_chk.i5_dfvs v (hcyc.mono hsub)
+  have hwf5_frc : WF twoSlotTG σ5_frc := by
+    have hsw := theorem_1_arc_preservation hwf4_frc.toStructural
+      (MutatorStep.weakDowngrade (o := 0) (cbFresh := 0)
+        (by simp [SafeState.isArc, hσ4_frc_h0, emptyRec]) hfW_frc)
+    apply hsw.toWF
+    intro v hcyc
+    have hsub : ∀ e ∈ (inducedSubgraph (σ5_frc.G_heap twoSlotTG) (fun x => ¬ σ5_frc.witnesses x)).edges,
+        e ∈ (inducedSubgraph (σ4_frc.G_heap twoSlotTG) (fun x => ¬ σ4_frc.witnesses x)).edges := by
+      intro e he
+      cases e with | mk src slot dst =>
+      obtain ⟨he0, hns, hnd⟩ := mem_inducedSubgraph_edges.mp he
+      obtain ⟨r, hr, hs_slot, hval, hdl⟩ := SafeState.mem_heapEdges_iff.mp he0
+      dsimp only at hr hs_slot hval hdl hns hnd ⊢
+      change (execWeakDowngrade σ4_frc 0 0 hfW_frc).heap src = some r at hr
+      change dst ∈ (execWeakDowngrade σ4_frc 0 0 hfW_frc).liveIds at hdl
+      change ¬ (execWeakDowngrade σ4_frc 0 0 hfW_frc).witnesses src at hns
+      change ¬ (execWeakDowngrade σ4_frc 0 0 hfW_frc).witnesses dst at hnd
+      rw [hσ5_frc_eq] at hr hdl hns hnd
+      have he4 : ⟨src, slot, dst⟩ ∈ (σ4_frc.G_heap twoSlotTG).edges := by
+        simp only [SafeState.updateObj] at hr
+        by_cases h0 : src = 0
+        · subst h0; simp only [ite_true, Option.map_eq_some_iff] at hr
+          obtain ⟨r0, hr0, rfl⟩ := hr
+          exact SafeState.mem_heapEdges_iff.mpr ⟨r0, hr0, hs_slot, hval, hdl⟩
+        · simp only [h0, ite_false] at hr
+          exact SafeState.mem_heapEdges_iff.mpr ⟨r, hr, hs_slot, hval, hdl⟩
+      exact mem_inducedSubgraph_edges.mpr ⟨he4, hns, hnd⟩
+    exact hwf4_frc.i5_dfvs v (hcyc.mono hsub)
+  have hflag4_chk : ∀ c wr x r, σ4_chk.weakCB c = some wr → wr.target = some x →
+      σ4_chk.heap x = some r → r.hasWeak = true := by
+    intro c wr x r hcb _ _
+    have hc := (σ4_chk.weakCB_dom c).mp (by simp [hcb])
+    rw [hσ4_chk_wIds] at hc; cases hc
+  have heq5 : HeapWitnessEquiv twoSlotTG σ5_chk σ5_frc :=
+    execWeakDowngrade_heapWitnessEquiv hwf4_chk hflag4_chk heq4 0 0 hfW_chk hfW_frc
+  -- Step ③a: parallel write `a.g = b` (`0.1 = ptr 1`, `.barrier` on both)
+  have hσ5_chk_live : σ5_chk.liveIds = σ_pre.liveIds := (congrArg SafeState.liveIds hσ5_chk_eq).trans hσ4_chk_live
+  have hσ5_frc_live : σ5_frc.liveIds = σ_pre.liveIds := (congrArg SafeState.liveIds hσ5_frc_eq).trans hσ4_frc_live
+  have hσ5_chk_roots : σ5_chk.roots = σ_pre.roots := (congrArg SafeState.roots hσ5_chk_eq).trans hσ4_chk_roots
+  have hσ5_frc_roots : σ5_frc.roots = σ_pre.roots := (congrArg SafeState.roots hσ5_frc_eq).trans hσ4_frc_roots
+  have hσ5_chk_sNew : σ5_chk.sNew = [] := (congrArg SafeState.sNew hσ5_chk_eq).trans hσ4_chk_sNew
+  have hσ5_frc_sNew : σ5_frc.sNew = [] := (congrArg SafeState.sNew hσ5_frc_eq).trans hσ4_frc_sNew
+  have hσ5_chk_sOld : σ5_chk.sOld = σ4_chk.sOld := by
+    change (execWeakDowngrade σ4_chk 0 0 hfW_chk).sOld = _; rw [hσ5_chk_eq]; rfl
+  have hσ5_frc_sOld : σ5_frc.sOld = σ4_frc.sOld := by
+    change (execWeakDowngrade σ4_frc 0 0 hfW_frc).sOld = _; rw [hσ5_frc_eq]; rfl
+  have hσ5_chk_wCB0 : σ5_chk.weakCB 0 = some ⟨some 0, 1⟩ := by
+    change (execWeakDowngrade σ4_chk 0 0 hfW_chk).weakCB 0 = _; rw [hσ5_chk_eq]; simp
+  have hσ5_frc_wCB0 : σ5_frc.weakCB 0 = some ⟨some 0, 1⟩ := by
+    change (execWeakDowngrade σ4_frc 0 0 hfW_frc).weakCB 0 = _; rw [hσ5_frc_eq]; simp
+  have hσ5_chk_h0 : σ5_chk.heap 0 =
+      some { emptyRec with
+        rc := 2, slots := fun s => if s = 0 then some (Val.ptr 1) else emptyRec.slots s,
+        hasWeak := true, inWitness := false } := by
+    change (execWeakDowngrade σ4_chk 0 0 hfW_chk).heap 0 = _; rw [hσ5_chk_eq]; simp [SafeState.updateObj, hσ4_chk_h0]
+  have hσ5_chk_h1 : σ5_chk.heap 1 =
+      some { emptyRec with rc := 2, slots := fun s => if s = 0 then some (Val.ptr 0) else emptyRec.slots s, inWitness := true } := by
+    change (execWeakDowngrade σ4_chk 0 0 hfW_chk).heap 1 = _; rw [hσ5_chk_eq]; simp [SafeState.updateObj, hσ4_chk_h1]
+  have hσ5_frc_h0 : σ5_frc.heap 0 =
+      some { emptyRec with
+        rc := 2, slots := fun s => if s = 0 then some (Val.ptr 1) else emptyRec.slots s,
+        hasWeak := true, inWitness := true } := by
+    change (execWeakDowngrade σ4_frc 0 0 hfW_frc).heap 0 = _; rw [hσ5_frc_eq]; simp [SafeState.updateObj, hσ4_frc_h0]
+  have hσ5_frc_h1 : σ5_frc.heap 1 =
+      some { emptyRec with rc := 2, slots := fun s => if s = 0 then some (Val.ptr 0) else emptyRec.slots s, inWitness := true } := by
+    change (execWeakDowngrade σ4_frc 0 0 hfW_frc).heap 1 = _; rw [hσ5_frc_eq]; simp [SafeState.updateObj, hσ4_frc_h1]
+  have hwf6_chk : WF twoSlotTG σ6_chk :=
+    (storeCopy_barrier_preserves_wf hwf5_chk (u := 0) (s := 1) (y := Val.ptr 1)
+      hσ5_chk_h0 (by decide) (fun v hv => by cases hv; rw [hσ5_chk_live]; exact (hpre_live_iff 1).mpr (by omega))
+      (twoSlotTG_storeTypeCompat (by rw [hσ5_chk_h0]; rfl)
+        (fun v hv => by cases hv; rw [hσ5_chk_h1]; rfl))
+      (receiverExternalRootAnchor_of_direct_root (hσ5_chk_live.symm ▸ (hpre_live_iff 0).mpr (by omega))
+        (by rw [hσ5_chk_roots, (hpre_heap_lt 0 (by omega)).2]; exact Nat.le_refl 1))
+      (fun _ _ => by unfold SafeState.isCycObj; rw [hσ5_chk_h0]; exact twoSlotTG_mayCycle1)).1
+  have hwf6_frc : WF twoSlotTG σ6_frc :=
+    (storeCopy_barrier_preserves_wf hwf5_frc (u := 0) (s := 1) (y := Val.ptr 1)
+      hσ5_frc_h0 (by decide) (fun v hv => by cases hv; rw [hσ5_frc_live]; exact (hpre_live_iff 1).mpr (by omega))
+      (twoSlotTG_storeTypeCompat (by rw [hσ5_frc_h0]; rfl)
+        (fun v hv => by cases hv; rw [hσ5_frc_h1]; rfl))
+      (receiverExternalRootAnchor_of_direct_root (hσ5_frc_live.symm ▸ (hpre_live_iff 0).mpr (by omega))
+        (by rw [hσ5_frc_roots, (hpre_heap_lt 0 (by omega)).2]; exact Nat.le_refl 1))
+      (fun _ _ => by unfold SafeState.isCycObj; rw [hσ5_frc_h0]; exact twoSlotTG_mayCycle1)).1
+  have hσ6_chk_eq : σ6_chk = ((σ5_chk.setRc 1 3).setSlot 0 1 (Val.ptr 1)).recordWitness 0 := by
+    change execStoreCopy twoSlotTG σ5_chk 0 1 (Val.ptr 1) .barrier = _
+    rw [execStoreCopy_null_slot hσ5_chk_h0 hσ5_chk_h1 rfl (by simp [hnull_empty1])]
+    unfold micro5_witnessBarrier
+    have hcyc0 : ((σ5_chk.setRc 1 3).setSlot 0 1 (Val.ptr 1)).isCycObj twoSlotTG 0 = true := by
+      simp [SafeState.isCycObj, SafeState.setSlot, SafeState.setRc, SafeState.updateObj, hσ5_chk_h0, emptyRec, twoSlotTG_mayCycle1]
+    simp only [hcyc0, ite_true]
+  have hσ6_frc_eq : σ6_frc = (σ5_frc.setRc 1 3).setSlot 0 1 (Val.ptr 1) := by
+    change execStoreCopy twoSlotTG σ5_frc 0 1 (Val.ptr 1) .barrier = _
+    rw [execStoreCopy_null_slot hσ5_frc_h0 hσ5_frc_h1 rfl (by simp [hnull_empty1])]
+    unfold micro5_witnessBarrier
+    have hcyc0 : ((σ5_frc.setRc 1 3).setSlot 0 1 (Val.ptr 1)).isCycObj twoSlotTG 0 = true := by
+      simp [SafeState.isCycObj, SafeState.setSlot, SafeState.setRc, SafeState.updateObj, hσ5_frc_h0, emptyRec, twoSlotTG_mayCycle1]
+    simp only [hcyc0, ite_true]
+    unfold SafeState.recordWitness
+    have hin : 0 ∈ ((σ5_frc.setRc 1 3).setSlot 0 1 (Val.ptr 1)).sOld := by
+      change 0 ∈ σ5_frc.sOld; rw [hσ5_frc_sOld]; exact (hσ4_frc_sOld_iff 0).mpr (Or.inl rfl)
+    simp [hin]
+  have hσ6_chk_notW0 : ¬ (0 ∈ ((σ5_chk.setRc 1 3).setSlot 0 1 (Val.ptr 1)).sNew ∨
+      0 ∈ ((σ5_chk.setRc 1 3).setSlot 0 1 (Val.ptr 1)).sOld) := by
+    change ¬ (0 ∈ σ5_chk.sNew ∨ 0 ∈ σ5_chk.sOld)
+    rw [hσ5_chk_sNew, hσ5_chk_sOld]
+    rintro (h1 | h2)
+    · cases h1
+    · have := (hσ4_chk_sOld_iff 0).mp h2; cases this
+  have hσ6_chk_sNew : σ6_chk.sNew = [0] := by
+    rw [hσ6_chk_eq, obs_rw_of_not_mem hσ6_chk_notW0]
+    change 0 :: σ5_chk.sNew = [0]; rw [hσ5_chk_sNew]
+  have hσ6_chk_sOld : σ6_chk.sOld = σ4_chk.sOld :=
+    ((congrArg SafeState.sOld hσ6_chk_eq).trans (obs_rw_sOld _ _)).trans hσ5_chk_sOld
+  have hσ6_frc_sNew : σ6_frc.sNew = [] := (congrArg SafeState.sNew hσ6_frc_eq).trans hσ5_frc_sNew
+  have hσ6_frc_sOld : σ6_frc.sOld = σ4_frc.sOld := (congrArg SafeState.sOld hσ6_frc_eq).trans hσ5_frc_sOld
+  have hσ6_chk_live : σ6_chk.liveIds = σ_pre.liveIds :=
+    ((congrArg SafeState.liveIds hσ6_chk_eq).trans (obs_rw_liveIds _ _)).trans hσ5_chk_live
+  have hσ6_frc_live : σ6_frc.liveIds = σ_pre.liveIds :=
+    (congrArg SafeState.liveIds hσ6_frc_eq).trans hσ5_frc_live
+  have hσ6_chk_wCB0 : σ6_chk.weakCB 0 = some ⟨some 0, 1⟩ :=
+    ((congrArg (fun s => s.weakCB 0) hσ6_chk_eq).trans (congrFun (obs_rw_weakCB _ _) 0)).trans hσ5_chk_wCB0
+  have hσ6_frc_wCB0 : σ6_frc.weakCB 0 = some ⟨some 0, 1⟩ :=
+    (congrArg (fun s => s.weakCB 0) hσ6_frc_eq).trans hσ5_frc_wCB0
+  -- Step ③b: `dropRoot 0` and `dropRoot 1` evaluate via `execDropRoot_rc_gt_one`!
+  have hσ6_chk_h0 : σ6_chk.heap 0 =
+      some { emptyRec with
+        rc := 2,
+        slots := fun s => if s = 1 then some (Val.ptr 1) else if s = 0 then some (Val.ptr 1) else emptyRec.slots s,
+        hasWeak := true, inWitness := true } := by
+    rw [hσ6_chk_eq, obs_rw_of_not_mem hσ6_chk_notW0]
+    simp [SafeState.setSlot, SafeState.setRc, SafeState.updateObj, hσ5_chk_h0]
+  have hσ6_chk_h1 : σ6_chk.heap 1 =
+      some { emptyRec with rc := 3, slots := fun s => if s = 0 then some (Val.ptr 0) else emptyRec.slots s, inWitness := true } := by
+    rw [hσ6_chk_eq, obs_rw_heap_ne _ _ _ (by decide)]
+    simp [SafeState.setSlot, SafeState.setRc, SafeState.updateObj, hσ5_chk_h1]
+  have hσ6_frc_h0 : σ6_frc.heap 0 =
+      some { emptyRec with
+        rc := 2,
+        slots := fun s => if s = 1 then some (Val.ptr 1) else if s = 0 then some (Val.ptr 1) else emptyRec.slots s,
+        hasWeak := true, inWitness := true } := by
+    rw [hσ6_frc_eq]; simp [SafeState.setSlot, SafeState.setRc, SafeState.updateObj, hσ5_frc_h0]
+  have hσ6_frc_h1 : σ6_frc.heap 1 =
+      some { emptyRec with rc := 3, slots := fun s => if s = 0 then some (Val.ptr 0) else emptyRec.slots s, inWitness := true } := by
+    rw [hσ6_frc_eq]; simp [SafeState.setSlot, SafeState.setRc, SafeState.updateObj, hσ5_frc_h1]
+  have hσ7_chk_eq : σ7_chk = (σ6_chk.decRoot 0).setRc 0 1 := execDropRoot_rc_gt_one hσ6_chk_h0 rfl (by decide)
+  have hσ7_frc_eq : σ7_frc = (σ6_frc.decRoot 0).setRc 0 1 := execDropRoot_rc_gt_one hσ6_frc_h0 rfl (by decide)
+  have hσ7_chk_h1 : σ7_chk.heap 1 =
+      some { emptyRec with rc := 3, slots := fun s => if s = 0 then some (Val.ptr 0) else emptyRec.slots s, inWitness := true } := by
+    rw [hσ7_chk_eq]; simp [SafeState.setRc, SafeState.updateObj, SafeState.decRoot, hσ6_chk_h1]
+  have hσ7_frc_h1 : σ7_frc.heap 1 =
+      some { emptyRec with rc := 3, slots := fun s => if s = 0 then some (Val.ptr 0) else emptyRec.slots s, inWitness := true } := by
+    rw [hσ7_frc_eq]; simp [SafeState.setRc, SafeState.updateObj, SafeState.decRoot, hσ6_frc_h1]
+  have hσ8_chk_eq : σ8_chk = (σ7_chk.decRoot 1).setRc 1 2 := execDropRoot_rc_gt_one hσ7_chk_h1 rfl (by decide)
+  have hσ8_frc_eq : σ8_frc = (σ7_frc.decRoot 1).setRc 1 2 := execDropRoot_rc_gt_one hσ7_frc_h1 rfl (by decide)
+  -- `WF` for `σ8_chk` and `σ8_frc` (dropping roots leaves all slots and witness sets unchanged!)
+  have hdrop_pres_wf : ∀ (σ : SafeState) (o : ObjId) (r : ObjRecord),
+      WF twoSlotTG σ → σ.roots o ≥ 1 → σ.heap o = some r → r.immortal = false → r.rc > 1 →
+      WF twoSlotTG (execDropRoot twoSlotTG σ o) := by
+    intro σ o r hwf hrt hr himm hrc
+    have hsw := theorem_1_arc_preservation hwf.toStructural (MutatorStep.dropRoot hrt)
+    apply hsw.toWF
+    have heq := execDropRoot_rc_gt_one (TG := twoSlotTG) hr himm hrc
+    rw [heq]
+    intro v hcyc
+    have hsub : ∀ e ∈ (inducedSubgraph (((σ.decRoot o).setRc o (r.rc - 1)).G_heap twoSlotTG)
+          (fun x => ¬ ((σ.decRoot o).setRc o (r.rc - 1)).witnesses x)).edges,
+        e ∈ (inducedSubgraph (σ.G_heap twoSlotTG) (fun x => ¬ σ.witnesses x)).edges := by
+      intro e he
+      cases e with | mk src slot dst =>
+      obtain ⟨he0, hns, hnd⟩ := mem_inducedSubgraph_edges.mp he
+      obtain ⟨rs, hrs, hs_slot, hval, hdl⟩ := SafeState.mem_heapEdges_iff.mp he0
+      dsimp only at hrs hs_slot hval hdl hns hnd ⊢
+      simp only [SafeState.setRc, SafeState.updateObj, SafeState.decRoot] at hrs hdl
+      have he_orig : ⟨src, slot, dst⟩ ∈ (σ.G_heap twoSlotTG).edges := by
+        by_cases hso : src = o
+        · subst hso; simp only [ite_true, Option.map_eq_some_iff] at hrs
+          obtain ⟨r0, hr0, rfl⟩ := hrs
+          exact SafeState.mem_heapEdges_iff.mpr ⟨r0, hr0, hs_slot, hval, hdl⟩
+        · simp only [hso, ite_false] at hrs
+          exact SafeState.mem_heapEdges_iff.mpr ⟨rs, hrs, hs_slot, hval, hdl⟩
+      exact mem_inducedSubgraph_edges.mpr ⟨he_orig, hns, hnd⟩
+    exact hwf.i5_dfvs v (hcyc.mono hsub)
+  have hσ6_chk_rt : σ6_chk.roots = σ_pre.roots :=
+    ((congrArg SafeState.roots hσ6_chk_eq).trans (obs_rw_roots _ _)).trans hσ5_chk_roots
+  have hσ6_frc_rt : σ6_frc.roots = σ_pre.roots :=
+    (congrArg SafeState.roots hσ6_frc_eq).trans hσ5_frc_roots
+  have hσ7_chk_rt1 : σ7_chk.roots 1 = 1 := by
+    have h1 := congrArg (fun s => s.roots 1) hσ7_chk_eq
+    change σ7_chk.roots 1 = (σ6_chk.decRoot 0).roots 1 at h1
+    rw [h1]; simp only [SafeState.decRoot, show (1 : Nat) ≠ 0 by decide, ite_false, hσ6_chk_rt]
+    exact (hpre_heap_lt 1 (by omega)).2
+  have hσ7_frc_rt1 : σ7_frc.roots 1 = 1 := by
+    have h1 := congrArg (fun s => s.roots 1) hσ7_frc_eq
+    change σ7_frc.roots 1 = (σ6_frc.decRoot 0).roots 1 at h1
+    rw [h1]; simp only [SafeState.decRoot, show (1 : Nat) ≠ 0 by decide, ite_false, hσ6_frc_rt]
+    exact (hpre_heap_lt 1 (by omega)).2
+  have hwf7_chk : WF twoSlotTG σ7_chk :=
+    hdrop_pres_wf σ6_chk 0 _ hwf6_chk (by rw [hσ6_chk_rt, (hpre_heap_lt 0 (by omega)).2]; exact Nat.le_refl 1) hσ6_chk_h0 rfl (by decide)
+  have hwf8_chk : WF twoSlotTG σ8_chk :=
+    hdrop_pres_wf σ7_chk 1 _ hwf7_chk (by rw [hσ7_chk_rt1]; exact Nat.le_refl 1) hσ7_chk_h1 rfl (by decide)
+  have hwf7_frc : WF twoSlotTG σ7_frc :=
+    hdrop_pres_wf σ6_frc 0 _ hwf6_frc (by rw [hσ6_frc_rt, (hpre_heap_lt 0 (by omega)).2]; exact Nat.le_refl 1) hσ6_frc_h0 rfl (by decide)
+  have hwf8_frc : WF twoSlotTG σ8_frc :=
+    hdrop_pres_wf σ7_frc 1 _ hwf7_frc (by rw [hσ7_frc_rt1]; exact Nat.le_refl 1) hσ7_frc_h1 rfl (by decide)
+  have heq8 : HeapWitnessEquiv twoSlotTG σ8_chk σ8_frc :=
+    execDropRoot_heapWitnessEquiv
+      (execDropRoot_heapWitnessEquiv
+        (execStoreCopy_heapWitnessEquiv heq5 0 1 (Val.ptr 1) .barrier .barrier) 0) 1
+  -- Exact structural facts at `σ8_chk` and `σ8_frc` for `padBarrierStores_spec` (via fast `congrArg` chains!)
+  have hσ8_chk_live : σ8_chk.liveIds = σ_pre.liveIds :=
+    (congrArg SafeState.liveIds hσ8_chk_eq).trans ((congrArg SafeState.liveIds hσ7_chk_eq).trans hσ6_chk_live)
+  have hσ8_frc_live : σ8_frc.liveIds = σ_pre.liveIds :=
+    (congrArg SafeState.liveIds hσ8_frc_eq).trans ((congrArg SafeState.liveIds hσ7_frc_eq).trans hσ6_frc_live)
+  have hσ8_chk_sNew : σ8_chk.sNew = [0] :=
+    (congrArg SafeState.sNew hσ8_chk_eq).trans ((congrArg SafeState.sNew hσ7_chk_eq).trans hσ6_chk_sNew)
+  have hσ8_frc_sNew : σ8_frc.sNew = [] :=
+    (congrArg SafeState.sNew hσ8_frc_eq).trans ((congrArg SafeState.sNew hσ7_frc_eq).trans hσ6_frc_sNew)
+  have hσ8_chk_sOld : σ8_chk.sOld = σ4_chk.sOld :=
+    (congrArg SafeState.sOld hσ8_chk_eq).trans ((congrArg SafeState.sOld hσ7_chk_eq).trans hσ6_chk_sOld)
+  have hσ8_frc_sOld : σ8_frc.sOld = σ4_frc.sOld :=
+    (congrArg SafeState.sOld hσ8_frc_eq).trans ((congrArg SafeState.sOld hσ7_frc_eq).trans hσ6_frc_sOld)
+  have hσ8_chk_sOld_iff : ∀ (o : Nat), o ∈ σ8_chk.sOld ↔ o = 1 := fun o => hσ8_chk_sOld ▸ hσ4_chk_sOld_iff o
+  have hσ8_frc_sOld_iff : ∀ (o : Nat), o ∈ σ8_frc.sOld ↔ (o = 0 ∨ o = 1) := fun o => hσ8_frc_sOld ▸ hσ4_frc_sOld_iff o
+  have hσ8_chk_wCB0 : σ8_chk.weakCB 0 = some ⟨some 0, 1⟩ :=
+    (congrArg (fun s => s.weakCB 0) hσ8_chk_eq).trans ((congrArg (fun s => s.weakCB 0) hσ7_chk_eq).trans hσ6_chk_wCB0)
+  have hσ8_frc_wCB0 : σ8_frc.weakCB 0 = some ⟨some 0, 1⟩ :=
+    (congrArg (fun s => s.weakCB 0) hσ8_frc_eq).trans ((congrArg (fun s => s.weakCB 0) hσ7_frc_eq).trans hσ6_frc_wCB0)
+  have hσ8_chk_rt : ∀ (o : Nat), σ8_chk.roots o = if o < 2 then 0 else σ_pre.roots o := by
+    intro o
+    have h8 := congrArg (fun s => s.roots o) hσ8_chk_eq
+    have h7 := congrArg (fun s => s.roots o) hσ7_chk_eq
+    change σ8_chk.roots o = (σ7_chk.decRoot 1).roots o at h8
+    change σ7_chk.roots o = (σ6_chk.decRoot 0).roots o at h7
+    rw [h8]; unfold SafeState.decRoot; dsimp only
+    by_cases h1 : o = 1
+    · subst h1; simp [hσ7_chk_rt1]
+    · simp only [h1, ite_false]; rw [h7]; unfold SafeState.decRoot; dsimp only; rw [hσ6_chk_rt]
+      by_cases h0 : o = 0
+      · subst h0; simp [(hpre_heap_lt 0 (by omega)).2]
+      · simp [h0, show ¬ (o < 2) by omega]
+  have hσ8_frc_rt : ∀ (o : Nat), σ8_frc.roots o = if o < 2 then 0 else σ_pre.roots o := by
+    intro o
+    have h8 := congrArg (fun s => s.roots o) hσ8_frc_eq
+    have h7 := congrArg (fun s => s.roots o) hσ7_frc_eq
+    change σ8_frc.roots o = (σ7_frc.decRoot 1).roots o at h8
+    change σ7_frc.roots o = (σ6_frc.decRoot 0).roots o at h7
+    rw [h8]; unfold SafeState.decRoot; dsimp only
+    by_cases h1 : o = 1
+    · subst h1; simp [hσ7_frc_rt1]
+    · simp only [h1, ite_false]; rw [h7]; unfold SafeState.decRoot; dsimp only; rw [hσ6_frc_rt]
+      by_cases h0 : o = 0
+      · subst h0; simp [(hpre_heap_lt 0 (by omega)).2]
+      · simp [h0, show ¬ (o < 2) by omega]
+  have hσ8_chk_hge2 : ∀ (o : Nat), 2 ≤ o → o < N + 2 → σ8_chk.heap o = some emptyRec := by
+    intro o h1 h2
+    have hne0 : o ≠ 0 := by omega
+    have hne1 : o ≠ 1 := by omega
+    have h5o : σ5_chk.heap o = some emptyRec := by
+      change (execWeakDowngrade σ4_chk 0 0 hfW_chk).heap o = _
+      rw [hσ5_chk_eq]; simp [SafeState.updateObj, hne0, hσ4_chk_hge2 o h1 h2]
+    have h6o : σ6_chk.heap o = some emptyRec := by
+      rw [hσ6_chk_eq, obs_rw_heap_ne _ _ _ hne0]
+      simp [SafeState.setSlot, SafeState.setRc, SafeState.updateObj, hne0, hne1, h5o]
+    have h7o : σ7_chk.heap o = some emptyRec := by
+      rw [hσ7_chk_eq]; simp [SafeState.setRc, SafeState.updateObj, SafeState.decRoot, hne0, h6o]
+    rw [hσ8_chk_eq]; simp [SafeState.setRc, SafeState.updateObj, SafeState.decRoot, hne1, h7o]
+  have hσ8_frc_hge2 : ∀ (o : Nat), 2 ≤ o → o < N + 2 → σ8_frc.heap o = some emptyRec := by
+    intro o h1 h2
+    have hne0 : o ≠ 0 := by omega
+    have hne1 : o ≠ 1 := by omega
+    have h5o : σ5_frc.heap o = some emptyRec := by
+      change (execWeakDowngrade σ4_frc 0 0 hfW_frc).heap o = _
+      rw [hσ5_frc_eq]; simp [SafeState.updateObj, hne0, hσ4_frc_hge2 o h1 h2]
+    have h6o : σ6_frc.heap o = some emptyRec := by
+      rw [hσ6_frc_eq]; simp [SafeState.setSlot, SafeState.setRc, SafeState.updateObj, hne0, hne1, h5o]
+    have h7o : σ7_frc.heap o = some emptyRec := by
+      rw [hσ7_frc_eq]; simp [SafeState.setRc, SafeState.updateObj, SafeState.decRoot, hne0, h6o]
+    rw [hσ8_frc_eq]; simp [SafeState.setRc, SafeState.updateObj, SafeState.decRoot, hne1, h7o]
+  have hσ8_chk_h0 : σ8_chk.heap 0 =
+      some { emptyRec with
+        rc := 1,
+        slots := fun s => if s = 1 then some (Val.ptr 1) else if s = 0 then some (Val.ptr 1) else emptyRec.slots s,
+        hasWeak := true, inWitness := true } := by
+    rw [hσ8_chk_eq, hσ7_chk_eq]; simp [SafeState.setRc, SafeState.updateObj, SafeState.decRoot, hσ6_chk_h0]
+  have hσ8_chk_h1 : σ8_chk.heap 1 =
+      some { emptyRec with rc := 2, slots := fun s => if s = 0 then some (Val.ptr 0) else emptyRec.slots s, inWitness := true } := by
+    rw [hσ8_chk_eq]; simp [SafeState.setRc, SafeState.updateObj, SafeState.decRoot, hσ7_chk_h1]
+  have hσ8_frc_h0 : σ8_frc.heap 0 =
+      some { emptyRec with
+        rc := 1,
+        slots := fun s => if s = 1 then some (Val.ptr 1) else if s = 0 then some (Val.ptr 1) else emptyRec.slots s,
+        hasWeak := true, inWitness := true } := by
+    rw [hσ8_frc_eq, hσ7_frc_eq]; simp [SafeState.setRc, SafeState.updateObj, SafeState.decRoot, hσ6_frc_h0]
+  have hσ8_frc_h1 : σ8_frc.heap 1 =
+      some { emptyRec with rc := 2, slots := fun s => if s = 0 then some (Val.ptr 0) else emptyRec.slots s, inWitness := true } := by
+    rw [hσ8_frc_eq]; simp [SafeState.setRc, SafeState.updateObj, SafeState.decRoot, hσ7_frc_h1]
+  have hσ8_edges_dst2 : ∀ (σ : SafeState),
+      σ.liveIds = σ_pre.liveIds →
+      (∀ (o : Nat), 2 ≤ o → o < N + 2 → σ.heap o = some emptyRec) →
+      ∀ e ∈ (σ.G_heap twoSlotTG).edges, (e.dst : Nat) < 2 → (e.src : Nat) < 2 := by
+    intro σ hlive hge2 e he _
+    by_cases hlt2 : (e.src : Nat) < 2
+    · exact hlt2
+    · obtain ⟨r, hr, _, hval, _⟩ := SafeState.mem_heapEdges_iff.mp he
+      have hlt : (e.src : Nat) < N + 2 := (hpre_live_iff e.src).mp (hlive ▸ (σ.heap_dom e.src).mp (by simp [hr]))
+      rw [hge2 e.src (Nat.le_of_not_lt hlt2) hlt] at hr; cases hr
+      simp [emptyRec] at hval
+  -- Step ③b: Apply `padBarrierStores_spec` to BOTH checked and forced (`k = N - 1`, `start = 3`)!
+  have hpad_chk := padBarrierStores_spec k 3 σ8_chk (by omega) hwf8_chk
+    (fun o ho _ => by
+      have hlt := (hpre_live_iff o).mp (hσ8_chk_live ▸ ho)
+      by_cases h0 : o = 0
+      · subst h0; exact ⟨_, hσ8_chk_h0, rfl, rfl⟩
+      · by_cases h1 : o = 1
+        · subst h1; exact ⟨_, hσ8_chk_h1, rfl, rfl⟩
+        · exact ⟨emptyRec, hσ8_chk_hge2 o (by omega) hlt, rfl, rfl⟩)
+    (hσ8_chk_live.symm ▸ (hpre_live_iff 2).mpr (by omega))
+    (fun o h1 h2 => ⟨by rw [hσ8_chk_rt o]; simp [show ¬ (o < 2) by omega, (hpre_heap_lt o (by omega)).2],
+      hσ8_chk_hge2 o (by omega) (by omega)⟩)
+    (fun o h1 _ => ⟨by rw [hσ8_chk_sNew]; simp; omega, fun hm => by have := (hσ8_chk_sOld_iff o).mp hm; omega⟩)
+    (fun o ho => by rw [hσ8_chk_rt o]; simp [ho])
+    (fun o ho hmem => by
+      rw [hσ8_chk_rt o]; simp [show ¬ (o < 2) by omega]
+      exact (hpre_heap_lt o ((hpre_live_iff o).mp (hσ8_chk_live ▸ hmem))).2)
+    (hσ8_edges_dst2 σ8_chk hσ8_chk_live hσ8_chk_hge2)
+  have hpad_frc := padBarrierStores_spec k 3 σ8_frc (by omega) hwf8_frc
+    (fun o ho _ => by
+      have hlt := (hpre_live_iff o).mp (hσ8_frc_live ▸ ho)
+      by_cases h0 : o = 0
+      · subst h0; exact ⟨_, hσ8_frc_h0, rfl, rfl⟩
+      · by_cases h1 : o = 1
+        · subst h1; exact ⟨_, hσ8_frc_h1, rfl, rfl⟩
+        · exact ⟨emptyRec, hσ8_frc_hge2 o (by omega) hlt, rfl, rfl⟩)
+    (hσ8_frc_live.symm ▸ (hpre_live_iff 2).mpr (by omega))
+    (fun o h1 h2 => ⟨by rw [hσ8_frc_rt o]; simp [show ¬ (o < 2) by omega, (hpre_heap_lt o (by omega)).2],
+      hσ8_frc_hge2 o (by omega) (by omega)⟩)
+    (fun o h1 _ => ⟨by rw [hσ8_frc_sNew]; simp, fun hm => by rcases (hσ8_frc_sOld_iff o).mp hm with rfl | rfl <;> omega⟩)
+    (fun o ho => by rw [hσ8_frc_rt o]; simp [ho])
+    (fun o ho hmem => by
+      rw [hσ8_frc_rt o]; simp [show ¬ (o < 2) by omega]
+      exact (hpre_heap_lt o ((hpre_live_iff o).mp (hσ8_frc_live ▸ hmem))).2)
+    (hσ8_edges_dst2 σ8_frc hσ8_frc_live hσ8_frc_hge2)
+  obtain ⟨hwf_pc, hlive_pc, hrt_pc, _, hwC_pc, _, hsNlen_pc, hsNsub_pc, hlt2_pc, hedst_pc, hel2_pc⟩ := hpad_chk
+  obtain ⟨hwf_pf, hlive_pf, hrt_pf, _, hwC_pf, _, hsNlen_pf, _, _, _, _⟩ := hpad_frc
+  -- `HeapWitnessEquiv` across `padBarrierStores` (identical sequence of barrier stores on both sides!)
+  have hpad_heq : ∀ (m s : Nat) {sa sb : SafeState}, HeapWitnessEquiv twoSlotTG sa sb →
+      HeapWitnessEquiv twoSlotTG (padBarrierStores twoSlotTG 2 s m sa) (padBarrierStores twoSlotTG 2 s m sb) := by
+    intro m; induction m with
+    | zero => intro _ _ _ h; exact h
+    | succ m ih =>
+      intro s sa sb h
+      exact ih (s + 1) (execStoreCopy_heapWitnessEquiv h s 0 (Val.ptr 2) .barrier .barrier)
+  have heq_pad : HeapWitnessEquiv twoSlotTG σ_pad_chk σ_pad_frc := hpad_heq k 3 heq8
+  have hsN_chk_N : σ_pad_chk.sNew.length = N := by
+    rw [hsNlen_pc, hσ8_chk_sNew]; simp [k]; omega
+  have hsN_frc_Nm1 : σ_pad_frc.sNew.length = N - 1 := by
+    rw [hsNlen_pf, hσ8_frc_sNew]; simp [k]
+  have htrig_chk : σ_pad_chk.sNew.length ≥ N := by omega
+  have htrig_frc : ¬ (σ_pad_frc.sNew.length ≥ N) := by omega
+  -- Step ④ on Checked (`MinorGC_U` triggers, reclaiming `0` and `1` and invalidating `weakCB 0`!):
+  have hauto_chk_eq : σ_auto_chk = (minorGC twoSlotTG U σ_pad_chk).1 := by simp [σ_auto_chk, htrig_chk]
+  have hauto_frc_eq : σ_auto_frc = σ_pad_frc := by simp [σ_auto_frc, htrig_frc]
+  have hround_chk := theorem_2_collectRound_sound U hwf_pc false (fun _ => False)
+  have h0_in_sNew : (0 : ObjId) ∈ σ_pad_chk.sNew := hsNsub_pc 0 (by rw [hσ8_chk_sNew]; simp)
+  have h0_cyc : σ_pad_chk.isCycObj twoSlotTG 0 = true := by
+    unfold SafeState.isCycObj; rw [hlt2_pc 0 (by decide), hσ8_chk_h0]; exact twoSlotTG_mayCycle1
+  have h1_cyc : σ_pad_chk.isCycObj twoSlotTG 1 = true := by
+    unfold SafeState.isCycObj; rw [hlt2_pc 1 (by decide), hσ8_chk_h1]; exact twoSlotTG_mayCycle1
+  have h0_M : markGrayM twoSlotTG σ_pad_chk (roundSeeds twoSlotTG σ_pad_chk false (fun _ => False)) 0 :=
+    ⟨0, Or.inl h0_in_sNew, h0_cyc, Reach.refl 0⟩
+  have he01_pad : ⟨0, 0, 1⟩ ∈ (σ_pad_chk.G_heap twoSlotTG).edges :=
+    hel2_pc ⟨0, 0, 1⟩
+      (SafeState.mem_heapEdges_iff.mpr ⟨_, hσ8_chk_h0, hslot0_mem, by simp, hσ8_chk_live.symm ▸ (hpre_live_iff 1).mpr (by omega)⟩)
+      (by decide)
+  have h1_M : markGrayM twoSlotTG σ_pad_chk (roundSeeds twoSlotTG σ_pad_chk false (fun _ => False)) 1 :=
+    lemma_2_5_M_out_closed h0_M ⟨⟨0, 0, 1⟩, he01_pad, rfl, rfl⟩ h1_cyc
+  letI dM_pc : DecidablePred (markGrayM twoSlotTG σ_pad_chk (roundSeeds twoSlotTG σ_pad_chk false (fun _ => False))) := decPred _
+  have hno_D_lt2 : ∀ (v : Nat), v < 2 → ¬ rescueD twoSlotTG σ_pad_chk
+      (markGrayM twoSlotTG σ_pad_chk (roundSeeds twoSlotTG σ_pad_chk false (fun _ => False))) v := by
+    intro v hv ⟨d, ⟨hdM, hd_tr⟩, hreach⟩
+    -- Walk backwards along `hreach`: every edge into `< 2` has source `< 2`, so `d < 2`!
+    have hback : ∀ (a b : Nat), Reach (inducedSubgraph (σ_pad_chk.G_cyc twoSlotTG)
+        (markGrayM twoSlotTG σ_pad_chk (roundSeeds twoSlotTG σ_pad_chk false (fun _ => False)))) a b →
+        b < 2 → a < 2 := by
+      intro a b hr
+      induction hr with
+      | refl => exact id
+      | step hadj _ ih =>
+        intro hb
+        have hmid := ih hb
+        obtain ⟨e, he, hsrc, hdst⟩ := hadj
+        have he_heap : e ∈ (σ_pad_chk.G_heap twoSlotTG).edges :=
+          (mem_G_cyc_edges_iff.mp (mem_inducedSubgraph_edges.mp he).1).1
+        rw [← hsrc]; exact hedst_pc e he_heap (hdst ▸ hmid)
+    have hd_lt2 : (d : Nat) < 2 := hback d v hreach hv
+    rw [lemma_2_5_trialRc_exact hwf_pc hdM] at hd_tr
+    have hrt_d0 : σ_pad_chk.roots d = 0 := by rw [hrt_pc, hσ8_chk_rt d]; simp [hd_lt2]
+    have hno_ext : inDegIn (σ_pad_chk.G_heap twoSlotTG)
+        (fun u => ¬ markGrayM twoSlotTG σ_pad_chk (roundSeeds twoSlotTG σ_pad_chk false (fun _ => False)) u) d = 0 := by
+      unfold inDegIn
+      have hnil : (σ_pad_chk.G_heap twoSlotTG).edges.filter (fun e => decide
+          (¬ markGrayM twoSlotTG σ_pad_chk (roundSeeds twoSlotTG σ_pad_chk false (fun _ => False)) e.src ∧ e.dst = d)) = [] := by
+        apply List.filter_eq_nil_iff.mpr
+        intro e he
+        simp only [decide_eq_true_eq, not_and]
+        intro hnotM hdst
+        have hsrc_lt2 : (e.src : Nat) < 2 := hedst_pc e he (hdst ▸ hd_lt2)
+        cases hs : e.src with
+        | zero => exact hnotM (hs ▸ h0_M)
+        | succ n =>
+          cases n with
+          | zero => exact hnotM (hs ▸ h1_M)
+          | succ m =>
+            rw [hs] at hsrc_lt2
+            exact Nat.not_lt_of_le (Nat.succ_le_succ (Nat.succ_le_succ (Nat.zero_le m))) hsrc_lt2
+      rw [hnil]; rfl
+    rw [hrt_d0, hno_ext] at hd_tr
+    exact Nat.lt_irrefl 0 hd_tr
+  have h0_dead : 0 ∉ σ_auto_chk.liveIds := by
+    rw [hauto_chk_eq]
+    exact hround_chk.gamma_freed 0 ⟨h0_M, hno_D_lt2 0 (by decide)⟩
+  have h1_dead : 1 ∉ σ_auto_chk.liveIds := by
+    rw [hauto_chk_eq]
+    exact hround_chk.gamma_freed 1 ⟨h1_M, hno_D_lt2 1 (by decide)⟩
+  have hcb_chk_none : σ_auto_chk.weakCB 0 = some ⟨none, 1⟩ := by
+    rw [hauto_chk_eq]
+    change (collectRound twoSlotTG U σ_pad_chk false (fun _ => False)).1.weakCB 0 = _
+    rw [hround_chk.weakCB_spec 0, hwC_pc, hσ8_chk_wCB0]
+    have h0d : 0 ∉ (collectRound twoSlotTG U σ_pad_chk false (fun _ => False)).1.liveIds :=
+      hround_chk.gamma_freed 0 ⟨h0_M, hno_D_lt2 0 (by decide)⟩
+    change some (if 0 ∈ (collectRound twoSlotTG U σ_pad_chk false (fun _ => False)).1.liveIds then _ else _) = _
+    exact congrArg some (ite_eq_right_iff.mpr fun hm => absurd hm h0d)
+  have hcb_frc_some : σ_auto_frc.weakCB 0 = some ⟨some 0, 1⟩ := by
+    rw [hauto_frc_eq, hwC_pf, hσ8_frc_wCB0]
+  have hupg_chk : stepWeakUpgradeVal σ_auto_chk 0 = .null := by simp [stepWeakUpgradeVal, hcb_chk_none]
+  have hupg_frc : stepWeakUpgradeVal σ_auto_frc 0 = .ptr 0 := by simp [stepWeakUpgradeVal, hcb_frc_some]
+  refine ⟨hwf_pc, hwf_pf, heq_pad,
+    by rw [hlive_pc, hσ8_chk_live, hpre_len],
+    by rw [hlive_pf, hσ8_frc_live, hpre_len],
+    hsN_chk_N, hsN_frc_Nm1,
+    htrig_chk, htrig_frc,
+    h0_dead, h1_dead, hcb_chk_none, hupg_chk, by rw [hupg_chk]; rfl,
+    by change 0 ∈ σ_auto_frc.liveIds; rw [hauto_frc_eq, hlive_pf, hσ8_frc_live]; exact (hpre_live_iff 0).mpr (by omega),
+    by change 1 ∈ σ_auto_frc.liveIds; rw [hauto_frc_eq, hlive_pf, hσ8_frc_live]; exact (hpre_live_iff 1).mpr (by omega),
+    hcb_frc_some, hupg_frc, by rw [hupg_frc]; rfl⟩
+
+/-- **Exact Talqor Runtime Threshold Specialization (`N = 4096 = SSCC_MIN_THRESHOLD`, `L = 4098`)**:
+    Instantiates `theorem_2A_twoObj_auto_minor_padding_divergence` at `N = 4096`, proving that with
+    `4095` distinct-receiver padding writes after Step ③ (zero further allocations, `L = 4098` live
+    cycle-capable objects), Talqor's exact automatic `MinorGC` threshold
+    `ssccMinorThreshold 4098 = max 4096 (4098 / 2) = 4096` triggers ONLY on the checked run
+    (`|S_new| = 4096 ≥ 4096`, `weak_upgrade(w) != null` returns **`false`**) and NOT on the forced
+    run (`|S_new| = 4095 < 4096`, `weak_upgrade(w) != null` returns **`true`**)! -/
+theorem theorem_2A_twoObj_auto_minor_padding_4096 (U : SurvivorOperator twoSlotTG) :
+    ssccMinorThreshold 4098 = 4096 ∧
+    4096 ≥ ssccMinorThreshold 4098 ∧
+    ¬ (4095 ≥ ssccMinorThreshold 4098) ∧
+    (∃ (σ_pad_chk σ_pad_frc σ_auto_chk σ_auto_frc : SafeState),
+      WF twoSlotTG σ_pad_chk ∧ WF twoSlotTG σ_pad_frc ∧
+      HeapWitnessEquiv twoSlotTG σ_pad_chk σ_pad_frc ∧
+      σ_pad_chk.liveIds.length = 4098 ∧
+      σ_pad_frc.liveIds.length = 4098 ∧
+      σ_pad_chk.sNew.length = 4096 ∧
+      σ_pad_frc.sNew.length = 4095 ∧
+      σ_auto_chk = (if σ_pad_chk.sNew.length ≥ ssccMinorThreshold σ_pad_chk.liveIds.length
+        then (minorGC twoSlotTG U σ_pad_chk).1 else σ_pad_chk) ∧
+      σ_auto_frc = (if σ_pad_frc.sNew.length ≥ ssccMinorThreshold σ_pad_frc.liveIds.length
+        then (minorGC twoSlotTG U σ_pad_frc).1 else σ_pad_frc) ∧
+      (stepWeakUpgradeVal σ_auto_chk 0 != .null) = false ∧
+      (stepWeakUpgradeVal σ_auto_frc 0 != .null) = true) := by
+  have hthr : ssccMinorThreshold 4098 = 4096 := by decide
+  refine ⟨hthr, by omega, by omega, ?_⟩
+  obtain ⟨hfW_chk, hfW_frc, hmain⟩ := theorem_2A_twoObj_auto_minor_padding_divergence 4096 (by omega) U
+  obtain ⟨hwf_pc, hwf_pf, heq_pad, hL_c, hL_f, hN_c, hN_f, _, _, _, _, _, _, hfalse, _, _, _, _, htrue⟩ := hmain
+  refine ⟨_, _, _, _, hwf_pc, hwf_pf, heq_pad, hL_c, hL_f, hN_c, hN_f, ?_, ?_, hfalse, htrue⟩
+  · simp [hL_c, hthr]
+  · simp [hL_f, hthr]
+
+/-! ### 10.5 `allSurvivorOp` (`U_all`) & Tightness Regression Theorems -/
+
+/-- All-survivor witness operator `U_all`: retains every vertex in the rescued black set `D`.
+    Admissible (`SurvivorOperator`) because removing all of `D` from `G_heap[D]` leaves an
+    induced subgraph with zero edges, which is trivially acyclic (`IsDFVS`). -/
+def allSurvivorOp (TG : TypeGraph) : SurvivorOperator TG where
+  select := fun _ _ D _ v => D v
+  subset_D := fun _ _ _ _ _ _ _ h => h
+  dfvs_D := by
+    intro σ W0 D S_old1 dD dSel _ _ _ v hcyc
+    cases hcyc with
+    | single hadj =>
+      obtain ⟨e, he, _, _⟩ := hadj
+      obtain ⟨he0, hns, _⟩ := mem_inducedSubgraph_edges.mp he
+      exact hns ((@mem_inducedSubgraph_edges _ _ _ _ (σ.G_heap TG) D dD e).mp he0).2.1
+    | step hadj _ =>
+      obtain ⟨e, he, _, _⟩ := hadj
+      obtain ⟨he0, hns, _⟩ := mem_inducedSubgraph_edges.mp he
+      exact hns ((@mem_inducedSubgraph_edges _ _ _ _ (σ.G_heap TG) D dD e).mp he0).2.1
+
+private def twoObjHeap4_all_chk : SafeState :=
+  phase2bState twoObjHeap3_chk true (fun v => v = 0 ∨ v = 1)
+
+private theorem twoObjHeap4_all_chk_isArc0 : twoObjHeap4_all_chk.isArc 0 = true := by decide
+private theorem twoObjHeap4_all_chk_freshW0 : (0 : WeakId) ∉ twoObjHeap4_all_chk.weakIds := by decide
+
+private def twoObjHeap5_all_chk : SafeState :=
+  (execWeakDowngradeCore twoObjHeap4_all_chk 0 0 twoObjHeap4_all_chk_freshW0 (some 1) (fun _ => none) 0).1
+private def twoObjHeap6_all_chk : SafeState := execStoreCopy twoSlotTG twoObjHeap5_all_chk 0 1 (Val.ptr 1) .barrier
+private def twoObjHeap7_all_chk : SafeState := execDropRoot twoSlotTG twoObjHeap6_all_chk 0
+private def twoObjHeap8_all_chk : SafeState := execDropRoot twoSlotTG twoObjHeap7_all_chk 1
+
+private theorem twoObjHeap3_allSurvivorOp_majorGC :
+    (majorGC twoSlotTG (allSurvivorOp twoSlotTG) twoObjHeap3_chk).1 = twoObjHeap4_all_chk ∧
+    (majorGC twoSlotTG (allSurvivorOp twoSlotTG) twoObjHeap3_frc).1 = twoObjHeap4_frc := by
+  obtain ⟨hwf3_chk, hwf3_frc, _, _⟩ := twoObjHeap3_wf_and_majorGC
+  have h3_chk_Gcyc : (twoObjHeap3_chk.G_cyc twoSlotTG).edges = [⟨1, 0, 0⟩, ⟨0, 0, 1⟩] := by decide
+  have h3_frc_Gcyc : (twoObjHeap3_frc.G_cyc twoSlotTG).edges = [⟨1, 0, 0⟩, ⟨0, 0, 1⟩] := by decide
+  have h3_chk_sNew : twoObjHeap3_chk.sNew = [1] := by decide
+  have h3_chk_sOld : twoObjHeap3_chk.sOld = [] := by decide
+  have h3_frc_sNew : twoObjHeap3_frc.sNew = [1, 0] := by decide
+  have h3_frc_sOld : twoObjHeap3_frc.sOld = [] := by decide
+  -- Checked side under `allSurvivorOp`
+  have hM_chk : ∀ v, markGrayM twoSlotTG twoObjHeap3_chk
+      (roundSeeds twoSlotTG twoObjHeap3_chk true (fun _ => False)) v ↔ (v = 0 ∨ v = 1) := by
+    intro v; constructor
+    · rintro ⟨s, hs, _, hreach⟩
+      have hs1 : s = 1 := by
+        rcases hs with (hsn | hso) | ⟨hF, _⟩
+        · rw [h3_chk_sNew] at hsn; simp only [List.mem_cons, List.not_mem_nil, or_false] at hsn; exact hsn
+        · rw [h3_chk_sOld] at hso; cases hso
+        · cases hF
+      have hwalk : ∀ a b, Reach (twoObjHeap3_chk.G_cyc twoSlotTG) a b → (a = 0 ∨ a = 1) → (b = 0 ∨ b = 1) := by
+        intro a b hr; induction hr with
+        | refl => exact id
+        | step hadj _ ih =>
+          intro _; obtain ⟨e, he, _, hd⟩ := hadj; rw [h3_chk_Gcyc] at he
+          simp only [List.mem_cons, List.not_mem_nil, or_false] at he
+          rcases he with rfl | rfl <;> apply ih <;> simp [hd.symm]
+      exact hwalk s v hreach (Or.inr hs1)
+    · rintro (rfl | rfl)
+      · exact ⟨1, Or.inl (Or.inl (by rw [h3_chk_sNew]; decide)), by decide,
+          Reach.single ⟨⟨1, 0, 0⟩, by rw [h3_chk_Gcyc]; decide, rfl, rfl⟩⟩
+      · exact ⟨1, Or.inl (Or.inl (by rw [h3_chk_sNew]; decide)), by decide, Reach.refl 1⟩
+  letI dM_chk : DecidablePred (markGrayM twoSlotTG twoObjHeap3_chk
+      (roundSeeds twoSlotTG twoObjHeap3_chk true (fun _ => False))) := decPred _
+  have hD_chk : ∀ v, rescueD twoSlotTG twoObjHeap3_chk
+      (markGrayM twoSlotTG twoObjHeap3_chk (roundSeeds twoSlotTG twoObjHeap3_chk true (fun _ => False))) v ↔
+      (v = 0 ∨ v = 1) := by
+    intro v; constructor
+    · intro hD; exact (hM_chk v).mp (rescueD_subset_M hD)
+    · rintro (rfl | rfl)
+      · have htr : trialRc twoSlotTG twoObjHeap3_chk
+            (markGrayM twoSlotTG twoObjHeap3_chk (roundSeeds twoSlotTG twoObjHeap3_chk true (fun _ => False))) 0 > 0 := by
+          rw [lemma_2_5_trialRc_exact hwf3_chk ((hM_chk 0).mpr (Or.inl rfl))]
+          have : twoObjHeap3_chk.roots 0 = 1 := by decide
+          omega
+        exact rescueD0_subset_rescueD ⟨(hM_chk 0).mpr (Or.inl rfl), htr⟩
+      · have htr : trialRc twoSlotTG twoObjHeap3_chk
+            (markGrayM twoSlotTG twoObjHeap3_chk (roundSeeds twoSlotTG twoObjHeap3_chk true (fun _ => False))) 1 > 0 := by
+          rw [lemma_2_5_trialRc_exact hwf3_chk ((hM_chk 1).mpr (Or.inr rfl))]
+          have : twoObjHeap3_chk.roots 1 = 1 := by decide
+          omega
+        exact rescueD0_subset_rescueD ⟨(hM_chk 1).mpr (Or.inr rfl), htr⟩
+  have hG_chk_emp : ∀ v ∈ twoObjHeap3_chk.liveIds, ¬ whiteGamma twoSlotTG twoObjHeap3_chk
+      (markGrayM twoSlotTG twoObjHeap3_chk (roundSeeds twoSlotTG twoObjHeap3_chk true (fun _ => False))) v :=
+    fun v _ ⟨hM, hnotD⟩ => hnotD ((hD_chk v).mpr ((hM_chk v).mp hM))
+  have hS_chk_iff : ∀ v,
+      ((roundSOld1 twoObjHeap3_chk true v ∧ ¬ rescueD twoSlotTG twoObjHeap3_chk
+          (markGrayM twoSlotTG twoObjHeap3_chk (roundSeeds twoSlotTG twoObjHeap3_chk true (fun _ => False))) v) ∨
+        (allSurvivorOp twoSlotTG).select twoObjHeap3_chk (roundW0 twoObjHeap3_chk true)
+          (rescueD twoSlotTG twoObjHeap3_chk (markGrayM twoSlotTG twoObjHeap3_chk
+            (roundSeeds twoSlotTG twoObjHeap3_chk true (fun _ => False))))
+          (roundSOld1 twoObjHeap3_chk true) v) ↔ (v = 0 ∨ v = 1) := by
+    intro v
+    simp only [roundSOld1, ite_true, false_and, false_or, allSurvivorOp]
+    exact hD_chk v
+  have hr4_chk : collectRound twoSlotTG (allSurvivorOp twoSlotTG) twoObjHeap3_chk true (fun _ => False) =
+      (twoObjHeap4_all_chk, 0, []) :=
+    obs_collectRound_eval_zero (allSurvivorOp twoSlotTG) true (fun _ => False) (fun v => v = 0 ∨ v = 1)
+      ⟨1, by decide, Or.inl (Or.inl (by rw [h3_chk_sNew]; decide))⟩ hG_chk_emp hS_chk_iff
+  have hmaj_chk : (majorGC twoSlotTG (allSurvivorOp twoSlotTG) twoObjHeap3_chk).1 = twoObjHeap4_all_chk := by
+    have hlen : twoObjHeap3_chk.liveIds.length + 1 = 3 := by decide
+    change (majorGCFuel twoSlotTG (allSurvivorOp twoSlotTG) (twoObjHeap3_chk.liveIds.length + 1) twoObjHeap3_chk).1 = _
+    rw [hlen]; unfold majorGCFuel
+    simp only [show ¬ (twoObjHeap3_chk.sNew = [] ∧ twoObjHeap3_chk.sOld = []) by simp [h3_chk_sNew],
+      ite_false, hr4_chk, ite_true]
+  -- Forced side under `allSurvivorOp`
+  have hM_frc : ∀ v, markGrayM twoSlotTG twoObjHeap3_frc
+      (roundSeeds twoSlotTG twoObjHeap3_frc true (fun _ => False)) v ↔ (v = 0 ∨ v = 1) := by
+    intro v; constructor
+    · rintro ⟨s, hs, _, hreach⟩
+      have hs01 : s = 0 ∨ s = 1 := by
+        rcases hs with (hsn | hso) | ⟨hF, _⟩
+        · rw [h3_frc_sNew] at hsn; simp only [List.mem_cons, List.not_mem_nil, or_false] at hsn
+          exact hsn.elim Or.inr Or.inl
+        · rw [h3_frc_sOld] at hso; cases hso
+        · cases hF
+      have hwalk : ∀ a b, Reach (twoObjHeap3_frc.G_cyc twoSlotTG) a b → (a = 0 ∨ a = 1) → (b = 0 ∨ b = 1) := by
+        intro a b hr; induction hr with
+        | refl => exact id
+        | step hadj _ ih =>
+          intro _; obtain ⟨e, he, _, hd⟩ := hadj; rw [h3_frc_Gcyc] at he
+          simp only [List.mem_cons, List.not_mem_nil, or_false] at he
+          rcases he with rfl | rfl <;> apply ih <;> simp [hd.symm]
+      exact hwalk s v hreach hs01
+    · rintro (rfl | rfl)
+      · exact ⟨0, Or.inl (Or.inl (by rw [h3_frc_sNew]; decide)), by decide, Reach.refl 0⟩
+      · exact ⟨1, Or.inl (Or.inl (by rw [h3_frc_sNew]; decide)), by decide, Reach.refl 1⟩
+  letI dM_frc : DecidablePred (markGrayM twoSlotTG twoObjHeap3_frc
+      (roundSeeds twoSlotTG twoObjHeap3_frc true (fun _ => False))) := decPred _
+  have hD_frc : ∀ v, rescueD twoSlotTG twoObjHeap3_frc
+      (markGrayM twoSlotTG twoObjHeap3_frc (roundSeeds twoSlotTG twoObjHeap3_frc true (fun _ => False))) v ↔
+      (v = 0 ∨ v = 1) := by
+    intro v; constructor
+    · intro hD; exact (hM_frc v).mp (rescueD_subset_M hD)
+    · rintro (rfl | rfl)
+      · have htr : trialRc twoSlotTG twoObjHeap3_frc
+            (markGrayM twoSlotTG twoObjHeap3_frc (roundSeeds twoSlotTG twoObjHeap3_frc true (fun _ => False))) 0 > 0 := by
+          rw [lemma_2_5_trialRc_exact hwf3_frc ((hM_frc 0).mpr (Or.inl rfl))]
+          have : twoObjHeap3_frc.roots 0 = 1 := by decide
+          omega
+        exact rescueD0_subset_rescueD ⟨(hM_frc 0).mpr (Or.inl rfl), htr⟩
+      · have htr : trialRc twoSlotTG twoObjHeap3_frc
+            (markGrayM twoSlotTG twoObjHeap3_frc (roundSeeds twoSlotTG twoObjHeap3_frc true (fun _ => False))) 1 > 0 := by
+          rw [lemma_2_5_trialRc_exact hwf3_frc ((hM_frc 1).mpr (Or.inr rfl))]
+          have : twoObjHeap3_frc.roots 1 = 1 := by decide
+          omega
+        exact rescueD0_subset_rescueD ⟨(hM_frc 1).mpr (Or.inr rfl), htr⟩
+  have hG_frc_emp : ∀ v ∈ twoObjHeap3_frc.liveIds, ¬ whiteGamma twoSlotTG twoObjHeap3_frc
+      (markGrayM twoSlotTG twoObjHeap3_frc (roundSeeds twoSlotTG twoObjHeap3_frc true (fun _ => False))) v :=
+    fun v _ ⟨hM, hnotD⟩ => hnotD ((hD_frc v).mpr ((hM_frc v).mp hM))
+  have hS_frc_iff : ∀ v,
+      ((roundSOld1 twoObjHeap3_frc true v ∧ ¬ rescueD twoSlotTG twoObjHeap3_frc
+          (markGrayM twoSlotTG twoObjHeap3_frc (roundSeeds twoSlotTG twoObjHeap3_frc true (fun _ => False))) v) ∨
+        (allSurvivorOp twoSlotTG).select twoObjHeap3_frc (roundW0 twoObjHeap3_frc true)
+          (rescueD twoSlotTG twoObjHeap3_frc (markGrayM twoSlotTG twoObjHeap3_frc
+            (roundSeeds twoSlotTG twoObjHeap3_frc true (fun _ => False))))
+          (roundSOld1 twoObjHeap3_frc true) v) ↔ (v = 0 ∨ v = 1) := by
+    intro v
+    simp only [roundSOld1, ite_true, false_and, false_or, allSurvivorOp]
+    exact hD_frc v
+  have hr4_frc : collectRound twoSlotTG (allSurvivorOp twoSlotTG) twoObjHeap3_frc true (fun _ => False) =
+      (twoObjHeap4_frc, 0, []) :=
+    obs_collectRound_eval_zero (allSurvivorOp twoSlotTG) true (fun _ => False) (fun v => v = 0 ∨ v = 1)
+      ⟨1, by decide, Or.inl (Or.inl (by rw [h3_frc_sNew]; decide))⟩ hG_frc_emp hS_frc_iff
+  have hmaj_frc : (majorGC twoSlotTG (allSurvivorOp twoSlotTG) twoObjHeap3_frc).1 = twoObjHeap4_frc := by
+    have hlen : twoObjHeap3_frc.liveIds.length + 1 = 3 := by decide
+    change (majorGCFuel twoSlotTG (allSurvivorOp twoSlotTG) (twoObjHeap3_frc.liveIds.length + 1) twoObjHeap3_frc).1 = _
+    rw [hlen]; unfold majorGCFuel
+    simp only [show ¬ (twoObjHeap3_frc.sNew = [] ∧ twoObjHeap3_frc.sOld = []) by simp [h3_frc_sNew],
+      ite_false, hr4_frc, ite_true]
+  exact ⟨hmaj_chk, hmaj_frc⟩
+
+/-- **Tightness Regression — Synchronized `MinorGC` under `allSurvivorOp` at First `MajorGC`**:
+    Replaces `baseSurvivorOp` by the equally admissible `allSurvivorOp` (`U_all`, returning all of `D`)
+    at Step ② (the first synchronized `MajorGC` while `a = 0` and `b = 1` are rooted).
+    Then BOTH `elideMode = true` (checked) and `elideMode = false` (forced) retain `sOld = [1, 0]`
+    (`0 ∈ sOld ∧ 1 ∈ sOld`, `sNew = []`). Consequently, at Step ③ (`a.g = b` barrier + drop roots `0, 1`),
+    `0 ∈ sOld` on BOTH sides leaves `sNew = []` on BOTH sides; at Step ④, synchronized `MinorGC`
+    under **ANY** admissible `U : SurvivorOperator twoSlotTG` scans nothing on BOTH sides; and at Step ⑤,
+    `twoObjWeakMinorFn` returns `some (.ptr 0)` (`(returned != some .null) = true`) on BOTH checked
+    and forced traces! This proves that fixing Step ②'s `MajorGC` to `baseSurvivorOp` (or an operator
+    producing distinct `sOld` `{b}` vs. `{a, b}`) is strictly necessary while quantifying `∀ U` at the
+    subsequent `MinorGC`. -/
+theorem theorem_2A_twoObj_sync_minorGC_allSurvivorOp_both_true (oracle : CallOracle)
+    (U : SurvivorOperator twoSlotTG) :
+    checkFunction twoSlotTG twoSlotFS twoObjWeakMinorFn = true ∧
+    ∃ (tr_chk tr_frc : List ExecState)
+      (st_postMaj_chk st_postMaj_frc st_preMin_chk st_preMin_frc
+        st_postMin_chk st_postMin_frc st_chk_final st_frc_final : ExecState),
+      CoreTrace twoSlotTG oracle true twoObjWeakMinorFn tr_chk ∧
+      CoreTrace twoSlotTG oracle false twoObjWeakMinorFn tr_frc ∧
+      tr_chk.head? = some twoObjInitExec ∧
+      tr_frc.head? = some twoObjInitExec ∧
+      tr_chk.length = tr_frc.length ∧
+      tr_chk.getLast? = some st_chk_final ∧
+      tr_frc.getLast? = some st_frc_final ∧
+      -- Step ② (`allSurvivorOp` MajorGC): BOTH retain `sOld = {0, 1}`, `sNew = []`
+      0 ∈ st_postMaj_chk.heap.sOld ∧ 1 ∈ st_postMaj_chk.heap.sOld ∧ st_postMaj_chk.heap.sNew = [] ∧
+      0 ∈ st_postMaj_frc.heap.sOld ∧ 1 ∈ st_postMaj_frc.heap.sOld ∧ st_postMaj_frc.heap.sNew = [] ∧
+      -- Step ③ (parallel write `a.g = b` + drop roots): BOTH have `sNew = []`, `sOld = [1, 0]`
+      st_preMin_chk.heap.sNew = [] ∧ st_preMin_chk.heap.sOld = [1, 0] ∧
+      st_preMin_frc.heap.sNew = [] ∧ st_preMin_frc.heap.sOld = [1, 0] ∧
+      -- Step ④ (synchronized `MinorGC` under ANY admissible `U`): BOTH scan nothing
+      st_postMin_chk.heap = st_preMin_chk.heap ∧
+      st_postMin_frc.heap = st_preMin_frc.heap ∧
+      0 ∈ st_postMin_chk.heap.liveIds ∧ 1 ∈ st_postMin_chk.heap.liveIds ∧
+      st_postMin_chk.heap.weakCB 0 = some ⟨some 0, 1⟩ ∧
+      0 ∈ st_postMin_frc.heap.liveIds ∧ 1 ∈ st_postMin_frc.heap.liveIds ∧
+      st_postMin_frc.heap.weakCB 0 = some ⟨some 0, 1⟩ ∧
+      -- Step ⑤ (`weak_upgrade(w) != null`): BOTH return `some (.ptr 0)` (`true`)!
+      st_chk_final.returned = some (.ptr 0) ∧
+      (st_chk_final.returned != some .null) = true ∧
+      st_frc_final.returned = some (.ptr 0) ∧
+      (st_frc_final.returned != some .null) = true ∧
+      st_chk_final.returned = st_frc_final.returned := by
+  refine ⟨twoObjWeakMinorFn_checked, ?_⟩
+  obtain ⟨hmaj_chk, hmaj_frc⟩ := twoObjHeap3_allSurvivorOp_majorGC
+  -- Step ④: empty seeds (`sNew = []`) on BOTH sides for ANY admissible `U`!
+  have h8_all_chk_sNew : twoObjHeap8_all_chk.sNew = [] := by decide
+  have h8_frc_sNew : twoObjHeap8_frc.sNew = [] := by decide
+  have hmin_chk : (minorGC twoSlotTG U twoObjHeap8_all_chk).1 = twoObjHeap8_all_chk := by
+    unfold minorGC
+    have hemp : ∀ v ∈ twoObjHeap8_all_chk.liveIds, ¬ roundSeeds twoSlotTG twoObjHeap8_all_chk false (fun _ => False) v := by
+      intro v _ hs
+      rcases hs with hsn | ⟨hF, _⟩
+      · simp [roundW0, h8_all_chk_sNew] at hsn
+      · cases hF
+    rw [obs_collectRound_eval_empty U false (fun _ => False) hemp]; rfl
+  have hmin_frc : (minorGC twoSlotTG U twoObjHeap8_frc).1 = twoObjHeap8_frc := by
+    unfold minorGC
+    have hemp : ∀ v ∈ twoObjHeap8_frc.liveIds, ¬ roundSeeds twoSlotTG twoObjHeap8_frc false (fun _ => False) v := by
+      intro v _ hs
+      rcases hs with hsn | ⟨hF, _⟩
+      · simp [roundW0, h8_frc_sNew] at hsn
+      · cases hF
+    rw [obs_collectRound_eval_empty U false (fun _ => False) hemp]; rfl
+  let st0 := twoObjInitExec
+  let st1 : ExecState :=
+    { st0 with
+      idx := 1, regs := setReg st0.regs 0 (.ptr 0), ownedMult := setMult st0.ownedMult 0 1,
+      heap := twoObjHeap0, nextObj := 1 }
+  let st2 : ExecState :=
+    { st1 with
+      idx := 2, regs := setReg st1.regs 1 (.ptr 1), ownedMult := setMult st1.ownedMult 1 1,
+      heap := twoObjHeap1, nextObj := 2 }
+  let st3_chk : ExecState :=
+    { st2 with
+      idx := 3, ownedMult := stepFieldStoreMult twoObjWeakMinorFn st2.ownedMult (.reg 1) .copy,
+      heap := twoObjHeap2_chk }
+  let st3_frc : ExecState :=
+    { st2 with
+      idx := 3, ownedMult := stepFieldStoreMult twoObjWeakMinorFn st2.ownedMult (.reg 1) .copy,
+      heap := twoObjHeap2_frc }
+  let st4_chk : ExecState :=
+    { st3_chk with
+      idx := 4, ownedMult := stepFieldStoreMult twoObjWeakMinorFn st3_chk.ownedMult (.reg 0) .copy,
+      heap := twoObjHeap3_chk }
+  let st4_frc : ExecState :=
+    { st3_frc with
+      idx := 4, ownedMult := stepFieldStoreMult twoObjWeakMinorFn st3_frc.ownedMult (.reg 0) .copy,
+      heap := twoObjHeap3_frc }
+  let st4m_chk : ExecState := { st4_chk with heap := twoObjHeap4_all_chk }
+  let st4m_frc : ExecState := { st4_frc with heap := twoObjHeap4_frc }
+  let wd_chk := execWeakDowngradeCore twoObjHeap4_all_chk 0 0 twoObjHeap4_all_chk_freshW0 (some 1) st4m_chk.weakTys 0
+  let wd_frc := execWeakDowngradeCore twoObjHeap4_frc 0 0 twoObjHeap4_frc_freshW0 (some 1) st4m_frc.weakTys 0
+  have hwd_chk_meta : wd_chk.2.1 = 0 ∧ wd_chk.2.2.2 = 1 := by decide
+  have hwd_frc_meta : wd_frc.2.1 = 0 ∧ wd_frc.2.2.2 = 1 := by decide
+  let st5_chk : ExecState :=
+    { st4m_chk with
+      idx := 5, regs := setReg st4m_chk.regs 2 (.weak wd_chk.2.1),
+      ownedMult := setMult st4m_chk.ownedMult 2 0, weakTys := wd_chk.2.2.1,
+      heap := twoObjHeap5_all_chk, nextWeak := wd_chk.2.2.2 }
+  let st5_frc : ExecState :=
+    { st4m_frc with
+      idx := 5, regs := setReg st4m_frc.regs 2 (.weak wd_frc.2.1),
+      ownedMult := setMult st4m_frc.ownedMult 2 0, weakTys := wd_frc.2.2.1,
+      heap := twoObjHeap5_frc, nextWeak := wd_frc.2.2.2 }
+  let st6_chk : ExecState :=
+    { st5_chk with
+      idx := 6, ownedMult := stepFieldStoreMult twoObjWeakMinorFn st5_chk.ownedMult (.reg 1) .copy,
+      heap := twoObjHeap6_all_chk }
+  let st6_frc : ExecState :=
+    { st5_frc with
+      idx := 6, ownedMult := stepFieldStoreMult twoObjWeakMinorFn st5_frc.ownedMult (.reg 1) .copy,
+      heap := twoObjHeap6_frc }
+  let st7_chk : ExecState :=
+    { st6_chk with
+      idx := 7, ownedMult := stepReleaseMult twoObjWeakMinorFn st6_chk.ownedMult (.reg 0),
+      heap := twoObjHeap7_all_chk }
+  let st7_frc : ExecState :=
+    { st6_frc with
+      idx := 7, ownedMult := stepReleaseMult twoObjWeakMinorFn st6_frc.ownedMult (.reg 0),
+      heap := twoObjHeap7_frc }
+  let st8_chk : ExecState :=
+    { st7_chk with
+      idx := 8, ownedMult := stepReleaseMult twoObjWeakMinorFn st7_chk.ownedMult (.reg 1),
+      heap := twoObjHeap8_all_chk }
+  let st8_frc : ExecState :=
+    { st7_frc with
+      idx := 8, ownedMult := stepReleaseMult twoObjWeakMinorFn st7_frc.ownedMult (.reg 1),
+      heap := twoObjHeap8_frc }
+  let st8m_chk : ExecState := { st8_chk with heap := twoObjHeap8_all_chk }
+  let st8m_frc : ExecState := { st8_frc with heap := twoObjHeap8_frc }
+  let st9_chk : ExecState :=
+    { st8m_chk with
+      idx := 9, regs := setReg st8m_chk.regs 3 (stepWeakUpgradeVal twoObjHeap8_all_chk 0),
+      ownedMult := setMult st8m_chk.ownedMult 3 1, heap := execWeakUpgrade twoObjHeap8_all_chk 0 }
+  let st9_frc : ExecState :=
+    { st8m_frc with
+      idx := 9, regs := setReg st8m_frc.regs 3 (stepWeakUpgradeVal twoObjHeap8_frc 0),
+      ownedMult := setMult st8m_frc.ownedMult 3 1, heap := execWeakUpgrade twoObjHeap8_frc 0 }
+  let st10_chk : ExecState := { st9_chk with returned := some (.ptr 0) }
+  let st10_frc : ExecState := { st9_frc with returned := some (.ptr 0) }
+  have hsf : ∀ em σ u s v,
+      stepFieldStorePtrHeap twoSlotTG em σ u s (.ptr v) .copy .barrier =
+        execStoreCopy twoSlotTG σ u s (.ptr v) .barrier := by
+    intro em _ _ _ _; cases em <;> rfl
+  have hsr : ∀ σ o,
+      stepReleaseHeap twoSlotTG σ (.ptr o) = execDropRoot twoSlotTG σ o := fun _ _ => rfl
+  -- Checked trace steps
+  have hs0_chk : CoreStep twoSlotTG oracle true twoObjWeakMinorFn st0 st1 := CoreStep.alloc rfl rfl rfl rfl rfl (by decide)
+  have hs1_chk : CoreStep twoSlotTG oracle true twoObjWeakMinorFn st1 st2 := CoreStep.alloc rfl rfl rfl rfl rfl (by decide)
+  have hs2_chk : CoreStep twoSlotTG oracle true twoObjWeakMinorFn st2 st3_chk :=
+    CoreStep.fieldStorePtr (TG := twoSlotTG) (oracle := oracle) (elideMode := true) (fn := twoObjWeakMinorFn) (st := st2) rfl rfl rfl rfl rfl rfl
+  have hs3_chk : CoreStep twoSlotTG oracle true twoObjWeakMinorFn st3_chk st4_chk :=
+    CoreStep.fieldStorePtr (TG := twoSlotTG) (oracle := oracle) (elideMode := true) (fn := twoObjWeakMinorFn) (st := st3_chk) rfl rfl rfl rfl rfl rfl
+  have hs4_chk : CoreStep twoSlotTG oracle true twoObjWeakMinorFn st4_chk st4m_chk := by
+    have h := CoreStep.majorGC (TG := twoSlotTG) (oracle := oracle) (elideMode := true)
+      (fn := twoObjWeakMinorFn) (st := st4_chk) (allSurvivorOp twoSlotTG) rfl
+    have hheap : st4_chk.heap = twoObjHeap3_chk := rfl
+    rw [hheap, hmaj_chk] at h; exact h
+  have hs5_chk : CoreStep twoSlotTG oracle true twoObjWeakMinorFn st4m_chk st5_chk :=
+    CoreStep.weakDowngradePtr rfl rfl rfl rfl rfl rfl (by decide) twoObjHeap4_all_chk_isArc0 twoObjHeap4_all_chk_freshW0
+  have hreg0_chk : evalOperand st5_chk.regs (.reg 0) = some (.ptr 0) := by
+    simp [st5_chk, st4m_chk, st4_chk, st3_chk, st2, st1, evalOperand, setReg]
+  have hreg1_chk : evalOperand st5_chk.regs (.reg 1) = some (.ptr 1) := by
+    simp [st5_chk, st4m_chk, st4_chk, st3_chk, st2, evalOperand, setReg]
+  have hs6_chk : CoreStep twoSlotTG oracle true twoObjWeakMinorFn st5_chk st6_chk := by
+    have h := CoreStep.fieldStorePtr (TG := twoSlotTG) (oracle := oracle) (elideMode := true)
+      (fn := twoObjWeakMinorFn) (st := st5_chk) rfl rfl rfl rfl hreg0_chk hreg1_chk
+    rw [hsf] at h; exact h
+  have hs7_chk : CoreStep twoSlotTG oracle true twoObjWeakMinorFn st6_chk st7_chk := by
+    have h := CoreStep.release (TG := twoSlotTG) (oracle := oracle) (elideMode := true)
+      (fn := twoObjWeakMinorFn) (st := st6_chk) rfl rfl rfl rfl hreg0_chk
+    rw [hsr] at h; exact h
+  have hs8_chk : CoreStep twoSlotTG oracle true twoObjWeakMinorFn st7_chk st8_chk := by
+    have h := CoreStep.release (TG := twoSlotTG) (oracle := oracle) (elideMode := true)
+      (fn := twoObjWeakMinorFn) (st := st7_chk) rfl rfl rfl rfl hreg1_chk
+    rw [hsr] at h; exact h
+  have hs9_chk : CoreStep twoSlotTG oracle true twoObjWeakMinorFn st8_chk st8m_chk := by
+    have h := CoreStep.minorGC (TG := twoSlotTG) (oracle := oracle) (elideMode := true)
+      (fn := twoObjWeakMinorFn) (st := st8_chk) U rfl
+    have hheap : st8_chk.heap = twoObjHeap8_all_chk := rfl
+    rw [hheap, hmin_chk] at h; exact h
+  have hcb_chk : evalOperand st8m_chk.regs (.reg 2) = some (.weak 0) := by
+    simp [st8m_chk, st8_chk, st7_chk, st6_chk, st5_chk, evalOperand, setReg, hwd_chk_meta.1]
+  have hs10_chk : CoreStep twoSlotTG oracle true twoObjWeakMinorFn st8m_chk st9_chk := by
+    have h := CoreStep.weakUpgrade (TG := twoSlotTG) (oracle := oracle) (elideMode := true)
+      (fn := twoObjWeakMinorFn) (st := st8m_chk) rfl rfl rfl rfl rfl hcb_chk
+    have hty : (StaticTy.nominal 1).isStrongPtr = true := rfl
+    simpa [st9_chk, hty] using h
+  have hupg_chk_val : stepWeakUpgradeVal twoObjHeap8_all_chk 0 = .ptr 0 := by decide
+  have hs11_chk : CoreStep twoSlotTG oracle true twoObjWeakMinorFn st9_chk st10_chk :=
+    CoreStep.ret rfl rfl rfl rfl (by simp [st9_chk, evalOperand, setReg, hupg_chk_val])
+  let tr_chk := [st0, st1, st2, st3_chk, st4_chk, st4m_chk, st5_chk, st6_chk, st7_chk, st8_chk,
+    st8m_chk, st9_chk, st10_chk]
+  have ht_chk : CoreTrace twoSlotTG oracle true twoObjWeakMinorFn tr_chk :=
+    CoreTrace.snoc (tr := [st0, st1, st2, st3_chk, st4_chk, st4m_chk, st5_chk, st6_chk, st7_chk, st8_chk, st8m_chk])
+      (CoreTrace.snoc (tr := [st0, st1, st2, st3_chk, st4_chk, st4m_chk, st5_chk, st6_chk, st7_chk, st8_chk])
+        (CoreTrace.snoc (tr := [st0, st1, st2, st3_chk, st4_chk, st4m_chk, st5_chk, st6_chk, st7_chk])
+          (CoreTrace.snoc (tr := [st0, st1, st2, st3_chk, st4_chk, st4m_chk, st5_chk, st6_chk])
+            (CoreTrace.snoc (tr := [st0, st1, st2, st3_chk, st4_chk, st4m_chk, st5_chk])
+              (CoreTrace.snoc (tr := [st0, st1, st2, st3_chk, st4_chk, st4m_chk])
+                (CoreTrace.snoc (tr := [st0, st1, st2, st3_chk, st4_chk])
+                  (CoreTrace.snoc (tr := [st0, st1, st2, st3_chk])
+                    (CoreTrace.snoc (tr := [st0, st1, st2])
+                      (CoreTrace.snoc (tr := [st0, st1])
+                        (CoreTrace.snoc (tr := [st0])
+                          (CoreTrace.snoc (tr := []) (CoreTrace.single st0) hs0_chk)
+                          hs1_chk) hs2_chk) hs3_chk) hs4_chk) hs5_chk) hs6_chk) hs7_chk) hs8_chk) hs9_chk) hs10_chk) hs11_chk
+  -- Forced trace steps
+  have hs0_frc : CoreStep twoSlotTG oracle false twoObjWeakMinorFn st0 st1 := CoreStep.alloc rfl rfl rfl rfl rfl (by decide)
+  have hs1_frc : CoreStep twoSlotTG oracle false twoObjWeakMinorFn st1 st2 := CoreStep.alloc rfl rfl rfl rfl rfl (by decide)
+  have hs2_frc : CoreStep twoSlotTG oracle false twoObjWeakMinorFn st2 st3_frc :=
+    CoreStep.fieldStorePtr (TG := twoSlotTG) (oracle := oracle) (elideMode := false) (fn := twoObjWeakMinorFn) (st := st2) rfl rfl rfl rfl rfl rfl
+  have hs3_frc : CoreStep twoSlotTG oracle false twoObjWeakMinorFn st3_frc st4_frc :=
+    CoreStep.fieldStorePtr (TG := twoSlotTG) (oracle := oracle) (elideMode := false) (fn := twoObjWeakMinorFn) (st := st3_frc) rfl rfl rfl rfl rfl rfl
+  have hs4_frc : CoreStep twoSlotTG oracle false twoObjWeakMinorFn st4_frc st4m_frc := by
+    have h := CoreStep.majorGC (TG := twoSlotTG) (oracle := oracle) (elideMode := false)
+      (fn := twoObjWeakMinorFn) (st := st4_frc) (allSurvivorOp twoSlotTG) rfl
+    have hheap : st4_frc.heap = twoObjHeap3_frc := rfl
+    rw [hheap, hmaj_frc] at h; exact h
+  have hs5_frc : CoreStep twoSlotTG oracle false twoObjWeakMinorFn st4m_frc st5_frc :=
+    CoreStep.weakDowngradePtr rfl rfl rfl rfl rfl rfl (by decide) twoObjHeap4_frc_isArc0 twoObjHeap4_frc_freshW0
+  have hreg0_frc : evalOperand st5_frc.regs (.reg 0) = some (.ptr 0) := by
+    simp [st5_frc, st4m_frc, st4_frc, st3_frc, st2, st1, evalOperand, setReg]
+  have hreg1_frc : evalOperand st5_frc.regs (.reg 1) = some (.ptr 1) := by
+    simp [st5_frc, st4m_frc, st4_frc, st3_frc, st2, evalOperand, setReg]
+  have hs6_frc : CoreStep twoSlotTG oracle false twoObjWeakMinorFn st5_frc st6_frc := by
+    have h := CoreStep.fieldStorePtr (TG := twoSlotTG) (oracle := oracle) (elideMode := false)
+      (fn := twoObjWeakMinorFn) (st := st5_frc) rfl rfl rfl rfl hreg0_frc hreg1_frc
+    rw [hsf] at h; exact h
+  have hs7_frc : CoreStep twoSlotTG oracle false twoObjWeakMinorFn st6_frc st7_frc := by
+    have h := CoreStep.release (TG := twoSlotTG) (oracle := oracle) (elideMode := false)
+      (fn := twoObjWeakMinorFn) (st := st6_frc) rfl rfl rfl rfl hreg0_frc
+    rw [hsr] at h; exact h
+  have hs8_frc : CoreStep twoSlotTG oracle false twoObjWeakMinorFn st7_frc st8_frc := by
+    have h := CoreStep.release (TG := twoSlotTG) (oracle := oracle) (elideMode := false)
+      (fn := twoObjWeakMinorFn) (st := st7_frc) rfl rfl rfl rfl hreg1_frc
+    rw [hsr] at h; exact h
+  have hs9_frc : CoreStep twoSlotTG oracle false twoObjWeakMinorFn st8_frc st8m_frc := by
+    have h := CoreStep.minorGC (TG := twoSlotTG) (oracle := oracle) (elideMode := false)
+      (fn := twoObjWeakMinorFn) (st := st8_frc) U rfl
+    have hheap : st8_frc.heap = twoObjHeap8_frc := rfl
+    rw [hheap, hmin_frc] at h; exact h
+  have hcb_frc : evalOperand st8m_frc.regs (.reg 2) = some (.weak 0) := by
+    simp [st8m_frc, st8_frc, st7_frc, st6_frc, st5_frc, evalOperand, setReg, hwd_frc_meta.1]
+  have hs10_frc : CoreStep twoSlotTG oracle false twoObjWeakMinorFn st8m_frc st9_frc := by
+    have h := CoreStep.weakUpgrade (TG := twoSlotTG) (oracle := oracle) (elideMode := false)
+      (fn := twoObjWeakMinorFn) (st := st8m_frc) rfl rfl rfl rfl rfl hcb_frc
+    have hty : (StaticTy.nominal 1).isStrongPtr = true := rfl
+    simpa [st9_frc, hty] using h
+  have hupg_frc_val : stepWeakUpgradeVal twoObjHeap8_frc 0 = .ptr 0 := by decide
+  have hs11_frc : CoreStep twoSlotTG oracle false twoObjWeakMinorFn st9_frc st10_frc :=
+    CoreStep.ret rfl rfl rfl rfl (by simp [st9_frc, evalOperand, setReg, hupg_frc_val])
+  let tr_frc := [st0, st1, st2, st3_frc, st4_frc, st4m_frc, st5_frc, st6_frc, st7_frc, st8_frc,
+    st8m_frc, st9_frc, st10_frc]
+  have ht_frc : CoreTrace twoSlotTG oracle false twoObjWeakMinorFn tr_frc :=
+    CoreTrace.snoc (tr := [st0, st1, st2, st3_frc, st4_frc, st4m_frc, st5_frc, st6_frc, st7_frc, st8_frc, st8m_frc])
+      (CoreTrace.snoc (tr := [st0, st1, st2, st3_frc, st4_frc, st4m_frc, st5_frc, st6_frc, st7_frc, st8_frc])
+        (CoreTrace.snoc (tr := [st0, st1, st2, st3_frc, st4_frc, st4m_frc, st5_frc, st6_frc, st7_frc])
+          (CoreTrace.snoc (tr := [st0, st1, st2, st3_frc, st4_frc, st4m_frc, st5_frc, st6_frc])
+            (CoreTrace.snoc (tr := [st0, st1, st2, st3_frc, st4_frc, st4m_frc, st5_frc])
+              (CoreTrace.snoc (tr := [st0, st1, st2, st3_frc, st4_frc, st4m_frc])
+                (CoreTrace.snoc (tr := [st0, st1, st2, st3_frc, st4_frc])
+                  (CoreTrace.snoc (tr := [st0, st1, st2, st3_frc])
+                    (CoreTrace.snoc (tr := [st0, st1, st2])
+                      (CoreTrace.snoc (tr := [st0, st1])
+                        (CoreTrace.snoc (tr := [st0])
+                          (CoreTrace.snoc (tr := []) (CoreTrace.single st0) hs0_frc)
+                          hs1_frc) hs2_frc) hs3_frc) hs4_frc) hs5_frc) hs6_frc) hs7_frc) hs8_frc) hs9_frc) hs10_frc) hs11_frc
+  exact ⟨tr_chk, tr_frc, st4m_chk, st4m_frc, st8_chk, st8_frc, st8m_chk, st8m_frc, st10_chk, st10_frc,
+    ht_chk, ht_frc, rfl, rfl, rfl, rfl, rfl,
+    by decide, by decide, by decide, by decide, by decide, by decide,
+    by decide, by decide, by decide, by decide,
+    rfl, rfl, by decide, by decide, by decide, by decide, by decide, by decide,
+    rfl, rfl, rfl, rfl, rfl⟩
+
+/-- **Tightness Regression — Automatic-Threshold Padding under `allSurvivorOp` at First `MajorGC` (General `N ≥ 1`)**:
+    On the EXACT same `N + 2`-object setup (`a = 0`, `b = 1`, rooted target `t = 2`, and `N - 1` distinct
+    rooted padding receivers `pad_0 = 3 .. pad_{N-2} = N + 1`; after Step ③: `roots 0 = 0`, `roots 1 = 0`,
+    and `roots o = 1` for `2 ≤ o < N + 2`), replacing `baseSurvivorOp` by `allSurvivorOp` at Step ②
+    causes BOTH checked and forced to retain `0 ∈ sOld ∧ 1 ∈ sOld` (`sNew = []`), so Step ③'s barrier
+    `a.g = b` inserts nothing into `sNew` on either side, and after the `N - 1` unelided stores `pad_i.f = t`
+    BOTH reach `|S_new| = N - 1 < N`. Hence automatic `MinorGC_U` triggers on NEITHER side and
+    `(stepWeakUpgradeVal _ 0 != .null) = true` on BOTH sides! -/
+theorem theorem_2A_twoObj_auto_minor_padding_allSurvivorOp_both_true (N : Nat) (hN : N ≥ 1)
+    (U : SurvivorOperator twoSlotTG) :
+    let k := N - 1
+    let σ_pre := allocPadObjs twoSlotTG 2 N twoObjHeap1 (by
+      intro o ho; have h : twoObjHeap1.liveIds = [1, 0] := by decide
+      rw [h] at ho; simp only [List.mem_cons, List.not_mem_nil, or_false] at ho
+      rcases ho with rfl | rfl <;> decide)
+    let σ2_chk := execStoreCopy twoSlotTG σ_pre 0 0 (Val.ptr 1) .elide
+    let σ2_frc := execStoreCopy twoSlotTG σ_pre 0 0 (Val.ptr 1) .barrier
+    let σ3_chk := execStoreCopy twoSlotTG σ2_chk 1 0 (Val.ptr 0) .barrier
+    let σ3_frc := execStoreCopy twoSlotTG σ2_frc 1 0 (Val.ptr 0) .barrier
+    -- Step ②: Synchronized `allSurvivorOp` (`U_all`) `MajorGC` while rooted, then `w = weak(a)`
+    let σ4_chk := (majorGC twoSlotTG (allSurvivorOp twoSlotTG) σ3_chk).1
+    let σ4_frc := (majorGC twoSlotTG (allSurvivorOp twoSlotTG) σ3_frc).1
+    ∃ (hfW_chk : (0 : WeakId) ∉ σ4_chk.weakIds) (hfW_frc : (0 : WeakId) ∉ σ4_frc.weakIds),
+      let σ5_chk := execWeakDowngrade σ4_chk 0 0 hfW_chk
+      let σ5_frc := execWeakDowngrade σ4_frc 0 0 hfW_frc
+      let σ6_chk := execStoreCopy twoSlotTG σ5_chk 0 1 (Val.ptr 1) .barrier
+      let σ6_frc := execStoreCopy twoSlotTG σ5_frc 0 1 (Val.ptr 1) .barrier
+      let σ8_chk := execDropRoot twoSlotTG (execDropRoot twoSlotTG σ6_chk 0) 1
+      let σ8_frc := execDropRoot twoSlotTG (execDropRoot twoSlotTG σ6_frc 0) 1
+      let σ_pad_chk := padBarrierStores twoSlotTG 2 3 k σ8_chk
+      let σ_pad_frc := padBarrierStores twoSlotTG 2 3 k σ8_frc
+      let σ_auto_chk := if σ_pad_chk.sNew.length ≥ N then (minorGC twoSlotTG U σ_pad_chk).1 else σ_pad_chk
+      let σ_auto_frc := if σ_pad_frc.sNew.length ≥ N then (minorGC twoSlotTG U σ_pad_frc).1 else σ_pad_frc
+      WF twoSlotTG σ_pad_chk ∧ WF twoSlotTG σ_pad_frc ∧
+      HeapWitnessEquiv twoSlotTG σ_pad_chk σ_pad_frc ∧
+      σ_pad_chk.liveIds.length = N + 2 ∧
+      σ_pad_frc.liveIds.length = N + 2 ∧
+      -- Step ② convergence under `allSurvivorOp`
+      0 ∈ σ4_chk.sOld ∧ 1 ∈ σ4_chk.sOld ∧ σ4_chk.sNew = [] ∧
+      0 ∈ σ4_frc.sOld ∧ 1 ∈ σ4_frc.sOld ∧ σ4_frc.sNew = [] ∧
+      -- Exact root inventory after Step ③ (`a=0, b=1` unrooted; `t=2, pad_0..pad_{N-2}` rooted)
+      (∀ (o : Nat), o < 2 → σ_pad_chk.roots o = 0 ∧ σ_pad_frc.roots o = 0) ∧
+      (∀ (o : Nat), 2 ≤ o → o < N + 2 → σ_pad_chk.roots o = 1 ∧ σ_pad_frc.roots o = 1) ∧
+      -- Threshold non-trigger on BOTH sides: `|S_new| = N - 1 < N`
+      σ_pad_chk.sNew.length = N - 1 ∧
+      σ_pad_frc.sNew.length = N - 1 ∧
+      ¬ (σ_pad_chk.sNew.length ≥ N) ∧
+      ¬ (σ_pad_frc.sNew.length ≥ N) ∧
+      -- Post-automatic-check: NEITHER collects, BOTH return `true`!
+      0 ∈ σ_auto_chk.liveIds ∧ 1 ∈ σ_auto_chk.liveIds ∧
+      σ_auto_chk.weakCB 0 = some ⟨some 0, 1⟩ ∧
+      stepWeakUpgradeVal σ_auto_chk 0 = .ptr 0 ∧
+      (stepWeakUpgradeVal σ_auto_chk 0 != .null) = true ∧
+      0 ∈ σ_auto_frc.liveIds ∧ 1 ∈ σ_auto_frc.liveIds ∧
+      σ_auto_frc.weakCB 0 = some ⟨some 0, 1⟩ ∧
+      stepWeakUpgradeVal σ_auto_frc 0 = .ptr 0 ∧
+      (stepWeakUpgradeVal σ_auto_frc 0 != .null) = true := by
+  intro k σ_pre σ2_chk σ2_frc σ3_chk σ3_frc σ4_chk σ4_frc
+  have hwf0 : WF twoSlotTG twoObjHeap0 := obs_execAlloc_preserves_wf initState_wf_twoSlotTG (by decide) 1
+  have hwf1 : WF twoSlotTG twoObjHeap1 := obs_execAlloc_preserves_wf hwf0 (by decide) 1
+  have hlt_init : ∀ (o : Nat), o ∈ twoObjHeap1.liveIds → o < 2 := by
+    intro o ho; have h : twoObjHeap1.liveIds = [1, 0] := by decide
+    rw [h] at ho; simp only [List.mem_cons, List.not_mem_nil, or_false] at ho
+    rcases ho with rfl | rfl <;> decide
+  obtain ⟨hwf_pre, hlen_pre, hlive_pre, hsN_pre, hsO_pre, hwI_pre, hwC_pre, hbelow_pre, hmid_pre, _⟩ :=
+    allocPadObjs_spec N 2 twoObjHeap1 hlt_init hwf1
+  have hpre_live_iff : ∀ (o : Nat), o ∈ σ_pre.liveIds ↔ o < N + 2 := by
+    intro o; rw [hlive_pre o]
+    have h : twoObjHeap1.liveIds = [1, 0] := by decide
+    rw [h]; simp only [List.mem_cons, List.not_mem_nil, or_false]
+    constructor
+    · rintro ((rfl | rfl) | ⟨h1, h2⟩) <;> omega
+    · intro ho
+      by_cases h0 : o = 0
+      · exact Or.inl (Or.inr h0)
+      · by_cases h1 : o = 1
+        · exact Or.inl (Or.inl h1)
+        · exact Or.inr ⟨by omega, by omega⟩
+  have hpre_len : σ_pre.liveIds.length = N + 2 := by
+    have h2 : twoObjHeap1.liveIds.length = 2 := by decide
+    rw [hlen_pre, h2]; omega
+  have hpre_sNew : σ_pre.sNew = [] := hsN_pre.trans (by decide)
+  have hpre_sOld : σ_pre.sOld = [] := hsO_pre.trans (by decide)
+  have hpre_wIds : σ_pre.weakIds = [] := hwI_pre.trans (by decide)
+  let emptyRec : ObjRecord := ⟨1, 1, false, fun s => if s ∈ twoSlotTG.strongSlots 1 then some .null else none, false, false⟩
+  have hpre_heap_lt : ∀ (o : Nat), o < N + 2 → σ_pre.heap o = some emptyRec ∧ σ_pre.roots o = 1 := by
+    intro o ho
+    by_cases h01 : o < 2
+    · have ⟨hh, hr⟩ := hbelow_pre o h01
+      have h0_or_1 : o = 0 ∨ o = 1 := by omega
+      rcases h0_or_1 with rfl | rfl
+      · refine ⟨hh.trans ?_, hr.trans (by decide)⟩
+        simp [twoObjHeap1, twoObjHeap0, execAlloc, initState, emptyRec]
+      · refine ⟨hh.trans ?_, hr.trans (by decide)⟩
+        simp [twoObjHeap1, twoObjHeap0, execAlloc, initState, emptyRec]
+    · have ⟨hr, hh⟩ := hmid_pre o (by omega) (by omega)
+      exact ⟨hh, hr⟩
+  have hnull_empty : emptyRec.slots 0 = some .null := by decide
+  have hnull_empty1 : emptyRec.slots 1 = some .null := by decide
+  have hσ2_chk_eq : σ2_chk = (σ_pre.setRc 1 2).setSlot 0 0 (Val.ptr 1) := by
+    change execStoreCopy twoSlotTG σ_pre 0 0 (Val.ptr 1) .elide = _
+    rw [execStoreCopy_null_slot (hpre_heap_lt 0 (by omega)).1 (hpre_heap_lt 1 (by omega)).1 rfl hnull_empty]
+    rfl
+  have hσ2_frc_eq : σ2_frc = ((σ_pre.setRc 1 2).setSlot 0 0 (Val.ptr 1)).recordWitness 0 := by
+    change execStoreCopy twoSlotTG σ_pre 0 0 (Val.ptr 1) .barrier = _
+    rw [execStoreCopy_null_slot (hpre_heap_lt 0 (by omega)).1 (hpre_heap_lt 1 (by omega)).1 rfl hnull_empty]
+    unfold micro5_witnessBarrier
+    have hcyc0 : ((σ_pre.setRc 1 2).setSlot 0 0 (Val.ptr 1)).isCycObj twoSlotTG 0 = true := by
+      simp [SafeState.isCycObj, SafeState.setSlot, SafeState.setRc, SafeState.updateObj,
+        (hpre_heap_lt 0 (by omega)).1, emptyRec, twoSlotTG_mayCycle1]
+    exact ite_eq_left_iff.mpr fun h => absurd hcyc0 h
+  have hσ2_chk_live : σ2_chk.liveIds = σ_pre.liveIds := by rw [hσ2_chk_eq]; rfl
+  have hσ2_frc_live : σ2_frc.liveIds = σ_pre.liveIds := by rw [hσ2_frc_eq, obs_rw_liveIds]; rfl
+  have hσ2_chk_roots : σ2_chk.roots = σ_pre.roots := by rw [hσ2_chk_eq]; rfl
+  have hσ2_frc_roots : σ2_frc.roots = σ_pre.roots := by rw [hσ2_frc_eq, obs_rw_roots]; rfl
+  have hσ2_chk_wIds : σ2_chk.weakIds = [] := (congrArg SafeState.weakIds hσ2_chk_eq).trans hpre_wIds
+  have hσ2_frc_wIds : σ2_frc.weakIds = [] := ((congrArg SafeState.weakIds hσ2_frc_eq).trans (obs_rw_weakIds _ _)).trans hpre_wIds
+  have hσ2_chk_sNew : σ2_chk.sNew = [] := (congrArg SafeState.sNew hσ2_chk_eq).trans hpre_sNew
+  have hσ2_chk_sOld : σ2_chk.sOld = [] := (congrArg SafeState.sOld hσ2_chk_eq).trans hpre_sOld
+  have hσ2_frc_notW0 : ¬ (0 ∈ ((σ_pre.setRc 1 2).setSlot 0 0 (Val.ptr 1)).sNew ∨
+      0 ∈ ((σ_pre.setRc 1 2).setSlot 0 0 (Val.ptr 1)).sOld) := by
+    change ¬ (0 ∈ σ_pre.sNew ∨ 0 ∈ σ_pre.sOld); simp [hpre_sNew, hpre_sOld]
+  have hσ2_frc_sNew : σ2_frc.sNew = [0] := by
+    rw [hσ2_frc_eq, obs_rw_of_not_mem hσ2_frc_notW0]; change 0 :: σ_pre.sNew = [0]; rw [hpre_sNew]
+  have hσ2_frc_sOld : σ2_frc.sOld = [] := ((congrArg SafeState.sOld hσ2_frc_eq).trans (obs_rw_sOld _ _)).trans hpre_sOld
+  have hσ2_chk_edges : ∀ e ∈ (σ2_chk.G_heap twoSlotTG).edges, e = ⟨0, 0, 1⟩ := by
+    intro e he
+    cases e with | mk src slot dst =>
+    obtain ⟨r, hr, hs_slot, hval, _⟩ := SafeState.mem_heapEdges_iff.mp he
+    dsimp only at hr hs_slot hval ⊢
+    rw [hσ2_chk_eq] at hr
+    by_cases h0 : src = 0
+    · subst h0
+      simp only [SafeState.setSlot, SafeState.setRc, SafeState.updateObj, ite_true,
+        show (0 : Nat) ≠ 1 by decide, ite_false, (hpre_heap_lt 0 (by omega)).1, Option.map_some, Option.some.injEq] at hr
+      subst hr
+      by_cases hs0 : slot = 0
+      · subst hs0; simp at hval; subst hval; rfl
+      · simp [hs0, emptyRec] at hval
+    · by_cases h1 : src = 1
+      · subst h1
+        simp only [SafeState.setSlot, SafeState.setRc, SafeState.updateObj,
+          show (1 : Nat) ≠ 0 by decide, ite_false, ite_true, (hpre_heap_lt 1 (by omega)).1, Option.map_some, Option.some.injEq] at hr
+        subst hr; simp [emptyRec] at hval
+      · have hlt : (src : Nat) < N + 2 := (hpre_live_iff src).mp (hσ2_chk_live ▸ (σ2_chk.heap_dom src).mp (by rw [hσ2_chk_eq]; simp [hr]))
+        simp only [SafeState.setSlot, SafeState.setRc, SafeState.updateObj, h0, h1, ite_false,
+          (hpre_heap_lt src hlt).1, Option.some.injEq] at hr
+        subst hr; simp [emptyRec] at hval
+  have hwf2_chk : WF twoSlotTG σ2_chk := by
+    have hsw := (theorem_1_storeCopy_preservation hwf_pre.toStructural .elide (u := 0) (s := 0) (y := Val.ptr 1)
+      (hpre_heap_lt 0 (by omega)).1 (by decide) (fun v hv => by cases hv; exact (hpre_live_iff 1).mpr (by omega))
+      (twoSlotTG_storeTypeCompat (by rw [(hpre_heap_lt 0 (by omega)).1]; rfl)
+        (fun v hv => by cases hv; rw [(hpre_heap_lt 1 (by omega)).1]; rfl))
+      (receiverExternalRootAnchor_of_direct_root ((hpre_live_iff 0).mpr (by omega))
+        (by rw [(hpre_heap_lt 0 (by omega)).2]; exact Nat.le_refl 1))).1
+    apply hsw.toWF
+    intro v hcyc
+    have hstep : ∀ a b, ReachPlus (σ2_chk.G_heap twoSlotTG) a b → a = 0 ∧ b = 1 := by
+      intro a b hp
+      cases hp with
+      | single hadj =>
+        obtain ⟨e, he, hs, hd⟩ := hadj; have := hσ2_chk_edges e he; subst this; exact ⟨hs.symm, hd.symm⟩
+      | step hadj hp2 =>
+        obtain ⟨e1, he1, _, hd1⟩ := hadj; have := hσ2_chk_edges e1 he1; subst this
+        cases hp2 with
+        | single hadj2 =>
+          obtain ⟨e2, he2, hs2, _⟩ := hadj2; have := hσ2_chk_edges e2 he2; subst this
+          have : (0 : ObjId) = 1 := hs2.trans hd1.symm; cases this
+        | step hadj2 _ =>
+          obtain ⟨e2, he2, hs2, _⟩ := hadj2; have := hσ2_chk_edges e2 he2; subst this
+          have : (0 : ObjId) = 1 := hs2.trans hd1.symm; cases this
+    have ⟨h0, h1⟩ := hstep v v (hcyc.mono fun e he => (mem_inducedSubgraph_edges.mp he).1)
+    rw [h0] at h1; cases h1
+  have hwf2_frc : WF twoSlotTG σ2_frc :=
+    (storeCopy_barrier_preserves_wf hwf_pre (u := 0) (s := 0) (y := Val.ptr 1)
+      (hpre_heap_lt 0 (by omega)).1 (by decide) (fun v hv => by cases hv; exact (hpre_live_iff 1).mpr (by omega))
+      (twoSlotTG_storeTypeCompat (by rw [(hpre_heap_lt 0 (by omega)).1]; rfl)
+        (fun v hv => by cases hv; rw [(hpre_heap_lt 1 (by omega)).1]; rfl))
+      (receiverExternalRootAnchor_of_direct_root ((hpre_live_iff 0).mpr (by omega))
+        (by rw [(hpre_heap_lt 0 (by omega)).2]; exact Nat.le_refl 1))
+      (fun _ _ => by unfold SafeState.isCycObj; rw [(hpre_heap_lt 0 (by omega)).1]; exact twoSlotTG_mayCycle1)).1
+  have hσ2_chk_h1 : σ2_chk.heap 1 = some { emptyRec with rc := 2 } := by
+    rw [hσ2_chk_eq]; simp [SafeState.setSlot, SafeState.setRc, SafeState.updateObj, (hpre_heap_lt 1 (by omega)).1]
+  have hσ2_chk_h0 : σ2_chk.heap 0 = some { emptyRec with slots := fun s => if s = 0 then some (Val.ptr 1) else emptyRec.slots s } := by
+    rw [hσ2_chk_eq]; simp [SafeState.setSlot, SafeState.setRc, SafeState.updateObj, (hpre_heap_lt 0 (by omega)).1]
+  have hσ2_frc_h1 : σ2_frc.heap 1 = some { emptyRec with rc := 2 } := by
+    rw [hσ2_frc_eq, obs_rw_heap_ne _ _ _ (by decide)]
+    simp [SafeState.setSlot, SafeState.setRc, SafeState.updateObj, (hpre_heap_lt 1 (by omega)).1]
+  have hσ2_frc_h0 : σ2_frc.heap 0 =
+      some { emptyRec with slots := fun s => if s = 0 then some (Val.ptr 1) else emptyRec.slots s, inWitness := true } := by
+    rw [hσ2_frc_eq, obs_rw_of_not_mem hσ2_frc_notW0]
+    simp [SafeState.setSlot, SafeState.setRc, SafeState.updateObj, (hpre_heap_lt 0 (by omega)).1]
+  have hwf3_chk : WF twoSlotTG σ3_chk :=
+    (storeCopy_barrier_preserves_wf hwf2_chk (u := 1) (s := 0) (y := Val.ptr 0)
+      hσ2_chk_h1 (by decide) (fun v hv => by cases hv; rw [hσ2_chk_live]; exact (hpre_live_iff 0).mpr (by omega))
+      (twoSlotTG_storeTypeCompat (by rw [hσ2_chk_h1]; rfl) (fun v hv => by cases hv; rw [hσ2_chk_h0]; rfl))
+      (receiverExternalRootAnchor_of_direct_root (hσ2_chk_live.symm ▸ (hpre_live_iff 1).mpr (by omega))
+        (by rw [hσ2_chk_roots, (hpre_heap_lt 1 (by omega)).2]; exact Nat.le_refl 1))
+      (fun _ _ => by unfold SafeState.isCycObj; rw [hσ2_chk_h1]; exact twoSlotTG_mayCycle1)).1
+  have hwf3_frc : WF twoSlotTG σ3_frc :=
+    (storeCopy_barrier_preserves_wf hwf2_frc (u := 1) (s := 0) (y := Val.ptr 0)
+      hσ2_frc_h1 (by decide) (fun v hv => by cases hv; rw [hσ2_frc_live]; exact (hpre_live_iff 0).mpr (by omega))
+      (twoSlotTG_storeTypeCompat (by rw [hσ2_frc_h1]; rfl) (fun v hv => by cases hv; rw [hσ2_frc_h0]; rfl))
+      (receiverExternalRootAnchor_of_direct_root (hσ2_frc_live.symm ▸ (hpre_live_iff 1).mpr (by omega))
+        (by rw [hσ2_frc_roots, (hpre_heap_lt 1 (by omega)).2]; exact Nat.le_refl 1))
+      (fun _ _ => by unfold SafeState.isCycObj; rw [hσ2_frc_h1]; exact twoSlotTG_mayCycle1)).1
+  have hσ3_chk_eq : σ3_chk = ((σ2_chk.setRc 0 2).setSlot 1 0 (Val.ptr 0)).recordWitness 1 := by
+    change execStoreCopy twoSlotTG σ2_chk 1 0 (Val.ptr 0) .barrier = _
+    rw [execStoreCopy_null_slot hσ2_chk_h1 hσ2_chk_h0 rfl hnull_empty]
+    unfold micro5_witnessBarrier
+    have hcyc1 : ((σ2_chk.setRc 0 2).setSlot 1 0 (Val.ptr 0)).isCycObj twoSlotTG 1 = true := by
+      simp [SafeState.isCycObj, SafeState.setSlot, SafeState.setRc, SafeState.updateObj, hσ2_chk_h1, emptyRec, twoSlotTG_mayCycle1]
+    exact ite_eq_left_iff.mpr fun h => absurd hcyc1 h
+  have hσ3_frc_eq : σ3_frc = ((σ2_frc.setRc 0 2).setSlot 1 0 (Val.ptr 0)).recordWitness 1 := by
+    change execStoreCopy twoSlotTG σ2_frc 1 0 (Val.ptr 0) .barrier = _
+    rw [execStoreCopy_null_slot hσ2_frc_h1 hσ2_frc_h0 rfl hnull_empty]
+    unfold micro5_witnessBarrier
+    have hcyc1 : ((σ2_frc.setRc 0 2).setSlot 1 0 (Val.ptr 0)).isCycObj twoSlotTG 1 = true := by
+      simp [SafeState.isCycObj, SafeState.setSlot, SafeState.setRc, SafeState.updateObj, hσ2_frc_h1, emptyRec, twoSlotTG_mayCycle1]
+    exact ite_eq_left_iff.mpr fun h => absurd hcyc1 h
+  have hσ3_chk_notW1 : ¬ (1 ∈ ((σ2_chk.setRc 0 2).setSlot 1 0 (Val.ptr 0)).sNew ∨
+      1 ∈ ((σ2_chk.setRc 0 2).setSlot 1 0 (Val.ptr 0)).sOld) := by
+    change ¬ (1 ∈ σ2_chk.sNew ∨ 1 ∈ σ2_chk.sOld); simp [hσ2_chk_sNew, hσ2_chk_sOld]
+  have hσ3_frc_notW1 : ¬ (1 ∈ ((σ2_frc.setRc 0 2).setSlot 1 0 (Val.ptr 0)).sNew ∨
+      1 ∈ ((σ2_frc.setRc 0 2).setSlot 1 0 (Val.ptr 0)).sOld) := by
+    change ¬ (1 ∈ σ2_frc.sNew ∨ 1 ∈ σ2_frc.sOld); simp [hσ2_frc_sNew, hσ2_frc_sOld]
+  have hσ3_chk_sNew : σ3_chk.sNew = [1] := by
+    rw [hσ3_chk_eq, obs_rw_of_not_mem hσ3_chk_notW1]; change 1 :: σ2_chk.sNew = [1]; rw [hσ2_chk_sNew]
+  have hσ3_chk_sOld : σ3_chk.sOld = [] := ((congrArg SafeState.sOld hσ3_chk_eq).trans (obs_rw_sOld _ _)).trans hσ2_chk_sOld
+  have hσ3_frc_sNew : σ3_frc.sNew = [1, 0] := by
+    rw [hσ3_frc_eq, obs_rw_of_not_mem hσ3_frc_notW1]; change 1 :: σ2_frc.sNew = [1, 0]; rw [hσ2_frc_sNew]
+  have hσ3_frc_sOld : σ3_frc.sOld = [] := ((congrArg SafeState.sOld hσ3_frc_eq).trans (obs_rw_sOld _ _)).trans hσ2_frc_sOld
+  have hσ3_chk_live : σ3_chk.liveIds = σ_pre.liveIds := ((congrArg SafeState.liveIds hσ3_chk_eq).trans (obs_rw_liveIds _ _)).trans hσ2_chk_live
+  have hσ3_frc_live : σ3_frc.liveIds = σ_pre.liveIds := ((congrArg SafeState.liveIds hσ3_frc_eq).trans (obs_rw_liveIds _ _)).trans hσ2_frc_live
+  have hσ3_chk_roots : σ3_chk.roots = σ_pre.roots := ((congrArg SafeState.roots hσ3_chk_eq).trans (obs_rw_roots _ _)).trans hσ2_chk_roots
+  have hσ3_frc_roots : σ3_frc.roots = σ_pre.roots := ((congrArg SafeState.roots hσ3_frc_eq).trans (obs_rw_roots _ _)).trans hσ2_frc_roots
+  have hσ3_chk_wIds : σ3_chk.weakIds = [] := ((congrArg SafeState.weakIds hσ3_chk_eq).trans (obs_rw_weakIds _ _)).trans hσ2_chk_wIds
+  have hσ3_frc_wIds : σ3_frc.weakIds = [] := ((congrArg SafeState.weakIds hσ3_frc_eq).trans (obs_rw_weakIds _ _)).trans hσ2_frc_wIds
+  have hσ3_chk_hge2 : ∀ (o : Nat), 2 ≤ o → o < N + 2 → σ3_chk.heap o = some emptyRec := by
+    intro o h1 h2
+    have hne1 : o ≠ 1 := by omega
+    have hne0 : o ≠ 0 := by omega
+    rw [hσ3_chk_eq, obs_rw_heap_ne _ _ _ hne1]
+    have h2o : σ2_chk.heap o = some emptyRec := by
+      rw [hσ2_chk_eq]; simp [SafeState.setSlot, SafeState.setRc, SafeState.updateObj, hne0, hne1, (hpre_heap_lt o h2).1]
+    simp [SafeState.setSlot, SafeState.setRc, SafeState.updateObj, hne1, hne0, h2o]
+  have hσ3_frc_hge2 : ∀ (o : Nat), 2 ≤ o → o < N + 2 → σ3_frc.heap o = some emptyRec := by
+    intro o h1 h2
+    have hne1 : o ≠ 1 := by omega
+    have hne0 : o ≠ 0 := by omega
+    rw [hσ3_frc_eq, obs_rw_heap_ne _ _ _ hne1]
+    have h2o : σ2_frc.heap o = some emptyRec := by
+      rw [hσ2_frc_eq, obs_rw_heap_ne _ _ _ hne0]
+      simp [SafeState.setSlot, SafeState.setRc, SafeState.updateObj, hne0, hne1, (hpre_heap_lt o h2).1]
+    simp [SafeState.setSlot, SafeState.setRc, SafeState.updateObj, hne1, hne0, h2o]
+  have hσ3_chk_h0 : σ3_chk.heap 0 =
+      some { emptyRec with rc := 2, slots := fun s => if s = 0 then some (Val.ptr 1) else emptyRec.slots s } := by
+    rw [hσ3_chk_eq, obs_rw_heap_ne _ _ _ (by decide)]; simp [SafeState.setSlot, SafeState.setRc, SafeState.updateObj, hσ2_chk_h0]
+  have hσ3_chk_h1 : σ3_chk.heap 1 =
+      some { emptyRec with rc := 2, slots := fun s => if s = 0 then some (Val.ptr 0) else emptyRec.slots s, inWitness := true } := by
+    rw [hσ3_chk_eq, obs_rw_of_not_mem hσ3_chk_notW1]; simp [SafeState.setSlot, SafeState.setRc, SafeState.updateObj, hσ2_chk_h1]
+  have hσ3_frc_h0 : σ3_frc.heap 0 =
+      some { emptyRec with rc := 2, slots := fun s => if s = 0 then some (Val.ptr 1) else emptyRec.slots s, inWitness := true } := by
+    rw [hσ3_frc_eq, obs_rw_heap_ne _ _ _ (by decide)]; simp [SafeState.setSlot, SafeState.setRc, SafeState.updateObj, hσ2_frc_h0]
+  have hσ3_frc_h1 : σ3_frc.heap 1 =
+      some { emptyRec with rc := 2, slots := fun s => if s = 0 then some (Val.ptr 0) else emptyRec.slots s, inWitness := true } := by
+    rw [hσ3_frc_eq, obs_rw_of_not_mem hσ3_frc_notW1]; simp [SafeState.setSlot, SafeState.setRc, SafeState.updateObj, hσ2_frc_h1]
+  have hslot0_mem : (0 : SlotId) ∈ twoSlotTG.strongSlots 1 := by decide
+  have hσ3_edges_char : ∀ (σ : SafeState),
+      σ.liveIds = σ_pre.liveIds →
+      (∃ iw0, σ.heap 0 = some { emptyRec with rc := 2, slots := fun s => if s = 0 then some (Val.ptr 1) else emptyRec.slots s, inWitness := iw0 }) →
+      (∃ iw1, σ.heap 1 = some { emptyRec with rc := 2, slots := fun s => if s = 0 then some (Val.ptr 0) else emptyRec.slots s, inWitness := iw1 }) →
+      (∀ (o : Nat), 2 ≤ o → o < N + 2 → σ.heap o = some emptyRec) →
+      ∀ e, e ∈ (σ.G_cyc twoSlotTG).edges ↔ (e = ⟨0, 0, 1⟩ ∨ e = ⟨1, 0, 0⟩) := by
+    intro σ hlive ⟨iw0, hh0⟩ ⟨iw1, hh1⟩ hge2 e
+    rw [mem_G_cyc_edges_iff]; change e ∈ σ.heapEdges twoSlotTG ∧ _ ↔ _; rw [SafeState.mem_heapEdges_iff]
+    constructor
+    · cases e with | mk src slot dst =>
+      rintro ⟨⟨r, hr, hs_slot, hval, _⟩, _, _⟩
+      dsimp only at hr hs_slot hval ⊢
+      by_cases h0 : src = 0
+      · subst h0; rw [hh0] at hr; cases hr
+        by_cases hs0 : slot = 0
+        · subst hs0; simp at hval; subst hval; exact Or.inl rfl
+        · simp [hs0, emptyRec] at hval
+      · by_cases h1 : src = 1
+        · subst h1; rw [hh1] at hr; cases hr
+          by_cases hs0 : slot = 0
+          · subst hs0; simp at hval; subst hval; exact Or.inr rfl
+          · simp [hs0, emptyRec] at hval
+        · have hlt : (src : Nat) < N + 2 := (hpre_live_iff src).mp (hlive ▸ (σ.heap_dom src).mp (by simp [hr]))
+          have hge2' : 2 ≤ (src : Nat) := by
+            cases hsrc : src with
+            | zero => exact absurd hsrc h0
+            | succ n =>
+              cases n with
+              | zero => exact absurd hsrc h1
+              | succ m => exact Nat.succ_le_succ (Nat.succ_le_succ (Nat.zero_le m))
+          rw [hge2 src hge2' hlt] at hr; cases hr; simp [emptyRec] at hval
+    · rintro (rfl | rfl)
+      · refine ⟨⟨_, hh0, hslot0_mem, by simp, hlive.symm ▸ (hpre_live_iff 1).mpr (by omega)⟩,
+          by simp [SafeState.isCycObj, hh0, emptyRec, twoSlotTG_mayCycle1],
+          by simp [SafeState.isCycObj, hh1, emptyRec, twoSlotTG_mayCycle1]⟩
+      · refine ⟨⟨_, hh1, hslot0_mem, by simp, hlive.symm ▸ (hpre_live_iff 0).mpr (by omega)⟩,
+          by simp [SafeState.isCycObj, hh1, emptyRec, twoSlotTG_mayCycle1],
+          by simp [SafeState.isCycObj, hh0, emptyRec, twoSlotTG_mayCycle1]⟩
+  have h3_chk_Gcyc := hσ3_edges_char σ3_chk hσ3_chk_live ⟨false, hσ3_chk_h0⟩ ⟨true, hσ3_chk_h1⟩ hσ3_chk_hge2
+  have h3_frc_Gcyc := hσ3_edges_char σ3_frc hσ3_frc_live ⟨true, hσ3_frc_h0⟩ ⟨true, hσ3_frc_h1⟩ hσ3_frc_hge2
+  -- Step ②: Evaluate synchronized `allSurvivorOp` `MajorGC` on BOTH sides -> BOTH retain `sOld = {0, 1}`!
+  have hM3_chk : ∀ v, markGrayM twoSlotTG σ3_chk (roundSeeds twoSlotTG σ3_chk true (fun _ => False)) v ↔ (v = 0 ∨ v = 1) := by
+    intro v; constructor
+    · rintro ⟨s, hs, _, hreach⟩
+      have hs1 : s = 1 := by
+        rcases hs with (hsn | hso) | ⟨hF, _⟩
+        · rw [hσ3_chk_sNew] at hsn; simp at hsn; exact hsn
+        · rw [hσ3_chk_sOld] at hso; cases hso
+        · cases hF
+      have hwalk : ∀ a b, Reach (σ3_chk.G_cyc twoSlotTG) a b → (a = 0 ∨ a = 1) → (b = 0 ∨ b = 1) := by
+        intro a b hr; induction hr with
+        | refl => exact id
+        | step hadj _ ih =>
+          intro _; obtain ⟨e, he, _, hd⟩ := hadj
+          rcases (h3_chk_Gcyc e).mp he with rfl | rfl <;> apply ih <;> simp [hd.symm]
+      exact hwalk s v hreach (Or.inr hs1)
+    · rintro (rfl | rfl)
+      · exact ⟨1, Or.inl (Or.inl (by rw [hσ3_chk_sNew]; decide)),
+          by simp [SafeState.isCycObj, hσ3_chk_h1, emptyRec, twoSlotTG_mayCycle1],
+          Reach.single ⟨⟨1, 0, 0⟩, (h3_chk_Gcyc _).mpr (Or.inr rfl), rfl, rfl⟩⟩
+      · exact ⟨1, Or.inl (Or.inl (by rw [hσ3_chk_sNew]; decide)),
+          by simp [SafeState.isCycObj, hσ3_chk_h1, emptyRec, twoSlotTG_mayCycle1], Reach.refl 1⟩
+  letI dM3_chk : DecidablePred (markGrayM twoSlotTG σ3_chk (roundSeeds twoSlotTG σ3_chk true (fun _ => False))) := decPred _
+  have hD3_chk : ∀ v, rescueD twoSlotTG σ3_chk
+      (markGrayM twoSlotTG σ3_chk (roundSeeds twoSlotTG σ3_chk true (fun _ => False))) v ↔ (v = 0 ∨ v = 1) := by
+    intro v; constructor
+    · intro hD; exact (hM3_chk v).mp (rescueD_subset_M hD)
+    · rintro (rfl | rfl)
+      · have htr : trialRc twoSlotTG σ3_chk (markGrayM twoSlotTG σ3_chk (roundSeeds twoSlotTG σ3_chk true (fun _ => False))) 0 > 0 := by
+          rw [lemma_2_5_trialRc_exact hwf3_chk ((hM3_chk 0).mpr (Or.inl rfl)), hσ3_chk_roots, (hpre_heap_lt 0 (by omega)).2]; omega
+        exact rescueD0_subset_rescueD ⟨(hM3_chk 0).mpr (Or.inl rfl), htr⟩
+      · have htr : trialRc twoSlotTG σ3_chk (markGrayM twoSlotTG σ3_chk (roundSeeds twoSlotTG σ3_chk true (fun _ => False))) 1 > 0 := by
+          rw [lemma_2_5_trialRc_exact hwf3_chk ((hM3_chk 1).mpr (Or.inr rfl)), hσ3_chk_roots, (hpre_heap_lt 1 (by omega)).2]; omega
+        exact rescueD0_subset_rescueD ⟨(hM3_chk 1).mpr (Or.inr rfl), htr⟩
+  have hG3_chk_emp : ∀ v ∈ σ3_chk.liveIds, ¬ whiteGamma twoSlotTG σ3_chk
+      (markGrayM twoSlotTG σ3_chk (roundSeeds twoSlotTG σ3_chk true (fun _ => False))) v :=
+    fun v _ ⟨hM, hnotD⟩ => hnotD ((hD3_chk v).mpr ((hM3_chk v).mp hM))
+  have hS3_chk_iff : ∀ v,
+      ((roundSOld1 σ3_chk true v ∧ ¬ rescueD twoSlotTG σ3_chk (markGrayM twoSlotTG σ3_chk (roundSeeds twoSlotTG σ3_chk true (fun _ => False))) v) ∨
+        (allSurvivorOp twoSlotTG).select σ3_chk (roundW0 σ3_chk true)
+          (rescueD twoSlotTG σ3_chk (markGrayM twoSlotTG σ3_chk (roundSeeds twoSlotTG σ3_chk true (fun _ => False))))
+          (roundSOld1 σ3_chk true) v) ↔ (v = 0 ∨ v = 1) := by
+    intro v; simp only [roundSOld1, ite_true, false_and, false_or, allSurvivorOp]; exact hD3_chk v
+  have hσ4_chk_eq : σ4_chk = phase2bState σ3_chk true (fun v => v = 0 ∨ v = 1) := by
+    have hr := obs_collectRound_eval_zero (allSurvivorOp twoSlotTG) true (fun _ => False) (fun v => v = 0 ∨ v = 1)
+      ⟨1, hσ3_chk_live.symm ▸ (hpre_live_iff 1).mpr (by omega), Or.inl (Or.inl (by rw [hσ3_chk_sNew]; decide))⟩
+      hG3_chk_emp hS3_chk_iff
+    change (majorGCFuel twoSlotTG (allSurvivorOp twoSlotTG) (σ3_chk.liveIds.length + 1) σ3_chk).1 = _
+    unfold majorGCFuel
+    simp only [show ¬ (σ3_chk.sNew = [] ∧ σ3_chk.sOld = []) by simp [hσ3_chk_sNew], ite_false, hr, ite_true]
+  have hM3_frc : ∀ v, markGrayM twoSlotTG σ3_frc (roundSeeds twoSlotTG σ3_frc true (fun _ => False)) v ↔ (v = 0 ∨ v = 1) := by
+    intro v; constructor
+    · rintro ⟨s, hs, _, hreach⟩
+      have hs01 : s = 0 ∨ s = 1 := by
+        rcases hs with (hsn | hso) | ⟨hF, _⟩
+        · rw [hσ3_frc_sNew] at hsn; simp at hsn; exact hsn.elim Or.inr Or.inl
+        · rw [hσ3_frc_sOld] at hso; cases hso
+        · cases hF
+      have hwalk : ∀ a b, Reach (σ3_frc.G_cyc twoSlotTG) a b → (a = 0 ∨ a = 1) → (b = 0 ∨ b = 1) := by
+        intro a b hr; induction hr with
+        | refl => exact id
+        | step hadj _ ih =>
+          intro _; obtain ⟨e, he, _, hd⟩ := hadj
+          rcases (h3_frc_Gcyc e).mp he with rfl | rfl <;> apply ih <;> simp [hd.symm]
+      exact hwalk s v hreach hs01
+    · rintro (rfl | rfl)
+      · exact ⟨0, Or.inl (Or.inl (by rw [hσ3_frc_sNew]; decide)),
+          by simp [SafeState.isCycObj, hσ3_frc_h0, emptyRec, twoSlotTG_mayCycle1], Reach.refl 0⟩
+      · exact ⟨1, Or.inl (Or.inl (by rw [hσ3_frc_sNew]; decide)),
+          by simp [SafeState.isCycObj, hσ3_frc_h1, emptyRec, twoSlotTG_mayCycle1], Reach.refl 1⟩
+  letI dM3_frc : DecidablePred (markGrayM twoSlotTG σ3_frc (roundSeeds twoSlotTG σ3_frc true (fun _ => False))) := decPred _
+  have hD3_frc : ∀ v, rescueD twoSlotTG σ3_frc
+      (markGrayM twoSlotTG σ3_frc (roundSeeds twoSlotTG σ3_frc true (fun _ => False))) v ↔ (v = 0 ∨ v = 1) := by
+    intro v; constructor
+    · intro hD; exact (hM3_frc v).mp (rescueD_subset_M hD)
+    · rintro (rfl | rfl)
+      · have htr : trialRc twoSlotTG σ3_frc (markGrayM twoSlotTG σ3_frc (roundSeeds twoSlotTG σ3_frc true (fun _ => False))) 0 > 0 := by
+          rw [lemma_2_5_trialRc_exact hwf3_frc ((hM3_frc 0).mpr (Or.inl rfl)), hσ3_frc_roots, (hpre_heap_lt 0 (by omega)).2]; omega
+        exact rescueD0_subset_rescueD ⟨(hM3_frc 0).mpr (Or.inl rfl), htr⟩
+      · have htr : trialRc twoSlotTG σ3_frc (markGrayM twoSlotTG σ3_frc (roundSeeds twoSlotTG σ3_frc true (fun _ => False))) 1 > 0 := by
+          rw [lemma_2_5_trialRc_exact hwf3_frc ((hM3_frc 1).mpr (Or.inr rfl)), hσ3_frc_roots, (hpre_heap_lt 1 (by omega)).2]; omega
+        exact rescueD0_subset_rescueD ⟨(hM3_frc 1).mpr (Or.inr rfl), htr⟩
+  have hG3_frc_emp : ∀ v ∈ σ3_frc.liveIds, ¬ whiteGamma twoSlotTG σ3_frc
+      (markGrayM twoSlotTG σ3_frc (roundSeeds twoSlotTG σ3_frc true (fun _ => False))) v :=
+    fun v _ ⟨hM, hnotD⟩ => hnotD ((hD3_frc v).mpr ((hM3_frc v).mp hM))
+  have hS3_frc_iff : ∀ v,
+      ((roundSOld1 σ3_frc true v ∧ ¬ rescueD twoSlotTG σ3_frc (markGrayM twoSlotTG σ3_frc (roundSeeds twoSlotTG σ3_frc true (fun _ => False))) v) ∨
+        (allSurvivorOp twoSlotTG).select σ3_frc (roundW0 σ3_frc true)
+          (rescueD twoSlotTG σ3_frc (markGrayM twoSlotTG σ3_frc (roundSeeds twoSlotTG σ3_frc true (fun _ => False))))
+          (roundSOld1 σ3_frc true) v) ↔ (v = 0 ∨ v = 1) := by
+    intro v; simp only [roundSOld1, ite_true, false_and, false_or, allSurvivorOp]; exact hD3_frc v
+  have hσ4_frc_eq : σ4_frc = phase2bState σ3_frc true (fun v => v = 0 ∨ v = 1) := by
+    have hr := obs_collectRound_eval_zero (allSurvivorOp twoSlotTG) true (fun _ => False) (fun v => v = 0 ∨ v = 1)
+      ⟨1, hσ3_frc_live.symm ▸ (hpre_live_iff 1).mpr (by omega), Or.inl (Or.inl (by rw [hσ3_frc_sNew]; decide))⟩
+      hG3_frc_emp hS3_frc_iff
+    change (majorGCFuel twoSlotTG (allSurvivorOp twoSlotTG) (σ3_frc.liveIds.length + 1) σ3_frc).1 = _
+    unfold majorGCFuel
+    simp only [show ¬ (σ3_frc.sNew = [] ∧ σ3_frc.sOld = []) by simp [hσ3_frc_sNew], ite_false, hr, ite_true]
+  -- `WF` and `HeapWitnessEquiv` at Step ②
+  have hwf4_chk : WF twoSlotTG σ4_chk := (theorem_2_majorGC_sound (allSurvivorOp twoSlotTG) hwf3_chk).wf'
+  have hwf4_frc : WF twoSlotTG σ4_frc := (theorem_2_majorGC_sound (allSurvivorOp twoSlotTG) hwf3_frc).wf'
+  have heq3 : HeapWitnessEquiv twoSlotTG σ3_chk σ3_frc :=
+    execStoreCopy_heapWitnessEquiv
+      (execStoreCopy_heapWitnessEquiv (HeapWitnessEquiv.refl twoSlotTG σ_pre) 0 0 (Val.ptr 1) .elide .barrier)
+      1 0 (Val.ptr 0) .barrier .barrier
+  have heq4 : HeapWitnessEquiv twoSlotTG σ4_chk σ4_frc :=
+    majorGC_heapWitnessEquiv (allSurvivorOp twoSlotTG) (allSurvivorOp twoSlotTG) hwf3_chk hwf3_frc heq3
+  have hσ4_chk_wIds : σ4_chk.weakIds = [] := (congrArg SafeState.weakIds hσ4_chk_eq).trans hσ3_chk_wIds
+  have hσ4_frc_wIds : σ4_frc.weakIds = [] := (congrArg SafeState.weakIds hσ4_frc_eq).trans hσ3_frc_wIds
+  have hfW_chk : (0 : WeakId) ∉ σ4_chk.weakIds := by rw [hσ4_chk_wIds]; simp
+  have hfW_frc : (0 : WeakId) ∉ σ4_frc.weakIds := by rw [hσ4_frc_wIds]; simp
+  refine ⟨hfW_chk, hfW_frc, ?_⟩
+  let σ5_chk := execWeakDowngrade σ4_chk 0 0 hfW_chk
+  let σ5_frc := execWeakDowngrade σ4_frc 0 0 hfW_frc
+  let σ6_chk := execStoreCopy twoSlotTG σ5_chk 0 1 (Val.ptr 1) .barrier
+  let σ6_frc := execStoreCopy twoSlotTG σ5_frc 0 1 (Val.ptr 1) .barrier
+  let σ7_chk := execDropRoot twoSlotTG σ6_chk 0
+  let σ7_frc := execDropRoot twoSlotTG σ6_frc 0
+  let σ8_chk := execDropRoot twoSlotTG σ7_chk 1
+  let σ8_frc := execDropRoot twoSlotTG σ7_frc 1
+  let σ_pad_chk := padBarrierStores twoSlotTG 2 3 k σ8_chk
+  let σ_pad_frc := padBarrierStores twoSlotTG 2 3 k σ8_frc
+  let σ_auto_chk := if σ_pad_chk.sNew.length ≥ N then (minorGC twoSlotTG U σ_pad_chk).1 else σ_pad_chk
+  let σ_auto_frc := if σ_pad_frc.sNew.length ≥ N then (minorGC twoSlotTG U σ_pad_frc).1 else σ_pad_frc
+  have hσ4_chk_sNew : σ4_chk.sNew = [] := congrArg SafeState.sNew hσ4_chk_eq
+  have hσ4_frc_sNew : σ4_frc.sNew = [] := congrArg SafeState.sNew hσ4_frc_eq
+  have hσ4_chk_sOld_iff : ∀ (o : Nat), o ∈ σ4_chk.sOld ↔ (o = 0 ∨ o = 1) := by
+    intro o; rw [hσ4_chk_eq]; simp only [phase2bState, List.mem_filter, decide_eq_true_eq, hσ3_chk_live, hpre_live_iff]
+    exact ⟨fun h => h.2, fun h => ⟨by omega, h⟩⟩
+  have hσ4_frc_sOld_iff : ∀ (o : Nat), o ∈ σ4_frc.sOld ↔ (o = 0 ∨ o = 1) := by
+    intro o; rw [hσ4_frc_eq]; simp only [phase2bState, List.mem_filter, decide_eq_true_eq, hσ3_frc_live, hpre_live_iff]
+    exact ⟨fun h => h.2, fun h => ⟨by omega, h⟩⟩
+  have hσ4_chk_live : σ4_chk.liveIds = σ_pre.liveIds := (congrArg SafeState.liveIds hσ4_chk_eq).trans hσ3_chk_live
+  have hσ4_frc_live : σ4_frc.liveIds = σ_pre.liveIds := (congrArg SafeState.liveIds hσ4_frc_eq).trans hσ3_frc_live
+  have hσ4_chk_roots : σ4_chk.roots = σ_pre.roots := (congrArg SafeState.roots hσ4_chk_eq).trans hσ3_chk_roots
+  have hσ4_frc_roots : σ4_frc.roots = σ_pre.roots := (congrArg SafeState.roots hσ4_frc_eq).trans hσ3_frc_roots
+  have hσ4_chk_h0 : σ4_chk.heap 0 =
+      some { emptyRec with rc := 2, slots := fun s => if s = 0 then some (Val.ptr 1) else emptyRec.slots s, inWitness := true } := by
+    rw [hσ4_chk_eq]; simp [phase2bState, hσ3_chk_h0]
+  have hσ4_chk_h1 : σ4_chk.heap 1 =
+      some { emptyRec with rc := 2, slots := fun s => if s = 0 then some (Val.ptr 0) else emptyRec.slots s, inWitness := true } := by
+    rw [hσ4_chk_eq]; simp [phase2bState, hσ3_chk_h1]
+  have hσ4_frc_h0 : σ4_frc.heap 0 =
+      some { emptyRec with rc := 2, slots := fun s => if s = 0 then some (Val.ptr 1) else emptyRec.slots s, inWitness := true } := by
+    rw [hσ4_frc_eq]; simp [phase2bState, hσ3_frc_h0]
+  have hσ4_frc_h1 : σ4_frc.heap 1 =
+      some { emptyRec with rc := 2, slots := fun s => if s = 0 then some (Val.ptr 0) else emptyRec.slots s, inWitness := true } := by
+    rw [hσ4_frc_eq]; simp [phase2bState, hσ3_frc_h1]
+  have hσ4_chk_hge2 : ∀ (o : Nat), 2 ≤ o → o < N + 2 → σ4_chk.heap o = some emptyRec := by
+    intro o h1 h2; rw [hσ4_chk_eq]; simp [phase2bState, hσ3_chk_hge2 o h1 h2, show o ≠ 0 by omega, show o ≠ 1 by omega, emptyRec]
+  have hσ4_frc_hge2 : ∀ (o : Nat), 2 ≤ o → o < N + 2 → σ4_frc.heap o = some emptyRec := by
+    intro o h1 h2; rw [hσ4_frc_eq]; simp [phase2bState, hσ3_frc_hge2 o h1 h2, show o ≠ 0 by omega, show o ≠ 1 by omega, emptyRec]
+  -- Step ②b: `execWeakDowngrade`
+  have hσ5_chk_eq := execWeakDowngrade_of_nil (o := 0) (cb := 0) hσ4_chk_wIds hfW_chk
+  have hσ5_frc_eq := execWeakDowngrade_of_nil (o := 0) (cb := 0) hσ4_frc_wIds hfW_frc
+  have hwf5_chk : WF twoSlotTG σ5_chk := by
+    have hsw := theorem_1_arc_preservation hwf4_chk.toStructural
+      (MutatorStep.weakDowngrade (o := 0) (cbFresh := 0) (by simp [SafeState.isArc, hσ4_chk_h0, emptyRec]) hfW_chk)
+    apply hsw.toWF; intro v hcyc
+    have hsub : ∀ e ∈ (inducedSubgraph (σ5_chk.G_heap twoSlotTG) (fun x => ¬ σ5_chk.witnesses x)).edges,
+        e ∈ (inducedSubgraph (σ4_chk.G_heap twoSlotTG) (fun x => ¬ σ4_chk.witnesses x)).edges := by
+      intro e he; cases e with | mk src slot dst =>
+      obtain ⟨he0, hns, hnd⟩ := mem_inducedSubgraph_edges.mp he
+      obtain ⟨r, hr, hs_slot, hval, hdl⟩ := SafeState.mem_heapEdges_iff.mp he0
+      dsimp only at hr hs_slot hval hdl hns hnd ⊢
+      change (execWeakDowngrade σ4_chk 0 0 hfW_chk).heap src = some r at hr
+      change dst ∈ (execWeakDowngrade σ4_chk 0 0 hfW_chk).liveIds at hdl
+      change ¬ (execWeakDowngrade σ4_chk 0 0 hfW_chk).witnesses src at hns
+      change ¬ (execWeakDowngrade σ4_chk 0 0 hfW_chk).witnesses dst at hnd
+      rw [hσ5_chk_eq] at hr hdl hns hnd
+      have he4 : ⟨src, slot, dst⟩ ∈ (σ4_chk.G_heap twoSlotTG).edges := by
+        simp only [SafeState.updateObj] at hr
+        by_cases h0 : src = 0
+        · subst h0; simp only [ite_true, Option.map_eq_some_iff] at hr
+          obtain ⟨r0, hr0, rfl⟩ := hr; exact SafeState.mem_heapEdges_iff.mpr ⟨r0, hr0, hs_slot, hval, hdl⟩
+        · simp only [h0, ite_false] at hr; exact SafeState.mem_heapEdges_iff.mpr ⟨r, hr, hs_slot, hval, hdl⟩
+      exact mem_inducedSubgraph_edges.mpr ⟨he4, hns, hnd⟩
+    exact hwf4_chk.i5_dfvs v (hcyc.mono hsub)
+  have hwf5_frc : WF twoSlotTG σ5_frc := by
+    have hsw := theorem_1_arc_preservation hwf4_frc.toStructural
+      (MutatorStep.weakDowngrade (o := 0) (cbFresh := 0) (by simp [SafeState.isArc, hσ4_frc_h0, emptyRec]) hfW_frc)
+    apply hsw.toWF; intro v hcyc
+    have hsub : ∀ e ∈ (inducedSubgraph (σ5_frc.G_heap twoSlotTG) (fun x => ¬ σ5_frc.witnesses x)).edges,
+        e ∈ (inducedSubgraph (σ4_frc.G_heap twoSlotTG) (fun x => ¬ σ4_frc.witnesses x)).edges := by
+      intro e he; cases e with | mk src slot dst =>
+      obtain ⟨he0, hns, hnd⟩ := mem_inducedSubgraph_edges.mp he
+      obtain ⟨r, hr, hs_slot, hval, hdl⟩ := SafeState.mem_heapEdges_iff.mp he0
+      dsimp only at hr hs_slot hval hdl hns hnd ⊢
+      change (execWeakDowngrade σ4_frc 0 0 hfW_frc).heap src = some r at hr
+      change dst ∈ (execWeakDowngrade σ4_frc 0 0 hfW_frc).liveIds at hdl
+      change ¬ (execWeakDowngrade σ4_frc 0 0 hfW_frc).witnesses src at hns
+      change ¬ (execWeakDowngrade σ4_frc 0 0 hfW_frc).witnesses dst at hnd
+      rw [hσ5_frc_eq] at hr hdl hns hnd
+      have he4 : ⟨src, slot, dst⟩ ∈ (σ4_frc.G_heap twoSlotTG).edges := by
+        simp only [SafeState.updateObj] at hr
+        by_cases h0 : src = 0
+        · subst h0; simp only [ite_true, Option.map_eq_some_iff] at hr
+          obtain ⟨r0, hr0, rfl⟩ := hr; exact SafeState.mem_heapEdges_iff.mpr ⟨r0, hr0, hs_slot, hval, hdl⟩
+        · simp only [h0, ite_false] at hr; exact SafeState.mem_heapEdges_iff.mpr ⟨r, hr, hs_slot, hval, hdl⟩
+      exact mem_inducedSubgraph_edges.mpr ⟨he4, hns, hnd⟩
+    exact hwf4_frc.i5_dfvs v (hcyc.mono hsub)
+  have hflag4_chk : ∀ c wr x r, σ4_chk.weakCB c = some wr → wr.target = some x →
+      σ4_chk.heap x = some r → r.hasWeak = true := by
+    intro c wr x r hcb _ _; have hc := (σ4_chk.weakCB_dom c).mp (by simp [hcb]); rw [hσ4_chk_wIds] at hc; cases hc
+  have heq5 : HeapWitnessEquiv twoSlotTG σ5_chk σ5_frc :=
+    execWeakDowngrade_heapWitnessEquiv hwf4_chk hflag4_chk heq4 0 0 hfW_chk hfW_frc
+  -- Step ③a: `a.g = b` (`0.1 = ptr 1`, `.barrier` on both) — `0 ∈ sOld` on BOTH sides!
+  have hσ5_chk_live : σ5_chk.liveIds = σ_pre.liveIds := (congrArg SafeState.liveIds hσ5_chk_eq).trans hσ4_chk_live
+  have hσ5_frc_live : σ5_frc.liveIds = σ_pre.liveIds := (congrArg SafeState.liveIds hσ5_frc_eq).trans hσ4_frc_live
+  have hσ5_chk_roots : σ5_chk.roots = σ_pre.roots := (congrArg SafeState.roots hσ5_chk_eq).trans hσ4_chk_roots
+  have hσ5_frc_roots : σ5_frc.roots = σ_pre.roots := (congrArg SafeState.roots hσ5_frc_eq).trans hσ4_frc_roots
+  have hσ5_chk_sNew : σ5_chk.sNew = [] := (congrArg SafeState.sNew hσ5_chk_eq).trans hσ4_chk_sNew
+  have hσ5_frc_sNew : σ5_frc.sNew = [] := (congrArg SafeState.sNew hσ5_frc_eq).trans hσ4_frc_sNew
+  have hσ5_chk_sOld : σ5_chk.sOld = σ4_chk.sOld := by
+    change (execWeakDowngrade σ4_chk 0 0 hfW_chk).sOld = _; rw [hσ5_chk_eq]; rfl
+  have hσ5_frc_sOld : σ5_frc.sOld = σ4_frc.sOld := by
+    change (execWeakDowngrade σ4_frc 0 0 hfW_frc).sOld = _; rw [hσ5_frc_eq]; rfl
+  have hσ5_chk_wCB0 : σ5_chk.weakCB 0 = some ⟨some 0, 1⟩ := by
+    change (execWeakDowngrade σ4_chk 0 0 hfW_chk).weakCB 0 = _; rw [hσ5_chk_eq]; simp
+  have hσ5_frc_wCB0 : σ5_frc.weakCB 0 = some ⟨some 0, 1⟩ := by
+    change (execWeakDowngrade σ4_frc 0 0 hfW_frc).weakCB 0 = _; rw [hσ5_frc_eq]; simp
+  have hσ5_chk_h0 : σ5_chk.heap 0 =
+      some { emptyRec with rc := 2, slots := fun s => if s = 0 then some (Val.ptr 1) else emptyRec.slots s, hasWeak := true, inWitness := true } := by
+    change (execWeakDowngrade σ4_chk 0 0 hfW_chk).heap 0 = _; rw [hσ5_chk_eq]; simp [SafeState.updateObj, hσ4_chk_h0]
+  have hσ5_chk_h1 : σ5_chk.heap 1 =
+      some { emptyRec with rc := 2, slots := fun s => if s = 0 then some (Val.ptr 0) else emptyRec.slots s, inWitness := true } := by
+    change (execWeakDowngrade σ4_chk 0 0 hfW_chk).heap 1 = _; rw [hσ5_chk_eq]; simp [SafeState.updateObj, hσ4_chk_h1]
+  have hσ5_frc_h0 : σ5_frc.heap 0 =
+      some { emptyRec with rc := 2, slots := fun s => if s = 0 then some (Val.ptr 1) else emptyRec.slots s, hasWeak := true, inWitness := true } := by
+    change (execWeakDowngrade σ4_frc 0 0 hfW_frc).heap 0 = _; rw [hσ5_frc_eq]; simp [SafeState.updateObj, hσ4_frc_h0]
+  have hσ5_frc_h1 : σ5_frc.heap 1 =
+      some { emptyRec with rc := 2, slots := fun s => if s = 0 then some (Val.ptr 0) else emptyRec.slots s, inWitness := true } := by
+    change (execWeakDowngrade σ4_frc 0 0 hfW_frc).heap 1 = _; rw [hσ5_frc_eq]; simp [SafeState.updateObj, hσ4_frc_h1]
+  have hwf6_chk : WF twoSlotTG σ6_chk :=
+    (storeCopy_barrier_preserves_wf hwf5_chk (u := 0) (s := 1) (y := Val.ptr 1)
+      hσ5_chk_h0 (by decide) (fun v hv => by cases hv; rw [hσ5_chk_live]; exact (hpre_live_iff 1).mpr (by omega))
+      (twoSlotTG_storeTypeCompat (by rw [hσ5_chk_h0]; rfl) (fun v hv => by cases hv; rw [hσ5_chk_h1]; rfl))
+      (receiverExternalRootAnchor_of_direct_root (hσ5_chk_live.symm ▸ (hpre_live_iff 0).mpr (by omega))
+        (by rw [hσ5_chk_roots, (hpre_heap_lt 0 (by omega)).2]; exact Nat.le_refl 1))
+      (fun _ _ => by unfold SafeState.isCycObj; rw [hσ5_chk_h0]; exact twoSlotTG_mayCycle1)).1
+  have hwf6_frc : WF twoSlotTG σ6_frc :=
+    (storeCopy_barrier_preserves_wf hwf5_frc (u := 0) (s := 1) (y := Val.ptr 1)
+      hσ5_frc_h0 (by decide) (fun v hv => by cases hv; rw [hσ5_frc_live]; exact (hpre_live_iff 1).mpr (by omega))
+      (twoSlotTG_storeTypeCompat (by rw [hσ5_frc_h0]; rfl) (fun v hv => by cases hv; rw [hσ5_frc_h1]; rfl))
+      (receiverExternalRootAnchor_of_direct_root (hσ5_frc_live.symm ▸ (hpre_live_iff 0).mpr (by omega))
+        (by rw [hσ5_frc_roots, (hpre_heap_lt 0 (by omega)).2]; exact Nat.le_refl 1))
+      (fun _ _ => by unfold SafeState.isCycObj; rw [hσ5_frc_h0]; exact twoSlotTG_mayCycle1)).1
+  have hσ6_chk_eq : σ6_chk = (σ5_chk.setRc 1 3).setSlot 0 1 (Val.ptr 1) := by
+    change execStoreCopy twoSlotTG σ5_chk 0 1 (Val.ptr 1) .barrier = _
+    rw [execStoreCopy_null_slot hσ5_chk_h0 hσ5_chk_h1 rfl (by simp [hnull_empty1])]
+    unfold micro5_witnessBarrier
+    have hcyc0 : ((σ5_chk.setRc 1 3).setSlot 0 1 (Val.ptr 1)).isCycObj twoSlotTG 0 = true := by
+      simp [SafeState.isCycObj, SafeState.setSlot, SafeState.setRc, SafeState.updateObj, hσ5_chk_h0, emptyRec, twoSlotTG_mayCycle1]
+    simp only [hcyc0, ite_true]
+    unfold SafeState.recordWitness
+    have hin : 0 ∈ ((σ5_chk.setRc 1 3).setSlot 0 1 (Val.ptr 1)).sOld := by
+      change 0 ∈ σ5_chk.sOld; rw [hσ5_chk_sOld]; exact (hσ4_chk_sOld_iff 0).mpr (Or.inl rfl)
+    simp [hin]
+  have hσ6_frc_eq : σ6_frc = (σ5_frc.setRc 1 3).setSlot 0 1 (Val.ptr 1) := by
+    change execStoreCopy twoSlotTG σ5_frc 0 1 (Val.ptr 1) .barrier = _
+    rw [execStoreCopy_null_slot hσ5_frc_h0 hσ5_frc_h1 rfl (by simp [hnull_empty1])]
+    unfold micro5_witnessBarrier
+    have hcyc0 : ((σ5_frc.setRc 1 3).setSlot 0 1 (Val.ptr 1)).isCycObj twoSlotTG 0 = true := by
+      simp [SafeState.isCycObj, SafeState.setSlot, SafeState.setRc, SafeState.updateObj, hσ5_frc_h0, emptyRec, twoSlotTG_mayCycle1]
+    simp only [hcyc0, ite_true]
+    unfold SafeState.recordWitness
+    have hin : 0 ∈ ((σ5_frc.setRc 1 3).setSlot 0 1 (Val.ptr 1)).sOld := by
+      change 0 ∈ σ5_frc.sOld; rw [hσ5_frc_sOld]; exact (hσ4_frc_sOld_iff 0).mpr (Or.inl rfl)
+    simp [hin]
+  have hσ6_chk_sNew : σ6_chk.sNew = [] := (congrArg SafeState.sNew hσ6_chk_eq).trans hσ5_chk_sNew
+  have hσ6_chk_sOld : σ6_chk.sOld = σ4_chk.sOld := (congrArg SafeState.sOld hσ6_chk_eq).trans hσ5_chk_sOld
+  have hσ6_frc_sNew : σ6_frc.sNew = [] := (congrArg SafeState.sNew hσ6_frc_eq).trans hσ5_frc_sNew
+  have hσ6_frc_sOld : σ6_frc.sOld = σ4_frc.sOld := (congrArg SafeState.sOld hσ6_frc_eq).trans hσ5_frc_sOld
+  have hσ6_chk_live : σ6_chk.liveIds = σ_pre.liveIds := (congrArg SafeState.liveIds hσ6_chk_eq).trans hσ5_chk_live
+  have hσ6_frc_live : σ6_frc.liveIds = σ_pre.liveIds := (congrArg SafeState.liveIds hσ6_frc_eq).trans hσ5_frc_live
+  have hσ6_chk_wCB0 : σ6_chk.weakCB 0 = some ⟨some 0, 1⟩ := (congrArg (fun s => s.weakCB 0) hσ6_chk_eq).trans hσ5_chk_wCB0
+  have hσ6_frc_wCB0 : σ6_frc.weakCB 0 = some ⟨some 0, 1⟩ := (congrArg (fun s => s.weakCB 0) hσ6_frc_eq).trans hσ5_frc_wCB0
+  have hσ6_chk_h0 : σ6_chk.heap 0 =
+      some { emptyRec with rc := 2, slots := fun s => if s = 1 then some (Val.ptr 1) else if s = 0 then some (Val.ptr 1) else emptyRec.slots s, hasWeak := true, inWitness := true } := by
+    rw [hσ6_chk_eq]; simp [SafeState.setSlot, SafeState.setRc, SafeState.updateObj, hσ5_chk_h0]
+  have hσ6_chk_h1 : σ6_chk.heap 1 =
+      some { emptyRec with rc := 3, slots := fun s => if s = 0 then some (Val.ptr 0) else emptyRec.slots s, inWitness := true } := by
+    rw [hσ6_chk_eq]; simp [SafeState.setSlot, SafeState.setRc, SafeState.updateObj, hσ5_chk_h1]
+  have hσ6_frc_h0 : σ6_frc.heap 0 =
+      some { emptyRec with rc := 2, slots := fun s => if s = 1 then some (Val.ptr 1) else if s = 0 then some (Val.ptr 1) else emptyRec.slots s, hasWeak := true, inWitness := true } := by
+    rw [hσ6_frc_eq]; simp [SafeState.setSlot, SafeState.setRc, SafeState.updateObj, hσ5_frc_h0]
+  have hσ6_frc_h1 : σ6_frc.heap 1 =
+      some { emptyRec with rc := 3, slots := fun s => if s = 0 then some (Val.ptr 0) else emptyRec.slots s, inWitness := true } := by
+    rw [hσ6_frc_eq]; simp [SafeState.setSlot, SafeState.setRc, SafeState.updateObj, hσ5_frc_h1]
+  -- Step ③b: `dropRoot 0`, `dropRoot 1`
+  have hσ7_chk_eq : σ7_chk = (σ6_chk.decRoot 0).setRc 0 1 := execDropRoot_rc_gt_one hσ6_chk_h0 rfl (by decide)
+  have hσ7_frc_eq : σ7_frc = (σ6_frc.decRoot 0).setRc 0 1 := execDropRoot_rc_gt_one hσ6_frc_h0 rfl (by decide)
+  have hσ7_chk_h1 : σ7_chk.heap 1 =
+      some { emptyRec with rc := 3, slots := fun s => if s = 0 then some (Val.ptr 0) else emptyRec.slots s, inWitness := true } := by
+    rw [hσ7_chk_eq]; simp [SafeState.setRc, SafeState.updateObj, SafeState.decRoot, hσ6_chk_h1]
+  have hσ7_frc_h1 : σ7_frc.heap 1 =
+      some { emptyRec with rc := 3, slots := fun s => if s = 0 then some (Val.ptr 0) else emptyRec.slots s, inWitness := true } := by
+    rw [hσ7_frc_eq]; simp [SafeState.setRc, SafeState.updateObj, SafeState.decRoot, hσ6_frc_h1]
+  have hσ8_chk_eq : σ8_chk = (σ7_chk.decRoot 1).setRc 1 2 := execDropRoot_rc_gt_one hσ7_chk_h1 rfl (by decide)
+  have hσ8_frc_eq : σ8_frc = (σ7_frc.decRoot 1).setRc 1 2 := execDropRoot_rc_gt_one hσ7_frc_h1 rfl (by decide)
+  have hdrop_pres_wf : ∀ (σ : SafeState) (o : ObjId) (r : ObjRecord),
+      WF twoSlotTG σ → σ.roots o ≥ 1 → σ.heap o = some r → r.immortal = false → r.rc > 1 →
+      WF twoSlotTG (execDropRoot twoSlotTG σ o) := by
+    intro σ o r hwf hrt hr himm hrc
+    have hsw := theorem_1_arc_preservation hwf.toStructural (MutatorStep.dropRoot hrt)
+    apply hsw.toWF; have heq := execDropRoot_rc_gt_one (TG := twoSlotTG) hr himm hrc; rw [heq]; intro v hcyc
+    have hsub : ∀ e ∈ (inducedSubgraph (((σ.decRoot o).setRc o (r.rc - 1)).G_heap twoSlotTG)
+          (fun x => ¬ ((σ.decRoot o).setRc o (r.rc - 1)).witnesses x)).edges,
+        e ∈ (inducedSubgraph (σ.G_heap twoSlotTG) (fun x => ¬ σ.witnesses x)).edges := by
+      intro e he; cases e with | mk src slot dst =>
+      obtain ⟨he0, hns, hnd⟩ := mem_inducedSubgraph_edges.mp he
+      obtain ⟨rs, hrs, hs_slot, hval, hdl⟩ := SafeState.mem_heapEdges_iff.mp he0
+      dsimp only at hrs hs_slot hval hdl hns hnd ⊢
+      simp only [SafeState.setRc, SafeState.updateObj, SafeState.decRoot] at hrs hdl
+      have he_orig : ⟨src, slot, dst⟩ ∈ (σ.G_heap twoSlotTG).edges := by
+        by_cases hso : src = o
+        · subst hso; simp only [ite_true, Option.map_eq_some_iff] at hrs
+          obtain ⟨r0, hr0, rfl⟩ := hrs; exact SafeState.mem_heapEdges_iff.mpr ⟨r0, hr0, hs_slot, hval, hdl⟩
+        · simp only [hso, ite_false] at hrs; exact SafeState.mem_heapEdges_iff.mpr ⟨rs, hrs, hs_slot, hval, hdl⟩
+      exact mem_inducedSubgraph_edges.mpr ⟨he_orig, hns, hnd⟩
+    exact hwf.i5_dfvs v (hcyc.mono hsub)
+  have hσ6_chk_rt : σ6_chk.roots = σ_pre.roots := (congrArg SafeState.roots hσ6_chk_eq).trans hσ5_chk_roots
+  have hσ6_frc_rt : σ6_frc.roots = σ_pre.roots := (congrArg SafeState.roots hσ6_frc_eq).trans hσ5_frc_roots
+  have hσ7_chk_rt1 : σ7_chk.roots 1 = 1 := by
+    have h1 := congrArg (fun s => s.roots 1) hσ7_chk_eq
+    change σ7_chk.roots 1 = (σ6_chk.decRoot 0).roots 1 at h1
+    rw [h1]; simp only [SafeState.decRoot, show (1 : Nat) ≠ 0 by decide, ite_false, hσ6_chk_rt]
+    exact (hpre_heap_lt 1 (by omega)).2
+  have hσ7_frc_rt1 : σ7_frc.roots 1 = 1 := by
+    have h1 := congrArg (fun s => s.roots 1) hσ7_frc_eq
+    change σ7_frc.roots 1 = (σ6_frc.decRoot 0).roots 1 at h1
+    rw [h1]; simp only [SafeState.decRoot, show (1 : Nat) ≠ 0 by decide, ite_false, hσ6_frc_rt]
+    exact (hpre_heap_lt 1 (by omega)).2
+  have hwf7_chk : WF twoSlotTG σ7_chk :=
+    hdrop_pres_wf σ6_chk 0 _ hwf6_chk (by rw [hσ6_chk_rt, (hpre_heap_lt 0 (by omega)).2]; exact Nat.le_refl 1) hσ6_chk_h0 rfl (by decide)
+  have hwf8_chk : WF twoSlotTG σ8_chk :=
+    hdrop_pres_wf σ7_chk 1 _ hwf7_chk (by rw [hσ7_chk_rt1]; exact Nat.le_refl 1) hσ7_chk_h1 rfl (by decide)
+  have hwf7_frc : WF twoSlotTG σ7_frc :=
+    hdrop_pres_wf σ6_frc 0 _ hwf6_frc (by rw [hσ6_frc_rt, (hpre_heap_lt 0 (by omega)).2]; exact Nat.le_refl 1) hσ6_frc_h0 rfl (by decide)
+  have hwf8_frc : WF twoSlotTG σ8_frc :=
+    hdrop_pres_wf σ7_frc 1 _ hwf7_frc (by rw [hσ7_frc_rt1]; exact Nat.le_refl 1) hσ7_frc_h1 rfl (by decide)
+  have heq8 : HeapWitnessEquiv twoSlotTG σ8_chk σ8_frc :=
+    execDropRoot_heapWitnessEquiv
+      (execDropRoot_heapWitnessEquiv
+        (execStoreCopy_heapWitnessEquiv heq5 0 1 (Val.ptr 1) .barrier .barrier) 0) 1
+  have hσ8_chk_live : σ8_chk.liveIds = σ_pre.liveIds :=
+    (congrArg SafeState.liveIds hσ8_chk_eq).trans ((congrArg SafeState.liveIds hσ7_chk_eq).trans hσ6_chk_live)
+  have hσ8_frc_live : σ8_frc.liveIds = σ_pre.liveIds :=
+    (congrArg SafeState.liveIds hσ8_frc_eq).trans ((congrArg SafeState.liveIds hσ7_frc_eq).trans hσ6_frc_live)
+  have hσ8_chk_sNew : σ8_chk.sNew = [] :=
+    (congrArg SafeState.sNew hσ8_chk_eq).trans ((congrArg SafeState.sNew hσ7_chk_eq).trans hσ6_chk_sNew)
+  have hσ8_frc_sNew : σ8_frc.sNew = [] :=
+    (congrArg SafeState.sNew hσ8_frc_eq).trans ((congrArg SafeState.sNew hσ7_frc_eq).trans hσ6_frc_sNew)
+  have hσ8_chk_sOld : σ8_chk.sOld = σ4_chk.sOld :=
+    (congrArg SafeState.sOld hσ8_chk_eq).trans ((congrArg SafeState.sOld hσ7_chk_eq).trans hσ6_chk_sOld)
+  have hσ8_frc_sOld : σ8_frc.sOld = σ4_frc.sOld :=
+    (congrArg SafeState.sOld hσ8_frc_eq).trans ((congrArg SafeState.sOld hσ7_frc_eq).trans hσ6_frc_sOld)
+  have hσ8_chk_sOld_iff : ∀ (o : Nat), o ∈ σ8_chk.sOld ↔ (o = 0 ∨ o = 1) := fun o => hσ8_chk_sOld ▸ hσ4_chk_sOld_iff o
+  have hσ8_frc_sOld_iff : ∀ (o : Nat), o ∈ σ8_frc.sOld ↔ (o = 0 ∨ o = 1) := fun o => hσ8_frc_sOld ▸ hσ4_frc_sOld_iff o
+  have hσ8_chk_wCB0 : σ8_chk.weakCB 0 = some ⟨some 0, 1⟩ :=
+    (congrArg (fun s => s.weakCB 0) hσ8_chk_eq).trans ((congrArg (fun s => s.weakCB 0) hσ7_chk_eq).trans hσ6_chk_wCB0)
+  have hσ8_frc_wCB0 : σ8_frc.weakCB 0 = some ⟨some 0, 1⟩ :=
+    (congrArg (fun s => s.weakCB 0) hσ8_frc_eq).trans ((congrArg (fun s => s.weakCB 0) hσ7_frc_eq).trans hσ6_frc_wCB0)
+  have hσ8_chk_rt : ∀ (o : Nat), σ8_chk.roots o = if o < 2 then 0 else σ_pre.roots o := by
+    intro o
+    have h8 := congrArg (fun s => s.roots o) hσ8_chk_eq
+    have h7 := congrArg (fun s => s.roots o) hσ7_chk_eq
+    change σ8_chk.roots o = (σ7_chk.decRoot 1).roots o at h8
+    change σ7_chk.roots o = (σ6_chk.decRoot 0).roots o at h7
+    rw [h8]; unfold SafeState.decRoot; dsimp only
+    by_cases h1 : o = 1
+    · subst h1; simp [hσ7_chk_rt1]
+    · simp only [h1, ite_false]; rw [h7]; unfold SafeState.decRoot; dsimp only; rw [hσ6_chk_rt]
+      by_cases h0 : o = 0
+      · subst h0; simp [(hpre_heap_lt 0 (by omega)).2]
+      · simp [h0, show ¬ (o < 2) by omega]
+  have hσ8_frc_rt : ∀ (o : Nat), σ8_frc.roots o = if o < 2 then 0 else σ_pre.roots o := by
+    intro o
+    have h8 := congrArg (fun s => s.roots o) hσ8_frc_eq
+    have h7 := congrArg (fun s => s.roots o) hσ7_frc_eq
+    change σ8_frc.roots o = (σ7_frc.decRoot 1).roots o at h8
+    change σ7_frc.roots o = (σ6_frc.decRoot 0).roots o at h7
+    rw [h8]; unfold SafeState.decRoot; dsimp only
+    by_cases h1 : o = 1
+    · subst h1; simp [hσ7_frc_rt1]
+    · simp only [h1, ite_false]; rw [h7]; unfold SafeState.decRoot; dsimp only; rw [hσ6_frc_rt]
+      by_cases h0 : o = 0
+      · subst h0; simp [(hpre_heap_lt 0 (by omega)).2]
+      · simp [h0, show ¬ (o < 2) by omega]
+  have hσ8_chk_hge2 : ∀ (o : Nat), 2 ≤ o → o < N + 2 → σ8_chk.heap o = some emptyRec := by
+    intro o h1 h2
+    have hne0 : o ≠ 0 := by omega
+    have hne1 : o ≠ 1 := by omega
+    have h5o : σ5_chk.heap o = some emptyRec := by
+      change (execWeakDowngrade σ4_chk 0 0 hfW_chk).heap o = _
+      rw [hσ5_chk_eq]; simp [SafeState.updateObj, hne0, hσ4_chk_hge2 o h1 h2]
+    have h6o : σ6_chk.heap o = some emptyRec := by
+      rw [hσ6_chk_eq]; simp [SafeState.setSlot, SafeState.setRc, SafeState.updateObj, hne0, hne1, h5o]
+    have h7o : σ7_chk.heap o = some emptyRec := by
+      rw [hσ7_chk_eq]; simp [SafeState.setRc, SafeState.updateObj, SafeState.decRoot, hne0, h6o]
+    rw [hσ8_chk_eq]; simp [SafeState.setRc, SafeState.updateObj, SafeState.decRoot, hne1, h7o]
+  have hσ8_frc_hge2 : ∀ (o : Nat), 2 ≤ o → o < N + 2 → σ8_frc.heap o = some emptyRec := by
+    intro o h1 h2
+    have hne0 : o ≠ 0 := by omega
+    have hne1 : o ≠ 1 := by omega
+    have h5o : σ5_frc.heap o = some emptyRec := by
+      change (execWeakDowngrade σ4_frc 0 0 hfW_frc).heap o = _
+      rw [hσ5_frc_eq]; simp [SafeState.updateObj, hne0, hσ4_frc_hge2 o h1 h2]
+    have h6o : σ6_frc.heap o = some emptyRec := by
+      rw [hσ6_frc_eq]; simp [SafeState.setSlot, SafeState.setRc, SafeState.updateObj, hne0, hne1, h5o]
+    have h7o : σ7_frc.heap o = some emptyRec := by
+      rw [hσ7_frc_eq]; simp [SafeState.setRc, SafeState.updateObj, SafeState.decRoot, hne0, h6o]
+    rw [hσ8_frc_eq]; simp [SafeState.setRc, SafeState.updateObj, SafeState.decRoot, hne1, h7o]
+  have hσ8_chk_h0 : σ8_chk.heap 0 =
+      some { emptyRec with rc := 1, slots := fun s => if s = 1 then some (Val.ptr 1) else if s = 0 then some (Val.ptr 1) else emptyRec.slots s, hasWeak := true, inWitness := true } := by
+    rw [hσ8_chk_eq, hσ7_chk_eq]; simp [SafeState.setRc, SafeState.updateObj, SafeState.decRoot, hσ6_chk_h0]
+  have hσ8_chk_h1 : σ8_chk.heap 1 =
+      some { emptyRec with rc := 2, slots := fun s => if s = 0 then some (Val.ptr 0) else emptyRec.slots s, inWitness := true } := by
+    rw [hσ8_chk_eq]; simp [SafeState.setRc, SafeState.updateObj, SafeState.decRoot, hσ7_chk_h1]
+  have hσ8_frc_h0 : σ8_frc.heap 0 =
+      some { emptyRec with rc := 1, slots := fun s => if s = 1 then some (Val.ptr 1) else if s = 0 then some (Val.ptr 1) else emptyRec.slots s, hasWeak := true, inWitness := true } := by
+    rw [hσ8_frc_eq, hσ7_frc_eq]; simp [SafeState.setRc, SafeState.updateObj, SafeState.decRoot, hσ6_frc_h0]
+  have hσ8_frc_h1 : σ8_frc.heap 1 =
+      some { emptyRec with rc := 2, slots := fun s => if s = 0 then some (Val.ptr 0) else emptyRec.slots s, inWitness := true } := by
+    rw [hσ8_frc_eq]; simp [SafeState.setRc, SafeState.updateObj, SafeState.decRoot, hσ7_frc_h1]
+  have hσ8_edges_dst2 : ∀ (σ : SafeState),
+      σ.liveIds = σ_pre.liveIds →
+      (∀ (o : Nat), 2 ≤ o → o < N + 2 → σ.heap o = some emptyRec) →
+      ∀ e ∈ (σ.G_heap twoSlotTG).edges, (e.dst : Nat) < 2 → (e.src : Nat) < 2 := by
+    intro σ hlive hge2 e he _
+    by_cases hlt2 : (e.src : Nat) < 2
+    · exact hlt2
+    · obtain ⟨r, hr, _, hval, _⟩ := SafeState.mem_heapEdges_iff.mp he
+      have hlt : (e.src : Nat) < N + 2 := (hpre_live_iff e.src).mp (hlive ▸ (σ.heap_dom e.src).mp (by simp [hr]))
+      rw [hge2 e.src (Nat.le_of_not_lt hlt2) hlt] at hr; cases hr; simp [emptyRec] at hval
+  have hpad_chk := padBarrierStores_spec k 3 σ8_chk (by omega) hwf8_chk
+    (fun o ho _ => by
+      have hlt := (hpre_live_iff o).mp (hσ8_chk_live ▸ ho)
+      by_cases h0 : o = 0
+      · subst h0; exact ⟨_, hσ8_chk_h0, rfl, rfl⟩
+      · by_cases h1 : o = 1
+        · subst h1; exact ⟨_, hσ8_chk_h1, rfl, rfl⟩
+        · exact ⟨emptyRec, hσ8_chk_hge2 o (by omega) hlt, rfl, rfl⟩)
+    (hσ8_chk_live.symm ▸ (hpre_live_iff 2).mpr (by omega))
+    (fun o h1 h2 => ⟨by rw [hσ8_chk_rt o]; simp [show ¬ (o < 2) by omega, (hpre_heap_lt o (by omega)).2],
+      hσ8_chk_hge2 o (by omega) (by omega)⟩)
+    (fun o h1 _ => ⟨by rw [hσ8_chk_sNew]; simp, fun hm => by rcases (hσ8_chk_sOld_iff o).mp hm with rfl | rfl <;> omega⟩)
+    (fun o ho => by rw [hσ8_chk_rt o]; simp [ho])
+    (fun o ho hmem => by
+      rw [hσ8_chk_rt o]; simp [show ¬ (o < 2) by omega]
+      exact (hpre_heap_lt o ((hpre_live_iff o).mp (hσ8_chk_live ▸ hmem))).2)
+    (hσ8_edges_dst2 σ8_chk hσ8_chk_live hσ8_chk_hge2)
+  have hpad_frc := padBarrierStores_spec k 3 σ8_frc (by omega) hwf8_frc
+    (fun o ho _ => by
+      have hlt := (hpre_live_iff o).mp (hσ8_frc_live ▸ ho)
+      by_cases h0 : o = 0
+      · subst h0; exact ⟨_, hσ8_frc_h0, rfl, rfl⟩
+      · by_cases h1 : o = 1
+        · subst h1; exact ⟨_, hσ8_frc_h1, rfl, rfl⟩
+        · exact ⟨emptyRec, hσ8_frc_hge2 o (by omega) hlt, rfl, rfl⟩)
+    (hσ8_frc_live.symm ▸ (hpre_live_iff 2).mpr (by omega))
+    (fun o h1 h2 => ⟨by rw [hσ8_frc_rt o]; simp [show ¬ (o < 2) by omega, (hpre_heap_lt o (by omega)).2],
+      hσ8_frc_hge2 o (by omega) (by omega)⟩)
+    (fun o h1 _ => ⟨by rw [hσ8_frc_sNew]; simp, fun hm => by rcases (hσ8_frc_sOld_iff o).mp hm with rfl | rfl <;> omega⟩)
+    (fun o ho => by rw [hσ8_frc_rt o]; simp [ho])
+    (fun o ho hmem => by
+      rw [hσ8_frc_rt o]; simp [show ¬ (o < 2) by omega]
+      exact (hpre_heap_lt o ((hpre_live_iff o).mp (hσ8_frc_live ▸ hmem))).2)
+    (hσ8_edges_dst2 σ8_frc hσ8_frc_live hσ8_frc_hge2)
+  obtain ⟨hwf_pc, hlive_pc, hrt_pc, _, hwC_pc, _, hsNlen_pc, _, _, _, _⟩ := hpad_chk
+  obtain ⟨hwf_pf, hlive_pf, hrt_pf, _, hwC_pf, _, hsNlen_pf, _, _, _, _⟩ := hpad_frc
+  have hpad_heq : ∀ (m s : Nat) {sa sb : SafeState}, HeapWitnessEquiv twoSlotTG sa sb →
+      HeapWitnessEquiv twoSlotTG (padBarrierStores twoSlotTG 2 s m sa) (padBarrierStores twoSlotTG 2 s m sb) := by
+    intro m; induction m with
+    | zero => intro _ _ _ h; exact h
+    | succ m ih => intro s sa sb h; exact ih (s + 1) (execStoreCopy_heapWitnessEquiv h s 0 (Val.ptr 2) .barrier .barrier)
+  have heq_pad : HeapWitnessEquiv twoSlotTG σ_pad_chk σ_pad_frc := hpad_heq k 3 heq8
+  have hsN_chk_Nm1 : σ_pad_chk.sNew.length = N - 1 := by rw [hsNlen_pc, hσ8_chk_sNew]; simp [k]
+  have hsN_frc_Nm1 : σ_pad_frc.sNew.length = N - 1 := by rw [hsNlen_pf, hσ8_frc_sNew]; simp [k]
+  have hntrig_chk : ¬ (σ_pad_chk.sNew.length ≥ N) := by omega
+  have hntrig_frc : ¬ (σ_pad_frc.sNew.length ≥ N) := by omega
+  have hauto_chk_eq : σ_auto_chk = σ_pad_chk := by simp [σ_auto_chk, hntrig_chk]
+  have hauto_frc_eq : σ_auto_frc = σ_pad_frc := by simp [σ_auto_frc, hntrig_frc]
+  have hcb_chk_some : σ_auto_chk.weakCB 0 = some ⟨some 0, 1⟩ := by rw [hauto_chk_eq, hwC_pc, hσ8_chk_wCB0]
+  have hcb_frc_some : σ_auto_frc.weakCB 0 = some ⟨some 0, 1⟩ := by rw [hauto_frc_eq, hwC_pf, hσ8_frc_wCB0]
+  have hupg_chk : stepWeakUpgradeVal σ_auto_chk 0 = .ptr 0 := by simp [stepWeakUpgradeVal, hcb_chk_some]
+  have hupg_frc : stepWeakUpgradeVal σ_auto_frc 0 = .ptr 0 := by simp [stepWeakUpgradeVal, hcb_frc_some]
+  refine ⟨hwf_pc, hwf_pf, heq_pad,
+    by rw [hlive_pc, hσ8_chk_live, hpre_len],
+    by rw [hlive_pf, hσ8_frc_live, hpre_len],
+    (hσ4_chk_sOld_iff 0).mpr (Or.inl rfl), (hσ4_chk_sOld_iff 1).mpr (Or.inr rfl), hσ4_chk_sNew,
+    (hσ4_frc_sOld_iff 0).mpr (Or.inl rfl), (hσ4_frc_sOld_iff 1).mpr (Or.inr rfl), hσ4_frc_sNew,
+    (fun o ho => ⟨by rw [hrt_pc, hσ8_chk_rt o]; simp [ho], by rw [hrt_pf, hσ8_frc_rt o]; simp [ho]⟩),
+    (fun o h1 h2 => ⟨by rw [hrt_pc, hσ8_chk_rt o]; simp [show ¬ (o < 2) by omega, (hpre_heap_lt o h2).2],
+      by rw [hrt_pf, hσ8_frc_rt o]; simp [show ¬ (o < 2) by omega, (hpre_heap_lt o h2).2]⟩),
+    hsN_chk_Nm1, hsN_frc_Nm1, hntrig_chk, hntrig_frc,
+    by change 0 ∈ σ_auto_chk.liveIds; rw [hauto_chk_eq, hlive_pc, hσ8_chk_live]; exact (hpre_live_iff 0).mpr (by omega),
+    by change 1 ∈ σ_auto_chk.liveIds; rw [hauto_chk_eq, hlive_pc, hσ8_chk_live]; exact (hpre_live_iff 1).mpr (by omega),
+    hcb_chk_some, hupg_chk, by rw [hupg_chk]; rfl,
+    by change 0 ∈ σ_auto_frc.liveIds; rw [hauto_frc_eq, hlive_pf, hσ8_frc_live]; exact (hpre_live_iff 0).mpr (by omega),
+    by change 1 ∈ σ_auto_frc.liveIds; rw [hauto_frc_eq, hlive_pf, hσ8_frc_live]; exact (hpre_live_iff 1).mpr (by omega),
+    hcb_frc_some, hupg_frc, by rw [hupg_frc]; rfl⟩
+
+/-- **Exact Runtime Threshold Tightness Specialization (`N = 4096`, `L = 4098`, `allSurvivorOp` at Step ②)**:
+    Instantiates `theorem_2A_twoObj_auto_minor_padding_allSurvivorOp_both_true` at `N = 4096`, proving
+    that on the exact 4,098-object setup (`a = 0, b = 1, t = 2, pad_0 = 3 .. pad_4094 = 4097`,
+    threshold `ssccMinorThreshold 4098 = 4096`), replacing `baseSurvivorOp` by `allSurvivorOp` at Step ②
+    causes BOTH checked and forced to reach `|S_new| = 4095 < 4096` after the `4,095` unelided stores,
+    so automatic `MinorGC_U` triggers on NEITHER side and `(stepWeakUpgradeVal _ 0 != .null) = true`
+    on BOTH sides! -/
+theorem theorem_2A_twoObj_auto_minor_padding_4096_allSurvivorOp_both_true (U : SurvivorOperator twoSlotTG) :
+    ssccMinorThreshold 4098 = 4096 ∧
+    ¬ (4095 ≥ ssccMinorThreshold 4098) ∧
+    (∃ (σ_pad_chk σ_pad_frc σ_auto_chk σ_auto_frc : SafeState),
+      WF twoSlotTG σ_pad_chk ∧ WF twoSlotTG σ_pad_frc ∧
+      HeapWitnessEquiv twoSlotTG σ_pad_chk σ_pad_frc ∧
+      σ_pad_chk.liveIds.length = 4098 ∧
+      σ_pad_frc.liveIds.length = 4098 ∧
+      (∀ (o : Nat), o < 2 → σ_pad_chk.roots o = 0 ∧ σ_pad_frc.roots o = 0) ∧
+      (∀ (o : Nat), 2 ≤ o → o < 4098 → σ_pad_chk.roots o = 1 ∧ σ_pad_frc.roots o = 1) ∧
+      σ_pad_chk.sNew.length = 4095 ∧
+      σ_pad_frc.sNew.length = 4095 ∧
+      σ_auto_chk = (if σ_pad_chk.sNew.length ≥ ssccMinorThreshold σ_pad_chk.liveIds.length
+        then (minorGC twoSlotTG U σ_pad_chk).1 else σ_pad_chk) ∧
+      σ_auto_frc = (if σ_pad_frc.sNew.length ≥ ssccMinorThreshold σ_pad_frc.liveIds.length
+        then (minorGC twoSlotTG U σ_pad_frc).1 else σ_pad_frc) ∧
+      (stepWeakUpgradeVal σ_auto_chk 0 != .null) = true ∧
+      (stepWeakUpgradeVal σ_auto_frc 0 != .null) = true) := by
+  have hthr : ssccMinorThreshold 4098 = 4096 := by decide
+  refine ⟨hthr, by omega, ?_⟩
+  obtain ⟨hfW_chk, hfW_frc, hmain⟩ := theorem_2A_twoObj_auto_minor_padding_allSurvivorOp_both_true 4096 (by omega) U
+  obtain ⟨hwf_pc, hwf_pf, heq_pad, hL_c, hL_f, _, _, _, _, _, _, hrt01, hrtge2,
+    hN_c, hN_f, _, _, _, _, _, _, htrue_c, _, _, _, _, htrue_f⟩ := hmain
+  refine ⟨_, _, _, _, hwf_pc, hwf_pf, heq_pad, hL_c, hL_f, hrt01, hrtge2, hN_c, hN_f, ?_, ?_, htrue_c, htrue_f⟩
+  · simp [hL_c, hthr]
+  · simp [hL_f, hthr]
+
+/-! ### 10.6 Pointwise Schedule Divergence vs. Varied-Schedule Observation-Set Equality -/
+
+/-- Set of observable return values reachable from initial state `st0` over ALL legal `CoreTrace`
+    executions (quantifying over arbitrary safe-point `MinorGC`/`MajorGC` schedules and arbitrary
+    admissible `SurvivorOperator`s). -/
+def variedScheduleReturnObs (TG : TypeGraph) (oracle : CallOracle) (elideMode : Bool)
+    (fn : CoreFunction) (st0 : ExecState) (rv : CoreVal) : Prop :=
+  ∃ tr st_f,
+    CoreTrace TG oracle elideMode fn tr ∧
+    tr.head? = some st0 ∧
+    tr.getLast? = some st_f ∧
+    st_f.returned = some rv
+
+private theorem cascadeReleaseFuel_weakIds_and_cb0 {TG : TypeGraph} :
+    ∀ fuel (σ : SafeState) (Q popped : List ObjId) (pops frees : Nat),
+      (cascadeReleaseFuel TG fuel σ Q popped pops frees).1.weakIds = σ.weakIds ∧
+      ((σ.weakCB 0 = some ⟨some 0, 1⟩ ∨ σ.weakCB 0 = some ⟨none, 1⟩) →
+        (cascadeReleaseFuel TG fuel σ Q popped pops frees).1.weakCB 0 = some ⟨some 0, 1⟩ ∨
+        (cascadeReleaseFuel TG fuel σ Q popped pops frees).1.weakCB 0 = some ⟨none, 1⟩) := by
+  intro fuel
+  induction fuel with
+  | zero => intro σ _ _ _ _; exact ⟨rfl, id⟩
+  | succ fuel ih =>
+    intro σ Q popped pops frees
+    cases Q with
+    | nil => exact ⟨rfl, id⟩
+    | cons z rest =>
+      unfold cascadeReleaseFuel cascadeStep
+      dsimp only
+      split
+      · exact ih σ rest _ _ _
+      · next rz _ =>
+        by_cases hgt : rz.rc > 1
+        · simp only [hgt, ite_true]
+          exact ih (σ.setRc z (rz.rc - 1)) rest _ _ _
+        · simp only [hgt, ite_false]
+          have hdel := ih (σ.deleteObj z) (SafeState.arcChildren TG σ z ++ rest) (z :: popped) (pops + 1) (frees + 1)
+          refine ⟨hdel.1, fun hcb => hdel.2 ?_⟩
+          simp only [SafeState.deleteObj]
+          rcases hcb with h1 | h2
+          · rw [h1]; by_cases h0z : (0 : ObjId) = z <;> simp [h0z]
+          · rw [h2]; exact Or.inr rfl
+
+private theorem collectRound_weakIds_and_cb0 {TG : TypeGraph} (U : SurvivorOperator TG)
+    (σ : SafeState) (fullDrain : Bool) (P_extra : ObjId → Prop) :
+    (collectRound TG U σ fullDrain P_extra).1.weakIds = σ.weakIds ∧
+    ((σ.weakCB 0 = some ⟨some 0, 1⟩ ∨ σ.weakCB 0 = some ⟨none, 1⟩) →
+      (collectRound TG U σ fullDrain P_extra).1.weakCB 0 = some ⟨some 0, 1⟩ ∨
+      (collectRound TG U σ fullDrain P_extra).1.weakCB 0 = some ⟨none, 1⟩) := by
+  unfold collectRound
+  dsimp only
+  split
+  · exact ⟨rfl, id⟩
+  · split
+    · exact ⟨rfl, id⟩
+    · let M := markGrayM TG σ (roundSeeds TG σ fullDrain P_extra)
+      letI : DecidablePred M := decPred M
+      let Gamma := whiteGamma TG σ M
+      letI : DecidablePred Gamma := decPred Gamma
+      let S_old2 := fun v => (roundSOld1 σ fullDrain v ∧ ¬ rescueD TG σ M v) ∨
+        U.select σ (roundW0 σ fullDrain) (rescueD TG σ M) (roundSOld1 σ fullDrain) v
+      let S_old3 := fun v => S_old2 v ∧ ¬ Gamma v
+      letI : DecidablePred S_old3 := decPred S_old3
+      have hcas := cascadeReleaseFuel_weakIds_and_cb0 (TG := TG)
+        ((phase3QExt TG σ Gamma).length + ((phase3WhiteState σ fullDrain S_old3 Gamma).G_heap TG).edges.length)
+        (phase3WhiteState σ fullDrain S_old3 Gamma) (phase3QExt TG σ Gamma) [] 0 0
+      refine ⟨hcas.1, fun hcb => hcas.2 ?_⟩
+      simp only [phase3WhiteState]
+      rcases hcb with h1 | h2
+      · rw [h1]
+        simp only [Option.map_some]
+        by_cases hG : Gamma 0 <;> simp [hG]
+      · rw [h2]; exact Or.inr rfl
+
+private theorem majorGCFuel_weakIds_and_cb0 {TG : TypeGraph} (U : SurvivorOperator TG) :
+    ∀ fuel (σ : SafeState),
+      (majorGCFuel TG U fuel σ).1.weakIds = σ.weakIds ∧
+      ((σ.weakCB 0 = some ⟨some 0, 1⟩ ∨ σ.weakCB 0 = some ⟨none, 1⟩) →
+        (majorGCFuel TG U fuel σ).1.weakCB 0 = some ⟨some 0, 1⟩ ∨
+        (majorGCFuel TG U fuel σ).1.weakCB 0 = some ⟨none, 1⟩) := by
+  intro fuel
+  induction fuel with
+  | zero => intro σ; exact ⟨rfl, id⟩
+  | succ fuel ih =>
+    intro σ
+    unfold majorGCFuel
+    split
+    · exact ⟨rfl, id⟩
+    · have hstep := collectRound_weakIds_and_cb0 U σ true (fun _ => False)
+      dsimp only
+      split
+      · exact hstep
+      · have hrec := ih (collectRound TG U σ true (fun _ => False)).1
+        exact ⟨hrec.1.trans hstep.1, fun hcb => hrec.2 (hstep.2 hcb)⟩
+
+private theorem execStoreCopy_weakIds_and_cb0 (TG : TypeGraph) (σ : SafeState)
+    (u : ObjId) (s : SlotId) (y : Val) (π : StoreBarrierPolicy) :
+    (execStoreCopy TG σ u s y π).weakIds = σ.weakIds ∧
+    ((σ.weakCB 0 = some ⟨some 0, 1⟩ ∨ σ.weakCB 0 = some ⟨none, 1⟩) →
+      (execStoreCopy TG σ u s y π).weakCB 0 = some ⟨some 0, 1⟩ ∨
+      (execStoreCopy TG σ u s y π).weakCB 0 = some ⟨none, 1⟩) := by
+  have hmw : ∀ (σ4 : SafeState),
+      (micro5_witnessBarrier TG σ4 u y π).weakIds = σ4.weakIds ∧
+      (micro5_witnessBarrier TG σ4 u y π).weakCB = σ4.weakCB := by
+    intro σ4; unfold micro5_witnessBarrier
+    cases π <;> cases y <;> try exact ⟨rfl, rfl⟩
+    dsimp only; split
+    · exact ⟨obs_rw_weakIds _ _, obs_rw_weakCB _ _⟩
+    · exact ⟨rfl, rfl⟩
+  have h1w : (micro3_overwrite (micro1_copy σ y) u s y).weakIds = σ.weakIds ∧
+      (micro3_overwrite (micro1_copy σ y) u s y).weakCB = σ.weakCB := by
+    unfold micro3_overwrite micro1_copy
+    cases y with
+    | null | scalar => exact ⟨rfl, rfl⟩
+    | ptr v =>
+      dsimp only
+      split
+      · next rv _ => by_cases h : rv.immortal <;> simp [h, SafeState.setSlot, SafeState.setRc, SafeState.updateObj]
+      · exact ⟨rfl, rfl⟩
+  unfold execStoreCopy
+  dsimp only
+  have hmw_cur := hmw (micro4_releaseOld TG (micro3_overwrite (micro1_copy σ y) u s y) (micro2_loadOld (micro1_copy σ y) u s))
+  rw [hmw_cur.1, hmw_cur.2]
+  unfold micro4_releaseOld
+  cases micro2_loadOld (micro1_copy σ y) u s with
+  | none => exact ⟨h1w.1, fun h => h1w.2 ▸ h⟩
+  | some v =>
+    cases v with
+    | null | scalar => exact ⟨h1w.1, fun h => h1w.2 ▸ h⟩
+    | ptr z =>
+      dsimp only
+      split
+      · have hcas := cascadeReleaseFuel_weakIds_and_cb0 (TG := TG)
+          (1 + ((micro3_overwrite (micro1_copy σ y) u s y).G_heap TG).edges.length)
+          (micro3_overwrite (micro1_copy σ y) u s y) [z] [] 0 0
+        exact ⟨hcas.1.trans h1w.1, fun h => hcas.2 (h1w.2 ▸ h)⟩
+      · exact ⟨h1w.1, fun h => h1w.2 ▸ h⟩
+
+private theorem execDropRoot_weakIds_and_cb0 (TG : TypeGraph) (σ : SafeState) (o : ObjId) :
+    (execDropRoot TG σ o).weakIds = σ.weakIds ∧
+    ((σ.weakCB 0 = some ⟨some 0, 1⟩ ∨ σ.weakCB 0 = some ⟨none, 1⟩) →
+      (execDropRoot TG σ o).weakCB 0 = some ⟨some 0, 1⟩ ∨
+      (execDropRoot TG σ o).weakCB 0 = some ⟨none, 1⟩) := by
+  unfold execDropRoot
+  dsimp only
+  split
+  · have hcas := cascadeReleaseFuel_weakIds_and_cb0 (TG := TG)
+      (1 + ((σ.decRoot o).G_heap TG).edges.length) (σ.decRoot o) [o] [] 0 0
+    exact hcas
+  · exact ⟨rfl, id⟩
+
+private def TwoObjTraceInv (st : ExecState) : Prop :=
+  st.blk = 0 ∧
+  st.idx ≤ 9 ∧
+  (st.idx = 0 → st.nextObj = 0) ∧
+  (st.idx = 1 → st.nextObj = 1) ∧
+  (st.idx ≥ 1 → st.regs 0 = some (.ptr 0)) ∧
+  (st.idx ≥ 2 → st.regs 1 = some (.ptr 1)) ∧
+  (st.idx < 5 → st.heap.weakIds = [] ∧ st.nextWeak = 0) ∧
+  (st.idx ≥ 5 → st.regs 2 = some (.weak 0) ∧
+    (st.heap.weakCB 0 = some ⟨some 0, 1⟩ ∨ st.heap.weakCB 0 = some ⟨none, 1⟩)) ∧
+  (st.idx ≥ 9 → st.regs 3 = some .null ∨ st.regs 3 = some (.ptr 0)) ∧
+  (∀ rv, st.returned = some rv → rv = .null ∨ rv = .ptr 0)
+
+private theorem twoObjTraceInv_init : TwoObjTraceInv twoObjInitExec := by
+  refine ⟨rfl, by decide, fun _ => rfl, fun h => (by cases h), fun h => (by dsimp [twoObjInitExec] at h; omega),
+    fun h => (by dsimp [twoObjInitExec] at h; omega), fun _ => ⟨rfl, rfl⟩,
+    fun h => (by dsimp [twoObjInitExec] at h; omega), fun h => (by dsimp [twoObjInitExec] at h; omega),
+    fun _ h => (by cases h)⟩
+
+private theorem twoObjTraceInv_step {oracle : CallOracle} {em : Bool} {st st' : ExecState}
+    (hinv : TwoObjTraceInv st)
+    (hstep : CoreStep twoSlotTG oracle em twoObjWeakMinorFn st st') :
+    TwoObjTraceInv st' := by
+  obtain ⟨hblk0, hidx9, hn0, hn1, hr0, hr1, hw_lt5, hw_ge5, hr3, hret_inv⟩ := hinv
+  have hstep_inst_case : ∀ {blk : Block} {inst : Inst},
+      twoObjWeakMinorFn.blocks[st.blk]? = some blk → blk.insts[st.idx]? = some inst →
+      (st.idx = 0 ∧ inst.op = .alloc 1 ∧ inst.dst = some 0) ∨
+      (st.idx = 1 ∧ inst.op = .alloc 1 ∧ inst.dst = some 1) ∨
+      (st.idx = 2 ∧ inst.op = .fieldStore (.reg 0) 0 (.reg 1) .copy
+        (.elide ⟨.reg 0, .reg 1, 2, .freshDisjoint ⟨0, 0⟩ .valueFreshAfterReceiver⟩)) ∨
+      (st.idx = 3 ∧ inst.op = .fieldStore (.reg 1) 0 (.reg 0) .copy .barrier) ∨
+      (st.idx = 4 ∧ inst.op = .weakDowngrade (.reg 0) ∧ inst.dst = some 2) ∨
+      (st.idx = 5 ∧ inst.op = .fieldStore (.reg 0) 1 (.reg 1) .copy .barrier) ∨
+      (st.idx = 6 ∧ inst.op = .release (.reg 0)) ∨
+      (st.idx = 7 ∧ inst.op = .release (.reg 1)) ∨
+      (st.idx = 8 ∧ inst.op = .weakUpgrade (.reg 2) ∧ inst.dst = some 3) := by
+    intro blk inst hblk hinst
+    rw [hblk0] at hblk; simp [twoObjWeakMinorFn] at hblk; subst hblk
+    rcases (show st.idx = 0 ∨ st.idx = 1 ∨ st.idx = 2 ∨ st.idx = 3 ∨ st.idx = 4 ∨
+      st.idx = 5 ∨ st.idx = 6 ∨ st.idx = 7 ∨ st.idx = 8 ∨ st.idx = 9 by omega) with
+      h | h | h | h | h | h | h | h | h | h <;> rw [h] at hinst <;> simp at hinst
+    · subst hinst; exact Or.inl ⟨h, rfl, rfl⟩
+    · subst hinst; exact Or.inr (Or.inl ⟨h, rfl, rfl⟩)
+    · subst hinst; exact Or.inr (Or.inr (Or.inl ⟨h, rfl⟩))
+    · subst hinst; exact Or.inr (Or.inr (Or.inr (Or.inl ⟨h, rfl⟩)))
+    · subst hinst; exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨h, rfl, rfl⟩))))
+    · subst hinst; exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨h, rfl⟩)))))
+    · subst hinst; exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨h, rfl⟩))))))
+    · subst hinst; exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨h, rfl⟩)))))))
+    · subst hinst; exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr ⟨h, rfl, rfl⟩)))))))
+  have hno_op : ∀ {blk : Block} {inst : Inst} {op : CoreOp},
+      twoObjWeakMinorFn.blocks[st.blk]? = some blk → blk.insts[st.idx]? = some inst →
+      inst.op = op →
+      (∀ t, op ≠ .alloc t) →
+      (∀ r s v m a, op ≠ .fieldStore r s v m a) →
+      (∀ s, op ≠ .weakDowngrade s) →
+      (∀ s, op ≠ .release s) →
+      (∀ w, op ≠ .weakUpgrade w) →
+      False := by
+    intro blk inst op hblk hinst hop ha hf hwd hrel hwu
+    rcases hstep_inst_case hblk hinst with
+      ⟨_, ho, _⟩ | ⟨_, ho, _⟩ | ⟨_, ho⟩ | ⟨_, ho⟩ | ⟨_, ho, _⟩ | ⟨_, ho⟩ | ⟨_, ho⟩ | ⟨_, ho⟩ | ⟨_, ho, _⟩ <;>
+      rw [hop] at ho
+    · exact ha _ ho
+    · exact ha _ ho
+    · exact hf _ _ _ _ _ ho
+    · exact hf _ _ _ _ _ ho
+    · exact hwd _ ho
+    · exact hf _ _ _ _ _ ho
+    · exact hrel _ ho
+    · exact hrel _ ho
+    · exact hwu _ ho
+  cases hstep with
+  | alloc hret hblk hinst hop hdst _ =>
+    rcases hstep_inst_case hblk hinst with
+      ⟨hi, ho, hd⟩ | ⟨hi, ho, hd⟩ | ⟨_, ho⟩ | ⟨_, ho⟩ | ⟨_, ho, _⟩ | ⟨_, ho⟩ | ⟨_, ho⟩ | ⟨_, ho⟩ | ⟨_, ho, _⟩ <;>
+      try (rw [hop] at ho; contradiction)
+    · rw [hd] at hdst; cases hdst
+      refine ⟨hblk0, by dsimp only; omega, fun h => by dsimp only at h; omega, fun _ => by dsimp only; rw [hn0 hi],
+        fun _ => by dsimp only; simp [setReg, hn0 hi], fun h => by dsimp only at h; omega,
+        fun _ => hw_lt5 (by omega), fun h => by dsimp only at h; omega, fun h => by dsimp only at h; omega,
+        fun _ h => by dsimp only at h; rw [hret] at h; cases h⟩
+    · rw [hd] at hdst; cases hdst
+      refine ⟨hblk0, by dsimp only; omega, fun h => by dsimp only at h; omega, fun h => by dsimp only at h; omega,
+        fun _ => by dsimp only; simp [setReg, hr0 (by omega)], fun _ => by dsimp only; simp [setReg, hn1 hi],
+        fun _ => hw_lt5 (by omega), fun h => by dsimp only at h; omega, fun h => by dsimp only at h; omega,
+        fun _ h => by dsimp only at h; rw [hret] at h; cases h⟩
+  | @fieldStorePtr _ _ recv val slot mode ann u yv hret hblk hinst hop hrecv hval =>
+    rcases hstep_inst_case hblk hinst with
+      ⟨_, ho, _⟩ | ⟨_, ho, _⟩ | ⟨hi, ho⟩ | ⟨hi, ho⟩ | ⟨_, ho, _⟩ | ⟨hi, ho⟩ | ⟨_, ho⟩ | ⟨_, ho⟩ | ⟨_, ho, _⟩ <;>
+      try (rw [hop] at ho; contradiction)
+    · rw [hop] at ho; cases ho
+      have hsc := execStoreCopy_weakIds_and_cb0 twoSlotTG st.heap u 0 yv.toHeapVal
+        (effectiveStorePolicy em (.elide ⟨.reg 0, .reg 1, 2, .freshDisjoint ⟨0, 0⟩ .valueFreshAfterReceiver⟩))
+      refine ⟨hblk0, by dsimp only; omega, fun h => by dsimp only at h; omega, fun h => by dsimp only at h; omega,
+        fun _ => hr0 (by omega), fun _ => hr1 (by omega),
+        fun _ => ⟨by change (execStoreCopy _ _ _ _ _ _).weakIds = []; rw [hsc.1, (hw_lt5 (by omega)).1], (hw_lt5 (by omega)).2⟩,
+        fun h => by dsimp only at h; omega, fun h => by dsimp only at h; omega,
+        fun _ h => by dsimp only at h; rw [hret] at h; cases h⟩
+    · rw [hop] at ho; cases ho
+      have hsc := execStoreCopy_weakIds_and_cb0 twoSlotTG st.heap u 0 yv.toHeapVal (effectiveStorePolicy em .barrier)
+      refine ⟨hblk0, by dsimp only; omega, fun h => by dsimp only at h; omega, fun h => by dsimp only at h; omega,
+        fun _ => hr0 (by omega), fun _ => hr1 (by omega),
+        fun _ => ⟨by change (execStoreCopy _ _ _ _ _ _).weakIds = []; rw [hsc.1, (hw_lt5 (by omega)).1], (hw_lt5 (by omega)).2⟩,
+        fun h => by dsimp only at h; omega, fun h => by dsimp only at h; omega,
+        fun _ h => by dsimp only at h; rw [hret] at h; cases h⟩
+    · rw [hop] at ho; cases ho
+      have hsc := execStoreCopy_weakIds_and_cb0 twoSlotTG st.heap u 1 yv.toHeapVal (effectiveStorePolicy em .barrier)
+      have ⟨hr2, hcb0⟩ := hw_ge5 (by omega)
+      refine ⟨hblk0, by dsimp only; omega, fun h => by dsimp only at h; omega, fun h => by dsimp only at h; omega,
+        fun _ => hr0 (by omega), fun _ => hr1 (by omega),
+        fun h => by dsimp only at h; omega,
+        fun _ => ⟨hr2, by
+          change (execStoreCopy _ _ _ _ _ _).weakCB 0 = _ ∨ (execStoreCopy _ _ _ _ _ _).weakCB 0 = _
+          exact hsc.2 hcb0⟩,
+        fun h => by dsimp only at h; omega, fun _ h => by dsimp only at h; rw [hret] at h; cases h⟩
+  | fieldStoreNull hret hblk hinst hop hrecv _ =>
+    rcases hstep_inst_case hblk hinst with
+      ⟨_, ho, _⟩ | ⟨_, ho, _⟩ | ⟨hi, ho⟩ | ⟨hi, ho⟩ | ⟨_, ho, _⟩ | ⟨hi, ho⟩ | ⟨_, ho⟩ | ⟨_, ho⟩ | ⟨_, ho, _⟩ <;>
+      try (rw [hop] at ho; contradiction)
+    · rw [hop] at ho; cases ho; simp [evalOperand, hr0 (by omega)] at hrecv
+    · rw [hop] at ho; cases ho; simp [evalOperand, hr1 (by omega)] at hrecv
+    · rw [hop] at ho; cases ho; simp [evalOperand, hr0 (by omega)] at hrecv
+  | @weakDowngradePtr _ _ _ _ o wt hret hblk hinst hop hdst _ heval _ hfreshW =>
+    rcases hstep_inst_case hblk hinst with
+      ⟨_, ho, _⟩ | ⟨_, ho, _⟩ | ⟨_, ho⟩ | ⟨_, ho⟩ | ⟨hi, ho, hd⟩ | ⟨_, ho⟩ | ⟨_, ho⟩ | ⟨_, ho⟩ | ⟨_, ho, _⟩ <;>
+      try (rw [hop] at ho; contradiction)
+    rw [hop] at ho; cases ho; rw [hd] at hdst; cases hdst
+    have ho0 : some (CoreVal.ptr o) = some (CoreVal.ptr 0) := by simpa [evalOperand, hr0 (by omega)] using heval.symm
+    cases ho0
+    have ⟨hwi, hnw⟩ := hw_lt5 (by omega)
+    have hwd_id : (execWeakDowngradeCore st.heap 0 st.nextWeak hfreshW wt st.weakTys st.nextWeak).2.1 = 0 := by
+      unfold execWeakDowngradeCore; simp [hwi, hnw]
+    have hwd_cb : (execWeakDowngradeCore st.heap 0 st.nextWeak hfreshW wt st.weakTys st.nextWeak).1.weakCB 0 = some ⟨some 0, 1⟩ := by
+      unfold execWeakDowngradeCore execWeakDowngrade; simp [hwi, hnw]
+    refine ⟨hblk0, by dsimp only; omega, fun h => by dsimp only at h; omega, fun h => by dsimp only at h; omega,
+      fun _ => by dsimp only; simp [setReg, hr0 (by omega)], fun _ => by dsimp only; simp [setReg, hr1 (by omega)],
+      fun h => by dsimp only at h; omega,
+      fun _ => ⟨by dsimp only; simp [setReg, hwd_id], Or.inl hwd_cb⟩,
+      fun h => by dsimp only at h; omega, fun _ h => by dsimp only at h; rw [hret] at h; cases h⟩
+  | release hret hblk hinst hop heval =>
+    rename_i v
+    rcases hstep_inst_case hblk hinst with
+      ⟨_, ho, _⟩ | ⟨_, ho, _⟩ | ⟨_, ho⟩ | ⟨_, ho⟩ | ⟨_, ho, _⟩ | ⟨_, ho⟩ | ⟨hi, ho⟩ | ⟨hi, ho⟩ | ⟨_, ho, _⟩ <;>
+      try (rw [hop] at ho; contradiction)
+    · rw [hop] at ho; cases ho
+      have ⟨hr2, hcb0⟩ := hw_ge5 (by omega)
+      have hv : some v = some (CoreVal.ptr 0) := by simpa [evalOperand, hr0 (by omega)] using heval.symm
+      cases hv
+      have hdr := execDropRoot_weakIds_and_cb0 twoSlotTG st.heap 0
+      refine ⟨hblk0, by dsimp only; omega, fun h => by dsimp only at h; omega, fun h => by dsimp only at h; omega,
+        fun _ => hr0 (by omega), fun _ => hr1 (by omega), fun h => by dsimp only at h; omega,
+        fun _ => ⟨hr2, hdr.2 hcb0⟩, fun h => by dsimp only at h; omega,
+        fun _ h => by dsimp only at h; rw [hret] at h; cases h⟩
+    · rw [hop] at ho; cases ho
+      have ⟨hr2, hcb0⟩ := hw_ge5 (by omega)
+      have hv : some v = some (CoreVal.ptr 1) := by simpa [evalOperand, hr1 (by omega)] using heval.symm
+      cases hv
+      have hdr := execDropRoot_weakIds_and_cb0 twoSlotTG st.heap 1
+      refine ⟨hblk0, by dsimp only; omega, fun h => by dsimp only at h; omega, fun h => by dsimp only at h; omega,
+        fun _ => hr0 (by omega), fun _ => hr1 (by omega), fun h => by dsimp only at h; omega,
+        fun _ => ⟨hr2, hdr.2 hcb0⟩, fun h => by dsimp only at h; omega,
+        fun _ h => by dsimp only at h; rw [hret] at h; cases h⟩
+  | weakUpgrade hret hblk hinst hop hdst heval =>
+    rename_i cb
+    rcases hstep_inst_case hblk hinst with
+      ⟨_, ho, _⟩ | ⟨_, ho, _⟩ | ⟨_, ho⟩ | ⟨_, ho⟩ | ⟨_, ho, _⟩ | ⟨_, ho⟩ | ⟨_, ho⟩ | ⟨_, ho⟩ | ⟨hi, ho, hd⟩ <;>
+      try (rw [hop] at ho; contradiction)
+    rw [hop] at ho; cases ho; rw [hd] at hdst; cases hdst
+    have ⟨hr2, hcb0⟩ := hw_ge5 (by omega)
+    have hcb : some (CoreVal.weak cb) = some (CoreVal.weak 0) := by simpa [evalOperand, hr2] using heval.symm
+    cases hcb
+    have hval0 : stepWeakUpgradeVal st.heap 0 = .null ∨ stepWeakUpgradeVal st.heap 0 = .ptr 0 := by
+      rcases hcb0 with h1 | h2
+      · exact Or.inr (by simp [stepWeakUpgradeVal, h1])
+      · exact Or.inl (by simp [stepWeakUpgradeVal, h2])
+    have hcb_after : (execWeakUpgrade st.heap 0).weakCB 0 = st.heap.weakCB 0 := by
+      unfold execWeakUpgrade
+      rcases hcb0 with h1 | h2
+      · simp only [h1]; unfold execAddRoot; cases st.heap.heap 0 with
+        | none => exact h1
+        | some r => by_cases hi' : r.immortal <;> simp [hi', SafeState.setRc, SafeState.updateObj, SafeState.incRoot, h1]
+      · simp [h2]
+    refine ⟨hblk0, by dsimp only; omega, fun h => by dsimp only at h; omega, fun h => by dsimp only at h; omega,
+      fun _ => by dsimp only; simp [setReg, hr0 (by omega)], fun _ => by dsimp only; simp [setReg, hr1 (by omega)],
+      fun h => by dsimp only at h; omega,
+      fun _ => ⟨by dsimp only; simp [setReg, hr2], hcb_after ▸ hcb0⟩,
+      fun _ => by dsimp only; rcases hval0 with h | h <;> simp [setReg, h],
+      fun _ h => by dsimp only at h; rw [hret] at h; cases h⟩
+  | ret hret hblk hend hterm heval =>
+    rename_i rv0
+    rw [hblk0] at hblk; simp [twoObjWeakMinorFn] at hblk; subst hblk
+    simp at hend hterm; subst hterm
+    have h3 := hr3 (by omega)
+    have hrv : some rv0 = some CoreVal.null ∨ some rv0 = some (CoreVal.ptr 0) := by
+      rcases h3 with h3n | h3p
+      · exact Or.inl (by simpa [evalOperand, h3n] using heval.symm)
+      · exact Or.inr (by simpa [evalOperand, h3p] using heval.symm)
+    refine ⟨hblk0, hidx9, hn0, hn1, hr0, hr1, hw_lt5, hw_ge5, hr3, fun rv hrveq => ?_⟩
+    cases hrveq
+    rcases hrv with h | h
+    · cases h; exact Or.inl rfl
+    · cases h; exact Or.inr rfl
+  | minorGC U hret =>
+    have hmc := collectRound_weakIds_and_cb0 U st.heap false (fun _ => False)
+    exact ⟨hblk0, hidx9, hn0, hn1, hr0, hr1,
+      fun h => ⟨hmc.1.trans (hw_lt5 h).1, (hw_lt5 h).2⟩,
+      fun h => ⟨(hw_ge5 h).1, hmc.2 (hw_ge5 h).2⟩, hr3, hret_inv⟩
+  | majorGC U hret =>
+    have hmc := majorGCFuel_weakIds_and_cb0 U (st.heap.liveIds.length + 1) st.heap
+    exact ⟨hblk0, hidx9, hn0, hn1, hr0, hr1,
+      fun h => ⟨hmc.1.trans (hw_lt5 h).1, (hw_lt5 h).2⟩,
+      fun h => ⟨(hw_ge5 h).1, hmc.2 (hw_ge5 h).2⟩, hr3, hret_inv⟩
+  | copy _ hblk hinst hop _ _ => exact absurd (hno_op hblk hinst hop (by intro _ h; cases h) (by intro _ _ _ _ _ h; cases h) (by intro _ h; cases h) (by intro _ h; cases h) (by intro _ h; cases h)) id
+  | move _ hblk hinst hop _ _ => exact absurd (hno_op hblk hinst hop (by intro _ h; cases h) (by intro _ _ _ _ _ h; cases h) (by intro _ h; cases h) (by intro _ h; cases h) (by intro _ h; cases h)) id
+  | borrow _ hblk hinst hop _ _ => exact absurd (hno_op hblk hinst hop (by intro _ h; cases h) (by intro _ _ _ _ _ h; cases h) (by intro _ h; cases h) (by intro _ h; cases h) (by intro _ h; cases h)) id
+  | retain _ hblk hinst hop _ => exact absurd (hno_op hblk hinst hop (by intro _ h; cases h) (by intro _ _ _ _ _ h; cases h) (by intro _ h; cases h) (by intro _ h; cases h) (by intro _ h; cases h)) id
+  | fieldLoadPtr _ hblk hinst hop _ _ _ _ => exact absurd (hno_op hblk hinst hop (by intro _ h; cases h) (by intro _ _ _ _ _ h; cases h) (by intro _ h; cases h) (by intro _ h; cases h) (by intro _ h; cases h)) id
+  | fieldLoadNull _ hblk hinst hop _ _ => exact absurd (hno_op hblk hinst hop (by intro _ h; cases h) (by intro _ _ _ _ _ h; cases h) (by intro _ h; cases h) (by intro _ h; cases h) (by intro _ h; cases h)) id
+  | clearSlotPtr _ hblk hinst hop _ => exact absurd (hno_op hblk hinst hop (by intro _ h; cases h) (by intro _ _ _ _ _ h; cases h) (by intro _ h; cases h) (by intro _ h; cases h) (by intro _ h; cases h)) id
+  | clearSlotNull _ hblk hinst hop _ => exact absurd (hno_op hblk hinst hop (by intro _ h; cases h) (by intro _ _ _ _ _ h; cases h) (by intro _ h; cases h) (by intro _ h; cases h) (by intro _ h; cases h)) id
+  | weakRelease _ hblk hinst hop _ => exact absurd (hno_op hblk hinst hop (by intro _ h; cases h) (by intro _ _ _ _ _ h; cases h) (by intro _ h; cases h) (by intro _ h; cases h) (by intro _ h; cases h)) id
+  | scalarOp _ hblk hinst hop _ _ _ => exact absurd (hno_op hblk hinst hop (by intro _ h; cases h) (by intro _ _ _ _ _ h; cases h) (by intro _ h; cases h) (by intro _ h; cases h) (by intro _ h; cases h)) id
+  | zeroInit _ hblk hinst hop _ => exact absurd (hno_op hblk hinst hop (by intro _ h; cases h) (by intro _ _ _ _ _ h; cases h) (by intro _ h; cases h) (by intro _ h; cases h) (by intro _ h; cases h)) id
+  | call _ hblk hinst hop _ _ _ => exact absurd (hno_op hblk hinst hop (by intro _ h; cases h) (by intro _ _ _ _ _ h; cases h) (by intro _ h; cases h) (by intro _ h; cases h) (by intro _ h; cases h)) id
+  | jump _ hblk _ hterm _ _ => rw [hblk0] at hblk; simp [twoObjWeakMinorFn] at hblk; subst hblk; cases hterm
+  | condBranch _ hblk _ hterm _ _ _ => rw [hblk0] at hblk; simp [twoObjWeakMinorFn] at hblk; subst hblk; cases hterm
+
+private theorem twoObjTraceInv_trace {oracle : CallOracle} {em : Bool} {tr : List ExecState}
+    (ht : CoreTrace twoSlotTG oracle em twoObjWeakMinorFn tr)
+    (hhead : tr.head? = some twoObjInitExec) :
+    ∀ st, tr.getLast? = some st → TwoObjTraceInv st := by
+  induction ht with
+  | single st =>
+    simp at hhead; subst hhead
+    intro s hs; simp at hs; subst hs; exact twoObjTraceInv_init
+  | @snoc tr st st' htr hstep ih =>
+    have hhead' : (tr ++ [st]).head? = some twoObjInitExec := by
+      cases tr with
+      | nil => simpa using hhead
+      | cons a t => simpa using hhead
+    have hinv_st : TwoObjTraceInv st := ih hhead' st (by simp)
+    intro s hs; simp at hs; subst hs
+    exact twoObjTraceInv_step hinv_st hstep
+
+/-- **Separation Theorem — Fixed-Schedule Divergence vs. Varied-Schedule Observation-Set Equality**:
+    On `twoObjWeakMinorFn` starting from `twoObjInitExec`:
+    1. BOTH `elideMode = true` (checked) and `elideMode = false` (forced) can legally return `.null`
+       (e.g., running `MajorGC` after dropping roots `a, b` and before `weak_upgrade`) AND can legally
+       return `.ptr 0` (e.g., via `allSurvivorOp` + `MinorGC`, or no GC after dropping roots);
+    2. EVERY legal return value over ALL schedules and admissible survivor operators on EITHER side
+       is either `.null` or `.ptr 0`;
+    3. Hence on `twoObjWeakMinorFn`, the **varied-schedule observation sets are EQUAL**
+       (`{CoreVal.null, CoreVal.ptr 0}` on both sides), sharply separating **fixed-schedule pointwise
+       divergence** (`theorem_2A_twoObj_sync_minorGC_weak_divergence`) from **varied-schedule
+       observation-set inequality**! -/
+theorem theorem_2A_twoObjWeakMinorFn_varied_schedule_obs_set_eq (oracle : CallOracle) :
+    (∀ rv, variedScheduleReturnObs twoSlotTG oracle true twoObjWeakMinorFn twoObjInitExec rv ↔
+      (rv = .null ∨ rv = .ptr 0)) ∧
+    (∀ rv, variedScheduleReturnObs twoSlotTG oracle false twoObjWeakMinorFn twoObjInitExec rv ↔
+      (rv = .null ∨ rv = .ptr 0)) ∧
+    (∀ rv, variedScheduleReturnObs twoSlotTG oracle true twoObjWeakMinorFn twoObjInitExec rv ↔
+      variedScheduleReturnObs twoSlotTG oracle false twoObjWeakMinorFn twoObjInitExec rv) := by
+  -- Realizability of `.ptr 0` on BOTH `em = true` and `em = false`
+  have ⟨_, tr_c_p, tr_f_p, _, _, _, _, _, _, st_cf_p, st_ff_p,
+      ht_cp, ht_fp, hhd_cp, hhd_fp, _, hlast_cp, hlast_fp,
+      _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hret_cp, _, hret_fp, _, _⟩ :=
+    theorem_2A_twoObj_sync_minorGC_allSurvivorOp_both_true oracle (allSurvivorOp twoSlotTG)
+  have hptr_chk : variedScheduleReturnObs twoSlotTG oracle true twoObjWeakMinorFn twoObjInitExec (.ptr 0) :=
+    ⟨tr_c_p, st_cf_p, ht_cp, hhd_cp, hlast_cp, hret_cp⟩
+  have hptr_frc : variedScheduleReturnObs twoSlotTG oracle false twoObjWeakMinorFn twoObjInitExec (.ptr 0) :=
+    ⟨tr_f_p, st_ff_p, ht_fp, hhd_fp, hlast_fp, hret_fp⟩
+  have hsf_bar : ∀ em σ u s v,
+      stepFieldStorePtrHeap twoSlotTG em σ u s (.ptr v) .copy .barrier =
+        execStoreCopy twoSlotTG σ u s (.ptr v) .barrier := by
+    intro em _ _ _ _; cases em <;> rfl
+  have hsr_ptr : ∀ σ o,
+      stepReleaseHeap twoSlotTG σ (.ptr o) = execDropRoot twoSlotTG σ o := fun _ _ => rfl
+  -- Realizability of `.null` on `em = true` (insert legal `MajorGC` after Step ③ before `weak_upgrade`)
+  have hnull_chk : variedScheduleReturnObs twoSlotTG oracle true twoObjWeakMinorFn twoObjInitExec .null := by
+    obtain ⟨_, _, hmaj_chk, _⟩ := twoObjHeap3_wf_and_majorGC
+    obtain ⟨hwf8_chk, _, _, _⟩ := twoObjHeap8_wf_and_minorGC
+    let σ_gc := (majorGC twoSlotTG (baseSurvivorOp twoSlotTG) twoObjHeap8_chk).1
+    have hsound := theorem_2_majorGC_sound (baseSurvivorOp twoSlotTG) hwf8_chk
+    have hcomp := theorem_3A_majorGC_complete (baseSurvivorOp twoSlotTG) hwf8_chk
+    have h0_unreach : SafeState.Unreachable twoSlotTG twoObjHeap8_chk 0 := by
+      refine ⟨by decide, fun ⟨_, r, hr, _⟩ => ?_⟩
+      have hlive : r ∈ twoObjHeap8_chk.liveIds := hwf8_chk.i3_root_closure r hr
+      have h10 : twoObjHeap8_chk.liveIds = [1, 0] := by decide
+      rw [h10] at hlive; simp only [List.mem_cons, List.not_mem_nil, or_false] at hlive
+      rcases hlive with rfl | rfl
+      · have hrt1 : twoObjHeap8_chk.roots 1 = 0 := by decide
+        unfold SafeState.rootSupp at hr; omega
+      · have hrt0 : twoObjHeap8_chk.roots 0 = 0 := by decide
+        unfold SafeState.rootSupp at hr; omega
+    have h0_dead : 0 ∉ (majorGC twoSlotTG (baseSurvivorOp twoSlotTG) twoObjHeap8_chk).1.liveIds := fun hmem =>
+      hcomp.2.1 0 ((hsound.unreach_iff 0).mpr ⟨h0_unreach, hmem⟩)
+    have hcb0 : σ_gc.weakCB 0 = some ⟨none, 1⟩ := by
+      change (majorGC twoSlotTG (baseSurvivorOp twoSlotTG) twoObjHeap8_chk).1.weakCB 0 = _
+      rw [hsound.weakCB_spec 0]
+      have hw8 : twoObjHeap8_chk.weakCB 0 = some ⟨some 0, 1⟩ := by decide
+      rw [hw8]; simp [h0_dead]
+    have hupg_null : stepWeakUpgradeVal σ_gc 0 = .null := by simp [stepWeakUpgradeVal, hcb0]
+    let st0 := twoObjInitExec
+    let st1 : ExecState := { st0 with idx := 1, regs := setReg st0.regs 0 (.ptr 0), ownedMult := setMult st0.ownedMult 0 1, heap := twoObjHeap0, nextObj := 1 }
+    let st2 : ExecState := { st1 with idx := 2, regs := setReg st1.regs 1 (.ptr 1), ownedMult := setMult st1.ownedMult 1 1, heap := twoObjHeap1, nextObj := 2 }
+    let st3 : ExecState := { st2 with idx := 3, ownedMult := stepFieldStoreMult twoObjWeakMinorFn st2.ownedMult (.reg 1) .copy, heap := twoObjHeap2_chk }
+    let st4 : ExecState := { st3 with idx := 4, ownedMult := stepFieldStoreMult twoObjWeakMinorFn st3.ownedMult (.reg 0) .copy, heap := twoObjHeap3_chk }
+    let st4m : ExecState := { st4 with heap := twoObjHeap4_chk }
+    let wd := execWeakDowngradeCore twoObjHeap4_chk 0 0 twoObjHeap4_chk_freshW0 (some 1) st4m.weakTys 0
+    have hwd : wd.2.1 = 0 ∧ wd.2.2.2 = 1 := by decide
+    let st5 : ExecState := { st4m with idx := 5, regs := setReg st4m.regs 2 (.weak wd.2.1), ownedMult := setMult st4m.ownedMult 2 0, weakTys := wd.2.2.1, heap := twoObjHeap5_chk, nextWeak := wd.2.2.2 }
+    let st6 : ExecState := { st5 with idx := 6, ownedMult := stepFieldStoreMult twoObjWeakMinorFn st5.ownedMult (.reg 1) .copy, heap := twoObjHeap6_chk }
+    let st7 : ExecState := { st6 with idx := 7, ownedMult := stepReleaseMult twoObjWeakMinorFn st6.ownedMult (.reg 0), heap := twoObjHeap7_chk }
+    let st8 : ExecState := { st7 with idx := 8, ownedMult := stepReleaseMult twoObjWeakMinorFn st7.ownedMult (.reg 1), heap := twoObjHeap8_chk }
+    let st8m : ExecState := { st8 with heap := σ_gc }
+    let st9 : ExecState := { st8m with idx := 9, regs := setReg st8m.regs 3 (stepWeakUpgradeVal σ_gc 0), ownedMult := setMult st8m.ownedMult 3 1, heap := execWeakUpgrade σ_gc 0 }
+    let st10 : ExecState := { st9 with returned := some .null }
+    have hreg0 : evalOperand st5.regs (.reg 0) = some (.ptr 0) := by simp [st5, st4m, st4, st3, st2, st1, evalOperand, setReg]
+    have hreg1 : evalOperand st5.regs (.reg 1) = some (.ptr 1) := by simp [st5, st4m, st4, st3, st2, evalOperand, setReg]
+    have hcb : evalOperand st8m.regs (.reg 2) = some (.weak 0) := by simp [st8m, st8, st7, st6, st5, evalOperand, setReg, hwd.1]
+    have hs4 : CoreStep twoSlotTG oracle true twoObjWeakMinorFn st4 st4m := by
+      have h := CoreStep.majorGC (TG := twoSlotTG) (oracle := oracle) (elideMode := true) (fn := twoObjWeakMinorFn) (st := st4) (baseSurvivorOp twoSlotTG) rfl
+      have hheap : st4.heap = twoObjHeap3_chk := rfl; rw [hheap, hmaj_chk] at h; exact h
+    have hs6 : CoreStep twoSlotTG oracle true twoObjWeakMinorFn st5 st6 := by
+      have h := CoreStep.fieldStorePtr (TG := twoSlotTG) (oracle := oracle) (elideMode := true) (fn := twoObjWeakMinorFn) (st := st5) rfl rfl rfl rfl hreg0 hreg1
+      rw [hsf_bar] at h; exact h
+    have hs7 : CoreStep twoSlotTG oracle true twoObjWeakMinorFn st6 st7 := by
+      have h := CoreStep.release (TG := twoSlotTG) (oracle := oracle) (elideMode := true) (fn := twoObjWeakMinorFn) (st := st6) rfl rfl rfl rfl hreg0
+      rw [hsr_ptr] at h; exact h
+    have hs8 : CoreStep twoSlotTG oracle true twoObjWeakMinorFn st7 st8 := by
+      have h := CoreStep.release (TG := twoSlotTG) (oracle := oracle) (elideMode := true) (fn := twoObjWeakMinorFn) (st := st7) rfl rfl rfl rfl hreg1
+      rw [hsr_ptr] at h; exact h
+    have hs9 : CoreStep twoSlotTG oracle true twoObjWeakMinorFn st8 st8m :=
+      CoreStep.majorGC (TG := twoSlotTG) (oracle := oracle) (elideMode := true) (fn := twoObjWeakMinorFn) (st := st8) (baseSurvivorOp twoSlotTG) rfl
+    have hs10 : CoreStep twoSlotTG oracle true twoObjWeakMinorFn st8m st9 := by
+      have h := CoreStep.weakUpgrade (TG := twoSlotTG) (oracle := oracle) (elideMode := true) (fn := twoObjWeakMinorFn) (st := st8m) rfl rfl rfl rfl rfl hcb
+      have hty : (StaticTy.nominal 1).isStrongPtr = true := rfl; simpa [st9, hty] using h
+    refine ⟨[st0, st1, st2, st3, st4, st4m, st5, st6, st7, st8, st8m, st9, st10], st10, ?_, rfl, rfl, rfl⟩
+    exact CoreTrace.snoc (tr := [st0, st1, st2, st3, st4, st4m, st5, st6, st7, st8, st8m])
+      (CoreTrace.snoc (tr := [st0, st1, st2, st3, st4, st4m, st5, st6, st7, st8])
+        (CoreTrace.snoc (tr := [st0, st1, st2, st3, st4, st4m, st5, st6, st7])
+          (CoreTrace.snoc (tr := [st0, st1, st2, st3, st4, st4m, st5, st6])
+            (CoreTrace.snoc (tr := [st0, st1, st2, st3, st4, st4m, st5])
+              (CoreTrace.snoc (tr := [st0, st1, st2, st3, st4, st4m])
+                (CoreTrace.snoc (tr := [st0, st1, st2, st3, st4])
+                  (CoreTrace.snoc (tr := [st0, st1, st2, st3])
+                    (CoreTrace.snoc (tr := [st0, st1, st2])
+                      (CoreTrace.snoc (tr := [st0, st1])
+                        (CoreTrace.snoc (tr := [st0])
+                          (CoreTrace.snoc (tr := []) (CoreTrace.single st0) (CoreStep.alloc rfl rfl rfl rfl rfl (by decide)))
+                          (CoreStep.alloc rfl rfl rfl rfl rfl (by decide)))
+                        (CoreStep.fieldStorePtr (TG := twoSlotTG) (oracle := oracle) (elideMode := true) (fn := twoObjWeakMinorFn) (st := st2) rfl rfl rfl rfl rfl rfl))
+                      (CoreStep.fieldStorePtr (TG := twoSlotTG) (oracle := oracle) (elideMode := true) (fn := twoObjWeakMinorFn) (st := st3) rfl rfl rfl rfl rfl rfl))
+                    hs4)
+                  (CoreStep.weakDowngradePtr rfl rfl rfl rfl rfl rfl (by decide) twoObjHeap4_chk_isArc0 twoObjHeap4_chk_freshW0))
+                hs6) hs7) hs8) hs9) hs10)
+      (CoreStep.ret rfl rfl rfl rfl (by simp [st9, evalOperand, setReg, hupg_null]))
+  -- Realizability of `.null` on `em = false` (insert legal `MajorGC` after Step ③ before `weak_upgrade`)
+  have hnull_frc : variedScheduleReturnObs twoSlotTG oracle false twoObjWeakMinorFn twoObjInitExec .null := by
+    obtain ⟨_, _, _, hmaj_frc⟩ := twoObjHeap3_wf_and_majorGC
+    obtain ⟨_, hwf8_frc, _, _⟩ := twoObjHeap8_wf_and_minorGC
+    let σ_gc := (majorGC twoSlotTG (baseSurvivorOp twoSlotTG) twoObjHeap8_frc).1
+    have hsound := theorem_2_majorGC_sound (baseSurvivorOp twoSlotTG) hwf8_frc
+    have hcomp := theorem_3A_majorGC_complete (baseSurvivorOp twoSlotTG) hwf8_frc
+    have h0_unreach : SafeState.Unreachable twoSlotTG twoObjHeap8_frc 0 := by
+      refine ⟨by decide, fun ⟨_, r, hr, _⟩ => ?_⟩
+      have hlive : r ∈ twoObjHeap8_frc.liveIds := hwf8_frc.i3_root_closure r hr
+      have h10 : twoObjHeap8_frc.liveIds = [1, 0] := by decide
+      rw [h10] at hlive; simp only [List.mem_cons, List.not_mem_nil, or_false] at hlive
+      rcases hlive with rfl | rfl
+      · have hrt1 : twoObjHeap8_frc.roots 1 = 0 := by decide
+        unfold SafeState.rootSupp at hr; omega
+      · have hrt0 : twoObjHeap8_frc.roots 0 = 0 := by decide
+        unfold SafeState.rootSupp at hr; omega
+    have h0_dead : 0 ∉ (majorGC twoSlotTG (baseSurvivorOp twoSlotTG) twoObjHeap8_frc).1.liveIds := fun hmem =>
+      hcomp.2.1 0 ((hsound.unreach_iff 0).mpr ⟨h0_unreach, hmem⟩)
+    have hcb0 : σ_gc.weakCB 0 = some ⟨none, 1⟩ := by
+      change (majorGC twoSlotTG (baseSurvivorOp twoSlotTG) twoObjHeap8_frc).1.weakCB 0 = _
+      rw [hsound.weakCB_spec 0]
+      have hw8 : twoObjHeap8_frc.weakCB 0 = some ⟨some 0, 1⟩ := by decide
+      rw [hw8]; simp [h0_dead]
+    have hupg_null : stepWeakUpgradeVal σ_gc 0 = .null := by simp [stepWeakUpgradeVal, hcb0]
+    let st0 := twoObjInitExec
+    let st1 : ExecState := { st0 with idx := 1, regs := setReg st0.regs 0 (.ptr 0), ownedMult := setMult st0.ownedMult 0 1, heap := twoObjHeap0, nextObj := 1 }
+    let st2 : ExecState := { st1 with idx := 2, regs := setReg st1.regs 1 (.ptr 1), ownedMult := setMult st1.ownedMult 1 1, heap := twoObjHeap1, nextObj := 2 }
+    let st3 : ExecState := { st2 with idx := 3, ownedMult := stepFieldStoreMult twoObjWeakMinorFn st2.ownedMult (.reg 1) .copy, heap := twoObjHeap2_frc }
+    let st4 : ExecState := { st3 with idx := 4, ownedMult := stepFieldStoreMult twoObjWeakMinorFn st3.ownedMult (.reg 0) .copy, heap := twoObjHeap3_frc }
+    let st4m : ExecState := { st4 with heap := twoObjHeap4_frc }
+    let wd := execWeakDowngradeCore twoObjHeap4_frc 0 0 twoObjHeap4_frc_freshW0 (some 1) st4m.weakTys 0
+    have hwd : wd.2.1 = 0 ∧ wd.2.2.2 = 1 := by decide
+    let st5 : ExecState := { st4m with idx := 5, regs := setReg st4m.regs 2 (.weak wd.2.1), ownedMult := setMult st4m.ownedMult 2 0, weakTys := wd.2.2.1, heap := twoObjHeap5_frc, nextWeak := wd.2.2.2 }
+    let st6 : ExecState := { st5 with idx := 6, ownedMult := stepFieldStoreMult twoObjWeakMinorFn st5.ownedMult (.reg 1) .copy, heap := twoObjHeap6_frc }
+    let st7 : ExecState := { st6 with idx := 7, ownedMult := stepReleaseMult twoObjWeakMinorFn st6.ownedMult (.reg 0), heap := twoObjHeap7_frc }
+    let st8 : ExecState := { st7 with idx := 8, ownedMult := stepReleaseMult twoObjWeakMinorFn st7.ownedMult (.reg 1), heap := twoObjHeap8_frc }
+    let st8m : ExecState := { st8 with heap := σ_gc }
+    let st9 : ExecState := { st8m with idx := 9, regs := setReg st8m.regs 3 (stepWeakUpgradeVal σ_gc 0), ownedMult := setMult st8m.ownedMult 3 1, heap := execWeakUpgrade σ_gc 0 }
+    let st10 : ExecState := { st9 with returned := some .null }
+    have hreg0 : evalOperand st5.regs (.reg 0) = some (.ptr 0) := by simp [st5, st4m, st4, st3, st2, st1, evalOperand, setReg]
+    have hreg1 : evalOperand st5.regs (.reg 1) = some (.ptr 1) := by simp [st5, st4m, st4, st3, st2, evalOperand, setReg]
+    have hcb : evalOperand st8m.regs (.reg 2) = some (.weak 0) := by simp [st8m, st8, st7, st6, st5, evalOperand, setReg, hwd.1]
+    have hs4 : CoreStep twoSlotTG oracle false twoObjWeakMinorFn st4 st4m := by
+      have h := CoreStep.majorGC (TG := twoSlotTG) (oracle := oracle) (elideMode := false) (fn := twoObjWeakMinorFn) (st := st4) (baseSurvivorOp twoSlotTG) rfl
+      have hheap : st4.heap = twoObjHeap3_frc := rfl; rw [hheap, hmaj_frc] at h; exact h
+    have hs6 : CoreStep twoSlotTG oracle false twoObjWeakMinorFn st5 st6 := by
+      have h := CoreStep.fieldStorePtr (TG := twoSlotTG) (oracle := oracle) (elideMode := false) (fn := twoObjWeakMinorFn) (st := st5) rfl rfl rfl rfl hreg0 hreg1
+      rw [hsf_bar] at h; exact h
+    have hs7 : CoreStep twoSlotTG oracle false twoObjWeakMinorFn st6 st7 := by
+      have h := CoreStep.release (TG := twoSlotTG) (oracle := oracle) (elideMode := false) (fn := twoObjWeakMinorFn) (st := st6) rfl rfl rfl rfl hreg0
+      rw [hsr_ptr] at h; exact h
+    have hs8 : CoreStep twoSlotTG oracle false twoObjWeakMinorFn st7 st8 := by
+      have h := CoreStep.release (TG := twoSlotTG) (oracle := oracle) (elideMode := false) (fn := twoObjWeakMinorFn) (st := st7) rfl rfl rfl rfl hreg1
+      rw [hsr_ptr] at h; exact h
+    have hs9 : CoreStep twoSlotTG oracle false twoObjWeakMinorFn st8 st8m :=
+      CoreStep.majorGC (TG := twoSlotTG) (oracle := oracle) (elideMode := false) (fn := twoObjWeakMinorFn) (st := st8) (baseSurvivorOp twoSlotTG) rfl
+    have hs10 : CoreStep twoSlotTG oracle false twoObjWeakMinorFn st8m st9 := by
+      have h := CoreStep.weakUpgrade (TG := twoSlotTG) (oracle := oracle) (elideMode := false) (fn := twoObjWeakMinorFn) (st := st8m) rfl rfl rfl rfl rfl hcb
+      have hty : (StaticTy.nominal 1).isStrongPtr = true := rfl; simpa [st9, hty] using h
+    refine ⟨[st0, st1, st2, st3, st4, st4m, st5, st6, st7, st8, st8m, st9, st10], st10, ?_, rfl, rfl, rfl⟩
+    exact CoreTrace.snoc (tr := [st0, st1, st2, st3, st4, st4m, st5, st6, st7, st8, st8m])
+      (CoreTrace.snoc (tr := [st0, st1, st2, st3, st4, st4m, st5, st6, st7, st8])
+        (CoreTrace.snoc (tr := [st0, st1, st2, st3, st4, st4m, st5, st6, st7])
+          (CoreTrace.snoc (tr := [st0, st1, st2, st3, st4, st4m, st5, st6])
+            (CoreTrace.snoc (tr := [st0, st1, st2, st3, st4, st4m, st5])
+              (CoreTrace.snoc (tr := [st0, st1, st2, st3, st4, st4m])
+                (CoreTrace.snoc (tr := [st0, st1, st2, st3, st4])
+                  (CoreTrace.snoc (tr := [st0, st1, st2, st3])
+                    (CoreTrace.snoc (tr := [st0, st1, st2])
+                      (CoreTrace.snoc (tr := [st0, st1])
+                        (CoreTrace.snoc (tr := [st0])
+                          (CoreTrace.snoc (tr := []) (CoreTrace.single st0) (CoreStep.alloc rfl rfl rfl rfl rfl (by decide)))
+                          (CoreStep.alloc rfl rfl rfl rfl rfl (by decide)))
+                        (CoreStep.fieldStorePtr (TG := twoSlotTG) (oracle := oracle) (elideMode := false) (fn := twoObjWeakMinorFn) (st := st2) rfl rfl rfl rfl rfl rfl))
+                      (CoreStep.fieldStorePtr (TG := twoSlotTG) (oracle := oracle) (elideMode := false) (fn := twoObjWeakMinorFn) (st := st3) rfl rfl rfl rfl rfl rfl))
+                    hs4)
+                  (CoreStep.weakDowngradePtr rfl rfl rfl rfl rfl rfl (by decide) twoObjHeap4_frc_isArc0 twoObjHeap4_frc_freshW0))
+                hs6) hs7) hs8) hs9) hs10)
+      (CoreStep.ret rfl rfl rfl rfl (by simp [st9, evalOperand, setReg, hupg_null]))
+  have hchk_iff : ∀ rv, variedScheduleReturnObs twoSlotTG oracle true twoObjWeakMinorFn twoObjInitExec rv ↔
+      (rv = .null ∨ rv = .ptr 0) := by
+    intro rv; constructor
+    · rintro ⟨tr, st_f, ht, hhd, hlast, hret⟩
+      exact (twoObjTraceInv_trace ht hhd st_f hlast).2.2.2.2.2.2.2.2.2 rv hret
+    · rintro (rfl | rfl); exact hnull_chk; exact hptr_chk
+  have hfrc_iff : ∀ rv, variedScheduleReturnObs twoSlotTG oracle false twoObjWeakMinorFn twoObjInitExec rv ↔
+      (rv = .null ∨ rv = .ptr 0) := by
+    intro rv; constructor
+    · rintro ⟨tr, st_f, ht, hhd, hlast, hret⟩
+      exact (twoObjTraceInv_trace ht hhd st_f hlast).2.2.2.2.2.2.2.2.2 rv hret
+    · rintro (rfl | rfl); exact hnull_frc; exact hptr_frc
+  exact ⟨hchk_iff, hfrc_iff, fun rv => (hchk_iff rv).trans (hfrc_iff rv).symm⟩
+
+end TwoObjSyncMinorWeakRegressionSection
+
+/-! ## 11. WF-Independent Source-Level Weak-Reference Reachability Observation Specification `O_spec^src(P)` -/
+
+section SourceWeakSpecSection
+
+/-! ### 11.1 Standalone Source-Level Heap, Reachability, and Nondeterministic Reclamation Specification -/
+
+/-- Source-level heap state containing ONLY source-language concepts: live object domain,
+    ARC-managedness, static nominal type, strong pointer slots, owning root multiplicity
+    (derived purely from program root bindings, with ZERO `rc` header counter), and weak
+    control-block state (`none` = unallocated, `some (some o)` = live targeting `o`,
+    `some none` = invalidated). Completely independent of `WF`, `rc`, `inWitness`, `sNew`,
+    `sOld`, `allocCtr`, `IsDFVS`, and `SurvivorOperator`. -/
+structure SourceHeapState where
+  liveObjs : ObjId → Bool
+  isArcObj : ObjId → Bool
+  objTy : ObjId → TypeId
+  slots : ObjId → SlotId → Option Val
+  roots : ObjId → Nat
+  weakCB : WeakId → Option (Option ObjId)
+
+/-- Direct strong pointer edge `u --s--> v` inside `sh.liveObjs`. -/
+def SourceEdge (sh : SourceHeapState) (u : ObjId) (s : SlotId) (v : ObjId) : Prop :=
+  sh.liveObjs u = true ∧ sh.slots u s = some (Val.ptr v) ∧ sh.liveObjs v = true
+
+/-- Directed strong pointer path inside `SourceHeapState` (pure source-level graph traversal). -/
+inductive SourcePath (sh : SourceHeapState) : ObjId → ObjId → Prop where
+  | refl (o : ObjId) : SourcePath sh o o
+  | step {u v w : ObjId} {s : SlotId} :
+      SourceEdge sh u s v → SourcePath sh v w → SourcePath sh u w
+
+theorem SourcePath.single {sh : SourceHeapState} {u v : ObjId} {s : SlotId}
+    (he : SourceEdge sh u s v) : SourcePath sh u v :=
+  SourcePath.step he (SourcePath.refl v)
+
+theorem SourcePath.trans {sh : SourceHeapState} {a b c : ObjId}
+    (p1 : SourcePath sh a b) (p2 : SourcePath sh b c) : SourcePath sh a c := by
+  induction p1 with
+  | refl => exact p2
+  | step he _ ih => exact SourcePath.step he (ih p2)
+
+/-- Pure source-level strong reachability `SourceReach sh o`: `o` is live and reachable from
+    some owning program root (`sh.roots r ≥ 1`) along strong pointer slots inside `sh.liveObjs`. -/
+def SourceReach (sh : SourceHeapState) (o : ObjId) : Prop :=
+  sh.liveObjs o = true ∧ ∃ r, sh.roots r ≥ 1 ∧ SourcePath sh r o
+
+/-- Allowed non-deterministic source-level reclamation step `SourceReclaimClosedUnreach sh X sh'`:
+    at any safe point, the runtime may reclaim ANY incoming-edge-closed subset `X` of strongly
+    unreachable ARC-managed objects, removing `X` from `liveObjs` and invalidating every allocated
+    weak control block targeting `X` (`some (some o) ↦ some none` for `o ∈ X`) while leaving all
+    other objects, owning roots, surviving slots, and weak control blocks intact. -/
+structure SourceReclaimClosedUnreach (sh : SourceHeapState) (X : ObjId → Prop)
+    (sh' : SourceHeapState) : Prop where
+  reclaim_live : ∀ o, X o → sh.liveObjs o = true
+  reclaim_arc : ∀ o, X o → sh.isArcObj o = true
+  reclaim_unreach : ∀ o, X o → ¬ SourceReach sh o
+  incoming_closed : ∀ u s v, sh.liveObjs u = true → sh.slots u s = some (Val.ptr v) → X v → X u
+  liveObjs_spec : ∀ o, sh'.liveObjs o = true ↔ sh.liveObjs o = true ∧ ¬ X o
+  isArc_surv : ∀ o, sh'.liveObjs o = true → sh'.isArcObj o = sh.isArcObj o
+  objTy_surv : ∀ o, sh'.liveObjs o = true → sh'.objTy o = sh.objTy o
+  slots_surv : ∀ o, sh'.liveObjs o = true → sh'.slots o = sh.slots o
+  dead_cleared : ∀ o, X o → sh'.isArcObj o = false ∧ sh'.objTy o = 0 ∧ sh'.slots o = fun _ => none
+  roots_eq : sh'.roots = sh.roots
+  weakCB_none : ∀ cb, sh.weakCB cb = none → sh'.weakCB cb = none
+  weakCB_inv : ∀ cb, sh.weakCB cb = some none → sh'.weakCB cb = some none
+  weakCB_live : ∀ cb o, sh.weakCB cb = some (some o) →
+    (X o → sh'.weakCB cb = some none) ∧ (¬ X o → sh'.weakCB cb = some (some o))
+
+theorem SourceReclaimClosedUnreach.refl (sh : SourceHeapState) :
+    SourceReclaimClosedUnreach sh (fun _ => False) sh where
+  reclaim_live := fun _ h => False.elim h
+  reclaim_arc := fun _ h => False.elim h
+  reclaim_unreach := fun _ h => False.elim h
+  incoming_closed := fun _ _ _ _ _ h => False.elim h
+  liveObjs_spec := fun _ => by simp
+  isArc_surv := fun _ _ => rfl
+  objTy_surv := fun _ _ => rfl
+  slots_surv := fun _ _ => rfl
+  dead_cleared := fun _ h => False.elim h
+  roots_eq := rfl
+  weakCB_none := fun _ h => h
+  weakCB_inv := fun _ h => h
+  weakCB_live := fun _ _ h => ⟨fun hF => False.elim hF, fun _ => h⟩
+
+/-- Pure source-level heap mutator primitives (ZERO mention of `rc`, `inWitness`, `sNew`, `sOld`, `allocCtr`). -/
+def SourceHeapState.alloc (strongSlots : TypeId → List SlotId) (sh : SourceHeapState)
+    (o : ObjId) (t : TypeId) : SourceHeapState where
+  liveObjs := fun x => if x = o then true else sh.liveObjs x
+  isArcObj := fun x => if x = o then true else sh.isArcObj x
+  objTy := fun x => if x = o then t else sh.objTy x
+  slots := fun x s => if x = o then (if s ∈ strongSlots t then some Val.null else none) else sh.slots x s
+  roots := fun x => if x = o then sh.roots o + 1 else sh.roots x
+  weakCB := sh.weakCB
+
+def SourceHeapState.incRoot (sh : SourceHeapState) (o : ObjId) : SourceHeapState :=
+  { sh with roots := fun x => if x = o then sh.roots o + 1 else sh.roots x }
+
+def SourceHeapState.decRoot (sh : SourceHeapState) (o : ObjId) : SourceHeapState :=
+  { sh with roots := fun x => if x = o then sh.roots o - 1 else sh.roots x }
+
+def SourceHeapState.incRootVal (sh : SourceHeapState) : Val → SourceHeapState
+  | .ptr o => sh.incRoot o
+  | _ => sh
+
+def SourceHeapState.incRootCoreVal (sh : SourceHeapState) : CoreVal → SourceHeapState
+  | .ptr o => sh.incRoot o
+  | _ => sh
+
+def SourceHeapState.decRootVal (sh : SourceHeapState) : Val → SourceHeapState
+  | .ptr o => sh.decRoot o
+  | _ => sh
+
+def SourceHeapState.decRootCoreVal (sh : SourceHeapState) : CoreVal → SourceHeapState
+  | .ptr o => sh.decRoot o
+  | _ => sh
+
+def SourceHeapState.setSlot (sh : SourceHeapState) (u : ObjId) (s : SlotId) (y : Val) : SourceHeapState :=
+  if sh.liveObjs u && (sh.slots u s).isSome then
+    { sh with slots := fun x s' => if x = u ∧ s' = s then some y else sh.slots x s' }
+  else sh
+
+def SourceHeapState.weakDowngradeFresh (sh : SourceHeapState) (o : ObjId) (cbFresh : WeakId) : SourceHeapState :=
+  { sh with weakCB := fun c => if c = cbFresh then some (some o) else sh.weakCB c }
+
+def SourceHeapState.weakUpgradeVal (sh : SourceHeapState) (cb : WeakId) : CoreVal :=
+  match sh.weakCB cb with
+  | some (some o) => .ptr o
+  | _ => .null
+
+def SourceHeapState.weakUpgrade (sh : SourceHeapState) (cb : WeakId) : SourceHeapState :=
+  match sh.weakCB cb with
+  | some (some o) => sh.incRoot o
+  | _ => sh
+
+def SourceHeapState.weakReleaseFree (sh : SourceHeapState) (cb : WeakId) : SourceHeapState :=
+  { sh with weakCB := fun c => if c = cb then none else sh.weakCB c }
+
+/-! ### 11.2 Source-Level Execution Semantics (`SourceCoreStep`, `SourceCoreTrace`) & Observables (`SourceExecObs`) -/
+
+/-- Source-level execution state (completely free of `SafeState`, `rc`, witness sets, and `allocCtr`). -/
+structure SourceExecState where
+  blk : BlockId
+  idx : Nat
+  regs : RegId → Option CoreVal
+  ownedMult : RegId → Nat
+  extRoots : ObjId → Nat
+  weakTys : WeakId → Option TypeId
+  heap : SourceHeapState
+  nextObj : ObjId
+  nextWeak : WeakId
+  returned : Option CoreVal
+
+/-- Source-level interprocedural call relation operating purely on `SourceHeapState`. -/
+abbrev SourceCallOracle :=
+  FuncId → List CoreVal → CallAbi → StaticTy →
+  (SourceHeapState × (ObjId → Nat) × (WeakId → Option TypeId) × ObjId × WeakId) →
+  (SourceHeapState × CoreVal × (WeakId → Option TypeId) × ObjId × WeakId) → Prop
+
+/-- Standalone, `WF`-independent source-level operational semantics `SourceCoreStep`:
+    barrier annotations (`ann`) and `elideMode` are completely erased, and reclamation is specified
+    solely via `SourceReclaimClosedUnreach` on strongly unreachable incoming-closed ARC subsets. -/
+inductive SourceCoreStep (strongSlots : TypeId → List SlotId) (srcOracle : SourceCallOracle)
+    (fn : CoreFunction) : SourceExecState → SourceExecState → Prop where
+  | alloc {sst : SourceExecState} {blk : Block} {inst : Inst} {dst : RegId} {ty : TypeId}
+      (hret : sst.returned = none) (hblk : fn.blocks[sst.blk]? = some blk)
+      (hinst : blk.insts[sst.idx]? = some inst) (hop : inst.op = .alloc ty)
+      (hdst : inst.dst = some dst) (hfresh : sst.heap.liveObjs sst.nextObj = false) :
+      SourceCoreStep strongSlots srcOracle fn sst
+        { sst with
+          idx := sst.idx + 1
+          regs := setReg sst.regs dst (.ptr sst.nextObj)
+          ownedMult := setMult sst.ownedMult dst 1
+          heap := sst.heap.alloc strongSlots sst.nextObj ty
+          nextObj := sst.nextObj + 1 }
+  | copy {sst : SourceExecState} {blk : Block} {inst : Inst} {dst : RegId} {src : Operand} {v : CoreVal}
+      (hret : sst.returned = none) (hblk : fn.blocks[sst.blk]? = some blk)
+      (hinst : blk.insts[sst.idx]? = some inst) (hop : inst.op = .copy src)
+      (hdst : inst.dst = some dst) (heval : evalOperand sst.regs src = some v) :
+      SourceCoreStep strongSlots srcOracle fn sst
+        { sst with idx := sst.idx + 1, regs := setReg sst.regs dst v }
+  | move {sst : SourceExecState} {blk : Block} {inst : Inst} {dst : RegId} {src : Operand} {v : CoreVal}
+      (hret : sst.returned = none) (hblk : fn.blocks[sst.blk]? = some blk)
+      (hinst : blk.insts[sst.idx]? = some inst) (hop : inst.op = .move src)
+      (hdst : inst.dst = some dst) (heval : evalOperand sst.regs src = some v) :
+      SourceCoreStep strongSlots srcOracle fn sst
+        { sst with
+          idx := sst.idx + 1
+          regs := setReg sst.regs dst v
+          ownedMult := stepMoveMult fn sst.ownedMult src dst inst.dstTy }
+  | borrow {sst : SourceExecState} {blk : Block} {inst : Inst} {dst : RegId} {src : Operand} {v : CoreVal}
+      (hret : sst.returned = none) (hblk : fn.blocks[sst.blk]? = some blk)
+      (hinst : blk.insts[sst.idx]? = some inst) (hop : inst.op = .borrow src)
+      (hdst : inst.dst = some dst) (heval : evalOperand sst.regs src = some v) :
+      SourceCoreStep strongSlots srcOracle fn sst
+        { sst with
+          idx := sst.idx + 1
+          regs := setReg sst.regs dst v
+          ownedMult := setMult sst.ownedMult dst 0 }
+  | retain {sst : SourceExecState} {blk : Block} {inst : Inst} {src : Operand} {v : CoreVal}
+      (hret : sst.returned = none) (hblk : fn.blocks[sst.blk]? = some blk)
+      (hinst : blk.insts[sst.idx]? = some inst) (hop : inst.op = .retain src)
+      (heval : evalOperand sst.regs src = some v) :
+      SourceCoreStep strongSlots srcOracle fn sst
+        { sst with
+          idx := sst.idx + 1
+          ownedMult := stepRetainMult fn sst.ownedMult src
+          heap := sst.heap.incRootCoreVal v }
+  | release {sst : SourceExecState} {blk : Block} {inst : Inst} {src : Operand} {v : CoreVal}
+      (hret : sst.returned = none) (hblk : fn.blocks[sst.blk]? = some blk)
+      (hinst : blk.insts[sst.idx]? = some inst) (hop : inst.op = .release src)
+      (heval : evalOperand sst.regs src = some v) :
+      SourceCoreStep strongSlots srcOracle fn sst
+        { sst with
+          idx := sst.idx + 1
+          ownedMult := stepReleaseMult fn sst.ownedMult src
+          heap := sst.heap.decRootCoreVal v }
+  | fieldStorePtr {sst : SourceExecState} {blk : Block} {inst : Inst}
+      {recv val : Operand} {slot : SlotId} {mode : StoreMode} {ann : StoreAnnotation}
+      {u : ObjId} {yv : CoreVal}
+      (hret : sst.returned = none) (hblk : fn.blocks[sst.blk]? = some blk)
+      (hinst : blk.insts[sst.idx]? = some inst) (hop : inst.op = .fieldStore recv slot val mode ann)
+      (hrecv : evalOperand sst.regs recv = some (.ptr u))
+      (hval : evalOperand sst.regs val = some yv) :
+      SourceCoreStep strongSlots srcOracle fn sst
+        { sst with
+          idx := sst.idx + 1
+          ownedMult := stepFieldStoreMult fn sst.ownedMult val mode
+          heap :=
+            let sh1 := match mode with
+              | .copy => sst.heap
+              | .move => sst.heap.decRootVal yv.toHeapVal
+            sh1.setSlot u slot yv.toHeapVal }
+  | fieldStoreNull {sst : SourceExecState} {blk : Block} {inst : Inst}
+      {recv val : Operand} {slot : SlotId} {mode : StoreMode} {ann : StoreAnnotation}
+      {yv : CoreVal}
+      (hret : sst.returned = none) (hblk : fn.blocks[sst.blk]? = some blk)
+      (hinst : blk.insts[sst.idx]? = some inst) (hop : inst.op = .fieldStore recv slot val mode ann)
+      (hrecv : evalOperand sst.regs recv = some .null)
+      (hval : evalOperand sst.regs val = some yv) :
+      SourceCoreStep strongSlots srcOracle fn sst
+        { sst with
+          idx := sst.idx + 1
+          ownedMult := stepFieldStoreMult fn sst.ownedMult val mode
+          heap := match mode with
+            | .copy => sst.heap
+            | .move => sst.heap.decRootVal yv.toHeapVal }
+  | fieldLoadPtr {sst : SourceExecState} {blk : Block} {inst : Inst} {dst : RegId}
+      {recv : Operand} {slot : SlotId} {u : ObjId} {hv : Val}
+      (hret : sst.returned = none) (hblk : fn.blocks[sst.blk]? = some blk)
+      (hinst : blk.insts[sst.idx]? = some inst) (hop : inst.op = .fieldLoad recv slot)
+      (hdst : inst.dst = some dst) (hrecv : evalOperand sst.regs recv = some (.ptr u))
+      (hlive : sst.heap.liveObjs u = true) (hslot : sst.heap.slots u slot = some hv) :
+      SourceCoreStep strongSlots srcOracle fn sst
+        { sst with
+          idx := sst.idx + 1
+          regs := setReg sst.regs dst (valToCoreVal hv)
+          ownedMult := if inst.dstTy.isStrongPtr then setMult sst.ownedMult dst 1 else setMult sst.ownedMult dst 0
+          heap := sst.heap.incRootVal hv }
+  | fieldLoadNull {sst : SourceExecState} {blk : Block} {inst : Inst} {dst : RegId}
+      {recv : Operand} {slot : SlotId}
+      (hret : sst.returned = none) (hblk : fn.blocks[sst.blk]? = some blk)
+      (hinst : blk.insts[sst.idx]? = some inst) (hop : inst.op = .fieldLoad recv slot)
+      (hdst : inst.dst = some dst) (hrecv : evalOperand sst.regs recv = some .null) :
+      SourceCoreStep strongSlots srcOracle fn sst
+        { sst with
+          idx := sst.idx + 1
+          regs := setReg sst.regs dst .null
+          ownedMult := if inst.dstTy.isStrongPtr then setMult sst.ownedMult dst 1 else setMult sst.ownedMult dst 0 }
+  | clearSlotPtr {sst : SourceExecState} {blk : Block} {inst : Inst}
+      {recv : Operand} {slot : SlotId} {u : ObjId}
+      (hret : sst.returned = none) (hblk : fn.blocks[sst.blk]? = some blk)
+      (hinst : blk.insts[sst.idx]? = some inst) (hop : inst.op = .clearSlot recv slot)
+      (hrecv : evalOperand sst.regs recv = some (.ptr u)) :
+      SourceCoreStep strongSlots srcOracle fn sst
+        { sst with
+          idx := sst.idx + 1
+          heap := sst.heap.setSlot u slot .null }
+  | clearSlotNull {sst : SourceExecState} {blk : Block} {inst : Inst}
+      {recv : Operand} {slot : SlotId}
+      (hret : sst.returned = none) (hblk : fn.blocks[sst.blk]? = some blk)
+      (hinst : blk.insts[sst.idx]? = some inst) (hop : inst.op = .clearSlot recv slot)
+      (hrecv : evalOperand sst.regs recv = some .null) :
+      SourceCoreStep strongSlots srcOracle fn sst { sst with idx := sst.idx + 1 }
+  | weakDowngradeReuse {sst : SourceExecState} {blk : Block} {inst : Inst} {dst : RegId}
+      {src : Operand} {o : ObjId} {wt : Option TypeId} {cb : WeakId}
+      (hret : sst.returned = none) (hblk : fn.blocks[sst.blk]? = some blk)
+      (hinst : blk.insts[sst.idx]? = some inst) (hop : inst.op = .weakDowngrade src)
+      (hdst : inst.dst = some dst) (hdstTy : inst.dstTy = .weak wt)
+      (heval : evalOperand sst.regs src = some (.ptr o))
+      (harc : sst.heap.isArcObj o = true)
+      (hex : sst.heap.weakCB cb = some (some o)) :
+      SourceCoreStep strongSlots srcOracle fn sst
+        { sst with
+          idx := sst.idx + 1
+          regs := setReg sst.regs dst (.weak cb)
+          ownedMult := setMult sst.ownedMult dst 0 }
+  | weakDowngradeFresh {sst : SourceExecState} {blk : Block} {inst : Inst} {dst : RegId}
+      {src : Operand} {o : ObjId} {wt : Option TypeId}
+      (hret : sst.returned = none) (hblk : fn.blocks[sst.blk]? = some blk)
+      (hinst : blk.insts[sst.idx]? = some inst) (hop : inst.op = .weakDowngrade src)
+      (hdst : inst.dst = some dst) (hdstTy : inst.dstTy = .weak wt)
+      (heval : evalOperand sst.regs src = some (.ptr o))
+      (harc : sst.heap.isArcObj o = true)
+      (hnone : ∀ c, sst.heap.weakCB c ≠ some (some o))
+      (hfreshW : sst.heap.weakCB sst.nextWeak = none) :
+      SourceCoreStep strongSlots srcOracle fn sst
+        { sst with
+          idx := sst.idx + 1
+          regs := setReg sst.regs dst (.weak sst.nextWeak)
+          ownedMult := setMult sst.ownedMult dst 0
+          weakTys := fun c => if c == sst.nextWeak then wt else sst.weakTys c
+          heap := sst.heap.weakDowngradeFresh o sst.nextWeak
+          nextWeak := sst.nextWeak + 1 }
+  | weakUpgrade {sst : SourceExecState} {blk : Block} {inst : Inst} {dst : RegId}
+      {wh : Operand} {cb : WeakId}
+      (hret : sst.returned = none) (hblk : fn.blocks[sst.blk]? = some blk)
+      (hinst : blk.insts[sst.idx]? = some inst) (hop : inst.op = .weakUpgrade wh)
+      (hdst : inst.dst = some dst) (heval : evalOperand sst.regs wh = some (.weak cb)) :
+      SourceCoreStep strongSlots srcOracle fn sst
+        { sst with
+          idx := sst.idx + 1
+          regs := setReg sst.regs dst (sst.heap.weakUpgradeVal cb)
+          ownedMult := if inst.dstTy.isStrongPtr then setMult sst.ownedMult dst 1 else setMult sst.ownedMult dst 0
+          heap := sst.heap.weakUpgrade cb }
+  | weakReleaseKeep {sst : SourceExecState} {blk : Block} {inst : Inst} {wh : Operand} {cb : WeakId}
+      (hret : sst.returned = none) (hblk : fn.blocks[sst.blk]? = some blk)
+      (hinst : blk.insts[sst.idx]? = some inst) (hop : inst.op = .weakRelease wh)
+      (heval : evalOperand sst.regs wh = some (.weak cb)) :
+      SourceCoreStep strongSlots srcOracle fn sst { sst with idx := sst.idx + 1 }
+  | weakReleaseFree {sst : SourceExecState} {blk : Block} {inst : Inst} {wh : Operand} {cb : WeakId}
+      (hret : sst.returned = none) (hblk : fn.blocks[sst.blk]? = some blk)
+      (hinst : blk.insts[sst.idx]? = some inst) (hop : inst.op = .weakRelease wh)
+      (heval : evalOperand sst.regs wh = some (.weak cb)) :
+      SourceCoreStep strongSlots srcOracle fn sst
+        { sst with idx := sst.idx + 1, heap := sst.heap.weakReleaseFree cb }
+  | scalarOp {sst : SourceExecState} {blk : Block} {inst : Inst} {dst : RegId}
+      {bop : ScalarBinOp} {lhs rhs : Operand} {a b : Int}
+      (hret : sst.returned = none) (hblk : fn.blocks[sst.blk]? = some blk)
+      (hinst : blk.insts[sst.idx]? = some inst) (hop : inst.op = .scalarOp bop lhs rhs)
+      (hdst : inst.dst = some dst)
+      (hl : evalOperand sst.regs lhs = some (.scalar a))
+      (hr : evalOperand sst.regs rhs = some (.scalar b)) :
+      SourceCoreStep strongSlots srcOracle fn sst
+        { sst with
+          idx := sst.idx + 1
+          regs := setReg sst.regs dst (.scalar (bop.eval a b))
+          ownedMult := setMult sst.ownedMult dst 0 }
+  | zeroInit {sst : SourceExecState} {blk : Block} {inst : Inst} {dst : RegId}
+      (hret : sst.returned = none) (hblk : fn.blocks[sst.blk]? = some blk)
+      (hinst : blk.insts[sst.idx]? = some inst) (hop : inst.op = .zeroInit)
+      (hdst : inst.dst = some dst) :
+      SourceCoreStep strongSlots srcOracle fn sst
+        { sst with
+          idx := sst.idx + 1
+          regs := setReg sst.regs dst .null
+          ownedMult := setMult sst.ownedMult dst 0 }
+  | call {sst : SourceExecState} {blk : Block} {inst : Inst}
+      {fid : FuncId} {args : List Operand} {abi : CallAbi} {argVals : List CoreVal}
+      {sh' : SourceHeapState} {rv : CoreVal} {wT' : WeakId → Option TypeId}
+      {nO' : ObjId} {nW' : WeakId}
+      (hret : sst.returned = none) (hblk : fn.blocks[sst.blk]? = some blk)
+      (hinst : blk.insts[sst.idx]? = some inst) (hop : inst.op = .call fid args abi)
+      (hargsLen : argVals.length = args.length)
+      (hargsEval : ∀ i, i < args.length → args[i]?.bind (evalOperand sst.regs) = argVals[i]?)
+      (horacle : srcOracle fid argVals abi inst.dstTy
+        (sst.heap, sst.extRoots, sst.weakTys, sst.nextObj, sst.nextWeak)
+        (sh', rv, wT', nO', nW')) :
+      SourceCoreStep strongSlots srcOracle fn sst
+        { sst with
+          idx := sst.idx + 1
+          regs := stepCallRegs sst.regs inst.dst rv
+          ownedMult := stepCallMult fn sst.ownedMult args abi inst.dst inst.dstTy
+          weakTys := wT'
+          heap := sh'
+          nextObj := nO'
+          nextWeak := nW' }
+  | jump {sst : SourceExecState} {blk targetBlk : Block} {target : BlockId} {args : List Operand}
+      {regs' : RegId → Option CoreVal} {m' : RegId → Nat}
+      (hret : sst.returned = none) (hblk : fn.blocks[sst.blk]? = some blk)
+      (hend : sst.idx = blk.insts.length) (hterm : blk.term = .jump target args)
+      (htarget : fn.blocks[target]? = some targetBlk)
+      (happly : applyBranchArgs fn sst.regs sst.ownedMult targetBlk.params args = some (regs', m')) :
+      SourceCoreStep strongSlots srcOracle fn sst
+        { sst with blk := target, idx := 0, regs := regs', ownedMult := m' }
+  | condBranch {sst : SourceExecState} {blk targetBlk : Block}
+      {cond : Operand} {n : Int}
+      {tTarget fTarget : BlockId} {tArgs fArgs : List Operand}
+      {regs' : RegId → Option CoreVal} {m' : RegId → Nat}
+      (hret : sst.returned = none) (hblk : fn.blocks[sst.blk]? = some blk)
+      (hend : sst.idx = blk.insts.length)
+      (hterm : blk.term = .condBranch cond tTarget tArgs fTarget fArgs)
+      (hcond : evalOperand sst.regs cond = some (.scalar n))
+      (htarget : fn.blocks[if n ≠ 0 then tTarget else fTarget]? = some targetBlk)
+      (happly : applyBranchArgs fn sst.regs sst.ownedMult targetBlk.params
+        (if n ≠ 0 then tArgs else fArgs) = some (regs', m')) :
+      SourceCoreStep strongSlots srcOracle fn sst
+        { sst with blk := if n ≠ 0 then tTarget else fTarget, idx := 0, regs := regs', ownedMult := m' }
+  | ret {sst : SourceExecState} {blk : Block} {val : Operand} {rv : CoreVal}
+      (hret : sst.returned = none) (hblk : fn.blocks[sst.blk]? = some blk)
+      (hend : sst.idx = blk.insts.length) (hterm : blk.term = .ret val)
+      (heval : evalOperand sst.regs val = some rv) :
+      SourceCoreStep strongSlots srcOracle fn sst { sst with returned := some rv }
+  | reclaim {sst : SourceExecState} (X : ObjId → Prop) {sh' : SourceHeapState}
+      (hret : sst.returned = none)
+      (hrec : SourceReclaimClosedUnreach sst.heap X sh') :
+      SourceCoreStep strongSlots srcOracle fn sst { sst with heap := sh' }
+
+/-- Source-level execution trace (`SourceCoreTrace`), completely independent of `WF` and GC internals. -/
+inductive SourceCoreTrace (strongSlots : TypeId → List SlotId) (srcOracle : SourceCallOracle)
+    (fn : CoreFunction) : List SourceExecState → Prop where
+  | single (sst : SourceExecState) : SourceCoreTrace strongSlots srcOracle fn [sst]
+  | snoc {tr : List SourceExecState} {sst sst' : SourceExecState} :
+      SourceCoreTrace strongSlots srcOracle fn (tr ++ [sst]) →
+      SourceCoreStep strongSlots srcOracle fn sst sst' →
+      SourceCoreTrace strongSlots srcOracle fn (tr ++ [sst, sst'])
+
+/-- Source-level return value observable (`CoreVal`: concrete `scalar n`, `null`, abstract `ptr`, `weak`). -/
+abbrev SourceReturnObs := Option CoreVal
+
+/-- Full source-level observable outcome `SourceExecObs` capturing:
+    (i) scalar and null return values (`retVal`),
+    (ii) reachable object graph (`reachLive`, `reachObjTy`, `reachSlots`), and
+    (iii) weak-control-block upgrade outcomes (`weakUpgradeOutcome cb = some o` iff live CB
+          targeting `o`, `none` iff invalidated or unallocated). -/
+structure SourceExecObs where
+  retVal : SourceReturnObs
+  reachLive : ObjId → Prop
+  reachObjTy : ObjId → Option TypeId
+  reachSlots : ObjId → SlotId → Option Val
+  weakUpgradeOutcome : WeakId → Option ObjId
+
+/-- Extract the source-level observable outcome from a `SourceExecState`. -/
+def SourceExecState.toObs (sst : SourceExecState) : SourceExecObs where
+  retVal := sst.returned
+  reachLive := SourceReach sst.heap
+  reachObjTy := fun o => if sst.heap.liveObjs o then some (sst.heap.objTy o) else none
+  reachSlots := sst.heap.slots
+  weakUpgradeOutcome := fun cb =>
+    match sst.heap.weakCB cb with
+    | some (some o) => some o
+    | _ => none
+
+/-- Source-level observable equivalence modulo abstract object-identity bijection `ρ : ObjRenaming`:
+    strictly equates concrete scalars (`CoreVal.scalar n`) and `CoreVal.null`, equates object
+    identities only modulo `ρ` (forbidding raw numeric address inspection), and equates
+    weak-control-block upgrade outcomes modulo `ρ`. -/
+structure SourceExecObsIso (ρ : ObjRenaming) (obs₁ obs₂ : SourceExecObs) : Prop where
+  retVal_iso : obs₁.retVal.map (CoreVal.rename ρ) = obs₂.retVal
+  reachLive_iff : ∀ o, obs₁.reachLive o ↔ obs₂.reachLive (ρ.fwd o)
+  reachObjTy_eq : ∀ o, obs₁.reachLive o → obs₁.reachObjTy o = obs₂.reachObjTy (ρ.fwd o)
+  reachSlots_iso : ∀ o s, obs₁.reachLive o →
+    (obs₁.reachSlots o s).map (renameVal ρ) = obs₂.reachSlots (ρ.fwd o) s
+  weakUpgrade_iso : ∀ cb, (obs₁.weakUpgradeOutcome cb).map ρ.fwd = obs₂.weakUpgradeOutcome cb
+
+theorem SourceExecObsIso.refl (obs : SourceExecObs) : SourceExecObsIso ObjRenaming.id obs obs where
+  retVal_iso := by cases obs.retVal with | none => rfl | some v => simp [CoreVal.rename_id]
+  reachLive_iff := fun _ => Iff.rfl
+  reachObjTy_eq := fun _ _ => rfl
+  reachSlots_iso := fun o s _ => by
+    change (obs.reachSlots o s).map (renameVal ObjRenaming.id) = obs.reachSlots o s
+    cases obs.reachSlots o s with
+    | none => rfl
+    | some v => simp [renameVal_id]
+  weakUpgrade_iso := fun cb => by cases h : obs.weakUpgradeOutcome cb <;> rfl
+
+theorem SourceExecObsIso.scalar_iff {ρ : ObjRenaming} {obs₁ obs₂ : SourceExecObs}
+    (h : SourceExecObsIso ρ obs₁ obs₂) (n : Int) :
+    obs₁.retVal = some (.scalar n) ↔ obs₂.retVal = some (.scalar n) := by
+  have hr := h.retVal_iso
+  constructor
+  · intro h1; rw [h1] at hr; simpa [CoreVal.rename] using hr.symm
+  · intro h2; rw [h2] at hr
+    cases h1 : obs₁.retVal with
+    | none => simp [h1] at hr
+    | some v =>
+      rw [h1] at hr; simp only [Option.map_some, Option.some.injEq] at hr
+      cases v <;> simp [CoreVal.rename] at hr
+      subst hr; rfl
+
+theorem SourceExecObsIso.null_iff {ρ : ObjRenaming} {obs₁ obs₂ : SourceExecObs}
+    (h : SourceExecObsIso ρ obs₁ obs₂) :
+    obs₁.retVal = some .null ↔ obs₂.retVal = some .null := by
+  have hr := h.retVal_iso
+  constructor
+  · intro h1; rw [h1] at hr; simpa [CoreVal.rename] using hr.symm
+  · intro h2; rw [h2] at hr
+    cases h1 : obs₁.retVal with
+    | none => simp [h1] at hr
+    | some v =>
+      rw [h1] at hr; simp only [Option.map_some, Option.some.injEq] at hr
+      cases v <;> simp [CoreVal.rename] at hr
+      rfl
+
+theorem SourceExecObsIso.weakUpgrade_isSome_iff {ρ : ObjRenaming} {obs₁ obs₂ : SourceExecObs}
+    (h : SourceExecObsIso ρ obs₁ obs₂) (cb : WeakId) :
+    (obs₁.weakUpgradeOutcome cb).isSome ↔ (obs₂.weakUpgradeOutcome cb).isSome := by
+  rw [← h.weakUpgrade_iso cb]; simp
+
+/-- `WF`-independent source-level weak-reference observation specification `O_spec^src(fn, sst0)`:
+    an observable outcome `obs` is permitted iff some legal `SourceCoreTrace` starting at `sst0`
+    halts with an observation isomorphic to `obs` modulo an abstract object bijection `ρ`. -/
+def SourceSpecObsSet (strongSlots : TypeId → List SlotId) (srcOracle : SourceCallOracle)
+    (fn : CoreFunction) (sst0 : SourceExecState) (obs : SourceExecObs) : Prop :=
+  ∃ str sst_f ρ,
+    SourceCoreTrace strongSlots srcOracle fn str ∧
+    str.head? = some sst0 ∧
+    str.getLast? = some sst_f ∧
+    sst_f.returned.isSome = true ∧
+    SourceExecObsIso ρ (SourceExecState.toObs sst_f) obs
+
+/-! ### 11.3 Projection `projectToSourceHeap` & Reachability Equivalence -/
+
+/-- Erasure projection from runtime `SafeState` to `SourceHeapState`, erasing `rc`, `inWitness`,
+    `sNew`, `sOld`, and `allocCtr` (retaining only live domain, ARC bit, static type, strong
+    pointer slots, program roots, and weak CB targets). -/
+def projectToSourceHeap (TG : TypeGraph) (σ : SafeState) : SourceHeapState where
+  liveObjs := fun o => decide (o ∈ σ.liveIds)
+  isArcObj := fun o => σ.isArc o
+  objTy := fun o => match σ.heap o with | some r => r.ty | none => 0
+  slots := fun o s => match σ.heap o with
+    | some r => if s ∈ TG.strongSlots r.ty then r.slots s else none
+    | none => none
+  roots := σ.roots
+  weakCB := fun cb => (σ.weakCB cb).map WeakRecord.target
+
+/-- Erasure projection from runtime `ExecState` to `SourceExecState`. -/
+def projectToSourceExec (TG : TypeGraph) (st : ExecState) : SourceExecState where
+  blk := st.blk
+  idx := st.idx
+  regs := st.regs
+  ownedMult := st.ownedMult
+  extRoots := st.extRoots
+  weakTys := st.weakTys
+  heap := projectToSourceHeap TG st.heap
+  nextObj := st.nextObj
+  nextWeak := st.nextWeak
+  returned := st.returned
+
+/-- Projected source-level call oracle corresponding to a runtime `CallOracle`. -/
+def projectCallOracle (TG : TypeGraph) (oracle : CallOracle) : SourceCallOracle :=
+  fun fid args abi retTy pre post =>
+    ∃ σ σ',
+      projectToSourceHeap TG σ = pre.1 ∧
+      projectToSourceHeap TG σ' = post.1 ∧
+      oracle fid args abi retTy (σ, pre.2.1, pre.2.2.1, pre.2.2.2.1, pre.2.2.2.2)
+        (σ', post.2.1, post.2.2.1, post.2.2.2.1, post.2.2.2.2)
+
+/-- Checked runtime observation set `O_checked(fn, st0)` projected to `SourceExecObs`. -/
+def CheckedObsSet (TG : TypeGraph) (oracle : CallOracle) (fn : CoreFunction)
+    (st0 : ExecState) (obs : SourceExecObs) : Prop :=
+  ∃ tr st_f,
+    CoreTrace TG oracle true fn tr ∧
+    tr.head? = some st0 ∧
+    tr.getLast? = some st_f ∧
+    st_f.returned.isSome = true ∧
+    obs = SourceExecState.toObs (projectToSourceExec TG st_f)
+
+private theorem sourceEdge_project_iff (TG : TypeGraph) (σ : SafeState) (u : ObjId) (s : SlotId) (v : ObjId) :
+    SourceEdge (projectToSourceHeap TG σ) u s v ↔ ⟨u, s, v⟩ ∈ (σ.G_heap TG).edges := by
+  unfold SourceEdge projectToSourceHeap
+  simp only [decide_eq_true_eq]
+  change (u ∈ σ.liveIds ∧ _ ∧ v ∈ σ.liveIds) ↔ ⟨u, s, v⟩ ∈ σ.heapEdges TG
+  rw [SafeState.mem_heapEdges_iff]
+  constructor
+  · rintro ⟨hu, hslot, hv⟩
+    cases hru : σ.heap u with
+    | none => rw [hru] at hslot; cases hslot
+    | some r =>
+      rw [hru] at hslot; dsimp only at hslot
+      by_cases hs : s ∈ TG.strongSlots r.ty
+      · simp only [hs, ite_true] at hslot
+        exact ⟨r, rfl, hs, hslot, hv⟩
+      · simp [hs] at hslot
+  · rintro ⟨r, hru, hs, hval, hv⟩
+    exact ⟨(σ.heap_dom u).mp (by simp [hru]), by simp [hru, hs, hval], hv⟩
+
+/-- **Reachability Projection Equivalence (`wf_reach_iff_sourceReach`)**:
+    Under `WF TG σ`, runtime heap reachability `SafeState.Reach_heap TG σ o` coincides
+    exactly with pure source-level strong reachability `SourceReach (projectToSourceHeap TG σ) o`. -/
+theorem wf_reach_iff_sourceReach {TG : TypeGraph} {σ : SafeState} (_hwf : WF TG σ) (o : ObjId) :
+    SafeState.Reach_heap TG σ o ↔ SourceReach (projectToSourceHeap TG σ) o := by
+  have hpath_mp : ∀ a b, Reach (σ.G_heap TG) a b → SourcePath (projectToSourceHeap TG σ) a b := by
+    intro a b hr
+    induction hr with
+    | refl => exact SourcePath.refl _
+    | step hadj _ ih =>
+      obtain ⟨e, he, hsrc, hdst⟩ := hadj
+      cases e with | mk src slot dst =>
+      dsimp only at hsrc hdst; subst hsrc; subst hdst
+      exact SourcePath.step ((sourceEdge_project_iff TG σ src slot dst).mpr he) ih
+  have hpath_mpr : ∀ a b, SourcePath (projectToSourceHeap TG σ) a b → Reach (σ.G_heap TG) a b := by
+    intro a b hp
+    induction hp with
+    | refl => exact Reach.refl _
+    | @step u v w s he _ ih =>
+      have he' := (sourceEdge_project_iff TG σ u s v).mp he
+      exact Reach.step ⟨⟨u, s, v⟩, he', rfl, rfl⟩ ih
+  unfold SafeState.Reach_heap ReachSet SafeState.rootSupp SourceReach
+  change (o ∈ σ.liveIds ∧ ∃ r, σ.roots r ≥ 1 ∧ Reach (σ.G_heap TG) r o) ↔
+    (decide (o ∈ σ.liveIds) = true ∧ ∃ r, σ.roots r ≥ 1 ∧ SourcePath (projectToSourceHeap TG σ) r o)
+  simp only [decide_eq_true_eq]
+  constructor
+  · rintro ⟨hl, r, hr, hp⟩; exact ⟨hl, r, hr, hpath_mp r o hp⟩
+  · rintro ⟨hl, r, hr, hp⟩; exact ⟨hl, r, hr, hpath_mpr r o hp⟩
+
+/-! ### 11.4 Projection of Mutator & Collector Steps to `SourceCoreStep` and `SourceReclaimClosedUnreach` -/
+
+private theorem projectToSourceHeap_incRoot (TG : TypeGraph) (σ : SafeState) (o : ObjId) :
+    projectToSourceHeap TG (σ.incRoot o) = (projectToSourceHeap TG σ).incRoot o :=
+  rfl
+
+private theorem projectToSourceHeap_decRoot (TG : TypeGraph) (σ : SafeState) (o : ObjId) :
+    projectToSourceHeap TG (σ.decRoot o) = (projectToSourceHeap TG σ).decRoot o :=
+  rfl
+
+private theorem projectToSourceHeap_setRc (TG : TypeGraph) (σ : SafeState) (o : ObjId) (k : Nat) :
+    projectToSourceHeap TG (σ.setRc o k) = projectToSourceHeap TG σ := by
+  unfold projectToSourceHeap SafeState.setRc SafeState.updateObj
+  dsimp only
+  congr 1
+  · funext x; unfold SafeState.isArc
+    by_cases h : x = o
+    · subst h; simp only [ite_true]; cases σ.heap x <;> rfl
+    · simp [h]
+  · funext x
+    by_cases h : x = o
+    · subst h; simp only [ite_true]; cases σ.heap x <;> rfl
+    · simp [h]
+  · funext x s
+    by_cases h : x = o
+    · subst h; simp only [ite_true]; cases σ.heap x <;> rfl
+    · simp [h]
+
+private theorem projectToSourceHeap_recordWitness (TG : TypeGraph) (σ : SafeState) (u : ObjId) :
+    projectToSourceHeap TG (σ.recordWitness u) = projectToSourceHeap TG σ := by
+  unfold SafeState.recordWitness
+  split
+  · rfl
+  · unfold projectToSourceHeap SafeState.updateObj
+    dsimp only
+    congr 1
+    · funext x; unfold SafeState.isArc
+      by_cases h : x = u
+      · subst h; simp only [ite_true]; cases σ.heap x <;> rfl
+      · simp [h]
+    · funext x
+      by_cases h : x = u
+      · subst h; simp only [ite_true]; cases σ.heap x <;> rfl
+      · simp [h]
+    · funext x s
+      by_cases h : x = u
+      · subst h; simp only [ite_true]; cases σ.heap x <;> rfl
+      · simp [h]
+
+private theorem projectToSourceHeap_micro5 (TG : TypeGraph) (σ : SafeState) (u : ObjId) (y : Val)
+    (π : StoreBarrierPolicy) :
+    projectToSourceHeap TG (micro5_witnessBarrier TG σ u y π) = projectToSourceHeap TG σ := by
+  unfold micro5_witnessBarrier
+  cases π with
+  | elide => rfl
+  | barrier =>
+    cases y with
+    | null | scalar => rfl
+    | ptr _ =>
+      dsimp only
+      split
+      · exact projectToSourceHeap_recordWitness TG σ u
+      · rfl
+
+private theorem projectToSourceHeap_micro1_copy (TG : TypeGraph) (σ : SafeState) (y : Val) :
+    projectToSourceHeap TG (micro1_copy σ y) = projectToSourceHeap TG σ := by
+  unfold micro1_copy
+  cases y with
+  | null | scalar => rfl
+  | ptr v =>
+    dsimp only
+    split
+    · next rv _ =>
+      by_cases hi : rv.immortal
+      · simp [hi]
+      · simp only [hi, Bool.false_eq_true, ite_false]
+        exact projectToSourceHeap_setRc TG σ v (rv.rc + 1)
+    · rfl
+
+private theorem projectToSourceHeap_execAddRoot (TG : TypeGraph) (σ : SafeState) (o : ObjId) :
+    projectToSourceHeap TG (execAddRoot σ o) = (projectToSourceHeap TG σ).incRoot o := by
+  unfold execAddRoot
+  dsimp only
+  split
+  · next ro _ =>
+    by_cases hi : ro.immortal
+    · simp [hi]; rfl
+    · simp only [hi, Bool.false_eq_true, ite_false]
+      exact projectToSourceHeap_setRc TG (σ.incRoot o) o (ro.rc + 1)
+  · rfl
+
+private theorem projectToSourceHeap_setSlot {TG : TypeGraph} {σ : SafeState}
+    (hdom : ∀ o r, σ.heap o = some r → ∀ s, (r.slots s).isSome ↔ s ∈ TG.strongSlots r.ty)
+    (u : ObjId) (slot : SlotId) (y : Val) :
+    projectToSourceHeap TG (σ.setSlot u slot y) = (projectToSourceHeap TG σ).setSlot u slot y := by
+  have hlive_eq : (projectToSourceHeap TG (σ.setSlot u slot y)).liveObjs =
+      ((projectToSourceHeap TG σ).setSlot u slot y).liveObjs := by
+    unfold SourceHeapState.setSlot; split <;> rfl
+  have harc_eq : (projectToSourceHeap TG (σ.setSlot u slot y)).isArcObj =
+      ((projectToSourceHeap TG σ).setSlot u slot y).isArcObj := by
+    funext x
+    have h1 : (projectToSourceHeap TG (σ.setSlot u slot y)).isArcObj x = (projectToSourceHeap TG σ).isArcObj x := by
+      unfold projectToSourceHeap SafeState.isArc SafeState.setSlot SafeState.updateObj; dsimp only
+      by_cases hx : x = u
+      · subst hx; simp only [ite_true]; cases σ.heap x <;> rfl
+      · simp [hx]
+    have h2 : ((projectToSourceHeap TG σ).setSlot u slot y).isArcObj x = (projectToSourceHeap TG σ).isArcObj x := by
+      unfold SourceHeapState.setSlot; split <;> rfl
+    exact h1.trans h2.symm
+  have hty_eq : (projectToSourceHeap TG (σ.setSlot u slot y)).objTy =
+      ((projectToSourceHeap TG σ).setSlot u slot y).objTy := by
+    funext x
+    have h1 : (projectToSourceHeap TG (σ.setSlot u slot y)).objTy x = (projectToSourceHeap TG σ).objTy x := by
+      unfold projectToSourceHeap SafeState.setSlot SafeState.updateObj; dsimp only
+      by_cases hx : x = u
+      · subst hx; simp only [ite_true]; cases σ.heap x <;> rfl
+      · simp [hx]
+    have h2 : ((projectToSourceHeap TG σ).setSlot u slot y).objTy x = (projectToSourceHeap TG σ).objTy x := by
+      unfold SourceHeapState.setSlot; split <;> rfl
+    exact h1.trans h2.symm
+  have hrt_eq : (projectToSourceHeap TG (σ.setSlot u slot y)).roots =
+      ((projectToSourceHeap TG σ).setSlot u slot y).roots := by
+    unfold SourceHeapState.setSlot; split <;> rfl
+  have hwb_eq : (projectToSourceHeap TG (σ.setSlot u slot y)).weakCB =
+      ((projectToSourceHeap TG σ).setSlot u slot y).weakCB := by
+    unfold SourceHeapState.setSlot; split <;> rfl
+  have hsl_eq : (projectToSourceHeap TG (σ.setSlot u slot y)).slots =
+      ((projectToSourceHeap TG σ).setSlot u slot y).slots := by
+    funext x s
+    unfold SourceHeapState.setSlot projectToSourceHeap SafeState.setSlot SafeState.updateObj
+    dsimp only
+    by_cases hnone : σ.heap u = none
+    · have hnot : u ∉ σ.liveIds := fun hm => by have := (σ.heap_dom u).mpr hm; simp [hnone] at this
+      simp only [hnot, decide_false, Bool.false_and, Bool.false_eq_true, ite_false]
+      by_cases hx : x = u
+      · subst hx; simp [hnone]
+      · simp [hx]
+    · obtain ⟨ru, hu⟩ := Option.ne_none_iff_exists'.mp hnone
+      have hmem : u ∈ σ.liveIds := (σ.heap_dom u).mp (by simp [hu])
+      by_cases hs : slot ∈ TG.strongSlots ru.ty
+      · have hsome : (ru.slots slot).isSome = true := (hdom u ru hu slot).mpr hs
+        simp only [hmem, decide_true, Bool.true_and, hu, hs, ite_true, hsome]
+        by_cases hx : x = u
+        · subst hx
+          by_cases hss : s = slot
+          · subst hss; simp [hs]
+          · simp [hu, hss]
+        · simp [hx]
+      · simp only [hmem, decide_true, Bool.true_and, hu, hs, ite_false, Option.isSome_none, Bool.false_eq_true]
+        by_cases hx : x = u
+        · subst hx
+          by_cases hss : s = slot
+          · subst hss; simp [hu, hs]
+          · simp [hu, hss]
+        · simp [hx]
+  cases hL : projectToSourceHeap TG (σ.setSlot u slot y)
+  cases hR : (projectToSourceHeap TG σ).setSlot u slot y
+  rw [hL, hR] at hlive_eq harc_eq hty_eq hsl_eq hrt_eq hwb_eq
+  dsimp only at hlive_eq harc_eq hty_eq hsl_eq hrt_eq hwb_eq
+  subst hlive_eq; subst harc_eq; subst hty_eq; subst hsl_eq; subst hrt_eq; subst hwb_eq
+  rfl
+
+private theorem projectToSourceHeap_execAlloc (TG : TypeGraph) (σ : SafeState)
+    (o : ObjId) (hfresh : o ∉ σ.liveIds) (t : TypeId) :
+    projectToSourceHeap TG (execAlloc TG σ o hfresh t) =
+      (projectToSourceHeap TG σ).alloc TG.strongSlots o t := by
+  unfold projectToSourceHeap execAlloc SourceHeapState.alloc
+  dsimp only
+  congr 1
+  · funext x
+    by_cases h : x = o
+    · subst h; simp
+    · simp [h]
+  · funext x; unfold SafeState.isArc
+    by_cases h : x = o
+    · subst h; simp
+    · simp [h]
+  · funext x
+    by_cases h : x = o
+    · subst h; simp
+    · simp [h]
+  · funext x s
+    by_cases h : x = o
+    · subst h
+      by_cases hs : s ∈ TG.strongSlots t <;> simp [hs]
+    · simp [h]
+
+/-- Clean projection properties for `cascadeReleaseFuel` (requires only `q ∈ liveIds → isArc q = true`,
+    handling self-looping `z ∈ arcChildren TG σ z` cleanly without `PreReleaseWF`!). -/
+private theorem cascadeReleaseFuel_proj_props {TG : TypeGraph} :
+    ∀ fuel (σ : SafeState) (Q popped : List ObjId) (pops frees : Nat),
+      (∀ q ∈ Q, q ∈ σ.liveIds → σ.isArc q = true) →
+      let σ' := (cascadeReleaseFuel TG fuel σ Q popped pops frees).1
+      (∀ o, o ∈ σ'.liveIds → o ∈ σ.liveIds) ∧
+      (∀ o, o ∈ σ.liveIds → o ∉ σ'.liveIds → σ.isArc o = true) ∧
+      (∀ o, o ∈ σ'.liveIds → ∀ r', σ'.heap o = some r' →
+        ∃ r, σ.heap o = some r ∧ r'.ty = r.ty ∧ r'.immortal = r.immortal ∧ r'.slots = r.slots) ∧
+      σ'.roots = σ.roots ∧
+      (∀ cb, σ.weakCB cb = none → σ'.weakCB cb = none) ∧
+      (∀ cb wr, σ.weakCB cb = some wr → wr.target = none → σ'.weakCB cb = some wr) ∧
+      (∀ cb wr o, σ.weakCB cb = some wr → wr.target = some o →
+        ((o ∈ σ.liveIds ∧ o ∉ σ'.liveIds) → σ'.weakCB cb = some { wr with target := none }) ∧
+        (¬ (o ∈ σ.liveIds ∧ o ∉ σ'.liveIds) → σ'.weakCB cb = some wr)) := by
+  intro fuel
+  induction fuel with
+  | zero =>
+    intro σ _ _ _ _ _
+    exact ⟨fun _ h => h, fun _ h1 h2 => absurd h1 h2,
+      fun _ _ r' hr' => ⟨r', hr', rfl, rfl, rfl⟩, rfl,
+      fun _ h => h, fun _ _ h _ => h,
+      fun _ _ _ h _ => ⟨fun ⟨h1, h2⟩ => absurd h1 h2, fun _ => h⟩⟩
+  | succ fuel ih =>
+    intro σ Q popped pops frees hQ
+    cases Q with
+    | nil =>
+      exact ⟨fun _ h => h, fun _ h1 h2 => absurd h1 h2,
+        fun _ _ r' hr' => ⟨r', hr', rfl, rfl, rfl⟩, rfl,
+        fun _ h => h, fun _ _ h _ => h,
+        fun _ _ _ h _ => ⟨fun ⟨h1, h2⟩ => absurd h1 h2, fun _ => h⟩⟩
+    | cons z rest =>
+      unfold cascadeReleaseFuel cascadeStep
+      dsimp only
+      have hQ_rest : ∀ q ∈ rest, q ∈ σ.liveIds → σ.isArc q = true :=
+        fun q hq hl => hQ q (List.mem_cons_of_mem z hq) hl
+      split
+      · exact ih σ rest (z :: popped) (pops + 1) frees hQ_rest
+      · next rz hrz =>
+        have hz_live : z ∈ σ.liveIds := (σ.heap_dom z).mp (by simp [hrz])
+        by_cases hgt : rz.rc > 1
+        · simp only [hgt, ite_true]
+          have hset_isArc : ∀ q, (σ.setRc z (rz.rc - 1)).isArc q = σ.isArc q := by
+            intro q; unfold SafeState.isArc SafeState.setRc SafeState.updateObj; dsimp only
+            by_cases hqz : q = z
+            · subst hqz; simp only [ite_true]; cases σ.heap q <;> rfl
+            · simp [hqz]
+          have hQ1 : ∀ q ∈ rest, q ∈ (σ.setRc z (rz.rc - 1)).liveIds → (σ.setRc z (rz.rc - 1)).isArc q = true := by
+            intro q hq hl; rw [hset_isArc]; exact hQ_rest q hq hl
+          have ⟨hsub, harc, hsurv, hrt, hwn, hwi, hwl⟩ := ih (σ.setRc z (rz.rc - 1)) rest (z :: popped) (pops + 1) frees hQ1
+          refine ⟨hsub, fun o ho hno => by have := harc o ho hno; rwa [hset_isArc] at this,
+            fun o ho r' hr' => by
+              obtain ⟨r1, hr1, hty, himm, hsl⟩ := hsurv o ho r' hr'
+              simp only [SafeState.setRc, SafeState.updateObj] at hr1
+              by_cases hoz : o = z
+              · subst hoz; simp only [ite_true, hrz, Option.map_some, Option.some.injEq] at hr1
+                subst hr1; exact ⟨rz, hrz, hty, himm, hsl⟩
+              · simp only [hoz, ite_false] at hr1; exact ⟨r1, hr1, hty, himm, hsl⟩,
+            hrt, hwn, hwi, hwl⟩
+        · simp only [hgt, ite_false]
+          have hz_arc : σ.isArc z = true := hQ z (List.mem_cons_self ..) hz_live
+          have hQ1 : ∀ q ∈ SafeState.arcChildren TG σ z ++ rest,
+              q ∈ (σ.deleteObj z).liveIds → (σ.deleteObj z).isArc q = true := by
+            intro q hq hl
+            simp only [SafeState.deleteObj, List.mem_filter, decide_eq_true_eq] at hl
+            have hq_arc : σ.isArc q = true := by
+              rcases List.mem_append.mp hq with hc | hr
+              · exact SafeState.arcChildren_mem_isArc hc
+              · exact hQ_rest q hr hl.1
+            unfold SafeState.isArc SafeState.deleteObj
+            dsimp only
+            simp only [hl.2, ite_false]
+            exact hq_arc
+          have ⟨hsub, harc, hsurv, hrt, hwn, hwi, hwl⟩ :=
+            ih (σ.deleteObj z) (SafeState.arcChildren TG σ z ++ rest) (z :: popped) (pops + 1) (frees + 1) hQ1
+          have hsub' : ∀ o, o ∈ (cascadeReleaseFuel TG fuel (σ.deleteObj z)
+              (SafeState.arcChildren TG σ z ++ rest) (z :: popped) (pops + 1) (frees + 1)).1.liveIds →
+              o ∈ σ.liveIds := fun o ho =>
+            (List.mem_filter.mp (hsub o ho)).1
+          have hz_dead : z ∉ (cascadeReleaseFuel TG fuel (σ.deleteObj z)
+              (SafeState.arcChildren TG σ z ++ rest) (z :: popped) (pops + 1) (frees + 1)).1.liveIds := fun hm =>
+            (decide_eq_true_eq.mp (List.mem_filter.mp (hsub z hm)).2) rfl
+          refine ⟨hsub', ?_, ?_, hrt, ?_, ?_, ?_⟩
+          · intro o ho hno
+            by_cases hoz : o = z
+            · subst hoz; exact hz_arc
+            · have ho1 : o ∈ (σ.deleteObj z).liveIds :=
+                List.mem_filter.mpr ⟨ho, decide_eq_true_eq.mpr hoz⟩
+              have ha1 := harc o ho1 hno
+              unfold SafeState.isArc SafeState.deleteObj at ha1
+              dsimp only at ha1
+              simp only [hoz, ite_false] at ha1
+              exact ha1
+          · intro o ho r' hr'
+            have ho1 := hsub o ho
+            obtain ⟨r1, hr1, hty, himm, hsl⟩ := hsurv o ho r' hr'
+            have hoz : o ≠ z := decide_eq_true_eq.mp (List.mem_filter.mp ho1).2
+            simp only [SafeState.deleteObj, hoz, ite_false] at hr1
+            exact ⟨r1, hr1, hty, himm, hsl⟩
+          · intro cb hcb
+            apply hwn cb
+            simp [SafeState.deleteObj, hcb]
+          · intro cb wr hcb htar
+            apply hwi cb wr
+            · simp [SafeState.deleteObj, hcb, htar]
+            · exact htar
+          · intro cb wr o hcb htar
+            by_cases hoz : o = z
+            · subst hoz
+              have hdel_cb : (σ.deleteObj o).weakCB cb = some { wr with target := none } := by
+                simp [SafeState.deleteObj, hcb, htar]
+              have hfin := hwi cb { wr with target := none } hdel_cb rfl
+              exact ⟨fun _ => hfin, fun hnot => absurd ⟨hz_live, hz_dead⟩ hnot⟩
+            · have hdel_cb : (σ.deleteObj z).weakCB cb = some wr := by
+                simp [SafeState.deleteObj, hcb, htar, hoz]
+              have ⟨h1, h2⟩ := hwl cb wr o hdel_cb htar
+              refine ⟨fun ⟨ho_l, ho_nl⟩ => h1 ⟨List.mem_filter.mpr ⟨ho_l, decide_eq_true_eq.mpr hoz⟩, ho_nl⟩,
+                fun hnot => h2 (fun ⟨ho1, ho_nl⟩ => hnot ⟨(List.mem_filter.mp ho1).1, ho_nl⟩)⟩
+
+/-- Core projection theorem for `cascadeRelease`: given ONLY `WF TG σ'` (or `slots_dom`,
+    `i3_root_closure`, `i3_heap_closure` on `σ'`) and `∀ q ∈ Q, q ∈ σ.liveIds → σ.isArc q = true`,
+    `cascadeRelease TG σ Q` projects to `SourceReclaimClosedUnreach` on its freed set `X`! -/
+private theorem cascadeRelease_projects_to_reclaim {TG : TypeGraph} {σ : SafeState} {Q : List ObjId}
+    (hQ : ∀ q ∈ Q, q ∈ σ.liveIds → σ.isArc q = true)
+    (hroot' : ∀ o, (cascadeRelease TG σ Q).1.roots o ≥ 1 → o ∈ (cascadeRelease TG σ Q).1.liveIds)
+    (hheap' : ∀ o r s v, (cascadeRelease TG σ Q).1.heap o = some r → s ∈ TG.strongSlots r.ty →
+      r.slots s = some (Val.ptr v) → v ∈ (cascadeRelease TG σ Q).1.liveIds) :
+    let σ' := (cascadeRelease TG σ Q).1
+    SourceReclaimClosedUnreach (projectToSourceHeap TG σ)
+      (fun o => o ∈ σ.liveIds ∧ o ∉ σ'.liveIds) (projectToSourceHeap TG σ') := by
+  intro σ'
+  obtain ⟨hsub, harc, hsurv, hrt, hwn, hwi, hwl⟩ :=
+    cascadeReleaseFuel_proj_props (Q.length + (σ.G_heap TG).edges.length) σ Q [] 0 0 hQ
+  have hinc : ∀ u s v, (projectToSourceHeap TG σ).liveObjs u = true →
+      (projectToSourceHeap TG σ).slots u s = some (Val.ptr v) →
+      (v ∈ σ.liveIds ∧ v ∉ σ'.liveIds) → (u ∈ σ.liveIds ∧ u ∉ σ'.liveIds) := by
+    intro u s v hu hsl ⟨_, hv_dead⟩
+    have hu_live : u ∈ σ.liveIds := decide_eq_true_eq.mp hu
+    refine ⟨hu_live, fun hu' => hv_dead ?_⟩
+    have hsome' : (σ'.heap u).isSome := (σ'.heap_dom u).mpr hu'
+    cases hru' : σ'.heap u with
+    | none => simp [hru'] at hsome'
+    | some ru' =>
+      obtain ⟨ru, hru, hty, _, hslots⟩ := hsurv u hu' ru' hru'
+      unfold projectToSourceHeap at hsl; dsimp only at hsl; rw [hru] at hsl
+      by_cases hs : s ∈ TG.strongSlots ru.ty
+      · simp only [hs, ite_true] at hsl
+        exact hheap' u ru' s v hru' (hty ▸ hs) (hslots ▸ hsl)
+      · simp [hs] at hsl
+  have hreach_surv : ∀ o, SourceReach (projectToSourceHeap TG σ) o → o ∈ σ'.liveIds := by
+    rintro o ⟨_, r, hr, hp⟩
+    have hwalk : ∀ a b, SourcePath (projectToSourceHeap TG σ) a b → a ∈ σ'.liveIds → b ∈ σ'.liveIds := by
+      intro a b p
+      induction p with
+      | refl => exact id
+      | @step u v w s he _ ih =>
+        intro hu'
+        have hv' : v ∈ σ'.liveIds := by
+          by_cases hvm : v ∈ σ'.liveIds
+          · exact hvm
+          · exact absurd hu' (hinc u s v he.1 he.2.1 ⟨decide_eq_true_eq.mp he.2.2, hvm⟩).2
+        exact ih hv'
+    exact hwalk r o hp (hroot' r (hrt ▸ hr))
+  refine {
+    reclaim_live := fun o ⟨hl, _⟩ => decide_eq_true_eq.mpr hl
+    reclaim_arc := fun o ⟨hl, hnl⟩ => harc o hl hnl
+    reclaim_unreach := fun o ⟨_, hnl⟩ hreach => hnl (hreach_surv o hreach)
+    incoming_closed := hinc
+    liveObjs_spec := fun o => by
+      unfold projectToSourceHeap; dsimp only; simp only [decide_eq_true_eq]
+      exact ⟨fun hm => ⟨hsub o hm, fun ⟨_, hnl⟩ => hnl hm⟩,
+        fun ⟨hl, hnot⟩ => Classical.byContradiction fun hnl => hnot ⟨hl, hnl⟩⟩
+    isArc_surv := fun o ho' => by
+      have hm' : o ∈ σ'.liveIds := decide_eq_true_eq.mp ho'
+      have hsome' := (σ'.heap_dom o).mpr hm'
+      cases hr' : σ'.heap o with
+      | none => simp [hr'] at hsome'
+      | some r' =>
+        obtain ⟨r, hr, _, himm, _⟩ := hsurv o hm' r' hr'
+        simp [projectToSourceHeap, SafeState.isArc, hr', hr, himm]
+    objTy_surv := fun o ho' => by
+      have hm' : o ∈ σ'.liveIds := decide_eq_true_eq.mp ho'
+      have hsome' := (σ'.heap_dom o).mpr hm'
+      cases hr' : σ'.heap o with
+      | none => simp [hr'] at hsome'
+      | some r' =>
+        obtain ⟨r, hr, hty, _, _⟩ := hsurv o hm' r' hr'
+        simp [projectToSourceHeap, hr', hr, hty]
+    slots_surv := fun o ho' => by
+      have hm' : o ∈ σ'.liveIds := decide_eq_true_eq.mp ho'
+      have hsome' := (σ'.heap_dom o).mpr hm'
+      cases hr' : σ'.heap o with
+      | none => simp [hr'] at hsome'
+      | some r' =>
+        obtain ⟨r, hr, hty, _, hsl⟩ := hsurv o hm' r' hr'
+        funext s; simp [projectToSourceHeap, hr', hr, hty, hsl]
+    dead_cleared := fun o ⟨_, hnl⟩ => by
+      have hnone : σ'.heap o = none := by
+        cases hh : σ'.heap o with
+        | none => rfl
+        | some _ => exact absurd ((σ'.heap_dom o).mp (by simp [hh])) hnl
+      refine ⟨by simp [projectToSourceHeap, SafeState.isArc, hnone],
+        by simp [projectToSourceHeap, hnone],
+        by funext s; simp [projectToSourceHeap, hnone]⟩
+    roots_eq := hrt
+    weakCB_none := fun cb hcb => by
+      unfold projectToSourceHeap at hcb ⊢; dsimp only at hcb ⊢
+      cases hc : σ.weakCB cb with
+      | none =>
+        have h1 : σ'.weakCB cb = none := hwn cb hc
+        rw [h1]; rfl
+      | some wr => simp [hc] at hcb
+    weakCB_inv := fun cb hcb => by
+      unfold projectToSourceHeap at hcb ⊢; dsimp only at hcb ⊢
+      cases hc : σ.weakCB cb with
+      | none => simp [hc] at hcb
+      | some wr =>
+        simp only [hc, Option.map_some, Option.some.injEq] at hcb
+        have h1 : σ'.weakCB cb = some wr := hwi cb wr hc hcb
+        rw [h1]; simp [hcb]
+    weakCB_live := fun cb o hcb => by
+      unfold projectToSourceHeap at hcb ⊢; dsimp only at hcb ⊢
+      cases hc : σ.weakCB cb with
+      | none => simp [hc] at hcb
+      | some wr =>
+        simp only [hc, Option.map_some, Option.some.injEq] at hcb
+        have ⟨h1, h2⟩ := hwl cb wr o hc hcb
+        refine ⟨fun hx => ?_, fun hnx => ?_⟩
+        · have h1' : σ'.weakCB cb = some { wr with target := none } := h1 hx
+          rw [h1']; rfl
+        · have h2' : σ'.weakCB cb = some wr := h2 hnx
+          rw [h2']; simp [hcb]
+  }
+
+/-- **Collector Projection Theorem (`multiRoundSoundSpec_projects_to_reclaim`)**:
+    Every collector transition satisfying `MultiRoundSoundSpec` (covering BOTH `minorGC TG U` and
+    `majorGC TG U` for ANY admissible `U : SurvivorOperator TG`) projects directly to an allowed
+    `SourceReclaimClosedUnreach` step on its freed unreachable ARC subset `X`! -/
+theorem multiRoundSoundSpec_projects_to_reclaim {TG : TypeGraph} {σ σ' : SafeState}
+    (hwf : WF TG σ) (hspec : MultiRoundSoundSpec TG σ σ') :
+    SourceReclaimClosedUnreach (projectToSourceHeap TG σ)
+      (fun o => o ∈ σ.liveIds ∧ o ∉ σ'.liveIds) (projectToSourceHeap TG σ') := by
+  have hinc : ∀ u s v, (projectToSourceHeap TG σ).liveObjs u = true →
+      (projectToSourceHeap TG σ).slots u s = some (Val.ptr v) →
+      (v ∈ σ.liveIds ∧ v ∉ σ'.liveIds) → (u ∈ σ.liveIds ∧ u ∉ σ'.liveIds) := by
+    intro u s v hu hsl ⟨_, hv_dead⟩
+    refine ⟨decide_eq_true_eq.mp hu, fun hu' => hv_dead ?_⟩
+    have hsome' := (σ'.heap_dom u).mpr hu'
+    cases hru' : σ'.heap u with
+    | none => simp [hru'] at hsome'
+    | some ru' =>
+      obtain ⟨ru, hru, hty, _, hslots, _⟩ := hspec.surv_pres u hu' ru' hru'
+      unfold projectToSourceHeap at hsl; dsimp only at hsl; rw [hru] at hsl
+      by_cases hs : s ∈ TG.strongSlots ru.ty
+      · simp only [hs, ite_true] at hsl
+        exact hspec.wf'.i3_heap_closure u ru' s v hru' (hty ▸ hs) (hslots ▸ hsl)
+      · simp [hs] at hsl
+  refine {
+    reclaim_live := fun o ⟨hl, _⟩ => decide_eq_true_eq.mpr hl
+    reclaim_arc := fun o ⟨hl, hnl⟩ => by
+      cases ha : σ.isArc o with
+      | true => exact ha
+      | false => exact absurd (hspec.immortal_survives o hl ha) hnl
+    reclaim_unreach := fun o ⟨_, hnl⟩ hreach =>
+      hnl (hspec.reach_sub_live o ((wf_reach_iff_sourceReach hwf o).mpr hreach))
+    incoming_closed := hinc
+    liveObjs_spec := fun o => by
+      unfold projectToSourceHeap; dsimp only; simp only [decide_eq_true_eq]
+      exact ⟨fun hm => ⟨hspec.sub.1 o hm, fun ⟨_, hnl⟩ => hnl hm⟩,
+        fun ⟨hl, hnot⟩ => Classical.byContradiction fun hnl => hnot ⟨hl, hnl⟩⟩
+    isArc_surv := fun o ho' => by
+      have hm' := decide_eq_true_eq.mp ho'
+      have hsome' := (σ'.heap_dom o).mpr hm'
+      cases hr' : σ'.heap o with
+      | none => simp [hr'] at hsome'
+      | some r' =>
+        obtain ⟨r, hr, _, himm, _, _⟩ := hspec.surv_pres o hm' r' hr'
+        simp [projectToSourceHeap, SafeState.isArc, hr', hr, himm]
+    objTy_surv := fun o ho' => by
+      have hm' := decide_eq_true_eq.mp ho'
+      have hsome' := (σ'.heap_dom o).mpr hm'
+      cases hr' : σ'.heap o with
+      | none => simp [hr'] at hsome'
+      | some r' =>
+        obtain ⟨r, hr, hty, _, _, _⟩ := hspec.surv_pres o hm' r' hr'
+        simp [projectToSourceHeap, hr', hr, hty]
+    slots_surv := fun o ho' => by
+      have hm' := decide_eq_true_eq.mp ho'
+      have hsome' := (σ'.heap_dom o).mpr hm'
+      cases hr' : σ'.heap o with
+      | none => simp [hr'] at hsome'
+      | some r' =>
+        obtain ⟨r, hr, hty, _, hsl, _⟩ := hspec.surv_pres o hm' r' hr'
+        funext s; simp [projectToSourceHeap, hr', hr, hty, hsl]
+    dead_cleared := fun o ⟨_, hnl⟩ => by
+      have hnone : σ'.heap o = none := by
+        cases hh : σ'.heap o with
+        | none => rfl
+        | some _ => exact absurd ((σ'.heap_dom o).mp (by simp [hh])) hnl
+      refine ⟨by simp [projectToSourceHeap, SafeState.isArc, hnone],
+        by simp [projectToSourceHeap, hnone],
+        by funext s; simp [projectToSourceHeap, hnone]⟩
+    roots_eq := hspec.roots_eq
+    weakCB_none := fun cb hcb => by
+      unfold projectToSourceHeap at hcb ⊢; dsimp only at hcb ⊢
+      cases hc : σ.weakCB cb with
+      | none => rw [hspec.weakCB_spec cb, hc]; rfl
+      | some wr => simp [hc] at hcb
+    weakCB_inv := fun cb hcb => by
+      unfold projectToSourceHeap at hcb ⊢; dsimp only at hcb ⊢
+      cases hc : σ.weakCB cb with
+      | none => simp [hc] at hcb
+      | some wr =>
+        simp only [hc, Option.map_some, Option.some.injEq] at hcb
+        rw [hspec.weakCB_spec cb, hc]; simp [hcb]
+    weakCB_live := fun cb o hcb => by
+      unfold projectToSourceHeap at hcb ⊢; dsimp only at hcb ⊢
+      cases hc : σ.weakCB cb with
+      | none => simp [hc] at hcb
+      | some wr =>
+        simp only [hc, Option.map_some, Option.some.injEq] at hcb
+        have ho_live : o ∈ σ.liveIds := SafeState.isArc_mem_liveIds ((hwf.i3_weak_closure cb wr hc).2 o hcb)
+        rw [hspec.weakCB_spec cb, hc]; simp only [Option.map_some, hcb]
+        exact ⟨fun ⟨_, hnl⟩ => by simp [hnl],
+          fun hnot => by
+            have hl' : o ∈ σ'.liveIds := Classical.byContradiction fun hnl => hnot ⟨ho_live, hnl⟩
+            simp [hl', hcb]⟩
+  }
+
+/-- Helper: `micro5_witnessBarrier` preserves `slots_dom`, `i3_root_closure`, and `i3_heap_closure`. -/
+private theorem wf_of_micro5_pre {TG : TypeGraph} {σ4 : SafeState} {u : ObjId} {y : Val}
+    {π : StoreBarrierPolicy} (hwf' : WF TG (micro5_witnessBarrier TG σ4 u y π)) :
+    (∀ o r, σ4.heap o = some r → ∀ s, (r.slots s).isSome ↔ s ∈ TG.strongSlots r.ty) ∧
+    (∀ o, σ4.roots o ≥ 1 → o ∈ σ4.liveIds) ∧
+    (∀ o r s v, σ4.heap o = some r → s ∈ TG.strongSlots r.ty → r.slots s = some (Val.ptr v) → v ∈ σ4.liveIds) := by
+  have heq : HeapWitnessEquiv TG σ4 (micro5_witnessBarrier TG σ4 u y π) :=
+    micro5_witnessBarrier_heapWitnessEquiv σ4 u y π
+  refine ⟨?_, ?_, ?_⟩
+  · intro o r hr s
+    have hsome' := (heq.heap_some_iff o).mp (by simp [hr])
+    cases hr' : (micro5_witnessBarrier TG σ4 u y π).heap o with
+    | none => simp [hr'] at hsome'
+    | some r' =>
+      have ⟨hty, _, _, hsl, _⟩ := heq.heap_obs o r r' hr hr'
+      rw [hsl, hty]; exact hwf'.slots_dom o r' hr' s
+  · intro o hrt
+    exact (heq.live_iff o).mpr (hwf'.i3_root_closure o (heq.roots_eq ▸ hrt))
+  · intro o r s v hr hs hval
+    have hsome' := (heq.heap_some_iff o).mp (by simp [hr])
+    cases hr' : (micro5_witnessBarrier TG σ4 u y π).heap o with
+    | none => simp [hr'] at hsome'
+    | some r' =>
+      have ⟨hty, _, _, hsl, _⟩ := heq.heap_obs o r r' hr hr'
+      exact (heq.live_iff v).mpr (hwf'.i3_heap_closure o r' s v hr' (hty ▸ hs) (hsl ▸ hval))
+
+/-- **Step Simulation Theorem (`coreStep_simulates_sourceCoreSteps`)**:
+    Every runtime `CoreStep` (mutator or collector, checked `elideMode = true` OR forced `elideMode = false`)
+    between `WF` states projects to 1 or 2 valid `WF`-independent `SourceCoreStep`s (a pure source
+    mutator step optionally followed by `SourceCoreStep.reclaim` on the cascade-freed subset, or a
+    single `SourceCoreStep.reclaim` for `minorGC`/`majorGC`). -/
+theorem coreStep_simulates_sourceCoreSteps {TG : TypeGraph} {oracle : CallOracle} {em : Bool}
+    {fn : CoreFunction} {st st' : ExecState}
+    (hwf : WF TG st.heap) (hwf' : WF TG st'.heap)
+    (hstep : CoreStep TG oracle em fn st st') :
+    SourceCoreStep TG.strongSlots (projectCallOracle TG oracle) fn
+      (projectToSourceExec TG st) (projectToSourceExec TG st') ∨
+    ∃ sst_mid,
+      SourceCoreStep TG.strongSlots (projectCallOracle TG oracle) fn
+        (projectToSourceExec TG st) sst_mid ∧
+      SourceCoreStep TG.strongSlots (projectCallOracle TG oracle) fn
+        sst_mid (projectToSourceExec TG st') := by
+  cases hstep with
+  | alloc hret hblk hinst hop hdst hfresh =>
+    left
+    have hf : (projectToSourceExec TG st).heap.liveObjs st.nextObj = false := by
+      simp [projectToSourceExec, projectToSourceHeap, hfresh]
+    have h := SourceCoreStep.alloc (strongSlots := TG.strongSlots) (srcOracle := projectCallOracle TG oracle)
+      (fn := fn) (sst := projectToSourceExec TG st) hret hblk hinst hop hdst hf
+    simpa [projectToSourceExec, projectToSourceHeap_execAlloc] using h
+  | copy hret hblk hinst hop hdst heval =>
+    left; exact SourceCoreStep.copy hret hblk hinst hop hdst heval
+  | move hret hblk hinst hop hdst heval =>
+    left; exact SourceCoreStep.move hret hblk hinst hop hdst heval
+  | borrow hret hblk hinst hop hdst heval =>
+    left; exact SourceCoreStep.borrow hret hblk hinst hop hdst heval
+  | retain hret hblk hinst hop heval =>
+    left
+    rename_i v
+    have h := SourceCoreStep.retain (strongSlots := TG.strongSlots) (srcOracle := projectCallOracle TG oracle)
+      (fn := fn) (sst := projectToSourceExec TG st) hret hblk hinst hop heval
+    have hhp : projectToSourceHeap TG (stepRetainHeap st.heap v) = (projectToSourceHeap TG st.heap).incRootCoreVal v := by
+      cases v with
+      | ptr o => exact projectToSourceHeap_execAddRoot TG st.heap o
+      | null | scalar _ | weak _ => rfl
+    simpa [projectToSourceExec, hhp] using h
+  | @release _ _ src v hret hblk hinst hop heval =>
+    cases v with
+    | null | scalar _ | weak _ =>
+      left
+      exact SourceCoreStep.release (strongSlots := TG.strongSlots) (srcOracle := projectCallOracle TG oracle)
+        (fn := fn) (sst := projectToSourceExec TG st) hret hblk hinst hop heval
+    | ptr o =>
+      right
+      let sst_mid : SourceExecState :=
+        { projectToSourceExec TG st with
+          idx := st.idx + 1
+          ownedMult := stepReleaseMult fn st.ownedMult src
+          heap := (projectToSourceHeap TG st.heap).decRoot o }
+      refine ⟨sst_mid,
+        SourceCoreStep.release (strongSlots := TG.strongSlots) (srcOracle := projectCallOracle TG oracle)
+          (fn := fn) (sst := projectToSourceExec TG st) hret hblk hinst hop heval, ?_⟩
+      change SourceCoreStep _ _ _ sst_mid { sst_mid with heap := projectToSourceHeap TG (execDropRoot TG st.heap o) }
+      unfold execDropRoot
+      dsimp only
+      by_cases harc : (st.heap.decRoot o).isArc o = true
+      · simp only [harc, ite_true]
+        have hrec := cascadeRelease_projects_to_reclaim (TG := TG) (σ := st.heap.decRoot o) (Q := [o])
+          (fun q hq _ => by simp at hq; subst hq; exact harc)
+          (by dsimp only [stepReleaseHeap, execDropRoot] at hwf'; simp only [harc, ite_true] at hwf'; exact hwf'.i3_root_closure)
+          (by dsimp only [stepReleaseHeap, execDropRoot] at hwf'; simp only [harc, ite_true] at hwf'; exact hwf'.i3_heap_closure)
+        exact SourceCoreStep.reclaim _ hret hrec
+      · simp only [harc]
+        exact SourceCoreStep.reclaim (fun _ => False) hret (SourceReclaimClosedUnreach.refl _)
+  | @fieldStorePtr _ _ recv val slot mode ann u yv hret hblk hinst hop hrecv hval =>
+    right
+    let sh1 := match mode with
+      | .copy => projectToSourceHeap TG st.heap
+      | .move => (projectToSourceHeap TG st.heap).decRootVal yv.toHeapVal
+    let sst_mid : SourceExecState :=
+      { projectToSourceExec TG st with
+        idx := st.idx + 1
+        ownedMult := stepFieldStoreMult fn st.ownedMult val mode
+        heap := sh1.setSlot u slot yv.toHeapVal }
+    refine ⟨sst_mid, SourceCoreStep.fieldStorePtr hret hblk hinst hop hrecv hval, ?_⟩
+    change SourceCoreStep _ _ _ sst_mid
+      { sst_mid with heap := projectToSourceHeap TG (stepFieldStorePtrHeap TG em st.heap u slot yv mode ann) }
+    have hstore_rec : ∀ (σ1 : SafeState) (π : StoreBarrierPolicy),
+        projectToSourceHeap TG σ1 = sh1 →
+        (∀ o r, σ1.heap o = some r → ∀ s, (r.slots s).isSome ↔ s ∈ TG.strongSlots r.ty) →
+        WF TG (micro5_witnessBarrier TG (micro4_releaseOld TG (micro3_overwrite σ1 u slot yv.toHeapVal) (micro2_loadOld σ1 u slot)) u yv.toHeapVal π) →
+        ∃ X, SourceReclaimClosedUnreach (sh1.setSlot u slot yv.toHeapVal) X
+          (projectToSourceHeap TG (micro5_witnessBarrier TG (micro4_releaseOld TG (micro3_overwrite σ1 u slot yv.toHeapVal) (micro2_loadOld σ1 u slot)) u yv.toHeapVal π)) := by
+      intro σ1 π hproj1 hdom1 hwf_fin
+      rw [projectToSourceHeap_micro5]
+      have ⟨_, hrt4, hhp4⟩ := wf_of_micro5_pre hwf_fin
+      have hproj3 : projectToSourceHeap TG (micro3_overwrite σ1 u slot yv.toHeapVal) = sh1.setSlot u slot yv.toHeapVal := by
+        rw [← hproj1]; exact projectToSourceHeap_setSlot hdom1 u slot yv.toHeapVal
+      unfold micro4_releaseOld at hrt4 hhp4 ⊢
+      cases hz : micro2_loadOld σ1 u slot with
+      | none => rw [hproj3]; exact ⟨fun _ => False, SourceReclaimClosedUnreach.refl _⟩
+      | some zv =>
+        cases zv with
+        | null | scalar => rw [hproj3]; exact ⟨fun _ => False, SourceReclaimClosedUnreach.refl _⟩
+        | ptr z =>
+          dsimp only at hrt4 hhp4 ⊢
+          by_cases harc : (micro3_overwrite σ1 u slot yv.toHeapVal).isArc z = true
+          · simp only [hz, harc, ite_true] at hrt4 hhp4 ⊢
+            rw [← hproj3]
+            exact ⟨_, cascadeRelease_projects_to_reclaim (fun q hq _ => by simp at hq; subst hq; exact harc) hrt4 hhp4⟩
+          · simp only [harc, Bool.false_eq_true, ite_false]; rw [hproj3]; exact ⟨fun _ => False, SourceReclaimClosedUnreach.refl _⟩
+    cases mode with
+    | copy =>
+      have hdom1 : ∀ o r, (micro1_copy st.heap yv.toHeapVal).heap o = some r → ∀ s, (r.slots s).isSome ↔ s ∈ TG.strongSlots r.ty := by
+        intro o r hr s
+        unfold micro1_copy at hr
+        cases hy : yv.toHeapVal with
+        | null | scalar => rw [hy] at hr; exact hwf.slots_dom o r hr s
+        | ptr v =>
+          rw [hy] at hr; dsimp only at hr
+          cases hv : st.heap.heap v with
+          | none => rw [hv] at hr; exact hwf.slots_dom o r hr s
+          | some rv =>
+            rw [hv] at hr; dsimp only at hr
+            by_cases hi : rv.immortal
+            · simp only [hi, ite_true] at hr; exact hwf.slots_dom o r hr s
+            · simp only [hi, Bool.false_eq_true, ite_false, SafeState.setRc, SafeState.updateObj] at hr
+              by_cases hov : o = v
+              · subst hov; simp only [ite_true, hv, Option.map_some, Option.some.injEq] at hr; subst hr
+                exact hwf.slots_dom o rv hv s
+              · simp only [hov, ite_false] at hr; exact hwf.slots_dom o r hr s
+      obtain ⟨X, hrec⟩ := hstore_rec (micro1_copy st.heap yv.toHeapVal) (effectiveStorePolicy em ann)
+        (projectToSourceHeap_micro1_copy TG st.heap yv.toHeapVal) hdom1 hwf'
+      exact SourceCoreStep.reclaim X hret hrec
+    | move =>
+      have hproj1 : projectToSourceHeap TG (micro1_move st.heap yv.toHeapVal) = sh1 := by
+        dsimp only [sh1]; cases yv.toHeapVal <;> rfl
+      have hdom1 : ∀ o r, (micro1_move st.heap yv.toHeapVal).heap o = some r → ∀ s, (r.slots s).isSome ↔ s ∈ TG.strongSlots r.ty := by
+        cases yv.toHeapVal <;> exact hwf.slots_dom
+      obtain ⟨X, hrec⟩ := hstore_rec (micro1_move st.heap yv.toHeapVal) (effectiveStorePolicy em ann)
+        hproj1 hdom1 hwf'
+      exact SourceCoreStep.reclaim X hret hrec
+  | @fieldStoreNull _ _ recv val slot mode ann yv hret hblk hinst hop hrecv hval =>
+    cases mode with
+    | copy =>
+      left; exact SourceCoreStep.fieldStoreNull hret hblk hinst hop hrecv hval
+    | move =>
+      cases hy : yv.toHeapVal with
+      | null | scalar =>
+        left
+        have h := SourceCoreStep.fieldStoreNull (strongSlots := TG.strongSlots) (srcOracle := projectCallOracle TG oracle)
+          (fn := fn) (sst := projectToSourceExec TG st) hret hblk hinst hop hrecv hval
+        simpa [projectToSourceExec, stepFieldStoreNullHeap, execStoreMoveNullOrOOB, hy, SourceHeapState.decRootVal] using h
+      | ptr v =>
+        right
+        let sst_mid : SourceExecState :=
+          { projectToSourceExec TG st with
+            idx := st.idx + 1
+            ownedMult := stepFieldStoreMult fn st.ownedMult val .move
+            heap := (projectToSourceHeap TG st.heap).decRootVal yv.toHeapVal }
+        refine ⟨sst_mid, SourceCoreStep.fieldStoreNull hret hblk hinst hop hrecv hval, ?_⟩
+        change SourceCoreStep _ _ _ sst_mid { sst_mid with heap := projectToSourceHeap TG (execStoreMoveNullOrOOB TG st.heap yv.toHeapVal) }
+        have hmid_hp : sst_mid.heap = projectToSourceHeap TG (st.heap.decRoot v) := by
+          simp [sst_mid, hy, SourceHeapState.decRootVal, projectToSourceHeap_decRoot]
+        dsimp only [stepFieldStoreNullHeap, execStoreMoveNullOrOOB] at hwf' ⊢
+        simp only [hy] at hwf' ⊢
+        by_cases harc : (st.heap.decRoot v).isArc v = true
+        · simp only [harc, ite_true] at hwf' ⊢
+          have hrec := cascadeRelease_projects_to_reclaim (TG := TG) (σ := st.heap.decRoot v) (Q := [v])
+            (fun q hq _ => by simp at hq; subst hq; exact harc)
+            hwf'.i3_root_closure hwf'.i3_heap_closure
+          exact SourceCoreStep.reclaim _ hret (hmid_hp.symm ▸ hrec)
+        · simp only [harc]
+          exact SourceCoreStep.reclaim (fun _ => False) hret (hmid_hp.symm ▸ SourceReclaimClosedUnreach.refl _)
+  | fieldLoadPtr hret hblk hinst hop hdst hrecv hu hslot =>
+    left
+    rename_i dst recv slot u ru hv
+    have hu_live : (projectToSourceExec TG st).heap.liveObjs u = true :=
+      decide_eq_true_eq.mpr ((st.heap.heap_dom u).mp (by simp [hu]))
+    have hs_mem : slot ∈ TG.strongSlots ru.ty := (hwf.slots_dom u ru hu slot).mp (by simp [hslot])
+    have hslot_src : (projectToSourceExec TG st).heap.slots u slot = some hv := by
+      simp [projectToSourceExec, projectToSourceHeap, hu, hs_mem, hslot]
+    have h := SourceCoreStep.fieldLoadPtr (strongSlots := TG.strongSlots) (srcOracle := projectCallOracle TG oracle)
+      (fn := fn) (sst := projectToSourceExec TG st) hret hblk hinst hop hdst hrecv hu_live hslot_src
+    have hhp : projectToSourceHeap TG (stepFieldLoadHeap st.heap hv) = (projectToSourceHeap TG st.heap).incRootVal hv := by
+      cases hv with
+      | ptr v => exact projectToSourceHeap_execAddRoot TG st.heap v
+      | null | scalar => rfl
+    simpa [projectToSourceExec, hhp] using h
+  | fieldLoadNull hret hblk hinst hop hdst hrecv =>
+    left; exact SourceCoreStep.fieldLoadNull hret hblk hinst hop hdst hrecv
+  | @clearSlotPtr _ _ recv slot u hret hblk hinst hop hrecv =>
+    right
+    let sst_mid : SourceExecState :=
+      { projectToSourceExec TG st with
+        idx := st.idx + 1
+        heap := (projectToSourceHeap TG st.heap).setSlot u slot .null }
+    refine ⟨sst_mid, SourceCoreStep.clearSlotPtr hret hblk hinst hop hrecv, ?_⟩
+    change SourceCoreStep _ _ _ sst_mid { sst_mid with heap := projectToSourceHeap TG (execClearSlot TG st.heap u slot) }
+    unfold execClearSlot execStoreCopy micro1_copy micro5_witnessBarrier at hwf' ⊢
+    dsimp only at hwf' ⊢
+    have hproj3 : projectToSourceHeap TG (micro3_overwrite st.heap u slot .null) =
+        (projectToSourceHeap TG st.heap).setSlot u slot .null :=
+      projectToSourceHeap_setSlot hwf.slots_dom u slot .null
+    unfold micro4_releaseOld at hwf' ⊢
+    cases hz : micro2_loadOld st.heap u slot with
+    | none => rw [hproj3]; exact SourceCoreStep.reclaim (fun _ => False) hret (SourceReclaimClosedUnreach.refl _)
+    | some zv =>
+      cases zv with
+      | null | scalar => rw [hproj3]; exact SourceCoreStep.reclaim (fun _ => False) hret (SourceReclaimClosedUnreach.refl _)
+      | ptr z =>
+        dsimp only at hwf' ⊢
+        by_cases harc : (micro3_overwrite st.heap u slot .null).isArc z = true
+        · simp only [hz, harc, ite_true] at hwf' ⊢
+          have hrec := cascadeRelease_projects_to_reclaim (TG := TG) (σ := micro3_overwrite st.heap u slot .null) (Q := [z])
+            (fun q hq _ => by simp at hq; subst hq; exact harc)
+            hwf'.i3_root_closure hwf'.i3_heap_closure
+          exact SourceCoreStep.reclaim _ hret (hproj3 ▸ hrec)
+        · simp only [harc, Bool.false_eq_true, ite_false]; rw [hproj3]
+          exact SourceCoreStep.reclaim (fun _ => False) hret (SourceReclaimClosedUnreach.refl _)
+  | clearSlotNull hret hblk hinst hop hrecv =>
+    left; exact SourceCoreStep.clearSlotNull hret hblk hinst hop hrecv
+  | @weakDowngradePtr _ _ dst src o wt hret hblk hinst hop hdst hdstTy heval harc hfreshW =>
+    left
+    unfold execWeakDowngradeCore
+    cases hfind : st.heap.weakIds.find? (fun cb => match st.heap.weakCB cb with | some wr => wr.target == some o | none => false) with
+    | some cb =>
+      have hpred := List.find?_some hfind
+      have hex : (projectToSourceHeap TG st.heap).weakCB cb = some (some o) := by
+        unfold projectToSourceHeap; dsimp only
+        cases hcb : st.heap.weakCB cb with
+        | none => simp [hcb] at hpred
+        | some wr => simp [hcb] at hpred; simp [hpred]
+      have hhp : projectToSourceHeap TG (execWeakDowngrade st.heap o st.nextWeak hfreshW) = projectToSourceHeap TG st.heap := by
+        unfold execWeakDowngrade; split
+        · next cb' h' =>
+          have hcb_eq : some cb' = some cb := h'.symm.trans hfind
+          cases hcb_eq
+          unfold projectToSourceHeap; dsimp only; congr 1; funext c
+          by_cases hc : c = cb
+          · subst hc; cases st.heap.weakCB c <;> simp
+          · simp [hc]
+        · next h' =>
+          have hne : (none : Option WeakId) = some cb := h'.symm.trans hfind
+          cases hne
+      have h := SourceCoreStep.weakDowngradeReuse (strongSlots := TG.strongSlots) (srcOracle := projectCallOracle TG oracle)
+        (fn := fn) (sst := projectToSourceExec TG st) hret hblk hinst hop hdst hdstTy heval harc hex
+      simpa [projectToSourceExec, hhp] using h
+    | none =>
+      have hnone : ∀ c, (projectToSourceHeap TG st.heap).weakCB c ≠ some (some o) := by
+        intro c hc
+        unfold projectToSourceHeap at hc; dsimp only at hc
+        cases hcb : st.heap.weakCB c with
+        | none => simp [hcb] at hc
+        | some wr =>
+          simp only [hcb, Option.map_some, Option.some.injEq] at hc
+          have hmem : c ∈ st.heap.weakIds := (st.heap.weakCB_dom c).mp (by simp [hcb])
+          have hfa := List.find?_eq_none.mp hfind c hmem
+          simp [hcb, hc] at hfa
+      have hfw : (projectToSourceHeap TG st.heap).weakCB st.nextWeak = none := by
+        unfold projectToSourceHeap; dsimp only
+        cases hcb : st.heap.weakCB st.nextWeak with
+        | none => rfl
+        | some _ => exact absurd ((st.heap.weakCB_dom st.nextWeak).mp (by simp [hcb])) hfreshW
+      have hhp : projectToSourceHeap TG (execWeakDowngrade st.heap o st.nextWeak hfreshW) =
+          (projectToSourceHeap TG st.heap).weakDowngradeFresh o st.nextWeak := by
+        unfold execWeakDowngrade; split
+        · next cb' h' =>
+          have hne : some cb' = (none : Option WeakId) := h'.symm.trans hfind
+          cases hne
+        · unfold projectToSourceHeap SourceHeapState.weakDowngradeFresh SafeState.updateObj; dsimp only
+          congr 1
+          · funext x; unfold SafeState.isArc; by_cases h : x = o
+            · subst h; simp only [ite_true]; cases st.heap.heap x <;> rfl
+            · simp [h]
+          · funext x; by_cases h : x = o
+            · subst h; simp only [ite_true]; cases st.heap.heap x <;> rfl
+            · simp [h]
+          · funext x s; by_cases h : x = o
+            · subst h; simp only [ite_true]; cases st.heap.heap x <;> rfl
+            · simp [h]
+          · funext c; by_cases hc : c = st.nextWeak
+            · subst hc; simp
+            · simp [hc]
+      have h := SourceCoreStep.weakDowngradeFresh (strongSlots := TG.strongSlots) (srcOracle := projectCallOracle TG oracle)
+        (fn := fn) (sst := projectToSourceExec TG st) hret hblk hinst hop hdst hdstTy heval harc hnone hfw
+      simpa [projectToSourceExec, hhp] using h
+  | @weakUpgrade _ _ dst wh cb hret hblk hinst hop hdst heval =>
+    left
+    have hval_eq : stepWeakUpgradeVal st.heap cb = (projectToSourceHeap TG st.heap).weakUpgradeVal cb := by
+      unfold stepWeakUpgradeVal SourceHeapState.weakUpgradeVal projectToSourceHeap; dsimp only
+      cases st.heap.weakCB cb with
+      | none => rfl
+      | some wr => cases wr with | mk tgt wc => cases tgt <;> rfl
+    have hhp : projectToSourceHeap TG (execWeakUpgrade st.heap cb) = (projectToSourceHeap TG st.heap).weakUpgrade cb := by
+      cases hcb : st.heap.weakCB cb with
+      | none =>
+        unfold execWeakUpgrade SourceHeapState.weakUpgrade projectToSourceHeap; simp [hcb]
+      | some wr =>
+        cases wr with | mk tgt wc =>
+        cases tgt with
+        | none =>
+          unfold execWeakUpgrade SourceHeapState.weakUpgrade projectToSourceHeap; simp [hcb]
+        | some o =>
+          have h1 : execWeakUpgrade st.heap cb = execAddRoot st.heap o := by simp [execWeakUpgrade, hcb]
+          have h2 : (projectToSourceHeap TG st.heap).weakUpgrade cb = (projectToSourceHeap TG st.heap).incRoot o := by
+            simp [SourceHeapState.weakUpgrade, projectToSourceHeap, hcb]
+          rw [h1, h2]; exact projectToSourceHeap_execAddRoot TG st.heap o
+    have h := SourceCoreStep.weakUpgrade (strongSlots := TG.strongSlots) (srcOracle := projectCallOracle TG oracle)
+      (fn := fn) (sst := projectToSourceExec TG st) hret hblk hinst hop hdst heval
+    simpa [projectToSourceExec, hval_eq, hhp] using h
+  | @weakRelease _ _ wh cb hret hblk hinst hop heval =>
+    left
+    cases hcb : st.heap.weakCB cb with
+    | none =>
+      have hhp : execWeakRelease st.heap cb = st.heap := by
+        unfold execWeakRelease; split
+        · rfl
+        · next _ h' => rw [hcb] at h'; cases h'
+      simpa [projectToSourceExec, hhp] using
+        SourceCoreStep.weakReleaseKeep (strongSlots := TG.strongSlots) (srcOracle := projectCallOracle TG oracle)
+          (fn := fn) (sst := projectToSourceExec TG st) hret hblk hinst hop heval
+    | some wr =>
+      by_cases hgt : wr.weakCount > 1
+      · have hhp : projectToSourceHeap TG (execWeakRelease st.heap cb) = projectToSourceHeap TG st.heap := by
+          unfold execWeakRelease; split
+          · rfl
+          · next wr' hwr' =>
+            rw [hcb] at hwr'; cases hwr'
+            simp only [hgt, ite_true]
+            unfold projectToSourceHeap; dsimp only; congr 1; funext c
+            by_cases hc : c = cb
+            · subst hc; simp [hcb]
+            · simp [hc]
+        simpa [projectToSourceExec, hhp] using
+          SourceCoreStep.weakReleaseKeep (strongSlots := TG.strongSlots) (srcOracle := projectCallOracle TG oracle)
+            (fn := fn) (sst := projectToSourceExec TG st) hret hblk hinst hop heval
+      · have hhp : projectToSourceHeap TG (execWeakRelease st.heap cb) =
+            (projectToSourceHeap TG st.heap).weakReleaseFree cb := by
+          unfold execWeakRelease; split
+          · next hnone => rw [hcb] at hnone; cases hnone
+          · next wr' hwr' =>
+            rw [hcb] at hwr'; cases hwr'
+            simp only [hgt, ite_false]
+            cases wr with | mk tgt wc =>
+            cases tgt with
+            | none =>
+              unfold projectToSourceHeap SourceHeapState.weakReleaseFree; dsimp only
+              congr 1; funext c; by_cases hc : c = cb
+              · subst hc; simp
+              · simp [hc]
+            | some o =>
+              unfold projectToSourceHeap SourceHeapState.weakReleaseFree SafeState.updateObj; dsimp only
+              congr 1
+              · funext x; unfold SafeState.isArc; by_cases h : x = o
+                · subst h; simp only [ite_true]; cases st.heap.heap x <;> rfl
+                · simp [h]
+              · funext x; by_cases h : x = o
+                · subst h; simp only [ite_true]; cases st.heap.heap x <;> rfl
+                · simp [h]
+              · funext x s; by_cases h : x = o
+                · subst h; simp only [ite_true]; cases st.heap.heap x <;> rfl
+                · simp [h]
+              · funext c; by_cases hc : c = cb
+                · subst hc; simp
+                · simp [hc]
+        simpa [projectToSourceExec, hhp] using
+          SourceCoreStep.weakReleaseFree (strongSlots := TG.strongSlots) (srcOracle := projectCallOracle TG oracle)
+            (fn := fn) (sst := projectToSourceExec TG st) hret hblk hinst hop heval
+  | scalarOp hret hblk hinst hop hdst hl hr =>
+    left; exact SourceCoreStep.scalarOp hret hblk hinst hop hdst hl hr
+  | zeroInit hret hblk hinst hop hdst =>
+    left; exact SourceCoreStep.zeroInit hret hblk hinst hop hdst
+  | call hret hblk hinst hop hargsLen hargsEval horacle =>
+    left
+    exact SourceCoreStep.call hret hblk hinst hop hargsLen hargsEval ⟨st.heap, _, rfl, rfl, horacle⟩
+  | jump hret hblk hend hterm htarget happly =>
+    left; exact SourceCoreStep.jump hret hblk hend hterm htarget happly
+  | condBranch hret hblk hend hterm hcond htarget happly =>
+    left; exact SourceCoreStep.condBranch hret hblk hend hterm hcond htarget happly
+  | ret hret hblk hend hterm heval =>
+    left; exact SourceCoreStep.ret hret hblk hend hterm heval
+  | minorGC U hret =>
+    left
+    have hrec := multiRoundSoundSpec_projects_to_reclaim hwf
+      (theorem_2_collectRound_sound U hwf false (fun _ => False)).toMulti
+    exact SourceCoreStep.reclaim _ hret hrec
+  | majorGC U hret =>
+    left
+    have hrec := multiRoundSoundSpec_projects_to_reclaim hwf (theorem_2_majorGC_sound U hwf)
+    exact SourceCoreStep.reclaim _ hret hrec
+
+/-- General trace-level simulation: any `WF`-preserving `CoreTrace` projects to a `SourceCoreTrace`
+    with matching projected start and end states. -/
+theorem coreTrace_simulates_sourceCoreTrace {TG : TypeGraph} {oracle : CallOracle} {em : Bool}
+    {fn : CoreFunction} {tr : List ExecState}
+    (ht : CoreTrace TG oracle em fn tr)
+    (hwf_all : ∀ k (hk : k < tr.length), WF TG tr[k].heap) :
+    ∃ str : List SourceExecState,
+      SourceCoreTrace TG.strongSlots (projectCallOracle TG oracle) fn str ∧
+      str.head? = tr.head?.map (projectToSourceExec TG) ∧
+      str.getLast? = tr.getLast?.map (projectToSourceExec TG) := by
+  induction ht with
+  | single st =>
+    exact ⟨[projectToSourceExec TG st], SourceCoreTrace.single _, rfl, rfl⟩
+  | @snoc tr st st' htr hstep ih =>
+    have hwf_prev : ∀ k (hk : k < (tr ++ [st]).length), WF TG (tr ++ [st])[k].heap := by
+      intro k hk
+      have hk' : k < (tr ++ [st, st']).length := by simp at hk ⊢; omega
+      have hget : (tr ++ [st])[k]'hk = (tr ++ [st, st'])[k]'hk' := by
+        by_cases hlt : k < tr.length
+        · rw [List.getElem_append_left hlt, List.getElem_append_left hlt]
+        · have he : k = tr.length := by simp at hk; omega
+          subst he; rw [List.getElem_append_right (Nat.le_refl _), List.getElem_append_right (Nat.le_refl _)]; simp
+      rw [hget]; exact hwf_all k hk'
+    have hwf_st : WF TG st.heap := by
+      have h := hwf_prev tr.length (by simp)
+      rw [List.getElem_append_right (Nat.le_refl _)] at h; simpa using h
+    have hwf_st' : WF TG st'.heap := by
+      have h := hwf_all (tr.length + 1) (by simp)
+      rw [List.getElem_append_right (by omega)] at h; simpa using h
+    obtain ⟨str, hstr, hhd, hlast⟩ := ih hwf_prev
+    have hstr_ne : str ≠ [] := by cases hstr <;> simp
+    obtain ⟨sinit, slast, hstr_eq⟩ := list_exists_append_last str hstr_ne
+    have hslast_eq : slast = projectToSourceExec TG st := by
+      rw [hstr_eq] at hlast; simp at hlast; exact hlast
+    subst hslast_eq
+    have hhd_tr : (tr ++ [st, st']).head? = (tr ++ [st]).head? := by cases tr <;> rfl
+    rcases coreStep_simulates_sourceCoreSteps hwf_st hwf_st' hstep with h1 | ⟨sst_mid, h1, h2⟩
+    · refine ⟨sinit ++ [projectToSourceExec TG st, projectToSourceExec TG st'],
+        SourceCoreTrace.snoc (hstr_eq ▸ hstr) h1, ?_, by simp⟩
+      rw [hhd_tr, ← hhd, hstr_eq]; cases sinit <;> rfl
+    · have hstr1 : SourceCoreTrace TG.strongSlots (projectCallOracle TG oracle) fn
+          ((sinit ++ [projectToSourceExec TG st]) ++ [sst_mid]) := by
+        simpa [List.append_assoc] using SourceCoreTrace.snoc (hstr_eq ▸ hstr) h1
+      refine ⟨(sinit ++ [projectToSourceExec TG st]) ++ [sst_mid, projectToSourceExec TG st'],
+        SourceCoreTrace.snoc hstr1 h2, ?_, by simp⟩
+      rw [hhd_tr, ← hhd, hstr_eq]; cases sinit <;> rfl
+
+/-- **Theorem 2C (Weak-Reference Refinement Against `WF`-Independent Source Specification `O_spec^src`)**:
+    For ANY Core-IR function `fn` accepted by `checkFunction TG FS fn = true` (under `StrongSlotsTyped`,
+    `CallOracleSound`, `CallOracleExtra`, `InitFrameInv`):
+    1. Every execution trace `CoreTrace TG oracle em fn tr` (for BOTH checked `em = true` and forced
+       `em = false`) is simulated by a valid `WF`-independent `SourceCoreTrace` starting at
+       `projectToSourceExec TG st0` and ending at `projectToSourceExec TG st_f`;
+    2. Consequently, checked execution refines the `WF`-independent source-level weak-reference
+       specification: `O_checked(fn, st0) ⊆ O_spec^src(fn, projectToSourceExec TG st0)`! -/
+theorem theorem_2C_checked_refines_source_weak_spec {TG : TypeGraph} {FS : FieldSchema TG}
+    {oracle : CallOracle} {fn : CoreFunction} {st0 : ExecState}
+    (hchk : checkFunction TG FS fn = true)
+    (hstrong_slots : StrongSlotsTyped TG FS)
+    (horacle : CallOracleSound TG FS oracle)
+    (horacle_extra : CallOracleExtra TG FS oracle)
+    (hinit : InitFrameInv TG FS fn st0) :
+    (∀ (em : Bool) (tr : List ExecState),
+      CoreTrace TG oracle em fn tr →
+      tr.head? = some st0 →
+      ∃ str : List SourceExecState,
+        SourceCoreTrace TG.strongSlots (projectCallOracle TG oracle) fn str ∧
+        str.head? = some (projectToSourceExec TG st0) ∧
+        str.getLast? = tr.getLast?.map (projectToSourceExec TG)) ∧
+    (∀ obs : SourceExecObs,
+      CheckedObsSet TG oracle fn st0 obs →
+      SourceSpecObsSet TG.strongSlots (projectCallOracle TG oracle) fn
+        (projectToSourceExec TG st0) obs) := by
+  have htrace_sim : ∀ (em : Bool) (tr : List ExecState),
+      CoreTrace TG oracle em fn tr →
+      tr.head? = some st0 →
+      ∃ str : List SourceExecState,
+        SourceCoreTrace TG.strongSlots (projectCallOracle TG oracle) fn str ∧
+        str.head? = some (projectToSourceExec TG st0) ∧
+        str.getLast? = tr.getLast?.map (projectToSourceExec TG) := by
+    intro em tr ht hhd
+    have htr0 : tr[0]'(ht.nonempty) = st0 := by
+      have hne := ht.nonempty
+      cases tr with
+      | nil => simp at hne
+      | cons a t => simp at hhd; exact hhd
+    have hwf_all : ∀ k (hk : k < tr.length), WF TG tr[k].heap := fun k hk =>
+      (theorem_1_checker_soundness_trace hchk hstrong_slots horacle horacle_extra ht (htr0.symm ▸ hinit) k hk).2.1
+    obtain ⟨str, hstr, hstr_hd, hstr_last⟩ := coreTrace_simulates_sourceCoreTrace ht hwf_all
+    rw [hhd] at hstr_hd
+    exact ⟨str, hstr, hstr_hd, hstr_last⟩
+  refine ⟨htrace_sim, ?_⟩
+  rintro obs ⟨tr, st_f, ht, hhd, hlast, hret_some, rfl⟩
+  obtain ⟨str, hstr, hstr_hd, hstr_last⟩ := htrace_sim true tr ht hhd
+  rw [hlast] at hstr_last
+  exact ⟨str, projectToSourceExec TG st_f, ObjRenaming.id, hstr, hstr_hd, hstr_last, hret_some,
+    SourceExecObsIso.refl _⟩
+
+/-! ### 11.5 Explicit Schedule Realizability of Weak-Upgrade Outcomes -/
+
+/-- Execute an arbitrary finite collector schedule (each entry `(true, U)` runs `MajorGC_U`;
+    `(false, U)` runs `MinorGC_U`). -/
+noncomputable def runGCSchedule (TG : TypeGraph) : List (Bool × SurvivorOperator TG) → SafeState → SafeState
+  | [], σ => σ
+  | (true, U) :: rest, σ => runGCSchedule TG rest (majorGC TG U σ).1
+  | (false, U) :: rest, σ => runGCSchedule TG rest (minorGC TG U σ).1
+
+theorem runGCSchedule_sound {TG : TypeGraph} :
+    ∀ (sched : List (Bool × SurvivorOperator TG)) {σ : SafeState},
+      WF TG σ → MultiRoundSoundSpec TG σ (runGCSchedule TG sched σ) := by
+  intro sched
+  induction sched with
+  | nil => intro σ hwf; exact MultiRoundSoundSpec.refl hwf
+  | cons entry rest ih =>
+    intro σ hwf
+    rcases entry with ⟨isMajor, U⟩
+    cases isMajor with
+    | true =>
+      have h1 := theorem_2_majorGC_sound U hwf
+      exact MultiRoundSoundSpec.trans h1 (ih h1.wf')
+    | false =>
+      have h1 := (theorem_2_collectRound_sound U hwf false (fun _ => False)).toMulti
+      exact MultiRoundSoundSpec.trans h1 (ih h1.wf')
+
+/-- **Schedule Realizability of Weak-Upgrade Outcomes (`source_weak_upgrade_both_outcomes_realizable`)**:
+    At ANY safe-point state `σ` satisfying `WF TG σ` with a live weak control block `cb` targeting `o`:
+    1. **Strongly reachable target (`o ∈ Reach(σ)`)**:
+       - EVERY finite collector schedule `sched` (`MinorGC`/`MajorGC` under arbitrary admissible `U`s)
+         preserves `WF`, `weakCB cb = some wr`, `(projectToSourceHeap TG σ').weakCB cb = some (some o)`,
+         and `weak_upgrade(cb) = .ptr o`;
+       - EVERY source-level `SourceReclaimClosedUnreach` preserves `weakCB cb = some (some o)` and
+         `weakUpgradeVal cb = .ptr o`.
+    2. **Strongly unreachable ARC target (`o ∈ U(σ)`)**:
+       - **Zero-GC schedule (`[]`)**: `weak_upgrade(cb)` legally returns `.ptr o`, preserves `WF`,
+         resurrects `o` into `Reach(σ_up)` (`SourceReach`), and matches `SourceHeapState.weakUpgrade`;
+       - **`MajorGC_U` schedule (for ANY admissible `U : SurvivorOperator TG`)**: reclaims `o`
+         (`o ∉ σ_gc.liveIds`), invalidates `weakCB cb` to `some none`, projects to a valid
+         `SourceReclaimClosedUnreach`, yields `weak_upgrade(cb) = .null`, and leaves `σ_gc` (and roots)
+         unchanged (`execWeakUpgrade σ_gc cb = σ_gc`). -/
+theorem source_weak_upgrade_both_outcomes_realizable {TG : TypeGraph} {σ : SafeState}
+    (hwf : WF TG σ) {cb : WeakId} {wr : WeakRecord} {o : ObjId}
+    (hcb : σ.weakCB cb = some wr) (htar : wr.target = some o) :
+    (SafeState.Reach_heap TG σ o →
+      (∀ sched : List (Bool × SurvivorOperator TG),
+        let σ' := runGCSchedule TG sched σ
+        WF TG σ' ∧
+        σ'.weakCB cb = some wr ∧
+        (projectToSourceHeap TG σ').weakCB cb = some (some o) ∧
+        stepWeakUpgradeVal σ' cb = .ptr o ∧
+        (projectToSourceHeap TG σ').weakUpgradeVal cb = .ptr o) ∧
+      (∀ X sh', SourceReclaimClosedUnreach (projectToSourceHeap TG σ) X sh' →
+        sh'.weakCB cb = some (some o) ∧ sh'.weakUpgradeVal cb = .ptr o)) ∧
+    (SafeState.Unreachable TG σ o →
+      (stepWeakUpgradeVal σ cb = .ptr o ∧
+       WF TG (execWeakUpgrade σ cb) ∧
+       SafeState.Reach_heap TG (execWeakUpgrade σ cb) o ∧
+       SourceReach (projectToSourceHeap TG (execWeakUpgrade σ cb)) o ∧
+       projectToSourceHeap TG (execWeakUpgrade σ cb) = (projectToSourceHeap TG σ).weakUpgrade cb) ∧
+      (∀ U : SurvivorOperator TG,
+        let σ_gc := (majorGC TG U σ).1
+        WF TG σ_gc ∧
+        o ∉ σ_gc.liveIds ∧
+        σ_gc.weakCB cb = some { wr with target := none } ∧
+        (projectToSourceHeap TG σ_gc).weakCB cb = some none ∧
+        SourceReclaimClosedUnreach (projectToSourceHeap TG σ)
+          (fun x => x ∈ σ.liveIds ∧ x ∉ σ_gc.liveIds) (projectToSourceHeap TG σ_gc) ∧
+        stepWeakUpgradeVal σ_gc cb = .null ∧
+        (projectToSourceHeap TG σ_gc).weakUpgradeVal cb = .null ∧
+        execWeakUpgrade σ_gc cb = σ_gc)) := by
+  have hsh_cb : (projectToSourceHeap TG σ).weakCB cb = some (some o) := by
+    simp [projectToSourceHeap, hcb, htar]
+  constructor
+  · -- Part 1: `o ∈ Reach(σ)`
+    intro hreach
+    constructor
+    · intro sched
+      have hspec := runGCSchedule_sound sched hwf
+      have ho' : o ∈ (runGCSchedule TG sched σ).liveIds := hspec.reach_sub_live o hreach
+      have hcb' : (runGCSchedule TG sched σ).weakCB cb = some wr := by
+        rw [hspec.weakCB_spec cb, hcb]; simp [htar, ho']
+      have hsh' : (projectToSourceHeap TG (runGCSchedule TG sched σ)).weakCB cb = some (some o) := by
+        simp [projectToSourceHeap, hcb', htar]
+      refine ⟨hspec.wf', hcb', hsh', ?_, ?_⟩
+      · cases wr with | mk tgt wc => simp at htar; subst htar; simp [stepWeakUpgradeVal, hcb']
+      · simp [SourceHeapState.weakUpgradeVal, hsh']
+    · intro X sh' hrec
+      have hnotX : ¬ X o := fun hx => hrec.reclaim_unreach o hx ((wf_reach_iff_sourceReach hwf o).mp hreach)
+      have hcb' : sh'.weakCB cb = some (some o) := (hrec.weakCB_live cb o hsh_cb).2 hnotX
+      exact ⟨hcb', by simp [SourceHeapState.weakUpgradeVal, hcb']⟩
+  · -- Part 2: `o ∈ U(σ)`
+    intro hunreach
+    constructor
+    · -- Empty-GC schedule: upgrade succeeds and resurrects `o` into `Reach`!
+      have hupg_val : stepWeakUpgradeVal σ cb = .ptr o := by
+        cases wr with | mk tgt wc => simp at htar; subst htar; simp [stepWeakUpgradeVal, hcb]
+      have hupg_eq : execWeakUpgrade σ cb = execAddRoot σ o := by
+        cases wr with | mk tgt wc => simp at htar; subst htar; simp [execWeakUpgrade, hcb]
+      have hwf_up : WF TG (execWeakUpgrade σ cb) := (theorem_1_weakUpgrade_preservation hwf cb).1
+      have ho_live : o ∈ σ.liveIds := SafeState.isArc_mem_liveIds hunreach.1
+      have hreach_up : SafeState.Reach_heap TG (execWeakUpgrade σ cb) o := by
+        rw [hupg_eq]
+        have hlive_add : o ∈ (execAddRoot σ o).liveIds := by
+          unfold execAddRoot; cases σ.heap o with
+          | none => exact ho_live
+          | some ro => by_cases hi : ro.immortal <;> simp [hi, SafeState.incRoot, SafeState.setRc, SafeState.updateObj, ho_live]
+        have hrt_add : (execAddRoot σ o).roots o ≥ 1 := by
+          unfold execAddRoot; cases σ.heap o with
+          | none => simp [SafeState.incRoot]
+          | some ro => by_cases hi : ro.immortal <;> simp [hi, SafeState.incRoot, SafeState.setRc, SafeState.updateObj]
+        exact ⟨hlive_add, o, hrt_add, Reach.refl o⟩
+      have hproj_up : projectToSourceHeap TG (execWeakUpgrade σ cb) = (projectToSourceHeap TG σ).weakUpgrade cb := by
+        rw [hupg_eq, projectToSourceHeap_execAddRoot]
+        simp [SourceHeapState.weakUpgrade, hsh_cb]
+      exact ⟨hupg_val, hwf_up, hreach_up, (wf_reach_iff_sourceReach hwf_up o).mp hreach_up, hproj_up⟩
+    · -- `MajorGC_U` schedule: reclaims `o` and invalidates `cb` to `some none`!
+      intro U
+      have hsound := theorem_2_majorGC_sound U hwf
+      have hcomp := theorem_3A_majorGC_complete U hwf
+      have ho_dead : o ∉ (majorGC TG U σ).1.liveIds := fun hmem =>
+        hcomp.2.1 o ((hsound.unreach_iff o).mpr ⟨hunreach, hmem⟩)
+      have hcb_gc : (majorGC TG U σ).1.weakCB cb = some { wr with target := none } := by
+        rw [hsound.weakCB_spec cb, hcb]; simp [htar, ho_dead]
+      have hsh_gc : (projectToSourceHeap TG (majorGC TG U σ).1).weakCB cb = some none := by
+        simp [projectToSourceHeap, hcb_gc]
+      refine ⟨hsound.wf', ho_dead, hcb_gc, hsh_gc,
+        multiRoundSoundSpec_projects_to_reclaim hwf hsound,
+        by simp [stepWeakUpgradeVal, hcb_gc],
+        by simp [SourceHeapState.weakUpgradeVal, hsh_gc],
+        by simp [execWeakUpgrade, hcb_gc]⟩
+
+end SourceWeakSpecSection
+
+/-! ## 12. Schedule-Bound Bidirectional Strong-Fragment Async GC Bisimulation,
+         Zero-`hwf_step2` Checked Top-Level Wrapper, and Non-Empty Program Instantiation -/
+
+section Fix3AScheduleBidirectionalSection
+
+/-! ### 12.1 Symmetry of `ExecReachObsIso`, Function-Scoped Renaming/Bounds, and `FrameInv` Bridge -/
+
+theorem ExecReachObsIso.symm {TG : TypeGraph} {ρ : ObjRenaming} {st₁ st₂ : ExecState}
+    (h : ExecReachObsIso TG ρ st₁ st₂) : ExecReachObsIso TG ρ.symm st₂ st₁ where
+  blk_eq := h.blk_eq.symm
+  idx_eq := h.idx_eq.symm
+  regs_iso := fun r => by
+    rw [← h.regs_iso r]
+    cases st₁.regs r with
+    | none => rfl
+    | some v => simp [CoreVal.rename_symm_cancel]
+  ownedMult_eq := h.ownedMult_eq.symm
+  extRoots_iso := fun o => by
+    have he := h.extRoots_iso (ρ.bwd o)
+    simpa [ObjRenaming.symm, ρ.right_inv] using he.symm
+  returned_iso := by
+    rw [← h.returned_iso]
+    cases st₁.returned with
+    | none => rfl
+    | some v => simp [CoreVal.rename_symm_cancel]
+  heap_reach_iso := h.heap_reach_iso.symm
+
+/-- Function-scoped full-frame observational isomorphism modulo `ObjRenaming` `ρ`:
+    equates PC, in-scope registers (`r < fn.numRegs`), `ownedMult`, external roots, return values,
+    and reachable heap graphs modulo `ρ`, matching `InitFrameInv` / `FrameInv` register bounds
+    without imposing unconstrained assumptions on out-of-range unused register indices `r ≥ fn.numRegs`. -/
+structure ExecReachObsIsoFn (TG : TypeGraph) (fn : CoreFunction) (ρ : ObjRenaming)
+    (st₁ st₂ : ExecState) : Prop where
+  blk_eq : st₁.blk = st₂.blk
+  idx_eq : st₁.idx = st₂.idx
+  regs_iso : ∀ r < fn.numRegs, (st₁.regs r).map (CoreVal.rename ρ) = st₂.regs r
+  ownedMult_eq : st₁.ownedMult = st₂.ownedMult
+  extRoots_iso : ∀ o, st₁.extRoots o = st₂.extRoots (ρ.fwd o)
+  returned_iso : st₁.returned.map (CoreVal.rename ρ) = st₂.returned
+  heap_reach_iso : ReachObsIso TG ρ st₁.heap st₂.heap
+
+theorem ExecReachObsIso.toFn {TG : TypeGraph} {ρ : ObjRenaming} {st₁ st₂ : ExecState}
+    (fn : CoreFunction) (h : ExecReachObsIso TG ρ st₁ st₂) :
+    ExecReachObsIsoFn TG fn ρ st₁ st₂ where
+  blk_eq := h.blk_eq
+  idx_eq := h.idx_eq
+  regs_iso := fun r _ => h.regs_iso r
+  ownedMult_eq := h.ownedMult_eq
+  extRoots_iso := h.extRoots_iso
+  returned_iso := h.returned_iso
+  heap_reach_iso := h.heap_reach_iso
+
+theorem ExecReachObsIsoFn.refl (TG : TypeGraph) (fn : CoreFunction) (st : ExecState) :
+    ExecReachObsIsoFn TG fn ObjRenaming.id st st :=
+  (ExecReachObsIso.refl TG st).toFn fn
+
+theorem ExecReachObsIsoFn.symm {TG : TypeGraph} {fn : CoreFunction} {ρ : ObjRenaming}
+    {st₁ st₂ : ExecState} (h : ExecReachObsIsoFn TG fn ρ st₁ st₂) :
+    ExecReachObsIsoFn TG fn ρ.symm st₂ st₁ where
+  blk_eq := h.blk_eq.symm
+  idx_eq := h.idx_eq.symm
+  regs_iso := fun r hr => by
+    rw [← h.regs_iso r hr]
+    cases st₁.regs r with
+    | none => rfl
+    | some v => simp [CoreVal.rename_symm_cancel]
+  ownedMult_eq := h.ownedMult_eq.symm
+  extRoots_iso := fun o => by
+    have he := h.extRoots_iso (ρ.bwd o)
+    simpa [ObjRenaming.symm, ρ.right_inv] using he.symm
+  returned_iso := by
+    rw [← h.returned_iso]
+    cases st₁.returned with
+    | none => rfl
+    | some v => simp [CoreVal.rename_symm_cancel]
+  heap_reach_iso := h.heap_reach_iso.symm
+
+theorem ExecReachObsIsoFn.returned_scalar_iff {TG : TypeGraph} {fn : CoreFunction}
+    {ρ : ObjRenaming} {st₁ st₂ : ExecState} (h : ExecReachObsIsoFn TG fn ρ st₁ st₂) (n : Int) :
+    st₁.returned = some (.scalar n) ↔ st₂.returned = some (.scalar n) := by
+  rw [← h.returned_iso]
+  cases st₁.returned with
+  | none => simp
+  | some v => cases v <;> simp [CoreVal.rename]
+
+theorem ExecReachObsIsoFn.returned_null_iff {TG : TypeGraph} {fn : CoreFunction}
+    {ρ : ObjRenaming} {st₁ st₂ : ExecState} (h : ExecReachObsIsoFn TG fn ρ st₁ st₂) :
+    st₁.returned = some .null ↔ st₂.returned = some .null := by
+  rw [← h.returned_iso]
+  cases st₁.returned with
+  | none => simp
+  | some v => cases v <;> simp [CoreVal.rename]
+
+/-- Function-scoped fresh-ID upper-bound invariant matching `FrameInv` directly:
+    all live heap IDs, in-scope register pointers (`r < fn.numRegs`), and external roots are `< nextObj`. -/
+def ExecObjBoundedFn (fn : CoreFunction) (st : ExecState) : Prop :=
+  (∀ o ∈ st.heap.liveIds, o < st.nextObj) ∧
+  (∀ r < fn.numRegs, ∀ o, st.regs r = some (.ptr o) → o < st.nextObj) ∧
+  (∀ o, st.extRoots o > 0 → o < st.nextObj)
+
+theorem ExecObjBounded.toFn {fn : CoreFunction} {st : ExecState} (h : ExecObjBounded st) :
+    ExecObjBoundedFn fn st :=
+  ⟨h.1, fun r _ o hr => h.2.1 r o hr, h.2.2⟩
+
+/-- Every `FrameInv` state automatically satisfies `ExecObjBoundedFn` with zero extra hypotheses. -/
+theorem frameInv_implies_execObjBoundedFn {TG : TypeGraph} {FS : FieldSchema TG}
+    {fn : CoreFunction} {st : ExecState} (hinv : FrameInv TG FS fn st) :
+    ExecObjBoundedFn fn st := by
+  refine ⟨hinv.fresh_bounds.1, hinv.regs_bounded.1, fun o ho => ?_⟩
+  have hroot : st.heap.roots o ≥ 1 := by
+    have hp := hinv.root_partition o
+    omega
+  exact hinv.fresh_bounds.1 o (hinv.wf.i3_root_closure o hroot)
+
+private theorem evalOperand_rename_lt {ρ : ObjRenaming} {n : Nat}
+    {regs₁ regs₂ : RegId → Option CoreVal}
+    (hregs : ∀ r < n, (regs₁ r).map (CoreVal.rename ρ) = regs₂ r)
+    {op : Operand} (hop : ∀ r, op = .reg r → r < n) :
+    (evalOperand regs₁ op).map (CoreVal.rename ρ) = evalOperand regs₂ op := by
+  cases op with
+  | reg r => exact hregs r (hop r rfl)
+  | constNull | constScalar _ => rfl
+
+private theorem evalOperands_rename_lt {ρ : ObjRenaming} {n : Nat}
+    {regs₁ regs₂ : RegId → Option CoreVal}
+    (hregs : ∀ r < n, (regs₁ r).map (CoreVal.rename ρ) = regs₂ r) :
+    ∀ args, (∀ a ∈ args, ∀ r, a = .reg r → r < n) →
+      (evalOperands regs₁ args).map (List.map (CoreVal.rename ρ)) = evalOperands regs₂ args
+  | [], _ => rfl
+  | a :: rest, hlt => by
+    unfold evalOperands
+    rw [← evalOperand_rename_lt hregs (hlt a (List.mem_cons_self ..)),
+        ← evalOperands_rename_lt hregs rest (fun b hb => hlt b (List.mem_cons_of_mem _ hb))]
+    cases evalOperand regs₁ a <;> cases evalOperands regs₁ rest <;> rfl
+
+private theorem setReg_rename_lt {ρ : ObjRenaming} {n : Nat}
+    {regs₁ regs₂ : RegId → Option CoreVal}
+    (hregs : ∀ r < n, (regs₁ r).map (CoreVal.rename ρ) = regs₂ r) (d : RegId) (v : CoreVal) :
+    ∀ r < n, (setReg regs₁ d v r).map (CoreVal.rename ρ) = setReg regs₂ d (v.rename ρ) r := by
+  intro r hr
+  unfold setReg
+  by_cases hrd : r = d
+  · subst hrd; simp
+  · simp [hrd, hregs r hr]
+
+private theorem bindBranchParams_rename_lt (ρ : ObjRenaming) (n : Nat) :
+    ∀ (bps : List BlockParam) (vals : List CoreVal)
+      (regs₁ regs₂ : RegId → Option CoreVal) (m : RegId → Nat),
+      (∀ r < n, (regs₁ r).map (CoreVal.rename ρ) = regs₂ r) →
+      (bindBranchParams bps vals regs₁ m).2 =
+        (bindBranchParams bps (vals.map (CoreVal.rename ρ)) regs₂ m).2 ∧
+      ∀ r < n, ((bindBranchParams bps vals regs₁ m).1 r).map (CoreVal.rename ρ) =
+        (bindBranchParams bps (vals.map (CoreVal.rename ρ)) regs₂ m).1 r
+  | [], _, _, _, _, hregs => ⟨rfl, hregs⟩
+  | _ :: _, [], _, _, _, hregs => ⟨rfl, hregs⟩
+  | bp :: bps, v :: vs, regs₁, regs₂, m, hregs => by
+    unfold bindBranchParams
+    exact bindBranchParams_rename_lt ρ n bps vs (setReg regs₁ bp.reg v) (setReg regs₂ bp.reg (v.rename ρ))
+      _ (setReg_rename_lt hregs bp.reg v)
+
+private theorem applyBranchArgs_rename_lt {ρ : ObjRenaming} {fn : CoreFunction}
+    {regs₁ regs₂ : RegId → Option CoreVal} {m : RegId → Nat}
+    {bps : List BlockParam} {args : List Operand} {regs₁' : RegId → Option CoreVal} {m' : RegId → Nat}
+    (hregs : ∀ r < fn.numRegs, (regs₁ r).map (CoreVal.rename ρ) = regs₂ r)
+    (hargs_lt : ∀ a ∈ args, ∀ r, a = .reg r → r < fn.numRegs)
+    (happly : applyBranchArgs fn regs₁ m bps args = some (regs₁', m')) :
+    ∃ regs₂',
+      applyBranchArgs fn regs₂ m bps args = some (regs₂', m') ∧
+      ∀ r < fn.numRegs, (regs₁' r).map (CoreVal.rename ρ) = regs₂' r := by
+  unfold applyBranchArgs at happly ⊢
+  by_cases hlen : bps.length != args.length
+  · simp [hlen] at happly
+  · simp only [hlen, Bool.false_eq_true, ite_false] at happly ⊢
+    cases hev : evalOperands regs₁ args with
+    | none => simp [hev] at happly
+    | some vals =>
+      simp only [hev, Option.some.injEq] at happly
+      have hev2 : evalOperands regs₂ args = some (vals.map (CoreVal.rename ρ)) := by
+        rw [← evalOperands_rename_lt hregs args hargs_lt, hev]; rfl
+      rw [hev2]
+      have ⟨hm, hr⟩ := bindBranchParams_rename_lt ρ fn.numRegs bps vals regs₁ regs₂
+        (consumeBranchMults fn bps args m) hregs
+      have hfst : (bindBranchParams bps vals regs₁ (consumeBranchMults fn bps args m)).1 = regs₁' :=
+        congrArg Prod.fst happly
+      have hsnd : (bindBranchParams bps vals regs₁ (consumeBranchMults fn bps args m)).2 = m' :=
+        congrArg Prod.snd happly
+      refine ⟨(bindBranchParams bps (vals.map (CoreVal.rename ρ)) regs₂
+        (consumeBranchMults fn bps args m)).1, ?_, fun r hrl => hfst ▸ hr r hrl⟩
+      exact congrArg some (Prod.ext rfl (hm.symm.trans hsnd))
+
+/-! ### 12.2 Bidirectional Strong-Fragment Single-Step & GC-Stutter Simulation (`em₁ em₂ : Bool`) -/
+
+theorem theorem_2B_async_gc_iso_stutter_left_bi {TG : TypeGraph} {oracle : CallOracle}
+    {em₁ : Bool} {fn : CoreFunction} {ρ : ObjRenaming} {st₁ st₁' st₂ : ExecState}
+    (hwf₁ : WF TG st₁.heap) (heq : ExecReachObsIsoFn TG fn ρ st₁ st₂)
+    (hgc : GCStep TG oracle em₁ fn st₁ st₁') :
+    ExecReachObsIsoFn TG fn ρ st₁' st₂ ∧
+    WF TG st₁'.heap ∧
+    (ExecObjBoundedFn fn st₁ → ExecObjBoundedFn fn st₁') := by
+  cases hgc with
+  | minorGC U _ =>
+    have hs := theorem_2_minorGC_sound U hwf₁
+    refine ⟨{
+      blk_eq := heq.blk_eq, idx_eq := heq.idx_eq, regs_iso := heq.regs_iso,
+      ownedMult_eq := heq.ownedMult_eq, extRoots_iso := heq.extRoots_iso,
+      returned_iso := heq.returned_iso,
+      heap_reach_iso := minorGC_reachObsIso_left U hwf₁ heq.heap_reach_iso
+    }, hs.1, fun hb => ⟨fun o ho => hb.1 o (hs.2.1.1 o ho), hb.2.1, hb.2.2⟩⟩
+  | majorGC U _ =>
+    have hs := theorem_2_majorGC_sound U hwf₁
+    refine ⟨{
+      blk_eq := heq.blk_eq, idx_eq := heq.idx_eq, regs_iso := heq.regs_iso,
+      ownedMult_eq := heq.ownedMult_eq, extRoots_iso := heq.extRoots_iso,
+      returned_iso := heq.returned_iso,
+      heap_reach_iso := majorGC_reachObsIso_left U hwf₁ heq.heap_reach_iso
+    }, hs.wf', fun hb => ⟨fun o ho => hb.1 o (hs.sub.1 o ho), hb.2.1, hb.2.2⟩⟩
+
+theorem theorem_2B_async_gc_iso_stutter_right_bi {TG : TypeGraph} {oracle : CallOracle}
+    {em₂ : Bool} {fn : CoreFunction} {ρ : ObjRenaming} {st₁ st₂ st₂' : ExecState}
+    (hwf₂ : WF TG st₂.heap) (heq : ExecReachObsIsoFn TG fn ρ st₁ st₂)
+    (hgc : GCStep TG oracle em₂ fn st₂ st₂') :
+    ExecReachObsIsoFn TG fn ρ st₁ st₂' ∧
+    WF TG st₂'.heap ∧
+    (ExecObjBoundedFn fn st₂ → ExecObjBoundedFn fn st₂') := by
+  cases hgc with
+  | minorGC U _ =>
+    have hs := theorem_2_minorGC_sound U hwf₂
+    refine ⟨{
+      blk_eq := heq.blk_eq, idx_eq := heq.idx_eq, regs_iso := heq.regs_iso,
+      ownedMult_eq := heq.ownedMult_eq, extRoots_iso := heq.extRoots_iso,
+      returned_iso := heq.returned_iso,
+      heap_reach_iso := minorGC_reachObsIso_right U hwf₂ heq.heap_reach_iso
+    }, hs.1, fun hb => ⟨fun o ho => hb.1 o (hs.2.1.1 o ho), hb.2.1, hb.2.2⟩⟩
+  | majorGC U _ =>
+    have hs := theorem_2_majorGC_sound U hwf₂
+    refine ⟨{
+      blk_eq := heq.blk_eq, idx_eq := heq.idx_eq, regs_iso := heq.regs_iso,
+      ownedMult_eq := heq.ownedMult_eq, extRoots_iso := heq.extRoots_iso,
+      returned_iso := heq.returned_iso,
+      heap_reach_iso := majorGC_reachObsIso_right U hwf₂ heq.heap_reach_iso
+    }, hs.wf', fun hb => ⟨fun o ho => hb.1 o (hs.sub.1 o ho), hb.2.1, hb.2.2⟩⟩
+
+/-- **Bidirectional Strong-Fragment Single-Step Bisimulation (`theorem_2B_strong_iso_step_bi`)**:
+    Generalizes `theorem_2B_strong_iso_step` to ARBITRARY `em₁ em₂ : Bool` (covering BOTH
+    `checked (true) → forced (false)` AND `forced (false) → checked (true)`), and proves that
+    the matched right step is itself a `StrongSafeCoreStep TG oracle em₂ fn st₂ st₂'`! -/
+theorem theorem_2B_strong_iso_step_bi {TG : TypeGraph} {oracle : CallOracle}
+    {em₁ em₂ : Bool} {fn : CoreFunction}
+    (horacle : CallOracleIsoSound TG oracle)
+    {ρ : ObjRenaming} {st₁ st₁' st₂ : ExecState}
+    (hwf₁ : WF TG st₁.heap) (hwf₂ : WF TG st₂.heap)
+    (hb₁ : ExecObjBounded st₁) (hb₂ : ExecObjBounded st₂)
+    (heq : ExecReachObsIso TG ρ st₁ st₂)
+    (hstep : StrongSafeCoreStep TG oracle em₁ fn st₁ st₁') :
+    ∃ st₂' ρ', StrongSafeCoreStep TG oracle em₂ fn st₂ st₂' ∧ ExecReachObsIso TG ρ' st₁' st₂' := by
+  have hret_none : st₁.returned = none → st₂.returned = none := fun h => by
+    rw [← heq.returned_iso, h]; rfl
+  cases hstep with
+  | alloc hret hblk hinst hop hdst hfresh1 =>
+    rename_i blk inst dst ty
+    have hfresh2 : st₂.nextObj ∉ st₂.heap.liveIds := fun hm =>
+      Nat.lt_irrefl _ (hb₂.1 st₂.nextObj hm)
+    let ρ' := ρ.extendFresh st₁.nextObj st₂.nextObj
+    have hmap : ρ'.fwd st₁.nextObj = st₂.nextObj := ρ.extendFresh_apply_fresh st₁.nextObj st₂.nextObj
+    have hregs_old : ∀ r, (st₁.regs r).map (CoreVal.rename ρ') = st₂.regs r := by
+      intro r
+      rw [← heq.regs_iso r]
+      cases hrv : st₁.regs r with
+      | none => rfl
+      | some v =>
+        cases v with
+        | null | scalar _ | weak _ => rfl
+        | ptr x =>
+          have hx1 : x ≠ st₁.nextObj := Nat.ne_of_lt (hb₁.2.1 r x hrv)
+          have hst2_r : st₂.regs r = some (.ptr (ρ.fwd x)) := by
+            rw [← heq.regs_iso r, hrv]; rfl
+          have hx2 : ρ.fwd x ≠ st₂.nextObj := Nat.ne_of_lt (hb₂.2.1 r (ρ.fwd x) hst2_r)
+          simp [CoreVal.rename, ρ', ρ.extendFresh_apply_other hx1 hx2]
+    have hext0_1 : st₁.extRoots st₁.nextObj = 0 := by
+      cases h : st₁.extRoots st₁.nextObj with
+      | zero => rfl
+      | succ k => exact False.elim (Nat.lt_irrefl _ (hb₁.2.2 st₁.nextObj (by omega)))
+    have hext0_2 : st₂.extRoots st₂.nextObj = 0 := by
+      cases h : st₂.extRoots st₂.nextObj with
+      | zero => rfl
+      | succ k => exact False.elim (Nat.lt_irrefl _ (hb₂.2.2 st₂.nextObj (by omega)))
+    have hext_iso' : ∀ x, st₁.extRoots x = st₂.extRoots (ρ'.fwd x) := by
+      intro x
+      by_cases hx1 : x = st₁.nextObj
+      · subst hx1; rw [hmap, hext0_1, hext0_2]
+      · by_cases hx2 : ρ.fwd x = st₂.nextObj
+        · have h1 : st₁.extRoots x = 0 := by rw [heq.extRoots_iso x, hx2, hext0_2]
+          have h2 : ρ'.fwd x = ρ.fwd st₁.nextObj := by
+            simp [ρ', ObjRenaming.extendFresh, ObjRenaming.comp, ObjRenaming.swap, hx2]
+          rw [h1, h2, ← heq.extRoots_iso st₁.nextObj, hext0_1]
+        · rw [ρ.extendFresh_apply_other hx1 hx2]; exact heq.extRoots_iso x
+    refine ⟨_, ρ', StrongSafeCoreStep.alloc (hret_none hret) (heq.blk_eq ▸ hblk) (heq.idx_eq ▸ hinst)
+      hop hdst hfresh2, ?_⟩
+    refine {
+      blk_eq := heq.blk_eq
+      idx_eq := congrArg Nat.succ heq.idx_eq
+      regs_iso := fun r => by
+        have := setReg_rename hregs_old dst (.ptr st₁.nextObj) r
+        simpa [CoreVal.rename, hmap] using this
+      ownedMult_eq := by rw [heq.ownedMult_eq]
+      extRoots_iso := hext_iso'
+      returned_iso := by rw [hret, hret_none hret]; rfl
+      heap_reach_iso := execAlloc_reachObsIso hwf₁ hwf₂ heq.heap_reach_iso hfresh1 hfresh2 ty
+    }
+  | copy hret hblk hinst hop hdst heval =>
+    rename_i _ _ dst src v
+    have heval2 : evalOperand st₂.regs src = some (v.rename ρ) := by
+      rw [← evalOperand_rename heq.regs_iso src, heval]; rfl
+    refine ⟨_, ρ, StrongSafeCoreStep.copy (hret_none hret) (heq.blk_eq ▸ hblk) (heq.idx_eq ▸ hinst)
+      hop hdst heval2, ?_⟩
+    exact {
+      blk_eq := heq.blk_eq, idx_eq := congrArg Nat.succ heq.idx_eq,
+      regs_iso := setReg_rename heq.regs_iso dst v,
+      ownedMult_eq := heq.ownedMult_eq, extRoots_iso := heq.extRoots_iso,
+      returned_iso := heq.returned_iso, heap_reach_iso := heq.heap_reach_iso }
+  | move hret hblk hinst hop hdst heval =>
+    rename_i _ _ dst src v
+    have heval2 : evalOperand st₂.regs src = some (v.rename ρ) := by
+      rw [← evalOperand_rename heq.regs_iso src, heval]; rfl
+    refine ⟨_, ρ, StrongSafeCoreStep.move (hret_none hret) (heq.blk_eq ▸ hblk) (heq.idx_eq ▸ hinst)
+      hop hdst heval2, ?_⟩
+    exact {
+      blk_eq := heq.blk_eq, idx_eq := congrArg Nat.succ heq.idx_eq,
+      regs_iso := setReg_rename heq.regs_iso dst v,
+      ownedMult_eq := by rw [heq.ownedMult_eq], extRoots_iso := heq.extRoots_iso,
+      returned_iso := heq.returned_iso, heap_reach_iso := heq.heap_reach_iso }
+  | borrow hret hblk hinst hop hdst heval =>
+    rename_i _ _ dst src v
+    have heval2 : evalOperand st₂.regs src = some (v.rename ρ) := by
+      rw [← evalOperand_rename heq.regs_iso src, heval]; rfl
+    refine ⟨_, ρ, StrongSafeCoreStep.borrow (hret_none hret) (heq.blk_eq ▸ hblk) (heq.idx_eq ▸ hinst)
+      hop hdst heval2, ?_⟩
+    exact {
+      blk_eq := heq.blk_eq, idx_eq := congrArg Nat.succ heq.idx_eq,
+      regs_iso := setReg_rename heq.regs_iso dst v,
+      ownedMult_eq := by rw [heq.ownedMult_eq], extRoots_iso := heq.extRoots_iso,
+      returned_iso := heq.returned_iso, heap_reach_iso := heq.heap_reach_iso }
+  | retain hret hblk hinst hop heval hreach =>
+    rename_i _ _ src v
+    have heval2 : evalOperand st₂.regs src = some (v.rename ρ) := by
+      rw [← evalOperand_rename heq.regs_iso src, heval]; rfl
+    have hreach2 : ∀ o₂, v.rename ρ = .ptr o₂ → SafeState.Reach_heap TG st₂.heap o₂ := by
+      intro o₂ ho₂
+      cases v with
+      | ptr o₁ =>
+        simp only [CoreVal.rename, CoreVal.ptr.injEq] at ho₂; subst ho₂
+        exact (heq.heap_reach_iso.reach_iso o₁).mp (hreach o₁ rfl)
+      | null | scalar _ | weak _ => simp [CoreVal.rename] at ho₂
+    refine ⟨_, ρ, StrongSafeCoreStep.retain (hret_none hret) (heq.blk_eq ▸ hblk) (heq.idx_eq ▸ hinst)
+      hop heval2 hreach2, ?_⟩
+    refine {
+      blk_eq := heq.blk_eq, idx_eq := congrArg Nat.succ heq.idx_eq,
+      regs_iso := heq.regs_iso, ownedMult_eq := by rw [heq.ownedMult_eq],
+      extRoots_iso := heq.extRoots_iso, returned_iso := heq.returned_iso, heap_reach_iso := ?_ }
+    cases v with
+    | ptr o => exact execAddRoot_reachObsIso heq.heap_reach_iso (hreach o rfl)
+    | null | scalar _ | weak _ => exact heq.heap_reach_iso
+  | release hret hblk hinst hop heval hroot =>
+    rename_i _ _ src v
+    have heval2 : evalOperand st₂.regs src = some (v.rename ρ) := by
+      rw [← evalOperand_rename heq.regs_iso src, heval]; rfl
+    have hroot2 : ∀ o₂, v.rename ρ = .ptr o₂ → st₂.heap.roots o₂ ≥ 1 := by
+      intro o₂ ho₂
+      cases v with
+      | ptr o₁ =>
+        simp only [CoreVal.rename, CoreVal.ptr.injEq] at ho₂; subst ho₂
+        exact heq.heap_reach_iso.roots_iso o₁ ▸ hroot o₁ rfl
+      | null | scalar _ | weak _ => simp [CoreVal.rename] at ho₂
+    refine ⟨_, ρ, StrongSafeCoreStep.release (hret_none hret) (heq.blk_eq ▸ hblk) (heq.idx_eq ▸ hinst)
+      hop heval2 hroot2, ?_⟩
+    refine {
+      blk_eq := heq.blk_eq, idx_eq := congrArg Nat.succ heq.idx_eq,
+      regs_iso := heq.regs_iso, ownedMult_eq := by rw [heq.ownedMult_eq],
+      extRoots_iso := heq.extRoots_iso, returned_iso := heq.returned_iso, heap_reach_iso := ?_ }
+    cases v with
+    | ptr o => exact execDropRoot_reachObsIso hwf₁ hwf₂ heq.heap_reach_iso (hroot o rfl)
+    | null | scalar _ | weak _ => exact heq.heap_reach_iso
+  | fieldStorePtr hret hblk hinst hop hrecv hval hu_reach hu1 hslot hcompat₁ hcopy_safe hmove_safe =>
+    rename_i _ _ recv val slot mode ann u ru₁ yv
+    have hrecv2 : evalOperand st₂.regs recv = some (.ptr (ρ.fwd u)) := by
+      rw [← evalOperand_rename heq.regs_iso recv, hrecv]; rfl
+    have hval2 : evalOperand st₂.regs val = some (yv.rename ρ) := by
+      rw [← evalOperand_rename heq.regs_iso val, hval]; rfl
+    have hu_reach2 : SafeState.Reach_heap TG st₂.heap (ρ.fwd u) :=
+      (heq.heap_reach_iso.reach_iso u).mp hu_reach
+    have hsome2 : (st₂.heap.heap (ρ.fwd u)).isSome := (st₂.heap.heap_dom _).mpr hu_reach2.1
+    cases hu2 : st₂.heap.heap (ρ.fwd u) with
+    | none => simp [hu2] at hsome2
+    | some ru2 =>
+      have ⟨htyu, _, _, _⟩ := heq.heap_reach_iso.reach_obs_iso u hu_reach ru₁ ru2 hu1 hu2
+      have hslot2 : slot ∈ TG.strongSlots ru2.ty := htyu ▸ hslot
+      have hy_reach1 : ∀ v, yv.toHeapVal = Val.ptr v → SafeState.Reach_heap TG st₁.heap v := by
+        intro v hv
+        cases mode with
+        | copy => exact hcopy_safe rfl v hv
+        | move =>
+          have hr := hmove_safe rfl v hv
+          exact ⟨hwf₁.i3_root_closure v hr, v, hr, Reach.refl v⟩
+      have hcompat2 : StoreTypeCompat TG st₂.heap (ρ.fwd u) (yv.rename ρ).toHeapVal := by
+        rw [CoreVal.toHeapVal_rename]
+        exact storeTypeCompat_of_reachObsIso heq.heap_reach_iso hu_reach hy_reach1 hcompat₁
+      have hcopy2 : mode = .copy → ∀ v₂, (yv.rename ρ).toHeapVal = Val.ptr v₂ →
+          SafeState.Reach_heap TG st₂.heap v₂ := by
+        intro hm v₂ hv₂
+        cases yv with
+        | ptr v₁ =>
+          simp only [CoreVal.rename, CoreVal.toHeapVal, Val.ptr.injEq] at hv₂; subst hv₂
+          exact (heq.heap_reach_iso.reach_iso v₁).mp (hcopy_safe hm v₁ rfl)
+        | null | scalar _ | weak _ => simp [CoreVal.rename, CoreVal.toHeapVal] at hv₂
+      have hmove2 : mode = .move → ∀ v₂, (yv.rename ρ).toHeapVal = Val.ptr v₂ →
+          st₂.heap.roots v₂ ≥ 1 := by
+        intro hm v₂ hv₂
+        cases yv with
+        | ptr v₁ =>
+          simp only [CoreVal.rename, CoreVal.toHeapVal, Val.ptr.injEq] at hv₂; subst hv₂
+          exact heq.heap_reach_iso.roots_iso v₁ ▸ hmove_safe hm v₁ rfl
+        | null | scalar _ | weak _ => simp [CoreVal.rename, CoreVal.toHeapVal] at hv₂
+      refine ⟨_, ρ, StrongSafeCoreStep.fieldStorePtr (hret_none hret) (heq.blk_eq ▸ hblk)
+        (heq.idx_eq ▸ hinst) hop hrecv2 hval2 hu_reach2 hu2 hslot2 hcompat2 hcopy2 hmove2, ?_⟩
+      refine {
+        blk_eq := heq.blk_eq, idx_eq := congrArg Nat.succ heq.idx_eq,
+        regs_iso := heq.regs_iso, ownedMult_eq := by rw [heq.ownedMult_eq],
+        extRoots_iso := heq.extRoots_iso, returned_iso := heq.returned_iso, heap_reach_iso := ?_ }
+      unfold stepFieldStorePtrHeap
+      rw [CoreVal.toHeapVal_rename]
+      cases mode with
+      | copy =>
+        exact execStoreCopy_reachObsIso hwf₁ hwf₂ heq.heap_reach_iso hu_reach hu1 hslot
+          (hcopy_safe rfl) hcompat₁ _ _
+      | move =>
+        exact execStoreMove_reachObsIso hwf₁ hwf₂ heq.heap_reach_iso hu_reach hu1 hslot
+          (hmove_safe rfl) hcompat₁ _ _
+  | fieldStoreNull hret hblk hinst hop hrecv hval hmove_safe =>
+    rename_i _ _ recv val _ mode _ yv
+    have hrecv2 : evalOperand st₂.regs recv = some .null := by
+      rw [← evalOperand_rename heq.regs_iso recv, hrecv]; rfl
+    have hval2 : evalOperand st₂.regs val = some (yv.rename ρ) := by
+      rw [← evalOperand_rename heq.regs_iso val, hval]; rfl
+    have hmove2 : mode = .move → ∀ v₂, (yv.rename ρ).toHeapVal = Val.ptr v₂ →
+        st₂.heap.roots v₂ ≥ 1 := by
+      intro hm v₂ hv₂
+      cases yv with
+      | ptr v₁ =>
+        simp only [CoreVal.rename, CoreVal.toHeapVal, Val.ptr.injEq] at hv₂; subst hv₂
+        exact heq.heap_reach_iso.roots_iso v₁ ▸ hmove_safe hm v₁ rfl
+      | null | scalar _ | weak _ => simp [CoreVal.rename, CoreVal.toHeapVal] at hv₂
+    refine ⟨_, ρ, StrongSafeCoreStep.fieldStoreNull (hret_none hret) (heq.blk_eq ▸ hblk)
+      (heq.idx_eq ▸ hinst) hop hrecv2 hval2 hmove2, ?_⟩
+    refine {
+      blk_eq := heq.blk_eq, idx_eq := congrArg Nat.succ heq.idx_eq,
+      regs_iso := heq.regs_iso, ownedMult_eq := by rw [heq.ownedMult_eq],
+      extRoots_iso := heq.extRoots_iso, returned_iso := heq.returned_iso, heap_reach_iso := ?_ }
+    unfold stepFieldStoreNullHeap
+    rw [CoreVal.toHeapVal_rename]
+    cases mode with
+    | copy => exact heq.heap_reach_iso
+    | move => exact execStoreMoveNullOrOOB_reachObsIso hwf₁ hwf₂ heq.heap_reach_iso (hmove_safe rfl)
+  | fieldLoadPtr hret hblk hinst hop hdst hrecv hu hslot hu_reach =>
+    rename_i _ _ dst recv slot u ru hv
+    have hrecv2 : evalOperand st₂.regs recv = some (.ptr (ρ.fwd u)) := by
+      rw [← evalOperand_rename heq.regs_iso recv, hrecv]; rfl
+    have hu_reach2 := (heq.heap_reach_iso.reach_iso u).mp hu_reach
+    have hsome2 : (st₂.heap.heap (ρ.fwd u)).isSome := (st₂.heap.heap_dom _).mpr hu_reach2.1
+    cases hu2 : st₂.heap.heap (ρ.fwd u) with
+    | none => simp [hu2] at hsome2
+    | some ru2 =>
+      have ⟨_, _, hsl, _⟩ := heq.heap_reach_iso.reach_obs_iso u hu_reach ru ru2 hu hu2
+      have hslot2 : ru2.slots slot = some (renameVal ρ hv) := by
+        rw [← hsl slot, hslot]; rfl
+      refine ⟨_, ρ, StrongSafeCoreStep.fieldLoadPtr (hret_none hret) (heq.blk_eq ▸ hblk)
+        (heq.idx_eq ▸ hinst) hop hdst hrecv2 hu2 hslot2 hu_reach2, ?_⟩
+      refine {
+        blk_eq := heq.blk_eq, idx_eq := congrArg Nat.succ heq.idx_eq,
+        regs_iso := fun r => by
+          rw [valToCoreVal_rename]
+          exact setReg_rename heq.regs_iso dst (valToCoreVal hv) r
+        ownedMult_eq := by rw [heq.ownedMult_eq],
+        extRoots_iso := heq.extRoots_iso, returned_iso := heq.returned_iso, heap_reach_iso := ?_ }
+      cases hv with
+      | null | scalar => exact heq.heap_reach_iso
+      | ptr v =>
+        have hs_mem : slot ∈ TG.strongSlots ru.ty := (hwf₁.slots_dom u ru hu slot).mp (by simp [hslot])
+        have hv_live : v ∈ st₁.heap.liveIds := hwf₁.i3_heap_closure u ru slot v hu hs_mem hslot
+        have he_mem : (⟨u, slot, v⟩ : Edge ObjId SlotId) ∈ (st₁.heap.G_heap TG).edges :=
+          SafeState.mem_heapEdges_iff.mpr ⟨ru, hu, hs_mem, hslot, hv_live⟩
+        have hv_reach : SafeState.Reach_heap TG st₁.heap v := by
+          obtain ⟨_, r0, hr0, hwalk⟩ := hu_reach
+          exact ⟨hv_live, r0, hr0, hwalk.trans (Reach.single ⟨⟨u, slot, v⟩, he_mem, rfl, rfl⟩)⟩
+        exact execAddRoot_reachObsIso heq.heap_reach_iso hv_reach
+  | fieldLoadNull hret hblk hinst hop hdst hrecv =>
+    rename_i _ _ dst recv _
+    have hrecv2 : evalOperand st₂.regs recv = some .null := by
+      rw [← evalOperand_rename heq.regs_iso recv, hrecv]; rfl
+    refine ⟨_, ρ, StrongSafeCoreStep.fieldLoadNull (hret_none hret) (heq.blk_eq ▸ hblk)
+      (heq.idx_eq ▸ hinst) hop hdst hrecv2, ?_⟩
+    exact {
+      blk_eq := heq.blk_eq, idx_eq := congrArg Nat.succ heq.idx_eq,
+      regs_iso := setReg_rename heq.regs_iso dst .null,
+      ownedMult_eq := by rw [heq.ownedMult_eq], extRoots_iso := heq.extRoots_iso,
+      returned_iso := heq.returned_iso, heap_reach_iso := heq.heap_reach_iso }
+  | clearSlotPtr hret hblk hinst hop hrecv hu_reach hu1 hslot =>
+    rename_i _ _ recv slot u ru₁
+    have hrecv2 : evalOperand st₂.regs recv = some (.ptr (ρ.fwd u)) := by
+      rw [← evalOperand_rename heq.regs_iso recv, hrecv]; rfl
+    have hu_reach2 := (heq.heap_reach_iso.reach_iso u).mp hu_reach
+    have hsome2 : (st₂.heap.heap (ρ.fwd u)).isSome := (st₂.heap.heap_dom _).mpr hu_reach2.1
+    cases hu2 : st₂.heap.heap (ρ.fwd u) with
+    | none => simp [hu2] at hsome2
+    | some ru2 =>
+      have ⟨htyu, _, _, _⟩ := heq.heap_reach_iso.reach_obs_iso u hu_reach ru₁ ru2 hu1 hu2
+      refine ⟨_, ρ, StrongSafeCoreStep.clearSlotPtr (hret_none hret) (heq.blk_eq ▸ hblk)
+        (heq.idx_eq ▸ hinst) hop hrecv2 hu_reach2 hu2 (htyu ▸ hslot), ?_⟩
+      exact {
+        blk_eq := heq.blk_eq, idx_eq := congrArg Nat.succ heq.idx_eq,
+        regs_iso := heq.regs_iso, ownedMult_eq := heq.ownedMult_eq,
+        extRoots_iso := heq.extRoots_iso, returned_iso := heq.returned_iso,
+        heap_reach_iso := execClearSlot_reachObsIso hwf₁ hwf₂ heq.heap_reach_iso hu_reach hu1 hslot }
+  | clearSlotNull hret hblk hinst hop hrecv =>
+    rename_i _ _ recv _
+    have hrecv2 : evalOperand st₂.regs recv = some .null := by
+      rw [← evalOperand_rename heq.regs_iso recv, hrecv]; rfl
+    refine ⟨_, ρ, StrongSafeCoreStep.clearSlotNull (hret_none hret) (heq.blk_eq ▸ hblk)
+      (heq.idx_eq ▸ hinst) hop hrecv2, ?_⟩
+    exact {
+      blk_eq := heq.blk_eq, idx_eq := congrArg Nat.succ heq.idx_eq,
+      regs_iso := heq.regs_iso, ownedMult_eq := heq.ownedMult_eq,
+      extRoots_iso := heq.extRoots_iso, returned_iso := heq.returned_iso,
+      heap_reach_iso := heq.heap_reach_iso }
+  | scalarOp hret hblk hinst hop hdst hl hr =>
+    rename_i _ _ dst bop lhs rhs a b
+    have hl2 : evalOperand st₂.regs lhs = some (.scalar a) := by
+      rw [← evalOperand_rename heq.regs_iso lhs, hl]; rfl
+    have hr2 : evalOperand st₂.regs rhs = some (.scalar b) := by
+      rw [← evalOperand_rename heq.regs_iso rhs, hr]; rfl
+    refine ⟨_, ρ, StrongSafeCoreStep.scalarOp (hret_none hret) (heq.blk_eq ▸ hblk)
+      (heq.idx_eq ▸ hinst) hop hdst hl2 hr2, ?_⟩
+    exact {
+      blk_eq := heq.blk_eq, idx_eq := congrArg Nat.succ heq.idx_eq,
+      regs_iso := setReg_rename heq.regs_iso dst (.scalar (bop.eval a b)),
+      ownedMult_eq := by rw [heq.ownedMult_eq], extRoots_iso := heq.extRoots_iso,
+      returned_iso := heq.returned_iso, heap_reach_iso := heq.heap_reach_iso }
+  | zeroInit hret hblk hinst hop hdst =>
+    rename_i _ _ dst
+    refine ⟨_, ρ, StrongSafeCoreStep.zeroInit (hret_none hret) (heq.blk_eq ▸ hblk)
+      (heq.idx_eq ▸ hinst) hop hdst, ?_⟩
+    exact {
+      blk_eq := heq.blk_eq, idx_eq := congrArg Nat.succ heq.idx_eq,
+      regs_iso := setReg_rename heq.regs_iso dst .null,
+      ownedMult_eq := by rw [heq.ownedMult_eq], extRoots_iso := heq.extRoots_iso,
+      returned_iso := heq.returned_iso, heap_reach_iso := heq.heap_reach_iso }
+  | call hret hblk hinst hop hargsLen hargsEval hargsReach hcall =>
+    rename_i _ inst fid args abi argVals heap₁' rv₁ wT₁' nO₁' nW₁'
+    obtain ⟨heap₂', wT₂', nO₂', nW₂', ρ', hcall2, hheq', hext', hfix⟩ :=
+      horacle.obs_iso_reach fid argVals abi inst.dstTy
+        st₁.heap st₂.heap st₁.extRoots st₂.extRoots st₁.weakTys st₂.weakTys
+        st₁.nextObj st₂.nextObj st₁.nextWeak st₂.nextWeak
+        heap₁' rv₁ wT₁' nO₁' nW₁' ρ
+        hwf₁ hwf₂ heq.heap_reach_iso heq.extRoots_iso hargsReach hcall
+    have hargsEval2 : ∀ i, i < args.length →
+        args[i]?.bind (evalOperand st₂.regs) = (argVals.map (CoreVal.rename ρ))[i]? := by
+      intro i hi
+      have h1 := hargsEval i hi
+      rw [List.getElem?_map, ← h1]
+      cases harg : args[i]? with
+      | none => rfl
+      | some op => exact (evalOperand_rename heq.regs_iso op).symm
+    have hargsReach2 : ∀ arg ∈ argVals.map (CoreVal.rename ρ), ∀ o₂, arg = .ptr o₂ →
+        SafeState.Reach_heap TG st₂.heap o₂ := by
+      intro arg hmem o₂ ho₂
+      obtain ⟨arg₁, hmem₁, rfl⟩ := List.mem_map.mp hmem
+      cases arg₁ with
+      | ptr o₁ =>
+        simp only [CoreVal.rename, CoreVal.ptr.injEq] at ho₂; subst ho₂
+        exact (heq.heap_reach_iso.reach_iso o₁).mp (hargsReach (.ptr o₁) hmem₁ o₁ rfl)
+      | null | scalar _ | weak _ => simp [CoreVal.rename] at ho₂
+    have hregs_old' : ∀ r, (st₁.regs r).map (CoreVal.rename ρ') = st₂.regs r := by
+      intro r
+      rw [← heq.regs_iso r]
+      cases hrv : st₁.regs r with
+      | none => rfl
+      | some v =>
+        cases v with
+        | null | scalar _ | weak _ => rfl
+        | ptr x => simp [CoreVal.rename, hfix x (hb₁.2.1 r x hrv)]
+    refine ⟨_, ρ', StrongSafeCoreStep.call (hret_none hret) (heq.blk_eq ▸ hblk)
+      (heq.idx_eq ▸ hinst) hop (by simp [hargsLen]) hargsEval2 hargsReach2 hcall2, ?_⟩
+    exact {
+      blk_eq := heq.blk_eq, idx_eq := congrArg Nat.succ heq.idx_eq,
+      regs_iso := fun r => by
+        unfold stepCallRegs
+        cases inst.dst with
+        | none => exact hregs_old' r
+        | some d => exact setReg_rename hregs_old' d rv₁ r
+      ownedMult_eq := by rw [heq.ownedMult_eq],
+      extRoots_iso := hext',
+      returned_iso := by rw [hret, hret_none hret]; rfl,
+      heap_reach_iso := hheq' }
+  | jump hret hblk hend hterm htarget happly =>
+    obtain ⟨regs₂', happly2, hregs'⟩ := applyBranchArgs_rename heq.regs_iso happly
+    refine ⟨_, ρ, StrongSafeCoreStep.jump (hret_none hret) (heq.blk_eq ▸ hblk)
+      (heq.idx_eq ▸ hend) hterm htarget (heq.ownedMult_eq ▸ happly2), ?_⟩
+    exact {
+      blk_eq := rfl, idx_eq := rfl, regs_iso := hregs', ownedMult_eq := rfl,
+      extRoots_iso := heq.extRoots_iso, returned_iso := heq.returned_iso,
+      heap_reach_iso := heq.heap_reach_iso }
+  | condBranch hret hblk hend hterm hcond htarget happly =>
+    rename_i _ _ cond n _ _ _ _ _ _
+    have hcond2 : evalOperand st₂.regs cond = some (.scalar n) := by
+      rw [← evalOperand_rename heq.regs_iso cond, hcond]; rfl
+    obtain ⟨regs₂', happly2, hregs'⟩ := applyBranchArgs_rename heq.regs_iso happly
+    refine ⟨_, ρ, StrongSafeCoreStep.condBranch (hret_none hret) (heq.blk_eq ▸ hblk)
+      (heq.idx_eq ▸ hend) hterm hcond2 htarget (heq.ownedMult_eq ▸ happly2), ?_⟩
+    exact {
+      blk_eq := rfl, idx_eq := rfl, regs_iso := hregs', ownedMult_eq := rfl,
+      extRoots_iso := heq.extRoots_iso, returned_iso := heq.returned_iso,
+      heap_reach_iso := heq.heap_reach_iso }
+  | ret hret hblk hend hterm heval =>
+    rename_i _ val rv
+    have heval2 : evalOperand st₂.regs val = some (rv.rename ρ) := by
+      rw [← evalOperand_rename heq.regs_iso val, heval]; rfl
+    refine ⟨_, ρ, StrongSafeCoreStep.ret (hret_none hret) (heq.blk_eq ▸ hblk)
+      (heq.idx_eq ▸ hend) hterm heval2, ?_⟩
+    exact {
+      blk_eq := heq.blk_eq, idx_eq := heq.idx_eq, regs_iso := heq.regs_iso,
+      ownedMult_eq := heq.ownedMult_eq, extRoots_iso := heq.extRoots_iso,
+      returned_iso := rfl, heap_reach_iso := heq.heap_reach_iso }
+
+/-- Explicit named specialization of `theorem_2B_strong_iso_step_bi`: **checked (`true`) → forced (`false`)**. -/
+theorem theorem_2B_strong_iso_step_checked_to_forced {TG : TypeGraph} {oracle : CallOracle}
+    {fn : CoreFunction} (horacle : CallOracleIsoSound TG oracle)
+    {ρ : ObjRenaming} {st₁ st₁' st₂ : ExecState}
+    (hwf₁ : WF TG st₁.heap) (hwf₂ : WF TG st₂.heap)
+    (hb₁ : ExecObjBounded st₁) (hb₂ : ExecObjBounded st₂)
+    (heq : ExecReachObsIso TG ρ st₁ st₂)
+    (hstep : StrongSafeCoreStep TG oracle true fn st₁ st₁') :
+    ∃ st₂' ρ', StrongSafeCoreStep TG oracle false fn st₂ st₂' ∧ ExecReachObsIso TG ρ' st₁' st₂' :=
+  theorem_2B_strong_iso_step_bi horacle hwf₁ hwf₂ hb₁ hb₂ heq hstep
+
+/-- Explicit named specialization of `theorem_2B_strong_iso_step_bi`: **forced (`false`) → checked (`true`)**. -/
+theorem theorem_2B_strong_iso_step_forced_to_checked {TG : TypeGraph} {oracle : CallOracle}
+    {fn : CoreFunction} (horacle : CallOracleIsoSound TG oracle)
+    {ρ : ObjRenaming} {st₁ st₁' st₂ : ExecState}
+    (hwf₁ : WF TG st₁.heap) (hwf₂ : WF TG st₂.heap)
+    (hb₁ : ExecObjBounded st₁) (hb₂ : ExecObjBounded st₂)
+    (heq : ExecReachObsIso TG ρ st₁ st₂)
+    (hstep : StrongSafeCoreStep TG oracle false fn st₁ st₁') :
+    ∃ st₂' ρ', StrongSafeCoreStep TG oracle true fn st₂ st₂' ∧ ExecReachObsIso TG ρ' st₁' st₂' :=
+  theorem_2B_strong_iso_step_bi horacle hwf₁ hwf₂ hb₁ hb₂ heq hstep
+
+/-- Function-scoped bidirectional single-step simulation (`ExecReachObsIsoFn` + `ExecObjBoundedFn`):
+    uses ONLY in-scope register bounds (`r < fn.numRegs`) guaranteed by `TypingValid` and `FrameInv`. -/
+theorem theorem_2B_strong_iso_step_fn_bi {TG : TypeGraph} {FS : FieldSchema TG}
+    {oracle : CallOracle} {em₁ em₂ : Bool} {fn : CoreFunction}
+    (hreg : RegDefsValid fn) (hty : TypingValid TG FS fn)
+    (horacle : CallOracleIsoSound TG oracle)
+    {ρ : ObjRenaming} {st₁ st₁' st₂ : ExecState}
+    (hwf₁ : WF TG st₁.heap) (hwf₂ : WF TG st₂.heap)
+    (hb₁ : ExecObjBoundedFn fn st₁) (hb₂ : ExecObjBoundedFn fn st₂)
+    (heq : ExecReachObsIsoFn TG fn ρ st₁ st₂)
+    (hstep : StrongSafeCoreStep TG oracle em₁ fn st₁ st₁') :
+    ∃ st₂' ρ', StrongSafeCoreStep TG oracle em₂ fn st₂ st₂' ∧ ExecReachObsIsoFn TG fn ρ' st₁' st₂' := by
+  have hret_none : st₁.returned = none → st₂.returned = none := fun h => by
+    rw [← heq.returned_iso, h]; rfl
+  have hinst_op_lt : ∀ {blk : Block} {inst : Inst} {op : Operand},
+      fn.blocks[st₁.blk]? = some blk → blk.insts[st₁.idx]? = some inst →
+      op ∈ CoreFunction.instOperands inst.op → ∀ r, op = .reg r → r < fn.numRegs := by
+    intro blk inst op hblk hinst hmem r hr
+    exact (operandDominatesInst_to_regDomLoc (hr ▸ hty.inst_ops_dom st₁.blk blk st₁.idx inst hblk hinst op hmem)).1
+  have hterm_op_lt : ∀ {blk : Block} {op : Operand},
+      fn.blocks[st₁.blk]? = some blk → op ∈ CoreFunction.termOperands blk.term →
+      ∀ r, op = .reg r → r < fn.numRegs := by
+    intro blk op hblk hmem r hr
+    exact (operandDominatesTerm_to_regDomLoc hreg hblk (hr ▸ hty.term_ops_dom st₁.blk blk hblk op hmem)).1
+  cases hstep with
+  | alloc hret hblk hinst hop hdst hfresh1 =>
+    rename_i blk inst dst ty
+    have hfresh2 : st₂.nextObj ∉ st₂.heap.liveIds := fun hm =>
+      Nat.lt_irrefl _ (hb₂.1 st₂.nextObj hm)
+    let ρ' := ρ.extendFresh st₁.nextObj st₂.nextObj
+    have hmap : ρ'.fwd st₁.nextObj = st₂.nextObj := ρ.extendFresh_apply_fresh st₁.nextObj st₂.nextObj
+    have hregs_old : ∀ r < fn.numRegs, (st₁.regs r).map (CoreVal.rename ρ') = st₂.regs r := by
+      intro r hr
+      rw [← heq.regs_iso r hr]
+      cases hrv : st₁.regs r with
+      | none => rfl
+      | some v =>
+        cases v with
+        | null | scalar _ | weak _ => rfl
+        | ptr x =>
+          have hx1 : x ≠ st₁.nextObj := Nat.ne_of_lt (hb₁.2.1 r hr x hrv)
+          have hst2_r : st₂.regs r = some (.ptr (ρ.fwd x)) := by
+            rw [← heq.regs_iso r hr, hrv]; rfl
+          have hx2 : ρ.fwd x ≠ st₂.nextObj := Nat.ne_of_lt (hb₂.2.1 r hr (ρ.fwd x) hst2_r)
+          simp [CoreVal.rename, ρ', ρ.extendFresh_apply_other hx1 hx2]
+    have hext0_1 : st₁.extRoots st₁.nextObj = 0 := by
+      cases h : st₁.extRoots st₁.nextObj with
+      | zero => rfl
+      | succ k => exact False.elim (Nat.lt_irrefl _ (hb₁.2.2 st₁.nextObj (by omega)))
+    have hext0_2 : st₂.extRoots st₂.nextObj = 0 := by
+      cases h : st₂.extRoots st₂.nextObj with
+      | zero => rfl
+      | succ k => exact False.elim (Nat.lt_irrefl _ (hb₂.2.2 st₂.nextObj (by omega)))
+    have hext_iso' : ∀ x, st₁.extRoots x = st₂.extRoots (ρ'.fwd x) := by
+      intro x
+      by_cases hx1 : x = st₁.nextObj
+      · subst hx1; rw [hmap, hext0_1, hext0_2]
+      · by_cases hx2 : ρ.fwd x = st₂.nextObj
+        · have h1 : st₁.extRoots x = 0 := by rw [heq.extRoots_iso x, hx2, hext0_2]
+          have h2 : ρ'.fwd x = ρ.fwd st₁.nextObj := by
+            simp [ρ', ObjRenaming.extendFresh, ObjRenaming.comp, ObjRenaming.swap, hx2]
+          rw [h1, h2, ← heq.extRoots_iso st₁.nextObj, hext0_1]
+        · rw [ρ.extendFresh_apply_other hx1 hx2]; exact heq.extRoots_iso x
+    refine ⟨_, ρ', StrongSafeCoreStep.alloc (hret_none hret) (heq.blk_eq ▸ hblk) (heq.idx_eq ▸ hinst)
+      hop hdst hfresh2, ?_⟩
+    refine {
+      blk_eq := heq.blk_eq
+      idx_eq := congrArg Nat.succ heq.idx_eq
+      regs_iso := fun r hr => by
+        have := setReg_rename_lt hregs_old dst (.ptr st₁.nextObj) r hr
+        simpa [CoreVal.rename, hmap] using this
+      ownedMult_eq := by rw [heq.ownedMult_eq]
+      extRoots_iso := hext_iso'
+      returned_iso := by rw [hret, hret_none hret]; rfl
+      heap_reach_iso := execAlloc_reachObsIso hwf₁ hwf₂ heq.heap_reach_iso hfresh1 hfresh2 ty
+    }
+  | copy hret hblk hinst hop hdst heval =>
+    rename_i _ _ dst src v
+    have heval2 : evalOperand st₂.regs src = some (v.rename ρ) := by
+      rw [← evalOperand_rename_lt heq.regs_iso (hinst_op_lt hblk hinst (by rw [hop]; exact List.mem_cons_self ..)), heval]; rfl
+    refine ⟨_, ρ, StrongSafeCoreStep.copy (hret_none hret) (heq.blk_eq ▸ hblk) (heq.idx_eq ▸ hinst)
+      hop hdst heval2, ?_⟩
+    exact {
+      blk_eq := heq.blk_eq, idx_eq := congrArg Nat.succ heq.idx_eq,
+      regs_iso := setReg_rename_lt heq.regs_iso dst v,
+      ownedMult_eq := heq.ownedMult_eq, extRoots_iso := heq.extRoots_iso,
+      returned_iso := heq.returned_iso, heap_reach_iso := heq.heap_reach_iso }
+  | move hret hblk hinst hop hdst heval =>
+    rename_i _ _ dst src v
+    have heval2 : evalOperand st₂.regs src = some (v.rename ρ) := by
+      rw [← evalOperand_rename_lt heq.regs_iso (hinst_op_lt hblk hinst (by rw [hop]; exact List.mem_cons_self ..)), heval]; rfl
+    refine ⟨_, ρ, StrongSafeCoreStep.move (hret_none hret) (heq.blk_eq ▸ hblk) (heq.idx_eq ▸ hinst)
+      hop hdst heval2, ?_⟩
+    exact {
+      blk_eq := heq.blk_eq, idx_eq := congrArg Nat.succ heq.idx_eq,
+      regs_iso := setReg_rename_lt heq.regs_iso dst v,
+      ownedMult_eq := by rw [heq.ownedMult_eq], extRoots_iso := heq.extRoots_iso,
+      returned_iso := heq.returned_iso, heap_reach_iso := heq.heap_reach_iso }
+  | borrow hret hblk hinst hop hdst heval =>
+    rename_i _ _ dst src v
+    have heval2 : evalOperand st₂.regs src = some (v.rename ρ) := by
+      rw [← evalOperand_rename_lt heq.regs_iso (hinst_op_lt hblk hinst (by rw [hop]; exact List.mem_cons_self ..)), heval]; rfl
+    refine ⟨_, ρ, StrongSafeCoreStep.borrow (hret_none hret) (heq.blk_eq ▸ hblk) (heq.idx_eq ▸ hinst)
+      hop hdst heval2, ?_⟩
+    exact {
+      blk_eq := heq.blk_eq, idx_eq := congrArg Nat.succ heq.idx_eq,
+      regs_iso := setReg_rename_lt heq.regs_iso dst v,
+      ownedMult_eq := by rw [heq.ownedMult_eq], extRoots_iso := heq.extRoots_iso,
+      returned_iso := heq.returned_iso, heap_reach_iso := heq.heap_reach_iso }
+  | retain hret hblk hinst hop heval hreach =>
+    rename_i _ _ src v
+    have heval2 : evalOperand st₂.regs src = some (v.rename ρ) := by
+      rw [← evalOperand_rename_lt heq.regs_iso (hinst_op_lt hblk hinst (by rw [hop]; exact List.mem_cons_self ..)), heval]; rfl
+    have hreach2 : ∀ o₂, v.rename ρ = .ptr o₂ → SafeState.Reach_heap TG st₂.heap o₂ := by
+      intro o₂ ho₂
+      cases v with
+      | ptr o₁ =>
+        simp only [CoreVal.rename, CoreVal.ptr.injEq] at ho₂; subst ho₂
+        exact (heq.heap_reach_iso.reach_iso o₁).mp (hreach o₁ rfl)
+      | null | scalar _ | weak _ => simp [CoreVal.rename] at ho₂
+    refine ⟨_, ρ, StrongSafeCoreStep.retain (hret_none hret) (heq.blk_eq ▸ hblk) (heq.idx_eq ▸ hinst)
+      hop heval2 hreach2, ?_⟩
+    refine {
+      blk_eq := heq.blk_eq, idx_eq := congrArg Nat.succ heq.idx_eq,
+      regs_iso := heq.regs_iso, ownedMult_eq := by rw [heq.ownedMult_eq],
+      extRoots_iso := heq.extRoots_iso, returned_iso := heq.returned_iso, heap_reach_iso := ?_ }
+    cases v with
+    | ptr o => exact execAddRoot_reachObsIso heq.heap_reach_iso (hreach o rfl)
+    | null | scalar _ | weak _ => exact heq.heap_reach_iso
+  | release hret hblk hinst hop heval hroot =>
+    rename_i _ _ src v
+    have heval2 : evalOperand st₂.regs src = some (v.rename ρ) := by
+      rw [← evalOperand_rename_lt heq.regs_iso (hinst_op_lt hblk hinst (by rw [hop]; exact List.mem_cons_self ..)), heval]; rfl
+    have hroot2 : ∀ o₂, v.rename ρ = .ptr o₂ → st₂.heap.roots o₂ ≥ 1 := by
+      intro o₂ ho₂
+      cases v with
+      | ptr o₁ =>
+        simp only [CoreVal.rename, CoreVal.ptr.injEq] at ho₂; subst ho₂
+        exact heq.heap_reach_iso.roots_iso o₁ ▸ hroot o₁ rfl
+      | null | scalar _ | weak _ => simp [CoreVal.rename] at ho₂
+    refine ⟨_, ρ, StrongSafeCoreStep.release (hret_none hret) (heq.blk_eq ▸ hblk) (heq.idx_eq ▸ hinst)
+      hop heval2 hroot2, ?_⟩
+    refine {
+      blk_eq := heq.blk_eq, idx_eq := congrArg Nat.succ heq.idx_eq,
+      regs_iso := heq.regs_iso, ownedMult_eq := by rw [heq.ownedMult_eq],
+      extRoots_iso := heq.extRoots_iso, returned_iso := heq.returned_iso, heap_reach_iso := ?_ }
+    cases v with
+    | ptr o => exact execDropRoot_reachObsIso hwf₁ hwf₂ heq.heap_reach_iso (hroot o rfl)
+    | null | scalar _ | weak _ => exact heq.heap_reach_iso
+  | fieldStorePtr hret hblk hinst hop hrecv hval hu_reach hu1 hslot hcompat₁ hcopy_safe hmove_safe =>
+    rename_i _ _ recv val slot mode ann u ru₁ yv
+    have hrecv2 : evalOperand st₂.regs recv = some (.ptr (ρ.fwd u)) := by
+      rw [← evalOperand_rename_lt heq.regs_iso (hinst_op_lt hblk hinst (by rw [hop]; exact List.mem_cons_self ..)), hrecv]; rfl
+    have hval2 : evalOperand st₂.regs val = some (yv.rename ρ) := by
+      rw [← evalOperand_rename_lt heq.regs_iso (hinst_op_lt hblk hinst (by rw [hop]; exact List.mem_cons_of_mem _ (List.mem_cons_self ..))), hval]; rfl
+    have hu_reach2 : SafeState.Reach_heap TG st₂.heap (ρ.fwd u) :=
+      (heq.heap_reach_iso.reach_iso u).mp hu_reach
+    have hsome2 : (st₂.heap.heap (ρ.fwd u)).isSome := (st₂.heap.heap_dom _).mpr hu_reach2.1
+    cases hu2 : st₂.heap.heap (ρ.fwd u) with
+    | none => simp [hu2] at hsome2
+    | some ru2 =>
+      have ⟨htyu, _, _, _⟩ := heq.heap_reach_iso.reach_obs_iso u hu_reach ru₁ ru2 hu1 hu2
+      have hslot2 : slot ∈ TG.strongSlots ru2.ty := htyu ▸ hslot
+      have hy_reach1 : ∀ v, yv.toHeapVal = Val.ptr v → SafeState.Reach_heap TG st₁.heap v := by
+        intro v hv
+        cases mode with
+        | copy => exact hcopy_safe rfl v hv
+        | move =>
+          have hr := hmove_safe rfl v hv
+          exact ⟨hwf₁.i3_root_closure v hr, v, hr, Reach.refl v⟩
+      have hcompat2 : StoreTypeCompat TG st₂.heap (ρ.fwd u) (yv.rename ρ).toHeapVal := by
+        rw [CoreVal.toHeapVal_rename]
+        exact storeTypeCompat_of_reachObsIso heq.heap_reach_iso hu_reach hy_reach1 hcompat₁
+      have hcopy2 : mode = .copy → ∀ v₂, (yv.rename ρ).toHeapVal = Val.ptr v₂ →
+          SafeState.Reach_heap TG st₂.heap v₂ := by
+        intro hm v₂ hv₂
+        cases yv with
+        | ptr v₁ =>
+          simp only [CoreVal.rename, CoreVal.toHeapVal, Val.ptr.injEq] at hv₂; subst hv₂
+          exact (heq.heap_reach_iso.reach_iso v₁).mp (hcopy_safe hm v₁ rfl)
+        | null | scalar _ | weak _ => simp [CoreVal.rename, CoreVal.toHeapVal] at hv₂
+      have hmove2 : mode = .move → ∀ v₂, (yv.rename ρ).toHeapVal = Val.ptr v₂ →
+          st₂.heap.roots v₂ ≥ 1 := by
+        intro hm v₂ hv₂
+        cases yv with
+        | ptr v₁ =>
+          simp only [CoreVal.rename, CoreVal.toHeapVal, Val.ptr.injEq] at hv₂; subst hv₂
+          exact heq.heap_reach_iso.roots_iso v₁ ▸ hmove_safe hm v₁ rfl
+        | null | scalar _ | weak _ => simp [CoreVal.rename, CoreVal.toHeapVal] at hv₂
+      refine ⟨_, ρ, StrongSafeCoreStep.fieldStorePtr (hret_none hret) (heq.blk_eq ▸ hblk)
+        (heq.idx_eq ▸ hinst) hop hrecv2 hval2 hu_reach2 hu2 hslot2 hcompat2 hcopy2 hmove2, ?_⟩
+      refine {
+        blk_eq := heq.blk_eq, idx_eq := congrArg Nat.succ heq.idx_eq,
+        regs_iso := heq.regs_iso, ownedMult_eq := by rw [heq.ownedMult_eq],
+        extRoots_iso := heq.extRoots_iso, returned_iso := heq.returned_iso, heap_reach_iso := ?_ }
+      unfold stepFieldStorePtrHeap
+      rw [CoreVal.toHeapVal_rename]
+      cases mode with
+      | copy =>
+        exact execStoreCopy_reachObsIso hwf₁ hwf₂ heq.heap_reach_iso hu_reach hu1 hslot
+          (hcopy_safe rfl) hcompat₁ _ _
+      | move =>
+        exact execStoreMove_reachObsIso hwf₁ hwf₂ heq.heap_reach_iso hu_reach hu1 hslot
+          (hmove_safe rfl) hcompat₁ _ _
+  | fieldStoreNull hret hblk hinst hop hrecv hval hmove_safe =>
+    rename_i _ _ recv val _ mode _ yv
+    have hrecv2 : evalOperand st₂.regs recv = some .null := by
+      rw [← evalOperand_rename_lt heq.regs_iso (hinst_op_lt hblk hinst (by rw [hop]; exact List.mem_cons_self ..)), hrecv]; rfl
+    have hval2 : evalOperand st₂.regs val = some (yv.rename ρ) := by
+      rw [← evalOperand_rename_lt heq.regs_iso (hinst_op_lt hblk hinst (by rw [hop]; exact List.mem_cons_of_mem _ (List.mem_cons_self ..))), hval]; rfl
+    have hmove2 : mode = .move → ∀ v₂, (yv.rename ρ).toHeapVal = Val.ptr v₂ →
+        st₂.heap.roots v₂ ≥ 1 := by
+      intro hm v₂ hv₂
+      cases yv with
+      | ptr v₁ =>
+        simp only [CoreVal.rename, CoreVal.toHeapVal, Val.ptr.injEq] at hv₂; subst hv₂
+        exact heq.heap_reach_iso.roots_iso v₁ ▸ hmove_safe hm v₁ rfl
+      | null | scalar _ | weak _ => simp [CoreVal.rename, CoreVal.toHeapVal] at hv₂
+    refine ⟨_, ρ, StrongSafeCoreStep.fieldStoreNull (hret_none hret) (heq.blk_eq ▸ hblk)
+      (heq.idx_eq ▸ hinst) hop hrecv2 hval2 hmove2, ?_⟩
+    refine {
+      blk_eq := heq.blk_eq, idx_eq := congrArg Nat.succ heq.idx_eq,
+      regs_iso := heq.regs_iso, ownedMult_eq := by rw [heq.ownedMult_eq],
+      extRoots_iso := heq.extRoots_iso, returned_iso := heq.returned_iso, heap_reach_iso := ?_ }
+    unfold stepFieldStoreNullHeap
+    rw [CoreVal.toHeapVal_rename]
+    cases mode with
+    | copy => exact heq.heap_reach_iso
+    | move => exact execStoreMoveNullOrOOB_reachObsIso hwf₁ hwf₂ heq.heap_reach_iso (hmove_safe rfl)
+  | fieldLoadPtr hret hblk hinst hop hdst hrecv hu hslot hu_reach =>
+    rename_i _ _ dst recv slot u ru hv
+    have hrecv2 : evalOperand st₂.regs recv = some (.ptr (ρ.fwd u)) := by
+      rw [← evalOperand_rename_lt heq.regs_iso (hinst_op_lt hblk hinst (by rw [hop]; exact List.mem_cons_self ..)), hrecv]; rfl
+    have hu_reach2 := (heq.heap_reach_iso.reach_iso u).mp hu_reach
+    have hsome2 : (st₂.heap.heap (ρ.fwd u)).isSome := (st₂.heap.heap_dom _).mpr hu_reach2.1
+    cases hu2 : st₂.heap.heap (ρ.fwd u) with
+    | none => simp [hu2] at hsome2
+    | some ru2 =>
+      have ⟨_, _, hsl, _⟩ := heq.heap_reach_iso.reach_obs_iso u hu_reach ru ru2 hu hu2
+      have hslot2 : ru2.slots slot = some (renameVal ρ hv) := by
+        rw [← hsl slot, hslot]; rfl
+      refine ⟨_, ρ, StrongSafeCoreStep.fieldLoadPtr (hret_none hret) (heq.blk_eq ▸ hblk)
+        (heq.idx_eq ▸ hinst) hop hdst hrecv2 hu2 hslot2 hu_reach2, ?_⟩
+      refine {
+        blk_eq := heq.blk_eq, idx_eq := congrArg Nat.succ heq.idx_eq,
+        regs_iso := fun r hr => by
+          rw [valToCoreVal_rename]
+          exact setReg_rename_lt heq.regs_iso dst (valToCoreVal hv) r hr
+        ownedMult_eq := by rw [heq.ownedMult_eq],
+        extRoots_iso := heq.extRoots_iso, returned_iso := heq.returned_iso, heap_reach_iso := ?_ }
+      cases hv with
+      | null | scalar => exact heq.heap_reach_iso
+      | ptr v =>
+        have hs_mem : slot ∈ TG.strongSlots ru.ty := (hwf₁.slots_dom u ru hu slot).mp (by simp [hslot])
+        have hv_live : v ∈ st₁.heap.liveIds := hwf₁.i3_heap_closure u ru slot v hu hs_mem hslot
+        have he_mem : (⟨u, slot, v⟩ : Edge ObjId SlotId) ∈ (st₁.heap.G_heap TG).edges :=
+          SafeState.mem_heapEdges_iff.mpr ⟨ru, hu, hs_mem, hslot, hv_live⟩
+        have hv_reach : SafeState.Reach_heap TG st₁.heap v := by
+          obtain ⟨_, r0, hr0, hwalk⟩ := hu_reach
+          exact ⟨hv_live, r0, hr0, hwalk.trans (Reach.single ⟨⟨u, slot, v⟩, he_mem, rfl, rfl⟩)⟩
+        exact execAddRoot_reachObsIso heq.heap_reach_iso hv_reach
+  | fieldLoadNull hret hblk hinst hop hdst hrecv =>
+    rename_i _ _ dst recv _
+    have hrecv2 : evalOperand st₂.regs recv = some .null := by
+      rw [← evalOperand_rename_lt heq.regs_iso (hinst_op_lt hblk hinst (by rw [hop]; exact List.mem_cons_self ..)), hrecv]; rfl
+    refine ⟨_, ρ, StrongSafeCoreStep.fieldLoadNull (hret_none hret) (heq.blk_eq ▸ hblk)
+      (heq.idx_eq ▸ hinst) hop hdst hrecv2, ?_⟩
+    exact {
+      blk_eq := heq.blk_eq, idx_eq := congrArg Nat.succ heq.idx_eq,
+      regs_iso := setReg_rename_lt heq.regs_iso dst .null,
+      ownedMult_eq := by rw [heq.ownedMult_eq], extRoots_iso := heq.extRoots_iso,
+      returned_iso := heq.returned_iso, heap_reach_iso := heq.heap_reach_iso }
+  | clearSlotPtr hret hblk hinst hop hrecv hu_reach hu1 hslot =>
+    rename_i _ _ recv slot u ru₁
+    have hrecv2 : evalOperand st₂.regs recv = some (.ptr (ρ.fwd u)) := by
+      rw [← evalOperand_rename_lt heq.regs_iso (hinst_op_lt hblk hinst (by rw [hop]; exact List.mem_cons_self ..)), hrecv]; rfl
+    have hu_reach2 := (heq.heap_reach_iso.reach_iso u).mp hu_reach
+    have hsome2 : (st₂.heap.heap (ρ.fwd u)).isSome := (st₂.heap.heap_dom _).mpr hu_reach2.1
+    cases hu2 : st₂.heap.heap (ρ.fwd u) with
+    | none => simp [hu2] at hsome2
+    | some ru2 =>
+      have ⟨htyu, _, _, _⟩ := heq.heap_reach_iso.reach_obs_iso u hu_reach ru₁ ru2 hu1 hu2
+      refine ⟨_, ρ, StrongSafeCoreStep.clearSlotPtr (hret_none hret) (heq.blk_eq ▸ hblk)
+        (heq.idx_eq ▸ hinst) hop hrecv2 hu_reach2 hu2 (htyu ▸ hslot), ?_⟩
+      exact {
+        blk_eq := heq.blk_eq, idx_eq := congrArg Nat.succ heq.idx_eq,
+        regs_iso := heq.regs_iso, ownedMult_eq := heq.ownedMult_eq,
+        extRoots_iso := heq.extRoots_iso, returned_iso := heq.returned_iso,
+        heap_reach_iso := execClearSlot_reachObsIso hwf₁ hwf₂ heq.heap_reach_iso hu_reach hu1 hslot }
+  | clearSlotNull hret hblk hinst hop hrecv =>
+    rename_i _ _ recv _
+    have hrecv2 : evalOperand st₂.regs recv = some .null := by
+      rw [← evalOperand_rename_lt heq.regs_iso (hinst_op_lt hblk hinst (by rw [hop]; exact List.mem_cons_self ..)), hrecv]; rfl
+    refine ⟨_, ρ, StrongSafeCoreStep.clearSlotNull (hret_none hret) (heq.blk_eq ▸ hblk)
+      (heq.idx_eq ▸ hinst) hop hrecv2, ?_⟩
+    exact {
+      blk_eq := heq.blk_eq, idx_eq := congrArg Nat.succ heq.idx_eq,
+      regs_iso := heq.regs_iso, ownedMult_eq := heq.ownedMult_eq,
+      extRoots_iso := heq.extRoots_iso, returned_iso := heq.returned_iso,
+      heap_reach_iso := heq.heap_reach_iso }
+  | scalarOp hret hblk hinst hop hdst hl hr =>
+    rename_i _ _ dst bop lhs rhs a b
+    have hl2 : evalOperand st₂.regs lhs = some (.scalar a) := by
+      rw [← evalOperand_rename_lt heq.regs_iso (hinst_op_lt hblk hinst (by rw [hop]; exact List.mem_cons_self ..)), hl]; rfl
+    have hr2 : evalOperand st₂.regs rhs = some (.scalar b) := by
+      rw [← evalOperand_rename_lt heq.regs_iso (hinst_op_lt hblk hinst (by rw [hop]; exact List.mem_cons_of_mem _ (List.mem_cons_self ..))), hr]; rfl
+    refine ⟨_, ρ, StrongSafeCoreStep.scalarOp (hret_none hret) (heq.blk_eq ▸ hblk)
+      (heq.idx_eq ▸ hinst) hop hdst hl2 hr2, ?_⟩
+    exact {
+      blk_eq := heq.blk_eq, idx_eq := congrArg Nat.succ heq.idx_eq,
+      regs_iso := setReg_rename_lt heq.regs_iso dst (.scalar (bop.eval a b)),
+      ownedMult_eq := by rw [heq.ownedMult_eq], extRoots_iso := heq.extRoots_iso,
+      returned_iso := heq.returned_iso, heap_reach_iso := heq.heap_reach_iso }
+  | zeroInit hret hblk hinst hop hdst =>
+    rename_i _ _ dst
+    refine ⟨_, ρ, StrongSafeCoreStep.zeroInit (hret_none hret) (heq.blk_eq ▸ hblk)
+      (heq.idx_eq ▸ hinst) hop hdst, ?_⟩
+    exact {
+      blk_eq := heq.blk_eq, idx_eq := congrArg Nat.succ heq.idx_eq,
+      regs_iso := setReg_rename_lt heq.regs_iso dst .null,
+      ownedMult_eq := by rw [heq.ownedMult_eq], extRoots_iso := heq.extRoots_iso,
+      returned_iso := heq.returned_iso, heap_reach_iso := heq.heap_reach_iso }
+  | call hret hblk hinst hop hargsLen hargsEval hargsReach hcall =>
+    rename_i _ inst fid args abi argVals heap₁' rv₁ wT₁' nO₁' nW₁'
+    obtain ⟨heap₂', wT₂', nO₂', nW₂', ρ', hcall2, hheq', hext', hfix⟩ :=
+      horacle.obs_iso_reach fid argVals abi inst.dstTy
+        st₁.heap st₂.heap st₁.extRoots st₂.extRoots st₁.weakTys st₂.weakTys
+        st₁.nextObj st₂.nextObj st₁.nextWeak st₂.nextWeak
+        heap₁' rv₁ wT₁' nO₁' nW₁' ρ
+        hwf₁ hwf₂ heq.heap_reach_iso heq.extRoots_iso hargsReach hcall
+    have hargsEval2 : ∀ i, i < args.length →
+        args[i]?.bind (evalOperand st₂.regs) = (argVals.map (CoreVal.rename ρ))[i]? := by
+      intro i hi
+      have h1 := hargsEval i hi
+      rw [List.getElem?_map, ← h1]
+      cases harg : args[i]? with
+      | none => rfl
+      | some op =>
+        have hop_mem : op ∈ CoreFunction.instOperands inst.op := by
+          rw [hop]; exact List.mem_of_getElem? harg
+        exact (evalOperand_rename_lt heq.regs_iso (hinst_op_lt hblk hinst hop_mem)).symm
+    have hargsReach2 : ∀ arg ∈ argVals.map (CoreVal.rename ρ), ∀ o₂, arg = .ptr o₂ →
+        SafeState.Reach_heap TG st₂.heap o₂ := by
+      intro arg hmem o₂ ho₂
+      obtain ⟨arg₁, hmem₁, rfl⟩ := List.mem_map.mp hmem
+      cases arg₁ with
+      | ptr o₁ =>
+        simp only [CoreVal.rename, CoreVal.ptr.injEq] at ho₂; subst ho₂
+        exact (heq.heap_reach_iso.reach_iso o₁).mp (hargsReach (.ptr o₁) hmem₁ o₁ rfl)
+      | null | scalar _ | weak _ => simp [CoreVal.rename] at ho₂
+    have hregs_old' : ∀ r < fn.numRegs, (st₁.regs r).map (CoreVal.rename ρ') = st₂.regs r := by
+      intro r hr
+      rw [← heq.regs_iso r hr]
+      cases hrv : st₁.regs r with
+      | none => rfl
+      | some v =>
+        cases v with
+        | null | scalar _ | weak _ => rfl
+        | ptr x => simp [CoreVal.rename, hfix x (hb₁.2.1 r hr x hrv)]
+    refine ⟨_, ρ', StrongSafeCoreStep.call (hret_none hret) (heq.blk_eq ▸ hblk)
+      (heq.idx_eq ▸ hinst) hop (by simp [hargsLen]) hargsEval2 hargsReach2 hcall2, ?_⟩
+    exact {
+      blk_eq := heq.blk_eq, idx_eq := congrArg Nat.succ heq.idx_eq,
+      regs_iso := fun r hr => by
+        unfold stepCallRegs
+        cases inst.dst with
+        | none => exact hregs_old' r hr
+        | some d => exact setReg_rename_lt hregs_old' d rv₁ r hr
+      ownedMult_eq := by rw [heq.ownedMult_eq],
+      extRoots_iso := hext',
+      returned_iso := by rw [hret, hret_none hret]; rfl,
+      heap_reach_iso := hheq' }
+  | jump hret hblk hend hterm htarget happly =>
+    rename_i _ _ _ args _ _
+    have hargs_lt : ∀ a ∈ args, ∀ r, a = .reg r → r < fn.numRegs := fun a ha =>
+      hterm_op_lt hblk (by rw [hterm]; exact ha)
+    obtain ⟨regs₂', happly2, hregs'⟩ := applyBranchArgs_rename_lt heq.regs_iso hargs_lt happly
+    refine ⟨_, ρ, StrongSafeCoreStep.jump (hret_none hret) (heq.blk_eq ▸ hblk)
+      (heq.idx_eq ▸ hend) hterm htarget (heq.ownedMult_eq ▸ happly2), ?_⟩
+    exact {
+      blk_eq := rfl, idx_eq := rfl, regs_iso := hregs', ownedMult_eq := rfl,
+      extRoots_iso := heq.extRoots_iso, returned_iso := heq.returned_iso,
+      heap_reach_iso := heq.heap_reach_iso }
+  | condBranch hret hblk hend hterm hcond htarget happly =>
+    rename_i _ _ cond n tT fT tArgs fArgs _ _
+    have hcond2 : evalOperand st₂.regs cond = some (.scalar n) := by
+      rw [← evalOperand_rename_lt heq.regs_iso (hterm_op_lt hblk (by rw [hterm]; exact List.mem_cons_self ..)), hcond]; rfl
+    have hargs_lt : ∀ a ∈ (if n ≠ 0 then tArgs else fArgs), ∀ r, a = .reg r → r < fn.numRegs := by
+      intro a ha
+      by_cases hn : n ≠ 0
+      · simp only [eq_true hn, ite_true] at ha
+        exact hterm_op_lt hblk (by rw [hterm]; exact List.mem_cons_of_mem _ (List.mem_append_left fArgs ha))
+      · simp only [eq_false hn, ite_false] at ha
+        exact hterm_op_lt hblk (by rw [hterm]; exact List.mem_cons_of_mem _ (List.mem_append_right tArgs ha))
+    obtain ⟨regs₂', happly2, hregs'⟩ := applyBranchArgs_rename_lt heq.regs_iso hargs_lt happly
+    refine ⟨_, ρ, StrongSafeCoreStep.condBranch (hret_none hret) (heq.blk_eq ▸ hblk)
+      (heq.idx_eq ▸ hend) hterm hcond2 htarget (heq.ownedMult_eq ▸ happly2), ?_⟩
+    exact {
+      blk_eq := rfl, idx_eq := rfl, regs_iso := hregs', ownedMult_eq := rfl,
+      extRoots_iso := heq.extRoots_iso, returned_iso := heq.returned_iso,
+      heap_reach_iso := heq.heap_reach_iso }
+  | ret hret hblk hend hterm heval =>
+    rename_i _ val rv
+    have heval2 : evalOperand st₂.regs val = some (rv.rename ρ) := by
+      rw [← evalOperand_rename_lt heq.regs_iso (hterm_op_lt hblk (by rw [hterm]; exact List.mem_cons_self ..)), heval]; rfl
+    refine ⟨_, ρ, StrongSafeCoreStep.ret (hret_none hret) (heq.blk_eq ▸ hblk)
+      (heq.idx_eq ▸ hend) hterm heval2, ?_⟩
+    exact {
+      blk_eq := heq.blk_eq, idx_eq := heq.idx_eq, regs_iso := heq.regs_iso,
+      ownedMult_eq := heq.ownedMult_eq, extRoots_iso := heq.extRoots_iso,
+      returned_iso := rfl, heap_reach_iso := heq.heap_reach_iso }
+
+/-! ### 12.3 Explicit Schedule-Following Relations (`RightGCBlock`, `AsyncGCIsoTraceFollowsSched`, `FollowsRightSchedule`) -/
+
+/-- Exact right-side GC-burst relation `RightGCBlock TG oracle em₂ fn st₂ sched seg st₂_end`:
+    starting from `st₂`, executes every entry of `sched : List (Bool × SurvivorOperator TG)` in
+    order (`(true, U) ↦ MajorGC_U`, `(false, U) ↦ MinorGC_U`), recording each post-GC state in
+    `seg` (`seg = []` for `[]`, consecutive entries yield consecutive `GCStep`s), and stopping
+    cleanly (`seg = []`, `st₂_end = st₂`) once `st₂.returned ≠ none`. -/
+inductive RightGCBlock (TG : TypeGraph) (oracle : CallOracle) (em₂ : Bool) (fn : CoreFunction) :
+    ExecState → List (Bool × SurvivorOperator TG) → List ExecState → ExecState → Prop where
+  | nil (st₂ : ExecState) :
+      RightGCBlock TG oracle em₂ fn st₂ [] [] st₂
+  | halted {st₂ : ExecState} {item : Bool × SurvivorOperator TG}
+      {rest : List (Bool × SurvivorOperator TG)}
+      (hhalted : st₂.returned ≠ none) :
+      RightGCBlock TG oracle em₂ fn st₂ (item :: rest) [] st₂
+  | step {st₂ st₂_mid st₂_end : ExecState} {isMajor : Bool} {U : SurvivorOperator TG}
+      {rest : List (Bool × SurvivorOperator TG)} {seg : List ExecState}
+      (hret : st₂.returned = none)
+      (hst_mid : st₂_mid = { st₂ with heap :=
+        if isMajor then (majorGC TG U st₂.heap).1 else (minorGC TG U st₂.heap).1 })
+      (hrest : RightGCBlock TG oracle em₂ fn st₂_mid rest seg st₂_end) :
+      RightGCBlock TG oracle em₂ fn st₂ ((isMajor, U) :: rest) (st₂_mid :: seg) st₂_end
+
+theorem RightGCBlock.append_last {TG : TypeGraph} {oracle : CallOracle} {em₂ : Bool}
+    {fn : CoreFunction} {st₂ st₂_end : ExecState}
+    {sched : List (Bool × SurvivorOperator TG)} {seg : List ExecState}
+    (hb : RightGCBlock TG oracle em₂ fn st₂ sched seg st₂_end) :
+    ∃ pref, st₂ :: seg = pref ++ [st₂_end] := by
+  induction hb with
+  | nil st₂ => exact ⟨[], rfl⟩
+  | halted _ => exact ⟨[], rfl⟩
+  | @step st₂ st₂_mid st₂_end _ _ _ seg _ _ _ ih =>
+    obtain ⟨pref, hpref⟩ := ih
+    exact ⟨st₂ :: pref, by simp [hpref]⟩
+
+/-- Non-vacuity length guarantee: whenever `st₂` is unhalted (`st₂.returned = none`), `RightGCBlock`
+    executes ALL `sched.length` consecutive GC entries without skipping any entry, leaving
+    `st₂_end.returned = none`. -/
+theorem RightGCBlock.length_of_unhalted {TG : TypeGraph} {oracle : CallOracle} {em₂ : Bool}
+    {fn : CoreFunction} {st₂ st₂_end : ExecState}
+    {sched : List (Bool × SurvivorOperator TG)} {seg : List ExecState}
+    (hb : RightGCBlock TG oracle em₂ fn st₂ sched seg st₂_end)
+    (hret : st₂.returned = none) :
+    seg.length = sched.length ∧ st₂_end.returned = none := by
+  induction hb with
+  | nil st₂ => exact ⟨rfl, hret⟩
+  | halted hhalted => exact absurd hret hhalted
+  | @step st₂ st₂_mid st₂_end isMajor U rest seg _ hmid _ ih =>
+    have hret_mid : st₂_mid.returned = none := by rw [hmid]; exact hret
+    obtain ⟨hlen, hrend⟩ := ih hret_mid
+    exact ⟨by simp [hlen], hrend⟩
+
+/-- Bidirectional asynchronous GC-stuttering bisimulation trace for arbitrary `em₁ em₂ : Bool`. -/
+inductive AsyncGCIsoTraceBi (TG : TypeGraph) (oracle : CallOracle) (em₁ em₂ : Bool)
+    (fn : CoreFunction) : List ExecState → List ExecState → ObjRenaming → Prop where
+  | single {st₁ st₂ : ExecState} {ρ : ObjRenaming} (heq : ExecReachObsIsoFn TG fn ρ st₁ st₂) :
+      AsyncGCIsoTraceBi TG oracle em₁ em₂ fn [st₁] [st₂] ρ
+  | mutatorStep {tr₁ tr₂ : List ExecState} {st₁ st₁' st₂ st₂' : ExecState} {ρ ρ' : ObjRenaming} :
+      AsyncGCIsoTraceBi TG oracle em₁ em₂ fn (tr₁ ++ [st₁]) (tr₂ ++ [st₂]) ρ →
+      StrongSafeCoreStep TG oracle em₁ fn st₁ st₁' →
+      StrongSafeCoreStep TG oracle em₂ fn st₂ st₂' →
+      ExecReachObsIsoFn TG fn ρ' st₁' st₂' →
+      AsyncGCIsoTraceBi TG oracle em₁ em₂ fn (tr₁ ++ [st₁, st₁']) (tr₂ ++ [st₂, st₂']) ρ'
+  | gcLeft {tr₁ tr₂ : List ExecState} {st₁ st₁' st₂ : ExecState} {ρ : ObjRenaming} :
+      AsyncGCIsoTraceBi TG oracle em₁ em₂ fn (tr₁ ++ [st₁]) (tr₂ ++ [st₂]) ρ →
+      GCStep TG oracle em₁ fn st₁ st₁' →
+      ExecReachObsIsoFn TG fn ρ st₁' st₂ →
+      AsyncGCIsoTraceBi TG oracle em₁ em₂ fn (tr₁ ++ [st₁, st₁']) (tr₂ ++ [st₂]) ρ
+  | gcRight {tr₁ tr₂ : List ExecState} {st₁ st₂ st₂' : ExecState} {ρ : ObjRenaming} :
+      AsyncGCIsoTraceBi TG oracle em₁ em₂ fn (tr₁ ++ [st₁]) (tr₂ ++ [st₂]) ρ →
+      GCStep TG oracle em₂ fn st₂ st₂' →
+      ExecReachObsIsoFn TG fn ρ st₁ st₂' →
+      AsyncGCIsoTraceBi TG oracle em₁ em₂ fn (tr₁ ++ [st₁]) (tr₂ ++ [st₂, st₂']) ρ
+
+/-- **Schedule-Bound Bidirectional Async GC Bisimulation (`AsyncGCIsoTraceFollowsSched`)**:
+    Explicitly binds `rightSched : Nat → List (Bool × SurvivorOperator TG)` into the bisimulation
+    derivation connecting `tr₁` (`em₁`) and `tr₂` (`em₂`):
+    - `rightSched 0` runs immediately at initial state `st₂₀` before left step `0`;
+    - after left step `i` (`tr₁[i] → tr₁[i+1]`, covering BOTH left mutator steps and left GC steps,
+      where `i = pref₁.length`), `rightSched (i + 1)` executes via `RightGCBlock` on the right side
+      starting at `st₂'` (after a matched `StrongSafeCoreStep`) or `st₂` (after a left `GCStep`);
+    - empty lists `[]` emit 0 right GC steps, multi-element lists emit consecutive `MinorGC`/`MajorGC`
+      steps in exact order, and halted frames (`returned ≠ none`) stop cleanly. -/
+inductive AsyncGCIsoTraceFollowsSched (TG : TypeGraph) (oracle : CallOracle)
+    (em₁ em₂ : Bool) (fn : CoreFunction)
+    (rightSched : Nat → List (Bool × SurvivorOperator TG)) :
+    List ExecState → List ExecState → ObjRenaming → Prop where
+  | init {st₁₀ st₂₀ st₂_end : ExecState} {seg : List ExecState} {ρ : ObjRenaming}
+      (hinit_iso : ExecReachObsIsoFn TG fn ρ st₁₀ st₂₀)
+      (hblock : RightGCBlock TG oracle em₂ fn st₂₀ (rightSched 0) seg st₂_end)
+      (hend_iso : ExecReachObsIsoFn TG fn ρ st₁₀ st₂_end) :
+      AsyncGCIsoTraceFollowsSched TG oracle em₁ em₂ fn rightSched [st₁₀] (st₂₀ :: seg) ρ
+  | mutatorStep {pref₁ pref₂ seg : List ExecState} {st₁ st₁' st₂ st₂' st₂_end : ExecState}
+      {ρ ρ' : ObjRenaming}
+      (hprev : AsyncGCIsoTraceFollowsSched TG oracle em₁ em₂ fn rightSched
+        (pref₁ ++ [st₁]) (pref₂ ++ [st₂]) ρ)
+      (hstep₁ : StrongSafeCoreStep TG oracle em₁ fn st₁ st₁')
+      (hstep₂ : StrongSafeCoreStep TG oracle em₂ fn st₂ st₂')
+      (hmid_iso : ExecReachObsIsoFn TG fn ρ' st₁' st₂')
+      (hblock : RightGCBlock TG oracle em₂ fn st₂' (rightSched (pref₁.length + 1)) seg st₂_end)
+      (hend_iso : ExecReachObsIsoFn TG fn ρ' st₁' st₂_end) :
+      AsyncGCIsoTraceFollowsSched TG oracle em₁ em₂ fn rightSched
+        (pref₁ ++ [st₁, st₁']) (pref₂ ++ [st₂, st₂'] ++ seg) ρ'
+  | gcLeft {pref₁ pref₂ seg : List ExecState} {st₁ st₁' st₂ st₂_end : ExecState}
+      {ρ : ObjRenaming}
+      (hprev : AsyncGCIsoTraceFollowsSched TG oracle em₁ em₂ fn rightSched
+        (pref₁ ++ [st₁]) (pref₂ ++ [st₂]) ρ)
+      (hgc₁ : GCStep TG oracle em₁ fn st₁ st₁')
+      (hmid_iso : ExecReachObsIsoFn TG fn ρ st₁' st₂)
+      (hblock : RightGCBlock TG oracle em₂ fn st₂ (rightSched (pref₁.length + 1)) seg st₂_end)
+      (hend_iso : ExecReachObsIsoFn TG fn ρ st₁' st₂_end) :
+      AsyncGCIsoTraceFollowsSched TG oracle em₁ em₂ fn rightSched
+        (pref₁ ++ [st₁, st₁']) (pref₂ ++ [st₂] ++ seg) ρ
+
+/-- Existential schedule-following projection `FollowsRightSchedule` binding `tr₂` directly to `rightSched`. -/
+def FollowsRightSchedule (TG : TypeGraph) (oracle : CallOracle) (em₁ em₂ : Bool)
+    (fn : CoreFunction) (rightSched : Nat → List (Bool × SurvivorOperator TG))
+    (tr₁ tr₂ : List ExecState) : Prop :=
+  ∃ ρ, AsyncGCIsoTraceFollowsSched TG oracle em₁ em₂ fn rightSched tr₁ tr₂ ρ
+
+theorem AsyncGCIsoTraceFollowsSched.nonempty {TG : TypeGraph} {oracle : CallOracle}
+    {em₁ em₂ : Bool} {fn : CoreFunction}
+    {rightSched : Nat → List (Bool × SurvivorOperator TG)}
+    {tr₁ tr₂ : List ExecState} {ρ : ObjRenaming}
+    (h : AsyncGCIsoTraceFollowsSched TG oracle em₁ em₂ fn rightSched tr₁ tr₂ ρ) :
+    tr₁ ≠ [] ∧ tr₂ ≠ [] := by
+  cases h with
+  | init => exact ⟨List.cons_ne_nil _ _, List.cons_ne_nil _ _⟩
+  | mutatorStep =>
+    refine ⟨List.append_ne_nil_of_right_ne_nil _ (List.cons_ne_nil _ _), ?_⟩
+    exact List.append_ne_nil_of_left_ne_nil (List.append_ne_nil_of_right_ne_nil _ (List.cons_ne_nil _ _)) _
+  | gcLeft =>
+    refine ⟨List.append_ne_nil_of_right_ne_nil _ (List.cons_ne_nil _ _), ?_⟩
+    exact List.append_ne_nil_of_left_ne_nil (List.append_ne_nil_of_right_ne_nil _ (List.cons_ne_nil _ _)) _
+
+private theorem list_getLast_of_eq_append {α : Type _} {l p : List α} {x : α}
+    (hl : l ≠ []) (h : l = p ++ [x]) : l.getLast hl = x := by
+  subst h; simp [List.getLast_append_of_ne_nil]
+
+theorem AsyncGCIsoTraceFollowsSched.last_iso {TG : TypeGraph} {oracle : CallOracle}
+    {em₁ em₂ : Bool} {fn : CoreFunction}
+    {rightSched : Nat → List (Bool × SurvivorOperator TG)}
+    {tr₁ tr₂ : List ExecState} {ρ : ObjRenaming}
+    (h : AsyncGCIsoTraceFollowsSched TG oracle em₁ em₂ fn rightSched tr₁ tr₂ ρ) :
+    ExecReachObsIsoFn TG fn ρ (tr₁.getLast h.nonempty.1) (tr₂.getLast h.nonempty.2) := by
+  cases h with
+  | @init st₁₀ st₂₀ st₂_end seg _ _ hblock hend_iso =>
+    obtain ⟨pref, hpref⟩ := hblock.append_last
+    have hlast2 : (st₂₀ :: seg).getLast (List.cons_ne_nil _ _) = st₂_end :=
+      list_getLast_of_eq_append (List.cons_ne_nil _ _) hpref
+    change ExecReachObsIsoFn TG fn ρ st₁₀ ((st₂₀ :: seg).getLast (List.cons_ne_nil _ _))
+    rw [hlast2]; exact hend_iso
+  | @mutatorStep pref₁ pref₂ seg st₁ st₁' st₂ st₂' st₂_end _ _ _ _ _ _ hblock hend_iso =>
+    obtain ⟨pref, hpref⟩ := hblock.append_last
+    have hrew : pref₂ ++ [st₂, st₂'] ++ seg = (pref₂ ++ [st₂] ++ pref) ++ [st₂_end] := by
+      have : [st₂, st₂'] ++ seg = st₂ :: (st₂' :: seg) := rfl
+      rw [List.append_assoc, this, hpref]
+      simp [List.append_assoc]
+    have hne1 : pref₁ ++ [st₁, st₁'] ≠ [] := List.append_ne_nil_of_right_ne_nil _ (List.cons_ne_nil _ _)
+    have hne2 : pref₂ ++ [st₂, st₂'] ++ seg ≠ [] :=
+      List.append_ne_nil_of_left_ne_nil (List.append_ne_nil_of_right_ne_nil _ (List.cons_ne_nil _ _)) _
+    have hlast1 : (pref₁ ++ [st₁, st₁']).getLast hne1 = st₁' := by
+      simp [List.getLast_append_of_ne_nil]
+    have hlast2 : (pref₂ ++ [st₂, st₂'] ++ seg).getLast hne2 = st₂_end :=
+      list_getLast_of_eq_append hne2 hrew
+    change ExecReachObsIsoFn TG fn ρ ((pref₁ ++ [st₁, st₁']).getLast hne1) ((pref₂ ++ [st₂, st₂'] ++ seg).getLast hne2)
+    rw [hlast1, hlast2]; exact hend_iso
+  | @gcLeft pref₁ pref₂ seg st₁ st₁' st₂ st₂_end _ _ _ _ hblock hend_iso =>
+    obtain ⟨pref, hpref⟩ := hblock.append_last
+    have hrew : pref₂ ++ [st₂] ++ seg = (pref₂ ++ pref) ++ [st₂_end] := by
+      have : [st₂] ++ seg = st₂ :: seg := rfl
+      rw [List.append_assoc, this, hpref, List.append_assoc]
+    have hne1 : pref₁ ++ [st₁, st₁'] ≠ [] := List.append_ne_nil_of_right_ne_nil _ (List.cons_ne_nil _ _)
+    have hne2 : pref₂ ++ [st₂] ++ seg ≠ [] :=
+      List.append_ne_nil_of_left_ne_nil (List.append_ne_nil_of_right_ne_nil _ (List.cons_ne_nil _ _)) _
+    have hlast1 : (pref₁ ++ [st₁, st₁']).getLast hne1 = st₁' := by
+      simp [List.getLast_append_of_ne_nil]
+    have hlast2 : (pref₂ ++ [st₂] ++ seg).getLast hne2 = st₂_end :=
+      list_getLast_of_eq_append hne2 hrew
+    change ExecReachObsIsoFn TG fn ρ ((pref₁ ++ [st₁, st₁']).getLast hne1) ((pref₂ ++ [st₂] ++ seg).getLast hne2)
+    rw [hlast1, hlast2]; exact hend_iso
+
+private theorem rightGCBlock_to_asyncGCIsoTraceBi {TG : TypeGraph} {oracle : CallOracle}
+    {em₁ em₂ : Bool} {fn : CoreFunction} :
+    ∀ {st₂ st₂_end : ExecState} {sched : List (Bool × SurvivorOperator TG)} {seg : List ExecState}
+      {pref₁ pref₂ : List ExecState} {st₁ : ExecState} {ρ : ObjRenaming},
+      RightGCBlock TG oracle em₂ fn st₂ sched seg st₂_end →
+      WF TG st₂.heap →
+      ExecReachObsIsoFn TG fn ρ st₁ st₂ →
+      AsyncGCIsoTraceBi TG oracle em₁ em₂ fn (pref₁ ++ [st₁]) (pref₂ ++ [st₂]) ρ →
+      AsyncGCIsoTraceBi TG oracle em₁ em₂ fn (pref₁ ++ [st₁]) (pref₂ ++ [st₂] ++ seg) ρ := by
+  intro st₂ st₂_end sched seg pref₁ pref₂ st₁ ρ hblock
+  induction hblock generalizing pref₂ with
+  | nil st₂ => intro _ _ hb; simpa using hb
+  | halted _ => intro _ _ hb; simpa using hb
+  | @step st₂ st₂_mid st₂_end isMajor U rest seg hret hmid hrest ih =>
+    intro hwf₂ hiso hb
+    let hgc : GCStep TG oracle em₂ fn st₂ st₂_mid := by
+      cases isMajor with
+      | true => simpa [hmid] using GCStep.majorGC (TG := TG) (oracle := oracle) (elideMode := em₂) (fn := fn) U hret
+      | false => simpa [hmid] using GCStep.minorGC (TG := TG) (oracle := oracle) (elideMode := em₂) (fn := fn) U hret
+    obtain ⟨hiso', hwf₂', _⟩ := theorem_2B_async_gc_iso_stutter_right_bi hwf₂ hiso hgc
+    have hb1 : AsyncGCIsoTraceBi TG oracle em₁ em₂ fn (pref₁ ++ [st₁]) ((pref₂ ++ [st₂]) ++ [st₂_mid]) ρ := by
+      simpa [List.append_assoc] using AsyncGCIsoTraceBi.gcRight hb hgc hiso'
+    have hres := ih hwf₂' hiso' hb1
+    simpa [List.append_assoc] using hres
+
+/-- Constructive execution of `RightGCBlock`: extends `CoreTrace` and preserves `WF`, `ExecObjBoundedFn`,
+    `ExecReachObsIsoFn`, and `head?` while producing an explicit `RightGCBlock` proof witness! -/
+private theorem exec_rightGCBlock_fn {TG : TypeGraph} {oracle : CallOracle} {em₂ : Bool}
+    {fn : CoreFunction} :
+    ∀ (sched : List (Bool × SurvivorOperator TG))
+      {pref₂ : List ExecState} {st₁ st₂ : ExecState} {ρ : ObjRenaming},
+      CoreTrace TG oracle em₂ fn (pref₂ ++ [st₂]) →
+      WF TG st₂.heap →
+      ExecObjBoundedFn fn st₂ →
+      ExecReachObsIsoFn TG fn ρ st₁ st₂ →
+      ∃ seg st₂_end pref_ext,
+        st₂ :: seg = pref_ext ++ [st₂_end] ∧
+        RightGCBlock TG oracle em₂ fn st₂ sched seg st₂_end ∧
+        CoreTrace TG oracle em₂ fn ((pref₂ ++ pref_ext) ++ [st₂_end]) ∧
+        WF TG st₂_end.heap ∧
+        ExecObjBoundedFn fn st₂_end ∧
+        ExecReachObsIsoFn TG fn ρ st₁ st₂_end := by
+  intro sched
+  induction sched with
+  | nil =>
+    intro pref₂ st₁ st₂ ρ ht₂ hwf₂ hb₂ hiso
+    exact ⟨[], st₂, [], rfl, RightGCBlock.nil st₂, by simpa using ht₂, hwf₂, hb₂, hiso⟩
+  | cons item rest ih =>
+    intro pref₂ st₁ st₂ ρ ht₂ hwf₂ hb₂ hiso
+    rcases item with ⟨isMajor, U⟩
+    by_cases hret : st₂.returned = none
+    · let st₂_mid : ExecState :=
+        { st₂ with heap := if isMajor then (majorGC TG U st₂.heap).1 else (minorGC TG U st₂.heap).1 }
+      let hgc : GCStep TG oracle em₂ fn st₂ st₂_mid := by
+        cases isMajor with
+        | true => simpa [st₂_mid] using GCStep.majorGC (TG := TG) (oracle := oracle) (elideMode := em₂) (fn := fn) U hret
+        | false => simpa [st₂_mid] using GCStep.minorGC (TG := TG) (oracle := oracle) (elideMode := em₂) (fn := fn) U hret
+      obtain ⟨hiso_mid, hwf_mid, hb_mid_fn⟩ := theorem_2B_async_gc_iso_stutter_right_bi hwf₂ hiso hgc
+      have ht₂_mid : CoreTrace TG oracle em₂ fn ((pref₂ ++ [st₂]) ++ [st₂_mid]) := by
+        simpa [List.append_assoc] using CoreTrace.snoc ht₂ hgc.toCoreStep
+      obtain ⟨seg_rest, st₂_end, pref_rest, hshape, hblk_rest, ht_end, hwf_end, hb_end, hiso_end⟩ :=
+        ih ht₂_mid hwf_mid (hb_mid_fn hb₂) hiso_mid
+      refine ⟨st₂_mid :: seg_rest, st₂_end, st₂ :: pref_rest, by simp [hshape],
+        RightGCBlock.step hret rfl hblk_rest, ?_, hwf_end, hb_end, hiso_end⟩
+      simpa [List.append_assoc] using ht_end
+    · exact ⟨[], st₂, [], rfl, RightGCBlock.halted hret, by simpa using ht₂, hwf₂, hb₂, hiso⟩
+
+/-- **Mutator-Step-Indexed Schedule-Following Relation (`AsyncGCIsoTraceFollowsMutatorSched`)**:
+    Alternative schedule indexing by left **mutator** step count `m`:
+    - `mutSched 0` executes before left mutator step `0`;
+    - after the `m`-th left mutator step (incrementing `m ↦ m + 1`), `mutSched (m + 1)` executes
+      via `RightGCBlock` on the right;
+    - left GC steps leave `m` unchanged and execute no extra right GC steps (`[]`). -/
+inductive AsyncGCIsoTraceFollowsMutatorSched (TG : TypeGraph) (oracle : CallOracle)
+    (em₁ em₂ : Bool) (fn : CoreFunction)
+    (mutSched : Nat → List (Bool × SurvivorOperator TG)) :
+    List ExecState → List ExecState → Nat → ObjRenaming → Prop where
+  | init {st₁₀ st₂₀ st₂_end : ExecState} {seg : List ExecState} {ρ : ObjRenaming}
+      (hinit_iso : ExecReachObsIsoFn TG fn ρ st₁₀ st₂₀)
+      (hblock : RightGCBlock TG oracle em₂ fn st₂₀ (mutSched 0) seg st₂_end)
+      (hend_iso : ExecReachObsIsoFn TG fn ρ st₁₀ st₂_end) :
+      AsyncGCIsoTraceFollowsMutatorSched TG oracle em₁ em₂ fn mutSched [st₁₀] (st₂₀ :: seg) 0 ρ
+  | mutatorStep {pref₁ pref₂ seg : List ExecState} {st₁ st₁' st₂ st₂' st₂_end : ExecState}
+      {m : Nat} {ρ ρ' : ObjRenaming}
+      (hprev : AsyncGCIsoTraceFollowsMutatorSched TG oracle em₁ em₂ fn mutSched
+        (pref₁ ++ [st₁]) (pref₂ ++ [st₂]) m ρ)
+      (hstep₁ : StrongSafeCoreStep TG oracle em₁ fn st₁ st₁')
+      (hstep₂ : StrongSafeCoreStep TG oracle em₂ fn st₂ st₂')
+      (hmid_iso : ExecReachObsIsoFn TG fn ρ' st₁' st₂')
+      (hblock : RightGCBlock TG oracle em₂ fn st₂' (mutSched (m + 1)) seg st₂_end)
+      (hend_iso : ExecReachObsIsoFn TG fn ρ' st₁' st₂_end) :
+      AsyncGCIsoTraceFollowsMutatorSched TG oracle em₁ em₂ fn mutSched
+        (pref₁ ++ [st₁, st₁']) (pref₂ ++ [st₂, st₂'] ++ seg) (m + 1) ρ'
+  | gcLeft {pref₁ pref₂ : List ExecState} {st₁ st₁' st₂ : ExecState} {m : Nat} {ρ : ObjRenaming}
+      (hprev : AsyncGCIsoTraceFollowsMutatorSched TG oracle em₁ em₂ fn mutSched
+        (pref₁ ++ [st₁]) (pref₂ ++ [st₂]) m ρ)
+      (hgc₁ : GCStep TG oracle em₁ fn st₁ st₁')
+      (hend_iso : ExecReachObsIsoFn TG fn ρ st₁' st₂) :
+      AsyncGCIsoTraceFollowsMutatorSched TG oracle em₁ em₂ fn mutSched
+        (pref₁ ++ [st₁, st₁']) (pref₂ ++ [st₂]) m ρ
+
+theorem AsyncGCIsoTraceFollowsMutatorSched.nonempty {TG : TypeGraph} {oracle : CallOracle}
+    {em₁ em₂ : Bool} {fn : CoreFunction}
+    {mutSched : Nat → List (Bool × SurvivorOperator TG)}
+    {tr₁ tr₂ : List ExecState} {m : Nat} {ρ : ObjRenaming}
+    (h : AsyncGCIsoTraceFollowsMutatorSched TG oracle em₁ em₂ fn mutSched tr₁ tr₂ m ρ) :
+    tr₁ ≠ [] ∧ tr₂ ≠ [] := by
+  cases h with
+  | init => exact ⟨List.cons_ne_nil _ _, List.cons_ne_nil _ _⟩
+  | mutatorStep =>
+    refine ⟨List.append_ne_nil_of_right_ne_nil _ (List.cons_ne_nil _ _), ?_⟩
+    exact List.append_ne_nil_of_left_ne_nil (List.append_ne_nil_of_right_ne_nil _ (List.cons_ne_nil _ _)) _
+  | gcLeft =>
+    exact ⟨List.append_ne_nil_of_right_ne_nil _ (List.cons_ne_nil _ _),
+           List.append_ne_nil_of_right_ne_nil _ (List.cons_ne_nil _ _)⟩
+
+theorem AsyncGCIsoTraceFollowsMutatorSched.last_iso {TG : TypeGraph} {oracle : CallOracle}
+    {em₁ em₂ : Bool} {fn : CoreFunction}
+    {mutSched : Nat → List (Bool × SurvivorOperator TG)}
+    {tr₁ tr₂ : List ExecState} {m : Nat} {ρ : ObjRenaming}
+    (h : AsyncGCIsoTraceFollowsMutatorSched TG oracle em₁ em₂ fn mutSched tr₁ tr₂ m ρ) :
+    ExecReachObsIsoFn TG fn ρ (tr₁.getLast h.nonempty.1) (tr₂.getLast h.nonempty.2) := by
+  cases h with
+  | @init st₁₀ st₂₀ st₂_end seg _ _ hblock hend_iso =>
+    obtain ⟨pref, hpref⟩ := hblock.append_last
+    have hlast2 : (st₂₀ :: seg).getLast (List.cons_ne_nil _ _) = st₂_end :=
+      list_getLast_of_eq_append (List.cons_ne_nil _ _) hpref
+    change ExecReachObsIsoFn TG fn ρ st₁₀ ((st₂₀ :: seg).getLast (List.cons_ne_nil _ _))
+    rw [hlast2]; exact hend_iso
+  | @mutatorStep pref₁ pref₂ seg st₁ st₁' st₂ st₂' st₂_end _ _ _ _ _ _ _ hblock hend_iso =>
+    obtain ⟨pref, hpref⟩ := hblock.append_last
+    have hrew : pref₂ ++ [st₂, st₂'] ++ seg = (pref₂ ++ [st₂] ++ pref) ++ [st₂_end] := by
+      have : [st₂, st₂'] ++ seg = st₂ :: (st₂' :: seg) := rfl
+      rw [List.append_assoc, this, hpref]
+      simp [List.append_assoc]
+    have hne1 : pref₁ ++ [st₁, st₁'] ≠ [] := List.append_ne_nil_of_right_ne_nil _ (List.cons_ne_nil _ _)
+    have hne2 : pref₂ ++ [st₂, st₂'] ++ seg ≠ [] :=
+      List.append_ne_nil_of_left_ne_nil (List.append_ne_nil_of_right_ne_nil _ (List.cons_ne_nil _ _)) _
+    have hlast1 : (pref₁ ++ [st₁, st₁']).getLast hne1 = st₁' := by
+      simp [List.getLast_append_of_ne_nil]
+    have hlast2 : (pref₂ ++ [st₂, st₂'] ++ seg).getLast hne2 = st₂_end :=
+      list_getLast_of_eq_append hne2 hrew
+    change ExecReachObsIsoFn TG fn ρ ((pref₁ ++ [st₁, st₁']).getLast hne1) ((pref₂ ++ [st₂, st₂'] ++ seg).getLast hne2)
+    rw [hlast1, hlast2]; exact hend_iso
+  | gcLeft _ _ hend_iso =>
+    simpa [List.getLast_append_of_ne_nil] using hend_iso
+
+/-! ### 12.4 Syntactic Strong-Fragment Predicate & Checked-Trace Lifting (`CoreStep` → `StrongSafeCoreStep ∨ GCStep`) -/
+
+/-- Decidable syntactic check that an instruction contains no weak-reference operations. -/
+def CoreOp.isStrongFragment : CoreOp → Bool
+  | .weakDowngrade _ | .weakUpgrade _ | .weakRelease _ => false
+  | _ => true
+
+/-- Decidable syntactic check that a `CoreFunction` lies in the strong fragment (zero `Weak*` ops). -/
+def IsStrongFragmentFn (fn : CoreFunction) : Bool :=
+  fn.blocks.all fun blk => blk.insts.all fun inst => inst.op.isStrongFragment
+
+private theorem isStrongFragmentFn_inst {fn : CoreFunction} (h : IsStrongFragmentFn fn = true)
+    {b : BlockId} {blk : Block} {i : Nat} {inst : Inst}
+    (hblk : fn.blocks[b]? = some blk) (hinst : blk.insts[i]? = some inst) :
+    inst.op.isStrongFragment = true := by
+  unfold IsStrongFragmentFn at h
+  have hblk_mem : blk ∈ fn.blocks := List.mem_of_getElem? hblk
+  have hinst_mem : inst ∈ blk.insts := List.mem_of_getElem? hinst
+  exact (List.all_eq_true.mp (List.all_eq_true.mp h blk hblk_mem)) inst hinst_mem
+
+/-- Every step of a `CoreTrace` executing a checked strong-fragment function (`checkFunction = true`
+    and `IsStrongFragmentFn = true`) is AUTOMATICALLY either a `StrongSafeCoreStep` or a `GCStep`! -/
+theorem checked_strong_coreStep_to_strongSafe_or_gc {TG : TypeGraph} {FS : FieldSchema TG}
+    {oracle : CallOracle} {em : Bool} {fn : CoreFunction}
+    (hchk : checkFunction TG FS fn = true)
+    (hstrong_fn : IsStrongFragmentFn fn = true)
+    (hstrong_slots : StrongSlotsTyped TG FS)
+    (horacle : CallOracleSound TG FS oracle)
+    (horacle_extra : CallOracleExtra TG FS oracle)
+    {tr : List ExecState} (ht : CoreTrace TG oracle em fn tr)
+    (hinit : InitFrameInv TG FS fn (tr[0]'(ht.nonempty)))
+    {k : Nat} (hk : k + 1 < tr.length) :
+    StrongSafeCoreStep TG oracle em fn (tr[k]'(Nat.lt_of_succ_lt hk)) tr[k + 1] ∨
+    GCStep TG oracle em fn (tr[k]'(Nat.lt_of_succ_lt hk)) tr[k + 1] := by
+  have hk_lt : k < tr.length := Nat.lt_of_succ_lt hk
+  have htrace := theorem_1_checker_soundness_trace hchk hstrong_slots horacle horacle_extra ht hinit
+  have hinv_prefix : ∀ j (hj : j ≤ k), FrameInv TG FS fn (tr[j]'(Nat.lt_of_le_of_lt hj hk_lt)) :=
+    fun j hj => (htrace j (Nat.lt_of_le_of_lt hj hk_lt)).1
+  have hinv_k := hinv_prefix k (Nat.le_refl k)
+  have hinitB : (tr[0]'(ht.nonempty)).blk = 0 := hinit.pc_entry.1
+  have hinitI : (tr[0]'(ht.nonempty)).idx = 0 := hinit.pc_entry.2.1
+  have hchk' := hchk
+  unfold checkFunction at hchk'
+  simp only [Bool.and_eq_true] at hchk'
+  have hdom := checkDominators_sound hchk'.1.1.1
+  have hreg := checkRegDefs_sound hchk'.1.1.2
+  have hty := checkTypingAndSSA_valid hchk'.1.2
+  have hr8 := checkR8AndWitnesses_valid hchk'.2
+  have hstep := ht.step_at k hk
+  generalize tr[k + 1]'hk = st_next at hstep ⊢
+  cases hstep with
+  | alloc h1 h2 h3 h4 h5 h6 => exact Or.inl (StrongSafeCoreStep.alloc h1 h2 h3 h4 h5 h6)
+  | copy h1 h2 h3 h4 h5 h6 => exact Or.inl (StrongSafeCoreStep.copy h1 h2 h3 h4 h5 h6)
+  | move h1 h2 h3 h4 h5 h6 => exact Or.inl (StrongSafeCoreStep.move h1 h2 h3 h4 h5 h6)
+  | borrow h1 h2 h3 h4 h5 h6 => exact Or.inl (StrongSafeCoreStep.borrow h1 h2 h3 h4 h5 h6)
+  | @retain blk inst src v hret hblk hinst hop heval =>
+    left
+    obtain ⟨_, linCur, _, _, _, hlinCur, _, huses⟩ := step_inst_r8_extract hr8 hinv_k hblk hinst
+    have huse : checkR8UseOp fn linCur src = true := huses src (by rw [hop]; exact List.mem_cons_self ..)
+    have hdom_op : ∀ r, src = .reg r → RegDomLoc fn r ⟨(tr[k]'hk_lt).blk, (tr[k]'hk_lt).idx⟩ := fun r hr =>
+      operandDominatesInst_to_regDomLoc (hr ▸ hty.inst_ops_dom _ blk _ inst hblk hinst src (by rw [hop]; exact List.mem_cons_self ..))
+    refine StrongSafeCoreStep.retain hret hblk hinst hop heval (fun o ho => ?_)
+    have ⟨hroot, hlive⟩ := checkR8UseOp_implies_root_pos hdom hreg hty horacle ht hinitB hinitI hk_lt
+      hinv_prefix hlinCur hdom_op huse (ho ▸ heval)
+    exact ⟨hlive, o, hroot, Reach.refl o⟩
+  | @release blk inst src v hret hblk hinst hop heval =>
+    left
+    obtain ⟨_, linCur, _, _, _, hlinCur, _, huses⟩ := step_inst_r8_extract hr8 hinv_k hblk hinst
+    have huse : checkR8UseOp fn linCur src = true := huses src (by rw [hop]; exact List.mem_cons_self ..)
+    have hdom_op : ∀ r, src = .reg r → RegDomLoc fn r ⟨(tr[k]'hk_lt).blk, (tr[k]'hk_lt).idx⟩ := fun r hr =>
+      operandDominatesInst_to_regDomLoc (hr ▸ hty.inst_ops_dom _ blk _ inst hblk hinst src (by rw [hop]; exact List.mem_cons_self ..))
+    refine StrongSafeCoreStep.release hret hblk hinst hop heval (fun o ho => ?_)
+    exact (checkR8UseOp_implies_root_pos hdom hreg hty horacle ht hinitB hinitI hk_lt
+      hinv_prefix hlinCur hdom_op huse (ho ▸ heval)).1
+  | @fieldStorePtr blk inst recv val slot mode ann u yv hret hblk hinst hop hrecv hval =>
+    left
+    obtain ⟨_, linCur, _, _, _, hlinCur, _, huses⟩ := step_inst_r8_extract hr8 hinv_k hblk hinst
+    have huse_recv : checkR8UseOp fn linCur recv = true := huses recv (by rw [hop]; exact List.mem_cons_self ..)
+    have huse_val : checkR8UseOp fn linCur val = true := huses val (by rw [hop]; exact List.mem_cons_of_mem _ (List.mem_cons_self ..))
+    have hrecv_dom : ∀ r, recv = .reg r → RegDomLoc fn r ⟨(tr[k]'hk_lt).blk, (tr[k]'hk_lt).idx⟩ := fun r hr =>
+      operandDominatesInst_to_regDomLoc (hr ▸ hty.inst_ops_dom _ blk _ inst hblk hinst recv (by rw [hop]; exact List.mem_cons_self ..))
+    have hval_dom : ∀ r, val = .reg r → RegDomLoc fn r ⟨(tr[k]'hk_lt).blk, (tr[k]'hk_lt).idx⟩ := fun r hr =>
+      operandDominatesInst_to_regDomLoc (hr ▸ hty.inst_ops_dom _ blk _ inst hblk hinst val (by rw [hop]; exact List.mem_cons_of_mem _ (List.mem_cons_self ..)))
+    have ⟨hu_root, hu_live⟩ := checkR8UseOp_implies_root_pos hdom hreg hty horacle ht hinitB hinitI hk_lt
+      hinv_prefix hlinCur hrecv_dom huse_recv hrecv
+    have hu_reach : SafeState.Reach_heap TG (tr[k]'hk_lt).heap u := ⟨hu_live, u, hu_root, Reach.refl u⟩
+    have hyv_root_live : ∀ v, yv = .ptr v → (tr[k]'hk_lt).heap.roots v ≥ 1 ∧ v ∈ (tr[k]'hk_lt).heap.liveIds := fun v hv =>
+      checkR8UseOp_implies_root_pos hdom hreg hty horacle ht hinitB hinitI hk_lt
+        hinv_prefix hlinCur hval_dom huse_val (hv ▸ hval)
+    have hty_fs := hty.inst_ty_ok _ blk _ inst hblk hinst
+    rw [hop] at hty_fs; dsimp only at hty_fs
+    obtain ⟨_, T_rx, T_slot, hrx_ty, hslot_ty, hval_sub⟩ := hty_fs
+    have hu_dyn : ValHasDynTy TG (tr[k]'hk_lt).heap (.ptr u) (.nominal T_rx) :=
+      hrx_ty ▸ evalOperand_ty_live hinv_k (fun r hr => (hrecv_dom r hr).1) hrecv
+        (fun _ h => by cases h; exact hu_live) (fun _ h => by cases h)
+    obtain ⟨ru, hru, hsub_u⟩ := hu_dyn
+    have hslot_ru : FS.slotTy ru.ty slot = some T_slot := FS.slotTy_inherit ru.ty T_rx slot T_slot hsub_u hslot_ty
+    have hslot_mem : slot ∈ TG.strongSlots ru.ty := (FS.slotTy_dom ru.ty slot).mp (by simp [hslot_ru])
+    have hts_strong := hstrong_slots T_rx slot T_slot hslot_ty
+    have hyv_not_weak : ∀ cb, yv ≠ .weak cb := by
+      intro cb hcb; subst hcb
+      cases val with
+      | constNull => simp [evalOperand] at hval
+      | constScalar _ => simp [evalOperand] at hval
+      | reg vr =>
+        obtain ⟨wt, hwt⟩ := hinv_k.regs_weak_ty vr (hval_dom vr rfl).1 cb hval
+        rcases hts_strong with ⟨tn, htn⟩ | hto
+        · rw [htn] at hval_sub; simp [CoreFunction.opTy, hwt, SubStaticTy] at hval_sub
+        · rw [hto] at hval_sub; simp [CoreFunction.opTy, hwt, SubStaticTy] at hval_sub
+    have hyv_dyn : ValHasDynTy TG (tr[k]'hk_lt).heap yv (fn.opTy val) :=
+      evalOperand_ty_live hinv_k (fun r hr => (hval_dom r hr).1) hval
+        (fun v hv => (hyv_root_live v hv).2) (fun cb hcb => absurd hcb (hyv_not_weak cb))
+    have hyv_static : ValHasStaticTy TG (tr[k]'hk_lt).heap (tr[k]'hk_lt).weakTys yv (fn.opTy val) := by
+      cases yv with
+      | scalar _ => cases hvt : fn.opTy val <;> rw [hvt] at hyv_dyn <;> exact hyv_dyn
+      | null => cases hvt : fn.opTy val <;> rw [hvt] at hyv_dyn <;> exact hyv_dyn
+      | ptr o => cases hvt : fn.opTy val <;> rw [hvt] at hyv_dyn <;> exact hyv_dyn
+      | weak cb => exact absurd rfl (hyv_not_weak cb)
+    have hcompat : StoreTypeCompat TG (tr[k]'hk_lt).heap u yv.toHeapVal :=
+      fieldSchema_storeTypeCompat FS rfl ⟨ru, hru, hsub_u⟩ hslot_ty hyv_static hval_sub
+    have hcopy_safe : mode = .copy → ∀ v, yv.toHeapVal = Val.ptr v → SafeState.Reach_heap TG (tr[k]'hk_lt).heap v := by
+      intro _ v hv
+      cases yv with
+      | ptr v' =>
+        simp only [CoreVal.toHeapVal, Val.ptr.injEq] at hv; subst hv
+        have ⟨hrv, hlv⟩ := hyv_root_live v' rfl
+        exact ⟨hlv, v', hrv, Reach.refl v'⟩
+      | null | scalar _ | weak _ => simp [CoreVal.toHeapVal] at hv
+    have hmove_safe : mode = .move → ∀ v, yv.toHeapVal = Val.ptr v → (tr[k]'hk_lt).heap.roots v ≥ 1 := by
+      intro _ v hv
+      cases yv with
+      | ptr v' =>
+        simp only [CoreVal.toHeapVal, Val.ptr.injEq] at hv; subst hv
+        exact (hyv_root_live v' rfl).1
+      | null | scalar _ | weak _ => simp [CoreVal.toHeapVal] at hv
+    exact StrongSafeCoreStep.fieldStorePtr hret hblk hinst hop hrecv hval hu_reach hru hslot_mem hcompat hcopy_safe hmove_safe
+  | @fieldStoreNull blk inst recv val slot mode ann yv hret hblk hinst hop hrecv hval =>
+    left
+    obtain ⟨_, linCur, _, _, _, hlinCur, _, huses⟩ := step_inst_r8_extract hr8 hinv_k hblk hinst
+    have huse_val : checkR8UseOp fn linCur val = true := huses val (by rw [hop]; exact List.mem_cons_of_mem _ (List.mem_cons_self ..))
+    have hval_dom : ∀ r, val = .reg r → RegDomLoc fn r ⟨(tr[k]'hk_lt).blk, (tr[k]'hk_lt).idx⟩ := fun r hr =>
+      operandDominatesInst_to_regDomLoc (hr ▸ hty.inst_ops_dom _ blk _ inst hblk hinst val (by rw [hop]; exact List.mem_cons_of_mem _ (List.mem_cons_self ..)))
+    refine StrongSafeCoreStep.fieldStoreNull hret hblk hinst hop hrecv hval (fun _ v hv => ?_)
+    cases yv with
+    | ptr v' =>
+      simp only [CoreVal.toHeapVal, Val.ptr.injEq] at hv; subst hv
+      exact (checkR8UseOp_implies_root_pos hdom hreg hty horacle ht hinitB hinitI hk_lt
+        hinv_prefix hlinCur hval_dom huse_val hval).1
+    | null | scalar _ | weak _ => simp [CoreVal.toHeapVal] at hv
+  | @fieldLoadPtr blk inst dst recv slot u ru hv hret hblk hinst hop hdst hrecv hu hsl =>
+    left
+    obtain ⟨_, linCur, _, _, _, hlinCur, _, huses⟩ := step_inst_r8_extract hr8 hinv_k hblk hinst
+    have huse_recv : checkR8UseOp fn linCur recv = true := huses recv (by rw [hop]; exact List.mem_cons_self ..)
+    have hrecv_dom : ∀ r, recv = .reg r → RegDomLoc fn r ⟨(tr[k]'hk_lt).blk, (tr[k]'hk_lt).idx⟩ := fun r hr =>
+      operandDominatesInst_to_regDomLoc (hr ▸ hty.inst_ops_dom _ blk _ inst hblk hinst recv (by rw [hop]; exact List.mem_cons_self ..))
+    have ⟨hu_root, hu_live⟩ := checkR8UseOp_implies_root_pos hdom hreg hty horacle ht hinitB hinitI hk_lt
+      hinv_prefix hlinCur hrecv_dom huse_recv hrecv
+    exact StrongSafeCoreStep.fieldLoadPtr hret hblk hinst hop hdst hrecv hu hsl ⟨hu_live, u, hu_root, Reach.refl u⟩
+  | fieldLoadNull h1 h2 h3 h4 h5 h6 => exact Or.inl (StrongSafeCoreStep.fieldLoadNull h1 h2 h3 h4 h5 h6)
+  | @clearSlotPtr blk inst recv slot u hret hblk hinst hop hrecv =>
+    left
+    obtain ⟨_, linCur, _, _, _, hlinCur, _, huses⟩ := step_inst_r8_extract hr8 hinv_k hblk hinst
+    have huse_recv : checkR8UseOp fn linCur recv = true := huses recv (by rw [hop]; exact List.mem_cons_self ..)
+    have hrecv_dom : ∀ r, recv = .reg r → RegDomLoc fn r ⟨(tr[k]'hk_lt).blk, (tr[k]'hk_lt).idx⟩ := fun r hr =>
+      operandDominatesInst_to_regDomLoc (hr ▸ hty.inst_ops_dom _ blk _ inst hblk hinst recv (by rw [hop]; exact List.mem_cons_self ..))
+    have ⟨hu_root, hu_live⟩ := checkR8UseOp_implies_root_pos hdom hreg hty horacle ht hinitB hinitI hk_lt
+      hinv_prefix hlinCur hrecv_dom huse_recv hrecv
+    have hty_cs := hty.inst_ty_ok _ blk _ inst hblk hinst
+    rw [hop] at hty_cs; dsimp only at hty_cs
+    obtain ⟨_, T_rx, T_slot, hrx_ty, hslot_ty⟩ := hty_cs
+    have hu_dyn : ValHasDynTy TG (tr[k]'hk_lt).heap (.ptr u) (.nominal T_rx) :=
+      hrx_ty ▸ evalOperand_ty_live hinv_k (fun r hr => (hrecv_dom r hr).1) hrecv
+        (fun _ h => by cases h; exact hu_live) (fun _ h => by cases h)
+    obtain ⟨ru, hru, hsub_u⟩ := hu_dyn
+    have hslot_ru : FS.slotTy ru.ty slot = some T_slot := FS.slotTy_inherit ru.ty T_rx slot T_slot hsub_u hslot_ty
+    have hslot_mem : slot ∈ TG.strongSlots ru.ty := (FS.slotTy_dom ru.ty slot).mp (by simp [hslot_ru])
+    exact StrongSafeCoreStep.clearSlotPtr hret hblk hinst hop hrecv ⟨hu_live, u, hu_root, Reach.refl u⟩ hru hslot_mem
+  | clearSlotNull h1 h2 h3 h4 h5 => exact Or.inl (StrongSafeCoreStep.clearSlotNull h1 h2 h3 h4 h5)
+  | weakDowngradePtr _ hblk hinst hop _ _ _ _ _ =>
+    have hs := isStrongFragmentFn_inst hstrong_fn hblk hinst
+    rw [hop] at hs; simp [CoreOp.isStrongFragment] at hs
+  | weakUpgrade _ hblk hinst hop _ _ =>
+    have hs := isStrongFragmentFn_inst hstrong_fn hblk hinst
+    rw [hop] at hs; simp [CoreOp.isStrongFragment] at hs
+  | weakRelease _ hblk hinst hop _ =>
+    have hs := isStrongFragmentFn_inst hstrong_fn hblk hinst
+    rw [hop] at hs; simp [CoreOp.isStrongFragment] at hs
+  | scalarOp h1 h2 h3 h4 h5 h6 h7 => exact Or.inl (StrongSafeCoreStep.scalarOp h1 h2 h3 h4 h5 h6 h7)
+  | zeroInit h1 h2 h3 h4 h5 => exact Or.inl (StrongSafeCoreStep.zeroInit h1 h2 h3 h4 h5)
+  | @call blk inst fid args abi argVals heap' rv wT' nO' nW' hret hblk hinst hop hargsLen hargsEval hcall =>
+    left
+    obtain ⟨_, linCur, _, _, _, hlinCur, _, huses⟩ := step_inst_r8_extract hr8 hinv_k hblk hinst
+    have hargsReach : ∀ arg ∈ argVals, ∀ o, arg = .ptr o → SafeState.Reach_heap TG (tr[k]'hk_lt).heap o := by
+      intro arg hmem o ho; subst ho
+      obtain ⟨i, hi, hget⟩ := List.getElem_of_mem hmem
+      have hi_args : i < args.length := hargsLen ▸ hi
+      have hev := hargsEval i hi_args
+      rw [List.getElem?_eq_getElem hi, hget] at hev
+      cases ha : args[i]? with
+      | none => rw [ha] at hev; cases hev
+      | some a =>
+        rw [ha] at hev; simp only [Option.bind_some] at hev
+        have ha_mem : a ∈ CoreFunction.instOperands inst.op := by rw [hop]; exact List.mem_of_getElem? ha
+        have huse_a : checkR8UseOp fn linCur a = true := huses a ha_mem
+        have ha_dom : ∀ r, a = .reg r → RegDomLoc fn r ⟨(tr[k]'hk_lt).blk, (tr[k]'hk_lt).idx⟩ := fun r hr =>
+          operandDominatesInst_to_regDomLoc (hr ▸ hty.inst_ops_dom _ blk _ inst hblk hinst a ha_mem)
+        have ⟨hroot, hlive⟩ := checkR8UseOp_implies_root_pos hdom hreg hty horacle ht hinitB hinitI hk_lt
+          hinv_prefix hlinCur ha_dom huse_a hev
+        exact ⟨hlive, o, hroot, Reach.refl o⟩
+    exact StrongSafeCoreStep.call hret hblk hinst hop hargsLen hargsEval hargsReach hcall
+  | jump h1 h2 h3 h4 h5 h6 => exact Or.inl (StrongSafeCoreStep.jump h1 h2 h3 h4 h5 h6)
+  | condBranch h1 h2 h3 h4 h5 h6 h7 => exact Or.inl (StrongSafeCoreStep.condBranch h1 h2 h3 h4 h5 h6 h7)
+  | ret h1 h2 h3 h4 h5 => exact Or.inl (StrongSafeCoreStep.ret h1 h2 h3 h4 h5)
+  | minorGC U hret => exact Or.inr (GCStep.minorGC U hret)
+  | majorGC U hret => exact Or.inr (GCStep.majorGC U hret)
+
+/-! ### 12.5 Top-Level `hwf_step2`-Free Bidirectional Schedule-Following Theorems (Theorem 11 Closure!) -/
+
+/-- **Headline Theorem 11 (Zero-`hwf_step2`, Schedule-Bound, Bidirectional Strong-Fragment Async GC Bisimulation)**:
+    For ANY Core-IR function `fn` accepted by `checkFunction TG FS fn = true` in the strong fragment
+    (`IsStrongFragmentFn fn = true`), under `StrongSlotsTyped`, `CallOracleSound`, `CallOracleExtra`,
+    `CallOracleIsoSound`, and entry-state `InitFrameInv` on both `st₁₀` and `st₂₀` with
+    `ExecReachObsIsoFn TG fn ρ₀ st₁₀ st₂₀`, for **ANY** `em₁ em₂ : Bool` (covering BOTH
+    `checked → forced` AND `forced → checked`), **ANY** left trace `tr₁` with arbitrary left-side
+    `MinorGC`/`MajorGC` steps, and **ANY** independent right-side schedule
+    `rightSched : Nat → List (Bool × SurvivorOperator TG)`:
+    1. There exist a right `CoreTrace TG oracle em₂ fn tr₂` starting at `st₂₀` and final bijection `ρ_final`;
+    2. `tr₂` **explicitly follows `rightSched`** (`AsyncGCIsoTraceFollowsSched ... rightSched tr₁ tr₂ ρ_final`,
+       and therefore `FollowsRightSchedule ... rightSched tr₁ tr₂` and `AsyncGCIsoTraceBi ... tr₁ tr₂ ρ_final`);
+    3. EVERY state `tr₂[k]` satisfies full `FrameInv TG FS fn tr₂[k]`, `WF TG tr₂[k].heap`, and
+       `ExecObjBoundedFn fn tr₂[k]` (discharged via `theorem_1_checker_soundness_trace` — ZERO `hwf_step2`!);
+    4. Final states satisfy `ExecReachObsIsoFn TG fn ρ_final last₁ last₂` and identical concrete scalar
+       and null return outcomes! -/
+theorem theorem_2B_checked_async_gc_obs_iso_sched_bi
+    {TG : TypeGraph} {FS : FieldSchema TG} {oracle : CallOracle}
+    {em₁ em₂ : Bool} {fn : CoreFunction}
+    (hchk : checkFunction TG FS fn = true)
+    (hstrong_fn : IsStrongFragmentFn fn = true)
+    (hstrong_slots : StrongSlotsTyped TG FS)
+    (horacle : CallOracleSound TG FS oracle)
+    (horacle_extra : CallOracleExtra TG FS oracle)
+    (horacle_iso : CallOracleIsoSound TG oracle)
+    {tr₁ : List ExecState} {st₂₀ : ExecState} {ρ₀ : ObjRenaming}
+    (ht₁ : CoreTrace TG oracle em₁ fn tr₁)
+    (hinit₁ : InitFrameInv TG FS fn (tr₁[0]'(ht₁.nonempty)))
+    (hinit₂ : InitFrameInv TG FS fn st₂₀)
+    (hinit_iso : ExecReachObsIsoFn TG fn ρ₀ (tr₁[0]'(ht₁.nonempty)) st₂₀) :
+    ∀ (rightSched : Nat → List (Bool × SurvivorOperator TG)),
+      ∃ tr₂ ρ_final,
+        CoreTrace TG oracle em₂ fn tr₂ ∧
+        tr₂.head? = some st₂₀ ∧
+        AsyncGCIsoTraceFollowsSched TG oracle em₁ em₂ fn rightSched tr₁ tr₂ ρ_final ∧
+        FollowsRightSchedule TG oracle em₁ em₂ fn rightSched tr₁ tr₂ ∧
+        AsyncGCIsoTraceBi TG oracle em₁ em₂ fn tr₁ tr₂ ρ_final ∧
+        (∀ k (hk : k < tr₂.length),
+          FrameInv TG FS fn tr₂[k] ∧ WF TG tr₂[k].heap ∧ ExecObjBoundedFn fn tr₂[k]) ∧
+        ∃ (hne₁ : tr₁ ≠ []) (hne₂ : tr₂ ≠ []),
+          ExecReachObsIsoFn TG fn ρ_final (tr₁.getLast hne₁) (tr₂.getLast hne₂) ∧
+          (∀ n : Int, (tr₁.getLast hne₁).returned = some (.scalar n) ↔
+            (tr₂.getLast hne₂).returned = some (.scalar n)) ∧
+          ((tr₁.getLast hne₁).returned = some .null ↔
+            (tr₂.getLast hne₂).returned = some .null) := by
+  intro rightSched
+  have hchk' := hchk
+  unfold checkFunction at hchk'
+  simp only [Bool.and_eq_true] at hchk'
+  have hreg := checkRegDefs_sound hchk'.1.1.2
+  have hty := checkTypingAndSSA_valid hchk'.1.2
+  have htr2_inv : ∀ {tr₂ : List ExecState} (ht₂ : CoreTrace TG oracle em₂ fn tr₂),
+      tr₂.head? = some st₂₀ →
+      ∀ k (hk : k < tr₂.length), FrameInv TG FS fn tr₂[k] ∧ WF TG tr₂[k].heap ∧ ExecObjBoundedFn fn tr₂[k] := by
+    intro tr₂ ht₂ hhd₂ k hk
+    have htr2_0 : tr₂[0]'(ht₂.nonempty) = st₂₀ := by
+      have hne := ht₂.nonempty
+      cases tr₂ with
+      | nil => simp at hne
+      | cons a t => simp at hhd₂; exact hhd₂
+    have hfi := (theorem_1_checker_soundness_trace hchk hstrong_slots horacle horacle_extra ht₂
+      (htr2_0.symm ▸ hinit₂) k hk).1
+    exact ⟨hfi, hfi.wf, frameInv_implies_execObjBoundedFn hfi⟩
+  suffices haux : ∃ pref₂ st₂ ρ,
+      CoreTrace TG oracle em₂ fn (pref₂ ++ [st₂]) ∧
+      (pref₂ ++ [st₂]).head? = some st₂₀ ∧
+      AsyncGCIsoTraceFollowsSched TG oracle em₁ em₂ fn rightSched tr₁ (pref₂ ++ [st₂]) ρ ∧
+      AsyncGCIsoTraceBi TG oracle em₁ em₂ fn tr₁ (pref₂ ++ [st₂]) ρ by
+    obtain ⟨pref₂, st₂, ρ, ht₂, hhd₂, hsched, hbi⟩ := haux
+    have hlast := hsched.last_iso
+    exact ⟨pref₂ ++ [st₂], ρ, ht₂, hhd₂, hsched, ⟨ρ, hsched⟩, hbi, htr2_inv ht₂ hhd₂,
+      hsched.nonempty.1, hsched.nonempty.2, hlast,
+      fun n => hlast.returned_scalar_iff n, hlast.returned_null_iff⟩
+  induction ht₁ with
+  | single st₁₀ =>
+    have hinv2_0 : FrameInv TG FS fn st₂₀ := initFrameInv_to_frameInv hchk hinit₂
+    obtain ⟨seg, st₂_end, pref_ext, hshape, hblk, ht₂', _, _, hiso_end⟩ :=
+      exec_rightGCBlock_fn (pref₂ := []) (rightSched 0)
+        (CoreTrace.single st₂₀) hinv2_0.wf (frameInv_implies_execObjBoundedFn hinv2_0) hinit_iso
+    have hhd : (pref_ext ++ [st₂_end]).head? = some st₂₀ := by rw [← hshape]; rfl
+    have hsched : AsyncGCIsoTraceFollowsSched TG oracle em₁ em₂ fn rightSched [st₁₀] (pref_ext ++ [st₂_end]) ρ₀ := by
+      rw [← hshape]; exact AsyncGCIsoTraceFollowsSched.init hinit_iso hblk hiso_end
+    have hbi : AsyncGCIsoTraceBi TG oracle em₁ em₂ fn [st₁₀] (pref_ext ++ [st₂_end]) ρ₀ := by
+      rw [← hshape]
+      simpa using rightGCBlock_to_asyncGCIsoTraceBi (pref₁ := []) (pref₂ := []) hblk hinv2_0.wf
+        hinit_iso (AsyncGCIsoTraceBi.single hinit_iso)
+    exact ⟨pref_ext, st₂_end, ρ₀, by simpa using ht₂', hhd, hsched, hbi⟩
+  | @snoc pref₁ st₁ st₁' htr₁ hstep₁_raw ih =>
+    have htr1_0_eq : (pref₁ ++ [st₁])[0]'(by simp) = (pref₁ ++ [st₁, st₁'])[0]'(by simp) := by
+      cases pref₁ <;> rfl
+    have hinit₁_prev : InitFrameInv TG FS fn ((pref₁ ++ [st₁])[0]'(htr₁.nonempty)) := htr1_0_eq.symm ▸ hinit₁
+    have hinit_iso_prev : ExecReachObsIsoFn TG fn ρ₀ ((pref₁ ++ [st₁])[0]'(htr₁.nonempty)) st₂₀ :=
+      htr1_0_eq.symm ▸ hinit_iso
+    obtain ⟨pref₂, st₂, ρ, ht₂, hhd₂, hsched_prev, hbi_prev⟩ := ih hinit₁_prev hinit_iso_prev
+    -- Extract `FrameInv`, `WF`, `ExecObjBoundedFn` at `st₁` (from `htr₁`) and `st₂` (from `ht₂`)!
+    have hinv1_st : FrameInv TG FS fn st₁ := by
+      have h := (theorem_1_checker_soundness_trace hchk hstrong_slots horacle horacle_extra htr₁ hinit₁_prev
+        pref₁.length (by simp)).1
+      simpa [List.getElem_append_right (Nat.le_refl _)] using h
+    have hwf1_st : WF TG st₁.heap := hinv1_st.wf
+    have hb1_st : ExecObjBoundedFn fn st₁ := frameInv_implies_execObjBoundedFn hinv1_st
+    have h2_last := htr2_inv ht₂ hhd₂ pref₂.length (by simp)
+    have hwf2_st : WF TG st₂.heap := by simpa [List.getElem_append_right (Nat.le_refl _)] using h2_last.2.1
+    have hb2_st : ExecObjBoundedFn fn st₂ := by simpa [List.getElem_append_right (Nat.le_refl _)] using h2_last.2.2
+    have heq_last : ExecReachObsIsoFn TG fn ρ st₁ st₂ := by
+      have h := hsched_prev.last_iso
+      simpa [List.getLast_append_of_ne_nil] using h
+    -- Lift the final left step `st₁ → st₁'` via `checked_strong_coreStep_to_strongSafe_or_gc`!
+    have hstep_kind : StrongSafeCoreStep TG oracle em₁ fn st₁ st₁' ∨ GCStep TG oracle em₁ fn st₁ st₁' := by
+      have hk : pref₁.length + 1 < (pref₁ ++ [st₁, st₁']).length := by simp
+      have h := checked_strong_coreStep_to_strongSafe_or_gc hchk hstrong_fn hstrong_slots horacle horacle_extra
+        (CoreTrace.snoc htr₁ hstep₁_raw) hinit₁ hk
+      have h1 : (pref₁ ++ [st₁, st₁'])[pref₁.length]'(Nat.lt_of_succ_lt hk) = st₁ := by
+        rw [List.getElem_append_right (Nat.le_refl _)]; simp
+      have h2 : (pref₁ ++ [st₁, st₁'])[pref₁.length + 1]'hk = st₁' := by
+        rw [List.getElem_append_right (by omega)]; simp
+      rw [h1, h2] at h; exact h
+    rcases hstep_kind with hstrong₁ | hgc₁
+    · obtain ⟨st₂', ρ', hstrong₂, hiso_mid⟩ :=
+        theorem_2B_strong_iso_step_fn_bi hreg hty horacle_iso hwf1_st hwf2_st hb1_st hb2_st heq_last hstrong₁
+      have ht₂' : CoreTrace TG oracle em₂ fn ((pref₂ ++ [st₂]) ++ [st₂']) := by
+        simpa [List.append_assoc] using CoreTrace.snoc ht₂ hstrong₂.toCoreStep
+      have hhd₂' : ((pref₂ ++ [st₂]) ++ [st₂']).head? = some st₂₀ := by
+        rw [List.append_assoc]
+        cases pref₂ with
+        | nil => simpa using hhd₂
+        | cons a t => simpa using hhd₂
+      -- Discharge `WF` and `ExecObjBoundedFn` at `st₂'` directly via `theorem_1_checker_soundness_trace` (NO `hwf_step2`!)
+      have h2_mid := htr2_inv ht₂' hhd₂' (pref₂ ++ [st₂]).length (by simp)
+      have hwf2' : WF TG st₂'.heap := by simpa [List.getElem_append_right (Nat.le_refl _)] using h2_mid.2.1
+      have hb2' : ExecObjBoundedFn fn st₂' := by simpa [List.getElem_append_right (Nat.le_refl _)] using h2_mid.2.2
+      obtain ⟨seg, st₂_end, pref_ext, hshape, hblk, ht₂_end, _, _, hiso_end⟩ :=
+        exec_rightGCBlock_fn (rightSched (pref₁.length + 1)) ht₂' hwf2' hb2' hiso_mid
+      have hrew : pref₂ ++ [st₂, st₂'] ++ seg = ((pref₂ ++ [st₂]) ++ pref_ext) ++ [st₂_end] := by
+        have : [st₂, st₂'] ++ seg = st₂ :: (st₂' :: seg) := rfl
+        rw [List.append_assoc, this, hshape]; simp [List.append_assoc]
+      have hhd_end : (((pref₂ ++ [st₂]) ++ pref_ext) ++ [st₂_end]).head? = some st₂₀ := by
+        rw [← hrew, List.append_assoc]
+        cases pref₂ with
+        | nil => simpa using hhd₂
+        | cons a t => simpa using hhd₂
+      have hsched_new : AsyncGCIsoTraceFollowsSched TG oracle em₁ em₂ fn rightSched
+          (pref₁ ++ [st₁, st₁']) (((pref₂ ++ [st₂]) ++ pref_ext) ++ [st₂_end]) ρ' := by
+        rw [← hrew]
+        exact AsyncGCIsoTraceFollowsSched.mutatorStep hsched_prev hstrong₁ hstrong₂ hiso_mid hblk hiso_end
+      have hbi_mid : AsyncGCIsoTraceBi TG oracle em₁ em₂ fn ((pref₁ ++ [st₁]) ++ [st₁']) ((pref₂ ++ [st₂]) ++ [st₂']) ρ' := by
+        simpa [List.append_assoc] using AsyncGCIsoTraceBi.mutatorStep hbi_prev hstrong₁ hstrong₂ hiso_mid
+      have hbi_new : AsyncGCIsoTraceBi TG oracle em₁ em₂ fn
+          (pref₁ ++ [st₁, st₁']) (((pref₂ ++ [st₂]) ++ pref_ext) ++ [st₂_end]) ρ' := by
+        rw [← hrew]
+        simpa [List.append_assoc] using rightGCBlock_to_asyncGCIsoTraceBi hblk hwf2' hiso_mid hbi_mid
+      exact ⟨(pref₂ ++ [st₂]) ++ pref_ext, st₂_end, ρ', ht₂_end, hhd_end, hsched_new, hbi_new⟩
+    · obtain ⟨hiso_mid, _, _⟩ := theorem_2B_async_gc_iso_stutter_left_bi hwf1_st heq_last hgc₁
+      obtain ⟨seg, st₂_end, pref_ext, hshape, hblk, ht₂_end, _, _, hiso_end⟩ :=
+        exec_rightGCBlock_fn (rightSched (pref₁.length + 1)) ht₂ hwf2_st hb2_st hiso_mid
+      have hrew : pref₂ ++ [st₂] ++ seg = (pref₂ ++ pref_ext) ++ [st₂_end] := by
+        have : [st₂] ++ seg = st₂ :: seg := rfl
+        rw [List.append_assoc, this, hshape, List.append_assoc]
+      have hhd_end : ((pref₂ ++ pref_ext) ++ [st₂_end]).head? = some st₂₀ := by
+        rw [← hrew, List.append_assoc]
+        cases pref₂ with
+        | nil => simpa using hhd₂
+        | cons a t => simpa using hhd₂
+      have hsched_new : AsyncGCIsoTraceFollowsSched TG oracle em₁ em₂ fn rightSched
+          (pref₁ ++ [st₁, st₁']) ((pref₂ ++ pref_ext) ++ [st₂_end]) ρ := by
+        rw [← hrew]
+        exact AsyncGCIsoTraceFollowsSched.gcLeft hsched_prev hgc₁ hiso_mid hblk hiso_end
+      have hbi_mid : AsyncGCIsoTraceBi TG oracle em₁ em₂ fn ((pref₁ ++ [st₁]) ++ [st₁']) (pref₂ ++ [st₂]) ρ := by
+        simpa [List.append_assoc] using AsyncGCIsoTraceBi.gcLeft hbi_prev hgc₁ hiso_mid
+      have hbi_new : AsyncGCIsoTraceBi TG oracle em₁ em₂ fn
+          (pref₁ ++ [st₁, st₁']) ((pref₂ ++ pref_ext) ++ [st₂_end]) ρ := by
+        rw [← hrew]
+        simpa [List.append_assoc] using rightGCBlock_to_asyncGCIsoTraceBi hblk hwf2_st hiso_mid hbi_mid
+      exact ⟨pref₂ ++ pref_ext, st₂_end, ρ, ht₂_end, hhd_end, hsched_new, hbi_new⟩
+
+/-- **Named Specialization (Checked → Forced)**: Zero-`hwf_step2` schedule-bound Theorem 11
+    from `elideMode = true` (checked barrier elision) to `elideMode = false` (forced barriers). -/
+theorem theorem_2B_checked_async_gc_obs_iso_sched_checked_to_forced
+    {TG : TypeGraph} {FS : FieldSchema TG} {oracle : CallOracle} {fn : CoreFunction}
+    (hchk : checkFunction TG FS fn = true)
+    (hstrong_fn : IsStrongFragmentFn fn = true)
+    (hstrong_slots : StrongSlotsTyped TG FS)
+    (horacle : CallOracleSound TG FS oracle)
+    (horacle_extra : CallOracleExtra TG FS oracle)
+    (horacle_iso : CallOracleIsoSound TG oracle)
+    {tr₁ : List ExecState} {st₂₀ : ExecState} {ρ₀ : ObjRenaming}
+    (ht₁ : CoreTrace TG oracle true fn tr₁)
+    (hinit₁ : InitFrameInv TG FS fn (tr₁[0]'(ht₁.nonempty)))
+    (hinit₂ : InitFrameInv TG FS fn st₂₀)
+    (hinit_iso : ExecReachObsIsoFn TG fn ρ₀ (tr₁[0]'(ht₁.nonempty)) st₂₀) :
+    ∀ (rightSched : Nat → List (Bool × SurvivorOperator TG)),
+      ∃ tr₂ ρ_final,
+        CoreTrace TG oracle false fn tr₂ ∧
+        tr₂.head? = some st₂₀ ∧
+        AsyncGCIsoTraceFollowsSched TG oracle true false fn rightSched tr₁ tr₂ ρ_final ∧
+        FollowsRightSchedule TG oracle true false fn rightSched tr₁ tr₂ ∧
+        AsyncGCIsoTraceBi TG oracle true false fn tr₁ tr₂ ρ_final ∧
+        (∀ k (hk : k < tr₂.length),
+          FrameInv TG FS fn tr₂[k] ∧ WF TG tr₂[k].heap ∧ ExecObjBoundedFn fn tr₂[k]) ∧
+        ∃ (hne₁ : tr₁ ≠ []) (hne₂ : tr₂ ≠ []),
+          ExecReachObsIsoFn TG fn ρ_final (tr₁.getLast hne₁) (tr₂.getLast hne₂) ∧
+          (∀ n : Int, (tr₁.getLast hne₁).returned = some (.scalar n) ↔
+            (tr₂.getLast hne₂).returned = some (.scalar n)) ∧
+          ((tr₁.getLast hne₁).returned = some .null ↔
+            (tr₂.getLast hne₂).returned = some .null) :=
+  theorem_2B_checked_async_gc_obs_iso_sched_bi hchk hstrong_fn hstrong_slots horacle horacle_extra
+    horacle_iso ht₁ hinit₁ hinit₂ hinit_iso
+
+/-- **Named Specialization (Forced → Checked)**: Zero-`hwf_step2` schedule-bound Theorem 11
+    from `elideMode = false` (forced barriers) to `elideMode = true` (checked barrier elision),
+    certifying that the reverse construction preserves `StrongSafeCoreStep`, `FrameInv`, and `WF`! -/
+theorem theorem_2B_checked_async_gc_obs_iso_sched_forced_to_checked
+    {TG : TypeGraph} {FS : FieldSchema TG} {oracle : CallOracle} {fn : CoreFunction}
+    (hchk : checkFunction TG FS fn = true)
+    (hstrong_fn : IsStrongFragmentFn fn = true)
+    (hstrong_slots : StrongSlotsTyped TG FS)
+    (horacle : CallOracleSound TG FS oracle)
+    (horacle_extra : CallOracleExtra TG FS oracle)
+    (horacle_iso : CallOracleIsoSound TG oracle)
+    {tr₁ : List ExecState} {st₂₀ : ExecState} {ρ₀ : ObjRenaming}
+    (ht₁ : CoreTrace TG oracle false fn tr₁)
+    (hinit₁ : InitFrameInv TG FS fn (tr₁[0]'(ht₁.nonempty)))
+    (hinit₂ : InitFrameInv TG FS fn st₂₀)
+    (hinit_iso : ExecReachObsIsoFn TG fn ρ₀ (tr₁[0]'(ht₁.nonempty)) st₂₀) :
+    ∀ (rightSched : Nat → List (Bool × SurvivorOperator TG)),
+      ∃ tr₂ ρ_final,
+        CoreTrace TG oracle true fn tr₂ ∧
+        tr₂.head? = some st₂₀ ∧
+        AsyncGCIsoTraceFollowsSched TG oracle false true fn rightSched tr₁ tr₂ ρ_final ∧
+        FollowsRightSchedule TG oracle false true fn rightSched tr₁ tr₂ ∧
+        AsyncGCIsoTraceBi TG oracle false true fn tr₁ tr₂ ρ_final ∧
+        (∀ k (hk : k < tr₂.length),
+          FrameInv TG FS fn tr₂[k] ∧ WF TG tr₂[k].heap ∧ ExecObjBoundedFn fn tr₂[k]) ∧
+        ∃ (hne₁ : tr₁ ≠ []) (hne₂ : tr₂ ≠ []),
+          ExecReachObsIsoFn TG fn ρ_final (tr₁.getLast hne₁) (tr₂.getLast hne₂) ∧
+          (∀ n : Int, (tr₁.getLast hne₁).returned = some (.scalar n) ↔
+            (tr₂.getLast hne₂).returned = some (.scalar n)) ∧
+          ((tr₁.getLast hne₁).returned = some .null ↔
+            (tr₂.getLast hne₂).returned = some .null) :=
+  theorem_2B_checked_async_gc_obs_iso_sched_bi hchk hstrong_fn hstrong_slots horacle horacle_extra
+    horacle_iso ht₁ hinit₁ hinit₂ hinit_iso
+
+/-- **Mutator-Step-Indexed Schedule Corollary (`theorem_2B_checked_async_gc_obs_iso_mutator_sched_bi`)**:
+    Zero-`hwf_step2` bidirectional async GC bisimulation where `mutSched : Nat → List (Bool × SurvivorOperator TG)`
+    is indexed purely by left mutator step count (`mutSched 0` before mutator step 0, `mutSched (m + 1)`
+    after the `m`-th left mutator step, and zero right GCs on left GC stutter steps). -/
+theorem theorem_2B_checked_async_gc_obs_iso_mutator_sched_bi
+    {TG : TypeGraph} {FS : FieldSchema TG} {oracle : CallOracle}
+    {em₁ em₂ : Bool} {fn : CoreFunction}
+    (hchk : checkFunction TG FS fn = true)
+    (hstrong_fn : IsStrongFragmentFn fn = true)
+    (hstrong_slots : StrongSlotsTyped TG FS)
+    (horacle : CallOracleSound TG FS oracle)
+    (horacle_extra : CallOracleExtra TG FS oracle)
+    (horacle_iso : CallOracleIsoSound TG oracle)
+    {tr₁ : List ExecState} {st₂₀ : ExecState} {ρ₀ : ObjRenaming}
+    (ht₁ : CoreTrace TG oracle em₁ fn tr₁)
+    (hinit₁ : InitFrameInv TG FS fn (tr₁[0]'(ht₁.nonempty)))
+    (hinit₂ : InitFrameInv TG FS fn st₂₀)
+    (hinit_iso : ExecReachObsIsoFn TG fn ρ₀ (tr₁[0]'(ht₁.nonempty)) st₂₀) :
+    ∀ (mutSched : Nat → List (Bool × SurvivorOperator TG)),
+      ∃ tr₂ m_final ρ_final,
+        CoreTrace TG oracle em₂ fn tr₂ ∧
+        tr₂.head? = some st₂₀ ∧
+        AsyncGCIsoTraceFollowsMutatorSched TG oracle em₁ em₂ fn mutSched tr₁ tr₂ m_final ρ_final ∧
+        (∀ k (hk : k < tr₂.length),
+          FrameInv TG FS fn tr₂[k] ∧ WF TG tr₂[k].heap ∧ ExecObjBoundedFn fn tr₂[k]) ∧
+        ∃ (hne₁ : tr₁ ≠ []) (hne₂ : tr₂ ≠ []),
+          ExecReachObsIsoFn TG fn ρ_final (tr₁.getLast hne₁) (tr₂.getLast hne₂) := by
+  intro mutSched
+  have hchk' := hchk
+  unfold checkFunction at hchk'
+  simp only [Bool.and_eq_true] at hchk'
+  have hreg := checkRegDefs_sound hchk'.1.1.2
+  have hty := checkTypingAndSSA_valid hchk'.1.2
+  have htr2_inv : ∀ {tr₂ : List ExecState} (ht₂ : CoreTrace TG oracle em₂ fn tr₂),
+      tr₂.head? = some st₂₀ →
+      ∀ k (hk : k < tr₂.length), FrameInv TG FS fn tr₂[k] ∧ WF TG tr₂[k].heap ∧ ExecObjBoundedFn fn tr₂[k] := by
+    intro tr₂ ht₂ hhd₂ k hk
+    have htr2_0 : tr₂[0]'(ht₂.nonempty) = st₂₀ := by
+      have hne := ht₂.nonempty
+      cases tr₂ with | nil => simp at hne | cons a t => simp at hhd₂; exact hhd₂
+    have hfi := (theorem_1_checker_soundness_trace hchk hstrong_slots horacle horacle_extra ht₂
+      (htr2_0.symm ▸ hinit₂) k hk).1
+    exact ⟨hfi, hfi.wf, frameInv_implies_execObjBoundedFn hfi⟩
+  suffices haux : ∃ pref₂ st₂ m ρ,
+      CoreTrace TG oracle em₂ fn (pref₂ ++ [st₂]) ∧
+      (pref₂ ++ [st₂]).head? = some st₂₀ ∧
+      AsyncGCIsoTraceFollowsMutatorSched TG oracle em₁ em₂ fn mutSched tr₁ (pref₂ ++ [st₂]) m ρ by
+    obtain ⟨pref₂, st₂, m, ρ, ht₂, hhd₂, hms⟩ := haux
+    exact ⟨pref₂ ++ [st₂], m, ρ, ht₂, hhd₂, hms, htr2_inv ht₂ hhd₂,
+      hms.nonempty.1, hms.nonempty.2, hms.last_iso⟩
+  induction ht₁ with
+  | single st₁₀ =>
+    have hinv2_0 : FrameInv TG FS fn st₂₀ := initFrameInv_to_frameInv hchk hinit₂
+    obtain ⟨seg, st₂_end, pref_ext, hshape, hblk, ht₂', _, _, hiso_end⟩ :=
+      exec_rightGCBlock_fn (pref₂ := []) (mutSched 0)
+        (CoreTrace.single st₂₀) hinv2_0.wf (frameInv_implies_execObjBoundedFn hinv2_0) hinit_iso
+    have hhd : (pref_ext ++ [st₂_end]).head? = some st₂₀ := by rw [← hshape]; rfl
+    have hms : AsyncGCIsoTraceFollowsMutatorSched TG oracle em₁ em₂ fn mutSched [st₁₀] (pref_ext ++ [st₂_end]) 0 ρ₀ := by
+      rw [← hshape]; exact AsyncGCIsoTraceFollowsMutatorSched.init hinit_iso hblk hiso_end
+    exact ⟨pref_ext, st₂_end, 0, ρ₀, by simpa using ht₂', hhd, hms⟩
+  | @snoc pref₁ st₁ st₁' htr₁ hstep₁_raw ih =>
+    have htr1_0_eq : (pref₁ ++ [st₁])[0]'(by simp) = (pref₁ ++ [st₁, st₁'])[0]'(by simp) := by
+      cases pref₁ <;> rfl
+    have hinit₁_prev : InitFrameInv TG FS fn ((pref₁ ++ [st₁])[0]'(htr₁.nonempty)) := htr1_0_eq.symm ▸ hinit₁
+    have hinit_iso_prev : ExecReachObsIsoFn TG fn ρ₀ ((pref₁ ++ [st₁])[0]'(htr₁.nonempty)) st₂₀ :=
+      htr1_0_eq.symm ▸ hinit_iso
+    obtain ⟨pref₂, st₂, m, ρ, ht₂, hhd₂, hms_prev⟩ := ih hinit₁_prev hinit_iso_prev
+    have hinv1_st : FrameInv TG FS fn st₁ := by
+      have h := (theorem_1_checker_soundness_trace hchk hstrong_slots horacle horacle_extra htr₁ hinit₁_prev
+        pref₁.length (by simp)).1
+      simpa [List.getElem_append_right (Nat.le_refl _)] using h
+    have hwf1_st : WF TG st₁.heap := hinv1_st.wf
+    have hb1_st : ExecObjBoundedFn fn st₁ := frameInv_implies_execObjBoundedFn hinv1_st
+    have h2_last := htr2_inv ht₂ hhd₂ pref₂.length (by simp)
+    have hwf2_st : WF TG st₂.heap := by simpa [List.getElem_append_right (Nat.le_refl _)] using h2_last.2.1
+    have hb2_st : ExecObjBoundedFn fn st₂ := by simpa [List.getElem_append_right (Nat.le_refl _)] using h2_last.2.2
+    have heq_last : ExecReachObsIsoFn TG fn ρ st₁ st₂ := by
+      have h := hms_prev.last_iso
+      simpa [List.getLast_append_of_ne_nil] using h
+    have hstep_kind : StrongSafeCoreStep TG oracle em₁ fn st₁ st₁' ∨ GCStep TG oracle em₁ fn st₁ st₁' := by
+      have hk : pref₁.length + 1 < (pref₁ ++ [st₁, st₁']).length := by simp
+      have h := checked_strong_coreStep_to_strongSafe_or_gc hchk hstrong_fn hstrong_slots horacle horacle_extra
+        (CoreTrace.snoc htr₁ hstep₁_raw) hinit₁ hk
+      have h1 : (pref₁ ++ [st₁, st₁'])[pref₁.length]'(Nat.lt_of_succ_lt hk) = st₁ := by
+        rw [List.getElem_append_right (Nat.le_refl _)]; simp
+      have h2 : (pref₁ ++ [st₁, st₁'])[pref₁.length + 1]'hk = st₁' := by
+        rw [List.getElem_append_right (by omega)]; simp
+      rw [h1, h2] at h; exact h
+    rcases hstep_kind with hstrong₁ | hgc₁
+    · obtain ⟨st₂', ρ', hstrong₂, hiso_mid⟩ :=
+        theorem_2B_strong_iso_step_fn_bi hreg hty horacle_iso hwf1_st hwf2_st hb1_st hb2_st heq_last hstrong₁
+      have ht₂' : CoreTrace TG oracle em₂ fn ((pref₂ ++ [st₂]) ++ [st₂']) := by
+        simpa [List.append_assoc] using CoreTrace.snoc ht₂ hstrong₂.toCoreStep
+      have hhd₂' : ((pref₂ ++ [st₂]) ++ [st₂']).head? = some st₂₀ := by
+        rw [List.append_assoc]; cases pref₂ <;> simpa using hhd₂
+      have h2_mid := htr2_inv ht₂' hhd₂' (pref₂ ++ [st₂]).length (by simp)
+      have hwf2' : WF TG st₂'.heap := by simpa [List.getElem_append_right (Nat.le_refl _)] using h2_mid.2.1
+      have hb2' : ExecObjBoundedFn fn st₂' := by simpa [List.getElem_append_right (Nat.le_refl _)] using h2_mid.2.2
+      obtain ⟨seg, st₂_end, pref_ext, hshape, hblk, ht₂_end, _, _, hiso_end⟩ :=
+        exec_rightGCBlock_fn (mutSched (m + 1)) ht₂' hwf2' hb2' hiso_mid
+      have hrew : pref₂ ++ [st₂, st₂'] ++ seg = ((pref₂ ++ [st₂]) ++ pref_ext) ++ [st₂_end] := by
+        have : [st₂, st₂'] ++ seg = st₂ :: (st₂' :: seg) := rfl
+        rw [List.append_assoc, this, hshape]; simp [List.append_assoc]
+      have hhd_end : (((pref₂ ++ [st₂]) ++ pref_ext) ++ [st₂_end]).head? = some st₂₀ := by
+        rw [← hrew, List.append_assoc]; cases pref₂ <;> simpa using hhd₂
+      have hms_new : AsyncGCIsoTraceFollowsMutatorSched TG oracle em₁ em₂ fn mutSched
+          (pref₁ ++ [st₁, st₁']) (((pref₂ ++ [st₂]) ++ pref_ext) ++ [st₂_end]) (m + 1) ρ' := by
+        rw [← hrew]
+        exact AsyncGCIsoTraceFollowsMutatorSched.mutatorStep hms_prev hstrong₁ hstrong₂ hiso_mid hblk hiso_end
+      exact ⟨(pref₂ ++ [st₂]) ++ pref_ext, st₂_end, m + 1, ρ', ht₂_end, hhd_end, hms_new⟩
+    · obtain ⟨hiso_mid, _, _⟩ := theorem_2B_async_gc_iso_stutter_left_bi hwf1_st heq_last hgc₁
+      exact ⟨pref₂, st₂, m, ρ, ht₂, hhd₂, AsyncGCIsoTraceFollowsMutatorSched.gcLeft hms_prev hgc₁ hiso_mid⟩
+
+/-! ### 12.6 Strong-Fragment Varied-Schedule Observation-Set Equality (`StrongAsyncObsSet`) -/
+
+/-- Strong-fragment terminal observable outcome: return value, owning roots, reachable object set,
+    reachable runtime types, and reachable strong pointer slots (independent of witness sets, `rc`,
+    weak control blocks, and unreachable garbage). -/
+structure StrongExecObs where
+  retVal : Option CoreVal
+  roots : ObjId → Nat
+  reachLive : ObjId → Prop
+  reachObjTy : ObjId → Option TypeId
+  reachSlots : ObjId → SlotId → Option Val
+
+def ExecState.toStrongObs (TG : TypeGraph) (st : ExecState) : StrongExecObs where
+  retVal := st.returned
+  roots := st.heap.roots
+  reachLive := SafeState.Reach_heap TG st.heap
+  reachObjTy := fun o => (st.heap.heap o).map ObjRecord.ty
+  reachSlots := fun o s => (st.heap.heap o).bind (fun r => r.slots s)
+
+/-- Isomorphism of `StrongExecObs` modulo object-identity bijection `ρ : ObjRenaming`. -/
+structure StrongExecObsIso (ρ : ObjRenaming) (obs₁ obs₂ : StrongExecObs) : Prop where
+  retVal_iso : obs₁.retVal.map (CoreVal.rename ρ) = obs₂.retVal
+  roots_iso : ∀ o, obs₁.roots o = obs₂.roots (ρ.fwd o)
+  reachLive_iff : ∀ o, obs₁.reachLive o ↔ obs₂.reachLive (ρ.fwd o)
+  reachObjTy_eq : ∀ o, obs₁.reachLive o → obs₁.reachObjTy o = obs₂.reachObjTy (ρ.fwd o)
+  reachSlots_iso : ∀ o s, obs₁.reachLive o →
+    (obs₁.reachSlots o s).map (renameVal ρ) = obs₂.reachSlots (ρ.fwd o) s
+
+theorem StrongExecObsIso.refl (obs : StrongExecObs) : StrongExecObsIso ObjRenaming.id obs obs where
+  retVal_iso := by cases obs.retVal with | none => rfl | some v => simp [CoreVal.rename_id]
+  roots_iso := fun _ => rfl
+  reachLive_iff := fun _ => Iff.rfl
+  reachObjTy_eq := fun _ _ => rfl
+  reachSlots_iso := fun o s _ => by
+    change (obs.reachSlots o s).map (renameVal ObjRenaming.id) = obs.reachSlots o s
+    cases obs.reachSlots o s with | none => rfl | some v => simp [renameVal_id]
+
+theorem StrongExecObsIso.symm {ρ : ObjRenaming} {obs₁ obs₂ : StrongExecObs}
+    (h : StrongExecObsIso ρ obs₁ obs₂) : StrongExecObsIso ρ.symm obs₂ obs₁ where
+  retVal_iso := by
+    rw [← h.retVal_iso]
+    cases obs₁.retVal with | none => rfl | some v => simp [CoreVal.rename_symm_cancel]
+  roots_iso := fun o => by
+    have := h.roots_iso (ρ.bwd o)
+    simpa [ObjRenaming.symm, ρ.right_inv] using this.symm
+  reachLive_iff := fun o => by
+    have := h.reachLive_iff (ρ.bwd o)
+    simpa [ObjRenaming.symm, ρ.right_inv] using this.symm
+  reachObjTy_eq := fun o ho => by
+    have ho₁ : obs₁.reachLive (ρ.bwd o) := (h.reachLive_iff (ρ.bwd o)).mpr (by simpa [ρ.right_inv] using ho)
+    have := h.reachObjTy_eq (ρ.bwd o) ho₁
+    simpa [ObjRenaming.symm, ρ.right_inv] using this.symm
+  reachSlots_iso := fun o s ho => by
+    have ho₁ : obs₁.reachLive (ρ.bwd o) := (h.reachLive_iff (ρ.bwd o)).mpr (by simpa [ρ.right_inv] using ho)
+    have hs := h.reachSlots_iso (ρ.bwd o) s ho₁
+    simp only [ρ.right_inv] at hs
+    change (obs₂.reachSlots o s).map (renameVal ρ.symm) = obs₁.reachSlots (ρ.bwd o) s
+    rw [← hs]
+    cases obs₁.reachSlots (ρ.bwd o) s with | none => rfl | some v => simp [renameVal_symm_cancel]
+
+theorem StrongExecObsIso.trans {ρ₁ ρ₂ : ObjRenaming} {obs₁ obs₂ obs₃ : StrongExecObs}
+    (h12 : StrongExecObsIso ρ₁ obs₁ obs₂) (h23 : StrongExecObsIso ρ₂ obs₂ obs₃) :
+    StrongExecObsIso (ρ₂.comp ρ₁) obs₁ obs₃ where
+  retVal_iso := by
+    rw [← h23.retVal_iso, ← h12.retVal_iso]
+    cases obs₁.retVal with | none => rfl | some v => simp [CoreVal.rename_comp]
+  roots_iso := fun o => (h12.roots_iso o).trans (h23.roots_iso (ρ₁.fwd o))
+  reachLive_iff := fun o => (h12.reachLive_iff o).trans (h23.reachLive_iff (ρ₁.fwd o))
+  reachObjTy_eq := fun o ho =>
+    (h12.reachObjTy_eq o ho).trans (h23.reachObjTy_eq (ρ₁.fwd o) ((h12.reachLive_iff o).mp ho))
+  reachSlots_iso := fun o s ho => by
+    have hs1 := h12.reachSlots_iso o s ho
+    have hs2 := h23.reachSlots_iso (ρ₁.fwd o) s ((h12.reachLive_iff o).mp ho)
+    change (obs₁.reachSlots o s).map (renameVal (ρ₂.comp ρ₁)) = obs₃.reachSlots (ρ₂.fwd (ρ₁.fwd o)) s
+    rw [← hs2, ← hs1]
+    cases obs₁.reachSlots o s with | none => rfl | some v => simp [renameVal_comp]
+
+theorem ExecReachObsIsoFn.toStrongExecObsIso {TG : TypeGraph} {fn : CoreFunction}
+    {ρ : ObjRenaming} {st₁ st₂ : ExecState} (h : ExecReachObsIsoFn TG fn ρ st₁ st₂) :
+    StrongExecObsIso ρ (st₁.toStrongObs TG) (st₂.toStrongObs TG) where
+  retVal_iso := h.returned_iso
+  roots_iso := h.heap_reach_iso.roots_iso
+  reachLive_iff := h.heap_reach_iso.reach_iso
+  reachObjTy_eq := fun o ho => by
+    dsimp [ExecState.toStrongObs]
+    have hsome1 : (st₁.heap.heap o).isSome := (st₁.heap.heap_dom o).mpr ho.1
+    have hsome2 : (st₂.heap.heap (ρ.fwd o)).isSome := (st₂.heap.heap_dom _).mpr ((h.heap_reach_iso.reach_iso o).mp ho).1
+    cases h1 : st₁.heap.heap o with
+    | none => simp [h1] at hsome1
+    | some r₁ =>
+      cases h2 : st₂.heap.heap (ρ.fwd o) with
+      | none => simp [h2] at hsome2
+      | some r₂ =>
+        have ⟨hty, _, _, _⟩ := h.heap_reach_iso.reach_obs_iso o ho r₁ r₂ h1 h2
+        simp [hty]
+  reachSlots_iso := fun o s ho => by
+    dsimp [ExecState.toStrongObs]
+    have hsome1 : (st₁.heap.heap o).isSome := (st₁.heap.heap_dom o).mpr ho.1
+    have hsome2 : (st₂.heap.heap (ρ.fwd o)).isSome := (st₂.heap.heap_dom _).mpr ((h.heap_reach_iso.reach_iso o).mp ho).1
+    cases h1 : st₁.heap.heap o with
+    | none => simp [h1] at hsome1
+    | some r₁ =>
+      cases h2 : st₂.heap.heap (ρ.fwd o) with
+      | none => simp [h2] at hsome2
+      | some r₂ =>
+        have ⟨_, _, hsl, _⟩ := h.heap_reach_iso.reach_obs_iso o ho r₁ r₂ h1 h2
+        simpa using hsl s
+
+/-- Strong-fragment varied-schedule observation set `StrongAsyncObsSet TG oracle em fn st₀ obs`:
+    all terminal strong-fragment observations reachable modulo `ObjRenaming` over arbitrary
+    safe-point `MinorGC`/`MajorGC` schedules and admissible `SurvivorOperator`s. -/
+def StrongAsyncObsSet (TG : TypeGraph) (oracle : CallOracle) (em : Bool)
+    (fn : CoreFunction) (st₀ : ExecState) (obs : StrongExecObs) : Prop :=
+  ∃ tr st_f ρ,
+    CoreTrace TG oracle em fn tr ∧
+    tr.head? = some st₀ ∧
+    tr.getLast? = some st_f ∧
+    st_f.returned.isSome = true ∧
+    StrongExecObsIso ρ (st_f.toStrongObs TG) obs
+
+/-- **Exact Bidirectional Strong-Fragment Observation-Set Equality (`theorem_2B_checked_strong_async_obs_set_eq`)**:
+    Under `checkFunction = true`, `IsStrongFragmentFn = true`, `StrongSlotsTyped`, `CallOracleSound`,
+    `CallOracleExtra`, `CallOracleIsoSound`, and `InitFrameInv` on `ExecReachObsIsoFn`-related entry
+    states `st₁₀, st₂₀`, the checked (`em = true`) and forced (`em = false`) varied-schedule
+    strong-fragment observation sets are **strictly equal** (`O_checked^strong = O_forced^strong`)
+    — with ZERO `hwf_step2` assumption! -/
+theorem theorem_2B_checked_strong_async_obs_set_eq
+    {TG : TypeGraph} {FS : FieldSchema TG} {oracle : CallOracle} {fn : CoreFunction}
+    {st₁₀ st₂₀ : ExecState} {ρ₀ : ObjRenaming}
+    (hchk : checkFunction TG FS fn = true)
+    (hstrong_fn : IsStrongFragmentFn fn = true)
+    (hstrong_slots : StrongSlotsTyped TG FS)
+    (horacle : CallOracleSound TG FS oracle)
+    (horacle_extra : CallOracleExtra TG FS oracle)
+    (horacle_iso : CallOracleIsoSound TG oracle)
+    (hinit₁ : InitFrameInv TG FS fn st₁₀)
+    (hinit₂ : InitFrameInv TG FS fn st₂₀)
+    (hinit_iso : ExecReachObsIsoFn TG fn ρ₀ st₁₀ st₂₀) :
+    ∀ obs : StrongExecObs,
+      StrongAsyncObsSet TG oracle true fn st₁₀ obs ↔
+      StrongAsyncObsSet TG oracle false fn st₂₀ obs := by
+  have hdir : ∀ (em₁ em₂ : Bool) (sa sb : ExecState) (ρ_ab : ObjRenaming),
+      InitFrameInv TG FS fn sa → InitFrameInv TG FS fn sb →
+      ExecReachObsIsoFn TG fn ρ_ab sa sb →
+      ∀ obs, StrongAsyncObsSet TG oracle em₁ fn sa obs → StrongAsyncObsSet TG oracle em₂ fn sb obs := by
+    intro em₁ em₂ sa sb ρ_ab hia hib hab obs ⟨tr₁, st₁_f, ρ_obs, ht₁, hhd₁, hlast₁, hret₁, hiso_obs⟩
+    have htr1_0 : tr₁[0]'(ht₁.nonempty) = sa := by
+      have hne := ht₁.nonempty
+      cases tr₁ with | nil => simp at hne | cons a t => simp at hhd₁; exact hhd₁
+    obtain ⟨tr₂, ρ_final, ht₂, hhd₂, _, _, _, _, hne₁, hne₂, hlast_iso, _, _⟩ :=
+      theorem_2B_checked_async_gc_obs_iso_sched_bi (em₁ := em₁) (em₂ := em₂)
+        hchk hstrong_fn hstrong_slots horacle horacle_extra horacle_iso
+        ht₁ (htr1_0.symm ▸ hia) hib (htr1_0.symm ▸ hab) (fun _ => [])
+    have hst1_eq : tr₁.getLast hne₁ = st₁_f := by
+      rw [List.getLast?_eq_some_getLast hne₁] at hlast₁
+      exact Option.some.inj hlast₁
+    let st₂_f := tr₂.getLast hne₂
+    have hlast_iso' : ExecReachObsIsoFn TG fn ρ_final st₁_f st₂_f := hst1_eq ▸ hlast_iso
+    have hret₂ : st₂_f.returned.isSome = true := by
+      rw [← hlast_iso'.returned_iso]
+      cases h : st₁_f.returned with
+      | none => simp [h] at hret₁
+      | some v => simp
+    exact ⟨tr₂, st₂_f, ρ_obs.comp ρ_final.symm, ht₂, hhd₂, List.getLast?_eq_some_getLast hne₂,
+      hret₂, (hlast_iso'.toStrongExecObsIso.symm).trans hiso_obs⟩
+  intro obs
+  exact ⟨hdir true false st₁₀ st₂₀ ρ₀ hinit₁ hinit₂ hinit_iso obs,
+         hdir false true st₂₀ st₁₀ ρ₀.symm hinit₂ hinit₁ hinit_iso.symm obs⟩
+
+/-- Corollary: exact bidirectional concrete scalar return equality under arbitrary independent GC schedules. -/
+theorem theorem_2B_checked_strong_async_scalar_obs_eq
+    {TG : TypeGraph} {FS : FieldSchema TG} {oracle : CallOracle} {fn : CoreFunction}
+    {st₁₀ st₂₀ : ExecState} {ρ₀ : ObjRenaming}
+    (hchk : checkFunction TG FS fn = true)
+    (hstrong_fn : IsStrongFragmentFn fn = true)
+    (hstrong_slots : StrongSlotsTyped TG FS)
+    (horacle : CallOracleSound TG FS oracle)
+    (horacle_extra : CallOracleExtra TG FS oracle)
+    (horacle_iso : CallOracleIsoSound TG oracle)
+    (hinit₁ : InitFrameInv TG FS fn st₁₀)
+    (hinit₂ : InitFrameInv TG FS fn st₂₀)
+    (hinit_iso : ExecReachObsIsoFn TG fn ρ₀ st₁₀ st₂₀) :
+    ∀ n : Int,
+      variedScheduleReturnObs TG oracle true fn st₁₀ (.scalar n) ↔
+      variedScheduleReturnObs TG oracle false fn st₂₀ (.scalar n) := by
+  intro n
+  have hdir : ∀ (em₁ em₂ : Bool) (sa sb : ExecState) (ρ_ab : ObjRenaming),
+      InitFrameInv TG FS fn sa → InitFrameInv TG FS fn sb →
+      ExecReachObsIsoFn TG fn ρ_ab sa sb →
+      variedScheduleReturnObs TG oracle em₁ fn sa (.scalar n) →
+      variedScheduleReturnObs TG oracle em₂ fn sb (.scalar n) := by
+    intro em₁ em₂ sa sb ρ_ab hia hib hab ⟨tr₁, st₁_f, ht₁, hhd₁, hlast₁, hret₁⟩
+    have htr1_0 : tr₁[0]'(ht₁.nonempty) = sa := by
+      have hne := ht₁.nonempty
+      cases tr₁ with | nil => simp at hne | cons a t => simp at hhd₁; exact hhd₁
+    obtain ⟨tr₂, _, ht₂, hhd₂, _, _, _, _, hne₁, hne₂, _, hsc_iff, _⟩ :=
+      theorem_2B_checked_async_gc_obs_iso_sched_bi (em₁ := em₁) (em₂ := em₂)
+        hchk hstrong_fn hstrong_slots horacle horacle_extra horacle_iso
+        ht₁ (htr1_0.symm ▸ hia) hib (htr1_0.symm ▸ hab) (fun _ => [])
+    have hst1_eq : tr₁.getLast hne₁ = st₁_f := by
+      rw [List.getLast?_eq_some_getLast hne₁] at hlast₁; exact Option.some.inj hlast₁
+    exact ⟨tr₂, tr₂.getLast hne₂, ht₂, hhd₂, List.getLast?_eq_some_getLast hne₂,
+      (hsc_iff n).mp (hst1_eq.symm ▸ hret₁)⟩
+  exact ⟨hdir true false st₁₀ st₂₀ ρ₀ hinit₁ hinit₂ hinit_iso,
+         hdir false true st₂₀ st₁₀ ρ₀.symm hinit₂ hinit₁ hinit_iso.symm⟩
+
+/-! ### 12.7 Concrete Non-Empty Strong-Fragment Program Instantiation -/
+
+/-- **Concrete Non-Empty Strong-Fragment Core-IR Function (`fix3aNonEmptyStrongFn`)**:
+    Simultaneously executes `Alloc`, an elided `FieldStore` (`.elide` via `FreshDisjoint`),
+    `Retain`, `Release`, and `Ret` — directly refuting the prior `hwf_step2` obstacle (which failed
+    on any function containing `Retain`)!
+    ```
+    0: r0 = alloc(Node)                                                -- Alloc
+    1: r1 = alloc(Node)                                                -- Alloc
+    2: r0.0 = r1 [copy, elide (freshDisjoint ⟨0,0⟩ valueFreshAfterReceiver)]  -- Elided FieldStore
+    3: retain(r0)                                                      -- Retain
+    4: release(r0)                                                     -- Release
+    5: release(r1)                                                     -- Release
+    T: ret r0                                                          -- Ret
+    ``` -/
+def fix3aNonEmptyStrongFn : CoreFunction where
+  params := []
+  retTy := .nominal 1
+  retOwn := .owned
+  blocks := [
+    { params := []
+      insts := [
+        ⟨some 0, .nominal 1, .alloc 1, 0, 1⟩,
+        ⟨some 1, .nominal 1, .alloc 1, 1, 2⟩,
+        ⟨none, .scalar, .fieldStore (.reg 0) 0 (.reg 1) .copy
+          (.elide ⟨.reg 0, .reg 1, 2, .freshDisjoint ⟨0, 0⟩ .valueFreshAfterReceiver⟩), 2, 3⟩,
+        ⟨none, .scalar, .retain (.reg 0), 3, 4⟩,
+        ⟨none, .scalar, .release (.reg 0), 4, 5⟩,
+        ⟨none, .scalar, .release (.reg 1), 5, 6⟩
+      ]
+      term := .ret (.reg 0) }
+  ]
+  numRegs := 2
+  regTy := fun _ => .nominal 1
+  regDef := fun r =>
+    if r == 0 then some (.inst ⟨0, 0⟩)
+    else if r == 1 then some (.inst ⟨0, 1⟩)
+    else none
+  dom := fun b => if b == 0 then [0] else []
+  linIn := fun _ _ => .uninit
+
+/-- `fix3aNonEmptyStrongFn` passes the full static checker `checkFunction` (R1–R8). -/
+theorem fix3aNonEmptyStrongFn_checked :
+    checkFunction twoSlotTG twoSlotFS fix3aNonEmptyStrongFn = true := by
+  decide
+
+/-- `fix3aNonEmptyStrongFn` lies syntactically in the strong fragment (zero `Weak*` operations). -/
+theorem fix3aNonEmptyStrongFn_strong :
+    IsStrongFragmentFn fix3aNonEmptyStrongFn = true := by
+  decide
+
+/-- `twoSlotFS` satisfies `StrongSlotsTyped`. -/
+theorem twoSlotFS_strongSlotsTyped : StrongSlotsTyped twoSlotTG twoSlotFS := by
+  intro t s T hslot
+  unfold twoSlotFS at hslot; dsimp only at hslot
+  by_cases h : (t == 1 && (s == 0 || s == 1)) = true
+  · simp only [h, ite_true, Option.some.injEq] at hslot; exact Or.inl ⟨1, hslot.symm⟩
+  · simp [h] at hslot
+
+/-- Empty call oracle for call-free functions (vacuously satisfies `CallOracleSound`,
+    `CallOracleExtra`, and `CallOracleIsoSound`). -/
+def emptyCallOracle : CallOracle :=
+  fun _ _ _ _ _ _ => False
+
+theorem emptyCallOracle_sound : CallOracleSound twoSlotTG twoSlotFS emptyCallOracle where
+  preserves_wf := fun _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h => False.elim h
+  fresh_bounds := fun _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h => False.elim h
+  surviving_type_stable := fun _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h => False.elim h
+  roots_conserved := fun _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h => False.elim h
+  ret_spec := fun _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h => False.elim h
+  non_escape_unique := fun _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h => False.elim h
+  obs_equiv_full := fun _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h => False.elim h
+  obs_equiv_reach := fun _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h => False.elim h
+
+theorem emptyCallOracle_extra : CallOracleExtra twoSlotTG twoSlotFS emptyCallOracle where
+  preserves_slots_typed := fun _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h => False.elim h
+  weakCB_target_stable := fun _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h => False.elim h
+
+theorem emptyCallOracle_isoSound : CallOracleIsoSound twoSlotTG emptyCallOracle where
+  obs_iso_reach := fun _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h => False.elim h
+
+/-- Clean entry execution state for `fix3aNonEmptyStrongFn`. -/
+def fix3aInitExec : ExecState where
+  blk := 0
+  idx := 0
+  regs := fun _ => none
+  ownedMult := fun _ => 0
+  extRoots := fun _ => 0
+  weakTys := fun _ => none
+  heap := initState
+  nextObj := 0
+  nextWeak := 0
+  returned := none
+
+/-- `fix3aInitExec` satisfies full `InitFrameInv` for `fix3aNonEmptyStrongFn`. -/
+theorem fix3aInitExec_initFrameInv :
+    InitFrameInv twoSlotTG twoSlotFS fix3aNonEmptyStrongFn fix3aInitExec where
+  pc_entry := ⟨rfl, rfl, rfl⟩
+  wf := initState_wf_twoSlotTG
+  weak_flag := fun _ _ _ _ h => by simp [fix3aInitExec, initState] at h
+  heap_slots_typed := fun _ _ _ _ _ h => by simp [fix3aInitExec, initState] at h
+  fresh_bounds := ⟨(fun _ h => by simp [fix3aInitExec, initState] at h),
+                   (fun _ h => by simp [fix3aInitExec, initState] at h)⟩
+  regs_bounded := ⟨(fun _ _ _ h => by cases h), (fun _ _ _ h => by cases h)⟩
+  weakTys_ok := fun _ _ _ h => by simp [fix3aInitExec, initState] at h
+  root_partition := fun o => by
+    change initState.roots o = 0 + regRootCount fix3aNonEmptyStrongFn (fun _ => none) (fun _ => 0) o
+    simp [initState, regRootCount, fix3aNonEmptyStrongFn]
+    decide
+  params_init := fun _ _ hp => by simp [fix3aNonEmptyStrongFn] at hp
+  zeroInit_init := fun r hr hz => by
+    unfold CoreFunction.isZeroInitReg at hz
+    have : r = 0 ∨ r = 1 := by dsimp [fix3aNonEmptyStrongFn] at hr; omega
+    rcases this with rfl | rfl <;> simp [fix3aNonEmptyStrongFn, CoreFunction.getInst?] at hz
+  nonparam_init := fun r hr _ => by
+    refine ⟨rfl, fun hz => ?_, fun _ => rfl⟩
+    have : r = 0 ∨ r = 1 := by dsimp [fix3aNonEmptyStrongFn] at hr; omega
+    rcases this with rfl | rfl <;> simp [fix3aNonEmptyStrongFn] at hz
+
+/-- **Concrete End-to-End Instantiation of Theorem 11 on `fix3aNonEmptyStrongFn`**:
+    Directly instantiates our zero-`hwf_step2` bidirectional schedule-following theorems AND exact
+    observation-set equality on `fix3aNonEmptyStrongFn` (which executes `Alloc`, elided `FieldStore`,
+    `Retain`, `Release`, and `Ret`) with ZERO extra hypotheses! -/
+theorem fix3aNonEmptyStrongFn_theorem11_instantiation :
+    -- (1) Checked → Forced for EVERY trace `tr₁` and EVERY right schedule `rightSched`:
+    (∀ (tr₁ : List ExecState),
+      CoreTrace twoSlotTG emptyCallOracle true fix3aNonEmptyStrongFn tr₁ →
+      tr₁.head? = some fix3aInitExec →
+      ∀ (rightSched : Nat → List (Bool × SurvivorOperator twoSlotTG)),
+      ∃ tr₂ ρ_final,
+        CoreTrace twoSlotTG emptyCallOracle false fix3aNonEmptyStrongFn tr₂ ∧
+        tr₂.head? = some fix3aInitExec ∧
+        AsyncGCIsoTraceFollowsSched twoSlotTG emptyCallOracle true false fix3aNonEmptyStrongFn
+          rightSched tr₁ tr₂ ρ_final ∧
+        (∀ k (hk : k < tr₂.length),
+          FrameInv twoSlotTG twoSlotFS fix3aNonEmptyStrongFn tr₂[k] ∧
+          WF twoSlotTG tr₂[k].heap ∧ ExecObjBoundedFn fix3aNonEmptyStrongFn tr₂[k])) ∧
+    -- (2) Forced → Checked for EVERY trace `tr₁` and EVERY right schedule `rightSched`:
+    (∀ (tr₁ : List ExecState),
+      CoreTrace twoSlotTG emptyCallOracle false fix3aNonEmptyStrongFn tr₁ →
+      tr₁.head? = some fix3aInitExec →
+      ∀ (rightSched : Nat → List (Bool × SurvivorOperator twoSlotTG)),
+      ∃ tr₂ ρ_final,
+        CoreTrace twoSlotTG emptyCallOracle true fix3aNonEmptyStrongFn tr₂ ∧
+        tr₂.head? = some fix3aInitExec ∧
+        AsyncGCIsoTraceFollowsSched twoSlotTG emptyCallOracle false true fix3aNonEmptyStrongFn
+          rightSched tr₁ tr₂ ρ_final ∧
+        (∀ k (hk : k < tr₂.length),
+          FrameInv twoSlotTG twoSlotFS fix3aNonEmptyStrongFn tr₂[k] ∧
+          WF twoSlotTG tr₂[k].heap ∧ ExecObjBoundedFn fix3aNonEmptyStrongFn tr₂[k])) ∧
+    -- (3) Exact bidirectional observation-set equality `O_checked^strong = O_forced^strong`:
+    (∀ obs : StrongExecObs,
+      StrongAsyncObsSet twoSlotTG emptyCallOracle true fix3aNonEmptyStrongFn fix3aInitExec obs ↔
+      StrongAsyncObsSet twoSlotTG emptyCallOracle false fix3aNonEmptyStrongFn fix3aInitExec obs) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro tr₁ ht₁ hhd₁ rightSched
+    have htr0 : tr₁[0]'(ht₁.nonempty) = fix3aInitExec := by
+      have hne := ht₁.nonempty
+      cases tr₁ with | nil => simp at hne | cons a t => simp at hhd₁; exact hhd₁
+    have hiso0 : ExecReachObsIsoFn twoSlotTG fix3aNonEmptyStrongFn ObjRenaming.id
+        (tr₁[0]'(ht₁.nonempty)) fix3aInitExec := by
+      rw [htr0]; exact ExecReachObsIsoFn.refl twoSlotTG fix3aNonEmptyStrongFn fix3aInitExec
+    obtain ⟨tr₂, ρ_final, ht₂, hhd₂, hsched, _, _, hinv₂, _⟩ :=
+      theorem_2B_checked_async_gc_obs_iso_sched_checked_to_forced
+        fix3aNonEmptyStrongFn_checked fix3aNonEmptyStrongFn_strong twoSlotFS_strongSlotsTyped
+        emptyCallOracle_sound emptyCallOracle_extra emptyCallOracle_isoSound
+        ht₁ (htr0.symm ▸ fix3aInitExec_initFrameInv) fix3aInitExec_initFrameInv hiso0 rightSched
+    exact ⟨tr₂, ρ_final, ht₂, hhd₂, hsched, hinv₂⟩
+  · intro tr₁ ht₁ hhd₁ rightSched
+    have htr0 : tr₁[0]'(ht₁.nonempty) = fix3aInitExec := by
+      have hne := ht₁.nonempty
+      cases tr₁ with | nil => simp at hne | cons a t => simp at hhd₁; exact hhd₁
+    have hiso0 : ExecReachObsIsoFn twoSlotTG fix3aNonEmptyStrongFn ObjRenaming.id
+        (tr₁[0]'(ht₁.nonempty)) fix3aInitExec := by
+      rw [htr0]; exact ExecReachObsIsoFn.refl twoSlotTG fix3aNonEmptyStrongFn fix3aInitExec
+    obtain ⟨tr₂, ρ_final, ht₂, hhd₂, hsched, _, _, hinv₂, _⟩ :=
+      theorem_2B_checked_async_gc_obs_iso_sched_forced_to_checked
+        fix3aNonEmptyStrongFn_checked fix3aNonEmptyStrongFn_strong twoSlotFS_strongSlotsTyped
+        emptyCallOracle_sound emptyCallOracle_extra emptyCallOracle_isoSound
+        ht₁ (htr0.symm ▸ fix3aInitExec_initFrameInv) fix3aInitExec_initFrameInv hiso0 rightSched
+    exact ⟨tr₂, ρ_final, ht₂, hhd₂, hsched, hinv₂⟩
+  · exact theorem_2B_checked_strong_async_obs_set_eq
+      fix3aNonEmptyStrongFn_checked fix3aNonEmptyStrongFn_strong twoSlotFS_strongSlotsTyped
+      emptyCallOracle_sound emptyCallOracle_extra emptyCallOracle_isoSound
+      fix3aInitExec_initFrameInv fix3aInitExec_initFrameInv
+      (ExecReachObsIsoFn.refl twoSlotTG fix3aNonEmptyStrongFn fix3aInitExec)
+
+/-- **Non-Vacuous Concrete Execution Witness on `fix3aNonEmptyStrongFn`**:
+    Constructs an explicit terminating 8-state checked execution of `fix3aNonEmptyStrongFn`
+    (`Alloc` → `Alloc` → elided `FieldStore` → `Retain` → `Release` → `Release` → `Ret`) and
+    instantiates Theorem 11 with a non-empty consecutive right GC schedule
+    (`[MinorGC, MajorGC]` immediately after the elided `FieldStore`), producing a matched
+    terminating forced trace that follows that exact schedule! -/
+theorem fix3aNonEmptyStrongFn_concrete_trace_witness :
+    let rightSched : Nat → List (Bool × SurvivorOperator twoSlotTG) :=
+      fun k => if k == 3 then [(false, baseSurvivorOp twoSlotTG), (true, baseSurvivorOp twoSlotTG)] else []
+    ∃ (tr₁ tr₂ : List ExecState) (ρ_final : ObjRenaming),
+      CoreTrace twoSlotTG emptyCallOracle true fix3aNonEmptyStrongFn tr₁ ∧
+      CoreTrace twoSlotTG emptyCallOracle false fix3aNonEmptyStrongFn tr₂ ∧
+      tr₁.head? = some fix3aInitExec ∧
+      tr₂.head? = some fix3aInitExec ∧
+      tr₁.length = 8 ∧
+      AsyncGCIsoTraceFollowsSched twoSlotTG emptyCallOracle true false fix3aNonEmptyStrongFn
+        rightSched tr₁ tr₂ ρ_final ∧
+      ∃ (hne₁ : tr₁ ≠ []) (hne₂ : tr₂ ≠ []),
+        (tr₁.getLast hne₁).returned = some (.ptr 0) ∧
+        (tr₂.getLast hne₂).returned = some (.ptr (ρ_final.fwd 0)) := by
+  intro rightSched
+  let st0 := fix3aInitExec
+  let st1 : ExecState :=
+    { st0 with
+      idx := 1, regs := setReg st0.regs 0 (.ptr 0), ownedMult := setMult st0.ownedMult 0 1,
+      heap := twoObjHeap0, nextObj := 1 }
+  let st2 : ExecState :=
+    { st1 with
+      idx := 2, regs := setReg st1.regs 1 (.ptr 1), ownedMult := setMult st1.ownedMult 1 1,
+      heap := twoObjHeap1, nextObj := 2 }
+  let st3 : ExecState :=
+    { st2 with
+      idx := 3, ownedMult := stepFieldStoreMult fix3aNonEmptyStrongFn st2.ownedMult (.reg 1) .copy,
+      heap := stepFieldStorePtrHeap twoSlotTG true st2.heap 0 0 (.ptr 1) .copy
+        (.elide ⟨.reg 0, .reg 1, 2, .freshDisjoint ⟨0, 0⟩ .valueFreshAfterReceiver⟩) }
+  let st4 : ExecState :=
+    { st3 with
+      idx := 4, ownedMult := stepRetainMult fix3aNonEmptyStrongFn st3.ownedMult (.reg 0),
+      heap := stepRetainHeap st3.heap (.ptr 0) }
+  let st5 : ExecState :=
+    { st4 with
+      idx := 5, ownedMult := stepReleaseMult fix3aNonEmptyStrongFn st4.ownedMult (.reg 0),
+      heap := stepReleaseHeap twoSlotTG st4.heap (.ptr 0) }
+  let st6 : ExecState :=
+    { st5 with
+      idx := 6, ownedMult := stepReleaseMult fix3aNonEmptyStrongFn st5.ownedMult (.reg 1),
+      heap := stepReleaseHeap twoSlotTG st5.heap (.ptr 1) }
+  let st7 : ExecState := { st6 with returned := some (.ptr 0) }
+  have hs0 : CoreStep twoSlotTG emptyCallOracle true fix3aNonEmptyStrongFn st0 st1 :=
+    CoreStep.alloc rfl rfl rfl rfl rfl (by decide)
+  have hs1 : CoreStep twoSlotTG emptyCallOracle true fix3aNonEmptyStrongFn st1 st2 :=
+    CoreStep.alloc rfl rfl rfl rfl rfl (by decide)
+  have hs2 : CoreStep twoSlotTG emptyCallOracle true fix3aNonEmptyStrongFn st2 st3 :=
+    CoreStep.fieldStorePtr (TG := twoSlotTG) (oracle := emptyCallOracle) (elideMode := true)
+      (fn := fix3aNonEmptyStrongFn) (st := st2) rfl rfl rfl rfl rfl rfl
+  have hs3 : CoreStep twoSlotTG emptyCallOracle true fix3aNonEmptyStrongFn st3 st4 :=
+    CoreStep.retain (TG := twoSlotTG) (oracle := emptyCallOracle) (elideMode := true)
+      (fn := fix3aNonEmptyStrongFn) (st := st3) rfl rfl rfl rfl rfl
+  have hs4 : CoreStep twoSlotTG emptyCallOracle true fix3aNonEmptyStrongFn st4 st5 :=
+    CoreStep.release (TG := twoSlotTG) (oracle := emptyCallOracle) (elideMode := true)
+      (fn := fix3aNonEmptyStrongFn) (st := st4) rfl rfl rfl rfl rfl
+  have hs5 : CoreStep twoSlotTG emptyCallOracle true fix3aNonEmptyStrongFn st5 st6 :=
+    CoreStep.release (TG := twoSlotTG) (oracle := emptyCallOracle) (elideMode := true)
+      (fn := fix3aNonEmptyStrongFn) (st := st5) rfl rfl rfl rfl rfl
+  have hs6 : CoreStep twoSlotTG emptyCallOracle true fix3aNonEmptyStrongFn st6 st7 :=
+    CoreStep.ret rfl rfl rfl rfl rfl
+  let tr₁ := [st0, st1, st2, st3, st4, st5, st6, st7]
+  have ht₁ : CoreTrace twoSlotTG emptyCallOracle true fix3aNonEmptyStrongFn tr₁ :=
+    CoreTrace.snoc (tr := [st0, st1, st2, st3, st4, st5])
+      (CoreTrace.snoc (tr := [st0, st1, st2, st3, st4])
+        (CoreTrace.snoc (tr := [st0, st1, st2, st3])
+          (CoreTrace.snoc (tr := [st0, st1, st2])
+            (CoreTrace.snoc (tr := [st0, st1])
+              (CoreTrace.snoc (tr := [st0])
+                (CoreTrace.snoc (tr := []) (CoreTrace.single st0) hs0)
+                hs1) hs2) hs3) hs4) hs5) hs6
+  obtain ⟨tr₂, ρ_final, ht₂, hhd₂, hsched, _, _, _, hne₁, hne₂, hlast_iso, _, _⟩ :=
+    theorem_2B_checked_async_gc_obs_iso_sched_checked_to_forced
+      fix3aNonEmptyStrongFn_checked fix3aNonEmptyStrongFn_strong twoSlotFS_strongSlotsTyped
+      emptyCallOracle_sound emptyCallOracle_extra emptyCallOracle_isoSound
+      ht₁ fix3aInitExec_initFrameInv fix3aInitExec_initFrameInv
+      (ExecReachObsIsoFn.refl twoSlotTG fix3aNonEmptyStrongFn fix3aInitExec)
+      rightSched
+  have hret1 : (tr₁.getLast hne₁).returned = some (.ptr 0) := rfl
+  have hret2 : (tr₂.getLast hne₂).returned = some (.ptr (ρ_final.fwd 0)) := by
+    rw [← hlast_iso.returned_iso, hret1]; rfl
+  exact ⟨tr₁, tr₂, ρ_final, ht₁, ht₂, rfl, hhd₂, rfl, hsched, hne₁, hne₂, hret1, hret2⟩
+
+end Fix3AScheduleBidirectionalSection
+
+/-! ## 13. Third Admissible Strategy `keepAIfDrainedOp` and
+         9-Pair `a ∈ S_old` Exact Membership Iff Characterization -/
+
+section Fix3AWeakNinePairsSection
+
+/-! ### 13.1 Admissible Survivor Operators on the 2-Object Cycle (`keepAIfDrainedOp`, `keepAOnlyOp`, `keepBOnlyOp`) -/
+
+/-- Pure 2-object cycle shape predicate on `{0, 1}`: `D = {0, 1}` and every edge of `G_heap[D]`
+    goes strictly between `0` and `1` (no self-loops). -/
+def isTwoObjPureCycle (σ : SafeState) (D : ObjId → Prop) : Prop :=
+  (∀ v, D v ↔ v = 0 ∨ v = 1) ∧
+  (∀ e ∈ (σ.G_heap twoSlotTG).edges, D e.src → D e.dst →
+    (e.src = 0 ∧ e.dst = 1) ∨ (e.src = 1 ∧ e.dst = 0))
+
+private theorem isDFVS_congr {V E : Type _} [DecidableEq V] [DecidableEq E]
+    (G : MultiGraph V E) {P Q : V → Prop} [dP : DecidablePred P] [dQ : DecidablePred Q]
+    (heq : P = Q) (h : @IsDFVS V E _ _ G P dP) : @IsDFVS V E _ _ G Q dQ := by
+  subst heq
+  rw [Subsingleton.elim dQ dP]
+  exact h
+
+/-- Third admissible survivor strategy `keepAIfDrainedOp`:
+    on the pure 2-object cycle `0 <-> 1`, retains `{0}` when `0 ∈ W₀` and `{1}` otherwise
+    (never retaining both `{0, 1}`!); falls back to `baseSurvivorOp twoSlotTG` on all other graphs. -/
+noncomputable def keepAIfDrainedSelect (σ : SafeState)
+    (W0 D S_old1 : ObjId → Prop) (v : ObjId) : Prop :=
+  letI : Decidable (isTwoObjPureCycle σ D) := Classical.propDecidable _
+  letI : Decidable (W0 0) := Classical.propDecidable _
+  if isTwoObjPureCycle σ D then
+    (if W0 0 then v = 0 else v = 1)
+  else
+    baseSurvivorSelect twoSlotTG σ W0 D S_old1 v
+
+/-- `keepAIfDrainedOp` is a fully admissible `SurvivorOperator twoSlotTG` (`subset_D` + `IsDFVS`). -/
+noncomputable def keepAIfDrainedOp : SurvivorOperator twoSlotTG where
+  select := keepAIfDrainedSelect
+  subset_D := by
+    intro σ W0 D S_old1 hwf hD_cyc v hv
+    unfold keepAIfDrainedSelect at hv
+    by_cases h2 : isTwoObjPureCycle σ D
+    · simp only [h2, ite_true] at hv
+      by_cases hw0 : W0 0
+      · simp only [hw0, ite_true] at hv; subst hv; exact (h2.1 0).mpr (Or.inl rfl)
+      · simp only [hw0, ite_false] at hv; subst hv; exact (h2.1 1).mpr (Or.inr rfl)
+    · simp only [h2, ite_false] at hv
+      exact (baseSurvivorOp twoSlotTG).subset_D σ W0 D S_old1 hwf hD_cyc v hv
+  dfvs_D := by
+    intro σ W0 D S_old1 dD dSel hwf hpart hD_cyc
+    by_cases h2 : isTwoObjPureCycle σ D
+    · intro v hcyc
+      have hbad : ∀ e, e ∈ (inducedSubgraph (inducedSubgraph (σ.G_heap twoSlotTG) D)
+          (fun x => ¬ keepAIfDrainedSelect σ W0 D S_old1 x)).edges → False := by
+        intro e he
+        obtain ⟨he0, hns, hnd⟩ := mem_inducedSubgraph_edges.mp he
+        obtain ⟨he_heap, hDs, hDd⟩ := (@mem_inducedSubgraph_edges _ _ _ _ (σ.G_heap twoSlotTG) D dD e).mp he0
+        rcases h2.2 e he_heap hDs hDd with ⟨hs, hd⟩ | ⟨hs, hd⟩
+        · by_cases hw0 : W0 0
+          · exact hns (by unfold keepAIfDrainedSelect; simp [h2, hw0, hs])
+          · exact hnd (by unfold keepAIfDrainedSelect; simp [h2, hw0, hd])
+        · by_cases hw0 : W0 0
+          · exact hnd (by unfold keepAIfDrainedSelect; simp [h2, hw0, hd])
+          · exact hns (by unfold keepAIfDrainedSelect; simp [h2, hw0, hs])
+      cases hcyc with
+      | single hadj => obtain ⟨e, he, _, _⟩ := hadj; exact hbad e he
+      | step hadj _ => obtain ⟨e, he, _, _⟩ := hadj; exact hbad e he
+    · have hbase := @SurvivorOperator.dfvs_D twoSlotTG (baseSurvivorOp twoSlotTG)
+        σ W0 D S_old1 dD (decPred _) hwf hpart hD_cyc
+      have hpeq : baseSurvivorSelect twoSlotTG σ W0 D S_old1 = keepAIfDrainedSelect σ W0 D S_old1 := by
+        funext x; unfold keepAIfDrainedSelect; simp [h2]
+      exact @isDFVS_congr _ _ _ _ (inducedSubgraph (σ.G_heap twoSlotTG) D) _ _ (decPred _) dSel hpeq hbase
+
+/-- Helper constructor for minimal singleton DFVS survivor operators on the pure 2-object cycle `{0, 1}`. -/
+noncomputable def twoObjSingletonOp (pick : ObjId) (hpick : pick = 0 ∨ pick = 1) :
+    SurvivorOperator twoSlotTG where
+  select := fun σ W0 D S_old1 v =>
+    letI : Decidable (isTwoObjPureCycle σ D) := Classical.propDecidable _
+    if isTwoObjPureCycle σ D then v = pick else baseSurvivorSelect twoSlotTG σ W0 D S_old1 v
+  subset_D := by
+    intro σ W0 D S_old1 hwf hD_cyc v hv
+    by_cases h2 : isTwoObjPureCycle σ D
+    · simp only [h2, ite_true] at hv; rw [hv]; exact (h2.1 pick).mpr hpick
+    · simp only [h2, ite_false] at hv
+      exact (baseSurvivorOp twoSlotTG).subset_D σ W0 D S_old1 hwf hD_cyc v hv
+  dfvs_D := by
+    intro σ W0 D S_old1 dD dSel hwf hpart hD_cyc
+    by_cases h2 : isTwoObjPureCycle σ D
+    · intro v hcyc
+      have hbad : ∀ e, e ∈ (inducedSubgraph (inducedSubgraph (σ.G_heap twoSlotTG) D)
+          (fun x => ¬ (letI : Decidable (isTwoObjPureCycle σ D) := Classical.propDecidable _
+            if isTwoObjPureCycle σ D then x = pick else baseSurvivorSelect twoSlotTG σ W0 D S_old1 x))).edges → False := by
+        intro e he
+        obtain ⟨he0, hns, hnd⟩ := mem_inducedSubgraph_edges.mp he
+        obtain ⟨he_heap, hDs, hDd⟩ := (@mem_inducedSubgraph_edges _ _ _ _ (σ.G_heap twoSlotTG) D dD e).mp he0
+        rcases h2.2 e he_heap hDs hDd with ⟨hs, hd⟩ | ⟨hs, hd⟩ <;> rcases hpick with rfl | rfl
+        · exact hns (by simp [h2, hs])
+        · exact hnd (by simp [h2, hd])
+        · exact hnd (by simp [h2, hd])
+        · exact hns (by simp [h2, hs])
+      cases hcyc with
+      | single hadj => obtain ⟨e, he, _, _⟩ := hadj; exact hbad e he
+      | step hadj _ => obtain ⟨e, he, _, _⟩ := hadj; exact hbad e he
+    · have hbase := @SurvivorOperator.dfvs_D twoSlotTG (baseSurvivorOp twoSlotTG)
+        σ W0 D S_old1 dD (decPred _) hwf hpart hD_cyc
+      have hpeq : baseSurvivorSelect twoSlotTG σ W0 D S_old1 =
+          (fun x => letI : Decidable (isTwoObjPureCycle σ D) := Classical.propDecidable _
+            if isTwoObjPureCycle σ D then x = pick else baseSurvivorSelect twoSlotTG σ W0 D S_old1 x) := by
+        funext x; simp [h2]
+      exact @isDFVS_congr _ _ _ _ (inducedSubgraph (σ.G_heap twoSlotTG) D) _ _ (decPred _) dSel hpeq hbase
+
+/-- Admissible survivor operator retaining `{0}` (`a` only) on the pure 2-object cycle `{0, 1}`. -/
+noncomputable def keepAOnlyOp : SurvivorOperator twoSlotTG := twoObjSingletonOp 0 (Or.inl rfl)
+
+/-- Admissible survivor operator retaining `{1}` (`b` only) on the pure 2-object cycle `{0, 1}`. -/
+noncomputable def keepBOnlyOp : SurvivorOperator twoSlotTG := twoObjSingletonOp 1 (Or.inr rfl)
+
+/-! ### 13.2 Exhaustive 3-Choice Classification of Admissible Round-1 Operators on `twoObjHeap3_{chk,frc}` -/
+
+/-- The three non-empty admissible DFVS survivor subsets of `{0, 1}` on the 2-object cycle `0 <-> 1`. -/
+inductive TwoObjSurvivorChoice where
+  | onlyA   -- `{0}` (`sOld = [0]`, `0 ∈ sOld`)
+  | onlyB   -- `{1}` (`sOld = [1]`, `0 ∉ sOld`)
+  | bothAB  -- `{0, 1}` (`sOld = [1, 0]`, `0 ∈ sOld`)
+  deriving DecidableEq, Repr
+
+def TwoObjSurvivorChoice.pred : TwoObjSurvivorChoice → ObjId → Prop
+  | .onlyA, v => v = 0
+  | .onlyB, v => v = 1
+  | .bothAB, v => v = 0 ∨ v = 1
+
+instance (c : TwoObjSurvivorChoice) : DecidablePred c.pred := by
+  intro v; cases c <;> unfold TwoObjSurvivorChoice.pred <;> infer_instance
+
+/-- Membership of `a = 0` in the post-Round-1 old witness set `S_old`. -/
+def TwoObjSurvivorChoice.containsA : TwoObjSurvivorChoice → Bool
+  | .onlyA => true
+  | .onlyB => false
+  | .bothAB => true
+
+/-- Concrete admissible `SurvivorOperator twoSlotTG` realizing each of the 3 choices on `{0, 1}`. -/
+noncomputable def TwoObjSurvivorChoice.toOp : TwoObjSurvivorChoice → SurvivorOperator twoSlotTG
+  | .onlyA => keepAOnlyOp
+  | .onlyB => keepBOnlyOp
+  | .bothAB => allSurvivorOp twoSlotTG
+
+/-- All 9 ordered combinations `{ [0], [1], [0, 1] } × { [0], [1], [0, 1] }`. -/
+def allTwoObjSurvivorPairs : List (TwoObjSurvivorChoice × TwoObjSurvivorChoice) :=
+  [ (.onlyA, .onlyA), (.onlyA, .onlyB), (.onlyA, .bothAB),
+    (.onlyB, .onlyA), (.onlyB, .onlyB), (.onlyB, .bothAB),
+    (.bothAB, .onlyA), (.bothAB, .onlyB), (.bothAB, .bothAB) ]
+
+private theorem twoObjHeap3_MD_char (em : Bool) :
+    let σ3 := if em then twoObjHeap3_chk else twoObjHeap3_frc
+    WF twoSlotTG σ3 ∧
+    (σ3.G_heap twoSlotTG).edges = [⟨1, 0, 0⟩, ⟨0, 0, 1⟩] ∧
+    (σ3.G_cyc twoSlotTG).edges = [⟨1, 0, 0⟩, ⟨0, 0, 1⟩] ∧
+    (∀ v, markGrayM twoSlotTG σ3 (roundSeeds twoSlotTG σ3 true (fun _ => False)) v ↔ (v = 0 ∨ v = 1)) ∧
+    (letI : DecidablePred (markGrayM twoSlotTG σ3 (roundSeeds twoSlotTG σ3 true (fun _ => False))) := decPred _
+     ∀ v, rescueD twoSlotTG σ3 (markGrayM twoSlotTG σ3 (roundSeeds twoSlotTG σ3 true (fun _ => False))) v ↔ (v = 0 ∨ v = 1)) := by
+  obtain ⟨hwf_c, hwf_f, _, _⟩ := twoObjHeap3_wf_and_majorGC
+  cases em with
+  | true =>
+    dsimp only [ite_true]
+    have hE : (twoObjHeap3_chk.G_heap twoSlotTG).edges = [⟨1, 0, 0⟩, ⟨0, 0, 1⟩] := by decide
+    have hEc : (twoObjHeap3_chk.G_cyc twoSlotTG).edges = [⟨1, 0, 0⟩, ⟨0, 0, 1⟩] := by decide
+    have hsn : twoObjHeap3_chk.sNew = [1] := by decide
+    have hso : twoObjHeap3_chk.sOld = [] := by decide
+    have hM : ∀ v, markGrayM twoSlotTG twoObjHeap3_chk
+        (roundSeeds twoSlotTG twoObjHeap3_chk true (fun _ => False)) v ↔ (v = 0 ∨ v = 1) := by
+      intro v; constructor
+      · rintro ⟨s, hs, _, hreach⟩
+        have hs1 : s = 1 := by
+          rcases hs with (h1 | h2) | ⟨hF, _⟩
+          · rw [hsn] at h1; simp at h1; exact h1
+          · rw [hso] at h2; cases h2
+          · cases hF
+        have hwalk : ∀ a b, Reach (twoObjHeap3_chk.G_cyc twoSlotTG) a b → (a = 0 ∨ a = 1) → (b = 0 ∨ b = 1) := by
+          intro a b hr; induction hr with
+          | refl => exact id
+          | step hadj _ ih =>
+            intro _; obtain ⟨e, he, _, hd⟩ := hadj; rw [hEc] at he
+            simp only [List.mem_cons, List.not_mem_nil, or_false] at he
+            rcases he with rfl | rfl <;> apply ih <;> simp [hd.symm]
+        exact hwalk s v hreach (Or.inr hs1)
+      · rintro (rfl | rfl)
+        · exact ⟨1, Or.inl (Or.inl (by rw [hsn]; decide)), by decide,
+            Reach.single ⟨⟨1, 0, 0⟩, by rw [hEc]; decide, rfl, rfl⟩⟩
+        · exact ⟨1, Or.inl (Or.inl (by rw [hsn]; decide)), by decide, Reach.refl 1⟩
+    letI : DecidablePred (markGrayM twoSlotTG twoObjHeap3_chk
+        (roundSeeds twoSlotTG twoObjHeap3_chk true (fun _ => False))) := decPred _
+    have hD : ∀ v, rescueD twoSlotTG twoObjHeap3_chk
+        (markGrayM twoSlotTG twoObjHeap3_chk (roundSeeds twoSlotTG twoObjHeap3_chk true (fun _ => False))) v ↔
+        (v = 0 ∨ v = 1) := by
+      intro v; constructor
+      · intro h; exact (hM v).mp (rescueD_subset_M h)
+      · rintro (rfl | rfl)
+        · have htr : trialRc twoSlotTG twoObjHeap3_chk
+              (markGrayM twoSlotTG twoObjHeap3_chk (roundSeeds twoSlotTG twoObjHeap3_chk true (fun _ => False))) 0 > 0 := by
+            rw [lemma_2_5_trialRc_exact hwf_c ((hM 0).mpr (Or.inl rfl))]
+            have : twoObjHeap3_chk.roots 0 = 1 := by decide
+            omega
+          exact rescueD0_subset_rescueD ⟨(hM 0).mpr (Or.inl rfl), htr⟩
+        · have htr : trialRc twoSlotTG twoObjHeap3_chk
+              (markGrayM twoSlotTG twoObjHeap3_chk (roundSeeds twoSlotTG twoObjHeap3_chk true (fun _ => False))) 1 > 0 := by
+            rw [lemma_2_5_trialRc_exact hwf_c ((hM 1).mpr (Or.inr rfl))]
+            have : twoObjHeap3_chk.roots 1 = 1 := by decide
+            omega
+          exact rescueD0_subset_rescueD ⟨(hM 1).mpr (Or.inr rfl), htr⟩
+    exact ⟨hwf_c, hE, hEc, hM, hD⟩
+  | false =>
+    dsimp only [Bool.false_eq_true, ite_false]
+    have hE : (twoObjHeap3_frc.G_heap twoSlotTG).edges = [⟨1, 0, 0⟩, ⟨0, 0, 1⟩] := by decide
+    have hEc : (twoObjHeap3_frc.G_cyc twoSlotTG).edges = [⟨1, 0, 0⟩, ⟨0, 0, 1⟩] := by decide
+    have hsn : twoObjHeap3_frc.sNew = [1, 0] := by decide
+    have hso : twoObjHeap3_frc.sOld = [] := by decide
+    have hM : ∀ v, markGrayM twoSlotTG twoObjHeap3_frc
+        (roundSeeds twoSlotTG twoObjHeap3_frc true (fun _ => False)) v ↔ (v = 0 ∨ v = 1) := by
+      intro v; constructor
+      · rintro ⟨s, hs, _, hreach⟩
+        have hs01 : s = 0 ∨ s = 1 := by
+          rcases hs with (h1 | h2) | ⟨hF, _⟩
+          · rw [hsn] at h1; simp only [List.mem_cons, List.not_mem_nil, or_false] at h1
+            exact h1.elim Or.inr Or.inl
+          · rw [hso] at h2; cases h2
+          · cases hF
+        have hwalk : ∀ a b, Reach (twoObjHeap3_frc.G_cyc twoSlotTG) a b → (a = 0 ∨ a = 1) → (b = 0 ∨ b = 1) := by
+          intro a b hr; induction hr with
+          | refl => exact id
+          | step hadj _ ih =>
+            intro _; obtain ⟨e, he, _, hd⟩ := hadj; rw [hEc] at he
+            simp only [List.mem_cons, List.not_mem_nil, or_false] at he
+            rcases he with rfl | rfl <;> apply ih <;> simp [hd.symm]
+        exact hwalk s v hreach hs01
+      · rintro (rfl | rfl)
+        · exact ⟨0, Or.inl (Or.inl (by rw [hsn]; decide)), by decide, Reach.refl 0⟩
+        · exact ⟨1, Or.inl (Or.inl (by rw [hsn]; decide)), by decide, Reach.refl 1⟩
+    letI : DecidablePred (markGrayM twoSlotTG twoObjHeap3_frc
+        (roundSeeds twoSlotTG twoObjHeap3_frc true (fun _ => False))) := decPred _
+    have hD : ∀ v, rescueD twoSlotTG twoObjHeap3_frc
+        (markGrayM twoSlotTG twoObjHeap3_frc (roundSeeds twoSlotTG twoObjHeap3_frc true (fun _ => False))) v ↔
+        (v = 0 ∨ v = 1) := by
+      intro v; constructor
+      · intro h; exact (hM v).mp (rescueD_subset_M h)
+      · rintro (rfl | rfl)
+        · have htr : trialRc twoSlotTG twoObjHeap3_frc
+              (markGrayM twoSlotTG twoObjHeap3_frc (roundSeeds twoSlotTG twoObjHeap3_frc true (fun _ => False))) 0 > 0 := by
+            rw [lemma_2_5_trialRc_exact hwf_f ((hM 0).mpr (Or.inl rfl))]
+            have : twoObjHeap3_frc.roots 0 = 1 := by decide
+            omega
+          exact rescueD0_subset_rescueD ⟨(hM 0).mpr (Or.inl rfl), htr⟩
+        · have htr : trialRc twoSlotTG twoObjHeap3_frc
+              (markGrayM twoSlotTG twoObjHeap3_frc (roundSeeds twoSlotTG twoObjHeap3_frc true (fun _ => False))) 1 > 0 := by
+            rw [lemma_2_5_trialRc_exact hwf_f ((hM 1).mpr (Or.inr rfl))]
+            have : twoObjHeap3_frc.roots 1 = 1 := by decide
+            omega
+          exact rescueD0_subset_rescueD ⟨(hM 1).mpr (Or.inr rfl), htr⟩
+    exact ⟨hwf_f, hE, hEc, hM, hD⟩
+
+/-- **Universal Round-1 Classification**: EVERY admissible `U : SurvivorOperator twoSlotTG` run at
+    Step ② (`MajorGC`) on `twoObjHeap3_chk` (`em = true`) or `twoObjHeap3_frc` (`em = false`)
+    produces `phase2bState σ3 true c.pred` for one of the exact 3 non-empty choices
+    `c ∈ {onlyA, onlyB, bothAB}` (`sOld ∈ {[0], [1], [1, 0]}`). -/
+theorem twoObjHeap3_any_admissible_majorGC (em : Bool) (U : SurvivorOperator twoSlotTG) :
+    let σ3 := if em then twoObjHeap3_chk else twoObjHeap3_frc
+    ∃ c : TwoObjSurvivorChoice,
+      (majorGC twoSlotTG U σ3).1 = phase2bState σ3 true c.pred ∧
+      (0 ∈ (majorGC twoSlotTG U σ3).1.sOld ↔ c.containsA = true) := by
+  intro σ3
+  obtain ⟨hwf3, hE, _, hM, hD⟩ := twoObjHeap3_MD_char em
+  let M := markGrayM twoSlotTG σ3 (roundSeeds twoSlotTG σ3 true (fun _ => False))
+  letI dM : DecidablePred M := decPred M
+  let D := rescueD twoSlotTG σ3 M
+  letI dD : DecidablePred D := decPred D
+  let sel := U.select σ3 (roundW0 σ3 true) D (roundSOld1 σ3 true)
+  letI dSel : DecidablePred sel := decPred sel
+  have hD_cyc : ∀ v, D v → σ3.isCycObj twoSlotTG v = true := fun v hv =>
+    markGrayM_subset_cyc (rescueD_subset_M hv)
+  have hsub : ∀ v, sel v → v = 0 ∨ v = 1 := fun v hv =>
+    (hD v).mp (U.subset_D σ3 (roundW0 σ3 true) D (roundSOld1 σ3 true) hwf3 hD_cyc v hv)
+  have hne : sel 0 ∨ sel 1 :=
+    Classical.byContradiction fun hnone => by
+      have hns0 : ¬ sel 0 := fun h => hnone (Or.inl h)
+      have hns1 : ¬ sel 1 := fun h => hnone (Or.inr h)
+      have hdfvs := @SurvivorOperator.dfvs_D twoSlotTG U σ3 (roundW0 σ3 true) D (roundSOld1 σ3 true)
+        dD dSel hwf3 (fun v => by simp [roundW0, roundSOld1]) hD_cyc
+      have he01 : ⟨0, 0, 1⟩ ∈ (inducedSubgraph (inducedSubgraph (σ3.G_heap twoSlotTG) D) (fun x => ¬ sel x)).edges := by
+        refine mem_inducedSubgraph_edges.mpr ⟨?_, hns0, hns1⟩
+        exact (@mem_inducedSubgraph_edges _ _ _ _ (σ3.G_heap twoSlotTG) D dD ⟨0, 0, 1⟩).mpr
+          ⟨by rw [hE]; decide, (hD 0).mpr (Or.inl rfl), (hD 1).mpr (Or.inr rfl)⟩
+      have he10 : ⟨1, 0, 0⟩ ∈ (inducedSubgraph (inducedSubgraph (σ3.G_heap twoSlotTG) D) (fun x => ¬ sel x)).edges := by
+        refine mem_inducedSubgraph_edges.mpr ⟨?_, hns1, hns0⟩
+        exact (@mem_inducedSubgraph_edges _ _ _ _ (σ3.G_heap twoSlotTG) D dD ⟨1, 0, 0⟩).mpr
+          ⟨by rw [hE]; decide, (hD 1).mpr (Or.inr rfl), (hD 0).mpr (Or.inl rfl)⟩
+      exact hdfvs 0 (ReachPlus.step ⟨⟨0, 0, 1⟩, he01, rfl, rfl⟩ (ReachPlus.single ⟨⟨1, 0, 0⟩, he10, rfl, rfl⟩))
+  have hchoice : ∃ c : TwoObjSurvivorChoice, ∀ v, sel v ↔ c.pred v := by
+    by_cases h0 : sel 0
+    · by_cases h1 : sel 1
+      · refine ⟨.bothAB, fun v => ⟨hsub v, ?_⟩⟩
+        rintro (rfl | rfl); exact h0; exact h1
+      · refine ⟨.onlyA, fun v => ⟨fun hv => (hsub v hv).resolve_right (fun h => h1 (h ▸ hv)), ?_⟩⟩
+        rintro rfl; exact h0
+    · have h1 : sel 1 := hne.resolve_left h0
+      refine ⟨.onlyB, fun v => ⟨fun hv => (hsub v hv).resolve_left (fun h => h0 (h ▸ hv)), ?_⟩⟩
+      rintro rfl; exact h1
+  obtain ⟨c, hc⟩ := hchoice
+  have hG_emp : ∀ v ∈ σ3.liveIds, ¬ whiteGamma twoSlotTG σ3 M v :=
+    fun v _ ⟨hm, hnd⟩ => hnd ((hD v).mpr ((hM v).mp hm))
+  have hS_iff : ∀ v, ((roundSOld1 σ3 true v ∧ ¬ D v) ∨ sel v) ↔ c.pred v := by
+    intro v; simp only [roundSOld1, ite_true, false_and, false_or]; exact hc v
+  have hseed_ne : ∃ v ∈ σ3.liveIds, roundSeeds twoSlotTG σ3 true (fun _ => False) v := by
+    cases em with
+    | true => exact ⟨1, by decide, Or.inl (Or.inl (by decide))⟩
+    | false => exact ⟨1, by decide, Or.inl (Or.inl (by decide))⟩
+  have hr : collectRound twoSlotTG U σ3 true (fun _ => False) = (phase2bState σ3 true c.pred, 0, []) :=
+    obs_collectRound_eval_zero U true (fun _ => False) c.pred hseed_ne hG_emp hS_iff
+  have hmaj : (majorGC twoSlotTG U σ3).1 = phase2bState σ3 true c.pred := by
+    have hlen : σ3.liveIds.length + 1 = 3 := by cases em <;> decide
+    have hne_s : ¬ (σ3.sNew = [] ∧ σ3.sOld = []) := by cases em <;> decide
+    change (majorGCFuel twoSlotTG U (σ3.liveIds.length + 1) σ3).1 = _
+    rw [hlen]; unfold majorGCFuel
+    simp only [hne_s, ite_false, hr, ite_true]
+  refine ⟨c, hmaj, ?_⟩
+  rw [hmaj]
+  cases em <;> cases c <;> decide
+
+/-- Exact evaluation of `keepAIfDrainedOp` at Step ②: retains `{1}` (`0 ∉ sOld`) on checked
+    and `{0}` (`0 ∈ sOld`) on forced! -/
+theorem keepAIfDrainedOp_majorGC_eval :
+    (majorGC twoSlotTG keepAIfDrainedOp twoObjHeap3_chk).1 =
+      phase2bState twoObjHeap3_chk true TwoObjSurvivorChoice.onlyB.pred ∧
+    (majorGC twoSlotTG keepAIfDrainedOp twoObjHeap3_frc).1 =
+      phase2bState twoObjHeap3_frc true TwoObjSurvivorChoice.onlyA.pred := by
+  have heval : ∀ (em : Bool) (c : TwoObjSurvivorChoice),
+      (em = true → c = .onlyB) → (em = false → c = .onlyA) →
+      (majorGC twoSlotTG keepAIfDrainedOp (if em then twoObjHeap3_chk else twoObjHeap3_frc)).1 =
+        phase2bState (if em then twoObjHeap3_chk else twoObjHeap3_frc) true c.pred := by
+    intro em c hcT hcF
+    let σ3 := if em then twoObjHeap3_chk else twoObjHeap3_frc
+    obtain ⟨_, hE, _, hM, hD⟩ := twoObjHeap3_MD_char em
+    let M := markGrayM twoSlotTG σ3 (roundSeeds twoSlotTG σ3 true (fun _ => False))
+    letI dM : DecidablePred M := decPred M
+    let D := rescueD twoSlotTG σ3 M
+    have hpure : isTwoObjPureCycle σ3 D := by
+      refine ⟨hD, fun e he _ _ => ?_⟩
+      rw [hE] at he; simp only [List.mem_cons, List.not_mem_nil, or_false] at he
+      rcases he with rfl | rfl <;> simp
+    have hG_emp : ∀ v ∈ σ3.liveIds, ¬ whiteGamma twoSlotTG σ3 M v :=
+      fun v _ ⟨hm, hnd⟩ => hnd ((hD v).mpr ((hM v).mp hm))
+    have hS_iff : ∀ v, ((roundSOld1 σ3 true v ∧ ¬ D v) ∨
+        keepAIfDrainedOp.select σ3 (roundW0 σ3 true) D (roundSOld1 σ3 true) v) ↔ c.pred v := by
+      intro v
+      simp only [roundSOld1, ite_true, false_and, false_or, keepAIfDrainedOp, keepAIfDrainedSelect, hpure, ite_true]
+      cases em with
+      | true =>
+        have hcb := hcT rfl; subst hcb
+        have hnot0 : ¬ roundW0 twoObjHeap3_chk true 0 := by
+          unfold roundW0 SafeState.witnesses; decide
+        simp [σ3, hnot0, TwoObjSurvivorChoice.pred]
+      | false =>
+        have hca := hcF rfl; subst hca
+        have hhas0 : roundW0 twoObjHeap3_frc true 0 := by
+          unfold roundW0 SafeState.witnesses; decide
+        simp [σ3, hhas0, TwoObjSurvivorChoice.pred]
+    have hseed_ne : ∃ v ∈ σ3.liveIds, roundSeeds twoSlotTG σ3 true (fun _ => False) v := by
+      cases em <;> exact ⟨1, by decide, Or.inl (Or.inl (by decide))⟩
+    have hr : collectRound twoSlotTG keepAIfDrainedOp σ3 true (fun _ => False) =
+        (phase2bState σ3 true c.pred, 0, []) :=
+      obs_collectRound_eval_zero keepAIfDrainedOp true (fun _ => False) c.pred hseed_ne hG_emp hS_iff
+    have hlen : σ3.liveIds.length + 1 = 3 := by cases em <;> decide
+    have hne_s : ¬ (σ3.sNew = [] ∧ σ3.sOld = []) := by cases em <;> decide
+    change (majorGCFuel twoSlotTG keepAIfDrainedOp (σ3.liveIds.length + 1) σ3).1 = _
+    rw [hlen]; unfold majorGCFuel
+    simp only [hne_s, ite_false, hr, ite_true]
+    rfl
+  exact ⟨heval true .onlyB (fun _ => rfl) (fun h => by cases h),
+         heval false .onlyA (fun h => by cases h) (fun _ => rfl)⟩
+
+/-- Exact evaluation of `c.toOp` at Step ②: each `c ∈ {onlyA, onlyB, bothAB}` is realized on BOTH
+    `twoObjHeap3_chk` and `twoObjHeap3_frc`. -/
+theorem twoObjChoice_toOp_majorGC_eval (em : Bool) (c : TwoObjSurvivorChoice) :
+    let σ3 := if em then twoObjHeap3_chk else twoObjHeap3_frc
+    (majorGC twoSlotTG c.toOp σ3).1 = phase2bState σ3 true c.pred := by
+  intro σ3
+  obtain ⟨_, hE, _, hM, hD⟩ := twoObjHeap3_MD_char em
+  let M := markGrayM twoSlotTG σ3 (roundSeeds twoSlotTG σ3 true (fun _ => False))
+  letI dM : DecidablePred M := decPred M
+  let D := rescueD twoSlotTG σ3 M
+  have hpure : isTwoObjPureCycle σ3 D := by
+    refine ⟨hD, fun e he _ _ => ?_⟩
+    rw [hE] at he; simp only [List.mem_cons, List.not_mem_nil, or_false] at he
+    rcases he with rfl | rfl <;> simp
+  have hG_emp : ∀ v ∈ σ3.liveIds, ¬ whiteGamma twoSlotTG σ3 M v :=
+    fun v _ ⟨hm, hnd⟩ => hnd ((hD v).mpr ((hM v).mp hm))
+  have hS_iff : ∀ v, ((roundSOld1 σ3 true v ∧ ¬ D v) ∨
+      c.toOp.select σ3 (roundW0 σ3 true) D (roundSOld1 σ3 true) v) ↔ c.pred v := by
+    intro v
+    cases c with
+    | onlyA =>
+      simp [roundSOld1, TwoObjSurvivorChoice.toOp, keepAOnlyOp, twoObjSingletonOp, hpure, TwoObjSurvivorChoice.pred]
+    | onlyB =>
+      simp [roundSOld1, TwoObjSurvivorChoice.toOp, keepBOnlyOp, twoObjSingletonOp, hpure, TwoObjSurvivorChoice.pred]
+    | bothAB =>
+      simp only [roundSOld1, ite_true, false_and, false_or, TwoObjSurvivorChoice.toOp, allSurvivorOp, TwoObjSurvivorChoice.pred]
+      exact hD v
+  have hseed_ne : ∃ v ∈ σ3.liveIds, roundSeeds twoSlotTG σ3 true (fun _ => False) v := by
+    cases em <;> exact ⟨1, by decide, Or.inl (Or.inl (by decide))⟩
+  have hr : collectRound twoSlotTG c.toOp σ3 true (fun _ => False) = (phase2bState σ3 true c.pred, 0, []) :=
+    obs_collectRound_eval_zero c.toOp true (fun _ => False) c.pred hseed_ne hG_emp hS_iff
+  have hlen : σ3.liveIds.length + 1 = 3 := by cases em <;> decide
+  have hne_s : ¬ (σ3.sNew = [] ∧ σ3.sOld = []) := by cases em <;> decide
+  change (majorGCFuel twoSlotTG c.toOp (σ3.liveIds.length + 1) σ3).1 = _
+  rw [hlen]; unfold majorGCFuel
+  simp only [hne_s, ite_false, hr, ite_true]
+
+/-! ### 13.3 Uniform Post-MajorGC Trace Evaluation for All 6 `(em, choice)` Branches and ALL Admissible `U₂` -/
+
+private def twoObjPostMajHeap (em : Bool) (c : TwoObjSurvivorChoice) : SafeState :=
+  phase2bState (if em then twoObjHeap3_chk else twoObjHeap3_frc) true c.pred
+
+private theorem twoObjPostMajHeap_freshW0 (em : Bool) (c : TwoObjSurvivorChoice) :
+    (0 : WeakId) ∉ (twoObjPostMajHeap em c).weakIds := by
+  cases em <;> cases c <;> decide
+
+private theorem twoObjPostMajHeap_isArc0 (em : Bool) (c : TwoObjSurvivorChoice) :
+    (twoObjPostMajHeap em c).isArc 0 = true := by
+  cases em <;> cases c <;> decide
+
+private theorem twoObj_postMaj_minorGC_eval (em : Bool) (c : TwoObjSurvivorChoice)
+    (U₁ U₂ : SurvivorOperator twoSlotTG)
+    (hmaj : (majorGC twoSlotTG U₁ (if em then twoObjHeap3_chk else twoObjHeap3_frc)).1 =
+      twoObjPostMajHeap em c) :
+    let σ4 := twoObjPostMajHeap em c
+    let σ5 := (execWeakDowngradeCore σ4 0 0 (twoObjPostMajHeap_freshW0 em c) (some 1) (fun _ => none) 0).1
+    let σ6 := execStoreCopy twoSlotTG σ5 0 1 (Val.ptr 1) .barrier
+    let σ7 := execDropRoot twoSlotTG σ6 0
+    let σ8 := execDropRoot twoSlotTG σ7 1
+    let σ9 := (minorGC twoSlotTG U₂ σ8).1
+    stepWeakUpgradeVal σ9 0 = (if c.containsA then .ptr 0 else .null) ∧
+    (σ4.sOld = [0] ∨ σ4.sOld = [1] ∨ σ4.sOld = [1, 0]) ∧
+    (0 ∈ σ4.sOld ↔ c.containsA = true) := by
+  have hsOld_cases : (twoObjPostMajHeap em c).sOld = [0] ∨
+      (twoObjPostMajHeap em c).sOld = [1] ∨ (twoObjPostMajHeap em c).sOld = [1, 0] := by
+    cases em <;> cases c <;> decide
+  have hmemA : 0 ∈ (twoObjPostMajHeap em c).sOld ↔ c.containsA = true := by
+    cases em <;> cases c <;> decide
+  refine ⟨?_, hsOld_cases, hmemA⟩
+  cases c with
+  | onlyA =>
+    let σ4 := twoObjPostMajHeap em .onlyA
+    let σ5 := (execWeakDowngradeCore σ4 0 0 (twoObjPostMajHeap_freshW0 em .onlyA) (some 1) (fun _ => none) 0).1
+    let σ6 := execStoreCopy twoSlotTG σ5 0 1 (Val.ptr 1) .barrier
+    let σ7 := execDropRoot twoSlotTG σ6 0
+    let σ8 := execDropRoot twoSlotTG σ7 1
+    have hsN : σ8.sNew = [] := by cases em <;> decide
+    have hmin : (minorGC twoSlotTG U₂ σ8).1 = σ8 := by
+      unfold minorGC
+      have hemp : ∀ v ∈ σ8.liveIds, ¬ roundSeeds twoSlotTG σ8 false (fun _ => False) v := by
+        intro v _ hs; rcases hs with hsn | ⟨hF, _⟩
+        · simp [roundW0, hsN] at hsn
+        · cases hF
+      rw [obs_collectRound_eval_empty U₂ false (fun _ => False) hemp]; rfl
+    change stepWeakUpgradeVal (minorGC twoSlotTG U₂ σ8).1 0 = _
+    rw [hmin]; cases em <;> decide
+  | bothAB =>
+    let σ4 := twoObjPostMajHeap em .bothAB
+    let σ5 := (execWeakDowngradeCore σ4 0 0 (twoObjPostMajHeap_freshW0 em .bothAB) (some 1) (fun _ => none) 0).1
+    let σ6 := execStoreCopy twoSlotTG σ5 0 1 (Val.ptr 1) .barrier
+    let σ7 := execDropRoot twoSlotTG σ6 0
+    let σ8 := execDropRoot twoSlotTG σ7 1
+    have hsN : σ8.sNew = [] := by cases em <;> decide
+    have hmin : (minorGC twoSlotTG U₂ σ8).1 = σ8 := by
+      unfold minorGC
+      have hemp : ∀ v ∈ σ8.liveIds, ¬ roundSeeds twoSlotTG σ8 false (fun _ => False) v := by
+        intro v _ hs; rcases hs with hsn | ⟨hF, _⟩
+        · simp [roundW0, hsN] at hsn
+        · cases hF
+      rw [obs_collectRound_eval_empty U₂ false (fun _ => False) hemp]; rfl
+    change stepWeakUpgradeVal (minorGC twoSlotTG U₂ σ8).1 0 = _
+    rw [hmin]; cases em <;> decide
+  | onlyB =>
+    -- Here `0 ∉ σ4.sOld` (`sOld = [1]`), so `a.g = b` inserts `0 ∈ σ8.sNew`, and ANY admissible `U₂` reclaims `{0, 1}`!
+    let σ4 := twoObjPostMajHeap em .onlyB
+    let σ5 := (execWeakDowngradeCore σ4 0 0 (twoObjPostMajHeap_freshW0 em .onlyB) (some 1) (fun _ => none) 0).1
+    let σ6 := execStoreCopy twoSlotTG σ5 0 1 (Val.ptr 1) .barrier
+    let σ7 := execDropRoot twoSlotTG σ6 0
+    let σ8 := execDropRoot twoSlotTG σ7 1
+    have hwf3 : WF twoSlotTG (if em then twoObjHeap3_chk else twoObjHeap3_frc) := (twoObjHeap3_MD_char em).1
+    have hwf4 : WF twoSlotTG σ4 := by
+      change WF twoSlotTG (twoObjPostMajHeap em .onlyB)
+      rw [← hmaj]; exact (theorem_2_majorGC_sound U₁ hwf3).wf'
+    have hwf5 : WF twoSlotTG σ5 := by
+      have hsw := theorem_1_arc_preservation hwf4.toStructural
+        (MutatorStep.weakDowngrade (o := 0) (cbFresh := 0)
+          (twoObjPostMajHeap_isArc0 em .onlyB) (twoObjPostMajHeap_freshW0 em .onlyB))
+      have h5eq : σ5 = execWeakDowngrade σ4 0 0 (twoObjPostMajHeap_freshW0 em .onlyB) := by
+        unfold σ5 execWeakDowngradeCore; split <;> rfl
+      rw [h5eq]; apply hsw.toWF; intro v hcyc
+      have hsub : ∀ e ∈ (inducedSubgraph ((execWeakDowngrade σ4 0 0 (twoObjPostMajHeap_freshW0 em .onlyB)).G_heap twoSlotTG)
+            (fun x => ¬ (execWeakDowngrade σ4 0 0 (twoObjPostMajHeap_freshW0 em .onlyB)).witnesses x)).edges,
+          e ∈ (inducedSubgraph (σ4.G_heap twoSlotTG) (fun x => ¬ σ4.witnesses x)).edges := by
+        intro e he
+        have hE : ((execWeakDowngrade σ4 0 0 (twoObjPostMajHeap_freshW0 em .onlyB)).G_heap twoSlotTG).edges =
+            (σ4.G_heap twoSlotTG).edges := by cases em <;> decide
+        have hsn1 : (execWeakDowngrade σ4 0 0 (twoObjPostMajHeap_freshW0 em .onlyB)).sNew = [] := by cases em <;> decide
+        have hsn2 : σ4.sNew = [] := by cases em <;> decide
+        have hso1 : (execWeakDowngrade σ4 0 0 (twoObjPostMajHeap_freshW0 em .onlyB)).sOld = [1] := by cases em <;> decide
+        have hso2 : σ4.sOld = [1] := by cases em <;> decide
+        obtain ⟨he0, hns, hnd⟩ := mem_inducedSubgraph_edges.mp he
+        rw [hE] at he0
+        refine mem_inducedSubgraph_edges.mpr ⟨he0, fun h => hns ?_, fun h => hnd ?_⟩
+        · simpa [SafeState.witnesses, hsn1, hsn2, hso1, hso2] using h
+        · simpa [SafeState.witnesses, hsn1, hsn2, hso1, hso2] using h
+      exact hwf4.i5_dfvs v (hcyc.mono hsub)
+    have ⟨r5_0, hr5_0⟩ : ∃ r, σ5.heap 0 = some r := by
+      have hs := (σ5.heap_dom 0).mpr (by cases em <;> decide)
+      cases h : σ5.heap 0 with | none => simp [h] at hs | some r => exact ⟨r, rfl⟩
+    have hr5_0_ty : r5_0.ty = 1 := by
+      have h : (σ5.heap 0).map ObjRecord.ty = some 1 := by cases em <;> decide
+      rw [hr5_0] at h; exact Option.some.inj h
+    have hwf6 : WF twoSlotTG σ6 :=
+      (storeCopy_barrier_preserves_wf hwf5 (u := 0) (s := 1) (y := Val.ptr 1)
+        hr5_0 (by rw [hr5_0_ty]; decide) (fun v hv => by cases hv; cases em <;> decide)
+        (twoSlotTG_storeTypeCompat (by cases em <;> decide) (fun v hv => by cases hv; cases em <;> decide))
+        (receiverExternalRootAnchor_of_direct_root (by cases em <;> decide) (by cases em <;> decide))
+        (fun _ _ => by cases em <;> decide)).1
+    have hdrop_wf : ∀ (σ : SafeState) (o : ObjId), WF twoSlotTG σ → σ.roots o ≥ 1 →
+        (∀ e ∈ (execDropRoot twoSlotTG σ o).G_heap twoSlotTG |>.edges,
+          (execDropRoot twoSlotTG σ o).witnesses e.src) →
+        WF twoSlotTG (execDropRoot twoSlotTG σ o) := by
+      intro σ o hwf hroot hcov
+      have hsw := theorem_1_arc_preservation hwf.toStructural (MutatorStep.dropRoot hroot)
+      apply hsw.toWF; intro v hcyc
+      cases hcyc with
+      | single hadj => obtain ⟨e, he, _, _⟩ := hadj; obtain ⟨he0, hns, _⟩ := mem_inducedSubgraph_edges.mp he; exact hns (hcov e he0)
+      | step hadj _ => obtain ⟨e, he, _, _⟩ := hadj; obtain ⟨he0, hns, _⟩ := mem_inducedSubgraph_edges.mp he; exact hns (hcov e he0)
+    have hwf7 : WF twoSlotTG σ7 := hdrop_wf σ6 0 hwf6 (by cases em <;> decide) (by
+      have hE : (σ7.G_heap twoSlotTG).edges = [⟨1, 0, 0⟩, ⟨0, 0, 1⟩, ⟨0, 1, 1⟩] := by cases em <;> decide
+      have hsn : σ7.sNew = [0] := by cases em <;> decide
+      have hso : σ7.sOld = [1] := by cases em <;> decide
+      intro e he; change e ∈ (σ7.G_heap twoSlotTG).edges at he; change σ7.witnesses e.src
+      rw [hE] at he; simp only [List.mem_cons, List.not_mem_nil, or_false] at he
+      rcases he with rfl | rfl | rfl <;> simp [SafeState.witnesses, hsn, hso])
+    have hwf8 : WF twoSlotTG σ8 := hdrop_wf σ7 1 hwf7 (by cases em <;> decide) (by
+      have hE : (σ8.G_heap twoSlotTG).edges = [⟨1, 0, 0⟩, ⟨0, 0, 1⟩, ⟨0, 1, 1⟩] := by cases em <;> decide
+      have hsn : σ8.sNew = [0] := by cases em <;> decide
+      have hso : σ8.sOld = [1] := by cases em <;> decide
+      intro e he; change e ∈ (σ8.G_heap twoSlotTG).edges at he; change σ8.witnesses e.src
+      rw [hE] at he; simp only [List.mem_cons, List.not_mem_nil, or_false] at he
+      rcases he with rfl | rfl | rfl <;> simp [SafeState.witnesses, hsn, hso])
+    have h8_sNew : σ8.sNew = [0] := by cases em <;> decide
+    have h8_Gheap : (σ8.G_heap twoSlotTG).edges = [⟨1, 0, 0⟩, ⟨0, 0, 1⟩, ⟨0, 1, 1⟩] := by cases em <;> decide
+    have h8_Gcyc : (σ8.G_cyc twoSlotTG).edges = [⟨1, 0, 0⟩, ⟨0, 0, 1⟩, ⟨0, 1, 1⟩] := by cases em <;> decide
+    have hM8 : ∀ v, markGrayM twoSlotTG σ8 (roundSeeds twoSlotTG σ8 false (fun _ => False)) v ↔ (v = 0 ∨ v = 1) := by
+      intro v; constructor
+      · rintro ⟨s, hs, _, hreach⟩
+        have hs0 : s = 0 := by
+          rcases hs with hsn | ⟨hF, _⟩
+          · simp only [roundW0, Bool.false_eq_true, ite_false, h8_sNew, List.mem_cons, List.not_mem_nil, or_false] at hsn
+            exact hsn
+          · cases hF
+        have hwalk : ∀ a b, Reach (σ8.G_cyc twoSlotTG) a b → (a = 0 ∨ a = 1) → (b = 0 ∨ b = 1) := by
+          intro a b hr; induction hr with
+          | refl => exact id
+          | step hadj _ ih =>
+            intro _; obtain ⟨e, he, _, hd⟩ := hadj; rw [h8_Gcyc] at he
+            simp only [List.mem_cons, List.not_mem_nil, or_false] at he
+            rcases he with rfl | rfl | rfl <;> apply ih <;> simp [hd.symm]
+        exact hwalk s v hreach (Or.inl hs0)
+      · rintro (rfl | rfl)
+        · exact ⟨0, Or.inl (by simp [roundW0, h8_sNew]), by cases em <;> decide, Reach.refl 0⟩
+        · exact ⟨0, Or.inl (by simp [roundW0, h8_sNew]), by cases em <;> decide,
+            Reach.single ⟨⟨0, 0, 1⟩, by rw [h8_Gcyc]; decide, rfl, rfl⟩⟩
+    letI dM8 : DecidablePred (markGrayM twoSlotTG σ8 (roundSeeds twoSlotTG σ8 false (fun _ => False))) := decPred _
+    have hD8_emp : ∀ v, ¬ rescueD twoSlotTG σ8
+        (markGrayM twoSlotTG σ8 (roundSeeds twoSlotTG σ8 false (fun _ => False))) v := by
+      intro v ⟨d, ⟨hdM, hd_tr⟩, _⟩
+      rw [lemma_2_5_trialRc_exact hwf8 hdM] at hd_tr
+      have hno_ext : inDegIn (σ8.G_heap twoSlotTG)
+          (fun u => ¬ markGrayM twoSlotTG σ8 (roundSeeds twoSlotTG σ8 false (fun _ => False)) u) d = 0 := by
+        unfold inDegIn
+        have hnil : (σ8.G_heap twoSlotTG).edges.filter (fun e => decide
+            (¬ markGrayM twoSlotTG σ8 (roundSeeds twoSlotTG σ8 false (fun _ => False)) e.src ∧ e.dst = d)) = [] := by
+          apply List.filter_eq_nil_iff.mpr
+          intro e he; rw [h8_Gheap] at he
+          simp only [List.mem_cons, List.not_mem_nil, or_false, decide_eq_true_eq, not_and] at he ⊢
+          intro hnotM _
+          rcases he with rfl | rfl | rfl
+          · exact hnotM ((hM8 1).mpr (Or.inr rfl))
+          · exact hnotM ((hM8 0).mpr (Or.inl rfl))
+          · exact hnotM ((hM8 0).mpr (Or.inl rfl))
+        rw [hnil]; rfl
+      have hrt0 : σ8.roots d = 0 := by rcases (hM8 d).mp hdM with rfl | rfl <;> cases em <;> decide
+      omega
+    have hG8_iff : ∀ v, whiteGamma twoSlotTG σ8
+        (markGrayM twoSlotTG σ8 (roundSeeds twoSlotTG σ8 false (fun _ => False))) v ↔ (v = 0 ∨ v = 1) := by
+      intro v; exact ⟨fun ⟨hm, _⟩ => (hM8 v).mp hm, fun hv => ⟨(hM8 v).mpr hv, hD8_emp v⟩⟩
+    have hS3_iff : ∀ v,
+        (((roundSOld1 σ8 false v ∧ ¬ rescueD twoSlotTG σ8
+              (markGrayM twoSlotTG σ8 (roundSeeds twoSlotTG σ8 false (fun _ => False))) v) ∨
+            U₂.select σ8 (roundW0 σ8 false)
+              (rescueD twoSlotTG σ8 (markGrayM twoSlotTG σ8 (roundSeeds twoSlotTG σ8 false (fun _ => False))))
+              (roundSOld1 σ8 false) v) ∧
+          ¬ whiteGamma twoSlotTG σ8
+              (markGrayM twoSlotTG σ8 (roundSeeds twoSlotTG σ8 false (fun _ => False))) v) ↔ False := by
+      intro v; constructor
+      · rintro ⟨h1 | h2, hnotG⟩
+        · have hso : σ8.sOld = [1] := by cases em <;> decide
+          have hv1 : v = 1 := by
+            have := h1.1
+            simp only [roundSOld1, Bool.false_eq_true, ite_false, hso, List.mem_cons, List.not_mem_nil, or_false] at this
+            exact this
+          exact hnotG ((hG8_iff v).mpr (Or.inr hv1))
+        · exact hD8_emp v (U₂.subset_D _ _ _ _ hwf8 (fun x hx => markGrayM_subset_cyc (rescueD_subset_M hx)) v h2)
+      · intro h; cases h
+    have hQext : ∀ e ∈ (σ8.G_heap twoSlotTG).edges, (e.src = 0 ∨ e.src = 1) → (e.dst = 0 ∨ e.dst = 1) := by
+      intro e he _; rw [h8_Gheap] at he; simp only [List.mem_cons, List.not_mem_nil, or_false] at he
+      rcases he with rfl | rfl | rfl <;> simp
+    have hmin : (minorGC twoSlotTG U₂ σ8).1 = phase3WhiteState σ8 false (fun _ => False) (fun v => v = 0 ∨ v = 1) := by
+      unfold minorGC
+      exact congrArg Prod.fst (obs_collectRound_eval_pos_no_ext U₂ false (fun _ => False)
+        (fun v => v = 0 ∨ v = 1) (fun _ => False)
+        ⟨0, by cases em <;> decide, Or.inl (by simp [roundW0, h8_sNew])⟩
+        hG8_iff ⟨0, by cases em <;> decide, Or.inl rfl⟩ hS3_iff hQext)
+    change stepWeakUpgradeVal (minorGC twoSlotTG U₂ σ8).1 0 = _
+    rw [hmin]; cases em <;> decide
+
+/-- Build the exact length-13 `CoreTrace` on `twoObjWeakMinorFn` for ANY `em : Bool` and ANY
+    admissible `U₁, U₂ : SurvivorOperator twoSlotTG` (Step ② `MajorGC U₁`, Step ④ `MinorGC U₂`). -/
+private theorem twoObj_single_side_trace (oracle : CallOracle) (em : Bool)
+    (U₁ U₂ : SurvivorOperator twoSlotTG) :
+    ∃ (tr : List ExecState) (st_postMaj st_final : ExecState) (c : TwoObjSurvivorChoice),
+      CoreTrace twoSlotTG oracle em twoObjWeakMinorFn tr ∧
+      tr.head? = some twoObjInitExec ∧
+      tr.length = 13 ∧
+      tr.getLast? = some st_final ∧
+      st_postMaj.heap = (majorGC twoSlotTG U₁ (if em then twoObjHeap3_chk else twoObjHeap3_frc)).1 ∧
+      st_postMaj.heap = phase2bState (if em then twoObjHeap3_chk else twoObjHeap3_frc) true c.pred ∧
+      (st_postMaj.heap.sOld = [0] ∨ st_postMaj.heap.sOld = [1] ∨ st_postMaj.heap.sOld = [1, 0]) ∧
+      (0 ∈ st_postMaj.heap.sOld ↔ c.containsA = true) ∧
+      st_final.returned = some (if c.containsA then .ptr 0 else .null) := by
+  obtain ⟨c, hmaj, _⟩ := twoObjHeap3_any_admissible_majorGC em U₁
+  obtain ⟨hupg, hsOld_cases, hmemA'⟩ := twoObj_postMaj_minorGC_eval em c U₁ U₂ hmaj
+  let σ2 := if em then twoObjHeap2_chk else twoObjHeap2_frc
+  let σ3 := if em then twoObjHeap3_chk else twoObjHeap3_frc
+  let σ4 := twoObjPostMajHeap em c
+  let st0 := twoObjInitExec
+  let st1 : ExecState :=
+    { st0 with
+      idx := 1, regs := setReg st0.regs 0 (.ptr 0), ownedMult := setMult st0.ownedMult 0 1,
+      heap := twoObjHeap0, nextObj := 1 }
+  let st2 : ExecState :=
+    { st1 with
+      idx := 2, regs := setReg st1.regs 1 (.ptr 1), ownedMult := setMult st1.ownedMult 1 1,
+      heap := twoObjHeap1, nextObj := 2 }
+  let st3 : ExecState :=
+    { st2 with
+      idx := 3, ownedMult := stepFieldStoreMult twoObjWeakMinorFn st2.ownedMult (.reg 1) .copy,
+      heap := σ2 }
+  let st4 : ExecState :=
+    { st3 with
+      idx := 4, ownedMult := stepFieldStoreMult twoObjWeakMinorFn st3.ownedMult (.reg 0) .copy,
+      heap := σ3 }
+  let st4m : ExecState := { st4 with heap := σ4 }
+  let wd := execWeakDowngradeCore σ4 0 0 (twoObjPostMajHeap_freshW0 em c) (some 1) st4m.weakTys 0
+  have hwd_id : wd.2.1 = 0 := by cases em <;> cases c <;> decide
+  let st5 : ExecState :=
+    { st4m with
+      idx := 5, regs := setReg st4m.regs 2 (.weak wd.2.1),
+      ownedMult := setMult st4m.ownedMult 2 0, weakTys := wd.2.2.1,
+      heap := wd.1, nextWeak := wd.2.2.2 }
+  let st6 : ExecState :=
+    { st5 with
+      idx := 6, ownedMult := stepFieldStoreMult twoObjWeakMinorFn st5.ownedMult (.reg 1) .copy,
+      heap := execStoreCopy twoSlotTG wd.1 0 1 (Val.ptr 1) .barrier }
+  let st7 : ExecState :=
+    { st6 with
+      idx := 7, ownedMult := stepReleaseMult twoObjWeakMinorFn st6.ownedMult (.reg 0),
+      heap := execDropRoot twoSlotTG st6.heap 0 }
+  let st8 : ExecState :=
+    { st7 with
+      idx := 8, ownedMult := stepReleaseMult twoObjWeakMinorFn st7.ownedMult (.reg 1),
+      heap := execDropRoot twoSlotTG st7.heap 1 }
+  let st8m : ExecState := { st8 with heap := (minorGC twoSlotTG U₂ st8.heap).1 }
+  let st9 : ExecState :=
+    { st8m with
+      idx := 9, regs := setReg st8m.regs 3 (stepWeakUpgradeVal st8m.heap 0),
+      ownedMult := setMult st8m.ownedMult 3 1, heap := execWeakUpgrade st8m.heap 0 }
+  let st10 : ExecState := { st9 with returned := some (if c.containsA then .ptr 0 else .null) }
+  have hsf_bar : ∀ σ u s v,
+      stepFieldStorePtrHeap twoSlotTG em σ u s (.ptr v) .copy .barrier =
+        execStoreCopy twoSlotTG σ u s (.ptr v) .barrier := by
+    intro _ _ _ _; cases em <;> rfl
+  have hsr : ∀ σ o, stepReleaseHeap twoSlotTG σ (.ptr o) = execDropRoot twoSlotTG σ o := fun _ _ => rfl
+  have hs0 : CoreStep twoSlotTG oracle em twoObjWeakMinorFn st0 st1 := CoreStep.alloc rfl rfl rfl rfl rfl (by decide)
+  have hs1 : CoreStep twoSlotTG oracle em twoObjWeakMinorFn st1 st2 := CoreStep.alloc rfl rfl rfl rfl rfl (by decide)
+  have hs2 : CoreStep twoSlotTG oracle em twoObjWeakMinorFn st2 st3 := by
+    have h := CoreStep.fieldStorePtr (TG := twoSlotTG) (oracle := oracle) (elideMode := em)
+      (fn := twoObjWeakMinorFn) (st := st2) rfl rfl rfl rfl rfl rfl
+    cases em <;> exact h
+  have hs3 : CoreStep twoSlotTG oracle em twoObjWeakMinorFn st3 st4 := by
+    have h := CoreStep.fieldStorePtr (TG := twoSlotTG) (oracle := oracle) (elideMode := em)
+      (fn := twoObjWeakMinorFn) (st := st3) rfl rfl rfl rfl rfl rfl
+    cases em <;> exact h
+  have hs4 : CoreStep twoSlotTG oracle em twoObjWeakMinorFn st4 st4m := by
+    have h := CoreStep.majorGC (TG := twoSlotTG) (oracle := oracle) (elideMode := em)
+      (fn := twoObjWeakMinorFn) (st := st4) U₁ rfl
+    have hheap : st4.heap = σ3 := rfl
+    rw [hheap, hmaj] at h; exact h
+  have hreg0_4m : evalOperand st4m.regs (.reg 0) = some (.ptr 0) := by
+    simp [st4m, st4, st3, st2, st1, evalOperand, setReg]
+  have hs5 : CoreStep twoSlotTG oracle em twoObjWeakMinorFn st4m st5 :=
+    CoreStep.weakDowngradePtr rfl rfl rfl rfl rfl rfl hreg0_4m
+      (twoObjPostMajHeap_isArc0 em c) (twoObjPostMajHeap_freshW0 em c)
+  have hreg0 : evalOperand st5.regs (.reg 0) = some (.ptr 0) := by
+    simp [st5, st4m, st4, st3, st2, st1, evalOperand, setReg]
+  have hreg1 : evalOperand st5.regs (.reg 1) = some (.ptr 1) := by
+    simp [st5, st4m, st4, st3, st2, evalOperand, setReg]
+  have hs6 : CoreStep twoSlotTG oracle em twoObjWeakMinorFn st5 st6 := by
+    have h := CoreStep.fieldStorePtr (TG := twoSlotTG) (oracle := oracle) (elideMode := em)
+      (fn := twoObjWeakMinorFn) (st := st5) rfl rfl rfl rfl hreg0 hreg1
+    rw [hsf_bar] at h; exact h
+  have hs7 : CoreStep twoSlotTG oracle em twoObjWeakMinorFn st6 st7 := by
+    have h := CoreStep.release (TG := twoSlotTG) (oracle := oracle) (elideMode := em)
+      (fn := twoObjWeakMinorFn) (st := st6) rfl rfl rfl rfl hreg0
+    rw [hsr] at h; exact h
+  have hs8 : CoreStep twoSlotTG oracle em twoObjWeakMinorFn st7 st8 := by
+    have h := CoreStep.release (TG := twoSlotTG) (oracle := oracle) (elideMode := em)
+      (fn := twoObjWeakMinorFn) (st := st7) rfl rfl rfl rfl hreg1
+    rw [hsr] at h; exact h
+  have hs9 : CoreStep twoSlotTG oracle em twoObjWeakMinorFn st8 st8m :=
+    CoreStep.minorGC (TG := twoSlotTG) (oracle := oracle) (elideMode := em)
+      (fn := twoObjWeakMinorFn) (st := st8) U₂ rfl
+  have hcb : evalOperand st8m.regs (.reg 2) = some (.weak 0) := by
+    simp [st8m, st8, st7, st6, st5, evalOperand, setReg, hwd_id]
+  have hs10 : CoreStep twoSlotTG oracle em twoObjWeakMinorFn st8m st9 := by
+    have h := CoreStep.weakUpgrade (TG := twoSlotTG) (oracle := oracle) (elideMode := em)
+      (fn := twoObjWeakMinorFn) (st := st8m) rfl rfl rfl rfl rfl hcb
+    have hty : (StaticTy.nominal 1).isStrongPtr = true := rfl
+    simpa [st9, hty] using h
+  have hupg' : stepWeakUpgradeVal st8m.heap 0 = (if c.containsA then .ptr 0 else .null) := hupg
+  have hs11 : CoreStep twoSlotTG oracle em twoObjWeakMinorFn st9 st10 :=
+    CoreStep.ret rfl rfl rfl rfl (by simp [st9, evalOperand, setReg, hupg'])
+  let tr := [st0, st1, st2, st3, st4, st4m, st5, st6, st7, st8, st8m, st9, st10]
+  have ht : CoreTrace twoSlotTG oracle em twoObjWeakMinorFn tr :=
+    CoreTrace.snoc (tr := [st0, st1, st2, st3, st4, st4m, st5, st6, st7, st8, st8m])
+      (CoreTrace.snoc (tr := [st0, st1, st2, st3, st4, st4m, st5, st6, st7, st8])
+        (CoreTrace.snoc (tr := [st0, st1, st2, st3, st4, st4m, st5, st6, st7])
+          (CoreTrace.snoc (tr := [st0, st1, st2, st3, st4, st4m, st5, st6])
+            (CoreTrace.snoc (tr := [st0, st1, st2, st3, st4, st4m, st5])
+              (CoreTrace.snoc (tr := [st0, st1, st2, st3, st4, st4m])
+                (CoreTrace.snoc (tr := [st0, st1, st2, st3, st4])
+                  (CoreTrace.snoc (tr := [st0, st1, st2, st3])
+                    (CoreTrace.snoc (tr := [st0, st1, st2])
+                      (CoreTrace.snoc (tr := [st0, st1])
+                        (CoreTrace.snoc (tr := [st0])
+                          (CoreTrace.snoc (tr := []) (CoreTrace.single st0) hs0)
+                          hs1) hs2) hs3) hs4) hs5) hs6) hs7) hs8) hs9) hs10) hs11
+  exact ⟨tr, st4m, st10, c, ht, rfl, rfl, rfl, hmaj.symm, rfl, hsOld_cases, hmemA', rfl⟩
+
+/-! ### 13.4 Headline Theorems: `keepAIfDrainedOp` Divergence & General/9-Pair `a ∈ S_old` Iff Characterization -/
+
+/-- **Theorem 1 — Third Admissible Strategy `keepAIfDrainedOp` Produces the Exact Same Divergence**:
+    Running `twoObjWeakMinorFn` with synchronized Round-1 `MajorGC` under `keepAIfDrainedOp`
+    (which retains `{1}` on checked and `{0}` on forced — NEVER retaining `{0, 1}`!) and Round-2
+    `MinorGC` under **ANY** admissible `U₂ : SurvivorOperator twoSlotTG` still produces `some .null`
+    (`false`) on checked vs. `some (.ptr 0)` (`true`) on forced! -/
+theorem theorem_2A_twoObj_sync_minorGC_keepAIfDrainedOp_diverges (oracle : CallOracle)
+    (U₂ : SurvivorOperator twoSlotTG) :
+    checkFunction twoSlotTG twoSlotFS twoObjWeakMinorFn = true ∧
+    ∃ (tr_chk tr_frc : List ExecState)
+      (st_postMaj_chk st_postMaj_frc st_chk_final st_frc_final : ExecState),
+      CoreTrace twoSlotTG oracle true twoObjWeakMinorFn tr_chk ∧
+      CoreTrace twoSlotTG oracle false twoObjWeakMinorFn tr_frc ∧
+      tr_chk.head? = some twoObjInitExec ∧
+      tr_frc.head? = some twoObjInitExec ∧
+      tr_chk.length = tr_frc.length ∧
+      tr_chk.getLast? = some st_chk_final ∧
+      tr_frc.getLast? = some st_frc_final ∧
+      st_postMaj_chk.heap = (majorGC twoSlotTG keepAIfDrainedOp twoObjHeap3_chk).1 ∧
+      st_postMaj_frc.heap = (majorGC twoSlotTG keepAIfDrainedOp twoObjHeap3_frc).1 ∧
+      st_postMaj_chk.heap.sOld = [1] ∧
+      0 ∉ st_postMaj_chk.heap.sOld ∧
+      st_postMaj_frc.heap.sOld = [0] ∧
+      0 ∈ st_postMaj_frc.heap.sOld ∧
+      st_chk_final.returned = some .null ∧
+      (st_chk_final.returned != some .null) = false ∧
+      st_frc_final.returned = some (.ptr 0) ∧
+      (st_frc_final.returned != some .null) = true ∧
+      st_chk_final.returned ≠ st_frc_final.returned := by
+  refine ⟨twoObjWeakMinorFn_checked, ?_⟩
+  obtain ⟨hmaj_c, hmaj_f⟩ := keepAIfDrainedOp_majorGC_eval
+  obtain ⟨tr_c, stM_c, stF_c, c_c, ht_c, hhd_c, hlen_c, hlast_c, hMp_c, _, _, hmem_c, hret_c⟩ :=
+    twoObj_single_side_trace oracle true keepAIfDrainedOp U₂
+  obtain ⟨tr_f, stM_f, stF_f, c_f, ht_f, hhd_f, hlen_f, hlast_f, hMp_f, _, _, hmem_f, hret_f⟩ :=
+    twoObj_single_side_trace oracle false keepAIfDrainedOp U₂
+  simp only [ite_true] at hMp_c
+  simp only [Bool.false_eq_true, ite_false] at hMp_f
+  have hsO_c : stM_c.heap.sOld = [1] := by rw [hMp_c, hmaj_c]; decide
+  have hsO_f : stM_f.heap.sOld = [0] := by rw [hMp_f, hmaj_f]; decide
+  have hnot0_c : 0 ∉ stM_c.heap.sOld := by rw [hsO_c]; decide
+  have hhas0_f : 0 ∈ stM_f.heap.sOld := by rw [hsO_f]; decide
+  have hcc : c_c.containsA = false := by
+    cases h : c_c.containsA with
+    | false => rfl
+    | true => exact absurd (hmem_c.mpr h) hnot0_c
+  have hcf : c_f.containsA = true := hmem_f.mp hhas0_f
+  rw [hcc] at hret_c; rw [hcf] at hret_f
+  refine ⟨tr_c, tr_f, stM_c, stM_f, stF_c, stF_f, ht_c, ht_f, hhd_c, hhd_f,
+    hlen_c.trans hlen_f.symm, hlast_c, hlast_f, hMp_c, hMp_f, hsO_c, hnot0_c, hsO_f, hhas0_f,
+    hret_c, by rw [hret_c]; rfl, hret_f, by rw [hret_f]; rfl, by rw [hret_c, hret_f]; decide⟩
+
+/-- **Theorem 2 — General Exact Iff Characterization Across ALL Admissible Round-1 & Round-2 Operators**:
+    On `twoObjWeakMinorFn`'s synchronized `MinorGC` trace, for ANY admissible Round-1 `MajorGC`
+    operators `U₁_chk, U₁_frc` and ANY admissible Round-2 `MinorGC` operators `U₂_chk, U₂_frc`:
+    the checked and forced weak-upgrade return outcomes differ **iff** the first `MajorGC` leaves
+    `a = 0` in `sOld` on **one side only** (`(0 ∈ sOld_chk) ≠ (0 ∈ sOld_frc)`)! -/
+theorem theorem_2A_twoObj_sync_minorGC_divergence_iff (oracle : CallOracle)
+    (U₁_chk U₁_frc U₂_chk U₂_frc : SurvivorOperator twoSlotTG) :
+    ∃ (tr_chk tr_frc : List ExecState)
+      (st_postMaj_chk st_postMaj_frc st_chk_final st_frc_final : ExecState),
+      CoreTrace twoSlotTG oracle true twoObjWeakMinorFn tr_chk ∧
+      CoreTrace twoSlotTG oracle false twoObjWeakMinorFn tr_frc ∧
+      tr_chk.head? = some twoObjInitExec ∧
+      tr_frc.head? = some twoObjInitExec ∧
+      tr_chk.length = tr_frc.length ∧
+      tr_chk.getLast? = some st_chk_final ∧
+      tr_frc.getLast? = some st_frc_final ∧
+      st_postMaj_chk.heap = (majorGC twoSlotTG U₁_chk twoObjHeap3_chk).1 ∧
+      st_postMaj_frc.heap = (majorGC twoSlotTG U₁_frc twoObjHeap3_frc).1 ∧
+      (st_postMaj_chk.heap.sOld = [0] ∨ st_postMaj_chk.heap.sOld = [1] ∨ st_postMaj_chk.heap.sOld = [1, 0]) ∧
+      (st_postMaj_frc.heap.sOld = [0] ∨ st_postMaj_frc.heap.sOld = [1] ∨ st_postMaj_frc.heap.sOld = [1, 0]) ∧
+      st_chk_final.returned = some (if decide (0 ∈ st_postMaj_chk.heap.sOld) then .ptr 0 else .null) ∧
+      st_frc_final.returned = some (if decide (0 ∈ st_postMaj_frc.heap.sOld) then .ptr 0 else .null) ∧
+      (st_chk_final.returned ≠ st_frc_final.returned ↔
+        decide (0 ∈ st_postMaj_chk.heap.sOld) ≠ decide (0 ∈ st_postMaj_frc.heap.sOld)) ∧
+      (st_chk_final.returned ≠ st_frc_final.returned ↔
+        (0 ∈ st_postMaj_chk.heap.sOld ↔ 0 ∉ st_postMaj_frc.heap.sOld)) := by
+  obtain ⟨tr_c, stM_c, stF_c, c_c, ht_c, hhd_c, hlen_c, hlast_c, hMp_c, _, hsO_c, hmem_c, hret_c⟩ :=
+    twoObj_single_side_trace oracle true U₁_chk U₂_chk
+  obtain ⟨tr_f, stM_f, stF_f, c_f, ht_f, hhd_f, hlen_f, hlast_f, hMp_f, _, hsO_f, hmem_f, hret_f⟩ :=
+    twoObj_single_side_trace oracle false U₁_frc U₂_frc
+  have hdec_c : decide (0 ∈ stM_c.heap.sOld) = c_c.containsA := by
+    cases h : c_c.containsA with
+    | true => exact decide_eq_true (hmem_c.mpr h)
+    | false => exact decide_eq_false (fun hm => by have := hmem_c.mp hm; rw [h] at this; cases this)
+  have hdec_f : decide (0 ∈ stM_f.heap.sOld) = c_f.containsA := by
+    cases h : c_f.containsA with
+    | true => exact decide_eq_true (hmem_f.mpr h)
+    | false => exact decide_eq_false (fun hm => by have := hmem_f.mp hm; rw [h] at this; cases this)
+  have hret_c' : stF_c.returned = some (if decide (0 ∈ stM_c.heap.sOld) then .ptr 0 else .null) := by
+    rw [hdec_c]; exact hret_c
+  have hret_f' : stF_f.returned = some (if decide (0 ∈ stM_f.heap.sOld) then .ptr 0 else .null) := by
+    rw [hdec_f]; exact hret_f
+  have hiff1 : stF_c.returned ≠ stF_f.returned ↔
+      decide (0 ∈ stM_c.heap.sOld) ≠ decide (0 ∈ stM_f.heap.sOld) := by
+    rw [hret_c, hret_f, hdec_c, hdec_f]
+    cases c_c.containsA <;> cases c_f.containsA <;> decide
+  have hiff2 : stF_c.returned ≠ stF_f.returned ↔ (0 ∈ stM_c.heap.sOld ↔ 0 ∉ stM_f.heap.sOld) := by
+    rw [hiff1, hdec_c, hdec_f, hmem_c, hmem_f]
+    cases c_c.containsA <;> cases c_f.containsA <;> simp
+  exact ⟨tr_c, tr_f, stM_c, stM_f, stF_c, stF_f, ht_c, ht_f, hhd_c, hhd_f,
+    hlen_c.trans hlen_f.symm, hlast_c, hlast_f, hMp_c, hMp_f, hsO_c, hsO_f, hret_c', hret_f', hiff1, hiff2⟩
+
+/-- **Theorem 3 — Exhaustive 9-Pair Realization & `4` Diverge / `5` Agree Exact Census**:
+    Accounts for ALL `3 × 3 = 9` combinations `(c_chk, c_frc) ∈ { [0], [1], [0, 1] }²`:
+    1. Every pair `(c_chk, c_frc)` is realized by explicit admissible Round-1 operators
+       `(c_chk.toOp, c_frc.toOp)` on `twoObjWeakMinorFn` for ALL admissible Round-2 `MinorGC`
+       operators `U₂_chk, U₂_frc`, diverging iff `c_chk.containsA ≠ c_frc.containsA`;
+    2. Exact census over `allTwoObjSurvivorPairs`: total = `9`, diverging (`(0 ∈ sOld_chk) ≠ (0 ∈ sOld_frc)`) = `4`,
+       agreeing (`(0 ∈ sOld_chk) = (0 ∈ sOld_frc)`) = `5`! -/
+theorem theorem_2A_twoObj_nine_survivor_pairs_iff (oracle : CallOracle)
+    (U₂_chk U₂_frc : SurvivorOperator twoSlotTG) :
+    allTwoObjSurvivorPairs.length = 9 ∧
+    (allTwoObjSurvivorPairs.filter fun p => p.1.containsA != p.2.containsA).length = 4 ∧
+    (allTwoObjSurvivorPairs.filter fun p => p.1.containsA == p.2.containsA).length = 5 ∧
+    (∀ p : TwoObjSurvivorChoice × TwoObjSurvivorChoice, p ∈ allTwoObjSurvivorPairs) ∧
+    (∀ (c_chk c_frc : TwoObjSurvivorChoice),
+      ∃ (tr_chk tr_frc : List ExecState)
+        (st_postMaj_chk st_postMaj_frc st_chk_final st_frc_final : ExecState),
+        CoreTrace twoSlotTG oracle true twoObjWeakMinorFn tr_chk ∧
+        CoreTrace twoSlotTG oracle false twoObjWeakMinorFn tr_frc ∧
+        tr_chk.head? = some twoObjInitExec ∧
+        tr_frc.head? = some twoObjInitExec ∧
+        tr_chk.length = tr_frc.length ∧
+        tr_chk.getLast? = some st_chk_final ∧
+        tr_frc.getLast? = some st_frc_final ∧
+        st_postMaj_chk.heap = (majorGC twoSlotTG c_chk.toOp twoObjHeap3_chk).1 ∧
+        st_postMaj_frc.heap = (majorGC twoSlotTG c_frc.toOp twoObjHeap3_frc).1 ∧
+        (0 ∈ st_postMaj_chk.heap.sOld ↔ c_chk.containsA = true) ∧
+        (0 ∈ st_postMaj_frc.heap.sOld ↔ c_frc.containsA = true) ∧
+        (st_chk_final.returned ≠ st_frc_final.returned ↔ c_chk.containsA ≠ c_frc.containsA)) := by
+  refine ⟨by decide, by decide, by decide, ?_, ?_⟩
+  · rintro ⟨a, b⟩; cases a <;> cases b <;> decide
+  · intro c_chk c_frc
+    obtain ⟨tr_c, tr_f, stM_c, stM_f, stF_c, stF_f, ht_c, ht_f, hhd_c, hhd_f, hlen, hlast_c, hlast_f,
+      hMp_c, hMp_f, _, _, _, _, hiff1, _⟩ :=
+      theorem_2A_twoObj_sync_minorGC_divergence_iff oracle c_chk.toOp c_frc.toOp U₂_chk U₂_frc
+    have hmc := twoObjChoice_toOp_majorGC_eval true c_chk
+    simp only [ite_true] at hmc
+    have hmf := twoObjChoice_toOp_majorGC_eval false c_frc
+    simp only [Bool.false_eq_true, ite_false] at hmf
+    have hmem_c : 0 ∈ stM_c.heap.sOld ↔ c_chk.containsA = true := by
+      rw [hMp_c, hmc]; cases c_chk <;> decide
+    have hmem_f : 0 ∈ stM_f.heap.sOld ↔ c_frc.containsA = true := by
+      rw [hMp_f, hmf]; cases c_frc <;> decide
+    have hdec_c : decide (0 ∈ stM_c.heap.sOld) = c_chk.containsA := by
+      cases h : c_chk.containsA with
+      | true => exact decide_eq_true (hmem_c.mpr h)
+      | false => exact decide_eq_false (fun hm => by have := hmem_c.mp hm; rw [h] at this; cases this)
+    have hdec_f : decide (0 ∈ stM_f.heap.sOld) = c_frc.containsA := by
+      cases h : c_frc.containsA with
+      | true => exact decide_eq_true (hmem_f.mpr h)
+      | false => exact decide_eq_false (fun hm => by have := hmem_f.mp hm; rw [h] at this; cases this)
+    rw [hdec_c, hdec_f] at hiff1
+    exact ⟨tr_c, tr_f, stM_c, stM_f, stF_c, stF_f, ht_c, ht_f, hhd_c, hhd_f, hlen, hlast_c, hlast_f,
+      hMp_c, hMp_f, hmem_c, hmem_f, hiff1⟩
+
+end Fix3AWeakNinePairsSection
 
 end SSCC.CoreIR
