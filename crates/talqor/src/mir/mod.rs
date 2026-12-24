@@ -4,6 +4,7 @@
 //! Phase 2: RuntimeCall for objects, collections, closures, iterators, exceptions.
 
 pub mod low;
+pub mod lean_export;
 pub mod mid;
 pub mod opt;
 

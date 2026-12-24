@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """Full-corpus Lean 4 axiom, theorem-count, and C12/C14 hygiene auditor for SSCC.
 
-Dynamically discovers every `SSCC.<Mod>` module imported in `formal/sscc/SSCC.lean`,
+Dynamically discovers every `SSCC.<Mod>` module imported in the chosen root file
+(default: `formal/sscc/SSCC_PaperA.lean`; pass `--root-file SSCC.lean` for the full repo),
 extracts every `theorem` and `lemma` declaration with namespace-aware resolution,
 and verifies in batch via `lake env lean --stdin`:
   1. Direct `#print axioms` on 100% of all parsed public theorems/lemmas;
-  2. Compiled `Lean.Environment` (`Lean.collectAxioms`) audit across 100% of all
-     `SSCC.*` module constants (including `private` theorems/lemmas and checking
-     0 `ConstantInfo.axiomInfo` declarations);
-  3. Exact C12/C14 raw-text forbidden-token regex and UTF-8 no-BOM + LF hygiene;
-  4. Writes machine-readable audit JSON to `artifact/results/lean_axioms_audit_latest.json`.
+  2. Compiled `Lean.Environment` (`Lean.collectAxioms`) audit strictly over the imported
+     root + `SSCC.<Mod>` modules (including `private` theorems/lemmas, checking
+     0 `ConstantInfo.axiomInfo` declarations, 0 unexpected transitive `SSCC.*` modules,
+     and confirming `SSCC.MixedCoverage` is absent when auditing `SSCC_PaperA.lean`);
+  3. Exact C12/C14 comment-stripped forbidden-token regex and UTF-8 no-BOM + LF hygiene;
+  4. Optionally writes machine-readable audit JSON when `--out` is given (or under
+     `artifact/results/` unless `--no-write` is passed).
 
 Uses Python 3.10+ standard library only.
 """
@@ -48,8 +51,71 @@ PRINT_AXIOMS_NONE_RE = re.compile(r"^'(.+)' does not depend on any axioms\s*$")
 
 
 def count_lines_exact(text: str) -> int:
-    """Match `artifact/verify_claims.py` exact line-counting convention."""
+    """Exact newline-based line count."""
     return text.count("\n") + (0 if text.endswith("\n") or not text else 1)
+
+
+def strip_lean_comments(text: str) -> str:
+    """Strip nested `/- ... -/` block comments and `-- ...` line comments while preserving
+    string literals and exact newline positions (matching `verify_claims.py` C12/C14)."""
+    out: List[str] = []
+    i = 0
+    n = len(text)
+    block_depth = 0
+    in_string = False
+
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+
+        if block_depth > 0:
+            if ch == "/" and nxt == "-":
+                block_depth += 1
+                out.append("  ")
+                i += 2
+            elif ch == "-" and nxt == "/":
+                block_depth -= 1
+                out.append("  ")
+                i += 2
+            elif ch == "\n":
+                out.append("\n")
+                i += 1
+            else:
+                out.append(" ")
+                i += 1
+            continue
+
+        if in_string:
+            if ch == "\\" and i + 1 < n:
+                out.append(ch)
+                out.append(nxt)
+                i += 2
+            elif ch == '"':
+                in_string = False
+                out.append(ch)
+                i += 1
+            else:
+                out.append(ch)
+                i += 1
+            continue
+
+        if ch == "/" and nxt == "-":
+            block_depth = 1
+            out.append("  ")
+            i += 2
+        elif ch == "-" and nxt == "-":
+            while i < n and text[i] != "\n":
+                out.append(" ")
+                i += 1
+        elif ch == '"':
+            in_string = True
+            out.append(ch)
+            i += 1
+        else:
+            out.append(ch)
+            i += 1
+
+    return "".join(out)
 
 
 def strip_lean_comments_and_strings(text: str) -> str:
@@ -264,27 +330,38 @@ def run_print_axioms_batch(
 def run_env_full_audit(
     sscc_root: pathlib.Path,
     modules: Sequence[str],
+    root_module: str = "SSCC_PaperA",
 ) -> Tuple[int, Dict[str, object], List[str]]:
-    """Inspect compiled `Lean.Environment` across every `SSCC.*` module using `Lean.collectAxioms`
-    on 100% of `thmInfo` constants (including `private` theorems/lemmas) and verifying zero
-    `axiomInfo` declarations inside `SSCC.*`."""
-    imports = "\n".join(f"import SSCC.{m}" for m in modules)
-    lean_code = f"""{imports}
+    """Inspect compiled `Lean.Environment` strictly across the imported `SSCC.<Mod>` modules
+    plus `root_module` using `Lean.collectAxioms` on 100% of `thmInfo` and `defnInfo` constants
+    (including `private` theorems/lemmas), verifying zero `axiomInfo` declarations, zero
+    unexpected transitive `SSCC.*` modules, and reporting whether `SSCC.MixedCoverage` appears
+    in `env.header.moduleNames`."""
+    expected_mods = [f"`SSCC.{m}" for m in modules] + [f"`{root_module}"]
+    expected_mods_lit = ", ".join(expected_mods)
+    lean_code = f"""import {root_module}
 import Lean
 
 open Lean in
 #eval show MetaM Unit from do
   let env ← getEnv
   let allowed : List Name := [`propext, `Classical.choice, `Quot.sound]
+  let expectedMods : List Name := [{expected_mods_lit}]
   let mut modCount : Nat := 0
   let mut thmCount : Nat := 0
   let mut defCount : Nat := 0
+  let mut auditedMods : List String := []
+  let mut unexpectedMods : List String := []
+  let mut mixedCoveragePresent : Bool := false
   let mut customAxioms : List String := []
   let mut badAxiomDecls : List String := []
   for i in [:env.header.moduleNames.size] do
     let mname := env.header.moduleNames[i]!
-    if mname.getRoot == `SSCC then
+    if mname == `SSCC.MixedCoverage then
+      mixedCoveragePresent := true
+    if expectedMods.contains mname then
       modCount := modCount + 1
+      auditedMods := auditedMods.concat s!"{{mname}}"
       let mdata := env.header.moduleData[i]!
       for c in mdata.constants do
         match c with
@@ -303,9 +380,17 @@ open Lean in
           if !bad.isEmpty then
             badAxiomDecls := badAxiomDecls.concat s!"{{info.name}}={{bad}}"
         | _ => pure ()
+    else if mname.getRoot == `SSCC || mname.getRoot == `{root_module} then
+      unexpectedMods := unexpectedMods.concat s!"{{mname}}"
   IO.println s!"ENV_AUDIT_MODS={{modCount}}"
   IO.println s!"ENV_AUDIT_THMS={{thmCount}}"
   IO.println s!"ENV_AUDIT_DEFS={{defCount}}"
+  IO.println s!"ENV_AUDIT_MIXED_COVERAGE_PRESENT={{mixedCoveragePresent}}"
+  IO.println s!"ENV_AUDIT_UNEXPECTED_MODS={{unexpectedMods.length}}"
+  for m in auditedMods do
+    IO.println s!"ENV_AUDITED_MOD: {{m}}"
+  for u in unexpectedMods do
+    IO.println s!"ENV_UNEXPECTED_MOD: {{u}}"
   IO.println s!"ENV_AUDIT_CUSTOM_AXIOMS={{customAxioms.length}}"
   for a in customAxioms do
     IO.println s!"ENV_CUSTOM_AXIOM: {{a}}"
@@ -324,7 +409,11 @@ open Lean in
     stderr = proc.stderr.decode("utf-8", errors="replace")
 
     info: Dict[str, object] = {
+        "root_module": root_module,
         "modules_in_env": 0,
+        "audited_modules": [],
+        "unexpected_sscc_modules": [],
+        "mixed_coverage_present": False,
         "thm_constants_checked": 0,
         "def_constants_checked": 0,
         "custom_axioms_declared": 0,
@@ -344,6 +433,14 @@ open Lean in
             info["thm_constants_checked"] = int(s.split("=", 1)[1])
         elif s.startswith("ENV_AUDIT_DEFS="):
             info["def_constants_checked"] = int(s.split("=", 1)[1])
+        elif s.startswith("ENV_AUDIT_MIXED_COVERAGE_PRESENT="):
+            info["mixed_coverage_present"] = s.split("=", 1)[1].strip().lower() == "true"
+        elif s.startswith("ENV_AUDIT_UNEXPECTED_MODS="):
+            pass
+        elif s.startswith("ENV_AUDITED_MOD: "):
+            info["audited_modules"].append(s[len("ENV_AUDITED_MOD: "):])
+        elif s.startswith("ENV_UNEXPECTED_MOD: "):
+            info["unexpected_sscc_modules"].append(s[len("ENV_UNEXPECTED_MOD: "):])
         elif s.startswith("ENV_AUDIT_CUSTOM_AXIOMS="):
             info["custom_axioms_declared"] = int(s.split("=", 1)[1])
         elif s.startswith("ENV_AUDIT_BAD_DECLS="):
@@ -403,6 +500,10 @@ end SSCC
     assert m_primed and m_primed.group(1) == "SSCC.CoreIR.renameVal_symm_cancel'"
     m_primed_none = PRINT_AXIOMS_NONE_RE.match("'SSCC.foo'' does not depend on any axioms")
     assert m_primed_none and m_primed_none.group(1) == "SSCC.foo'"
+    comment_sample = "/-- Thread-local Axiom A1 gate; /- nested sorry admit -/ -/\n-- unsafe partial\ndef ok : Nat := 1\n"
+    assert FORBIDDEN_TOKEN_RE.findall(strip_lean_comments(comment_sample)) == []
+    code_sample = "axiom badAx : False\ndef badFn : Nat := sorry\n"
+    assert sorted(set(FORBIDDEN_TOKEN_RE.findall(strip_lean_comments(code_sample)))) == ["axiom", "sorry"]
     print(f"SELF_TEST_OK (pub={pub_names}, priv={priv_names})")
     return 0
 
@@ -411,11 +512,19 @@ def audit_sscc(
     sscc_root: pathlib.Path,
     out_path: Optional[pathlib.Path],
     run_env: bool = True,
+    root_file: str = "SSCC_PaperA.lean",
 ) -> Tuple[int, Dict[str, object]]:
     repo_root = sscc_root.parent.parent
-    root_lean = sscc_root / "SSCC.lean"
+    rf_path = pathlib.Path(root_file)
+    root_lean = rf_path if rf_path.is_absolute() else (sscc_root / rf_path)
     if not root_lean.is_file():
         raise FileNotFoundError(f"Missing {root_lean}")
+    root_name = root_lean.name
+    root_module = root_lean.stem
+    try:
+        root_rel_path = root_lean.relative_to(repo_root).as_posix()
+    except ValueError:
+        root_rel_path = root_lean.as_posix()
 
     toolchain_file = sscc_root / "lean-toolchain"
     lean_toolchain = (
@@ -429,7 +538,7 @@ def audit_sscc(
     root_cr = b"\r" in root_raw
     root_text = root_raw.decode("utf-8")
     root_loc = count_lines_exact(root_text)
-    root_forbidden = sorted(set(FORBIDDEN_TOKEN_RE.findall(root_text)))
+    root_forbidden = sorted(set(FORBIDDEN_TOKEN_RE.findall(strip_lean_comments(root_text))))
     modules = list(dict.fromkeys(IMPORT_MOD_RE.findall(root_text)))
     if not modules:
         raise RuntimeError(f"No `import SSCC.<Mod>` found in {root_lean}")
@@ -442,9 +551,9 @@ def audit_sscc(
     forbidden_issues: List[str] = []
 
     if root_bom or root_cr:
-        encoding_issues.append("SSCC.lean")
+        encoding_issues.append(root_name)
     if root_forbidden:
-        forbidden_issues.append(f"SSCC.lean: {root_forbidden}")
+        forbidden_issues.append(f"{root_name}: {root_forbidden}")
 
     for mod in modules:
         mp = sscc_root / "SSCC" / f"{mod}.lean"
@@ -456,7 +565,7 @@ def audit_sscc(
         text = raw.decode("utf-8")
         loc = count_lines_exact(text)
         total_loc += loc
-        forbid_hits = sorted(set(FORBIDDEN_TOKEN_RE.findall(text)))
+        forbid_hits = sorted(set(FORBIDDEN_TOKEN_RE.findall(strip_lean_comments(text))))
 
         if has_bom or has_cr:
             encoding_issues.append(f"SSCC/{mod}.lean")
@@ -522,10 +631,17 @@ def audit_sscc(
         mrep["print_axioms_verified"] = verified_cnt
         mrep["all_axioms_used"] = used_set
 
+    mixed_coverage_forbidden = (root_name == "SSCC_PaperA.lean") or ("MixedCoverage" not in modules)
+
     rc_env = 0
     env_info: Dict[str, object] = {
         "enabled": run_env,
+        "root_module": root_module,
         "modules_in_env": 0,
+        "audited_modules": [],
+        "unexpected_sscc_modules": [],
+        "mixed_coverage_forbidden": mixed_coverage_forbidden,
+        "mixed_coverage_present": False,
         "thm_constants_checked": 0,
         "def_constants_checked": 0,
         "custom_axioms_declared": 0,
@@ -535,8 +651,14 @@ def audit_sscc(
     }
     diag_env: List[str] = []
     if run_env:
-        rc_env, env_res, diag_env = run_env_full_audit(sscc_root, modules)
+        rc_env, env_res, diag_env = run_env_full_audit(sscc_root, modules, root_module=root_module)
         env_info.update(env_res)
+
+    mixed_coverage_violation = (
+        (root_name == "SSCC_PaperA.lean" and "MixedCoverage" in modules)
+        or (run_env and mixed_coverage_forbidden and bool(env_info["mixed_coverage_present"]))
+    )
+    unexpected_sscc_modules: List[str] = list(env_info["unexpected_sscc_modules"])
 
     all_diags = diag_print + diag_env
     passed = (
@@ -548,9 +670,11 @@ def audit_sscc(
         and len(disallowed_map) == 0
         and len(encoding_issues) == 0
         and len(forbidden_issues) == 0
+        and not mixed_coverage_violation
+        and len(unexpected_sscc_modules) == 0
         and int(env_info["custom_axioms_declared"]) == 0
         and int(env_info["bad_axiom_decls"]) == 0
-        and (not run_env or int(env_info["modules_in_env"]) >= len(modules))
+        and (not run_env or int(env_info["modules_in_env"]) == len(modules) + 1)
     )
 
     report: Dict[str, object] = {
@@ -560,7 +684,8 @@ def audit_sscc(
         "allowed_axioms": sorted(ALLOWED_AXIOMS),
         "status": "PASS" if passed else "FAIL",
         "root_file": {
-            "path": "formal/sscc/SSCC.lean",
+            "path": root_rel_path,
+            "module": root_module,
             "loc": root_loc,
             "utf8_no_bom": not root_bom,
             "lf_only": not root_cr,
@@ -577,10 +702,13 @@ def audit_sscc(
             "print_axioms_checked": len(axioms_map),
             "print_axioms_missing": len(missing_names),
             "print_axioms_disallowed": len(disallowed_map),
+            "env_modules_checked": int(env_info["modules_in_env"]),
             "env_thm_constants_checked": int(env_info["thm_constants_checked"]),
             "env_def_constants_checked": int(env_info["def_constants_checked"]),
             "env_custom_axioms_declared": int(env_info["custom_axioms_declared"]),
             "env_disallowed_axioms": int(env_info["bad_axiom_decls"]),
+            "env_mixed_coverage_present": bool(env_info["mixed_coverage_present"]),
+            "env_unexpected_sscc_modules": len(unexpected_sscc_modules),
             "forbidden_token_hits": len(forbidden_issues),
             "encoding_issues": len(encoding_issues),
             "lean_warnings_or_errors": len(all_diags),
@@ -599,6 +727,8 @@ def audit_sscc(
             "duplicate_public_names": dup_pub,
             "missing_print_axioms": missing_names[:25],
             "disallowed_print_axioms": disallowed_map,
+            "mixed_coverage_violation": mixed_coverage_violation,
+            "unexpected_sscc_modules": unexpected_sscc_modules,
             "encoding_issues": encoding_issues,
             "forbidden_token_issues": forbidden_issues,
             "lean_diagnostics": all_diags[:25],
@@ -618,9 +748,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         description="Full Lean 4 axiom, theorem-count, and C12/C14 hygiene verifier for SSCC."
     )
     default_sscc = pathlib.Path(__file__).resolve().parent
-    default_out = default_sscc.parent.parent / "artifact" / "results" / "lean_axioms_audit_latest.json"
     parser.add_argument("--sscc-root", type=pathlib.Path, default=default_sscc)
-    parser.add_argument("--out", type=pathlib.Path, default=default_out)
+    parser.add_argument(
+        "--root-file",
+        type=str,
+        default="SSCC_PaperA.lean",
+        help="Root Lean file under --sscc-root to audit (default: SSCC_PaperA.lean; use SSCC.lean for full repo).",
+    )
+    parser.add_argument(
+        "--out",
+        type=pathlib.Path,
+        default=None,
+        help="Output JSON path (defaults to lean_axioms_audit_paper_a_latest.json for SSCC_PaperA.lean or lean_axioms_audit_latest.json for SSCC.lean).",
+    )
     parser.add_argument("--no-write", action="store_true", help="Do not write JSON output file.")
     parser.add_argument(
         "--no-env-audit",
@@ -633,16 +773,35 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.self_test:
         return run_self_test()
 
-    out_path = None if args.no_write else args.out
-    rc, report = audit_sscc(args.sscc_root.resolve(), out_path, run_env=not args.no_env_audit)
+    if args.no_write:
+        out_path = None
+    elif args.out is not None:
+        out_path = args.out
+    else:
+        root_name = pathlib.Path(args.root_file).name
+        if root_name == "SSCC_PaperA.lean":
+            out_name = "lean_axioms_audit_paper_a_latest.json"
+        elif root_name == "SSCC.lean":
+            out_name = "lean_axioms_audit_latest.json"
+        else:
+            out_name = f"lean_axioms_audit_{pathlib.Path(root_name).stem.lower()}_latest.json"
+        out_path = default_sscc.parent.parent / "artifact" / "results" / out_name
+
+    rc, report = audit_sscc(
+        args.sscc_root.resolve(),
+        out_path,
+        run_env=not args.no_env_audit,
+        root_file=args.root_file,
+    )
     t = report["totals"]
     print(
-        f"LEAN_AXIOMS_AUDIT={report['status']} "
+        f"LEAN_AXIOMS_AUDIT={report['status']} root={pathlib.Path(args.root_file).name} "
         f"modules={t['modules']} files={t['files_checked']} loc={t['total_loc']} "
         f"theorems={t['total_theorems_lemmas']} (public={t['public_theorems_lemmas']}, "
         f"private={t['private_theorems_lemmas']}) "
         f"print_axioms={t['print_axioms_checked']}/{t['public_theorems_lemmas']} "
-        f"env_thms={t['env_thm_constants_checked']} env_defs={t['env_def_constants_checked']} "
+        f"env_mods={t['env_modules_checked']} env_thms={t['env_thm_constants_checked']} "
+        f"env_defs={t['env_def_constants_checked']} mixed_in_env={t['env_mixed_coverage_present']} "
         f"custom_axioms={t['env_custom_axioms_declared']} disallowed={t['print_axioms_disallowed']}/{t['env_disallowed_axioms']} "
         f"c12_hits={t['forbidden_token_hits']} enc_issues={t['encoding_issues']} diag={t['lean_warnings_or_errors']}"
     )

@@ -11,4 +11,5 @@ import SSCC.CoreIR
 import SSCC.VerifierSoundness
 import SSCC.ObsEquiv
 import SSCC.CoreIRTests
+import SSCC.ProductionReplay
 import SSCC.MixedCoverage

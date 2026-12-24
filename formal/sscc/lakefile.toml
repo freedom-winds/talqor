@@ -1,6 +1,9 @@
 name = "sscc"
 version = "0.1.0"
-defaultTargets = ["SSCC"]
+defaultTargets = ["SSCC_PaperA"]
+
+[[lean_lib]]
+name = "SSCC_PaperA"
 
 [[lean_lib]]
 name = "SSCC"

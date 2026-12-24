@@ -13,6 +13,7 @@ use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub use mir::low::low_prepare::SsccElisionMode;
+pub use mir::lean_export::{export_production_coreir_lean, export_production_coreir_lean_for_function};
 pub use mir::opt::{
     FunctionStats, MirDumpConfig, MirStatsMode, ModuleDiagnostics, OptLevel, OptimizationReport,
     OptimizeOptions, PassReport,
