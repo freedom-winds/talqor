@@ -5102,21 +5102,45 @@ theorem ExecReachObsIso.returned_null_iff {TG : TypeGraph} {ρ : ObjRenaming}
   | some v =>
     cases v <;> simp [CoreVal.rename]
 
+/-- Pointer return values correspond bijectively via `ρ.fwd` (`some (.ptr o)` ↔ `some (.ptr (ρ.fwd o))`)! -/
+theorem ExecReachObsIso.returned_ptr_iff {TG : TypeGraph} {ρ : ObjRenaming}
+    {st₁ st₂ : ExecState} (h : ExecReachObsIso TG ρ st₁ st₂) (o : ObjId) :
+    st₁.returned = some (.ptr o) ↔ st₂.returned = some (.ptr (ρ.fwd o)) := by
+  rw [← h.returned_iso]
+  cases st₁.returned with
+  | none => simp
+  | some v =>
+    cases v with
+    | null | scalar _ | weak _ => simp [CoreVal.rename]
+    | ptr x =>
+      simp only [Option.map_some, CoreVal.rename, Option.some.injEq, CoreVal.ptr.injEq]
+      exact ⟨fun hxo => congrArg ρ.fwd (hxo.symm) |>.symm, fun hfx => (ρ.fwd_injective hfx.symm).symm⟩
+
 /-- Frame fresh-ID upper-bound invariant (`liveIds`, register pointers, and `extRoots` `< nextObj`). -/
 def ExecObjBounded (st : ExecState) : Prop :=
   (∀ o ∈ st.heap.liveIds, o < st.nextObj) ∧
   (∀ r o, st.regs r = some (.ptr o) → o < st.nextObj) ∧
   (∀ o, st.extRoots o > 0 → o < st.nextObj)
 
-/-- Renaming-aware observational soundness for `CallOracle`:
-    a callee respects `ReachObsIso` modulo an extending fresh-object bijection `ρ'` agreeing with
-    `ρ` on all pre-existing IDs (`< nO₁`) — forbidding BOTH `inWitness`/witness-set inspection
-    AND raw numerical `ObjId` address inspection! -/
+/-- Renaming-aware observational soundness for `CallOracle` (Phase Fix-4A):
+    parameterized by caller-observable ID set `obs : ObjId → Prop` (instantiated in `Call` steps
+    to caller register pointers, external roots, and pre-call reachable heap objects). Under entry
+    fresh-ID upper bounds (`liveIds < nO`, `extRoots < nO`, and `∀ o, obs o → o < nO₁ ∧ ρ.fwd o < nO₂`
+    — automatically discharged from `ExecObjBounded` + `ExecReachObsIso` with zero extra global
+    invariants), a callee respects `ReachObsIso` modulo an extending fresh-object bijection `ρ'`
+    agreeing with `ρ` on `obs` (`∀ o, obs o → ρ'.fwd o = ρ.fwd o`) while preserving monotonic
+    fresh upper bounds — forbidding BOTH `inWitness`/witness-set inspection AND raw numerical
+    `ObjId` address inspection without freezing unobservable dead historical IDs! -/
 structure CallOracleIsoSound (TG : TypeGraph) (oracle : CallOracle) : Prop where
   obs_iso_reach :
     ∀ fid args₁ abi retTy σ₁ σ₂ extR₁ extR₂ wT₁ wT₂ nO₁ nO₂ nW₁ nW₂
-      σ₁' rv₁ wT₁' nO₁' nW₁' (ρ : ObjRenaming),
+      σ₁' rv₁ wT₁' nO₁' nW₁' (ρ : ObjRenaming) (obs : ObjId → Prop),
       WF TG σ₁ → WF TG σ₂ →
+      (∀ o ∈ σ₁.liveIds, o < nO₁) →
+      (∀ o ∈ σ₂.liveIds, o < nO₂) →
+      (∀ o, extR₁ o > 0 → o < nO₁) →
+      (∀ o, extR₂ o > 0 → o < nO₂) →
+      (∀ o, obs o → o < nO₁ ∧ ρ.fwd o < nO₂) →
       ReachObsIso TG ρ σ₁ σ₂ →
       (∀ o, extR₁ o = extR₂ (ρ.fwd o)) →
       (∀ arg ∈ args₁, ∀ o, arg = .ptr o → SafeState.Reach_heap TG σ₁ o) →
@@ -5126,7 +5150,10 @@ structure CallOracleIsoSound (TG : TypeGraph) (oracle : CallOracle) : Prop where
           (σ₂, extR₂, wT₂, nO₂, nW₂) (σ₂', rv₁.rename ρ', wT₂', nO₂', nW₂') ∧
         ReachObsIso TG ρ' σ₁' σ₂' ∧
         (∀ o, extR₁ o = extR₂ (ρ'.fwd o)) ∧
-        (∀ o, o < nO₁ → ρ'.fwd o = ρ.fwd o)
+        (∀ o, obs o → ρ'.fwd o = ρ.fwd o) ∧
+        nO₁ ≤ nO₁' ∧ nO₂ ≤ nO₂' ∧
+        (∀ o ∈ σ₁'.liveIds, o < nO₁') ∧
+        (∀ o ∈ σ₂'.liveIds, o < nO₂')
 
 theorem theorem_2B_async_gc_iso_stutter_left {TG : TypeGraph} {oracle : CallOracle} {fn : CoreFunction}
     {ρ : ObjRenaming} {st₁ st₁' st₂ : ExecState} (hwf₁ : WF TG st₁.heap)
@@ -5422,12 +5449,21 @@ theorem theorem_2B_strong_iso_step {TG : TypeGraph} {oracle : CallOracle} {fn : 
       returned_iso := heq.returned_iso, heap_reach_iso := heq.heap_reach_iso }
   | call hret hblk hinst hop hargsLen hargsEval hargsReach hcall =>
     rename_i _ inst fid args abi argVals heap₁' rv₁ wT₁' nO₁' nW₁'
-    obtain ⟨heap₂', wT₂', nO₂', nW₂', ρ', hcall2, hheq', hext', hfix⟩ :=
+    let obs : ObjId → Prop := fun o =>
+      (∃ r, st₁.regs r = some (.ptr o)) ∨ st₁.extRoots o > 0 ∨ SafeState.Reach_heap TG st₁.heap o
+    have hobs : ∀ o, obs o → o < st₁.nextObj ∧ ρ.fwd o < st₂.nextObj := by
+      intro o ho
+      rcases ho with ⟨r, hr⟩ | hext | hreach
+      · exact ⟨hb₁.2.1 r o hr, hb₂.2.1 r (ρ.fwd o) (by rw [← heq.regs_iso r, hr]; rfl)⟩
+      · exact ⟨hb₁.2.2 o hext, hb₂.2.2 (ρ.fwd o) (heq.extRoots_iso o ▸ hext)⟩
+      · exact ⟨hb₁.1 o hreach.1, hb₂.1 (ρ.fwd o) ((heq.heap_reach_iso.reach_iso o).mp hreach).1⟩
+    obtain ⟨heap₂', wT₂', nO₂', nW₂', ρ', hcall2, hheq', hext', hfix, _, _, _, _⟩ :=
       horacle.obs_iso_reach fid argVals abi inst.dstTy
         st₁.heap st₂.heap st₁.extRoots st₂.extRoots st₁.weakTys st₂.weakTys
         st₁.nextObj st₂.nextObj st₁.nextWeak st₂.nextWeak
-        heap₁' rv₁ wT₁' nO₁' nW₁' ρ
-        hwf₁ hwf₂ heq.heap_reach_iso heq.extRoots_iso hargsReach hcall
+        heap₁' rv₁ wT₁' nO₁' nW₁' ρ obs
+        hwf₁ hwf₂ hb₁.1 hb₂.1 hb₁.2.2 hb₂.2.2 hobs
+        heq.heap_reach_iso heq.extRoots_iso hargsReach hcall
     have hargsEval2 : ∀ i, i < args.length →
         args[i]?.bind (evalOperand st₂.regs) = (argVals.map (CoreVal.rename ρ))[i]? := by
       intro i hi
@@ -5444,7 +5480,7 @@ theorem theorem_2B_strong_iso_step {TG : TypeGraph} {oracle : CallOracle} {fn : 
       | some v =>
         cases v with
         | null | scalar _ | weak _ => rfl
-        | ptr x => simp [CoreVal.rename, hfix x (hb₁.2.1 r x hrv)]
+        | ptr x => simp [CoreVal.rename, hfix x (Or.inl ⟨r, hrv⟩)]
     refine ⟨_, ρ', CoreStep.call (hret_none hret) (heq.blk_eq ▸ hblk) (heq.idx_eq ▸ hinst)
       hop (by simp [hargsLen]) hargsEval2 hcall2, ?_⟩
     exact {
@@ -6318,7 +6354,7 @@ theorem theorem_gc_no_finalizer_resurrection_vs_weak_upgrade_resurrection :
 
 end WeakSelfLoopSeparationSection
 
-/-! ## 9. Explicit `allocCtr = 0 vs 1` Divergence Regression Counterexample (Theorem 2A) -/
+/-! ## 9. Stage A1.2 — Explicit `allocCtr = 0 vs 1` Divergence Regression Counterexample (Theorem 2A) -/
 
 section AllocCtrDivergenceRegressionSection
 
@@ -6807,7 +6843,7 @@ theorem theorem_2A_allocCtr_divergence_regression :
 
 end AllocCtrDivergenceRegressionSection
 
-/-! ## 10. Two-Object Synchronized `MinorGC` Weak-Upgrade Regression & Automatic-Threshold Padding Variant -/
+/-! ## 10. Stage Fix-1A (P0·01) — Two-Object Synchronized `MinorGC` Weak-Upgrade Regression & Automatic-Threshold Padding Variant -/
 
 section TwoObjSyncMinorWeakRegressionSection
 
@@ -7014,7 +7050,7 @@ private theorem obs_collectRound_eval_pos_no_ext {TG : TypeGraph} (U : SurvivorO
         exact hcong S_old3 S_old3' Gamma Gamma' dS3 dS3' dG dG' hS3_eq hG_eq
       exact Prod.ext hstate_eq (Prod.ext hcard_eq rfl)
 
-/-! ### 10.3 Two-Object Synchronized `MinorGC` Weak-Upgrade Core-IR Regression -/
+/-! ### 10.3 Two-Object Synchronized `MinorGC` Weak-Upgrade Core-IR Regression (Audit p. 4) -/
 
 /-- **Two-Object Synchronized `MinorGC` Weak-Upgrade Core-IR Function (`twoObjWeakMinorFn`)**:
     ```
@@ -7615,7 +7651,7 @@ private theorem twoObjHeap8_wf_and_minorGC :
     rfl
   exact ⟨hwf8_chk, hwf8_frc, hmin_chk, hmin_frc⟩
 
-/-- **Theorem — Two-Object Synchronized `MinorGC` Weak-Upgrade Regression**:
+/-- **Stage Fix-1A (P0·01) Theorem — Two-Object Synchronized `MinorGC` Weak-Upgrade Regression (Audit p. 4)**:
     For `twoObjWeakMinorFn` (accepted by `checkFunction twoSlotTG twoSlotFS = true` with a single
     valid checked `FreshDisjoint` barrier elision on ① `a.f = b`), running **Base SSCC**
     (`baseSurvivorOp twoSlotTG`) under `elideMode = true` (checked) vs. `elideMode = false` (forced)
@@ -7974,7 +8010,7 @@ theorem theorem_2A_twoObj_sync_minorGC_weak_divergence (oracle : CallOracle) :
     (fun h => by have := h.returned_eq; cases this),
     (fun ρ h => by have := (h.returned_null_iff).mp rfl; cases this)⟩
 
-/-! ### 10.4 Automatic-Threshold Padding Variant (`N - 1` Unelided Stores After Step ③) -/
+/-! ### 10.4 Automatic-Threshold Padding Variant (Audit p. 4: `N - 1` Unelided Stores After Step ③) -/
 
 private theorem twoSlotTG_mayCycle1 : twoSlotTG.MayCycle 1 = true := by decide
 
@@ -8358,7 +8394,7 @@ private theorem padBarrierStores_spec :
     `ssccMinorThreshold L := max 4096 (L / 2)`. -/
 def ssccMinorThreshold (L : Nat) : Nat := max 4096 (L / 2)
 
-/-- **Theorem — Automatic-Threshold Padding Variant (General `N ≥ 1`)**:
+/-- **Stage Fix-1A (P0·01) Theorem — Automatic-Threshold Padding Variant (Audit p. 4, General `N ≥ 1`)**:
     Pre-allocates `a = 0`, `b = 1`, rooted target `t = 2`, and `N - 1` distinct rooted padding
     objects `p_0 = 3, ..., p_{N-2} = N + 1` (total live `L = N + 2`), then executes:
     - ① `a.f = b` (elided vs. barrier), `b.f = a` (barrier on both);
@@ -9387,7 +9423,7 @@ theorem theorem_2A_twoObj_auto_minor_padding_4096 (U : SurvivorOperator twoSlotT
   · simp [hL_c, hthr]
   · simp [hL_f, hthr]
 
-/-! ### 10.5 `allSurvivorOp` (`U_all`) & Tightness Regression Theorems -/
+/-! ### 10.5 `allSurvivorOp` (`U_all`) & Tightness Regression Theorems (Phase Fix-2A P0·01) -/
 
 /-- All-survivor witness operator `U_all`: retains every vertex in the rescued black set `D`.
     Admissible (`SurvivorOperator`) because removing all of `D` from `G_heap[D]` leaves an
@@ -9561,7 +9597,7 @@ private theorem twoObjHeap3_allSurvivorOp_majorGC :
       ite_false, hr4_frc, ite_true]
   exact ⟨hmaj_chk, hmaj_frc⟩
 
-/-- **Tightness Regression — Synchronized `MinorGC` under `allSurvivorOp` at First `MajorGC`**:
+/-- **Phase Fix-2A (P0·01) Tightness Regression — Synchronized `MinorGC` under `allSurvivorOp` at First `MajorGC`**:
     Replaces `baseSurvivorOp` by the equally admissible `allSurvivorOp` (`U_all`, returning all of `D`)
     at Step ② (the first synchronized `MajorGC` while `a = 0` and `b = 1` are rooted).
     Then BOTH `elideMode = true` (checked) and `elideMode = false` (forced) retain `sOld = [1, 0]`
@@ -9837,7 +9873,7 @@ theorem theorem_2A_twoObj_sync_minorGC_allSurvivorOp_both_true (oracle : CallOra
     rfl, rfl, by decide, by decide, by decide, by decide, by decide, by decide,
     rfl, rfl, rfl, rfl, rfl⟩
 
-/-- **Tightness Regression — Automatic-Threshold Padding under `allSurvivorOp` at First `MajorGC` (General `N ≥ 1`)**:
+/-- **Phase Fix-2A (P0·01) Tightness Regression — Automatic-Threshold Padding under `allSurvivorOp` at First `MajorGC` (General `N ≥ 1`)**:
     On the EXACT same `N + 2`-object setup (`a = 0`, `b = 1`, rooted target `t = 2`, and `N - 1` distinct
     rooted padding receivers `pad_0 = 3 .. pad_{N-2} = N + 1`; after Step ③: `roots 0 = 0`, `roots 1 = 0`,
     and `roots o = 1` for `2 ≤ o < N + 2`), replacing `baseSurvivorOp` by `allSurvivorOp` at Step ②
@@ -10682,7 +10718,7 @@ theorem theorem_2A_twoObj_auto_minor_padding_4096_allSurvivorOp_both_true (U : S
   · simp [hL_c, hthr]
   · simp [hL_f, hthr]
 
-/-! ### 10.6 Pointwise Schedule Divergence vs. Varied-Schedule Observation-Set Equality -/
+/-! ### 10.6 Pointwise Schedule Divergence vs. Varied-Schedule Observation-Set Equality (Phase Fix-2A P0·01) -/
 
 /-- Set of observable return values reachable from initial state `st0` over ALL legal `CoreTrace`
     executions (quantifying over arbitrary safe-point `MinorGC`/`MajorGC` schedules and arbitrary
@@ -11078,7 +11114,7 @@ private theorem twoObjTraceInv_trace {oracle : CallOracle} {em : Bool} {tr : Lis
     intro s hs; simp at hs; subst hs
     exact twoObjTraceInv_step hinv_st hstep
 
-/-- **Separation Theorem — Fixed-Schedule Divergence vs. Varied-Schedule Observation-Set Equality**:
+/-- **Phase Fix-2A (P0·01) Separation Theorem — Fixed-Schedule Divergence vs. Varied-Schedule Observation-Set Equality**:
     On `twoObjWeakMinorFn` starting from `twoObjInitExec`:
     1. BOTH `elideMode = true` (checked) and `elideMode = false` (forced) can legally return `.null`
        (e.g., running `MajorGC` after dropping roots `a, b` and before `weak_upgrade`) AND can legally
@@ -11287,7 +11323,7 @@ theorem theorem_2A_twoObjWeakMinorFn_varied_schedule_obs_set_eq (oracle : CallOr
 
 end TwoObjSyncMinorWeakRegressionSection
 
-/-! ## 11. WF-Independent Source-Level Weak-Reference Reachability Observation Specification `O_spec^src(P)` -/
+/-! ## 11. Phase Fix-2A (P0·01) — WF-Independent Source-Level Weak-Reference Reachability Observation Specification `O_spec^src(P)` -/
 
 section SourceWeakSpecSection
 
@@ -13052,7 +13088,7 @@ theorem source_weak_upgrade_both_outcomes_realizable {TG : TypeGraph} {σ : Safe
 
 end SourceWeakSpecSection
 
-/-! ## 12. Schedule-Bound Bidirectional Strong-Fragment Async GC Bisimulation,
+/-! ## 12. Phase Fix-3A (P0·01) — Schedule-Bound Bidirectional Strong-Fragment Async GC Bisimulation,
          Zero-`hwf_step2` Checked Top-Level Wrapper, and Non-Empty Program Instantiation -/
 
 section Fix3AScheduleBidirectionalSection
@@ -13144,6 +13180,19 @@ theorem ExecReachObsIsoFn.returned_null_iff {TG : TypeGraph} {fn : CoreFunction}
   cases st₁.returned with
   | none => simp
   | some v => cases v <;> simp [CoreVal.rename]
+
+theorem ExecReachObsIsoFn.returned_ptr_iff {TG : TypeGraph} {fn : CoreFunction}
+    {ρ : ObjRenaming} {st₁ st₂ : ExecState} (h : ExecReachObsIsoFn TG fn ρ st₁ st₂) (o : ObjId) :
+    st₁.returned = some (.ptr o) ↔ st₂.returned = some (.ptr (ρ.fwd o)) := by
+  rw [← h.returned_iso]
+  cases st₁.returned with
+  | none => simp
+  | some v =>
+    cases v with
+    | null | scalar _ | weak _ => simp [CoreVal.rename]
+    | ptr x =>
+      simp only [Option.map_some, CoreVal.rename, Option.some.injEq, CoreVal.ptr.injEq]
+      exact ⟨fun hxo => congrArg ρ.fwd (hxo.symm) |>.symm, fun hfx => (ρ.fwd_injective hfx.symm).symm⟩
 
 /-- Function-scoped fresh-ID upper-bound invariant matching `FrameInv` directly:
     all live heap IDs, in-scope register pointers (`r < fn.numRegs`), and external roots are `< nextObj`. -/
@@ -13609,12 +13658,21 @@ theorem theorem_2B_strong_iso_step_bi {TG : TypeGraph} {oracle : CallOracle}
       returned_iso := heq.returned_iso, heap_reach_iso := heq.heap_reach_iso }
   | call hret hblk hinst hop hargsLen hargsEval hargsReach hcall =>
     rename_i _ inst fid args abi argVals heap₁' rv₁ wT₁' nO₁' nW₁'
-    obtain ⟨heap₂', wT₂', nO₂', nW₂', ρ', hcall2, hheq', hext', hfix⟩ :=
+    let obs : ObjId → Prop := fun o =>
+      (∃ r, st₁.regs r = some (.ptr o)) ∨ st₁.extRoots o > 0 ∨ SafeState.Reach_heap TG st₁.heap o
+    have hobs : ∀ o, obs o → o < st₁.nextObj ∧ ρ.fwd o < st₂.nextObj := by
+      intro o ho
+      rcases ho with ⟨r, hr⟩ | hext | hreach
+      · exact ⟨hb₁.2.1 r o hr, hb₂.2.1 r (ρ.fwd o) (by rw [← heq.regs_iso r, hr]; rfl)⟩
+      · exact ⟨hb₁.2.2 o hext, hb₂.2.2 (ρ.fwd o) (heq.extRoots_iso o ▸ hext)⟩
+      · exact ⟨hb₁.1 o hreach.1, hb₂.1 (ρ.fwd o) ((heq.heap_reach_iso.reach_iso o).mp hreach).1⟩
+    obtain ⟨heap₂', wT₂', nO₂', nW₂', ρ', hcall2, hheq', hext', hfix, _, _, _, _⟩ :=
       horacle.obs_iso_reach fid argVals abi inst.dstTy
         st₁.heap st₂.heap st₁.extRoots st₂.extRoots st₁.weakTys st₂.weakTys
         st₁.nextObj st₂.nextObj st₁.nextWeak st₂.nextWeak
-        heap₁' rv₁ wT₁' nO₁' nW₁' ρ
-        hwf₁ hwf₂ heq.heap_reach_iso heq.extRoots_iso hargsReach hcall
+        heap₁' rv₁ wT₁' nO₁' nW₁' ρ obs
+        hwf₁ hwf₂ hb₁.1 hb₂.1 hb₁.2.2 hb₂.2.2 hobs
+        heq.heap_reach_iso heq.extRoots_iso hargsReach hcall
     have hargsEval2 : ∀ i, i < args.length →
         args[i]?.bind (evalOperand st₂.regs) = (argVals.map (CoreVal.rename ρ))[i]? := by
       intro i hi
@@ -13640,7 +13698,7 @@ theorem theorem_2B_strong_iso_step_bi {TG : TypeGraph} {oracle : CallOracle}
       | some v =>
         cases v with
         | null | scalar _ | weak _ => rfl
-        | ptr x => simp [CoreVal.rename, hfix x (hb₁.2.1 r x hrv)]
+        | ptr x => simp [CoreVal.rename, hfix x (Or.inl ⟨r, hrv⟩)]
     refine ⟨_, ρ', StrongSafeCoreStep.call (hret_none hret) (heq.blk_eq ▸ hblk)
       (heq.idx_eq ▸ hinst) hop (by simp [hargsLen]) hargsEval2 hargsReach2 hcall2, ?_⟩
     exact {
@@ -14030,12 +14088,21 @@ theorem theorem_2B_strong_iso_step_fn_bi {TG : TypeGraph} {FS : FieldSchema TG}
       returned_iso := heq.returned_iso, heap_reach_iso := heq.heap_reach_iso }
   | call hret hblk hinst hop hargsLen hargsEval hargsReach hcall =>
     rename_i _ inst fid args abi argVals heap₁' rv₁ wT₁' nO₁' nW₁'
-    obtain ⟨heap₂', wT₂', nO₂', nW₂', ρ', hcall2, hheq', hext', hfix⟩ :=
+    let obs : ObjId → Prop := fun o =>
+      (∃ r < fn.numRegs, st₁.regs r = some (.ptr o)) ∨ st₁.extRoots o > 0 ∨ SafeState.Reach_heap TG st₁.heap o
+    have hobs : ∀ o, obs o → o < st₁.nextObj ∧ ρ.fwd o < st₂.nextObj := by
+      intro o ho
+      rcases ho with ⟨r, hrlt, hr⟩ | hext | hreach
+      · exact ⟨hb₁.2.1 r hrlt o hr, hb₂.2.1 r hrlt (ρ.fwd o) (by rw [← heq.regs_iso r hrlt, hr]; rfl)⟩
+      · exact ⟨hb₁.2.2 o hext, hb₂.2.2 (ρ.fwd o) (heq.extRoots_iso o ▸ hext)⟩
+      · exact ⟨hb₁.1 o hreach.1, hb₂.1 (ρ.fwd o) ((heq.heap_reach_iso.reach_iso o).mp hreach).1⟩
+    obtain ⟨heap₂', wT₂', nO₂', nW₂', ρ', hcall2, hheq', hext', hfix, _, _, _, _⟩ :=
       horacle.obs_iso_reach fid argVals abi inst.dstTy
         st₁.heap st₂.heap st₁.extRoots st₂.extRoots st₁.weakTys st₂.weakTys
         st₁.nextObj st₂.nextObj st₁.nextWeak st₂.nextWeak
-        heap₁' rv₁ wT₁' nO₁' nW₁' ρ
-        hwf₁ hwf₂ heq.heap_reach_iso heq.extRoots_iso hargsReach hcall
+        heap₁' rv₁ wT₁' nO₁' nW₁' ρ obs
+        hwf₁ hwf₂ hb₁.1 hb₂.1 hb₁.2.2 hb₂.2.2 hobs
+        heq.heap_reach_iso heq.extRoots_iso hargsReach hcall
     have hargsEval2 : ∀ i, i < args.length →
         args[i]?.bind (evalOperand st₂.regs) = (argVals.map (CoreVal.rename ρ))[i]? := by
       intro i hi
@@ -14064,7 +14131,7 @@ theorem theorem_2B_strong_iso_step_fn_bi {TG : TypeGraph} {FS : FieldSchema TG}
       | some v =>
         cases v with
         | null | scalar _ | weak _ => rfl
-        | ptr x => simp [CoreVal.rename, hfix x (hb₁.2.1 r hr x hrv)]
+        | ptr x => simp [CoreVal.rename, hfix x (Or.inl ⟨r, hr, hrv⟩)]
     refine ⟨_, ρ', StrongSafeCoreStep.call (hret_none hret) (heq.blk_eq ▸ hblk)
       (heq.idx_eq ▸ hinst) hop (by simp [hargsLen]) hargsEval2 hargsReach2 hcall2, ?_⟩
     exact {
@@ -15225,7 +15292,7 @@ theorem theorem_2B_checked_strong_async_scalar_obs_eq
   exact ⟨hdir true false st₁₀ st₂₀ ρ₀ hinit₁ hinit₂ hinit_iso,
          hdir false true st₂₀ st₁₀ ρ₀.symm hinit₂ hinit₁ hinit_iso.symm⟩
 
-/-! ### 12.7 Concrete Non-Empty Strong-Fragment Program Instantiation -/
+/-! ### 12.7 Concrete Non-Empty Strong-Fragment Program Instantiation (P0·01(d)) -/
 
 /-- **Concrete Non-Empty Strong-Fragment Core-IR Function (`fix3aNonEmptyStrongFn`)**:
     Simultaneously executes `Alloc`, an elided `FieldStore` (`.elide` via `FreshDisjoint`),
@@ -15304,7 +15371,7 @@ theorem emptyCallOracle_extra : CallOracleExtra twoSlotTG twoSlotFS emptyCallOra
   weakCB_target_stable := fun _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h => False.elim h
 
 theorem emptyCallOracle_isoSound : CallOracleIsoSound twoSlotTG emptyCallOracle where
-  obs_iso_reach := fun _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h => False.elim h
+  obs_iso_reach := by intros; contradiction
 
 /-- Clean entry execution state for `fix3aNonEmptyStrongFn`. -/
 def fix3aInitExec : ExecState where
@@ -15502,7 +15569,7 @@ theorem fix3aNonEmptyStrongFn_concrete_trace_witness :
 
 end Fix3AScheduleBidirectionalSection
 
-/-! ## 13. Third Admissible Strategy `keepAIfDrainedOp` and
+/-! ## 13. Phase Fix-3A (P0·03(a)) — Third Admissible Strategy `keepAIfDrainedOp` and
          9-Pair `a ∈ S_old` Exact Membership Iff Characterization -/
 
 section Fix3AWeakNinePairsSection
@@ -15523,7 +15590,7 @@ private theorem isDFVS_congr {V E : Type _} [DecidableEq V] [DecidableEq E]
   rw [Subsingleton.elim dQ dP]
   exact h
 
-/-- Third admissible survivor strategy `keepAIfDrainedOp`:
+/-- Third admissible survivor strategy `keepAIfDrainedOp` (Audit p. 3):
     on the pure 2-object cycle `0 <-> 1`, retains `{0}` when `0 ∈ W₀` and `{1}` otherwise
     (never retaining both `{0, 1}`!); falls back to `baseSurvivorOp twoSlotTG` on all other graphs. -/
 noncomputable def keepAIfDrainedSelect (σ : SafeState)
@@ -16262,7 +16329,7 @@ private theorem twoObj_single_side_trace (oracle : CallOracle) (em : Bool)
 
 /-! ### 13.4 Headline Theorems: `keepAIfDrainedOp` Divergence & General/9-Pair `a ∈ S_old` Iff Characterization -/
 
-/-- **Theorem 1 — Third Admissible Strategy `keepAIfDrainedOp` Produces the Exact Same Divergence**:
+/-- **P0·03(a) Theorem 1 — Third Admissible Strategy `keepAIfDrainedOp` Produces the Exact Same Divergence**:
     Running `twoObjWeakMinorFn` with synchronized Round-1 `MajorGC` under `keepAIfDrainedOp`
     (which retains `{1}` on checked and `{0}` on forced — NEVER retaining `{0, 1}`!) and Round-2
     `MinorGC` under **ANY** admissible `U₂ : SurvivorOperator twoSlotTG` still produces `some .null`
@@ -16312,7 +16379,7 @@ theorem theorem_2A_twoObj_sync_minorGC_keepAIfDrainedOp_diverges (oracle : CallO
     hlen_c.trans hlen_f.symm, hlast_c, hlast_f, hMp_c, hMp_f, hsO_c, hnot0_c, hsO_f, hhas0_f,
     hret_c, by rw [hret_c]; rfl, hret_f, by rw [hret_f]; rfl, by rw [hret_c, hret_f]; decide⟩
 
-/-- **Theorem 2 — General Exact Iff Characterization Across ALL Admissible Round-1 & Round-2 Operators**:
+/-- **P0·03(a) Theorem 2 — General Exact Iff Characterization Across ALL Admissible Round-1 & Round-2 Operators**:
     On `twoObjWeakMinorFn`'s synchronized `MinorGC` trace, for ANY admissible Round-1 `MajorGC`
     operators `U₁_chk, U₁_frc` and ANY admissible Round-2 `MinorGC` operators `U₂_chk, U₂_frc`:
     the checked and forced weak-upgrade return outcomes differ **iff** the first `MajorGC` leaves
@@ -16364,7 +16431,7 @@ theorem theorem_2A_twoObj_sync_minorGC_divergence_iff (oracle : CallOracle)
   exact ⟨tr_c, tr_f, stM_c, stM_f, stF_c, stF_f, ht_c, ht_f, hhd_c, hhd_f,
     hlen_c.trans hlen_f.symm, hlast_c, hlast_f, hMp_c, hMp_f, hsO_c, hsO_f, hret_c', hret_f', hiff1, hiff2⟩
 
-/-- **Theorem 3 — Exhaustive 9-Pair Realization & `4` Diverge / `5` Agree Exact Census**:
+/-- **P0·03(a) Theorem 3 — Exhaustive 9-Pair Realization & `4` Diverge / `5` Agree Exact Census**:
     Accounts for ALL `3 × 3 = 9` combinations `(c_chk, c_frc) ∈ { [0], [1], [0, 1] }²`:
     1. Every pair `(c_chk, c_frc)` is realized by explicit admissible Round-1 operators
        `(c_chk.toOp, c_frc.toOp)` on `twoObjWeakMinorFn` for ALL admissible Round-2 `MinorGC`
@@ -16419,5 +16486,1379 @@ theorem theorem_2A_twoObj_nine_survivor_pairs_iff (oracle : CallOracle)
       hMp_c, hMp_f, hmem_c, hmem_f, hiff1⟩
 
 end Fix3AWeakNinePairsSection
+
+/-! ## 14. Phase Fix-4A (P0-1 & P0-2) — Shared Admissible Operator Family `sharedPairOp L R`
+         Realizing All `9/9` Old-Set Outcomes and Non-Trivial External Allocating Call
+         `allocCallOracle` / `allocCallStrongFn` -/
+
+section Fix4ASharedNinePairsAndAllocCallSection
+
+/-! ### 14.1 P0-1: Left/Right-Shared Admissible Operator `sharedPairOp L R` Realizing All `9/9` Pairs -/
+
+/-- Exact drained witness predicate `W₀ = {1}` (`{b}`) on Checked Round-1 `MajorGC`. -/
+def isW0OnlyB (W0 : ObjId → Prop) : Prop :=
+  ∀ v, W0 v ↔ v = 1
+
+/-- Exact drained witness predicate `W₀ = {0, 1}` (`{a, b}`) on Forced Round-1 `MajorGC`. -/
+def isW0BothAB (W0 : ObjId → Prop) : Prop :=
+  ∀ v, W0 v ↔ (v = 0 ∨ v = 1)
+
+private theorem isW0OnlyB_not_bothAB {W0 : ObjId → Prop} (h1 : isW0OnlyB W0) : ¬ isW0BothAB W0 := by
+  intro h2
+  have h0 : W0 0 := (h2 0).mpr (Or.inl rfl)
+  cases (h1 0).mp h0
+
+/-- Every `c : TwoObjSurvivorChoice` (`{0}`, `{1}`, or `{0, 1}`) is a valid local DFVS of `G_heap[D]`
+    whenever `isTwoObjPureCycle σ D` holds. -/
+private theorem twoObjChoice_pred_isDFVS {σ : SafeState} {D : ObjId → Prop}
+    [dD : DecidablePred D] (h2 : isTwoObjPureCycle σ D) (c : TwoObjSurvivorChoice) :
+    IsDFVS (inducedSubgraph (σ.G_heap twoSlotTG) D) c.pred := by
+  intro v hcyc
+  have hbad : ∀ e, e ∈ (inducedSubgraph (inducedSubgraph (σ.G_heap twoSlotTG) D)
+      (fun x => ¬ c.pred x)).edges → False := by
+    intro e he
+    obtain ⟨he0, hns, hnd⟩ := mem_inducedSubgraph_edges.mp he
+    obtain ⟨he_heap, hDs, hDd⟩ := (@mem_inducedSubgraph_edges _ _ _ _ (σ.G_heap twoSlotTG) D dD e).mp he0
+    rcases h2.2 e he_heap hDs hDd with ⟨hs, hd⟩ | ⟨hs, hd⟩ <;> cases c
+    · exact hns (by simp [TwoObjSurvivorChoice.pred, hs])
+    · exact hnd (by simp [TwoObjSurvivorChoice.pred, hd])
+    · exact hns (by simp [TwoObjSurvivorChoice.pred, hs])
+    · exact hnd (by simp [TwoObjSurvivorChoice.pred, hd])
+    · exact hns (by simp [TwoObjSurvivorChoice.pred, hs])
+    · exact hns (by simp [TwoObjSurvivorChoice.pred, hs])
+  cases hcyc with
+  | single hadj => obtain ⟨e, he, _, _⟩ := hadj; exact hbad e he
+  | step hadj _ => obtain ⟨e, he, _, _⟩ := hadj; exact hbad e he
+
+/-- Selection predicate for the left/right-shared operator `sharedPairOp L R` (Audit 171624 p. 2):
+    on the pure 2-object cycle `D = {0, 1}`, returns `L` when `W₀ = {1}` (Checked) and `R` when
+    `W₀ = {0, 1}` (Forced), falling back to `baseSurvivorSelect` on all other inputs. -/
+noncomputable def sharedPairSelect (L R : TwoObjSurvivorChoice) (σ : SafeState)
+    (W0 D S_old1 : ObjId → Prop) (v : ObjId) : Prop :=
+  letI : Decidable (isTwoObjPureCycle σ D) := Classical.propDecidable _
+  letI : Decidable (isW0OnlyB W0) := Classical.propDecidable _
+  letI : Decidable (isW0BothAB W0) := Classical.propDecidable _
+  if isTwoObjPureCycle σ D then
+    if isW0OnlyB W0 then L.pred v
+    else if isW0BothAB W0 then R.pred v
+    else baseSurvivorSelect twoSlotTG σ W0 D S_old1 v
+  else
+    baseSurvivorSelect twoSlotTG σ W0 D S_old1 v
+
+/-- **Left/Right-Shared Admissible Survivor Operator (`sharedPairOp L R`, Audit 171624 p. 2)**:
+    For every target pair `(L, R) ∈ { {0}, {1}, {0, 1} }²`, `sharedPairOp L R` satisfies the full
+    `SurvivorOperator twoSlotTG` contract (`subset_D` and `dfvs_D`) and — when used as the
+    **identical shared operator on both Checked and Forced** — realizes `L` on Checked (`W₀ = {1}`)
+    and `R` on Forced (`W₀ = {0, 1}`). -/
+noncomputable def sharedPairOp (L R : TwoObjSurvivorChoice) : SurvivorOperator twoSlotTG where
+  select := sharedPairSelect L R
+  subset_D := by
+    intro σ W0 D S_old1 hwf hD_cyc v hv
+    unfold sharedPairSelect at hv
+    by_cases h2 : isTwoObjPureCycle σ D
+    · simp only [h2, ite_true] at hv
+      by_cases hw1 : isW0OnlyB W0
+      · simp only [hw1, ite_true] at hv
+        cases L <;> simp only [TwoObjSurvivorChoice.pred] at hv
+        · subst hv; exact (h2.1 0).mpr (Or.inl rfl)
+        · subst hv; exact (h2.1 1).mpr (Or.inr rfl)
+        · exact (h2.1 v).mpr hv
+      · simp only [hw1, ite_false] at hv
+        by_cases hw2 : isW0BothAB W0
+        · simp only [hw2, ite_true] at hv
+          cases R <;> simp only [TwoObjSurvivorChoice.pred] at hv
+          · subst hv; exact (h2.1 0).mpr (Or.inl rfl)
+          · subst hv; exact (h2.1 1).mpr (Or.inr rfl)
+          · exact (h2.1 v).mpr hv
+        · simp only [hw2, ite_false] at hv
+          exact (baseSurvivorOp twoSlotTG).subset_D σ W0 D S_old1 hwf hD_cyc v hv
+    · simp only [h2, ite_false] at hv
+      exact (baseSurvivorOp twoSlotTG).subset_D σ W0 D S_old1 hwf hD_cyc v hv
+  dfvs_D := by
+    intro σ W0 D S_old1 dD dSel hwf hpart hD_cyc
+    by_cases h2 : isTwoObjPureCycle σ D
+    · by_cases hw1 : isW0OnlyB W0
+      · have hL := @twoObjChoice_pred_isDFVS σ D dD h2 L
+        have hpeq : L.pred = sharedPairSelect L R σ W0 D S_old1 := by
+          funext x; unfold sharedPairSelect; simp [h2, hw1]
+        exact @isDFVS_congr _ _ _ _ (@inducedSubgraph _ _ _ _ (σ.G_heap twoSlotTG) D dD)
+          _ _ inferInstance dSel hpeq hL
+      · by_cases hw2 : isW0BothAB W0
+        · have hR := @twoObjChoice_pred_isDFVS σ D dD h2 R
+          have hpeq : R.pred = sharedPairSelect L R σ W0 D S_old1 := by
+            funext x; unfold sharedPairSelect; simp [h2, hw1, hw2]
+          exact @isDFVS_congr _ _ _ _ (@inducedSubgraph _ _ _ _ (σ.G_heap twoSlotTG) D dD)
+            _ _ inferInstance dSel hpeq hR
+        · have hbase := @SurvivorOperator.dfvs_D twoSlotTG (baseSurvivorOp twoSlotTG)
+            σ W0 D S_old1 dD (decPred _) hwf hpart hD_cyc
+          have hpeq : baseSurvivorSelect twoSlotTG σ W0 D S_old1 =
+              sharedPairSelect L R σ W0 D S_old1 := by
+            funext x; unfold sharedPairSelect; simp [h2, hw1, hw2]
+          exact @isDFVS_congr _ _ _ _ (@inducedSubgraph _ _ _ _ (σ.G_heap twoSlotTG) D dD)
+            _ _ (decPred _) dSel hpeq hbase
+    · have hbase := @SurvivorOperator.dfvs_D twoSlotTG (baseSurvivorOp twoSlotTG)
+        σ W0 D S_old1 dD (decPred _) hwf hpart hD_cyc
+      have hpeq : baseSurvivorSelect twoSlotTG σ W0 D S_old1 =
+          sharedPairSelect L R σ W0 D S_old1 := by
+        funext x; unfold sharedPairSelect; simp [h2]
+      exact @isDFVS_congr _ _ _ _ (@inducedSubgraph _ _ _ _ (σ.G_heap twoSlotTG) D dD)
+        _ _ (decPred _) dSel hpeq hbase
+
+/-- Exact Round-1 `MajorGC` evaluation of the single shared operator `sharedPairOp L R` on BOTH
+    Checked (`twoObjHeap3_chk`, `W₀ = {1}` ↦ `L`) and Forced (`twoObjHeap3_frc`, `W₀ = {0, 1}` ↦ `R`). -/
+theorem sharedPairOp_majorGC_eval (L R : TwoObjSurvivorChoice) :
+    (majorGC twoSlotTG (sharedPairOp L R) twoObjHeap3_chk).1 =
+      phase2bState twoObjHeap3_chk true L.pred ∧
+    (majorGC twoSlotTG (sharedPairOp L R) twoObjHeap3_frc).1 =
+      phase2bState twoObjHeap3_frc true R.pred := by
+  have heval : ∀ (em : Bool),
+      (majorGC twoSlotTG (sharedPairOp L R) (if em then twoObjHeap3_chk else twoObjHeap3_frc)).1 =
+        phase2bState (if em then twoObjHeap3_chk else twoObjHeap3_frc) true (if em then L else R).pred := by
+    intro em
+    let σ3 := if em then twoObjHeap3_chk else twoObjHeap3_frc
+    obtain ⟨_, hE, _, hM, hD⟩ := twoObjHeap3_MD_char em
+    let M := markGrayM twoSlotTG σ3 (roundSeeds twoSlotTG σ3 true (fun _ => False))
+    letI dM : DecidablePred M := decPred M
+    let D := rescueD twoSlotTG σ3 M
+    have hpure : isTwoObjPureCycle σ3 D := by
+      refine ⟨hD, fun e he _ _ => ?_⟩
+      rw [hE] at he; simp only [List.mem_cons, List.not_mem_nil, or_false] at he
+      rcases he with rfl | rfl <;> simp
+    have hG_emp : ∀ v ∈ σ3.liveIds, ¬ whiteGamma twoSlotTG σ3 M v :=
+      fun v _ ⟨hm, hnd⟩ => hnd ((hD v).mpr ((hM v).mp hm))
+    have hS_iff : ∀ v, ((roundSOld1 σ3 true v ∧ ¬ D v) ∨
+        (sharedPairOp L R).select σ3 (roundW0 σ3 true) D (roundSOld1 σ3 true) v) ↔
+        (if em then L else R).pred v := by
+      intro v
+      simp only [roundSOld1, ite_true, false_and, false_or, sharedPairOp, sharedPairSelect, hpure]
+      cases em with
+      | true =>
+        have hw1 : isW0OnlyB (roundW0 twoObjHeap3_chk true) := by
+          intro x; unfold roundW0 SafeState.witnesses
+          have hsn : twoObjHeap3_chk.sNew = [1] := by decide
+          have hso : twoObjHeap3_chk.sOld = [] := by decide
+          simp [hsn, hso]
+        simp [σ3, hw1]
+      | false =>
+        have hw2 : isW0BothAB (roundW0 twoObjHeap3_frc true) := by
+          intro x; unfold roundW0 SafeState.witnesses
+          have hsn : twoObjHeap3_frc.sNew = [1, 0] := by decide
+          have hso : twoObjHeap3_frc.sOld = [] := by decide
+          simp [hsn, hso, or_comm]
+        have hnw1 : ¬ isW0OnlyB (roundW0 twoObjHeap3_frc true) :=
+          fun h1 => isW0OnlyB_not_bothAB h1 hw2
+        simp [σ3, hnw1, hw2]
+    have hseed_ne : ∃ v ∈ σ3.liveIds, roundSeeds twoSlotTG σ3 true (fun _ => False) v := by
+      cases em <;> exact ⟨1, by decide, Or.inl (Or.inl (by decide))⟩
+    have hr : collectRound twoSlotTG (sharedPairOp L R) σ3 true (fun _ => False) =
+        (phase2bState σ3 true (if em then L else R).pred, 0, []) :=
+      obs_collectRound_eval_zero (sharedPairOp L R) true (fun _ => False)
+        (if em then L else R).pred hseed_ne hG_emp hS_iff
+    have hlen : σ3.liveIds.length + 1 = 3 := by cases em <;> decide
+    have hne_s : ¬ (σ3.sNew = [] ∧ σ3.sOld = []) := by cases em <;> decide
+    change (majorGCFuel twoSlotTG (sharedPairOp L R) (σ3.liveIds.length + 1) σ3).1 = _
+    rw [hlen]; unfold majorGCFuel
+    simp only [hne_s, ite_false, hr, ite_true]
+    rfl
+  exact ⟨heval true, heval false⟩
+
+/-- **Fix-4A P0-1 Headline Theorem — Single Left/Right-Shared Admissible Operator Realizes All `9/9` Pairs**:
+    Separating the 3 named policies (`{Base, All, KeepAIfDrained}`, which realize only 3 pairs when shared
+    and 4 pairs when paired independently) from the 9 legal survivor-set outcomes:
+    1. Every ordered pair `(L, R) ∈ { {a}, {b}, {a, b} }²` (`9` pairs total: `4` XOR-diverging, `5` agreeing)
+       is realized on `twoObjWeakMinorFn` using **the IDENTICAL admissible operator `U := sharedPairOp L R`
+       on BOTH Checked (`em = true`) and Forced (`em = false`)** across Round-1 `MajorGC` and Round-2 `MinorGC`!
+    2. Checked and Forced weak-upgrade outcomes diverge iff `L.containsA ≠ R.containsA` (`4/9` pairs). -/
+theorem theorem_2A_twoObj_nine_survivor_pairs_shared_op (oracle : CallOracle) :
+    allTwoObjSurvivorPairs.length = 9 ∧
+    (allTwoObjSurvivorPairs.filter fun p => p.1.containsA != p.2.containsA).length = 4 ∧
+    (allTwoObjSurvivorPairs.filter fun p => p.1.containsA == p.2.containsA).length = 5 ∧
+    (∀ p : TwoObjSurvivorChoice × TwoObjSurvivorChoice, p ∈ allTwoObjSurvivorPairs) ∧
+    (∀ (L R : TwoObjSurvivorChoice),
+      let U := sharedPairOp L R
+      ∃ (tr_chk tr_frc : List ExecState)
+        (st_postMaj_chk st_postMaj_frc st_chk_final st_frc_final : ExecState),
+        CoreTrace twoSlotTG oracle true twoObjWeakMinorFn tr_chk ∧
+        CoreTrace twoSlotTG oracle false twoObjWeakMinorFn tr_frc ∧
+        tr_chk.head? = some twoObjInitExec ∧
+        tr_frc.head? = some twoObjInitExec ∧
+        tr_chk.length = tr_frc.length ∧
+        tr_chk.getLast? = some st_chk_final ∧
+        tr_frc.getLast? = some st_frc_final ∧
+        st_postMaj_chk.heap = (majorGC twoSlotTG U twoObjHeap3_chk).1 ∧
+        st_postMaj_frc.heap = (majorGC twoSlotTG U twoObjHeap3_frc).1 ∧
+        (∀ v, v ∈ st_postMaj_chk.heap.sOld ↔ L.pred v) ∧
+        (∀ v, v ∈ st_postMaj_frc.heap.sOld ↔ R.pred v) ∧
+        (0 ∈ st_postMaj_chk.heap.sOld ↔ L.containsA = true) ∧
+        (0 ∈ st_postMaj_frc.heap.sOld ↔ R.containsA = true) ∧
+        st_chk_final.returned = some (if L.containsA then .ptr 0 else .null) ∧
+        st_frc_final.returned = some (if R.containsA then .ptr 0 else .null) ∧
+        (st_chk_final.returned ≠ st_frc_final.returned ↔ L.containsA ≠ R.containsA)) := by
+  refine ⟨by decide, by decide, by decide, ?_, ?_⟩
+  · rintro ⟨a, b⟩; cases a <;> cases b <;> decide
+  · intro L R
+    let U := sharedPairOp L R
+    obtain ⟨hmc, hmf⟩ := sharedPairOp_majorGC_eval L R
+    obtain ⟨tr_c, tr_f, stM_c, stM_f, stF_c, stF_f, ht_c, ht_f, hhd_c, hhd_f, hlen, hlast_c, hlast_f,
+      hMp_c, hMp_f, _, _, hret_c, hret_f, hiff1, _⟩ :=
+      theorem_2A_twoObj_sync_minorGC_divergence_iff oracle U U U U
+    have hpred_c : ∀ v, v ∈ stM_c.heap.sOld ↔ L.pred v := by
+      intro v; rw [hMp_c, hmc]
+      cases L <;> simp only [TwoObjSurvivorChoice.pred]
+      · constructor
+        · intro h; have : v ∈ ([0] : List ObjId) := h; simpa using this
+        · rintro rfl; decide
+      · constructor
+        · intro h; have : v ∈ ([1] : List ObjId) := h; simpa using this
+        · rintro rfl; decide
+      · constructor
+        · intro h; have : v ∈ ([1, 0] : List ObjId) := h; simp at this; exact this.symm
+        · rintro (rfl | rfl) <;> decide
+    have hpred_f : ∀ v, v ∈ stM_f.heap.sOld ↔ R.pred v := by
+      intro v; rw [hMp_f, hmf]
+      cases R <;> simp only [TwoObjSurvivorChoice.pred]
+      · constructor
+        · intro h; have : v ∈ ([0] : List ObjId) := h; simpa using this
+        · rintro rfl; decide
+      · constructor
+        · intro h; have : v ∈ ([1] : List ObjId) := h; simpa using this
+        · rintro rfl; decide
+      · constructor
+        · intro h; have : v ∈ ([1, 0] : List ObjId) := h; simp at this; exact this.symm
+        · rintro (rfl | rfl) <;> decide
+    have hmem_c : 0 ∈ stM_c.heap.sOld ↔ L.containsA = true := by
+      rw [hpred_c 0]; cases L <;> decide
+    have hmem_f : 0 ∈ stM_f.heap.sOld ↔ R.containsA = true := by
+      rw [hpred_f 0]; cases R <;> decide
+    have hdec_c : decide (0 ∈ stM_c.heap.sOld) = L.containsA := by
+      cases h : L.containsA with
+      | true => exact decide_eq_true (hmem_c.mpr h)
+      | false => exact decide_eq_false (fun hm => by have := hmem_c.mp hm; rw [h] at this; cases this)
+    have hdec_f : decide (0 ∈ stM_f.heap.sOld) = R.containsA := by
+      cases h : R.containsA with
+      | true => exact decide_eq_true (hmem_f.mpr h)
+      | false => exact decide_eq_false (fun hm => by have := hmem_f.mp hm; rw [h] at this; cases this)
+    rw [hdec_c] at hret_c hiff1
+    rw [hdec_f] at hret_f hiff1
+    exact ⟨tr_c, tr_f, stM_c, stM_f, stF_c, stF_f, ht_c, ht_f, hhd_c, hhd_f, hlen, hlast_c, hlast_f,
+      hMp_c, hMp_f, hpred_c, hpred_f, hmem_c, hmem_f, hret_c, hret_f, hiff1⟩
+
+/-! ### 14.2 P0-2: Non-Trivial 0-Arg Deterministic External Allocation Call (`allocCallOracle` & `allocCallStrongFn`) -/
+
+private def clearAllWeakRaw (σ : SafeState) : SafeState where
+  liveIds := σ.liveIds
+  liveIds_nodup := σ.liveIds_nodup
+  heap := fun x => (σ.heap x).map (fun r => { r with hasWeak := false })
+  heap_dom := fun o => by simp [σ.heap_dom]
+  roots := σ.roots
+  weakIds := σ.weakIds
+  weakIds_nodup := σ.weakIds_nodup
+  weakCB := fun cb => (σ.weakCB cb).map (fun wr => { wr with target := none })
+  weakCB_dom := fun cb => by simp [σ.weakCB_dom]
+  sNew := σ.sNew
+  sNew_nodup := σ.sNew_nodup
+  sOld := σ.sOld
+  sOld_nodup := σ.sOld_nodup
+  allocCtr := σ.allocCtr
+
+private def clearWeakIfAny (σ : SafeState) : SafeState :=
+  if σ.weakIds.isEmpty then σ else clearAllWeakRaw σ
+
+private theorem clearAllWeakRaw_G_heap (TG : TypeGraph) (σ : SafeState) :
+    (clearAllWeakRaw σ).G_heap TG = σ.G_heap TG := by
+  have hobj : ∀ u, SafeState.objStrongEdges TG (clearAllWeakRaw σ) u = SafeState.objStrongEdges TG σ u := by
+    intro u; unfold SafeState.objStrongEdges
+    have hheap : (clearAllWeakRaw σ).heap u = (σ.heap u).map (fun r => { r with hasWeak := false }) := rfl
+    have hlive : (clearAllWeakRaw σ).liveIds = σ.liveIds := rfl
+    rw [hheap, hlive]
+    cases σ.heap u <;> rfl
+  have hedges : SafeState.heapEdges TG (clearAllWeakRaw σ) = SafeState.heapEdges TG σ := by
+    unfold SafeState.heapEdges
+    exact congrArg σ.liveIds.flatMap (funext hobj)
+  unfold SafeState.G_heap
+  have hverts : (clearAllWeakRaw σ).liveIds = σ.liveIds := rfl
+  cases hG1 : (clearAllWeakRaw σ).G_heap TG
+  simp only [hverts, hedges]
+
+private theorem clearWeakIfAny_G_heap (TG : TypeGraph) (σ : SafeState) :
+    (clearWeakIfAny σ).G_heap TG = σ.G_heap TG := by
+  unfold clearWeakIfAny
+  split
+  · rfl
+  · exact clearAllWeakRaw_G_heap TG σ
+
+private theorem clearWeakIfAny_wf {TG : TypeGraph} {σ : SafeState} (hwf : WF TG σ) :
+    WF TG (clearWeakIfAny σ) ∧
+    (∀ o r, (clearWeakIfAny σ).heap o = some r → r.hasWeak = false) ∧
+    (∀ cb wr, (clearWeakIfAny σ).weakCB cb = some wr → wr.target = none) := by
+  unfold clearWeakIfAny
+  by_cases hwk : σ.weakIds.isEmpty = true
+  · simp only [hwk, ite_true]
+    have hemp : σ.weakIds = [] := List.isEmpty_iff.mp hwk
+    have hnowk : ∀ cb wr, σ.weakCB cb = some wr → False := by
+      intro cb wr hcb
+      have hmem : cb ∈ σ.weakIds := (σ.weakCB_dom cb).mp (by simp [hcb])
+      rw [hemp] at hmem; cases hmem
+    refine ⟨hwf, fun o r hr => ?_, fun cb wr hcb => False.elim (hnowk cb wr hcb)⟩
+    cases hhw : r.hasWeak with
+    | false => rfl
+    | true =>
+      obtain ⟨cb, wr, hcb, _, _⟩ := (hwf.i3_weak_unique o r hr).mp hhw
+      exact False.elim (hnowk cb wr hcb)
+  · simp only [hwk, Bool.false_eq_true, ite_false]
+    have hG := clearAllWeakRaw_G_heap TG σ
+    have hwit : (clearAllWeakRaw σ).witnesses = σ.witnesses := rfl
+    have hcyc : ∀ o, (clearAllWeakRaw σ).isCycObj TG o = σ.isCycObj TG o := by
+      intro o; unfold SafeState.isCycObj
+      have hheap : (clearAllWeakRaw σ).heap o = (σ.heap o).map (fun r => { r with hasWeak := false }) := rfl
+      rw [hheap]
+      cases σ.heap o <;> rfl
+    refine ⟨?_, fun o r hr => ?_, fun cb wr hcb => ?_⟩
+    · refine {
+        slots_dom := fun o r hr s => by
+          simp only [clearAllWeakRaw, Option.map_eq_some_iff] at hr
+          obtain ⟨r0, hr0, rfl⟩ := hr; exact hwf.slots_dom o r0 hr0 s
+        i1_arc_accounting := fun o r hr himm => by
+          simp only [clearAllWeakRaw, Option.map_eq_some_iff] at hr
+          obtain ⟨r0, hr0, rfl⟩ := hr
+          rw [hG]; exact hwf.i1_arc_accounting o r0 hr0 himm
+        i1_immortal := fun o r hr himm => by
+          simp only [clearAllWeakRaw, Option.map_eq_some_iff] at hr
+          obtain ⟨r0, hr0, rfl⟩ := hr
+          have hi := hwf.i1_immortal o r0 hr0 himm
+          exact ⟨hi.1, hi.2.1, rfl⟩
+        i2_live_pos := fun o r hr => by
+          simp only [clearAllWeakRaw, Option.map_eq_some_iff] at hr
+          obtain ⟨r0, hr0, rfl⟩ := hr; exact hwf.i2_live_pos o r0 hr0
+        i3_root_closure := hwf.i3_root_closure
+        i3_heap_closure := fun o r s v hr hs hsl => by
+          simp only [clearAllWeakRaw, Option.map_eq_some_iff] at hr
+          obtain ⟨r0, hr0, rfl⟩ := hr; exact hwf.i3_heap_closure o r0 s v hr0 hs hsl
+        i3_weak_closure := fun cb wr hcb => by
+          simp only [clearAllWeakRaw, Option.map_eq_some_iff] at hcb
+          obtain ⟨wr0, hcb0, rfl⟩ := hcb
+          exact ⟨(hwf.i3_weak_closure cb wr0 hcb0).1, fun _ h => by cases h⟩
+        i3_weak_unique := fun o r hr => by
+          simp only [clearAllWeakRaw, Option.map_eq_some_iff] at hr
+          obtain ⟨_, _, rfl⟩ := hr
+          simp only [Bool.false_eq_true, false_iff, not_exists]
+          intro cb wr ⟨hcb, htar, _⟩
+          simp only [clearAllWeakRaw, Option.map_eq_some_iff] at hcb
+          obtain ⟨_, _, rfl⟩ := hcb; cases htar
+        i4_disjoint := hwf.i4_disjoint
+        i4_subset_cyc := fun o ho => by rw [hcyc]; exact hwf.i4_subset_cyc o ho
+        i4_header_bit := fun o r hr => by
+          simp only [clearAllWeakRaw, Option.map_eq_some_iff] at hr
+          obtain ⟨r0, hr0, rfl⟩ := hr; exact hwf.i4_header_bit o r0 hr0
+        i5_dfvs := @isDFVS_congr _ _ _ _ ((clearAllWeakRaw σ).G_heap TG) _ _
+          inferInstance inferInstance hwit.symm (hG ▸ hwf.i5_dfvs)
+        i6_prim_leaf_closure := fun e he ru rv hru hrv hp => by
+          rw [hG] at he
+          simp only [clearAllWeakRaw, Option.map_eq_some_iff] at hru hrv
+          obtain ⟨ru0, hru0, rfl⟩ := hru; obtain ⟨rv0, hrv0, rfl⟩ := hrv
+          exact hwf.i6_prim_leaf_closure e he ru0 rv0 hru0 hrv0 hp
+        i6_type_graph := fun e he ru rv hru hrv hp => by
+          rw [hG] at he
+          simp only [clearAllWeakRaw, Option.map_eq_some_iff] at hru hrv
+          obtain ⟨ru0, hru0, rfl⟩ := hru; obtain ⟨rv0, hrv0, rfl⟩ := hrv
+          exact hwf.i6_type_graph e he ru0 rv0 hru0 hrv0 hp
+      }
+    · simp only [clearAllWeakRaw, Option.map_eq_some_iff] at hr
+      obtain ⟨_, _, rfl⟩ := hr; rfl
+    · simp only [clearAllWeakRaw, Option.map_eq_some_iff] at hcb
+      obtain ⟨_, _, rfl⟩ := hcb; rfl
+
+private theorem twoSlotTG_all_immortal_false {σ : SafeState} (hwf : WF twoSlotTG σ)
+    {o : ObjId} {r : ObjRecord} (hr : σ.heap o = some r) :
+    r.immortal = false := by
+  cases hi : r.immortal with
+  | false => rfl
+  | true =>
+    have hleaf := (hwf.i1_immortal o r hr hi).1
+    cases hleaf
+
+private theorem twoSlotTG_unreach_ty_eq_one {σ : SafeState} (hwf : WF twoSlotTG σ)
+    {o : ObjId} {ro : ObjRecord} (hro : σ.heap o = some ro)
+    (hunr : ¬ SafeState.Reach_heap twoSlotTG σ o) :
+    ro.ty = 1 ∧ ro.immortal = false := by
+  have himm : ro.immortal = false := twoSlotTG_all_immortal_false hwf hro
+  have hlive : o ∈ σ.liveIds := (σ.heap_dom o).mp (by simp [hro])
+  have hroot0 : σ.roots o = 0 := by
+    cases hr : σ.roots o with
+    | zero => rfl
+    | succ k =>
+      exfalso; apply hunr
+      refine ⟨hlive, o, ?_, Reach.refl o⟩
+      unfold SafeState.rootSupp; omega
+  have hrc := hwf.i1_arc_accounting o ro hro himm
+  have hpos := hwf.i2_live_pos o ro hro
+  have hindeg : inDeg (σ.G_heap twoSlotTG) o ≥ 1 := by omega
+  unfold inDeg at hindeg
+  have hne : ((σ.G_heap twoSlotTG).edges.filter (fun e => decide (e.dst = o))) ≠ [] := by
+    intro hnil; rw [hnil] at hindeg; simp at hindeg
+  obtain ⟨e, he_filt⟩ := List.exists_mem_of_ne_nil _ hne
+  obtain ⟨he_edges, he_dst_dec⟩ := List.mem_filter.mp he_filt
+  have he_dst : e.dst = o := of_decide_eq_true he_dst_dec
+  obtain ⟨ru, hru, hs_slot, _, _⟩ := SafeState.mem_heapEdges_iff.mp he_edges
+  have hru_ty : ru.ty = 1 := by
+    unfold twoSlotTG at hs_slot; dsimp only at hs_slot
+    by_cases h1 : (ru.ty == 1) = true
+    · exact eq_of_beq h1
+    · simp [h1] at hs_slot
+  have hro_eq : σ.heap e.dst = some ro := he_dst ▸ hro
+  have hpath := (hwf.i6_reachPlus he_edges hru hro_eq rfl).2
+  have halpha_u : twoSlotTG.alpha ru.ty = 1 := by rw [hru_ty]; rfl
+  rw [halpha_u] at hpath
+  have halpha_o : twoSlotTG.alpha ro.ty = 1 := weakLoopGraph_reach_one _ hpath.toReach
+  unfold twoSlotTG at halpha_o; dsimp only at halpha_o
+  by_cases h1 : (ro.ty == 1) = true
+  · exact ⟨eq_of_beq h1, himm⟩
+  · simp [h1] at halpha_o
+
+private noncomputable def allocCallPreHeap (σ : SafeState) : SafeState :=
+  clearWeakIfAny (majorGC twoSlotTG (baseSurvivorOp twoSlotTG) σ).1
+
+private theorem allocCallPreHeap_live_iff_reach {σ : SafeState} (hwf : WF twoSlotTG σ) :
+    ∀ o, o ∈ (allocCallPreHeap σ).liveIds ↔ SafeState.Reach_heap twoSlotTG σ o := by
+  intro o
+  have hlive_eq : (allocCallPreHeap σ).liveIds = (majorGC twoSlotTG (baseSurvivorOp twoSlotTG) σ).1.liveIds := by
+    unfold allocCallPreHeap clearWeakIfAny; split <;> rfl
+  rw [hlive_eq]
+  have hs := theorem_2_majorGC_sound (baseSurvivorOp twoSlotTG) hwf
+  have h3a := theorem_3A_majorGC_complete (baseSurvivorOp twoSlotTG) hwf
+  constructor
+  · intro ho
+    have hsome : ((majorGC twoSlotTG (baseSurvivorOp twoSlotTG) σ).1.heap o).isSome :=
+      ((majorGC twoSlotTG (baseSurvivorOp twoSlotTG) σ).1.heap_dom o).mpr ho
+    have harc : (majorGC twoSlotTG (baseSurvivorOp twoSlotTG) σ).1.isArc o = true := by
+      unfold SafeState.isArc
+      cases h : (majorGC twoSlotTG (baseSurvivorOp twoSlotTG) σ).1.heap o with
+      | none => simp [h] at hsome
+      | some r => simp [twoSlotTG_all_immortal_false hs.wf' h]
+    have hunr := h3a.2.1 o
+    have hr_gc : SafeState.Reach_heap twoSlotTG (majorGC twoSlotTG (baseSurvivorOp twoSlotTG) σ).1 o :=
+      Classical.byContradiction fun hnr => hunr ⟨harc, hnr⟩
+    exact (hs.reach_iff o).mp hr_gc
+  · intro hr
+    exact ((hs.reach_iff o).mpr hr).1
+
+/-- Zero-argument external call ABI returning a newly owned pointer (`() -> Node`). -/
+def allocCallAbi : CallAbi where
+  paramOwnership := []
+  returnOwnership := .owned
+  argumentAccess := []
+  returnsFresh := false
+
+/-- **Non-Trivial 0-Argument Deterministic External Allocating Call (`allocCallOracle`, Audit 171624 p. 3)**:
+    Callee `fid = 0` takes zero arguments, reclaims unreachable garbage / clears stale weak targets,
+    and deterministically allocates and returns a fresh `Node` (`ty = 1`) at `nO`, advancing `nextObj`
+    to `nO + 1` (requiring all pre-call reachable objects to lie `< nO` and carry no weak control blocks). -/
+def allocCallOracle : CallOracle :=
+  fun fid args abi retTy (σ, _extR, wT, nO, nW) (σ', rv, wT', nO', nW') =>
+    fid = 0 ∧ args = [] ∧ abi = allocCallAbi ∧ retTy = .nominal 1 ∧
+    (∀ o, SafeState.Reach_heap twoSlotTG σ o → o < nO) ∧
+    (∀ o r, SafeState.Reach_heap twoSlotTG σ o → σ.heap o = some r → r.hasWeak = false) ∧
+    ∃ (hfresh : nO ∉ (allocCallPreHeap σ).liveIds),
+      σ' = execAlloc twoSlotTG (allocCallPreHeap σ) nO hfresh 1 ∧
+      rv = .ptr nO ∧ wT' = wT ∧ nO' = nO + 1 ∧ nW' = nW
+
+theorem allocCallOracle_deterministic : CallOracleDeterministic allocCallOracle := by
+  intro fid args abi retTy inp out₁ out₂ h1 h2
+  rcases inp with ⟨σ, extR, wT, nO, nW⟩
+  rcases out₁ with ⟨σ₁', rv₁, wT₁', nO₁', nW₁'⟩
+  rcases out₂ with ⟨σ₂', rv₂, wT₂', nO₂', nW₂'⟩
+  obtain ⟨_, _, _, _, _, _, hf1, hσ1, hrv1, hw1, hnO1, hnW1⟩ := h1
+  obtain ⟨_, _, _, _, _, _, hf2, hσ2, hrv2, hw2, hnO2, hnW2⟩ := h2
+  have hf_eq : hf1 = hf2 := Subsingleton.elim _ _
+  subst hf_eq hσ1 hσ2 hrv1 hrv2 hw1 hw2 hnO1 hnO2 hnW1 hnW2
+  rfl
+
+private theorem allocCallPreHeap_spec {σ : SafeState} (hwf : WF twoSlotTG σ) :
+    let pre := allocCallPreHeap σ
+    WF twoSlotTG pre ∧
+    pre.roots = σ.roots ∧
+    (∀ o ∈ pre.liveIds, o ∈ σ.liveIds) ∧
+    (∀ cb ∈ pre.weakIds, cb ∈ σ.weakIds) ∧
+    (∀ cb, cb ∈ σ.weakIds ↔ cb ∈ pre.weakIds) ∧
+    (∀ o, SafeState.Reach_heap twoSlotTG pre o ↔ SafeState.Reach_heap twoSlotTG σ o) ∧
+    (∀ o r', pre.heap o = some r' →
+      r'.hasWeak = false ∧
+      ∃ r0, σ.heap o = some r0 ∧ r'.ty = r0.ty ∧ r'.immortal = r0.immortal ∧ r'.slots = r0.slots) ∧
+    (∀ cb wr', pre.weakCB cb = some wr' → wr'.target = none) := by
+  let σ_gc := (majorGC twoSlotTG (baseSurvivorOp twoSlotTG) σ).1
+  have hs := theorem_2_majorGC_sound (baseSurvivorOp twoSlotTG) hwf
+  obtain ⟨hwf_pre, hhw_pre, hwk_pre⟩ := clearWeakIfAny_wf hs.wf'
+  have hlive_eq : (allocCallPreHeap σ).liveIds = σ_gc.liveIds := by
+    unfold allocCallPreHeap clearWeakIfAny; split <;> rfl
+  have hwk_eq : (allocCallPreHeap σ).weakIds = σ_gc.weakIds := by
+    unfold allocCallPreHeap clearWeakIfAny; split <;> rfl
+  have hroots_eq : (allocCallPreHeap σ).roots = σ_gc.roots := by
+    unfold allocCallPreHeap clearWeakIfAny; split <;> rfl
+  have hG_eq : ((allocCallPreHeap σ).G_heap twoSlotTG) = (σ_gc.G_heap twoSlotTG) :=
+    clearWeakIfAny_G_heap twoSlotTG σ_gc
+  have hreach_pre : ∀ o, SafeState.Reach_heap twoSlotTG (allocCallPreHeap σ) o ↔
+      SafeState.Reach_heap twoSlotTG σ o := by
+    intro o
+    have hr1 : SafeState.Reach_heap twoSlotTG (allocCallPreHeap σ) o ↔
+        SafeState.Reach_heap twoSlotTG σ_gc o := by
+      unfold SafeState.Reach_heap SafeState.rootSupp
+      rw [hroots_eq, hG_eq]
+    exact hr1.trans (hs.reach_iff o)
+  refine ⟨hwf_pre, hroots_eq.trans hs.roots_eq,
+    fun o ho => by
+      have ho_gc : o ∈ σ_gc.liveIds := hlive_eq ▸ ho
+      exact hs.sub.1 o ho_gc,
+    fun cb hcb => by rw [hwk_eq, hs.weakIds_eq] at hcb; exact hcb,
+    fun cb => by rw [hwk_eq, hs.weakIds_eq],
+    hreach_pre, ?_, hwk_pre⟩
+  intro o r' hr'
+  refine ⟨hhw_pre o r' hr', ?_⟩
+  have hgc_rec : ∃ rg, σ_gc.heap o = some rg ∧ r'.ty = rg.ty ∧ r'.immortal = rg.immortal ∧ r'.slots = rg.slots := by
+    change (clearWeakIfAny σ_gc).heap o = some r' at hr'
+    unfold clearWeakIfAny at hr'
+    by_cases he : σ_gc.weakIds.isEmpty = true
+    · simp only [he, ite_true] at hr'; exact ⟨r', hr', rfl, rfl, rfl⟩
+    · simp only [he, Bool.false_eq_true, ite_false, clearAllWeakRaw, Option.map_eq_some_iff] at hr'
+      obtain ⟨rg, hrg, rfl⟩ := hr'; exact ⟨rg, hrg, rfl, rfl, rfl⟩
+  obtain ⟨rg, hrg, hty1, himm1, hsl1⟩ := hgc_rec
+  have ho_gc : o ∈ σ_gc.liveIds := (σ_gc.heap_dom o).mp (by simp [hrg])
+  obtain ⟨r0, hr0, hty0, himm0, hsl0, _⟩ := hs.surv_pres o ho_gc rg hrg
+  exact ⟨r0, hr0, hty1.trans hty0, himm1.trans himm0, hsl1.trans hsl0⟩
+
+private theorem allocCallPreHeap_reachObsEquiv {σ : SafeState} (hwf : WF twoSlotTG σ)
+    (hnowk : ∀ o r, SafeState.Reach_heap twoSlotTG σ o → σ.heap o = some r → r.hasWeak = false) :
+    ReachObsEquiv twoSlotTG σ (allocCallPreHeap σ) := by
+  obtain ⟨_, hroots, _, _, _, hreach, hsurv, _⟩ := allocCallPreHeap_spec hwf
+  refine {
+    roots_eq := hroots.symm
+    reach_iff := fun o => (hreach o).symm
+    reach_obs := fun o hro r1 r2 hr1 hr2 => by
+      obtain ⟨hhw2, r0, hr0, hty, himm, hsl⟩ := hsurv o r2 hr2
+      rw [hr1] at hr0; cases hr0
+      exact ⟨hty.symm, himm.symm, hsl.symm, (hnowk o r1 hro hr1).trans hhw2.symm⟩
+  }
+
+/-- `allocCallOracle` satisfies the full `CallOracleSound` TCB contract (`SPEC.md` §4.4.2). -/
+theorem allocCallOracle_sound : CallOracleSound twoSlotTG twoSlotFS allocCallOracle where
+  preserves_wf := by
+    intro fid args abi retTy σ extR wT nO nW σ' rv wT' nO' nW' hwf _ _ _ hor
+    obtain ⟨_, _, _, _, _, _, hfresh, rfl, _, _, _, _⟩ := hor
+    obtain ⟨hwf_pre, _, _, _, _, _, _, hwk_none⟩ := allocCallPreHeap_spec hwf
+    have hflag_pre : WeakFlagFwd (allocCallPreHeap σ) := fun c wr _ _ hc ht _ => by
+      rw [hwk_none c wr hc] at ht; cases ht
+    exact execAlloc_preserves_wf hwf_pre hflag_pre hfresh 1
+  fresh_bounds := by
+    intro fid args abi retTy σ extR wT nO nW σ' rv wT' nO' nW' hwf hlive hweak hor
+    obtain ⟨_, _, _, _, _, _, hfresh, hσ', _, _, hnO', hnW'⟩ := hor
+    rw [hσ', hnO', hnW']
+    obtain ⟨_, _, hsub_live, hsub_wk, _, _, _, _⟩ := allocCallPreHeap_spec hwf
+    refine ⟨Nat.le_succ nO, Nat.le_refl nW, ?_, ?_, ?_, ?_⟩
+    · intro o ho
+      simp only [execAlloc, List.mem_cons] at ho
+      rcases ho with ho_eq | ho_pre
+      · rw [ho_eq]; exact Nat.lt_succ_self nO
+      · exact Nat.lt_succ_of_lt (hlive o (hsub_live o ho_pre))
+    · intro cb hcb
+      simp only [execAlloc] at hcb
+      exact hweak cb (hsub_wk cb hcb)
+    · intro o ho hnot
+      simp only [execAlloc, List.mem_cons] at ho
+      rcases ho with ho_eq | ho_pre
+      · rw [ho_eq]; exact Nat.le_refl nO
+      · exact absurd (hsub_live o ho_pre) hnot
+    · intro cb hcb hnot
+      simp only [execAlloc] at hcb
+      exact absurd (hsub_wk cb hcb) hnot
+  surviving_type_stable := by
+    intro fid args abi retTy σ extR wT nO nW σ' rv wT' nO' nW' hwf hor
+    obtain ⟨_, _, _, _, hreach_lt, _, hfresh, rfl, _, rfl, _, _⟩ := hor
+    obtain ⟨_, _, _, _, _, _, hsurv, hwk_none⟩ := allocCallPreHeap_spec hwf
+    refine ⟨?_, fun _ _ _ => rfl, ?_⟩
+    · intro o r r' hro hro'
+      simp only [execAlloc] at hro'
+      by_cases hxo : o = nO
+      · subst hxo
+        simp only [ite_true, Option.some.injEq] at hro'
+        have hunr : ¬ SafeState.Reach_heap twoSlotTG σ o := fun hr =>
+          Nat.lt_irrefl o (hreach_lt o hr)
+        obtain ⟨hty0, himm0⟩ := twoSlotTG_unreach_ty_eq_one hwf hro hunr
+        rw [← hro']; exact ⟨hty0.symm, himm0.symm⟩
+      · simp only [hxo, ite_false] at hro'
+        obtain ⟨_, r0, hr0, hty, himm, _⟩ := hsurv o r' hro'
+        rw [hro] at hr0; cases hr0; exact ⟨hty, himm⟩
+    · intro cb wr o hcb htar _ _
+      simp only [execAlloc] at hcb
+      rw [hwk_none cb wr hcb] at htar; cases htar
+  roots_conserved := by
+    intro fid args abi retTy σ extR wT nO nW σ' rv wT' nO' nW' hwf hor o
+    obtain ⟨_, rfl, rfl, rfl, _, _, hfresh, rfl, rfl, _, _, _⟩ := hor
+    obtain ⟨_, hroots, _, _, _, _, _, _⟩ := allocCallPreHeap_spec hwf
+    by_cases hxo : o = nO
+    · subst hxo; simp [execAlloc, allocCallAbi, StaticTy.isStrongPtr, hroots]
+    · have hbeq : ((CoreVal.ptr nO == CoreVal.ptr o) = false) := by
+        cases h : (CoreVal.ptr nO == CoreVal.ptr o) with
+        | false => rfl
+        | true =>
+          have : CoreVal.ptr nO = CoreVal.ptr o := eq_of_beq h
+          cases this; exact absurd rfl hxo
+      simp [execAlloc, allocCallAbi, StaticTy.isStrongPtr, hxo, hbeq, hroots]
+  ret_spec := by
+    intro fid args abi retTy σ extR wT nO nW σ' rv wT' nO' nW' _ hor
+    obtain ⟨_, _, habi, hretTy, _, _, hfresh, hσ', hrv, _, _, _⟩ := hor
+    subst habi hretTy hσ' hrv
+    refine ⟨?_, ?_, ?_, ?_⟩
+    · dsimp [ValHasStaticTy]
+      exact ⟨_, by simp only [execAlloc, ite_true]; rfl, TypeGraph.IsSubtype.refl 1⟩
+    · intro h; cases h
+    · intro _ h; cases h
+    · intro h; cases h
+  non_escape_unique := by
+    intro fid args abi retTy σ extR wT nO nW σ' rv wT' nO' nW' hwf hor o huniq _ _
+    obtain ⟨_, rfl, _, _, hreach_lt, _, hfresh, rfl, rfl, _, _, _⟩ := hor
+    obtain ⟨hwf_pre, hroots, hsub_live, _, _, _, hsurv, _⟩ := allocCallPreHeap_spec hwf
+    obtain ⟨ro, hro, himm0, _, hindeg0, hroot1, _⟩ := huniq o rfl
+    have hreach_o : SafeState.Reach_heap twoSlotTG σ o :=
+      ⟨(σ.heap_dom o).mp (by simp [hro]), o, by unfold SafeState.rootSupp; omega, Reach.refl o⟩
+    have ho_lt : o < nO := hreach_lt o hreach_o
+    have hne : o ≠ nO := Nat.ne_of_lt ho_lt
+    have ho_pre : o ∈ (allocCallPreHeap σ).liveIds :=
+      (allocCallPreHeap_live_iff_reach hwf o).mpr hreach_o
+    have hsome_pre : ((allocCallPreHeap σ).heap o).isSome :=
+      ((allocCallPreHeap σ).heap_dom o).mpr ho_pre
+    cases hr_pre : (allocCallPreHeap σ).heap o with
+    | none => simp [hr_pre] at hsome_pre
+    | some r_pre =>
+      obtain ⟨hhw_pre, r0, hr0, _, himm_pre, _⟩ := hsurv o r_pre hr_pre
+      rw [hro] at hr0; cases hr0
+      let σ_out := execAlloc twoSlotTG (allocCallPreHeap σ) nO hfresh 1
+      have hflag_pre : WeakFlagFwd (allocCallPreHeap σ) := fun c wr _ _ hc ht _ => by
+        rw [(allocCallPreHeap_spec hwf).2.2.2.2.2.2.2 c wr hc] at ht; cases ht
+      have hwf_out : WF twoSlotTG σ_out := (execAlloc_preserves_wf hwf_pre hflag_pre hfresh 1).1
+      have hr_out : σ_out.heap o = some r_pre := by simp [σ_out, execAlloc, hne, hr_pre]
+      have hroots_out : σ_out.roots o = 1 := by simp [σ_out, execAlloc, hne, hroots, hroot1]
+      have himm_false : r_pre.immortal = false := himm_pre.trans himm0
+      have hindeg_out : inDeg (σ_out.G_heap twoSlotTG) o = 0 := by
+        unfold inDeg at hindeg0 ⊢
+        apply List.length_eq_zero_iff.mpr
+        apply List.filter_eq_nil_iff.mpr
+        intro e he hd_dec
+        have hd : e.dst = o := of_decide_eq_true hd_dec
+        obtain ⟨re, hre, hs_e, hval_e, _⟩ := SafeState.mem_heapEdges_iff.mp he
+        simp only [σ_out, execAlloc] at hre
+        by_cases hsrc : e.src = nO
+        · subst hsrc; simp only [ite_true, Option.some.injEq] at hre; subst hre
+          simp [hs_e] at hval_e
+        · simp only [hsrc, ite_false] at hre
+          obtain ⟨_, rsrc0, hrsrc0, hty_s, _, hsl_s⟩ := hsurv e.src re hre
+          have he0 : e ∈ (σ.G_heap twoSlotTG).edges :=
+            SafeState.mem_heapEdges_iff.mpr ⟨rsrc0, hrsrc0, hty_s ▸ hs_e, hsl_s ▸ hval_e,
+              hd.symm ▸ hsub_live o ho_pre⟩
+          have hmem_f : e ∈ (σ.G_heap twoSlotTG).edges.filter (fun x => decide (x.dst = o)) :=
+            List.mem_filter.mpr ⟨he0, decide_eq_true hd⟩
+          have hnil0 : (σ.G_heap twoSlotTG).edges.filter (fun x => decide (x.dst = o)) = [] :=
+            List.length_eq_zero_iff.mp hindeg0
+          rw [hnil0] at hmem_f; cases hmem_f
+      have hrc_out : r_pre.rc = 1 := by
+        have hacc := hwf_out.i1_arc_accounting o r_pre hr_out himm_false
+        omega
+      refine ⟨fun x hx => ?_, fun heq => by cases heq; exact hne rfl⟩
+      cases hx
+      exact ⟨r_pre, hr_out, himm_false, hrc_out, hindeg_out, hroots_out, hhw_pre⟩
+  obs_equiv_full := by
+    intro fid args abi retTy σ₁ σ₂ extR wT nO nW σ₁' rv₁ wT₁' nO₁' nW₁' hwf₁ hwf₂ heq hor₁
+    obtain ⟨hfid, hargs, habi, hretTy, hreach_lt₁, hnowk₁, hfresh₁, hσ₁', hrv₁, hwT₁', hnO₁', hnW₁'⟩ := hor₁
+    subst hfid hargs habi hretTy hσ₁' hrv₁ hwT₁' hnO₁' hnW₁'
+    have hreq : ReachObsEquiv twoSlotTG σ₁ σ₂ := heq.toReachObsEquiv
+    have hreach_lt₂ : ∀ o, SafeState.Reach_heap twoSlotTG σ₂ o → o < nO :=
+      fun o hr2 => hreach_lt₁ o ((hreq.reach_iff o).mpr hr2)
+    have hnowk₂ : ∀ o r₂, SafeState.Reach_heap twoSlotTG σ₂ o → σ₂.heap o = some r₂ → r₂.hasWeak = false := by
+      intro o r₂ hr2 ho2
+      have hr1 := (hreq.reach_iff o).mpr hr2
+      have hs1 : (σ₁.heap o).isSome := (σ₁.heap_dom o).mpr hr1.1
+      cases ho1 : σ₁.heap o with
+      | none => simp [ho1] at hs1
+      | some r₁ =>
+        have ⟨_, _, _, _, hhw⟩ := heq.heap_obs o r₁ r₂ ho1 ho2
+        exact hhw.symm.trans (hnowk₁ o r₁ hr1 ho1)
+    have hfresh₂ : nO ∉ (allocCallPreHeap σ₂).liveIds := fun hm =>
+      Nat.lt_irrefl nO (hreach_lt₂ nO ((allocCallPreHeap_live_iff_reach hwf₂ nO).mp hm))
+    have hgc_eq : HeapWitnessEquiv twoSlotTG
+        (majorGC twoSlotTG (baseSurvivorOp twoSlotTG) σ₁).1
+        (majorGC twoSlotTG (baseSurvivorOp twoSlotTG) σ₂).1 :=
+      majorGC_heapWitnessEquiv (baseSurvivorOp twoSlotTG) (baseSurvivorOp twoSlotTG) hwf₁ hwf₂ heq
+    have hpre_eq : HeapWitnessEquiv twoSlotTG (allocCallPreHeap σ₁) (allocCallPreHeap σ₂) := by
+      obtain ⟨_, hroots1, _, _, hwk1, _, _, hwk_n1⟩ := allocCallPreHeap_spec hwf₁
+      obtain ⟨_, hroots2, _, _, hwk2, _, _, hwk_n2⟩ := allocCallPreHeap_spec hwf₂
+      obtain ⟨_, hhw1, _⟩ := clearWeakIfAny_wf (theorem_2_majorGC_sound (baseSurvivorOp twoSlotTG) hwf₁).wf'
+      obtain ⟨_, hhw2, _⟩ := clearWeakIfAny_wf (theorem_2_majorGC_sound (baseSurvivorOp twoSlotTG) hwf₂).wf'
+      have hlive_p1 : (allocCallPreHeap σ₁).liveIds = (majorGC twoSlotTG (baseSurvivorOp twoSlotTG) σ₁).1.liveIds := by
+        unfold allocCallPreHeap clearWeakIfAny; split <;> rfl
+      have hlive_p2 : (allocCallPreHeap σ₂).liveIds = (majorGC twoSlotTG (baseSurvivorOp twoSlotTG) σ₂).1.liveIds := by
+        unfold allocCallPreHeap clearWeakIfAny; split <;> rfl
+      refine {
+        live_iff := fun o => by rw [hlive_p1, hlive_p2]; exact hgc_eq.live_iff o
+        roots_eq := hroots1.trans (heq.roots_eq.trans hroots2.symm)
+        weakIds_iff := fun cb => (hwk1 cb).symm.trans ((heq.weakIds_iff cb).trans (hwk2 cb))
+        weakCB_eq := by
+          funext cb
+          by_cases hmem1 : cb ∈ (allocCallPreHeap σ₁).weakIds
+          · have hmem2 : cb ∈ (allocCallPreHeap σ₂).weakIds :=
+              (hwk2 cb).mp ((heq.weakIds_iff cb).mp ((hwk1 cb).mpr hmem1))
+            have hs1 : ((allocCallPreHeap σ₁).weakCB cb).isSome := ((allocCallPreHeap σ₁).weakCB_dom cb).mpr hmem1
+            have hs2 : ((allocCallPreHeap σ₂).weakCB cb).isSome := ((allocCallPreHeap σ₂).weakCB_dom cb).mpr hmem2
+            cases hc1 : (allocCallPreHeap σ₁).weakCB cb with
+            | none => simp [hc1] at hs1
+            | some wr1 =>
+              cases hc2 : (allocCallPreHeap σ₂).weakCB cb with
+              | none => simp [hc2] at hs2
+              | some wr2 =>
+                have ht1 := hwk_n1 cb wr1 hc1
+                have ht2 := hwk_n2 cb wr2 hc2
+                have hwc : wr1.weakCount = wr2.weakCount := by
+                  have hextract : ∀ (σ : SafeState) (w : WeakRecord),
+                      (clearWeakIfAny σ).weakCB cb = some w → ∃ w0, σ.weakCB cb = some w0 ∧ w.weakCount = w0.weakCount := by
+                    intro σ w hw; unfold clearWeakIfAny at hw
+                    by_cases he : σ.weakIds.isEmpty = true
+                    · simp only [he, ite_true] at hw; exact ⟨w, hw, rfl⟩
+                    · simp only [he, Bool.false_eq_true, ite_false, clearAllWeakRaw, Option.map_eq_some_iff] at hw
+                      obtain ⟨w0, hw0, rfl⟩ := hw; exact ⟨w0, hw0, rfl⟩
+                  obtain ⟨w01, hw01, hcnt1⟩ := hextract _ wr1 hc1
+                  obtain ⟨w02, hw02, hcnt2⟩ := hextract _ wr2 hc2
+                  rw [hgc_eq.weakCB_eq, hw02] at hw01; cases hw01
+                  exact hcnt1.trans hcnt2.symm
+                cases wr1; cases wr2
+                dsimp at ht1 ht2 hwc
+                subst ht1 ht2 hwc; rfl
+          · have hmem2 : cb ∉ (allocCallPreHeap σ₂).weakIds := fun hm2 =>
+              hmem1 ((hwk1 cb).mp ((heq.weakIds_iff cb).mpr ((hwk2 cb).mpr hm2)))
+            have hn1 : (allocCallPreHeap σ₁).weakCB cb = none := by
+              cases h : (allocCallPreHeap σ₁).weakCB cb with
+              | none => rfl
+              | some _ => exact absurd (((allocCallPreHeap σ₁).weakCB_dom cb).mp (by simp [h])) hmem1
+            have hn2 : (allocCallPreHeap σ₂).weakCB cb = none := by
+              cases h : (allocCallPreHeap σ₂).weakCB cb with
+              | none => rfl
+              | some _ => exact absurd (((allocCallPreHeap σ₂).weakCB_dom cb).mp (by simp [h])) hmem2
+            rw [hn1, hn2]
+        heap_obs := fun o r1 r2 hr1 hr2 => by
+          have hex : ∀ (σ : SafeState) (r : ObjRecord),
+              (clearWeakIfAny σ).heap o = some r →
+              ∃ rg, σ.heap o = some rg ∧ r.ty = rg.ty ∧ r.immortal = rg.immortal ∧ r.rc = rg.rc ∧ r.slots = rg.slots := by
+            intro σ r hr; unfold clearWeakIfAny at hr
+            by_cases he : σ.weakIds.isEmpty = true
+            · simp only [he, ite_true] at hr; exact ⟨r, hr, rfl, rfl, rfl, rfl⟩
+            · simp only [he, Bool.false_eq_true, ite_false, clearAllWeakRaw, Option.map_eq_some_iff] at hr
+              obtain ⟨rg, hrg, rfl⟩ := hr; exact ⟨rg, hrg, rfl, rfl, rfl, rfl⟩
+          obtain ⟨rg1, hrg1, hty1, him1, hrc1, hsl1⟩ := hex _ r1 hr1
+          obtain ⟨rg2, hrg2, hty2, him2, hrc2, hsl2⟩ := hex _ r2 hr2
+          obtain ⟨hty_g, him_g, hrc_g, hsl_g, _⟩ := hgc_eq.heap_obs o rg1 rg2 hrg1 hrg2
+          exact ⟨hty1.trans (hty_g.trans hty2.symm),
+                 him1.trans (him_g.trans him2.symm),
+                 fun hi => hrc1.trans ((hrc_g (him1 ▸ hi)).trans hrc2.symm),
+                 hsl1.trans (hsl_g.trans hsl2.symm),
+                 (hhw1 o r1 hr1).trans (hhw2 o r2 hr2).symm⟩
+      }
+    refine ⟨execAlloc twoSlotTG (allocCallPreHeap σ₂) nO hfresh₂ 1,
+      ⟨rfl, rfl, rfl, rfl, hreach_lt₂, hnowk₂, hfresh₂, rfl, rfl, rfl, rfl, rfl⟩,
+      execAlloc_heapWitnessEquiv hpre_eq hfresh₁ hfresh₂ 1⟩
+  obs_equiv_reach := by
+    intro fid args abi retTy σ₁ σ₂ extR wT nO nW σ₁' rv₁ wT₁' nO₁' nW₁' hwf₁ hwf₂ hreq _ hor₁
+    obtain ⟨hfid, hargs, habi, hretTy, hreach_lt₁, hnowk₁, hfresh₁, hσ₁', hrv₁, hwT₁', hnO₁', hnW₁'⟩ := hor₁
+    subst hfid hargs habi hretTy hσ₁' hrv₁ hwT₁' hnO₁' hnW₁'
+    have hreach_lt₂ : ∀ o, SafeState.Reach_heap twoSlotTG σ₂ o → o < nO :=
+      fun o hr2 => hreach_lt₁ o ((hreq.reach_iff o).mpr hr2)
+    have hnowk₂ : ∀ o r₂, SafeState.Reach_heap twoSlotTG σ₂ o → σ₂.heap o = some r₂ → r₂.hasWeak = false := by
+      intro o r₂ hr2 ho2
+      have hr1 := (hreq.reach_iff o).mpr hr2
+      have hs1 : (σ₁.heap o).isSome := (σ₁.heap_dom o).mpr hr1.1
+      cases ho1 : σ₁.heap o with
+      | none => simp [ho1] at hs1
+      | some r₁ =>
+        have ⟨_, _, _, hhw⟩ := hreq.reach_obs o hr1 r₁ r₂ ho1 ho2
+        exact hhw.symm.trans (hnowk₁ o r₁ hr1 ho1)
+    have hfresh₂ : nO ∉ (allocCallPreHeap σ₂).liveIds := fun hm =>
+      Nat.lt_irrefl nO (hreach_lt₂ nO ((allocCallPreHeap_live_iff_reach hwf₂ nO).mp hm))
+    obtain ⟨hwf_p1, _, _, _, _, _, _, _⟩ := allocCallPreHeap_spec hwf₁
+    obtain ⟨hwf_p2, _, _, _, _, _, _, _⟩ := allocCallPreHeap_spec hwf₂
+    have hpre_req : ReachObsEquiv twoSlotTG (allocCallPreHeap σ₁) (allocCallPreHeap σ₂) :=
+      (allocCallPreHeap_reachObsEquiv hwf₁ hnowk₁).symm.trans
+        (hreq.trans (allocCallPreHeap_reachObsEquiv hwf₂ hnowk₂))
+    refine ⟨execAlloc twoSlotTG (allocCallPreHeap σ₂) nO hfresh₂ 1,
+      ⟨rfl, rfl, rfl, rfl, hreach_lt₂, hnowk₂, hfresh₂, rfl, rfl, rfl, rfl, rfl⟩,
+      execAlloc_reachObsEquiv hwf_p1 hwf_p2 hpre_req hfresh₁ hfresh₂ 1⟩
+
+/-- `allocCallOracle` satisfies `CallOracleExtra` (`HeapSlotsTyped` preservation & weak-CB target stability). -/
+theorem allocCallOracle_extra : CallOracleExtra twoSlotTG twoSlotFS allocCallOracle where
+  preserves_slots_typed := by
+    intro fid args abi retTy σ extR wT nO nW σ' rv wT' nO' nW' hwf hst hor
+    obtain ⟨_, _, _, _, _, _, hfresh, hσ', _, _, _, _⟩ := hor
+    subst hσ'
+    obtain ⟨hwf_pre, _, _, _, _, _, hsurv, _⟩ := allocCallPreHeap_spec hwf
+    have hst_pre : HeapSlotsTyped twoSlotTG twoSlotFS (allocCallPreHeap σ) :=
+      heapSlotsTyped_of_surv hst hwf_pre
+        (fun o r' hr' => by obtain ⟨_, r0, hr0, hty, _, _⟩ := hsurv o r' hr'; exact ⟨r0, hr0, hty⟩)
+        (fun o r r' s hv hr hr' hrs' => by
+          obtain ⟨_, r0, hr0, _, _, hsl⟩ := hsurv o r' hr'
+          rw [hr] at hr0; cases hr0; exact Or.inr (hsl ▸ hrs'))
+    intro o r' s hv T_slot ho' hslotT hr's
+    simp only [execAlloc] at ho'
+    by_cases hxo : o = nO
+    · subst hxo
+      simp only [ite_true, Option.some.injEq] at ho'; subst ho'
+      by_cases hs_mem : s ∈ twoSlotTG.strongSlots 1
+      · simp only [hs_mem, ite_true, Option.some.injEq] at hr's
+        exact Or.inl hr's.symm
+      · simp [hs_mem] at hr's
+    · simp only [hxo, ite_false] at ho'
+      rcases hst_pre o r' s hv T_slot ho' hslotT hr's with rfl | ⟨v, rfl, hty_v⟩
+      · exact Or.inl rfl
+      · right; refine ⟨v, rfl, ?_⟩
+        have hv_ne : v ≠ nO := fun heq => by
+          subst heq
+          have hs_mem : s ∈ twoSlotTG.strongSlots r'.ty :=
+            (twoSlotFS.slotTy_dom r'.ty s).mp (by simp [hslotT])
+          exact hfresh (hwf_pre.i3_heap_closure o r' s v ho' hs_mem hr's)
+        cases T_slot with
+        | nominal T =>
+          obtain ⟨rv, hrv, hsub⟩ := hty_v
+          exact ⟨rv, by simp [execAlloc, hv_ne, hrv], hsub⟩
+        | openAny =>
+          obtain ⟨rv, hrv⟩ := hty_v
+          exact ⟨rv, by simp [execAlloc, hv_ne, hrv]⟩
+        | _ => exact hty_v
+  weakCB_target_stable := by
+    intro fid args abi retTy σ extR wT nO nW σ' rv wT' nO' nW' hwf hor cb wr' o _ hcb' htar'
+    obtain ⟨_, _, _, _, _, _, _, rfl, _, _, _, _⟩ := hor
+    obtain ⟨_, _, _, _, _, _, _, hwk_none⟩ := allocCallPreHeap_spec hwf
+    simp only [execAlloc] at hcb'
+    rw [hwk_none cb wr' hcb'] at htar'; cases htar'
+
+/-- `allocCallOracle` satisfies the revised observable-set `CallOracleIsoSound` contract! -/
+theorem allocCallOracle_isoSound : CallOracleIsoSound twoSlotTG allocCallOracle where
+  obs_iso_reach := by
+    intro fid args₁ abi retTy σ₁ σ₂ extR₁ extR₂ wT₁ wT₂ nO₁ nO₂ nW₁ nW₂
+      σ₁' rv₁ wT₁' nO₁' nW₁' ρ obs
+      hwf₁ hwf₂ hlive₁ hlive₂ hext_b₁ hext_b₂ hobs hiso hext_iso _ hor₁
+    obtain ⟨hfid, hargs, habi, hretTy, hreach_lt₁, hnowk₁, hfresh₁, hσ₁', hrv₁, _, hnO₁', _⟩ := hor₁
+    rw [hfid, hargs, habi, hretTy, hσ₁', hrv₁, hnO₁']
+    refine ?_
+    have hreach_lt₂ : ∀ o₂, SafeState.Reach_heap twoSlotTG σ₂ o₂ → o₂ < nO₂ :=
+      fun o₂ hr2 => hlive₂ o₂ hr2.1
+    have hnowk₂ : ∀ o₂ r₂, SafeState.Reach_heap twoSlotTG σ₂ o₂ → σ₂.heap o₂ = some r₂ → r₂.hasWeak = false := by
+      intro o₂ r₂ hr2 ho2
+      have hr1 : SafeState.Reach_heap twoSlotTG σ₁ (ρ.bwd o₂) :=
+        (hiso.reach_iso (ρ.bwd o₂)).mpr (by simpa [ρ.right_inv] using hr2)
+      have hs1 : (σ₁.heap (ρ.bwd o₂)).isSome := (σ₁.heap_dom _).mpr hr1.1
+      cases ho1 : σ₁.heap (ρ.bwd o₂) with
+      | none => simp [ho1] at hs1
+      | some r₁ =>
+        have ho2' : σ₂.heap (ρ.fwd (ρ.bwd o₂)) = some r₂ := by simpa [ρ.right_inv] using ho2
+        have ⟨_, _, _, hhw⟩ := hiso.reach_obs_iso (ρ.bwd o₂) hr1 r₁ r₂ ho1 ho2'
+        exact hhw.symm.trans (hnowk₁ (ρ.bwd o₂) r₁ hr1 ho1)
+    have hfresh₂ : nO₂ ∉ (allocCallPreHeap σ₂).liveIds := fun hm =>
+      Nat.lt_irrefl nO₂ (hreach_lt₂ nO₂ ((allocCallPreHeap_live_iff_reach hwf₂ nO₂).mp hm))
+    obtain ⟨hwf_p1, _, hsub_p1, _, _, _, _, _⟩ := allocCallPreHeap_spec hwf₁
+    obtain ⟨hwf_p2, _, hsub_p2, _, _, _, _, _⟩ := allocCallPreHeap_spec hwf₂
+    let ρ' := ρ.extendFresh nO₁ nO₂
+    have hmap : ρ'.fwd nO₁ = nO₂ := ρ.extendFresh_apply_fresh nO₁ nO₂
+    have hpre_iso : ReachObsIso twoSlotTG ρ (allocCallPreHeap σ₁) (allocCallPreHeap σ₂) :=
+      ReachObsIso.of_right_equiv
+        (ReachObsIso.of_left_equiv (allocCallPreHeap_reachObsEquiv hwf₁ hnowk₁).symm hiso)
+        (allocCallPreHeap_reachObsEquiv hwf₂ hnowk₂)
+    have hiso_out : ReachObsIso twoSlotTG ρ'
+        (execAlloc twoSlotTG (allocCallPreHeap σ₁) nO₁ hfresh₁ 1)
+        (execAlloc twoSlotTG (allocCallPreHeap σ₂) nO₂ hfresh₂ 1) :=
+      execAlloc_reachObsIso hwf_p1 hwf_p2 hpre_iso hfresh₁ hfresh₂ 1
+    have hext0_1 : extR₁ nO₁ = 0 := by
+      cases h : extR₁ nO₁ with
+      | zero => rfl
+      | succ k => exact False.elim (Nat.lt_irrefl nO₁ (hext_b₁ nO₁ (by omega)))
+    have hext0_2 : extR₂ nO₂ = 0 := by
+      cases h : extR₂ nO₂ with
+      | zero => rfl
+      | succ k => exact False.elim (Nat.lt_irrefl nO₂ (hext_b₂ nO₂ (by omega)))
+    have hext_iso' : ∀ x, extR₁ x = extR₂ (ρ'.fwd x) := by
+      intro x
+      by_cases hx1 : x = nO₁
+      · subst hx1; rw [hmap, hext0_1, hext0_2]
+      · by_cases hx2 : ρ.fwd x = nO₂
+        · have h1 : extR₁ x = 0 := by rw [hext_iso x, hx2, hext0_2]
+          have h2 : ρ'.fwd x = ρ.fwd nO₁ := by
+            simp [ρ', ObjRenaming.extendFresh, ObjRenaming.comp, ObjRenaming.swap, hx2]
+          rw [h1, h2, ← hext_iso nO₁, hext0_1]
+        · rw [ρ.extendFresh_apply_other hx1 hx2]; exact hext_iso x
+    have hfix_obs : ∀ o, obs o → ρ'.fwd o = ρ.fwd o := by
+      intro o ho
+      obtain ⟨hlt1, hlt2⟩ := hobs o ho
+      exact ρ.extendFresh_apply_other (Nat.ne_of_lt hlt1) (Nat.ne_of_lt hlt2)
+    refine ⟨execAlloc twoSlotTG (allocCallPreHeap σ₂) nO₂ hfresh₂ 1, wT₂, nO₂ + 1, nW₂, ρ',
+      ?_, hiso_out, hext_iso', hfix_obs, Nat.le_succ nO₁, Nat.le_succ nO₂, ?_, ?_⟩
+    · simp only [List.map_nil, CoreVal.rename, hmap]
+      exact ⟨rfl, rfl, rfl, rfl, hreach_lt₂, hnowk₂, hfresh₂, rfl, rfl, rfl, rfl, rfl⟩
+    · intro o ho
+      simp only [execAlloc, List.mem_cons] at ho
+      rcases ho with ho_eq | ho_p
+      · rw [ho_eq]; exact Nat.lt_succ_self nO₁
+      · exact Nat.lt_succ_of_lt (hlive₁ o (hsub_p1 o ho_p))
+    · intro o ho
+      simp only [execAlloc, List.mem_cons] at ho
+      rcases ho with ho_eq | ho_p
+      · rw [ho_eq]; exact Nat.lt_succ_self nO₂
+      · exact Nat.lt_succ_of_lt (hlive₂ o (hsub_p2 o ho_p))
+
+private theorem allocCallPreHeap_initState : allocCallPreHeap initState = initState := by
+  have hmaj : (majorGC twoSlotTG (baseSurvivorOp twoSlotTG) initState).1 = initState := by
+    have hlen : initState.liveIds.length + 1 = 1 := rfl
+    have hempty : initState.sNew = [] ∧ initState.sOld = [] := ⟨rfl, rfl⟩
+    change (majorGCFuel twoSlotTG (baseSurvivorOp twoSlotTG) (initState.liveIds.length + 1) initState).1 = initState
+    rw [hlen]; unfold majorGCFuel
+    simp only [hempty, and_self, ite_true]
+    rfl
+  unfold allocCallPreHeap
+  rw [hmaj]
+  rfl
+
+private theorem allocCallPreHeap_twoObjHeap0 : allocCallPreHeap twoObjHeap0 = twoObjHeap0 := by
+  have hmaj : (majorGC twoSlotTG (baseSurvivorOp twoSlotTG) twoObjHeap0).1 = twoObjHeap0 := by
+    have hlen : twoObjHeap0.liveIds.length + 1 = 2 := by decide
+    have hempty : twoObjHeap0.sNew = [] ∧ twoObjHeap0.sOld = [] := ⟨by decide, by decide⟩
+    change (majorGCFuel twoSlotTG (baseSurvivorOp twoSlotTG) (twoObjHeap0.liveIds.length + 1) twoObjHeap0).1 = twoObjHeap0
+    rw [hlen]; unfold majorGCFuel
+    simp only [hempty, and_self, ite_true]
+    rfl
+  unfold allocCallPreHeap
+  rw [hmaj]
+  rfl
+
+/-- **Direct Resolution of the Audit 171624 p. 3 Empty-Heap `swap(0, 1)` Conflict**:
+    On `σ₁ = σ₂ = initState`, `extR₁ = extR₂ = 0`, `args = []`, `nO₁ = nO₂ = 1`, and
+    `ρ = ObjRenaming.swap 0 1` (`obs = ∅`), `allocCallOracle` allocates and returns `.ptr 1` on the
+    left, and `allocCallOracle_isoSound` produces an injective bijection `ρ'` matching `.ptr 1` on the
+    right (`ρ'.fwd 1 = 1`, with `ρ'.fwd 0 = 0`, avoiding the old `o < nO₁` injectivity clash!). -/
+theorem allocCallOracle_resolves_audit_swap01_empty_heap :
+    let hfresh1 : (1 : ObjId) ∉ (allocCallPreHeap initState).liveIds := by
+      rw [allocCallPreHeap_initState]; decide
+    let σ₁' := execAlloc twoSlotTG (allocCallPreHeap initState) 1 hfresh1 1
+    allocCallOracle 0 [] allocCallAbi (.nominal 1)
+      (initState, fun _ => 0, fun _ => none, 1, 0) (σ₁', .ptr 1, fun _ => none, 2, 0) ∧
+    ∃ σ₂' wT₂' nO₂' nW₂' ρ',
+      allocCallOracle 0 ([] : List CoreVal) allocCallAbi (.nominal 1)
+        (initState, fun _ => 0, fun _ => none, 1, 0)
+        (σ₂', CoreVal.ptr (ρ'.fwd 1), wT₂', nO₂', nW₂') ∧
+      ReachObsIso twoSlotTG ρ' σ₁' σ₂' ∧
+      ρ'.fwd 1 = 1 ∧
+      ρ'.fwd 0 ≠ 1 := by
+  intro hfresh1 σ₁'
+  have hno_reach : ∀ o, ¬ SafeState.Reach_heap twoSlotTG initState o := by
+    intro o ⟨hl, _, _, _⟩; cases hl
+  have hcall1 : allocCallOracle 0 [] allocCallAbi (.nominal 1)
+      (initState, fun _ => 0, fun _ => none, 1, 0) (σ₁', .ptr 1, fun _ => none, 2, 0) :=
+    ⟨rfl, rfl, rfl, rfl, fun o hr => False.elim (hno_reach o hr),
+     fun o _ hr _ => False.elim (hno_reach o hr), hfresh1, rfl, rfl, rfl, rfl, rfl⟩
+  refine ⟨hcall1, ?_⟩
+  have hiso0 : ReachObsIso twoSlotTG (ObjRenaming.swap 0 1) initState initState := {
+    roots_iso := fun _ => rfl
+    reach_iso := fun o => ⟨fun hr => False.elim (hno_reach o hr),
+                           fun hr => False.elim (hno_reach _ hr)⟩
+    reach_obs_iso := fun o hr => False.elim (hno_reach o hr)
+  }
+  obtain ⟨σ₂', wT₂', nO₂', nW₂', ρ', hcall2, hiso', _, _, _, _, _, _⟩ :=
+    allocCallOracle_isoSound.obs_iso_reach 0 [] allocCallAbi (.nominal 1)
+      initState initState (fun _ => 0) (fun _ => 0) (fun _ => none) (fun _ => none)
+      1 1 0 0 σ₁' (.ptr 1) (fun _ => none) 2 0 (ObjRenaming.swap 0 1) (fun _ => False)
+      initState_wf_twoSlotTG initState_wf_twoSlotTG
+      (fun _ h => by cases h) (fun _ h => by cases h)
+      (fun _ h => by omega) (fun _ h => by omega)
+      (fun _ h => False.elim h) hiso0 (fun _ => rfl) (fun _ h => by cases h) hcall1
+  simp only [List.map_nil, CoreVal.rename] at hcall2
+  have hfwd1 : ρ'.fwd 1 = 1 := by
+    obtain ⟨_, _, _, _, _, _, _, _, hrv2, _, _, _⟩ := hcall2
+    exact CoreVal.ptr.inj hrv2
+  have hne0 : ρ'.fwd 0 ≠ 1 := by
+    intro heq
+    cases (ρ'.fwd_injective (heq.trans hfwd1.symm))
+  exact ⟨σ₂', wT₂', nO₂', nW₂', ρ', hcall2, hiso', hfwd1, hne0⟩
+
+/-- **Non-Trivial Strong-Fragment Function Containing an External Allocating Call (`allocCallStrongFn`, Audit 171624 p. 3)**:
+    ```
+    0: r0 = alloc(Node)                                                            -- Local Alloc (`obs` non-empty at Call!)
+    1: r1 = call 0 [] allocCallAbi                                                 -- 0-arg external Call returning fresh `Node`
+    2: r0.0 = r1 [copy, elide (freshDisjoint ⟨0, 0⟩ uniqueReceiverDistinctOwner)]  -- Elided FieldStore linking `r0.0 = r1`
+    3: release(r0)                                                                 -- Release `r0` (`r1` survives!)
+    T: ret r1                                                                      -- Return pointer `r1` produced by `Call`!
+    ``` -/
+def allocCallStrongFn : CoreFunction where
+  params := []
+  retTy := .nominal 1
+  retOwn := .owned
+  blocks := [
+    { params := []
+      insts := [
+        ⟨some 0, .nominal 1, .alloc 1, 0, 1⟩,
+        ⟨some 1, .nominal 1, .call 0 [] allocCallAbi, 1, 2⟩,
+        ⟨none, .scalar, .fieldStore (.reg 0) 0 (.reg 1) .copy
+          (.elide ⟨.reg 0, .reg 1, 2, .freshDisjoint ⟨0, 0⟩ .uniqueReceiverDistinctOwner⟩), 2, 3⟩,
+        ⟨none, .scalar, .release (.reg 0), 3, 4⟩
+      ]
+      term := .ret (.reg 1) }
+  ]
+  numRegs := 2
+  regTy := fun _ => .nominal 1
+  regDef := fun r =>
+    if r == 0 then some (.inst ⟨0, 0⟩)
+    else if r == 1 then some (.inst ⟨0, 1⟩)
+    else none
+  dom := fun b => if b == 0 then [0] else []
+  linIn := fun _ _ => .uninit
+
+/-- `allocCallStrongFn` passes the full static checker `checkFunction` (R1–R8) by kernel computation. -/
+theorem allocCallStrongFn_checked :
+    checkFunction twoSlotTG twoSlotFS allocCallStrongFn = true := by
+  decide
+
+/-- `allocCallStrongFn` lies syntactically in the strong fragment (`IsStrongFragmentFn = true`). -/
+theorem allocCallStrongFn_strong :
+    IsStrongFragmentFn allocCallStrongFn = true := by
+  decide
+
+/-- Entry execution state for `allocCallStrongFn` parameterized by initial allocator watermark `nO`. -/
+def allocCallInitExecAt (nO : ObjId) : ExecState where
+  blk := 0
+  idx := 0
+  regs := fun _ => none
+  ownedMult := fun _ => 0
+  extRoots := fun _ => 0
+  weakTys := fun _ => none
+  heap := initState
+  nextObj := nO
+  nextWeak := 0
+  returned := none
+
+def allocCallInitExec : ExecState := allocCallInitExecAt 0
+
+theorem allocCallInitExecAt_initFrameInv (nO : ObjId) :
+    InitFrameInv twoSlotTG twoSlotFS allocCallStrongFn (allocCallInitExecAt nO) where
+  pc_entry := ⟨rfl, rfl, rfl⟩
+  wf := initState_wf_twoSlotTG
+  weak_flag := fun _ _ _ _ h => by simp [allocCallInitExecAt, initState] at h
+  heap_slots_typed := fun _ _ _ _ _ h => by simp [allocCallInitExecAt, initState] at h
+  fresh_bounds := ⟨(fun _ h => by simp [allocCallInitExecAt, initState] at h),
+                   (fun _ h => by simp [allocCallInitExecAt, initState] at h)⟩
+  regs_bounded := ⟨(fun _ _ _ h => by cases h), (fun _ _ _ h => by cases h)⟩
+  weakTys_ok := fun _ _ _ h => by simp [allocCallInitExecAt, initState] at h
+  root_partition := fun o => by
+    change initState.roots o = 0 + regRootCount allocCallStrongFn (fun _ => none) (fun _ => 0) o
+    simp [initState, regRootCount, allocCallStrongFn]
+    decide
+  params_init := fun _ _ hp => by simp [allocCallStrongFn] at hp
+  zeroInit_init := fun r hr hz => by
+    have : r = 0 ∨ r = 1 := by dsimp [allocCallStrongFn] at hr; omega
+    rcases this with rfl | rfl <;> cases hz
+  nonparam_init := fun r hr _ => by
+    refine ⟨rfl, fun hz => ?_, fun _ => rfl⟩
+    have : r = 0 ∨ r = 1 := by dsimp [allocCallStrongFn] at hr; omega
+    rcases this with rfl | rfl <;> cases hz
+
+/-- **Fix-4A P0-2 Headline Theorem — Bidirectional Schedule-Following Theorem 12 Instantiation &
+    Return-Pointer Isomorphism on `allocCallStrongFn` (`allocCallStrongFn_theorem12_instantiation`)**:
+    Instantiates `theorem_2B_checked_async_gc_obs_iso_sched_bi` and `theorem_2B_checked_strong_async_obs_set_eq`
+    on `allocCallStrongFn` under `allocCallOracle` across arbitrary `InitFrameInv` entry states `(st₁₀, st₂₀)`
+    related by ANY entry bijection `ρ₀ : ObjRenaming` (including `nO₁ = nO₂ = 1, ρ₀ = swap 0 1`!),
+    proving BOTH directions (`checked → forced` and `forced → checked`), full `rightSched` schedule
+    adherence, AND **explicit return-pointer isomorphism**:
+    `∀ o₁, (tr₁.getLast hne₁).returned = some (.ptr o₁) ↔ (tr₂.getLast hne₂).returned = some (.ptr (ρ_final.fwd o₁))`! -/
+theorem allocCallStrongFn_theorem12_instantiation
+    {st₁₀ st₂₀ : ExecState} {ρ₀ : ObjRenaming}
+    (hinit₁ : InitFrameInv twoSlotTG twoSlotFS allocCallStrongFn st₁₀)
+    (hinit₂ : InitFrameInv twoSlotTG twoSlotFS allocCallStrongFn st₂₀)
+    (hinit_iso : ExecReachObsIsoFn twoSlotTG allocCallStrongFn ρ₀ st₁₀ st₂₀) :
+    -- (1) Checked → Forced with explicit return-pointer isomorphism:
+    (∀ (tr₁ : List ExecState),
+      CoreTrace twoSlotTG allocCallOracle true allocCallStrongFn tr₁ →
+      tr₁.head? = some st₁₀ →
+      ∀ (rightSched : Nat → List (Bool × SurvivorOperator twoSlotTG)),
+      ∃ tr₂ ρ_final,
+        CoreTrace twoSlotTG allocCallOracle false allocCallStrongFn tr₂ ∧
+        tr₂.head? = some st₂₀ ∧
+        AsyncGCIsoTraceFollowsSched twoSlotTG allocCallOracle true false allocCallStrongFn
+          rightSched tr₁ tr₂ ρ_final ∧
+        FollowsRightSchedule twoSlotTG allocCallOracle true false allocCallStrongFn
+          rightSched tr₁ tr₂ ∧
+        (∀ k (hk : k < tr₂.length),
+          FrameInv twoSlotTG twoSlotFS allocCallStrongFn tr₂[k] ∧
+          WF twoSlotTG tr₂[k].heap ∧ ExecObjBoundedFn allocCallStrongFn tr₂[k]) ∧
+        ∃ (hne₁ : tr₁ ≠ []) (hne₂ : tr₂ ≠ []),
+          ExecReachObsIsoFn twoSlotTG allocCallStrongFn ρ_final
+            (tr₁.getLast hne₁) (tr₂.getLast hne₂) ∧
+          (∀ o₁ : ObjId,
+            (tr₁.getLast hne₁).returned = some (.ptr o₁) ↔
+            (tr₂.getLast hne₂).returned = some (.ptr (ρ_final.fwd o₁)))) ∧
+    -- (2) Forced → Checked with explicit return-pointer isomorphism:
+    (∀ (tr₁ : List ExecState),
+      CoreTrace twoSlotTG allocCallOracle false allocCallStrongFn tr₁ →
+      tr₁.head? = some st₁₀ →
+      ∀ (rightSched : Nat → List (Bool × SurvivorOperator twoSlotTG)),
+      ∃ tr₂ ρ_final,
+        CoreTrace twoSlotTG allocCallOracle true allocCallStrongFn tr₂ ∧
+        tr₂.head? = some st₂₀ ∧
+        AsyncGCIsoTraceFollowsSched twoSlotTG allocCallOracle false true allocCallStrongFn
+          rightSched tr₁ tr₂ ρ_final ∧
+        FollowsRightSchedule twoSlotTG allocCallOracle false true allocCallStrongFn
+          rightSched tr₁ tr₂ ∧
+        (∀ k (hk : k < tr₂.length),
+          FrameInv twoSlotTG twoSlotFS allocCallStrongFn tr₂[k] ∧
+          WF twoSlotTG tr₂[k].heap ∧ ExecObjBoundedFn allocCallStrongFn tr₂[k]) ∧
+        ∃ (hne₁ : tr₁ ≠ []) (hne₂ : tr₂ ≠ []),
+          ExecReachObsIsoFn twoSlotTG allocCallStrongFn ρ_final
+            (tr₁.getLast hne₁) (tr₂.getLast hne₂) ∧
+          (∀ o₁ : ObjId,
+            (tr₁.getLast hne₁).returned = some (.ptr o₁) ↔
+            (tr₂.getLast hne₂).returned = some (.ptr (ρ_final.fwd o₁)))) ∧
+    -- (3) Exact bidirectional strong observation-set equality:
+    (∀ obs : StrongExecObs,
+      StrongAsyncObsSet twoSlotTG allocCallOracle true allocCallStrongFn st₁₀ obs ↔
+      StrongAsyncObsSet twoSlotTG allocCallOracle false allocCallStrongFn st₂₀ obs) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro tr₁ ht₁ hhd₁ rightSched
+    have htr0 : tr₁[0]'(ht₁.nonempty) = st₁₀ := by
+      have hne := ht₁.nonempty
+      cases tr₁ with | nil => simp at hne | cons a t => simp at hhd₁; exact hhd₁
+    obtain ⟨tr₂, ρ_final, ht₂, hhd₂, hsched, hfol, _, hinv₂, hne₁, hne₂, hlast_iso, _, _⟩ :=
+      theorem_2B_checked_async_gc_obs_iso_sched_bi (em₁ := true) (em₂ := false)
+        allocCallStrongFn_checked allocCallStrongFn_strong twoSlotFS_strongSlotsTyped
+        allocCallOracle_sound allocCallOracle_extra allocCallOracle_isoSound
+        ht₁ (htr0.symm ▸ hinit₁) hinit₂ (htr0.symm ▸ hinit_iso) rightSched
+    exact ⟨tr₂, ρ_final, ht₂, hhd₂, hsched, hfol, hinv₂, hne₁, hne₂, hlast_iso,
+      fun o₁ => hlast_iso.returned_ptr_iff o₁⟩
+  · intro tr₁ ht₁ hhd₁ rightSched
+    have htr0 : tr₁[0]'(ht₁.nonempty) = st₁₀ := by
+      have hne := ht₁.nonempty
+      cases tr₁ with | nil => simp at hne | cons a t => simp at hhd₁; exact hhd₁
+    obtain ⟨tr₂, ρ_final, ht₂, hhd₂, hsched, hfol, _, hinv₂, hne₁, hne₂, hlast_iso, _, _⟩ :=
+      theorem_2B_checked_async_gc_obs_iso_sched_bi (em₁ := false) (em₂ := true)
+        allocCallStrongFn_checked allocCallStrongFn_strong twoSlotFS_strongSlotsTyped
+        allocCallOracle_sound allocCallOracle_extra allocCallOracle_isoSound
+        ht₁ (htr0.symm ▸ hinit₁) hinit₂ (htr0.symm ▸ hinit_iso) rightSched
+    exact ⟨tr₂, ρ_final, ht₂, hhd₂, hsched, hfol, hinv₂, hne₁, hne₂, hlast_iso,
+      fun o₁ => hlast_iso.returned_ptr_iff o₁⟩
+  · exact theorem_2B_checked_strong_async_obs_set_eq
+      allocCallStrongFn_checked allocCallStrongFn_strong twoSlotFS_strongSlotsTyped
+      allocCallOracle_sound allocCallOracle_extra allocCallOracle_isoSound
+      hinit₁ hinit₂ hinit_iso
+
+/-- **Non-Vacuous Concrete Execution Witness on `allocCallStrongFn` with Non-Empty Right GC Schedule**:
+    Constructs an explicit terminating 6-state checked execution of `allocCallStrongFn`
+    (`Alloc(0)` → external `Call` allocating `ptr(1)` while `r0 = ptr(0)` is live in `obs` →
+    elided `FieldStore` `0.0 = 1` → `Release(0)` → `Ret(1)`), instantiates Theorem 12 with
+    non-empty right GC burst `[MinorGC, MajorGC]` immediately after the elided store, and proves
+    left returns `some (.ptr 1)` while right returns `some (.ptr (ρ_final.fwd 1))`! -/
+theorem allocCallStrongFn_concrete_trace_witness :
+    let rightSched : Nat → List (Bool × SurvivorOperator twoSlotTG) :=
+      fun k => if k == 3 then [(false, baseSurvivorOp twoSlotTG), (true, baseSurvivorOp twoSlotTG)] else []
+    ∃ (tr₁ tr₂ : List ExecState) (ρ_final : ObjRenaming),
+      CoreTrace twoSlotTG allocCallOracle true allocCallStrongFn tr₁ ∧
+      CoreTrace twoSlotTG allocCallOracle false allocCallStrongFn tr₂ ∧
+      tr₁.head? = some allocCallInitExec ∧
+      tr₂.head? = some allocCallInitExec ∧
+      tr₁.length = 6 ∧
+      AsyncGCIsoTraceFollowsSched twoSlotTG allocCallOracle true false allocCallStrongFn
+        rightSched tr₁ tr₂ ρ_final ∧
+      ∃ (hne₁ : tr₁ ≠ []) (hne₂ : tr₂ ≠ []),
+        (tr₁.getLast hne₁).returned = some (.ptr 1) ∧
+        (tr₂.getLast hne₂).returned = some (.ptr (ρ_final.fwd 1)) := by
+  intro rightSched
+  let st0 := allocCallInitExec
+  let st1 : ExecState :=
+    { st0 with
+      idx := 1, regs := setReg st0.regs 0 (.ptr 0), ownedMult := setMult st0.ownedMult 0 1,
+      heap := twoObjHeap0, nextObj := 1 }
+  let st2 : ExecState :=
+    { st1 with
+      idx := 2
+      regs := stepCallRegs st1.regs (some 1) (.ptr 1)
+      ownedMult := stepCallMult allocCallStrongFn st1.ownedMult [] allocCallAbi (some 1) (.nominal 1)
+      heap := twoObjHeap1
+      nextObj := 2 }
+  let st3 : ExecState :=
+    { st2 with
+      idx := 3
+      ownedMult := stepFieldStoreMult allocCallStrongFn st2.ownedMult (.reg 1) .copy
+      heap := stepFieldStorePtrHeap twoSlotTG true st2.heap 0 0 (.ptr 1) .copy
+        (.elide ⟨.reg 0, .reg 1, 2, .freshDisjoint ⟨0, 0⟩ .uniqueReceiverDistinctOwner⟩) }
+  let st4 : ExecState :=
+    { st3 with
+      idx := 4
+      ownedMult := stepReleaseMult allocCallStrongFn st3.ownedMult (.reg 0)
+      heap := stepReleaseHeap twoSlotTG st3.heap (.ptr 0) }
+  let st5 : ExecState := { st4 with returned := some (.ptr 1) }
+  have hs0 : CoreStep twoSlotTG allocCallOracle true allocCallStrongFn st0 st1 :=
+    CoreStep.alloc rfl rfl rfl rfl rfl (by decide)
+  have hcall_step : allocCallOracle 0 [] allocCallAbi (.nominal 1)
+      (st1.heap, st1.extRoots, st1.weakTys, st1.nextObj, st1.nextWeak)
+      (twoObjHeap1, .ptr 1, st1.weakTys, 2, 0) := by
+    have hreach_sub : ∀ o, SafeState.Reach_heap twoSlotTG twoObjHeap0 o → o < 1 := by
+      intro o ⟨hl, _, _, _⟩
+      have : o ∈ ([0] : List ObjId) := hl
+      simp at this; subst this; decide
+    have hnowk : ∀ o r, SafeState.Reach_heap twoSlotTG twoObjHeap0 o →
+        twoObjHeap0.heap o = some r → r.hasWeak = false := by
+      intro o r ⟨hl, _, _, _⟩ hro
+      have : o = 0 := by have hm : o ∈ ([0] : List ObjId) := hl; simpa using hm
+      subst this
+      have : (twoObjHeap0.heap 0).map ObjRecord.hasWeak = some false := by decide
+      rw [hro] at this; exact Option.some.inj this
+    have hf1 : (1 : ObjId) ∉ (allocCallPreHeap twoObjHeap0).liveIds := by
+      rw [allocCallPreHeap_twoObjHeap0]; decide
+    refine ⟨rfl, rfl, rfl, rfl, hreach_sub, hnowk, hf1, ?_, rfl, rfl, rfl, rfl⟩
+    have heq_pre := allocCallPreHeap_twoObjHeap0
+    have : ∀ (s : SafeState) (h : s = twoObjHeap0) (hf : (1 : ObjId) ∉ s.liveIds),
+        execAlloc twoSlotTG s 1 hf 1 = twoObjHeap1 := by
+      intro s hs hf; subst hs
+      have : hf = (by decide : (1 : ObjId) ∉ twoObjHeap0.liveIds) := Subsingleton.elim _ _
+      rw [this]; rfl
+    exact (this (allocCallPreHeap twoObjHeap0) heq_pre hf1).symm
+  have hs1 : CoreStep twoSlotTG allocCallOracle true allocCallStrongFn st1 st2 :=
+    CoreStep.call (TG := twoSlotTG) (oracle := allocCallOracle) (elideMode := true)
+      (fn := allocCallStrongFn) (st := st1) (args := []) (argVals := [])
+      rfl rfl rfl rfl rfl (fun _ hi => by cases hi) hcall_step
+  have hs2 : CoreStep twoSlotTG allocCallOracle true allocCallStrongFn st2 st3 :=
+    CoreStep.fieldStorePtr (TG := twoSlotTG) (oracle := allocCallOracle) (elideMode := true)
+      (fn := allocCallStrongFn) (st := st2) rfl rfl rfl rfl rfl rfl
+  have hs3 : CoreStep twoSlotTG allocCallOracle true allocCallStrongFn st3 st4 :=
+    CoreStep.release (TG := twoSlotTG) (oracle := allocCallOracle) (elideMode := true)
+      (fn := allocCallStrongFn) (st := st3) rfl rfl rfl rfl rfl
+  have hs4 : CoreStep twoSlotTG allocCallOracle true allocCallStrongFn st4 st5 :=
+    CoreStep.ret rfl rfl rfl rfl rfl
+  let tr₁ := [st0, st1, st2, st3, st4, st5]
+  have ht₁ : CoreTrace twoSlotTG allocCallOracle true allocCallStrongFn tr₁ :=
+    CoreTrace.snoc (tr := [st0, st1, st2, st3])
+      (CoreTrace.snoc (tr := [st0, st1, st2])
+        (CoreTrace.snoc (tr := [st0, st1])
+          (CoreTrace.snoc (tr := [st0])
+            (CoreTrace.snoc (tr := []) (CoreTrace.single st0) hs0)
+            hs1) hs2) hs3) hs4
+  obtain ⟨h12_c2f, _, _⟩ := allocCallStrongFn_theorem12_instantiation
+    (allocCallInitExecAt_initFrameInv 0) (allocCallInitExecAt_initFrameInv 0)
+    (ExecReachObsIsoFn.refl twoSlotTG allocCallStrongFn allocCallInitExec)
+  obtain ⟨tr₂, ρ_final, ht₂, hhd₂, hsched, _, _, hne₁, hne₂, _, hptr_iff⟩ :=
+    h12_c2f tr₁ ht₁ rfl rightSched
+  have hret1 : (tr₁.getLast hne₁).returned = some (.ptr 1) := rfl
+  have hret2 : (tr₂.getLast hne₂).returned = some (.ptr (ρ_final.fwd 1)) := (hptr_iff 1).mp hret1
+  exact ⟨tr₁, tr₂, ρ_final, ht₁, ht₂, rfl, hhd₂, rfl, hsched, hne₁, hne₂, hret1, hret2⟩
+
+/-- Minimal 1-call wrapper `allocCallEmptyHeapFn` (`0: r0 = call 0 [] allocCallAbi; T: ret r0`)
+    executing the external allocating `Call` directly on the **exact Audit 171624 p. 3 entry state**
+    (empty heap, zero roots, zero args, `nO₁ = nO₂ = 1`, `ρ₀ = ObjRenaming.swap 0 1`)! -/
+def allocCallEmptyHeapFn : CoreFunction where
+  params := []
+  retTy := .nominal 1
+  retOwn := .owned
+  blocks := [
+    { params := []
+      insts := [
+        ⟨some 0, .nominal 1, .call 0 [] allocCallAbi, 0, 1⟩
+      ]
+      term := .ret (.reg 0) }
+  ]
+  numRegs := 1
+  regTy := fun _ => .nominal 1
+  regDef := fun r => if r == 0 then some (.inst ⟨0, 0⟩) else none
+  dom := fun b => if b == 0 then [0] else []
+  linIn := fun _ _ => .uninit
+
+theorem allocCallEmptyHeapFn_checked :
+    checkFunction twoSlotTG twoSlotFS allocCallEmptyHeapFn = true := by
+  decide
+
+theorem allocCallEmptyHeapFn_strong :
+    IsStrongFragmentFn allocCallEmptyHeapFn = true := by
+  decide
+
+theorem allocCallEmptyHeapFn_audit_swap01_trace_witness :
+    let st₁₀ : ExecState := { allocCallInitExec with nextObj := 1 }
+    let st₂₀ : ExecState := { allocCallInitExec with nextObj := 1 }
+    let rightSched : Nat → List (Bool × SurvivorOperator twoSlotTG) :=
+      fun k => if k == 1 then [(true, baseSurvivorOp twoSlotTG)] else []
+    ∃ (tr₁ tr₂ : List ExecState) (ρ_final : ObjRenaming),
+      CoreTrace twoSlotTG allocCallOracle true allocCallEmptyHeapFn tr₁ ∧
+      CoreTrace twoSlotTG allocCallOracle false allocCallEmptyHeapFn tr₂ ∧
+      tr₁.head? = some st₁₀ ∧
+      tr₂.head? = some st₂₀ ∧
+      AsyncGCIsoTraceFollowsSched twoSlotTG allocCallOracle true false allocCallEmptyHeapFn
+        rightSched tr₁ tr₂ ρ_final ∧
+      ∃ (hne₁ : tr₁ ≠ []) (hne₂ : tr₂ ≠ []),
+        (tr₁.getLast hne₁).returned = some (.ptr 1) ∧
+        (tr₂.getLast hne₂).returned = some (.ptr (ρ_final.fwd 1)) := by
+  intro st₁₀ st₂₀ rightSched
+  have hno_reach : ∀ o, ¬ SafeState.Reach_heap twoSlotTG initState o := by
+    intro o ⟨hl, _, _, _⟩; cases hl
+  have hinit1 : InitFrameInv twoSlotTG twoSlotFS allocCallEmptyHeapFn st₁₀ := {
+    pc_entry := ⟨rfl, rfl, rfl⟩
+    wf := initState_wf_twoSlotTG
+    weak_flag := fun _ _ _ _ h => by simp [st₁₀, allocCallInitExec, allocCallInitExecAt, initState] at h
+    heap_slots_typed := fun _ _ _ _ _ h => by simp [st₁₀, allocCallInitExec, allocCallInitExecAt, initState] at h
+    fresh_bounds := ⟨(fun _ h => by simp [st₁₀, allocCallInitExec, allocCallInitExecAt, initState] at h),
+                     (fun _ h => by simp [st₁₀, allocCallInitExec, allocCallInitExecAt, initState] at h)⟩
+    regs_bounded := ⟨(fun _ _ _ h => by cases h), (fun _ _ _ h => by cases h)⟩
+    weakTys_ok := fun _ _ _ h => by simp [st₁₀, allocCallInitExec, allocCallInitExecAt, initState] at h
+    root_partition := fun o => by
+      change initState.roots o = 0 + regRootCount allocCallEmptyHeapFn (fun _ => none) (fun _ => 0) o
+      simp [initState, regRootCount, allocCallEmptyHeapFn]
+    params_init := fun _ _ hp => by simp [allocCallEmptyHeapFn] at hp
+    zeroInit_init := fun r hr hz => by
+      have : r = 0 := by dsimp [allocCallEmptyHeapFn] at hr; omega
+      subst this; cases hz
+    nonparam_init := fun r hr _ => by
+      refine ⟨rfl, fun hz => ?_, fun _ => rfl⟩
+      have : r = 0 := by dsimp [allocCallEmptyHeapFn] at hr; omega
+      subst this; cases hz
+  }
+  have hiso0 : ExecReachObsIsoFn twoSlotTG allocCallEmptyHeapFn (ObjRenaming.swap 0 1) st₁₀ st₂₀ := {
+    blk_eq := rfl, idx_eq := rfl,
+    regs_iso := fun _ _ => rfl, ownedMult_eq := rfl,
+    extRoots_iso := fun _ => rfl, returned_iso := rfl,
+    heap_reach_iso := {
+      roots_iso := fun _ => rfl
+      reach_iso := fun _ => ⟨fun hr => False.elim (hno_reach _ hr),
+                             fun hr => False.elim (hno_reach _ hr)⟩
+      reach_obs_iso := fun _ hr => False.elim (hno_reach _ hr)
+    }
+  }
+  let hf1 : (1 : ObjId) ∉ (allocCallPreHeap initState).liveIds := by
+    rw [allocCallPreHeap_initState]; decide
+  let heap1 := execAlloc twoSlotTG (allocCallPreHeap initState) 1 hf1 1
+  let st1 : ExecState :=
+    { st₁₀ with
+      idx := 1
+      regs := stepCallRegs st₁₀.regs (some 0) (.ptr 1)
+      ownedMult := stepCallMult allocCallEmptyHeapFn st₁₀.ownedMult [] allocCallAbi (some 0) (.nominal 1)
+      heap := heap1
+      nextObj := 2 }
+  let st2 : ExecState := { st1 with returned := some (.ptr 1) }
+  have hcall : allocCallOracle 0 [] allocCallAbi (.nominal 1)
+      (st₁₀.heap, st₁₀.extRoots, st₁₀.weakTys, st₁₀.nextObj, st₁₀.nextWeak)
+      (heap1, .ptr 1, st₁₀.weakTys, 2, 0) :=
+    ⟨rfl, rfl, rfl, rfl, fun o hr => False.elim (hno_reach o hr),
+     fun o _ hr _ => False.elim (hno_reach o hr), hf1, rfl, rfl, rfl, rfl, rfl⟩
+  have hs0 : CoreStep twoSlotTG allocCallOracle true allocCallEmptyHeapFn st₁₀ st1 :=
+    CoreStep.call (TG := twoSlotTG) (oracle := allocCallOracle) (elideMode := true)
+      (fn := allocCallEmptyHeapFn) (st := st₁₀) (args := []) (argVals := [])
+      rfl rfl rfl rfl rfl (fun _ hi => by cases hi) hcall
+  have hs1 : CoreStep twoSlotTG allocCallOracle true allocCallEmptyHeapFn st1 st2 :=
+    CoreStep.ret rfl rfl rfl rfl rfl
+  let tr₁ := [st₁₀, st1, st2]
+  have ht₁ : CoreTrace twoSlotTG allocCallOracle true allocCallEmptyHeapFn tr₁ :=
+    CoreTrace.snoc (tr := [st₁₀]) (CoreTrace.snoc (tr := []) (CoreTrace.single st₁₀) hs0) hs1
+  obtain ⟨tr₂, ρ_final, ht₂, hhd₂, hsched, _, _, _, hne₁, hne₂, hlast_iso, _, _⟩ :=
+    theorem_2B_checked_async_gc_obs_iso_sched_bi (em₁ := true) (em₂ := false)
+      allocCallEmptyHeapFn_checked allocCallEmptyHeapFn_strong twoSlotFS_strongSlotsTyped
+      allocCallOracle_sound allocCallOracle_extra allocCallOracle_isoSound
+      ht₁ hinit1 hinit1 hiso0 rightSched
+  have hret1 : (tr₁.getLast hne₁).returned = some (.ptr 1) := rfl
+  have hret2 : (tr₂.getLast hne₂).returned = some (.ptr (ρ_final.fwd 1)) :=
+    (hlast_iso.returned_ptr_iff 1).mp hret1
+  exact ⟨tr₁, tr₂, ρ_final, ht₁, ht₂, rfl, hhd₂, hsched, hne₁, hne₂, hret1, hret2⟩
+
+end Fix4ASharedNinePairsAndAllocCallSection
 
 end SSCC.CoreIR

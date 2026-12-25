@@ -6713,11 +6713,11 @@ theorem theorem_5_13_dfs_fvs_full_instantiation {TG : TypeGraph} (oracle : DfsFv
 
 end Theorem3B_AntiInversion
 
-/-! ## 5.9 Machine-Checked Source-of-New-Roots Lemma & `S_new`-Only Lazy Backstop Alignment -/
+/-! ## 5.9 Stage A1.3 — Machine-Checked Source-of-New-Roots Lemma & `S_new`-Only Lazy Backstop Alignment -/
 
-section SourceOfNewRootsAndBackstop
+section StageA13SourceOfNewRootsAndBackstop
 
-/-- **Valid Safe-Point Program Step (`ValidProgramStep`, Theorem 5.12)**:
+/-- **Valid Safe-Point Program Step (`ValidProgramStep`, Stage A1.3 / Theorem 5.12)**:
     Every runtime mutator or collector step executable by an R8-checked program — covering:
     - `alloc`, `addRootAnchored` (requiring `SafeState.Reach_heap TG σ o_arg`, ruling out naked
       `AddRoot` resurrection of unreachable cycles), `dropRoot`,
@@ -7226,12 +7226,12 @@ theorem backstop_lazy_latch_crosses_threshold (L : Nat → Nat) (hL0 : L 0 ≥ 1
   · rw [(hall k_star hk_pos).2]
     exact decide_eq_true (Nat.le_refl k_star)
 
-end SourceOfNewRootsAndBackstop
+end StageA13SourceOfNewRootsAndBackstop
 
-/-! ## 5.10 Complete AI Scheduler State, Tightened Theorem 26(2b),
+/-! ## 5.10 Stage Fix-1A — Complete AI Scheduler State, Tightened Theorem 26(2b),
     `FullAIMajorSchedule`, 4-Step Backstop Divergence Regression, & Complete Theorem 30 Liveness Chain -/
 
-section AISchedulerAndLiveness
+section StageFix1ASchedulerAndLiveness
 
 /-! ### 5.10.1 Complete Runtime Scheduler State & Concrete Update Laws (`runtime_sscc.rs`, `runtime.rs`) -/
 
@@ -7465,7 +7465,7 @@ theorem minorGC_never_mutates_majorBackoff (st : AISchedulerState)
     1. If `S_old` was empty before `MinorGC` and becomes non-empty (`∅ → ≠∅`), `L_base := liveAfter`;
     2. If `S_old` is empty after `MinorGC`, `L_base := 0`;
     3. If `S_old` was non-empty before `MinorGC` AND stays non-empty (`≠∅ → ≠∅`), `L_base` is
-       **strictly preserved** — confirming `MinorGC` does NOT exclude the 4-step backstop-clock trajectory! -/
+       **strictly preserved** — confirming `MinorGC` does NOT exclude the Audit p. 5 trajectory! -/
 theorem minorGC_majorLiveBase_update_laws (st : AISchedulerState)
     (liveAfter : Nat) (sNewAfter minorBackoffEnabled : Bool)
     (reclaimed totalVisited : Nat) :
@@ -8013,9 +8013,9 @@ theorem theorem_26_2b_outermost_safepoint_req_eq_exec {TG : TypeGraph}
   unfold MajorRequestedAtAllocIdx MajorExecutedAtAllocIdx
   rw [hmaj_eq]
 
-/-! ### 5.10.3 Machine-Proved 4-Step Backstop-Clock Divergence Regression Theorem -/
+/-! ### 5.10.3 Machine-Proved 4-Step Backstop-Clock Divergence Regression Theorem (Audit p. 5) -/
 
-/-- Concrete 4-object post-Major state on `dir4bTG` modeling the 4-step backstop-clock heap mechanism:
+/-- Concrete 4-object post-Major state on `dir4bTG` modeling the Audit p. 5 heap mechanism:
     `0` (`a`), `1` (`b`) form the sole cycle `0 <-> 1` (`slot 0`); `2` (`t`) is the rooted target;
     `3` (`x`) represents the `N - 1` rooted acyclic cycle-capable objects.
     After synchronized `MajorGC`, Base keeps `sOld = [0, 1]` while DFS-FVS keeps `sOld = [0]`. -/
@@ -8189,7 +8189,7 @@ theorem ce26_postMajorState_wf (fvs : Bool) : WF dir4bTG (ce26_postMajorState fv
   }
 
 /-- **Concrete Heap-Level 4-Step Mechanism (`ce26_heap_4step_mechanism`)**:
-    Mechanizes Steps 1–4 directly on `SafeState` + `WF` + `execStoreCopy` +
+    Mechanizes Steps 1–4 of Audit p. 5 directly on `SafeState` + `WF` + `execStoreCopy` +
     `minorGC` + `execClearSlot` + `execDropRoot`:
     - Step 2 writes (`x.f = t`, `b.g = t`, barrier active): Base gets `sNew = [3]` (`+1`),
       while DFS-FVS gets `sNew = [1, 3]` (`+2`, extra witness `b = 1`!);
@@ -8436,8 +8436,8 @@ private theorem runCycleAllocs_empty_fvs (st0 : AISchedulerState) (L : Nat → N
       simp only [AISchedulerState.noteCycleAllocWitnessAI, Bool.false_eq_true, ite_false,
         Nat.add_assoc]
 
-/-- **4-Step Backstop-Clock Divergence Regression Theorem (`theorem_26_4step_backstop_clock_divergence`)**:
-    Machine-proves the full 4-step backstop-clock trajectory at exact scale `N = B_max = 2^20 = 1,048,576`,
+/-- **4-Step Backstop-Clock Divergence Regression Theorem (`theorem_26_4step_backstop_clock_divergence`, Audit p. 5)**:
+    Machine-proves the FULL Audit p. 5 trajectory at exact scale `N = B_max = 2^20 = 1,048,576`,
     `L_init = 2N = 2,097,152` using the exact concrete `AISchedulerState` runtime update laws
     (valid for EVERY `b_min b_maj_pre : Nat` and `minorBackoffEnabled : Bool`):
     1. **Step 1**: Synchronized `MajorGC` leaves identical `L_base = 2N`, identical `b_maj`,
@@ -8608,9 +8608,9 @@ theorem theorem_26_4step_backstop_clock_divergence (b_min b_maj_pre : Nat)
     rw [hT_bs, decide_eq_true (Nat.le_refl k_div)] at hBase_div
     exact hBase_div
 
-/-! ### 5.10.4 Complete Theorem 30 Liveness Proof Chain -/
+/-! ### 5.10.4 Complete Theorem 30 Liveness Proof Chain (Audit p. 6) -/
 
-/-- Unreachable ancestor set `U_o(σ) := {x ∈ U(σ) | x →*_{G_heap(σ)} o}` (`SPEC.md` §5.6). -/
+/-- Unreachable ancestor set `U_o(σ) := {x ∈ U(σ) | x →*_{G_heap(σ)} o}` (`SPEC.md` §5.6, Audit p. 6). -/
 def unreachAncestors (TG : TypeGraph) (σ : SafeState) (o : ObjId) (x : ObjId) : Prop :=
   SafeState.Unreachable TG σ x ∧ Reach (σ.G_heap TG) x o
 
@@ -9101,7 +9101,7 @@ private theorem validProgramStep_anchored_edges_and_isArc {TG : TypeGraph} {σ �
     refine ⟨fun e he => Or.inl (hs.sub.2 e he), fun x hUx' => ?_⟩
     exact ((hs.unreach_iff x).mp hUx').1.1
 
-/-- **Theorem 30 Step 1 (`validProgramStep_unreachAncestors_monotone`)**:
+/-- **Theorem 30 Step 1 (`validProgramStep_unreachAncestors_monotone`)** (Audit p. 6):
     Along ANY `ValidProgramStep TG σ σ'` from `WF TG σ` where `o` remains strongly unreachable
     (`Unreachable TG σ o` and `Unreachable TG σ' o`), the unreachable ancestor set `U_o` can ONLY
     shrink:
@@ -9137,7 +9137,7 @@ theorem validProgramStep_unreachAncestors_monotone {TG : TypeGraph} {σ σ' : Sa
       (List.mem_filter.mpr ⟨SafeState.isArc_mem_liveIds hs_Ua.1.1, decide_eq_true hs_Ua⟩)
       (fun hmem => hs_not_live' (List.mem_filter.mp hmem).1)
 
-/-- **Theorem 30 Step 1b (`unreachAncestors_eventually_stabilizes`)**:
+/-- **Theorem 30 Step 1b (`unreachAncestors_eventually_stabilizes`)** (Audit p. 6):
     On any trace of `ValidProgramStep`s where `o` is persistently strongly unreachable and stays
     live forever (`∀ t ≥ t0, o ∈ (state t).liveIds`), `U_o` monotonically shrinks and stabilizes
     at a finite step `t_star ≥ t0` after which NO vertex of `U_o(state t_star)` is ever deleted! -/
@@ -9193,7 +9193,7 @@ theorem unreachAncestors_eventually_stabilizes {TG : TypeGraph}
   exact ⟨t_star, ht_star, hconst, hiff,
     fun t ht x hx => SafeState.isArc_mem_liveIds ((hiff t ht x).mpr hx).1.1⟩
 
-/-- **Theorem 30 Step 2 (`sourceSCC_of_unreachAncestors_is_sourceSCC_of_U`)**:
+/-- **Theorem 30 Step 2 (`sourceSCC_of_unreachAncestors_is_sourceSCC_of_U`)** (Audit p. 6):
     Whenever `WF TG σ` and `o ∈ U(σ)`, the finite non-empty ancestor subgraph `G_heap[U_o(σ)]`
     contains a source SCC `K` that is ALSO a source SCC of `G_heap[U(σ)]` (because `U_o` is
     backward-closed in `U`), and hence `W(σ) ≠ ∅` (`σ.sNew ≠ [] ∨ σ.sOld ≠ []`). -/
@@ -9242,7 +9242,7 @@ theorem sourceSCC_of_unreachAncestors_is_sourceSCC_of_U {TG : TypeGraph} {σ : S
     · exact Or.inr (fun h => by rw [h] at hso; cases hso)
   exact ⟨⟨s, hs_Ua, hs_srcU⟩, hW_ne⟩
 
-/-- **Theorem 30 Step 3 (`stabilized_minorGC_when_sOld_empty_contradiction`)**:
+/-- **Theorem 30 Step 3 (`stabilized_minorGC_when_sOld_empty_contradiction`)** (Audit p. 6):
     Once `U_o` has stabilized, executing `MinorGC` from any state with `S_old = ∅` directly
     reclaims a source SCC `K ⊆ U_o` (via `minorGC_sOld_empty_reclaims_all_sources`), contradicting
     the survival of `U_o`! -/
@@ -9531,7 +9531,7 @@ theorem FullOperationalAITrace.step_valid {TG : TypeGraph} (tr : FullOperational
     | false =>
       exact (tr.step_mutator t hm hmin).toValidProgramStep
 
-/-- **Theorem 30 Step 4 (`latched_pending_major_eventually_executes`)**:
+/-- **Theorem 30 Step 4 (`latched_pending_major_eventually_executes`)** (Audit p. 6):
     Once `PendingGcKind.major` is latched at `t_req` while `W ≠ ∅` persists, `MajorGC` MUST
     execute at some finite step `t_exec ≥ t_req` (even across `DeferGate` nesting or a W1 inline
     fast-path store deferral!). -/
@@ -9615,7 +9615,7 @@ private theorem opTrace_w_only_frozen_bounds {TG : TypeGraph} (tr : FullOperatio
     unfold opCycAllocCount
     exact ⟨by omega, by rw [hbase_s, hbase]⟩
 
-/-- **Theorem 30 Step 5a (`stabilized_sOld_empty_no_minor_backstop_never_resets`)**:
+/-- **Theorem 30 Step 5a (`stabilized_sOld_empty_no_minor_backstop_never_resets`)** (Audit p. 6):
     When `U_o` has stabilized at `t_star`, `MajorGC` never runs, and `S_old` is empty at some
     `t' ≥ t_star`:
     1. No `MinorGC` can EVER run for `t ≥ t'` (the first such `MinorGC` would hit the stabilized
@@ -9729,7 +9729,7 @@ theorem stabilized_sOld_empty_no_minor_backstop_never_resets {TG : TypeGraph}
     h0.2.1 h0.2.2 h1.2.1 h1.2.2 hge
   exact ⟨hall_wonly, t_lat + m + 1, by omega, hlat⟩
 
-/-- **Theorem 30 Step 5b (`stabilized_sOld_nonempty_latches_major_via_lemma28`)**:
+/-- **Theorem 30 Step 5b (`stabilized_sOld_nonempty_latches_major_via_lemma28`)** (Audit p. 6):
     When `S_old` remains continuously non-empty for all `t ≥ t_star` without `MajorGC`,
     **Lemma 28 (`explicit_k_star_crosses_T_major_AI`)** + `OpFairF2_W` forces `allocCtr` to cross
     `T_major_AI` and latch `PendingGcKind.major` (or execute `MajorGC`) in finite steps! -/
@@ -9764,7 +9764,7 @@ theorem stabilized_sOld_nonempty_latches_major_via_lemma28 {TG : TypeGraph}
     (hsOld_ne _ (by omega)) (hsOld_ne _ (by omega)) hctr_ge
   exact ⟨t_star + m + 1, by omega, hlat⟩
 
-/-- **Complete Theorem 30 — Clause (1) (`theorem_30_full_automatic_liveness`)**:
+/-- **Complete Theorem 30 — Clause (1) (`theorem_30_full_automatic_liveness`, Audit p. 6)**:
     End-to-end machine-checked proof of Theorem 30(1) directly over `FullOperationalAITrace`
     with **ZERO** `persistent_sOld_sticky` assumption, **ZERO** `major_reclaims_all` assumption,
     and explicit `DeferGate` pending-request execution:
@@ -9813,7 +9813,7 @@ theorem theorem_30_full_automatic_liveness {TG : TypeGraph} (tr : FullOperationa
     have hf := hno_major t_exec (by omega)
     rw [hf] at hmaj_exec; cases hmaj_exec
 
-/-- **Complete Theorem 30 — Clause (2) (`theorem_30_reclaimed_or_weak_resurrected`)**:
+/-- **Complete Theorem 30 — Clause (2) (`theorem_30_reclaimed_or_weak_resurrected`, Audit p. 6)**:
     Explicitly separates the `WeakUpgrade` resurrection branch from automatic reclamation:
     for ANY initially strongly unreachable ARC object `o ∈ U(tr.state t0)` under `OpFairF2_W`
     (with ZERO `reentry_only_via_weakUpgrade` or `persistent_sOld_sticky` assumptions — both
@@ -9836,7 +9836,7 @@ theorem theorem_30_reclaimed_or_weak_resurrected {TG : TypeGraph} (tr : FullOper
     obtain ⟨t2, ht2, hrecl⟩ := theorem_30_full_automatic_liveness tr hpers hF2W
     exact ⟨t2, ht2, Or.inl hrecl⟩
 
-/-- **Finite-Program Tail Cleanup Corollary (`theorem_30_finite_program_exit_cleanup`)**:
+/-- **Finite-Program Tail Cleanup Corollary (`theorem_30_finite_program_exit_cleanup`, Audit p. 6)**:
     Explicitly separated from infinite-trace `FairF2_W` automatic liveness: when a finite program
     reaches termination at safe-point state `σ_end` (with `WF TG σ_end`) before automatic
     thresholds are crossed — or with a deferred `PendingGcKind.major` still latched after a W1
@@ -9854,15 +9854,15 @@ theorem theorem_30_finite_program_exit_cleanup {TG : TypeGraph}
   have h := runMajorMode_reclaims_all U mode hwf
   exact ⟨h.1, h.2.2, h.2.1⟩
 
-end AISchedulerAndLiveness
+end StageFix1ASchedulerAndLiveness
 
-/-! ## 5.11 Four Major-GC Events, Exogenous-Clock Empty-Candidate Trajectory,
+/-! ## 5.11 Stage Fix-2A — Four Major-GC Events, Exogenous-Clock Empty-Candidate Trajectory,
     Algorithm 1 Atomic `SyncWitnessSet`, and Theorem 12 Converse (Single-Round Minimum Seeds &
     Minimum Scan Domain + `n`-Cycle+Self-Loops Three-Count Separation) -/
 
-section ExogenousClockAndMinSeedCompleteness
+section StageFix2ACompletenessTheorems
 
-/-! ### 5.11.1 Four Explicit Major-GC Events, Theorem 13(2a) Tightening, &
+/-! ### 5.11.1 P0·02A — Four Explicit Major-GC Events, Theorem 13(2a) Tightening, &
     External-Clock Empty-Candidate Distinguishing Trajectory -/
 
 /-- Event 1 (`issue_request`): a Major-GC request is issued at step `t`. -/
@@ -10781,7 +10781,7 @@ theorem ce13_2a_exogenous_empty_candidate_separation :
       hreqB2, hreqF2, henterB2, henterF2, hcandB2, hcandF2, hscanB2, hscanF2,
       rfl, rfl⟩⟩
 
-/-! ### 5.11.2 Algorithm 1 Atomic `SyncWitnessSet` & Rooted Self-Loop `Γ = ∅`
+/-! ### 5.11.2 P0·02B — Algorithm 1 Atomic `SyncWitnessSet` & Rooted Self-Loop `Γ = ∅`
     Early-Return Regression (`(I4)` Preservation vs. Set-Only Bug) -/
 
 /-- **Algorithm 1 Atomic `SyncWitnessSet` Preservation on `Γ = ∅`
@@ -11003,7 +11003,7 @@ theorem ce_alg1_rooted_self_loop_empty_gamma_I4 :
       rfl, rfl⟩,
     hnot_wf_bug⟩
 
-/-! ### 5.11.3 Theorem 12 Converse Corollary (Single-Round Minimum Seeds &
+/-! ### 5.11.3 P1·05 Theory — Theorem 12 Converse Corollary (Single-Round Minimum Seeds &
     Minimum Scan Domain) + `n`-Vertex Cycle+Self-Loops Three-Count Separation -/
 
 /-- An unreachable source SCC `K : ObjId → Prop` of `G_heap(σ)[U(σ)]`: the `SameSCC` equivalence
@@ -11684,7 +11684,7 @@ theorem nCycleSelfLoopState_wf (n : Nat) (hn : n ≥ 1) : WF dir4bTG (nCycleSelf
   }
 
 /-- **Theorem 12 `n`-Vertex Cycle + All Self-Loops Three-Count Separation
-    (`theorem_12_nCycleWithSelfLoops_three_counts`)**:
+    (`theorem_12_nCycleWithSelfLoops_three_counts`)** (Review p. 3, P1·05):
     For EVERY `n ≥ 1`, on `σ := nCycleSelfLoopState n hn`:
     1. `WF dir4bTG σ`;
     2. **Persistent DFVS lower bound `= n`**: every `W : List ObjId` satisfying
@@ -11878,15 +11878,15 @@ theorem theorem_12_threeCycleWithSelfLoops_3_1_3 :
   have h := theorem_12_nCycleWithSelfLoops_three_counts 3 (by decide)
   exact ⟨h.1, h.2.1, h.2.2.2.1, h.2.2.2.2.1, h.2.2.2.2.2.2.1, h.2.2.2.2.2.2.2.2⟩
 
-end ExogenousClockAndMinSeedCompleteness
+end StageFix2ACompletenessTheorems
 
-/-! ## 5.12 Async `canFlush` Entry-Time Divergence, Theorem 14(2a) Flush/Pending
+/-! ## 5.12 Stage Fix-3A — Async `canFlush` Entry-Time Divergence, Theorem 14(2a) Flush/Pending
     Closure, Incomplete-Seed Exact White-Set Formula `Γ(S) = X \ Reach_{G[C]}(B)`, and
     Three-Distinct-Numbers (`2 / 1 / 3`) Separation Example -/
 
-section AsyncFlushAndPartialReclamation
+section StageFix3ACompletenessTheorems
 
-/-! ### 5.12.1 Async `canFlush` Entry-Time Divergence Counterexample &
+/-! ### 5.12.1 P0·03(b) — Async `canFlush` Entry-Time Divergence Counterexample &
     Theorem 14(2a) Shared-Flush / Pending-Latch Laws -/
 
 /-- Concrete 1-object rooted self-loop state (`0 → 0`, `roots 0 = 1`, `rc 0 = 2`, `sNew = []`,
@@ -11979,8 +11979,8 @@ theorem rootedSelfLoopSOldState_wf : WF dir4bTG rootedSelfLoopSOldState := by
       exact ⟨by dsimp; decide, 0, by decide, ⟨⟨0, (), 0⟩, by decide, rfl, rfl⟩, Or.inr (Or.inl rfl)⟩
   }
 
-/-- **Async `canFlush` Entry-Time Divergence Counterexample
-    (`ce14_2a_async_canFlush_entry_divergence`)**:
+/-- **P0·03(b) Async `canFlush` Entry-Time Divergence Counterexample
+    (`ce14_2a_async_canFlush_entry_divergence`)** (Audit p. 3):
     Two valid `FullAITrace`s `tr₁, tr₂` satisfying `FullAIMajorSchedule`, sharing initial
     `pending = .none`, continuously non-empty `W` (`sOld = [0] ≠ []`), identical `isCycAlloc`,
     identical `flushPoint = true`, and identical exogenous `majorReq` (`true` at step `0`,
@@ -12165,7 +12165,7 @@ private theorem canFlush_implies_inGc_false {g : DeferGate} (h : g.canFlush = tr
   cases hg : g.inGc <;> simp [hg] at h ⊢
 
 /-- **Theorem 14(2a) Shared-Flush & Pending-Latch Closure
-    (`theorem_14_2a_shared_flush_and_pending_laws`)**:
+    (`theorem_14_2a_shared_flush_and_pending_laws`)** (Audit p. 3, P0·03(b)):
     Packages all three scheduler-gate closure laws under `FullAIMajorSchedule`:
     (i) Monotone pending merge (`none < minor < major`), never cancelled while unflushable
         (`(flushPoint t && (gate t).canFlush) = false`);
@@ -12392,7 +12392,7 @@ theorem theorem_14_2a_shared_flush_and_pending_laws {TG : TypeGraph}
   · intro k; unfold MajorRequestedAtAllocIdx; rw [hrm, hcum]
   · intro k; unfold MajorEnterCollectorAtAllocIdx; rw [henter_iff, hcum]
 
-/-! ### 5.12.2 Exact Incomplete-Seed White-Set Formula `Γ(S) = X \ Reach_{G[C]}(B)` -/
+/-! ### 5.12.2 P1·01(a) — Exact Incomplete-Seed White-Set Formula `Γ(S) = X \ Reach_{G[C]}(B)` -/
 
 /-- Union `B` of all unreachable source SCCs `K` of `G_heap(σ)[U(σ)]` missed by `Seeds`
     (`K ∩ Seeds = ∅`). -/
@@ -12400,7 +12400,7 @@ def MissedUnreachSourceUnion (TG : TypeGraph) (σ : SafeState) (Seeds : ObjId �
   ∃ K, IsUnreachSourceSCC TG σ K ∧ (∀ s, ¬ (K s ∧ Seeds s)) ∧ K u
 
 /-- **Theorem 13 Exact Incomplete-Seed White-Set Formula
-    (`theorem_13_partial_reclamation_exact_whiteGamma`)**:
+    (`theorem_13_partial_reclamation_exact_whiteGamma`)** (Audit p. 4, P1·01(a)):
     For ANY well-formed state `σ` (`WF TG σ`) and ANY (possibly incomplete) cycle-capable seed
     predicate `Seeds ⊆ V_cyc(σ)`, the single-round white set equals **EXACTLY**
     `Γ(Seeds) = X \ Reach_{G_cyc(σ)}(B)`, where `X = exactSourceGamma TG σ` and
@@ -12527,7 +12527,7 @@ theorem theorem_13_partial_reclamation_corollaries {TG : TypeGraph} {σ : SafeSt
   · have ⟨hX, hnoB⟩ := (hmain v hv).mp hg
     exact hnoB (hXsub v hv hX)
 
-/-! ### 5.12.3 New Three-Distinct-Numbers (`2 / 1 / 3`) Separation Example -/
+/-! ### 5.12.3 P1·01(b) — New Three-Distinct-Numbers (`2 / 1 / 3`) Separation Example -/
 
 /-- Minimal 1-vertex cyclic type graph (`verts = [0]`, `edges = [0 → 0]`). -/
 def threeSlotCycGraph : MultiGraph TypeId Unit where
@@ -12575,7 +12575,7 @@ def threeSlotCycTG : TypeGraph where
   leaf_no_cyclic_reach := fun _ hl _ => by cases hl
   leaf_reach_closed := fun _ _ hl _ _ _ => by cases hl
 
-/-- Three-distinct-numbers (`2 / 1 / 3`) separation state on `threeSlotCycTG`:
+/-- Audit p. 4 three-distinct-numbers (`2 / 1 / 3`) separation state on `threeSlotCycTG`:
     - `a = 0`: `0 → 1` (slot 0), `0 → 0` (slot 1), `null` (slot 2), `roots 0 = 0`, `rc 0 = 2`;
     - `b = 1`: `1 → 0` (slot 0), `1 → 1` (slot 1), `1 → 2` (slot 2), `roots 1 = 0`, `rc 1 = 2`;
     - `c = 2`: all slots `null`, `roots 2 = 1`, `rc 2 = 2` (rooted and reachable!).
@@ -12761,7 +12761,7 @@ theorem twoOneThreeSepState_wf : WF threeSlotCycTG twoOneThreeSepState := by
   }
 
 /-- **Three-Distinct-Numbers (`2 / 1 / 3`) Separation Theorem
-    (`theorem_13_two_one_three_separation`)**:
+    (`theorem_13_two_one_three_separation`)** (Audit p. 4, P1·01(b)):
     On `σ := twoOneThreeSepState` over `threeSlotCycTG`:
     (i) `WF threeSlotCycTG σ`;
     (ii) **Persistent DFVS minimum size `= 2`**: every `W : List ObjId` with
@@ -12977,6 +12977,992 @@ theorem theorem_13_two_one_three_separation :
   exact ⟨hwf, hdfvs_lb, hdfvs_tight, hcard0, hexact0, hcard1, hexact1, hX_iff, hX_card,
     hempty_fails, hminScan_iff, hminScan_card, by omega⟩
 
-end AsyncFlushAndPartialReclamation
+end StageFix3ACompletenessTheorems
+
+/-! ## 5.13 Stage Fix-5A — First-Round Persistent-DFVS Scan Lower-Bound Lemma & Two-Cycle `(n + 1)` Separation (Audit p. 3) -/
+
+section StageFix5AScanLowerBound
+
+/-! ### 5.13.1 Pure-Graph Definitions (`Z`, `Q`, `M(W)`) & General First-Round Scan Lower-Bound Lemma -/
+
+theorem reach_src_mem_of_dst_mem {α ι : Type} [DecidableEq α] [DecidableEq ι]
+    {H : MultiGraph α ι} {u v : α} (hr : Reach H u v) (hv : v ∈ H.verts) : u ∈ H.verts := by
+  cases hr with
+  | refl => exact hv
+  | step hadj _ => exact hadj.src_mem
+
+theorem reach_dst_mem_of_src_mem {α ι : Type} [DecidableEq α] [DecidableEq ι]
+    {H : MultiGraph α ι} {u v : α} (hr : Reach H u v) (hu : u ∈ H.verts) : v ∈ H.verts := by
+  induction hr with
+  | refl => exact hu
+  | step hadj _ ih => exact ih hadj.dst_mem
+
+/-- Vertices of `H` lying on at least one directed cycle of `H` (`Z := {v ∈ V(H) | v ->^+_H v}`). -/
+def OnDirectedCycle {α ι : Type} [DecidableEq α] [DecidableEq ι]
+    (H : MultiGraph α ι) (v : α) : Prop :=
+  Cyclic H v
+
+/-- Forward reachability closure `Q := Reach_H(Z)` of all cycle-bearing vertices in `H`. -/
+def cycleClosure {α ι : Type} [DecidableEq α] [DecidableEq ι]
+    (H : MultiGraph α ι) (v : α) : Prop :=
+  ReachSet H (OnDirectedCycle H) v
+
+/-- Forward BFS scan domain `M(W) := Reach_H(W)` from witness set `W` inside `H`. -/
+def scanDomain {α ι : Type} [DecidableEq α] [DecidableEq ι]
+    (H : MultiGraph α ι) (W : α → Prop) (v : α) : Prop :=
+  ReachSet H W v
+
+theorem onDirectedCycle_mem_verts {α ι : Type} [DecidableEq α] [DecidableEq ι]
+    {H : MultiGraph α ι} {v : α} (hv : OnDirectedCycle H v) : v ∈ H.verts :=
+  hv.src_mem
+
+theorem onDirectedCycle_iff_exists_simpleCycle {α ι : Type} [DecidableEq α] [DecidableEq ι]
+    {H : MultiGraph α ι} {v : α} :
+    OnDirectedCycle H v ↔ ∃ Cyc : SimpleCycle H, v ∈ Cyc.verts :=
+  ⟨exists_simpleCycle_through_of_cyclic, fun ⟨Cyc, hv⟩ => Cyc.all_cyclic hv⟩
+
+theorem onDirectedCycle_subset_cycleClosure {α ι : Type} [DecidableEq α] [DecidableEq ι]
+    {H : MultiGraph α ι} {z : α} (hz : OnDirectedCycle H z) : cycleClosure H z :=
+  ⟨hz.src_mem, z, hz, Reach.refl z⟩
+
+theorem isDFVS_onDirectedCycle {α ι : Type} [DecidableEq α] [DecidableEq ι]
+    (H : MultiGraph α ι) [DecidablePred (OnDirectedCycle H)] :
+    IsDFVS H (OnDirectedCycle H) := by
+  rw [isDFVS_iff_hits_all_simpleCycles]
+  intro Cyc
+  have hv0 : Cyc.verts[0]'Cyc.length_pos ∈ Cyc.verts := List.getElem_mem Cyc.length_pos
+  exact ⟨Cyc.verts[0]'Cyc.length_pos, hv0, Cyc.all_cyclic hv0⟩
+
+/-- **Theorem A (Pure-Graph Form on any finite directed multigraph `H`, hence any `G[C]`)** (Audit p. 3):
+    Let `Z := OnDirectedCycle H` and `Q := cycleClosure H = Reach_H(Z)`. Then:
+    1. For EVERY DFVS `W ⊆ V(H)` of `H`, `Z ⊆ M(W)`, `Q ⊆ M(W)`, and exactness holds iff `W ⊆ Q`:
+       `M(W) = Q ↔ W ⊆ Q`;
+    2. `Z` itself is a valid DFVS `Z ⊆ V(H)` with `Z ⊆ Q` and `M(Z) = Q`, and every cycle-supported
+       DFVS `W ⊆ Z` achieves `M(W) = Q`;
+    3. Exact intersection tightness across all DFVSs `W ⊆ V(H)`: `⋂_{W} M(W) = Q`. -/
+theorem theorem_scan_lower_bound_graph {α ι : Type} [DecidableEq α] [DecidableEq ι]
+    (H : MultiGraph α ι) :
+    -- (1) Lower bound & exactness criterion for every DFVS `W ⊆ V(H)`
+    (∀ (W : α → Prop) [DecidablePred W],
+      (∀ w, W w → w ∈ H.verts) →
+      IsDFVS H W →
+      (∀ z, OnDirectedCycle H z → scanDomain H W z) ∧
+      (∀ v, cycleClosure H v → scanDomain H W v) ∧
+      ((∀ v, scanDomain H W v ↔ cycleClosure H v) ↔ (∀ w, W w → cycleClosure H w))) ∧
+    -- (2) Attainability by `Z` and by any cycle-supported DFVS `W ⊆ Z`
+    (letI : DecidablePred (OnDirectedCycle H) := decPred _
+     (∀ z, OnDirectedCycle H z → z ∈ H.verts) ∧
+     IsDFVS H (OnDirectedCycle H) ∧
+     (∀ z, OnDirectedCycle H z → cycleClosure H z) ∧
+     (∀ v, scanDomain H (OnDirectedCycle H) v ↔ cycleClosure H v)) ∧
+    (∀ (W : α → Prop) [DecidablePred W],
+      IsDFVS H W →
+      (∀ w, W w → OnDirectedCycle H w) →
+      ∀ v, scanDomain H W v ↔ cycleClosure H v) ∧
+    -- (3) Exact intersection tightness: `⋂_{W ⊆ V(H), IsDFVS H W} M(W) = Q`
+    (∀ v, (∀ (W : α → Prop) [DecidablePred W],
+        (∀ w, W w → w ∈ H.verts) → IsDFVS H W → scanDomain H W v) ↔
+      cycleClosure H v) := by
+  have hZ_sub_M : ∀ (W : α → Prop) [DecidablePred W], IsDFVS H W →
+      ∀ z, OnDirectedCycle H z → scanDomain H W z := by
+    intro W _ hW z hz
+    obtain ⟨Cyc, hzC⟩ := exists_simpleCycle_through_of_cyclic hz
+    obtain ⟨w, hwC, hwW⟩ := (isDFVS_iff_hits_all_simpleCycles H W).mp hW Cyc
+    exact ⟨hz.src_mem, w, hwW, (Cyc.reachPlus_all hwC hzC).toReach⟩
+  have hQ_sub_M : ∀ (W : α → Prop) [DecidablePred W], IsDFVS H W →
+      ∀ v, cycleClosure H v → scanDomain H W v := by
+    intro W _ hW v ⟨hv_mem, z, hz, hzv⟩
+    obtain ⟨_, w, hwW, hwz⟩ := hZ_sub_M W hW z hz
+    exact ⟨hv_mem, w, hwW, hwz.trans hzv⟩
+  have hexact : ∀ (W : α → Prop) [DecidablePred W],
+      (∀ w, W w → w ∈ H.verts) → IsDFVS H W →
+      ((∀ v, scanDomain H W v ↔ cycleClosure H v) ↔ (∀ w, W w → cycleClosure H w)) := by
+    intro W _ hW_sub hW
+    constructor
+    · intro heq w hw
+      exact (heq w).mp ⟨hW_sub w hw, w, hw, Reach.refl w⟩
+    · intro hWQ v
+      constructor
+      · rintro ⟨hv_mem, w, hw, hwv⟩
+        obtain ⟨_, z, hz, hzw⟩ := hWQ w hw
+        exact ⟨hv_mem, z, hz, hzw.trans hwv⟩
+      · exact hQ_sub_M W hW v
+  letI : DecidablePred (OnDirectedCycle H) := decPred _
+  have hZ_verts : ∀ z, OnDirectedCycle H z → z ∈ H.verts := fun _ hz => hz.src_mem
+  have hZ_dfvs : IsDFVS H (OnDirectedCycle H) := isDFVS_onDirectedCycle H
+  have hZ_sub_Q : ∀ z, OnDirectedCycle H z → cycleClosure H z :=
+    fun _ hz => onDirectedCycle_subset_cycleClosure hz
+  have hZ_exact : ∀ v, scanDomain H (OnDirectedCycle H) v ↔ cycleClosure H v :=
+    (hexact (OnDirectedCycle H) hZ_verts hZ_dfvs).mpr hZ_sub_Q
+  refine ⟨fun W _ hW_sub hW => ⟨hZ_sub_M W hW, hQ_sub_M W hW, hexact W hW_sub hW⟩,
+    ⟨hZ_verts, hZ_dfvs, hZ_sub_Q, hZ_exact⟩,
+    fun W _ hW hWZ => (hexact W (fun w hw => (hWZ w hw).src_mem) hW).mpr
+      (fun w hw => hZ_sub_Q w (hWZ w hw)),
+    fun v => ⟨fun hall => (hZ_exact v).mp (hall (OnDirectedCycle H) hZ_verts hZ_dfvs),
+      fun hvQ W _ _ hW => hQ_sub_M W hW v hvQ⟩⟩
+
+/-- Induced-subgraph specialization of `theorem_scan_lower_bound_graph` on `G[C] = inducedSubgraph G C`. -/
+theorem theorem_scan_lower_bound_induced {α ι : Type} [DecidableEq α] [DecidableEq ι]
+    (G : MultiGraph α ι) (C : α → Prop) [DecidablePred C] :
+    let GC := inducedSubgraph G C
+    (∀ (W : α → Prop) [DecidablePred W],
+      (∀ w, W w → w ∈ GC.verts) →
+      IsDFVS GC W →
+      (∀ z, OnDirectedCycle GC z → scanDomain GC W z) ∧
+      (∀ v, cycleClosure GC v → scanDomain GC W v) ∧
+      ((∀ v, scanDomain GC W v ↔ cycleClosure GC v) ↔ (∀ w, W w → cycleClosure GC w))) ∧
+    (letI : DecidablePred (OnDirectedCycle GC) := decPred _
+     (∀ z, OnDirectedCycle GC z → z ∈ GC.verts) ∧
+     IsDFVS GC (OnDirectedCycle GC) ∧
+     (∀ z, OnDirectedCycle GC z → cycleClosure GC z) ∧
+     (∀ v, scanDomain GC (OnDirectedCycle GC) v ↔ cycleClosure GC v)) ∧
+    (∀ (W : α → Prop) [DecidablePred W],
+      IsDFVS GC W →
+      (∀ w, W w → OnDirectedCycle GC w) →
+      ∀ v, scanDomain GC W v ↔ cycleClosure GC v) ∧
+    (∀ v, (∀ (W : α → Prop) [DecidablePred W],
+        (∀ w, W w → w ∈ GC.verts) → IsDFVS GC W → scanDomain GC W v) ↔
+      cycleClosure GC v) :=
+  theorem_scan_lower_bound_graph (inducedSubgraph G C)
+
+/-! ### 5.13.2 Heap-State Definitions (`cycZ`, `Q_cyc`) & Theorem A on `G_cyc(σ)` -/
+
+/-- Cycle-bearing subset `Z := {v ∈ V_cyc(σ) | v lies on a directed cycle in G_cyc(σ)}`. -/
+def cycZ (TG : TypeGraph) (σ : SafeState) (v : ObjId) : Prop :=
+  OnDirectedCycle (σ.G_cyc TG) v
+
+/-- Forward reachability closure `Q := Reach_{G_cyc(σ)}(Z)` inside `G_cyc(σ)`. -/
+def Q_cyc (TG : TypeGraph) (σ : SafeState) (v : ObjId) : Prop :=
+  cycleClosure (σ.G_cyc TG) v
+
+theorem markGrayM_iff_scanDomain_G_cyc {TG : TypeGraph} {σ : SafeState}
+    {Seeds : ObjId → Prop} {v : ObjId} :
+    markGrayM TG σ Seeds v ↔ scanDomain (σ.G_cyc TG) Seeds v := by
+  constructor
+  · rintro ⟨s, hs, hscyc, hr⟩
+    have hs_mem : s ∈ (σ.G_cyc TG).verts := mem_G_cyc_verts_iff.mpr hscyc
+    exact ⟨reach_dst_mem_of_src_mem hr hs_mem, s, hs, hr⟩
+  · rintro ⟨hv_mem, s, hs, hr⟩
+    have hs_mem : s ∈ (σ.G_cyc TG).verts := reach_src_mem_of_dst_mem hr hv_mem
+    exact ⟨s, hs, mem_G_cyc_verts_iff.mp hs_mem, hr⟩
+
+theorem isDFVS_G_heap_iff_G_cyc {TG : TypeGraph} {σ : SafeState} (hwf : WF TG σ)
+    {W : ObjId → Prop} [DecidablePred W] :
+    IsDFVS (σ.G_heap TG) W ↔ IsDFVS (σ.G_cyc TG) W := by
+  rw [isDFVS_iff_hits_all_simpleCycles, isDFVS_iff_hits_all_simpleCycles]
+  constructor
+  · intro h C
+    exact h (C.mapSubgraph (inducedSubgraph_isSubgraph (σ.G_heap TG) _).2)
+  · intro h C
+    have hcyc : ∀ v ∈ C.verts, σ.isCycObj TG v = true := fun v hv =>
+      ((lemma_2_0_cycle_homogeneity hwf C).1 v hv).1
+    exact h (C.toInduced (X := fun o => σ.isCycObj TG o = true) hcyc)
+
+/-- Every unreachable source SCC `K` lies inside `Z`, hence `M_min ⊆ Q = Reach_{G_cyc}(Z)`. -/
+theorem minScanDomain_subset_Q_cyc {TG : TypeGraph} {σ : SafeState} (hwf : WF TG σ)
+    {v : ObjId} (hv : minScanDomain TG σ v) : Q_cyc TG σ v := by
+  obtain ⟨K, hK, u, huK, hreach_uv⟩ := hv
+  letI : DecidablePred K := decPred K
+  have ⟨hK_cyc_in, hK_isCyc, _, _⟩ :=
+    unreachSourceSCC_every_vertex_on_cycle_and_in_C_and_X hwf hK
+  have huZ : cycZ TG σ u :=
+    (hK_cyc_in u huK).mono fun e he => by
+      have ⟨he0, hsK, hdK⟩ := mem_inducedSubgraph_edges.mp he
+      exact mem_G_cyc_edges_iff.mpr ⟨he0, hK_isCyc e.src hsK, hK_isCyc e.dst hdK⟩
+  exact ⟨reach_dst_mem_of_src_mem hreach_uv (mem_G_cyc_verts_iff.mpr (hK_isCyc u huK)),
+    u, huZ, hreach_uv⟩
+
+/-- **Theorem A — First-Round Persistent-DFVS Scan Lower-Bound Lemma (`theorem_scan_lower_bound_state`)**
+    (Audit p. 3, *"首轮扫描下界引理"*):
+    For any well-formed state `WF TG σ`:
+    1. **Lower-bound chain & exactness criterion**: for every persistent DFVS `W ⊆ C` of `G[C]`:
+       `M_min ⊆ Q ⊆ M(W) = Reach_{G[C]}(W)` (both set-theoretically and in `cardIn σ.liveIds` / `card (σ.G_cyc TG)`),
+       and `M(W) = Q ↔ W ⊆ Q`;
+    2. **Attainability**: `Z = cycZ TG σ` is a valid DFVS (`Z ⊆ C`, `IsDFVS G_cyc Z`, `Z ⊆ Q`) achieving
+       `M(Z) = Q`, and every cycle-supported DFVS `W ⊆ Z` achieves `M(W) = Q`;
+    3. **Intersection tightness**: `⋂_{W ⊆ C, IsDFVS G[C] W} M(W) = Q`;
+    4. **Algorithm 1 Round-0 specialization**: draining `σ.witnesses` (`fullDrain = true`, `P_extra = ∅`)
+       scans `M_0 = markGrayM TG σ (roundSeeds TG σ true (fun _ => False))` satisfying
+       `M_min ⊆ Q ⊆ M_0`, with `M_0 = Q ↔ σ.witnesses ⊆ Q`. -/
+theorem theorem_scan_lower_bound_state {TG : TypeGraph} {σ : SafeState} (hwf : WF TG σ)
+    [DecidablePred (minScanDomain TG σ)] [DecidablePred (Q_cyc TG σ)] :
+    -- (1) Lower-bound chain, cardinality bounds, and exactness criterion for every DFVS `W ⊆ C`
+    (∀ (W : ObjId → Prop) [DecidablePred W] [DecidablePred (markGrayM TG σ W)],
+      (∀ w, W w → σ.isCycObj TG w = true) →
+      IsDFVS (σ.G_cyc TG) W →
+      (∀ v, minScanDomain TG σ v → Q_cyc TG σ v) ∧
+      (∀ v, Q_cyc TG σ v → markGrayM TG σ W v) ∧
+      (∀ v, minScanDomain TG σ v → markGrayM TG σ W v) ∧
+      (cardIn σ.liveIds (minScanDomain TG σ) ≤ cardIn σ.liveIds (Q_cyc TG σ) ∧
+       cardIn σ.liveIds (Q_cyc TG σ) ≤ cardIn σ.liveIds (markGrayM TG σ W)) ∧
+      (card (σ.G_cyc TG) (minScanDomain TG σ) ≤ card (σ.G_cyc TG) (Q_cyc TG σ) ∧
+       card (σ.G_cyc TG) (Q_cyc TG σ) ≤ card (σ.G_cyc TG) (markGrayM TG σ W)) ∧
+      ((∀ v, markGrayM TG σ W v ↔ Q_cyc TG σ v) ↔ (∀ w, W w → Q_cyc TG σ w))) ∧
+    -- (2) Attainability by `Z = cycZ TG σ` and any cycle-supported DFVS `W ⊆ Z`
+    (letI : DecidablePred (cycZ TG σ) := decPred _
+     (∀ z, cycZ TG σ z → σ.isCycObj TG z = true) ∧
+     IsDFVS (σ.G_cyc TG) (cycZ TG σ) ∧
+     (∀ z, cycZ TG σ z → Q_cyc TG σ z) ∧
+     (∀ v, markGrayM TG σ (cycZ TG σ) v ↔ Q_cyc TG σ v)) ∧
+    (∀ (W : ObjId → Prop) [DecidablePred W],
+      IsDFVS (σ.G_cyc TG) W →
+      (∀ w, W w → cycZ TG σ w) →
+      ∀ v, markGrayM TG σ W v ↔ Q_cyc TG σ v) ∧
+    -- (3) Exact intersection tightness across all DFVSs `W ⊆ C`: `⋂_{W} M(W) = Q`
+    (∀ v, (∀ (W : ObjId → Prop) [DecidablePred W],
+        (∀ w, W w → σ.isCycObj TG w = true) → IsDFVS (σ.G_cyc TG) W → markGrayM TG σ W v) ↔
+      Q_cyc TG σ v) ∧
+    -- (4) Algorithm 1 Round-0 specialization (`fullDrain = true`, `P_extra = ∅`)
+    (let M0 := markGrayM TG σ (roundSeeds TG σ true (fun _ => False))
+     (∀ v, M0 v ↔ markGrayM TG σ σ.witnesses v) ∧
+     (∀ v, minScanDomain TG σ v → Q_cyc TG σ v) ∧
+     (∀ v, Q_cyc TG σ v → M0 v) ∧
+     ((∀ v, M0 v ↔ Q_cyc TG σ v) ↔ (∀ w, σ.witnesses w → Q_cyc TG σ w))) := by
+  obtain ⟨hG_dfvs, hG_Z, hG_cycSup, hG_inter⟩ := theorem_scan_lower_bound_graph (σ.G_cyc TG)
+  have h1 :
+      ∀ (W : ObjId → Prop) [DecidablePred W] [DecidablePred (markGrayM TG σ W)],
+        (∀ w, W w → σ.isCycObj TG w = true) →
+        IsDFVS (σ.G_cyc TG) W →
+        (∀ v, minScanDomain TG σ v → Q_cyc TG σ v) ∧
+        (∀ v, Q_cyc TG σ v → markGrayM TG σ W v) ∧
+        (∀ v, minScanDomain TG σ v → markGrayM TG σ W v) ∧
+        (cardIn σ.liveIds (minScanDomain TG σ) ≤ cardIn σ.liveIds (Q_cyc TG σ) ∧
+         cardIn σ.liveIds (Q_cyc TG σ) ≤ cardIn σ.liveIds (markGrayM TG σ W)) ∧
+        (card (σ.G_cyc TG) (minScanDomain TG σ) ≤ card (σ.G_cyc TG) (Q_cyc TG σ) ∧
+         card (σ.G_cyc TG) (Q_cyc TG σ) ≤ card (σ.G_cyc TG) (markGrayM TG σ W)) ∧
+        ((∀ v, markGrayM TG σ W v ↔ Q_cyc TG σ v) ↔ (∀ w, W w → Q_cyc TG σ w)) := by
+    intro W _ _ hW_sub hW_dfvs
+    have hW_verts : ∀ w, W w → w ∈ (σ.G_cyc TG).verts :=
+      fun w hw => mem_G_cyc_verts_iff.mpr (hW_sub w hw)
+    obtain ⟨_, hQ_sub_scan, hexact_scan⟩ := hG_dfvs W hW_verts hW_dfvs
+    have hMmin_Q : ∀ v, minScanDomain TG σ v → Q_cyc TG σ v :=
+      fun _ hv => minScanDomain_subset_Q_cyc hwf hv
+    have hQ_M : ∀ v, Q_cyc TG σ v → markGrayM TG σ W v :=
+      fun v hv => markGrayM_iff_scanDomain_G_cyc.mpr (hQ_sub_scan v hv)
+    have hMmin_M : ∀ v, minScanDomain TG σ v → markGrayM TG σ W v :=
+      fun v hv => hQ_M v (hMmin_Q v hv)
+    have hexact : (∀ v, markGrayM TG σ W v ↔ Q_cyc TG σ v) ↔ (∀ w, W w → Q_cyc TG σ w) := by
+      have heq_iff : (∀ v, markGrayM TG σ W v ↔ Q_cyc TG σ v) ↔
+          (∀ v, scanDomain (σ.G_cyc TG) W v ↔ cycleClosure (σ.G_cyc TG) v) :=
+        ⟨fun h v => markGrayM_iff_scanDomain_G_cyc.symm.trans (h v),
+         fun h v => markGrayM_iff_scanDomain_G_cyc.trans (h v)⟩
+      exact heq_iff.trans hexact_scan
+    exact ⟨hMmin_Q, hQ_M, hMmin_M,
+      ⟨cardIn_mono fun x _ hx => hMmin_Q x hx, cardIn_mono fun x _ hx => hQ_M x hx⟩,
+      ⟨cardIn_mono fun x _ hx => hMmin_Q x hx, cardIn_mono fun x _ hx => hQ_M x hx⟩,
+      hexact⟩
+  have h2 :
+      letI : DecidablePred (cycZ TG σ) := decPred _
+      (∀ z, cycZ TG σ z → σ.isCycObj TG z = true) ∧
+      IsDFVS (σ.G_cyc TG) (cycZ TG σ) ∧
+      (∀ z, cycZ TG σ z → Q_cyc TG σ z) ∧
+      (∀ v, markGrayM TG σ (cycZ TG σ) v ↔ Q_cyc TG σ v) := by
+    letI : DecidablePred (cycZ TG σ) := decPred _
+    obtain ⟨hZ_verts, hZ_dfvs, hZ_Q, hZ_scan⟩ := hG_Z
+    exact ⟨fun z hz => mem_G_cyc_verts_iff.mp (hZ_verts z hz),
+      hZ_dfvs,
+      hZ_Q,
+      fun v => markGrayM_iff_scanDomain_G_cyc.trans (hZ_scan v)⟩
+  have h2_sup : ∀ (W : ObjId → Prop) [DecidablePred W],
+      IsDFVS (σ.G_cyc TG) W →
+      (∀ w, W w → cycZ TG σ w) →
+      ∀ v, markGrayM TG σ W v ↔ Q_cyc TG σ v :=
+    fun W _ hW hWZ v => markGrayM_iff_scanDomain_G_cyc.trans (hG_cycSup W hW hWZ v)
+  have h3 : ∀ v, (∀ (W : ObjId → Prop) [DecidablePred W],
+      (∀ w, W w → σ.isCycObj TG w = true) → IsDFVS (σ.G_cyc TG) W → markGrayM TG σ W v) ↔
+      Q_cyc TG σ v := by
+    intro v
+    constructor
+    · intro hall
+      exact (hG_inter v).mp fun W _ hW_verts hW =>
+        markGrayM_iff_scanDomain_G_cyc.mp (hall W (fun w hw => mem_G_cyc_verts_iff.mp (hW_verts w hw)) hW)
+    · intro hvQ W _ hW_sub hW
+      exact markGrayM_iff_scanDomain_G_cyc.mpr
+        ((hG_inter v).mpr hvQ W (fun w hw => mem_G_cyc_verts_iff.mpr (hW_sub w hw)) hW)
+  have h4 :
+      let M0 := markGrayM TG σ (roundSeeds TG σ true (fun _ => False))
+      (∀ v, M0 v ↔ markGrayM TG σ σ.witnesses v) ∧
+      (∀ v, minScanDomain TG σ v → Q_cyc TG σ v) ∧
+      (∀ v, Q_cyc TG σ v → M0 v) ∧
+      ((∀ v, M0 v ↔ Q_cyc TG σ v) ↔ (∀ w, σ.witnesses w → Q_cyc TG σ w)) := by
+    have hM0_iff : ∀ v,
+        markGrayM TG σ (roundSeeds TG σ true (fun _ => False)) v ↔
+        markGrayM TG σ σ.witnesses v := by
+      intro v
+      constructor
+      · rintro ⟨s, hs, hscyc, hr⟩
+        have hsw : σ.witnesses s := by simpa [roundSeeds, roundW0] using hs
+        exact ⟨s, hsw, hscyc, hr⟩
+      · rintro ⟨s, hsw, hscyc, hr⟩
+        exact ⟨s, by simp [roundSeeds, roundW0, hsw], hscyc, hr⟩
+    letI : DecidablePred (markGrayM TG σ σ.witnesses) := decPred _
+    have hW_dfvs : IsDFVS (σ.G_cyc TG) σ.witnesses := (isDFVS_G_heap_iff_G_cyc hwf).mp hwf.i5_dfvs
+    obtain ⟨hMmin_Q, hQ_Mw, _, _, _, hexact_w⟩ := h1 σ.witnesses hwf.i4_subset_cyc hW_dfvs
+    refine ⟨hM0_iff, hMmin_Q, fun v hv => (hM0_iff v).mpr (hQ_Mw v hv), ?_⟩
+    exact ⟨fun h => hexact_w.mp (fun v => (hM0_iff v).symm.trans (h v)),
+      fun h v => (hM0_iff v).trans (hexact_w.mpr h v)⟩
+  exact ⟨h1, h2, h2_sup, h3, h4⟩
+
+/-! ### 5.13.3 Theorem B — Parametric Two-Cycle `(n + 1)` Scan-Domain Separation Family (`n ≥ 1`, Audit p. 3) -/
+
+/-- Minimal 1-slot cycle-capable `TypeGraph`: single cycle-capable type `0` with strong slot `[0]`
+    and `vTop = 0`, reusing `threeSlotCycGraph`. -/
+def oneSlotCycTG : TypeGraph where
+  graph := threeSlotCycGraph
+  vTop := 0
+  vTop_mem := by decide
+  universal_fanout := fun u hu => by
+    simp only [threeSlotCycGraph, List.mem_cons, List.not_mem_nil, or_false] at hu
+    subst hu
+    exact ⟨⟨0, (), 0⟩, by decide, rfl, rfl⟩
+  isPrimLeaf := fun _ => false
+  primDepth := fun _ => 0
+  isLeaf := fun _ => false
+  strongSlots := fun t => if t = 0 then [0] else []
+  strongSlots_nodup := fun t => by by_cases ht : t = 0 <;> simp [ht]
+  prim_zero_no_slots := fun _ hprim _ => by cases hprim
+  alpha := fun _ => 0
+  alpha_mem := fun _ _ => by decide
+  alpha_vTop := rfl
+  superClass := fun _ => none
+  superClass_non_prim := fun _ _ h => by cases h
+  subtype_edge := fun _ _ h => by cases h
+  sccId := fun _ => SCC_ID_UNIVERSAL
+  isCyclicScc := fun _ => true
+  scc_universal := rfl
+  isCyclic_universal := rfl
+  scc_spec := fun u hu v hv => by
+    simp only [threeSlotCycGraph, List.mem_cons, List.not_mem_nil, or_false] at hu hv
+    subst hu; subst hv
+    exact ⟨fun _ => ⟨Reach.refl 0, Reach.refl 0⟩, fun _ => rfl⟩
+  isCyclic_spec := fun u hu => by
+    simp only [threeSlotCycGraph, List.mem_cons, List.not_mem_nil, or_false] at hu
+    subst hu
+    exact ⟨fun _ => ReachPlus.single ⟨⟨0, (), 0⟩, by decide, rfl, rfl⟩, fun _ => rfl⟩
+  prim_implies_leaf := fun _ h => by cases h
+  leaf_no_cyclic_reach := fun _ hl _ => by cases hl
+  leaf_reach_closed := fun _ _ hl _ _ _ => by cases hl
+
+/-- Successor map for the two-cycle family on `{0, 1, …, n}` (`n ≥ 1`):
+    `0 → 0` (left unrooted self-loop) and `1 → 2 → ⋯ → n → 1` (right rooted `n`-cycle). -/
+def twoCycleNext (n : Nat) (o : Nat) : Nat :=
+  if o = 0 then 0
+  else if o < n then o + 1
+  else 1
+
+/-- Predecessor map (inverse of `twoCycleNext` on `{0, 1, …, n}` for `n ≥ 1`). -/
+def twoCyclePrev (n : Nat) (o : Nat) : Nat :=
+  if o = 0 then 0
+  else if o = 1 then n
+  else o - 1
+
+private theorem twoCycleNext_lt {n : Nat} (hn : n ≥ 1) {o : Nat} (ho : o < n + 1) :
+    twoCycleNext n o < n + 1 := by
+  unfold twoCycleNext
+  split
+  · omega
+  · split <;> omega
+
+private theorem twoCyclePrev_lt {n : Nat} (hn : n ≥ 1) {o : Nat} (ho : o < n + 1) :
+    twoCyclePrev n o < n + 1 := by
+  unfold twoCyclePrev
+  split
+  · omega
+  · split <;> omega
+
+private theorem twoCycleNext_eq_iff {n : Nat} (hn : n ≥ 1) {u o : Nat}
+    (hu : u < n + 1) (ho : o < n + 1) :
+    twoCycleNext n u = o ↔ u = twoCyclePrev n o := by
+  unfold twoCycleNext twoCyclePrev
+  split
+  · split
+    · constructor <;> intro _ <;> omega
+    · split <;> constructor <;> intro _ <;> omega
+  · split <;> split
+    · constructor <;> intro _ <;> omega
+    · split <;> constructor <;> intro _ <;> omega
+    · constructor <;> intro _ <;> omega
+    · split <;> constructor <;> intro _ <;> omega
+
+/-- Parametric two-cycle `(n + 1)` scan-domain separation state on `oneSlotCycTG` (`n ≥ 1`):
+    - Left component: unrooted self-loop `0 → 0`, `roots 0 = 0`, `rc 0 = 1` (unique unreachable source SCC);
+    - Right component: rooted `n`-cycle `1 → 2 → ⋯ → n → 1` (`1 → 1` when `n = 1`),
+      `roots 1 = 1`, `rc 1 = 2`, `roots i = 0` and `rc i = 1` for `2 ≤ i ≤ n`;
+    - Minimal persistent DFVS witness set `sOld = [0, 1]` (`τ_DFVS = 2`). -/
+def twoCycleScanSepState (n : Nat) (_hn : n ≥ 1) : SafeState where
+  liveIds := List.range (n + 1)
+  liveIds_nodup := List.nodup_range
+  heap := fun o =>
+    if o < n + 1 then
+      some ⟨0, if o = 1 then 2 else 1, false,
+        fun s => if s = 0 then some (Val.ptr (twoCycleNext n o)) else none,
+        false, decide (o = 0 ∨ o = 1)⟩
+    else none
+  heap_dom := fun o => by
+    by_cases h : o < n + 1 <;> simp [h, List.mem_range]
+  roots := fun o => if o = 1 then 1 else 0
+  weakIds := []
+  weakIds_nodup := List.nodup_nil
+  weakCB := fun _ => none
+  weakCB_dom := fun _ => by simp
+  sNew := []
+  sNew_nodup := List.nodup_nil
+  sOld := [0, 1]
+  sOld_nodup := by decide
+  allocCtr := 0
+
+private theorem twoCycleScanSepState_objStrongEdges (n : Nat) (hn : n ≥ 1)
+    (u : ObjId) (hu : u < n + 1) :
+    SafeState.objStrongEdges oneSlotCycTG (twoCycleScanSepState n hn) u =
+      [⟨u, 0, twoCycleNext n u⟩] := by
+  have hnext : twoCycleNext n u < n + 1 := twoCycleNext_lt hn hu
+  simp [SafeState.objStrongEdges, twoCycleScanSepState, oneSlotCycTG, hu, hnext, List.mem_range]
+
+private theorem twoCycleScanSepState_mem_edges_iff (n : Nat) (hn : n ≥ 1)
+    (e : Edge ObjId SlotId) :
+    e ∈ ((twoCycleScanSepState n hn).G_heap oneSlotCycTG).edges ↔
+      e.src < n + 1 ∧ e.slot = 0 ∧ e.dst = twoCycleNext n e.src := by
+  change e ∈ SafeState.heapEdges oneSlotCycTG (twoCycleScanSepState n hn) ↔ _
+  rw [SafeState.mem_heapEdges_iff]
+  constructor
+  · rintro ⟨r, hr, hslot, hval, _⟩
+    by_cases hlt : e.src < n + 1
+    · simp only [twoCycleScanSepState, hlt, ite_true, Option.some.injEq] at hr
+      subst hr
+      have hs0 : e.slot = 0 := by simpa [oneSlotCycTG] using hslot
+      simp only [hs0, ite_true, Option.some.injEq, Val.ptr.injEq] at hval
+      exact ⟨hlt, hs0, hval.symm⟩
+    · simp [twoCycleScanSepState, hlt] at hr
+  · rintro ⟨hlt, hs0, hdst⟩
+    have hnext : twoCycleNext n e.src < n + 1 := twoCycleNext_lt hn hlt
+    refine ⟨⟨0, if e.src = 1 then 2 else 1, false,
+        fun s => if s = 0 then some (Val.ptr (twoCycleNext n e.src)) else none,
+        false, decide (e.src = 0 ∨ e.src = 1)⟩,
+      by simp [twoCycleScanSepState, hlt],
+      by dsimp; rw [hs0]; decide,
+      by simp [hs0, hdst],
+      by simp [twoCycleScanSepState, List.mem_range, hdst, hnext]⟩
+
+private theorem twoCycleScanSepState_inDeg (n : Nat) (hn : n ≥ 1) (o : ObjId) (ho : o < n + 1) :
+    inDeg ((twoCycleScanSepState n hn).G_heap oneSlotCycTG) o = 1 := by
+  have hflat : ∀ (L : List Nat), (∀ u ∈ L, u < n + 1) →
+      ((L.flatMap (SafeState.objStrongEdges oneSlotCycTG (twoCycleScanSepState n hn))).filter
+        (fun e => decide (e.dst = o))).length =
+      (L.filter (fun u => decide (twoCycleNext n u = o))).length := by
+    intro L
+    induction L with
+    | nil => intro _; simp
+    | cons u rest ih =>
+      intro hlt
+      have hu : u < n + 1 := hlt u (List.mem_cons_self ..)
+      have hrest : ∀ x ∈ rest, x < n + 1 := fun x hx => hlt x (List.mem_cons_of_mem u hx)
+      rw [List.flatMap_cons, twoCycleScanSepState_objStrongEdges n hn u hu, List.filter_append,
+        List.length_append, ih hrest]
+      simp only [List.filter_cons, List.filter_nil]
+      cases decide (twoCycleNext n u = o) <;> simp <;> omega
+  unfold inDeg
+  change (((List.range (n + 1)).flatMap
+    (SafeState.objStrongEdges oneSlotCycTG (twoCycleScanSepState n hn))).filter
+      (fun e => decide (e.dst = o))).length = 1
+  rw [hflat (List.range (n + 1)) (fun u hu => List.mem_range.mp hu)]
+  have hcongr : cardIn (List.range (n + 1)) (fun u => twoCycleNext n u = o) =
+      cardIn (List.range (n + 1)) (fun u => u = twoCyclePrev n o) :=
+    cardIn_congr fun u hu => twoCycleNext_eq_iff hn (List.mem_range.mp hu) ho
+  change cardIn (List.range (n + 1)) (fun u => twoCycleNext n u = o) = 1
+  rw [hcongr]
+  exact cardIn_singleton List.nodup_range (List.mem_range.mpr (twoCyclePrev_lt hn ho))
+
+theorem twoCycleScanSepState_wf (n : Nat) (hn : n ≥ 1) :
+    WF oneSlotCycTG (twoCycleScanSepState n hn) := by
+  exact {
+    slots_dom := fun o r hr s => by
+      by_cases ho : o < n + 1
+      · simp only [twoCycleScanSepState, ho, ite_true, Option.some.injEq] at hr; subst hr
+        by_cases hs0 : s = 0
+        · subst hs0; simp [oneSlotCycTG]
+        · simp [oneSlotCycTG, hs0]
+      · simp [twoCycleScanSepState, ho] at hr
+    i1_arc_accounting := fun o r hr _ => by
+      by_cases ho : o < n + 1
+      · simp only [twoCycleScanSepState, ho, ite_true, Option.some.injEq] at hr; subst hr
+        have hin := twoCycleScanSepState_inDeg n hn o ho
+        by_cases ho1 : o = 1
+        · subst ho1
+          change (if (1 : ObjId) = 1 then 2 else 1) =
+            inDeg ((twoCycleScanSepState n hn).G_heap oneSlotCycTG) 1 + (if (1 : ObjId) = 1 then 1 else 0)
+          simp [hin]
+        · change (if o = 1 then 2 else 1) =
+            inDeg ((twoCycleScanSepState n hn).G_heap oneSlotCycTG) o + (if o = 1 then 1 else 0)
+          simp [ho1, hin]
+      · simp [twoCycleScanSepState, ho] at hr
+    i1_immortal := fun o r hr himm => by
+      by_cases ho : o < n + 1
+      · simp only [twoCycleScanSepState, ho, ite_true, Option.some.injEq] at hr; subst hr; cases himm
+      · simp [twoCycleScanSepState, ho] at hr
+    i2_live_pos := fun o r hr => by
+      by_cases ho : o < n + 1
+      · simp only [twoCycleScanSepState, ho, ite_true, Option.some.injEq] at hr; subst hr
+        dsimp; split <;> omega
+      · simp [twoCycleScanSepState, ho] at hr
+    i3_root_closure := fun o ho => by
+      by_cases h1 : o = 1
+      · subst h1; simp [twoCycleScanSepState, List.mem_range]; omega
+      · simp [twoCycleScanSepState, h1] at ho
+    i3_heap_closure := fun o r s v hr _ hval => by
+      by_cases ho : o < n + 1
+      · simp only [twoCycleScanSepState, ho, ite_true, Option.some.injEq] at hr; subst hr
+        by_cases hs0 : s = 0
+        · subst hs0
+          simp only [ite_true, Option.some.injEq, Val.ptr.injEq] at hval; subst hval
+          have hnext : twoCycleNext n o < n + 1 := twoCycleNext_lt hn ho
+          simp [twoCycleScanSepState, List.mem_range, hnext]
+        · simp [hs0] at hval
+      · simp [twoCycleScanSepState, ho] at hr
+    i3_weak_closure := fun _ _ h => by simp [twoCycleScanSepState] at h
+    i3_weak_unique := fun o r hr => by
+      by_cases ho : o < n + 1
+      · simp only [twoCycleScanSepState, ho, ite_true, Option.some.injEq] at hr; subst hr
+        simp only [Bool.false_eq_true, false_iff]; rintro ⟨_, _, h, _, _⟩; cases h
+      · simp [twoCycleScanSepState, ho] at hr
+    i4_disjoint := fun _ ⟨h, _⟩ => by cases h
+    i4_subset_cyc := fun o hw => by
+      rcases hw with h | h
+      · cases h
+      · simp only [twoCycleScanSepState, List.mem_cons, List.not_mem_nil, or_false] at h
+        rcases h with rfl | rfl
+        · have hlt : (0 : Nat) < n + 1 := by omega
+          simp [SafeState.isCycObj, twoCycleScanSepState, hlt]; decide
+        · have hlt : (1 : Nat) < n + 1 := by omega
+          simp [SafeState.isCycObj, twoCycleScanSepState, hlt]; decide
+    i4_header_bit := fun o r hr => by
+      by_cases ho : o < n + 1
+      · simp only [twoCycleScanSepState, ho, ite_true, Option.some.injEq] at hr; subst hr
+        simp [SafeState.witnesses, twoCycleScanSepState]
+      · simp [twoCycleScanSepState, ho] at hr
+    i5_dfvs := fun v hcyc => by
+      have hinc : ∀ e ∈ (inducedSubgraph ((twoCycleScanSepState n hn).G_heap oneSlotCycTG)
+          (fun x => ¬ (twoCycleScanSepState n hn).witnesses x)).edges, e.src < e.dst := by
+        intro e he
+        have ⟨he0, hns, hnd⟩ := mem_inducedSubgraph_edges.mp he
+        have ⟨_, _, hdst⟩ := (twoCycleScanSepState_mem_edges_iff n hn e).mp he0
+        have hs0 : e.src ≠ 0 := fun h => hns (Or.inr (by rw [h]; simp [twoCycleScanSepState]))
+        have hs1 : e.src ≠ 1 := fun h => hns (Or.inr (by rw [h]; simp [twoCycleScanSepState]))
+        have hd1 : e.dst ≠ 1 := fun h => hnd (Or.inr (by rw [h]; simp [twoCycleScanSepState]))
+        unfold twoCycleNext at hdst
+        simp only [hs0, ite_false] at hdst
+        by_cases hsn : e.src < n
+        · simp only [hsn, ite_true] at hdst
+          rw [hdst]
+          exact Nat.lt_succ_self e.src
+        · simp only [hsn, ite_false] at hdst; exact absurd hdst hd1
+      have hlt_rp : ∀ {a b}, ReachPlus (inducedSubgraph ((twoCycleScanSepState n hn).G_heap oneSlotCycTG)
+          (fun x => ¬ (twoCycleScanSepState n hn).witnesses x)) a b → a < b := by
+        intro a b hr
+        induction hr with
+        | single hadj =>
+          obtain ⟨e, he, rfl, rfl⟩ := hadj
+          exact hinc e he
+        | step hadj _ ih =>
+          obtain ⟨e, he, rfl, rfl⟩ := hadj
+          exact Nat.lt_trans (hinc e he) ih
+      exact Nat.lt_irrefl v (hlt_rp hcyc)
+    i6_prim_leaf_closure := fun _ _ _ _ _ _ hprim => by simp [oneSlotCycTG] at hprim
+    i6_type_graph := fun e he ru rv hru hrv _ => by
+      have hlt := ((twoCycleScanSepState_mem_edges_iff n hn e).mp he).1
+      have hdst_lt : e.dst < n + 1 :=
+        List.mem_range.mp (((twoCycleScanSepState n hn).G_heap oneSlotCycTG).edges_valid e he).2
+      simp only [twoCycleScanSepState, hlt, hdst_lt, ite_true, Option.some.injEq] at hru hrv
+      subst hru; subst hrv
+      exact ⟨by dsimp; decide, 0, by decide, ⟨⟨0, (), 0⟩, by decide, rfl, rfl⟩, Or.inr (Or.inl rfl)⟩
+  }
+
+/-- **Theorem B — Parametric Two-Cycle `(n + 1)` Scan-Domain Separation Theorem
+    (`theorem_scan_domain_two_cycle_separation`)** (Audit p. 3):
+    For EVERY `n ≥ 1`, on `σ := twoCycleScanSepState n hn` over `oneSlotCycTG`:
+    1. `WF oneSlotCycTG σ`;
+    2. `|C| = |Z| = |Q| = n + 1` with `Z = Q = C`;
+    3. Minimum persistent DFVS cardinality is **`τ_DFVS(G[C]) = τ_DFVS(G_heap) = 2`**
+       (every DFVS must hit `0` and at least one vertex `w ∈ {1, …, n}`, tightly achieved by `{0, 1}`);
+    4. Unique unreachable source SCC is `{0}`, offline 1-round minimum scan domain is `M_min = {0}`
+       (`|M_min| = 1`), tightly achieved with exact white set `Γ({0}) = X = {0}` by singleton seed `{0}`;
+    5. For **EVERY** valid persistent DFVS `W ⊆ C` of `G[C]`, `M(W) = Q = C` has cardinality
+       **`|M(W)| = n + 1 = (n + 1) * |M_min|`**! -/
+theorem theorem_scan_domain_two_cycle_separation (n : Nat) (hn : n ≥ 1) :
+    let σ := twoCycleScanSepState n hn
+    letI : DecidablePred (cycZ oneSlotCycTG σ) := decPred _
+    letI : DecidablePred (Q_cyc oneSlotCycTG σ) := decPred _
+    letI : DecidablePred (minScanDomain oneSlotCycTG σ) := decPred _
+    letI : DecidablePred (exactSourceGamma oneSlotCycTG σ) := decPred _
+    letI : DecidablePred (markGrayM oneSlotCycTG σ (fun x => x = 0)) := decPred _
+    -- (1) Well-formedness
+    WF oneSlotCycTG σ ∧
+    -- (2) `|C| = |Z| = |Q| = n + 1` with `Z = Q = C`
+    (∀ v, σ.isCycObj oneSlotCycTG v = true ↔ v < n + 1) ∧
+    cardIn σ.liveIds (fun v => σ.isCycObj oneSlotCycTG v = true) = n + 1 ∧
+    (∀ v, cycZ oneSlotCycTG σ v ↔ v < n + 1) ∧
+    cardIn σ.liveIds (cycZ oneSlotCycTG σ) = n + 1 ∧
+    (∀ v, Q_cyc oneSlotCycTG σ v ↔ v < n + 1) ∧
+    cardIn σ.liveIds (Q_cyc oneSlotCycTG σ) = n + 1 ∧
+    -- (3) Persistent DFVS minimum cardinality `τ_DFVS(G[C]) = τ_DFVS(G_heap) = 2`
+    (∀ (W : ObjId → Prop) [DecidablePred W], IsDFVS (σ.G_cyc oneSlotCycTG) W →
+      W 0 ∧ (∃ w, 1 ≤ w ∧ w ≤ n ∧ W w) ∧ 2 ≤ card (σ.G_cyc oneSlotCycTG) W) ∧
+    tauDFVS (σ.G_cyc oneSlotCycTG) = 2 ∧
+    tauDFVS (σ.G_heap oneSlotCycTG) = 2 ∧
+    -- (4) Offline 1-round minimum scan domain `M_min = {0}` (`|M_min| = 1`), exact seed `{0}`
+    (∀ v, minScanDomain oneSlotCycTG σ v ↔ v = 0) ∧
+    cardIn σ.liveIds (minScanDomain oneSlotCycTG σ) = 1 ∧
+    (∀ v, exactSourceGamma oneSlotCycTG σ v ↔ v = 0) ∧
+    (∀ v ∈ σ.liveIds,
+      whiteGamma oneSlotCycTG σ (markGrayM oneSlotCycTG σ (fun x => x = 0)) v ↔
+      exactSourceGamma oneSlotCycTG σ v) ∧
+    (∀ v, markGrayM oneSlotCycTG σ (fun x => x = 0) v ↔ minScanDomain oneSlotCycTG σ v) ∧
+    -- (5) Universal `(n + 1)` scan-domain separation for EVERY persistent DFVS `W ⊆ C`
+    (∀ (W : ObjId → Prop) [DecidablePred W] [DecidablePred (markGrayM oneSlotCycTG σ W)],
+      (∀ w, W w → σ.isCycObj oneSlotCycTG w = true) →
+      IsDFVS (σ.G_cyc oneSlotCycTG) W →
+      (∀ v, markGrayM oneSlotCycTG σ W v ↔ Q_cyc oneSlotCycTG σ v) ∧
+      (∀ v, markGrayM oneSlotCycTG σ W v ↔ v < n + 1) ∧
+      cardIn σ.liveIds (markGrayM oneSlotCycTG σ W) = n + 1 ∧
+      cardIn σ.liveIds (markGrayM oneSlotCycTG σ W) =
+        (n + 1) * cardIn σ.liveIds (minScanDomain oneSlotCycTG σ)) := by
+  intro σ
+  letI : DecidablePred (cycZ oneSlotCycTG σ) := decPred _
+  letI : DecidablePred (Q_cyc oneSlotCycTG σ) := decPred _
+  letI : DecidablePred (minScanDomain oneSlotCycTG σ) := decPred _
+  letI : DecidablePred (exactSourceGamma oneSlotCycTG σ) := decPred _
+  letI : DecidablePred (markGrayM oneSlotCycTG σ (fun x => x = 0)) := decPred _
+  letI : DecidablePred (SafeState.Unreachable oneSlotCycTG σ) := decPred _
+  have hwf : WF oneSlotCycTG σ := twoCycleScanSepState_wf n hn
+  let G_cyc := σ.G_cyc oneSlotCycTG
+  have hcyc_iff : ∀ (v : Nat), σ.isCycObj oneSlotCycTG v = true ↔ v < n + 1 := by
+    intro v
+    by_cases hv : v < n + 1
+    · simp [SafeState.isCycObj, σ, twoCycleScanSepState, hv]; decide
+    · simp [SafeState.isCycObj, σ, twoCycleScanSepState, hv]
+  have hGcyc_verts : G_cyc.verts = List.range (n + 1) := by
+    change (List.range (n + 1)).filter (fun o => decide (σ.isCycObj oneSlotCycTG o = true)) =
+      List.range (n + 1)
+    exact List.filter_eq_self.mpr fun x hx =>
+      decide_eq_true_eq.mpr ((hcyc_iff x).mpr (List.mem_range.mp hx))
+  have hGcyc_edges_iff : ∀ e, e ∈ G_cyc.edges ↔
+      e.src < n + 1 ∧ e.slot = 0 ∧ e.dst = twoCycleNext n e.src := by
+    intro e
+    rw [mem_G_cyc_edges_iff, twoCycleScanSepState_mem_edges_iff n hn]
+    constructor
+    · exact fun h => h.1
+    · rintro ⟨hlt, hs0, hdst⟩
+      have hdst_lt : e.dst < n + 1 := by rw [hdst]; exact twoCycleNext_lt hn hlt
+      exact ⟨⟨hlt, hs0, hdst⟩, (hcyc_iff e.src).mpr hlt, (hcyc_iff e.dst).mpr hdst_lt⟩
+  have hcard_range_lt : cardIn (List.range (n + 1)) (fun x => x < n + 1) = n + 1 := by
+    have hfilt : (List.range (n + 1)).filter (fun x => decide (x < n + 1)) = List.range (n + 1) :=
+      List.filter_eq_self.mpr fun x hx => decide_eq_true_eq.mpr (List.mem_range.mp hx)
+    unfold cardIn
+    rw [hfilt, List.length_range]
+  have hC_card : cardIn σ.liveIds (fun v => σ.isCycObj oneSlotCycTG v = true) = n + 1 := by
+    rw [cardIn_congr fun x _ => hcyc_iff x]
+    exact hcard_range_lt
+  -- Reachability isolation of left component `{0}` and right component `{1, …, n}`
+  have hreach_from_0 : ∀ a b, Reach (σ.G_heap oneSlotCycTG) a b → a = 0 → b = 0 := by
+    intro a b hr
+    induction hr with
+    | refl => exact id
+    | step hadj _ ih =>
+      intro ha; subst ha
+      obtain ⟨e, he, hsrc, hdst⟩ := hadj
+      have ⟨_, _, hed⟩ := (twoCycleScanSepState_mem_edges_iff n hn e).mp he
+      rw [hsrc] at hed
+      simp [twoCycleNext] at hed
+      exact ih (hdst.symm.trans hed)
+  have hreach_from_right : ∀ (a b : Nat), Reach (σ.G_heap oneSlotCycTG) a b →
+      (1 ≤ a ∧ a ≤ n) → 1 ≤ b ∧ b ≤ n := by
+    intro a b hr
+    induction hr with
+    | refl => exact id
+    | @step x y _ hadj _ ih =>
+      intro ⟨hx1, hxn⟩
+      obtain ⟨e, he, hsrc, hdst⟩ := hadj
+      have ⟨_, _, hed⟩ := (twoCycleScanSepState_mem_edges_iff n hn e).mp he
+      rw [hsrc] at hed
+      apply ih
+      have hy : (y : Nat) = twoCycleNext n x := hdst.symm.trans hed
+      change 1 ≤ (y : Nat) ∧ (y : Nat) ≤ n
+      rw [hy]
+      unfold twoCycleNext
+      split
+      · omega
+      · split <;> omega
+  -- Explicit cyclic walks in `G_cyc`
+  have hstep_cyc : ∀ (i : Nat), i < n + 1 → Adj G_cyc i (twoCycleNext n i) := fun i hi =>
+    ⟨⟨i, 0, twoCycleNext n i⟩, (hGcyc_edges_iff _).mpr ⟨hi, rfl, rfl⟩, rfl, rfl⟩
+  have h0_cyc : Cyclic G_cyc 0 := by
+    have h := hstep_cyc 0 (by omega)
+    simp [twoCycleNext] at h
+    exact ReachPlus.single h
+  have hright_add : ∀ (k a : Nat), 1 ≤ a → a + k ≤ n → Reach G_cyc a (a + k) := by
+    intro k
+    induction k with
+    | zero => intro a _ _; exact Reach.refl a
+    | succ k ih =>
+      intro a ha hle
+      have hadj := hstep_cyc (a + k) (by omega)
+      have hnext_eq : twoCycleNext n (a + k) = a + (k + 1) := by
+        unfold twoCycleNext
+        have hne0 : a + k ≠ 0 := by omega
+        have hlt : a + k < n := by omega
+        simp only [hne0, hlt, ite_false, ite_true]
+        omega
+      rw [hnext_eq] at hadj
+      exact (ih a ha (by omega)).trans (Reach.single hadj)
+  have hadj_wrap : Adj G_cyc n 1 := by
+    have h := hstep_cyc n (by omega)
+    have hnext_n : twoCycleNext n n = 1 := by
+      unfold twoCycleNext
+      have hne0 : n ≠ 0 := by omega
+      simp [hne0]
+    rwa [hnext_n] at h
+  have hright_reachPlus : ∀ (u v : Nat), 1 ≤ u → u ≤ n → 1 ≤ v → v ≤ n → ReachPlus G_cyc u v := by
+    intro u v hu1 hun hv1 hvn
+    have h_un : Reach G_cyc u n := by
+      have h := hright_add (n - u) u hu1 (by omega)
+      rwa [show u + (n - u) = n by omega] at h
+    have h_1v : Reach G_cyc 1 v := by
+      have h := hright_add (v - 1) 1 (by omega) (by omega)
+      rwa [show 1 + (v - 1) = v by omega] at h
+    exact h_un.trans_reachPlus (ReachPlus.of_adj_reach hadj_wrap h_1v)
+  have hZ_iff : ∀ (v : Nat), cycZ oneSlotCycTG σ v ↔ v < n + 1 := by
+    intro v
+    constructor
+    · intro hv
+      exact (hcyc_iff v).mp (mem_G_cyc_verts_iff.mp hv.src_mem)
+    · intro hv
+      by_cases hv0 : v = 0
+      · subst hv0; exact h0_cyc
+      · exact hright_reachPlus v v (by omega) (by omega) (by omega) (by omega)
+  have hZ_card : cardIn σ.liveIds (cycZ oneSlotCycTG σ) = n + 1 := by
+    rw [cardIn_congr fun x _ => hZ_iff x]
+    exact hcard_range_lt
+  have hQ_iff : ∀ (v : Nat), Q_cyc oneSlotCycTG σ v ↔ v < n + 1 := by
+    intro v
+    constructor
+    · rintro ⟨hv_mem, _, _, _⟩
+      exact (hcyc_iff v).mp (mem_G_cyc_verts_iff.mp hv_mem)
+    · intro hv
+      exact onDirectedCycle_subset_cycleClosure ((hZ_iff v).mpr hv)
+  have hQ_card : cardIn σ.liveIds (Q_cyc oneSlotCycTG σ) = n + 1 := by
+    rw [cardIn_congr fun x _ => hQ_iff x]
+    exact hcard_range_lt
+  -- Root reachability, `U(σ) = {0}`, unique unreachable source SCC `{0}`, and `M_min = {0}`
+  have hReach_iff : ∀ (v : Nat), SafeState.Reach_heap oneSlotCycTG σ v ↔ 1 ≤ v ∧ v ≤ n := by
+    intro v
+    constructor
+    · rintro ⟨_, r0, hr0, hr⟩
+      have hr0_1 : r0 = 1 := by
+        by_cases h1 : r0 = 1
+        · exact h1
+        · exfalso; simp [SafeState.rootSupp, σ, twoCycleScanSepState, h1] at hr0
+      subst hr0_1
+      exact hreach_from_right 1 v hr ⟨by omega, by omega⟩
+    · rintro ⟨hv1, hvn⟩
+      refine ⟨List.mem_range.mpr (by omega), 1, by simp [SafeState.rootSupp, σ, twoCycleScanSepState], ?_⟩
+      exact (hright_reachPlus 1 v (by omega) (by omega) hv1 hvn).toReach.mono
+        (inducedSubgraph_isSubgraph (σ.G_heap oneSlotCycTG) _).2
+  have hU_iff : ∀ (v : Nat), SafeState.Unreachable oneSlotCycTG σ v ↔ v = 0 := by
+    intro v
+    constructor
+    · rintro ⟨harc, hnr⟩
+      have hlt : v < n + 1 := List.mem_range.mp (SafeState.isArc_mem_liveIds harc)
+      by_cases hv0 : v = 0
+      · exact hv0
+      · exfalso; exact hnr ((hReach_iff v).mpr ⟨by omega, by omega⟩)
+    · rintro rfl
+      refine ⟨hwf.isCycObj_isArc ((hcyc_iff 0).mpr (by omega)), fun hr => ?_⟩
+      have ⟨h1, _⟩ := (hReach_iff 0).mp hr
+      omega
+  have hsrc0 : InSourceSCC (σ.G_heap oneSlotCycTG) (SafeState.Unreachable oneSlotCycTG σ) 0 := by
+    refine ⟨mem_inducedSubgraph_verts.mpr ⟨List.mem_range.mpr (by omega), (hU_iff 0).mpr rfl⟩,
+      fun x hx0 => ?_⟩
+    cases hx0 with
+    | refl => exact Reach.refl 0
+    | step hadj _ =>
+      have hx0' : x = 0 := (hU_iff x).mp (mem_inducedSubgraph_verts.mp hadj.src_mem).2
+      subst hx0'
+      exact Reach.refl 0
+  have hK0 : IsUnreachSourceSCC oneSlotCycTG σ (fun v => v = 0) := by
+    refine ⟨0, hsrc0, fun v => ?_⟩
+    constructor
+    · rintro rfl; exact ⟨Reach.refl 0, Reach.refl 0⟩
+    · rintro ⟨h0v, _⟩
+      exact hreach_from_0 0 v (h0v.mono (inducedSubgraph_isSubgraph (σ.G_heap oneSlotCycTG) _).2) rfl
+  have huniq_srcSCC : ∀ K, IsUnreachSourceSCC oneSlotCycTG σ K → ∀ v, K v ↔ v = 0 := by
+    intro K hK
+    rcases unreachSourceSCC_eq_or_disjoint hK hK0 with heq | hdisj
+    · exact heq
+    · obtain ⟨u0, _, hu0K⟩ := (unreachSourceSCC_closed_all_incoming hwf hK).1
+      have hu0U := ((unreachSourceSCC_closed_all_incoming hwf hK).2.1 u0 hu0K).2.1
+      exact absurd ⟨hu0K, (hU_iff u0).mp hu0U⟩ (hdisj u0)
+  have hminScan_iff : ∀ (v : Nat), minScanDomain oneSlotCycTG σ v ↔ v = 0 := by
+    intro v
+    constructor
+    · rintro ⟨K, hK, u, huK, huv⟩
+      have hu0 : u = 0 := (huniq_srcSCC K hK u).mp huK
+      subst hu0
+      exact hreach_from_0 0 v (huv.mono (inducedSubgraph_isSubgraph (σ.G_heap oneSlotCycTG) _).2) rfl
+    · rintro rfl
+      exact ⟨fun x => x = 0, hK0, 0, rfl, Reach.refl 0⟩
+  have hminScan_card : cardIn σ.liveIds (minScanDomain oneSlotCycTG σ) = 1 := by
+    rw [cardIn_congr fun x _ => hminScan_iff x]
+    exact cardIn_singleton List.nodup_range (List.mem_range.mpr (by omega))
+  have hX_iff : ∀ (v : Nat), exactSourceGamma oneSlotCycTG σ v ↔ v = 0 := by
+    intro v
+    constructor
+    · rintro ⟨hcy, hnotp⟩
+      have hlt : v < n + 1 := (hcyc_iff v).mp hcy
+      by_cases hv0 : v = 0
+      · exact hv0
+      · exfalso
+        have hanch1 : cycExternalAnchors oneSlotCycTG σ 1 :=
+          ⟨(hcyc_iff 1).mpr (by omega), Or.inl (by simp [σ, twoCycleScanSepState])⟩
+        exact hnotp ⟨1, hanch1, (hright_reachPlus 1 v (by omega) (by omega) (by omega) (by omega)).toReach⟩
+    · rintro rfl
+      letI : DecidablePred (fun x : ObjId => x = 0) := inferInstance
+      exact (unreachSourceSCC_every_vertex_on_cycle_and_in_C_and_X hwf hK0).2.2.1 0 rfl
+  have hexact0 : ∀ v ∈ σ.liveIds,
+      whiteGamma oneSlotCycTG σ (markGrayM oneSlotCycTG σ (fun x => x = 0)) v ↔
+      exactSourceGamma oneSlotCycTG σ v :=
+    (theorem_12_exact_whiteGamma_iff_hits_every_sourceSCC hwf (Seeds := fun x => x = 0)
+      (fun s hs => by subst hs; exact ⟨List.mem_range.mpr (by omega), (hcyc_iff 0).mpr (by omega)⟩)).mpr
+      (fun K hK => ⟨0, (huniq_srcSCC K hK 0).mpr rfl, rfl⟩)
+  have hM0_eq_minScan : ∀ v, markGrayM oneSlotCycTG σ (fun x => x = 0) v ↔
+      minScanDomain oneSlotCycTG σ v := by
+    intro v
+    constructor
+    · rintro ⟨s, rfl, _, hr⟩
+      have hv0 : v = 0 :=
+        hreach_from_0 0 v (hr.mono (inducedSubgraph_isSubgraph (σ.G_heap oneSlotCycTG) _).2) rfl
+      exact (hminScan_iff v).mpr hv0
+    · intro hv
+      have hv0 : v = 0 := (hminScan_iff v).mp hv
+      subst hv0
+      exact seed_mem_markGrayM rfl ((hcyc_iff 0).mpr (by omega))
+  -- Persistent DFVS lower bound and exact `τ_DFVS = 2`
+  have hdfvs_hits : ∀ (W : ObjId → Prop) [DecidablePred W], IsDFVS G_cyc W →
+      W 0 ∧ (∃ w, 1 ≤ w ∧ w ≤ n ∧ W w) ∧ 2 ≤ card G_cyc W := by
+    intro W _ hW
+    have hW0 : W 0 := Classical.byContradiction fun h0 => by
+      have he0 : (⟨0, 0, 0⟩ : Edge ObjId SlotId) ∈
+          (inducedSubgraph G_cyc (fun x => ¬ W x)).edges :=
+        mem_inducedSubgraph_edges.mpr
+          ⟨(hGcyc_edges_iff _).mpr ⟨show (0 : Nat) < n + 1 by omega, rfl, by simp [twoCycleNext]⟩, h0, h0⟩
+      exact hW 0 (ReachPlus.single ⟨⟨0, 0, 0⟩, he0, rfl, rfl⟩)
+    have hWright : ∃ (w : Nat), 1 ≤ w ∧ w ≤ n ∧ W w := Classical.byContradiction fun hno => by
+      have hnotW : ∀ (x : Nat), 1 ≤ x → x ≤ n → ¬ W x := fun x h1 hn' hWx => hno ⟨x, h1, hn', hWx⟩
+      have hlift : ∀ {a b : Nat}, ReachPlus G_cyc a b → (1 ≤ a ∧ a ≤ n) →
+          ReachPlus (inducedSubgraph G_cyc (fun x => ¬ W x)) a b := by
+        intro a b hr
+        induction hr with
+        | single hadj =>
+          intro ha
+          obtain ⟨e, he, rfl, rfl⟩ := hadj
+          have hb : 1 ≤ e.dst ∧ e.dst ≤ n :=
+            hreach_from_right e.src e.dst (Reach.single ⟨e, (mem_G_cyc_edges_iff.mp he).1, rfl, rfl⟩) ha
+          exact ReachPlus.single
+            ⟨e, mem_inducedSubgraph_edges.mpr ⟨he, hnotW _ ha.1 ha.2, hnotW _ hb.1 hb.2⟩, rfl, rfl⟩
+        | step hadj _ ih =>
+          intro ha
+          obtain ⟨e, he, rfl, rfl⟩ := hadj
+          have hb : 1 ≤ e.dst ∧ e.dst ≤ n :=
+            hreach_from_right e.src e.dst (Reach.single ⟨e, (mem_G_cyc_edges_iff.mp he).1, rfl, rfl⟩) ha
+          exact ReachPlus.step
+            ⟨e, mem_inducedSubgraph_edges.mpr ⟨he, hnotW _ ha.1 ha.2, hnotW _ hb.1 hb.2⟩, rfl, rfl⟩
+            (ih hb)
+      exact hW 1 (hlift (hright_reachPlus 1 1 (by omega) (by omega) (by omega) (by omega)) ⟨by omega, by omega⟩)
+    obtain ⟨w, hw1, hwn, hWw⟩ := hWright
+    have hcard_ge2 : 2 ≤ card G_cyc W :=
+      cardIn_ge_two_of_disjoint_hits
+        (P₁ := fun x => x = 0) (P₂ := fun x => 1 ≤ x ∧ x ≤ n) (W := W)
+        (fun x _ ⟨hx0, hx1, _⟩ => by omega)
+        ⟨0, by rw [hGcyc_verts]; exact List.mem_range.mpr (by omega), rfl, hW0⟩
+        ⟨w, by rw [hGcyc_verts]; exact List.mem_range.mpr (by omega), ⟨hw1, hwn⟩, hWw⟩
+    exact ⟨hW0, ⟨w, hw1, hwn, hWw⟩, hcard_ge2⟩
+  have hcard_wit : card G_cyc σ.witnesses = 2 := by
+    unfold card
+    rw [hGcyc_verts]
+    have hcongr : cardIn (List.range (n + 1)) σ.witnesses =
+        cardIn (List.range (n + 1)) (fun x => x = 0 ∨ x = 1) :=
+      cardIn_congr fun x _ => by simp [SafeState.witnesses, σ, twoCycleScanSepState]
+    rw [hcongr, cardIn_union_disjoint (fun x _ ⟨h0, h1⟩ => by omega),
+      cardIn_singleton List.nodup_range (List.mem_range.mpr (by omega)),
+      cardIn_singleton List.nodup_range (List.mem_range.mpr (by omega))]
+  have htau_cyc : tauDFVS G_cyc = 2 :=
+    tauDFVS_eq_of_bounds
+      (fun W _ hW => (hdfvs_hits W hW).2.2)
+      ⟨σ.witnesses, inferInstance, (isDFVS_G_heap_iff_G_cyc hwf).mp hwf.i5_dfvs, hcard_wit⟩
+  have htau_heap : tauDFVS (σ.G_heap oneSlotCycTG) = 2 :=
+    tauDFVS_eq_of_bounds
+      (fun W _ hW => by
+        have h := (hdfvs_hits W ((isDFVS_G_heap_iff_G_cyc hwf).mp hW)).2.2
+        unfold card at h ⊢
+        rw [hGcyc_verts] at h
+        exact h)
+      ⟨σ.witnesses, inferInstance, hwf.i5_dfvs, by
+        unfold card at hcard_wit ⊢
+        rw [hGcyc_verts] at hcard_wit
+        exact hcard_wit⟩
+  -- Universal `(n + 1)` scan-domain separation for EVERY persistent DFVS `W ⊆ C`
+  have hsep_all :
+      ∀ (W : ObjId → Prop) [DecidablePred W] [DecidablePred (markGrayM oneSlotCycTG σ W)],
+        (∀ w, W w → σ.isCycObj oneSlotCycTG w = true) →
+        IsDFVS G_cyc W →
+        (∀ v, markGrayM oneSlotCycTG σ W v ↔ Q_cyc oneSlotCycTG σ v) ∧
+        (∀ v, markGrayM oneSlotCycTG σ W v ↔ v < n + 1) ∧
+        cardIn σ.liveIds (markGrayM oneSlotCycTG σ W) = n + 1 ∧
+        cardIn σ.liveIds (markGrayM oneSlotCycTG σ W) =
+          (n + 1) * cardIn σ.liveIds (minScanDomain oneSlotCycTG σ) := by
+    intro W _ _ hW_sub hW_dfvs
+    obtain ⟨_, _, _, _, _, hexact⟩ := (theorem_scan_lower_bound_state hwf).1 W hW_sub hW_dfvs
+    have hW_sub_Q : ∀ w, W w → Q_cyc oneSlotCycTG σ w :=
+      fun w hw => (hQ_iff w).mpr ((hcyc_iff w).mp (hW_sub w hw))
+    have hMW_eq_Q : ∀ v, markGrayM oneSlotCycTG σ W v ↔ Q_cyc oneSlotCycTG σ v :=
+      hexact.mpr hW_sub_Q
+    have hMW_iff : ∀ v, markGrayM oneSlotCycTG σ W v ↔ v < n + 1 :=
+      fun v => (hMW_eq_Q v).trans (hQ_iff v)
+    have hMW_card : cardIn σ.liveIds (markGrayM oneSlotCycTG σ W) = n + 1 := by
+      rw [cardIn_congr fun x _ => hMW_iff x]
+      exact hcard_range_lt
+    exact ⟨hMW_eq_Q, hMW_iff, hMW_card, by rw [hMW_card, hminScan_card, Nat.mul_one]⟩
+  exact ⟨hwf, hcyc_iff, hC_card, hZ_iff, hZ_card, hQ_iff, hQ_card, hdfvs_hits, htau_cyc, htau_heap,
+    hminScan_iff, hminScan_card, hX_iff, hexact0, hM0_eq_minScan, hsep_all⟩
+
+/-- **Concrete `n = 3` Audit p. 3 Corollary (`theorem_scan_domain_two_cycle_separation_n3`)**:
+    Instantiates `theorem_scan_domain_two_cycle_separation` at `n = 3` (matching Audit p. 3's
+    `{a} + {b, c, d}` 4-vertex diagram):
+    - `|C| = |Z| = |Q| = 4`;
+    - `τ_DFVS(G[C]) = 2`;
+    - `|M_min| = 1` (offline exact seed `{0}`);
+    - For EVERY persistent DFVS `W ⊆ C`, `|M(W)| = 4 = 4 * |M_min|`. -/
+theorem theorem_scan_domain_two_cycle_separation_n3 :
+    let σ := twoCycleScanSepState 3 (by decide)
+    letI : DecidablePred (cycZ oneSlotCycTG σ) := decPred _
+    letI : DecidablePred (Q_cyc oneSlotCycTG σ) := decPred _
+    letI : DecidablePred (minScanDomain oneSlotCycTG σ) := decPred _
+    WF oneSlotCycTG σ ∧
+    cardIn σ.liveIds (fun v => σ.isCycObj oneSlotCycTG v = true) = 4 ∧
+    cardIn σ.liveIds (cycZ oneSlotCycTG σ) = 4 ∧
+    cardIn σ.liveIds (Q_cyc oneSlotCycTG σ) = 4 ∧
+    tauDFVS (σ.G_cyc oneSlotCycTG) = 2 ∧
+    cardIn σ.liveIds (minScanDomain oneSlotCycTG σ) = 1 ∧
+    (∀ (W : ObjId → Prop) [DecidablePred W] [DecidablePred (markGrayM oneSlotCycTG σ W)],
+      (∀ w, W w → σ.isCycObj oneSlotCycTG w = true) →
+      IsDFVS (σ.G_cyc oneSlotCycTG) W →
+      cardIn σ.liveIds (markGrayM oneSlotCycTG σ W) = 4 ∧
+      cardIn σ.liveIds (markGrayM oneSlotCycTG σ W) =
+        4 * cardIn σ.liveIds (minScanDomain oneSlotCycTG σ)) := by
+  obtain ⟨hwf, _, hC, _, hZ, _, hQ, _, htau, _, _, hMmin, _, _, _, hsep⟩ :=
+    theorem_scan_domain_two_cycle_separation 3 (by decide)
+  exact ⟨hwf, hC, hZ, hQ, htau, hMmin, fun W _ _ hW_sub hW_dfvs =>
+    let ⟨_, _, hcard, hratio⟩ := hsep W hW_sub hW_dfvs
+    ⟨hcard, hratio⟩⟩
+
+end StageFix5AScanLowerBound
 
 end SSCC
