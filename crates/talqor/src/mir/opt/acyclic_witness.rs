@@ -30,8 +30,10 @@ use crate::mir::low::{
 use crate::mir::mid::MidFunction;
 use crate::mir::{BlockId, MirFieldStorageKind, MirTypeLayout};
 use crate::runtime::{
-    is_cycle_capable_elem_tag, META_HAS_DYNAMIC_TAGS, META_MAY_CYCLE, TAG_BOOL, TAG_FLOAT,
-    TAG_INT, TAG_NONE, TAG_STRING, TAG_TENSOR, TAG_VECTOR, TAG_WEAK,
+    is_cycle_capable_elem_tag, HAZARD_SITE_BORROWED_RECV, HAZARD_SITE_ELIDED,
+    HAZARD_SITE_UNOWNED_RECV, HAZARD_SITE_WOULD_ELIDE_BORROWED, HAZARD_SITE_WOULD_ELIDE_NOSELF,
+    META_HAS_DYNAMIC_TAGS, META_MAY_CYCLE, TAG_BOOL, TAG_FLOAT, TAG_INT, TAG_NONE, TAG_STRING,
+    TAG_TENSOR, TAG_VECTOR, TAG_WEAK,
 };
 
 use super::type_scc::TypeSccGraph;
@@ -125,10 +127,28 @@ pub struct SiteTcbAudit {
 /// `SsccCompileStats`.
 pub fn analyze_and_attach_witnesses(
     low: &mut LowFunction,
+    mid: &MidFunction,
+    sccs: &TypeSccGraph,
+    call_abis: Option<&ModuleCallAbiMap>,
+    mode: SsccElisionMode,
+) -> Result<SsccCompileStats, String> {
+    analyze_and_attach_witnesses_with_hazards(low, mid, sccs, call_abis, mode, None, false)
+}
+
+/// Extended witness analyzer supporting Phase Fix-5A Experiment 4:
+/// - `unsafe_hazard == Some(SsccUnsafeHazard::NoSelfCheck)`: records sites where receiver is
+///   `Fresh` or `UniqueOwned` (passing all Guardrail A + dominance + escape checks) and only
+///   Guardrail B (`MayNotAlias`) prevented elision into `low.unsafe_hazard_elided_sites`.
+/// - `record_hazard_shadow`: records static `HAZARD_SITE_*` flags for every store site into
+///   `low.hazard_site_flags` (used by `--sscc-hazard-shadow` / `TALQOR_HAZARD_SHADOW_JSON`).
+pub fn analyze_and_attach_witnesses_with_hazards(
+    low: &mut LowFunction,
     _mid: &MidFunction,
     sccs: &TypeSccGraph,
     call_abis: Option<&ModuleCallAbiMap>,
     mode: SsccElisionMode,
+    unsafe_hazard: Option<crate::SsccUnsafeHazard>,
+    record_hazard_shadow: bool,
 ) -> Result<SsccCompileStats, String> {
     let mut stats = SsccCompileStats::ZERO;
     if low.blocks.is_empty() {
@@ -137,12 +157,15 @@ pub fn analyze_and_attach_witnesses(
 
     let (predecessors, dominators) = compute_low_cfg_and_dom(low);
     let mut proofs: Vec<LowProof> = Vec::new();
+    let mut unsafe_no_self_sites: Vec<(BlockId, usize)> = Vec::new();
+    let mut shadow_flags_out: Vec<((BlockId, usize), u64)> = Vec::new();
     let emit_proofs = mode.is_enabled();
     let mask = if mode.allows_interproc_call_summaries() {
         WitnessAssumptionMask::PRODUCTION
     } else {
         WitnessAssumptionMask::LOCAL_ONLY
     };
+    let collect_no_self = unsafe_hazard == Some(crate::SsccUnsafeHazard::NoSelfCheck);
 
     for block in &low.blocks {
         for (inst_idx, instruction) in block.instructions.iter().enumerate() {
@@ -152,6 +175,20 @@ pub fn analyze_and_attach_witnesses(
 
             if !emit_proofs {
                 stats.emitted = stats.emitted.saturating_add(1);
+                if record_hazard_shadow {
+                    let hflags = compute_static_hazard_flags(
+                        low,
+                        call_abis,
+                        &predecessors,
+                        &dominators,
+                        block.id,
+                        inst_idx,
+                        &site,
+                        false,
+                        mask,
+                    );
+                    shadow_flags_out.push(((block.id, inst_idx), hflags));
+                }
                 continue;
             }
 
@@ -214,19 +251,183 @@ pub fn analyze_and_attach_witnesses(
                             instruction: inst_idx,
                         },
                     });
+                    if record_hazard_shadow {
+                        shadow_flags_out.push(((block.id, inst_idx), HAZARD_SITE_ELIDED));
+                    }
                 }
                 None => {
-                    stats.emitted = stats.emitted.saturating_add(1);
+                    let hflags = if collect_no_self || record_hazard_shadow {
+                        compute_static_hazard_flags(
+                            low,
+                            call_abis,
+                            &predecessors,
+                            &dominators,
+                            block.id,
+                            inst_idx,
+                            &site,
+                            false,
+                            mask,
+                        )
+                    } else {
+                        0
+                    };
+                    if record_hazard_shadow {
+                        shadow_flags_out.push(((block.id, inst_idx), hflags));
+                    }
+                    if collect_no_self && (hflags & HAZARD_SITE_WOULD_ELIDE_NOSELF) != 0 {
+                        unsafe_no_self_sites.push((block.id, inst_idx));
+                        stats.eliminated_fresh = stats.eliminated_fresh.saturating_add(1);
+                    } else {
+                        stats.emitted = stats.emitted.saturating_add(1);
+                    }
                 }
             }
         }
     }
 
+    if record_hazard_shadow {
+        for (site_key, flags) in shadow_flags_out {
+            low.hazard_site_flags.insert(site_key, flags);
+        }
+    }
+    if collect_no_self {
+        for site_key in unsafe_no_self_sites {
+            low.unsafe_hazard_elided_sites.insert(site_key);
+        }
+    }
+
     if emit_proofs && !proofs.is_empty() {
-        low.attach_verified_proofs(proofs)?;
+        low.attach_verified_proofs_with_unsafe_hazard(proofs, unsafe_hazard)?;
     }
 
     Ok(stats)
+}
+
+/// Static Guardrail A (`Borrowed`/unowned receiver) & Guardrail B (`Fresh`/`UniqueOwned`
+/// missing `MayNotAlias(u, v)`) classifier for residual store sites.
+#[allow(clippy::too_many_arguments)]
+fn compute_static_hazard_flags(
+    low: &LowFunction,
+    call_abis: Option<&ModuleCallAbiMap>,
+    predecessors: &[BTreeSet<BlockId>],
+    dominators: &[BTreeSet<BlockId>],
+    site_block: BlockId,
+    site_index: usize,
+    site: &StoreSiteInfo,
+    is_elided: bool,
+    mask: WitnessAssumptionMask,
+) -> u64 {
+    if is_elided {
+        return HAZARD_SITE_ELIDED;
+    }
+    let mut flags: u64 = 0;
+    if site.is_fill_result {
+        return flags;
+    }
+    let LowOperandKind::Value(rx_raw) = site.receiver.kind else {
+        return flags;
+    };
+    let rx = strip_copy_aliases(low, rx_raw);
+    let Some(rx_val) = low.values.get(rx as usize) else {
+        return flags;
+    };
+
+    // Guardrail B check: does receiver pass Fresh or UniqueOwned (all checks EXCEPT MayNotAlias)?
+    let fresh_rx_ok = match rx_val.definition {
+        LowValueDefinition::Instruction { block: ab, index: ai } => low
+            .blocks
+            .get(ab as usize)
+            .and_then(|b| b.instructions.get(ai))
+            .is_some_and(|alloc_inst| {
+                is_fresh_alloc_instruction(alloc_inst, call_abis, mask)
+                    && strictly_dominates(dominators, ab, ai, site_block, site_index)
+                    && value_unescaped_between(
+                        low,
+                        predecessors,
+                        rx,
+                        Some((ab, ai)),
+                        site_block,
+                        site_index,
+                        false,
+                        mask,
+                    )
+            }),
+        _ => false,
+    };
+    let unique_rx_ok = match rx_val.definition {
+        LowValueDefinition::Parameter { index } => {
+            !mask.mask_param_move_unique
+                && low.signature.param_ownership.get(index).copied()
+                    == Some(ParamOwnership::MoveUnique)
+                && value_unescaped_between(
+                    low,
+                    predecessors,
+                    rx,
+                    None,
+                    site_block,
+                    site_index,
+                    true,
+                    mask,
+                )
+        }
+        LowValueDefinition::Instruction { block: ab, index: ai } => low
+            .blocks
+            .get(ab as usize)
+            .and_then(|b| b.instructions.get(ai))
+            .is_some_and(|inst| {
+                is_fresh_alloc_instruction(inst, call_abis, mask)
+                    && strictly_dominates(dominators, ab, ai, site_block, site_index)
+                    && value_unescaped_between(
+                        low,
+                        predecessors,
+                        rx,
+                        Some((ab, ai)),
+                        site_block,
+                        site_index,
+                        true,
+                        mask,
+                    )
+            }),
+        LowValueDefinition::ZeroInit | LowValueDefinition::BlockParam { .. } => false,
+    };
+    if matches!(site.value, StoreValue::Operand { .. }) && (fresh_rx_ok || unique_rx_ok) {
+        flags |= HAZARD_SITE_WOULD_ELIDE_NOSELF;
+    }
+
+    // Guardrail A static audit: unowned / Borrowed receiver sites.
+    match rx_val.definition {
+        LowValueDefinition::Parameter { index } => {
+            let own = low.signature.param_ownership.get(index).copied();
+            if own == Some(ParamOwnership::Borrowed) {
+                flags |= HAZARD_SITE_BORROWED_RECV | HAZARD_SITE_UNOWNED_RECV;
+                if value_unescaped_between(
+                    low,
+                    predecessors,
+                    rx,
+                    None,
+                    site_block,
+                    site_index,
+                    true,
+                    mask,
+                ) {
+                    flags |= HAZARD_SITE_WOULD_ELIDE_BORROWED;
+                }
+            } else if own != Some(ParamOwnership::MoveUnique) {
+                flags |= HAZARD_SITE_UNOWNED_RECV;
+            }
+        }
+        LowValueDefinition::Instruction { .. } => {
+            if !fresh_rx_ok && !unique_rx_ok {
+                flags |= HAZARD_SITE_UNOWNED_RECV;
+            }
+        }
+        LowValueDefinition::BlockParam { .. } => {
+            flags |= HAZARD_SITE_UNOWNED_RECV;
+        }
+        LowValueDefinition::ZeroInit => {}
+    }
+
+    flags
 }
 
 // ---------------------------------------------------------------------------

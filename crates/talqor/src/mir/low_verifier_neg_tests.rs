@@ -318,6 +318,7 @@ fn make_low_module(
         type_layouts,
         call_abis: ModuleCallAbiMap::new(),
         witness_sites: Vec::new(),
+        hazard_site_flags: Vec::new(),
         sscc_compile_stats: SsccCompileStats::ZERO,
     }
 }

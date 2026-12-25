@@ -88,6 +88,7 @@ pub(super) fn lower_low_module_in_context<'ctx>(
     lowering.declare_type_metadata(&low_mod.type_layouts);
     lowering.declare_witness_site_table(&low_mod.witness_sites);
     lowering.declare_site_profile_table(low_mod.witness_sites.len());
+    lowering.declare_hazard_site_table(&low_mod.hazard_site_flags);
 
     for func in &low_mod.functions {
         lowering.define_function(func, low_mod)?;
@@ -181,6 +182,7 @@ struct LowLlvmLowering<'ctx, 'a> {
     type_meta: HashMap<i64, GlobalValue<'ctx>>,
     witness_site_table: Option<(GlobalValue<'ctx>, usize)>,
     site_profile_counts: Option<(GlobalValue<'ctx>, usize)>,
+    hazard_site_table: Option<(GlobalValue<'ctx>, usize)>,
     assumed_in_bb: RefCell<HashSet<(usize, usize, u64)>>,
     entry_dominator_bb: Cell<usize>,
     /// Dominator-scoped cache of already-checked `(list_val, idx_val, elem_bytes)` -> `elem_ptr`
@@ -236,6 +238,7 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
             type_meta: HashMap::new(),
             witness_site_table: None,
             site_profile_counts: None,
+            hazard_site_table: None,
             assumed_in_bb: RefCell::new(HashSet::new()),
             entry_dominator_bb: Cell::new(0),
             checked_tlist_slots: RefCell::new(HashMap::new()),
@@ -410,6 +413,24 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
         global.set_constant(false);
         global.set_alignment(8);
         self.site_profile_counts = Some((global, site_count));
+    }
+
+    fn declare_hazard_site_table(&mut self, flags: &[u64]) {
+        if !self.sscc_flags.hazard_shadow || flags.is_empty() {
+            return;
+        }
+        let i64t = self.ctx.i64_type();
+        let vals: Vec<IntValue<'ctx>> = flags.iter().map(|&f| i64t.const_int(f, false)).collect();
+        let arr = i64t.const_array(&vals);
+        let global =
+            self.module
+                .add_global(arr.get_type(), None, "__talqor_sscc_hazard_sites");
+        global.set_linkage(Linkage::Internal);
+        global.set_initializer(&arr);
+        global.set_constant(true);
+        global.set_unnamed_addr(true);
+        global.set_alignment(8);
+        self.hazard_site_table = Some((global, flags.len()));
     }
 
     fn declare_extern_functions(&mut self, externs: &[crate::hir::HirExternFunction]) {
@@ -721,6 +742,34 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
                     let zero = self.ctx.i64_type().const_zero();
                     self.call_rt(
                         "talqor_sscc_register_site_profile",
+                        &[zero.into(), zero.into()],
+                        true,
+                    );
+                }
+            }
+            if self.sscc_flags.hazard_shadow {
+                if let Some((table_global, site_count)) = self.hazard_site_table {
+                    let ptr_i64 = self
+                        .builder
+                        .build_ptr_to_int(
+                            table_global.as_pointer_value(),
+                            self.ctx.i64_type(),
+                            "sscc_hazard_sites_ptr",
+                        )
+                        .expect("sscc hazard sites ptrtoint");
+                    let cnt = self
+                        .ctx
+                        .i64_type()
+                        .const_int(site_count as u64, false);
+                    self.call_rt(
+                        "talqor_sscc_register_hazard_sites",
+                        &[ptr_i64.into(), cnt.into()],
+                        true,
+                    );
+                } else {
+                    let zero = self.ctx.i64_type().const_zero();
+                    self.call_rt(
+                        "talqor_sscc_register_hazard_sites",
                         &[zero.into(), zero.into()],
                         true,
                     );
@@ -1270,7 +1319,7 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
                         .load_operand_as(func, value, values, i64t.into())
                         .into_int_value();
                     let skip_purple_on_br = self.codegen_cfg.br_live_root_filter
-                        && self.codegen_cfg.cycle_collector != crate::CycleCollectorMode::Sscc
+                        && !self.codegen_cfg.cycle_collector.is_sscc_family()
                         && func
                             .br_live_root_filtered_releases
                             .contains(&(block_id, inst_idx));
@@ -1961,6 +2010,18 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
                             true,
                         );
                         if !is_const_zero_low(value) && is_cycle_capable_store_tag(tag) {
+                            if let Some((sid, hflags)) =
+                                self.hazard_shadow_site_meta(func, block_id, inst_idx)
+                            {
+                                self.emit_low_llvm_hazard_shadow_probe(
+                                    runtime::TAG_TASK,
+                                    f.into_int_value(),
+                                    tag_v,
+                                    v.into_int_value(),
+                                    sid,
+                                    hflags,
+                                );
+                            }
                             if let Some(site_id) = self.site_needs_sscc_barrier(func, block_id, inst_idx)
                             {
                                 self.emit_low_llvm_sscc_store_barrier_null_guarded(
@@ -2000,7 +2061,10 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
         ptr_offset_values: &HashSet<LowValueId>,
     ) -> Result<BasicValueEnum<'ctx>, String> {
         let i64t = self.ctx.i64_type();
-        let inline_barriers = (self.codegen_cfg.cycle_collector == crate::CycleCollectorMode::Sscc)
+        let inline_barriers = self
+            .codegen_cfg
+            .cycle_collector
+            .emits_sscc_store_barriers()
             .then(|| func.inline_struct_barriers.get(&(block_id, inst_idx)))
             .flatten()
             .filter(|bs| !bs.is_empty());
@@ -2263,7 +2327,7 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
                 } else {
                     let resolved_name = if name == "talqor_arc_release"
                         && self.codegen_cfg.br_live_root_filter
-                        && self.codegen_cfg.cycle_collector != crate::CycleCollectorMode::Sscc
+                        && !self.codegen_cfg.cycle_collector.is_sscc_family()
                         && func
                             .br_live_root_filtered_releases
                             .contains(&(block_id, inst_idx))
@@ -2393,13 +2457,66 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
         block_id: BlockId,
         inst_idx: usize,
     ) -> Option<Option<u32>> {
-        if self.codegen_cfg.cycle_collector != crate::CycleCollectorMode::Sscc {
+        if !self.codegen_cfg.cycle_collector.emits_sscc_store_barriers() {
             return None;
         }
         if func.witness_by_site.contains_key(&(block_id, inst_idx)) {
             return None;
         }
+        if func
+            .unsafe_hazard_elided_sites
+            .contains(&(block_id, inst_idx))
+        {
+            return None;
+        }
         Some(func.site_id_by_inst.get(&(block_id, inst_idx)).copied())
+    }
+
+    fn hazard_shadow_site_meta(
+        &self,
+        func: &LowFunction,
+        block_id: BlockId,
+        inst_idx: usize,
+    ) -> Option<(u32, u64)> {
+        if !self.sscc_flags.hazard_shadow
+            || !self.codegen_cfg.cycle_collector.emits_sscc_store_barriers()
+        {
+            return None;
+        }
+        let sid = *func.site_id_by_inst.get(&(block_id, inst_idx))?;
+        let flags = func
+            .hazard_site_flags
+            .get(&(block_id, inst_idx))
+            .copied()
+            .unwrap_or(0);
+        Some((sid, flags))
+    }
+
+    fn emit_low_llvm_hazard_shadow_probe(
+        &self,
+        rx_tag: i64,
+        rx_val: IntValue<'ctx>,
+        val_tag: IntValue<'ctx>,
+        val_val: IntValue<'ctx>,
+        site_id: u32,
+        flags: u64,
+    ) {
+        let i64t = self.ctx.i64_type();
+        let rx_t = i64t.const_int(rx_tag as u64, true);
+        let sid = i64t.const_int(u64::from(site_id), false);
+        let fl = i64t.const_int(flags, false);
+        self.call_rt(
+            "talqor_sscc_hazard_shadow_probe",
+            &[
+                rx_t.into(),
+                rx_val.into(),
+                val_tag.into(),
+                val_val.into(),
+                sid.into(),
+                fl.into(),
+            ],
+            true,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2413,32 +2530,34 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
         values: &[Option<BasicValueEnum<'ctx>>],
         non_heap_base_values: &HashSet<LowValueId>,
     ) {
-        let Some(site_id) = self.site_needs_sscc_barrier(func, block_id, inst_idx) else {
+        let hazard_meta = self.hazard_shadow_site_meta(func, block_id, inst_idx);
+        let barrier_site = self.site_needs_sscc_barrier(func, block_id, inst_idx);
+        if hazard_meta.is_none() && barrier_site.is_none() {
             return;
-        };
-        // `(rx_tag, rx_idx, val_idx, tag_idx, allow_inline_hdr_check)`
+        }
+        // `(rx_tag, rx_idx, val_idx, tag_idx, allow_inline_hdr_check, split_slot_idx)`
         // Note (`#126` C1): `talqor_obj_set` and `talqor_closure_set_env` are split-store
         // payload writes preceding `*_set_tag`; only the committing `*_set_tag` fires the barrier.
         // Note (`#126` C2): `talqor_list_push`, `talqor_list_set`, `talqor_intrinsic_list_push_reserved`,
         // and `talqor_append` guard `ptr` with `is_live_list_ptr`, so `allow_inline = false`.
-        let (rx_tag, rx_idx, val_idx, tag_idx, allow_inline) = match name {
-            "talqor_obj_set_tag" => (runtime::TAG_OBJECT, 0usize, None, Some(2), true),
-            "talqor_intrinsic_obj_store_ptr" => (runtime::TAG_OBJECT, 0, Some(3), Some(2), true),
-            "talqor_intrinsic_obj_store_any" => (runtime::TAG_OBJECT, 0, Some(2), Some(3), true),
-            "talqor_typed_list_push_ptr" => (runtime::TAG_LIST, 0, Some(2), Some(1), true),
+        let (rx_tag, rx_idx, val_idx, tag_idx, allow_inline, split_slot_idx) = match name {
+            "talqor_obj_set_tag" => (runtime::TAG_OBJECT, 0usize, None, Some(2), true, Some(1usize)),
+            "talqor_intrinsic_obj_store_ptr" => (runtime::TAG_OBJECT, 0, Some(3), Some(2), true, None),
+            "talqor_intrinsic_obj_store_any" => (runtime::TAG_OBJECT, 0, Some(2), Some(3), true, None),
+            "talqor_typed_list_push_ptr" => (runtime::TAG_LIST, 0, Some(2), Some(1), true, None),
             "talqor_list_push"
             | "talqor_intrinsic_list_push_reserved"
-            | "talqor_append" => (runtime::TAG_LIST, 0, Some(2), Some(1), false),
-            "talqor_list_set" => (runtime::TAG_LIST, 0, Some(3), Some(2), false),
+            | "talqor_append" => (runtime::TAG_LIST, 0, Some(2), Some(1), false, None),
+            "talqor_list_set" => (runtime::TAG_LIST, 0, Some(3), Some(2), false, None),
             "talqor_intrinsic_typed_list_store_ptr" => {
-                (runtime::TAG_LIST, 0, Some(3), Some(2), true)
+                (runtime::TAG_LIST, 0, Some(3), Some(2), true, None)
             }
-            "talqor_dict_set" => (runtime::TAG_DICT, 0, None, Some(2), false),
-            "talqor_tuple_set" => (runtime::TAG_TUPLE, 0, Some(3), Some(2), false),
-            "talqor_closure_set_env_tag" => (runtime::TAG_CLOSURE, 0, None, Some(2), false),
-            "talqor_task_set_local_ptr" => (runtime::TAG_TASK, 0, Some(3), Some(2), false),
-            "talqor_task_set_awaiting" => (runtime::TAG_TASK, 0, Some(1), None, false),
-            "talqor_task_set_result_i64" => (runtime::TAG_TASK, 0, Some(2), Some(1), false),
+            "talqor_dict_set" => (runtime::TAG_DICT, 0, Some(3), Some(2), false, None),
+            "talqor_tuple_set" => (runtime::TAG_TUPLE, 0, Some(3), Some(2), false, None),
+            "talqor_closure_set_env_tag" => (runtime::TAG_CLOSURE, 0, None, Some(2), false, Some(1)),
+            "talqor_task_set_local_ptr" => (runtime::TAG_TASK, 0, Some(3), Some(2), false, None),
+            "talqor_task_set_awaiting" => (runtime::TAG_TASK, 0, Some(1), None, false, None),
+            "talqor_task_set_result_i64" => (runtime::TAG_TASK, 0, Some(2), Some(1), false, None),
             _ => return,
         };
         if let Some(ti) = tag_idx {
@@ -2448,9 +2567,11 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
                 }
             }
         }
-        if let Some(vi) = val_idx {
-            if args.get(vi).is_some_and(is_const_zero_low) {
-                return;
+        if name != "talqor_dict_set" {
+            if let Some(vi) = val_idx {
+                if args.get(vi).is_some_and(is_const_zero_low) {
+                    return;
+                }
             }
         }
         if let Some(rx_op) = args.get(rx_idx) {
@@ -2463,12 +2584,49 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
             let rx_val = self
                 .load_operand_as(func, rx_op, values, i64t.into())
                 .into_int_value();
-            self.emit_low_llvm_sscc_store_barrier_null_guarded(
-                rx_tag,
-                rx_val,
-                site_id,
-                allow_inline,
-            );
+            if let Some((sid, mut hflags)) = hazard_meta {
+                let val_tag_v = if let Some(ti) = tag_idx {
+                    if let Some(t_op) = args.get(ti) {
+                        self.load_operand_as(func, t_op, values, i64t.into())
+                            .into_int_value()
+                    } else {
+                        i64t.const_int(runtime::TAG_NONE as u64, true)
+                    }
+                } else if name == "talqor_task_set_awaiting" {
+                    i64t.const_int(runtime::TAG_TASK as u64, true)
+                } else {
+                    i64t.const_int(runtime::TAG_NONE as u64, true)
+                };
+                let val_v = if let Some(vi) = val_idx {
+                    if let Some(v_op) = args.get(vi) {
+                        self.load_operand_as(func, v_op, values, i64t.into())
+                            .into_int_value()
+                    } else {
+                        i64t.const_zero()
+                    }
+                } else if let Some(si) = split_slot_idx {
+                    hflags |= runtime::HAZARD_PROBE_VAL_IS_SLOT_IDX;
+                    if let Some(s_op) = args.get(si) {
+                        self.load_operand_as(func, s_op, values, i64t.into())
+                            .into_int_value()
+                    } else {
+                        i64t.const_zero()
+                    }
+                } else {
+                    i64t.const_zero()
+                };
+                self.emit_low_llvm_hazard_shadow_probe(
+                    rx_tag, rx_val, val_tag_v, val_v, sid, hflags,
+                );
+            }
+            if let Some(site_id) = barrier_site {
+                self.emit_low_llvm_sscc_store_barrier_null_guarded(
+                    rx_tag,
+                    rx_val,
+                    site_id,
+                    allow_inline,
+                );
+            }
         }
     }
 
@@ -2773,6 +2931,14 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
                 } else {
                     None
                 };
+                let hazard_probe = if base_is_heap_obj
+                    && !is_const_zero
+                    && is_cycle_capable_store_tag(tag)
+                {
+                    self.hazard_shadow_site_meta(func, block_id, inst_idx)
+                } else {
+                    None
+                };
 
                 if let Some((slot_ptr, _)) = direct_slot_ptr_for(base_op, direct_slot_of, slot_ptrs)
                 {
@@ -2834,6 +3000,7 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
                     base_deref,
                     base_is_heap_obj,
                     sscc_site,
+                    hazard_probe,
                 ))
             }
             BackendRuntimeFastPath::TypedListLoadI64
@@ -2907,6 +3074,11 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
                 } else {
                     None
                 };
+                let hazard_probe = if !is_const_zero && is_cycle_capable_store_tag(tag) {
+                    self.hazard_shadow_site_meta(func, block_id, inst_idx)
+                } else {
+                    None
+                };
                 Some(self.emit_low_typed_list_store_ptr(
                     list_val,
                     idx_val,
@@ -2916,6 +3088,7 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
                     store_flags,
                     check_mode,
                     sscc_site,
+                    hazard_probe,
                 ))
             }
             BackendRuntimeFastPath::ArcRetain => {
@@ -2951,7 +3124,7 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
                         .load_operand_as(func, ptr_op, values, i64t.into())
                         .into_int_value();
                     let skip_purple_on_br = self.codegen_cfg.br_live_root_filter
-                        && self.codegen_cfg.cycle_collector != crate::CycleCollectorMode::Sscc
+                        && !self.codegen_cfg.cycle_collector.is_sscc_family()
                         && func
                             .br_live_root_filtered_releases
                             .contains(&(block_id, inst_idx));
@@ -3191,12 +3364,13 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
         base_deref: Option<u64>,
         base_is_heap_obj: bool,
         sscc_site: Option<Option<u32>>,
+        hazard_probe: Option<(u32, u64)>,
     ) -> BasicValueEnum<'ctx> {
         let i64t = self.ctx.i64_type();
         let zero = i64t.const_zero();
         let align = slot_align(offset);
         let need_old_for_compressed = base_is_heap_obj
-            && self.codegen_cfg.cycle_collector == crate::CycleCollectorMode::Sscc
+            && self.codegen_cfg.cycle_collector.emits_sscc_store_barriers()
             && self.sscc_flags.compress_scc
             && is_cycle_capable_store_tag(tag);
 
@@ -3229,6 +3403,17 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
                 } else if should_release_old {
                     self.emit_low_llvm_release_if_nonnull(tag, old_val);
                 }
+            }
+            if let Some((sid, hflags)) = hazard_probe {
+                let tag_v = i64t.const_int(tag as u64, true);
+                self.emit_low_llvm_hazard_shadow_probe(
+                    runtime::TAG_OBJECT,
+                    base_val,
+                    tag_v,
+                    new_val,
+                    sid,
+                    hflags,
+                );
             }
             if let Some(site_id) = sscc_site {
                 self.emit_low_llvm_sscc_store_barrier(
@@ -3945,6 +4130,7 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
         store_flags: i64,
         check_mode: i64,
         sscc_site: Option<Option<u32>>,
+        hazard_probe: Option<(u32, u64)>,
     ) -> BasicValueEnum<'ctx> {
         let i64t = self.ctx.i64_type();
         let zero_i64 = i64t.const_zero();
@@ -3960,7 +4146,7 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
         let should_release_old = (store_flags & runtime::ARC_STORE_FLAG_SKIP_RELEASE_OLD) == 0;
         let needs_oob_drop = !retain_bit && !is_const_zero;
         let need_old_for_compressed =
-            self.codegen_cfg.cycle_collector == crate::CycleCollectorMode::Sscc
+            self.codegen_cfg.cycle_collector.emits_sscc_store_barriers()
                 && self.sscc_flags.compress_scc
                 && is_cycle_capable_store_tag(tag);
 
@@ -3992,6 +4178,17 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
                 } else if should_release_old {
                     self.emit_low_llvm_release_if_nonnull(tag, old_val);
                 }
+            }
+            if let Some((sid, hflags)) = hazard_probe {
+                let tag_v = i64t.const_int(tag as u64, true);
+                self.emit_low_llvm_hazard_shadow_probe(
+                    runtime::TAG_LIST,
+                    list_val,
+                    tag_v,
+                    new_val,
+                    sid,
+                    hflags,
+                );
             }
             if let Some(site_id) = sscc_site {
                 self.emit_low_llvm_sscc_store_barrier(
@@ -4589,9 +4786,12 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
                 }
                 if !is_const_zero
                     && is_cycle_capable_store_tag(tag)
-                    && self
+                    && (self
                         .site_needs_sscc_barrier(func, block_id, inst_idx)
                         .is_some()
+                        || self
+                            .hazard_shadow_site_meta(func, block_id, inst_idx)
+                            .is_some())
                 {
                     return None;
                 }
@@ -4850,13 +5050,12 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
             .expect("br");
 
         self.builder.position_at_end(body_bb);
-        let release_rt_fn = if skip_purple_on_br
-            && self.codegen_cfg.cycle_collector != crate::CycleCollectorMode::Sscc
-        {
-            "talqor_arc_release_live_root_filtered"
-        } else {
-            "talqor_arc_release"
-        };
+        let release_rt_fn =
+            if skip_purple_on_br && !self.codegen_cfg.cycle_collector.is_sscc_family() {
+                "talqor_arc_release_live_root_filtered"
+            } else {
+                "talqor_arc_release"
+            };
         let eligible_tag = tag == runtime::TAG_OBJECT
             || (tag == runtime::TAG_LIST && self.codegen_cfg.inline_list_release);
         if self.codegen_cfg.inline_arc_fast_paths && eligible_tag {
@@ -4871,8 +5070,7 @@ impl<'ctx, 'a> LowLlvmLowering<'ctx, 'a> {
                 .expect("sgt");
 
             let skip_br_flags_check =
-                self.codegen_cfg.cycle_collector == crate::CycleCollectorMode::Sscc
-                    || skip_purple_on_br;
+                self.codegen_cfg.cycle_collector.is_sscc_family() || skip_purple_on_br;
             let can_fast_dec = if skip_br_flags_check {
                 rc_gt_1
             } else {
@@ -5902,7 +6100,8 @@ fn low_op_preserves_tlist_layout(op: &LowOp, preserving_funcs: &HashSet<String>)
             | "talqor_null_obj_error"
             | "talqor_sscc_record_witness"
             | "talqor_sscc_record_witness_site"
-            | "talqor_sscc_record_witness_deferred" => true,
+            | "talqor_sscc_record_witness_deferred"
+            | "talqor_sscc_hazard_shadow_probe" => true,
             "talqor_arc_release" => args
                 .first()
                 .and_then(const_int_low)

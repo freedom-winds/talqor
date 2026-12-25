@@ -147,8 +147,11 @@ Options for build:
   --mir-stats               Print loop/runtime-call MIR statistics before and after optimization
   --mir-stats-json          Emit the same MIR statistics as one JSON line on stderr
   --runtime-counters-json   Enable runtime counters for talqor run/build and emit one JSON line on stderr
-  --cycle-collector=<br-fixed|br-adaptive|sscc>
+  --cycle-collector=<br-fixed|br-adaptive|sscc|sscc-alloc-reg>
                             Select ARC cycle collector mode (default: br-fixed)
+  --sscc-unsafe-hazard=<rc1|no-self-check>
+                            Phase Fix-5A ablation: deliberately unsafe hazard mode (rc1 | no-self-check)
+  --sscc-hazard-shadow      Phase Fix-5A instrumentation: emit store-site hazard shadow probes (TALQOR_HAZARD_SHADOW_JSON)
   --br-live-root-filter     Enable Joisha ISMM 2007 §3.4 conservative live-root filter on BR decrefs
   --allocator=<system|slab> Select small-object allocator mode (default: slab)
   --no-compact-list         Ablation: disable Layer 1 inline single-allocation TalqorList
@@ -474,6 +477,8 @@ fn cmd_build(args: &[String]) {
                     "sscc_major_fixed_interval": options.runtime.sscc_major_fixed_interval,
                     "sscc_minor_backoff": options.runtime.sscc_minor_backoff,
                     "sscc_diag_cycles": options.runtime.sscc_diag_cycles,
+                    "sscc_unsafe_hazard": options.runtime.sscc_unsafe_hazard.map(|h| h.as_cli_value()),
+                    "sscc_hazard_shadow": options.sscc_hazard_shadow,
                     "runtime_counters_json": matches!(
                         options.runtime_counters,
                         talqor::RuntimeCountersOutput::Json
@@ -533,10 +538,29 @@ fn apply_compile_flag(arg: &str, options: &mut talqor::CompilationOptions) -> bo
             Some(mode) => mode,
             None => {
                 eprintln!(
-                    "error: unknown --cycle-collector '{}' (expected br-fixed|br-adaptive|sscc)",
+                    "error: unknown --cycle-collector '{}' (expected br-fixed|br-adaptive|sscc|sscc-alloc-reg)",
                     value
                 );
                 process::exit(1);
+            }
+        };
+        return true;
+    }
+
+    if let Some(value) = arg.strip_prefix("--sscc-unsafe-hazard=") {
+        let lower = value.trim().to_ascii_lowercase();
+        options.runtime.sscc_unsafe_hazard = if lower == "none" || lower == "off" {
+            None
+        } else {
+            match talqor::SsccUnsafeHazard::from_cli_value(value) {
+                Some(hazard) => Some(hazard),
+                None => {
+                    eprintln!(
+                        "error: unknown --sscc-unsafe-hazard '{}' (expected none|rc1|no-self-check)",
+                        value
+                    );
+                    process::exit(1);
+                }
             }
         };
         return true;
@@ -799,6 +823,10 @@ fn apply_compile_flag(arg: &str, options: &mut talqor::CompilationOptions) -> bo
         }
         "--sscc-diag-cycles" => {
             options.runtime.sscc_diag_cycles = true;
+            true
+        }
+        "--sscc-hazard-shadow" => {
+            options.sscc_hazard_shadow = true;
             true
         }
         "--no-scalar-ssa" => {
@@ -1272,6 +1300,7 @@ fn aot_wrapper_source(options: &talqor::CompilationOptions) -> String {
     let gc_budget_objects = options.runtime.gc_budget_objects_abi_i64();
     let gc_budget_bytes = options.runtime.gc_budget_bytes_abi_i64();
     let sscc_cascade = options.runtime.sscc_cascade_abi_i64();
+    let sscc_unsafe_hazard = options.runtime.sscc_unsafe_hazard_abi_i64();
     let site_profile_decl = if options.sscc_site_profile.is_some() {
         "    fn talqor_sscc_site_profile_dump(default_path_ptr: i64, default_path_len: i64);\n"
     } else {
@@ -1294,7 +1323,9 @@ fn aot_wrapper_source(options: &talqor::CompilationOptions) -> String {
              \x20   fn talqor_rt_configure_sscc_ext(compress_fvs: i64, adj_mode: i64);\n\
              \x20   fn talqor_rt_configure_sscc_schedule(major_budget_mode: i64, fixed_alloc_interval: i64, minor_backoff: i64);\n\
              \x20   fn talqor_rt_configure_gc_budget(budget_objects: i64, budget_bytes: i64, sscc_cascade_mode: i64);\n\
+             \x20   fn talqor_rt_configure_sscc_hazard(unsafe_hazard: i64);\n\
              \x20   fn talqor_rt_apply_env_overrides();\n\
+             \x20   fn talqor_rt_finalize();\n\
              \x20   fn talqor_runtime_counters_reset();\n\
              \x20   fn talqor_runtime_counters_enable(enabled: i64);\n\
              \x20   fn talqor_runtime_counters_print_json();\n\
@@ -1308,11 +1339,13 @@ fn aot_wrapper_source(options: &talqor::CompilationOptions) -> String {
              \x20       talqor_rt_configure_sscc_ext({sscc_fvs}, {gc_adj});\n\
              \x20       talqor_rt_configure_sscc_schedule({sscc_major_budget}, {sscc_major_fixed}, {sscc_minor_backoff});\n\
              \x20       talqor_rt_configure_gc_budget({gc_budget_objects}, {gc_budget_bytes}, {sscc_cascade});\n\
+             \x20       talqor_rt_configure_sscc_hazard({sscc_unsafe_hazard});\n\
              \x20       talqor_rt_apply_env_overrides();\n\
              \x20       talqor_runtime_counters_reset();\n\
              \x20       talqor_runtime_counters_enable(1);\n\
              \x20       __talqor_main();\n\
              {site_profile_call}\
+             \x20       talqor_rt_finalize();\n\
              \x20       talqor_runtime_counters_enable(0);\n\
              \x20       talqor_runtime_counters_print_json();\n\
              \x20   }}\n\
@@ -1326,7 +1359,9 @@ fn aot_wrapper_source(options: &talqor::CompilationOptions) -> String {
              \x20   fn talqor_rt_configure_sscc_ext(compress_fvs: i64, adj_mode: i64);\n\
              \x20   fn talqor_rt_configure_sscc_schedule(major_budget_mode: i64, fixed_alloc_interval: i64, minor_backoff: i64);\n\
              \x20   fn talqor_rt_configure_gc_budget(budget_objects: i64, budget_bytes: i64, sscc_cascade_mode: i64);\n\
+             \x20   fn talqor_rt_configure_sscc_hazard(unsafe_hazard: i64);\n\
              \x20   fn talqor_rt_apply_env_overrides();\n\
+             \x20   fn talqor_rt_finalize();\n\
              {site_profile_decl}\
              \x20   fn __talqor_main();\n\
              }}\n\
@@ -1337,9 +1372,11 @@ fn aot_wrapper_source(options: &talqor::CompilationOptions) -> String {
              \x20       talqor_rt_configure_sscc_ext({sscc_fvs}, {gc_adj});\n\
              \x20       talqor_rt_configure_sscc_schedule({sscc_major_budget}, {sscc_major_fixed}, {sscc_minor_backoff});\n\
              \x20       talqor_rt_configure_gc_budget({gc_budget_objects}, {gc_budget_bytes}, {sscc_cascade});\n\
+             \x20       talqor_rt_configure_sscc_hazard({sscc_unsafe_hazard});\n\
              \x20       talqor_rt_apply_env_overrides();\n\
              \x20       __talqor_main();\n\
              {site_profile_call}\
+             \x20       talqor_rt_finalize();\n\
              \x20   }}\n\
              }}\n"
         )
@@ -1819,5 +1856,45 @@ mod runtime_lto_tests {
         assert!(apply_compile_flag("--br-live-root-filter", &mut br_opts));
         assert!(br_opts.runtime.br_live_root_filter);
         assert!(br_opts.codegen_runtime_config().br_live_root_filter);
+
+        // Phase Fix-5A CLI flags: --cycle-collector=sscc-alloc-reg, --sscc-hazard-shadow,
+        // and --sscc-unsafe-hazard=<rc1|no-self-check|none>.
+        let mut f5_opts = talqor::CompilationOptions::build_defaults();
+        assert!(!f5_opts.sscc_hazard_shadow);
+        assert_eq!(f5_opts.runtime.sscc_unsafe_hazard, None);
+        assert!(apply_compile_flag("--cycle-collector=sscc-alloc-reg", &mut f5_opts));
+        assert_eq!(
+            f5_opts.runtime.cycle_collector,
+            talqor::CycleCollectorMode::SsccAllocReg
+        );
+        assert!(f5_opts.runtime.cycle_collector.is_sscc_family());
+        assert!(f5_opts.runtime.cycle_collector.is_alloc_reg());
+        assert!(!f5_opts.runtime.cycle_collector.emits_sscc_store_barriers());
+        let f5_wrapper = aot_wrapper_source(&f5_opts);
+        assert!(f5_wrapper.contains("talqor_rt_configure(3, 1, 1);"));
+        assert!(f5_wrapper.contains("talqor_rt_configure_sscc_hazard(0);"));
+        assert!(f5_wrapper.contains("talqor_rt_finalize();"));
+
+        assert!(apply_compile_flag("--sscc-hazard-shadow", &mut f5_opts));
+        assert!(f5_opts.sscc_hazard_shadow);
+        assert!(f5_opts.codegen_runtime_config().sscc_hazard_shadow);
+
+        assert!(apply_compile_flag("--sscc-unsafe-hazard=rc1", &mut f5_opts));
+        assert_eq!(
+            f5_opts.runtime.sscc_unsafe_hazard,
+            Some(talqor::SsccUnsafeHazard::Rc1)
+        );
+        assert!(aot_wrapper_source(&f5_opts).contains("talqor_rt_configure_sscc_hazard(1);"));
+
+        assert!(apply_compile_flag("--sscc-unsafe-hazard=no-self-check", &mut f5_opts));
+        assert_eq!(
+            f5_opts.runtime.sscc_unsafe_hazard,
+            Some(talqor::SsccUnsafeHazard::NoSelfCheck)
+        );
+        assert!(aot_wrapper_source(&f5_opts).contains("talqor_rt_configure_sscc_hazard(2);"));
+
+        assert!(apply_compile_flag("--sscc-unsafe-hazard=none", &mut f5_opts));
+        assert_eq!(f5_opts.runtime.sscc_unsafe_hazard, None);
+        assert!(aot_wrapper_source(&f5_opts).contains("talqor_rt_configure_sscc_hazard(0);"));
     }
 }

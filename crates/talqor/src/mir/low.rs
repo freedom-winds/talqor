@@ -24,7 +24,8 @@ pub use low_prepare::{
     apply_br_live_root_filter, capture_returned_source_locals, compute_ptr_offset_origins,
     fold_heap_ptr_offset_stores, inline_slice_may_close_cycle, materialize_exit_arc_cleanup,
     normalize_mir_cfg_for_low, prepare_low_module, prepare_low_module_with_br_filter,
-    rebuild_low_effect_chain, LowModule, LowPrepareOptions, LowStackSlot, LowWitnessSiteDesc,
+    prepare_low_module_with_hazards, rebuild_low_effect_chain, LowModule, LowPrepareHazardOptions,
+    LowPrepareOptions, LowStackSlot, LowWitnessSiteDesc,
 };
 
 pub type LowValueId = u32;
@@ -198,6 +199,12 @@ pub struct LowFunction {
     /// Release sites `(block_id, inst_idx)` statically proved live-root anchored
     /// (Joisha ISMM 2007 §3.4) for `--br-live-root-filter`. Empty when disabled.
     pub br_live_root_filtered_releases: BTreeSet<(BlockId, usize)>,
+    /// Deliberately unsafe elided store sites populated ONLY under
+    /// `--sscc-unsafe-hazard=no-self-check`. Always empty in verified sound builds.
+    pub unsafe_hazard_elided_sites: BTreeSet<(BlockId, usize)>,
+    /// Static hazard audit bitmask (`HAZARD_SITE_*`) per store site populated ONLY
+    /// under `--sscc-hazard-shadow`. Empty in normal builds.
+    pub hazard_site_flags: BTreeMap<(BlockId, usize), u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -783,13 +790,21 @@ impl LowFunction {
     /// Assign dense `LowProofId`s, append `proofs`, and re-run [`LowFunction::verify`].
     /// Truncates back to the previous proof count on `Err` so `self` never retains unverified proofs.
     pub fn attach_verified_proofs(&mut self, proofs: Vec<LowProof>) -> Result<(), String> {
+        self.attach_verified_proofs_with_unsafe_hazard(proofs, None)
+    }
+
+    pub fn attach_verified_proofs_with_unsafe_hazard(
+        &mut self,
+        proofs: Vec<LowProof>,
+        unsafe_hazard: Option<crate::SsccUnsafeHazard>,
+    ) -> Result<(), String> {
         let prev_len = self.proofs.len();
         self.proofs.reserve(proofs.len());
         for mut proof in proofs {
             proof.id = self.proofs.len() as LowProofId;
             self.proofs.push(proof);
         }
-        if let Err(err) = self.verify() {
+        if let Err(err) = self.verify_with_unsafe_hazard(unsafe_hazard) {
             self.proofs.truncate(prev_len);
             return Err(err);
         }
@@ -797,7 +812,14 @@ impl LowFunction {
     }
 
     pub fn verify(&self) -> Result<(), String> {
-        LowVerifier::new(self)?.verify()
+        self.verify_with_unsafe_hazard(None)
+    }
+
+    pub fn verify_with_unsafe_hazard(
+        &self,
+        unsafe_hazard: Option<crate::SsccUnsafeHazard>,
+    ) -> Result<(), String> {
+        LowVerifier::new(self)?.verify_with_unsafe_hazard(unsafe_hazard)
     }
 }
 
@@ -999,6 +1021,8 @@ impl<'a> LowBuilder<'a> {
             bounds_proof_by_site: BTreeMap::new(),
             inline_struct_barriers: BTreeMap::new(),
             br_live_root_filtered_releases: BTreeSet::new(),
+            unsafe_hazard_elided_sites: BTreeSet::new(),
+            hazard_site_flags: BTreeMap::new(),
         };
         function.verify()?;
         Ok(function)
@@ -2301,7 +2325,17 @@ impl<'a> LowVerifier<'a> {
         })
     }
 
-    fn verify(&self) -> Result<(), String> {
+    fn verify_with_unsafe_hazard(
+        &self,
+        unsafe_hazard: Option<crate::SsccUnsafeHazard>,
+    ) -> Result<(), String> {
+        if !self.function.unsafe_hazard_elided_sites.is_empty()
+            && unsafe_hazard != Some(crate::SsccUnsafeHazard::NoSelfCheck)
+        {
+            return self.fail(
+                "unsafe_hazard_elided_sites must be empty unless explicit --sscc-unsafe-hazard=no-self-check is active",
+            );
+        }
         if !self.function.type_layouts.is_empty() {
             verify_type_layouts(&self.function.type_layouts)
                 .map_err(|message| Self::error(self.function, message))?;

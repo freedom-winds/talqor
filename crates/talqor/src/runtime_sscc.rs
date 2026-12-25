@@ -82,6 +82,22 @@ pub const SSCC_MAJOR_BUDGET_DECOUPLED: i64 = 1;
 pub const SSCC_MAJOR_BUDGET_FIXED: i64 = 2;
 /// Phase 6C Direction 2: anti-inversion decoupled major threshold (`T_major_AI`) + `W`-nonempty backstop.
 pub const SSCC_MAJOR_BUDGET_ANTI_INVERSION: i64 = 3;
+
+/// Phase Fix-5A Experiment 4 deliberately unsafe hazard modes (default = `NONE`).
+pub const SSCC_UNSAFE_HAZARD_NONE: i64 = 0;
+/// Hazard A: skip SSCC store-barrier witness registration when runtime `rc(receiver) == 1`.
+pub const SSCC_UNSAFE_HAZARD_RC1: i64 = 1;
+/// Hazard B: omit Guardrail B (`MayNotAlias(u, v)` / `u != v`) in `FreshDisjoint` & `UniqueOwnedDisjoint`.
+pub const SSCC_UNSAFE_HAZARD_NO_SELF_CHECK: i64 = 2;
+
+/// Static per-site hazard audit bitmask for `--sscc-hazard-shadow` (`TALQOR_HAZARD_SHADOW_JSON`).
+pub const HAZARD_SITE_ELIDED: u64 = 1 << 0;
+pub const HAZARD_SITE_BORROWED_RECV: u64 = 1 << 1;
+pub const HAZARD_SITE_UNOWNED_RECV: u64 = 1 << 2;
+pub const HAZARD_SITE_WOULD_ELIDE_BORROWED: u64 = 1 << 3;
+pub const HAZARD_SITE_WOULD_ELIDE_NOSELF: u64 = 1 << 4;
+/// Probe-call runtime flag: `val_ptr` holds a slot index into `rx_ptr` (for split `*_set_tag`).
+pub const HAZARD_PROBE_VAL_IS_SLOT_IDX: u64 = 1 << 32;
 /// Exponential minor-backoff upper cap (exact symmetric mirror of `GC_ADAPTIVE_MAX_THRESHOLD`).
 pub const SSCC_MINOR_BACKOFF_MAX: usize = 1 << 20;
 /// Exponential major-backoff upper cap for anti-inversion mode (preserves Theorem 3B-AI liveness).
@@ -1665,6 +1681,906 @@ impl WitnessDiagRegistry {
 }
 
 // ---------------------------------------------------------------------------
+// Phase Fix-5A: Pause Distribution Summary Stats (Experiment 3)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PauseDistributionStats {
+    pub count: u64,
+    pub total_ns: u64,
+    pub min_ns: u64,
+    pub median_ns: u64,
+    pub p95_ns: u64,
+    pub p99_ns: u64,
+    pub max_ns: u64,
+}
+
+pub fn compute_pause_distribution_stats(samples: &[u64]) -> PauseDistributionStats {
+    if samples.is_empty() {
+        return PauseDistributionStats::default();
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable();
+    let n = sorted.len();
+    let total_ns: u64 = sorted
+        .iter()
+        .copied()
+        .fold(0u64, |acc, v| acc.saturating_add(v));
+    let pick = |pct: usize| -> u64 {
+        let idx = ((pct.saturating_mul(n)).saturating_add(99) / 100)
+            .saturating_sub(1)
+            .min(n - 1);
+        sorted[idx]
+    };
+    PauseDistributionStats {
+        count: n as u64,
+        total_ns,
+        min_ns: sorted[0],
+        median_ns: pick(50),
+        p95_ns: pick(95),
+        p99_ns: pick(99),
+        max_ns: sorted[n - 1],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Phase Fix-5A: Frozen Snapshot Decomposition & Multi-Round Offline Simulator (Experiment 1 & 4)
+// ---------------------------------------------------------------------------
+
+/// Frozen snapshot of the live cycle-capable subgraph `G[C]` plus optional acyclic
+/// external bridge nodes reachable from `C` (so multi-round cascade releases through
+/// acyclic non-`C` wrappers match live execution node-for-node without mutating the heap).
+#[derive(Debug, Clone)]
+pub struct FrozenCycleGraph {
+    /// Dense vertices `0..n` representing `C` (all live cycle-capable heap entities).
+    pub nodes: Vec<(i64, usize)>,
+    pub node_to_id: SsccKeyMap<u32>,
+    /// Current strong refcount `rc(u)` for each `u ∈ C`.
+    pub rc: Vec<i64>,
+    /// CSR adjacency over `G[C]`: outgoing edges of `u` live in `edges[offsets[u]..offsets[u + 1]]`.
+    pub offsets: Vec<u32>,
+    pub edges: Vec<u32>,
+    /// External non-`C` ARC nodes reachable from `C` (an acyclic DAG of bridges).
+    pub ext_nodes: Vec<(i64, usize)>,
+    pub ext_rc: Vec<i64>,
+    /// Outgoing edges from `u ∈ C` into `ext_nodes`: `ext_edges_from_c[ext_offsets_from_c[u]..]`
+    pub ext_offsets_from_c: Vec<u32>,
+    pub ext_edges_from_c: Vec<u32>,
+    /// Outgoing edges from `e ∈ ext_nodes` into either `C` (`is_c = true`) or `ext_nodes` (`is_c = false`).
+    pub ext_out_offsets: Vec<u32>,
+    pub ext_out_targets: Vec<(bool, u32)>,
+}
+
+impl FrozenCycleGraph {
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CycleCoreAnalysis {
+    /// `z_mask[u] == 1` iff `u` lies on at least one directed cycle in `G[C]`.
+    pub z_mask: Vec<u8>,
+    /// `q_mask[u] == 1` iff `u ∈ Q = Reach_{G[C]}(Z)`.
+    pub q_mask: Vec<u8>,
+    /// `u_unreach_mask[u] == 1` iff `u ∈ U_unreach` in Round 0 of `G[C]`.
+    pub u_unreach_mask: Vec<u8>,
+    /// `m_min_mask[u] == 1` iff `u ∈ M_min` (forward closure in `G[C]` of unreachable source SCCs).
+    pub m_min_mask: Vec<u8>,
+    pub z_count: usize,
+    pub q_count: usize,
+    pub u_unreach_count: usize,
+    pub m_min_count: usize,
+    /// Offline 3-color DFS-FVS vertex IDs computed directly on `G[C]`.
+    pub dfs_fvs_offline_ids: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OfflinePolicyKind {
+    Base,
+    DfsFvs,
+    AllocRegWc,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct OfflinePolicySimResult {
+    pub w_total: usize,
+    pub w_in_q: usize,
+    pub w_out_q: usize,
+    pub is_valid_dfvs: bool,
+    pub m_total: usize,
+    pub m_in_q: usize,
+    pub m_out_q: usize,
+    pub edges_total: u64,
+    pub edges_in_q: u64,
+    pub edges_out_q: u64,
+    pub phase1_bfs_trial_ns: u64,
+    pub phase2_rescue_ns: u64,
+    pub phase3_reclaim_cascade_ns: u64,
+    pub phase4_survivor_ns: u64,
+    pub total_rounds: u32,
+    pub productive_rounds: u32,
+    pub reclaimed_ids: Vec<u32>,
+    pub surviving_witness_keys: Vec<(i64, usize)>,
+}
+
+/// Compute exact `Z` (cyclic core), `Q = Reach_{G[C]}(Z)`, `U_unreach`, `M_min`
+/// (forward closure in `G[C]` of unreachable source SCCs), and offline 3-color DFS-FVS on `G[C]`.
+pub fn analyze_frozen_cycle_graph(g: &FrozenCycleGraph) -> CycleCoreAnalysis {
+    let n = g.len();
+    let mut out = CycleCoreAnalysis {
+        z_mask: vec![0u8; n],
+        q_mask: vec![0u8; n],
+        u_unreach_mask: vec![0u8; n],
+        m_min_mask: vec![0u8; n],
+        z_count: 0,
+        q_count: 0,
+        u_unreach_count: 0,
+        m_min_count: 0,
+        dfs_fvs_offline_ids: Vec::new(),
+    };
+    if n == 0 {
+        return out;
+    }
+
+    // 1. Iterative Tarjan SCC + active-stack 3-color DFS-FVS over `G[C]`.
+    const UNVISITED: u32 = u32::MAX;
+    let mut index = vec![UNVISITED; n];
+    let mut lowlink = vec![0u32; n];
+    let mut on_stack = vec![0u8; n];
+    let mut in_active = vec![0u8; n];
+    let mut is_fvs_target = vec![0u8; n];
+    let mut has_self_loop = vec![0u8; n];
+    let mut tarjan_stack: Vec<u32> = Vec::with_capacity(n.min(1024));
+    let mut call_stack: Vec<(u32, u32)> = Vec::with_capacity(n.min(1024));
+    let mut next_index: u32 = 0;
+
+    let mut scc_of = vec![0u32; n];
+    let mut sccs: Vec<Vec<u32>> = Vec::new();
+    let mut scc_is_cyclic: Vec<bool> = Vec::new();
+
+    for u in 0..n {
+        let s = g.offsets[u] as usize;
+        let e = g.offsets[u + 1] as usize;
+        for &v in &g.edges[s..e] {
+            if v as usize == u {
+                has_self_loop[u] = 1;
+                break;
+            }
+        }
+    }
+
+    for start in 0..n {
+        if index[start] != UNVISITED {
+            continue;
+        }
+        index[start] = next_index;
+        lowlink[start] = next_index;
+        next_index += 1;
+        tarjan_stack.push(start as u32);
+        on_stack[start] = 1;
+        in_active[start] = 1;
+        call_stack.push((start as u32, g.offsets[start]));
+
+        while let Some(&(u32_u, e_idx)) = call_stack.last() {
+            let u = u32_u as usize;
+            let e_end = g.offsets[u + 1];
+            if e_idx < e_end {
+                let v = g.edges[e_idx as usize] as usize;
+                call_stack.last_mut().expect("non-empty").1 = e_idx + 1;
+                if index[v] == UNVISITED {
+                    index[v] = next_index;
+                    lowlink[v] = next_index;
+                    next_index += 1;
+                    tarjan_stack.push(v as u32);
+                    on_stack[v] = 1;
+                    in_active[v] = 1;
+                    call_stack.push((v as u32, g.offsets[v]));
+                } else {
+                    if in_active[v] != 0 {
+                        is_fvs_target[v] = 1;
+                    }
+                    if on_stack[v] != 0 && index[v] < lowlink[u] {
+                        lowlink[u] = index[v];
+                    }
+                }
+            } else {
+                call_stack.pop();
+                in_active[u] = 0;
+                if let Some(&(p32, _)) = call_stack.last() {
+                    let p = p32 as usize;
+                    if lowlink[u] < lowlink[p] {
+                        lowlink[p] = lowlink[u];
+                    }
+                }
+                if lowlink[u] == index[u] {
+                    let scc_id = sccs.len() as u32;
+                    let mut members = Vec::new();
+                    loop {
+                        let w = tarjan_stack.pop().expect("non-empty");
+                        on_stack[w as usize] = 0;
+                        scc_of[w as usize] = scc_id;
+                        members.push(w);
+                        if w as usize == u {
+                            break;
+                        }
+                    }
+                    let cyclic = members.len() > 1 || has_self_loop[u] != 0;
+                    if cyclic {
+                        for &m in &members {
+                            let mi = m as usize;
+                            out.z_mask[mi] = 1;
+                            out.z_count += 1;
+                            if is_fvs_target[mi] != 0 {
+                                out.dfs_fvs_offline_ids.push(m);
+                            }
+                        }
+                    }
+                    sccs.push(members);
+                    scc_is_cyclic.push(cyclic);
+                }
+            }
+        }
+    }
+    out.dfs_fvs_offline_ids.sort_unstable();
+
+    // 2. `Q = Reach_{G[C]}(Z)`.
+    let mut queue: Vec<u32> = Vec::with_capacity(out.z_count);
+    for u in 0..n {
+        if out.z_mask[u] != 0 {
+            out.q_mask[u] = 1;
+            queue.push(u as u32);
+        }
+    }
+    let mut head = 0usize;
+    while head < queue.len() {
+        let u = queue[head] as usize;
+        head += 1;
+        let s = g.offsets[u] as usize;
+        let e = g.offsets[u + 1] as usize;
+        for &v in &g.edges[s..e] {
+            let vi = v as usize;
+            if out.q_mask[vi] == 0 {
+                out.q_mask[vi] = 1;
+                queue.push(v);
+            }
+        }
+    }
+    out.q_count = queue.len();
+
+    // 3. Round-0 `U_unreach` over `G[C]`: trial_rc[u] = rc[u] - indeg_{G[C]}(u), rescue from > 0.
+    let mut trial_rc = g.rc.clone();
+    for u in 0..n {
+        let s = g.offsets[u] as usize;
+        let e = g.offsets[u + 1] as usize;
+        for &v in &g.edges[s..e] {
+            trial_rc[v as usize] -= 1;
+        }
+    }
+    let mut rescued = vec![0u8; n];
+    let mut rq: Vec<u32> = Vec::new();
+    for u in 0..n {
+        if trial_rc[u] > 0 {
+            rescued[u] = 1;
+            rq.push(u as u32);
+        }
+    }
+    let mut rhead = 0usize;
+    while rhead < rq.len() {
+        let u = rq[rhead] as usize;
+        rhead += 1;
+        let s = g.offsets[u] as usize;
+        let e = g.offsets[u + 1] as usize;
+        for &v in &g.edges[s..e] {
+            let vi = v as usize;
+            if rescued[vi] == 0 {
+                rescued[vi] = 1;
+                rq.push(v);
+            }
+        }
+    }
+    for u in 0..n {
+        if rescued[u] == 0 {
+            out.u_unreach_mask[u] = 1;
+            out.u_unreach_count += 1;
+        }
+    }
+
+    // 4. `M_min`: forward closure in `G[C]` of unreachable source SCCs.
+    let num_sccs = sccs.len();
+    let mut scc_has_in_edge = vec![false; num_sccs];
+    for u in 0..n {
+        let su = scc_of[u] as usize;
+        let s = g.offsets[u] as usize;
+        let e = g.offsets[u + 1] as usize;
+        for &v in &g.edges[s..e] {
+            let sv = scc_of[v as usize] as usize;
+            if sv != su {
+                scc_has_in_edge[sv] = true;
+            }
+        }
+    }
+    let mut mq: Vec<u32> = Vec::new();
+    for (sid, members) in sccs.iter().enumerate() {
+        let all_unreach = members.iter().all(|&m| out.u_unreach_mask[m as usize] != 0);
+        if all_unreach && !scc_has_in_edge[sid] {
+            for &m in members {
+                if out.m_min_mask[m as usize] == 0 {
+                    out.m_min_mask[m as usize] = 1;
+                    mq.push(m);
+                }
+            }
+        }
+    }
+    let mut mhead = 0usize;
+    while mhead < mq.len() {
+        let u = mq[mhead] as usize;
+        mhead += 1;
+        let s = g.offsets[u] as usize;
+        let e = g.offsets[u + 1] as usize;
+        for &v in &g.edges[s..e] {
+            let vi = v as usize;
+            if out.m_min_mask[vi] == 0 {
+                out.m_min_mask[vi] = 1;
+                mq.push(v);
+            }
+        }
+    }
+    out.m_min_count = mq.len();
+
+    out
+}
+
+/// Returns `true` iff `G[C \ seeds]` is a DAG (i.e. `seeds` hits every directed cycle in `G[C]`).
+pub fn is_valid_dfvs_on_frozen(g: &FrozenCycleGraph, seeds: &[u32]) -> bool {
+    let n = g.len();
+    if n == 0 {
+        return true;
+    }
+    let mut blocked = vec![0u8; n];
+    for &s in seeds {
+        if (s as usize) < n {
+            blocked[s as usize] = 1;
+        }
+    }
+    let mut indeg = vec![0u32; n];
+    let mut active_count = 0usize;
+    for u in 0..n {
+        if blocked[u] != 0 {
+            continue;
+        }
+        active_count += 1;
+        let s = g.offsets[u] as usize;
+        let e = g.offsets[u + 1] as usize;
+        for &v in &g.edges[s..e] {
+            let vi = v as usize;
+            if blocked[vi] == 0 {
+                if vi == u {
+                    return false;
+                }
+                indeg[vi] += 1;
+            }
+        }
+    }
+    let mut q: Vec<u32> = Vec::new();
+    for u in 0..n {
+        if blocked[u] == 0 && indeg[u] == 0 {
+            q.push(u as u32);
+        }
+    }
+    let mut head = 0usize;
+    while head < q.len() {
+        let u = q[head] as usize;
+        head += 1;
+        let s = g.offsets[u] as usize;
+        let e = g.offsets[u + 1] as usize;
+        for &v in &g.edges[s..e] {
+            let vi = v as usize;
+            if blocked[vi] == 0 {
+                indeg[vi] -= 1;
+                if indeg[vi] == 0 {
+                    q.push(v);
+                }
+            }
+        }
+    }
+    head == active_count
+}
+
+/// Return every non-trivial SCC of `G[C \ shadow_witnesses]` (directed cycles completely
+/// missed by `shadow_witnesses`, i.e., `Cycle ∩ shadow_witnesses == ∅`).
+pub fn find_unwitnessed_cycles_on_frozen(
+    g: &FrozenCycleGraph,
+    shadow_witnesses: &SsccKeySet,
+) -> Vec<Vec<(i64, usize)>> {
+    let n = g.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut blocked = vec![0u8; n];
+    for (u, &key) in g.nodes.iter().enumerate() {
+        if shadow_witnesses.contains(&key) {
+            blocked[u] = 1;
+        }
+    }
+    const UNVISITED: u32 = u32::MAX;
+    let mut index = vec![UNVISITED; n];
+    let mut lowlink = vec![0u32; n];
+    let mut on_stack = vec![0u8; n];
+    let mut tarjan_stack: Vec<u32> = Vec::new();
+    let mut call_stack: Vec<(u32, u32)> = Vec::new();
+    let mut next_index: u32 = 0;
+    let mut missed_sccs: Vec<Vec<(i64, usize)>> = Vec::new();
+
+    for start in 0..n {
+        if blocked[start] != 0 || index[start] != UNVISITED {
+            continue;
+        }
+        index[start] = next_index;
+        lowlink[start] = next_index;
+        next_index += 1;
+        tarjan_stack.push(start as u32);
+        on_stack[start] = 1;
+        call_stack.push((start as u32, g.offsets[start]));
+
+        while let Some(&(u32_u, e_idx)) = call_stack.last() {
+            let u = u32_u as usize;
+            let e_end = g.offsets[u + 1];
+            if e_idx < e_end {
+                let v = g.edges[e_idx as usize] as usize;
+                call_stack.last_mut().expect("non-empty").1 = e_idx + 1;
+                if blocked[v] != 0 {
+                    continue;
+                }
+                if index[v] == UNVISITED {
+                    index[v] = next_index;
+                    lowlink[v] = next_index;
+                    next_index += 1;
+                    tarjan_stack.push(v as u32);
+                    on_stack[v] = 1;
+                    call_stack.push((v as u32, g.offsets[v]));
+                } else if on_stack[v] != 0 && index[v] < lowlink[u] {
+                    lowlink[u] = index[v];
+                }
+            } else {
+                call_stack.pop();
+                if let Some(&(p32, _)) = call_stack.last() {
+                    let p = p32 as usize;
+                    if lowlink[u] < lowlink[p] {
+                        lowlink[p] = lowlink[u];
+                    }
+                }
+                if lowlink[u] == index[u] {
+                    let mut members: Vec<u32> = Vec::new();
+                    loop {
+                        let w = tarjan_stack.pop().expect("non-empty");
+                        on_stack[w as usize] = 0;
+                        members.push(w);
+                        if w as usize == u {
+                            break;
+                        }
+                    }
+                    let self_loop = {
+                        let s = g.offsets[u] as usize;
+                        let e = g.offsets[u + 1] as usize;
+                        g.edges[s..e].iter().any(|&v| v as usize == u)
+                    };
+                    if members.len() > 1 || self_loop {
+                        let mut keys: Vec<(i64, usize)> =
+                            members.into_iter().map(|m| g.nodes[m as usize]).collect();
+                        keys.sort_unstable();
+                        missed_sccs.push(keys);
+                    }
+                }
+            }
+        }
+    }
+    missed_sccs.sort_unstable();
+    missed_sccs
+}
+
+/// Run a completely non-destructive offline multi-round Algorithm-1 Major GC simulation
+/// (with narrow cascade dirty seeds `P_r^{casc+}`) on a frozen snapshot `g` for one policy.
+pub fn simulate_offline_major_gc(
+    g: &FrozenCycleGraph,
+    core: &CycleCoreAnalysis,
+    initial_seeds: &[u32],
+    policy: OfflinePolicyKind,
+) -> OfflinePolicySimResult {
+    use std::time::Instant;
+
+    let n = g.len();
+    let mut res = OfflinePolicySimResult::default();
+
+    // Deduplicate and filter valid seed IDs in `0..n`.
+    let mut seed_seen = vec![0u8; n];
+    let mut dedup_seeds: Vec<u32> = Vec::with_capacity(initial_seeds.len());
+    for &id in initial_seeds {
+        let i = id as usize;
+        if i < n && seed_seen[i] == 0 {
+            seed_seen[i] = 1;
+            dedup_seeds.push(id);
+            if core.q_mask[i] != 0 {
+                res.w_in_q += 1;
+            } else {
+                res.w_out_q += 1;
+            }
+        }
+    }
+    res.w_total = dedup_seeds.len();
+    res.is_valid_dfvs = is_valid_dfvs_on_frozen(g, &dedup_seeds);
+
+    if n == 0 || dedup_seeds.is_empty() {
+        return res;
+    }
+
+    let mut sim_alive = vec![1u8; n];
+    let mut sim_rc = g.rc.clone();
+    let mut sim_ext_rc = g.ext_rc.clone();
+    let mut sim_in_old = vec![0u8; n];
+
+    let mut current_drained = dedup_seeds;
+    let mut current_extra: Vec<u32> = Vec::new();
+    let mut reclaimed: Vec<u32> = Vec::new();
+    let mut round_idx: u32 = 0;
+
+    // Reusable per-round dense mapping `global_id -> local_id` (`u32::MAX` if absent).
+    let mut global_to_local = vec![u32::MAX; n];
+
+    loop {
+        if current_drained.is_empty() && current_extra.is_empty() {
+            break;
+        }
+
+        // Phase 1: BFS + trial RC on live `G[C]` building local CSR.
+        let t1 = Instant::now();
+        let mut local_nodes: Vec<u32> = Vec::new();
+        let mut local_trial_rc: Vec<i64> = Vec::new();
+        let mut local_flags: Vec<u8> = Vec::new();
+        let mut local_offsets: Vec<u32> = Vec::new();
+        let mut local_edges: Vec<u32> = Vec::new();
+
+        for &u in &current_drained {
+            let ui = u as usize;
+            if sim_alive[ui] == 0 || sim_rc[ui] <= 0 {
+                continue;
+            }
+            if global_to_local[ui] != u32::MAX {
+                local_flags[global_to_local[ui] as usize] |= CSR_FLAG_DRAINED;
+                continue;
+            }
+            let lid = local_nodes.len() as u32;
+            global_to_local[ui] = lid;
+            local_nodes.push(u);
+            local_trial_rc.push(sim_rc[ui]);
+            let f = CSR_FLAG_DRAINED | if round_idx > 0 && sim_in_old[ui] != 0 { CSR_FLAG_IN_OLD } else { 0 };
+            local_flags.push(f);
+        }
+        for &u in &current_extra {
+            let ui = u as usize;
+            if sim_alive[ui] == 0 || sim_rc[ui] <= 0 || global_to_local[ui] != u32::MAX {
+                continue;
+            }
+            let lid = local_nodes.len() as u32;
+            global_to_local[ui] = lid;
+            local_nodes.push(u);
+            local_trial_rc.push(sim_rc[ui]);
+            let f = if round_idx > 0 && sim_in_old[ui] != 0 { CSR_FLAG_IN_OLD } else { 0 };
+            local_flags.push(f);
+        }
+
+        let mut cursor = 0usize;
+        while cursor < local_nodes.len() {
+            local_offsets.push(local_edges.len() as u32);
+            let gu = local_nodes[cursor] as usize;
+            let es = g.offsets[gu] as usize;
+            let ee = g.offsets[gu + 1] as usize;
+            for &gv in &g.edges[es..ee] {
+                let gvi = gv as usize;
+                if sim_alive[gvi] == 0 {
+                    continue;
+                }
+                let lv = if global_to_local[gvi] != u32::MAX {
+                    global_to_local[gvi]
+                } else {
+                    let lid = local_nodes.len() as u32;
+                    global_to_local[gvi] = lid;
+                    local_nodes.push(gv);
+                    local_trial_rc.push(sim_rc[gvi]);
+                    let f = if round_idx > 0 && sim_in_old[gvi] != 0 {
+                        CSR_FLAG_IN_OLD
+                    } else {
+                        0
+                    };
+                    local_flags.push(f);
+                    lid
+                };
+                local_trial_rc[lv as usize] -= 1;
+                if lv as usize == cursor {
+                    local_flags[cursor] |= CSR_FLAG_SELF_LOOP;
+                }
+                local_edges.push(lv);
+            }
+            cursor += 1;
+        }
+        local_offsets.push(local_edges.len() as u32);
+        let p1_ns = t1.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        res.phase1_bfs_trial_ns = res.phase1_bfs_trial_ns.saturating_add(p1_ns);
+
+        if local_nodes.is_empty() {
+            break;
+        }
+        res.total_rounds = res.total_rounds.saturating_add(1);
+
+        // Round-0 exact scan decomposition metrics (`M(W)` & `E(M(W))` split by `Q`).
+        if round_idx == 0 {
+            res.m_total = local_nodes.len();
+            for (li, &gu) in local_nodes.iter().enumerate() {
+                let deg = (local_offsets[li + 1] - local_offsets[li]) as u64;
+                res.edges_total = res.edges_total.saturating_add(deg);
+                if core.q_mask[gu as usize] != 0 {
+                    res.m_in_q += 1;
+                    res.edges_in_q = res.edges_in_q.saturating_add(deg);
+                } else {
+                    res.m_out_q += 1;
+                    res.edges_out_q = res.edges_out_q.saturating_add(deg);
+                }
+            }
+        }
+
+        // Phase 2: Rescue Black.
+        let t2 = Instant::now();
+        let ln = local_nodes.len();
+        let mut rq: Vec<u32> = Vec::new();
+        let mut live_count = 0usize;
+        for li in 0..ln {
+            if local_trial_rc[li] > 0 {
+                local_flags[li] |= CSR_FLAG_LIVE;
+                rq.push(li as u32);
+                live_count += 1;
+            }
+        }
+        let mut rhead = 0usize;
+        while rhead < rq.len() {
+            let lu = rq[rhead] as usize;
+            rhead += 1;
+            let es = local_offsets[lu] as usize;
+            let ee = local_offsets[lu + 1] as usize;
+            for &lv in &local_edges[es..ee] {
+                let lvi = lv as usize;
+                if (local_flags[lvi] & CSR_FLAG_LIVE) == 0 {
+                    local_flags[lvi] |= CSR_FLAG_LIVE;
+                    rq.push(lv);
+                    live_count += 1;
+                }
+            }
+        }
+        res.phase2_rescue_ns = res
+            .phase2_rescue_ns
+            .saturating_add(t2.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+
+        // Phase 4 (2b): Survivor witness update according to policy.
+        let t4 = Instant::now();
+        if live_count > 0 {
+            match policy {
+                OfflinePolicyKind::AllocRegWc => {
+                    for li in 0..ln {
+                        if (local_flags[li] & CSR_FLAG_LIVE) != 0
+                            && (local_flags[li] & CSR_FLAG_DRAINED) != 0
+                        {
+                            sim_in_old[local_nodes[li] as usize] = 1;
+                        }
+                    }
+                }
+                OfflinePolicyKind::Base | OfflinePolicyKind::DfsFvs => {
+                    // Build lightweight `GcSubgraphCsr` reusing local arrays for `classify_live_sccs_csr`.
+                    let mut csr = GcSubgraphCsr {
+                        nodes: local_nodes.iter().map(|&gu| (0i64, gu as usize)).collect(),
+                        trial_rc: local_trial_rc,
+                        node_to_id: SsccKeyMap::default(),
+                        offsets: local_offsets,
+                        edges: local_edges,
+                        flags: local_flags.clone(),
+                    };
+                    let cls = classify_live_sccs_csr(
+                        &csr,
+                        false,
+                        matches!(policy, OfflinePolicyKind::DfsFvs),
+                        true,
+                        None,
+                    );
+                    let _ = &mut csr;
+                    for &(_, gu) in &cls.promote_to_old {
+                        sim_in_old[gu] = 1;
+                    }
+                    for &(_, gu) in &cls.remove_from_old {
+                        sim_in_old[gu] = 0;
+                    }
+                }
+            }
+        }
+        res.phase4_survivor_ns = res
+            .phase4_survivor_ns
+            .saturating_add(t4.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+
+        // Phase 3: Reclaim white + Step 3d narrow cascade (`P_r^{casc+}`).
+        let t3 = Instant::now();
+        let mut white_global: Vec<u32> = Vec::new();
+        for li in 0..ln {
+            if (local_flags[li] & CSR_FLAG_LIVE) == 0 {
+                white_global.push(local_nodes[li]);
+            }
+        }
+        // Reset global_to_local before next round.
+        for &gu in &local_nodes {
+            global_to_local[gu as usize] = u32::MAX;
+        }
+
+        if white_global.is_empty() {
+            res.phase3_reclaim_cascade_ns = res
+                .phase3_reclaim_cascade_ns
+                .saturating_add(t3.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+            break;
+        }
+        res.productive_rounds = res.productive_rounds.saturating_add(1);
+
+        // Mark white nodes dead first so intra-white edges are ignored during Step 3b/3d.
+        let mut is_white = vec![0u8; n];
+        for &wu in &white_global {
+            let wui = wu as usize;
+            is_white[wui] = 1;
+            sim_alive[wui] = 0;
+            sim_in_old[wui] = 0;
+            reclaimed.push(wu);
+        }
+
+        // Collect external ARC releases from white nodes (into surviving C and into ext_nodes).
+        let mut ext_releases: Vec<(bool, u32)> = Vec::new();
+        for &wu in &white_global {
+            let wui = wu as usize;
+            let cs = g.offsets[wui] as usize;
+            let ce = g.offsets[wui + 1] as usize;
+            for &v in &g.edges[cs..ce] {
+                if is_white[v as usize] == 0 && sim_alive[v as usize] != 0 {
+                    ext_releases.push((true, v));
+                }
+            }
+            let xs = g.ext_offsets_from_c[wui] as usize;
+            let xe = g.ext_offsets_from_c[wui + 1] as usize;
+            for &ev in &g.ext_edges_from_c[xs..xe] {
+                ext_releases.push((false, ev));
+            }
+        }
+
+        // Simulate narrow cascade (`P_r^{casc+}`):
+        // Direct surviving decrements from white nodes do NOT dirty-seed (Theorem 4B);
+        // ONLY surviving decrements emitted from cascade-freed parents (`rc -> 0`) dirty-seed!
+        let mut dirty_set: HashSet<u32> = HashSet::new();
+        let mut worklist: Vec<(bool, u32)> = Vec::new();
+        for (target_is_c, tid) in ext_releases {
+            if target_is_c {
+                let ti = tid as usize;
+                if sim_alive[ti] != 0 && sim_rc[ti] > 0 {
+                    sim_rc[ti] -= 1;
+                    if sim_rc[ti] == 0 {
+                        worklist.push((true, tid));
+                    }
+                }
+            } else {
+                let ti = tid as usize;
+                if sim_ext_rc[ti] > 0 {
+                    sim_ext_rc[ti] -= 1;
+                    if sim_ext_rc[ti] == 0 {
+                        worklist.push((false, tid));
+                    }
+                }
+            }
+        }
+
+        while let Some((node_is_c, nid)) = worklist.pop() {
+            if node_is_c {
+                let ni = nid as usize;
+                if sim_alive[ni] == 0 {
+                    continue;
+                }
+                sim_alive[ni] = 0;
+                sim_in_old[ni] = 0;
+                dirty_set.remove(&nid);
+                reclaimed.push(nid);
+                let cs = g.offsets[ni] as usize;
+                let ce = g.offsets[ni + 1] as usize;
+                for &v in &g.edges[cs..ce] {
+                    let vi = v as usize;
+                    if sim_alive[vi] != 0 && sim_rc[vi] > 0 {
+                        sim_rc[vi] -= 1;
+                        if sim_rc[vi] == 0 {
+                            worklist.push((true, v));
+                        } else {
+                            dirty_set.insert(v);
+                        }
+                    }
+                }
+                let xs = g.ext_offsets_from_c[ni] as usize;
+                let xe = g.ext_offsets_from_c[ni + 1] as usize;
+                for &ev in &g.ext_edges_from_c[xs..xe] {
+                    let evi = ev as usize;
+                    if sim_ext_rc[evi] > 0 {
+                        sim_ext_rc[evi] -= 1;
+                        if sim_ext_rc[evi] == 0 {
+                            worklist.push((false, ev));
+                        }
+                    }
+                }
+            } else {
+                let ni = nid as usize;
+                let os = g.ext_out_offsets[ni] as usize;
+                let oe = g.ext_out_offsets[ni + 1] as usize;
+                for &(t_is_c, v) in &g.ext_out_targets[os..oe] {
+                    if t_is_c {
+                        let vi = v as usize;
+                        if sim_alive[vi] != 0 && sim_rc[vi] > 0 {
+                            sim_rc[vi] -= 1;
+                            if sim_rc[vi] == 0 {
+                                worklist.push((true, v));
+                            } else {
+                                dirty_set.insert(v);
+                            }
+                        }
+                    } else {
+                        let vi = v as usize;
+                        if sim_ext_rc[vi] > 0 {
+                            sim_ext_rc[vi] -= 1;
+                            if sim_ext_rc[vi] == 0 {
+                                worklist.push((false, v));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Out-degree filter `P_r^{casc+}`: keep surviving dirty seeds with >= 1 outgoing edge in live `G[C]`.
+        let mut next_extra: Vec<u32> = dirty_set
+            .into_iter()
+            .filter(|&u| {
+                let ui = u as usize;
+                if sim_alive[ui] == 0 || sim_rc[ui] <= 0 {
+                    return false;
+                }
+                let cs = g.offsets[ui] as usize;
+                let ce = g.offsets[ui + 1] as usize;
+                g.edges[cs..ce].iter().any(|&v| sim_alive[v as usize] != 0)
+            })
+            .collect();
+        next_extra.sort_unstable();
+
+        res.phase3_reclaim_cascade_ns = res
+            .phase3_reclaim_cascade_ns
+            .saturating_add(t3.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+
+        current_drained.clear();
+        current_extra = next_extra;
+        round_idx = round_idx.saturating_add(1);
+    }
+
+    reclaimed.sort_unstable();
+    reclaimed.dedup();
+    res.reclaimed_ids = reclaimed;
+    for u in 0..n {
+        if sim_alive[u] != 0 && sim_in_old[u] != 0 {
+            res.surviving_witness_keys.push(g.nodes[u]);
+        }
+    }
+    res
+}
+
+// ---------------------------------------------------------------------------
 // Self-contained unit tests
 // ---------------------------------------------------------------------------
 
@@ -2421,5 +3337,96 @@ mod tests {
             }
         }
         assert_eq!(fired_at, Some(SSCC_MINOR_BACKOFF_MAX));
+    }
+
+    #[test]
+    fn fix5a_offline_snapshot_decomp_lower_bound_and_cascade_parity() {
+        // Construct G[C]:
+        //   - Dead 2-cycle {0 <-> 1} -> acyclic bridge ext_0 (rc=1) -> dead 2-cycle {2 <-> 3}
+        //   - Live 2-cycle {4 <-> 5} (rc(4)=2, rc(5)=1) -> acyclic tail 6 (rc(6)=1)
+        //   - Pure acyclic chain 7 -> 8 (rc(7)=1, rc(8)=1)
+        let n = 9usize;
+        let nodes: Vec<(i64, usize)> = (0..n).map(|i| (5, (i + 1) * 0x100)).collect();
+        let mut node_to_id = SsccKeyMap::default();
+        for (i, &k) in nodes.iter().enumerate() {
+            node_to_id.insert(k, i as u32);
+        }
+        let rc = vec![1, 1, 2, 1, 2, 1, 1, 1, 1];
+        let adj: [Vec<u32>; 9] = [
+            vec![1],
+            vec![0],
+            vec![3],
+            vec![2],
+            vec![5],
+            vec![4, 6],
+            vec![],
+            vec![8],
+            vec![],
+        ];
+        let mut offsets = Vec::with_capacity(n + 1);
+        let mut edges = Vec::new();
+        for list in &adj {
+            offsets.push(edges.len() as u32);
+            edges.extend_from_slice(list);
+        }
+        offsets.push(edges.len() as u32);
+        let mut ext_offsets_from_c = vec![0u32; n + 1];
+        // Node 1 has edge to ext_0, which points to node 2 (rc=2 -> drops to 1 when ext_0 frees!).
+        for i in 2..=n {
+            ext_offsets_from_c[i] = 1;
+        }
+        let g = FrozenCycleGraph {
+            nodes,
+            node_to_id,
+            rc,
+            offsets,
+            edges,
+            ext_nodes: vec![(5, 0x9000)],
+            ext_rc: vec![1],
+            ext_offsets_from_c,
+            ext_edges_from_c: vec![0],
+            ext_out_offsets: vec![0, 1],
+            ext_out_targets: vec![(true, 2)],
+        };
+
+        let core = analyze_frozen_cycle_graph(&g);
+        // Z = {0,1,2,3,4,5} (6), Q = Z ∪ {6} (7), U_unreach_round0 = {0,1} (2), M_min = {0,1} (2)
+        assert_eq!(core.z_count, 6);
+        assert_eq!(core.q_count, 7);
+        assert_eq!(core.u_unreach_count, 2);
+        assert_eq!(core.m_min_count, 2);
+
+        // Policy 1: Base W = {0,1,2,3,4,5,7} (includes out-of-Q witness 7)
+        let base = simulate_offline_major_gc(&g, &core, &[0, 1, 2, 3, 4, 5, 7], OfflinePolicyKind::Base);
+        // Policy 2: DFS-FVS W = {0,2,4} (zero out-of-Q witnesses)
+        let fvs = simulate_offline_major_gc(&g, &core, &[0, 2, 4], OfflinePolicyKind::DfsFvs);
+        // Policy 3: AllocReg W = C = {0..9}
+        let wc = simulate_offline_major_gc(&g, &core, &(0..9u32).collect::<Vec<_>>(), OfflinePolicyKind::AllocRegWc);
+
+        for sim in [&base, &fvs, &wc] {
+            assert!(sim.is_valid_dfvs);
+            assert_eq!(sim.m_in_q, core.q_count, "First-Round Scan Lower-Bound Lemma");
+            assert_eq!(sim.m_out_q == 0, sim.w_out_q == 0);
+            assert_eq!(sim.reclaimed_ids, vec![0, 1, 2, 3]);
+            assert_eq!(sim.productive_rounds, 2);
+        }
+        assert_eq!(fvs.m_out_q, 0);
+        assert_eq!(fvs.edges_out_q, 0);
+        assert_eq!(base.m_out_q, 2); // 7 -> 8
+        assert_eq!(wc.m_out_q, 2);
+
+        // Shadow cycle detector catches unwitnessed cycle {2, 3}.
+        let mut partial_w = SsccKeySet::default();
+        partial_w.insert(g.nodes[0]);
+        partial_w.insert(g.nodes[4]);
+        let missed = find_unwitnessed_cycles_on_frozen(&g, &partial_w);
+        assert_eq!(missed, vec![vec![g.nodes[2], g.nodes[3]]]);
+
+        let stats = compute_pause_distribution_stats(&[100, 300, 200, 400, 500]);
+        assert_eq!(stats.count, 5);
+        assert_eq!(stats.total_ns, 1500);
+        assert_eq!(stats.min_ns, 100);
+        assert_eq!(stats.median_ns, 300);
+        assert_eq!(stats.max_ns, 500);
     }
 }

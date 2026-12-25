@@ -51,6 +51,7 @@ pub(super) struct LowSsccCodegenFlags {
     pub compress_scc: bool,
     pub diag_cycles: bool,
     pub site_profile: bool,
+    pub hazard_shadow: bool,
 }
 
 /// Module-level deduplicated `.rodata` UTF-8 string bytes and writable 8-byte lazy caches
@@ -216,6 +217,30 @@ pub(super) fn declare_site_profile_table<M: Module>(
     Ok(Some((table_id, site_count)))
 }
 
+/// Declare a read-only `[N x u64]` table of static hazard site bitmasks for `--sscc-hazard-shadow`.
+pub(super) fn declare_hazard_site_table<M: Module>(
+    module: &mut M,
+    flags: &[u64],
+) -> Result<Option<(DataId, usize)>, String> {
+    if flags.is_empty() {
+        return Ok(None);
+    }
+    let mut bytes = Vec::with_capacity(flags.len().saturating_mul(8));
+    for &f in flags {
+        bytes.extend_from_slice(&f.to_ne_bytes());
+    }
+    let table_id = module
+        .declare_data("__talqor_sscc_hazard_sites", Linkage::Local, false, false)
+        .map_err(|e| format!("declare hazard site table: {}", e))?;
+    let mut desc = DataDescription::new();
+    desc.set_align(8);
+    desc.define(bytes.into_boxed_slice());
+    module
+        .define_data(table_id, &desc)
+        .map_err(|e| format!("define hazard site table: {}", e))?;
+    Ok(Some((table_id, flags.len())))
+}
+
 /// Declare a user `LowFunction` in a Cranelift `Module`.
 pub(super) fn declare_low_function<M: Module>(
     module: &mut M,
@@ -252,6 +277,7 @@ pub(super) fn define_low_function<M: Module>(
     string_pool: &mut LowClifStringPool,
     witness_site_table: Option<(DataId, usize)>,
     site_profile_table: Option<(DataId, usize)>,
+    hazard_site_table: Option<(DataId, usize)>,
     is_jit: bool,
     codegen_cfg: crate::CodegenRuntimeConfig,
     sscc_flags: LowSsccCodegenFlags,
@@ -400,6 +426,19 @@ pub(super) fn define_low_function<M: Module>(
         if sscc_flags.site_profile {
             if let Some(&reg_ref) = func_refs.get("talqor_sscc_register_site_profile") {
                 if let Some((gv, site_count)) = site_profile_gv {
+                    let ptr = builder.ins().global_value(I64, gv);
+                    let cnt = builder.ins().iconst(I64, site_count as i64);
+                    builder.ins().call(reg_ref, &[ptr, cnt]);
+                } else {
+                    let zero = builder.ins().iconst(I64, 0);
+                    builder.ins().call(reg_ref, &[zero, zero]);
+                }
+            }
+        }
+        if sscc_flags.hazard_shadow {
+            if let Some(&reg_ref) = func_refs.get("talqor_sscc_register_hazard_sites") {
+                if let Some((table_id, site_count)) = hazard_site_table {
+                    let gv = module.declare_data_in_func(table_id, builder.func);
                     let ptr = builder.ins().global_value(I64, gv);
                     let cnt = builder.ins().iconst(I64, site_count as i64);
                     builder.ins().call(reg_ref, &[ptr, cnt]);
@@ -720,7 +759,7 @@ impl<'a, M: Module> LowClifEnv<'a, M> {
                 if !is_const_zero_low(value) && !self.stack_list_plan.is_stack_list_operand(value) {
                     let ptr = self.load_operand_as(builder, value, I64);
                     let skip_purple_on_br = self.codegen_cfg.br_live_root_filter
-                        && self.codegen_cfg.cycle_collector != crate::CycleCollectorMode::Sscc
+                        && !self.codegen_cfg.cycle_collector.is_sscc_family()
                         && self
                             .func
                             .br_live_root_filtered_releases
@@ -1300,6 +1339,19 @@ impl<'a, M: Module> LowClifEnv<'a, M> {
                             &[f, s, tag_v, v],
                         );
                         if !is_const_zero_low(value) && is_cycle_capable_store_tag(tag) {
+                            if let Some((sid, hflags)) =
+                                self.hazard_shadow_site_meta(block_id, inst_idx)
+                            {
+                                self.emit_low_clif_hazard_shadow_probe(
+                                    builder,
+                                    runtime::TAG_TASK,
+                                    f,
+                                    tag_v,
+                                    v,
+                                    sid,
+                                    hflags,
+                                );
+                            }
                             if let Some(site_id) = self.site_needs_sscc_barrier(block_id, inst_idx)
                             {
                                 emit_low_clif_sscc_store_barrier_null_guarded(
@@ -1338,7 +1390,10 @@ impl<'a, M: Module> LowClifEnv<'a, M> {
         abi_params: &[LowType],
         result_ty: LowType,
     ) -> Result<Value, String> {
-        let inline_barriers = (self.codegen_cfg.cycle_collector == crate::CycleCollectorMode::Sscc)
+        let inline_barriers = self
+            .codegen_cfg
+            .cycle_collector
+            .emits_sscc_store_barriers()
             .then(|| self.func.inline_struct_barriers.get(&(block_id, inst_idx)))
             .flatten()
             .filter(|bs| !bs.is_empty());
@@ -1520,7 +1575,7 @@ impl<'a, M: Module> LowClifEnv<'a, M> {
                 } else {
                     let resolved_name = if name == "talqor_arc_release"
                         && self.codegen_cfg.br_live_root_filter
-                        && self.codegen_cfg.cycle_collector != crate::CycleCollectorMode::Sscc
+                        && !self.codegen_cfg.cycle_collector.is_sscc_family()
                         && self
                             .func
                             .br_live_root_filtered_releases
@@ -1625,13 +1680,57 @@ impl<'a, M: Module> LowClifEnv<'a, M> {
     /// proved acyclic via `witness_by_site`), `Some(Some(site_id))` when an indexed
     /// diagnostic site exists, or `Some(None)` when unindexed (avoids misattributing to site 0).
     fn site_needs_sscc_barrier(&self, block_id: BlockId, inst_idx: usize) -> Option<Option<u32>> {
-        if self.codegen_cfg.cycle_collector != crate::CycleCollectorMode::Sscc {
+        if !self.codegen_cfg.cycle_collector.emits_sscc_store_barriers() {
             return None;
         }
         if self.func.witness_by_site.contains_key(&(block_id, inst_idx)) {
             return None;
         }
+        if self
+            .func
+            .unsafe_hazard_elided_sites
+            .contains(&(block_id, inst_idx))
+        {
+            return None;
+        }
         Some(self.func.site_id_by_inst.get(&(block_id, inst_idx)).copied())
+    }
+
+    fn hazard_shadow_site_meta(&self, block_id: BlockId, inst_idx: usize) -> Option<(u32, u64)> {
+        if !self.sscc_flags.hazard_shadow
+            || !self.codegen_cfg.cycle_collector.emits_sscc_store_barriers()
+        {
+            return None;
+        }
+        let sid = *self.func.site_id_by_inst.get(&(block_id, inst_idx))?;
+        let flags = self
+            .func
+            .hazard_site_flags
+            .get(&(block_id, inst_idx))
+            .copied()
+            .unwrap_or(0);
+        Some((sid, flags))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_low_clif_hazard_shadow_probe(
+        &self,
+        builder: &mut FunctionBuilder,
+        rx_tag: i64,
+        rx_val: Value,
+        val_tag: Value,
+        val_val: Value,
+        site_id: u32,
+        flags: u64,
+    ) {
+        if let Some(&fref) = self.func_refs.get("talqor_sscc_hazard_shadow_probe") {
+            let rx_t = builder.ins().iconst(I64, rx_tag);
+            let sid = builder.ins().iconst(I64, i64::from(site_id));
+            let fl = builder.ins().iconst(I64, flags as i64);
+            builder
+                .ins()
+                .call(fref, &[rx_t, rx_val, val_tag, val_val, sid, fl]);
+        }
     }
 
     fn maybe_emit_runtime_call_sscc_barrier(
@@ -1642,32 +1741,34 @@ impl<'a, M: Module> LowClifEnv<'a, M> {
         name: &str,
         args: &[LowOperand],
     ) {
-        let Some(site_id) = self.site_needs_sscc_barrier(block_id, inst_idx) else {
+        let hazard_meta = self.hazard_shadow_site_meta(block_id, inst_idx);
+        let barrier_site = self.site_needs_sscc_barrier(block_id, inst_idx);
+        if hazard_meta.is_none() && barrier_site.is_none() {
             return;
-        };
-        // `(rx_tag, rx_idx, val_idx, tag_idx, allow_inline_hdr_check)`
+        }
+        // `(rx_tag, rx_idx, val_idx, tag_idx, allow_inline_hdr_check, split_slot_idx)`
         // Note (`#126` C1): `talqor_obj_set` and `talqor_closure_set_env` are split-store
         // payload writes preceding `*_set_tag`; only the committing `*_set_tag` fires the barrier.
         // Note (`#126` C2): `talqor_list_push`, `talqor_list_set`, `talqor_intrinsic_list_push_reserved`,
         // and `talqor_append` guard `ptr` with `is_live_list_ptr`, so `allow_inline = false`.
-        let (rx_tag, rx_idx, val_idx, tag_idx, allow_inline) = match name {
-            "talqor_obj_set_tag" => (runtime::TAG_OBJECT, 0usize, None, Some(2), true),
-            "talqor_intrinsic_obj_store_ptr" => (runtime::TAG_OBJECT, 0, Some(3), Some(2), true),
-            "talqor_intrinsic_obj_store_any" => (runtime::TAG_OBJECT, 0, Some(2), Some(3), true),
-            "talqor_typed_list_push_ptr" => (runtime::TAG_LIST, 0, Some(2), Some(1), true),
+        let (rx_tag, rx_idx, val_idx, tag_idx, allow_inline, split_slot_idx) = match name {
+            "talqor_obj_set_tag" => (runtime::TAG_OBJECT, 0usize, None, Some(2), true, Some(1usize)),
+            "talqor_intrinsic_obj_store_ptr" => (runtime::TAG_OBJECT, 0, Some(3), Some(2), true, None),
+            "talqor_intrinsic_obj_store_any" => (runtime::TAG_OBJECT, 0, Some(2), Some(3), true, None),
+            "talqor_typed_list_push_ptr" => (runtime::TAG_LIST, 0, Some(2), Some(1), true, None),
             "talqor_list_push"
             | "talqor_intrinsic_list_push_reserved"
-            | "talqor_append" => (runtime::TAG_LIST, 0, Some(2), Some(1), false),
-            "talqor_list_set" => (runtime::TAG_LIST, 0, Some(3), Some(2), false),
+            | "talqor_append" => (runtime::TAG_LIST, 0, Some(2), Some(1), false, None),
+            "talqor_list_set" => (runtime::TAG_LIST, 0, Some(3), Some(2), false, None),
             "talqor_intrinsic_typed_list_store_ptr" => {
-                (runtime::TAG_LIST, 0, Some(3), Some(2), true)
+                (runtime::TAG_LIST, 0, Some(3), Some(2), true, None)
             }
-            "talqor_dict_set" => (runtime::TAG_DICT, 0, None, Some(2), false),
-            "talqor_tuple_set" => (runtime::TAG_TUPLE, 0, Some(3), Some(2), false),
-            "talqor_closure_set_env_tag" => (runtime::TAG_CLOSURE, 0, None, Some(2), false),
-            "talqor_task_set_local_ptr" => (runtime::TAG_TASK, 0, Some(3), Some(2), false),
-            "talqor_task_set_awaiting" => (runtime::TAG_TASK, 0, Some(1), None, false),
-            "talqor_task_set_result_i64" => (runtime::TAG_TASK, 0, Some(2), Some(1), false),
+            "talqor_dict_set" => (runtime::TAG_DICT, 0, Some(3), Some(2), false, None),
+            "talqor_tuple_set" => (runtime::TAG_TUPLE, 0, Some(3), Some(2), false, None),
+            "talqor_closure_set_env_tag" => (runtime::TAG_CLOSURE, 0, None, Some(2), false, Some(1)),
+            "talqor_task_set_local_ptr" => (runtime::TAG_TASK, 0, Some(3), Some(2), false, None),
+            "talqor_task_set_awaiting" => (runtime::TAG_TASK, 0, Some(1), None, false, None),
+            "talqor_task_set_result_i64" => (runtime::TAG_TASK, 0, Some(2), Some(1), false, None),
             _ => return,
         };
         if let Some(ti) = tag_idx {
@@ -1677,9 +1778,11 @@ impl<'a, M: Module> LowClifEnv<'a, M> {
                 }
             }
         }
-        if let Some(vi) = val_idx {
-            if args.get(vi).is_some_and(is_const_zero_low) {
-                return;
+        if name != "talqor_dict_set" {
+            if let Some(vi) = val_idx {
+                if args.get(vi).is_some_and(is_const_zero_low) {
+                    return;
+                }
             }
         }
         if let Some(rx_op) = args.get(rx_idx) {
@@ -1687,16 +1790,50 @@ impl<'a, M: Module> LowClifEnv<'a, M> {
                 return;
             }
             let rx_val = self.load_operand_as(builder, rx_op, I64);
-            emit_low_clif_sscc_store_barrier_null_guarded(
-                builder,
-                self.func_refs,
-                rx_tag,
-                rx_val,
-                site_id,
-                self.sscc_flags.diag_cycles,
-                allow_inline && self.codegen_cfg.inline_arc_fast_paths,
-                self.site_profile_gv,
-            );
+            if let Some((sid, mut hflags)) = hazard_meta {
+                let val_tag_v = if let Some(ti) = tag_idx {
+                    if let Some(t_op) = args.get(ti) {
+                        self.load_operand_as(builder, t_op, I64)
+                    } else {
+                        builder.ins().iconst(I64, runtime::TAG_NONE)
+                    }
+                } else if name == "talqor_task_set_awaiting" {
+                    builder.ins().iconst(I64, runtime::TAG_TASK)
+                } else {
+                    builder.ins().iconst(I64, runtime::TAG_NONE)
+                };
+                let val_v = if let Some(vi) = val_idx {
+                    if let Some(v_op) = args.get(vi) {
+                        self.load_operand_as(builder, v_op, I64)
+                    } else {
+                        builder.ins().iconst(I64, 0)
+                    }
+                } else if let Some(si) = split_slot_idx {
+                    hflags |= runtime::HAZARD_PROBE_VAL_IS_SLOT_IDX;
+                    if let Some(s_op) = args.get(si) {
+                        self.load_operand_as(builder, s_op, I64)
+                    } else {
+                        builder.ins().iconst(I64, 0)
+                    }
+                } else {
+                    builder.ins().iconst(I64, 0)
+                };
+                self.emit_low_clif_hazard_shadow_probe(
+                    builder, rx_tag, rx_val, val_tag_v, val_v, sid, hflags,
+                );
+            }
+            if let Some(site_id) = barrier_site {
+                emit_low_clif_sscc_store_barrier_null_guarded(
+                    builder,
+                    self.func_refs,
+                    rx_tag,
+                    rx_val,
+                    site_id,
+                    self.sscc_flags.diag_cycles,
+                    allow_inline && self.codegen_cfg.inline_arc_fast_paths,
+                    self.site_profile_gv,
+                );
+            }
         }
     }
 
@@ -1888,6 +2025,12 @@ impl<'a, M: Module> LowClifEnv<'a, M> {
                 } else {
                     None
                 };
+                let hazard_probe = if base_is_heap_obj && !is_const_zero && is_cycle_capable_store_tag(tag)
+                {
+                    self.hazard_shadow_site_meta(block_id, inst_idx)
+                } else {
+                    None
+                };
 
                 if let Some((ss, slot_desc)) = self.direct_slot_for_operand(base_op) {
                     let new_val = self.load_operand_as(builder, new_val_op, I64);
@@ -1931,6 +2074,7 @@ impl<'a, M: Module> LowClifEnv<'a, M> {
                     check_null,
                     base_is_heap_obj,
                     sscc_site,
+                    hazard_probe,
                 ))
             }
             BackendRuntimeFastPath::TypedListLoadI64
@@ -1987,6 +2131,11 @@ impl<'a, M: Module> LowClifEnv<'a, M> {
                 } else {
                     None
                 };
+                let hazard_probe = if !is_const_zero && is_cycle_capable_store_tag(tag) {
+                    self.hazard_shadow_site_meta(block_id, inst_idx)
+                } else {
+                    None
+                };
                 Some(self.emit_low_typed_list_store_ptr(
                     builder,
                     list_val,
@@ -1997,6 +2146,7 @@ impl<'a, M: Module> LowClifEnv<'a, M> {
                     store_flags,
                     check_mode,
                     sscc_site,
+                    hazard_probe,
                 ))
             }
             BackendRuntimeFastPath::ArcRetain => {
@@ -2028,7 +2178,7 @@ impl<'a, M: Module> LowClifEnv<'a, M> {
                 if !is_const_zero_low(ptr_op) {
                     let val = self.load_operand_as(builder, ptr_op, I64);
                     let skip_purple_on_br = self.codegen_cfg.br_live_root_filter
-                        && self.codegen_cfg.cycle_collector != crate::CycleCollectorMode::Sscc
+                        && !self.codegen_cfg.cycle_collector.is_sscc_family()
                         && self
                             .func
                             .br_live_root_filtered_releases
@@ -2192,13 +2342,14 @@ impl<'a, M: Module> LowClifEnv<'a, M> {
         check_null: i64,
         base_is_heap_obj: bool,
         sscc_site: Option<Option<u32>>,
+        hazard_probe: Option<(u32, u64)>,
     ) -> Value {
         let emit_store_body = |builder: &mut FunctionBuilder| {
             if should_retain_new {
                 emit_clif_retain_if_nonnull(builder, self.func_refs, tag, new_val, self.codegen_cfg);
             }
             let need_old_for_compressed = base_is_heap_obj
-                && self.codegen_cfg.cycle_collector == crate::CycleCollectorMode::Sscc
+                && self.codegen_cfg.cycle_collector.emits_sscc_store_barriers()
                 && self.sscc_flags.compress_scc
                 && is_cycle_capable_store_tag(tag);
             let old_val = (should_release_old || need_old_for_compressed)
@@ -2230,6 +2381,18 @@ impl<'a, M: Module> LowClifEnv<'a, M> {
                         self.codegen_cfg,
                     );
                 }
+            }
+            if let Some((sid, hflags)) = hazard_probe {
+                let tag_v = builder.ins().iconst(I64, tag);
+                self.emit_low_clif_hazard_shadow_probe(
+                    builder,
+                    runtime::TAG_OBJECT,
+                    base_val,
+                    tag_v,
+                    new_val,
+                    sid,
+                    hflags,
+                );
             }
             if let Some(site_id) = sscc_site {
                 emit_low_clif_sscc_store_barrier(
@@ -2563,13 +2726,14 @@ impl<'a, M: Module> LowClifEnv<'a, M> {
         store_flags: i64,
         check_mode: i64,
         sscc_site: Option<Option<u32>>,
+        hazard_probe: Option<(u32, u64)>,
     ) -> Value {
         let retain_bit = (store_flags & runtime::ARC_STORE_FLAG_RETAIN_NEW) != 0;
         let should_retain_new = retain_bit && !is_const_zero;
         let should_release_old = (store_flags & runtime::ARC_STORE_FLAG_SKIP_RELEASE_OLD) == 0;
         let needs_oob_drop = !retain_bit && !is_const_zero;
         let need_old_for_compressed =
-            self.codegen_cfg.cycle_collector == crate::CycleCollectorMode::Sscc
+            self.codegen_cfg.cycle_collector.emits_sscc_store_barriers()
                 && self.sscc_flags.compress_scc
                 && is_cycle_capable_store_tag(tag);
 
@@ -2605,6 +2769,18 @@ impl<'a, M: Module> LowClifEnv<'a, M> {
                         self.codegen_cfg,
                     );
                 }
+            }
+            if let Some((sid, hflags)) = hazard_probe {
+                let tag_v = builder.ins().iconst(I64, tag);
+                self.emit_low_clif_hazard_shadow_probe(
+                    builder,
+                    runtime::TAG_LIST,
+                    list_val,
+                    tag_v,
+                    new_val,
+                    sid,
+                    hflags,
+                );
             }
             if let Some(site_id) = sscc_site {
                 emit_low_clif_sscc_store_barrier(
@@ -2735,9 +2911,7 @@ fn emit_low_clif_release_if_nonnull_filtered(
     builder.ins().brif(is_nonnull, release_bb, &[], cont_bb, &[]);
 
     builder.switch_to_block(release_bb);
-    let release_rt_fn = if skip_purple_on_br
-        && codegen_cfg.cycle_collector != crate::CycleCollectorMode::Sscc
-    {
+    let release_rt_fn = if skip_purple_on_br && !codegen_cfg.cycle_collector.is_sscc_family() {
         "talqor_arc_release_live_root_filtered"
     } else {
         "talqor_arc_release"
@@ -2750,7 +2924,7 @@ fn emit_low_clif_release_if_nonnull_filtered(
         let rc_gt_1 = builder.ins().icmp(IntCC::SignedGreaterThan, rc, one);
 
         let skip_br_flags_check =
-            codegen_cfg.cycle_collector == crate::CycleCollectorMode::Sscc || skip_purple_on_br;
+            codegen_cfg.cycle_collector.is_sscc_family() || skip_purple_on_br;
         let can_fast_dec = if skip_br_flags_check {
             // SSCC or Joisha live-root-filtered BR: skip flags check & purple enqueue for rc > 1.
             rc_gt_1

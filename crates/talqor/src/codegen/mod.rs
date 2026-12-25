@@ -128,18 +128,22 @@ impl<M: Module> CraneliftCompiler<M> {
         mir: &MirModule,
         metadata: CodegenModuleMetadata<'_>,
     ) -> Result<(), String> {
-        let mut low_mod = crate::mir::low::prepare_low_module(
+        let mut low_mod = crate::mir::low::prepare_low_module_with_hazards(
             mir,
             metadata.call_abis,
             None,
             crate::mir::low::LowPrepareOptions {
                 sscc_elision_mode: metadata.effective_sscc_elision_mode(),
-                collect_all_witness_sites: self.codegen_cfg.sscc_site_profile,
+                collect_all_witness_sites: self.codegen_cfg.sscc_site_profile
+                    || self.codegen_cfg.sscc_hazard_shadow,
                 attach_bce_proofs: true,
             },
+            crate::mir::low::LowPrepareHazardOptions {
+                sscc_unsafe_hazard: self.codegen_cfg.sscc_unsafe_hazard,
+                sscc_hazard_shadow: self.codegen_cfg.sscc_hazard_shadow,
+            },
         )?;
-        if self.codegen_cfg.br_live_root_filter
-            && !matches!(self.codegen_cfg.cycle_collector, crate::CycleCollectorMode::Sscc)
+        if self.codegen_cfg.br_live_root_filter && !self.codegen_cfg.cycle_collector.is_sscc_family()
         {
             let _ =
                 crate::mir::low::apply_br_live_root_filter(&mut low_mod, metadata.call_abis)?;
@@ -167,6 +171,7 @@ impl<M: Module> CraneliftCompiler<M> {
             compress_scc: self.codegen_cfg.sscc_compress_scc,
             diag_cycles: self.codegen_cfg.sscc_diag_cycles,
             site_profile: self.codegen_cfg.sscc_site_profile,
+            hazard_shadow: self.codegen_cfg.sscc_hazard_shadow,
         };
         let witness_site_table = if sscc_flags.diag_cycles {
             low_clif::declare_witness_site_table(&mut self.module, &low_mod.witness_sites)?
@@ -175,6 +180,11 @@ impl<M: Module> CraneliftCompiler<M> {
         };
         let site_profile_table = if sscc_flags.site_profile {
             low_clif::declare_site_profile_table(&mut self.module, low_mod.witness_sites.len())?
+        } else {
+            None
+        };
+        let hazard_site_table = if sscc_flags.hazard_shadow {
+            low_clif::declare_hazard_site_table(&mut self.module, &low_mod.hazard_site_flags)?
         } else {
             None
         };
@@ -192,6 +202,7 @@ impl<M: Module> CraneliftCompiler<M> {
                 &mut string_pool,
                 witness_site_table,
                 site_profile_table,
+                hazard_site_table,
                 self.is_jit,
                 self.codegen_cfg,
                 sscc_flags,
@@ -592,13 +603,21 @@ impl<M: Module> CraneliftCompiler<M> {
             ("talqor_rt_configure_sscc_ext", &[I64, I64], None),
             ("talqor_rt_configure_sscc_schedule", &[I64, I64, I64], None),
             ("talqor_rt_configure_gc_budget", &[I64, I64, I64], None),
+            ("talqor_rt_configure_sscc_hazard", &[I64], None),
             ("talqor_rt_apply_env_overrides", &[], None),
+            ("talqor_rt_finalize", &[], None),
             ("talqor_runtime_counters_enable", &[I64], None),
             ("talqor_runtime_counters_reset", &[], None),
             ("talqor_runtime_counters_print_json", &[], None),
             ("talqor_sscc_register_witness_sites", &[I64, I64], None),
             ("talqor_sscc_register_site_profile", &[I64, I64], None),
             ("talqor_sscc_site_profile_dump", &[I64, I64], None),
+            ("talqor_sscc_register_hazard_sites", &[I64, I64], None),
+            (
+                "talqor_sscc_hazard_shadow_probe",
+                &[I64, I64, I64, I64, I64, I64],
+                None,
+            ),
             ("talqor_sscc_record_witness", &[I64, I64], None),
             ("talqor_sscc_record_witness_site", &[I64, I64, I64], None),
             ("talqor_sscc_record_witness_deferred", &[I64, I64], None),
@@ -1584,6 +1603,22 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
     jit_builder.symbol(
         "talqor_sscc_site_profile_dump",
         runtime::talqor_sscc_site_profile_dump as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_rt_configure_sscc_hazard",
+        runtime::talqor_rt_configure_sscc_hazard as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_rt_finalize",
+        runtime::talqor_rt_finalize as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_sscc_register_hazard_sites",
+        runtime::talqor_sscc_register_hazard_sites as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_sscc_hazard_shadow_probe",
+        runtime::talqor_sscc_hazard_shadow_probe as *const u8,
     );
     jit_builder.symbol(
         "talqor_sscc_record_witness",

@@ -124,19 +124,22 @@ pub(super) fn lower_module_in_context_with_metadata<'ctx>(
     codegen_cfg: crate::CodegenRuntimeConfig,
     metadata: super::CodegenModuleMetadata<'_>,
 ) -> Result<Module<'ctx>, String> {
-    let mut low_mod = crate::mir::low::prepare_low_module(
+    let mut low_mod = crate::mir::low::prepare_low_module_with_hazards(
         mir,
         metadata.call_abis,
         None,
         crate::mir::low::LowPrepareOptions {
             sscc_elision_mode: metadata.effective_sscc_elision_mode(),
-            collect_all_witness_sites: codegen_cfg.sscc_site_profile,
+            collect_all_witness_sites: codegen_cfg.sscc_site_profile
+                || codegen_cfg.sscc_hazard_shadow,
             attach_bce_proofs: true,
         },
+        crate::mir::low::LowPrepareHazardOptions {
+            sscc_unsafe_hazard: codegen_cfg.sscc_unsafe_hazard,
+            sscc_hazard_shadow: codegen_cfg.sscc_hazard_shadow,
+        },
     )?;
-    if codegen_cfg.br_live_root_filter
-        && !matches!(codegen_cfg.cycle_collector, crate::CycleCollectorMode::Sscc)
-    {
+    if codegen_cfg.br_live_root_filter && !codegen_cfg.cycle_collector.is_sscc_family() {
         let _ = crate::mir::low::apply_br_live_root_filter(&mut low_mod, metadata.call_abis)?;
     }
     if metadata.sscc_compile_stats.total() > 0 {
@@ -148,6 +151,7 @@ pub(super) fn lower_module_in_context_with_metadata<'ctx>(
         compress_scc: codegen_cfg.sscc_compress_scc,
         diag_cycles: codegen_cfg.sscc_diag_cycles,
         site_profile: codegen_cfg.sscc_site_profile,
+        hazard_shadow: codegen_cfg.sscc_hazard_shadow,
     };
     super::low_llvm::lower_low_module_in_context(context, &low_mod, codegen_cfg, sscc_flags)
 }
@@ -809,6 +813,8 @@ pub(super) fn declare_standard_runtime_functions<'ctx>(
         ("talqor_runtime_counters_enable", &[RtTy::I64], None),
         ("talqor_runtime_counters_reset", &[], None),
         ("talqor_runtime_counters_print_json", &[], None),
+        ("talqor_rt_configure_sscc_hazard", &[RtTy::I64], None),
+        ("talqor_rt_finalize", &[], None),
         (
             "talqor_sscc_register_witness_sites",
             &[RtTy::I64, RtTy::I64],
@@ -822,6 +828,23 @@ pub(super) fn declare_standard_runtime_functions<'ctx>(
         (
             "talqor_sscc_site_profile_dump",
             &[RtTy::I64, RtTy::I64],
+            None,
+        ),
+        (
+            "talqor_sscc_register_hazard_sites",
+            &[RtTy::I64, RtTy::I64],
+            None,
+        ),
+        (
+            "talqor_sscc_hazard_shadow_probe",
+            &[
+                RtTy::I64,
+                RtTy::I64,
+                RtTy::I64,
+                RtTy::I64,
+                RtTy::I64,
+                RtTy::I64,
+            ],
             None,
         ),
         ("talqor_sscc_record_witness", &[RtTy::I64, RtTy::I64], None),
@@ -5465,6 +5488,8 @@ class WeakHolder {
                 sscc_diag_cycles: false,
                 sscc_site_profile: false,
                 br_live_root_filter: false,
+                sscc_hazard_shadow: false,
+                sscc_unsafe_hazard: None,
             },
         )
         .expect("lower 3C base SSCC llvm ir")
@@ -5498,6 +5523,8 @@ class WeakHolder {
                 sscc_diag_cycles: true,
                 sscc_site_profile: false,
                 br_live_root_filter: false,
+                sscc_hazard_shadow: false,
+                sscc_unsafe_hazard: None,
             },
         )
         .expect("lower 3C opt-in SSCC llvm ir")
@@ -5554,6 +5581,8 @@ class WeakHolder {
                 sscc_diag_cycles: false,
                 sscc_site_profile: true,
                 br_live_root_filter: false,
+                sscc_hazard_shadow: false,
+                sscc_unsafe_hazard: None,
             },
         )
         .expect("lower 7B site-profile llvm ir")

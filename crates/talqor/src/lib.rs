@@ -123,6 +123,7 @@ pub enum CycleCollectorMode {
     BrFixed,
     BrAdaptive,
     Sscc,
+    SsccAllocReg,
 }
 
 impl CycleCollectorMode {
@@ -131,6 +132,7 @@ impl CycleCollectorMode {
             Self::BrFixed => "br-fixed",
             Self::BrAdaptive => "br-adaptive",
             Self::Sscc => "sscc",
+            Self::SsccAllocReg => "sscc-alloc-reg",
         }
     }
 
@@ -139,6 +141,7 @@ impl CycleCollectorMode {
             "br-fixed" => Some(Self::BrFixed),
             "br-adaptive" => Some(Self::BrAdaptive),
             "sscc" => Some(Self::Sscc),
+            "sscc-alloc-reg" | "sscc_alloc_reg" => Some(Self::SsccAllocReg),
             _ => None,
         }
     }
@@ -148,6 +151,57 @@ impl CycleCollectorMode {
             Self::BrFixed => runtime::CYCLE_COLLECTOR_BR_FIXED as i64,
             Self::BrAdaptive => runtime::CYCLE_COLLECTOR_BR_ADAPTIVE as i64,
             Self::Sscc => runtime::CYCLE_COLLECTOR_SSCC as i64,
+            Self::SsccAllocReg => runtime::CYCLE_COLLECTOR_SSCC_ALLOC_REG as i64,
+        }
+    }
+
+    /// True for both store-side `Sscc` and allocation-registered `SsccAllocReg`
+    /// (shared pure-acyclic non-zero decref, zero purple buffering, and SSCC collector backend).
+    pub const fn is_sscc_family(self) -> bool {
+        matches!(self, Self::Sscc | Self::SsccAllocReg)
+    }
+
+    /// True ONLY for store-side `Sscc` (emits SSCC store-site witness barriers).
+    /// Strictly `false` for `SsccAllocReg` (`W = C` has zero store barriers).
+    pub const fn emits_sscc_store_barriers(self) -> bool {
+        matches!(self, Self::Sscc)
+    }
+
+    pub const fn is_alloc_reg(self) -> bool {
+        matches!(self, Self::SsccAllocReg)
+    }
+}
+
+/// Deliberately unsafe hazard ablation modes for Phase Fix-5A Experiment 4
+/// (`--sscc-unsafe-hazard=<rc1|no-self-check>`). Always `None` in sound builds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SsccUnsafeHazard {
+    /// Hazard A: skip SSCC store-barrier witness registration when runtime `rc(u) == 1`.
+    Rc1,
+    /// Hazard B: omit Guardrail B (`MayNotAlias(u, v)` / `u != v`) in `FreshDisjoint`/`UniqueOwnedDisjoint`.
+    NoSelfCheck,
+}
+
+impl SsccUnsafeHazard {
+    pub const fn as_cli_value(self) -> &'static str {
+        match self {
+            Self::Rc1 => "rc1",
+            Self::NoSelfCheck => "no-self-check",
+        }
+    }
+
+    pub fn from_cli_value(value: &str) -> Option<Self> {
+        match value {
+            "rc1" => Some(Self::Rc1),
+            "no-self-check" | "no_self_check" => Some(Self::NoSelfCheck),
+            _ => None,
+        }
+    }
+
+    pub const fn as_abi_i64(self) -> i64 {
+        match self {
+            Self::Rc1 => runtime::SSCC_UNSAFE_HAZARD_RC1,
+            Self::NoSelfCheck => runtime::SSCC_UNSAFE_HAZARD_NO_SELF_CHECK,
         }
     }
 }
@@ -310,6 +364,8 @@ pub struct RuntimeConfigOptions {
     pub sscc_cascade: SsccCascadeMode,
     /// Opt-in Joisha ISMM 2007 §3.4 conservative live-root filter (`--br-live-root-filter`).
     pub br_live_root_filter: bool,
+    /// Phase Fix-5A Experiment 4 deliberately unsafe hazard test mode (`--sscc-unsafe-hazard`).
+    pub sscc_unsafe_hazard: Option<SsccUnsafeHazard>,
 }
 
 impl Default for RuntimeConfigOptions {
@@ -330,6 +386,7 @@ impl Default for RuntimeConfigOptions {
             gc_budget_bytes: 0,
             sscc_cascade: SsccCascadeMode::DirtySeed,
             br_live_root_filter: false,
+            sscc_unsafe_hazard: None,
         }
     }
 }
@@ -410,6 +467,13 @@ impl RuntimeConfigOptions {
     pub const fn sscc_cascade_abi_i64(self) -> i64 {
         self.sscc_cascade.as_abi_i64()
     }
+
+    pub const fn sscc_unsafe_hazard_abi_i64(self) -> i64 {
+        match self.sscc_unsafe_hazard {
+            Some(h) => h.as_abi_i64(),
+            None => runtime::SSCC_UNSAFE_HAZARD_NONE,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -434,6 +498,10 @@ pub struct CodegenRuntimeConfig {
     /// Opt-in Joisha ISMM 2007 §3.4 conservative live-root filter (`--br-live-root-filter`)
     /// for `BrFixed`/`BrAdaptive` baselines.
     pub br_live_root_filter: bool,
+    /// Opt-in Phase Fix-5A Experiment 4 hazard shadow probe instrumentation (`--sscc-hazard-shadow`).
+    pub sscc_hazard_shadow: bool,
+    /// Opt-in Phase Fix-5A Experiment 4 deliberately unsafe hazard mode (`--sscc-unsafe-hazard`).
+    pub sscc_unsafe_hazard: Option<SsccUnsafeHazard>,
 }
 
 impl Default for CodegenRuntimeConfig {
@@ -447,6 +515,8 @@ impl Default for CodegenRuntimeConfig {
             sscc_diag_cycles: false,
             sscc_site_profile: false,
             br_live_root_filter: false,
+            sscc_hazard_shadow: false,
+            sscc_unsafe_hazard: None,
         }
     }
 }
@@ -471,6 +541,8 @@ pub struct CompilationOptions {
     pub sscc_tcb_audit_json: Option<String>,
     /// Opt-in Phase 7B instrumentation-only per-site dynamic profiler output path (`--sscc-site-profile=<path>`).
     pub sscc_site_profile: Option<String>,
+    /// Opt-in Phase Fix-5A Experiment 4 hazard shadow probe instrumentation (`--sscc-hazard-shadow`).
+    pub sscc_hazard_shadow: bool,
 }
 
 impl CompilationOptions {
@@ -486,6 +558,7 @@ impl CompilationOptions {
             talqor_profile_use: None,
             sscc_tcb_audit_json: None,
             sscc_site_profile: None,
+            sscc_hazard_shadow: false,
         }
     }
 
@@ -501,6 +574,7 @@ impl CompilationOptions {
             talqor_profile_use: None,
             sscc_tcb_audit_json: None,
             sscc_site_profile: None,
+            sscc_hazard_shadow: false,
         }
     }
 
@@ -518,6 +592,8 @@ impl CompilationOptions {
             sscc_diag_cycles: self.runtime.sscc_diag_cycles,
             sscc_site_profile: self.sscc_site_profile.is_some(),
             br_live_root_filter: self.runtime.br_live_root_filter,
+            sscc_hazard_shadow: self.sscc_hazard_shadow,
+            sscc_unsafe_hazard: self.runtime.sscc_unsafe_hazard,
         }
     }
 }
@@ -859,8 +935,11 @@ impl Drop for RuntimeConfigResetGuard {
             defaults.gc_budget_bytes_abi_i64(),
             defaults.sscc_cascade_abi_i64(),
         );
+        runtime::talqor_rt_configure_sscc_hazard(defaults.sscc_unsafe_hazard_abi_i64());
         runtime::talqor_sscc_register_witness_sites(0, 0);
         runtime::talqor_sscc_register_site_profile(0, 0);
+        runtime::talqor_sscc_register_hazard_sites(0, 0);
+        runtime::rt_reset_fix5a_diagnostics();
     }
 }
 
@@ -915,6 +994,7 @@ fn run_source_with_path_and_context(
         runtime_cfg.gc_budget_bytes_abi_i64(),
         runtime_cfg.sscc_cascade_abi_i64(),
     );
+    runtime::talqor_rt_configure_sscc_hazard(runtime_cfg.sscc_unsafe_hazard_abi_i64());
     runtime::sscc_ext_apply_env_overrides();
     runtime::oracle_configure_log_from_env();
     let collect_runtime_counters = matches!(runtime_counters, RuntimeCountersOutput::Json);
@@ -935,6 +1015,9 @@ fn run_source_with_path_and_context(
             prof_path.as_ptr() as i64,
             prof_path.len() as i64,
         );
+    }
+    if run_result.is_ok() {
+        runtime::talqor_rt_finalize();
     }
     if collect_runtime_counters {
         runtime::runtime_counters_set_enabled(false);

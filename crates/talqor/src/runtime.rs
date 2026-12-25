@@ -78,6 +78,17 @@ type FastKeyMap<V> = HashMap<(i64, usize), V, BuildHasherDefault<PtrHasher>>;
 pub const CYCLE_COLLECTOR_BR_FIXED: i64 = 0;
 pub const CYCLE_COLLECTOR_BR_ADAPTIVE: i64 = 1;
 pub const CYCLE_COLLECTOR_SSCC: i64 = 2;
+pub const CYCLE_COLLECTOR_SSCC_ALLOC_REG: i64 = 3;
+
+#[inline(always)]
+pub const fn is_sscc_family_mode(mode: i64) -> bool {
+    mode == CYCLE_COLLECTOR_SSCC || mode == CYCLE_COLLECTOR_SSCC_ALLOC_REG
+}
+
+#[inline(always)]
+pub const fn is_sscc_alloc_reg_mode(mode: i64) -> bool {
+    mode == CYCLE_COLLECTOR_SSCC_ALLOC_REG
+}
 
 pub const ALLOCATOR_SYSTEM: i64 = 0;
 pub const ALLOCATOR_SLAB: i64 = 1;
@@ -131,6 +142,20 @@ static RT_GC_BUDGET_OBJECTS: AtomicU64 = AtomicU64::new(0);
 static RT_GC_BUDGET_BYTES: AtomicU64 = AtomicU64::new(0);
 #[cfg(not(test))]
 static RT_SSCC_CASCADE_MODE: AtomicI64 = AtomicI64::new(SSCC_CASCADE_DIRTY_SEED);
+#[cfg(not(test))]
+static RT_SSCC_UNSAFE_HAZARD: AtomicI64 = AtomicI64::new(SSCC_UNSAFE_HAZARD_NONE);
+#[cfg(not(test))]
+static RT_PAUSE_LOG_ENABLED: AtomicBool = AtomicBool::new(false);
+#[cfg(not(test))]
+static RT_SNAPSHOT_DECOMP_ENABLED: AtomicBool = AtomicBool::new(false);
+#[cfg(not(test))]
+static RT_HAZARD_SHADOW_ENABLED: AtomicBool = AtomicBool::new(false);
+#[cfg(not(test))]
+static RT_VERIFY_RESCAN_REPORT_ENABLED: AtomicBool = AtomicBool::new(false);
+#[cfg(not(test))]
+static RT_LIVE_CYC_TRACKING_ENABLED: AtomicBool = AtomicBool::new(false);
+#[cfg(not(test))]
+static RT_FINALIZE_NEEDED: AtomicBool = AtomicBool::new(false);
 #[cfg(all(feature = "runtime-counters", not(test)))]
 static RT_GC_ROUND_LOG_ENABLED: AtomicBool = AtomicBool::new(false);
 
@@ -155,6 +180,13 @@ std::thread_local! {
     static TEST_RT_GC_BUDGET_OBJECTS: Cell<u64> = const { Cell::new(0) };
     static TEST_RT_GC_BUDGET_BYTES: Cell<u64> = const { Cell::new(0) };
     static TEST_RT_SSCC_CASCADE_MODE: Cell<i64> = const { Cell::new(SSCC_CASCADE_DIRTY_SEED) };
+    static TEST_RT_SSCC_UNSAFE_HAZARD: Cell<i64> = const { Cell::new(SSCC_UNSAFE_HAZARD_NONE) };
+    static TEST_RT_PAUSE_LOG_ENABLED: Cell<bool> = const { Cell::new(false) };
+    static TEST_RT_SNAPSHOT_DECOMP_ENABLED: Cell<bool> = const { Cell::new(false) };
+    static TEST_RT_HAZARD_SHADOW_ENABLED: Cell<bool> = const { Cell::new(false) };
+    static TEST_RT_VERIFY_RESCAN_REPORT_ENABLED: Cell<bool> = const { Cell::new(false) };
+    static TEST_RT_LIVE_CYC_TRACKING_ENABLED: Cell<bool> = const { Cell::new(false) };
+    static TEST_RT_FINALIZE_NEEDED: Cell<bool> = const { Cell::new(false) };
     static TEST_RT_GC_ROUND_LOG_ENABLED: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -336,6 +368,126 @@ pub fn runtime_set_sscc_verify_full_rescan(enabled: bool) {
     RT_SSCC_VERIFY_FULL_RESCAN.store(enabled, Ordering::Relaxed);
     #[cfg(test)]
     TEST_RT_SSCC_VERIFY_FULL_RESCAN.with(|c| c.set(enabled));
+    sync_live_cyc_and_finalize_flags();
+}
+
+#[inline(always)]
+pub fn runtime_sscc_unsafe_hazard() -> i64 {
+    #[cfg(test)]
+    {
+        TEST_RT_SSCC_UNSAFE_HAZARD.with(Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        RT_SSCC_UNSAFE_HAZARD.load(Ordering::Relaxed)
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn talqor_rt_configure_sscc_hazard(unsafe_hazard: i64) {
+    let val = match unsafe_hazard {
+        SSCC_UNSAFE_HAZARD_RC1 | SSCC_UNSAFE_HAZARD_NO_SELF_CHECK => unsafe_hazard,
+        _ => SSCC_UNSAFE_HAZARD_NONE,
+    };
+    #[cfg(not(test))]
+    RT_SSCC_UNSAFE_HAZARD.store(val, Ordering::Relaxed);
+    #[cfg(test)]
+    TEST_RT_SSCC_UNSAFE_HAZARD.with(|c| c.set(val));
+}
+
+#[inline(always)]
+pub fn pause_log_enabled() -> bool {
+    #[cfg(test)]
+    {
+        TEST_RT_PAUSE_LOG_ENABLED.with(Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        RT_PAUSE_LOG_ENABLED.load(Ordering::Relaxed)
+    }
+}
+
+#[inline(always)]
+pub fn snapshot_decomp_enabled() -> bool {
+    #[cfg(test)]
+    {
+        TEST_RT_SNAPSHOT_DECOMP_ENABLED.with(Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        RT_SNAPSHOT_DECOMP_ENABLED.load(Ordering::Relaxed)
+    }
+}
+
+#[inline(always)]
+pub fn hazard_shadow_enabled() -> bool {
+    #[cfg(test)]
+    {
+        TEST_RT_HAZARD_SHADOW_ENABLED.with(Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        RT_HAZARD_SHADOW_ENABLED.load(Ordering::Relaxed)
+    }
+}
+
+#[inline(always)]
+pub fn verify_rescan_report_enabled() -> bool {
+    #[cfg(test)]
+    {
+        TEST_RT_VERIFY_RESCAN_REPORT_ENABLED.with(Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        RT_VERIFY_RESCAN_REPORT_ENABLED.load(Ordering::Relaxed)
+    }
+}
+
+#[inline(always)]
+pub fn live_cyc_tracking_enabled() -> bool {
+    #[cfg(test)]
+    {
+        TEST_RT_LIVE_CYC_TRACKING_ENABLED.with(Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        RT_LIVE_CYC_TRACKING_ENABLED.load(Ordering::Relaxed)
+    }
+}
+
+#[inline(always)]
+fn finalize_needed() -> bool {
+    #[cfg(test)]
+    {
+        TEST_RT_FINALIZE_NEEDED.with(Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        RT_FINALIZE_NEEDED.load(Ordering::Relaxed)
+    }
+}
+
+fn sync_live_cyc_and_finalize_flags() {
+    let live_track = oracle_enabled()
+        || runtime_sscc_verify_full_rescan()
+        || verify_rescan_report_enabled()
+        || snapshot_decomp_enabled()
+        || hazard_shadow_enabled();
+    let fin = pause_log_enabled()
+        || snapshot_decomp_enabled()
+        || hazard_shadow_enabled()
+        || verify_rescan_report_enabled()
+        || runtime_sscc_verify_full_rescan();
+    #[cfg(not(test))]
+    {
+        RT_LIVE_CYC_TRACKING_ENABLED.store(live_track, Ordering::Relaxed);
+        RT_FINALIZE_NEEDED.store(fin, Ordering::Relaxed);
+    }
+    #[cfg(test)]
+    {
+        TEST_RT_LIVE_CYC_TRACKING_ENABLED.with(|c| c.set(live_track));
+        TEST_RT_FINALIZE_NEEDED.with(|c| c.set(fin));
+    }
 }
 
 #[no_mangle]
@@ -723,6 +875,7 @@ pub fn sscc_ext_apply_env_overrides() {
         cascade_mode,
     );
     gc_round_log_configure_from_env();
+    fix5a_configure_diagnostics_from_env();
 }
 
 /// Pure SSCC sub-mode configuration setter (NO environment variable reads).
@@ -762,7 +915,10 @@ pub fn runtime_get_config() -> (i64, i64, i64) {
 #[inline]
 fn sanitize_cycle_collector(mode: i64) -> i64 {
     match mode {
-        CYCLE_COLLECTOR_BR_FIXED | CYCLE_COLLECTOR_BR_ADAPTIVE | CYCLE_COLLECTOR_SSCC => mode,
+        CYCLE_COLLECTOR_BR_FIXED
+        | CYCLE_COLLECTOR_BR_ADAPTIVE
+        | CYCLE_COLLECTOR_SSCC
+        | CYCLE_COLLECTOR_SSCC_ALLOC_REG => mode,
         _ => CYCLE_COLLECTOR_BR_FIXED,
     }
 }
@@ -836,20 +992,21 @@ fn resolve_env_overrides(
             "br-fixed" | "br_fixed" | "0" => Some(CYCLE_COLLECTOR_BR_FIXED),
             "br-adaptive" | "br_adaptive" | "1" => Some(CYCLE_COLLECTOR_BR_ADAPTIVE),
             "sscc" | "2" => Some(CYCLE_COLLECTOR_SSCC),
+            "sscc-alloc-reg" | "sscc_alloc_reg" | "3" => Some(CYCLE_COLLECTOR_SSCC_ALLOC_REG),
             other => {
                 eprintln!(
-                    "warning: ignoring unknown TALQOR_CYCLE_COLLECTOR='{}' (expected br-fixed|br-adaptive|sscc)",
+                    "warning: ignoring unknown TALQOR_CYCLE_COLLECTOR='{}' (expected br-fixed|br-adaptive|sscc|sscc-alloc-reg)",
                     other
                 );
                 None
             }
         };
         if let Some(req) = requested {
-            let cur_is_sscc = cc == CYCLE_COLLECTOR_SSCC;
-            let req_is_sscc = req == CYCLE_COLLECTOR_SSCC;
-            if cur_is_sscc != req_is_sscc {
+            let cur_is_br = !is_sscc_family_mode(cc);
+            let req_is_br = !is_sscc_family_mode(req);
+            if !(cur_is_br && req_is_br) && cc != req {
                 eprintln!(
-                    "warning: ignoring TALQOR_CYCLE_COLLECTOR='{}' (switching between br-* and sscc requires recompilation)",
+                    "warning: ignoring TALQOR_CYCLE_COLLECTOR='{}' (switching across br-*/sscc/sscc-alloc-reg requires recompilation)",
                     val.trim()
                 );
             } else {
@@ -1400,7 +1557,7 @@ pub struct RuntimeCounters {
     pub arc_decref_nonzero: u64,
     pub decref_nonzero_cycle_capable: u64,
     pub decref_nonzero_acyclic: u64,
-    // 1b. Joisha ISMM 2007 §3.4 BR live-root filtered non-zero decrements
+    // 1b. P1.07 Joisha ISMM 2007 §3.4 BR live-root filtered non-zero decrements
     pub br_live_root_filtered_decrefs: u64,
     pub br_live_root_filtered_cycle_capable: u64,
     // 2. P_enq: purple buffer deduplicated skips & unbufferings on ARC free
@@ -1460,6 +1617,11 @@ pub struct RuntimeCounters {
     pub gc_exit_cleanup_edges_visited: u64,
     pub gc_exit_cleanup_cycles_reclaimed: u64,
     pub gc_exit_cleanup_reclaimed_bytes: u64,
+    // 8. Phase Fix-5A narrow-seed out-degree filter accounting (`P_r^{casc+}` vs `P_r^{casc}`)
+    pub narrow_outdeg_candidates_checked: u64,
+    pub narrow_outdeg_edges_inspected: u64,
+    pub narrow_outdeg_kept: u64,
+    pub narrow_outdeg_filter_ns: u64,
 }
 
 #[cfg(any(feature = "runtime-counters", test))]
@@ -1629,6 +1791,10 @@ static GC_EXIT_CLEANUP_NODES_VISITED: CounterAtomicU64 = CounterAtomicU64::new(0
 static GC_EXIT_CLEANUP_EDGES_VISITED: CounterAtomicU64 = CounterAtomicU64::new(0);
 static GC_EXIT_CLEANUP_CYCLES_RECLAIMED: CounterAtomicU64 = CounterAtomicU64::new(0);
 static GC_EXIT_CLEANUP_RECLAIMED_BYTES: CounterAtomicU64 = CounterAtomicU64::new(0);
+static NARROW_OUTDEG_CANDIDATES_CHECKED: CounterAtomicU64 = CounterAtomicU64::new(0);
+static NARROW_OUTDEG_EDGES_INSPECTED: CounterAtomicU64 = CounterAtomicU64::new(0);
+static NARROW_OUTDEG_KEPT: CounterAtomicU64 = CounterAtomicU64::new(0);
+static NARROW_OUTDEG_FILTER_NS: CounterAtomicU64 = CounterAtomicU64::new(0);
 
 #[inline(always)]
 pub fn runtime_counters_set_enabled(enabled: bool) {
@@ -1803,6 +1969,10 @@ pub fn runtime_counters_reset() {
     GC_EXIT_CLEANUP_EDGES_VISITED.store(0, Ordering::Relaxed);
     GC_EXIT_CLEANUP_CYCLES_RECLAIMED.store(0, Ordering::Relaxed);
     GC_EXIT_CLEANUP_RECLAIMED_BYTES.store(0, Ordering::Relaxed);
+    NARROW_OUTDEG_CANDIDATES_CHECKED.store(0, Ordering::Relaxed);
+    NARROW_OUTDEG_EDGES_INSPECTED.store(0, Ordering::Relaxed);
+    NARROW_OUTDEG_KEPT.store(0, Ordering::Relaxed);
+    NARROW_OUTDEG_FILTER_NS.store(0, Ordering::Relaxed);
     #[cfg(any(feature = "runtime-counters", test))]
     {
         let _ = GC_PAUSE_SAMPLES_NS.try_with(|v| v.borrow_mut().clear());
@@ -2008,6 +2178,10 @@ pub fn runtime_counters_snapshot() -> RuntimeCounters {
         gc_exit_cleanup_edges_visited: GC_EXIT_CLEANUP_EDGES_VISITED.load(Ordering::Relaxed),
         gc_exit_cleanup_cycles_reclaimed: GC_EXIT_CLEANUP_CYCLES_RECLAIMED.load(Ordering::Relaxed),
         gc_exit_cleanup_reclaimed_bytes: GC_EXIT_CLEANUP_RECLAIMED_BYTES.load(Ordering::Relaxed),
+        narrow_outdeg_candidates_checked: NARROW_OUTDEG_CANDIDATES_CHECKED.load(Ordering::Relaxed),
+        narrow_outdeg_edges_inspected: NARROW_OUTDEG_EDGES_INSPECTED.load(Ordering::Relaxed),
+        narrow_outdeg_kept: NARROW_OUTDEG_KEPT.load(Ordering::Relaxed),
+        narrow_outdeg_filter_ns: NARROW_OUTDEG_FILTER_NS.load(Ordering::Relaxed),
     }
 }
 
@@ -2196,7 +2370,11 @@ fn format_runtime_counters_json(
         \"gc_exit_cleanup_nodes_visited\":{},\
         \"gc_exit_cleanup_edges_visited\":{},\
         \"gc_exit_cleanup_cycles_reclaimed\":{},\
-        \"gc_exit_cleanup_reclaimed_bytes\":{}",
+        \"gc_exit_cleanup_reclaimed_bytes\":{},\
+        \"narrow_outdeg_candidates_checked\":{},\
+        \"narrow_outdeg_edges_inspected\":{},\
+        \"narrow_outdeg_kept\":{},\
+        \"narrow_outdeg_filter_ns\":{}",
         c.allocation_count,
         c.allocation_bytes,
         c.list_capacity_grows,
@@ -2342,6 +2520,10 @@ fn format_runtime_counters_json(
         c.gc_exit_cleanup_edges_visited,
         c.gc_exit_cleanup_cycles_reclaimed,
         c.gc_exit_cleanup_reclaimed_bytes,
+        c.narrow_outdeg_candidates_checked,
+        c.narrow_outdeg_edges_inspected,
+        c.narrow_outdeg_kept,
+        c.narrow_outdeg_filter_ns,
     );
     out.push_str(",\"gc_pause_ns_samples\":");
     push_u64_json_array(&mut out, all_pauses);
@@ -2801,8 +2983,8 @@ pub const fn header_meta_ptr(vtable_ptr: i64) -> *const TalqorTypeMeta {
 #[inline(always)]
 unsafe fn initial_header_vtable_ptr(meta_ptr: *const TalqorTypeMeta) -> i64 {
     let clean = (meta_ptr as i64) & HDR_VTABLE_PTR_MASK;
-    // Under SSCC, bit 2 (4) aliases `HDR_VTABLE_FLAG_IN_COMPRESSED_SCC` and must start 0.
-    if runtime_cycle_collector_mode() == CYCLE_COLLECTOR_SSCC {
+    // Under SSCC / SSCC-AllocReg, bit 2 (4) aliases `HDR_VTABLE_FLAG_IN_COMPRESSED_SCC` and must start 0.
+    if is_sscc_family_mode(runtime_cycle_collector_mode()) {
         return clean;
     }
     if !meta_ptr.is_null()
@@ -2993,8 +3175,7 @@ pub extern "C" fn talqor_obj_alloc_meta(meta_ptr: i64) -> i64 {
         (*header).vtable_ptr = initial_header_vtable_ptr(meta as *const TalqorTypeMeta);
     }
     if (meta.flags & (META_MAY_CYCLE | META_HAS_DYNAMIC_TAGS)) != 0 {
-        oracle_note_node_alloc(TAG_OBJECT, raw as usize);
-        inc_live_cycle_capable_bytes(layout.size());
+        note_cycle_capable_alloc(TAG_OBJECT, raw as usize, layout.size());
     }
     raw as i64
 }
@@ -3023,8 +3204,7 @@ fn alloc_dynamic_tagged_object(class_id: i64, num_fields: i64, is_structure: boo
             std::slice::from_raw_parts_mut(tags_ptr, num_slots).fill(TAG_NONE);
         }
     }
-    oracle_note_node_alloc(TAG_OBJECT, raw as usize);
-    inc_live_cycle_capable_bytes(layout.size());
+    note_cycle_capable_alloc(TAG_OBJECT, raw as usize, layout.size());
     raw as i64
 }
 
@@ -3901,8 +4081,7 @@ fn alloc_talqor_list(
     }
     register_live_list(ptr as i64);
     if !is_acyclic {
-        oracle_note_node_alloc(TAG_LIST, ptr as usize);
-        inc_live_cycle_capable_bytes(alloc_bytes);
+        note_cycle_capable_alloc(TAG_LIST, ptr as usize, alloc_bytes);
     }
     ptr
 }
@@ -4068,15 +4247,24 @@ fn talqor_list_ensure_capacity(list: &mut TalqorList, min_cap: usize) {
 
 #[inline]
 fn talqor_list_sync_cycle_tracking_after_widen(list: &mut TalqorList) {
-    if (list.flags & LIST_FLAG_ACYCLIC) != 0
-        && (list.has_tags() || is_cycle_capable_elem_tag(list.elem_tag))
-    {
+    let now_cyc = list.has_tags() || is_cycle_capable_elem_tag(list.elem_tag);
+    if (list.flags & LIST_FLAG_ACYCLIC) != 0 && now_cyc {
         list.flags &= !LIST_FLAG_ACYCLIC;
         if (list.flags & LIST_FLAG_CYCLE_TRACKED) == 0 {
             list.flags |= LIST_FLAG_CYCLE_TRACKED;
             // R3: Never trigger GC while holding `&mut TalqorList`.
             inc_live_cycle_capable_no_gc();
             oracle_note_node_alloc(TAG_LIST, list as *mut TalqorList as usize);
+        }
+    }
+    if now_cyc {
+        let lp = list as *mut TalqorList as usize;
+        live_cyc_note_node_alloc(TAG_LIST, lp);
+        if is_sscc_alloc_reg_mode(runtime_cycle_collector_mode()) {
+            let live = LIVE_CYCLE_CAPABLE_OBJECTS.try_with(Cell::get).unwrap_or(0);
+            unsafe {
+                alloc_reg_register_node_no_gc(TAG_LIST, lp, live);
+            }
         }
     }
 }
@@ -5030,8 +5218,7 @@ pub extern "C" fn talqor_tuple_new(size: i64) -> i64 {
         gc_buf_slot: 0,
     });
     let raw = Box::into_raw(tup) as usize;
-    oracle_note_node_alloc(TAG_TUPLE, raw);
-    inc_live_cycle_capable_bytes(alloc_bytes);
+    note_cycle_capable_alloc(TAG_TUPLE, raw, alloc_bytes);
     raw as i64
 }
 
@@ -5184,8 +5371,7 @@ pub extern "C" fn talqor_dict_new() -> i64 {
         gc_buf_slot: 0,
     });
     let raw = Box::into_raw(dict) as usize;
-    oracle_note_node_alloc(TAG_DICT, raw);
-    inc_live_cycle_capable_bytes(size_of::<TalqorDict>());
+    note_cycle_capable_alloc(TAG_DICT, raw, size_of::<TalqorDict>());
     raw as i64
 }
 
@@ -5433,8 +5619,7 @@ pub extern "C" fn talqor_closure_new(func_ptr: i64, num_captures: i64) -> i64 {
         gc_buf_slot: 0,
     });
     let raw = Box::into_raw(c) as usize;
-    oracle_note_node_alloc(TAG_CLOSURE, raw);
-    inc_live_cycle_capable_bytes(alloc_bytes);
+    note_cycle_capable_alloc(TAG_CLOSURE, raw, alloc_bytes);
     raw as i64
 }
 
@@ -5585,8 +5770,7 @@ pub extern "C" fn talqor_iter_end() -> i64 {
             gc_buf_slot: 0,
         });
         let raw = Box::into_raw(iter) as usize;
-        oracle_note_node_alloc(TAG_ITERATOR, raw);
-        inc_live_cycle_capable_bytes(size_of::<TalqorIterator>());
+        note_cycle_capable_alloc(TAG_ITERATOR, raw, size_of::<TalqorIterator>());
         raw as i64
     } else {
         0
@@ -5604,8 +5788,7 @@ pub extern "C" fn talqor_iter_from_list(list_ptr: i64) -> i64 {
         gc_buf_slot: 0,
     });
     let raw = Box::into_raw(iter) as usize;
-    oracle_note_node_alloc(TAG_ITERATOR, raw);
-    inc_live_cycle_capable_bytes(size_of::<TalqorIterator>());
+    note_cycle_capable_alloc(TAG_ITERATOR, raw, size_of::<TalqorIterator>());
     raw as i64
 }
 
@@ -5641,8 +5824,7 @@ pub extern "C" fn talqor_iter_from_range(start: i64, stop: i64, step: i64) -> i6
         gc_buf_slot: 0,
     });
     let raw = Box::into_raw(iter) as usize;
-    oracle_note_node_alloc(TAG_ITERATOR, raw);
-    inc_live_cycle_capable_bytes(size_of::<TalqorIterator>());
+    note_cycle_capable_alloc(TAG_ITERATOR, raw, size_of::<TalqorIterator>());
     raw as i64
 }
 
@@ -7146,7 +7328,7 @@ fn flush_pending_gc_slow() -> i64 {
     if pending == PendingGcKind::None {
         return 0;
     }
-    if runtime_cycle_collector_mode() == CYCLE_COLLECTOR_SSCC {
+    if is_sscc_family_mode(runtime_cycle_collector_mode()) {
         run_sscc_collect_with_trigger(pending == PendingGcKind::Major, GcTriggerKind::AutoMidRun)
     } else {
         run_br_collect_with_trigger(GcTriggerKind::AutoMidRun)
@@ -7265,6 +7447,7 @@ fn oracle_set_enabled(enabled: bool) {
     RT_ORACLE_ENABLED.store(enabled, Ordering::Relaxed);
     #[cfg(test)]
     TEST_RT_ORACLE_ENABLED.with(|c| c.set(enabled));
+    sync_live_cyc_and_finalize_flags();
 }
 
 pub fn oracle_configure_log(target: &str) {
@@ -7306,6 +7489,7 @@ pub fn oracle_reset_and_disable() {
     let _ = ORACLE_NEXT_EPOCH.try_with(|c| c.set(0));
     let _ = ORACLE_SEQ.try_with(|c| c.set(0));
     let _ = ORACLE_LAST_STEP_ID.try_with(|c| c.set(0));
+    sync_live_cyc_and_finalize_flags();
 }
 
 pub fn gc_round_log_configure(target: &str) {
@@ -7674,6 +7858,1376 @@ pub extern "C" fn talqor_sscc_oracle_snapshot(step_id: i64) {
     oracle_emit_snapshot("step", step_id);
 }
 
+// ---------------------------------------------------------------------------
+// Phase Fix-5A: Live Cycle-Capable Registry, Pause Logs (Exp 3),
+// Same-Snapshot Decomposition (Exp 1), Two-Hazard Shadow Accounting (Exp 4),
+// and Non-Aborting Full-Rescan Report JSON.
+// ---------------------------------------------------------------------------
+
+struct PauseLogState {
+    output_path: Option<String>,
+    proc_start: Option<Instant>,
+    collection_pauses_ns: Vec<u64>,
+    minor_pauses_ns: Vec<u64>,
+    major_pauses_ns: Vec<u64>,
+    exit_cleanup_pauses_ns: Vec<u64>,
+    mutator_cascade_pauses_ns: Vec<u64>,
+    gc_internal_cascade_ns: Vec<u64>,
+    narrow_outdeg_candidates_checked: u64,
+    narrow_outdeg_edges_inspected: u64,
+    narrow_outdeg_kept: u64,
+    narrow_outdeg_filter_ns: u64,
+}
+
+impl Default for PauseLogState {
+    fn default() -> Self {
+        Self {
+            output_path: None,
+            proc_start: None,
+            collection_pauses_ns: Vec::new(),
+            minor_pauses_ns: Vec::new(),
+            major_pauses_ns: Vec::new(),
+            exit_cleanup_pauses_ns: Vec::new(),
+            mutator_cascade_pauses_ns: Vec::new(),
+            gc_internal_cascade_ns: Vec::new(),
+            narrow_outdeg_candidates_checked: 0,
+            narrow_outdeg_edges_inspected: 0,
+            narrow_outdeg_kept: 0,
+            narrow_outdeg_filter_ns: 0,
+        }
+    }
+}
+
+struct SnapshotDecompRecord {
+    snapshot_idx: u64,
+    c_count: usize,
+    z_count: usize,
+    q_count: usize,
+    u_unreach_count: usize,
+    m_min_count: usize,
+    reclaimed_sets_identical: bool,
+    base: OfflinePolicySimResult,
+    dfs_fvs: OfflinePolicySimResult,
+    dfs_fvs_offline: OfflinePolicySimResult,
+    alloc_reg_wc: OfflinePolicySimResult,
+}
+
+#[derive(Default)]
+struct SnapshotDecompState {
+    output_path: Option<String>,
+    fvs_s_new: SsccKeySet,
+    fvs_s_old: SsccKeySet,
+    snapshots: Vec<SnapshotDecompRecord>,
+}
+
+#[derive(Default)]
+struct HazardShadowState {
+    output_path: Option<String>,
+    site_flags: Vec<u64>,
+    w_shadow_rc1: SsccKeySet,
+    w_shadow_noself: SsccKeySet,
+    rc1_newly_hit_sites: HashSet<u32>,
+    rc1_newly_hit_dyn: u64,
+    rc1_closes_cycle_sites: HashSet<u32>,
+    rc1_closes_cycle_dyn: u64,
+    rc1_site_closed_nodes: FastKeyMap<Vec<u32>>,
+    rc1_seen_missed_cycles: HashSet<Vec<(i64, usize, u64)>>,
+    rc1_missed_witness_cycles: u64,
+    rc1_missed_witness_sites: HashSet<u32>,
+    noself_newly_hit_sites: HashSet<u32>,
+    noself_newly_hit_dyn: u64,
+    noself_closes_cycle_sites: HashSet<u32>,
+    noself_closes_cycle_dyn: u64,
+    noself_site_closed_nodes: FastKeyMap<Vec<u32>>,
+    noself_seen_missed_cycles: HashSet<Vec<(i64, usize, u64)>>,
+    noself_missed_witness_cycles: u64,
+    noself_missed_witness_sites: HashSet<u32>,
+}
+
+#[derive(Default)]
+struct VerifyRescanCheckRecord {
+    check_idx: u64,
+    leaked_unreachable_cyc_objects: usize,
+    dangling_witnesses: usize,
+    underflow_nodes: usize,
+    nodes_visited: usize,
+    live_count: usize,
+    s_new_len: usize,
+    s_old_len: usize,
+    alloc_reg_missing_from_w: usize,
+    alloc_reg_extra_in_w: usize,
+    alloc_reg_overlap: usize,
+}
+
+#[derive(Default)]
+struct VerifyRescanReportState {
+    output_path: Option<String>,
+    checks: Vec<VerifyRescanCheckRecord>,
+    max_leaked_unreachable_cyc_objects: usize,
+    final_leaked_unreachable_cyc_objects: usize,
+    total_dangling_witnesses: usize,
+    total_underflow_nodes: usize,
+    total_alloc_reg_missing_from_w: usize,
+    total_alloc_reg_extra_in_w: usize,
+    total_alloc_reg_overlap: usize,
+}
+
+thread_local! {
+    static LIVE_CYC_NODES: RefCell<FastKeyMap<u64>> = RefCell::new(FastKeyMap::default());
+    static LIVE_CYC_NEXT_EPOCH: Cell<u64> = const { Cell::new(0) };
+    static PAUSE_LOG_STATE: RefCell<PauseLogState> = RefCell::new(PauseLogState::default());
+    static SNAPSHOT_DECOMP_STATE: RefCell<SnapshotDecompState> =
+        RefCell::new(SnapshotDecompState::default());
+    static HAZARD_SHADOW_STATE: RefCell<HazardShadowState> =
+        RefCell::new(HazardShadowState::default());
+    static VERIFY_RESCAN_REPORT_STATE: RefCell<VerifyRescanReportState> =
+        RefCell::new(VerifyRescanReportState::default());
+    static RT_FINALIZED: Cell<bool> = const { Cell::new(false) };
+}
+
+#[inline(always)]
+fn live_cyc_note_node_alloc(tag: i64, ptr: usize) {
+    if !live_cyc_tracking_enabled() || ptr == 0 {
+        return;
+    }
+    let _ = LIVE_CYC_NODES.try_with(|map| {
+        let mut guard = map.borrow_mut();
+        guard.entry((tag, ptr)).or_insert_with(|| {
+            LIVE_CYC_NEXT_EPOCH
+                .try_with(|ep| {
+                    let next = ep.get().saturating_add(1);
+                    ep.set(next);
+                    next
+                })
+                .unwrap_or(1)
+        });
+    });
+}
+
+#[inline(always)]
+fn live_cyc_note_node_freed(key: (i64, usize)) {
+    if !live_cyc_tracking_enabled() {
+        return;
+    }
+    let _ = LIVE_CYC_NODES.try_with(|map| {
+        map.borrow_mut().remove(&key);
+    });
+    if snapshot_decomp_enabled() {
+        let _ = SNAPSHOT_DECOMP_STATE.try_with(|st| {
+            let mut guard = st.borrow_mut();
+            guard.fvs_s_new.remove(&key);
+            guard.fvs_s_old.remove(&key);
+        });
+    }
+    if hazard_shadow_enabled() {
+        let _ = HAZARD_SHADOW_STATE.try_with(|st| {
+            let mut guard = st.borrow_mut();
+            guard.w_shadow_rc1.remove(&key);
+            guard.w_shadow_noself.remove(&key);
+            guard.rc1_site_closed_nodes.remove(&key);
+            guard.noself_site_closed_nodes.remove(&key);
+        });
+    }
+}
+
+/// Visit every strong outgoing ARC edge `(child_tag, child_ptr)` of a live heap node
+/// (including non-`C` acyclic `TAG_OBJECT` bridges needed for exact multi-round cascade simulation).
+unsafe fn for_each_strong_arc_edge(tag: i64, ptr: usize, mut visit: impl FnMut(i64, usize)) {
+    match tag {
+        TAG_OBJECT => {
+            let header = &*(ptr as *const TalqorObjectHeader);
+            let meta_ptr = header_meta_ptr(header.vtable_ptr);
+            if meta_ptr.is_null() {
+                return;
+            }
+            let meta = &*meta_ptr;
+            let num_slots = meta.num_slots.max(0) as usize;
+            let flags = meta.flags;
+            if (flags & META_HAS_DYNAMIC_TAGS) != 0 {
+                let vals = obj_slots_ptr(ptr as i64);
+                let tags = vals.add(num_slots);
+                for i in 0..num_slots {
+                    let v = *vals.add(i);
+                    if v != 0 {
+                        let t = *tags.add(i);
+                        if t != TAG_WEAK && is_arc_tag(t) {
+                            visit(t, v as usize);
+                        }
+                    }
+                }
+            } else if (flags & META_NO_ARC_SLOTS) == 0 {
+                let vals = obj_slots_ptr(ptr as i64);
+                let static_tags = meta_static_tags_ptr(meta_ptr);
+                let mut i = 0;
+                while i < num_slots {
+                    let st = *static_tags.add(i);
+                    let v = *vals.add(i);
+                    if st == SLOT_TAG_DYNAMIC_PAYLOAD {
+                        if v != 0 && i + 1 < num_slots {
+                            let rt_tag = *vals.add(i + 1);
+                            if rt_tag != TAG_WEAK && is_arc_tag(rt_tag) {
+                                visit(rt_tag, v as usize);
+                            }
+                        }
+                        i += 2;
+                        continue;
+                    } else if st != TAG_WEAK && v != 0 && is_arc_tag(st) {
+                        visit(st, v as usize);
+                    }
+                    i += 1;
+                }
+            }
+        }
+        TAG_LIST => {
+            let list = &*(ptr as *const TalqorList);
+            let len = (list.len.max(0) as usize).min(list.cap.max(0) as usize);
+            if list.has_tags() {
+                for i in 0..len {
+                    let ev = *list.data_ptr.add(i);
+                    let et = *list_tags_ptr(list).add(i) as i64;
+                    if ev != 0 && et != TAG_WEAK && is_arc_tag(et) {
+                        visit(et, ev as usize);
+                    }
+                }
+            } else if is_arc_tag(list.elem_tag) && list.elem_tag != TAG_WEAK {
+                let et = list.elem_tag;
+                for i in 0..len {
+                    let ev = *list.data_ptr.add(i);
+                    if ev != 0 {
+                        visit(et, ev as usize);
+                    }
+                }
+            }
+        }
+        TAG_TUPLE => {
+            let tup = &*(ptr as *const TalqorTuple);
+            for (&et, &ev) in tup.tags.iter().zip(&tup.data) {
+                if ev != 0 && et != TAG_WEAK && is_arc_tag(et) {
+                    visit(et, ev as usize);
+                }
+            }
+        }
+        TAG_DICT => {
+            let dict = &*(ptr as *const TalqorDict);
+            for (&vt, &vv) in dict.value_tags.iter().zip(&dict.value_data) {
+                if vv != 0 && vt != TAG_WEAK && is_arc_tag(vt) {
+                    visit(vt, vv as usize);
+                }
+            }
+        }
+        TAG_CLOSURE => {
+            let closure = &*(ptr as *const TalqorClosure);
+            for (&ct, &cv) in closure.capture_tags.iter().zip(&closure.captures) {
+                if cv != 0 && ct != TAG_WEAK && is_arc_tag(ct) {
+                    visit(ct, cv as usize);
+                }
+            }
+        }
+        TAG_ITERATOR => {
+            let iter = &*(ptr as *const TalqorIterator);
+            if iter.list_ptr != 0 {
+                visit(TAG_LIST, iter.list_ptr as usize);
+            }
+        }
+        TAG_TASK => {
+            let task = &*(ptr as *const TalqorTask);
+            if task.result_val != 0 && task.result_tag != TAG_WEAK && is_arc_tag(task.result_tag) {
+                visit(task.result_tag, task.result_val as usize);
+            }
+            if task.error_val != 0 && task.error_tag != TAG_WEAK && is_arc_tag(task.error_tag) {
+                visit(task.error_tag, task.error_val as usize);
+            }
+            for (&st, &sv) in task.local_ptr_tags.iter().zip(&task.local_ptr_values) {
+                if sv != 0 && st != TAG_WEAK && is_arc_tag(st) {
+                    visit(st, sv as usize);
+                }
+            }
+            if task.awaiting != 0 {
+                visit(TAG_TASK, task.awaiting as usize);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Snapshot the entire live cycle-capable subgraph `G[C]` plus reachable acyclic bridge objects
+/// without modifying any heap object, refcount, or witness buffer.
+fn build_frozen_cycle_graph_from_live_heap() -> FrozenCycleGraph {
+    let mut raw_nodes: Vec<(i64, usize)> = LIVE_CYC_NODES
+        .try_with(|m| m.borrow().keys().copied().collect())
+        .unwrap_or_default();
+    raw_nodes.sort_unstable();
+
+    let mut nodes: Vec<(i64, usize)> = Vec::with_capacity(raw_nodes.len());
+    let mut node_to_id: SsccKeyMap<u32> =
+        SsccKeyMap::with_capacity_and_hasher(raw_nodes.len(), BuildHasherDefault::default());
+    let mut rc: Vec<i64> = Vec::with_capacity(raw_nodes.len());
+
+    for k in raw_nodes {
+        let cur_rc = unsafe { current_strong_ref_count(k.0, k.1) };
+        if cur_rc > 0 && unsafe { is_cycle_capable_node(k.0, k.1 as i64) } {
+            let id = nodes.len() as u32;
+            nodes.push(k);
+            node_to_id.insert(k, id);
+            rc.push(cur_rc);
+        }
+    }
+
+    let n = nodes.len();
+    let mut offsets: Vec<u32> = Vec::with_capacity(n + 1);
+    let mut edges: Vec<u32> = Vec::with_capacity(n * 2);
+    let mut ext_nodes: Vec<(i64, usize)> = Vec::new();
+    let mut ext_rc: Vec<i64> = Vec::new();
+    let mut ext_node_to_id: SsccKeyMap<u32> = SsccKeyMap::default();
+    let mut ext_offsets_from_c: Vec<u32> = Vec::with_capacity(n + 1);
+    let mut ext_edges_from_c: Vec<u32> = Vec::new();
+
+    for &(tag, ptr) in &nodes {
+        offsets.push(edges.len() as u32);
+        ext_offsets_from_c.push(ext_edges_from_c.len() as u32);
+        unsafe {
+            for_each_strong_arc_edge(tag, ptr, |wt, wp| {
+                let target_key = (wt, wp);
+                if let Some(&vid) = node_to_id.get(&target_key) {
+                    edges.push(vid);
+                } else if wt == TAG_OBJECT && !is_cycle_capable_node(wt, wp as i64) {
+                    let erc = current_strong_ref_count(wt, wp);
+                    if erc > 0 {
+                        let eid = *ext_node_to_id.entry(target_key).or_insert_with(|| {
+                            let id = ext_nodes.len() as u32;
+                            ext_nodes.push(target_key);
+                            ext_rc.push(erc);
+                            id
+                        });
+                        ext_edges_from_c.push(eid);
+                    }
+                }
+            });
+        }
+    }
+    offsets.push(edges.len() as u32);
+    ext_offsets_from_c.push(ext_edges_from_c.len() as u32);
+
+    let mut ext_out_offsets: Vec<u32> = Vec::new();
+    let mut ext_out_targets: Vec<(bool, u32)> = Vec::new();
+    let mut ext_cursor = 0usize;
+    while ext_cursor < ext_nodes.len() {
+        ext_out_offsets.push(ext_out_targets.len() as u32);
+        let (et, ep) = ext_nodes[ext_cursor];
+        unsafe {
+            for_each_strong_arc_edge(et, ep, |wt, wp| {
+                let target_key = (wt, wp);
+                if let Some(&vid) = node_to_id.get(&target_key) {
+                    ext_out_targets.push((true, vid));
+                } else if wt == TAG_OBJECT && !is_cycle_capable_node(wt, wp as i64) {
+                    let erc = current_strong_ref_count(wt, wp);
+                    if erc > 0 {
+                        let eid = *ext_node_to_id.entry(target_key).or_insert_with(|| {
+                            let id = ext_nodes.len() as u32;
+                            ext_nodes.push(target_key);
+                            ext_rc.push(erc);
+                            id
+                        });
+                        ext_out_targets.push((false, eid));
+                    }
+                }
+            });
+        }
+        ext_cursor += 1;
+    }
+    ext_out_offsets.push(ext_out_targets.len() as u32);
+
+    FrozenCycleGraph {
+        nodes,
+        node_to_id,
+        rc,
+        offsets,
+        edges,
+        ext_nodes,
+        ext_rc,
+        ext_offsets_from_c,
+        ext_edges_from_c,
+        ext_out_offsets,
+        ext_out_targets,
+    }
+}
+
+fn write_json_file_atomic(path: &str, content: &str, label: &str) {
+    let p = Path::new(path);
+    if let Some(parent) = p.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    if let Err(err) = std::fs::write(p, content.as_bytes()) {
+        eprintln!("warning: failed to write {} '{}': {}", label, path, err);
+    }
+}
+
+fn write_u64_slice_json(out: &mut String, vals: &[u64]) {
+    out.push('[');
+    for (i, &v) in vals.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{}", v);
+    }
+    out.push(']');
+}
+
+fn write_pause_stats_json(out: &mut String, stats: PauseDistributionStats) {
+    let _ = write!(
+        out,
+        "{{\"count\":{},\"total_ns\":{},\"min_ns\":{},\"median_ns\":{},\"p95_ns\":{},\"p99_ns\":{},\"max_ns\":{}}}",
+        stats.count,
+        stats.total_ns,
+        stats.min_ns,
+        stats.median_ns,
+        stats.p95_ns,
+        stats.p99_ns,
+        stats.max_ns,
+    );
+}
+
+#[inline]
+fn pause_log_record_collection(ns: u64, is_major: bool, is_exit_cleanup: bool) {
+    let _ = PAUSE_LOG_STATE.try_with(|st| {
+        let mut guard = st.borrow_mut();
+        if is_exit_cleanup {
+            guard.exit_cleanup_pauses_ns.push(ns);
+        } else {
+            guard.collection_pauses_ns.push(ns);
+            if is_major {
+                guard.major_pauses_ns.push(ns);
+            } else {
+                guard.minor_pauses_ns.push(ns);
+            }
+        }
+    });
+}
+
+#[inline]
+fn pause_log_record_cascade_release(ns: u64, in_gc: bool) {
+    let _ = PAUSE_LOG_STATE.try_with(|st| {
+        let mut guard = st.borrow_mut();
+        if in_gc {
+            guard.gc_internal_cascade_ns.push(ns);
+        } else {
+            guard.mutator_cascade_pauses_ns.push(ns);
+        }
+    });
+}
+
+#[inline]
+fn record_narrow_outdeg_filter_stats(
+    checked: u64,
+    edges_inspected: u64,
+    kept: u64,
+    filter_ns: u64,
+) {
+    if runtime_counters_enabled() {
+        counter_add(&NARROW_OUTDEG_CANDIDATES_CHECKED, checked);
+        counter_add(&NARROW_OUTDEG_EDGES_INSPECTED, edges_inspected);
+        counter_add(&NARROW_OUTDEG_KEPT, kept);
+        counter_add(&NARROW_OUTDEG_FILTER_NS, filter_ns);
+    }
+    if pause_log_enabled() {
+        let _ = PAUSE_LOG_STATE.try_with(|st| {
+            let mut guard = st.borrow_mut();
+            guard.narrow_outdeg_candidates_checked = guard
+                .narrow_outdeg_candidates_checked
+                .saturating_add(checked);
+            guard.narrow_outdeg_edges_inspected = guard
+                .narrow_outdeg_edges_inspected
+                .saturating_add(edges_inspected);
+            guard.narrow_outdeg_kept = guard.narrow_outdeg_kept.saturating_add(kept);
+            guard.narrow_outdeg_filter_ns =
+                guard.narrow_outdeg_filter_ns.saturating_add(filter_ns);
+        });
+    }
+}
+
+fn pause_log_write_json() {
+    let _ = PAUSE_LOG_STATE.try_with(|st| {
+        let guard = st.borrow();
+        let Some(ref path) = guard.output_path else {
+            return;
+        };
+        let collection_stats = compute_pause_distribution_stats(&guard.collection_pauses_ns);
+        let minor_stats = compute_pause_distribution_stats(&guard.minor_pauses_ns);
+        let major_stats = compute_pause_distribution_stats(&guard.major_pauses_ns);
+        let exit_stats = compute_pause_distribution_stats(&guard.exit_cleanup_pauses_ns);
+        let mutator_cascade_stats =
+            compute_pause_distribution_stats(&guard.mutator_cascade_pauses_ns);
+        let gc_internal_stats = compute_pause_distribution_stats(&guard.gc_internal_cascade_ns);
+        let total_non_overlapping_pause_ns = collection_stats
+            .total_ns
+            .saturating_add(mutator_cascade_stats.total_ns);
+        let total_all_non_overlapping_incl_exit_ns = total_non_overlapping_pause_ns
+            .saturating_add(exit_stats.total_ns);
+        let raw_wall = guard
+            .proc_start
+            .map(elapsed_ns_u64)
+            .unwrap_or(total_all_non_overlapping_incl_exit_ns);
+        let total_proc_wall_ns = raw_wall.max(total_all_non_overlapping_incl_exit_ns);
+
+        let mut out = String::with_capacity(2048);
+        out.push_str("{\"schema_version\":\"talqor-pause-log-v1\"");
+        let _ = write!(
+            out,
+            ",\"cycle_collector_mode\":{},\"total_proc_wall_ns\":{},\"total_non_overlapping_pause_ns\":{},\"total_all_non_overlapping_incl_exit_ns\":{},\"gc_internal_cascade_is_subphase_of_collection\":true",
+            runtime_cycle_collector_mode(),
+            total_proc_wall_ns,
+            total_non_overlapping_pause_ns,
+            total_all_non_overlapping_incl_exit_ns,
+        );
+        out.push_str(",\"collection_pauses_ns\":");
+        write_u64_slice_json(&mut out, &guard.collection_pauses_ns);
+        out.push_str(",\"minor_pauses_ns\":");
+        write_u64_slice_json(&mut out, &guard.minor_pauses_ns);
+        out.push_str(",\"major_pauses_ns\":");
+        write_u64_slice_json(&mut out, &guard.major_pauses_ns);
+        out.push_str(",\"exit_cleanup_pauses_ns\":");
+        write_u64_slice_json(&mut out, &guard.exit_cleanup_pauses_ns);
+        out.push_str(",\"mutator_cascade_pauses_ns\":");
+        write_u64_slice_json(&mut out, &guard.mutator_cascade_pauses_ns);
+        out.push_str(",\"gc_internal_cascade_ns\":");
+        write_u64_slice_json(&mut out, &guard.gc_internal_cascade_ns);
+        out.push_str(",\"stats\":{\"collection\":");
+        write_pause_stats_json(&mut out, collection_stats);
+        out.push_str(",\"minor\":");
+        write_pause_stats_json(&mut out, minor_stats);
+        out.push_str(",\"major\":");
+        write_pause_stats_json(&mut out, major_stats);
+        out.push_str(",\"exit_cleanup\":");
+        write_pause_stats_json(&mut out, exit_stats);
+        out.push_str(",\"mutator_cascade\":");
+        write_pause_stats_json(&mut out, mutator_cascade_stats);
+        out.push_str(",\"gc_internal_cascade\":");
+        write_pause_stats_json(&mut out, gc_internal_stats);
+        let _ = write!(
+            out,
+            "}},\"narrow_outdeg_candidates_checked\":{},\"narrow_outdeg_edges_inspected\":{},\"narrow_outdeg_kept\":{},\"narrow_outdeg_filter_ns\":{}}}\n",
+            guard.narrow_outdeg_candidates_checked,
+            guard.narrow_outdeg_edges_inspected,
+            guard.narrow_outdeg_kept,
+            guard.narrow_outdeg_filter_ns,
+        );
+        write_json_file_atomic(path, &out, "TALQOR_PAUSE_LOG_JSON");
+    });
+}
+
+#[inline]
+fn snapshot_decomp_note_barrier_witness(key: (i64, usize)) {
+    let _ = SNAPSHOT_DECOMP_STATE.try_with(|st| {
+        let mut guard = st.borrow_mut();
+        if !guard.fvs_s_old.contains(&key) {
+            guard.fvs_s_new.insert(key);
+        }
+    });
+}
+
+fn snapshot_decomp_simulate_minor_step() {
+    let seeds: Vec<(i64, usize)> = SNAPSHOT_DECOMP_STATE
+        .try_with(|st| st.borrow_mut().fvs_s_new.drain().collect())
+        .unwrap_or_default();
+    if seeds.is_empty() {
+        return;
+    }
+    let mut csr = build_gc_subgraph_csr(&seeds, &[], false);
+    if csr.is_empty() {
+        return;
+    }
+    let (live_count, _, _) = rescue_black_csr(&mut csr, false);
+    if live_count > 0 {
+        let cls = classify_live_sccs_csr(&csr, false, false, false, None);
+        let _ = SNAPSHOT_DECOMP_STATE.try_with(|st| {
+            let mut guard = st.borrow_mut();
+            for &w in &cls.promote_to_old {
+                guard.fvs_s_old.insert(w);
+            }
+        });
+    }
+}
+
+fn run_snapshot_decomp_at_major_safepoint() {
+    let g = build_frozen_cycle_graph_from_live_heap();
+    let core = analyze_frozen_cycle_graph(&g);
+
+    let mut base_seeds: Vec<u32> = Vec::new();
+    let _ = SSCC_STATE.try_with(|s| {
+        let st = s.borrow();
+        for &k in st.s_new.as_slice().iter().chain(st.s_old.as_slice().iter()) {
+            if let Some(&id) = g.node_to_id.get(&k) {
+                base_seeds.push(id);
+            }
+        }
+    });
+    let mut fvs_seeds: Vec<u32> = Vec::new();
+    let _ = SNAPSHOT_DECOMP_STATE.try_with(|st| {
+        let guard = st.borrow();
+        for &k in guard.fvs_s_new.iter().chain(guard.fvs_s_old.iter()) {
+            if let Some(&id) = g.node_to_id.get(&k) {
+                fvs_seeds.push(id);
+            }
+        }
+    });
+    let wc_seeds: Vec<u32> = (0..g.len() as u32).collect();
+
+    let sim_base = simulate_offline_major_gc(&g, &core, &base_seeds, OfflinePolicyKind::Base);
+    let sim_fvs = simulate_offline_major_gc(&g, &core, &fvs_seeds, OfflinePolicyKind::DfsFvs);
+    let sim_fvs_off = simulate_offline_major_gc(
+        &g,
+        &core,
+        &core.dfs_fvs_offline_ids,
+        OfflinePolicyKind::DfsFvs,
+    );
+    let sim_wc = simulate_offline_major_gc(&g, &core, &wc_seeds, OfflinePolicyKind::AllocRegWc);
+
+    // Empirically assert the First-Round Scan Lower-Bound Lemma on every valid DFVS policy.
+    for (name, sim) in [
+        ("base", &sim_base),
+        ("dfs_fvs", &sim_fvs),
+        ("dfs_fvs_offline", &sim_fvs_off),
+        ("alloc_reg_wc", &sim_wc),
+    ] {
+        if sim.is_valid_dfvs {
+            assert_eq!(
+                sim.m_in_q, core.q_count,
+                "First-Round Scan Lower-Bound Lemma violated for policy={} (|M_in_Q|={} != |Q|={})",
+                name, sim.m_in_q, core.q_count
+            );
+        }
+        assert_eq!(
+            sim.m_out_q == 0,
+            sim.w_out_q == 0,
+            "Off-Q equivalence violated for policy={} (|M_out_Q|={}, |W_out_Q|={})",
+            name,
+            sim.m_out_q,
+            sim.w_out_q
+        );
+    }
+
+    let reclaimed_sets_identical = sim_base.reclaimed_ids == sim_fvs.reclaimed_ids
+        && sim_base.reclaimed_ids == sim_fvs_off.reclaimed_ids
+        && sim_base.reclaimed_ids == sim_wc.reclaimed_ids;
+
+    let _ = SNAPSHOT_DECOMP_STATE.try_with(|st| {
+        let mut guard = st.borrow_mut();
+        guard.fvs_s_new.clear();
+        guard.fvs_s_old = sim_fvs.surviving_witness_keys.iter().copied().collect();
+        let idx = guard.snapshots.len() as u64;
+        guard.snapshots.push(SnapshotDecompRecord {
+            snapshot_idx: idx,
+            c_count: g.len(),
+            z_count: core.z_count,
+            q_count: core.q_count,
+            u_unreach_count: core.u_unreach_count,
+            m_min_count: core.m_min_count,
+            reclaimed_sets_identical,
+            base: sim_base,
+            dfs_fvs: sim_fvs,
+            dfs_fvs_offline: sim_fvs_off,
+            alloc_reg_wc: sim_wc,
+        });
+    });
+}
+
+fn write_offline_policy_json(out: &mut String, sim: &OfflinePolicySimResult) {
+    let _ = write!(
+        out,
+        "{{\"w_total\":{},\"w_in_q\":{},\"w_out_q\":{},\"is_valid_dfvs\":{},\"m_total\":{},\"m_in_q\":{},\"m_out_q\":{},\"edges_total\":{},\"edges_in_q\":{},\"edges_out_q\":{},\"phase1_bfs_trial_ns\":{},\"phase2_rescue_ns\":{},\"phase3_reclaim_cascade_ns\":{},\"phase4_survivor_ns\":{},\"total_rounds\":{},\"productive_rounds\":{},\"reclaimed_count\":{}}}",
+        sim.w_total,
+        sim.w_in_q,
+        sim.w_out_q,
+        sim.is_valid_dfvs,
+        sim.m_total,
+        sim.m_in_q,
+        sim.m_out_q,
+        sim.edges_total,
+        sim.edges_in_q,
+        sim.edges_out_q,
+        sim.phase1_bfs_trial_ns,
+        sim.phase2_rescue_ns,
+        sim.phase3_reclaim_cascade_ns,
+        sim.phase4_survivor_ns,
+        sim.total_rounds,
+        sim.productive_rounds,
+        sim.reclaimed_ids.len(),
+    );
+}
+
+#[derive(Default)]
+struct OfflinePolicyAggregate {
+    w_total: u64,
+    w_in_q: u64,
+    w_out_q: u64,
+    m_total: u64,
+    m_in_q: u64,
+    m_out_q: u64,
+    edges_total: u64,
+    edges_in_q: u64,
+    edges_out_q: u64,
+    phase1_bfs_trial_ns: u64,
+    phase2_rescue_ns: u64,
+    phase3_reclaim_cascade_ns: u64,
+    phase4_survivor_ns: u64,
+    total_rounds: u64,
+    productive_rounds: u64,
+    reclaimed_count: u64,
+}
+
+impl OfflinePolicyAggregate {
+    fn add(&mut self, sim: &OfflinePolicySimResult) {
+        self.w_total += sim.w_total as u64;
+        self.w_in_q += sim.w_in_q as u64;
+        self.w_out_q += sim.w_out_q as u64;
+        self.m_total += sim.m_total as u64;
+        self.m_in_q += sim.m_in_q as u64;
+        self.m_out_q += sim.m_out_q as u64;
+        self.edges_total += sim.edges_total;
+        self.edges_in_q += sim.edges_in_q;
+        self.edges_out_q += sim.edges_out_q;
+        self.phase1_bfs_trial_ns += sim.phase1_bfs_trial_ns;
+        self.phase2_rescue_ns += sim.phase2_rescue_ns;
+        self.phase3_reclaim_cascade_ns += sim.phase3_reclaim_cascade_ns;
+        self.phase4_survivor_ns += sim.phase4_survivor_ns;
+        self.total_rounds += sim.total_rounds as u64;
+        self.productive_rounds += sim.productive_rounds as u64;
+        self.reclaimed_count += sim.reclaimed_ids.len() as u64;
+    }
+
+    fn write_json(&self, out: &mut String) {
+        let _ = write!(
+            out,
+            "{{\"w_total\":{},\"w_in_q\":{},\"w_out_q\":{},\"m_total\":{},\"m_in_q\":{},\"m_out_q\":{},\"edges_total\":{},\"edges_in_q\":{},\"edges_out_q\":{},\"phase1_bfs_trial_ns\":{},\"phase2_rescue_ns\":{},\"phase3_reclaim_cascade_ns\":{},\"phase4_survivor_ns\":{},\"total_rounds\":{},\"productive_rounds\":{},\"reclaimed_count\":{}}}",
+            self.w_total,
+            self.w_in_q,
+            self.w_out_q,
+            self.m_total,
+            self.m_in_q,
+            self.m_out_q,
+            self.edges_total,
+            self.edges_in_q,
+            self.edges_out_q,
+            self.phase1_bfs_trial_ns,
+            self.phase2_rescue_ns,
+            self.phase3_reclaim_cascade_ns,
+            self.phase4_survivor_ns,
+            self.total_rounds,
+            self.productive_rounds,
+            self.reclaimed_count,
+        );
+    }
+}
+
+fn snapshot_decomp_write_json() {
+    let _ = SNAPSHOT_DECOMP_STATE.try_with(|st| {
+        let guard = st.borrow();
+        let Some(ref path) = guard.output_path else {
+            return;
+        };
+        let mut sum_c = 0u64;
+        let mut sum_z = 0u64;
+        let mut sum_q = 0u64;
+        let mut sum_u_unreach = 0u64;
+        let mut sum_m_min = 0u64;
+        let mut all_identical = true;
+        let mut agg_base = OfflinePolicyAggregate::default();
+        let mut agg_fvs = OfflinePolicyAggregate::default();
+        let mut agg_fvs_off = OfflinePolicyAggregate::default();
+        let mut agg_wc = OfflinePolicyAggregate::default();
+
+        for snap in &guard.snapshots {
+            sum_c += snap.c_count as u64;
+            sum_z += snap.z_count as u64;
+            sum_q += snap.q_count as u64;
+            sum_u_unreach += snap.u_unreach_count as u64;
+            sum_m_min += snap.m_min_count as u64;
+            all_identical &= snap.reclaimed_sets_identical;
+            agg_base.add(&snap.base);
+            agg_fvs.add(&snap.dfs_fvs);
+            agg_fvs_off.add(&snap.dfs_fvs_offline);
+            agg_wc.add(&snap.alloc_reg_wc);
+        }
+
+        let mut out = String::with_capacity(1024 + guard.snapshots.len() * 512);
+        let _ = write!(
+            out,
+            "{{\"schema_version\":\"talqor-snapshot-decomp-v1\",\"snapshot_count\":{},\"all_reclaimed_sets_identical\":{},\"aggregate\":{{\"c_sum\":{},\"z_sum\":{},\"q_sum\":{},\"u_unreach_sum\":{},\"m_min_sum\":{},\"base\":",
+            guard.snapshots.len(),
+            all_identical,
+            sum_c,
+            sum_z,
+            sum_q,
+            sum_u_unreach,
+            sum_m_min,
+        );
+        agg_base.write_json(&mut out);
+        out.push_str(",\"dfs_fvs\":");
+        agg_fvs.write_json(&mut out);
+        out.push_str(",\"dfs_fvs_offline\":");
+        agg_fvs_off.write_json(&mut out);
+        out.push_str(",\"alloc_reg_wc\":");
+        agg_wc.write_json(&mut out);
+        out.push_str("},\"snapshots\":[");
+        for (i, snap) in guard.snapshots.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(
+                out,
+                "{{\"snapshot_idx\":{},\"c_count\":{},\"z_count\":{},\"q_count\":{},\"u_unreach_count\":{},\"m_min_count\":{},\"reclaimed_sets_identical\":{},\"base\":",
+                snap.snapshot_idx,
+                snap.c_count,
+                snap.z_count,
+                snap.q_count,
+                snap.u_unreach_count,
+                snap.m_min_count,
+                snap.reclaimed_sets_identical,
+            );
+            write_offline_policy_json(&mut out, &snap.base);
+            out.push_str(",\"dfs_fvs\":");
+            write_offline_policy_json(&mut out, &snap.dfs_fvs);
+            out.push_str(",\"dfs_fvs_offline\":");
+            write_offline_policy_json(&mut out, &snap.dfs_fvs_offline);
+            out.push_str(",\"alloc_reg_wc\":");
+            write_offline_policy_json(&mut out, &snap.alloc_reg_wc);
+            out.push('}');
+        }
+        out.push_str("]}\n");
+        write_json_file_atomic(path, &out, "TALQOR_SNAPSHOT_DECOMP_JSON");
+    });
+}
+
+/// Register module-emitted static hazard site flags (`--sscc-hazard-shadow`).
+#[no_mangle]
+pub extern "C" fn talqor_sscc_register_hazard_sites(ptr: i64, count: i64) {
+    let n = count.max(0) as usize;
+    let _ = HAZARD_SHADOW_STATE.try_with(|st| {
+        let mut guard = st.borrow_mut();
+        guard.site_flags.clear();
+        if ptr != 0 && n > 0 {
+            let slice = unsafe { std::slice::from_raw_parts(ptr as *const u64, n) };
+            guard.site_flags.extend_from_slice(slice);
+        }
+    });
+}
+
+/// Bounded reachability query `start ->* target` in live `G[C]`.
+unsafe fn live_heap_can_reach(start: (i64, usize), target: (i64, usize)) -> bool {
+    if start == target {
+        return true;
+    }
+    let mut visited: SsccKeySet = SsccKeySet::default();
+    let mut queue: VecDeque<(i64, usize)> = VecDeque::new();
+    visited.insert(start);
+    queue.push_back(start);
+    while let Some((ut, up)) = queue.pop_front() {
+        let mut found = false;
+        for_each_strong_cycle_edge(ut, up, |wt, wp| {
+            let next = (wt, wp);
+            if next == target {
+                found = true;
+            } else if visited.insert(next) {
+                queue.push_back(next);
+            }
+        });
+        if found {
+            return true;
+        }
+    }
+    false
+}
+
+/// Experiment 4 dynamic shadow probe emitted after store sites when `--sscc-hazard-shadow` is active.
+#[no_mangle]
+pub extern "C" fn talqor_sscc_hazard_shadow_probe(
+    rx_tag: i64,
+    rx_ptr: i64,
+    val_tag: i64,
+    val_ptr_or_slot: i64,
+    site_id: i64,
+    flags: i64,
+) {
+    if !hazard_shadow_enabled() || rx_ptr == 0 {
+        return;
+    }
+    let flags_u64 = flags as u64;
+    if rx_tag == TAG_LIST && !is_live_list_ptr(rx_ptr) {
+        return;
+    }
+    let val_ptr = if (flags_u64 & HAZARD_PROBE_VAL_IS_SLOT_IDX) != 0 {
+        let slot = val_ptr_or_slot;
+        if slot < 0 {
+            return;
+        }
+        let slot_idx = slot as usize;
+        match rx_tag {
+            TAG_OBJECT => unsafe {
+                let header = &*(rx_ptr as *const TalqorObjectHeader);
+                let meta_ptr = header_meta_ptr(header.vtable_ptr);
+                if meta_ptr.is_null() {
+                    return;
+                }
+                let num_slots = (*meta_ptr).num_slots.max(0) as usize;
+                if slot_idx >= num_slots {
+                    return;
+                }
+                *obj_slots_ptr(rx_ptr).add(slot_idx)
+            },
+            TAG_CLOSURE => unsafe {
+                let c = &*(rx_ptr as *const TalqorClosure);
+                match c.captures.get(slot_idx) {
+                    Some(&v) => v,
+                    None => return,
+                }
+            },
+            _ => return,
+        }
+    } else {
+        val_ptr_or_slot
+    };
+
+    if val_ptr == 0 || val_tag == TAG_WEAK {
+        return;
+    }
+    if val_tag == TAG_LIST && !is_live_list_ptr(val_ptr) {
+        return;
+    }
+    let (rx_cyc, val_cyc) = unsafe {
+        (
+            is_cycle_capable_node(rx_tag, rx_ptr),
+            is_cycle_capable_node(val_tag, val_ptr),
+        )
+    };
+    if !rx_cyc || !val_cyc {
+        return;
+    }
+
+    let rx_key = (rx_tag, rx_ptr as usize);
+    let val_key = (val_tag, val_ptr as usize);
+    let rx_rc = unsafe { current_strong_ref_count(rx_tag, rx_ptr as usize) };
+    let sid = site_id.max(0) as u32;
+
+    let _ = HAZARD_SHADOW_STATE.try_with(|st| {
+        let mut guard = st.borrow_mut();
+        let reg_flags = guard.site_flags.get(sid as usize).copied().unwrap_or(0);
+        let eff_flags = flags_u64 | reg_flags;
+        let was_elided_checked = (eff_flags & HAZARD_SITE_ELIDED) != 0;
+        if was_elided_checked {
+            return;
+        }
+        let is_noself_candidate = (eff_flags & HAZARD_SITE_WOULD_ELIDE_NOSELF) != 0;
+        let is_rc1 = rx_rc == 1;
+        let closes_cycle = if is_rc1 || is_noself_candidate {
+            unsafe { rx_key == val_key || live_heap_can_reach(val_key, rx_key) }
+        } else {
+            false
+        };
+
+        // Hazard A (`rc1`): skip shadow witness when runtime `rc(u) == 1`.
+        if is_rc1 {
+            guard.rc1_newly_hit_dyn = guard.rc1_newly_hit_dyn.saturating_add(1);
+            guard.rc1_newly_hit_sites.insert(sid);
+            if closes_cycle {
+                guard.rc1_closes_cycle_dyn = guard.rc1_closes_cycle_dyn.saturating_add(1);
+                guard.rc1_closes_cycle_sites.insert(sid);
+                let sites = guard.rc1_site_closed_nodes.entry(rx_key).or_default();
+                if !sites.contains(&sid) {
+                    sites.push(sid);
+                }
+            }
+        } else {
+            guard.w_shadow_rc1.insert(rx_key);
+        }
+
+        // Hazard B (`no-self-check`): skip shadow witness on sites elided if Guardrail B omitted.
+        if is_noself_candidate {
+            guard.noself_newly_hit_dyn = guard.noself_newly_hit_dyn.saturating_add(1);
+            guard.noself_newly_hit_sites.insert(sid);
+            if closes_cycle {
+                guard.noself_closes_cycle_dyn = guard.noself_closes_cycle_dyn.saturating_add(1);
+                guard.noself_closes_cycle_sites.insert(sid);
+                let sites = guard.noself_site_closed_nodes.entry(rx_key).or_default();
+                if !sites.contains(&sid) {
+                    sites.push(sid);
+                }
+            }
+        } else {
+            guard.w_shadow_noself.insert(rx_key);
+        }
+    });
+}
+
+#[inline]
+fn hazard_shadow_note_inline_mut_root(key: (i64, usize)) {
+    let _ = HAZARD_SHADOW_STATE.try_with(|st| {
+        let mut guard = st.borrow_mut();
+        guard.w_shadow_rc1.insert(key);
+        guard.w_shadow_noself.insert(key);
+    });
+}
+
+#[inline]
+fn hazard_shadow_note_runtime_witness(tag: i64, ptr: i64) {
+    if ptr == 0 || !unsafe { is_cycle_capable_node(tag, ptr) } {
+        return;
+    }
+    let key = (tag, ptr as usize);
+    let rc = unsafe { current_strong_ref_count(tag, ptr as usize) };
+    let _ = HAZARD_SHADOW_STATE.try_with(|st| {
+        let mut guard = st.borrow_mut();
+        if rc != 1 {
+            guard.w_shadow_rc1.insert(key);
+        }
+        guard.w_shadow_noself.insert(key);
+    });
+}
+
+#[inline]
+fn hazard_shadow_note_acyclic_discard(nodes: &[(i64, usize)]) {
+    let _ = HAZARD_SHADOW_STATE.try_with(|st| {
+        let mut guard = st.borrow_mut();
+        for &k in nodes {
+            guard.w_shadow_rc1.remove(&k);
+            guard.w_shadow_noself.remove(&k);
+        }
+    });
+}
+
+fn hazard_shadow_check_cycles_on_live_heap() {
+    let g = build_frozen_cycle_graph_from_live_heap();
+    if g.is_empty() {
+        return;
+    }
+    let epochs: FastKeyMap<u64> = LIVE_CYC_NODES
+        .try_with(|m| m.borrow().clone())
+        .unwrap_or_default();
+    let _ = HAZARD_SHADOW_STATE.try_with(|st| {
+        let mut guard = st.borrow_mut();
+        let rc1_missed = find_unwitnessed_cycles_on_frozen(&g, &guard.w_shadow_rc1);
+        for scc in rc1_missed {
+            let mut sig: Vec<(i64, usize, u64)> = scc
+                .iter()
+                .map(|&k| (k.0, k.1, epochs.get(&k).copied().unwrap_or(0)))
+                .collect();
+            sig.sort_unstable();
+            if guard.rc1_seen_missed_cycles.insert(sig) {
+                guard.rc1_missed_witness_cycles =
+                    guard.rc1_missed_witness_cycles.saturating_add(1);
+            }
+            for &k in &scc {
+                if let Some(sites) = guard.rc1_site_closed_nodes.get(&k).cloned() {
+                    for sid in sites {
+                        guard.rc1_missed_witness_sites.insert(sid);
+                    }
+                }
+            }
+        }
+        let noself_missed = find_unwitnessed_cycles_on_frozen(&g, &guard.w_shadow_noself);
+        for scc in noself_missed {
+            let mut sig: Vec<(i64, usize, u64)> = scc
+                .iter()
+                .map(|&k| (k.0, k.1, epochs.get(&k).copied().unwrap_or(0)))
+                .collect();
+            sig.sort_unstable();
+            if guard.noself_seen_missed_cycles.insert(sig) {
+                guard.noself_missed_witness_cycles =
+                    guard.noself_missed_witness_cycles.saturating_add(1);
+            }
+            for &k in &scc {
+                if let Some(sites) = guard.noself_site_closed_nodes.get(&k).cloned() {
+                    for sid in sites {
+                        guard.noself_missed_witness_sites.insert(sid);
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn hazard_shadow_write_json() {
+    let _ = HAZARD_SHADOW_STATE.try_with(|st| {
+        let guard = st.borrow();
+        let Some(ref path) = guard.output_path else {
+            return;
+        };
+        let static_total_sites = guard.site_flags.len();
+        let mut static_checked_elided_sites = 0usize;
+        let mut static_guardrail_a_borrowed_sites = 0usize;
+        let mut static_guardrail_a_unowned_sites = 0usize;
+        let mut static_guardrail_a_would_elide_borrowed_sites = 0usize;
+        let mut static_guardrail_b_noself_sites = 0usize;
+        for &fl in &guard.site_flags {
+            if (fl & HAZARD_SITE_ELIDED) != 0 {
+                static_checked_elided_sites += 1;
+            }
+            if (fl & HAZARD_SITE_BORROWED_RECV) != 0 {
+                static_guardrail_a_borrowed_sites += 1;
+            }
+            if (fl & HAZARD_SITE_UNOWNED_RECV) != 0 {
+                static_guardrail_a_unowned_sites += 1;
+            }
+            if (fl & HAZARD_SITE_WOULD_ELIDE_BORROWED) != 0 {
+                static_guardrail_a_would_elide_borrowed_sites += 1;
+            }
+            if (fl & HAZARD_SITE_WOULD_ELIDE_NOSELF) != 0 {
+                static_guardrail_b_noself_sites += 1;
+            }
+        }
+
+        let mut out = String::with_capacity(512);
+        let _ = write!(
+            out,
+            "{{\"schema_version\":\"talqor-hazard-shadow-v1\",\"static_total_sites\":{},\"static_checked_elided_sites\":{},\"static_guardrail_a_borrowed_sites\":{},\"static_guardrail_a_unowned_sites\":{},\"static_guardrail_a_would_elide_borrowed_sites\":{},\"static_guardrail_b_noself_sites\":{},\"rc1_newly_hit_sites\":{},\"rc1_newly_hit_dyn\":{},\"rc1_closes_cycle_sites\":{},\"rc1_closes_cycle_dyn\":{},\"rc1_missed_witness_cycles\":{},\"rc1_missed_witness_sites\":{},\"noself_newly_hit_sites\":{},\"noself_newly_hit_dyn\":{},\"noself_closes_cycle_sites\":{},\"noself_closes_cycle_dyn\":{},\"noself_missed_witness_cycles\":{},\"noself_missed_witness_sites\":{}}}\n",
+            static_total_sites,
+            static_checked_elided_sites,
+            static_guardrail_a_borrowed_sites,
+            static_guardrail_a_unowned_sites,
+            static_guardrail_a_would_elide_borrowed_sites,
+            static_guardrail_b_noself_sites,
+            guard.rc1_newly_hit_sites.len(),
+            guard.rc1_newly_hit_dyn,
+            guard.rc1_closes_cycle_sites.len(),
+            guard.rc1_closes_cycle_dyn,
+            guard.rc1_missed_witness_cycles,
+            guard.rc1_missed_witness_sites.len(),
+            guard.noself_newly_hit_sites.len(),
+            guard.noself_newly_hit_dyn,
+            guard.noself_closes_cycle_sites.len(),
+            guard.noself_closes_cycle_dyn,
+            guard.noself_missed_witness_cycles,
+            guard.noself_missed_witness_sites.len(),
+        );
+        write_json_file_atomic(path, &out, "TALQOR_HAZARD_SHADOW_JSON");
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_rescan_report_record(
+    leaked_unreachable_cyc_objects: usize,
+    dangling_witnesses: usize,
+    underflow_nodes: usize,
+    nodes_visited: usize,
+    live_count: usize,
+    s_new_len: usize,
+    s_old_len: usize,
+    alloc_reg_missing_from_w: usize,
+    alloc_reg_extra_in_w: usize,
+    alloc_reg_overlap: usize,
+) {
+    let _ = VERIFY_RESCAN_REPORT_STATE.try_with(|st| {
+        let mut guard = st.borrow_mut();
+        let idx = guard.checks.len() as u64;
+        guard.checks.push(VerifyRescanCheckRecord {
+            check_idx: idx,
+            leaked_unreachable_cyc_objects,
+            dangling_witnesses,
+            underflow_nodes,
+            nodes_visited,
+            live_count,
+            s_new_len,
+            s_old_len,
+            alloc_reg_missing_from_w,
+            alloc_reg_extra_in_w,
+            alloc_reg_overlap,
+        });
+        guard.max_leaked_unreachable_cyc_objects = guard
+            .max_leaked_unreachable_cyc_objects
+            .max(leaked_unreachable_cyc_objects);
+        guard.final_leaked_unreachable_cyc_objects = leaked_unreachable_cyc_objects;
+        guard.total_dangling_witnesses = guard
+            .total_dangling_witnesses
+            .saturating_add(dangling_witnesses);
+        guard.total_underflow_nodes = guard.total_underflow_nodes.saturating_add(underflow_nodes);
+        guard.total_alloc_reg_missing_from_w = guard
+            .total_alloc_reg_missing_from_w
+            .saturating_add(alloc_reg_missing_from_w);
+        guard.total_alloc_reg_extra_in_w = guard
+            .total_alloc_reg_extra_in_w
+            .saturating_add(alloc_reg_extra_in_w);
+        guard.total_alloc_reg_overlap = guard
+            .total_alloc_reg_overlap
+            .saturating_add(alloc_reg_overlap);
+    });
+}
+
+fn verify_rescan_report_write_json() {
+    let _ = VERIFY_RESCAN_REPORT_STATE.try_with(|st| {
+        let guard = st.borrow();
+        let Some(ref path) = guard.output_path else {
+            return;
+        };
+        let mut out = String::with_capacity(512 + guard.checks.len() * 160);
+        let _ = write!(
+            out,
+            "{{\"schema_version\":\"talqor-verify-rescan-v1\",\"cycle_collector_mode\":{},\"unsafe_hazard_mode\":{},\"check_count\":{},\"leaked_unreachable_cyc_objects\":{},\"max_leaked_unreachable_cyc_objects\":{},\"total_dangling_witnesses\":{},\"total_underflow_nodes\":{},\"total_alloc_reg_missing_from_w\":{},\"total_alloc_reg_extra_in_w\":{},\"total_alloc_reg_overlap\":{},\"checks\":[",
+            runtime_cycle_collector_mode(),
+            runtime_sscc_unsafe_hazard(),
+            guard.checks.len(),
+            guard.final_leaked_unreachable_cyc_objects,
+            guard.max_leaked_unreachable_cyc_objects,
+            guard.total_dangling_witnesses,
+            guard.total_underflow_nodes,
+            guard.total_alloc_reg_missing_from_w,
+            guard.total_alloc_reg_extra_in_w,
+            guard.total_alloc_reg_overlap,
+        );
+        for (i, c) in guard.checks.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(
+                out,
+                "{{\"check_idx\":{},\"leaked_unreachable_cyc_objects\":{},\"dangling_witnesses\":{},\"underflow_nodes\":{},\"nodes_visited\":{},\"live_count\":{},\"s_new_len\":{},\"s_old_len\":{},\"alloc_reg_missing_from_w\":{},\"alloc_reg_extra_in_w\":{},\"alloc_reg_overlap\":{}}}",
+                c.check_idx,
+                c.leaked_unreachable_cyc_objects,
+                c.dangling_witnesses,
+                c.underflow_nodes,
+                c.nodes_visited,
+                c.live_count,
+                c.s_new_len,
+                c.s_old_len,
+                c.alloc_reg_missing_from_w,
+                c.alloc_reg_extra_in_w,
+                c.alloc_reg_overlap,
+            );
+        }
+        out.push_str("]}\n");
+        write_json_file_atomic(path, &out, "TALQOR_VERIFY_RESCAN_REPORT_JSON");
+    });
+}
+
+fn fix5a_configure_diagnostics_from_env() {
+    let _ = RT_FINALIZED.try_with(|c| c.set(false));
+
+    let pause_path = std::env::var("TALQOR_PAUSE_LOG_JSON")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let pause_on = pause_path.is_some();
+    let _ = PAUSE_LOG_STATE.try_with(|st| {
+        let mut guard = st.borrow_mut();
+        *guard = PauseLogState::default();
+        if let Some(p) = pause_path {
+            guard.output_path = Some(p);
+            guard.proc_start = Some(Instant::now());
+        }
+    });
+    #[cfg(not(test))]
+    RT_PAUSE_LOG_ENABLED.store(pause_on, Ordering::Relaxed);
+    #[cfg(test)]
+    TEST_RT_PAUSE_LOG_ENABLED.with(|c| c.set(pause_on));
+
+    let snap_path = std::env::var("TALQOR_SNAPSHOT_DECOMP_JSON")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let snap_on = snap_path.is_some();
+    let _ = SNAPSHOT_DECOMP_STATE.try_with(|st| {
+        let mut guard = st.borrow_mut();
+        *guard = SnapshotDecompState::default();
+        guard.output_path = snap_path;
+    });
+    #[cfg(not(test))]
+    RT_SNAPSHOT_DECOMP_ENABLED.store(snap_on, Ordering::Relaxed);
+    #[cfg(test)]
+    TEST_RT_SNAPSHOT_DECOMP_ENABLED.with(|c| c.set(snap_on));
+
+    let hazard_path = std::env::var("TALQOR_HAZARD_SHADOW_JSON")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let hazard_on = hazard_path.is_some();
+    let _ = HAZARD_SHADOW_STATE.try_with(|st| {
+        let mut guard = st.borrow_mut();
+        let prev_sites = std::mem::take(&mut guard.site_flags);
+        *guard = HazardShadowState::default();
+        guard.site_flags = prev_sites;
+        guard.output_path = hazard_path;
+    });
+    #[cfg(not(test))]
+    RT_HAZARD_SHADOW_ENABLED.store(hazard_on, Ordering::Relaxed);
+    #[cfg(test)]
+    TEST_RT_HAZARD_SHADOW_ENABLED.with(|c| c.set(hazard_on));
+
+    let rescan_report_path = std::env::var("TALQOR_VERIFY_RESCAN_REPORT_JSON")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let rescan_report_on = rescan_report_path.is_some();
+    let _ = VERIFY_RESCAN_REPORT_STATE.try_with(|st| {
+        let mut guard = st.borrow_mut();
+        *guard = VerifyRescanReportState::default();
+        guard.output_path = rescan_report_path;
+    });
+    #[cfg(not(test))]
+    RT_VERIFY_RESCAN_REPORT_ENABLED.store(rescan_report_on, Ordering::Relaxed);
+    #[cfg(test)]
+    TEST_RT_VERIFY_RESCAN_REPORT_ENABLED.with(|c| c.set(rescan_report_on));
+
+    sync_live_cyc_and_finalize_flags();
+}
+
+/// Process/JIT finalizer called after `__talqor_main()` returns.
+/// Zero-cost (1 relaxed atomic load) when no Fix-5A diagnostic or rescan verifier is enabled.
+#[no_mangle]
+pub extern "C" fn talqor_rt_finalize() {
+    if !finalize_needed() {
+        return;
+    }
+    let already_done = RT_FINALIZED
+        .try_with(|c| c.replace(true))
+        .unwrap_or(true);
+    if already_done {
+        return;
+    }
+    if hazard_shadow_enabled() {
+        hazard_shadow_check_cycles_on_live_heap();
+    }
+    let _ = talqor_gc_collect_exit_cleanup();
+    if pause_log_enabled() {
+        pause_log_write_json();
+    }
+    if snapshot_decomp_enabled() {
+        snapshot_decomp_write_json();
+    }
+    if hazard_shadow_enabled() {
+        hazard_shadow_write_json();
+    }
+    if verify_rescan_report_enabled() {
+        verify_rescan_report_write_json();
+    }
+}
+
+/// Clear all Fix-5A diagnostic TLS state and atomic flags (for JIT test teardown).
+pub fn rt_reset_fix5a_diagnostics() {
+    #[cfg(not(test))]
+    {
+        RT_PAUSE_LOG_ENABLED.store(false, Ordering::Relaxed);
+        RT_SNAPSHOT_DECOMP_ENABLED.store(false, Ordering::Relaxed);
+        RT_HAZARD_SHADOW_ENABLED.store(false, Ordering::Relaxed);
+        RT_VERIFY_RESCAN_REPORT_ENABLED.store(false, Ordering::Relaxed);
+    }
+    #[cfg(test)]
+    {
+        TEST_RT_PAUSE_LOG_ENABLED.with(|c| c.set(false));
+        TEST_RT_SNAPSHOT_DECOMP_ENABLED.with(|c| c.set(false));
+        TEST_RT_HAZARD_SHADOW_ENABLED.with(|c| c.set(false));
+        TEST_RT_VERIFY_RESCAN_REPORT_ENABLED.with(|c| c.set(false));
+    }
+    let _ = LIVE_CYC_NODES.try_with(|m| m.borrow_mut().clear());
+    let _ = LIVE_CYC_NEXT_EPOCH.try_with(|c| c.set(0));
+    let _ = PAUSE_LOG_STATE.try_with(|st| *st.borrow_mut() = PauseLogState::default());
+    let _ = SNAPSHOT_DECOMP_STATE.try_with(|st| *st.borrow_mut() = SnapshotDecompState::default());
+    let _ = HAZARD_SHADOW_STATE.try_with(|st| *st.borrow_mut() = HazardShadowState::default());
+    let _ = VERIFY_RESCAN_REPORT_STATE
+        .try_with(|st| *st.borrow_mut() = VerifyRescanReportState::default());
+    let _ = RT_FINALIZED.try_with(|c| c.set(false));
+    sync_live_cyc_and_finalize_flags();
+}
+
 #[inline(always)]
 fn inc_live_cycle_capable_no_gc() -> usize {
     let next = LIVE_CYCLE_CAPABLE_OBJECTS
@@ -7687,10 +9241,60 @@ fn inc_live_cycle_capable_no_gc() -> usize {
     next
 }
 
+/// Register a newly allocated (or newly widened) cycle-capable heap entity directly into `S_NEW`
+/// under `--cycle-collector=sscc-alloc-reg` (`W = C`), without synchronously running GC.
+/// Latches `PendingGcKind::Minor` when `S_NEW` reaches `T_minor` under adaptive scheduling.
+#[inline]
+unsafe fn alloc_reg_register_node_no_gc(tag: i64, ptr: usize, live: usize) {
+    if ptr == 0 || is_node_gc_buffered(tag, ptr as i64) {
+        return;
+    }
+    counter_inc(&WITNESS_CHECKS);
+    set_node_gc_buffered(tag, ptr as i64, true);
+    let key = (tag, ptr);
+    let minor_backoff = runtime_sscc_minor_backoff();
+    let (inserted, s_new_peak, needs_minor) = SSCC_STATE
+        .try_with(|s| {
+            let mut st = s.borrow_mut();
+            let ins = st.insert_new(key);
+            (
+                ins,
+                st.s_new_peak as u64,
+                st.needs_minor_with_backoff(live, minor_backoff),
+            )
+        })
+        .unwrap_or((false, 0, false));
+    if inserted {
+        counter_inc(&SSCC_WITNESSES_INSERTED);
+        counter_inc(&WITNESS_INSERTIONS);
+        counter_max(&SSCC_S_NEW_PEAK, s_new_peak);
+    }
+    if !unified_gc_budget_active() && needs_minor && !IN_GC.try_with(Cell::get).unwrap_or(true) {
+        record_pending_gc(PendingGcKind::Minor);
+    }
+}
+
 #[inline(always)]
-fn inc_live_cycle_capable_bytes(alloc_bytes: usize) {
+fn note_cycle_capable_alloc(tag: i64, ptr: usize, alloc_bytes: usize) {
+    oracle_note_node_alloc(tag, ptr);
+    let is_cyc = unsafe { is_cycle_capable_node(tag, ptr as i64) };
+    if is_cyc {
+        live_cyc_note_node_alloc(tag, ptr);
+    }
     let live = inc_live_cycle_capable_no_gc();
+    if is_cyc && is_sscc_alloc_reg_mode(runtime_cycle_collector_mode()) {
+        unsafe {
+            alloc_reg_register_node_no_gc(tag, ptr, live);
+        }
+    }
+    inc_live_cycle_capable_budget_and_flush(live, alloc_bytes);
+}
+
+#[inline(always)]
+fn inc_live_cycle_capable_budget_and_flush(live: usize, alloc_bytes: usize) {
     let _ = TOTAL_CYCLE_CAPABLE_ALLOCS.try_with(|c| c.set(c.get().saturating_add(1)));
+    let cc_mode = runtime_cycle_collector_mode();
+    let is_sscc = is_sscc_family_mode(cc_mode);
     let budget_objs = runtime_gc_budget_objects();
     let budget_bytes = runtime_gc_budget_bytes();
     if budget_objs > 0 || budget_bytes > 0 {
@@ -7716,7 +9320,7 @@ fn inc_live_cycle_capable_bytes(alloc_bytes: usize) {
         } else {
             false
         };
-        if runtime_cycle_collector_mode() == CYCLE_COLLECTOR_SSCC {
+        if is_sscc {
             let _ = SSCC_STATE.try_with(|s| {
                 let mut st = s.borrow_mut();
                 st.total_cycle_allocs = st.total_cycle_allocs.saturating_add(1);
@@ -7725,7 +9329,7 @@ fn inc_live_cycle_capable_bytes(alloc_bytes: usize) {
         if (hit_objs || hit_bytes) && !IN_GC.try_with(Cell::get).unwrap_or(true) {
             let _ = BUDGET_CYCLE_ALLOCS_SINCE_GC.try_with(|c| c.set(0));
             let _ = BUDGET_CYCLE_BYTES_SINCE_GC.try_with(|c| c.set(0));
-            let has_candidates = if runtime_cycle_collector_mode() == CYCLE_COLLECTOR_SSCC {
+            let has_candidates = if is_sscc {
                 SSCC_STATE
                     .try_with(|s| s.borrow().total_len() > 0)
                     .unwrap_or(false)
@@ -7739,7 +9343,7 @@ fn inc_live_cycle_capable_bytes(alloc_bytes: usize) {
         let _ = flush_pending_gc();
         return;
     }
-    if runtime_cycle_collector_mode() == CYCLE_COLLECTOR_SSCC {
+    if is_sscc {
         let sched_mode = runtime_sscc_major_budget_mode();
         let fixed_interval = runtime_sscc_major_fixed_alloc_interval();
         let needs_major = SSCC_STATE
@@ -7787,6 +9391,9 @@ unsafe fn record_witness_no_gc(tag: i64, ptr: i64) {
     if tag == TAG_LIST && !is_live_list_ptr(ptr) {
         return;
     }
+    if snapshot_decomp_enabled() && is_cycle_capable_node(tag, ptr) {
+        snapshot_decomp_note_barrier_witness((tag, ptr as usize));
+    }
     counter_inc(&WITNESS_CHECKS);
     if is_node_gc_buffered(tag, ptr) || !is_cycle_capable_node(tag, ptr) {
         return;
@@ -7823,6 +9430,9 @@ unsafe fn record_witness_inner(tag: i64, ptr: i64, site_id: Option<u32>, allow_f
         }
         return;
     }
+    if snapshot_decomp_enabled() && is_cycle_capable_node(tag, ptr) {
+        snapshot_decomp_note_barrier_witness((tag, ptr as usize));
+    }
     counter_inc(&SSCC_DYN_BARRIERS_EXECUTED);
     counter_inc(&WITNESS_CHECKS);
     if is_node_gc_buffered(tag, ptr) {
@@ -7834,6 +9444,16 @@ unsafe fn record_witness_inner(tag: i64, ptr: i64, site_id: Option<u32>, allow_f
     }
     if !is_cycle_capable_node(tag, ptr) {
         counter_inc(&SSCC_WITNESS_ACYCLIC_SKIPPED);
+        if allow_flush {
+            let _ = flush_pending_gc();
+        }
+        return;
+    }
+    // Experiment 4 Hazard A deliberately unsafe ablation (`--sscc-unsafe-hazard=rc1`):
+    // skip witness registration at residual store barriers when runtime `rc(u) == 1`.
+    if runtime_sscc_unsafe_hazard() == SSCC_UNSAFE_HAZARD_RC1
+        && current_strong_ref_count(tag, ptr as usize) == 1
+    {
         if allow_flush {
             let _ = flush_pending_gc();
         }
@@ -8039,6 +9659,9 @@ pub extern "C" fn talqor_sscc_enter_inline_mut(root: i64, slot_offset: i64, num_
     }
     unsafe {
         record_witness_no_gc(TAG_OBJECT, root);
+        if hazard_shadow_enabled() && is_cycle_capable_node(TAG_OBJECT, root) {
+            hazard_shadow_note_inline_mut_root((TAG_OBJECT, root as usize));
+        }
         if !is_node_in_compressed_scc(TAG_OBJECT, root) {
             return;
         }
@@ -8123,7 +9746,7 @@ fn remove_purple_key(key: (i64, usize)) {
 
 #[inline]
 fn remove_gc_root_key_on_drop(key: (i64, usize)) {
-    if runtime_cycle_collector_mode() == CYCLE_COLLECTOR_SSCC {
+    if is_sscc_family_mode(runtime_cycle_collector_mode()) {
         let removed = SSCC_STATE
             .try_with(|s| s.borrow_mut().remove_any(key))
             .unwrap_or(false);
@@ -8529,6 +10152,7 @@ unsafe fn unbuffer_gc_root_on_drop(tag: i64, ptr: i64) {
     let key = (tag, ptr as usize);
     gc_counters_note_node_freed(key);
     oracle_note_node_freed(key);
+    live_cyc_note_node_freed(key);
     note_cascade_node_freed(key);
     if is_node_gc_buffered(tag, ptr) {
         set_node_gc_buffered(tag, ptr, false);
@@ -8677,15 +10301,163 @@ unsafe fn for_each_strong_cycle_edge(tag: i64, ptr: usize, mut visit: impl FnMut
     }
 }
 
+/// Returns `(has_out_edge, slots_or_edges_inspected)` implementing the `P_r^{casc+}` out-degree
+/// filter (`deg^+_{G_cyc}(u) >= 1`, SPEC.md Theorem 4B) with immediate short-circuit on the first
+/// outgoing strong edge into `V_cyc` and exact inspection accounting for Experiment 3.
+#[inline]
+unsafe fn has_strong_cycle_out_edge_counted(tag: i64, ptr: usize) -> (bool, u64) {
+    let mut inspected: u64 = 0;
+    match tag {
+        TAG_OBJECT => {
+            let header = &*(ptr as *const TalqorObjectHeader);
+            let meta_ptr = header_meta_ptr(header.vtable_ptr);
+            if meta_ptr.is_null() {
+                return (false, 0);
+            }
+            let meta = &*meta_ptr;
+            let num_slots = meta.num_slots.max(0) as usize;
+            let flags = meta.flags;
+            if (flags & META_HAS_DYNAMIC_TAGS) != 0 {
+                let vals = obj_slots_ptr(ptr as i64);
+                let tags = vals.add(num_slots);
+                for i in 0..num_slots {
+                    inspected = inspected.saturating_add(1);
+                    let v = *vals.add(i);
+                    if v != 0 {
+                        let t = *tags.add(i);
+                        if t != TAG_WEAK && is_cycle_capable_node(t, v) {
+                            return (true, inspected);
+                        }
+                    }
+                }
+            } else if (flags & META_NO_ARC_SLOTS) == 0 {
+                let vals = obj_slots_ptr(ptr as i64);
+                let static_tags = meta_static_tags_ptr(meta_ptr);
+                let mut i = 0;
+                while i < num_slots {
+                    let st = *static_tags.add(i);
+                    let v = *vals.add(i);
+                    if st == SLOT_TAG_DYNAMIC_PAYLOAD {
+                        inspected = inspected.saturating_add(1);
+                        if v != 0 && i + 1 < num_slots {
+                            let rt_tag = *vals.add(i + 1);
+                            if rt_tag != TAG_WEAK && is_cycle_capable_node(rt_tag, v) {
+                                return (true, inspected);
+                            }
+                        }
+                        i += 2;
+                        continue;
+                    } else if is_arc_tag(st) && st != TAG_WEAK {
+                        inspected = inspected.saturating_add(1);
+                        if v != 0 && is_cycle_capable_node(st, v) {
+                            return (true, inspected);
+                        }
+                    }
+                    i += 1;
+                }
+            }
+            (false, inspected)
+        }
+        TAG_LIST => {
+            let list = &*(ptr as *const TalqorList);
+            let len = (list.len.max(0) as usize).min(list.cap.max(0) as usize);
+            if list.has_tags() {
+                for i in 0..len {
+                    inspected = inspected.saturating_add(1);
+                    let ev = *list.data_ptr.add(i);
+                    let et = *list_tags_ptr(list).add(i) as i64;
+                    if ev != 0 && et != TAG_WEAK && is_cycle_capable_node(et, ev) {
+                        return (true, inspected);
+                    }
+                }
+            } else if is_cycle_capable_elem_tag(list.elem_tag) {
+                let et = list.elem_tag;
+                for i in 0..len {
+                    inspected = inspected.saturating_add(1);
+                    let ev = *list.data_ptr.add(i);
+                    if ev != 0 && is_cycle_capable_node(et, ev) {
+                        return (true, inspected);
+                    }
+                }
+            }
+            (false, inspected)
+        }
+        TAG_TUPLE => {
+            let tup = &*(ptr as *const TalqorTuple);
+            for (&et, &ev) in tup.tags.iter().zip(&tup.data) {
+                inspected = inspected.saturating_add(1);
+                if ev != 0 && et != TAG_WEAK && is_cycle_capable_node(et, ev) {
+                    return (true, inspected);
+                }
+            }
+            (false, inspected)
+        }
+        TAG_DICT => {
+            let dict = &*(ptr as *const TalqorDict);
+            for (&vt, &vv) in dict.value_tags.iter().zip(&dict.value_data) {
+                inspected = inspected.saturating_add(1);
+                if vv != 0 && vt != TAG_WEAK && is_cycle_capable_node(vt, vv) {
+                    return (true, inspected);
+                }
+            }
+            (false, inspected)
+        }
+        TAG_CLOSURE => {
+            let closure = &*(ptr as *const TalqorClosure);
+            for (&ct, &cv) in closure.capture_tags.iter().zip(&closure.captures) {
+                inspected = inspected.saturating_add(1);
+                if cv != 0 && ct != TAG_WEAK && is_cycle_capable_node(ct, cv) {
+                    return (true, inspected);
+                }
+            }
+            (false, inspected)
+        }
+        TAG_ITERATOR => {
+            let iter = &*(ptr as *const TalqorIterator);
+            inspected = 1;
+            if iter.list_ptr != 0 && is_cycle_capable_node(TAG_LIST, iter.list_ptr) {
+                (true, inspected)
+            } else {
+                (false, inspected)
+            }
+        }
+        TAG_TASK => {
+            let task = &*(ptr as *const TalqorTask);
+            inspected = inspected.saturating_add(1);
+            if task.result_val != 0
+                && task.result_tag != TAG_WEAK
+                && is_cycle_capable_node(task.result_tag, task.result_val)
+            {
+                return (true, inspected);
+            }
+            inspected = inspected.saturating_add(1);
+            if task.error_val != 0
+                && task.error_tag != TAG_WEAK
+                && is_cycle_capable_node(task.error_tag, task.error_val)
+            {
+                return (true, inspected);
+            }
+            for (&st, &sv) in task.local_ptr_tags.iter().zip(&task.local_ptr_values) {
+                inspected = inspected.saturating_add(1);
+                if sv != 0 && st != TAG_WEAK && is_cycle_capable_node(st, sv) {
+                    return (true, inspected);
+                }
+            }
+            inspected = inspected.saturating_add(1);
+            if task.awaiting != 0 {
+                return (true, inspected);
+            }
+            (false, inspected)
+        }
+        _ => (false, 0),
+    }
+}
+
 /// Returns `true` iff node `(tag, ptr)` has at least one outgoing strong edge into `V_cyc`
 /// (`deg^+_{G_cyc}(u) >= 1`), implementing the `P_r^{casc+}` filter of SPEC.md Theorem 4B.
 #[inline]
 unsafe fn has_strong_cycle_out_edge(tag: i64, ptr: usize) -> bool {
-    let mut found = false;
-    for_each_strong_cycle_edge(tag, ptr, |_, _| {
-        found = true;
-    });
-    found
+    has_strong_cycle_out_edge_counted(tag, ptr).0
 }
 
 unsafe fn unlink_white_node_slots(
@@ -8852,6 +10624,7 @@ unsafe fn unlink_white_node_slots(
 unsafe fn dealloc_white_node_shell(tag: i64, ptr: usize) -> usize {
     gc_counters_note_node_freed((tag, ptr));
     oracle_note_node_freed((tag, ptr));
+    live_cyc_note_node_freed((tag, ptr));
     note_arc_deallocation();
     match tag {
         TAG_OBJECT => {
@@ -9063,12 +10836,90 @@ fn rescue_black_csr(csr: &mut GcSubgraphCsr, profiling: bool) -> (usize, u64, Ve
     (live_count, rescue_edges, rescue_queue)
 }
 
+/// Verify the `W = C` invariant (`S_new ∪ S_old == LIVE_CYC_NODES`, `S_new ∩ S_old == ∅`, and
+/// `IN_WITNESS` header bits set on all members) for `--cycle-collector=sscc-alloc-reg`.
+/// Returns `(missing_from_w, extra_in_w, overlap_count)`.
+pub fn debug_verify_alloc_reg_w_equals_c() -> (usize, usize, usize) {
+    if !is_sscc_alloc_reg_mode(runtime_cycle_collector_mode()) || !live_cyc_tracking_enabled() {
+        return (0, 0, 0);
+    }
+    let (s_new_vec, s_old_vec): (Vec<(i64, usize)>, Vec<(i64, usize)>) = SSCC_STATE
+        .try_with(|s| {
+            let st = s.borrow();
+            (st.s_new.as_slice().to_vec(), st.s_old.as_slice().to_vec())
+        })
+        .unwrap_or_default();
+    let s_new_set: SsccKeySet = s_new_vec.iter().copied().collect();
+    let s_old_set: SsccKeySet = s_old_vec.iter().copied().collect();
+    let overlap_count = s_new_set.iter().filter(|k| s_old_set.contains(*k)).count();
+
+    let live_nodes: Vec<(i64, usize)> = LIVE_CYC_NODES
+        .try_with(|m| m.borrow().keys().copied().collect())
+        .unwrap_or_default();
+    let mut live_set: SsccKeySet = SsccKeySet::default();
+    let mut missing_from_w = 0usize;
+    let mut missing_sample: Vec<(i64, usize)> = Vec::new();
+    for k in live_nodes {
+        let rc = unsafe { current_strong_ref_count(k.0, k.1) };
+        let cyc = unsafe { is_cycle_capable_node(k.0, k.1 as i64) };
+        if rc > 0 && cyc {
+            live_set.insert(k);
+            let in_w = s_new_set.contains(&k) || s_old_set.contains(&k);
+            let hdr_buf = unsafe { is_node_gc_buffered(k.0, k.1 as i64) };
+            if !in_w || !hdr_buf {
+                missing_from_w += 1;
+                if missing_sample.len() < 8 {
+                    missing_sample.push(k);
+                }
+            }
+        }
+    }
+    let mut extra_in_w = 0usize;
+    let mut extra_sample: Vec<(i64, usize)> = Vec::new();
+    for &k in s_new_vec.iter().chain(s_old_vec.iter()) {
+        if !live_set.contains(&k) {
+            extra_in_w += 1;
+            if extra_sample.len() < 8 {
+                extra_sample.push(k);
+            }
+        }
+    }
+    if !verify_rescan_report_enabled() {
+        assert_eq!(
+            overlap_count, 0,
+            "sscc-alloc-reg W=C invariant failed: S_new ∩ S_old has {} overlapping node(s)",
+            overlap_count
+        );
+        assert_eq!(
+            missing_from_w, 0,
+            "sscc-alloc-reg W=C invariant failed: {} live cycle-capable object(s) missing from W (s_new={}, s_old={}, live_c={}, sample={:?})",
+            missing_from_w,
+            s_new_vec.len(),
+            s_old_vec.len(),
+            live_set.len(),
+            missing_sample,
+        );
+        assert_eq!(
+            extra_in_w, 0,
+            "sscc-alloc-reg W=C invariant failed: {} stale/extra witness(es) in W not in live C (s_new={}, s_old={}, live_c={}, sample={:?})",
+            extra_in_w,
+            s_new_vec.len(),
+            s_old_vec.len(),
+            live_set.len(),
+            extra_sample,
+        );
+    }
+    (missing_from_w, extra_in_w, overlap_count)
+}
+
 /// Independent non-mutating full-rescan postcondition verifier for Major GC
-/// (`TALQOR_SSCC_VERIFY_FULL_RESCAN`). Seeds from ALL surviving witnesses `S_new ∪ S_old`,
-/// executes independent Phases 1 + 2 (trial-RC & rescue) without mutating any witness buffer
-/// or header bit, and asserts `reclaimed_extra == 0` (zero unreachable white cyclic nodes remain).
+/// (`TALQOR_SSCC_VERIFY_FULL_RESCAN` / `TALQOR_VERIFY_RESCAN_REPORT_JSON`).
+/// Seeds from ALL surviving witnesses `S_new ∪ S_old` PLUS all tracked live cycle-capable objects
+/// `LIVE_CYC_NODES` (catching both dirty-seed omissions and missing-witness leaks under unsafe
+/// hazard modes), executes independent Phases 1 + 2 (trial-RC & rescue) without mutating any
+/// witness buffer or header bit, and verifies `reclaimed_extra == 0`.
 fn verify_sscc_major_full_rescan() {
-    let (all_witnesses, s_new_len, s_old_len) = SSCC_STATE
+    let (mut all_seeds, s_new_len, s_old_len) = SSCC_STATE
         .try_with(|s| {
             let st = s.borrow();
             let sn = st.s_new.as_slice();
@@ -9079,8 +10930,24 @@ fn verify_sscc_major_full_rescan() {
             (combined, sn.len(), so.len())
         })
         .unwrap_or_default();
+    if live_cyc_tracking_enabled() {
+        let mut seen: SsccKeySet = all_seeds.iter().copied().collect();
+        let _ = LIVE_CYC_NODES.try_with(|m| {
+            for &k in m.borrow().keys() {
+                if seen.insert(k) {
+                    all_seeds.push(k);
+                }
+            }
+        });
+    }
+    let (alloc_reg_missing, alloc_reg_extra, alloc_reg_overlap) =
+        if is_sscc_alloc_reg_mode(runtime_cycle_collector_mode()) {
+            debug_verify_alloc_reg_w_equals_c()
+        } else {
+            (0, 0, 0)
+        };
     let res = verify_full_rescan_independent(
-        &all_witnesses,
+        &all_seeds,
         |(tag, ptr)| unsafe { current_strong_ref_count(tag, ptr) },
         |(tag, ptr)| unsafe { is_cycle_capable_node(tag, ptr as i64) },
         |(tag, ptr), visit| unsafe {
@@ -9088,6 +10955,22 @@ fn verify_sscc_major_full_rescan() {
         },
     );
     note_sscc_verify_full_rescan_run();
+    let reclaimed_extra = res.white_nodes.len();
+    if verify_rescan_report_enabled() {
+        verify_rescan_report_record(
+            reclaimed_extra,
+            res.dangling_witnesses.len(),
+            res.underflow_nodes.len(),
+            res.nodes_visited,
+            res.live_count,
+            s_new_len,
+            s_old_len,
+            alloc_reg_missing,
+            alloc_reg_extra,
+            alloc_reg_overlap,
+        );
+        return;
+    }
     assert!(
         res.dangling_witnesses.is_empty(),
         "TALQOR_SSCC_VERIFY_FULL_RESCAN failed: {} dangling witness(es) with rc <= 0 after Major GC (sample={:?}, s_new={}, s_old={})",
@@ -9104,7 +10987,6 @@ fn verify_sscc_major_full_rescan() {
         s_new_len,
         s_old_len,
     );
-    let reclaimed_extra = res.white_nodes.len();
     assert_eq!(
         reclaimed_extra,
         0,
@@ -9154,7 +11036,13 @@ fn run_sscc_collect_with_trigger(is_major: bool, trigger: GcTriggerKind) -> i64 
         })
         .unwrap_or(false);
     if !has_work {
-        if is_major && runtime_sscc_verify_full_rescan() {
+        if hazard_shadow_enabled() {
+            hazard_shadow_check_cycles_on_live_heap();
+        }
+        if is_major && trigger != GcTriggerKind::ExitCleanup && snapshot_decomp_enabled() {
+            run_snapshot_decomp_at_major_safepoint();
+        }
+        if is_major && (runtime_sscc_verify_full_rescan() || verify_rescan_report_enabled()) {
             verify_sscc_major_full_rescan();
         }
         return 0;
@@ -9169,10 +11057,24 @@ fn run_sscc_collect_with_trigger(is_major: bool, trigger: GcTriggerKind) -> i64 
     IN_GC.with(|g| g.set(true));
     let _gc_guard = InGcGuard;
 
+    // Pre-GC non-destructive Fix-5A diagnostics execute strictly BEFORE starting `gc_start`
+    // so offline simulation / shadow checks never inflate `collection_pauses_ns`.
+    if hazard_shadow_enabled() {
+        hazard_shadow_check_cycles_on_live_heap();
+    }
+    if snapshot_decomp_enabled() {
+        if is_major && trigger != GcTriggerKind::ExitCleanup {
+            run_snapshot_decomp_at_major_safepoint();
+        } else if !is_major {
+            snapshot_decomp_simulate_minor_step();
+        }
+    }
+
     let profiling = runtime_counters_enabled();
     let round_log = gc_round_log_enabled();
+    let pause_log = pause_log_enabled();
     let track_stats = profiling || round_log;
-    let gc_start = if track_stats {
+    let gc_start = if track_stats || pause_log {
         Some(Instant::now())
     } else {
         None
@@ -9303,6 +11205,9 @@ fn run_sscc_collect_with_trigger(is_major: bool, trigger: GcTriggerKind) -> i64 
             GC_MAX_PAUSE_NS.fetch_max(ns, Ordering::Relaxed);
             record_gc_pause_ns(ns, trigger.is_midrun());
         }
+        if pause_log {
+            pause_log_record_collection(ns, is_major, trigger == GcTriggerKind::ExitCleanup);
+        }
         ns
     } else {
         0
@@ -9366,8 +11271,11 @@ fn run_sscc_collect_with_trigger(is_major: bool, trigger: GcTriggerKind) -> i64 
             minor_thr_after,
         );
     }
-    if is_major && runtime_sscc_verify_full_rescan() {
+    let verify_active = runtime_sscc_verify_full_rescan() || verify_rescan_report_enabled();
+    if is_major && verify_active {
         verify_sscc_major_full_rescan();
+    } else if !is_major && verify_active && is_sscc_alloc_reg_mode(runtime_cycle_collector_mode()) {
+        let _ = debug_verify_alloc_reg_w_equals_c();
     }
     if oracle_enabled() {
         let step_id = ORACLE_LAST_STEP_ID.try_with(Cell::get).unwrap_or(0);
@@ -9406,13 +11314,14 @@ fn run_sscc_collect_csr_rounds(
     let track_stats = profiling || round_log;
     let mut round_idx: usize = 0;
     let mut pending_dirty_seeds: Vec<(i64, usize)> = Vec::new();
-    let compress_fvs = runtime_sscc_compress_fvs();
+    let is_alloc_reg = is_sscc_alloc_reg_mode(runtime_cycle_collector_mode());
+    let compress_fvs = !is_alloc_reg && runtime_sscc_compress_fvs();
     let cascade_mode = runtime_sscc_cascade_mode();
     let cascade_full_drain = cascade_mode == SSCC_CASCADE_FULL_DRAIN;
 
     loop {
-        let effective_compress = SSCC_STATE
-            .with(|s| s.borrow().effective_compress_scc(runtime_sscc_compress_scc()));
+        let effective_compress = !is_alloc_reg
+            && SSCC_STATE.with(|s| s.borrow().effective_compress_scc(runtime_sscc_compress_scc()));
         let full_major_drain =
             is_major && (round_idx == 0 || effective_compress || cascade_full_drain);
         let drained = SSCC_STATE.with(|s| {
@@ -9511,97 +11420,128 @@ fn run_sscc_collect_csr_rounds(
         }
 
         // Phase 2b: Iterative Tarjan SCC + optional Major-GC DFS-FVS directly on `GcSubgraphCsr`.
+        // Under `--cycle-collector=sscc-alloc-reg` (`W = C`), there are ZERO future store barriers,
+        // so EVERY surviving `MayCycle` node MUST remain in `S_OLD` (`IN_WITNESS = 1`, `IN_OLD = 1`).
         if live_count > 0 {
-            let tarjan_t0 = if profiling { Some(Instant::now()) } else { None };
-            let mut tarjan_stats = GcScanStats::default();
-            let cls = classify_live_sccs_csr(
-                &csr,
-                effective_compress,
-                compress_fvs,
-                is_major,
-                if track_stats {
-                    Some(&mut tarjan_stats)
-                } else {
-                    None
-                },
-            );
-
-            if track_stats {
-                if profiling {
-                    let promos = cls.promote_to_old.len() as u64;
+            if is_alloc_reg {
+                let mut promos: u64 = 0;
+                let peak = SSCC_STATE.with(|s| {
+                    let mut st = s.borrow_mut();
+                    for id in 0..csr.nodes.len() {
+                        if (csr.flags[id] & CSR_FLAG_LIVE) != 0 {
+                            let w = csr.nodes[id];
+                            if st.promote_to_old(w) {
+                                promos = promos.saturating_add(1);
+                            }
+                            unsafe {
+                                set_node_gc_buffered(w.0, w.1 as i64, true);
+                                set_node_in_old(w.0, w.1 as i64, true);
+                            }
+                        }
+                    }
+                    st.s_old_peak as u64
+                });
+                if profiling && promos > 0 {
                     WITNESS_RETAINED.fetch_add(promos, Ordering::Relaxed);
                     SSCC_WITNESS_PROMOTIONS.fetch_add(promos, Ordering::Relaxed);
-                    SSCC_WITNESS_ACYCLIC_DISCARDS
-                        .fetch_add(cls.acyclic_discard.len() as u64, Ordering::Relaxed);
-                    SSCC_WITNESS_COMPRESSED_DISCARDS
-                        .fetch_add(cls.compressed_discard.len() as u64, Ordering::Relaxed);
-                    SSCC_WITNESS_REMOVED_FROM_OLD
-                        .fetch_add(cls.remove_from_old.len() as u64, Ordering::Relaxed);
-                    if tarjan_stats.fvs_sccs_replaced > 0 {
-                        SSCC_FVS_SCCS_REPLACED
-                            .fetch_add(tarjan_stats.fvs_sccs_replaced, Ordering::Relaxed);
-                        SSCC_FVS_WITNESSES_SAVED
-                            .fetch_add(tarjan_stats.fvs_witnesses_saved, Ordering::Relaxed);
-                    }
-                    round_temp_allocs =
-                        round_temp_allocs.saturating_add(tarjan_stats.temp_allocations);
-                    round_temp_bytes = round_temp_bytes.saturating_add(tarjan_stats.temp_bytes);
                 }
-                p2b_nodes = tarjan_stats.nodes_visited;
-                p2b_edges = tarjan_stats.edges_visited;
-                round_nodes = round_nodes.saturating_add(p2b_nodes);
-                round_edges = round_edges.saturating_add(p2b_edges);
-            }
+                counter_max(&SSCC_S_OLD_PEAK, peak);
+            } else {
+                let tarjan_t0 = if profiling { Some(Instant::now()) } else { None };
+                let mut tarjan_stats = GcScanStats::default();
+                let cls = classify_live_sccs_csr(
+                    &csr,
+                    effective_compress,
+                    compress_fvs,
+                    is_major,
+                    if track_stats {
+                        Some(&mut tarjan_stats)
+                    } else {
+                        None
+                    },
+                );
 
-            let peak = SSCC_STATE.with(|s| {
-                let mut st = s.borrow_mut();
-                for &w in &cls.promote_to_old {
-                    st.promote_to_old(w);
-                    unsafe {
-                        set_node_gc_buffered(w.0, w.1 as i64, true);
-                        set_node_in_old(w.0, w.1 as i64, true);
+                if track_stats {
+                    if profiling {
+                        let promos = cls.promote_to_old.len() as u64;
+                        WITNESS_RETAINED.fetch_add(promos, Ordering::Relaxed);
+                        SSCC_WITNESS_PROMOTIONS.fetch_add(promos, Ordering::Relaxed);
+                        SSCC_WITNESS_ACYCLIC_DISCARDS
+                            .fetch_add(cls.acyclic_discard.len() as u64, Ordering::Relaxed);
+                        SSCC_WITNESS_COMPRESSED_DISCARDS
+                            .fetch_add(cls.compressed_discard.len() as u64, Ordering::Relaxed);
+                        SSCC_WITNESS_REMOVED_FROM_OLD
+                            .fetch_add(cls.remove_from_old.len() as u64, Ordering::Relaxed);
+                        if tarjan_stats.fvs_sccs_replaced > 0 {
+                            SSCC_FVS_SCCS_REPLACED
+                                .fetch_add(tarjan_stats.fvs_sccs_replaced, Ordering::Relaxed);
+                            SSCC_FVS_WITNESSES_SAVED
+                                .fetch_add(tarjan_stats.fvs_witnesses_saved, Ordering::Relaxed);
+                        }
+                        round_temp_allocs =
+                            round_temp_allocs.saturating_add(tarjan_stats.temp_allocations);
+                        round_temp_bytes = round_temp_bytes.saturating_add(tarjan_stats.temp_bytes);
                     }
+                    p2b_nodes = tarjan_stats.nodes_visited;
+                    p2b_edges = tarjan_stats.edges_visited;
+                    round_nodes = round_nodes.saturating_add(p2b_nodes);
+                    round_edges = round_edges.saturating_add(p2b_edges);
                 }
-                for &w in &cls.remove_from_old {
-                    let _ = st.s_old.remove(w);
-                    unsafe {
-                        set_node_gc_buffered(w.0, w.1 as i64, false);
-                        set_node_in_old(w.0, w.1 as i64, false);
-                    }
-                }
-                st.s_old_peak as u64
-            });
-            counter_max(&SSCC_S_OLD_PEAK, peak);
 
-            if effective_compress {
-                for &w in &cls.mark_compressed {
-                    unsafe {
-                        set_node_in_compressed_scc(w.0, w.1 as i64, true);
-                    }
-                }
-                for &w in &cls.clear_compressed {
-                    unsafe {
-                        set_node_in_compressed_scc(w.0, w.1 as i64, false);
-                    }
-                }
-            }
-
-            if runtime_sscc_diag_cycles() {
-                SSCC_DIAG.with(|d| {
-                    let mut reg = d.borrow_mut();
-                    for &w in &cls.acyclic_discard {
-                        reg.remove_witness(w);
-                    }
-                    for &w in &cls.compressed_discard {
-                        reg.remove_witness(w);
+                let peak = SSCC_STATE.with(|s| {
+                    let mut st = s.borrow_mut();
+                    for &w in &cls.promote_to_old {
+                        st.promote_to_old(w);
+                        unsafe {
+                            set_node_gc_buffered(w.0, w.1 as i64, true);
+                            set_node_in_old(w.0, w.1 as i64, true);
+                        }
                     }
                     for &w in &cls.remove_from_old {
-                        reg.remove_witness(w);
+                        let _ = st.s_old.remove(w);
+                        unsafe {
+                            set_node_gc_buffered(w.0, w.1 as i64, false);
+                            set_node_in_old(w.0, w.1 as i64, false);
+                        }
                     }
+                    st.s_old_peak as u64
                 });
-            }
-            if let Some(t0) = tarjan_t0 {
-                TARJAN_TIME_NS.fetch_add(elapsed_ns_u64(t0), Ordering::Relaxed);
+                counter_max(&SSCC_S_OLD_PEAK, peak);
+
+                if hazard_shadow_enabled() && !cls.acyclic_discard.is_empty() {
+                    hazard_shadow_note_acyclic_discard(&cls.acyclic_discard);
+                }
+
+                if effective_compress {
+                    for &w in &cls.mark_compressed {
+                        unsafe {
+                            set_node_in_compressed_scc(w.0, w.1 as i64, true);
+                        }
+                    }
+                    for &w in &cls.clear_compressed {
+                        unsafe {
+                            set_node_in_compressed_scc(w.0, w.1 as i64, false);
+                        }
+                    }
+                }
+
+                if runtime_sscc_diag_cycles() {
+                    SSCC_DIAG.with(|d| {
+                        let mut reg = d.borrow_mut();
+                        for &w in &cls.acyclic_discard {
+                            reg.remove_witness(w);
+                        }
+                        for &w in &cls.compressed_discard {
+                            reg.remove_witness(w);
+                        }
+                        for &w in &cls.remove_from_old {
+                            reg.remove_witness(w);
+                        }
+                    });
+                }
+                if let Some(t0) = tarjan_t0 {
+                    TARJAN_TIME_NS.fetch_add(elapsed_ns_u64(t0), Ordering::Relaxed);
+                }
             }
         }
 
@@ -9728,9 +11668,35 @@ fn run_sscc_collect_csr_rounds(
                 }
             });
             if cascade_mode == SSCC_CASCADE_DIRTY_SEED && !pending_dirty_seeds.is_empty() {
+                let track_filter = profiling || pause_log_enabled();
+                let filter_t0 = if track_filter {
+                    Some(Instant::now())
+                } else {
+                    None
+                };
+                let mut checked: u64 = 0;
+                let mut edges_inspected: u64 = 0;
+                let mut kept: u64 = 0;
                 pending_dirty_seeds.retain(|&(tag, ptr)| unsafe {
-                    current_strong_ref_count(tag, ptr) > 0 && has_strong_cycle_out_edge(tag, ptr)
+                    if current_strong_ref_count(tag, ptr) <= 0 {
+                        return false;
+                    }
+                    if track_filter {
+                        checked = checked.saturating_add(1);
+                        let (has_out, inspected) = has_strong_cycle_out_edge_counted(tag, ptr);
+                        edges_inspected = edges_inspected.saturating_add(inspected);
+                        if has_out {
+                            kept = kept.saturating_add(1);
+                        }
+                        has_out
+                    } else {
+                        has_strong_cycle_out_edge(tag, ptr)
+                    }
                 });
+                if let Some(t0) = filter_t0 {
+                    let filter_ns = elapsed_ns_u64(t0);
+                    record_narrow_outdeg_filter_stats(checked, edges_inspected, kept, filter_ns);
+                }
             }
         } else {
             for &(ext_tag, ext_ptr) in &external_releases {
@@ -9799,6 +11765,7 @@ fn run_sscc_collect_legacy_rounds(
     let (profiling, round_log) = (false, false);
     let mut outcome = GcCollectOutcome::default();
     let track_stats = profiling || round_log;
+    let is_alloc_reg = is_sscc_alloc_reg_mode(runtime_cycle_collector_mode());
 
     // R5: Unbounded fixed-point cascade on major (terminates strictly as `white_nodes.len() >= 1`).
     loop {
@@ -9951,97 +11918,124 @@ fn run_sscc_collect_legacy_rounds(
         }
 
         // Phase 2b: Iterative Tarjan SCC survivor classification (Guardrail C).
+        // Under `--cycle-collector=sscc-alloc-reg` (`W = C`), preserve ALL live nodes in `S_OLD`.
         if !live_set.is_empty() {
-            let tarjan_t0 = if profiling { Some(Instant::now()) } else { None };
-            let mut tarjan_stats = GcScanStats::default();
-            let effective_compress = SSCC_STATE
-                .with(|s| s.borrow().effective_compress_scc(runtime_sscc_compress_scc()));
-            let cls = classify_live_sccs_with_stats(
-                &drained,
-                &live_set,
-                |k| SSCC_STATE.with(|s| s.borrow().s_old.contains(k)),
-                |node, visit| unsafe {
-                    for_each_strong_cycle_edge(node.0, node.1, |wt, wp| visit((wt, wp)));
-                },
-                effective_compress,
-                is_major,
-                if track_stats {
-                    Some(&mut tarjan_stats)
-                } else {
-                    None
-                },
-            );
-
-            if track_stats {
-                if profiling {
-                    let promos = cls.promote_to_old.len() as u64;
+            if is_alloc_reg {
+                let mut promos: u64 = 0;
+                let peak = SSCC_STATE.with(|s| {
+                    let mut st = s.borrow_mut();
+                    for &w in &live_set {
+                        if st.promote_to_old(w) {
+                            promos = promos.saturating_add(1);
+                        }
+                        unsafe {
+                            set_node_gc_buffered(w.0, w.1 as i64, true);
+                            set_node_in_old(w.0, w.1 as i64, true);
+                        }
+                    }
+                    st.s_old_peak as u64
+                });
+                if profiling && promos > 0 {
                     WITNESS_RETAINED.fetch_add(promos, Ordering::Relaxed);
                     SSCC_WITNESS_PROMOTIONS.fetch_add(promos, Ordering::Relaxed);
-                    SSCC_WITNESS_ACYCLIC_DISCARDS
-                        .fetch_add(cls.acyclic_discard.len() as u64, Ordering::Relaxed);
-                    SSCC_WITNESS_COMPRESSED_DISCARDS
-                        .fetch_add(cls.compressed_discard.len() as u64, Ordering::Relaxed);
-                    SSCC_WITNESS_REMOVED_FROM_OLD
-                        .fetch_add(cls.remove_from_old.len() as u64, Ordering::Relaxed);
-                    round_temp_allocs =
-                        round_temp_allocs.saturating_add(tarjan_stats.temp_allocations);
-                    round_temp_bytes = round_temp_bytes.saturating_add(tarjan_stats.temp_bytes);
                 }
-                p2b_nodes = tarjan_stats.nodes_visited;
-                p2b_edges = tarjan_stats.edges_visited;
-                round_nodes = round_nodes.saturating_add(p2b_nodes);
-                round_edges = round_edges.saturating_add(p2b_edges);
-            }
+                counter_max(&SSCC_S_OLD_PEAK, peak);
+            } else {
+                let tarjan_t0 = if profiling { Some(Instant::now()) } else { None };
+                let mut tarjan_stats = GcScanStats::default();
+                let effective_compress = SSCC_STATE
+                    .with(|s| s.borrow().effective_compress_scc(runtime_sscc_compress_scc()));
+                let cls = classify_live_sccs_with_stats(
+                    &drained,
+                    &live_set,
+                    |k| SSCC_STATE.with(|s| s.borrow().s_old.contains(k)),
+                    |node, visit| unsafe {
+                        for_each_strong_cycle_edge(node.0, node.1, |wt, wp| visit((wt, wp)));
+                    },
+                    effective_compress,
+                    is_major,
+                    if track_stats {
+                        Some(&mut tarjan_stats)
+                    } else {
+                        None
+                    },
+                );
 
-            let peak = SSCC_STATE.with(|s| {
-                let mut st = s.borrow_mut();
-                for &w in &cls.promote_to_old {
-                    st.promote_to_old(w);
-                    unsafe {
-                        set_node_gc_buffered(w.0, w.1 as i64, true);
-                        set_node_in_old(w.0, w.1 as i64, true);
+                if track_stats {
+                    if profiling {
+                        let promos = cls.promote_to_old.len() as u64;
+                        WITNESS_RETAINED.fetch_add(promos, Ordering::Relaxed);
+                        SSCC_WITNESS_PROMOTIONS.fetch_add(promos, Ordering::Relaxed);
+                        SSCC_WITNESS_ACYCLIC_DISCARDS
+                            .fetch_add(cls.acyclic_discard.len() as u64, Ordering::Relaxed);
+                        SSCC_WITNESS_COMPRESSED_DISCARDS
+                            .fetch_add(cls.compressed_discard.len() as u64, Ordering::Relaxed);
+                        SSCC_WITNESS_REMOVED_FROM_OLD
+                            .fetch_add(cls.remove_from_old.len() as u64, Ordering::Relaxed);
+                        round_temp_allocs =
+                            round_temp_allocs.saturating_add(tarjan_stats.temp_allocations);
+                        round_temp_bytes = round_temp_bytes.saturating_add(tarjan_stats.temp_bytes);
                     }
+                    p2b_nodes = tarjan_stats.nodes_visited;
+                    p2b_edges = tarjan_stats.edges_visited;
+                    round_nodes = round_nodes.saturating_add(p2b_nodes);
+                    round_edges = round_edges.saturating_add(p2b_edges);
                 }
-                for &w in &cls.remove_from_old {
-                    let _ = st.s_old.remove(w);
-                    unsafe {
-                        set_node_gc_buffered(w.0, w.1 as i64, false);
-                        set_node_in_old(w.0, w.1 as i64, false);
-                    }
-                }
-                st.s_old_peak as u64
-            });
-            counter_max(&SSCC_S_OLD_PEAK, peak);
 
-            if effective_compress {
-                for &w in &cls.mark_compressed {
-                    unsafe {
-                        set_node_in_compressed_scc(w.0, w.1 as i64, true);
-                    }
-                }
-                for &w in &cls.clear_compressed {
-                    unsafe {
-                        set_node_in_compressed_scc(w.0, w.1 as i64, false);
-                    }
-                }
-            }
-
-            if runtime_sscc_diag_cycles() {
-                SSCC_DIAG.with(|d| {
-                    let mut reg = d.borrow_mut();
-                    for &w in &cls.acyclic_discard {
-                        reg.remove_witness(w);
-                    }
-                    for &w in &cls.compressed_discard {
-                        reg.remove_witness(w);
+                let peak = SSCC_STATE.with(|s| {
+                    let mut st = s.borrow_mut();
+                    for &w in &cls.promote_to_old {
+                        st.promote_to_old(w);
+                        unsafe {
+                            set_node_gc_buffered(w.0, w.1 as i64, true);
+                            set_node_in_old(w.0, w.1 as i64, true);
+                        }
                     }
                     for &w in &cls.remove_from_old {
-                        reg.remove_witness(w);
+                        let _ = st.s_old.remove(w);
+                        unsafe {
+                            set_node_gc_buffered(w.0, w.1 as i64, false);
+                            set_node_in_old(w.0, w.1 as i64, false);
+                        }
                     }
+                    st.s_old_peak as u64
                 });
-            }
-            if let Some(t0) = tarjan_t0 {
-                TARJAN_TIME_NS.fetch_add(elapsed_ns_u64(t0), Ordering::Relaxed);
+                counter_max(&SSCC_S_OLD_PEAK, peak);
+
+                if hazard_shadow_enabled() && !cls.acyclic_discard.is_empty() {
+                    hazard_shadow_note_acyclic_discard(&cls.acyclic_discard);
+                }
+
+                if effective_compress {
+                    for &w in &cls.mark_compressed {
+                        unsafe {
+                            set_node_in_compressed_scc(w.0, w.1 as i64, true);
+                        }
+                    }
+                    for &w in &cls.clear_compressed {
+                        unsafe {
+                            set_node_in_compressed_scc(w.0, w.1 as i64, false);
+                        }
+                    }
+                }
+
+                if runtime_sscc_diag_cycles() {
+                    SSCC_DIAG.with(|d| {
+                        let mut reg = d.borrow_mut();
+                        for &w in &cls.acyclic_discard {
+                            reg.remove_witness(w);
+                        }
+                        for &w in &cls.compressed_discard {
+                            reg.remove_witness(w);
+                        }
+                        for &w in &cls.remove_from_old {
+                            reg.remove_witness(w);
+                        }
+                    });
+                }
+                if let Some(t0) = tarjan_t0 {
+                    TARJAN_TIME_NS.fetch_add(elapsed_ns_u64(t0), Ordering::Relaxed);
+                }
             }
         }
 
@@ -10410,7 +12404,8 @@ fn run_br_collect_with_trigger(trigger: GcTriggerKind) -> i64 {
 
     let profiling = runtime_counters_enabled();
     let round_log = gc_round_log_enabled();
-    let gc_start = if profiling || round_log {
+    let pause_log = pause_log_enabled();
+    let gc_start = if profiling || round_log || pause_log {
         Some(Instant::now())
     } else {
         None
@@ -10452,6 +12447,9 @@ fn run_br_collect_with_trigger(trigger: GcTriggerKind) -> i64 {
             GC_TIME_NS.fetch_add(ns, Ordering::Relaxed);
             GC_MAX_PAUSE_NS.fetch_max(ns, Ordering::Relaxed);
             record_gc_pause_ns(ns, trigger.is_midrun());
+        }
+        if pause_log {
+            pause_log_record_collection(ns, true, trigger == GcTriggerKind::ExitCleanup);
         }
         ns
     } else {
@@ -10518,8 +12516,8 @@ fn run_br_collect_with_trigger(trigger: GcTriggerKind) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn talqor_gc_collect() -> i64 {
-    // R5: Dispatch SSCC before checking `PURPLE_COUNT` (always 0 under SSCC).
-    if runtime_cycle_collector_mode() == CYCLE_COLLECTOR_SSCC {
+    // R5: Dispatch SSCC before checking `PURPLE_COUNT` (always 0 under SSCC / SSCC-AllocReg).
+    if is_sscc_family_mode(runtime_cycle_collector_mode()) {
         return run_sscc_collect_with_trigger(true, GcTriggerKind::Explicit);
     }
     run_br_collect_with_trigger(GcTriggerKind::Explicit)
@@ -10529,7 +12527,7 @@ pub extern "C" fn talqor_gc_collect() -> i64 {
 /// Categorized cleanly into `gc_exit_cleanup_*` counters and `"trigger":"exit"` round logs.
 #[no_mangle]
 pub extern "C" fn talqor_gc_collect_exit_cleanup() -> i64 {
-    if runtime_cycle_collector_mode() == CYCLE_COLLECTOR_SSCC {
+    if is_sscc_family_mode(runtime_cycle_collector_mode()) {
         return run_sscc_collect_with_trigger(true, GcTriggerKind::ExitCleanup);
     }
     run_br_collect_with_trigger(GcTriggerKind::ExitCleanup)
@@ -10943,15 +12941,24 @@ fn run_under_release_depth_guard(f: impl FnOnce()) {
             cur
         })
         .unwrap_or(1);
+    let cascade_timer = if depth_on_entry == 0 && pause_log_enabled() {
+        Some((Instant::now(), IN_GC.try_with(Cell::get).unwrap_or(false)))
+    } else {
+        None
+    };
     {
         let _guard = ReleaseDepthGuard;
         f();
+    }
+    if let Some((t0, in_gc)) = cascade_timer {
+        let ns = elapsed_ns_u64(t0);
+        pause_log_record_cascade_release(ns, in_gc);
     }
     if depth_on_entry == 0
         && !unified_gc_budget_active()
         && !IN_GC.try_with(Cell::get).unwrap_or(true)
     {
-        if runtime_cycle_collector_mode() == CYCLE_COLLECTOR_SSCC {
+        if is_sscc_family_mode(runtime_cycle_collector_mode()) {
             // Axiom A1: `drain_released_worklist` may execute inside mu_4 of a heap store
             // BEFORE mu_5 (`talqor_sscc_record_witness`) restores (I5) DFVS. Strictly forbid
             // direct GC invocation here; latch `PENDING_GC_KIND` (`Major` dominates `Minor`)
@@ -10982,7 +12989,7 @@ fn run_under_release_depth_guard(f: impl FnOnce()) {
 #[cold]
 #[inline(never)]
 unsafe fn buffer_object_purple_or_mark_acyclic(ptr: i64) {
-    debug_assert_ne!(runtime_cycle_collector_mode(), CYCLE_COLLECTOR_SSCC);
+    debug_assert!(!is_sscc_family_mode(runtime_cycle_collector_mode()));
     counter_inc(&WITNESS_CHECKS);
     if !is_cycle_capable_node(TAG_OBJECT, ptr) {
         (*(ptr as *mut TalqorObjectHeader)).vtable_ptr |= HDR_VTABLE_FLAG_ACYCLIC;
@@ -11377,7 +13384,7 @@ unsafe fn drain_released_worklist(initial_tag: i64, initial_ptr: i64) {
         prev: prev_tracking,
         active: narrow_active,
     };
-    let is_sscc = runtime_cycle_collector_mode() == CYCLE_COLLECTOR_SSCC;
+    let is_sscc = is_sscc_family_mode(runtime_cycle_collector_mode());
     run_under_release_depth_guard(|| {
         let mut worklist: Vec<(i64, i64)> = Vec::new();
         let mut current = Some((initial_tag, initial_ptr));
@@ -11628,7 +13635,7 @@ unsafe fn destroy_released_object(ptr: i64) {
 #[cold]
 #[inline(never)]
 unsafe fn buffer_list_purple(ptr: i64) {
-    debug_assert_ne!(runtime_cycle_collector_mode(), CYCLE_COLLECTOR_SSCC);
+    debug_assert!(!is_sscc_family_mode(runtime_cycle_collector_mode()));
     counter_inc(&WITNESS_CHECKS);
     (*(ptr as *mut TalqorList)).set_gc_buffered(true);
     insert_purple_root_and_maybe_collect((TAG_LIST, ptr as usize));
@@ -11672,7 +13679,7 @@ unsafe fn destroy_released_weak(ptr: i64) {
 #[cold]
 #[inline(never)]
 fn release_other_arc_tag(tag: i64, ptr: i64, skip_purple_on_br: bool) {
-    let is_sscc = runtime_cycle_collector_mode() == CYCLE_COLLECTOR_SSCC;
+    let is_sscc = is_sscc_family_mode(runtime_cycle_collector_mode());
     match tag {
         TAG_TUPLE => {
             let (rc_after, already_buffered) = unsafe {
@@ -11953,7 +13960,7 @@ fn talqor_arc_release_impl(tag: i64, ptr: i64, skip_purple_on_br: bool) {
                 (header.ref_count, header.vtable_ptr)
             };
             if rc_after > 0 {
-                let is_sscc = runtime_cycle_collector_mode() == CYCLE_COLLECTOR_SSCC;
+                let is_sscc = is_sscc_family_mode(runtime_cycle_collector_mode());
                 if runtime_counters_enabled() {
                     let is_cc = unsafe { is_cycle_capable_node(TAG_OBJECT, ptr) };
                     note_decref_nonzero_enabled(is_cc);
@@ -11996,7 +14003,7 @@ fn talqor_arc_release_impl(tag: i64, ptr: i64, skip_purple_on_br: bool) {
                 (list.ref_count, list.flags, skip)
             };
             if rc_after > 0 {
-                let is_sscc = runtime_cycle_collector_mode() == CYCLE_COLLECTOR_SSCC;
+                let is_sscc = is_sscc_family_mode(runtime_cycle_collector_mode());
                 if runtime_counters_enabled() {
                     let is_cc = unsafe { is_cycle_capable_node(TAG_LIST, ptr) };
                     note_decref_nonzero_enabled(is_cc);
@@ -13161,8 +15168,7 @@ fn talqor_task_object(
 fn finalize_task_alloc(task: TalqorTask) -> i64 {
     let alloc_bytes = task_allocation_bytes(task.local_i64_len, task.local_f64_len);
     let raw = Box::into_raw(Box::new(task)) as usize;
-    oracle_note_node_alloc(TAG_TASK, raw);
-    inc_live_cycle_capable_bytes(alloc_bytes);
+    note_cycle_capable_alloc(TAG_TASK, raw, alloc_bytes);
     raw as i64
 }
 
@@ -13486,6 +15492,9 @@ pub extern "C" fn talqor_task_propagate_error(task_ptr: i64) {
     }
     // R7: `propagate_error` writes `error_val` directly without a compiled store barrier.
     if new_err_val != 0 && is_cycle_capable_elem_tag(new_err_tag) {
+        if hazard_shadow_enabled() {
+            hazard_shadow_note_runtime_witness(TAG_TASK, task_ptr);
+        }
         talqor_sscc_record_witness(TAG_TASK, task_ptr);
     }
 }
@@ -13572,6 +15581,9 @@ pub extern "C" fn talqor_task_await_result(task_ptr: i64, out_i64: i64) -> i64 {
             sscc_release_old_from_container(was_compressed, TAG_TASK, prev);
         }
         if new_err_val != 0 && is_cycle_capable_elem_tag(new_err_tag) {
+            if hazard_shadow_enabled() {
+                hazard_shadow_note_runtime_witness(TAG_TASK, task_ptr);
+            }
             talqor_sscc_record_witness(TAG_TASK, task_ptr);
         }
         TASK_ERROR

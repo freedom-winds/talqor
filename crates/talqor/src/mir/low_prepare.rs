@@ -27,9 +27,10 @@ use crate::mir::low::{
 };
 use crate::mir::mid::{MidEffectId, MidFunction, MidOperandKind, MidValueDefinition, MidValueId};
 use crate::mir::opt::{
-    analyze_and_attach_witnesses, analyze_br_live_root_filtered_releases, audit_function_tcb,
-    compute_type_sccs, BrLiveRootFilterStats, MidBceProof, MidBoundsUpperSource, SiteTcbAudit,
-    TypeSccGraph, RULE_BIT_DIFFSCC, RULE_BIT_FRESH, RULE_BIT_LEAF, RULE_BIT_UNIQUE,
+    analyze_and_attach_witnesses_with_hazards, analyze_br_live_root_filtered_releases,
+    audit_function_tcb, compute_type_sccs, BrLiveRootFilterStats, MidBceProof,
+    MidBoundsUpperSource, SiteTcbAudit, TypeSccGraph, RULE_BIT_DIFFSCC, RULE_BIT_FRESH,
+    RULE_BIT_LEAF, RULE_BIT_UNIQUE,
 };
 use crate::mir::{
     BlockId, LocalId, MirBlock, MirFieldStorageKind, MirFunction, MirModule, MirOperand,
@@ -93,6 +94,8 @@ pub struct LowModule {
     pub call_abis: ModuleCallAbiMap,
     pub witness_sites: Vec<LowWitnessSiteDesc>,
     pub sscc_compile_stats: SsccCompileStats,
+    /// Per-`site_id` static hazard flags (`HAZARD_SITE_*`) populated when `--sscc-hazard-shadow` is active.
+    pub hazard_site_flags: Vec<u64>,
 }
 
 impl LowModule {
@@ -204,6 +207,14 @@ impl Default for LowPrepareOptions {
     }
 }
 
+/// Phase Fix-5A Experiment 4 hazard instrumentation & deliberately unsafe ablation toggles
+/// for [`prepare_low_module_with_hazards`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LowPrepareHazardOptions {
+    pub sscc_unsafe_hazard: Option<crate::SsccUnsafeHazard>,
+    pub sscc_hazard_shadow: bool,
+}
+
 /// Lower and verify every function in `source` into a [`LowModule`] without mutating
 /// `source` or global codegen counters (callers such as `prepare_module_for_codegen`
 /// update cumulative counters; `summarize_module_for_codegen` inspects without mutating).
@@ -215,6 +226,24 @@ pub fn prepare_low_module(
     call_abis: Option<&ModuleCallAbiMap>,
     bce_proofs: Option<&BTreeMap<String, Vec<MidBceProof>>>,
     options: LowPrepareOptions,
+) -> Result<LowModule, String> {
+    prepare_low_module_with_hazards(
+        source,
+        call_abis,
+        bce_proofs,
+        options,
+        LowPrepareHazardOptions::default(),
+    )
+}
+
+/// Lower and verify every function in `source` into a [`LowModule`] with optional
+/// Phase Fix-5A Experiment 4 hazard shadow instrumentation or unsafe hazard mode.
+pub fn prepare_low_module_with_hazards(
+    source: &MirModule,
+    call_abis: Option<&ModuleCallAbiMap>,
+    bce_proofs: Option<&BTreeMap<String, Vec<MidBceProof>>>,
+    options: LowPrepareOptions,
+    hazard_options: LowPrepareHazardOptions,
 ) -> Result<LowModule, String> {
     verify_type_layouts(&source.type_layouts)
         .map_err(|err| format!("LowMIR type layout verification: {err}"))?;
@@ -251,11 +280,28 @@ pub fn prepare_low_module(
             call_abis,
             fn_bce,
             options,
+            hazard_options,
             &mut witness_sites,
         )?;
         sscc_compile_stats.merge(stats);
         functions.push(low);
     }
+
+    let hazard_site_flags = if hazard_options.sscc_hazard_shadow {
+        let mut table = vec![0u64; witness_sites.len()];
+        for func in &functions {
+            for (&(bid, ii), &flags) in &func.hazard_site_flags {
+                if let Some(&sid) = func.site_id_by_inst.get(&(bid, ii)) {
+                    if let Some(slot) = table.get_mut(sid as usize) {
+                        *slot = flags;
+                    }
+                }
+            }
+        }
+        table
+    } else {
+        Vec::new()
+    };
 
     Ok(LowModule {
         functions,
@@ -264,6 +310,7 @@ pub fn prepare_low_module(
         call_abis: call_abis.cloned().unwrap_or_default(),
         witness_sites,
         sscc_compile_stats,
+        hazard_site_flags,
     })
 }
 
@@ -386,6 +433,7 @@ fn prepare_single_function(
     call_abis: Option<&ModuleCallAbiMap>,
     fn_bce: Option<&[MidBceProof]>,
     options: LowPrepareOptions,
+    hazard_options: LowPrepareHazardOptions,
     witness_sites: &mut Vec<LowWitnessSiteDesc>,
 ) -> Result<(LowFunction, SsccCompileStats), String> {
     let (mid, mut low, _) = lower_function_pre_witness(
@@ -401,12 +449,14 @@ fn prepare_single_function(
     )?;
 
     let prev_proof_count = low.proofs.len();
-    let mut stats = analyze_and_attach_witnesses(
+    let mut stats = analyze_and_attach_witnesses_with_hazards(
         &mut low,
         &mid,
         sccs,
         call_abis,
         options.sscc_elision_mode,
+        hazard_options.sscc_unsafe_hazard,
+        hazard_options.sscc_hazard_shadow,
     )
     .map_err(|err| format!("LowMIR witness analysis '{}': {err}", orig_func.name))?;
 
@@ -414,11 +464,15 @@ fn prepare_single_function(
     // verify explicitly when zero proofs were appended so stack-slot, exit-cleanup, and
     // effect-chain rewrites are always checked.
     if low.proofs.len() == prev_proof_count {
-        low.verify()
+        low.verify_with_unsafe_hazard(hazard_options.sscc_unsafe_hazard)
             .map_err(|err| format!("LowMIR verification '{}': {err}", orig_func.name))?;
     }
 
-    index_proofs_and_witness_sites(&mut low, witness_sites, options.collect_all_witness_sites);
+    index_proofs_and_witness_sites(
+        &mut low,
+        witness_sites,
+        options.collect_all_witness_sites || hazard_options.sscc_hazard_shadow,
+    );
 
     // `#134` P4(a): account for inline-struct barrier sites in `stats.emitted` without
     // double-counting roots sharing a site_id or unfolded store sites already counted as

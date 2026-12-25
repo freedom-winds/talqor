@@ -1,4 +1,4 @@
-//! Production `LowVerifier` -> `SSCC/ProductionReplay.lean` exporter.
+//! Production `LowVerifier` -> `SSCC/ProductionReplay.lean` exporter (Stage A2.2).
 //!
 //! Lowers and verifies a real optimized [`MirModule`] through the production
 //! `low_prepare::prepare_low_module` pipeline (`lower_function_pre_witness` +
@@ -3968,7 +3968,7 @@ end SSCC.ProductionReplay"
 }
 
 // ===========================================================================
-// Batch Production Replay Engine, Exact CoreIR Mirror,
+// Phase A-fix-1 P1.05: Batch Production Replay Engine, Exact CoreIR Mirror,
 // 5-Class Adversarial Negative Counterexamples, and Compact Lean Batch Emitter
 // ===========================================================================
 
@@ -8400,6 +8400,8 @@ pub fn build_five_class_negative_counterexamples(
         bounds_proof_by_site: BTreeMap::new(),
         inline_struct_barriers: BTreeMap::new(),
         br_live_root_filtered_releases: BTreeSet::new(),
+        unsafe_hazard_elided_sites: BTreeSet::new(),
+        hazard_site_flags: BTreeMap::new(),
     };
     let mut c3_core = translate_low_function(&c3_low, &node_schema, None)?;
     recompute_core_dom_and_lin(&mut c3_core);
@@ -8567,6 +8569,8 @@ pub fn build_five_class_negative_counterexamples(
         bounds_proof_by_site: BTreeMap::new(),
         inline_struct_barriers: BTreeMap::new(),
         br_live_root_filtered_releases: BTreeSet::new(),
+        unsafe_hazard_elided_sites: BTreeSet::new(),
+        hazard_site_flags: BTreeMap::new(),
     };
     let mut c4_core = translate_low_function(&c4_low, &bs_schema, Some(((0, 0), 0)))?;
     // Ensure the forged DiffScc witness carries the exact CoreIR TypeGraph SCC ids for Base/Sub
@@ -8849,6 +8853,8 @@ pub fn build_five_class_negative_counterexamples(
         bounds_proof_by_site: BTreeMap::new(),
         inline_struct_barriers: BTreeMap::new(),
         br_live_root_filtered_releases: BTreeSet::new(),
+        unsafe_hazard_elided_sites: BTreeSet::new(),
+        hazard_site_flags: BTreeMap::new(),
     };
     let mut c5a_core = translate_low_function(&c5a_low, &node_schema, Some(((0, 2), 0)))?;
     recompute_core_dom_and_lin(&mut c5a_core);
@@ -9008,6 +9014,8 @@ pub fn build_five_class_negative_counterexamples(
         bounds_proof_by_site: BTreeMap::new(),
         inline_struct_barriers: BTreeMap::new(),
         br_live_root_filtered_releases: BTreeSet::new(),
+        unsafe_hazard_elided_sites: BTreeSet::new(),
+        hazard_site_flags: BTreeMap::new(),
     };
     let mut c5b_core = translate_low_function(&c5b_low, &node_schema, None)?;
     recompute_core_dom_and_lin(&mut c5b_core);

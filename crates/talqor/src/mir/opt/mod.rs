@@ -43,8 +43,9 @@ mod verify;
 
 pub use crate::mir::low::{FunctionCallAbiSummary, ModuleCallAbiMap, SsccCompileStats};
 pub use acyclic_witness::{
-    analyze_and_attach_witnesses, audit_function_tcb, SiteTcbAudit, WitnessAssumptionMask,
-    RULE_BIT_DIFFSCC, RULE_BIT_FRESH, RULE_BIT_LEAF, RULE_BIT_UNIQUE,
+    analyze_and_attach_witnesses, analyze_and_attach_witnesses_with_hazards, audit_function_tcb,
+    SiteTcbAudit, WitnessAssumptionMask, RULE_BIT_DIFFSCC, RULE_BIT_FRESH, RULE_BIT_LEAF,
+    RULE_BIT_UNIQUE,
 };
 
 pub use analysis::{
