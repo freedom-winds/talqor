@@ -892,7 +892,7 @@ theorem production_accepted_elide_sites_valid
     (hrecv : evalOperand tr[k].regs recv = some (.ptr u))
     (hval : evalOperand tr[k].regs val = some yv) :
     AcyclicWitnessEvidence replayTG tr[k].heap u slot yv.toHeapVal ∧
-    tr[k].heap.roots u ≥ 1 :=
+    SafeState.Reach_heap replayTG tr[k].heap u :=
   theorem_1_elide_sites_satisfy_barrier_elimination production_accepted_check
     hstrong_slots horacle horacle_extra ht hinit hk hblk hinst hop hrecv hval
 

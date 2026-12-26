@@ -1080,6 +1080,27 @@ inductive LockstepCoreStep (TG : TypeGraph) (oracle : CallOracle) (elideMode : B
           idx := st.idx + 1
           regs := setReg st.regs dst .null
           ownedMult := if inst.dstTy.isStrongPtr then setMult st.ownedMult dst 1 else setMult st.ownedMult dst 0 }
+  | borrowFieldLoadPtr {st : ExecState} {blk : Block} {inst : Inst} {dst : RegId}
+      {recv : Operand} {slot : SlotId} {u : ObjId} {ru : ObjRecord} {hv : Val}
+      (hret : st.returned = none) (hblk : fn.blocks[st.blk]? = some blk)
+      (hinst : blk.insts[st.idx]? = some inst) (hop : inst.op = .borrowFieldLoad recv slot)
+      (hdst : inst.dst = some dst) (hrecv : evalOperand st.regs recv = some (.ptr u))
+      (hu : st.heap.heap u = some ru) (hslot : ru.slots slot = some hv) :
+      LockstepCoreStep TG oracle elideMode fn st
+        { st with
+          idx := st.idx + 1
+          regs := setReg st.regs dst (valToCoreVal hv)
+          ownedMult := setMult st.ownedMult dst 0 }
+  | borrowFieldLoadNull {st : ExecState} {blk : Block} {inst : Inst} {dst : RegId}
+      {recv : Operand} {slot : SlotId}
+      (hret : st.returned = none) (hblk : fn.blocks[st.blk]? = some blk)
+      (hinst : blk.insts[st.idx]? = some inst) (hop : inst.op = .borrowFieldLoad recv slot)
+      (hdst : inst.dst = some dst) (hrecv : evalOperand st.regs recv = some .null) :
+      LockstepCoreStep TG oracle elideMode fn st
+        { st with
+          idx := st.idx + 1
+          regs := setReg st.regs dst .null
+          ownedMult := setMult st.ownedMult dst 0 }
   | clearSlotPtr {st : ExecState} {blk : Block} {inst : Inst}
       {recv : Operand} {slot : SlotId} {u : ObjId}
       (hret : st.returned = none) (hblk : fn.blocks[st.blk]? = some blk)
@@ -1221,6 +1242,8 @@ theorem LockstepCoreStep.toCoreStep {TG : TypeGraph} {oracle : CallOracle} {em :
   | fieldStoreNull h1 h2 h3 h4 h5 h6 => exact CoreStep.fieldStoreNull h1 h2 h3 h4 h5 h6
   | fieldLoadPtr h1 h2 h3 h4 h5 h6 h7 h8 => exact CoreStep.fieldLoadPtr h1 h2 h3 h4 h5 h6 h7 h8
   | fieldLoadNull h1 h2 h3 h4 h5 h6 => exact CoreStep.fieldLoadNull h1 h2 h3 h4 h5 h6
+  | borrowFieldLoadPtr h1 h2 h3 h4 h5 h6 h7 h8 => exact CoreStep.borrowFieldLoadPtr h1 h2 h3 h4 h5 h6 h7 h8
+  | borrowFieldLoadNull h1 h2 h3 h4 h5 h6 => exact CoreStep.borrowFieldLoadNull h1 h2 h3 h4 h5 h6
   | clearSlotPtr h1 h2 h3 h4 h5 => exact CoreStep.clearSlotPtr h1 h2 h3 h4 h5
   | clearSlotNull h1 h2 h3 h4 h5 => exact CoreStep.clearSlotNull h1 h2 h3 h4 h5
   | weakDowngradePtr h1 h2 h3 h4 h5 h6 h7 h8 h9 => exact CoreStep.weakDowngradePtr h1 h2 h3 h4 h5 h6 h7 h8 h9
@@ -1369,6 +1392,31 @@ theorem theorem_2A_lockstep_step {TG : TypeGraph} {FS : FieldSchema TG} {oracle 
       | null | scalar => exact heq.heap_eq
   | fieldLoadNull hret hblk hinst hop hdst hrecv =>
     refine ⟨_, CoreStep.fieldLoadNull (heq.returned_eq ▸ hret) (heq.blk_eq ▸ hblk) (heq.idx_eq ▸ hinst)
+      hop hdst (heq.regs_eq ▸ hrecv), ?_⟩
+    exact {
+      blk_eq := heq.blk_eq, idx_eq := congrArg Nat.succ heq.idx_eq,
+      regs_eq := by rw [heq.regs_eq], ownedMult_eq := by rw [heq.ownedMult_eq],
+      extRoots_eq := heq.extRoots_eq, weakTys_eq := heq.weakTys_eq,
+      nextObj_eq := heq.nextObj_eq, nextWeak_eq := heq.nextWeak_eq,
+      returned_eq := heq.returned_eq, heap_eq := heq.heap_eq }
+  | borrowFieldLoadPtr hret hblk hinst hop hdst hrecv hu hslot =>
+    rename_i _ _ _ _ slot u ru hv
+    have hsome2 : (st₂.heap.heap u).isSome := (heq.heap_eq.heap_some_iff u).mp (by simp [hu])
+    cases hu2 : st₂.heap.heap u with
+    | none => simp [hu2] at hsome2
+    | some ru2 =>
+      have ⟨_, _, _, hsl, _⟩ := heq.heap_eq.heap_obs u ru ru2 hu hu2
+      have hslot2 : ru2.slots slot = some hv := hsl ▸ hslot
+      refine ⟨_, CoreStep.borrowFieldLoadPtr (heq.returned_eq ▸ hret) (heq.blk_eq ▸ hblk) (heq.idx_eq ▸ hinst)
+        hop hdst (heq.regs_eq ▸ hrecv) hu2 hslot2, ?_⟩
+      exact {
+        blk_eq := heq.blk_eq, idx_eq := congrArg Nat.succ heq.idx_eq,
+        regs_eq := by rw [heq.regs_eq], ownedMult_eq := by rw [heq.ownedMult_eq],
+        extRoots_eq := heq.extRoots_eq, weakTys_eq := heq.weakTys_eq,
+        nextObj_eq := heq.nextObj_eq, nextWeak_eq := heq.nextWeak_eq,
+        returned_eq := heq.returned_eq, heap_eq := heq.heap_eq }
+  | borrowFieldLoadNull hret hblk hinst hop hdst hrecv =>
+    refine ⟨_, CoreStep.borrowFieldLoadNull (heq.returned_eq ▸ hret) (heq.blk_eq ▸ hblk) (heq.idx_eq ▸ hinst)
       hop hdst (heq.regs_eq ▸ hrecv), ?_⟩
     exact {
       blk_eq := heq.blk_eq, idx_eq := congrArg Nat.succ heq.idx_eq,
@@ -2705,6 +2753,28 @@ inductive StrongSafeCoreStep (TG : TypeGraph) (oracle : CallOracle) (elideMode :
           idx := st.idx + 1
           regs := setReg st.regs dst .null
           ownedMult := if inst.dstTy.isStrongPtr then setMult st.ownedMult dst 1 else setMult st.ownedMult dst 0 }
+  | borrowFieldLoadPtr {st : ExecState} {blk : Block} {inst : Inst} {dst : RegId}
+      {recv : Operand} {slot : SlotId} {u : ObjId} {ru : ObjRecord} {hv : Val}
+      (hret : st.returned = none) (hblk : fn.blocks[st.blk]? = some blk)
+      (hinst : blk.insts[st.idx]? = some inst) (hop : inst.op = .borrowFieldLoad recv slot)
+      (hdst : inst.dst = some dst) (hrecv : evalOperand st.regs recv = some (.ptr u))
+      (hu : st.heap.heap u = some ru) (hslot : ru.slots slot = some hv)
+      (hu_reach : SafeState.Reach_heap TG st.heap u) :
+      StrongSafeCoreStep TG oracle elideMode fn st
+        { st with
+          idx := st.idx + 1
+          regs := setReg st.regs dst (valToCoreVal hv)
+          ownedMult := setMult st.ownedMult dst 0 }
+  | borrowFieldLoadNull {st : ExecState} {blk : Block} {inst : Inst} {dst : RegId}
+      {recv : Operand} {slot : SlotId}
+      (hret : st.returned = none) (hblk : fn.blocks[st.blk]? = some blk)
+      (hinst : blk.insts[st.idx]? = some inst) (hop : inst.op = .borrowFieldLoad recv slot)
+      (hdst : inst.dst = some dst) (hrecv : evalOperand st.regs recv = some .null) :
+      StrongSafeCoreStep TG oracle elideMode fn st
+        { st with
+          idx := st.idx + 1
+          regs := setReg st.regs dst .null
+          ownedMult := setMult st.ownedMult dst 0 }
   | clearSlotPtr {st : ExecState} {blk : Block} {inst : Inst}
       {recv : Operand} {slot : SlotId} {u : ObjId} {ru : ObjRecord}
       (hret : st.returned = none) (hblk : fn.blocks[st.blk]? = some blk)
@@ -2813,6 +2883,8 @@ theorem StrongSafeCoreStep.toCoreStep {TG : TypeGraph} {oracle : CallOracle} {em
   | fieldStoreNull h1 h2 h3 h4 h5 h6 _ => exact CoreStep.fieldStoreNull h1 h2 h3 h4 h5 h6
   | fieldLoadPtr h1 h2 h3 h4 h5 h6 h7 h8 _ => exact CoreStep.fieldLoadPtr h1 h2 h3 h4 h5 h6 h7 h8
   | fieldLoadNull h1 h2 h3 h4 h5 h6 => exact CoreStep.fieldLoadNull h1 h2 h3 h4 h5 h6
+  | borrowFieldLoadPtr h1 h2 h3 h4 h5 h6 h7 h8 _ => exact CoreStep.borrowFieldLoadPtr h1 h2 h3 h4 h5 h6 h7 h8
+  | borrowFieldLoadNull h1 h2 h3 h4 h5 h6 => exact CoreStep.borrowFieldLoadNull h1 h2 h3 h4 h5 h6
   | clearSlotPtr h1 h2 h3 h4 h5 _ _ _ => exact CoreStep.clearSlotPtr h1 h2 h3 h4 h5
   | clearSlotNull h1 h2 h3 h4 h5 => exact CoreStep.clearSlotNull h1 h2 h3 h4 h5
   | scalarOp h1 h2 h3 h4 h5 h6 h7 => exact CoreStep.scalarOp h1 h2 h3 h4 h5 h6 h7
@@ -3030,6 +3102,32 @@ theorem theorem_2B_strong_step {TG : TypeGraph} {FS : FieldSchema TG} {oracle : 
         exact execAddRoot_reachObsEquiv heq.heap_reach_eq hv_reach
   | fieldLoadNull hret hblk hinst hop hdst hrecv =>
     refine ⟨_, CoreStep.fieldLoadNull (heq.returned_eq ▸ hret) (heq.blk_eq ▸ hblk) (heq.idx_eq ▸ hinst)
+      hop hdst (heq.regs_eq ▸ hrecv), ?_⟩
+    exact {
+      blk_eq := heq.blk_eq, idx_eq := congrArg Nat.succ heq.idx_eq,
+      regs_eq := by rw [heq.regs_eq], ownedMult_eq := by rw [heq.ownedMult_eq],
+      extRoots_eq := heq.extRoots_eq, weakTys_eq := heq.weakTys_eq,
+      nextObj_eq := heq.nextObj_eq, nextWeak_eq := heq.nextWeak_eq,
+      returned_eq := heq.returned_eq, heap_reach_eq := heq.heap_reach_eq }
+  | borrowFieldLoadPtr hret hblk hinst hop hdst hrecv hu hslot hu_reach =>
+    rename_i _ _ _ _ slot u ru hv
+    have hu_reach2 : SafeState.Reach_heap TG st₂.heap u := (heq.heap_reach_eq.reach_iff u).mp hu_reach
+    have hsome2 : (st₂.heap.heap u).isSome := (st₂.heap.heap_dom u).mpr hu_reach2.1
+    cases hu2 : st₂.heap.heap u with
+    | none => simp [hu2] at hsome2
+    | some ru2 =>
+      have ⟨_, _, hsl, _⟩ := heq.heap_reach_eq.reach_obs u hu_reach ru ru2 hu hu2
+      have hslot2 : ru2.slots slot = some hv := hsl ▸ hslot
+      refine ⟨_, CoreStep.borrowFieldLoadPtr (heq.returned_eq ▸ hret) (heq.blk_eq ▸ hblk) (heq.idx_eq ▸ hinst)
+        hop hdst (heq.regs_eq ▸ hrecv) hu2 hslot2, ?_⟩
+      exact {
+        blk_eq := heq.blk_eq, idx_eq := congrArg Nat.succ heq.idx_eq,
+        regs_eq := by rw [heq.regs_eq], ownedMult_eq := by rw [heq.ownedMult_eq],
+        extRoots_eq := heq.extRoots_eq, weakTys_eq := heq.weakTys_eq,
+        nextObj_eq := heq.nextObj_eq, nextWeak_eq := heq.nextWeak_eq,
+        returned_eq := heq.returned_eq, heap_reach_eq := heq.heap_reach_eq }
+  | borrowFieldLoadNull hret hblk hinst hop hdst hrecv =>
+    refine ⟨_, CoreStep.borrowFieldLoadNull (heq.returned_eq ▸ hret) (heq.blk_eq ▸ hblk) (heq.idx_eq ▸ hinst)
       hop hdst (heq.regs_eq ▸ hrecv), ?_⟩
     exact {
       blk_eq := heq.blk_eq, idx_eq := congrArg Nat.succ heq.idx_eq,
@@ -3466,6 +3564,7 @@ theorem strongSafeCoreStep_excludes_weak {TG : TypeGraph} {oracle : CallOracle} 
   | borrow _ hblk' hinst' hop _ _ | retain _ hblk' hinst' hop _ _ | release _ hblk' hinst' hop _ _
   | fieldStorePtr _ hblk' hinst' hop _ _ _ _ _ _ _ _ | fieldStoreNull _ hblk' hinst' hop _ _ _
   | fieldLoadPtr _ hblk' hinst' hop _ _ _ _ _ | fieldLoadNull _ hblk' hinst' hop _ _
+  | borrowFieldLoadPtr _ hblk' hinst' hop _ _ _ _ _ | borrowFieldLoadNull _ hblk' hinst' hop _ _
   | clearSlotPtr _ hblk' hinst' hop _ _ _ _ | clearSlotNull _ hblk' hinst' hop _
   | scalarOp _ hblk' hinst' hop _ _ _ | zeroInit _ hblk' hinst' hop _
   | call _ hblk' hinst' hop _ _ _ _ =>
@@ -5398,6 +5497,39 @@ theorem theorem_2B_strong_iso_step {TG : TypeGraph} {oracle : CallOracle} {fn : 
     have hrecv2 : evalOperand st₂.regs recv = some .null := by
       rw [← evalOperand_rename heq.regs_iso recv, hrecv]; rfl
     refine ⟨_, ρ, CoreStep.fieldLoadNull (hret_none hret) (heq.blk_eq ▸ hblk) (heq.idx_eq ▸ hinst)
+      hop hdst hrecv2, ?_⟩
+    exact {
+      blk_eq := heq.blk_eq, idx_eq := congrArg Nat.succ heq.idx_eq,
+      regs_iso := setReg_rename heq.regs_iso dst .null,
+      ownedMult_eq := by rw [heq.ownedMult_eq], extRoots_iso := heq.extRoots_iso,
+      returned_iso := heq.returned_iso, heap_reach_iso := heq.heap_reach_iso }
+  | borrowFieldLoadPtr hret hblk hinst hop hdst hrecv hu hslot hu_reach =>
+    rename_i _ _ dst recv slot u ru hv
+    have hrecv2 : evalOperand st₂.regs recv = some (.ptr (ρ.fwd u)) := by
+      rw [← evalOperand_rename heq.regs_iso recv, hrecv]; rfl
+    have hu_reach2 := (heq.heap_reach_iso.reach_iso u).mp hu_reach
+    have hsome2 : (st₂.heap.heap (ρ.fwd u)).isSome := (st₂.heap.heap_dom _).mpr hu_reach2.1
+    cases hu2 : st₂.heap.heap (ρ.fwd u) with
+    | none => simp [hu2] at hsome2
+    | some ru2 =>
+      have ⟨_, _, hsl, _⟩ := heq.heap_reach_iso.reach_obs_iso u hu_reach ru ru2 hu hu2
+      have hslot2 : ru2.slots slot = some (renameVal ρ hv) := by
+        rw [← hsl slot, hslot]; rfl
+      refine ⟨_, ρ, CoreStep.borrowFieldLoadPtr (hret_none hret) (heq.blk_eq ▸ hblk) (heq.idx_eq ▸ hinst)
+        hop hdst hrecv2 hu2 hslot2, ?_⟩
+      exact {
+        blk_eq := heq.blk_eq, idx_eq := congrArg Nat.succ heq.idx_eq,
+        regs_iso := fun r => by
+          rw [valToCoreVal_rename]
+          exact setReg_rename heq.regs_iso dst (valToCoreVal hv) r
+        ownedMult_eq := by rw [heq.ownedMult_eq],
+        extRoots_iso := heq.extRoots_iso, returned_iso := heq.returned_iso,
+        heap_reach_iso := heq.heap_reach_iso }
+  | borrowFieldLoadNull hret hblk hinst hop hdst hrecv =>
+    rename_i _ _ dst recv _
+    have hrecv2 : evalOperand st₂.regs recv = some .null := by
+      rw [← evalOperand_rename heq.regs_iso recv, hrecv]; rfl
+    refine ⟨_, ρ, CoreStep.borrowFieldLoadNull (hret_none hret) (heq.blk_eq ▸ hblk) (heq.idx_eq ▸ hinst)
       hop hdst hrecv2, ?_⟩
     exact {
       blk_eq := heq.blk_eq, idx_eq := congrArg Nat.succ heq.idx_eq,
@@ -11088,6 +11220,8 @@ private theorem twoObjTraceInv_step {oracle : CallOracle} {em : Bool} {st st' : 
   | retain _ hblk hinst hop _ => exact absurd (hno_op hblk hinst hop (by intro _ h; cases h) (by intro _ _ _ _ _ h; cases h) (by intro _ h; cases h) (by intro _ h; cases h) (by intro _ h; cases h)) id
   | fieldLoadPtr _ hblk hinst hop _ _ _ _ => exact absurd (hno_op hblk hinst hop (by intro _ h; cases h) (by intro _ _ _ _ _ h; cases h) (by intro _ h; cases h) (by intro _ h; cases h) (by intro _ h; cases h)) id
   | fieldLoadNull _ hblk hinst hop _ _ => exact absurd (hno_op hblk hinst hop (by intro _ h; cases h) (by intro _ _ _ _ _ h; cases h) (by intro _ h; cases h) (by intro _ h; cases h) (by intro _ h; cases h)) id
+  | borrowFieldLoadPtr _ hblk hinst hop _ _ _ _ => exact absurd (hno_op hblk hinst hop (by intro _ h; cases h) (by intro _ _ _ _ _ h; cases h) (by intro _ h; cases h) (by intro _ h; cases h) (by intro _ h; cases h)) id
+  | borrowFieldLoadNull _ hblk hinst hop _ _ => exact absurd (hno_op hblk hinst hop (by intro _ h; cases h) (by intro _ _ _ _ _ h; cases h) (by intro _ h; cases h) (by intro _ h; cases h) (by intro _ h; cases h)) id
   | clearSlotPtr _ hblk hinst hop _ => exact absurd (hno_op hblk hinst hop (by intro _ h; cases h) (by intro _ _ _ _ _ h; cases h) (by intro _ h; cases h) (by intro _ h; cases h) (by intro _ h; cases h)) id
   | clearSlotNull _ hblk hinst hop _ => exact absurd (hno_op hblk hinst hop (by intro _ h; cases h) (by intro _ _ _ _ _ h; cases h) (by intro _ h; cases h) (by intro _ h; cases h) (by intro _ h; cases h)) id
   | weakRelease _ hblk hinst hop _ => exact absurd (hno_op hblk hinst hop (by intro _ h; cases h) (by intro _ _ _ _ _ h; cases h) (by intro _ h; cases h) (by intro _ h; cases h) (by intro _ h; cases h)) id
@@ -11590,6 +11724,27 @@ inductive SourceCoreStep (strongSlots : TypeId → List SlotId) (srcOracle : Sou
           idx := sst.idx + 1
           regs := setReg sst.regs dst .null
           ownedMult := if inst.dstTy.isStrongPtr then setMult sst.ownedMult dst 1 else setMult sst.ownedMult dst 0 }
+  | borrowFieldLoadPtr {sst : SourceExecState} {blk : Block} {inst : Inst} {dst : RegId}
+      {recv : Operand} {slot : SlotId} {u : ObjId} {hv : Val}
+      (hret : sst.returned = none) (hblk : fn.blocks[sst.blk]? = some blk)
+      (hinst : blk.insts[sst.idx]? = some inst) (hop : inst.op = .borrowFieldLoad recv slot)
+      (hdst : inst.dst = some dst) (hrecv : evalOperand sst.regs recv = some (.ptr u))
+      (hlive : sst.heap.liveObjs u = true) (hslot : sst.heap.slots u slot = some hv) :
+      SourceCoreStep strongSlots srcOracle fn sst
+        { sst with
+          idx := sst.idx + 1
+          regs := setReg sst.regs dst (valToCoreVal hv)
+          ownedMult := setMult sst.ownedMult dst 0 }
+  | borrowFieldLoadNull {sst : SourceExecState} {blk : Block} {inst : Inst} {dst : RegId}
+      {recv : Operand} {slot : SlotId}
+      (hret : sst.returned = none) (hblk : fn.blocks[sst.blk]? = some blk)
+      (hinst : blk.insts[sst.idx]? = some inst) (hop : inst.op = .borrowFieldLoad recv slot)
+      (hdst : inst.dst = some dst) (hrecv : evalOperand sst.regs recv = some .null) :
+      SourceCoreStep strongSlots srcOracle fn sst
+        { sst with
+          idx := sst.idx + 1
+          regs := setReg sst.regs dst .null
+          ownedMult := setMult sst.ownedMult dst 0 }
   | clearSlotPtr {sst : SourceExecState} {blk : Block} {inst : Inst}
       {recv : Operand} {slot : SlotId} {u : ObjId}
       (hret : sst.returned = none) (hblk : fn.blocks[sst.blk]? = some blk)
@@ -12655,6 +12810,18 @@ theorem coreStep_simulates_sourceCoreSteps {TG : TypeGraph} {oracle : CallOracle
     simpa [projectToSourceExec, hhp] using h
   | fieldLoadNull hret hblk hinst hop hdst hrecv =>
     left; exact SourceCoreStep.fieldLoadNull hret hblk hinst hop hdst hrecv
+  | borrowFieldLoadPtr hret hblk hinst hop hdst hrecv hu hslot =>
+    left
+    rename_i dst recv slot u ru hv
+    have hu_live : (projectToSourceExec TG st).heap.liveObjs u = true :=
+      decide_eq_true_eq.mpr ((st.heap.heap_dom u).mp (by simp [hu]))
+    have hs_mem : slot ∈ TG.strongSlots ru.ty := (hwf.slots_dom u ru hu slot).mp (by simp [hslot])
+    have hslot_src : (projectToSourceExec TG st).heap.slots u slot = some hv := by
+      simp [projectToSourceExec, projectToSourceHeap, hu, hs_mem, hslot]
+    exact SourceCoreStep.borrowFieldLoadPtr (strongSlots := TG.strongSlots) (srcOracle := projectCallOracle TG oracle)
+      (fn := fn) (sst := projectToSourceExec TG st) hret hblk hinst hop hdst hrecv hu_live hslot_src
+  | borrowFieldLoadNull hret hblk hinst hop hdst hrecv =>
+    left; exact SourceCoreStep.borrowFieldLoadNull hret hblk hinst hop hdst hrecv
   | @clearSlotPtr _ _ recv slot u hret hblk hinst hop hrecv =>
     right
     let sst_mid : SourceExecState :=
@@ -13606,6 +13773,39 @@ theorem theorem_2B_strong_iso_step_bi {TG : TypeGraph} {oracle : CallOracle}
       regs_iso := setReg_rename heq.regs_iso dst .null,
       ownedMult_eq := by rw [heq.ownedMult_eq], extRoots_iso := heq.extRoots_iso,
       returned_iso := heq.returned_iso, heap_reach_iso := heq.heap_reach_iso }
+  | borrowFieldLoadPtr hret hblk hinst hop hdst hrecv hu hslot hu_reach =>
+    rename_i _ _ dst recv slot u ru hv
+    have hrecv2 : evalOperand st₂.regs recv = some (.ptr (ρ.fwd u)) := by
+      rw [← evalOperand_rename heq.regs_iso recv, hrecv]; rfl
+    have hu_reach2 := (heq.heap_reach_iso.reach_iso u).mp hu_reach
+    have hsome2 : (st₂.heap.heap (ρ.fwd u)).isSome := (st₂.heap.heap_dom _).mpr hu_reach2.1
+    cases hu2 : st₂.heap.heap (ρ.fwd u) with
+    | none => simp [hu2] at hsome2
+    | some ru2 =>
+      have ⟨_, _, hsl, _⟩ := heq.heap_reach_iso.reach_obs_iso u hu_reach ru ru2 hu hu2
+      have hslot2 : ru2.slots slot = some (renameVal ρ hv) := by
+        rw [← hsl slot, hslot]; rfl
+      refine ⟨_, ρ, StrongSafeCoreStep.borrowFieldLoadPtr (hret_none hret) (heq.blk_eq ▸ hblk)
+        (heq.idx_eq ▸ hinst) hop hdst hrecv2 hu2 hslot2 hu_reach2, ?_⟩
+      exact {
+        blk_eq := heq.blk_eq, idx_eq := congrArg Nat.succ heq.idx_eq,
+        regs_iso := fun r => by
+          rw [valToCoreVal_rename]
+          exact setReg_rename heq.regs_iso dst (valToCoreVal hv) r
+        ownedMult_eq := by rw [heq.ownedMult_eq],
+        extRoots_iso := heq.extRoots_iso, returned_iso := heq.returned_iso,
+        heap_reach_iso := heq.heap_reach_iso }
+  | borrowFieldLoadNull hret hblk hinst hop hdst hrecv =>
+    rename_i _ _ dst recv _
+    have hrecv2 : evalOperand st₂.regs recv = some .null := by
+      rw [← evalOperand_rename heq.regs_iso recv, hrecv]; rfl
+    refine ⟨_, ρ, StrongSafeCoreStep.borrowFieldLoadNull (hret_none hret) (heq.blk_eq ▸ hblk)
+      (heq.idx_eq ▸ hinst) hop hdst hrecv2, ?_⟩
+    exact {
+      blk_eq := heq.blk_eq, idx_eq := congrArg Nat.succ heq.idx_eq,
+      regs_iso := setReg_rename heq.regs_iso dst .null,
+      ownedMult_eq := by rw [heq.ownedMult_eq], extRoots_iso := heq.extRoots_iso,
+      returned_iso := heq.returned_iso, heap_reach_iso := heq.heap_reach_iso }
   | clearSlotPtr hret hblk hinst hop hrecv hu_reach hu1 hslot =>
     rename_i _ _ recv slot u ru₁
     have hrecv2 : evalOperand st₂.regs recv = some (.ptr (ρ.fwd u)) := by
@@ -14030,6 +14230,39 @@ theorem theorem_2B_strong_iso_step_fn_bi {TG : TypeGraph} {FS : FieldSchema TG}
     have hrecv2 : evalOperand st₂.regs recv = some .null := by
       rw [← evalOperand_rename_lt heq.regs_iso (hinst_op_lt hblk hinst (by rw [hop]; exact List.mem_cons_self ..)), hrecv]; rfl
     refine ⟨_, ρ, StrongSafeCoreStep.fieldLoadNull (hret_none hret) (heq.blk_eq ▸ hblk)
+      (heq.idx_eq ▸ hinst) hop hdst hrecv2, ?_⟩
+    exact {
+      blk_eq := heq.blk_eq, idx_eq := congrArg Nat.succ heq.idx_eq,
+      regs_iso := setReg_rename_lt heq.regs_iso dst .null,
+      ownedMult_eq := by rw [heq.ownedMult_eq], extRoots_iso := heq.extRoots_iso,
+      returned_iso := heq.returned_iso, heap_reach_iso := heq.heap_reach_iso }
+  | borrowFieldLoadPtr hret hblk hinst hop hdst hrecv hu hslot hu_reach =>
+    rename_i _ _ dst recv slot u ru hv
+    have hrecv2 : evalOperand st₂.regs recv = some (.ptr (ρ.fwd u)) := by
+      rw [← evalOperand_rename_lt heq.regs_iso (hinst_op_lt hblk hinst (by rw [hop]; exact List.mem_cons_self ..)), hrecv]; rfl
+    have hu_reach2 := (heq.heap_reach_iso.reach_iso u).mp hu_reach
+    have hsome2 : (st₂.heap.heap (ρ.fwd u)).isSome := (st₂.heap.heap_dom _).mpr hu_reach2.1
+    cases hu2 : st₂.heap.heap (ρ.fwd u) with
+    | none => simp [hu2] at hsome2
+    | some ru2 =>
+      have ⟨_, _, hsl, _⟩ := heq.heap_reach_iso.reach_obs_iso u hu_reach ru ru2 hu hu2
+      have hslot2 : ru2.slots slot = some (renameVal ρ hv) := by
+        rw [← hsl slot, hslot]; rfl
+      refine ⟨_, ρ, StrongSafeCoreStep.borrowFieldLoadPtr (hret_none hret) (heq.blk_eq ▸ hblk)
+        (heq.idx_eq ▸ hinst) hop hdst hrecv2 hu2 hslot2 hu_reach2, ?_⟩
+      exact {
+        blk_eq := heq.blk_eq, idx_eq := congrArg Nat.succ heq.idx_eq,
+        regs_iso := fun r hr => by
+          rw [valToCoreVal_rename]
+          exact setReg_rename_lt heq.regs_iso dst (valToCoreVal hv) r hr
+        ownedMult_eq := by rw [heq.ownedMult_eq],
+        extRoots_iso := heq.extRoots_iso, returned_iso := heq.returned_iso,
+        heap_reach_iso := heq.heap_reach_iso }
+  | borrowFieldLoadNull hret hblk hinst hop hdst hrecv =>
+    rename_i _ _ dst recv _
+    have hrecv2 : evalOperand st₂.regs recv = some .null := by
+      rw [← evalOperand_rename_lt heq.regs_iso (hinst_op_lt hblk hinst (by rw [hop]; exact List.mem_cons_self ..)), hrecv]; rfl
+    refine ⟨_, ρ, StrongSafeCoreStep.borrowFieldLoadNull (hret_none hret) (heq.blk_eq ▸ hblk)
       (heq.idx_eq ▸ hinst) hop hdst hrecv2, ?_⟩
     exact {
       blk_eq := heq.blk_eq, idx_eq := congrArg Nat.succ heq.idx_eq,
@@ -14571,38 +14804,46 @@ theorem checked_strong_coreStep_to_strongSafe_or_gc {TG : TypeGraph} {FS : Field
   | borrow h1 h2 h3 h4 h5 h6 => exact Or.inl (StrongSafeCoreStep.borrow h1 h2 h3 h4 h5 h6)
   | @retain blk inst src v hret hblk hinst hop heval =>
     left
-    obtain ⟨_, linCur, _, _, _, hlinCur, _, huses⟩ := step_inst_r8_extract hr8 hinv_k hblk hinst
+    obtain ⟨_, linCur, _, _, _, hlinCur, hsbCur, hpbCur, _, huses⟩ := step_inst_r8_extract hr8 hinv_k hblk hinst
     have huse : checkR8UseOp fn linCur src = true := huses src (by rw [hop]; exact List.mem_cons_self ..)
     have hdom_op : ∀ r, src = .reg r → RegDomLoc fn r ⟨(tr[k]'hk_lt).blk, (tr[k]'hk_lt).idx⟩ := fun r hr =>
       operandDominatesInst_to_regDomLoc (hr ▸ hty.inst_ops_dom _ blk _ inst hblk hinst src (by rw [hop]; exact List.mem_cons_self ..))
     refine StrongSafeCoreStep.retain hret hblk hinst hop heval (fun o ho => ?_)
-    have ⟨hroot, hlive⟩ := checkR8UseOp_implies_root_pos hdom hreg hty horacle ht hinitB hinitI hk_lt
-      hinv_prefix hlinCur hdom_op huse (ho ▸ heval)
-    exact ⟨hlive, o, hroot, Reach.refl o⟩
+    exact (checkR8UseOp_implies_reach hdom hreg hty horacle ht hinitB hinitI hk_lt
+      hinv_prefix hlinCur hsbCur hpbCur hdom_op huse (ho ▸ heval)).1
   | @release blk inst src v hret hblk hinst hop heval =>
     left
-    obtain ⟨_, linCur, _, _, _, hlinCur, _, huses⟩ := step_inst_r8_extract hr8 hinv_k hblk hinst
-    have huse : checkR8UseOp fn linCur src = true := huses src (by rw [hop]; exact List.mem_cons_self ..)
+    obtain ⟨_, linCur, _, _, _, hlinCur, _, _, hstepR8, huses⟩ := step_inst_r8_extract hr8 hinv_k hblk hinst
     have hdom_op : ∀ r, src = .reg r → RegDomLoc fn r ⟨(tr[k]'hk_lt).blk, (tr[k]'hk_lt).idx⟩ := fun r hr =>
       operandDominatesInst_to_regDomLoc (hr ▸ hty.inst_ops_dom _ blk _ inst hblk hinst src (by rw [hop]; exact List.mem_cons_self ..))
+    have hall_u : (CoreFunction.instOperands inst.op).all (checkR8UseOp fn linCur) = true := List.all_eq_true.mpr huses
+    unfold stepR8Inst at hstepR8
+    rw [hall_u] at hstepR8; simp only [Bool.not_true, Bool.false_eq_true, ite_false] at hstepR8
+    rw [hop] at hstepR8; dsimp only at hstepR8
+    have hcons : ∀ r, src = .reg r → fn.isTrackedRoot (fn.stripCopyAliases r) = true →
+        (consumeLinState (linCur (fn.stripCopyAliases r))).isSome = true := by
+      intro r hr htr; subst hr; dsimp only at hstepR8
+      simp only [htr, ite_true] at hstepR8
+      cases hcl : consumeLinState (severAllPhiBorrows fn linCur (fn.stripCopyAliases r)) with
+      | none => rw [hcl] at hstepR8; cases hstepR8
+      | some _ => exact consumeLinState_severAllPhiBorrows_isSome (by rw [hcl]; rfl)
     refine StrongSafeCoreStep.release hret hblk hinst hop heval (fun o ho => ?_)
-    exact (checkR8UseOp_implies_root_pos hdom hreg hty horacle ht hinitB hinitI hk_lt
-      hinv_prefix hlinCur hdom_op huse (ho ▸ heval)).1
+    exact stepR8Inst_consume_implies_root_pos hdom hreg hty ht hinitB hinitI hk_lt
+      hinv_k hlinCur hdom_op hcons (ho ▸ heval)
   | @fieldStorePtr blk inst recv val slot mode ann u yv hret hblk hinst hop hrecv hval =>
     left
-    obtain ⟨_, linCur, _, _, _, hlinCur, _, huses⟩ := step_inst_r8_extract hr8 hinv_k hblk hinst
+    obtain ⟨_, linCur, _, _, _, hlinCur, hsbCur, hpbCur, hstepR8, huses⟩ := step_inst_r8_extract hr8 hinv_k hblk hinst
     have huse_recv : checkR8UseOp fn linCur recv = true := huses recv (by rw [hop]; exact List.mem_cons_self ..)
     have huse_val : checkR8UseOp fn linCur val = true := huses val (by rw [hop]; exact List.mem_cons_of_mem _ (List.mem_cons_self ..))
     have hrecv_dom : ∀ r, recv = .reg r → RegDomLoc fn r ⟨(tr[k]'hk_lt).blk, (tr[k]'hk_lt).idx⟩ := fun r hr =>
       operandDominatesInst_to_regDomLoc (hr ▸ hty.inst_ops_dom _ blk _ inst hblk hinst recv (by rw [hop]; exact List.mem_cons_self ..))
     have hval_dom : ∀ r, val = .reg r → RegDomLoc fn r ⟨(tr[k]'hk_lt).blk, (tr[k]'hk_lt).idx⟩ := fun r hr =>
       operandDominatesInst_to_regDomLoc (hr ▸ hty.inst_ops_dom _ blk _ inst hblk hinst val (by rw [hop]; exact List.mem_cons_of_mem _ (List.mem_cons_self ..)))
-    have ⟨hu_root, hu_live⟩ := checkR8UseOp_implies_root_pos hdom hreg hty horacle ht hinitB hinitI hk_lt
-      hinv_prefix hlinCur hrecv_dom huse_recv hrecv
-    have hu_reach : SafeState.Reach_heap TG (tr[k]'hk_lt).heap u := ⟨hu_live, u, hu_root, Reach.refl u⟩
-    have hyv_root_live : ∀ v, yv = .ptr v → (tr[k]'hk_lt).heap.roots v ≥ 1 ∧ v ∈ (tr[k]'hk_lt).heap.liveIds := fun v hv =>
-      checkR8UseOp_implies_root_pos hdom hreg hty horacle ht hinitB hinitI hk_lt
-        hinv_prefix hlinCur hval_dom huse_val (hv ▸ hval)
+    have ⟨hu_reach, hu_live⟩ := checkR8UseOp_implies_reach hdom hreg hty horacle ht hinitB hinitI hk_lt
+      hinv_prefix hlinCur hsbCur hpbCur hrecv_dom huse_recv hrecv
+    have hyv_reach_live : ∀ v, yv = .ptr v → SafeState.Reach_heap TG (tr[k]'hk_lt).heap v ∧ v ∈ (tr[k]'hk_lt).heap.liveIds := fun v hv =>
+      checkR8UseOp_implies_reach hdom hreg hty horacle ht hinitB hinitI hk_lt
+        hinv_prefix hlinCur hsbCur hpbCur hval_dom huse_val (hv ▸ hval)
     have hty_fs := hty.inst_ty_ok _ blk _ inst hblk hinst
     rw [hop] at hty_fs; dsimp only at hty_fs
     obtain ⟨_, T_rx, T_slot, hrx_ty, hslot_ty, hval_sub⟩ := hty_fs
@@ -14625,7 +14866,7 @@ theorem checked_strong_coreStep_to_strongSafe_or_gc {TG : TypeGraph} {FS : Field
         · rw [hto] at hval_sub; simp [CoreFunction.opTy, hwt, SubStaticTy] at hval_sub
     have hyv_dyn : ValHasDynTy TG (tr[k]'hk_lt).heap yv (fn.opTy val) :=
       evalOperand_ty_live hinv_k (fun r hr => (hval_dom r hr).1) hval
-        (fun v hv => (hyv_root_live v hv).2) (fun cb hcb => absurd hcb (hyv_not_weak cb))
+        (fun v hv => (hyv_reach_live v hv).2) (fun cb hcb => absurd hcb (hyv_not_weak cb))
     have hyv_static : ValHasStaticTy TG (tr[k]'hk_lt).heap (tr[k]'hk_lt).weakTys yv (fn.opTy val) := by
       cases yv with
       | scalar _ => cases hvt : fn.opTy val <;> rw [hvt] at hyv_dyn <;> exact hyv_dyn
@@ -14639,48 +14880,79 @@ theorem checked_strong_coreStep_to_strongSafe_or_gc {TG : TypeGraph} {FS : Field
       cases yv with
       | ptr v' =>
         simp only [CoreVal.toHeapVal, Val.ptr.injEq] at hv; subst hv
-        have ⟨hrv, hlv⟩ := hyv_root_live v' rfl
-        exact ⟨hlv, v', hrv, Reach.refl v'⟩
+        exact (hyv_reach_live v' rfl).1
       | null | scalar _ | weak _ => simp [CoreVal.toHeapVal] at hv
     have hmove_safe : mode = .move → ∀ v, yv.toHeapVal = Val.ptr v → (tr[k]'hk_lt).heap.roots v ≥ 1 := by
-      intro _ v hv
+      intro hm v hv
+      have hcons : ∀ r, val = .reg r → fn.isTrackedRoot (fn.stripCopyAliases r) = true →
+          (consumeLinState (linCur (fn.stripCopyAliases r))).isSome = true := by
+        intro r hr htr; subst hm; subst hr
+        have hall_u : (CoreFunction.instOperands inst.op).all (checkR8UseOp fn linCur) = true := List.all_eq_true.mpr huses
+        unfold stepR8Inst at hstepR8
+        rw [hall_u] at hstepR8; simp only [Bool.not_true, Bool.false_eq_true, ite_false] at hstepR8
+        rw [hop] at hstepR8; dsimp only at hstepR8
+        simp only [htr, ite_true] at hstepR8
+        cases hcl : consumeLinState (severAllPhiBorrows fn linCur (fn.stripCopyAliases r)) with
+        | none => rw [hcl] at hstepR8; cases hstepR8
+        | some _ => exact consumeLinState_severAllPhiBorrows_isSome (by rw [hcl]; rfl)
       cases yv with
       | ptr v' =>
         simp only [CoreVal.toHeapVal, Val.ptr.injEq] at hv; subst hv
-        exact (hyv_root_live v' rfl).1
+        exact stepR8Inst_consume_implies_root_pos hdom hreg hty ht hinitB hinitI hk_lt
+          hinv_k hlinCur hval_dom hcons hval
       | null | scalar _ | weak _ => simp [CoreVal.toHeapVal] at hv
     exact StrongSafeCoreStep.fieldStorePtr hret hblk hinst hop hrecv hval hu_reach hru hslot_mem hcompat hcopy_safe hmove_safe
   | @fieldStoreNull blk inst recv val slot mode ann yv hret hblk hinst hop hrecv hval =>
     left
-    obtain ⟨_, linCur, _, _, _, hlinCur, _, huses⟩ := step_inst_r8_extract hr8 hinv_k hblk hinst
-    have huse_val : checkR8UseOp fn linCur val = true := huses val (by rw [hop]; exact List.mem_cons_of_mem _ (List.mem_cons_self ..))
+    obtain ⟨_, linCur, _, _, _, hlinCur, _, _, hstepR8, huses⟩ := step_inst_r8_extract hr8 hinv_k hblk hinst
     have hval_dom : ∀ r, val = .reg r → RegDomLoc fn r ⟨(tr[k]'hk_lt).blk, (tr[k]'hk_lt).idx⟩ := fun r hr =>
       operandDominatesInst_to_regDomLoc (hr ▸ hty.inst_ops_dom _ blk _ inst hblk hinst val (by rw [hop]; exact List.mem_cons_of_mem _ (List.mem_cons_self ..)))
-    refine StrongSafeCoreStep.fieldStoreNull hret hblk hinst hop hrecv hval (fun _ v hv => ?_)
+    refine StrongSafeCoreStep.fieldStoreNull hret hblk hinst hop hrecv hval (fun hm v hv => ?_)
+    have hcons : ∀ r, val = .reg r → fn.isTrackedRoot (fn.stripCopyAliases r) = true →
+        (consumeLinState (linCur (fn.stripCopyAliases r))).isSome = true := by
+      intro r hr htr; subst hm; subst hr
+      have hall_u : (CoreFunction.instOperands inst.op).all (checkR8UseOp fn linCur) = true := List.all_eq_true.mpr huses
+      unfold stepR8Inst at hstepR8
+      rw [hall_u] at hstepR8; simp only [Bool.not_true, Bool.false_eq_true, ite_false] at hstepR8
+      rw [hop] at hstepR8; dsimp only at hstepR8
+      simp only [htr, ite_true] at hstepR8
+      cases hcl : consumeLinState (severAllPhiBorrows fn linCur (fn.stripCopyAliases r)) with
+      | none => rw [hcl] at hstepR8; cases hstepR8
+      | some _ => exact consumeLinState_severAllPhiBorrows_isSome (by rw [hcl]; rfl)
     cases yv with
     | ptr v' =>
       simp only [CoreVal.toHeapVal, Val.ptr.injEq] at hv; subst hv
-      exact (checkR8UseOp_implies_root_pos hdom hreg hty horacle ht hinitB hinitI hk_lt
-        hinv_prefix hlinCur hval_dom huse_val hval).1
+      exact stepR8Inst_consume_implies_root_pos hdom hreg hty ht hinitB hinitI hk_lt
+        hinv_k hlinCur hval_dom hcons hval
     | null | scalar _ | weak _ => simp [CoreVal.toHeapVal] at hv
   | @fieldLoadPtr blk inst dst recv slot u ru hv hret hblk hinst hop hdst hrecv hu hsl =>
     left
-    obtain ⟨_, linCur, _, _, _, hlinCur, _, huses⟩ := step_inst_r8_extract hr8 hinv_k hblk hinst
+    obtain ⟨_, linCur, _, _, _, hlinCur, hsbCur, hpbCur, _, huses⟩ := step_inst_r8_extract hr8 hinv_k hblk hinst
     have huse_recv : checkR8UseOp fn linCur recv = true := huses recv (by rw [hop]; exact List.mem_cons_self ..)
     have hrecv_dom : ∀ r, recv = .reg r → RegDomLoc fn r ⟨(tr[k]'hk_lt).blk, (tr[k]'hk_lt).idx⟩ := fun r hr =>
       operandDominatesInst_to_regDomLoc (hr ▸ hty.inst_ops_dom _ blk _ inst hblk hinst recv (by rw [hop]; exact List.mem_cons_self ..))
-    have ⟨hu_root, hu_live⟩ := checkR8UseOp_implies_root_pos hdom hreg hty horacle ht hinitB hinitI hk_lt
-      hinv_prefix hlinCur hrecv_dom huse_recv hrecv
-    exact StrongSafeCoreStep.fieldLoadPtr hret hblk hinst hop hdst hrecv hu hsl ⟨hu_live, u, hu_root, Reach.refl u⟩
+    have ⟨hu_reach, _⟩ := checkR8UseOp_implies_reach hdom hreg hty horacle ht hinitB hinitI hk_lt
+      hinv_prefix hlinCur hsbCur hpbCur hrecv_dom huse_recv hrecv
+    exact StrongSafeCoreStep.fieldLoadPtr hret hblk hinst hop hdst hrecv hu hsl hu_reach
   | fieldLoadNull h1 h2 h3 h4 h5 h6 => exact Or.inl (StrongSafeCoreStep.fieldLoadNull h1 h2 h3 h4 h5 h6)
+  | @borrowFieldLoadPtr blk inst dst recv slot u ru hv hret hblk hinst hop hdst hrecv hu hsl =>
+    left
+    obtain ⟨_, linCur, _, _, _, hlinCur, hsbCur, hpbCur, _, huses⟩ := step_inst_r8_extract hr8 hinv_k hblk hinst
+    have huse_recv : checkR8UseOp fn linCur recv = true := huses recv (by rw [hop]; exact List.mem_cons_self ..)
+    have hrecv_dom : ∀ r, recv = .reg r → RegDomLoc fn r ⟨(tr[k]'hk_lt).blk, (tr[k]'hk_lt).idx⟩ := fun r hr =>
+      operandDominatesInst_to_regDomLoc (hr ▸ hty.inst_ops_dom _ blk _ inst hblk hinst recv (by rw [hop]; exact List.mem_cons_self ..))
+    have ⟨hu_reach, _⟩ := checkR8UseOp_implies_reach hdom hreg hty horacle ht hinitB hinitI hk_lt
+      hinv_prefix hlinCur hsbCur hpbCur hrecv_dom huse_recv hrecv
+    exact StrongSafeCoreStep.borrowFieldLoadPtr hret hblk hinst hop hdst hrecv hu hsl hu_reach
+  | borrowFieldLoadNull h1 h2 h3 h4 h5 h6 => exact Or.inl (StrongSafeCoreStep.borrowFieldLoadNull h1 h2 h3 h4 h5 h6)
   | @clearSlotPtr blk inst recv slot u hret hblk hinst hop hrecv =>
     left
-    obtain ⟨_, linCur, _, _, _, hlinCur, _, huses⟩ := step_inst_r8_extract hr8 hinv_k hblk hinst
+    obtain ⟨_, linCur, _, _, _, hlinCur, hsbCur, hpbCur, _, huses⟩ := step_inst_r8_extract hr8 hinv_k hblk hinst
     have huse_recv : checkR8UseOp fn linCur recv = true := huses recv (by rw [hop]; exact List.mem_cons_self ..)
     have hrecv_dom : ∀ r, recv = .reg r → RegDomLoc fn r ⟨(tr[k]'hk_lt).blk, (tr[k]'hk_lt).idx⟩ := fun r hr =>
       operandDominatesInst_to_regDomLoc (hr ▸ hty.inst_ops_dom _ blk _ inst hblk hinst recv (by rw [hop]; exact List.mem_cons_self ..))
-    have ⟨hu_root, hu_live⟩ := checkR8UseOp_implies_root_pos hdom hreg hty horacle ht hinitB hinitI hk_lt
-      hinv_prefix hlinCur hrecv_dom huse_recv hrecv
+    have ⟨hu_reach, hu_live⟩ := checkR8UseOp_implies_reach hdom hreg hty horacle ht hinitB hinitI hk_lt
+      hinv_prefix hlinCur hsbCur hpbCur hrecv_dom huse_recv hrecv
     have hty_cs := hty.inst_ty_ok _ blk _ inst hblk hinst
     rw [hop] at hty_cs; dsimp only at hty_cs
     obtain ⟨_, T_rx, T_slot, hrx_ty, hslot_ty⟩ := hty_cs
@@ -14690,7 +14962,7 @@ theorem checked_strong_coreStep_to_strongSafe_or_gc {TG : TypeGraph} {FS : Field
     obtain ⟨ru, hru, hsub_u⟩ := hu_dyn
     have hslot_ru : FS.slotTy ru.ty slot = some T_slot := FS.slotTy_inherit ru.ty T_rx slot T_slot hsub_u hslot_ty
     have hslot_mem : slot ∈ TG.strongSlots ru.ty := (FS.slotTy_dom ru.ty slot).mp (by simp [hslot_ru])
-    exact StrongSafeCoreStep.clearSlotPtr hret hblk hinst hop hrecv ⟨hu_live, u, hu_root, Reach.refl u⟩ hru hslot_mem
+    exact StrongSafeCoreStep.clearSlotPtr hret hblk hinst hop hrecv hu_reach hru hslot_mem
   | clearSlotNull h1 h2 h3 h4 h5 => exact Or.inl (StrongSafeCoreStep.clearSlotNull h1 h2 h3 h4 h5)
   | weakDowngradePtr _ hblk hinst hop _ _ _ _ _ =>
     have hs := isStrongFragmentFn_inst hstrong_fn hblk hinst
@@ -14705,7 +14977,7 @@ theorem checked_strong_coreStep_to_strongSafe_or_gc {TG : TypeGraph} {FS : Field
   | zeroInit h1 h2 h3 h4 h5 => exact Or.inl (StrongSafeCoreStep.zeroInit h1 h2 h3 h4 h5)
   | @call blk inst fid args abi argVals heap' rv wT' nO' nW' hret hblk hinst hop hargsLen hargsEval hcall =>
     left
-    obtain ⟨_, linCur, _, _, _, hlinCur, _, huses⟩ := step_inst_r8_extract hr8 hinv_k hblk hinst
+    obtain ⟨_, linCur, _, _, _, hlinCur, hsbCur, hpbCur, _, huses⟩ := step_inst_r8_extract hr8 hinv_k hblk hinst
     have hargsReach : ∀ arg ∈ argVals, ∀ o, arg = .ptr o → SafeState.Reach_heap TG (tr[k]'hk_lt).heap o := by
       intro arg hmem o ho; subst ho
       obtain ⟨i, hi, hget⟩ := List.getElem_of_mem hmem
@@ -14720,9 +14992,8 @@ theorem checked_strong_coreStep_to_strongSafe_or_gc {TG : TypeGraph} {FS : Field
         have huse_a : checkR8UseOp fn linCur a = true := huses a ha_mem
         have ha_dom : ∀ r, a = .reg r → RegDomLoc fn r ⟨(tr[k]'hk_lt).blk, (tr[k]'hk_lt).idx⟩ := fun r hr =>
           operandDominatesInst_to_regDomLoc (hr ▸ hty.inst_ops_dom _ blk _ inst hblk hinst a ha_mem)
-        have ⟨hroot, hlive⟩ := checkR8UseOp_implies_root_pos hdom hreg hty horacle ht hinitB hinitI hk_lt
-          hinv_prefix hlinCur ha_dom huse_a hev
-        exact ⟨hlive, o, hroot, Reach.refl o⟩
+        exact (checkR8UseOp_implies_reach hdom hreg hty horacle ht hinitB hinitI hk_lt
+          hinv_prefix hlinCur hsbCur hpbCur ha_dom huse_a hev).1
     exact StrongSafeCoreStep.call hret hblk hinst hop hargsLen hargsEval hargsReach hcall
   | jump h1 h2 h3 h4 h5 h6 => exact Or.inl (StrongSafeCoreStep.jump h1 h2 h3 h4 h5 h6)
   | condBranch h1 h2 h3 h4 h5 h6 h7 => exact Or.inl (StrongSafeCoreStep.condBranch h1 h2 h3 h4 h5 h6 h7)
@@ -15369,6 +15640,7 @@ theorem emptyCallOracle_sound : CallOracleSound twoSlotTG twoSlotFS emptyCallOra
 theorem emptyCallOracle_extra : CallOracleExtra twoSlotTG twoSlotFS emptyCallOracle where
   preserves_slots_typed := fun _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h => False.elim h
   weakCB_target_stable := fun _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h => False.elim h
+  readonly_preserves_slots := fun _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h => False.elim h
 
 theorem emptyCallOracle_isoSound : CallOracleIsoSound twoSlotTG emptyCallOracle where
   obs_iso_reach := by intros; contradiction
@@ -17332,6 +17604,14 @@ theorem allocCallOracle_extra : CallOracleExtra twoSlotTG twoSlotFS allocCallOra
     obtain ⟨_, _, _, _, _, _, _, hwk_none⟩ := allocCallPreHeap_spec hwf
     simp only [execAlloc] at hcb'
     rw [hwk_none cb wr' hcb'] at htar'; cases htar'
+  readonly_preserves_slots := by
+    intro fid args abi retTy σ extR wT nO nW σ' rv wT' nO' nW' hwf _ _ hor o r r' ho_lt hr hr'
+    obtain ⟨_, _, _, _, _, _, _, rfl, _, _, _, _⟩ := hor
+    have hne : o ≠ nO := Nat.ne_of_lt ho_lt
+    simp only [execAlloc, hne, ite_false] at hr'
+    obtain ⟨_, _, _, _, _, _, hsurv, _⟩ := allocCallPreHeap_spec hwf
+    obtain ⟨_, r0, hr0, _, _, hsl⟩ := hsurv o r' hr'
+    rw [hr] at hr0; cases hr0; exact hsl
 
 /-- `allocCallOracle` satisfies the revised observable-set `CallOracleIsoSound` contract! -/
 theorem allocCallOracle_isoSound : CallOracleIsoSound twoSlotTG allocCallOracle where

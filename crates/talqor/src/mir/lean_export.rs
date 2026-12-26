@@ -33,7 +33,8 @@ use crate::mir::{
     BlockId, MirFieldLayout, MirFieldStorageKind, MirFuncSig, MirModule, MirTypeLayout,
 };
 use crate::runtime::{
-    is_cycle_capable_elem_tag, ARC_STORE_FLAG_RETAIN_NEW, META_HAS_DYNAMIC_TAGS,
+    is_cycle_capable_elem_tag, ARC_STORE_FLAG_RETAIN_NEW, ARC_STORE_FLAG_SKIP_RELEASE_OLD,
+    META_HAS_DYNAMIC_TAGS,
 };
 
 /// Exports a self-contained Lean 4 replay module (`SSCC/ProductionReplay.lean`)
@@ -89,9 +90,9 @@ pub fn export_production_coreir_lean_for_function(
 
     // Compute and validate exact Lean CoreFunction witness flags on the accepted
     // copy so the generated file is guaranteed to discharge `by decide`.
-    recompute_core_dom_and_lin(&mut accepted_core);
+    recompute_core_dom_and_lin(&schema, &mut accepted_core);
     let mut rejected_core = rejected_core;
-    recompute_core_dom_and_lin(&mut rejected_core);
+    recompute_core_dom_and_lin(&schema, &mut rejected_core);
 
     let safe_fn_name = sanitize_lean_comment(&accepted_low.name);
     let safe_reject_diag = sanitize_lean_comment(&rust_reject_diag);
@@ -229,6 +230,9 @@ struct ClosedWorldVertex {
     slot_tys: Vec<CoreStaticTy>,
     /// Maps nominal `MirFieldLayout.byte_offset` -> dense CoreIR `SlotId`.
     byte_offset_to_slot: BTreeMap<i64, u32>,
+    /// Maps closed multi-variant `EnumPayload` byte offsets -> all dense CoreIR `SlotId`s
+    /// (one per distinct closed nominal payload type; immutable fresh-init only).
+    enum_payload_slots: BTreeMap<i64, Vec<u32>>,
 }
 
 #[derive(Debug, Clone)]
@@ -294,6 +298,7 @@ impl ClosedWorldGraph {
                 scc_id: SCC_ID_UNIVERSAL,
                 slot_tys: Vec::new(),
                 byte_offset_to_slot: BTreeMap::new(),
+                enum_payload_slots: BTreeMap::new(),
             });
         }
 
@@ -347,6 +352,7 @@ impl ClosedWorldGraph {
                 scc_id: SCC_ID_UNIVERSAL,
                 slot_tys: Vec::new(),
                 byte_offset_to_slot: BTreeMap::new(),
+                enum_payload_slots: BTreeMap::new(),
             });
         }
         let dyn_list_id = if include_prim_and_dyn_lists && need_dyn_list {
@@ -360,6 +366,7 @@ impl ClosedWorldGraph {
                 scc_id: SCC_ID_UNIVERSAL,
                 slot_tys: Vec::new(),
                 byte_offset_to_slot: BTreeMap::new(),
+                enum_payload_slots: BTreeMap::new(),
             });
             Some(id)
         } else {
@@ -442,12 +449,19 @@ impl ClosedWorldGraph {
 
                     let mut slot_tys = Vec::new();
                     let mut byte_map = BTreeMap::new();
+                    let mut enum_payload_map: BTreeMap<i64, Vec<u32>> = BTreeMap::new();
 
                     // Start with exact inherited prefix if `sup_id` is present.
                     let base_prefix_len = if let Some(base_id) = sup_id {
                         let base_v = &vertices[(base_id - 1) as usize];
                         slot_tys.extend(base_v.slot_tys.iter().cloned());
                         byte_map.extend(base_v.byte_offset_to_slot.iter().map(|(&k, &v)| (k, v)));
+                        enum_payload_map.extend(
+                            base_v
+                                .enum_payload_slots
+                                .iter()
+                                .map(|(&k, v)| (k, v.clone())),
+                        );
                         base_v.slot_tys.len()
                     } else {
                         0
@@ -455,7 +469,7 @@ impl ClosedWorldGraph {
 
                     let mut active_structs = HashSet::new();
                     active_structs.insert(name.clone());
-                    let mut local_slots = Vec::<(i64, CoreStaticTy)>::new();
+                    let mut local_slots = Vec::<(i64, CoreStaticTy, bool)>::new();
                     collect_strong_slots(
                         vid,
                         layout,
@@ -480,7 +494,7 @@ impl ClosedWorldGraph {
                                 local_slots.len()
                             ));
                         }
-                        for (idx, (off, ty)) in local_slots.iter().enumerate() {
+                        for (idx, (off, ty, is_ep)) in local_slots.iter().enumerate() {
                             if idx < base_prefix_len {
                                 if slot_tys[idx] != *ty {
                                     return Err(format!(
@@ -488,18 +502,33 @@ impl ClosedWorldGraph {
                                         name
                                     ));
                                 }
-                                byte_map.insert(*off, idx as u32);
+                                if *is_ep {
+                                    let entry = enum_payload_map.entry(*off).or_default();
+                                    if !entry.contains(&(idx as u32)) {
+                                        entry.push(idx as u32);
+                                    }
+                                } else {
+                                    byte_map.insert(*off, idx as u32);
+                                }
                             } else {
                                 let sid = slot_tys.len() as u32;
                                 slot_tys.push(ty.clone());
-                                byte_map.insert(*off, sid);
+                                if *is_ep {
+                                    enum_payload_map.entry(*off).or_default().push(sid);
+                                } else {
+                                    byte_map.insert(*off, sid);
+                                }
                             }
                         }
                     } else {
-                        for (off, ty) in local_slots {
+                        for (off, ty, is_ep) in local_slots {
                             let sid = slot_tys.len() as u32;
                             slot_tys.push(ty);
-                            byte_map.insert(off, sid);
+                            if is_ep {
+                                enum_payload_map.entry(off).or_default().push(sid);
+                            } else {
+                                byte_map.insert(off, sid);
+                            }
                         }
                     }
 
@@ -518,6 +547,7 @@ impl ClosedWorldGraph {
 
                     vertices[(vid - 1) as usize].slot_tys = slot_tys;
                     vertices[(vid - 1) as usize].byte_offset_to_slot = byte_map;
+                    vertices[(vid - 1) as usize].enum_payload_slots = enum_payload_map;
                 }
                 GraphVertexKey::List(canon) => {
                     if let Some(elem_ty) = list_elem_tys.get(&canon) {
@@ -725,7 +755,77 @@ impl ClosedWorldGraph {
     }
 
     fn slot_for_byte_offset(&self, ty_id: u32, byte_offset: i64) -> Option<u32> {
-        self.vertex(ty_id)?.byte_offset_to_slot.get(&byte_offset).copied()
+        let v = self.vertex(ty_id)?;
+        if let Some(&s) = v.byte_offset_to_slot.get(&byte_offset) {
+            return Some(s);
+        }
+        v.enum_payload_slots
+            .get(&byte_offset)
+            .filter(|slots| slots.len() == 1)
+            .map(|slots| slots[0])
+    }
+
+    fn resolve_slot_for_store(
+        &self,
+        ty_id: u32,
+        byte_offset: i64,
+        val_ty: &CoreStaticTy,
+        skip_release_old: bool,
+    ) -> Option<u32> {
+        let v = self.vertex(ty_id)?;
+        if let Some(ep_slots) = v.enum_payload_slots.get(&byte_offset) {
+            if ep_slots.len() > 1 && !skip_release_old {
+                // Fail closed: multi-slot closed EnumPayload is sound only for immutable
+                // fresh enum construction (`ARC_STORE_FLAG_SKIP_RELEASE_OLD`).
+                return None;
+            }
+            if let Some(&exact) = ep_slots
+                .iter()
+                .find(|&&s| v.slot_tys.get(s as usize) == Some(val_ty))
+            {
+                return Some(exact);
+            }
+            if *val_ty == CoreStaticTy::NullTy {
+                return ep_slots.first().copied();
+            }
+            let matching: Vec<u32> = ep_slots
+                .iter()
+                .copied()
+                .filter(|&s| {
+                    v.slot_tys
+                        .get(s as usize)
+                        .is_some_and(|st| sub_static_ty(self, val_ty, st))
+                })
+                .collect();
+            return if matching.len() == 1 {
+                Some(matching[0])
+            } else {
+                None
+            };
+        }
+        v.byte_offset_to_slot.get(&byte_offset).copied()
+    }
+
+    fn resolve_slot_for_load(
+        &self,
+        ty_id: u32,
+        byte_offset: i64,
+        res_ty: &CoreStaticTy,
+    ) -> Option<u32> {
+        let v = self.vertex(ty_id)?;
+        if let Some(ep_slots) = v.enum_payload_slots.get(&byte_offset) {
+            if let Some(&exact) = ep_slots
+                .iter()
+                .find(|&&s| v.slot_tys.get(s as usize) == Some(res_ty))
+            {
+                return Some(exact);
+            }
+            if ep_slots.len() == 1 {
+                return Some(ep_slots[0]);
+            }
+            return None;
+        }
+        v.byte_offset_to_slot.get(&byte_offset).copied()
     }
 }
 
@@ -891,7 +991,7 @@ fn collect_strong_slots(
     dyn_list_id: Option<u32>,
     v_top: u32,
     active_structs: &mut HashSet<String>,
-    out_slots: &mut Vec<(i64, CoreStaticTy)>,
+    out_slots: &mut Vec<(i64, CoreStaticTy, bool)>,
     adj_sets: &mut BTreeMap<u32, BTreeSet<u32>>,
 ) {
     for field in &layout.fields {
@@ -903,12 +1003,12 @@ fn collect_strong_slots(
             | MirFieldStorageKind::ScalarBool
             | MirFieldStorageKind::ScalarNullable => {}
             MirFieldStorageKind::DynamicAny => {
-                out_slots.push((abs_off, CoreStaticTy::OpenAny));
+                out_slots.push((abs_off, CoreStaticTy::OpenAny, false));
                 adj_sets.entry(owner_vid).or_default().insert(v_top);
             }
             MirFieldStorageKind::InlineStruct { struct_name, .. } => {
                 let Some(sub) = layouts.get(struct_name) else {
-                    out_slots.push((abs_off, CoreStaticTy::OpenAny));
+                    out_slots.push((abs_off, CoreStaticTy::OpenAny, false));
                     adj_sets.entry(owner_vid).or_default().insert(v_top);
                     continue;
                 };
@@ -932,7 +1032,7 @@ fn collect_strong_slots(
                     );
                     active_structs.remove(struct_name);
                 } else {
-                    out_slots.push((abs_off, CoreStaticTy::OpenAny));
+                    out_slots.push((abs_off, CoreStaticTy::OpenAny, false));
                     adj_sets.entry(owner_vid).or_default().insert(v_top);
                 }
             }
@@ -972,12 +1072,11 @@ fn collect_strong_slots(
                     }
                     _ => {}
                 }
-                out_slots.push((abs_off, effective));
+                out_slots.push((abs_off, effective, false));
             }
             MirFieldStorageKind::EnumPayload { payload_tys } => {
                 let mut has_open = false;
-                let mut single_target: Option<u32> = None;
-                let mut mixed = false;
+                let mut closed_tids: Vec<u32> = Vec::new();
                 for pty in payload_tys {
                     let mapped = map_tykind_to_static_ext(
                         pty,
@@ -996,24 +1095,26 @@ fn collect_strong_slots(
                             if tid != 0 {
                                 adj_sets.entry(owner_vid).or_default().insert(tid);
                             }
-                            match single_target {
-                                None => single_target = Some(tid),
-                                Some(prev) if prev == tid => {}
-                                Some(_) => mixed = true,
+                            if !closed_tids.contains(&tid) {
+                                closed_tids.push(tid);
                             }
                         }
                         _ => {}
                     }
                 }
-                let slot_ty = if has_open || mixed {
+                if has_open {
                     adj_sets.entry(owner_vid).or_default().insert(v_top);
-                    CoreStaticTy::OpenAny
-                } else if let Some(tid) = single_target {
-                    CoreStaticTy::Nominal(tid)
+                    out_slots.push((abs_off, CoreStaticTy::OpenAny, true));
+                } else if closed_tids.is_empty() {
+                    out_slots.push((abs_off, CoreStaticTy::Nominal(0), true));
                 } else {
-                    CoreStaticTy::Nominal(0)
-                };
-                out_slots.push((abs_off, slot_ty));
+                    // Multi-variant closed EnumPayload: emit one closed CoreIR slot per
+                    // distinct closed nominal payload type with NO spurious edge to `v_top`.
+                    closed_tids.sort_unstable();
+                    for tid in closed_tids {
+                        out_slots.push((abs_off, CoreStaticTy::Nominal(tid), true));
+                    }
+                }
             }
         }
     }
@@ -1286,6 +1387,10 @@ enum CoreOp {
         recv: CoreOperand,
         slot: u32,
     },
+    BorrowFieldLoad {
+        recv: CoreOperand,
+        slot: u32,
+    },
     ClearSlot {
         recv: CoreOperand,
         slot: u32,
@@ -1330,6 +1435,9 @@ impl CoreOp {
                 ann.to_lean()
             ),
             Self::FieldLoad { recv, slot } => format!(".fieldLoad ({}) {}", recv.to_lean(), slot),
+            Self::BorrowFieldLoad { recv, slot } => {
+                format!(".borrowFieldLoad ({}) {}", recv.to_lean(), slot)
+            }
             Self::ClearSlot { recv, slot } => format!(".clearSlot ({}) {}", recv.to_lean(), slot),
             Self::WeakDowngrade(src) => format!(".weakDowngrade ({})", src.to_lean()),
             Self::WeakUpgrade(wh) => format!(".weakUpgrade ({})", wh.to_lean()),
@@ -1361,6 +1469,7 @@ impl CoreOp {
             | Self::Retain(s)
             | Self::Release(s)
             | Self::FieldLoad { recv: s, .. }
+            | Self::BorrowFieldLoad { recv: s, .. }
             | Self::ClearSlot { recv: s, .. }
             | Self::WeakDowngrade(s)
             | Self::WeakUpgrade(s)
@@ -1508,17 +1617,39 @@ enum CoreLinState {
     Owned(usize),
     Borrowed(usize),
     Consumed,
+    Severed,
     MaybeConsumed,
 }
 
 impl CoreLinState {
+    fn is_zero_mult(self) -> bool {
+        matches!(
+            self,
+            Self::Uninit | Self::Consumed | Self::Borrowed(0) | Self::Severed
+        )
+    }
+
     fn join(self, other: Self) -> Self {
         if self == other {
             return self;
         }
         match (self, other) {
             (Self::Uninit, Self::Consumed) | (Self::Consumed, Self::Uninit) => Self::Consumed,
-            _ => Self::MaybeConsumed,
+            _ => {
+                if self.is_zero_mult() && other.is_zero_mult() {
+                    Self::Severed
+                } else {
+                    Self::MaybeConsumed
+                }
+            }
+        }
+    }
+
+    fn sever_slot(self) -> Self {
+        match self {
+            Self::Borrowed(0) => Self::Severed,
+            Self::Borrowed(k) if k >= 1 => Self::Owned(k),
+            other => other,
         }
     }
 
@@ -1545,6 +1676,7 @@ impl CoreLinState {
             Self::Owned(c) => format!(".owned {c}"),
             Self::Borrowed(c) => format!(".borrowed {c}"),
             Self::Consumed => ".consumed".to_string(),
+            Self::Severed => ".severed".to_string(),
             Self::MaybeConsumed => ".maybeConsumed".to_string(),
         }
     }
@@ -2164,7 +2296,7 @@ fn translate_low_function(
         lin_in: Vec::new(),
         selected_core_site,
     };
-    recompute_core_dom_and_lin(&mut core_fn);
+    recompute_core_dom_and_lin(schema, &mut core_fn);
     Ok(core_fn)
 }
 
@@ -2266,9 +2398,20 @@ fn translate_call_inst(
                     CoreStoreMode::Move
                 };
                 let byte_off = const_i64_in_low(low, &args[1]);
+                let skip_release_old = (flags & ARC_STORE_FLAG_SKIP_RELEASE_OLD) != 0;
                 if let CoreStaticTy::Nominal(rx_tid) = operand_static_ty(&recv, reg_ty) {
                     if let Some(off) = byte_off {
-                        if let Some(slot) = schema.slot_for_byte_offset(rx_tid, off) {
+                        let val_ty_for_slot = if val == CoreOperand::ConstScalar(0) {
+                            CoreStaticTy::NullTy
+                        } else {
+                            operand_static_ty(&val, reg_ty)
+                        };
+                        if let Some(slot) = schema.resolve_slot_for_store(
+                            rx_tid,
+                            off,
+                            &val_ty_for_slot,
+                            skip_release_old,
+                        ) {
                             let slot_expects_strong = schema
                                 .vertex(rx_tid)
                                 .and_then(|v| v.slot_tys.get(slot as usize))
@@ -2382,6 +2525,40 @@ fn translate_call_inst(
             map_param_ownership(raw, &ty)
         })
         .collect();
+    let readonly_strong_heap_runtime = match callee {
+        LowCallee::Runtime(rn) => match rn.as_str() {
+            "talqor_intrinsic_list_len_known"
+            | "talqor_intrinsic_vector_len_known"
+            | "talqor_list_len"
+            | "talqor_vec_len"
+            | "talqor_str_byte_len"
+            | "talqor_str_byte_at"
+            | "talqor_str_eq"
+            | "talqor_str_cmp"
+            | "talqor_str_hash"
+            | "talqor_str_byte_slice_checked"
+            | "talqor_intrinsic_mem_load_f64"
+            | "talqor_intrinsic_typed_list_load_f64"
+            | "talqor_intrinsic_typed_list_load_ptr"
+            | "talqor_intrinsic_struct_unbox"
+            | "talqor_negative_repeat_error"
+            | "talqor_bounds_check_error"
+            | "talqor_intrinsic_mem_store_f64" => true,
+            "talqor_typed_list_push_i64"
+            | "talqor_typed_list_push_f64"
+            | "talqor_intrinsic_typed_list_store_i64"
+            | "talqor_intrinsic_typed_list_store_f64"
+            | "talqor_list_set_f64" => core_args.first().is_some_and(|a| {
+                matches!(
+                    operand_static_ty(a, reg_ty),
+                    CoreStaticTy::Nominal(tid)
+                        if schema.vertex(tid).is_some_and(|v| v.slot_tys.is_empty())
+                )
+            }),
+            _ => false,
+        },
+        _ => false,
+    };
     let argument_access: Vec<CoreArgAccess> = core_args
         .iter()
         .enumerate()
@@ -2391,7 +2568,15 @@ fn translate_call_inst(
                 .get(idx)
                 .copied()
                 .unwrap_or(ArgumentAccess::Read);
-            map_arg_access(raw)
+            let mapped = map_arg_access(raw);
+            if readonly_strong_heap_runtime {
+                match mapped {
+                    CoreArgAccess::None => CoreArgAccess::None,
+                    _ => CoreArgAccess::Read,
+                }
+            } else {
+                mapped
+            }
         })
         .collect();
     let mut return_ownership = map_return_ownership(abi.return_ownership);
@@ -2584,10 +2769,247 @@ fn as_scalar_op(op: CoreOperand, reg_ty: &[CoreStaticTy]) -> CoreOperand {
 }
 
 // ---------------------------------------------------------------------------
-// Forward dominators & R8 LinState certificate computation
+// Forward dominators & R8 LinState certificate computation (exact CoreIR.lean mirror)
 // ---------------------------------------------------------------------------
 
-fn recompute_core_dom_and_lin(fn_ir: &mut CoreFunction) {
+fn classes_disjoint(schema: &ClosedWorldGraph, a: u32, b: u32) -> bool {
+    !schema.is_subtype(a, b) && !schema.is_subtype(b, a)
+}
+
+fn core_op_ty(fn_ir: &CoreFunction, op: &CoreOperand) -> CoreStaticTy {
+    match op {
+        CoreOperand::Reg(r) => fn_ir
+            .reg_ty
+            .get(*r as usize)
+            .cloned()
+            .unwrap_or(CoreStaticTy::Scalar),
+        CoreOperand::ConstNull => CoreStaticTy::NullTy,
+        CoreOperand::ConstScalar(_) => CoreStaticTy::Scalar,
+    }
+}
+
+fn build_canon_copy_table(fn_ir: &CoreFunction) -> Vec<u32> {
+    let mut canon_root = vec![0u32; fn_ir.num_regs];
+    for r0 in 0..fn_ir.num_regs {
+        let mut r = r0 as u32;
+        for _ in 0..fn_ir.num_regs {
+            match fn_ir.reg_def.get(r as usize).and_then(|d| d.as_ref()) {
+                Some(CoreRegDef::Inst(loc)) => {
+                    if let Some(inst) = fn_ir
+                        .blocks
+                        .get(loc.block)
+                        .and_then(|b| b.insts.get(loc.index))
+                    {
+                        if let CoreOp::Copy(CoreOperand::Reg(src)) = inst.op {
+                            if (src as usize) < fn_ir.num_regs && src != r {
+                                r = src;
+                                continue;
+                            }
+                        }
+                    }
+                    break;
+                }
+                _ => break,
+            }
+        }
+        canon_root[r0] = r;
+    }
+    canon_root
+}
+
+fn may_same_obj_alias(fn_ir: &CoreFunction, a: &CoreOperand, b: &CoreOperand) -> bool {
+    if a == b {
+        return true;
+    }
+    let strip_same_obj = |mut r: u32| -> u32 {
+        for _ in 0..fn_ir.num_regs {
+            match fn_ir.reg_def.get(r as usize).and_then(|d| d.as_ref()) {
+                Some(CoreRegDef::Inst(loc)) => {
+                    if let Some(inst) = fn_ir
+                        .blocks
+                        .get(loc.block)
+                        .and_then(|b| b.insts.get(loc.index))
+                    {
+                        match inst.op {
+                            CoreOp::Copy(CoreOperand::Reg(src))
+                            | CoreOp::Borrow(CoreOperand::Reg(src))
+                                if (src as usize) < fn_ir.num_regs && src != r =>
+                            {
+                                r = src;
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                    break;
+                }
+                _ => break,
+            }
+        }
+        r
+    };
+    match (a, b) {
+        (CoreOperand::Reg(ra), CoreOperand::Reg(rb)) => strip_same_obj(*ra) == strip_same_obj(*rb),
+        _ => false,
+    }
+}
+
+fn is_read_only_call_abi(abi: &CoreCallAbi) -> bool {
+    abi.argument_access
+        .iter()
+        .all(|a| matches!(a, CoreArgAccess::None | CoreArgAccess::Read))
+}
+
+fn is_direct_ext_pinned_borrow_def(fn_ir: &CoreFunction, root: u32) -> bool {
+    match fn_ir.reg_def.get(root as usize).and_then(|d| d.as_ref()) {
+        Some(CoreRegDef::Param(idx)) => fn_ir
+            .params
+            .get(*idx)
+            .is_some_and(|p| p.own == CoreParamOwn::Borrowed),
+        Some(CoreRegDef::Inst(loc)) => fn_ir
+            .blocks
+            .get(loc.block)
+            .and_then(|b| b.insts.get(loc.index))
+            .is_some_and(|i| {
+                matches!(
+                    &i.op,
+                    CoreOp::Call { abi, .. } if abi.return_ownership == CoreRetOwn::Borrowed(None)
+                )
+            }),
+        _ => false,
+    }
+}
+
+/// Computes `extBPs` (greatest fixed point over all `.borrowed` `BlockParam` registers)
+/// matching `CoreIR.lean` identically: starts with all `.borrowed` `BlockParam` regs and
+/// iterates `blocks.len() + 1` rounds, keeping `(blk, idx)` iff every incoming edge passes
+/// `ConstNull` or a register whose canonical root is directly ext-pinned or still in `cand`.
+fn compute_ext_bps(fn_ir: &CoreFunction, canon_root: &[u32]) -> (HashSet<u32>, bool) {
+    let strip_copy = |r: u32| -> u32 { canon_root.get(r as usize).copied().unwrap_or(r) };
+    let mut all_borrowed_bps: Vec<(usize, usize, u32)> = Vec::new();
+    let mut cand: HashSet<u32> = HashSet::new();
+    for (b, blk) in fn_ir.blocks.iter().enumerate() {
+        for (i, bp) in blk.params.iter().enumerate() {
+            if bp.own == CoreParamOwn::Borrowed {
+                all_borrowed_bps.push((b, i, bp.reg));
+                cand.insert(bp.reg);
+            }
+        }
+    }
+    let step_filter = |cur: &HashSet<u32>| -> HashSet<u32> {
+        let mut next = HashSet::new();
+        for &(blk, idx, reg) in &all_borrowed_bps {
+            if !cur.contains(&reg) {
+                continue;
+            }
+            let all_edges_ok = fn_ir.blocks.iter().all(|pred_blk| {
+                pred_blk.term.edges().into_iter().all(|(tgt, args)| {
+                    if tgt != blk {
+                        return true;
+                    }
+                    match args.get(idx) {
+                        Some(CoreOperand::ConstNull) => true,
+                        Some(CoreOperand::Reg(a)) => {
+                            let ra = strip_copy(*a);
+                            is_direct_ext_pinned_borrow_def(fn_ir, ra) || cur.contains(&ra)
+                        }
+                        _ => false,
+                    }
+                })
+            });
+            if all_edges_ok {
+                next.insert(reg);
+            }
+        }
+        next
+    };
+    for _ in 0..=fn_ir.blocks.len() {
+        cand = step_filter(&cand);
+    }
+    let closed = step_filter(&cand) == cand;
+    (cand, closed)
+}
+
+fn build_slot_borrow_table(fn_ir: &CoreFunction, canon_root: &[u32]) -> Vec<Option<(u32, u32)>> {
+    let strip_copy = |r: u32| -> u32 { canon_root.get(r as usize).copied().unwrap_or(r) };
+    let mut table = vec![None; fn_ir.num_regs];
+    for r in 0..fn_ir.num_regs {
+        let root = strip_copy(r as u32);
+        if let Some(Some(CoreRegDef::Inst(loc))) = fn_ir.reg_def.get(root as usize) {
+            if let Some(inst) = fn_ir
+                .blocks
+                .get(loc.block)
+                .and_then(|b| b.insts.get(loc.index))
+            {
+                if let CoreOp::BorrowFieldLoad {
+                    recv: CoreOperand::Reg(rx),
+                    slot,
+                } = inst.op
+                {
+                    table[r] = Some((strip_copy(rx), slot));
+                }
+            }
+        }
+    }
+    table
+}
+
+fn sever_all_phi_borrows_in_place(phi_borrow_regs: &[u32], st: &mut [CoreLinState]) {
+    for &r in phi_borrow_regs {
+        st[r as usize] = st[r as usize].sever_slot();
+    }
+}
+
+fn sever_all_slot_borrows_in_place(slot_borrow_regs: &[u32], st: &mut [CoreLinState]) {
+    for &r in slot_borrow_regs {
+        st[r as usize] = st[r as usize].sever_slot();
+    }
+}
+
+fn sever_on_def_in_place(
+    slot_borrow_table: &[Option<(u32, u32)>],
+    slot_borrow_regs: &[u32],
+    dst: u32,
+    st: &mut [CoreLinState],
+) {
+    for &r in slot_borrow_regs {
+        if let Some((b_recv, _)) = slot_borrow_table[r as usize] {
+            if b_recv == dst {
+                st[r as usize] = st[r as usize].sever_slot();
+            }
+        }
+    }
+}
+
+fn sever_on_write_in_place(
+    schema: &ClosedWorldGraph,
+    fn_ir: &CoreFunction,
+    slot_borrow_table: &[Option<(u32, u32)>],
+    slot_borrow_regs: &[u32],
+    write_recv: &CoreOperand,
+    write_slot: u32,
+    st: &mut [CoreLinState],
+) {
+    let w_ty = core_op_ty(fn_ir, write_recv);
+    for &r in slot_borrow_regs {
+        if let Some((b_recv, b_slot)) = slot_borrow_table[r as usize] {
+            if b_slot != write_slot {
+                continue;
+            }
+            let conflicts = match (fn_ir.reg_ty.get(b_recv as usize), &w_ty) {
+                (Some(CoreStaticTy::Nominal(tb)), CoreStaticTy::Nominal(tw)) => {
+                    !classes_disjoint(schema, *tb, *tw)
+                }
+                _ => true,
+            };
+            if conflicts {
+                st[r as usize] = st[r as usize].sever_slot();
+            }
+        }
+    }
+}
+
+fn recompute_core_dom_and_lin(schema: &ClosedWorldGraph, fn_ir: &mut CoreFunction) {
     let n = fn_ir.blocks.len();
     if n == 0 {
         return;
@@ -2640,33 +3062,33 @@ fn recompute_core_dom_and_lin(fn_ir: &mut CoreFunction) {
         }
     }
 
-    // Build canonical copy-alias root table once in O(R) (no HashSet per lookup!).
-    let mut canon_root: Vec<u32> = vec![0; fn_ir.num_regs];
-    for r0 in 0..fn_ir.num_regs {
-        let mut r = r0 as u32;
-        for _ in 0..fn_ir.num_regs {
-            match fn_ir.reg_def.get(r as usize).and_then(|d| d.as_ref()) {
-                Some(CoreRegDef::Inst(loc)) => {
-                    if let Some(inst) = fn_ir
-                        .blocks
-                        .get(loc.block)
-                        .and_then(|b| b.insts.get(loc.index))
-                    {
-                        if let CoreOp::Copy(CoreOperand::Reg(src)) = inst.op {
-                            if (src as usize) < fn_ir.num_regs && src != r {
-                                r = src;
-                                continue;
-                            }
-                        }
-                    }
-                    break;
-                }
-                _ => break,
-            }
-        }
-        canon_root[r0] = r;
-    }
+    // Build canonical copy-alias root, slot-borrow, and phi-borrow tables once in O(R).
+    let canon_root = build_canon_copy_table(fn_ir);
     let strip_alias = |r: u32| -> u32 { canon_root.get(r as usize).copied().unwrap_or(r) };
+    let (ext_bps, _) = compute_ext_bps(fn_ir, &canon_root);
+    let slot_borrow_table = build_slot_borrow_table(fn_ir, &canon_root);
+    let slot_borrow_regs: Vec<u32> = (0..fn_ir.num_regs)
+        .filter(|&r| strip_alias(r as u32) == r as u32 && slot_borrow_table[r].is_some())
+        .map(|r| r as u32)
+        .collect();
+    let phi_borrow_regs: Vec<u32> = (0..fn_ir.num_regs)
+        .filter(|&r| {
+            let r32 = r as u32;
+            strip_alias(r32) == r32
+                && !ext_bps.contains(&r32)
+                && matches!(
+                    fn_ir.reg_def.get(r).and_then(|d| d.as_ref()),
+                    Some(CoreRegDef::BlockParam { blk, idx })
+                        if fn_ir
+                            .blocks
+                            .get(*blk)
+                            .and_then(|b| b.params.get(*idx))
+                            .is_some_and(|bp| bp.own == CoreParamOwn::Borrowed)
+                )
+        })
+        .map(|r| r as u32)
+        .collect();
+
     let mut tracked_table: Vec<bool> = vec![false; fn_ir.num_regs];
     for root in 0..fn_ir.num_regs {
         let is_zi = matches!(
@@ -2689,7 +3111,7 @@ fn recompute_core_dom_and_lin(fn_ir: &mut CoreFunction) {
     }
     let is_tracked = |root: u32| -> bool { tracked_table.get(root as usize).copied().unwrap_or(false) };
 
-    // Forward worklist dataflow over R8 `LinState`.
+    // Forward worklist dataflow over R8/R8c `LinState` (exact mirror of `CoreIR.stepR8Inst`).
     let mut visited = vec![false; n];
     visited[0] = true;
     let mut wl = VecDeque::from([0usize]);
@@ -2708,11 +3130,13 @@ fn recompute_core_dom_and_lin(fn_ir: &mut CoreFunction) {
             match &inst.op {
                 CoreOp::Alloc(_) => {
                     if let Some(dst) = inst.dst {
+                        sever_on_def_in_place(&slot_borrow_table, &slot_borrow_regs, dst, &mut st);
                         st[dst as usize] = CoreLinState::Owned(1);
                     }
                 }
                 CoreOp::Copy(_) => {}
                 CoreOp::Move(src) => {
+                    sever_all_phi_borrows_in_place(&phi_borrow_regs, &mut st);
                     if let CoreOperand::Reg(r) = src {
                         let root = strip_alias(*r);
                         if is_tracked(root) {
@@ -2722,6 +3146,7 @@ fn recompute_core_dom_and_lin(fn_ir: &mut CoreFunction) {
                         }
                     }
                     if let Some(dst) = inst.dst {
+                        sever_on_def_in_place(&slot_borrow_table, &slot_borrow_regs, dst, &mut st);
                         st[dst as usize] = if inst.dst_ty.is_strong_ptr() {
                             CoreLinState::Owned(1)
                         } else {
@@ -2731,10 +3156,22 @@ fn recompute_core_dom_and_lin(fn_ir: &mut CoreFunction) {
                 }
                 CoreOp::Borrow(_) => {
                     if let Some(dst) = inst.dst {
+                        sever_on_def_in_place(&slot_borrow_table, &slot_borrow_regs, dst, &mut st);
                         st[dst as usize] = CoreLinState::Borrowed(0);
                     }
                 }
-                CoreOp::ClearSlot { .. } => {}
+                CoreOp::ClearSlot { recv, slot } => {
+                    sever_on_write_in_place(
+                        schema,
+                        fn_ir,
+                        &slot_borrow_table,
+                        &slot_borrow_regs,
+                        recv,
+                        *slot,
+                        &mut st,
+                    );
+                    sever_all_phi_borrows_in_place(&phi_borrow_regs, &mut st);
+                }
                 CoreOp::Retain(src) => {
                     if let CoreOperand::Reg(r) = src {
                         let root = strip_alias(*r);
@@ -2746,6 +3183,7 @@ fn recompute_core_dom_and_lin(fn_ir: &mut CoreFunction) {
                     }
                 }
                 CoreOp::Release(src) => {
+                    sever_all_phi_borrows_in_place(&phi_borrow_regs, &mut st);
                     if let CoreOperand::Reg(r) = src {
                         let root = strip_alias(*r);
                         if is_tracked(root) {
@@ -2755,20 +3193,51 @@ fn recompute_core_dom_and_lin(fn_ir: &mut CoreFunction) {
                         }
                     }
                 }
-                CoreOp::FieldStore { val, mode, .. } => {
-                    if *mode == CoreStoreMode::Move {
-                        if let CoreOperand::Reg(r) = val {
-                            let root = strip_alias(*r);
-                            if is_tracked(root) {
-                                if let Some(ns) = st[root as usize].consume() {
-                                    st[root as usize] = ns;
+                CoreOp::FieldStore {
+                    recv,
+                    slot,
+                    val,
+                    mode,
+                    ..
+                } => {
+                    match mode {
+                        CoreStoreMode::Copy => {
+                            sever_on_write_in_place(
+                                schema,
+                                fn_ir,
+                                &slot_borrow_table,
+                                &slot_borrow_regs,
+                                recv,
+                                *slot,
+                                &mut st,
+                            );
+                            sever_all_phi_borrows_in_place(&phi_borrow_regs, &mut st);
+                        }
+                        CoreStoreMode::Move => {
+                            sever_all_phi_borrows_in_place(&phi_borrow_regs, &mut st);
+                            if let CoreOperand::Reg(r) = val {
+                                let root = strip_alias(*r);
+                                if is_tracked(root) {
+                                    if let Some(ns) = st[root as usize].consume() {
+                                        st[root as usize] = ns;
+                                    }
                                 }
                             }
+                            sever_on_write_in_place(
+                                schema,
+                                fn_ir,
+                                &slot_borrow_table,
+                                &slot_borrow_regs,
+                                recv,
+                                *slot,
+                                &mut st,
+                            );
                         }
                     }
                 }
                 CoreOp::FieldLoad { .. } | CoreOp::WeakUpgrade(_) => {
                     if let Some(dst) = inst.dst {
+                        sever_on_def_in_place(&slot_borrow_table, &slot_borrow_regs, dst, &mut st);
                         st[dst as usize] = if inst.dst_ty.is_strong_ptr() {
                             CoreLinState::Owned(1)
                         } else {
@@ -2776,8 +3245,19 @@ fn recompute_core_dom_and_lin(fn_ir: &mut CoreFunction) {
                         };
                     }
                 }
+                CoreOp::BorrowFieldLoad { .. } => {
+                    if let Some(dst) = inst.dst {
+                        sever_on_def_in_place(&slot_borrow_table, &slot_borrow_regs, dst, &mut st);
+                        st[dst as usize] = if inst.dst_ty.is_strong_ptr() {
+                            CoreLinState::Borrowed(0)
+                        } else {
+                            CoreLinState::Uninit
+                        };
+                    }
+                }
                 CoreOp::WeakDowngrade(_) | CoreOp::ScalarOp { .. } | CoreOp::ZeroInit => {
                     if let Some(dst) = inst.dst {
+                        sever_on_def_in_place(&slot_borrow_table, &slot_borrow_regs, dst, &mut st);
                         st[dst as usize] = CoreLinState::Uninit;
                     }
                 }
@@ -2795,7 +3275,12 @@ fn recompute_core_dom_and_lin(fn_ir: &mut CoreFunction) {
                             }
                         }
                     }
+                    if !is_read_only_call_abi(abi) {
+                        sever_all_slot_borrows_in_place(&slot_borrow_regs, &mut st);
+                    }
+                    sever_all_phi_borrows_in_place(&phi_borrow_regs, &mut st);
                     if let Some(dst) = inst.dst {
+                        sever_on_def_in_place(&slot_borrow_table, &slot_borrow_regs, dst, &mut st);
                         st[dst as usize] = if !inst.dst_ty.is_strong_ptr() {
                             CoreLinState::Uninit
                         } else {
@@ -2815,11 +3300,13 @@ fn recompute_core_dom_and_lin(fn_ir: &mut CoreFunction) {
             }
             let mut next_st = st.clone();
             let tgt_params = fn_ir.blocks[tgt].params.clone();
+            // Phase 1: consume `.move` branch arguments (severing phi borrows first).
             for (bp, arg) in tgt_params.iter().zip(edge_args.iter()) {
                 if bp.own == CoreParamOwn::Move && bp.ty.is_strong_ptr() {
                     if let CoreOperand::Reg(r) = arg {
                         let root = strip_alias(*r);
                         if is_tracked(root) {
+                            sever_all_phi_borrows_in_place(&phi_borrow_regs, &mut next_st);
                             if let Some(ns) = next_st[root as usize].consume() {
                                 next_st[root as usize] = ns;
                             }
@@ -2827,8 +3314,11 @@ fn recompute_core_dom_and_lin(fn_ir: &mut CoreFunction) {
                     }
                 }
             }
+            // Bind target block parameters (with `severOnDef`).
             for bp in &tgt_params {
-                next_st[bp.reg as usize] = if bp.own == CoreParamOwn::Move && bp.ty.is_strong_ptr() {
+                sever_on_def_in_place(&slot_borrow_table, &slot_borrow_regs, bp.reg, &mut next_st);
+                next_st[bp.reg as usize] = if bp.own == CoreParamOwn::Move && bp.ty.is_strong_ptr()
+                {
                     CoreLinState::Owned(1)
                 } else if bp.own == CoreParamOwn::Borrowed && bp.ty.is_strong_ptr() {
                     CoreLinState::Borrowed(0)
@@ -3939,7 +4429,7 @@ theorem production_accepted_elide_sites_valid
     (hrecv : evalOperand tr[k].regs recv = some (.ptr u))
     (hval : evalOperand tr[k].regs val = some yv) :
     AcyclicWitnessEvidence replayTG tr[k].heap u slot yv.toHeapVal ∧
-    tr[k].heap.roots u ≥ 1 :=
+    SafeState.Reach_heap replayTG tr[k].heap u :=
   theorem_1_elide_sites_satisfy_barrier_elimination production_accepted_check
     hstrong_slots horacle horacle_extra ht hinit hk hblk hinst hop hrecv hval
 
@@ -4559,7 +5049,7 @@ fn check_core_function_mirror(
                             _ => false,
                         }
                 }
-                CoreOp::FieldLoad { recv, slot } => {
+                CoreOp::FieldLoad { recv, slot } | CoreOp::BorrowFieldLoad { recv, slot } => {
                     inst.dst.is_some()
                         && match op_ty(recv) {
                             CoreStaticTy::Nominal(t_rx) => schema
@@ -4713,31 +5203,35 @@ fn check_core_function_mirror(
         }
     }
 
-    // Helper closures for R1-R8 mirror
+    // Helper closures for R1-R8/R8c mirror (exact CoreIR.lean Tier 1 + Tier 2 semantics)
+    let (ext_bps, ext_bps_closed) = compute_ext_bps(fn_ir, &canon_root);
+    if !ext_bps_closed {
+        return Err("checkR8: extBPs greatest fixed point did not converge".to_string());
+    }
+    let slot_borrow_table = build_slot_borrow_table(fn_ir, &canon_root);
+    let slot_borrow_regs: Vec<u32> = (0..fn_ir.num_regs)
+        .filter(|&r| strip_copy(r as u32) == r as u32 && slot_borrow_table[r].is_some())
+        .map(|r| r as u32)
+        .collect();
     let is_ext_pinned_borrow_def = |root: u32| -> bool {
-        match fn_ir.reg_def.get(root as usize).and_then(|d| d.as_ref()) {
-            Some(CoreRegDef::Param(idx)) => fn_ir
-                .params
-                .get(*idx)
-                .is_some_and(|p| p.own == CoreParamOwn::Borrowed),
-            Some(CoreRegDef::BlockParam { blk, idx }) => fn_ir
-                .blocks
-                .get(*blk)
-                .and_then(|b| b.params.get(*idx))
-                .is_some_and(|bp| bp.own == CoreParamOwn::Borrowed),
-            Some(CoreRegDef::Inst(loc)) => fn_ir
-                .blocks
-                .get(loc.block)
-                .and_then(|b| b.insts.get(loc.index))
-                .is_some_and(|i| {
-                    matches!(
-                        &i.op,
-                        CoreOp::Call { abi, .. } if abi.return_ownership == CoreRetOwn::Borrowed(None)
-                    )
-                }),
-            _ => false,
-        }
+        is_direct_ext_pinned_borrow_def(fn_ir, root) || ext_bps.contains(&root)
     };
+    let is_phi_borrow_def = |root: u32| -> bool {
+        !ext_bps.contains(&root)
+            && matches!(
+                fn_ir.reg_def.get(root as usize).and_then(|d| d.as_ref()),
+                Some(CoreRegDef::BlockParam { blk, idx })
+                    if fn_ir
+                        .blocks
+                        .get(*blk)
+                        .and_then(|b| b.params.get(*idx))
+                        .is_some_and(|bp| bp.own == CoreParamOwn::Borrowed)
+            )
+    };
+    let phi_borrow_regs: Vec<u32> = (0..fn_ir.num_regs)
+        .filter(|&r| strip_copy(r as u32) == r as u32 && is_phi_borrow_def(r as u32))
+        .map(|r| r as u32)
+        .collect();
     let borrow_anchor_of = |r: u32| -> Option<u32> {
         let root = strip_copy(r);
         let Some(Some(CoreRegDef::Inst(loc))) = fn_ir.reg_def.get(root as usize) else {
@@ -4746,6 +5240,10 @@ fn check_core_function_mirror(
         let inst = fn_ir.blocks.get(loc.block)?.insts.get(loc.index)?;
         match &inst.op {
             CoreOp::Borrow(CoreOperand::Reg(src)) => Some(strip_copy(*src)),
+            CoreOp::BorrowFieldLoad {
+                recv: CoreOperand::Reg(rx),
+                ..
+            } => Some(strip_copy(*rx)),
             CoreOp::Call { args, abi, .. } => match abi.return_ownership {
                 CoreRetOwn::Borrowed(Some(k)) => match args.get(k) {
                     Some(CoreOperand::Reg(a)) => Some(strip_copy(*a)),
@@ -4760,7 +5258,7 @@ fn check_core_function_mirror(
         let mut cur = start;
         for _ in 0..fn_ir.num_regs {
             let root = strip_copy(cur);
-            if is_ext_pinned_borrow_def(root) {
+            if is_ext_pinned_borrow_def(root) || is_phi_borrow_def(root) {
                 return true;
             }
             let Some(anc) = borrow_anchor_of(root) else {
@@ -4796,12 +5294,18 @@ fn check_core_function_mirror(
         }
     };
     let can_def_owned = |st: &[CoreLinState], dst: u32| -> bool {
-        matches!(st[dst as usize], CoreLinState::Uninit | CoreLinState::Consumed)
+        matches!(
+            st[dst as usize],
+            CoreLinState::Uninit | CoreLinState::Consumed | CoreLinState::Severed
+        )
     };
     let can_def_non_owned = |st: &[CoreLinState], dst: u32| -> bool {
         matches!(
             st[dst as usize],
-            CoreLinState::Uninit | CoreLinState::Consumed | CoreLinState::Borrowed(0)
+            CoreLinState::Uninit
+                | CoreLinState::Consumed
+                | CoreLinState::Borrowed(0)
+                | CoreLinState::Severed
         )
     };
     let inst_may_escape = |root: u32, inst: &CoreInst, allow_wip: bool| -> bool {
@@ -4809,6 +5313,7 @@ fn check_core_function_mirror(
             CoreOp::Alloc(_)
             | CoreOp::Copy(_)
             | CoreOp::FieldLoad { .. }
+            | CoreOp::BorrowFieldLoad { .. }
             | CoreOp::WeakUpgrade(_)
             | CoreOp::WeakRelease(_)
             | CoreOp::ScalarOp { .. }
@@ -5275,11 +5780,13 @@ fn check_core_function_mirror(
                     if !can_def_owned(&st, dst) {
                         return Err(format!("checkR8 b{b}:i{idx}: alloc cannot redefine r{dst} ({:?})", st[dst as usize]));
                     }
+                    sever_on_def_in_place(&slot_borrow_table, &slot_borrow_regs, dst, &mut st);
                     st[dst as usize] = CoreLinState::Owned(1);
                 }
                 CoreOp::Copy(_) => {}
                 CoreOp::Move(src) => {
                     let dst = inst.dst.ok_or("R8 move missing dst")?;
+                    sever_all_phi_borrows_in_place(&phi_borrow_regs, &mut st);
                     if let CoreOperand::Reg(r) = src {
                         let root = strip_copy(*r);
                         if is_tracked_root(root) {
@@ -5292,11 +5799,13 @@ fn check_core_function_mirror(
                         if !can_def_owned(&st, dst) {
                             return Err(format!("checkR8 b{b}:i{idx}: move cannot redefine r{dst}"));
                         }
+                        sever_on_def_in_place(&slot_borrow_table, &slot_borrow_regs, dst, &mut st);
                         st[dst as usize] = CoreLinState::Owned(1);
                     } else {
                         if !can_def_non_owned(&st, dst) {
                             return Err(format!("checkR8 b{b}:i{idx}: move non-owned redefine r{dst}"));
                         }
+                        sever_on_def_in_place(&slot_borrow_table, &slot_borrow_regs, dst, &mut st);
                         st[dst as usize] = CoreLinState::Uninit;
                     }
                 }
@@ -5305,6 +5814,7 @@ fn check_core_function_mirror(
                     if !can_def_non_owned(&st, dst) {
                         return Err(format!("checkR8 b{b}:i{idx}: borrow cannot redefine r{dst}"));
                     }
+                    sever_on_def_in_place(&slot_borrow_table, &slot_borrow_regs, dst, &mut st);
                     st[dst as usize] = CoreLinState::Borrowed(0);
                 }
                 CoreOp::Retain(src) => {
@@ -5318,6 +5828,7 @@ fn check_core_function_mirror(
                     }
                 }
                 CoreOp::Release(src) => {
+                    sever_all_phi_borrows_in_place(&phi_borrow_regs, &mut st);
                     if let CoreOperand::Reg(r) = src {
                         let root = strip_copy(*r);
                         if is_tracked_root(root) {
@@ -5327,8 +5838,27 @@ fn check_core_function_mirror(
                         }
                     }
                 }
-                CoreOp::FieldStore { val, mode, .. } => {
-                    if *mode == CoreStoreMode::Move {
+                CoreOp::FieldStore {
+                    recv,
+                    slot,
+                    val,
+                    mode,
+                    ..
+                } => match mode {
+                    CoreStoreMode::Copy => {
+                        sever_on_write_in_place(
+                            schema,
+                            fn_ir,
+                            &slot_borrow_table,
+                            &slot_borrow_regs,
+                            recv,
+                            *slot,
+                            &mut st,
+                        );
+                        sever_all_phi_borrows_in_place(&phi_borrow_regs, &mut st);
+                    }
+                    CoreStoreMode::Move => {
+                        sever_all_phi_borrows_in_place(&phi_borrow_regs, &mut st);
                         if let CoreOperand::Reg(r) = val {
                             let root = strip_copy(*r);
                             if is_tracked_root(root) {
@@ -5337,28 +5867,72 @@ fn check_core_function_mirror(
                                     .ok_or_else(|| format!("checkR8 b{b}:i{idx}: store-move consume failed on r{root} ({:?})", st[root as usize]))?;
                             }
                         }
+                        if !(may_same_obj_alias(fn_ir, recv, val) || check_r8_use_op(&st, recv)) {
+                            return Err(format!(
+                                "checkR8 b{b}:i{idx}: store-move receiver {recv:?} lost anchor after consuming {val:?}"
+                            ));
+                        }
+                        sever_on_write_in_place(
+                            schema,
+                            fn_ir,
+                            &slot_borrow_table,
+                            &slot_borrow_regs,
+                            recv,
+                            *slot,
+                            &mut st,
+                        );
                     }
-                }
+                },
                 CoreOp::FieldLoad { .. } | CoreOp::WeakUpgrade(_) => {
                     let dst = inst.dst.ok_or("R8 load/upgrade missing dst")?;
                     if inst.dst_ty.is_strong_ptr() {
                         if !can_def_owned(&st, dst) {
                             return Err(format!("checkR8 b{b}:i{idx}: load/upgrade redefine r{dst} ({:?})", st[dst as usize]));
                         }
+                        sever_on_def_in_place(&slot_borrow_table, &slot_borrow_regs, dst, &mut st);
                         st[dst as usize] = CoreLinState::Owned(1);
                     } else {
                         if !can_def_non_owned(&st, dst) {
                             return Err(format!("checkR8 b{b}:i{idx}: load/upgrade non-owned redefine r{dst}"));
                         }
+                        sever_on_def_in_place(&slot_borrow_table, &slot_borrow_regs, dst, &mut st);
                         st[dst as usize] = CoreLinState::Uninit;
                     }
                 }
-                CoreOp::ClearSlot { .. } | CoreOp::WeakRelease(_) => {}
+                CoreOp::BorrowFieldLoad { .. } => {
+                    let dst = inst.dst.ok_or("R8 borrowFieldLoad missing dst")?;
+                    if !can_def_non_owned(&st, dst) {
+                        return Err(format!(
+                            "checkR8 b{b}:i{idx}: borrowFieldLoad redefine r{dst} ({:?})",
+                            st[dst as usize]
+                        ));
+                    }
+                    sever_on_def_in_place(&slot_borrow_table, &slot_borrow_regs, dst, &mut st);
+                    st[dst as usize] = if inst.dst_ty.is_strong_ptr() {
+                        CoreLinState::Borrowed(0)
+                    } else {
+                        CoreLinState::Uninit
+                    };
+                }
+                CoreOp::ClearSlot { recv, slot } => {
+                    sever_on_write_in_place(
+                        schema,
+                        fn_ir,
+                        &slot_borrow_table,
+                        &slot_borrow_regs,
+                        recv,
+                        *slot,
+                        &mut st,
+                    );
+                    sever_all_phi_borrows_in_place(&phi_borrow_regs, &mut st);
+                }
+                CoreOp::WeakRelease(_) => {}
                 CoreOp::WeakDowngrade(_) | CoreOp::ScalarOp { .. } | CoreOp::ZeroInit => {
                     let dst = inst.dst.ok_or("R8 scalar/zeroinit missing dst")?;
                     if !can_def_non_owned(&st, dst) {
                         return Err(format!("checkR8 b{b}:i{idx}: scalar/zeroinit redefine r{dst}"));
                     }
+                    sever_on_def_in_place(&slot_borrow_table, &slot_borrow_regs, dst, &mut st);
                     st[dst as usize] = CoreLinState::Uninit;
                 }
                 CoreOp::Call { args, abi, .. } => {
@@ -5396,11 +5970,16 @@ fn check_core_function_mirror(
                             }
                         }
                     }
+                    if !is_read_only_call_abi(abi) {
+                        sever_all_slot_borrows_in_place(&slot_borrow_regs, &mut st);
+                    }
+                    sever_all_phi_borrows_in_place(&phi_borrow_regs, &mut st);
                     if let Some(dst) = inst.dst {
                         if !inst.dst_ty.is_strong_ptr() {
                             if !can_def_non_owned(&st, dst) {
                                 return Err(format!("checkR8 b{b}:i{idx}: call non-ptr redefine r{dst}"));
                             }
+                            sever_on_def_in_place(&slot_borrow_table, &slot_borrow_regs, dst, &mut st);
                             st[dst as usize] = CoreLinState::Uninit;
                         } else {
                             match abi.return_ownership {
@@ -5408,12 +5987,14 @@ fn check_core_function_mirror(
                                     if !can_def_owned(&st, dst) {
                                         return Err(format!("checkR8 b{b}:i{idx}: call owned redefine r{dst} ({:?})", st[dst as usize]));
                                     }
+                                    sever_on_def_in_place(&slot_borrow_table, &slot_borrow_regs, dst, &mut st);
                                     st[dst as usize] = CoreLinState::Owned(1);
                                 }
                                 CoreRetOwn::Borrowed(_) => {
                                     if !can_def_non_owned(&st, dst) {
                                         return Err(format!("checkR8 b{b}:i{idx}: call borrowed redefine r{dst}"));
                                     }
+                                    sever_on_def_in_place(&slot_borrow_table, &slot_borrow_regs, dst, &mut st);
                                     st[dst as usize] = CoreLinState::Borrowed(0);
                                 }
                             }
@@ -5462,6 +6043,7 @@ fn check_core_function_mirror(
                 for (tgt, eargs) in blk.term.edges() {
                     let tblk = &fn_ir.blocks[tgt];
                     let mut st_edge = st.clone();
+                    // Phase 1 (`consumeBranchMovesLin`): consume `.move` strong args first.
                     for (bp, arg) in tblk.params.iter().zip(eargs.iter()) {
                         match bp.own {
                             CoreParamOwn::Move => {
@@ -5469,6 +6051,7 @@ fn check_core_function_mirror(
                                     if let CoreOperand::Reg(r) = arg {
                                         let root = strip_copy(*r);
                                         if is_tracked_root(root) {
+                                            sever_all_phi_borrows_in_place(&phi_borrow_regs, &mut st_edge);
                                             st_edge[root as usize] = st_edge[root as usize]
                                                 .consume()
                                                 .ok_or_else(|| format!("checkR8 b{b}->b{tgt}: branch move consume failed on r{root} ({:?})", st_edge[root as usize]))?;
@@ -5476,36 +6059,46 @@ fn check_core_function_mirror(
                                     }
                                 }
                             }
-                            CoreParamOwn::Borrowed => {
-                                let pinned = match arg {
-                                    CoreOperand::Reg(r) => is_ext_pinned_borrow_def(strip_copy(*r)),
-                                    CoreOperand::ConstNull => true,
-                                    CoreOperand::ConstScalar(_) => false,
-                                };
-                                if !pinned {
-                                    return Err(format!("checkR8 b{b}->b{tgt}: borrowed bp arg {arg:?} not ext-pinned"));
-                                }
-                            }
+                            CoreParamOwn::Borrowed => {}
                             CoreParamOwn::MoveUnique => {
                                 return Err(format!("checkR8 b{b}->b{tgt}: MoveUnique block param forbidden"));
                             }
                         }
                     }
+                    // Phase 2 (`checkBranchBorrowsLin`): verify `.borrowed` args remain anchored on `st_after_moves`.
+                    for (bp, arg) in tblk.params.iter().zip(eargs.iter()) {
+                        if bp.own == CoreParamOwn::Borrowed {
+                            let ok = match arg {
+                                CoreOperand::ConstNull => true,
+                                CoreOperand::Reg(_) => check_r8_use_op(&st_edge, arg),
+                                CoreOperand::ConstScalar(_) => false,
+                            };
+                            if !ok {
+                                return Err(format!(
+                                    "checkR8 b{b}->b{tgt}: borrowed bp arg {arg:?} not anchored after branch moves"
+                                ));
+                            }
+                        }
+                    }
+                    // Bind target block parameters (with `severOnDef`).
                     for bp in &tblk.params {
                         if bp.own == CoreParamOwn::Move && bp.ty.is_strong_ptr() {
                             if !can_def_owned(&st_edge, bp.reg) {
                                 return Err(format!("checkR8 b{b}->b{tgt}: bp r{} redefine owned failed ({:?})", bp.reg, st_edge[bp.reg as usize]));
                             }
+                            sever_on_def_in_place(&slot_borrow_table, &slot_borrow_regs, bp.reg, &mut st_edge);
                             st_edge[bp.reg as usize] = CoreLinState::Owned(1);
                         } else if bp.own == CoreParamOwn::Borrowed && bp.ty.is_strong_ptr() {
                             if !can_def_non_owned(&st_edge, bp.reg) {
                                 return Err(format!("checkR8 b{b}->b{tgt}: bp r{} redefine borrowed failed", bp.reg));
                             }
+                            sever_on_def_in_place(&slot_borrow_table, &slot_borrow_regs, bp.reg, &mut st_edge);
                             st_edge[bp.reg as usize] = CoreLinState::Borrowed(0);
                         } else {
                             if !can_def_non_owned(&st_edge, bp.reg) {
                                 return Err(format!("checkR8 b{b}->b{tgt}: bp r{} redefine scalar failed", bp.reg));
                             }
+                            sever_on_def_in_place(&slot_borrow_table, &slot_borrow_regs, bp.reg, &mut st_edge);
                             st_edge[bp.reg as usize] = CoreLinState::Uninit;
                         }
                     }
@@ -5851,16 +6444,24 @@ fn translate_low_function_batch(
     }
 
     // Compute live values (mirroring `low.rs:5773-5814` `compute_live_values_for_r8`):
-    // start from reachable instruction & terminator uses (excluding guaranteed no-op releases of
-    // static immortal string literals and proven-always-null pointers), then close transitively
-    // over incoming operands of live BlockParams. Dead BlockParams left by inlining / no-op
-    // cleanup are pruned.
+    // start from reachable non-Copy instruction & terminator uses (excluding guaranteed no-op
+    // releases of static immortal string literals and proven-always-null pointers), then close
+    // transitively over live `LowOp::Copy` sources and incoming operands of live BlockParams.
+    // Dead BlockParams and dead `LowOp::Copy` instructions left by inlining / no-op cleanup are
+    // pruned so dead post-sever copies do not spuriously trigger `CoreIR.stepR8Inst`.
     let mut live_vals: HashSet<LowValueId> = HashSet::new();
     let mut live_work: Vec<LowValueId> = Vec::new();
+    let mut copy_src_by_val: HashMap<LowValueId, LowValueId> = HashMap::new();
     for &orig_idx in &rpo_orig_indices {
         let blk = &low.blocks[orig_idx];
         let mut uses = HashSet::new();
         for inst in &blk.instructions {
+            if let LowOp::Copy(src) = &inst.op {
+                if let LowOperandKind::Value(sv) = src.kind {
+                    copy_src_by_val.insert(inst.result, sv);
+                }
+                continue;
+            }
             let is_noop_immortal_or_null_release = match &inst.op {
                 LowOp::ArcRelease { value, .. } => matches!(
                     value.kind,
@@ -5903,6 +6504,11 @@ fn translate_low_function_batch(
         }
     }
     while let Some(v) = live_work.pop() {
+        if let Some(&src) = copy_src_by_val.get(&v) {
+            if live_vals.insert(src) {
+                live_work.push(src);
+            }
+        }
         if let Some(bp) = bp_by_val.get(&v) {
             for (pred, op) in &bp.incoming {
                 if !block_remap.contains_key(pred) {
@@ -5960,6 +6566,278 @@ fn translate_low_function_batch(
             ty: pty,
             own: pown,
         });
+    }
+
+    // Helper: chase LowOp::Copy chains to canonical non-Copy LowValueId.
+    let low_strip_copy = |mut vid: LowValueId| -> LowValueId {
+        for _ in 0..64 {
+            let Some(v) = low.values.get(vid as usize) else {
+                break;
+            };
+            if let LowValueDefinition::Instruction { block, index } = v.definition {
+                if let Some(inst) = low
+                    .blocks
+                    .iter()
+                    .find(|b| b.id == block)
+                    .and_then(|b| b.instructions.get(index))
+                {
+                    if let LowOp::Copy(LowOperand {
+                        kind: LowOperandKind::Value(src),
+                        ..
+                    }) = inst.op
+                    {
+                        if src != vid {
+                            vid = src;
+                            continue;
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        vid
+    };
+
+    // Collect strong-pointer unretained slot borrows (`mem_load_i64` / `typed_list_load_i64`)
+    // in reachable blocks so we can (a) classify `.borrowed` phi cursor BlockParams (Tier 2)
+    // and (b) fail closed on T3 destructive-take / deferred-T3 transfers (`SKIP_RELEASE_OLD`).
+    #[derive(Clone)]
+    enum LowSlotBorrowOrigin {
+        Obj {
+            parent: LowValueId,
+            off: Option<i64>,
+            def_rpo_pos: usize,
+            def_idx: usize,
+        },
+        List {
+            list: LowValueId,
+            idx_op: Option<LowOperand>,
+            def_rpo_pos: usize,
+            def_idx: usize,
+        },
+    }
+    let mut slot_borrow_origins: HashMap<LowValueId, LowSlotBorrowOrigin> = HashMap::new();
+    for (rpo_pos, &orig_idx) in rpo_orig_indices.iter().enumerate() {
+        for (i_idx, inst) in low.blocks[orig_idx].instructions.iter().enumerate() {
+            if let LowOp::Call {
+                callee: LowCallee::Runtime(rn),
+                args,
+                ..
+            } = &inst.op
+            {
+                if is_unretained_slot_borrow_runtime(rn)
+                    && val_static_ty(inst.result).is_strong_ptr()
+                {
+                    if let Some(LowOperand {
+                        kind: LowOperandKind::Value(pv),
+                        ..
+                    }) = args.first()
+                    {
+                        let origin = if rn == "talqor_intrinsic_mem_load_i64" {
+                            LowSlotBorrowOrigin::Obj {
+                                parent: low_strip_copy(*pv),
+                                off: args.get(1).and_then(|o| const_i64_in_low(low, o)),
+                                def_rpo_pos: rpo_pos,
+                                def_idx: i_idx,
+                            }
+                        } else {
+                            LowSlotBorrowOrigin::List {
+                                list: low_strip_copy(*pv),
+                                idx_op: args.get(1).cloned(),
+                                def_rpo_pos: rpo_pos,
+                                def_idx: i_idx,
+                            }
+                        };
+                        slot_borrow_origins.insert(inst.result, origin);
+                    }
+                }
+            }
+        }
+    }
+
+    let same_low_idx_op = |a: Option<&LowOperand>, b: Option<&LowOperand>| -> bool {
+        match (a.map(|o| &o.kind), b.map(|o| &o.kind)) {
+            (Some(LowOperandKind::ConstInt(x)), Some(LowOperandKind::ConstInt(y))) => x == y,
+            (Some(LowOperandKind::Value(u)), Some(LowOperandKind::Value(v))) => {
+                low_strip_copy(*u) == low_strip_copy(*v)
+            }
+            _ => false,
+        }
+    };
+
+    // Detect T3 destructive-take & deferred-T3 transfer sites (`SKIP_RELEASE_OLD` promoting or
+    // moving a live unretained slot borrow without retain). Keep strictly fail-closed until
+    // CoreIR models T3 atomic take/transfer ops.
+    let mut t3_take_sites: HashSet<(BlockId, usize)> = HashSet::new();
+    if !slot_borrow_origins.is_empty() {
+        for (store_rpo_pos, &orig_idx) in rpo_orig_indices.iter().enumerate() {
+            let blk = &low.blocks[orig_idx];
+            for (i_idx, inst) in blk.instructions.iter().enumerate() {
+                let LowOp::Call {
+                    callee: LowCallee::Runtime(rn),
+                    args,
+                    ..
+                } = &inst.op
+                else {
+                    continue;
+                };
+                if !matches!(
+                    rn.as_str(),
+                    "talqor_intrinsic_obj_store_ptr"
+                        | "talqor_intrinsic_obj_store_any"
+                        | "talqor_intrinsic_typed_list_store_ptr"
+                ) || args.len() <= 4
+                {
+                    continue;
+                }
+                let flags = const_i64_in_low(low, &args[4]).unwrap_or(0);
+                let skip_release_old = (flags & ARC_STORE_FLAG_SKIP_RELEASE_OLD) != 0;
+                if !skip_release_old {
+                    continue;
+                }
+                let is_move = (flags & ARC_STORE_FLAG_RETAIN_NEW) == 0;
+                let val_idx = if rn == "talqor_intrinsic_obj_store_any" {
+                    2
+                } else {
+                    3
+                };
+                // Deferred T3: Move-storing an unretained slot borrow with SKIP_RELEASE_OLD.
+                let deferred_t3 = is_move
+                    && matches!(
+                        args[val_idx].kind,
+                        LowOperandKind::Value(vv)
+                            if slot_borrow_origins.contains_key(&low_strip_copy(vv))
+                    );
+                // Standard T3: SKIP_RELEASE_OLD overwrite of the exact slot of a live slot borrow
+                // that was loaded BEFORE this store (excluding fresh-init stores that precede
+                // later reads of the initialized field).
+                let standard_t3 = match args[0].kind {
+                    LowOperandKind::Value(rxv) => {
+                        let rx_root = low_strip_copy(rxv);
+                        let is_list = rn == "talqor_intrinsic_typed_list_store_ptr";
+                        let store_off = if !is_list {
+                            const_i64_in_low(low, &args[1])
+                        } else {
+                            None
+                        };
+                        slot_borrow_origins.iter().any(|(&sb_vid, origin)| {
+                            if !live_vals.contains(&sb_vid) {
+                                return false;
+                            }
+                            match origin {
+                                LowSlotBorrowOrigin::Obj {
+                                    parent,
+                                    off,
+                                    def_rpo_pos,
+                                    def_idx,
+                                } if !is_list => {
+                                    let precedes = *def_rpo_pos < store_rpo_pos
+                                        || (*def_rpo_pos == store_rpo_pos && *def_idx < i_idx);
+                                    precedes
+                                        && *parent == rx_root
+                                        && *off == store_off
+                                        && store_off.is_some()
+                                }
+                                LowSlotBorrowOrigin::List {
+                                    list,
+                                    idx_op,
+                                    def_rpo_pos,
+                                    def_idx,
+                                } if is_list => {
+                                    let precedes = *def_rpo_pos < store_rpo_pos
+                                        || (*def_rpo_pos == store_rpo_pos && *def_idx < i_idx);
+                                    precedes
+                                        && *list == rx_root
+                                        && same_low_idx_op(idx_op.as_ref(), args.get(1))
+                                }
+                                _ => false,
+                            }
+                        })
+                    }
+                    _ => false,
+                };
+                if deferred_t3 || standard_t3 {
+                    t3_take_sites.insert((blk.id, i_idx));
+                }
+            }
+        }
+    }
+
+    // Track canonical roots retained by `talqor_arc_retain` in each reachable block so that a
+    // `.borrowed` slot-borrow BlockParam (e.g. `b55:v616` in `cd` or `b69:v1274` in `ir_opt_10k`)
+    // that is promoted via `talqor_arc_retain` (`Borrowed(0) -> Borrowed(1)`) before flowing into
+    // a downstream owned `.move` BlockParam does not misclassify that downstream BlockParam as
+    // `.borrowed`.
+    let mut retained_in_block: HashMap<BlockId, HashSet<LowValueId>> = HashMap::new();
+    for &orig_idx in &rpo_orig_indices {
+        let blk = &low.blocks[orig_idx];
+        for inst in &blk.instructions {
+            if let LowOp::Call {
+                callee: LowCallee::Runtime(rn),
+                args,
+                ..
+            } = &inst.op
+            {
+                if rn == "talqor_arc_retain" && args.len() > 1 {
+                    if let LowOperandKind::Value(vid) = args[1].kind {
+                        retained_in_block
+                            .entry(blk.id)
+                            .or_default()
+                            .insert(low_strip_copy(vid));
+                    }
+                }
+            }
+        }
+    }
+    let val_def_block = |vid: LowValueId| -> Option<BlockId> {
+        match low.values.get(vid as usize).map(|v| v.definition) {
+            Some(LowValueDefinition::BlockParam { block })
+            | Some(LowValueDefinition::Instruction { block, .. }) => Some(block),
+            _ => None,
+        }
+    };
+
+    // Least fixed point of live strong-pointer BlockParams receiving any unretained slot borrow
+    // (or transitively another unretained slot-borrow BlockParam). Classified as CoreIR `.borrowed`
+    // (`isPhiBorrowDef` in `CoreIR.lean`, Tier 2).
+    let mut slot_borrow_bp_vals: HashSet<LowValueId> = HashSet::new();
+    if !slot_borrow_origins.is_empty() {
+        loop {
+            let mut changed = false;
+            for &orig_idx in &rpo_orig_indices {
+                for bp in &low.blocks[orig_idx].params {
+                    if !live_vals.contains(&bp.value)
+                        || static_null_vals.contains(&bp.value)
+                        || slot_borrow_bp_vals.contains(&bp.value)
+                        || !val_static_ty(bp.value).is_strong_ptr()
+                    {
+                        continue;
+                    }
+                    let has_sb = bp.incoming.iter().any(|(pred, inc)| {
+                        block_remap.contains_key(pred)
+                            && matches!(inc.kind, LowOperandKind::Value(v) if {
+                                let rv = low_strip_copy(v);
+                                let is_sb = slot_borrow_origins.contains_key(&rv)
+                                    || slot_borrow_bp_vals.contains(&rv);
+                                let retained = retained_in_block
+                                    .get(pred)
+                                    .is_some_and(|s| s.contains(&rv))
+                                    || val_def_block(rv)
+                                        .and_then(|db| retained_in_block.get(&db))
+                                        .is_some_and(|s| s.contains(&rv));
+                                is_sb && !retained
+                            })
+                    });
+                    if has_sb {
+                        slot_borrow_bp_vals.insert(bp.value);
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
     }
 
     // Helper: check if a LowValueId is statically known to be an externally pinned borrow param
@@ -6026,7 +6904,9 @@ fn translate_low_function_batch(
                 let bty = val_static_ty(bp.value);
                 let bown = if !bty.is_strong_ptr() {
                     CoreParamOwn::Move
-                } else if immortal_str_vals.contains(&bp.value) {
+                } else if immortal_str_vals.contains(&bp.value)
+                    || slot_borrow_bp_vals.contains(&bp.value)
+                {
                     CoreParamOwn::Borrowed
                 } else {
                     let all_pinned_or_null = bp.incoming.iter().all(|(pred, inc)| {
@@ -6072,6 +6952,47 @@ fn translate_low_function_batch(
             insts: Vec::new(),
             term: CoreTerminator::Ret(CoreOperand::ConstScalar(0)),
         });
+    }
+
+    // Identify `ImmortalStringLiteral` roots whose copy-aliases flow into a live `.move`
+    // BlockParam or an `Owned`/`Fresh` return. Since type 0 (`String`) is a zero-slot leaf,
+    // lowering such an immortal literal to `CoreOp::Alloc(0)` (`Owned(1)`) preserves leaf
+    // typing and acyclic witness semantics while satisfying `CoreIR.consumeBranchMovesLin`.
+    let mut immortal_lit_needs_owned: HashSet<LowValueId> = HashSet::new();
+    let fn_ret_moves = matches!(
+        map_return_ownership(low.signature.return_ownership),
+        CoreRetOwn::Owned | CoreRetOwn::Fresh
+    );
+    for (rpo_pos, &orig_idx) in rpo_orig_indices.iter().enumerate() {
+        let c_idx = rpo_pos + offset;
+        let block = &low.blocks[orig_idx];
+        for (core_bp_i, &orig_bp_i) in live_bp_indices[c_idx].iter().enumerate() {
+            if core_blocks[c_idx].params[core_bp_i].own == CoreParamOwn::Move {
+                for (pred, inc) in &block.params[orig_bp_i].incoming {
+                    if !block_remap.contains_key(pred) {
+                        continue;
+                    }
+                    if let LowOperandKind::Value(v) = inc.kind {
+                        let rv = low_strip_copy(v);
+                        if immortal_str_vals.contains(&rv) {
+                            immortal_lit_needs_owned.insert(rv);
+                        }
+                    }
+                }
+            }
+        }
+        if fn_ret_moves {
+            if let LowTerminator::Return(LowOperand {
+                kind: LowOperandKind::Value(v),
+                ..
+            }) = block.terminator
+            {
+                let rv = low_strip_copy(v);
+                if immortal_str_vals.contains(&rv) {
+                    immortal_lit_needs_owned.insert(rv);
+                }
+            }
+        }
     }
 
     let expected_site_map: HashMap<(BlockId, usize), &BatchSiteSpec> = expected_sites
@@ -6131,33 +7052,37 @@ fn translate_low_function_batch(
 
             let translated: Option<(bool, CoreStaticTy, CoreOp)> = match &inst.op {
                 LowOp::Copy(src) => {
-                    let mapped_src = map_op(src, &val_to_reg);
-                    match &mapped_src {
-                        CoreOperand::Reg(r) => {
-                            let src_ty = reg_ty[*r as usize].clone();
-                            Some((true, src_ty, CoreOp::Copy(mapped_src)))
-                        }
-                        CoreOperand::ConstNull => {
-                            let zty = match res_ty {
-                                CoreStaticTy::Nominal(id) => CoreStaticTy::Nominal(id),
-                                CoreStaticTy::OpenAny => CoreStaticTy::OpenAny,
-                                _ => CoreStaticTy::NullTy,
-                            };
-                            Some((true, zty, CoreOp::ZeroInit))
-                        }
-                        CoreOperand::ConstScalar(n) => {
-                            if res_ty.is_strong_ptr() && *n == 0 {
-                                Some((true, res_ty.clone(), CoreOp::ZeroInit))
-                            } else {
-                                Some((
-                                    true,
-                                    CoreStaticTy::Scalar,
-                                    CoreOp::ScalarOp {
-                                        binop: CoreBinOp::Add,
-                                        lhs: mapped_src,
-                                        rhs: CoreOperand::ConstScalar(0),
-                                    },
-                                ))
+                    if !live_vals.contains(&inst.result) {
+                        None
+                    } else {
+                        let mapped_src = map_op(src, &val_to_reg);
+                        match &mapped_src {
+                            CoreOperand::Reg(r) => {
+                                let src_ty = reg_ty[*r as usize].clone();
+                                Some((true, src_ty, CoreOp::Copy(mapped_src)))
+                            }
+                            CoreOperand::ConstNull => {
+                                let zty = match res_ty {
+                                    CoreStaticTy::Nominal(id) => CoreStaticTy::Nominal(id),
+                                    CoreStaticTy::OpenAny => CoreStaticTy::OpenAny,
+                                    _ => CoreStaticTy::NullTy,
+                                };
+                                Some((true, zty, CoreOp::ZeroInit))
+                            }
+                            CoreOperand::ConstScalar(n) => {
+                                if res_ty.is_strong_ptr() && *n == 0 {
+                                    Some((true, res_ty.clone(), CoreOp::ZeroInit))
+                                } else {
+                                    Some((
+                                        true,
+                                        CoreStaticTy::Scalar,
+                                        CoreOp::ScalarOp {
+                                            binop: CoreBinOp::Add,
+                                            lhs: mapped_src,
+                                            rhs: CoreOperand::ConstScalar(0),
+                                        },
+                                    ))
+                                }
                             }
                         }
                     }
@@ -6308,21 +7233,25 @@ fn translate_low_function_batch(
                     }
                 }
                 LowOp::ImmortalStringLiteral(_) => {
-                    let cid = get_or_assign_callee_id(&mut callee_ids, "__immortal_string_lit");
-                    Some((
-                        true,
-                        CoreStaticTy::Nominal(0),
-                        CoreOp::Call {
-                            callee: cid,
-                            args: Vec::new(),
-                            abi: CoreCallAbi {
-                                param_ownership: Vec::new(),
-                                return_ownership: CoreRetOwn::Borrowed(None),
-                                argument_access: Vec::new(),
-                                returns_fresh: false,
+                    if immortal_lit_needs_owned.contains(&inst.result) {
+                        Some((true, CoreStaticTy::Nominal(0), CoreOp::Alloc(0)))
+                    } else {
+                        let cid = get_or_assign_callee_id(&mut callee_ids, "__immortal_string_lit");
+                        Some((
+                            true,
+                            CoreStaticTy::Nominal(0),
+                            CoreOp::Call {
+                                callee: cid,
+                                args: Vec::new(),
+                                abi: CoreCallAbi {
+                                    param_ownership: Vec::new(),
+                                    return_ownership: CoreRetOwn::Borrowed(None),
+                                    argument_access: Vec::new(),
+                                    returns_fresh: false,
+                                },
                             },
-                        },
-                    ))
+                        ))
+                    }
                 }
                 LowOp::BufferAlloc { .. }
                 | LowOp::BufferMaterialize { .. }
@@ -6497,11 +7426,34 @@ fn translate_low_function_batch(
                         }
                     }
 
+                    if t3_take_sites.contains(&(block.id, i_idx)) {
+                        let reason = "t3_destructive_slot_take[unmodeled]".to_string();
+                        record_unsupported(reason.clone());
+                        if let Some(es) = expected_site {
+                            site_outcomes.insert(
+                                (block.id, i_idx),
+                                BatchSiteExportResult {
+                                    site_id: es.site_id,
+                                    block_id: es.block_id,
+                                    inst_idx: es.inst_idx,
+                                    field_or_op: es.field_or_op.clone(),
+                                    arm_d_rule: es.arm_d_rule.clone(),
+                                    is_ownership_elided: es.is_ownership_elided,
+                                    core_loc: None,
+                                    translated_annotation: "unsupported".to_string(),
+                                    unsupported_reason: Some(reason),
+                                },
+                            );
+                        }
+                        continue;
+                    }
+
                     let mut op_unsup: Option<String> = None;
                     let res = translate_call_inst_batch(
                         low,
                         block.id,
                         i_idx,
+                        inst.result,
                         callee,
                         args,
                         abi,
@@ -6704,7 +7656,7 @@ fn translate_low_function_batch(
         lin_in: Vec::new(),
         selected_core_site: None,
     };
-    recompute_core_dom_and_lin(&mut core_fn);
+    recompute_core_dom_and_lin(schema, &mut core_fn);
 
     match check_core_function_mirror(schema, &core_fn) {
         Ok(()) => {
@@ -6753,11 +7705,79 @@ fn translate_low_function_batch(
     }
 }
 
+/// Infers the nominal boxed-struct type of an `obj_load_ptr` whose LowMIR `source_value_types`
+/// was erased to `Int64`, by locating a `talqor_intrinsic_struct_unbox(_, val, raw_tid)` consumer
+/// for a pure-scalar inline struct (matching `talqor_intrinsic_struct_box` typing).
+fn infer_boxed_struct_load_ty(
+    low: &LowFunction,
+    schema: &ClosedWorldGraph,
+    load_vid: LowValueId,
+) -> Option<CoreStaticTy> {
+    let strip_copy = |mut vid: LowValueId| -> LowValueId {
+        for _ in 0..32 {
+            let Some(v) = low.values.get(vid as usize) else {
+                break;
+            };
+            if let LowValueDefinition::Instruction { block, index } = v.definition {
+                if let Some(inst) = low
+                    .blocks
+                    .iter()
+                    .find(|b| b.id == block)
+                    .and_then(|b| b.instructions.get(index))
+                {
+                    if let LowOp::Copy(LowOperand {
+                        kind: LowOperandKind::Value(src),
+                        ..
+                    }) = inst.op
+                    {
+                        if src != vid {
+                            vid = src;
+                            continue;
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        vid
+    };
+    for blk in &low.blocks {
+        for inst in &blk.instructions {
+            if let LowOp::Call {
+                callee: LowCallee::Runtime(rn),
+                args,
+                ..
+            } = &inst.op
+            {
+                if rn == "talqor_intrinsic_struct_unbox" && args.len() >= 3 {
+                    if let LowOperandKind::Value(v) = args[1].kind {
+                        if strip_copy(v) == load_vid {
+                            if let Some(raw_tid) = const_i64_in_low(low, &args[2]) {
+                                if let Some(layout) =
+                                    low.type_layouts.values().find(|l| l.type_id == raw_tid)
+                                {
+                                    if layout.arc_and_dynamic_slot_byte_offsets().is_empty() {
+                                        if let Some(&tid) = schema.class_to_id.get(&layout.name) {
+                                            return Some(CoreStaticTy::Nominal(tid));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn translate_call_inst_batch(
     low: &LowFunction,
     block_id: BlockId,
     inst_idx: usize,
+    inst_result: LowValueId,
     callee: &LowCallee,
     args: &[LowOperand],
     abi: &crate::mir::low::CallAbi,
@@ -6823,10 +7843,50 @@ fn translate_call_inst_batch(
     };
 
     if let LowCallee::Runtime(name) = callee {
-        // 1. Unretained slot borrow intrinsics (R8c Severed / T3 skip_release_old):
-        //    only scalar loads are benign; strong-pointer unretained borrows are tracked explicitly.
+        // 1. Unretained slot borrow intrinsics (`mem_load_i64` / `typed_list_load_i64`):
+        //    strong-pointer unretained borrows lower to `CoreOp::BorrowFieldLoad` (Tier 1)
+        //    when receiver, slot, and exact static type match `ClosedWorldGraph` 1-for-1;
+        //    any unmapped case fails closed.
         if is_unretained_slot_borrow_runtime(name) {
             if res_ty.is_strong_ptr() {
+                if !args.is_empty() {
+                    let recv = map_op(&args[0]);
+                    if name == "talqor_intrinsic_mem_load_i64" && args.len() > 1 {
+                        if let CoreStaticTy::Nominal(rx_tid) = operand_static_ty(&recv, reg_ty) {
+                            if let Some(off) = const_i64_in_low(low, &args[1]) {
+                                if let Some(slot) = schema.resolve_slot_for_load(rx_tid, off, res_ty)
+                                {
+                                    if let Some(slot_ty) = schema
+                                        .vertex(rx_tid)
+                                        .and_then(|v| v.slot_tys.get(slot as usize))
+                                    {
+                                        if slot_ty == res_ty {
+                                            return Some((
+                                                true,
+                                                slot_ty.clone(),
+                                                CoreOp::BorrowFieldLoad { recv, slot },
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if name == "talqor_intrinsic_typed_list_load_i64" && args.len() > 1 {
+                        if let CoreStaticTy::Nominal(rx_tid) = operand_static_ty(&recv, reg_ty) {
+                            if let Some(slot_ty) =
+                                schema.vertex(rx_tid).and_then(|v| v.slot_tys.first())
+                            {
+                                if slot_ty == res_ty {
+                                    return Some((
+                                        true,
+                                        slot_ty.clone(),
+                                        CoreOp::BorrowFieldLoad { recv, slot: 0 },
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
                 *op_unsup = Some(format!("{name}[unretained_ptr_borrow]"));
                 return None;
             }
@@ -6965,9 +8025,20 @@ fn translate_call_inst_batch(
                     CoreStoreMode::Move
                 };
                 let byte_off = const_i64_in_low(low, &args[1]);
+                let skip_release_old = (flags & ARC_STORE_FLAG_SKIP_RELEASE_OLD) != 0;
                 if let CoreStaticTy::Nominal(rx_tid) = operand_static_ty(&recv, reg_ty) {
                     if let Some(off) = byte_off {
-                        if let Some(slot) = schema.slot_for_byte_offset(rx_tid, off) {
+                        let val_ty_for_slot = if val == CoreOperand::ConstScalar(0) {
+                            CoreStaticTy::NullTy
+                        } else {
+                            operand_static_ty(&val, reg_ty)
+                        };
+                        if let Some(slot) = schema.resolve_slot_for_store(
+                            rx_tid,
+                            off,
+                            &val_ty_for_slot,
+                            skip_release_old,
+                        ) {
                             let slot_ty = schema
                                 .vertex(rx_tid)
                                 .and_then(|v| v.slot_tys.get(slot as usize))
@@ -7188,7 +8259,15 @@ fn translate_call_inst_batch(
                 let recv = map_op(&args[0]);
                 if let CoreStaticTy::Nominal(rx_tid) = operand_static_ty(&recv, reg_ty) {
                     if let Some(off) = const_i64_in_low(low, &args[1]) {
-                        if let Some(slot) = schema.slot_for_byte_offset(rx_tid, off) {
+                        let effective_res_ty = if res_ty.is_strong_ptr() {
+                            res_ty.clone()
+                        } else {
+                            infer_boxed_struct_load_ty(low, schema, inst_result)
+                                .unwrap_or_else(|| res_ty.clone())
+                        };
+                        if let Some(slot) =
+                            schema.resolve_slot_for_load(rx_tid, off, &effective_res_ty)
+                        {
                             if let Some(slot_ty) = schema
                                 .vertex(rx_tid)
                                 .and_then(|v| v.slot_tys.get(slot as usize))
@@ -7259,6 +8338,40 @@ fn translate_call_inst_batch(
             map_param_ownership(raw, &ty)
         })
         .collect();
+    let readonly_strong_heap_runtime = match callee {
+        LowCallee::Runtime(rn) => match rn.as_str() {
+            "talqor_intrinsic_list_len_known"
+            | "talqor_intrinsic_vector_len_known"
+            | "talqor_list_len"
+            | "talqor_vec_len"
+            | "talqor_str_byte_len"
+            | "talqor_str_byte_at"
+            | "talqor_str_eq"
+            | "talqor_str_cmp"
+            | "talqor_str_hash"
+            | "talqor_str_byte_slice_checked"
+            | "talqor_intrinsic_mem_load_f64"
+            | "talqor_intrinsic_typed_list_load_f64"
+            | "talqor_intrinsic_typed_list_load_ptr"
+            | "talqor_intrinsic_struct_unbox"
+            | "talqor_negative_repeat_error"
+            | "talqor_bounds_check_error"
+            | "talqor_intrinsic_mem_store_f64" => true,
+            "talqor_typed_list_push_i64"
+            | "talqor_typed_list_push_f64"
+            | "talqor_intrinsic_typed_list_store_i64"
+            | "talqor_intrinsic_typed_list_store_f64"
+            | "talqor_list_set_f64" => core_args.first().is_some_and(|a| {
+                matches!(
+                    operand_static_ty(a, reg_ty),
+                    CoreStaticTy::Nominal(tid)
+                        if schema.vertex(tid).is_some_and(|v| v.slot_tys.is_empty())
+                )
+            }),
+            _ => false,
+        },
+        _ => false,
+    };
     let argument_access: Vec<CoreArgAccess> = core_args
         .iter()
         .enumerate()
@@ -7268,7 +8381,15 @@ fn translate_call_inst_batch(
                 .get(idx)
                 .copied()
                 .unwrap_or(ArgumentAccess::Read);
-            map_arg_access(raw)
+            let mapped = map_arg_access(raw);
+            if readonly_strong_heap_runtime {
+                match mapped {
+                    CoreArgAccess::None => CoreArgAccess::None,
+                    _ => CoreArgAccess::Read,
+                }
+            } else {
+                mapped
+            }
         })
         .collect();
     let mut return_ownership = if let LowCallee::Runtime(rn) = callee {
@@ -8152,7 +9273,7 @@ pub fn build_five_class_negative_counterexamples(
             }
         }
         c2_core.blocks[cb].insts[ci + 1].effect_out = eff_out_store;
-        recompute_core_dom_and_lin(&mut c2_core);
+        recompute_core_dom_and_lin(&btree_schema, &mut c2_core);
     }
     out.push(verify_negative_case(
         2,
@@ -8404,7 +9525,7 @@ pub fn build_five_class_negative_counterexamples(
         hazard_site_flags: BTreeMap::new(),
     };
     let mut c3_core = translate_low_function(&c3_low, &node_schema, None)?;
-    recompute_core_dom_and_lin(&mut c3_core);
+    recompute_core_dom_and_lin(&node_schema, &mut c3_core);
     out.push(verify_negative_case(
         3,
         "class3_r8c_cross_block_borrow",
@@ -8589,7 +9710,7 @@ pub fn build_five_class_negative_counterexamples(
             val_cyc: bs_schema.scc_cyclic[sub_v.scc_id as usize],
         };
     }
-    recompute_core_dom_and_lin(&mut c4_core);
+    recompute_core_dom_and_lin(&bs_schema, &mut c4_core);
     out.push(verify_negative_case(
         4,
         "class4_subtype_base_sub_diffscc",
@@ -8857,7 +9978,7 @@ pub fn build_five_class_negative_counterexamples(
         hazard_site_flags: BTreeMap::new(),
     };
     let mut c5a_core = translate_low_function(&c5a_low, &node_schema, Some(((0, 2), 0)))?;
-    recompute_core_dom_and_lin(&mut c5a_core);
+    recompute_core_dom_and_lin(&node_schema, &mut c5a_core);
     out.push(verify_negative_case(
         5,
         "class5a_intervening_capture_call",
@@ -9018,7 +10139,7 @@ pub fn build_five_class_negative_counterexamples(
         hazard_site_flags: BTreeMap::new(),
     };
     let mut c5b_core = translate_low_function(&c5b_low, &node_schema, None)?;
-    recompute_core_dom_and_lin(&mut c5b_core);
+    recompute_core_dom_and_lin(&node_schema, &mut c5b_core);
     out.push(verify_negative_case(
         5,
         "class5b_move_unique_sibling_alias",
@@ -9176,7 +10297,7 @@ fn emit_positive_function_theorems(
          \x20   (hrecv : evalOperand tr[k].regs recv = some (.ptr u))\n\
          \x20   (hval : evalOperand tr[k].regs val = some yv) :\n\
          \x20   AcyclicWitnessEvidence {tg} tr[k].heap u slot yv.toHeapVal ∧\n\
-         \x20   tr[k].heap.roots u ≥ 1 :=\n\
+         \x20   SafeState.Reach_heap {tg} tr[k].heap u :=\n\
          \x20 theorem_1_elide_sites_satisfy_barrier_elimination {chk}\n\
          \x20   hstrong_slots horacle horacle_extra ht hinit hk hblk hinst hop hrecv hval\n"
     );

@@ -653,6 +653,10 @@ theorem coreStep_pc_cases {TG : TypeGraph} {oracle : CallOracle} {em : Bool} {fn
     exact ⟨hret, Or.inr (Or.inl ⟨_, _, hblk, hinst, rfl, rfl, hret⟩)⟩
   | fieldLoadNull hret hblk hinst _ _ _ =>
     exact ⟨hret, Or.inr (Or.inl ⟨_, _, hblk, hinst, rfl, rfl, hret⟩)⟩
+  | borrowFieldLoadPtr hret hblk hinst _ _ _ _ _ =>
+    exact ⟨hret, Or.inr (Or.inl ⟨_, _, hblk, hinst, rfl, rfl, hret⟩)⟩
+  | borrowFieldLoadNull hret hblk hinst _ _ _ =>
+    exact ⟨hret, Or.inr (Or.inl ⟨_, _, hblk, hinst, rfl, rfl, hret⟩)⟩
   | clearSlotPtr hret hblk hinst _ _ =>
     exact ⟨hret, Or.inr (Or.inl ⟨_, _, hblk, hinst, rfl, rfl, hret⟩)⟩
   | clearSlotNull hret hblk hinst _ _ =>
@@ -1650,6 +1654,10 @@ theorem defined_strictly_before_no_redef {TG : TypeGraph} {oracle : CallOracle} 
       simp [setReg, Ne.symm (hno_write_inst _ _ _ hblk hinst hdst)]
     | fieldLoadNull _ hblk hinst _ hdst _ =>
       simp [setReg, Ne.symm (hno_write_inst _ _ _ hblk hinst hdst)]
+    | borrowFieldLoadPtr _ hblk hinst _ hdst _ _ _ =>
+      simp [setReg, Ne.symm (hno_write_inst _ _ _ hblk hinst hdst)]
+    | borrowFieldLoadNull _ hblk hinst _ hdst _ =>
+      simp [setReg, Ne.symm (hno_write_inst _ _ _ hblk hinst hdst)]
     | clearSlotPtr _ _ _ _ _ => rfl
     | clearSlotNull _ _ _ _ _ => rfl
     | weakDowngradePtr _ hblk hinst _ hdst _ _ _ _ =>
@@ -1723,7 +1731,7 @@ structure TypingValid (TG : TypeGraph) (FS : FieldSchema TG) (fn : CoreFunction)
       inst.dst = none ∧
       ∃ T_rx T_slot, fn.opTy recv = .nominal T_rx ∧ FS.slotTy T_rx slot = some T_slot ∧
         SubStaticTy TG (fn.opTy val) T_slot
-    | .fieldLoad recv slot =>
+    | .fieldLoad recv slot | .borrowFieldLoad recv slot =>
       inst.dst.isSome ∧
       ∃ T_rx T_slot, fn.opTy recv = .nominal T_rx ∧ FS.slotTy T_rx slot = some T_slot ∧
         inst.dstTy = T_slot
@@ -1790,7 +1798,7 @@ theorem checkTypingAndSSA_valid {TG : TypeGraph} {FS : FieldSchema TG} {fn : Cor
               | some T_slot => subStaticTyBool TG FS.maxSubDepth (fn.opTy val) T_slot
               | none => false
             | _ => false
-          | .fieldLoad recv slot =>
+          | .fieldLoad recv slot | .borrowFieldLoad recv slot =>
             inst.dst.isSome &&
             match fn.opTy recv with
             | .nominal T_rx =>
@@ -1895,7 +1903,7 @@ theorem checkTypingAndSSA_valid {TG : TypeGraph} {FS : FieldSchema TG} {fn : Cor
            | some T_slot => subStaticTyBool TG FS.maxSubDepth (fn.opTy val) T_slot
            | none => false
          | _ => false
-       | .fieldLoad recv slot =>
+       | .fieldLoad recv slot | .borrowFieldLoad recv slot =>
          inst.dst.isSome &&
          match fn.opTy recv with
          | .nominal T_rx =>
@@ -1975,6 +1983,17 @@ theorem checkTypingAndSSA_valid {TG : TypeGraph} {FS : FieldSchema TG} {fn : Cor
         | some T_slot =>
           rw [hsl] at ht; dsimp only at ht
           exact ⟨T_rx, T_slot, rfl, hsl, subStaticTyBool_sound ht.2⟩
+      · rename_i recv slot
+        simp only [Bool.and_eq_true] at ht
+        refine ⟨ht.1, ?_⟩
+        cases hrx : fn.opTy recv <;> rw [hrx] at ht <;> dsimp only at ht
+        all_goals first | cases ht.2 | skip
+        rename_i T_rx
+        cases hsl : FS.slotTy T_rx slot with
+        | none => rw [hsl] at ht; cases ht.2
+        | some T_slot =>
+          rw [hsl] at ht; dsimp only at ht
+          exact ⟨T_rx, T_slot, rfl, hsl, beq_iff_eq.mp ht.2⟩
       · rename_i recv slot
         simp only [Bool.and_eq_true] at ht
         refine ⟨ht.1, ?_⟩
@@ -2121,29 +2140,29 @@ theorem checkTypingAndSSA_valid {TG : TypeGraph} {FS : FieldSchema TG} {fn : Cor
           exact subStaticTyBool_sound hok
   }
 
-/-- Backward existence lemma for `runR8Prefix`: if `runR8Prefix fn b k` succeeds, every `j ≤ k` succeeds. -/
-theorem runR8Prefix_le_some {fn : CoreFunction} {b k : Nat} {stK : RegId → LinState}
-    (h : runR8Prefix fn b k = some stK) :
-    ∀ j ≤ k, ∃ stJ, runR8Prefix fn b j = some stJ := by
+/-- Backward existence lemma for `runR8Prefix`: if `runR8Prefix TG FS fn b k` succeeds, every `j ≤ k` succeeds. -/
+theorem runR8Prefix_le_some {TG : TypeGraph} {FS : FieldSchema TG} {fn : CoreFunction} {b k : Nat} {stK : RegId → LinState}
+    (h : runR8Prefix TG FS fn b k = some stK) :
+    ∀ j ≤ k, ∃ stJ, runR8Prefix TG FS fn b j = some stJ := by
   induction k generalizing stK with
   | zero => intro j hj; cases Nat.le_zero.mp hj; exact ⟨stK, h⟩
   | succ k ih =>
     intro j hj
     rcases Nat.lt_or_eq_of_le hj with hlt | rfl
     · unfold runR8Prefix at h
-      cases hk : runR8Prefix fn b k with
+      cases hk : runR8Prefix TG FS fn b k with
       | none => rw [hk] at h; cases h
       | some stP => exact ih hk j (Nat.le_of_lt_succ hlt)
     · exact ⟨stK, h⟩
 
-/-- Step extraction from `runR8Prefix`: if `runR8Prefix fn b (k + 1) = some stNext`, then
-    `runR8Prefix fn b k = some stCur` and `stepR8Inst fn ⟨b, k⟩ inst stCur = some stNext`. -/
-theorem runR8Prefix_step_eq {fn : CoreFunction} {b k : Nat} {blk : Block} {inst : Inst}
+/-- Step extraction from `runR8Prefix`: if `runR8Prefix TG FS fn b (k + 1) = some stNext`, then
+    `runR8Prefix TG FS fn b k = some stCur` and `stepR8Inst TG FS fn ⟨b, k⟩ inst stCur = some stNext`. -/
+theorem runR8Prefix_step_eq {TG : TypeGraph} {FS : FieldSchema TG} {fn : CoreFunction} {b k : Nat} {blk : Block} {inst : Inst}
     {stCur stNext : RegId → LinState}
     (hblk : fn.blocks[b]? = some blk) (hinst : blk.insts[k]? = some inst)
-    (hcur : runR8Prefix fn b k = some stCur)
-    (hnext : runR8Prefix fn b (k + 1) = some stNext) :
-    stepR8Inst fn ⟨b, k⟩ inst stCur = some stNext := by
+    (hcur : runR8Prefix TG FS fn b k = some stCur)
+    (hnext : runR8Prefix TG FS fn b (k + 1) = some stNext) :
+    stepR8Inst TG FS fn ⟨b, k⟩ inst stCur = some stNext := by
   unfold runR8Prefix at hnext
   rw [hcur] at hnext
   have hget : fn.getInst? ⟨b, k⟩ = some inst := by unfold CoreFunction.getInst?; rw [hblk]; exact hinst
@@ -2159,17 +2178,17 @@ structure R8Valid (TG : TypeGraph) (FS : FieldSchema TG) (fn : CoreFunction) : P
   entry_nonparam : ∀ r, r < fn.numRegs → (∀ i, fn.regDef r ≠ some (.param i)) →
     fn.linIn 0 r = .uninit
   block_end : ∀ b blk, fn.blocks[b]? = some blk →
-    ∃ stEnd, runR8Prefix fn b blk.insts.length = some stEnd ∧
+    ∃ stEnd, runR8Prefix TG FS fn b blk.insts.length = some stEnd ∧
       (∀ op ∈ CoreFunction.termOperands blk.term, checkR8UseOp fn stEnd op = true) ∧
       (∀ tgt args tblk, (tgt, args) ∈ CoreFunction.termEdges blk.term →
         fn.blocks[tgt]? = some tblk →
         ∃ stC stT,
           consumeBranchLin fn tblk.params args stEnd = some stC ∧
-          bindBranchParamsLin tblk.params stC = some stT ∧
+          bindBranchParamsLin fn tblk.params stC = some stT ∧
           ∀ r < fn.numRegs, fn.stripCopyAliases r = r → (stT r).le (fn.linIn tgt r) = true)
   elide_witness_ok : ∀ b blk idx inst st recv slot val mode w,
     fn.blocks[b]? = some blk → blk.insts[idx]? = some inst →
-    runR8Prefix fn b idx = some st →
+    runR8Prefix TG FS fn b idx = some st →
     inst.op = .fieldStore recv slot val mode (.elide w) →
     checkAcyclicWitness TG FS fn st ⟨b, idx⟩ inst recv val w = true
 
@@ -2205,7 +2224,7 @@ theorem checkR8AndWitnesses_valid {TG : TypeGraph} {FS : FieldSchema TG} {fn : C
       have h1 := all_range_iff.mp hblks b hb_lt
       rw [hblk] at h1
       dsimp only at h1
-      cases hrun : runR8Prefix fn b blk.insts.length with
+      cases hrun : runR8Prefix TG FS fn b blk.insts.length with
       | none => rw [hrun] at h1; cases h1
       | some stEnd =>
         rw [hrun] at h1
@@ -2223,7 +2242,7 @@ theorem checkR8AndWitnesses_valid {TG : TypeGraph} {FS : FieldSchema TG} {fn : C
           | none => rw [hc] at h2; cases h2
           | some stC =>
             rw [hc] at h2; dsimp only at h2
-            cases hb : bindBranchParamsLin tblk.params stC with
+            cases hb : bindBranchParamsLin fn tblk.params stC with
             | none => rw [hb] at h2; cases h2
             | some stT =>
               rw [hb] at h2; dsimp only at h2
@@ -2239,7 +2258,7 @@ theorem checkR8AndWitnesses_valid {TG : TypeGraph} {FS : FieldSchema TG} {fn : C
           | none => rw [hc] at h2; cases h2
           | some stC =>
             rw [hc] at h2; dsimp only at h2
-            cases hb : bindBranchParamsLin tblk.params stC with
+            cases hb : bindBranchParamsLin fn tblk.params stC with
             | none => rw [hb] at h2; cases h2
             | some stT =>
               rw [hb] at h2; dsimp only at h2
@@ -2258,7 +2277,7 @@ theorem checkR8AndWitnesses_valid {TG : TypeGraph} {FS : FieldSchema TG} {fn : C
       have h1 := all_range_iff.mp hblks b hb_lt
       rw [hblk] at h1
       dsimp only at h1
-      cases hrunE : runR8Prefix fn b blk.insts.length with
+      cases hrunE : runR8Prefix TG FS fn b blk.insts.length with
       | none => rw [hrunE] at h1; cases h1
       | some stEnd =>
         rw [hrunE] at h1
@@ -3039,11 +3058,243 @@ def LinMultMatch (m : Nat) : LinState → Prop
   | .borrowed k => m = k
   | .uninit => m = 0
   | .consumed => m = 0
+  | .severed => m = 0
   | .maybeConsumed => True
 
 /-- Static-to-dynamic R8 linearity agreement between `st.ownedMult` and `lin` on canonical roots. -/
 def LinSound (fn : CoreFunction) (st : ExecState) (lin : RegId → LinState) : Prop :=
   ∀ r < fn.numRegs, fn.stripCopyAliases r = r → LinMultMatch (st.ownedMult r) (lin r)
+
+/-- Conditionally-live runtime soundness of un-severed slot-borrows (`CoreOp.borrowFieldLoad`):
+    every canonical slot-borrow register `r` (`slotBorrowOf r = some (bRecv, bSlot)`) whose R8 state
+    is `.borrowed k` (for ANY `k : Nat`, closing `Retain → Overwrite → Release → Use`) holds `.ptr o`
+    only when `bRecv` holds `.ptr u` and, whenever `u` is live in `st.heap`, `u`'s slot `bSlot`
+    still holds `Val.ptr o`. -/
+def SlotBorrowSound (fn : CoreFunction) (st : ExecState) (lin : RegId → LinState) : Prop :=
+  ∀ r < fn.numRegs, fn.stripCopyAliases r = r →
+    (∃ k, lin r = .borrowed k) →
+    ∀ bRecv bSlot, fn.slotBorrowOf r = some (bRecv, bSlot) →
+      ∀ o, st.regs r = some (.ptr o) →
+        ∃ u, st.regs bRecv = some (.ptr u) ∧
+          ∀ ru, st.heap.heap u = some ru → ru.slots bSlot = some (Val.ptr o)
+
+/-- Parameterized Tier-2 phi-borrow soundness wrt multiplicity map `m`:
+    every canonical `.borrowed` block-param register `r` (`isPhiBorrowDef r = true`) still in
+    `LinState.borrowed 0` holding `.ptr o` is reachable in `st.heap.G_heap TG` from an anchor `w`
+    with `st.extRoots w + regRootCount fn st.regs m w ≥ 1` and `o ∈ st.heap.liveIds`. -/
+def PhiBorrowSoundWithMult (TG : TypeGraph) (fn : CoreFunction) (st : ExecState)
+    (m : RegId → Nat) (lin : RegId → LinState) : Prop :=
+  ∀ r < fn.numRegs, fn.stripCopyAliases r = r → fn.isPhiBorrowDef r = true →
+    lin r = .borrowed 0 → ∀ o, st.regs r = some (.ptr o) →
+      ∃ w, st.extRoots w + regRootCount fn st.regs m w ≥ 1 ∧
+        Reach (st.heap.G_heap TG) w o ∧ o ∈ st.heap.liveIds
+
+/-- Runtime soundness of un-severed Tier-2 phi-borrows (`PhiBorrowSound`). -/
+def PhiBorrowSound (TG : TypeGraph) (fn : CoreFunction) (st : ExecState) (lin : RegId → LinState) : Prop :=
+  PhiBorrowSoundWithMult TG fn st st.ownedMult lin
+
+theorem linState_le_borrowed_iff {a : LinState} {k : Nat} :
+    a.le (.borrowed k) = true → a = .borrowed k := by
+  intro hle
+  by_cases heq : a = .borrowed k
+  · exact heq
+  · unfold LinState.le LinState.join at hle
+    dsimp only at hle
+    have hbe : (a == .borrowed k) = false := beq_eq_false_iff_ne.mpr heq
+    rw [hbe] at hle; simp only [Bool.false_eq_true, ite_false] at hle
+    cases a with
+    | uninit | consumed | severed =>
+      cases k <;> simp [LinState.isZeroMult] at hle
+    | owned _ | maybeConsumed =>
+      cases k <;> simp [LinState.isZeroMult] at hle
+    | borrowed j =>
+      cases j <;> cases k <;> simp [LinState.isZeroMult] at hle
+
+theorem slotBorrowSound_mono {fn : CoreFunction} {st : ExecState} {s1 s2 : RegId → LinState}
+    (hsb : SlotBorrowSound fn st s1)
+    (hle : ∀ r < fn.numRegs, fn.stripCopyAliases r = r → (s1 r).le (s2 r) = true) :
+    SlotBorrowSound fn st s2 := by
+  intro r hr hcan ⟨k, hk2⟩ bRecv bSlot hsbR o ho
+  have hk1 : s1 r = .borrowed k := linState_le_borrowed_iff (hk2 ▸ hle r hr hcan)
+  exact hsb r hr hcan ⟨k, hk1⟩ bRecv bSlot hsbR o ho
+
+theorem phiBorrowSound_mono {TG : TypeGraph} {fn : CoreFunction} {st : ExecState} {s1 s2 : RegId → LinState}
+    (hpb : PhiBorrowSound TG fn st s1)
+    (hle : ∀ r < fn.numRegs, fn.stripCopyAliases r = r → (s1 r).le (s2 r) = true) :
+    PhiBorrowSound TG fn st s2 := by
+  intro r hr hcan hphi h0 o ho
+  have h1 : s1 r = .borrowed 0 := linState_le_borrowed_iff (h0 ▸ hle r hr hcan)
+  exact hpb r hr hcan hphi h1 o ho
+
+theorem linMultMatch_severSlotState {m : Nat} {s : LinState} (h : LinMultMatch m s) :
+    LinMultMatch m (severSlotState s) := by
+  cases s with
+  | borrowed k =>
+    cases k with
+    | zero => exact h
+    | succ k' => exact ⟨h, Nat.succ_pos _⟩
+  | uninit | owned _ | consumed | severed | maybeConsumed => exact h
+
+theorem severSlotState_ne_borrowed (s : LinState) (k : Nat) :
+    severSlotState s ≠ .borrowed k := by
+  cases s with
+  | borrowed j => cases j <;> simp [severSlotState]
+  | uninit | owned _ | consumed | severed | maybeConsumed => simp [severSlotState]
+
+theorem linSound_severAllPhiBorrows {fn : CoreFunction} {st : ExecState} {lin : RegId → LinState}
+    (h : LinSound fn st lin) :
+    LinSound fn st (severAllPhiBorrows fn lin) := by
+  intro r hr hcan
+  unfold severAllPhiBorrows
+  split
+  · exact linMultMatch_severSlotState (h r hr hcan)
+  · exact h r hr hcan
+
+theorem severAllPhiBorrows_ne_borrowed {fn : CoreFunction} {lin : RegId → LinState} {r : RegId}
+    (hphi : fn.isPhiBorrowDef r = true) (k : Nat) :
+    severAllPhiBorrows fn lin r ≠ .borrowed k := by
+  unfold severAllPhiBorrows
+  simp only [hphi, ite_true]
+  exact severSlotState_ne_borrowed _ k
+
+theorem severAllPhiBorrows_borrowed_inv {fn : CoreFunction} {lin : RegId → LinState} {r : RegId} {j : Nat}
+    (h : severAllPhiBorrows fn lin r = .borrowed j) : lin r = .borrowed j := by
+  unfold severAllPhiBorrows at h
+  by_cases hp : fn.isPhiBorrowDef r = true
+  · simp only [hp, ite_true] at h; exact absurd h (severSlotState_ne_borrowed _ _)
+  · simp only [hp] at h; exact h
+
+theorem consumeLinState_severSlotState_isSome {a : LinState}
+    (h : (consumeLinState (severSlotState a)).isSome = true) :
+    (consumeLinState a).isSome = true := by
+  cases a with
+  | borrowed k => cases k with | zero => cases h | succ _ => rfl
+  | owned c => exact h
+  | uninit | consumed | severed | maybeConsumed => cases h
+
+theorem consumeLinState_severAllPhiBorrows_isSome {fn : CoreFunction} {lin : RegId → LinState} {r : RegId}
+    (h : (consumeLinState (severAllPhiBorrows fn lin r)).isSome = true) :
+    (consumeLinState (lin r)).isSome = true := by
+  unfold severAllPhiBorrows at h
+  by_cases hp : fn.isPhiBorrowDef r = true
+  · simp only [hp, ite_true] at h; exact consumeLinState_severSlotState_isSome h
+  · simp only [hp] at h; exact h
+
+theorem extPinnedBPs_valid {fn : CoreFunction} {r : RegId}
+    (h : fn.extPinnedBPs.contains r = true) :
+    fn.extPinnedBPValid fn.extPinnedBPs r = true := by
+  unfold CoreFunction.extPinnedBPs at h ⊢
+  dsimp only at h ⊢
+  split at h
+  · next hclosed =>
+    simp only [hclosed, ite_true]
+    exact List.all_eq_true.mp hclosed r (list_contains_iff_mem.mp h)
+  · simp at h
+
+theorem extPinnedBPs_contains_false_of_not_blockParam {fn : CoreFunction} {r : RegId}
+    (h : ∀ b i, fn.regDef r ≠ some (.blockParam b i)) :
+    fn.extPinnedBPs.contains r = false := by
+  cases hc : fn.extPinnedBPs.contains r with
+  | false => rfl
+  | true =>
+    have hv := extPinnedBPs_valid hc
+    unfold CoreFunction.extPinnedBPValid at hv
+    cases hd : fn.regDef r with
+    | none => rw [hd] at hv; cases hv
+    | some rd =>
+      rw [hd] at hv
+      cases rd with
+      | blockParam b i => exact absurd hd (h b i)
+      | param _ | zeroInit | inst _ => cases hv
+
+theorem isPhiBorrowDef_slotBorrowOf_none {fn : CoreFunction} {r : RegId}
+    (hcan : fn.stripCopyAliases r = r) (hphi : fn.isPhiBorrowDef r = true) :
+    fn.slotBorrowOf r = none := by
+  simp only [CoreFunction.isPhiBorrowDef, hcan] at hphi
+  simp only [CoreFunction.slotBorrowOf, hcan]
+  cases hd : fn.regDef r with
+  | none => simp [hd] at hphi
+  | some rd =>
+    cases rd with
+    | blockParam _ _ => simp
+    | param _ | zeroInit | inst _ => simp [hd] at hphi
+
+theorem isPhiBorrowDef_ne_inst_dst {fn : CoreFunction} (hreg : RegDefsValid fn)
+    {b : BlockId} {blk : Block} {i : Nat} {inst : Inst} {dst r : RegId}
+    (hblk : fn.blocks[b]? = some blk) (hinst : blk.insts[i]? = some inst)
+    (hdst : inst.dst = some dst) (hcan : fn.stripCopyAliases r = r)
+    (hphi : fn.isPhiBorrowDef r = true) : r ≠ dst := by
+  intro heq; subst heq
+  have hdef := (hreg.inst_dst_ok b blk i inst r hblk hinst hdst).2.1
+  simp only [CoreFunction.isPhiBorrowDef, hcan, hdef] at hphi
+  cases hphi
+
+theorem linSound_severOnDef {fn : CoreFunction} {st : ExecState} {lin : RegId → LinState}
+    (h : LinSound fn st lin) (dst : RegId) :
+    LinSound fn st (severOnDef fn dst lin) := by
+  intro r hr hcan
+  unfold severOnDef
+  cases fn.slotBorrowOf r with
+  | none => exact h r hr hcan
+  | some p =>
+    dsimp only
+    split
+    · exact linMultMatch_severSlotState (h r hr hcan)
+    · exact h r hr hcan
+
+theorem linSound_severOnWrite {TG : TypeGraph} {FS : FieldSchema TG} {fn : CoreFunction}
+    {st : ExecState} {lin : RegId → LinState}
+    (h : LinSound fn st lin) (recv : Operand) (slot : SlotId) :
+    LinSound fn st (severOnWrite TG FS fn recv slot lin) := by
+  intro r hr hcan
+  unfold severOnWrite
+  cases fn.slotBorrowOf r with
+  | none => exact h r hr hcan
+  | some p =>
+    dsimp only
+    split
+    · exact linMultMatch_severSlotState (h r hr hcan)
+    · exact h r hr hcan
+
+theorem linSound_severAllSlotBorrows {fn : CoreFunction} {st : ExecState} {lin : RegId → LinState}
+    (h : LinSound fn st lin) :
+    LinSound fn st (severAllSlotBorrows fn lin) := by
+  intro r hr hcan
+  unfold severAllSlotBorrows
+  cases fn.slotBorrowOf r with
+  | none => exact h r hr hcan
+  | some _ => exact linMultMatch_severSlotState (h r hr hcan)
+
+theorem consumeLinState_borrowed_inv {a : LinState} {k : Nat}
+    (h : consumeLinState a = some (.borrowed k)) : a = .borrowed (k + 1) := by
+  cases a with
+  | borrowed c =>
+    unfold consumeLinState at h
+    by_cases hc : c ≥ 1
+    · simp only [hc, ite_true, Option.some.injEq, LinState.borrowed.injEq] at h
+      exact congrArg LinState.borrowed (by omega)
+    · simp [hc] at h
+  | owned c =>
+    unfold consumeLinState at h
+    by_cases h1 : c > 1
+    · simp [h1] at h
+    · simp only [h1, ite_false] at h
+      by_cases h2 : c = 1 <;> simp [h2] at h
+  | uninit | consumed | severed | maybeConsumed => cases h
+
+theorem retainLinState_borrowed_inv {a : LinState} {k : Nat}
+    (h : retainLinState a = some (.borrowed k)) : ∃ j, a = .borrowed j := by
+  cases a with
+  | borrowed j => exact ⟨j, rfl⟩
+  | owned c => unfold retainLinState at h; by_cases hc : c ≥ 1 <;> simp [hc] at h
+  | uninit | consumed | severed | maybeConsumed => cases h
+
+theorem linMultMatch_zero_of_isZeroMult {m : Nat} {a : LinState}
+    (h : LinMultMatch m a) (hz : a.isZeroMult = true) : m = 0 := by
+  cases a with
+  | uninit | consumed | severed => exact h
+  | borrowed k => cases k with | zero => exact h | succ _ => cases hz
+  | owned _ | maybeConsumed => cases hz
 
 theorem linSound_mono {fn : CoreFunction} {st : ExecState} {s1 s2 : RegId → LinState}
     (hs : LinSound fn st s1)
@@ -3059,12 +3310,18 @@ theorem linSound_mono {fn : CoreFunction} {st : ExecState} {s1 s2 : RegId → Li
     have hbe : (s1 r == s2 r) = false := beq_eq_false_iff_ne.mpr heq
     rw [hbe] at hle'
     simp only [Bool.false_eq_true, ite_false] at hle'
-    cases h1s : s1 r <;> cases h2s : s2 r <;> simp only [h1s, h2s, LinMultMatch] at hle' h1 ⊢
+    generalize s1 r = a at h1 hle' heq
+    generalize s2 r = b at hle' heq ⊢
+    cases a <;> cases b <;> dsimp only at hle' h1 ⊢
     all_goals first
-      | trivial
+      | exact trivial
       | exact h1
-      | cases hle'
-      | (simp at hle')
+      | (simp at hle'; done)
+      | (split at hle'
+         · first
+             | (simp at hle'; done)
+             | (rename_i hcond; exact linMultMatch_zero_of_isZeroMult h1 (Bool.and_eq_true _ _ |>.mp hcond).1)
+         · simp at hle')
 
 theorem canDefineOwned_mult_zero {fn : CoreFunction} {st : ExecState} {lin : RegId → LinState}
     (hs : LinSound fn st lin) {r : RegId} (hr : r < fn.numRegs) (hcan : fn.stripCopyAliases r = r)
@@ -3082,6 +3339,7 @@ theorem canDefineNonOwned_mult_zero {fn : CoreFunction} {st : ExecState} {lin : 
   cases h : lin r with
   | uninit => rw [h] at h1; exact h1
   | consumed => rw [h] at h1; exact h1
+  | severed => rw [h] at h1; exact h1
   | borrowed k =>
     rw [h] at hdef h1
     cases k with
@@ -3119,6 +3377,7 @@ theorem consumeLinState_sound {fn : CoreFunction} {st : ExecState} {lin : RegId 
       · simp only [hge, ite_false] at hcons; cases hcons
     · cases hcons
     · cases hcons
+    · cases hcons
   refine ⟨hpos.1, fun r hrr hrc => ?_⟩
   by_cases hreq : r = root
   · subst hreq
@@ -3147,6 +3406,7 @@ theorem retainLinState_sound {fn : CoreFunction} {st : ExecState} {lin : RegId �
         dsimp only [LinMultMatch]; exact ⟨by omega, by omega⟩
       · simp only [hge, ite_false] at hret; cases hret
     · cases hret; dsimp only [LinMultMatch] at h1 ⊢; omega
+    · cases hret
     · cases hret
     · cases hret
   · have hbe : (r == root) = false := beq_eq_false_iff_ne.mpr hreq
@@ -3207,8 +3467,10 @@ def HeapSlotsTyped (TG : TypeGraph) (FS : FieldSchema TG) (σ : SafeState) : Pro
     hv = Val.null ∨ ∃ v, hv = Val.ptr v ∧ ValHasDynTy TG σ (.ptr v) T_slot
 
 /-- Supplementary Tier-2 callee TCB contract (`CallOracleExtra`):
-    (1) callees preserve `HeapSlotsTyped` on strong heap slots, and
-    (2) callees never retarget an already-allocated weak control block to a different object. -/
+    (1) callees preserve `HeapSlotsTyped` on strong heap slots,
+    (2) callees never retarget an already-allocated weak control block to a different object, and
+    (3) read-only callees (`isReadOnlyCallAbi abi = true`) do not mutate strong slots of surviving
+        pre-existing objects (`o < nO`). -/
 structure CallOracleExtra (TG : TypeGraph) (FS : FieldSchema TG) (oracle : CallOracle) : Prop where
   preserves_slots_typed :
     ∀ fid args abi retTy σ extR wT nO nW σ' rv wT' nO' nW',
@@ -3221,6 +3483,13 @@ structure CallOracleExtra (TG : TypeGraph) (FS : FieldSchema TG) (oracle : CallO
       oracle fid args abi retTy (σ, extR, wT, nO, nW) (σ', rv, wT', nO', nW') →
       ∀ cb wr' o, cb ∈ σ.weakIds → σ'.weakCB cb = some wr' → wr'.target = some o →
         ∃ wr, σ.weakCB cb = some wr ∧ wr.target = some o
+  readonly_preserves_slots :
+    ∀ fid args abi retTy σ extR wT nO nW σ' rv wT' nO' nW',
+      WF TG σ →
+      (∀ o ∈ σ.liveIds, o < nO) →
+      isReadOnlyCallAbi abi = true →
+      oracle fid args abi retTy (σ, extR, wT, nO, nW) (σ', rv, wT', nO', nW') →
+      ∀ o r r', o < nO → σ.heap o = some r → σ'.heap o = some r' → r'.slots = r.slots
 
 /-- **Explicit Entry-State TCB Interface (`InitFrameInv`)**:
     Captures the caller-side ABI preconditions at function entry `(blk = 0, idx = 0)`:
@@ -3265,7 +3534,8 @@ structure FrameInv (TG : TypeGraph) (FS : FieldSchema TG) (fn : CoreFunction) (s
   weak_flag : WeakFlagFwd st.heap
   heap_slots_typed : HeapSlotsTyped TG FS st.heap
   pc_valid : ∃ blk, fn.blocks[st.blk]? = some blk ∧ st.idx ≤ blk.insts.length
-  lin_sound : ∃ linCur, runR8Prefix fn st.blk st.idx = some linCur ∧ LinSound fn st linCur
+  lin_sound : ∃ linCur, runR8Prefix TG FS fn st.blk st.idx = some linCur ∧
+    LinSound fn st linCur ∧ SlotBorrowSound fn st linCur ∧ PhiBorrowSound TG fn st linCur
   fresh_bounds : (∀ o ∈ st.heap.liveIds, o < st.nextObj) ∧ (∀ cb ∈ st.heap.weakIds, cb < st.nextWeak)
   regs_bounded :
     (∀ r < fn.numRegs, ∀ o, st.regs r = some (.ptr o) → o < st.nextObj) ∧
@@ -3314,14 +3584,17 @@ theorem initFrameInv_to_frameInv {TG : TypeGraph} {FS : FieldSchema TG} {fn : Co
     root_partition := hinit.root_partition
     zeroInit_null := fun r hr hz v hv => (hinit.zeroInit_init r hr hz).1 v hv
     extPinned_root := fun r hr _ hpin o ho => by
-      unfold CoreFunction.isExtPinnedBorrowDef at hpin
       cases hd : fn.regDef r with
-      | none => rw [hd] at hpin; cases hpin
+      | none =>
+        have hnone := (hinit.nonparam_init r hr (fun _ h => by rw [hd] at h; cases h)).2.2 (by rw [hd]; intro h; cases h)
+        rw [hnone] at ho; cases ho
       | some d =>
-        rw [hd] at hpin
         cases d with
         | param i =>
-          dsimp only at hpin
+          have hnbp : fn.extPinnedBPs.contains r = false :=
+            extPinnedBPs_contains_false_of_not_blockParam (fun _ _ h => by rw [hd] at h; cases h)
+          unfold CoreFunction.isExtPinnedBorrowDef CoreFunction.isDirectExtPinnedDef at hpin
+          rw [hnbp, hd] at hpin; simp only [Bool.or_false] at hpin
           cases hp : fn.params[i]? with
           | none => rw [hp] at hpin; cases hpin
           | some p =>
@@ -3341,7 +3614,9 @@ theorem initFrameInv_to_frameInv {TG : TypeGraph} {FS : FieldSchema TG} {fn : Co
         | inst _ =>
           have hnone := (hinit.nonparam_init r hr (fun _ h => by rw [hd] at h; cases h)).2.2 (by rw [hd]; intro h; cases h)
           rw [hnone] at ho; cases ho
-        | zeroInit => cases hpin
+        | zeroInit =>
+          have hnull := (hinit.nonparam_init r hr (fun _ h => by rw [hd] at h; cases h)).2.1 hd
+          rw [hnull] at ho; cases ho
     regs_ty_live := fun r hr v hv _ _ => by
       cases hd : fn.regDef r with
       | none =>
@@ -3416,30 +3691,55 @@ theorem initFrameInv_to_frameInv {TG : TypeGraph} {FS : FieldSchema TG} {fn : Co
           rw [hnone] at hcb; cases hcb
     ret_ty_ok := fun rv hrv _ _ => by rw [hret0] at hrv; cases hrv
   }
-  · intro r hr _
-    cases hd : fn.regDef r with
-    | none =>
-      have hnp : ∀ i, fn.regDef r ≠ some (.param i) := fun i h => by rw [hd] at h; cases h
-      rw [hr8.entry_nonparam r hr hnp]
-      exact (hinit.nonparam_init r hr hnp).1
-    | some d =>
-      cases d with
-      | param i =>
-        obtain ⟨p, hp, hpr, _⟩ := hreg.def_inv_param r hr i hd
-        subst hpr
-        have ⟨hpf, hpb, hpm⟩ := hr8.entry_param p.reg i p hr hd hp
-        have ⟨_, hmf, hmb, hmm, hmu⟩ := hinit.params_init i p hp
-        cases hstr : p.ty.isStrongPtr with
-        | false => rw [hpf hstr]; exact hmf hstr
-        | true =>
-          cases hown : p.own with
-          | borrowed => rw [hpb hstr hown]; exact (hmb hstr hown).1
-          | move => rw [hpm hstr (Or.inl hown)]; exact ⟨hmm hstr hown, Nat.le_refl 1⟩
-          | moveUnique => rw [hpm hstr (Or.inr hown)]; exact ⟨(hmu hstr hown).1, Nat.le_refl 1⟩
-      | blockParam _ _ | inst _ | zeroInit =>
+  · refine ⟨?_, ?_, ?_⟩
+    · intro r hr _
+      cases hd : fn.regDef r with
+      | none =>
         have hnp : ∀ i, fn.regDef r ≠ some (.param i) := fun i h => by rw [hd] at h; cases h
         rw [hr8.entry_nonparam r hr hnp]
         exact (hinit.nonparam_init r hr hnp).1
+      | some d =>
+        cases d with
+        | param i =>
+          obtain ⟨p, hp, hpr, _⟩ := hreg.def_inv_param r hr i hd
+          subst hpr
+          have ⟨hpf, hpb, hpm⟩ := hr8.entry_param p.reg i p hr hd hp
+          have ⟨_, hmf, hmb, hmm, hmu⟩ := hinit.params_init i p hp
+          cases hstr : p.ty.isStrongPtr with
+          | false => rw [hpf hstr]; exact hmf hstr
+          | true =>
+            cases hown : p.own with
+            | borrowed => rw [hpb hstr hown]; exact (hmb hstr hown).1
+            | move => rw [hpm hstr (Or.inl hown)]; exact ⟨hmm hstr hown, Nat.le_refl 1⟩
+            | moveUnique => rw [hpm hstr (Or.inr hown)]; exact ⟨(hmu hstr hown).1, Nat.le_refl 1⟩
+        | blockParam _ _ | inst _ | zeroInit =>
+          have hnp : ∀ i, fn.regDef r ≠ some (.param i) := fun i h => by rw [hd] at h; cases h
+          rw [hr8.entry_nonparam r hr hnp]
+          exact (hinit.nonparam_init r hr hnp).1
+    · intro r hr hcan _ bRecv bSlot hsb o ho
+      unfold CoreFunction.slotBorrowOf at hsb
+      rw [hcan] at hsb; dsimp only at hsb
+      cases hd : fn.regDef r with
+      | none => rw [hd] at hsb; cases hsb
+      | some d =>
+        rw [hd] at hsb
+        cases d with
+        | param _ | zeroInit | blockParam _ _ => cases hsb
+        | inst _ =>
+          have hnone := (hinit.nonparam_init r hr (fun _ h => by rw [hd] at h; cases h)).2.2 (by rw [hd]; intro h; cases h)
+          rw [hnone] at ho; cases ho
+    · intro r hr hcan hphi _ o ho
+      unfold CoreFunction.isPhiBorrowDef at hphi
+      rw [hcan] at hphi; dsimp only at hphi
+      cases hd : fn.regDef r with
+      | none => rw [hd] at hphi; cases hphi
+      | some d =>
+        rw [hd] at hphi
+        cases d with
+        | param _ | zeroInit | inst _ => cases hphi
+        | blockParam _ _ =>
+          have hnone := (hinit.nonparam_init r hr (fun _ h => by rw [hd] at h; cases h)).2.2 (by rw [hd]; intro h; cases h)
+          rw [hnone] at ho; cases ho
 
 /-- Generic typing preservation across any heap transition that keeps surviving object types and
     surviving weak-CB target types stable. -/
@@ -3728,6 +4028,8 @@ theorem coreStep_regs_eq_of_no_write {TG : TypeGraph} {oracle : CallOracle} {em 
   | fieldStoreNull _ _ _ _ _ _ => rfl
   | fieldLoadPtr _ hblk hinst _ hdst _ _ _ => simp [setReg, Ne.symm (hno_inst _ _ _ hblk hinst hdst (by rw [hst_next]) (by rw [hst_next]))]
   | fieldLoadNull _ hblk hinst _ hdst _ => simp [setReg, Ne.symm (hno_inst _ _ _ hblk hinst hdst (by rw [hst_next]) (by rw [hst_next]))]
+  | borrowFieldLoadPtr _ hblk hinst _ hdst _ _ _ => simp [setReg, Ne.symm (hno_inst _ _ _ hblk hinst hdst (by rw [hst_next]) (by rw [hst_next]))]
+  | borrowFieldLoadNull _ hblk hinst _ hdst _ => simp [setReg, Ne.symm (hno_inst _ _ _ hblk hinst hdst (by rw [hst_next]) (by rw [hst_next]))]
   | clearSlotPtr _ _ _ _ _ => rfl
   | clearSlotNull _ _ _ _ _ => rfl
   | weakDowngradePtr _ hblk hinst _ hdst _ _ _ _ => simp [setReg, Ne.symm (hno_inst _ _ _ hblk hinst hdst (by rw [hst_next]) (by rw [hst_next]))]
@@ -3976,7 +4278,8 @@ theorem trace_copy_alias_eq {TG : TypeGraph} {FS : FieldSchema TG} {oracle : Cal
                 | alloc _ hbk hins hop' _ _ | move _ hbk hins hop' _ _ | borrow _ hbk hins hop' _ _
                 | retain _ hbk hins hop' _ | release _ hbk hins hop' _ | fieldStorePtr _ hbk hins hop' _ _
                 | fieldStoreNull _ hbk hins hop' _ _ | fieldLoadPtr _ hbk hins hop' _ _ _ _
-                | fieldLoadNull _ hbk hins hop' _ _ | clearSlotPtr _ hbk hins hop' _
+                | fieldLoadNull _ hbk hins hop' _ _ | borrowFieldLoadPtr _ hbk hins hop' _ _ _ _
+                | borrowFieldLoadNull _ hbk hins hop' _ _ | clearSlotPtr _ hbk hins hop' _
                 | clearSlotNull _ hbk hins hop' _ | weakDowngradePtr _ hbk hins hop' _ _ _ _ _
                 | weakUpgrade _ hbk hins hop' _ _ | weakRelease _ hbk hins hop' _
                 | scalarOp _ hbk hins hop' _ _ _ | zeroInit _ hbk hins hop' _ | call _ hbk hins hop' _ _ _ =>
@@ -3988,28 +4291,196 @@ theorem trace_copy_alias_eq {TG : TypeGraph} {FS : FieldSchema TG} {oracle : Cal
               have ⟨hrest_eq, hrest_dom⟩ := ih src hsrc_dom_k
               exact ⟨hstep_val.trans hrest_eq, hrest_dom⟩
 
-/-- **R8c Borrow-Anchoring Root Soundness (`trace_borrow_anchored_root_pos`)**:
-    Whenever `checkBorrowAnchoredFuel fn linCur fuel cur = true` on a dominating register `cur`
-    holding `.ptr o` at step `k` (with `FrameInv` holding up to `k`), `o` is guaranteed to have
-    at least one live root (`tr[k].heap.roots o ≥ 1`)! -/
-theorem trace_borrow_anchored_root_pos {TG : TypeGraph} {FS : FieldSchema TG} {oracle : CallOracle} {em : Bool}
+/-- **Same-Object Alias Value Equality (`trace_sameObj_alias_eq`)**:
+    Along any trace starting at `(0, 0)`, every register `r` dominating `tr[k]` holds the EXACT
+    same runtime value as `fn.stripSameObjFuel fuel r` (chasing only `Copy` and `Borrow`, never
+    crossing `BorrowFieldLoad` or `Call`). -/
+theorem trace_sameObj_alias_eq {TG : TypeGraph} {FS : FieldSchema TG} {oracle : CallOracle} {em : Bool}
+    {fn : CoreFunction} (hdom : DomValid fn) (hreg : RegDefsValid fn) (hty : TypingValid TG FS fn)
+    {tr : List ExecState} (ht : CoreTrace TG oracle em fn tr)
+    (hinitB : (tr[0]'(ht.nonempty)).blk = 0) (hinitI : (tr[0]'(ht.nonempty)).idx = 0)
+    {k : Nat} (hk : k < tr.length) :
+    ∀ fuel r, RegDomLoc fn r ⟨tr[k].blk, tr[k].idx⟩ →
+      tr[k].regs r = tr[k].regs (fn.stripSameObjFuel fuel r) ∧
+      RegDomLoc fn (fn.stripSameObjFuel fuel r) ⟨tr[k].blk, tr[k].idx⟩ := by
+  intro fuel
+  induction fuel with
+  | zero => intro r hr; exact ⟨rfl, hr⟩
+  | succ fuel ih =>
+    intro r hr
+    unfold CoreFunction.stripSameObjFuel
+    cases hstep_s : fn.stepSameObjAlias r with
+    | none => exact ⟨rfl, hr⟩
+    | some src =>
+      unfold CoreFunction.stepSameObjAlias at hstep_s
+      cases hd : fn.regDef r with
+      | none => rw [hd] at hstep_s; cases hstep_s
+      | some rd =>
+        rw [hd] at hstep_s
+        cases rd with
+        | param _ | zeroInit | blockParam _ _ => cases hstep_s
+        | inst d =>
+          dsimp only at hstep_s
+          cases hget : fn.getInst? d with
+          | none => rw [hget] at hstep_s; cases hstep_s
+          | some instD =>
+            rw [hget] at hstep_s; dsimp only at hstep_s
+            have ⟨blkD, hblkD, hinstD⟩ : ∃ blkD, fn.blocks[d.block]? = some blkD ∧ blkD.insts[d.index]? = some instD := by
+              unfold CoreFunction.getInst? at hget
+              cases hb : fn.blocks[d.block]? with
+              | none => rw [hb] at hget; cases hget
+              | some b => rw [hb] at hget; exact ⟨b, rfl, hget⟩
+            have hd_lt : d.index < blkD.insts.length := by
+              cases hc : decide (d.index < blkD.insts.length) with
+              | true => exact of_decide_eq_true hc
+              | false => rw [List.getElem?_eq_none (Nat.le_of_not_lt (of_decide_eq_false hc))] at hinstD; cases hinstD
+            have hdom_ds := hr.2; rw [hd] at hdom_ds
+            obtain ⟨k_d, hkd_lt, hexec, hmax⟩ :=
+              chainDom_inst_last_exec hdom ht hinitB hinitI hblkD hd_lt hk hdom_ds
+            have ⟨hr_eq, hsrc_eq⟩ := reg_unchanged_after_inst_last_exec hdom hreg ht hinitB hk hkd_lt
+              (fun b hb => by rw [hblkD] at hb; cases hb; exact hd_lt) hexec hmax hdom_ds
+            have hdst_r : instD.dst = some r := by
+              obtain ⟨i0, hg0, hd0, _⟩ := hreg.def_inv_inst r hr.1 d hd
+              rw [hget] at hg0; cases hg0; exact hd0
+            cases hop : instD.op <;> rw [hop] at hstep_s
+            all_goals try cases hstep_s
+            · rename_i opSrc
+              cases opSrc with
+              | constNull | constScalar _ => cases hstep_s
+              | reg src0 =>
+                cases hstep_s
+                have hsrc_dom_d : RegDomLoc fn src d := operandDominatesInst_to_regDomLoc
+                  (hty.inst_ops_dom d.block blkD d.index instD hblkD hinstD (.reg src) (by rw [hop]; exact List.mem_cons_self ..))
+                have hsrc_dom_k := regDomLoc_trans_inst hdom ht hinitB hk hsrc_dom_d hdom_ds
+                have hr_val_kd : (tr[k_d + 1]'(Nat.lt_of_le_of_lt hkd_lt hk)).regs r =
+                    (tr[k_d]'(Nat.lt_trans hkd_lt hk)).regs src := by
+                  obtain ⟨_, hkd_b, hkd_i, _, hkd1_i⟩ := hexec
+                  have hst := ht.step_at k_d (Nat.lt_of_le_of_lt hkd_lt hk)
+                  generalize hst0 : (tr[k_d]'(Nat.lt_trans hkd_lt hk)) = s0 at hst hkd_b hkd_i ⊢
+                  generalize hst1 : (tr[k_d + 1]'(Nat.lt_of_le_of_lt hkd_lt hk)) = s1 at hst hkd1_i ⊢
+                  cases hst with
+                  | copy _ hbk hins hop' hdst' hev =>
+                    rw [hkd_b, hblkD] at hbk; cases hbk; rw [hkd_i, hinstD] at hins; cases hins
+                    rw [hop] at hop'; cases hop'; rw [hdst_r] at hdst'; cases hdst'
+                    simp only [setReg, beq_self_eq_true, ite_true]; exact hev.symm
+                  | alloc _ hbk hins hop' _ _ | move _ hbk hins hop' _ _ | borrow _ hbk hins hop' _ _
+                  | retain _ hbk hins hop' _ | release _ hbk hins hop' _ | fieldStorePtr _ hbk hins hop' _ _
+                  | fieldStoreNull _ hbk hins hop' _ _ | fieldLoadPtr _ hbk hins hop' _ _ _ _
+                  | fieldLoadNull _ hbk hins hop' _ _ | borrowFieldLoadPtr _ hbk hins hop' _ _ _ _
+                  | borrowFieldLoadNull _ hbk hins hop' _ _ | clearSlotPtr _ hbk hins hop' _
+                  | clearSlotNull _ hbk hins hop' _ | weakDowngradePtr _ hbk hins hop' _ _ _ _ _
+                  | weakUpgrade _ hbk hins hop' _ _ | weakRelease _ hbk hins hop' _
+                  | scalarOp _ hbk hins hop' _ _ _ | zeroInit _ hbk hins hop' _ | call _ hbk hins hop' _ _ _ =>
+                    rw [hkd_b, hblkD] at hbk; cases hbk; rw [hkd_i, hinstD] at hins; cases hins; rw [hop] at hop'; cases hop'
+                  | jump _ _ _ _ _ _ | condBranch _ _ _ _ _ _ _ | ret _ _ _ _ _ | minorGC _ _ | majorGC _ _ =>
+                    dsimp only at hkd1_i; omega
+                have hstep_val : tr[k].regs r = tr[k].regs src :=
+                  (hr_eq r hd).trans (hr_val_kd.trans (hsrc_eq src hsrc_dom_d).symm)
+                have ⟨hrest_eq, hrest_dom⟩ := ih src hsrc_dom_k
+                exact ⟨hstep_val.trans hrest_eq, hrest_dom⟩
+            · rename_i opSrc
+              cases opSrc with
+              | constNull | constScalar _ => cases hstep_s
+              | reg src0 =>
+                cases hstep_s
+                have hsrc_dom_d : RegDomLoc fn src d := operandDominatesInst_to_regDomLoc
+                  (hty.inst_ops_dom d.block blkD d.index instD hblkD hinstD (.reg src) (by rw [hop]; exact List.mem_cons_self ..))
+                have hsrc_dom_k := regDomLoc_trans_inst hdom ht hinitB hk hsrc_dom_d hdom_ds
+                have hr_val_kd : (tr[k_d + 1]'(Nat.lt_of_le_of_lt hkd_lt hk)).regs r =
+                    (tr[k_d]'(Nat.lt_trans hkd_lt hk)).regs src := by
+                  obtain ⟨_, hkd_b, hkd_i, _, hkd1_i⟩ := hexec
+                  have hst := ht.step_at k_d (Nat.lt_of_le_of_lt hkd_lt hk)
+                  generalize hst0 : (tr[k_d]'(Nat.lt_trans hkd_lt hk)) = s0 at hst hkd_b hkd_i ⊢
+                  generalize hst1 : (tr[k_d + 1]'(Nat.lt_of_le_of_lt hkd_lt hk)) = s1 at hst hkd1_i ⊢
+                  cases hst with
+                  | borrow _ hbk hins hop' hdst' hev =>
+                    rw [hkd_b, hblkD] at hbk; cases hbk; rw [hkd_i, hinstD] at hins; cases hins
+                    rw [hop] at hop'; cases hop'; rw [hdst_r] at hdst'; cases hdst'
+                    simp only [setReg, beq_self_eq_true, ite_true]; exact hev.symm
+                  | alloc _ hbk hins hop' _ _ | copy _ hbk hins hop' _ _ | move _ hbk hins hop' _ _
+                  | retain _ hbk hins hop' _ | release _ hbk hins hop' _ | fieldStorePtr _ hbk hins hop' _ _
+                  | fieldStoreNull _ hbk hins hop' _ _ | fieldLoadPtr _ hbk hins hop' _ _ _ _
+                  | fieldLoadNull _ hbk hins hop' _ _ | borrowFieldLoadPtr _ hbk hins hop' _ _ _ _
+                  | borrowFieldLoadNull _ hbk hins hop' _ _ | clearSlotPtr _ hbk hins hop' _
+                  | clearSlotNull _ hbk hins hop' _ | weakDowngradePtr _ hbk hins hop' _ _ _ _ _
+                  | weakUpgrade _ hbk hins hop' _ _ | weakRelease _ hbk hins hop' _
+                  | scalarOp _ hbk hins hop' _ _ _ | zeroInit _ hbk hins hop' _ | call _ hbk hins hop' _ _ _ =>
+                    rw [hkd_b, hblkD] at hbk; cases hbk; rw [hkd_i, hinstD] at hins; cases hins; rw [hop] at hop'; cases hop'
+                  | jump _ _ _ _ _ _ | condBranch _ _ _ _ _ _ _ | ret _ _ _ _ _ | minorGC _ _ | majorGC _ _ =>
+                    dsimp only at hkd1_i; omega
+                have hstep_val : tr[k].regs r = tr[k].regs src :=
+                  (hr_eq r hd).trans (hr_val_kd.trans (hsrc_eq src hsrc_dom_d).symm)
+                have ⟨hrest_eq, hrest_dom⟩ := ih src hsrc_dom_k
+                exact ⟨hstep_val.trans hrest_eq, hrest_dom⟩
+
+theorem maySameObjAlias_eval_eq {TG : TypeGraph} {FS : FieldSchema TG} {oracle : CallOracle} {em : Bool}
+    {fn : CoreFunction} (hdom : DomValid fn) (hreg : RegDefsValid fn) (hty : TypingValid TG FS fn)
+    {tr : List ExecState} (ht : CoreTrace TG oracle em fn tr)
+    (hinitB : (tr[0]'(ht.nonempty)).blk = 0) (hinitI : (tr[0]'(ht.nonempty)).idx = 0)
+    {k : Nat} (hk : k < tr.length) {a b : Operand}
+    (ha_dom : ∀ r, a = .reg r → RegDomLoc fn r ⟨tr[k].blk, tr[k].idx⟩)
+    (hb_dom : ∀ r, b = .reg r → RegDomLoc fn r ⟨tr[k].blk, tr[k].idx⟩)
+    (hmay : fn.maySameObjAlias a b = true) :
+    evalOperand tr[k].regs a = evalOperand tr[k].regs b := by
+  unfold CoreFunction.maySameObjAlias at hmay
+  by_cases hab : a = b
+  · rw [hab]
+  · have hbf : (a == b) = false := beq_eq_false_iff_ne.mpr hab
+    rw [hbf] at hmay; simp only [Bool.false_eq_true, ite_false] at hmay
+    cases a <;> cases b <;> try cases hmay
+    rename_i ra rb
+    have heq := beq_iff_eq.mp hmay
+    have ⟨ha_eq, _⟩ := trace_sameObj_alias_eq hdom hreg hty ht hinitB hinitI hk fn.numRegs ra (ha_dom ra rfl)
+    have ⟨hb_eq, _⟩ := trace_sameObj_alias_eq hdom hreg hty ht hinitB hinitI hk fn.numRegs rb (hb_dom rb rfl)
+    simp only [evalOperand]
+    rw [ha_eq, heq, ← hb_eq]
+
+private theorem regRootCount_mono (fn : CoreFunction) (regs : RegId → Option CoreVal)
+    {m1 m2 : RegId → Nat} (hle : ∀ r < fn.numRegs, m1 r ≤ m2 r) (o : ObjId) :
+    regRootCount fn regs m1 o ≤ regRootCount fn regs m2 o := by
+  unfold regRootCount
+  have hsum : ∀ (l : List RegId), (∀ r ∈ l, r < fn.numRegs) →
+      (l.map fun r => if fn.stripCopyAliases r == r && regs r == some (.ptr o) then m1 r else 0).sum ≤
+      (l.map fun r => if fn.stripCopyAliases r == r && regs r == some (.ptr o) then m2 r else 0).sum := by
+    intro l hl
+    induction l with
+    | nil => exact Nat.le_refl 0
+    | cons a t ih =>
+      simp only [List.map_cons, List.sum_cons]
+      have ha := hle a (hl a (List.mem_cons_self ..))
+      have ht := ih (fun r hr => hl r (List.mem_cons_of_mem a hr))
+      split <;> omega
+  exact hsum (List.range fn.numRegs) (fun r hr => List.mem_range.mp hr)
+
+/-- **Parameterized R8c Borrow-Anchoring Reachability Soundness (`trace_borrow_anchored_reach_with_mult`)**:
+    Whenever `checkBorrowAnchoredFuel fn lin' fuel cur = true` on a dominating `Borrowed(0)` register `cur`
+    holding `.ptr o` at step `k` (with `m' ≤ tr[k].ownedMult`, `LinSound fn { tr[k] with ownedMult := m' } lin'`,
+    and `SlotBorrowSound fn tr[k] lin'`), `o` is reachable in `tr[k].heap.G_heap TG` from an anchor `w`
+    satisfying `tr[k].extRoots w + regRootCount fn tr[k].regs m' w ≥ 1` (and `o ∈ tr[k].heap.liveIds`)! -/
+theorem trace_borrow_anchored_reach_with_mult {TG : TypeGraph} {FS : FieldSchema TG} {oracle : CallOracle} {em : Bool}
     {fn : CoreFunction} (hdom : DomValid fn) (hreg : RegDefsValid fn) (hty : TypingValid TG FS fn)
     (horacle : CallOracleSound TG FS oracle)
     {tr : List ExecState} (ht : CoreTrace TG oracle em fn tr)
     (hinitB : (tr[0]'(ht.nonempty)).blk = 0) (hinitI : (tr[0]'(ht.nonempty)).idx = 0)
     {k : Nat} (hk : k < tr.length)
     (hinv_prefix : ∀ j (hj : j ≤ k), FrameInv TG FS fn (tr[j]'(Nat.lt_of_le_of_lt hj hk)))
-    {linCur : RegId → LinState} (hlin : LinSound fn tr[k] linCur) :
+    {m' : RegId → Nat} {lin' : RegId → LinState}
+    (hm'_le : ∀ r < fn.numRegs, m' r ≤ tr[k].ownedMult r)
+    (hlin' : LinSound fn { tr[k] with ownedMult := m' } lin')
+    (hsb' : SlotBorrowSound fn tr[k] lin')
+    (hpb' : PhiBorrowSoundWithMult TG fn tr[k] m' lin') :
     ∀ fuel cur o,
       RegDomLoc fn cur ⟨tr[k].blk, tr[k].idx⟩ →
-      checkBorrowAnchoredFuel fn linCur fuel cur = true →
+      lin' (fn.stripCopyAliases cur) = .borrowed 0 →
+      checkBorrowAnchoredFuel fn lin' fuel cur = true →
       tr[k].regs cur = some (.ptr o) →
-      tr[k].heap.roots o ≥ 1 := by
+      ∃ w, (tr[k].extRoots w + regRootCount fn tr[k].regs m' w ≥ 1) ∧
+        Reach (tr[k].heap.G_heap TG) w o ∧ o ∈ tr[k].heap.liveIds := by
   intro fuel
   induction fuel with
-  | zero => intro _ _ _ h _; cases h
+  | zero => intro _ _ _ _ h _; cases h
   | succ fuel ih =>
-    intro cur o hcur_dom hanch hcur_val
+    intro cur o hcur_dom hbor0 hanch hcur_val
     unfold checkBorrowAnchoredFuel at hanch
     dsimp only at hanch
     let root := fn.stripCopyAliases cur
@@ -4017,19 +4488,26 @@ theorem trace_borrow_anchored_root_pos {TG : TypeGraph} {FS : FieldSchema TG} {o
     have hroot_val : tr[k].regs root = some (.ptr o) := hcur_eq.symm.trans hcur_val
     have hroot_can : fn.stripCopyAliases root = root := hreg.stripCopy_idemp hcur_dom.1
     have hinv_k := hinv_prefix k (Nat.le_refl k)
+    have hlive_of_m' : ∀ w, tr[k].extRoots w + regRootCount fn tr[k].regs m' w ≥ 1 → w ∈ tr[k].heap.liveIds := by
+      intro w hw
+      have hmono := regRootCount_mono fn tr[k].regs hm'_le w
+      have hpart := hinv_k.root_partition w
+      exact hinv_k.wf.i3_root_closure w (by omega)
     by_cases hpin : fn.isExtPinnedBorrowDef root = true
     · have hext := hinv_k.extPinned_root root hroot_dom.1 hroot_can hpin o hroot_val
-      have hpart := hinv_k.root_partition o
-      omega
-    · have hpinF : fn.isExtPinnedBorrowDef root = false := Bool.eq_false_iff.mpr hpin
-      change (if fn.isExtPinnedBorrowDef root then true else _) = true at hanch
-      rw [hpinF] at hanch
-      simp only [Bool.false_eq_true, ite_false] at hanch
+      have hpos : tr[k].extRoots o + regRootCount fn tr[k].regs m' o ≥ 1 := by omega
+      exact ⟨o, hpos, Reach.refl o, hlive_of_m' o hpos⟩
+    · by_cases hphi : fn.isPhiBorrowDef root = true
+      · exact hpb' root hroot_dom.1 hroot_can hphi hbor0 o hroot_val
+      have hpinF : fn.isExtPinnedBorrowDef root = false := Bool.eq_false_iff.mpr hpin
+      have hphiF : fn.isPhiBorrowDef root = false := Bool.eq_false_iff.mpr hphi
+      change (if (fn.isExtPinnedBorrowDef root || fn.isPhiBorrowDef root) then true else _) = true at hanch
+      rw [hpinF, hphiF] at hanch
+      simp only [Bool.or_false, Bool.false_eq_true, ite_false] at hanch
       cases hanc : fn.borrowAnchorOf root with
       | none => rw [hanc] at hanch; cases hanch
       | some anc =>
         rw [hanc] at hanch
-        have hanc_orig := hanc
         unfold CoreFunction.borrowAnchorOf at hanc
         rw [hroot_can] at hanc
         dsimp only at hanc
@@ -4057,153 +4535,259 @@ theorem trace_borrow_anchored_root_pos {TG : TypeGraph} {FS : FieldSchema TG} {o
               have hdom_ds := hroot_dom.2
               dsimp only [root, CoreFunction.stripCopyAliases] at hd
               rw [hd] at hdom_ds
-              obtain ⟨k_d, hkd_lt, hexec, hmax⟩ :=
-                chainDom_inst_last_exec hdom ht hinitB hinitI hblkD hd_lt hk hdom_ds
-              have ⟨hr_eq, hy_eq⟩ := reg_unchanged_after_inst_last_exec hdom hreg ht hinitB hk hkd_lt
-                (fun b hb => by rw [hblkD] at hb; cases hb; exact hd_lt) hexec hmax hdom_ds
-              have hdst_root : instD.dst = some root := by
-                obtain ⟨i0, hg0, hd0, _⟩ := hreg.def_inv_inst root hroot_dom.1 d hd
-                rw [hget] at hg0; cases hg0; exact hd0
-              have hanc_rel : tr[k].extRoots o ≥ 1 ∨
-                  (tr[k].regs anc = some (.ptr o) ∧ RegDomLoc fn anc ⟨tr[k].blk, tr[k].idx⟩ ∧ fn.stripCopyAliases anc = anc) := by
-                obtain ⟨_, hkd_b, hkd_i, _, hkd1_i⟩ := hexec
-                have hst := ht.step_at k_d (Nat.lt_of_le_of_lt hkd_lt hk)
-                have hr_kd1 : (tr[k_d + 1]'(Nat.lt_of_le_of_lt hkd_lt hk)).regs root = some (.ptr o) :=
-                  (hr_eq root hd).symm.trans hroot_val
-                cases hop : instD.op <;> rw [hop] at hanc <;> try dsimp only at hanc
-                all_goals try cases hanc
-                · rename_i srcOp
-                  cases srcOp with
-                  | constNull | constScalar _ => cases hanc
-                  | reg srcR =>
-                    cases hanc
-                    have hsrc_dom_d : RegDomLoc fn srcR d := operandDominatesInst_to_regDomLoc
-                      (hty.inst_ops_dom d.block blkD d.index instD hblkD hinstD (.reg srcR) (by rw [hop]; exact List.mem_cons_self ..))
-                    have ⟨hsrc_ca, hanc_dom_d⟩ := trace_copy_alias_eq hdom hreg hty ht hinitB hinitI (Nat.lt_trans hkd_lt hk)
-                      fn.numRegs srcR (by rw [hkd_b, hkd_i]; exact hsrc_dom_d)
-                    have hanc_dom_d' : RegDomLoc fn (fn.stripCopyAliases srcR) d := by
-                      rw [hkd_b, hkd_i] at hanc_dom_d; exact hanc_dom_d
-                    have hanc_dom_k := regDomLoc_trans_inst hdom ht hinitB hk hanc_dom_d' hdom_ds
-                    have hkd_src : (tr[k_d]'(Nat.lt_trans hkd_lt hk)).regs srcR = some (.ptr o) := by
-                      generalize hs0 : (tr[k_d]'(Nat.lt_trans hkd_lt hk)) = s0 at hst hkd_b hkd_i ⊢
-                      generalize hs1 : (tr[k_d + 1]'(Nat.lt_of_le_of_lt hkd_lt hk)) = s1 at hst hkd1_i hr_kd1
-                      cases hst with
-                      | borrow _ hbk hins hop' hdst' hev =>
-                        rw [hkd_b, hblkD] at hbk; cases hbk; rw [hkd_i, hinstD] at hins; cases hins
-                        rw [hop] at hop'; cases hop'; rw [hdst_root] at hdst'; cases hdst'
-                        simp only [setReg, beq_self_eq_true, ite_true, Option.some.injEq] at hr_kd1
-                        rw [← hr_kd1]; exact hev
-                      | alloc _ hbk hins hop' _ _ | copy _ hbk hins hop' _ _ | move _ hbk hins hop' _ _
-                      | retain _ hbk hins hop' _ | release _ hbk hins hop' _ | fieldStorePtr _ hbk hins hop' _ _
-                      | fieldStoreNull _ hbk hins hop' _ _ | fieldLoadPtr _ hbk hins hop' _ _ _ _
-                      | fieldLoadNull _ hbk hins hop' _ _ | clearSlotPtr _ hbk hins hop' _
-                      | clearSlotNull _ hbk hins hop' _ | weakDowngradePtr _ hbk hins hop' _ _ _ _ _
-                      | weakUpgrade _ hbk hins hop' _ _ | weakRelease _ hbk hins hop' _
-                      | scalarOp _ hbk hins hop' _ _ _ | zeroInit _ hbk hins hop' _ | call _ hbk hins hop' _ _ _ =>
-                        rw [hkd_b, hblkD] at hbk; cases hbk; rw [hkd_i, hinstD] at hins; cases hins; rw [hop] at hop'; cases hop'
-                      | jump _ _ _ _ _ _ | condBranch _ _ _ _ _ _ _ | ret _ _ _ _ _ | minorGC _ _ | majorGC _ _ =>
-                        dsimp only at hkd1_i; omega
-                    exact Or.inr ⟨(hy_eq _ hanc_dom_d').trans (hsrc_ca.symm.trans hkd_src), hanc_dom_k, hreg.stripCopy_idemp hsrc_dom_d.1⟩
-                · rename_i fid args abi
-                  cases hro : abi.returnOwnership with
-                  | owned | fresh => rw [hro] at hanc; cases hanc
-                  | borrowed optK =>
-                    rw [hro] at hanc
-                    cases optK with
-                    | none => cases hanc
-                    | some idxK =>
-                      dsimp only at hanc
-                      cases hargK : args[idxK]? with
-                      | none => rw [hargK] at hanc; cases hanc
-                      | some opK =>
-                        rw [hargK] at hanc
-                        cases opK with
-                        | constNull | constScalar _ => cases hanc
-                        | reg srcR =>
-                          cases hanc
-                          have hsrc_mem : Operand.reg srcR ∈ CoreFunction.instOperands instD.op := by
-                            rw [hop]; exact List.mem_of_getElem? hargK
-                          have hsrc_dom_d : RegDomLoc fn srcR d := operandDominatesInst_to_regDomLoc
-                            (hty.inst_ops_dom d.block blkD d.index instD hblkD hinstD (.reg srcR) hsrc_mem)
-                          have ⟨hsrc_ca, hanc_dom_d⟩ := trace_copy_alias_eq hdom hreg hty ht hinitB hinitI (Nat.lt_trans hkd_lt hk)
-                            fn.numRegs srcR (by rw [hkd_b, hkd_i]; exact hsrc_dom_d)
-                          have hanc_dom_d' : RegDomLoc fn (fn.stripCopyAliases srcR) d := by
-                            rw [hkd_b, hkd_i] at hanc_dom_d; exact hanc_dom_d
-                          have hanc_dom_k := regDomLoc_trans_inst hdom ht hinitB hk hanc_dom_d' hdom_ds
-                          have hinv_kd := hinv_prefix k_d (Nat.le_of_lt hkd_lt)
-                          have hce := (trace_extRoots_const ht k hk).trans (trace_extRoots_const ht k_d (Nat.lt_trans hkd_lt hk)).symm
-                          have hkd_or_ext : (tr[k_d]'(Nat.lt_trans hkd_lt hk)).extRoots o ≥ 1 ∨
-                              (tr[k_d]'(Nat.lt_trans hkd_lt hk)).regs srcR = some (.ptr o) := by
-                            generalize hs0 : (tr[k_d]'(Nat.lt_trans hkd_lt hk)) = s0 at hst hinv_kd hkd_b hkd_i ⊢
-                            generalize hs1 : (tr[k_d + 1]'(Nat.lt_of_le_of_lt hkd_lt hk)) = s1 at hst hkd1_i hr_kd1
-                            cases hst with
-                            | call _ hbk hins hop' _ hargsEval hor =>
-                              rw [hkd_b, hblkD] at hbk; cases hbk; rw [hkd_i, hinstD] at hins; cases hins
-                              rw [hop] at hop'; cases hop'
-                              simp only [stepCallRegs, hdst_root, setReg, beq_self_eq_true, ite_true, Option.some.injEq] at hr_kd1
-                              have hret := (horacle.ret_spec _ _ _ _ _ _ _ _ _ _ _ _ _ _ hinv_kd.wf hor).2.2.1 idxK hro o hr_kd1
-                              rcases hret with hext_kd | harg_val
-                              · exact Or.inl hext_kd
-                              · right
-                                have hidx_lt : idxK < args.length := by
-                                  cases hc : decide (idxK < args.length) with
-                                  | true => exact of_decide_eq_true hc
-                                  | false => rw [List.getElem?_eq_none (Nat.le_of_not_lt (of_decide_eq_false hc))] at hargK; cases hargK
-                                have hevK := hargsEval idxK hidx_lt
-                                rw [hargK, harg_val] at hevK
-                                exact hevK
-                            | alloc _ hbk hins hop' _ _ | copy _ hbk hins hop' _ _ | move _ hbk hins hop' _ _
-                            | borrow _ hbk hins hop' _ _ | retain _ hbk hins hop' _ | release _ hbk hins hop' _
-                            | fieldStorePtr _ hbk hins hop' _ _ | fieldStoreNull _ hbk hins hop' _ _
-                            | fieldLoadPtr _ hbk hins hop' _ _ _ _ | fieldLoadNull _ hbk hins hop' _ _
-                            | clearSlotPtr _ hbk hins hop' _ | clearSlotNull _ hbk hins hop' _
-                            | weakDowngradePtr _ hbk hins hop' _ _ _ _ _ | weakUpgrade _ hbk hins hop' _ _
-                            | weakRelease _ hbk hins hop' _ | scalarOp _ hbk hins hop' _ _ _ | zeroInit _ hbk hins hop' _ =>
-                              rw [hkd_b, hblkD] at hbk; cases hbk; rw [hkd_i, hinstD] at hins; cases hins; rw [hop] at hop'; cases hop'
-                            | jump _ _ _ _ _ _ | condBranch _ _ _ _ _ _ _ | ret _ _ _ _ _ | minorGC _ _ | majorGC _ _ =>
-                              dsimp only at hkd1_i; omega
-                          rcases hkd_or_ext with hext_kd | hevK
-                          · exact Or.inl (hce ▸ hext_kd)
-                          · exact Or.inr ⟨(hy_eq _ hanc_dom_d').trans (hsrc_ca.symm.trans hevK), hanc_dom_k, hreg.stripCopy_idemp hsrc_dom_d.1⟩
-              rcases hanc_rel with hext_k | ⟨hanc_val, hanc_dom, hanc_can⟩
-              · have hpart := hinv_k.root_partition o; omega
-              · have hlin_anc := hlin anc hanc_dom.1 hanc_can
-                dsimp only at hanch
-                cases hla : linCur anc with
-                | owned c =>
-                  rw [hla] at hanch hlin_anc
-                  dsimp only [LinMultMatch] at hlin_anc
-                  have hrc := regRootCount_ge_of_mem fn tr[k].regs tr[k].ownedMult hanc_dom.1 hanc_can hanc_val
-                  have hpart := hinv_k.root_partition o
-                  omega
-                | borrowed j =>
-                  rw [hla] at hanch hlin_anc
-                  dsimp only [LinMultMatch] at hlin_anc
-                  by_cases hj : j ≥ 1
-                  · have hrc := regRootCount_ge_of_mem fn tr[k].regs tr[k].ownedMult hanc_dom.1 hanc_can hanc_val
-                    have hpart := hinv_k.root_partition o
-                    omega
-                  · simp only [hj, ite_false] at hanch
-                    exact ih anc o hanc_dom hanch hanc_val
-                | uninit | consumed | maybeConsumed => rw [hla] at hanch; cases hanch
+              cases hop : instD.op <;> rw [hop] at hanc <;> try dsimp only at hanc
+              all_goals try cases hanc
+              · -- Case 1: `borrow (.reg srcR)`
+                rename_i srcOp
+                cases srcOp with
+                | constNull | constScalar _ => cases hanc
+                | reg srcR =>
+                  cases hanc
+                  obtain ⟨k_d, hkd_lt, hexec, hmax⟩ :=
+                    chainDom_inst_last_exec hdom ht hinitB hinitI hblkD hd_lt hk hdom_ds
+                  have ⟨hr_eq, hy_eq⟩ := reg_unchanged_after_inst_last_exec hdom hreg ht hinitB hk hkd_lt
+                    (fun b hb => by rw [hblkD] at hb; cases hb; exact hd_lt) hexec hmax hdom_ds
+                  have hdst_root : instD.dst = some root := by
+                    obtain ⟨i0, hg0, hd0, _⟩ := hreg.def_inv_inst root hroot_dom.1 d hd
+                    rw [hget] at hg0; cases hg0; exact hd0
+                  have hsrc_dom_d : RegDomLoc fn srcR d := operandDominatesInst_to_regDomLoc
+                    (hty.inst_ops_dom d.block blkD d.index instD hblkD hinstD (.reg srcR) (by rw [hop]; exact List.mem_cons_self ..))
+                  have ⟨hsrc_ca, hanc_dom_d⟩ := trace_copy_alias_eq hdom hreg hty ht hinitB hinitI (Nat.lt_trans hkd_lt hk)
+                    fn.numRegs srcR (by rw [hexec.2.1, hexec.2.2.1]; exact hsrc_dom_d)
+                  have hanc_dom_d' : RegDomLoc fn (fn.stripCopyAliases srcR) d := by
+                    rw [hexec.2.1, hexec.2.2.1] at hanc_dom_d; exact hanc_dom_d
+                  have hanc_dom_k := regDomLoc_trans_inst hdom ht hinitB hk hanc_dom_d' hdom_ds
+                  have hanc_can : fn.stripCopyAliases (fn.stripCopyAliases srcR) = fn.stripCopyAliases srcR :=
+                    hreg.stripCopy_idemp hsrc_dom_d.1
+                  have hr_kd1 : (tr[k_d + 1]'(Nat.lt_of_le_of_lt hkd_lt hk)).regs root = some (.ptr o) :=
+                    (hr_eq root hd).symm.trans hroot_val
+                  have hkd_src : (tr[k_d]'(Nat.lt_trans hkd_lt hk)).regs srcR = some (.ptr o) := by
+                    obtain ⟨_, hkd_b, hkd_i, _, hkd1_i⟩ := hexec
+                    have hst := ht.step_at k_d (Nat.lt_of_le_of_lt hkd_lt hk)
+                    generalize hs0 : (tr[k_d]'(Nat.lt_trans hkd_lt hk)) = s0 at hst hkd_b hkd_i ⊢
+                    generalize hs1 : (tr[k_d + 1]'(Nat.lt_of_le_of_lt hkd_lt hk)) = s1 at hst hkd1_i hr_kd1
+                    cases hst with
+                    | borrow _ hbk hins hop' hdst' hev =>
+                      rw [hkd_b, hblkD] at hbk; cases hbk; rw [hkd_i, hinstD] at hins; cases hins
+                      rw [hop] at hop'; cases hop'; rw [hdst_root] at hdst'; cases hdst'
+                      simp only [setReg, beq_self_eq_true, ite_true, Option.some.injEq] at hr_kd1
+                      rw [← hr_kd1]; exact hev
+                    | alloc _ hbk hins hop' _ _ | copy _ hbk hins hop' _ _ | move _ hbk hins hop' _ _
+                    | retain _ hbk hins hop' _ | release _ hbk hins hop' _ | fieldStorePtr _ hbk hins hop' _ _
+                    | fieldStoreNull _ hbk hins hop' _ _ | fieldLoadPtr _ hbk hins hop' _ _ _ _
+                    | fieldLoadNull _ hbk hins hop' _ _ | borrowFieldLoadPtr _ hbk hins hop' _ _ _ _
+                    | borrowFieldLoadNull _ hbk hins hop' _ _ | clearSlotPtr _ hbk hins hop' _
+                    | clearSlotNull _ hbk hins hop' _ | weakDowngradePtr _ hbk hins hop' _ _ _ _ _
+                    | weakUpgrade _ hbk hins hop' _ _ | weakRelease _ hbk hins hop' _
+                    | scalarOp _ hbk hins hop' _ _ _ | zeroInit _ hbk hins hop' _ | call _ hbk hins hop' _ _ _ =>
+                      rw [hkd_b, hblkD] at hbk; cases hbk; rw [hkd_i, hinstD] at hins; cases hins; rw [hop] at hop'; cases hop'
+                    | jump _ _ _ _ _ _ | condBranch _ _ _ _ _ _ _ | ret _ _ _ _ _ | minorGC _ _ | majorGC _ _ =>
+                      dsimp only at hkd1_i; omega
+                  have hanc_val : tr[k].regs (fn.stripCopyAliases srcR) = some (.ptr o) :=
+                    (hy_eq _ hanc_dom_d').trans (hsrc_ca.symm.trans hkd_src)
+                  have hlin_anc := hlin' _ hanc_dom_k.1 hanc_can
+                  dsimp only at hanch
+                  cases hla : lin' (fn.stripCopyAliases srcR) with
+                  | owned c =>
+                    rw [hla] at hanch hlin_anc; dsimp only [LinMultMatch] at hlin_anc
+                    have hrc := regRootCount_ge_of_mem fn tr[k].regs m' hanc_dom_k.1 hanc_can hanc_val
+                    have hpos : tr[k].extRoots o + regRootCount fn tr[k].regs m' o ≥ 1 := by omega
+                    exact ⟨o, hpos, Reach.refl o, hlive_of_m' o hpos⟩
+                  | borrowed j =>
+                    rw [hla] at hanch hlin_anc; dsimp only [LinMultMatch] at hlin_anc
+                    by_cases hj : j ≥ 1
+                    · have hrc := regRootCount_ge_of_mem fn tr[k].regs m' hanc_dom_k.1 hanc_can hanc_val
+                      have hpos : tr[k].extRoots o + regRootCount fn tr[k].regs m' o ≥ 1 := by omega
+                      exact ⟨o, hpos, Reach.refl o, hlive_of_m' o hpos⟩
+                    · dsimp only at hanch
+                      simp only [hj, ite_false] at hanch
+                      have hj0 : j = 0 := by omega
+                      subst hj0
+                      exact ih _ o hanc_dom_k (by rw [hanc_can]; exact hla) hanch hanc_val
+                  | uninit | consumed | severed | maybeConsumed => rw [hla] at hanch; cases hanch
+              · -- Case 2: `borrowFieldLoad (.reg recvR) bSlot` — direct via `SlotBorrowSound`!
+                rename_i recvOp bSlot
+                cases recvOp with
+                | constNull | constScalar _ => cases hanc
+                | reg recvR =>
+                  cases hanc
+                  have hsb_root : fn.slotBorrowOf root = some (fn.stripCopyAliases recvR, bSlot) := by
+                    unfold CoreFunction.slotBorrowOf
+                    rw [hroot_can]; dsimp only [root, CoreFunction.stripCopyAliases]; rw [hd]; dsimp only; rw [hget]; dsimp only; rw [hop]
+                  obtain ⟨u, hanc_val, hslot_u⟩ :=
+                    hsb' root hroot_dom.1 hroot_can ⟨0, hbor0⟩ (fn.stripCopyAliases recvR) bSlot hsb_root o hroot_val
+                  have hrecv_dom_d : RegDomLoc fn recvR d := operandDominatesInst_to_regDomLoc
+                    (hty.inst_ops_dom d.block blkD d.index instD hblkD hinstD (.reg recvR) (by rw [hop]; exact List.mem_cons_self ..))
+                  have hrecv_dom_k := regDomLoc_trans_inst hdom ht hinitB hk hrecv_dom_d hdom_ds
+                  have hanc_dom_k := (trace_copy_alias_eq hdom hreg hty ht hinitB hinitI hk fn.numRegs recvR hrecv_dom_k).2
+                  change RegDomLoc fn (fn.stripCopyAliases recvR) ⟨tr[k].blk, tr[k].idx⟩ at hanc_dom_k
+                  have hanc_can : fn.stripCopyAliases (fn.stripCopyAliases recvR) = fn.stripCopyAliases recvR :=
+                    hreg.stripCopy_idemp hrecv_dom_k.1
+                  have hlin_anc := hlin' _ hanc_dom_k.1 hanc_can
+                  change LinMultMatch (m' (fn.stripCopyAliases recvR)) (lin' (fn.stripCopyAliases recvR)) at hlin_anc
+                  have hu_reach : ∃ w, (tr[k].extRoots w + regRootCount fn tr[k].regs m' w ≥ 1) ∧
+                      Reach (tr[k].heap.G_heap TG) w u ∧ u ∈ tr[k].heap.liveIds := by
+                    dsimp only at hanch
+                    cases hla : lin' (fn.stripCopyAliases recvR) with
+                    | owned c =>
+                      rw [hla] at hanch hlin_anc; dsimp only [LinMultMatch] at hlin_anc
+                      have hrc := regRootCount_ge_of_mem fn tr[k].regs m' hanc_dom_k.1 hanc_can hanc_val
+                      have hpos : tr[k].extRoots u + regRootCount fn tr[k].regs m' u ≥ 1 := by omega
+                      exact ⟨u, hpos, Reach.refl u, hlive_of_m' u hpos⟩
+                    | borrowed j =>
+                      rw [hla] at hanch hlin_anc; dsimp only [LinMultMatch] at hlin_anc
+                      by_cases hj : j ≥ 1
+                      · have hrc := regRootCount_ge_of_mem fn tr[k].regs m' hanc_dom_k.1 hanc_can hanc_val
+                        have hpos : tr[k].extRoots u + regRootCount fn tr[k].regs m' u ≥ 1 := by omega
+                        exact ⟨u, hpos, Reach.refl u, hlive_of_m' u hpos⟩
+                      · dsimp only at hanch
+                        simp only [hj, ite_false] at hanch
+                        have hj0 : j = 0 := by omega
+                        subst hj0
+                        exact ih _ u hanc_dom_k (by rw [hanc_can]; exact hla) hanch hanc_val
+                    | uninit | consumed | severed | maybeConsumed => rw [hla] at hanch; cases hanch
+                  obtain ⟨w, hw_pos, hw_reach_u, hu_live⟩ := hu_reach
+                  have hsome_u : (tr[k].heap.heap u).isSome := (tr[k].heap.heap_dom u).mpr hu_live
+                  cases hru : tr[k].heap.heap u with
+                  | none => simp [hru] at hsome_u
+                  | some ru =>
+                    have hsl := hslot_u ru hru
+                    have hslot_mem : bSlot ∈ TG.strongSlots ru.ty :=
+                      (hinv_k.wf.slots_dom u ru hru bSlot).mp (by simp [hsl])
+                    have ho_live : o ∈ tr[k].heap.liveIds :=
+                      hinv_k.wf.i3_heap_closure u ru bSlot o hru hslot_mem hsl
+                    have hedge : ⟨u, bSlot, o⟩ ∈ (tr[k].heap.G_heap TG).edges :=
+                      SafeState.mem_heapEdges_iff.mpr ⟨ru, hru, hslot_mem, hsl, ho_live⟩
+                    exact ⟨w, hw_pos, hw_reach_u.trans (Reach.single ⟨⟨u, bSlot, o⟩, hedge, rfl, rfl⟩), ho_live⟩
+              · -- Case 3: `call _ args abi` with `returnOwnership = .borrowed (some idxK)`
+                rename_i fid args abi
+                cases hro : abi.returnOwnership with
+                | owned | fresh => rw [hro] at hanc; cases hanc
+                | borrowed optK =>
+                  rw [hro] at hanc
+                  cases optK with
+                  | none => cases hanc
+                  | some idxK =>
+                    dsimp only at hanc
+                    cases hargK : args[idxK]? with
+                    | none => rw [hargK] at hanc; cases hanc
+                    | some opK =>
+                      rw [hargK] at hanc
+                      cases opK with
+                      | constNull | constScalar _ => cases hanc
+                      | reg srcR =>
+                        cases hanc
+                        obtain ⟨k_d, hkd_lt, hexec, hmax⟩ :=
+                          chainDom_inst_last_exec hdom ht hinitB hinitI hblkD hd_lt hk hdom_ds
+                        have ⟨hr_eq, hy_eq⟩ := reg_unchanged_after_inst_last_exec hdom hreg ht hinitB hk hkd_lt
+                          (fun b hb => by rw [hblkD] at hb; cases hb; exact hd_lt) hexec hmax hdom_ds
+                        have hdst_root : instD.dst = some root := by
+                          obtain ⟨i0, hg0, hd0, _⟩ := hreg.def_inv_inst root hroot_dom.1 d hd
+                          rw [hget] at hg0; cases hg0; exact hd0
+                        have hsrc_mem : Operand.reg srcR ∈ CoreFunction.instOperands instD.op := by
+                          rw [hop]; exact List.mem_of_getElem? hargK
+                        have hsrc_dom_d : RegDomLoc fn srcR d := operandDominatesInst_to_regDomLoc
+                          (hty.inst_ops_dom d.block blkD d.index instD hblkD hinstD (.reg srcR) hsrc_mem)
+                        have ⟨hsrc_ca, hanc_dom_d⟩ := trace_copy_alias_eq hdom hreg hty ht hinitB hinitI (Nat.lt_trans hkd_lt hk)
+                          fn.numRegs srcR (by rw [hexec.2.1, hexec.2.2.1]; exact hsrc_dom_d)
+                        have hanc_dom_d' : RegDomLoc fn (fn.stripCopyAliases srcR) d := by
+                          rw [hexec.2.1, hexec.2.2.1] at hanc_dom_d; exact hanc_dom_d
+                        have hanc_dom_k := regDomLoc_trans_inst hdom ht hinitB hk hanc_dom_d' hdom_ds
+                        have hanc_can : fn.stripCopyAliases (fn.stripCopyAliases srcR) = fn.stripCopyAliases srcR :=
+                          hreg.stripCopy_idemp hsrc_dom_d.1
+                        have hinv_kd := hinv_prefix k_d (Nat.le_of_lt hkd_lt)
+                        have hce := (trace_extRoots_const ht k hk).trans (trace_extRoots_const ht k_d (Nat.lt_trans hkd_lt hk)).symm
+                        have hr_kd1 : (tr[k_d + 1]'(Nat.lt_of_le_of_lt hkd_lt hk)).regs root = some (.ptr o) :=
+                          (hr_eq root hd).symm.trans hroot_val
+                        have hkd_or_ext : (tr[k_d]'(Nat.lt_trans hkd_lt hk)).extRoots o ≥ 1 ∨
+                            (tr[k_d]'(Nat.lt_trans hkd_lt hk)).regs srcR = some (.ptr o) := by
+                          obtain ⟨_, hkd_b, hkd_i, _, hkd1_i⟩ := hexec
+                          have hst := ht.step_at k_d (Nat.lt_of_le_of_lt hkd_lt hk)
+                          generalize hs0 : (tr[k_d]'(Nat.lt_trans hkd_lt hk)) = s0 at hst hinv_kd hkd_b hkd_i ⊢
+                          generalize hs1 : (tr[k_d + 1]'(Nat.lt_of_le_of_lt hkd_lt hk)) = s1 at hst hkd1_i hr_kd1
+                          cases hst with
+                          | call _ hbk hins hop' _ hargsEval hor =>
+                            rw [hkd_b, hblkD] at hbk; cases hbk; rw [hkd_i, hinstD] at hins; cases hins
+                            rw [hop] at hop'; cases hop'
+                            simp only [stepCallRegs, hdst_root, setReg, beq_self_eq_true, ite_true, Option.some.injEq] at hr_kd1
+                            have hret := (horacle.ret_spec _ _ _ _ _ _ _ _ _ _ _ _ _ _ hinv_kd.wf hor).2.2.1 idxK hro o hr_kd1
+                            rcases hret with hext_kd | harg_val
+                            · exact Or.inl hext_kd
+                            · right
+                              have hidx_lt : idxK < args.length := by
+                                cases hc : decide (idxK < args.length) with
+                                | true => exact of_decide_eq_true hc
+                                | false => rw [List.getElem?_eq_none (Nat.le_of_not_lt (of_decide_eq_false hc))] at hargK; cases hargK
+                              have hevK := hargsEval idxK hidx_lt
+                              rw [hargK, harg_val] at hevK
+                              exact hevK
+                          | alloc _ hbk hins hop' _ _ | copy _ hbk hins hop' _ _ | move _ hbk hins hop' _ _
+                          | borrow _ hbk hins hop' _ _ | retain _ hbk hins hop' _ | release _ hbk hins hop' _
+                          | fieldStorePtr _ hbk hins hop' _ _ | fieldStoreNull _ hbk hins hop' _ _
+                          | fieldLoadPtr _ hbk hins hop' _ _ _ _ | fieldLoadNull _ hbk hins hop' _ _
+                          | borrowFieldLoadPtr _ hbk hins hop' _ _ _ _ | borrowFieldLoadNull _ hbk hins hop' _ _
+                          | clearSlotPtr _ hbk hins hop' _ | clearSlotNull _ hbk hins hop' _
+                          | weakDowngradePtr _ hbk hins hop' _ _ _ _ _ | weakUpgrade _ hbk hins hop' _ _
+                          | weakRelease _ hbk hins hop' _ | scalarOp _ hbk hins hop' _ _ _ | zeroInit _ hbk hins hop' _ =>
+                            rw [hkd_b, hblkD] at hbk; cases hbk; rw [hkd_i, hinstD] at hins; cases hins; rw [hop] at hop'; cases hop'
+                          | jump _ _ _ _ _ _ | condBranch _ _ _ _ _ _ _ | ret _ _ _ _ _ | minorGC _ _ | majorGC _ _ =>
+                            dsimp only at hkd1_i; omega
+                        rcases hkd_or_ext with hext_kd | hevK
+                        · have hpos : tr[k].extRoots o + regRootCount fn tr[k].regs m' o ≥ 1 := by
+                            have hek : tr[k].extRoots o ≥ 1 := hce ▸ hext_kd; omega
+                          exact ⟨o, hpos, Reach.refl o, hlive_of_m' o hpos⟩
+                        · have hanc_val : tr[k].regs (fn.stripCopyAliases srcR) = some (.ptr o) :=
+                            (hy_eq _ hanc_dom_d').trans (hsrc_ca.symm.trans hevK)
+                          have hlin_anc := hlin' _ hanc_dom_k.1 hanc_can
+                          dsimp only at hanch
+                          cases hla : lin' (fn.stripCopyAliases srcR) with
+                          | owned c =>
+                            rw [hla] at hanch hlin_anc; dsimp only [LinMultMatch] at hlin_anc
+                            have hrc := regRootCount_ge_of_mem fn tr[k].regs m' hanc_dom_k.1 hanc_can hanc_val
+                            have hpos : tr[k].extRoots o + regRootCount fn tr[k].regs m' o ≥ 1 := by omega
+                            exact ⟨o, hpos, Reach.refl o, hlive_of_m' o hpos⟩
+                          | borrowed j =>
+                            rw [hla] at hanch hlin_anc; dsimp only [LinMultMatch] at hlin_anc
+                            by_cases hj : j ≥ 1
+                            · have hrc := regRootCount_ge_of_mem fn tr[k].regs m' hanc_dom_k.1 hanc_can hanc_val
+                              have hpos : tr[k].extRoots o + regRootCount fn tr[k].regs m' o ≥ 1 := by omega
+                              exact ⟨o, hpos, Reach.refl o, hlive_of_m' o hpos⟩
+                            · dsimp only at hanch
+                              simp only [hj, ite_false] at hanch
+                              have hj0 : j = 0 := by omega
+                              subst hj0
+                              exact ih _ o hanc_dom_k (by rw [hanc_can]; exact hla) hanch hanc_val
+                          | uninit | consumed | severed | maybeConsumed => rw [hla] at hanch; cases hanch
 
-/-- **R8 Use-Op Root Guarantee (`checkR8UseOp_implies_root_pos`)**:
-    Any operand `op` passing `checkR8UseOp fn linCur op = true` that dominates `tr[k]` and
-    evaluates to `some (.ptr o)` guarantees `tr[k].heap.roots o ≥ 1` (and hence `o ∈ tr[k].heap.liveIds`)! -/
-theorem checkR8UseOp_implies_root_pos {TG : TypeGraph} {FS : FieldSchema TG} {oracle : CallOracle} {em : Bool}
+/-- **Parameterized R8 Use-Op Reachability Guarantee (`checkR8UseOp_implies_reach_with_mult`)**:
+    Any operand `op` passing `checkR8UseOp fn lin' op = true` (under `m' ≤ tr[k].ownedMult`,
+    `LinSound`, and `SlotBorrowSound`) that dominates `tr[k]` and evaluates to `some (.ptr o)`
+    guarantees an intact heap path `w ->* o` from an anchor `w` with `extRoots w + regRootCount m' w ≥ 1`
+    and `o ∈ tr[k].heap.liveIds`! -/
+theorem checkR8UseOp_implies_reach_with_mult {TG : TypeGraph} {FS : FieldSchema TG} {oracle : CallOracle} {em : Bool}
     {fn : CoreFunction} (hdom : DomValid fn) (hreg : RegDefsValid fn) (hty : TypingValid TG FS fn)
     (horacle : CallOracleSound TG FS oracle)
     {tr : List ExecState} (ht : CoreTrace TG oracle em fn tr)
     (hinitB : (tr[0]'(ht.nonempty)).blk = 0) (hinitI : (tr[0]'(ht.nonempty)).idx = 0)
     {k : Nat} (hk : k < tr.length)
     (hinv_prefix : ∀ j (hj : j ≤ k), FrameInv TG FS fn (tr[j]'(Nat.lt_of_le_of_lt hj hk)))
-    {linCur : RegId → LinState} (hlin : LinSound fn tr[k] linCur)
+    {m' : RegId → Nat} {lin' : RegId → LinState}
+    (hm'_le : ∀ r < fn.numRegs, m' r ≤ tr[k].ownedMult r)
+    (hlin' : LinSound fn { tr[k] with ownedMult := m' } lin')
+    (hsb' : SlotBorrowSound fn tr[k] lin')
+    (hpb' : PhiBorrowSoundWithMult TG fn tr[k] m' lin')
     {op : Operand} {o : ObjId}
     (hop_dom : ∀ r, op = .reg r → RegDomLoc fn r ⟨tr[k].blk, tr[k].idx⟩)
-    (huse : checkR8UseOp fn linCur op = true)
+    (huse : checkR8UseOp fn lin' op = true)
     (heval : evalOperand tr[k].regs op = some (.ptr o)) :
-    tr[k].heap.roots o ≥ 1 ∧ o ∈ tr[k].heap.liveIds := by
+    ∃ w, (tr[k].extRoots w + regRootCount fn tr[k].regs m' w ≥ 1) ∧
+      Reach (tr[k].heap.G_heap TG) w o ∧ o ∈ tr[k].heap.liveIds := by
   have hinv_k := hinv_prefix k (Nat.le_refl k)
+  have hlive_of_m' : ∀ w, tr[k].extRoots w + regRootCount fn tr[k].regs m' w ≥ 1 → w ∈ tr[k].heap.liveIds := by
+    intro w hw
+    have hmono := regRootCount_mono fn tr[k].regs hm'_le w
+    have hpart := hinv_k.root_partition w
+    exact hinv_k.wf.i3_root_closure w (by omega)
   cases op with
   | constNull => simp [evalOperand] at heval
   | constScalar _ => simp [evalOperand] at heval
@@ -4226,34 +4810,172 @@ theorem checkR8UseOp_implies_root_pos {TG : TypeGraph} {FS : FieldSchema TG} {or
     change (if !fn.isTrackedRoot root then true else _) = true at huse
     rw [htracked] at huse
     simp only [Bool.not_true, Bool.false_eq_true, ite_false] at huse
-    have hroots_pos : tr[k].heap.roots o ≥ 1 := by
-      have hlin_r := hlin root hroot_dom.1 hroot_can
-      cases hla : linCur root with
-      | owned c =>
-        rw [hla] at huse hlin_r
-        dsimp only [LinMultMatch, root, CoreFunction.stripCopyAliases] at hlin_r
-        have hrc := regRootCount_ge_of_mem fn tr[k].regs tr[k].ownedMult hroot_dom.1 hroot_can hroot_val
-        have hpart := hinv_k.root_partition o
-        omega
-      | borrowed j =>
-        rw [hla] at huse hlin_r
-        dsimp only [LinMultMatch, root, CoreFunction.stripCopyAliases] at hlin_r
-        by_cases hj : j ≥ 1
-        · have hrc := regRootCount_ge_of_mem fn tr[k].regs tr[k].ownedMult hroot_dom.1 hroot_can hroot_val
-          have hpart := hinv_k.root_partition o
-          omega
-        · simp only [hj, ite_false] at huse
-          exact trace_borrow_anchored_root_pos hdom hreg hty horacle ht hinitB hinitI hk hinv_prefix hlin
-            fn.numRegs root o hroot_dom huse hroot_val
-      | uninit | consumed | maybeConsumed => rw [hla] at huse; cases huse
-    exact ⟨hroots_pos, hinv_k.wf.i3_root_closure o hroots_pos⟩
+    have hlin_r := hlin' root hroot_dom.1 hroot_can
+    cases hla : lin' root with
+    | owned c =>
+      rw [hla] at huse hlin_r
+      dsimp only [LinMultMatch, root, CoreFunction.stripCopyAliases] at hlin_r
+      have hrc := regRootCount_ge_of_mem fn tr[k].regs m' hroot_dom.1 hroot_can hroot_val
+      have hpos : tr[k].extRoots o + regRootCount fn tr[k].regs m' o ≥ 1 := by omega
+      exact ⟨o, hpos, Reach.refl o, hlive_of_m' o hpos⟩
+    | borrowed j =>
+      rw [hla] at huse hlin_r
+      dsimp only [LinMultMatch, root, CoreFunction.stripCopyAliases] at hlin_r
+      by_cases hj : j ≥ 1
+      · have hrc := regRootCount_ge_of_mem fn tr[k].regs m' hroot_dom.1 hroot_can hroot_val
+        have hpos : tr[k].extRoots o + regRootCount fn tr[k].regs m' o ≥ 1 := by omega
+        exact ⟨o, hpos, Reach.refl o, hlive_of_m' o hpos⟩
+      · dsimp only at huse
+        simp only [hj, ite_false] at huse
+        have hj0 : j = 0 := by omega
+        subst hj0
+        exact trace_borrow_anchored_reach_with_mult hdom hreg hty horacle ht hinitB hinitI hk hinv_prefix
+          hm'_le hlin' hsb' hpb' fn.numRegs root o hroot_dom (by rw [hroot_can]; exact hla) huse hroot_val
+    | uninit | consumed | severed | maybeConsumed => rw [hla] at huse; cases huse
+
+/-- **R8 Use-Op Reachability Guarantee (`checkR8UseOp_implies_reach`)**:
+    Any operand `op` passing `checkR8UseOp fn linCur op = true` that dominates `tr[k]` and
+    evaluates to `some (.ptr o)` guarantees `SafeState.Reach_heap TG tr[k].heap o` and `o ∈ tr[k].heap.liveIds`! -/
+theorem checkR8UseOp_implies_reach {TG : TypeGraph} {FS : FieldSchema TG} {oracle : CallOracle} {em : Bool}
+    {fn : CoreFunction} (hdom : DomValid fn) (hreg : RegDefsValid fn) (hty : TypingValid TG FS fn)
+    (horacle : CallOracleSound TG FS oracle)
+    {tr : List ExecState} (ht : CoreTrace TG oracle em fn tr)
+    (hinitB : (tr[0]'(ht.nonempty)).blk = 0) (hinitI : (tr[0]'(ht.nonempty)).idx = 0)
+    {k : Nat} (hk : k < tr.length)
+    (hinv_prefix : ∀ j (hj : j ≤ k), FrameInv TG FS fn (tr[j]'(Nat.lt_of_le_of_lt hj hk)))
+    {linCur : RegId → LinState} (hlin : LinSound fn tr[k] linCur)
+    (hsb : SlotBorrowSound fn tr[k] linCur) (hpb : PhiBorrowSound TG fn tr[k] linCur)
+    {op : Operand} {o : ObjId}
+    (hop_dom : ∀ r, op = .reg r → RegDomLoc fn r ⟨tr[k].blk, tr[k].idx⟩)
+    (huse : checkR8UseOp fn linCur op = true)
+    (heval : evalOperand tr[k].regs op = some (.ptr o)) :
+    SafeState.Reach_heap TG tr[k].heap o ∧ o ∈ tr[k].heap.liveIds := by
+  have hinv_k := hinv_prefix k (Nat.le_refl k)
+  obtain ⟨w, hw_pos, hw_reach, ho_live⟩ :=
+    checkR8UseOp_implies_reach_with_mult hdom hreg hty horacle ht hinitB hinitI hk hinv_prefix
+      (m' := tr[k].ownedMult) (lin' := linCur) (fun _ _ => Nat.le_refl _) hlin hsb hpb hop_dom huse heval
+  have hw_root : tr[k].heap.roots w ≥ 1 := by rw [hinv_k.root_partition w]; exact hw_pos
+  exact ⟨⟨ho_live, w, hw_root, hw_reach⟩, ho_live⟩
+
+/-- **R8 Consume-Op Root Guarantee (`stepR8Inst_consume_implies_root_pos`)**:
+    Any operand `op` whose canonical root passes `consumeLinState` (`Release`, `Move`, `FieldStore .move`,
+    `Call .move/.moveUnique`, `Ret .owned/.fresh`) and evaluates to `some (.ptr o)` guarantees
+    `tr[k].heap.roots o ≥ 1` directly from `ownedMult ≥ 1` and `root_partition`! -/
+theorem stepR8Inst_consume_implies_root_pos {TG : TypeGraph} {FS : FieldSchema TG} {oracle : CallOracle} {em : Bool}
+    {fn : CoreFunction} (hdom : DomValid fn) (hreg : RegDefsValid fn) (hty : TypingValid TG FS fn)
+    {tr : List ExecState} (ht : CoreTrace TG oracle em fn tr)
+    (hinitB : (tr[0]'(ht.nonempty)).blk = 0) (hinitI : (tr[0]'(ht.nonempty)).idx = 0)
+    {k : Nat} (hk : k < tr.length)
+    (hinv_k : FrameInv TG FS fn tr[k])
+    {linCur : RegId → LinState} (hlin : LinSound fn tr[k] linCur)
+    {op : Operand} {o : ObjId}
+    (hop_dom : ∀ r, op = .reg r → RegDomLoc fn r ⟨tr[k].blk, tr[k].idx⟩)
+    (hcons : ∀ r, op = .reg r → fn.isTrackedRoot (fn.stripCopyAliases r) = true →
+      (consumeLinState (linCur (fn.stripCopyAliases r))).isSome = true)
+    (heval : evalOperand tr[k].regs op = some (.ptr o)) :
+    tr[k].heap.roots o ≥ 1 := by
+  cases op with
+  | constNull => simp [evalOperand] at heval
+  | constScalar _ => simp [evalOperand] at heval
+  | reg r =>
+    have hr_dom := hop_dom r rfl
+    have ⟨hca, _⟩ := trace_copy_alias_eq hdom hreg hty ht hinitB hinitI hk fn.numRegs r hr_dom
+    let root := fn.stripCopyAliases r
+    have hroot_lt : root < fn.numRegs := hreg.copy_root_lt r hr_dom.1
+    have hroot_can : fn.stripCopyAliases root = root := hreg.stripCopy_idemp hr_dom.1
+    have hroot_val : tr[k].regs root = some (.ptr o) := hca.symm.trans heval
+    have hstr := hinv_k.regs_ptr_strong root hroot_lt o hroot_val
+    have hnz : fn.isZeroInitReg root = false := by
+      cases hz : fn.isZeroInitReg root with
+      | false => rfl
+      | true => cases hinv_k.zeroInit_null root hroot_lt hz (.ptr o) hroot_val
+    have htr : fn.isTrackedRoot root = true := by simp [CoreFunction.isTrackedRoot, hstr, hnz]
+    have hcs := hcons r rfl htr
+    cases hcl : consumeLinState (linCur root) with
+    | none => rw [hcl] at hcs; cases hcs
+    | some ns =>
+      have ⟨hm_pos, _⟩ := consumeLinState_sound hlin hroot_lt hroot_can hcl
+      have hge := regRootCount_ge_of_mem fn tr[k].regs tr[k].ownedMult hroot_lt hroot_can hroot_val
+      have hpart := hinv_k.root_partition o
+      omega
+
+/-- **Shortest-Prefix Path Truncation (`reach_preserved_of_edges_ne_target`)**:
+    If `w ->*_{G1} u` and every edge of `G1` whose source `≠ u` survives in `G2`,
+    then `w ->*_{G2} u` (truncating at the first hit of `u` so overwritten outgoing edges of `u`
+    are never traversed)! -/
+theorem reach_preserved_of_edges_ne_target
+    {G1 G2 : MultiGraph ObjId SlotId} {w u : ObjId}
+    (hreach : Reach G1 w u)
+    (hedge : ∀ e ∈ G1.edges, e.src ≠ u → e ∈ G2.edges) :
+    Reach G2 w u := by
+  induction hreach with
+  | refl => exact Reach.refl _
+  | @step a b c hadj _ ih =>
+    by_cases hau : a = c
+    · subst hau; exact Reach.refl _
+    · obtain ⟨e, he, rfl, rfl⟩ := hadj
+      exact Reach.step ⟨e, hedge e he hau, rfl, rfl⟩ (ih hedge)
+
+/-- **Generalized E4 Receiver Anchoring Theorem (`r8_guarantees_E4_receiver_anchor_of_reach`)**:
+    Works uniformly for BOTH direct-root receivers AND arbitrary-depth `borrowFieldLoad` receivers! -/
+theorem r8_guarantees_E4_receiver_anchor_of_reach {TG : TypeGraph} {σ : SafeState}
+    {u : ObjId} {ru : ObjRecord} {slot : SlotId} {y : Val} {mode : StoreMode}
+    (hu : σ.heap u = some ru) (hslot : slot ∈ TG.strongSlots ru.ty)
+    (hanchor :
+      let σ1 := match mode with | .copy => micro1_copy σ y | .move => micro1_move σ y
+      (mode = .move ∧ y = Val.ptr u) ∨ SafeState.Reach_heap TG σ1 u) :
+    let σ1 := match mode with | .copy => micro1_copy σ y | .move => micro1_move σ y
+    let σ3 := micro3_overwrite σ1 u slot y
+    SafeState.Reach_heap TG σ3 u ∨ Adj (σ3.G_heap TG) u u := by
+  have hstep_reach : ∀ (σ1 : SafeState),
+      (∃ ru1, σ1.heap u = some ru1 ∧ ru1.ty = ru.ty) →
+      SafeState.Reach_heap TG σ1 u →
+      SafeState.Reach_heap TG (micro3_overwrite σ1 u slot y) u := by
+    intro σ1 ⟨ru1, hru1, hty1⟩ ⟨hu1_live, w, hw_root1, hreach1⟩
+    let σ3 := micro3_overwrite σ1 u slot y
+    change u ∈ σ1.liveIds at hu1_live
+    have hu3_live : u ∈ σ3.liveIds := by simpa [σ3, micro3_overwrite, SafeState.setSlot, SafeState.updateObj] using hu1_live
+    have hroots3 : σ3.roots w = σ1.roots w := rfl
+    have hedge : ∀ e ∈ (σ1.G_heap TG).edges, e.src ≠ u → e ∈ (σ3.G_heap TG).edges := fun e he hne =>
+      (SafeState.setSlot_G_heap_edges TG σ1 hru1 (hty1 ▸ hslot) y e).mpr (Or.inr ⟨he, fun ⟨hs, _⟩ => hne hs⟩)
+    exact ⟨hu3_live, w, by unfold SafeState.rootSupp; rw [hroots3]; exact hw_root1,
+      reach_preserved_of_edges_ne_target hreach1 hedge⟩
+  dsimp only at hanchor ⊢
+  cases mode with
+  | copy =>
+    rcases hanchor with ⟨hmode, _⟩ | hreach1
+    · cases hmode
+    · left
+      apply hstep_reach (micro1_copy σ y) _ hreach1
+      unfold micro1_copy; cases y with
+      | null | scalar => exact ⟨ru, hu, rfl⟩
+      | ptr v =>
+        dsimp only; cases hv : σ.heap v with
+        | none => exact ⟨ru, hu, rfl⟩
+        | some rv =>
+          dsimp only; cases rv.immortal with
+          | true => exact ⟨ru, hu, rfl⟩
+          | false =>
+            by_cases huv : u = v
+            · subst huv; rw [hu] at hv; cases hv
+              exact ⟨{ ru with rc := ru.rc + 1 }, by simp [SafeState.setRc, SafeState.updateObj, hu], rfl⟩
+            · exact ⟨ru, by simp [SafeState.setRc, SafeState.updateObj, huv, hu], rfl⟩
+  | move =>
+    rcases hanchor with ⟨_, hself⟩ | hreach1
+    · right
+      subst hself
+      have hu_live : u ∈ σ.liveIds := (σ.heap_dom u).mp (by simp [hu])
+      have hru1 : (micro1_move σ (Val.ptr u)).heap u = some ru := hu
+      have he : ⟨u, slot, u⟩ ∈ ((micro3_overwrite (micro1_move σ (Val.ptr u)) u slot (Val.ptr u)).G_heap TG).edges :=
+        (SafeState.setSlot_G_heap_edges TG (micro1_move σ (Val.ptr u)) hru1 hslot (Val.ptr u) ⟨u, slot, u⟩).mpr
+          (Or.inl ⟨rfl, rfl, rfl, hu_live⟩)
+      exact ⟨⟨u, slot, u⟩, he, rfl, rfl⟩
+    · left
+      apply hstep_reach (micro1_move σ y) _ hreach1
+      unfold micro1_move; cases y <;> exact ⟨ru, hu, rfl⟩
 
 /-- **E4 Receiver Anchoring Theorem (`r8_guarantees_E4_receiver_anchor`)**:
-    For ANY `FieldStore(recv, slot, val, mode, ann)` on non-null receiver `u` (with `σ.roots u ≥ 1`
-    from R8/R8c `checkR8UseOp_implies_root_pos`), proves the exact E4 survival precondition
-    `SafeState.Reach_heap TG σ_3 u ∨ Adj (σ_3.G_heap TG) u u` for BOTH `StoreCopy` and `StoreMove`
-    (covering both `y ≠ ptr u` via external/retained root `σ_3.roots u ≥ 1` AND self-store `y = ptr u`
-    via the newly written self-edge `⟨u, slot, u⟩`)! -/
+    Direct-root specialization of `r8_guarantees_E4_receiver_anchor_of_reach`. -/
 theorem r8_guarantees_E4_receiver_anchor {TG : TypeGraph} {σ : SafeState}
     {u : ObjId} {ru : ObjRecord} {slot : SlotId} {y : Val} {mode : StoreMode}
     (hu : σ.heap u = some ru) (hslot : slot ∈ TG.strongSlots ru.ty)
@@ -4533,6 +5255,8 @@ theorem coreStep_no_obj_reuse {TG : TypeGraph} {FS : FieldSchema TG} {oracle : C
       | null | scalar => rw [hv] at ho; exact ho
   | clearSlotNull _ _ _ _ _ => exact ⟨Nat.le_refl _, fun _ h _ => h⟩
   | fieldLoadNull _ _ _ _ _ _ => exact ⟨Nat.le_refl _, fun _ h _ => h⟩
+  | borrowFieldLoadPtr _ _ _ _ _ _ _ _ => exact ⟨Nat.le_refl _, fun _ h _ => h⟩
+  | borrowFieldLoadNull _ _ _ _ _ _ => exact ⟨Nat.le_refl _, fun _ h _ => h⟩
   | @retain _ _ _ v _ _ _ _ _ =>
     refine ⟨Nat.le_refl _, fun o ho _ => ?_⟩
     unfold stepRetainHeap at ho
@@ -4976,21 +5700,88 @@ theorem consumeCallArgsLin_sound {TG : TypeGraph} {FS : FieldSchema TG} {fn : Co
             simp only [hmuF, Bool.not_false, ite_true] at hcons
             cases hcons
 
-/-- Soundness of `consumeBranchLin` vs. `consumeBranchMults` across a `Jump`/`CondBranch` edge. -/
-theorem consumeBranchLin_sound {TG : TypeGraph} {FS : FieldSchema TG} {fn : CoreFunction}
+theorem consumeCallArgsLin_borrowed_inv {fn : CoreFunction}
+    (stOrig : RegId → LinState) (loc : InstLoc) (allArgs : List Operand) :
+    ∀ (i : Nat) (args : List Operand) (owns : List ParamOwnership) (cur s1 : RegId → LinState),
+      consumeCallArgsLin fn stOrig loc allArgs i args owns cur = some s1 →
+      ∀ r k, s1 r = .borrowed k → ∃ k', cur r = .borrowed k' := by
+  intro i args
+  induction args generalizing i with
+  | nil =>
+    intro owns cur s1 hcons r k hk
+    cases owns <;> (simp only [consumeCallArgsLin, Option.some.injEq] at hcons; subst hcons; exact ⟨k, hk⟩)
+  | cons arg restA ih =>
+    intro owns cur s1 hcons r k hk
+    cases owns with
+    | nil => simp only [consumeCallArgsLin, Option.some.injEq] at hcons; subst hcons; exact ⟨k, hk⟩
+    | cons own restO =>
+      unfold consumeCallArgsLin at hcons
+      cases own with
+      | borrowed => exact ih (i + 1) restO cur s1 hcons r k hk
+      | move =>
+        cases arg with
+        | constNull | constScalar _ => exact ih (i + 1) restO cur s1 hcons r k hk
+        | reg rx =>
+          dsimp only at hcons
+          by_cases htr : fn.isTrackedRoot (fn.stripCopyAliases rx) = true
+          · simp only [htr, ite_true] at hcons
+            cases hcl : consumeLinState (cur (fn.stripCopyAliases rx)) with
+            | none => rw [hcl] at hcons; cases hcons
+            | some ns =>
+              rw [hcl] at hcons
+              obtain ⟨k', hk'⟩ := ih (i + 1) restO _ s1 hcons r k hk
+              by_cases hreq : r = fn.stripCopyAliases rx
+              · subst hreq; simp only [setLin, beq_self_eq_true, ite_true] at hk'
+                exact ⟨k' + 1, consumeLinState_borrowed_inv (hk' ▸ hcl)⟩
+              · simp only [setLin, beq_eq_false_iff_ne.mpr hreq, Bool.false_eq_true, ite_false] at hk'
+                exact ⟨k', hk'⟩
+          · simp only [Bool.eq_false_iff.mpr htr, Bool.false_eq_true, ite_false] at hcons
+            exact ih (i + 1) restO cur s1 hcons r k hk
+      | moveUnique =>
+        dsimp only at hcons
+        by_cases hmu : checkMoveUniqueCallArg fn stOrig loc allArgs i arg = true
+        · simp only [hmu, Bool.not_true, Bool.false_eq_true, ite_false] at hcons
+          cases arg with
+          | constNull | constScalar _ => exact ih (i + 1) restO cur s1 hcons r k hk
+          | reg rx =>
+            dsimp only at hcons
+            by_cases htr : fn.isTrackedRoot (fn.stripCopyAliases rx) = true
+            · simp only [htr, ite_true] at hcons
+              cases hcl : consumeLinState (cur (fn.stripCopyAliases rx)) with
+              | none => rw [hcl] at hcons; cases hcons
+              | some ns =>
+                rw [hcl] at hcons
+                obtain ⟨k', hk'⟩ := ih (i + 1) restO _ s1 hcons r k hk
+                by_cases hreq : r = fn.stripCopyAliases rx
+                · subst hreq; simp only [setLin, beq_self_eq_true, ite_true] at hk'
+                  exact ⟨k' + 1, consumeLinState_borrowed_inv (hk' ▸ hcl)⟩
+                · simp only [setLin, beq_eq_false_iff_ne.mpr hreq, Bool.false_eq_true, ite_false] at hk'
+                  exact ⟨k', hk'⟩
+            · simp only [Bool.eq_false_iff.mpr htr, Bool.false_eq_true, ite_false] at hcons
+              exact ih (i + 1) restO cur s1 hcons r k hk
+        · simp only [Bool.eq_false_iff.mpr hmu, Bool.not_false, ite_true] at hcons; cases hcons
+
+/-- Phase-1 soundness of `consumeBranchMovesLin` vs. `consumeBranchMults`:
+    proves `LinSound`, exact root-count consumption, monotonicity `mAfter ≤ m`, `.borrowed _`
+    provenance inversion (for `SlotBorrowSound`), and the exact Tier-2 phi-borrow dichotomy
+    (either zero tracked roots were consumed so `stC = cur ∧ mAfter = m`, or EVERY `isPhiBorrowDef`
+    register was severed away from `.borrowed _`). -/
+theorem consumeBranchMovesLin_sound {TG : TypeGraph} {FS : FieldSchema TG} {fn : CoreFunction}
     (hreg : RegDefsValid fn) {st : ExecState} (hinv : FrameInv TG FS fn st) :
     ∀ (bps : List BlockParam) (args : List Operand) (vals : List CoreVal)
       (cur stC : RegId → LinState) (m : RegId → Nat),
       evalOperands st.regs args = some vals →
       (∀ a ∈ args, ∀ r, a = .reg r → r < fn.numRegs ∧ st.regs r = st.regs (fn.stripCopyAliases r)) →
       LinSound fn { st with ownedMult := m } cur →
-      consumeBranchLin fn bps args cur = some stC →
+      consumeBranchMovesLin fn bps args cur = some stC →
       LinSound fn { st with ownedMult := consumeBranchMults fn bps args m } stC ∧
       (∀ o, regRootCount fn st.regs (consumeBranchMults fn bps args m) o +
         ((bps.zip vals).filter fun p => p.1.own == .move && p.1.ty.isStrongPtr && (p.2 == .ptr o)).length =
         regRootCount fn st.regs m o) ∧
-      (∀ bp v, (bp, v) ∈ bps.zip vals → bp.own = .borrowed → ∀ o, v = .ptr o → st.extRoots o ≥ 1) ∧
-      (∀ bp v, (bp, v) ∈ bps.zip vals → ∃ a ∈ args, evalOperand st.regs a = some v) := by
+      (∀ r < fn.numRegs, consumeBranchMults fn bps args m r ≤ m r) ∧
+      (∀ r k, stC r = .borrowed k → ∃ k', cur r = .borrowed k') ∧
+      ((stC = cur ∧ consumeBranchMults fn bps args m = m) ∨
+        (∀ x, fn.isPhiBorrowDef x = true → ∀ k, stC x ≠ .borrowed k)) := by
   intro bps
   induction bps with
   | nil =>
@@ -4998,8 +5789,8 @@ theorem consumeBranchLin_sound {TG : TypeGraph} {FS : FieldSchema TG} {fn : Core
     cases args with
     | nil =>
       simp only [evalOperands, Option.some.injEq] at hev; subst hev
-      simp only [consumeBranchLin, Option.some.injEq] at hcons; subst hcons
-      exact ⟨hlin, fun _ => rfl, (fun _ _ h _ _ _ => by cases h), (fun _ _ h => by cases h)⟩
+      simp only [consumeBranchMovesLin, Option.some.injEq] at hcons; subst hcons
+      exact ⟨hlin, fun _ => rfl, fun _ _ => Nat.le_refl _, fun _ k hk => ⟨k, hk⟩, Or.inl ⟨rfl, rfl⟩⟩
     | cons _ _ => cases hcons
   | cons bp restB ih =>
     intro args vals cur stC m hev hdoms hlin hcons
@@ -5016,47 +5807,17 @@ theorem consumeBranchLin_sound {TG : TypeGraph} {FS : FieldSchema TG} {fn : Core
         | some restV =>
           rw [hr_ev] at hev; simp only [Option.some.injEq] at hev; subst hev
           have hdoms' := fun x hx => hdoms x (List.mem_cons_of_mem a hx)
-          unfold consumeBranchLin at hcons
+          unfold consumeBranchMovesLin at hcons
           cases hown : bp.own with
           | moveUnique => rw [hown] at hcons; cases hcons
           | borrowed =>
             rw [hown] at hcons; dsimp only at hcons
-            have hpin_ext : ∀ o, v = .ptr o → st.extRoots o ≥ 1 := by
-              intro o hv; subst hv
-              cases a with
-              | constNull => simp [evalOperand] at ha_ev
-              | constScalar _ => simp [evalOperand] at ha_ev
-              | reg r =>
-                have ⟨hr_lt, hr_eq⟩ := hdoms (.reg r) (List.mem_cons_self ..) r rfl
-                by_cases hp : fn.isExtPinnedBorrowDef (fn.stripCopyAliases r) = true
-                · exact hinv.extPinned_root _ (hreg.copy_root_lt r hr_lt) (hreg.stripCopy_idemp hr_lt) hp o (hr_eq.symm.trans ha_ev)
-                · have hpF : fn.isExtPinnedBorrowDef (fn.stripCopyAliases r) = false := Bool.eq_false_iff.mpr hp
-                  simp [hpF] at hcons
-            have hcons' : consumeBranchLin fn restB restA cur = some stC := by
-              change (if (match a with
-                | .reg r => fn.isExtPinnedBorrowDef (fn.stripCopyAliases r)
-                | .constNull => true
-                | .constScalar _ => false) then consumeBranchLin fn restB restA cur else none) = some stC at hcons
-              cases hpb : (match a with
-                | .reg r => fn.isExtPinnedBorrowDef (fn.stripCopyAliases r)
-                | .constNull => true
-                | .constScalar _ => false) with
-              | true => rw [hpb] at hcons; exact hcons
-              | false => rw [hpb] at hcons; cases hcons
-            have hrec := ih restA restV cur stC m hr_ev hdoms' hlin hcons'
+            have hrec := ih restA restV cur stC m hr_ev hdoms' hlin hcons
             have hcm : consumeBranchMults fn (bp :: restB) (a :: restA) m = consumeBranchMults fn restB restA m := by
               simp [consumeBranchMults, hown]
             rw [hcm]
-            refine ⟨hrec.1, fun o => ?_, fun bp' v' hmem hbo o hvo => ?_, fun bp' v' hmem => ?_⟩
-            · simp only [List.zip_cons_cons, List.filter_cons, hown]; exact hrec.2.1 o
-            · cases List.mem_cons.mp hmem with
-              | inl heq => cases heq; exact hpin_ext o hvo
-              | inr htail => exact hrec.2.2.1 bp' v' htail hbo o hvo
-            · cases List.mem_cons.mp hmem with
-              | inl heq => cases heq; exact ⟨a, List.mem_cons_self .., ha_ev⟩
-              | inr htail =>
-                obtain ⟨a', ha', hev'⟩ := hrec.2.2.2 bp' v' htail
-                exact ⟨a', List.mem_cons_of_mem a ha', hev'⟩
+            refine ⟨hrec.1, fun o => ?_, hrec.2.2.1, hrec.2.2.2.1, hrec.2.2.2.2⟩
+            simp only [List.zip_cons_cons, List.filter_cons, hown]; exact hrec.2.1 o
           | move =>
             rw [hown] at hcons; dsimp only at hcons
             by_cases hstr : bp.ty.isStrongPtr = true
@@ -5066,21 +5827,38 @@ theorem consumeBranchLin_sound {TG : TypeGraph} {FS : FieldSchema TG} {fn : Core
                 dsimp only at hcons
                 by_cases htr : fn.isTrackedRoot (fn.stripCopyAliases r) = true
                 · simp only [htr, ite_true] at hcons
-                  cases hcl : consumeLinState (cur (fn.stripCopyAliases r)) with
-                  | none => rw [hcl] at hcons; cases hcons
+                  let root := fn.stripCopyAliases r
+                  let cur0 := severAllPhiBorrows fn cur
+                  cases hcl : consumeLinState (cur0 root) with
+                  | none => dsimp only [root, cur0] at hcl; rw [hcl] at hcons; cases hcons
                   | some ns =>
-                    rw [hcl] at hcons
+                    have hcl' : consumeLinState (severAllPhiBorrows fn cur (fn.stripCopyAliases r)) = some ns := hcl
+                    rw [hcl'] at hcons
                     have ⟨hr_lt, hr_eq⟩ := hdoms (.reg r) (List.mem_cons_self ..) r rfl
-                    let root := fn.stripCopyAliases r
                     have hroot_lt : root < fn.numRegs := hreg.copy_root_lt r hr_lt
                     have hroot_can : fn.stripCopyAliases root = root := hreg.stripCopy_idemp hr_lt
-                    have ⟨hm_pos, hlin1⟩ := consumeLinState_sound hlin hroot_lt hroot_can hcl
-                    have hrec := ih restA restV (setLin cur root ns) stC (decMult m root) hr_ev hdoms' hlin1 hcons
+                    have hlin0 : LinSound fn { st with ownedMult := m } cur0 := linSound_severAllPhiBorrows hlin
+                    have ⟨hm_pos, hlin1⟩ := consumeLinState_sound hlin0 hroot_lt hroot_can hcl
+                    have hrec := ih restA restV (setLin cur0 root ns) stC (decMult m root) hr_ev hdoms' hlin1 hcons
                     have hcm : consumeBranchMults fn (bp :: restB) (.reg r :: restA) m =
                         consumeBranchMults fn restB restA (decMult m root) := by
                       simp [consumeBranchMults, hown, hstr, root, htr]
                     rw [hcm]
-                    refine ⟨hrec.1, fun o => ?_, fun bp' v' hmem hbo o hvo => ?_, fun bp' v' hmem => ?_⟩
+                    have hcur1_bor : ∀ x k, setLin cur0 root ns x = .borrowed k → ∃ k', cur x = .borrowed k' := by
+                      intro x k hk
+                      by_cases hxr : x = root
+                      · subst hxr; simp only [setLin, beq_self_eq_true, ite_true] at hk
+                        exact ⟨k + 1, severAllPhiBorrows_borrowed_inv (consumeLinState_borrowed_inv (hk ▸ hcl))⟩
+                      · simp only [setLin, beq_eq_false_iff_ne.mpr hxr, Bool.false_eq_true, ite_false] at hk
+                        exact ⟨k, severAllPhiBorrows_borrowed_inv hk⟩
+                    have hcur1_nphi : ∀ x, fn.isPhiBorrowDef x = true → ∀ k, setLin cur0 root ns x ≠ .borrowed k := by
+                      intro x hx k hk
+                      by_cases hxr : x = root
+                      · subst hxr; simp only [setLin, beq_self_eq_true, ite_true] at hk
+                        exact severAllPhiBorrows_ne_borrowed hx (k + 1) (consumeLinState_borrowed_inv (hk ▸ hcl))
+                      · simp only [setLin, beq_eq_false_iff_ne.mpr hxr, Bool.false_eq_true, ite_false] at hk
+                        exact severAllPhiBorrows_ne_borrowed hx k hk
+                    refine ⟨hrec.1, fun o => ?_, fun x hx => ?_, fun x k hk => ?_, Or.inr fun x hx k hk => ?_⟩
                     · have hdec := regRootCount_decMult fn st.regs m hroot_lt hroot_can hm_pos o
                       have hrec_o := hrec.2.1 o
                       have hroot_val : st.regs root = some v := hr_eq.symm.trans ha_ev
@@ -5091,44 +5869,39 @@ theorem consumeBranchLin_sound {TG : TypeGraph} {FS : FieldSchema TG} {fn : Core
                         have hne : st.regs root ≠ some (.ptr o) := by
                           rw [hroot_val]; intro h; exact hv (Option.some.inj h)
                         simp only [hbf, Bool.false_eq_true, ite_false, hne] at hdec ⊢; omega
-                    · cases List.mem_cons.mp hmem with
-                      | inl heq => cases heq; rw [hown] at hbo; cases hbo
-                      | inr htail => exact hrec.2.2.1 bp' v' htail hbo o hvo
-                    · cases List.mem_cons.mp hmem with
-                      | inl heq => cases heq; exact ⟨.reg r, List.mem_cons_self .., ha_ev⟩
-                      | inr htail =>
-                        obtain ⟨a', ha', hev'⟩ := hrec.2.2.2 bp' v' htail
-                        exact ⟨a', List.mem_cons_of_mem (.reg r) ha', hev'⟩
+                    · have hle1 := hrec.2.2.1 x hx
+                      have hle2 : decMult m root x ≤ m x := by
+                        unfold decMult; by_cases hxr : x = root
+                        · subst hxr; simp
+                        · simp [beq_eq_false_iff_ne.mpr hxr]
+                      exact Nat.le_trans hle1 hle2
+                    · obtain ⟨k1, hk1⟩ := hrec.2.2.2.1 x k hk
+                      exact hcur1_bor x k1 hk1
+                    · obtain ⟨k1, hk1⟩ := hrec.2.2.2.1 x k hk
+                      exact hcur1_nphi x hx k1 hk1
                 · have htrF : fn.isTrackedRoot (fn.stripCopyAliases r) = false := Bool.eq_false_iff.mpr htr
                   simp only [htrF, Bool.false_eq_true, ite_false] at hcons
                   have hrec := ih restA restV cur stC m hr_ev hdoms' hlin hcons
                   have hcm : consumeBranchMults fn (bp :: restB) (.reg r :: restA) m =
                       consumeBranchMults fn restB restA m := by simp [consumeBranchMults, hown, hstr, htrF]
                   rw [hcm]
-                  refine ⟨hrec.1, fun o => ?_, fun bp' v' hmem hbo o hvo => ?_, fun bp' v' hmem => ?_⟩
-                  · have hv_ne : v ≠ .ptr o := by
-                      intro heq; subst heq
-                      have ⟨hr_lt, hr_eq⟩ := hdoms (.reg r) (List.mem_cons_self ..) r rfl
-                      have hroot_lt := hreg.copy_root_lt r hr_lt
-                      have hroot_val : st.regs (fn.stripCopyAliases r) = some (.ptr o) := hr_eq.symm.trans ha_ev
-                      have hstr' := hinv.regs_ptr_strong _ hroot_lt o hroot_val
-                      have hnz : fn.isZeroInitReg (fn.stripCopyAliases r) = false := by
-                        cases hz : fn.isZeroInitReg (fn.stripCopyAliases r) with
-                        | false => rfl
-                        | true => cases hinv.zeroInit_null _ hroot_lt hz (.ptr o) hroot_val
-                      have htrT : fn.isTrackedRoot (fn.stripCopyAliases r) = true := by simp [CoreFunction.isTrackedRoot, hstr', hnz]
-                      rw [htrT] at htrF; cases htrF
-                    have hbf : (v == .ptr o) = false := beq_eq_false_iff_ne.mpr hv_ne
-                    simp only [List.zip_cons_cons, List.filter_cons, hown, hstr, beq_self_eq_true, Bool.true_and, hbf, Bool.false_eq_true, ite_false]
-                    exact hrec.2.1 o
-                  · cases List.mem_cons.mp hmem with
-                    | inl heq => cases heq; rw [hown] at hbo; cases hbo
-                    | inr htail => exact hrec.2.2.1 bp' v' htail hbo o hvo
-                  · cases List.mem_cons.mp hmem with
-                    | inl heq => cases heq; exact ⟨.reg r, List.mem_cons_self .., ha_ev⟩
-                    | inr htail =>
-                      obtain ⟨a', ha', hev'⟩ := hrec.2.2.2 bp' v' htail
-                      exact ⟨a', List.mem_cons_of_mem (.reg r) ha', hev'⟩
+                  refine ⟨hrec.1, fun o => ?_, hrec.2.2.1, hrec.2.2.2.1, hrec.2.2.2.2⟩
+                  have hv_ne : v ≠ .ptr o := by
+                    intro heq; subst heq
+                    have ⟨hr_lt, hr_eq⟩ := hdoms (.reg r) (List.mem_cons_self ..) r rfl
+                    have hroot_lt := hreg.copy_root_lt r hr_lt
+                    have hroot_val : st.regs (fn.stripCopyAliases r) = some (.ptr o) := hr_eq.symm.trans ha_ev
+                    have hstr_r := hinv.regs_ptr_strong _ hroot_lt o hroot_val
+                    have hnz_r : fn.isZeroInitReg (fn.stripCopyAliases r) = false := by
+                      cases hz : fn.isZeroInitReg (fn.stripCopyAliases r) with
+                      | false => rfl
+                      | true => cases hinv.zeroInit_null _ hroot_lt hz (.ptr o) hroot_val
+                    have htrT : fn.isTrackedRoot (fn.stripCopyAliases r) = true := by
+                      simp [CoreFunction.isTrackedRoot, hstr_r, hnz_r]
+                    rw [htrT] at htrF; cases htrF
+                  have hbf : (v == .ptr o) = false := beq_eq_false_iff_ne.mpr hv_ne
+                  simp only [List.zip_cons_cons, List.filter_cons, hown, hstr, beq_self_eq_true, Bool.true_and, hbf, Bool.false_eq_true, ite_false]
+                  exact hrec.2.1 o
               | constNull =>
                 dsimp only at hcons
                 simp only [evalOperand, Option.some.injEq] at ha_ev; subst ha_ev
@@ -5136,16 +5909,8 @@ theorem consumeBranchLin_sound {TG : TypeGraph} {FS : FieldSchema TG} {fn : Core
                 have hcm : consumeBranchMults fn (bp :: restB) (.constNull :: restA) m =
                     consumeBranchMults fn restB restA m := by simp [consumeBranchMults, hown]
                 rw [hcm]
-                refine ⟨hrec.1, fun o => ?_, fun bp' v' hmem hbo o hvo => ?_, fun bp' v' hmem => ?_⟩
-                · simp only [List.zip_cons_cons, List.filter_cons, hown, hstr]; exact hrec.2.1 o
-                · cases List.mem_cons.mp hmem with
-                  | inl heq => cases heq; cases hvo
-                  | inr htail => exact hrec.2.2.1 bp' v' htail hbo o hvo
-                · cases List.mem_cons.mp hmem with
-                  | inl heq => cases heq; exact ⟨.constNull, List.mem_cons_self .., rfl⟩
-                  | inr htail =>
-                    obtain ⟨a', ha', hev'⟩ := hrec.2.2.2 bp' v' htail
-                    exact ⟨a', List.mem_cons_of_mem .constNull ha', hev'⟩
+                refine ⟨hrec.1, fun o => ?_, hrec.2.2.1, hrec.2.2.2.1, hrec.2.2.2.2⟩
+                simp only [List.zip_cons_cons, List.filter_cons, hown, hstr]; exact hrec.2.1 o
               | constScalar n =>
                 dsimp only at hcons
                 simp only [evalOperand, Option.some.injEq] at ha_ev; subst ha_ev
@@ -5153,16 +5918,8 @@ theorem consumeBranchLin_sound {TG : TypeGraph} {FS : FieldSchema TG} {fn : Core
                 have hcm : consumeBranchMults fn (bp :: restB) (.constScalar n :: restA) m =
                     consumeBranchMults fn restB restA m := by simp [consumeBranchMults, hown]
                 rw [hcm]
-                refine ⟨hrec.1, fun o => ?_, fun bp' v' hmem hbo o hvo => ?_, fun bp' v' hmem => ?_⟩
-                · simp only [List.zip_cons_cons, List.filter_cons, hown, hstr]; exact hrec.2.1 o
-                · cases List.mem_cons.mp hmem with
-                  | inl heq => cases heq; cases hvo
-                  | inr htail => exact hrec.2.2.1 bp' v' htail hbo o hvo
-                · cases List.mem_cons.mp hmem with
-                  | inl heq => cases heq; exact ⟨.constScalar n, List.mem_cons_self .., rfl⟩
-                  | inr htail =>
-                    obtain ⟨a', ha', hev'⟩ := hrec.2.2.2 bp' v' htail
-                    exact ⟨a', List.mem_cons_of_mem (.constScalar n) ha', hev'⟩
+                refine ⟨hrec.1, fun o => ?_, hrec.2.2.1, hrec.2.2.2.1, hrec.2.2.2.2⟩
+                simp only [List.zip_cons_cons, List.filter_cons, hown, hstr]; exact hrec.2.1 o
             · have hstrF : bp.ty.isStrongPtr = false := Bool.eq_false_iff.mpr hstr
               simp only [hstrF, Bool.false_eq_true, ite_false] at hcons
               have hrec := ih restA restV cur stC m hr_ev hdoms' hlin hcons
@@ -5170,74 +5927,172 @@ theorem consumeBranchLin_sound {TG : TypeGraph} {FS : FieldSchema TG} {fn : Core
                   consumeBranchMults fn restB restA m := by
                 cases a <;> simp [consumeBranchMults, hown, hstrF]
               rw [hcm]
-              refine ⟨hrec.1, fun o => ?_, fun bp' v' hmem hbo o hvo => ?_, fun bp' v' hmem => ?_⟩
-              · simp only [List.zip_cons_cons, List.filter_cons, hown, hstrF]; exact hrec.2.1 o
-              · cases List.mem_cons.mp hmem with
-                | inl heq => cases heq; rw [hown] at hbo; cases hbo
-                | inr htail => exact hrec.2.2.1 bp' v' htail hbo o hvo
-              · cases List.mem_cons.mp hmem with
-                | inl heq => cases heq; exact ⟨a, List.mem_cons_self .., ha_ev⟩
-                | inr htail =>
-                  obtain ⟨a', ha', hev'⟩ := hrec.2.2.2 bp' v' htail
-                  exact ⟨a', List.mem_cons_of_mem a ha', hev'⟩
+              refine ⟨hrec.1, fun o => ?_, hrec.2.2.1, hrec.2.2.2.1, hrec.2.2.2.2⟩
+              simp only [List.zip_cons_cons, List.filter_cons, hown, hstrF]; exact hrec.2.1 o
 
-/-- Soundness of `bindBranchParamsLin` vs. `bindBranchParams`: preserves `LinSound`, adds back
-    exact `.move` root multiplicity, and binds each distinct `bp.reg` to its incoming `v`. -/
+/-- Phase-2 extraction of `checkBranchBorrowsLin` at an arbitrary index `i`. -/
+theorem checkBranchBorrowsLin_nth {fn : CoreFunction} {stM : RegId → LinState} :
+    ∀ (bps : List BlockParam) (args : List Operand),
+      checkBranchBorrowsLin fn stM bps args = true →
+      ∀ (i : Nat) (bp : BlockParam) (a : Operand),
+        bps[i]? = some bp → args[i]? = some a → bp.own = .borrowed →
+        (fn.isExtPinnedBorrowDef bp.reg = true →
+          a = .constNull ∨ ∃ r, a = .reg r ∧ fn.isExtPinnedBorrowDef (fn.stripCopyAliases r) = true) ∧
+        (fn.isExtPinnedBorrowDef bp.reg = false →
+          a = .constNull ∨ ∃ r, a = .reg r ∧ checkR8UseOp fn stM (.reg r) = true) := by
+  intro bps
+  induction bps with
+  | nil =>
+    intro args _ i bp _ hbp
+    cases i <;> simp at hbp
+  | cons bp0 restB ih =>
+    intro args hchk i bp a hbp ha hown
+    cases args with
+    | nil => cases hchk
+    | cons a0 restA =>
+      unfold checkBranchBorrowsLin at hchk
+      simp only [Bool.and_eq_true] at hchk
+      cases i with
+      | zero =>
+        simp only [List.getElem?_cons_zero, Option.some.injEq] at hbp ha
+        subst hbp; subst ha
+        have h1 := hchk.1
+        rw [hown] at h1; dsimp only at h1
+        constructor
+        · intro hpin
+          simp only [hpin, ite_true] at h1
+          cases a0 with
+          | constNull => exact Or.inl rfl
+          | constScalar _ => cases h1
+          | reg r => exact Or.inr ⟨r, rfl, h1⟩
+        · intro hpinF
+          simp only [hpinF, Bool.false_eq_true, ite_false] at h1
+          cases a0 with
+          | constNull => exact Or.inl rfl
+          | constScalar _ => cases h1
+          | reg r => exact Or.inr ⟨r, rfl, h1⟩
+      | succ i' =>
+        exact ih restA hchk.2 i' bp a hbp ha hown
+
+/-- Registers NOT among `bps` and NOT slot-borrows preserve their `LinState` across `bindBranchParamsLin`. -/
+theorem bindBranchParamsLin_not_mem_eq {fn : CoreFunction} :
+    ∀ (bps : List BlockParam) (cur stT : RegId → LinState) (r : RegId),
+      bindBranchParamsLin fn bps cur = some stT →
+      (∀ bp ∈ bps, bp.reg ≠ r) →
+      fn.slotBorrowOf r = none →
+      stT r = cur r := by
+  intro bps
+  induction bps with
+  | nil =>
+    intro cur stT r hbind _ _
+    simp only [bindBranchParamsLin, Option.some.injEq] at hbind; subst hbind; rfl
+  | cons bp restB ih =>
+    intro cur stT r hbind hne hnsb
+    have hne0 : r ≠ bp.reg := Ne.symm (hne bp (List.mem_cons_self ..))
+    have hbf := beq_eq_false_iff_ne.mpr hne0
+    have hne' := fun bp' h => hne bp' (List.mem_cons_of_mem bp h)
+    have hstep : ∀ ls, bindBranchParamsLin fn restB (setLin (severOnDef fn bp.reg cur) bp.reg ls) = some stT →
+        stT r = cur r := by
+      intro ls hrest
+      rw [ih _ stT r hrest hne' hnsb]
+      simp only [setLin, hbf, Bool.false_eq_true, ite_false]
+      unfold severOnDef; rw [hnsb]
+    unfold bindBranchParamsLin at hbind
+    by_cases h1 : (bp.own == .move && bp.ty.isStrongPtr) = true
+    · simp only [h1, ite_true] at hbind
+      by_cases hd : canDefineOwned cur bp.reg = true
+      · simp only [hd, ite_true] at hbind; exact hstep (.owned 1) hbind
+      · simp only [hd] at hbind; cases hbind
+    · simp only [h1] at hbind
+      by_cases h2 : (bp.own == .borrowed && bp.ty.isStrongPtr) = true
+      · simp only [h2, ite_true] at hbind
+        by_cases hd : canDefineNonOwned cur bp.reg = true
+        · simp only [hd, ite_true] at hbind; exact hstep (.borrowed 0) hbind
+        · simp only [hd] at hbind; cases hbind
+      · simp only [h2] at hbind
+        by_cases hd : canDefineNonOwned cur bp.reg = true
+        · simp only [hd, ite_true] at hbind; exact hstep .uninit hbind
+        · simp only [hd] at hbind; cases hbind
+
+/-- Soundness of `bindBranchParamsLin` vs. `bindBranchParams`: preserves `LinSound` and `SlotBorrowSound`,
+    adds back exact `.move` root multiplicity, and binds each distinct `bp.reg` to its incoming `v`. -/
 theorem bindBranchParams_sound {fn : CoreFunction} {st : ExecState} :
     ∀ (bps : List BlockParam) (vals : List CoreVal)
       (regs : RegId → Option CoreVal) (m : RegId → Nat)
       (cur stT : RegId → LinState),
       bps.length = vals.length →
-      (∀ bp ∈ bps, bp.reg < fn.numRegs ∧ fn.stripCopyAliases bp.reg = bp.reg) →
+      (∀ bp ∈ bps, bp.reg < fn.numRegs ∧ fn.stripCopyAliases bp.reg = bp.reg ∧ fn.slotBorrowOf bp.reg = none) →
       LinSound fn { st with regs := regs, ownedMult := m } cur →
-      bindBranchParamsLin bps cur = some stT →
+      SlotBorrowSound fn { st with regs := regs, ownedMult := m } cur →
+      bindBranchParamsLin fn bps cur = some stT →
       let res := bindBranchParams bps vals regs m
       LinSound fn { st with regs := res.1, ownedMult := res.2 } stT ∧
       (∀ o, regRootCount fn res.1 res.2 o =
         regRootCount fn regs m o +
           ((bps.zip vals).filter fun p => p.1.own == .move && p.1.ty.isStrongPtr && (p.2 == .ptr o)).length) ∧
       (∀ r, (∃ bp v, (bp, v) ∈ bps.zip vals ∧ bp.reg = r ∧ res.1 r = some v) ∨
-        ((∀ bp ∈ bps, bp.reg ≠ r) ∧ res.1 r = regs r)) := by
+        ((∀ bp ∈ bps, bp.reg ≠ r) ∧ res.1 r = regs r)) ∧
+      SlotBorrowSound fn { st with regs := res.1, ownedMult := res.2 } stT := by
   intro bps
   induction bps with
   | nil =>
-    intro vals regs m cur stT hlen _ hlin hbind
+    intro vals regs m cur stT hlen _ hlin hsb hbind
     cases vals with
     | nil =>
       simp only [bindBranchParamsLin, Option.some.injEq] at hbind; subst hbind
-      exact ⟨hlin, fun _ => rfl, fun _ => Or.inr ⟨(fun _ h => by cases h), rfl⟩⟩
+      exact ⟨hlin, fun _ => rfl, fun _ => Or.inr ⟨(fun _ h => by cases h), rfl⟩, hsb⟩
     | cons _ _ => simp at hlen
   | cons bp restB ih =>
-    intro vals regs m cur stT hlen hbpOk hlin hbind
+    intro vals regs m cur stT hlen hbpOk hlin hsb hbind
     cases vals with
     | nil => simp at hlen
     | cons v restV =>
       have hlen' : restB.length = restV.length := by simp at hlen; exact hlen
-      have ⟨hreg_lt, hreg_can⟩ := hbpOk bp (List.mem_cons_self ..)
+      have ⟨hreg_lt, hreg_can, hreg_nbfl⟩ := hbpOk bp (List.mem_cons_self ..)
       have hbpOk' := fun x hx => hbpOk x (List.mem_cons_of_mem bp hx)
       unfold bindBranchParamsLin at hbind
+      have hsb_step : ∀ (k : Nat) (ls : LinState),
+          SlotBorrowSound fn { st with regs := setReg regs bp.reg v, ownedMult := setMult m bp.reg k }
+            (setLin (severOnDef fn bp.reg cur) bp.reg ls) := by
+        intro k ls r hr hcan ⟨j, hj⟩ bRecv bSlot hsbR o ho
+        by_cases hreq : r = bp.reg
+        · subst hreq; rw [hreg_nbfl] at hsbR; cases hsbR
+        · have hbf := beq_eq_false_iff_ne.mpr hreq
+          simp only [setReg, hbf, Bool.false_eq_true, ite_false] at ho
+          simp only [setLin, hbf, Bool.false_eq_true, ite_false] at hj
+          unfold severOnDef at hj; rw [hsbR] at hj; dsimp only at hj
+          by_cases hbr : bRecv = bp.reg
+          · subst hbr; simp only [beq_self_eq_true, ite_true] at hj
+            exact absurd hj (severSlotState_ne_borrowed _ _)
+          · have hbf2 := beq_eq_false_iff_ne.mpr hbr
+            simp only [hbf2, Bool.false_eq_true, ite_false] at hj
+            obtain ⟨u, hu, hsu⟩ := hsb r hr hcan ⟨j, hj⟩ bRecv bSlot hsbR o ho
+            exact ⟨u, by simp only [setReg, hbf2, Bool.false_eq_true, ite_false]; exact hu, hsu⟩
       have hstep : ∀ (k : Nat) (ls : LinState),
           k = (if bp.own == .move && bp.ty.isStrongPtr then 1 else 0) →
           m bp.reg = 0 →
-          LinSound fn { st with regs := setReg regs bp.reg v, ownedMult := setMult m bp.reg k } (setLin cur bp.reg ls) →
-          bindBranchParamsLin restB (setLin cur bp.reg ls) = some stT →
+          LinSound fn { st with regs := setReg regs bp.reg v, ownedMult := setMult m bp.reg k }
+            (setLin (severOnDef fn bp.reg cur) bp.reg ls) →
+          bindBranchParamsLin fn restB (setLin (severOnDef fn bp.reg cur) bp.reg ls) = some stT →
           let res := bindBranchParams (bp :: restB) (v :: restV) regs m
           LinSound fn { st with regs := res.1, ownedMult := res.2 } stT ∧
           (∀ o, regRootCount fn res.1 res.2 o =
             regRootCount fn regs m o +
               (((bp :: restB).zip (v :: restV)).filter fun p => p.1.own == .move && p.1.ty.isStrongPtr && (p.2 == .ptr o)).length) ∧
           (∀ r, (∃ bp' v', (bp', v') ∈ (bp :: restB).zip (v :: restV) ∧ bp'.reg = r ∧ res.1 r = some v') ∨
-            ((∀ bp' ∈ bp :: restB, bp'.reg ≠ r) ∧ res.1 r = regs r)) := by
+            ((∀ bp' ∈ bp :: restB, bp'.reg ≠ r) ∧ res.1 r = regs r)) ∧
+          SlotBorrowSound fn { st with regs := res.1, ownedMult := res.2 } stT := by
         intro k ls hk hmz hlin1 hrest
-        have hrec := ih restV (setReg regs bp.reg v) (setMult m bp.reg k) (setLin cur bp.reg ls) stT
-          hlen' hbpOk' hlin1 hrest
+        have hrec := ih restV (setReg regs bp.reg v) (setMult m bp.reg k)
+          (setLin (severOnDef fn bp.reg cur) bp.reg ls) stT
+          hlen' hbpOk' hlin1 (hsb_step k ls) hrest
         have hres_eq : bindBranchParams (bp :: restB) (v :: restV) regs m =
             bindBranchParams restB restV (setReg regs bp.reg v) (setMult m bp.reg k) := by
           rw [bindBranchParams, hk]
           cases bp.own <;> cases bp.ty.isStrongPtr <;> rfl
         dsimp only
         rw [hres_eq]
-        refine ⟨hrec.1, fun o => ?_, fun r => ?_⟩
+        refine ⟨hrec.1, fun o => ?_, fun r => ?_, hrec.2.2.2⟩
         · rw [hrec.2.1 o, regRootCount_setReg_zeroMult fn regs m hreg_lt hreg_can hmz v k o]
           simp only [List.zip_cons_cons, List.filter_cons, hk]
           cases hmo : (bp.own == .move && bp.ty.isStrongPtr) with
@@ -5248,7 +6103,7 @@ theorem bindBranchParams_sound {fn : CoreFunction} {st : ExecState} :
               simp only [hbf, Bool.and_false, Bool.false_eq_true, ite_false, hv]; omega
           | false =>
             by_cases hv : v = .ptr o <;> simp only [Bool.false_and, Bool.false_eq_true, ite_false, ite_true, hv] <;> omega
-        · rcases hrec.2.2 r with ⟨bp', v', hmem, hreg', hval'⟩ | ⟨hnot_in, hsame⟩
+        · rcases hrec.2.2.1 r with ⟨bp', v', hmem, hreg', hval'⟩ | ⟨hnot_in, hsame⟩
           · exact Or.inl ⟨bp', v', List.mem_cons_of_mem (bp, v) hmem, hreg', hval'⟩
           · by_cases hreq : r = bp.reg
             · subst hreq
@@ -5258,18 +6113,19 @@ theorem bindBranchParams_sound {fn : CoreFunction} {st : ExecState} :
                 | inl heq => subst heq; exact Ne.symm hreq
                 | inr htail => exact hnot_in bp' htail,
                 hsame.trans (by simp [setReg, hreq])⟩
+      have hlin_sev := linSound_severOnDef hlin bp.reg
       by_cases hm1 : (bp.own == .move && bp.ty.isStrongPtr) = true
       · simp only [hm1, ite_true] at hbind
         by_cases hdef : canDefineOwned cur bp.reg = true
         · simp only [hdef, ite_true] at hbind
           have hmz := canDefineOwned_mult_zero hlin hreg_lt hreg_can hdef
           have hlin1 : LinSound fn { st with regs := setReg regs bp.reg v, ownedMult := setMult m bp.reg 1 }
-              (setLin cur bp.reg (.owned 1)) := by
+              (setLin (severOnDef fn bp.reg cur) bp.reg (.owned 1)) := by
             intro r hr hcan
             by_cases hreq : r = bp.reg
             · subst hreq; simp only [setLin, setMult, beq_self_eq_true, ite_true]; dsimp only [LinMultMatch]; exact ⟨rfl, Nat.le_refl 1⟩
             · have hbf : (r == bp.reg) = false := beq_eq_false_iff_ne.mpr hreq
-              simp only [setLin, setMult, hbf, Bool.false_eq_true, ite_false]; exact hlin r hr hcan
+              simp only [setLin, setMult, hbf, Bool.false_eq_true, ite_false]; exact hlin_sev r hr hcan
           exact hstep 1 (.owned 1) (by simp [hm1]) hmz hlin1 hbind
         · have hdefF : canDefineOwned cur bp.reg = false := Bool.eq_false_iff.mpr hdef
           simp only [hdefF, Bool.false_eq_true, ite_false] at hbind; cases hbind
@@ -5281,12 +6137,12 @@ theorem bindBranchParams_sound {fn : CoreFunction} {st : ExecState} :
           · simp only [hdef, ite_true] at hbind
             have hmz := canDefineNonOwned_mult_zero hlin hreg_lt hreg_can hdef
             have hlin1 : LinSound fn { st with regs := setReg regs bp.reg v, ownedMult := setMult m bp.reg 0 }
-                (setLin cur bp.reg (.borrowed 0)) := by
+                (setLin (severOnDef fn bp.reg cur) bp.reg (.borrowed 0)) := by
               intro r hr hcan
               by_cases hreq : r = bp.reg
               · subst hreq; simp only [setLin, setMult, beq_self_eq_true, ite_true, LinMultMatch]
               · have hbf : (r == bp.reg) = false := beq_eq_false_iff_ne.mpr hreq
-                simp only [setLin, setMult, hbf, Bool.false_eq_true, ite_false]; exact hlin r hr hcan
+                simp only [setLin, setMult, hbf, Bool.false_eq_true, ite_false]; exact hlin_sev r hr hcan
             exact hstep 0 (.borrowed 0) (by simp [hm1F]) hmz hlin1 hbind
           · have hdefF : canDefineNonOwned cur bp.reg = false := Bool.eq_false_iff.mpr hdef
             simp only [hdefF, Bool.false_eq_true, ite_false] at hbind; cases hbind
@@ -5296,12 +6152,12 @@ theorem bindBranchParams_sound {fn : CoreFunction} {st : ExecState} :
           · simp only [hdef, ite_true] at hbind
             have hmz := canDefineNonOwned_mult_zero hlin hreg_lt hreg_can hdef
             have hlin1 : LinSound fn { st with regs := setReg regs bp.reg v, ownedMult := setMult m bp.reg 0 }
-                (setLin cur bp.reg .uninit) := by
+                (setLin (severOnDef fn bp.reg cur) bp.reg .uninit) := by
               intro r hr hcan
               by_cases hreq : r = bp.reg
               · subst hreq; simp only [setLin, setMult, beq_self_eq_true, ite_true, LinMultMatch]
               · have hbf : (r == bp.reg) = false := beq_eq_false_iff_ne.mpr hreq
-                simp only [setLin, setMult, hbf, Bool.false_eq_true, ite_false]; exact hlin r hr hcan
+                simp only [setLin, setMult, hbf, Bool.false_eq_true, ite_false]; exact hlin_sev r hr hcan
             exact hstep 0 .uninit (by simp [hm1F]) hmz hlin1 hbind
           · have hdefF : canDefineNonOwned cur bp.reg = false := Bool.eq_false_iff.mpr hdef
             simp only [hdefF, Bool.false_eq_true, ite_false] at hbind; cases hbind
@@ -5814,6 +6670,33 @@ theorem uniqueAt_preserved_step {TG : TypeGraph} {FS : FieldSchema TG} {oracle :
     have hm' : (if inst.dstTy.isStrongPtr then setMult st.ownedMult dst 1 else setMult st.ownedMult dst 0) root = 1 := by
       split <;> simp [setMult, hdst_ne.symm, hm1]
     refine finish hext0 (by simp [setReg, hdst_ne.symm, hreg_o]) hm' ?_
+      (fun r' hr' => by rw [hr0] at hr'; cases hr'; exact ⟨himm0, hwk0⟩) (fun _ h _ => h)
+    intro r hr hne
+    by_cases hrd : r = dst
+    · subst hrd; simp [setReg]
+    · simp [setReg, hrd]; exact hother r hr hne
+  | @borrowFieldLoadPtr _ inst dst recv slot u ru hv _ hblk hinst _ hdst _ hu hsl =>
+    have hdst_ne : dst ≠ root := fun h => hno_redef_inst _ _ hblk hinst (h ▸ hdst)
+    have hslot_mem : slot ∈ TG.strongSlots ru.ty := (hinv.wf.slots_dom u ru hu slot).mp (by simp [hsl])
+    have hv_ne : hv ≠ Val.ptr o := by
+      intro heq; subst heq
+      have hedge : ⟨u, slot, o⟩ ∈ (st.heap.G_heap TG).edges :=
+        SafeState.mem_heapEdges_iff.mpr ⟨ru, hu, hslot_mem, hsl, hlive0⟩
+      have hpos : 0 < inDeg (st.heap.G_heap TG) o := (inDeg_pos_iff (st.heap.G_heap TG) o).mpr ⟨⟨u, slot, o⟩, hedge, rfl⟩
+      omega
+    have hcv_ne : valToCoreVal hv ≠ .ptr o := by
+      cases hv with
+      | ptr v => intro h; exact hv_ne (congrArg Val.ptr (CoreVal.ptr.inj h))
+      | null | scalar => intro h; cases h
+    refine finish hext0 (by simp [setReg, hdst_ne.symm, hreg_o]) (by simp [setMult, hdst_ne.symm, hm1]) ?_
+      (fun r' hr' => by rw [hr0] at hr'; cases hr'; exact ⟨himm0, hwk0⟩) (fun _ h _ => h)
+    intro r hr hne
+    by_cases hrd : r = dst
+    · subst hrd; simp [setReg, hcv_ne]
+    · simp [setReg, hrd]; exact hother r hr hne
+  | @borrowFieldLoadNull _ inst dst recv slot _ hblk hinst _ hdst _ =>
+    have hdst_ne : dst ≠ root := fun h => hno_redef_inst _ _ hblk hinst (h ▸ hdst)
+    refine finish hext0 (by simp [setReg, hdst_ne.symm, hreg_o]) (by simp [setMult, hdst_ne.symm, hm1]) ?_
       (fun r' hr' => by rw [hr0] at hr'; cases hr'; exact ⟨himm0, hwk0⟩) (fun _ h _ => h)
     intro r hr hne
     by_cases hrd : r = dst
@@ -6711,7 +7594,8 @@ theorem uniqueAt_trace_induction {TG : TypeGraph} {FS : FieldSchema TG} {oracle 
       | copy _ hbk hins hop _ _ | move _ hbk hins hop _ _ | borrow _ hbk hins hop _ _
       | retain _ hbk hins hop _ | release _ hbk hins hop _ | fieldStorePtr _ hbk hins hop _ _
       | fieldStoreNull _ hbk hins hop _ _ | fieldLoadPtr _ hbk hins hop _ _ _ _
-      | fieldLoadNull _ hbk hins hop _ _ | clearSlotPtr _ hbk hins hop _
+      | fieldLoadNull _ hbk hins hop _ _ | borrowFieldLoadPtr _ hbk hins hop _ _ _ _
+      | borrowFieldLoadNull _ hbk hins hop _ _ | clearSlotPtr _ hbk hins hop _
       | clearSlotNull _ hbk hins hop _ | weakDowngradePtr _ hbk hins hop _ _ _ _ _
       | weakUpgrade _ hbk hins hop _ _ | weakRelease _ hbk hins hop _
       | scalarOp _ hbk hins hop _ _ _ | zeroInit _ hbk hins hop _ =>
@@ -6744,6 +7628,7 @@ theorem checked_witness_implies_acyclicEvidence {TG : TypeGraph} {FS : FieldSche
     {k_s : Nat} (hks : k_s < tr.length)
     (hinv_prefix : ∀ j (hj : j ≤ k_s), FrameInv TG FS fn (tr[j]'(Nat.lt_of_le_of_lt hj hks)))
     {linCur : RegId → LinState} (hlin : LinSound fn tr[k_s] linCur)
+    (hsb : SlotBorrowSound fn tr[k_s] linCur) (hpb : PhiBorrowSound TG fn tr[k_s] linCur)
     {blk : Block} {inst : Inst} {recv val : Operand} {slot : SlotId} {mode : StoreMode}
     {w : AcyclicStoreWitness} {u : ObjId} {yv : CoreVal}
     (hblk : fn.blocks[tr[k_s].blk]? = some blk)
@@ -6767,11 +7652,11 @@ theorem checked_witness_implies_acyclicEvidence {TG : TypeGraph} {FS : FieldSche
     intro r hr; subst hr
     exact operandDominatesInst_to_regDomLoc
       (hty.inst_ops_dom _ blk _ inst hblk hinst (.reg r) (by rw [hop]; exact List.mem_cons_of_mem _ (List.mem_cons_self ..)))
-  have ⟨hu_root, hu_live⟩ := checkR8UseOp_implies_root_pos hdom hreg hty horacle ht hinitB hinitI hks
-    hinv_prefix hlin hrecv_dom huse_recv hrecv
+  have ⟨_, hu_live⟩ := checkR8UseOp_implies_reach hdom hreg hty horacle ht hinitB hinitI hks
+    hinv_prefix hlin hsb hpb hrecv_dom huse_recv hrecv
   have hyv_live : ∀ v, yv = .ptr v → v ∈ tr[k_s].heap.liveIds := fun v hv =>
-    (checkR8UseOp_implies_root_pos hdom hreg hty horacle ht hinitB hinitI hks
-      hinv_prefix hlin hval_dom huse_val (hv ▸ hval)).2
+    (checkR8UseOp_implies_reach hdom hreg hty horacle ht hinitB hinitI hks
+      hinv_prefix hlin hsb hpb hval_dom huse_val (hv ▸ hval)).2
   -- Extract fieldStore typing from `TypingValid`
   have hfs_ty := hty.inst_ty_ok _ blk _ inst hblk hinst
   rw [hop] at hfs_ty
@@ -6931,7 +7816,8 @@ theorem checked_witness_implies_acyclicEvidence {TG : TypeGraph} {FS : FieldSche
             | copy _ hbk hins hop _ _ | move _ hbk hins hop _ _ | borrow _ hbk hins hop _ _
             | retain _ hbk hins hop _ | release _ hbk hins hop _ | fieldStorePtr _ hbk hins hop _ _
             | fieldStoreNull _ hbk hins hop _ _ | fieldLoadPtr _ hbk hins hop _ _ _ _
-            | fieldLoadNull _ hbk hins hop _ _ | clearSlotPtr _ hbk hins hop _
+            | fieldLoadNull _ hbk hins hop _ _ | borrowFieldLoadPtr _ hbk hins hop _ _ _ _
+            | borrowFieldLoadNull _ hbk hins hop _ _ | clearSlotPtr _ hbk hins hop _
             | clearSlotNull _ hbk hins hop _ | weakDowngradePtr _ hbk hins hop _ _ _ _ _
             | weakUpgrade _ hbk hins hop _ _ | weakRelease _ hbk hins hop _
             | scalarOp _ hbk hins hop _ _ _ | zeroInit _ hbk hins hop _ =>
@@ -7062,7 +7948,8 @@ theorem checked_witness_implies_acyclicEvidence {TG : TypeGraph} {FS : FieldSche
                 | copy _ hbk hins hop _ _ | move _ hbk hins hop _ _ | borrow _ hbk hins hop _ _
                 | retain _ hbk hins hop _ | release _ hbk hins hop _ | fieldStorePtr _ hbk hins hop _ _
                 | fieldStoreNull _ hbk hins hop _ _ | fieldLoadPtr _ hbk hins hop _ _ _ _
-                | fieldLoadNull _ hbk hins hop _ _ | clearSlotPtr _ hbk hins hop _
+                | fieldLoadNull _ hbk hins hop _ _ | borrowFieldLoadPtr _ hbk hins hop _ _ _ _
+                | borrowFieldLoadNull _ hbk hins hop _ _ | clearSlotPtr _ hbk hins hop _
                 | clearSlotNull _ hbk hins hop _ | weakDowngradePtr _ hbk hins hop _ _ _ _ _
                 | weakUpgrade _ hbk hins hop _ _ | weakRelease _ hbk hins hop _
                 | scalarOp _ hbk hins hop _ _ _ | zeroInit _ hbk hins hop _ =>
@@ -7091,7 +7978,7 @@ theorem checked_witness_implies_acyclicEvidence {TG : TypeGraph} {FS : FieldSche
               dsimp only [LinMultMatch] at hlv
               have hc : c ≥ 1 := of_decide_eq_true hlive_own
               omega
-            | uninit | borrowed _ | consumed | maybeConsumed => rw [hst_vx] at hlive_own; cases hlive_own
+            | uninit | borrowed _ | consumed | severed | maybeConsumed => rw [hst_vx] at hlive_own; cases hlive_own
           refine MayNotAliasEvidence.uniqueReceiverDistinctOwner huniq_u.1 (fun v hv_eq => ?_)
           have hyv_ptr : yv = .ptr v := by
             cases yv with
@@ -7371,22 +8258,24 @@ theorem ptr_eval_implies_trackedRoot {TG : TypeGraph} {FS : FieldSchema TG} {fn 
   simp [CoreFunction.isTrackedRoot, hstr, hnz]
 
 /-- Extract R8 linearity state before/after an instruction at `⟨st.blk, st.idx⟩`, together with
-    `stepR8Inst` success and `checkR8UseOp = true` on all operands. -/
+    `stepR8Inst` success, `LinSound`, `SlotBorrowSound`, and `checkR8UseOp = true` on all operands. -/
 theorem step_inst_r8_extract {TG : TypeGraph} {FS : FieldSchema TG} {fn : CoreFunction}
     (hr8 : R8Valid TG FS fn) {st : ExecState} (hinv : FrameInv TG FS fn st)
     {blk : Block} {inst : Inst} (hblk : fn.blocks[st.blk]? = some blk) (hinst : blk.insts[st.idx]? = some inst) :
     st.idx + 1 ≤ blk.insts.length ∧
     ∃ linCur linNext,
-      runR8Prefix fn st.blk st.idx = some linCur ∧
-      runR8Prefix fn st.blk (st.idx + 1) = some linNext ∧
+      runR8Prefix TG FS fn st.blk st.idx = some linCur ∧
+      runR8Prefix TG FS fn st.blk (st.idx + 1) = some linNext ∧
       LinSound fn st linCur ∧
-      stepR8Inst fn ⟨st.blk, st.idx⟩ inst linCur = some linNext ∧
+      SlotBorrowSound fn st linCur ∧
+      PhiBorrowSound TG fn st linCur ∧
+      stepR8Inst TG FS fn ⟨st.blk, st.idx⟩ inst linCur = some linNext ∧
       (∀ op ∈ CoreFunction.instOperands inst.op, checkR8UseOp fn linCur op = true) := by
   have hilt : st.idx < blk.insts.length := by
     cases hc : decide (st.idx < blk.insts.length) with
     | true => exact of_decide_eq_true hc
     | false => rw [List.getElem?_eq_none (Nat.le_of_not_lt (of_decide_eq_false hc))] at hinst; cases hinst
-  obtain ⟨linCur, hrunCur, hlinCur⟩ := hinv.lin_sound
+  obtain ⟨linCur, hrunCur, hlinCur, hsbCur, hpbCur⟩ := hinv.lin_sound
   obtain ⟨stEnd, hrunEnd, _, _⟩ := hr8.block_end st.blk blk hblk
   obtain ⟨linNext, hrunNext⟩ := runR8Prefix_le_some hrunEnd (st.idx + 1) hilt
   have hstep := runR8Prefix_step_eq hblk hinst hrunCur hrunNext
@@ -7397,7 +8286,270 @@ theorem step_inst_r8_extract {TG : TypeGraph} {FS : FieldSchema TG} {fn : CoreFu
       | true => rfl
       | false => rw [h] at hstep; simp at hstep
     exact List.all_eq_true.mp hall
-  exact ⟨hilt, linCur, linNext, hrunCur, hrunNext, hlinCur, hstep, huses⟩
+  exact ⟨hilt, linCur, linNext, hrunCur, hrunNext, hlinCur, hsbCur, hpbCur, hstep, huses⟩
+
+private theorem g_heap_edges_mono_of_surv {TG : TypeGraph} {σ σ' : SafeState}
+    (hlive : ∀ x ∈ σ.liveIds, x ∈ σ'.liveIds)
+    (hsurv : ∀ u ru, σ.heap u = some ru → ∃ ru', σ'.heap u = some ru' ∧ ru'.ty = ru.ty ∧ ru'.slots = ru.slots) :
+    ∀ e ∈ (σ.G_heap TG).edges, e ∈ (σ'.G_heap TG).edges := by
+  intro e he
+  obtain ⟨ru, hru, hslot, hsl, hdst_live⟩ := SafeState.mem_heapEdges_iff.mp he
+  obtain ⟨ru', hru', hty', hsl'⟩ := hsurv e.src ru hru
+  exact SafeState.mem_heapEdges_iff.mpr ⟨ru', hru', hty'.symm ▸ hslot, hsl'.symm ▸ hsl, hlive e.dst hdst_live⟩
+
+private theorem phiBorrowSound_of_mono_step {TG : TypeGraph} {fn : CoreFunction}
+    {st st' : ExecState} {lin lin' : RegId → LinState}
+    (hpb : PhiBorrowSound TG fn st lin)
+    (hext : st'.extRoots = st.extRoots)
+    (hreg_phi : ∀ r < fn.numRegs, fn.stripCopyAliases r = r → fn.isPhiBorrowDef r = true →
+      st'.regs r = st.regs r ∧ (lin' r = .borrowed 0 → lin r = .borrowed 0))
+    (hrc_ge : ∀ w, regRootCount fn st.regs st.ownedMult w ≤ regRootCount fn st'.regs st'.ownedMult w)
+    (hlive_sub : ∀ x ∈ st.heap.liveIds, x ∈ st'.heap.liveIds)
+    (hedge_sub : ∀ e ∈ (st.heap.G_heap TG).edges, e ∈ (st'.heap.G_heap TG).edges) :
+    PhiBorrowSound TG fn st' lin' := by
+  intro r hr hcan hphi h0 o ho
+  obtain ⟨hreq, hl0⟩ := hreg_phi r hr hcan hphi
+  obtain ⟨w, hw, hreach, ho_live⟩ := hpb r hr hcan hphi (hl0 h0) o (hreq ▸ ho)
+  refine ⟨w, by rw [hext]; have := hrc_ge w; omega, ?_, hlive_sub o ho_live⟩
+  exact reach_preserved_of_edges_ne_target hreach (fun e he _ => hedge_sub e he)
+
+private theorem phiBorrowSound_of_setReg_mono {TG : TypeGraph} {fn : CoreFunction}
+    (hreg : RegDefsValid fn)
+    {st st' : ExecState} {blk : Block} {inst : Inst} {dst : RegId} {v : CoreVal}
+    {lin : RegId → LinState} {ls : LinState}
+    (hblk : fn.blocks[st.blk]? = some blk) (hinst : blk.insts[st.idx]? = some inst)
+    (hdst : inst.dst = some dst)
+    (hpb : PhiBorrowSound TG fn st lin)
+    (hext : st'.extRoots = st.extRoots)
+    (hregs : st'.regs = setReg st.regs dst v)
+    (hrc_ge : ∀ w, regRootCount fn st.regs st.ownedMult w ≤ regRootCount fn st'.regs st'.ownedMult w)
+    (hlive_sub : ∀ x ∈ st.heap.liveIds, x ∈ st'.heap.liveIds)
+    (hedge_sub : ∀ e ∈ (st.heap.G_heap TG).edges, e ∈ (st'.heap.G_heap TG).edges) :
+    PhiBorrowSound TG fn st' (setLin (severOnDef fn dst lin) dst ls) :=
+  phiBorrowSound_of_mono_step hpb hext
+    (fun r _ hcan hphi => by
+      have hne := isPhiBorrowDef_ne_inst_dst hreg hblk hinst hdst hcan hphi
+      have hbf := beq_eq_false_iff_ne.mpr hne
+      have hnsb := isPhiBorrowDef_slotBorrowOf_none hcan hphi
+      refine ⟨by rw [hregs]; simp [setReg, hbf], fun h0 => ?_⟩
+      simp only [setLin, hbf, Bool.false_eq_true, ite_false] at h0
+      unfold severOnDef at h0; rw [hnsb] at h0; exact h0)
+    hrc_ge hlive_sub hedge_sub
+
+private theorem reach_preserved_of_multiRoundSoundSpec {TG : TypeGraph} {σ σ' : SafeState}
+    (hm : MultiRoundSoundSpec TG σ σ') :
+    ∀ {x y : ObjId}, SafeState.Reach_heap TG σ x → Reach (σ.G_heap TG) x y →
+      Reach (σ'.G_heap TG) x y ∧ y ∈ σ'.liveIds := by
+  intro x y hx hreach
+  induction hreach with
+  | refl => exact ⟨Reach.refl _, hm.reach_sub_live _ hx⟩
+  | @step a b c hadj _ ih =>
+    obtain ⟨e, he, rfl, rfl⟩ := hadj
+    obtain ⟨ra, hra, hslot, hsl, hb_live⟩ := SafeState.mem_heapEdges_iff.mp he
+    have hb_reach : SafeState.Reach_heap TG σ e.dst := by
+      obtain ⟨_, r0, hr0, hwalk⟩ := hx
+      exact ⟨hb_live, r0, hr0, hwalk.trans (Reach.single ⟨e, he, rfl, rfl⟩)⟩
+    have ha_live' : e.src ∈ σ'.liveIds := hm.reach_sub_live e.src hx
+    have hb_live' : e.dst ∈ σ'.liveIds := hm.reach_sub_live e.dst hb_reach
+    have hsome' : (σ'.heap e.src).isSome := (σ'.heap_dom e.src).mpr ha_live'
+    cases hra' : σ'.heap e.src with
+    | none => simp [hra'] at hsome'
+    | some ra' =>
+      obtain ⟨ra0, hra0, hty0, _, hsl0, _⟩ := hm.surv_pres e.src ha_live' ra' hra'
+      rw [hra] at hra0; cases hra0
+      have he' : e ∈ (σ'.G_heap TG).edges :=
+        SafeState.mem_heapEdges_iff.mpr ⟨ra', hra', hty0.symm ▸ hslot, hsl0.symm ▸ hsl, hb_live'⟩
+      obtain ⟨hrest, hc_live'⟩ := ih hb_reach
+      exact ⟨Reach.step ⟨e, he', rfl, rfl⟩ hrest, hc_live'⟩
+
+private theorem g_heap_edges_mono_of_eq_live {TG : TypeGraph} {σ σ' : SafeState}
+    (hlive : σ'.liveIds = σ.liveIds)
+    (hsurv : ∀ u ru', σ'.heap u = some ru' → ∃ ru, σ.heap u = some ru ∧ ru'.ty = ru.ty ∧ ru'.slots = ru.slots) :
+    ∀ e ∈ (σ.G_heap TG).edges, e ∈ (σ'.G_heap TG).edges :=
+  g_heap_edges_mono_of_surv (fun x hx => hlive.symm ▸ hx) (fun u ru hru => by
+    have hu' : u ∈ σ'.liveIds := hlive.symm ▸ (σ.heap_dom u).mp (by simp [hru])
+    have hsome' : (σ'.heap u).isSome := (σ'.heap_dom u).mpr hu'
+    cases hru' : σ'.heap u with
+    | none => simp [hru'] at hsome'
+    | some ru' =>
+      obtain ⟨ru0, hru0, hty0, hsl0⟩ := hsurv u ru' hru'
+      rw [hru] at hru0; cases hru0
+      exact ⟨ru', rfl, hty0, hsl0⟩)
+
+private theorem severAllPhiBorrows_severOnWrite_comm {TG : TypeGraph} {FS : FieldSchema TG}
+    {fn : CoreFunction} {recv : Operand} {slot : SlotId} {lin : RegId → LinState} :
+    severAllPhiBorrows fn (severOnWrite TG FS fn recv slot lin) =
+    severOnWrite TG FS fn recv slot (severAllPhiBorrows fn lin) := by
+  funext r
+  unfold severAllPhiBorrows severOnWrite
+  by_cases hphi : fn.isPhiBorrowDef r = true
+  · have hnsb : fn.slotBorrowOf r = none := by
+      simp only [CoreFunction.isPhiBorrowDef] at hphi
+      simp only [CoreFunction.slotBorrowOf]
+      cases hd : fn.regDef (fn.stripCopyAliases r) with
+      | none => simp [hd] at hphi
+      | some rd =>
+        cases rd with
+        | blockParam _ _ => simp
+        | param _ | zeroInit | inst _ => simp [hd] at hphi
+    simp only [hphi, hnsb, ite_true]
+  · have hphiF : fn.isPhiBorrowDef r = false := Bool.eq_false_iff.mpr hphi
+    simp only [hphiF, Bool.false_eq_true, ite_false]
+
+/-! ### 8.1b Reusable `SlotBorrowSound` Preservation Combinators -/
+
+private theorem slotBorrowOf_recv_lt {TG : TypeGraph} {FS : FieldSchema TG} {fn : CoreFunction}
+    (hreg : RegDefsValid fn) (hty : TypingValid TG FS fn)
+    {r bRecv : RegId} {bSlot : SlotId} (_hr : r < fn.numRegs)
+    (hsb : fn.slotBorrowOf r = some (bRecv, bSlot)) :
+    bRecv < fn.numRegs ∧ fn.stripCopyAliases bRecv = bRecv := by
+  unfold CoreFunction.slotBorrowOf at hsb
+  dsimp only at hsb
+  cases hd : fn.regDef (fn.stripCopyAliases r) with
+  | none => rw [hd] at hsb; cases hsb
+  | some rd =>
+    rw [hd] at hsb
+    cases rd with
+    | param _ | zeroInit | blockParam _ _ => cases hsb
+    | inst d =>
+      dsimp only at hsb
+      cases hget : fn.getInst? d with
+      | none => rw [hget] at hsb; cases hsb
+      | some instD =>
+        rw [hget] at hsb; dsimp only at hsb
+        cases hop : instD.op <;> rw [hop] at hsb
+        all_goals try cases hsb
+        rename_i recvOp _
+        cases recvOp with
+        | constNull | constScalar _ => cases hsb
+        | reg recvR =>
+          cases hsb
+          have ⟨blkD, hblkD, hinstD⟩ : ∃ blkD, fn.blocks[d.block]? = some blkD ∧ blkD.insts[d.index]? = some instD := by
+            unfold CoreFunction.getInst? at hget
+            cases hb : fn.blocks[d.block]? with
+            | none => rw [hb] at hget; cases hget
+            | some b => rw [hb] at hget; exact ⟨b, rfl, hget⟩
+          have hdomR : RegDomLoc fn recvR d := operandDominatesInst_to_regDomLoc
+            (hty.inst_ops_dom d.block blkD d.index instD hblkD hinstD (.reg recvR) (by rw [hop]; exact List.mem_cons_self ..))
+          exact ⟨hreg.copy_root_lt recvR hdomR.1, hreg.stripCopy_idemp hdomR.1⟩
+
+private theorem slotBorrowOf_none_of_inst_ne {fn : CoreFunction}
+    {dst : RegId} {loc : InstLoc} {blk : Block} {inst : Inst}
+    (hcan : fn.stripCopyAliases dst = dst)
+    (hdef : fn.regDef dst = some (.inst loc))
+    (hblk : fn.blocks[loc.block]? = some blk)
+    (hinst : blk.insts[loc.index]? = some inst)
+    (hne : ∀ recv slot, inst.op ≠ .borrowFieldLoad recv slot) :
+    fn.slotBorrowOf dst = none := by
+  unfold CoreFunction.slotBorrowOf CoreFunction.getInst?
+  rw [hcan]; dsimp only; rw [hdef]; dsimp only; rw [hblk]; dsimp only; rw [hinst]; dsimp only
+  cases hop : inst.op with
+  | borrowFieldLoad recv slot => exact absurd hop (hne recv slot)
+  | _ => rfl
+
+private theorem slotBorrowSound_of_same_regs_surv_slots {TG : TypeGraph} {FS : FieldSchema TG}
+    {fn : CoreFunction} {st st' : ExecState} {lin lin' : RegId → LinState}
+    (hreg : RegDefsValid fn) (hty : TypingValid TG FS fn)
+    (hinv : FrameInv TG FS fn st) (hsb : SlotBorrowSound fn st lin)
+    (hregs : st'.regs = st.regs)
+    (hlin_inv : ∀ r < fn.numRegs, fn.stripCopyAliases r = r → ∀ k, lin' r = .borrowed k → ∃ k', lin r = .borrowed k')
+    (hslots : ∀ u ru', u < st.nextObj → st'.heap.heap u = some ru' → ∃ ru, st.heap.heap u = some ru ∧ ru'.slots = ru.slots) :
+    SlotBorrowSound fn st' lin' := by
+  intro r hr hcan ⟨k, hk⟩ bRecv bSlot hsbR o ho
+  obtain ⟨k', hk'⟩ := hlin_inv r hr hcan k hk
+  obtain ⟨u, hu, hsu⟩ := hsb r hr hcan ⟨k', hk'⟩ bRecv bSlot hsbR o (hregs ▸ ho)
+  have hbRecv_lt := (slotBorrowOf_recv_lt hreg hty hr hsbR).1
+  have hu_lt := hinv.regs_bounded.1 bRecv hbRecv_lt u hu
+  refine ⟨u, hregs.symm ▸ hu, fun ru' hru' => ?_⟩
+  obtain ⟨ru, hru, hsl⟩ := hslots u ru' hu_lt hru'
+  rw [hsl]; exact hsu ru hru
+
+private theorem slotBorrowSound_of_setReg_nonSlotBorrow {TG : TypeGraph} {FS : FieldSchema TG}
+    {fn : CoreFunction} {st st' : ExecState} {dst : RegId} {v : CoreVal}
+    {lin lin1 : RegId → LinState} {newState : LinState}
+    (hreg : RegDefsValid fn) (hty : TypingValid TG FS fn)
+    (hinv : FrameInv TG FS fn st) (hsb : SlotBorrowSound fn st lin)
+    (hnbfl : fn.slotBorrowOf dst = none)
+    (hregs : st'.regs = setReg st.regs dst v)
+    (hlin1_inv : ∀ r < fn.numRegs, fn.stripCopyAliases r = r → ∀ k, lin1 r = .borrowed k → ∃ k', lin r = .borrowed k')
+    (hslots : ∀ u ru', u < st.nextObj → st'.heap.heap u = some ru' → ∃ ru, st.heap.heap u = some ru ∧ ru'.slots = ru.slots) :
+    SlotBorrowSound fn st' (setLin (severOnDef fn dst lin1) dst newState) := by
+  intro r hr hcan ⟨k, hk⟩ bRecv bSlot hsbR o ho
+  by_cases hrd : r = dst
+  · subst hrd; rw [hnbfl] at hsbR; cases hsbR
+  · have hbf := beq_eq_false_iff_ne.mpr hrd
+    rw [hregs] at ho; simp only [setReg, hbf, Bool.false_eq_true, ite_false] at ho
+    simp only [setLin, hbf, Bool.false_eq_true, ite_false] at hk
+    unfold severOnDef at hk; rw [hsbR] at hk; dsimp only at hk
+    by_cases hbd : bRecv = dst
+    · subst hbd; simp only [beq_self_eq_true, ite_true] at hk
+      exact absurd hk (severSlotState_ne_borrowed _ _)
+    · have hbf2 := beq_eq_false_iff_ne.mpr hbd
+      simp only [hbf2, Bool.false_eq_true, ite_false] at hk
+      obtain ⟨k', hk'⟩ := hlin1_inv r hr hcan k hk
+      obtain ⟨u, hu, hsu⟩ := hsb r hr hcan ⟨k', hk'⟩ bRecv bSlot hsbR o ho
+      have hbRecv_lt := (slotBorrowOf_recv_lt hreg hty hr hsbR).1
+      have hu_lt := hinv.regs_bounded.1 bRecv hbRecv_lt u hu
+      refine ⟨u, by rw [hregs]; simp only [setReg, hbf2, Bool.false_eq_true, ite_false]; exact hu, fun ru' hru' => ?_⟩
+      obtain ⟨ru, hru, hsl⟩ := hslots u ru' hu_lt hru'
+      rw [hsl]; exact hsu ru hru
+
+private theorem slotBorrowSound_of_slotWrite {TG : TypeGraph} {FS : FieldSchema TG}
+    {fn : CoreFunction} {st st' : ExecState} {lin lin1 : RegId → LinState}
+    {writeRecv : Operand} {writeSlot : SlotId} {u_w : ObjId} {ru_w : ObjRecord} {T_w : TypeId}
+    (hreg : RegDefsValid fn) (hty : TypingValid TG FS fn)
+    (hinv : FrameInv TG FS fn st) (hsb : SlotBorrowSound fn st lin)
+    (hregs : st'.regs = st.regs)
+    (hwr_ty : fn.opTy writeRecv = .nominal T_w)
+    (hru_w : st.heap.heap u_w = some ru_w)
+    (hsub_w : TG.IsSubtype ru_w.ty T_w)
+    (hlin1_inv : ∀ r < fn.numRegs, fn.stripCopyAliases r = r → ∀ k, lin1 r = .borrowed k → ∃ k', lin r = .borrowed k')
+    (hslots : ∀ u ru', st'.heap.heap u = some ru' →
+      ∃ ru, st.heap.heap u = some ru ∧ ∀ s, (u ≠ u_w ∨ s ≠ writeSlot) → ru'.slots s = ru.slots s) :
+    SlotBorrowSound fn st' (severOnWrite TG FS fn writeRecv writeSlot lin1) := by
+  intro r hr hcan ⟨k, hk⟩ bRecv bSlot hsbR o ho
+  unfold severOnWrite at hk; rw [hsbR] at hk; dsimp only at hk
+  cases hconf : slotBorrowConflictsWithWrite TG FS fn writeRecv writeSlot bRecv bSlot with
+  | true =>
+    rw [hconf] at hk; simp only [ite_true] at hk
+    exact absurd hk (severSlotState_ne_borrowed _ _)
+  | false =>
+    rw [hconf] at hk; simp only [Bool.false_eq_true, ite_false] at hk
+    obtain ⟨k', hk'⟩ := hlin1_inv r hr hcan k hk
+    obtain ⟨u, hu, hsu⟩ := hsb r hr hcan ⟨k', hk'⟩ bRecv bSlot hsbR o (hregs ▸ ho)
+    refine ⟨u, hregs.symm ▸ hu, fun ru' hru' => ?_⟩
+    obtain ⟨ru, hru, hslot_eq⟩ := hslots u ru' hru'
+    unfold slotBorrowConflictsWithWrite at hconf
+    by_cases hseq : bSlot = writeSlot
+    · subst hseq
+      simp only [bne_self_eq_false, Bool.false_eq_true, ite_false, hwr_ty] at hconf
+      cases hbt : fn.regTy bRecv with
+      | nominal T_b =>
+        rw [hbt] at hconf; dsimp only at hconf
+        have hdisj_b : classesDisjointBool TG FS T_b T_w = true := by
+          cases h : classesDisjointBool TG FS T_b T_w with | true => rfl | false => rw [h] at hconf; cases hconf
+        unfold classesDisjointBool at hdisj_b
+        simp only [Bool.and_eq_true, Bool.not_eq_true'] at hdisj_b
+        have hdisj : StaticTypesDisjoint TG T_b T_w :=
+          (single_inheritance_disjoint_iff TG T_b T_w).mpr
+            ⟨(fun hsub => by have := FS.subtype_complete T_b T_w hsub; rw [this] at hdisj_b; cases hdisj_b.1),
+             (fun hsub => by have := FS.subtype_complete T_w T_b hsub; rw [this] at hdisj_b; cases hdisj_b.2)⟩
+        have hbRecv_lt := (slotBorrowOf_recv_lt hreg hty hr hsbR).1
+        have hu_live : u ∈ st.heap.liveIds := (st.heap.heap_dom u).mp (by simp [hru])
+        have hu_dyn := hinv.regs_ty_live bRecv hbRecv_lt (.ptr u) hu
+          (fun _ h => by cases h; exact hu_live) (fun _ h => by cases h)
+        rw [hbt] at hu_dyn
+        obtain ⟨ru0, hru0, hsub_b⟩ := hu_dyn
+        rw [hru] at hru0; cases hru0
+        have hne_u : u ≠ u_w := by
+          intro heq; subst heq
+          rw [hru_w] at hru; cases hru
+          exact hdisj ru_w.ty ru_w.ty hsub_b hsub_w rfl
+        rw [hslot_eq bSlot (Or.inl hne_u)]
+        exact hsu ru hru
+      | scalar | nullTy | openAny | weak _ => rw [hbt] at hconf; cases hconf
+    · rw [hslot_eq bSlot (Or.inr hseq)]
+      exact hsu ru hru
 
 /-- Index-aligned evaluation extraction from `evalOperands`. -/
 theorem evalOperands_nth {regs : RegId → Option CoreVal} :
@@ -7470,7 +8622,20 @@ theorem step_gc_frameInv {TG : TypeGraph} {FS : FieldSchema TG} {fn : CoreFuncti
         obtain ⟨r0, hr0, _, _, hsl, _⟩ := hm.surv_pres o ho' r' hr'
         rw [hr] at hr0; cases hr0; exact Or.inr (hsl ▸ hrs'))
     pc_valid := hinv.pc_valid
-    lin_sound := hinv.lin_sound
+    lin_sound := by
+      obtain ⟨linCur, hrun, hlin, hsb, hpb⟩ := hinv.lin_sound
+      refine ⟨linCur, hrun, hlin, fun r hr hcan hbor bRecv bSlot hsbR o ho => ?_,
+        fun r hr hcan hphi h0 o ho => ?_⟩
+      · obtain ⟨u, hu, hsu⟩ := hsb r hr hcan hbor bRecv bSlot hsbR o ho
+        refine ⟨u, hu, fun ru' hru' => ?_⟩
+        have hu' : u ∈ heap'.liveIds := (heap'.heap_dom u).mp (by rw [hru']; rfl)
+        obtain ⟨ru, hru, _, _, hsl, _⟩ := hm.surv_pres u hu' ru' hru'
+        rw [hsl]; exact hsu ru hru
+      · obtain ⟨w, hw_pos, hreach, _⟩ := hpb r hr hcan hphi h0 o ho
+        have hw_root : st.heap.roots w ≥ 1 := by rw [hinv.root_partition w]; exact hw_pos
+        have hw_live : w ∈ st.heap.liveIds := hinv.wf.i3_root_closure w hw_root
+        have ⟨hreach', ho_live'⟩ := reach_preserved_of_multiRoundSoundSpec hm ⟨hw_live, w, hw_root, Reach.refl w⟩ hreach
+        exact ⟨w, hw_pos, hreach', ho_live'⟩
     fresh_bounds := ⟨fun o ho => hinv.fresh_bounds.1 o (hm.sub.1 o ho),
                      fun cb hcb => hinv.fresh_bounds.2 cb (hm.weakIds_eq ▸ hcb)⟩
     regs_bounded := hinv.regs_bounded
@@ -7522,11 +8687,11 @@ theorem step_gc_frameInv {TG : TypeGraph} {FS : FieldSchema TG} {fn : CoreFuncti
 /-- Helper: `Jump` / `CondBranch` edge transfer preserves full `FrameInv`. -/
 theorem step_branch_frameInv {TG : TypeGraph} {FS : FieldSchema TG} {oracle : CallOracle} {em : Bool}
     {fn : CoreFunction} (hdom : DomValid fn) (hreg : RegDefsValid fn) (hty : TypingValid TG FS fn)
-    (hr8 : R8Valid TG FS fn)
+    (hr8 : R8Valid TG FS fn) (horacle : CallOracleSound TG FS oracle)
     {tr : List ExecState} (ht : CoreTrace TG oracle em fn tr)
     (hinitB : (tr[0]'(ht.nonempty)).blk = 0) (hinitI : (tr[0]'(ht.nonempty)).idx = 0)
     {k : Nat} (hk : k < tr.length)
-    (hinv_k : FrameInv TG FS fn tr[k])
+    (hinv_prefix : ∀ j (hj : j ≤ k), FrameInv TG FS fn (tr[j]'(Nat.lt_of_le_of_lt hj hk)))
     {blk tblk : Block} {tgt : BlockId} {args : List Operand}
     {regs' : RegId → Option CoreVal} {m' : RegId → Nat}
     (hblk : fn.blocks[tr[k].blk]? = some blk)
@@ -7538,174 +8703,246 @@ theorem step_branch_frameInv {TG : TypeGraph} {FS : FieldSchema TG} {oracle : Ca
     (happly : applyBranchArgs fn tr[k].regs tr[k].ownedMult tblk.params args = some (regs', m')) :
     FrameInv TG FS fn { tr[k] with blk := tgt, idx := 0, regs := regs', ownedMult := m' } := by
   let st := tr[k]
+  have hinv_k : FrameInv TG FS fn st := hinv_prefix k (Nat.le_refl k)
   obtain ⟨stEnd, hrunEnd, _, hedgR8⟩ := hr8.block_end st.blk blk hblk
-  obtain ⟨linCur, hrunCur, hlinCur⟩ := hinv_k.lin_sound
+  obtain ⟨linCur, hrunCur, hlinCur, hsbCur, hpbCur⟩ := hinv_k.lin_sound
   rw [hend] at hrunCur
   rw [hrunCur] at hrunEnd; cases hrunEnd
   obtain ⟨stC, stT, hcons, hbind, hleT⟩ := hedgR8 tgt args tblk hedge htarget
-  unfold applyBranchArgs at happly
-  by_cases hlen : (tblk.params.length != args.length) = true
-  · simp [hlen] at happly
-  · simp only [hlen, Bool.false_eq_true, ite_false] at happly
-    have hlen_eq : tblk.params.length = args.length := by
-      cases hc : decide (tblk.params.length = args.length) with
-      | true => exact of_decide_eq_true hc
-      | false =>
-        have hne : (tblk.params.length != args.length) = true := bne_iff_ne.mpr (of_decide_eq_false hc)
-        exact absurd hne hlen
-    cases hev : evalOperands st.regs args with
-    | none => rw [hev] at happly; cases happly
-    | some vals =>
-      rw [hev] at happly; simp only [Option.some.injEq] at happly
-      have hregs' : (bindBranchParams tblk.params vals st.regs (consumeBranchMults fn tblk.params args st.ownedMult)).1 = regs' :=
-        congrArg Prod.fst happly
-      have hm' : (bindBranchParams tblk.params vals st.regs (consumeBranchMults fn tblk.params args st.ownedMult)).2 = m' :=
-        congrArg Prod.snd happly
-      obtain ⟨hvals_len, hvals_nth⟩ := evalOperands_nth args vals hev
-      have hdoms_a : ∀ a ∈ args, ∀ r, a = .reg r → r < fn.numRegs ∧ st.regs r = st.regs (fn.stripCopyAliases r) := by
-        intro a ha r hr; subst hr
-        have hdl := operandDominatesTerm_to_regDomLoc hreg hblk (hargs_dom (.reg r) ha)
-        have hdl' : RegDomLoc fn r ⟨tr[k].blk, tr[k].idx⟩ := by rw [hend]; exact hdl
-        have ⟨hca, _⟩ := trace_copy_alias_eq hdom hreg hty ht hinitB hinitI hk fn.numRegs r hdl'
-        exact ⟨hdl.1, hca⟩
-      have hconsS := consumeBranchLin_sound hreg hinv_k tblk.params args vals stEnd stC st.ownedMult hev hdoms_a hlinCur hcons
-      have hbpOk : ∀ bp ∈ tblk.params, bp.reg < fn.numRegs ∧ fn.stripCopyAliases bp.reg = bp.reg := by
-        intro bp hbp
-        obtain ⟨ibp, hibp, hgbp⟩ := List.getElem_of_mem hbp
-        have hok := hreg.bparam_ok tgt tblk ibp bp htarget (List.getElem?_eq_getElem hibp ▸ congrArg some hgbp)
-        have hsn : fn.stepCopyAlias bp.reg = none := by
-          unfold CoreFunction.stepCopyAlias; rw [hok.2.1]
-        exact ⟨hok.1, hreg.copy_self_of_none bp.reg hok.1 hsn⟩
-      have hbindS := bindBranchParams_sound (st := st) tblk.params vals st.regs
-        (consumeBranchMults fn tblk.params args st.ownedMult) stC stT
-        (hlen_eq.trans hvals_len) hbpOk hconsS.1 hbind
-      -- Index-aligned typing lookup for any `(bp, v) ∈ tblk.params.zip vals`
-      have hzip_info : ∀ bp v, (bp, v) ∈ tblk.params.zip vals →
-          ∃ (i : Nat) (a : Operand), tblk.params[i]? = some bp ∧ args[i]? = some a ∧ evalOperand st.regs a = some v ∧
-            fn.regTy bp.reg = bp.ty ∧ SubStaticTy TG (fn.opTy a) bp.ty ∧
-            (∀ r, a = .reg r → r < fn.numRegs) ∧ fn.isZeroInitReg bp.reg = false := by
-        intro bp v hmem
-        obtain ⟨i, hi, hget⟩ := List.getElem_of_mem hmem
-        simp only [List.length_zip] at hi
-        have hi_bp : i < tblk.params.length := Nat.lt_of_lt_of_le hi (Nat.min_le_left _ _)
-        have hi_v : i < vals.length := Nat.lt_of_lt_of_le hi (Nat.min_le_right _ _)
-        have hpair : tblk.params[i] = bp ∧ vals[i] = v := by simpa [List.getElem_zip] using hget
-        have hbp_i : tblk.params[i]? = some bp := by rw [List.getElem?_eq_getElem hi_bp, hpair.1]
-        have hv_i : vals[i]? = some v := by rw [List.getElem?_eq_getElem hi_v, hpair.2]
-        obtain ⟨a, ha_i, ha_ev⟩ := hvals_nth i v hv_i
-        have hok := hreg.bparam_ok tgt tblk i bp htarget hbp_i
-        have hsub := hargs_sub i a bp ha_i hbp_i
-        have ha_mem : a ∈ args := List.mem_of_getElem? ha_i
-        have hnz : fn.isZeroInitReg bp.reg = false := by unfold CoreFunction.isZeroInitReg; rw [hok.2.1]
-        exact ⟨i, a, hbp_i, ha_i, ha_ev, hok.2.2.1, hsub, fun r hr => (hdoms_a a ha_mem r hr).1, hnz⟩
-      refine {
-        wf := hinv_k.wf
-        weak_flag := hinv_k.weak_flag
-        heap_slots_typed := hinv_k.heap_slots_typed
-        pc_valid := ⟨tblk, htarget, Nat.zero_le _⟩
-        lin_sound := ⟨fn.linIn tgt, rfl, ?_⟩
-        fresh_bounds := hinv_k.fresh_bounds
-        regs_bounded := ⟨fun r hr o hro => ?_, fun r hr cb hcb => ?_⟩
-        weakTys_ok := hinv_k.weakTys_ok
-        root_partition := fun o => ?_
-        zeroInit_null := fun r hr hz v hv => ?_
-        extPinned_root := fun r hr hcan hpin o ho => ?_
-        regs_ty_live := fun r hr v hv hp hw => ?_
-        regs_ptr_strong := fun r hr o ho => ?_
-        regs_weak_ty := fun r hr cb hcb => ?_
-        ret_ty_ok := hinv_k.ret_ty_ok
-      }
-      · -- `lin_sound`
-        have hlT := hbindS.1
-        rw [hregs', hm'] at hlT
-        exact linSound_mono hlT hleT
-      · -- `regs_bounded.1`
-        dsimp only at hro
-        rcases hbindS.2.2 r with ⟨bp, v, hmem, hreg_eq, hval_eq⟩ | ⟨_, hsame⟩
-        · rw [hregs'] at hval_eq; rw [hro] at hval_eq; cases hval_eq
-          obtain ⟨_, a, _, _, ha_ev, _, _, ha_lt, _⟩ := hzip_info bp (.ptr o) hmem
-          exact (evalOperand_bounded hinv_k ha_lt ha_ev).1 o rfl
-        · rw [hregs'] at hsame; rw [hsame] at hro
-          exact hinv_k.regs_bounded.1 r hr o hro
-      · -- `regs_bounded.2`
-        dsimp only at hcb
-        rcases hbindS.2.2 r with ⟨bp, v, hmem, hreg_eq, hval_eq⟩ | ⟨_, hsame⟩
-        · rw [hregs'] at hval_eq; rw [hcb] at hval_eq; cases hval_eq
-          obtain ⟨_, a, _, _, ha_ev, _, _, ha_lt, _⟩ := hzip_info bp (.weak cb) hmem
-          exact (evalOperand_bounded hinv_k ha_lt ha_ev).2 cb rfl
-        · rw [hregs'] at hsame; rw [hsame] at hcb
-          exact hinv_k.regs_bounded.2 r hr cb hcb
-      · -- `root_partition`
-        dsimp only
-        have hb_o := hbindS.2.1 o
-        dsimp only [st] at hb_o
-        rw [hregs', hm'] at hb_o
-        have hc_o := hconsS.2.1 o
-        dsimp only [st] at hc_o
-        have hp_o := hinv_k.root_partition o
-        omega
-      · -- `zeroInit_null`
-        dsimp only at hv
-        rcases hbindS.2.2 r with ⟨bp, v', hmem, hreg_eq, _⟩ | ⟨_, hsame⟩
-        · obtain ⟨_, _, _, _, _, _, _, _, hnz⟩ := hzip_info bp v' hmem
-          rw [hreg_eq] at hnz; rw [hz] at hnz; cases hnz
-        · rw [hregs'] at hsame; rw [hsame] at hv
-          exact hinv_k.zeroInit_null r hr hz v hv
-      · -- `extPinned_root`
-        dsimp only at ho
-        rcases hbindS.2.2 r with ⟨bp, v, hmem, hreg_eq, hval_eq⟩ | ⟨_, hsame⟩
-        · rw [hregs'] at hval_eq; rw [ho] at hval_eq; cases hval_eq
-          obtain ⟨i, _, hbp_i, _, _, _, _, _, _⟩ := hzip_info bp (.ptr o) hmem
-          have hdef_bp := (hreg.bparam_ok tgt tblk i bp htarget hbp_i).2.1
-          rw [hreg_eq] at hdef_bp
-          unfold CoreFunction.isExtPinnedBorrowDef at hpin
-          rw [hdef_bp] at hpin; dsimp only at hpin; rw [htarget] at hpin; dsimp only at hpin
-          rw [hbp_i] at hpin; dsimp only at hpin
-          exact hconsS.2.2.1 bp (.ptr o) hmem (beq_iff_eq.mp hpin) o rfl
-        · rw [hregs'] at hsame; rw [hsame] at ho
-          exact hinv_k.extPinned_root r hr hcan hpin o ho
-      · -- `regs_ty_live`
-        dsimp only at hv
-        rcases hbindS.2.2 r with ⟨bp, v', hmem, hreg_eq, hval_eq⟩ | ⟨_, hsame⟩
-        · rw [hregs'] at hval_eq; rw [hv] at hval_eq; cases hval_eq
-          obtain ⟨_, a, _, _, ha_ev, hty_bp, hsub, ha_lt, _⟩ := hzip_info bp v hmem
-          have hty_a := evalOperand_ty_live hinv_k ha_lt ha_ev hp hw
-          rw [← hreg_eq, hty_bp]
-          exact valHasDynTy_sub hty_a hsub
-        · rw [hregs'] at hsame; rw [hsame] at hv
-          exact hinv_k.regs_ty_live r hr v hv hp hw
-      · -- `regs_ptr_strong`
-        dsimp only at ho
-        rcases hbindS.2.2 r with ⟨bp, v, hmem, hreg_eq, hval_eq⟩ | ⟨_, hsame⟩
-        · rw [hregs'] at hval_eq; rw [ho] at hval_eq; cases hval_eq
-          obtain ⟨_, a, _, _, ha_ev, hty_bp, hsub, ha_lt, _⟩ := hzip_info bp (.ptr o) hmem
-          cases a with
-          | constNull => simp [evalOperand] at ha_ev
-          | constScalar _ => simp [evalOperand] at ha_ev
-          | reg ra =>
-            have hstr_a := hinv_k.regs_ptr_strong ra (ha_lt ra rfl) o ha_ev
-            rw [← hreg_eq, hty_bp]
-            cases ht1 : fn.regTy ra <;> cases ht2 : bp.ty <;>
-              simp [CoreFunction.opTy, ht1, ht2, StaticTy.isStrongPtr, SubStaticTy] at hstr_a hsub ⊢
-        · rw [hregs'] at hsame; rw [hsame] at ho
-          exact hinv_k.regs_ptr_strong r hr o ho
-      · -- `regs_weak_ty`
-        dsimp only at hcb
-        rcases hbindS.2.2 r with ⟨bp, v, hmem, hreg_eq, hval_eq⟩ | ⟨_, hsame⟩
-        · rw [hregs'] at hval_eq; rw [hcb] at hval_eq; cases hval_eq
-          obtain ⟨_, a, _, _, ha_ev, hty_bp, hsub, ha_lt, _⟩ := hzip_info bp (.weak cb) hmem
-          cases a with
-          | constNull => simp [evalOperand] at ha_ev
-          | constScalar _ => simp [evalOperand] at ha_ev
-          | reg ra =>
-            obtain ⟨wt, hwt⟩ := hinv_k.regs_weak_ty ra (ha_lt ra rfl) cb ha_ev
-            rw [← hreg_eq, hty_bp]
-            cases ht2 : bp.ty with
-            | weak wt2 => exact ⟨wt2, rfl⟩
-            | scalar | nullTy | nominal _ | openAny =>
-              simp [CoreFunction.opTy, hwt, ht2, SubStaticTy] at hsub
-        · rw [hregs'] at hsame; rw [hsame] at hcb
-          exact hinv_k.regs_weak_ty r hr cb hcb
+  unfold consumeBranchLin at hcons
+  cases hcmov : consumeBranchMovesLin fn tblk.params args stEnd with
+  | none => rw [hcmov] at hcons; cases hcons
+  | some stM =>
+    rw [hcmov] at hcons; dsimp only at hcons
+    cases hcb : checkBranchBorrowsLin fn stM tblk.params args with
+    | false => rw [hcb] at hcons; cases hcons
+    | true =>
+      rw [hcb] at hcons; simp only [ite_true, Option.some.injEq] at hcons; subst hcons
+      unfold applyBranchArgs at happly
+      by_cases hlen : (tblk.params.length != args.length) = true
+      · simp [hlen] at happly
+      · simp only [hlen, Bool.false_eq_true, ite_false] at happly
+        have hlen_eq : tblk.params.length = args.length := by
+          cases hc : decide (tblk.params.length = args.length) with
+          | true => exact of_decide_eq_true hc
+          | false =>
+            have hne : (tblk.params.length != args.length) = true := bne_iff_ne.mpr (of_decide_eq_false hc)
+            exact absurd hne hlen
+        cases hev : evalOperands st.regs args with
+        | none => rw [hev] at happly; cases happly
+        | some vals =>
+          rw [hev] at happly; simp only [Option.some.injEq] at happly
+          have hregs' : (bindBranchParams tblk.params vals st.regs (consumeBranchMults fn tblk.params args st.ownedMult)).1 = regs' :=
+            congrArg Prod.fst happly
+          have hm' : (bindBranchParams tblk.params vals st.regs (consumeBranchMults fn tblk.params args st.ownedMult)).2 = m' :=
+            congrArg Prod.snd happly
+          obtain ⟨hvals_len, hvals_nth⟩ := evalOperands_nth args vals hev
+          have hdoms_a : ∀ a ∈ args, ∀ r, a = .reg r → r < fn.numRegs ∧ st.regs r = st.regs (fn.stripCopyAliases r) := by
+            intro a ha r hr; subst hr
+            have hdl := operandDominatesTerm_to_regDomLoc hreg hblk (hargs_dom (.reg r) ha)
+            have hdl' : RegDomLoc fn r ⟨tr[k].blk, tr[k].idx⟩ := by rw [hend]; exact hdl
+            have ⟨hca, _⟩ := trace_copy_alias_eq hdom hreg hty ht hinitB hinitI hk fn.numRegs r hdl'
+            exact ⟨hdl.1, hca⟩
+          have hconsS := consumeBranchMovesLin_sound hreg hinv_k tblk.params args vals stEnd stM st.ownedMult hev hdoms_a hlinCur hcmov
+          have hsbM : SlotBorrowSound fn st stM :=
+            fun r hr hcan ⟨j, hj⟩ bRecv bSlot hsbR o ho =>
+              hsbCur r hr hcan (hconsS.2.2.2.1 r j hj) bRecv bSlot hsbR o ho
+          have hsbC : SlotBorrowSound fn { st with regs := st.regs, ownedMult := consumeBranchMults fn tblk.params args st.ownedMult } stM := hsbM
+          have hpbM : PhiBorrowSoundWithMult TG fn st (consumeBranchMults fn tblk.params args st.ownedMult) stM := by
+            rcases hconsS.2.2.2.2 with ⟨heq_st, heq_m⟩ | hno_phi
+            · rw [heq_st, heq_m]; exact hpbCur
+            · intro r _ _ hphi h0 _ _
+              exact absurd h0 (hno_phi r hphi 0)
+          have hbpOk : ∀ bp ∈ tblk.params, bp.reg < fn.numRegs ∧ fn.stripCopyAliases bp.reg = bp.reg ∧ fn.slotBorrowOf bp.reg = none := by
+            intro bp hbp
+            obtain ⟨ibp, hibp, hgbp⟩ := List.getElem_of_mem hbp
+            have hok := hreg.bparam_ok tgt tblk ibp bp htarget (List.getElem?_eq_getElem hibp ▸ congrArg some hgbp)
+            have hsn : fn.stepCopyAlias bp.reg = none := by
+              unfold CoreFunction.stepCopyAlias; rw [hok.2.1]
+            have hcan := hreg.copy_self_of_none bp.reg hok.1 hsn
+            have hnbfl : fn.slotBorrowOf bp.reg = none := by
+              unfold CoreFunction.slotBorrowOf; rw [hcan]; dsimp only; rw [hok.2.1]
+            exact ⟨hok.1, hcan, hnbfl⟩
+          have hbindS := bindBranchParams_sound (st := st) tblk.params vals st.regs
+            (consumeBranchMults fn tblk.params args st.ownedMult) stM stT
+            (hlen_eq.trans hvals_len) hbpOk hconsS.1 hsbC hbind
+          -- Index-aligned typing lookup for any `(bp, v) ∈ tblk.params.zip vals`
+          have hzip_info : ∀ bp v, (bp, v) ∈ tblk.params.zip vals →
+              ∃ (i : Nat) (a : Operand), tblk.params[i]? = some bp ∧ args[i]? = some a ∧ evalOperand st.regs a = some v ∧
+                fn.regTy bp.reg = bp.ty ∧ SubStaticTy TG (fn.opTy a) bp.ty ∧
+                (∀ r, a = .reg r → r < fn.numRegs) ∧ fn.isZeroInitReg bp.reg = false := by
+            intro bp v hmem
+            obtain ⟨i, hi, hget⟩ := List.getElem_of_mem hmem
+            simp only [List.length_zip] at hi
+            have hi_bp : i < tblk.params.length := Nat.lt_of_lt_of_le hi (Nat.min_le_left _ _)
+            have hi_v : i < vals.length := Nat.lt_of_lt_of_le hi (Nat.min_le_right _ _)
+            have hpair : tblk.params[i] = bp ∧ vals[i] = v := by simpa [List.getElem_zip] using hget
+            have hbp_i : tblk.params[i]? = some bp := by rw [List.getElem?_eq_getElem hi_bp, hpair.1]
+            have hv_i : vals[i]? = some v := by rw [List.getElem?_eq_getElem hi_v, hpair.2]
+            obtain ⟨a, ha_i, ha_ev⟩ := hvals_nth i v hv_i
+            have hok := hreg.bparam_ok tgt tblk i bp htarget hbp_i
+            have hsub := hargs_sub i a bp ha_i hbp_i
+            have ha_mem : a ∈ args := List.mem_of_getElem? ha_i
+            have hnz : fn.isZeroInitReg bp.reg = false := by unfold CoreFunction.isZeroInitReg; rw [hok.2.1]
+            exact ⟨i, a, hbp_i, ha_i, ha_ev, hok.2.2.1, hsub, fun r hr => (hdoms_a a ha_mem r hr).1, hnz⟩
+          refine {
+            wf := hinv_k.wf
+            weak_flag := hinv_k.weak_flag
+            heap_slots_typed := hinv_k.heap_slots_typed
+            pc_valid := ⟨tblk, htarget, Nat.zero_le _⟩
+            lin_sound := ⟨fn.linIn tgt, rfl, ?_⟩
+            fresh_bounds := hinv_k.fresh_bounds
+            regs_bounded := ⟨fun r hr o hro => ?_, fun r hr cb hcb => ?_⟩
+            weakTys_ok := hinv_k.weakTys_ok
+            root_partition := fun o => ?_
+            zeroInit_null := fun r hr hz v hv => ?_
+            extPinned_root := fun r hr hcan hpin o ho => ?_
+            regs_ty_live := fun r hr v hv hp hw => ?_
+            regs_ptr_strong := fun r hr o ho => ?_
+            regs_weak_ty := fun r hr cb hcb => ?_
+            ret_ty_ok := hinv_k.ret_ty_ok
+          }
+          · -- `lin_sound` (`LinSound ∧ SlotBorrowSound ∧ PhiBorrowSound`)
+            have hlT := hbindS.1
+            have hsbT := hbindS.2.2.2
+            rw [hregs', hm'] at hlT hsbT
+            have hrc_ge : ∀ w, regRootCount fn st.regs (consumeBranchMults fn tblk.params args st.ownedMult) w ≤
+                regRootCount fn regs' m' w := by
+              intro w
+              have hbw := hbindS.2.1 w
+              rw [hregs', hm'] at hbw
+              omega
+            have hpbT : PhiBorrowSound TG fn { tr[k] with blk := tgt, idx := 0, regs := regs', ownedMult := m' } stT := by
+              intro r hr hcan hphi h0 o ho
+              dsimp only at ho ⊢
+              rcases hbindS.2.2.1 r with ⟨bp, v, hmem, hreg_eq, hval_eq⟩ | ⟨hnot_in, hsame⟩
+              · rw [hregs'] at hval_eq; rw [ho] at hval_eq; cases hval_eq
+                obtain ⟨i, a, hbp_i, ha_i, ha_ev, _, _, _, _⟩ := hzip_info bp (.ptr o) hmem
+                have hdef_bp := (hreg.bparam_ok tgt tblk i bp htarget hbp_i).2.1
+                rw [hreg_eq] at hdef_bp
+                have hphi_u := hphi
+                simp only [CoreFunction.isPhiBorrowDef, hcan, hdef_bp, htarget, hbp_i,
+                  Bool.and_eq_true, beq_iff_eq, Bool.not_eq_true'] at hphi_u
+                obtain ⟨hown, hpinF⟩ := hphi_u
+                rcases (checkBranchBorrowsLin_nth tblk.params args hcb i bp a hbp_i ha_i hown).2 (hreg_eq.symm ▸ hpinF) with
+                  rfl | ⟨ra, rfl, huse_a⟩
+                · simp [evalOperand] at ha_ev
+                · have ha_dom : ∀ r', Operand.reg ra = .reg r' → RegDomLoc fn r' ⟨tr[k].blk, tr[k].idx⟩ := fun r' hr' => by
+                    cases hr'
+                    have hdl := operandDominatesTerm_to_regDomLoc hreg hblk (hargs_dom (.reg ra) (List.mem_of_getElem? ha_i))
+                    rw [hend]; exact hdl
+                  obtain ⟨w, hw_pos, hw_reach, ho_live⟩ := checkR8UseOp_implies_reach_with_mult hdom hreg hty horacle ht
+                    hinitB hinitI hk hinv_prefix hconsS.2.2.1 hconsS.1 hsbM hpbM ha_dom huse_a ha_ev
+                  have hge := hrc_ge w
+                  exact ⟨w, by dsimp only [st] at hw_pos hge; omega, hw_reach, ho_live⟩
+              · rw [hregs'] at hsame; rw [hsame] at ho
+                have hnsb := isPhiBorrowDef_slotBorrowOf_none hcan hphi
+                have hstT_eq := bindBranchParamsLin_not_mem_eq tblk.params stM stT r hbind hnot_in hnsb
+                obtain ⟨w, hw_pos, hw_reach, ho_live⟩ := hpbM r hr hcan hphi (hstT_eq ▸ h0) o ho
+                have hge := hrc_ge w
+                exact ⟨w, by dsimp only [st] at hw_pos hge; omega, hw_reach, ho_live⟩
+            exact ⟨linSound_mono hlT hleT, slotBorrowSound_mono hsbT hleT, phiBorrowSound_mono hpbT hleT⟩
+          · -- `regs_bounded.1`
+            dsimp only at hro
+            rcases hbindS.2.2.1 r with ⟨bp, v, hmem, hreg_eq, hval_eq⟩ | ⟨_, hsame⟩
+            · rw [hregs'] at hval_eq; rw [hro] at hval_eq; cases hval_eq
+              obtain ⟨_, a, _, _, ha_ev, _, _, ha_lt, _⟩ := hzip_info bp (.ptr o) hmem
+              exact (evalOperand_bounded hinv_k ha_lt ha_ev).1 o rfl
+            · rw [hregs'] at hsame; rw [hsame] at hro
+              exact hinv_k.regs_bounded.1 r hr o hro
+          · -- `regs_bounded.2`
+            dsimp only at hcb
+            rcases hbindS.2.2.1 r with ⟨bp, v, hmem, hreg_eq, hval_eq⟩ | ⟨_, hsame⟩
+            · rw [hregs'] at hval_eq; rw [hcb] at hval_eq; cases hval_eq
+              obtain ⟨_, a, _, _, ha_ev, _, _, ha_lt, _⟩ := hzip_info bp (.weak cb) hmem
+              exact (evalOperand_bounded hinv_k ha_lt ha_ev).2 cb rfl
+            · rw [hregs'] at hsame; rw [hsame] at hcb
+              exact hinv_k.regs_bounded.2 r hr cb hcb
+          · -- `root_partition`
+            dsimp only
+            have hb_o := hbindS.2.1 o
+            dsimp only [st] at hb_o
+            rw [hregs', hm'] at hb_o
+            have hc_o := hconsS.2.1 o
+            dsimp only [st] at hc_o
+            have hp_o := hinv_k.root_partition o
+            dsimp only [st] at hp_o
+            omega
+          · -- `zeroInit_null`
+            dsimp only at hv
+            rcases hbindS.2.2.1 r with ⟨bp, v', hmem, hreg_eq, _⟩ | ⟨_, hsame⟩
+            · obtain ⟨_, _, _, _, _, _, _, _, hnz⟩ := hzip_info bp v' hmem
+              rw [hreg_eq] at hnz; rw [hz] at hnz; cases hnz
+            · rw [hregs'] at hsame; rw [hsame] at hv
+              exact hinv_k.zeroInit_null r hr hz v hv
+          · -- `extPinned_root`
+            dsimp only at ho
+            rcases hbindS.2.2.1 r with ⟨bp, v, hmem, hreg_eq, hval_eq⟩ | ⟨_, hsame⟩
+            · rw [hregs'] at hval_eq; rw [ho] at hval_eq; cases hval_eq
+              obtain ⟨i, a, hbp_i, ha_i, ha_ev, _, _, _, _⟩ := hzip_info bp (.ptr o) hmem
+              have hdef_bp := (hreg.bparam_ok tgt tblk i bp htarget hbp_i).2.1
+              rw [hreg_eq] at hdef_bp
+              have hdirF : fn.isDirectExtPinnedDef r = false := by
+                unfold CoreFunction.isDirectExtPinnedDef; rw [hdef_bp]
+              have hmem_ep : fn.extPinnedBPs.contains r = true := by
+                unfold CoreFunction.isExtPinnedBorrowDef at hpin
+                rw [hdirF, Bool.false_or] at hpin; exact hpin
+              have hvalid_ep := extPinnedBPs_valid hmem_ep
+              unfold CoreFunction.extPinnedBPValid at hvalid_ep
+              rw [hdef_bp] at hvalid_ep; dsimp only at hvalid_ep
+              rw [htarget] at hvalid_ep; dsimp only at hvalid_ep
+              rw [hbp_i] at hvalid_ep; dsimp only at hvalid_ep
+              simp only [Bool.and_eq_true, beq_iff_eq] at hvalid_ep
+              rcases (checkBranchBorrowsLin_nth tblk.params args hcb i bp a hbp_i ha_i hvalid_ep.1).1 (hreg_eq.symm ▸ hpin) with
+                rfl | ⟨ra, rfl, hpin_ra⟩
+              · simp [evalOperand] at ha_ev
+              · have ⟨hra_lt, hra_ca⟩ := hdoms_a (.reg ra) (List.mem_of_getElem? ha_i) ra rfl
+                exact hinv_k.extPinned_root (fn.stripCopyAliases ra) (hreg.copy_root_lt ra hra_lt)
+                  (hreg.stripCopy_idemp hra_lt) hpin_ra o (hra_ca.symm.trans ha_ev)
+            · rw [hregs'] at hsame; rw [hsame] at ho
+              exact hinv_k.extPinned_root r hr hcan hpin o ho
+          · -- `regs_ty_live`
+            dsimp only at hv
+            rcases hbindS.2.2.1 r with ⟨bp, v', hmem, hreg_eq, hval_eq⟩ | ⟨_, hsame⟩
+            · rw [hregs'] at hval_eq; rw [hv] at hval_eq; cases hval_eq
+              obtain ⟨_, a, _, _, ha_ev, hty_bp, hsub, ha_lt, _⟩ := hzip_info bp v hmem
+              have hty_a := evalOperand_ty_live hinv_k ha_lt ha_ev hp hw
+              rw [← hreg_eq, hty_bp]
+              exact valHasDynTy_sub hty_a hsub
+            · rw [hregs'] at hsame; rw [hsame] at hv
+              exact hinv_k.regs_ty_live r hr v hv hp hw
+          · -- `regs_ptr_strong`
+            dsimp only at ho
+            rcases hbindS.2.2.1 r with ⟨bp, v, hmem, hreg_eq, hval_eq⟩ | ⟨_, hsame⟩
+            · rw [hregs'] at hval_eq; rw [ho] at hval_eq; cases hval_eq
+              obtain ⟨_, a, _, _, ha_ev, hty_bp, hsub, ha_lt, _⟩ := hzip_info bp (.ptr o) hmem
+              cases a with
+              | constNull => simp [evalOperand] at ha_ev
+              | constScalar _ => simp [evalOperand] at ha_ev
+              | reg ra =>
+                have hstr_a := hinv_k.regs_ptr_strong ra (ha_lt ra rfl) o ha_ev
+                rw [← hreg_eq, hty_bp]
+                cases ht1 : fn.regTy ra <;> cases ht2 : bp.ty <;>
+                  simp [CoreFunction.opTy, ht1, ht2, StaticTy.isStrongPtr, SubStaticTy] at hstr_a hsub ⊢
+            · rw [hregs'] at hsame; rw [hsame] at ho
+              exact hinv_k.regs_ptr_strong r hr o ho
+          · -- `regs_weak_ty`
+            dsimp only at hcb
+            rcases hbindS.2.2.1 r with ⟨bp, v, hmem, hreg_eq, hval_eq⟩ | ⟨_, hsame⟩
+            · rw [hregs'] at hval_eq; rw [hcb] at hval_eq; cases hval_eq
+              obtain ⟨_, a, _, _, ha_ev, hty_bp, hsub, ha_lt, _⟩ := hzip_info bp (.weak cb) hmem
+              cases a with
+              | constNull => simp [evalOperand] at ha_ev
+              | constScalar _ => simp [evalOperand] at ha_ev
+              | reg ra =>
+                obtain ⟨wt, hwt⟩ := hinv_k.regs_weak_ty ra (ha_lt ra rfl) cb ha_ev
+                rw [← hreg_eq, hty_bp]
+                cases ht2 : bp.ty with
+                | weak wt2 => exact ⟨wt2, rfl⟩
+                | scalar | nullTy | nominal _ | openAny =>
+                  simp [CoreFunction.opTy, hwt, ht2, SubStaticTy] at hsub
+            · rw [hregs'] at hsame; rw [hsame] at hcb
+              exact hinv_k.regs_weak_ty r hr cb hcb
 
 /-- Helper: `Call` instruction preserves full `FrameInv`. -/
 theorem step_call_frameInv {TG : TypeGraph} {FS : FieldSchema TG} {oracle : CallOracle} {em : Bool}
@@ -7738,7 +8975,7 @@ theorem step_call_frameInv {TG : TypeGraph} {FS : FieldSchema TG} {oracle : Call
         nextObj := nO'
         nextWeak := nW' } := by
   let st := tr[k]
-  obtain ⟨hilt, linCur, linNext, hrunCur, hrunNext, hlinCur, hstepR8, huses⟩ :=
+  obtain ⟨hilt, linCur, linNext, hrunCur, hrunNext, hlinCur, hsbCur, _, hstepR8, huses⟩ :=
     step_inst_r8_extract hr8 hinv_k hblk hinst
   have hty_c := hty.inst_ty_ok st.blk blk st.idx inst hblk hinst
   rw [hop] at hty_c; dsimp only at hty_c
@@ -7821,50 +9058,146 @@ theorem step_call_frameInv {TG : TypeGraph} {FS : FieldSchema TG} {oracle : Call
       regs_weak_ty := fun r hr cb hcb => ?_
       ret_ty_ok := fun rv0 hrv0 _ _ => by rw [hret] at hrv0; cases hrv0
     }
-    · -- `lin_sound`
+    · -- `lin_sound` (`LinSound ∧ SlotBorrowSound ∧ PhiBorrowSound`)
+      let s2 := severAllPhiBorrows fn (if isReadOnlyCallAbi abi = true then s1 else severAllSlotBorrows fn s1)
+      have hlin_s2 : LinSound fn { st with ownedMult := consumeCallArgMults fn args abi.paramOwnership st.ownedMult } s2 := by
+        unfold s2; apply linSound_severAllPhiBorrows; split
+        · exact hconsS.1
+        · exact linSound_severAllSlotBorrows hconsS.1
+      have hs2_ro_slots : ∀ r < fn.numRegs, fn.stripCopyAliases r = r → ∀ j, s2 r = .borrowed j →
+          ∀ bRecv bSlot, fn.slotBorrowOf r = some (bRecv, bSlot) →
+          isReadOnlyCallAbi abi = true ∧ ∃ j', linCur r = .borrowed j' := by
+        intro r _ _ j hj bRecv bSlot hsbR
+        have hj' := severAllPhiBorrows_borrowed_inv hj
+        cases hro_abi : isReadOnlyCallAbi abi with
+        | false =>
+          rw [hro_abi] at hj'; simp only [Bool.false_eq_true, ite_false] at hj'
+          unfold severAllSlotBorrows at hj'; rw [hsbR] at hj'
+          exact absurd hj' (severSlotState_ne_borrowed _ _)
+        | true =>
+          rw [hro_abi] at hj'; simp only [ite_true] at hj'
+          exact ⟨rfl, consumeCallArgsLin_borrowed_inv linCur ⟨st.blk, st.idx⟩ args 0 args abi.paramOwnership linCur s1 hcons r j hj'⟩
+      have hro_surv_slots : isReadOnlyCallAbi abi = true →
+          ∀ u ru', u < st.nextObj → heap'.heap u = some ru' → ∃ ru, st.heap.heap u = some ru ∧ ru'.slots = ru.slots := by
+        intro hro_abi u ru' hu_lt hru'
+        have hu_live' : u ∈ heap'.liveIds := (heap'.heap_dom u).mp (by simp [hru'])
+        have hu_live : u ∈ st.heap.liveIds := hno_obj u hu_live' hu_lt
+        have hsome : (st.heap.heap u).isSome := (st.heap.heap_dom u).mpr hu_live
+        cases hru : st.heap.heap u with
+        | none => simp [hru] at hsome
+        | some ru =>
+          exact ⟨ru, rfl, horacle_extra.readonly_preserves_slots _ _ _ _ _ _ _ _ _ _ _ _ _ _
+            hinv_k.wf hinv_k.fresh_bounds.1 hro_abi hor u ru ru' hu_lt hru hru'⟩
       cases hdst : inst.dst with
       | none =>
         rw [hdst] at hstepR8; simp only [Option.some.injEq] at hstepR8; subst hstepR8
-        exact hconsS.1
+        refine ⟨hlin_s2, fun r hr hcan ⟨j, hj⟩ bRecv bSlot hsbR o ho => ?_,
+          fun r _ _ hphi h0 _ _ => absurd h0 (severAllPhiBorrows_ne_borrowed hphi 0)⟩
+        simp only [stepCallRegs] at ho ⊢
+        obtain ⟨hro_abi, hcur_bor⟩ := hs2_ro_slots r hr hcan j hj bRecv bSlot hsbR
+        obtain ⟨u, hu, hsu⟩ := hsbCur r hr hcan hcur_bor bRecv bSlot hsbR o ho
+        have hbRecv_lt := (slotBorrowOf_recv_lt hreg hty hr hsbR).1
+        have hu_lt := hinv_k.regs_bounded.1 bRecv hbRecv_lt u hu
+        refine ⟨u, hu, fun ru' hru' => ?_⟩
+        obtain ⟨ru, hru, hsl⟩ := hro_surv_slots hro_abi u ru' hu_lt hru'
+        rw [hsl]; exact hsu ru hru
       | some dst =>
         rw [hdst] at hstepR8; dsimp only at hstepR8
-        have ⟨hdst_lt, _, _, hdst_can⟩ := dst_canon_of_not_copy hreg hblk hinst hdst (fun s h => by rw [hop] at h; cases h)
+        have ⟨hdst_lt, hdst_def, _, hdst_can⟩ := dst_canon_of_not_copy hreg hblk hinst hdst (fun s h => by rw [hop] at h; cases h)
+        have hdst_nbfl : fn.slotBorrowOf dst = none :=
+          slotBorrowOf_none_of_inst_ne hdst_can hdst_def hblk hinst (fun _ _ h => by rw [hop] at h; cases h)
+        have hlin_sev := linSound_severOnDef hlin_s2 dst
+        have hpb_dst : ∀ ls, PhiBorrowSound TG fn
+            { tr[k] with
+              idx := tr[k].idx + 1
+              regs := stepCallRegs tr[k].regs (some dst) rv
+              ownedMult := stepCallMult fn tr[k].ownedMult args abi (some dst) inst.dstTy
+              weakTys := wT'
+              heap := heap'
+              nextObj := nO'
+              nextWeak := nW' }
+            (setLin (severOnDef fn dst s2) dst ls) := by
+          intro ls r _ hcan hphi h0 _ _
+          have hne := isPhiBorrowDef_ne_inst_dst hreg hblk hinst hdst hcan hphi
+          have hbf := beq_eq_false_iff_ne.mpr hne
+          have hnsb := isPhiBorrowDef_slotBorrowOf_none hcan hphi
+          simp only [setLin, hbf, Bool.false_eq_true, ite_false] at h0
+          unfold severOnDef at h0; rw [hnsb] at h0
+          exact absurd h0 (severAllPhiBorrows_ne_borrowed hphi 0)
+        have hsb_dst : ∀ ls, SlotBorrowSound fn
+            { tr[k] with
+              idx := tr[k].idx + 1
+              regs := stepCallRegs tr[k].regs (some dst) rv
+              ownedMult := stepCallMult fn tr[k].ownedMult args abi (some dst) inst.dstTy
+              weakTys := wT'
+              heap := heap'
+              nextObj := nO'
+              nextWeak := nW' }
+            (setLin (severOnDef fn dst s2) dst ls) := by
+          intro ls r hr hcan ⟨j, hj⟩ bRecv bSlot hsbR o ho
+          by_cases hrd : r = dst
+          · subst hrd; rw [hdst_nbfl] at hsbR; cases hsbR
+          · have hbf := beq_eq_false_iff_ne.mpr hrd
+            simp only [stepCallRegs, setReg, hbf, Bool.false_eq_true, ite_false] at ho
+            simp only [setLin, hbf, Bool.false_eq_true, ite_false] at hj
+            unfold severOnDef at hj; rw [hsbR] at hj; dsimp only at hj
+            by_cases hbd : bRecv = dst
+            · subst hbd; simp only [beq_self_eq_true, ite_true] at hj
+              exact absurd hj (severSlotState_ne_borrowed _ _)
+            · have hbf2 := beq_eq_false_iff_ne.mpr hbd
+              simp only [hbf2, Bool.false_eq_true, ite_false] at hj
+              obtain ⟨hro_abi, hcur_bor⟩ := hs2_ro_slots r hr hcan j hj bRecv bSlot hsbR
+              obtain ⟨u, hu, hsu⟩ := hsbCur r hr hcan hcur_bor bRecv bSlot hsbR o ho
+              have hbRecv_lt := (slotBorrowOf_recv_lt hreg hty hr hsbR).1
+              have hu_lt := hinv_k.regs_bounded.1 bRecv hbRecv_lt u hu
+              refine ⟨u, by simp only [stepCallRegs, setReg, hbf2, Bool.false_eq_true, ite_false]; exact hu, fun ru' hru' => ?_⟩
+              obtain ⟨ru, hru, hsl⟩ := hro_surv_slots hro_abi u ru' hu_lt hru'
+              rw [hsl]; exact hsu ru hru
         by_cases hstr : inst.dstTy.isStrongPtr = true
         · simp only [hstr, Bool.not_true, Bool.false_eq_true, ite_false] at hstepR8
           cases hro : abi.returnOwnership with
           | owned | fresh =>
             rw [hro] at hstepR8; dsimp only at hstepR8
-            by_cases hcan : canDefineOwned s1 dst = true
-            · simp only [hcan, ite_true, Option.some.injEq] at hstepR8; subst hstepR8
-              intro r hr hrc
+            by_cases hcan : canDefineOwned s2 dst = true
+            · have hcan' : canDefineOwned (severAllPhiBorrows fn (if isReadOnlyCallAbi abi = true then s1 else severAllSlotBorrows fn s1)) dst = true := hcan
+              simp only [hcan', ite_true, Option.some.injEq] at hstepR8; subst hstepR8
+              refine ⟨fun r hr hrc => ?_, hsb_dst (.owned 1), hpb_dst (.owned 1)⟩
               by_cases hrd : r = dst
               · subst hrd; simp [stepCallMult, hro, hstr, setMult, setLin, LinMultMatch]
               · have hbf := beq_eq_false_iff_ne.mpr hrd
                 simp only [stepCallMult, setMult, setLin, hbf, Bool.false_eq_true, ite_false]
-                exact hconsS.1 r hr hrc
-            · simp only [hcan] at hstepR8; cases hstepR8
+                exact hlin_sev r hr hrc
+            · have hcanF : canDefineOwned (severAllPhiBorrows fn (if isReadOnlyCallAbi abi = true then s1 else severAllSlotBorrows fn s1)) dst = false :=
+                Bool.eq_false_iff.mpr hcan
+              simp only [hcanF, Bool.false_eq_true, ite_false] at hstepR8; cases hstepR8
           | borrowed _ =>
             rw [hro] at hstepR8; dsimp only at hstepR8
-            by_cases hcan : canDefineNonOwned s1 dst = true
-            · simp only [hcan, ite_true, Option.some.injEq] at hstepR8; subst hstepR8
-              intro r hr hrc
+            by_cases hcan : canDefineNonOwned s2 dst = true
+            · have hcan' : canDefineNonOwned (severAllPhiBorrows fn (if isReadOnlyCallAbi abi = true then s1 else severAllSlotBorrows fn s1)) dst = true := hcan
+              simp only [hcan', ite_true, Option.some.injEq] at hstepR8; subst hstepR8
+              refine ⟨fun r hr hrc => ?_, hsb_dst (.borrowed 0), hpb_dst (.borrowed 0)⟩
               by_cases hrd : r = dst
               · subst hrd; simp [stepCallMult, hro, setMult, setLin, LinMultMatch]
               · have hbf := beq_eq_false_iff_ne.mpr hrd
                 simp only [stepCallMult, setMult, setLin, hbf, Bool.false_eq_true, ite_false]
-                exact hconsS.1 r hr hrc
-            · simp only [hcan] at hstepR8; cases hstepR8
+                exact hlin_sev r hr hrc
+            · have hcanF : canDefineNonOwned (severAllPhiBorrows fn (if isReadOnlyCallAbi abi = true then s1 else severAllSlotBorrows fn s1)) dst = false :=
+                Bool.eq_false_iff.mpr hcan
+              simp only [hcanF, Bool.false_eq_true, ite_false] at hstepR8; cases hstepR8
         · have hstrF := Bool.eq_false_iff.mpr hstr
           simp only [hstrF, Bool.not_false, ite_true] at hstepR8
-          by_cases hcan : canDefineNonOwned s1 dst = true
-          · simp only [hcan, ite_true, Option.some.injEq] at hstepR8; subst hstepR8
-            intro r hr hrc
+          by_cases hcan : canDefineNonOwned s2 dst = true
+          · have hcan' : canDefineNonOwned (severAllPhiBorrows fn (if isReadOnlyCallAbi abi = true then s1 else severAllSlotBorrows fn s1)) dst = true := hcan
+            simp only [hcan', ite_true, Option.some.injEq] at hstepR8; subst hstepR8
+            refine ⟨fun r hr hrc => ?_, hsb_dst .uninit, hpb_dst .uninit⟩
             by_cases hrd : r = dst
             · subst hrd; simp [stepCallMult, hstrF, setMult, setLin, LinMultMatch]
             · have hbf := beq_eq_false_iff_ne.mpr hrd
               simp only [stepCallMult, setMult, setLin, hbf, Bool.false_eq_true, ite_false]
-              exact hconsS.1 r hr hrc
-          · simp only [hcan] at hstepR8; cases hstepR8
+              exact hlin_sev r hr hrc
+          · have hcanF : canDefineNonOwned (severAllPhiBorrows fn (if isReadOnlyCallAbi abi = true then s1 else severAllSlotBorrows fn s1)) dst = false :=
+              Bool.eq_false_iff.mpr hcan
+            simp only [hcanF, Bool.false_eq_true, ite_false] at hstepR8; cases hstepR8
     · -- `regs_bounded.1`
       unfold stepCallRegs at hro
       cases hdst : inst.dst with
@@ -7901,6 +9234,11 @@ theorem step_call_frameInv {TG : TypeGraph} {FS : FieldSchema TG} {oracle : Call
         omega
       | some dst =>
         have ⟨hdst_lt, _, _, hdst_can⟩ := dst_canon_of_not_copy hreg hblk hinst hdst (fun s h => by rw [hop] at h; cases h)
+        let s2 := severAllPhiBorrows fn (if isReadOnlyCallAbi abi = true then s1 else severAllSlotBorrows fn s1)
+        have hlin_s2 : LinSound fn { st with ownedMult := consumeCallArgMults fn args abi.paramOwnership st.ownedMult } s2 := by
+          unfold s2; apply linSound_severAllPhiBorrows; split
+          · exact hconsS.1
+          · exact linSound_severAllSlotBorrows hconsS.1
         have hm0 : consumeCallArgMults fn args abi.paramOwnership st.ownedMult dst = 0 := by
           rw [hdst] at hstepR8; dsimp only at hstepR8
           by_cases hstr : inst.dstTy.isStrongPtr = true
@@ -7908,19 +9246,25 @@ theorem step_call_frameInv {TG : TypeGraph} {FS : FieldSchema TG} {oracle : Call
             cases hro : abi.returnOwnership with
             | owned | fresh =>
               rw [hro] at hstepR8; dsimp only at hstepR8
-              by_cases hcan : canDefineOwned s1 dst = true
-              · exact canDefineOwned_mult_zero hconsS.1 hdst_lt hdst_can hcan
-              · simp [hcan] at hstepR8
+              by_cases hcan : canDefineOwned s2 dst = true
+              · exact canDefineOwned_mult_zero hlin_s2 hdst_lt hdst_can hcan
+              · have hcanF : canDefineOwned (severAllPhiBorrows fn (if isReadOnlyCallAbi abi = true then s1 else severAllSlotBorrows fn s1)) dst = false :=
+                  Bool.eq_false_iff.mpr hcan
+                simp only [hcanF, Bool.false_eq_true, ite_false] at hstepR8; cases hstepR8
             | borrowed _ =>
               rw [hro] at hstepR8; dsimp only at hstepR8
-              by_cases hcan : canDefineNonOwned s1 dst = true
-              · exact canDefineNonOwned_mult_zero hconsS.1 hdst_lt hdst_can hcan
-              · simp [hcan] at hstepR8
+              by_cases hcan : canDefineNonOwned s2 dst = true
+              · exact canDefineNonOwned_mult_zero hlin_s2 hdst_lt hdst_can hcan
+              · have hcanF : canDefineNonOwned (severAllPhiBorrows fn (if isReadOnlyCallAbi abi = true then s1 else severAllSlotBorrows fn s1)) dst = false :=
+                  Bool.eq_false_iff.mpr hcan
+                simp only [hcanF, Bool.false_eq_true, ite_false] at hstepR8; cases hstepR8
           · have hstrF := Bool.eq_false_iff.mpr hstr
             simp only [hstrF, Bool.not_false, ite_true] at hstepR8
-            by_cases hcan : canDefineNonOwned s1 dst = true
-            · exact canDefineNonOwned_mult_zero hconsS.1 hdst_lt hdst_can hcan
-            · simp [hcan] at hstepR8
+            by_cases hcan : canDefineNonOwned s2 dst = true
+            · exact canDefineNonOwned_mult_zero hlin_s2 hdst_lt hdst_can hcan
+            · have hcanF : canDefineNonOwned (severAllPhiBorrows fn (if isReadOnlyCallAbi abi = true then s1 else severAllSlotBorrows fn s1)) dst = false :=
+                Bool.eq_false_iff.mpr hcan
+              simp only [hcanF, Bool.false_eq_true, ite_false] at hstepR8; cases hstepR8
         simp only [stepCallRegs, stepCallMult]
         rw [regRootCount_setReg_zeroMult fn tr[k].regs (consumeCallArgMults fn args abi.paramOwnership tr[k].ownedMult)
           hdst_lt hdst_can hm0 rv _ o]
@@ -7955,8 +9299,10 @@ theorem step_call_frameInv {TG : TypeGraph} {FS : FieldSchema TG} {oracle : Call
         · subst hrd
           simp only [setReg, beq_self_eq_true, ite_true, Option.some.injEq] at ho
           have hdef := (hreg.inst_dst_ok _ blk _ inst r hblk hinst hdst).2.1
-          unfold CoreFunction.isExtPinnedBorrowDef CoreFunction.getInst? at hpin
-          rw [hdef] at hpin; dsimp only at hpin; rw [hblk] at hpin; dsimp only at hpin
+          have hnbp : fn.extPinnedBPs.contains r = false :=
+            extPinnedBPs_contains_false_of_not_blockParam (fun _ _ h => by rw [hdef] at h; cases h)
+          unfold CoreFunction.isExtPinnedBorrowDef CoreFunction.isDirectExtPinnedDef CoreFunction.getInst? at hpin
+          rw [hnbp, hdef] at hpin; simp only [Bool.or_false] at hpin; rw [hblk] at hpin; dsimp only at hpin
           rw [hinst] at hpin; dsimp only at hpin; rw [hop] at hpin; dsimp only at hpin
           exact hretS.2.2.2 (beq_iff_eq.mp hpin) o ho
         · simp only [setReg, beq_eq_false_iff_ne.mpr hrd, Bool.false_eq_true, ite_false] at ho
@@ -8034,7 +9380,7 @@ theorem step_fieldStorePtr_frameInv {TG : TypeGraph} {FS : FieldSchema TG} {orac
   have hinv_k : FrameInv TG FS fn st := hinv_prefix k (Nat.le_refl k)
   have hinitB : (tr[0]'(ht.nonempty)).blk = 0 := hinit.pc_entry.1
   have hinitI : (tr[0]'(ht.nonempty)).idx = 0 := hinit.pc_entry.2.1
-  obtain ⟨hilt, linCur, linNext, hrunCur, hrunNext, hlinCur, hstepR8, huses⟩ :=
+  obtain ⟨hilt, linCur, linNext, hrunCur, hrunNext, hlinCur, hsbCur, hpbCur, hstepR8, huses⟩ :=
     step_inst_r8_extract hr8 hinv_k hblk hinst
   have huse_recv : checkR8UseOp fn linCur recv = true := huses recv (by rw [hop]; exact List.mem_cons_self ..)
   have huse_val : checkR8UseOp fn linCur val = true := huses val (by rw [hop]; exact List.mem_cons_of_mem _ (List.mem_cons_self ..))
@@ -8042,11 +9388,11 @@ theorem step_fieldStorePtr_frameInv {TG : TypeGraph} {FS : FieldSchema TG} {orac
     operandDominatesInst_to_regDomLoc (hty.inst_ops_dom st.blk blk st.idx inst hblk hinst recv (by rw [hop]; exact List.mem_cons_self ..) |> fun h => hr ▸ h)
   have hval_dom : ∀ r, val = .reg r → RegDomLoc fn r ⟨st.blk, st.idx⟩ := fun r hr =>
     operandDominatesInst_to_regDomLoc (hty.inst_ops_dom st.blk blk st.idx inst hblk hinst val (by rw [hop]; exact List.mem_cons_of_mem _ (List.mem_cons_self ..)) |> fun h => hr ▸ h)
-  have ⟨hu_root, hu_live⟩ := checkR8UseOp_implies_root_pos hdom hreg hty horacle ht hinitB hinitI hk hinv_prefix
-    hlinCur hrecv_dom huse_recv hrecv
+  have ⟨hu_reach, hu_live⟩ := checkR8UseOp_implies_reach hdom hreg hty horacle ht hinitB hinitI hk hinv_prefix
+    hlinCur hsbCur hpbCur hrecv_dom huse_recv hrecv
   have hyv_live : ∀ v, yv = .ptr v → v ∈ st.heap.liveIds := fun v hv =>
-    (checkR8UseOp_implies_root_pos hdom hreg hty horacle ht hinitB hinitI hk hinv_prefix
-      hlinCur hval_dom huse_val (hv ▸ hval)).2
+    (checkR8UseOp_implies_reach hdom hreg hty horacle ht hinitB hinitI hk hinv_prefix
+      hlinCur hsbCur hpbCur hval_dom huse_val (hv ▸ hval)).2
   have hty_fs := hty.inst_ty_ok st.blk blk st.idx inst hblk hinst
   rw [hop] at hty_fs; dsimp only at hty_fs
   obtain ⟨_, T_rx, T_slot, hrx_ty, hslot_ty, hval_sub⟩ := hty_fs
@@ -8084,31 +9430,56 @@ theorem step_fieldStorePtr_frameInv {TG : TypeGraph} {FS : FieldSchema TG} {orac
     cases yv with
     | ptr v' => simp [CoreVal.toHeapVal] at hv; subst hv; exact hyv_live v' rfl
     | null | scalar _ | weak _ => simp [CoreVal.toHeapVal] at hv
-  -- Extract R8 linearity step & `hy_root` + `regRootCount` accounting for `mode`!
+  -- Extract R8 linearity step (`s1`), `severOnWrite`, E4 post-move anchor check, `hy_root`, & `regRootCount` accounting!
   have hall_u : (CoreFunction.instOperands inst.op).all (checkR8UseOp fn linCur) = true := List.all_eq_true.mpr huses
   unfold stepR8Inst at hstepR8
   rw [hall_u] at hstepR8; simp only [Bool.not_true, Bool.false_eq_true, ite_false] at hstepR8
   rw [hop] at hstepR8; dsimp only at hstepR8
   have hlin_and_roots :
-      LinSound fn { st with ownedMult := stepFieldStoreMult fn st.ownedMult val mode } linNext ∧
-      (mode = .move → ∀ v, yv.toHeapVal = Val.ptr v → st.heap.roots v ≥ 1) ∧
-      (∀ o, regRootCount fn st.regs (stepFieldStoreMult fn st.ownedMult val mode) o +
-        (if mode = .move ∧ yv.toHeapVal = Val.ptr o then 1 else 0) =
-        regRootCount fn st.regs st.ownedMult o) := by
+      ∃ s1,
+        linNext = severOnWrite TG FS fn recv slot s1 ∧
+        LinSound fn { st with ownedMult := stepFieldStoreMult fn st.ownedMult val mode } s1 ∧
+        (∀ r < fn.numRegs, fn.stripCopyAliases r = r → ∀ j, s1 r = .borrowed j → ∃ j', linCur r = .borrowed j') ∧
+        (∀ x, fn.isPhiBorrowDef x = true → ∀ j, s1 x ≠ .borrowed j) ∧
+        (mode = .move → fn.maySameObjAlias recv val = true ∨ checkR8UseOp fn s1 recv = true) ∧
+        (mode = .move → ∀ v, yv.toHeapVal = Val.ptr v → st.heap.roots v ≥ 1) ∧
+        (∀ o, regRootCount fn st.regs (stepFieldStoreMult fn st.ownedMult val mode) o +
+          (if mode = .move ∧ yv.toHeapVal = Val.ptr o then 1 else 0) =
+          regRootCount fn st.regs st.ownedMult o) := by
     cases mode with
     | copy =>
-      simp only [Option.some.injEq] at hstepR8; subst hstepR8
-      refine ⟨hlinCur, (fun h => by cases h), fun o => by simp [stepFieldStoreMult]⟩
+      simp only [Option.some.injEq] at hstepR8
+      exact ⟨severAllPhiBorrows fn linCur, hstepR8.symm.trans severAllPhiBorrows_severOnWrite_comm,
+        linSound_severAllPhiBorrows hlinCur,
+        fun _ _ _ j hj => ⟨j, severAllPhiBorrows_borrowed_inv hj⟩,
+        fun x hx j => severAllPhiBorrows_ne_borrowed hx j,
+        (fun h => by cases h), (fun h => by cases h), fun o => by simp [stepFieldStoreMult]⟩
     | move =>
+      let st0 := severAllPhiBorrows fn linCur
+      have hlin0 : LinSound fn st st0 := linSound_severAllPhiBorrows hlinCur
+      have hfinish_move : ∀ s1,
+          (if !(fn.maySameObjAlias recv val || checkR8UseOp fn s1 recv) then none
+           else some (severOnWrite TG FS fn recv slot s1)) = some linNext →
+          linNext = severOnWrite TG FS fn recv slot s1 ∧
+          (fn.maySameObjAlias recv val = true ∨ checkR8UseOp fn s1 recv = true) := by
+        intro s1 h
+        by_cases hc : (fn.maySameObjAlias recv val || checkR8UseOp fn s1 recv) = true
+        · simp only [hc, Bool.not_true, Bool.false_eq_true, ite_false, Option.some.injEq] at h
+          exact ⟨h.symm, Bool.or_eq_true _ _ |>.mp hc⟩
+        · simp only [Bool.eq_false_iff.mpr hc, Bool.not_false, ite_true] at h; cases h
       cases val with
       | constNull =>
-        simp only [Option.some.injEq] at hstepR8; subst hstepR8
         simp only [evalOperand, Option.some.injEq] at hval; subst hval
-        exact ⟨hlinCur, (fun _ _ h => by cases h), fun _ => by simp [stepFieldStoreMult, CoreVal.toHeapVal]⟩
+        obtain ⟨heq, hanc⟩ := hfinish_move st0 hstepR8
+        exact ⟨st0, heq, hlin0, fun _ _ _ j hj => ⟨j, severAllPhiBorrows_borrowed_inv hj⟩,
+          fun x hx j => severAllPhiBorrows_ne_borrowed hx j, fun _ => hanc,
+          (fun _ _ h => by cases h), fun _ => by simp [stepFieldStoreMult, CoreVal.toHeapVal]⟩
       | constScalar _ =>
-        simp only [Option.some.injEq] at hstepR8; subst hstepR8
         simp only [evalOperand, Option.some.injEq] at hval; subst hval
-        exact ⟨hlinCur, (fun _ _ h => by cases h), fun _ => by simp [stepFieldStoreMult, CoreVal.toHeapVal]⟩
+        obtain ⟨heq, hanc⟩ := hfinish_move st0 hstepR8
+        exact ⟨st0, heq, hlin0, fun _ _ _ j hj => ⟨j, severAllPhiBorrows_borrowed_inv hj⟩,
+          fun x hx j => severAllPhiBorrows_ne_borrowed hx j, fun _ => hanc,
+          (fun _ _ h => by cases h), fun _ => by simp [stepFieldStoreMult, CoreVal.toHeapVal]⟩
       | reg r =>
         dsimp only at hstepR8
         have hr_dom := hval_dom r rfl
@@ -8119,14 +9490,29 @@ theorem step_fieldStorePtr_frameInv {TG : TypeGraph} {FS : FieldSchema TG} {orac
         by_cases htr : fn.isTrackedRoot root = true
         · have htr' : fn.isTrackedRoot (fn.stripCopyAliases r) = true := htr
           simp only [htr', ite_true] at hstepR8
-          cases hcl : consumeLinState (linCur root) with
-          | none => dsimp only [root] at hcl; rw [hcl] at hstepR8; cases hstepR8
+          cases hcl : consumeLinState (st0 root) with
+          | none => dsimp only [root, st0] at hcl; rw [hcl] at hstepR8; cases hstepR8
           | some ns =>
-            have hcl' : consumeLinState (linCur (fn.stripCopyAliases r)) = some ns := hcl
-            rw [hcl'] at hstepR8; simp only [Option.some.injEq] at hstepR8; subst hstepR8
-            have ⟨hm_pos, hlin1⟩ := consumeLinState_sound hlinCur hroot_lt hroot_can hcl
+            have hcl' : consumeLinState (severAllPhiBorrows fn linCur (fn.stripCopyAliases r)) = some ns := hcl
+            rw [hcl'] at hstepR8; dsimp only at hstepR8
+            obtain ⟨heq, hanc⟩ := hfinish_move (setLin st0 root ns) hstepR8
+            have ⟨hm_pos, hlin1⟩ := consumeLinState_sound hlin0 hroot_lt hroot_can hcl
             have hroot_val : st.regs root = some yv := hca.symm.trans hval
-            refine ⟨by simpa [stepFieldStoreMult, htr'] using hlin1, ?_, fun o => ?_⟩
+            refine ⟨setLin st0 root ns, heq, by simpa [stepFieldStoreMult, htr'] using hlin1, ?_, ?_, fun _ => hanc, ?_, fun o => ?_⟩
+            · intro x _ _ j hj
+              change (setLin st0 root ns) x = .borrowed j at hj
+              by_cases hxr : x = root
+              · subst hxr; simp only [setLin, beq_self_eq_true, ite_true] at hj
+                exact ⟨j + 1, severAllPhiBorrows_borrowed_inv (consumeLinState_borrowed_inv (hj ▸ hcl))⟩
+              · simp only [setLin, beq_eq_false_iff_ne.mpr hxr, Bool.false_eq_true, ite_false] at hj
+                exact ⟨j, severAllPhiBorrows_borrowed_inv hj⟩
+            · intro x hx j hj
+              change (setLin st0 root ns) x = .borrowed j at hj
+              by_cases hxr : x = root
+              · subst hxr; simp only [setLin, beq_self_eq_true, ite_true] at hj
+                exact severAllPhiBorrows_ne_borrowed hx (j + 1) (consumeLinState_borrowed_inv (hj ▸ hcl))
+              · simp only [setLin, beq_eq_false_iff_ne.mpr hxr, Bool.false_eq_true, ite_false] at hj
+                exact severAllPhiBorrows_ne_borrowed hx j hj
             · intro _ v hv
               have hyv_p : yv = .ptr v := by
                 cases yv with | ptr v' => simp [CoreVal.toHeapVal] at hv; subst hv; rfl | _ => simp [CoreVal.toHeapVal] at hv
@@ -8143,7 +9529,8 @@ theorem step_fieldStorePtr_frameInv {TG : TypeGraph} {FS : FieldSchema TG} {orac
                   cases yv with | ptr v' => intro h; exact hyv_o (congrArg CoreVal.ptr (Val.ptr.inj h)) | _ => intro h; cases h
                 simp [hne_r, hne_hv] at hdec ⊢; omega
         · have htrF : fn.isTrackedRoot (fn.stripCopyAliases r) = false := Bool.eq_false_iff.mpr htr
-          simp only [htrF, Bool.false_eq_true, ite_false, Option.some.injEq] at hstepR8; subst hstepR8
+          simp only [htrF, Bool.false_eq_true, ite_false] at hstepR8
+          obtain ⟨heq, hanc⟩ := hfinish_move st0 hstepR8
           have hyv_not_ptr : ∀ o, yv ≠ .ptr o := fun o ho => by
             have htrT := ptr_eval_implies_trackedRoot hreg hinv_k hr_dom.1 hca (ho ▸ hval)
             rw [htrT] at htrF; cases htrF
@@ -8151,9 +9538,13 @@ theorem step_fieldStorePtr_frameInv {TG : TypeGraph} {FS : FieldSchema TG} {orac
             cases yv with
             | ptr v' => exact hyv_not_ptr v' rfl
             | null | scalar _ | weak _ => simp [CoreVal.toHeapVal] at ho
-          refine ⟨by simpa [stepFieldStoreMult, htrF] using hlinCur,
+          refine ⟨st0, heq, by simpa [stepFieldStoreMult, htrF] using hlin0,
+                  fun _ _ _ j hj => ⟨j, severAllPhiBorrows_borrowed_inv hj⟩,
+                  fun x hx j => severAllPhiBorrows_ne_borrowed hx j,
+                  fun _ => hanc,
                   fun _ v hv => absurd hv (hyv_hv_not_ptr v),
                   fun o => by simp [stepFieldStoreMult, htrF, hyv_hv_not_ptr o]⟩
+  obtain ⟨s1, hlinNext_eq, hlin_s1, hs1_bor_inv, hs1_nphi, hmove_anchor, hmove_root, hm_roots⟩ := hlin_and_roots
   -- Prove `WF TG heap'` and `WeakFlagFwd heap'` for BOTH `.elide` and `.barrier`!
   let heap' := stepFieldStorePtrHeap TG em st.heap u slot yv mode ann
   have hwf_and_flag : WF TG heap' ∧ WeakFlagFwd heap' := by
@@ -8168,22 +9559,82 @@ theorem step_fieldStorePtr_frameInv {TG : TypeGraph} {FS : FieldSchema TG} {orac
       obtain ⟨w, rfl⟩ := hann_elide
       have hwit := hr8.elide_witness_ok st.blk blk st.idx inst linCur recv slot val mode w hblk hinst hrunCur hop
       have hev := checked_witness_implies_acyclicEvidence hdom hreg hty horacle ht hinit hk hinv_prefix
-        hlinCur hblk hinst hop hrecv hval huse_recv huse_val hwit
+        hlinCur hsbCur hpbCur hblk hinst hop hrecv hval huse_recv huse_val hwit
       cases mode with
       | copy =>
         exact ⟨theorem_2_3_storeCopy_elide_preserves_wf hinv_k.wf hru hslot_mem hyv_heap_live hcompat hev,
                execStoreCopy_weakFlagFwd hinv_k.weak_flag⟩
       | move =>
-        exact ⟨theorem_2_3_storeMove_elide_preserves_wf hinv_k.wf hru hslot_mem (hlin_and_roots.2.1 rfl) hcompat hev,
+        exact ⟨theorem_2_3_storeMove_elide_preserves_wf hinv_k.wf hru hslot_mem (hmove_root rfl) hcompat hev,
                execStoreMove_weakFlagFwd hinv_k.weak_flag⟩
     | barrier =>
-      have he4 := r8_guarantees_E4_receiver_anchor (mode := mode) (y := yv.toHeapVal) hru hslot_mem hu_root
       cases mode with
       | copy =>
+        have hanchor_e4 : SafeState.Reach_heap TG (micro1_copy st.heap yv.toHeapVal) u := by
+          obtain ⟨hu_l, w, hw_r, hw_reach⟩ := hu_reach
+          have hmc : (micro1_copy st.heap yv.toHeapVal).liveIds = st.heap.liveIds ∧
+              (micro1_copy st.heap yv.toHeapVal).roots = st.heap.roots ∧
+              ∀ e ∈ (st.heap.G_heap TG).edges, e ∈ ((micro1_copy st.heap yv.toHeapVal).G_heap TG).edges := by
+            unfold micro1_copy; cases yv.toHeapVal with
+            | null | scalar => exact ⟨rfl, rfl, fun _ h => h⟩
+            | ptr v =>
+              dsimp only; cases hv : st.heap.heap v with
+              | none => exact ⟨rfl, rfl, fun _ h => h⟩
+              | some rv =>
+                dsimp only; cases rv.immortal with
+                | true => exact ⟨rfl, rfl, fun _ h => h⟩
+                | false =>
+                  exact ⟨rfl, rfl, fun e he => (SafeState.setRc_G_heap_edges TG st.heap v (rv.rc + 1) e).mpr he⟩
+          exact ⟨by change u ∈ (micro1_copy st.heap yv.toHeapVal).liveIds; rw [hmc.1]; exact hu_l,
+            w, by unfold SafeState.rootSupp; rw [hmc.2.1]; exact hw_r,
+            reach_preserved_of_edges_ne_target hw_reach (fun e he _ => hmc.2.2 e he)⟩
+        have he4 := r8_guarantees_E4_receiver_anchor_of_reach (mode := .copy) (y := yv.toHeapVal) hru hslot_mem (Or.inr hanchor_e4)
         exact ⟨execStoreCopy_barrier_preserves_wf hinv_k.wf hru hslot_mem hyv_heap_live hcompat he4,
                execStoreCopy_weakFlagFwd hinv_k.weak_flag⟩
       | move =>
-        exact ⟨execStoreMove_barrier_preserves_wf hinv_k.wf hru hslot_mem (hlin_and_roots.2.1 rfl) hcompat he4,
+        have hanchor_e4 : (StoreMode.move = .move ∧ yv.toHeapVal = Val.ptr u) ∨
+            SafeState.Reach_heap TG (micro1_move st.heap yv.toHeapVal) u := by
+          rcases hmove_anchor rfl with hsame | huse1
+          · left
+            have heq := maySameObjAlias_eval_eq hdom hreg hty ht hinitB hinitI hk hrecv_dom hval_dom hsame
+            rw [hrecv, hval] at heq; cases heq
+            exact ⟨rfl, rfl⟩
+          · right
+            have hm1_le : ∀ r < fn.numRegs, stepFieldStoreMult fn st.ownedMult val .move r ≤ st.ownedMult r := by
+              intro r _
+              unfold stepFieldStoreMult; cases val with
+              | constNull | constScalar _ => exact Nat.le_refl _
+              | reg vr =>
+                dsimp only; split
+                · unfold decMult; by_cases hrv : r = fn.stripCopyAliases vr
+                  · subst hrv; simp
+                  · simp [beq_eq_false_iff_ne.mpr hrv]
+                · exact Nat.le_refl _
+            have hsb_s1 : SlotBorrowSound fn st s1 := fun r hr hcan ⟨j, hj⟩ bRecv bSlot hsbR o ho =>
+              hsbCur r hr hcan (hs1_bor_inv r hr hcan j hj) bRecv bSlot hsbR o ho
+            have hpb_s1 : PhiBorrowSoundWithMult TG fn st (stepFieldStoreMult fn st.ownedMult val .move) s1 :=
+              fun r _ _ hphi h0 _ _ => absurd h0 (hs1_nphi r hphi 0)
+            obtain ⟨w, hw_pos, hw_reach, _⟩ := checkR8UseOp_implies_reach_with_mult hdom hreg hty horacle ht hinitB hinitI hk hinv_prefix
+              hm1_le hlin_s1 hsb_s1 hpb_s1 hrecv_dom huse1 hrecv
+            have hroots1 : (micro1_move st.heap yv.toHeapVal).roots w ≥ 1 := by
+              have hmr := hm_roots w
+              have hp := hinv_k.root_partition w
+              dsimp only [st] at hmr hp hw_pos ⊢
+              unfold micro1_move; cases hv : yv.toHeapVal with
+              | null | scalar => simp [hv] at hmr ⊢; omega
+              | ptr v =>
+                dsimp only [SafeState.decRoot]
+                by_cases hvw : w = v
+                · subst hvw; simp [hv] at hmr ⊢; omega
+                · have hne : Val.ptr v ≠ Val.ptr w := fun h => hvw (Val.ptr.inj h).symm
+                  simp [hv, hvw, hne] at hmr ⊢; omega
+            have hlive1 : u ∈ (micro1_move st.heap yv.toHeapVal).liveIds := by
+              unfold micro1_move; cases yv.toHeapVal <;> exact hu_live
+            have hg1 : (micro1_move st.heap yv.toHeapVal).G_heap TG = st.heap.G_heap TG := by
+              unfold micro1_move; cases yv.toHeapVal <;> rfl
+            exact ⟨hlive1, w, hroots1, hg1 ▸ hw_reach⟩
+        have he4 := r8_guarantees_E4_receiver_anchor_of_reach (mode := .move) (y := yv.toHeapVal) hru hslot_mem hanchor_e4
+        exact ⟨execStoreMove_barrier_preserves_wf hinv_k.wf hru hslot_mem (hmove_root rfl) hcompat he4,
                execStoreMove_weakFlagFwd hinv_k.weak_flag⟩
   -- Unified monotonicity properties of `heap'` via `micro4_5_mono_props`!
   have hheap_props :
@@ -8194,7 +9645,8 @@ theorem step_fieldStorePtr_frameInv {TG : TypeGraph} {FS : FieldSchema TG} {orac
         ∃ wr, st.heap.weakCB cb = some wr ∧ wr.target = some o) ∧
       (∀ o r', heap'.heap o = some r' →
         ∃ r, st.heap.heap o = some r ∧ r'.ty = r.ty ∧
-          ∀ s hv, r'.slots s = some hv → (o = u ∧ s = slot ∧ hv = yv.toHeapVal) ∨ r.slots s = some hv) := by
+          (∀ s, (o ≠ u ∨ s ≠ slot) → r'.slots s = r.slots s) ∧
+          (∀ s hv, r'.slots s = some hv → (o = u ∧ s = slot ∧ hv = yv.toHeapVal) ∨ r.slots s = some hv)) := by
     have hcore : ∀ (s1 : SafeState),
         s1.liveIds = st.heap.liveIds →
         (∀ o, s1.roots o + (if mode = .move ∧ yv.toHeapVal = Val.ptr o then 1 else 0) = st.heap.roots o) →
@@ -8210,7 +9662,8 @@ theorem step_fieldStorePtr_frameInv {TG : TypeGraph} {FS : FieldSchema TG} {orac
           ∃ wr, st.heap.weakCB cb = some wr ∧ wr.target = some o) ∧
         (∀ o r', sf.heap o = some r' →
           ∃ r, st.heap.heap o = some r ∧ r'.ty = r.ty ∧
-            ∀ s hv, r'.slots s = some hv → (o = u ∧ s = slot ∧ hv = yv.toHeapVal) ∨ r.slots s = some hv) := by
+            (∀ s, (o ≠ u ∨ s ≠ slot) → r'.slots s = r.slots s) ∧
+            (∀ s hv, r'.slots s = some hv → (o = u ∧ s = slot ∧ hv = yv.toHeapVal) ∨ r.slots s = some hv)) := by
       intro s1 hs1_l hs1_r hs1_wi hs1_wc hs1_h zOld pol
       have h45 := micro4_5_mono_props (TG := TG) (micro3_overwrite s1 u slot yv.toHeapVal) zOld u yv.toHeapVal pol
       refine ⟨fun o ho => hs1_l ▸ h45.1 o ho, fun o => by rw [h45.2.1]; exact hs1_r o,
@@ -8225,14 +9678,17 @@ theorem step_fieldStorePtr_frameInv {TG : TypeGraph} {FS : FieldSchema TG} {orac
           | some r1 =>
             simp only [ite_true, hsu, Option.map_some, Option.some.injEq] at hr3; subst hr3
             obtain ⟨r0, hr0, ht1, hsl1⟩ := hs1_h o r1 hsu
-            refine ⟨r0, hr0, ht3.trans ht1, fun s hv hvs => ?_⟩
-            rw [hsl3] at hvs
-            by_cases hss : s = slot
-            · subst hss; simp only [ite_true, Option.some.injEq] at hvs; exact Or.inl ⟨rfl, rfl, hvs.symm⟩
-            · simp only [hss, ite_false] at hvs; exact Or.inr (hsl1 ▸ hvs)
+            refine ⟨r0, hr0, ht3.trans ht1, fun s hne => ?_, fun s hv hvs => ?_⟩
+            · rw [hsl3]; rcases hne with hne | hne
+              · exact absurd rfl hne
+              · simp only [hne, ite_false]; rw [hsl1]
+            · rw [hsl3] at hvs
+              by_cases hss : s = slot
+              · subst hss; simp only [ite_true, Option.some.injEq] at hvs; exact Or.inl ⟨rfl, rfl, hvs.symm⟩
+              · simp only [hss, ite_false] at hvs; exact Or.inr (hsl1 ▸ hvs)
         · simp only [hou, ite_false] at hr3
           obtain ⟨r0, hr0, ht1, hsl1⟩ := hs1_h o r3 hr3
-          exact ⟨r0, hr0, ht3.trans ht1, fun s hv hvs => Or.inr (hsl1 ▸ hsl3 ▸ hvs)⟩
+          exact ⟨r0, hr0, ht3.trans ht1, fun s _ => by rw [hsl3, hsl1], fun s hv hvs => Or.inr (hsl1 ▸ hsl3 ▸ hvs)⟩
     unfold heap' stepFieldStorePtrHeap
     cases mode with
     | copy =>
@@ -8273,7 +9729,7 @@ theorem step_fieldStorePtr_frameInv {TG : TypeGraph} {FS : FieldSchema TG} {orac
       · intro o; unfold micro1_move; cases hv : yv.toHeapVal with
         | null | scalar => simp
         | ptr v =>
-          have hpos := hlin_and_roots.2.1 rfl v hv
+          have hpos := hmove_root rfl v hv
           dsimp only [SafeState.decRoot]
           by_cases hov : o = v
           · subst hov; simp; omega
@@ -8283,14 +9739,20 @@ theorem step_fieldStorePtr_frameInv {TG : TypeGraph} {FS : FieldSchema TG} {orac
       · intro o r1 hr1; exact ⟨r1, by unfold micro1_move at hr1; cases hv : yv.toHeapVal <;> rw [hv] at hr1 <;> exact hr1, rfl, rfl⟩
   have hsurv_ty : ∀ o r r', st.heap.heap o = some r → heap'.heap o = some r' → r'.ty = r.ty := by
     intro o r r' hr hr'
-    obtain ⟨r0, hr0, hty0, _⟩ := hheap_props.2.2.2.2 o r' hr'
+    obtain ⟨r0, hr0, hty0, _, _⟩ := hheap_props.2.2.2.2 o r' hr'
     rw [hr] at hr0; cases hr0; exact hty0
   refine {
     wf := hwf_and_flag.1
     weak_flag := hwf_and_flag.2
     heap_slots_typed := fun o r' s hv T_s ho' hslotT hr's => ?_
     pc_valid := ⟨blk, hblk, hilt⟩
-    lin_sound := ⟨linNext, hrunNext, hlin_and_roots.1⟩
+    lin_sound := ⟨linNext, hrunNext, hlinNext_eq ▸ linSound_severOnWrite hlin_s1 recv slot,
+      hlinNext_eq ▸ slotBorrowSound_of_slotWrite hreg hty hinv_k hsbCur rfl hrx_ty hru hsub_u hs1_bor_inv
+        (fun o r' hr' => let ⟨r0, hr0, _, hneq, _⟩ := hheap_props.2.2.2.2 o r' hr'; ⟨r0, hr0, hneq⟩),
+      fun r _ hcan hphi h0 _ _ => by
+        rw [hlinNext_eq] at h0; unfold severOnWrite at h0
+        rw [isPhiBorrowDef_slotBorrowOf_none hcan hphi] at h0
+        exact absurd h0 (hs1_nphi r hphi 0)⟩
     fresh_bounds := ⟨fun o ho => hinv_k.fresh_bounds.1 o (hheap_props.1 o ho),
                      fun cb hcb => hinv_k.fresh_bounds.2 cb (hheap_props.2.2.1 ▸ hcb)⟩
     regs_bounded := hinv_k.regs_bounded
@@ -8299,7 +9761,7 @@ theorem step_fieldStorePtr_frameInv {TG : TypeGraph} {FS : FieldSchema TG} {orac
       dsimp only
       have h1 := hheap_props.2.1 o
       dsimp only [st, heap'] at h1
-      have h2 := hlin_and_roots.2.2 o
+      have h2 := hm_roots o
       dsimp only [st] at h2
       have h3 := hinv_k.root_partition o
       dsimp only [st] at h3
@@ -8317,7 +9779,7 @@ theorem step_fieldStorePtr_frameInv {TG : TypeGraph} {FS : FieldSchema TG} {orac
     ret_ty_ok := fun rv0 hrv0 _ _ => by rw [hret] at hrv0; cases hrv0
   }
   -- Discharge `heap_slots_typed` for `heap'`!
-  obtain ⟨r0, hr0, hty0, hslots0⟩ := hheap_props.2.2.2.2 o r' ho'
+  obtain ⟨r0, hr0, hty0, _, hslots0⟩ := hheap_props.2.2.2.2 o r' ho'
   rcases hslots0 s hv hr's with ⟨rfl, rfl, rfl⟩ | hrs0
   · rw [hru] at hr0; cases hr0
     have hT_eq : T_s = T_slot := Option.some.inj ((hty0 ▸ hslotT).symm.trans hslot_ru)
@@ -8444,8 +9906,10 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
       inst.dst = some dst → (∀ fid args abi, inst.op ≠ .call fid args abi) → fn.isExtPinnedBorrowDef dst = false := by
     intro blk inst dst hblk hinst hdst hnc
     have hdef := (hreg.inst_dst_ok _ blk _ inst dst hblk hinst hdst).2.1
-    unfold CoreFunction.isExtPinnedBorrowDef CoreFunction.getInst?
-    rw [hdef]; dsimp only; rw [hblk]; dsimp only; rw [hinst]; dsimp only
+    have hnbp : fn.extPinnedBPs.contains dst = false :=
+      extPinnedBPs_contains_false_of_not_blockParam (fun _ _ h => by rw [hdef] at h; cases h)
+    unfold CoreFunction.isExtPinnedBorrowDef CoreFunction.isDirectExtPinnedDef CoreFunction.getInst?
+    rw [hnbp, hdef]; simp only [Bool.or_false]; rw [hblk]; dsimp only; rw [hinst]; dsimp only
     cases hop : inst.op with
     | call fid args abi => exact absurd hop (hnc fid args abi)
     | _ => rfl
@@ -8453,10 +9917,12 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
   generalize hnext_eq : tr[k + 1] = stNext at hstep ⊢
   cases hstep with
   | @alloc blk inst dst ty hret hblk hinst hop hdst hfresh =>
-    obtain ⟨hilt, linCur, linNext, _, hrunNext, hlinCur, hstepR8, huses⟩ :=
+    obtain ⟨hilt, linCur, linNext, _, hrunNext, hlinCur, hsbCur, hpbCur, hstepR8, huses⟩ :=
       step_inst_r8_extract hr8 hinv_k hblk hinst
-    have ⟨hdst_lt, _, hdst_ty, hdst_can⟩ :=
+    have ⟨hdst_lt, hdst_def, hdst_ty, hdst_can⟩ :=
       dst_canon_of_not_copy hreg hblk hinst hdst (fun s h => by rw [hop] at h; cases h)
+    have hdst_nbfl : fn.slotBorrowOf dst = none :=
+      slotBorrowOf_none_of_inst_ne hdst_can hdst_def hblk hinst (fun _ _ h => by rw [hop] at h; cases h)
     have hty_a := hty.inst_ty_ok _ blk _ inst hblk hinst
     rw [hop] at hty_a; dsimp only at hty_a
     have hdst_nom : fn.regTy dst = .nominal ty := hdst_ty.trans hty_a.2
@@ -8487,7 +9953,19 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
       weak_flag := hflag'
       heap_slots_typed := fun o r' s hv T_s ho' hslotT hr's => ?_
       pc_valid := ⟨blk, hblk, hilt⟩
-      lin_sound := ⟨setLin linCur dst (.owned 1), hrunNext, fun r hr hrc => ?_⟩
+      lin_sound := ⟨setLin (severOnDef fn dst linCur) dst (.owned 1), hrunNext, fun r hr hrc => ?_,
+        slotBorrowSound_of_setReg_nonSlotBorrow hreg hty hinv_k hsbCur hdst_nbfl rfl (fun _ _ _ j hj => ⟨j, hj⟩)
+          (fun u ru' hu_lt hru' => by
+            have hne : u ≠ (tr[k]'hk_lt).nextObj := Nat.ne_of_lt hu_lt
+            simp only [execAlloc, hne, ite_false] at hru'; exact ⟨ru', hru', rfl⟩),
+        phiBorrowSound_of_setReg_mono hreg hblk hinst hdst hpbCur rfl rfl
+          (fun w => by
+            rw [regRootCount_setReg_zeroMult fn _ _ hdst_lt hdst_can hm0 (.ptr (tr[k]'hk_lt).nextObj) 1 w]
+            exact Nat.le_add_right _ _)
+          (fun x hx => List.mem_cons_of_mem _ hx)
+          (g_heap_edges_mono_of_surv (fun x hx => List.mem_cons_of_mem _ hx) (fun u ru hru => by
+            have hne : u ≠ (tr[k]'hk_lt).nextObj := fun h => hfresh (h ▸ ((tr[k]'hk_lt).heap.heap_dom u).mp (by simp [hru]))
+            exact ⟨ru, by simp [execAlloc, hne, hru], rfl, rfl⟩))⟩
       fresh_bounds := ⟨fun o ho => ?_, hinv_k.fresh_bounds.2⟩
       regs_bounded := ⟨fun r hr o hro => ?_, fun r hr cb hcb => ?_⟩
       weakTys_ok := weakTys_ok_of_surv hinv_k.weakTys_ok hwf' hsurv_ty (fun _ wr' _ h1 h2 => ⟨wr', h1, h2⟩)
@@ -8525,7 +10003,7 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
       by_cases hrd : r = dst
       · subst hrd; simp [setMult, setLin, LinMultMatch]
       · simp only [setMult, setLin, beq_eq_false_iff_ne.mpr hrd, Bool.false_eq_true, ite_false]
-        exact hlinCur r hr hrc
+        exact linSound_severOnDef hlinCur dst r hr hrc
     · -- `fresh_bounds.1`
       rcases List.mem_cons.mp ho with rfl | hmem
       · exact Nat.lt_succ_self _
@@ -8580,7 +10058,7 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
       · simp only [setReg, beq_eq_false_iff_ne.mpr hrd, Bool.false_eq_true, ite_false] at hcb
         exact hinv_k.regs_weak_ty r hr cb hcb
   | @copy blk inst dst src v hret hblk hinst hop hdst heval =>
-    obtain ⟨hilt, linCur, linNext, _, hrunNext, hlinCur, hstepR8, huses⟩ :=
+    obtain ⟨hilt, linCur, linNext, _, hrunNext, hlinCur, hsbCur, hpbCur, hstepR8, huses⟩ :=
       step_inst_r8_extract hr8 hinv_k hblk hinst
     have hall_u : (CoreFunction.instOperands inst.op).all (checkR8UseOp fn linCur) = true := List.all_eq_true.mpr huses
     unfold stepR8Inst at hstepR8
@@ -8636,7 +10114,51 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
       weak_flag := hinv_k.weak_flag
       heap_slots_typed := hinv_k.heap_slots_typed
       pc_valid := ⟨blk, hblk, hilt⟩
-      lin_sound := ⟨linCur, hrunNext, hlinCur⟩
+      lin_sound := ⟨linCur, hrunNext, hlinCur, fun r hr hcan hbor bRecv bSlot hsbR o ho => by
+        have hbRecv_can := (slotBorrowOf_recv_lt hreg hty hr hsbR).2
+        have hne_both : r ≠ dst ∧ bRecv ≠ dst := by
+          cases src with
+          | reg s =>
+            have hstep_c : fn.stepCopyAlias dst = some s := by
+              unfold CoreFunction.stepCopyAlias CoreFunction.getInst?
+              rw [hdst_def]; dsimp only; rw [hblk]; dsimp only; rw [hinst]; dsimp only; rw [hop]
+            have hnc : fn.stripCopyAliases dst ≠ dst := fun heq => by
+              have hnone := hreg.copy_root_not_copy dst hdst_lt
+              rw [heq, hstep_c] at hnone; cases hnone
+            exact ⟨fun h => hnc (h ▸ hcan), fun h => hnc (h ▸ hbRecv_can)⟩
+          | constNull =>
+            simp only [evalOperand, Option.some.injEq] at heval; subst heval
+            have hne_r : r ≠ dst := fun h => by subst h; simp [setReg] at ho
+            have hne_b : bRecv ≠ dst := fun h => by
+              subst h
+              have hbf := beq_eq_false_iff_ne.mpr hne_r
+              simp only [setReg, hbf, Bool.false_eq_true, ite_false] at ho
+              obtain ⟨u, hu, _⟩ := hsbCur r hr hcan hbor bRecv bSlot hsbR o ho
+              have hstr := hinv_k.regs_ptr_strong bRecv hdst_lt u hu
+              rw [hdst_ty, hty_c.2] at hstr; simp [CoreFunction.opTy, StaticTy.isStrongPtr] at hstr
+            exact ⟨hne_r, hne_b⟩
+          | constScalar n =>
+            simp only [evalOperand, Option.some.injEq] at heval; subst heval
+            have hne_r : r ≠ dst := fun h => by subst h; simp [setReg] at ho
+            have hne_b : bRecv ≠ dst := fun h => by
+              subst h
+              have hbf := beq_eq_false_iff_ne.mpr hne_r
+              simp only [setReg, hbf, Bool.false_eq_true, ite_false] at ho
+              obtain ⟨u, hu, _⟩ := hsbCur r hr hcan hbor bRecv bSlot hsbR o ho
+              have hstr := hinv_k.regs_ptr_strong bRecv hdst_lt u hu
+              rw [hdst_ty, hty_c.2] at hstr; simp [CoreFunction.opTy, StaticTy.isStrongPtr] at hstr
+            exact ⟨hne_r, hne_b⟩
+        have hbf_r := beq_eq_false_iff_ne.mpr hne_both.1
+        have hbf_b := beq_eq_false_iff_ne.mpr hne_both.2
+        simp only [setReg, hbf_r, Bool.false_eq_true, ite_false] at ho
+        obtain ⟨u, hu, hsu⟩ := hsbCur r hr hcan hbor bRecv bSlot hsbR o ho
+        exact ⟨u, by simp only [setReg, hbf_b, Bool.false_eq_true, ite_false]; exact hu, hsu⟩,
+        phiBorrowSound_of_mono_step hpbCur rfl
+          (fun r _ hcan hphi => by
+            have hne := isPhiBorrowDef_ne_inst_dst hreg hblk hinst hdst hcan hphi
+            exact ⟨by simp [setReg, beq_eq_false_iff_ne.mpr hne], id⟩)
+          (fun w => by rw [hroot_eq w]; exact Nat.le_refl _)
+          (fun _ h => h) (fun _ h => h)⟩
       fresh_bounds := hinv_k.fresh_bounds
       regs_bounded := ⟨fun r hr o hro => ?_, fun r hr cb hcb => ?_⟩
       weakTys_ok := hinv_k.weakTys_ok
@@ -8691,10 +10213,12 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
       · simp only [setReg, beq_eq_false_iff_ne.mpr hrd, Bool.false_eq_true, ite_false] at hcb
         exact hinv_k.regs_weak_ty r hr cb hcb
   | @move blk inst dst src v hret hblk hinst hop hdst heval =>
-    obtain ⟨hilt, linCur, linNext, _, hrunNext, hlinCur, hstepR8, huses⟩ :=
+    obtain ⟨hilt, linCur, linNext, _, hrunNext, hlinCur, hsbCur, _, hstepR8, huses⟩ :=
       step_inst_r8_extract hr8 hinv_k hblk hinst
     have ⟨hdst_lt, hdst_def, hdst_ty, hdst_can⟩ :=
       dst_canon_of_not_copy hreg hblk hinst hdst (fun s h => by rw [hop] at h; cases h)
+    have hdst_nbfl : fn.slotBorrowOf dst = none :=
+      slotBorrowOf_none_of_inst_ne hdst_can hdst_def hblk hinst (fun _ _ h => by rw [hop] at h; cases h)
     have hty_m := hty.inst_ty_ok _ blk _ inst hblk hinst
     rw [hop] at hty_m; dsimp only at hty_m
     have hsrc_dom : ∀ r, src = .reg r → RegDomLoc fn r ⟨(tr[k]'hk_lt).blk, (tr[k]'hk_lt).idx⟩ := fun r hr =>
@@ -8705,22 +10229,28 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
     rw [hall_u] at hstepR8; simp only [Bool.not_true, Bool.false_eq_true, ite_false] at hstepR8
     rw [hop, hdst] at hstepR8; dsimp only at hstepR8
     -- Step 1: Analyze intermediate consumption `st1` & `m1`
+    let st0 := severAllPhiBorrows fn linCur
+    have hlin0 : LinSound fn (tr[k]'hk_lt) st0 := linSound_severAllPhiBorrows hlinCur
     let m1 := match src with
       | .reg r => let root := fn.stripCopyAliases r; if fn.isTrackedRoot root then decMult (tr[k]'hk_lt).ownedMult root else (tr[k]'hk_lt).ownedMult
       | _ => (tr[k]'hk_lt).ownedMult
     have hst1_sound : ∃ s1,
-        (if inst.dstTy.isStrongPtr then if canDefineOwned s1 dst then some (setLin s1 dst (.owned 1)) else none
-         else if canDefineNonOwned s1 dst then some (setLin s1 dst .uninit) else none) = some linNext ∧
+        (if inst.dstTy.isStrongPtr then if canDefineOwned s1 dst then some (setLin (severOnDef fn dst s1) dst (.owned 1)) else none
+         else if canDefineNonOwned s1 dst then some (setLin (severOnDef fn dst s1) dst .uninit) else none) = some linNext ∧
         LinSound fn { tr[k]'hk_lt with ownedMult := m1 } s1 ∧
+        (∀ r < fn.numRegs, fn.stripCopyAliases r = r → ∀ j, s1 r = .borrowed j → ∃ j', linCur r = .borrowed j') ∧
+        (∀ x, fn.isPhiBorrowDef x = true → ∀ j, s1 x ≠ .borrowed j) ∧
         (∀ o, regRootCount fn (tr[k]'hk_lt).regs m1 o + (if v = .ptr o then 1 else 0) =
           regRootCount fn (tr[k]'hk_lt).regs (tr[k]'hk_lt).ownedMult o) := by
       cases src with
       | constNull =>
         simp only [evalOperand, Option.some.injEq] at heval; subst heval
-        exact ⟨linCur, hstepR8, hlinCur, fun _ => by simp [m1]⟩
+        exact ⟨st0, hstepR8, hlin0, fun _ _ _ j hj => ⟨j, severAllPhiBorrows_borrowed_inv hj⟩,
+          fun x hx j => severAllPhiBorrows_ne_borrowed hx j, fun _ => by simp [m1]⟩
       | constScalar _ =>
         simp only [evalOperand, Option.some.injEq] at heval; subst heval
-        exact ⟨linCur, hstepR8, hlinCur, fun _ => by simp [m1]⟩
+        exact ⟨st0, hstepR8, hlin0, fun _ _ _ j hj => ⟨j, severAllPhiBorrows_borrowed_inv hj⟩,
+          fun x hx j => severAllPhiBorrows_ne_borrowed hx j, fun _ => by simp [m1]⟩
       | reg r =>
         dsimp only at hstepR8
         have hr_dom := hsrc_dom r rfl
@@ -8731,27 +10261,44 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
         by_cases htr : fn.isTrackedRoot root = true
         · have htr' : fn.isTrackedRoot (fn.stripCopyAliases r) = true := htr
           simp only [htr', ite_true] at hstepR8
-          cases hcl : consumeLinState (linCur root) with
-          | none => dsimp only [root] at hcl; rw [hcl] at hstepR8; cases hstepR8
+          cases hcl : consumeLinState (st0 root) with
+          | none => dsimp only [root, st0] at hcl; rw [hcl] at hstepR8; cases hstepR8
           | some ns =>
-            have hcl' : consumeLinState (linCur (fn.stripCopyAliases r)) = some ns := hcl
+            have hcl' : consumeLinState (severAllPhiBorrows fn linCur (fn.stripCopyAliases r)) = some ns := hcl
             rw [hcl'] at hstepR8; dsimp only at hstepR8
-            have ⟨hm_pos, hlin1⟩ := consumeLinState_sound hlinCur hroot_lt hroot_can hcl
+            have ⟨hm_pos, hlin1⟩ := consumeLinState_sound hlin0 hroot_lt hroot_can hcl
             have hroot_val : (tr[k]'hk_lt).regs root = some v := hca.symm.trans heval
-            refine ⟨setLin linCur root ns, hstepR8, by simpa [m1, htr'] using hlin1, fun o => ?_⟩
-            have hdec := regRootCount_decMult fn (tr[k]'hk_lt).regs (tr[k]'hk_lt).ownedMult hroot_lt hroot_can hm_pos o
-            simp only [m1, htr', ite_true]
-            by_cases hvo : v = .ptr o
-            · subst hvo; simp [hroot_val] at hdec ⊢; omega
-            · have hne : (tr[k]'hk_lt).regs root ≠ some (.ptr o) := by rw [hroot_val]; intro h; exact hvo (Option.some.inj h)
-              simp [hne, hvo] at hdec ⊢; omega
+            refine ⟨setLin st0 root ns, hstepR8, by simpa [m1, htr'] using hlin1, ?_, ?_, fun o => ?_⟩
+            · intro x _ _ j hj
+              change (setLin st0 root ns) x = .borrowed j at hj
+              by_cases hxr : x = root
+              · subst hxr; simp only [setLin, beq_self_eq_true, ite_true] at hj
+                exact ⟨j + 1, severAllPhiBorrows_borrowed_inv (consumeLinState_borrowed_inv (hj ▸ hcl))⟩
+              · simp only [setLin, beq_eq_false_iff_ne.mpr hxr, Bool.false_eq_true, ite_false] at hj
+                exact ⟨j, severAllPhiBorrows_borrowed_inv hj⟩
+            · intro x hx j hj
+              change (setLin st0 root ns) x = .borrowed j at hj
+              by_cases hxr : x = root
+              · subst hxr; simp only [setLin, beq_self_eq_true, ite_true] at hj
+                exact severAllPhiBorrows_ne_borrowed hx (j + 1) (consumeLinState_borrowed_inv (hj ▸ hcl))
+              · simp only [setLin, beq_eq_false_iff_ne.mpr hxr, Bool.false_eq_true, ite_false] at hj
+                exact severAllPhiBorrows_ne_borrowed hx j hj
+            · have hdec := regRootCount_decMult fn (tr[k]'hk_lt).regs (tr[k]'hk_lt).ownedMult hroot_lt hroot_can hm_pos o
+              simp only [m1, htr', ite_true]
+              by_cases hvo : v = .ptr o
+              · subst hvo; simp [hroot_val] at hdec ⊢; omega
+              · have hne : (tr[k]'hk_lt).regs root ≠ some (.ptr o) := by rw [hroot_val]; intro h; exact hvo (Option.some.inj h)
+                simp [hne, hvo] at hdec ⊢; omega
         · have htrF : fn.isTrackedRoot (fn.stripCopyAliases r) = false := Bool.eq_false_iff.mpr htr
           simp only [htrF, Bool.false_eq_true, ite_false] at hstepR8
           have hv_np : ∀ o, v ≠ .ptr o := fun o ho => by
             have htrT := ptr_eval_implies_trackedRoot hreg hinv_k hr_dom.1 hca (ho ▸ heval)
             rw [htrT] at htrF; cases htrF
-          exact ⟨linCur, hstepR8, by simpa [m1, htrF] using hlinCur, fun o => by simp [m1, htrF, hv_np o]⟩
-    obtain ⟨s1, hs1_eq, hlin1, hm1_roots⟩ := hst1_sound
+          exact ⟨st0, hstepR8, by simpa [m1, htrF] using hlin0,
+            fun _ _ _ j hj => ⟨j, severAllPhiBorrows_borrowed_inv hj⟩,
+            fun x hx j => severAllPhiBorrows_ne_borrowed hx j,
+            fun o => by simp [m1, htrF, hv_np o]⟩
+    obtain ⟨s1, hs1_eq, hlin1, hs1_bor_inv, hs1_nphi, hm1_roots⟩ := hst1_sound
     -- Step 2: Analyze destination binding
     have hdst_str_of_ptr : ∀ o, v = .ptr o → inst.dstTy.isStrongPtr = true := by
       intro o ho; subst ho
@@ -8763,27 +10310,51 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
         have hsub := hty_m.2
         cases ht1 : fn.regTy r <;> cases ht2 : inst.dstTy <;>
           simp [CoreFunction.opTy, ht1, ht2, StaticTy.isStrongPtr, SubStaticTy] at hstr hsub ⊢
+    have hpb_dst : ∀ (mNext : RegId → Nat) (ls : LinState), PhiBorrowSound TG fn
+        { tr[k]'hk_lt with
+          idx := (tr[k]'hk_lt).idx + 1
+          regs := setReg (tr[k]'hk_lt).regs dst v
+          ownedMult := mNext }
+        (setLin (severOnDef fn dst s1) dst ls) := by
+      intro mNext ls r _ hcan hphi h0 _ _
+      have hne := isPhiBorrowDef_ne_inst_dst hreg hblk hinst hdst hcan hphi
+      have hbf := beq_eq_false_iff_ne.mpr hne
+      have hnsb := isPhiBorrowDef_slotBorrowOf_none hcan hphi
+      simp only [setLin, hbf, Bool.false_eq_true, ite_false] at h0
+      unfold severOnDef at h0; rw [hnsb] at h0
+      exact absurd h0 (hs1_nphi r hphi 0)
     have hstep2 :
         LinSound fn { tr[k]'hk_lt with ownedMult := stepMoveMult fn (tr[k]'hk_lt).ownedMult src dst inst.dstTy } linNext ∧
+        SlotBorrowSound fn
+          { tr[k]'hk_lt with
+            idx := (tr[k]'hk_lt).idx + 1
+            regs := setReg (tr[k]'hk_lt).regs dst v
+            ownedMult := stepMoveMult fn (tr[k]'hk_lt).ownedMult src dst inst.dstTy } linNext ∧
+        PhiBorrowSound TG fn
+          { tr[k]'hk_lt with
+            idx := (tr[k]'hk_lt).idx + 1
+            regs := setReg (tr[k]'hk_lt).regs dst v
+            ownedMult := stepMoveMult fn (tr[k]'hk_lt).ownedMult src dst inst.dstTy } linNext ∧
         (∀ o, regRootCount fn (setReg (tr[k]'hk_lt).regs dst v)
             (stepMoveMult fn (tr[k]'hk_lt).ownedMult src dst inst.dstTy) o =
           regRootCount fn (tr[k]'hk_lt).regs (tr[k]'hk_lt).ownedMult o) := by
       unfold stepMoveMult
-      change LinSound fn { tr[k]'hk_lt with ownedMult := if inst.dstTy.isStrongPtr then setMult m1 dst 1 else setMult m1 dst 0 } linNext ∧
-        (∀ o, regRootCount fn (setReg (tr[k]'hk_lt).regs dst v)
-          (if inst.dstTy.isStrongPtr then setMult m1 dst 1 else setMult m1 dst 0) o =
-          regRootCount fn (tr[k]'hk_lt).regs (tr[k]'hk_lt).ownedMult o)
+      have hlin1_sev := linSound_severOnDef hlin1 dst
       by_cases hstr : inst.dstTy.isStrongPtr = true
       · simp only [hstr, ite_true] at hs1_eq ⊢
         by_cases hcan : canDefineOwned s1 dst = true
         · simp only [hcan, ite_true, Option.some.injEq] at hs1_eq; subst hs1_eq
           have hm1_z := canDefineOwned_mult_zero hlin1 hdst_lt hdst_can hcan
-          refine ⟨fun r hr hrc => ?_, fun o => ?_⟩
+          refine ⟨fun r hr hrc => ?_,
+            slotBorrowSound_of_setReg_nonSlotBorrow hreg hty hinv_k hsbCur hdst_nbfl rfl hs1_bor_inv (fun _ ru' _ h => ⟨ru', h, rfl⟩),
+            hpb_dst _ (.owned 1),
+            fun o => ?_⟩
           · by_cases hrd : r = dst
             · subst hrd; simp [setMult, setLin, LinMultMatch]
             · simp only [setMult, setLin, beq_eq_false_iff_ne.mpr hrd, Bool.false_eq_true, ite_false]
-              exact hlin1 r hr hrc
-          · rw [regRootCount_setReg_zeroMult fn _ m1 hdst_lt hdst_can hm1_z v 1 o]
+              exact hlin1_sev r hr hrc
+          · change regRootCount fn (setReg (tr[k]'hk_lt).regs dst v) (setMult m1 dst 1) o = _
+            rw [regRootCount_setReg_zeroMult fn _ m1 hdst_lt hdst_can hm1_z v 1 o]
             exact hm1_roots o
         · simp only [hcan] at hs1_eq; cases hs1_eq
       · have hstrF := Bool.eq_false_iff.mpr hstr
@@ -8791,12 +10362,16 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
         by_cases hcan : canDefineNonOwned s1 dst = true
         · simp only [hcan, ite_true, Option.some.injEq] at hs1_eq; subst hs1_eq
           have hm1_z := canDefineNonOwned_mult_zero hlin1 hdst_lt hdst_can hcan
-          refine ⟨fun r hr hrc => ?_, fun o => ?_⟩
+          refine ⟨fun r hr hrc => ?_,
+            slotBorrowSound_of_setReg_nonSlotBorrow hreg hty hinv_k hsbCur hdst_nbfl rfl hs1_bor_inv (fun _ ru' _ h => ⟨ru', h, rfl⟩),
+            hpb_dst _ .uninit,
+            fun o => ?_⟩
           · by_cases hrd : r = dst
             · subst hrd; simp [setMult, setLin, LinMultMatch]
             · simp only [setMult, setLin, beq_eq_false_iff_ne.mpr hrd, Bool.false_eq_true, ite_false]
-              exact hlin1 r hr hrc
-          · rw [regRootCount_setReg_zeroMult fn _ m1 hdst_lt hdst_can hm1_z v 0 o]
+              exact hlin1_sev r hr hrc
+          · change regRootCount fn (setReg (tr[k]'hk_lt).regs dst v) (setMult m1 dst 0) o = _
+            rw [regRootCount_setReg_zeroMult fn _ m1 hdst_lt hdst_can hm1_z v 0 o]
             have hv_np : v ≠ .ptr o := fun h => by rw [hdst_str_of_ptr o h] at hstrF; cases hstrF
             have hm1_o := hm1_roots o
             simp only [hv_np, ite_false] at hm1_o ⊢; omega
@@ -8806,11 +10381,11 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
       weak_flag := hinv_k.weak_flag
       heap_slots_typed := hinv_k.heap_slots_typed
       pc_valid := ⟨blk, hblk, hilt⟩
-      lin_sound := ⟨linNext, hrunNext, hstep2.1⟩
+      lin_sound := ⟨linNext, hrunNext, hstep2.1, hstep2.2.1, hstep2.2.2.1⟩
       fresh_bounds := hinv_k.fresh_bounds
       regs_bounded := ⟨fun r hr o hro => ?_, fun r hr cb hcb => ?_⟩
       weakTys_ok := hinv_k.weakTys_ok
-      root_partition := fun o => by rw [hstep2.2 o]; exact hinv_k.root_partition o
+      root_partition := fun o => by rw [hstep2.2.2.2 o]; exact hinv_k.root_partition o
       zeroInit_null := fun r hr hz v' hv' => ?_
       extPinned_root := fun r hr hcan hpin o ho => ?_
       regs_ty_live := fun r hr v' hv' hp hw => ?_
@@ -8862,10 +10437,12 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
       · simp only [setReg, beq_eq_false_iff_ne.mpr hrd, Bool.false_eq_true, ite_false] at hcb
         exact hinv_k.regs_weak_ty r hr cb hcb
   | @borrow blk inst dst src v hret hblk hinst hop hdst heval =>
-    obtain ⟨hilt, linCur, linNext, _, hrunNext, hlinCur, hstepR8, huses⟩ :=
+    obtain ⟨hilt, linCur, linNext, _, hrunNext, hlinCur, hsbCur, hpbCur, hstepR8, huses⟩ :=
       step_inst_r8_extract hr8 hinv_k hblk hinst
-    have ⟨hdst_lt, _, hdst_ty, hdst_can⟩ :=
+    have ⟨hdst_lt, hdst_def, hdst_ty, hdst_can⟩ :=
       dst_canon_of_not_copy hreg hblk hinst hdst (fun s h => by rw [hop] at h; cases h)
+    have hdst_nbfl : fn.slotBorrowOf dst = none :=
+      slotBorrowOf_none_of_inst_ne hdst_can hdst_def hblk hinst (fun _ _ h => by rw [hop] at h; cases h)
     have hty_b := hty.inst_ty_ok _ blk _ inst hblk hinst
     rw [hop] at hty_b; dsimp only at hty_b
     have hsrc_lt : ∀ r, src = .reg r → r < fn.numRegs := fun r hr =>
@@ -8883,7 +10460,13 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
       weak_flag := hinv_k.weak_flag
       heap_slots_typed := hinv_k.heap_slots_typed
       pc_valid := ⟨blk, hblk, hilt⟩
-      lin_sound := ⟨setLin linCur dst (.borrowed 0), hrunNext, fun r hr hrc => ?_⟩
+      lin_sound := ⟨setLin (severOnDef fn dst linCur) dst (.borrowed 0), hrunNext, fun r hr hrc => ?_,
+        slotBorrowSound_of_setReg_nonSlotBorrow hreg hty hinv_k hsbCur hdst_nbfl rfl (fun _ _ _ j hj => ⟨j, hj⟩)
+          (fun _ ru' _ h => ⟨ru', h, rfl⟩),
+        phiBorrowSound_of_setReg_mono hreg hblk hinst hdst hpbCur rfl rfl
+          (fun w => by
+            rw [regRootCount_setReg_zeroMult fn _ _ hdst_lt hdst_can hm0 v 0 w]; simp)
+          (fun _ h => h) (fun _ h => h)⟩
       fresh_bounds := hinv_k.fresh_bounds
       regs_bounded := ⟨fun r hr o hro => ?_, fun r hr cb hcb => ?_⟩
       weakTys_ok := hinv_k.weakTys_ok
@@ -8900,7 +10483,7 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
     · by_cases hrd : r = dst
       · subst hrd; simp [setMult, setLin, LinMultMatch]
       · simp only [setMult, setLin, beq_eq_false_iff_ne.mpr hrd, Bool.false_eq_true, ite_false]
-        exact hlinCur r hr hrc
+        exact linSound_severOnDef hlinCur dst r hr hrc
     · by_cases hrd : r = dst
       · subst hrd; simp only [setReg, beq_self_eq_true, ite_true, Option.some.injEq] at hro
         exact (evalOperand_bounded hinv_k hsrc_lt heval).1 o hro
@@ -8938,7 +10521,7 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
       · simp only [setReg, beq_eq_false_iff_ne.mpr hrd, Bool.false_eq_true, ite_false] at hcb
         exact hinv_k.regs_weak_ty r hr cb hcb
   | @retain blk inst src v hret hblk hinst hop heval =>
-    obtain ⟨hilt, linCur, linNext, _, hrunNext, hlinCur, hstepR8, huses⟩ :=
+    obtain ⟨hilt, linCur, linNext, _, hrunNext, hlinCur, hsbCur, hpbCur, hstepR8, huses⟩ :=
       step_inst_r8_extract hr8 hinv_k hblk hinst
     have huse_s : checkR8UseOp fn linCur src = true := huses src (by rw [hop]; exact List.mem_cons_self ..)
     have hsrc_dom : ∀ r, src = .reg r → RegDomLoc fn r ⟨(tr[k]'hk_lt).blk, (tr[k]'hk_lt).idx⟩ := fun r hr =>
@@ -8949,17 +10532,19 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
     rw [hop] at hstepR8; dsimp only at hstepR8
     have hlin_ret :
         LinSound fn { tr[k]'hk_lt with ownedMult := stepRetainMult fn (tr[k]'hk_lt).ownedMult src } linNext ∧
+        (∀ r < fn.numRegs, fn.stripCopyAliases r = r → ∀ j, linNext r = .borrowed j → ∃ j', linCur r = .borrowed j') ∧
         (∀ o, regRootCount fn (tr[k]'hk_lt).regs (stepRetainMult fn (tr[k]'hk_lt).ownedMult src) o =
-          regRootCount fn (tr[k]'hk_lt).regs (tr[k]'hk_lt).ownedMult o + (if v = .ptr o then 1 else 0)) := by
+          regRootCount fn (tr[k]'hk_lt).regs (tr[k]'hk_lt).ownedMult o + (if v = .ptr o then 1 else 0)) ∧
+        (∀ r < fn.numRegs, fn.stripCopyAliases r = r → linNext r = .borrowed 0 → linCur r = .borrowed 0) := by
       cases src with
       | constNull =>
         simp only [Option.some.injEq] at hstepR8; subst hstepR8
         simp only [evalOperand, Option.some.injEq] at heval; subst heval
-        exact ⟨hlinCur, fun _ => by simp [stepRetainMult]⟩
+        exact ⟨hlinCur, fun _ _ _ j hj => ⟨j, hj⟩, fun _ => by simp [stepRetainMult], fun _ _ _ h => h⟩
       | constScalar _ =>
         simp only [Option.some.injEq] at hstepR8; subst hstepR8
         simp only [evalOperand, Option.some.injEq] at heval; subst heval
-        exact ⟨hlinCur, fun _ => by simp [stepRetainMult]⟩
+        exact ⟨hlinCur, fun _ _ _ j hj => ⟨j, hj⟩, fun _ => by simp [stepRetainMult], fun _ _ _ h => h⟩
       | reg r =>
         dsimp only at hstepR8
         have hr_dom := hsrc_dom r rfl
@@ -8977,19 +10562,38 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
             rw [hrl'] at hstepR8; simp only [Option.some.injEq] at hstepR8; subst hstepR8
             have hlin1 := retainLinState_sound hlinCur hroot_lt hroot_can hrl
             have hroot_val : (tr[k]'hk_lt).regs root = some v := hca.symm.trans heval
-            refine ⟨by simpa [stepRetainMult, htr'] using hlin1, fun o => ?_⟩
-            simp only [stepRetainMult, htr', ite_true]
-            rw [regRootCount_incMult fn (tr[k]'hk_lt).regs (tr[k]'hk_lt).ownedMult hroot_lt hroot_can o]
-            by_cases hvo : v = .ptr o
-            · subst hvo; simp [hroot_val]
-            · have hne : (tr[k]'hk_lt).regs root ≠ some (.ptr o) := by rw [hroot_val]; intro h; exact hvo (Option.some.inj h)
-              simp [hne, hvo]
+            refine ⟨by simpa [stepRetainMult, htr'] using hlin1, ?_, fun o => ?_, ?_⟩
+            · intro x _ _ j hj
+              change (setLin linCur root ns) x = .borrowed j at hj
+              by_cases hxr : x = root
+              · subst hxr; simp only [setLin, beq_self_eq_true, ite_true] at hj
+                exact retainLinState_borrowed_inv (hj ▸ hrl)
+              · simp only [setLin, beq_eq_false_iff_ne.mpr hxr, Bool.false_eq_true, ite_false] at hj
+                exact ⟨j, hj⟩
+            · simp only [stepRetainMult, htr', ite_true]
+              rw [regRootCount_incMult fn (tr[k]'hk_lt).regs (tr[k]'hk_lt).ownedMult hroot_lt hroot_can o]
+              by_cases hvo : v = .ptr o
+              · subst hvo; simp [hroot_val]
+              · have hne : (tr[k]'hk_lt).regs root ≠ some (.ptr o) := by rw [hroot_val]; intro h; exact hvo (Option.some.inj h)
+                simp [hne, hvo]
+            · intro x _ _ h0
+              change (setLin linCur root ns) x = .borrowed 0 at h0
+              by_cases hxr : x = root
+              · subst hxr; simp only [setLin, beq_self_eq_true, ite_true] at h0
+                rw [h0] at hrl
+                cases hlr : linCur root with
+                | owned c => rw [hlr] at hrl; unfold retainLinState at hrl; by_cases hc : c ≥ 1 <;> simp [hc] at hrl
+                | borrowed c => rw [hlr] at hrl; simp [retainLinState] at hrl
+                | uninit | consumed | severed | maybeConsumed => rw [hlr] at hrl; cases hrl
+              · simp only [setLin, beq_eq_false_iff_ne.mpr hxr, Bool.false_eq_true, ite_false] at h0
+                exact h0
         · have htrF : fn.isTrackedRoot (fn.stripCopyAliases r) = false := Bool.eq_false_iff.mpr htr
           simp only [htrF, Bool.false_eq_true, ite_false, Option.some.injEq] at hstepR8; subst hstepR8
           have hv_np : ∀ o, v ≠ .ptr o := fun o ho => by
             have htrT := ptr_eval_implies_trackedRoot hreg hinv_k hr_dom.1 hca (ho ▸ heval)
             rw [htrT] at htrF; cases htrF
-          exact ⟨by simpa [stepRetainMult, htrF] using hlinCur, fun o => by simp [stepRetainMult, htrF, hv_np o]⟩
+          exact ⟨by simpa [stepRetainMult, htrF] using hlinCur, fun _ _ _ j hj => ⟨j, hj⟩,
+            fun o => by simp [stepRetainMult, htrF, hv_np o], fun _ _ _ h => h⟩
     have hheap_ret :
         WF TG (stepRetainHeap (tr[k]'hk_lt).heap v) ∧
         WeakFlagFwd (stepRetainHeap (tr[k]'hk_lt).heap v) ∧
@@ -9002,8 +10606,8 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
       unfold stepRetainHeap
       cases v with
       | ptr p =>
-        have hp_live := (checkR8UseOp_implies_root_pos hdom hreg hty horacle ht hinitB hinitI hk_lt hinv_prefix
-          hlinCur hsrc_dom huse_s heval).2
+        have hp_live := (checkR8UseOp_implies_reach hdom hreg hty horacle ht hinitB hinitI hk_lt hinv_prefix
+          hlinCur hsbCur hpbCur hsrc_dom huse_s heval).2
         have ⟨hwf', hfl'⟩ := execAddRoot_preserves_wf hinv_k.wf hinv_k.weak_flag hp_live
         have hm := execAddRoot_mono_props (σ := (tr[k]'hk_lt).heap) (p := p)
         refine ⟨hwf', hfl', hm.1, hm.2.1, hm.2.2.1, fun o => ?_, hm.2.2.2.2⟩
@@ -9022,7 +10626,14 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
         (fun o r r' s hv hr hr' hrs' => by
           obtain ⟨r0, hr0, _, hsl0⟩ := hheap_ret.2.2.2.2.2.2 o r' hr'; rw [hr] at hr0; cases hr0; exact Or.inr (hsl0 ▸ hrs'))
       pc_valid := ⟨blk, hblk, hilt⟩
-      lin_sound := ⟨linNext, hrunNext, hlin_ret.1⟩
+      lin_sound := ⟨linNext, hrunNext, hlin_ret.1,
+        slotBorrowSound_of_same_regs_surv_slots hreg hty hinv_k hsbCur rfl hlin_ret.2.1
+          (fun u ru' _ hru' => let ⟨ru, hru, _, hsl⟩ := hheap_ret.2.2.2.2.2.2 u ru' hru'; ⟨ru, hru, hsl⟩),
+        phiBorrowSound_of_mono_step hpbCur rfl
+          (fun r hr hcan _ => ⟨rfl, hlin_ret.2.2.2 r hr hcan⟩)
+          (fun w => by rw [hlin_ret.2.2.1 w]; exact Nat.le_add_right _ _)
+          (fun x hx => hheap_ret.2.2.1.symm ▸ hx)
+          (g_heap_edges_mono_of_eq_live hheap_ret.2.2.1 hheap_ret.2.2.2.2.2.2)⟩
       fresh_bounds := ⟨fun o ho => hinv_k.fresh_bounds.1 o (hheap_ret.2.2.1 ▸ ho),
                        fun cb hcb => hinv_k.fresh_bounds.2 cb (hheap_ret.2.2.2.1 ▸ hcb)⟩
       regs_bounded := hinv_k.regs_bounded
@@ -9031,7 +10642,7 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
       root_partition := fun o => by
         dsimp only
         have h1 := hheap_ret.2.2.2.2.2.1 o
-        have h2 := hlin_ret.2 o
+        have h2 := hlin_ret.2.2.1 o
         have h3 := hinv_k.root_partition o
         by_cases hvo : v = .ptr o
         · subst hvo; simp only [ite_true] at h1 h2; omega
@@ -9046,7 +10657,7 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
       ret_ty_ok := fun rv0 hrv0 _ _ => by rw [hret] at hrv0; cases hrv0
     }
   | @release blk inst src v hret hblk hinst hop heval =>
-    obtain ⟨hilt, linCur, linNext, _, hrunNext, hlinCur, hstepR8, huses⟩ :=
+    obtain ⟨hilt, linCur, linNext, _, hrunNext, hlinCur, hsbCur, _, hstepR8, huses⟩ :=
       step_inst_r8_extract hr8 hinv_k hblk hinst
     have hsrc_dom : ∀ r, src = .reg r → RegDomLoc fn r ⟨(tr[k]'hk_lt).blk, (tr[k]'hk_lt).idx⟩ := fun r hr =>
       operandDominatesInst_to_regDomLoc (hr ▸ hty.inst_ops_dom _ blk _ inst hblk hinst src (by rw [hop]; exact List.mem_cons_self ..))
@@ -9054,21 +10665,27 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
     unfold stepR8Inst at hstepR8
     rw [hall_u] at hstepR8; simp only [Bool.not_true, Bool.false_eq_true, ite_false] at hstepR8
     rw [hop] at hstepR8; dsimp only at hstepR8
+    let st0 := severAllPhiBorrows fn linCur
+    have hlin0 : LinSound fn (tr[k]'hk_lt) st0 := linSound_severAllPhiBorrows hlinCur
     have hlin_rel :
         LinSound fn { tr[k]'hk_lt with ownedMult := stepReleaseMult fn (tr[k]'hk_lt).ownedMult src } linNext ∧
+        (∀ r < fn.numRegs, fn.stripCopyAliases r = r → ∀ j, linNext r = .borrowed j → ∃ j', linCur r = .borrowed j') ∧
         (∀ p, v = .ptr p → (tr[k]'hk_lt).heap.roots p ≥ 1) ∧
         (∀ o, regRootCount fn (tr[k]'hk_lt).regs (stepReleaseMult fn (tr[k]'hk_lt).ownedMult src) o +
           (if v = .ptr o then 1 else 0) =
-          regRootCount fn (tr[k]'hk_lt).regs (tr[k]'hk_lt).ownedMult o) := by
+          regRootCount fn (tr[k]'hk_lt).regs (tr[k]'hk_lt).ownedMult o) ∧
+        (∀ x, fn.isPhiBorrowDef x = true → ∀ j, linNext x ≠ .borrowed j) := by
       cases src with
       | constNull =>
         simp only [Option.some.injEq] at hstepR8; subst hstepR8
         simp only [evalOperand, Option.some.injEq] at heval; subst heval
-        exact ⟨hlinCur, (fun _ h => by cases h), fun _ => by simp [stepReleaseMult]⟩
+        exact ⟨hlin0, fun _ _ _ j hj => ⟨j, severAllPhiBorrows_borrowed_inv hj⟩, (fun _ h => by cases h),
+          fun _ => by simp [stepReleaseMult], fun x hx j => severAllPhiBorrows_ne_borrowed hx j⟩
       | constScalar _ =>
         simp only [Option.some.injEq] at hstepR8; subst hstepR8
         simp only [evalOperand, Option.some.injEq] at heval; subst heval
-        exact ⟨hlinCur, (fun _ h => by cases h), fun _ => by simp [stepReleaseMult]⟩
+        exact ⟨hlin0, fun _ _ _ j hj => ⟨j, severAllPhiBorrows_borrowed_inv hj⟩, (fun _ h => by cases h),
+          fun _ => by simp [stepReleaseMult], fun x hx j => severAllPhiBorrows_ne_borrowed hx j⟩
       | reg r =>
         dsimp only at hstepR8
         have hr_dom := hsrc_dom r rfl
@@ -9079,14 +10696,21 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
         by_cases htr : fn.isTrackedRoot root = true
         · have htr' : fn.isTrackedRoot (fn.stripCopyAliases r) = true := htr
           simp only [htr', ite_true] at hstepR8
-          cases hcl : consumeLinState (linCur root) with
-          | none => dsimp only [root] at hcl; rw [hcl] at hstepR8; cases hstepR8
+          cases hcl : consumeLinState (st0 root) with
+          | none => dsimp only [root, st0] at hcl; rw [hcl] at hstepR8; cases hstepR8
           | some ns =>
-            have hcl' : consumeLinState (linCur (fn.stripCopyAliases r)) = some ns := hcl
+            have hcl' : consumeLinState (severAllPhiBorrows fn linCur (fn.stripCopyAliases r)) = some ns := hcl
             rw [hcl'] at hstepR8; simp only [Option.some.injEq] at hstepR8; subst hstepR8
-            have ⟨hm_pos, hlin1⟩ := consumeLinState_sound hlinCur hroot_lt hroot_can hcl
+            have ⟨hm_pos, hlin1⟩ := consumeLinState_sound hlin0 hroot_lt hroot_can hcl
             have hroot_val : (tr[k]'hk_lt).regs root = some v := hca.symm.trans heval
-            refine ⟨by simpa [stepReleaseMult, htr'] using hlin1, ?_, fun o => ?_⟩
+            refine ⟨by simpa [stepReleaseMult, htr'] using hlin1, ?_, ?_, fun o => ?_, ?_⟩
+            · intro x _ _ j hj
+              change (setLin st0 root ns) x = .borrowed j at hj
+              by_cases hxr : x = root
+              · subst hxr; simp only [setLin, beq_self_eq_true, ite_true] at hj
+                exact ⟨j + 1, severAllPhiBorrows_borrowed_inv (consumeLinState_borrowed_inv (hj ▸ hcl))⟩
+              · simp only [setLin, beq_eq_false_iff_ne.mpr hxr, Bool.false_eq_true, ite_false] at hj
+                exact ⟨j, severAllPhiBorrows_borrowed_inv hj⟩
             · intro p hp; subst hp
               have hge := regRootCount_ge_of_mem fn (tr[k]'hk_lt).regs (tr[k]'hk_lt).ownedMult hroot_lt hroot_can hroot_val
               have hpart := hinv_k.root_partition p; omega
@@ -9096,13 +10720,23 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
               · subst hvo; simp [hroot_val] at hdec ⊢; omega
               · have hne : (tr[k]'hk_lt).regs root ≠ some (.ptr o) := by rw [hroot_val]; intro h; exact hvo (Option.some.inj h)
                 simp [hne, hvo] at hdec ⊢; omega
+            · intro x hx j hj
+              change (setLin st0 root ns) x = .borrowed j at hj
+              by_cases hxr : x = root
+              · subst hxr; simp only [setLin, beq_self_eq_true, ite_true] at hj
+                exact severAllPhiBorrows_ne_borrowed hx (j + 1) (consumeLinState_borrowed_inv (hj ▸ hcl))
+              · simp only [setLin, beq_eq_false_iff_ne.mpr hxr, Bool.false_eq_true, ite_false] at hj
+                exact severAllPhiBorrows_ne_borrowed hx j hj
         · have htrF : fn.isTrackedRoot (fn.stripCopyAliases r) = false := Bool.eq_false_iff.mpr htr
           simp only [htrF, Bool.false_eq_true, ite_false, Option.some.injEq] at hstepR8; subst hstepR8
           have hv_np : ∀ o, v ≠ .ptr o := fun o ho => by
             have htrT := ptr_eval_implies_trackedRoot hreg hinv_k hr_dom.1 hca (ho ▸ heval)
             rw [htrT] at htrF; cases htrF
-          exact ⟨by simpa [stepReleaseMult, htrF] using hlinCur, fun p hp => absurd hp (hv_np p),
-                 fun o => by simp [stepReleaseMult, htrF, hv_np o]⟩
+          exact ⟨by simpa [stepReleaseMult, htrF] using hlin0,
+                 fun _ _ _ j hj => ⟨j, severAllPhiBorrows_borrowed_inv hj⟩,
+                 fun p hp => absurd hp (hv_np p),
+                 fun o => by simp [stepReleaseMult, htrF, hv_np o],
+                 fun x hx j => severAllPhiBorrows_ne_borrowed hx j⟩
     have hheap_rel :
         WF TG (stepReleaseHeap TG (tr[k]'hk_lt).heap v) ∧
         WeakFlagFwd (stepReleaseHeap TG (tr[k]'hk_lt).heap v) ∧
@@ -9116,7 +10750,7 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
       unfold stepReleaseHeap
       cases v with
       | ptr p =>
-        have hp_root := hlin_rel.2.1 p rfl
+        have hp_root := hlin_rel.2.2.1 p rfl
         have ⟨hwf', hfl'⟩ := execDropRoot_preserves_wf hinv_k.wf hinv_k.weak_flag hp_root
         refine ⟨hwf', hfl', ?_, ?_, ?_, ?_, ?_⟩
         · intro o ho; unfold execDropRoot at ho
@@ -9162,14 +10796,17 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
         (fun o r r' s hv hr hr' hrs' => by
           obtain ⟨r0, hr0, _, hsl0⟩ := hheap_rel.2.2.2.2.2.2 o r' hr'; rw [hr] at hr0; cases hr0; exact Or.inr (hsl0 ▸ hrs'))
       pc_valid := ⟨blk, hblk, hilt⟩
-      lin_sound := ⟨linNext, hrunNext, hlin_rel.1⟩
+      lin_sound := ⟨linNext, hrunNext, hlin_rel.1,
+        slotBorrowSound_of_same_regs_surv_slots hreg hty hinv_k hsbCur rfl hlin_rel.2.1
+          (fun u ru' _ hru' => let ⟨ru, hru, _, hsl⟩ := hheap_rel.2.2.2.2.2.2 u ru' hru'; ⟨ru, hru, hsl⟩),
+        fun r _ _ hphi h0 _ _ => absurd h0 (hlin_rel.2.2.2.2 r hphi 0)⟩
       fresh_bounds := ⟨fun o ho => hinv_k.fresh_bounds.1 o (hheap_rel.2.2.1 o ho),
                        fun cb hcb => hinv_k.fresh_bounds.2 cb (hheap_rel.2.2.2.1 ▸ hcb)⟩
       regs_bounded := hinv_k.regs_bounded
       weakTys_ok := weakTys_ok_of_surv hinv_k.weakTys_ok hheap_rel.1 hsurv_ty hheap_rel.2.2.2.2.1
       root_partition := fun o => by
         dsimp only
-        have h1 := hheap_rel.2.2.2.2.2.1 o; have h2 := hlin_rel.2.2 o; have h3 := hinv_k.root_partition o
+        have h1 := hheap_rel.2.2.2.2.2.1 o; have h2 := hlin_rel.2.2.2.1 o; have h3 := hinv_k.root_partition o
         by_cases hvo : v = .ptr o
         · subst hvo; simp only [ite_true] at h1 h2; omega
         · simp only [hvo, ite_false] at h1 h2; omega
@@ -9186,7 +10823,7 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
     exact step_fieldStorePtr_frameInv hdom hreg hty hr8 hstrong_slots horacle ht hinit hk_lt hinv_prefix
       hret hblk hinst hop hrecv hval
   | @fieldStoreNull blk inst recv val slot mode ann yv hret hblk hinst hop _ hval =>
-    obtain ⟨hilt, linCur, linNext, _, hrunNext, hlinCur, hstepR8, huses⟩ :=
+    obtain ⟨hilt, linCur, linNext, _, hrunNext, hlinCur, hsbCur, _, hstepR8, huses⟩ :=
       step_inst_r8_extract hr8 hinv_k hblk hinst
     have hval_dom : ∀ r, val = .reg r → RegDomLoc fn r ⟨(tr[k]'hk_lt).blk, (tr[k]'hk_lt).idx⟩ := fun r hr =>
       operandDominatesInst_to_regDomLoc (hr ▸ hty.inst_ops_dom _ blk _ inst hblk hinst val (by rw [hop]; exact List.mem_cons_of_mem _ (List.mem_cons_self ..)))
@@ -9194,26 +10831,58 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
     unfold stepR8Inst at hstepR8
     rw [hall_u] at hstepR8; simp only [Bool.not_true, Bool.false_eq_true, ite_false] at hstepR8
     rw [hop] at hstepR8; dsimp only at hstepR8
+    have hsev_bor_inv : ∀ (s1 : RegId → LinState) (r : RegId) (j : Nat),
+        severOnWrite TG FS fn recv slot s1 r = .borrowed j → s1 r = .borrowed j := by
+      intro s1 r j hj
+      unfold severOnWrite at hj
+      cases hsb : fn.slotBorrowOf r with
+      | none => rw [hsb] at hj; exact hj
+      | some p =>
+        rw [hsb] at hj; dsimp only at hj
+        split at hj
+        · exact absurd hj (severSlotState_ne_borrowed _ _)
+        · exact hj
+    let st0 := severAllPhiBorrows fn linCur
+    have hlin0 : LinSound fn (tr[k]'hk_lt) st0 := linSound_severAllPhiBorrows hlinCur
     have hlin_fsn :
         LinSound fn { tr[k]'hk_lt with ownedMult := stepFieldStoreMult fn (tr[k]'hk_lt).ownedMult val mode } linNext ∧
+        (∀ r < fn.numRegs, fn.stripCopyAliases r = r → ∀ j, linNext r = .borrowed j → ∃ j', linCur r = .borrowed j') ∧
         (mode = .move → ∀ v, yv.toHeapVal = Val.ptr v → (tr[k]'hk_lt).heap.roots v ≥ 1) ∧
         (∀ o, regRootCount fn (tr[k]'hk_lt).regs (stepFieldStoreMult fn (tr[k]'hk_lt).ownedMult val mode) o +
           (if mode = .move ∧ yv.toHeapVal = Val.ptr o then 1 else 0) =
-          regRootCount fn (tr[k]'hk_lt).regs (tr[k]'hk_lt).ownedMult o) := by
+          regRootCount fn (tr[k]'hk_lt).regs (tr[k]'hk_lt).ownedMult o) ∧
+        (∀ x, fn.stripCopyAliases x = x → fn.isPhiBorrowDef x = true → ∀ j, linNext x ≠ .borrowed j) := by
       cases mode with
       | copy =>
         simp only [Option.some.injEq] at hstepR8; subst hstepR8
-        exact ⟨hlinCur, (fun h => by cases h), fun _ => by simp [stepFieldStoreMult]⟩
+        exact ⟨linSound_severAllPhiBorrows (linSound_severOnWrite hlinCur recv slot),
+          fun r _ _ j hj => ⟨j, hsev_bor_inv linCur r j (severAllPhiBorrows_borrowed_inv hj)⟩,
+          (fun h => by cases h), fun _ => by simp [stepFieldStoreMult],
+          fun x _ hx j => severAllPhiBorrows_ne_borrowed hx j⟩
       | move =>
+        have hfinish_null : ∀ s1,
+            (if !(fn.maySameObjAlias recv val || checkR8UseOp fn s1 recv) then none
+             else some (severOnWrite TG FS fn recv slot s1)) = some linNext →
+            linNext = severOnWrite TG FS fn recv slot s1 := by
+          intro s1 h
+          by_cases hc : (fn.maySameObjAlias recv val || checkR8UseOp fn s1 recv) = true
+          · simp only [hc, Bool.not_true, Bool.false_eq_true, ite_false, Option.some.injEq] at h; exact h.symm
+          · simp only [Bool.eq_false_iff.mpr hc, Bool.not_false, ite_true] at h; cases h
         cases val with
         | constNull =>
-          simp only [Option.some.injEq] at hstepR8; subst hstepR8
+          have hln := hfinish_null st0 hstepR8; subst hln
           simp only [evalOperand, Option.some.injEq] at hval; subst hval
-          exact ⟨hlinCur, (fun _ _ h => by cases h), fun _ => by simp [stepFieldStoreMult, CoreVal.toHeapVal]⟩
+          exact ⟨linSound_severOnWrite hlin0 recv slot,
+            fun r _ _ j hj => ⟨j, severAllPhiBorrows_borrowed_inv (hsev_bor_inv st0 r j hj)⟩,
+            (fun _ _ h => by cases h), fun _ => by simp [stepFieldStoreMult, CoreVal.toHeapVal],
+            fun x _ hx j hj => severAllPhiBorrows_ne_borrowed hx j (hsev_bor_inv st0 x j hj)⟩
         | constScalar _ =>
-          simp only [Option.some.injEq] at hstepR8; subst hstepR8
+          have hln := hfinish_null st0 hstepR8; subst hln
           simp only [evalOperand, Option.some.injEq] at hval; subst hval
-          exact ⟨hlinCur, (fun _ _ h => by cases h), fun _ => by simp [stepFieldStoreMult, CoreVal.toHeapVal]⟩
+          exact ⟨linSound_severOnWrite hlin0 recv slot,
+            fun r _ _ j hj => ⟨j, severAllPhiBorrows_borrowed_inv (hsev_bor_inv st0 r j hj)⟩,
+            (fun _ _ h => by cases h), fun _ => by simp [stepFieldStoreMult, CoreVal.toHeapVal],
+            fun x _ hx j hj => severAllPhiBorrows_ne_borrowed hx j (hsev_bor_inv st0 x j hj)⟩
         | reg r =>
           dsimp only at hstepR8
           have hr_dom := hval_dom r rfl
@@ -9224,14 +10893,22 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
           by_cases htr : fn.isTrackedRoot root = true
           · have htr' : fn.isTrackedRoot (fn.stripCopyAliases r) = true := htr
             simp only [htr', ite_true] at hstepR8
-            cases hcl : consumeLinState (linCur root) with
-            | none => dsimp only [root] at hcl; rw [hcl] at hstepR8; cases hstepR8
+            cases hcl : consumeLinState (st0 root) with
+            | none => dsimp only [root, st0] at hcl; rw [hcl] at hstepR8; cases hstepR8
             | some ns =>
-              have hcl' : consumeLinState (linCur (fn.stripCopyAliases r)) = some ns := hcl
-              rw [hcl'] at hstepR8; simp only [Option.some.injEq] at hstepR8; subst hstepR8
-              have ⟨hm_pos, hlin1⟩ := consumeLinState_sound hlinCur hroot_lt hroot_can hcl
+              have hcl' : consumeLinState (severAllPhiBorrows fn linCur (fn.stripCopyAliases r)) = some ns := hcl
+              rw [hcl'] at hstepR8; dsimp only at hstepR8
+              have hln := hfinish_null (setLin st0 root ns) hstepR8; subst hln
+              have ⟨hm_pos, hlin1⟩ := consumeLinState_sound hlin0 hroot_lt hroot_can hcl
               have hroot_val : (tr[k]'hk_lt).regs root = some yv := hca.symm.trans hval
-              refine ⟨by simpa [stepFieldStoreMult, htr'] using hlin1, ?_, fun o => ?_⟩
+              refine ⟨by simpa [stepFieldStoreMult, htr'] using linSound_severOnWrite hlin1 recv slot, ?_, ?_, fun o => ?_, ?_⟩
+              · intro x _ _ j hj
+                have hj' := hsev_bor_inv (setLin st0 root ns) x j hj
+                by_cases hxr : x = root
+                · subst hxr; simp only [setLin, beq_self_eq_true, ite_true] at hj'
+                  exact ⟨j + 1, severAllPhiBorrows_borrowed_inv (consumeLinState_borrowed_inv (hj' ▸ hcl))⟩
+                · simp only [setLin, beq_eq_false_iff_ne.mpr hxr, Bool.false_eq_true, ite_false] at hj'
+                  exact ⟨j, severAllPhiBorrows_borrowed_inv hj'⟩
               · intro _ v hv
                 have hyv_p : yv = .ptr v := by
                   cases yv with | ptr v' => simp [CoreVal.toHeapVal] at hv; subst hv; rfl | _ => simp [CoreVal.toHeapVal] at hv
@@ -9246,17 +10923,27 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
                   have hne_hv : yv.toHeapVal ≠ Val.ptr o := by
                     cases yv with | ptr v' => intro h; exact hyv_o (congrArg CoreVal.ptr (Val.ptr.inj h)) | _ => intro h; cases h
                   simp [hne_r, hne_hv] at hdec ⊢; omega
+              · intro x _ hx j hj
+                have hj' := hsev_bor_inv (setLin st0 root ns) x j hj
+                by_cases hxr : x = root
+                · subst hxr; simp only [setLin, beq_self_eq_true, ite_true] at hj'
+                  exact severAllPhiBorrows_ne_borrowed hx (j + 1) (consumeLinState_borrowed_inv (hj' ▸ hcl))
+                · simp only [setLin, beq_eq_false_iff_ne.mpr hxr, Bool.false_eq_true, ite_false] at hj'
+                  exact severAllPhiBorrows_ne_borrowed hx j hj'
           · have htrF : fn.isTrackedRoot (fn.stripCopyAliases r) = false := Bool.eq_false_iff.mpr htr
-            simp only [htrF, Bool.false_eq_true, ite_false, Option.some.injEq] at hstepR8; subst hstepR8
+            simp only [htrF, Bool.false_eq_true, ite_false] at hstepR8
+            have hln := hfinish_null st0 hstepR8; subst hln
             have hyv_np : ∀ o, yv.toHeapVal ≠ Val.ptr o := fun o ho => by
               cases yv with
               | ptr v' =>
                 have htrT := ptr_eval_implies_trackedRoot hreg hinv_k hr_dom.1 hca hval
                 rw [htrT] at htrF; cases htrF
               | null | scalar _ | weak _ => simp [CoreVal.toHeapVal] at ho
-            exact ⟨by simpa [stepFieldStoreMult, htrF] using hlinCur,
+            exact ⟨by simpa [stepFieldStoreMult, htrF] using linSound_severOnWrite hlin0 recv slot,
+                   fun x _ _ j hj => ⟨j, severAllPhiBorrows_borrowed_inv (hsev_bor_inv st0 x j hj)⟩,
                    fun _ v hv => absurd hv (hyv_np v),
-                   fun o => by simp [stepFieldStoreMult, htrF, hyv_np o]⟩
+                   fun o => by simp [stepFieldStoreMult, htrF, hyv_np o],
+                   fun x _ hx j hj => severAllPhiBorrows_ne_borrowed hx j (hsev_bor_inv st0 x j hj)⟩
     have hheap_fsn :
         WF TG (stepFieldStoreNullHeap TG (tr[k]'hk_lt).heap yv mode) ∧
         WeakFlagFwd (stepFieldStoreNullHeap TG (tr[k]'hk_lt).heap yv mode) ∧
@@ -9274,7 +10961,7 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
         exact ⟨hinv_k.wf, hinv_k.weak_flag, fun _ h => h, rfl, fun _ wr' _ h1 h2 => ⟨wr', h1, h2⟩,
                fun _ => by simp, fun _ r' h => ⟨r', h, rfl, rfl⟩⟩
       | move =>
-        have ⟨hwf', hfl'⟩ := execStoreMoveNullOrOOB_preserves_wf hinv_k.wf hinv_k.weak_flag (hlin_fsn.2.1 rfl)
+        have ⟨hwf', hfl'⟩ := execStoreMoveNullOrOOB_preserves_wf hinv_k.wf hinv_k.weak_flag (hlin_fsn.2.2.1 rfl)
         refine ⟨hwf', hfl', ?_, ?_, ?_, ?_, ?_⟩
         · intro o ho; unfold execStoreMoveNullOrOOB at ho
           cases hv : yv.toHeapVal with
@@ -9306,7 +10993,7 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
           cases hv : yv.toHeapVal with
           | null | scalar => simp
           | ptr p =>
-            have hp_root := hlin_fsn.2.1 rfl p hv
+            have hp_root := hlin_fsn.2.2.1 rfl p hv
             dsimp only
             have hdec_r : ((tr[k]'hk_lt).heap.decRoot p).roots o + (if Val.ptr p = Val.ptr o then 1 else 0) = (tr[k]'hk_lt).heap.roots o := by
               dsimp only [SafeState.decRoot]; by_cases hop : o = p
@@ -9337,14 +11024,17 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
         (fun o r r' s hv hr hr' hrs' => by
           obtain ⟨r0, hr0, _, hsl0⟩ := hheap_fsn.2.2.2.2.2.2 o r' hr'; rw [hr] at hr0; cases hr0; exact Or.inr (hsl0 ▸ hrs'))
       pc_valid := ⟨blk, hblk, hilt⟩
-      lin_sound := ⟨linNext, hrunNext, hlin_fsn.1⟩
+      lin_sound := ⟨linNext, hrunNext, hlin_fsn.1,
+        slotBorrowSound_of_same_regs_surv_slots hreg hty hinv_k hsbCur rfl hlin_fsn.2.1
+          (fun u ru' _ hru' => let ⟨ru, hru, _, hsl⟩ := hheap_fsn.2.2.2.2.2.2 u ru' hru'; ⟨ru, hru, hsl⟩),
+        fun r _ hcan hphi h0 _ _ => absurd h0 (hlin_fsn.2.2.2.2 r hcan hphi 0)⟩
       fresh_bounds := ⟨fun o ho => hinv_k.fresh_bounds.1 o (hheap_fsn.2.2.1 o ho),
                        fun cb hcb => hinv_k.fresh_bounds.2 cb (hheap_fsn.2.2.2.1 ▸ hcb)⟩
       regs_bounded := hinv_k.regs_bounded
       weakTys_ok := weakTys_ok_of_surv hinv_k.weakTys_ok hheap_fsn.1 hsurv_ty hheap_fsn.2.2.2.2.1
       root_partition := fun o => by
         dsimp only
-        have h1 := hheap_fsn.2.2.2.2.2.1 o; have h2 := hlin_fsn.2.2 o; have h3 := hinv_k.root_partition o
+        have h1 := hheap_fsn.2.2.2.2.2.1 o; have h2 := hlin_fsn.2.2.2.1 o; have h3 := hinv_k.root_partition o
         by_cases hm : mode = .move ∧ yv.toHeapVal = Val.ptr o
         · simp only [eq_true hm, ite_true] at h1 h2; omega
         · simp only [eq_false hm, ite_false] at h1 h2; omega
@@ -9358,10 +11048,12 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
       ret_ty_ok := fun rv0 hrv0 _ _ => by rw [hret] at hrv0; cases hrv0
     }
   | @fieldLoadPtr blk inst dst recv slot u ru hv hret hblk hinst hop hdst hrecv hu hsl =>
-    obtain ⟨hilt, linCur, linNext, _, hrunNext, hlinCur, hstepR8, huses⟩ :=
+    obtain ⟨hilt, linCur, linNext, _, hrunNext, hlinCur, hsbCur, hpbCur, hstepR8, huses⟩ :=
       step_inst_r8_extract hr8 hinv_k hblk hinst
-    have ⟨hdst_lt, _, hdst_ty, hdst_can⟩ :=
+    have ⟨hdst_lt, hdst_def, hdst_ty, hdst_can⟩ :=
       dst_canon_of_not_copy hreg hblk hinst hdst (fun s h => by rw [hop] at h; cases h)
+    have hdst_nbfl : fn.slotBorrowOf dst = none :=
+      slotBorrowOf_none_of_inst_ne hdst_can hdst_def hblk hinst (fun _ _ h => by rw [hop] at h; cases h)
     have hty_fl := hty.inst_ty_ok _ blk _ inst hblk hinst
     rw [hop] at hty_fl; dsimp only at hty_fl
     obtain ⟨_, T_rx, T_slot, hrx_ty, hslot_ty, hdt_eq⟩ := hty_fl
@@ -9422,7 +11114,16 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
         (fun o r r' s hv' hr hr' hrs' => by
           obtain ⟨r0, hr0, _, hsl0⟩ := hheap_fl.2.2.2.2.2.2 o r' hr'; rw [hr] at hr0; cases hr0; exact Or.inr (hsl0 ▸ hrs'))
       pc_valid := ⟨blk, hblk, hilt⟩
-      lin_sound := ⟨setLin linCur dst (.owned 1), hrunNext, fun r hr hrc => ?_⟩
+      lin_sound := ⟨setLin (severOnDef fn dst linCur) dst (.owned 1), hrunNext, fun r hr hrc => ?_,
+        slotBorrowSound_of_setReg_nonSlotBorrow hreg hty hinv_k hsbCur hdst_nbfl rfl (fun _ _ _ j hj => ⟨j, hj⟩)
+          (fun u' ru' _ hru' => let ⟨ru0, hru0, _, hsl0⟩ := hheap_fl.2.2.2.2.2.2 u' ru' hru'; ⟨ru0, hru0, hsl0⟩),
+        phiBorrowSound_of_setReg_mono hreg hblk hinst hdst hpbCur rfl rfl
+          (fun w => by
+            simp only [hstr_dst, ite_true]
+            rw [regRootCount_setReg_zeroMult fn _ _ hdst_lt hdst_can hm0 (valToCoreVal hv) 1 w]
+            exact Nat.le_add_right _ _)
+          (fun x hx => hheap_fl.2.2.1.symm ▸ hx)
+          (g_heap_edges_mono_of_eq_live hheap_fl.2.2.1 hheap_fl.2.2.2.2.2.2)⟩
       fresh_bounds := ⟨fun o ho => hinv_k.fresh_bounds.1 o (hheap_fl.2.2.1 ▸ ho),
                        fun cb hcb => hinv_k.fresh_bounds.2 cb (hheap_fl.2.2.2.1 ▸ hcb)⟩
       regs_bounded := ⟨fun r hr o hro => ?_, fun r hr cb hcb => ?_⟩
@@ -9442,7 +11143,7 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
     · by_cases hrd : r = dst
       · subst hrd; simp [hstr_dst, setMult, setLin, LinMultMatch]
       · simp only [hstr_dst, ite_true, setMult, setLin, beq_eq_false_iff_ne.mpr hrd, Bool.false_eq_true, ite_false]
-        exact hlinCur r hr hrc
+        exact linSound_severOnDef hlinCur dst r hr hrc
     · by_cases hrd : r = dst
       · subst hrd; simp only [setReg, beq_self_eq_true, ite_true, Option.some.injEq] at hro
         cases hv with
@@ -9492,10 +11193,12 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
       · simp only [setReg, beq_eq_false_iff_ne.mpr hrd, Bool.false_eq_true, ite_false] at hcb
         exact hinv_k.regs_weak_ty r hr cb hcb
   | @fieldLoadNull blk inst dst recv slot hret hblk hinst hop hdst _ =>
-    obtain ⟨hilt, linCur, linNext, _, hrunNext, hlinCur, hstepR8, huses⟩ :=
+    obtain ⟨hilt, linCur, linNext, _, hrunNext, hlinCur, hsbCur, hpbCur, hstepR8, huses⟩ :=
       step_inst_r8_extract hr8 hinv_k hblk hinst
-    have ⟨hdst_lt, _, hdst_ty, hdst_can⟩ :=
+    have ⟨hdst_lt, hdst_def, hdst_ty, hdst_can⟩ :=
       dst_canon_of_not_copy hreg hblk hinst hdst (fun s h => by rw [hop] at h; cases h)
+    have hdst_nbfl : fn.slotBorrowOf dst = none :=
+      slotBorrowOf_none_of_inst_ne hdst_can hdst_def hblk hinst (fun _ _ h => by rw [hop] at h; cases h)
     have hty_fl := hty.inst_ty_ok _ blk _ inst hblk hinst
     rw [hop] at hty_fl; dsimp only at hty_fl
     obtain ⟨_, T_rx, T_slot, _, hslot_ty, hdt_eq⟩ := hty_fl
@@ -9516,7 +11219,14 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
       weak_flag := hinv_k.weak_flag
       heap_slots_typed := hinv_k.heap_slots_typed
       pc_valid := ⟨blk, hblk, hilt⟩
-      lin_sound := ⟨setLin linCur dst (.owned 1), hrunNext, fun r hr hrc => ?_⟩
+      lin_sound := ⟨setLin (severOnDef fn dst linCur) dst (.owned 1), hrunNext, fun r hr hrc => ?_,
+        slotBorrowSound_of_setReg_nonSlotBorrow hreg hty hinv_k hsbCur hdst_nbfl rfl (fun _ _ _ j hj => ⟨j, hj⟩)
+          (fun _ ru' _ h => ⟨ru', h, rfl⟩),
+        phiBorrowSound_of_setReg_mono hreg hblk hinst hdst hpbCur rfl rfl
+          (fun w => by
+            simp only [hstr_dst, ite_true]
+            rw [regRootCount_setReg_zeroMult fn _ _ hdst_lt hdst_can hm0 .null 1 w]; simp)
+          (fun _ h => h) (fun _ h => h)⟩
       fresh_bounds := hinv_k.fresh_bounds
       regs_bounded := ⟨fun r hr o hro => ?_, fun r hr cb hcb => ?_⟩
       weakTys_ok := hinv_k.weakTys_ok
@@ -9534,7 +11244,233 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
     · by_cases hrd : r = dst
       · subst hrd; simp [hstr_dst, setMult, setLin, LinMultMatch]
       · simp only [hstr_dst, ite_true, setMult, setLin, beq_eq_false_iff_ne.mpr hrd, Bool.false_eq_true, ite_false]
-        exact hlinCur r hr hrc
+        exact linSound_severOnDef hlinCur dst r hr hrc
+    · by_cases hrd : r = dst
+      · subst hrd; simp [setReg] at hro
+      · simp only [setReg, beq_eq_false_iff_ne.mpr hrd, Bool.false_eq_true, ite_false] at hro
+        exact hinv_k.regs_bounded.1 r hr o hro
+    · by_cases hrd : r = dst
+      · subst hrd; simp [setReg] at hcb
+      · simp only [setReg, beq_eq_false_iff_ne.mpr hrd, Bool.false_eq_true, ite_false] at hcb
+        exact hinv_k.regs_bounded.2 r hr cb hcb
+    · by_cases hrd : r = dst
+      · subst hrd; rw [hdst_not_zi blk inst r hblk hinst hdst (by rw [hop]; intro h; cases h)] at hz; cases hz
+      · simp only [setReg, beq_eq_false_iff_ne.mpr hrd, Bool.false_eq_true, ite_false] at hv'
+        exact hinv_k.zeroInit_null r hr hz v' hv'
+    · by_cases hrd : r = dst
+      · subst hrd; rw [hdst_not_pin blk inst r hblk hinst hdst (fun _ _ _ h => by rw [hop] at h; cases h)] at hpin; cases hpin
+      · simp only [setReg, beq_eq_false_iff_ne.mpr hrd, Bool.false_eq_true, ite_false] at ho
+        exact hinv_k.extPinned_root r hr hcan hpin o ho
+    · by_cases hrd : r = dst
+      · subst hrd; simp only [setReg, beq_self_eq_true, ite_true, Option.some.injEq] at hv'; subst hv'
+        rw [hdst_ty, hdt_eq]; rcases hts_strong with ⟨tn, rfl⟩ | rfl <;> trivial
+      · simp only [setReg, beq_eq_false_iff_ne.mpr hrd, Bool.false_eq_true, ite_false] at hv'
+        exact hinv_k.regs_ty_live r hr v' hv' hp hw
+    · by_cases hrd : r = dst
+      · subst hrd; rw [hdst_ty]; exact hstr_dst
+      · simp only [setReg, beq_eq_false_iff_ne.mpr hrd, Bool.false_eq_true, ite_false] at ho
+        exact hinv_k.regs_ptr_strong r hr o ho
+    · by_cases hrd : r = dst
+      · subst hrd; simp [setReg] at hcb
+      · simp only [setReg, beq_eq_false_iff_ne.mpr hrd, Bool.false_eq_true, ite_false] at hcb
+        exact hinv_k.regs_weak_ty r hr cb hcb
+  | @borrowFieldLoadPtr blk inst dst recv slot u ru hv hret hblk hinst hop hdst hrecv hu hsl =>
+    obtain ⟨hilt, linCur, linNext, _, hrunNext, hlinCur, hsbCur, hpbCur, hstepR8, huses⟩ :=
+      step_inst_r8_extract hr8 hinv_k hblk hinst
+    have ⟨hdst_lt, hdst_def, hdst_ty, hdst_can⟩ :=
+      dst_canon_of_not_copy hreg hblk hinst hdst (fun s h => by rw [hop] at h; cases h)
+    have hty_fl := hty.inst_ty_ok _ blk _ inst hblk hinst
+    rw [hop] at hty_fl; dsimp only at hty_fl
+    obtain ⟨_, T_rx, T_slot, hrx_ty, hslot_ty, hdt_eq⟩ := hty_fl
+    have hts_strong := hstrong_slots T_rx slot T_slot hslot_ty
+    have hstr_dst : inst.dstTy.isStrongPtr = true := by
+      rw [hdt_eq]; rcases hts_strong with ⟨tn, rfl⟩ | rfl <;> rfl
+    have hrecv_dom : ∀ r, recv = .reg r → RegDomLoc fn r ⟨(tr[k]'hk_lt).blk, (tr[k]'hk_lt).idx⟩ := fun r hr =>
+      operandDominatesInst_to_regDomLoc (hr ▸ hty.inst_ops_dom _ blk _ inst hblk hinst recv (by rw [hop]; exact List.mem_cons_self ..))
+    have hu_live : u ∈ (tr[k]'hk_lt).heap.liveIds := ((tr[k]'hk_lt).heap.heap_dom u).mp (by simp [hu])
+    have hu_dyn : ValHasDynTy TG (tr[k]'hk_lt).heap (.ptr u) (.nominal T_rx) :=
+      hrx_ty ▸ evalOperand_ty_live hinv_k (fun r hr => (hrecv_dom r hr).1) hrecv
+        (fun _ h => by cases h; exact hu_live) (fun _ h => by cases h)
+    obtain ⟨ru0, hru0, hsub_u⟩ := hu_dyn
+    rw [hu] at hru0; cases hru0
+    have hslot_ru : FS.slotTy ru.ty slot = some T_slot := FS.slotTy_inherit ru.ty T_rx slot T_slot hsub_u hslot_ty
+    have hslot_mem : slot ∈ TG.strongSlots ru.ty := (FS.slotTy_dom ru.ty slot).mp (by simp [hslot_ru])
+    have hhv_typed := hinv_k.heap_slots_typed u ru slot hv T_slot hu hslot_ru hsl
+    have hall_u : (CoreFunction.instOperands inst.op).all (checkR8UseOp fn linCur) = true := List.all_eq_true.mpr huses
+    unfold stepR8Inst at hstepR8
+    rw [hall_u] at hstepR8; simp only [Bool.not_true, Bool.false_eq_true, ite_false] at hstepR8
+    rw [hop, hdst] at hstepR8; dsimp only at hstepR8
+    have hcanN : canDefineNonOwned linCur dst = true := by
+      cases h : canDefineNonOwned linCur dst with | true => rfl | false => rw [h] at hstepR8; simp at hstepR8
+    simp only [hcanN, ite_true, hstr_dst, Option.some.injEq] at hstepR8; subst hstepR8
+    have hm0 := canDefineNonOwned_mult_zero hlinCur hdst_lt hdst_can hcanN
+    refine {
+      wf := hinv_k.wf
+      weak_flag := hinv_k.weak_flag
+      heap_slots_typed := hinv_k.heap_slots_typed
+      pc_valid := ⟨blk, hblk, hilt⟩
+      lin_sound := ⟨setLin (severOnDef fn dst linCur) dst (.borrowed 0), hrunNext, fun r hr hrc => ?_, ?_,
+        phiBorrowSound_of_setReg_mono hreg hblk hinst hdst hpbCur rfl rfl
+          (fun w => by
+            rw [regRootCount_setReg_zeroMult fn _ _ hdst_lt hdst_can hm0 (valToCoreVal hv) 0 w]; simp)
+          (fun _ h => h) (fun _ h => h)⟩
+      fresh_bounds := hinv_k.fresh_bounds
+      regs_bounded := ⟨fun r hr o hro => ?_, fun r hr cb hcb => ?_⟩
+      weakTys_ok := hinv_k.weakTys_ok
+      root_partition := fun o => by
+        rw [regRootCount_setReg_zeroMult fn _ _ hdst_lt hdst_can hm0 (valToCoreVal hv) 0 o]
+        simp [hinv_k.root_partition o]
+      zeroInit_null := fun r hr hz v' hv' => ?_
+      extPinned_root := fun r hr hcan hpin o ho => ?_
+      regs_ty_live := fun r hr v' hv' hp hw => ?_
+      regs_ptr_strong := fun r hr o ho => ?_
+      regs_weak_ty := fun r hr cb hcb => ?_
+      ret_ty_ok := fun rv0 hrv0 _ _ => by rw [hret] at hrv0; cases hrv0
+    }
+    · by_cases hrd : r = dst
+      · subst hrd; simp [setMult, setLin, LinMultMatch]
+      · simp only [setMult, setLin, beq_eq_false_iff_ne.mpr hrd, Bool.false_eq_true, ite_false]
+        exact linSound_severOnDef hlinCur dst r hr hrc
+    · intro r hr hcan ⟨j, hj⟩ bRecv bSlot hsbR o ho
+      by_cases hrd : r = dst
+      · subst hrd
+        simp only [setReg, beq_self_eq_true, ite_true, Option.some.injEq] at ho
+        have hhv_ptr : hv = Val.ptr o := by
+          cases hv with
+          | ptr v => simp only [valToCoreVal, CoreVal.ptr.injEq] at ho; subst ho; rfl
+          | null | scalar => simp [valToCoreVal] at ho
+        subst hhv_ptr
+        cases recv with
+        | constNull => simp [evalOperand] at hrecv
+        | constScalar _ => simp [evalOperand] at hrecv
+        | reg recvR =>
+          have hsb_dst : fn.slotBorrowOf r = some (fn.stripCopyAliases recvR, slot) := by
+            unfold CoreFunction.slotBorrowOf CoreFunction.getInst?
+            rw [hdst_can]; dsimp only; rw [hdst_def]; dsimp only; rw [hblk]; dsimp only; rw [hinst]; dsimp only; rw [hop]
+          rw [hsb_dst] at hsbR; cases hsbR
+          have ⟨hca, hbdom⟩ := trace_copy_alias_eq hdom hreg hty ht hinitB hinitI hk_lt fn.numRegs recvR (hrecv_dom recvR rfl)
+          have hne_bd : fn.stripCopyAliases recvR ≠ r := by
+            intro heq
+            change RegDomLoc fn (fn.stripCopyAliases recvR) ⟨(tr[k]'hk_lt).blk, (tr[k]'hk_lt).idx⟩ at hbdom
+            rw [heq] at hbdom
+            have h2 := hbdom.2; rw [hdst_def] at h2; dsimp only at h2
+            rcases h2 with ⟨_, hlt⟩ | ⟨hne, _⟩
+            · exact Nat.lt_irrefl _ hlt
+            · exact hne rfl
+          have hbf := beq_eq_false_iff_ne.mpr hne_bd
+          refine ⟨u, ?_, fun ru' hru' => by rw [hu] at hru'; cases hru'; exact hsl⟩
+          simp only [setReg, hbf, Bool.false_eq_true, ite_false]
+          exact hca.symm.trans hrecv
+      · have hbf := beq_eq_false_iff_ne.mpr hrd
+        simp only [setReg, hbf, Bool.false_eq_true, ite_false] at ho
+        simp only [setLin, hbf, Bool.false_eq_true, ite_false] at hj
+        unfold severOnDef at hj; rw [hsbR] at hj; dsimp only at hj
+        by_cases hbd : bRecv = dst
+        · subst hbd; simp only [beq_self_eq_true, ite_true] at hj
+          exact absurd hj (severSlotState_ne_borrowed _ _)
+        · have hbf2 := beq_eq_false_iff_ne.mpr hbd
+          simp only [hbf2, Bool.false_eq_true, ite_false] at hj
+          obtain ⟨u', hu', hsu'⟩ := hsbCur r hr hcan ⟨j, hj⟩ bRecv bSlot hsbR o ho
+          exact ⟨u', by simp only [setReg, hbf2, Bool.false_eq_true, ite_false]; exact hu', hsu'⟩
+    · by_cases hrd : r = dst
+      · subst hrd; simp only [setReg, beq_self_eq_true, ite_true, Option.some.injEq] at hro
+        cases hv with
+        | ptr v =>
+          simp only [valToCoreVal, CoreVal.ptr.injEq] at hro; subst hro
+          exact hinv_k.fresh_bounds.1 v (hinv_k.wf.i3_heap_closure u ru slot v hu hslot_mem hsl)
+        | null | scalar => simp [valToCoreVal] at hro
+      · simp only [setReg, beq_eq_false_iff_ne.mpr hrd, Bool.false_eq_true, ite_false] at hro
+        exact hinv_k.regs_bounded.1 r hr o hro
+    · by_cases hrd : r = dst
+      · subst hrd; simp only [setReg, beq_self_eq_true, ite_true, Option.some.injEq] at hcb
+        cases hv <;> simp [valToCoreVal] at hcb
+      · simp only [setReg, beq_eq_false_iff_ne.mpr hrd, Bool.false_eq_true, ite_false] at hcb
+        exact hinv_k.regs_bounded.2 r hr cb hcb
+    · by_cases hrd : r = dst
+      · subst hrd; rw [hdst_not_zi blk inst r hblk hinst hdst (by rw [hop]; intro h; cases h)] at hz; cases hz
+      · simp only [setReg, beq_eq_false_iff_ne.mpr hrd, Bool.false_eq_true, ite_false] at hv'
+        exact hinv_k.zeroInit_null r hr hz v' hv'
+    · by_cases hrd : r = dst
+      · subst hrd; rw [hdst_not_pin blk inst r hblk hinst hdst (fun _ _ _ h => by rw [hop] at h; cases h)] at hpin; cases hpin
+      · simp only [setReg, beq_eq_false_iff_ne.mpr hrd, Bool.false_eq_true, ite_false] at ho
+        exact hinv_k.extPinned_root r hr hcan hpin o ho
+    · by_cases hrd : r = dst
+      · subst hrd; simp only [setReg, beq_self_eq_true, ite_true, Option.some.injEq] at hv'; subst hv'
+        rw [hdst_ty, hdt_eq]
+        rcases hhv_typed with rfl | ⟨v, rfl, hty_v⟩
+        · rcases hts_strong with ⟨tn, rfl⟩ | rfl <;> trivial
+        · exact hty_v
+      · simp only [setReg, beq_eq_false_iff_ne.mpr hrd, Bool.false_eq_true, ite_false] at hv'
+        exact hinv_k.regs_ty_live r hr v' hv' hp hw
+    · by_cases hrd : r = dst
+      · subst hrd; rw [hdst_ty]; exact hstr_dst
+      · simp only [setReg, beq_eq_false_iff_ne.mpr hrd, Bool.false_eq_true, ite_false] at ho
+        exact hinv_k.regs_ptr_strong r hr o ho
+    · by_cases hrd : r = dst
+      · subst hrd; simp only [setReg, beq_self_eq_true, ite_true, Option.some.injEq] at hcb
+        cases hv <;> simp [valToCoreVal] at hcb
+      · simp only [setReg, beq_eq_false_iff_ne.mpr hrd, Bool.false_eq_true, ite_false] at hcb
+        exact hinv_k.regs_weak_ty r hr cb hcb
+  | @borrowFieldLoadNull blk inst dst recv slot hret hblk hinst hop hdst _ =>
+    obtain ⟨hilt, linCur, linNext, _, hrunNext, hlinCur, hsbCur, hpbCur, hstepR8, huses⟩ :=
+      step_inst_r8_extract hr8 hinv_k hblk hinst
+    have ⟨hdst_lt, _, hdst_ty, hdst_can⟩ :=
+      dst_canon_of_not_copy hreg hblk hinst hdst (fun s h => by rw [hop] at h; cases h)
+    have hty_fl := hty.inst_ty_ok _ blk _ inst hblk hinst
+    rw [hop] at hty_fl; dsimp only at hty_fl
+    obtain ⟨_, T_rx, T_slot, _, hslot_ty, hdt_eq⟩ := hty_fl
+    have hts_strong := hstrong_slots T_rx slot T_slot hslot_ty
+    have hstr_dst : inst.dstTy.isStrongPtr = true := by
+      rw [hdt_eq]; rcases hts_strong with ⟨tn, rfl⟩ | rfl <;> rfl
+    have hall_u : (CoreFunction.instOperands inst.op).all (checkR8UseOp fn linCur) = true := List.all_eq_true.mpr huses
+    unfold stepR8Inst at hstepR8
+    rw [hall_u] at hstepR8; simp only [Bool.not_true, Bool.false_eq_true, ite_false] at hstepR8
+    rw [hop, hdst] at hstepR8; dsimp only at hstepR8
+    have hcanN : canDefineNonOwned linCur dst = true := by
+      cases h : canDefineNonOwned linCur dst with | true => rfl | false => rw [h] at hstepR8; simp at hstepR8
+    simp only [hcanN, ite_true, hstr_dst, Option.some.injEq] at hstepR8; subst hstepR8
+    have hm0 := canDefineNonOwned_mult_zero hlinCur hdst_lt hdst_can hcanN
+    refine {
+      wf := hinv_k.wf
+      weak_flag := hinv_k.weak_flag
+      heap_slots_typed := hinv_k.heap_slots_typed
+      pc_valid := ⟨blk, hblk, hilt⟩
+      lin_sound := ⟨setLin (severOnDef fn dst linCur) dst (.borrowed 0), hrunNext, fun r hr hrc => ?_, ?_,
+        phiBorrowSound_of_setReg_mono hreg hblk hinst hdst hpbCur rfl rfl
+          (fun w => by
+            rw [regRootCount_setReg_zeroMult fn _ _ hdst_lt hdst_can hm0 .null 0 w]; simp)
+          (fun _ h => h) (fun _ h => h)⟩
+      fresh_bounds := hinv_k.fresh_bounds
+      regs_bounded := ⟨fun r hr o hro => ?_, fun r hr cb hcb => ?_⟩
+      weakTys_ok := hinv_k.weakTys_ok
+      root_partition := fun o => by
+        rw [regRootCount_setReg_zeroMult fn _ _ hdst_lt hdst_can hm0 .null 0 o]
+        simp [hinv_k.root_partition o]
+      zeroInit_null := fun r hr hz v' hv' => ?_
+      extPinned_root := fun r hr hcan hpin o ho => ?_
+      regs_ty_live := fun r hr v' hv' hp hw => ?_
+      regs_ptr_strong := fun r hr o ho => ?_
+      regs_weak_ty := fun r hr cb hcb => ?_
+      ret_ty_ok := fun rv0 hrv0 _ _ => by rw [hret] at hrv0; cases hrv0
+    }
+    · by_cases hrd : r = dst
+      · subst hrd; simp [setMult, setLin, LinMultMatch]
+      · simp only [setMult, setLin, beq_eq_false_iff_ne.mpr hrd, Bool.false_eq_true, ite_false]
+        exact linSound_severOnDef hlinCur dst r hr hrc
+    · intro r hr hcan ⟨j, hj⟩ bRecv bSlot hsbR o ho
+      by_cases hrd : r = dst
+      · subst hrd; simp [setReg] at ho
+      · have hbf := beq_eq_false_iff_ne.mpr hrd
+        simp only [setReg, hbf, Bool.false_eq_true, ite_false] at ho
+        simp only [setLin, hbf, Bool.false_eq_true, ite_false] at hj
+        unfold severOnDef at hj; rw [hsbR] at hj; dsimp only at hj
+        by_cases hbd : bRecv = dst
+        · subst hbd; simp only [beq_self_eq_true, ite_true] at hj
+          exact absurd hj (severSlotState_ne_borrowed _ _)
+        · have hbf2 := beq_eq_false_iff_ne.mpr hbd
+          simp only [hbf2, Bool.false_eq_true, ite_false] at hj
+          obtain ⟨u', hu', hsu'⟩ := hsbCur r hr hcan ⟨j, hj⟩ bRecv bSlot hsbR o ho
+          exact ⟨u', by simp only [setReg, hbf2, Bool.false_eq_true, ite_false]; exact hu', hsu'⟩
     · by_cases hrd : r = dst
       · subst hrd; simp [setReg] at hro
       · simp only [setReg, beq_eq_false_iff_ne.mpr hrd, Bool.false_eq_true, ite_false] at hro
@@ -9565,13 +11501,13 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
       · simp only [setReg, beq_eq_false_iff_ne.mpr hrd, Bool.false_eq_true, ite_false] at hcb
         exact hinv_k.regs_weak_ty r hr cb hcb
   | @clearSlotPtr blk inst recv slot u hret hblk hinst hop hrecv =>
-    obtain ⟨hilt, linCur, linNext, _, hrunNext, hlinCur, hstepR8, huses⟩ :=
+    obtain ⟨hilt, linCur, linNext, _, hrunNext, hlinCur, hsbCur, hpbCur, hstepR8, huses⟩ :=
       step_inst_r8_extract hr8 hinv_k hblk hinst
     have huse_recv : checkR8UseOp fn linCur recv = true := huses recv (by rw [hop]; exact List.mem_cons_self ..)
     have hrecv_dom : ∀ r, recv = .reg r → RegDomLoc fn r ⟨(tr[k]'hk_lt).blk, (tr[k]'hk_lt).idx⟩ := fun r hr =>
       operandDominatesInst_to_regDomLoc (hr ▸ hty.inst_ops_dom _ blk _ inst hblk hinst recv (by rw [hop]; exact List.mem_cons_self ..))
-    have hu_live := (checkR8UseOp_implies_root_pos hdom hreg hty horacle ht hinitB hinitI hk_lt hinv_prefix
-      hlinCur hrecv_dom huse_recv hrecv).2
+    have hu_live := (checkR8UseOp_implies_reach hdom hreg hty horacle ht hinitB hinitI hk_lt hinv_prefix
+      hlinCur hsbCur hpbCur hrecv_dom huse_recv hrecv).2
     have hty_cs := hty.inst_ty_ok _ blk _ inst hblk hinst
     rw [hop] at hty_cs; dsimp only at hty_cs
     obtain ⟨_, T_rx, T_slot, hrx_ty, hslot_ty⟩ := hty_cs
@@ -9593,29 +11529,39 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
           (micro2_loadOld (tr[k]'hk_lt).heap u slot)) u Val.null .elide := rfl
     have hsurv_rec : ∀ o r', (execClearSlot TG (tr[k]'hk_lt).heap u slot).heap o = some r' →
         ∃ r, (tr[k]'hk_lt).heap.heap o = some r ∧ r'.ty = r.ty ∧
-          ∀ s hv, r'.slots s = some hv → hv = Val.null ∨ r.slots s = some hv := by
+          (∀ s, (o ≠ u ∨ s ≠ slot) → r'.slots s = r.slots s) ∧
+          (∀ s hv, r'.slots s = some hv → hv = Val.null ∨ r.slots s = some hv) := by
       intro o r' hr'
       rw [hcs_eq] at hr'
       obtain ⟨r3, hr3, ht3, _, hsl3, _⟩ := h45.2.2.2.2.1 o r' hr'
       unfold micro3_overwrite SafeState.setSlot SafeState.updateObj at hr3
       by_cases hou : o = u
       · subst hou; simp only [ite_true, hru, Option.map_some, Option.some.injEq] at hr3; subst hr3
-        refine ⟨ru, hru, ht3, fun s hv hvs => ?_⟩
-        rw [hsl3] at hvs; by_cases hss : s = slot
-        · subst hss; simp only [ite_true, Option.some.injEq] at hvs; exact Or.inl hvs.symm
-        · simp only [hss, ite_false] at hvs; exact Or.inr hvs
-      · simp only [hou, ite_false] at hr3; exact ⟨r3, hr3, ht3, fun s hv hvs => Or.inr (hsl3 ▸ hvs)⟩
+        refine ⟨ru, hru, ht3, fun s hne => ?_, fun s hv hvs => ?_⟩
+        · rw [hsl3]; rcases hne with hne | hne
+          · exact absurd rfl hne
+          · simp only [hne, ite_false]
+        · rw [hsl3] at hvs; by_cases hss : s = slot
+          · subst hss; simp only [ite_true, Option.some.injEq] at hvs; exact Or.inl hvs.symm
+          · simp only [hss, ite_false] at hvs; exact Or.inr hvs
+      · simp only [hou, ite_false] at hr3; exact ⟨r3, hr3, ht3, fun s _ => by rw [hsl3], fun s hv hvs => Or.inr (hsl3 ▸ hvs)⟩
     have hsurv_ty : ∀ o r r', (tr[k]'hk_lt).heap.heap o = some r → (execClearSlot TG (tr[k]'hk_lt).heap u slot).heap o = some r' → r'.ty = r.ty := by
-      intro o r r' hr hr'; obtain ⟨r0, hr0, ht0, _⟩ := hsurv_rec o r' hr'; rw [hr] at hr0; cases hr0; exact ht0
+      intro o r r' hr hr'; obtain ⟨r0, hr0, ht0, _, _⟩ := hsurv_rec o r' hr'; rw [hr] at hr0; cases hr0; exact ht0
     refine {
       wf := hwf'
       weak_flag := hflag'
       heap_slots_typed := heapSlotsTyped_of_surv hinv_k.heap_slots_typed hwf'
-        (fun o r' hr' => let ⟨r, hr, ht0, _⟩ := hsurv_rec o r' hr'; ⟨r, hr, ht0⟩)
+        (fun o r' hr' => let ⟨r, hr, ht0, _, _⟩ := hsurv_rec o r' hr'; ⟨r, hr, ht0⟩)
         (fun o r r' s hv hr hr' hrs' => by
-          obtain ⟨r0, hr0, _, hs0⟩ := hsurv_rec o r' hr'; rw [hr] at hr0; cases hr0; exact hs0 s hv hrs')
+          obtain ⟨r0, hr0, _, _, hs0⟩ := hsurv_rec o r' hr'; rw [hr] at hr0; cases hr0; exact hs0 s hv hrs')
       pc_valid := ⟨blk, hblk, hilt⟩
-      lin_sound := ⟨linCur, hrunNext, hlinCur⟩
+      lin_sound := ⟨severAllPhiBorrows fn (severOnWrite TG FS fn recv slot linCur), hrunNext,
+        linSound_severAllPhiBorrows (linSound_severOnWrite hlinCur recv slot),
+        severAllPhiBorrows_severOnWrite_comm.symm ▸
+          slotBorrowSound_of_slotWrite hreg hty hinv_k hsbCur rfl hrx_ty hru hsub_u
+            (fun _ _ _ j hj => ⟨j, severAllPhiBorrows_borrowed_inv hj⟩)
+            (fun o r' hr' => let ⟨r, hr, _, hneq, _⟩ := hsurv_rec o r' hr'; ⟨r, hr, hneq⟩),
+        fun r _ _ hphi h0 _ _ => absurd h0 (severAllPhiBorrows_ne_borrowed hphi 0)⟩
       fresh_bounds := ⟨fun o ho => hinv_k.fresh_bounds.1 o (h45.1 o (hcs_eq ▸ ho)),
                        fun cb hcb => hinv_k.fresh_bounds.2 cb (h45.2.2.1 ▸ (hcs_eq ▸ hcb))⟩
       regs_bounded := hinv_k.regs_bounded
@@ -9633,18 +11579,36 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
       ret_ty_ok := fun rv0 hrv0 _ _ => by rw [hret] at hrv0; cases hrv0
     }
   | @clearSlotNull blk inst recv slot hret hblk hinst hop _ =>
-    obtain ⟨hilt, linCur, linNext, _, hrunNext, hlinCur, hstepR8, huses⟩ :=
+    obtain ⟨hilt, linCur, linNext, _, hrunNext, hlinCur, hsbCur, _, hstepR8, huses⟩ :=
       step_inst_r8_extract hr8 hinv_k hblk hinst
     have hall_u : (CoreFunction.instOperands inst.op).all (checkR8UseOp fn linCur) = true := List.all_eq_true.mpr huses
     unfold stepR8Inst at hstepR8
     rw [hall_u] at hstepR8; simp only [Bool.not_true, Bool.false_eq_true, ite_false] at hstepR8
     rw [hop] at hstepR8; simp only [Option.some.injEq] at hstepR8; subst hstepR8
-    exact { hinv_k with pc_valid := ⟨blk, hblk, hilt⟩, lin_sound := ⟨linCur, hrunNext, hlinCur⟩ }
+    exact { hinv_k with
+      pc_valid := ⟨blk, hblk, hilt⟩
+      lin_sound := ⟨severAllPhiBorrows fn (severOnWrite TG FS fn recv slot linCur), hrunNext,
+        linSound_severAllPhiBorrows (linSound_severOnWrite hlinCur recv slot),
+        slotBorrowSound_of_same_regs_surv_slots hreg hty hinv_k hsbCur rfl
+          (fun r _ _ j hj => by
+            have hj' := severAllPhiBorrows_borrowed_inv hj
+            unfold severOnWrite at hj'
+            cases hsb : fn.slotBorrowOf r with
+            | none => rw [hsb] at hj'; exact ⟨j, hj'⟩
+            | some _ =>
+              rw [hsb] at hj'; dsimp only at hj'
+              split at hj'
+              · exact absurd hj' (severSlotState_ne_borrowed _ _)
+              · exact ⟨j, hj'⟩)
+          (fun _ ru' _ h => ⟨ru', h, rfl⟩),
+        fun r _ _ hphi h0 _ _ => absurd h0 (severAllPhiBorrows_ne_borrowed hphi 0)⟩ }
   | @weakDowngradePtr blk inst dst src o wt hret hblk hinst hop hdst hdstTy heval harc hfw =>
-    obtain ⟨hilt, linCur, linNext, _, hrunNext, hlinCur, hstepR8, huses⟩ :=
+    obtain ⟨hilt, linCur, linNext, _, hrunNext, hlinCur, hsbCur, hpbCur, hstepR8, huses⟩ :=
       step_inst_r8_extract hr8 hinv_k hblk hinst
-    have ⟨hdst_lt, _, hdst_ty, hdst_can⟩ :=
+    have ⟨hdst_lt, hdst_def, hdst_ty, hdst_can⟩ :=
       dst_canon_of_not_copy hreg hblk hinst hdst (fun s h => by rw [hop] at h; cases h)
+    have hdst_nbfl : fn.slotBorrowOf dst = none :=
+      slotBorrowOf_none_of_inst_ne hdst_can hdst_def hblk hinst (fun _ _ h => by rw [hop] at h; cases h)
     have hty_wd := hty.inst_ty_ok _ blk _ inst hblk hinst
     rw [hop] at hty_wd; dsimp only at hty_wd
     have hsrc_lt : ∀ r, src = .reg r → r < fn.numRegs := fun r hr =>
@@ -9791,7 +11755,14 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
         (fun o' r r' s hv hr hr' hrs' => by
           obtain ⟨r0, hr0, _, hsl0⟩ := hres_props.2.2.2.2.2.2.2.2.2.1 o' r' hr'; rw [hr] at hr0; cases hr0; exact Or.inr (hsl0 ▸ hrs'))
       pc_valid := ⟨blk, hblk, hilt⟩
-      lin_sound := ⟨setLin linCur dst .uninit, hrunNext, fun r hr hrc => ?_⟩
+      lin_sound := ⟨setLin (severOnDef fn dst linCur) dst .uninit, hrunNext, fun r hr hrc => ?_,
+        slotBorrowSound_of_setReg_nonSlotBorrow hreg hty hinv_k hsbCur hdst_nbfl rfl (fun _ _ _ j hj => ⟨j, hj⟩)
+          (fun u' ru' _ hru' => let ⟨ru0, hru0, _, hsl0⟩ := hres_props.2.2.2.2.2.2.2.2.2.1 u' ru' hru'; ⟨ru0, hru0, hsl0⟩),
+        phiBorrowSound_of_setReg_mono hreg hblk hinst hdst hpbCur rfl rfl
+          (fun w => by
+            rw [regRootCount_setReg_zeroMult fn _ _ hdst_lt hdst_can hm0 (.weak res.2.1) 0 w]; simp)
+          (fun x hx => hres_props.1.symm ▸ hx)
+          (g_heap_edges_mono_of_eq_live hres_props.1 hres_props.2.2.2.2.2.2.2.2.2.1)⟩
       fresh_bounds := ⟨fun o' ho' => hinv_k.fresh_bounds.1 o' (hres_props.1 ▸ ho'), hres_props.2.2.2.1⟩
       regs_bounded := ⟨fun r hr o' hro => ?_, fun r hr cb hcb => ?_⟩
       weakTys_ok := hres_props.2.2.2.2.2.2.2.2.2.2
@@ -9808,7 +11779,7 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
     · by_cases hrd : r = dst
       · subst hrd; simp [setMult, setLin, LinMultMatch]
       · simp only [setMult, setLin, beq_eq_false_iff_ne.mpr hrd, Bool.false_eq_true, ite_false]
-        exact hlinCur r hr hrc
+        exact linSound_severOnDef hlinCur dst r hr hrc
     · by_cases hrd : r = dst
       · subst hrd; simp [setReg] at hro
       · simp only [setReg, beq_eq_false_iff_ne.mpr hrd, Bool.false_eq_true, ite_false] at hro
@@ -9849,10 +11820,12 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
       · simp only [setReg, beq_eq_false_iff_ne.mpr hrd, Bool.false_eq_true, ite_false] at hcb
         exact hinv_k.regs_weak_ty r hr cb hcb
   | @weakUpgrade blk inst dst wh cb hret hblk hinst hop hdst heval =>
-    obtain ⟨hilt, linCur, linNext, _, hrunNext, hlinCur, hstepR8, huses⟩ :=
+    obtain ⟨hilt, linCur, linNext, _, hrunNext, hlinCur, hsbCur, hpbCur, hstepR8, huses⟩ :=
       step_inst_r8_extract hr8 hinv_k hblk hinst
-    have ⟨hdst_lt, _, hdst_ty, hdst_can⟩ :=
+    have ⟨hdst_lt, hdst_def, hdst_ty, hdst_can⟩ :=
       dst_canon_of_not_copy hreg hblk hinst hdst (fun s h => by rw [hop] at h; cases h)
+    have hdst_nbfl : fn.slotBorrowOf dst = none :=
+      slotBorrowOf_none_of_inst_ne hdst_can hdst_def hblk hinst (fun _ _ h => by rw [hop] at h; cases h)
     have hty_wu := hty.inst_ty_ok _ blk _ inst hblk hinst
     rw [hop] at hty_wu; dsimp only at hty_wu
     have hstr_dst : inst.dstTy.isStrongPtr = true := by
@@ -9922,7 +11895,16 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
         (fun o r r' s hv hr hr' hrs' => by
           obtain ⟨r0, hr0, _, hsl0⟩ := hwu_props.2.2.2.2.1 o r' hr'; rw [hr] at hr0; cases hr0; exact Or.inr (hsl0 ▸ hrs'))
       pc_valid := ⟨blk, hblk, hilt⟩
-      lin_sound := ⟨setLin linCur dst (.owned 1), hrunNext, fun r hr hrc => ?_⟩
+      lin_sound := ⟨setLin (severOnDef fn dst linCur) dst (.owned 1), hrunNext, fun r hr hrc => ?_,
+        slotBorrowSound_of_setReg_nonSlotBorrow hreg hty hinv_k hsbCur hdst_nbfl rfl (fun _ _ _ j hj => ⟨j, hj⟩)
+          (fun u' ru' _ hru' => let ⟨ru0, hru0, _, hsl0⟩ := hwu_props.2.2.2.2.1 u' ru' hru'; ⟨ru0, hru0, hsl0⟩),
+        phiBorrowSound_of_setReg_mono hreg hblk hinst hdst hpbCur rfl rfl
+          (fun w => by
+            simp only [hstr_dst, ite_true]
+            rw [regRootCount_setReg_zeroMult fn _ _ hdst_lt hdst_can hm0 _ 1 w]
+            exact Nat.le_add_right _ _)
+          (fun x hx => hwu_props.1.symm ▸ hx)
+          (g_heap_edges_mono_of_eq_live hwu_props.1 hwu_props.2.2.2.2.1)⟩
       fresh_bounds := ⟨fun o ho => hinv_k.fresh_bounds.1 o (hwu_props.1 ▸ ho),
                        fun cb' hcb' => hinv_k.fresh_bounds.2 cb' (hwu_props.2.1 ▸ hcb')⟩
       regs_bounded := ⟨fun r hr o hro => ?_, fun r hr cb' hcb' => ?_⟩
@@ -9942,7 +11924,7 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
     · by_cases hrd : r = dst
       · subst hrd; simp [hstr_dst, setMult, setLin, LinMultMatch]
       · simp only [hstr_dst, ite_true, setMult, setLin, beq_eq_false_iff_ne.mpr hrd, Bool.false_eq_true, ite_false]
-        exact hlinCur r hr hrc
+        exact linSound_severOnDef hlinCur dst r hr hrc
     · by_cases hrd : r = dst
       · subst hrd; simp only [setReg, beq_self_eq_true, ite_true, Option.some.injEq] at hro
         exact hinv_k.fresh_bounds.1 o (hwu_props.2.2.2.2.2.1 o hro)
@@ -9992,7 +11974,7 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
       · simp only [setReg, beq_eq_false_iff_ne.mpr hrd, Bool.false_eq_true, ite_false] at hcb'
         exact hinv_k.regs_weak_ty r hr cb' hcb'
   | @weakRelease blk inst wh cb hret hblk hinst hop _ =>
-    obtain ⟨hilt, linCur, linNext, _, hrunNext, hlinCur, hstepR8, huses⟩ :=
+    obtain ⟨hilt, linCur, linNext, _, hrunNext, hlinCur, hsbCur, hpbCur, hstepR8, huses⟩ :=
       step_inst_r8_extract hr8 hinv_k hblk hinst
     have hall_u : (CoreFunction.instOperands inst.op).all (checkR8UseOp fn linCur) = true := List.all_eq_true.mpr huses
     unfold stepR8Inst at hstepR8
@@ -10052,7 +12034,13 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
         (fun o r r' s hv hr hr' hrs' => by
           obtain ⟨r0, hr0, _, hsl0⟩ := hwr_props.2.2.2.2 o r' hr'; rw [hr] at hr0; cases hr0; exact Or.inr (hsl0 ▸ hrs'))
       pc_valid := ⟨blk, hblk, hilt⟩
-      lin_sound := ⟨linCur, hrunNext, hlinCur⟩
+      lin_sound := ⟨linCur, hrunNext, hlinCur,
+        slotBorrowSound_of_same_regs_surv_slots hreg hty hinv_k hsbCur rfl (fun _ _ _ j hj => ⟨j, hj⟩)
+          (fun u' ru' _ hru' => let ⟨ru0, hru0, _, hsl0⟩ := hwr_props.2.2.2.2 u' ru' hru'; ⟨ru0, hru0, hsl0⟩),
+        phiBorrowSound_of_mono_step hpbCur rfl (fun _ _ _ _ => ⟨rfl, id⟩)
+          (fun _ => Nat.le_refl _)
+          (fun x hx => hwr_props.1.symm ▸ hx)
+          (g_heap_edges_mono_of_eq_live hwr_props.1 hwr_props.2.2.2.2)⟩
       fresh_bounds := ⟨fun o ho => hinv_k.fresh_bounds.1 o (hwr_props.1 ▸ ho),
                        fun cb' hcb' => hinv_k.fresh_bounds.2 cb' (hwr_props.2.2.1 cb' hcb')⟩
       regs_bounded := hinv_k.regs_bounded
@@ -10068,10 +12056,12 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
       ret_ty_ok := fun rv0 hrv0 _ _ => by rw [hret] at hrv0; cases hrv0
     }
   | @scalarOp blk inst dst bop lhs rhs a b hret hblk hinst hop hdst _ _ =>
-    obtain ⟨hilt, linCur, linNext, _, hrunNext, hlinCur, hstepR8, huses⟩ :=
+    obtain ⟨hilt, linCur, linNext, _, hrunNext, hlinCur, hsbCur, hpbCur, hstepR8, huses⟩ :=
       step_inst_r8_extract hr8 hinv_k hblk hinst
-    have ⟨hdst_lt, _, hdst_ty, hdst_can⟩ :=
+    have ⟨hdst_lt, hdst_def, hdst_ty, hdst_can⟩ :=
       dst_canon_of_not_copy hreg hblk hinst hdst (fun s h => by rw [hop] at h; cases h)
+    have hdst_nbfl : fn.slotBorrowOf dst = none :=
+      slotBorrowOf_none_of_inst_ne hdst_can hdst_def hblk hinst (fun _ _ h => by rw [hop] at h; cases h)
     have hty_s := hty.inst_ty_ok _ blk _ inst hblk hinst
     rw [hop] at hty_s; dsimp only at hty_s
     have hall_u : (CoreFunction.instOperands inst.op).all (checkR8UseOp fn linCur) = true := List.all_eq_true.mpr huses
@@ -10087,7 +12077,13 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
       weak_flag := hinv_k.weak_flag
       heap_slots_typed := hinv_k.heap_slots_typed
       pc_valid := ⟨blk, hblk, hilt⟩
-      lin_sound := ⟨setLin linCur dst .uninit, hrunNext, fun r hr hrc => ?_⟩
+      lin_sound := ⟨setLin (severOnDef fn dst linCur) dst .uninit, hrunNext, fun r hr hrc => ?_,
+        slotBorrowSound_of_setReg_nonSlotBorrow hreg hty hinv_k hsbCur hdst_nbfl rfl (fun _ _ _ j hj => ⟨j, hj⟩)
+          (fun _ ru' _ h => ⟨ru', h, rfl⟩),
+        phiBorrowSound_of_setReg_mono hreg hblk hinst hdst hpbCur rfl rfl
+          (fun w => by
+            rw [regRootCount_setReg_zeroMult fn _ _ hdst_lt hdst_can hm0 (.scalar (bop.eval a b)) 0 w]; simp)
+          (fun _ h => h) (fun _ h => h)⟩
       fresh_bounds := hinv_k.fresh_bounds
       regs_bounded := ⟨fun r hr o hro => ?_, fun r hr cb hcb => ?_⟩
       weakTys_ok := hinv_k.weakTys_ok
@@ -10104,7 +12100,7 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
     · by_cases hrd : r = dst
       · subst hrd; simp [setMult, setLin, LinMultMatch]
       · simp only [setMult, setLin, beq_eq_false_iff_ne.mpr hrd, Bool.false_eq_true, ite_false]
-        exact hlinCur r hr hrc
+        exact linSound_severOnDef hlinCur dst r hr hrc
     · by_cases hrd : r = dst
       · subst hrd; simp [setReg] at hro
       · simp only [setReg, beq_eq_false_iff_ne.mpr hrd, Bool.false_eq_true, ite_false] at hro
@@ -10135,10 +12131,12 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
       · simp only [setReg, beq_eq_false_iff_ne.mpr hrd, Bool.false_eq_true, ite_false] at hcb
         exact hinv_k.regs_weak_ty r hr cb hcb
   | @zeroInit blk inst dst hret hblk hinst hop hdst =>
-    obtain ⟨hilt, linCur, linNext, _, hrunNext, hlinCur, hstepR8, huses⟩ :=
+    obtain ⟨hilt, linCur, linNext, _, hrunNext, hlinCur, hsbCur, hpbCur, hstepR8, huses⟩ :=
       step_inst_r8_extract hr8 hinv_k hblk hinst
-    have ⟨hdst_lt, _, hdst_ty, hdst_can⟩ :=
+    have ⟨hdst_lt, hdst_def, hdst_ty, hdst_can⟩ :=
       dst_canon_of_not_copy hreg hblk hinst hdst (fun s h => by rw [hop] at h; cases h)
+    have hdst_nbfl : fn.slotBorrowOf dst = none :=
+      slotBorrowOf_none_of_inst_ne hdst_can hdst_def hblk hinst (fun _ _ h => by rw [hop] at h; cases h)
     have hty_z := hty.inst_ty_ok _ blk _ inst hblk hinst
     rw [hop] at hty_z; dsimp only at hty_z
     have hall_u : (CoreFunction.instOperands inst.op).all (checkR8UseOp fn linCur) = true := List.all_eq_true.mpr huses
@@ -10154,7 +12152,13 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
       weak_flag := hinv_k.weak_flag
       heap_slots_typed := hinv_k.heap_slots_typed
       pc_valid := ⟨blk, hblk, hilt⟩
-      lin_sound := ⟨setLin linCur dst .uninit, hrunNext, fun r hr hrc => ?_⟩
+      lin_sound := ⟨setLin (severOnDef fn dst linCur) dst .uninit, hrunNext, fun r hr hrc => ?_,
+        slotBorrowSound_of_setReg_nonSlotBorrow hreg hty hinv_k hsbCur hdst_nbfl rfl (fun _ _ _ j hj => ⟨j, hj⟩)
+          (fun _ ru' _ h => ⟨ru', h, rfl⟩),
+        phiBorrowSound_of_setReg_mono hreg hblk hinst hdst hpbCur rfl rfl
+          (fun w => by
+            rw [regRootCount_setReg_zeroMult fn _ _ hdst_lt hdst_can hm0 .null 0 w]; simp)
+          (fun _ h => h) (fun _ h => h)⟩
       fresh_bounds := hinv_k.fresh_bounds
       regs_bounded := ⟨fun r hr o hro => ?_, fun r hr cb hcb => ?_⟩
       weakTys_ok := hinv_k.weakTys_ok
@@ -10171,7 +12175,7 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
     · by_cases hrd : r = dst
       · subst hrd; simp [setMult, setLin, LinMultMatch]
       · simp only [setMult, setLin, beq_eq_false_iff_ne.mpr hrd, Bool.false_eq_true, ite_false]
-        exact hlinCur r hr hrc
+        exact linSound_severOnDef hlinCur dst r hr hrc
     · by_cases hrd : r = dst
       · subst hrd; simp [setReg] at hro
       · simp only [setReg, beq_eq_false_iff_ne.mpr hrd, Bool.false_eq_true, ite_false] at hro
@@ -10208,7 +12212,7 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
   | @jump blk targetBlk target args regs' m' hret hblk hend hterm htarget happly =>
     obtain ⟨tblk0, htb0, _, hsub_j⟩ := hty.term_jump_ty _ blk target args hblk hterm
     rw [htarget] at htb0; cases htb0
-    exact step_branch_frameInv hdom hreg hty hr8 ht hinitB hinitI hk_lt hinv_k hblk hend
+    exact step_branch_frameInv hdom hreg hty hr8 horacle ht hinitB hinitI hk_lt hinv_prefix hblk hend
       (by rw [hterm]; exact List.mem_cons_self ..) htarget
       (fun a ha => hty.term_ops_dom _ blk hblk a (by rw [hterm]; exact ha))
       hsub_j happly
@@ -10218,13 +12222,13 @@ theorem theorem_1_checker_soundness_step {TG : TypeGraph} {FS : FieldSchema TG}
     by_cases hn : n ≠ 0
     · simp only [eq_true hn, ite_true] at htarget happly ⊢
       rw [htarget] at htbT; cases htbT
-      exact step_branch_frameInv hdom hreg hty hr8 ht hinitB hinitI hk_lt hinv_k hblk hend
+      exact step_branch_frameInv hdom hreg hty hr8 horacle ht hinitB hinitI hk_lt hinv_prefix hblk hend
         (by rw [hterm]; exact List.mem_cons_self ..) htarget
         (fun a ha => hty.term_ops_dom _ blk hblk a (by rw [hterm]; exact List.mem_cons_of_mem _ (List.mem_append_left fA ha)))
         hsubT happly
     · simp only [hn, ite_false] at htarget happly ⊢
       rw [htarget] at htbF; cases htbF
-      exact step_branch_frameInv hdom hreg hty hr8 ht hinitB hinitI hk_lt hinv_k hblk hend
+      exact step_branch_frameInv hdom hreg hty hr8 horacle ht hinitB hinitI hk_lt hinv_prefix hblk hend
         (by rw [hterm]; exact List.mem_cons_of_mem _ (List.mem_cons_self ..)) htarget
         (fun a ha => hty.term_ops_dom _ blk hblk a (by rw [hterm]; exact List.mem_cons_of_mem _ (List.mem_append_right tA ha)))
         hsubF happly
@@ -10302,7 +12306,7 @@ theorem theorem_1_elide_sites_satisfy_barrier_elimination {TG : TypeGraph} {FS :
     (hrecv : evalOperand tr[k].regs recv = some (.ptr u))
     (hval : evalOperand tr[k].regs val = some yv) :
     AcyclicWitnessEvidence TG tr[k].heap u slot yv.toHeapVal ∧
-    tr[k].heap.roots u ≥ 1 := by
+    SafeState.Reach_heap TG tr[k].heap u := by
   have htrace := theorem_1_checker_soundness_trace hchk hstrong_slots horacle horacle_extra ht hinit
   have hinv_prefix : ∀ j (hj : j ≤ k), FrameInv TG FS fn (tr[j]'(Nat.lt_of_le_of_lt hj hk)) :=
     fun j hj => (htrace j (Nat.lt_of_le_of_lt hj hk)).1
@@ -10313,17 +12317,17 @@ theorem theorem_1_elide_sites_satisfy_barrier_elimination {TG : TypeGraph} {FS :
   have hreg := checkRegDefs_sound hchk.1.1.2
   have hty := checkTypingAndSSA_valid hchk.1.2
   have hr8 := checkR8AndWitnesses_valid hchk.2
-  obtain ⟨_, linCur, _, hrunCur, _, hlinCur, _, huses⟩ := step_inst_r8_extract hr8 hinv_k hblk hinst
+  obtain ⟨_, linCur, _, hrunCur, _, hlinCur, hsbCur, hpbCur, _, huses⟩ := step_inst_r8_extract hr8 hinv_k hblk hinst
   have huse_recv : checkR8UseOp fn linCur recv = true := huses recv (by rw [hop]; exact List.mem_cons_self ..)
   have huse_val : checkR8UseOp fn linCur val = true := huses val (by rw [hop]; exact List.mem_cons_of_mem _ (List.mem_cons_self ..))
   have hwit := hr8.elide_witness_ok _ blk _ inst linCur recv slot val mode w hblk hinst hrunCur hop
   have hev := checked_witness_implies_acyclicEvidence hdom hreg hty horacle ht hinit hk hinv_prefix
-    hlinCur hblk hinst hop hrecv hval huse_recv huse_val hwit
+    hlinCur hsbCur hpbCur hblk hinst hop hrecv hval huse_recv huse_val hwit
   have hrecv_dom : ∀ r, recv = .reg r → RegDomLoc fn r ⟨tr[k].blk, tr[k].idx⟩ := fun r hr =>
     operandDominatesInst_to_regDomLoc (hr ▸ hty.inst_ops_dom _ blk _ inst hblk hinst recv (by rw [hop]; exact List.mem_cons_self ..))
-  have hroot := (checkR8UseOp_implies_root_pos hdom hreg hty horacle ht hinit.pc_entry.1 hinit.pc_entry.2.1
-    hk hinv_prefix hlinCur hrecv_dom huse_recv hrecv).1
-  exact ⟨hev, hroot⟩
+  have hreach := (checkR8UseOp_implies_reach hdom hreg hty horacle ht hinit.pc_entry.1 hinit.pc_entry.2.1
+    hk hinv_prefix hlinCur hsbCur hpbCur hrecv_dom huse_recv hrecv).1
+  exact ⟨hev, hreach⟩
 
 /-- **Headline Corollary — End-to-End Cycle-Collection Completeness on Checked Core-IR Programs
     (`theorem_1_checked_majorGC_complete`)**:

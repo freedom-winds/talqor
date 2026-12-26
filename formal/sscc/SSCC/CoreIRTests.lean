@@ -613,6 +613,479 @@ theorem test_neg_r8c_dangling_borrow :
     checkFunction coreTestTG coreTestFS fnNegR8cDanglingBorrow = false := by
   decide
 
+/-! ### Fix-7A Slot-Borrow (`BorrowFieldLoad` + R8c `Severed`) Positive & Adversarial Negative Tests -/
+
+/-- **Positive Test 11 (Fix-7A — Chained `BorrowFieldLoad` + Read-Only Call + Disjoint-Type & Different-Slot Stores)**:
+    - `r1 := borrowFieldLoad r0 0` (`Node.slot0 : Node`), `r2 := borrowFieldLoad r1 0` (`Node.slot0 : Node`);
+    - Read-only `call` (`argumentAccess := [.read]`) preserves `r1` and `r2`;
+    - `fieldStore` on disjoint nominal type `AcycBox` (`r3 : AcycBox`, `classesDisjointBool Node AcycBox = true`)
+      to slot `0` preserves `r1` and `r2`;
+    - `fieldStore` on `r0 : Node` to different slot `1 ≠ 0` preserves `r1` and `r2`;
+    - `retain r2` → `release r2` (no intervening conflicting write!) → `fieldLoad r2 0` MUST be accepted! -/
+def fnPosSlotBorrowChainPreserved : CoreFunction where
+  params := [⟨0, .nominal 3, .move⟩, ⟨3, .nominal 5, .borrowed⟩]
+  retTy := .nominal 3
+  retOwn := .owned
+  blocks := [
+    { params := []
+      insts := [
+        ⟨some 1, .nominal 3, .borrowFieldLoad (.reg 0) 0, 0, 1⟩,
+        ⟨some 2, .nominal 3, .borrowFieldLoad (.reg 1) 0, 1, 2⟩,
+        ⟨none, .scalar, .call 0 [.reg 2] ⟨[.borrowed], .owned, [.read], false⟩, 2, 3⟩,
+        ⟨none, .scalar, .fieldStore (.reg 3) 0 .constNull .copy .barrier, 3, 4⟩,
+        ⟨none, .scalar, .fieldStore (.reg 0) 1 .constNull .copy .barrier, 4, 5⟩,
+        ⟨none, .scalar, .retain (.reg 2), 5, 6⟩,
+        ⟨none, .scalar, .release (.reg 2), 6, 7⟩,
+        ⟨some 4, .nominal 3, .fieldLoad (.reg 2) 0, 7, 8⟩,
+        ⟨none, .scalar, .release (.reg 0), 8, 9⟩
+      ]
+      term := .ret (.reg 4) }
+  ]
+  numRegs := 5
+  regTy := fun r => if r == 3 then .nominal 5 else .nominal 3
+  regDef := fun r =>
+    if r == 0 then some (.param 0)
+    else if r == 3 then some (.param 1)
+    else if r == 1 then some (.inst ⟨0, 0⟩)
+    else if r == 2 then some (.inst ⟨0, 1⟩)
+    else if r == 4 then some (.inst ⟨0, 7⟩)
+    else none
+  dom := fun b => if b == 0 then [0] else []
+  linIn := fun _ r =>
+    if r == 0 then .owned 1
+    else if r == 3 then .borrowed 0
+    else .uninit
+
+theorem test_pos_fix7a_slot_borrow_chain_preserved :
+    checkFunction coreTestTG coreTestFS fnPosSlotBorrowChainPreserved = true := by
+  decide
+
+/-- **Positive Test 12 (Fix-7A — `Retain` Upgrades `BorrowFieldLoad` Through Conflicting Overwrite)**:
+    `r1 := borrowFieldLoad r0 0` (`Borrowed 0`) → `retain r1` (`Borrowed 1`) →
+    `fieldStore r0 0 constNull` (severs slot-borrow provenance: `Borrowed 1 → Owned 1`) →
+    `fieldLoad r1 0` (valid because `Owned 1` holds its retained root!) → `release r1` (`Owned 1 → Consumed`). -/
+def fnPosSlotBorrowRetainSurvivesOverwrite : CoreFunction where
+  params := [⟨0, .nominal 3, .move⟩]
+  retTy := .nominal 3
+  retOwn := .owned
+  blocks := [
+    { params := []
+      insts := [
+        ⟨some 1, .nominal 3, .borrowFieldLoad (.reg 0) 0, 0, 1⟩,
+        ⟨none, .scalar, .retain (.reg 1), 1, 2⟩,
+        ⟨none, .scalar, .fieldStore (.reg 0) 0 .constNull .copy .barrier, 2, 3⟩,
+        ⟨some 2, .nominal 3, .fieldLoad (.reg 1) 0, 3, 4⟩,
+        ⟨none, .scalar, .release (.reg 1), 4, 5⟩,
+        ⟨none, .scalar, .release (.reg 0), 5, 6⟩
+      ]
+      term := .ret (.reg 2) }
+  ]
+  numRegs := 3
+  regTy := fun _ => .nominal 3
+  regDef := fun r =>
+    if r == 0 then some (.param 0)
+    else if r == 1 then some (.inst ⟨0, 0⟩)
+    else if r == 2 then some (.inst ⟨0, 3⟩)
+    else none
+  dom := fun b => if b == 0 then [0] else []
+  linIn := fun _ r => if r == 0 then .owned 1 else .uninit
+
+theorem test_pos_fix7a_slot_borrow_retain_survives_overwrite :
+    checkFunction coreTestTG coreTestFS fnPosSlotBorrowRetainSurvivesOverwrite = true := by
+  decide
+
+/-- **Positive Test 13 (Fix-7A — `BorrowFieldLoad` Receiver with `LeafVal` Elided Store)**:
+    Storing a `Leaf` (`0`) into slot `2` of a `borrowFieldLoad` `Node` receiver passes R1–R8c! -/
+def fnPosSlotBorrowLeafValElide : CoreFunction where
+  params := [⟨0, .nominal 3, .borrowed⟩, ⟨1, .nominal 0, .borrowed⟩]
+  retTy := .scalar
+  retOwn := .owned
+  blocks := [
+    { params := []
+      insts := [
+        ⟨some 2, .nominal 3, .borrowFieldLoad (.reg 0) 0, 0, 1⟩,
+        ⟨none, .scalar, .fieldStore (.reg 2) 2 (.reg 1) .copy (.elide ⟨.reg 2, .reg 1, 1, .leafVal⟩), 1, 2⟩
+      ]
+      term := .ret (.constScalar 0) }
+  ]
+  numRegs := 3
+  regTy := fun r => if r == 1 then .nominal 0 else .nominal 3
+  regDef := fun r =>
+    if r == 0 then some (.param 0)
+    else if r == 1 then some (.param 1)
+    else if r == 2 then some (.inst ⟨0, 0⟩)
+    else none
+  dom := fun b => if b == 0 then [0] else []
+  linIn := fun _ r => if r == 0 || r == 1 then .borrowed 0 else .uninit
+
+theorem test_pos_fix7a_slot_borrow_leafVal_elide :
+    checkFunction coreTestTG coreTestFS fnPosSlotBorrowLeafValElide = true := by
+  decide
+
+/-- **Adversarial Negative Test 11 (Fix-7A — R8c Severed by Same-Slot `FieldStore`)**:
+    `r1 := borrowFieldLoad r0 0`, then `fieldStore r0 0 constNull` severs `r1` (`Borrowed 0 → Severed`),
+    so subsequent `retain r1` MUST be rejected! -/
+def fnNegSlotBorrowSeveredByStore : CoreFunction where
+  params := [⟨0, .nominal 3, .borrowed⟩]
+  retTy := .scalar
+  retOwn := .owned
+  blocks := [
+    { params := []
+      insts := [
+        ⟨some 1, .nominal 3, .borrowFieldLoad (.reg 0) 0, 0, 1⟩,
+        ⟨none, .scalar, .fieldStore (.reg 0) 0 .constNull .copy .barrier, 1, 2⟩,
+        ⟨none, .scalar, .retain (.reg 1), 2, 3⟩
+      ]
+      term := .ret (.constScalar 0) }
+  ]
+  numRegs := 2
+  regTy := fun _ => .nominal 3
+  regDef := fun r =>
+    if r == 0 then some (.param 0)
+    else if r == 1 then some (.inst ⟨0, 0⟩)
+    else none
+  dom := fun b => if b == 0 then [0] else []
+  linIn := fun _ r => if r == 0 then .borrowed 0 else .uninit
+
+theorem test_neg_fix7a_slot_borrow_severed_by_store :
+    checkFunction coreTestTG coreTestFS fnNegSlotBorrowSeveredByStore = false := by
+  decide
+
+/-- **Adversarial Negative Test 12 (Fix-7A — R8c Severed by Subtype-Aliasing `FieldStore` & `ClearSlot`)**:
+    `r0 : Base (1)`, `r1 : Sub (2)` (`Sub <: Base`, NOT disjoint!). `r2 := borrowFieldLoad r0 0`,
+    then `clearSlot r1 0` MUST sever `r2`! -/
+def fnNegSlotBorrowSeveredBySubtypeClear : CoreFunction where
+  params := [⟨0, .nominal 1, .borrowed⟩, ⟨1, .nominal 2, .borrowed⟩]
+  retTy := .scalar
+  retOwn := .owned
+  blocks := [
+    { params := []
+      insts := [
+        ⟨some 2, .nominal 3, .borrowFieldLoad (.reg 0) 0, 0, 1⟩,
+        ⟨none, .scalar, .clearSlot (.reg 1) 0, 1, 2⟩,
+        ⟨some 3, .nominal 3, .fieldLoad (.reg 2) 0, 2, 3⟩
+      ]
+      term := .ret (.constScalar 0) }
+  ]
+  numRegs := 4
+  regTy := fun r => if r == 0 then .nominal 1 else if r == 1 then .nominal 2 else .nominal 3
+  regDef := fun r =>
+    if r == 0 then some (.param 0)
+    else if r == 1 then some (.param 1)
+    else if r == 2 then some (.inst ⟨0, 0⟩)
+    else if r == 3 then some (.inst ⟨0, 2⟩)
+    else none
+  dom := fun b => if b == 0 then [0] else []
+  linIn := fun _ r => if r == 0 || r == 1 then .borrowed 0 else .uninit
+
+theorem test_neg_fix7a_slot_borrow_severed_by_subtype_clear :
+    checkFunction coreTestTG coreTestFS fnNegSlotBorrowSeveredBySubtypeClear = false := by
+  decide
+
+/-- **Adversarial Negative Test 13 (Fix-7A — R8c Severed by Mutating `Call`)**:
+    `r1 := borrowFieldLoad r0 0`, then mutating `call` (`argumentAccess := [.write]`) severs `r1`,
+    so subsequent `fieldLoad r1 0` MUST be rejected! -/
+def fnNegSlotBorrowSeveredByMutatingCall : CoreFunction where
+  params := [⟨0, .nominal 3, .borrowed⟩]
+  retTy := .scalar
+  retOwn := .owned
+  blocks := [
+    { params := []
+      insts := [
+        ⟨some 1, .nominal 3, .borrowFieldLoad (.reg 0) 0, 0, 1⟩,
+        ⟨none, .scalar, .call 0 [.reg 0] ⟨[.borrowed], .owned, [.write], false⟩, 1, 2⟩,
+        ⟨some 2, .nominal 3, .fieldLoad (.reg 1) 0, 2, 3⟩
+      ]
+      term := .ret (.constScalar 0) }
+  ]
+  numRegs := 3
+  regTy := fun _ => .nominal 3
+  regDef := fun r =>
+    if r == 0 then some (.param 0)
+    else if r == 1 then some (.inst ⟨0, 0⟩)
+    else if r == 2 then some (.inst ⟨0, 2⟩)
+    else none
+  dom := fun b => if b == 0 then [0] else []
+  linIn := fun _ r => if r == 0 then .borrowed 0 else .uninit
+
+theorem test_neg_fix7a_slot_borrow_severed_by_mutating_call :
+    checkFunction coreTestTG coreTestFS fnNegSlotBorrowSeveredByMutatingCall = false := by
+  decide
+
+/-- **Adversarial Negative Test 14 (Fix-7A — Sneak-Past-Sever `Retain → Overwrite → Release → Use`)**:
+    `r1 := borrowFieldLoad r0 0` (`Borrowed 0`) → `retain r1` (`Borrowed 1`) →
+    `fieldStore r0 0 constNull` (`severSlotState`: `Borrowed 1 → Owned 1`) →
+    `release r1` (`Owned 1 → Consumed`, NOT `Borrowed 0`!) → `fieldLoad r1 0` MUST be rejected! -/
+def fnNegSlotBorrowRetainOverwriteReleaseUse : CoreFunction where
+  params := [⟨0, .nominal 3, .borrowed⟩]
+  retTy := .scalar
+  retOwn := .owned
+  blocks := [
+    { params := []
+      insts := [
+        ⟨some 1, .nominal 3, .borrowFieldLoad (.reg 0) 0, 0, 1⟩,
+        ⟨none, .scalar, .retain (.reg 1), 1, 2⟩,
+        ⟨none, .scalar, .fieldStore (.reg 0) 0 .constNull .copy .barrier, 2, 3⟩,
+        ⟨none, .scalar, .release (.reg 1), 3, 4⟩,
+        ⟨some 2, .nominal 3, .fieldLoad (.reg 1) 0, 4, 5⟩
+      ]
+      term := .ret (.constScalar 0) }
+  ]
+  numRegs := 3
+  regTy := fun _ => .nominal 3
+  regDef := fun r =>
+    if r == 0 then some (.param 0)
+    else if r == 1 then some (.inst ⟨0, 0⟩)
+    else if r == 2 then some (.inst ⟨0, 4⟩)
+    else none
+  dom := fun b => if b == 0 then [0] else []
+  linIn := fun _ r => if r == 0 then .borrowed 0 else .uninit
+
+theorem test_neg_fix7a_slot_borrow_retain_overwrite_release_use :
+    checkFunction coreTestTG coreTestFS fnNegSlotBorrowRetainOverwriteReleaseUse = false := by
+  decide
+
+/-- **Adversarial Negative Test 15 (Fix-7A — E4 Sole-Anchor Move Attack)**:
+    `r0 : Node` (`Owned 1`), `r1 := borrowFieldLoad r0 0`, then `fieldStore r1 0 r0 .move .barrier`
+    consumes the sole owning root of `r0` (leaving `r0 -> r1 -> r0` as a rootless 2-cycle violating E4!).
+    Post-move-consume `checkR8UseOp fn s1 recv` MUST reject! -/
+def fnNegSlotBorrowSoleAnchorMove : CoreFunction where
+  params := [⟨0, .nominal 3, .move⟩]
+  retTy := .scalar
+  retOwn := .owned
+  blocks := [
+    { params := []
+      insts := [
+        ⟨some 1, .nominal 3, .borrowFieldLoad (.reg 0) 0, 0, 1⟩,
+        ⟨none, .scalar, .fieldStore (.reg 1) 0 (.reg 0) .move .barrier, 1, 2⟩
+      ]
+      term := .ret (.constScalar 0) }
+  ]
+  numRegs := 2
+  regTy := fun _ => .nominal 3
+  regDef := fun r =>
+    if r == 0 then some (.param 0)
+    else if r == 1 then some (.inst ⟨0, 0⟩)
+    else none
+  dom := fun b => if b == 0 then [0] else []
+  linIn := fun _ r => if r == 0 then .owned 1 else .uninit
+
+theorem test_neg_fix7a_slot_borrow_sole_anchor_move :
+    checkFunction coreTestTG coreTestFS fnNegSlotBorrowSoleAnchorMove = false := by
+  decide
+
+/-- **Adversarial Negative Test 16 (Fix-7A — Transitive Chain Severing)**:
+    `r1 := borrowFieldLoad r0 0`, `r2 := borrowFieldLoad r1 0`, `clearSlot r0 0` severs `r1`,
+    so using downstream `r2` fails `checkBorrowAnchoredFuel` at `r1 = .severed`! -/
+def fnNegSlotBorrowTransitiveChainSevered : CoreFunction where
+  params := [⟨0, .nominal 3, .borrowed⟩]
+  retTy := .scalar
+  retOwn := .owned
+  blocks := [
+    { params := []
+      insts := [
+        ⟨some 1, .nominal 3, .borrowFieldLoad (.reg 0) 0, 0, 1⟩,
+        ⟨some 2, .nominal 3, .borrowFieldLoad (.reg 1) 0, 1, 2⟩,
+        ⟨none, .scalar, .clearSlot (.reg 0) 0, 2, 3⟩,
+        ⟨some 3, .nominal 3, .fieldLoad (.reg 2) 0, 3, 4⟩
+      ]
+      term := .ret (.constScalar 0) }
+  ]
+  numRegs := 4
+  regTy := fun _ => .nominal 3
+  regDef := fun r =>
+    if r == 0 then some (.param 0)
+    else if r == 1 then some (.inst ⟨0, 0⟩)
+    else if r == 2 then some (.inst ⟨0, 1⟩)
+    else if r == 3 then some (.inst ⟨0, 3⟩)
+    else none
+  dom := fun b => if b == 0 then [0] else []
+  linIn := fun _ r => if r == 0 then .borrowed 0 else .uninit
+
+theorem test_neg_fix7a_slot_borrow_transitive_chain_severed :
+    checkFunction coreTestTG coreTestFS fnNegSlotBorrowTransitiveChainSevered = false := by
+  decide
+
+/-- **Adversarial Negative Test 17 (Fix-7A — R6 Rejection of `BorrowFieldLoad` Receiver for `UniqueOwnedDisjoint`)**:
+    `r1 := borrowFieldLoad r0 0` is non-owning and NOT a fresh producer or `MoveUnique` param;
+    claiming `uniqueOwnedDisjoint` on `r1` MUST be rejected by R6! -/
+def fnNegSlotBorrowR6UniqueOwned : CoreFunction where
+  params := [⟨0, .nominal 3, .moveUnique⟩, ⟨1, .nominal 3, .move⟩]
+  retTy := .scalar
+  retOwn := .owned
+  blocks := [
+    { params := []
+      insts := [
+        ⟨some 2, .nominal 3, .borrowFieldLoad (.reg 0) 0, 0, 1⟩,
+        ⟨none, .scalar, .fieldStore (.reg 2) 0 (.reg 1) .copy
+          (.elide ⟨.reg 2, .reg 1, 1, .uniqueOwnedDisjoint .uniqueReceiverDistinctOwner⟩), 1, 2⟩
+      ]
+      term := .ret (.constScalar 0) }
+  ]
+  numRegs := 3
+  regTy := fun _ => .nominal 3
+  regDef := fun r =>
+    if r == 0 then some (.param 0)
+    else if r == 1 then some (.param 1)
+    else if r == 2 then some (.inst ⟨0, 0⟩)
+    else none
+  dom := fun b => if b == 0 then [0] else []
+  linIn := fun _ r => if r == 0 || r == 1 then .owned 1 else .uninit
+
+theorem test_neg_fix7a_slot_borrow_r6_uniqueOwned :
+    checkFunction coreTestTG coreTestFS fnNegSlotBorrowR6UniqueOwned = false := by
+  decide
+
+/-- **Positive Test 18 (Fix-7A Tier-2 `PhiBorrow` — Read-Only Cursor Traversal Loop)**:
+    `r0` is an owned parameter (NOT externally pinned), `r1 := borrowFieldLoad r0 0`, and
+    loop header `b1(r2 : borrowed)` merges `r1` on entry with `r3 := borrowFieldLoad r2 0`
+    on the back-edge. `r2` is classified as `isPhiBorrowDef` (NOT `isExtPinnedBorrowDef`),
+    verified by `checkFunction = true` without retaining `r2` or `r3`! -/
+def fnPosTier2PhiBorrowCursorLoop : CoreFunction where
+  params := [⟨0, .nominal 3, .move⟩]
+  retTy := .scalar
+  retOwn := .owned
+  blocks := [
+    { params := []
+      insts := [
+        ⟨some 1, .nominal 3, .borrowFieldLoad (.reg 0) 0, 0, 1⟩
+      ]
+      term := .jump 1 [.reg 1] },
+    { params := [⟨2, .nominal 3, .borrowed⟩]
+      insts := [
+        ⟨some 3, .nominal 3, .borrowFieldLoad (.reg 2) 0, 1, 2⟩
+      ]
+      term := .condBranch (.constScalar 1) 1 [.reg 3] 2 [] },
+    { params := []
+      insts := [
+        ⟨none, .scalar, .release (.reg 0), 2, 3⟩
+      ]
+      term := .ret (.constScalar 0) }
+  ]
+  numRegs := 4
+  regTy := fun _ => .nominal 3
+  regDef := fun r =>
+    if r == 0 then some (.param 0)
+    else if r == 1 then some (.inst ⟨0, 0⟩)
+    else if r == 2 then some (.blockParam 1 0)
+    else if r == 3 then some (.inst ⟨1, 0⟩)
+    else none
+  dom := fun b =>
+    if b == 0 then [0]
+    else if b == 1 then [0, 1]
+    else if b == 2 then [0, 1, 2]
+    else []
+  linIn := fun b r =>
+    if b == 0 then (if r == 0 then .owned 1 else .uninit)
+    else if b == 1 then
+      (if r == 0 then .owned 1
+       else if r == 1 || r == 2 then .borrowed 0
+       else if r == 3 then .severed
+       else .uninit)
+    else if b == 2 then
+      (if r == 0 then .owned 1
+       else if r == 1 || r == 2 || r == 3 then .borrowed 0
+       else .uninit)
+    else .uninit
+
+theorem test_pos_tier2_phi_borrow_is_phi_not_ext :
+    fnPosTier2PhiBorrowCursorLoop.isExtPinnedBorrowDef 2 = false ∧
+    fnPosTier2PhiBorrowCursorLoop.isPhiBorrowDef 2 = true := by
+  decide
+
+theorem test_pos_tier2_phi_borrow_cursor_loop :
+    checkFunction coreTestTG coreTestFS fnPosTier2PhiBorrowCursorLoop = true := by
+  decide
+
+/-- **Adversarial Negative Test 19 (Fix-7A Tier-2 `PhiBorrow` — Severed by `FieldStore`)**:
+    Using a Tier-2 phi-borrow `r2` after ANY `FieldStore` (which severs all phi-borrows)
+    MUST be rejected by R8c! -/
+def fnNegTier2PhiBorrowSeveredByStore : CoreFunction where
+  params := [⟨0, .nominal 3, .move⟩]
+  retTy := .scalar
+  retOwn := .owned
+  blocks := [
+    { params := []
+      insts := [
+        ⟨some 1, .nominal 3, .borrowFieldLoad (.reg 0) 0, 0, 1⟩
+      ]
+      term := .jump 1 [.reg 1] },
+    { params := [⟨2, .nominal 3, .borrowed⟩]
+      insts := [
+        ⟨none, .scalar, .fieldStore (.reg 0) 0 .constNull .copy .barrier, 1, 2⟩,
+        ⟨some 3, .nominal 3, .borrowFieldLoad (.reg 2) 0, 2, 3⟩,
+        ⟨none, .scalar, .release (.reg 0), 3, 4⟩
+      ]
+      term := .ret (.constScalar 0) }
+  ]
+  numRegs := 4
+  regTy := fun _ => .nominal 3
+  regDef := fun r =>
+    if r == 0 then some (.param 0)
+    else if r == 1 then some (.inst ⟨0, 0⟩)
+    else if r == 2 then some (.blockParam 1 0)
+    else if r == 3 then some (.inst ⟨1, 1⟩)
+    else none
+  dom := fun b =>
+    if b == 0 then [0]
+    else if b == 1 then [0, 1]
+    else []
+  linIn := fun b r =>
+    if b == 0 then (if r == 0 then .owned 1 else .uninit)
+    else if b == 1 then
+      (if r == 0 then .owned 1
+       else if r == 1 || r == 2 then .borrowed 0
+       else .uninit)
+    else .uninit
+
+theorem test_neg_tier2_phi_borrow_severed_by_store :
+    checkFunction coreTestTG coreTestFS fnNegTier2PhiBorrowSeveredByStore = false := by
+  decide
+
+/-- **Adversarial Negative Test 20 (Fix-7A Tier-2 `PhiBorrow` — Severed by `Release`)**:
+    Using a Tier-2 phi-borrow `r2` after `Release` (which may free the owning anchor)
+    MUST be rejected by R8c! -/
+def fnNegTier2PhiBorrowSeveredByRelease : CoreFunction where
+  params := [⟨0, .nominal 3, .move⟩]
+  retTy := .scalar
+  retOwn := .owned
+  blocks := [
+    { params := []
+      insts := [
+        ⟨some 1, .nominal 3, .borrowFieldLoad (.reg 0) 0, 0, 1⟩
+      ]
+      term := .jump 1 [.reg 1] },
+    { params := [⟨2, .nominal 3, .borrowed⟩]
+      insts := [
+        ⟨none, .scalar, .release (.reg 0), 1, 2⟩,
+        ⟨some 3, .nominal 3, .borrowFieldLoad (.reg 2) 0, 2, 3⟩
+      ]
+      term := .ret (.constScalar 0) }
+  ]
+  numRegs := 4
+  regTy := fun _ => .nominal 3
+  regDef := fun r =>
+    if r == 0 then some (.param 0)
+    else if r == 1 then some (.inst ⟨0, 0⟩)
+    else if r == 2 then some (.blockParam 1 0)
+    else if r == 3 then some (.inst ⟨1, 1⟩)
+    else none
+  dom := fun b =>
+    if b == 0 then [0]
+    else if b == 1 then [0, 1]
+    else []
+  linIn := fun b r =>
+    if b == 0 then (if r == 0 then .owned 1 else .uninit)
+    else if b == 1 then
+      (if r == 0 then .owned 1
+       else if r == 1 || r == 2 then .borrowed 0
+       else .uninit)
+    else .uninit
+
+theorem test_neg_tier2_phi_borrow_severed_by_release :
+    checkFunction coreTestTG coreTestFS fnNegTier2PhiBorrowSeveredByRelease = false := by
+  decide
+
 end ExecutableCheckerTests
 
 end SSCC.CoreIR

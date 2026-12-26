@@ -3,7 +3,7 @@ import SSCC.VerifierSoundness
 /-!
 # SSCC.FreshSubsumption — `Fresh ⊑ UniqueOwned` Common Safety Lemma & Core-IR Certificate Translation
 
-Formally factors the shared DFVS safety proof of `FreshDisjoint`
+Addresses Audit P1·06 (p. 12): formally factors the shared DFVS safety proof of `FreshDisjoint`
 and `UniqueOwnedDisjoint` through a single common lemma (`deg_heap_zero_and_non_self_preserves_dfvs`)
 and lattice monotonicity (`Fresh ⊑ UniqueOwned` via `gammaO_val_mono`), and establishes the exact
 executable checker-level certificate translation theorem in `SSCC.CoreIR`.
@@ -36,9 +36,10 @@ executable checker-level certificate translation theorem in `SSCC.CoreIR`.
    - Concrete `by decide` witnesses proving `.uniqueOwnedDisjoint` strictly generalizes
      `.freshDisjoint` on both (i) in-place-mutated fresh receivers (`allowWriteInPlace = true` vs.
      `false`) and (ii) `MoveUnique` parameters.
-   - *(Note on Rust `LowVerifier` vs. `CoreIR.lean` boundary)*: in Rust `low.rs`, the
-     `is_self_fill` branch on fill-result sites allows R4 to accept a fill-result receiver
-     that R5 rejects.
+   - *(Note on Rust `LowVerifier` vs. `CoreIR.lean` boundary)*: see
+     `docs/research/2026-12-23-phase-a-fix-1/p16_fresh_subsumption_and_sites.md` for the exact
+     Tier-3 comparison, including Rust `low.rs:3790-3842`'s `is_self_fill` branch on fill-result
+     sites where R4 accepts a fill-result receiver that R5 rejects.
 
 Kernel-verified using only standard Lean 4 core logic (`propext`, `Classical.choice`, `Quot.sound`).
 -/
@@ -178,7 +179,7 @@ theorem instMayEscape_antitone_allowWriteInPlace (fn : CoreFunction) (root : Reg
   intro hfalse
   unfold CoreFunction.instMayEscape at hfalse ⊢
   cases hop : inst.op with
-  | alloc _ | copy _ | fieldLoad _ _ | weakUpgrade _ | weakRelease _
+  | alloc _ | copy _ | fieldLoad _ _ | borrowFieldLoad _ _ | weakUpgrade _ | weakRelease _
   | scalarOp _ _ _ | zeroInit =>
     simp
   | move _ | borrow _ | retain _ | release _ | weakDowngrade _ =>
@@ -706,6 +707,7 @@ private theorem rewriteFn_borrowAnchorOf (fn : CoreFunction) (r : RegId) :
         simp only [Option.map_some, rewriteInst]
         cases inst.op with
         | borrow src => cases src <;> simp [rewriteCoreOp, rewriteFn_stripCopyAliases]
+        | borrowFieldLoad recv _ => cases recv <;> simp [rewriteCoreOp, rewriteFn_stripCopyAliases]
         | call _ args abi =>
           dsimp only [rewriteCoreOp]
           cases abi.returnOwnership with
@@ -720,20 +722,20 @@ private theorem rewriteFn_borrowAnchorOf (fn : CoreFunction) (r : RegId) :
               | some a => cases a <;> simp [rewriteFn_stripCopyAliases]
         | _ => rfl
 
-private theorem rewriteFn_isExtPinnedBorrowDef (fn : CoreFunction) (root : RegId) :
-    (rewriteFunctionFreshToUnique fn).isExtPinnedBorrowDef root = fn.isExtPinnedBorrowDef root := by
-  unfold CoreFunction.isExtPinnedBorrowDef
-  have hdef_eq : (rewriteFunctionFreshToUnique fn).regDef root = fn.regDef root := rfl
+private theorem rewriteFn_opTy (fn : CoreFunction) (op : Operand) :
+    (rewriteFunctionFreshToUnique fn).opTy op = fn.opTy op := by
+  cases op <;> rfl
+
+private theorem rewriteFn_stepSameObjAlias (fn : CoreFunction) (r : RegId) :
+    (rewriteFunctionFreshToUnique fn).stepSameObjAlias r = fn.stepSameObjAlias r := by
+  unfold CoreFunction.stepSameObjAlias
+  have hdef_eq : (rewriteFunctionFreshToUnique fn).regDef r = fn.regDef r := rfl
   rw [hdef_eq]
-  cases fn.regDef root with
+  cases fn.regDef r with
   | none => rfl
   | some rd =>
     cases rd with
-    | param _ | zeroInit => rfl
-    | blockParam blk idx =>
-      dsimp only
-      simp only [rewriteFunctionFreshToUnique, List.getElem?_map]
-      cases fn.blocks[blk]? <;> rfl
+    | param _ | blockParam _ _ | zeroInit => rfl
     | inst loc =>
       dsimp only
       rw [rewriteBlock_getInst?]
@@ -742,6 +744,219 @@ private theorem rewriteFn_isExtPinnedBorrowDef (fn : CoreFunction) (root : RegId
       | some inst =>
         simp only [Option.map_some, rewriteInst]
         cases inst.op <;> rfl
+
+private theorem rewriteFn_stripSameObjFuel (fn : CoreFunction) :
+    ∀ fuel r, (rewriteFunctionFreshToUnique fn).stripSameObjFuel fuel r = fn.stripSameObjFuel fuel r
+  | 0, _ => rfl
+  | fuel + 1, r => by
+    unfold CoreFunction.stripSameObjFuel
+    rw [rewriteFn_stepSameObjAlias]
+    cases fn.stepSameObjAlias r with
+    | none => rfl
+    | some src => exact rewriteFn_stripSameObjFuel fn fuel src
+
+private theorem rewriteFn_maySameObjAlias (fn : CoreFunction) (a b : Operand) :
+    (rewriteFunctionFreshToUnique fn).maySameObjAlias a b = fn.maySameObjAlias a b := by
+  unfold CoreFunction.maySameObjAlias
+  have hnr : (rewriteFunctionFreshToUnique fn).numRegs = fn.numRegs := rfl
+  cases a <;> cases b <;> simp [hnr, rewriteFn_stripSameObjFuel]
+
+private theorem rewriteFn_slotBorrowOf (fn : CoreFunction) (r : RegId) :
+    (rewriteFunctionFreshToUnique fn).slotBorrowOf r = fn.slotBorrowOf r := by
+  unfold CoreFunction.slotBorrowOf
+  dsimp only
+  rw [rewriteFn_stripCopyAliases]
+  have hdef_eq : (rewriteFunctionFreshToUnique fn).regDef (fn.stripCopyAliases r) =
+      fn.regDef (fn.stripCopyAliases r) := rfl
+  rw [hdef_eq]
+  cases fn.regDef (fn.stripCopyAliases r) with
+  | none => rfl
+  | some rd =>
+    cases rd with
+    | param _ | blockParam _ _ | zeroInit => rfl
+    | inst loc =>
+      dsimp only
+      rw [rewriteBlock_getInst?]
+      cases fn.getInst? loc with
+      | none => rfl
+      | some inst =>
+        simp only [Option.map_some, rewriteInst]
+        cases inst.op with
+        | borrowFieldLoad recv _ => cases recv <;> simp [rewriteCoreOp, rewriteFn_stripCopyAliases]
+        | _ => rfl
+
+private theorem rewriteFn_slotBorrowConflictsWithWrite (TG : TypeGraph) (FS : FieldSchema TG)
+    (fn : CoreFunction) (writeRecv : Operand) (writeSlot : SlotId) (bRecv : RegId) (bSlot : SlotId) :
+    slotBorrowConflictsWithWrite TG FS (rewriteFunctionFreshToUnique fn) writeRecv writeSlot bRecv bSlot =
+      slotBorrowConflictsWithWrite TG FS fn writeRecv writeSlot bRecv bSlot := by
+  unfold slotBorrowConflictsWithWrite
+  have hrt : (rewriteFunctionFreshToUnique fn).regTy bRecv = fn.regTy bRecv := rfl
+  rw [hrt, rewriteFn_opTy]
+
+private theorem rewriteFn_severOnWrite (TG : TypeGraph) (FS : FieldSchema TG) (fn : CoreFunction)
+    (writeRecv : Operand) (writeSlot : SlotId) (st : RegId → LinState) :
+    severOnWrite TG FS (rewriteFunctionFreshToUnique fn) writeRecv writeSlot st =
+      severOnWrite TG FS fn writeRecv writeSlot st := by
+  funext r
+  unfold severOnWrite
+  rw [rewriteFn_slotBorrowOf]
+  cases fn.slotBorrowOf r with
+  | none => rfl
+  | some p => simp only [rewriteFn_slotBorrowConflictsWithWrite]
+
+private theorem rewriteFn_severAllSlotBorrows (fn : CoreFunction) (st : RegId → LinState) :
+    severAllSlotBorrows (rewriteFunctionFreshToUnique fn) st = severAllSlotBorrows fn st := by
+  funext r
+  unfold severAllSlotBorrows
+  rw [rewriteFn_slotBorrowOf]
+
+private theorem rewriteFn_severOnDef (fn : CoreFunction) (dst : RegId) (st : RegId → LinState) :
+    severOnDef (rewriteFunctionFreshToUnique fn) dst st = severOnDef fn dst st := by
+  funext r
+  unfold severOnDef
+  rw [rewriteFn_slotBorrowOf]
+
+private theorem rewriteFn_bindBranchParamsLin (fn : CoreFunction) :
+    ∀ bps cur,
+      bindBranchParamsLin (rewriteFunctionFreshToUnique fn) bps cur =
+        bindBranchParamsLin fn bps cur
+  | [], _ => rfl
+  | bp :: bps, cur => by
+    unfold bindBranchParamsLin
+    simp only [rewriteFn_severOnDef]
+    cases (bp.own == .move && bp.ty.isStrongPtr) <;>
+      cases (bp.own == .borrowed && bp.ty.isStrongPtr) <;>
+      cases canDefineOwned cur bp.reg <;>
+      cases canDefineNonOwned cur bp.reg <;>
+      simp only [Bool.false_eq_true, ite_true, ite_false]
+    all_goals first | rfl | exact rewriteFn_bindBranchParamsLin fn bps _
+
+private theorem rewriteFn_isDirectExtPinnedDef (fn : CoreFunction) (root : RegId) :
+    (rewriteFunctionFreshToUnique fn).isDirectExtPinnedDef root = fn.isDirectExtPinnedDef root := by
+  unfold CoreFunction.isDirectExtPinnedDef
+  have hdef_eq : (rewriteFunctionFreshToUnique fn).regDef root = fn.regDef root := rfl
+  rw [hdef_eq]
+  cases fn.regDef root with
+  | none => rfl
+  | some rd =>
+    cases rd with
+    | param _ | zeroInit | blockParam _ _ => rfl
+    | inst loc =>
+      dsimp only
+      rw [rewriteBlock_getInst?]
+      cases fn.getInst? loc with
+      | none => rfl
+      | some inst =>
+        simp only [Option.map_some, rewriteInst]
+        cases inst.op <;> rfl
+
+private theorem rewriteFn_initExtPinnedBPCand (fn : CoreFunction) :
+    (rewriteFunctionFreshToUnique fn).initExtPinnedBPCand = fn.initExtPinnedBPCand := by
+  unfold CoreFunction.initExtPinnedBPCand rewriteFunctionFreshToUnique
+  simp only [List.flatMap_map]
+  rfl
+
+private theorem rewriteFn_extPinnedBPValid (fn : CoreFunction) (cand : List RegId) (r : RegId) :
+    (rewriteFunctionFreshToUnique fn).extPinnedBPValid cand r = fn.extPinnedBPValid cand r := by
+  unfold CoreFunction.extPinnedBPValid
+  have hdef_eq : (rewriteFunctionFreshToUnique fn).regDef r = fn.regDef r := rfl
+  have hlen : (rewriteFunctionFreshToUnique fn).blocks.length = fn.blocks.length := by
+    simp [rewriteFunctionFreshToUnique]
+  rw [hdef_eq]
+  cases fn.regDef r with
+  | none => rfl
+  | some rd =>
+    cases rd with
+    | param _ | zeroInit | inst _ => rfl
+    | blockParam blk idx =>
+      dsimp only
+      have hget : (rewriteFunctionFreshToUnique fn).blocks[blk]? = (fn.blocks[blk]?).map rewriteBlock := by
+        simp [rewriteFunctionFreshToUnique]
+      rw [hget]
+      cases fn.blocks[blk]? with
+      | none => rfl
+      | some b =>
+        simp only [Option.map_some, rewriteBlock]
+        cases b.params[idx]? with
+        | none => rfl
+        | some bp =>
+          dsimp only
+          rw [hlen]
+          congr 1
+          apply list_all_congr_eq; intro pred
+          rw [rewriteFn_blockEdges]
+          apply list_all_congr_eq; intro p
+          cases p with
+          | mk tgt args =>
+            split
+            · cases args[idx]? with
+              | none => rfl
+              | some a =>
+                cases a with
+                | constNull | constScalar _ => rfl
+                | reg ra =>
+                  dsimp only
+                  rw [rewriteFn_stripCopyAliases, rewriteFn_isDirectExtPinnedDef]
+            · rfl
+
+private theorem rewriteFn_stepExtPinnedBPs (fn : CoreFunction) (cand : List RegId) :
+    (rewriteFunctionFreshToUnique fn).stepExtPinnedBPs cand = fn.stepExtPinnedBPs cand := by
+  unfold CoreFunction.stepExtPinnedBPs
+  exact congrArg (List.filter · cand) (funext (rewriteFn_extPinnedBPValid fn cand))
+
+private theorem rewriteFn_iterExtPinnedBPs (fn : CoreFunction) :
+    ∀ n cand, (rewriteFunctionFreshToUnique fn).iterExtPinnedBPs n cand = fn.iterExtPinnedBPs n cand
+  | 0, _ => rfl
+  | n + 1, cand => by
+    unfold CoreFunction.iterExtPinnedBPs
+    rw [rewriteFn_stepExtPinnedBPs]
+    exact rewriteFn_iterExtPinnedBPs fn n _
+
+private theorem rewriteFn_extPinnedBPs (fn : CoreFunction) :
+    (rewriteFunctionFreshToUnique fn).extPinnedBPs = fn.extPinnedBPs := by
+  unfold CoreFunction.extPinnedBPs
+  have hlen : (rewriteFunctionFreshToUnique fn).blocks.length = fn.blocks.length := by
+    simp [rewriteFunctionFreshToUnique]
+  dsimp only
+  rw [hlen, rewriteFn_initExtPinnedBPCand, rewriteFn_iterExtPinnedBPs]
+  rw [list_all_congr_eq (rewriteFn_extPinnedBPValid fn _)]
+
+private theorem rewriteFn_isExtPinnedBorrowDef (fn : CoreFunction) (root : RegId) :
+    (rewriteFunctionFreshToUnique fn).isExtPinnedBorrowDef root = fn.isExtPinnedBorrowDef root := by
+  unfold CoreFunction.isExtPinnedBorrowDef
+  rw [rewriteFn_isDirectExtPinnedDef, rewriteFn_extPinnedBPs]
+
+private theorem rewriteFn_isPhiBorrowDef (fn : CoreFunction) (root : RegId) :
+    (rewriteFunctionFreshToUnique fn).isPhiBorrowDef root = fn.isPhiBorrowDef root := by
+  unfold CoreFunction.isPhiBorrowDef
+  dsimp only
+  rw [rewriteFn_stripCopyAliases]
+  have hdef_eq : (rewriteFunctionFreshToUnique fn).regDef (fn.stripCopyAliases root) =
+      fn.regDef (fn.stripCopyAliases root) := rfl
+  rw [hdef_eq]
+  cases fn.regDef (fn.stripCopyAliases root) with
+  | none => rfl
+  | some rd =>
+    cases rd with
+    | param _ | zeroInit | inst _ => rfl
+    | blockParam blk idx =>
+      dsimp only
+      have hget : (rewriteFunctionFreshToUnique fn).blocks[blk]? = (fn.blocks[blk]?).map rewriteBlock := by
+        simp [rewriteFunctionFreshToUnique]
+      rw [hget]
+      cases fn.blocks[blk]? with
+      | none => rfl
+      | some b =>
+        simp only [Option.map_some, rewriteBlock]
+        cases b.params[idx]? with
+        | none => rfl
+        | some bp => simp only [rewriteFn_isExtPinnedBorrowDef]
+
+private theorem rewriteFn_severAllPhiBorrows (fn : CoreFunction) (st : RegId → LinState) :
+    severAllPhiBorrows (rewriteFunctionFreshToUnique fn) st = severAllPhiBorrows fn st := by
+  funext r
+  unfold severAllPhiBorrows
+  rw [rewriteFn_isPhiBorrowDef]
 
 private theorem rewriteFn_isZeroInitReg (fn : CoreFunction) (root : RegId) :
     (rewriteFunctionFreshToUnique fn).isZeroInitReg root = fn.isZeroInitReg root := by
@@ -795,7 +1010,7 @@ private theorem rewriteFn_instMayEscape (fn : CoreFunction) (root : RegId) (inst
       fn.instMayEscape root inst aw := by
   unfold CoreFunction.instMayEscape rewriteInst
   cases inst.op with
-  | alloc _ | copy _ | fieldLoad _ _ | weakUpgrade _ | weakRelease _
+  | alloc _ | copy _ | fieldLoad _ _ | borrowFieldLoad _ _ | weakUpgrade _ | weakRelease _
   | scalarOp _ _ _ | zeroInit => rfl
   | move src | borrow src | retain src | release src | weakDowngrade src =>
     exact rewriteFn_opInAliases fn root src
@@ -1026,7 +1241,7 @@ private theorem rewriteFn_checkBorrowAnchoredFuel (fn : CoreFunction) (st : RegI
   | fuel + 1, cur => by
     unfold checkBorrowAnchoredFuel
     dsimp only
-    rw [rewriteFn_stripCopyAliases, rewriteFn_isExtPinnedBorrowDef, rewriteFn_borrowAnchorOf]
+    rw [rewriteFn_stripCopyAliases, rewriteFn_isExtPinnedBorrowDef, rewriteFn_isPhiBorrowDef, rewriteFn_borrowAnchorOf]
     split
     · rfl
     · cases fn.borrowAnchorOf (fn.stripCopyAliases cur) with
@@ -1138,49 +1353,85 @@ private theorem rewriteFn_consumeCallArgsLin (fn : CoreFunction) (stOrig : RegId
                 (setLin cur (fn.stripCopyAliases r) ns)
           · exact rewriteFn_consumeCallArgsLin fn stOrig loc allArgs (i + 1) restA restO cur
 
-private theorem rewriteFn_stepR8Inst (fn : CoreFunction) (loc : InstLoc) (inst : Inst)
-    (st : RegId → LinState) :
-    stepR8Inst (rewriteFunctionFreshToUnique fn) loc (rewriteInst inst) st =
-      stepR8Inst fn loc inst st := by
+private theorem rewriteFn_stepR8Inst (TG : TypeGraph) (FS : FieldSchema TG) (fn : CoreFunction)
+    (loc : InstLoc) (inst : Inst) (st : RegId → LinState) :
+    stepR8Inst TG FS (rewriteFunctionFreshToUnique fn) loc (rewriteInst inst) st =
+      stepR8Inst TG FS fn loc inst st := by
+  rcases inst with ⟨dst, dstTy, op, effIn, effOut⟩
   unfold stepR8Inst
-  have hops : (CoreFunction.instOperands (rewriteInst inst).op).all
+  have hops : (CoreFunction.instOperands (rewriteInst ⟨dst, dstTy, op, effIn, effOut⟩).op).all
       (checkR8UseOp (rewriteFunctionFreshToUnique fn) st) =
-      (CoreFunction.instOperands inst.op).all (checkR8UseOp fn st) := by
+      (CoreFunction.instOperands op).all (checkR8UseOp fn st) := by
     simp only [rewriteInst, rewriteOp_instOperands]
     exact list_all_congr_eq (rewriteFn_checkR8UseOp fn st)
   rw [hops]
   split
   · rfl
   · simp only [rewriteInst]
-    cases inst.op with
-    | alloc _ | copy _ | borrow _ | fieldLoad _ _ | clearSlot _ _ | weakRelease _
-    | weakDowngrade _ | scalarOp _ _ _ | zeroInit | weakUpgrade _ => rfl
+    cases op with
+    | alloc _ | copy _ | borrow _ | fieldLoad _ _ | weakRelease _
+    | weakDowngrade _ | scalarOp _ _ _ | zeroInit | weakUpgrade _ =>
+      simp [rewriteCoreOp, rewriteFn_severOnDef]
+    | borrowFieldLoad _ _ =>
+      cases dst with
+      | none => rfl
+      | some d => simp only [rewriteCoreOp, rewriteFn_severOnDef]; rfl
+    | clearSlot recv wSlot =>
+      simp [rewriteCoreOp, rewriteFn_severAllPhiBorrows, rewriteFn_severOnWrite]
     | move src =>
-      cases src with
-      | constNull | constScalar _ => rfl
-      | reg r => simp only [rewriteCoreOp, rewriteFn_stripCopyAliases, rewriteFn_isTrackedRoot]; rfl
-    | retain src | release src =>
+      cases dst with
+      | none => rfl
+      | some d =>
+        cases src with
+        | constNull | constScalar _ =>
+          simp [rewriteCoreOp, rewriteFn_severAllPhiBorrows, rewriteFn_severOnDef]
+        | reg r =>
+          simp only [rewriteCoreOp, rewriteFn_stripCopyAliases, rewriteFn_isTrackedRoot, rewriteFn_severAllPhiBorrows]
+          cases fn.isTrackedRoot (fn.stripCopyAliases r) with
+          | false => simp [rewriteFn_severOnDef]
+          | true =>
+            simp only [ite_true]
+            cases consumeLinState (severAllPhiBorrows fn st (fn.stripCopyAliases r)) with
+            | none => rfl
+            | some ns => simp [rewriteFn_severOnDef]
+    | retain src =>
       cases src with
       | constNull | constScalar _ => rfl
       | reg r => simp only [rewriteCoreOp, rewriteFn_stripCopyAliases, rewriteFn_isTrackedRoot]
-    | fieldStore _ _ val mode _ =>
+    | release src =>
+      cases src with
+      | constNull | constScalar _ => simp [rewriteCoreOp, rewriteFn_severAllPhiBorrows]
+      | reg r => simp only [rewriteCoreOp, rewriteFn_stripCopyAliases, rewriteFn_isTrackedRoot, rewriteFn_severAllPhiBorrows]
+    | fieldStore recv wSlot val mode _ =>
       cases mode with
-      | copy => rfl
+      | copy => simp [rewriteCoreOp, rewriteFn_severAllPhiBorrows, rewriteFn_severOnWrite]
       | move =>
         cases val with
-        | constNull | constScalar _ => rfl
-        | reg r => simp only [rewriteCoreOp, rewriteFn_stripCopyAliases, rewriteFn_isTrackedRoot]
+        | constNull | constScalar _ =>
+          simp only [rewriteCoreOp, rewriteFn_severAllPhiBorrows, rewriteFn_maySameObjAlias, rewriteFn_checkR8UseOp, rewriteFn_severOnWrite]
+        | reg r =>
+          simp only [rewriteCoreOp, rewriteFn_stripCopyAliases, rewriteFn_isTrackedRoot, rewriteFn_severAllPhiBorrows]
+          cases fn.isTrackedRoot (fn.stripCopyAliases r) with
+          | false => simp [rewriteFn_maySameObjAlias, rewriteFn_checkR8UseOp, rewriteFn_severOnWrite]
+          | true =>
+            simp only [ite_true]
+            cases consumeLinState (severAllPhiBorrows fn st (fn.stripCopyAliases r)) with
+            | none => rfl
+            | some ns =>
+              simp only [rewriteFn_maySameObjAlias, rewriteFn_checkR8UseOp, rewriteFn_severOnWrite]
     | call _ args abi =>
       simp only [rewriteCoreOp]
-      rw [rewriteFn_consumeCallArgsLin]; rfl
+      rw [rewriteFn_consumeCallArgsLin]
+      cases consumeCallArgsLin fn st loc args 0 args abi.paramOwnership st <;>
+        simp [rewriteFn_severAllPhiBorrows, rewriteFn_severAllSlotBorrows, rewriteFn_severOnDef]
 
-private theorem rewriteFn_runR8Prefix (fn : CoreFunction) (b : BlockId) :
-    ∀ k, runR8Prefix (rewriteFunctionFreshToUnique fn) b k = runR8Prefix fn b k
+private theorem rewriteFn_runR8Prefix (TG : TypeGraph) (FS : FieldSchema TG) (fn : CoreFunction) (b : BlockId) :
+    ∀ k, runR8Prefix TG FS (rewriteFunctionFreshToUnique fn) b k = runR8Prefix TG FS fn b k
   | 0 => rfl
   | k + 1 => by
     unfold runR8Prefix
-    rw [rewriteFn_runR8Prefix fn b k]
-    cases runR8Prefix fn b k with
+    rw [rewriteFn_runR8Prefix TG FS fn b k]
+    cases runR8Prefix TG FS fn b k with
     | none => rfl
     | some st =>
       rw [rewriteBlock_getInst?]
@@ -1188,50 +1439,71 @@ private theorem rewriteFn_runR8Prefix (fn : CoreFunction) (b : BlockId) :
       | none => rfl
       | some inst =>
         simp only [Option.map_some]
-        exact rewriteFn_stepR8Inst fn ⟨b, k⟩ inst st
+        exact rewriteFn_stepR8Inst TG FS fn ⟨b, k⟩ inst st
 
-private theorem rewriteFn_consumeBranchLin (fn : CoreFunction) :
+private theorem rewriteFn_consumeBranchMovesLin (fn : CoreFunction) :
     ∀ bps args cur,
-      consumeBranchLin (rewriteFunctionFreshToUnique fn) bps args cur =
-      consumeBranchLin fn bps args cur
+      consumeBranchMovesLin (rewriteFunctionFreshToUnique fn) bps args cur =
+      consumeBranchMovesLin fn bps args cur
   | [], [], _ => rfl
   | _ :: _, [], _ => rfl
   | [], _ :: _, _ => rfl
   | bp :: bps, a :: restA, cur => by
-    unfold consumeBranchLin
+    unfold consumeBranchMovesLin
     cases bp.own with
     | moveUnique => rfl
+    | borrowed => exact rewriteFn_consumeBranchMovesLin fn bps restA cur
     | move =>
       dsimp only
       split
       · cases a with
-        | constNull | constScalar _ => exact rewriteFn_consumeBranchLin fn bps restA cur
+        | constNull | constScalar _ => exact rewriteFn_consumeBranchMovesLin fn bps restA cur
         | reg r =>
           dsimp only
-          rw [rewriteFn_stripCopyAliases, rewriteFn_isTrackedRoot]
+          rw [rewriteFn_stripCopyAliases, rewriteFn_isTrackedRoot, rewriteFn_severAllPhiBorrows]
           split
-          · cases consumeLinState (cur (fn.stripCopyAliases r)) with
+          · cases consumeLinState (severAllPhiBorrows fn cur (fn.stripCopyAliases r)) with
             | none => rfl
             | some ns =>
               dsimp only
-              exact rewriteFn_consumeBranchLin fn bps restA
-                (setLin cur (fn.stripCopyAliases r) ns)
-          · exact rewriteFn_consumeBranchLin fn bps restA cur
-      · exact rewriteFn_consumeBranchLin fn bps restA cur
+              exact rewriteFn_consumeBranchMovesLin fn bps restA
+                (setLin (severAllPhiBorrows fn cur) (fn.stripCopyAliases r) ns)
+          · exact rewriteFn_consumeBranchMovesLin fn bps restA cur
+      · exact rewriteFn_consumeBranchMovesLin fn bps restA cur
+
+private theorem rewriteFn_checkBranchBorrowsLin (fn : CoreFunction) (stM : RegId → LinState) :
+    ∀ bps args,
+      checkBranchBorrowsLin (rewriteFunctionFreshToUnique fn) stM bps args =
+      checkBranchBorrowsLin fn stM bps args
+  | [], [] => rfl
+  | _ :: _, [] => rfl
+  | [], _ :: _ => rfl
+  | bp :: bps, a :: restA => by
+    unfold checkBranchBorrowsLin
+    rw [rewriteFn_checkBranchBorrowsLin fn stM bps restA]
+    congr 1
+    cases bp.own with
+    | move | moveUnique => rfl
     | borrowed =>
       dsimp only
-      cases a with
-      | constNull | constScalar _ =>
-        dsimp only
-        split
-        · exact rewriteFn_consumeBranchLin fn bps restA cur
-        · rfl
-      | reg r =>
-        dsimp only
-        simp only [rewriteFn_stripCopyAliases, rewriteFn_isExtPinnedBorrowDef]
-        split
-        · exact rewriteFn_consumeBranchLin fn bps restA cur
-        · rfl
+      rw [rewriteFn_isExtPinnedBorrowDef]
+      split
+      · cases a with
+        | constNull | constScalar _ => rfl
+        | reg r => simp only [rewriteFn_stripCopyAliases, rewriteFn_isExtPinnedBorrowDef]
+      · cases a with
+        | constNull | constScalar _ => rfl
+        | reg r => simp only [rewriteFn_checkR8UseOp]
+
+private theorem rewriteFn_consumeBranchLin (fn : CoreFunction) (bps : List BlockParam)
+    (args : List Operand) (cur : RegId → LinState) :
+    consumeBranchLin (rewriteFunctionFreshToUnique fn) bps args cur =
+    consumeBranchLin fn bps args cur := by
+  unfold consumeBranchLin
+  rw [rewriteFn_consumeBranchMovesLin]
+  cases consumeBranchMovesLin fn bps args cur with
+  | none => rfl
+  | some stM => simp only [rewriteFn_checkBranchBorrowsLin]
 
 private theorem rewriteFn_checkMayNotAlias (TG : TypeGraph) (FS : FieldSchema TG) (fn : CoreFunction)
     (stAtSite : RegId → LinState) (rx : RegId) (rxAlloc : Option InstLoc)
@@ -1451,10 +1723,6 @@ private theorem rewriteFn_checkRegDefs (fn : CoreFunction) :
   · apply list_all_congr_eq; intro r
     simp only [rewriteFn_stripCopyAliases, rewriteFn_stepCopyAlias, hty_eq]
 
-private theorem rewriteFn_opTy (fn : CoreFunction) (op : Operand) :
-    (rewriteFunctionFreshToUnique fn).opTy op = fn.opTy op := by
-  cases op <;> rfl
-
 private theorem rewriteFn_operandDominatesInst (fn : CoreFunction) (op : Operand) (loc : InstLoc) :
     (rewriteFunctionFreshToUnique fn).operandDominatesInst op loc =
       fn.operandDominatesInst op loc := by
@@ -1547,7 +1815,7 @@ theorem checkFunction_rewriteFreshToUnique {TG : TypeGraph} {FS : FieldSchema TG
     dsimp only at hb' ⊢
     simp only [Option.map_some, rewriteBlock, List.length_map]
     rw [rewriteFn_runR8Prefix]
-    cases hrunEnd : runR8Prefix fn b blk.insts.length with
+    cases hrunEnd : runR8Prefix TG FS fn b blk.insts.length with
     | none => rw [hrunEnd] at hb'; cases hb'
     | some stEnd =>
       rw [hrunEnd] at hb'
@@ -1560,7 +1828,7 @@ theorem checkFunction_rewriteFreshToUnique {TG : TypeGraph} {FS : FieldSchema TG
         have hwi := hwits idx hidx
         rw [rewriteFn_runR8Prefix]
         simp only [List.getElem?_map]
-        cases hrunI : runR8Prefix fn b idx with
+        cases hrunI : runR8Prefix TG FS fn b idx with
         | none => rw [hrunI] at hwi; cases hwi
         | some st =>
           rw [hrunI] at hwi
@@ -1589,7 +1857,7 @@ theorem checkFunction_rewriteFreshToUnique {TG : TypeGraph} {FS : FieldSchema TG
                     cases w; simp only at hw; subst hw; rfl
                   rw [← hw, heqw]; exact hwi
             | alloc _ | copy _ | move _ | borrow _ | retain _ | release _ | fieldLoad _ _
-            | clearSlot _ _ | weakDowngrade _ | weakUpgrade _ | weakRelease _
+            | borrowFieldLoad _ _ | clearSlot _ _ | weakDowngrade _ | weakUpgrade _ | weakRelease _
             | scalarOp _ _ _ | call _ _ _ | zeroInit => rfl
       · rw [List.all_eq_true] at htermU ⊢
         intro op hop
@@ -1623,7 +1891,8 @@ theorem checkFunction_rewriteFreshToUnique {TG : TypeGraph} {FS : FieldSchema TG
               | some s1 =>
                 rw [hcb] at hpe
                 dsimp only at hpe ⊢
-                cases hbb : bindBranchParamsLin tblk.params s1 with
+                rw [rewriteFn_bindBranchParamsLin]
+                cases hbb : bindBranchParamsLin fn tblk.params s1 with
                 | none => rw [hbb] at hpe; cases hpe
                 | some s2 =>
                   rw [hbb] at hpe
@@ -1655,7 +1924,8 @@ theorem checkFunction_rewriteFreshToUnique {TG : TypeGraph} {FS : FieldSchema TG
               | some s1 =>
                 rw [hcb] at hpe
                 dsimp only at hpe ⊢
-                cases hbb : bindBranchParamsLin tblk.params s1 with
+                rw [rewriteFn_bindBranchParamsLin]
+                cases hbb : bindBranchParamsLin fn tblk.params s1 with
                 | none => rw [hbb] at hpe; cases hpe
                 | some s2 =>
                   rw [hbb] at hpe
@@ -1830,6 +2100,15 @@ theorem coreStep_rewriteFreshToUnique_iff {TG : TypeGraph} {oracle : CallOracle}
       exact CoreStep.fieldLoadNull (blk := rewriteBlock blk) (inst := rewriteInst inst)
         (slot := slot) hret (getBlock_rewrite hblk) (getInst_rewrite hinst)
         (by simp [rewriteInst, hop, rewriteCoreOp]) hdst hrecv
+    | borrowFieldLoadPtr hret hblk hinst hop hdst hrecv hu hslot =>
+      exact CoreStep.borrowFieldLoadPtr (blk := rewriteBlock _) (inst := rewriteInst _)
+        hret (getBlock_rewrite hblk) (getInst_rewrite hinst)
+        (by simp [rewriteInst, hop, rewriteCoreOp]) hdst hrecv hu hslot
+    | borrowFieldLoadNull hret hblk hinst hop hdst hrecv =>
+      rename_i blk inst dst recv slot
+      exact CoreStep.borrowFieldLoadNull (blk := rewriteBlock blk) (inst := rewriteInst inst)
+        (slot := slot) hret (getBlock_rewrite hblk) (getInst_rewrite hinst)
+        (by simp [rewriteInst, hop, rewriteCoreOp]) hdst hrecv
     | clearSlotPtr hret hblk hinst hop hrecv =>
       exact CoreStep.clearSlotPtr (blk := rewriteBlock _) (inst := rewriteInst _)
         hret (getBlock_rewrite hblk) (getInst_rewrite hinst)
@@ -1977,6 +2256,22 @@ theorem coreStep_rewriteFreshToUnique_iff {TG : TypeGraph} {oracle : CallOracle}
       have hop0 := rewriteCoreOp_eq_nonFieldStore (fun _ _ _ _ _ h => by cases h) hop
       dsimp only [rewriteInst] at hdst ⊢
       exact CoreStep.fieldLoadNull (inst := inst0) hret hblk0 hinst0 hop0 hdst hrecv
+    | borrowFieldLoadPtr hret hblk hinst hop hdst hrecv hu hslot =>
+      simp only [rewriteFunctionFreshToUnique, List.getElem?_map, Option.map_eq_some_iff] at hblk
+      obtain ⟨blk0, hblk0, rfl⟩ := hblk
+      simp only [rewriteBlock, List.getElem?_map, Option.map_eq_some_iff] at hinst
+      obtain ⟨inst0, hinst0, rfl⟩ := hinst
+      have hop0 := rewriteCoreOp_eq_nonFieldStore (fun _ _ _ _ _ h => by cases h) hop
+      dsimp only [rewriteInst] at hdst ⊢
+      exact CoreStep.borrowFieldLoadPtr (inst := inst0) hret hblk0 hinst0 hop0 hdst hrecv hu hslot
+    | borrowFieldLoadNull hret hblk hinst hop hdst hrecv =>
+      simp only [rewriteFunctionFreshToUnique, List.getElem?_map, Option.map_eq_some_iff] at hblk
+      obtain ⟨blk0, hblk0, rfl⟩ := hblk
+      simp only [rewriteBlock, List.getElem?_map, Option.map_eq_some_iff] at hinst
+      obtain ⟨inst0, hinst0, rfl⟩ := hinst
+      have hop0 := rewriteCoreOp_eq_nonFieldStore (fun _ _ _ _ _ h => by cases h) hop
+      dsimp only [rewriteInst] at hdst ⊢
+      exact CoreStep.borrowFieldLoadNull (inst := inst0) hret hblk0 hinst0 hop0 hdst hrecv
     | clearSlotPtr hret hblk hinst hop hrecv =>
       simp only [rewriteFunctionFreshToUnique, List.getElem?_map, Option.map_eq_some_iff] at hblk
       obtain ⟨blk0, hblk0, rfl⟩ := hblk

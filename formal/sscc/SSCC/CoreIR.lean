@@ -397,6 +397,7 @@ inductive CoreOp where
   | release (src : Operand)
   | fieldStore (recv : Operand) (slot : SlotId) (val : Operand) (mode : StoreMode) (ann : StoreAnnotation)
   | fieldLoad (recv : Operand) (slot : SlotId)
+  | borrowFieldLoad (recv : Operand) (slot : SlotId)
   | clearSlot (recv : Operand) (slot : SlotId)
   | weakDowngrade (src : Operand)
   | weakUpgrade (weakHandle : Operand)
@@ -459,18 +460,27 @@ inductive LinState where
   | owned (count : Nat)
   | borrowed (extra : Nat)
   | consumed
+  | severed
   | maybeConsumed
   deriving DecidableEq, Repr
 
+/-- Zero-multiplicity (`ownedMult = 0`) sublattice predicate `Z_0 = {uninit, consumed, borrowed 0, severed}`. -/
+def LinState.isZeroMult : LinState → Bool
+  | .uninit | .consumed | .borrowed 0 | .severed => true
+  | _ => false
+
 /-- Lattice join on `LinState` preserving exact root multiplicity on all usable/redefinable states:
-    `uninit` and `consumed` both have `ownedMult = 0`, so joining them at loop headers yields
-    `consumed` (safely redefinable, unusable until redefined). -/
+    `uninit` and `consumed` join to `consumed`; any other distinct pair in `Z_0`
+    (`{uninit, consumed, borrowed 0, severed}`) joins to `severed` (unusable, safely redefinable,
+    `ownedMult = 0`); any distinct pair outside `Z_0` joins to `maybeConsumed`. -/
 def LinState.join : LinState → LinState → LinState
   | a, b =>
     if a == b then a
     else match a, b with
       | .uninit, .consumed | .consumed, .uninit => .consumed
-      | _, _ => .maybeConsumed
+      | _, _ =>
+        if a.isZeroMult && b.isZeroMult then .severed
+        else .maybeConsumed
 
 /-- Lattice order `a ⊑ b` on `LinState` (`a.join b = b`). -/
 def LinState.le (a b : LinState) : Bool :=
@@ -562,8 +572,51 @@ def mayCopyAlias (fn : CoreFunction) (a b : Operand) : Bool :=
     | .reg ra, .reg rb => fn.stripCopyAliases ra == fn.stripCopyAliases rb
     | _, _ => false
 
-/-- Immediate local borrow anchor of a canonical register (`Borrow(src)` or `Call` returning
-    `ReturnOwnership.borrowed (some k)`), mirroring `borrowed_root_of` (`low.rs:5117-5143`). -/
+/-- Single step of same-object aliasing (`Copy` or `Borrow`, excluding `BorrowFieldLoad`/`Call`).
+    Used for E4 `StoreMove` self-store anchoring (`r1 := borrow r0; fieldStore r1 slot r0 .move`). -/
+def stepSameObjAlias (fn : CoreFunction) (r : RegId) : Option RegId :=
+  match fn.regDef r with
+  | some (.inst loc) =>
+    match fn.getInst? loc with
+    | some inst =>
+      match inst.op with
+      | .copy (.reg src) | .borrow (.reg src) => some src
+      | _ => none
+    | none => none
+  | _ => none
+
+def stripSameObjFuel (fn : CoreFunction) : Nat → RegId → RegId
+  | 0, r => r
+  | fuel + 1, r =>
+    match fn.stepSameObjAlias r with
+    | some src => fn.stripSameObjFuel fuel src
+    | none => r
+
+/-- True iff `a` and `b` are statically guaranteed to evaluate to the identical object via
+    `Copy`/`Borrow` alias chains (never crossing `BorrowFieldLoad` or `Call`). -/
+def maySameObjAlias (fn : CoreFunction) (a b : Operand) : Bool :=
+  if a == b then true
+  else match a, b with
+    | .reg ra, .reg rb =>
+      fn.stripSameObjFuel fn.numRegs ra == fn.stripSameObjFuel fn.numRegs rb
+    | _, _ => false
+
+/-- Canonical slot-borrow provenance: returns `some (canonRecv, slot)` iff `r` is defined by
+    `CoreOp.borrowFieldLoad (.reg recv) slot`. -/
+def slotBorrowOf (fn : CoreFunction) (r : RegId) : Option (RegId × SlotId) :=
+  let root := fn.stripCopyAliases r
+  match fn.regDef root with
+  | some (.inst loc) =>
+    match fn.getInst? loc with
+    | some inst =>
+      match inst.op with
+      | .borrowFieldLoad (.reg recv) slot => some (fn.stripCopyAliases recv, slot)
+      | _ => none
+    | none => none
+  | _ => none
+
+/-- Immediate local borrow anchor of a canonical register (`Borrow(src)`, `BorrowFieldLoad(recv, _)`,
+    or `Call` returning `ReturnOwnership.borrowed (some k)`), mirroring `borrowed_root_of`. -/
 def borrowAnchorOf (fn : CoreFunction) (r : RegId) : Option RegId :=
   let root := fn.stripCopyAliases r
   match fn.regDef root with
@@ -572,6 +625,7 @@ def borrowAnchorOf (fn : CoreFunction) (r : RegId) : Option RegId :=
     | some inst =>
       match inst.op with
       | .borrow (.reg src) => some (fn.stripCopyAliases src)
+      | .borrowFieldLoad (.reg recv) _ => some (fn.stripCopyAliases recv)
       | .call _ args abi =>
         match abi.returnOwnership with
         | .borrowed (some k) =>
@@ -583,20 +637,13 @@ def borrowAnchorOf (fn : CoreFunction) (r : RegId) : Option RegId :=
     | none => none
   | _ => none
 
-/-- Whether a register is statically pinned by an external caller root (`Borrowed` param,
-    `Call` returning `Borrowed none`, or `Borrowed` block param). -/
-def isExtPinnedBorrowDef (fn : CoreFunction) (root : RegId) : Bool :=
+/-- Whether a canonical register is directly pinned by an external caller root
+    (`Borrowed` function parameter or `Call` returning `ReturnOwnership.borrowed none`). -/
+def isDirectExtPinnedDef (fn : CoreFunction) (root : RegId) : Bool :=
   match fn.regDef root with
   | some (.param idx) =>
     match fn.params[idx]? with
     | some p => p.own == .borrowed
-    | none => false
-  | some (.blockParam blk idx) =>
-    match fn.blocks[blk]? with
-    | some b =>
-      match b.params[idx]? with
-      | some bp => bp.own == .borrowed
-      | none => false
     | none => false
   | some (.inst loc) =>
     match fn.getInst? loc with
@@ -604,6 +651,67 @@ def isExtPinnedBorrowDef (fn : CoreFunction) (root : RegId) : Bool :=
       match inst.op with
       | .call _ _ abi => abi.returnOwnership == .borrowed none
       | _ => false
+    | none => false
+  | _ => false
+
+/-- Initial candidate set for the greatest fixed point of externally-pinned `.borrowed` `BlockParam`s. -/
+def initExtPinnedBPCand (fn : CoreFunction) : List RegId :=
+  fn.blocks.flatMap fun b =>
+    (b.params.filter fun bp => bp.own == .borrowed).map fun bp => bp.reg
+
+/-- Greatest-fixed-point step predicate for an externally-pinned `.borrowed` `BlockParam` register `r`:
+    every incoming branch edge to `(blk, idx)` passes `.constNull` or a register whose canonical root
+    is directly externally pinned or still in `cand`. -/
+def extPinnedBPValid (fn : CoreFunction) (cand : List RegId) (r : RegId) : Bool :=
+  match fn.regDef r with
+  | some (.blockParam blk idx) =>
+    match fn.blocks[blk]? with
+    | some b =>
+      match b.params[idx]? with
+      | some bp =>
+        bp.own == .borrowed &&
+        (List.range fn.blocks.length).all fun pred =>
+          (fn.blockEdges pred).all fun (tgt, args) =>
+            if tgt == blk then
+              match args[idx]? with
+              | some .constNull => true
+              | some (.reg a) =>
+                let ra := fn.stripCopyAliases a
+                fn.isDirectExtPinnedDef ra || cand.contains ra
+              | _ => false
+            else true
+      | none => false
+    | none => false
+  | _ => false
+
+def stepExtPinnedBPs (fn : CoreFunction) (cand : List RegId) : List RegId :=
+  cand.filter (fn.extPinnedBPValid cand)
+
+def iterExtPinnedBPs (fn : CoreFunction) : Nat → List RegId → List RegId
+  | 0, cand => cand
+  | n + 1, cand => fn.iterExtPinnedBPs n (fn.stepExtPinnedBPs cand)
+
+/-- Greatest fixed point of externally-pinned `.borrowed` `BlockParam` registers, guarded by an
+    explicit post-iteration closure check (`if closed then candFinal else []`). -/
+def extPinnedBPs (fn : CoreFunction) : List RegId :=
+  let candFinal := fn.iterExtPinnedBPs (fn.blocks.length + 1) fn.initExtPinnedBPCand
+  if candFinal.all (fn.extPinnedBPValid candFinal) then candFinal else []
+
+/-- Whether a register is statically pinned by an external caller root (`Borrowed` param,
+    `Call` returning `Borrowed none`, or greatest-fixed-point externally-pinned `Borrowed` block param). -/
+def isExtPinnedBorrowDef (fn : CoreFunction) (root : RegId) : Bool :=
+  fn.isDirectExtPinnedDef root || fn.extPinnedBPs.contains root
+
+/-- Whether a register is a Tier-2 local phi-borrow (`Borrowed` `BlockParam` not externally pinned). -/
+def isPhiBorrowDef (fn : CoreFunction) (root : RegId) : Bool :=
+  let r := fn.stripCopyAliases root
+  match fn.regDef r with
+  | some (.blockParam blk idx) =>
+    match fn.blocks[blk]? with
+    | some b =>
+      match b.params[idx]? with
+      | some bp => bp.own == .borrowed && !fn.isExtPinnedBorrowDef r
+      | none => false
     | none => false
   | _ => false
 
@@ -679,7 +787,7 @@ def operandDominatesTerm (fn : CoreFunction) (op : Operand) (b : BlockId) : Bool
 def instOperands : CoreOp → List Operand
   | .alloc _ | .zeroInit => []
   | .copy s | .move s | .borrow s | .retain s | .release s
-  | .fieldLoad s _ | .clearSlot s _ | .weakDowngrade s
+  | .fieldLoad s _ | .borrowFieldLoad s _ | .clearSlot s _ | .weakDowngrade s
   | .weakUpgrade s | .weakRelease s => [s]
   | .fieldStore r _ v _ _ => [r, v]
   | .scalarOp _ a b => [a, b]
@@ -696,7 +804,7 @@ def termOperands : Terminator → List Operand
 def instMayEscape (fn : CoreFunction) (root : RegId) (inst : Inst) (allowWriteInPlace : Bool) : Bool :=
   let hit := fn.opInAliases root
   match inst.op with
-  | .alloc _ | .copy _ | .fieldLoad _ _ | .weakUpgrade _ | .weakRelease _
+  | .alloc _ | .copy _ | .fieldLoad _ _ | .borrowFieldLoad _ _ | .weakUpgrade _ | .weakRelease _
   | .scalarOp _ _ _ | .zeroInit => false
   | .move src | .borrow src | .retain src | .release src | .weakDowngrade src => hit src
   | .fieldStore recv _ val _ _ =>
@@ -1229,6 +1337,39 @@ inductive CoreStep (TG : TypeGraph) (oracle : CallOracle) (elideMode : Bool) (fn
           regs := setReg st.regs dst .null
           ownedMult := if inst.dstTy.isStrongPtr then setMult st.ownedMult dst 1 else setMult st.ownedMult dst 0 }
 
+  /-- `BorrowFieldLoad(recv, slot)` on non-null receiver `u`: pure unretained slot borrow
+      (`ownedMult dst := 0`, `heap` completely unchanged — no `execAddRoot`!). -/
+  | borrowFieldLoadPtr {st : ExecState} {blk : Block} {inst : Inst} {dst : RegId}
+      {recv : Operand} {slot : SlotId} {u : ObjId} {ru : ObjRecord} {hv : Val}
+      (hret : st.returned = none)
+      (hblk : fn.blocks[st.blk]? = some blk)
+      (hinst : blk.insts[st.idx]? = some inst)
+      (hop : inst.op = .borrowFieldLoad recv slot)
+      (hdst : inst.dst = some dst)
+      (hrecv : evalOperand st.regs recv = some (.ptr u))
+      (hu : st.heap.heap u = some ru)
+      (hslot : ru.slots slot = some hv) :
+      CoreStep TG oracle elideMode fn st
+        { st with
+          idx := st.idx + 1
+          regs := setReg st.regs dst (valToCoreVal hv)
+          ownedMult := setMult st.ownedMult dst 0 }
+
+  /-- `BorrowFieldLoad` on runtime `null` receiver: produces `.null` safely (`ownedMult dst := 0`). -/
+  | borrowFieldLoadNull {st : ExecState} {blk : Block} {inst : Inst} {dst : RegId}
+      {recv : Operand} {slot : SlotId}
+      (hret : st.returned = none)
+      (hblk : fn.blocks[st.blk]? = some blk)
+      (hinst : blk.insts[st.idx]? = some inst)
+      (hop : inst.op = .borrowFieldLoad recv slot)
+      (hdst : inst.dst = some dst)
+      (hrecv : evalOperand st.regs recv = some .null) :
+      CoreStep TG oracle elideMode fn st
+        { st with
+          idx := st.idx + 1
+          regs := setReg st.regs dst .null
+          ownedMult := setMult st.ownedMult dst 0 }
+
   /-- `ClearSlot(recv, slot)` on non-null receiver `u`: runs `execClearSlot TG st.heap u slot`. -/
   | clearSlotPtr {st : ExecState} {blk : Block} {inst : Inst}
       {recv : Operand} {slot : SlotId} {u : ObjId}
@@ -1519,13 +1660,13 @@ def valueUnescapedBetween (fn : CoreFunction) (root : RegId)
 def consumeLinState : LinState → Option LinState
   | .owned c => if c > 1 then some (.owned (c - 1)) else if c == 1 then some .consumed else none
   | .borrowed c => if c ≥ 1 then some (.borrowed (c - 1)) else none
-  | .uninit | .consumed | .maybeConsumed => none
+  | .uninit | .consumed | .severed | .maybeConsumed => none
 
 /-- Retain 1 owning root token on `st` (`low.rs:5381-5388`). -/
 def retainLinState : LinState → Option LinState
   | .owned c => if c ≥ 1 then some (.owned (c + 1)) else none
   | .borrowed c => some (.borrowed (c + 1))
-  | .uninit | .consumed | .maybeConsumed => none
+  | .uninit | .consumed | .severed | .maybeConsumed => none
 
 /-- R8c borrow-anchoring verification (`find_dangling_borrow_owner`, `low.rs:5358`):
     recursively verifies that a `Borrowed(0)` canonical register chains to either an
@@ -1534,7 +1675,7 @@ def checkBorrowAnchoredFuel (fn : CoreFunction) (st : RegId → LinState) : Nat 
   | 0, _ => false
   | fuel + 1, cur =>
     let root := fn.stripCopyAliases cur
-    if fn.isExtPinnedBorrowDef root then true
+    if fn.isExtPinnedBorrowDef root || fn.isPhiBorrowDef root then true
     else match fn.borrowAnchorOf root with
       | none => false
       | some anc =>
@@ -1543,7 +1684,7 @@ def checkBorrowAnchoredFuel (fn : CoreFunction) (st : RegId → LinState) : Nat 
         | .borrowed k =>
           if k ≥ 1 then true
           else checkBorrowAnchoredFuel fn st fuel anc
-        | .uninit | .consumed | .maybeConsumed => false
+        | .uninit | .consumed | .severed | .maybeConsumed => false
 
 /-- Check R8 operand usability + R8c borrow anchoring for a single operand. -/
 def checkR8UseOp (fn : CoreFunction) (st : RegId → LinState) : Operand → Bool
@@ -1557,22 +1698,81 @@ def checkR8UseOp (fn : CoreFunction) (st : RegId → LinState) : Operand → Boo
       | .borrowed k =>
         if k ≥ 1 then true
         else checkBorrowAnchoredFuel fn st fn.numRegs root
-      | .uninit | .consumed | .maybeConsumed => false
+      | .uninit | .consumed | .severed | .maybeConsumed => false
 
-/-- Whether `dst` is safe to (re-)define as an owning root (`uninit` or `consumed`, both `ownedMult = 0`). -/
+/-- Whether `dst` is safe to (re-)define as an owning root (`uninit`, `consumed`, or `severed`, all `ownedMult = 0`). -/
 def canDefineOwned (st : RegId → LinState) (dst : RegId) : Bool :=
   match st dst with
-  | .uninit | .consumed => true
+  | .uninit | .consumed | .severed => true
   | _ => false
 
 /-- Whether `dst` is safe to (re-)define as a non-owning (`ownedMult = 0`) register. -/
 def canDefineNonOwned (st : RegId → LinState) (dst : RegId) : Bool :=
   match st dst with
-  | .uninit | .consumed | .borrowed 0 => true
+  | .uninit | .consumed | .borrowed 0 | .severed => true
   | _ => false
 
 def setLin (st : RegId → LinState) (r : RegId) (v : LinState) : RegId → LinState :=
   fun x => if x == r then v else st x
+
+/-- Subtype-aware disjointness check for closed nominal types (R7 Rule 1 & R8c slot-borrow non-aliasing,
+    ADR 0015 §5.2, `low.rs:7225-7247`): `¬ (A <: B) ∧ ¬ (B <: A)`. -/
+def classesDisjointBool (TG : TypeGraph) (FS : FieldSchema TG) (A B : TypeId) : Bool :=
+  !isSubtypeBool TG FS.maxSubDepth A B && !isSubtypeBool TG FS.maxSubDepth B A
+
+/-- Invalidate slot-borrow provenance on a single register while preserving exact `ownedMult`:
+    - `borrowed 0 ↦ severed` (unusable, `ownedMult = 0`)
+    - `borrowed (k + 1) ↦ owned (k + 1)` (preserves `k + 1` retained roots while dropping
+      slot-borrow provenance so releasing them transitions to `consumed`, never back to `borrowed 0`!) -/
+def severSlotState : LinState → LinState
+  | .borrowed 0 => .severed
+  | .borrowed (k + 1) => .owned (k + 1)
+  | s => s
+
+/-- True iff a slot-borrow `(bRecv, bSlot)` may alias a write to `(writeRecv, writeSlot)`. -/
+def slotBorrowConflictsWithWrite (TG : TypeGraph) (FS : FieldSchema TG) (fn : CoreFunction)
+    (writeRecv : Operand) (writeSlot : SlotId) (bRecv : RegId) (bSlot : SlotId) : Bool :=
+  if bSlot != writeSlot then false
+  else
+    match fn.regTy bRecv, fn.opTy writeRecv with
+    | .nominal T_b, .nominal T_w => !classesDisjointBool TG FS T_b T_w
+    | _, _ => true
+
+/-- R8c severing pass on `FieldStore` / `ClearSlot`: severs all slot-borrows whose backing slot
+    may alias `(writeRecv, writeSlot)`. -/
+def severOnWrite (TG : TypeGraph) (FS : FieldSchema TG) (fn : CoreFunction)
+    (writeRecv : Operand) (writeSlot : SlotId) (st : RegId → LinState) : RegId → LinState :=
+  fun r =>
+    match fn.slotBorrowOf r with
+    | some (bRecv, bSlot) =>
+      if slotBorrowConflictsWithWrite TG FS fn writeRecv writeSlot bRecv bSlot then
+        severSlotState (st r)
+      else st r
+    | none => st r
+
+/-- R8c severing pass on potentially mutating `Call` instructions: severs all slot-borrows. -/
+def severAllSlotBorrows (fn : CoreFunction) (st : RegId → LinState) : RegId → LinState :=
+  fun r =>
+    match fn.slotBorrowOf r with
+    | some _ => severSlotState (st r)
+    | none => st r
+
+/-- Tier-2 R8c severing pass on potentially anchor-consuming or heap-mutating ops: severs all
+    Tier-2 `isPhiBorrowDef` registers (`borrowed 0 ↦ severed`, `borrowed (k+1) ↦ owned (k+1)`). -/
+def severAllPhiBorrows (fn : CoreFunction) (st : RegId → LinState) : RegId → LinState :=
+  fun r => if fn.isPhiBorrowDef r then severSlotState (st r) else st r
+
+/-- R8c local severing pass on (re-)definition of register `dst`: severs any slot-borrow whose
+    canonical base receiver is `dst`. -/
+def severOnDef (fn : CoreFunction) (dst : RegId) (st : RegId → LinState) : RegId → LinState :=
+  fun r =>
+    match fn.slotBorrowOf r with
+    | some (bRecv, _) => if bRecv == dst then severSlotState (st r) else st r
+    | none => st r
+
+/-- True iff a callee ABI is statically read-only on all pre-existing strong heap slots. -/
+def isReadOnlyCallAbi (abi : CallAbi) : Bool :=
+  abi.argumentAccess.all (fun a => a == .none || a == .read)
 
 /-- Check a single `MoveUnique` call argument at `(loc, i)` (`low.rs:5446-5480`). -/
 def checkMoveUniqueCallArg (fn : CoreFunction) (stBefore : RegId → LinState)
@@ -1638,16 +1838,17 @@ def consumeCallArgsLin (fn : CoreFunction) (stOrig : RegId → LinState) (loc : 
 
 /-- Single-instruction R8 transfer function returning `some st'` if the instruction passes R8/R8c,
     or `none` on any R8/R8c violation. -/
-def stepR8Inst (fn : CoreFunction) (loc : InstLoc) (inst : Inst) (st : RegId → LinState) :
+def stepR8Inst (TG : TypeGraph) (FS : FieldSchema TG) (fn : CoreFunction) (loc : InstLoc)
+    (inst : Inst) (st : RegId → LinState) :
     Option (RegId → LinState) :=
-  -- 1. Check all operands are live (not consumed/uninit) and R8c-anchored before the op.
+  -- 1. Check all operands are live (not consumed/uninit/severed) and R8c-anchored before the op.
   if !(CoreFunction.instOperands inst.op).all (checkR8UseOp fn st) then none
   else
     match inst.op with
     | .alloc _ =>
       match inst.dst with
       | some dst =>
-        if canDefineOwned st dst then some (setLin st dst (.owned 1)) else none
+        if canDefineOwned st dst then some (setLin (severOnDef fn dst st) dst (.owned 1)) else none
       | none => none
     | .copy _ =>
       -- Zero-cost alias shares canonical root's LinState; dst is never canonical.
@@ -1656,26 +1857,27 @@ def stepR8Inst (fn : CoreFunction) (loc : InstLoc) (inst : Inst) (st : RegId →
       match inst.dst with
       | none => none
       | some dst =>
+        let st0 := severAllPhiBorrows fn st
         let st1 := match src with
           | .reg r =>
             let root := fn.stripCopyAliases r
             if fn.isTrackedRoot root then
-              match consumeLinState (st root) with
-              | some ns => some (setLin st root ns)
+              match consumeLinState (st0 root) with
+              | some ns => some (setLin st0 root ns)
               | none => none
-            else some st
-          | _ => some st
+            else some st0
+          | _ => some st0
         match st1 with
         | none => none
         | some s1 =>
           if inst.dstTy.isStrongPtr then
-            if canDefineOwned s1 dst then some (setLin s1 dst (.owned 1)) else none
+            if canDefineOwned s1 dst then some (setLin (severOnDef fn dst s1) dst (.owned 1)) else none
           else
-            if canDefineNonOwned s1 dst then some (setLin s1 dst .uninit) else none
+            if canDefineNonOwned s1 dst then some (setLin (severOnDef fn dst s1) dst .uninit) else none
     | .borrow _ =>
       match inst.dst with
       | some dst =>
-        if canDefineNonOwned st dst then some (setLin st dst (.borrowed 0)) else none
+        if canDefineNonOwned st dst then some (setLin (severOnDef fn dst st) dst (.borrowed 0)) else none
       | none => none
     | .retain src =>
       match src with
@@ -1688,46 +1890,65 @@ def stepR8Inst (fn : CoreFunction) (loc : InstLoc) (inst : Inst) (st : RegId →
         else some st
       | _ => some st
     | .release src =>
+      let st0 := severAllPhiBorrows fn st
       match src with
       | .reg r =>
         let root := fn.stripCopyAliases r
         if fn.isTrackedRoot root then
-          match consumeLinState (st root) with
-          | some ns => some (setLin st root ns)
+          match consumeLinState (st0 root) with
+          | some ns => some (setLin st0 root ns)
           | none => none
-        else some st
-      | _ => some st
-    | .fieldStore _ _ val mode _ =>
-      match mode, val with
-      | .move, .reg r =>
-        let root := fn.stripCopyAliases r
-        if fn.isTrackedRoot root then
-          match consumeLinState (st root) with
-          | some ns => some (setLin st root ns)
-          | none => none
-        else some st
-      | _, _ => some st
+        else some st0
+      | _ => some st0
+    | .fieldStore recv wSlot val mode _ =>
+      match mode with
+      | .copy => some (severAllPhiBorrows fn (severOnWrite TG FS fn recv wSlot st))
+      | .move =>
+        let st0 := severAllPhiBorrows fn st
+        let s1Opt := match val with
+          | .reg r =>
+            let root := fn.stripCopyAliases r
+            if fn.isTrackedRoot root then
+              match consumeLinState (st0 root) with
+              | some ns => some (setLin st0 root ns)
+              | none => none
+            else some st0
+          | _ => some st0
+        match s1Opt with
+        | none => none
+        | some s1 =>
+          if !(fn.maySameObjAlias recv val || checkR8UseOp fn s1 recv) then none
+          else some (severOnWrite TG FS fn recv wSlot s1)
     | .fieldLoad _ _ =>
       match inst.dst with
       | some dst =>
         if inst.dstTy.isStrongPtr then
-          if canDefineOwned st dst then some (setLin st dst (.owned 1)) else none
+          if canDefineOwned st dst then some (setLin (severOnDef fn dst st) dst (.owned 1)) else none
         else
-          if canDefineNonOwned st dst then some (setLin st dst .uninit) else none
+          if canDefineNonOwned st dst then some (setLin (severOnDef fn dst st) dst .uninit) else none
       | none => none
-    | .clearSlot _ _ | .weakRelease _ => some st
+    | .borrowFieldLoad _ _ =>
+      match inst.dst with
+      | some dst =>
+        if canDefineNonOwned st dst then
+          let v := if inst.dstTy.isStrongPtr then .borrowed 0 else .uninit
+          some (setLin (severOnDef fn dst st) dst v)
+        else none
+      | none => none
+    | .clearSlot recv wSlot => some (severAllPhiBorrows fn (severOnWrite TG FS fn recv wSlot st))
+    | .weakRelease _ => some st
     | .weakDowngrade _ | .scalarOp _ _ _ | .zeroInit =>
       match inst.dst with
       | some dst =>
-        if canDefineNonOwned st dst then some (setLin st dst .uninit) else none
+        if canDefineNonOwned st dst then some (setLin (severOnDef fn dst st) dst .uninit) else none
       | none => none
     | .weakUpgrade _ =>
       match inst.dst with
       | some dst =>
         if inst.dstTy.isStrongPtr then
-          if canDefineOwned st dst then some (setLin st dst (.owned 1)) else none
+          if canDefineOwned st dst then some (setLin (severOnDef fn dst st) dst (.owned 1)) else none
         else
-          if canDefineNonOwned st dst then some (setLin st dst .uninit) else none
+          if canDefineNonOwned st dst then some (setLin (severOnDef fn dst st) dst .uninit) else none
       | none => none
     | .call _ args abi =>
       -- Check ReturnOwnership.borrowed param_index is not moved/consumed!
@@ -1739,31 +1960,34 @@ def stepR8Inst (fn : CoreFunction) (loc : InstLoc) (inst : Inst) (st : RegId →
         match consumeCallArgsLin fn st loc args 0 args abi.paramOwnership st with
         | none => none
         | some s1 =>
+          let s2 := severAllPhiBorrows fn (if isReadOnlyCallAbi abi then s1 else severAllSlotBorrows fn s1)
           match inst.dst with
-          | none => some s1
+          | none => some s2
           | some dst =>
             if !inst.dstTy.isStrongPtr then
-              if canDefineNonOwned s1 dst then some (setLin s1 dst .uninit) else none
+              if canDefineNonOwned s2 dst then some (setLin (severOnDef fn dst s2) dst .uninit) else none
             else
               match abi.returnOwnership with
               | .owned | .fresh =>
-                if canDefineOwned s1 dst then some (setLin s1 dst (.owned 1)) else none
+                if canDefineOwned s2 dst then some (setLin (severOnDef fn dst s2) dst (.owned 1)) else none
               | .borrowed _ =>
-                if canDefineNonOwned s1 dst then some (setLin s1 dst (.borrowed 0)) else none
+                if canDefineNonOwned s2 dst then some (setLin (severOnDef fn dst s2) dst (.borrowed 0)) else none
 
 /-- Compute R8 `LinState` after executing the first `k` instructions of block `b`. -/
-def runR8Prefix (fn : CoreFunction) (b : BlockId) : Nat → Option (RegId → LinState)
+def runR8Prefix (TG : TypeGraph) (FS : FieldSchema TG) (fn : CoreFunction) (b : BlockId) :
+    Nat → Option (RegId → LinState)
   | 0 => some (fn.linIn b)
   | k + 1 =>
-    match runR8Prefix fn b k with
+    match runR8Prefix TG FS fn b k with
     | none => none
     | some st =>
       match fn.getInst? ⟨b, k⟩ with
       | none => none
-      | some inst => stepR8Inst fn ⟨b, k⟩ inst st
+      | some inst => stepR8Inst TG FS fn ⟨b, k⟩ inst st
 
-/-- Consume branch-edge owning arguments and verify borrowed block-param pinning. -/
-def consumeBranchLin (fn : CoreFunction) :
+/-- Phase 1 of branch-edge R8 transfer: consume `.move` strong-pointer arguments, severing
+    Tier-2 phi-borrows before consuming any tracked root. -/
+def consumeBranchMovesLin (fn : CoreFunction) :
     List BlockParam → List Operand → (RegId → LinState) → Option (RegId → LinState)
   | [], [], cur => some cur
   | bp :: bps, a :: restA, cur =>
@@ -1774,33 +1998,58 @@ def consumeBranchLin (fn : CoreFunction) :
         | .reg r =>
           let root := fn.stripCopyAliases r
           if fn.isTrackedRoot root then
-            match consumeLinState (cur root) with
-            | some ns => consumeBranchLin fn bps restA (setLin cur root ns)
+            let cur0 := severAllPhiBorrows fn cur
+            match consumeLinState (cur0 root) with
+            | some ns => consumeBranchMovesLin fn bps restA (setLin cur0 root ns)
             | none => none
-          else consumeBranchLin fn bps restA cur
-        | _ => consumeBranchLin fn bps restA cur
-      else consumeBranchLin fn bps restA cur
-    | .borrowed =>
-      let pinnedOk := match a with
-        | .reg r => fn.isExtPinnedBorrowDef (fn.stripCopyAliases r)
-        | .constNull => true
-        | .constScalar _ => false
-      if pinnedOk then consumeBranchLin fn bps restA cur else none
+          else consumeBranchMovesLin fn bps restA cur
+        | _ => consumeBranchMovesLin fn bps restA cur
+      else consumeBranchMovesLin fn bps restA cur
+    | .borrowed => consumeBranchMovesLin fn bps restA cur
     | .moveUnique => none
   | _, _, _ => none
 
+/-- Phase 2 of branch-edge R8 transfer: verify every `.borrowed` block-param argument is either
+    externally pinned (`isExtPinnedBorrowDef`) or R8c-anchored on `stAfterMoves` (Tier-2 `isPhiBorrowDef`). -/
+def checkBranchBorrowsLin (fn : CoreFunction) (stAfterMoves : RegId → LinState) :
+    List BlockParam → List Operand → Bool
+  | [], [] => true
+  | bp :: bps, a :: restA =>
+    let ok := match bp.own with
+      | .borrowed =>
+        if fn.isExtPinnedBorrowDef bp.reg then
+          match a with
+          | .constNull => true
+          | .reg r => fn.isExtPinnedBorrowDef (fn.stripCopyAliases r)
+          | .constScalar _ => false
+        else
+          match a with
+          | .constNull => true
+          | .reg _ => checkR8UseOp fn stAfterMoves a
+          | .constScalar _ => false
+      | _ => true
+    ok && checkBranchBorrowsLin fn stAfterMoves bps restA
+  | _, _ => false
+
+/-- Consume branch-edge owning arguments and verify borrowed block-param pinning/anchoring. -/
+def consumeBranchLin (fn : CoreFunction) (bps : List BlockParam) (args : List Operand)
+    (stEnd : RegId → LinState) : Option (RegId → LinState) :=
+  match consumeBranchMovesLin fn bps args stEnd with
+  | none => none
+  | some stM => if checkBranchBorrowsLin fn stM bps args then some stM else none
+
 /-- Bind target block-param R8 states after branch-edge argument consumption. -/
-def bindBranchParamsLin : List BlockParam → (RegId → LinState) → Option (RegId → LinState)
+def bindBranchParamsLin (fn : CoreFunction) : List BlockParam → (RegId → LinState) → Option (RegId → LinState)
   | [], cur => some cur
   | bp :: bps, cur =>
     if bp.own == .move && bp.ty.isStrongPtr then
-      if canDefineOwned cur bp.reg then bindBranchParamsLin bps (setLin cur bp.reg (.owned 1))
+      if canDefineOwned cur bp.reg then bindBranchParamsLin fn bps (setLin (severOnDef fn bp.reg cur) bp.reg (.owned 1))
       else none
     else if bp.own == .borrowed && bp.ty.isStrongPtr then
-      if canDefineNonOwned cur bp.reg then bindBranchParamsLin bps (setLin cur bp.reg (.borrowed 0))
+      if canDefineNonOwned cur bp.reg then bindBranchParamsLin fn bps (setLin (severOnDef fn bp.reg cur) bp.reg (.borrowed 0))
       else none
     else
-      if canDefineNonOwned cur bp.reg then bindBranchParamsLin bps (setLin cur bp.reg .uninit)
+      if canDefineNonOwned cur bp.reg then bindBranchParamsLin fn bps (setLin (severOnDef fn bp.reg cur) bp.reg .uninit)
       else none
 
 /-! ### 4.2 Rules R1–R7: Witness Verification (`verify_acyclic_store_witness` & `verify_may_not_alias`) -/
@@ -1816,11 +2065,6 @@ def receiverSubtypesSafeForDiffScc (TG : TypeGraph) (FS : FieldSchema TG)
       let rCyc := TG.isCyclicScc rScc
       (rScc != SCC_ID_UNIVERSAL) && !(rCyc && valCyc && (rScc == valScc))
     else true
-
-/-- Subtype-aware disjointness check for closed nominal types (R7 Rule 1, ADR 0015 §5.2,
-    `low.rs:7225-7247`): `¬ (A <: B) ∧ ¬ (B <: A)`. -/
-def classesDisjointBool (TG : TypeGraph) (FS : FieldSchema TG) (A B : TypeId) : Bool :=
-  !isSubtypeBool TG FS.maxSubDepth A B && !isSubtypeBool TG FS.maxSubDepth B A
 
 /-- Verify all 4 `MayNotAliasReason` rules (R7, Guardrail B, `low.rs:3929-4080`). -/
 def checkMayNotAlias (TG : TypeGraph) (FS : FieldSchema TG) (fn : CoreFunction)
@@ -2079,7 +2323,7 @@ def checkTypingAndSSA (TG : TypeGraph) (FS : FieldSchema TG) (fn : CoreFunction)
                 | some T_slot => subStaticTyBool TG FS.maxSubDepth (fn.opTy val) T_slot
                 | none => false
               | _ => false
-            | .fieldLoad recv slot =>
+            | .fieldLoad recv slot | .borrowFieldLoad recv slot =>
               inst.dst.isSome &&
               match fn.opTy recv with
               | .nominal T_rx =>
@@ -2183,14 +2427,14 @@ def checkR8AndWitnesses (TG : TypeGraph) (FS : FieldSchema TG) (fn : CoreFunctio
     | none => false
     | some blk =>
       let witsOk := (List.range blk.insts.length).all fun idx =>
-        match runR8Prefix fn b idx, blk.insts[idx]? with
+        match runR8Prefix TG FS fn b idx, blk.insts[idx]? with
         | some st, some inst =>
           match inst.op with
           | .fieldStore recv _ val _ (.elide w) =>
             checkAcyclicWitness TG FS fn st ⟨b, idx⟩ inst recv val w
           | _ => true
         | _, _ => false
-      match runR8Prefix fn b blk.insts.length with
+      match runR8Prefix TG FS fn b blk.insts.length with
       | none => false
       | some stEnd =>
         let termUsesOk := (CoreFunction.termOperands blk.term).all (checkR8UseOp fn stEnd)
@@ -2212,7 +2456,7 @@ def checkR8AndWitnesses (TG : TypeGraph) (FS : FieldSchema TG) (fn : CoreFunctio
                 match consumeBranchLin fn tblk.params args stEnd with
                 | none => false
                 | some stAfterConsume =>
-                  match bindBranchParamsLin tblk.params stAfterConsume with
+                  match bindBranchParamsLin fn tblk.params stAfterConsume with
                   | none => false
                   | some stTarget =>
                     (List.range fn.numRegs).all fun r =>
