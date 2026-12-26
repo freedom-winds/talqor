@@ -16,7 +16,9 @@ use crate::mir::mid::{
     MidValueDefinition,
 };
 use crate::mir::opt::{classify_runtime_call, compute_type_sccs, RuntimeEffect, TypeSccGraph};
-use crate::mir::{BlockId, LocalId, MirFieldStorageKind, MirFuncSig, MirModule, MirTypeLayout};
+use crate::mir::{
+    BlockId, LocalId, MirFieldLayout, MirFieldStorageKind, MirFuncSig, MirModule, MirTypeLayout,
+};
 
 #[path = "low_prepare.rs"]
 pub mod low_prepare;
@@ -3724,6 +3726,16 @@ impl<'a> LowVerifier<'a> {
                         proof.id
                     ));
                 }
+                // Phase Fix-A-6 (Stage Fix-6A): independent closed-world slot-type compatibility
+                // check (`T_val <: T_slot`) closing the production LowVerifier R2 vs Lean CoreIR
+                // correspondence gap.
+                self.verify_diff_scc_slot_compatibility(
+                    proof.id,
+                    instruction,
+                    receiver,
+                    value,
+                    is_null_value,
+                )?;
             }
             // R3: LeafVal check.
             AcyclicWitnessReason::LeafVal => {
@@ -4144,6 +4156,192 @@ impl<'a> LowVerifier<'a> {
                     | LowPointerKind::Exception,
             ) => sccs.scc_of_type(&TyKind::Int64),
             _ => (SCC_ID_UNIVERSAL, true),
+        }
+    }
+
+    fn verify_diff_scc_slot_compatibility(
+        &self,
+        proof_id: LowProofId,
+        instruction: &LowInstruction,
+        receiver: &LowOperand,
+        value: &LowOperand,
+        is_null_value: bool,
+    ) -> Result<(), String> {
+        match &instruction.op {
+            LowOp::Call {
+                callee: LowCallee::Runtime(name),
+                args,
+                ..
+            } if name == "talqor_intrinsic_obj_store_ptr" && args.len() > 3 => {
+                let rx_ty = self.source_ty(receiver).map(TyKind::non_null);
+                let Some(TyKind::Class(rx_name)) = rx_ty else {
+                    return self.fail(format!(
+                        "acyclic store witness p{proof_id} DiffScc requires closed heap class receiver for talqor_intrinsic_obj_store_ptr, got {rx_ty:?}"
+                    ));
+                };
+                let Some(layout) = self.function.type_layouts.get(rx_name) else {
+                    return self.fail(format!(
+                        "acyclic store witness p{proof_id} DiffScc receiver class '{rx_name}' missing from type_layouts"
+                    ));
+                };
+                if layout.is_structure
+                    || (layout.flags & crate::runtime::META_HAS_DYNAMIC_TAGS) != 0
+                {
+                    return self.fail(format!(
+                        "acyclic store witness p{proof_id} DiffScc requires closed non-struct heap class receiver, got '{rx_name}'"
+                    ));
+                }
+                let Some(byte_offset) = self.resolve_const_int(&args[1]) else {
+                    return self.fail(format!(
+                        "acyclic store witness p{proof_id} DiffScc requires compile-time constant byte_offset for talqor_intrinsic_obj_store_ptr"
+                    ));
+                };
+                if byte_offset < 0 {
+                    return self.fail(format!(
+                        "acyclic store witness p{proof_id} DiffScc rejects negative byte_offset {byte_offset} for talqor_intrinsic_obj_store_ptr"
+                    ));
+                }
+                let mut active = HashSet::from([rx_name.as_str()]);
+                let Some(resolved_field) = resolve_strong_field_at_byte_offset(
+                    layout,
+                    byte_offset,
+                    &self.function.type_layouts,
+                    &mut active,
+                ) else {
+                    return self.fail(format!(
+                        "acyclic store witness p{proof_id} DiffScc target byte_offset {byte_offset} in class '{rx_name}' does not resolve to a strong typed ArcPtr field slot"
+                    ));
+                };
+                let val_ty = self.source_ty(value);
+                if !is_assignable_closed_world(
+                    val_ty,
+                    is_null_value,
+                    &resolved_field.ty,
+                    &self.function.type_layouts,
+                ) {
+                    return self.fail(format!(
+                        "acyclic store witness p{proof_id} DiffScc slot type incompatibility (T_val <: T_slot): value type {val_ty:?} (null={is_null_value}) is not assignable to field '{rx_name}.{}' slot type {:?}",
+                        resolved_field.name, resolved_field.ty
+                    ));
+                }
+                Ok(())
+            }
+            LowOp::Call {
+                callee: LowCallee::Runtime(name),
+                args,
+                ..
+            } if name == "talqor_intrinsic_obj_store_any" && args.len() > 3 => {
+                // Closed tagged-union `EnumPayload` variant construction is the ONLY
+                // `talqor_intrinsic_obj_store_any` site permitted under `DiffScc`;
+                // open `DynamicAny` class fields and arbitrary untyped stores fail closed.
+                let rx_ty = self.source_ty(receiver).map(TyKind::non_null);
+                let Some(TyKind::Enum(rx_name)) = rx_ty else {
+                    return self.fail(format!(
+                        "acyclic store witness p{proof_id} DiffScc rejects untyped or open/dynamic store site '{name}' on non-enum receiver {rx_ty:?}"
+                    ));
+                };
+                let Some(layout) = self.function.type_layouts.get(rx_name) else {
+                    return self.fail(format!(
+                        "acyclic store witness p{proof_id} DiffScc receiver enum '{rx_name}' missing from type_layouts"
+                    ));
+                };
+                if !layout.is_enum()
+                    || layout.is_structure
+                    || (layout.flags & crate::runtime::META_HAS_DYNAMIC_TAGS) != 0
+                {
+                    return self.fail(format!(
+                        "acyclic store witness p{proof_id} DiffScc rejects untyped or open/dynamic store site '{name}' on enum '{rx_name}'"
+                    ));
+                }
+                let Some(byte_offset) = self.resolve_const_int(&args[1]) else {
+                    return self.fail(format!(
+                        "acyclic store witness p{proof_id} DiffScc requires compile-time constant byte_offset for {name}"
+                    ));
+                };
+                if byte_offset < 0 {
+                    return self.fail(format!(
+                        "acyclic store witness p{proof_id} DiffScc rejects negative byte_offset {byte_offset} for {name}"
+                    ));
+                }
+                let Some(field) = layout
+                    .fields
+                    .iter()
+                    .find(|f| f.byte_offset == byte_offset)
+                else {
+                    return self.fail(format!(
+                        "acyclic store witness p{proof_id} DiffScc target byte_offset {byte_offset} in enum '{rx_name}' does not match any payload slot"
+                    ));
+                };
+                let MirFieldStorageKind::EnumPayload { payload_tys } = &field.storage else {
+                    return self.fail(format!(
+                        "acyclic store witness p{proof_id} DiffScc rejects untyped or open/dynamic store site '{name}' targeting non-EnumPayload field '{rx_name}.{}'",
+                        field.name
+                    ));
+                };
+                if !payload_tys
+                    .iter()
+                    .all(|pty| is_closed_non_void_ty(pty, &self.function.type_layouts))
+                {
+                    return self.fail(format!(
+                        "acyclic store witness p{proof_id} DiffScc rejects open/dynamic EnumPayload union {:?} on '{rx_name}.{}'",
+                        payload_tys, field.name
+                    ));
+                }
+                let val_ty = self.source_ty(value);
+                let matches_closed_variant = payload_tys.iter().any(|pty| {
+                    is_assignable_closed_world(
+                        val_ty,
+                        is_null_value,
+                        pty,
+                        &self.function.type_layouts,
+                    )
+                });
+                if !matches_closed_variant {
+                    return self.fail(format!(
+                        "acyclic store witness p{proof_id} DiffScc slot type incompatibility (T_val <: T_slot): value type {val_ty:?} (null={is_null_value}) is not assignable to any closed variant payload type {:?} of enum field '{rx_name}.{}'",
+                        payload_tys, field.name
+                    ));
+                }
+                Ok(())
+            }
+            LowOp::Call {
+                callee: LowCallee::Runtime(name),
+                ..
+            } if matches!(
+                name.as_str(),
+                "talqor_intrinsic_typed_list_store_ptr"
+                    | "talqor_typed_list_push_ptr"
+                    | "talqor_typed_list_fill_i64"
+            ) =>
+            {
+                let rx_ty = self.source_ty(receiver).map(TyKind::non_null);
+                let Some(TyKind::List(elem_ty)) = rx_ty else {
+                    return self.fail(format!(
+                        "acyclic store witness p{proof_id} DiffScc requires closed typed list receiver for {name}, got {rx_ty:?}"
+                    ));
+                };
+                let val_ty = self.source_ty(value);
+                if !is_assignable_closed_world(
+                    val_ty,
+                    is_null_value,
+                    elem_ty,
+                    &self.function.type_layouts,
+                ) {
+                    return self.fail(format!(
+                        "acyclic store witness p{proof_id} DiffScc slot type incompatibility (T_val <: T_slot): value type {val_ty:?} (null={is_null_value}) is not assignable to list element slot type {elem_ty:?} in {name}"
+                    ));
+                }
+                Ok(())
+            }
+            LowOp::Call {
+                callee: LowCallee::Runtime(name),
+                ..
+            } => self.fail(format!(
+                "acyclic store witness p{proof_id} DiffScc rejects untyped or open/dynamic store site '{name}'"
+            )),
+            _ => self.fail(format!(
+                "acyclic store witness p{proof_id} DiffScc rejects untyped or open/dynamic store site"
+            )),
         }
     }
 
@@ -8220,6 +8418,141 @@ pub(crate) fn receiver_subtypes_safe_for_diff_scc(
     }
 }
 
+/// Resolves a byte offset inside `layout` to the exact strong typed `ArcPtr` leaf field,
+/// recursively flattening `MirFieldStorageKind::InlineStruct` containers (which have
+/// `header_bytes == 0`, so nested field offsets are relative to the inline struct's
+/// `byte_offset`). Rejects `WeakPtr`, `DynamicAny`, `EnumPayload`, scalars, dynamic-tagged
+/// structs, cyclic struct chains, and unmapped offsets (fail-closed `None`).
+fn resolve_strong_field_at_byte_offset<'a>(
+    layout: &'a MirTypeLayout,
+    target_byte_offset: i64,
+    layouts: &'a BTreeMap<String, MirTypeLayout>,
+    active: &mut HashSet<&'a str>,
+) -> Option<&'a MirFieldLayout> {
+    if target_byte_offset < 0 {
+        return None;
+    }
+    for field in &layout.fields {
+        match &field.storage {
+            MirFieldStorageKind::InlineStruct {
+                struct_name,
+                byte_size,
+                ..
+            } => {
+                let Some(end) = field.byte_offset.checked_add(*byte_size as i64) else {
+                    continue;
+                };
+                if target_byte_offset >= field.byte_offset && target_byte_offset < end {
+                    let sub = layouts.get(struct_name)?;
+                    if !sub.is_structure
+                        || (sub.flags & crate::runtime::META_HAS_DYNAMIC_TAGS) != 0
+                        || !active.insert(struct_name.as_str())
+                    {
+                        return None;
+                    }
+                    let found = resolve_strong_field_at_byte_offset(
+                        sub,
+                        target_byte_offset - field.byte_offset,
+                        layouts,
+                        active,
+                    );
+                    active.remove(struct_name.as_str());
+                    return found;
+                }
+            }
+            MirFieldStorageKind::ArcPtr { .. } => {
+                if field.byte_offset == target_byte_offset {
+                    return Some(field);
+                }
+            }
+            MirFieldStorageKind::ScalarI64
+            | MirFieldStorageKind::ScalarF64
+            | MirFieldStorageKind::ScalarBool
+            | MirFieldStorageKind::ScalarNullable
+            | MirFieldStorageKind::WeakPtr
+            | MirFieldStorageKind::DynamicAny
+            | MirFieldStorageKind::EnumPayload { .. } => {}
+        }
+    }
+    None
+}
+
+fn is_closed_non_void_ty(ty: &TyKind, layouts: &BTreeMap<String, MirTypeLayout>) -> bool {
+    let core = ty.non_null();
+    if ty_is_open_scc(core, layouts) || matches!(core, TyKind::Void | TyKind::None) {
+        return false;
+    }
+    match core {
+        TyKind::List(inner) => is_closed_non_void_ty(inner, layouts),
+        _ => true,
+    }
+}
+
+/// Phase Fix-A-6 (Stage Fix-6A): closed-world slot assignment compatibility (`T_val <: T_slot`)
+/// independently enforced by `LowVerifier` R2 (`AcyclicWitnessReason::DiffScc`).
+///
+/// Rejects open/dynamic slots (`Any`, `Object`, `Dict`, `Tuple`, `Closure`, `Task`, etc.),
+/// unnarrowed supertypes (`Base` into `Sub`), invariant list mismatches (`list[Sub]` into
+/// `list[Base]`), null written into non-nullable slots, and missing value type metadata.
+pub(crate) fn is_assignable_closed_world(
+    val_ty: Option<&TyKind>,
+    is_null_value: bool,
+    slot_ty: &TyKind,
+    layouts: &BTreeMap<String, MirTypeLayout>,
+) -> bool {
+    if !is_closed_non_void_ty(slot_ty, layouts) {
+        return false;
+    }
+    if is_null_value {
+        return slot_ty.is_nullable();
+    }
+    let Some(vt) = val_ty else {
+        return false;
+    };
+    if matches!(vt, TyKind::None) {
+        return slot_ty.is_nullable();
+    }
+    if !is_closed_non_void_ty(vt, layouts) {
+        return false;
+    }
+    let val_core = vt.non_null();
+    let slot_core = slot_ty.non_null();
+    match (val_core, slot_core) {
+        (TyKind::Class(v_cls), TyKind::Class(s_cls)) => {
+            let (Some(vl), Some(sl)) = (layouts.get(v_cls), layouts.get(s_cls)) else {
+                return false;
+            };
+            if (vl.flags & crate::runtime::META_HAS_DYNAMIC_TAGS) != 0
+                || (sl.flags & crate::runtime::META_HAS_DYNAMIC_TAGS) != 0
+            {
+                return false;
+            }
+            if vl.is_structure || sl.is_structure {
+                vl.is_structure && sl.is_structure && v_cls == s_cls
+            } else {
+                is_class_subtype_or_eq(v_cls, s_cls, layouts)
+            }
+        }
+        (TyKind::Enum(v_en), TyKind::Enum(s_en)) => {
+            v_en == s_en
+                && layouts
+                    .get(s_en)
+                    .is_some_and(|l| !l.is_structure && (l.flags & crate::runtime::META_HAS_DYNAMIC_TAGS) == 0)
+        }
+        (TyKind::List(v_el), TyKind::List(s_el)) => {
+            v_el == s_el && is_closed_non_void_ty(s_el, layouts)
+        }
+        (TyKind::Int64, TyKind::Int64)
+        | (TyKind::Float64, TyKind::Float64)
+        | (TyKind::Bool, TyKind::Bool)
+        | (TyKind::String, TyKind::String)
+        | (TyKind::Vector, TyKind::Vector)
+        | (TyKind::Tensor, TyKind::Tensor)
+        | (TyKind::Exception, TyKind::Exception) => true,
+        _ => false,
+    }
+}
+
 fn concrete_types_disjoint(
     left: &TyKind,
     right: &TyKind,
@@ -10063,23 +10396,23 @@ mod tests {
                 }],
             },
         );
-        for (name, type_id) in [("Node", 11), ("Other", 12)] {
-            layouts.insert(
-                name.into(),
-                MirTypeLayout {
-                    super_class: None,
-                    vtable_slots: Vec::new(),
-                    name: name.into(),
-                    type_id,
-                    is_structure: false,
-                    header_bytes: hdr,
-                    num_slots: 1,
-                    byte_size: hdr + 8,
-                    flags: crate::runtime::META_MAY_CYCLE,
-                    slot_tags: vec![crate::runtime::TAG_OBJECT],
-                    fields: vec![MirFieldLayout {
+        layouts.insert(
+            "Node".into(),
+            MirTypeLayout {
+                super_class: None,
+                vtable_slots: Vec::new(),
+                name: "Node".into(),
+                type_id: 11,
+                is_structure: false,
+                header_bytes: hdr,
+                num_slots: 2,
+                byte_size: hdr + 16,
+                flags: crate::runtime::META_MAY_CYCLE,
+                slot_tags: vec![crate::runtime::TAG_OBJECT, crate::runtime::TAG_OBJECT],
+                fields: vec![
+                    MirFieldLayout {
                         name: "next".into(),
-                        ty: TyKind::nullable(TyKind::Class(name.into())),
+                        ty: TyKind::nullable(TyKind::Class("Node".into())),
                         field_idx: 0,
                         slot_offset: 0,
                         num_slots: 1,
@@ -10087,20 +10420,57 @@ mod tests {
                         storage: MirFieldStorageKind::ArcPtr {
                             tag: crate::runtime::TAG_OBJECT,
                         },
-                    }],
-                },
-            );
-        }
+                    },
+                    MirFieldLayout {
+                        name: "other".into(),
+                        ty: TyKind::nullable(TyKind::Class("Other".into())),
+                        field_idx: 1,
+                        slot_offset: 1,
+                        num_slots: 1,
+                        byte_offset: (hdr + 8) as i64,
+                        storage: MirFieldStorageKind::ArcPtr {
+                            tag: crate::runtime::TAG_OBJECT,
+                        },
+                    },
+                ],
+            },
+        );
+        layouts.insert(
+            "Other".into(),
+            MirTypeLayout {
+                super_class: None,
+                vtable_slots: Vec::new(),
+                name: "Other".into(),
+                type_id: 12,
+                is_structure: false,
+                header_bytes: hdr,
+                num_slots: 1,
+                byte_size: hdr + 8,
+                flags: crate::runtime::META_MAY_CYCLE,
+                slot_tags: vec![crate::runtime::TAG_OBJECT],
+                fields: vec![MirFieldLayout {
+                    name: "next".into(),
+                    ty: TyKind::nullable(TyKind::Class("Other".into())),
+                    field_idx: 0,
+                    slot_offset: 0,
+                    num_slots: 1,
+                    byte_offset: hdr as i64,
+                    storage: MirFieldStorageKind::ArcPtr {
+                        tag: crate::runtime::TAG_OBJECT,
+                    },
+                }],
+            },
+        );
 
         let node_ty = TyKind::Class("Node".into());
         let other_ty = TyKind::Class("Other".into());
         let leaf_ty = TyKind::Class("Leaf".into());
 
-        let store_call = |recv: MirOperand, val: MirOperand| MirRValue::RuntimeCall {
+        let store_call_at = |recv: MirOperand, offset: i64, val: MirOperand| MirRValue::RuntimeCall {
             func: "talqor_intrinsic_obj_store_ptr".into(),
             args: vec![
                 recv,
-                MirOperand::ConstInt(hdr as i64),
+                MirOperand::ConstInt(offset),
                 MirOperand::ConstInt(crate::runtime::TAG_OBJECT),
                 val,
                 MirOperand::ConstInt(1),
@@ -10109,6 +10479,7 @@ mod tests {
             arg_types: vec![TyKind::Int64; 6],
             ret_ty: TyKind::Void,
         };
+        let store_call = |recv: MirOperand, val: MirOperand| store_call_at(recv, hdr as i64, val);
         let attach = |low: &mut LowFunction,
                       inst_idx: usize,
                       reason: AcyclicWitnessReason| {
@@ -10150,7 +10521,10 @@ mod tests {
             vec![block(
                 0,
                 vec![
-                    MirStmt::Assign(3, store_call(MirOperand::Local(0), MirOperand::Local(1))),
+                    MirStmt::Assign(
+                        3,
+                        store_call_at(MirOperand::Local(0), (hdr + 8) as i64, MirOperand::Local(1)),
+                    ),
                     MirStmt::Assign(
                         4,
                         MirRValue::RuntimeCall {
@@ -10184,6 +10558,19 @@ mod tests {
             },
         );
         diff_low.verify().expect("valid DiffScc must pass");
+
+        // Writing `Other` into incompatible `Node.next` (`hdr`) slot must be rejected by R2.
+        let mut bad_slot_diff = diff_low.clone();
+        if let LowOp::Call { args, .. } = &mut bad_slot_diff.blocks[0].instructions[0].op {
+            args[1] = LowOperand {
+                ty: LowType::I64,
+                kind: LowOperandKind::ConstInt(hdr as i64),
+            };
+        }
+        assert!(bad_slot_diff
+            .verify()
+            .expect_err("DiffScc writing Other into Node.next slot must fail")
+            .contains("slot type incompatibility"));
 
         let mut forged_diff = diff_low.clone();
         attach(
